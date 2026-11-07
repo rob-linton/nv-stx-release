@@ -434,7 +434,12 @@ impl RecvPool {
             return Vec::with_capacity(len);
         }
         match self.free.lock().ok().and_then(|mut f| f.pop()) {
-            Some(v) if v.capacity() >= len => v,
+            // a kept buffer holds its last frame's length of zeroes ([`give`](Self::give)); emptied only now, for the
+            // reader to receive into its spare capacity
+            Some(mut v) if v.capacity() >= len => {
+                v.clear();
+                v
+            }
             // none, or one too small for this frame (it is freed; the larger one replaces it when it comes back)
             _ => Vec::with_capacity(len.max(POOL_BUF)),
         }
@@ -449,17 +454,35 @@ impl RecvPool {
         if v.capacity() < POOL_MIN {
             return;
         }
-        // SEAM-09 INV-TR-05: a buffer that held one stream's bytes is cleared before any other stream can be handed it
-        v.as_mut_slice().zeroize();
+        // SEAM-09 INV-TR-05: a buffer that held one stream's bytes is cleared before any other stream can be handed it.
+        // The zeroes stay inside the kept buffer's length (it is emptied only by `take`), so they are live data in a
+        // pooled buffer, never stores to memory the program has given up, and `kept` can read them back
+        clear_for_reuse(v.as_mut_slice());
         #[cfg(test)]
         GIVEN.with(|g| *g.borrow_mut() = Some(v.clone()));
-        v.clear();
         if let Ok(mut f) = self.free.lock()
             && f.len() < POOL_MAX
         {
             f.push(v);
         }
     }
+
+    /// The bytes of the buffer the pool would hand out next, read in place (a test's view of the pool's own memory,
+    /// not a copy `give` made): all zero over its last frame's length when the clear ran.
+    #[cfg(test)]
+    pub(crate) fn kept(&self) -> Option<Vec<u8>> {
+        self.free.lock().ok()?.last().cloned()
+    }
+}
+
+/// The cross-owner clear of a buffer the pool keeps: every byte of `b` set to zero, the same bytes `zeroize` cleared,
+/// with one vectorised fill (`memset`) instead of `zeroize`'s one volatile store per byte. In #1231's GET 1 MiB c32 A/B
+/// that byte loop was 20.3 % of the lb's CPU (perf, self time of `give`) and cost 6 % of the throughput. The zeroes
+/// cannot be elided as dead stores: the buffer goes on into the pool, where the next frame's reader takes it, and
+/// `black_box` keeps the optimiser from assuming otherwise.
+fn clear_for_reuse(b: &mut [u8]) {
+    b.fill(0);
+    std::hint::black_box(&*b);
 }
 
 /// The reader's receive timeout: how often a blocked `recv` re-checks whether the session is still listening.

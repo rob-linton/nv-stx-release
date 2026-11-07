@@ -1597,9 +1597,10 @@ fn a_stream_frame_is_wiped_once_dropped_unless_its_consumer_took_it_as_payload()
         .expect("the buffer went back");
     assert_eq!(
         (back.as_ptr(), back.len()),
-        (at, 0),
-        "its own buffer, empty"
+        (at, secret.len()),
+        "its own buffer, holding its frame's length of zeroes until `take` empties it"
     );
+    assert!(back.iter().all(|&b| b == 0));
     let mut body = streams::Body::pooled(pooled(&secret), HEADER_LEN, std::sync::Arc::clone(&pool));
     body.payload();
     drop(body);
@@ -1705,4 +1706,73 @@ fn a_pooled_payload_frame_is_wiped_before_another_stream_can_reuse_its_buffer() 
     let q = recv_frame(&lb, &pool, b.len(), POOL_BUF).expect("recv");
     assert_eq!(q.as_ptr(), at, "B is handed A's buffer");
     assert_eq!(&q[..], &b[..], "B reads exactly its own bytes");
+}
+
+#[test]
+fn a_fill_refused_part_way_leaves_no_byte_of_any_earlier_stream_in_the_pooled_buffer() {
+    // Rule (SEAM-09 INV-TR-05; the XO's order of 8 November 2026 for the 1 MiB win-back): a fill that does not complete
+    // (here a packet over the session's bound, which the kernel still copies into the buffer as far as it fits) leaves
+    // no byte of the stream that used the buffer before, and none of its own, for the next one. DENY: after A's payload
+    // frame and C's refused fill, the buffer the pool keeps is all zero over every byte C wrote (`GIVEN`, the real
+    // `give`'s copy), and A's bytes beyond C's are zero too. ALLOW: B, shorter than both, then reads exactly its bytes
+    let (lb, st) = pair("poolabort");
+    let pool = Arc::new(RecvPool::new());
+    let a = vec![0xA1u8; 20_000];
+    st.send(&a).expect("send");
+    let mut p = recv_frame(&lb, &pool, a.len(), POOL_BUF).expect("recv");
+    let at = p.as_ptr();
+    let mut body = streams::Body::pooled(std::mem::take(&mut *p), HEADER_LEN, Arc::clone(&pool));
+    body.payload();
+    drop(body);
+    let kept = GIVEN
+        .with(|g| g.borrow_mut().take())
+        .expect("A's buffer kept");
+    assert!(kept.iter().all(|&x| x == 0), "A's payload kept for reuse");
+    // C: a 30,000-byte packet over a 4 KiB bound, received into A's buffer and refused part-way
+    let c = vec![0xC3u8; 30_000];
+    st.send(&c).expect("send");
+    assert!(matches!(
+        recv_frame(&lb, &pool, POOL_MIN, POOL_MIN),
+        Err(SeqpacketError::Truncated { len }) if len == c.len()
+    ));
+    let kept = GIVEN
+        .with(|g| g.borrow_mut().take())
+        .expect("C's buffer kept");
+    assert_eq!(kept.len(), c.len(), "the bytes C's fill wrote");
+    assert!(
+        kept.iter().all(|&x| x == 0),
+        "a refused fill's bytes are kept for the next stream"
+    );
+    let b = vec![0x5Bu8; POOL_MIN];
+    st.send(&b).expect("send");
+    let q = recv_frame(&lb, &pool, b.len(), POOL_BUF).expect("recv");
+    assert_eq!(q.as_ptr(), at, "B is handed the same buffer");
+    assert_eq!(&q[..], &b[..], "B reads exactly its own bytes");
+}
+
+#[test]
+fn a_released_buffer_reads_all_zero_through_the_pool_before_reuse() {
+    // Rule (SEAM-09 INV-TR-05; the XO's order of 8 November 2026): the clear must not be optimised away. `GIVEN` is a
+    // copy `give` takes after the clear, so it would show zeroes even if the compiler dropped stores it could prove the
+    // pool never reads back; this reads the pool's own kept buffer in place instead, and `cargo test --release` runs
+    // it with the optimiser on. DENY: every byte the stream wrote reads zero in the memory the pool hands out next.
+    // ALLOW: the pool keeps that very buffer, and `take` hands it out empty with its capacity
+    let pool = RecvPool::new();
+    let mut v = Vec::with_capacity(POOL_BUF);
+    v.extend(std::iter::repeat_n(0xE7u8, POOL_BUF));
+    let at = v.as_ptr();
+    pool.give(v);
+    let kept = pool.kept().expect("the pool keeps the buffer");
+    assert_eq!(kept.len(), POOL_BUF, "every byte the stream wrote");
+    assert!(
+        kept.iter().all(|&x| x == 0),
+        "the pool's own memory is zero before the buffer is reused"
+    );
+    let again = pool.take(POOL_MIN);
+    assert_eq!(
+        (again.as_ptr(), again.len()),
+        (at, 0),
+        "the same buffer, handed out empty"
+    );
+    assert!(again.capacity() >= POOL_BUF);
 }
