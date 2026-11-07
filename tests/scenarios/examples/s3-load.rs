@@ -210,14 +210,15 @@ fn main() -> ExitCode {
             "kind": "s3load.window", "index": w.index, "mode": format!("{:?}", c.mode).to_lowercase(),
             "size": c.size, "concurrency": c.concurrency, "credited_bytes": w.tally.credited_bytes,
             "credited_objects": w.tally.credited_objects, "acked_bytes": w.acked_bytes, "refused": w.tally.refused,
-            "gb_per_s": w.gb_per_s, "p50_ms": w.p50_ms, "p99_ms": w.p99_ms,
+            "gb_per_s": w.gb_per_s, "prorated_bytes": w.prorated_bytes, "prorated_gb_per_s": w.prorated_gb_per_s,
+            "p50_ms": w.p50_ms, "p99_ms": w.p99_ms,
             "t_start_unix": w.t_start_unix, "t_end_unix": w.t_end_unix,
         }), &w.tally));
     }
     lines.push(with_transport(serde_json::json!({
         "kind": "s3load.summary", "mode": format!("{:?}", c.mode).to_lowercase(), "size": c.size,
         "concurrency": c.concurrency, "seed": c.seed, "content": c.content.to_string(), "cuobject": t_direct,
-        "credited_bytes": r.total.credited_bytes,
+        "credited_bytes": r.total.credited_bytes, "prorated_bytes": r.prorated_bytes,
         "credited_objects": r.total.credited_objects, "refused": r.total.refused, "warmup_ops": r.warmup_ops,
         "late_ops": r.late_ops, "first_completion_ms": r.first_completion_ms, "connects": r.connects, "readback_checked": r.readback_checked, "readback_failed": r.readback_failed,
         "product_failure": r.product_failure,
