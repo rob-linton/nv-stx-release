@@ -602,6 +602,9 @@ pub(crate) struct Redeemed {
     pub(crate) leaf_sha256: [u8; 32],
     /// The desired-state key's SPKI DER.
     pub(crate) desired_state_key: Vec<u8>,
+    /// The body's `alg.desired_state_sig` (bounded ASCII graphic), recorded in the audit (SEAM-23 INV-CON-48). Its
+    /// `alg.credential_sig` is [`CREDENTIAL_SIG_ALG`] by the checks.
+    pub(crate) alg_desired_state: String,
 }
 
 impl fmt::Debug for Redeemed {
@@ -859,6 +862,7 @@ pub(crate) fn check_redeemed(body: &[u8], e: &RedeemExpect<'_>) -> Result<Redeem
         not_after: facts.not_after,
         leaf_sha256: facts.leaf_sha256,
         desired_state_key: desired,
+        alg_desired_state: b.alg.desired_state_sig,
     })
 }
 

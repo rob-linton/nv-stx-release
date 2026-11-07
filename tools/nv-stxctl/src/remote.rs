@@ -6,7 +6,9 @@
 //! - `node footprint` (EX-D0-11): the node's core footprint report, `GET /v1/system/footprint`;
 //! - `plugins upload <file.nvx> [--resume <upload_id>]` (S1.7 PR-3, [`upload`]): reserve, send the missing chunks,
 //!   complete, then wait for the verification;
-//! - `plugins uploads show <upload_id>` and `plugins uploads delete <upload_id>`.
+//! - `plugins uploads show <upload_id>` and `plugins uploads delete <upload_id>`;
+//! - `console bindings show <binding_id>` (S1.9 slice 3): the card's console binding,
+//!   `GET /v1/system/console-bindings/{binding_id}` (SEAM-17 §3.17.2's interim view; node administrators only).
 //!
 //! - `--token-file` holds a session's access token (`nvx1a_...`), the one line a login printed. A token is a secret,
 //!   so it is read only from a file of mode 0600 (SEAM-17 §3.24.1, INV-MGT-37), and never from argv. Without it the
@@ -37,10 +39,11 @@ use nv_stx_errors::map::problem::Problem;
 use nv_stx_errors::{Effect, ErrorKind};
 use nv_stx_identity::cert::pem_certificates;
 use nv_stx_identity::tls::mgmt::{MgmtPin, mgmt_client_config};
+use nv_stx_mgmt_api::console::CONSOLE_BINDINGS_PATH;
 use nv_stx_mgmt_api::footprint::FOOTPRINT_PATH;
 use nv_stx_mgmt_api::health::{HEALTH_PATH, RequestError, get_request};
 use nv_stx_mgmt_api::package::UploadClient;
-use nv_stx_types::id::PackageUploadId;
+use nv_stx_types::id::{ConsoleBindingId, PackageUploadId};
 use rustls::pki_types::ServerName;
 use rustls::{ClientConnection, StreamOwned};
 
@@ -49,7 +52,8 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl --endpoint https://<host>[:<por
      commands: health show\n          \
      plugins upload <file.nvx> [--resume <upload_id>]\n          \
      plugins uploads show <upload_id>\n          \
-     plugins uploads delete <upload_id>";
+     plugins uploads delete <upload_id>\n          \
+     console bindings show <binding_id>";
 /// Exit 2: usage or request invalid.
 pub(crate) const EXIT_USAGE: u8 = 2;
 /// Exit 1: internal or unexpected.
@@ -79,6 +83,8 @@ pub(crate) enum Command {
     UploadShow(String),
     /// `plugins uploads delete <upload_id>`.
     UploadDelete(String),
+    /// `console bindings show <binding_id>` (S1.9 slice 3): `GET /v1/system/console-bindings/{binding_id}`.
+    BindingShow(String),
 }
 
 /// One remote command.
@@ -117,6 +123,13 @@ pub(crate) fn parse_endpoint(url: &str) -> Option<(String, u16)> {
         }
     };
     (!host.is_empty() && port != 0).then(|| (host.to_owned(), port))
+}
+
+/// A console-binding ID argument: the canonical SEAM-02 `cb_…` text only, so it can never reshape the path.
+fn binding_id(s: &str) -> Result<String, String> {
+    ConsoleBindingId::parse_text(s)
+        .map(|_| s.to_owned())
+        .map_err(|_| format!("{s} is not a console-binding ID (cb_…)"))
 }
 
 /// An upload ID argument: the canonical SEAM-02 `pu_…` text only.
@@ -163,11 +176,12 @@ pub(crate) fn parse_argv(argv: &[&str]) -> Result<Remote, String> {
         },
         (["plugins", "uploads", "show", id], None) => Command::UploadShow(upload_id(id)?),
         (["plugins", "uploads", "delete", id], None) => Command::UploadDelete(upload_id(id)?),
+        (["console", "bindings", "show", id], None) => Command::BindingShow(binding_id(id)?),
         (_, Some(_)) => return Err("--resume belongs to `plugins upload` only".to_owned()),
         _ => {
             return Err(
-                "the commands are `health show`, `node footprint`, `plugins upload <file.nvx> [--resume <upload_id>]` and \
-                 `plugins uploads show|delete <upload_id>`"
+                "the commands are `health show`, `node footprint`, `plugins upload <file.nvx> [--resume <upload_id>]`, \
+                 `plugins uploads show|delete <upload_id>` and `console bindings show <binding_id>`"
                     .to_owned(),
             );
         }
@@ -400,6 +414,15 @@ pub(crate) fn run(r: &Remote, out: &mut impl Write, err: &mut impl Write) -> u8 
         ),
         Command::UploadShow(id) => (client.session(id), false),
         Command::UploadDelete(id) => (client.delete(id), true),
+        Command::BindingShow(id) => (
+            get_request(
+                &format!("{CONSOLE_BINDINGS_PATH}/{id}"),
+                &host,
+                token.as_deref(),
+                USER_AGENT,
+            ),
+            false,
+        ),
         Command::Upload { file, resume } => {
             return upload::run(r, pin, &client, file, resume.as_deref(), out, err);
         }

@@ -164,6 +164,8 @@ impl Redeem {
 pub(crate) enum Tweak {
     /// The conforming `200`.
     Good,
+    /// A conforming `200` whose `alg.desired_state_sig` names another algorithm (`ed25519`).
+    DesiredAlgOther,
     /// `binding_generation` = g + the delta (the chain stays for g).
     BodyG(i64),
     /// A chain issued for another node.
@@ -347,7 +349,10 @@ impl Pki {
             "credential_chain_der_b64": chain.iter().map(|c| b64(c)).collect::<Vec<_>>(),
             "credential_not_after": Rfc3339Millis::from_unix_millis(not_after * 1000).unwrap().as_str(),
             "desired_state_key_spki_b64": b64(&desired),
-            "alg": {"credential_sig": CREDENTIAL_SIG_ALG, "desired_state_sig": "ecdsa-p256-sha256"},
+            "alg": {
+                "credential_sig": CREDENTIAL_SIG_ALG,
+                "desired_state_sig": if t == Tweak::DesiredAlgOther { "ed25519" } else { "ecdsa-p256-sha256" },
+            },
             "channel_url": format!("{origin}/v1/system/registered-devices/{}/channel", seen.node_id.to_text()),
             "channel_params": {},
         });

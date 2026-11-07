@@ -796,6 +796,12 @@ pub struct ConBindingActivated {
     /// At least 1: the MK `KeyEpoch` at activation (`0x8021` key 8).
     #[prost(uint64, tag = "12")]
     pub key_epoch: u64,
+    /// 1-64 ASCII graphic bytes: the success body's `alg.credential_sig` (SEAM-23 INV-CON-48).
+    #[prost(string, tag = "13")]
+    pub alg_credential: String,
+    /// 1-64 ASCII graphic bytes: the success body's `alg.desired_state_sig` (SEAM-23 INV-CON-48).
+    #[prost(string, tag = "14")]
+    pub alg_desired_state: String,
 }
 
 /// `ConBindingRemoved` (SEAM-23 §3.5.1).

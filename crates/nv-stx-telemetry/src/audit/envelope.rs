@@ -759,7 +759,11 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
             ensure(c.console_role <= 1, "details.console_role")?;
             ensure(c.credential_not_after >= 1, "details.credential_not_after")?;
             ensure(c.leaf_sha256.len() == 32, "details.leaf_sha256")?;
-            ensure(c.key_epoch >= 1, "details.key_epoch")
+            ensure(c.key_epoch >= 1, "details.key_epoch")?;
+            let alg =
+                |s: &str| (1..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_graphic());
+            ensure(alg(&c.alg_credential), "details.alg_credential")?;
+            ensure(alg(&c.alg_desired_state), "details.alg_desired_state")
         }
         Details::ConBindingRemoved(c) => {
             ensure(id16(&c.binding_id), "details.binding_id")?;

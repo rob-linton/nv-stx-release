@@ -161,6 +161,9 @@ pub(crate) struct Activated {
     pub(crate) credential_not_after: u64,
     pub(crate) leaf_sha256: [u8; 32],
     pub(crate) key_epoch: u64,
+    /// The success body's `alg.credential_sig` and `alg.desired_state_sig` (SEAM-23 INV-CON-48).
+    pub(crate) alg_credential: String,
+    pub(crate) alg_desired_state: String,
 }
 
 /// What `con.binding.removed` (0x000B0003) records of one failed claim (slice 3b).
@@ -261,6 +264,8 @@ pub(crate) fn activated_event(
             credential_not_after: a.credential_not_after,
             leaf_sha256: a.leaf_sha256.to_vec(),
             key_epoch: a.key_epoch,
+            alg_credential: a.alg_credential.clone(),
+            alg_desired_state: a.alg_desired_state.clone(),
         }),
     )
 }
@@ -425,6 +430,8 @@ mod tests {
             credential_not_after: 1_762_604_800,
             leaf_sha256: leaf,
             key_epoch: 3,
+            alg_credential: "ecdsa-p256-sha256".to_owned(),
+            alg_desired_state: "ecdsa-p256-sha256".to_owned(),
         }
     }
 
@@ -468,6 +475,19 @@ mod tests {
             },
             Activated {
                 key_epoch: 0,
+                ..activated()
+            },
+            // SEAM-23 INV-CON-48: an algorithm name is 1-64 ASCII graphic bytes
+            Activated {
+                alg_credential: String::new(),
+                ..activated()
+            },
+            Activated {
+                alg_desired_state: "ecdsa p256".to_owned(),
+                ..activated()
+            },
+            Activated {
+                alg_desired_state: "a".repeat(65),
                 ..activated()
             },
         ] {
