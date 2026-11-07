@@ -54,6 +54,10 @@
 //! the agent's runtime after a durable activation, and at start ([`ConsoleHost::resume`]) for the binding already
 //! active with key 15 `channel_enabled`. A newer activation replaces it; dropping the host ends it. The view's `channel`
 //! is `connected` or `disconnected` for an active binding (in memory, from the task), `disabled` otherwise.
+//!
+//! S1.9 C2c (owner ruling RN-7, card half): the channel task renews the credential ([`renew`]) and re-reads the binding
+//! from the journal before every attempt, so a durable renewal is dialled at once with the new credential. The view's
+//! `credential_generation` (RN-8) is the latest `0x8021`'s key 7.
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -100,6 +104,7 @@ use super::listener::OsEntropy;
 use super::local::{ClaimHost, MAX_BODY_BYTES, Refusal};
 use super::package::idempotency_key;
 use super::session::{Answer, Head, read_body};
+use renew::RenewStore;
 
 /// The most remembered replays (SEAM-20 OD-ERR-06's node-journal capacity, 1,024 records).
 pub(crate) const MAX_REPLAYS: usize = 1024;
@@ -244,6 +249,34 @@ fn tls_pin(b: &ConsoleBinding) -> Option<TlsConsolePin> {
         }),
         TrustRef::Provisioned => None,
     }
+}
+
+/// What the channel dials for the `active` binding `b` on `node` (keys 2-10 and 13), or `None` for a binding without
+/// a pinned trust, an established part or non-zero generations.
+fn channel_target(
+    b: &ConsoleBinding,
+    node: NodeId,
+    journal_high_seq: u64,
+) -> Option<ChannelTarget> {
+    let e = b.established.as_ref()?;
+    Some(ChannelTarget {
+        binding_id: b.binding_id,
+        node_id: node,
+        console_id: e.console_id,
+        console_url: b.console_url.clone(),
+        pin: tls_pin(b)?,
+        g: std::num::NonZeroU64::new(b.binding_generation)?,
+        credential_generation: std::num::NonZeroU64::new(e.credential_generation)?,
+        credential_not_after: e.credential_not_after,
+        delegation_revision: e.delegation_revision,
+        key_epoch: e.key_epoch,
+        chain: e
+            .credential_chain
+            .iter()
+            .map(|d| rustls::pki_types::CertificateDer::from(d.clone()))
+            .collect(),
+        journal_high_seq,
+    })
 }
 
 /// The MK's current `KeyEpoch` (SEAM-13 `IdentityFloors`), read for the create body and the seal's AAD.
@@ -393,26 +426,7 @@ impl ConsoleHost {
         if b.state != BindingState::Active || !b.channel_enabled {
             return;
         }
-        let target = b.established.as_ref().and_then(|e| {
-            Some(ChannelTarget {
-                binding_id: b.binding_id,
-                node_id: node,
-                console_id: e.console_id,
-                console_url: b.console_url.clone(),
-                pin: tls_pin(b)?,
-                g: std::num::NonZeroU64::new(b.binding_generation)?,
-                credential_generation: std::num::NonZeroU64::new(e.credential_generation)?,
-                delegation_revision: e.delegation_revision,
-                key_epoch: e.key_epoch,
-                chain: e
-                    .credential_chain
-                    .iter()
-                    .map(|d| rustls::pki_types::CertificateDer::from(d.clone()))
-                    .collect(),
-                journal_high_seq,
-            })
-        });
-        let Some(target) = target else {
+        let Some(target) = channel_target(b, node, journal_high_seq) else {
             tracing::warn!(
                 binding_generation = b.binding_generation,
                 "nvcc/1 channel: the active binding has no pinned trust or generations; not dialled"
@@ -420,11 +434,19 @@ impl ConsoleHost {
             return;
         };
         let state = Arc::new(ChannelState::default());
+        // S1.9 C2c: the task re-reads the binding and installs renewals through the journal, never through the host
+        let renew = Arc::new(RenewStore::new(
+            Arc::clone(&self.journal),
+            Arc::clone(&self.keys),
+            self.origin,
+            self.wall_origin_ms,
+        ));
         let task = self.handle.spawn(console_channel::run(
             target,
             Arc::clone(&self.keys),
             self.channel_timing,
             Arc::clone(&state),
+            renew,
         ));
         *slot = Some(Channel {
             binding_id: b.binding_id,
@@ -1453,6 +1475,8 @@ pub(crate) async fn route<S: AsyncRead + Unpin>(
     };
     ConsoleHost::register(c, session.principal_id, &key, &body).await
 }
+
+pub(crate) mod renew;
 
 #[cfg(test)]
 mod tests;
