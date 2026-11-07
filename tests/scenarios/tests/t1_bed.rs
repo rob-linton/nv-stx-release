@@ -126,6 +126,18 @@ fn the_schedule_follows_a2_4_and_cuts_in_the_pre_registered_order() {
     };
     assert_eq!(pre(20.0), ["tier2-5w", "tier3"]);
     assert_eq!(pre(29.0), ["tier2", "tier3"]);
+    // pilot review HIGH-1: with Tier 4 fixed the re-plan is not monotonic (5 min of preflight, r4's 5.2 at the stage
+    // step, cuts the profile window alone), so every preflight of 0-27 min must keep the full stage-A set
+    let full = py("import t1_bed_run as m; from t1_bed import plan; \
+         print(json.dumps([e / 10 for e in range(0, 400) \
+         if ({c.split(' ')[0] for c in plan(180, e / 10, {'preflight'})['cuts']} <= m.STAGE_A_PAIR_CUTS) \
+         != (e <= 270)]))");
+    assert_eq!(
+        full,
+        json!([]),
+        "the full stage-A set exactly up to 27.0 min"
+    );
+    assert_eq!(pre(5.0), ["profile", "tier3"]);
     // the closing reserve is never spent: every plan that runs ends with the 20 min closing step
     for cap in [142.0, 170.0, 180.0, 220.0, 230.0] {
         let s = p(cap)["steps"].as_array().unwrap().clone();
