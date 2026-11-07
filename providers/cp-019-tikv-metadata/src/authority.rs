@@ -1247,6 +1247,40 @@ struct Phases {
     apply_us: u64,
 }
 
+/// `fenced_keys`' answer: `k`'s key, the NamespaceFence key, and the read set.
+type FencedKeys = (Vec<u8>, Vec<u8>, Vec<Vec<u8>>);
+
+/// Runs `a` and `b` concurrently on the calling task and returns both outputs (D37 cut 5a; no `futures` crate and no
+/// tokio `macros` feature in CP-019).
+async fn join2<A: core::future::Future, B: core::future::Future>(
+    a: A,
+    b: B,
+) -> (A::Output, B::Output) {
+    let (mut a, mut b) = (core::pin::pin!(a), core::pin::pin!(b));
+    let (mut ra, mut rb) = (None, None);
+    core::future::poll_fn(move |cx| {
+        if ra.is_none()
+            && let core::task::Poll::Ready(v) = a.as_mut().poll(cx)
+        {
+            ra = Some(v);
+        }
+        if rb.is_none()
+            && let core::task::Poll::Ready(v) = b.as_mut().poll(cx)
+        {
+            rb = Some(v);
+        }
+        match (ra.take(), rb.take()) {
+            (Some(x), Some(y)) => core::task::Poll::Ready((x, y)),
+            (x, y) => {
+                ra = x;
+                rb = y;
+                core::task::Poll::Pending
+            }
+        }
+    })
+    .await
+}
+
 fn us_since(t: Instant) -> u64 {
     u64::try_from(t.elapsed().as_micros()).unwrap_or(u64::MAX)
 }
@@ -1440,6 +1474,66 @@ impl TikvTxn<'_> {
             self.locked.insert(key.clone(), got.clone());
         }
         got.map(|bytes| decode::<R>(&self.scope, &key, &bytes))
+            .transpose()
+    }
+
+    /// The keys one `lock_ahead` request locks, in its order: each of `keys` this transaction does not hold yet, then
+    /// its S6 B1 lease row, and after the first key the `Guard::NoWriterLock` keys declared so far.
+    fn ahead_keys(&self, keys: &[&dyn RecordKey]) -> Result<Vec<Vec<u8>>, MdError> {
+        // SEAM-03 INV-MD-02: every key is built under this transaction's scope by its typed builder
+        let mut fresh = Vec::with_capacity(2 * keys.len() + self.absent.len());
+        for (i, k) in keys.iter().enumerate() {
+            let key = k.encode(&self.scope)?;
+            // D37 cut 3, S6 B1 (q40 B): a leased key's lease row joins the same request, right after its key, so the
+            // commit that writes the key revokes from a row it already holds (read under this lock, as the commit's
+            // own locking read would) and takes no lock request of its own
+            let row = crate::read_lease::lease_key(&key);
+            // D37 cut 4: the keys `Guard::NoWriterLock` has required absent so far join the same request, right after
+            // the caller's first key (a publication's head stays the primary lock and first in the lock order, and its
+            // outbox head stays last). `apply` still refuses a present one from the value read here (SEAM-03
+            // INV-MD-16), and a guard declared after this call is locked at commit, as before
+            let guarded = if i == 0 {
+                self.absent.clone()
+            } else {
+                Vec::new()
+            };
+            for k in core::iter::once(key).chain(row).chain(guarded) {
+                if !self.locked.contains_key(&k) && !fresh.contains(&k) {
+                    fresh.push(k);
+                }
+            }
+        }
+        Ok(fresh)
+    }
+
+    /// `get_fenced`'s keys: `k`'s, the scope's NamespaceFence key, and the read set (the fence, then `k` unless it is
+    /// the fence itself).
+    fn fenced_keys<R: Record>(&self, k: &R::Key) -> Result<FencedKeys, MdError> {
+        let key = k.encode(&self.scope)?;
+        let fence_key = NamespaceFenceKey.encode(&self.scope)?;
+        let mut read = vec![fence_key.clone()];
+        if key != fence_key {
+            read.push(key.clone());
+        }
+        Ok((key, fence_key, read))
+    }
+
+    /// `get_fenced`'s answer from one read of its keys: the fence admits `expected` (SEAM-06 INV-LK-04) or the read is
+    /// refused with no record, then `k`'s record through the §3.5 owner check.
+    fn fenced_answer<R: Record>(
+        &self,
+        got: &std::collections::HashMap<Vec<u8>, Vec<u8>>,
+        key: &[u8],
+        fence_key: &[u8],
+        expected: NamespaceEpoch,
+    ) -> Result<Option<Versioned<R>>, MdError> {
+        let fence = got
+            .get(fence_key)
+            .map(|bytes| decode::<NamespaceFence>(&self.scope, fence_key, bytes))
+            .transpose()?;
+        fence_admits(fence.as_ref().map(|f| &f.record), expected)?;
+        got.get(key)
+            .map(|bytes| decode::<R>(&self.scope, key, bytes))
             .transpose()
     }
 
@@ -1719,32 +1813,44 @@ impl GuardedTxn for TikvTxn<'_> {
     }
 
     async fn lock_ahead(&mut self, keys: &[&dyn RecordKey]) -> Result<(), MdError> {
-        // SEAM-03 INV-MD-02: every key is built under this transaction's scope by its typed builder
-        let mut fresh = Vec::with_capacity(2 * keys.len() + self.absent.len());
-        for (i, k) in keys.iter().enumerate() {
-            let key = k.encode(&self.scope)?;
-            // D37 cut 3, S6 B1 (q40 B): a leased key's lease row joins the same request, right after its key, so the
-            // commit that writes the key revokes from a row it already holds (read under this lock, as the commit's
-            // own locking read would) and takes no lock request of its own
-            let row = crate::read_lease::lease_key(&key);
-            // D37 cut 4: the keys `Guard::NoWriterLock` has required absent so far join the same request, right after
-            // the caller's first key (a publication's head stays the primary lock and first in the lock order, and its
-            // outbox head stays last). `apply` still refuses a present one from the value read here (SEAM-03
-            // INV-MD-16), and a guard declared after this call is locked at commit, as before
-            let guarded = if i == 0 {
-                self.absent.clone()
-            } else {
-                Vec::new()
-            };
-            for k in core::iter::once(key).chain(row).chain(guarded) {
-                if !self.locked.contains_key(&k) && !fresh.contains(&k) {
-                    fresh.push(k);
-                }
-            }
-        }
+        let fresh = self.ahead_keys(keys)?;
         // one request in the caller's order (the client splits it by region); the later locking reads of these keys
         // and `apply`'s check are answered from `locked`
         self.lock_batch(fresh).await
+    }
+
+    async fn get_fenced_lock_ahead<R: Record>(
+        &mut self,
+        k: &R::Key,
+        expected: NamespaceEpoch,
+        keys: &[&dyn RecordKey],
+    ) -> Result<Option<Versioned<R>>, MdError> {
+        let (key, fence_key, read) = self.fenced_keys::<R>(k)?;
+        let fresh = self.ahead_keys(keys)?;
+        // D37 cut 5a: the fenced read goes on a snapshot of its own at this transaction's start timestamp, the same
+        // view `get_fenced`'s transactional read has (SEAM-06 INV-LK-04 unchanged), concurrently with the lock
+        // request: one round trip instead of two. The snapshot is read-only and takes no lock
+        let snap = {
+            let (owner, ts) = (self.owner, self.txn.start_timestamp());
+            async move {
+                let t = Instant::now();
+                let mut s = owner.client.snapshot(ts, TikvAuthority::snapshot_options());
+                let got = s.batch_get(read).await.map(|pairs| {
+                    pairs
+                        .map(|tikv_client::KvPair(k, v)| (Vec::<u8>::from(k), v))
+                        .collect::<std::collections::HashMap<Vec<u8>, Vec<u8>>>()
+                });
+                (got, t)
+            }
+        };
+        let ((got, t), locked) = join2(snap, self.lock_batch(fresh)).await;
+        self.phases.note(false, t);
+        let got = got.map_err(|e| map_client_error(&e, None))?;
+        // the fence and the record are checked exactly as `get_fenced` checks them, before the lock outcome: a
+        // refused fence is the answer even when the locks were taken (the caller rolls back)
+        let r = self.fenced_answer::<R>(&got, &key, &fence_key, expected)?;
+        locked?;
+        Ok(r)
     }
 
     fn put<R: Record>(&mut self, k: &R::Key, v: &R) -> Result<(), MdError> {
@@ -1805,12 +1911,7 @@ impl GuardedTxn for TikvTxn<'_> {
     ) -> Result<Option<Versioned<R>>, MdError> {
         // SEAM-06 INV-LK-04: the epoch is rechecked inside the publication from the same snapshot read as `k`: one
         // round trip for both keys, and the fence is never locked (D36). Residual as `Guard::NamespaceEpoch`'s
-        let key = k.encode(&self.scope)?;
-        let fence_key = NamespaceFenceKey.encode(&self.scope)?;
-        let mut keys = vec![fence_key.clone()];
-        if key != fence_key {
-            keys.push(key.clone());
-        }
+        let (key, fence_key, keys) = self.fenced_keys::<R>(k)?;
         let t = Instant::now();
         let got: std::collections::HashMap<Vec<u8>, Vec<u8>> = self
             .txn
@@ -1820,14 +1921,7 @@ impl GuardedTxn for TikvTxn<'_> {
             .map(|tikv_client::KvPair(k, v)| (Vec::<u8>::from(k), v))
             .collect();
         self.phases.note(false, t);
-        let fence = got
-            .get(&fence_key)
-            .map(|bytes| decode::<NamespaceFence>(&self.scope, &fence_key, bytes))
-            .transpose()?;
-        fence_admits(fence.as_ref().map(|f| &f.record), expected)?;
-        got.get(&key)
-            .map(|bytes| decode::<R>(&self.scope, &key, bytes))
-            .transpose()
+        self.fenced_answer::<R>(&got, &key, &fence_key, expected)
     }
 
     async fn outbox_after(
