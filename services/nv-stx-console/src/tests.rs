@@ -290,4 +290,5 @@ mod dev;
 mod enroll;
 mod grants;
 mod keys;
+mod registry;
 mod restart;

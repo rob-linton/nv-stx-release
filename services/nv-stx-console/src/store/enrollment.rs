@@ -4,6 +4,8 @@
 //! the public certificate chain of its management credential, never a private key (WP-D0-09 PR 3a). WP-D1-01 T1 adds the PDK
 //! role's `dev_session` family (SEAM-23 §3.20.1, §3.24; shape SEAM-17 §3.18.5).
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use super::{
@@ -127,6 +129,29 @@ pub(crate) struct RegisteredDevice {
     /// window, gets the stored chain again).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) last_renew_operation_key: Option<String>,
+    /// Selection labels (SEAM-23 §3.15.1 `labels`, at most 32): scheduling and selection only, never authority
+    /// (INV-CON-26). Absent from older records and left out of the JSON while empty, so those encode unchanged.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) labels: BTreeMap<String, String>,
+    /// The device's groups, `gp_…` (§3.15.1 `groups`, at most 32, sorted): selection only, like `labels`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) groups: Vec<String>,
+    /// The record's revision for `If-Match` (§3.15.1 `revision`, ETag `"r<n>"`): 0 in a record no PATCH has written,
+    /// read as 1 ([`RegisteredDevice::revision`]); left out of the JSON while 0.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub(crate) revision: u64,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde's skip_serializing_if passes a reference
+const fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
+impl RegisteredDevice {
+    /// The revision `If-Match` compares: at least 1.
+    pub(crate) const fn revision(&self) -> u64 {
+        if self.revision == 0 { 1 } else { self.revision }
+    }
 }
 
 /// SEAM-17 §3.18.5's session states.
@@ -563,7 +588,6 @@ impl Enrollment {
         self.sessions.iter().find(|x| x.id == id)
     }
 
-    /// The registered device `node_id`.
     /// The enrollment grant `eg_…`.
     pub(crate) fn grant(&self, id: &str) -> Option<&EnrollmentGrant> {
         self.grants.iter().find(|g| g.id == id)
@@ -576,6 +600,7 @@ impl Enrollment {
             .find(|g| g.grant_sha256_hex == sha256_hex)
     }
 
+    /// The registered device `node_id`.
     pub(crate) fn device(&self, node_id: &str) -> Option<&RegisteredDevice> {
         self.devices.iter().find(|d| d.node_id == node_id)
     }

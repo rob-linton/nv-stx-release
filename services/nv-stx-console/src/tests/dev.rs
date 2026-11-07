@@ -48,7 +48,7 @@ const SSH_KEY_CANARY: &str = "canary-ssh-private-key-0c9d5e";
 const SSH_PASSWORD_CANARY: &str = "canary-ssh-password-4a7f21";
 use crate::{TLS_CERT_FILE, init, prepare};
 
-fn device(node: &str, actions: &[&str]) -> RegisteredDevice {
+pub(super) fn device(node: &str, actions: &[&str]) -> RegisteredDevice {
     RegisteredDevice {
         node_id: node.to_owned(),
         mk_spki_hex: "00".repeat(91),
@@ -67,6 +67,9 @@ fn device(node: &str, actions: &[&str]) -> RegisteredDevice {
         previous_leaf_sha256_hex: None,
         overlap_until_unix_ms: None,
         last_renew_operation_key: None,
+        labels: std::collections::BTreeMap::new(),
+        groups: Vec::new(),
+        revision: 0,
     }
 }
 
