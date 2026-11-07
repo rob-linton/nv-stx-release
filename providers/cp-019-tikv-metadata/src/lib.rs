@@ -28,6 +28,8 @@ pub mod bed_source;
 /// CreateBucket and DeleteBucket metadata, the two `BucketAdmin` transactions (SEAM-03 §3.6.1, 0.32).
 pub mod bucket_admin;
 pub mod client;
+/// MVCC GC coordination: the broker instance lease and the one fenced safe-point coordinator (SEAM-03 §3.14).
+pub mod gc_safepoint;
 pub mod lb_adapter;
 /// CreatePrincipal metadata: a principal mirror row and its first S3 credential in one transaction (S1.14 task 3).
 pub mod principal_admin;

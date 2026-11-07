@@ -53,6 +53,11 @@
 //! - S26 (D37 cut 5b, the first lock at the start timestamp): a publication whose first lock meets a head written after
 //!   its start timestamp locks the newer head (revision 1, after the lock batch's retry), never the stale view, and
 //!   commits at revision 2. S17-S19 count one timestamp fewer per publication.
+//! - S24 (SEAM-03 §3.14, the MVCC GC coordination; test-doubles builds; last, because its GC call cleans up locks
+//!   keyspace-wide): an in-flight leased transaction holds the safe point back and its lock survives the GC call
+//!   (DENY); an idle deployment advances to `ts(now - min_mvcc_history)` (ALLOW); a read pinned below the safe point
+//!   is `MD_SNAPSHOT_TOO_OLD` and a fresh one reads; a lost coordinator epoch writes nothing; a lapsed broker lease is
+//!   fenced and its broker refuses every new transaction (DENY).
 
 use std::time::{Duration, Instant};
 
@@ -2554,8 +2559,8 @@ pub(crate) async fn run(
         "s23_fenced_read_with_locks",
         s23_fenced_read_with_locks(auth, raw).await,
     ));
-    // S27 last: it runs after S18's split (head and version families in two regions, so a publication is not
-    // one-phase), and its crash cases wait out lock TTLs on fresh scopes, longer than the shared scope's deadline
+    // S27 after S18's split (head and version families in two regions, so a publication is not one-phase); its crash
+    // cases wait out lock TTLs on fresh scopes, longer than the shared scope's deadline
     #[cfg(feature = "test-doubles")]
     if let Some(p) = probe {
         out.push((
@@ -2563,7 +2568,193 @@ pub(crate) async fn run(
             s27_async_commit(auth, &|| scope(1, 2), bucket, p).await,
         ));
     }
+    // S24 last, after S27: its GC call cleans up locks across the whole keyspace (S27's crash cases are done by then)
+    // and moves PD's GC safe point to about now
+    #[cfg(feature = "test-doubles")]
+    out.push(("s24_mvcc_safe_point", s24_mvcc_safe_point(raw, &a).await));
     out
+}
+
+/// S24 (SEAM-03 §3.14, WP-D3-02 task 3; XO GO of 8 November 2026): the broker instance lease and the GC coordinator on
+/// a real TiKV/PD, at test timings (`min_mvcc_history` 2 s, TTL 6 s). In order:
+/// - DENY (in-flight): a pessimistic transaction of the leased broker that wrote a key holds the safe point below its
+///   start timestamp, and its lock survives the coordinator's GC call (`cleanup_locks` below the safe point): it
+///   commits and its value reads back.
+/// - ALLOW (idle): with nothing open, the next advancement moves the safe point to `ts(now - min_mvcc_history)`, the
+///   GC call answers OK or PD-newer, and the recorded SafePoint is that value.
+/// - DENY/ALLOW (reads, OD-MD-35): a snapshot pinned at a timestamp the safe point passed is `MD_SNAPSHOT_TOO_OLD`; a
+///   fresh one reads.
+/// - DENY (lost epoch): a second instance takes the coordinator lease after the first one's lapses; the first one's
+///   advancement at its old epoch writes nothing (the SafePoint revision is unchanged).
+/// - DENY (expiry): the first broker's lease, left unrenewed past expiry + grace, is fenced by the new coordinator; its
+///   next renewal is `MD_LEASE_FENCED` and the broker refuses every new transaction.
+#[cfg(feature = "test-doubles")]
+async fn s24_mvcc_safe_point(raw: &TransactionClient, a: &MetadataScope) -> Result<(), String> {
+    use nv_stx_cp_019_tikv_metadata::gc_safepoint::{
+        BrokerLease, GcConfig, GcCoordinator, Renewed, Tick, physical_ms, ts_at_ms,
+    };
+    use nv_stx_metadata::authority::{MetadataAuthority, ReadSnapshot};
+    use nv_stx_metadata::records::deployment_gc::{self as dg, GcCallOutcome, SafePoint};
+    use tikv_client::TimestampExt;
+
+    let history = Duration::from_secs(2);
+    let cfg = GcConfig::for_test(history, Duration::from_secs(6));
+    let code = |e: MdError| format!("{:?}", e.code());
+    let lease = BrokerLease::new(cfg).map_err(code)?;
+    let auth = TikvAuthority::new(raw.clone()).with_gc_lease(lease.clone());
+    let read_sp = || async {
+        let ts = raw.current_timestamp().await.map_err(|e| e.to_string())?;
+        let mut s = raw.snapshot(ts, TransactionOptions::new_optimistic().read_only());
+        let k = dg::safe_point_key().map_err(|e| format!("{e:?}"))?;
+        match s.get(k.clone()).await.map_err(|e| e.to_string())? {
+            Some(v) => dg::decode_record::<SafePoint>(&k, &v)
+                .map(Some)
+                .map_err(|e| format!("SafePoint: {e:?}")),
+            None => Ok(None),
+        }
+    };
+    // DENY: nothing starts before the lease is registered
+    if auth.read_snapshot(a, None).await.is_ok() {
+        return Err("a snapshot opened before the broker lease was registered".into());
+    }
+    match auth.renew_gc_lease().await {
+        Some(Ok(Renewed::Registered { .. })) => {}
+        r => {
+            return Err(format!(
+                "registration: {:?}",
+                r.map(|x| x.map_err(|e| e.code()))
+            ));
+        }
+    }
+    // the pinned timestamp the later read DENY uses (its snapshot dropped at once)
+    let pinned = {
+        let s = auth.read_snapshot(a, None).await.map_err(code)?;
+        s.read_ts()
+    };
+    // DENY (in-flight): an old pessimistic transaction with a lock
+    let (mut old, guard) = auth.begin_raw_in_lease_for_test().await.map_err(code)?;
+    let old_ts = old.start_timestamp().version();
+    let probe_key = b"\xFEnvstx-s24/in-flight".to_vec();
+    old.put(probe_key.clone(), b"held".to_vec())
+        .await
+        .map_err(|e| e.to_string())?;
+    tokio::time::sleep(history + Duration::from_secs(1)).await;
+    auth.renew_gc_lease()
+        .await
+        .ok_or("no lease")?
+        .map_err(code)?;
+    let c1 = GcCoordinator::new(lease.instance(), cfg);
+    let (e1, sp1, gc1) = match auth.gc_tick(&c1).await {
+        Tick::Advanced {
+            epoch,
+            safe_point,
+            gc,
+            ..
+        } => (epoch, safe_point, gc),
+        t => return Err(format!("first tick: {t:?}")),
+    };
+    if sp1 >= old_ts || sp1 == 0 {
+        return Err(format!(
+            "safe point {sp1} not below the in-flight start {old_ts}"
+        ));
+    }
+    if !matches!(gc1, Some(GcCallOutcome::Ok | GcCallOutcome::PdNewer)) {
+        return Err(format!("first GC call: {gc1:?}"));
+    }
+    old.commit()
+        .await
+        .map_err(|e| format!("the in-flight transaction lost its lock: {e}"))?;
+    drop(guard);
+    let mut s = raw.snapshot(
+        raw.current_timestamp().await.map_err(|e| e.to_string())?,
+        TransactionOptions::new_optimistic().read_only(),
+    );
+    if s.get(probe_key).await.map_err(|e| e.to_string())? != Some(b"held".to_vec()) {
+        return Err("the in-flight transaction's write is not there".into());
+    }
+    // ALLOW (idle): the next advancement reaches ts(now - history)
+    tokio::time::sleep(history + Duration::from_secs(1)).await;
+    auth.renew_gc_lease()
+        .await
+        .ok_or("no lease")?
+        .map_err(code)?;
+    let sp2 = match auth.gc_tick(&c1).await {
+        Tick::Advanced { safe_point, gc, .. } => {
+            if !matches!(gc, Some(GcCallOutcome::Ok | GcCallOutcome::PdNewer)) {
+                return Err(format!("second GC call: {gc:?}"));
+            }
+            safe_point
+        }
+        t => return Err(format!("second tick: {t:?}")),
+    };
+    let now_ms = physical_ms(
+        raw.current_timestamp()
+            .await
+            .map_err(|e| e.to_string())?
+            .version(),
+    );
+    let history_ms = u64::try_from(history.as_millis()).unwrap_or(u64::MAX);
+    if sp2 <= sp1 || sp2 <= old_ts || sp2 > ts_at_ms(now_ms - history_ms) {
+        return Err(format!(
+            "idle advance {sp1} -> {sp2}, in-flight {old_ts}, now {now_ms} ms"
+        ));
+    }
+    let (rec, rev_before) = read_sp().await?.ok_or("no SafePoint record")?;
+    if rec.safe_point_ts != sp2 || rec.coordinator_epoch != e1 {
+        return Err(format!(
+            "SafePoint record {rec:?}, want {sp2} at epoch {e1}"
+        ));
+    }
+    // DENY/ALLOW (reads): the broker learns the safe point at its next renewal
+    auth.renew_gc_lease()
+        .await
+        .ok_or("no lease")?
+        .map_err(code)?;
+    expect_code(
+        auth.read_snapshot(a, Some(pinned)).await.map(|_| ()),
+        md::MD_SNAPSHOT_TOO_OLD,
+    )?;
+    auth.read_snapshot(a, None)
+        .await
+        .map(|_| ())
+        .map_err(code)?;
+    // DENY (lost epoch): let both leases lapse, a second instance takes the coordinator lease
+    // TTL 6 s + grace 2 s past the last renewal and hold, with 1.5 s of margin
+    tokio::time::sleep(Duration::from_millis(9_500)).await;
+    let other = BrokerLease::new(cfg).map_err(code)?;
+    let c2 = GcCoordinator::new(other.instance(), cfg);
+    let e2 = match auth.gc_tick(&c2).await {
+        Tick::Advanced { epoch, fenced, .. } => {
+            // DENY (expiry): the first broker's lease was past expiry + grace, so this advancement fenced it
+            if fenced != 1 {
+                return Err(format!("{fenced} leases fenced, want the lapsed one"));
+            }
+            epoch
+        }
+        t => return Err(format!("takeover tick: {t:?}")),
+    };
+    if e2 != e1 + 1 {
+        return Err(format!("takeover epoch {e2}, want {}", e1 + 1));
+    }
+    let (_, rev_mid) = read_sp().await?.ok_or("no SafePoint record")?;
+    match c1.advance_for_test(raw, e1).await {
+        Err(_) => {}
+        Ok(t) => return Err(format!("the lost epoch advanced: {t:?}")),
+    }
+    let (_, rev_after) = read_sp().await?.ok_or("no SafePoint record")?;
+    if rev_after != rev_mid || rev_mid < rev_before {
+        return Err(format!(
+            "SafePoint revision {rev_before} -> {rev_mid} -> {rev_after} after a lost-epoch advance"
+        ));
+    }
+    expect_code(
+        auth.renew_gc_lease().await.ok_or("no lease")?.map(|_| ()),
+        md::MD_LEASE_FENCED,
+    )?;
+    expect_code(
+        auth.read_snapshot(a, None).await.map(|_| ()),
+        md::MD_LEASE_FENCED,
+    )
 }
 
 /// Why a scenario of this build's run plan was not built (empty in a `test-doubles` build).
@@ -2588,6 +2779,7 @@ pub(crate) fn not_built() -> &'static [&'static str] {
             "s13_exec_reads",
             "s23_fenced_read_with_locks",
             "s27_async_commit",
+            "s24_mvcc_safe_point",
         ]
     }
     #[cfg(all(not(feature = "test-doubles"), not(feature = "bed-config-source")))]
@@ -2597,6 +2789,7 @@ pub(crate) fn not_built() -> &'static [&'static str] {
             "s11_resolve_read",
             "s23_fenced_read_with_locks",
             "s27_async_commit",
+            "s24_mvcc_safe_point",
         ]
     }
 }

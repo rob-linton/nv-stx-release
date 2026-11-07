@@ -32,6 +32,7 @@ use nv_stx_cp_019_tikv_metadata::bed_source::{
     BedConfigSource, BedHostClock, DevTrustDomain, SharedBedSource,
 };
 use nv_stx_cp_019_tikv_metadata::client::{MetaCaBundle, MetaLink, MetaTls};
+use nv_stx_cp_019_tikv_metadata::gc_safepoint::{BrokerLease, GcConfig};
 use nv_stx_cp_019_tikv_metadata::lb_adapter::exec_reads::{HeldScoped, HeldSnapshot};
 use nv_stx_cp_019_tikv_metadata::lb_adapter::{
     AdapterPorts, EndpointDirectory, GuardStandIns, HolderDirectory, LbAdapter, PolicyStateStore,
@@ -364,6 +365,21 @@ pub(crate) async fn build(
             )));
         }
     };
+    // SEAM-03 INV-MD-21: this broker instance's MVCC lease (§3.14, WP-D3-02 task 3), registered before any transaction; every
+    // transaction and snapshot of the authority runs inside it, and `exec::serve` renews it and runs the coordinator
+    let gc_lease = BrokerLease::new(GcConfig::default())
+        .map_err(|e| HostRefused::Internal(format!("MVCC lease: no instance id ({})", e.code())))?;
+    let store = store.with_gc_lease(gc_lease);
+    match tokio::time::timeout(PD_CONNECT_TIMEOUT, store.renew_gc_lease()).await {
+        Ok(Some(Ok(r))) => tracing::info!(?r, "storage: MVCC broker lease registered"),
+        Ok(Some(Err(e))) => tracing::error!(
+            code = %e.code(),
+            "storage: MVCC broker lease not registered; metadata requests wait for the lease keeper"
+        ),
+        Ok(None) | Err(_) => tracing::error!(
+            "storage: MVCC broker lease not registered in time; metadata requests wait for the lease keeper"
+        ),
+    }
     let shared = SharedBedSource::new(source);
     let cluster = shared.source().cluster();
     // S6 B1 (q40 B): the bed's read leases, unless `NVSTX_BED_READ_LEASES=0` turns them off (the A/B's other arm). The

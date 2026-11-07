@@ -1040,11 +1040,16 @@ async fn edit_rows(
     rows: Vec<Vec<u8>>,
     edit: impl Fn(&[u8], &mut Vec<Holder>),
 ) -> Result<(), MdError> {
+    // SEAM-03 INV-MD-21: inside the broker lease's active set before the start timestamp (§3.14)
+    let active = authority.gc_enter()?;
     let mut txn = authority
         .client()
         .begin_with_options(optimistic())
         .await
         .map_err(|e| map_client_error(&e, None))?;
+    if let Some(a) = &active {
+        a.started(txn.start_timestamp().version());
+    }
     let got: Vec<(Vec<u8>, Vec<u8>)> = match txn.batch_get(rows).await {
         Ok(it) => it
             .map(|tikv_client::KvPair(k, v)| (Vec::<u8>::from(k), v))
@@ -1252,12 +1257,17 @@ impl TikvAuthority {
         let mine = leases.tokens(&all_rows);
         let me = leases.node();
         let t0 = Instant::now();
+        // SEAM-03 INV-MD-21: inside the broker lease's active set before the start timestamp (§3.14)
+        let active = self.gc_enter()?;
         let mut txn = self
             .client()
             .begin_with_options(optimistic())
             .await
             .map_err(|e| map_client_error(&e, None))?;
         let ts = txn.start_timestamp().version();
+        if let Some(a) = &active {
+            a.started(ts);
+        }
         let mut keys: Vec<Vec<u8>> = items
             .iter()
             .flat_map(|(p, _)| p.reads.iter().map(|(k, _)| k.clone()))
@@ -1411,11 +1421,7 @@ impl TikvAuthority {
         }
         // before the timestamp: a writer that commits after it reads the row and waits from its own later commit
         let t1 = Instant::now();
-        let ts = self
-            .client()
-            .current_timestamp()
-            .await
-            .map_err(|e| map_client_error(&e, None))?;
+        let (ts, _active) = self.gc_tso().await?;
         let mut snap = self.client().snapshot(ts, read_only());
         let mut want: Vec<Vec<u8>> = pairs.iter().map(|(r, _)| r.clone()).collect();
         want.dedup();
