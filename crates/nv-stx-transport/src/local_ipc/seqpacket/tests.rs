@@ -182,7 +182,7 @@ fn bind_never_replaces_an_existing_file_and_connect_to_nothing_fails() {
     std::fs::remove_dir_all(&d).expect("cleanup");
 }
 
-// SEAM-09 §3.13 "Loans": a descriptor sent with a packet arrives with that packet and no other
+// Per SEAM-09 §3.13 "Loans", a descriptor sent with a packet arrives with that packet and no other
 #[test]
 fn a_descriptor_travels_with_its_packet_only() {
     let d = scratch("fd");
