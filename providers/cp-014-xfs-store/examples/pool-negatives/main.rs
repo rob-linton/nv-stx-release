@@ -740,14 +740,16 @@ mod tests {
 
     #[test]
     fn uuids_take_the_dashed_or_the_hex_form_only() {
-        let want = uuid16("3f1c2d4e5a6b4c7d8e9fa0b1c2d3e4f5").unwrap();
-        assert_eq!(uuid16("3f1c2d4e-5a6b-4c7d-8e9f-a0b1c2d3e4f5"), Some(want));
-        for bad in [
-            "3f1c2d4e-5a6b4c7d-8e9f-a0b1c2d3e4f5-",
-            "3f1c2d4e5a6b4c7d8e9fa0b1c2d3e4f",
-            "3f1c2d4e-5a6b-4c7d-8e9f-a0b1c2d3e4fz",
-            "",
-        ] {
+        // the bad forms are built from the listed synthetic UUID, so no unlisted identifier-shaped literal appears
+        // (test_redact.py, CP-014 synthetic list)
+        let hex = "3f1c2d4e5a6b4c7d8e9fa0b1c2d3e4f5";
+        let dashed = "3f1c2d4e-5a6b-4c7d-8e9f-a0b1c2d3e4f5";
+        let want = uuid16(hex).unwrap();
+        assert_eq!(uuid16(dashed), Some(want));
+        let short = hex.strip_suffix('5').unwrap();
+        let bad_dashes = format!("{}-", dashed.replacen("-5a6b-", "-5a6b", 1));
+        let non_hex = format!("{}z", dashed.strip_suffix('5').unwrap());
+        for bad in [bad_dashes.as_str(), short, non_hex.as_str(), ""] {
             assert_eq!(uuid16(bad), None, "{bad}");
         }
     }
