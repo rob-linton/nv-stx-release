@@ -1224,6 +1224,8 @@ impl ExecClient {
         let mut released: Vec<u32> = Vec::with_capacity(relay::POOL_SLOTS);
         // the last relay window posted (its seq ends the lb's half)
         let mut last_seq = 0u32;
+        // the regrant queued on the session task, not yet confirmed sent (the GET goes on writing to the client)
+        let mut in_flight: Option<(EventSent, Zeroizing<Vec<u8>>)> = None;
         // the head phase ends at `Accepted`; from then each frame has BODY_IDLE, with no total limit
         let mut body = false;
         loop {
@@ -1344,13 +1346,18 @@ impl ExecClient {
                             }
                             if released.len() >= REGRANT_BATCH {
                                 if let Some(g) = s.regrant(&released) {
-                                    send(
-                                        &stream,
-                                        event(px::stream_event::Event::WindowGrant(g)),
-                                        false,
-                                        idle(),
-                                    )
-                                    .await?;
+                                    // queued, not awaited (the bench, arm64 7 Nov: awaiting each regrant parked the GET
+                                    // between client writes); the previous one is settled first, so grants stay in order
+                                    settle(&stream, &mut in_flight).await?;
+                                    let body = Zeroizing::new(
+                                        event(px::stream_event::Event::WindowGrant(g))
+                                            .encode_to_vec(),
+                                    );
+                                    let sent = stream
+                                        .queue_event(body.clone(), false)
+                                        .await
+                                        .map_err(event_fail)?;
+                                    in_flight = Some((sent, body));
                                 }
                                 released.clear();
                             }
@@ -1361,6 +1368,7 @@ impl ExecClient {
                             })?;
                             // a relay GET's half stayed open for its grants: storage posts no more, so it closes here
                             if slots.is_some() {
+                                settle(&stream, &mut in_flight).await?;
                                 let end = px::WindowReleased { seq: last_seq };
                                 send(
                                     &stream,
@@ -2226,6 +2234,22 @@ async fn send_body(
             }
             Err(e) => return Err(event_fail(e)),
         }
+    }
+}
+
+/// Waits for the event `in_flight` names to be sent; one that went out without a credit is sent again, waiting for a
+/// credit as [`send`] does.
+async fn settle(
+    stream: &Stream,
+    in_flight: &mut Option<(EventSent, Zeroizing<Vec<u8>>)>,
+) -> Result<(), ExecFail> {
+    let Some((sent, body)) = in_flight.take() else {
+        return Ok(());
+    };
+    match sent.sent().await {
+        Ok(()) => Ok(()),
+        Err(EventError::NoCredit) => send_body(stream, body, false, idle()).await,
+        Err(e) => Err(event_fail(e)),
     }
 }
 
