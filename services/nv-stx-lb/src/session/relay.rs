@@ -487,4 +487,27 @@ mod tests {
             "a slot never granted goes back to the pool"
         );
     }
+
+    /// R-E review M1: a GET abandoned after its grants hands its slots to the drain (`Owned`'s drop gives
+    /// `Stream::abandon_then` a closure that finishes them). Once the drain reaches storage's terminal frame the slots go
+    /// back to the pool, so the session's next GET takes the relay path with every slot. DENY: if that frame never
+    /// comes, the closure is dropped uncalled and the slots are retired, because storage may still write them.
+    #[test]
+    fn an_aborted_gets_slots_return_at_storages_terminal_frame_and_the_next_get_relays() {
+        let (r, _pool) = relay(POOL_SLOTS);
+        let mut aborted = r.take(POOL_SLOTS, A).expect("every slot free");
+        aborted.initial_grants().expect("grants");
+        let on_end = move || aborted.finish();
+        assert!(r.take(1, A).is_none(), "held while storage may write them");
+        on_end();
+        let next = r.take(POOL_SLOTS, A);
+        assert!(next.is_some(), "the next GET relays with every slot");
+        drop(next);
+        // DENY: the drain never saw storage's terminal frame
+        let mut cut = r.take(POOL_SLOTS, A).expect("every slot free again");
+        cut.initial_grants().expect("grants");
+        let on_end = move || cut.finish();
+        drop(on_end);
+        assert!(r.take(1, A).is_none(), "retired for the session's life");
+    }
 }
