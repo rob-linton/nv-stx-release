@@ -20,17 +20,21 @@ own stdlib hand-encoder (RFC 8949 §4.2.1, the same rules as dcbor_ref.py), neve
   - 16-byte IDs (keys 1, 5, a clamp's id and subject) are never all-zero.
 - record_type 0x8023 EnrollmentClaim with a console body (SEAM-17 §3.13.1 envelope {1: kind, 2: body}; nv-stx3's
   ruling R1): kind 1, 2 or 3 (any other kind is UnknownKind), body console-claim-v1 {1 claim_id, 2 binding_id,
-  3 request_id (bstr 16 each, never all-zero), 4 state (1 pending or 2 authorized), 5 rev (uint >= 1), ? 6 sealed
-  (bstr of exactly 117 bytes), ? 7 seal_key_epoch (uint >= 1)}; keys 6 and 7 are present exactly in state 2
-  (rulings R-S1 and R-S2, slice 2a).
+  3 request_id (bstr 16 each, never all-zero), 4 state (1 pending, 2 authorized or 3 failed), 5 rev (uint >= 1),
+  ? 6 sealed (bstr of exactly 117 bytes), ? 7 seal_key_epoch (uint >= 1), ? 8 expires_at_unix_ms (uint >= 1),
+  ? 9 console_id (bstr 16, never all-zero), ? 10 console_role (0 | 1), ? 11 cause (1..8)}; keys 6-10 are present
+  exactly in state 2 (rulings R-S1 and R-S2, slice 2a; OQ-3, slice 3b), key 11 exactly in state 3 (OQ-4).
+- record_type 0x8020 ConsumedClaim (SEAM-23 §3.5.1, slice 3b): {1 claim_id (bstr 16), 2 kind (1, 2 or 3; any other is
+  UnknownKind), 3 bstr of exactly 32 bytes, 4 console_id (bstr 16), 5 uint, 6 uint}, every key required, IDs never
+  all-zero.
 
-In both, unknown keys (UnknownKey) and unknown payload_versions are refused.
+In all three, unknown keys (UnknownKey) and unknown payload_versions are refused.
 
 The two size boundaries whose frames run to 4-5 KB each (a 2048-byte URL accepted and a 2049-byte one refused; 64
 clamps accepted and 65 refused) are not lines here: the console-proto test ct_con_44 builds them from nv-stx-dcbor
 values (never the binding encoder). Their small siblings (253- and 254-byte identities, the clamp rules) are here.
 
-Lines (record is 8021 or 8023):
+Lines (record is 8020, 8021 or 8023):
   accept <record> <label> <expect> <bytes>
   refuse <record> <label> <class> <bytes>      class: Malformed (not nvstx-dcbor-v1), UnknownKey, UnknownKind, Rule
   refuse-version <record> <label> <payload_version> <bytes>   refused as UnknownPayloadVersion
@@ -42,7 +46,9 @@ Lines (record is 8021 or 8023):
         <clamps> = the entries <id>/<subject>/<bound>/<clamp> in key order, ","-joined when at most 4, else
                    <count>:<first entry>..<last entry>
         url and ident are verbatim up to 64 bytes, else #<byte length>
-  8023: k=<n>;id=<hex>;b=<hex>;rq=<hex>;st=<n>;rev=<n>;sealed=<hex>|-;sek=<n>|-
+  8023: k=<n>;id=<hex>;b=<hex>;rq=<hex>;st=<n>;rev=<n>;sealed=<hex>|-;sek=<n>|-;exp=<n>|-;cs=<hex>|-;role=<n>|-;
+        cause=<n>|-
+  8020: id=<hex>;k=<n>;rk=<hex>;cs=<hex>;at=<n>;pnb=<n>
 <bytes> is lowercase hex.
 
 Run: python3 -I tools/fixture-ref/con_host_journal_ref.py [--print | --check]
@@ -312,18 +318,28 @@ def claim(body_value, kind=1):
 
 
 def claim_expect(kind, b) -> str:
+    def opt(k):
+        return str(b[k]) if k in b else "-"
     return ";".join([f"k={kind}", f"id={b[1].hex()}", f"b={b[2].hex()}", f"rq={b[3].hex()}", f"st={b[4]}",
-                     f"rev={b[5]}", f"sealed={b[6].hex() if 6 in b else '-'}", f"sek={b[7] if 7 in b else '-'}"])
+                     f"rev={b[5]}", f"sealed={b[6].hex() if 6 in b else '-'}", f"sek={opt(7)}", f"exp={opt(8)}",
+                     f"cs={b[9].hex() if 9 in b else '-'}", f"role={opt(10)}", f"cause={opt(11)}"])
 
 
 # Rulings R-S1 and R-S2 (7 November 2026): state 2 `authorized` carries key 6 `sealed` (exactly 117 bytes: nonce 12,
-# the 89-byte plaintext encrypted, tag 16; opaque to this codec) and key 7 `seal_key_epoch` (uint >= 1); keys 6 and 7
-# are present exactly in state 2.
+# the 89-byte plaintext encrypted, tag 16; opaque to this codec) and key 7 `seal_key_epoch` (uint >= 1). Ruling OQ-3
+# (slice 3b): it also carries key 8 expires_at_unix_ms (uint >= 1), key 9 console_id (bstr 16) and key 10 console_role
+# (0 | 1). Keys 6-10 are present exactly in state 2.
 SEALED = bytes((0x5E + i) & 0xFF for i in range(117))
+EXPIRES_AT = 1_762_400_900_000
 
 
 def authorized(upd=None):
-    return body({4: 2, 5: 2, 6: SEALED, 7: 1, **(upd or {})})
+    return body({4: 2, 5: 2, 6: SEALED, 7: 1, 8: EXPIRES_AT, 9: CONSOLE, 10: 1, **(upd or {})})
+
+
+# Ruling OQ-4 (slice 3b): state 3 `failed` carries key 11 cause (1..8) and none of keys 6-10.
+def failed(cause, upd=None):
+    return body({4: 3, 5: 3, 11: cause, **(upd or {})})
 
 
 CLAIM_ACCEPT = [
@@ -333,6 +349,10 @@ CLAIM_ACCEPT = [
     ("largest-rev", 1, body({5: U64_MAX})),
     ("authorized", 1, authorized()),
     ("authorized-largest-epoch", 1, authorized({7: U64_MAX})),
+    ("authorized-production", 1, authorized({10: 0, 8: U64_MAX})),
+    ("failed-denied", 1, failed(1)),
+    ("failed-unsealable", 1, failed(7)),
+    ("failed-expired-local", 1, failed(8)),
 ]
 
 CLAIM_REFUSE = [
@@ -342,14 +362,31 @@ CLAIM_REFUSE = [
     ("kind-6", "UnknownKind", claim(body(), kind=6)),
     ("envelope-unknown-key-3", "UnknownKey", {**claim(body()), 3: 0}),
     ("envelope-unknown-key-0", "UnknownKey", {**claim(body()), 0: 0}),
-    ("body-unknown-key-8", "UnknownKey", claim({**authorized(), 8: b"sealed device code"})),
+    ("body-unknown-key-12", "UnknownKey", claim({**authorized(), 12: b"sealed device code"})),
     ("body-unknown-key-0", "UnknownKey", claim({**body(), 0: 0})),
     ("state-2", "Rule", claim(body({4: 2}))),
     ("state-0", "Rule", claim(body({4: 0}))),
-    ("state-3", "Rule", claim(authorized({4: 3}))),
+    ("state-3-with-sealed-keys", "Rule", claim(authorized({4: 3}))),
+    ("state-4", "Rule", claim(failed(1, {4: 4}))),
     ("pending-with-sealed", "Rule", claim(body({6: SEALED, 7: 1}))),
     ("authorized-without-epoch", "Rule", claim(authorized({7: None}))),
     ("authorized-without-sealed", "Rule", claim(authorized({6: None}))),
+    ("authorized-without-key-8", "Rule", claim(authorized({8: None}))),
+    ("authorized-without-key-9", "Rule", claim(authorized({9: None}))),
+    ("authorized-without-key-10", "Rule", claim(authorized({10: None}))),
+    ("authorized-without-keys-8-to-10", "Rule", claim(authorized({8: None, 9: None, 10: None}))),
+    ("authorized-key-8-zero", "Rule", claim(authorized({8: 0}))),
+    ("authorized-console-id-all-zero", "Rule", claim(authorized({9: bytes(16)}))),
+    ("authorized-console-id-15-bytes", "Rule", claim(authorized({9: CONSOLE[:15]}))),
+    ("authorized-role-2", "Rule", claim(authorized({10: 2}))),
+    ("authorized-with-cause", "Rule", claim(authorized({11: 1}))),
+    ("pending-with-keys-8-to-10", "Rule", claim(body({8: EXPIRES_AT, 9: CONSOLE, 10: 1}))),
+    ("pending-with-cause", "Rule", claim(body({11: 1}))),
+    ("failed-without-cause", "Rule", claim(failed(None))),
+    ("failed-with-keys-8-to-10", "Rule", claim(failed(1, {8: EXPIRES_AT, 9: CONSOLE, 10: 1}))),
+    ("failed-with-sealed", "Rule", claim(failed(1, {6: SEALED, 7: 1}))),
+    ("failed-cause-0", "Rule", claim(failed(0))),
+    ("failed-cause-9", "Rule", claim(failed(9))),
     ("sealed-116-bytes", "Rule", claim(authorized({6: SEALED[:116]}))),
     ("sealed-118-bytes", "Rule", claim(authorized({6: SEALED + b"\x00"}))),
     ("sealed-as-text", "Rule", claim(authorized({6: "sealed"}))),
@@ -388,9 +425,64 @@ def claim_noncanonical():
     ]
 
 
+# ---- 0x8020
+
+
+REQUEST_KEY = hashlib.sha256(bytes(range(16)) + bytes(range(32, 64))).digest()
+
+
+def consumed(upd=None):
+    c = {1: CLAIM, 2: 1, 3: REQUEST_KEY, 4: CONSOLE, 5: 42, 6: 1_762_487_300}
+    c.update(upd or {})
+    return {k: v for k, v in c.items() if v is not None}
+
+
+def consumed_expect(c) -> str:
+    return ";".join([f"id={c[1].hex()}", f"k={c[2]}", f"rk={c[3].hex()}", f"cs={c[4].hex()}", f"at={c[5]}",
+                     f"pnb={c[6]}"])
+
+
+CONSUMED_ACCEPT = [
+    ("console-pairing", consumed()),
+    ("transfer", consumed({2: 2})),
+    ("reauthorization-largest", consumed({2: 3, 5: U64_MAX, 6: U64_MAX})),
+    ("zero-seq-and-prune", consumed({5: 0, 6: 0})),
+]
+
+CONSUMED_REFUSE = [
+    ("unknown-key-7", "UnknownKey", {**consumed(), 7: 0}),
+    ("unknown-key-0", "UnknownKey", {**consumed(), 0: 0}),
+    ("kind-0", "UnknownKind", consumed({2: 0})),
+    ("kind-4", "UnknownKind", consumed({2: 4})),
+    ("claim-id-all-zero", "Rule", consumed({1: bytes(16)})),
+    ("claim-id-15-bytes", "Rule", consumed({1: CLAIM[:15]})),
+    ("console-id-all-zero", "Rule", consumed({4: bytes(16)})),
+    ("request-key-31-bytes", "Rule", consumed({3: REQUEST_KEY[:31]})),
+    ("request-key-33-bytes", "Rule", consumed({3: REQUEST_KEY + b"\x00"})),
+    ("request-key-as-text", "Rule", consumed({3: "key"})),
+    ("missing-claim-id", "Rule", consumed({1: None})),
+    ("missing-kind", "Rule", consumed({2: None})),
+    ("missing-request-key", "Rule", consumed({3: None})),
+    ("missing-console-id", "Rule", consumed({4: None})),
+    ("missing-seq", "Rule", consumed({5: None})),
+    ("missing-prune", "Rule", consumed({6: None})),
+    ("kind-as-text", "Rule", consumed({2: "console_pairing"})),
+    ("not-a-map", "Rule", [CLAIM, 1]),
+]
+
+
+def consumed_noncanonical():
+    good = enc(consumed())
+    i = good.index(enc(5) + enc(42))
+    return [
+        ("seq-non-shortest", "Malformed", good[:i] + enc(5) + bytes([0x19, 0x00, 0x2a]) + good[i + 3:]),
+        ("trailing-byte", "Malformed", good + b"\x00"),
+    ]
+
+
 def render() -> str:
-    lines = ["# SEAM-23 §3.5.1 0x8021 ConsoleBinding and the 0x8023 console-claim-v1 body (ruling R1), payload "
-             "version 1: generated by tools/fixture-ref/con_host_journal_ref.py"]
+    lines = ["# SEAM-23 §3.5.1 0x8021 ConsoleBinding, the 0x8023 console-claim-v1 body (ruling R1) and 0x8020 "
+             "ConsumedClaim, payload version 1: generated by tools/fixture-ref/con_host_journal_ref.py"]
     for label, value in BINDING_ACCEPT:
         lines.append(f"accept 8021 {label} {binding_expect(value)} {enc(value).hex()}")
     for label, kind, b in CLAIM_ACCEPT:
@@ -403,10 +495,17 @@ def render() -> str:
         lines.append(f"refuse 8023 {label} {cls} {enc(value).hex()}")
     for label, cls, raw in claim_noncanonical():
         lines.append(f"refuse 8023 {label} {cls} {raw.hex()}")
+    for label, value in CONSUMED_ACCEPT:
+        lines.append(f"accept 8020 {label} {consumed_expect(value)} {enc(value).hex()}")
+    for label, cls, value in CONSUMED_REFUSE:
+        lines.append(f"refuse 8020 {label} {cls} {enc(value).hex()}")
+    for label, cls, raw in consumed_noncanonical():
+        lines.append(f"refuse 8020 {label} {cls} {raw.hex()}")
     # A valid v1 payload under any other payload_version is refused by type, before its bytes are read.
     for version in (0, 2):
         lines.append(f"refuse-version 8021 payload-version-{version} {version} {enc(pending()).hex()}")
         lines.append(f"refuse-version 8023 payload-version-{version} {version} {enc(claim(body())).hex()}")
+        lines.append(f"refuse-version 8020 payload-version-{version} {version} {enc(consumed()).hex()}")
     return "\n".join(lines) + "\n"
 
 

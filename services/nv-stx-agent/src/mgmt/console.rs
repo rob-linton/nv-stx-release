@@ -29,8 +29,26 @@
 //! - Served only on `agent.mgmt` to an unrestricted `node.admin` session; the cluster listener refuses every
 //!   non-login route before the bearer (session.rs).
 //! - The binding floor (SEAM-23 §3.5.1: the maximum key 6 over every `0x8021` record, or 0) is folded from the journal
-//!   at open, in memory, and raised after each durable batch. An `0x8021` frame that does not decode fails the open
-//!   closed: the route then answers `ERR_DEPENDENCY_UNAVAILABLE` rather than reuse a generation.
+//!   at open, in memory, and raised after each durable batch. An `0x8021`, `0x8023` (kinds 1-3) or `0x8020` frame that
+//!   does not decode fails the open closed: the route then answers `ERR_DEPENDENCY_UNAVAILABLE` rather than reuse a
+//!   generation.
+//!
+//! Slice 3b (WP-D0-09 PR 3b; nv-stx3's rulings OQ-2..OQ-14 of 7 November 2026; seam rows in the docs PR):
+//! - Batch 2 also writes the claim's keys 8-10 (`expires_at_unix_ms`, `console_id`, `console_role`), then starts the
+//!   card's one redeem poller ([`super::console_poll`]) on the agent's runtime.
+//! - A checked `200` is the activation batch [`0x8021` `active`, `0x8020` `ConsumedClaim`, J1
+//!   `con.binding.activated`]; a terminal refusal or the local give-up is the failure batch [`0x8021` `removed`,
+//!   `0x8023` `failed` with its cause and nothing sealed, J1 `con.binding.removed`]. No `0x8013` (OQ-5: nothing in
+//!   `IdentityFloors` changes). Both re-check, under the journal lock, that the binding is still the pending one at
+//!   the floor, the claim still the authorized one, and (activation) that no `0x8020` names it and no other binding is
+//!   `active` or `transferring`.
+//! - A register is refused with `CON_OWNER_CONFLICT`, before batch 1, while any binding is `active` or `transferring`
+//!   (OQ-8).
+//! - At start, [`ConsoleHost::resume`] polls again for the one eligible claim (kind 1, `authorized`, not consumed, its
+//!   binding `pending` at the floor): past its give-up point it fails `expired`; a seal that does not open fails
+//!   `unsealable` and is never sent (R-S1); a key store that cannot be read sends and journals nothing.
+//! - `GET /v1/system/console-bindings/{binding_id}` ([`view_route`]) is the flat interim view (OQ-7), for `node.admin`;
+//!   an unknown or malformed ID is the concealed `404`.
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -40,30 +58,38 @@ use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use nv_stx_auth::session::VerifiedSession;
 use nv_stx_console_proto::action_groups::ActionGroup;
 use nv_stx_console_proto::binding::{
-    self, BINDING_RECORD_TYPE, CLAIM_RECORD_TYPE, ClaimState, ConsoleClaim, ConsoleClaimKind,
-    ConsolePin, PAYLOAD_VERSION, PendingTarget, TrustRef,
+    self, BINDING_RECORD_TYPE, BindingState, CLAIM_RECORD_TYPE, CONSUMED_RECORD_TYPE, ClaimCause,
+    ClaimState, CodecError, ConsoleBinding, ConsoleClaim, ConsoleClaimKind, ConsolePin,
+    ConsoleRole, ConsumedClaim, Established, IssuedFacts, PAYLOAD_VERSION, PendingTarget, TrustRef,
 };
-use nv_stx_errors::{ErrorCode, dm, err, mgt};
+use nv_stx_errors::{ErrorCode, con, dm, err, mgt};
 use nv_stx_identity::cert::{enroll_request_digest, enrollment_csr};
 use nv_stx_identity::floors::FloorStore;
 use nv_stx_identity::keystore::Zeroizing;
 use nv_stx_identity::node::{MK_KEY_NAME, NodeFingerprint};
 use nv_stx_identity::tls::console::ConsolePin as TlsConsolePin;
+use nv_stx_journal::frame::Frame;
 use nv_stx_kernel::ids::{self, Agent};
-use nv_stx_mgmt_api::console::{RegisterConsoleAccepted, RegisterConsoleRequest};
+use nv_stx_mgmt_api::console::{
+    ConsoleBindingView, EnrollmentView, RegisterConsoleAccepted, RegisterConsoleRequest,
+};
+use nv_stx_mgmt_api::meta::Rfc3339Millis;
 use nv_stx_package::sha256;
 use nv_stx_types::id::{
     ConsoleBindingId, EnrollmentClaimId, NodeId, PrincipalId, RequestId, RequestKind,
 };
 use tokio::io::AsyncRead;
+use tokio::runtime::Handle;
+use tokio::task::AbortHandle;
 
 use crate::bootstrap_store::Journal;
 use crate::identity_floors::{JournalFloorStore, Keys};
 use crate::journal::store::{PersistError, PersistPhase};
 
-use super::console_audit::{self, Requested};
-use super::console_contact::{self, CreateRequest};
-use super::console_seal::{self, ClaimSecrets, SealContext};
+use super::console_audit::{self, Activated, Removed, Requested};
+use super::console_contact::{self, CreateRequest, Redeemed};
+use super::console_poll::{self, MIN_INTERVAL, PollTarget, PollTiming};
+use super::console_seal::{self, ClaimSecrets, SealContext, SealError};
 use super::listener::OsEntropy;
 use super::local::{ClaimHost, MAX_BODY_BYTES, Refusal};
 use super::package::idempotency_key;
@@ -93,6 +119,125 @@ struct Inner {
     /// The binding floor: the maximum key 6 durable in the journal (or 0).
     floor: u64,
     replays: VecDeque<Replay>,
+    /// The card's one redeem poller: the g it polls for and its abort handle (aborted when a register raises the
+    /// floor past it).
+    poller: Option<(u64, AbortHandle)>,
+}
+
+/// The console records of the journal, folded (slice 3b §6): each binding's and each claim's latest frame, and the
+/// claims an `0x8020` names.
+#[derive(Default)]
+struct Folded {
+    /// The latest `0x8021` of each binding, in first-appearance order.
+    bindings: Vec<ConsoleBinding>,
+    /// The latest `0x8023` of each kind 1-3 claim, in first-appearance order.
+    claims: Vec<ConsoleClaim>,
+    /// The claim IDs an `0x8020` names.
+    consumed: Vec<EnrollmentClaimId>,
+    /// The binding floor.
+    floor: u64,
+}
+
+impl Folded {
+    fn binding(&self, id: ConsoleBindingId) -> Option<&ConsoleBinding> {
+        self.bindings.iter().find(|b| b.binding_id == id)
+    }
+
+    fn claim(&self, id: EnrollmentClaimId) -> Option<&ConsoleClaim> {
+        self.claims.iter().find(|c| c.claim_id == id)
+    }
+
+    fn is_consumed(&self, id: EnrollmentClaimId) -> bool {
+        self.consumed.contains(&id)
+    }
+
+    /// Whether any binding's latest frame is `active` or `transferring` (SEAM-23 §3.5.2: one owner per card).
+    fn owned(&self) -> bool {
+        self.bindings
+            .iter()
+            .any(|b| matches!(b.state, BindingState::Active | BindingState::Transferring))
+    }
+}
+
+/// Folds `frames`.
+///
+/// # Errors
+/// [`ConsoleOpenError::Undecodable`] for an `0x8021`, a kind 1-3 `0x8023` or an `0x8020` that does not decode (an
+/// `0x8023` of another kind is SEAM-17's and skipped).
+fn fold(frames: &[Frame]) -> Result<Folded, ConsoleOpenError> {
+    let mut f = Folded::default();
+    let undecodable = |seq: u64, e: CodecError| {
+        tracing::error!(f.seq = seq, error = %e, "console bindings: a console record does not decode");
+        ConsoleOpenError::Undecodable
+    };
+    for fr in frames {
+        match fr.record_type {
+            BINDING_RECORD_TYPE => {
+                // SEAM-23 INV-CON-07: a floor read past an undecodable record could hand out a used generation
+                let b = binding::decode_binding(&fr.payload, fr.payload_version)
+                    .map_err(|e| undecodable(fr.seq, e))?;
+                f.floor = f.floor.max(b.binding_generation);
+                match f.bindings.iter_mut().find(|x| x.binding_id == b.binding_id) {
+                    Some(x) => *x = b,
+                    None => f.bindings.push(b),
+                }
+            }
+            CLAIM_RECORD_TYPE => {
+                let c = match binding::decode_console_claim(&fr.payload, fr.payload_version) {
+                    Ok(c) => c,
+                    // a SEAM-17 claim body (kinds 4 and 5) is not a console claim
+                    Err(CodecError::UnknownKind) => continue,
+                    Err(e) => return Err(undecodable(fr.seq, e)),
+                };
+                match f.claims.iter_mut().find(|x| x.claim_id == c.claim_id) {
+                    Some(x) => *x = c,
+                    None => f.claims.push(c),
+                }
+            }
+            CONSUMED_RECORD_TYPE => {
+                let c = binding::decode_consumed_claim(&fr.payload, fr.payload_version)
+                    .map_err(|e| undecodable(fr.seq, e))?;
+                f.consumed.push(c.claim_id);
+            }
+            _ => {}
+        }
+    }
+    Ok(f)
+}
+
+/// The seq the next appended frame gets (frames are +1 each across the journal).
+fn next_seq(frames: &[Frame]) -> u64 {
+    frames.last().map_or(1, |f| f.seq.saturating_add(1))
+}
+
+/// Whether `binding_id`'s latest frame is still the pending one at `g`, and `claim_id`'s still the authorized one at
+/// `rev` that no `0x8020` names: what every poll and both batches re-check.
+fn still_pending(
+    f: &Folded,
+    binding_id: ConsoleBindingId,
+    g: u64,
+    claim_id: EnrollmentClaimId,
+    rev: u64,
+) -> bool {
+    let binding_ok = f
+        .binding(binding_id)
+        .is_some_and(|b| b.state == BindingState::Pending && b.binding_generation == g);
+    let claim_ok = f
+        .claim(claim_id)
+        .is_some_and(|c| c.state == ClaimState::Authorized && c.rev == rev);
+    binding_ok && claim_ok && !f.is_consumed(claim_id)
+}
+
+/// The TLS pin of a binding (keys 3 and 4), or `None` for a provisioned trust (no card writes one yet).
+fn tls_pin(b: &ConsoleBinding) -> Option<TlsConsolePin> {
+    match b.console_pin.trust {
+        TrustRef::CaSha256(anchor_sha256) => Some(TlsConsolePin {
+            anchor_sha256,
+            spki_sha256: b.console_pin.spki_sha256,
+            identity: b.console_identity.clone(),
+        }),
+        TrustRef::Provisioned => None,
+    }
 }
 
 /// The MK's current `KeyEpoch` (SEAM-13 `IdentityFloors`), read for the create body and the seal's AAD.
@@ -124,8 +269,12 @@ pub(crate) struct ConsoleHost {
     /// spawned finish of a register holds it until its answer is remembered.
     gate: Arc<tokio::sync::Mutex<()>>,
     origin: Instant,
-    /// The wall clock at `origin`, in Unix milliseconds (audit time only; no trusted time, SEAM-06).
+    /// The wall clock at `origin`, in Unix milliseconds (audit time, `poll_seq` and the give-up point; no trusted
+    /// time, SEAM-06, OQ-14).
     wall_origin_ms: u64,
+    /// The agent's long-lived runtime, on which the redeem poller runs (never a request's runtime).
+    handle: Handle,
+    timing: PollTiming,
 }
 
 /// What the console contact needs from batch 1.
@@ -139,9 +288,11 @@ struct Reserved {
     pin: TlsConsolePin,
     console_url: String,
     requested_actions: Vec<&'static str>,
+    /// Key 12.
+    ceiling: Vec<ActionGroup>,
 }
 
-/// Why the store did not open: an `0x8021` frame that does not decode, or a journal lock poisoned by a panic.
+/// Why the store did not open: a console record that does not decode, or a journal lock poisoned by a panic.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ConsoleOpenError {
     Undecodable,
@@ -149,7 +300,8 @@ pub(crate) enum ConsoleOpenError {
 }
 
 impl ConsoleHost {
-    /// Folds the binding floor from `journal`'s `0x8021` frames.
+    /// Folds the binding floor from `journal`'s `0x8021` frames, and checks that every console record decodes. The
+    /// redeem poller runs on `handle` with `timing`.
     ///
     /// # Errors
     /// [`ConsoleOpenError`]; nothing is served then.
@@ -158,23 +310,12 @@ impl ConsoleHost {
         keys: Keys,
         epochs: Arc<dyn KeyEpochs>,
         wall_origin_ms: u64,
+        handle: Handle,
+        timing: PollTiming,
     ) -> Result<Self, ConsoleOpenError> {
         let floor = {
             let j = journal.lock().map_err(|_| ConsoleOpenError::Lock)?;
-            let mut floor = 0u64;
-            for f in j
-                .frames()
-                .iter()
-                .filter(|f| f.record_type == BINDING_RECORD_TYPE)
-            {
-                // SEAM-23 INV-CON-07: a floor read past an undecodable record could hand out a used generation
-                let b = binding::decode_binding(&f.payload, f.payload_version).map_err(|e| {
-                    tracing::error!(f.seq = f.seq, error = %e, "console bindings: an 0x8021 frame does not decode");
-                    ConsoleOpenError::Undecodable
-                })?;
-                floor = floor.max(b.binding_generation);
-            }
-            floor
+            fold(j.frames())?.floor
         };
         Ok(Self {
             journal,
@@ -183,10 +324,13 @@ impl ConsoleHost {
             inner: Mutex::new(Inner {
                 floor,
                 replays: VecDeque::new(),
+                poller: None,
             }),
             gate: Arc::new(tokio::sync::Mutex::new(())),
             origin: Instant::now(),
             wall_origin_ms,
+            handle,
+            timing,
         })
     }
 
@@ -196,6 +340,31 @@ impl ConsoleHost {
         self.lock().floor
     }
 
+    /// The g the card's redeem poller polls for, while it runs.
+    #[cfg(test)]
+    pub(crate) fn polling(&self) -> Option<u64> {
+        self.lock()
+            .poller
+            .as_ref()
+            .filter(|(_, h)| !h.is_finished())
+            .map(|(g, _)| *g)
+    }
+
+    /// Ends the redeem poller as a process exit does, returning once its task (and its hold on the journal) is gone.
+    #[cfg(test)]
+    pub(crate) fn stop_polling(&self) {
+        let poller = self.lock().poller.take();
+        if let Some((_, h)) = poller {
+            h.abort();
+            for _ in 0..10_000 {
+                if h.is_finished() {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+    }
+
     fn lock(&self) -> MutexGuard<'_, Inner> {
         // a poisoned lock only means a panicking request; the state is never left half-written
         self.inner
@@ -203,9 +372,20 @@ impl ConsoleHost {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn now_unix_ms(&self) -> u64 {
+    /// The card's wall clock, in Unix milliseconds (no trusted time, SEAM-06; OQ-14).
+    pub(crate) fn now_unix_ms(&self) -> u64 {
         let elapsed = u64::try_from(self.origin.elapsed().as_millis()).unwrap_or(u64::MAX);
         self.wall_origin_ms.saturating_add(elapsed)
+    }
+
+    /// The poller's timing.
+    pub(crate) fn timing(&self) -> PollTiming {
+        self.timing
+    }
+
+    /// The MK's key store.
+    pub(crate) fn keys(&self) -> &Keys {
+        &self.keys
     }
 
     /// `POST /v1/system/console-bindings` with `key` and `body`, for `principal`.
@@ -336,7 +516,7 @@ impl ConsoleHost {
                 trust: TrustRef::CaSha256(valid.ca_sha256),
                 spki_sha256: valid.spki_sha256,
             },
-            card_ceiling: ceiling,
+            card_ceiling: ceiling.clone(),
             channel_enabled: valid.channel_enabled,
         };
         let claim = ConsoleClaim {
@@ -347,6 +527,8 @@ impl ConsoleHost {
             state: ClaimState::Pending,
             rev: 1,
             sealed: None,
+            issued: None,
+            cause: None,
         };
         let records = binding::pending_binding(binding_id, target, floor, Vec::new())
             .and_then(|b| Ok((b.binding_generation, binding::encode_binding(&b)?)))
@@ -375,6 +557,15 @@ impl ConsoleHost {
             return Err(refuse(Refusal::problem(code)));
         }
         inner.floor = g;
+        // Only the binding at the floor can activate (SEAM-13 §3.16 rule 1), so an older poller stops here (its next
+        // answer would be CON_OWNER_CONFLICT anyway); an abort never splits a batch (every append is synchronous)
+        if let Some((old, h)) = inner.poller.take() {
+            tracing::info!(
+                binding_generation = old,
+                "console redeem: a newer register supersedes the poller"
+            );
+            h.abort();
+        }
         Ok(Reserved {
             node_id,
             binding_id,
@@ -385,6 +576,7 @@ impl ConsoleHost {
             pin,
             console_url,
             requested_actions,
+            ceiling,
         })
     }
 
@@ -439,7 +631,7 @@ impl ConsoleHost {
     /// # Errors
     /// The refusal to answer and remember; nothing more is journalled, except that an outcome-unknown batch 2 may be
     /// durable (`ERR_OUTCOME_UNKNOWN`).
-    async fn contact(&self, r: &Reserved) -> Result<Vec<u8>, Refusal> {
+    async fn contact(self: &Arc<Self>, r: &Reserved) -> Result<Vec<u8>, Refusal> {
         let internal = || Refusal::problem(err::ERR_INTERNAL);
         let key_epoch = self
             .epochs
@@ -492,6 +684,20 @@ impl ConsoleHost {
         // SEAM-23 INV-CON-05: the device code is kept only sealed under the MK, never in the clear
         let sealed = console_seal::seal(self.keys.as_ref(), &ctx, key_epoch, &secrets, &rng)
             .map_err(|_| internal())?;
+        let console_role = ConsoleRole::from_name(&a.console_role).ok_or_else(internal)?;
+        let ttl = self
+            .timing
+            .unit
+            .saturating_mul(a.expires_in)
+            .saturating_add(self.timing.grace);
+        // OQ-3: keys 8-10, so a restarted card knows the give-up point and checks the 200 against the 201's console
+        let issued = IssuedFacts {
+            expires_at_unix_ms: self
+                .now_unix_ms()
+                .saturating_add(u64::from(a.expires_in).saturating_mul(1000)),
+            console_id: a.console_id,
+            console_role,
+        };
         let claim = ConsoleClaim {
             kind: ConsoleClaimKind::ConsolePairing,
             claim_id: r.claim_id,
@@ -500,13 +706,34 @@ impl ConsoleHost {
             state: ClaimState::Authorized,
             rev: 2,
             sealed: Some(sealed),
+            issued: Some(issued),
+            cause: None,
         };
         let bytes = binding::encode_console_claim(&claim).map_err(|e| {
             tracing::warn!(error = %e, "console bindings: the authorized claim does not encode");
             internal()
         })?;
+        let received = Instant::now();
         self.persist_authorized(r.g, bytes)
             .map_err(Refusal::problem)?;
+        self.start_poller(
+            PollTarget {
+                binding_id: r.binding_id,
+                claim_id: r.claim_id,
+                request_id: r.request_id,
+                kind: ConsoleClaimKind::ConsolePairing,
+                g: r.g,
+                rev: 2,
+                node_id: r.node_id,
+                console_url: r.console_url.clone(),
+                pin: r.pin.clone(),
+                ceiling: r.ceiling.clone(),
+                issued,
+                interval: a.interval,
+                deadline: received.checked_add(ttl).unwrap_or(received),
+            },
+            secrets,
+        );
         serde_json::to_vec(&RegisterConsoleAccepted {
             binding_id: r.binding_id,
             claim_id: r.claim_id,
@@ -561,6 +788,16 @@ impl ConsoleHost {
             .journal
             .lock()
             .map_err(|_| mgt::MGT_LOCAL_PERSIST_FAILED)?;
+        // OQ-8: one owner per card (SEAM-23 §3.5.2); a register while a binding is active or transferring writes
+        // nothing, checked under the journal lock the batch is appended under
+        let folded = fold(journal.frames()).map_err(|_| err::ERR_DEPENDENCY_UNAVAILABLE)?;
+        if folded.owned() {
+            tracing::warn!(
+                binding_generation = g,
+                "console bindings: a binding is active or transferring; the register is refused"
+            );
+            return Err(con::CON_OWNER_CONFLICT);
+        }
         let node = journal.node_id().ok_or(err::ERR_INTERNAL)?;
         let at = super::claim_audit::unix_ns(self.now_unix_ms()).ok_or(err::ERR_INTERNAL)?;
         let audit = console_audit::record(node, at, requested).map_err(|e| {
@@ -582,7 +819,448 @@ impl ConsoleHost {
             e.code(PersistPhase::Append)
         })
     }
+
+    /// Starts the card's one redeem poller for `t` (holding `secrets`), replacing any older one, unless a register
+    /// has raised the floor past `t.g` meanwhile.
+    fn start_poller(self: &Arc<Self>, t: PollTarget, secrets: ClaimSecrets) {
+        let mut inner = self.lock();
+        if inner.floor != t.g {
+            tracing::info!(
+                binding_generation = t.g,
+                "console redeem: superseded before polling started"
+            );
+            return;
+        }
+        if let Some((_, h)) = inner.poller.take() {
+            h.abort();
+        }
+        let g = t.g;
+        let task = self
+            .handle
+            .spawn(console_poll::run(Arc::clone(self), t, secrets));
+        inner.poller = Some((g, task.abort_handle()));
+    }
+
+    /// Whether `t` is still the binding at the floor, still pending, with its claim still authorized at `t.rev` and
+    /// not consumed (checked before every poll).
+    pub(crate) fn still_current(&self, t: &PollTarget) -> bool {
+        let inner = self.lock();
+        if inner.floor != t.g {
+            return false;
+        }
+        let Ok(journal) = self.journal.lock() else {
+            return false;
+        };
+        fold(journal.frames())
+            .is_ok_and(|f| still_pending(&f, t.binding_id, t.g, t.claim_id, t.rev))
+    }
+
+    /// The activation batch of a checked `200` (slice 3b §5): `0x8021` `active` for the same binding, `0x8020` and
+    /// J1 `con.binding.activated`, one `fdatasync`. Nothing is journalled when the binding is no longer the pending one
+    /// at the floor, the claim no longer the authorized one, an `0x8020` names it already, another binding is active
+    /// or transferring, or the floors cannot be read; an outcome-unknown append is never retried (a restart re-folds).
+    pub(crate) fn activate(&self, t: &PollTarget, request_key: [u8; 32], r: Redeemed) {
+        // the floors handle locks itself and then the journal: read it before taking either lock
+        let Some(key_epoch) = self.epochs.key_epoch() else {
+            tracing::error!(
+                binding_generation = t.g,
+                "console redeem: the identity floors cannot be read; nothing is journalled"
+            );
+            return;
+        };
+        let inner = self.lock();
+        let Ok(mut journal) = self.journal.lock() else {
+            tracing::error!("console redeem: the journal lock is poisoned; nothing is journalled");
+            return;
+        };
+        let Ok(folded) = fold(journal.frames()) else {
+            return;
+        };
+        // SEAM-23 INV-CON-07: the same pending 0x8021 moves to active, once, and only at the floor
+        let current =
+            inner.floor == t.g && still_pending(&folded, t.binding_id, t.g, t.claim_id, t.rev);
+        let pending = folded.binding(t.binding_id).filter(|_| current);
+        let Some(pending) = pending else {
+            tracing::warn!(
+                binding_generation = t.g,
+                "console redeem: the binding is no longer the pending one at the floor; nothing is journalled"
+            );
+            return;
+        };
+        // SEAM-23 INV-CON-08: one active binding per card
+        if folded.owned() {
+            tracing::warn!(
+                binding_generation = t.g,
+                code = con::CON_OWNER_CONFLICT.name().unwrap_or("?"),
+                "console redeem: another binding is active or transferring; nothing is journalled"
+            );
+            return;
+        }
+        let Some(node) = journal.node_id() else {
+            return;
+        };
+        let seq = next_seq(journal.frames());
+        let groups: Vec<u8> = r.delegated.iter().map(|g| g.code()).collect();
+        let console_id = r.console_id;
+        let credential_generation = r.credential_generation;
+        let audit = Activated {
+            binding_id: *t.binding_id.as_bytes(),
+            claim_id: *t.claim_id.as_bytes(),
+            binding_generation: t.g,
+            console_id: *console_id.as_bytes(),
+            credential_generation: r.credential_generation,
+            delegation_revision: r.delegation_revision,
+            groups,
+            console_role: u32::try_from(r.console_role.code()).unwrap_or(u32::MAX),
+            role_changed: r.console_role != t.issued.console_role,
+            credential_not_after: r.not_after,
+            leaf_sha256: r.leaf_sha256,
+            key_epoch,
+        };
+        let active = ConsoleBinding {
+            state: BindingState::Active,
+            reservation: None,
+            established: Some(Established {
+                console_id,
+                credential_generation: r.credential_generation,
+                key_epoch,
+                // key 9 stores the CA DER only: the console re-issues it per serve; identify it by SPKI, never DER/issuer/serial
+                credential_chain: r.chain,
+                credential_not_after: r.not_after,
+                delegated_actions: r.delegated,
+                delegation_revision: r.delegation_revision,
+                console_role: r.console_role,
+                desired_state_key: r.desired_state_key,
+                established_at: seq,
+            }),
+            ..pending.clone()
+        };
+        let consumed = ConsumedClaim {
+            claim_id: t.claim_id,
+            kind: t.kind,
+            request_key,
+            console_id,
+            consumed_at: seq.saturating_add(1),
+            prune_not_before: (t.issued.expires_at_unix_ms / 1000).saturating_add(86_400),
+        };
+        let at = super::claim_audit::unix_ns(self.now_unix_ms());
+        let records = binding::encode_binding(&active)
+            .map_err(|e| e.to_string())
+            .and_then(|b| {
+                Ok((
+                    b,
+                    binding::encode_consumed_claim(&consumed).map_err(|e| e.to_string())?,
+                ))
+            })
+            .and_then(|(b, c)| {
+                let at = at.ok_or_else(|| "no audit time".to_owned())?;
+                let a = console_audit::activated_record(node, at, &audit)
+                    .map_err(|e| format!("{e:?}"))?;
+                Ok((b, c, a))
+            });
+        let (binding_bytes, consumed_bytes, audit) = match records {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::error!(error = %e, "console redeem: the activation batch does not encode");
+                return;
+            }
+        };
+        // SEAM-19 INV-DEP-09: the activation is one batch, durable before anything reports it
+        let batch = [
+            (BINDING_RECORD_TYPE, PAYLOAD_VERSION, binding_bytes),
+            (CONSUMED_RECORD_TYPE, PAYLOAD_VERSION, consumed_bytes),
+            audit,
+        ];
+        match journal.append_batch(&batch) {
+            Ok(last) if last == seq.saturating_add(2) => tracing::info!(
+                binding_generation = t.g,
+                credential_generation,
+                "console redeem: the binding is active"
+            ),
+            Ok(last) => tracing::error!(
+                binding_generation = t.g,
+                expected = seq.saturating_add(2),
+                last,
+                "console redeem: the activation batch landed at other seqs than keys 18 and 5 name"
+            ),
+            Err(e) => tracing::warn!(
+                binding_generation = t.g,
+                error = %e,
+                "console redeem: the activation batch was not journalled; polling stops (a restart re-folds)"
+            ),
+        }
+    }
+
+    /// The failure batch (slice 3b §4): `0x8021` `removed` for the same binding (its g stays in the floor), `0x8023`
+    /// at rev + 1 in state `failed` with `cause` and nothing sealed, and J1 `con.binding.removed`, one `fdatasync`.
+    /// Nothing is journalled when the binding is no longer the pending one at the floor.
+    pub(crate) fn fail(&self, t: &PollTarget, cause: ClaimCause) {
+        let inner = self.lock();
+        let Ok(mut journal) = self.journal.lock() else {
+            tracing::error!("console redeem: the journal lock is poisoned; nothing is journalled");
+            return;
+        };
+        let Ok(folded) = fold(journal.frames()) else {
+            return;
+        };
+        let current =
+            inner.floor == t.g && still_pending(&folded, t.binding_id, t.g, t.claim_id, t.rev);
+        let pending = folded.binding(t.binding_id).filter(|_| current);
+        let (Some(pending), Some(node)) = (pending, journal.node_id()) else {
+            tracing::warn!(
+                binding_generation = t.g,
+                "console redeem: the binding is no longer the pending one at the floor; nothing is journalled"
+            );
+            return;
+        };
+        let removed = ConsoleBinding {
+            state: BindingState::Removed,
+            reservation: None,
+            established: None,
+            ..pending.clone()
+        };
+        // SEAM-23 INV-CON-05: the failed claim drops the sealed secrets (OQ-4)
+        let failed = ConsoleClaim {
+            kind: t.kind,
+            claim_id: t.claim_id,
+            binding_id: t.binding_id,
+            request_id: t.request_id,
+            state: ClaimState::Failed,
+            rev: t.rev.saturating_add(1),
+            sealed: None,
+            issued: None,
+            cause: Some(cause),
+        };
+        let audit = Removed {
+            binding_id: *t.binding_id.as_bytes(),
+            claim_id: *t.claim_id.as_bytes(),
+            binding_generation: t.g,
+            cause: u32::try_from(cause.code()).unwrap_or(u32::MAX),
+        };
+        let at = super::claim_audit::unix_ns(self.now_unix_ms());
+        let records = binding::encode_binding(&removed)
+            .map_err(|e| e.to_string())
+            .and_then(|b| {
+                Ok((
+                    b,
+                    binding::encode_console_claim(&failed).map_err(|e| e.to_string())?,
+                ))
+            })
+            .and_then(|(b, c)| {
+                let at = at.ok_or_else(|| "no audit time".to_owned())?;
+                let a = console_audit::removed_record(node, at, &audit)
+                    .map_err(|e| format!("{e:?}"))?;
+                Ok((b, c, a))
+            });
+        let (binding_bytes, claim_bytes, audit) = match records {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::error!(error = %e, "console redeem: the failure batch does not encode");
+                return;
+            }
+        };
+        let batch = [
+            (BINDING_RECORD_TYPE, PAYLOAD_VERSION, binding_bytes),
+            (CLAIM_RECORD_TYPE, PAYLOAD_VERSION, claim_bytes),
+            audit,
+        ];
+        match journal.append_batch(&batch) {
+            Ok(_) => tracing::info!(
+                binding_generation = t.g,
+                cause = cause.name(),
+                "console redeem: the claim failed; the binding is removed"
+            ),
+            Err(e) => tracing::warn!(
+                binding_generation = t.g,
+                error = %e,
+                "console redeem: the failure batch was not journalled (a restart re-folds)"
+            ),
+        }
+    }
+
+    /// At start (slice 3b §6): polls again for the one eligible claim (kind 1, latest frame `authorized`, no `0x8020`
+    /// names it, its binding's latest frame `pending` at the floor). Past its give-up point it fails `expired`; a seal
+    /// that does not open fails `unsealable` and its secrets are never sent (R-S1); a key store or floors that cannot
+    /// be read send and journal nothing (the next start retries). Stale claims stay inert (OQ-11).
+    pub(crate) fn resume(self: &Arc<Self>) {
+        // the floors handle locks itself and then the journal: read it before taking either lock
+        let key_epoch = self.epochs.key_epoch();
+        let found = {
+            let inner = self.lock();
+            let Ok(journal) = self.journal.lock() else {
+                return;
+            };
+            let Ok(f) = fold(journal.frames()) else {
+                return;
+            };
+            let node_id = journal.node_id().and_then(|n| NodeId::from_bytes(n).ok());
+            let eligible = f
+                .claims
+                .iter()
+                .filter(|c| {
+                    c.kind == ConsoleClaimKind::ConsolePairing
+                        && c.state == ClaimState::Authorized
+                        && !f.is_consumed(c.claim_id)
+                })
+                .find_map(|c| {
+                    let b = f.binding(c.binding_id)?;
+                    (b.state == BindingState::Pending && b.binding_generation == inner.floor)
+                        .then(|| (c.clone(), b.clone()))
+                });
+            eligible.map(|(c, b)| (c, b, node_id))
+        };
+        let Some((claim, b, node_id)) = found else {
+            tracing::info!("console redeem: no claim to resume");
+            return;
+        };
+        let (Some(node_id), Some(issued), Some(sealed), Some(pin)) =
+            (node_id, claim.issued, claim.sealed.as_ref(), tls_pin(&b))
+        else {
+            tracing::warn!(
+                binding_generation = b.binding_generation,
+                "console redeem: the claim cannot be resumed (no node ID, keys 6-10 or pinned trust)"
+            );
+            return;
+        };
+        let deadline = console_poll::deadline_at(
+            issued.expires_at_unix_ms,
+            self.now_unix_ms(),
+            self.timing.grace,
+        );
+        let t = PollTarget {
+            binding_id: b.binding_id,
+            claim_id: claim.claim_id,
+            request_id: claim.request_id,
+            kind: claim.kind,
+            g: b.binding_generation,
+            rev: claim.rev,
+            node_id,
+            console_url: b.console_url.clone(),
+            pin,
+            ceiling: b.card_ceiling.clone(),
+            issued,
+            interval: MIN_INTERVAL,
+            deadline: deadline.unwrap_or_else(Instant::now),
+        };
+        if deadline.is_none() {
+            tracing::warn!(
+                binding_generation = t.g,
+                "console redeem: the authorization is past its give-up point at start; the claim fails"
+            );
+            self.fail(&t, ClaimCause::Expired);
+            return;
+        }
+        let Some(key_epoch) = key_epoch else {
+            tracing::error!(
+                binding_generation = t.g,
+                "console redeem: the identity floors cannot be read; not resumed (the next start retries)"
+            );
+            return;
+        };
+        let ctx = SealContext {
+            kind: t.kind,
+            node_id: *node_id.as_bytes(),
+            claim_id: t.claim_id,
+            binding_id: t.binding_id,
+            request_id: t.request_id,
+        };
+        match console_seal::open(self.keys.as_ref(), &ctx, key_epoch, sealed) {
+            Ok(secrets) => {
+                tracing::info!(binding_generation = t.g, "console redeem: resumed");
+                self.start_poller(t, secrets);
+            }
+            // SEAM-23 INV-CON-05: a seal that does not open is never sent under the same dz (R-S1)
+            Err(SealError::NotOpenable) => {
+                tracing::error!(
+                    binding_generation = t.g,
+                    "console redeem: the claim's seal does not open; the claim fails and nothing is sent"
+                );
+                self.fail(&t, ClaimCause::Unsealable);
+            }
+            Err(SealError::Unavailable) => tracing::error!(
+                binding_generation = t.g,
+                "console redeem: the key store cannot open the seal; not resumed (the next start retries)"
+            ),
+        }
+    }
+
+    /// The flat view of `binding_id` (OQ-7).
+    ///
+    /// # Errors
+    /// `ERR_CONCEALED_NOT_FOUND` for a malformed or unknown ID; `ERR_DEPENDENCY_UNAVAILABLE` when the journal cannot be
+    /// read or folded.
+    fn view(&self, binding_id: &str) -> Result<ConsoleBindingView, Refusal> {
+        let concealed = || Refusal::problem(err::ERR_CONCEALED_NOT_FOUND);
+        let unavailable = || Refusal::problem(err::ERR_DEPENDENCY_UNAVAILABLE);
+        // SEAM-20 INV-ERR-06: a malformed ID looks exactly like an unknown one
+        let id = ConsoleBindingId::parse_text(binding_id).map_err(|_| concealed())?;
+        let f = {
+            let journal = self.journal.lock().map_err(|_| unavailable())?;
+            fold(journal.frames()).map_err(|_| unavailable())?
+        };
+        let b = f.binding(id).ok_or_else(concealed)?;
+        let names = |g: &[ActionGroup]| g.iter().map(|a| a.name().to_owned()).collect::<Vec<_>>();
+        let enrollment =
+            f.claims
+                .iter()
+                .rev()
+                .find(|c| c.binding_id == id)
+                .map(|c| EnrollmentView {
+                    claim_id: c.claim_id,
+                    state: if f.is_consumed(c.claim_id) {
+                        "consumed".to_owned()
+                    } else {
+                        c.state.name().to_owned()
+                    },
+                    cause: c.cause.map(|x| x.name().to_owned()),
+                });
+        let e = b.established.as_ref();
+        Ok(ConsoleBindingView {
+            binding_id: b.binding_id,
+            state: b.state.name().to_owned(),
+            binding_generation: b.binding_generation.to_string(),
+            console_identity: b.console_identity.clone(),
+            console_id: e.map(|e| e.console_id),
+            console_role: e.map(|e| e.console_role.name().to_owned()),
+            credential_generation: e.map(|e| e.credential_generation.to_string()),
+            delegation_revision: e.map(|e| e.delegation_revision.to_string()),
+            credential_not_after: e
+                .and_then(|e| e.credential_not_after.checked_mul(1000))
+                .and_then(Rfc3339Millis::from_unix_millis),
+            delegated_actions: e.map(|e| names(&e.delegated_actions)).unwrap_or_default(),
+            card_ceiling: names(&b.card_ceiling),
+            // INV-CON-12: no channel exists before the channel slice
+            channel: "disabled".to_owned(),
+            enrollment,
+        })
+    }
 }
+
+/// `GET /v1/system/console-bindings/{binding_id}`. `session` is verified for this node on `agent.mgmt`; `target` is
+/// the request target.
+pub(crate) fn view_route(target: &str, session: &VerifiedSession, host: &ClaimHost) -> Answer {
+    let refuse = |r: Refusal| Answer::Refused(r);
+    // SEAM-14 INV-AUZ-13: the binding view is node.admin's, never the claim's restricted session
+    if let Err(r) = host.require_node_admin(session) {
+        return refuse(r);
+    }
+    let Some(c) = host.console.as_ref() else {
+        return refuse(Refusal::problem(err::ERR_DEPENDENCY_UNAVAILABLE));
+    };
+    let id = target
+        .strip_prefix(CONSOLE_BINDINGS_ITEM_PREFIX)
+        .unwrap_or_default();
+    match c.view(id) {
+        Ok(v) => match serde_json::to_vec(&v) {
+            Ok(b) => Answer::Json(200, b),
+            Err(_) => refuse(Refusal::problem(err::ERR_INTERNAL)),
+        },
+        Err(r) => refuse(r),
+    }
+}
+
+/// The item route's prefix.
+pub(crate) const CONSOLE_BINDINGS_ITEM_PREFIX: &str = "/v1/system/console-bindings/";
 
 /// `POST /v1/system/console-bindings`. `session` is verified for this node on `agent.mgmt`.
 pub(crate) async fn route<S: AsyncRead + Unpin>(

@@ -200,6 +200,60 @@ pub struct RegisterConsoleAccepted {
     pub fingerprint: String,
 }
 
+/// The item route of one binding (slice 3b): `GET /v1/system/console-bindings/{binding_id}`.
+pub const CONSOLE_BINDING_ITEM_PATH: &str = "/v1/system/console-bindings/{binding_id}";
+
+/// The enrollment claim of a binding, as [`ConsoleBindingView`] shows it (slice 3b, flat view).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EnrollmentView {
+    pub claim_id: EnrollmentClaimId,
+    /// `pending`, `authorized`, `failed` or `consumed` (the claim's latest `0x8023` state, or `consumed` once an
+    /// `0x8020` names it).
+    pub state: String,
+    /// The failed claim's cause (`denied`, `expired`, `consumed`, `owner_conflict`, `unknown`, `pop_refused`,
+    /// `unsealable`, `expired_local`); absent in every other state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cause: Option<String>,
+}
+
+/// `GET /v1/system/console-bindings/{binding_id}` (slice 3b; SEAM-17 §3.17.2's `ConsoleBindingView`, flat interim
+/// form): the binding's latest `0x8021` record and its claim. Never a certificate, a key, a trust digest, the device code
+/// or a nonce. The established members are present exactly when the binding has been active.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConsoleBindingView {
+    pub binding_id: ConsoleBindingId,
+    /// `pending`, `active`, `transferring`, `revoked` or `removed`.
+    pub state: String,
+    /// Decimal string (SEAM-17 §3.4).
+    pub binding_generation: String,
+    pub console_identity: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub console_id: Option<ConsoleId>,
+    /// `production` or `pdk`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub console_role: Option<String>,
+    /// Decimal string.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_generation: Option<String>,
+    /// Decimal string.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegation_revision: Option<String>,
+    /// The credential leaf's `notAfter` (the console's clock).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_not_after: Option<crate::meta::Rfc3339Millis>,
+    /// SEAM-23 §3.5.3 names, ascending by code; empty until the binding is established.
+    pub delegated_actions: Vec<String>,
+    /// SEAM-23 §3.5.3 names, ascending by code (the card-side ceiling).
+    pub card_ceiling: Vec<String>,
+    /// `disabled` until the channel slice.
+    pub channel: String,
+    /// The binding's claim; absent when no claim names the binding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enrollment: Option<EnrollmentView>,
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test module; SEAM-01 §3.11
@@ -381,5 +435,76 @@ mod tests {
             serde_json::from_value::<RegisterConsoleAccepted>(v).unwrap(),
             a
         );
+    }
+
+    /// The flat binding view: a pending binding omits every established member and the cause; an active one carries
+    /// them, generations as decimal strings; no member names a certificate, key, trust digest or secret; an unknown
+    /// member is refused on read.
+    #[test]
+    fn the_binding_view_is_flat_and_omits_absent_members() {
+        let pending = ConsoleBindingView {
+            binding_id: ConsoleBindingId::from_bytes([0x40; 16]).unwrap(),
+            state: "pending".to_owned(),
+            binding_generation: "2".to_owned(),
+            console_identity: "c.test".to_owned(),
+            console_id: None,
+            console_role: None,
+            credential_generation: None,
+            delegation_revision: None,
+            credential_not_after: None,
+            delegated_actions: Vec::new(),
+            card_ceiling: vec!["observe".to_owned()],
+            channel: "disabled".to_owned(),
+            enrollment: Some(EnrollmentView {
+                claim_id: EnrollmentClaimId::from_bytes([0x41; 16]).unwrap(),
+                state: "authorized".to_owned(),
+                cause: None,
+            }),
+        };
+        let v = serde_json::to_value(&pending).unwrap();
+        let o = v.as_object().unwrap();
+        for absent in [
+            "console_id",
+            "console_role",
+            "credential_generation",
+            "delegation_revision",
+            "credential_not_after",
+        ] {
+            assert!(!o.contains_key(absent), "{absent}");
+        }
+        assert!(!o["enrollment"].as_object().unwrap().contains_key("cause"));
+        let active = ConsoleBindingView {
+            state: "active".to_owned(),
+            console_id: Some(ConsoleId::from_bytes([0x42; 16]).unwrap()),
+            console_role: Some("pdk".to_owned()),
+            credential_generation: Some("1".to_owned()),
+            delegation_revision: Some("1".to_owned()),
+            credential_not_after: crate::meta::Rfc3339Millis::from_unix_millis(1_762_604_800_000),
+            delegated_actions: vec!["observe".to_owned()],
+            ..pending
+        };
+        let v = serde_json::to_value(&active).unwrap();
+        let o = v.as_object().unwrap();
+        assert_eq!(o["credential_generation"], "1");
+        assert_eq!(o["credential_not_after"], "2025-11-08T12:26:40.000Z");
+        assert!(o["console_id"].as_str().unwrap().starts_with("cs_"));
+        for k in o.keys() {
+            assert!(
+                !["chain", "cert", "key", "sha256", "device_code", "nonce"]
+                    .iter()
+                    .any(|w| k.contains(w)),
+                "{k}"
+            );
+        }
+        assert_eq!(
+            serde_json::from_value::<ConsoleBindingView>(v.clone()).unwrap(),
+            active
+        );
+        let mut extra = v;
+        extra
+            .as_object_mut()
+            .unwrap()
+            .insert("chain".to_owned(), serde_json::json!([]));
+        assert!(serde_json::from_value::<ConsoleBindingView>(extra).is_err());
     }
 }

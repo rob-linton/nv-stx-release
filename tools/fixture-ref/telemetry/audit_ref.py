@@ -489,6 +489,25 @@ def validate_member(name, m):
         groups = m.get("requested_groups", b"")
         need(len(groups) <= 8 and all(1 <= c <= 8 for c in groups)
              and all(a < b for a, b in zip(groups, groups[1:])), "details.requested_groups")
+    elif name == "con_binding_activated":
+        need(id16(m.get("binding_id", b"")), "details.binding_id")
+        need(id16(m.get("claim_id", b"")), "details.claim_id")
+        need(m.get("binding_generation", 0) >= 1, "details.binding_generation")
+        need(id16(m.get("console_id", b"")), "details.console_id")
+        need(m.get("credential_generation", 0) >= 1, "details.credential_generation")
+        need(m.get("delegation_revision", 0) >= 1, "details.delegation_revision")
+        groups = m.get("delegated_groups", b"")
+        need(len(groups) <= 8 and all(1 <= c <= 8 for c in groups)
+             and all(a < b for a, b in zip(groups, groups[1:])), "details.delegated_groups")
+        need(m.get("console_role", 0) in (0, 1), "details.console_role")
+        need(m.get("credential_not_after", 0) >= 1, "details.credential_not_after")
+        need(len(m.get("leaf_sha256", b"")) == 32, "details.leaf_sha256")
+        need(m.get("key_epoch", 0) >= 1, "details.key_epoch")
+    elif name == "con_binding_removed":
+        need(id16(m.get("binding_id", b"")), "details.binding_id")
+        need(id16(m.get("claim_id", b"")), "details.claim_id")
+        need(m.get("binding_generation", 0) >= 1, "details.binding_generation")
+        need(m.get("cause", 0) in range(1, 9), "details.cause")
     elif name == "rpc_request_rejected":
         need(m.get("reason", 0) in range(1, 6), "details.reason")
         peer = m.get("peer_node_id", b"")
@@ -609,6 +628,9 @@ K_CON_REQUESTED = 0x000B0001
 CONSOLE_BINDINGS_CREATE = 10
 CON_BINDING = bytes.fromhex("63620000000000000000000000000010")
 CON_CLAIM = bytes.fromhex("6e630000000000000000000000000011")
+# slice 3b: the poller's activation and failure records (the system agent, action 10)
+K_CON_ACTIVATED, K_CON_REMOVED = 0x000B0002, 0x000B0003
+CON_CONSOLE = bytes.fromhex("400000000000000000000000000000c0")
 
 
 def eid(n):
@@ -817,6 +839,26 @@ def goldens():
         "console_identity": "console.example.com", "requested_groups": bytes([1, 2, 3, 4, 5, 6, 7]),
         "channel_enabled": True}}
     g["kind-con-binding-requested"] = ev
+    # slice 3b: the poller activates the binding (the system agent, action 10, the binding as the target, no request ID
+    # or idempotency digest), details without a certificate, key, device code or nonce ...
+    ev = base(42, K_CON_ACTIVATED)
+    ev.update(source=agent, actor={"system": {"service": "agent"}}, action=CONSOLE_BINDINGS_CREATE, request_id=b"",
+              claim_class=3,
+              target={"scope": dict(NODE_SCOPE), "resource_kind": "console_binding", "resource_id": CON_BINDING})
+    ev["details"] = {"con_binding_activated": {
+        "binding_id": CON_BINDING, "claim_id": CON_CLAIM, "binding_generation": 2, "console_id": CON_CONSOLE,
+        "credential_generation": 1, "delegation_revision": 1, "delegated_groups": bytes([1, 2, 3]),
+        "console_role": 1, "role_changed": False, "credential_not_after": 1_762_604_800,
+        "leaf_sha256": bytes(range(32)), "key_epoch": 3}}
+    g["kind-con-binding-activated"] = ev
+    # ... or removes it with the claim's cause (1 = denied)
+    ev = base(43, K_CON_REMOVED)
+    ev.update(source=agent, actor={"system": {"service": "agent"}}, action=CONSOLE_BINDINGS_CREATE, request_id=b"",
+              claim_class=3,
+              target={"scope": dict(NODE_SCOPE), "resource_kind": "console_binding", "resource_id": CON_BINDING})
+    ev["details"] = {"con_binding_removed": {
+        "binding_id": CON_BINDING, "claim_id": CON_CLAIM, "binding_generation": 2, "cause": 1}}
+    g["kind-con-binding-removed"] = ev
     # every outcome (succeeded and denied above)
     ev = base(5)
     ev["outcome"] = {"failed": {"error_code": "MGT_LOCAL_PERSIST_FAILED"}}

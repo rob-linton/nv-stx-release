@@ -185,6 +185,37 @@
           "fingerprint": {"type": "string", "pattern": "^nvfp1:", "description": "The card's fingerprint (SEAM-13 §3.5) for the approver to compare"}
         }
       },
+      "EnrollmentView": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["claim_id", "state"],
+        "properties": {
+          "claim_id": {"type": "string", "pattern": "^nc_[0-9a-hjkmnp-tv-z]{26}$"},
+          "state": {"type": "string", "enum": ["pending", "authorized", "failed", "consumed"]},
+          "cause": {"type": "string", "enum": ["denied", "expired", "consumed", "owner_conflict", "unknown", "pop_refused", "unsealable", "expired_local"], "description": "Present exactly when state is failed"}
+        }
+      },
+      "ConsoleBindingView": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["binding_id", "state", "binding_generation", "console_identity", "delegated_actions", "card_ceiling", "channel"],
+        "description": "One binding's latest 0x8021 record and its claim; never a certificate, key, trust digest, device code or nonce. The console_id, console_role, credential_generation, delegation_revision and credential_not_after members are present exactly when the binding has been established",
+        "properties": {
+          "binding_id": {"type": "string", "pattern": "^cb_[0-9a-hjkmnp-tv-z]{26}$"},
+          "state": {"type": "string", "enum": ["pending", "active", "transferring", "revoked", "removed"]},
+          "binding_generation": {"type": "string", "pattern": "^[1-9][0-9]*$"},
+          "console_identity": {"type": "string", "maxLength": 253},
+          "console_id": {"type": "string", "pattern": "^cs_[0-9a-hjkmnp-tv-z]{26}$"},
+          "console_role": {"type": "string", "enum": ["production", "pdk"]},
+          "credential_generation": {"type": "string", "pattern": "^[1-9][0-9]*$"},
+          "delegation_revision": {"type": "string", "pattern": "^[1-9][0-9]*$"},
+          "credential_not_after": {"type": "string", "format": "date-time", "description": "The credential leaf's notAfter (the console's clock)"},
+          "delegated_actions": {"type": "array", "maxItems": 8, "items": {"type": "string", "enum": ["observe", "packages", "installations", "core_upgrade", "node_config", "service_ops", "dev", "transfer"]}},
+          "card_ceiling": {"type": "array", "maxItems": 8, "items": {"type": "string", "enum": ["observe", "packages", "installations", "core_upgrade", "node_config", "service_ops", "dev", "transfer"]}},
+          "channel": {"type": "string", "enum": ["disabled"]},
+          "enrollment": {"$ref": "#/components/schemas/EnrollmentView"}
+        }
+      },
       "ByteRange": {
         "type": "object",
         "additionalProperties": false,
@@ -357,6 +388,26 @@
           "421": {"$ref": "#/components/responses/Problem"},
           "422": {"$ref": "#/components/responses/Problem"},
           "429": {"$ref": "#/components/responses/Problem"},
+          "500": {"$ref": "#/components/responses/Problem"},
+          "503": {"$ref": "#/components/responses/Problem"}
+        }
+      }
+    },
+    "/v1/system/console-bindings/{binding_id}": {
+      "parameters": [
+        {"name": "binding_id", "in": "path", "required": true, "schema": {"type": "string", "pattern": "^cb_[0-9a-hjkmnp-tv-z]{26}$"}}
+      ],
+      "get": {
+        "operationId": "system.console_bindings.get",
+        "summary": "One console binding and its enrollment claim, folded from the host journal (SEAM-17 §3.17.2 ConsoleBindingView, flat interim form; slice 3b). Needs an unrestricted node.admin session; an unknown or malformed binding ID is the concealed 404",
+        "x-nv-stx-authority": "node",
+        "x-nv-stx-listener": "agent.mgmt",
+        "security": [{"session": []}],
+        "responses": {
+          "200": {"description": "The binding", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ConsoleBindingView"}}}},
+          "401": {"$ref": "#/components/responses/Problem"},
+          "403": {"$ref": "#/components/responses/Problem"},
+          "404": {"$ref": "#/components/responses/Problem"},
           "500": {"$ref": "#/components/responses/Problem"},
           "503": {"$ref": "#/components/responses/Problem"}
         }

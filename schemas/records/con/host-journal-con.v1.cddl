@@ -3,7 +3,7 @@
 ;
 ; CON's host-journal payloads (SEAM-23 §3.5.1, SEAM-19 §3.20), payload_version 1. Each payload is one nvstx-dcbor-v1
 ; item (SEAM-02 §3.16b), framed by the journal with its record_type and payload_version. Codec:
-; nv_stx_console_proto::binding (0x8021 and the 0x8023 console-claim body). Golden vectors:
+; nv_stx_console_proto::binding (0x8020, 0x8021 and the 0x8023 console-claim body). Golden vectors:
 ; crates/nv-stx-console-proto/tests/vectors/host-journal-con-v1.txt, from tools/fixture-ref/con_host_journal_ref.py.
 ;
 ; Part 1 is the SEAM-23 §3.5.1 block verbatim. Part 2 writes out, as rules, the value sets that block names only in
@@ -76,22 +76,34 @@ transfer-pending = any
 ; - key 2 starts with "https://" and is at most 2048 bytes; key 3 is 1-253 bytes;
 ; - keys 11 and 12 hold §3.5.3 codes 1-8 in strictly ascending order;
 ; - every 16-byte ID (keys 1 and 5, a clamp's id and subject) is never all-zero (SEAM-02 INV-DM-24).
-; consumed-claim (0x8020) is the redeem slice's; this payload_version has no codec for it yet.
+; consumed-claim (0x8020), codec nv_stx_console_proto::binding::{encode,decode}_consumed_claim (slice 3b): unknown keys
+; are refused; keys 1 and 4 are never all-zero; key 2 is a console claim kind (1, 2 or 3; any other is UnknownKind);
+; key 3 is exactly 32 bytes. The card writes it in the activation batch with key 5 = the frame's own seq and key 6 =
+; the authorization's expires_at (Unix seconds) + 86 400. Reader rule: a claim whose claim_id appears in an 0x8020 is
+; consumed; no terminal 0x8023 frame follows it.
 
 ; ---- Part 3: the 0x8023 body of kinds 1, 2 and 3 (SEAM-17 §3.13.1's enrollment-claim-v1 envelope,
 ; schemas/records/mgmt/host-journal-mgt.v1.cddl: {1: kind, 2: body}). Unknown keys are refused; the IDs are never
 ; all-zero; the envelope kind must be 1, 2 or 3. There is no expiry. Slice 2a (nv-stx3's rulings R-S1 and R-S2 of
 ; 7 November 2026) adds state 2 authorized and keys 6 and 7 at this same payload_version 1 (no card held a claim frame
-; before it); keys 6 and 7 are present exactly in state 2.
+; before it); keys 6 and 7 are present exactly in state 2. Slice 3b (nv-stx3's rulings OQ-3 and OQ-4 of 7 November
+; 2026), still payload_version 1 (no card holds a slice-2a claim): state 2 also carries keys 8-10; state 3 failed
+; carries key 11 and none of keys 6-10. Keys 6-10 are present exactly in state 2, key 11 exactly in state 3.
 console-claim-v1 = {
   1 => bstr .size 16,   ; claim_id: EnrollmentClaimId 0x001B raw bytes
   2 => bstr .size 16,   ; binding_id: ConsoleBindingId 0x001A of the 0x8021 written in the same batch
   3 => bstr .size 16,   ; request_id: RequestId 0x0016, the device-authorization create's idempotency handle (§3.4.2), drawn once with the claim
-  4 => 1 / 2,           ; state: 1 pending (journalled with the pending binding), 2 authorized (the console's 201 checked and sealed)
+  4 => 1 / 2 / 3,       ; state: 1 pending (journalled with the pending binding), 2 authorized (the console's 201 checked and sealed), 3 failed
   5 => uint .ge 1,      ; rev
   ? 6 => bstr .size 117, ; sealed: nonce(12) || AES-256-GCM(plaintext 89 B) || tag(16); R-S1 below
   ? 7 => uint .ge 1,    ; seal_key_epoch: the MK KeyEpoch at seal
+  ? 8 => uint .ge 1,    ; expires_at_unix_ms: the card's wall clock at the 201 + expires_in (no trusted time, SEAM-06)
+  ? 9 => bstr .size 16, ; console_id: the 201's ConsoleId 0x00C0 raw bytes, never all-zero
+  ? 10 => console-role, ; console_role: the 201's (0 production, 1 pdk)
+  ? 11 => claim-cause,  ; cause of a failed claim
 }
+claim-cause = 1..8      ; 1 denied, 2 expired, 3 consumed, 4 owner_conflict, 5 unknown, 6 pop_refused, 7 unsealable,
+                        ; 8 expired_local
 ; R-S1 sealing (the agent's; this codec carries the bytes only):
 ;   K   = ServiceKeyStore::derive_secret("mk", "nv-stx/con/claim-seal-key/v1") (HKDF-SHA256, salt nv-stx/keystore-derive/v1)
 ;   AAD = "nv-stx/con/claim-seal/v1" || 0x00 || be16(0x8023) || u8(claim kind) || node_id(16) || claim_id(16) ||

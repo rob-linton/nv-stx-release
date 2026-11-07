@@ -306,6 +306,8 @@ const DETAILS: Shape = Shape {
         (kinds::MGT_SESSION_LOGIN_FAILED, &MGT_MEMBER),
         (kinds::MGT_SESSION_LOGIN_THROTTLED, &MGT_MEMBER),
         (kinds::CON_BINDING_REQUESTED, &LEAF),
+        (kinds::CON_BINDING_ACTIVATED, &LEAF),
+        (kinds::CON_BINDING_REMOVED, &LEAF),
         (kinds::TEL_AUDIT_RESERVE_TIER_CHANGED, &LEAF),
         (kinds::RPC_REQUEST_REJECTED, &LEAF),
     ],
@@ -366,6 +368,8 @@ fn member_number(d: &Details) -> u32 {
         Details::MgtSessionLoginFailed(_) => kinds::MGT_SESSION_LOGIN_FAILED,
         Details::MgtSessionLoginThrottled(_) => kinds::MGT_SESSION_LOGIN_THROTTLED,
         Details::ConBindingRequested(_) => kinds::CON_BINDING_REQUESTED,
+        Details::ConBindingActivated(_) => kinds::CON_BINDING_ACTIVATED,
+        Details::ConBindingRemoved(_) => kinds::CON_BINDING_REMOVED,
         Details::TelAuditReserveTierChanged(_) => kinds::TEL_AUDIT_RESERVE_TIER_CHANGED,
         Details::RpcRequestRejected(_) => kinds::RPC_REQUEST_REJECTED,
     }
@@ -734,6 +738,34 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
                     && g.windows(2).all(|w| w.first() < w.get(1)),
                 "details.requested_groups",
             )
+        }
+        Details::ConBindingActivated(c) => {
+            ensure(id16(&c.binding_id), "details.binding_id")?;
+            ensure(id16(&c.claim_id), "details.claim_id")?;
+            ensure(c.binding_generation >= 1, "details.binding_generation")?;
+            ensure(id16(&c.console_id), "details.console_id")?;
+            ensure(
+                c.credential_generation >= 1,
+                "details.credential_generation",
+            )?;
+            ensure(c.delegation_revision >= 1, "details.delegation_revision")?;
+            let g = &c.delegated_groups;
+            ensure(
+                g.len() <= 8
+                    && g.iter().all(|b| (1..=8).contains(b))
+                    && g.windows(2).all(|w| w.first() < w.get(1)),
+                "details.delegated_groups",
+            )?;
+            ensure(c.console_role <= 1, "details.console_role")?;
+            ensure(c.credential_not_after >= 1, "details.credential_not_after")?;
+            ensure(c.leaf_sha256.len() == 32, "details.leaf_sha256")?;
+            ensure(c.key_epoch >= 1, "details.key_epoch")
+        }
+        Details::ConBindingRemoved(c) => {
+            ensure(id16(&c.binding_id), "details.binding_id")?;
+            ensure(id16(&c.claim_id), "details.claim_id")?;
+            ensure(c.binding_generation >= 1, "details.binding_generation")?;
+            ensure((1..=8).contains(&c.cause), "details.cause")
         }
         Details::TelAuditReserveTierChanged(t) => {
             let tier = |v: i32| {

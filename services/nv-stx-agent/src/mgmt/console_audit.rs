@@ -13,10 +13,13 @@
 //! - The event ID is drawn from the OS CSPRNG (`[mint.kinds]` grants the agent 0x00A3); a failed draw writes nothing.
 
 use aws_lc_rs::rand::SystemRandom;
-use nv_stx_telemetry::audit::kinds::CON_BINDING_REQUESTED;
+use nv_stx_telemetry::audit::kinds::{
+    CON_BINDING_ACTIVATED, CON_BINDING_REMOVED, CON_BINDING_REQUESTED,
+};
 use nv_stx_telemetry::audit::proto::{
-    self, AuditEvent, ConBindingRequested, TelemetryScope, actor::Actor as ActorForm,
-    audit_details::Details, audit_outcome::Outcome, audit_source::Source, mode_stamp::Mode,
+    self, AuditEvent, ConBindingActivated, ConBindingRemoved, ConBindingRequested, TelemetryScope,
+    actor::Actor as ActorForm, audit_details::Details, audit_outcome::Outcome,
+    audit_source::Source, mode_stamp::Mode,
 };
 use nv_stx_telemetry::audit::{AuditCodecError, SCHEMA_VERSION, encode};
 use nv_stx_types::id::AuditEventId;
@@ -136,10 +139,185 @@ pub(crate) fn record(
     occurred_unix_ns: i64,
     r: &Requested,
 ) -> Result<(u16, u16, Vec<u8>), CoreAuditError> {
+    to_record(|id| event(id, node, occurred_unix_ns, r))
+}
+
+/// What `con.binding.activated` (0x000B0002) records of one activation (slice 3b): never a certificate, a key, the
+/// device code or a nonce.
+#[derive(Debug, Clone)]
+pub(crate) struct Activated {
+    pub(crate) binding_id: [u8; 16],
+    pub(crate) claim_id: [u8; 16],
+    pub(crate) binding_generation: u64,
+    pub(crate) console_id: [u8; 16],
+    pub(crate) credential_generation: u64,
+    pub(crate) delegation_revision: u64,
+    /// The delegated §3.5.3 codes, ascending (key 11).
+    pub(crate) groups: Vec<u8>,
+    /// 0 production, 1 pdk (key 16).
+    pub(crate) console_role: u32,
+    /// The success body's role differs from the `201`'s.
+    pub(crate) role_changed: bool,
+    pub(crate) credential_not_after: u64,
+    pub(crate) leaf_sha256: [u8; 32],
+    pub(crate) key_epoch: u64,
+}
+
+/// What `con.binding.removed` (0x000B0003) records of one failed claim (slice 3b).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Removed {
+    pub(crate) binding_id: [u8; 16],
+    pub(crate) claim_id: [u8; 16],
+    pub(crate) binding_generation: u64,
+    /// The `0x8023` key 11 code (1-8).
+    pub(crate) cause: u32,
+}
+
+/// A node-stream J1 event of the poller: the system agent as the actor (no session), action 10, the binding as the
+/// target, no request ID or idempotency digest.
+fn system_event(
+    event_id: [u8; 16],
+    node: [u8; 16],
+    occurred_unix_ns: i64,
+    kind_code: u32,
+    binding_id: [u8; 16],
+    details: Details,
+) -> AuditEvent {
+    let scope = TelemetryScope {
+        kind: proto::ScopeKind::Node as i32,
+        node_id: node.to_vec(),
+        ..Default::default()
+    };
+    AuditEvent {
+        schema_version: SCHEMA_VERSION,
+        event_id: event_id.to_vec(),
+        kind_code,
+        stream: Some(proto::AuditStreamRef {
+            scope: Some(scope.clone()),
+            stream_kind: proto::StreamKind::J1 as i32,
+            partition: vec![],
+        }),
+        occurred_unix_ns,
+        clock: Some(proto::ClockQualityStamp {
+            state: proto::ClockState::Unqualified as i32,
+            uncertainty_ns: None,
+            policy_generation: 0,
+        }),
+        source: Some(proto::AuditSource {
+            source: Some(Source::Live(proto::LiveSource {
+                node_id: node.to_vec(),
+                service: SOURCE_SERVICE.into(),
+                boot_epoch: 0,
+            })),
+        }),
+        actor: Some(proto::Actor {
+            actor: Some(ActorForm::System(proto::SystemActor {
+                service: SOURCE_SERVICE.into(),
+            })),
+        }),
+        target: Some(proto::AuditTarget {
+            scope: Some(scope),
+            resource_kind: RESOURCE_KIND.into(),
+            resource_id: binding_id.to_vec(),
+        }),
+        action: ACTION_CONSOLE_BINDINGS_CREATE,
+        outcome: Some(proto::AuditOutcome {
+            outcome: Some(Outcome::Succeeded(proto::Succeeded {})),
+        }),
+        claim_class: proto::ClaimClass::RuntimeObserved as i32,
+        mode: Some(proto::ModeStamp {
+            mode: Some(Mode::Production(proto::Production {})),
+        }),
+        details: Some(proto::AuditDetails {
+            details: Some(details),
+        }),
+        ..Default::default()
+    }
+}
+
+/// The `con.binding.activated` event of `a`, unencoded.
+pub(crate) fn activated_event(
+    event_id: [u8; 16],
+    node: [u8; 16],
+    occurred_unix_ns: i64,
+    a: &Activated,
+) -> AuditEvent {
+    system_event(
+        event_id,
+        node,
+        occurred_unix_ns,
+        CON_BINDING_ACTIVATED,
+        a.binding_id,
+        Details::ConBindingActivated(ConBindingActivated {
+            binding_id: a.binding_id.to_vec(),
+            claim_id: a.claim_id.to_vec(),
+            binding_generation: a.binding_generation,
+            console_id: a.console_id.to_vec(),
+            credential_generation: a.credential_generation,
+            delegation_revision: a.delegation_revision,
+            delegated_groups: a.groups.clone(),
+            console_role: a.console_role,
+            role_changed: a.role_changed,
+            credential_not_after: a.credential_not_after,
+            leaf_sha256: a.leaf_sha256.to_vec(),
+            key_epoch: a.key_epoch,
+        }),
+    )
+}
+
+/// The `con.binding.removed` event of `r`, unencoded.
+pub(crate) fn removed_event(
+    event_id: [u8; 16],
+    node: [u8; 16],
+    occurred_unix_ns: i64,
+    r: &Removed,
+) -> AuditEvent {
+    system_event(
+        event_id,
+        node,
+        occurred_unix_ns,
+        CON_BINDING_REMOVED,
+        r.binding_id,
+        Details::ConBindingRemoved(ConBindingRemoved {
+            binding_id: r.binding_id.to_vec(),
+            claim_id: r.claim_id.to_vec(),
+            binding_generation: r.binding_generation,
+            cause: r.cause,
+        }),
+    )
+}
+
+/// The journal record of `a`, under a fresh event ID.
+///
+/// # Errors
+/// [`CoreAuditError`].
+pub(crate) fn activated_record(
+    node: [u8; 16],
+    occurred_unix_ns: i64,
+    a: &Activated,
+) -> Result<(u16, u16, Vec<u8>), CoreAuditError> {
+    to_record(|id| activated_event(id, node, occurred_unix_ns, a))
+}
+
+/// The journal record of `r`, under a fresh event ID.
+///
+/// # Errors
+/// [`CoreAuditError`].
+pub(crate) fn removed_record(
+    node: [u8; 16],
+    occurred_unix_ns: i64,
+    r: &Removed,
+) -> Result<(u16, u16, Vec<u8>), CoreAuditError> {
+    to_record(|id| removed_event(id, node, occurred_unix_ns, r))
+}
+
+/// Draws an event ID, builds the event and encodes it as a journal record.
+fn to_record(
+    build: impl FnOnce([u8; 16]) -> AuditEvent,
+) -> Result<(u16, u16, Vec<u8>), CoreAuditError> {
     let id = AuditEventId::generate(&mut OsEntropy(SystemRandom::new()))
         .map_err(|_| CoreAuditError::Entropy)?;
-    let bytes =
-        encode(&event(*id.as_bytes(), node, occurred_unix_ns, r)).map_err(CoreAuditError::Codec)?;
+    let bytes = encode(&build(*id.as_bytes())).map_err(CoreAuditError::Codec)?;
     let version = u16::try_from(SCHEMA_VERSION)
         .map_err(|_| CoreAuditError::Codec(AuditCodecError::Invalid("schema_version")))?;
     Ok((AUDIT_RECORD, version, bytes))
@@ -216,6 +394,96 @@ mod tests {
             encode(&ev).expect("the codec admits the event"),
             vector("kind-con-binding-requested")
         );
+    }
+
+    fn eid(n: u8) -> [u8; 16] {
+        let mut e = [0u8; 16];
+        e[0] = 0xA0;
+        e[1] = n;
+        e[15] = n;
+        e
+    }
+
+    fn activated() -> Activated {
+        let mut leaf = [0u8; 32];
+        for (i, b) in leaf.iter_mut().enumerate() {
+            *b = u8::try_from(i).unwrap();
+        }
+        let mut console = [0u8; 16];
+        console[0] = 0x40;
+        console[15] = 0xC0;
+        Activated {
+            binding_id: id(*b"cb", 0x10),
+            claim_id: id(*b"nc", 0x11),
+            binding_generation: 2,
+            console_id: console,
+            credential_generation: 1,
+            delegation_revision: 1,
+            groups: vec![1, 2, 3],
+            console_role: 1,
+            role_changed: false,
+            credential_not_after: 1_762_604_800,
+            leaf_sha256: leaf,
+            key_epoch: 3,
+        }
+    }
+
+    fn removed() -> Removed {
+        Removed {
+            binding_id: id(*b"cb", 0x10),
+            claim_id: id(*b"nc", 0x11),
+            binding_generation: 2,
+            cause: 1,
+        }
+    }
+
+    /// The slice-3b events are byte-identical to the reference goldens built from the same inputs.
+    #[test]
+    fn the_activation_and_removal_events_match_the_reference_goldens() {
+        const T0: i64 = 1_793_000_000_123_456_789;
+        let node = id(*b"nd", 1);
+        assert_eq!(
+            encode(&activated_event(eid(42), node, T0 + 42, &activated())).unwrap(),
+            vector("kind-con-binding-activated")
+        );
+        assert_eq!(
+            encode(&removed_event(eid(43), node, T0 + 43, &removed())).unwrap(),
+            vector("kind-con-binding-removed")
+        );
+    }
+
+    /// DENY: the codec refuses an activation with unsorted groups, a role of 2 or key epoch 0,
+    /// and a removal with cause 0 or 9; PRESERVE: the valid records decode.
+    #[test]
+    fn the_codec_refuses_inconsistent_slice_3b_details() {
+        let node = id(*b"nd", 1);
+        for bad in [
+            Activated {
+                groups: vec![3, 1],
+                ..activated()
+            },
+            Activated {
+                console_role: 2,
+                ..activated()
+            },
+            Activated {
+                key_epoch: 0,
+                ..activated()
+            },
+        ] {
+            assert!(matches!(
+                activated_record(node, 5, &bad),
+                Err(CoreAuditError::Codec(_))
+            ));
+        }
+        for cause in [0, 9] {
+            assert!(matches!(
+                removed_record(node, 5, &Removed { cause, ..removed() }),
+                Err(CoreAuditError::Codec(_))
+            ));
+        }
+        assert!(decode(&activated_record(node, 5, &activated()).unwrap().2).is_ok());
+        assert!(decode(&removed_record(node, 5, &removed()).unwrap().2).is_ok());
     }
 
     /// DENY: the codec refuses details whose g is not floor + 1, unsorted or out-of-table groups, or an empty identity;

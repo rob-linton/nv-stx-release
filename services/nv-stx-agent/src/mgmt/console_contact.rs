@@ -4,7 +4,7 @@
 //! SEAM-12 E-01 is widened to this pre-authentication call on `console.api` (owner ruling G4 of 7 November 2026), on
 //! these conditions, all enforced here:
 //! - **Exact allowlist** by method and path ([`check_route`]): `POST /v1/system/device-authorizations` and `POST
-//!   /v1/system/device-authorizations/{dz}/redeem` (declared; redeem lands with slice 2b). Anything else is refused
+//!   /v1/system/device-authorizations/{dz}/redeem` ([`redeem`], slice 3b). Anything else is refused
 //!   before a socket is opened.
 //! - **TLS** ([`nv_stx_identity::tls::console::console_client_config`]): TLS 1.3 only, no 0-RTT, no resumption, the SNI
 //!   and the leaf's SAN are the pinned `console_identity`, the pinned anchor must be in the presented chain, the SPKI
@@ -25,9 +25,14 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
+use nv_stx_console_proto::action_groups::ActionGroup;
+use nv_stx_console_proto::binding::{ClaimCause, ConsoleRole};
 use nv_stx_errors::{ErrorCode, con, err, id};
+use nv_stx_identity::cert::{CREDENTIAL_SIG_ALG, CertificateDer, check_mgmt_credential};
 use nv_stx_identity::keystore::Zeroizing;
+use nv_stx_identity::peer_binding::leaf_spki;
 use nv_stx_identity::tls::console::{ConsolePin, console_client_config};
+use nv_stx_mgmt_api::meta::Rfc3339Millis;
 use nv_stx_types::id::{ConsoleId, DeviceAuthorizationId, EnrollmentClaimId, NodeId, RequestId};
 use rustls::pki_types::ServerName;
 use rustls::{CertificateError, Error as TlsError};
@@ -143,6 +148,8 @@ pub(crate) struct Authorized {
     pub(crate) verification_uri: String,
     pub(crate) verification_uri_complete: String,
     pub(crate) expires_in: u32,
+    /// The console's polling interval, seconds (at least 1; the poller clamps it to 5-60).
+    pub(crate) interval: u32,
     pub(crate) device_code: DeviceCode,
     pub(crate) console_id: ConsoleId,
     pub(crate) console_identity: String,
@@ -507,11 +514,412 @@ pub(crate) fn check_created(
         verification_uri: c.verification_uri,
         verification_uri_complete: c.verification_uri_complete,
         expires_in: c.expires_in,
+        interval: c.interval,
         device_code: c.device_code,
         console_id,
         console_identity: c.console_identity,
         console_role: c.console_role,
     })
+}
+
+// ---- slice 3b: the redeem (SEAM-23 §3.4.4)
+
+/// `pop.alg` of a redeem: the MK's ECDSA P-256 SHA-256 signature, ASN.1 DER (SEAM-23 §3.4.4).
+pub(crate) const POP_ALG: &str = "ecdsa-p256-sha256";
+/// The console's registered-devices collection: the channel URL is `<origin><this>/<node_id>/channel` (§3.4.4).
+pub(crate) const REGISTERED_DEVICES_PATH: &str = "/v1/system/registered-devices";
+/// The longest `alg.desired_state_sig` name the card records.
+const MAX_ALG_NAME: usize = 64;
+/// DER prefix of an ECDSA P-256 SubjectPublicKeyInfo (`id-ecPublicKey`, `prime256v1`, the BIT STRING header of a 65-byte
+/// uncompressed point): the only desired-state key form the card accepts.
+const P256_SPKI_PREFIX: [u8; 26] = [
+    0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08, 0x2a,
+    0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00,
+];
+/// A P-256 SPKI's length: the prefix and the 65-byte point.
+const P256_SPKI_LEN: usize = 91;
+
+/// The redeem route of `dz`.
+pub(crate) fn redeem_path(dz: &DeviceAuthorizationId) -> String {
+    format!("{CREATE_PATH}/{}/redeem", dz.to_text())
+}
+
+/// One redeem attempt: the secrets come from the opened seal and stay in zeroized buffers.
+pub(crate) struct RedeemAttempt<'a> {
+    pub(crate) dz: &'a DeviceAuthorizationId,
+    pub(crate) device_code: &'a [u8; 32],
+    pub(crate) poll_seq: u64,
+    /// The MK's ASN.1 DER signature over `redeem_digest(dz, request_nonce, poll_seq)`.
+    pub(crate) sig_der: &'a [u8],
+}
+
+/// The §3.4.4 request body, built straight into a zeroized buffer (the device code never lands in a `String`).
+fn redeem_body(a: &RedeemAttempt<'_>) -> Zeroizing<Vec<u8>> {
+    let mut out = Zeroizing::new(Vec::with_capacity(512));
+    out.extend_from_slice(br#"{"device_code":""#);
+    b64url_into(&mut out, a.device_code);
+    out.extend_from_slice(br#"","poll_seq":"#);
+    out.extend_from_slice(a.poll_seq.to_string().as_bytes());
+    out.extend_from_slice(br#","pop":{"alg":""#);
+    out.extend_from_slice(POP_ALG.as_bytes());
+    out.extend_from_slice(br#"","sig_b64":""#);
+    out.extend_from_slice(b64(a.sig_der).as_bytes());
+    out.extend_from_slice(br#""}}"#);
+    out
+}
+
+/// What the card checks a `200` against: its own records and keys, never the console's word.
+pub(crate) struct RedeemExpect<'a> {
+    /// The binding's key 2 (the channel URL's origin must be this URL's).
+    pub(crate) console_url: &'a str,
+    /// The binding's key 3.
+    pub(crate) console_identity: &'a str,
+    /// The claim's key 9 (the `201`'s console).
+    pub(crate) console_id: ConsoleId,
+    pub(crate) node_id: &'a NodeId,
+    /// The binding's key 6.
+    pub(crate) g: u64,
+    /// The MK's SPKI.
+    pub(crate) mk_spki: &'a [u8],
+    /// The binding's key 12.
+    pub(crate) ceiling: &'a [ActionGroup],
+    /// The card's wall clock, Unix seconds (SEAM-13 OQ-14).
+    pub(crate) now_s: u64,
+}
+
+/// A checked `200` (SEAM-23 §3.4.4): what the activation journals. `Debug` names no byte.
+pub(crate) struct Redeemed {
+    pub(crate) console_id: ConsoleId,
+    pub(crate) console_role: ConsoleRole,
+    pub(crate) credential_generation: u64,
+    pub(crate) delegation_revision: u64,
+    /// Ascending by code, each within the card's ceiling.
+    pub(crate) delegated: Vec<ActionGroup>,
+    /// `[leaf, device-management CA]`, DER, as delivered.
+    pub(crate) chain: Vec<Vec<u8>>,
+    /// The leaf's `notAfter`, Unix seconds.
+    pub(crate) not_after: u64,
+    pub(crate) leaf_sha256: [u8; 32],
+    /// The desired-state key's SPKI DER.
+    pub(crate) desired_state_key: Vec<u8>,
+}
+
+impl fmt::Debug for Redeemed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Redeemed")
+            .field("credential_generation", &self.credential_generation)
+            .field("certificates", &self.chain.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// The outcome of one redeem attempt.
+#[derive(Debug)]
+pub(crate) enum Polled {
+    /// A `200` that passed every check.
+    Redeemed(Redeemed),
+    /// `CON_AUTHORIZATION_PENDING`: poll again.
+    Pending,
+    /// `CON_AUTHORIZATION_SLOW_DOWN`: poll again, 5 s slower.
+    SlowDown,
+    /// The console's terminal answer: the claim fails with this cause.
+    Terminal(ClaimCause),
+    /// No answer the card can act on (an unreachable console, a `5xx`, a `429`, a replay refusal, any other
+    /// problem): poll again, slower. Never terminal.
+    Transient,
+    /// A `200` that failed a check (its code): the card journals nothing and stops polling.
+    Refused(ErrorCode),
+}
+
+/// Sends one redeem and reads the answer.
+pub(crate) async fn redeem(
+    console_url: &str,
+    pin: &ConsolePin,
+    attempt: &RedeemAttempt<'_>,
+    expect: &RedeemExpect<'_>,
+) -> Polled {
+    let body = redeem_body(attempt);
+    let path = redeem_path(attempt.dz);
+    let resp = match exchange(console_url, pin, "POST", &path, &body).await {
+        Ok(r) => r,
+        Err(code) => {
+            tracing::warn!(
+                code = code.name().unwrap_or("?"),
+                "console redeem: no answer; polling again"
+            );
+            return Polled::Transient;
+        }
+    };
+    if resp.status == 200 {
+        return match check_redeemed(&resp.body, expect) {
+            Ok(r) => Polled::Redeemed(r),
+            Err(code) => {
+                tracing::warn!(
+                    code = code.name().unwrap_or("?"),
+                    "console redeem: the 200 failed the card's checks; nothing is journalled"
+                );
+                Polled::Refused(code)
+            }
+        };
+    }
+    poll_outcome(resp.status, &resp.body)
+}
+
+/// The outcome of a non-`200` answer: a terminal or pending code counts only in a `4xx` problem document; the
+/// concealed `404` (a problem with no `detail_code`, SEAM-20 INV-ERR-47) is `unknown`; anything else is transient.
+pub(crate) fn poll_outcome(status: u16, body: &[u8]) -> Polled {
+    #[derive(Deserialize)]
+    struct P {
+        detail_code: Option<String>,
+    }
+    let problem = serde_json::from_slice::<P>(body).ok();
+    let detail = problem.as_ref().and_then(|p| p.detail_code.as_deref());
+    let is = |c: ErrorCode| detail.is_some_and(|d| c.name() == Some(d));
+    let client = (400..500).contains(&status);
+    let out = if !client {
+        Polled::Transient
+    } else if is(con::CON_AUTHORIZATION_PENDING) {
+        Polled::Pending
+    } else if is(con::CON_AUTHORIZATION_SLOW_DOWN) {
+        Polled::SlowDown
+    } else if is(con::CON_AUTHORIZATION_DENIED) {
+        Polled::Terminal(ClaimCause::Denied)
+    } else if is(con::CON_AUTHORIZATION_EXPIRED) {
+        Polled::Terminal(ClaimCause::Expired)
+    } else if is(con::CON_AUTHORIZATION_CONSUMED) {
+        Polled::Terminal(ClaimCause::Consumed)
+    } else if is(con::CON_OWNER_CONFLICT) {
+        Polled::Terminal(ClaimCause::OwnerConflict)
+    } else if is(id::ID_KEY_POSSESSION_FAILED) {
+        Polled::Terminal(ClaimCause::PopRefused)
+    } else if status == 404 && problem.is_some() && detail.is_none() {
+        Polled::Terminal(ClaimCause::Unknown)
+    } else {
+        Polled::Transient
+    };
+    match &out {
+        Polled::Terminal(ClaimCause::PopRefused) => tracing::error!(
+            status,
+            "console redeem: the console refused the MK proof of possession"
+        ),
+        Polled::Terminal(c) => tracing::warn!(
+            status,
+            cause = c.name(),
+            "console redeem: the console answered a terminal refusal"
+        ),
+        Polled::Transient => tracing::warn!(
+            status,
+            detail_code = detail.unwrap_or("-"),
+            "console redeem: a transient answer; polling again"
+        ),
+        _ => {}
+    }
+    out
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RedeemAlg {
+    credential_sig: String,
+    desired_state_sig: String,
+}
+
+/// `channel_params`: `{}` until the channel slice; any member is refused.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ChannelParams {}
+
+/// The §3.4.4 success body, as the console writes it.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RedeemBody {
+    console_id: String,
+    console_identity: String,
+    console_role: String,
+    binding_generation: u64,
+    credential_generation: u64,
+    delegation_revision: u64,
+    delegated_actions: Vec<String>,
+    credential_chain_der_b64: Vec<String>,
+    credential_not_after: String,
+    desired_state_key_spki_b64: String,
+    alg: RedeemAlg,
+    channel_url: String,
+    channel_params: ChannelParams,
+}
+
+/// The card's checks of a `200` (SEAM-23 §3.4.4 "Card checks on a success body"; the slice-3 plan §4), in order:
+/// 1. the body's shape (`deny_unknown_fields`);
+/// 2. `binding_generation` = the binding's g (`CON_OWNER_CONFLICT`);
+/// 3. `console_identity` = the binding's key 3 and `console_id` = the claim's key 9 (`CON_WRONG_CONSOLE`);
+/// 4. the role, generations and revision are well formed;
+/// 5. the chain is exactly `[leaf, CA]` and passes `check_mgmt_credential` against the CA delivered in this same body,
+///    for the MK, this console, node and g, at the card's clock (its refusal code);
+/// 6. `credential_not_after` is the leaf's `notAfter`, rendered;
+/// 7. every delegated action is a §3.5.3 name within the card's ceiling, none twice (`CON_ACTION_NOT_DELEGATED`);
+/// 8. the desired-state key is a P-256 SPKI, neither the CA's key nor the MK (the leaf's), and `alg` names the
+///    algorithms the card can check;
+/// 9. `channel_url` is on `console_url`'s origin, at this node's channel path (`CON_WRONG_CONSOLE`).
+///
+/// Any other failure is `ERR_DEPENDENCY_UNAVAILABLE`. The CA is identified by its key only: no check compares the
+/// CA's DER, issuer or serial (the console re-issues the certificate at every serve, same key, new serial).
+///
+/// # Errors
+/// The first failing check's code.
+pub(crate) fn check_redeemed(body: &[u8], e: &RedeemExpect<'_>) -> Result<Redeemed, ErrorCode> {
+    let unavailable = err::ERR_DEPENDENCY_UNAVAILABLE;
+    let b: RedeemBody = serde_json::from_slice(body).map_err(|_| unavailable)?;
+    // read for its shape only: `{}` (any member was refused above)
+    let ChannelParams {} = b.channel_params;
+    // SEAM-13 INV-ID-38: the card accepts only its own reservation g
+    if b.binding_generation != e.g {
+        return Err(con::CON_OWNER_CONFLICT);
+    }
+    let console_id = ConsoleId::parse_text(&b.console_id).map_err(|_| unavailable)?;
+    // SEAM-23 INV-CON-03: the credential is for this exact console
+    if b.console_identity != e.console_identity || console_id != e.console_id {
+        return Err(con::CON_WRONG_CONSOLE);
+    }
+    let console_role = ConsoleRole::from_name(&b.console_role).ok_or(unavailable)?;
+    if b.credential_generation == 0 || b.delegation_revision == 0 {
+        return Err(unavailable);
+    }
+    let [leaf_b64, ca_b64] = b.credential_chain_der_b64.as_slice() else {
+        return Err(id::ID_CERT_CHAIN_INVALID);
+    };
+    let (Some(leaf), Some(ca)) = (unb64(leaf_b64), unb64(ca_b64)) else {
+        return Err(id::ID_CERT_CHAIN_INVALID);
+    };
+    let chain = [
+        CertificateDer::from(leaf.as_slice()),
+        CertificateDer::from(ca.as_slice()),
+    ];
+    // SEAM-13 INV-ID-15: key-bound to MK, for this console, node and g, under the CA of this same body
+    let facts = check_mgmt_credential(
+        &chain,
+        e.mk_spki,
+        e.console_identity,
+        e.node_id,
+        e.g,
+        e.now_s,
+    )
+    .map_err(|r| credential_refusal(r.code()))?;
+    let rendered = facts
+        .not_after
+        .checked_mul(1000)
+        .and_then(Rfc3339Millis::from_unix_millis);
+    if rendered.as_ref().map(Rfc3339Millis::as_str) != Some(b.credential_not_after.as_str()) {
+        return Err(unavailable);
+    }
+    let mut delegated = Vec::with_capacity(b.delegated_actions.len());
+    for name in &b.delegated_actions {
+        let g = ActionGroup::from_name(name).ok_or(con::CON_ACTION_NOT_DELEGATED)?;
+        // SEAM-23 INV-CON-26: the console never widens past the card's local ceiling
+        if !e.ceiling.contains(&g) || delegated.contains(&g) {
+            return Err(con::CON_ACTION_NOT_DELEGATED);
+        }
+        delegated.push(g);
+    }
+    delegated.sort_unstable();
+    let desired = unb64(&b.desired_state_key_spki_b64).ok_or(unavailable)?;
+    let ca_spki = leaf_spki(&ca).ok_or(id::ID_CERT_CHAIN_INVALID)?;
+    // SEAM-23 INV-CON-48: the desired-state key is its own root, never the CA's key or the card's MK
+    if desired.len() != P256_SPKI_LEN
+        || desired.get(..P256_SPKI_PREFIX.len()) != Some(&P256_SPKI_PREFIX[..])
+        || desired == ca_spki
+        || desired.as_slice() == e.mk_spki
+        || b.alg.credential_sig != CREDENTIAL_SIG_ALG
+        || b.alg.desired_state_sig.is_empty()
+        || b.alg.desired_state_sig.len() > MAX_ALG_NAME
+        || !b
+            .alg
+            .desired_state_sig
+            .bytes()
+            .all(|c| c.is_ascii_graphic())
+    {
+        return Err(unavailable);
+    }
+    let channel_path = format!("{REGISTERED_DEVICES_PATH}/{}/channel", e.node_id.to_text());
+    let origin = Origin::of(e.console_url).ok_or(unavailable)?;
+    let channel_ok = Origin::of(&b.channel_url).as_ref() == Some(&origin)
+        && b.channel_url
+            .strip_prefix("https://")
+            .and_then(|r| r.find('/').and_then(|at| r.get(at..)))
+            == Some(channel_path.as_str());
+    if !channel_ok {
+        return Err(con::CON_WRONG_CONSOLE);
+    }
+    Ok(Redeemed {
+        console_id,
+        console_role,
+        credential_generation: b.credential_generation,
+        delegation_revision: b.delegation_revision,
+        delegated,
+        chain: vec![leaf, ca],
+        not_after: facts.not_after,
+        leaf_sha256: facts.leaf_sha256,
+        desired_state_key: desired,
+    })
+}
+
+/// The registered code of a [`check_mgmt_credential`] refusal (`CredentialRefusal::code`).
+fn credential_refusal(name: &str) -> ErrorCode {
+    [
+        id::ID_CERT_CHAIN_INVALID,
+        id::ID_CERT_EXPIRED,
+        con::CON_OWNER_CONFLICT,
+        con::CON_WRONG_CONSOLE,
+    ]
+    .into_iter()
+    .find(|c| c.name() == Some(name))
+    .unwrap_or(id::ID_CERT_CHAIN_INVALID)
+}
+
+/// Strict padded standard base64 (the `200`'s `_b64` fields): canonical only (the right padding, zero trailing bits).
+pub(crate) fn unb64(s: &str) -> Option<Vec<u8>> {
+    let b = s.as_bytes();
+    if b.is_empty() || !b.len().is_multiple_of(4) {
+        return None;
+    }
+    let pad = b.iter().rev().take_while(|&&c| c == b'=').count();
+    let data = b.get(..b.len().saturating_sub(pad))?;
+    let pad_ok = match data.len() % 4 {
+        0 => pad == 0,
+        2 => pad == 2,
+        3 => pad == 1,
+        _ => false,
+    };
+    if !pad_ok {
+        return None;
+    }
+    let mut out = Vec::with_capacity(data.len().saturating_mul(3) / 4);
+    let mut acc = 0u32;
+    let mut bits = 0u32;
+    for ch in data {
+        let v = u32::try_from(B64.iter().position(|x| x == ch)?).ok()?;
+        acc = ((acc << 6) | v) & 0xffff;
+        bits = bits.saturating_add(6);
+        if bits >= 8 {
+            bits = bits.saturating_sub(8);
+            out.push(u8::try_from((acc >> bits) & 0xff).ok()?);
+        }
+    }
+    let mask = (1u32 << bits).saturating_sub(1);
+    (acc & mask == 0).then_some(out)
+}
+
+/// Unpadded base64url of `b`, appended to `out` (the redeem's `device_code`, straight into the zeroized body).
+fn b64url_into(out: &mut Vec<u8>, b: &[u8]) {
+    for c in b.chunks(3) {
+        let at = |i: usize| u32::from(c.get(i).copied().unwrap_or(0));
+        let n = (at(0) << 16) | (at(1) << 8) | at(2);
+        for (i, shift) in [18u32, 12, 6, 0].into_iter().enumerate() {
+            if i <= c.len() {
+                let idx = usize::try_from((n >> shift) & 63).unwrap_or(0);
+                out.push(B64URL.get(idx).copied().unwrap_or(b'A'));
+            }
+        }
+    }
 }
 
 /// Padded standard base64 (the create's `_b64` fields).

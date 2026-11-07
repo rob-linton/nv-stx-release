@@ -421,6 +421,10 @@ async fn route<S: AsyncRead + Unpin>(
         // EX-D0-11: node inventory, for node.admin only
         ("GET", FOOTPRINT_PATH) => footprint(&session, host).await,
         ("DELETE", CURRENT_SESSION_PATH) => logout(&session, host).await,
+        // WP-D0-09 slice 3b (OQ-7): the flat binding view, for node.admin only
+        ("GET", t) if t.starts_with(console::CONSOLE_BINDINGS_ITEM_PREFIX) => {
+            console::view_route(t, &session, host)
+        }
         // SEAM-20 INV-ERR-06: an unknown route is the concealed not_found, for a verified caller only
         _ => Answer::Refused(Refusal::problem(err::ERR_CONCEALED_NOT_FOUND)),
     }
