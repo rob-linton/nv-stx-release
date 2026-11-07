@@ -217,7 +217,8 @@ struct Metadata {
     #[serde(default)]
     bed_plain_pools: bool,
     /// D36 lane fan-out (PILOT, XO 7 Nov 2026): CP-014 lanes per key for small-record batches
-    /// ([`SMALL_RECORD_LANES_KEY`]); absent is 1 (no fan-out). Bed build only, like `bed_plain_pools`.
+    /// ([`SMALL_RECORD_LANES_KEY`]); absent is CP-014's `DEFAULT_SMALL_RECORD_LANES` (4). Bed build only, like
+    /// `bed_plain_pools`.
     #[cfg(feature = "bed-config-source")]
     #[serde(default)]
     bed_small_record_lanes: Option<u8>,
@@ -307,7 +308,7 @@ pub(crate) struct StorageConfig {
     /// PILOT: `[metadata] bed_plain_pools`, every pool a plain directory (see `Metadata`).
     #[cfg(feature = "bed-config-source")]
     pub(crate) bed_plain_pools: bool,
-    /// D36: `[metadata] bed_small_record_lanes` ([`SMALL_RECORD_LANES_KEY`]); 1 when absent.
+    /// D36: `[metadata] bed_small_record_lanes` ([`SMALL_RECORD_LANES_KEY`]); CP-014's default (4) when absent.
     #[cfg(feature = "bed-config-source")]
     pub(crate) small_record_lanes: u8,
     /// PILOT: the namespaces whose whole-object GET also checks the `payload_sha256` ([`GET_WHOLE_DIGEST_ON_KEY`]);
@@ -665,7 +666,7 @@ fn parse_inner(
     // D36 lane fan-out: refused outside 1..=8 at start, never clamped silently
     #[cfg(feature = "bed-config-source")]
     let small_record_lanes = match v.metadata.bed_small_record_lanes {
-        None => 1,
+        None => nv_stx_cp_014_xfs_store::store::DEFAULT_SMALL_RECORD_LANES,
         Some(n) if (1..=nv_stx_cp_014_xfs_store::store::MAX_SMALL_RECORD_LANES).contains(&n) => n,
         Some(_) => return Err(field(SMALL_RECORD_LANES_KEY, "1 to 8")),
     };

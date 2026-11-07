@@ -139,7 +139,7 @@ impl XfsLifecycle {
             cfg,
             facts: Box::new(RealMountFacts),
             plain_dir: false,
-            small_record_lanes: 1,
+            small_record_lanes: crate::store::DEFAULT_SMALL_RECORD_LANES,
         }
     }
 

@@ -1263,3 +1263,37 @@ fn lane_fanout_turns_are_per_key_so_alternating_keys_each_use_every_lane() {
     }
     assert_eq!(segments(&pool), 4, "two lanes per key");
 }
+
+/// D36 lane fan-out at the default a pool opened by `XfsLifecycle` gets (4, XO ruling): nine small batches of one key
+/// take four distinct lanes in turn and wrap back to the first (batch i and i + 4 share a segment), open exactly
+/// four segments, and every record reads back.
+#[test]
+fn lane_fanout_at_the_default_four_lanes_turns_over_all_four_and_wraps() {
+    use nv_stx_cp_014_xfs_store::store::DEFAULT_SMALL_RECORD_LANES;
+    assert_eq!(DEFAULT_SMALL_RECORD_LANES, 4);
+    let pool = pool_with(AllocationState::Active);
+    let st = store(&pool).with_small_record_lanes(DEFAULT_SMALL_RECORD_LANES);
+    let sc = scope(&OWNER, rw());
+    let tlvs = [profile_context()];
+    let d = OWNER.security_domain_id;
+    let ps: Vec<Vec<u8>> = (0..9).map(|i| pattern(90 + i, 16 << 10)).collect();
+    let rs: Vec<_> = ps
+        .iter()
+        .zip(700u64..)
+        .map(|(p, id)| {
+            block_on(st.write_records(&sc, batch(&[record(id, d, p, &tlvs)])))
+                .unwrap()
+                .remove(0)
+        })
+        .collect();
+    let seg = |i: usize| rs[i].locator.segment_id;
+    let first: std::collections::HashSet<_> = (0..4).map(seg).collect();
+    assert_eq!(first.len(), 4, "the first four batches take four lanes");
+    for i in 0..5 {
+        assert_eq!(seg(i), seg(i + 4), "batch {i} and {} share a lane", i + 4);
+    }
+    assert_eq!(segments(&pool), 4, "four lanes, no fifth");
+    for (r, p) in rs.iter().zip(&ps) {
+        assert_eq!(&read_all(&st, &sc, r), p);
+    }
+}

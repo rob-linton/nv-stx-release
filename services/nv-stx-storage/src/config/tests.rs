@@ -795,7 +795,8 @@ fn pilot_the_bed_build_takes_the_inline_threshold() {
 }
 
 /// D36 lane fan-out (PILOT, XO 7 November 2026): a `bed-config-source` build takes
-/// `[metadata] bed_small_record_lanes`, 1 to 8; absent is 1. DENY: 0 and 9 are refused (exit 78), never clamped.
+/// `[metadata] bed_small_record_lanes`, 1 to 8; absent is CP-014's default, 4 (XO ruling, D36). DENY: 0 and 9 are
+/// refused (exit 78), never clamped.
 #[cfg(feature = "bed-config-source")]
 #[test]
 fn pilot_the_bed_build_takes_the_small_record_lane_count() {
@@ -811,8 +812,8 @@ fn pilot_the_bed_build_takes_the_small_record_lane_count() {
         parse_t(&file(values("lanes-absent"), ROLE))
             .expect("valid")
             .small_record_lanes,
-        1,
-        "absent: one lane per key"
+        4,
+        "absent: CP-014's default, four lanes per key"
     );
     for n in [0u8, 9] {
         let mut v = values("lanes-bad");
