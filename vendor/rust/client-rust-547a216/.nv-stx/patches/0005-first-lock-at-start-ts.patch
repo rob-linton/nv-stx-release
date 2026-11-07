@@ -1,0 +1,27 @@
+nv-stx patch 0005 (D37 cut 5b, lane nv-stx5, 8 Nov 2026): a pessimistic transaction's first lock request uses its
+start timestamp as for_update_ts (as TiDB does for a pessimistic transaction's first statement) instead of asking PD
+for a new timestamp, saving one PD round trip per transaction. A key written after the start timestamp fails that
+request with a PessimisticRetry write conflict, never a stale lock; the for_update_ts is pushed before the request, so
+every later request (the caller's retry included) takes a fresh timestamp, as upstream.
+Apply from the tree root with `patch -p1`.
+
+diff --git a/src/transaction/transaction.rs b/src/transaction/transaction.rs
+index 163e15252..177fd036c 100644
+--- a/src/transaction/transaction.rs
++++ b/src/transaction/transaction.rs
+@@ -923,7 +923,14 @@ impl<PdC: PdClient> Transaction<PdC> {
+             .buffer
+             .get_primary_key()
+             .unwrap_or_else(|| first_key.clone());
+-        let for_update_ts = self.rpc.clone().get_timestamp().await?;
++        // nv-stx patch 0005: the transaction's first lock request uses its start timestamp as for_update_ts (as TiDB
++        // does for a pessimistic transaction's first statement), saving one PD timestamp round trip. A key written
++        // after the start timestamp fails that request with a PessimisticRetry write conflict; the for_update_ts is
++        // pushed first, so every later request (the caller's retry included) takes a fresh timestamp, as upstream.
++        let for_update_ts = match &self.options.kind {
++            TransactionKind::Pessimistic(t) if t.version() == 0 => self.timestamp.clone(),
++            _ => self.rpc.clone().get_timestamp().await?,
++        };
+         self.options.push_for_update_ts(for_update_ts.clone());
+         let request = new_pessimistic_lock_request(
+             keys.clone().into_iter(),

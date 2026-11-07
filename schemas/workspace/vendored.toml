@@ -35,18 +35,21 @@
 # transaction already holds (as TiKV's Go client), so batch_mutate does not lock a write set again. Patch 0004 (D37 cut
 # 3, 8 Nov 2026): `insert_unlocked` buffers an Insert that a pessimistic transaction does not lock; its prewrite carries
 # DoConstraintCheck (TiKV checks absence and later writes, as TiDB's lazy uniqueness check), and the prewrite's
-# per-mutation actions follow their mutations into each region's shard. tree-sha256 is the tree with all four patches
-# applied.
+# per-mutation actions follow their mutations into each region's shard. Patch 0005 (D37 cut 5b, 8 Nov 2026): a
+# pessimistic transaction's first lock request uses its start timestamp as for_update_ts (as TiDB's first statement),
+# one PD timestamp fewer per transaction; a key written after it fails that request with a PessimisticRetry conflict
+# and every later request takes a fresh timestamp. tree-sha256 is the tree with all five patches applied.
 [[tree]]
 path        = "vendor/rust/client-rust-547a216"
 upstream    = "https://github.com/tikv/client-rust"
 commit      = "547a216fa1a4c2cca5dce5443b04d59e97014774"
 commit-date = "2026-10-13"
 license     = "Apache-2.0"
-tree-sha256 = "9f1c8e835558f86032c32c1001d98602754b00209a683b592424ca4d75aa8352"
+tree-sha256 = "0db5b3cebbea19cb267537af2c216d10c0e511ba598e732c302e066cf44a9255"
 crates      = ["tikv-client"]
 consumers   = ["nv-stx-cp-019-tikv-metadata"]
 native      = false
 reason      = "SEAM-03 OD-MD-02 (a): pin the upstream Rust client and maintain a vendored copy; WP-M0-11 task 1"
 patches     = ["0001-kv-connections-per-store.patch", "0002-plaintext-loopback-only.patch",
-               "0003-skip-relock-of-held-keys.patch", "0004-insert-constraint-check.patch"]
+               "0003-skip-relock-of-held-keys.patch", "0004-insert-constraint-check.patch",
+               "0005-first-lock-at-start-ts.patch"]

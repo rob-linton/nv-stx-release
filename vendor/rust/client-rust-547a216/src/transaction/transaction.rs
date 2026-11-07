@@ -923,7 +923,14 @@ impl<PdC: PdClient> Transaction<PdC> {
             .buffer
             .get_primary_key()
             .unwrap_or_else(|| first_key.clone());
-        let for_update_ts = self.rpc.clone().get_timestamp().await?;
+        // nv-stx patch 0005: the transaction's first lock request uses its start timestamp as for_update_ts (as TiDB
+        // does for a pessimistic transaction's first statement), saving one PD timestamp round trip. A key written
+        // after the start timestamp fails that request with a PessimisticRetry write conflict; the for_update_ts is
+        // pushed first, so every later request (the caller's retry included) takes a fresh timestamp, as upstream.
+        let for_update_ts = match &self.options.kind {
+            TransactionKind::Pessimistic(t) if t.version() == 0 => self.timestamp.clone(),
+            _ => self.rpc.clone().get_timestamp().await?,
+        };
         self.options.push_for_update_ts(for_update_ts.clone());
         let request = new_pessimistic_lock_request(
             keys.clone().into_iter(),

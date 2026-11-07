@@ -1232,7 +1232,8 @@ pub struct TikvTxn<'a> {
 
 /// D37 (XO, 7 November 2026: break the publish down before cutting it): wall time per TiKV call class of one
 /// transaction, in microseconds. `begin` is the start TSO; `lock` is every locking read before commit (each one a
-/// for_update_ts TSO plus a pessimistic-lock RPC in the pinned client, retakes included); `read` every snapshot read;
+/// pessimistic-lock RPC plus, after the first, a for_update_ts TSO in the pinned client (the first lock's is the
+/// start timestamp, vendored patch 0005), retakes included); `read` every snapshot read;
 /// `apply` commit's locking of the write set (a locking batch read, then the client's `batch_mutate`, which locks every
 /// key again: two lock round trips); `commit` the client's commit (prewrite, commit TSO, commit primary). Logged only
 /// when the commit is reached.
@@ -1597,8 +1598,9 @@ impl TikvTxn<'_> {
     ///
     /// At most one lock request for the whole write set: one locking read of every key this transaction does not
     /// hold yet (none when the caller locked them all up front), then the puts and deletes, which lock nothing again
-    /// (vendored patch 0003). Each pessimistic lock fetches its own `for_update_ts` from PD, so every lock request
-    /// saved is a timestamp and a round trip saved. A locking read sees TiKV, not this transaction's buffer, so a key
+    /// (vendored patch 0003). Each pessimistic lock after the transaction's first fetches its own `for_update_ts` from
+    /// PD (the first uses the start timestamp, vendored patch 0005), so every lock request saved is a round trip saved
+    /// and, after the first, a timestamp. A locking read sees TiKV, not this transaction's buffer, so a key
     /// queued twice is checked against the stored value both times, as before.
     async fn apply(&mut self) -> Result<(), MdError> {
         let muts = core::mem::take(&mut self.buf.muts);
