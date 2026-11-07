@@ -664,6 +664,7 @@ K_CORE_ENABLED = 0x000A0001  # WP-D0-11 (d): dep.core.enabled, the first enable'
 PACKAGE_UPLOAD = 4
 K_SESSION_CREATED, K_SESSION_REVOKED = 0x00070004, 0x00070005  # WP-D0-11: SEAM-14 §3.21 mgt.session.*
 K_CEILING = 0x000C0002  # #1259: tel.audit.refusal_ceiling_reached (nv-stx3's ruling)
+K_CREDENTIAL_ROTATED = 0x0007000B  # C1c: mgt.credential.rotated (nv-stx7's ruling, nv-stx3's code)
 K_SESSION_EXPIRED = 0x0007000A  # C1b: a session's idle or absolute deadline passed (nv-stx3's ruling Q4)
 SESSION_EXPIRE = 19  # SEAM-17 action auth.sessions.expire
 K_LOGIN_FAILED, K_LOGIN_THROTTLED = 0x00070006, 0x00070007  # WP-D0-11: refused logins, folded per source
@@ -702,6 +703,7 @@ CONSOLE_SOURCE = {"live": {"console_id": CON_CONSOLE, "service": "console"}}
 C1_STREAM = {"scope": dict(SYSTEM_SCOPE), "stream_kind": 7}
 GRANT = bytes.fromhex("65670000000000000000000000000012")
 CONSOLE_SESSION = bytes.fromhex("63720000000000000000000000000013")
+CON_CREDENTIAL = bytes.fromhex("63720000000000000000000000000014")  # C1c: the console administrator's password credential
 
 
 def eid(n):
@@ -984,6 +986,12 @@ def goldens():
     ev.update(stream=dict(C1_STREAM), source=_copy(CONSOLE_SOURCE), actor={"system": {"service": "console"}},
               action=SESSION_EXPIRE, request_id=b"", claim_class=3, target=dict(session_target))
     g["console-mgt-session-expired"] = ev
+    # C1c: the administrator's own password change (action 20 me.login_credentials.change), its credential the target
+    ev = base(57, K_CREDENTIAL_ROTATED)
+    ev.update(stream=dict(C1_STREAM), source=_copy(CONSOLE_SOURCE), actor=_copy(admin), action=20, request_id=b"",
+              claim_class=3,
+              target={"scope": dict(SYSTEM_SCOPE), "resource_kind": "console_credential", "resource_id": CON_CREDENTIAL})
+    g["kind-mgt-credential-rotated"] = ev
     # #1259: the console's refused sign-in ceiling tripped, once (actor system, action 8 the capped operation)
     ev = base(56, K_CEILING)
     ev.update(stream=dict(C1_STREAM), source=_copy(CONSOLE_SOURCE), actor={"system": {"service": "console"}},

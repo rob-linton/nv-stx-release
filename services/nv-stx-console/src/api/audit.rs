@@ -23,7 +23,7 @@ use std::collections::HashMap;
 
 use nv_stx_errors::{ErrorCode, auz, err, registry};
 use nv_stx_telemetry::audit::kinds::{
-    MGT_SESSION_CREATED, MGT_SESSION_EXPIRED, MGT_SESSION_LOGIN_FAILED,
+    MGT_CREDENTIAL_ROTATED, MGT_SESSION_CREATED, MGT_SESSION_EXPIRED, MGT_SESSION_LOGIN_FAILED,
     MGT_SESSION_LOGIN_THROTTLED, MGT_SESSION_REVOKED, TEL_AUDIT_REFUSAL_CEILING_REACHED,
 };
 use nv_stx_telemetry::audit::proto::{
@@ -42,6 +42,8 @@ pub(crate) const ACTION_SESSION_CREATE: u32 = 8;
 pub(crate) const ACTION_SESSION_DELETE_CURRENT: u32 = 9;
 /// SEAM-17 audit code 19, `auth.sessions.expire`: a session's idle or absolute deadline passed (nv-stx3's ruling).
 pub(crate) const ACTION_SESSION_EXPIRE: u32 = 19;
+/// SEAM-17 audit code 20, `me.login_credentials.change`: the caller's own password change (nv-stx3's ruling).
+pub(crate) const ACTION_LOGIN_CREDENTIALS_CHANGE: u32 = 20;
 /// SEAM-17 audit code 13, `system.console_bindings.revoke`.
 pub(crate) const ACTION_BINDINGS_REVOKE: u32 = 13;
 /// SEAM-17 audit code 14, `system.console_bindings.delete`.
@@ -102,6 +104,8 @@ pub(crate) enum What {
     },
     /// The console itself (a refused sign-in names no account).
     Console,
+    /// A console administrator's password credential (its `CredentialId`).
+    Credential([u8; 16]),
 }
 
 /// One event to record.
@@ -172,6 +176,11 @@ pub(crate) fn event(
             scope: Some(node_scope(node)),
             resource_kind: "registered_device".into(),
             resource_id: binding.map(|b| b.to_vec()).unwrap_or_default(),
+        },
+        What::Credential(c) => proto::AuditTarget {
+            scope: Some(system()),
+            resource_kind: "console_credential".into(),
+            resource_id: c.to_vec(),
         },
         What::Console => proto::AuditTarget {
             scope: Some(system()),
@@ -286,6 +295,26 @@ pub(crate) fn session_revoked(principal: [u8; 16], session: [u8; 16]) -> Draft {
         kind: MGT_SESSION_REVOKED,
         action: ACTION_SESSION_DELETE_CURRENT,
         ..session_created(principal, session)
+    }
+}
+
+/// The `mgt.credential.rotated` draft of `principal`'s own password change in `session` of its credential `credential`
+/// (action 20; never the password, its hash or the PHC string: no details).
+pub(crate) fn credential_rotated(
+    principal: [u8; 16],
+    session: [u8; 16],
+    credential: [u8; 16],
+) -> Draft {
+    Draft {
+        kind: MGT_CREDENTIAL_ROTATED,
+        action: ACTION_LOGIN_CREDENTIALS_CHANGE,
+        who: Who::Admin {
+            principal,
+            session: Some(session),
+        },
+        what: What::Credential(credential),
+        refused: None,
+        details: None,
     }
 }
 
