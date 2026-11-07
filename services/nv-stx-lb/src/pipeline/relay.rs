@@ -320,6 +320,14 @@ pub(super) fn issue_bucket(
     Ok((capability_id, token.into_token()))
 }
 
+/// The lifetime of every object token [`issue_object`] mints (SEAM-14 §3.15 step 4, from first sight on the worker).
+/// Each is dispatched as soon as it is minted, so 5 s is ample; with the worker's per-session first-seen table
+/// (`SEEN_ENTRIES`) it sets the new-token rate a session admits (entries ÷ TTL). The kernel's 30 s default stays the
+/// ceiling for every other kind.
+pub(super) const DATA_TOKEN_TTL_MS: u32 = 5_000;
+const _: () =
+    assert!(DATA_TOKEN_TTL_MS > 0 && DATA_TOKEN_TTL_MS <= nv_stx_auth::capability::DEFAULT_TTL_MS);
+
 /// One object capability (a kind of the kernel's issue table) for the session's storage worker, over `decided`'s
 /// accepted guard set: the lb's one object issuance site, called by the relay and by CopyObject's two sides, each only
 /// after `from_s3` built `authority` from that same decision.
@@ -364,7 +372,9 @@ pub(super) fn issue_object(
             plugin_binding: None,
             // SEAM-14 OD-AUZ-05: never the bed clock, so 0 (XO Q4, 5 November 2026)
             issued_at_ms: 0,
-            ttl_ms: None,
+            // SEAM-14 INV-AUZ-32: an object token is dispatched at once and storage checks its lifetime only at the
+            // Dispatch head (step 4), so a short TTL bounds each session's first-seen table without cutting a stream
+            ttl_ms: Some(DATA_TOKEN_TTL_MS),
             io: None,
         },
         capability_id,

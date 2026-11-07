@@ -99,8 +99,10 @@ pub(crate) use credits::{CreditClass, Decline, GrantFor, GrantSlot, SessionId, W
 
 /// SEAM-08 `exec.dedupe_entries_per_session` default (L1108).
 pub(crate) const DEDUPE_ENTRIES: usize = 2_048;
-/// The SEAM-14 step 4 first-seen table's bound per session (the same as the dedupe table's).
-pub(crate) const SEEN_ENTRIES: usize = 2_048;
+/// The SEAM-14 step 4 first-seen table's bound per session. An entry lives its token's TTL, so the table admits
+/// `SEEN_ENTRIES` ÷ TTL new tokens per second per session: with the lb's 5 s object tokens about 3,200/s (2,048 at the
+/// 30 s default capped a session at about 68/s, and an lb's 32 sessions at about 2,200/s; b1, 7 November 2026).
+pub(crate) const SEEN_ENTRIES: usize = 16_384;
 /// The SEAM-14 step 7 revocation list's bound per session (D9-3 plan §21.2 condition 2): the one place it is set.
 // SEAM-14 INV-AUZ-32: step 7's list is bounded; overflow tears the session down (rpc tunable owed to SEAM-08 (frame + rpc.cap_revocation_list_max))
 pub(crate) const REVOCATION_LIST_MAX: usize = 2_048;
