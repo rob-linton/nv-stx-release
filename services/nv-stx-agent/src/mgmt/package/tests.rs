@@ -1991,8 +1991,8 @@ const MIB: u64 = 1024 * 1024;
 /// XO ruling on #1279 (a): node.toml's staging budget is enforced at upload create. DENY: with the budget lowered to
 /// 1 MiB, a reservation of 1 MiB + 1 is 413 `ERR_LIMIT_EXCEEDED`, and nothing is reserved, journalled or created on
 /// disk; a second session that would take the open sessions' reserved bytes past the budget is refused too, with
-/// nothing journalled. ALLOW: exactly 1 MiB is reserved (201), and on a fresh store under the same 1 MiB budget a
-/// signed artifact uploads, verifies and stages (the sink holds the same budget).
+/// nothing journalled; a real artifact over a budget one byte below its size is refused at create. ALLOW: exactly
+/// 1 MiB is reserved (201). The sink half is `a_signed_artifact_stages_under_a_lowered_staging_budget`.
 #[test]
 fn an_upload_over_a_lowered_staging_budget_is_refused() {
     let d = tmp("budget-deny");
@@ -2022,7 +2022,26 @@ fn an_upload_over_a_lowered_staging_budget_is_refused() {
     assert_eq!(frame_count(&h), frames);
     assert_eq!(upload_dirs(&d.0).len(), 1);
 
-    // ALLOW: a real artifact under the lowered budget uploads, verifies and stages
+    // DENY: a real artifact's size over a budget one byte below it is refused at create
+    let artifact = fixture("valid-signed-fixture.nvx");
+    let d = tmp("budget-tight");
+    let h = budget_host(&d.0, artifact.len() as u64 - 1);
+    let (_, admin) = tokens(&h);
+    let (s, b) = reserve(
+        &h,
+        &admin,
+        "ik_tight_0123456789a",
+        &reservation("core", "0.3.0", SIGNED_DIGEST, artifact.len()),
+    );
+    assert_eq!((s, detail(&b)), (413, "ERR_LIMIT_EXCEEDED".to_owned()));
+}
+
+/// XO ruling on #1279 (a), the sink half: under a lowered 1 MiB staging budget a signed artifact uploads, verifies and
+/// stages, so DirSink holds the same budget create enforces. The fixture key is trusted only through a fixture-class
+/// policy, which only a `bed-probe-root` build honours (as `a_signed_artifact_is_verified_and_staged_inert`).
+#[cfg(feature = "bed-probe-root")]
+#[test]
+fn a_signed_artifact_stages_under_a_lowered_staging_budget() {
     let d = tmp("budget-allow");
     let h = budget_host(&d.0, MIB);
     let (_, admin) = tokens(&h);
@@ -2037,17 +2056,6 @@ fn an_upload_over_a_lowered_staging_budget_is_refused() {
     );
     assert_eq!(v["state"], "verified", "{v}");
     assert_eq!(staged(&d.0), vec![SIGNED_DIGEST.to_owned()]);
-    // DENY: the same artifact over a budget one byte below its size is refused at create
-    let d = tmp("budget-tight");
-    let h = budget_host(&d.0, artifact.len() as u64 - 1);
-    let (_, admin) = tokens(&h);
-    let (s, b) = reserve(
-        &h,
-        &admin,
-        "ik_tight_0123456789a",
-        &reservation("core", "0.3.0", SIGNED_DIGEST, artifact.len()),
-    );
-    assert_eq!((s, detail(&b)), (413, "ERR_LIMIT_EXCEEDED".to_owned()));
 }
 
 /// The reservation SUM under a lowered staging budget (1 MiB), both halves. ALLOW: two open sessions of 512 KiB each
