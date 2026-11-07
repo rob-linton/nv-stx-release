@@ -542,8 +542,35 @@ stateDiagram-v2
     sealed --> quarantined: ownership mismatch
 ```
 
-**Preallocation** [PROPOSED]: `fallocate` (mode 0) in growing steps (4 MiB, doubling to 64 MiB, capped at
-`target_size_bytes`), never the full segment up front, so small namespaces do not hold large empty files [ARCH] (MVP §6 L440).
+**Preallocation** [PROPOSED]: CP-014 preallocates a non-stream lane's segment by writing zeros ahead of its records
+("zero-ahead"), never with `fallocate`: an append changes the file size and allocates, so a record's `fdatasync` also
+commits the filesystem journal, and `fallocate` leaves unwritten extents whose conversion still logs; an overwrite
+inside written extents below EOF needs no metadata (development measurements, 7 November 2026, `fdatasync` p50 after
+one record write, append / `fallocate` / pre-zeroed: EC2 gp3 ext4 4.37 / 4.23 / 1.66 ms at 64 KiB; fsp01 XFS 1.19 /
+1.17 / 0.48 ms). Never the full segment up front, so small namespaces do not hold large empty files [ARCH] (MVP §6 L440).
+- A per-lane background zeroer, off the PUT path, writes one step of zeros ahead of the reserved end: 4 MiB, doubling
+  to 64 MiB, capped at `target_size_bytes`; at most two steps (128 MiB) ahead of a lane's records. It starts only
+  on the lane's first record whose span is at most 2 MiB (lazy, MVP §6 L440; larger records are writeback-bound).
+- Stream lanes (§3.7, 0.14) never zero ahead.
+- Each step is written through the zeroer's own open of the segment (`O_DIRECT`, else a separate buffered open) and
+  made durable by its own `fdatasync` before any record counts on it. The zeroer never shares an open file
+  description with the lane writer: a shared one could let its `fdatasync` consume a record's write-back error
+  (INV-PF-11, INV-PF-12). INV-PF-11 stays per record: a record written into zeroed space is durable only by its own
+  covering `fdatasync`; the zero sync matters only for the gain.
+- The zeroer claims its range before writing, starting at the first 4 KiB boundary at or after the end of every
+  reserved span, so no page is shared between the buffered record path and the `O_DIRECT` zero path; a writer whose
+  spans reach into a claim waits for it. Zeros never overlap a record.
+- A zeroing failure ends zero-ahead for that lane, with no retry and no poison (the zeros are not records).
+- No structure changes: the file length of an unsealed segment is its written-ahead end (no header field, no format
+  version). Sealing (S8) truncates the tail as this section already says.
+- The stale-byte rule (§3.18) holds: zeros are spans CP-014 wrote whole.
+
+**End of log for the reclaim scan** [PROPOSED]: the reclaim scan (`scan_segment`, which feeds dead-segment reclaim
+and `release_stream`) ends the log cleanly at the first undecodable prefix only when every byte from there to EOF is
+zero (a pure zero-ahead tail). Any non-zero byte in that range — a torn record, a CRC-valid but unsupported record, a
+record past a zero gap — and a record whose span runs past EOF leave the scan not clean: the segment is reported and
+never reclaimed. A payload that happens to hold bytes resembling a record prefix fails safe the same way (not clean,
+reported, never cut).
 
 **Poisoned segments** [PROPOSED]: after a failed write or `fdatasync`, page-cache contents no longer prove what is on
 the medium (a failed `fdatasync` can leave pages marked clean that never reached the device), so CP-014 never
@@ -1074,7 +1101,7 @@ published files and working device flush/FUA before reporting persistence (MVP �
    another process can still write is first copied into a store-owned aligned buffer, so bytes cannot change between
    checksum and write [PROPOSED], adopting for the baseline the confidential layer's private-snapshot rule (CONF §6 L306).
 3. Assign `record_sequence`, offsets (aligned), build prefix and trailer; when the new span's end offset exceeds the
-   preallocated length, `fallocate` the next preallocation step (§3.7) before submitting; a span that would exceed
+   zero-ahead end, the write appends past it (§3.7 Preallocation; no `fallocate`); a span that would exceed
    `target_size_bytes` seals the segment first and goes to a new one.
 4. Submit `pwritev` (or io_uring writes) of whole spans; bounded queue depth per device (§3.22).
 5. Group commit: track `completed_len`, the end offset of the longest *contiguous* run of completed span writes from
@@ -1200,6 +1227,12 @@ checksums before use (MVP §12 L886). [ARCH] A checksum does not prove cryptogra
    - §3.8 range-checks `check_block_size` (4 KiB-1 MiB) but does not require a power of two. A reader that splits a
      range at power-of-two window boundaries can therefore receive `PF_LENGTH_OVERFLOW` for a CRC-valid record with an
      odd block size; it fails closed and serves nothing.
+   - At the full MAX_READ_WINDOW (1 MiB), a whole-record read of a record whose stored_length exceeds MAX_READ_WINDOW
+     is issued as read-window range pieces [PROPOSED] (with SEAM-05 OD-IO-21, the GET planner). Each piece takes the
+     range read's checks: the covering window, its blocks against the prefix-CRC-protected table, then
+     CheckRange::Blocks. The pieces' table CRCs, combined in order, must equal the directory's payload_crc32c; on a
+     mismatch the record's last piece is not released. A window that ends at the record's end also checks the record
+     trailer. Records of at most MAX_READ_WINDOW keep the sealed whole read.
 5. Return an `EncodedRecord` whose typed buffer kind follows the stored representation (`Raw`, `Compressed`,
    `Encrypted`; SEAM-09) plus the parsed header. PF never decompresses or decrypts; the namespace worker does, after
    integrity verification [ARCH] (MVP §12 L900).
@@ -1290,8 +1323,7 @@ between abandonment and the unlink, a segment opened with no receipt (its first 
 record, and segment generations, which are never returned.
 
 **Stale-byte rule** [PROPOSED]: CP-014 never exposes bytes it did not write in the current segment lifetime: new
-segment space comes from `fallocate` (unwritten extents read as zeros on XFS) or from spans CP-014 wrote whole,
-including zero padding; a locator into a reused region fails the header `record_id`/`segment_generation` checks. No
+segment space comes from spans CP-014 wrote whole, including zero padding and the zero-ahead zeros (§3.7); a locator into a reused region fails the header `record_id`/`segment_generation` checks. No
 raw block or extent access exists for anyone, so there is no block-level reuse path. CT-PF-24 proves this on a real
 card.
 
@@ -1327,6 +1359,11 @@ identities and reused media are verified before adoption (MVP §17 L1203, L1208)
    lease expired ⇒ orphan for CP-017.
 6. Only then accept new WRITE scopes on this node.
 
+**Torn tail as absent** [PROPOSED, separate item, no code yet]: recovery may treat a torn tail followed only by zeros as
+absent (as it treats a torn tail today) only after checking the torn offset against the RecordDirectory: an offset a
+live `0x22` entry or a locator references is corruption, not a torn write (`PF_FORMAT_UNSUPPORTED` or an alarm; the
+segment is not reclaimable; INV-PF-33's kernel recheck of reachability).
+
 **Adoption of existing media** (card replacement) [PROPOSED]: the pool keeps `pool_id` only if the cluster's
 metadata still lists it, the fs UUID and device identity match, and a full recovery scan plus scrub pass; then
 `node_id` is rewritten and `pool_generation` bumped. Otherwise it is registered as a new pool. Admission of the new
@@ -1350,6 +1387,7 @@ INSPECT scope; infrastructure-scoped inspection returns counts and states only. 
 [PROPOSED]: `POST S/storage-pools/{pool_id}/inspections` (infrastructure scope, counts and states only) and
 `POST N/storage-inspections` (namespace INSPECT scope), each with list/item reads (SEAM-17 §3.20), exposed as
 `nv-stxctl storage inspect` (SEAM-17 §3.24.2 group `storage`); an offline break-glass mode is OD-PF-12.
+Inspection reports each unsealed segment's zero-tail length (bytes from the end of its last record to EOF) [PROPOSED].
 
 ### 3.21 Rust contract
 
