@@ -100,7 +100,7 @@ pub(crate) async fn run(host: Arc<ConsoleHost>, t: PollTarget, secrets: ClaimSec
         tracing::error!("console redeem: the sealed dz is not an ID; not polling");
         return;
     };
-    // SEAM-23 §3.5.1 0x8020 key 3: SHA-256(dz ‖ request_nonce), the consumption's identity (never the nonce itself)
+    // 0x8020 key 3 (SEAM-23 §3.5.1): SHA-256(dz ‖ request_nonce), the consumption's identity (never the nonce itself)
     let mut keyed = Vec::with_capacity(48);
     keyed.extend_from_slice(&secrets.dz);
     keyed.extend_from_slice(&secrets.request_nonce[..]);
@@ -125,7 +125,7 @@ pub(crate) async fn run(host: Arc<ConsoleHost>, t: PollTarget, secrets: ClaimSec
             );
             return;
         }
-        // SEAM-23 §3.4.4: strictly increasing per authorization, and above any earlier process's seq
+        // poll_seq (SEAM-23 §3.4.4): strictly increasing per authorization, and above any earlier process's seq
         let seq = last_seq.saturating_add(1).max(host.now_unix_ms());
         last_seq = seq;
         // SEAM-23 INV-CON-04: every redeem carries an MK signature over the domain-separated digest

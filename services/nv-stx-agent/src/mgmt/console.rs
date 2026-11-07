@@ -557,7 +557,7 @@ impl ConsoleHost {
             return Err(refuse(Refusal::problem(code)));
         }
         inner.floor = g;
-        // SEAM-13 §3.16 rule 1: only the binding at the floor can activate, so an older poller stops here (its next
+        // Only the binding at the floor can activate (SEAM-13 §3.16 rule 1), so an older poller stops here (its next
         // answer would be CON_OWNER_CONFLICT anyway); an abort never splits a batch (every append is synchronous)
         if let Some((old, h)) = inner.poller.take() {
             tracing::info!(
