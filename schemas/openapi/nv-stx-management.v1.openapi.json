@@ -194,11 +194,12 @@
       "VerificationResult": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["artifact_digest", "signature_status", "provenance_status"],
+        "required": ["artifact_digest", "signature_status", "provenance_status", "abi_basis"],
         "properties": {
           "artifact_digest": {"$ref": "#/components/schemas/ArtifactDigest"},
           "signature_status": {"type": "string", "enum": ["verified", "not_required_development"]},
-          "provenance_status": {"type": "string", "enum": ["verified", "unverified"]}
+          "provenance_status": {"type": "string", "enum": ["verified", "unverified"]},
+          "abi_basis": {"type": "string", "enum": ["platform_release"], "description": "The inventory SEAM-19 §3.15 step 6 checked the artifact's `abi` keys against: `platform_release`, the host ABIs the nv-stx release defines (staging is inert; ADMIN §5.2 L196, L200). Installation re-checks every key against the installed host"}
         }
       },
       "UploadFailure": {

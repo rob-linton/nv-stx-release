@@ -147,6 +147,29 @@ pub(crate) fn version_le(a: &[u64], b: &[u64]) -> bool {
         .is_none_or(|(x, y)| x < y)
 }
 
+/// Which ABI inventory step 6 checks an artifact's declared `abi` keys against (nv-stx ruling R2, 7 November 2026; ADMIN
+/// §5.2 L196, L200: verified staging is separate from separately authorised installation). Every caller states it;
+/// there is no default.
+#[derive(Clone, Copy, Debug)]
+pub enum AbiBasis<'a> {
+    /// Staging (the upload complete path, which is inert): the host ABIs the nv-stx release defines, by manifest `abi`
+    /// key. A plugin declaring `worker_rpc` stages on a node with no worker host installed.
+    PlatformRelease(&'a BTreeMap<String, Vec<String>>),
+    /// Installation: [`PlatformFacts::installed_abis`], the host and services actually installed. A key with no
+    /// installed entry is `DEP_ABI_INCOMPATIBLE`; no compatible host is never "nothing to check".
+    InstalledHost,
+}
+
+impl AbiBasis<'_> {
+    /// The basis's wire name (`platform_release` or `installed_host`), as the served upload view names it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AbiBasis::PlatformRelease(_) => "platform_release",
+            AbiBasis::InstalledHost => "installed_host",
+        }
+    }
+}
+
 /// Everything one verification uses; never accepted from a request.
 #[derive(Clone, Copy, Debug)]
 pub struct VerificationPolicy<'a> {
@@ -154,6 +177,9 @@ pub struct VerificationPolicy<'a> {
     /// The card's trust policy (required in production).
     pub trust: Option<&'a TrustPolicy>,
     pub platform: &'a PlatformFacts,
+    /// The inventory step 6 reads (ruling R2): the platform release's host ABIs at staging, the installed host's at
+    /// installation. Every caller states it; there is no default.
+    pub abi_basis: AbiBasis<'a>,
     pub staging_budget_bytes: u64,
     /// The digest the upload reservation expects (step 4).
     pub expected_digest: Option<ArtifactDigest>,
@@ -1090,12 +1116,14 @@ fn evaluate(s: Streamed, p: &VerificationPolicy<'_>) -> Result<Verified, Rejecti
         }
     }
     // ---- steps 6, 7
+    // ruling R2 (ADMIN §5.2 L196, L200): staging checks the platform release's host ABIs, installation the installed
+    // host's; the policy names which, and a key the selected inventory lacks refuses either way
+    let abis = match p.abi_basis {
+        AbiBasis::PlatformRelease(release) => release,
+        AbiBasis::InstalledHost => &pf.installed_abis,
+    };
     for (k, v) in m.abi.declared() {
-        if !pf
-            .installed_abis
-            .get(k)
-            .is_some_and(|vs| vs.iter().any(|x| x == v))
-        {
+        if !abis.get(k).is_some_and(|vs| vs.iter().any(|x| x == v)) {
             return reject(DepCode::AbiIncompatible, format!("abi {k} {v}"));
         }
     }
@@ -1751,6 +1779,8 @@ mod ct_dep_11_step5 {
             },
             trust: None,
             platform: pf,
+            // the fixtures' facts are the node's installed host
+            abi_basis: super::AbiBasis::InstalledHost,
             staging_budget_bytes: 2_147_483_648,
             expected_digest: None,
             now_unix_s: Some(NOW),

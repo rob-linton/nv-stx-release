@@ -181,7 +181,7 @@ pub(crate) fn assemble_plugin(
     let mut m = serde_json::to_value(&core.manifest)
         .map_err(|e| Failure::internal(format!("manifest: {e}")))?;
     // D4 (nv-stx6 ruling, 2 Nov 2026): the manifest's abi_version is major.minor and sdk-abi a bare major (slice 1 admits only "1")
-    m["abi"] = json!({"worker_rpc": format!("{sdk_abi}.0")});
+    m["abi"] = json!({"worker_rpc": worker_rpc_abi(sdk_abi)});
     // D2: the manifest pins the same 32 bytes the descriptor names, as bare lowercase hex
     m["config"] = json!({"descriptor_path": DESCRIPTOR_PATH, "schema_sha256": hex(&digest)});
     m["sbom"]["path"] = json!(sbom_path);
@@ -218,6 +218,13 @@ pub(crate) fn assemble_plugin(
 fn read(dir: &Path, f: &str) -> Result<Vec<u8>, Failure> {
     let p = dir.join(f);
     std::fs::read(&p).map_err(|e| Failure::io(&p, &e))
+}
+
+/// SEAM-16 §3.4.2 (D4): `abi.worker_rpc` is the author's `sdk-abi` major plus `".0"`. `check` admits only the one
+/// `nvwk` version, and the tests hold both to `nv-stx-extension-api::nvwk`, the version the node's agent stages
+/// against (ruling R2).
+fn worker_rpc_abi(sdk_abi: &str) -> String {
+    format!("{sdk_abi}.0")
 }
 
 fn sdk_abi(text: &str) -> Result<String, Failure> {
@@ -287,6 +294,18 @@ mod tests {
     };
 
     const REV: &str = "0123456789abcdef0123456789abcdef01234567";
+
+    /// The `abi.worker_rpc` pack writes for the one `sdk-abi` check admits is the platform release's `nvwk` version
+    /// (`nv-stx-extension-api::nvwk`, the value the node's agent stages against; ruling R2).
+    #[test]
+    fn worker_rpc_is_the_one_nvwk_version() {
+        use nv_stx_extension_api::nvwk;
+        assert_eq!(
+            worker_rpc_abi(&nvwk::RPC_VERSION.to_string()),
+            nvwk::MANIFEST_ABI_VERSION
+        );
+        assert_eq!(nvwk::MANIFEST_ABI_KEY, "worker_rpc");
+    }
 
     fn elf() -> Vec<u8> {
         // a minimal AArch64 ELF header (as tests/exit_codes.rs and crates/nv-stx-package/tests/dev_pack.rs)
@@ -402,6 +421,7 @@ mod tests {
             },
             trust: None,
             platform: &pf,
+            abi_basis: nv_stx_package::AbiBasis::InstalledHost,
             staging_budget_bytes: u64::MAX,
             expected_digest: Some(digest),
             now_unix_s: None,
@@ -522,6 +542,7 @@ mod tests {
             },
             trust: None,
             platform: &pf,
+            abi_basis: nv_stx_package::AbiBasis::InstalledHost,
             staging_budget_bytes: u64::MAX,
             expected_digest: Some(digest),
             now_unix_s: None,
