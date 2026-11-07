@@ -36,6 +36,7 @@ use std::num::NonZeroU64;
 
 use nv_stx_dcbor::DValue;
 use nv_stx_errors::map::rpc::{ErrorStatus, WireReconcile};
+use nv_stx_types::ArtifactDigest;
 use nv_stx_types::id::{DebugGrantId, DevSessionId, NodeId, OperationId, PrincipalId, RequestId};
 
 use crate::action_groups::ActionGroup;
@@ -57,6 +58,8 @@ const RENEW_RESPONSE_LAST: u64 = 3;
 const DELEGATION_LAST: u64 = 2;
 /// The `dev.capabilities.get` answer's highest key.
 const DEV_CAPABILITIES_LAST: u64 = 3;
+/// The `dev.state.snapshot` answer's highest key.
+const DEV_STATE_LAST: u64 = 8;
 /// The most entries in each list of a `dev.capabilities.get` answer.
 pub const MAX_DEV_CAPABILITIES: usize = 64;
 
@@ -101,6 +104,9 @@ pub const DELEGATION_TTL_MS: u64 = 30_000;
 
 /// SEAM-17 §3.18.4 (WP-D1-01 T6c): which debug, trace and fault capabilities this card build has. A read; no grant.
 pub const DEV_CAPABILITIES_GET_OP: &str = "dev.capabilities.get";
+/// SEAM-17 §3.18.4 (WP-D1-01 T6d): a bounded card state snapshot (generations, digests, journal summary). A read; no
+/// grant.
+pub const DEV_STATE_SNAPSHOT_OP: &str = "dev.state.snapshot";
 
 /// The fixed action group of a §3.13 console-originated named operation, or of a `dev.*` operation a card serves
 /// (group `dev`, nv-stx3's T6c ruling); `None` for any other name.
@@ -108,7 +114,7 @@ pub fn console_op_group(name: &str) -> Option<ActionGroup> {
     match name {
         DELEGATION_UPDATE_OP | DESIRED_STATE_PUT_OP => Some(ActionGroup::Observe),
         TRANSFER_OFFER_OP => Some(ActionGroup::Transfer),
-        DEV_CAPABILITIES_GET_OP => Some(ActionGroup::Dev),
+        DEV_CAPABILITIES_GET_OP | DEV_STATE_SNAPSHOT_OP => Some(ActionGroup::Dev),
         _ => None,
     }
 }
@@ -1502,5 +1508,103 @@ impl DevCapabilities {
         };
         r.check()?;
         Ok(r)
+    }
+}
+
+// ---- dev.state.snapshot (WP-D1-01 T6d)
+
+/// The `dev.state.snapshot` 200 body (nv-stx3's T6 ruling (5)): `{1: binding_generation, 2: credential_generation,
+/// 3: delegation_revision, 4: key_epoch, 5: mode (the SEAM-19 code, 0-4), 6: development_epoch, 7: journal_high_seq,
+/// ? 8: loaded_core (32-byte SHA-256)}`, all uints as the card reads them at the request; key 8 is absent while the
+/// card does not know its loaded core.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DevStateSnapshot {
+    /// Key 1.
+    pub binding_generation: NonZeroU64,
+    /// Key 2.
+    pub credential_generation: NonZeroU64,
+    /// Key 3.
+    pub delegation_revision: u64,
+    /// Key 4.
+    pub key_epoch: u64,
+    /// Key 5.
+    pub mode: crate::hello::ModeCode,
+    /// Key 6.
+    pub development_epoch: NonZeroU64,
+    /// Key 7.
+    pub journal_high_seq: u64,
+    /// Key 8.
+    pub loaded_core: Option<ArtifactDigest>,
+    /// Key 0.
+    pub critical_keys: Vec<u64>,
+}
+
+impl DevStateSnapshot {
+    /// Encode the body.
+    ///
+    /// # Errors
+    /// `UnknownCriticalKey`.
+    pub fn encode(&self) -> Result<Vec<u8>, BodyError> {
+        let mut m = vec![
+            (u(1), u(self.binding_generation.get())),
+            (u(2), u(self.credential_generation.get())),
+            (u(3), u(self.delegation_revision)),
+            (u(4), u(self.key_epoch)),
+            (u(5), u(self.mode.code())),
+            (u(6), u(self.development_epoch.get())),
+            (u(7), u(self.journal_high_seq)),
+        ];
+        if let Some(d) = &self.loaded_core {
+            m.push((u(8), bytes(d.as_bytes())));
+        }
+        encode_body(m, &self.critical_keys, DEV_STATE_LAST)
+    }
+
+    /// Decode a `dev.state.snapshot` answer.
+    ///
+    /// # Errors
+    /// `Malformed`, `UnknownCriticalKey`, `Rule` (a missing key, a generation or epoch of 0, a mode outside 0-4, a
+    /// digest that is not 32 bytes).
+    pub fn decode(bytes_in: &[u8]) -> Result<DevStateSnapshot, BodyError> {
+        let v = decode_value(bytes_in)?;
+        let b = body(&v, DEV_STATE_LAST, "the state snapshot is not a map")?;
+        Ok(DevStateSnapshot {
+            binding_generation: nonzero(
+                b.need(1, "key 1 binding_generation is missing")?,
+                "key 1 binding_generation is not a uint >= 1",
+            )?,
+            credential_generation: nonzero(
+                b.need(2, "key 2 credential_generation is missing")?,
+                "key 2 credential_generation is not a uint >= 1",
+            )?,
+            delegation_revision: uint(
+                b.need(3, "key 3 delegation_revision is missing")?,
+                "key 3 delegation_revision is not a uint",
+            )?,
+            key_epoch: uint(
+                b.need(4, "key 4 key_epoch is missing")?,
+                "key 4 key_epoch is not a uint",
+            )?,
+            mode: crate::hello::ModeCode::from_code(uint(
+                b.need(5, "key 5 mode is missing")?,
+                "key 5 mode is not a uint",
+            )?)
+            .ok_or(BodyError::Rule("key 5 mode is not 0-4"))?,
+            development_epoch: nonzero(
+                b.need(6, "key 6 development_epoch is missing")?,
+                "key 6 development_epoch is not a uint >= 1",
+            )?,
+            journal_high_seq: uint(
+                b.need(7, "key 7 journal_high_seq is missing")?,
+                "key 7 journal_high_seq is not a uint",
+            )?,
+            loaded_core: b
+                .get(8)
+                .map(|d| {
+                    fixed::<32>(d, "key 8 loaded_core is not a 32-byte digest").map(ArtifactDigest)
+                })
+                .transpose()?,
+            critical_keys: b.critical.clone(),
+        })
     }
 }

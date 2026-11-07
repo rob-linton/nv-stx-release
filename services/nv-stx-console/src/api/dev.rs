@@ -49,7 +49,7 @@
 //!   at create), so a delegation narrowed after create never starts.
 //! - `GET /dev/v1/sessions/{ds}/cards/{node_id}/capabilities` ([`capabilities`], WP-D1-01 T6c): the card's
 //!   `dev.capabilities.get` over its live `nvcc/1` session, for the session's owner, only for a card the active
-//!   session pinned; a read, not audited.
+//!   session pinned; a read, not audited. `…/cards/{node_id}/state` (T6d) is the same for `dev.state.snapshot`.
 //! - Epoch fencing ([`fence`], SEAM-23 §3.20.1): on every accepted HELLO, every `active` session pinning that card at
 //!   another epoch, or whose card's HELLO is out of `Development`, becomes `invalidated`, with one
 //!   `con.dev_session.invalidated` record each (action 24), in one durable batch before the console acts on that HELLO
@@ -68,6 +68,9 @@ use nv_stx_types::ArtifactDigest;
 use nv_stx_types::id::{DevSessionId, NodeId};
 use serde::{Deserialize, Serialize};
 
+use nv_stx_console_proto::envelope::{
+    DEV_CAPABILITIES_GET_OP, DEV_STATE_SNAPSHOT_OP, DevCapabilities, DevStateSnapshot,
+};
 use nv_stx_console_proto::hello::ModeCode;
 use nv_stx_telemetry::audit::kinds::{CON_DEV_SESSION_INVALIDATED, CON_DEV_SESSION_STARTED};
 use nv_stx_telemetry::audit::proto::ConDevSessionInvalidated;
@@ -611,19 +614,43 @@ pub(crate) async fn start(ds: &str, session: &VerifiedSession, console: &Arc<Con
     }
 }
 
-/// `…/{ds}/cards/{node_id}/capabilities`: `(ds, node_id)`.
-pub(crate) fn capabilities_path(target: &str) -> Option<(&str, &str)> {
+/// A card read of a development session (WP-D1-01 T6c, T6d).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CardRead {
+    /// `D/cards/{node_id}/capabilities`: `dev.capabilities.get`.
+    Capabilities,
+    /// `D/cards/{node_id}/state`: `dev.state.snapshot`.
+    State,
+}
+
+impl CardRead {
+    fn op(self) -> &'static str {
+        match self {
+            CardRead::Capabilities => DEV_CAPABILITIES_GET_OP,
+            CardRead::State => DEV_STATE_SNAPSHOT_OP,
+        }
+    }
+}
+
+/// `…/{ds}/cards/{node_id}/capabilities` or `…/state`: `(ds, node_id, read)`.
+pub(crate) fn card_read_path(target: &str) -> Option<(&str, &str, CardRead)> {
     let rest = target.strip_prefix(DEV_SESSIONS_PATH)?.strip_prefix('/')?;
-    let rest = rest.strip_suffix(CAPABILITIES_SUFFIX)?;
+    let (rest, what) = if let Some(r) = rest.strip_suffix(CAPABILITIES_SUFFIX) {
+        (r, CardRead::Capabilities)
+    } else {
+        (rest.strip_suffix(STATE_SUFFIX)?, CardRead::State)
+    };
     let (ds, node) = rest.split_once(CARDS_SEGMENT)?;
     (!ds.is_empty() && !ds.contains('/') && !node.is_empty() && !node.contains('/'))
-        .then_some((ds, node))
+        .then_some((ds, node, what))
 }
 
 /// The segment before a card in a session path.
 const CARDS_SEGMENT: &str = "/cards/";
 /// The suffix of `GET D/cards/{node_id}/capabilities`.
 const CAPABILITIES_SUFFIX: &str = "/capabilities";
+/// The suffix of `GET D/cards/{node_id}/state`.
+const STATE_SUFFIX: &str = "/state";
 /// The TTL of a console `dev.*` read (keys 12 and 14.7), well inside the HTTP deadline.
 const DEV_READ_TTL_MS: u64 = 5_000;
 
@@ -635,19 +662,78 @@ struct CapabilitiesView {
     faults: Vec<String>,
 }
 
-/// `GET /dev/v1/sessions/{ds}/cards/{node_id}/capabilities` (WP-D1-01 T6c; nv-stx3's rulings): in order, the caller
-/// owns the live session (else the concealed 404, as for a dead one), it is `active` and pins the card (else the
-/// concealed 404), and the card has a live channel (`CON_CHANNEL_DISCONNECTED`). The console then sends
-/// `dev.capabilities.get` with key 14 = {the card, its binding generation, the caller, the session, its pinned epoch,
-/// no grant, [`DEV_READ_TTL_MS`]}; a card refusal passes through with the card's code, no answer within the TTL is
+/// The JSON of a card's `dev.state.snapshot` answer (nv-stx3's ruling (5)): every u64 a decimal string, `mode` the
+/// SEAM-19 `NodeMode` name, `loaded_core` `sha256:<hex>` or `null`.
+#[derive(Debug, Serialize)]
+struct StateView {
+    binding_generation: String,
+    credential_generation: String,
+    delegation_revision: String,
+    key_epoch: String,
+    mode: &'static str,
+    development_epoch: String,
+    journal_high_seq: String,
+    loaded_core: Option<String>,
+}
+
+/// The SEAM-19 §3.21 `NodeMode` name of a HELLO mode code (the same codes; `nv_stx_config::devmode::NodeMode`'s
+/// snake_case wire names).
+fn mode_name(m: ModeCode) -> &'static str {
+    match m {
+        ModeCode::Production => "production",
+        ModeCode::EnteringDevelopment => "entering_development",
+        ModeCode::Development => "development",
+        ModeCode::Disabling => "disabling",
+        ModeCode::ProductionIneligible => "production_ineligible",
+    }
+}
+
+/// The JSON answer of the card's 200 body `b` for `what`, or `None` when it does not decode.
+fn card_view(what: CardRead, b: &[u8]) -> Option<Answer> {
+    Some(match what {
+        CardRead::Capabilities => {
+            let c = DevCapabilities::decode(b).ok()?;
+            json(
+                200,
+                &CapabilitiesView {
+                    ops: c.ops,
+                    debug: c.debug,
+                    faults: c.faults,
+                },
+            )
+        }
+        CardRead::State => {
+            let x = DevStateSnapshot::decode(b).ok()?;
+            json(
+                200,
+                &StateView {
+                    binding_generation: x.binding_generation.to_string(),
+                    credential_generation: x.credential_generation.to_string(),
+                    delegation_revision: x.delegation_revision.to_string(),
+                    key_epoch: x.key_epoch.to_string(),
+                    mode: mode_name(x.mode),
+                    development_epoch: x.development_epoch.to_string(),
+                    journal_high_seq: x.journal_high_seq.to_string(),
+                    loaded_core: x.loaded_core.map(|d| d.to_string()),
+                },
+            )
+        }
+    })
+}
+
+/// `GET /dev/v1/sessions/{ds}/cards/{node_id}/capabilities` and `…/state` (WP-D1-01 T6c, T6d; nv-stx3's rulings): in
+/// order, the caller owns the live session (else the concealed 404, as for a dead one), it is `active` and pins the
+/// card (else the concealed 404), and the card has a live channel (`CON_CHANNEL_DISCONNECTED`). The console then
+/// sends the read's op with key 14 = {the card, its binding generation, the caller, the session, its pinned epoch, no
+/// grant, [`DEV_READ_TTL_MS`]}; a card refusal passes through with the card's code, no answer within the TTL is
 /// `CON_REQUEST_EXPIRED`. A read: no C1 record.
-pub(crate) async fn capabilities(
+pub(crate) async fn card_read(
     ds: &str,
     node: &str,
+    what: CardRead,
     session: &VerifiedSession,
     console: &Console,
 ) -> Answer {
-    use nv_stx_console_proto::envelope::{DEV_CAPABILITIES_GET_OP, DevCapabilities};
     if !pdk(console) {
         return Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None);
     }
@@ -671,7 +757,7 @@ pub(crate) async fn capabilities(
         return Answer::Problem(err::ERR_INTERNAL, None);
     };
     let call = super::channel::DevCall {
-        op: DEV_CAPABILITIES_GET_OP,
+        op: what.op(),
         principal: session.principal_id,
         dev_session_id: id,
         development_epoch: epoch,
@@ -689,26 +775,20 @@ pub(crate) async fn capabilities(
         Ok(Err(_)) => Err(con::CON_CHANNEL_DISCONNECTED),
         Err(_) => Err(con::CON_REQUEST_EXPIRED),
     };
-    match answer.map(|b| DevCapabilities::decode(&b)) {
-        Ok(Ok(c)) => {
-            tracing::info!(
-                f.dev_session_id = %ds,
-                f.node_id = %node,
-                f.ops = c.ops.len(),
-                "console: card capabilities read"
-            );
-            json(
-                200,
-                &CapabilitiesView {
-                    ops: c.ops,
-                    debug: c.debug,
-                    faults: c.faults,
-                },
-            )
-        }
-        Ok(Err(_)) => {
-            tracing::warn!(f.node_id = %node, "console: the card's capabilities answer does not decode");
-            Answer::Problem(err::ERR_INTERNAL, None)
+    match answer {
+        Ok(b) => {
+            if let Some(a) = card_view(what, &b) {
+                tracing::info!(
+                    f.dev_session_id = %ds,
+                    f.node_id = %node,
+                    f.op = what.op(),
+                    "console: card read over the channel"
+                );
+                a
+            } else {
+                tracing::warn!(f.node_id = %node, f.op = what.op(), "console: the card's answer does not decode");
+                Answer::Problem(err::ERR_INTERNAL, None)
+            }
         }
         Err(code) => Answer::Problem(code, None),
     }
