@@ -470,11 +470,13 @@ pub(crate) async fn run(
                             let entropy = respond::Entropy::new();
                             match front {
                                 #[cfg(feature = "provider-cp-021")]
-                                Some(p) => crate::pipeline::connection::connection(
-                                    tcp, peer, acceptor, gate, limits, permit, entropy, p,
-                                )
-                                .await
-                                .log(),
+                                // the connection logs its own outcome (its budget depends on what it served)
+                                Some(p) => {
+                                    let _logged = crate::pipeline::connection::connection(
+                                        tcp, peer, acceptor, gate, limits, permit, entropy, p,
+                                    )
+                                    .await;
+                                }
                                 #[cfg(not(feature = "provider-cp-021"))]
                                 Some(never) => match never {},
                                 None => respond::connection(

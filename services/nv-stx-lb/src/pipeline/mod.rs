@@ -215,6 +215,9 @@ pub(crate) struct Pipeline<C = BoottimeClock> {
     /// RDMA R3 (development-only): the provider a cuObject PutObject's body is read through; `None` keeps the 501.
     pub(crate) direct_read:
         Option<std::sync::Arc<dyn nv_stx_transport::cuobject::DirectClientReader>>,
+    /// The budget for the WARN lines anyone can raise (SEAM-18; [`warn_gate::PRE_AUTH`] in the service, a test's own
+    /// gate in the tests that count lines).
+    pub(crate) warns: &'static warn_gate::WarnGate,
     /// What the tests observe of the decision path without unsealing anything (P5-3d-3a).
     #[cfg(test)]
     pub(crate) probe: Probe,
@@ -466,7 +469,7 @@ impl<C: MonotonicClock> Pipeline<C> {
             if answer.stage.authenticated() {
                 emit();
             } else {
-                warn_gate::PRE_AUTH.warn(emit);
+                self.warns.warn(emit);
             }
         }
         answer

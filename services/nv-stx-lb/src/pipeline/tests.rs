@@ -254,6 +254,7 @@ fn pipeline(
         direct: None,
         direct_read: None,
         stage: super::stage::LbStage::default(),
+        warns: &super::warn_gate::PRE_AUTH,
         probe: Probe::default(),
     }
 }
@@ -1627,47 +1628,150 @@ fn create_tenant_principal_is_allowed_to_the_namespace_owner_only() {
     assert!(d.seen.lock().unwrap().is_empty(), "no META call");
 }
 
-/// SEAM-18 (WARN rate-limited with a suppressed count; #1198 review M2): N lines an unauthenticated client raises in
-/// one window write at most the gate's budget, and the next window writes one line carrying the rest's count. DENY: 50
-/// pre-auth WARNs in a window write 10. PRESERVE: the next window's first line is written, after exactly one
-/// suppressed-count line of 40.
+/// A gate of `per_window` lines in a window no test outlives, for the tests that count lines (never the process's
+/// PRE_AUTH, which every other test shares).
+fn test_gate(per_window: u32) -> &'static super::warn_gate::WarnGate {
+    Box::leak(Box::new(super::warn_gate::WarnGate::new(
+        per_window, 3_600_000,
+    )))
+}
+
+/// The answers to `heads` on one pipeline whose WARN budget is `gate`, with every line logged on this thread.
+fn answers_logged(
+    tag: &str,
+    gate: &'static super::warn_gate::WarnGate,
+    heads: Vec<Vec<u8>>,
+) -> (Vec<Answer>, Vec<String>) {
+    let log = Arc::new(AllLog::default());
+    let out = tracing::subscriber::with_default(Arc::clone(&log), || {
+        tracing::callsite::rebuild_interest_cache();
+        let d = Arc::new(world());
+        let (c, storage) = case(tag);
+        let sc = script(&storage, &d);
+        let (out, _, _) = with_streams(&c, storage, sc, async move |client| {
+            let mut p = pipeline(directory(NAME), true, client);
+            p.warns = gate;
+            let mut conn = tokio::io::join(tokio::io::empty(), Vec::new());
+            let mut out = Vec::new();
+            for head in heads {
+                let deadline = Deadline::after(Instant::now(), Duration::from_secs(5));
+                out.push(
+                    Box::pin(p.answer(&facts(NAME), &head, mint(), deadline, false, &mut conn))
+                        .await,
+                );
+            }
+            out
+        });
+        out
+    });
+    let lines = log.0.lock().unwrap().clone();
+    (out, lines)
+}
+
+/// SEAM-18 (WARN rate-limited with a suppressed count; #1198 review M2, #1199 review M1/M2): real refusals through
+/// `Pipeline::answer` and the pipeline's own budget. DENY: 8 wrong-signature PUTs with an unsent body (403 before SigV4
+/// verified) write the budget's 3 lines; the next window writes one count line of 5. PRESERVE: 8 authorized PUTs
+/// answered 503 with the body unsent, interleaved, write all 8 lines although the budget is spent.
 #[test]
-fn pre_auth_warnings_are_rate_limited_with_one_suppressed_count_line() {
-    use super::warn_gate::{PER_WINDOW, WINDOW_MS, WarnGate};
-    const N: u64 = 50;
-    let gate = WarnGate::new(PER_WINDOW, WINDOW_MS);
+fn pre_auth_warnings_are_rate_limited_and_verified_ones_are_not() {
+    const N: usize = 8;
+    let gate = test_gate(3);
+    let bad = signed_at(
+        "PUT",
+        NAME,
+        "/own/k",
+        &[("content-length", "5")],
+        OWNER_KEY,
+        "not-the-secret",
+        0,
+    );
+    let good = signed("PUT", "/own/k", &[("content-length", "5")]);
+    let heads = (0..N).flat_map(|_| [bad.clone(), good.clone()]).collect();
+    let (a, mut lines) = answers_logged("p-warn-gate", gate, heads);
+    assert!(
+        a.iter()
+            .step_by(2)
+            .all(|a| a.response.status == 403 && a.stage == Stage::Authn)
+    );
+    assert!(
+        a.iter()
+            .skip(1)
+            .step_by(2)
+            .all(|a| a.response.status == 503 && a.stage == Stage::Authorized)
+    );
     let log = Arc::new(AllLog::default());
     tracing::subscriber::with_default(Arc::clone(&log), || {
         tracing::callsite::rebuild_interest_cache();
-        for _ in 0..N {
-            gate.warn_at(7, || {
-                tracing::warn!("lb.s3 head read failed (the transport)");
-            });
-        }
-        gate.warn_at(7 + WINDOW_MS, || {
-            tracing::warn!("lb.s3 head read failed (the transport)");
+        // the next window's first line carries the count
+        gate.warn_at(u64::MAX / 2, || {
+            tracing::warn!("next window");
         });
     });
-    let lines = log.0.lock().unwrap().clone();
-    let refusals = lines
-        .iter()
-        .filter(|l| l.contains("head read failed"))
-        .count();
+    lines.extend(log.0.lock().unwrap().iter().cloned());
+    let unread = |stage: &str| {
+        lines
+            .iter()
+            .filter(|l| {
+                l.contains("body unread or a server error")
+                    && l.contains(&format!("stage=\"{stage}\""))
+            })
+            .count()
+    };
+    assert_eq!(unread("authn"), 3, "DENY: the budget only: {lines:?}");
+    assert_eq!(
+        unread("authorized"),
+        N,
+        "PRESERVE: every verified request's line: {lines:?}"
+    );
     let counts: Vec<&String> = lines
         .iter()
         .filter(|l| l.contains("warnings suppressed"))
         .collect();
+    assert_eq!(counts.len(), 1, "{lines:?}");
+    assert!(counts[0].contains("suppressed=5;"), "{counts:?}");
+}
+
+/// #1199 review M1/M3: a connection's end is logged through the anonymous budget only when it served no verified
+/// request. DENY: 5 SNI-less handshakes (ERROR) write the budget's 2 lines; 5 abnormal ends of unsigned connections
+/// write none once it is spent. PRESERVE: 5 abnormal ends of connections that served a verified request write all 5,
+/// unlimited; the next window's count line carries the 8 suppressed.
+#[test]
+fn a_signed_connections_end_is_never_hidden_by_the_anonymous_budget() {
+    use super::connection::ConnOutcome;
+    let gate = test_gate(2);
+    let ended = ConnOutcome::Closed {
+        requests: 1,
+        why: "transport",
+    };
+    let log = Arc::new(AllLog::default());
+    tracing::subscriber::with_default(Arc::clone(&log), || {
+        tracing::callsite::rebuild_interest_cache();
+        for _ in 0..5 {
+            ConnOutcome::NoSni.log(Some(gate));
+        }
+        for _ in 0..5 {
+            ended.log(Some(gate));
+        }
+        for _ in 0..5 {
+            ended.log(None);
+        }
+        gate.warn_at(u64::MAX / 2, || {
+            tracing::warn!("next window");
+        });
+    });
+    let lines = log.0.lock().unwrap().clone();
+    let n = |what: &str| lines.iter().filter(|l| l.contains(what)).count();
     assert_eq!(
-        refusals,
-        usize::try_from(PER_WINDOW).unwrap() + 1,
-        "DENY: {N} in one window write the budget only: {lines:?}"
+        n("without SNI"),
+        2,
+        "DENY: the SNI-less ERRORs within the budget: {lines:?}"
     );
-    assert_eq!(counts.len(), 1, "one suppressed-count line: {lines:?}");
-    let left = N - u64::from(PER_WINDOW);
-    assert!(
-        counts[0].contains(&format!("suppressed={left};")),
-        "it carries the {left} suppressed: {counts:?}"
+    assert_eq!(
+        n("closed by the lb or the transport"),
+        5,
+        "PRESERVE: a signed connection's 5 ends, unsigned ones suppressed: {lines:?}"
     );
+    assert_eq!(n("suppressed=8;"), 1, "{lines:?}");
 }
 
 /// A test-only subscriber recording every event and span field at every level, TRACE included, on the thread it is

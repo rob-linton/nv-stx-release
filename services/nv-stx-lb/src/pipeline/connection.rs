@@ -20,6 +20,7 @@ use tokio::net::TcpStream;
 use tokio_rustls::TlsAcceptor;
 use zeroize::Zeroize as _;
 
+use super::warn_gate::WarnGate;
 use super::{ConnFacts, Pipeline, Streamed, render};
 use crate::serve::LB_S3_NAME;
 use crate::serve::gate::{ConnPermit, Gate, Limits};
@@ -41,28 +42,39 @@ pub(crate) enum ConnOutcome {
     },
 }
 
+/// Writes one WARN-or-above line: through `limit` (SEAM-18: rate-limited, with a suppressed count) when anyone could
+/// have raised it, unlimited (`None`) on a connection that served a request whose SigV4 verified.
+fn limited(limit: Option<&WarnGate>, emit: impl FnOnce()) {
+    match limit {
+        Some(g) => g.warn(emit),
+        None => emit(),
+    }
+}
+
 impl ConnOutcome {
-    /// Logs the outcome (SEAM-18 fields; never the peer, the SNI or a request byte).
-    pub(crate) fn log(self) {
+    /// Logs the outcome (SEAM-18 fields; never the peer, the SNI or a request byte). `limit`: the budget for a
+    /// connection that served no verified request (#1199 review M1), `None` for one that did.
+    pub(crate) fn log(self, limit: Option<&WarnGate>) {
         match self {
             ConnOutcome::Handshake(o) => o.log(),
-            ConnOutcome::NoSni => tracing::error!(
-                listener = LB_S3_NAME,
-                outcome = "no_sni",
-                "lb.s3 handshake completed without SNI; closed with no response"
-            ),
-            // a close the client did not ask for (T1-37 r5: client-side `transport` refusals with a silent lb log); any
-            // client can cause one at connection rate, so the line is rate-limited (SEAM-18, warn_gate)
-            ConnOutcome::Closed { requests, why } if abnormal(why) => {
-                super::warn_gate::PRE_AUTH.warn(|| {
-                    tracing::warn!(
-                        listener = LB_S3_NAME,
-                        outcome = why,
-                        requests,
-                        "lb.s3 connection closed by the lb or the transport"
-                    );
-                });
-            }
+            // any TLS client can leave out the SNI, once per handshake (#1199 review M3)
+            ConnOutcome::NoSni => limited(limit, || {
+                tracing::error!(
+                    listener = LB_S3_NAME,
+                    outcome = "no_sni",
+                    "lb.s3 handshake completed without SNI; closed with no response"
+                );
+            }),
+            // a close the client did not ask for (T1-37 r5: client-side `transport` refusals with a silent lb log); an
+            // unsigned client can cause one at connection rate, so its line is rate-limited (SEAM-18, warn_gate)
+            ConnOutcome::Closed { requests, why } if abnormal(why) => limited(limit, || {
+                tracing::warn!(
+                    listener = LB_S3_NAME,
+                    outcome = why,
+                    requests,
+                    "lb.s3 connection closed by the lb or the transport"
+                );
+            }),
             ConnOutcome::Closed { requests, why } => tracing::debug!(
                 listener = LB_S3_NAME,
                 outcome = why,
@@ -115,7 +127,8 @@ async fn close(tls: Tls, limits: Limits) {
     }
 }
 
-/// One connection of the S3 front end. `permit` holds its place in the gate until the end.
+/// One connection of the S3 front end, its outcome logged ([`ConnOutcome::log`]). `permit` holds its place in the gate
+/// until the end.
 #[allow(
     clippy::too_many_arguments,
     reason = "the accept loop's per-connection inputs, as respond::connection takes them, plus the pipeline"
@@ -127,8 +140,43 @@ pub(crate) async fn connection<E: IdEntropy, C: MonotonicClock>(
     gate: Arc<Gate>,
     limits: Limits,
     permit: ConnPermit,
+    entropy: E,
+    pipeline: Arc<Pipeline<C>>,
+) -> ConnOutcome {
+    let warns = pipeline.warns;
+    // #1199 review M1: whether the connection served a request whose SigV4 verified; its WARN lines are then not
+    // spent from the anonymous budget
+    let mut signed = false;
+    let outcome = serve_conn(
+        tcp,
+        peer,
+        acceptor,
+        gate,
+        limits,
+        permit,
+        entropy,
+        pipeline,
+        &mut signed,
+    )
+    .await;
+    outcome.log((!signed).then_some(warns));
+    outcome
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "connection's inputs, plus whether a verified request was served"
+)]
+async fn serve_conn<E: IdEntropy, C: MonotonicClock>(
+    tcp: TcpStream,
+    peer: SocketAddr,
+    acceptor: TlsAcceptor,
+    gate: Arc<Gate>,
+    limits: Limits,
+    permit: ConnPermit,
     mut entropy: E,
     pipeline: Arc<Pipeline<C>>,
+    signed: &mut bool,
 ) -> ConnOutcome {
     let _permit = permit;
     // boxed, as respond::connection does: the handshake's state is on the heap only while it runs
@@ -179,7 +227,9 @@ pub(crate) async fn connection<E: IdEntropy, C: MonotonicClock>(
                         why: "client_closed",
                     };
                 }
-                Ok(Err(e)) => return refused_head(tls, answered, &e),
+                Ok(Err(e)) => {
+                    return refused_head(tls, answered, &e, (!*signed).then_some(pipeline.warns));
+                }
                 Err(_) => {
                     close(tls, limits).await;
                     return ConnOutcome::Closed {
@@ -207,7 +257,7 @@ pub(crate) async fn connection<E: IdEntropy, C: MonotonicClock>(
             }
             Ok(Err(e)) => {
                 buf.zeroize();
-                return refused_head(tls, answered, &e);
+                return refused_head(tls, answered, &e, (!*signed).then_some(pipeline.warns));
             }
             Err(_) => {
                 buf.zeroize();
@@ -251,6 +301,7 @@ pub(crate) async fn connection<E: IdEntropy, C: MonotonicClock>(
         // slice, never the Vec: `Vec::zeroize` also clears it to length 0, and the next head would read into nothing
         buf.as_mut_slice().zeroize();
         answered = answered.saturating_add(1);
+        *signed |= answer.stage.authenticated();
         tracing::debug!(
             listener = LB_S3_NAME,
             req = %request_id,
@@ -292,8 +343,10 @@ pub(crate) async fn connection<E: IdEntropy, C: MonotonicClock>(
                 })
                 .await;
                 if !matches!(sent, Ok(Ok(()))) {
-                    // a client that stops reading causes it, signed or not: rate-limited (SEAM-18, warn_gate)
-                    super::warn_gate::PRE_AUTH.warn(|| {
+                    // a client that stops reading causes it: rate-limited (SEAM-18, warn_gate) unless this answer or an
+                    // earlier one on the connection was to a verified request (#1199 review M1)
+                    let limit = (!*signed).then_some(pipeline.warns);
+                    limited(limit, || {
                         tracing::warn!(
                             listener = LB_S3_NAME,
                             req = %request_id,
@@ -326,7 +379,12 @@ pub(crate) async fn connection<E: IdEntropy, C: MonotonicClock>(
 
 /// A head read that failed: the held-bytes refusal closes with no alert (as a refused first record), anything else is
 /// the client gone.
-fn refused_head(tls: Tls, answered: usize, e: &std::io::Error) -> ConnOutcome {
+fn refused_head(
+    tls: Tls,
+    answered: usize,
+    e: &std::io::Error,
+    limit: Option<&WarnGate>,
+) -> ConnOutcome {
     if matches!(head_outcome(e), Outcome::HeadRefused(_)) {
         // SEAM-12 INV-NET-18: closed with no alert, nothing rendered (SEAM-07 §3.3)
         if let Some(tcp) = tls.take(|s| s.into_inner().0.into_inner()) {
@@ -345,8 +403,9 @@ fn refused_head(tls: Tls, answered: usize, e: &std::io::Error) -> ConnOutcome {
             why: "client_eof",
         };
     }
-    // any client can cause it (a reset mid-head): rate-limited (SEAM-18, warn_gate)
-    super::warn_gate::PRE_AUTH.warn(|| {
+    // any client can cause it (a reset mid-head): rate-limited (SEAM-18, warn_gate) unless the connection served a
+    // verified request (#1199 review M1)
+    limited(limit, || {
         tracing::warn!(
             listener = LB_S3_NAME,
             requests = answered,
