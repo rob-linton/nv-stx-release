@@ -6,6 +6,7 @@
 //! only yields, so one worker keeps polling the I/O driver instead of parking. It keeps spinning for [`SPIN_TAIL`]
 //! after the last one ends, then parks on a [`Notify`] until the next one starts: an idle storage spends nothing.
 //! The bed A/B of an always-hot worker gave PUT c1 +13.1 % and c32 +3.1 % obj/s, GET flat, so reads do not count.
+//! On aarch64 it gains nothing measurable, so it is off there by default ([`DEFAULT_ON`]).
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -37,14 +38,34 @@ impl Inner {
 /// The in-flight count and the one spinner task on the main runtime.
 pub(crate) struct WarmWorker(Arc<Inner>);
 
-/// The bed's off switch: `NVSTX_BED_WARM_WORKER=0` spawns no spinner (the `NVSTX_BED_READ_LEASES=0` precedent).
+/// The bed's switch: `NVSTX_BED_WARM_WORKER=0` spawns no spinner (the `NVSTX_BED_READ_LEASES=0` precedent), `=1`
+/// spawns it whatever [`DEFAULT_ON`] says.
 pub(crate) const OFF_ENV: &str = "NVSTX_BED_WARM_WORKER";
 
+/// The spinner's default when [`OFF_ENV`] is neither `0` nor `1`: on for x86_64 (bed A/B: PUT c1 +11.0 %, c32 +3.3 %),
+/// off for aarch64, where nv-stx7's arm64-2 A/B of 7 November 2026 found no gain beyond noise (c1 +0.9 %, c32 +0.3 %)
+/// at 2.6 times the storage CPU per GiB at c1 (XO ruling).
+pub(crate) const DEFAULT_ON: bool = !cfg!(target_arch = "aarch64");
+
+/// Whether the spinner runs for [`OFF_ENV`]'s value `value`, given the target's default `default_on`.
+fn wanted(value: Option<&str>, default_on: bool) -> bool {
+    match value {
+        Some("0") => false,
+        Some("1") => true,
+        _ => default_on,
+    }
+}
+
 impl WarmWorker {
-    /// [`Self::start`] unless [`OFF_ENV`] is `0`.
+    /// [`Self::start`] when [`OFF_ENV`] asks for it, else as [`DEFAULT_ON`] says.
     pub(crate) fn from_env(rt: &Handle, tail: Duration) -> Option<Self> {
-        if std::env::var(OFF_ENV).as_deref() == Ok("0") {
-            tracing::warn!("exec: the warm worker is off ({OFF_ENV}=0)");
+        let value = std::env::var(OFF_ENV).ok();
+        if !wanted(value.as_deref(), DEFAULT_ON) {
+            tracing::warn!(
+                env = value.as_deref().unwrap_or("unset"),
+                default_on = DEFAULT_ON,
+                "exec: the warm worker is off ({OFF_ENV})"
+            );
             return None;
         }
         Some(Self::start(rt, tail))
@@ -144,5 +165,25 @@ mod tests {
         // and wakes again for the next one
         let _again = w.busy();
         until("the next PUT wakes it", || !w.parked());
+    }
+
+    /// The per-arch default (XO ruling of 7 November 2026): on for x86_64, off for aarch64; `0` and `1` override it
+    /// either way, and any other value keeps the default.
+    #[test]
+    fn the_warm_worker_defaults_on_for_x86_64_and_off_for_aarch64() {
+        #[cfg(target_arch = "x86_64")]
+        const {
+            assert!(DEFAULT_ON, "x86_64 keeps the warm worker on")
+        };
+        #[cfg(target_arch = "aarch64")]
+        const {
+            assert!(!DEFAULT_ON, "aarch64 runs without the warm worker")
+        };
+        for default_on in [true, false] {
+            assert!(!wanted(Some("0"), default_on));
+            assert!(wanted(Some("1"), default_on));
+            assert_eq!(wanted(None, default_on), default_on);
+            assert_eq!(wanted(Some("yes"), default_on), default_on);
+        }
     }
 }
