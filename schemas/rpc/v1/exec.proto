@@ -400,6 +400,8 @@ message HeadConfirm {
   uint64 last_modified_ms = 6;                // B3: the version's commit time, Unix ms
   string content_type = 7;                    // B3: <= 1024 bytes, as LbReadPlan.content_type
   ByteRange served = 8;                       // B3: the bytes the worker serves; absent = the whole object
+  repeated UserMetadataEntry user_metadata = 9; // the version's stored x-amz-meta-*, as LbReadPlan.user_metadata:
+                                              // names 1..=2048 B, strictly ascending; names + values <= 2048 B
 }
 
 message PayloadChannelToken {

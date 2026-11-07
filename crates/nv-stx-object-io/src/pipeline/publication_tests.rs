@@ -700,6 +700,7 @@ impl Case {
                 len,
                 conditional: PutCondition::None,
                 generation: InternalGenerationId::from_bytes([generation; 16]).unwrap(),
+                metadata: PutMetadata::default(),
             },
             verdict: PermitVerdict::for_test(commit, len),
             receipts,
@@ -710,6 +711,10 @@ impl Case {
     }
     pub(crate) fn with(mut self, cond: PutCondition) -> Self {
         self.put.conditional = cond;
+        self
+    }
+    pub(crate) fn with_metadata(mut self, metadata: PutMetadata) -> Self {
+        self.put.metadata = metadata;
         self
     }
     pub(crate) fn req<'a>(&'a self, ctx: &'a RequestContext) -> PublishRequest<'a> {
@@ -1134,6 +1139,96 @@ fn preserve_empty_object_publishes() {
     let p = decode_manifest_page(page.as_bytes(), AuthTagPolicy::Absent).unwrap();
     assert_eq!(p.object_logical_length, 0);
     assert!(matches!(p.entries, Entries::Leaf(ref l) if l.is_empty()));
+}
+
+fn two_entries() -> PutMetadata {
+    PutMetadata {
+        content_type: b"image/jpeg".to_vec(),
+        user_metadata: vec![
+            (b"camera".to_vec(), b"x100v".to_vec()),
+            (b"color".to_vec(), b"blue sky".to_vec()),
+        ],
+    }
+}
+
+/// PRESERVE (WP-D1-07 slice 2 part B): a PUT's `Content-Type` and `x-amz-meta-*` (SEAM-08 `PutTarget` 5 and 6) are
+/// stored in ObjectVersion fields 10 and 12 as carried, entries in their order, and the resolved current version
+/// (the snapshot a GET or HEAD plans from) returns them.
+#[test]
+fn put_metadata_is_stored_in_the_version() {
+    let ctx = context();
+    let md = Mem::default();
+    run(
+        &md,
+        &ctx,
+        &Case::new(0x11, 0x61, &[10]).with_metadata(two_entries()),
+    )
+    .unwrap();
+    let v = read::<ObjectVersion>(&md, &ctx, &version_key(0x11))
+        .unwrap()
+        .record;
+    assert_eq!(v.content_type, b"image/jpeg");
+    let stored: Vec<_> = v
+        .user_metadata
+        .iter()
+        .map(|e| (e.name.as_slice(), e.value.as_slice()))
+        .collect();
+    assert_eq!(
+        stored,
+        [
+            (&b"camera"[..], &b"x100v"[..]),
+            (&b"color"[..], &b"blue sky"[..])
+        ]
+    );
+    assert!(v.system_metadata.is_empty());
+    // the resolved view a GET's head is built from (SEAM-08 HeadConfirm 7 and 9) carries both
+    let view = resolve_current(&md, &ctx);
+    assert_eq!(view.content_type.as_deref(), Some(&b"image/jpeg"[..]));
+    assert_eq!(
+        view.user_metadata,
+        vec![
+            (b"camera".to_vec(), b"x100v".to_vec()),
+            (b"color".to_vec(), b"blue sky".to_vec()),
+        ]
+    );
+}
+
+/// PRESERVE: a PUT without metadata stores none: an empty content type and no entries (the defaults a GET renders as no
+/// header), never a filler value.
+#[test]
+fn put_without_metadata_stores_none() {
+    let ctx = context();
+    let md = Mem::default();
+    run(&md, &ctx, &Case::new(0x11, 0x61, &[10])).unwrap();
+    let v = read::<ObjectVersion>(&md, &ctx, &version_key(0x11))
+        .unwrap()
+        .record;
+    assert!(v.content_type.is_empty());
+    assert!(v.user_metadata.is_empty());
+}
+
+/// DENY: metadata over SEAM-03 R3 (names plus values above 2 KiB, or a content type above 1 KiB), which the exec
+/// server's `validate_target` refuses first, is still refused at the publication by `encode_body`, and nothing is
+/// written: storage never stores a version a GET would refuse.
+#[test]
+fn deny_over_bound_metadata_publishes_nothing() {
+    let ctx = context();
+    for metadata in [
+        PutMetadata {
+            content_type: Vec::new(),
+            user_metadata: vec![(b"big".to_vec(), vec![b'v'; 2_046])],
+        },
+        PutMetadata {
+            content_type: vec![b't'; 1_025],
+            user_metadata: Vec::new(),
+        },
+    ] {
+        let md = Mem::default();
+        let c = Case::new(0x11, 0x61, &[10]).with_metadata(metadata);
+        assert!(run(&md, &ctx, &c).is_err());
+        let (_, commits, markers, rows) = counts(&md);
+        assert_eq!((commits, markers, rows), (0, 0, 0));
+    }
 }
 
 /// P4 PRESERVE (CT-IO-59 PRESERVE, W6 half; INV-IO-54): the generation is the `PutRequest`'s (the token-bound

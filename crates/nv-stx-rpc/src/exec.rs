@@ -440,14 +440,19 @@ fn put_metadata(p: &px::PutTarget) -> Result<()> {
         MAX_PUT_CONTENT_TYPE,
         "target.content_type",
     )?;
+    user_metadata(&p.user_metadata, "target.user_metadata")
+}
+
+/// The one user-metadata rule of both directions (a PUT's `PutTarget.user_metadata`, a GET's
+/// `HeadConfirm.user_metadata`): names of 1..=2,048 bytes in strictly ascending order (one encoding, no duplicate) whose
+/// names plus values total at most 2,048 bytes, SEAM-03 R3.
+fn user_metadata(entries: &[px::UserMetadataEntry], field: &'static str) -> Result<()> {
     let mut total = 0usize;
     let mut last: Option<&[u8]> = None;
-    for e in &p.user_metadata {
-        bounded(&e.name, 1, MAX_PUT_USER_METADATA, "target.user_metadata")?;
+    for e in entries {
+        bounded(&e.name, 1, MAX_PUT_USER_METADATA, field)?;
         if last.is_some_and(|l| l >= e.name.as_slice()) {
-            return Err(ExecError::Malformed {
-                field: "target.user_metadata",
-            });
+            return Err(ExecError::Malformed { field });
         }
         last = Some(&e.name);
         total = total
@@ -455,9 +460,7 @@ fn put_metadata(p: &px::PutTarget) -> Result<()> {
             .saturating_add(e.value.len());
     }
     if total > MAX_PUT_USER_METADATA {
-        return Err(ExecError::Length {
-            field: "target.user_metadata",
-        });
+        return Err(ExecError::Length { field });
     }
     Ok(())
 }
@@ -1349,6 +1352,8 @@ pub fn validate_accepted(
                 MAX_CONTENT_TYPE,
                 "head.content_type",
             )?;
+            // the lb renders these entries as x-amz-meta-*: the stored rule (SEAM-03 R3) holds on the way back too
+            user_metadata(&h.user_metadata, "head.user_metadata")?;
             if let Some(s) = h.served
                 && (s.start > s.end_exclusive || s.end_exclusive > h.length)
             {

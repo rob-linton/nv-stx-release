@@ -856,6 +856,10 @@ pub struct HeadConfirm {
     /// B3: the bytes served; absent for the whole object.
     #[prost(message, optional, tag = "8")]
     pub served: Option<ByteRange>,
+    /// The version's stored user metadata (ObjectVersion field 12), as `LbReadPlan.user_metadata`: names 1..=2,048
+    /// bytes in strictly ascending order, names plus values at most 2,048 bytes (`exec::MAX_PUT_USER_METADATA`).
+    #[prost(message, repeated, tag = "9")]
+    pub user_metadata: Vec<UserMetadataEntry>,
 }
 
 /// The local payload-channel token.

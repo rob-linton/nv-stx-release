@@ -635,6 +635,7 @@ impl MetadataAuthority for Mem {
                 etag: Some(v.etag.clone()),
                 content_type: Some(v.content_type.clone()),
                 committed_at_ns: Some(v.committed_at_ns),
+                user_metadata: metadata_pairs(VersionKind::Object, &v.user_metadata),
                 inline_payload: None,
                 manifest_root: v.manifest_root,
                 logical_length: Some(v.logical_length),

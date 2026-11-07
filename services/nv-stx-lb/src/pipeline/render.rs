@@ -40,6 +40,16 @@ pub(crate) fn frame(r: &S3Response, head_only: bool, close: bool) -> Vec<u8> {
         out.push_str(value);
         out.push_str("\r\n");
     }
+    let mut bytes = out.into_bytes();
+    // SEAM-07 INV-S3-14: only the x-amz-meta-* lines CP-021's render_user_metadata admitted (§3.10 Q7: a token name, a
+    // field-value with no CR, LF or control byte), written byte for byte
+    for (name, value) in &r.meta_headers {
+        bytes.extend_from_slice(name);
+        bytes.extend_from_slice(b": ");
+        bytes.extend_from_slice(value);
+        bytes.extend_from_slice(b"\r\n");
+    }
+    let mut out = String::new();
     // RFC 9110 §8.6: a 204 carries no Content-Length (and no body)
     if !head_only && r.status != 204 {
         out.push_str(&format!("Content-Length: {}\r\n", r.body.len()));
@@ -48,7 +58,7 @@ pub(crate) fn frame(r: &S3Response, head_only: bool, close: bool) -> Vec<u8> {
         out.push_str("Connection: close\r\n");
     }
     out.push_str("\r\n");
-    let mut bytes = out.into_bytes();
+    bytes.extend_from_slice(out.as_bytes());
     if !head_only {
         bytes.extend_from_slice(&r.body);
     }

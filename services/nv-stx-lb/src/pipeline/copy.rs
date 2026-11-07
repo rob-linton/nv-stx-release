@@ -173,8 +173,11 @@ impl<C: MonotonicClock> Pipeline<C> {
             .copy_read(&exec, &c, &src, &plan, (0, plan.logical_length))
             .await
             .map_err(at(Stage::Relay))?;
+        // the COPY metadata directive (SEAM-07 §3.16, the only one served) gives the destination the source version's
+        // Content-Type and user metadata, read from the same pinned plan as its bytes
+        let metadata = PutMetadata::from_stored(&plan.content_type, &plan.user_metadata);
         let committed = self
-            .copy_write(&exec, &c, &dst, dst_bucket, dst_key, &bytes)
+            .copy_write(&exec, &c, &dst, (dst_bucket, dst_key), &bytes, metadata)
             .await
             .map_err(at(Stage::Relay))?;
         // the qualified time after the commit; the stored time is storage's, at most this request's duration apart
@@ -495,9 +498,9 @@ impl<C: MonotonicClock> Pipeline<C> {
         exec: &ExecClient,
         c: &Copy<'_, '_>,
         dst: &Side,
-        bucket_name: &[u8],
-        key_bytes: &[u8],
+        (bucket_name, key_bytes): (&[u8], &[u8]),
         bytes: &[u8],
+        metadata: PutMetadata,
     ) -> Result<super::exec::Committed, S3Error> {
         let peer = exec.peer();
         let key =
@@ -553,9 +556,7 @@ impl<C: MonotonicClock> Pipeline<C> {
                 key_bytes.to_vec(),
                 len,
                 *generation.as_bytes(),
-                // a copy's metadata (the source's under COPY, the request's under REPLACE) arrives with nv-stx8's
-                // store half; until then a copy carries none, as before
-                PutMetadata::default(),
+                metadata,
             )
             .await
             .map_err(exec_err)?;

@@ -1260,6 +1260,15 @@ pub fn render_user_metadata(entries: &[(&[u8], &[u8])], out: &mut Vec<(Vec<u8>, 
     missing
 }
 
+/// The `x-amz-meta-*` lines of a GET or HEAD: [`render_user_metadata`] over the stored entries (an entry a header
+/// cannot carry is omitted and counted in `x-amz-missing-meta`, never escaped and never a failure).
+fn meta_headers(stored: &[(&[u8], &[u8])]) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let mut out = Vec::with_capacity(stored.len());
+    // SEAM-07 INV-S3-14: only the version's own stored entries, through the §3.10 Q7 rules; nothing is rewritten
+    let _ = render_user_metadata(stored, &mut out);
+    out
+}
+
 impl ProtocolAdapter for Cp021Adapter {
     fn adapter_digest(&self) -> ArtifactDigest {
         self.digest
@@ -1615,6 +1624,7 @@ impl S3ProtocolAdapter for Cp021Adapter {
             return S3Response {
                 status: mapping.http,
                 headers,
+                meta_headers: Vec::new(),
                 body: Vec::new(),
             };
         }
@@ -1630,6 +1640,7 @@ impl S3ProtocolAdapter for Cp021Adapter {
         S3Response {
             status: mapping.http,
             headers,
+            meta_headers: Vec::new(),
             body: body.into_bytes(),
         }
     }
@@ -1649,6 +1660,7 @@ impl S3ProtocolAdapter for Cp021Adapter {
                 S3Response {
                     status: 200,
                     headers,
+                    meta_headers: Vec::new(),
                     body: document,
                 }
             }
@@ -1662,6 +1674,7 @@ impl S3ProtocolAdapter for Cp021Adapter {
                 S3Response {
                     status: 200,
                     headers,
+                    meta_headers: Vec::new(),
                     body: Vec::new(),
                 }
             }
@@ -1685,6 +1698,7 @@ impl S3ProtocolAdapter for Cp021Adapter {
                     return S3Response {
                         status: 500,
                         headers,
+                        meta_headers: Vec::new(),
                         body: Vec::new(),
                     };
                 }
@@ -1702,6 +1716,7 @@ impl S3ProtocolAdapter for Cp021Adapter {
                 S3Response {
                     status: 200,
                     headers,
+                    meta_headers: Vec::new(),
                     body: body.into_bytes(),
                 }
             }
@@ -1710,6 +1725,7 @@ impl S3ProtocolAdapter for Cp021Adapter {
             | SuccessOutcome::DeleteBucketPolicy => S3Response {
                 status: 204,
                 headers,
+                meta_headers: Vec::new(),
                 body: Vec::new(),
             },
             SuccessOutcome::GetBucketPolicy { document } => {
@@ -1717,6 +1733,7 @@ impl S3ProtocolAdapter for Cp021Adapter {
                 S3Response {
                     status: 200,
                     headers,
+                    meta_headers: Vec::new(),
                     body: document,
                 }
             }
@@ -1725,6 +1742,7 @@ impl S3ProtocolAdapter for Cp021Adapter {
                 S3Response {
                     status: 200,
                     headers,
+                    meta_headers: Vec::new(),
                     body: document,
                 }
             }
@@ -1736,6 +1754,7 @@ impl S3ProtocolAdapter for Cp021Adapter {
                 S3Response {
                     status: 200,
                     headers,
+                    meta_headers: Vec::new(),
                     body: Vec::new(),
                 }
             }
@@ -1745,6 +1764,7 @@ impl S3ProtocolAdapter for Cp021Adapter {
                 last_modified_ms,
                 version_id,
                 range,
+                user_metadata,
                 body,
             } => {
                 let status = match range {
@@ -1781,6 +1801,7 @@ impl S3ProtocolAdapter for Cp021Adapter {
                 S3Response {
                     status,
                     headers,
+                    meta_headers: meta_headers(user_metadata),
                     body,
                 }
             }
@@ -1792,6 +1813,7 @@ impl S3ProtocolAdapter for Cp021Adapter {
                 last_modified_ms,
                 version_id,
                 range,
+                user_metadata,
                 content_length,
             } => {
                 let status = match range {
@@ -1829,6 +1851,7 @@ impl S3ProtocolAdapter for Cp021Adapter {
                 S3Response {
                     status,
                     headers,
+                    meta_headers: meta_headers(user_metadata),
                     body: Vec::new(),
                 }
             }
@@ -1838,6 +1861,7 @@ impl S3ProtocolAdapter for Cp021Adapter {
                 content_type,
                 last_modified_ms,
                 version_id,
+                user_metadata,
                 content_length,
             } => {
                 headers.push(("Content-Length", content_length.to_string()));
@@ -1851,6 +1875,7 @@ impl S3ProtocolAdapter for Cp021Adapter {
                 S3Response {
                     status: 200,
                     headers,
+                    meta_headers: meta_headers(user_metadata),
                     body: Vec::new(),
                 }
             }
@@ -1867,6 +1892,7 @@ impl S3ProtocolAdapter for Cp021Adapter {
                 S3Response {
                     status: 200,
                     headers,
+                    meta_headers: Vec::new(),
                     body: body.into_bytes(),
                 }
             }
@@ -1890,6 +1916,7 @@ impl S3ProtocolAdapter for Cp021Adapter {
                 S3Response {
                     status: 200,
                     headers,
+                    meta_headers: Vec::new(),
                     body: body.into_bytes(),
                 }
             }
@@ -1907,6 +1934,7 @@ impl S3ProtocolAdapter for Cp021Adapter {
                 S3Response {
                     status: 200,
                     headers,
+                    meta_headers: Vec::new(),
                     body: Vec::new(),
                 }
             }
@@ -1947,6 +1975,7 @@ impl S3ProtocolAdapter for Cp021Adapter {
                 S3Response {
                     status: 200,
                     headers,
+                    meta_headers: Vec::new(),
                     body: body.into_bytes(),
                 }
             }
@@ -1954,6 +1983,7 @@ impl S3ProtocolAdapter for Cp021Adapter {
             SuccessOutcome::AbortMultipartUpload => S3Response {
                 status: 204,
                 headers,
+                meta_headers: Vec::new(),
                 body: Vec::new(),
             },
             SuccessOutcome::ListObjectsV2 { document }
@@ -1965,6 +1995,7 @@ impl S3ProtocolAdapter for Cp021Adapter {
                 S3Response {
                     status: 200,
                     headers,
+                    meta_headers: Vec::new(),
                     body: document,
                 }
             }
@@ -1975,6 +2006,7 @@ impl S3ProtocolAdapter for Cp021Adapter {
                 S3Response {
                     status: 200,
                     headers,
+                    meta_headers: Vec::new(),
                     body: Vec::new(),
                 }
             }
@@ -1993,6 +2025,7 @@ impl S3ProtocolAdapter for Cp021Adapter {
                 S3Response {
                     status: 200,
                     headers,
+                    meta_headers: Vec::new(),
                     body: body.into_bytes(),
                 }
             }
@@ -2007,6 +2040,7 @@ impl S3ProtocolAdapter for Cp021Adapter {
                 S3Response {
                     status: 200,
                     headers,
+                    meta_headers: Vec::new(),
                     body: body.into_bytes(),
                 }
             }
@@ -2014,6 +2048,7 @@ impl S3ProtocolAdapter for Cp021Adapter {
             SuccessOutcome::DeleteObject => S3Response {
                 status: 204,
                 headers,
+                meta_headers: Vec::new(),
                 body: Vec::new(),
             },
             // Per SEAM-07 §3.16, the destination's ETag and time; a value that cannot be rendered is a fault, 500 before
@@ -2053,6 +2088,7 @@ impl S3ProtocolAdapter for Cp021Adapter {
                 S3Response {
                     status: 200,
                     headers,
+                    meta_headers: Vec::new(),
                     body: body.into_bytes(),
                 }
             }
@@ -2087,6 +2123,7 @@ impl S3ProtocolAdapter for Cp021Adapter {
                 S3Response {
                     status: 200,
                     headers,
+                    meta_headers: Vec::new(),
                     body: body.into_bytes(),
                 }
             }

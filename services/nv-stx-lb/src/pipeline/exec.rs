@@ -174,6 +174,28 @@ impl PutMetadata {
             user_metadata,
         }
     }
+
+    /// A version's stored metadata, as its read plan answered it (`LbReadPlan` fields 14 and 15): what a CopyObject
+    /// under the `COPY` metadata directive gives its destination (S3: the source's `Content-Type` and user metadata).
+    /// The entries were stored under SEAM-03 R3, the same bound `PutTarget` 5/6 carries; they are sorted by name here,
+    /// as [`PutMetadata::from_args`] sorts, so the wire keeps one encoding.
+    pub(crate) fn from_stored(
+        content_type: &[u8],
+        entries: &[nv_stx_metadata::lb_adapter::UserMetadataEntry],
+    ) -> PutMetadata {
+        let mut user_metadata: Vec<px::UserMetadataEntry> = entries
+            .iter()
+            .map(|e| px::UserMetadataEntry {
+                name: e.name.clone(),
+                value: e.value.clone(),
+            })
+            .collect();
+        user_metadata.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+        PutMetadata {
+            content_type: content_type.to_vec(),
+            user_metadata,
+        }
+    }
 }
 
 /// A session's exec slot, held by one operation until it drops. Each step the operation makes, and its release, is
@@ -2666,5 +2688,45 @@ mod window_check_tests {
         }
         assert!(!Hop::SameMachine.verifies_window_crc());
         assert!(Hop::CrossMachine.verifies_window_crc());
+    }
+}
+
+/// WP-D1-07 slice 2 part B: a CopyObject under the `COPY` directive dispatches the source version's stored metadata.
+#[cfg(test)]
+mod copy_metadata_tests {
+    use super::*;
+    use nv_stx_metadata::lb_adapter::UserMetadataEntry;
+
+    fn entry(n: &str, v: &str) -> UserMetadataEntry {
+        UserMetadataEntry {
+            name: n.as_bytes().to_vec(),
+            value: v.as_bytes().to_vec(),
+        }
+    }
+
+    /// ALLOW: the source's Content-Type and entries reach `PutTarget` 5 and 6 unchanged, sorted by name (the one wire
+    /// encoding storage's `validate_target` accepts). PRESERVE: a source with none dispatches neither (empty fields,
+    /// zero wire bytes).
+    #[test]
+    fn a_copy_carries_the_source_versions_metadata() {
+        let m = PutMetadata::from_stored(
+            b"image/jpeg",
+            &[entry("color", "blue sky"), entry("camera", "x100v")],
+        );
+        assert_eq!(m.content_type, b"image/jpeg");
+        let pairs: Vec<_> = m
+            .user_metadata
+            .iter()
+            .map(|e| (e.name.as_slice(), e.value.as_slice()))
+            .collect();
+        assert_eq!(
+            pairs,
+            [
+                (&b"camera"[..], &b"x100v"[..]),
+                (&b"color"[..], &b"blue sky"[..])
+            ]
+        );
+        let none = PutMetadata::from_stored(b"", &[]);
+        assert!(none.content_type.is_empty() && none.user_metadata.is_empty());
     }
 }
