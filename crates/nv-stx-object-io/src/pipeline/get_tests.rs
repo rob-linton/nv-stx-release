@@ -3040,6 +3040,32 @@ async fn hold_all(s: &mut GetSession) -> (Vec<VerifiedLease>, Option<GetError>) 
     (held, None)
 }
 
+/// Waits until the read path is quiet: all `streams` read-stream slots open again (probe GETs of `key`, which submit
+/// nothing), so no window of an earlier stream is still in flight, since a stream's slot is freed only once every
+/// window it submitted has drained; then every pool slot is back. A window queued behind its stream's refusal still
+/// reaches the read stage, takes a pool slot there and is discarded only at the emitter (R7), so a pool that reads
+/// `in_use` 0 is not yet quiet.
+async fn quiesce(w: &World, ctx: &Arc<RequestContext>, key: &[u8], streams: usize) {
+    loop {
+        let mut probes = Vec::with_capacity(streams);
+        for _ in 0..streams {
+            match open(w, ctx, &whole(key)).await {
+                Ok(s) => probes.push(s),
+                Err(GetError::Backpressure) => break,
+                Err(e) => panic!("a probe GET failed: {e:?}"),
+            }
+        }
+        if probes.len() == streams {
+            break;
+        }
+        drop(probes);
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    while w.pool.stats().in_use > 0 {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+}
+
 /// DENY: a GET whose pool runs out of slots mid-stream ends at once with `Backpressure` (as `Terminated` after the
 /// first byte; `ERR_RESERVE_EXHAUSTED` before it), never waiting for a slot; bounded by a timeout. PRESERVE: once the
 /// held leases are released, the same GET reads back.
@@ -3069,13 +3095,9 @@ async fn deny_pool_exhaustion_fails_at_once_and_never_waits() {
     // every slot comes back once the session and its leases are gone (bounded)
     drop(s);
     drop(held);
-    tokio::time::timeout(bound, async {
-        while w.pool.stats().in_use > 0 {
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
-    })
-    .await
-    .expect("every slot is released");
+    tokio::time::timeout(bound, quiesce(&w, &ctx, b"obj", 4))
+        .await
+        .expect("every slot is released");
     // before the first byte: another GET holds both slots
     let mut first = open(
         &w,
@@ -3097,8 +3119,14 @@ async fn deny_pool_exhaustion_fails_at_once_and_never_waits() {
     let e = f.expect("refused");
     assert!(matches!(e, GetError::Backpressure), "{e:?}");
     assert_eq!(e.into_error().code(), err::ERR_RESERVE_EXHAUSTED);
-    // PRESERVE: the slots come back, and the GET reads
+    // PRESERVE: the slots come back, and the GET reads. `second`'s other window may still be queued behind its refusal
+    // and take a slot once `also_held` is gone, so the GET opens only once the read path is quiet (bounded)
     drop(also_held);
+    drop(second);
+    drop(first);
+    tokio::time::timeout(bound, quiesce(&w, &ctx, b"obj", 4))
+        .await
+        .expect("every slot is released");
     let d = tokio::time::timeout(bound, async {
         drain(&mut open(&w, &ctx, &whole(b"obj")).await.unwrap()).await
     })
