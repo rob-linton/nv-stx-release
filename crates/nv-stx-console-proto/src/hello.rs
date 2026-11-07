@@ -38,7 +38,7 @@ pub const DEFAULT_HEARTBEAT_MS: u64 = 30_000;
 /// HELLO's highest key.
 const HELLO_LAST: u64 = 24;
 /// HELLO_ACK's highest key.
-const ACK_LAST: u64 = 11;
+const ACK_LAST: u64 = 12;
 
 /// The §3.10.3 bit numbers (`schemas/rpc/console/v1/features.toml`).
 pub mod feature {
@@ -858,11 +858,19 @@ pub struct HelloAck {
     pub renew_nonce: [u8; 32],
     /// Key 11: informational only, never used for authorization (INV-CON-42).
     pub console_time_ms: u64,
+    /// Key 12 `features_enabled` (WP-D1-01 T6a; nv-stx3's ruling, 8 November 2026): the card's `features_supported`
+    /// ∩ the console's own. Absent (an older console) means nothing beyond `features_required` is enabled.
+    pub features_enabled: Option<FeatureSet>,
     /// Key 0: the critical keys, strictly ascending; empty means key 0 is absent.
     pub critical_keys: Vec<u64>,
 }
 
 impl HelloAck {
+    /// The features this session may use: key 12, or `features_required` when it is absent.
+    pub fn enabled(&self) -> FeatureSet {
+        self.features_enabled.unwrap_or(self.features_required)
+    }
+
     /// The required bits outside `known` (the card's supported set). Non-empty means the card must answer
     /// `SESSION_ERROR(ERR_UNKNOWN_REQUIRED_CAPABILITY)` and close, never strip the bits.
     // SEAM-23 INV-CON-41: an unknown required feature bit is rejected, never stripped.
@@ -877,7 +885,7 @@ impl HelloAck {
     /// define.
     pub fn encode(&self) -> Result<Vec<u8>, BodyError> {
         self.limits.validate()?;
-        let m = vec![
+        let mut m = vec![
             (u(1), proto_value(self.proto_minor)),
             (u(2), bytes(&self.features_required.to_bytes())),
             (u(3), bytes(self.console_id.as_bytes())),
@@ -890,6 +898,9 @@ impl HelloAck {
             (u(10), bytes(&self.renew_nonce)),
             (u(11), u(self.console_time_ms)),
         ];
+        if let Some(f) = &self.features_enabled {
+            m.push((u(12), bytes(&f.to_bytes())));
+        }
         encode_body(m, &self.critical_keys, ACK_LAST)
     }
 
@@ -943,6 +954,10 @@ impl HelloAck {
             b.need(11, "key 11 console_time_ms is missing")?,
             "key 11 is not a uint",
         )?;
+        let features_enabled = b
+            .get(12)
+            .map(|v| features(v, "key 12 features_enabled is not a 16-byte bstr"))
+            .transpose()?;
         Ok(HelloAck {
             proto_minor,
             features_required,
@@ -955,6 +970,7 @@ impl HelloAck {
             heartbeat_ms,
             renew_nonce,
             console_time_ms,
+            features_enabled,
             critical_keys: b.critical,
         })
     }

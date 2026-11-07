@@ -312,6 +312,11 @@ fn ack_expect(a: &HelloAck) -> String {
         format!("hb={}", a.heartbeat_ms),
         format!("nonce={}", hex(&a.renew_nonce)),
         format!("time={}", a.console_time_ms),
+        format!(
+            "fen={}",
+            a.features_enabled
+                .map_or_else(|| "-".to_owned(), |f| hex(&f.to_bytes()))
+        ),
         format!("crit={}", crit(&a.critical_keys)),
     ]
     .join(";")

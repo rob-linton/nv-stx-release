@@ -495,7 +495,8 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
             )
             .map_err(|e| tracing::error!(error = ?e, "console bindings: the store did not open"))
             .ok()
-            .map(std::sync::Arc::new),
+            // T6a: the channel's HELLO reports the node's mode and development epoch
+            .map(|h| std::sync::Arc::new(h.with_devmode(devmode.clone()))),
         )
         .with_mgmt_spki_sha256(node.mk_spki_sha256());
     #[cfg(feature = "bed-probe-root")]

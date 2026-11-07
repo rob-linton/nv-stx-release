@@ -102,6 +102,23 @@ fn request_expect(r: &ChannelRequest) -> String {
         format!("rev={}", opt(r.expected_revision.as_deref())),
         format!("headers={}", headers(&r.headers)),
         format!("ttl={}", r.ttl_ms),
+        format!(
+            "dev={}",
+            r.dev.as_ref().map_or_else(
+                || "-".to_owned(),
+                |d| format!(
+                    "{}/{}/{}/{}/{}/{}/{}",
+                    hex(d.node_id.as_bytes()),
+                    d.binding_generation,
+                    hex(d.principal.as_bytes()),
+                    hex(d.dev_session_id.as_bytes()),
+                    d.development_epoch,
+                    d.grant_id
+                        .map_or_else(|| "-".to_owned(), |g| hex(g.as_bytes())),
+                    d.ttl_ms
+                )
+            )
+        ),
         format!("body={}", hx(r.body.bytes())),
         format!("crit={}", crit(&r.critical_keys)),
     ]
@@ -230,9 +247,13 @@ fn ct_con_41_envelope_vectors_cover_every_message_and_class() {
         .collect();
     for want in [
         "request key-13-present",
-        "request key-14-present",
         "request key-15-present",
-        "request critical-lists-14-absent",
+        // T6a (nv-stx3's ruling): key 14 is built; a dev.* op needs it, nothing else may carry it, and its map
+        // refuses an unknown key
+        "request dev-op-without-key-14",
+        "request key-14-on-a-route",
+        "request key-14-on-a-con-op",
+        "request dev-unknown-key-8",
         "request body-streamed",
         "response body-streamed",
         "request op-path-local",
@@ -405,9 +426,22 @@ fn ct_con_41_encoders_refuse_what_decoders_refuse() {
     };
     // RN-1: a critical list naming an unbuilt key
     assert_eq!(
-        refused(&|r| r.critical_keys = vec![14]),
-        BodyError::UnknownCriticalKey(14)
+        refused(&|r| r.critical_keys = vec![13]),
+        BodyError::UnknownCriticalKey(13)
     );
+    // T6a: key 14 exactly with a dev.* op, and its ttl_ms in range
+    let dev: ChannelRequest = accepted("request", "dev-binding", ChannelRequest::decode);
+    let binding = dev.dev.clone().unwrap();
+    assert_eq!(refused(&|r| r.dev = Some(binding.clone())).class(), "Rule");
+    let mut no_binding = dev.clone();
+    no_binding.dev = None;
+    assert_eq!(no_binding.encode().unwrap_err().class(), "Rule");
+    let mut short = dev.clone();
+    if let Some(d) = short.dev.as_mut() {
+        d.ttl_ms = 999;
+    }
+    assert_eq!(short.encode().unwrap_err().class(), "Rule");
+    assert!(dev.encode().is_ok());
     assert_eq!(refused(&|r| r.ttl_ms = 999).class(), "Rule");
     assert_eq!(refused(&|r| r.ttl_ms = 900_001).class(), "Rule");
     assert_eq!(

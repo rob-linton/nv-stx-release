@@ -453,6 +453,35 @@ fn rt() -> tokio::runtime::Runtime {
         .unwrap()
 }
 
+/// WP-D1-01 T6a (nv-stx3's ruling): ALLOW a PDK console enables channel.dev for a card that offers it, and drops a bit
+/// it does not know; DENY a production-role console enables channel.core only, and refuses a card that requires
+/// channel.dev (`ERR_UNKNOWN_REQUIRED_CAPABILITY`).
+#[test]
+fn channel_dev_is_enabled_only_when_the_card_offers_it_and_only_by_a_pdk_console() {
+    use crate::api::channel::{enabled, supported};
+    let core = FeatureSet::EMPTY.with(feature::CHANNEL_CORE);
+    let dev = core.with(feature::CHANNEL_DEV);
+    rt().block_on(async {
+        let b = bed("chan-dev").await;
+        let g = 3;
+        let card = Card::new(&b.console, 0x46, g);
+        let c = h2_client(&b.server_cert, card.certified(card.chain.clone()));
+        let (st, s, _) = open(&c, b.addr, &card.node, g).await.expect("h2 session");
+        assert_eq!(st, 200);
+        let mut s = s.unwrap();
+        let mut h = hello(&card, b.console_id, g, BINDING);
+        h.features_supported = dev.with(9);
+        let ack = handshake(&mut s, &h).await;
+        assert_eq!(ack.console_role, ConsoleRole::Pdk);
+        assert_eq!(ack.features_enabled, Some(dev));
+    });
+    // the production role's offer and answer (role byte 0): channel.core only
+    assert_eq!(supported(crate::store::ROLE_PDK), dev);
+    assert_eq!(supported(0), core);
+    assert_eq!(enabled(dev.with(9), 0), core);
+    assert!(!dev.unknown_in(supported(0)).is_empty());
+}
+
 #[test]
 fn channel_allow_and_paired_authn_denies() {
     rt().block_on(async {
@@ -474,6 +503,11 @@ fn channel_allow_and_paired_authn_denies() {
         assert_eq!(ack.credential_status, CredentialStatus::Ok);
         assert_eq!(ack.heartbeat_ms.get(), HB_MS);
         assert!(ack.features_required.is_empty());
+        // T6a: key 12, the card's offer (channel.core) ∩ the console's
+        assert_eq!(
+            ack.features_enabled,
+            Some(FeatureSet::EMPTY.with(feature::CHANNEL_CORE))
+        );
         assert_ne!(ack.renew_nonce, [0u8; 32]);
         // PING -> PONG with the same 8 bytes
         s.send(FrameType::Ping, b"card-png");
@@ -809,6 +843,7 @@ fn renew_envelope(card: &Card, seq: u64, body: &RenewRequest) -> ChannelRequest 
         expected_revision: None,
         headers: Vec::new(),
         ttl_ms: RENEW_TTL_MS,
+        dev: None,
         body: BodyDescriptor::Inline(body.encode().unwrap()),
         critical_keys: Vec::new(),
     }
