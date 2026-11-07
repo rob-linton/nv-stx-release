@@ -538,9 +538,12 @@ fn b1_allow_a_cache_hit_reads_no_store_and_a_gap_fails_closed() {
     assert!(a.lookup(&e).is_none(), "the entry is evicted on a gap");
 }
 
+/// The idle window of these tests: shorter than half the TTL, so an entry populated half a TTL ago is already idle.
+const IDLE: Duration = Duration::from_millis(50);
+
 #[test]
-fn b1_entries_expire_and_only_used_entries_are_renewed() {
-    let a = ReadLeases::with_node(A, TTL);
+fn b1_entries_expire_and_only_entries_used_within_the_idle_window_are_renewed() {
+    let a = ReadLeases::with_windows(A, TTL, IDLE);
     let e = cached(&a, b"s", 2, Instant::now() - TTL);
     assert!(a.lookup(&e).is_none(), "an expired entry is never served");
     a.expire(Instant::now());
@@ -551,13 +554,89 @@ fn b1_entries_expire_and_only_used_entries_are_renewed() {
         3,
         Instant::now() - TTL / 2 - Duration::from_millis(1),
     );
-    assert!(a.due(Instant::now()).0.is_empty(), "unused: not renewed");
+    assert!(
+        a.due(Instant::now()).0.is_empty(),
+        "populated longer than the idle window ago and not used since: not renewed"
+    );
     assert!(a.lookup(&e).is_some());
     let (due, pairs) = a.due(Instant::now());
     assert_eq!(due.len(), 1);
     assert_eq!(pairs.len(), 2);
     a.renewed(&due, &[], Instant::now());
     assert!(a.lookup(&e).is_some());
+}
+
+#[test]
+fn b1_allow_an_entry_used_within_the_idle_window_is_renewed_without_a_hit_since_its_last_check() {
+    // S6.18 (booking #32): an entry revisited less often than the TTL. The populate counts as its use, so with the
+    // default window it is renewed without any lookup since; repeated renewals keep it while it stays inside the window
+    let a = ReadLeases::with_node(A, TTL);
+    let e = cached(
+        &a,
+        b"s",
+        4,
+        Instant::now() - TTL / 2 - Duration::from_millis(1),
+    );
+    for _ in 0..3 {
+        let (due, pairs) = a.due(Instant::now());
+        assert_eq!(due, vec![e.clone()], "used within the window: renewed");
+        assert_eq!(pairs.len(), 2);
+        a.renewed(
+            &due,
+            &[],
+            Instant::now() - TTL / 2 - Duration::from_millis(1),
+        );
+    }
+    assert!(
+        a.lookup(&e).is_some(),
+        "still served after renewals with no hit"
+    );
+}
+
+#[test]
+fn b1_deny_an_entry_idle_past_the_window_lapses_at_its_ttl() {
+    // the window bounds what idle entries cost: past it the keeper stops renewing, and the entry lapses and is removed
+    let a = ReadLeases::with_windows(A, TTL, IDLE);
+    let e = cached(
+        &a,
+        b"s",
+        5,
+        Instant::now() - TTL / 2 - Duration::from_millis(1),
+    );
+    assert!(a.due(Instant::now()).0.is_empty(), "idle past the window");
+    a.expire(Instant::now() + TTL);
+    assert_eq!(a.len(), 0, "lapsed and removed");
+    assert!(a.lookup(&e).is_none());
+}
+
+#[test]
+fn b1_deny_an_invalidation_wins_over_a_renewal_of_a_recently_used_entry() {
+    // a writer's revocation: the renew check finds this node's token gone from a row, and the entry goes although it
+    // was used a moment ago and is due
+    let a = ReadLeases::with_node(A, TTL);
+    let e = cached(
+        &a,
+        b"s",
+        6,
+        Instant::now() - TTL / 2 - Duration::from_millis(1),
+    );
+    assert!(a.lookup(&e).is_some());
+    let (due, pairs) = a.due(Instant::now());
+    assert_eq!(due, vec![e.clone()]);
+    a.renewed(&due, &pairs[..1], Instant::now());
+    assert!(a.lookup(&e).is_none(), "revoked: never served again");
+    assert!(a.due(Instant::now()).0.is_empty(), "and never renewed");
+    // a local write: every entry holding a written key goes, used or not
+    let e = cached(
+        &a,
+        b"t",
+        7,
+        Instant::now() - TTL / 2 - Duration::from_millis(1),
+    );
+    assert!(a.lookup(&e).is_some());
+    a.evict_written(&[head()]);
+    assert!(a.lookup(&e).is_none(), "written: evicted");
+    assert!(a.due(Instant::now()).0.is_empty());
 }
 
 /// ALLOW (nv-stx7, booking #28): a row every GET reads and no writer touches (NsPolicy stripe 0) listed one holder per
