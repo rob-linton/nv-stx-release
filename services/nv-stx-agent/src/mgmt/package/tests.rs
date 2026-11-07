@@ -19,7 +19,7 @@ use crate::bootstrap_store::{BootstrapFold, Journal};
 use crate::journal::fold;
 use crate::journal::layout::{self, Rule};
 use crate::journal::store::{BUDGETS, Budgets, Store, audit_dir_of, failpoint};
-use crate::lifecycle::facts::binary_abis;
+use crate::lifecycle::facts::installed_host_abis;
 use crate::lifecycle::probe::{CpuArch, normalise_cpu_features};
 use crate::mgmt::{local, session};
 
@@ -71,7 +71,8 @@ fn card_facts() -> PlatformFacts {
         bsp: "BF-BSP-4.16.0".to_owned(),
         doca: Some("3.5.0".to_owned()),
         card: "bf3-b3220".to_owned(),
-        installed_abis: binary_abis(),
+        // as the agent builds them (facts::admit): the installed host only, so no worker_rpc (EX-D0-07's card)
+        installed_abis: installed_host_abis(),
         installed_dependencies: Vec::new(),
     }
 }
@@ -90,7 +91,7 @@ fn generic_facts() -> PlatformFacts {
         bsp: String::new(),
         doca: None,
         card: String::new(),
-        installed_abis: binary_abis(),
+        installed_abis: installed_host_abis(),
         installed_dependencies: Vec::new(),
     }
 }
@@ -895,6 +896,8 @@ fn verify_generic(facts: &PlatformFacts, mode: AdmissionMode) -> Option<(&'stati
         mode,
         trust: Some(&trust),
         platform: facts,
+        // step 6 against `facts`' own inventory, so a test can vary the node's ABIs (the installation basis)
+        abi_basis: AbiBasis::InstalledHost,
         staging_budget_bytes: STAGING_BUDGET,
         expected_digest: Some(GENERIC_DIGEST.parse().unwrap()),
         now_unix_s: Some(NOW_MS / 1000),
@@ -2047,6 +2050,133 @@ fn an_unsigned_plugin_is_refused_in_production() {
     );
     assert!(staged(&d.0).is_empty(), "{:?}", staged(&d.0));
     assert!(staged_records(&c).is_empty());
+}
+
+/// `plugin-worker-rpc.nvx` (`tools/fixture-ref/nvx.py` v12): a dev0-noop-like unsigned bucket plugin whose only `abi`
+/// key is `worker_rpc` 1.0, as `nv-stx-plugin pack` writes it.
+const WORKER_PLUGIN_DIGEST: &str =
+    "sha256:c9393cea7d5d1f0a778c6c7984750e3d090817c3acd3785a57d18deb3d724e25";
+
+/// The plugin verified on the card facts (no worker host installed) on `basis`, in Development under node authority
+/// and the interim node ceilings, as the agent's staging verifies: `None` if accepted, else code, step and detail.
+fn verify_worker_plugin(
+    basis: AbiBasis<'_>,
+    mode: AdmissionMode,
+) -> Option<(&'static str, u8, String)> {
+    let artifact = fixture("plugin-worker-rpc.nvx");
+    let facts = card_facts();
+    let trust = TrustPolicy::from_json(&shipped_anchors()).unwrap();
+    let ceilings = Ceilings::interim_node().unwrap();
+    let p = VerificationPolicy {
+        mode,
+        trust: Some(&trust),
+        platform: &facts,
+        abi_basis: basis,
+        staging_budget_bytes: STAGING_BUDGET,
+        expected_digest: Some(WORKER_PLUGIN_DIGEST.parse().unwrap()),
+        now_unix_s: Some(NOW_MS / 1000),
+        install_authority: nv_stx_package::InstallAuthority::Node,
+        ceilings: Some(&ceilings),
+    };
+    match verify_stream(
+        artifact.as_slice(),
+        &p,
+        &mut nv_stx_package::verify::DiscardSink,
+    ) {
+        Ok(_) => None,
+        Err(e) => {
+            let r = e.rejection().unwrap();
+            Some((r.code.as_str(), r.step(), r.detail.clone()))
+        }
+    }
+}
+
+/// nv-stx ruling R2 (ADMIN §5.2 L196, L200; EX-D0-07, S1.8), ALLOW: on the card of EX-D0-07, whose installed host is the
+/// agent alone (no worker host, so no `worker_rpc` in `installed_abis`), the unsigned dev0-noop-like plugin uploaded in
+/// `Development` (epoch 2) is staged against the platform release's host ABIs, and its view names the basis
+/// `platform_release`. The release's inventory is checked against the reference's `abis-platform-release.json`, written
+/// from the seam text (SEAM-16 §3.4.2, SEAM-17 §5), not from the constants under test.
+#[test]
+fn a_worker_rpc_plugin_is_staged_against_the_platform_release_on_a_core_only_node() {
+    let facts = card_facts();
+    assert!(
+        !facts.installed_abis.contains_key("worker_rpc"),
+        "{:?}",
+        facts.installed_abis
+    );
+    let reference: BTreeMap<String, Vec<String>> =
+        serde_json::from_slice(&fixture("abis-platform-release.json")).unwrap();
+    assert_eq!(platform_release_abis(), reference);
+    let d = tmp("worker-plugin");
+    let (h, c) = dev_pkg_host_with(&d.0, facts);
+    let (_, admin) = tokens(&h);
+    c.dev
+        .enable(
+            crate::devmode::tests::ROOT,
+            &crate::devmode::tests::request(Some("area")),
+        )
+        .unwrap();
+    let artifact = fixture("plugin-worker-rpc.nvx");
+    let body = reservation("plugin", "0.3.0", WORKER_PLUGIN_DIGEST, artifact.len());
+    let v = upload(&h, &admin, "ik_wrkplugin_01234567", &body, &artifact);
+    assert_eq!(v["state"], "verified", "{v}");
+    assert_eq!(
+        (
+            v["verification"]["artifact_digest"].as_str(),
+            v["verification"]["signature_status"].as_str(),
+            v["verification"]["abi_basis"].as_str()
+        ),
+        (
+            Some(WORKER_PLUGIN_DIGEST),
+            Some("not_required_development"),
+            Some("platform_release")
+        ),
+        "{v}"
+    );
+    // the served view only: the view still deserializes into SEAM-17's type, and the record keeps its v1 fields
+    let session: UploadSession = serde_json::from_value(v.clone()).unwrap();
+    assert_eq!(
+        session.verification.map(|r| r.abi_basis),
+        Some("platform_release".to_owned())
+    );
+    assert_eq!(staged(&d.0), vec![WORKER_PLUGIN_DIGEST.to_owned()]);
+    let recs = staged_records(&c);
+    assert_eq!(recs.len(), 1);
+    assert_eq!(
+        (recs[0].kind, recs[0].mode, recs[0].development_epoch),
+        (ArtifactKind::Plugin, Mode::Development, Some(2))
+    );
+}
+
+/// nv-stx ruling R2 (ADMIN §5.2 L200), DENY: the same artifact on the same core-only card, checked on the installation
+/// basis (the installed host, `installed_host_abis()`), is refused at step 6 with `DEP_ABI_INCOMPATIBLE`: no worker host
+/// is installed, and that is never "nothing to check". The paired positive is staging's basis on the same inputs.
+#[test]
+fn the_installed_host_basis_refuses_the_worker_rpc_plugin_on_a_core_only_node() {
+    let dev2 = AdmissionMode::Development {
+        epoch: NonZeroU64::new(2).unwrap(),
+    };
+    assert_eq!(
+        verify_worker_plugin(AbiBasis::InstalledHost, dev2),
+        Some(("DEP_ABI_INCOMPATIBLE", 6, "abi worker_rpc 1.0".to_owned()))
+    );
+    let release = platform_release_abis();
+    assert_eq!(
+        verify_worker_plugin(AbiBasis::PlatformRelease(&release), dev2),
+        None
+    );
+    // production on staging's basis: step 6 passes, and the missing release envelope refuses at step 10
+    assert_eq!(
+        verify_worker_plugin(
+            AbiBasis::PlatformRelease(&release),
+            AdmissionMode::Production
+        ),
+        Some((
+            "DEP_SIGNATURE_REQUIRED",
+            10,
+            "no release envelope".to_owned()
+        ))
+    );
 }
 
 /// SEAM-19 INV-DEP-14 (S1.8 task 3), DENY: an outcome verified under development epoch 2 is not journalled once the

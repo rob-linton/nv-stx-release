@@ -50,7 +50,7 @@
 //! system clock plus the monotonic clock, not SEAM-06 trusted time; the reservation is bound to the principal only (no console binding or epoch yet); uploads are
 //! logged with `tracing`, not audited.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, BufReader, Write};
 use std::num::NonZeroU64;
@@ -77,7 +77,8 @@ use nv_stx_mgmt_api::package::{
     VerificationResult,
 };
 use nv_stx_package::verify::{
-    AdmissionMode, PlatformFacts, StagingSink, VerificationPolicy, Verified, verify_stream,
+    AbiBasis, AdmissionMode, PlatformFacts, StagingSink, VerificationPolicy, Verified,
+    verify_stream,
 };
 use nv_stx_package::{Ceilings, InstallAuthority, TrustPolicy, VerifyError, sha256};
 use nv_stx_types::id::{PackageUploadId, PrincipalId};
@@ -88,6 +89,7 @@ use crate::bootstrap_store::Journal;
 use crate::devmode::ModeState;
 use crate::journal::fold::{FoldError, FoldKey, FoldOwner};
 use crate::journal::store::PersistPhase;
+use crate::lifecycle::facts::platform_release_abis;
 use crate::mgmt::package_audit::Terminal;
 
 use super::listener::OsEntropy;
@@ -171,6 +173,9 @@ pub(crate) struct PackageHost {
     /// The installed core's built-in trust anchors (WP-D0-02 task 4), read only while `trust_path` does not exist.
     builtin_trust: Option<PathBuf>,
     platform: PlatformFacts,
+    /// The host ABIs the nv-stx release defines ([`platform_release_abis`]): staging's ABI basis (nv-stx ruling R2).
+    /// `platform.installed_abis` is the installed host's, which installation re-checks against.
+    release_abis: BTreeMap<String, Vec<String>>,
     origin: Instant,
     wall_origin_ms: u64,
     /// The node's host journal, shared with the claim store; locked after `inner`, never before.
@@ -344,6 +349,7 @@ impl PackageHost {
             trust_path,
             builtin_trust: None,
             platform,
+            release_abis: platform_release_abis(),
             origin: Instant::now(),
             wall_origin_ms,
             journal,
@@ -364,6 +370,14 @@ impl PackageHost {
         resumed.staged = staged;
         *host.lock() = resumed;
         Ok(host)
+    }
+
+    /// The ABI basis staging verifies against and its view names (nv-stx ruling R2; ADMIN §5.2 L196, L200): upload
+    /// completion is verified, inert staging, so SEAM-19 §3.15 step 6 checks an artifact's `abi` keys against the
+    /// platform release's host ABIs. Installation re-checks every key against the installed host
+    /// (`AbiBasis::InstalledHost`) and refuses `DEP_ABI_INCOMPATIBLE` when no compatible host is installed.
+    fn abi_basis(&self) -> AbiBasis<'_> {
+        AbiBasis::PlatformRelease(&self.release_abis)
     }
 
     /// The store verifying under the node's development-mode state (S1.8 task 3).
@@ -583,6 +597,8 @@ impl PackageHost {
                 artifact_digest: ArtifactDigest(s.artifact),
                 signature_status: s.signature_status.as_str().to_owned(),
                 provenance_status: s.provenance_status.as_str().to_owned(),
+                // served only: the 0x8030 record keeps no basis, and every staged artifact was verified on staging's
+                abi_basis: self.abi_basis().as_str().to_owned(),
             }),
             staged_as: Some((s.mode, s.development_epoch)),
             ..upload_of(rec, expires_ms)
@@ -799,6 +815,7 @@ impl PackageHost {
             artifact_digest: digest,
             signature_status: s.verified.signature_status.as_str().to_owned(),
             provenance_status: s.verified.provenance_status.as_str().to_owned(),
+            abi_basis: self.abi_basis().as_str().to_owned(),
         })
     }
 
@@ -1381,6 +1398,8 @@ impl PackageHost {
             mode,
             trust: trust.as_ref(),
             platform: &self.platform,
+            // ruling R2: staging checks the platform release's host ABIs (a worker plugin stages on a core-only node)
+            abi_basis: self.abi_basis(),
             staging_budget_bytes: STAGING_BUDGET,
             expected_digest: Some(reservation.expected_digest),
             now_unix_s: Some(self.now_unix_s()),

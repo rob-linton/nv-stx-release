@@ -449,6 +449,9 @@ fn write_package(
         },
         trust: None,
         platform: &pf,
+        // the declared platform stands in for the node, its installed ABIs the artifact's own declared ones; the
+        // node's agent re-checks step 6 against its own basis (ruling R2)
+        abi_basis: nv_stx_package::AbiBasis::InstalledHost,
         staging_budget_bytes: u64::MAX,
         expected_digest: Some(digest),
         now_unix_s: None,

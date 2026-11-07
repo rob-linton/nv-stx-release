@@ -9,7 +9,13 @@
 //!
 //! The probes that fill a [`ProbeSnapshot`] arrive with the agent's service main.
 
+use std::collections::BTreeMap;
+
 use nv_stx_config::bom::{BomExpectation, NodeFacts, preflight};
+// The existing edge, for one const-only module: SEAM-01 §3.6 (L1030, L1070) names `provider_channel` as the agent's
+// only extension-api module; the `nvwk` row joining it is owed in the SEAM-01 docs PR (nv-stx ruling R2). It reaches
+// no code, so the INV-WS-09 unsafe/FFI inventory of the core-only artifact is unchanged.
+use nv_stx_extension_api::nvwk;
 use nv_stx_package::{DeploymentProfile, PlatformFacts};
 
 use super::StartupError;
@@ -62,13 +68,37 @@ fn node_facts(s: &ProbeSnapshot) -> NodeFacts {
 
 /// The ABIs this binary itself implements, by manifest `abi` key: the management API it serves (SEAM-17 §5
 /// `MGMT_API_ABI`), which SEAM-19 §3.15 step 6 compares an artifact's `abi.mgmt_api` with.
-pub(crate) fn binary_abis() -> std::collections::BTreeMap<String, Vec<String>> {
+pub(crate) fn binary_abis() -> BTreeMap<String, Vec<String>> {
     [(
         "mgmt_api".to_owned(),
         vec![nv_stx_mgmt_api::MGMT_API_ABI.to_owned()],
     )]
     .into_iter()
     .collect()
+}
+
+/// The host ABIs truly installed on this node, by manifest `abi` key: the installation basis of SEAM-19 §3.15 step 6
+/// (nv-stx ruling R2; ADMIN §5.2 L200). The agent binary's own ABIs ([`binary_abis`]), plus `worker_rpc` only when a
+/// worker host (nv-stx-storage with the extension host, the data-service release) is installed.
+///
+/// Nothing in this build detects an installed worker host (the agent installs no data-service release yet), so
+/// `worker_rpc` is absent: an installation check of a worker plugin refuses with `DEP_ABI_INCOMPATIBLE`, never treats
+/// the missing host as nothing to check. The worker-host detection arrives with the installation route.
+pub(crate) fn installed_host_abis() -> BTreeMap<String, Vec<String>> {
+    binary_abis()
+}
+
+/// The host ABIs the nv-stx release defines, by manifest `abi` key: the staging basis of SEAM-19 §3.15 step 6 (nv-stx
+/// ruling R2; ADMIN §5.2 L196: staging is verified and inert). The management API ([`binary_abis`]) and the worker
+/// RPC the release's broker speaks, in its manifest form (`nv-stx-extension-api::nvwk`, the one `nvwk` source; SEAM-16
+/// §3.4.2 `abi` row).
+pub(crate) fn platform_release_abis() -> BTreeMap<String, Vec<String>> {
+    let mut abis = binary_abis();
+    abis.insert(
+        nvwk::MANIFEST_ABI_KEY.to_owned(),
+        vec![nvwk::MANIFEST_ABI_VERSION.to_owned()],
+    );
+    abis
 }
 
 /// THE one constructor: the preflight against `bom`, then both fact sets from the one snapshot, with
@@ -95,8 +125,8 @@ pub(crate) fn admit(
         // the slug the admitting BOM binds to the part, PSID and generation just compared (never a probe value); empty
         // when a generic-host BOM admitted the node (SEAM-19 §3.28.2: a generic host has no card)
         card: bom.card_slug.clone(),
-        // the journal's installed set joins this binary's own ABIs in a later slice
-        installed_abis: binary_abis(),
+        // the installed host only (the installation basis, ruling R2): staging reads platform_release_abis() instead
+        installed_abis: installed_host_abis(),
         installed_dependencies: Vec::new(),
     };
     Ok((node, platform))

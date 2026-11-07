@@ -45,8 +45,8 @@ pub use extension::ceilings::{
 pub use manifest::{ArtifactManifest, DeploymentProfile, TargetTriple};
 pub use trust::{PolicyClass, PolicyInvalid, TrustPolicy};
 pub use verify::{
-    AdmissionMode, DiscardSink, PlatformFacts, ProvenanceStatus, SignatureStatus, StagingSink,
-    VerificationPolicy, Verified, verify_slice, verify_stream,
+    AbiBasis, AdmissionMode, DiscardSink, PlatformFacts, ProvenanceStatus, SignatureStatus,
+    StagingSink, VerificationPolicy, Verified, verify_slice, verify_stream,
 };
 pub use writer::{ArtifactWriter, FileSource, WriteError, WriterFile};
 

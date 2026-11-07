@@ -165,6 +165,7 @@ fn verdict_of(manifest: Value) -> Result<(), (DepCode, u8, String)> {
         },
         trust: None,
         platform: &pf,
+        abi_basis: nv_stx_package::AbiBasis::InstalledHost,
         staging_budget_bytes: 1 << 31,
         expected_digest: Some(digest),
         now_unix_s: None,
