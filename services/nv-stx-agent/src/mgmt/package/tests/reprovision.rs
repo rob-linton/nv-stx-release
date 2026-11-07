@@ -560,3 +560,46 @@ fn the_mgmt_routers_conceal_the_reprovision_path() {
     assert_eq!(c.frames().len(), before);
     assert_eq!(trust_in_force(&h, &admin), 5);
 }
+
+/// S6i review HIGH-1 (C1 fails closed): a corrupt record whose key 2 decayed to a LOWER canonical value (gen 100's
+/// `18 64` read as `18 24`, 36) while its key 1 policy still says 100 counts at 100, never at 36. DENY: 37 and 100
+/// are rollbacks and journal nothing; ALLOW: 101 succeeds, and its audit's `from_generation` is 100.
+#[test]
+fn a_decayed_key_2_never_lowers_the_rollback_floor() {
+    let d = tmp("reprov-decay");
+    let mut bad = trust_record_at(100);
+    let at: Vec<usize> = bad
+        .windows(3)
+        .enumerate()
+        .filter(|(_, w)| *w == [0x02, 0x18, 0x64])
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(at.len(), 1, "key 2 = 100 must occur once");
+    let i = at[0] + 2;
+    if let Some(b) = bad.get_mut(i) {
+        *b = 0x24;
+    }
+    assert!(decode_trust_record(&bad, 1).is_err());
+    let (h, c) = card_host(&d.0, &[trust_record_at(5), bad]);
+    let before = c.frames().len();
+    for g in [37u64, 100] {
+        let (status, _, body) =
+            reprovision(&h, &c, ROOT, &post("", true, &admissible_policy_json(g)));
+        assert_eq!(
+            (status, detail(&body).as_str()),
+            (403, "DEP_ROLLBACK_REFUSED"),
+            "gen {g}: {body}"
+        );
+        assert_eq!(c.frames().len(), before, "gen {g}: journalled");
+    }
+    let (status, _, body) =
+        reprovision(&h, &c, ROOT, &post("", true, &admissible_policy_json(101)));
+    assert_eq!(status, 200, "{body}");
+    let audits = reprovisioned(&c);
+    assert_eq!(audits.len(), 1);
+    let a = audits.first().unwrap();
+    assert_eq!(
+        (a.from_generation, a.to_generation, a.unreadable_skipped),
+        (Some(100), 101, 0)
+    );
+}

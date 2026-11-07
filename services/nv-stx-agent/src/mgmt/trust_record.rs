@@ -371,9 +371,10 @@ impl LatestFailure {
 /// What ALL the journal's `0x8011` records say (S1.6 S6-R27 C1, C2), for a reprovision.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct TrustHistory {
-    /// The highest generation any record's key 2 gives (a corrupt record whose key 2 decodes counts).
+    /// The highest generation any record gives: a corrupt record whose key 2 decodes counts, at the higher of its
+    /// key 2 and its key 1 policy's generation when that policy parses.
     pub(crate) highest: Option<u64>,
-    /// The class of the highest-generation record whose policy parses at its own key 2 generation (C2).
+    /// The class of the highest-generation record whose policy parses (C2).
     pub(crate) class: Option<nv_stx_package::PolicyClass>,
     /// The journal seqs of the records whose generation cannot be read, ascending.
     pub(crate) unreadable: Vec<u64>,
@@ -398,12 +399,13 @@ pub(crate) fn fold_history<'a>(
             }
             Err(_) => match rec::salvage(&f.payload, f.payload_version) {
                 Some((g, json)) => {
-                    // the class only from a policy that parses at the record's own generation
-                    let class = json
-                        .and_then(|j| TrustPolicy::from_json(&j).ok())
-                        .filter(|p| p.generation == g)
-                        .map(|p| p.policy_class);
-                    (Some(g), class, Some(LatestFailure::Unreadable))
+                    // C1 fails closed: a corrupt record counts at the HIGHER of its key 2 and the generation its
+                    // key 1 policy states, so a decayed key 2 can never lower the floor (S6i review HIGH-1); the
+                    // class comes from that policy whatever its generation
+                    let parsed = json.and_then(|j| TrustPolicy::from_json(&j).ok());
+                    let generation = parsed.as_ref().map_or(g, |p| g.max(p.generation));
+                    let class = parsed.map(|p| p.policy_class);
+                    (Some(generation), class, Some(LatestFailure::Unreadable))
                 }
                 None => (None, None, Some(LatestFailure::Unreadable)),
             },
