@@ -2110,6 +2110,113 @@ fn get_bucket_location_is_the_owners_region_and_never_reaches_another_namespace(
     );
 }
 
+/// GetBucketVersioning (`GET /<bucket>?versioning`, SEAM-07 §3.8 row 6) is authorized as `s3:GetBucketVersioning` on
+/// the bucket target, the bucket's owner only (SEAM-14 §3.10 row 6, §3.11.1), and answered unversioned: with no
+/// versioning provider every bucket is (operator directive, 3 November 2026).
+/// PRESERVE: the owner's `?versioning` and `?versioning=` of `own` are 200 with an empty `VersioningConfiguration` (no
+/// `Status`), with no object read.
+/// DENY: another principal of the namespace and the owner's restricted key are 403 `AUZ_DENIED` at authorization;
+/// namespace B's bucket (owned by the caller there) is 404 `NoSuchBucket`, byte for byte as a bucket of no namespace;
+/// PutBucketVersioning is 501 before any lookup.
+#[test]
+fn get_bucket_versioning_is_unversioned_for_the_owner_and_never_reaches_another_namespace() {
+    let ver = |method, akid, secret, bucket: &str, query| {
+        signed_query_at(
+            method,
+            NAME,
+            &format!("/{bucket}"),
+            query,
+            &[("content-length", "0")],
+            akid,
+            secret,
+            0,
+        )
+    };
+    let mut w = world();
+    w.buckets.push((B, b"theirs-b".to_vec(), OWNER));
+    let (a, d) = answers(
+        "p-ver",
+        w,
+        directory(NAME),
+        true,
+        vec![
+            (NAME, ver("GET", OWNER_KEY, SECRET, "own", "versioning")),
+            (NAME, ver("GET", OWNER_KEY, SECRET, "own", "versioning=")),
+            (
+                NAME,
+                ver("GET", OTHER_KEY, OTHER_SECRET, "own", "versioning"),
+            ),
+            (NAME, ver("GET", GET_ONLY_KEY, SECRET, "own", "versioning")),
+            (
+                NAME,
+                ver("GET", OWNER_KEY, SECRET, "theirs-b", "versioning"),
+            ),
+            (NAME, ver("GET", OWNER_KEY, SECRET, "nowhere", "versioning")),
+        ],
+    );
+    for x in &a[..2] {
+        assert_eq!(x.op, Some(S3OperationId::GetBucketVersioning));
+        assert_eq!(
+            (x.response.status, x.stage),
+            (200, Stage::Served),
+            "the owner"
+        );
+        let body = String::from_utf8(x.response.body.clone()).expect("utf-8");
+        assert!(
+            body.ends_with(
+                "<VersioningConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"></VersioningConfiguration>"
+            ),
+            "unversioned is the empty configuration: {body}"
+        );
+    }
+    for (x, what) in a[2..4].iter().zip([
+        "a member who does not own the bucket",
+        "the owner's restricted key",
+    ]) {
+        assert_refused(x, 403, "AccessDenied", what);
+        assert_eq!(x.code, auz::AUZ_DENIED, "{what}");
+        assert_eq!(x.stage, Stage::Authz, "{what}");
+    }
+    assert_refused(&a[4], 404, "NoSuchBucket", "namespace B's bucket");
+    assert_refused(&a[5], 404, "NoSuchBucket", "a bucket of no namespace");
+    assert_eq!(
+        masked(&a[4]),
+        masked(&a[5]),
+        "another namespace's bucket renders as one that exists nowhere"
+    );
+    assert_eq!(
+        d.calls(double::RESOLVE_READ),
+        0,
+        "GetBucketVersioning never reads an object"
+    );
+    assert!(
+        d.namespaces().iter().all(|n| n.as_slice() == A),
+        "every envelope carries the endpoint's namespace"
+    );
+    // PutBucketVersioning (the owner's own bucket) is refused before any lookup
+    let (x, d) = one(
+        "p-ver-put",
+        world(),
+        ver("PUT", OWNER_KEY, SECRET, "own", "versioning"),
+    );
+    assert_refused(&x, 501, "NotImplemented", "PutBucketVersioning");
+    assert!(d.seen.lock().unwrap().is_empty(), "no META call");
+}
+
+/// The tripwire for the unversioned answers (#1043's review): GetBucketVersioning answers unversioned and
+/// ListObjectVersions lists each key's one head as its null, latest version only because no bucket can be versioned.
+/// Serving PutBucketVersioning breaks that, so this fails until both answers read the bucket's versioning state.
+#[test]
+fn versioning_is_answered_unversioned_only_while_put_bucket_versioning_is_unserved() {
+    assert!(SERVED.contains(&S3OperationId::GetBucketVersioning));
+    assert!(SERVED.contains(&S3OperationId::ListObjectVersions));
+    assert!(
+        !SERVED.contains(&S3OperationId::PutBucketVersioning),
+        "PutBucketVersioning is served: GetBucketVersioning (mod.rs, GetBucketVersioningUnversioned) and \
+         ListObjectVersions (list_versions) must read the bucket's versioning state first"
+    );
+}
+
 /// Storage's refusal of a non-empty bucket's delete renders 409 `BucketNotEmpty` (SEAM-07 §3.23).
 #[test]
 fn delete_bucket_not_empty_renders_409() {
@@ -3815,7 +3922,8 @@ fn the_op_gate_serves_exactly_what_cp021_normalizes() {
         ("content-md5", "1B2M2Y8AsgTpgAmY7PhCfg=="),
     ];
     const POLICY: Headers = &[("content-length", "64")];
-    let cases: [Case; 24] = [
+    let cases: [Case; 25] = [
+        (O::GetBucketVersioning, "GET", "/own", "versioning", &[]),
         (O::ListObjectVersions, "GET", "/own", "versions", &[]),
         (
             O::CreateTenantPrincipal,
@@ -3882,8 +3990,11 @@ fn the_op_gate_serves_exactly_what_cp021_normalizes() {
             // CP-021's query parser, HeadBucket checks and ListBuckets checks
             let served = if p.op() == O::ListObjectsV2 {
                 nv_stx_cp_021_s3::list::list_v2_args(p).map(|_| ())
-            } else if matches!(p.op(), O::HeadBucket | O::GetBucketLocation) {
-                // GetBucketLocation is answered like HeadBucket, under HeadBucket's checks
+            } else if matches!(
+                p.op(),
+                O::HeadBucket | O::GetBucketLocation | O::GetBucketVersioning
+            ) {
+                // GetBucketLocation and GetBucketVersioning are answered like HeadBucket, under HeadBucket's checks
                 nv_stx_cp_021_s3::adapter::head_bucket_args(p)
             } else if p.op() == O::ListBuckets {
                 nv_stx_cp_021_s3::bucket::list_buckets_args(p)

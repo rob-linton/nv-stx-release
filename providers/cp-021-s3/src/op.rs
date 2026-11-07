@@ -25,6 +25,8 @@ pub enum Op {
     DeleteBucket,
     HeadBucket,
     GetBucketLocation,
+    /// (WP-D3-02) `GET /{b}?versioning` (SEAM-07 §3.8 row 6): the bucket's versioning state.
+    GetBucketVersioning,
     PutBucketPolicy,
     GetBucketPolicy,
     DeleteBucketPolicy,
@@ -178,6 +180,8 @@ pub fn classify<'a>(
             {
                 Op::GetBucketLocation
             }
+            // exactly `versioning`, with no value or an empty one (PutBucketVersioning is not served)
+            b"GET" if only_flag(&ps, b"versioning") => Op::GetBucketVersioning,
             b"GET"
                 if ps
                     .iter()
@@ -260,6 +264,20 @@ mod tests {
             ("HEAD", "/b", None, false, Op::HeadBucket),
             ("GET", "/b", Some("location"), false, Op::GetBucketLocation),
             ("GET", "/b", Some("location="), false, Op::GetBucketLocation),
+            (
+                "GET",
+                "/b",
+                Some("versioning"),
+                false,
+                Op::GetBucketVersioning,
+            ),
+            (
+                "GET",
+                "/b",
+                Some("versioning="),
+                false,
+                Op::GetBucketVersioning,
+            ),
             ("PUT", "/b", Some("policy"), false, Op::PutBucketPolicy),
             ("GET", "/b", Some("policy="), false, Op::GetBucketPolicy),
             (
@@ -450,7 +468,10 @@ mod tests {
             ("GET", "/b", Some("policyStatus"), false),         // policy status is not served
             ("HEAD", "/b", Some("location"), false),
             ("GET", "/b/k", Some("location"), false),
-            ("PUT", "/b", Some("versioning"), false),
+            ("PUT", "/b", Some("versioning"), false), // PutBucketVersioning is not served
+            ("GET", "/b", Some("versioning=x"), false), // GetBucketVersioning takes no value
+            ("GET", "/b", Some("versioning&acl"), false), // nor a second parameter
+            ("GET", "/b/k", Some("versioning"), false), // nor a key
             ("GET", "/b/k", Some("tagging=x"), false), // GetObjectTagging takes no value
             ("GET", "/b/k", Some("tagging&versionId=1abc"), false), // nor a version (not served yet)
             ("GET", "/b", Some("tagging"), false), // nor a bucket (GetBucketTagging)
