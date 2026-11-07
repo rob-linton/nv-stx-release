@@ -73,6 +73,9 @@ const PENDING_MAX: usize = 1_024;
 const DEAD_MAX: usize = 4_096;
 /// A GET's read log waits this long for its success confirmation (or the reverse), then is dropped.
 const CONFIRM_WINDOW: Duration = Duration::from_secs(2);
+/// One tick's populates stop after this (the rest wait for the next tick), so the renewals of the following tick are
+/// never starved past an entry's TTL by a long run of populates.
+const POPULATE_BUDGET: Duration = Duration::from_millis(250);
 const ROW_VERSION: u8 = 1;
 const HOLDER_LEN: usize = 25;
 
@@ -693,6 +696,25 @@ impl ReadLeases {
         ready
     }
 
+    /// Confirmed populates a tick had no time for: they run first next tick (their values are re-read and compared then).
+    fn defer(&self, rest: Vec<Pending>) {
+        if rest.is_empty() {
+            return;
+        }
+        let Ok(mut q) = self.queue.lock() else {
+            return;
+        };
+        let mut ahead = rest;
+        ahead.truncate(PENDING_MAX);
+        let queued: Vec<Pending> = core::mem::take(&mut q.pending)
+            .into_iter()
+            .filter(|w| !ahead.iter().any(|p| p.entry == w.entry))
+            .take(PENDING_MAX - ahead.len())
+            .collect();
+        ahead.extend(queued);
+        q.pending = ahead;
+    }
+
     fn take_dead(&self) -> Vec<(Vec<u8>, u64)> {
         self.cache
             .lock()
@@ -782,17 +804,52 @@ impl TikvAuthority {
         let Some(leases) = self.read_leases() else {
             return;
         };
-        leases.expire(Instant::now());
-        for p in leases.take_pending() {
+        let start = Instant::now();
+        leases.expire(start);
+        // renewals first: a long run of populates never lets a used entry lapse
+        let (renewed, lost) = match self.renew(leases).await {
+            Ok(n) => n,
+            Err(e) => {
+                tracing::debug!(code = %e.code(), "cp-019: a read-lease renewal failed (entries expire)");
+                (0, 0)
+            }
+        };
+        let ready = leases.take_pending();
+        let n_ready = ready.len();
+        let (mut cached, mut refused, mut failed) = (0usize, 0usize, 0usize);
+        let mut rest = Vec::new();
+        for p in ready {
+            if start.elapsed() >= POPULATE_BUDGET {
+                rest.push(p);
+                continue;
+            }
             if leases.contains_live(&p.entry) {
                 continue;
             }
-            if let Err(e) = self.populate(leases, p).await {
-                tracing::debug!(code = %e.code(), "cp-019: a read-lease populate failed (nothing cached)");
+            match self.populate(leases, p).await {
+                Ok(true) => cached += 1,
+                Ok(false) => refused += 1,
+                Err(e) => {
+                    failed += 1;
+                    tracing::debug!(code = %e.code(), "cp-019: a read-lease populate failed (nothing cached)");
+                }
             }
         }
-        if let Err(e) = self.renew(leases).await {
-            tracing::debug!(code = %e.code(), "cp-019: a read-lease renewal failed (entries expire)");
+        let deferred = rest.len();
+        leases.defer(rest);
+        let took = start.elapsed();
+        if took >= LEASE_TTL / 4 {
+            tracing::warn!(
+                took_ms = u64::try_from(took.as_millis()).unwrap_or(u64::MAX),
+                renewed,
+                lost,
+                ready = n_ready,
+                cached,
+                refused,
+                failed,
+                deferred,
+                "cp-019: a slow read-lease keeper tick (entries may lapse before renewal)"
+            );
         }
         let dead = leases.take_dead();
         if !dead.is_empty() {
@@ -910,10 +967,11 @@ impl TikvAuthority {
         Ok(leases.insert(p.entry, LeasedValues { ts, map }, held, &fresh, t0, p.epoch))
     }
 
-    async fn renew(&self, leases: &ReadLeases) -> Result<(), MdError> {
+    /// Renews the used entries near expiry; returns how many were due and how many `(row, token)` pairs were lost.
+    async fn renew(&self, leases: &ReadLeases) -> Result<(usize, usize), MdError> {
         let (due, pairs) = leases.due(Instant::now());
         if due.is_empty() {
-            return Ok(());
+            return Ok((0, 0));
         }
         // before the timestamp: a writer that commits after it reads the row and waits from its own later commit
         let t1 = Instant::now();
@@ -937,7 +995,7 @@ impl TikvAuthority {
             .filter(|(r, t)| !holds(r, rows.get(r).map(Vec::as_slice), me, *t))
             .collect();
         leases.renewed(&due, &lost, t1);
-        Ok(())
+        Ok((due.len(), lost.len()))
     }
 }
 

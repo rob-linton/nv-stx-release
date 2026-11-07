@@ -335,6 +335,41 @@ fn b1_only_a_confirmed_get_is_populated() {
 }
 
 #[test]
+fn b1_populates_past_the_tick_budget_wait_confirmed_at_the_front() {
+    // a tick out of time defers its confirmed populates; they run first next tick and replace a queued duplicate
+    let a = ReadLeases::with_node(A, TTL);
+    let reads = vec![(head(), Some(b"v".to_vec()))];
+    for k in [b"one", b"two"] {
+        a.want(k.to_vec(), reads.clone());
+        a.confirm(k.to_vec());
+    }
+    let ready = a.take_pending();
+    a.want(b"two".to_vec(), reads.clone());
+    a.want(b"new".to_vec(), reads);
+    a.defer(ready);
+    let q: Vec<(Vec<u8>, bool)> = a
+        .queue
+        .lock()
+        .map(|q| {
+            q.pending
+                .iter()
+                .map(|p| (p.entry.clone(), p.confirmed))
+                .collect()
+        })
+        .unwrap_or_default();
+    assert_eq!(
+        q,
+        vec![
+            (b"one".to_vec(), true),
+            (b"two".to_vec(), true),
+            (b"new".to_vec(), false)
+        ]
+    );
+    let ready: Vec<Vec<u8>> = a.take_pending().into_iter().map(|p| p.entry).collect();
+    assert_eq!(ready, vec![b"one".to_vec(), b"two".to_vec()]);
+}
+
+#[test]
 fn b1_a_populate_that_began_before_a_local_write_caches_nothing() {
     let a = ReadLeases::with_node(A, TTL);
     let epoch = a.cache.lock().expect("lock").epoch;
