@@ -17,6 +17,10 @@
 //!   replayed, unsigned and unverified. DENY: a node token or no credential is 401; a malformed digest is malformed;
 //!   an unknown session is the concealed 404; a session whose `permitted_operations` lists neither `builds` nor
 //!   `artifacts` is `CON_ACTION_NOT_DELEGATED` on both creates; none writes a record.
+//! - Bundles (`D/bundles`): ALLOW: the administrator requests a bundle of the session's card and its artifact (201,
+//!   seq 1, `requested`, `crash_consistent`), read, listed and replayed. DENY: a node token or no credential is 401; a
+//!   card outside the session is `CON_TARGET_MISMATCH`; an unrecorded artifact is the concealed 404; a session without
+//!   `bundles` is `CON_ACTION_NOT_DELEGATED`; none writes a bundle.
 
 use std::net::SocketAddr;
 
@@ -108,7 +112,7 @@ fn a_console_session_creates_a_dev_session_for_a_dev_card_and_a_node_token_or_an
             serde_json::json!({
                 "cards": cards,
                 "workspace": "ws-lab-1",
-                "permitted_operations": ["dev.capabilities.get", "builds", "artifacts"],
+                "permitted_operations": ["dev.capabilities.get", "builds", "artifacts", "bundles"],
                 "external_test_endpoints": ["https://s3.test.local:9000"],
             })
         };
@@ -262,7 +266,7 @@ fn a_console_session_creates_a_dev_session_for_a_dev_card_and_a_node_token_or_an
 
         // artifacts in the session
         let artifacts = format!("{sessions}/{ds}/artifacts");
-        let digest = "ab".repeat(32);
+        let digest = format!("sha256:{}", "ab".repeat(32));
         let artifact_req = |build_seq: u32| {
             serde_json::json!({
                 "artifact_digest": digest,
@@ -280,7 +284,7 @@ fn a_console_session_creates_a_dev_session_for_a_dev_card_and_a_node_token_or_an
             assert_eq!((st, code(&body).as_str()), (401, "AUZ_TOKEN_INVALID"), "{body}");
         }
         let mut bad = artifact_req(2);
-        bad["artifact_digest"] = serde_json::json!("AB".repeat(32));
+        bad["artifact_digest"] = serde_json::json!("ab".repeat(32));
         let (st, body) = ask(post(&artifacts, Some(&admin), &bad)).await.unwrap();
         assert_eq!((st, code(&body).as_str()), (400, "ERR_MALFORMED_MESSAGE"), "{body}");
         let (st, _) = ask(post(&format!("{sessions}/ds_unknown/artifacts"), Some(&admin), &artifact_req(2)))
@@ -321,6 +325,43 @@ fn a_console_session_creates_a_dev_session_for_a_dev_card_and_a_node_token_or_an
         assert_eq!((st, val(&body)), (200, recorded.clone()));
         let (st, body) = ask(get(&artifacts, Some(&admin))).await.unwrap();
         assert_eq!((st, val(&body)["items"].clone()), (200, serde_json::json!([recorded])));
+
+        // bundles in the session
+        let bundles = format!("{sessions}/{ds}/bundles");
+        let bundle_req = serde_json::json!({"label": "repro-1", "artifact_digests": [digest]});
+        for a in [Some(node.as_str()), None] {
+            let (st, body) = ask(post(&bundles, a, &bundle_req)).await.unwrap();
+            assert_eq!((st, code(&body).as_str()), (401, "AUZ_TOKEN_INVALID"), "{body}");
+            let (st, body) = ask(get(&bundles, a)).await.unwrap();
+            assert_eq!((st, code(&body).as_str()), (401, "AUZ_TOKEN_INVALID"), "{body}");
+        }
+        let mut outside = bundle_req.clone();
+        outside["cards"] = serde_json::json!([observe_card]);
+        let (st, body) = ask(post(&bundles, Some(&admin), &outside)).await.unwrap();
+        assert_eq!((st, code(&body).as_str()), (403, "CON_TARGET_MISMATCH"), "{body}");
+        let unrecorded = serde_json::json!({"label": "repro-1", "artifact_digests": [format!("sha256:{}", "ee".repeat(32))]});
+        let (st, _) = ask(post(&bundles, Some(&admin), &unrecorded)).await.unwrap();
+        assert_eq!(st, 404);
+        let (st, body) = ask(post(&format!("{sessions}/{narrow_ds}/bundles"), Some(&admin), &serde_json::json!({"label": "x"})))
+            .await
+            .unwrap();
+        assert_eq!((st, code(&body).as_str()), (403, "CON_ACTION_NOT_DELEGATED"), "{body}");
+        let (st, body) = ask(get(&bundles, Some(&admin))).await.unwrap();
+        assert_eq!((st, val(&body)["items"].as_array().map(Vec::len)), (200, Some(0)), "{body}");
+        // ALLOW
+        let (st, body) = ask(post(&bundles, Some(&admin), &bundle_req)).await.unwrap();
+        assert_eq!(st, 201, "{body}");
+        let bundle = val(&body);
+        assert_eq!(bundle["seq"], 1);
+        assert_eq!(bundle["cards"], serde_json::json!([dev_card]));
+        assert_eq!(bundle["state"], "requested");
+        assert_eq!(bundle["consistency"], "crash_consistent");
+        let (st, body) = ask(get(&format!("{bundles}/1"), Some(&admin))).await.unwrap();
+        assert_eq!((st, val(&body)), (200, bundle.clone()));
+        let (st, body) = ask(get(&bundles, Some(&admin))).await.unwrap();
+        assert_eq!((st, val(&body)["items"].clone()), (200, serde_json::json!([bundle])));
+        let (st, _) = ask(get(&format!("{bundles}/2"), Some(&admin))).await.unwrap();
+        assert_eq!(st, 404);
         server.abort();
         ds
     });
@@ -359,7 +400,16 @@ fn a_console_session_creates_a_dev_session_for_a_dev_card_and_a_node_token_or_an
             .map(|a| (a.session.clone(), a.artifact_digest.clone()))
             .collect::<Vec<_>>())
             .unwrap(),
-        vec![(session_id, "ab".repeat(32))]
+        vec![(session_id.clone(), format!("sha256:{}", "ab".repeat(32)))]
+    );
+    assert_eq!(
+        s.read(|e| e
+            .bundles
+            .iter()
+            .map(|b| (b.session.clone(), b.seq))
+            .collect::<Vec<_>>())
+            .unwrap(),
+        vec![(session_id, 1)]
     );
     let _ = std::fs::remove_dir_all(&d);
 }
@@ -398,10 +448,10 @@ fn build_paths_parse_only_the_four_d_builds_forms() {
 }
 
 #[test]
-fn artifact_paths_take_only_a_lowercase_sha256() {
+fn artifact_paths_take_only_the_canonical_artifact_digest() {
     use crate::api::dev::{ArtifactPath, artifact_path};
     let p = "/dev/v1/sessions";
-    let d = "0f".repeat(32);
+    let d = format!("sha256:{}", "0f".repeat(32));
     assert_eq!(
         artifact_path(&format!("{p}/ds_a/artifacts")),
         Some(ArtifactPath::Collection("ds_a"))
@@ -412,8 +462,10 @@ fn artifact_paths_take_only_a_lowercase_sha256() {
     );
     for bad in [
         format!("{p}/ds_a/artifacts/"),
-        format!("{p}/ds_a/artifacts/{}", "0F".repeat(32)),
-        format!("{p}/ds_a/artifacts/{}", "0f".repeat(31)),
+        format!("{p}/ds_a/artifacts/sha256:{}", "0F".repeat(32)),
+        format!("{p}/ds_a/artifacts/sha256:{}", "0f".repeat(31)),
+        format!("{p}/ds_a/artifacts/{}", "0f".repeat(32)),
+        format!("{p}/ds_a/artifacts/sha512:{}", "0f".repeat(32)),
         format!("{p}/ds_a/artifacts/{d}/x"),
         format!("{p}/ds_a/artifactsx"),
         format!("{p}//artifacts"),
