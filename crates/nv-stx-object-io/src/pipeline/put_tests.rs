@@ -1045,7 +1045,7 @@ async fn preserve_inline_put_then_get_round_trip() {
             bucket: put.bucket,
             key: put.key.clone(),
             version: VersionSelector::Current,
-            range,
+            range: range.into(),
         };
         let mut g = engine
             .get(

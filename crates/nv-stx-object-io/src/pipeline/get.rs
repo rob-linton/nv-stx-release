@@ -1176,6 +1176,17 @@ impl<M: SnapshotSource> GetEngine<M> {
         // every integrity failure below is reported once, with this generation (never bytes)
         let bad = |k: Integrity| reported(GetError::Integrity(k), &generation, None);
         let mut view = view;
+        // B3: the headers come from the same version record, in the same snapshot, as the bytes (SEAM-05 INV-IO-28)
+        let head = GetHead {
+            etag: view.etag.clone().ok_or(GetError::Internal)?,
+            content_type: view.content_type.clone().unwrap_or_default(),
+            // 0 when the record holds no usable commit time; the renderer refuses it (the lb, as ResolveRead does)
+            last_modified_ms: view
+                .committed_at_ns
+                .and_then(|ns| u64::try_from(ns / 1_000_000).ok())
+                .unwrap_or(0),
+            versioned: view.public_version == PublicVersionKind::Versioned,
+        };
         if let Some(bytes) = view.inline_payload.take() {
             // B4: the version carries the whole object, read in this snapshot with its metadata (SEAM-05
             // INV-IO-28: one generation, no file opened). The value's §3.5 CRC-32C covered these bytes at decode; a
@@ -1203,6 +1214,7 @@ impl<M: SnapshotSource> GetEngine<M> {
                     logical_length: length,
                     range,
                 },
+                head,
                 digest: None,
                 digest_skipped: whole && whole_digest == WholeDigest::Skip,
                 reads: Vec::new(),
@@ -1289,17 +1301,6 @@ impl<M: SnapshotSource> GetEngine<M> {
             }
         }
         drop(snap);
-        // B3: the headers come from the same version record, in the same snapshot, as the bytes (SEAM-05 INV-IO-28)
-        let head = GetHead {
-            etag: view.etag.clone().ok_or(GetError::Internal)?,
-            content_type: view.content_type.clone().unwrap_or_default(),
-            // 0 when the record holds no usable commit time; the renderer refuses it (the lb, as ResolveRead does)
-            last_modified_ms: view
-                .committed_at_ns
-                .and_then(|ns| u64::try_from(ns / 1_000_000).ok())
-                .unwrap_or(0),
-            versioned: view.public_version == PublicVersionKind::Versioned,
-        };
         Ok(Plan {
             meta: GetMeta {
                 generation,
