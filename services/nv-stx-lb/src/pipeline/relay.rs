@@ -881,11 +881,12 @@ impl<C: MonotonicClock> Pipeline<C> {
                 }),
                 ..px::ReadTarget::default()
             };
-            // the worker's HeadConfirm pins the generation and the whole length; its ETag is empty in the pilot
+            // the worker's HeadConfirm pins the generation, the whole length and (B3: storage now reports it) the
+            // stored ETag, the same bytes ResolveRead answered
             let head = ResolvedHead {
                 internal_generation: plan.generation.as_bytes().to_vec(),
                 length: total,
-                etag: Vec::new(),
+                etag: plan.etag.clone(),
             };
             // D9-4d: the head is rendered now, with the Content-Length of exactly the bytes the target reads, and
             // reaches the client only with the first checked window

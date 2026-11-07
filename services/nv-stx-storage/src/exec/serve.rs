@@ -72,10 +72,12 @@ use super::reclaim::Reclaimer;
 use super::route_put::{MdPublisher, PutArgs, PutMeters, StreamIo, route_put};
 use super::{
     Admission, Admitted, AdmittedTarget, ExecAuthority, ExecLimits, ExecSession, Executions,
-    LocalExec, SessionParts, UploadOp, WorkerCredits, admit, credits, envelope_scope,
+    LocalExec, ReadFailed, SessionParts, UploadOp, WorkerCredits, admit, credits, envelope_scope,
 };
 use crate::acceptor::{ExecConn, ExecServe, LbExecPeer};
 use crate::meta_host::SharedAuthority;
+use nv_stx_types::Cbe as _;
+use nv_stx_types::guard::PolicyGuardSet;
 
 // WP-D0-15 task 5: CP-013's local-dev proposal and the kernel placement guard before an allocation is used
 mod placement;
@@ -1633,14 +1635,39 @@ impl SessionExec {
             .ok()
             .and_then(|b| BucketId::from_bytes(b).ok());
         // D37 item 2: a GET's resolve reads at its view's timestamp (one TSO for both); other kinds hold nothing
-        let (view, held) = if matches!(target, Some(px::target_identity::Kind::Read(_))) {
+        let (view, mut held) = if matches!(target, Some(px::target_identity::Kind::Read(_))) {
             self.view_held(scope, bucket)
         } else {
             (self.view(scope, bucket), None)
         };
-        let pilot = view
-            .as_ref()
-            .map(|v| PilotView::new(v, carried_guard_digest(&d.policy_guards)));
+        // B3: an unresolved GET had no lb ResolveRead to re-read its decision's guard pairs, so they are re-read here,
+        // in the snapshot the view was read at and the resolve will read at; step 6 refuses a moved one (stale) and a
+        // failed read (unavailable). No held snapshot means no re-read: refused, never served unchecked
+        let live_guards = match (target, held.as_mut()) {
+            (Some(px::target_identity::Kind::Read(t)), h) if t.generation.is_empty() => {
+                Some(
+                    match (h, PolicyGuardSet::from_cbe_slice(&d.policy_guards)) {
+                        (Some(h), Ok(set)) => {
+                            let t = super::spans::Timer::start();
+                            let r = self
+                                .host
+                                .rt
+                                .block_on(self.host.reads.guards_current(h, &scope, &set));
+                            // part of the view's read, in its snapshot (no span class of its own)
+                            t.end("cp019.view", r.is_ok());
+                            r
+                        }
+                        // an undecodable carried set has no digest either, so step 6 refuses it as stale
+                        (Some(_), Err(_)) => Ok(false),
+                        (None, _) => Err(ReadFailed),
+                    },
+                )
+            }
+            _ => None,
+        };
+        let pilot = view.as_ref().map(|v| {
+            PilotView::new(v, carried_guard_digest(&d.policy_guards)).with_live_guards(live_guards)
+        });
         let authority = pilot.as_ref().map(|p| p as &dyn ExecAuthority);
         let admitted = match admit(&mut self.session, authority, env, d, kind, received_at) {
             Ok(Admission::New(a)) => *a,

@@ -161,6 +161,11 @@ pub(crate) trait ExecAuthority: LiveAuthority + Send + Sync {
         scope: &NamespaceScope,
         bucket: BucketId,
     ) -> Result<[u8; 16], ReadFailed>;
+    /// B3: whether the guard pairs the token's decision bound are current, where this authority re-read them (an
+    /// unresolved GET, whose lb made no `ResolveRead`); `Ok(true)` where no re-read is owed.
+    fn guards_live(&self) -> Result<bool, ReadFailed> {
+        Ok(true)
+    }
     /// The current SEAM-06 writer fence of the key, if one is held.
     fn writer_fence(
         &self,

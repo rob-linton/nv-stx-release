@@ -467,10 +467,11 @@ impl<C: MonotonicClock> Pipeline<C> {
             }),
             ..px::ReadTarget::default()
         };
+        // B3: storage's HeadConfirm carries the stored ETag, the same bytes ResolveRead answered
         let head = ResolvedHead {
             internal_generation: plan.generation.as_bytes().to_vec(),
             length: total,
-            etag: Vec::new(),
+            etag: plan.etag.clone(),
         };
         // the source's bytes are buffered (no response head): they become the destination's body, never the client's
         let mut bytes = Vec::new();

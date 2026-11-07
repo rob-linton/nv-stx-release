@@ -220,6 +220,8 @@ struct MapAuthority {
     /// test can commit a version after an admission (plan §6.2).
     versions: Mutex<HashMap<VersionAt, (VersionKind, CommitId)>>,
     fail_versions: bool,
+    /// B3: the verdict of an unresolved GET's guard re-read (`None`: no re-read owed, `Ok(true)`).
+    guards_live: Option<Result<bool, ReadFailed>>,
     reads: AtomicUsize,
 }
 
@@ -258,6 +260,9 @@ impl ExecAuthority for MapAuthority {
             return after;
         }
         self.guards.get(&(*s, b)).copied().ok_or(ReadFailed)
+    }
+    fn guards_live(&self) -> Result<bool, ReadFailed> {
+        self.guards_live.unwrap_or(Ok(true))
     }
     fn writer_fence(
         &self,
@@ -2264,6 +2269,43 @@ fn b3_an_unresolved_get_is_admitted_only_with_an_unbound_read_token() {
         a.capability.body().binding.generation,
         BoundGeneration::UnresolvedCurrent
     );
+}
+
+/// B3 (pilot review H1; SEAM-14 INV-AUZ-29): an unresolved GET reads only while its decision's guard pairs are current
+/// where this worker re-read them (the lb made no ResolveRead). DENY: a moved guard is refused as stale at step 6, and a
+/// failed re-read as dependency-unavailable (never stale); neither spends the grant. PRESERVE: current guards admit.
+#[test]
+fn b3_an_unresolved_get_is_refused_when_its_guards_moved() {
+    for (live, want) in [
+        (
+            Ok(false),
+            Some((RpcStatus::StaleGeneration, auz::AUZ_STALE_GENERATION)),
+        ),
+        (
+            Err(ReadFailed),
+            Some((
+                RpcStatus::AuthorityUnavailable,
+                auz::AUZ_DEPENDENCY_UNAVAILABLE,
+            )),
+        ),
+        (Ok(true), None),
+    ] {
+        let mut fx = Fx::from(Spec {
+            live: Some(live_with(|m| m.guards_live = Some(live))),
+            ..spec()
+        });
+        let g = fx.reserve(A, 1, fx.t0);
+        let r = fx.admit(&unresolved_get("token-get-a-unresolved", g), fx.at(1));
+        match want {
+            Some((status, code)) => {
+                deny(r, AdmitCheck::Capability, status, code);
+                assert_eq!(fx.s.dedupe_len(), 0, "{live:?}: nothing recorded");
+            }
+            None => {
+                admitted(r);
+            }
+        }
+    }
 }
 
 /// B3: the If-Match comparison is the lb's (strong, byte-exact, quotes stripped from the stored ETag, weak never

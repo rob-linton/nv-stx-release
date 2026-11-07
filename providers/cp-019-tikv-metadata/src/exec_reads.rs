@@ -14,9 +14,15 @@
 //!   thing that stops a token issued before the delete).
 
 use super::{
-    GuardStandIns, PolicySnapshot, PolicyStateStore, malformed, read_record, stripe_generation,
+    GuardStandIns, MIXED_VALUE_MAX, PolicySnapshot, PolicyStateStore, Prefetch, guard_first_keys,
+    guard_second_keys, malformed, read_guard, read_record, stripe_generation,
 };
+use core::num::NonZeroU64;
 use std::time::Instant;
+
+use nv_stx_errors::md;
+use nv_stx_metadata::lb_adapter::GuardRead;
+use nv_stx_types::{PolicyGuardKey, PolicyGuardSet};
 
 use crate::authority::{TikvAuthority, TikvPolicySnapshot};
 use crate::read_snapshot::ScopedSnapshot;
@@ -79,6 +85,68 @@ impl HeldSnapshot {
     ) -> Result<ScopedSnapshot<TikvPolicySnapshot>, MdError> {
         crate::read_snapshot::scoped_from_open(self.raw, self.ts, self.opened, scope)
     }
+
+    /// B3: whether every pair of `guards` (the set the lb's decision accepted, carried on the `Dispatch`) is current in
+    /// this snapshot: the check `ResolveRead`'s `check_context` made for a GET before the worker resolved it itself, in
+    /// the same two batch rounds and with the same `read_guard` (SEAM-14 INV-AUZ-29: a decision bound to a moved guard
+    /// never reads). `Ok(false)` for a moved generation and for a caller-named guard with no record (one answer, so
+    /// the two are indistinguishable); a failed read is the store's error, never `false`.
+    ///
+    /// # Errors
+    /// `MD_VALUE_MALFORMED` for an absent NsPolicy stripe 0, an NsPolicy stripe that disagrees with stripe 0 or a
+    /// structural guard with no record; the store's failure class.
+    pub async fn guards_current<G: GuardStandIns>(
+        &mut self,
+        stand_ins: &G,
+        scope: &NamespaceScope,
+        guards: &PolicyGuardSet,
+    ) -> Result<bool, MdError> {
+        guards_current_in(&mut self.raw, stand_ins, scope, guards).await
+    }
+}
+
+/// [`HeldSnapshot::guards_current`] over any snapshot (the held one in the product, the in-memory one in tests).
+pub(crate) async fn guards_current_in<P: PolicySnapshot, G: GuardStandIns>(
+    raw: &mut P,
+    stand_ins: &G,
+    scope: &NamespaceScope,
+    guards: &PolicyGuardSet,
+) -> Result<bool, MdError> {
+    // owned pairs, so the future holds no borrowing iterator across a read (bounded by MAX_POLICY_GUARDS)
+    let pairs: Vec<(PolicyGuardKey, NonZeroU64)> =
+        guards.pairs().map(|(k, g)| (k.clone(), g)).collect();
+    let keys: Vec<PolicyGuardKey> = pairs.iter().map(|(k, _)| k.clone()).collect();
+    let ns0 = PolicyStripeKey {
+        scope: StripeScope::Namespace,
+        stripe: 0,
+    };
+    let mut snap = Prefetch::new(raw);
+    let mut first = vec![ns0.clone().encode_in(scope)?];
+    first.extend(guard_first_keys(scope, &keys));
+    snap.prime(first, MIXED_VALUE_MAX).await?;
+    let second = guard_second_keys(&mut snap, scope, &keys).await;
+    snap.prime(second, MIXED_VALUE_MAX).await?;
+    let stripe0 = stripe_generation(&mut snap, scope, ns0)
+        .await?
+        .ok_or_else(malformed)?;
+    for (k, g) in &pairs {
+        match read_guard(&mut snap, scope, k, stand_ins, stripe0).await {
+            // SEAM-03 INV-MD-16 OD-MD-36: a stored NsPolicy stripe that disagrees with stripe 0 is malformed state
+            Ok(GuardRead::Present(now))
+                if matches!(k, PolicyGuardKey::NsPolicy { .. }) && now != stripe0 =>
+            {
+                return Err(malformed());
+            }
+            Ok(GuardRead::Present(now)) if now == *g => {}
+            Ok(GuardRead::Present(_)) => return Ok(false),
+            // a structural key with no record is malformed state, as ReadPolicyState answers it
+            Ok(GuardRead::Absent) => return Err(malformed()),
+            // SEAM-03 INV-MD-34 OD-MD-32: a caller-named guard with no record changed under the decision
+            Err(e) if e.code() == md::MD_GUARD_KEY_UNKNOWN => return Ok(false),
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(true)
 }
 
 impl core::fmt::Debug for HeldSnapshot {
