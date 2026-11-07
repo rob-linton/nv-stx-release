@@ -227,6 +227,7 @@ fn main() -> ExitCode {
         "kind": "s3load.summary", "mode": format!("{:?}", c.mode).to_lowercase(), "size": c.size,
         "concurrency": c.concurrency, "seed": c.seed, "content": c.content.to_string(), "cuobject": t_direct,
         "credited_bytes": r.total.credited_bytes, "prorated_bytes": r.prorated_bytes,
+        "verified_bytes": r.verified_bytes,
         "credited_objects": r.total.credited_objects, "refused": r.total.refused, "warmup_ops": r.warmup_ops,
         "late_ops": r.late_ops, "first_completion_ms": r.first_completion_ms, "connects": r.connects, "readback_checked": r.readback_checked, "readback_failed": r.readback_failed,
         "product_failure": r.product_failure,
