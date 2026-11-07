@@ -42,9 +42,9 @@ use nv_stx_format::FormatError;
 use nv_stx_format::crc32c::{crc32c, crc32c_of_blocks};
 use nv_stx_format::locator::RecordLocatorV1;
 use nv_stx_format::record::{
-    DecodeOptions, DecodedPrefix, MAX_RECORD_PAYLOAD, RECORD_MAGIC, RecordHeaderV1, ReprRegistry,
-    TRAILER_LEN, block_crcs_into, decode_record_prefix_into, encode_record_prefix_into,
-    encode_trailer, n_blocks, span_len, verify_blocks, verify_trailer,
+    DecodeOptions, DecodedPrefix, RecordHeaderV1, ReprRegistry, TRAILER_LEN, block_crcs_into,
+    decode_record_prefix_into, encode_record_prefix_into, encode_trailer, n_blocks, span_len,
+    verify_blocks, verify_trailer,
 };
 use nv_stx_format::segment::{
     SegmentHeaderV1, decode_segment_header, encode_segment_header, first_record_offset,
@@ -465,27 +465,38 @@ impl Lane {
                 .build()
         };
         let sync_fd = seg.try_clone().map_err(clone_err)?;
-        // the zeroer's own descriptor: O_DIRECT, so its zeros leave no dirty page for a record's fdatasync to carry;
-        // a filesystem that refuses O_DIRECT gets a duplicate (buffered zeros, synced at once by the zeroer)
-        let (zero_fd, direct) = match openat2(
-            &ss,
-            name.as_str(),
-            OFlags::WRONLY | OFlags::DIRECT | OFlags::CLOEXEC | OFlags::NOFOLLOW,
-            Mode::empty(),
-            resolve(),
-        ) {
-            Ok(fd) => (fd, true),
-            Err(_) => (seg.try_clone().map_err(clone_err)?, false),
+        // the zeroer's own open file description, never a dup of the lane's: Linux reports a write-back error once per
+        // open file description, so a shared one could let the zeroer's fdatasync consume a record's error and the
+        // lane's next sync succeed (SEAM-04 INV-PF-11, INV-PF-12). O_DIRECT, so its zeros leave no dirty page for a
+        // record's fdatasync to carry; a filesystem that refuses O_DIRECT gets a separate buffered open; with neither,
+        // the lane runs without zero-ahead
+        let open = |flags: OFlags| {
+            openat2(
+                &ss,
+                name.as_str(),
+                OFlags::WRONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | flags,
+                Mode::empty(),
+                resolve(),
+            )
         };
-        // SEAM-04 INV-PF-09: the zeroer writes the very file this lane created, never another one at its name
-        let (a, b) = (
-            fstat(&seg).map_err(|e| err(pf::PF_IO, e))?,
-            fstat(&zero_fd).map_err(|e| err(pf::PF_IO, e))?,
-        );
-        if (a.st_dev, a.st_ino) != (b.st_dev, b.st_ino) {
-            return Err(mismatch("segment replaced while it was opened"));
-        }
-        let zero = ZeroAhead::new(zero_fd, direct, first, header.target_size_bytes);
+        let opened = match open(OFlags::DIRECT) {
+            Ok(fd) => Some((fd, true)),
+            Err(_) => open(OFlags::empty()).ok().map(|fd| (fd, false)),
+        };
+        let zero = match opened {
+            Some((zero_fd, direct)) => {
+                // SEAM-04 INV-PF-09: the zeroer writes the very file this lane created, never another one at its name
+                let (a, b) = (
+                    fstat(&seg).map_err(|e| err(pf::PF_IO, e))?,
+                    fstat(&zero_fd).map_err(|e| err(pf::PF_IO, e))?,
+                );
+                if (a.st_dev, a.st_ino) != (b.st_dev, b.st_ino) {
+                    return Err(mismatch("segment replaced while it was opened"));
+                }
+                ZeroAhead::new(Some(zero_fd), direct, first, header.target_size_bytes)
+            }
+            None => ZeroAhead::new(None, false, first, header.target_size_bytes),
+        };
         let pool = header.pool_id;
         Ok(Self {
             seg,
@@ -506,6 +517,12 @@ impl Lane {
     /// What the lane's zero-ahead has done (tests and evidence).
     pub fn zero_progress(&self) -> ZeroProgress {
         self.zero.progress()
+    }
+
+    /// Turns zero-ahead off for this lane (a stream lane: one chunked object's records, never zeroed ahead of, so its
+    /// segment holds no zero tail; called right after [`Lane::create`], before any write).
+    pub fn disable_zero_ahead(&self) {
+        self.zero.disable();
     }
 
     /// Waits until the lane's zero-ahead has no step wanted or in flight (tests and evidence).
@@ -819,55 +836,10 @@ pub struct SegmentScan {
     pub header: SegmentHeaderV1,
     /// Every record from the first record offset up to where the scan stopped, in file order.
     pub records: Vec<ScannedSpan>,
-    /// The scan reached the end of the log: EOF on a record boundary, or a torn tail and zero-ahead zeros that nothing
-    /// follows (`log_ends_at`). `false`: a record named another owner or generation, or bytes lie past a gap; the
-    /// records after it are unknown.
+    /// The scan reached the end of the log: EOF on a record boundary, or a pure zero-ahead tail (every byte from the
+    /// first undecodable prefix to EOF zero). `false`: a record did not decode over non-zero bytes (torn, unsupported,
+    /// or past a zero gap), named another owner or generation, or ran past EOF; the records after it are unknown.
     pub clean: bool,
-}
-
-/// SEAM-04 §3.19 end of log (zero-ahead, with the SEAM-04 owner's amendment A, 7 November 2026): the scan stopped at
-/// `off`, where no prefix decodes or the decoded span runs past EOF. The log ends there, the bytes at `off` being at
-/// most one torn record (absent, as a torn tail always is), exactly when no record can follow it:
-/// - every byte from the largest span a record at `off` could have to EOF is zero (zero-ahead space no write
-///   reached), and
-/// - no aligned offset inside that span starts a decodable prefix (a record written after the torn one).
-///
-/// Otherwise the segment holds bytes past a gap: the scan is not clean and the segment is reported, never cut short.
-fn log_ends_at(
-    fd: BorrowedFd<'_>,
-    off: u64,
-    len: u64,
-    align: u32,
-    reg: &dyn ReprRegistry,
-) -> Result<bool, NvStxError> {
-    let max_prefix = u64::try_from(MAX_PREFIX_LEN).map_err(|_| overflow())?;
-    let bound = off
-        .saturating_add(span_len(max_prefix, MAX_RECORD_PAYLOAD, align)?)
-        .min(len);
-    if !zero_to_eof(fd, bound, len)? {
-        return Ok(false);
-    }
-    let step = u64::from(align.max(1));
-    let mut magic = [0u8; 8];
-    let mut buf = Vec::new();
-    let mut scratch: Option<DecodedPrefix> = None;
-    let mut c = off.saturating_add(step);
-    while c.saturating_add(8) <= bound {
-        read_exact_at(fd, &mut magic, c)?;
-        if magic == RECORD_MAGIC {
-            let n =
-                usize::try_from(len.saturating_sub(c).min(max_prefix)).map_err(|_| overflow())?;
-            buf.clear();
-            buf.resize(n, 0);
-            read_exact_at(fd, &mut buf, c)?;
-            if decode_record_prefix_into(&buf, reg, DecodeOptions::default(), &mut scratch).is_ok()
-            {
-                return Ok(false);
-            }
-        }
-        c = c.saturating_add(step);
-    }
-    Ok(true)
 }
 
 /// Whether every byte of `[off, len)` is zero (the zero-ahead tail of a segment).
@@ -936,9 +908,11 @@ pub fn scan_segment(
         read_exact_at(seg.as_fd(), &mut buf, off)?;
         let Ok(d) = decode_record_prefix_into(&buf, reg, DecodeOptions::default(), &mut scratch)
         else {
-            // SEAM-04 INV-PF-13: a torn tail (or zero-ahead space no record reached) ends the log only when nothing can
-            // follow it; bytes past a gap leave the scan not clean, so the segment is reported, never cut short
-            clean = log_ends_at(seg.as_fd(), off, len, header.record_alignment, reg)?;
+            // SEAM-04 INV-PF-13 (owner's ruling for the reclaim scan, 7 Nov 2026): only a pure zero-ahead tail ends the
+            // log; any non-zero byte from here to EOF (a torn or unsupported record, or a record past a zero gap) leaves
+            // the scan not clean, so the segment is reported and never reclaimed. Torn-tail-as-absent is recovery's
+            // (§3.19, with the RecordDirectory cross-check), never this scan's.
+            clean = zero_to_eof(seg.as_fd(), off, len)?;
             break;
         };
         let h = &d.header;
@@ -955,8 +929,7 @@ pub fn scan_segment(
             .ok()
             .and_then(|p| span_len(p, h.stored_length, header.record_alignment).ok());
         let Some(end) = span.and_then(|s| off.checked_add(s)).filter(|e| *e <= len) else {
-            // SEAM-04 INV-PF-13: a record whose span runs past EOF is a torn tail, by the same end-of-log rule
-            clean = log_ends_at(seg.as_fd(), off, len, header.record_alignment, reg)?;
+            clean = false;
             break;
         };
         records.push(ScannedSpan {
@@ -1796,11 +1769,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// PRESERVE (SEAM-04 owner's amendment A): a torn record (the first bytes of its prefix reached the medium, the
-    /// rest did not) followed by zeros to EOF is a torn tail: the scan is clean and the torn record is absent, as a
-    /// torn tail is today.
+    /// DENY (SEAM-04 owner's ruling for the reclaim scan, 7 Nov 2026): a torn record (the first bytes of its prefix
+    /// reached the medium, the rest did not) before the zeros keeps the scan not clean, as a torn tail does today; only
+    /// recovery (§3.19, with the RecordDirectory cross-check) may treat it as absent, so the segment is never reclaimed
+    /// on it.
     #[test]
-    fn zero_ahead_torn_record_then_zeros_recovers_clean_with_the_record_absent() {
+    fn zero_ahead_reclaim_scan_keeps_a_torn_record_before_the_zeros_not_clean() {
         let mut f = group_fixture("za-torn");
         let small = vec![0x5Au8; 64 << 10];
         let a = put_durable(&mut f, 0xA1, &small);
@@ -1809,8 +1783,47 @@ mod tests {
         za_write_at(&f, &torn, span_end(&a));
         let root = za_root(&f);
         let scan = scan_segment(root.as_fd(), &ZA_ALLOC, &ZA_SEG, &RawCodes).unwrap();
-        assert!(scan.clean, "a torn tail before the zeros ends the log");
-        assert_eq!(za_ids(&scan), vec![[0xA1; 16]], "the torn record is absent");
+        assert!(
+            !scan.clean,
+            "a torn record never ends the reclaim scan's log"
+        );
+        assert_eq!(za_ids(&scan), vec![[0xA1; 16]]);
+        let _ = std::fs::remove_dir_all(&f.dir);
+    }
+
+    /// DENY: a CRC-valid record the reader does not support (a newer writer's), followed by zeros, is never dropped as
+    /// a torn tail: the scan is not clean and the segment is reported (SEAM-04 §3.19: an unsupported tail record stops
+    /// recovery with a report).
+    #[test]
+    fn zero_ahead_an_unsupported_record_before_the_zeros_is_not_clean() {
+        struct NoCodes;
+        impl ReprRegistry for NoCodes {
+            fn accepts(&self, _: nv_stx_format::record::ReprField, _: u16, _: u16) -> bool {
+                false
+            }
+        }
+        let mut f = group_fixture("za-unsup");
+        let small = vec![0x5Au8; 64 << 10];
+        put_durable(&mut f, 0xA1, &small);
+        f.lane.quiesce_zero();
+        assert!(f.lane.zero_progress().steps >= 1, "a zero tail exists");
+        let root = za_root(&f);
+        let scan = scan_segment(root.as_fd(), &ZA_ALLOC, &ZA_SEG, &NoCodes).unwrap();
+        assert!(!scan.clean, "an unsupported record is reported, never cut");
+        assert!(scan.records.is_empty());
+        let _ = std::fs::remove_dir_all(&f.dir);
+    }
+
+    /// A disabled lane (the store's stream lanes) writes no zeros: its segment ends at its last record.
+    #[test]
+    fn zero_ahead_disabled_lane_writes_no_zeros() {
+        let mut f = group_fixture("za-off");
+        f.lane.disable_zero_ahead();
+        let small = vec![0x5Au8; 64 << 10];
+        let a = put_durable(&mut f, 0xA1, &small);
+        f.lane.quiesce_zero();
+        assert_eq!(f.lane.zero_progress().steps, 0);
+        assert_eq!(std::fs::metadata(za_file(&f)).unwrap().len(), span_end(&a));
         let _ = std::fs::remove_dir_all(&f.dir);
     }
 

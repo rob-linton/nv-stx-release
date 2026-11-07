@@ -357,6 +357,8 @@ impl XfsStore {
                     reserved_to,
                 )?;
                 if let Some(s) = key.stream {
+                    // zero-ahead: a stream lane holds one chunked object; its segment gets no zero tail
+                    lane.disable_zero_ahead();
                     let h = lane.header();
                     self.streams
                         .lock()

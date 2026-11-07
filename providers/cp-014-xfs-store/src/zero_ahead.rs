@@ -68,7 +68,8 @@ struct State {
 struct Shared {
     st: Mutex<State>,
     cv: Condvar,
-    fd: OwnedFd,
+    /// The zeroer's own open of the segment (`None`: zero-ahead is off for this lane).
+    fd: Option<OwnedFd>,
     limit: u64,
 }
 
@@ -98,8 +99,10 @@ fn lock_failed() -> NvStxError {
 
 impl ZeroAhead {
     /// A zero-ahead for a segment whose records start at `first`, never zeroing at or past `limit`
-    /// (`target_size_bytes`). `fd` writes the segment: opened `O_DIRECT` when `direct`.
-    pub fn new(fd: OwnedFd, direct: bool, first: u64, limit: u64) -> Self {
+    /// (`target_size_bytes`). `fd` is the zeroer's own open of the segment (a separate open file description, never a
+    /// dup of the lane's), `O_DIRECT` when `direct`; `None` turns zero-ahead off.
+    pub fn new(fd: Option<OwnedFd>, direct: bool, first: u64, limit: u64) -> Self {
+        let off = fd.is_none();
         ZeroAhead {
             shared: Arc::new(Shared {
                 st: Mutex::new(State {
@@ -108,7 +111,7 @@ impl ZeroAhead {
                     reserved_to: first,
                     step: FIRST_STEP,
                     want: false,
-                    stop: false,
+                    stop: off,
                     failed: None,
                     steps: 0,
                 }),
@@ -164,6 +167,12 @@ impl ZeroAhead {
             }
         }
         Ok(())
+    }
+
+    /// Turns zero-ahead off for good (a stream lane: its records are one object's, never zeroed ahead of). Nothing has
+    /// been zeroed yet when the store calls it, right after the lane is created.
+    pub fn disable(&self) {
+        self.stop();
     }
 
     /// Stops zeroing (a closed lane takes no more records); a step in flight finishes.
@@ -256,7 +265,10 @@ fn run(sh: &Shared) {
         }
         st.claim = Some((z0, z1));
         drop(st);
-        let r = write_zeros(sh, z0, z1).and_then(|()| fdatasync(&sh.fd));
+        let r = match sh.fd.as_ref() {
+            Some(fd) => write_zeros(fd, z0, z1).and_then(|()| fdatasync(fd)),
+            None => Err(Errno::BADF),
+        };
         let Ok(mut st) = sh.st.lock() else {
             return;
         };
@@ -280,12 +292,12 @@ fn run(sh: &Shared) {
     }
 }
 
-fn write_zeros(sh: &Shared, mut off: u64, end: u64) -> Result<(), Errno> {
+fn write_zeros(fd: &OwnedFd, mut off: u64, end: u64) -> Result<(), Errno> {
     let chunk = u64::try_from(CHUNK).map_err(|_| Errno::OVERFLOW)?;
     while off < end {
         let n = usize::try_from(end.saturating_sub(off).min(chunk)).map_err(|_| Errno::OVERFLOW)?;
         let buf = ZERO_CHUNK.0.get(..n).ok_or(Errno::INVAL)?;
-        let w = pwrite(sh.fd.as_fd(), buf, off)?;
+        let w = pwrite(fd.as_fd(), buf, off)?;
         if w == 0 {
             return Err(Errno::IO);
         }
