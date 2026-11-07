@@ -65,6 +65,7 @@ fn accepted_put() -> Accepted {
         }],
         head: None,
         payload_bind: token(),
+        served_inline: false,
     }
 }
 
@@ -81,6 +82,7 @@ fn accepted_read(h: &ResolvedHead) -> Accepted {
             ..HeadConfirm::default()
         }),
         payload_bind: token(),
+        served_inline: false,
     }
 }
 

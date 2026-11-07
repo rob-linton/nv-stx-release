@@ -70,7 +70,8 @@ nv-stx-s3 = { workspace = true }
 nv-stx-auth = { workspace = true }
 nv-stx-identity = { workspace = true }
 nv-stx-net = { workspace = true }
-nv-stx-transport = { workspace = true }
+# operator q44 R-E: `ipc-relay`, the GET relay pool this lb creates per exec session and binds to storage (SEAM-09 TL-01)
+nv-stx-transport = { workspace = true, features = ["ipc-relay"] }
 nv-stx-topology = { workspace = true }
 nv-stx-metadata = { workspace = true }
 nv-stx-locks = { workspace = true }

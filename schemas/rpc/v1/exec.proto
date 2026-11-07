@@ -47,6 +47,14 @@ message ReleaseCredits {
   uint64 grant_id = 1;                        // never 0
 }
 
+// EXEC method 5 (operator q44 R-E, feature bit 19 transport.local-relay): binds the lb-owned GET relay pool to the
+// session, sent once after Ready with the pool's memfd as the packet's one SCM_RIGHTS. Session-level: the envelope has
+// no scope. Response: OK with no body; any refusal leaves the session on inline windows (SEAM-09 TL-01 local).
+message BindRelayPool {
+  uint32 slots = 1;                           // 1..=1024
+  uint32 slot_size = 2;                       // exactly 262144
+}
+
 // EXEC method 3: DelegatedOperation (§3.10). Response: the stream events below, then a terminal ResponseEnvelope:
 // OK with Completed, or a failure status with its ErrorStatus.
 message Dispatch {
@@ -387,6 +395,10 @@ message Accepted {
   repeated WindowGrantEntry windows = 3;      // the first staging grant (PUT); empty for GET
   HeadConfirm head = 4;                       // present exactly for a Read target
   PayloadChannelToken payload_bind = 5;       // present on every Accepted of a local_ipc plan (SEAM-09 §3.13)
+  // operator q44 R-E, the size band (XO ruling (ii), 8 November 2026): on a LocalRelay GET, true when the worker serves
+  // this GET's windows inline instead (its served length is outside RELAY_BAND). Announced here, before any window, so
+  // the choice is never silent (INV-RPC-04). False on every other Accepted.
+  bool served_inline = 6;
 }
 
 // GET: the version the worker will serve; the LB sends HTTP headers only when it matches the resolved head (§3.13).

@@ -186,14 +186,37 @@ pub mod method {
     pub const DISPATCH: u32 = 3;
     /// `Reconcile`.
     pub const RECONCILE: u32 = 4;
+    /// `BindRelayPool` (operator q44 R-E, feature bit 19): session-level, no scope.
+    pub const BIND_RELAY_POOL: u32 = 5;
 }
+
+/// The relay pool's slot size (operator q44 R-E): the lb's 256 KiB GET plan window. Mirrors
+/// `nv_stx_transport::local_ipc::relay::SLOT_SIZE` (L2, which this L1 crate cannot name).
+pub const RELAY_SLOT_SIZE: u32 = 256 * 1024;
+/// The most slots a relay pool may have. Mirrors `nv_stx_transport::local_ipc::relay::MAX_SLOTS`.
+pub const MAX_RELAY_SLOTS: u32 = 1024;
+/// A relay window reference's encoded length (`LocalSlotRef`: slot u32, owner_gen u64, little-endian).
+pub const RELAY_SLOT_REF_LEN: usize = 12;
+/// (operator q44 R-E, the size band; XO ruling (ii), 8 November 2026, bounds pre-ruled from the arm64 run #40) The
+/// served lengths, in bytes, a `LocalRelay` GET is relayed for. Outside the band the relay loses to the inline path, so
+/// the worker serves inline and says so in `Accepted.served_inline`. #40 (arm64, R-E against main): 1 MiB +8.1 % c32,
+/// +1.5 % c1; 8 MiB +6.0 % c32, +1.2 % c1; 256 KiB neutral; 64 KiB and 64 MiB lose. Lengths between the measured sizes
+/// stay inline.
+pub const RELAY_BAND: core::ops::RangeInclusive<u64> = RELAY_BAND_MIN..=RELAY_BAND_MAX;
+/// The band's smallest served length: 1 MiB (#40).
+pub const RELAY_BAND_MIN: u64 = 1024 * 1024;
+/// The band's largest served length: 8 MiB (#40).
+pub const RELAY_BAND_MAX: u64 = 8 * 1024 * 1024;
 
 /// `ReserveCredits.op_class` codes (SEAM-08 0.5).
 pub const KNOWN_OP_CLASSES: core::ops::RangeInclusive<u32> = 1..=3;
 /// SEAM-09 `TransportKind::LocalIpc`.
 pub const TRANSPORT_LOCAL_IPC: u32 = 0x01;
-/// SEAM-09 `TransportKind` codes this release knows (0x01-0x09).
-pub const KNOWN_TRANSPORT_KINDS: core::ops::RangeInclusive<u32> = 1..=9;
+/// SEAM-09 `TransportKind::LocalRelay` (operator q44 R-E): a same-machine GET whose windows are slots of the session's
+/// bound relay pool, never inline bytes.
+pub const TRANSPORT_LOCAL_RELAY: u32 = 0x0A;
+/// SEAM-09 `TransportKind` codes this release knows (0x01-0x0A).
+pub const KNOWN_TRANSPORT_KINDS: core::ops::RangeInclusive<u32> = 1..=10;
 /// SEAM-09 `FabricProtection::LocalProcess`.
 pub const PROTECTION_LOCAL_PROCESS: u32 = 0x01;
 /// SEAM-09 `FabricProtection` codes this release knows (0x01-0x05).
@@ -673,6 +696,8 @@ pub enum ExecRequest<'a> {
     Dispatch(&'a px::Dispatch, TargetKind),
     /// EXEC 4.
     Reconcile(&'a px::Reconcile),
+    /// EXEC 5 (operator q44 R-E).
+    BindRelayPool(&'a px::BindRelayPool),
 }
 
 /// Checks a `REQUEST` body for the exec service (§3.4) and its exec body (§3.9-§3.10), on a session whose negotiated
@@ -682,6 +707,9 @@ pub enum ExecRequest<'a> {
 /// EXEC, including the reserved 5 `BROKER` (OD-RPC-18), is `METHOD_UNSUPPORTED` here: the META, LOAD and PEER bodies
 /// arrive with later slices.
 pub fn validate_envelope(e: &proto::Envelope, negotiated: FeatureSet) -> Result<ExecRequest<'_>> {
+    if e.service == service::EXEC && e.method == method::BIND_RELAY_POOL {
+        return validate_bind_relay_pool(e, negotiated).map(ExecRequest::BindRelayPool);
+    }
     if e.service != service::EXEC
         || !(method::RESERVE_CREDITS..=method::RECONCILE).contains(&e.method)
     {
@@ -762,6 +790,62 @@ pub fn validate_envelope(e: &proto::Envelope, negotiated: FeatureSet) -> Result<
         }
         _ => Err(ExecError::BodyMismatch),
     }
+}
+
+/// EXEC 5 `BindRelayPool` (operator q44 R-E): the session-level bind of the lb's GET relay pool. It requires feature bit
+/// 19 (within the negotiated set), carries no scope and no commit ID, and names a pool of 1..=[`MAX_RELAY_SLOTS`] slots
+/// of exactly [`RELAY_SLOT_SIZE`]; the other §3.4 header fields are checked as on every EXEC envelope.
+fn validate_bind_relay_pool(
+    e: &proto::Envelope,
+    negotiated: FeatureSet,
+) -> Result<&px::BindRelayPool> {
+    let required = e.required.map(FeatureSet::from).unwrap_or_default();
+    // SEAM-08 INV-RPC-05: required features within the negotiated set, and the bind relies on bit 19
+    if !required.is_subset_of(negotiated) || !required.contains(Feature::TRANSPORT_LOCAL_RELAY) {
+        return Err(ExecError::RequiredFeatureUnknown);
+    }
+    let ids = need(&e.ids, "ids")?;
+    id(&ids.request_id, "ids.request_id")?;
+    if ids.route_attempt == 0 {
+        return Err(ExecError::Zero {
+            field: "ids.route_attempt",
+        });
+    }
+    // SEAM-08 INV-RPC-08: delegation depth is 1
+    if ids.delegation_depth != 1 {
+        return Err(ExecError::DelegationDepth);
+    }
+    no_commit_id(ids)?;
+    // a session's pool belongs to no namespace: a scope here is a malformed bind
+    if e.scope.is_some() {
+        return Err(ExecError::Unexpected { field: "scope" });
+    }
+    if e.budget_ms == 0 {
+        return Err(ExecError::Zero { field: "budget_ms" });
+    }
+    if e.trace.len() != TRACE_LEN {
+        return Err(ExecError::Length { field: "trace" });
+    }
+    nonzero(e.config_generation, "config_generation")?;
+    if !e.ext.is_empty() {
+        return Err(ExecError::Unexpected { field: "ext" });
+    }
+    let Some(proto::envelope::Body::BindRelayPool(b)) = &e.body else {
+        return Err(ExecError::BodyMismatch);
+    };
+    if !(1..=MAX_RELAY_SLOTS).contains(&b.slots) {
+        return Err(ExecError::BadCode {
+            field: "slots",
+            code: b.slots,
+        });
+    }
+    if b.slot_size != RELAY_SLOT_SIZE {
+        return Err(ExecError::BadCode {
+            field: "slot_size",
+            code: b.slot_size,
+        });
+    }
+    Ok(b)
 }
 
 /// The §3.4 header checks every EXEC and META envelope passes (SEAM-08 0.7 §3.28): required features within the
@@ -1239,8 +1323,16 @@ pub fn validate_plan(p: &px::TransportPlan, kind: TargetKind) -> Result<()> {
         });
     }
     // SEAM-08 INV-RPC-04: no transport is substituted silently; a path this release does not serve is refused
-    if p.kind != TRANSPORT_LOCAL_IPC {
+    if p.kind != TRANSPORT_LOCAL_IPC && p.kind != TRANSPORT_LOCAL_RELAY {
         return Err(ExecError::TransportUnsupported { kind: p.kind });
+    }
+    // operator q44 R-E: relay slots carry GET windows only, each exactly one slot wide
+    if p.kind == TRANSPORT_LOCAL_RELAY
+        && (kind != TargetKind::Read || p.window_size != RELAY_SLOT_SIZE)
+    {
+        return Err(ExecError::Inconsistent {
+            rule: "local_relay is a GET plan of one slot per window",
+        });
     }
     if p.protection != PROTECTION_LOCAL_PROCESS {
         return Err(ExecError::Inconsistent {
@@ -1327,6 +1419,12 @@ pub fn validate_accepted(
             id(&a.commit_id, "commit_id")?;
             if a.head.is_some() {
                 return Err(ExecError::Unexpected { field: "head" });
+            }
+            // the relay band is a GET's (a PUT never has a LocalRelay plan)
+            if a.served_inline {
+                return Err(ExecError::Unexpected {
+                    field: "served_inline",
+                });
             }
         }
         TargetKind::Read => {
@@ -1445,6 +1543,49 @@ pub fn validate_event(e: &px::StreamEvent, window_size: u32) -> Result<()> {
         Event::WindowReleased(_) | Event::StreamEnd(_) => Ok(()),
         // the order across chunks is the worker's CompletePartList
         Event::CompleteParts(c) => validate_parts(&c.parts, 0, &CHUNK_PARTS).map(|_| ()),
+    }
+}
+
+/// Checks a `StreamEvent` on a `LocalRelay` GET stream (operator q44 R-E): a window names its slot, never carries
+/// bytes. A `WindowGrant` (lb to storage) names one 12-byte slot reference per entry; a `WindowPosted` (storage to lb)
+/// echoes one and holds 1..=[`RELAY_SLOT_SIZE`] bytes. Which slot and generation a post may name is the lb's ledger.
+pub fn validate_relay_event(e: &px::StreamEvent) -> Result<()> {
+    use px::stream_event::Event;
+    match need(&e.event, "event")? {
+        Event::WindowGrant(g) => {
+            if g.grants.is_empty() || g.grants.len() > MAX_GRANTS {
+                return Err(ExecError::Length { field: "grants" });
+            }
+            let mut seen = std::collections::BTreeSet::new();
+            for w in &g.grants {
+                if !seen.insert(w.window_seq) {
+                    return Err(ExecError::Inconsistent {
+                        rule: "window_seq unique",
+                    });
+                }
+                if w.remote_window.len() != RELAY_SLOT_REF_LEN {
+                    return Err(ExecError::Length {
+                        field: "remote_window",
+                    });
+                }
+            }
+            Ok(())
+        }
+        Event::WindowPosted(w) => {
+            if w.len == 0 || w.len > RELAY_SLOT_SIZE {
+                return Err(ExecError::Length { field: "len" });
+            }
+            if w.window.len() != RELAY_SLOT_REF_LEN {
+                return Err(ExecError::Length { field: "window" });
+            }
+            w.logical_offset
+                .checked_add(u64::from(w.len))
+                .map(|_| ())
+                .ok_or(ExecError::Inconsistent {
+                    rule: "logical_offset + len fits u64",
+                })
+        }
+        _ => validate_event(e, RELAY_SLOT_SIZE),
     }
 }
 
