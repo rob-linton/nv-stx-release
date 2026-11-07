@@ -6,6 +6,11 @@
 //!   console and its binding delegates the `dev` group; an unknown card is the concealed 404, a card without `dev` is
 //!   `CON_ACTION_NOT_DELEGATED`. The session is durable before the answer and starts `created`.
 //! - `GET /dev/v1/sessions`, `GET /dev/v1/sessions/{ds}` (console session).
+//! - `POST /dev/v1/sessions/{ds}/os-actions`, `GET …/os-actions` (console session): the SSH/OS actions the tooling
+//!   reports in a session (SEAM-23 §3.20.4 `OsActionRecord`): `inspect` or `restart` of a discovered unit on one of the
+//!   session's pinned cards (target confinement, §3.20.1: another card is `CON_TARGET_MISMATCH`). A missing or
+//!   expired session is the concealed 404. Each record is durable before the 201, numbered 1, 2, … in the session,
+//!   and starts unreconciled: reconciliation with the card's recovered host audit waits for the channel.
 //!
 //! Only the `pdk` role serves `/dev/v1` (SEAM-23 role table; OD-CON-25 (a)); any other role answers the concealed
 //! 404. Interim (PR body): no `start`/`stop`/`reset`/`reseed` yet: `start` pins each card's `development_epoch` from
@@ -23,7 +28,9 @@ use serde::{Deserialize, Serialize};
 
 use super::enroll::{Items, json, now_ms, parse, store_answer, valid_action};
 use super::{Answer, Console, entropy};
-use crate::store::{DevSession, DevSessionState, Enrollment, ROLE_PDK, Rec};
+use crate::store::{
+    DevSession, DevSessionState, Enrollment, OsAction, OsActionKind, ROLE_PDK, Rec,
+};
 
 /// The session collection.
 pub(crate) const DEV_SESSIONS_PATH: &str = "/dev/v1/sessions";
@@ -43,6 +50,12 @@ const MAX_RETAINED: usize = 4096;
 /// The session lifetime: default 8 h, at most 24 h, at least 1 min.
 const DEFAULT_TTL_S: u64 = 28_800;
 const TTL_S: std::ops::RangeInclusive<u64> = 60..=86_400;
+/// The OS-action collection under a session.
+pub(crate) const OS_ACTIONS_SUFFIX: &str = "/os-actions";
+/// OS actions per session.
+const MAX_OS_ACTIONS: usize = 1024;
+/// A unit name's length.
+const MAX_UNIT_LEN: usize = 256;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -230,6 +243,135 @@ pub(crate) fn get(ds: &str, console: &Console) -> Answer {
     }
     match console.store.read(|e| e.session(ds).map(view)) {
         Ok(Some(v)) => json(200, &v),
+        Ok(None) => Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None),
+        Err(_) => Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OsActionRequest {
+    card: String,
+    action: OsActionKind,
+    unit: String,
+}
+
+#[derive(Debug, Serialize)]
+struct OsActionView {
+    session_id: String,
+    seq: u32,
+    card: String,
+    action: OsActionKind,
+    unit: String,
+    at: Option<Rfc3339Millis>,
+    reconciled: bool,
+}
+
+fn os_action_view(x: &OsAction) -> OsActionView {
+    OsActionView {
+        session_id: x.session.clone(),
+        seq: x.seq,
+        card: x.card.clone(),
+        action: x.action,
+        unit: x.unit.clone(),
+        at: Rfc3339Millis::from_unix_millis(x.at_unix_ms),
+        reconciled: x.reconciled,
+    }
+}
+
+/// A systemd unit name: 1-256 bytes of `[A-Za-z0-9:_.@\\-]`.
+fn valid_unit(u: &str) -> bool {
+    (1..=MAX_UNIT_LEN).contains(&u.len())
+        && u.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b':' | b'_' | b'.' | b'@' | b'\\' | b'-')
+        })
+}
+
+/// `POST /dev/v1/sessions/{ds}/os-actions`.
+pub(crate) async fn report_os_action(
+    ds: &str,
+    body: &[u8],
+    session: &VerifiedSession,
+    console: &Arc<Console>,
+) -> Answer {
+    if !pdk(console) {
+        return Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None);
+    }
+    let Some(req) = parse::<OsActionRequest>(body) else {
+        return Answer::Problem(err::ERR_MALFORMED_MESSAGE, None);
+    };
+    let Ok(card) = NodeId::parse_text(&req.card) else {
+        return Answer::Problem(err::ERR_MALFORMED_MESSAGE, None);
+    };
+    if !valid_unit(&req.unit) {
+        return Answer::Problem(err::ERR_MALFORMED_MESSAGE, None);
+    }
+    let (c, ds, card, by, now) = (
+        Arc::clone(console),
+        ds.to_owned(),
+        card.to_text(),
+        session.principal_id.to_text(),
+        now_ms(),
+    );
+    let done = tokio::task::spawn_blocking(move || {
+        c.store.transact(|e: &Enrollment| {
+            let Some(x) = e.session(&ds).filter(|x| live(x, now)) else {
+                return Err(err::ERR_CONCEALED_NOT_FOUND);
+            };
+            // target confinement: only a card the session pinned
+            if !x.cards.contains(&card) {
+                return Err(con::CON_TARGET_MISMATCH);
+            }
+            let n = e.os_actions.iter().filter(|a| a.session == ds).count();
+            if n >= MAX_OS_ACTIONS {
+                return Err(err::ERR_LIMIT_EXCEEDED);
+            }
+            let rec = OsAction {
+                session: ds.clone(),
+                seq: u32::try_from(n + 1).map_err(|_| err::ERR_LIMIT_EXCEEDED)?,
+                card,
+                action: req.action,
+                unit: req.unit,
+                reported_by: by,
+                at_unix_ms: now,
+                reconciled: false,
+            };
+            let answer = os_action_view(&rec);
+            Ok((vec![Rec::OsAction(rec)], answer))
+        })
+    })
+    .await;
+    match done {
+        Ok(Ok(v)) => {
+            tracing::info!(
+                f.dev_session_id = %v.session_id,
+                f.seq = v.seq,
+                f.node_id = %v.card,
+                f.principal_id = %session.principal_id.to_text(),
+                "console: development session OS action recorded"
+            );
+            json(201, &v)
+        }
+        Ok(Err(e)) => store_answer(e, |code| Answer::Problem(code, None)),
+        Err(_) => Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None),
+    }
+}
+
+/// `GET /dev/v1/sessions/{ds}/os-actions`.
+pub(crate) fn os_actions(ds: &str, console: &Console) -> Answer {
+    if !pdk(console) {
+        return Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None);
+    }
+    match console.store.read(|e| {
+        e.session(ds).map(|_| {
+            e.os_actions
+                .iter()
+                .filter(|a| a.session == ds)
+                .map(os_action_view)
+                .collect::<Vec<_>>()
+        })
+    }) {
+        Ok(Some(items)) => json(200, &Items { items }),
         Ok(None) => Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None),
         Err(_) => Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None),
     }
