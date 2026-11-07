@@ -1398,30 +1398,59 @@ impl HostRegion {
     }
 
     /// Writes every byte of the region as `byte(offset)`: the source a PUT-by-RDMA_READ server reads (R3). Called before
-    /// the descriptor is handed out, so no server can be reading the region yet (`&mut self`: the only reference).
+    /// the descriptor is handed out, or between requests, so no server is reading the region (`&mut self`).
     pub fn fill(&mut self, byte: impl Fn(u64) -> u8) {
         let n = self.layout.size();
-        // SAFETY: ownership: our allocation, borrowed mutably through `&mut self`; bounds: exactly its size; aliasing:
-        // no server holds the descriptor yet and no other reference exists; lifetime: the borrow ends with this call.
-        let bytes = unsafe { core::slice::from_raw_parts_mut(self.buf, n) };
-        for (i, b) in (0u64..).zip(bytes.iter_mut()) {
-            *b = byte(i);
-        }
-        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        self.write_with(n, |bytes| {
+            for (i, b) in (0u64..).zip(bytes.iter_mut()) {
+                *b = byte(i);
+            }
+        });
     }
 
     /// A copy of the region's bytes, read after the server reported its writes complete.
     pub fn snapshot(&self) -> Vec<u8> {
-        let n = self.layout.size();
-        let mut out = vec![0u8; n];
-        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
-        // SAFETY: ownership: our allocation, copied into a fresh Vec; bounds: exactly its size; aliasing: the remote
-        // HCA's writes are complete when this is called (the test protocol), and `out` is distinct; lifetime: both
-        // live for the copy.
-        unsafe { core::ptr::copy_nonoverlapping(self.buf, out.as_mut_ptr(), n) };
+        let mut out = Vec::new();
+        self.read_with(self.layout.size(), |b| out.extend_from_slice(b));
         out
     }
+
+    /// Calls `f` with the region's first `n` bytes; `false` (and no call) when the region is shorter. For a client
+    /// between requests: a server's RDMA_WRITE into the region completed before the server answered (the cuObject
+    /// protocol), so nothing writes the bytes while `f` reads them.
+    pub fn read_with(&self, n: usize, f: impl FnOnce(&[u8])) -> bool {
+        if n > self.layout.size() {
+            return false;
+        }
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        // SAFETY: ownership: our allocation, borrowed shared through `&self`; bounds: `n` ≤ its size, checked above;
+        // aliasing: no server transfer is in flight between requests (the protocol), and the only writer
+        // (`write_with`) needs `&mut self`; lifetime: the borrow ends with this call.
+        f(unsafe { core::slice::from_raw_parts(self.buf, n) });
+        true
+    }
+
+    /// Calls `f` with the region's first `n` bytes to write; `false` (and no call) when the region is shorter. Only
+    /// while no request naming the region is in flight (`&mut self`; a server reads it only during a request).
+    pub fn write_with(&mut self, n: usize, f: impl FnOnce(&mut [u8])) -> bool {
+        if n > self.layout.size() {
+            return false;
+        }
+        // SAFETY: ownership: our allocation, borrowed mutably through `&mut self`; bounds: `n` ≤ its size, checked
+        // above; aliasing: no other reference exists and no server reads the region between requests; lifetime: the
+        // borrow ends with this call.
+        f(unsafe { core::slice::from_raw_parts_mut(self.buf, n) });
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        true
+    }
 }
+
+#[cfg(feature = "client")]
+// SAFETY: ownership: a HostRegion owns its verbs objects and its allocation outright, and they move with it;
+// bounds: none; aliasing: nothing is shared with another HostRegion, and libibverbs objects may be used from any
+// thread (rdma-core's verbs are thread-safe), one thread at a time here since HostRegion is not Sync; lifetime: Drop
+// releases them on whichever thread holds the value last.
+unsafe impl Send for HostRegion {}
 
 #[cfg(feature = "client")]
 impl Drop for HostRegion {

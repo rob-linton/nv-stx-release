@@ -2772,6 +2772,7 @@ dependencies = [
  "nv-stx-cp-010-compression",
  "nv-stx-cp-011-crypto-at-rest",
  "nv-stx-cp-012-ec",
+ "nv-stx-cuobject-rdma",
  "nv-stx-extension",
  "nv-stx-net",
  "nv-stx-provider-abi",

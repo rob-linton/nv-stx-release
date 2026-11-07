@@ -5,8 +5,14 @@
 //! s3-load --connect <ip:port> --host <tls name> --ca <pem> --creds <0600 file> --bucket <b>
 //!         --mode put|get|populate --size <bytes> [--objects N] [--concurrency N] [--seed N]
 //!         [--warmup-s S] [--windows N] [--window-s S] [--limit N] [--region R] [--health-path P]
-//!         [--health-probe head|canary] [--content random|compressible:<ratio>] --out <jsonl>
+//!         [--health-probe head|canary] [--content random|compressible:<ratio>]
+//!         [--cuobject <device>:<port>:<gid index>] --out <jsonl>
 //! ```
+//!
+//! `--cuobject` (RDMA R4, development-only; `host-attached-unqualified-client`) moves every body by RDMA: each worker
+//! registers one host region of `--size` bytes on that RDMA device (rdma-core, user level, no sudo) and sends its P-5
+//! descriptor as the signed `x-amz-rdma-token` (`driver::Target::direct`); read-back stays on TLS. Wire compatibility
+//! with NVIDIA's cuObjClient is a HYPOTHESIS.
 //!
 //! `--content` (default `random`) picks the object bytes (`s3load::data::Content`); the summary records it.
 //!
@@ -19,13 +25,55 @@
 #![forbid(unsafe_code)]
 #![allow(clippy::print_stdout, clippy::print_stderr)] // a CLI tool (SEAM-01 §3.11)
 
+use nv_stx_cuobject_rdma::{DEFAULT_DC_KEY, HostRegion};
 use nv_stx_scenarios::s3load::data::Content;
-use nv_stx_scenarios::s3load::driver::{self, Config, HealthProbe, Mode, Target};
+use nv_stx_scenarios::s3load::driver::{
+    self, Config, DirectRegion, DirectRegions, HealthProbe, Mode, Target,
+};
 use nv_stx_scenarios::s3load::tls;
 use nv_stx_scenarios::sigv4::Credentials;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::Duration;
+
+/// One worker's cuObject region: a DCT-backed host region (`nv_stx_cuobject_rdma::HostRegion`).
+struct Region(HostRegion);
+
+impl DirectRegion for Region {
+    fn descriptor(&self) -> &str {
+        self.0.descriptor()
+    }
+    fn read(&self, n: usize, f: &mut dyn FnMut(&[u8])) -> bool {
+        self.0.read_with(n, |b| f(b))
+    }
+    fn write(&mut self, n: usize, f: &mut dyn FnMut(&mut [u8])) -> bool {
+        self.0.write_with(n, |b| f(b))
+    }
+}
+
+/// `--cuobject DEVICE:PORT:GID_INDEX`: opens one region per worker, sized to the object (P-5 sizes are `u32`).
+fn regions(spec: &str) -> Result<DirectRegions, String> {
+    let mut it = spec.split(':');
+    let (Some(device), Some(port), Some(gid), None) = (it.next(), it.next(), it.next(), it.next())
+    else {
+        return Err(format!("--cuobject `{spec}` is not DEVICE:PORT:GID_INDEX"));
+    };
+    let port: u8 = port
+        .parse()
+        .map_err(|_| format!("--cuobject port `{port}`"))?;
+    let gid: u8 = gid
+        .parse()
+        .map_err(|_| format!("--cuobject GID index `{gid}`"))?;
+    let device = device.to_owned();
+    Ok(Arc::new(move |_worker, size| {
+        let size = u32::try_from(size)
+            .map_err(|_| format!("a cuObject region holds at most {} bytes (P-5)", u32::MAX))?;
+        HostRegion::open(&device, port, gid, size, DEFAULT_DC_KEY, 0)
+            .map(|r| Box::new(Region(r)) as Box<dyn DirectRegion>)
+            .map_err(|e| e.to_string())
+    }))
+}
 
 fn arg(a: &[String], n: &str) -> Option<String> {
     a.iter()
@@ -85,6 +133,7 @@ fn main() -> ExitCode {
                 Some("canary") => HealthProbe::Canary,
                 Some(v) => return Err(format!("--health-probe `{v}` is not head or canary")),
             },
+            direct: arg(&a, "--cuobject").as_deref().map(regions).transpose()?,
         };
         let c = Config {
             mode,
@@ -114,6 +163,7 @@ fn main() -> ExitCode {
         Ok(v) => v,
         Err(e) => return usage(&e),
     };
+    let t_direct = t.direct.is_some();
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -159,7 +209,8 @@ fn main() -> ExitCode {
     }
     lines.push(with_transport(serde_json::json!({
         "kind": "s3load.summary", "mode": format!("{:?}", c.mode).to_lowercase(), "size": c.size,
-        "concurrency": c.concurrency, "seed": c.seed, "content": c.content.to_string(), "credited_bytes": r.total.credited_bytes,
+        "concurrency": c.concurrency, "seed": c.seed, "content": c.content.to_string(), "cuobject": t_direct,
+        "credited_bytes": r.total.credited_bytes,
         "credited_objects": r.total.credited_objects, "refused": r.total.refused, "warmup_ops": r.warmup_ops,
         "late_ops": r.late_ops, "first_completion_ms": r.first_completion_ms, "connects": r.connects, "readback_checked": r.readback_checked, "readback_failed": r.readback_failed,
         "product_failure": r.product_failure,

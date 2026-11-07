@@ -48,6 +48,9 @@ nv-stx-alloc-count           = { workspace = true }
 aws-sdk-s3                   = { workspace = true }
 aws-smithy-http-client       = { workspace = true }
 aws-smithy-runtime-api       = { workspace = true }
+# RDMA R4 (examples/s3-load.rs `--cuobject`): the host regions of the cuObject client mode (`HostRegion`, feature
+# `client`, test tooling only). A dev-dependency, so no library, binary or release graph names the provider.
+nv-stx-cuobject-rdma         = { workspace = true, features = ["client"] }
 
 # the provider-cost microbenchmark is test tooling (D36 T2); `test = true` runs its unit tests (the line-rate view and
 # the paired CI) under `cargo test -p nv-stx-scenarios`
