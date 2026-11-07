@@ -601,15 +601,15 @@ pub(crate) fn client_error_cause(e: &tikv_client::Error) -> (&'static str, &'sta
         E::Canceled(_) => ("Canceled", ""),
         E::UndeterminedError(_) => ("UndeterminedError", ""),
         // F (vendor patch 0002): the plaintext dial gate's refusal keeps its reason as a fixed name (never the address)
-        E::InternalError { message } if message.starts_with(PLAINTEXT_REFUSAL) => {
+        E::InternalError { message } if message.contains(PLAINTEXT_REFUSAL) => {
             ("InternalError", "plaintext-non-loopback")
         }
         _ => ("Other", ""),
     }
 }
 
-/// The prefix of vendor patch 0002's refusal (`SecurityManager::default_channel`), a plaintext dial to a non-loopback
-/// address.
+/// The text of vendor patch 0002's refusal (`SecurityManager::default_channel`), a plaintext dial to a non-loopback
+/// address; the client's `internal_err!` puts `[file:line]: ` before it.
 const PLAINTEXT_REFUSAL: &str = "plaintext connection refused:";
 
 fn region_error_field(r: &tikv_client::ProtoRegionError) -> &'static str {
