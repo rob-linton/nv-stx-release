@@ -679,7 +679,7 @@ impl<C: MonotonicClock> Pipeline<C> {
             nv_stx_s3::adapter::ReceivedDigest::sha256(sha256),
             VALIDATED_FRAMING_LENGTH,
         )
-            .await
-            .map_err(exec_err)
+        .await
+        .map_err(exec_err)
     }
 }
