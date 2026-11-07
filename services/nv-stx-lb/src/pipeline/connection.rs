@@ -69,7 +69,7 @@ impl ConnOutcome {
 }
 
 /// A close that neither the client nor the keep-alive rules chose: the transport failed, a write or the head timed
-/// out, a stream aborted, or the lb could not go on. `client_closed`, `idle_timeout`, `request_cap` and
+/// out, a stream aborted, or the lb could not go on. `client_closed`, `client_eof`, `idle_timeout`, `request_cap` and
 /// `not_keep_alive` are ordinary ends; `head_held_bytes` is a refusal by design (SEAM-07 §3.3).
 fn abnormal(why: &str) -> bool {
     matches!(
@@ -327,6 +327,14 @@ fn refused_head(tls: Tls, answered: usize, e: &std::io::Error) -> ConnOutcome {
         return ConnOutcome::Closed {
             requests: answered,
             why: "head_held_bytes",
+        };
+    }
+    // the client's TCP end between requests without a TLS close_notify (rustls's UnexpectedEof): an ordinary end, as
+    // warp's 32 connections at the end of every run on nvstx-bench-x86 (7 November 2026), never a transport failure
+    if e.kind() == std::io::ErrorKind::UnexpectedEof {
+        return ConnOutcome::Closed {
+            requests: answered,
+            why: "client_eof",
         };
     }
     tracing::warn!(
