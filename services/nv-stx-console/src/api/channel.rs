@@ -31,7 +31,7 @@
 
 use std::collections::HashMap;
 use std::num::NonZeroU64;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -58,7 +58,7 @@ use nv_stx_types::id::{ChannelSessionId, NodeId};
 use rustls::pki_types::CertificateDer;
 use rustls::server::danger::ClientCertVerifier;
 use serde::Serialize;
-use tokio::sync::{Notify, oneshot};
+use tokio::sync::{Notify, OwnedSemaphorePermit, oneshot};
 use tokio::time::Instant;
 
 use super::{Console, REQUEST_DEADLINE, enroll, entropy, problem};
@@ -116,7 +116,34 @@ struct Live {
 /// (SEAM-23 INV-CON-43): opening one supersedes the older.
 pub(crate) struct Channels {
     heartbeat_ms: AtomicU64,
+    admit_ms: AtomicU64,
     live: Mutex<HashMap<String, Live>>,
+}
+
+/// A connection's admission state. Until one of its streams is admitted (R-C4 passed, 200 sent) the connection holds
+/// one of `console.api`'s connection permits and lives at most the admission deadline, so idle or refused
+/// unauthenticated connections cannot hold the listener's capacity. An admitted session returns the permit: sessions
+/// are bounded by the registered devices, one live session each (SEAM-23 INV-CON-43), and never starve the
+/// administrators' HTTP/1.1 connections.
+struct Admission {
+    admitted: AtomicBool,
+    permit: Mutex<Option<OwnedSemaphorePermit>>,
+}
+
+impl Admission {
+    fn admit(&self) {
+        self.admitted.store(true, Ordering::SeqCst);
+        let permit = self
+            .permit
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        drop(permit);
+    }
+
+    fn is_admitted(&self) -> bool {
+        self.admitted.load(Ordering::SeqCst)
+    }
 }
 
 /// The `channel` member of a registered-devices view (R-C8).
@@ -133,8 +160,22 @@ impl Channels {
     pub(crate) fn new() -> Self {
         Self {
             heartbeat_ms: AtomicU64::new(DEFAULT_HEARTBEAT_MS),
+            admit_ms: AtomicU64::new(
+                u64::try_from(REQUEST_DEADLINE.as_millis()).unwrap_or(u64::MAX),
+            ),
             live: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// How long an h2 connection may live before one of its streams is admitted ([`REQUEST_DEADLINE`]). Tests inject
+    /// a short one.
+    #[cfg(test)]
+    pub(crate) fn set_admit_ms(&self, ms: u64) {
+        self.admit_ms.store(ms.max(1), Ordering::Relaxed);
+    }
+
+    fn admit_deadline(&self) -> Duration {
+        Duration::from_millis(self.admit_ms.load(Ordering::Relaxed).max(1))
     }
 
     /// The heartbeat a new session gets (R-C5 default 30 000 ms). Tests inject a short one.
@@ -211,11 +252,20 @@ struct Peer {
     resumed: bool,
 }
 
-/// Serves one `h2` connection of `console.api` until its channel session ends or the client goes away.
+/// Serves one `h2` connection of `console.api` until its channel session ends or the client goes away. `permit` is
+/// the connection's `console.api` permit and `accepted` when it was accepted: with no admitted stream by the
+/// admission deadline, or after a refusal before any admission, the connection is closed ([`Admission`]).
 pub(crate) async fn serve_connection(
     tls: tokio_rustls::server::TlsStream<tokio::net::TcpStream>,
     console: Arc<Console>,
+    permit: OwnedSemaphorePermit,
+    accepted: Instant,
 ) {
+    let deadline = accepted + console.channels.admit_deadline();
+    let admission = Arc::new(Admission {
+        admitted: AtomicBool::new(false),
+        permit: Mutex::new(Some(permit)),
+    });
     let (_, conn) = tls.get_ref();
     let peer = Arc::new(Peer {
         chain: conn
@@ -226,7 +276,7 @@ pub(crate) async fn serve_connection(
     let mut builder = h2::server::Builder::new();
     builder.max_concurrent_streams(H2_MAX_STREAMS);
     let Ok(Ok(mut h2c)) =
-        tokio::time::timeout(REQUEST_DEADLINE, builder.handshake::<_, Bytes>(tls)).await
+        tokio::time::timeout_at(deadline, builder.handshake::<_, Bytes>(tls)).await
     else {
         return;
     };
@@ -241,11 +291,18 @@ pub(crate) async fn serve_connection(
                         Arc::clone(&peer),
                         Arc::clone(&console),
                         Arc::clone(&done),
+                        Arc::clone(&admission),
                     ));
                 }
                 _ => return,
             },
             () = done.notified() => break,
+            // no stream admitted by the deadline: closed (an idle or slow client never keeps the permit)
+            () = tokio::time::sleep_until(deadline), if !admission.is_admitted() => {
+                if !admission.is_admitted() {
+                    return;
+                }
+            }
         }
     }
     // the session ended: its last frame is queued with END_STREAM; let it go out, then close the connection
@@ -277,11 +334,16 @@ async fn stream(
     peer: Arc<Peer>,
     console: Arc<Console>,
     done: Arc<Notify>,
+    admission: Arc<Admission>,
 ) {
     let admitted = match admit(&req, &peer, &console) {
         Ok(a) => a,
         Err(code) => {
             refuse(&mut respond, code);
+            // a refusal before any admission ends the connection (its answer goes out first)
+            if !admission.is_admitted() {
+                done.notify_one();
+            }
             return;
         }
     };
@@ -297,6 +359,7 @@ async fn stream(
     let Ok(send) = respond.send_response(ok, false) else {
         return;
     };
+    admission.admit();
     session(req.into_body(), send, &admitted, &console).await;
     done.notify_one();
 }

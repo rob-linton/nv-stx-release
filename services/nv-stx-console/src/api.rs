@@ -12,7 +12,8 @@
 //! - Framing: one HTTP/1.1 request per connection (ALPN `http/1.1`), the head and the body at most 16 KiB each,
 //!   `Content-Length` only; a request or handshake over [`REQUEST_DEADLINE`] is closed. At most [`MAX_CONNECTIONS`]
 //!   connections (SEAM-12 §3.21 `mgmt` row). A connection that negotiates ALPN `h2` carries the card channel only
-//!   ([`channel`], S1.9 C1b-1): its session outlives the deadline, and it holds one of the connection permits.
+//!   ([`channel`], S1.9 C1b-1): until a channel stream is admitted it holds one of the connection permits and is
+//!   closed at the deadline or after a refusal; an admitted session returns its permit and outlives the deadline.
 //!
 //! Residuals of slice 1 (PR body): logout, refresh and session listing; login and session audit (SEAM-18 path C1, the
 //! `con.*`/`mgt.session.*` kinds); `must_change` is not enforced; the throttle's source key is the interim peer-address
@@ -320,9 +321,9 @@ pub(crate) async fn serve(listener: TcpListener, acceptor: TlsAcceptor, console:
         };
         let (acceptor, console) = (acceptor.clone(), Arc::clone(&console));
         tokio::spawn(async move {
-            let _permit = permit;
-            // one deadline for the handshake and an HTTP/1.1 request, as before; a channel session outlives it
-            let deadline = tokio::time::Instant::now() + REQUEST_DEADLINE;
+            // one deadline for the handshake and an HTTP/1.1 request, as before; an admitted channel session outlives it
+            let accepted = tokio::time::Instant::now();
+            let deadline = accepted + REQUEST_DEADLINE;
             // TLS 1.3 only, ALPN required (tls.console); a failed handshake is closed
             let Ok(Ok(mut tls)) = tokio::time::timeout_at(deadline, acceptor.accept(tcp)).await
             else {
@@ -330,9 +331,10 @@ pub(crate) async fn serve(listener: TcpListener, acceptor: TlsAcceptor, console:
             };
             // SEAM-23 OD-CON-02: h2 carries the card channel route only (§3.8 default binding, S1.9 C1b-1)
             if tls.get_ref().1.alpn_protocol() == Some(b"h2".as_slice()) {
-                channel::serve_connection(tls, console).await;
+                channel::serve_connection(tls, console, permit, accepted).await;
                 return;
             }
+            let _permit = permit;
             let _ = tokio::time::timeout_at(deadline, respond(&mut tls, peer, &console)).await;
         });
     }

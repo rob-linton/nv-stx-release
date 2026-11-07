@@ -628,3 +628,89 @@ fn channel_a_silent_card_is_closed_after_three_heartbeats() {
         await_state(&b.http, b.addr, &b.token, &card.node, "disconnected").await;
     });
 }
+
+/// A raw h2 connection to `addr` over `c`: the request handle (kept so the client never closes first) and the
+/// connection task, which ends when the console closes the connection.
+async fn raw_h2(
+    c: &tokio_rustls::TlsConnector,
+    addr: SocketAddr,
+) -> (h2::client::SendRequest<Bytes>, tokio::task::JoinHandle<()>) {
+    let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let tls = c
+        .connect(ServerName::try_from("localhost").unwrap(), tcp)
+        .await
+        .unwrap();
+    let (h2c, conn) = h2::client::handshake(tls).await.unwrap();
+    let task = tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    (h2c, task)
+}
+
+/// Review HIGH-1 (C1b-1): an h2 connection with no admitted stream holds a `console.api` permit only until the
+/// admission deadline, and a refusal before any admission ends its connection at once; an admitted session returns
+/// its permit and outlives the deadline (the paired allow).
+#[test]
+fn channel_an_unadmitted_connection_is_closed_and_an_admitted_session_outlives_the_deadline() {
+    rt().block_on(async {
+        let b = bed("chan-admit").await;
+        b.console.channels.set_heartbeat_ms(5_000);
+        let anon = h2_client(&b.server_cert, None);
+
+        // DENY: an idle unauthenticated h2 connection (preface and SETTINGS, no request) is closed at the deadline
+        b.console.channels.set_admit_ms(400);
+        let (idle, task) = raw_h2(&anon, b.addr).await;
+        let closed = tokio::time::timeout(Duration::from_secs(3), task).await;
+        assert!(
+            closed.is_ok(),
+            "an idle unauthenticated h2 connection outlived the deadline"
+        );
+        drop(idle);
+
+        // DENY: a refused request (no client certificate: 401) ends its connection well inside a long deadline
+        b.console.channels.set_admit_ms(30_000);
+        let (h2c, task) = raw_h2(&anon, b.addr).await;
+        let mut h2c = h2c.ready().await.unwrap();
+        let card = Card::new(&b.console, 0x71, 1);
+        let req = http::Request::builder()
+            .method("POST")
+            .uri(format!(
+                "https://localhost:{}/v1/system/registered-devices/{}/channel",
+                b.addr.port(),
+                card.node.to_text()
+            ))
+            .header("content-type", CHANNEL_CONTENT_TYPE)
+            .header(BINDING_GENERATION_HEADER, "1")
+            .header(CREDENTIAL_GENERATION_HEADER, "1")
+            .body(())
+            .unwrap();
+        let (resp, _) = h2c.send_request(req, true).unwrap();
+        let resp = tokio::time::timeout(Duration::from_secs(5), resp)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 401);
+        let closed = tokio::time::timeout(Duration::from_secs(3), task).await;
+        assert!(closed.is_ok(), "a refused connection stayed open");
+        drop(h2c);
+
+        // ALLOW: an admitted session is still served after the deadline has passed
+        b.console.channels.set_admit_ms(1_500);
+        let c = h2_client(&b.server_cert, card.certified(card.chain.clone()));
+        let (st, s, _) = open(&c, b.addr, &card.node, 1).await.expect("h2 session");
+        assert_eq!(st, 200);
+        let mut s = s.unwrap();
+        handshake(&mut s, &hello(&card, b.console_id, 1, BINDING)).await;
+        tokio::time::sleep(Duration::from_millis(3_000)).await;
+        s.send(FrameType::Ping, b"post-ddl");
+        let (fh, body) = tokio::time::timeout(Duration::from_secs(2), s.next_non_ping())
+            .await
+            .unwrap()
+            .expect("PONG after the deadline");
+        assert_eq!(
+            (fh.frame_type, body.as_slice()),
+            (FrameType::Pong, &b"post-ddl"[..])
+        );
+        await_state(&b.http, b.addr, &b.token, &card.node, "connected").await;
+    });
+}
