@@ -1,7 +1,11 @@
 //! `nv-stx-node`: the single-process lb + storage deployment profile (B5, phase 1;
 //! `PLANS/implementation/notes/B5-single-process-node.md`). Opt-in, never the default; the split binaries stay.
 //!
-//! `nv-stx-node --lb-config <lb.json> --storage-config <storage.json> --run-dir <dir>` runs storage, then the lb, in
+//! It starts only with `--opt-in single-process` (XO ruling closing q31, 7 November 2026): never the default, and never
+//! for a confidential or multi-tenant posture, because lb and storage then share one address space.
+//!
+//! `nv-stx-node --lb-config <lb.json> --storage-config <storage.json> --run-dir <dir> --opt-in single-process` runs
+//! storage, then the lb, in
 //! this one process. Phase 1 keeps the transport: the lb dials storage's `rpc.sock` exactly as in the split profile, so
 //! every storage check (the HELLO and `verify_lb`, the session keys, `exec::admit`, the permit, the CRCs) runs on the
 //! same bytes. Each half reports to its own notification socket in `<run-dir>`; the node sends one `READY=1` to the
@@ -26,30 +30,51 @@ const STORAGE_READY_BUDGET: Duration = Duration::from_secs(300);
 /// One poll of a half's notification socket.
 const POLL: Duration = Duration::from_millis(200);
 
+/// The one value of `--opt-in`: the operator's explicit choice of this profile (XO ruling closing q31, 7 November
+/// 2026). The split profile is the default; this one never starts without it.
+const OPT_IN: &str = "single-process";
+
 struct Args {
     lb_config: OsString,
     storage_config: OsString,
     run_dir: PathBuf,
 }
 
-fn parse(args: impl IntoIterator<Item = OsString>) -> Option<Args> {
-    let (mut lb, mut st, mut run) = (None, None, None);
+/// Why the arguments were refused.
+#[derive(Debug, PartialEq, Eq)]
+enum Refused {
+    /// A missing, repeated, unknown or valueless flag.
+    Usage,
+    /// The flags are well formed but `--opt-in single-process` is absent or names another value.
+    NoOptIn,
+}
+
+fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Args, Refused> {
+    let (mut lb, mut st, mut run, mut opt) = (None, None, None, None);
     let mut it = args.into_iter();
     while let Some(flag) = it.next() {
         let slot = match flag.to_str() {
             Some("--lb-config") => &mut lb,
             Some("--storage-config") => &mut st,
             Some("--run-dir") => &mut run,
-            _ => return None,
+            Some("--opt-in") => &mut opt,
+            _ => return Err(Refused::Usage),
         };
-        if slot.replace(it.next()?).is_some() {
-            return None;
+        if slot.replace(it.next().ok_or(Refused::Usage)?).is_some() {
+            return Err(Refused::Usage);
         }
     }
-    Some(Args {
-        lb_config: lb?,
-        storage_config: st?,
-        run_dir: PathBuf::from(run?),
+    let (Some(lb), Some(st), Some(run)) = (lb, st, run) else {
+        return Err(Refused::Usage);
+    };
+    // B5 (q31): opt-in only, never the default, never for a confidential or multi-tenant posture
+    if opt.as_deref() != Some(OsStr::new(OPT_IN)) {
+        return Err(Refused::NoOptIn);
+    }
+    Ok(Args {
+        lb_config: lb,
+        storage_config: st,
+        run_dir: PathBuf::from(run),
     })
 }
 
@@ -178,14 +203,25 @@ fn nv_stx_runtime_notify() -> Option<nv_stx_runtime::notify::Notifier> {
 }
 
 fn main() -> ExitCode {
-    let Some(args) = parse(std::env::args_os().skip(1)) else {
-        tracing::error!(
-            rule = "usage",
-            "nv-stx-node takes `--lb-config <path> --storage-config <path> --run-dir <dir>`"
-        );
-        return ExitCode::from(EXIT_USAGE);
-    };
-    ExitCode::from(run(args))
+    match parse(std::env::args_os().skip(1)) {
+        Ok(args) => ExitCode::from(run(args)),
+        Err(Refused::Usage) => {
+            tracing::error!(
+                rule = "usage",
+                "nv-stx-node takes `--lb-config <path> --storage-config <path> --run-dir <dir> --opt-in single-process`"
+            );
+            ExitCode::from(EXIT_USAGE)
+        }
+        Err(Refused::NoOptIn) => {
+            tracing::error!(
+                rule = "opt-in",
+                "the single-process profile starts only with `--opt-in single-process`: it shares one address space \
+                 between lb and storage, so it is never the default and never for a confidential or multi-tenant \
+                 posture; run nv-stx-lb and nv-stx-storage for the split profile"
+            );
+            ExitCode::from(EXIT_USAGE)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -193,21 +229,28 @@ mod tests {
     #![allow(clippy::unwrap_used, reason = "test module; SEAM-01 §3.11")]
     use super::*;
 
-    fn p(a: &[&str]) -> Option<Args> {
+    fn p(a: &[&str]) -> Result<Args, Refused> {
         parse(a.iter().map(OsString::from))
     }
 
+    const FLAGS: [&str; 6] = [
+        "--lb-config",
+        "a",
+        "--storage-config",
+        "b",
+        "--run-dir",
+        "c",
+    ];
+
+    fn with(extra: &[&'static str]) -> Vec<&'static str> {
+        FLAGS.iter().copied().chain(extra.iter().copied()).collect()
+    }
+
     #[test]
-    fn the_three_flags_are_required_once_each() {
-        const ALL: [&str; 6] = [
-            "--lb-config",
-            "a",
-            "--storage-config",
-            "b",
-            "--run-dir",
-            "c",
-        ];
-        const REORDERED: [&str; 6] = [
+    fn the_flags_are_required_once_each() {
+        const REORDERED: [&str; 8] = [
+            "--opt-in",
+            "single-process",
             "--run-dir",
             "c",
             "--lb-config",
@@ -215,24 +258,28 @@ mod tests {
             "--storage-config",
             "b",
         ];
-        const REPEATED: [&str; 8] = [
-            "--lb-config",
-            "a",
-            "--lb-config",
-            "a",
-            "--storage-config",
-            "b",
-            "--run-dir",
-            "c",
-        ];
-        assert!(p(&ALL).is_some());
+        assert!(p(&with(&["--opt-in", "single-process"])).is_ok());
         // order is free
-        assert!(p(&REORDERED).is_some());
+        assert!(p(&REORDERED).is_ok());
         // a missing flag, a repeated flag, an unknown flag and a flag without a value are usage errors
-        assert!(p(&["--lb-config", "a", "--storage-config", "b"]).is_none());
-        assert!(p(&REPEATED).is_none());
-        assert!(p(&["--config", "a"]).is_none());
-        assert!(p(&["--lb-config", "a", "--storage-config", "b", "--run-dir"]).is_none());
+        let usage = |a: &[&str]| matches!(p(a), Err(Refused::Usage));
+        assert!(usage(&["--lb-config", "a", "--storage-config", "b", "--opt-in", "single-process"]));
+        assert!(usage(&with(&["--lb-config", "a", "--opt-in", "single-process"])));
+        assert!(usage(&with(&["--config", "a"])));
+        assert!(usage(&with(&["--opt-in"])));
+        assert!(usage(&with(&["--opt-in", "single-process", "--opt-in", "single-process"])));
+    }
+
+    #[test]
+    fn the_profile_does_not_start_without_the_explicit_opt_in() {
+        // DENY: the three configuration flags alone, or an opt-in naming anything else, never select the profile
+        assert!(matches!(p(&FLAGS), Err(Refused::NoOptIn)));
+        for other in ["", "yes", "true", "1", "Single-Process", "single-process ", "split"] {
+            assert!(matches!(p(&with(&["--opt-in", other])), Err(Refused::NoOptIn)), "{other:?}");
+        }
+        // ALLOW: the exact opt-in
+        let a = p(&with(&["--opt-in", "single-process"])).unwrap();
+        assert_eq!((a.lb_config, a.storage_config, a.run_dir), ("a".into(), "b".into(), PathBuf::from("c")));
     }
 
     #[test]
