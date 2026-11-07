@@ -5,11 +5,15 @@
 //!   record the packages store journals. At most [`MAX_KEPT`] operations are kept in memory (the oldest terminal one
 //!   goes first); compaction of `0x0040` is a residual (no compactor caller yet, as `0x0031`).
 //! - **Corruption.** A record that does not decode, or breaks the fold (S6-R13), is refused and logged; its operation
-//!   is not served (SEAM-17 INV-MGT-32: never "latest wins").
+//!   is not served (SEAM-17 INV-MGT-32: never "latest wins"). S6-R18: an undecodable record whose key 1 still names
+//!   the operation marks it corrupt (one `error!`): never reconciled or appended to, left out of the list, its GET a
+//!   500 to one who may see it (never an older rev), and its upload mints no new operation. S6-R18b: a record that names no
+//!   operation makes the store unreadable for the life of the process (one `error!`): every operations GET is a 500
+//!   to any session, and nothing is reconciled, appended or minted.
 //! - **Mint.** Only [`mint`]: one `OperationId::generate` from the agent's CSPRNG per operation, never derived from the
 //!   request, the upload ID or the Idempotency-Key (nv-stx ruling (a)).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use nv_stx_journal::frame::Frame;
 use nv_stx_mgmt_api::operation::{
@@ -36,8 +40,12 @@ pub(crate) type Entry = (u16, u16, Vec<u8>);
 #[derive(Debug, Default)]
 pub(crate) struct OperationStore {
     ops: BTreeMap<OperationId, OperationFold>,
-    /// Operations whose records broke the fold: never served, later records refused.
-    corrupt: BTreeSet<OperationId>,
+    /// Operations whose records broke the fold or did not decode (S6-R18): never served, reconciled or appended to;
+    /// each with the initiator and target of its last decodable rev, when it had one.
+    corrupt: BTreeMap<OperationId, Option<(PrincipalId, String)>>,
+    /// A `0x0040` record named no operation (S6-R18b): for the life of this process every operations GET is a 500,
+    /// and nothing is reconciled, appended or minted.
+    unreadable: bool,
 }
 
 impl OperationStore {
@@ -52,30 +60,69 @@ impl OperationStore {
                 Ok(rec) => {
                     s.apply(rec);
                 }
-                Err(e) => {
-                    tracing::warn!(f.seq = f.seq, error = %e, "operations: a 0x0040 record does not decode; it is refused");
-                }
+                // S6-R18: key 1 still names the operation, which is corrupt from here on
+                Err(e) => match op::operation_id_of(&f.payload) {
+                    Some(id) => s.mark_corrupt(id, &e.to_string()),
+                    // S6-R18b: the whole store is unreadable for the life of this process, logged once
+                    None if !s.unreadable => {
+                        s.unreadable = true;
+                        tracing::error!(f.seq = f.seq, error = %e, "operations: a 0x0040 record names no operation; the operations store is unreadable: nothing is served, reconciled, appended or minted until restart");
+                    }
+                    None => {}
+                },
             }
         }
         s.trim();
         s
     }
 
+    /// Marks `id` corrupt (S6-R18), logged once with its operation_id; its last decodable rev leaves the store.
+    fn mark_corrupt(&mut self, id: OperationId, error: &str) {
+        if self.corrupt.contains_key(&id) {
+            return;
+        }
+        let last = self.get(&id).map(|r| (r.initiated_by, r.target.clone()));
+        tracing::error!(f.operation_id = %id.to_text(), error = %error, "operations: a 0x0040 record is corrupt; the operation is not served, reconciled or appended to");
+        self.ops.remove(&id);
+        self.corrupt.insert(id, last);
+    }
+
     /// Applies the next record of its operation; `false` (logged) when the fold refuses it.
     pub(crate) fn apply(&mut self, rec: OperationRecord) -> bool {
         let id = rec.operation_id;
-        if self.corrupt.contains(&id) {
+        if self.corrupt.contains_key(&id) {
             return false;
         }
+        let last = self
+            .get(&id)
+            .map(|r| (r.initiated_by, r.target.clone()))
+            .or_else(|| Some((rec.initiated_by, rec.target.clone())));
         let fold = self.ops.entry(id).or_default();
         if let Err(e) = fold.apply(rec) {
-            tracing::warn!(f.operation_id = %id.to_text(), error = %e, "operations: a 0x0040 record breaks the fold; the operation is not served");
+            tracing::error!(f.operation_id = %id.to_text(), error = %e, "operations: a 0x0040 record breaks the fold; the operation is not served");
             self.ops.remove(&id);
-            self.corrupt.insert(id);
+            self.corrupt.insert(id, last);
             return false;
         }
         self.trim();
         true
+    }
+
+    /// `Some(initiator of its last decodable rev)` when `id` is corrupt (S6-R18).
+    pub(crate) fn corrupt_initiator(&self, id: &OperationId) -> Option<Option<PrincipalId>> {
+        self.corrupt.get(id).map(|l| l.as_ref().map(|(p, _)| *p))
+    }
+
+    /// Whether a corrupt operation acts on `target` (S6-R18: its upload mints no new operation).
+    pub(crate) fn is_corrupt_target(&self, target: &str) -> bool {
+        self.corrupt
+            .values()
+            .any(|l| l.as_ref().is_some_and(|(_, t)| t == target))
+    }
+
+    /// Whether a `0x0040` record named no operation (S6-R18b: the store is unreadable for the life of this process).
+    pub(crate) fn unreadable(&self) -> bool {
+        self.unreadable
     }
 
     /// The current record of `id`.

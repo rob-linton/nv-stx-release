@@ -524,7 +524,7 @@ fn upload_complete_creates_one_operation_served_across_a_restart() {
         let other = PrincipalId::from_bytes([0x5a; 16]).unwrap();
         let op_id = OperationId::parse_text(&op).unwrap();
         assert!(p.operation(other, false, &op_id).is_none());
-        assert!(p.operations(other, false).is_empty());
+        assert!(p.operations(other, false).unwrap().is_empty());
         assert!(p.operation(other, true, &op_id).is_some());
         // ALLOW over HTTP: the claim's restricted session is not node.admin but is the initiator's own principal (the
         // claim's `admin` account), so the initiator filter shows it its operation; another principal's DENY is the
@@ -615,6 +615,265 @@ fn a_restart_leaves_an_unsettled_operation_awaiting_reconciliation() {
     assert_eq!(op_frames(&h).len(), 2);
     let admin = login(&h);
     assert_eq!(op_ids(&h, &admin), vec![op]);
+}
+
+/// The journal's `0x0040` records whose key 1 names `id`, decodable or not.
+fn op_records_of(h: &Arc<ClaimHost>, id: &OperationId) -> usize {
+    use nv_stx_mgmt_api::operation as op;
+    let p = h.packages.as_ref().unwrap();
+    let j = p.journal.lock().unwrap();
+    j.frames()
+        .iter()
+        .filter(|f| {
+            f.record_type == op::RECORD_TYPE && op::operation_id_of(&f.payload) == Some(*id)
+        })
+        .count()
+}
+
+/// S1.6 S6-R18 amended (MED-1, XO 8 Nov: "a defined error state, never an older revision"). DENY: operation A has a
+/// valid running rev 1 and then an undecodable rev 2 (the same payload framed as payload_version 2, key 1 still A's
+/// ID); after a restart node.admin's GET of A is 500 `ERR_INTERNAL` whose body is not the rev 1 operation, A is absent
+/// from the list, its initiator (the store check) gets the error and another principal the concealed 404, and start
+/// journals no new `0x0040` record for A (no reconciliation of a corrupt operation). ALLOW: a valid running operation
+/// B in the same journal is still reconciled (rev 2 `awaiting_reconciliation`), listed and served (200).
+#[test]
+fn a_corrupt_operation_is_an_error_never_an_older_rev() {
+    let d = tmp("operations-corrupt");
+    let initiator = PrincipalId::from_bytes([0x5a; 16]).unwrap();
+    let epoch = nv_stx_types::generation::DevelopmentEpoch::new(1).unwrap();
+    let mint = |b: u8| {
+        ops::mint(
+            &PackageUploadId::from_bytes([b; 16]).unwrap(),
+            initiator,
+            None,
+            epoch,
+            NOW_MS,
+        )
+        .unwrap()
+    };
+    let (a, b) = (mint(0x21), mint(0x22));
+    {
+        let h = host(&d.0, card_facts());
+        let _ = tokens(&h);
+        let p = h.packages.as_ref().unwrap();
+        let mut journal = p.journal.lock().unwrap();
+        let (ty, version, payload) = ops::entry(&a).unwrap();
+        assert_eq!(version, 1);
+        journal
+            .append_batch(&[(ty, version, payload.clone())])
+            .unwrap();
+        journal.append_batch(&[ops::entry(&b).unwrap()]).unwrap();
+        // A's rev 2: undecodable (payload_version 2), but key 1 still names A
+        assert!(nv_stx_mgmt_api::operation::decode_operation_record(&payload, 2).is_err());
+        journal.append_batch(&[(ty, 2, payload)]).unwrap();
+    }
+    let h = host(&d.0, card_facts());
+    let admin = login(&h);
+    let (a_id, b_id) = (a.operation_id, b.operation_id);
+    // DENY: node.admin gets the defined error, never the rev 1 operation
+    let (s, body) = op_get(&h, Some(&admin), &a_id.to_text());
+    assert_eq!(s, 500, "{body}");
+    assert_eq!(detail(&body), "ERR_INTERNAL", "{body}");
+    let v = json(&body);
+    assert!(
+        v.get("state").is_none() && v.get("kind").is_none() && v.get("target").is_none(),
+        "{body}"
+    );
+    assert!(!body.contains("running"), "{body}");
+    // DENY: the list lacks A; start journalled nothing for A (rev 1 and the corrupt rev 2 only)
+    assert!(!op_ids(&h, &admin).contains(&a_id.to_text()));
+    assert_eq!(op_records_of(&h, &a_id), 2);
+    let p = h.packages.as_ref().unwrap();
+    assert!(
+        p.operations(initiator, true)
+            .unwrap()
+            .iter()
+            .all(|r| r.operation_id != a_id)
+    );
+    // the initiator of A's last decodable rev gets the error; any other non-admin the concealed 404 (None)
+    assert!(matches!(
+        p.operation(initiator, false, &a_id),
+        Some(Err(()))
+    ));
+    let other = PrincipalId::from_bytes([0x5b; 16]).unwrap();
+    assert!(p.operation(other, false, &a_id).is_none());
+    assert!(matches!(p.operation(other, true, &a_id), Some(Err(()))));
+    // ALLOW: B is reconciled once (its session is gone), listed and served
+    assert_eq!(op_records_of(&h, &b_id), 2);
+    let (s, body) = op_get(&h, Some(&admin), &b_id.to_text());
+    assert_eq!(s, 200, "{body}");
+    assert_eq!(json(&body)["state"], "awaiting_reconciliation", "{body}");
+    assert_eq!(op_ids(&h, &admin), vec![b_id.to_text()]);
+    drop(h);
+    // a second restart: still the error for A, still nothing appended for A or B
+    let h = host(&d.0, card_facts());
+    let admin = login(&h);
+    assert_eq!(op_get(&h, Some(&admin), &a_id.to_text()).0, 500);
+    assert_eq!((op_records_of(&h, &a_id), op_records_of(&h, &b_id)), (2, 2));
+}
+
+/// Every `0x0040` record in the journal, decodable or not.
+fn op_record_count(h: &Arc<ClaimHost>) -> usize {
+    use nv_stx_mgmt_api::operation as op;
+    let p = h.packages.as_ref().unwrap();
+    let j = p.journal.lock().unwrap();
+    j.frames()
+        .iter()
+        .filter(|f| f.record_type == op::RECORD_TYPE)
+        .count()
+}
+
+/// `POST .../complete` with the response head: (status, head, body).
+fn complete_with_head(h: &Arc<ClaimHost>, token: &str, id: &str) -> (u16, String, String) {
+    ask(
+        h,
+        request(
+            "POST",
+            &format!("{UPLOADS_PATH}/{id}/complete"),
+            Some(token),
+            "idempotency-key: ik_complete_0123456789\r\n",
+            b"",
+        ),
+    )
+}
+
+/// Asserts a 202 complete names no operation (no body `operation_id`, no `Location`), and that the settled session
+/// names none either.
+fn completes_without_an_operation(h: &Arc<ClaimHost>, token: &str, id: &str) {
+    let (s, head, b) = complete_with_head(h, token, id);
+    assert_eq!(s, 202, "{b}");
+    assert!(json(&b)["operation_id"].is_null(), "{b}");
+    assert!(
+        !head.to_ascii_lowercase().contains("\r\nlocation:"),
+        "{head}"
+    );
+    let v = settled(h, token, id);
+    assert!(v["operation_id"].is_null(), "{v}");
+}
+
+/// Reserves an upload session and sends all of `artifact` without completing it; returns its ID.
+fn received(h: &Arc<ClaimHost>, token: &str, key: &str, body: &[u8], artifact: &[u8]) -> String {
+    let id = reserved(h, token, key, body);
+    let half = artifact.len() / 2;
+    assert_eq!(put(h, token, &id, 0, &artifact[..half], None).0, 200);
+    let (s, b) = put(h, token, &id, half, &artifact[half..], None);
+    assert_eq!(s, 200, "{b}");
+    id
+}
+
+/// S1.6 S6-R18b (owner, 8 Nov; S6f review MED-1). DENY: the journal holds a valid operation A (rev 1 running, rev 2
+/// succeeded), then one `0x0040` record whose payload is not CBOR, so its key 1 names no operation. After a restart the
+/// store is unreadable: node.admin's GET of A is 500 `ERR_INTERNAL` whose body is neither A's running nor its succeeded
+/// state, an unknown ID is the same 500, no session is still the 401, the list is 500 (store check: for a non-admin
+/// too), start appends no `0x0040` record, and a new upload's complete answers 202 with no `operation_id` and no
+/// `Location`, adding no `0x0040` record through verification. ALLOW: the same journal before the bad record serves A
+/// as 200 succeeded.
+#[test]
+fn an_unreadable_operations_store_fails_closed() {
+    use nv_stx_mgmt_api::operation as op;
+    let d = tmp("operations-unreadable");
+    let artifact = fixture("valid-signed-fixture.nvx");
+    let body = reservation("core", "0.3.0", SIGNED_DIGEST, artifact.len());
+    let initiator = PrincipalId::from_bytes([0x5a; 16]).unwrap();
+    let a = ops::mint(
+        &PackageUploadId::from_bytes([0x21; 16]).unwrap(),
+        initiator,
+        None,
+        nv_stx_types::generation::DevelopmentEpoch::new(1).unwrap(),
+        NOW_MS,
+    )
+    .unwrap();
+    let a2 = ops::next(&a, OperationState::Succeeded, None, NOW_MS + 1);
+    let a_id = a.operation_id.to_text();
+    let id = {
+        let h = host(&d.0, card_facts());
+        let (_, admin) = tokens(&h);
+        let id = received(&h, &admin, "ik_unreadable_0123456789", &body, &artifact);
+        let p = h.packages.as_ref().unwrap();
+        let mut journal = p.journal.lock().unwrap();
+        journal.append_batch(&[ops::entry(&a).unwrap()]).unwrap();
+        journal.append_batch(&[ops::entry(&a2).unwrap()]).unwrap();
+        id
+    };
+    {
+        // ALLOW: without the bad record A is served as succeeded
+        let h = host(&d.0, card_facts());
+        let admin = login(&h);
+        let (s, b) = op_get(&h, Some(&admin), &a_id);
+        assert_eq!(s, 200, "{b}");
+        assert_eq!(json(&b)["state"], "succeeded", "{b}");
+        assert_eq!(op_record_count(&h), 2);
+        let p = h.packages.as_ref().unwrap();
+        assert!(op::operation_id_of(&[0xff, 0xff]).is_none());
+        p.journal
+            .lock()
+            .unwrap()
+            .append_batch(&[(op::RECORD_TYPE, 1, vec![0xff, 0xff])])
+            .unwrap();
+    }
+    let h = host(&d.0, card_facts());
+    let admin = login(&h);
+    // DENY: start appended nothing
+    assert_eq!(op_record_count(&h), 3);
+    let (s, b) = op_get(&h, Some(&admin), &a_id);
+    assert_eq!(s, 500, "{b}");
+    assert_eq!(detail(&b), "ERR_INTERNAL", "{b}");
+    assert!(json(&b).get("state").is_none(), "{b}");
+    assert!(!b.contains("succeeded") && !b.contains("running"), "{b}");
+    let unknown = OperationId::from_bytes([0x33; 16]).unwrap().to_text();
+    let (s, b) = op_get(&h, Some(&admin), &unknown);
+    assert_eq!((s, detail(&b)), (500, "ERR_INTERNAL".to_owned()), "{b}");
+    assert_eq!(op_get(&h, None, &a_id).0, 401);
+    let (s, _, b) = ask(&h, request("GET", "/v1/operations", Some(&admin), "", b""));
+    assert_eq!(s, 500, "{b}");
+    assert_eq!(detail(&b), "ERR_INTERNAL", "{b}");
+    let p = h.packages.as_ref().unwrap();
+    let other = PrincipalId::from_bytes([0x5b; 16]).unwrap();
+    assert!(p.operations(other, false).is_err());
+    assert!(matches!(
+        p.operation(other, false, &a.operation_id),
+        Some(Err(()))
+    ));
+    // DENY: no mint, and nothing appended through verification
+    completes_without_an_operation(&h, &admin, &id);
+    assert_eq!(op_record_count(&h), 3);
+}
+
+/// S1.6 S6-R18 (S6f review LOW-1). DENY: an upload session whose operation is corrupt (a valid running rev 1, then
+/// an undecodable rev 2 whose key 1 still names it) completes after a restart with a 202 that names no operation (no
+/// `operation_id`, no `Location`), and no `0x0040` record is added through verification. ALLOW: the corrupt-free
+/// path is `upload_complete_creates_one_operation_served_across_a_restart`.
+#[test]
+fn a_corrupt_linked_upload_completes_without_an_operation() {
+    let d = tmp("operations-corrupt-linked");
+    let artifact = fixture("valid-signed-fixture.nvx");
+    let body = reservation("core", "0.3.0", SIGNED_DIGEST, artifact.len());
+    let id = {
+        let h = host(&d.0, card_facts());
+        let (_, admin) = tokens(&h);
+        let id = received(&h, &admin, "ik_corrupt_linked_0123456789", &body, &artifact);
+        let rec = ops::mint(
+            &PackageUploadId::parse_text(&id).unwrap(),
+            PrincipalId::from_bytes([0x5a; 16]).unwrap(),
+            None,
+            nv_stx_types::generation::DevelopmentEpoch::new(1).unwrap(),
+            NOW_MS,
+        )
+        .unwrap();
+        let (ty, version, payload) = ops::entry(&rec).unwrap();
+        let p = h.packages.as_ref().unwrap();
+        let mut journal = p.journal.lock().unwrap();
+        journal
+            .append_batch(&[(ty, version, payload.clone())])
+            .unwrap();
+        journal.append_batch(&[(ty, 2, payload)]).unwrap();
+        id
+    };
+    let h = host(&d.0, card_facts());
+    let admin = login(&h);
+    assert_eq!(op_record_count(&h), 2);
+    completes_without_an_operation(&h, &admin, &id);
+    assert_eq!(op_record_count(&h), 2);
 }
 
 #[test]
@@ -2715,6 +2974,7 @@ fn a_session_completes_only_under_the_mode_it_was_reserved_under() {
                 .as_ref()
                 .unwrap()
                 .operations(PrincipalId::from_bytes([0x5a; 16]).unwrap(), true)
+                .unwrap()
                 .is_empty()
         );
         assert!(staged(&d.0).is_empty());

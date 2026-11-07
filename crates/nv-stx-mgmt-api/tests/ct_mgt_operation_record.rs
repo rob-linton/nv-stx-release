@@ -329,3 +329,33 @@ fn ct_mgt_operation_record_wire_view_hides_initiator() {
     );
     assert_eq!(json["state"], "running");
 }
+
+/// S6-R18b (S6f review LOW-1): `operation_id_of` names an operation only from a well-formed key 1 bstr of 16 bytes;
+/// truncated bytes, a non-map, a 15-byte bstr and a non-bstr key 1 are `None`, never a panic. PRESERVE: a one-key map
+/// holding a 16-byte bstr names its ID.
+#[test]
+fn operation_id_of_names_no_operation_from_malformed_bytes() {
+    use nv_stx_mgmt_api::operation::operation_id_of;
+    let id = OperationId::from_bytes([0x11; 16]).unwrap();
+    let mut good = vec![0xa1, 0x01, 0x50];
+    good.extend_from_slice(&[0x11; 16]);
+    assert_eq!(operation_id_of(&good), Some(id));
+    // truncated: the 16-byte bstr ends after one byte, and an empty input
+    assert_eq!(operation_id_of(&good[..4]), None);
+    assert_eq!(operation_id_of(&good[..good.len() - 1]), None);
+    assert_eq!(operation_id_of(&[]), None);
+    // not a map: an array, and the bare bstr
+    assert_eq!(operation_id_of(&[0x82, 0x01, 0x02]), None);
+    assert_eq!(operation_id_of(&good[2..]), None);
+    // key 1 a 15-byte bstr
+    let mut short = vec![0xa1, 0x01, 0x4f];
+    short.extend_from_slice(&[0x11; 15]);
+    assert_eq!(operation_id_of(&short), None);
+    // key 1 not a bstr: a 16-byte text string, and an unsigned integer
+    let mut text = vec![0xa1, 0x01, 0x70];
+    text.extend_from_slice(b"aaaaaaaaaaaaaaaa");
+    assert_eq!(operation_id_of(&text), None);
+    assert_eq!(operation_id_of(&[0xa1, 0x01, 0x18, 0x2a]), None);
+    // not CBOR at all
+    assert_eq!(operation_id_of(&[0xff, 0xff]), None);
+}

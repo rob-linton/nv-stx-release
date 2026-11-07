@@ -134,6 +134,17 @@ struct Doc {
 struct Success {
     status: u16,
     description: String,
+    /// Response headers of the success answer (S6-R19), each emitted with the schema `{type: string}`.
+    #[serde(default)]
+    headers: Vec<ResponseHeader>,
+}
+
+/// One documented header of a success response.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ResponseHeader {
+    name: String,
+    description: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -592,6 +603,21 @@ fn openapi_operation(row: &Row) -> Value {
     let mut responses = Map::new();
     let mut ok = Map::new();
     ok.insert("description".into(), json!(row.openapi.success.description));
+    if !row.openapi.success.headers.is_empty() {
+        let headers: Map<String, Value> = row
+            .openapi
+            .success
+            .headers
+            .iter()
+            .map(|h| {
+                (
+                    h.name.clone(),
+                    json!({ "description": h.description, "schema": { "type": "string" } }),
+                )
+            })
+            .collect();
+        ok.insert("headers".into(), Value::Object(headers));
+    }
     if let Some(s) = &row.response_schema {
         ok.insert(
             "content".into(),
@@ -837,6 +863,31 @@ mod tests {
         }));
         // the same input renders the same bytes
         assert_eq!(generate_from(&reg(&good()), FRAME).unwrap(), out);
+    }
+
+    /// S6-R19: a success description's `headers` are emitted as OpenAPI `headers` under the success response, each
+    /// with its description and the schema `{type: string}`; a row without them emits no `headers` key.
+    #[test]
+    fn success_headers_are_emitted() {
+        let with = row("me.get", "GET", "/v1/me").replace(
+            r#""description":"d"}"#,
+            r#""description":"d","headers":[{"name":"Location","description":"the URL"}]}"#,
+        );
+        let out = generate_from(
+            &reg(&[with, row("things.get", "GET", "/v1/things/{item_id}")]),
+            FRAME,
+        )
+        .unwrap();
+        let doc: Value = serde_json::from_str(&out[1].1).unwrap();
+        assert_eq!(
+            doc["paths"]["/v1/me"]["get"]["responses"]["200"]["headers"],
+            json!({ "Location": { "description": "the URL", "schema": { "type": "string" } } })
+        );
+        assert!(
+            doc["paths"]["/v1/things/{item_id}"]["get"]["responses"]["200"]
+                .get("headers")
+                .is_none()
+        );
     }
 
     /// DENY: a duplicate operation, and a duplicate (method, path) even under another parameter name.

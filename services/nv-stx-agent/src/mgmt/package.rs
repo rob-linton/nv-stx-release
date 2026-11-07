@@ -396,7 +396,14 @@ impl PackageHost {
             .collect();
         let now = self.wall_now_ms();
         let (mut batch, mut revs) = (Vec::new(), Vec::new());
-        for rec in store.newest() {
+        // S6-R18b: a 0x0040 record whose operation could not be named makes the store unreadable (logged once by
+        // `from_frames`): nothing is reconciled
+        let reconcile = if store.unreadable() {
+            Vec::new()
+        } else {
+            store.newest()
+        };
+        for rec in reconcile {
             if rec.state.is_terminal() {
                 continue;
             }
@@ -436,9 +443,12 @@ impl PackageHost {
             }
         }
         drop(journal);
+        // S6-R18b: an unreadable store links no session to an operation, so no answer names one
+        let unreadable = store.unreadable();
         for u in inner.sessions.values_mut() {
             u.operation = store
                 .of_target(&ops::upload_target(&u.upload_id))
+                .filter(|_| !unreadable)
                 .map(|r| r.operation_id);
         }
         inner.ops = store;
@@ -457,14 +467,26 @@ impl PackageHost {
         state: OperationState,
         code: Option<&str>,
     ) -> Option<OperationRecord> {
+        // S6-R18b: an unreadable store is never appended to
+        if store.unreadable() {
+            return None;
+        }
         let prev = store.get(&u.operation?)?;
         (!prev.state.is_terminal()).then(|| ops::next(prev, state, code, self.wall_now_ms()))
     }
 
     /// The operations `principal` may see (S6-R15): every one for `admin`, otherwise only those it initiated; newest
-    /// first, at most [`ops::MAX_LISTED`]. Each with whether `initiated_by` is shown.
-    pub(crate) fn operations(&self, principal: PrincipalId, admin: bool) -> Vec<OperationRecord> {
-        self.lock()
+    /// first, at most [`ops::MAX_LISTED`]. `Err` while the store is unreadable (S6-R18b), for every caller.
+    pub(crate) fn operations(
+        &self,
+        principal: PrincipalId,
+        admin: bool,
+    ) -> Result<Vec<OperationRecord>, ()> {
+        let inner = self.lock();
+        if inner.ops.unreadable() {
+            return Err(());
+        }
+        Ok(inner
             .ops
             .newest()
             .into_iter()
@@ -472,7 +494,12 @@ impl PackageHost {
             .filter(|r| admin || r.initiated_by == principal)
             .take(ops::MAX_LISTED)
             .cloned()
-            .collect()
+            .collect())
+    }
+
+    /// Whether the operations store is unreadable (S6-R18b): every operations GET is then a 500 to any session.
+    pub(crate) fn operations_unreadable(&self) -> bool {
+        self.lock().ops.unreadable()
     }
 
     /// The operation `id` if `principal` may see it (S6-R15); another's is `None`, as an unknown one.
@@ -481,12 +508,22 @@ impl PackageHost {
         principal: PrincipalId,
         admin: bool,
         id: &OperationId,
-    ) -> Option<OperationRecord> {
-        self.lock()
+    ) -> Option<Result<OperationRecord, ()>> {
+        let inner = self.lock();
+        // S6-R18b: an unreadable store is the defined error for every ID and every caller (it reveals no ID)
+        if inner.ops.unreadable() {
+            return Some(Err(()));
+        }
+        // S6-R18 (amended): a corrupt operation is a defined error to one who may see it, never an older rev
+        if let Some(by) = inner.ops.corrupt_initiator(id) {
+            return (admin || by == Some(principal)).then_some(Err(()));
+        }
+        inner
             .ops
             .get(id)
             .filter(|r| admin || r.initiated_by == principal)
             .cloned()
+            .map(Ok)
     }
 
     /// The ABI basis staging verifies against and its view names (nv-stx ruling R2; ADMIN §5.2 L196, L200): upload
@@ -1470,8 +1507,12 @@ impl PackageHost {
         // S6-R16: the first complete mints the session's one operation; a session a restart reopened keeps the one it
         // has (awaiting reconciliation), which runs again. Its record is in the 0x0031 completing batch, so the 202
         // that names it follows its fdatasync; a failed batch creates no operation.
+        // S6-R18: a session whose target links to a corrupt operation mints none; its complete answers without one.
+        // S6-R18b: neither does any session while the store is unreadable
         let op = match self.op_next(store, u, OperationState::Running, None) {
-            Some(n) => n,
+            Some(n) => Some(n),
+            None if store.unreadable() => None,
+            None if store.is_corrupt_target(&ops::upload_target(&u.upload_id)) => None,
             None => {
                 let Some(epoch) = now.map(|s| s.epoch) else {
                     return Answer::Refused(Refusal::problem(err::ERR_INTERNAL));
@@ -1485,16 +1526,18 @@ impl PackageHost {
                 ) else {
                     return Answer::Refused(Refusal::problem(err::ERR_INTERNAL));
                 };
-                rec
+                Some(rec)
             }
         };
         if let Err(code) =
-            self.persist_batch(u, ProgressState::Completing, &u.received, None, Some(&op))
+            self.persist_batch(u, ProgressState::Completing, &u.received, None, op.as_ref())
         {
             return Answer::Refused(Refusal::problem(code));
         }
-        u.operation = Some(op.operation_id);
-        store.apply(op);
+        if let Some(op) = op {
+            u.operation = Some(op.operation_id);
+            store.apply(op);
+        }
         u.state = UploadState::Completing;
         let answer = self.accepted(id, u);
         let (host, upload) = (Arc::clone(self), id.to_owned());
