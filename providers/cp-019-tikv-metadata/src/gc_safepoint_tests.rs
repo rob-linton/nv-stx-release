@@ -100,3 +100,74 @@ fn the_holder_stops_ten_seconds_before_its_ttl() {
         Duration::from_secs(4)
     );
 }
+
+/// A non-zero lease id numbered `n`.
+fn id_of(n: u16) -> [u8; 16] {
+    let mut id = [0x5A; 16];
+    let [a, b, ..] = &mut id;
+    [*a, *b] = n.to_be_bytes();
+    id
+}
+
+/// One stored broker-instance lease row: id `id_of(n)`, `state`, expiring at `expires` ms (never 0: R-rule).
+fn row(n: u16, state: LeaseState, expires: u64) -> (Vec<u8>, Vec<u8>) {
+    let id = id_of(n);
+    let k = dg::lease_key(&id).unwrap();
+    let l = ProtectedTimestampLease {
+        lease_id: id.to_vec(),
+        owner_scope: OwnerScopeKind::Deployment as i32,
+        kind: LeaseKind::BrokerInstance as i32,
+        protected_ts: 7 << 18,
+        registered_ts: 5 << 18,
+        expires_at_tso_ms: expires,
+        holder_instance: Some(InstanceRef {
+            instance_id: id.to_vec(),
+            generation: 1,
+        }),
+        holder_epoch: 1,
+        state: state as i32,
+        ..ProtectedTimestampLease::default()
+    };
+    let v = dg::encode_record(&k, &l, 1).unwrap();
+    (k, v)
+}
+
+#[test]
+fn the_sweep_deletes_only_fenced_rows_past_their_retention() {
+    let keep = 610_000;
+    let t = 2_000_000;
+    let rows = vec![
+        row(1, LeaseState::Fenced, t - keep - 1), // ALLOW: fenced and past retention
+        row(2, LeaseState::Fenced, t - keep),     // DENY: retention not yet strictly passed
+        row(3, LeaseState::Active, 1), // DENY: expired but not fenced (the fence comes first)
+        row(4, LeaseState::Expired, 1), // DENY: Expired still protects
+        row(5, LeaseState::Released, 1), // DENY: Released rows are CP-017's (§3.14 metadata GC)
+        row(6, LeaseState::Fenced, 1), // ALLOW
+    ];
+    let mut malformed = row(7, LeaseState::Fenced, 1);
+    malformed.1[0] ^= 0xFF; // DENY: an unreadable row is never deleted
+    let mut all = rows;
+    all.push(malformed);
+    let want = vec![
+        dg::lease_key(&id_of(1)).unwrap(),
+        dg::lease_key(&id_of(6)).unwrap(),
+    ];
+    assert_eq!(sweepable(&all, t, keep), want);
+}
+
+#[test]
+fn one_sweep_stays_within_the_transaction_bound() {
+    let rows: Vec<_> = (1..=300u16)
+        .map(|n| row(n, LeaseState::Fenced, 1))
+        .collect();
+    let doomed = sweepable(&rows, 10_000_000, 610_000);
+    assert_eq!(doomed.len(), SWEEP_BATCH);
+    // with the coordinator-lease rewrite: 256 mutations, SEAM-03 INV-MD-08
+    assert_eq!(doomed.len() + 1, 256);
+    let first: Vec<_> = rows
+        .iter()
+        .take(SWEEP_BATCH)
+        .map(|(k, _)| k.clone())
+        .collect();
+    assert_eq!(doomed, first);
+}
