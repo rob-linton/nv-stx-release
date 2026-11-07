@@ -12,11 +12,21 @@
 //!   `Development`), one `LocalOnly` batch persists the `0x8013` floor advance, the `0x8050` record `Development` at
 //!   epoch + 1 and the `dev.mode.enable` audit record (one `fdatasync`), and only after it is durable does the state
 //!   become `Development`. A failed batch restores the earlier state and answers the persistence code; nothing is 2xx.
-//! - **Disable** (`Development` only): one batch persists `Disabling` at epoch + 1 first (INV-DEP-18), with its floor
-//!   advance and its `dev.mode.disable` record; the state is then `Disabling`. The rest of the §3.21 disable sequence
-//!   (fence the roles, stop debugging, revoke development capabilities, mark unsigned installations ineligible,
-//!   detach the disposable data, then `ProductionIneligible`) is S1.8 task 7, the next PR: this one never reaches or
-//!   claims `ProductionIneligible`. A node in `Disabling` keeps the production verification policy.
+//! - **Disable** (`Development` only; S1.8 task 7): one batch persists `Disabling` at epoch + 1 first (INV-DEP-18),
+//!   with its floor advance and its `dev.mode.disable` record; the state is then `Disabling`. In the same request the
+//!   §3.21 disable sequence runs ([`DISABLE_STEPS`], in order, under the state's write lock), and a second batch
+//!   persists `ProductionIneligible` at the same epoch (ruling R1: epoch + 1 at every enable and every disable, not per
+//!   step) with its floor advance and its `dev.mode.ineligible` record. The request answers 202 with the view. A
+//!   failed second batch answers its persistence code and leaves the node in `Disabling`, which keeps the production
+//!   verification policy and refuses an enable (`transition_not_allowed`, ruling R7); an agent that starts in
+//!   `Disabling` runs the sequence again (every step is idempotent) and reaches `ProductionIneligible` (ruling R5), so
+//!   an interrupted disable never reports `Production`. `ProductionIneligible` is requalification pending: management
+//!   and recovery only, never production-eligible (DEV-4 requalifies).
+//! - **The steps today** (ruling R4): this build has no role service or supervisor channel (no `FenceEpoch` to send), no
+//!   debugger, `debug-tool` installation or test job, no development session, `DevBinding`, `DebugGrant` or console
+//!   channel, no transfer and no attached disposable data or key context, so each step is a logged no-op naming that
+//!   build fact; "mark unsigned installations ineligible" is derived, never written (ruling R2, [`crate::mgmt::package`]).
+//!   No step claims a revocation that did not happen.
 //! - **Lock order.** The state's lock, then the floors' (then the journal). A package verification takes the state's
 //!   read lock after its own lock and holds it across its stale-epoch check and its append, so a transition can never
 //!   land between the two.
@@ -75,6 +85,36 @@ pub(crate) const TRANSITION_NOT_ALLOWED: &str = "transition_not_allowed";
 pub(crate) const MAX_TEXT_BYTES: usize = 256;
 /// The history tail the status view carries.
 const HISTORY_TAIL: usize = 16;
+/// The SEAM-19 §3.21 disable sequence between the durable `Disabling` record and `ProductionIneligible`, in its order,
+/// each step with the effect it has in this build (S1.8 task 7, ruling R4). A later PR that adds an effect replaces its
+/// step's no-op in [`DevMode::disable_step`]; the status view names these as the transition's remaining steps.
+pub(crate) const DISABLE_STEPS: [(&str, &str); 6] = [
+    (
+        "fence_roles",
+        "no-op: no role service and no supervisor channel under this agent, so no FenceEpoch to send",
+    ),
+    (
+        "stop_debug_attachments",
+        "no-op: no debugger, no installed debug-tool artifact and no test job in this build",
+    ),
+    (
+        "revoke_development_capabilities",
+        "no-op: no development session, DevBinding, DebugGrant or console channel in this build",
+    ),
+    (
+        "drain_transfers",
+        "no-op: no transfer and no registered memory under this agent",
+    ),
+    (
+        "mark_unsigned_ineligible",
+        "derived: a development-verified staged artifact is eligible only in Development at its epoch, so it is \
+         ineligible from the Disabling record on; nothing is rewritten",
+    ),
+    (
+        "detach_disposable_data",
+        "no-op: the disposable data area is validated and logged at enable, never attached; no key context exists",
+    ),
+];
 
 /// The node's mode and epoch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -229,6 +269,10 @@ impl DevMode {
     /// The state machine over the node's host journal and identity floors, in the state the journal's `0x8050` records
     /// persist; `dedicated_card` is node.toml's `[development] dedicated_card`.
     ///
+    /// A node found in `Disabling` (a disable interrupted before its `ProductionIneligible` batch) resumes the disable
+    /// sequence here, before any request is served (S1.8 task 7, ruling R5); if that fails it stays in `Disabling`, with
+    /// the production policy, and the failure is logged.
+    ///
     /// # Errors
     /// The floor reader's refusal of the `0x8050` history (the identity start refuses the same journal first), or
     /// `Unavailable` for a poisoned journal lock.
@@ -239,11 +283,14 @@ impl DevMode {
         dedicated_card: bool,
         wall_origin_ms: u64,
     ) -> Result<Self, FloorError> {
-        let (mode, epoch) = {
+        let ((mode, epoch), actor_uid) = {
             let j = journal.lock().map_err(|_| FloorError::Unavailable)?;
-            persisted_mode(j.frames())?
+            let last_actor = mode_records(j.frames())?
+                .last()
+                .map_or(0, |(_, r)| r.actor_uid);
+            (persisted_mode(j.frames())?, last_actor)
         };
-        Ok(Self {
+        let dev = Self {
             cell: RwLock::new(ModeState { mode, epoch }),
             floors,
             journal,
@@ -251,7 +298,75 @@ impl DevMode {
             dedicated_card,
             origin: Instant::now(),
             wall_origin_ms,
-        })
+        };
+        if mode == NodeMode::Disabling {
+            dev.resume_disable(actor_uid);
+        }
+        Ok(dev)
+    }
+
+    /// Ruling R5: the interrupted disable's sequence, run again by the agent at start (every step is idempotent); the
+    /// `ProductionIneligible` record names the `Disabling` record's actor, its audit record the agent.
+    fn resume_disable(&self, actor_uid: u32) {
+        let mut cell = self.write();
+        let peer = Peer {
+            uid: actor_uid,
+            gid: 0,
+            pid: 0,
+        };
+        match self.finish_disable(&mut cell, peer, true) {
+            Ok(s) => tracing::info!(
+                f.development_epoch = s.epoch.get(),
+                "development mode: the interrupted disable resumed at start and reached production_ineligible"
+            ),
+            Err(e) => tracing::warn!(
+                f.development_epoch = cell.epoch.get(),
+                error = ?e,
+                "development mode: the interrupted disable did not complete at start; the node stays disabling \
+                 (production policy, enable refused)"
+            ),
+        }
+    }
+
+    /// One step of the disable sequence ([`DISABLE_STEPS`]): its effect, or the build fact that makes it a no-op.
+    ///
+    /// # Errors
+    /// The code a failed effect renders; the node then stays in `Disabling` (none fails in this build; the next PRs'
+    /// effects, fencing, revocation and the debugger stop, can).
+    fn disable_step(&self, step: &str, effect: &str) -> Result<(), ErrorCode> {
+        tracing::info!(
+            f.step = step,
+            f.effect = effect,
+            "development mode: disable sequence step"
+        );
+        Ok(())
+    }
+
+    /// The disable sequence after `Disabling` is durable (module doc, "Disable"): every step in order, then the
+    /// `ProductionIneligible` record at the `Disabling` record's epoch, its floor advance and its `dev.mode.ineligible`
+    /// record in one batch. On any failure `cell` stays `Disabling`.
+    fn finish_disable(
+        &self,
+        cell: &mut ModeState,
+        peer: Peer,
+        by_agent: bool,
+    ) -> Result<ModeState, Refused> {
+        let before = *cell;
+        if before.mode != NodeMode::Disabling {
+            return Err(Refused::Code(err::ERR_INTERNAL));
+        }
+        for (step, effect) in DISABLE_STEPS {
+            self.disable_step(step, effect).map_err(Refused::Code)?;
+        }
+        // SEAM-19 INV-DEP-18: the disable ends production-ineligible at the Disabling record's epoch (ruling R1), never
+        // Production; only requalification and a fresh admission leave it (DEV-4)
+        let rec = DevelopmentModeRecord {
+            mode: NodeMode::ProductionIneligible,
+            development_epoch: before.epoch,
+            actor_uid: peer.uid,
+            actor_tty: None,
+        };
+        self.persist(cell, before, &rec, DevEvent::Ineligible { by_agent }, peer)
     }
 
     fn write(&self) -> RwLockWriteGuard<'_, ModeState> {
@@ -501,10 +616,11 @@ impl DevMode {
         Ok(after)
     }
 
-    /// `development disable` from `peer` (uid 0): module doc, "Disable".
+    /// `development disable` from `peer` (uid 0): module doc, "Disable". On success the state is `ProductionIneligible`.
     ///
     /// # Errors
-    /// [`Refused::NotInDevelopment`] outside `Development`; the persistence failure.
+    /// [`Refused::NotInDevelopment`] outside `Development`; the persistence failure of either batch (after the first
+    /// is durable, a failure leaves the node in `Disabling`, which a restart resumes).
     pub(crate) fn disable(&self, peer: Peer, reason: &str) -> Result<ModeState, Refused> {
         let mut cell = self.write();
         let before = *cell;
@@ -519,19 +635,34 @@ impl DevMode {
         else {
             return Err(Refused::Code(err::ERR_INTERNAL));
         };
-        // SEAM-19 INV-DEP-18: Disabling with epoch + 1 is persisted first, before any fencing (task 7, the next PR)
+        // SEAM-19 INV-DEP-18: Disabling with epoch + 1 is persisted first, before any step of the sequence
         let rec = DevelopmentModeRecord {
             mode: NodeMode::Disabling,
             development_epoch: next,
             actor_uid: peer.uid,
             actor_tty: None,
         };
-        let after = self.persist(&mut cell, before, &rec, DevEvent::Disabled, peer)?;
+        self.persist(&mut cell, before, &rec, DevEvent::Disabled, peer)?;
         tracing::info!(
             f.uid = peer.uid,
             f.development_epoch = next.get(),
             f.reason = reason,
-            "development mode disabling (local root, agent.admin.local); the disable sequence's revocations are owed"
+            "development mode disabling (local root, agent.admin.local)"
+        );
+        // ruling R5: the sequence runs in this request, right after the Disabling batch is durable
+        let after = self
+            .finish_disable(&mut cell, peer, false)
+            .inspect_err(|e| {
+                tracing::warn!(
+                    f.development_epoch = next.get(),
+                    error = ?e,
+                    "development mode: the disable sequence did not complete; the node stays disabling and a restart \
+                     resumes it"
+                );
+            })?;
+        tracing::info!(
+            f.development_epoch = next.get(),
+            "development mode: production_ineligible (requalification pending)"
         );
         Ok(after)
     }
@@ -562,15 +693,10 @@ impl DevMode {
                 journal_seq: seq.to_string(),
             })
             .collect();
+        // a node in Disabling owes the whole sequence (its steps are not persisted; a restart runs them all again)
         let transition = (state.mode == NodeMode::Disabling).then(|| TransitionView {
             step: NodeMode::Disabling,
-            remaining: vec![
-                "fence_roles",
-                "stop_debug_attachments",
-                "revoke_development_capabilities",
-                "mark_unsigned_ineligible",
-                "detach_disposable_data",
-            ],
+            remaining: DISABLE_STEPS.iter().map(|(s, _)| *s).collect(),
         });
         let reentry_requirements = if entered {
             [

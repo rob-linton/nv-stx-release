@@ -735,6 +735,70 @@ fn footprint_needs_node_admin_and_serves_the_report() {
     );
 }
 
+/// The agent's `STATUS=` text (lifecycle::serve::STATUS_STARTED; XO, 7 November 2026) is true of what agent.mgmt
+/// serves, checked against an oracle independent of both the literal and the session code: the documented operations
+/// of `nv-stx-management.v1.openapi.json`. ALLOW: local password login at POST /v1/auth/sessions issues a session.
+/// DENY: every other documented operation, and an undocumented path, answered without a bearer (and with a bearer that
+/// is not a valid session) is 401 `AUZ_TOKEN_INVALID` with `www-authenticate: Bearer`, before any handler.
+#[test]
+fn status_started_says_what_agent_mgmt_serves() {
+    use crate::lifecycle::serve::STATUS_STARTED;
+    let login_route = "POST /v1/auth/sessions";
+    assert!(
+        STATUS_STARTED.contains(&format!("local password login at {login_route}")),
+        "{STATUS_STARTED}"
+    );
+    assert!(
+        STATUS_STARTED
+            .contains("any other well-formed request without a valid session bearer is 401"),
+        "{STATUS_STARTED}"
+    );
+    let doc: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../../schemas/openapi/nv-stx-management.v1.openapi.json"
+    ))
+    .unwrap();
+    let d = tmp("status-text");
+    let h = host(&d.0, 15);
+    claim(&h, "admin");
+    // ALLOW: the login the text names
+    let token = login(&h, "admin");
+    assert!(!token.is_empty());
+    let mut others: Vec<(String, String)> = Vec::new();
+    for (path, item) in doc["paths"].as_object().unwrap() {
+        for method in item.as_object().unwrap().keys() {
+            if method == "parameters" {
+                continue;
+            }
+            let m = method.to_uppercase();
+            if format!("{m} {path}") != login_route {
+                // a templated segment gets a placeholder: authentication comes before any path parameter
+                let p: String = path
+                    .split('/')
+                    .map(|s| if s.starts_with('{') { "x" } else { s })
+                    .collect::<Vec<_>>()
+                    .join("/");
+                others.push((m, p));
+            }
+        }
+    }
+    assert!(others.len() >= 10, "the documented operations: {others:?}");
+    others.push(("GET".to_owned(), "/v1/no-such-route".to_owned()));
+    for (m, p) in &others {
+        for auth in [None, Some("Bearer nvx1a_not-a-session")] {
+            let auth_line = auth.map_or_else(String::new, |a| format!("authorization: {a}\r\n"));
+            let req =
+                format!("{m} {p} HTTP/1.1\r\nhost: node\r\n{auth_line}content-length: 0\r\n\r\n");
+            let (status, head, body) = ask(&h, req.as_bytes());
+            assert_eq!(
+                (status, detail(&body)),
+                (401, "AUZ_TOKEN_INVALID".to_owned()),
+                "{m} {p} {auth:?}: {body}"
+            );
+            assert!(head.contains("www-authenticate: Bearer"), "{m} {p}: {head}");
+        }
+    }
+}
+
 #[test]
 fn ct_mgt_70_health_needs_a_session_and_answers_pass() {
     use nv_stx_mgmt_api::health::get_request;

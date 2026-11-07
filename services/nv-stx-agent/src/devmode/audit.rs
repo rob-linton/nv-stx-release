@@ -1,12 +1,15 @@
 //! The J1 records of the development-mode routes on `agent.admin.local` (SEAM-19 §3.21; SEAM-18 §3.6 kinds
-//! `dev.mode.enable` 0x000A0002, `dev.mode.disable` 0x000A0003 and `dev.mode.refused` 0x000A0004, stream node, A1, no
-//! details, owner SEAM-19):
+//! `dev.mode.enable` 0x000A0002, `dev.mode.disable` 0x000A0003, `dev.mode.refused` 0x000A0004 and
+//! `dev.mode.ineligible` 0x000A0005, stream node, A1, no details, owner SEAM-19):
 //!
-//! - **`dev.mode.enable` / `dev.mode.disable`**: written in the transition's one `LocalOnly` batch, beside the
-//!   `0x8013` floor advance and the `0x8050` record ([`crate::identity_floors::JournalFloorStore::advance_mode`]), so
-//!   the transition and its audit record are durable together or not at all. Actor node-root (only uid 0 reaches a
-//!   transition). The enable is stamped `development` at the new epoch with the signature policy bypassed; the disable
-//!   is stamped `production` (the production verification policy is in force from that record on).
+//! - **`dev.mode.enable` / `dev.mode.disable` / `dev.mode.ineligible`**: written in the transition's one `LocalOnly`
+//!   batch, beside the `0x8013` floor advance and the `0x8050` record
+//!   ([`crate::identity_floors::JournalFloorStore::advance_mode`]), so the transition and its audit record are durable
+//!   together or not at all. Actor node-root (only uid 0 reaches a transition), except an `ineligible` the agent writes
+//!   when it resumes an interrupted disable at start: actor the system `agent`. The enable is stamped `development` at
+//!   the new epoch with the signature policy bypassed; the disable and the ineligible are stamped `production` (the
+//!   production verification policy is in force from the disable's record on). The ineligible's `action` is the
+//!   disable's (S1.8 task 7, ruling R6): it completes that route's sequence.
 //! - **`dev.mode.refused`**: a refusal (a non-root peer before its body, a failed precondition, a source state the
 //!   transition does not leave from), through the audit-only door (`Journal::append_audit_event`), before the
 //!   refusal is answered. Actor the peer (`local_peer` when not uid 0); stamped with the mode in force.
@@ -17,7 +20,9 @@
 //! from the OS CSPRNG (`[mint.kinds]` grants the agent 0x00A3); a failed draw writes nothing.
 
 use aws_lc_rs::rand::SystemRandom;
-use nv_stx_telemetry::audit::kinds::{DEV_MODE_DISABLE, DEV_MODE_ENABLE, DEV_MODE_REFUSED};
+use nv_stx_telemetry::audit::kinds::{
+    DEV_MODE_DISABLE, DEV_MODE_ENABLE, DEV_MODE_INELIGIBLE, DEV_MODE_REFUSED,
+};
 use nv_stx_telemetry::audit::proto::{
     self, AuditEvent, TelemetryScope, actor::Actor as ActorForm, audit_outcome::Outcome,
     audit_source::Source, mode_stamp::Mode,
@@ -64,6 +69,12 @@ pub(crate) enum DevEvent<'a> {
     },
     /// `Disabling` persisted (the production verification policy is in force).
     Disabled,
+    /// The disable sequence ended: `ProductionIneligible` persisted. `by_agent` when the agent resumed it at start (the
+    /// actor is then the system `agent`, not the socket peer).
+    Ineligible {
+        /// Resumed by the agent at start.
+        by_agent: bool,
+    },
     /// A refusal: `action` is the route's audit_code, `reason` the SEAM-20 code it was refused with, `development` the
     /// epoch when the node is in `Development` (else the stamp is `production`).
     Refused {
@@ -109,6 +120,13 @@ pub(crate) fn event(
             Outcome::Succeeded(proto::Succeeded {}),
             Mode::Production(proto::Production {}),
         ),
+        // S1.8 task 7, ruling R6: the disable route's code, stamped production
+        DevEvent::Ineligible { .. } => (
+            DEV_MODE_INELIGIBLE,
+            ACTION_DISABLE,
+            Outcome::Succeeded(proto::Succeeded {}),
+            Mode::Production(proto::Production {}),
+        ),
         DevEvent::Refused {
             action,
             reason,
@@ -123,8 +141,13 @@ pub(crate) fn event(
             dev.map_or(Mode::Production(proto::Production {}), development),
         ),
     };
-    // SEAM-17 OD-MGT-13: the actor is the kernel's peer; uid 0 is node-root, any other uid a refused local peer
-    let actor = if peer.uid == 0 {
+    // SEAM-17 OD-MGT-13: the actor is the kernel's peer; uid 0 is node-root, any other uid a refused local peer; a
+    // disable the agent resumes at start has no peer, so its actor is the agent itself
+    let actor = if matches!(e, DevEvent::Ineligible { by_agent: true }) {
+        ActorForm::System(proto::SystemActor {
+            service: SOURCE_SERVICE.into(),
+        })
+    } else if peer.uid == 0 {
         ActorForm::NodeRoot(proto::NodeRootActor {
             uid: 0,
             gid: peer.gid,
@@ -301,6 +324,18 @@ mod tests {
                     development: Some(e2),
                 },
                 "dev-mode-refused-precondition",
+            ),
+            (
+                39,
+                root,
+                DevEvent::Ineligible { by_agent: false },
+                "kind-dev-mode-ineligible",
+            ),
+            (
+                40,
+                root,
+                DevEvent::Ineligible { by_agent: true },
+                "dev-mode-ineligible-resumed",
             ),
         ] {
             let mut eid = [0u8; 16];

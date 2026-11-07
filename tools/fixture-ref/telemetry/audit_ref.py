@@ -593,6 +593,7 @@ UPLOAD = bytes.fromhex("7075000000000000000000000000000f")
 # development mode (SEAM-19 §3.21): the agent.admin.local routes' J1 records (no details); action = the route's
 # SEAM-17 MGT audit_code, 5 = local.development.enable, 6 = local.development.disable
 K_DEV_ENABLE, K_DEV_DISABLE, K_DEV_REFUSED = 0x000A0002, 0x000A0003, 0x000A0004
+K_DEV_INELIGIBLE = 0x000A0005  # S1.8 task 7 (R6): the disable sequence's end, action 6
 LOCAL_DEVELOPMENT_ENABLE, LOCAL_DEVELOPMENT_DISABLE = 5, 6
 
 
@@ -779,6 +780,17 @@ def goldens():
                   details={member: {"common": common("auth.sessions.create", origin=1), "source_key": SOURCE_V4,
                                     "suppressed": folded}})
         g[name] = ev
+    # S1.8 task 7 (R6): the disable sequence reaches production_ineligible, stamped production, action 6 (the disable
+    # route's); in the disable request by node-root ...
+    ev = base(39, K_DEV_INELIGIBLE)
+    ev.update(source=agent, actor={"node_root": {"gid": 0, "pid": 4242}}, action=LOCAL_DEVELOPMENT_DISABLE,
+              request_id=b"", claim_class=3, mode={"production": {}},
+              target={"scope": dict(NODE_SCOPE), "resource_kind": "node_mode"})
+    g["kind-dev-mode-ineligible"] = ev
+    # ... and resumed by the agent at start after an interrupted disable (the system agent as the actor)
+    ev = _copy(g["kind-dev-mode-ineligible"])
+    ev.update(event_id=eid(40), occurred_unix_ns=T0 + 40, actor={"system": {"service": "agent"}})
+    g["dev-mode-ineligible-resumed"] = ev
     # every outcome (succeeded and denied above)
     ev = base(5)
     ev["outcome"] = {"failed": {"error_code": "MGT_LOCAL_PERSIST_FAILED"}}
