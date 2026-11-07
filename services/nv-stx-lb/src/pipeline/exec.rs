@@ -233,6 +233,14 @@ fn required_features(body: &proto::envelope::Body) -> FeatureSet {
     {
         required = required.with(Feature::PERMIT_CRC32C);
     }
+    // SEAM-08 INV-RPC-05, INV-RPC-09: an inline reservation requires bit 12, so a worker that only redeems explicit
+    // grants refuses the Dispatch instead of running it unreserved
+    if matches!(body, proto::envelope::Body::Dispatch(d)
+        if matches!(d.credit.as_ref().and_then(|c| c.kind.as_ref()),
+            Some(px::credit_ref::Kind::ReserveInline(_))))
+    {
+        required = required.with(Feature::EXEC_RESERVE_INLINE);
+    }
     required
 }
 
@@ -701,8 +709,30 @@ impl ExecClient {
         ))
     }
 
-    /// `ReserveCredits` for one operation of `class` (SEAM-08 INV-RPC-09): the grant ID.
+    /// The credit of one operation of `class` (SEAM-08 INV-RPC-09): with bit 12 negotiated (OD-RPC-15 (b)) the
+    /// `Dispatch` reserves it itself, with no round trip first; else `ReserveCredits` and its grant ID.
     async fn reserve(
+        &self,
+        h: &MetaHeader,
+        op: &mut Operation,
+        class: u32,
+        est_bytes: u64,
+    ) -> Result<px::credit_ref::Kind, ExecFail> {
+        if self
+            .session
+            .features()
+            .contains(Feature::EXEC_RESERVE_INLINE)
+        {
+            op.reserve_inline().map_err(|_| internal("reserve order"))?;
+            return Ok(px::credit_ref::Kind::ReserveInline(px::ReserveInline {}));
+        }
+        self.reserve_explicit(h, op, class, est_bytes)
+            .await
+            .map(px::credit_ref::Kind::GrantId)
+    }
+
+    /// `ReserveCredits` for one operation of `class`: the grant ID.
+    async fn reserve_explicit(
         &self,
         h: &MetaHeader,
         op: &mut Operation,
@@ -781,7 +811,7 @@ impl ExecClient {
         h: &MetaHeader,
         parts: DispatchParts,
         target: px::target_identity::Kind,
-        grant: u64,
+        credit: px::credit_ref::Kind,
     ) -> Result<Stream, ExecFail> {
         // a GET's plan carries its release token; a PUT's and a DELETE's carry none (SEAM-08 validate_plan)
         let read = matches!(target, px::target_identity::Kind::Read(_));
@@ -808,9 +838,7 @@ impl ExecClient {
             evidence: Some(parts.evidence),
             pins: Some(parts.pins),
             target: Some(px::TargetIdentity { kind: Some(target) }),
-            credit: Some(px::CreditRef {
-                kind: Some(px::credit_ref::Kind::GrantId(grant)),
-            }),
+            credit: Some(px::CreditRef { kind: Some(credit) }),
             transport: Some(px::TransportPlan {
                 kind: exec::TRANSPORT_LOCAL_IPC,
                 protection: exec::PROTECTION_LOCAL_PROCESS,

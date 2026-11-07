@@ -278,6 +278,8 @@ pub(crate) struct Script {
     /// Storage's exec offer as the real storage makes it (SEAM-08 §3.3): `max_frame_body` 1 MiB and feature bit 17
     /// `exec.complete-continuation`. Off, the double offers 64 KiB and no bit 17.
     pub(crate) exec_offer: bool,
+    /// Storage offers feature bit 12 `exec.reserve-inline` (OD-RPC-15 (b)), as the real storage does.
+    pub(crate) reserve_inline: bool,
 }
 
 impl Script {
@@ -314,6 +316,7 @@ impl Script {
             release: None,
             responder: None,
             exec_offer: false,
+            reserve_inline: false,
         }
     }
 
@@ -382,6 +385,9 @@ fn storage_hello(s: &Script) -> LocalHello {
     }
     if s.exec_offer {
         supported = supported.with(Feature::EXEC_COMPLETE_CONTINUATION);
+    }
+    if s.reserve_inline {
+        supported = supported.with(Feature::EXEC_RESERVE_INLINE);
     }
     LocalHello {
         role: nv_stx_types::topology::ServiceRole::Storage,

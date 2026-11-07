@@ -444,7 +444,7 @@ pub struct ByteRange {
 #[derive(Clone, Copy, PartialEq, Eq, ::prost::Message)]
 pub struct CreditRef {
     /// The variant; `None` when absent or unknown to this release.
-    #[prost(oneof = "credit_ref::Kind", tags = "1")]
+    #[prost(oneof = "credit_ref::Kind", tags = "1, 2")]
     pub kind: Option<credit_ref::Kind>,
 }
 
@@ -456,8 +456,15 @@ pub mod credit_ref {
         /// An explicit `CreditGrant`.
         #[prost(uint64, tag = "1")]
         GrantId(u64),
+        /// OD-RPC-15 (b): the worker reserves and consumes credit atomically at §3.8 check e (feature bit 12 only).
+        #[prost(message, tag = "2")]
+        ReserveInline(super::ReserveInline),
     }
 }
+
+/// OD-RPC-15 (b) reserve on dispatch: the class is the `Dispatch` target's; no other terms yet.
+#[derive(Clone, Copy, PartialEq, Eq, ::prost::Message)]
+pub struct ReserveInline {}
 
 /// The SEAM-09 transport plan (§3.9).
 #[derive(Clone, PartialEq, Eq, ::prost::Message)]

@@ -677,7 +677,9 @@ pub(crate) fn local_hello(kind: SessionKind) -> Option<LocalHello> {
         // §3.3: a Complete part list over the session's request cap continues in CompleteParts EVENTs
         .with(Feature::EXEC_COMPLETE_CONTINUATION)
         // §3.14 rule 14: an unsigned PutObject's permit digest may be CRC-32C (alg 2) once storage offers it too
-        .with(Feature::PERMIT_CRC32C);
+        .with(Feature::PERMIT_CRC32C)
+        // OD-RPC-15 (b): with storage offering bit 12 too, a Dispatch reserves its own credit (no ReserveCredits trip)
+        .with(Feature::EXEC_RESERVE_INLINE);
     let required = FeatureSet::EMPTY.with(Feature::CORE_V1);
     Some(LocalHello {
         role: ServiceRole::Lb,

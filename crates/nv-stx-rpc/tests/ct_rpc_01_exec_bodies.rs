@@ -434,6 +434,7 @@ const FIELDS: &[(&str, &str, &str, u32)] = &[
     ("exec", "ByteRange", "start", 1),
     ("exec", "ByteRange", "end_exclusive", 2),
     ("exec", "CreditRef", "grant_id", 1),
+    ("exec", "CreditRef", "reserve_inline", 2),
     ("exec", "TransportPlan", "kind", 1),
     ("exec", "TransportPlan", "protection", 2),
     ("exec", "TransportPlan", "suite", 3),

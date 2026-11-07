@@ -213,6 +213,54 @@ impl WorkerCredits {
         }
     }
 
+    /// (OD-RPC-15 (b), feature bit 12) A `Dispatch` with `ReserveInline`: [`Self::reserve`] and [`Self::redeem`] in
+    /// one step under the table's lock, so the entry is born consumed and no other caller can take it. The same bound
+    /// as `reserve`. A repeated `Dispatch` of a live execution is the dedupe table's `Duplicate` (admission row 2)
+    /// before this check; here a key (session, request, attempt) that already holds an unused grant with these terms
+    /// adopts it (§3.9: reserve and dispatch are idempotent on the key), and any other entry on the key declines as
+    /// `redeem` would, so one attempt never holds two slots.
+    // SEAM-08 INV-RPC-09: the reservation is held before any execution; a decline starts none
+    pub(crate) fn reserve_redeemed(
+        &self,
+        session: SessionId,
+        what: GrantFor,
+        now: Instant,
+    ) -> Result<u64, Decline> {
+        let mut st = self.lock().ok_or(Decline::Overload)?;
+        st.grants.retain(|_, e| e.consumed || e.expires > now);
+        if let Some((&id, e)) = st.grants.iter_mut().find(|(_, e)| {
+            e.session == session
+                && e.what.request_id == what.request_id
+                && e.what.route_attempt == what.route_attempt
+        }) {
+            return if !e.consumed && e.what == what {
+                e.consumed = true;
+                Ok(id)
+            } else {
+                Err(Decline::Overload)
+            };
+        }
+        // SEAM-08 INV-RPC-16: bounded; a full table declines and never evicts a live grant
+        if st.grants.len() >= self.capacity {
+            return Err(Decline::Overload);
+        }
+        let ttl_ms = u32::try_from(self.ttl.as_millis()).map_err(|_| Decline::Overload)?;
+        let expires = now.checked_add(self.ttl).ok_or(Decline::Overload)?;
+        let grant_id = st.next_grant;
+        st.next_grant = grant_id.checked_add(1).ok_or(Decline::Overload)?;
+        st.grants.insert(
+            grant_id,
+            Entry {
+                session,
+                what,
+                issued: Grant { grant_id, ttl_ms },
+                expires,
+                consumed: true,
+            },
+        );
+        Ok(grant_id)
+    }
+
     /// `ReleaseCredits`: returns this session's unused grant to the table; another session's grant is untouched.
     pub(crate) fn release(&self, session: SessionId, grant_id: u64) -> bool {
         let Some(mut st) = self.lock() else {
@@ -280,6 +328,21 @@ impl GrantSlot {
         now: Instant,
     ) -> Option<Self> {
         credits.redeem(session, grant_id, what, now).then(|| Self {
+            credits: Arc::clone(credits),
+            session,
+            grant_id,
+        })
+    }
+
+    /// Reserves and redeems in one step ([`WorkerCredits::reserve_redeemed`], OD-RPC-15 (b)); `None` on a decline.
+    pub(crate) fn reserve_inline(
+        credits: &Arc<WorkerCredits>,
+        session: SessionId,
+        what: GrantFor,
+        now: Instant,
+    ) -> Option<Self> {
+        let grant_id = credits.reserve_redeemed(session, what, now).ok()?;
+        Some(Self {
             credits: Arc::clone(credits),
             session,
             grant_id,
