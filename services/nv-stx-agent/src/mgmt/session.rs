@@ -495,7 +495,7 @@ async fn route<S: AsyncRead + Unpin>(
         "system.nodes.roles.list" => node_roles(&params, &session, host),
         "system.nodes.services.list" => node_services(&params, &session, host),
         "system.nodes.resource_ownership.get" => node_resource_ownership(&params, &session, host),
-        // SEAM-11 §3.6: node.toml's label and tags, self only, for node.admin only
+        // node.toml's label and tags (SEAM-11 §3.6), self only, for node.admin only
         "system.nodes.topology.get" => node_topology(&params, &session, host),
         // S1.6 S6-R10: the node-authority health inventory, for any session (as readiness)
         "discovery.system_health.get" => system_health(host),

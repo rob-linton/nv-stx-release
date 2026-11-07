@@ -470,7 +470,7 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
     // platform's clock servo). Its guard is what the helper's ProvisionPool/MountPool will be checked against; the
     // claim host serves its snapshot at GET /v1/system/nodes/{node_id}/resource-ownership (SEAM-26 §3.26)
     let ownership = std::sync::Arc::new(RegistryGuard::new(Registry::with_records(m0_baseline())));
-    // SEAM-11 §3.6: node.toml's label and [topology] tags, served as declared at
+    // node.toml's label and [topology] tags (SEAM-11 §3.6), served as declared at
     // GET /v1/system/nodes/{node_id}/topology, with the admitted facts' deployment profile
     let topology = mgmt::local::NodeTopologySource {
         instance_label,
