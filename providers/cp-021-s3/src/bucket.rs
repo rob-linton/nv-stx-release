@@ -64,6 +64,15 @@ pub fn list_buckets_args(req: &ParsedRequest<'_>) -> Result<(), S3Error> {
     plain(req)
 }
 
+/// (S1.14 task 3, pilot) CreateTenantPrincipal's checks: as [`list_buckets_args`], the service path, no body, no
+/// refused header. The request names nothing: storage mints the principal, the credential and its secret.
+///
+/// # Errors
+/// As [`list_buckets_args`].
+pub fn create_principal_args(req: &ParsedRequest<'_>) -> Result<(), S3Error> {
+    list_buckets_args(req)
+}
+
 /// DeleteBucket's checks (§3.8 row 3): a valid bucket name, no body, no refused header.
 ///
 /// # Errors

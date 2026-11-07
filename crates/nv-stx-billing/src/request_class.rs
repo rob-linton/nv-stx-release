@@ -62,6 +62,9 @@ pub const REQUEST_CLASSES_V1: &[(u16, MeterOrdinal)] = &[
     (52, OTHER),
     (53, OTHER),
     (54, OTHER),
+    // SEAM-25 INV-BIL-24: CreateTenantPrincipal (S1.14 task 3, pilot) is an admin request, `requests.other` like
+    // CreateBucket; the SEAM-25 §3.7 row is owed in nv-stx's docs PR
+    (55, OTHER),
 ];
 
 /// The class meter of the operation with SEAM-07 code `code`; `None` for a code with no class, which is a CT-BIL-05

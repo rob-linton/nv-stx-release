@@ -31,6 +31,7 @@ pub mod durable;
 pub mod engine;
 pub mod export;
 pub mod failstop;
+pub mod gc_handoff;
 pub mod get;
 pub mod health;
 pub(crate) mod manifest_walk;

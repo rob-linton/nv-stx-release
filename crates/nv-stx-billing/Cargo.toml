@@ -28,3 +28,6 @@ prost = { workspace = true }
 # as in nv-stx-metadata's registry test).
 [dev-dependencies]
 toml = { workspace = true }
+# Test-only: tests/ct_bil_errors.rs checks every BIL_* code this crate and CP-023 raise against the SEAM-20 registry
+# (schemas/errors/bil.v1.toml, generated into nv-stx-errors).
+nv-stx-errors = { workspace = true }

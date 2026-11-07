@@ -52,6 +52,10 @@ const META_NAME_MAX: usize = 128;
 const META_TOTAL_MAX: usize = 2_048;
 /// The longest `Retry-After` CP-021 sends, in seconds (SEAM-20 §3.14).
 const RETRY_AFTER_MAX_S: u32 = 3_600;
+/// The codes an error response names in `x-nv-stx-error-code` (SEAM-07 §3.22 "nv-stx detail"), the first entries of
+/// OD-S3-02's exposed list, which no manifest carries yet. `IO_PUBLISH_CONFLICT`: a `503 SlowDown` that the client
+/// cannot otherwise tell from load shedding (XO, 7 November 2026).
+const EXPOSED_CODES: [ErrorCode; 1] = [nv_stx_errors::io::IO_PUBLISH_CONFLICT];
 
 /// CP-021, the S3 protocol adapter. Built by nv-stx-lb with the digest of its own build record and its instance
 /// generation (SEAM-16).
@@ -213,10 +217,12 @@ fn operation_id(op: Op) -> S3OperationId {
         Op::GetBucketPolicy => S3OperationId::GetBucketPolicy,
         Op::DeleteBucketPolicy => S3OperationId::DeleteBucketPolicy,
         Op::ListObjectsV2 => S3OperationId::ListObjectsV2,
+        Op::ListObjectVersions => S3OperationId::ListObjectVersions,
         Op::PutObject => S3OperationId::PutObject,
         Op::CopyObject => S3OperationId::CopyObject,
         Op::GetObject => S3OperationId::GetObject,
         Op::HeadObject => S3OperationId::HeadObject,
+        Op::GetObjectTagging => S3OperationId::GetObjectTagging,
         Op::DeleteObject => S3OperationId::DeleteObject,
         Op::DeleteObjects => S3OperationId::DeleteObjects,
         Op::CreateMultipartUpload => S3OperationId::CreateMultipartUpload,
@@ -225,6 +231,7 @@ fn operation_id(op: Op) -> S3OperationId {
         Op::AbortMultipartUpload => S3OperationId::AbortMultipartUpload,
         Op::ListMultipartUploads => S3OperationId::ListMultipartUploads,
         Op::ListParts => S3OperationId::ListParts,
+        Op::CreateTenantPrincipal => S3OperationId::CreateTenantPrincipal,
     }
 }
 
@@ -484,6 +491,29 @@ pub fn head_bucket_args(req: &ParsedRequest<'_>) -> Result<(), S3Error> {
     if !req.bucket().is_some_and(bucket_name) {
         return Err(fail(dm::DM_INVALID_NAME));
     }
+    if !matches!(req.framing(), Framing::None | Framing::Length(0)) {
+        return Err(fail(codes::S3_OPERATION_UNSUPPORTED));
+    }
+    if req
+        .headers()
+        .iter()
+        .any(|&(n, _)| conditional(n) || refused_on_any_op(n))
+    {
+        return Err(fail(codes::S3_HEADER_UNSUPPORTED));
+    }
+    Ok(())
+}
+
+/// GetObjectTagging's checks (S4.6, pilot), the lb op gate's oracle for it (it is answered from the resolved version's
+/// metadata, never relayed or normalized): a valid bucket and key, no request body, and no §3.10 header this version
+/// cannot honour (a conditional, or an any-operation refusal), each an explicit refusal, never ignored (SEAM-07
+/// INV-S3-22). `op::classify` already admitted the query `tagging` alone, so a `versionId` never reaches here.
+///
+/// # Errors
+/// `DM_INVALID_NAME` for a bucket name outside the rules; `S3_KEY_INVALID` or `S3_KEY_TOO_LONG` for the key;
+/// `S3_OPERATION_UNSUPPORTED` for a body; `S3_HEADER_UNSUPPORTED` for a refused header.
+pub fn get_object_tagging_args(req: &ParsedRequest<'_>) -> Result<(), S3Error> {
+    target(req)?;
     if !matches!(req.framing(), Framing::None | Framing::Length(0)) {
         return Err(fail(codes::S3_OPERATION_UNSUPPORTED));
     }
@@ -1353,11 +1383,18 @@ impl S3ProtocolAdapter for Cp021Adapter {
             (RetryAfterRule::Always, None) => Some(1),
         };
         // SEAM-07 INV-S3-40: every response carries x-amz-request-id, the canonical rq_ text, equal to <RequestId>;
-        // no x-amz-id-2 and an empty <HostId/> until the SEAM-13 member secret exists (§3.22); no x-nv-stx-error-code
-        // (OD-S3-02: no manifest lists a code yet)
+        // no x-amz-id-2 and an empty <HostId/> until the SEAM-13 member secret exists (§3.22)
         let mut headers = vec![("x-amz-request-id", rid.clone())];
         if let Some(s) = retry_after {
             headers.push(("Retry-After", s.to_string()));
+        }
+        // SEAM-07 INV-S3-14: x-nv-stx-error-code (§3.22) names a registered code only when the exposed list holds it,
+        // never on an InternalError, and never a code `check_exposable` refuses (credential, binding, concealed)
+        if !internal
+            && EXPOSED_CODES.contains(&e.code())
+            && nv_stx_s3::exposure::check_exposable(error.code_name()).is_ok()
+        {
+            headers.push(("x-nv-stx-error-code", error.code_name().to_owned()));
         }
         // SEAM-20 INV-ERR-01: an error never renders below 400; a HEAD error is the status alone
         if target.head_only {
@@ -1412,6 +1449,46 @@ impl S3ProtocolAdapter for Cp021Adapter {
                     status: 200,
                     headers,
                     body: Vec::new(),
+                }
+            }
+            SuccessOutcome::CreateTenantPrincipal { created } => {
+                // SEAM-07 INV-S3-39: pilot exception (XO ruling (a), 7 Nov 2026): the new secret appears exactly once, in this owner-authorised 2xx body only, with Cache-Control: no-store; never in a header, error, log, audit row or trace; SEAM-07 text owed (nv-stx docs PR)
+                headers.push(("Cache-Control", "no-store".to_owned()));
+                // only values of their own closed alphabets are rendered (none needs XML escaping); anything else
+                // is a 500 with no body, never a partial document
+                let safe = |s: &str, extra: &[u8]| {
+                    !s.is_empty()
+                        && s.bytes()
+                            .all(|c| c.is_ascii_alphanumeric() || extra.contains(&c))
+                };
+                if !(created.principal().starts_with("pr_")
+                    && safe(created.principal(), b"_")
+                    && created.access_key_id().len() == 20
+                    && created.access_key_id().starts_with("NX")
+                    && safe(created.access_key_id(), b"")
+                    && safe(created.secret(), b"+/="))
+                {
+                    return S3Response {
+                        status: 500,
+                        headers,
+                        body: Vec::new(),
+                    };
+                }
+                headers.push(("Content-Type", "application/xml".to_owned()));
+                let mut body = String::with_capacity(256);
+                body.push_str(
+                    "<?xml version=\"1.0\" encoding=\"UTF-8\"?><CreateTenantPrincipalResult><Principal>",
+                );
+                body.push_str(created.principal());
+                body.push_str("</Principal><AccessKeyId>");
+                body.push_str(created.access_key_id());
+                body.push_str("</AccessKeyId><SecretAccessKey>");
+                body.push_str(created.secret());
+                body.push_str("</SecretAccessKey></CreateTenantPrincipalResult>");
+                S3Response {
+                    status: 200,
+                    headers,
+                    body: body.into_bytes(),
                 }
             }
             SuccessOutcome::DeleteBucket
@@ -1563,6 +1640,22 @@ impl S3ProtocolAdapter for Cp021Adapter {
                     body: Vec::new(),
                 }
             }
+            // S4.6: no version holds tags yet, so the set is empty (the variant's doc says why)
+            SuccessOutcome::GetObjectTagging { version_id } => {
+                if let Some(v) = version_id.filter(|v| !v.is_empty()).and_then(header_value) {
+                    headers.push(("x-amz-version-id", v));
+                }
+                let mut body = String::from(XML_DECL);
+                body.push_str("<Tagging xmlns=\"");
+                body.push_str(S3_XMLNS);
+                body.push_str("\"><TagSet></TagSet></Tagging>");
+                headers.push(("Content-Type", "application/xml".to_owned()));
+                S3Response {
+                    status: 200,
+                    headers,
+                    body: body.into_bytes(),
+                }
+            }
             SuccessOutcome::CreateMultipartUpload {
                 bucket,
                 key,
@@ -1650,6 +1743,7 @@ impl S3ProtocolAdapter for Cp021Adapter {
                 body: Vec::new(),
             },
             SuccessOutcome::ListObjectsV2 { document }
+            | SuccessOutcome::ListObjectVersions { document }
             | SuccessOutcome::ListMultipartUploads { document }
             | SuccessOutcome::ListParts { document } => {
                 headers.push(("Content-Type", "application/xml".to_owned()));

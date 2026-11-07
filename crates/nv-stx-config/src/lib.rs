@@ -17,6 +17,7 @@ pub mod bom;
 pub mod bootstrap;
 pub mod core_layout;
 pub mod devmode;
+pub mod devmode_record;
 pub mod effective;
 pub mod ip_accounting;
 pub mod layering;

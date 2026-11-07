@@ -34,6 +34,8 @@
 //!   F (a stand-in but no stripe 0) is `MD_VALUE_MALFORMED`, and G (no stand-in) has no namespace (DENY).
 //! - S15 (WP-D0-11 (e) slice 2c): the audit sealer's range reads `outbox_after` and `last_audit_batch`, the consumer
 //!   cursor `0x72` and batches `0x90`; B sees none of A's, and B's batch planted at A's key is `MD_OWNERSHIP_MISMATCH`.
+//! - S16 (multipart IO_PUBLISH_CONFLICT): eight transactions lock one shared record, the first holding it while the
+//!   others wait, and each writes only its own object; all eight commit (a waiter's PessimisticRetry is locked again).
 
 use std::time::{Duration, Instant};
 
@@ -238,6 +240,132 @@ fn marker(
         generation: g.as_bytes().to_vec(),
         expires_after_ns: 1,
     }
+}
+
+/// Polls every future until all are ready, so their transactions run concurrently on one task (no `futures` crate and
+/// no tokio `macros` feature in this example's dependencies).
+async fn join_all<F: std::future::Future>(fs: Vec<F>) -> Vec<F::Output> {
+    use std::task::Poll;
+    let mut fs: Vec<_> = fs.into_iter().map(|f| Some(Box::pin(f))).collect();
+    let mut out: Vec<Option<F::Output>> = fs.iter().map(|_| None).collect();
+    std::future::poll_fn(|cx| {
+        let mut pending = false;
+        for (slot, o) in fs.iter_mut().zip(out.iter_mut()) {
+            if let Some(f) = slot {
+                match f.as_mut().poll(cx) {
+                    Poll::Ready(v) => {
+                        *o = Some(v);
+                        *slot = None;
+                    }
+                    Poll::Pending => pending = true,
+                }
+            }
+        }
+        if pending {
+            Poll::Pending
+        } else {
+            Poll::Ready(())
+        }
+    })
+    .await;
+    out.into_iter().flatten().collect()
+}
+
+/// S16 (the concurrent multipart IO_PUBLISH_CONFLICT, 7 November 2026): eight transactions each lock one shared,
+/// existing record and write only their own object, the shape of concurrent part re-uploads that each lock their one
+/// MultipartUpload record (SEAM-05 INV-IO-24). The first holds the lock for 400 ms while the other seven wait on it, then
+/// commits. A waiter whose lock request predates that commit gets TiKV's WriteConflict reason PessimisticRetry. CP-019
+/// takes the lock again with a fresh `for_update_ts`, so every transaction commits and every object resolves to its own
+/// generation. Before that, each such waiter failed `MD_CONFLICT`, and object-io's three whole-transaction retries could
+/// run out (`IO_PUBLISH_CONFLICT`).
+async fn s16_shared_lock_waiters(
+    auth: &TikvAuthority,
+    a: &MetadataScope,
+    bucket: BucketId,
+) -> Result<(), String> {
+    const SHARED: &str = "s16-upload";
+    const TAGS: [u8; 8] = [0xB1, 0xB2, 0xB3, 0xB4, 0xB5, 0xB6, 0xB7, 0xB8];
+    publish(
+        auth,
+        a,
+        bucket,
+        SHARED,
+        &generation(0xB0)?,
+        &run_bytes(0xB0)?,
+        None,
+    )
+    .await
+    .map_err(|e| format!("seed the shared record: {:?}", e.code()))?;
+    let one = |i: usize, tag: u8| async move {
+        let k = format!("s16-part-{i}");
+        let g = generation(tag)?;
+        let commit = run_bytes(tag)?;
+        // the first locks at once and holds; the others ask for the lock while it is held
+        let (start, hold) = if i == 0 {
+            (Duration::ZERO, Duration::from_millis(400))
+        } else {
+            (Duration::from_millis(100), Duration::ZERO)
+        };
+        tokio::time::sleep(start).await;
+        let mut t = auth
+            .begin(a, TxnOptions::publication(a.deadline()))
+            .await
+            .map_err(|e| format!("{k} begin: {:?}", e.code()))?;
+        let sk = ObjectHeadKey {
+            bucket,
+            key: key(SHARED)?,
+        };
+        let shared: Result<Option<Versioned<ObjectHead>>, MdError> = t.get_for_update(&sk).await;
+        match shared {
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                let _ = t.rollback().await;
+                return Err(format!("{k}: the shared record read absent"));
+            }
+            Err(e) => {
+                let _ = t.rollback().await;
+                return Err(format!("{k} lock: {:?}", e.code()));
+            }
+        }
+        tokio::time::sleep(hold).await;
+        let hk = ObjectHeadKey {
+            bucket,
+            key: key(&k)?,
+        };
+        let vk = ObjectVersionKey {
+            bucket,
+            key: key(&k)?,
+            generation: g,
+        };
+        let staged = t
+            .put(&vk, &version(&g, 1, &commit))
+            .and_then(|()| t.put_if_revision(&hk, &head(&g, 1, 1, &commit), None));
+        if let Err(e) = staged {
+            let _ = t.rollback().await;
+            return Err(format!("{k} stage: {:?}", e.code()));
+        }
+        t.commit(Some(marker(&commit, bucket, &k, &g)))
+            .await
+            .map(|_| g)
+            .map_err(|e| format!("{k} commit: {:?}", e.code()))
+    };
+    let got = join_all(TAGS.iter().enumerate().map(|(i, t)| one(i, *t)).collect()).await;
+    let failed: Vec<&String> = got.iter().filter_map(|r| r.as_ref().err()).collect();
+    if !failed.is_empty() {
+        return Err(format!(
+            "{} of {} lost: {failed:?}",
+            failed.len(),
+            TAGS.len()
+        ));
+    }
+    for (i, g) in got.iter().flatten().enumerate() {
+        let k = format!("s16-part-{i}");
+        match resolve(auth, a, bucket, &k).await? {
+            Ok(r) if &r == g.as_bytes() => {}
+            other => return Err(format!("{k} resolved as {other:?}")),
+        }
+    }
+    Ok(())
 }
 
 /// S15 (WP-D0-11 (e) slice 2c): the audit sealer's two range reads over real TiKV, and its cursor and batch records.
@@ -992,6 +1120,10 @@ pub(crate) async fn run(auth: &TikvAuthority, raw: &TransactionClient) -> Vec<Ou
         "s15_audit_sealer_reads",
         s15_audit_sealer_reads(auth, raw, &a, &b, bucket, &g1).await,
     ));
+    out.push((
+        "s16_shared_lock_waiters",
+        s16_shared_lock_waiters(auth, &a, bucket).await,
+    ));
     // S9-S11 exist only in a test-doubles build; otherwise `not_built` names them and nothing is pushed
     #[cfg(feature = "test-doubles")]
     out.push((
@@ -1620,10 +1752,25 @@ async fn s10_bed_seed_lookup_credential(
             ans.principal_kind, ans.principal_home, ans.membership
         ));
     }
-    // PRESERVE (SEAM-03 0.32 §12 D13): field 10 is the generation of the facts' own row (the stand-in's 9)
-    if ans.principal_mirror_generation.get() != 9 {
+    // PRESERVE (SEAM-03 0.32 §12 D13): field 10 is the generation of the facts' own row. Since #993 the seed writes
+    // the principal's mirror row at generation 1 and the adapter reads it before the stand-in, so the answer is the
+    // stored row's 1, never the stand-in's 9 for the same principal. LookupCredential's fallback is the stand-in's
+    // `principal_facts` (not `principal_mirror`), asked of the same fixture here, so its answer could not pass as the
+    // row's
+    let stand_in = S9StandIns {
+        a: n,
+        principals: Vec::new(),
+    }
+    .principal_facts(&n, &ids(PrincipalId::from_bytes([0x0F; 16]), "principal")?)
+    .map(|f| f.mirror_generation.get());
+    if stand_in != Some(9) {
         return Err(format!(
-            "principal_mirror_generation {}",
+            "the stand-in serves {stand_in:?} for the principal, not 9"
+        ));
+    }
+    if ans.principal_mirror_generation.get() != 1 {
+        return Err(format!(
+            "principal_mirror_generation {} (the stored row is at 1; the stand-in serves 9)",
             ans.principal_mirror_generation
         ));
     }
@@ -1985,7 +2132,19 @@ async fn s12_bed_seed_bucket_policy_state(
     }
     // The decision reads (P5-3d-3a, SEAM-14 §3.12). Each principal's own read names the five keys nv-stx-lb's
     // decision read names: one namespace stripe, the bucket guard, its credential, its mirror and the tenant mirror.
-    // The two mirrors come from the stand-ins (OD-MD-29): the principal mirror at 3, the tenant mirror at 2.
+    // The tenant mirror comes from the stand-in (OD-MD-29) at 2. The principal mirror is the stored row each
+    // principal's credential seed wrote at 1 (#993, OD-MD-24 (a)): the adapter reads it before the stand-in, which
+    // serves 3 for both principals (checked below), so a stand-in answer cannot pass as the row's.
+    let stand = S9StandIns {
+        a: e,
+        principals: vec![principal, member],
+    };
+    for p in [principal, member] {
+        let s = stand.principal_mirror(&e, &p).map(NonZeroU64::get);
+        if s != Some(3) {
+            return Err(format!("the stand-in serves {s:?} for {p:?}, not 3"));
+        }
+    }
     let decision_keys = |cred: &S3CredentialRecord, p: PrincipalId| {
         vec![
             PolicyGuardKey::NsPolicy { stripe: 0 },
@@ -2010,7 +2169,7 @@ async fn s12_bed_seed_bucket_policy_state(
             decode_policy_state_answer(&got_d, &rps_d).map_err(|e| format!("answer: {e:?}"))?;
         let want_d = keys
             .into_iter()
-            .zip([1u64, 1, 1, 3, 2])
+            .zip([1u64, 1, 1, 1, 2])
             .map(|(k, n)| {
                 NonZeroU64::new(n)
                     .map(|g| (k, GuardRead::Present(g)))

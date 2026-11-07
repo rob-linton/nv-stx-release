@@ -50,6 +50,8 @@ pub(crate) fn action_of(op: S3OperationId) -> Option<&'static str> {
     match op {
         // a HEAD reads what a GET reads, so it is the same action (AWS: HeadObject needs s3:GetObject)
         S3OperationId::GetObject | S3OperationId::HeadObject => Some("s3:GetObject"),
+        // S4.6 (AWS): its own action on the object, which the owner holds (`OWNER_OBJECT_ACTIONS`)
+        S3OperationId::GetObjectTagging => Some("s3:GetObjectTagging"),
         S3OperationId::PutObject => Some("s3:PutObject"),
         // HeadBucket and GetBucketLocation are authorized as s3:ListBucket on the bucket (SEAM-14 §3.10 S3 action map)
         S3OperationId::ListObjectsV2
@@ -60,6 +62,9 @@ pub(crate) fn action_of(op: S3OperationId) -> Option<&'static str> {
         S3OperationId::ListBuckets => Some("s3:ListBuckets"),
         // SEAM-14 OD-AUZ-30: on the namespace target, allowed only for the namespace owner (§3.11.1)
         S3OperationId::CreateBucket => Some("s3:CreateBucket"),
+        // S1.14 task 3 (pilot, SEAM-14 OD-AUZ-30): an nv-stx action, on the namespace target, for its owner alone
+        // (`OwnerOnlyEvaluator::OWNER_NAMESPACE_ACTIONS`); its SEAM-14 §3.10 row is owed in nv-stx's docs PR
+        S3OperationId::CreateTenantPrincipal => Some("nvstx:CreateTenantPrincipal"),
         // SEAM-14 INV-AUZ-62: on the bucket target, allowed only for the bucket's owner (§3.11.1 closed list)
         S3OperationId::DeleteBucket => Some("s3:DeleteBucket"),
         // pilot multipart (AWS): the upload, its parts and its completion are s3:PutObject; an abort its own action
@@ -70,6 +75,8 @@ pub(crate) fn action_of(op: S3OperationId) -> Option<&'static str> {
         // pilot multipart listing (AWS): the bucket's uploads, and one upload's parts on its object
         S3OperationId::ListMultipartUploads => Some("s3:ListBucketMultipartUploads"),
         S3OperationId::ListParts => Some("s3:ListMultipartUploadParts"),
+        // WP-D3-02 task 7 (AWS): on the bucket target (`OwnerOnlyEvaluator::OWNER_BUCKET_ACTIONS`)
+        S3OperationId::ListObjectVersions => Some("s3:ListBucketVersions"),
         // WP-D0-17 PR-2: on the bucket target, decided by the bucket's owner alone (CP-018 `POLICY_ACTIONS`)
         S3OperationId::PutBucketPolicy => Some("s3:PutBucketPolicy"),
         S3OperationId::GetBucketPolicy => Some("s3:GetBucketPolicy"),
@@ -97,6 +104,7 @@ pub(crate) fn bucket_op(op: S3OperationId) -> bool {
             | S3OperationId::GetBucketLocation
             | S3OperationId::DeleteBucket
             | S3OperationId::ListMultipartUploads
+            | S3OperationId::ListObjectVersions
             | S3OperationId::PutBucketPolicy
             | S3OperationId::GetBucketPolicy
             | S3OperationId::DeleteBucketPolicy
@@ -253,6 +261,162 @@ pub(crate) async fn read_policy_state(
         }
     }
     Err(client_code(last))
+}
+
+/// How long a read #2 answer may decide later GetObject and HeadObject requests. Freshness never rests on this bound:
+/// such a request's ResolveRead carries the decision's policy generation and accepted guards, CP-019 rereads them in
+/// the snapshot it resolves from, and a moved one is `AUZ_POLICY_CHANGED` (SEAM-03 §3.16 item (f)), which evicts the
+/// entry ([`PolicyCache::evict`]). The bound only ages out answers no request disproves.
+pub(crate) const POLICY_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(2);
+/// The most (endpoint, credential, bucket) slots the cache holds; a full cache is emptied before the next insert.
+const POLICY_CACHE_SLOTS: usize = 1_024;
+
+/// (endpoint, its generation, credential, its generation, bucket name): every input of read #2 but the object's
+/// stripe, which needs the bucket ID the slot holds.
+pub(crate) type SlotKey = ([u8; 16], u64, [u8; 16], u64, Vec<u8>);
+
+struct Slot {
+    at: std::time::Instant,
+    bucket: BucketId,
+    /// Read #2's answer per object policy stripe (at most `NS_POLICY_STRIPES`).
+    by_stripe: Vec<(u16, PolicyStateAnswer)>,
+}
+
+/// The lb's cache of read #2 answers for GetObject and HeadObject (D37: two of a small GET's three C2 calls, and the
+/// storage META sessions' load). Only those two operations use it, because only their ResolveRead rechecks the
+/// decision's generation and guards fail-closed in the same request (see [`POLICY_CACHE_TTL`]); every other operation
+/// reads the policy state each time. The decision itself (evaluator, restriction, acceptance) still runs per request.
+#[derive(Default)]
+pub(crate) struct PolicyCache {
+    slots: std::sync::Mutex<std::collections::HashMap<SlotKey, Slot>>,
+}
+
+impl std::fmt::Debug for PolicyCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PolicyCache")
+    }
+}
+
+/// The slot of `bucket` under `ev`'s endpoint and credential.
+pub(crate) fn slot_key(ev: &VerifiedRequestEvidence, bucket: &[u8]) -> SlotKey {
+    (
+        *ev.endpoint.as_bytes(),
+        ev.endpoint_generation.get(),
+        *ev.credential.as_bytes(),
+        ev.credential_generation.get(),
+        bucket.to_vec(),
+    )
+}
+
+impl PolicyCache {
+    fn slots(&self) -> std::sync::MutexGuard<'_, std::collections::HashMap<SlotKey, Slot>> {
+        self.slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The cached answer for object `key` in slot `k` ([`slot_key`]), if one younger than [`POLICY_CACHE_TTL`] exists
+    /// at `now`.
+    pub(crate) fn get(
+        &self,
+        k: &SlotKey,
+        key: &[u8],
+        now: std::time::Instant,
+    ) -> Option<PolicyStateAnswer> {
+        let mut slots = self.slots();
+        let slot = slots.get(k)?;
+        if now.saturating_duration_since(slot.at) >= POLICY_CACHE_TTL {
+            slots.remove(k);
+            return None;
+        }
+        let stripe = stripe_of(&slot.bucket, key);
+        slot.by_stripe
+            .iter()
+            .find(|(s, _)| *s == stripe)
+            .map(|(_, a)| a.clone())
+    }
+
+    /// Keeps read #2's `answer` for object `key` in slot `k`; an answer without a bucket is never kept.
+    pub(crate) fn put(
+        &self,
+        k: SlotKey,
+        key: &[u8],
+        answer: &PolicyStateAnswer,
+        now: std::time::Instant,
+    ) {
+        let Some(id) = answer.bucket.as_ref().map(|b| b.bucket) else {
+            return;
+        };
+        let stripe = stripe_of(&id, key);
+        let mut slots = self.slots();
+        if !slots.contains_key(&k) && slots.len() >= POLICY_CACHE_SLOTS {
+            slots.clear();
+        }
+        let slot = slots.entry(k).or_insert_with(|| Slot {
+            at: now,
+            bucket: id,
+            by_stripe: Vec::new(),
+        });
+        // a bucket replaced under the same name starts a new slot; its age is the new answer's
+        if slot.bucket != id {
+            *slot = Slot {
+                at: now,
+                bucket: id,
+                by_stripe: Vec::new(),
+            };
+        }
+        slot.by_stripe.retain(|(s, _)| *s != stripe);
+        slot.by_stripe.push((stripe, answer.clone()));
+    }
+
+    /// Drops slot `k`: its answer was found behind the request's own facts when it was decided.
+    pub(crate) fn forget(&self, k: &SlotKey) {
+        self.slots().remove(k);
+    }
+
+    /// Drops every answer for `bucket` under `credential`: its ResolveRead found a guard or the policy generation
+    /// moved, so the next request reads the policy state again.
+    pub(crate) fn evict(&self, credential: &nv_stx_types::id::CredentialId, bucket: &BucketId) {
+        let c = *credential.as_bytes();
+        self.slots()
+            .retain(|k, s| !(k.2 == c && s.bucket == *bucket));
+    }
+}
+
+/// Steps 1-5, through `cache` when one is given and the request names a key (a GetObject or HeadObject,
+/// [`policy_cacheable`]): its answer when it holds one younger than [`POLICY_CACHE_TTL`], else
+/// [`read_policy_state`], whose answer it keeps. Without a cache, [`read_policy_state`] alone. The flag is whether the
+/// answer came from the cache (the caller re-decides once, uncached, when the request's ResolveRead finds it moved).
+///
+/// # Errors
+/// As [`read_policy_state`].
+pub(crate) async fn read_policy_state_via(
+    cache: Option<&PolicyCache>,
+    meta: &MetaClient,
+    header: &MetaHeader,
+    ev: &VerifiedRequestEvidence,
+    bucket: &[u8],
+    key: Option<&[u8]>,
+) -> Result<(PolicyStateAnswer, bool), ErrorCode> {
+    let (Some(cache), Some(k)) = (cache, key) else {
+        return Ok((
+            read_policy_state(meta, header, ev, bucket, key).await?,
+            false,
+        ));
+    };
+    let now = std::time::Instant::now();
+    let slot = slot_key(ev, bucket);
+    if let Some(answer) = cache.get(&slot, k, now) {
+        return Ok((answer, true));
+    }
+    let answer = read_policy_state(meta, header, ev, bucket, key).await?;
+    cache.put(slot, k, &answer, now);
+    Ok((answer, false))
+}
+
+/// Whether `op` may be decided from a cached read #2 answer: an operation whose ResolveRead rechecks the decision.
+pub(crate) fn policy_cacheable(op: S3OperationId) -> bool {
+    matches!(op, S3OperationId::GetObject | S3OperationId::HeadObject)
 }
 
 /// The code a failed policy read is answered with. `MD_GUARD_KEY_UNKNOWN` is not client-facing (SEAM-03 §6): after its
@@ -747,7 +911,12 @@ pub(crate) fn decide_namespace(
     }
     check_fences(parts, answer)?;
     let action_text = action_of(parts.op)
-        .filter(|a| matches!(*a, "s3:ListBuckets" | "s3:CreateBucket"))
+        .filter(|a| {
+            matches!(
+                *a,
+                "s3:ListBuckets" | "s3:CreateBucket" | "nvstx:CreateTenantPrincipal"
+            )
+        })
         .ok_or_else(|| internal("action"))?;
     // SEAM-14 INV-AUZ-62: check 6 with no answered bucket: every restricted credential is denied, rendered as the
     // evaluator's deny (SEAM-14 0.27: a per-candidate filter by r.buckets would be a later widening)
@@ -832,8 +1001,24 @@ impl NamespaceDecided {
     /// `AUZ_DENIED` (the evaluator's deny: not the namespace owner, or no owner read), `AUZ_EVALUATOR_UNAVAILABLE`,
     /// `AUZ_POLICY_CHANGED` (a decision not bound to the read) or `ERR_INTERNAL` (another action).
     pub(crate) fn accept_create(&self) -> Result<AcceptedDecision, ErrorCode> {
-        if self.action.as_str() != "s3:CreateBucket" {
-            tracing::error!("a namespace decision for another action reached CreateBucket");
+        self.accept_namespace_action("s3:CreateBucket")
+    }
+
+    /// (S1.14 task 3) CreateTenantPrincipal's decision: `nvstx:CreateTenantPrincipal` on the `Namespace` target, decided
+    /// and accepted exactly as [`Self::accept_create`] (the owner-only evaluator allows it to the namespace owner alone).
+    ///
+    /// # Errors
+    /// As [`Self::accept_create`].
+    pub(crate) fn accept_create_principal(&self) -> Result<AcceptedDecision, ErrorCode> {
+        self.accept_namespace_action("nvstx:CreateTenantPrincipal")
+    }
+
+    fn accept_namespace_action(&self, expected: &str) -> Result<AcceptedDecision, ErrorCode> {
+        if self.action.as_str() != expected {
+            tracing::error!(
+                expected,
+                "a namespace decision for another action reached a namespace create"
+            );
             return Err(err::ERR_INTERNAL);
         }
         let scope = *self.input.scope();

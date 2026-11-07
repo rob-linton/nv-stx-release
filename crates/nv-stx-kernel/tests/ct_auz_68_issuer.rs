@@ -32,6 +32,7 @@ use nv_stx_kernel::authority::{
     mint_request_context,
 };
 use nv_stx_s3::op::S3OperationId;
+use nv_stx_types::ActionId;
 use nv_stx_types::context::{
     AccessClass, AdmissionRef, BucketContext, BucketEncryptionSummary, EncryptionSummary,
     EndpointBinding, ObjectTarget, OperationCode, RequestContext, StorageFormatVersion,
@@ -332,14 +333,37 @@ fn target_of(ctx: &RequestContext) -> AuthzTarget {
     }
 }
 
-/// The kernel's acceptance of a decision for `ctx` over `guards` (the sealed test constructor; the product path is
-/// `accept_decision`, CT-AUZ-19).
+/// The SEAM-14 §3.10 action an lb decision for `operation` names (the lb's `action_of`, written out here on its own:
+/// the test's table, never the kernel's).
+fn action_for(operation: OperationCode) -> ActionId {
+    let text = match operation {
+        op::GET_OBJECT | op::HEAD_OBJECT => "s3:GetObject",
+        op::PUT_OBJECT
+        | op::CREATE_MULTIPART_UPLOAD
+        | op::UPLOAD_PART
+        | op::COMPLETE_MULTIPART_UPLOAD => "s3:PutObject",
+        op::DELETE_OBJECT => "s3:DeleteObject",
+        op::ABORT_MULTIPART_UPLOAD => "s3:AbortMultipartUpload",
+        op::CREATE_BUCKET => "s3:CreateBucket",
+        op::CREATE_PRINCIPAL => "nvstx:CreateTenantPrincipal",
+        op::DELETE_BUCKET => "s3:DeleteBucket",
+        op::PUT_BUCKET_POLICY => "s3:PutBucketPolicy",
+        op::DELETE_BUCKET_POLICY => "s3:DeleteBucketPolicy",
+        // ListObjectsV2, the one other operation these tests name
+        _ => "s3:ListBucket",
+    };
+    text.parse().unwrap()
+}
+
+/// The kernel's acceptance of a decision for `ctx` over `guards`, for the action of the context's operation (the
+/// sealed test constructor; the product path is `accept_decision`, CT-AUZ-19).
 fn accepted_for(ctx: &RequestContext, guards: &PolicyGuardSet) -> AcceptedDecision {
     AcceptedDecision::for_test(
         guards.clone(),
         ctx.principal().principal,
         *ctx.scope(),
         target_digest(ctx.scope(), &target_of(ctx)),
+        action_for(ctx.operation()),
     )
 }
 
@@ -1793,7 +1817,13 @@ fn ct_auz_68_issue_refuses_an_acceptance_for_another_principal_scope_or_target()
     let auth = authority(NS);
     let own_target = AuthzTarget::Object(tid(3), ObjectKey::from_wire_bytes(KEY).unwrap());
     let acc = |principal, scope: NamespaceScope, target: &AuthzTarget| {
-        AcceptedDecision::for_test(guards(), principal, scope, target_digest(&scope, target))
+        AcceptedDecision::for_test(
+            guards(),
+            principal,
+            scope,
+            target_digest(&scope, target),
+            action_for(ctx.operation()),
+        )
     };
     let p = ctx.principal().principal;
     let other_principal = acc(tid(9), ns(NS), &own_target);
@@ -1853,6 +1883,7 @@ fn ct_auz_68_issue_refuses_an_acceptance_with_another_authority() {
         ctx.principal().principal,
         ns(NS),
         target_digest(&ns(NS), &own_target),
+        action_for(ctx.operation()),
     );
     refused(
         &with_acceptance(&ctx, &acc, &authority(OTHER_NS)),
@@ -1988,6 +2019,7 @@ fn ct_auz_68_bucket_admin_refuses_what_is_not_a_namespace_create() {
         ctx.principal().principal,
         ns(NS),
         target_digest(&ns(NS), &AuthzTarget::Bucket(tid(3))),
+        action_for(ctx.operation()),
     );
     refuse(
         &ctx,
@@ -2080,6 +2112,7 @@ fn ct_auz_68_bucket_admin_refuses_what_is_not_a_bucket_delete() {
         ctx.principal().principal,
         ns(NS),
         target_digest(&ns(NS), &AuthzTarget::Namespace),
+        action_for(ctx.operation()),
     );
     refuse(
         issue_delete(&ctx, &for_namespace, b""),
@@ -2087,4 +2120,198 @@ fn ct_auz_68_bucket_admin_refuses_what_is_not_a_bucket_delete() {
     );
     // the paired PRESERVE on the same fixture
     assert!(issue_delete(&ctx, &acc, b"").is_ok());
+}
+
+// ---- S1.14 task 3: kind 13 BucketAdmin, target CreatePrincipal (CreateTenantPrincipal) ----------------------------
+
+/// PRESERVE: the kernel's CreateTenantPrincipal code is SEAM-07's (the pilot ordinal 55, `S3OperationId` through the
+/// dev-dependency), and the token issued from a kernel-minted namespace context (no bucket, no object, no name) equals
+/// the independent reference (`token-kcap-principal-create`, target tag 3).
+#[test]
+fn ct_auz_68_create_principal_token_equals_the_independent_reference() {
+    assert_eq!(
+        op::CREATE_PRINCIPAL.0,
+        S3OperationId::CreateTenantPrincipal.code()
+    );
+    assert_eq!(op::CREATE_PRINCIPAL.0, 55);
+    let ctx = create_ctx(NS, op::CREATE_PRINCIPAL, AccessClass::Admin, false);
+    let acc = accepted_for(&ctx, &ns_guards());
+    let t = issue_principal(&ctx, &acc, &authority(NS), b"").unwrap();
+    assert_eq!(t.token(), vector("token-kcap-principal-create"));
+}
+
+/// One kind 13 issuance from `ctx` with the request's `name` (a CreateTenantPrincipal carries none).
+fn issue_principal(
+    ctx: &RequestContext,
+    acc: &AcceptedDecision,
+    auth: &AuthenticatedNamespaceAuthority,
+    name: &[u8],
+) -> Result<IssuedCapability, AuthError> {
+    issue_bucket_admin(
+        &BucketIssueRequest {
+            ctx,
+            accepted: acc,
+            authority: auth,
+            name,
+            holder: holder(),
+            issuer: InstanceRef {
+                id: tid(41),
+                generation: InstanceGeneration::new(1).unwrap(),
+            },
+            issued_at_ms: 0,
+            ttl_ms: None,
+        },
+        tid(99),
+        &session_key(),
+    )
+}
+
+/// DENY, each against the PRESERVE above: a request carrying a name, a context naming a bucket, `Write` access instead
+/// of `Admin`, an acceptance for a bucket target, and another namespace's authority. Nothing is minted for any.
+#[test]
+fn ct_auz_68_create_principal_refuses_what_is_not_a_namespace_principal_create() {
+    let refuse = |r: Result<IssuedCapability, AuthError>, why: &str| {
+        assert_eq!(r.map(|_| ()), Err(AuthError::CapabilityInvalid), "{why}");
+    };
+    let ctx = create_ctx(NS, op::CREATE_PRINCIPAL, AccessClass::Admin, false);
+    let acc = accepted_for(&ctx, &ns_guards());
+    refuse(
+        issue_principal(&ctx, &acc, &authority(NS), b"pi-name"),
+        "a request carrying a name",
+    );
+    let bucketed = create_ctx(NS, op::CREATE_PRINCIPAL, AccessClass::Admin, true);
+    refuse(
+        issue_principal(
+            &bucketed,
+            &accepted_for(&bucketed, &ns_guards()),
+            &authority(NS),
+            b"",
+        ),
+        "a context naming a bucket",
+    );
+    let write = create_ctx(NS, op::CREATE_PRINCIPAL, AccessClass::Write, false);
+    refuse(
+        issue_principal(
+            &write,
+            &accepted_for(&write, &ns_guards()),
+            &authority(NS),
+            b"",
+        ),
+        "Write access",
+    );
+    let for_bucket = AcceptedDecision::for_test(
+        ns_guards(),
+        ctx.principal().principal,
+        ns(NS),
+        target_digest(&ns(NS), &AuthzTarget::Bucket(tid(3))),
+        action_for(ctx.operation()),
+    );
+    refuse(
+        issue_principal(&ctx, &for_bucket, &authority(NS), b""),
+        "an acceptance for a bucket target",
+    );
+    refuse(
+        issue_principal(&ctx, &acc, &authority(OTHER_NS), b""),
+        "another namespace's authority",
+    );
+    // the paired PRESERVE on the same fixture
+    assert!(issue_principal(&ctx, &acc, &authority(NS), b"").is_ok());
+}
+
+/// #1020 review M1 (S1.14 task 3), CT-AUZ-68 DENY: CreateBucket and CreateTenantPrincipal both act on the namespace
+/// target, so their acceptances have equal target digests. An acceptance for one never issues the other's token: a
+/// CreateBucket acceptance with a CreateTenantPrincipal context, and a CreateTenantPrincipal acceptance with a
+/// CreateBucket context, are both refused; so are a DeleteBucket acceptance with a CreateTenantPrincipal context and
+/// an `s3:GetObject` acceptance. ALLOW on the same fixtures: each acceptance issues for its own operation.
+#[test]
+fn ct_auz_68_a_namespace_acceptance_issues_only_for_its_own_action() {
+    let refuse = |r: Result<IssuedCapability, AuthError>, why: &str| {
+        assert_eq!(r.map(|_| ()), Err(AuthError::CapabilityInvalid), "{why}");
+    };
+    let principal_ctx = create_ctx(NS, op::CREATE_PRINCIPAL, AccessClass::Admin, false);
+    let bucket_ctx = create_ctx(NS, op::CREATE_BUCKET, AccessClass::Admin, false);
+    // one target digest for both: the action is the only difference
+    assert_eq!(
+        target_of(&principal_ctx),
+        target_of(&bucket_ctx),
+        "both are on the namespace target"
+    );
+    let as_action = |ctx: &RequestContext, action: &str| {
+        AcceptedDecision::for_test(
+            ns_guards(),
+            ctx.principal().principal,
+            ns(NS),
+            target_digest(&ns(NS), &AuthzTarget::Namespace),
+            action.parse().unwrap(),
+        )
+    };
+    let create_bucket = as_action(&principal_ctx, "s3:CreateBucket");
+    let create_principal = as_action(&principal_ctx, "nvstx:CreateTenantPrincipal");
+    refuse(
+        issue_principal(&principal_ctx, &create_bucket, &authority(NS), b""),
+        "a CreateBucket acceptance for a CreateTenantPrincipal context",
+    );
+    refuse(
+        issue_create(&bucket_ctx, &create_principal, &authority(NS), holder()),
+        "a CreateTenantPrincipal acceptance for a CreateBucket context",
+    );
+    refuse(
+        issue_principal(
+            &principal_ctx,
+            &as_action(&principal_ctx, "s3:DeleteBucket"),
+            &authority(NS),
+            b"",
+        ),
+        "a DeleteBucket acceptance for a CreateTenantPrincipal context",
+    );
+    refuse(
+        issue_principal(
+            &principal_ctx,
+            &as_action(&principal_ctx, "s3:GetObject"),
+            &authority(NS),
+            b"",
+        ),
+        "an s3:GetObject acceptance for a CreateTenantPrincipal context",
+    );
+    // ALLOW: each acceptance issues for its own operation, on the same fixtures
+    assert!(issue_principal(&principal_ctx, &create_principal, &authority(NS), b"").is_ok());
+    assert!(issue_create(&bucket_ctx, &create_bucket, &authority(NS), holder()).is_ok());
+}
+
+/// #1020 review M1, the bucket target (PR-B2 review MED-1), CT-AUZ-68: DeleteBucket, PutBucketPolicy and
+/// DeleteBucketPolicy all act on the bucket, so their acceptances have equal target digests. DENY: for each of the
+/// three contexts, an acceptance for either of the other two actions is refused. ALLOW on the same fixture: the
+/// context's own action issues.
+#[test]
+fn ct_auz_68_a_bucket_acceptance_issues_only_for_its_own_action() {
+    let ops = [
+        (op::DELETE_BUCKET, "s3:DeleteBucket"),
+        (op::PUT_BUCKET_POLICY, "s3:PutBucketPolicy"),
+        (op::DELETE_BUCKET_POLICY, "s3:DeleteBucketPolicy"),
+    ];
+    for (operation, own) in ops {
+        let ctx = create_ctx(NS, operation, AccessClass::Admin, true);
+        assert_eq!(target_of(&ctx), AuthzTarget::Bucket(tid(3)), "{own}");
+        let as_action = |action: &str| {
+            AcceptedDecision::for_test(
+                guards(),
+                ctx.principal().principal,
+                ns(NS),
+                target_digest(&ns(NS), &AuthzTarget::Bucket(tid(3))),
+                action.parse().unwrap(),
+            )
+        };
+        for (_, other) in ops.iter().filter(|(o, _)| *o != operation) {
+            assert_eq!(
+                issue_delete(&ctx, &as_action(other), b"").map(|_| ()),
+                Err(AuthError::CapabilityInvalid),
+                "an {other} acceptance for a {own} context"
+            );
+        }
+        // ALLOW: the context's own action, on the same fixture
+        assert!(
+            issue_delete(&ctx, &as_action(own), b"").is_ok(),
+            "the {own} acceptance for its own context"
+        );
+    }
 }

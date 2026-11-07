@@ -338,3 +338,99 @@ fn a_created_credential_is_known_only_through_its_own_namespace_endpoint() {
     assert_eq!(foreign.code(), auz::AUZ_CREDENTIAL_UNKNOWN);
     assert_eq!(format!("{foreign:?}"), format!("{invented:?}"));
 }
+
+/// A test-only subscriber recording every event and span field at every level, TRACE included.
+#[derive(Default)]
+struct AllLog(std::sync::Mutex<Vec<String>>);
+
+struct AllFields(String);
+
+impl tracing::field::Visit for AllFields {
+    fn record_debug(&mut self, f: &tracing::field::Field, v: &dyn core::fmt::Debug) {
+        self.0.push_str(&format!("{}={v:?};", f.name()));
+    }
+}
+
+impl tracing::Subscriber for AllLog {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn max_level_hint(&self) -> Option<tracing::level_filters::LevelFilter> {
+        Some(tracing::level_filters::LevelFilter::TRACE)
+    }
+    fn new_span(&self, a: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        let mut f = AllFields(a.metadata().name().to_owned());
+        a.record(&mut f);
+        self.0.lock().unwrap().push(f.0);
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, r: &tracing::span::Record<'_>) {
+        let mut f = AllFields(String::new());
+        r.record(&mut f);
+        self.0.lock().unwrap().push(f.0);
+    }
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, e: &tracing::Event<'_>) {
+        let mut f = AllFields(String::new());
+        e.record(&mut f);
+        self.0.lock().unwrap().push(f.0);
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+/// S1.14 task 3, the KEYS test at the CP-019 boundary (SEAM-07 INV-S3-39, SEAM-14 INV-AUZ-42): under a TRACE-level
+/// capture, neither a create nor a refused one logs the secret (raw bytes in any `Debug` spelling, hex or its text
+/// form) or the access key ID; the paired allow is that the create succeeds and the stored secret opens back.
+#[test]
+fn create_principal_logs_no_secret_and_no_access_key_at_trace() {
+    let log = std::sync::Arc::new(AllLog::default());
+    let mem = Mem::default();
+    let s = admin_scope(1, A, Some(OP_CREATE_PRINCIPAL));
+    let (ok, refused, malformed) =
+        tracing::subscriber::with_default(std::sync::Arc::clone(&log), || {
+            tracing::callsite::rebuild_interest_cache();
+            let ok = create(&mem, &req(&s, AKID, 0x71, 0x81));
+            let none = RingSecretSealer::new(None).unwrap();
+            let refused = block_on(create_principal(&mem, &none, &req(&s, AKID, 0x72, 0x82)));
+            let malformed = create(&mem, &req(&s, "NXppppppppppppppppPP", 0x73, 0x83));
+            (ok, refused, malformed)
+        });
+    // ALLOW: the create succeeded and wrote the credential record (its secret opening back is the first test's)
+    let out = ok.unwrap();
+    assert_eq!(out.credential, credential(0x71));
+    assert!(
+        mem.get::<S3CredentialBody>(
+            &s,
+            &S3CredentialKey {
+                access_key_id: AKID.as_bytes().to_vec(),
+            },
+        )
+        .is_some()
+    );
+    assert!(refused.is_err() && malformed.is_err());
+    // DENY: no captured line carries any spelling of the secret or the access key ID
+    let text = nv_stx_auth::s3cred::secret_text(&SECRET);
+    let text = core::str::from_utf8(&*text).unwrap().to_owned();
+    let raw_debug = format!("{:?}", &SECRET[..4]);
+    let raw_debug = raw_debug
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_owned();
+    let hex: String = SECRET.iter().take(4).map(|b| format!("{b:02x}")).collect();
+    let lines = log.0.lock().unwrap();
+    for l in lines.iter() {
+        for leak in [
+            text.as_str(),
+            raw_debug.as_str(),
+            hex.as_str(),
+            AKID,
+            "NXpppp",
+        ] {
+            assert!(
+                !l.contains(leak),
+                "a captured line carries a secret spelling: {l}"
+            );
+        }
+    }
+}

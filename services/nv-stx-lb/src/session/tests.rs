@@ -875,6 +875,32 @@ pub(crate) fn with_streams<T>(
     (out, held, h.join().expect("harness: the acceptor thread"))
 }
 
+/// [`with_streams`] through [`serve_exec`] instead of [`serve`]: `body` also gets the session's [`ExecPeer`] (its
+/// capability key and storage's verified facts), so it can build an `ExecClient` on the same session, as `main` does.
+#[cfg(feature = "provider-cp-021")]
+pub(crate) fn with_exec_streams<T>(
+    c: &Case,
+    storage: StorageId,
+    script: Script,
+    body: impl AsyncFnOnce(streams::Client, ExecPeer) -> T,
+) -> (T, Held, Report) {
+    let h = acceptor::spawn(&c.inputs.path, storage, script);
+    let (out, held) = rt().block_on(async {
+        let ready = establish(&c.me, &c.inputs, &params(10_000))
+            .await
+            .expect("harness: a Ready session");
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let (client, exec, task) = serve_exec(ready, async move {
+            let _ = stop_rx.await;
+        });
+        let task = tokio::spawn(task);
+        let out = body(client, exec).await;
+        let _ = stop_tx.send(());
+        (out, task.await.expect("harness: the session task"))
+    });
+    (out, held, h.join().expect("harness: the acceptor thread"))
+}
+
 /// A structurally valid META `LookupCredential` envelope (SEAM-08 §3.28) around the SEAM-03 golden request body, built
 /// here with nv-stx-rpc's prost mirror (not the lb's META client), for the stream-level tests.
 fn lookup_envelope(request_last: u8) -> Zeroizing<Vec<u8>> {
@@ -1360,4 +1386,73 @@ fn a_send_to_a_peer_that_never_reads_or_sends_fails_after_the_idle_budget() {
         "{took:?}"
     );
     drop(st);
+}
+
+#[test]
+fn the_reader_hands_each_packet_over_whole_and_exactly_sized() {
+    // (a) of the lb GET profile (XO, 7 November 2026): each packet is received into a buffer of exactly its length and
+    // handed to the session as it is (no copy, nothing kept in the reader). PRESERVE: the bytes are the bytes sent,
+    // a packet over the bound is still refused as truncated (SEAM-08 INV-RPC-28), and EOF is still Closed
+    let (lb, st) = pair("handover");
+    let bound = 100_000;
+    let sock = Sock::new(lb, bound).expect("sock");
+    let small: Vec<u8> = (0..20u8).collect();
+    let window: Vec<u8> = (0..HEADER_LEN + 65_536).map(|i| (i % 251) as u8).collect();
+    st.send(&small).expect("send small");
+    st.send(&window).expect("send window");
+    st.send(&vec![7u8; bound + 1]).expect("send over the bound");
+    rt().block_on(async move {
+        let mut sock = sock;
+        for want in [&small, &window] {
+            match sock.recv().await {
+                Rx::Packet(p) => {
+                    assert_eq!(p.as_slice(), want.as_slice());
+                    assert_eq!(
+                        p.capacity(),
+                        want.len(),
+                        "a buffer of exactly the packet's length"
+                    );
+                }
+                _ => panic!("a packet"),
+            }
+        }
+        assert!(matches!(sock.recv().await, Rx::Truncated(n) if n == bound + 1));
+        drop(st);
+        assert!(matches!(sock.recv().await, Rx::Closed));
+    });
+}
+
+#[test]
+fn a_stream_frame_is_wiped_once_dropped_unless_its_consumer_took_it_as_payload() {
+    // SEAM-08 INV-RPC-19: the split agreed with lane nv-stx6. DENY: a control or other non-payload frame (a RESPONSE
+    // may carry a CredentialAnswer's signing key, an Accepted the payload-channel token) is wiped by its Body's real
+    // `Drop` (streams::DROPPED holds what the drop left). PRESERVE: a frame its consumer decoded as a WindowPosted keeps
+    // its bytes (object payload, never wiped per frame); the body is the frame after its header, moved, not copied
+    let left = || {
+        streams::DROPPED
+            .with(|d| d.borrow_mut().take())
+            .expect("the drop left its frame")
+    };
+    let frame: Vec<u8> = (1..=HEADER_LEN as u8 + 8).collect();
+    let at = frame.as_ptr();
+    let secret = frame.clone();
+    let body = streams::Body::of_frame(frame, HEADER_LEN);
+    assert_eq!(body.as_slice(), &secret[HEADER_LEN..]);
+    assert_eq!(
+        body.as_slice().as_ptr(),
+        at.wrapping_add(HEADER_LEN),
+        "moved, not copied"
+    );
+    drop(body);
+    let wiped = left();
+    assert_eq!(wiped.as_ptr(), at, "the frame's own buffer");
+    assert_eq!(wiped.len(), secret.len());
+    assert!(
+        wiped.iter().all(|&b| b == 0),
+        "a non-payload frame is wiped by its drop"
+    );
+    let mut body = streams::Body::of_frame(secret.clone(), HEADER_LEN);
+    body.payload();
+    drop(body);
+    assert_eq!(left(), secret, "a payload frame keeps its bytes");
 }

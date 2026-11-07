@@ -48,3 +48,5 @@
 52 = "requests.other"
 53 = "requests.other"
 54 = "requests.other"
+# 55 CreateTenantPrincipal (S1.14 task 3, pilot): an admin request like CreateBucket; SEAM-25 §3.7 row owed (nv-stx docs PR)
+55 = "requests.other"

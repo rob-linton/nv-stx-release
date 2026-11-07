@@ -1,5 +1,6 @@
 //! SEAM-25 §3.7 request classes v1: [`REQUEST_CLASSES_V1`] equals `request-classes.v1.toml` and the seam document's
-//! §3.7 table (40 operations, the bucket-policy codes 8, 9 and 13 in `requests.other`), each parsed independently. The
+//! §3.7 table (40 operations, the bucket-policy codes 8, 9 and 13 in `requests.other`; the pilot code 55 is pending
+//! in the document, see `PILOT_PENDING_DOC`), each parsed independently. The
 //! "every S3 operation has exactly one class" half of CT-BIL-05 runs in nv-stx-lb, which sees SEAM-07's enum.
 #![allow(
     clippy::unwrap_used,
@@ -61,9 +62,10 @@ fn the_classes_equal_the_seam_table() {
             );
         }
     }
-    // §3.7 classifies all 40 operations, the bucket-policy codes 8, 9 and 13 included (daily docs PR #977)
+    // §3.7 classifies all 40 operations, the bucket-policy codes 8, 9 and 13 included (daily docs PR #977), and
+    // CreateTenantPrincipal 55 once the docs PR lists it (PILOT_PENDING_DOC below)
     assert_eq!(
-        seam.len(),
+        seam.keys().filter(|c| **c != 55).count(),
         40,
         "SEAM-25 §3.7 lists {} operations",
         seam.len()
@@ -75,7 +77,20 @@ fn the_classes_equal_the_seam_table() {
             "code {code}"
         );
     }
-    assert_eq!(seam, ours());
+    // (S1.14 task 3, pilot; XO ruling of 7 November 2026) CreateTenantPrincipal 55 is classified in code and in
+    // `request-classes.v1.toml` (`requests.other`), and its §3.7 cell rides lane nv-stx's daily docs PR (pilot rule 3:
+    // no seam-doc edit in a code PR). Every other code is compared exactly. A pending code is in the code table with
+    // its meter, and the document either does not list it yet or lists it with the same meter, so the docs PR can land
+    // in either order without turning main red; after it lands, PILOT_PENDING_DOC is emptied.
+    const PILOT_PENDING_DOC: &[(u16, &str)] = &[(55, "requests.other")];
+    let mut ours = ours();
+    for &(code, meter) in PILOT_PENDING_DOC {
+        assert_eq!(ours.remove(&code).as_deref(), Some(meter), "code {code}");
+        if let Some(listed) = seam.remove(&code) {
+            assert_eq!(listed, meter, "SEAM-25 §3.7 classes {code} differently");
+        }
+    }
+    assert_eq!(seam, ours);
 }
 
 #[test]
@@ -85,7 +100,8 @@ fn lookups() {
         assert_eq!(class_of(c), Some(m));
         assert!(by_ordinal(m).unwrap().id.as_str().starts_with("requests."));
     }
-    for c in [0, 14, 19, 29, 37, 46, 55, 0x7FFF, u16::MAX] {
+    // unassigned codes (55 is CreateTenantPrincipal since S1.14 task 3, so the probe past the last code is 56)
+    for c in [0, 14, 19, 29, 37, 46, 56, 0x7FFF, u16::MAX] {
         assert_eq!(class_of(c), None, "{c}");
     }
     assert_eq!(class_of(8), Some(OTHER));

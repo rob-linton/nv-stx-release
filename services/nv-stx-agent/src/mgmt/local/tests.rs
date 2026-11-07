@@ -16,7 +16,8 @@ use super::*;
 use crate::bootstrap_store::Journal;
 use crate::journal::store::Store;
 
-const NODE_BYTES: [u8; 16] = [7; 16];
+/// The journal's node and the host's: one node, as in the product (the audit-only path refuses another node's event).
+const NODE_BYTES: [u8; 16] = [0x40, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9];
 const PW: &str = "correct horse battery staple";
 const KEY: &str = "ik_0123456789ABCDEFGHJKMNPQRS";
 
@@ -38,10 +39,7 @@ fn tmp(tag: &str) -> TmpDir {
 }
 
 fn node() -> NodeId {
-    let mut b = [0u8; 16];
-    b[0] = 0x40;
-    b[15] = 9;
-    NodeId::from_bytes(b).unwrap()
+    NodeId::from_bytes(NODE_BYTES).unwrap()
 }
 
 /// A claim host over a fresh (or reopened) journal under `d`.
@@ -396,8 +394,18 @@ fn the_claim_route_audits_refusals_folded_and_the_consume_in_its_batch() {
     let got = audits(&d.0);
     assert_eq!(
         got.len(),
-        3,
-        "two refusal records (uid 1000's repeats folded) and the consume"
+        4,
+        "two refusal records (uid 1000's repeats folded), the consume and the restricted session"
+    );
+    let (types, ev) = &got[3];
+    assert_eq!(
+        (ev.kind_code, ev.action, types.as_slice()),
+        (
+            nv_stx_telemetry::audit::kinds::MGT_SESSION_CREATED,
+            2,
+            &[crate::journal::store::AUDIT_RECORD][..]
+        ),
+        "the claim's restricted session (action 2 local.node.claim), through the audit-only door"
     );
     for (i, uid) in [(0, 1000u32), (1, 1001)] {
         let (types, ev) = &got[i];
@@ -431,4 +439,409 @@ fn the_claim_route_audits_refusals_folded_and_the_consume_in_its_batch() {
         ev.stream.as_ref().unwrap().scope.as_ref().unwrap().node_id,
         node().as_bytes().to_vec()
     );
+}
+
+/// DENY then ALLOW at the audit share's `mutation-floor` (SEAM-18 §3.9; #1001 review M1, XO order of 7 November 2026):
+/// an ordinary batch is refused there, and a non-root peer's refusal is still recorded, because its record goes through
+/// the journal's audit-only door (`Store::append_audit_event`), not an ordinary batch.
+#[test]
+fn a_refusal_is_recorded_at_the_mutation_floor() {
+    use crate::journal::store::{AUDIT_RECORD, Budgets, JOURNAL_BUDGET, PersistError};
+    use nv_stx_telemetry::audit::kinds::MGT_LOCAL_ONLY_REFUSED;
+    let d = tmp("floor");
+    let budgets = Budgets {
+        journal: JOURNAL_BUDGET,
+        audit: 100_000,
+        reserve: 10_000,
+    };
+    let js = Arc::new(Mutex::new(
+        Store::open_settled_with(&d.0, NODE_BYTES, budgets).unwrap(),
+    ));
+    let j: Arc<Mutex<dyn Journal>> = js.clone();
+    let (h, created) = ClaimHost::open(j, node(), 1_762_400_000_000).unwrap();
+    assert!(created);
+    let h = Arc::new(h);
+    {
+        // harness: 90,000 bytes of audit frames take the audit share to mutation-floor (90 % used)
+        let mut s = js.lock().unwrap();
+        for n in [60_000usize, 30_000] {
+            s.append_batch(&[(AUDIT_RECORD, 1, vec![0; n - 32])])
+                .unwrap();
+        }
+        assert_eq!(s.usage().audit_used, 90_000, "harness: fixture usage");
+        // DENY: the tier refuses an ordinary batch, which is the path a refusal record must not take
+        assert!(matches!(
+            s.append_batch(&[(AUDIT_RECORD, 1, vec![0; 10])]),
+            Err(PersistError::AuditReserveFull)
+        ));
+    }
+    let before = js.lock().unwrap().frames().len();
+    // ALLOW: the refusal is answered and its record committed
+    let (status, body) = ask(&h, 1000, &good("admin"));
+    assert_eq!(status, 403, "{body}");
+    let s = js.lock().unwrap();
+    let new: Vec<_> = s.frames()[before..].to_vec();
+    assert_eq!(new.len(), 1, "one frame: the refusal record");
+    assert_eq!(new[0].record_type, AUDIT_RECORD);
+    let ev = nv_stx_telemetry::audit::decode(&new[0].payload).unwrap();
+    assert_eq!(ev.event().kind_code, MGT_LOCAL_ONLY_REFUSED);
+}
+
+/// SEAM-18 §3.7: a clean stop writes the fold's outstanding counts. Three refusals of one uid give its window's record
+/// (0 folded) and, at the stop, a second record carrying the two folded refusals; a second flush writes nothing.
+#[test]
+fn a_clean_stop_writes_the_folded_refusals() {
+    use nv_stx_telemetry::audit::proto::audit_details::Details;
+    let d = tmp("flush");
+    let (h, _) = host(&d.0);
+    for _ in 0..3 {
+        assert_eq!(ask(&h, 1000, &good("admin")).0, 403);
+    }
+    assert_eq!(h.flush_refusals(), 1);
+    assert_eq!(
+        h.flush_refusals(),
+        0,
+        "nothing is outstanding after the flush"
+    );
+    drop(h);
+    let got: Vec<u32> = audits(&d.0)
+        .iter()
+        .filter_map(|(_, ev)| match &ev.details.as_ref()?.details {
+            Some(Details::MgtLocalOnlyRefused(r)) => Some(r.suppressed),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        got,
+        vec![0, 2],
+        "the window's record, then the stop's with the folded count"
+    );
+}
+
+fn status_request(method: &str, extra: &str) -> Vec<u8> {
+    format!("{method} {DEVELOPMENT_STATUS_PATH} HTTP/1.1\r\nhost: localhost\r\n{extra}\r\n")
+        .into_bytes()
+}
+
+/// A claim host over a development card's journal, with its state machine.
+fn dev_host(d: &std::path::Path) -> (Arc<ClaimHost>, crate::devmode::tests::DevCard) {
+    let c = crate::devmode::tests::dev_card(d, true);
+    let node = NodeId::from_bytes(crate::devmode::tests::NODE).unwrap();
+    let (h, _) = ClaimHost::open(c.dyn_journal(), node, 1_762_400_000_000).unwrap();
+    (Arc::new(h.with_devmode(Some(Arc::clone(&c.dev)))), c)
+}
+
+/// DENY then ALLOW (SEAM-17 §3.10.4, OD-MGT-13; SEAM-12 INV-NET-36): `GET /local/v1/development` is refused 403
+/// `MGT_LOCAL_ONLY_OPERATION` to uid 1000 and served 200 to uid 0 with the mode, the epoch and the eight checks, in
+/// table order; the read writes nothing. A non-root refusal here is not audited (seam note: no MGT audit_code names the
+/// route).
+#[test]
+fn the_development_status_is_node_root_only() {
+    let d = tmp("dev-status");
+    std::fs::create_dir_all(&d.0).unwrap();
+    let (h, c) = dev_host(&d.0);
+    let before = c.frames().len();
+    let (status, body) = ask(&h, 1000, &status_request("GET", ""));
+    assert_eq!(status, 403, "{body}");
+    assert_eq!(detail(&body), "MGT_LOCAL_ONLY_OPERATION");
+    // PRESERVE
+    let (status, body) = ask(&h, 0, &status_request("GET", ""));
+    assert_eq!(status, 200, "{body}");
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["mode"], "production");
+    assert_eq!(v["development_epoch"], "1");
+    assert_eq!(v["production_eligible"], true);
+    assert_eq!(v["verification_policy"], "production_signed");
+    let checks: Vec<&str> = v["preconditions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["check"].as_str().unwrap())
+        .collect();
+    assert_eq!(checks, crate::devmode::CHECKS);
+    assert_eq!(c.frames().len(), before, "a read writes nothing");
+    // after an enable the view follows the persisted record
+    c.dev
+        .enable(
+            crate::devmode::tests::ROOT,
+            &crate::devmode::tests::request(Some("area")),
+        )
+        .unwrap();
+    let (status, body) = ask(&h, 0, &status_request("GET", ""));
+    assert_eq!(status, 200);
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["mode"], "development");
+    assert_eq!(v["development_epoch"], "2");
+    assert_eq!(v["history"].as_array().unwrap().len(), 1);
+}
+
+/// DENY, uid 0: the status route takes only a bodiless GET (another method is the concealed 404; a body is malformed),
+/// and a host with no state machine answers `ERR_DEPENDENCY_UNAVAILABLE`, never a default view.
+#[test]
+fn the_development_status_refuses_anything_but_a_bodiless_get() {
+    let d = tmp("dev-status-refusals");
+    std::fs::create_dir_all(&d.0).unwrap();
+    let (h, _c) = dev_host(&d.0);
+    let (status, body) = ask(&h, 0, &status_request("POST", "content-length: 0\r\n"));
+    assert_eq!((status, detail(&body).as_str()), (404, "not_found"));
+    let (status, body) = ask(&h, 0, &status_request("GET", "content-length: 2\r\n"));
+    assert_eq!(
+        (status, detail(&body).as_str()),
+        (400, "ERR_MALFORMED_MESSAGE")
+    );
+    let d2 = tmp("dev-status-none");
+    std::fs::create_dir_all(&d2.0).unwrap();
+    let (bare, _) = host(&d2.0);
+    let (status, body) = ask(&bare, 0, &status_request("GET", ""));
+    assert_eq!(status, 503, "{body}");
+    assert_eq!(detail(&body), "ERR_DEPENDENCY_UNAVAILABLE");
+}
+
+/// DENY (SEAM-12 INV-NET-36): the mode never changes through `agent.mgmt.local`: uid 0 posting the enable route here
+/// gets the concealed 404 and nothing is written.
+#[test]
+fn the_enable_route_does_not_exist_on_the_local_socket() {
+    let d = tmp("dev-enable-local");
+    std::fs::create_dir_all(&d.0).unwrap();
+    let (h, c) = dev_host(&d.0);
+    let before = c.frames().len();
+    let body = r#"{"disposable_data_area":"a","reason":"r"}"#;
+    let req = format!(
+        "POST {} HTTP/1.1\r\nhost: localhost\r\nidempotency-key: {KEY}\r\ncontent-length: {}\r\n\r\n{body}",
+        super::super::admin::ENABLE_PATH,
+        body.len()
+    );
+    let (status, resp) = ask(&h, 0, req.as_bytes());
+    assert_eq!((status, detail(&resp).as_str()), (404, "not_found"));
+    assert_eq!(c.frames().len(), before);
+    assert_eq!(
+        c.dev.state().mode,
+        nv_stx_config::devmode::NodeMode::Production
+    );
+}
+
+/// The `MK` SPKI SHA-256 a test host pins.
+const PIN: [u8; 32] = [0x5A; 32];
+
+/// A claim host over `d` with the `MK` pin attached (or none).
+fn host_pinned(d: &std::path::Path, pin: Option<[u8; 32]>) -> Arc<ClaimHost> {
+    let j: Arc<Mutex<dyn Journal>> =
+        Arc::new(Mutex::new(Store::open_settled(d, NODE_BYTES).unwrap()));
+    let (h, _) = ClaimHost::open(j, node(), 1_762_400_000_000).unwrap();
+    Arc::new(h.with_mgmt_spki_sha256(pin))
+}
+
+/// A `claim-info` request with `body` and `extra` header lines.
+fn claim_info_request(body: &str, extra: &str) -> Vec<u8> {
+    format!(
+        "POST /local/v1/node/claim-info HTTP/1.1\r\nhost: localhost\r\n{extra}content-length: {}\r\n\r\n{body}",
+        body.len()
+    )
+    .into_bytes()
+}
+
+fn claim_info() -> Vec<u8> {
+    claim_info_request("", &format!("idempotency-key: {KEY}\r\n"))
+}
+
+/// The whole answer text (head and body) to one request from `uid`.
+fn ask_raw(h: &Arc<ClaimHost>, uid: u32, request: &[u8]) -> String {
+    rt().block_on(async {
+        let (mut client, mut server) = tokio::io::duplex(256 * 1024);
+        let h2 = Arc::clone(h);
+        let server = tokio::spawn(async move { respond(&mut server, uid, &h2).await });
+        client.write_all(request).await.unwrap();
+        let mut out = Vec::new();
+        client.read_to_end(&mut out).await.unwrap();
+        server.await.unwrap();
+        String::from_utf8(out).unwrap()
+    })
+}
+
+fn secret_generation(h: &ClaimHost) -> u64 {
+    h.store.claim().unwrap().unwrap().secret_generation
+}
+
+/// The `mgt.claim.renewed` events in the journal under `d`, with their batch's record types.
+fn renewals(d: &std::path::Path) -> Vec<(Vec<u16>, nv_stx_telemetry::audit::proto::AuditEvent)> {
+    audits(d)
+        .into_iter()
+        .filter(|(_, ev)| ev.kind_code == nv_stx_telemetry::audit::kinds::MGT_CLAIM_RENEWED)
+        .collect()
+}
+
+/// Every journal file's raw bytes under `d`, concatenated.
+fn journal_bytes(d: &std::path::Path) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut stack = vec![d.to_path_buf()];
+    while let Some(p) = stack.pop() {
+        for e in std::fs::read_dir(&p).unwrap() {
+            let e = e.unwrap();
+            if e.file_type().unwrap().is_dir() {
+                stack.push(e.path());
+            } else {
+                out.extend(std::fs::read(e.path()).unwrap());
+            }
+        }
+    }
+    out
+}
+
+/// DENY (SEAM-17 §3.10.5 `claim-info`, OD-MGT-13): a non-root peer, a body, a missing `Idempotency-Key` and a host
+/// without its `MK` pin are refused with no secret, the claim's secret generation unchanged and no
+/// `mgt.claim.renewed` record; the non-root refusal is recorded as `mgt.local_only.refused` on the claim-info route.
+#[test]
+fn claim_info_is_refused_without_a_secret_or_a_renewal_record() {
+    use nv_stx_telemetry::audit::proto::audit_details::Details;
+    let d = tmp("claim-info-deny");
+    let h = host_pinned(&d.0, Some(PIN));
+    let before = secret_generation(&h);
+    let (status, body) = ask(&h, 1000, &claim_info());
+    assert_eq!(
+        (status, detail(&body)),
+        (403, "MGT_LOCAL_ONLY_OPERATION".to_owned())
+    );
+    assert!(!body.contains("secret"), "{body}");
+    let (status, body) = ask(
+        &h,
+        0,
+        &claim_info_request("{}", &format!("idempotency-key: {KEY}\r\n")),
+    );
+    assert_eq!(
+        (status, detail(&body)),
+        (400, "ERR_MALFORMED_MESSAGE".to_owned())
+    );
+    let (status, body) = ask(&h, 0, &claim_info_request("", ""));
+    assert_eq!(
+        (status, detail(&body)),
+        (400, "ERR_IDEMPOTENCY_KEY_REQUIRED".to_owned())
+    );
+    assert_eq!(secret_generation(&h), before, "nothing renewed");
+    drop(h);
+    // a host without its MK pin answers before renewing anything
+    let h = host_pinned(&d.0, None);
+    let (_, body) = ask(&h, 0, &claim_info());
+    assert_eq!(detail(&body), "AUZ_DEPENDENCY_UNAVAILABLE");
+    assert!(!body.contains("secret"), "{body}");
+    assert_eq!(secret_generation(&h), before);
+    drop(h);
+    assert!(renewals(&d.0).is_empty());
+    let refused: Vec<_> = audits(&d.0)
+        .into_iter()
+        .filter_map(|(_, ev)| match ev.details.and_then(|x| x.details) {
+            Some(Details::MgtLocalOnlyRefused(r)) => Some((ev.action, r.route)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        refused,
+        [(3, "/local/v1/node/claim-info".to_owned())],
+        "the refusal names the claim-info route and its action"
+    );
+}
+
+/// ALLOW then DENY (SEAM-17 §3.10.5): uid 0 gets 200 with `cache-control: no-store`, the claim ID, a fresh secret at
+/// the next generation and the MK pin; the renewed claim and its `mgt.claim.renewed` record are one batch, and no
+/// journal byte holds the secret. A second renewal replaces it. Once the claim is consumed, `claim-info` is
+/// `AUZ_BOOTSTRAP_CLOSED` and writes nothing.
+#[test]
+fn claim_info_renews_the_secret_once_for_uid_0_and_never_after_the_consume() {
+    use nv_stx_telemetry::audit::proto::audit_details::Details;
+    let d = tmp("claim-info-allow");
+    let h = host_pinned(&d.0, Some(PIN));
+    let claim_id = h.store.claim().unwrap().unwrap().claim_id;
+    let before = secret_generation(&h);
+    let text = ask_raw(&h, 0, &claim_info());
+    let (head, body) = text.split_once("\r\n\r\n").unwrap();
+    assert!(head.starts_with("HTTP/1.1 200 "), "{head}");
+    assert!(head.contains("cache-control: no-store"), "{head}");
+    let r: ClaimInfoResponse = serde_json::from_str(body).unwrap();
+    assert_eq!(r.claim_id, claim_id.to_text());
+    assert_eq!(r.secret_generation, (before + 1).to_string());
+    assert_eq!(r.spki_sha256, "5a".repeat(32));
+    let secret = r.secret.expose().to_owned();
+    assert!(secret.len() >= 32, "a real secret");
+    assert_eq!(secret_generation(&h), before + 1);
+    // a second renewal replaces it
+    let (status, body) = ask(&h, 0, &claim_info());
+    assert_eq!(status, 200, "{body}");
+    let r2: ClaimInfoResponse = serde_json::from_str(&body).unwrap();
+    assert_ne!(r2.secret.expose(), secret);
+    assert_eq!(r2.secret_generation, (before + 2).to_string());
+    // DENY: after the consume, never renewed or reopened
+    let (status, _) = ask(&h, 0, &good("admin"));
+    assert_eq!(status, 201);
+    let (status, body) = ask(&h, 0, &claim_info());
+    assert_eq!(
+        (status, detail(&body)),
+        (404, "AUZ_BOOTSTRAP_CLOSED".to_owned())
+    );
+    assert!(!body.contains("secret"), "{body}");
+    drop(h);
+    let got = renewals(&d.0);
+    assert_eq!(
+        got.len(),
+        2,
+        "one record per renewal, none after the consume"
+    );
+    for (i, (types, ev)) in got.iter().enumerate() {
+        assert_eq!(
+            types,
+            &vec![
+                nv_stx_auth::node::journal::CLAIM_RECORD_TYPE,
+                crate::journal::store::AUDIT_RECORD
+            ],
+            "the renewed claim and its record are one batch"
+        );
+        assert_eq!(ev.action, 3);
+        assert_eq!(
+            ev.target.as_ref().unwrap().resource_id,
+            claim_id.as_bytes().to_vec()
+        );
+        let Some(Details::MgtClaimRenewed(m)) = ev.details.clone().and_then(|x| x.details) else {
+            panic!("details {:?}", ev.details);
+        };
+        assert_eq!(m.secret_generation, before + 1 + u64::try_from(i).unwrap());
+    }
+    // the secrets are in the answers only, never in the journal
+    let raw = journal_bytes(&d.0);
+    for s in [secret.as_bytes(), r2.secret.expose().as_bytes()] {
+        assert!(
+            !raw.windows(s.len()).any(|w| w == s),
+            "a secret reached the journal"
+        );
+    }
+    // the scan's positive control: the claim ID's bytes are found
+    assert!(raw.windows(16).any(|w| w == claim_id.as_bytes()));
+}
+
+/// DENY (SEAM-17 §3.10.4: local-only): `claim-info` over the TLS listener is refused, with no secret, and renews
+/// nothing.
+#[test]
+fn claim_info_over_tls_is_no_route() {
+    let d = tmp("claim-info-tls");
+    let h = host_pinned(&d.0, Some(PIN));
+    let before = secret_generation(&h);
+    let h2 = Arc::clone(&h);
+    let text = rt().block_on(async move {
+        let (mut client, mut server) = tokio::io::duplex(256 * 1024);
+        let server = tokio::spawn(async move {
+            super::super::session::respond(
+                &mut server,
+                vec![4, 192, 0, 2, 7],
+                &h2,
+                super::super::session::Authority::Node,
+            )
+            .await;
+        });
+        client.write_all(&claim_info()).await.unwrap();
+        let mut out = Vec::new();
+        client.read_to_end(&mut out).await.unwrap();
+        server.await.unwrap();
+        String::from_utf8(out).unwrap()
+    });
+    // refused before any route (401 without a session; no session ever reaches a /local/ route there)
+    assert!(text.starts_with("HTTP/1.1 4"), "{text}");
+    assert!(!text.contains("secret_generation"), "{text}");
+    assert_eq!(secret_generation(&h), before);
 }

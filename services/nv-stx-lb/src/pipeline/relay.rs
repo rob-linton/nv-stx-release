@@ -424,8 +424,15 @@ impl<C: MonotonicClock> Pipeline<C> {
         let resolve = Self::resolve_request(r, scope, key_bytes);
         let plan = self.meta.resolve_read(eh, &resolve).await.map_err(|e| {
             tracing::debug!(class = e.class(), "ResolveRead refused");
+            let c = e.resolve_code();
+            // SEAM-14 INV-AUZ-29: the decision's generation or a guard moved since it was read, so a cached answer for
+            // this credential and bucket is dropped, and the request is refused (never served on the old answer)
+            if c == auz::AUZ_POLICY_CHANGED {
+                self.policy_cache
+                    .evict(&r.ev.credential, &r.decided.bucket.bucket);
+            }
             // (#735 follow-up) a missing key is NoSuchKey 404, never a 500: SEAM-03 §3.16 item (f)'s miss code
-            code(e.resolve_code())
+            code(c)
         })?;
         if plan.kind == VersionKind::DeleteMarker {
             // SEAM-05 INV-IO-28: a current delete marker has no bytes to pin; NoSuchKey (SEAM-07 §3.19)
@@ -464,6 +471,32 @@ impl<C: MonotonicClock> Pipeline<C> {
                 last_modified_ms: plan.last_modified_ms.get(),
                 version_id: version.as_deref().map(str::as_bytes),
                 content_length: plan.logical_length,
+            },
+            &r.header.request_id,
+        ))
+    }
+
+    /// Answers one authorized GetObjectTagging (S4.6, pilot) from the current version's resolution, like a HEAD: no
+    /// capability, no EXEC and no bytes. The version must exist and be released (a miss or a current delete marker is
+    /// `404 NoSuchKey`), and its tag set is empty, since no version stores tags yet.
+    ///
+    /// # Errors
+    /// The [`S3Error`] the client's response renders.
+    pub(crate) async fn tagging(&self, r: Relay<'_, '_>) -> Result<S3Response, S3Error> {
+        let scope = *r.authority.scope();
+        let eh = MetaHeader {
+            scope: envelope_scope(&scope, &r.decided.view),
+            ..r.header.clone()
+        };
+        let Some(key_bytes) = r.p.key() else {
+            return Err(code(err::ERR_INTERNAL));
+        };
+        // SEAM-05 INV-IO-29: the answer discloses only what the resolved, released version's plan holds (its version)
+        let plan = self.resolve_current(&r, &eh, scope, key_bytes).await?;
+        let version = plan.public_version.map(|v| v.to_string());
+        Ok(self.adapter.render_success(
+            SuccessOutcome::GetObjectTagging {
+                version_id: version.as_deref().map(str::as_bytes),
             },
             &r.header.request_id,
         ))

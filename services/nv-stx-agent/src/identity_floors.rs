@@ -12,7 +12,14 @@
 //!   - passes `check_step` against the record before it, so a replayed or appended older record is a rollback.
 //!
 //!   The last record must then agree with the mode record (`check_mode`). No `0x8050` frame reads as
-//!   `NEVER_ENTERED`; a `0x8050` frame has no codec yet (SEAM-19 §3.21), so it is undecodable and latches the handle.
+//!   `NEVER_ENTERED`; otherwise every `0x8050` frame decodes through `nv_stx_config::devmode_record` (v1), each epoch
+//!   rises above the one before it (except `Disabling → ProductionIneligible`, which keeps its epoch: [`follows`]),
+//!   and the last record is the mode (SEAM-19 §3.21, the floor reading of `0x8050`). A
+//!   frame of an unknown `payload_version`, or one the codec refuses, is undecodable and latches the handle damaged
+//!   (never `Production`); a `0x8050` frame on a card with no floors is damage too.
+//! - **Mode transitions** ([`JournalFloorStore::advance_mode`]): the `0x8013` advance of `mode` and
+//!   `development_epoch`, the `0x8050` record and its audit record travel in one `LocalOnly` batch (SEAM-19 §3.21:
+//!   "every `0x8050` batch carries the `0x8013` floor advance in the same batch").
 //! - **The matrix.** No `MK` and no floors is a card never activated (only [`JournalFloorStore::create_initial`]
 //!   works). An `MK` without floors (the §3.5 step-3 crash window, which recovery resolves, §3.22) and floors without
 //!   an `MK` are damage. Damage and rollback latch the handle: every call answers that error, never a fresh or empty
@@ -43,7 +50,9 @@
 
 use std::sync::{Arc, Mutex};
 
-use nv_stx_config::devmode::NEVER_ENTERED;
+use nv_stx_config::devmode::{NEVER_ENTERED, NodeMode};
+use nv_stx_config::devmode_record::{self as mode_rec, DevelopmentModeRecord, RecordError};
+use nv_stx_errors::ErrorCode;
 use nv_stx_identity::floors::{
     self, FloorError, FloorField, FloorStore, IdentityFloors, MAC_KEY_INFO, PAYLOAD_VERSION,
     RECORD_TYPE,
@@ -51,14 +60,89 @@ use nv_stx_identity::floors::{
 use nv_stx_identity::keystore::{KeyStoreError, ServiceKeyStore};
 use nv_stx_identity::node::{ActivatedIdentity, MK_KEY_NAME, NodeFingerprint};
 use nv_stx_journal::frame::Frame;
+use nv_stx_types::generation::DevelopmentEpoch;
 use nv_stx_types::id::NodeId;
 
 use crate::bootstrap_store::Journal;
 use crate::journal::fold::{FoldError, FoldKey, FoldOwner};
-use crate::journal::store::PersistError;
+use crate::journal::store::{PersistError, PersistPhase};
 
 /// SEAM-19 host-journal record type `0x8050 DevelopmentModeTransition`.
-const DEVELOPMENT_MODE_RECORD: u16 = 0x8050;
+const DEVELOPMENT_MODE_RECORD: u16 = mode_rec::RECORD_TYPE;
+
+/// Whether a `0x8050` record at `next` may follow one at `prev` (S1.8 task 7, ruling R1): its epoch rises, or it is
+/// the one step `Disabling → ProductionIneligible` at the same epoch (SEAM-19 §3.21: epoch + 1 at every enable and every
+/// disable, not per step, so the disable's last step keeps the `Disabling` record's epoch). Every other equal or lower
+/// epoch is a rollback.
+pub(crate) fn follows(
+    prev: (NodeMode, DevelopmentEpoch),
+    next: (NodeMode, DevelopmentEpoch),
+) -> bool {
+    next.1 > prev.1
+        || (next.1 == prev.1
+            && prev.0 == NodeMode::Disabling
+            && next.0 == NodeMode::ProductionIneligible)
+}
+
+/// The journal's `0x8050` records in seq order, each with its frame's seq (SEAM-19 §3.21, the floor reading of
+/// `0x8050`): every frame decodes through the v1 codec, and each record [`follows`] the one before it, starting from
+/// `NEVER_ENTERED` (every enable and every disable takes epoch + 1; `ProductionIneligible` keeps its `Disabling`'s).
+///
+/// # Errors
+/// [`FloorError::Damaged`]: a frame of an unknown `payload_version`, or one the codec refuses (undecodable, so
+/// management-only, never `Production`); [`FloorError::Rollback`] (`DevelopmentEpoch`): a record that does not follow.
+pub(crate) fn mode_records(
+    frames: &[Frame],
+) -> Result<Vec<(u64, DevelopmentModeRecord)>, FloorError> {
+    let mut out = Vec::new();
+    let mut last = NEVER_ENTERED;
+    for f in frames
+        .iter()
+        .filter(|f| f.record_type == DEVELOPMENT_MODE_RECORD)
+    {
+        // per SEAM-19 §3.21, an unreadable mode record is never read as Production; the handle latches damaged
+        let rec = mode_rec::decode(&f.payload, f.payload_version).map_err(|e| match e {
+            RecordError::UnknownPayloadVersion(_) => {
+                FloorError::Damaged("a 0x8050 mode record has an unknown payload_version")
+            }
+            _ => FloorError::Damaged("a 0x8050 mode record does not decode"),
+        })?;
+        // SEAM-13 INV-ID-12: a replayed or reordered transition never lowers the epoch; an equal one only completes a
+        // disable (follows)
+        let next = (rec.mode, rec.development_epoch);
+        if !follows(last, next) {
+            return Err(FloorError::Rollback {
+                field: FloorField::DevelopmentEpoch,
+            });
+        }
+        last = next;
+        out.push((f.seq, rec));
+    }
+    Ok(out)
+}
+
+/// The persisted `(mode, epoch)`: `NEVER_ENTERED` when the journal holds no `0x8050` frame, else the last record's.
+///
+/// # Errors
+/// As [`mode_records`].
+pub(crate) fn persisted_mode(frames: &[Frame]) -> Result<(NodeMode, DevelopmentEpoch), FloorError> {
+    Ok(mode_records(frames)?
+        .last()
+        .map_or(NEVER_ENTERED, |(_, r)| (r.mode, r.development_epoch)))
+}
+
+/// Why [`JournalFloorStore::advance_mode`] wrote nothing, or may have written its batch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ModeWriteError {
+    /// The floors refused before any write: the latched error, not activated, a swapped `MK`, an epoch that does not
+    /// rise, or a refused step.
+    Floors(FloorError),
+    /// The `0x8050` record breaks its codec's rules: nothing was written.
+    Record,
+    /// The journal refused (nothing written) or failed (outcome unknown; the handle latched) the batch: the code a
+    /// management caller renders ([`PersistError::code`] at append).
+    Journal(ErrorCode),
+}
 
 /// A key store the agent shares across threads.
 pub(crate) type Keys = Arc<dyn ServiceKeyStore + Send + Sync>;
@@ -155,21 +239,35 @@ fn fold_inner(frames: &[Frame], read_only: bool, keys: &Keys) -> Result<State, F
     if read_only {
         return Err(FloorError::Damaged("the host journal is read-only"));
     }
-    // Interim rule of SEAM-19 §3.21: no 0x8050 codec exists, so a mode record cannot be read and is never taken as Production
-    if frames
+    // per SEAM-19 §3.21, the floor reading of 0x8050: every v1 record decodes and drives the mode floor; an unknown
+    // payload_version or a refused record latches damaged, never Production
+    let (mode, epoch) = persisted_mode(frames)?;
+    let entered = frames
         .iter()
-        .any(|f| f.record_type == DEVELOPMENT_MODE_RECORD)
-    {
-        return Err(FloorError::Damaged(
-            "a 0x8050 mode record is present and has no codec yet",
-        ));
+        .any(|f| f.record_type == DEVELOPMENT_MODE_RECORD);
+    match fold_floors(frames, keys)? {
+        // per SEAM-19 §3.21, every 0x8050 batch carries its 0x8013 advance, so a mode record without floors is damage
+        None if entered => Err(FloorError::Damaged(
+            "a 0x8050 mode record exists without identity floors",
+        )),
+        None => Ok(State::NotActivated),
+        Some(last) => {
+            // SEAM-13 INV-ID-12: the floors agree with the mode record (NEVER_ENTERED when there is none)
+            floors::check_mode(&last, mode, epoch)?;
+            Ok(State::Ready(last))
+        }
     }
+}
+
+/// The `0x8013` records alone (MAC, current `MK`, `check_step`): `None` for a card never activated. The mode check is
+/// the caller's.
+fn fold_floors(frames: &[Frame], keys: &Keys) -> Result<Option<IdentityFloors>, FloorError> {
     let records: Vec<&Frame> = frames
         .iter()
         .filter(|f| f.record_type == RECORD_TYPE)
         .collect();
     let spki = match (mk_spki(keys)?, records.is_empty()) {
-        (None, true) => return Ok(State::NotActivated),
+        (None, true) => return Ok(None),
         // §3.5 item 4 of SEAM-13: a key left without floors is for recovery (§3.22), never a fresh activation
         (Some(_), true) => {
             return Err(FloorError::Damaged("an MK exists without identity floors"));
@@ -192,11 +290,8 @@ fn fold_inner(frames: &[Frame], read_only: bool, keys: &Keys) -> Result<State, F
         }
         prev = Some(rec);
     }
-    let last = prev.ok_or(FloorError::Damaged("no floors record"))?;
-    let (mode, epoch) = NEVER_ENTERED;
-    // SEAM-13 INV-ID-12: the floors agree with the mode record (none yet: never entered)
-    floors::check_mode(&last, mode, epoch)?;
-    Ok(State::Ready(last))
+    prev.ok_or(FloorError::Damaged("no floors record"))
+        .map(Some)
 }
 
 /// A journal refusal as this store answers it.
@@ -319,6 +414,87 @@ impl JournalFloorStore {
             }
         }
     }
+
+    /// Writes one development-mode transition (SEAM-19 §3.21): the floors advanced to `rec`'s `mode` and
+    /// `development_epoch` (`0x8013`), the `0x8050` record and `also` (its audit record), as one `LocalOnly` batch
+    /// committed by one `fdatasync`, or not at all. `rec` must [`follow`](follows) the persisted record. The journal stays
+    /// locked from the sync through the append (module doc, "Several handles").
+    ///
+    /// # Errors
+    /// [`ModeWriteError::Floors`] before any write (the latched error, `NotActivated`, a swapped `MK`, which latches,
+    /// an epoch that does not rise, a refused step); [`ModeWriteError::Record`] when the record breaks its codec's
+    /// rules; [`ModeWriteError::Journal`] with the journal's code: a refusal wrote nothing, an I/O failure is
+    /// `ERR_OUTCOME_UNKNOWN` and latches the handle (the restart refold decides).
+    pub(crate) fn advance_mode(
+        &self,
+        rec: &DevelopmentModeRecord,
+        also: &[(u16, u16, Vec<u8>)],
+    ) -> Result<IdentityFloors, ModeWriteError> {
+        let floors_err = ModeWriteError::Floors;
+        let mut inner = self
+            .inner
+            .lock()
+            .map_err(|_| floors_err(FloorError::Unavailable))?;
+        let journal = Arc::clone(&inner.journal);
+        let mut j = journal
+            .lock()
+            .map_err(|_| floors_err(FloorError::Unavailable))?;
+        sync(&mut inner, &*j).map_err(floors_err)?;
+        let current = match &inner.state {
+            State::Ready(c) => c.clone(),
+            State::NotActivated => return Err(floors_err(FloorError::NotActivated)),
+            State::Latched(e) => return Err(floors_err(e.clone())),
+        };
+        let spki = mk_spki(&inner.keys).map_err(floors_err)?;
+        if !spki.as_deref().is_some_and(|s| names_mk(&current, s)) {
+            let e = FloorError::Damaged("the key store's MK is not the one the floors name");
+            inner.state = State::Latched(e.clone());
+            return Err(floors_err(e));
+        }
+        // SEAM-13 INV-ID-12: the transition follows the persisted mode record: its epoch rises, or it completes a disable
+        // at the same epoch (the fold checked the history at sync, so this re-read cannot fail on a Ready handle)
+        let persisted = persisted_mode(j.frames()).map_err(floors_err)?;
+        if !follows(persisted, (rec.mode, rec.development_epoch)) {
+            return Err(floors_err(FloorError::Rollback {
+                field: FloorField::DevelopmentEpoch,
+            }));
+        }
+        let record = mode_rec::encode(rec).map_err(|_| ModeWriteError::Record)?;
+        let key = mac_key(&inner.keys).map_err(floors_err)?;
+        let (mode, epoch) = (rec.mode, rec.development_epoch);
+        let (next, bytes) = floors::encode_next(
+            &current,
+            |f| {
+                f.mode = mode;
+                f.development_epoch = epoch;
+                Ok(())
+            },
+            &key,
+        )
+        .map_err(floors_err)?;
+        let bytes = bytes.ok_or(floors_err(FloorError::Damaged(
+            "a mode transition left the floors unchanged",
+        )))?;
+        let mut batch = Vec::with_capacity(also.len().saturating_add(2));
+        batch.push((RECORD_TYPE, PAYLOAD_VERSION, bytes));
+        batch.push((DEVELOPMENT_MODE_RECORD, mode_rec::PAYLOAD_VERSION, record));
+        batch.extend_from_slice(also);
+        // per SEAM-19 §3.21, the floor advance, the mode record and its audit record are one batch, one fdatasync
+        match j.append_local_only(&batch) {
+            Ok(_) => {
+                inner.state = State::Ready(next.clone());
+                inner.seen = last_folded_seq(j.frames());
+                Ok(next)
+            }
+            Err(e) => {
+                if matches!(e, PersistError::Io(_)) {
+                    // SEAM-20 INV-ERR-13: the batch may be durable; only a restart refold decides
+                    inner.state = State::Latched(FloorError::OutcomeUnknown);
+                }
+                Err(ModeWriteError::Journal(e.code(PersistPhase::Append)))
+            }
+        }
+    }
 }
 
 impl FloorStore for JournalFloorStore {
@@ -364,8 +540,8 @@ impl FloorStore for JournalFloorStore {
                 "MK rotation (SEAM-13 §3.5) is not in this slice",
             ));
         }
-        // SEAM-13 INV-ID-12: a mode or epoch advance travels in the batch of its 0x8050 record (SEAM-19 §3.21), which
-        // has no codec yet; written alone it would fail check_mode at the next open and latch this node itself
+        // SEAM-13 INV-ID-12: a mode or epoch advance travels in the batch of its 0x8050 record (SEAM-19 §3.21), through
+        // advance_mode; written alone it would fail check_mode at the next open and latch this node itself
         if next.mode != current.mode || next.development_epoch != current.development_epoch {
             return Err(FloorError::Unsupported(
                 "a mode or development-epoch advance travels with its 0x8050 record (SEAM-19 §3.21)",
@@ -423,21 +599,23 @@ impl FoldOwner for IdentityFloorsFold {
         Ok(true)
     }
 
-    /// The open-time fold (MAC, MK and `check_step` over every record, then `check_mode`) over `full` must reach the
-    /// same floors as over `folded`: a history whose last record lowers a floor or replays an older one fails the
-    /// first fold, so it is never compacted into a clean-looking single record.
+    /// The open-time floors fold (MAC, MK and `check_step` over every record) over `full` must reach the same floors
+    /// as over `folded`: a history whose last record lowers a floor or replays an older one fails the first fold, so
+    /// it is never compacted into a clean-looking single record. The `check_mode` half is not repeated here: the
+    /// owner sees only `0x8013` frames, compaction never drops a `0x8050` and keeps the last floors record, so the
+    /// mode cross-check is the same before and after the fold.
     fn check(&self, full: &[&Frame], folded: &[&Frame]) -> Result<(), FoldError> {
         if full.is_empty() {
             return Ok(());
         }
         let own = |v: &[&Frame]| v.iter().map(|f| (*f).clone()).collect::<Vec<Frame>>();
         // SEAM-13 INV-ID-12: a fold that would hide a lowered or replayed floor is refused, never written
-        let whole = fold_inner(&own(full), false, &self.keys)
+        let whole = fold_floors(&own(full), &self.keys)
             .map_err(|_| FoldError::Refused("the floors history does not fold"))?;
-        let kept = fold_inner(&own(folded), false, &self.keys)
+        let kept = fold_floors(&own(folded), &self.keys)
             .map_err(|_| FoldError::Refused("the folded floors do not fold"))?;
         match (whole, kept) {
-            (State::Ready(a), State::Ready(b)) if a == b => Ok(()),
+            (Some(a), Some(b)) if a == b => Ok(()),
             _ => Err(FoldError::Refused(
                 "the folded floors differ from the history's",
             )),

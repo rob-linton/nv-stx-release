@@ -388,6 +388,19 @@ impl Flat {
                     f.e(&format!("{p}transport"), x.transport);
                     f.u(&format!("{p}suppressed"), u64::from(x.suppressed));
                 }
+                Some(Details::MgtSessionLoginFailed(x) | Details::MgtSessionLoginThrottled(x)) => {
+                    let member = if matches!(d.details, Some(Details::MgtSessionLoginFailed(_))) {
+                        "details.mgt_session_login_failed"
+                    } else {
+                        "details.mgt_session_login_throttled"
+                    };
+                    let p = f.m(member);
+                    if let Some(c) = &x.common {
+                        f.common(&format!("{p}common"), c);
+                    }
+                    f.b(&format!("{p}source_key"), &x.source_key);
+                    f.u(&format!("{p}suppressed"), u64::from(x.suppressed));
+                }
                 Some(Details::TelAuditReserveTierChanged(x)) => {
                     let p = f.m("details.tel_audit_reserve_tier_changed");
                     f.e(&format!("{p}from_tier"), x.from_tier);

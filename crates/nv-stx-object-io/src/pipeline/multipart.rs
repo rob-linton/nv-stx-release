@@ -84,9 +84,12 @@ use nv_stx_metadata::records::publication::{
 };
 use nv_stx_metadata::records::record_directory::ManifestPageBody;
 use nv_stx_types::context::RequestContext;
-use nv_stx_types::id::{BucketId, CommitId, InternalGenerationId, ManifestId, UploadId};
+use nv_stx_types::id::{
+    BucketId, CommitId, InternalGenerationId, ManifestId, OutboxEventId, UploadId,
+};
 use nv_stx_types::name::ObjectKey;
 
+use super::gc_handoff::{self, Handoff};
 use super::publication::{
     PAGE_FORMAT_VERSION, PUBLISH_CONFLICT_RETRIES, Pacer as _, PublishRequest, StagedManifest,
     TokioPacer, VersionFacts, backoff, commit_ambiguous, deadline_exceeded, head_sequence,
@@ -114,13 +117,17 @@ pub struct UploadRequest<'a> {
     pub generation: InternalGenerationId,
     /// The operation's own commit identity, storage-minted and fresh.
     pub commit_id: CommitId,
-    /// Create: `initiated_ns` (informational, never a decision; SEAM-06 INV-LK-31). Unused by Abort.
+    /// Create: `initiated_ns`; Abort: its `gc.handoff` event's advisory time (informational, never a decision; SEAM-06
+    /// INV-LK-31).
     pub now_ns: u64,
     /// Create: the placement generation the Dispatch pins; 0 = not pinned. Unused by Abort.
     pub placement_generation: u64,
     /// Create: `UploadTarget.checksum_alg`, the algorithm `x-amz-checksum-algorithm` requested (SEAM-08 codes 1..=4),
     /// stored as the upload's `checksum_alg`; 0 = none requested. Unused by Abort.
     pub checksum_alg: u32,
+    /// (WP-D0-13 task 6) Abort: the ID of the `gc.handoff` outbox event it commits with (SEAM-02 0x0022),
+    /// kernel-minted by the caller. Unused by Create.
+    pub handoff_event_id: OutboxEventId,
 }
 
 /// One part's commit: its staged candidate as a publication would carry it, and the upload and part it belongs to.
@@ -261,6 +268,16 @@ where
         }
         // SEAM-05 INV-IO-52: a conflict is retried with every check re-evaluated, then refused as a conflict
         if retries >= PUBLISH_CONFLICT_RETRIES {
+            // one line per exhausted operation: the client's 503 SlowDown is otherwise in no storage log
+            tracing::warn!(
+                request_id = %ctx.request_id(),
+                origin = ORIGIN,
+                f.op = site.op,
+                f.upload_id = %site.upload.to_text(),
+                f.part_number = site.part,
+                f.retries = retries,
+                "io.multipart: still conflicting after the bounded retries; IO_PUBLISH_CONFLICT, nothing committed"
+            );
             return Err(refuse(io::IO_PUBLISH_CONFLICT));
         }
         retries += 1;
@@ -402,6 +419,18 @@ pub async fn abort_upload<Md: MetadataAuthority>(
         // SEAM-05 INV-IO-23: only the upload's state changes; its parts become unreferenced staging, reclaimed by
         // CP-017's rechecked path, never deleted on a hook
         txn.put_if_revision(&upload_key, &aborted, Some(upload.revision))?;
+        // WP-D0-13 task 6 (XO ruling, 7 November 2026): the durable handoff of the parts commits with the Abort, its
+        // partition head locked last (SEAM-03 §3.12, OD-MD-06)
+        let h = Handoff::Aborted {
+            bucket: req.bucket,
+            key: req.key.clone(),
+            upload: req.upload_id,
+            generation: req.generation,
+        };
+        let now_ns = i64::try_from(req.now_ns).unwrap_or(i64::MAX);
+        let ev = gc_handoff::draft(req.ctx, req.handoff_event_id, req.commit_id, now_ns, &h)
+            .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
+        txn.emit(ev).await?;
         Ok(())
     })
     .await
@@ -761,15 +790,27 @@ async fn assemble<T: GuardedTxn>(
 ) -> Result<Assembly, NvStxError> {
     let ctx = req.ctx;
     // C3: every listed part, read for update, so a concurrent re-upload of a listed part conflicts this commit
+    let keys = req
+        .parts
+        .iter()
+        .map(|listed| {
+            let part = u16::try_from(listed.part_number).map_err(|_| refuse(err::ERR_INTERNAL))?;
+            Ok(MultipartPartKey {
+                bucket: req.bucket,
+                upload: req.upload_id,
+                part,
+            })
+        })
+        .collect::<Result<Vec<_>, NvStxError>>()?;
+    // one batched locking read for the whole list, not one round trip per part (Complete was linear in the parts)
+    let stored = txn.get_many::<MultipartPart>(&keys, true).await?;
+    // SEAM-03 INV-MD-19: one answer per key, never a short list read as absent parts (#975 review L4)
+    if stored.len() != keys.len() {
+        return Err(refuse(err::ERR_INTERNAL));
+    }
     let mut parts = Vec::with_capacity(req.parts.len());
-    for listed in req.parts {
-        let number = u16::try_from(listed.part_number).map_err(|_| refuse(err::ERR_INTERNAL))?;
-        let key = MultipartPartKey {
-            bucket: req.bucket,
-            upload: req.upload_id,
-            part: number,
-        };
-        let Some(p) = txn.get_for_update::<MultipartPart>(&key).await? else {
+    for (listed, got) in req.parts.iter().zip(stored) {
+        let Some(p) = got else {
             return Err(refuse(s3::S3_PART_INVALID));
         };
         // SEAM-03 INV-MD-38: a stored part body names the part number of the key it is stored under
@@ -811,8 +852,8 @@ async fn assemble<T: GuardedTxn>(
     }
     // C5: one part-manifest entry per part, naming its manifest and the digest of its page 0
     let own = ctx.scope();
-    let mut entries = Vec::with_capacity(parts.len());
-    let mut offset = 0u64;
+    let mut ids = Vec::with_capacity(parts.len());
+    let mut page_keys = Vec::with_capacity(parts.len());
     for p in &parts {
         // pilot bound: a part-manifest entry covers a non-empty range (SEAM-04 §3.13), so a zero-length (final) part
         // cannot be assembled
@@ -826,10 +867,19 @@ async fn assemble<T: GuardedTxn>(
             .map_err(|_| integrity(ctx, "staged_manifest_id"))?;
         let manifest =
             ManifestId::from_bytes(id).map_err(|_| integrity(ctx, "staged_manifest_id"))?;
-        let Some(page) = txn
-            .get::<ManifestPageBody>(&ManifestPageKey { manifest, page: 0 })
-            .await?
-        else {
+        ids.push(id);
+        page_keys.push(ManifestPageKey { manifest, page: 0 });
+    }
+    // one batched read of every part's page 0, not one round trip per part
+    let pages = txn.get_many::<ManifestPageBody>(&page_keys, false).await?;
+    // SEAM-03 INV-MD-19: one answer per key, never a short list read as missing pages (#975 review L4)
+    if pages.len() != page_keys.len() {
+        return Err(refuse(err::ERR_INTERNAL));
+    }
+    let mut entries = Vec::with_capacity(parts.len());
+    let mut offset = 0u64;
+    for ((p, id), got) in parts.iter().zip(ids).zip(pages) {
+        let Some(page) = got else {
             return Err(integrity(ctx, "part manifest page missing"));
         };
         let bytes = page.record.as_bytes();

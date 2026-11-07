@@ -427,6 +427,25 @@ fn a_server_the_driver_cannot_verify_is_never_sent_a_request() {
             .unwrap();
     assert_eq!(r.total.credited_objects, 0);
     assert_eq!(r.total.refused.get("transport"), Some(&3));
+    // the transport refusals keep their texts, so a record can say why (here the handshake)
+    assert_eq!(
+        r.total.transport_errors.len(),
+        3,
+        "{:?}",
+        r.total.transport_errors
+    );
+    assert!(
+        r.total
+            .transport_errors
+            .iter()
+            .all(|e| e.contains("TLS handshake")),
+        "{:?}",
+        r.total.transport_errors
+    );
+    assert_eq!(
+        r.windows[0].tally.transport_errors,
+        r.total.transport_errors
+    );
     assert_eq!(
         b.stats.puts.load(Ordering::Relaxed),
         0,

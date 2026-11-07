@@ -104,8 +104,17 @@ message TargetIdentity {
     CompleteTarget complete = 5;              // pilot multipart: CompleteMultipartUpload, unary (§3.15)
     UploadTarget upload = 8;                  // pilot multipart: CreateMultipartUpload / AbortMultipartUpload, unary
     BucketTarget bucket = 9;                  // bucket ops: CreateBucket (PR2b) / DeleteBucket (PR2c), unary
+    PrincipalTarget principal = 10;           // S1.14 task 3 (pilot): CreateTenantPrincipal, unary
   }
   reserved 6, 7;                              // copy, metadata (§3.10, §3.15)
+}
+
+// S1.14 task 3 (pilot allocation; the SEAM-08 §3.10 row is owed in lane nv-stx's docs PR). Carries a SEAM-14 kind 13
+// BucketAdmin token whose binding target is CreatePrincipal (tag 3). The Dispatch's op is the 2-byte big-endian
+// S3OperationId 55. It names nothing else: storage mints the PrincipalId, the CredentialId, the access key ID, the
+// secret and the CommitId.
+message PrincipalTarget {
+  uint32 op = 1;                              // PrincipalOp: 1 CREATE; 0 and others refused
 }
 
 // Bucket ops (XO-approved plan, 6 November 2026). Carries a SEAM-14 kind 13 BucketAdmin token whose binding names the
@@ -268,7 +277,17 @@ message Outcome {
     PartStaged part_staged = 3;               // pilot multipart: an UploadPart's committed part record (§3.9)
     MetaDone meta = 4;                        // pilot multipart: a Create or Abort that committed (§3.9)
     BucketDone bucket = 5;                    // bucket ops: a CreateBucket or DeleteBucket that committed
+    PrincipalDone principal = 6;              // S1.14 task 3 (pilot): a CreateTenantPrincipal that committed
   }
+}
+
+// The one message that carries a new S3 secret (SEAM-07 INV-S3-39 pilot exception, XO ruling (a), 7 November 2026):
+// storage to the lb, once, in the Completed of its own Dispatch. Never logged; Debug shows lengths only.
+message PrincipalDone {
+  bytes principal_id = 1;                     // 16-byte PrincipalId, storage-minted
+  bytes access_key_id = 2;                    // the new access key ID: "NX" and 18 RFC 4648 base32 characters (20 bytes)
+  bytes secret = 3;                           // the new secret, exactly 30 bytes (SEAM-14 §3.8); the lb renders its text
+  bytes commit_id = 4;                        // 16-byte CommitId, storage-minted for this transaction
 }
 
 message BucketDone {

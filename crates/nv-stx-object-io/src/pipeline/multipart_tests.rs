@@ -73,6 +73,7 @@ fn upload_req<'a>(ctx: &'a RequestContext, k: &'a ObjectKey, commit: u8) -> Uplo
         now_ns: 1_762_000_000_000_000_000,
         placement_generation: 7,
         checksum_alg: 0,
+        handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x25; 16]).unwrap(),
     }
 }
 
@@ -1393,4 +1394,82 @@ fn complete_deny_a_swapped_child_page_of_a_paged_assembly() {
         walk_assembly(&md, &ctx, 3),
         Err(WalkError::Format(_))
     ));
+}
+
+/// Complete's store round trips do not grow with the part count: the listed parts (C3, locked) and their page 0s
+/// (C5) are each one batched read, so a 600-part Complete makes the same per-key reads as a 2-part one and exactly 2
+/// batched reads (CP-019 answers each in a few TiKV batches, sized by `batch_lens`). On b1 the per-key form cost about 2.6 ms per part
+/// (1,200 parts: C3 1.92 s, C5 1.15 s). A part another transaction holds still conflicts the batched lock as it
+/// conflicted the per-key one: refused `IO_PUBLISH_CONFLICT` after the bounded retries, writing nothing.
+#[test]
+fn complete_reads_its_parts_in_batches_not_once_per_part() {
+    let ctx = context();
+    let reads = |n: u16| {
+        let md = Mem::default();
+        many_parts(&md, &ctx, n);
+        let listed: Vec<(u32, &[u8])> = (1..=u32::from(n)).map(|p| (p, E1)).collect();
+        {
+            let mut st = md.0.lock().unwrap();
+            (st.single_reads, st.batch_reads) = (0, 0);
+        }
+        complete(&md, &ctx, KEY, &listed, 0xC5).unwrap();
+        let st = md.0.lock().unwrap();
+        (st.single_reads, st.batch_reads)
+    };
+    let (small, large) = (reads(2), reads(600));
+    assert_eq!(small.1, 2, "C3 and C5 are one batched read each");
+    assert_eq!(large, small, "600 parts cost the round trips of 2");
+
+    // a listed part held by another transaction conflicts the batched locking read, as it did the per-key one
+    let md = Mem::default();
+    many_parts(&md, &ctx, 3);
+    md.0.lock()
+        .unwrap()
+        .held
+        .insert(part_key(2).encode(&scope(&ctx)).unwrap());
+    let before = rows(&md);
+    let listed: Vec<(u32, &[u8])> = (1..=3).map(|p| (p, E1)).collect();
+    assert_eq!(
+        complete(&md, &ctx, KEY, &listed, 0xC6).unwrap_err().code(),
+        io::IO_PUBLISH_CONFLICT
+    );
+    assert_eq!(rows(&md), before, "the conflicted Complete wrote nothing");
+}
+
+/// WP-D0-13 task 6 (XO ruling, 7 November 2026): an Abort commits its `gc.handoff` (the upload, for CP-017 to find
+/// its parts) in its own transaction, in the object's partition; Create writes none, and an Abort refused as the
+/// concealed miss writes none.
+#[test]
+fn abort_commits_its_gc_handoff_and_a_refused_abort_writes_none() {
+    use crate::pipeline::gc_handoff::{Handoff, partition};
+    use crate::pipeline::publication::tests::handoffs;
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    create(&md, &ctx, KEY).unwrap();
+    assert!(
+        handoffs(&md, &ctx).is_empty(),
+        "Create hands nothing to CP-017"
+    );
+    abort(&md, &ctx, KEY, 0xA1).unwrap();
+    let h = handoffs(&md, &ctx);
+    assert_eq!(
+        h,
+        vec![(
+            partition(bucket_ctx().bucket, &key(KEY)),
+            1,
+            Handoff::Aborted {
+                bucket: bucket_ctx().bucket,
+                key: key(KEY),
+                upload: upload_id(),
+                generation: InternalGenerationId::from_bytes([0xA1 ^ 0x0F; 16]).unwrap(),
+            }
+        )]
+    );
+    assert!(abort(&md, &ctx, KEY, 0xA2).is_err());
+    assert_eq!(
+        handoffs(&md, &ctx).len(),
+        1,
+        "the refused Abort committed nothing"
+    );
 }

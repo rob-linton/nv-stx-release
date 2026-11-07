@@ -141,22 +141,29 @@ fn main() -> ExitCode {
         }
     };
     let mut lines = Vec::new();
+    // the first transport refusal texts (record-only; `Tally::transport_errors`), only where there is one
+    let with_transport = |mut v: serde_json::Value, t: &nv_stx_scenarios::s3load::count::Tally| {
+        if !t.transport_errors.is_empty() {
+            v["transport_errors"] = serde_json::json!(t.transport_errors);
+        }
+        v
+    };
     for w in &r.windows {
-        lines.push(serde_json::json!({
+        lines.push(with_transport(serde_json::json!({
             "kind": "s3load.window", "index": w.index, "mode": format!("{:?}", c.mode).to_lowercase(),
             "size": c.size, "concurrency": c.concurrency, "credited_bytes": w.tally.credited_bytes,
             "credited_objects": w.tally.credited_objects, "acked_bytes": w.acked_bytes, "refused": w.tally.refused,
             "gb_per_s": w.gb_per_s, "p50_ms": w.p50_ms, "p99_ms": w.p99_ms,
             "t_start_unix": w.t_start_unix, "t_end_unix": w.t_end_unix,
-        }));
+        }), &w.tally));
     }
-    lines.push(serde_json::json!({
+    lines.push(with_transport(serde_json::json!({
         "kind": "s3load.summary", "mode": format!("{:?}", c.mode).to_lowercase(), "size": c.size,
         "concurrency": c.concurrency, "seed": c.seed, "content": c.content.to_string(), "credited_bytes": r.total.credited_bytes,
         "credited_objects": r.total.credited_objects, "refused": r.total.refused, "warmup_ops": r.warmup_ops,
         "late_ops": r.late_ops, "first_completion_ms": r.first_completion_ms, "connects": r.connects, "readback_checked": r.readback_checked, "readback_failed": r.readback_failed,
         "product_failure": r.product_failure,
-    }));
+    }), &r.total));
     let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
     if let Err(e) = std::fs::write(&out, &text) {
         eprintln!("s3-load: {}: {e}", out.display());

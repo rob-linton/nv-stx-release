@@ -84,6 +84,10 @@ pub mod op {
     pub const PUT_BUCKET_POLICY: OperationCode = OperationCode(8);
     /// SEAM-07 §3.9 `DeleteBucketPolicy` (WP-D0-17 PR-2).
     pub const DELETE_BUCKET_POLICY: OperationCode = OperationCode(13);
+    /// (S1.14 task 3, pilot allocation) SEAM-07 §3.9 `CreateTenantPrincipal` (55; SEAM-07 row owed in nv-stx's docs
+    /// PR): a kind 13 `BucketAdmin` token whose target is `CreatePrincipal`. Equal to nv-stx-metadata's
+    /// `OP_CREATE_PRINCIPAL`, the operation a `PrincipalAdmin` scope carries.
+    pub const CREATE_PRINCIPAL: OperationCode = OperationCode(55);
 }
 
 /// What authentication and the credential binding established for one request: the namespace the credential and the
@@ -1422,6 +1426,31 @@ mod tests {
         let put = with_op(20, AccessClass::Write);
         let s = MetadataScope::from_verified(&put, ScopePurpose::ObjectIo).unwrap();
         assert_eq!(s.operation(), Some(OperationCode(20)));
+    }
+
+    /// S1.14 task 3: the kernel's `op::CREATE_PRINCIPAL` and nv-stx-metadata's `OP_CREATE_PRINCIPAL` are one code, 55
+    /// (the literal is the independent oracle; CT-AUZ-68 compares the kernel's with `S3OperationId` too). PRESERVE: a
+    /// kernel-minted context of that operation gives a `PrincipalAdmin` scope carrying it. DENY: CreateBucket's context
+    /// and the old management-range code 0x8001 never open one.
+    #[test]
+    fn md_scope_for_principal_admin_takes_the_kernels_create_principal_code() {
+        use nv_stx_metadata::authority::{MetadataScope, OP_CREATE_PRINCIPAL, ScopePurpose};
+        assert_eq!(op::CREATE_PRINCIPAL, OP_CREATE_PRINCIPAL);
+        assert_eq!(op::CREATE_PRINCIPAL, OperationCode(55));
+        let a = authority(2, 7);
+        let with_op = |op: OperationCode| {
+            let mut p = parts(2);
+            p.operation = op;
+            p.access = AccessClass::Admin;
+            mint_request_context(&a, &local(), p).unwrap()
+        };
+        let s = MetadataScope::for_principal_admin(&with_op(op::CREATE_PRINCIPAL)).unwrap();
+        assert_eq!(s.purpose(), ScopePurpose::PrincipalAdmin);
+        assert_eq!(s.operation(), Some(op::CREATE_PRINCIPAL));
+        for other in [op::CREATE_BUCKET, OperationCode(0x8001)] {
+            let e = MetadataScope::for_principal_admin(&with_op(other)).unwrap_err();
+            assert_eq!(e.code(), nv_stx_errors::md::MD_SCOPE_VIOLATION, "{other:?}");
+        }
     }
 
     /// SEAM-02 CT-DM-13, the re-validation half (D36 D9-0): `revalidate` over claims that crossed the wire.

@@ -86,6 +86,10 @@ pub(crate) struct Store {
     /// `Guard::NamespaceEpoch` evaluated on its own, outside `get_fenced`: a fence read of its own round trip in
     /// CP-019, which the publication paths fold into their bucket read (the D36 fold), so it stays 0 there.
     pub(crate) separate_fence_reads: usize,
+    /// Per-key reads (`get`, `get_for_update`): one store round trip each in CP-019.
+    pub(crate) single_reads: usize,
+    /// `get_many` calls: CP-019 answers each in a few TiKV batches (`batch_lens`), not one round trip per key.
+    pub(crate) batch_reads: usize,
 }
 
 /// Writes the NamespaceFence `0x0F` row of `ctx`'s namespace (as the bed seeder does) and turns on the double's
@@ -227,6 +231,14 @@ impl MemTxn {
         }
     }
 
+    /// A locking read: `MD_CONFLICT` on a key another transaction holds, as CP-019 maps a pessimistic-lock conflict.
+    fn locked_read<R: Record>(&self, k: &R::Key) -> Result<Option<Versioned<R>>, NvStxError> {
+        let kb = k.encode(&self.scope)?;
+        if self.store.lock().unwrap().held.contains(&kb) {
+            return Err(nv_stx_metadata::authority::conflict());
+        }
+        self.read(k)
+    }
     fn read<R: Record>(&self, k: &R::Key) -> Result<Option<Versioned<R>>, NvStxError> {
         let kb = k.encode(&self.scope)?;
         let s = self.store.lock().unwrap();
@@ -273,17 +285,32 @@ impl GuardedTxn for MemTxn {
         1
     }
     async fn get<R: Record>(&mut self, k: &R::Key) -> Result<Option<Versioned<R>>, NvStxError> {
+        self.store.lock().unwrap().single_reads += 1;
         self.read(k)
     }
     async fn get_for_update<R: Record>(
         &mut self,
         k: &R::Key,
     ) -> Result<Option<Versioned<R>>, NvStxError> {
-        let kb = k.encode(&self.scope)?;
-        if self.store.lock().unwrap().held.contains(&kb) {
-            return Err(nv_stx_metadata::authority::conflict());
-        }
-        self.read(k)
+        self.store.lock().unwrap().single_reads += 1;
+        self.locked_read(k)
+    }
+    async fn get_many<R: Record>(
+        &mut self,
+        ks: &[R::Key],
+        lock: bool,
+    ) -> Result<Vec<Option<Versioned<R>>>, NvStxError> {
+        // as CP-019: one call, and a held key among the locked ones conflicts the read as the per-key lock would
+        self.store.lock().unwrap().batch_reads += 1;
+        ks.iter()
+            .map(|k| {
+                if lock {
+                    self.locked_read(k)
+                } else {
+                    self.read(k)
+                }
+            })
+            .collect()
     }
     fn put<R: Record>(&mut self, k: &R::Key, v: &R) -> Result<(), NvStxError> {
         self.queue(k, v, Expect::Any)
@@ -343,6 +370,33 @@ impl GuardedTxn for MemTxn {
         // as CP-019: the fence first, then the record, from one read
         self.fence_check(expected)?;
         self.read(k)
+    }
+    // WP-D0-13 task 6 PR-2: the committed rows of the partition after `after`, as CP-019 reads them (SEAM-03's own key
+    // range and decoders), for CP-017's outbox consumer
+    async fn outbox_after(
+        &mut self,
+        partition: u16,
+        after: u64,
+        limit: u32,
+    ) -> Result<
+        Vec<(
+            nv_stx_metadata::authority::OutboxEventKey,
+            nv_stx_metadata::records::outbox::OutboxEvent,
+        )>,
+        NvStxError,
+    > {
+        use nv_stx_metadata::authority::{OutboxEventKey, outbox_after_range};
+        use nv_stx_metadata::records::outbox::OutboxEvent;
+        let r = outbox_after_range(&self.scope, partition, after)?;
+        let s = self.store.lock().unwrap();
+        let mut out = Vec::new();
+        for (k, (b, _)) in s.rows.range(r.start..r.end).take(limit as usize) {
+            out.push((
+                OutboxEventKey::decode_under(&self.scope, k)?,
+                OutboxEvent::decode_body(b, OutboxEvent::SCHEMA_VERSION)?,
+            ));
+        }
+        Ok(out)
     }
     async fn commit(self, marker: Option<PublicationMarker>) -> Result<CommitOutcome, NvStxError> {
         let mut s = self.store.lock().unwrap();
@@ -672,6 +726,8 @@ impl Case {
             chunks: &[],
             audit_event_id: nv_stx_types::id::AuditEventId::from_bytes([0xA3; 16]).unwrap(),
             outbox_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x22; 16]).unwrap(),
+            handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x23; 16]).unwrap(),
+            staged_event_id: Some(nv_stx_types::id::OutboxEventId::from_bytes([0x24; 16]).unwrap()),
         }
     }
 }
@@ -710,6 +766,32 @@ pub(crate) fn read<R: Record>(md: &Mem, ctx: &RequestContext, k: &R::Key) -> Opt
     }
     .read::<R>(k)
     .unwrap()
+}
+
+/// WP-D0-13 task 6: every `gc.handoff` event in the outbox, as (partition, commit order, payload), read back through
+/// SEAM-03's outbox codec and the payload's own decoder; other classes are skipped.
+pub(crate) fn handoffs(
+    md: &Mem,
+    ctx: &RequestContext,
+) -> Vec<(u16, u64, super::gc_handoff::Handoff)> {
+    use nv_stx_metadata::records::outbox::OutboxEvent;
+    let s = md.0.lock().unwrap();
+    let mut out = Vec::new();
+    for p in 0..nv_stx_metadata::authority::OUTBOX_PARTITIONS {
+        let r = nv_stx_metadata::authority::outbox_after_range(&scope(ctx), p, 0).unwrap();
+        for (k, (b, _)) in s.rows.range(r.start..r.end) {
+            let ev = OutboxEvent::decode_body(b, OutboxEvent::SCHEMA_VERSION).unwrap();
+            if ev.r#type == "nvstx.gc.handoff.v1" {
+                let order = u64::from_be_bytes(k[k.len() - 24..k.len() - 16].try_into().unwrap());
+                out.push((
+                    p,
+                    order,
+                    super::gc_handoff::Handoff::decode(&ev.data).unwrap(),
+                ));
+            }
+        }
+    }
+    out
 }
 
 /// Resolves the current version of [`KEY`] as the X5-c3 GET does: one read snapshot, `ReadSnapshot::resolve`.

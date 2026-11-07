@@ -160,6 +160,56 @@ pub fn multipart_etag(md5_of_part_md5s: [u8; 16], parts: u16) -> String {
     s
 }
 
+/// What one committed CreateTenantPrincipal hands its caller (S1.14 task 3): the principal's canonical SEAM-02 text, the
+/// access key ID and the secret's text form (RFC 4648 base64 of the 30 secret bytes). The secret is held zeroizing and
+/// `Debug` shows neither it nor the access key ID, so neither reaches a log through this type.
+pub struct CreatedPrincipalCredential {
+    principal: String,
+    access_key_id: String,
+    secret: zeroize::Zeroizing<String>,
+}
+
+impl CreatedPrincipalCredential {
+    /// The three values, as storage returned them and the lb rendered them to text.
+    pub fn new(
+        principal: String,
+        access_key_id: String,
+        secret: zeroize::Zeroizing<String>,
+    ) -> Self {
+        Self {
+            principal,
+            access_key_id,
+            secret,
+        }
+    }
+
+    /// The principal's canonical SEAM-02 text (`pr_` and 26 base32 characters).
+    pub fn principal(&self) -> &str {
+        &self.principal
+    }
+
+    /// The access key ID (`NX` and 18 base32 characters).
+    pub fn access_key_id(&self) -> &str {
+        &self.access_key_id
+    }
+
+    /// The secret's text form; rendered only into the one 2xx body.
+    pub fn secret(&self) -> &str {
+        &self.secret
+    }
+}
+
+impl core::fmt::Debug for CreatedPrincipalCredential {
+    // SEAM-07 INV-S3-39: the secret (and its access key ID) never reach Debug output, so never a log
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("CreatedPrincipalCredential")
+            .field("principal", &self.principal)
+            .field("access_key_id", &"<redacted>")
+            .field("secret", &"<redacted>")
+            .finish()
+    }
+}
+
 /// What a served operation answers on the wire (§3.9 `OperationOutcome`, the parts a client sees), one arm per
 /// operation. Exhaustive on purpose: an added arm must be rendered by every adapter in the same change, never by a
 /// fallback.
@@ -178,6 +228,13 @@ pub enum SuccessOutcome<'a> {
     },
     /// `DeleteBucket` (§3.8 row 3): `204` with no body.
     DeleteBucket,
+    /// `CreateTenantPrincipal` (S1.14 task 3, operation 55; pilot, SEAM-07 text owed in nv-stx's docs PR): `200` with
+    /// the `CreateTenantPrincipalResult` document naming the new principal, its access key ID and its secret, and
+    /// `Cache-Control: no-store`. The only response that ever carries the secret.
+    CreateTenantPrincipal {
+        /// The new principal and its first credential.
+        created: &'a CreatedPrincipalCredential,
+    },
     /// `PutBucketPolicy` (WP-D0-17 PR-2): `204` with no body.
     PutBucketPolicy,
     /// `GetBucketPolicy` (WP-D0-17 PR-2): `200` with the stored SEAM-14 §3.13 document, `application/json`.
@@ -230,6 +287,13 @@ pub enum SuccessOutcome<'a> {
         /// The object's logical length in bytes.
         content_length: u64,
     },
+    /// `GetObjectTagging` (S4.6, pilot): `200` with a `Tagging` document whose `TagSet` is empty. No version holds tags
+    /// yet: a PUT or COPY that would store any (`x-amz-tagging`, a `REPLACE` tagging directive) is refused 501, and
+    /// PutObjectTagging is not served, so every version's tag set is empty.
+    GetObjectTagging {
+        /// The public version ID; `None` for an unversioned bucket.
+        version_id: Option<&'a [u8]>,
+    },
     /// `CreateMultipartUpload`: `200` with the `InitiateMultipartUploadResult` document (§3.15).
     CreateMultipartUpload {
         /// The bucket name as the request named it.
@@ -280,6 +344,12 @@ pub enum SuccessOutcome<'a> {
     /// `ListObjectsV2`: `200` with the page's `ListBucketResult` document (§3.13). The adapter built and checked it
     /// before this call (CP-021's `list::list_document`, the step that can refuse a page), so this arm only frames it.
     ListObjectsV2 {
+        /// The XML document.
+        document: Vec<u8>,
+    },
+    /// `ListObjectVersions` (WP-D3-02 task 7): `200` with the page's `ListVersionsResult` document (§3.12, §3.13),
+    /// built and checked by CP-021's `versions::versions_document`; this arm only frames it.
+    ListObjectVersions {
         /// The XML document.
         document: Vec<u8>,
     },
@@ -571,7 +641,10 @@ impl ErrorTarget {
         // An exhaustive match, no wildcard: a new operation must choose its resource here (this crate defines the
         // `#[non_exhaustive]` enum, so the compiler enforces it).
         match op {
-            S3OperationId::ListBuckets => S3Resource::Service,
+            // S1.14 task 3: CreateTenantPrincipal acts on the service path (the endpoint's namespace), never a bucket
+            S3OperationId::ListBuckets | S3OperationId::CreateTenantPrincipal => {
+                S3Resource::Service
+            }
             S3OperationId::CreateBucket
             | S3OperationId::DeleteBucket
             | S3OperationId::HeadBucket
@@ -666,7 +739,7 @@ impl core::fmt::Display for S3Error {
 impl std::error::Error for S3Error {}
 
 /// A rendered response: status, headers and body. The lb frames it (`Content-Length`, `Connection`).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct S3Response {
     /// The HTTP status.
     pub status: u16,
@@ -674,6 +747,18 @@ pub struct S3Response {
     pub headers: Vec<(&'static str, String)>,
     /// The body; empty for HEAD.
     pub body: Vec<u8>,
+}
+
+impl core::fmt::Debug for S3Response {
+    // SEAM-07 INV-S3-39: the body is shown as its length only, so a CreateTenantPrincipal body (the one response that
+    // carries a secret) never reaches a log through Debug
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("S3Response")
+            .field("status", &self.status)
+            .field("headers", &self.headers)
+            .field("body_len", &self.body.len())
+            .finish()
+    }
 }
 
 impl S3Response {

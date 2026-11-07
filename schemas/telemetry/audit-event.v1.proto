@@ -288,6 +288,8 @@ message AuditDetails {
     // carries no details, or a member it cannot decode, which is kept as raw bytes.
     MgtClaimRenewed mgt_claim_renewed = 458754;                       // 0x00070002, SEAM-17
     MgtLocalOnlyRefused mgt_local_only_refused = 458755;              // 0x00070003, SEAM-17
+    MgtLoginRefused mgt_session_login_failed = 458758;                // 0x00070006, SEAM-14 (held here)
+    MgtLoginRefused mgt_session_login_throttled = 458759;             // 0x00070007, SEAM-14 (held here)
     IoObjectPublished io_object_published = 131073;                   // 0x00020001, SEAM-05 (0.15)
     TelAuditReserveTierChanged tel_audit_reserve_tier_changed = 786433; // 0x000C0001, SEAM-18
     RpcRequestRejected rpc_request_rejected = 983041;                 // 0x000F0001, SEAM-08 (0.15)
@@ -334,6 +336,18 @@ message MgtLocalOnlyRefused {
                                                 // (the route side is SEAM-17's)
   LocalOnlyTransport transport = 3;             // required
   uint32 suppressed = 4;                        // refusals from the same uid folded into this record
+}
+
+// --- SEAM-14 members (held here until SEAM-14 publishes auz-audit-details.v1.proto; the bytes do not change) ---
+
+// mgt.session.login_failed and mgt.session.login_throttled: one refused-login window of one source (SEAM-18 §3.7).
+// Never the login name, the secret or whether the account exists (SEAM-14 §3.21).
+message MgtLoginRefused {
+  MgtCommon common = 1;                         // required
+  bytes source_key = 2;                         // 1-16 B, the throttle's SourceKey of the window's first refusal
+                                                // (interim: [4, IPv4] or [6, the IPv6 /64]; SEAM-21's is owed)
+  uint32 suppressed = 3;                        // refusals of the same kind from the same source folded into the
+                                                // source's previous window (or a clean stop's outstanding count)
 }
 
 // --- SEAM-18 members ---

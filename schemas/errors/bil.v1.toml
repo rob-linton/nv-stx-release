@@ -1,0 +1,418 @@
+x-nv-stx-seam = "SEAM-25"
+x-nv-stx-seam-version = "1.0"
+
+# SEAM-25 billing and metering codes, domain 0x19 (SEAM-20 §3.4 fragment format; OD-ERR-02 (a); SEAM-20 §3.5
+# reserves 0x19 for BIL and names this file). COMPLETE DOMAIN: every row of the SEAM-25 §6 table, at its table position
+# (the combined `BIL_ACCOUNT_EXISTS / BIL_ACCOUNT_CLOSED` row is two ordinals, 9 and 10). Kind and retry are the §6
+# table's (SEAM-20 §3.6's BIL rows for BIL_NOT_INSTALLED and BIL_PROVIDER_UNAVAILABLE). Effect `none`: each refuses
+# before anything commits; the asynchronous export retry and the stopped intake cursor commit nothing either. Messages
+# name no tenant, account, principal, meter value or amount (SEAM-20 INV-ERR-05). Names, ordinals and kinds are
+# append-only (INV-ERR-03); retired codes stay listed (SEAM-25 §5). `cargo xtask codegen` (generator
+# `errors-registry`) validates this file (CT-ERR-01) and emits crates/nv-stx-errors/src/generated/bil.rs; never edit the
+# generated file by hand. crates/nv-stx-billing/tests/ct_bil_errors.rs checks it against the §6 table.
+
+domain = 0x19
+prefix = "BIL"
+
+[[code]]
+name           = "BIL_NOT_INSTALLED"
+ordinal        = 1
+kind           = "feature_not_installed"
+retry          = "after_change"
+retry_allowed  = ["after_change"]
+effect         = "none"
+message_id     = "bil.not_installed"
+message        = "The billing provider is not installed."
+status         = "active"
+since          = "1.0"
+source         = "[ARCH] (MKT §9 L306); SEAM-25 §6 row 1: CP-023 absent (MKT §9 L306); SEAM-20 §3.6 BIL row"
+
+[[code]]
+name           = "BIL_PROVIDER_UNAVAILABLE"
+ordinal        = 2
+kind           = "provider_unavailable"
+retry          = "backoff"
+retry_allowed  = ["backoff"]
+effect         = "none"
+message_id     = "bil.provider_unavailable"
+message        = "The billing provider is unavailable; retry later."
+status         = "active"
+since          = "1.0"
+source         = "[ARCH] (CPD §4 L163); SEAM-25 §6 row 2: CP-023 installed but failed (CPD §4 L163); SEAM-20 §3.6 BIL row"
+
+[[code]]
+name           = "BIL_CURRENCY_UNKNOWN"
+ordinal        = 3
+kind           = "invalid_argument"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "bil.currency_unknown"
+message        = "The currency is not in the pinned currency table."
+status         = "active"
+since          = "1.0"
+source         = "[PROPOSED]; SEAM-25 §6 row 3: currency not in currencies.v1.toml (§3.5)"
+
+[[code]]
+name           = "BIL_CURRENCY_MISMATCH"
+ordinal        = 4
+kind           = "validation_failed"
+retry          = "after_change"
+retry_allowed  = ["after_change"]
+effect         = "none"
+message_id     = "bil.currency_mismatch"
+message        = "Amounts or versions of different currencies were combined."
+status         = "active"
+since          = "1.0"
+source         = "[PROPOSED]; SEAM-25 §6 row 4: amounts or versions of different currencies combined (§3.5)"
+
+[[code]]
+name           = "BIL_NUMBER_FORM"
+ordinal        = 5
+kind           = "invalid_argument"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "bil.number_form"
+message        = "A money amount or quantity is not a canonical exact decimal string."
+status         = "active"
+since          = "1.0"
+source         = "[PROPOSED]; SEAM-25 §6 row 5: money or quantity sent as a JSON number or non-canonical string (§3.5, INV-BIL-36)"
+
+[[code]]
+name           = "BIL_PRECISION_EXCEEDED"
+ordinal        = 6
+kind           = "validation_failed"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "bil.precision_exceeded"
+message        = "The value has more decimal places than the currency or price scale allows."
+status         = "active"
+since          = "1.0"
+source         = "[PROPOSED]; SEAM-25 §6 row 6: more decimals than the currency exponent or price scale allows (§3.5)"
+
+[[code]]
+name           = "BIL_ARITHMETIC_OVERFLOW"
+ordinal        = 7
+kind           = "limit_exceeded"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "bil.arithmetic_overflow"
+message        = "A billing calculation exceeded its exact range."
+status         = "active"
+since          = "1.0"
+source         = "[PROPOSED]; SEAM-25 §6 row 7: a checked operation overflowed (§3.5, INV-BIL-06)"
+
+[[code]]
+name           = "BIL_FIELD_NOT_WRITABLE"
+ordinal        = 8
+kind           = "validation_failed"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "bil.field_not_writable"
+message        = "The request names a field the server owns."
+status         = "active"
+since          = "1.0"
+source         = "[PROPOSED]; SEAM-25 §6 row 8: a body names a server-owned field"
+
+[[code]]
+name           = "BIL_ACCOUNT_EXISTS"
+ordinal        = 9
+kind           = "already_exists"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "bil.account_exists"
+message        = "The billing account already exists."
+status         = "active"
+since          = "1.0"
+source         = "[PROPOSED]; SEAM-25 §6 row 9: account lifecycle (§3.14)"
+
+[[code]]
+name           = "BIL_ACCOUNT_CLOSED"
+ordinal        = 10
+kind           = "state_conflict"
+retry          = "after_change"
+retry_allowed  = ["after_change"]
+effect         = "none"
+message_id     = "bil.account_closed"
+message        = "The billing account is closed."
+status         = "active"
+since          = "1.0"
+source         = "[PROPOSED]; SEAM-25 §6 row 10: account lifecycle (§3.14)"
+
+[[code]]
+name           = "BIL_RATE_VERSION_NOT_EDITABLE"
+ordinal        = 11
+kind           = "state_conflict"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "bil.rate_version_not_editable"
+message        = "An active or retired rate version cannot be edited."
+status         = "active"
+since          = "1.0"
+source         = "[PROPOSED]; SEAM-25 §6 row 11: PATCH of an Active/Retired version (§3.15, INV-BIL-11)"
+
+[[code]]
+name           = "BIL_RATE_VERSION_OVERLAP"
+ordinal        = 12
+kind           = "state_conflict"
+retry          = "after_change"
+retry_allowed  = ["after_change"]
+effect         = "none"
+message_id     = "bil.rate_version_overlap"
+message        = "The rate version's effective window overlaps another version."
+status         = "active"
+since          = "1.0"
+source         = "[PROPOSED]; SEAM-25 §6 row 12: effective windows overlap (§3.15)"
+
+[[code]]
+name           = "BIL_RATE_VERSION_REFERENCED"
+ordinal        = 13
+kind           = "state_conflict"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "bil.rate_version_referenced"
+message        = "The rate version is referenced and cannot be deleted."
+status         = "active"
+since          = "1.0"
+source         = "[PROPOSED]; SEAM-25 §6 row 13: deleting a referenced version (§3.15, INV-BIL-11)"
+
+[[code]]
+name           = "BIL_RATE_VERSION_INVALID"
+ordinal        = 14
+kind           = "validation_failed"
+retry          = "after_change"
+retry_allowed  = ["after_change"]
+effect         = "none"
+message_id     = "bil.rate_version_invalid"
+message        = "The rate version or rating inputs failed validation."
+status         = "active"
+since          = "1.0"
+source         = "[PROPOSED]; SEAM-25 §6 row 14: activation validation failed (§3.15); rating-v1 step 1 and §3.15 structural refusals (§3.16.2)"
+
+[[code]]
+name           = "BIL_EFFECTIVE_DATE_INVALID"
+ordinal        = 15
+kind           = "validation_failed"
+retry          = "after_change"
+retry_allowed  = ["after_change"]
+effect         = "none"
+message_id     = "bil.effective_date_invalid"
+message        = "The effective date is not aligned, is in the past, or falls in a finalized period."
+status         = "active"
+since          = "1.0"
+source         = "[PROPOSED]; SEAM-25 §6 row 15: not aligned, in the past, or inside a finalized period (§3.15)"
+
+[[code]]
+name           = "BIL_INTERVAL_NOT_CLOSED"
+ordinal        = 16
+kind           = "state_conflict"
+retry          = "after_change"
+retry_allowed  = ["after_change"]
+effect         = "none"
+message_id     = "bil.interval_not_closed"
+message        = "The billing period's usage intervals are not all closed."
+status         = "active"
+since          = "1.0"
+source         = "[PROPOSED]; SEAM-25 §6 row 16: finalize before the period is closed (§3.12, §3.17)"
+
+[[code]]
+name           = "BIL_UNRESOLVED_GAP"
+ordinal        = 17
+kind           = "state_conflict"
+retry          = "after_change"
+retry_allowed  = ["after_change"]
+effect         = "none"
+message_id     = "bil.unresolved_gap"
+message        = "The billing period has usage gaps that no estimate or acceptance covers."
+status         = "active"
+since          = "1.0"
+source         = "[PROPOSED]; SEAM-25 §6 row 17: finalize with uncovered gaps (§3.16.2 step 1, §3.17); a negative net interval (INV-BIL-39; SEAM-25 owner ruling, 7 November 2026)"
+
+[[code]]
+name           = "BIL_TIME_UNQUALIFIED"
+ordinal        = 18
+kind           = "freshness_unavailable"
+retry          = "backoff"
+retry_allowed  = ["backoff"]
+effect         = "none"
+message_id     = "bil.time_unqualified"
+message        = "Trusted time is not qualified; retry later."
+status         = "active"
+since          = "1.0"
+source         = "[PROPOSED]; SEAM-25 §6 row 18: closure or finalization without qualified time (§3.12.2, SEAM-06)"
+
+[[code]]
+name           = "BIL_INVOICE_FINALIZED"
+ordinal        = 19
+kind           = "state_conflict"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "bil.invoice_finalized"
+message        = "A finalized invoice cannot be changed."
+status         = "active"
+since          = "1.0"
+source         = "[PROPOSED]; SEAM-25 §6 row 19: mutation of a finalized invoice (§3.17, INV-BIL-08)"
+
+[[code]]
+name           = "BIL_INVOICE_STALE_INPUTS"
+ordinal        = 20
+kind           = "revision_conflict"
+retry          = "refresh"
+retry_allowed  = ["refresh"]
+effect         = "none"
+message_id     = "bil.invoice_stale_inputs"
+message        = "The invoice inputs changed during finalization; re-read and recalculate."
+status         = "active"
+since          = "1.0"
+source         = "[PROPOSED]; SEAM-25 §6 row 20: inputs changed during finalization; re-read inputs, recalculate, retry once (§3.17)"
+
+[[code]]
+name           = "BIL_CREDIT_EXCEEDS_INVOICE"
+ordinal        = 21
+kind           = "validation_failed"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "bil.credit_exceeds_invoice"
+message        = "The credit is larger than the creditable amount."
+status         = "active"
+since          = "1.0"
+source         = "[PROPOSED]; SEAM-25 §6 row 21: credit note larger than creditable amount (§3.18, INV-BIL-10)"
+
+[[code]]
+name           = "BIL_PAYMENT_SECRET_REJECTED"
+ordinal        = 22
+kind           = "validation_failed"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "bil.payment_secret_rejected"
+message        = "The payment reference looks like card data and was refused."
+status         = "active"
+since          = "1.0"
+source         = "[PROPOSED]; SEAM-25 §6 row 22: payment reference looks like card data (§3.19, INV-BIL-15)"
+
+[[code]]
+name           = "BIL_EXPORT_FIELD_NOT_PERMITTED"
+ordinal        = 23
+kind           = "permission_denied"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "bil.export_field_not_permitted"
+message        = "The export profile or field is outside the caller's scope."
+status         = "active"
+since          = "1.0"
+source         = "[PROPOSED]; SEAM-25 §6 row 23: export profile/field outside caller scope (§3.20)"
+
+[[code]]
+name           = "BIL_EXPORT_DESTINATION_UNAVAILABLE"
+ordinal        = 24
+kind           = "dependency_unavailable"
+retry          = "backoff"
+retry_allowed  = ["backoff"]
+effect         = "none"
+message_id     = "bil.export_destination_unavailable"
+message        = "The export destination is unavailable; the job will retry."
+status         = "active"
+since          = "1.0"
+source         = "[PROPOSED]; SEAM-25 §6 row 24: external destination down, asynchronous job only (§3.20)"
+
+[[code]]
+name           = "BIL_METER_RESERVE_FULL"
+ordinal        = 25
+kind           = "overloaded"
+retry          = "backoff"
+retry_allowed  = ["backoff"]
+effect         = "none"
+message_id     = "bil.meter_reserve_full"
+message        = "Metering capacity is full; retry later."
+status         = "active"
+since          = "1.0"
+source         = "[PROPOSED]; SEAM-25 §6 row 25: producer reserve full (§3.22); S3 maps to SlowDown"
+
+[[code]]
+name           = "BIL_EVIDENCE_REJECTED"
+ordinal        = 26
+kind           = "protocol_violation"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "bil.evidence_rejected"
+message        = "The metering evidence is malformed or not from an admitted producer."
+status         = "active"
+since          = "1.0"
+source         = "[PROPOSED]; SEAM-25 §6 row 26: malformed evidence, foreign namespace or impersonated producer (§3.8-§3.11, INV-BIL-30)"
+
+[[code]]
+name           = "BIL_EVIDENCE_UNSUPPORTED"
+ordinal        = 27
+kind           = "unsupported_feature"
+retry          = "after_change"
+retry_allowed  = ["after_change"]
+effect         = "none"
+message_id     = "bil.evidence_unsupported"
+message        = "The metering evidence uses an unsupported version or meter; intake stopped."
+status         = "active"
+since          = "1.0"
+source         = "[PROPOSED]; SEAM-25 §6 row 27: unknown evidence version or ordinal, cursor stopped (§3.11, §5)"
+
+[[code]]
+name           = "BIL_EVIDENCE_SEQUENCE"
+ordinal        = 28
+kind           = "integrity_failure"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "bil.evidence_sequence"
+message        = "Metering evidence broke the sequence of a gap-free source."
+status         = "active"
+since          = "1.0"
+source         = "[PROPOSED]; SEAM-25 §6 row 28: sequence violation inside a gap-free source (§3.11)"
+
+[[code]]
+name           = "BIL_FEED_RESET_REQUIRED"
+ordinal        = 29
+kind           = "state_conflict"
+retry          = "after_change"
+retry_allowed  = ["after_change"]
+effect         = "none"
+message_id     = "bil.feed_reset_required"
+message        = "The metering feed has a gap and must be reset."
+status         = "active"
+since          = "1.0"
+source         = "[PROPOSED]; SEAM-25 §6 row 29: MD_FEED_GAP on the metering consumer (§3.10)"
+
+[[code]]
+name           = "BIL_METER_UNSUPPORTED"
+ordinal        = 30
+kind           = "unsupported_feature"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "bil.meter_unsupported"
+message        = "The meter has no producer in this deployment."
+status         = "active"
+since          = "1.0"
+source         = "[PROPOSED]; SEAM-25 §6 row 30: query or price for a meter without a producer (§3.6)"
+
+[[code]]
+name           = "BIL_PLAN_RECONCILIATION_REQUIRED"
+ordinal        = 31
+kind           = "state_conflict"
+retry          = "after_change"
+retry_allowed  = ["after_change"]
+effect         = "none"
+message_id     = "bil.plan_reconciliation_required"
+message        = "The plan change needs its grant reconciliation proposal."
+status         = "active"
+since          = "1.0"
+source         = "[PROPOSED]; SEAM-25 §6 row 31: plan change acknowledged without its grant proposal reference (§3.14)"

@@ -9506,8 +9506,9 @@ mod tests {
     }
 
     /// CT-WS-61 (INV-WS-61, 0.48; nv-stx ruling, 3 November 2026): `nv-stx-journal`, the NVJ1 codec and the updater
-    /// step journal, is linked only by the agent and the helper; lb, storage, kms, console, verifier and every L5
-    /// provider (the row's `@L5`) never reach it, directly or through a first-party dependency.
+    /// step journal, is linked only by the agent, the helper and (WP-D0-10 slice 1, its ConsoleStore) the console; lb,
+    /// storage, kms, verifier and every L5 provider (the row's `@L5`) never reach it, directly or through a first-party
+    /// dependency.
     #[test]
     fn ct_ws_61_journal_only_in_agent_and_helper() {
         let l = layers();
@@ -9575,6 +9576,19 @@ mod tests {
         assert!(
             l.artifacts
                 .get("nv-stx-agent")
+                .is_some_and(|a| a.iter().any(|x| x == "nv-stx-journal"))
+        );
+        // PRESERVE (WP-D0-10 slice 1): nv-stx-console's ConsoleStore journal (SEAM-23 §3.24, OD-CON-01 (a)) passes
+        // the same three tables.
+        let console = ws(vec![
+            test_pkg("nv-stx-console", meta(None), &["nv-stx-journal"]),
+            journal(),
+        ]);
+        let f = only_edges(&console, &l);
+        assert!(f.ok(), "{f:?}");
+        assert!(
+            l.artifacts
+                .get("nv-stx-console")
                 .is_some_and(|a| a.iter().any(|x| x == "nv-stx-journal"))
         );
         // PRESERVE: the helper's linked artifact may contain the crate's code (xtask dist's INV-WS-09 check), while

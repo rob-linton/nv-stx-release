@@ -48,8 +48,9 @@ fn node(last: u8) -> NodeId {
 
 /// A host for node `last` over a fresh journal under `d`.
 fn host(d: &Path, last: u8) -> Arc<ClaimHost> {
-    let j: Arc<Mutex<dyn Journal>> =
-        Arc::new(Mutex::new(Store::open_settled(d, [last; 16]).unwrap()));
+    let j: Arc<Mutex<dyn Journal>> = Arc::new(Mutex::new(
+        Store::open_settled(d, *node(last).as_bytes()).unwrap(),
+    ));
     Arc::new(ClaimHost::open(j, node(last), 1_762_400_000_000).unwrap().0)
 }
 
@@ -358,8 +359,9 @@ impl LocalLogin for ProductRealm {
 
 /// A host for node `last` whose product realm is `product` (`None`: no product realm).
 fn host_with_product(d: &Path, last: u8, product: Option<Arc<ProductRealm>>) -> Arc<ClaimHost> {
-    let j: Arc<Mutex<dyn Journal>> =
-        Arc::new(Mutex::new(Store::open_settled(d, [last; 16]).unwrap()));
+    let j: Arc<Mutex<dyn Journal>> = Arc::new(Mutex::new(
+        Store::open_settled(d, *node(last).as_bytes()).unwrap(),
+    ));
     let mut h = ClaimHost::open(j, node(last), 1_762_400_000_000).unwrap().0;
     h.product_login = product.map(|p| p as Arc<dyn LocalLogin>);
     Arc::new(h)
@@ -514,7 +516,7 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
     };
     // the packages store journals its upload sessions in the claim host's own journal (0x0031)
     let j: Arc<Mutex<dyn Journal>> = Arc::new(Mutex::new(
-        Store::open_settled(&d.0.join("journal"), [11; 16]).unwrap(),
+        Store::open_settled(&d.0.join("journal"), *node(11).as_bytes()).unwrap(),
     ));
     let store = super::super::package::PackageHost::open(
         &packages,
@@ -542,7 +544,7 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
             ops.push((method.to_uppercase(), path.clone()));
         }
     }
-    assert_eq!(ops.len(), 10, "the routes main serves: {ops:?}");
+    assert_eq!(ops.len(), 11, "the routes main serves: {ops:?}");
     // logout revokes the bearer, so it runs last
     ops.sort_by_key(|(m, p)| (m.as_str(), p.as_str()) == ("DELETE", CURRENT_SESSION_PATH));
     let mut uploads = 0u32;
@@ -629,6 +631,174 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
 /// (`nv_stx_mgmt_api::health::get_request`, the builder the CLI uses). DENY: no token, another node's token and a
 /// logged-out token get the §3.8 401 with no verdict. ALLOW: the admin's session and the restricted claim session get
 /// `200 {"status":"pass"}`.
+/// Footprint inputs that read nothing: every file, the `systemctl` child and the walk fail, the clocks answer. The
+/// report still builds, each field `unavailable` with its reason, so the route's answer is the report, never a 0.
+struct NoHostSources;
+
+impl crate::footprint::FootprintSources for NoHostSources {
+    fn read_file(&self, _: &Path) -> std::io::Result<String> {
+        Err(std::io::Error::from(std::io::ErrorKind::NotFound))
+    }
+    fn systemctl_show(&self, _: &str, _: &[&str]) -> std::io::Result<String> {
+        Err(std::io::Error::from(std::io::ErrorKind::NotFound))
+    }
+    fn dir_apparent_size(&self, _: &Path) -> Result<u64, &'static str> {
+        Err("missing")
+    }
+    fn monotonic_ms(&self) -> Option<u64> {
+        Some(5_000)
+    }
+    fn wall_unix_millis(&self) -> Option<u64> {
+        Some(1_762_300_000_000)
+    }
+    fn path_exists(&self, _: &Path) -> bool {
+        false
+    }
+}
+
+/// `GET /v1/system/footprint` (EX-D0-11). DENY: no session is 401; the claim's restricted host-maintenance session is
+/// 403 `AUZ_DENIED` with no report; a host without a footprint host is 503, never an empty report. ALLOW: the
+/// node.admin session gets the footprint-report.v1 record (`nv-stxctl node footprint`'s request).
+#[test]
+fn footprint_needs_node_admin_and_serves_the_report() {
+    use nv_stx_mgmt_api::footprint::FOOTPRINT_PATH;
+    use nv_stx_mgmt_api::health::get_request;
+    let (d, d2) = (tmp("fp"), tmp("fp-none"));
+    let facts = nv_stx_package::PlatformFacts {
+        deployment_profile: nv_stx_package::DeploymentProfile::GenericHost,
+        host_class: Some("generic-x86_64-nvme".to_owned()),
+        triple: "x86_64-unknown-linux-gnu".to_owned(),
+        cpu_features: Vec::new(),
+        glibc: "2.35".to_owned(),
+        kernel: "6.8".to_owned(),
+        os: "ubuntu-22.04".to_owned(),
+        bsp: String::new(),
+        doca: None,
+        card: String::new(),
+        installed_abis: std::collections::BTreeMap::new(),
+        installed_dependencies: Vec::new(),
+    };
+    let fp = crate::footprint::FootprintHost::start(Arc::new(NoHostSources), facts);
+    let j: Arc<Mutex<dyn Journal>> = Arc::new(Mutex::new(
+        Store::open_settled(&d.0, *node(21).as_bytes()).unwrap(),
+    ));
+    let h = Arc::new(
+        ClaimHost::open(j, node(21), 1_762_400_000_000)
+            .unwrap()
+            .0
+            .with_footprint(Some(Arc::new(fp))),
+    );
+    let restricted = claim(&h, "admin");
+    let token = login(&h, "admin");
+    let ctl =
+        |t: Option<&str>| get_request(FOOTPRINT_PATH, "node:7443", t, "nv-stxctl/test").unwrap();
+
+    // DENY: no session
+    let (status, _, body) = ask(&h, ctl(None).as_bytes());
+    assert_eq!(
+        (status, detail(&body)),
+        (401, "AUZ_TOKEN_INVALID".to_owned())
+    );
+    // DENY: the restricted claim session
+    let (status, _, body) = ask(&h, ctl(Some(&restricted)).as_bytes());
+    assert_eq!(
+        (status, detail(&body)),
+        (403, "AUZ_DENIED".to_owned()),
+        "{body}"
+    );
+    assert!(!body.contains("rss_bytes"), "no report: {body}");
+
+    // ALLOW: node.admin gets the report
+    let (status, head, body) = ask(&h, ctl(Some(&token)).as_bytes());
+    assert_eq!(status, 200, "{body}");
+    assert!(head.contains("content-type: application/json"), "{head}");
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["state"], "active_management", "{body}");
+    assert_eq!(v["platform"]["os"], "ubuntu-22.04", "{body}");
+    assert_eq!(v["rss_bytes"]["status"], "unavailable", "{body}");
+    assert!(
+        v["rss_bytes"]["reason"]
+            .as_str()
+            .is_some_and(|r| !r.is_empty()),
+        "{body}"
+    );
+
+    // DENY: a host with no footprint host answers 503, never an empty report
+    let bare = host(&d2.0, 22);
+    claim(&bare, "admin");
+    let t2 = login(&bare, "admin");
+    let (status, _, body) = ask(&bare, ctl(Some(&t2)).as_bytes());
+    assert_eq!(
+        (status, detail(&body)),
+        (503, "ERR_DEPENDENCY_UNAVAILABLE".to_owned()),
+        "{body}"
+    );
+}
+
+/// The agent's `STATUS=` text (lifecycle::serve::STATUS_STARTED; XO, 7 November 2026) is true of what agent.mgmt
+/// serves, checked against an oracle independent of both the literal and the session code: the documented operations
+/// of `nv-stx-management.v1.openapi.json`. ALLOW: local password login at POST /v1/auth/sessions issues a session.
+/// DENY: every other documented operation, and an undocumented path, answered without a bearer (and with a bearer that
+/// is not a valid session) is 401 `AUZ_TOKEN_INVALID` with `www-authenticate: Bearer`, before any handler.
+#[test]
+fn status_started_says_what_agent_mgmt_serves() {
+    use crate::lifecycle::serve::STATUS_STARTED;
+    let login_route = "POST /v1/auth/sessions";
+    assert!(
+        STATUS_STARTED.contains(&format!("local password login at {login_route}")),
+        "{STATUS_STARTED}"
+    );
+    assert!(
+        STATUS_STARTED
+            .contains("any other well-formed request without a valid session bearer is 401"),
+        "{STATUS_STARTED}"
+    );
+    let doc: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../../schemas/openapi/nv-stx-management.v1.openapi.json"
+    ))
+    .unwrap();
+    let d = tmp("status-text");
+    let h = host(&d.0, 15);
+    claim(&h, "admin");
+    // ALLOW: the login the text names
+    let token = login(&h, "admin");
+    assert!(!token.is_empty());
+    let mut others: Vec<(String, String)> = Vec::new();
+    for (path, item) in doc["paths"].as_object().unwrap() {
+        for method in item.as_object().unwrap().keys() {
+            if method == "parameters" {
+                continue;
+            }
+            let m = method.to_uppercase();
+            if format!("{m} {path}") != login_route {
+                // a templated segment gets a placeholder: authentication comes before any path parameter
+                let p: String = path
+                    .split('/')
+                    .map(|s| if s.starts_with('{') { "x" } else { s })
+                    .collect::<Vec<_>>()
+                    .join("/");
+                others.push((m, p));
+            }
+        }
+    }
+    assert!(others.len() >= 10, "the documented operations: {others:?}");
+    others.push(("GET".to_owned(), "/v1/no-such-route".to_owned()));
+    for (m, p) in &others {
+        for auth in [None, Some("Bearer nvx1a_not-a-session")] {
+            let auth_line = auth.map_or_else(String::new, |a| format!("authorization: {a}\r\n"));
+            let req =
+                format!("{m} {p} HTTP/1.1\r\nhost: node\r\n{auth_line}content-length: 0\r\n\r\n");
+            let (status, head, body) = ask(&h, req.as_bytes());
+            assert_eq!(
+                (status, detail(&body)),
+                (401, "AUZ_TOKEN_INVALID".to_owned()),
+                "{m} {p} {auth:?}: {body}"
+            );
+            assert!(head.contains("www-authenticate: Bearer"), "{m} {p}: {head}");
+        }
+    }
+}
+
 #[test]
 fn ct_mgt_70_health_needs_a_session_and_answers_pass() {
     use nv_stx_mgmt_api::health::get_request;
@@ -676,4 +846,271 @@ fn ct_mgt_70_health_needs_a_session_and_answers_pass() {
     assert_eq!(status, 204);
     let (status, _, body) = ask(&a, ctl(Some(&token)).as_bytes());
     assert_eq!(status, 401, "{body}");
+}
+
+/// The J1 `mgt.session.*` events in the journal, in order: (kind, action, actor principal, target session ID).
+fn session_events(store: &Arc<Mutex<Store>>) -> Vec<(u32, u32, Vec<u8>, Vec<u8>)> {
+    use nv_stx_telemetry::audit::proto::actor::Actor as A;
+    let s = store.lock().unwrap();
+    s.frames()
+        .iter()
+        .filter(|f| f.record_type == crate::journal::store::AUDIT_RECORD)
+        .map(|f| {
+            nv_stx_telemetry::audit::decode(&f.payload)
+                .unwrap()
+                .event()
+                .clone()
+        })
+        .filter(|ev| ev.kind_code >> 16 == 0x0007 && (4..=5).contains(&(ev.kind_code & 0xFFFF)))
+        .map(|ev| {
+            let Some(A::Principal(a)) = ev.actor.as_ref().unwrap().actor.clone() else {
+                panic!("actor {:?}", ev.actor);
+            };
+            assert_eq!(a.realm, "local");
+            let t = ev.target.as_ref().unwrap();
+            assert_eq!(t.resource_kind, "node_session");
+            (
+                ev.kind_code,
+                ev.action,
+                a.principal_id,
+                t.resource_id.clone(),
+            )
+        })
+        .collect()
+}
+
+/// WP-D0-11 (S1.11): a login writes `mgt.session.created` (action 8) and a logout `mgt.session.revoked` (action 9)
+/// before the answer, naming the session's principal and the session; a refused login or logout writes neither.
+#[test]
+fn login_and_logout_write_their_session_audit_records() {
+    use nv_stx_telemetry::audit::kinds::{MGT_SESSION_CREATED, MGT_SESSION_REVOKED};
+    let d = tmp("session-audit");
+    let store = Arc::new(Mutex::new(
+        Store::open_settled(&d.0, *node(9).as_bytes()).unwrap(),
+    ));
+    let j: Arc<Mutex<dyn Journal>> = store.clone();
+    let h = Arc::new(ClaimHost::open(j, node(9), 1_762_400_000_000).unwrap().0);
+    claim(&h, "admin");
+    // the claim's restricted session is audited in the claim (action 2 local.node.claim)
+    let got = session_events(&store);
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert_eq!((got[0].0, got[0].1), (MGT_SESSION_CREATED, 2));
+    let principal = got[0].2.clone();
+    assert_eq!(principal.len(), 16);
+
+    // ALLOW: a login is audited with its session
+    let (status, _, body) = ask(&h, &login_request("local", "admin", PW));
+    assert_eq!(status, 201, "{body}");
+    let v = json(&body);
+    let sid = CredentialId::parse_text(v["session"]["session_id"].as_str().unwrap()).unwrap();
+    let token = v["access_token"].as_str().unwrap().to_owned();
+    let got = session_events(&store);
+    assert_eq!(got.len(), 2, "{got:?}");
+    assert_ne!(
+        got[0].3,
+        sid.as_bytes().to_vec(),
+        "the claim's session is another session"
+    );
+    assert_eq!(
+        got[1],
+        (
+            MGT_SESSION_CREATED,
+            8,
+            principal.clone(),
+            sid.as_bytes().to_vec()
+        )
+    );
+
+    // DENY: a wrong password issues nothing and records no session event
+    let (status, _, body) = ask(&h, &login_request("local", "admin", "wrong"));
+    assert_eq!(status, 401, "{body}");
+    assert_eq!(session_events(&store).len(), 2);
+
+    // ALLOW: the logout is audited with the same session
+    let bearer = format!("Bearer {token}");
+    let (status, _, body) = ask(
+        &h,
+        &with_auth("DELETE", CURRENT_SESSION_PATH, Some(&bearer)),
+    );
+    assert_eq!(status, 204, "{body}");
+    let got = session_events(&store);
+    assert_eq!(
+        got[2..],
+        [(MGT_SESSION_REVOKED, 9, principal, sid.as_bytes().to_vec())]
+    );
+
+    // DENY: a second logout of the revoked session is refused and records nothing
+    let (status, _, body) = ask(
+        &h,
+        &with_auth("DELETE", CURRENT_SESSION_PATH, Some(&bearer)),
+    );
+    assert_eq!(
+        (status, detail(&body)),
+        (401, "AUZ_SESSION_REVOKED".to_owned())
+    );
+    assert_eq!(session_events(&store).len(), 3);
+}
+
+/// The J1 refused-login events in the journal, in order: (kind, denial reason, source key, suppressed). Each is
+/// anonymous, targets the node with action 8 and carries `MgtLoginRefused`.
+fn login_refusals(store: &Arc<Mutex<Store>>) -> Vec<(u32, String, Vec<u8>, u32)> {
+    use nv_stx_telemetry::audit::kinds::{MGT_SESSION_LOGIN_FAILED, MGT_SESSION_LOGIN_THROTTLED};
+    use nv_stx_telemetry::audit::proto::actor::Actor as A;
+    use nv_stx_telemetry::audit::proto::audit_details::Details as D;
+    use nv_stx_telemetry::audit::proto::audit_outcome::Outcome as O;
+    let s = store.lock().unwrap();
+    s.frames()
+        .iter()
+        .filter(|f| f.record_type == crate::journal::store::AUDIT_RECORD)
+        .map(|f| {
+            nv_stx_telemetry::audit::decode(&f.payload)
+                .unwrap()
+                .event()
+                .clone()
+        })
+        .filter(|ev| {
+            ev.kind_code == MGT_SESSION_LOGIN_FAILED || ev.kind_code == MGT_SESSION_LOGIN_THROTTLED
+        })
+        .map(|ev| {
+            assert!(matches!(
+                ev.actor.as_ref().unwrap().actor,
+                Some(A::Anonymous(_))
+            ));
+            assert_eq!(ev.action, 8);
+            let t = ev.target.as_ref().unwrap();
+            assert!(t.resource_kind.is_empty() && t.resource_id.is_empty());
+            let Some(O::Denied(d)) = ev.outcome.as_ref().unwrap().outcome.clone() else {
+                panic!("outcome {:?}", ev.outcome);
+            };
+            let m = match ev.details.as_ref().unwrap().details.clone() {
+                Some(D::MgtSessionLoginFailed(m) | D::MgtSessionLoginThrottled(m)) => m,
+                other => panic!("details {other:?}"),
+            };
+            (ev.kind_code, d.reason, m.source_key, m.suppressed)
+        })
+        .collect()
+}
+
+/// WP-D0-11 (S1.11 item 4): refused logins are folded per source and kind. Guessing buys one `login_failed` record per
+/// source per window, not one `fdatasync` per attempt, and the throttle's refusals one `login_throttled`; the folded
+/// count is written at a clean stop. A correct login is still audited as a session.
+#[test]
+fn refused_logins_are_folded_per_source_and_flushed_at_stop() {
+    use nv_stx_auth::local::limiter::PAIR_FREE;
+    use nv_stx_telemetry::audit::kinds::{MGT_SESSION_LOGIN_FAILED, MGT_SESSION_LOGIN_THROTTLED};
+    let d = tmp("login-fold");
+    let store = Arc::new(Mutex::new(
+        Store::open_settled(&d.0, *node(9).as_bytes()).unwrap(),
+    ));
+    let j: Arc<Mutex<dyn Journal>> = store.clone();
+    let h = Arc::new(ClaimHost::open(j, node(9), 1_762_400_000_000).unwrap().0);
+    claim(&h, "admin");
+
+    // ALLOW: a correct login writes its session record and no refusal
+    let (status, _, body) = ask(&h, &login_request("local", "admin", PW));
+    assert_eq!(status, 201, "{body}");
+    assert!(login_refusals(&store).is_empty());
+    assert_eq!(session_events(&store).len(), 2);
+
+    // DENY: PAIR_FREE wrong passwords from one source are PAIR_FREE 401s and one record, the window's first
+    for _ in 0..PAIR_FREE {
+        let (status, _, body) = ask(&h, &login_request("local", "admin", "wrong"));
+        assert_eq!(
+            (status, detail(&body)),
+            (401, "AUZ_LOGIN_FAILED".to_owned())
+        );
+    }
+    let frames = store.lock().unwrap().frames().len();
+    assert_eq!(
+        login_refusals(&store),
+        [(
+            MGT_SESSION_LOGIN_FAILED,
+            "AUZ_LOGIN_FAILED".to_owned(),
+            SOURCE.to_vec(),
+            0
+        )]
+    );
+    // DENY: the throttle's refusals write one login_throttled record, then fold
+    for _ in 0..3 {
+        let (status, _, body) = ask(&h, &login_request("local", "admin", "wrong"));
+        assert_eq!(
+            (status, detail(&body)),
+            (429, "AUZ_RATE_LIMITED".to_owned())
+        );
+    }
+    let got = login_refusals(&store);
+    assert_eq!(got.len(), 2, "{got:?}");
+    assert_eq!(
+        got[1],
+        (
+            MGT_SESSION_LOGIN_THROTTLED,
+            "AUZ_RATE_LIMITED".to_owned(),
+            SOURCE.to_vec(),
+            0
+        )
+    );
+    assert_eq!(
+        store.lock().unwrap().frames().len(),
+        frames + 1,
+        "one write for three refusals"
+    );
+
+    // a clean stop writes each fold's outstanding count: PAIR_FREE - 1 failures and 2 throttled refusals
+    h.flush_refusals();
+    let got = login_refusals(&store);
+    assert_eq!(
+        got[2..],
+        [
+            (
+                MGT_SESSION_LOGIN_FAILED,
+                "AUZ_LOGIN_FAILED".to_owned(),
+                SOURCE.to_vec(),
+                PAIR_FREE - 1
+            ),
+            (
+                MGT_SESSION_LOGIN_THROTTLED,
+                "AUZ_RATE_LIMITED".to_owned(),
+                SOURCE.to_vec(),
+                2
+            ),
+        ]
+    );
+    // nothing is held twice
+    h.flush_refusals();
+    assert_eq!(login_refusals(&store).len(), 4);
+}
+
+/// DENY (SEAM-12 INV-NET-36, SEAM-17 INV-MGT-23): the development routes are never served on `agent.mgmt` or
+/// `agent.mgmt.cluster`, even to the node's administrator: on `agent.mgmt` enable, disable and the status answer the
+/// concealed 404; on `agent.mgmt.cluster` the node credential is refused before any route (the cluster realm fails
+/// closed with `AUZ_DEPENDENCY_UNAVAILABLE`).
+#[test]
+fn development_routes_do_not_exist_on_the_tcp_listeners() {
+    let d = tmp("dev-tcp");
+    let a = host(&d.0, 15);
+    claim(&a, "admin");
+    let token = login(&a, "admin");
+    let body = r#"{"disposable_data_area":"a","reason":"r"}"#;
+    for (method, target) in [
+        ("POST", crate::mgmt::admin::ENABLE_PATH),
+        ("POST", crate::mgmt::admin::DISABLE_PATH),
+        ("GET", crate::mgmt::local::DEVELOPMENT_STATUS_PATH),
+    ] {
+        let req = format!(
+            "{method} {target} HTTP/1.1\r\nhost: node\r\nauthorization: Bearer {token}\r\n\
+             idempotency-key: ik_0123456789ABCDEFGHJKMNPQRS\r\ncontent-length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        for (authority, want) in [
+            (Authority::Node, (404, "not_found")),
+            (Authority::Cluster, (503, "AUZ_DEPENDENCY_UNAVAILABLE")),
+        ] {
+            let (status, _, resp) = ask_on(&a, authority, req.as_bytes());
+            assert_eq!(
+                (status, detail(&resp).as_str()),
+                want,
+                "{method} {target} {authority:?}: {resp}"
+            );
+        }
+    }
 }

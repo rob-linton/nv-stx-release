@@ -132,7 +132,10 @@ allowed-literals = [
 [mint.kinds]              # SEAM-02 OD-DM-17 (c), closed 1 November 2026 (SEAM-02 0.2): call-site restriction for
                           # non-kernel minters of mint-ids, TypedId::generate only for these SEAM-02 §3.2 kind codes
 "nv-stx-verifier" = ["0x0019", "0x00E0-0x00E7"]
-"nv-stx-console"  = ["0x0016", "0x0017", "0x001D", "0x00C0-0x00CF", "0x00E8"]
+# WP-D0-10 slice 1 (code first; the SEAM-01 row follows in the docs PR) adds the kinds of the console's own broker
+# (SEAM-14 §2: "own broker instance for console administrators"): PrincipalId 0x000F (the first console administrator),
+# CredentialId 0x0018 (its password credential and its sessions) and RealmId 0x00D0 (the console's local realm)
+"nv-stx-console"  = ["0x000F", "0x0016", "0x0017", "0x0018", "0x001D", "0x00C0-0x00CF", "0x00D0", "0x00E8"]
 # nv-stx-agent mints only kinds whose SEAM-02 §3.2 issuer cell names its built-in management host (SEAM-01 0.29
 # principle; 0.52, XO ruling of 4 November 2026; SEAM-02 0.30): PrincipalId 0x000F (the first node administrator),
 # NodeId 0x0010 at activation (SEAM-13 §3.5), CredentialId 0x0018 (node realm, SEAM-02 0.30 option (a)),
@@ -187,7 +190,8 @@ allowed-literals = [
                    "nv-stx-admission", "nv-stx-telemetry", "nv-stx-config", "nv-stx-kernel", "nv-stx-types",
                    "nv-stx-errors", "nv-stx-cp-022-kms-adapters"]
 "nv-stx-console" = ["nv-stx-runtime", "nv-stx-console-proto", "nv-stx-package", "nv-stx-mgmt-api", "nv-stx-auth",
-                   "nv-stx-identity", "nv-stx-net", "nv-stx-telemetry", "nv-stx-config", "nv-stx-types", "nv-stx-errors"]
+                   "nv-stx-identity", "nv-stx-net", "nv-stx-telemetry", "nv-stx-config", "nv-stx-types", "nv-stx-errors",
+                   "nv-stx-journal"]   # WP-D0-10: the ConsoleStore's NVJ1 frames (SEAM-23 §3.24, OD-CON-01 (a))
 "nv-stx-verifier" = ["nv-stx-runtime", "nv-stx-identity", "nv-stx-mgmt-api", "nv-stx-net", "nv-stx-telemetry",
                    "nv-stx-config", "nv-stx-types", "nv-stx-errors",
                    "nv-stx-attest-tpm", "nv-stx-attest-bf3"]   # only under the optional features provider-attest-* (SEAM-01 §3.6)
@@ -229,8 +233,11 @@ transitive = true
 rule = "INV-WS-61"         # 0.48 (nv-stx ruling, 3 November 2026): the NVJ1 codec and the updater step journal stay in
                            # the two artifacts that write NVJ1 files, nv-stx-agent and nv-stx-helper ([artifacts]). A
                            # provider is not an [artifacts] row, so the allowlists alone do not hold it; `@L5` names
-                           # every provider, the CP ones and nv-stx-authn-reference and nv-stx-fabric-transport alike
-from = ["nv-stx-lb", "nv-stx-storage", "nv-stx-kms", "nv-stx-console", "nv-stx-verifier", "@L5"]
+                           # every provider, the CP ones and nv-stx-authn-reference and nv-stx-fabric-transport alike.
+                           # WP-D0-10 slice 1 (code first; the SEAM-01 text follows in the docs PR): nv-stx-console left
+                           # the row, because SEAM-23 §3.24 / OD-CON-01 (a) closed its ConsoleStore as a local NVJ1
+                           # journal reusing the SEAM-19 frame; it is the third [artifacts] row that names the crate
+from = ["nv-stx-lb", "nv-stx-storage", "nv-stx-kms", "nv-stx-verifier", "@L5"]
 to = ["nv-stx-journal"]
 transitive = true
 

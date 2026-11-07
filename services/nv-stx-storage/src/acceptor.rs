@@ -23,8 +23,9 @@
 //! Every refusal after the uid check sends one SESSION_ERROR and closes. The receive buffer is zeroized after every
 //! frame; the permit key and the capability key are zeroized on drop. Logs carry the reason class only.
 
+use std::io::IoSlice;
 use std::num::{NonZeroU32, NonZeroU64};
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::Arc;
@@ -507,7 +508,23 @@ pub(crate) trait MetaServe: Send + Sync {
         body: &[u8],
         budget: Duration,
     ) -> Result<Zeroizing<Vec<u8>>, MetaFailure>;
+
+    /// Serves like [`MetaServe::serve_meta`] without holding the session thread: `done` gets the outcome on whichever
+    /// thread finishes the call, so one session's calls run concurrently. The default serves in place.
+    fn spawn_meta(
+        self: Arc<Self>,
+        peer: ServiceInstanceRef,
+        method: u16,
+        body: Zeroizing<Vec<u8>>,
+        budget: Duration,
+        done: MetaDone,
+    ) {
+        done(self.serve_meta(&peer, method, &body, budget));
+    }
 }
+
+/// Where a [`MetaServe::spawn_meta`] call's outcome goes.
+pub(crate) type MetaDone = Box<dyn FnOnce(Result<Zeroizing<Vec<u8>>, MetaFailure>) + Send>;
 
 /// What every session of this process shares.
 pub(crate) struct ProcessCtx {
@@ -650,6 +667,33 @@ fn poll_in(fd: impl AsFd, ms: i64) -> Result<bool, rustix::io::Errno> {
         Ok(0) => Ok(false),
         Ok(_) => Ok(true),
         Err(rustix::io::Errno::INTR) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// [`poll_in`] over `sock` and, when given, `wake`: which of the two is readable within `ms`.
+fn poll_either(
+    sock: BorrowedFd<'_>,
+    wake: Option<BorrowedFd<'_>>,
+    ms: i64,
+) -> Result<(bool, bool), rustix::io::Errno> {
+    let Some(wake) = wake else {
+        return poll_in(sock, ms).map(|s| (s, false));
+    };
+    let t = Timespec {
+        tv_sec: ms / 1000,
+        tv_nsec: (ms % 1000) * 1_000_000,
+    };
+    let mut fds = [
+        PollFd::new(&sock, PollFlags::IN),
+        PollFd::new(&wake, PollFlags::IN),
+    ];
+    match rustix::event::poll(&mut fds, Some(&t)) {
+        Ok(0) | Err(rustix::io::Errno::INTR) => Ok((false, false)),
+        Ok(_) => {
+            let [s, w] = &fds;
+            Ok((!s.revents().is_empty(), !w.revents().is_empty()))
+        }
         Err(e) => Err(e),
     }
 }
@@ -914,6 +958,8 @@ enum Recv {
     Stop,
     /// The session ended (the peer closed, a refusal or timeout was sent, or a send failed).
     Closed,
+    /// A META call the host served concurrently finished ([`MetaInflight`]).
+    Wake,
 }
 
 /// Sends one packet: `try_send` first; on a full socket, blocking sends in `SO_SNDTIMEO` slices ([`SEND_TIMEOUT`]) until
@@ -923,14 +969,16 @@ enum Recv {
 /// is never later than the send's start, and the idle clock starts there (the lb's rule, "fail only after 60 s with no
 /// packet received", never fails sooner). A SEQPACKET send is all or nothing, so a timed-out or interrupted slice sent
 /// nothing and the same packet goes again.
+///
+/// The packet is `parts` joined in order (one `sendmsg`), so a GET window's payload is sent from its own buffer.
 fn send_packet(
     sock: &SeqpacketSocket,
-    packet: &[u8],
+    parts: &[IoSlice<'_>],
     idle: Duration,
 ) -> Result<Duration, (SeqpacketError, Duration)> {
     let start = Instant::now();
     loop {
-        match sock.try_send(packet) {
+        match sock.try_send_vectored(parts) {
             Ok(true) => return Ok(Duration::ZERO),
             Ok(false) => break,
             // a signal interrupted the call: nothing was sent
@@ -940,7 +988,7 @@ fn send_packet(
     }
     let full = Instant::now();
     loop {
-        match sock.send(packet) {
+        match sock.send_vectored(parts) {
             Ok(()) => return Ok(full.elapsed()),
             // a signal (a profiler's ptrace stop) interrupted a send blocked on a full socket (nv-stx6's sampled bed:
             // 148 GETs cut after their head)
@@ -1001,35 +1049,36 @@ impl Conn {
 
     /// Sends `packet`, then wipes it, whatever the send's outcome.
     fn send_wiped(&self, header: &FrameHeader, packet: &mut [u8]) -> bool {
-        let sent = self.send_logged(header, packet);
+        let sent = self.send_logged(header, &[IoSlice::new(packet)]);
         packet.zeroize();
         sent
     }
 
-    /// Sends a GET `WindowPosted` event frame from the connection's one reused packet buffer, sized once to the
-    /// session's largest frame so it never reallocates (a reallocation would free an unwiped copy). The frame holds
-    /// object bytes, a CRC and offsets only, so the buffer is wiped once, when the connection drops, instead of after
-    /// every 60 KiB window (D36 per-window cost: the per-frame packet and its wipe were about 60% of the send loop's
-    /// CPU). The bytes are those [`Conn::send_frame`] would send for the same header and event.
+    /// Sends a GET `WindowPosted` event frame with its payload straight from the caller's buffer: one vectored send of
+    /// the frame header and the event's leading fields (from the connection's reused buffer), the window bytes, then
+    /// the `crc32c` field. Nothing copies the payload in user space (D36: the per-window `to_vec` and the encode into a
+    /// packet buffer were about 5.6% of storage's GET CPU). The reused buffer holds a frame header, offsets and a CRC
+    /// only, so it is wiped once, when the connection drops. The bytes are those [`Conn::send_frame`] would send for the
+    /// same header and event (`a_get_window_frame_is_prosts_encoding`).
     #[cfg(feature = "bed-config-source")]
-    fn send_window(&self, header: &FrameHeader, ev: &nv_stx_rpc::proto::exec::StreamEvent) -> bool {
+    fn send_window(&self, header: &FrameHeader, w: &WindowRef<'_>) -> bool {
         let mut buf = self.send_buf.borrow_mut();
-        let need = HEADER_LEN.saturating_add(ev.encoded_len());
-        if buf.capacity() < need {
-            let frame = usize::try_from(self.session.decode_limits().body_bound()).unwrap_or(0);
-            buf.zeroize();
-            **buf = Vec::with_capacity(need.max(HEADER_LEN.saturating_add(frame)));
-        }
         buf.clear();
         buf.extend_from_slice(&header.encode());
-        if ev.encode(&mut **buf).is_err() {
-            return false;
-        }
-        self.send_logged(header, &buf)
+        let split = w.encode_around(&mut buf);
+        let (head, tail) = buf.split_at(split);
+        self.send_logged(
+            header,
+            &[
+                IoSlice::new(head),
+                IoSlice::new(w.window),
+                IoSlice::new(tail),
+            ],
+        )
     }
 
-    fn send_logged(&self, header: &FrameHeader, packet: &[u8]) -> bool {
-        let sent = send_packet(&self.sock, packet, SEND_IDLE);
+    fn send_logged(&self, header: &FrameHeader, parts: &[IoSlice<'_>]) -> bool {
+        let sent = send_packet(&self.sock, parts, SEND_IDLE);
         if !sent.as_ref().is_ok_and(Duration::is_zero) {
             // the send blocked: what the peer sent meanwhile is read before the timer runs (`recv`)
             self.reading_since.set(None);
@@ -1133,6 +1182,11 @@ impl Conn {
     /// Waits for one frame, running the session timer (hello deadline, liveness) every slice. In Ready, a set stop
     /// flag is reported; before Ready it closes the session with no frame (plan §3 step 8).
     fn recv(&mut self, stop: &AtomicBool) -> Recv {
+        self.recv_or_wake(stop, None)
+    }
+
+    /// [`Conn::recv`], also returning [`Recv::Wake`] as soon as `wake` is readable (a finished META call).
+    fn recv_or_wake(&mut self, stop: &AtomicBool, wake: Option<BorrowedFd<'_>>) -> Recv {
         loop {
             if stop.load(Ordering::Relaxed) {
                 return if self.session.phase() == Phase::Ready {
@@ -1140,6 +1194,9 @@ impl Conn {
                 } else {
                     Recv::Closed
                 };
+            }
+            if wake.is_some_and(|w| matches!(poll_in(w, 0), Ok(true))) {
+                return Recv::Wake;
             }
             // packets that queued while this thread was blocked in a send (up to SEND_IDLE) are read before the timer
             // judges the peer silent: a PONG among them answers the outstanding PING (SEAM-08 §3.6 rule 10)
@@ -1153,9 +1210,10 @@ impl Conn {
                 if self.exec(timer) {
                     return Recv::Closed;
                 }
-                match poll_in(self.sock.as_fd(), POLL_SLICE_MS) {
-                    Ok(false) => continue,
-                    Ok(true) => {}
+                match poll_either(self.sock.as_fd(), wake, POLL_SLICE_MS) {
+                    Ok((_, true)) => return Recv::Wake,
+                    Ok((false, false)) => continue,
+                    Ok((true, false)) => {}
                     Err(_) => return Recv::Closed,
                 }
             }
@@ -1643,52 +1701,94 @@ pub(crate) fn meta_response(
     negotiated: FeatureSet,
     lb_node: NodeId,
 ) -> Zeroizing<Vec<u8>> {
+    let outcome = meta_call(env, negotiated, lb_node).and_then(|c| {
+        meta_outcome(
+            c.wire_method,
+            host.serve_meta(&c.peer, c.method, &c.body, c.budget),
+        )
+    });
+    meta_encode(outcome)
+}
+
+/// A validated META request, owned, ready for the host (steps 1-2 of [`meta_response`] passed).
+struct MetaCall {
+    wire_method: u32,
+    method: u16,
+    peer: ServiceInstanceRef,
+    body: Zeroizing<Vec<u8>>,
+    budget: Duration,
+}
+
+/// A refusal before or by the host: the response's status and its `ErrorStatus`.
+type MetaRefusal = (RpcStatus, NvStxError);
+
+/// Steps 1 and 2 of [`meta_response`]: the envelope decoded and validated, the peer taken from the verified admission.
+fn meta_call(
+    env: Result<proto::Envelope, prost::DecodeError>,
+    negotiated: FeatureSet,
+    lb_node: NodeId,
+) -> Result<MetaCall, MetaRefusal> {
+    let env = env.map_err(|_| {
+        (
+            RpcStatus::ProtocolViolation,
+            envelope_error(RpcStatus::ProtocolViolation),
+        )
+    })?;
+    // SEAM-08 INV-RPC-05: every envelope rule runs before the adapter is called (§3.28)
+    let req = meta::validate_meta_envelope(&env, negotiated).map_err(|e: ExecError| {
+        let st = e.status();
+        (st, envelope_error(st))
+    })?;
+    let body = match req {
+        MetaRequest::ResolveRead(b)
+        | MetaRequest::LookupCredential(b)
+        | MetaRequest::ReadPolicyState(b)
+        | MetaRequest::ListObjects(b)
+        | MetaRequest::ListBuckets(b)
+        | MetaRequest::ListUploads(b)
+        | MetaRequest::ListParts(b) => b,
+    };
+    // only 1, 4, 8, 10, 11, 12 and 13 pass validate_meta_envelope, so the conversion cannot fail; never an `as` cast
+    // (L1)
+    let method = u16::try_from(env.method).map_err(|_| {
+        (
+            RpcStatus::MethodUnsupported,
+            envelope_error(RpcStatus::MethodUnsupported),
+        )
+    })?;
+    // SEAM-13 INV-ID-57: the peer is the lb node its verified admission decision names, never a HELLO field
+    let peer = ServiceInstanceRef {
+        node: lb_node,
+        role: ServiceRole::Lb,
+    };
+    Ok(MetaCall {
+        wire_method: env.method,
+        method,
+        peer,
+        body: Zeroizing::new(body.to_vec()),
+        budget: Duration::from_millis(u64::from(env.budget_ms)),
+    })
+}
+
+/// Step 3's result as the response's outcome.
+fn meta_outcome(
+    wire_method: u32,
+    served: Result<Zeroizing<Vec<u8>>, MetaFailure>,
+) -> Result<(u32, Zeroizing<Vec<u8>>), MetaRefusal> {
+    match served {
+        Ok(answer) => Ok((wire_method, answer)),
+        Err(MetaFailure::MethodUnsupported) => Err((
+            RpcStatus::MethodUnsupported,
+            envelope_error(RpcStatus::MethodUnsupported),
+        )),
+        // SEAM-08 INV-RPC-32: the status follows the failure's kind (12, 3, 13 or 23), never OK or INTERNAL
+        Err(MetaFailure::Failed(e)) => Err((meta::meta_status_for(wire_method, e.kind()), e)),
+    }
+}
+
+/// Step 4 of [`meta_response`]: the encoded `ResponseEnvelope`, in a zeroizing buffer.
+fn meta_encode(outcome: Result<(u32, Zeroizing<Vec<u8>>), MetaRefusal>) -> Zeroizing<Vec<u8>> {
     use proto::response_envelope::Body;
-    let outcome = (|| {
-        let env = env.map_err(|_| {
-            (
-                RpcStatus::ProtocolViolation,
-                envelope_error(RpcStatus::ProtocolViolation),
-            )
-        })?;
-        // SEAM-08 INV-RPC-05: every envelope rule runs before the adapter is called (§3.28)
-        let req = meta::validate_meta_envelope(&env, negotiated).map_err(|e: ExecError| {
-            let st = e.status();
-            (st, envelope_error(st))
-        })?;
-        let body = match req {
-            MetaRequest::ResolveRead(b)
-            | MetaRequest::LookupCredential(b)
-            | MetaRequest::ReadPolicyState(b)
-            | MetaRequest::ListObjects(b)
-            | MetaRequest::ListBuckets(b)
-            | MetaRequest::ListUploads(b)
-            | MetaRequest::ListParts(b) => b,
-        };
-        // only 1, 4, 8, 10, 11, 12 and 13 pass validate_meta_envelope, so the conversion cannot fail; never an `as`
-        // cast (L1)
-        let method = u16::try_from(env.method).map_err(|_| {
-            (
-                RpcStatus::MethodUnsupported,
-                envelope_error(RpcStatus::MethodUnsupported),
-            )
-        })?;
-        // SEAM-13 INV-ID-57: the peer is the lb node its verified admission decision names, never a HELLO field
-        let peer = ServiceInstanceRef {
-            node: lb_node,
-            role: ServiceRole::Lb,
-        };
-        let budget = Duration::from_millis(u64::from(env.budget_ms));
-        match host.serve_meta(&peer, method, body, budget) {
-            Ok(answer) => Ok((env.method, answer)),
-            Err(MetaFailure::MethodUnsupported) => Err((
-                RpcStatus::MethodUnsupported,
-                envelope_error(RpcStatus::MethodUnsupported),
-            )),
-            // SEAM-08 INV-RPC-32: the status follows the failure's kind (12, 3, 13 or 23), never OK or INTERNAL
-            Err(MetaFailure::Failed(e)) => Err((meta::meta_status_for(env.method, e.kind()), e)),
-        }
-    })();
     let mut resp = match outcome {
         Ok((method, mut answer)) => {
             // the answer's allocation moves into the body (no copy); `Body` wipes a CredentialAnswer on drop
@@ -1741,6 +1841,12 @@ fn answer_meta(
     keys: &ReadyKeys,
 ) -> bool {
     let body = meta_response(host, env, keys.negotiated, keys.lb_node);
+    send_meta(conn, stream_id, &body)
+}
+
+/// Sends one encoded META response on `stream_id` with `END_STREAM` and closes our half; `false` when the session
+/// ended.
+fn send_meta(conn: &mut Conn, stream_id: u64, body: &[u8]) -> bool {
     let Ok(len) = u32::try_from(body.len()) else {
         return false;
     };
@@ -1753,11 +1859,153 @@ fn answer_meta(
     ) else {
         return false;
     };
-    // send_frame copies into a zeroizing packet; `body` is wiped when it drops here
-    if !conn.send_frame(&h, &body) {
+    // send_frame copies into a zeroizing packet; the caller's `body` is a zeroizing buffer, wiped when it drops
+    if !conn.send_frame(&h, body) {
         return false;
     }
     conn.session.local_end(stream_id).is_ok()
+}
+
+/// What a finished META call hands back to its session: the stream and the encoded response.
+type MetaDoneItem = (u64, Zeroizing<Vec<u8>>);
+
+/// The META calls one session has handed to its host and not yet answered: the host serves them concurrently (on the
+/// process runtime), and each finished one is queued here and wakes the session thread through `wake`, which
+/// [`Conn::recv`] polls beside the socket. Responses go out in the order the calls finish, each on its own stream.
+struct MetaInflight {
+    tx: std::sync::mpsc::Sender<MetaDoneItem>,
+    done: std::sync::mpsc::Receiver<MetaDoneItem>,
+    wake: std::os::unix::net::UnixStream,
+    waker: Arc<std::os::unix::net::UnixStream>,
+    pending: usize,
+}
+
+/// Where one started META call's response goes. Dropped unsent (the host dropped its `done` without calling it, as a
+/// panicking task does while it unwinds), it answers the stream `ERR_INTERNAL`: a client stream never hangs on a call
+/// that cannot finish, and the session's count of unanswered calls still goes down (pilot review M2).
+struct MetaAnswer {
+    to: Option<(
+        std::sync::mpsc::Sender<MetaDoneItem>,
+        Arc<std::os::unix::net::UnixStream>,
+    )>,
+    stream_id: u64,
+    wire: u32,
+}
+
+impl MetaAnswer {
+    fn send(mut self, served: Result<Zeroizing<Vec<u8>>, MetaFailure>) {
+        let Some((tx, waker)) = self.to.take() else {
+            return;
+        };
+        let encoded = meta_encode(meta_outcome(self.wire, served));
+        // a session that ended dropped its receiver: the response is wiped with the failed send
+        if tx.send((self.stream_id, encoded)).is_ok() {
+            // one pending byte is enough to wake the session; a full pipe already will
+            let _ = std::io::Write::write(&mut &*waker, &[1]);
+        }
+    }
+}
+
+impl Drop for MetaAnswer {
+    fn drop(&mut self) {
+        if self.to.is_some() {
+            tracing::error!(
+                stream = self.stream_id,
+                method = self.wire,
+                "storage: a META call ended without an answer; the stream is answered ERR_INTERNAL"
+            );
+            let unsent = MetaAnswer {
+                to: self.to.take(),
+                stream_id: self.stream_id,
+                wire: self.wire,
+            };
+            unsent.send(Err(MetaFailure::Failed(
+                NvStxError::builder(err::ERR_INTERNAL).build(),
+            )));
+        }
+    }
+}
+
+/// How long a stopping session waits for its unanswered META calls (the host's own per-call bound).
+const META_DRAIN: Duration = Duration::from_secs(5);
+
+impl MetaInflight {
+    fn new() -> std::io::Result<Self> {
+        let (wake, waker) = std::os::unix::net::UnixStream::pair()?;
+        wake.set_nonblocking(true)?;
+        waker.set_nonblocking(true)?;
+        let (tx, done) = std::sync::mpsc::channel();
+        Ok(Self {
+            tx,
+            done,
+            wake,
+            waker: Arc::new(waker),
+            pending: 0,
+        })
+    }
+
+    /// Validates one META request and hands it to `host` (steps 1-3 of [`meta_response`]); a refusal before the host
+    /// is answered at once. `false` when the session ended.
+    fn start(
+        &mut self,
+        conn: &mut Conn,
+        stream_id: u64,
+        env: Result<proto::Envelope, prost::DecodeError>,
+        host: &Arc<dyn MetaServe>,
+        keys: &ReadyKeys,
+    ) -> bool {
+        let call = match meta_call(env, keys.negotiated, keys.lb_node) {
+            Ok(c) => c,
+            Err(refused) => return send_meta(conn, stream_id, &meta_encode(Err(refused))),
+        };
+        let answer = MetaAnswer {
+            to: Some((self.tx.clone(), Arc::clone(&self.waker))),
+            stream_id,
+            wire: call.wire_method,
+        };
+        self.pending = self.pending.saturating_add(1);
+        Arc::clone(host).spawn_meta(
+            call.peer,
+            call.method,
+            call.body,
+            call.budget,
+            Box::new(move |served| answer.send(served)),
+        );
+        true
+    }
+
+    /// Sends every finished response (after draining the wake bytes, so a call finishing meanwhile wakes again).
+    /// `false` when the session ended.
+    fn flush(&mut self, conn: &mut Conn) -> bool {
+        let mut sink = [0u8; 64];
+        while matches!(std::io::Read::read(&mut &self.wake, &mut sink), Ok(n) if n > 0) {}
+        while let Ok((id, body)) = self.done.try_recv() {
+            self.pending = self.pending.saturating_sub(1);
+            if !send_meta(conn, id, &body) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Answers the calls still running when the session stops, waiting at most [`META_DRAIN`] in all.
+    fn drain(&mut self, conn: &mut Conn) {
+        let until = Instant::now() + META_DRAIN;
+        while self.pending > 0 {
+            let left = until.saturating_duration_since(Instant::now());
+            let Ok((id, body)) = self.done.recv_timeout(left) else {
+                tracing::warn!(
+                    pending = self.pending,
+                    "storage: a stopping session left META calls unanswered"
+                );
+                return;
+            };
+            self.pending = self.pending.saturating_sub(1);
+            if !send_meta(conn, id, &body) {
+                return;
+            }
+        }
+    }
 }
 
 /// Sends one terminal `RESPONSE` (END_STREAM) on `stream_id` and closes our half; `false` when the session ended.
@@ -1862,9 +2110,13 @@ impl ConnStream<'_> {
     ) -> Result<Option<nv_stx_rpc::proto::exec::StreamEvent>, crate::exec::route_put::StreamClosed>
     {
         use crate::exec::route_put::StreamClosed;
-        let (h, n) = match self.conn.recv(self.stop) {
-            Recv::Frame(h, n) => (h, n),
-            Recv::Closed | Recv::Stop => return Err(StreamClosed),
+        let (h, n) = loop {
+            match self.conn.recv(self.stop) {
+                Recv::Frame(h, n) => break (h, n),
+                // never without a wake descriptor
+                Recv::Wake => continue,
+                Recv::Closed | Recv::Stop => return Err(StreamClosed),
+            }
         };
         if self.conn.feed(h, n) {
             self.conn.wipe(n);
@@ -1949,6 +2201,88 @@ impl ConnStream<'_> {
 /// Every other event's frame is wiped after its send or decode: `Accepted` carries the payload-channel token.
 /// Classified by event kind, never by size (the rule agreed with lane nv-stx8 for the lb's receive side). Every buffer
 /// is wiped when its connection drops.
+/// A GET `WindowPosted` event whose `window` bytes are borrowed (the read lease's), so its frame is sent without a copy
+/// ([`Conn::send_window`]).
+#[cfg(feature = "bed-config-source")]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct WindowRef<'a> {
+    pub(crate) seq: u32,
+    pub(crate) logical_offset: u64,
+    pub(crate) len: u32,
+    pub(crate) window: &'a [u8],
+    pub(crate) crc32c: u32,
+}
+
+#[cfg(feature = "bed-config-source")]
+impl WindowRef<'_> {
+    /// `StreamEvent.window_posted`'s field number (`exec.proto`).
+    const EVENT_FIELD: u32 = 3;
+
+    fn varint_len(v: u64) -> usize {
+        // 7 bits per byte; 0 takes one byte
+        (64 - (v | 1).leading_zeros() as usize).div_ceil(7)
+    }
+
+    fn put_varint(mut v: u64, out: &mut Vec<u8>) {
+        while v >= 0x80 {
+            out.push((v as u8 & 0x7F) | 0x80);
+            v >>= 7;
+        }
+        out.push(v as u8);
+    }
+
+    /// The `WindowPosted` message's own encoded length, as prost writes it: proto3 omits a field at its default (0 or
+    /// empty); every key here (fields 1-5, field 3 of `StreamEvent`) is one byte.
+    fn message_len(&self) -> usize {
+        let v = |x: u64| if x == 0 { 0 } else { 1 + Self::varint_len(x) };
+        let n = self.window.len();
+        v(u64::from(self.seq))
+            + v(self.logical_offset)
+            + v(u64::from(self.len))
+            + if n == 0 {
+                0
+            } else {
+                1 + Self::varint_len(n as u64) + n
+            }
+            + v(u64::from(self.crc32c))
+    }
+
+    /// The frame body's length: the `StreamEvent` holding this window (the frame header's `body_len`).
+    pub(crate) fn body_len(&self) -> usize {
+        let m = self.message_len();
+        1 + Self::varint_len(m as u64) + m
+    }
+
+    /// Appends the body's bytes except the window's own to `out`: everything before them (the oneof key and length,
+    /// fields 1-3, field 4's key and length), then the `crc32c` field. Returns where the window's bytes go (the length of
+    /// `out` after the head), so `out[..at] ‖ window ‖ out[at..]` is prost's `encode` of the event.
+    fn encode_around(&self, out: &mut Vec<u8>) -> usize {
+        let key = |field: u32, wire: u32| (field << 3 | wire) as u8;
+        out.push(key(Self::EVENT_FIELD, 2));
+        Self::put_varint(self.message_len() as u64, out);
+        for (field, x) in [
+            (1, u64::from(self.seq)),
+            (2, self.logical_offset),
+            (3, u64::from(self.len)),
+        ] {
+            if x != 0 {
+                out.push(key(field, 0));
+                Self::put_varint(x, out);
+            }
+        }
+        if !self.window.is_empty() {
+            out.push(key(4, 2));
+            Self::put_varint(self.window.len() as u64, out);
+        }
+        let at = out.len();
+        if self.crc32c != 0 {
+            out.push(key(5, 0));
+            Self::put_varint(u64::from(self.crc32c), out);
+        }
+        at
+    }
+}
+
 #[cfg(feature = "bed-config-source")]
 fn payload_window(ev: &nv_stx_rpc::proto::exec::StreamEvent) -> bool {
     matches!(
@@ -2005,11 +2339,36 @@ impl crate::exec::route_put::StreamIo for ConnStream<'_> {
     }
 
     fn send_event(&mut self, ev: nv_stx_rpc::proto::exec::StreamEvent) -> bool {
-        let window = payload_window(&ev);
-        let body = (!window).then(|| ev.encode_to_vec());
-        let Ok(len) = u32::try_from(body.as_ref().map_or_else(|| ev.encoded_len(), Vec::len))
-        else {
-            return false;
+        if let Some(nv_stx_rpc::proto::exec::stream_event::Event::WindowPosted(w)) = &ev.event {
+            return self.send_window(w.seq, w.logical_offset, &w.window, w.crc32c);
+        }
+        let body = ev.encode_to_vec();
+        // send_frame logs its own failure
+        self.event_header(body.len())
+            .is_some_and(|h| self.conn.send_frame(&h, &body))
+    }
+
+    fn send_window(&mut self, seq: u32, logical_offset: u64, window: &[u8], crc32c: u32) -> bool {
+        let w = WindowRef {
+            seq,
+            logical_offset,
+            len: u32::try_from(window.len()).unwrap_or(u32::MAX),
+            window,
+            crc32c,
+        };
+        // send_window logs its own failure
+        self.event_header(w.body_len())
+            .is_some_and(|h| self.conn.send_window(&h, &w))
+    }
+}
+
+#[cfg(feature = "bed-config-source")]
+impl ConnStream<'_> {
+    /// Waits for the stream's event credit (serving the session meanwhile), then the `EVENT` frame header for a body of
+    /// `len` bytes. `None` (logged) when the stream or the session ended, or the frame is outside the session's limits.
+    fn event_header(&mut self, len: usize) -> Option<FrameHeader> {
+        let Ok(len) = u32::try_from(len) else {
+            return None;
         };
         loop {
             match self.conn.session.send_event(self.id) {
@@ -2023,34 +2382,30 @@ impl crate::exec::route_put::StreamIo for ConnStream<'_> {
                             stream = self.id,
                             "storage: the stream or session ended while an event waited for credit"
                         );
-                        return false;
+                        return None;
                     }
                 },
                 Err(e) => {
                     tracing::warn!(stream = self.id, error = ?e, "storage: the session refused an event send");
-                    return false;
+                    return None;
                 }
             }
         }
-        let Ok(h) = FrameHeader::new(
+        let h = FrameHeader::new(
             FrameType::Event,
             0,
             self.id,
             len,
             self.conn.session.decode_limits(),
-        ) else {
+        );
+        if h.is_err() {
             tracing::warn!(
                 stream = self.id,
                 len,
                 "storage: an event frame outside the session's limits"
             );
-            return false;
-        };
-        // send_frame and send_window log their own failure
-        match body {
-            Some(body) => self.conn.send_frame(&h, &body),
-            None => self.conn.send_window(&h, &ev),
         }
+        h.ok()
     }
 }
 
@@ -2066,11 +2421,29 @@ fn serve(
     mut exec: ExecArm<'_>,
     stop: &AtomicBool,
 ) {
+    // D37: with a META host, this session's META calls are served concurrently; without the wake pair (a refused
+    // socketpair) they are answered one at a time on this thread, as before
+    let mut inflight = ctx.meta.as_ref().and_then(|_| {
+        MetaInflight::new()
+            .map_err(|e| {
+                tracing::warn!(error = %e, "storage: META calls of this session are served one at a time");
+            })
+            .ok()
+    });
     loop {
-        match conn.recv(stop) {
+        let wake = inflight.as_ref().map(|q| q.wake.as_fd());
+        match conn.recv_or_wake(stop, wake) {
             Recv::Closed => return,
+            Recv::Wake => {
+                if inflight.as_mut().is_some_and(|q| !q.flush(conn)) {
+                    return;
+                }
+            }
             Recv::Stop => {
-                // GOAWAY, then close: no stream carries work before D9-1, so there is nothing to drain
+                // the META calls still running are answered first; then GOAWAY, and close
+                if let Some(q) = inflight.as_mut() {
+                    q.drain(conn);
+                }
                 let now = conn.now();
                 let goaway = conn.session.start_drain(GoAwayReason::Drain, now);
                 let _ = conn.exec(goaway);
@@ -2098,7 +2471,10 @@ fn serve(
                     (Some(env), Some(host))
                         if env.as_ref().map_or(true, |e| e.service == service::META) =>
                     {
-                        answer_meta(conn, id, env, host, keys)
+                        match (inflight.as_mut(), ctx.meta.as_ref()) {
+                            (Some(q), Some(shared)) => q.start(conn, id, env, shared, keys),
+                            _ => answer_meta(conn, id, env, host, keys),
+                        }
                     }
                     // D9-4 PILOT: EXEC, when this process has an exec server
                     #[cfg(feature = "bed-config-source")]
@@ -2650,7 +3026,12 @@ mod tests {
             usize::MAX
         });
         let start = Instant::now();
-        let waited = send_packet(&me, b"the end", Duration::from_secs(10)).expect("sent");
+        let waited = send_packet(
+            &me,
+            &[IoSlice::new(b"the "), IoSlice::new(b"end")],
+            Duration::from_secs(10),
+        )
+        .expect("sent");
         // PRESERVE: the packet went once the peer read, after more than one slice (the old rule failed at the first)
         assert!(waited >= Duration::from_millis(1_000), "waited {waited:?}");
         assert!(start.elapsed() < Duration::from_secs(10));
@@ -2666,7 +3047,7 @@ mod tests {
     fn deny_a_send_whose_peer_never_reads_past_the_idle_bound() {
         let (me, _peer) = full_pair("stalled");
         let start = Instant::now();
-        let got = send_packet(&me, b"the end", Duration::from_millis(700));
+        let got = send_packet(&me, &[IoSlice::new(b"the end")], Duration::from_millis(700));
         let took = start.elapsed();
         // DENY: no room for the whole idle bound: the send fails as the slice's timeout, not sooner, and not much later
         let (e, waited) = got.expect_err("a peer that never reads");
@@ -2960,6 +3341,176 @@ mod tests {
         assert!(!blocked.answered, "{blocked:?}");
     }
 
+    /// D37 storage META concurrency. A session hands each META call to its host and goes on reading. The host here
+    /// answers neither of two calls until both are running (each waits up to 2 s for the other; a call that waited
+    /// in vain answers `ERR_DEADLINE_EXCEEDED`). PRESERVE: both are answered OK, each on its own stream with its own
+    /// body. Serving them one at a time on the session thread would time out the first call.
+    #[cfg(feature = "bed-config-source")]
+    #[test]
+    fn a_sessions_meta_calls_run_concurrently_and_each_is_answered_on_its_stream() {
+        use proto::response_envelope::Body;
+        #[derive(Default)]
+        struct Gate {
+            arrived: std::sync::Mutex<u32>,
+            all: std::sync::Condvar,
+        }
+        impl MetaServe for Gate {
+            fn serve_meta(
+                &self,
+                _: &ServiceInstanceRef,
+                _: u16,
+                body: &[u8],
+                _: Duration,
+            ) -> Result<Zeroizing<Vec<u8>>, MetaFailure> {
+                let mut n = self.arrived.lock().unwrap_or_else(|e| e.into_inner());
+                *n += 1;
+                self.all.notify_all();
+                let (n, waited) = self
+                    .all
+                    .wait_timeout_while(n, Duration::from_secs(2), |n| *n < 2)
+                    .unwrap_or_else(|e| e.into_inner());
+                if waited.timed_out() && *n < 2 {
+                    return Err(MetaFailure::Failed(
+                        NvStxError::builder(err::ERR_DEADLINE_EXCEEDED).build(),
+                    ));
+                }
+                Ok(Zeroizing::new(body.to_vec()))
+            }
+            fn spawn_meta(
+                self: Arc<Self>,
+                peer: ServiceInstanceRef,
+                method: u16,
+                body: Zeroizing<Vec<u8>>,
+                budget: Duration,
+                done: MetaDone,
+            ) {
+                std::thread::spawn(move || done(self.serve_meta(&peer, method, &body, budget)));
+            }
+        }
+        let (me, peer) = pair("meta-concurrent");
+        let mut lb = ready_machine(Side::Initiator, SessionConfig::default());
+        let mut want = std::collections::HashMap::new();
+        for body in [b"first".to_vec(), b"second".to_vec()] {
+            let id = lb.open_stream().expect("open");
+            let env = envelope(meta::method::RESOLVE_READ, body.clone()).encode_to_vec();
+            let len = u32::try_from(env.len()).expect("len");
+            let req =
+                FrameHeader::new(FrameType::Request, 0, id, len, lb.decode_limits()).expect("hdr");
+            peer.send(&[&req.encode()[..], &env[..]].concat())
+                .expect("request");
+            want.insert(id, body);
+        }
+        let mut conn = Conn {
+            sock: me,
+            session: ready_machine(Side::Acceptor, SessionConfig::default()),
+            started: Instant::now(),
+            buf: Zeroizing::new(Vec::new()),
+            reading_since: std::cell::Cell::new(None),
+            send_buf: std::cell::RefCell::new(Zeroizing::new(Vec::new())),
+        };
+        conn.size_buffer();
+        let stop = AtomicBool::new(false);
+        let keys = ready_keys();
+        let host: Arc<dyn MetaServe> = Arc::new(Gate::default());
+        let mut q = MetaInflight::new().expect("the wake pair");
+        for _ in 0..2 {
+            let Recv::Frame(h, n) = conn.recv(&stop) else {
+                panic!("the lb's REQUEST");
+            };
+            assert!(!conn.feed(h, n));
+            let env = proto::Envelope::decode(conn.body(n));
+            conn.wipe(n);
+            assert!(q.start(&mut conn, h.stream_id(), env, &host, &keys));
+        }
+        assert_eq!(q.pending, 2, "both calls handed to the host");
+        while q.pending > 0 {
+            match conn.recv_or_wake(&stop, Some(q.wake.as_fd())) {
+                Recv::Wake => assert!(q.flush(&mut conn)),
+                _ => panic!("only finished calls wake the session"),
+            }
+        }
+        for _ in 0..2 {
+            let packet = recv_packet(&peer);
+            let (h, body) = frame::decode_datagram(&packet, lb.decode_limits()).expect("frame");
+            assert_eq!(h.frame_type(), FrameType::Response);
+            let r = decode(body);
+            assert_eq!(r.status, RpcStatus::Ok.to_wire(), "{}", code_of(&r));
+            let expected = want.remove(&h.stream_id()).expect("one answer per stream");
+            assert_eq!(r.body, Some(Body::LbReadPlan(expected)));
+        }
+    }
+
+    /// Pilot review M2 (XO): a META task that panics never leaves its stream hanging. The host's task panics while it
+    /// holds `done`; the stream is answered `ERR_INTERNAL` (status non-OK, no body), and the session's count of
+    /// unanswered calls goes back to zero.
+    #[cfg(feature = "bed-config-source")]
+    #[test]
+    fn a_panicking_meta_task_answers_its_stream_err_internal() {
+        struct Panics;
+        impl MetaServe for Panics {
+            fn serve_meta(
+                &self,
+                _: &ServiceInstanceRef,
+                _: u16,
+                _: &[u8],
+                _: Duration,
+            ) -> Result<Zeroizing<Vec<u8>>, MetaFailure> {
+                panic!("the adapter panics");
+            }
+            fn spawn_meta(
+                self: Arc<Self>,
+                peer: ServiceInstanceRef,
+                method: u16,
+                body: Zeroizing<Vec<u8>>,
+                budget: Duration,
+                done: MetaDone,
+            ) {
+                std::thread::spawn(move || done(self.serve_meta(&peer, method, &body, budget)));
+            }
+        }
+        let (me, peer) = pair("meta-panics");
+        let mut lb = ready_machine(Side::Initiator, SessionConfig::default());
+        let id = lb.open_stream().expect("open");
+        let env = envelope(meta::method::RESOLVE_READ, b"x".to_vec()).encode_to_vec();
+        let len = u32::try_from(env.len()).expect("len");
+        let req =
+            FrameHeader::new(FrameType::Request, 0, id, len, lb.decode_limits()).expect("hdr");
+        peer.send(&[&req.encode()[..], &env[..]].concat())
+            .expect("request");
+        let mut conn = Conn {
+            sock: me,
+            session: ready_machine(Side::Acceptor, SessionConfig::default()),
+            started: Instant::now(),
+            buf: Zeroizing::new(Vec::new()),
+            reading_since: std::cell::Cell::new(None),
+            send_buf: std::cell::RefCell::new(Zeroizing::new(Vec::new())),
+        };
+        conn.size_buffer();
+        let stop = AtomicBool::new(false);
+        let host: Arc<dyn MetaServe> = Arc::new(Panics);
+        let mut q = MetaInflight::new().expect("the wake pair");
+        let Recv::Frame(h, n) = conn.recv(&stop) else {
+            panic!("the lb's REQUEST");
+        };
+        assert!(!conn.feed(h, n));
+        let env = proto::Envelope::decode(conn.body(n));
+        conn.wipe(n);
+        assert!(q.start(&mut conn, h.stream_id(), env, &host, &ready_keys()));
+        while q.pending > 0 {
+            match conn.recv_or_wake(&stop, Some(q.wake.as_fd())) {
+                Recv::Wake => assert!(q.flush(&mut conn)),
+                _ => panic!("only finished calls wake the session"),
+            }
+        }
+        let packet = recv_packet(&peer);
+        let (h, body) = frame::decode_datagram(&packet, lb.decode_limits()).expect("frame");
+        assert_eq!((h.frame_type(), h.stream_id()), (FrameType::Response, id));
+        let r = decode(body);
+        assert_ne!(r.status, RpcStatus::Ok.to_wire());
+        assert_eq!(code_of(&r), "ERR_INTERNAL");
+        assert!(r.body.is_none());
+    }
+
     /// A Ready-free connection for the send-path tests (no session state is read by a send).
     fn send_conn(tag: &str) -> (Conn, SeqpacketSocket) {
         let (me, peer) = pair(tag);
@@ -3074,23 +3625,47 @@ mod tests {
 
     #[cfg(feature = "bed-config-source")]
     #[test]
-    fn a_get_window_from_the_reused_buffer_has_mains_bytes() {
+    fn a_get_window_frame_is_prosts_encoding() {
         use nv_stx_rpc::proto::exec as px;
         let (conn, peer) = send_conn("window");
-        let window = |seq: u32, len: usize| px::StreamEvent {
-            event: Some(px::stream_event::Event::WindowPosted(px::WindowPosted {
+        // (seq, logical_offset, window length, crc32c): a full window, a small one and the final short one of an
+        // object; every field at its default (prost omits it); multi-byte varints in every field
+        let cases: [(u32, u64, usize, u32); 7] = [
+            (0, 0, 61_440, 0x1234_5678),
+            (1, 61_440, 100, 0x9ABC_DEF0),
+            (2, 122_880, 61_440, 7),
+            (1_093, 67_153_920, 26_624, 0xFFFF_FFFF),
+            (0, 0, 1, 0),
+            (u32::MAX, 1 << 40, 127, 128),
+            (16_384, u64::MAX, 128, 1),
+        ];
+        for (seq, logical_offset, n, crc32c) in cases {
+            let window: Vec<u8> = (0..n).map(|i| (i % 251) as u8 ^ seq as u8).collect();
+            let w = WindowRef {
                 seq,
-                logical_offset: u64::from(seq) * 61_440,
-                len: u32::try_from(len).expect("len"),
-                window: (0..len).map(|i| (i % 251) as u8 ^ seq as u8).collect(),
-                crc32c: 0x1234_5678 ^ seq,
-            })),
-        };
-        let mut cap = None;
-        // a full window, then a short one: the short frame carries no byte of the longer one before it
-        for (seq, len) in [(0, 61_440), (1, 100), (2, 61_440)] {
-            let ev = window(seq, len);
-            let body = ev.encode_to_vec();
+                logical_offset,
+                len: u32::try_from(n).expect("len"),
+                window: &window,
+                crc32c,
+            };
+            // the oracle: prost's encoding of the same event, as main sent it
+            let body = px::StreamEvent {
+                event: Some(px::stream_event::Event::WindowPosted(px::WindowPosted {
+                    seq,
+                    logical_offset,
+                    len: w.len,
+                    window: window.clone(),
+                    crc32c,
+                })),
+            }
+            .encode_to_vec();
+            assert_eq!(w.body_len(), body.len(), "case {seq}");
+            let mut around = Vec::new();
+            let at = w.encode_around(&mut around);
+            let mut joined = around[..at].to_vec();
+            joined.extend_from_slice(&window);
+            joined.extend_from_slice(&around[at..]);
+            assert_eq!(joined, body, "case {seq}");
             let h = FrameHeader::new(
                 FrameType::Event,
                 0,
@@ -3099,12 +3674,11 @@ mod tests {
                 DecodeLimits::PRE_HELLO,
             )
             .expect("hdr");
-            assert!(conn.send_window(&h, &ev));
-            assert_eq!(recv_packet(&peer), main_packet(&h, &body), "window {seq}");
-            // sized once to the largest frame: never reallocated, so no unwiped copy is freed
-            let now = conn.send_buf.borrow().capacity();
-            assert!(now >= HEADER_LEN + frame::DEFAULT_MAX_FRAME_BODY as usize);
-            assert_eq!(*cap.get_or_insert(now), now, "window {seq}");
+            // the packet on the socket is main's packet for the same header and event, byte for byte
+            assert!(conn.send_window(&h, &w));
+            assert_eq!(recv_packet(&peer), main_packet(&h, &body), "case {seq}");
+            // the reused buffer holds the header and fields only, never the payload
+            assert!(conn.send_buf.borrow().len() < HEADER_LEN + 32, "case {seq}");
         }
     }
 }

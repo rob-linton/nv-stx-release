@@ -29,11 +29,15 @@ pub enum Op {
     GetBucketPolicy,
     DeleteBucketPolicy,
     ListObjectsV2,
+    /// (WP-D3-02 task 7) `GET /{b}?versions` (SEAM-07 §3.8 row 12).
+    ListObjectVersions,
     DeleteObjects,
     PutObject,
     CopyObject,
     GetObject,
     HeadObject,
+    /// (S4.6, pilot) `GET /{bucket}/{key}?tagging`: the current version's tag set. A `versionId` with it is not served.
+    GetObjectTagging,
     DeleteObject,
     CreateMultipartUpload,
     UploadPart,
@@ -41,6 +45,10 @@ pub enum Op {
     AbortMultipartUpload,
     ListMultipartUploads,
     ListParts,
+    /// (S1.14 task 3, pilot) `POST /?x-nv-stx-principals`: the namespace owner creates a tenant principal with one
+    /// S3 credential. An nv-stx extension of the S3 surface (`S3OperationId::CreateTenantPrincipal`, 55); its
+    /// SEAM-07 §3.8 row is owed in lane nv-stx's docs PR.
+    CreateTenantPrincipal,
 }
 
 /// The query parameters ListMultipartUploads accepts besides `uploads` (`mpl_list::uploads_args` refuses the ones the
@@ -81,6 +89,17 @@ const LIST_V2_PARAMS: &[&[u8]] = &[
     b"max-keys",
     b"prefix",
     b"start-after",
+];
+
+/// The query parameters ListObjectVersions accepts besides `versions` (`versions::versions_args` refuses a bad value).
+const LIST_VERSIONS_PARAMS: &[&[u8]] = &[
+    b"versions",
+    b"delimiter",
+    b"encoding-type",
+    b"key-marker",
+    b"max-keys",
+    b"prefix",
+    b"version-id-marker",
 ];
 
 /// Query parameter names and values, raw. `x-id` (an SDK routing hint, never authority) is dropped.
@@ -137,6 +156,7 @@ pub fn classify<'a>(
         // The service.
         (true, true) => match method {
             b"GET" if ps.is_empty() => Op::ListBuckets,
+            b"POST" if only_flag(&ps, b"x-nv-stx-principals") => Op::CreateTenantPrincipal,
             _ => return Classified::NotImplemented,
         },
         (true, false) => return Classified::NotImplemented,
@@ -176,6 +196,9 @@ pub fn classify<'a>(
             b"GET" if has(&ps, b"uploads") && names_within(&ps, LIST_UPLOADS_PARAMS) => {
                 Op::ListMultipartUploads
             }
+            b"GET" if has(&ps, b"versions") && names_within(&ps, LIST_VERSIONS_PARAMS) => {
+                Op::ListObjectVersions
+            }
             _ => return Classified::NotImplemented,
         },
         // An object.
@@ -190,6 +213,9 @@ pub fn classify<'a>(
                 }
             }
             b"GET" if names_within(&ps, none) => Op::GetObject,
+            // S4.6: exactly `tagging`, with no value or an empty one (botocore sends `?tagging`); with `versionId` it is
+            // not served, never answered for the current version instead
+            b"GET" if only_flag(&ps, b"tagging") => Op::GetObjectTagging,
             b"GET" if has(&ps, b"uploadId") && names_within(&ps, LIST_PARTS_PARAMS) => {
                 Op::ListParts
             }
@@ -245,6 +271,14 @@ mod tests {
             ),
             ("POST", "/b", Some("delete"), false, Op::DeleteObjects),
             ("POST", "/b/", Some("delete="), false, Op::DeleteObjects),
+            ("GET", "/b/k", Some("tagging"), false, Op::GetObjectTagging),
+            (
+                "GET",
+                "/b/k/x",
+                Some("tagging=&x-id=GetObjectTagging"),
+                false,
+                Op::GetObjectTagging,
+            ),
             (
                 "GET",
                 "/b",
@@ -297,6 +331,13 @@ mod tests {
                 Some("uploads&prefix=a&max-uploads=3"),
                 false,
                 Op::ListMultipartUploads,
+            ),
+            (
+                "GET",
+                "/b",
+                Some("versions&prefix=a&key-marker=k&version-id-marker=null&max-keys=2"),
+                false,
+                Op::ListObjectVersions,
             ),
             (
                 "GET",
@@ -353,6 +394,43 @@ mod tests {
         );
     }
 
+    /// S1.14 task 3: the service-root POST with exactly the `x-nv-stx-principals` flag is CreateTenantPrincipal, with
+    /// no bucket and no key; any other method, a bucket or object path, a value or an extra parameter is not.
+    #[test]
+    fn create_tenant_principal_classifies_only_as_the_service_root_post_flag() {
+        for q in ["x-nv-stx-principals", "x-nv-stx-principals="] {
+            assert_eq!(
+                classify(b"POST", b"/", Some(q.as_bytes()), false),
+                Classified::Op {
+                    op: Op::CreateTenantPrincipal,
+                    bucket: None,
+                    key: None
+                },
+                "{q}"
+            );
+        }
+        for (m, p, q, copy) in [
+            ("GET", "/", Some("x-nv-stx-principals"), false), // another method
+            ("PUT", "/", Some("x-nv-stx-principals"), false),
+            ("DELETE", "/", Some("x-nv-stx-principals"), false),
+            ("POST", "/b", Some("x-nv-stx-principals"), false), // a bucket path
+            ("POST", "/b/k", Some("x-nv-stx-principals"), false), // an object path
+            ("POST", "/", Some("x-nv-stx-principals&acl"), false), // an extra parameter
+            (
+                "POST",
+                "/",
+                Some("x-nv-stx-principals&x-nv-stx-principals"),
+                false,
+            ),
+            ("POST", "/", Some("x-nv-stx-principals=1"), false), // a value
+            ("POST", "/", Some("x-nv-stx-principal"), false),    // another name
+            ("POST", "/", Some("X-NV-STX-PRINCIPALS"), false),   // names are case-sensitive
+            ("POST", "/", None, false),                          // a bare service POST
+        ] {
+            assert_eq!(op(m, p, q, copy), None, "{m} {p} {q:?}");
+        }
+    }
+
     #[test]
     fn everything_outside_the_subset_is_not_implemented() {
         for (m, p, q, copy) in [
@@ -373,11 +451,15 @@ mod tests {
             ("HEAD", "/b", Some("location"), false),
             ("GET", "/b/k", Some("location"), false),
             ("PUT", "/b", Some("versioning"), false),
-            ("GET", "/b/k", Some("tagging"), false),
+            ("GET", "/b/k", Some("tagging=x"), false), // GetObjectTagging takes no value
+            ("GET", "/b/k", Some("tagging&versionId=1abc"), false), // nor a version (not served yet)
+            ("GET", "/b", Some("tagging"), false), // nor a bucket (GetBucketTagging)
+            ("PUT", "/b/k", Some("tagging"), false), // PutObjectTagging
+            ("DELETE", "/b/k", Some("tagging"), false), // DeleteObjectTagging
             ("GET", "/b/k", Some("versionId=1abc"), false), // versions (DEV-1)
             ("GET", "/b/k", Some("response-content-type=x"), false), // response overrides
             ("PUT", "/b/k", Some("partNumber=1&uploadId=u"), true), // UploadPartCopy (DEV-1)
-            ("PUT", "/b/k", Some("partNumber=1"), false),   // half a multipart pair
+            ("PUT", "/b/k", Some("partNumber=1"), false), // half a multipart pair
             ("PATCH", "/b/k", None, false),
             ("GET", "//k", None, false),
             ("GET", "/", Some("max-buckets=5"), false),

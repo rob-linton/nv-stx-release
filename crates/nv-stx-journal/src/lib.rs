@@ -3,7 +3,10 @@
 //!
 //! Two artifacts write NVJ1 files: `nv-stx-agent` (the host journal, whose durable store stays in the agent) and the
 //! root core updater `nv-stx-helper core-update` (the step journal, [`updater::append_step`]). This crate is the one
-//! codec both use, and it is linked by those two only (SEAM-01 INV-WS-61; nv-stx ruling, 3 November 2026).
+//! codec both use (SEAM-01 INV-WS-61; nv-stx ruling, 3 November 2026). Since WP-D0-10 slice 1 `nv-stx-console` links
+//! it too: its `ConsoleStore` journal reuses the SEAM-19 frame with console-owned record types (SEAM-23 §3.24,
+//! OD-CON-01 (a)) and runs its own replay over [`frame::decode`], since [`recover::scan`] knows the host-journal types
+//! only.
 //!
 //! - [`frame`], [`crc32c`]: the record frame and its checksum.
 //! - [`recover`]: the host journal's recovery scan over its segments.

@@ -39,7 +39,9 @@
 //! `Warn`), and its pessimistic locks stay until their TTL expires.
 
 use core::marker::PhantomData;
-use std::time::Instant;
+use core::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 use crate::lb_adapter::{PolicySnapshot, PolicyStateStore};
 use nv_stx_errors::{NvStxError, err, lk, md};
@@ -412,6 +414,112 @@ pub fn head_condition_holds(head: Option<&Versioned<ObjectHead>>, cond: HeadCond
     }
 }
 
+/// TiKV's `WriteConflict.reason` for a pessimistic lock that lost to a write committed after its `for_update_ts`
+/// (kvrpcpb `WriteConflict.Reason::PessimisticRetry`; the field is a raw `i32` in the client's generated code).
+const REASON_PESSIMISTIC_RETRY: i32 = 2;
+
+/// How many times a locking read is re-acquired after a [`REASON_PESSIMISTIC_RETRY`] conflict before it is
+/// `MD_CONFLICT`. Each try fetches a fresh `for_update_ts` and returns the newest committed value, which the caller
+/// re-checks, so a retry never hides a state change (TiDB retries the same answer the same way).
+const LOCK_RETRIES: u32 = 16;
+
+/// The process's count of locks retaken in place, so contention on a shared key shows even when no request fails.
+static RETAKEN: Retaken = Retaken::new();
+
+/// Locks retaken after a [`REASON_PESSIMISTIC_RETRY`] loss and the time those lost requests waited, reported as one
+/// `warn` line at most every [`Retaken::REPORT_EVERY_S`] seconds, with the counts since the previous line (the key
+/// family never appears: CP-019 does not log key bytes, SEAM-18).
+pub(crate) struct Retaken {
+    count: AtomicU64,
+    waited_us: AtomicU64,
+    /// Seconds since `since` at the last line (0: none yet).
+    last_s: AtomicU64,
+    since: OnceLock<Instant>,
+}
+
+impl Retaken {
+    pub(crate) const REPORT_EVERY_S: u64 = 10;
+
+    pub(crate) const fn new() -> Self {
+        Self {
+            count: AtomicU64::new(0),
+            waited_us: AtomicU64::new(0),
+            last_s: AtomicU64::new(0),
+            since: OnceLock::new(),
+        }
+    }
+
+    /// Counts one retaken lock whose lost request waited `waited`; returns the `(count, waited_us)` it reported, if
+    /// this call wrote the line.
+    pub(crate) fn note(&self, waited: Duration) -> Option<(u64, u64)> {
+        self.count.fetch_add(1, Ordering::Relaxed);
+        let us = u64::try_from(waited.as_micros()).unwrap_or(u64::MAX);
+        self.waited_us.fetch_add(us, Ordering::Relaxed);
+        let now = self.since.get_or_init(Instant::now).elapsed().as_secs() + Self::REPORT_EVERY_S;
+        let last = self.last_s.load(Ordering::Relaxed);
+        if now < last + Self::REPORT_EVERY_S
+            || self
+                .last_s
+                .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+                .is_err()
+        {
+            return None;
+        }
+        let (n, w) = (
+            self.count.swap(0, Ordering::Relaxed),
+            self.waited_us.swap(0, Ordering::Relaxed),
+        );
+        tracing::warn!(
+            f.retaken = n,
+            f.waited_ms = w / 1_000,
+            "cp-019: pessimistic locks retaken after losing to a later commit (contention on a shared key); counts since the previous line"
+        );
+        Some((n, w))
+    }
+}
+
+/// The key errors inside a client failure (a lock request reports them wrapped in `PessimisticLockError`).
+fn key_errors(e: &tikv_client::Error) -> Vec<&tikv_client::ProtoKeyError> {
+    use tikv_client::Error as E;
+    match e {
+        E::KeyError(k) => vec![k.as_ref()],
+        E::PessimisticLockError { inner, .. } => key_errors(inner),
+        E::MultipleKeyErrors(v) | E::ExtractedErrors(v) => v.iter().flat_map(key_errors).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Every key error is a write conflict that a fresh locking read resolves (module doc: "Locks").
+fn pessimistic_retry(e: &tikv_client::Error) -> bool {
+    let ks = key_errors(e);
+    !ks.is_empty()
+        && ks.iter().all(|k| {
+            k.conflict
+                .as_ref()
+                .is_some_and(|c| c.reason == REASON_PESSIMISTIC_RETRY)
+        })
+}
+
+/// The kind of a TiKV answer mapped to `MD_CONFLICT`, for the log line (never the key bytes).
+fn conflict_kind(e: &tikv_client::Error) -> &'static str {
+    let ks = key_errors(e);
+    if ks.iter().any(|k| k.deadlock.is_some()) {
+        "deadlock"
+    } else if pessimistic_retry(e) {
+        "write-conflict:pessimistic-retry"
+    } else if ks.iter().any(|k| k.conflict.is_some()) {
+        "write-conflict"
+    } else if ks.iter().any(|k| k.locked.is_some()) {
+        "locked"
+    } else if ks.iter().any(|k| k.already_exist.is_some()) {
+        "already-exists"
+    } else if matches!(e, tikv_client::Error::DuplicateKeyInsertion) {
+        "duplicate-key"
+    } else {
+        "other-key-error"
+    }
+}
+
 /// The SEAM-03 class of a TiKV client failure. Never a success, an empty answer or a fallback (INV-MD-18, -19).
 pub fn map_client_error(e: &tikv_client::Error, marker: Option<&CommitId>) -> MdError {
     use tikv_client::Error as E;
@@ -432,7 +540,15 @@ pub fn map_client_error(e: &tikv_client::Error, marker: Option<&CommitId>) -> Md
         | E::MultipleKeyErrors(_)
         | E::ExtractedErrors(_)
         | E::ResolveLockError(_)
-        | E::DuplicateKeyInsertion => conflict(),
+        | E::DuplicateKeyInsertion => {
+            // which TiKV answer became MD_CONFLICT (the concurrent-UploadPart conflicts of 7 November 2026 could not be
+            // told apart without it); the kind only, never key bytes (they carry object keys, SEAM-18)
+            tracing::warn!(
+                tikv.conflict = conflict_kind(e),
+                "cp-019: MD_CONFLICT from a TiKV key error"
+            );
+            conflict()
+        }
         E::RegionError(_)
         | E::LeaderNotFound { .. }
         | E::NoCurrentRegions
@@ -696,6 +812,25 @@ pub(crate) fn batch_lens(keys: &[Vec<u8>], max_value_len: usize) -> Vec<usize> {
         lens.push(n);
     }
     lens
+}
+
+/// The batches of a transaction's [`GuardedTxn::get_many`]: the distinct keys of `keys` in ascending byte order, sized by
+/// [`batch_lens`] at the store-wide value bound ([`nv_stx_metadata::value::MAX_VALUE_LEN`], which holds for any record
+/// type, so no per-family bound needs proving). The sort makes the request order deterministic whatever the caller's
+/// order. It is not a deadlock guarantee: tikv-client locks one batch's regions concurrently, and TiKV's deadlock
+/// detector answers a lock-wait cycle as a pessimistic-lock error, which `map_client_error` maps to `MD_CONFLICT`.
+fn read_batches(keys: &[Vec<u8>]) -> Vec<Vec<Vec<u8>>> {
+    let mut sorted = keys.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    let mut rest = sorted.as_slice();
+    let mut out = Vec::new();
+    for n in batch_lens(rest, nv_stx_metadata::value::MAX_VALUE_LEN) {
+        let (chunk, tail) = rest.split_at(n);
+        out.push(chunk.to_vec());
+        rest = tail;
+    }
+    out
 }
 
 /// A batch read's answer (the present pairs, any order) as one value per key of `keys`, in `keys` order: `None` for a
@@ -975,7 +1110,22 @@ impl TikvTxn<'_> {
         // SEAM-03 INV-MD-02: the key is built under this transaction's scope, never from a caller's bytes
         let key = k.encode(&self.scope)?;
         let got = if lock {
-            self.txn.get_for_update(key.clone()).await
+            // A lock that loses to a write committed after its for_update_ts (another transaction held the same key and
+            // committed while this one waited: concurrent part re-uploads all lock their one upload record) is taken
+            // again with a fresh for_update_ts, at most LOCK_RETRIES times. The read returns the newest committed
+            // value, which the caller checks, so this changes no outcome; it only stops a lock wait from failing the
+            // whole transaction (bed, 7 November 2026: IO_PUBLISH_CONFLICT after three whole-transaction retries).
+            let mut tries = 0u32;
+            loop {
+                let asked = Instant::now();
+                match self.txn.get_for_update(key.clone()).await {
+                    Err(e) if tries < LOCK_RETRIES && pessimistic_retry(&e) => {
+                        RETAKEN.note(asked.elapsed());
+                        tries += 1;
+                    }
+                    r => break r,
+                }
+            }
         } else {
             self.txn.get(key.clone()).await
         }
@@ -1090,6 +1240,40 @@ impl GuardedTxn for TikvTxn<'_> {
         k: &R::Key,
     ) -> Result<Option<Versioned<R>>, MdError> {
         self.read(k, true).await
+    }
+
+    async fn get_many<R: Record>(
+        &mut self,
+        ks: &[R::Key],
+        lock: bool,
+    ) -> Result<Vec<Option<Versioned<R>>>, MdError> {
+        // SEAM-03 INV-MD-02: every key is built under this transaction's scope, never from a caller's bytes
+        let keys = ks
+            .iter()
+            .map(|k| k.encode(&self.scope))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut found = std::collections::HashMap::with_capacity(keys.len());
+        // one batch per chunk instead of one round trip (and, locked, one for_update_ts) per key; chunks go in
+        // ascending key order (read_batches)
+        for chunk in read_batches(&keys) {
+            let pairs: Vec<tikv_client::KvPair> = if lock {
+                self.txn.batch_get_for_update(chunk).await
+            } else {
+                self.txn.batch_get(chunk).await.map(Iterator::collect)
+            }
+            .map_err(|e| map_client_error(&e, None))?;
+            for tikv_client::KvPair(k, v) in pairs {
+                found.insert(Vec::<u8>::from(k), v);
+            }
+        }
+        keys.iter()
+            .map(|key| {
+                found
+                    .get(key)
+                    .map(|bytes| decode::<R>(&self.scope, key, bytes))
+                    .transpose()
+            })
+            .collect()
     }
 
     fn put<R: Record>(&mut self, k: &R::Key, v: &R) -> Result<(), MdError> {

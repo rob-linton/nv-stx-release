@@ -532,9 +532,15 @@ fn check_bucket(req: &BucketIssueRequest<'_>) -> Result<(u32, BucketAdminTarget)
     accepted_for(ctx, req.accepted, req.authority)?;
     // `delete`: the operation acts on an existing bucket, named by the context alone (WP-D0-17 PR-2: the bucket-policy
     // writes too; the binding's operation tells storage which)
-    let delete = match ctx.operation() {
-        op::CREATE_BUCKET => false,
-        op::DELETE_BUCKET | op::PUT_BUCKET_POLICY | op::DELETE_BUCKET_POLICY => true,
+    let principal = ctx.operation() == op::CREATE_PRINCIPAL;
+    // The SEAM-14 §3.10 action of each bucket-admin operation, the kernel's own table (never the caller's mapping)
+    let (delete, action) = match ctx.operation() {
+        op::CREATE_BUCKET => (false, "s3:CreateBucket"),
+        // S1.14 task 3: CreateTenantPrincipal acts on the namespace, like a create (no bucket, no object)
+        op::CREATE_PRINCIPAL => (false, "nvstx:CreateTenantPrincipal"),
+        op::DELETE_BUCKET => (true, "s3:DeleteBucket"),
+        op::PUT_BUCKET_POLICY => (true, "s3:PutBucketPolicy"),
+        op::DELETE_BUCKET_POLICY => (true, "s3:DeleteBucketPolicy"),
         _ => {
             return Err(refused(
                 "K2",
@@ -542,6 +548,15 @@ fn check_bucket(req: &BucketIssueRequest<'_>) -> Result<(u32, BucketAdminTarget)
             ));
         }
     };
+    // SEAM-14 INV-AUZ-21: the decision was accepted for this operation's action. Operations sharing a target (the
+    // namespace for CreateBucket and CreateTenantPrincipal, the bucket for the delete and the policy writes) have equal
+    // target digests, so the action alone keeps an acceptance for one from issuing a token for another
+    if req.accepted.action().as_str() != action {
+        return Err(refused(
+            "acceptance",
+            "the accepted decision is for another action than the context's operation",
+        ));
+    }
     if ctx.access() != AccessClass::Admin {
         return Err(refused("K8", "the context's access class is not Admin"));
     }
@@ -549,6 +564,15 @@ fn check_bucket(req: &BucketIssueRequest<'_>) -> Result<(u32, BucketAdminTarget)
         return Err(refused("K1", "a bucket context names an object"));
     }
     let target = match (delete, ctx.bucket()) {
+        // SEAM-14 INV-AUZ-68: a CreateTenantPrincipal names nothing but its namespace: storage mints every ID, so a
+        // request name is refused
+        (false, None) if principal && req.name.is_empty() => BucketAdminTarget::CreatePrincipal,
+        (false, None) if principal => {
+            return Err(refused(
+                "K1",
+                "a CreateTenantPrincipal request carries a name",
+            ));
+        }
         // SEAM-14 INV-AUZ-68: a create's context names no bucket (the target is the namespace); the name is the request's
         (false, None) => BucketAdminTarget::Create {
             name: req.name.to_vec(),
@@ -572,7 +596,8 @@ fn check_bucket(req: &BucketIssueRequest<'_>) -> Result<(u32, BucketAdminTarget)
     Ok((check_ttl(req.ttl_ms)?, target))
 }
 
-/// Issues one `BucketAdmin` token for `CreateBucket` or `DeleteBucket` (kind 13, ops exactly `BUCKET_ADMIN`). The
+/// Issues one `BucketAdmin` token for `CreateBucket` or `DeleteBucket` (kind 13, ops exactly `BUCKET_ADMIN`), or (S1.14
+/// task 3) for `CreateTenantPrincipal`, whose target is `CreatePrincipal` and whose request carries no name. The
 /// rules, in order: the acceptance is this request's (its target recomputed from the context: the namespace for a
 /// create, the bucket for a delete); K2 the context's operation is one of the two; K8 its access class is `Admin`; K1
 /// it names no object, a create no bucket, a delete its bucket and no name; K8 it was minted by an lb kernel; K3 the

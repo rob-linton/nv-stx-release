@@ -375,7 +375,17 @@ pub enum TargetKind {
     Upload,
     /// `TargetIdentity::Bucket` (bucket ops CreateBucket or DeleteBucket): unary; its `Completed` is `Bucket`.
     Bucket,
+    /// `TargetIdentity::Principal` (S1.14 task 3, pilot CreateTenantPrincipal): unary; its `Completed` is `Principal`.
+    Principal,
 }
+
+/// (S1.14 task 3, pilot allocation) SEAM-07 §3.9 `S3OperationId` of CreateTenantPrincipal: a `Principal` Dispatch's
+/// `op` (2 bytes, big-endian).
+pub const PRINCIPAL_OPERATION_CREATE: u16 = 55;
+/// A record access key ID is `NX` and 18 RFC 4648 base32 characters (SEAM-14 §3.8): 20 bytes.
+pub const ACCESS_KEY_ID_LEN: usize = 20;
+/// An S3 secret is exactly 30 bytes (SEAM-14 §3.8 `SECRET_LEN`).
+pub const S3_SECRET_LEN: usize = 30;
 
 /// S3 bucket names are 3-63 bytes (SEAM-02 §3.3); the full character rule is CP-021's and CP-019's.
 pub const MAX_BUCKET_NAME: usize = 63;
@@ -734,6 +744,16 @@ pub fn validate_dispatch(
             });
         }
     }
+    // S1.14 task 3: a Principal Dispatch's op is CreateTenantPrincipal's S3OperationId, as a Bucket Dispatch's is its own
+    if matches!(
+        d.target.as_ref().and_then(|t| t.kind.as_ref()),
+        Some(px::target_identity::Kind::Principal(_))
+    ) && d.op.as_slice() != PRINCIPAL_OPERATION_CREATE.to_be_bytes()
+    {
+        return Err(ExecError::Inconsistent {
+            rule: "a Principal Dispatch's op is CreateTenantPrincipal's S3OperationId",
+        });
+    }
     match need(&d.credit, "credit")?.kind {
         Some(px::credit_ref::Kind::GrantId(g)) => {
             nonzero(g, "credit.grant_id")?;
@@ -986,6 +1006,16 @@ fn validate_target(t: &px::TargetIdentity) -> Result<TargetKind> {
             }
             Ok(TargetKind::Bucket)
         }
+        // S1.14 task 3: a CreateTenantPrincipal names only its operation (storage mints every ID and the secret)
+        Some(px::target_identity::Kind::Principal(p)) => {
+            if p.op != px::PRINCIPAL_OP_CREATE {
+                return Err(ExecError::BadCode {
+                    field: "target.op",
+                    code: p.op,
+                });
+            }
+            Ok(TargetKind::Principal)
+        }
         // SEAM-08 INV-RPC-05: an unknown target variant is refused, never ignored
         None => Err(ExecError::UnknownVariant { field: "target" }),
     }
@@ -1059,6 +1089,7 @@ pub fn validate_plan(p: &px::TransportPlan, kind: TargetKind) -> Result<()> {
         | TargetKind::Complete
         | TargetKind::Upload
         | TargetKind::Bucket
+        | TargetKind::Principal
             if p.release_token.is_empty() =>
         {
             Ok(())
@@ -1068,7 +1099,8 @@ pub fn validate_plan(p: &px::TransportPlan, kind: TargetKind) -> Result<()> {
         | TargetKind::Part
         | TargetKind::Complete
         | TargetKind::Upload
-        | TargetKind::Bucket => Err(ExecError::Unexpected {
+        | TargetKind::Bucket
+        | TargetKind::Principal => Err(ExecError::Unexpected {
             field: "transport.release_token",
         }),
     }
@@ -1111,7 +1143,11 @@ pub fn validate_accepted(
             bounded(&h.etag, 0, MAX_ETAG, "head.etag")?;
         }
         // a DELETE, a Complete and a Create or Abort are unary: their only answer is the terminal response
-        TargetKind::Delete | TargetKind::Complete | TargetKind::Upload | TargetKind::Bucket => {
+        TargetKind::Delete
+        | TargetKind::Complete
+        | TargetKind::Upload
+        | TargetKind::Bucket
+        | TargetKind::Principal => {
             return Err(ExecError::BodyMismatch);
         }
     }
@@ -1398,6 +1434,10 @@ pub fn validate_completed(c: &px::Completed, kind: TargetKind, commit_id: &[u8])
             id(&b.bucket, "bucket")?;
             id(&b.commit_id, "commit_id")?;
         }
+        // S1.14 task 3: the new principal, its access key ID and secret, and storage's own commit (unary, no Accepted)
+        (Some(px::outcome::Kind::Principal(p)), TargetKind::Principal) => {
+            validate_principal_done(p)?;
+        }
         (Some(_), _) => return Err(ExecError::BodyMismatch),
         (None, _) => return Err(ExecError::UnknownVariant { field: "outcome" }),
     }
@@ -1408,6 +1448,32 @@ pub fn validate_completed(c: &px::Completed, kind: TargetKind, commit_id: &[u8])
         return Err(ExecError::Missing {
             field: "audit.persisted",
         });
+    }
+    Ok(())
+}
+
+/// (S1.14 task 3) A `PrincipalDone`: a 16-byte principal and commit, an access key ID of `NX` and 18 RFC 4648 base32
+/// characters, and a secret of exactly 30 bytes. The values are never named in the error.
+fn validate_principal_done(p: &px::PrincipalDone) -> Result<()> {
+    id(&p.principal_id, "principal_id")?;
+    id(&p.commit_id, "commit_id")?;
+    if p.access_key_id.len() != ACCESS_KEY_ID_LEN {
+        return Err(ExecError::Length {
+            field: "access_key_id",
+        });
+    }
+    let record_form = p.access_key_id.starts_with(b"NX")
+        && p.access_key_id
+            .iter()
+            .skip(2)
+            .all(|c| c.is_ascii_uppercase() || (b'2'..=b'7').contains(c));
+    if !record_form {
+        return Err(ExecError::Inconsistent {
+            rule: "an access key ID is NX and 18 base32 characters",
+        });
+    }
+    if p.secret.len() != S3_SECRET_LEN {
+        return Err(ExecError::Length { field: "secret" });
     }
     Ok(())
 }

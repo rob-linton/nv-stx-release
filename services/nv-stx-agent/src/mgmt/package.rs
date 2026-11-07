@@ -29,12 +29,25 @@
 //!   back verified until its expiry when its digest is served. `verified_at_journal_seq` is the journal's next seq when
 //!   the batch is built, under the append's lock: the frame's own seq unless the append rolls a segment, whose header
 //!   then takes that seq and the frame the next one.
+//! - **Development mode (S1.8 task 3).** The verification policy's mode is the node's persisted mode
+//!   ([`crate::devmode::ModeState::admission`]): `Development { epoch }` only in `Development`, so an unsigned artifact
+//!   is accepted only there. Before a development outcome is journalled the mode's read lock is taken (after `inner`,
+//!   before the journal) and held across the append; an epoch that is no longer current settles the session `failed`
+//!   with `DEP_MODE_EPOCH_STALE` and removes a tree this verification created.
+//! - **Eligibility after a mode change (S1.8 task 7, ruling R2).** Derived, never a journal state: a served `0x8030`
+//!   record of mode `development` is eligible only while the node is in `Development` at that record's epoch. Otherwise
+//!   [`PackageHost::staged_record`] refuses it with `DEP_DEV_ONLY_ARTIFACT` (nothing usable for install) and a verified
+//!   session of it is shown `failed` with that code. Production-verified records are unaffected. A new verification of
+//!   a digest whose record is ineligible journals a fresh `0x8030` record, which supersedes it.
+//! - **Sessions are bound to the mode (ruling R3; SEAM-17 §3.14.2 "Mode change").** A session records the node's
+//!   `(mode, epoch)` at reservation (a session resumed at start: the mode the journal held before the session's first
+//!   surviving `0x0031` record). A complete, or a verified outcome, under another `(mode, epoch)` settles it `failed`
+//!   with kind `fenced` `DEP_MODE_EPOCH_STALE` and stages nothing.
 //!
 //! Residuals (in the PR body): `Store::compact` has no service caller yet (owed
 //! to WP-D0-05 S4c-2d), so the fold owner takes effect when it lands; no `0x0040` operation for the 202; the
 //! verification clock is the start-up
-//! system clock plus the monotonic clock, not SEAM-06 trusted time; development-mode (unsigned) uploads are refused
-//! like production; the reservation is bound to the principal only (no console binding or epoch yet); uploads are
+//! system clock plus the monotonic clock, not SEAM-06 trusted time; the reservation is bound to the principal only (no console binding or epoch yet); uploads are
 //! logged with `tracing`, not audited.
 
 use std::collections::{HashMap, HashSet};
@@ -49,6 +62,7 @@ use std::time::Instant;
 
 use nv_stx_auth::node::journal::NODE_ADMIN_ROLE;
 use nv_stx_auth::session::{Restriction, VerifiedSession};
+use nv_stx_config::devmode::NodeMode;
 use nv_stx_config::staged_artifact::{
     self as staged_rec, CodeTable, Mode, PlatformFact, ProvenanceCode, SignatureCode, Signer,
     SignerAlg, StagedArtifactRecord, StagedState,
@@ -71,8 +85,10 @@ use nv_stx_types::{ArtifactDigest, ArtifactKind};
 use tokio::io::AsyncRead;
 
 use crate::bootstrap_store::Journal;
+use crate::devmode::ModeState;
 use crate::journal::fold::{FoldError, FoldKey, FoldOwner};
 use crate::journal::store::PersistPhase;
+use crate::mgmt::package_audit::Terminal;
 
 use super::listener::OsEntropy;
 use super::local::{ClaimHost, MAX_BODY_BYTES, Refusal, valid_idempotency_key};
@@ -116,6 +132,7 @@ pub(crate) fn open_for_node(
     platform: PlatformFacts,
     wall_origin_ms: u64,
     journal: Arc<Mutex<dyn Journal>>,
+    devmode: Option<Arc<crate::devmode::DevMode>>,
 ) -> Option<Arc<PackageHost>> {
     let (dir, trust) = bed_state.map_or_else(
         || {
@@ -127,7 +144,7 @@ pub(crate) fn open_for_node(
         |s| (s.join("packages"), s.join("trust").join("policy.json")),
     );
     match PackageHost::open(&dir, trust, platform, wall_origin_ms, journal) {
-        Ok(p) => Some(Arc::new(p)),
+        Ok(p) => Some(Arc::new(p.with_devmode(devmode))),
         Err(e) => {
             tracing::warn!(
                 f.path = %dir.display(),
@@ -151,6 +168,9 @@ pub(crate) struct PackageHost {
     journal: Arc<Mutex<dyn Journal>>,
     /// [`PROGRESS_STRIDE`] (a test lowers it).
     progress_stride: u64,
+    /// The node's development-mode state (S1.8 task 3): the verification policy's mode, and the stale-epoch check
+    /// before a verified outcome is journalled. `None` verifies under the production policy.
+    devmode: Option<Arc<crate::devmode::DevMode>>,
     inner: Mutex<Inner>,
 }
 
@@ -195,6 +215,31 @@ struct Upload {
     file: Option<Arc<File>>,
     verification: Option<VerificationResult>,
     failure: Option<UploadFailure>,
+    /// The node's `(mode, epoch)` the session is bound to (ruling R3); `None` when it could not be read (fail closed:
+    /// the session can never complete).
+    bound: Option<ModeState>,
+    /// The mode and epoch of the served `0x8030` record of a verified session (ruling R2, its eligibility).
+    staged_as: Option<(Mode, Option<u64>)>,
+}
+
+/// Whether a staged record of `mode` at `epoch` is eligible under the node's `now` (S1.8 task 7, ruling R2): a
+/// production-verified one always; a development-verified one only in `Development` at its own epoch.
+fn eligible(mode: Mode, epoch: Option<u64>, now: Option<ModeState>) -> bool {
+    match mode {
+        Mode::Production => true,
+        Mode::Development => {
+            now.is_some_and(|s| s.mode == NodeMode::Development && epoch == Some(s.epoch.get()))
+        }
+    }
+}
+
+/// Why [`PackageHost::staged_record`] gives nothing usable for install.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StagedRefusal {
+    /// No served `0x8030` record for the digest (or its tree is gone).
+    NotServed,
+    /// Served, but not eligible: `DEP_DEV_ONLY_ARTIFACT` (ruling R2).
+    Ineligible(ErrorCode),
 }
 
 /// Creates `d` 0750 if absent; it must then be a directory, never a symlink.
@@ -258,6 +303,7 @@ impl PackageHost {
             wall_origin_ms,
             journal,
             progress_stride: PROGRESS_STRIDE,
+            devmode: None,
             inner: Mutex::new(Inner::default()),
         };
         let staged = host.load_staged()?;
@@ -273,6 +319,12 @@ impl PackageHost {
         resumed.staged = staged;
         *host.lock() = resumed;
         Ok(host)
+    }
+
+    /// The store verifying under the node's development-mode state (S1.8 task 3).
+    pub(crate) fn with_devmode(mut self, devmode: Option<Arc<crate::devmode::DevMode>>) -> Self {
+        self.devmode = devmode;
+        self
     }
 
     /// The staged artifacts the journal's `0x8030` records prove ([`fold_staged`]), each served only while its
@@ -308,22 +360,57 @@ impl PackageHost {
         Ok(served)
     }
 
-    /// The served `0x8030` record of `digest`: its record and its `staged/<digest>` tree both exist.
+    /// The served `0x8030` record of `digest` (its record and its `staged/<digest>` tree both exist), when it is
+    /// eligible under the node's mode now (ruling R2): the one view the install path will read.
+    ///
+    /// # Errors
+    /// [`StagedRefusal::NotServed`], or [`StagedRefusal::Ineligible`] with `DEP_DEV_ONLY_ARTIFACT` for a
+    /// development-verified record outside `Development` at its epoch.
     #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn staged_record(&self, digest: &ArtifactDigest) -> Option<StagedArtifactRecord> {
-        self.lock().staged.get(&digest.0).cloned()
+    pub(crate) fn staged_record(
+        &self,
+        digest: &ArtifactDigest,
+    ) -> Result<StagedArtifactRecord, StagedRefusal> {
+        let inner = self.lock();
+        let rec = inner
+            .staged
+            .get(&digest.0)
+            .ok_or(StagedRefusal::NotServed)?;
+        // SEAM-19 INV-DEP-14: a development-verified artifact is never usable outside its development epoch (§3.21)
+        if !eligible(rec.mode, rec.development_epoch, self.mode_now()) {
+            return Err(StagedRefusal::Ineligible(dep::DEP_DEV_ONLY_ARTIFACT));
+        }
+        Ok(rec.clone())
+    }
+
+    /// The node's `(mode, epoch)` now: the development-mode state, or for a store without one the journal's persisted
+    /// mode; `None` when neither can be read. Taken after `inner`, never before (crate::devmode "Lock order").
+    fn mode_now(&self) -> Option<ModeState> {
+        match &self.devmode {
+            Some(d) => Some(d.state()),
+            None => {
+                let j = self.journal.lock().ok()?;
+                crate::identity_floors::persisted_mode(j.frames())
+                    .ok()
+                    .map(|(mode, epoch)| ModeState { mode, epoch })
+            }
+        }
     }
 
     /// The sessions the journal proves resumable, within [`MAX_SESSIONS`] and [`RESERVED_BUDGET`]: open or completing
     /// ones ([`PackageHost::resumable`]) and verified ones whose artifact is served ([`PackageHost::restorable`]).
     fn resume(&self, staged: &HashMap<[u8; 32], StagedArtifactRecord>) -> Inner {
-        let records = match self.journal.lock() {
-            Ok(j) => fold_progress(j.frames()),
+        let (records, bindings) = match self.journal.lock() {
+            Ok(j) => {
+                let records = fold_progress(j.frames());
+                let bindings = reservation_modes(j.frames(), &records);
+                (records, bindings)
+            }
             Err(_) => {
                 tracing::warn!(
                     "package uploads: the host journal is unavailable; no upload is resumed"
                 );
-                Vec::new()
+                (Vec::new(), HashMap::new())
             }
         };
         let now_wall = self.wall_origin_ms.saturating_add(self.now_ms());
@@ -336,7 +423,11 @@ impl PackageHost {
                 self.resumable(&rec, now_wall)
             };
             let u = match u {
-                Ok(u) => u,
+                // ruling R3: a resumed session keeps the mode it was reserved under, never the mode at this start
+                Ok(u) => Upload {
+                    bound: bindings.get(rec.upload_id.as_bytes()).copied(),
+                    ..u
+                },
                 Err(why) => {
                     tracing::info!(f.upload_id = %id, reason = why, "package upload not resumed");
                     continue;
@@ -441,6 +532,7 @@ impl PackageHost {
                 signature_status: s.signature_status.as_str().to_owned(),
                 provenance_status: s.provenance_status.as_str().to_owned(),
             }),
+            staged_as: Some((s.mode, s.development_epoch)),
             ..upload_of(rec, expires_ms)
         })
     }
@@ -456,22 +548,56 @@ impl PackageHost {
         state: ProgressState,
         received: &[ByteRange],
     ) -> Result<(), ErrorCode> {
+        self.persist_with(u, state, received, None)
+    }
+
+    /// [`Self::persist`] of a terminal state with its J1 audit record (WP-D0-11, [`super::package_audit`]) in the same
+    /// batch: the state and its audit record are durable together or not at all. A record that cannot be built writes
+    /// nothing (`ERR_INTERNAL`).
+    fn persist_with(
+        &self,
+        u: &Upload,
+        state: ProgressState,
+        received: &[ByteRange],
+        audit: Option<Terminal<'_>>,
+    ) -> Result<(), ErrorCode> {
         let payload = self.progress_payload(u, state, received)?;
         let mut journal = self
             .journal
             .lock()
             .map_err(|_| mgt::MGT_LOCAL_PERSIST_FAILED)?;
+        let mut batch = vec![(progress::RECORD_TYPE, progress::PAYLOAD_VERSION, payload)];
+        if let Some(t) = audit {
+            batch.push(self.audit_record(&*journal, u, t)?);
+        }
         // SEAM-19 INV-DEP-09: one change is one batch, acknowledged only after its fdatasync
-        journal
-            .append_batch(&[(progress::RECORD_TYPE, progress::PAYLOAD_VERSION, payload)])
-            .map(|_| ())
+        journal.append_batch(&batch).map(|_| ()).map_err(|e| {
+            tracing::warn!(
+                f.upload_id = %u.upload_id.to_text(),
+                error = %e,
+                "package upload: the 0x0031 record was not journalled"
+            );
+            e.code(PersistPhase::Append)
+        })
+    }
+
+    /// The J1 audit record of `u` reaching `t`, on the journal's node at the agent's clock.
+    ///
+    /// # Errors
+    /// `ERR_INTERNAL`: a journal with no node, a clock past `i64`, no event ID, or an event the codec refuses.
+    fn audit_record(
+        &self,
+        journal: &dyn Journal,
+        u: &Upload,
+        t: Terminal<'_>,
+    ) -> Result<(u16, u16, Vec<u8>), ErrorCode> {
+        let node = journal.node_id().ok_or(err::ERR_INTERNAL)?;
+        let at = super::claim_audit::unix_ns(self.wall_origin_ms.saturating_add(self.now_ms()))
+            .ok_or(err::ERR_INTERNAL)?;
+        super::package_audit::record(node, at, *u.owner.as_bytes(), *u.upload_id.as_bytes(), t)
             .map_err(|e| {
-                tracing::warn!(
-                    f.upload_id = %u.upload_id.to_text(),
-                    error = %e,
-                    "package upload: the 0x0031 record was not journalled"
-                );
-                e.code(PersistPhase::Append)
+                tracing::warn!(f.upload_id = %u.upload_id.to_text(), error = %e, "package upload: no audit record");
+                err::ERR_INTERNAL
             })
     }
 
@@ -519,8 +645,18 @@ impl PackageHost {
         s: Staged,
     ) -> Result<VerificationResult, UploadFailure> {
         let digest = s.verified.artifact_digest;
-        // one 0x8030 per staged digest: the critical frames stay bounded by the staging budget
-        let recorded = staged.contains_key(&digest.0);
+        // the mode's read lock, before the journal's and held across the checks and the append: no transition lands
+        // between them (crate::devmode "Lock order"); a store without one reads the journal's mode first
+        let mode = self.devmode.as_ref().map(|d| d.read());
+        let now = match mode.as_deref() {
+            Some(m) => Some(*m),
+            None => self.mode_now(),
+        };
+        // one 0x8030 per staged digest, unless the served one is no longer eligible (ruling R2: the new verification's
+        // record supersedes it): the critical frames stay bounded by the staging budget and the mode changes
+        let recorded = staged
+            .get(&digest.0)
+            .is_some_and(|r| eligible(r.mode, r.development_epoch, now));
         let failed = |code: ErrorCode, detail: &str| {
             if s.created && !recorded {
                 // SEAM-19 INV-DEP-13: a tree the journal does not prove verified is never left staged
@@ -536,6 +672,29 @@ impl PackageHost {
         let verified = self
             .progress_payload(u, ProgressState::Verified, &u.received)
             .map_err(|c| failed(c, not_journalled))?;
+        {
+            let current = now.map_or(AdmissionMode::Production, ModeState::admission);
+            // SEAM-19 INV-DEP-14: an outcome verified under a development epoch is journalled only while that epoch is
+            // current, and any outcome only under the mode its session was reserved under (ruling R3); after a disable
+            // or a new enable it is DEP_MODE_EPOCH_STALE and nothing is staged
+            let dev_stale = matches!(s.verified.mode, AdmissionMode::Development { .. })
+                && current != s.verified.mode;
+            if dev_stale || u.bound.is_none() || u.bound != now {
+                let code = name(dep::DEP_MODE_EPOCH_STALE);
+                if let Err(e) = self.persist_with(
+                    u,
+                    ProgressState::Failed,
+                    &u.received,
+                    Some(Terminal::Rejected(&code)),
+                ) {
+                    tracing::warn!(f.upload_id = %u.upload_id.to_text(), f.code = ?e, "package upload: the stale outcome was not journalled");
+                }
+                return Err(failed(
+                    dep::DEP_MODE_EPOCH_STALE,
+                    "the development epoch the artifact was verified under is no longer current",
+                ));
+            }
+        }
         let Ok(mut journal) = self.journal.lock() else {
             return Err(failed(mgt::MGT_LOCAL_PERSIST_FAILED, not_journalled));
         };
@@ -565,6 +724,11 @@ impl PackageHost {
             record = Some(rec);
         }
         batch.push((progress::RECORD_TYPE, progress::PAYLOAD_VERSION, verified));
+        // WP-D0-11: the ext.package.verified record closes the same batch
+        let audit = self
+            .audit_record(&*journal, u, Terminal::Verified)
+            .map_err(|c| failed(c, not_journalled))?;
+        batch.push(audit);
         // SEAM-19 INV-DEP-09: the staged record and the verified session are one batch, one fdatasync
         if let Err(e) = journal.append_batch(&batch) {
             tracing::warn!(
@@ -575,6 +739,7 @@ impl PackageHost {
             return Err(failed(e.code(PersistPhase::Append), not_journalled));
         }
         drop(journal);
+        drop(mode);
         if let Some(rec) = record {
             staged.insert(digest.0, rec);
         }
@@ -624,17 +789,37 @@ impl PackageHost {
     }
 
     fn view(&self, id: &str, u: &Upload) -> Option<UploadSession> {
+        // ruling R2: a verified session of a development-verified artifact outside its epoch is shown failed with
+        // DEP_DEV_ONLY_ARTIFACT (derived at every read, never journalled)
+        let ineligible = u.state == UploadState::Verified
+            && u.staged_as
+                .is_some_and(|(m, e)| !eligible(m, e, self.mode_now()));
+        let (state, verification, failure) = if ineligible {
+            (
+                UploadState::Failed,
+                None,
+                Some(UploadFailure {
+                    code: name(dep::DEP_DEV_ONLY_ARTIFACT),
+                    step: None,
+                    detail: "the artifact was verified under a development epoch that is no longer current; it \
+                             is not eligible"
+                        .to_owned(),
+                }),
+            )
+        } else {
+            (u.state, u.verification.clone(), u.failure.clone())
+        };
         Some(UploadSession {
             upload_id: id.to_owned(),
             reservation: u.reservation.clone(),
-            state: u.state,
+            state,
             received: u.received.clone(),
             max_chunk_bytes: MAX_CHUNK_BYTES,
             expires_at: Rfc3339Millis::from_unix_millis(
                 self.wall_origin_ms.saturating_add(u.expires_ms),
             )?,
-            verification: u.verification.clone(),
-            failure: u.failure.clone(),
+            verification,
+            failure,
         })
     }
 
@@ -775,6 +960,9 @@ impl PackageHost {
             file: Some(Arc::new(file)),
             verification: None,
             failure: None,
+            // ruling R3: the session is bound to the node's mode and epoch at reservation
+            bound: self.mode_now(),
+            staged_as: None,
         };
         // the session exists only once its open record is durable; otherwise its directory goes with it
         if let Err(code) = self.persist(&u, ProgressState::Open, &[]) {
@@ -819,7 +1007,12 @@ impl PackageHost {
             // an open session ends only once its aborted record is durable; so does a verified one, which a restart
             // would otherwise restore (PR-2b review H1): the record after the settled one drops it from the fold
             UploadState::Open | UploadState::Verified => {
-                if let Err(code) = self.persist(u, ProgressState::Aborted, &u.received) {
+                if let Err(code) = self.persist_with(
+                    u,
+                    ProgressState::Aborted,
+                    &u.received,
+                    Some(Terminal::Aborted),
+                ) {
                     return Answer::Refused(Refusal::problem(code));
                 }
             }
@@ -979,6 +1172,35 @@ impl PackageHost {
                 return Answer::Refused(Refusal::problem(mgt::MGT_UPLOAD_EXPIRED));
             }
         }
+        // SEAM-19 INV-DEP-18: a session completes only under the mode and epoch it was reserved under (ruling R3, and
+        // the "Mode change" rule of SEAM-17 §3.14.2); otherwise it settles failed, fenced, and nothing is staged
+        let now = self.mode_now();
+        if u.bound.is_none() || u.bound != now {
+            let code = name(dep::DEP_MODE_EPOCH_STALE);
+            if let Err(c) = self.persist_with(
+                u,
+                ProgressState::Failed,
+                &u.received,
+                Some(Terminal::Rejected(&code)),
+            ) {
+                return Answer::Refused(Refusal::problem(c));
+            }
+            tracing::warn!(
+                f.upload_id = %id,
+                f.bound = ?u.bound,
+                f.now = ?now,
+                "package upload: the session's mode and epoch are no longer current; it is fenced"
+            );
+            u.state = UploadState::Failed;
+            u.failure = Some(UploadFailure {
+                code,
+                step: None,
+                detail: "the session was reserved under a mode and development epoch that are no longer current"
+                    .to_owned(),
+            });
+            let _ = fs::remove_dir_all(self.dir_of(id));
+            return Answer::Refused(Refusal::problem(dep::DEP_MODE_EPOCH_STALE));
+        }
         if !u.in_flight.is_empty() {
             return Answer::Refused(Refusal::problem(err::ERR_LIMIT_EXCEEDED));
         }
@@ -1004,10 +1226,16 @@ impl PackageHost {
             .spawn(move || host.verify(&upload));
         if spawned.is_err() {
             // unjournalled, a restart finds the session completing with its bytes intact and resumes it open
-            let _ = self.persist(u, ProgressState::Failed, &u.received);
+            let code = name(err::ERR_INTERNAL);
+            let _ = self.persist_with(
+                u,
+                ProgressState::Failed,
+                &u.received,
+                Some(Terminal::Rejected(&code)),
+            );
             u.state = UploadState::Failed;
             u.failure = Some(UploadFailure {
-                code: name(err::ERR_INTERNAL),
+                code,
                 step: None,
                 detail: "the verification could not start".to_owned(),
             });
@@ -1034,7 +1262,12 @@ impl PackageHost {
         let outcome = match outcome {
             Ok(s) => self.journal_verified(u, staged, s),
             Err(f) => {
-                let _ = self.persist(u, ProgressState::Failed, &u.received);
+                let _ = self.persist_with(
+                    u,
+                    ProgressState::Failed,
+                    &u.received,
+                    Some(Terminal::Rejected(&f.code)),
+                );
                 Err(f)
             }
         };
@@ -1046,6 +1279,10 @@ impl PackageHost {
                     "package upload verified and staged"
                 );
                 u.state = UploadState::Verified;
+                // the served record this session resolved to (new, or the eligible one already recorded)
+                u.staged_as = staged
+                    .get(&v.artifact_digest.0)
+                    .map(|r| (r.mode, r.development_epoch));
                 u.verification = Some(v);
             }
             Err(f) => {
@@ -1085,9 +1322,14 @@ impl PackageHost {
             .create(&tmp)
             .map_err(|_| internal("the staging directory could not be created"))?;
         let mut sink = DirSink::new(tmp.clone(), STAGING_BUDGET, STAGING_FREE_FLOOR);
-        // SEAM-19 INV-DEP-11: production policy only (development uploads are a residual)
+        // SEAM-19 INV-DEP-14: the mode comes only from the persisted node mode (Development { epoch } only in
+        // Development), never from the request; journal_verified re-checks the epoch before the outcome is durable
+        let mode = self
+            .devmode
+            .as_ref()
+            .map_or(AdmissionMode::Production, |d| d.state().admission());
         let policy = VerificationPolicy {
-            mode: AdmissionMode::Production,
+            mode,
             trust: trust.as_ref(),
             platform: &self.platform,
             staging_budget_bytes: STAGING_BUDGET,
@@ -1309,7 +1551,42 @@ fn upload_of(rec: &UploadProgressRecord, expires_ms: u64) -> Upload {
         file: None,
         verification: None,
         failure: None,
+        // resume binds it from the journal (reservation_modes); unbound, it can never complete
+        bound: None,
+        staged_as: None,
     }
+}
+
+/// The `(mode, epoch)` each live upload of `records` was reserved under (ruling R3): the persisted mode of the
+/// journal's frames before that upload's first surviving `0x0031` frame. An upload whose prefix does not read gets none
+/// (it can never complete). After a compaction the first surviving frame is the upload's last record, so a mode change
+/// between the reservation and that record is not seen (residual: `Store::compact` has no service caller yet).
+fn reservation_modes(
+    frames: &[Frame],
+    records: &[UploadProgressRecord],
+) -> HashMap<[u8; 16], ModeState> {
+    let wanted: HashSet<[u8; 16]> = records.iter().map(|r| *r.upload_id.as_bytes()).collect();
+    let mut first: HashMap<[u8; 16], usize> = HashMap::new();
+    for (i, f) in frames.iter().enumerate() {
+        if f.record_type != progress::RECORD_TYPE {
+            continue;
+        }
+        let id = match progress::decode(&f.payload, f.payload_version) {
+            Ok(r) => Some(r.upload_id),
+            Err(_) => progress_hint(f),
+        };
+        if let Some(id) = id.filter(|id| wanted.contains(id.as_bytes())) {
+            first.entry(*id.as_bytes()).or_insert(i);
+        }
+    }
+    first
+        .into_iter()
+        .filter_map(|(id, i)| {
+            let prefix = frames.get(..i)?;
+            let (mode, epoch) = crate::identity_floors::persisted_mode(prefix).ok()?;
+            Some((id, ModeState { mode, epoch }))
+        })
+        .collect()
 }
 
 /// The `0x8030` fold: per artifact digest, its last record. A digest with a record that does not decode (key 1 still

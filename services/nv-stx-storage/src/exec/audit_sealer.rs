@@ -70,6 +70,11 @@ const NAMESPACES_CAP: usize = 1_024;
 const PARTITIONS: u16 = nv_stx_metadata::authority::OUTBOX_PARTITIONS;
 /// The marker key of a seal's commit.
 const MARKER_KEY: &[u8] = b"audit-seal";
+/// WP-D0-13 task 6 PR-2 (review MED of #1026): full pages without an audit event read past in one seal transaction.
+/// At the cap the seal pauses, keeping where it got to as the partition's skip hint, and the next pass reads on from
+/// there, so a long run of `gc.handoff` events (a DELETE-only burst) costs bounded work per transaction and never
+/// times a pass out at the same cursor.
+pub(crate) const MAX_SKIP_PAGES: usize = 16;
 
 fn sha(b: &[u8]) -> [u8; 32] {
     let d = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, b);
@@ -255,6 +260,56 @@ pub(crate) fn plan(
     }))
 }
 
+/// One step of a seal's read past non-audit pages: plan over the page, read on after `order`, or pause at `order` (the
+/// [`MAX_SKIP_PAGES`] cap reached).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Scan {
+    Plan,
+    Next(u64),
+    Pause(u64),
+}
+
+/// The step after `skipped` pages were already read past in this transaction and `page` was read.
+pub(crate) fn scan_step(skipped: usize, page: &[(OutboxEventKey, OutboxEvent)]) -> Scan {
+    match skip_past(page) {
+        None => Scan::Plan,
+        Some(order) if skipped + 1 >= MAX_SKIP_PAGES => Scan::Pause(order),
+        Some(order) => Scan::Next(order),
+    }
+}
+
+/// Where a seal reads from: the skip hint `(acked, to)` of an earlier paused seal while the cursor is still `acked`
+/// (the events up to `to` are immutable and hold no audit event), else the cursor itself.
+pub(crate) fn scan_from(acked: u64, hint: Option<(u64, u64)>) -> u64 {
+    match hint {
+        Some((at, to)) if at == acked && to > acked => to,
+        _ => acked,
+    }
+}
+
+/// What one seal transaction did.
+enum Sealed {
+    /// A batch of this many events committed.
+    Batch(usize),
+    /// Nothing to seal.
+    Nothing,
+    /// Paused at the skip cap: the hint `(acked, to)` to read on from.
+    Paused(u64, u64),
+}
+
+/// WP-D0-13 task 6: the order to read on from when `page` (one `outbox_after` read) is full and holds no audit event:
+/// nothing in it is sealed, so the sealer reads past it rather than stalling there. `None`: plan over this page.
+pub(crate) fn skip_past(page: &[(OutboxEventKey, OutboxEvent)]) -> Option<u64> {
+    let audit = event_type(EventClass::AuditRequired);
+    let full = page.len() == MAX_OUTBOX_READ as usize;
+    match page.last() {
+        Some((k, _)) if full && !page.iter().any(|(_, e)| e.r#type == audit) => {
+            Some(k.commit_order)
+        }
+        _ => None,
+    }
+}
+
 /// Seals `p` for `scope`'s namespace and `partition`, at `sealed_unix_ns`, by `node`; signed when `signer` is present.
 ///
 /// # Errors
@@ -323,6 +378,7 @@ struct Work {
     ctx: RequestContext,
     bucket: BucketId,
     partitions: Vec<u16>,
+    skip: HashMap<u16, (u64, u64)>,
 }
 
 /// A namespace the sealer has seen, with the latest kernel-minted context and bucket handed over for it.
@@ -330,6 +386,8 @@ struct Space {
     ctx: RequestContext,
     bucket: BucketId,
     dirty: BTreeSet<u16>,
+    /// Each paused partition's skip hint `(acked, to)` ([`scan_from`]); in memory, so a restart reads from the cursor.
+    skip: HashMap<u16, (u64, u64)>,
 }
 
 /// What one [`AuditSealer::run_once`] did.
@@ -385,6 +443,7 @@ impl AuditSealer {
                     ctx: ctx.clone(),
                     bucket,
                     dirty: (0..PARTITIONS).collect(),
+                    skip: HashMap::new(),
                 },
             );
         } else {
@@ -411,6 +470,7 @@ impl AuditSealer {
                     ctx: s.ctx.clone(),
                     bucket: s.bucket,
                     partitions: std::mem::take(&mut s.dirty).into_iter().collect(),
+                    skip: s.skip.clone(),
                 })
                 .collect(),
             Err(_) => return SealRun::default(),
@@ -421,20 +481,34 @@ impl AuditSealer {
             ctx,
             bucket,
             partitions,
+            skip,
         } in work
         {
             for p in partitions {
+                let mut hint = skip.get(&p).copied();
                 loop {
                     let scope = MetadataScope::for_maintenance(
                         &ctx,
                         Deadline::after(Instant::now(), STEP_DEADLINE),
                     );
-                    match self.seal_partition(md, &scope, ns, bucket, p).await {
-                        Ok(Some(n)) => {
+                    match self.seal_partition(md, &scope, ns, bucket, p, hint).await {
+                        Ok(Sealed::Batch(n)) => {
                             run.batches = run.batches.saturating_add(1);
                             run.events = run.events.saturating_add(n);
+                            hint = None;
+                            self.set_skip(ns, p, None);
                         }
-                        Ok(None) => break,
+                        Ok(Sealed::Nothing) => break,
+                        Ok(Sealed::Paused(acked, to)) => {
+                            // read on next pass, from where this one got to
+                            self.set_skip(ns, p, Some((acked, to)));
+                            if let Ok(mut spaces) = self.spaces.lock()
+                                && let Some(s) = spaces.get_mut(&ns)
+                            {
+                                s.dirty.insert(p);
+                            }
+                            break;
+                        }
                         Err(e) => {
                             tracing::warn!(partition = p, code = %e.code(), "audit sealer: a seal failed; retried next tick");
                             run.failed = run.failed.saturating_add(1);
@@ -452,7 +526,18 @@ impl AuditSealer {
         run
     }
 
-    /// One seal of `partition` (module doc steps 1-4): the number of events sealed, or `None` with nothing to seal.
+    fn set_skip(&self, ns: NsKey, partition: u16, hint: Option<(u64, u64)>) {
+        if let Ok(mut spaces) = self.spaces.lock()
+            && let Some(s) = spaces.get_mut(&ns)
+        {
+            match hint {
+                Some(h) => s.skip.insert(partition, h),
+                None => s.skip.remove(&partition),
+            };
+        }
+    }
+
+    /// One seal of `partition` (module doc steps 1-4), reading from the skip `hint` when it still holds.
     async fn seal_partition<M: MetadataAuthority>(
         &self,
         md: &M,
@@ -460,12 +545,13 @@ impl AuditSealer {
         ns: NsKey,
         bucket: BucketId,
         partition: u16,
-    ) -> Result<Option<usize>, NvStxError> {
+        hint: Option<(u64, u64)>,
+    ) -> Result<Sealed, NvStxError> {
         let mut t = md
             .begin(scope, TxnOptions::publication(scope.deadline()))
             .await?;
-        match self.queue_seal(&mut t, ns, partition).await {
-            Ok(Some((batch_seq, n))) => {
+        match self.queue_seal(&mut t, ns, partition, hint).await {
+            Ok(Queued::Batch(batch_seq, n)) => {
                 // SEAM-20 INV-ERR-13: a writing commit carries its reconcile identity
                 let marker = PublicationMarker {
                     commit_id: mint_bytes::<CommitKind>()?.to_vec(),
@@ -486,11 +572,15 @@ impl AuditSealer {
                     signed = self.signer.is_some(),
                     "audit sealer: batch sealed"
                 );
-                Ok(Some(n))
+                Ok(Sealed::Batch(n))
             }
-            Ok(None) => {
+            Ok(Queued::Nothing) => {
                 let _ = t.rollback().await;
-                Ok(None)
+                Ok(Sealed::Nothing)
+            }
+            Ok(Queued::Paused(acked, to)) => {
+                let _ = t.rollback().await;
+                Ok(Sealed::Paused(acked, to))
             }
             Err(e) => {
                 let _ = t.rollback().await;
@@ -499,13 +589,14 @@ impl AuditSealer {
         }
     }
 
-    /// Steps 1-4 inside `t`, writes queued, not committed: `(batch_seq, events)` or `None` with nothing to seal.
+    /// Steps 1-4 inside `t`, writes queued, not committed.
     async fn queue_seal<T: GuardedTxn + Send>(
         &self,
         t: &mut T,
         (tenant, namespace): NsKey,
         partition: u16,
-    ) -> Result<Option<(u64, usize)>, NvStxError> {
+        hint: Option<(u64, u64)>,
+    ) -> Result<Queued, NvStxError> {
         let ck = OutboxConsumerKey {
             consumer_id: CONSUMER.into(),
             partition,
@@ -519,9 +610,26 @@ impl AuditSealer {
                 c.record.consumer_fence,
             )
         });
-        let events = t.outbox_after(partition, acked, MAX_OUTBOX_READ).await?;
+        // WP-D0-13 task 6: the outbox also carries `gc.handoff` events, which a batch's range spans but never holds, and
+        // a batch is never empty. A full page with no audit event is skipped and the next one read, so a run of them
+        // (a burst of DELETEs, say) never stalls the sealer at one page; the run ends at the audit event that made the
+        // partition dirty, and the batch's range still starts at `acked + 1`. At most MAX_SKIP_PAGES pages are read past
+        // per transaction; then the seal pauses with its skip hint (PR-2, the #1026 review MED).
+        let mut after = scan_from(acked, hint);
+        let mut skipped = 0usize;
+        let events = loop {
+            let page = t.outbox_after(partition, after, MAX_OUTBOX_READ).await?;
+            match scan_step(skipped, &page) {
+                Scan::Plan => break page,
+                Scan::Next(next) => {
+                    after = next;
+                    skipped += 1;
+                }
+                Scan::Pause(to) => return Ok(Queued::Paused(acked, to)),
+            }
+        };
         if events.is_empty() {
-            return Ok(None);
+            return Ok(Queued::Nothing);
         }
         let prev = match t.last_audit_batch(STREAM_T1, partition).await? {
             Some((k, body)) => {
@@ -535,7 +643,7 @@ impl AuditSealer {
             None => None,
         };
         let Some(p) = plan(prev.as_ref(), acked, &events)? else {
-            return Ok(None);
+            return Ok(Queued::Nothing);
         };
         let last_order = p.last_order;
         let now_ns = i64::try_from(crate::acceptor::bed_system_clock().0)
@@ -581,8 +689,17 @@ impl AuditSealer {
             },
             revision,
         )?;
-        Ok(Some((batch_seq, n)))
+        Ok(Queued::Batch(batch_seq, n))
     }
+}
+
+/// What [`AuditSealer::queue_seal`] queued in its transaction.
+enum Queued {
+    /// A batch `(batch_seq, events)`, written but not committed.
+    Batch(u64, usize),
+    Nothing,
+    /// Paused at the skip cap, nothing written: the hint `(acked, to)`.
+    Paused(u64, u64),
 }
 
 /// A fresh storage-kernel ID of kind `K` (SEAM-02 INV-DM-24: random, never derived; an entropy failure is an error).

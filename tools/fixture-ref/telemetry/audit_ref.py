@@ -468,6 +468,9 @@ def validate_member(name, m):
         common_ok(m.get("common"))
         need(1 <= utf8len(m.get("route", "")) <= 128, "details.route")
         need(m.get("transport", 0) in (1, 2, 3), "details.transport")
+    elif name in ("mgt_session_login_failed", "mgt_session_login_throttled"):
+        common_ok(m.get("common"))
+        need(1 <= len(m.get("source_key", b"")) <= 16, "details.source_key")
     elif name == "tel_audit_reserve_tier_changed":
         f, t = m.get("from_tier", 0), m.get("to_tier", 0)
         need(f in (1, 2, 3, 4) and t in (1, 2, 3, 4) and f != t, "details.tier")
@@ -577,6 +580,21 @@ REQ3 = bytes.fromhex("7271000000000000000000000000000e")
 EXEC_DISPATCH = 0x0103  # SEAM-08 0.13 §3.26: service 1 EXEC x 0x100 + method 3 Dispatch
 PRE_DISPATCH = 0xFF00  # SEAM-08 0.13 §3.26: the reserved code of a rejection before a method is decoded
 K_CORE_ENABLED = 0x000A0001  # WP-D0-11 (d): dep.core.enabled, the first enable's J1 record (no details)
+# WP-D0-11 residual (1): an upload session's terminal J1 records (no details); action 4 = package.upload (SEAM-17 MGT
+# audit_code, XO ruling (a))
+PACKAGE_UPLOAD = 4
+K_SESSION_CREATED, K_SESSION_REVOKED = 0x00070004, 0x00070005  # WP-D0-11: SEAM-14 §3.21 mgt.session.*
+K_LOGIN_FAILED, K_LOGIN_THROTTLED = 0x00070006, 0x00070007  # WP-D0-11: refused logins, folded per source
+SOURCE_V4 = bytes([4, 192, 0, 2, 7])  # the throttle's interim SourceKey of 192.0.2.7
+K_PKG_VERIFIED = 0x00080001
+K_PKG_REJECTED = 0x00080002
+K_PKG_UPLOAD_ABORTED = 0x00080003
+UPLOAD = bytes.fromhex("7075000000000000000000000000000f")
+# development mode (SEAM-19 §3.21): the agent.admin.local routes' J1 records (no details); action = the route's
+# SEAM-17 MGT audit_code, 5 = local.development.enable, 6 = local.development.disable
+K_DEV_ENABLE, K_DEV_DISABLE, K_DEV_REFUSED = 0x000A0002, 0x000A0003, 0x000A0004
+K_DEV_INELIGIBLE = 0x000A0005  # S1.8 task 7 (R6): the disable sequence's end, action 6
+LOCAL_DEVELOPMENT_ENABLE, LOCAL_DEVELOPMENT_DISABLE = 5, 6
 
 
 def eid(n):
@@ -690,6 +708,89 @@ def goldens():
               details={"mgt_local_only_refused": {"common": common("local.node.claim"), "route": "/local/v1/node/claim",
                                                   "transport": 1, "suppressed": 3}})
     g["local-only-refused-claim-route"] = ev
+    # ... and the claim secret's renewal by node-root (POST /local/v1/node/claim-info, action 3 = local.node.claim_info),
+    # in the renewal's batch, with MgtClaimRenewed and never the secret
+    ev = base(39, K_RENEW)
+    ev.update(source=agent, actor={"node_root": {}}, action=3, request_id=b"", claim_class=3,
+              target={"scope": dict(NODE_SCOPE), "resource_kind": "node_claim", "resource_id": CLAIM})
+    ev["details"]["mgt_claim_renewed"]["common"] = common("local.node.claim_info")
+    g["claim-renewed-local"] = ev
+    # WP-D0-11 residual (1): an upload session's terminal state, by the agent in the batch of its 0x0031 record; the
+    # session's owner as a local principal, the session as the target, RuntimeObserved, no details member
+    for n, kind, name, outcome in ((25, K_PKG_VERIFIED, "kind-ext-package-verified", {"succeeded": {}}),
+                                   (26, K_PKG_REJECTED, "kind-ext-package-rejected",
+                                    {"failed": {"error_code": "DEP_SIGNATURE_REQUIRED"}}),
+                                   (27, K_PKG_UPLOAD_ABORTED, "kind-ext-package-upload-aborted", {"succeeded": {}})):
+        ev = base(n, kind)
+        ev.update(source=agent, actor={"principal": {"principal_id": PRINCIPAL, "realm": "local"}}, action=PACKAGE_UPLOAD,
+                  outcome=outcome, request_id=b"", claim_class=3,
+                  target={"scope": dict(NODE_SCOPE), "resource_kind": "package_upload", "resource_id": UPLOAD})
+        g[name] = ev
+    # WP-D0-11 (S1.11): a node management session issued by a password login and revoked by its logout, by the agent
+    # before the answer; the session's principal (with the session) as the actor, the session as the target, action
+    # the route's SEAM-17 MGT audit_code (8 auth.sessions.create, 9 auth.sessions.delete_current), no details member
+    for n, kind, name, action in ((30, K_SESSION_CREATED, "kind-mgt-session-created", 8),
+                                  (31, K_SESSION_REVOKED, "kind-mgt-session-revoked", 9)):
+        ev = base(n, kind)
+        ev.update(source=agent, action=action, request_id=b"", claim_class=3,
+                  actor={"principal": {"principal_id": PRINCIPAL, "realm": "local", "session_id": SESSION}},
+                  target={"scope": dict(NODE_SCOPE), "resource_kind": "node_session", "resource_id": SESSION})
+        g[name] = ev
+    # development mode: the transitions by node-root (its SO_PEERCRED uid, gid and pid), the node as the target
+    # (`node_mode`), RuntimeObserved, no details member. enable is stamped development at the new epoch, signature
+    # policy bypassed; disable is stamped production (enforced from that record on)
+    for n, kind, name, action, mode in (
+            (32, K_DEV_ENABLE, "kind-dev-mode-enable", LOCAL_DEVELOPMENT_ENABLE,
+             {"development": {"epoch": 2, "signature_policy": 2}}),
+            (33, K_DEV_DISABLE, "kind-dev-mode-disable", LOCAL_DEVELOPMENT_DISABLE, {"production": {}})):
+        ev = base(n, kind)
+        ev.update(source=agent, actor={"node_root": {"gid": 0, "pid": 4242}}, action=action, request_id=b"",
+                  claim_class=3, mode=mode, target={"scope": dict(NODE_SCOPE), "resource_kind": "node_mode"})
+        g[name] = ev
+    # ... a non-root peer refused before its body (the local peer as the actor, the node still in production) ...
+    ev = base(34, K_DEV_REFUSED)
+    ev.update(source=agent, actor={"local_peer": {"uid": 1000, "gid": 1000, "pid": 31337}},
+              action=LOCAL_DEVELOPMENT_ENABLE, request_id=b"", claim_class=3,
+              outcome={"denied": {"reason": "MGT_LOCAL_ONLY_OPERATION"}},
+              target={"scope": dict(NODE_SCOPE), "resource_kind": "node_mode"})
+    g["kind-dev-mode-refused"] = ev
+    # ... and an entry refused to node-root, from development at epoch 2 (an enable while already in development,
+    # nothing changed)
+    ev = base(35, K_DEV_REFUSED)
+    ev.update(source=agent, actor={"node_root": {"gid": 0, "pid": 4242}}, action=LOCAL_DEVELOPMENT_ENABLE,
+              request_id=b"", claim_class=3, outcome={"denied": {"reason": "MGT_MODE_ENTRY_REJECTED"}},
+              mode={"development": {"epoch": 2, "signature_policy": 2}},
+              target={"scope": dict(NODE_SCOPE), "resource_kind": "node_mode"})
+    g["dev-mode-refused-precondition"] = ev
+    # ... the claim's restricted session, after the claim's consume batch and before the answer: action 2 local.node.claim
+    ev = base(36, K_SESSION_CREATED)
+    ev.update(source=agent, action=2, request_id=b"", claim_class=3,
+              actor={"principal": {"principal_id": PRINCIPAL, "realm": "local", "session_id": SESSION}},
+              target={"scope": dict(NODE_SCOPE), "resource_kind": "node_session", "resource_id": SESSION})
+    g["kind-mgt-session-created-claim"] = ev
+    # WP-D0-11 (S1.11): a refused login, folded per source: nothing verified (anonymous), the node as the target, action
+    # 8, denied with the code; the details carry the source and the previous window's folded count
+    for n, kind, name, member, code, folded in (
+            (37, K_LOGIN_FAILED, "kind-mgt-session-login-failed", "mgt_session_login_failed", "AUZ_LOGIN_FAILED", 4),
+            (38, K_LOGIN_THROTTLED, "kind-mgt-session-login-throttled", "mgt_session_login_throttled",
+             "AUZ_RATE_LIMITED", 0)):
+        ev = base(n, kind)
+        ev.update(source=agent, actor={"anonymous": {}}, action=8, request_id=b"", claim_class=3,
+                  outcome={"denied": {"reason": code}}, target={"scope": dict(NODE_SCOPE)},
+                  details={member: {"common": common("auth.sessions.create", origin=1), "source_key": SOURCE_V4,
+                                    "suppressed": folded}})
+        g[name] = ev
+    # S1.8 task 7 (R6): the disable sequence reaches production_ineligible, stamped production, action 6 (the disable
+    # route's); in the disable request by node-root ...
+    ev = base(39, K_DEV_INELIGIBLE)
+    ev.update(source=agent, actor={"node_root": {"gid": 0, "pid": 4242}}, action=LOCAL_DEVELOPMENT_DISABLE,
+              request_id=b"", claim_class=3, mode={"production": {}},
+              target={"scope": dict(NODE_SCOPE), "resource_kind": "node_mode"})
+    g["kind-dev-mode-ineligible"] = ev
+    # ... and resumed by the agent at start after an interrupted disable (the system agent as the actor)
+    ev = _copy(g["kind-dev-mode-ineligible"])
+    ev.update(event_id=eid(40), occurred_unix_ns=T0 + 40, actor={"system": {"service": "agent"}})
+    g["dev-mode-ineligible-resumed"] = ev
     # every outcome (succeeded and denied above)
     ev = base(5)
     ev["outcome"] = {"failed": {"error_code": "MGT_LOCAL_PERSIST_FAILED"}}
@@ -778,8 +879,8 @@ def goldens():
     # unknown kinds are kept and rendered unknown(<code>)
     ev = base(12, 0x00100001)  # 0x000F0001 until 0.15 registered it as rpc.request.rejected
     g["unknown-kind"] = ev
-    ev = base(13, 0x00080001)
-    ev["details"] = {"__raw__": key(0x00080001, 2) + bytes([2, 0x08, 0x01])}
+    ev = base(13, 0x00100002)  # 0x00080001 until WP-D0-11 registered it as ext.package.verified
+    ev["details"] = {"__raw__": key(0x00100002, 2) + bytes([2, 0x08, 0x01])}
     g["unknown-kind-raw-member"] = ev
     # SEAM-14's owed member: a writer that has it is accepted, its bytes kept
     ev = base(14, K_BOOT)

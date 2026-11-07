@@ -1,9 +1,12 @@
 //! Listener TLS policy and `rustls::ServerConfig` builders (SEAM-12 §3.6, §3.19 `src/tls.rs`).
 //!
-//! SEAM-12 0.5 implements two policies; every other one returns [`TlsConfigError::PolicyNotImplemented`], never a
-//! weaker configuration:
+//! Three policies are built; every other one returns [`TlsConfigError::PolicyNotImplemented`], never a weaker
+//! configuration:
 //! * `tls.mgmt` (`agent.mgmt`, SEAM-13 `mgmt-tls-v1`), for WP-D0-05 S4;
-//! * `tls.s3` (`lb.s3`, `lb.s3.proxied`, SEAM-13 `endpoint-tls-v1`), for the lb READY milestone (WP-D0-16 P5-3d).
+//! * `tls.s3` (`lb.s3`, `lb.s3.proxied`, SEAM-13 `endpoint-tls-v1`), for the lb READY milestone (WP-D0-16 P5-3d);
+//! * `tls.console` (`console.api`, SEAM-13 `console-tls-v1`), for WP-D0-10 slice 1: administrator sessions without a
+//!   client certificate. The card channel route's client-certificate half is a later slice and needs its own
+//!   configuration (a client verifier under the device-management CA); this one never accepts a client certificate.
 //!
 //! Server identity has two shapes (SEAM-12 owner ruling, 3 November 2026):
 //! * [`ServerIdentity::Endpoints`]: an endpoint-bearing listener (`lb.s3`). It selects the certificate by SNI, and a
@@ -27,7 +30,10 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use rustls::crypto::{CryptoProvider, GetRandomFailed, SupportedKxGroup, aws_lc_rs};
-use rustls::server::{ClientHello, NoServerSessionStorage, ProducesTickets, ResolvesServerCert};
+use rustls::server::{
+    ClientHello, NoServerSessionStorage, ProducesTickets, ResolvesServerCert,
+    ServerSessionMemoryCache,
+};
 use rustls::sign::CertifiedKey;
 use rustls::ticketer::TicketRotator;
 use rustls::{NoKeyLog, ServerConfig};
@@ -97,6 +103,23 @@ pub const MGMT_ALPN: [&[u8]; 2] = [b"h2", b"http/1.1"];
 /// checks are qualified). A ClientHello with no ALPN extension is served as `http/1.1` (§3.6); one that offers ALPN
 /// without `http/1.1` is refused by rustls with `no_application_protocol`.
 pub const S3_ALPN: [&[u8]; 1] = [b"http/1.1"];
+
+/// The `tls.console` key-exchange groups: "same preference order as `tls.s3`" (§3.6 row): X25519MLKEM768, X25519,
+/// secp256r1.
+pub static CONSOLE_KX_GROUPS: &[&dyn SupportedKxGroup] = &[
+    aws_lc_rs::kx_group::X25519MLKEM768,
+    aws_lc_rs::kx_group::X25519,
+    aws_lc_rs::kx_group::SECP256R1,
+];
+
+/// The `tls.console` ALPN tokens, in server preference order (SEAM-13 `console-tls-v1`: `h2`, `http/1.1`). As in
+/// `mgmt-tls-v1`, which `console-tls-v1` follows except where it says otherwise, ALPN is required: a ClientHello
+/// offering neither gets no certificate. A server that speaks only one of them may narrow `alpn_protocols`.
+pub const CONSOLE_ALPN: [&[u8]; 2] = [b"h2", b"http/1.1"];
+
+/// Sessions the `tls.console` server keeps for resumption: an in-memory cache of this configuration only, so a ticket
+/// never outlives the process or resumes under another configuration (§3.6 row: resumption allowed).
+pub const CONSOLE_SESSION_CACHE: usize = 256;
 
 /// `tls.s3` ticket-key rotation period in seconds (SEAM-13 §3.25 `identity.endpoint.ticket_key_rotation_s`, 1 h). The
 /// rustls rotator accepts a ticket for at most two periods (2 h), inside the 4 h `ticket_lifetime_s`.
@@ -298,6 +321,13 @@ fn s3_ticket_key() -> Result<Box<dyn ProducesTickets>, GetRandomFailed> {
 ///   session cache;
 /// * no client certificate (SigV4 in HTTP); no key log.
 ///
+/// `tls.console` (with [`ServerIdentity::Node`]: the one logical console identity, served with or without SNI):
+/// * TLS 1.3 only; groups [`CONSOLE_KX_GROUPS`]; ALPN [`CONSOLE_ALPN`], required;
+/// * no early data (INV-NET-06);
+/// * resumption within this configuration only: a stateful in-memory cache of [`CONSOLE_SESSION_CACHE`] sessions and
+///   no stateless tickets, so nothing resumes in another process or configuration;
+/// * no client certificate (administrators use sessions; the card channel route is a later configuration); no key log.
+///
 /// # Errors
 /// [`TlsConfigError::PolicyNotImplemented`] for every other policy, [`TlsConfigError::IdentityMismatch`] for the
 /// wrong identity shape, [`TlsConfigError::Tls`] if rustls refuses the configuration.
@@ -343,9 +373,31 @@ pub fn server_config(
             cfg.key_log = Arc::new(NoKeyLog);
             Ok(cfg)
         }
-        (TlsPolicyId::Mgmt | TlsPolicyId::S3, _) => Err(TlsConfigError::IdentityMismatch(policy)),
+        (TlsPolicyId::Console, ServerIdentity::Node(source)) => {
+            let mut cfg =
+                ServerConfig::builder_with_provider(Arc::new(provider(CONSOLE_KX_GROUPS)))
+                    .with_protocol_versions(&[&rustls::version::TLS13])
+                    .map_err(TlsConfigError::Tls)?
+                    .with_no_client_auth()
+                    .with_cert_resolver(Arc::new(NodeIdentity {
+                        source,
+                        alpn: &CONSOLE_ALPN,
+                    }));
+            cfg.alpn_protocols = CONSOLE_ALPN.iter().map(|p| p.to_vec()).collect();
+            // SEAM-12 INV-NET-06: 0-RTT is refused on every listener.
+            cfg.max_early_data_size = 0;
+            // Resumption is allowed on tls.console (§3.6 row), from this configuration's own memory only: the builder's
+            // ticketer produces no stateless tickets, so no ticket key exists that another process could open.
+            cfg.session_storage = ServerSessionMemoryCache::new(CONSOLE_SESSION_CACHE);
+            cfg.send_tls13_tickets = 1;
+            cfg.key_log = Arc::new(NoKeyLog);
+            Ok(cfg)
+        }
+        (TlsPolicyId::Mgmt | TlsPolicyId::S3 | TlsPolicyId::Console, _) => {
+            Err(TlsConfigError::IdentityMismatch(policy))
+        }
         // A later policy reports unsupported, never a weaker profile.
-        (TlsPolicyId::Console | TlsPolicyId::Service | TlsPolicyId::Kms | TlsPolicyId::Quic, _) => {
+        (TlsPolicyId::Service | TlsPolicyId::Kms | TlsPolicyId::Quic, _) => {
             Err(TlsConfigError::PolicyNotImplemented(policy))
         }
     }
@@ -500,12 +552,13 @@ mod tests {
         ));
         assert!(server_config(TlsPolicyId::Mgmt, node.clone()).is_ok());
         assert!(server_config(TlsPolicyId::S3, ep.clone()).is_ok());
-        for p in [
-            TlsPolicyId::Console,
-            TlsPolicyId::Service,
-            TlsPolicyId::Kms,
-            TlsPolicyId::Quic,
-        ] {
+        // tls.console is built (WP-D0-10 slice 1) and refuses the endpoint shape, like tls.mgmt
+        assert!(matches!(
+            server_config(TlsPolicyId::Console, ep.clone()),
+            Err(TlsConfigError::IdentityMismatch(TlsPolicyId::Console))
+        ));
+        assert!(server_config(TlsPolicyId::Console, node.clone()).is_ok());
+        for p in [TlsPolicyId::Service, TlsPolicyId::Kms, TlsPolicyId::Quic] {
             for id in [ep.clone(), node.clone()] {
                 assert!(matches!(
                     server_config(p, id),
@@ -513,6 +566,40 @@ mod tests {
                 ));
             }
         }
+    }
+
+    /// CT-NET-13 (unit part, `console.api`): the tls.console configuration carries the §3.6 row: no early data, ALPN
+    /// `h2`/`http/1.1` required, hybrid-first groups, resumption from an in-memory cache of this configuration only (no
+    /// stateless tickets). DENY: a ClientHello offering no or an unknown ALPN, and an empty
+    /// source, get no certificate. PRESERVE: `http/1.1` or `h2` gets the console's one certificate, with no SNI.
+    #[test]
+    fn ct_net_13_console_server_config_matches_the_tls_console_row() {
+        let src = Arc::new(One(Some(ck())));
+        let cfg = server_config(TlsPolicyId::Console, ServerIdentity::Node(src.clone())).unwrap();
+        assert_eq!(cfg.max_early_data_size, 0, "INV-NET-06");
+        assert_eq!(cfg.alpn_protocols, [b"h2".to_vec(), b"http/1.1".to_vec()]);
+        assert_eq!(
+            groups(&cfg),
+            [
+                rustls::NamedGroup::X25519MLKEM768,
+                rustls::NamedGroup::X25519,
+                rustls::NamedGroup::secp256r1
+            ]
+        );
+        assert!(!cfg.ticketer.enabled(), "no stateless tickets");
+        assert!(
+            cfg.session_storage.can_cache(),
+            "resumption allowed, in memory"
+        );
+        assert!(cfg.send_tls13_tickets > 0);
+        // no client certificate and TLS 1.3 only are proven by handshake in nv-stx-console's loopback tests (rustls
+        // keeps the verifier and `versions` private)
+        assert!(node_cert(&[b"http/1.1"], &CONSOLE_ALPN, src.as_ref()).is_some());
+        assert!(node_cert(&[b"h2"], &CONSOLE_ALPN, src.as_ref()).is_some());
+        assert!(node_cert(&[], &CONSOLE_ALPN, src.as_ref()).is_none());
+        assert!(node_cert(&[b"nvrpc/1"], &CONSOLE_ALPN, src.as_ref()).is_none());
+        assert!(node_cert(&[b"h2"], &CONSOLE_ALPN, &One(None)).is_none());
+        assert_eq!(TlsPolicyId::Console.to_string(), "tls.console");
     }
 
     /// CT-NET-30 (unit part): INV-NET-25 for endpoint listeners at the certificate-selection point, with a resolver

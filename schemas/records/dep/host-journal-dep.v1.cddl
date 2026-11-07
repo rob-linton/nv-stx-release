@@ -4,7 +4,7 @@
 ; DEP's own host-journal payloads (SEAM-19 §3.20). Each payload is one nvstx-dcbor-v1 item (SEAM-02 §3.16b),
 ; framed by the journal with its record_type and payload_version. Codecs: nv_stx_config::upgrade_record (0x8041),
 ; nv_stx_config::updater_journal (0x8042), nv_stx_journal::tombstone (0x8002, 0.44), nv_stx_config::upload_progress
-; (0x0031), nv_stx_config::staged_artifact (0x8030).
+; (0x0031), nv_stx_config::staged_artifact (0x8030), nv_stx_config::devmode_record (0x8050).
 ; Golden vectors: crates/nv-stx-config/tests/vectors/core-upgrade-v1.txt, from tools/fixture-ref/core_upgrade_ref.py.
 
 ; record_type 0x8001 JournalHeader (SEAM-19 §3.20, 0.46): the first frame of every segment of all three NVJ1 families.
@@ -138,6 +138,27 @@ platform-fact = 1..11
 
 ; staged states (append-only, never 0): 1 staged
 staged-state = 1
+
+; record_type 0x8050 DevelopmentModeTransition, payload_version 1 (SEAM-19 §3.21, critical; nv-stx3's ruling of
+; 7 November 2026, the payload text a seam note): one record per persisted development-mode transition (an enable
+; persists development at epoch + 1, a disable disabling at epoch + 1), written by nv-stx-agent's development-mode state
+; machine in the same batch as the 0x8013 floor advance of mode and development_epoch and the transition's 0x0100 audit
+; record. Never fold-eligible. Read by the agent's identity-floors fold (the last record is the mode the floors must
+; match) and its mode loader; a frame of an unknown payload_version or one the codec refuses latches the reader
+; management-only, never production. Codec: nv_stx_config::devmode_record. Golden vectors:
+; crates/nv-stx-config/tests/vectors/devmode-record-v1.txt, from tools/fixture-ref/devmode_record_ref.py. Unknown keys
+; (the sketch's transition_step, workspace, requalification and session ID among them) and payload versions are
+; refused; a new field is payload_version 2. Rule CDDL cannot state: actor_tty is 1..64 bytes of printable ASCII.
+devmode-transition-v1 = {
+  1 => node-mode,                 ; mode
+  2 => uint .ge 1,                ; development_epoch
+  3 => uint .le 4294967295,       ; actor_uid: the SO_PEERCRED uid that caused the transition
+  ? 4 => tstr .size (1..64),      ; actor_tty: absent when unknown
+}
+
+; SEAM-19 §3.21 NodeMode tags (append-only): 0 production, 1 entering_development, 2 development, 3 disabling,
+; 4 production_ineligible
+node-mode = 0..4
 
 ; record_type 0x8042 UpdaterStep, payload_version 1 (SEAM-19 §3.18.3, 0.27): written only to the updater step journal
 ; /var/lib/nv-stx/core-updater/updater.journal by the root updater. Codec: nv_stx_config::updater_journal. Golden
