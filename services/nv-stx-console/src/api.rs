@@ -111,6 +111,12 @@ impl std::fmt::Debug for Console {
 }
 
 impl Console {
+    /// The console's store, for tests that read or seed it beside the running API.
+    #[cfg(test)]
+    pub(crate) fn store(&self) -> &ConsoleStore {
+        &self.store
+    }
+
     /// The console over `store`, verifying passwords under `policy`; `None` if the CSPRNG, the dummy verifier or the
     /// throttle key cannot be made.
     pub(crate) fn new(
@@ -507,6 +513,7 @@ async fn route<S: AsyncRead + Unpin>(
     let dev_build = dev::build_path(&head.target);
     let dev_artifact = dev::artifact_path(&head.target);
     let dev_bundle = dev::bundle_path(&head.target);
+    let dev_core_bootstrap = dev::core_bootstrap_path(&head.target);
     let item = authorization
         .as_deref()
         .and_then(|r| r.strip_prefix('/'))
@@ -559,6 +566,14 @@ async fn route<S: AsyncRead + Unpin>(
         ("POST", dev::DEV_SESSIONS_PATH) => dev::create(&body, &session, console).await,
         ("GET", dev::DEV_SESSIONS_PATH) => dev::list(console),
         ("GET", _) if dev_session.is_some() => dev::get(dev_session.unwrap_or_default(), console),
+        // the D/core-bootstraps routes (SEAM-23 §3.20 "Bootstrap record")
+        (method, _) if dev_core_bootstrap.is_some() => match (method, dev_core_bootstrap) {
+            ("POST", Some((ds, None))) => {
+                dev::create_core_bootstrap(ds, &body, &session, console).await
+            }
+            ("GET", Some((ds, one))) => dev::core_bootstraps(ds, one, console),
+            _ => Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None),
+        },
         // the D/bundles routes (SEAM-17 §3.18.5)
         (method, _) if dev_bundle.is_some() => match (method, dev_bundle) {
             ("POST", Some((ds, None))) => dev::create_bundle(ds, &body, &session, console).await,
