@@ -10,8 +10,8 @@
 //! the build-directory lock before it runs test binaries, so the nested build does not wait on the outer one; the build
 //! is bounded by [`BUILD_TIMEOUT`] and a timeout or failure PANICS (never a skip).
 //!
-//! The operator path to the pin: `serve` writes its `console.api` leaf as DER to `<state-dir>/console-tls.der`; no
-//! console command prints its SHA-256, so the test hashes that file, as an operator must (`sha256sum`).
+//! The operator path to the pin: `serve` writes its `console.api` leaf as DER to `<state-dir>/console-tls.der`, and
+//! `nv-stx-console pin` prints its SHA-256; the tests hash that file themselves and check `pin` against it.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -194,27 +194,67 @@ impl RealConsole {
             .local_addr()
             .unwrap()
             .port();
-        let log = std::fs::File::create(dir.join("serve.log")).unwrap();
-        let child = Command::new(bin)
-            .args(["serve", "--state-dir"])
-            .arg(&state)
-            .args(["--listen", &format!("127.0.0.1:{port}"), "--name", NAME])
-            .stdin(Stdio::null())
-            .stdout(Stdio::from(log.try_clone().unwrap()))
-            .stderr(Stdio::from(log))
-            .spawn()
-            .unwrap();
+        let child = Self::spawn_serve(&dir, port);
         let mut c = Self {
             child,
             dir,
             port,
             cert_der: Vec::new(),
         };
+        c.wait_serving();
+        c.cert_der = std::fs::read(state.join("console-tls.der")).unwrap();
+        c
+    }
+
+    /// `serve --listen 127.0.0.1:<port> --name 127.0.0.1` over `<dir>/state`, its output appended to `serve.log`.
+    fn spawn_serve(dir: &Path, port: u16) -> Child {
+        let log = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join("serve.log"))
+            .unwrap();
+        Command::new(console_bin())
+            .args(["serve", "--state-dir"])
+            .arg(dir.join("state"))
+            .args(["--listen", &format!("127.0.0.1:{port}"), "--name", NAME])
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(log.try_clone().unwrap()))
+            .stderr(Stdio::from(log))
+            .spawn()
+            .unwrap()
+    }
+
+    /// Stops `serve` and starts it again over the same state directory and port (a console restart).
+    fn restart(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        self.child = Self::spawn_serve(&self.dir, self.port);
+        self.wait_serving();
+    }
+
+    /// `nv-stx-console pin --state-dir <dir>`: the `ca_sha256` the operator registers a card with.
+    fn pin(&self) -> String {
+        let o = Command::new(console_bin())
+            .args(["pin", "--state-dir"])
+            .arg(self.dir.join("state"))
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "console pin: {}", o.status);
+        let out = String::from_utf8(o.stdout).unwrap();
+        out.strip_prefix("ca_sha256 ")
+            .and_then(|s| s.strip_suffix('\n'))
+            .unwrap_or_else(|| panic!("console pin printed {out:?}"))
+            .to_owned()
+    }
+
+    /// Waits until `serve` has written its certificate and answers on its port.
+    fn wait_serving(&mut self) {
         let deadline = Instant::now() + SERVE_TIMEOUT;
-        let cert = state.join("console-tls.der");
+        let cert = self.dir.join("state").join("console-tls.der");
+        let port = self.port;
         loop {
-            if let Some(st) = c.child.try_wait().unwrap() {
-                panic!("console serve exited ({st}): {}", c.log());
+            if let Some(st) = self.child.try_wait().unwrap() {
+                panic!("console serve exited ({st}): {}", self.log());
             }
             if cert.is_file() && std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
                 break;
@@ -222,12 +262,10 @@ impl RealConsole {
             assert!(
                 Instant::now() < deadline,
                 "console serve did not answer on {port}: {}",
-                c.log()
+                self.log()
             );
             std::thread::sleep(Duration::from_millis(50));
         }
-        c.cert_der = std::fs::read(&cert).unwrap();
-        c
     }
 
     fn log(&self) -> String {
@@ -585,5 +623,59 @@ fn a_wrong_pin_against_the_real_console_is_refused_and_the_console_records_nothi
         view["items"][0]["fingerprint"],
         card.fingerprint(0x32).as_str(),
         "{view}"
+    );
+}
+
+/// nv-stx3's SEAM-23 ruling on #1131 (the console keeps its leaf and reuses it while valid), end to end on the real
+/// binary. ALLOW: the card registers with the pin `nv-stx-console pin` prints (checked against the file's SHA-256);
+/// the console restarts (stop, serve over the same state); the same card with the pin taken before the restart
+/// registers again, 202 at the next g, and the leaf on disk is byte-identical. DENY: that pin against another console
+/// (a different certificate) is 401 `ID_CERT_CHAIN_INVALID`, and that console records nothing.
+#[test]
+fn a_card_pinned_before_a_console_restart_is_accepted_after_it_and_refused_by_another_console() {
+    let mut console = RealConsole::start("restart");
+    let d = tmp("real-restart");
+    let card = real_card(&d.0, 0x33);
+    let bound = console.anchor_sha256();
+    assert_eq!(console.pin(), hex(&bound), "pin prints the file's SHA-256");
+    let (st, out) = card.register(KEY, &register_body(&console.url(), &bound));
+    assert_eq!(st, 202, "{out}\nconsole log: {}", console.log());
+
+    console.restart();
+    let again = std::fs::read(console.dir.join("state").join("console-tls.der")).unwrap();
+    assert!(
+        again == console.cert_der,
+        "the restarted console re-issued its certificate"
+    );
+    assert_eq!(console.pin(), hex(&bound));
+    let (st, out) = card.register(
+        "ik_console_register_0002",
+        &register_body(&console.url(), &bound),
+    );
+    assert_eq!(
+        st,
+        202,
+        "after the restart: {out}\nconsole log: {}",
+        console.log()
+    );
+    assert_eq!(json(&out)["binding_generation"], "2", "{out}");
+
+    // DENY: the same pin against a console with a different certificate
+    let other = RealConsole::start("restart-other");
+    assert_ne!(other.anchor_sha256(), bound);
+    let store_before = other.store_bytes();
+    let (st, out) = card.register(
+        "ik_console_register_0003",
+        &register_body(&other.url(), &bound),
+    );
+    assert_eq!(
+        (st, detail(&out).as_str()),
+        (401, "ID_CERT_CHAIN_INVALID"),
+        "{out}"
+    );
+    assert_eq!(
+        other.store_bytes(),
+        store_before,
+        "the other console recorded nothing"
     );
 }

@@ -188,6 +188,12 @@ fn console_api_issues_console_sessions_and_refuses_a_node_token() {
 fn argv_is_exactly_one_of_the_three_forms() {
     let a = |s: &[&str]| s.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>();
     assert_eq!(parse(&a(&["--version"])), Some(Command::Version));
+    assert_eq!(
+        parse(&a(&["pin", "--state-dir", "/s"])),
+        Some(Command::Pin {
+            state_dir: "/s".into()
+        })
+    );
     assert!(matches!(
         parse(&a(&["init", "--state-dir", "/s", "--admin", "root-admin"])),
         Some(Command::Init { .. })
@@ -214,6 +220,7 @@ fn argv_is_exactly_one_of_the_three_forms() {
             "p",
         ],
         &["serve", "--state-dir", "/s", "--listen", "not-an-address"],
+        &["serve", "--state-dir", "/s", "--listen", "127.0.0.1:0"],
         &["serve", "--state-dir", "/s", "--state-dir", "/t"],
         &[
             "serve",
@@ -225,6 +232,8 @@ fn argv_is_exactly_one_of_the_three_forms() {
             "2",
         ],
         &["--version", "x"],
+        &["pin"],
+        &["pin", "--state-dir", "/s", "--name", "c.lab"],
         &[],
     ] {
         assert_eq!(parse(&a(bad)), None, "{bad:?}");
@@ -278,3 +287,4 @@ fn the_public_name_is_the_url_host_and_origin_or_refused() {
 
 mod dev;
 mod enroll;
+mod restart;

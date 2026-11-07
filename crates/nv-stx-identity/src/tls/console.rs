@@ -215,3 +215,47 @@ pub fn console_client_config(pin: ConsolePin) -> Result<ClientConfig, TlsConfigE
     cfg.alpn_protocols = vec![CONSOLE_CLIENT_ALPN.to_vec()];
     Ok(cfg)
 }
+
+/// Whether a console may serve its stored interim `console.api` leaf `der` again instead of issuing a new one (nv-stx3's
+/// SEAM-23 ruling on #1131: the console keeps its leaf on disk and reuses it while it is valid, so the card's
+/// whole-certificate pin survives a console restart). `true` only when the leaf verifies to itself as the pinned anchor
+/// with the checks of [`ConsolePinVerifier`] (ECDSA P-256/P-384, serverAuth), is valid at `now_s` and still at
+/// `now_s + margin_s`, and is valid for every name in `sans`. Anything else, bytes that are no certificate included,
+/// is `false`, never an error: the caller then issues a new leaf. The caller still checks the leaf is its stored key's.
+pub fn console_leaf_reusable(
+    der: &[u8],
+    sans: &[crate::cert::MgmtSan],
+    now_s: u64,
+    margin_s: u64,
+) -> bool {
+    let der = CertificateDer::from(der);
+    let (Ok(anchor), Ok(leaf)) = (
+        webpki::anchor_from_trusted_cert(&der),
+        webpki::EndEntityCert::try_from(&der),
+    ) else {
+        return false;
+    };
+    let Some(later) = now_s.checked_add(margin_s) else {
+        return false;
+    };
+    let valid_at = |s: u64| {
+        leaf.verify_for_usage(
+            CONSOLE_SIG_ALGS.all,
+            core::slice::from_ref(&anchor),
+            &[],
+            UnixTime::since_unix_epoch(core::time::Duration::from_secs(s)),
+            webpki::KeyUsage::required(EKU_SERVER_AUTH),
+            None,
+            None,
+        )
+        .is_ok()
+    };
+    let names = sans.iter().all(|s| {
+        let name = match s {
+            crate::cert::MgmtSan::Dns(d) => ServerName::try_from(d.as_str()).ok(),
+            crate::cert::MgmtSan::Ip(a) => Some(ServerName::IpAddress((*a).into())),
+        };
+        name.is_some_and(|n| leaf.verify_is_valid_for_subject_name(&n).is_ok())
+    });
+    valid_at(now_s) && valid_at(later) && names
+}
