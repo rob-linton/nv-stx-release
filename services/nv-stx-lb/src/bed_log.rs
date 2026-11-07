@@ -8,7 +8,9 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, PoisonError};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Instant, SystemTime};
 
 use nv_stx_telemetry::log::{Producer, encode_event};
@@ -74,10 +76,183 @@ impl SpoolFile {
     }
 }
 
-/// Where the process's `nvstx.log.v1` lines go (WP-D0-11 PR-3): stderr until [`LogSink::attach`] names the admitted
-/// stage spool, then its rotated log file. A write error drops the file and the lines go back to stderr.
+impl Write for SpoolFile {
+    /// One whole batch per call, so a rotation never splits a line.
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.append(buf)?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The lines one spool writer holds queued; a line past them is dropped and counted, never waited for.
+pub(crate) const QUEUE_LINES: usize = 8192;
+/// At most this many bytes go into one `write(2)` of a batch (plus the line that crosses it).
+const BATCH_BYTES: usize = 64 << 10;
+
+/// What a spool writer carries, for its loss report (SEAM-18 §3.4 and §3.14).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Lines {
+    /// `nv-stx.span.v1` lines: a drop counts in `nvstx_tel_spans_dropped_total`, reported as a coverage gap.
+    Spans,
+    /// `nvstx.log.v1` lines: a drop counts in `nvstx_tel_log_dropped_total{reason}` and a `log.gap` record follows.
+    Log,
+}
+
+impl Lines {
+    /// The loss report, written once the queue has drained again (so it has room), from the writer thread.
+    fn gap(self, dropped: u64, total: u64) {
+        match self {
+            Self::Spans => tracing::warn!(
+                dropped,
+                nvstx_tel_spans_dropped_total = total,
+                "spans.gap: span lines dropped (queue full); the trace coverage has a gap"
+            ),
+            Self::Log => tracing::warn!(
+                dropped,
+                nvstx_tel_log_dropped_total = total,
+                reason = "queue_full",
+                "log.gap: log lines dropped (queue full)"
+            ),
+        }
+    }
+}
+
+/// What [`LineWriter::send`] did with a line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Sent {
+    /// Queued for the writer thread.
+    Queued,
+    /// The queue was full: dropped and counted.
+    Dropped,
+    /// The writer stopped after a write error: nothing more reaches its file.
+    Closed,
+}
+
+enum Msg {
+    Line(Vec<u8>),
+    #[cfg(test)]
+    Sync(SyncSender<()>),
+}
+
+impl std::fmt::Debug for Msg {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Msg")
+    }
+}
+
+/// D36 (XO, 7 November 2026; nv-stx3's SEAM-18 ruling): the spool's span and log lines leave the serving task through
+/// a bounded queue to one writer thread, which writes everything queued in one `write(2)`. A full queue drops the line
+/// and counts it, so a request never waits on the spool file, and a write error never reaches a request
+/// (SEAM-18 INV-TEL-36). The same writer as storage's `pools::spool::LineWriter` (no service depends on another).
 #[derive(Debug)]
-pub(crate) struct LogSink(Mutex<Option<SpoolFile>>);
+pub(crate) struct LineWriter {
+    tx: SyncSender<Msg>,
+    dropped: Arc<AtomicU64>,
+}
+
+impl LineWriter {
+    /// Starts the writer thread `name` over `sink`, holding at most `queue` lines.
+    ///
+    /// # Errors
+    /// The thread cannot be spawned.
+    pub(crate) fn start<W: Write + Send + 'static>(
+        name: &str,
+        sink: W,
+        queue: usize,
+        lines: Lines,
+    ) -> io::Result<Self> {
+        let (tx, rx) = mpsc::sync_channel(queue);
+        let dropped = Arc::new(AtomicU64::new(0));
+        let counter = Arc::clone(&dropped);
+        std::thread::Builder::new()
+            .name(name.to_owned())
+            .spawn(move || {
+                if let Err(e) = drain(&rx, sink, &counter, lines) {
+                    // the queue goes first, so a log writer's own warning falls back to stderr
+                    drop(rx);
+                    tracing::warn!(error = %e, ?lines, "lb: a spool write failed; this spool file is off");
+                }
+            })?;
+        Ok(Self { tx, dropped })
+    }
+
+    /// Queues one whole line (with its newline) without waiting.
+    pub(crate) fn send(&self, line: Vec<u8>) -> Sent {
+        match self.tx.try_send(Msg::Line(line)) {
+            Ok(()) => Sent::Queued,
+            Err(TrySendError::Full(_)) => {
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+                Sent::Dropped
+            }
+            Err(TrySendError::Disconnected(_)) => Sent::Closed,
+        }
+    }
+
+    /// Waits until every line queued before it is written (tests only).
+    #[cfg(test)]
+    pub(crate) fn sync(&self) {
+        sync_via(&self.tx);
+    }
+}
+
+#[cfg(test)]
+fn sync_via(tx: &SyncSender<Msg>) {
+    let (done, wait) = mpsc::sync_channel(1);
+    if tx.send(Msg::Sync(done)).is_ok() {
+        let _ = wait.recv();
+    }
+}
+
+/// The writer thread: one blocking receive, then whatever else is queued (up to [`BATCH_BYTES`]) in one write.
+fn drain<W: Write>(
+    rx: &Receiver<Msg>,
+    mut sink: W,
+    dropped: &AtomicU64,
+    lines: Lines,
+) -> io::Result<()> {
+    let mut buf = Vec::with_capacity(BATCH_BYTES);
+    let mut reported = 0u64;
+    while let Ok(first) = rx.recv() {
+        #[cfg(test)]
+        let mut synced = Vec::new();
+        let mut next = Some(first);
+        while let Some(m) = next {
+            match m {
+                Msg::Line(l) => buf.extend_from_slice(&l),
+                #[cfg(test)]
+                Msg::Sync(s) => synced.push(s),
+            }
+            next = if buf.len() < BATCH_BYTES {
+                rx.try_recv().ok()
+            } else {
+                None
+            };
+        }
+        if !buf.is_empty() {
+            sink.write_all(&buf)?;
+            buf.clear();
+        }
+        #[cfg(test)]
+        for s in synced {
+            let _ = s.send(());
+        }
+        let total = dropped.load(Ordering::Relaxed);
+        if total > reported {
+            lines.gap(total.saturating_sub(reported), total);
+            reported = total;
+        }
+    }
+    Ok(())
+}
+
+/// Where the process's `nvstx.log.v1` lines go (WP-D0-11 PR-3): stderr until [`LogSink::attach`] names the admitted
+/// stage spool, then its rotated log file through its [`LineWriter`]. After a write error the lines go back to stderr.
+#[derive(Debug)]
+pub(crate) struct LogSink(Mutex<Option<LineWriter>>);
 
 impl LogSink {
     pub(crate) const fn new() -> Self {
@@ -85,24 +260,41 @@ impl LogSink {
     }
 
     fn write_line(&self, line: &[u8]) {
-        let mut file = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(f) = file.as_mut() {
-            if f.append(line).is_ok() {
-                return;
+        let mut writer = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(w) = writer.as_ref() {
+            match w.send(line.to_vec()) {
+                Sent::Queued | Sent::Dropped => return,
+                Sent::Closed => *writer = None,
             }
-            *file = None;
         }
+        drop(writer);
         let _ = io::stderr().write_all(line);
     }
 
     /// Sends the following lines to the log file in `dir` (the admitted stage spool).
     ///
     /// # Errors
-    /// The spool cannot be opened; the lines stay on stderr.
+    /// The spool cannot be opened or its writer thread cannot start; the lines stay on stderr.
     pub(crate) fn attach(&self, dir: &Path) -> io::Result<()> {
         let f = SpoolFile::open(dir, LOG_FILE, LOG_FILE_CAP)?;
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(f);
+        let w = LineWriter::start("nvstx-lb-log", f, QUEUE_LINES, Lines::Log)?;
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(w);
         Ok(())
+    }
+
+    /// Waits until the queued lines are written (tests only; the lock is not held while waiting, since the writer
+    /// thread may log through this sink).
+    #[cfg(test)]
+    pub(crate) fn sync(&self) {
+        let tx = self
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .map(|w| w.tx.clone());
+        if let Some(tx) = tx {
+            sync_via(&tx);
+        }
     }
 }
 
@@ -167,6 +359,7 @@ mod tests {
                 "a PUT body ended early"
             );
         });
+        sink.sync();
         let text = fs::read_to_string(dir.join(LOG_FILE)).unwrap();
         let line = text.lines().next().unwrap();
         assert!(line.starts_with("{\"schema\":\"nvstx.log.v1\""), "{line}");

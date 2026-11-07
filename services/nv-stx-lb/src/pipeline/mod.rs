@@ -378,13 +378,32 @@ pub(crate) enum Streamed {
     Aborted,
 }
 
+/// A request's root as its connection minted and decided it: the `RequestId` (the trace ID) and the root's trace flags
+/// (SEAM-18 §3.14: decided once, at the root, by `bed_spans::SpanSink::root`, and carried in every envelope).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Root {
+    pub(crate) id: RequestId,
+    pub(crate) flags: TraceFlags,
+}
+
+impl Root {
+    /// A root whose trace is neither sampled nor forced.
+    #[cfg(test)]
+    pub(crate) fn unsampled(id: RequestId) -> Self {
+        Self {
+            id,
+            flags: TraceFlags::default(),
+        }
+    }
+}
+
 /// The `TraceContext` of a request the lb roots: its `RequestId` is the trace ID (SEAM-18 INV-TEL-45), namespace scope,
-/// not sampled, and the parent span is the lb's own root span ([`root_span_id`]), so a receiver's span names the lb's
-/// span as its parent (SEAM-18 §3.13: `parent_span_id` is the sender's current span).
-fn root_trace(request_id: &RequestId) -> [u8; 32] {
+/// the root's sampling `flags`, and the parent span is the lb's own root span ([`root_span_id`]), so a receiver's span
+/// names the lb's span as its parent (SEAM-18 §3.13: `parent_span_id` is the sender's current span).
+fn root_trace(request_id: &RequestId, flags: TraceFlags) -> [u8; 32] {
     // SEAM-18 INV-TEL-45: the root trace ID of an external request is its RequestId, minted by the lb
     TraceContext {
-        flags: TraceFlags::default(),
+        flags,
         scope: TraceScope::Namespace,
         trace_id: *request_id.as_bytes(),
         parent_span_id: root_span_id(request_id),
@@ -421,7 +440,7 @@ impl<C: MonotonicClock> Pipeline<C> {
         &self,
         conn: &ConnFacts,
         head: &[u8],
-        request_id: RequestId,
+        root: Root,
         deadline: Deadline,
         last: bool,
         body: &mut R,
@@ -429,7 +448,7 @@ impl<C: MonotonicClock> Pipeline<C> {
         let mut counted = counted::Counted::new(body);
         // boxed to keep the request future's size bounded (clippy large_futures)
         let mut answer =
-            Box::pin(self.answer_counted(conn, head, request_id, deadline, last, &mut counted))
+            Box::pin(self.answer_counted(conn, head, root, deadline, last, &mut counted))
                 .await;
         // T1-37 r5: 8 of a 64 MiB PUT c32 run's requests ended `transport` at the client with nothing in the lb's log.
         // A body left unread (the client still sending when the lb answers and closes) or a 5xx is logged with how far
@@ -452,7 +471,7 @@ impl<C: MonotonicClock> Pipeline<C> {
             let emit = || {
                 tracing::warn!(
                     listener = crate::serve::LB_S3_NAME,
-                    req = %request_id,
+                    req = %root.id,
                     op = ?answer.op,
                     stage = answer.stage.name(),
                     status = answer.response.status,
@@ -479,11 +498,15 @@ impl<C: MonotonicClock> Pipeline<C> {
         &self,
         conn: &ConnFacts,
         head: &[u8],
-        request_id: RequestId,
+        root: Root,
         deadline: Deadline,
         last: bool,
         body: &mut counted::Counted<'_, R>,
     ) -> Answer {
+        let Root {
+            id: request_id,
+            flags: trace_flags,
+        } = root;
         let unparsed_head_only = head.starts_with(b"HEAD ");
         let refuse = |code: ErrorCode, target: ErrorTarget, stage: Stage, keep_alive: bool| {
             let response = self
@@ -712,7 +735,7 @@ impl<C: MonotonicClock> Pipeline<C> {
             // SEAM-08 INV-RPC-01: the envelope scope is the SNI binding's, never the Host label's
             scope: ep.scope.clone(),
             deadline,
-            trace: root_trace(&request_id),
+            trace: root_trace(&request_id, trace_flags),
             config_generation: self.config_generation,
         };
         let fetch = MetaCredentialFetch {

@@ -35,17 +35,17 @@
 //! beyond the class, the counts and the timing.
 
 use std::cell::RefCell;
-use std::io::Write;
 use std::path::Path;
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
 use std::time::Instant;
 
 use nv_stx_rpc::proto;
 use nv_stx_rpc::status::RpcStatus;
-use nv_stx_telemetry::trace::TraceContext;
+use nv_stx_telemetry::sampling::Sampler;
+use nv_stx_telemetry::trace::{TraceContext, TraceFlags};
 use nv_stx_types::id::RequestId;
 
-use crate::pools::spool::{SpoolFile, spool_dir};
+use crate::pools::spool::{LineWriter, Lines, QUEUE_LINES, SpoolFile, spool_dir};
 
 /// The span file in the storage spool directory.
 pub(crate) const SPAN_FILE: &str = "span.v1.jsonl";
@@ -68,6 +68,25 @@ pub(crate) fn op_of(target: Option<&proto::exec::target_identity::Kind>) -> &'st
         Some(Kind::Principal(_)) => "principal",
         None => "unknown",
     }
+}
+
+/// Storage's sampler: it honours the root's decision in the envelope's trace flags and keeps its own failed Dispatches
+/// up to the per-second cap (SEAM-18 §3.14).
+static SAMPLER: Sampler = Sampler::new();
+
+/// Whole seconds since the first span decision (the caps' clock).
+fn now_s() -> u64 {
+    static T0: OnceLock<Instant> = OnceLock::new();
+    T0.get_or_init(Instant::now).elapsed().as_secs()
+}
+
+/// Whether the Dispatch on `env`, answered with `answer`, is recorded: the root sampled it or development forces it,
+/// or it failed and the second's error cap has room. A malformed trace counts as unsampled.
+pub(crate) fn keep(env: &proto::Envelope, answer: &proto::ResponseEnvelope) -> bool {
+    let flags =
+        TraceContext::decode(&env.trace).map_or_else(|_| TraceFlags::default(), |t| t.flags);
+    let failed = RpcStatus::from_wire(answer.status) != Some(RpcStatus::Ok);
+    SAMPLER.keep(flags, failed, now_s())
 }
 
 /// One span line (no newline) for the Dispatch on `env`, answered with `answer` after `duration_ns`.
@@ -280,18 +299,21 @@ fn hex(b: &[u8]) -> String {
         })
 }
 
-/// The span sink: unattached until the pool is hosted, then a bounded spool file.
+/// The span sink: unattached until the pool is hosted, then a bounded spool file behind its writer thread (D36: the
+/// serving thread only queues the line; a full queue drops it and counts it, SEAM-18 INV-TEL-36).
 #[derive(Debug, Default)]
 pub(crate) struct ExecSpans {
-    file: OnceLock<Mutex<Option<SpoolFile>>>,
+    writer: OnceLock<LineWriter>,
 }
 
 impl ExecSpans {
     /// Opens the span file in the spool of the pool at `mount`. A failure is logged and spans stay off.
     pub(crate) fn attach(&self, mount: &Path) {
-        match SpoolFile::open(&spool_dir(mount), SPAN_FILE, SPAN_FILE_CAP) {
-            Ok(f) => {
-                if self.file.set(Mutex::new(Some(f))).is_ok() {
+        let started = SpoolFile::open(&spool_dir(mount), SPAN_FILE, SPAN_FILE_CAP)
+            .and_then(|f| LineWriter::start("nvstx-spool-span", f, QUEUE_LINES, Lines::Spans));
+        match started {
+            Ok(w) => {
+                if self.writer.set(w).is_ok() {
                     tracing::info!(file = ?spool_dir(mount).join(SPAN_FILE), "storage: exec spans to the spool");
                 }
             }
@@ -301,15 +323,25 @@ impl ExecSpans {
         }
     }
 
-    /// Writes one line; a write error turns spans off for the rest of the process.
+    /// Whether spans are recorded at all (before attach, or never on a production build, nothing is formatted).
+    pub(crate) fn attached(&self) -> bool {
+        self.writer.get().is_some()
+    }
+
+    /// Queues one line without waiting; a full queue drops it (counted), and after a write error spans are off.
     pub(crate) fn record(&self, line: &str) {
-        let Some(m) = self.file.get() else { return };
-        let Ok(mut g) = m.lock() else { return };
-        if let Some(f) = g.as_mut()
-            && let Err(e) = f.write_all(format!("{line}\n").as_bytes())
-        {
-            tracing::warn!(error = %e, "storage: a span write failed; spans are off");
-            *g = None;
+        let Some(w) = self.writer.get() else { return };
+        let mut l = Vec::with_capacity(line.len() + 1);
+        l.extend_from_slice(line.as_bytes());
+        l.push(b'\n');
+        let _ = w.send(l);
+    }
+
+    /// Waits until the queued lines are written (tests only).
+    #[cfg(test)]
+    pub(crate) fn sync(&self) {
+        if let Some(w) = self.writer.get() {
+            w.sync();
         }
     }
 }
@@ -380,6 +412,7 @@ mod tests {
         spans.record(&l); // not attached yet: dropped, never an error
         spans.attach(&mount);
         spans.record(&l);
+        spans.sync();
         let text = std::fs::read_to_string(spool_dir(&mount).join(SPAN_FILE)).unwrap();
         assert_eq!(text, format!("{l}\n"));
         let _ = std::fs::remove_dir_all(&mount);

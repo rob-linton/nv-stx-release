@@ -44,13 +44,15 @@ use std::fmt;
 use std::future::Future;
 use std::io;
 use std::path::Path;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use nv_stx_telemetry::TraceFlags;
+use nv_stx_telemetry::sampling::Sampler;
 use nv_stx_types::id::RequestId;
 
-use crate::bed_log::SpoolFile;
+use crate::bed_log::{LineWriter, Lines, QUEUE_LINES, SpoolFile};
 
 /// The span file in the lb's spool directory.
 pub(crate) const SPAN_FILE: &str = "span.v1.jsonl";
@@ -195,29 +197,54 @@ pub(crate) fn child_line(request: &RequestId, c: &Child, start_unix_ns: u64) -> 
     )
 }
 
-/// Where the lb's spans go: nowhere until [`SpanSink::attach`] names the admitted stage spool.
+/// Whole seconds since the first sampling decision (the sampler caps' clock).
+fn now_s() -> u64 {
+    static T0: OnceLock<Instant> = OnceLock::new();
+    T0.get_or_init(Instant::now).elapsed().as_secs()
+}
+
+/// Where the lb's spans go: nowhere until [`SpanSink::attach`] names the admitted stage spool, then its span file
+/// behind a writer thread (D36: the request only queues its line; a full queue drops it, counted).
 #[derive(Debug)]
-pub(crate) struct SpanSink(Mutex<Option<SpoolFile>>);
+pub(crate) struct SpanSink {
+    writer: OnceLock<LineWriter>,
+    sampler: Sampler,
+}
 
 impl SpanSink {
     pub(crate) const fn new() -> Self {
-        Self(Mutex::new(None))
+        Self {
+            writer: OnceLock::new(),
+            sampler: Sampler::new(),
+        }
     }
 
     /// Sends the following spans to the span file in `dir` (the admitted stage spool), and opens a collector for every
     /// request from then on ([`collect`]).
     ///
     /// # Errors
-    /// The spool cannot be opened; no span is written.
+    /// The spool cannot be opened or its writer thread cannot start; no span is written.
     pub(crate) fn attach(&self, dir: &Path) -> io::Result<()> {
         let f = SpoolFile::open(dir, SPAN_FILE, SPAN_FILE_CAP)?;
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(f);
+        let w = LineWriter::start("nvstx-lb-span", f, QUEUE_LINES, Lines::Spans)?;
+        self.writer
+            .set(w)
+            .map_err(|_| io::Error::other("the span spool is already attached"))?;
         ON.store(true, Ordering::Relaxed);
         Ok(())
     }
 
+    /// The root's trace flags for a new request (SEAM-18 §3.14), decided once and carried to storage in its envelopes:
+    /// with the admitted stage spool attached (the dev trust domain), `dev_forced`, every span recorded; otherwise the
+    /// head draw at 1,000 ppm within 50 sampled roots per second.
+    pub(crate) fn root(&self, request: &RequestId) -> TraceFlags {
+        self.sampler
+            .root(request.as_bytes(), self.writer.get().is_some(), now_s())
+    }
+
     /// Records one answered request that took `took` from its head's first byte, and after a [`CHILD_SPAN_OPS`]
-    /// operation's line its `children`, in one append.
+    /// operation's line its `children`, as one queued write, if its trace is kept: the root sampled or forced it
+    /// (`flags`), or it ended in an error and the second's error cap has room.
     #[allow(
         clippy::disallowed_methods,
         reason = "SEAM-18 span start is the producer's wall clock, informational, as the bed log's `ts`; SEAM-06 TrustedTime is not wired to the bed spool"
@@ -225,14 +252,18 @@ impl SpanSink {
     pub(crate) fn record_answer<O: fmt::Debug>(
         &self,
         request: &RequestId,
+        flags: TraceFlags,
         op: Option<O>,
         took: Duration,
         http_status: u16,
         code: Option<&str>,
         children: &[Child],
     ) {
-        let mut file = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        let Some(f) = file.as_mut() else { return };
+        let Some(w) = self.writer.get() else { return };
+        let failed = code.is_some_and(|c| c != "OK");
+        if !self.sampler.keep(flags, failed, now_s()) {
+            return;
+        }
         let began = Instant::now().checked_sub(took);
         let start = SystemTime::now()
             .checked_sub(took)
@@ -250,9 +281,14 @@ impl SpanSink {
                 l.push('\n');
             }
         }
-        if f.append(l.as_bytes()).is_err() {
-            *file = None;
-            ON.store(false, Ordering::Relaxed);
+        let _ = w.send(l.into_bytes());
+    }
+
+    /// Waits until the queued spans are written (tests only).
+    #[cfg(test)]
+    pub(crate) fn sync(&self) {
+        if let Some(w) = self.writer.get() {
+            w.sync();
         }
     }
 }
@@ -300,8 +336,11 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("nvstx-lb-spans-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let sink = SpanSink::new();
+        let before = sink.root(&rid());
+        assert!(!before.dev_forced, "no spool: no development forcing");
         sink.record_answer(
             &rid(),
+            before,
             Some(Op::GetObject),
             Duration::from_micros(5),
             200,
@@ -311,14 +350,21 @@ mod tests {
         assert!(!dir.join(SPAN_FILE).exists(), "nothing before attach");
         sink.attach(&dir).unwrap();
         // a GET's collected classes are not written: its spool keeps one line per request
+        let flags = sink.root(&rid());
+        assert!(
+            flags.dev_forced,
+            "the stage spool (dev trust domain) forces every span"
+        );
         sink.record_answer(
             &rid(),
+            flags,
             Some(Op::GetObject),
             Duration::from_micros(5),
             200,
             Some("OK"),
             &[child("meta.resolve_read", 1)],
         );
+        sink.sync();
         let text = std::fs::read_to_string(dir.join(SPAN_FILE)).unwrap();
         assert_eq!(text.lines().count(), 1, "{text}");
         assert!(
@@ -504,6 +550,46 @@ mod tests {
         assert!(
             (3_000_000..6_000_000).contains(&off),
             "the finish starts about 4 ms after the root: {off} ns"
+    /// SEAM-18 §3.14 downstream of the root: an unsampled, unforced success is not written; the same request sampled,
+    /// or failed, is.
+    #[test]
+    fn an_unsampled_success_writes_no_span_and_a_sampled_or_failed_one_does() {
+        let dir = std::env::temp_dir().join(format!("nvstx-lb-spans-s-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sink = SpanSink::new();
+        sink.attach(&dir).unwrap();
+        let took = Duration::from_micros(5);
+        let sampled = TraceFlags {
+            sampled: true,
+            ..TraceFlags::default()
+        };
+        sink.record_answer(
+            &rid(),
+            TraceFlags::default(),
+            Some(Op::GetObject),
+            took,
+            200,
+            Some("OK"),
+        );
+        sink.record_answer(&rid(), sampled, Some(Op::GetObject), took, 200, Some("OK"));
+        sink.record_answer(
+            &rid(),
+            TraceFlags::default(),
+            Some(Op::GetObject),
+            took,
+            403,
+            Some("AUZ_DENIED"),
+        );
+        sink.sync();
+        let text = std::fs::read_to_string(dir.join(SPAN_FILE)).unwrap();
+        let statuses: Vec<&str> = text
+            .lines()
+            .map(|l| l.split("\"status\":").nth(1).unwrap())
+            .collect();
+        assert_eq!(
+            statuses,
+            ["\"200\"}", "\"403\",\"code\":\"AUZ_DENIED\"}"],
+            "{text}"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -314,7 +314,15 @@ fn answers_probed(
         for (sni, head) in reqs {
             let deadline = Deadline::after(Instant::now(), Duration::from_secs(5));
             out.push(
-                Box::pin(p.answer(&facts(sni), &head, mint(), deadline, false, &mut conn)).await,
+                Box::pin(p.answer(
+                    &facts(sni),
+                    &head,
+                    Root::unsampled(mint()),
+                    deadline,
+                    false,
+                    &mut conn,
+                ))
+                .await,
             );
         }
         let probed = Probed {
@@ -2088,8 +2096,15 @@ fn principal_create(inline: bool) {
                 for (rid, head) in reqs {
                     let deadline = Deadline::after(Instant::now(), Duration::from_secs(5));
                     out.push(
-                        Box::pin(p.answer(&facts(NAME), &head, rid, deadline, false, &mut conn))
-                            .await,
+                        Box::pin(p.answer(
+                            &facts(NAME),
+                            &head,
+                            Root::unsampled(rid),
+                            deadline,
+                            false,
+                            &mut conn,
+                        ))
+                        .await,
                     );
                 }
                 // the owner's Dispatch capability, verified as storage's kernel would (SEAM-14 §3.15 steps 1-7)
@@ -3665,6 +3680,25 @@ fn the_authority_and_acceptance_refusals_map_to_their_codes() {
 /// flags, version 1. Decoded by hand from the 32 bytes the acceptor received (SEAM-18 `trace-context.v1` layout), not
 /// by the lb's encoder; then through `TraceContext::decode`, the decoder storage's span line uses, whose parent must be
 /// the `span_id` of the lb's own span line (bed builds), so storage's span names the lb's span as its parent.
+#[test]
+fn root_trace_carries_the_roots_sampling_flags() {
+    let rid = RequestId::from_bytes([0x42; 16]).unwrap();
+    let sampled = TraceFlags {
+        sampled: true,
+        ..TraceFlags::default()
+    };
+    let forced = TraceFlags {
+        dev_forced: true,
+        ..TraceFlags::default()
+    };
+    assert_eq!(root_trace(&rid, TraceFlags::default())[1], 0);
+    assert_eq!(root_trace(&rid, sampled)[1], 1, "bit 0: sampled");
+    assert_eq!(root_trace(&rid, forced)[1], 2, "bit 1: dev_forced");
+    let decoded = TraceContext::decode(&root_trace(&rid, forced)).unwrap();
+    assert_eq!(decoded.flags, forced);
+    assert_eq!(&decoded.trace_id, rid.as_bytes());
+}
+
 #[test]
 fn root_trace_is_the_request_id_with_namespace_scope_the_lb_span_as_parent_no_flags() {
     let (a, d) = one("p-trace", world(), get_own());
@@ -6199,7 +6233,15 @@ fn answers_with_bodies(
             let mut conn = tokio::io::join(&body[..], Vec::new());
             let deadline = Deadline::after(Instant::now(), Duration::from_secs(5));
             out.push(
-                Box::pin(p.answer(&facts(NAME), &head, mint(), deadline, false, &mut conn)).await,
+                Box::pin(p.answer(
+                    &facts(NAME),
+                    &head,
+                    Root::unsampled(mint()),
+                    deadline,
+                    false,
+                    &mut conn,
+                ))
+                .await,
             );
         }
         let accepted = p.probe.accepted.lock().unwrap().clone();
