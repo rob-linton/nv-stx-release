@@ -5,12 +5,6 @@
 //! `schemas/formats/fixtures/host-journal/trust-policy-record.v1.vectors.txt`, from
 //! `tools/fixture-ref/dep_trust_record_ref.py`.
 
-// S6i-2 (open): the reprovision half (fold_history, the mgt.trust.reprovisioned record) lands before its route
-#![allow(
-    dead_code,
-    reason = "S6i-2's agent.admin.local route and C5 GET call these"
-)]
-
 use nv_stx_config::trust_record::{self as rec, RecordError, TrustRecord};
 use nv_stx_journal::frame::Frame;
 use nv_stx_package::TrustPolicy;
@@ -365,6 +359,7 @@ pub(crate) enum LatestFailure {
 
 impl LatestFailure {
     /// The GET's `unavailable_reason`.
+    #[allow(dead_code, reason = "S6i (open): the C5 GET half reads it")]
     pub(crate) fn reason(self) -> &'static str {
         match self {
             LatestFailure::Unreadable => "latest_record_unreadable",

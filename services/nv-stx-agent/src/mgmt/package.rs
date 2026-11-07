@@ -531,10 +531,6 @@ fn ensure_dir(d: &Path) -> io::Result<()> {
 }
 
 /// [`PackageHost::reprovision_trust`]'s answer (S1.6 S6-R27).
-#[allow(
-    dead_code,
-    reason = "S6i-2 (open): the agent.admin.local route reads it"
-)]
 pub(crate) enum Reprovision {
     /// In force: the `TrustView` body and its ETag.
     Done { body: Vec<u8>, tag: String },
@@ -958,10 +954,6 @@ impl PackageHost {
     /// key 2 gives, and when a record's generation cannot be read `over_unreadable` equals their count (the refusal
     /// names their seqs); then C4 ONE batch of the `0x8011` record and `mgt.trust.reprovisioned`, in force only once
     /// durable. Every refusal journals nothing.
-    #[allow(
-        dead_code,
-        reason = "S6i-2 (open): the agent.admin.local route calls it"
-    )]
     pub(crate) fn reprovision_trust(
         &self,
         root: (u32, u32),
