@@ -372,7 +372,11 @@ fn serve_session(exe: &Path, mut stream: std::os::unix::net::UnixStream) {
         }
     };
     match local_dev::launch(exe, &scratch) {
-        Ok(mut worker) => match local_dev::serve_dev_gate(&mut stream, &mut worker) {
+        // WP-D1-07 task 7: a worker that crashed or timed out is replaced by a fresh one from the same executable
+        // before the session's next dispatch, so one bad hook never wedges the session
+        Ok(mut worker) => match local_dev::serve_dev_gate(&mut stream, &mut worker, || {
+            local_dev::launch(exe, &scratch)
+        }) {
             Ok(end) => eprintln!("nv-stx-plugin dev --serve: session ended: {end:?}"),
             Err(e) => eprintln!("nv-stx-plugin dev --serve: session failed: {e:?}"),
         },
