@@ -1339,7 +1339,7 @@ writes the catalogue's value, and it is metadata beside the fixture, never in th
 | `publisher` | `{ id, display }` | yes | `id = "dev-local"` for unsigned development builds; never a fabricated publisher identity | [ARCH] publisher identity (DIST §2 L31); no fabricated publisher evidence (ADMIN §5.2 L196); `dev-local` value [PROPOSED] |
 | `execution_class` | enum `core`, `data-service`, `kms-service`, `management-service`, `product-service-provider`, `data-path-provider`, `processing-worker`, `auth-provider`, `integration-adapter`, `third-party-runtime`, `debug-tool`, `profile` | yes | Privilege class of the same native target | [ARCH] classes are privilege classes, not formats (MVP §4 L312; DIST §1 L21); enum values [PROPOSED] |
 | `target` | `{ triple, deployment_profile?, cpu_features[], glibc_max, kernel_min, os[], bsp[], doca?, cards[] }` | yes | `triple` is one of `aarch64-unknown-linux-gnu`, `x86_64-unknown-linux-gnu` (step 3); `deployment_profile` is `bluefield` or `generic-host`, absent = `bluefield` (step 3, 0.17); the (profile, triple) pair, the node's host class and the rest are checked against the node at step 5 (§3.28.2); a `generic-host` target carries no `cards` and no `doca` | [ARCH] CPU/Linux/BSP/ABI checks (MVP §4 L310; ADMIN §1.3 L72); profile and triple [ARCH] (MVP §24 L1775), mechanism [PROPOSED, D35 item 2] |
-| `abi` | `{ sdk?, worker_rpc?, provider_abi?, mgmt_api?, supervisor? }` | yes | Versions checked against the installed host/services | [ARCH] (ADMIN §5.2 L196) |
+| `abi` | `{ sdk?, worker_rpc?, provider_abi?, mgmt_api?, supervisor? }` | yes | Versions checked at step 6 against the inventory of the verification's ABI basis (§3.15 "ABI basis"; #1126, lane nv-stx3) | [ARCH] (ADMIN §5.2 L196, L200) |
 | `entrypoints` | `[{ name, path, kind: service\|worker\|tool }]` | per kind | Executables; `path` must be a `0555` file | [PROPOSED] |
 | `units` | `[{ unit, path, sha256 }]` | data-service, third-party | Unit text shipped with the release (§3.5) | [PROPOSED] |
 | `files` | `[{ path, size, sha256, mode, encoding, stored_size?, stored_sha256? }]` | yes | Complete file inventory | [ARCH] payload digests (DIST §2 L32) |
@@ -1456,10 +1456,6 @@ its DM-CBE and JSON encodings; this seam owns its meaning and text form (the Art
 `ArtifactKind` (OD-DEP-09) is declared and encoded in SEAM-02 §3.7c (`nv-stx-types::artifact`, re-exported by
 `nv-stx-package`); SEAM-19 keeps its meaning and the set of kinds (0.19, nv-stx's ruling for nv-stx4's WP-D1-03 task 2
 slice 3a; no rename, no wire change) [PROPOSED].
-
-[PROPOSED] (#1126, lane nv-stx3) §3.14 manifest field table, row `abi` (today L1332: "Versions checked against the installed host/services | [ARCH] (ADMIN §5.2 L196)"), replace the notes cell with:
-
-| `abi` | `{ sdk?, worker_rpc?, provider_abi?, mgmt_api?, supervisor? }` | yes | Versions checked at step 6 against the inventory of the verification's ABI basis (§3.15 "ABI basis") | [ARCH] (ADMIN §5.2 L196, L200) |
 
 ### 3.15 Signatures, trust policy and verification
 
@@ -1593,7 +1589,7 @@ Verification steps, in order; each failure stops verification with the listed co
 | 3 | Manifest core schema (`schemas/formats/artifact-manifest.v1.schema.json`), plus the `extension` object and the `privileges` field against SEAM-16's `schemas/records/ext-package-manifest.v1.schema.json` (SEAM-16 §3.6 V3); `extension_version` supported; no unknown required field, `required_features` entry, critical `extensions` entry, hook, capability or profile; a `units[]` name other than `.service`, `.socket`, `.slice` or `.path` (so no systemd timer, CT-DEP-48). Since 0.18 both verifiers run the SEAM-16 half for a `plugin` or `provider` artifact as SEAM-16 0.10 §3.6 V3 states it (`privileges` and a present `extension` against the schema, then any `required_features` entry and any critical `extensions` entry refused); other kinds keep `privileges = {}`, checked at step 8 | ✔ | ✔ | `DEP_MANIFEST_UNKNOWN_REQUIRED` |
 | 4 | Every file digest; whole-artifact digest equals the reserved expected digest; the build-record binding (below) | ✔ | ✔ | `DEP_ARTIFACT_DIGEST_MISMATCH` |
 | 5 | Target: the (profile, triple) pair, the node's facts and host class, the profile match (§3.28.2, 0.17); triple, CPU features ⊆ node features, `glibc_max` ≤ node glibc, `kernel_min` ≤ node kernel, OS/BSP, SKU, DOCA, every version read strictly ("Version facts" below, 0.32); every ELF entrypoint's `e_machine` is the triple's, and its highest `DT_VERNEED` `GLIBC_` version is at most the node's glibc and the manifest's and build record's `glibc_max` | ✔ | ✔ | `DEP_TARGET_MISMATCH` |
-| 6 | ABI versions against the installed host and services | ✔ | ✔ | `DEP_ABI_INCOMPATIBLE` |
+| 6 | ABI versions against the inventory of the policy's ABI basis: at staging (upload completion) the platform release's host ABIs; at installation the installed host and services ("ABI basis" below; #1126) | ✔ | ✔ | `DEP_ABI_INCOMPATIBLE` |
 | 7 | Dependencies present and admitted, or supplied, at exact digests | ✔ | ✔ | `DEP_DEPENDENCY_MISSING` |
 | 8 | Privilege ceiling for the class, then resources. For an artifact carrying an `extension` object (`artifact_kind` `plugin` or `provider`, SEAM-16 §3.4.2), SEAM-16's extension checks V8 (extension part), V9, V10, V11 and V12 run here in that order and are the privilege-ceiling check (SEAM-16 §3.6); for any other `artifact_kind`, `privileges` must lie within the ceiling of its `execution_class`, and a `.path` trigger unit is within only the `core` kind's ceiling (0.9, INV-DEP-49, CT-DEP-48). V8's extension part (SEAM-16 §3.6.1, 0.19) reads only the `DT_NEEDED` names row 9's bounded capture already holds and the first four decoded bytes of every file, so it adds no bound. Then resources must fit the staging budget and preset | ✔ | ✔ | `EXT_PACKAGE_REJECTED` with a SEAM-16 subcode (extension artifacts); `DEP_PRIVILEGE_EXCEEDED` (other kinds only); `DEP_PRESET_UNFIT` |
 | 9 | Source-only content (`.crate`, `.rs`, `Cargo.toml`, source tree), build hooks, install scripts, an entrypoint that is not an ELF; and, read from the entrypoint's bytes (never the build record) within a bounded capture (the first 256 KiB plus `PT_DYNAMIC` of at most 64 KiB, no second full copy): a `PT_INTERP` other than `/lib/ld-linux-aarch64.so.1`, a `DT_NEEDED` interpreter runtime (`libpython*`, `libperl*`, `libruby*`, `libnode*`, `liblua*`, `libtcl*`, `libjvm*`), or a dynamic section that is malformed or lies outside that capture (refused, never skipped). Every artifact kind, `third-party-runtime` included: such a runtime is built without an embedded interpreter (0.9, INV-DEP-10, CT-DEP-48) | reject | reject | `DEP_SOURCE_ARTIFACT_REJECTED` |
@@ -1660,30 +1656,24 @@ available trust evidence; an unsigned offline bundle is admissible only in devel
 ADMIN §1.3 L74). An artifact installed or restored during node recovery still needs current cluster admission
 before it serves product requests [ARCH] (MKT §16 L712; CPD §1 L49).
 
-[PROPOSED] (#1126, lane nv-stx3) §3.15 verification table, row 6 (today L1565: "ABI versions against the installed host and services"), replace with:
+**ABI basis** (#1126, lane nv-stx3; nv-stx ruling R2). [ARCH] Upload completion is verified staging only, and
+execution needs a separately authorised installation (ADMIN §5.2 L200); the same verifier serves both modes (ADMIN
+§5.2 L196). So step 6 reads one of two inventories, named by the verification policy (`VerificationPolicy.abi_basis`;
+every caller states it, there is no default) [PROPOSED]:
 
-| 6 | ABI versions against the inventory of the policy's ABI basis: at staging (upload completion) the platform release's host ABIs; at installation the installed host and services | ✔ | ✔ | `DEP_ABI_INCOMPATIBLE` |
+| Basis | When | Inventory step 6 reads | Wire name |
+|---|---|---|---|
+| `PlatformRelease` | Staging: the upload complete path (SEAM-17 §3.14.2), which is inert | The host ABIs the nv-stx release defines, by `abi` key: `mgmt_api` (SEAM-17 §5 `MGMT_API_ABI`) and `worker_rpc` (SEAM-16 §3.4.2: `"<rpc_version>.0"` from `nv-stx-extension-api::nvwk::RPC_VERSION`) | `platform_release` |
+| `InstalledHost` | Installation (`/v1/system/plugin-installations`, `/v1/system/service-upgrades`, core upgrades) | `PlatformFacts.installed_abis`: the agent binary's ABIs, plus `worker_rpc` only when a worker host (nv-stx-storage with the extension host, the data-service release) is installed | `installed_host` |
 
-[PROPOSED] (#1126, lane nv-stx3) New §3.15 paragraph "ABI basis" after the table:
-
-> **ABI basis.** [ARCH] Upload completion is verified staging only, and execution needs a separately authorised
-> installation (ADMIN §5.2 L200); the same verifier serves both modes (ADMIN §5.2 L196). So step 6 reads one of two
-> inventories, named by the verification policy (`VerificationPolicy.abi_basis`; every caller states it, there is no
-> default) [PROPOSED]:
->
-> | Basis | When | Inventory step 6 reads | Wire name |
-> |---|---|---|---|
-> | `PlatformRelease` | Staging: the upload complete path (SEAM-17 §3.14.2), which is inert | The host ABIs the nv-stx release defines, by `abi` key: `mgmt_api` (SEAM-17 §5 `MGMT_API_ABI`) and `worker_rpc` (SEAM-16 §3.4.2: `"<rpc_version>.0"` from `nv-stx-extension-api::nvwk::RPC_VERSION`) | `platform_release` |
-> | `InstalledHost` | Installation (`/v1/system/plugin-installations`, `/v1/system/service-upgrades`, core upgrades) | `PlatformFacts.installed_abis`: the agent binary's ABIs, plus `worker_rpc` only when a worker host (nv-stx-storage with the extension host, the data-service release) is installed | `installed_host` |
->
-> Installation re-checks every declared `abi` key against the installed host and refuses `DEP_ABI_INCOMPATIBLE` when
-> no compatible host is installed; a missing host is never "nothing to check" (fail closed, INV-DEP-12). A key the
-> selected inventory lacks refuses on either basis. The `0x8030` record does not carry the basis (its payload bytes are
-> unchanged); the served upload view names it (SEAM-17 §3.14.2). Until the agent has an installation route, the
-> installation half is the verifier policy (`AbiBasis::InstalledHost`) and the agent's `installed_host_abis()`, which
-> detects no worker host in this build. Golden coverage: reference `tools/fixture-ref/nvx.py` v12, run key
-> `abi_basis`, files `abis-platform-release.json` and `platform-fixture-worker-host.json`, golden `plugin-worker-rpc`
-> (CT-DEP-11).
+Installation re-checks every declared `abi` key against the installed host and refuses `DEP_ABI_INCOMPATIBLE` when
+no compatible host is installed; a missing host is never "nothing to check" (fail closed, INV-DEP-12). A key the
+selected inventory lacks refuses on either basis. The `0x8030` record does not carry the basis (its payload bytes are
+unchanged); the served upload view names it (SEAM-17 §3.14.2). Until the agent has an installation route, the
+installation half is the verifier policy (`AbiBasis::InstalledHost`) and the agent's `installed_host_abis()`, which
+detects no worker host in this build. Golden coverage: reference `tools/fixture-ref/nvx.py` v12, run key
+`abi_basis`, files `abis-platform-release.json` and `platform-fixture-worker-host.json`, golden `plugin-worker-rpc`
+(CT-DEP-11).
 
 ### 3.16 Core-only package
 

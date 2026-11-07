@@ -116,6 +116,7 @@ crates/nv-stx-extension-api/   L2, #![forbid(unsafe_code)], portable
                        derived-output grants use SEAM-14's nv_stx_auth::grant::DestinationGrantId (0x00D8 `gt`)
   src/provider_channel.rs  nvpv/1 frame and message codec (pure, no I/O), so nv-stx-agent can drive provider
                        processes without linking nv-stx-extension (§3.19.5)
+  src/nvwk.rs          the nvwk version (RPC_VERSION), the one source (#1126)
   src/class.rs         ExtensionClass, HostingMode, ExecutionProfile, ProcessingProfile
   src/hooks.rs         HookId registry, HookDescriptor, HookMode, FailurePolicy, GateOutcome
   src/plan.rs          PipelinePlan, PlanStep, PlanOperation, PlanRef (0.14; the empty plan is PlanRef::Empty)
@@ -178,8 +179,6 @@ agent already links. Plugins depend
 only on `nv-stx-plugin-sdk` and `-macros` [ARCH] same public SDK, no private first-party path (MKT §1 L25; PDE §7
 L153); the crate-edge form of that rule is [PROPOSED]. Every enforcement point carries
 `// SEAM-16 INV-EXT-NN: reason`.
-
-[PROPOSED] (#1126, lane nv-stx3) §3.1 crate layout, `nv-stx-extension-api` line: add `src/nvwk.rs  the nvwk version (RPC_VERSION), the one source`.
 
 ### 3.2 Extension classes, hosting modes and processing profiles
 
@@ -434,7 +433,7 @@ Core fields this seam relies on (definitions and checks are SEAM-19's):
 | `name`, `version` (`[a-z0-9-]{1,64}`, SemVer 2.0), `release_id`, `publisher` (`id = "dev-local"` for unsigned development builds) | `package.name`, `package.version`, `package.publisher` (`local`) | `(publisher, name, version)` unique per artifact digest; production requires the expected signer/issuer policy [ARCH] (DIST §2 L31, L37); `dev-local` admissible only under a current `development_epoch` (SEAM-19 step 10) | as cited; `dev-local` [PROPOSED] (SEAM-19) |
 | `artifact_kind`, `execution_class` | - (derived from `class`) | Must agree with `extension.class` (mapping below; checked in V10) | [PROPOSED] (SEAM-19 OD-DEP-09) |
 | `target` (`triple`, `cpu_features[]`, `glibc_max`, `kernel_min`, `os[]`, `bsp[]`, `doca?`, `cards[]`) | `target.triple`, `target.cpu_features`, `target.glibc_min`, `target.kernel`/`bsp`/`doca` ranges | Checked against the card by SEAM-19 step 5 (`DEP_TARGET_MISMATCH`); this seam additionally requires `doca` when any file or native dependency links a DOCA library, `kernel_min` when a file needs a kernel interface beyond the glibc/POSIX baseline, and non-empty `bsp[]` for every `native-mapped`, `remote` or `brokered-native` package [PROPOSED] | [ARCH] single target and CPU/Linux/BSP/ABI checks (DIST §1 L17; CPD intro L19; ADMIN §1.3 L72) |
-| `abi` (`sdk?`, `worker_rpc?`, `provider_abi?`, `mgmt_api?`, `supervisor?`) | `abi.worker_rpc`, `abi.provider_c_abi`, `abi.rust_link` | `worker_rpc` = the `nvwk` `{min, max}` range negotiated in `HELLO` (§3.12.3). While `nvwk` has one version, the manifest carries it as SEAM-19's single `abi_version` string `"<rpc_version>.0"` (min = max; `nvwk/1` ⇒ `"1.0"`, the author's `sdk-abi = "1"` plus `".0"`), which step 6 matches exactly; a range form is a SEAM-19 manifest-schema change, made when a second `nvwk` version exists (0.11, nv-stx4's D4) [PROPOSED]; `provider_abi` = `{major, min_minor}` of §3.19.4 for `CAbiModule`; checked by SEAM-19 step 6 (`DEP_ABI_INCOMPATIBLE`). `StaticLinked` providers ship inside the data-service release, so their Rust link identity is that release's `build` record | [ARCH] versioned RPC/C ABI, matching-build Rust (MVP §4 L304) |
+| `abi` (`sdk?`, `worker_rpc?`, `provider_abi?`, `mgmt_api?`, `supervisor?`) | `abi.worker_rpc`, `abi.provider_c_abi`, `abi.rust_link` | `worker_rpc` = the `nvwk` `{min, max}` range negotiated in `HELLO` (§3.12.3). While `nvwk` has one version, the manifest carries it as SEAM-19's single `abi_version` string `"<rpc_version>.0"` (min = max; `nvwk/1` ⇒ `"1.0"`, the author's `sdk-abi = "1"` plus `".0"`), which step 6 matches exactly; a range form is a SEAM-19 manifest-schema change, made when a second `nvwk` version exists (0.11, nv-stx4's D4) [PROPOSED]. (#1126, lane nv-stx3) The `nvwk` version has one source, `nv-stx-extension-api::nvwk::RPC_VERSION` (manifest form `nvwk::MANIFEST_ABI_VERSION`, key `nvwk::MANIFEST_ABI_KEY`); the broker re-exports it (`nv-stx-extension::rpc::RPC_VERSION`) and nv-stx-agent reads it for the platform release's host ABIs (SEAM-19 §3.15 "ABI basis"). `nv-stx-plugin-sdk-rt::RPC_VERSION` (L5p, no first-party edge) and `nv-stx-plugin pack`/`check` (no linkage edge) keep their own value and are held to it by tests (`nvwk_version_agrees`, `pack` `worker_rpc_is_the_one_nvwk_version`, `check` `the_admitted_sdk_abi_is_the_one_nvwk_version`) [PROPOSED]; `provider_abi` = `{major, min_minor}` of §3.19.4 for `CAbiModule`; checked by SEAM-19 step 6 (`DEP_ABI_INCOMPATIBLE`). `StaticLinked` providers ship inside the data-service release, so their Rust link identity is that release's `build` record | [ARCH] versioned RPC/C ABI, matching-build Rust (MVP §4 L304) |
 | `entrypoints[]`, `files[]` (`path`, `size`, `sha256`, `mode` `0444`/`0555`, `encoding`) | `components[]` | Payload and dependency digests listed [ARCH] (DIST §2 L32); bounded package layout enforced [ARCH] (ADMIN §1.3 L72); no unlisted file is executable or loaded [PROPOSED] | as tagged |
 | `dependencies[]` (exact digests) | - | SEAM-19 step 7 (`DEP_DEPENDENCY_MISSING`); models and signature feeds are pinned here | [ARCH] (DIST §4 L119; MKT §9 L493) |
 | `resources` (`memory_bytes`, `memlock_bytes`, `cpu_milli`, `hugepages_2m`, `disk_bytes`, `workers?`) | `resources.{memory_bytes, cpu_millis, pinned_bytes}` | Requests capped by ceilings; worker-only extras are `extension.worker_resources` | [ARCH] (MKT §5 L188; DIST §2 L32) |
@@ -566,15 +565,6 @@ pub struct StateSchemaId { pub name: String, pub version: u16 }        // name [
 
 [ARCH] A Cargo `.crate`, a checkout, an `.rlib`, install scripts or a mutable build command are never a
 package (ADMIN §5.2 L196; PDE §5 L105; DIST §1 L9, L23); the card runs no Cargo or compiler (PDE §5 L105).
-
-[PROPOSED] (#1126, lane nv-stx3) §3.4.2 field table, row `abi`, append to the `worker_rpc` sentence:
-
-> The `nvwk` version has one source, `nv-stx-extension-api::nvwk::RPC_VERSION` (manifest form
-> `nvwk::MANIFEST_ABI_VERSION`, key `nvwk::MANIFEST_ABI_KEY`); the broker re-exports it
-> (`nv-stx-extension::rpc::RPC_VERSION`) and nv-stx-agent reads it for the platform release's host ABIs (SEAM-19
-> §3.15 "ABI basis"). `nv-stx-plugin-sdk-rt::RPC_VERSION` (L5p, no first-party edge) and `nv-stx-plugin pack`/`check`
-> (no linkage edge) keep their own value and are held to it by tests (`nvwk_version_agrees`, `pack`
-> `worker_rpc_is_the_one_nvwk_version`, `check` `the_admitted_sdk_abi_is_the_one_nvwk_version`) [PROPOSED].
 
 ### 3.5 Package payload layout
 

@@ -418,7 +418,7 @@ pub enum AuditPosition {
 [PROPOSED] (#1103, lane nv-stx3) **Envelope.** action = MGT audit_code 10 (system.console_bindings.create).
 
 - claim_class is 3, target is console_binding, and request_id is empty (as in the other agent J1 events).
-- idempotency_digest (field 15) = SHA-256(principal 16 bytes || Idempotency-Key bytes). Please confirm this (actor, key) form or name another.
+- idempotency_digest (field 15) = SHA-256(principal 16 bytes || Idempotency-Key bytes), the (actor, key) form the code writes (open for the SEAM-18 owner to confirm).
 
 ### 3.6 Audit event-kind registry
 
