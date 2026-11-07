@@ -68,22 +68,24 @@ pub(crate) struct Values {
 
 /// The key path of the per-namespace whole-object GET digest switch.
 #[cfg(feature = "bed-config-source")]
-pub(crate) const GET_WHOLE_DIGEST_OFF_KEY: &str = "namespace_profiles.get_whole_digest_off";
+pub(crate) const GET_WHOLE_DIGEST_ON_KEY: &str = "namespace_profiles.get_whole_digest_on";
 
-/// At most this many namespaces in [`GET_WHOLE_DIGEST_OFF_KEY`] (a bound on a list read at start).
+/// At most this many namespaces in [`GET_WHOLE_DIGEST_ON_KEY`] (a bound on a list read at start).
 #[cfg(feature = "bed-config-source")]
-pub(crate) const MAX_GET_WHOLE_DIGEST_OFF: usize = 1024;
+pub(crate) const MAX_GET_WHOLE_DIGEST_ON: usize = 1024;
 
-/// PILOT (XO, 7 November 2026; the SEAM-05 owner nv-stx's ruling (b)): the per-namespace profile switches storage
-/// applies. Accepted only in a `bed-config-source` build; every other build refuses it as an unknown key (exit 78).
+/// PILOT (XO, 7 November 2026; the operator's "faster than MinIO" directive, item B2): the per-namespace profile
+/// switches storage applies. Accepted only in a `bed-config-source` build; every other build refuses it as an unknown
+/// key (exit 78).
 #[cfg(feature = "bed-config-source")]
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct NamespaceProfiles {
-    /// The namespaces (SEAM-02 canonical text) whose whole-object GET skips the version's `payload_sha256` check
-    /// (switch OFF; the per-record CRC-32C still verifies every byte). Every other namespace checks it (ON, the default).
+    /// The namespaces (SEAM-02 canonical text) whose whole-object GET also checks the version's `payload_sha256`
+    /// (switch ON). Every other namespace skips it (OFF, the default since B2); the per-record CRC-32C still verifies
+    /// every byte before it is sent.
     #[serde(default)]
-    get_whole_digest_off: Vec<String>,
+    get_whole_digest_on: Vec<String>,
 }
 
 /// The SEAM-19 bootstrap `topology.site`, `topology.rack` and `topology.server` keys (SEAM-11 owns their meaning).
@@ -195,10 +197,10 @@ pub(crate) struct StorageConfig {
     /// PILOT: `[metadata] bed_plain_pools`, every pool a plain directory (see `Metadata`).
     #[cfg(feature = "bed-config-source")]
     pub(crate) bed_plain_pools: bool,
-    /// PILOT: the namespaces whose whole-object GET skips the `payload_sha256` check ([`GET_WHOLE_DIGEST_OFF_KEY`]);
-    /// empty (the default) checks it in every namespace.
+    /// PILOT: the namespaces whose whole-object GET also checks the `payload_sha256` ([`GET_WHOLE_DIGEST_ON_KEY`]);
+    /// empty (the default) skips it in every namespace.
     #[cfg(feature = "bed-config-source")]
-    pub(crate) get_whole_digest_off: std::collections::BTreeSet<nv_stx_types::id::NamespaceId>,
+    pub(crate) get_whole_digest_on: std::collections::BTreeSet<nv_stx_types::id::NamespaceId>,
     /// The effective-config generation.
     pub(crate) generation: u64,
 }
@@ -498,16 +500,16 @@ fn parse_inner(
         .map(|p| normalized_absolute(p, BED_SOURCE_KEY))
         .transpose()?;
     #[cfg(feature = "bed-config-source")]
-    let get_whole_digest_off = {
-        let off = &v.namespace_profiles.get_whole_digest_off;
-        if off.len() > MAX_GET_WHOLE_DIGEST_OFF {
-            return Err(field(GET_WHOLE_DIGEST_OFF_KEY, "at most 1024 namespaces"));
+    let get_whole_digest_on = {
+        let on = &v.namespace_profiles.get_whole_digest_on;
+        if on.len() > MAX_GET_WHOLE_DIGEST_ON {
+            return Err(field(GET_WHOLE_DIGEST_ON_KEY, "at most 1024 namespaces"));
         }
-        off.iter()
+        on.iter()
             .map(|s| {
                 nv_stx_types::id::NamespaceId::parse_text(s).map_err(|_| {
                     field(
-                        GET_WHOLE_DIGEST_OFF_KEY,
+                        GET_WHOLE_DIGEST_ON_KEY,
                         "each must be a namespace ID in its canonical text",
                     )
                 })
@@ -527,7 +529,7 @@ fn parse_inner(
         #[cfg(feature = "bed-config-source")]
         bed_plain_pools: v.metadata.bed_plain_pools,
         #[cfg(feature = "bed-config-source")]
-        get_whole_digest_off,
+        get_whole_digest_on,
         generation: eff.generation,
     })
 }

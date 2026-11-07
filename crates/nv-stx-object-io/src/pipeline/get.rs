@@ -80,6 +80,7 @@ use nv_stx_types::context::RequestContext;
 use nv_stx_types::generation::ExecutionGeneration;
 use nv_stx_types::id::{InternalGenerationId, ManifestId, RecordId, SecurityDomainId};
 use nv_stx_types::processing::ReleaseState;
+use nv_stx_types::profile::TrustClass;
 use nv_stx_types::{ByteRange, PublicVersionSelector, VersionKind};
 
 use super::engine::{GetRequest, VersionSelector, admit_get, bind_store_scope};
@@ -665,6 +666,19 @@ pub enum WholeDigest {
     Skip,
 }
 
+/// The digest mode a GET uses: the caller's request, forced to [`WholeDigest::Verify`] for a confidential namespace,
+/// which may never turn it off (the SEAM-05 owner's B2 condition, 7 November 2026). A baseline build stores no
+/// confidential object (PUT refuses the trust class, SEAM-02 INV-DM-11); this keeps the rule fail-closed if one is
+/// ever read. Object Lock COMPLIANCE and an end-to-end-digest profile have no representation yet; the change that adds
+/// either one adds it here.
+pub(crate) fn whole_digest_for(trust: TrustClass, requested: WholeDigest) -> WholeDigest {
+    // SEAM-05 INV-IO-12: G-digest, the one choke point for the whole-object digest mode; a profile that may never skip it is forced to Verify here
+    match trust {
+        TrustClass::TrustedInfrastructure => requested,
+        TrustClass::ConfidentialNamespace => WholeDigest::Verify,
+    }
+}
+
 /// The GET engine: a metadata snapshot source, the GET's host pool and one shared read path.
 pub struct GetEngine<M> {
     meta: M,
@@ -976,6 +990,8 @@ impl<M: SnapshotSource> GetEngine<M> {
         req: &GetRequest,
         whole_digest: WholeDigest,
     ) -> Result<Plan, GetError> {
+        // Every entry point (`get`, `get_with`, `get_held`) plans here, so the digest rule is applied once for all
+        let whole_digest = whole_digest_for(ctx.profile().trust_class, whole_digest);
         let view = match req.version {
             VersionSelector::Current => {
                 snap.resolve(&ObjectSelector {
@@ -1311,33 +1327,40 @@ pub struct GetSession {
     ended: bool,
 }
 
-/// The whole-object SHA-256 of one GET on its own thread (XO ruling of 6 November 2026, option (c)): it hashes record
-/// k+1 while the consumer sends record k. One thread and two capacity-1 channels per GET, nothing per record (D36
-/// rule (a)). Each record moves to the hasher and back, so a lease is never shared; the last record comes back with
-/// the digest, and the session withholds it unless the digest matches (SEAM-05 INV-IO-12). A session that holds a
-/// record at the hasher holds one lease more than its read-ahead (the pool's sizing, nv-stx-storage `GET_POOL`).
+/// The whole-object SHA-256 of one GET off the consumer's thread (XO ruling of 6 November 2026, option (c)): record k+1
+/// is hashed while the consumer sends record k. Each record moves to the hasher and back, so a lease is never shared;
+/// the last record comes back with the digest, and the session withholds it unless the digest matches (SEAM-05
+/// INV-IO-12). A session that holds a record at the hasher holds one lease more than its read-ahead (the pool's sizing,
+/// nv-stx-storage `GET_POOL`).
 ///
-/// The two capacity-1 channels are one slot each way under a mutex: a condvar wakes the thread, a [`tokio::sync::Notify`]
-/// wakes the session. Neither allocates per record, which a queue's growing block list could.
+/// The hashing runs on [`HashPool`], a fixed set of threads started once per process (MASTER_PLAN S6.10): a GET starts
+/// no thread. Before it, each GET spawned its own `get-sha256` thread (b1, 7 November 2026: 7,606 `clone3` over 7,102
+/// GETs, about ten more thread-lifecycle syscalls each, and CPU outside the storage threads' count). The GET's SHA-256
+/// context lives in its slot, so any pool thread can hash its next record, and a pool thread never waits on a GET: it
+/// hashes one queued record and moves on. That is also why the runtime's blocking pool is not used: a hasher parked
+/// there for a whole GET could fill its 64 threads and starve the `block_in_place` reads the hashers wait for.
+///
+/// Nothing allocates per record (D36 rule (a)): the slot is one record each way under a mutex, a
+/// [`tokio::sync::Notify`] wakes the session, and the pool's queue is a preallocated bounded channel.
 struct Hasher {
     slot: Arc<HashSlot>,
+    pool: &'static HashPool,
 }
 
 struct HashSlot {
     state: std::sync::Mutex<HashState>,
-    /// Wakes the thread: a record is in `inbox`, or the slot closed.
-    to_thread: std::sync::Condvar,
     /// Wakes the session: a record is in `outbox`, or the slot closed.
     back: tokio::sync::Notify,
 }
 
-#[derive(Default)]
 struct HashState {
     /// The record to hash, and whether it is the object's last.
     inbox: Option<(VerifiedLease, bool)>,
     /// The hashed record, with the whole-object digest after the last.
     outbox: Option<(VerifiedLease, Option<[u8; 32]>)>,
-    /// Either side has gone: the session ended or was dropped, or the thread ended.
+    /// The GET's running SHA-256; taken by the pool thread that hashes a record, put back with it, consumed by the last.
+    ctx: Option<Context>,
+    /// Either side has gone: the session ended or was dropped, or a pool thread failed on its record.
     closed: bool,
 }
 
@@ -1350,90 +1373,141 @@ impl HashSlot {
 
     fn close(&self) {
         self.lock().closed = true;
-        self.to_thread.notify_one();
+        self.back.notify_one();
+    }
+
+    /// One record's turn on a pool thread: hash it and hand it back. A closed slot, or an unclaimed record still in
+    /// `outbox` (never overwritten), closes the slot and drops the record, so its lease returns to the pool (SEAM-05
+    /// INV-IO-39).
+    fn hash_one(&self) {
+        let (v, last, mut ctx) = {
+            let mut g = self.lock();
+            if g.closed {
+                return;
+            }
+            let Some((v, last)) = g.inbox.take() else {
+                return;
+            };
+            let ctx = g.ctx.take();
+            (v, last, ctx)
+        };
+        if let Some(c) = ctx.as_mut() {
+            c.update(v.view());
+        }
+        // a context missing before the last record yields no digest: the session then fails the GET (fail closed)
+        let digest = if last {
+            ctx.take()
+                .and_then(|c| <[u8; 32]>::try_from(c.finish().as_ref()).ok())
+        } else {
+            None
+        };
+        {
+            let mut g = self.lock();
+            if g.closed || g.outbox.is_some() {
+                g.closed = true;
+            } else {
+                g.ctx = ctx;
+                g.outbox = Some((v, digest));
+            }
+        }
         self.back.notify_one();
     }
 }
 
-/// Closes the slot when the thread ends, however it ends, so a session waiting for a record is woken to fail.
-struct ThreadEnd(Arc<HashSlot>);
+/// The process's hashing threads: started on the first GET that needs one, never more, and kept for the process.
+struct HashPool {
+    queue: std::sync::mpsc::SyncSender<Arc<HashSlot>>,
+}
 
-impl Drop for ThreadEnd {
+/// One queued record per live hashed GET at most, so the queue is sized well above any session count the read pool
+/// (`GET_POOL`) admits; a full queue fails that GET (`give` returns `false`) rather than block the async thread.
+const HASH_QUEUE: usize = 4096;
+
+static HASH_POOL: std::sync::OnceLock<Option<HashPool>> = std::sync::OnceLock::new();
+
+/// Closes a slot whose record a pool thread was hashing when it unwound, so its session is woken to fail.
+struct JobGuard<'a>(&'a HashSlot, bool);
+
+impl Drop for JobGuard<'_> {
     fn drop(&mut self) {
-        self.0.close();
+        if !self.1 {
+            self.0.close();
+        }
+    }
+}
+
+impl HashPool {
+    /// Half the CPUs, between 2 and 32 threads; `None` when the OS gives no thread (GETs then hash in place).
+    fn start() -> Option<Self> {
+        let cpus = std::thread::available_parallelism().map_or(2, std::num::NonZeroUsize::get);
+        let threads = (cpus / 2).clamp(2, 32);
+        let (queue, rx) = std::sync::mpsc::sync_channel::<Arc<HashSlot>>(HASH_QUEUE);
+        let rx = Arc::new(std::sync::Mutex::new(rx));
+        let mut started = 0usize;
+        for i in 0..threads {
+            let rx = Arc::clone(&rx);
+            let spawned = std::thread::Builder::new()
+                .name(format!("get-sha256-{i}"))
+                .spawn(move || {
+                    loop {
+                        let job = rx
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .recv();
+                        let Ok(slot) = job else {
+                            return;
+                        };
+                        let mut guard = JobGuard(&slot, false);
+                        slot.hash_one();
+                        guard.1 = true;
+                    }
+                });
+            if spawned.is_ok() {
+                started = started.saturating_add(1);
+            }
+        }
+        (started > 0).then_some(Self { queue })
     }
 }
 
 impl Hasher {
-    /// The hasher's thread, or `None` when the OS refuses one (the caller then hashes in place).
+    /// A slot on the process's hashing pool, or `None` when the pool has no thread (the caller then hashes in place).
     fn start() -> Option<Self> {
+        let pool = HASH_POOL.get_or_init(HashPool::start).as_ref()?;
         let slot = Arc::new(HashSlot {
-            state: std::sync::Mutex::new(HashState::default()),
-            to_thread: std::sync::Condvar::new(),
+            state: std::sync::Mutex::new(HashState {
+                inbox: None,
+                outbox: None,
+                ctx: Some(Context::new(&SHA256)),
+                closed: false,
+            }),
             back: tokio::sync::Notify::new(),
         });
-        let end = ThreadEnd(Arc::clone(&slot));
-        std::thread::Builder::new()
-            .name("get-sha256".into())
-            .spawn(move || {
-                let slot = &end.0;
-                let mut ctx = Some(Context::new(&SHA256));
-                // ends when the session closes the slot (the GET ended or was dropped); a record still in the slot is
-                // dropped with it, so its lease returns to the pool (SEAM-05 INV-IO-39)
-                loop {
-                    let (v, last) = {
-                        let mut g = slot.lock();
-                        loop {
-                            if g.closed {
-                                return;
-                            }
-                            if let Some(item) = g.inbox.take() {
-                                break item;
-                            }
-                            g = slot
-                                .to_thread
-                                .wait(g)
-                                .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        }
-                    };
-                    let mut digest = None;
-                    if let Some(c) = ctx.as_mut() {
-                        c.update(v.view());
-                    }
-                    if last && let Some(c) = ctx.take() {
-                        digest = <[u8; 32]>::try_from(c.finish().as_ref()).ok();
-                    }
-                    {
-                        let mut g = slot.lock();
-                        // an unclaimed record still in `outbox` is never overwritten: the slot closes (ThreadEnd)
-                        if g.closed || g.outbox.is_some() {
-                            return;
-                        }
-                        g.outbox = Some((v, digest));
-                    }
-                    slot.back.notify_one();
-                }
-            })
-            .ok()?;
-        Some(Self { slot })
+        Some(Self { slot, pool })
     }
 
-    /// Hands a record to the thread; `false` when the thread has gone (the record is dropped, its lease returned).
-    /// One record is in flight at a time: a record still in either slot means the session lost track of one, so the
-    /// slot closes and the GET fails rather than overwrite it.
+    /// Hands a record to the pool; `false` when the slot has closed or the queue refused it (the record is dropped,
+    /// its lease returned). One record is in flight at a time: a record still in either slot means the session lost
+    /// track of one, so the slot closes and the GET fails rather than overwrite it.
     fn give(&self, v: VerifiedLease, last: bool) -> bool {
         {
             let mut g = self.slot.lock();
             if g.closed || g.inbox.is_some() || g.outbox.is_some() {
                 g.closed = true;
                 drop(g);
-                self.slot.to_thread.notify_one();
                 self.slot.back.notify_one();
                 return false;
             }
             g.inbox = Some((v, last));
         }
-        self.slot.to_thread.notify_one();
+        if self.pool.queue.try_send(Arc::clone(&self.slot)).is_err() {
+            let mut g = self.slot.lock();
+            g.closed = true;
+            drop(g.inbox.take());
+            drop(g);
+            self.slot.back.notify_one();
+            return false;
+        }
         true
     }
 
