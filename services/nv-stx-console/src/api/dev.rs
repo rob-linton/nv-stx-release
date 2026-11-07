@@ -11,6 +11,12 @@
 //!   session's pinned cards (target confinement, §3.20.1: another card is `CON_TARGET_MISMATCH`). A missing or
 //!   expired session is the concealed 404. Each record is durable before the 201, numbered 1, 2, … in the session,
 //!   and starts unreconciled: reconciliation with the card's recovered host audit waits for the channel.
+//! - `POST /dev/v1/sessions/{ds}/builds`, `GET …/builds`, `GET …/builds/{seq}`, `POST …/builds/{seq}/cancel`
+//!   (console session): SEAM-17 §3.18.5's `D/builds` create/list/detail/cancel. A build is keyed by (`ds`, `seq`)
+//!   and carries its produced `artifact_digest` once it has one (SEAM-23 names artifacts by digest only). The create
+//!   records a `requested` build of one package and profile, durable before the 201; the off-card runner (WP-D1-05,
+//!   `cargo xtask dist`) moves it on. Cancel turns `requested` or `running` into `cancelled` (a repeat answers the
+//!   same record); a succeeded or failed build is `ERR_OPERATION_NOT_CANCELLABLE`.
 //!
 //! Only the `pdk` role serves `/dev/v1` (SEAM-23 role table; OD-CON-25 (a)); any other role answers the concealed
 //! 404. Interim (PR body): no `start`/`stop`/`reset`/`reseed` yet: `start` pins each card's `development_epoch` from
@@ -29,7 +35,8 @@ use serde::{Deserialize, Serialize};
 use super::enroll::{Items, json, now_ms, parse, store_answer, valid_action};
 use super::{Answer, Console, entropy};
 use crate::store::{
-    DevSession, DevSessionState, Enrollment, OsAction, OsActionKind, ROLE_PDK, Rec,
+    BuildProfile, BuildState, DevBuild, DevSession, DevSessionState, Enrollment, OsAction,
+    OsActionKind, ROLE_PDK, Rec,
 };
 
 /// The session collection.
@@ -52,6 +59,8 @@ const DEFAULT_TTL_S: u64 = 28_800;
 const TTL_S: std::ops::RangeInclusive<u64> = 60..=86_400;
 /// The OS-action collection under a session.
 pub(crate) const OS_ACTIONS_SUFFIX: &str = "/os-actions";
+/// Builds per session.
+const MAX_BUILDS: usize = 256;
 /// OS actions per session.
 const MAX_OS_ACTIONS: usize = 1024;
 /// A unit name's length.
@@ -373,6 +382,229 @@ pub(crate) fn os_actions(ds: &str, console: &Console) -> Answer {
     }) {
         Ok(Some(items)) => json(200, &Items { items }),
         Ok(None) => Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None),
+        Err(_) => Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None),
+    }
+}
+
+/// A `D/builds` path under `/dev/v1/sessions/{ds}`.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum BuildPath<'a> {
+    /// `…/builds`.
+    Collection(&'a str),
+    /// `…/builds/{seq}`.
+    Item(&'a str, u32),
+    /// `…/builds/{seq}/cancel`.
+    Cancel(&'a str, u32),
+}
+
+/// `seq`: 1-10 ASCII digits without a leading zero.
+fn seq(s: &str) -> Option<u32> {
+    (!s.is_empty() && s.len() <= 10 && s.bytes().all(|b| b.is_ascii_digit()) && !s.starts_with('0'))
+        .then(|| s.parse().ok())
+        .flatten()
+}
+
+/// Parses a `D/builds` target, or `None`.
+pub(crate) fn build_path(target: &str) -> Option<BuildPath<'_>> {
+    let rest = target.strip_prefix(DEV_SESSIONS_PATH)?.strip_prefix('/')?;
+    let (ds, rest) = rest.split_once("/builds")?;
+    if ds.is_empty() || ds.contains('/') {
+        return None;
+    }
+    match rest {
+        "" => Some(BuildPath::Collection(ds)),
+        r => {
+            let r = r.strip_prefix('/')?;
+            match r.split_once('/') {
+                None => seq(r).map(|n| BuildPath::Item(ds, n)),
+                Some((n, "cancel")) => seq(n).map(|n| BuildPath::Cancel(ds, n)),
+                Some(_) => None,
+            }
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BuildRequest {
+    package: String,
+    profile: BuildProfile,
+}
+
+#[derive(Debug, Serialize)]
+struct BuildView {
+    session_id: String,
+    seq: u32,
+    package: String,
+    profile: BuildProfile,
+    state: BuildState,
+    artifact_digest: Option<String>,
+    created_at: Option<Rfc3339Millis>,
+    finished_at: Option<Rfc3339Millis>,
+}
+
+fn build_view(x: &DevBuild) -> BuildView {
+    BuildView {
+        session_id: x.session.clone(),
+        seq: x.seq,
+        package: x.package.clone(),
+        profile: x.profile,
+        state: x.state,
+        artifact_digest: x.artifact_digest.clone(),
+        created_at: Rfc3339Millis::from_unix_millis(x.created_unix_ms),
+        finished_at: x.finished_unix_ms.and_then(Rfc3339Millis::from_unix_millis),
+    }
+}
+
+/// A Cargo package name: 1-64 bytes of `[A-Za-z0-9_-]`, starting with a letter.
+fn valid_package(p: &str) -> bool {
+    (1..=64).contains(&p.len())
+        && p.bytes().next().is_some_and(|b| b.is_ascii_alphabetic())
+        && p.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
+/// `POST /dev/v1/sessions/{ds}/builds`.
+pub(crate) async fn create_build(
+    ds: &str,
+    body: &[u8],
+    session: &VerifiedSession,
+    console: &Arc<Console>,
+) -> Answer {
+    if !pdk(console) {
+        return Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None);
+    }
+    let Some(req) = parse::<BuildRequest>(body).filter(|r| valid_package(&r.package)) else {
+        return Answer::Problem(err::ERR_MALFORMED_MESSAGE, None);
+    };
+    let (c, ds, by, now) = (
+        Arc::clone(console),
+        ds.to_owned(),
+        session.principal_id.to_text(),
+        now_ms(),
+    );
+    let done = tokio::task::spawn_blocking(move || {
+        c.store.transact(|e: &Enrollment| {
+            if e.session(&ds).filter(|x| live(x, now)).is_none() {
+                return Err(err::ERR_CONCEALED_NOT_FOUND);
+            }
+            let n = e.builds.iter().filter(|b| b.session == ds).count();
+            if n >= MAX_BUILDS {
+                return Err(err::ERR_LIMIT_EXCEEDED);
+            }
+            let rec = DevBuild {
+                session: ds.clone(),
+                seq: u32::try_from(n + 1).map_err(|_| err::ERR_LIMIT_EXCEEDED)?,
+                package: req.package,
+                profile: req.profile,
+                state: BuildState::Requested,
+                artifact_digest: None,
+                requested_by: by,
+                created_unix_ms: now,
+                finished_unix_ms: None,
+            };
+            let answer = build_view(&rec);
+            Ok((vec![Rec::Build(rec)], answer))
+        })
+    })
+    .await;
+    match done {
+        Ok(Ok(v)) => {
+            tracing::info!(
+                f.dev_session_id = %v.session_id,
+                f.seq = v.seq,
+                f.principal_id = %session.principal_id.to_text(),
+                "console: development build requested"
+            );
+            json(201, &v)
+        }
+        Ok(Err(e)) => store_answer(e, |code| Answer::Problem(code, None)),
+        Err(_) => Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None),
+    }
+}
+
+/// `GET /dev/v1/sessions/{ds}/builds`.
+pub(crate) fn builds(ds: &str, console: &Console) -> Answer {
+    if !pdk(console) {
+        return Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None);
+    }
+    match console.store.read(|e| {
+        e.session(ds).map(|_| {
+            e.builds
+                .iter()
+                .filter(|b| b.session == ds)
+                .map(build_view)
+                .collect::<Vec<_>>()
+        })
+    }) {
+        Ok(Some(items)) => json(200, &Items { items }),
+        Ok(None) => Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None),
+        Err(_) => Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None),
+    }
+}
+
+/// `GET /dev/v1/sessions/{ds}/builds/{seq}`.
+pub(crate) fn build(ds: &str, n: u32, console: &Console) -> Answer {
+    if !pdk(console) {
+        return Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None);
+    }
+    match console.store.read(|e| {
+        e.builds
+            .iter()
+            .find(|b| b.session == ds && b.seq == n)
+            .map(build_view)
+    }) {
+        Ok(Some(v)) => json(200, &v),
+        Ok(None) => Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None),
+        Err(_) => Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None),
+    }
+}
+
+/// `POST /dev/v1/sessions/{ds}/builds/{seq}/cancel`.
+pub(crate) async fn cancel_build(
+    ds: &str,
+    n: u32,
+    session: &VerifiedSession,
+    console: &Arc<Console>,
+) -> Answer {
+    if !pdk(console) {
+        return Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None);
+    }
+    let (c, ds, now) = (Arc::clone(console), ds.to_owned(), now_ms());
+    let done = tokio::task::spawn_blocking(move || {
+        c.store.transact(|e: &Enrollment| {
+            let Some(b) = e.builds.iter().find(|b| b.session == ds && b.seq == n) else {
+                return Err(err::ERR_CONCEALED_NOT_FOUND);
+            };
+            match b.state {
+                BuildState::Cancelled => Ok((Vec::new(), build_view(b))),
+                BuildState::Succeeded | BuildState::Failed => {
+                    Err(err::ERR_OPERATION_NOT_CANCELLABLE)
+                }
+                BuildState::Requested | BuildState::Running => {
+                    let rec = DevBuild {
+                        state: BuildState::Cancelled,
+                        finished_unix_ms: Some(now),
+                        ..b.clone()
+                    };
+                    let answer = build_view(&rec);
+                    Ok((vec![Rec::Build(rec)], answer))
+                }
+            }
+        })
+    })
+    .await;
+    match done {
+        Ok(Ok(v)) => {
+            tracing::info!(
+                f.dev_session_id = %v.session_id,
+                f.seq = v.seq,
+                f.principal_id = %session.principal_id.to_text(),
+                "console: development build cancelled"
+            );
+            json(200, &v)
+        }
+        Ok(Err(e)) => store_answer(e, |code| Answer::Problem(code, None)),
         Err(_) => Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None),
     }
 }
