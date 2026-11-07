@@ -374,7 +374,8 @@ pub(crate) struct TrustHistory {
     /// The highest generation any record gives: a corrupt record whose key 2 decodes counts, at the higher of its
     /// key 2 and its key 1 policy's generation when that policy parses.
     pub(crate) highest: Option<u64>,
-    /// The class of the highest-generation record whose policy parses (C2).
+    /// The class of the highest-generation record whose policy parses AND whose class this build admits (C2, as
+    /// nv-stx ruled on #1249 MED-2: a fixture-class record in a non-bed journal never pins the class).
     pub(crate) class: Option<nv_stx_package::PolicyClass>,
     /// The journal seqs of the records whose generation cannot be read, ascending.
     pub(crate) unreadable: Vec<u64>,
@@ -382,10 +383,15 @@ pub(crate) struct TrustHistory {
     pub(crate) latest: Option<(u64, Option<LatestFailure>)>,
 }
 
-/// Folds every `0x8011` frame (S6-R27 C1); `admissible` is the agent's admissibility rule.
+/// Folds every `0x8011` frame (S6-R27 C1, C2); `admissible` is the agent's admissibility rule for a whole policy
+/// (it names the latest record's failure) and `class_admissible` its rule for a class alone, the only filter on C2's
+/// class: a record of an inadmissible class, valid or salvaged, never pins it, while C1 still counts its generation.
+/// C2 never takes the whole-policy rule, so a future non-class term (an expiry, a key window) can never drop a
+/// production record from C2 and open a downgrade (nv-stx's condition 1).
 pub(crate) fn fold_history<'a>(
     frames: impl IntoIterator<Item = &'a Frame>,
     admissible: impl Fn(&TrustPolicy) -> bool,
+    class_admissible: impl Fn(nv_stx_package::PolicyClass) -> bool,
 ) -> TrustHistory {
     let mut h = TrustHistory::default();
     // (generation, class) of the highest record whose class is known
@@ -414,6 +420,7 @@ pub(crate) fn fold_history<'a>(
             Some(g) => {
                 h.highest = Some(h.highest.map_or(g, |x| x.max(g)));
                 if let Some(c) = class
+                    && class_admissible(c)
                     && classed.is_none_or(|(cg, _)| g >= cg)
                 {
                     classed = Some((g, c));
@@ -563,15 +570,18 @@ mod tests {
             frame(2, 0x0100, b"not a trust record".to_vec()),
             frame(3, RECORD_TYPE, g5),
         ];
-        let h = fold_history(&frames, |_| true);
+        let h = fold_history(&frames, |_| true, |_| true);
         assert_eq!(h.highest, Some(6));
         assert_eq!(h.class, Some(p6.policy_class));
         assert!(h.unreadable.is_empty());
         assert_eq!(h.latest, Some((3, None)));
-        let h = fold_history(&frames, |_| false);
+        let h = fold_history(&frames, |_| false, |_| true);
         assert_eq!(h.latest, Some((3, Some(LatestFailure::Inadmissible))));
         assert_eq!(h.highest, Some(6));
-        assert_eq!(fold_history(&[], |_| true), TrustHistory::default());
+        assert_eq!(
+            fold_history(&[], |_| true, |_| true),
+            TrustHistory::default()
+        );
     }
 
     /// #1249 review MED-3: a corrupt record whose key 2 decodes counts at its generation (never in `unreadable`); a
@@ -589,14 +599,14 @@ mod tests {
             frame(2, RECORD_TYPE, b"\xff\x00".to_vec()),
             frame(3, RECORD_TYPE, g6),
         ];
-        let h = fold_history(&frames, |_| true);
+        let h = fold_history(&frames, |_| true, |_| true);
         assert_eq!(h.highest, Some(6));
         assert_eq!(h.class, Some(p6.policy_class));
         assert_eq!(h.unreadable, vec![2]);
         assert_eq!(h.latest, Some((3, Some(LatestFailure::Unreadable))));
         // a record whose generation cannot be read as the latest is `Unreadable` too, and adds nothing to `highest`
         let frames = [frame(7, RECORD_TYPE, b"\xa0".to_vec())];
-        let h = fold_history(&frames, |_| true);
+        let h = fold_history(&frames, |_| true, |_| true);
         assert_eq!(
             (h.highest, h.class, h.unreadable, h.latest),
             (
@@ -627,7 +637,7 @@ mod tests {
                 *b = decayed;
             }
             assert!(decode_trust_record(&bad, 1).is_err());
-            let h = fold_history(&[frame(1, RECORD_TYPE, bad)], |_| true);
+            let h = fold_history(&[frame(1, RECORD_TYPE, bad)], |_| true, |_| true);
             assert_eq!(h.highest, Some(want), "key 2 read as {decayed}");
             assert_eq!(h.class, Some(p6.policy_class));
             assert!(h.unreadable.is_empty());

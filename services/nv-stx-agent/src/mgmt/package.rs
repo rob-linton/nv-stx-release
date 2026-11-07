@@ -523,8 +523,14 @@ pub(crate) async fn trust_update_route<S: AsyncRead + Unpin>(
 /// Whether the agent may verify under `policy`: never a `fixture`-class policy, except in a build with the sealed
 /// test feature `bed-probe-root`, whose bed reads the policy from its state root.
 fn admissible_policy(policy: &TrustPolicy) -> bool {
+    class_admissible(policy.policy_class)
+}
+
+/// Whether this build may verify under a policy of `class`, the class half of [`admissible_policy`] and the only
+/// filter on a reprovision's C2 class (nv-stx's ruling on #1249 MED-2, condition 1).
+fn class_admissible(class: nv_stx_package::PolicyClass) -> bool {
     // SEAM-19 INV-DEP-52: no card accepts a fixture policy; dropped, production verification refuses at step 10
-    cfg!(feature = "bed-probe-root") || policy.acceptable_on_card()
+    cfg!(feature = "bed-probe-root") || class != nv_stx_package::PolicyClass::Fixture
 }
 
 /// Creates `d` 0750 if absent; it must then be a directory, never a symlink.
@@ -962,9 +968,9 @@ impl PackageHost {
 
     /// `POST /local/v1/trust/reprovision` after the socket's checks (S1.6 S6-R27): node-root `root` (gid, pid)
     /// replaces the trust policy with `json` whatever the latest `0x8011` record says. In order: the policy parses
-    /// and is admissible; C2 its class is the class of the highest readable record (any admissible class when no
-    /// record's class can be read); C1 its generation is strictly greater than the highest generation any record's
-    /// key 2 gives, and when a record's generation cannot be read `over_unreadable` equals their count (the refusal
+    /// and is admissible; C2 its class is the class of the highest record whose policy parses and whose class this
+    /// build admits (any admissible class when there is none; a fixture-class record never pins it); C1 its
+    /// generation is strictly greater than the highest generation any record gives, and when a record's generation cannot be read `over_unreadable` equals their count (the refusal
     /// names their seqs); then C4 ONE batch of the `0x8011` record and `mgt.trust.reprovisioned`, in force only once
     /// durable. Every refusal journals nothing.
     pub(crate) fn reprovision_trust(
@@ -1008,7 +1014,7 @@ impl PackageHost {
                 return refuse(mgt::MGT_LOCAL_PERSIST_FAILED, None);
             };
             // S6-R27 C1: every 0x8011 record, not only the latest
-            let h = tr::fold_history(journal.frames(), admissible_policy);
+            let h = tr::fold_history(journal.frames(), admissible_policy, class_admissible);
             // S6-R27 C2: no class change through recovery either
             if h.class.is_some_and(|c| c != next.policy_class) {
                 return refuse(mgt::MGT_FIELD_INVALID, Some("policy_class"));
