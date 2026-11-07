@@ -37,8 +37,8 @@ use nv_stx_rpc::exec::client::ResolvedHead;
 use nv_stx_rpc::proto;
 use nv_stx_rpc::proto::exec as px;
 use nv_stx_s3::adapter::{
-    BodyValidator, ContentRange, Framing, ParsedRequest, S3Error, S3ProtocolAdapter as _,
-    S3Response, SuccessOutcome,
+    BodyValidator, ContentRange, Framing, ParsedRequest, ReceivedDigest, S3Error,
+    S3ProtocolAdapter as _, S3Response, SuccessOutcome,
 };
 use nv_stx_s3::op::{
     Conditions, IfMatch, OperationArgs, PayloadMode, RangeSpec, S3OperationId,
@@ -1038,7 +1038,7 @@ impl<C: MonotonicClock> Pipeline<C> {
         mut left: Option<u64>,
         declared: u64,
         mut sink: Sink<'_>,
-    ) -> Result<([u8; 16], [u8; 32], u32), S3Error> {
+    ) -> Result<([u8; 16], ReceivedDigest, u32), S3Error> {
         let body_at = Instant::now();
         let mut md5 = Md5Lane::spawn();
         let mut window = Vec::with_capacity(INLINE_WINDOW);

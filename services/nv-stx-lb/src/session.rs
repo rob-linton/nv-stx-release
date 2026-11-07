@@ -576,7 +576,9 @@ pub(crate) fn local_hello(kind: SessionKind) -> Option<LocalHello> {
         .with(Feature::PERMIT_SHA256)
         .with(Feature::META_POLICY_STATE)
         // §3.3: a Complete part list over the session's request cap continues in CompleteParts EVENTs
-        .with(Feature::EXEC_COMPLETE_CONTINUATION);
+        .with(Feature::EXEC_COMPLETE_CONTINUATION)
+        // §3.14 rule 14: an unsigned PutObject's permit digest may be CRC-32C (alg 2) once storage offers it too
+        .with(Feature::PERMIT_CRC32C);
     let required = FeatureSet::EMPTY.with(Feature::CORE_V1);
     Some(LocalHello {
         role: ServiceRole::Lb,

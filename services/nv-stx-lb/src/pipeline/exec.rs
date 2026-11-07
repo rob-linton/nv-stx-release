@@ -216,6 +216,23 @@ fn is_continued_complete(body: &proto::envelope::Body) -> bool {
     )
 }
 
+/// The `required` set of an EXEC request: `CORE_V1`, plus every feature the body cannot be served without.
+fn required_features(body: &proto::envelope::Body) -> FeatureSet {
+    let mut required = FeatureSet::EMPTY.with(Feature::CORE_V1);
+    // SEAM-08 INV-RPC-05: a continued Complete requires bit 17, so a worker without it refuses the Dispatch
+    // instead of publishing the first chunk alone
+    if is_continued_complete(body) {
+        required = required.with(Feature::EXEC_COMPLETE_CONTINUATION);
+    }
+    // SEAM-08 INV-RPC-05: a CRC-32C permit digest requires bit 18, so a worker that cannot match it refuses it
+    if matches!(body, proto::envelope::Body::Dispatch(d)
+        if d.transport.as_ref().is_some_and(|p| p.digest_alg == exec::DIGEST_CRC32C))
+    {
+        required = required.with(Feature::PERMIT_CRC32C);
+    }
+    required
+}
+
 /// A `Dispatch` that could not open. Only a CompleteMultipartUpload grows past 64 KiB, and its list was checked
 /// against the session's cap before anything was sent, so `TooLarge` here is the backstop: `EntityTooLarge`.
 fn open_fail(e: OpenError) -> ExecFail {
@@ -646,21 +663,8 @@ impl ExecClient {
         let budget = parent
             .forward(now, &HopReserve::STANDARD)
             .map_err(|_| fail(err::ERR_DEADLINE_EXCEEDED, "no budget left to forward"))?;
-        // SEAM-08 INV-RPC-05: a continued Complete requires bit 17, so a worker without it refuses the Dispatch
-        // instead of publishing the first chunk alone
-        let mut required = if is_continued_complete(&body) {
-            FeatureSet::EMPTY
-                .with(Feature::CORE_V1)
-                .with(Feature::EXEC_COMPLETE_CONTINUATION)
-        } else {
-            FeatureSet::EMPTY.with(Feature::CORE_V1)
-        };
-        // SEAM-08 INV-RPC-05: a CRC-32C permit digest requires bit 18, so a worker that cannot match it refuses it
-        if matches!(&body, proto::envelope::Body::Dispatch(d)
-            if d.transport.as_ref().is_some_and(|p| p.digest_alg == exec::DIGEST_CRC32C))
-        {
-            required = required.with(Feature::PERMIT_CRC32C);
-        }
+        // SEAM-08 INV-RPC-05: bits 17 and 18 required where the body needs them
+        let required = required_features(&body);
         let e = proto::Envelope {
             service: service::EXEC,
             method: m,
@@ -2469,5 +2473,44 @@ mod peer_fail_tests {
                 err::ERR_RESERVE_EXHAUSTED
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod required_tests {
+    use super::*;
+
+    fn put_with(alg: u32) -> proto::envelope::Body {
+        proto::envelope::Body::Dispatch(px::Dispatch {
+            target: Some(px::TargetIdentity {
+                kind: Some(px::target_identity::Kind::Put(px::PutTarget::default())),
+            }),
+            transport: Some(px::TransportPlan {
+                digest_alg: alg,
+                ..px::TransportPlan::default()
+            }),
+            ..px::Dispatch::default()
+        })
+    }
+
+    /// SEAM-08 INV-RPC-05, bit 18 (P2 review H2). PRESERVE: a CRC-32C PUT Dispatch requires `CORE_V1` and
+    /// `permit.crc32c`, and the lb offers bit 18 at HELLO, so a session with a storage that offers it negotiates it
+    /// and the worker's `validate_envelope` accepts that `required` set. DENY: a SHA-256 PUT requires `CORE_V1` only,
+    /// so it never needs the bit.
+    #[test]
+    fn a_crc32c_put_requires_bit_18_and_a_sha256_put_does_not() {
+        let crc = required_features(&put_with(exec::DIGEST_CRC32C));
+        assert_eq!(
+            crc,
+            FeatureSet::EMPTY
+                .with(Feature::CORE_V1)
+                .with(Feature::PERMIT_CRC32C)
+        );
+        let offer = crate::session::local_hello(crate::session::SessionKind::Exec).expect("offer");
+        assert!(offer.offer.supported().contains(Feature::PERMIT_CRC32C));
+        assert_eq!(
+            required_features(&put_with(exec::DIGEST_SHA256)),
+            FeatureSet::EMPTY.with(Feature::CORE_V1)
+        );
     }
 }
