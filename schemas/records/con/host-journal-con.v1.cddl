@@ -1,0 +1,92 @@
+; x-nv-stx-seam: SEAM-23
+; x-nv-stx-seam-version: 1.0
+;
+; CON's host-journal payloads (SEAM-23 §3.5.1, SEAM-19 §3.20), payload_version 1. Each payload is one nvstx-dcbor-v1
+; item (SEAM-02 §3.16b), framed by the journal with its record_type and payload_version. Codec:
+; nv_stx_console_proto::binding (0x8021 and the 0x8023 console-claim body). Golden vectors:
+; crates/nv-stx-console-proto/tests/vectors/host-journal-con-v1.txt, from tools/fixture-ref/con_host_journal_ref.py.
+;
+; Part 1 is the SEAM-23 §3.5.1 block verbatim. Part 2 writes out, as rules, the value sets that block names only in
+; its comments. Part 3 is the 0x8023 console-claim body (nv-stx3's ruling R1 of 7 November 2026).
+
+; ---- Part 1: SEAM-23 §3.5.1 (verbatim)
+
+console-binding = {             ; record 0x8021 (critical)
+  1: bstr .size 16,             ; binding_id (cb)
+  2: tstr,                      ; console_url (https, ≤ 2048)
+  3: tstr,                      ; console_identity (expected SAN)
+  4: console-pin,
+  ? 5: bstr .size 16,           ; console_id (cs)
+  6: uint,                      ; binding_generation (≥ 1); (0.6) in a pending record, the card's reservation g
+  ? 7: uint,                    ; credential_generation (≥ 1)
+  ? 8: uint,                    ; key_epoch at issue
+  ? 9: [+ bstr],                ; credential chain, DER, leaf first
+  ? 10: uint,                   ; credential_not_after, Unix seconds (console clock)
+  ? 11: [* action-group],       ; effective delegated actions
+  12: [* action-group],         ; card-side ceiling (local authority)
+  ? 13: uint,                   ; delegation_revision
+  14: binding-state,            ; 0 pending, 1 active, 2 transferring, 3 revoked, 4 removed
+  15: channel-state-cfg,        ; 0 disabled, 1 enabled
+  ? 16: console-role,           ; 0 production, 1 pdk
+  ? 17: bstr,                   ; desired_state_key SPKI DER
+  ? 18: uint,                   ; established_at journal seq
+  ? 19: uint,                   ; last accepted desired-state revision (§3.15.3)
+  ? 20: transfer-pending,       ; §3.7.2
+  ? 21: uint,                   ; revoked_credential_floor (highest revoked credential_generation)
+  ? 22: uint,                   ; (0.6) binding_floor read before this reservation (§3.4.2); key 6 = this + 1;
+                                ; present exactly when state = 0 (pending), absent in every other state
+  ? 23: revocation-clamps,      ; (0.6) cumulative ConsoleBinding clamp map at this reservation; present exactly
+                                ; when state = 0 (pending), absent in every other state (the decoder enforces both)
+}
+revocation-clamps = { * clamp-key => clamp-value }   ; (0.6) ≤ 64 entries (the cap); order and uniqueness from the
+                                                     ; deterministic encoding (map keys sorted bytewise, no duplicates)
+clamp-key = [
+  bstr .size 16,                ; id: the feed entry's RevocationId (SEAM-13 §3.16)
+  bstr .size 16,                ; subject: ConsoleBinding { node_id } without its bound, so this card's own node_id
+]
+clamp-value = [
+  uint,                         ; signed_bound: below_binding_generation as signed, at the apply that set the clamp (≥ 1)
+  uint,                         ; clamp: the bound the card enforces (1 ≤ clamp ≤ signed_bound; SEAM-13 §3.16 rule 3)
+]
+console-pin = { 1: trust-ref, ? 2: bstr .size 32 }   ; trust-ref: 0 provisioned | {1: SHA-256 of CA file}; 2: SPKI SHA-256
+consumed-claim = {              ; record 0x8020 (critical)
+  1: bstr .size 16,             ; claim_id (nc)
+  2: uint,                      ; kind: 1 console_pairing, 2 transfer, 3 reauthorization
+  3: bstr .size 32,             ; SHA-256(dz_id ‖ request_nonce)
+  4: bstr .size 16,             ; console_id
+  5: uint,                      ; consumed at journal seq
+  6: uint,                      ; prune_not_before, Unix seconds (expiry + 24 h; SEAM-13 floors rule)
+}
+action-group = uint             ; §3.5.3 codes
+
+; ---- Part 2: the value sets Part 1 names in comments
+binding-state = 0..4            ; 0 pending, 1 active, 2 transferring, 3 revoked, 4 removed
+channel-state-cfg = 0 / 1       ; 0 disabled, 1 enabled
+console-role = 0 / 1            ; 0 production, 1 pdk
+trust-ref = 0 / { 1: bstr .size 32 }
+; transfer-pending (§3.7.2) has no CDDL until the transfer slice: the codec refuses key 20 and nothing writes it.
+transfer-pending = any
+
+; Rules beyond the CDDL, each enforced by the 0x8021 decoder (§3.5.1):
+; - key 6 is present in every frame and is ≥ 1;
+; - keys 22 and 23 are present exactly on a frame in state 0, and there key 6 = key 22 + 1;
+; - key 23 holds at most 64 entries; an entry whose clamp is 0 or above its signed bound is refused;
+; - keys 5, 7-11, 13 and 16-18 are absent in state 0, present in states 1-3, and all present or all absent in state 4
+;   (a pending record moved straight to removed keeps only the pending keys);
+; - key 2 starts with "https://" and is at most 2048 bytes; key 3 is 1-253 bytes;
+; - keys 11 and 12 hold §3.5.3 codes 1-8 in strictly ascending order;
+; - every 16-byte ID (keys 1 and 5, a clamp's id and subject) is never all-zero (SEAM-02 INV-DM-24).
+; consumed-claim (0x8020) is the redeem slice's; this payload_version has no codec for it yet.
+
+; ---- Part 3: the 0x8023 body of kinds 1, 2 and 3 (SEAM-17 §3.13.1's enrollment-claim-v1 envelope,
+; schemas/records/mgmt/host-journal-mgt.v1.cddl: {1: kind, 2: body}). Unknown keys are refused; the IDs are never
+; all-zero; the envelope kind must be 1, 2 or 3. There is no expiry and no sealed sub-map (device_code, request_nonce,
+; dz) until payload_version 2, which lands with the console contact and its sealing scheme.
+console-claim-v1 = {
+  1 => bstr .size 16,   ; claim_id: EnrollmentClaimId 0x001B raw bytes
+  2 => bstr .size 16,   ; binding_id: ConsoleBindingId 0x001A of the 0x8021 written in the same batch
+  3 => bstr .size 16,   ; request_id: RequestId 0x0016, the device-authorization create's idempotency handle (§3.4.2), drawn once with the claim
+  4 => 1,               ; state: 1 pending (more states come with payload_version 2)
+  5 => uint .ge 1,      ; rev
+}
+console-claim-kind = 1 / 2 / 3  ; 1 console_pairing, 2 transfer, 3 reauthorization

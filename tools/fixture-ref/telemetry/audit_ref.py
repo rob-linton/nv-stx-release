@@ -480,6 +480,15 @@ def validate_member(name, m):
         need(id16(m.get("internal_generation", b"")), "details.internal_generation")
         need(1 <= utf8len(m.get("public_version_id", "")) <= 27, "details.public_version_id")
         need(m.get("version_seq", 0) >= 1, "details.version_seq")
+    elif name == "con_binding_requested":
+        need(id16(m.get("binding_id", b"")), "details.binding_id")
+        need(id16(m.get("claim_id", b"")), "details.claim_id")
+        g, floor = m.get("binding_generation", 0), m.get("binding_floor", 0)
+        need(g >= 1 and floor + 1 == g, "details.binding_generation")
+        need(1 <= utf8len(m.get("console_identity", "")) <= 253, "details.console_identity")
+        groups = m.get("requested_groups", b"")
+        need(len(groups) <= 8 and all(1 <= c <= 8 for c in groups)
+             and all(a < b for a, b in zip(groups, groups[1:])), "details.requested_groups")
     elif name == "rpc_request_rejected":
         need(m.get("reason", 0) in range(1, 6), "details.reason")
         peer = m.get("peer_node_id", b"")
@@ -595,6 +604,11 @@ UPLOAD = bytes.fromhex("7075000000000000000000000000000f")
 K_DEV_ENABLE, K_DEV_DISABLE, K_DEV_REFUSED = 0x000A0002, 0x000A0003, 0x000A0004
 K_DEV_INELIGIBLE = 0x000A0005  # S1.8 task 7 (R6): the disable sequence's end, action 6
 LOCAL_DEVELOPMENT_ENABLE, LOCAL_DEVELOPMENT_DISABLE = 5, 6
+# SEAM-23 console registration (ruling R3): con.binding.requested; action 10 = system.console_bindings.create
+K_CON_REQUESTED = 0x000B0001
+CONSOLE_BINDINGS_CREATE = 10
+CON_BINDING = bytes.fromhex("63620000000000000000000000000010")
+CON_CLAIM = bytes.fromhex("6e630000000000000000000000000011")
 
 
 def eid(n):
@@ -791,6 +805,18 @@ def goldens():
     ev = _copy(g["kind-dev-mode-ineligible"])
     ev.update(event_id=eid(40), occurred_unix_ns=T0 + 40, actor={"system": {"service": "agent"}})
     g["dev-mode-ineligible-resumed"] = ev
+    # MASTER_PLAN §9.4.19 task 1 (ruling R3): POST /v1/system/console-bindings by a node.admin session, in the register
+    # batch; the binding as the target, action 10 = system.console_bindings.create, the idempotency digest, details
+    # without the URL's path or query or any trust digest
+    ev = base(41, K_CON_REQUESTED)
+    ev.update(source=agent, actor={"principal": {"principal_id": PRINCIPAL, "realm": "local"}},
+              action=CONSOLE_BINDINGS_CREATE, request_id=b"", claim_class=3, idempotency_digest=IDEM,
+              target={"scope": dict(NODE_SCOPE), "resource_kind": "console_binding", "resource_id": CON_BINDING})
+    ev["details"] = {"con_binding_requested": {
+        "binding_id": CON_BINDING, "claim_id": CON_CLAIM, "binding_generation": 2, "binding_floor": 1,
+        "console_identity": "console.example.com", "requested_groups": bytes([1, 2, 3, 4, 5, 6, 7]),
+        "channel_enabled": True}}
+    g["kind-con-binding-requested"] = ev
     # every outcome (succeeded and denied above)
     ev = base(5)
     ev["outcome"] = {"failed": {"error_code": "MGT_LOCAL_PERSIST_FAILED"}}

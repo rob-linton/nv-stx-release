@@ -515,10 +515,26 @@
       "title": "Console registration and compiled-plugin delivery",
       "interface_class": "public-management",
       "stage": "M0",
-      "state": "planned",
-      "operations": [],
-      "tests": [],
-      "requirement_refs": ["COV API-P14"]
+      "state": "implemented-unqualified",
+      "operations": ["system.console_bindings.create"],
+      "tests": [
+        "ct_mgt_35_every_documented_operation_is_routed",
+        "register_journals_one_batch_and_answers_202",
+        "a_second_register_reserves_the_next_generation",
+        "register_needs_an_unrestricted_node_admin",
+        "the_cluster_listener_refuses_register",
+        "the_idempotency_key_is_checked_before_the_body",
+        "a_replay_answers_the_same_202_and_a_different_body_conflicts",
+        "bad_bodies_are_refused_and_nothing_is_journalled",
+        "a_floor_of_u64_max_is_dm_generation_overflow",
+        "a_persist_failure_is_503_and_a_restart_continues_the_floor",
+        "bad_urls_are_refused_as_console_url",
+        "ct_con_44_binding_vectors_decode_and_reencode_byte_identically"
+      ],
+      "owner": {"seam": "SEAM-23", "provider": null},
+      "requirement_refs": ["COV API-P14", "SEAM-17 §3.17.2", "SEAM-23 §3.4.1", "SEAM-23 §3.5.1"],
+      "cli_commands": [],
+      "notes": "Slice 1 (MASTER_PLAN §9.4.19 task 1): POST /v1/system/console-bindings journals the pending 0x8021 binding, its 0x8023 console_pairing claim and the con.binding.requested audit in one batch and answers 202; no console contact, no device authorization or redeem, no nv-stxctl verb and no compiled-plugin delivery yet. Replays are matched in process memory (a restart forgets them)."
     },
     {
       "feature_id": "API-M01",

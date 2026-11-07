@@ -144,6 +144,37 @@
           "expires_in_s": {"type": "integer", "minimum": 1, "maximum": 604800, "description": "Default 86400"}
         }
       },
+      "ExpectedTrust": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "What the card pins when it first meets the console (SEAM-23 §3.5.1 key 4); an absent ca_sha256 is the provisioned trust",
+        "properties": {
+          "ca_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$", "description": "SHA-256 of the console CA file"},
+          "spki_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$", "description": "SHA-256 of the console's SubjectPublicKeyInfo"}
+        }
+      },
+      "RegisterConsoleRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["console_url", "expected_trust"],
+        "properties": {
+          "console_url": {"type": "string", "maxLength": 2048, "pattern": "^https://", "description": "https only, a DNS host of at most 253 bytes, no userinfo; the host, lowercased, is the console identity"},
+          "expected_trust": {"$ref": "#/components/schemas/ExpectedTrust"},
+          "requested_groups": {"type": "array", "maxItems": 16, "uniqueItems": true, "items": {"type": "string", "enum": ["observe", "packages", "installations", "core_upgrade", "node_config", "service_ops", "dev", "transfer"]}, "description": "SEAM-23 §3.5.3 action groups, the card-side ceiling; absent means observe..dev (codes 1-7)"},
+          "channel_enabled": {"type": "boolean", "description": "Default true"}
+        }
+      },
+      "RegisterConsoleAccepted": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["binding_id", "claim_id", "binding_generation", "state"],
+        "properties": {
+          "binding_id": {"type": "string", "pattern": "^cb_[0-9a-hjkmnp-tv-z]{26}$"},
+          "claim_id": {"type": "string", "pattern": "^nc_[0-9a-hjkmnp-tv-z]{26}$"},
+          "binding_generation": {"type": "string", "pattern": "^[1-9][0-9]*$", "description": "The reservation g, a decimal string"},
+          "state": {"type": "string", "enum": ["pending"]}
+        }
+      },
       "ByteRange": {
         "type": "object",
         "additionalProperties": false,
@@ -284,6 +315,36 @@
           "404": {"description": "The claim is already consumed (`AUZ_BOOTSTRAP_CLOSED`)", "content": {"application/problem+json": {"schema": {"$ref": "#/components/schemas/Problem"}}}},
           "409": {"$ref": "#/components/responses/Problem"},
           "413": {"$ref": "#/components/responses/Problem"},
+          "503": {"$ref": "#/components/responses/Problem"}
+        }
+      }
+    },
+    "/v1/system/console-bindings": {
+      "post": {
+        "operationId": "system.console_bindings.create",
+        "summary": "Register with a console (SEAM-17 §3.17.2, SEAM-23 §3.4.1): journal a pending binding and its console_pairing claim in one batch; no console contact yet. Needs an unrestricted node.admin session",
+        "x-nv-stx-authority": "node",
+        "x-nv-stx-listener": "agent.mgmt",
+        "security": [{"session": []}],
+        "parameters": [
+          {"name": "Idempotency-Key", "in": "header", "required": true, "schema": {"type": "string"}}
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {"application/json": {"schema": {"$ref": "#/components/schemas/RegisterConsoleRequest"}}}
+        },
+        "responses": {
+          "202": {
+            "description": "Reserved (or the replay of the same key and body, with Idempotent-Replayed: true)",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/RegisterConsoleAccepted"}}}
+          },
+          "400": {"$ref": "#/components/responses/Problem"},
+          "401": {"$ref": "#/components/responses/Problem"},
+          "403": {"$ref": "#/components/responses/Problem"},
+          "409": {"$ref": "#/components/responses/Problem"},
+          "413": {"$ref": "#/components/responses/Problem"},
+          "422": {"$ref": "#/components/responses/Problem"},
+          "500": {"$ref": "#/components/responses/Problem"},
           "503": {"$ref": "#/components/responses/Problem"}
         }
       }
