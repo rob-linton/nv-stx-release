@@ -2309,7 +2309,8 @@ fn b3_an_unresolved_get_is_refused_when_its_guards_moved() {
 }
 
 /// B3: the If-Match comparison is the lb's (strong, byte-exact, quotes stripped from the stored ETag, weak never
-/// matches), and HeadConfirm's Content-Type bound is the read plan's.
+/// matches), and HeadConfirm's Content-Type bound is the read plan's. `serve` exists in a bed-config-source build only.
+#[cfg(feature = "bed-config-source")]
 #[test]
 fn b3_if_match_and_content_type_bound() {
     use super::serve::etag_matches;
