@@ -76,6 +76,15 @@ fn install_providers() -> Result<(), NvStxError> {
     Ok(())
 }
 
+/// The process-default provider install every binary linking this library calls first in its own `main.rs`: `xtask
+/// dist`'s INV-WS-52 audit reads only the built target's sources, so the call must be visible there (B5 review
+/// HIGH-1). Idempotent (CP-019's installer accepts an aws-lc-rs default already in place); `run_main` calls it again.
+/// Returns whether the process default is aws-lc-rs.
+#[must_use]
+pub fn install_crypto_provider() -> bool {
+    install_providers().is_ok()
+}
+
 /// The bed's log, bed builds only (WP-D0-11 PR-3, replacing the stderr fmt subscriber of the XO ruling of 6 November
 /// 2026): one `nvstx.log.v1` JSON line per event (SEAM-18 §3.4), env filter `RUST_LOG`, else `info`. Lines go to
 /// stderr until the pool opens, then to the bounded file `<mount>/nv-stx-spool/storage/log.v1.jsonl`

@@ -204,6 +204,8 @@ fn nv_stx_runtime_notify() -> Option<nv_stx_runtime::notify::Notifier> {
 
 fn main() -> ExitCode {
     match parse(std::env::args_os().skip(1)) {
+        // SEAM-01 INV-WS-52: the process default, in this target's own sources where `xtask dist`'s audit looks
+        Ok(_) if !nv_stx_storage::install_crypto_provider() => ExitCode::from(EXIT_SOFTWARE),
         Ok(args) => ExitCode::from(run(args)),
         Err(Refused::Usage) => {
             tracing::error!(
