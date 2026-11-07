@@ -17,6 +17,7 @@ use crate::backoff::DEFAULT_REGION_BACKOFF;
 use crate::pd::PdClient;
 use crate::pd::PdRpcClient;
 use crate::proto::kvrpcpb;
+use crate::proto::kvrpcpb::prewrite_request::PessimisticAction;
 use crate::proto::pdpb::Timestamp;
 use crate::request::Collect;
 use crate::request::CollectError;
@@ -516,6 +517,35 @@ impl<PdC: PdClient> Transaction<PdC> {
         Ok(())
     }
 
+    /// nv-stx patch 0004: like [`insert`](Transaction::insert), but a pessimistic transaction does not lock the key
+    /// first. Its prewrite carries `DoConstraintCheck`: TiKV checks that the key does not exist and that no write
+    /// committed to it after the start timestamp (TiDB's lazy uniqueness check), so an existing key fails the commit
+    /// with `AlreadyExist` and a later write with a write conflict. The transaction must already hold a pessimistic
+    /// lock, so that its primary key is a locked one.
+    pub async fn insert_unlocked(
+        &mut self,
+        key: impl Into<Key>,
+        value: impl Into<Value>,
+    ) -> Result<()> {
+        debug!("invoking transactional insert_unlocked request");
+        self.check_allow_operation().await?;
+        let key = key.into().encode_keyspace(self.keyspace, KeyMode::Txn);
+        if self.buffer.get(&key).is_some() {
+            return Err(Error::DuplicateKeyInsertion);
+        }
+        if self.is_pessimistic() {
+            if self.buffer.get_primary_key().is_none() {
+                return Err(Error::StringError(
+                    "insert_unlocked before any pessimistic lock".to_owned(),
+                ));
+            }
+            self.buffer.insert_unlocked(key, value.into());
+        } else {
+            self.buffer.insert(key, value.into());
+        }
+        Ok(())
+    }
+
     /// Deletes the given key and its value from the database.
     ///
     /// Deleting a non-existent key will not result in an error.
@@ -680,7 +710,7 @@ impl<PdC: PdClient> Transaction<PdC> {
 
         self.start_auto_heartbeat().await;
 
-        let res = Committer::new(
+        let mut committer = Committer::new(
             primary_key,
             mutations,
             self.timestamp.clone(),
@@ -689,9 +719,10 @@ impl<PdC: PdClient> Transaction<PdC> {
             self.keyspace,
             self.buffer.get_write_size() as u64,
             self.start_instant,
-        )
-        .commit()
-        .await;
+        );
+        // nv-stx patch 0004: the unlocked Inserts are constraint-checked at prewrite
+        committer.constraint_checked = self.buffer.constraint_checked();
+        let res = committer.commit().await;
 
         if let Ok(commit_ts) = &res {
             self.set_status(TransactionStatus::Committed);
@@ -1342,6 +1373,9 @@ struct Committer<PdC: PdClient = PdRpcClient> {
     undetermined: bool,
     write_size: u64,
     start_instant: Instant,
+    /// nv-stx patch 0004: the encoded keys whose prewrite mutation carries `DoConstraintCheck` (never locked).
+    #[new(default)]
+    constraint_checked: std::collections::HashSet<Vec<u8>>,
 }
 
 impl<PdC: PdClient> Committer<PdC> {
@@ -1430,13 +1464,31 @@ impl<PdC: PdClient> Committer<PdC> {
                 self.start_version.clone(),
                 lock_ttl + elapsed,
             ),
-            TransactionKind::Pessimistic(for_update_ts) => new_pessimistic_prewrite_request(
-                self.mutations.clone(),
-                primary_lock,
-                self.start_version.clone(),
-                lock_ttl + elapsed,
-                for_update_ts.clone(),
-            ),
+            TransactionKind::Pessimistic(for_update_ts) => {
+                let mut request = new_pessimistic_prewrite_request(
+                    self.mutations.clone(),
+                    primary_lock,
+                    self.start_version.clone(),
+                    lock_ttl + elapsed,
+                    for_update_ts.clone(),
+                );
+                // nv-stx patch 0004: an unlocked Insert is checked here (absence and write conflict), one action per
+                // mutation in mutation order; the request's `apply_shard` keeps them aligned per region
+                if !self.constraint_checked.is_empty() {
+                    request.pessimistic_actions = request
+                        .mutations
+                        .iter()
+                        .map(|m| {
+                            if self.constraint_checked.contains(&m.key) {
+                                PessimisticAction::DoConstraintCheck.into()
+                            } else {
+                                PessimisticAction::DoPessimisticCheck.into()
+                            }
+                        })
+                        .collect();
+                }
+                request
+            }
         };
 
         request.use_async_commit = self.options.async_commit;

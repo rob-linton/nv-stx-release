@@ -1525,14 +1525,43 @@ impl TikvTxn<'_> {
             }
         }
         drop(seen);
+        // D37 cut 3 (vendored patch 0004): an expected-absent put of a key this transaction does not hold is not
+        // locked. It is buffered as an Insert that TiKV constraint-checks at prewrite: the key must not exist and no
+        // write may have committed to it after the start timestamp, else the commit fails (AlreadyExist, write
+        // conflict: MD_CONFLICT, so the kernel's retry re-evaluates every guard). Only a key written once in this
+        // commit and not a NoWriterLock or lease-row key qualifies.
+        let mut inserts: std::collections::HashSet<Vec<u8>> = {
+            let mut writes_of: std::collections::HashMap<&[u8], usize> =
+                std::collections::HashMap::with_capacity(muts.len());
+            for m in &muts {
+                *writes_of.entry(m.key.as_slice()).or_default() += 1;
+            }
+            muts.iter()
+                .filter(|m| {
+                    matches!(m.expect, Expect::Absent)
+                        && matches!(m.op, Op::Put { .. })
+                        && writes_of.get(m.key.as_slice()) == Some(&1)
+                        && !self.locked.contains_key(&m.key)
+                        && !self.absent.contains(&m.key)
+                        && !self.lease_rows.contains(&m.key)
+                })
+                .map(|m| m.key.clone())
+                .collect()
+        };
         // D37: a key already held (an earlier locking read or `lock_ahead`) is not locked again, here or in the
         // client's `batch_mutate` (vendored patch 0003), so a write set read up front costs no lock request at commit
         let fresh: Vec<Vec<u8>> = keys
             .iter()
-            .filter(|k| !self.locked.contains_key(*k))
+            .filter(|k| !self.locked.contains_key(*k) && !inserts.contains(*k))
             .cloned()
             .collect();
         self.lock_batch(fresh).await?;
+        if self.locked.is_empty() && !inserts.is_empty() {
+            // patch 0004: an unlocked Insert needs a locked primary key; a transaction that locked nothing locks its
+            // inserts as before
+            let all: Vec<Vec<u8>> = inserts.drain().collect();
+            self.lock_batch(all).await?;
+        }
         let stored: std::collections::HashMap<&[u8], &[u8]> = keys
             .iter()
             .filter_map(|k| {
@@ -1583,30 +1612,45 @@ impl TikvTxn<'_> {
                 .collect();
             self.revoke = Some(revoke);
         }
+        let mut unlocked = Vec::with_capacity(inserts.len());
         for m in muts {
             let current = stored
                 .get(m.key.as_slice())
                 .map(|bytes| revision_of(&m.key, bytes))
                 .transpose()?;
+            // an unlocked insert has no stored value here (current None): absence is TiKV's check at prewrite
             let next = next_revision(current, m.expect)?;
-            writes.push(match m.op {
+            let insert = inserts.contains(&m.key);
+            let mutation = match m.op {
                 Op::Put { mut header, body } => {
                     header.record_revision = next;
                     // §3.6.11 R8 (SEAM-03): the head body must carry the revision this commit assigns
                     check_header_rules(header.family, next, &body)?;
                     let (kh, _) = validate_key(&m.key)?;
                     let bytes = encode_value(&kh, &header, &body)?;
+                    if insert {
+                        unlocked.push((m.key, bytes));
+                        continue;
+                    }
                     tikv_client::transaction::Mutation::Put(m.key.into(), bytes)
                 }
                 Op::Delete => tikv_client::transaction::Mutation::Delete(m.key.into()),
-            });
+            };
+            writes.push(mutation);
         }
         // after the write set, so its first key stays the primary lock
         writes.extend(lease_writes);
         self.txn
             .batch_mutate(writes)
             .await
-            .map_err(|e| map_client_error(&e, None))
+            .map_err(|e| map_client_error(&e, None))?;
+        for (key, bytes) in unlocked {
+            self.txn
+                .insert_unlocked(key, bytes)
+                .await
+                .map_err(|e| map_client_error(&e, None))?;
+        }
+        Ok(())
     }
 
     async fn abort(mut self, e: MdError) -> MdError {
@@ -1676,11 +1720,17 @@ impl GuardedTxn for TikvTxn<'_> {
 
     async fn lock_ahead(&mut self, keys: &[&dyn RecordKey]) -> Result<(), MdError> {
         // SEAM-03 INV-MD-02: every key is built under this transaction's scope by its typed builder
-        let mut fresh = Vec::with_capacity(keys.len());
+        let mut fresh = Vec::with_capacity(2 * keys.len());
         for k in keys {
             let key = k.encode(&self.scope)?;
-            if !self.locked.contains_key(&key) && !fresh.contains(&key) {
-                fresh.push(key);
+            // D37 cut 3, S6 B1 (q40 B): a leased key's lease row joins the same request, right after its key, so the
+            // commit that writes the key revokes from a row it already holds (read under this lock, as the commit's
+            // own locking read would) and takes no lock request of its own
+            let row = crate::read_lease::lease_key(&key);
+            for k in core::iter::once(key).chain(row) {
+                if !self.locked.contains_key(&k) && !fresh.contains(&k) {
+                    fresh.push(k);
+                }
             }
         }
         // one request in the caller's order (the client splits it by region); the later locking reads of these keys
@@ -1893,7 +1943,17 @@ impl GuardedTxn for TikvTxn<'_> {
             Ok(ts) => Ok(CommitOutcome::Committed {
                 commit_ts: ts.map_or(0, |t| t.version()),
             }),
-            Err(e) => Err(map_client_error(&e, commit_id.as_ref())),
+            Err(e) => {
+                let mapped = map_client_error(&e, commit_id.as_ref());
+                if !matches!(e, tikv_client::Error::UndeterminedError(_)) {
+                    // a definite non-commit (since D37 cut 3 also an unlocked insert refused by TiKV's constraint check
+                    // at prewrite) leaves this transaction's pessimistic and prewrite locks: roll them back, so the
+                    // next writer of these keys (the kernel's retry first) does not wait out their TTL. Never after
+                    // an undetermined commit, which may have committed (SEAM-03 INV-MD-60)
+                    let _ = self.txn.rollback().await;
+                }
+                Err(mapped)
+            }
         };
         // S6 B1 (q40 B; XO ruling (1)): after the commit returned and its locks are gone (never inside the open
         // transaction, nv-stx5), on every outcome (an ambiguous commit may have committed, and its reconcile may then

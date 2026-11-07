@@ -284,6 +284,27 @@ impl Shardable for kvrpcpb::PrewriteRequest {
             self.try_one_pc = false;
         }
 
+        // nv-stx patch 0004: the per-mutation actions follow their mutations into the shard (TiKV pairs them by
+        // position); a key the full request did not list keeps the pessimistic check
+        if !self.pessimistic_actions.is_empty() {
+            let by_key: std::collections::HashMap<&[u8], i32> = self
+                .mutations
+                .iter()
+                .zip(self.pessimistic_actions.iter())
+                .map(|(m, a)| (m.key.as_slice(), *a))
+                .collect();
+            let actions = shard
+                .iter()
+                .map(|m| {
+                    by_key
+                        .get(m.key.as_slice())
+                        .copied()
+                        .unwrap_or(PessimisticAction::DoPessimisticCheck.into())
+                })
+                .collect();
+            self.pessimistic_actions = actions;
+        }
+
         self.mutations = shard;
     }
 
