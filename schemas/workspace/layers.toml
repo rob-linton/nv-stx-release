@@ -196,7 +196,8 @@ allowed-literals = [
                    "nv-stx-errors", "nv-stx-cp-022-kms-adapters"]
 "nv-stx-console" = ["nv-stx-runtime", "nv-stx-console-proto", "nv-stx-package", "nv-stx-mgmt-api", "nv-stx-auth",
                    "nv-stx-identity", "nv-stx-net", "nv-stx-telemetry", "nv-stx-config", "nv-stx-types", "nv-stx-errors",
-                   "nv-stx-journal"]   # WP-D0-10: the ConsoleStore's NVJ1 frames (SEAM-23 §3.24, OD-CON-01 (a))
+                   "nv-stx-journal",   # WP-D0-10: the ConsoleStore's NVJ1 frames (SEAM-23 §3.24, OD-CON-01 (a))
+                   "nv-stx-dcbor"]     # WP-D1-01 task 4: the EnrollmentGrant COSE_Sign1 (SEAM-13 §3.6 rule 7; code first)
 "nv-stx-verifier" = ["nv-stx-runtime", "nv-stx-identity", "nv-stx-mgmt-api", "nv-stx-net", "nv-stx-telemetry",
                    "nv-stx-config", "nv-stx-types", "nv-stx-errors",
                    "nv-stx-attest-tpm", "nv-stx-attest-bf3"]   # only under the optional features provider-attest-* (SEAM-01 §3.6)
