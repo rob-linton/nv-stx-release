@@ -141,6 +141,25 @@ fn a_valid_config_gives_the_pools_endpoints_and_sockets() {
     assert_eq!(c.generation, 4);
 }
 
+/// S6.12: `[metadata] tikv_connections_per_store` defaults to four, takes 1-16 and refuses anything else.
+#[test]
+fn the_tikv_connection_count_defaults_to_four_and_is_bounded() {
+    let c = parse_t(&file(values("tikv-conns-absent"), ROLE)).expect("valid");
+    assert_eq!(c.tikv_connections_per_store, DEFAULT_TIKV_CONNECTIONS);
+    assert_eq!(DEFAULT_TIKV_CONNECTIONS, 4);
+    for n in [1_u32, 8, 16] {
+        let mut v = values("tikv-conns");
+        v["metadata"]["tikv_connections_per_store"] = json!(n);
+        let got = parse_t(&file(v, ROLE)).expect("valid");
+        assert_eq!(got.tikv_connections_per_store, n as usize);
+    }
+    for bad in [json!(0), json!(17), json!(-1), json!("4")] {
+        let mut v = values("tikv-conns-bad");
+        v["metadata"]["tikv_connections_per_store"] = bad.clone();
+        assert!(parse_t(&file(v, ROLE)).is_err(), "{bad} must be refused");
+    }
+}
+
 #[test]
 fn defaults_apply_when_optional_keys_are_absent() {
     // PRESERVE: the minimal config: one pool, one endpoint, the SEAM-19 runtime directory

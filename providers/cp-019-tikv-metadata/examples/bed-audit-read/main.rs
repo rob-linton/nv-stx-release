@@ -214,7 +214,7 @@ fn report(p: u16, s: &T1Stream) -> (serde_json::Value, bool) {
 }
 
 async fn run(a: &Args) -> Result<(Vec<serde_json::Value>, bool), String> {
-    let auth = TikvAuthority::connect(vec![a.pd.clone()], &a.tls, Duration::from_secs(10))
+    let auth = TikvAuthority::connect(vec![a.pd.clone()], &a.tls, Duration::from_secs(10), 1)
         .await
         .map_err(|e| format!("cannot reach the store through PD: {}", e.code()))?;
     // one snapshot for every partition: the whole report is at one timestamp

@@ -106,10 +106,22 @@ pub(crate) struct TopologyValues {
 #[cfg(feature = "bed-config-source")]
 pub(crate) const BED_SOURCE_KEY: &str = "metadata.bed_source";
 
+/// S6.12: the key path of the TiKV connection count per store.
+pub(crate) const TIKV_CONNECTIONS_KEY: &str = "metadata.tikv_connections_per_store";
+/// S6.12: one HTTP/2 connection keeps every stream's state behind one lock; on b1 (7 Nov 2026, 64 KiB GET c32) that
+/// lock was 40 % of storage's context switches with one connection per store, so requests spread over four.
+pub(crate) const DEFAULT_TIKV_CONNECTIONS: usize = 4;
+/// S6.12: the most connections per store a configuration may ask for.
+const MAX_TIKV_CONNECTIONS: u32 = 16;
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Metadata {
     pd_endpoints: Vec<String>,
+    /// S6.12: the gRPC connections CP-019's TiKV client opens to each TiKV store, used in turn
+    /// ([`TIKV_CONNECTIONS_KEY`]; absent is [`DEFAULT_TIKV_CONNECTIONS`]).
+    #[serde(default)]
+    tikv_connections_per_store: Option<u32>,
     /// Q8: the path of CP-019's `nv-stx.bed-metadata-source.v1` file ([`BED_SOURCE_KEY`]). Accepted only in a
     /// `bed-config-source` build; every other build refuses it as an unknown key (SEAM-19 INV-DEP-41, exit 78). Absent
     /// in a bed build: no META host is built, as in a product build.
@@ -183,6 +195,10 @@ pub(crate) struct StorageConfig {
     pub(crate) pools: Vec<PathBuf>,
     /// CP-019's PD endpoints (SEAM-03 §3.1), each a named address and a non-zero port.
     pub(crate) pd_endpoints: Vec<SocketAddr>,
+    /// S6.12: CP-019's gRPC connections per TiKV store ([`TIKV_CONNECTIONS_KEY`]), 1-16. Read where storage connects
+    /// to TiKV, today only the bed build's META host (`meta_host`).
+    #[cfg_attr(not(feature = "bed-config-source"), allow(dead_code))]
+    pub(crate) tikv_connections_per_store: usize,
     /// The SEAM-19 runtime directory.
     pub(crate) runtime_dir: PathBuf,
     /// The bed's identity files.
@@ -429,6 +445,13 @@ fn parse_inner(
     let v = eff.values;
     let pools = pools(&v.pools)?;
     let pd_endpoints = pd_endpoints(&v.metadata.pd_endpoints)?;
+    let tikv_connections_per_store = match v.metadata.tikv_connections_per_store {
+        None => DEFAULT_TIKV_CONNECTIONS,
+        Some(n @ 1..=MAX_TIKV_CONNECTIONS) => {
+            usize::try_from(n).unwrap_or(DEFAULT_TIKV_CONNECTIONS)
+        }
+        Some(_) => return Err(field(TIKV_CONNECTIONS_KEY, "must be 1-16")),
+    };
     let runtime_dir = normalized_absolute(
         v.runtime_dir.as_deref().unwrap_or(DEFAULT_RUNTIME_DIR),
         "runtime_dir",
@@ -519,6 +542,7 @@ fn parse_inner(
     Ok(StorageConfig {
         pools,
         pd_endpoints,
+        tikv_connections_per_store,
         runtime_dir,
         #[cfg(feature = "bed-file-identity")]
         identity,

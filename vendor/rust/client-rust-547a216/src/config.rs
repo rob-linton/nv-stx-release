@@ -26,10 +26,13 @@ pub struct Config {
     pub timeout: Duration,
     pub grpc_max_decoding_message_size: usize,
     pub keyspace: Option<String>,
+    /// gRPC connections (HTTP/2 channels) opened to each TiKV store, used round-robin; at least 1.
+    pub kv_connections_per_store: usize,
 }
 
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 const DEFAULT_GRPC_MAX_DECODING_MESSAGE_SIZE: usize = 4 * 1024 * 1024; // 4MB
+const DEFAULT_KV_CONNECTIONS_PER_STORE: usize = 1;
 
 impl Default for Config {
     fn default() -> Self {
@@ -40,6 +43,7 @@ impl Default for Config {
             timeout: DEFAULT_REQUEST_TIMEOUT,
             grpc_max_decoding_message_size: DEFAULT_GRPC_MAX_DECODING_MESSAGE_SIZE,
             keyspace: None,
+            kv_connections_per_store: DEFAULT_KV_CONNECTIONS_PER_STORE,
         }
     }
 }
@@ -98,6 +102,16 @@ impl Config {
     #[must_use]
     pub fn with_grpc_max_decoding_message_size(mut self, size: usize) -> Self {
         self.grpc_max_decoding_message_size = size;
+        self
+    }
+
+    /// Set how many gRPC connections are opened to each TiKV store (0 is taken as 1).
+    ///
+    /// One HTTP/2 connection keeps every stream's state behind one lock, so many concurrent requests to one store
+    /// contend on it; requests are spread round-robin over this many connections instead.
+    #[must_use]
+    pub fn with_kv_connections_per_store(mut self, n: usize) -> Self {
+        self.kv_connections_per_store = n.max(1);
         self
     }
 

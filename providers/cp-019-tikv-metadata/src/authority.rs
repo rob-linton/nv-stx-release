@@ -968,7 +968,8 @@ impl TikvAuthority {
     /// Connects an authority to the PD members `pd_endpoints` over the meta-plane mTLS `tls`, each request bounded by
     /// `request_timeout` (`client::client_config`). For a caller that may not name the TiKV client (nv-stx-storage's
     /// bed adapter host, Q8): CP-019 stays the only crate that links it (INV-MD-01). The connect itself is not bounded
-    /// here; the caller wraps it in its own timeout so a dead PD fails its start instead of hanging it.
+    /// here; the caller wraps it in its own timeout so a dead PD fails its start instead of hanging it. Requests to each
+    /// TiKV store spread over `kv_connections` gRPC connections (S6.12; 0 is taken as 1).
     ///
     /// # Errors
     /// The client's failure class through [`map_client_error`] (`MD_QUORUM_UNAVAILABLE` for an unreachable PD).
@@ -976,9 +977,11 @@ impl TikvAuthority {
         pd_endpoints: Vec<String>,
         tls: &crate::client::MetaTls,
         request_timeout: std::time::Duration,
+        kv_connections: usize,
     ) -> Result<Self, MdError> {
         // SEAM-03 INV-MD-01 OD-MD-02: the client is built only here, from the mTLS-only configuration
-        let cfg = crate::client::client_config(tls, request_timeout);
+        let cfg = crate::client::client_config(tls, request_timeout)
+            .with_kv_connections_per_store(kv_connections);
         TransactionClient::new_with_config(pd_endpoints, cfg)
             .await
             .map(Self::new)
