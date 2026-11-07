@@ -216,6 +216,17 @@ message PutTarget {
   optional uint64 declared_len = 3;           // the request's declared decoded length, when known
   bytes generation = 4;                       // 16-byte InternalGenerationId, lb-kernel minted, bound by the PUT
                                               // token; required (0.10, INV-RPC-37)
+  bytes content_type = 5;                     // the client's Content-Type, as CP-021 parsed it; empty = none sent;
+                                              // at most 1,024 bytes (the SEAM-03 ObjectVersion field 10 bound)
+  repeated UserMetadataEntry user_metadata = 6; // x-amz-meta-* as CP-021 parsed them (prefix stripped, lower case),
+                                              // strictly ascending by name; empty = none; each name 1..=2,048 bytes,
+                                              // names plus values at most 2,048 bytes (SEAM-03 user_metadata_rule)
+}
+
+// One x-amz-meta-* pair; the wire shape of SEAM-03's MetadataEntry and md-lb-adapter UserMetadataEntry.
+message UserMetadataEntry {
+  bytes name = 1;
+  bytes value = 2;
 }
 
 // SEAM-02 ByteRange [start, end_exclusive); start <= end_exclusive.

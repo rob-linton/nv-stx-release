@@ -440,6 +440,7 @@ fn dispatch(claim: &ContextClaim, token: Vec<u8>, grant: u64, put: bool) -> px::
             // SEAM-08 INV-RPC-37: a valid lb-minted generation (16 bytes, not all zeros), so the PUT passes
             // validate_target and reaches admission rather than BadId (the PUT tests below set their own)
             generation: vec![0x5A; 16],
+            ..px::PutTarget::default()
         })
     } else {
         px::target_identity::Kind::Read(px::ReadTarget {

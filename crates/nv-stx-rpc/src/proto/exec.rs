@@ -427,6 +427,35 @@ pub struct PutTarget {
     /// required (SEAM-08 0.10, INV-RPC-37).
     #[prost(bytes = "vec", tag = "4")]
     pub generation: Vec<u8>,
+    /// The client's `Content-Type` as CP-021 parsed it; empty when none was sent (zero wire bytes). At most
+    /// [`crate::exec::MAX_PUT_CONTENT_TYPE`] bytes.
+    #[prost(bytes = "vec", tag = "5")]
+    pub content_type: Vec<u8>,
+    /// `x-amz-meta-*` as CP-021 parsed them, strictly ascending by name; empty when none (zero wire bytes).
+    #[prost(message, repeated, tag = "6")]
+    pub user_metadata: Vec<UserMetadataEntry>,
+}
+
+/// One `x-amz-meta-*` pair: the name without its prefix, in lower case, and the value. `Debug` shows lengths only.
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+#[prost(skip_debug)]
+pub struct UserMetadataEntry {
+    /// The name, without `x-amz-meta-`.
+    #[prost(bytes = "vec", tag = "1")]
+    pub name: Vec<u8>,
+    /// The value.
+    #[prost(bytes = "vec", tag = "2")]
+    pub value: Vec<u8>,
+}
+
+impl core::fmt::Debug for UserMetadataEntry {
+    // Rule (SEAM-07 INV-S3-39): user metadata is customer data, so a log shows its lengths only
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("UserMetadataEntry")
+            .field("name_len", &self.name.len())
+            .field("value_len", &self.value.len())
+            .finish()
+    }
 }
 
 /// SEAM-02 `ByteRange`.
