@@ -109,7 +109,10 @@ pub(crate) use endpoint::EndpointDirectory;
 /// C2 `ListObjects` head scan (`list`), never relayed.
 /// GetObjectTagging likewise (S4.6, pilot): its oracle is CP-021's `get_object_tagging_args`, and it is answered from the
 /// resolved current version like a HEAD (`relay::tagging`), never relayed; its tag set is empty, as no version stores tags.
-pub(crate) const SERVED: [S3OperationId; 24] = [
+/// GetBucketVersioning likewise (WP-D3-02): HeadBucket's checks and authorization (`s3:GetBucketVersioning`), then
+/// answered unversioned, as every bucket is with no versioning provider (operator directive, 3 November 2026);
+/// PutBucketVersioning stays 501 (`versioning_is_answered_unversioned_only_while_put_bucket_versioning_is_unserved`).
+pub(crate) const SERVED: [S3OperationId; 25] = [
     S3OperationId::GetObject,
     S3OperationId::HeadObject,
     S3OperationId::GetObjectTagging,
@@ -118,6 +121,7 @@ pub(crate) const SERVED: [S3OperationId; 24] = [
     S3OperationId::ListObjectsV2,
     S3OperationId::HeadBucket,
     S3OperationId::GetBucketLocation,
+    S3OperationId::GetBucketVersioning,
     S3OperationId::ListBuckets,
     S3OperationId::CreateBucket,
     S3OperationId::DeleteBucket,
@@ -505,11 +509,13 @@ impl<C: MonotonicClock> Pipeline<C> {
             },
             _ => None,
         };
-        // SEAM-07 INV-S3-22: a HeadBucket or GetBucketLocation with a body or a header this version cannot honour is
-        // refused, never ignored
+        // SEAM-07 INV-S3-22: a HeadBucket, GetBucketLocation or GetBucketVersioning with a body or a header this version
+        // cannot honour is refused, never ignored
         if matches!(
             p.op(),
-            S3OperationId::HeadBucket | S3OperationId::GetBucketLocation
+            S3OperationId::HeadBucket
+                | S3OperationId::GetBucketLocation
+                | S3OperationId::GetBucketVersioning
         ) && let Err(e) = nv_stx_cp_021_s3::adapter::head_bucket_args(&p)
         {
             return fail(e, Stage::Parse);
@@ -939,6 +945,11 @@ impl<C: MonotonicClock> Pipeline<C> {
                     }
                     S3OperationId::GetBucketLocation => {
                         Some(SuccessOutcome::GetBucketLocation { region: &ep.region })
+                    }
+                    // GetBucketVersioning likewise: with no versioning provider the bucket is unversioned (SERVED's
+                    // note; the bucket record never says otherwise while PutBucketVersioning is 501)
+                    S3OperationId::GetBucketVersioning => {
+                        Some(SuccessOutcome::GetBucketVersioningUnversioned)
                     }
                     _ => None,
                 };

@@ -478,6 +478,17 @@ fn render_success_frames_the_bucket_outcomes() {
             "{raw}: {body}"
         );
     }
+
+    // GetBucketVersioning of a never-versioned bucket: an empty configuration, no `Status` (S3's answer)
+    let r = a.render_success(SuccessOutcome::GetBucketVersioningUnversioned, &rid());
+    assert_eq!(r.status, 200);
+    assert_eq!(r.header("content-type"), Some("application/xml"));
+    assert_eq!(r.header("x-amz-request-id"), Some(rid().to_text().as_str()));
+    assert_eq!(
+        core::str::from_utf8(&r.body).expect("utf-8"),
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<VersioningConfiguration \
+         xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"></VersioningConfiguration>"
+    );
 }
 
 #[test]

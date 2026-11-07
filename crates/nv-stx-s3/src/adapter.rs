@@ -376,6 +376,10 @@ pub enum SuccessOutcome<'a> {
         /// The endpoint's `signing_region` (OD-S3-06).
         region: &'a crate::sigv4::SigningRegion,
     },
+    /// `GetBucketVersioning` (§3.8 row 6) of a bucket that has never been versioned: `200` with an empty
+    /// `VersioningConfiguration` (no `Status`), as S3 answers it. With no versioning provider every bucket is
+    /// unversioned (operator directive, 3 November 2026: versioning is a SEAM-16 provider).
+    GetBucketVersioningUnversioned,
     /// `DeleteObject` of an unversioned bucket's key (XO ruling R2): `204` with no body and no version header, also
     /// for a key that did not exist (S3 semantics).
     DeleteObject,

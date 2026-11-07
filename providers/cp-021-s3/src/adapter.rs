@@ -213,6 +213,7 @@ fn operation_id(op: Op) -> S3OperationId {
         Op::DeleteBucket => S3OperationId::DeleteBucket,
         Op::HeadBucket => S3OperationId::HeadBucket,
         Op::GetBucketLocation => S3OperationId::GetBucketLocation,
+        Op::GetBucketVersioning => S3OperationId::GetBucketVersioning,
         Op::PutBucketPolicy => S3OperationId::PutBucketPolicy,
         Op::GetBucketPolicy => S3OperationId::GetBucketPolicy,
         Op::DeleteBucketPolicy => S3OperationId::DeleteBucketPolicy,
@@ -481,7 +482,7 @@ pub(crate) fn conditional(name: &[u8]) -> bool {
 }
 
 /// HeadBucket's checks (§3.8 row 4), the lb op gate's oracle for it (HeadBucket is never normalized: nothing is
-/// relayed), and GetBucketLocation's (§3.8 row 5), which is answered the same way. A valid bucket name; no request body; and no §3.10 header this version cannot honour (the any-operation
+/// relayed), and GetBucketLocation's (§3.8 row 5) and GetBucketVersioning's (row 6), which are answered the same way. A valid bucket name; no request body; and no §3.10 header this version cannot honour (the any-operation
 /// refusals, a conditional), each an explicit refusal, never ignored (SEAM-07 INV-S3-22).
 ///
 /// # Errors
@@ -1774,6 +1775,20 @@ impl S3ProtocolAdapter for Cp021Adapter {
                     xml_text(region.as_str(), &mut body);
                 }
                 body.push_str("</LocationConstraint>");
+                headers.push(("Content-Type", "application/xml".to_owned()));
+                S3Response {
+                    status: 200,
+                    headers,
+                    body: body.into_bytes(),
+                }
+            }
+            // GetBucketVersioning (SEAM-07 §3.8 row 6) of a never-versioned bucket: no `Status` element, as S3 answers
+            // it (clients read the absence as unversioned, never as Suspended)
+            SuccessOutcome::GetBucketVersioningUnversioned => {
+                let mut body = String::from(XML_DECL);
+                body.push_str("<VersioningConfiguration xmlns=\"");
+                body.push_str(S3_XMLNS);
+                body.push_str("\"></VersioningConfiguration>");
                 headers.push(("Content-Type", "application/xml".to_owned()));
                 S3Response {
                     status: 200,
