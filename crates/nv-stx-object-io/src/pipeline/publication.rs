@@ -49,8 +49,8 @@ use nv_stx_format::manifest::{
 use nv_stx_kernel::resources::metering::{self, LifecycleDelta, Metering, PutFacts};
 use nv_stx_metadata::authority::{
     BucketRecordKey, CommitOutcome, Guard, GuardedTxn, ManifestPageKey, MetadataAuthority,
-    MetadataScope, ObjectHeadKey, ObjectVersionKey, ObjectVersionOrderKey, OutboxPosition,
-    RecordDirectoryKey, ScopePurpose, TxnOptions, VersionReleaseRowKey, Versioned,
+    MetadataScope, ObjectHeadKey, ObjectVersionKey, ObjectVersionOrderKey, OutboxPartitionHeadKey,
+    OutboxPosition, RecordDirectoryKey, ScopePurpose, TxnOptions, VersionReleaseRowKey, Versioned,
 };
 use nv_stx_metadata::records::policy_state::{BucketRecord, BucketState, Versioning};
 use nv_stx_metadata::records::publication::{
@@ -1021,6 +1021,19 @@ async fn attempt<T: GuardedTxn + Send>(
     )
     .await?;
     bucket_accepts_writes(bucket.as_ref())?;
+    // D37 (XO GO, 7 November 2026): the three keys this attempt locks, in one request and in the lock order (the
+    // head, then the version key, then the audit event's outbox partition head), so the locking reads below and
+    // `emit_all`'s head read cost no round trip of their own. The outbox head is locked earlier than `emit_all`
+    // would, but the work between is this attempt's own CPU work, and the head is now held for one lock request
+    // less before the commit (SEAM-03 OD-MD-06). The reads still check everything they read
+    txn.lock_ahead(&[
+        head_key,
+        version_key,
+        &OutboxPartitionHeadKey {
+            partition: super::published_audit::partition_of(req),
+        },
+    ])
+    .await?;
     let current = txn.get_for_update::<ObjectHead>(head_key).await?;
     let existing = txn.get_for_update::<ObjectVersion>(version_key).await?;
     // R3 before G3 (plan §14 M-1): a replay of a committed attempt reconciles, never fails its own precondition

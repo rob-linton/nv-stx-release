@@ -1093,3 +1093,29 @@ fn get_many_batches_lock_distinct_keys_in_ascending_order() {
     assert_eq!(batches.concat(), ascending);
     assert!(read_batches(&[]).is_empty());
 }
+
+#[test]
+fn one_pc_is_off_for_the_hold_after_a_decline() {
+    // never declined: every transaction tries one phase
+    assert!(one_pc_allowed(0, 1));
+    assert!(one_pc_allowed(0, u64::MAX));
+    // a decline at 5,000 ms: the retry (and anything else begun in the hold) commits in two phases
+    assert!(!one_pc_allowed(5_000, 5_000));
+    assert!(!one_pc_allowed(5_000, 5_000 + ONE_PC_HOLD_MS - 1));
+    assert!(one_pc_allowed(5_000, 5_000 + ONE_PC_HOLD_MS));
+    // a clock read before the decline (another thread's stamp) never wraps into "allowed"
+    assert!(!one_pc_allowed(5_000, 4_000));
+}
+
+#[test]
+fn the_gate_holds_after_declined_and_its_stamp_is_never_zero() {
+    let g = OnePcGate::default();
+    assert!(g.allows());
+    g.declined();
+    // the stamp is milliseconds since the epoch plus 1, so a decline in the epoch's first millisecond is not "never"
+    assert_ne!(g.0.load(Ordering::Relaxed), 0);
+    assert!(
+        !g.allows(),
+        "a transaction begun right after a decline must commit in two phases"
+    );
+}

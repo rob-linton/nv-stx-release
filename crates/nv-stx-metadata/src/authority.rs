@@ -1900,6 +1900,23 @@ pub trait GuardedTxn: Send {
             Ok(out)
         }
     }
+    /// Locks every key of `keys` (records of any family, each built by its typed key under this transaction's scope)
+    /// in as few requests as the implementor can, ahead of the locking reads that need them (D37, the up-front lock
+    /// batch). It is a round-trip optimisation only: callers still read each key with
+    /// [`GuardedTxn::get_for_update`] or [`GuardedTxn::emit_all`] and check what they read, and an implementor may
+    /// answer those reads from this batch, because a key this transaction holds locked cannot change under it. The
+    /// keys are given in the caller's lock order (a publication: head, then version); a batching implementor sends
+    /// them in one request. The default does nothing, so the later reads lock one key at a time, as before.
+    ///
+    /// # Errors
+    /// The key codec's errors and the lock request's failure class, as [`GuardedTxn::get_for_update`].
+    fn lock_ahead(
+        &mut self,
+        keys: &[&dyn RecordKey],
+    ) -> impl Future<Output = Result<(), MdError>> + Send {
+        let _ = keys;
+        async { Ok(()) }
+    }
     /// Queues a write.
     ///
     /// # Errors
