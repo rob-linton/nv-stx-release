@@ -1845,6 +1845,14 @@ impl SessionExec {
                     tracing::warn!("exec: a LocalRelay GET on a session with no bound relay pool");
                     return code(RpcStatus::TransportUnavailable, err::ERR_UNSUPPORTED);
                 }
+                // R-E diagnostics: the first relay GET this process serves, once (the lb logs its own side)
+                static FIRST_RELAY: std::sync::atomic::AtomicBool =
+                    std::sync::atomic::AtomicBool::new(false);
+                if relay && !FIRST_RELAY.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    tracing::info!(
+                        "exec: first LocalRelay GET (windows into the lb's relay slots)"
+                    );
+                }
                 let window = if relay {
                     nv_stx_transport::local_ipc::relay::SLOT_SIZE
                 } else {

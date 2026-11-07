@@ -57,6 +57,8 @@ struct Ledger {
 pub(crate) struct Relay {
     pool: RelayPool,
     ledger: Mutex<Ledger>,
+    /// Which once-per-session diagnostics were logged ([`Relay::once`]).
+    notes: std::sync::atomic::AtomicU8,
 }
 
 impl Relay {
@@ -70,7 +72,16 @@ impl Relay {
                 generations: vec![0; n],
                 fenced: false,
             }),
+            notes: std::sync::atomic::AtomicU8::new(0),
         }
+    }
+
+    /// `true` the first time `note` is asked for on this session: a diagnostic logged once, not per GET.
+    pub(crate) fn once(&self, note: u8) -> bool {
+        self.notes
+            .fetch_or(note, std::sync::atomic::Ordering::Relaxed)
+            & note
+            == 0
     }
 
     fn ledger(&self) -> std::sync::MutexGuard<'_, Ledger> {

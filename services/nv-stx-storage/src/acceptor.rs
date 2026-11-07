@@ -2404,7 +2404,11 @@ impl crate::exec::route_put::StreamIo for ConnStream<'_> {
     }
 
     fn send_event(&mut self, ev: nv_stx_rpc::proto::exec::StreamEvent) -> bool {
-        if let Some(nv_stx_rpc::proto::exec::stream_event::Event::WindowPosted(w)) = &ev.event {
+        // an inline window goes out in place; a relay post (operator q44 R-E: `window` is the 12-byte slot reference,
+        // `len` the slot's bytes) is encoded as built, never with `len` recomputed from the reference
+        if let Some(nv_stx_rpc::proto::exec::stream_event::Event::WindowPosted(w)) = &ev.event
+            && usize::try_from(w.len).ok() == Some(w.window.len())
+        {
             return self.send_window(w.seq, w.logical_offset, &w.window, w.crc32c);
         }
         let body = ev.encode_to_vec();
@@ -3490,6 +3494,80 @@ mod tests {
         let blocked = slow_operation("live-blocked", false);
         assert!(blocked.closed, "{blocked:?}");
         assert!(!blocked.answered, "{blocked:?}");
+    }
+
+    /// Operator q44 R-E (the bench of 7 November 2026: every first relay GET of a session was refused because its post
+    /// went out with `len` 12). ALLOW: a relay post (`window` the 12-byte slot reference) reaches the lb with the slot's
+    /// `len` unchanged. PRESERVE: an inline window still goes out in place, its `len` the bytes it carries.
+    #[cfg(feature = "bed-config-source")]
+    #[test]
+    fn a_relay_post_keeps_its_slot_length_and_an_inline_window_its_bytes() {
+        use crate::exec::route_put::StreamIo as _;
+        use nv_stx_rpc::proto::exec as px;
+        let (me, peer) = pair("relay-post-len");
+        let mut lb = ready_machine(Side::Initiator, SessionConfig::default());
+        let id = lb.open_stream().expect("open");
+        let req = FrameHeader::new(FrameType::Request, 0, id, 1, lb.decode_limits()).expect("hdr");
+        peer.send(&[&req.encode()[..], &[0u8][..]].concat())
+            .expect("request");
+        let mut conn = Conn {
+            sock: me,
+            session: ready_machine(Side::Acceptor, SessionConfig::default()),
+            started: Instant::now(),
+            buf: Zeroizing::new(Vec::new()),
+            reading_since: std::cell::Cell::new(None),
+            send_buf: std::cell::RefCell::new(Zeroizing::new(Vec::new())),
+            send_cap: usize::MAX,
+            relay: None,
+            take_fd: false,
+            passed_fd: None,
+        };
+        conn.size_buffer();
+        let stop = AtomicBool::new(false);
+        let Recv::Frame(h, n) = conn.recv(&stop) else {
+            panic!("the lb's REQUEST");
+        };
+        assert!(!conn.feed(h, n));
+        conn.wipe(n);
+        let keys = ready_keys();
+        let post = |len: u32, window: Vec<u8>| px::StreamEvent {
+            event: Some(px::stream_event::Event::WindowPosted(px::WindowPosted {
+                seq: 0,
+                logical_offset: 0,
+                len,
+                window,
+                crc32c: 7,
+            })),
+        };
+        let reference = vec![0x5A; 12];
+        {
+            let mut io = ConnStream {
+                conn: &mut conn,
+                id,
+                stop: &stop,
+                meta: None,
+                keys: &keys,
+                pending: std::collections::VecDeque::new(),
+            };
+            assert!(io.send_event(post(262_144, reference.clone())));
+            assert!(io.send_event(post(5, b"bytes".to_vec())));
+        }
+        let mut got = Vec::new();
+        let mut buf = vec![0u8; 1 << 16];
+        for _ in 0..2 {
+            let n = peer.recv(&mut buf).expect("an event");
+            let body = buf.get(HEADER_LEN..n).expect("a body");
+            match px::StreamEvent::decode(body).expect("a StreamEvent").event {
+                Some(px::stream_event::Event::WindowPosted(w)) => got.push((w.len, w.window)),
+                other => panic!("{other:?}"),
+            }
+        }
+        assert_eq!(got[0], (262_144, reference), "the relay post's slot length");
+        assert_eq!(
+            got[1],
+            (5, b"bytes".to_vec()),
+            "the inline window, in place"
+        );
     }
 
     /// D37 storage META concurrency. A session hands each META call to its host and goes on reading. The host here
