@@ -266,14 +266,43 @@ async fn the_pin_outlives_every_window_in_flight() {
     // four read workers, five 500 ms windows: the last finishes at about 1 s; wait well past it
     tokio::time::sleep(Duration::from_millis(3000)).await;
     let pin_at = pos(&log, "pin1").expect("the pin was released after the drain");
-    for i in 1..6u64 {
-        let d = pos(&log, &format!("decoded1.{i}")).expect("every window drained");
+    // windows 1..4 were taken by the four workers before the failure; a window taken after it is never read
+    // (`deny_a_dead_streams_queued_window_is_never_read`), so every window that was read drained before the pin went
+    assert_read_windows_drained_before_pin(&log, 1, &[0], pin_at);
+    for i in 1..5u64 {
+        assert!(
+            pos(&log, &format!("read1.{i}")).is_some(),
+            "window {i} was read"
+        );
+    }
+    drop(a);
+}
+
+/// Every window of `stream` that was read (except the `failed` ones, which never reach decode) was decoded before the
+/// pin was released at `pin_at`, and no read started after it.
+fn assert_read_windows_drained_before_pin(log: &Log, stream: u64, failed: &[u64], pin_at: usize) {
+    let prefix = format!("read{stream}.");
+    let read: Vec<(usize, u64)> = log
+        .lock()
+        .unwrap()
+        .iter()
+        .enumerate()
+        .filter_map(|(at, e)| Some((at, e.strip_prefix(&prefix)?.parse().ok()?)))
+        .collect();
+    for (at, i) in read {
+        assert!(
+            at < pin_at,
+            "window {i} was read after the pin was released"
+        );
+        if failed.contains(&i) {
+            continue;
+        }
+        let d = pos(log, &format!("decoded{stream}.{i}")).expect("every window read drained");
         assert!(
             d < pin_at,
             "window {i} was still in flight when the pin was released"
         );
     }
-    drop(a);
 }
 
 /// (d) Backpressure: `readahead` bounds what a stream has outstanding (the next submit waits until the consumer takes
@@ -378,8 +407,56 @@ async fn a_dropped_stream_is_cancelled_and_drains() {
     );
     tokio::time::sleep(Duration::from_millis(400)).await;
     let pin_at = pos(&log, "pin1").expect("released after the drain");
-    assert!(pos(&log, "decoded1.3").unwrap() < pin_at);
+    // a window the read stage takes after the drop is never read; every one taken before it drained first
+    assert_read_windows_drained_before_pin(&log, 1, &[], pin_at);
     assert!(p.open(Pin(log.clone(), 2)).is_ok());
+}
+
+/// DENY: a window still queued for the read stage when its stream has already ended (an earlier window failed) or its
+/// handle was dropped is never read (in a GET, never granted a pool slot nor read from the store): it only passes on so
+/// the emitter redeems it. Two read workers are held by stream 1's 100 ms reads, so stream 2's second window and stream
+/// 3's only window reach the read stage after stream 2's failure was received and stream 3's handle dropped.
+/// PRESERVE: stream 1 reads both its windows, stream 3's pin is released, and its slot opens again.
+#[tokio::test(start_paused = true)]
+async fn deny_a_dead_streams_queued_window_is_never_read() {
+    let log: Log = Arc::default();
+    let c = ReadConfig {
+        read_workers: 2,
+        verify_workers: 1,
+        decode_workers: 1,
+        depth: 8,
+        max_streams: 3,
+        readahead: 2,
+        respawn: NO_RESPAWN,
+    };
+    let p = path(c, &log);
+    let mut one = p.open(Pin(log.clone(), 1)).unwrap();
+    let mut two = p.open(Pin(log.clone(), 2)).unwrap();
+    let mut three = p.open(Pin(log.clone(), 3)).unwrap();
+    // queue order y0, x0, y1, x1, z0: one worker holds 1.0, the other fails 2.0 at once and then holds 1.1
+    one.submit(tw(1, 0, 100), false).await.unwrap();
+    let bad = TW {
+        bad: true,
+        ..tw(2, 0, 0)
+    };
+    two.submit(bad, false).await.unwrap();
+    one.submit(tw(1, 1, 100), true).await.unwrap();
+    two.submit(tw(2, 1, 0), true).await.unwrap();
+    three.submit(tw(3, 0, 0), true).await.unwrap();
+    drop(three);
+    assert_eq!(collect(&mut two).await, vec![Err("CRC")]);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(collect(&mut one).await, vec![Ok(1000), Ok(1001)]);
+    let reads: Vec<String> = log
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|e| e.starts_with("read"))
+        .cloned()
+        .collect();
+    assert_eq!(reads, ["read1.0", "read2.0", "read1.1"], "{reads:?}");
+    assert!(pos(&log, "pin3").is_some(), "the dropped stream drained");
+    assert!(p.open(Pin(log.clone(), 4)).is_ok());
 }
 
 /// (g) Meters: verify counts verified bytes only (a failed verify adds no bytes); emit counts the emitted windows.
