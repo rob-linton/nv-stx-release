@@ -1,26 +1,32 @@
 //! `pool-negatives` (WP-M0-12 task 3, S0.12): the loop-image negative cases of `tests/benchmarks/m0/xfs-METHOD.md` §3
-//! row 3 against CP-014's real open path, one case per invocation. Test tooling (SEAM-01 INV-WS-50): `dist --example`
-//! builds it as `artifact_kind = "example"`, and it is never packaged.
+//! row 3 against CP-014's real `PoolLifecycle::open` and store, one case per invocation. Test tooling (SEAM-01
+//! INV-WS-50): `dist --example` builds it as `artifact_kind = "example"`, and it is never packaged.
 //!
-//! - `open` runs what nv-stx-storage runs for one configured pool, in order: one `discover_host`, `check_attachment`
-//!   for the declared class, `XfsLifecycle::open`, one record written to the fixture's allocation, and that record read
-//!   back. It stops at the first refusal and prints one JSON line naming the stage, the check that refused and the
-//!   file count under the mount before and after. A refusal before `open` still calls `open` (with an `unknown`
-//!   attachment), which must refuse too, so a missing mount never lets a write land in the empty mountpoint.
+//! - `open` runs what a restart or adoption runs for one registered pool once its class check has passed:
+//!   `XfsLifecycle::open` over the real host roots (mountinfo, `statfs`, `openat2` beneath the mount, udev's fs UUID,
+//!   `POOL.desc`, `LOCK`), then one record written to the fixture's allocation and read back. It stops at the first
+//!   refusal and prints one JSON line naming the stage, the check that refused and the file count under the mount
+//!   before and after.
+//!   - Discovery is not run: a loop device is a software block device, never a discovery candidate (SEAM-04 §3.2), so
+//!     no loop pool passes the storage open pass at all. The registration carries the `unknown` attachment, which
+//!     opens only a development-only pool (INV-PF-42).
 //! - `discover` prints every discovery record and, for one `--mount`, the class check of a declared class: the
-//!   host-exported classification case.
+//!   host-exported classification case, on the real data disk.
+//! - `init` writes a fixture pool tree (`nv-stx/`, `POOL.desc`, one allocation with its `ALLOC.desc`) on a mounted
+//!   filesystem, development-only with flush profile 99, and prints the fixture report the other modes read. It is a
+//!   fixture writer, not adoption (OD-PF-06): `bed-pool-init` runs discovery first and so refuses a loop mount.
 //!
-//! The fixture is a `bed-pool-init` report (its one JSON line, in a file). The tool never formats, mounts, unmounts or
-//! edits anything: the root driver `tests/benchmarks/m0/runs/s012-t3-loop-negatives.sh` builds and mutates the loop
-//! images, and runs this as the unprivileged account. Results are development storage evidence only (D24).
+//! The tool never formats, mounts, unmounts or edits anything outside the fixture tree it is told to write: the root
+//! driver `tests/benchmarks/m0/runs/s012-t3-loop-negatives.sh` builds and mutates the loop images, and runs this as
+//! the unprivileged account. Results are development storage evidence only (D24).
 //!
 //! Exit codes: 0 the observed outcome is the expected one, 1 it is not (a product finding), 2 usage, 3 harness (a
-//! fixture that cannot be read, a failed discovery in `discover` mode, a bounded walk overrun): NO DATA. In `open`
-//! mode a failed discovery is the `discovery` refusal, as nv-stx-storage opens nothing after one.
+//! fixture that cannot be read or written, a failed discovery in `discover` mode, a bounded walk overrun): NO DATA.
 #![forbid(unsafe_code)]
 #![allow(clippy::print_stdout, clippy::print_stderr)] // a command-line tool reports on its own streams
 
 use std::collections::BTreeMap;
+use std::os::unix::fs::DirBuilderExt;
 use std::path::Path;
 use std::pin::pin;
 use std::process::ExitCode;
@@ -29,16 +35,22 @@ use std::task::{Context, Poll, Waker};
 
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use nv_stx_cp_014_xfs_store::discovery::{HostRoots, discover_host};
+use nv_stx_cp_014_xfs_store::lane::allocation_dir;
 use nv_stx_cp_014_xfs_store::lifecycle::{XfsLifecycle, XfsLifecycleConfig, check_attachment};
 use nv_stx_cp_014_xfs_store::pool_identity::IdentityMismatch;
+use nv_stx_cp_014_xfs_store::probe::POOL_ROOT;
 use nv_stx_cp_014_xfs_store::store::{BaselineRepr, SegmentIdSource};
 use nv_stx_encoded_store::pool::{
-    Attachment, AttachmentClass, MediaClass, PoolLifecycle, PoolRegistration,
+    Attachment, AttachmentClass, MediaClass, PoolLifecycle, PoolRegistration, Qualification,
 };
 use nv_stx_encoded_store::store::{
     EncodedStore, ReadRequest, RecordWrite, Representation, StoreOps, StoreScope, WriteBatch,
 };
 use nv_stx_errors::{NvStxError, err};
+use nv_stx_format::desc::{
+    AllocationDescriptorV1, AllocationState, ClonePolicy, FlushProfile, PoolDescriptorV1,
+    encode_allocation_descriptor, encode_pool_descriptor,
+};
 use nv_stx_format::record::{
     CHECKSUM_CRC32C_BLOCKED, RecordKind, TLV_CRITICAL, TLV_IN_AAD, TLV_PROFILE_CONTEXT, Tlv,
 };
@@ -50,16 +62,20 @@ use nv_stx_types::id::{
 };
 use nv_stx_types::repr::{self, ReprTag};
 
-const USAGE: &str = "usage:\n  pool-negatives open --case <id> --report <bed-pool-init report file> --declared \
-<dpu-pcie|dpu-hba|host-exported> --expect \
-<adopted|refused-before-write|refused-attachment|refused-open|refused-write>[:<check>|<check>...] \
-[--fs-uuid-of <another report file>]\n  pool-negatives discover --cluster <cl_...> [--mount <abs path> --declared <class> \
---expect-class <class> --expect <ok|refused:<kind>>]";
+const USAGE: &str = "usage:\n  pool-negatives init --mount <abs path> --cluster <cl_> --node <nd_> --pool <pl_> \
+--fs-uuid <superblock uuid> --tenant <tn_> --namespace <ns_> --allocation <al_> --generation <n>\n  \
+pool-negatives open --case <id> --report <fixture report file> --expect <adopted|refused-open|refused-write|\
+refused-read>[:<check>|<check>...] [--fs-uuid-of <another report file>]\n  pool-negatives discover --cluster <cl_> \
+[--mount <abs path> --declared <dpu-pcie|dpu-hba|host-exported> --expect-class <class> --expect <ok|refused:<kind>>]";
 
 /// The most entries the before/after walk of a mount visits; more is a harness failure, never a partial count.
 const WALK_MAX: u64 = 100_000;
 /// The record each adopted case writes and reads back.
 const PAYLOAD_LEN: usize = 65_536;
+/// The fixture pool's geometry (bed-pool-init's).
+const RECORD_ALIGNMENT: u32 = 4096;
+const CHECK_BLOCK_SIZE: u32 = 65536;
+const RESERVED_TO: u64 = 64 * 1024;
 
 fn main() -> ExitCode {
     let argv: Result<Vec<String>, _> = std::env::args_os()
@@ -78,6 +94,7 @@ fn main() -> ExitCode {
         }
     };
     let r = match mode.as_str() {
+        "init" => init_case(&flags),
         "open" => open_case(&flags),
         "discover" => discover_case(&flags),
         _ => Err(Fail::Usage(format!("unknown mode {mode:?}"))),
@@ -131,6 +148,19 @@ fn need<'a>(f: &'a Flags, name: &str) -> Result<&'a str, Fail> {
         .ok_or_else(|| Fail::Usage(format!("--{name} is required")))
 }
 
+fn only(f: &Flags, allowed: &[&str]) -> Result<(), Fail> {
+    match f.keys().find(|k| !allowed.contains(&k.as_str())) {
+        Some(extra) => Err(Fail::Usage(format!("unknown flag --{extra}"))),
+        None => Ok(()),
+    }
+}
+
+fn typed<T: std::str::FromStr>(f: &Flags, name: &str) -> Result<T, Fail> {
+    need(f, name)?
+        .parse()
+        .map_err(|_| Fail::Usage(format!("--{name}: not a canonical ID of its kind")))
+}
+
 fn class(s: &str) -> Result<AttachmentClass, Fail> {
     match s {
         "dpu-pcie" => Ok(AttachmentClass::DpuPcie),
@@ -163,11 +193,9 @@ fn expect(s: &str) -> Result<Expect, Fail> {
     };
     let stage = match head {
         "adopted" => "adopted",
-        // storage opens nothing after a failed discovery pass, so a refusal there or at either check is one outcome
-        "refused-before-write" => "before-write",
-        "refused-attachment" => "attachment",
         "refused-open" => "open",
         "refused-write" => "write",
+        "refused-read" => "read",
         _ => return Err(Fail::Usage(format!("unknown --expect {s:?}"))),
     };
     if stage == "adopted" && !checks.is_empty() || checks.iter().any(String::is_empty) {
@@ -179,29 +207,25 @@ fn expect(s: &str) -> Result<Expect, Fail> {
 /// What one case observed.
 #[derive(Debug, PartialEq, Eq)]
 struct Observed {
-    /// `discovery`, `attachment`, `open`, `write` or `read` for a refusal there; `adopted` when every step passed.
+    /// `open`, `write` or `read` for a refusal there; `adopted` when every step passed.
     stage: &'static str,
-    /// The refusing check: an `AttachmentRefusal` name, an `IdentityMismatch` name, or an error code name.
+    /// The refusing check: an `IdentityMismatch` name, or an error code name.
     check: Option<String>,
 }
 
-/// The verdict: the stage matches and, when checks are named, the refusing check is one of them. A refusal must also
-/// leave the mount's file count unchanged.
+/// The verdict: the stage matches and, when checks are named, the refusing check is one of them. A refusal before
+/// the write must also leave the mount's file count unchanged (nothing written, INV-PF-10).
 fn verdict(want: &Expect, got: &Observed, files_before: u64, files_after: u64) -> bool {
-    let stage_ok = match want.stage {
-        "before-write" => matches!(got.stage, "discovery" | "attachment" | "open"),
-        s => s == got.stage,
-    };
-    if !stage_ok {
+    if want.stage != got.stage {
         return false;
     }
-    if got.stage != "adopted" && files_after != files_before {
+    if matches!(got.stage, "open" | "write") && files_after != files_before {
         return false;
     }
     want.checks.is_empty() || got.check.as_ref().is_some_and(|c| want.checks.contains(c))
 }
 
-/// The names of the refusing check of an error: the `IdentityMismatch` source when there is one, else the code.
+/// The refusing check of an error: its `IdentityMismatch` source when there is one, else its code's name.
 fn check_of(e: &NvStxError) -> String {
     std::error::Error::source(e)
         .and_then(|s| s.downcast_ref::<IdentityMismatch>())
@@ -238,7 +262,7 @@ fn walk(p: &Path) -> Result<u64, Fail> {
     Ok(n)
 }
 
-/// One `bed-pool-init` report: the registration and its first allocation.
+/// One fixture report: the registration and its allocation.
 struct Fixture {
     mount: String,
     cluster: [u8; 16],
@@ -251,15 +275,28 @@ struct Fixture {
     generation: u64,
 }
 
-fn hex16(s: &str) -> Option<[u8; 16]> {
-    if s.len() != 32 || !s.bytes().all(|c| c.is_ascii_hexdigit()) {
+/// 32 hex digits, or a dashed UUID (`8-4-4-4-12`); any other spelling is refused.
+fn uuid16(s: &str) -> Option<[u8; 16]> {
+    let dashed = s.len() == 36
+        && s.char_indices()
+            .all(|(i, c)| matches!(i, 8 | 13 | 18 | 23) == (c == '-'));
+    let hex: String = if dashed {
+        s.chars().filter(|c| *c != '-').collect()
+    } else {
+        s.to_owned()
+    };
+    if hex.len() != 32 || !hex.bytes().all(|c| c.is_ascii_hexdigit()) {
         return None;
     }
     let mut out = [0u8; 16];
     for (i, b) in out.iter_mut().enumerate() {
-        *b = u8::from_str_radix(s.get(i * 2..i * 2 + 2)?, 16).ok()?;
+        *b = u8::from_str_radix(hex.get(i * 2..i * 2 + 2)?, 16).ok()?;
     }
     Some(out)
+}
+
+fn hex(b: &[u8; 16]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
 fn fixture(path: &str) -> Result<Fixture, Fail> {
@@ -287,7 +324,9 @@ fn fixture(path: &str) -> Result<Fixture, Fail> {
             .and_then(|t| t.parse::<PoolId>().ok())
             .ok_or_else(|| bad("pool"))?
             .as_bytes(),
-        fs_uuid: s("fs_uuid").and_then(hex16).ok_or_else(|| bad("fs_uuid"))?,
+        fs_uuid: s("fs_uuid")
+            .and_then(uuid16)
+            .ok_or_else(|| bad("fs_uuid"))?,
         tenant: as_("tenant")
             .and_then(|t| t.parse().ok())
             .ok_or_else(|| bad("tenant"))?,
@@ -364,53 +403,30 @@ fn raw_rep() -> Representation {
     }
 }
 
-/// Discovery, the class check, `open`, one write and its read-back; the first refusal ends the case.
-fn run_open(
-    fx: &Fixture,
-    reg_fs_uuid: [u8; 16],
-    declared: AttachmentClass,
-) -> Result<Observed, Fail> {
+/// `open`, one write and its read-back; the first refusal ends the case.
+fn run_open(fx: &Fixture, reg_fs_uuid: [u8; 16]) -> Result<Observed, Fail> {
     let refused = |stage, check| Observed {
         stage,
         check: Some(check),
     };
-    let mount = Path::new(&fx.mount);
-    // a failed discovery pass opens no pool in nv-stx-storage (`discovery-failed`): a refusal, never a harness fault
-    let records = match discover_host(&HostRoots::card(), fx.cluster) {
-        Ok(r) => r,
-        Err(e) => return Ok(refused("discovery", check_of(&e))),
-    };
-    let lc = lifecycle();
-    let mut reg = PoolRegistration {
+    let reg = PoolRegistration {
         cluster_id: fx.cluster,
         node_id: fx.node,
         pool_id: fx.pool,
         fs_uuid: reg_fs_uuid,
+        // SEAM-04 INV-PF-42: the class discovery gives what it cannot classify; it opens a development-only pool only
         attachment: Attachment::Unknown,
     };
-    match check_attachment(declared, mount, &records) {
-        Ok((observed, _warn)) => reg.attachment = observed,
-        Err(r) => {
-            // storage stops here; `open` itself must refuse the same mount, and the walk proves nothing was written
-            let open_refused = block_on(lc.open(mount, &reg)).is_err();
-            let check = if open_refused {
-                r.as_str().to_owned()
-            } else {
-                format!("{}+open-adopted", r.as_str())
-            };
-            return Ok(refused("attachment", check));
-        }
-    }
-    let pool = match block_on(lc.open(mount, &reg)) {
+    let pool = match block_on(lifecycle().open(Path::new(&fx.mount), &reg)) {
         Ok(p) => p,
         Err(e) => return Ok(refused("open", check_of(&e))),
     };
     let rng = SystemRandom::new();
     let id = || random16(&rng).ok_or_else(|| Fail::Harness("random source".into()));
+    let harness_id = |_| Fail::Harness("id".into());
     let scope = |ops| -> Result<StoreScope, Fail> {
         Ok(StoreScope {
-            capability: ScopedCapabilityId::from_bytes(id()?)
-                .map_err(|_| Fail::Harness("id".into()))?,
+            capability: ScopedCapabilityId::from_bytes(id()?).map_err(harness_id)?,
             tenant: fx.tenant,
             namespace: fx.namespace,
             allocation: fx.allocation,
@@ -421,7 +437,6 @@ fn run_open(
     };
     let payload: Vec<u8> = (0..PAYLOAD_LEN).map(|i| (i % 251) as u8).collect();
     let tlvs = [profile_context()];
-    let harness_id = |_| Fail::Harness("id".into());
     let rec = RecordWrite {
         record_id: RecordId::from_bytes(id()?).map_err(harness_id)?,
         kind: RecordKind::DataChunk,
@@ -461,30 +476,25 @@ fn run_open(
 }
 
 fn open_case(f: &Flags) -> Result<bool, Fail> {
+    only(f, &["case", "expect", "report", "fs-uuid-of"])?;
     let case = need(f, "case")?;
-    let want = expect(need(f, "expect")?)?;
-    let declared = class(need(f, "declared")?)?;
+    let want_text = need(f, "expect")?;
+    let want = expect(want_text)?;
     let fx = fixture(need(f, "report")?)?;
     let reg_fs_uuid = match f.get("fs-uuid-of") {
         Some(p) => fixture(p)?.fs_uuid,
         None => fx.fs_uuid,
     };
-    if let Some(extra) = f
-        .keys()
-        .find(|k| !["case", "expect", "declared", "report", "fs-uuid-of"].contains(&k.as_str()))
-    {
-        return Err(Fail::Usage(format!("unknown flag --{extra}")));
-    }
     let mount = Path::new(&fx.mount);
     let before = walk(mount)?;
-    let got = run_open(&fx, reg_fs_uuid, declared)?;
+    let got = run_open(&fx, reg_fs_uuid)?;
     let after = walk(mount)?;
     let pass = verdict(&want, &got, before, after);
     println!(
         "{}",
         serde_json::json!({
             "case": case,
-            "expect": need(f, "expect")?,
+            "expect": want_text,
             "stage": got.stage,
             "check": got.check,
             "files_before": before,
@@ -496,18 +506,120 @@ fn open_case(f: &Flags) -> Result<bool, Fail> {
     Ok(pass)
 }
 
-fn discover_case(f: &Flags) -> Result<bool, Fail> {
-    let cluster = *need(f, "cluster")?
-        .parse::<ClusterId>()
-        .map_err(|_| Fail::Usage("--cluster: not a cluster ID".into()))?
-        .as_bytes();
-    if let Some(extra) = f
-        .keys()
-        .find(|k| !["cluster", "mount", "declared", "expect-class", "expect"].contains(&k.as_str()))
-    {
-        return Err(Fail::Usage(format!("unknown flag --{extra}")));
+/// The fixture pool tree, development-only, then its report on stdout. Refuses an existing `nv-stx`.
+fn init_case(f: &Flags) -> Result<bool, Fail> {
+    only(
+        f,
+        &[
+            "mount",
+            "cluster",
+            "node",
+            "pool",
+            "fs-uuid",
+            "tenant",
+            "namespace",
+            "allocation",
+            "generation",
+        ],
+    )?;
+    let mount = need(f, "mount")?;
+    if !mount.starts_with('/') {
+        return Err(Fail::Usage("--mount: not an absolute path".into()));
     }
-    let records = discover_host(&HostRoots::card(), cluster)
+    let cluster: ClusterId = typed(f, "cluster")?;
+    let node: NodeId = typed(f, "node")?;
+    let pool_id: PoolId = typed(f, "pool")?;
+    let tenant: TenantId = typed(f, "tenant")?;
+    let namespace: NamespaceId = typed(f, "namespace")?;
+    let allocation: AllocationId = typed(f, "allocation")?;
+    let generation: u64 = need(f, "generation")?
+        .parse()
+        .map_err(|_| Fail::Usage("--generation: not a number".into()))?;
+    let fs_uuid =
+        uuid16(need(f, "fs-uuid")?).ok_or_else(|| Fail::Usage("--fs-uuid: not a UUID".into()))?;
+    let rng = SystemRandom::new();
+    let rand = || random16(&rng).ok_or_else(|| Fail::Harness("random source".into()));
+    let pool = PoolDescriptorV1 {
+        optional_features: 0,
+        cluster_id: *cluster.as_bytes(),
+        node_id: *node.as_bytes(),
+        pool_id: *pool_id.as_bytes(),
+        fs_uuid,
+        media_class: MediaClass::Nvme,
+        // SEAM-04 INV-PF-42: a fixture on host-exported storage is development-only with flush profile 99
+        qualification: Qualification::DevelopmentOnly,
+        record_alignment: RECORD_ALIGNMENT,
+        check_block_size: CHECK_BLOCK_SIZE,
+        flush_profile: FlushProfile::DevelopmentUnqualified,
+        clone_policy: ClonePolicy::ReflinkBannedInCode,
+        pool_generation: 1,
+        device_identity_kind: 0,
+        device_identity: Vec::new(),
+        provisioning_policy_id: rand()?,
+        descriptor_seq: 1,
+        tlvs: Vec::new(),
+    };
+    let alloc = AllocationDescriptorV1 {
+        optional_features: 0,
+        xfs_project_id: 0,
+        allocation_id: *allocation.as_bytes(),
+        pool_id: pool.pool_id,
+        tenant_id: *tenant.as_bytes(),
+        namespace_id: *namespace.as_bytes(),
+        allocation_generation: generation,
+        segment_generation_reserved_to: RESERVED_TO,
+        state: AllocationState::Active,
+        granted_by_capability: rand()?,
+        descriptor_seq: 1,
+        tlvs: Vec::new(),
+    };
+    let io = |what: &str, e: std::io::Error| Fail::Harness(format!("init: {what}: {e}"));
+    let root = Path::new(mount).join(POOL_ROOT);
+    // never over an existing tree: a fixture is written once, on a fresh filesystem
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&root)
+        .map_err(|e| io(POOL_ROOT, e))?;
+    let pool_bytes = encode_pool_descriptor(&pool)
+        .map_err(|_| Fail::Harness("init: POOL.desc does not encode".into()))?;
+    let alloc_bytes = encode_allocation_descriptor(&alloc)
+        .map_err(|_| Fail::Harness("init: ALLOC.desc does not encode".into()))?;
+    let adir = root.join(allocation_dir(allocation.as_bytes()));
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .recursive(true)
+        .create(&adir)
+        .map_err(|e| io("allocation directory", e))?;
+    std::fs::write(adir.join("ALLOC.desc"), alloc_bytes).map_err(|e| io("ALLOC.desc", e))?;
+    // POOL.desc last, as adoption writes it (§3.4): a tree without it is not a pool
+    std::fs::write(root.join("POOL.desc"), pool_bytes).map_err(|e| io("POOL.desc", e))?;
+    println!(
+        "{}",
+        serde_json::json!({
+            "mount": mount,
+            "cluster": cluster.to_string(),
+            "node": node.to_string(),
+            "pool": pool_id.to_string(),
+            "fs_uuid": hex(&fs_uuid),
+            "allocations": [{
+                "tenant": tenant.to_string(),
+                "namespace": namespace.to_string(),
+                "generation": generation,
+                "allocation": allocation.to_string(),
+            }],
+            "label": "s012-t3 fixture, development-only",
+        })
+    );
+    Ok(true)
+}
+
+fn discover_case(f: &Flags) -> Result<bool, Fail> {
+    only(
+        f,
+        &["cluster", "mount", "declared", "expect-class", "expect"],
+    )?;
+    let cluster: ClusterId = typed(f, "cluster")?;
+    let records = discover_host(&HostRoots::card(), *cluster.as_bytes())
         .map_err(|e| Fail::Harness(format!("discovery failed: {}", check_of(&e))))?;
     for r in &records {
         println!(
@@ -559,6 +671,13 @@ mod tests {
         s.split_whitespace().map(str::to_owned).collect()
     }
 
+    fn tmp(name: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("pool-negatives-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
     #[test]
     fn flags_take_one_value_each_and_never_repeat() {
         let (m, f) = parse(&argv("open --case p0 --expect adopted")).unwrap();
@@ -567,6 +686,7 @@ mod tests {
         assert!(parse(&argv("open --case")).is_err());
         assert!(parse(&argv("open case")).is_err());
         assert!(parse(&[]).is_err());
+        assert!(only(&f, &["case"]).is_err(), "an unknown flag is refused");
     }
 
     #[test]
@@ -592,15 +712,15 @@ mod tests {
 
     #[test]
     fn a_verdict_needs_the_stage_the_check_and_no_write_on_a_refusal() {
-        let open = |c: &str| Observed {
-            stage: "open",
+        let at = |stage, c: &str| Observed {
+            stage,
             check: Some(c.into()),
         };
         let want = expect("refused-open:FsUuid").unwrap();
-        assert!(verdict(&want, &open("FsUuid"), 3, 3));
-        assert!(!verdict(&want, &open("Pool"), 3, 3), "another check");
+        assert!(verdict(&want, &at("open", "FsUuid"), 3, 3));
+        assert!(!verdict(&want, &at("open", "Pool"), 3, 3), "another check");
         assert!(
-            !verdict(&want, &open("FsUuid"), 3, 4),
+            !verdict(&want, &at("open", "FsUuid"), 3, 4),
             "a refusal that wrote"
         );
         let adopted = Observed {
@@ -612,55 +732,88 @@ mod tests {
             "a negative that adopted fails"
         );
         assert!(verdict(&expect("adopted").unwrap(), &adopted, 3, 9));
-        assert!(verdict(
-            &expect("refused-open").unwrap(),
-            &open("Pool"),
-            0,
-            0
-        ));
-        // before-write: a refusal at discovery, attachment or open, never a write or an adoption
-        let bw = expect("refused-before-write").unwrap();
-        for stage in ["discovery", "attachment", "open"] {
-            let o = Observed {
-                stage,
-                check: Some("x".into()),
-            };
-            assert!(verdict(&bw, &o, 1, 1), "{stage}");
-        }
-        let write = Observed {
-            stage: "write",
-            check: Some("PF_OWNERSHIP_MISMATCH".into()),
-        };
-        assert!(!verdict(&bw, &write, 1, 1));
-        assert!(!verdict(&bw, &adopted, 1, 5));
+        let w = expect("refused-write:PF_OWNERSHIP_MISMATCH").unwrap();
+        assert!(verdict(&w, &at("write", "PF_OWNERSHIP_MISMATCH"), 2, 2));
+        assert!(!verdict(&w, &at("write", "PF_OWNERSHIP_MISMATCH"), 2, 5));
+        assert!(!verdict(&w, &at("open", "PF_OWNERSHIP_MISMATCH"), 2, 2));
     }
 
     #[test]
-    fn a_fixture_is_the_bed_pool_init_report() {
-        let dir = std::env::temp_dir().join(format!("pool-negatives-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let p = dir.join("r.json");
+    fn uuids_take_the_dashed_or_the_hex_form_only() {
+        let want = uuid16("3f1c2d4e5a6b4c7d8e9fa0b1c2d3e4f5").unwrap();
+        assert_eq!(uuid16("3f1c2d4e-5a6b-4c7d-8e9f-a0b1c2d3e4f5"), Some(want));
+        for bad in [
+            "3f1c2d4e-5a6b4c7d-8e9f-a0b1c2d3e4f5-",
+            "3f1c2d4e5a6b4c7d8e9fa0b1c2d3e4f",
+            "3f1c2d4e-5a6b-4c7d-8e9f-a0b1c2d3e4fz",
+            "",
+        ] {
+            assert_eq!(uuid16(bad), None, "{bad}");
+        }
+    }
+
+    /// `init` writes the tree CP-014 reads (`nv-stx/POOL.desc`, the allocation's `ALLOC.desc`), its report is what
+    /// `open` reads back, and a second `init` refuses the existing tree.
+    #[test]
+    fn init_writes_a_fixture_open_can_read_and_never_over_an_existing_tree() {
+        let d = tmp("init");
         let id = |pfx: &str| format!("{pfx}_0123456789abcdefghjkmnpqrs");
+        let line = format!(
+            "init --mount {} --cluster {} --node {} --pool {} --fs-uuid 3f1c2d4e-5a6b-4c7d-8e9f-a0b1c2d3e4f5 \
+--tenant {} --namespace {} --allocation {} --generation 1",
+            d.display(),
+            id("cl"),
+            id("nd"),
+            id("pl"),
+            id("tn"),
+            id("ns"),
+            id("al")
+        );
+        let (_, f) = parse(&argv(&line)).unwrap();
+        assert!(init_case(&f).unwrap());
+        let root = d.join(POOL_ROOT);
+        let al: AllocationId = id("al").parse().unwrap();
+        assert!(root.join("POOL.desc").is_file());
+        assert!(
+            root.join(allocation_dir(al.as_bytes()))
+                .join("ALLOC.desc")
+                .is_file()
+        );
+        let pd = nv_stx_format::desc::decode_pool_descriptor(
+            &std::fs::read(root.join("POOL.desc")).unwrap(),
+            nv_stx_format::record::DecodeOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(pd.qualification, Qualification::DevelopmentOnly);
+        assert_eq!(hex(&pd.fs_uuid), "3f1c2d4e5a6b4c7d8e9fa0b1c2d3e4f5");
+        assert!(
+            matches!(init_case(&f), Err(Fail::Harness(_))),
+            "an existing tree"
+        );
+        // the report shape `fixture` reads
+        let r = d.join("r.json");
         let report = serde_json::json!({
-            "mount": "/mnt/x",
-            "cluster": id("cl"), "node": id("nd"), "pool": id("pl"),
+            "mount": d.to_str().unwrap(), "cluster": id("cl"), "node": id("nd"), "pool": id("pl"),
             "fs_uuid": "3f1c2d4e5a6b4c7d8e9fa0b1c2d3e4f5",
             "allocations": [{ "tenant": id("tn"), "namespace": id("ns"), "generation": 1, "allocation": id("al") }],
         });
-        std::fs::write(&p, format!("{report}\n")).unwrap();
-        let fx = fixture(p.to_str().unwrap()).unwrap();
-        assert_eq!(fx.mount, "/mnt/x");
-        assert_eq!(fx.fs_uuid[0], 0x3f);
-        assert_eq!(fx.generation, 1);
-        std::fs::write(&p, "{}").unwrap();
+        std::fs::write(&r, format!("{report}\n")).unwrap();
+        let fx = fixture(r.to_str().unwrap()).unwrap();
+        assert_eq!((fx.fs_uuid, fx.generation), (pd.fs_uuid, 1));
+        std::fs::write(&r, "{}").unwrap();
         assert!(matches!(
-            fixture(p.to_str().unwrap()),
+            fixture(r.to_str().unwrap()),
             Err(Fail::Harness(_))
         ));
-        let _ = std::fs::remove_dir_all(&dir);
+        // a plain directory is not a mount: the real open refuses it with nothing written
+        let before = walk(&d).unwrap();
+        let got = run_open(&fx, fx.fs_uuid).unwrap();
+        assert_eq!(got.stage, "open", "{got:?}");
+        assert_eq!(walk(&d).unwrap(), before);
+        let _ = std::fs::remove_dir_all(&d);
     }
 
-    /// The root driver's fixed fixture IDs are canonical IDs of their kinds (bed-pool-init would refuse them on the card).
+    /// The root driver's fixed fixture IDs are canonical IDs of their kinds (`init` would refuse them on the card).
     #[test]
     fn the_driver_ids_parse() {
         let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -674,20 +827,25 @@ mod tests {
         };
         assert!(val("CL").parse::<ClusterId>().is_ok());
         assert!(val("ND").parse::<NodeId>().is_ok());
-        assert!(val("PL_A").parse::<PoolId>().is_ok());
-        assert!(val("PL_B").parse::<PoolId>().is_ok());
+        for k in ["PL_A", "PL_B"] {
+            assert!(val(k).parse::<PoolId>().is_ok(), "{k}");
+        }
+        for k in ["AL_A", "AL_B"] {
+            assert!(val(k).parse::<AllocationId>().is_ok(), "{k}");
+        }
         assert_ne!(val("PL_A"), val("PL_B"));
+        assert_ne!(val("AL_A"), val("AL_B"));
         assert!(val("TN").parse::<TenantId>().is_ok());
         assert!(val("NS").parse::<NamespaceId>().is_ok());
     }
 
     #[test]
     fn the_walk_counts_every_entry_and_a_missing_path_is_zero() {
-        let dir = std::env::temp_dir().join(format!("pool-negatives-walk-{}", std::process::id()));
-        std::fs::create_dir_all(dir.join("a/b")).unwrap();
-        std::fs::write(dir.join("a/b/f"), b"x").unwrap();
-        assert_eq!(walk(&dir).unwrap(), 3);
-        assert_eq!(walk(&dir.join("absent")).unwrap(), 0);
-        let _ = std::fs::remove_dir_all(&dir);
+        let d = tmp("walk");
+        std::fs::create_dir_all(d.join("a/b")).unwrap();
+        std::fs::write(d.join("a/b/f"), b"x").unwrap();
+        assert_eq!(walk(&d).unwrap(), 3);
+        assert_eq!(walk(&d.join("absent")).unwrap(), 0);
+        let _ = std::fs::remove_dir_all(&d);
     }
 }
