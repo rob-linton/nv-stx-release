@@ -1014,7 +1014,7 @@ owns the binding requirements of MVP §12 L954 and the rule that publication wai
 | `target` | `Put{commit_id}` or `Part{upload_id, part_number, part_generation, commit_id}` | equal dispatch target; `commit_id` equals `Accepted.commit_id` | [ARCH] (MVP §12 L954) |
 | `exec` | `ExecutionRef` | equal `Accepted.exec` | [ARCH] (MVP §12 L954) |
 | `actual_len` | u64 bytes | decoded payload length actually relayed; equals `StreamEnd.total_len` | [ARCH] (MVP §12 L954) |
-| `digest` | `{ alg: u16, bytes: [u8; 32] }` | over the decoded payload bytes in logical order; default alg SHA-256 (OD-RPC-12) | [ARCH] digest of received bytes (MVP §12 L954); algorithm [PROPOSED] |
+| `digest` | `{ alg: u16, bytes: [u8; 32] }` | over the decoded payload bytes in logical order. Alg 1 SHA-256 (32 bytes; OD-RPC-12) is the default. Alg 2 CRC-32C (Castagnoli, reflected polynomial 0x82F63B78, 4 bytes big-endian; feature bit 18 `permit.crc32c`) only under §3.28's alg-2 rule. The value length is fixed by the alg | [ARCH] digest of received bytes (MVP §12 L954); algorithm [PROPOSED] |
 | `content_md5` | `[u8; 16]` | MD5 of the decoded payload bytes; drives the S3 ETag (SEAM-07 §3.11 `FinalValidation.content_md5`); the worker writes it into the version or part record | [PROPOSED] |
 | `checksums` | `ChecksumSet` (SEAM-07 vocabulary) | values of every validated `x-amz-checksum-*` header or trailer (trailers arrive only at end of body); the worker writes them into the version or part record | [PROPOSED] |
 | `validated` | `ValidatedChecks` bitset (SEAM-05 §3.9 bits: `FRAMING`, `LENGTH`, `STREAM_SIGNATURE`, `TRAILER`, `CHECKSUMS`) | every bit required by the request must be set | [PROPOSED] |
@@ -1617,8 +1617,16 @@ and field numbers are the same, and the wire does not change. Field numbers are 
   `candidates_considered` is 1-8.
 
 **Transport plan rules (SEAM-09 wire form, OD-TR-17)**
-- `kind`, `protection` and `digest_alg` (1 SHA-256, OD-RPC-12) are known codes. `suite` is present exactly with
-  `EncryptedFabric`.
+- `kind`, `protection` and `digest_alg` (1 SHA-256, OD-RPC-12; 2 CRC-32C, bit 18; 3 and above are `BadCode`) are known
+  codes. `suite` is present exactly with `EncryptedFabric`.
+- **(1.x) Alg 2, CRC-32C.** A transport plan may name `digest_alg` 2 only when all three hold: (a) the target is a
+  Put (an UploadPart, and COPY, keep SHA-256; per-part CRC is a follow-up); (b) the forwarded evidence is eligible
+  (`exec::crc32c_digest_eligible`): the signed `x-amz-content-sha256` is `UNSIGNED-PAYLOAD` with no signed
+  `x-amz-trailer`, or `STREAMING-UNSIGNED-PAYLOAD-TRAILER` with a signed `x-amz-trailer` that names no
+  `x-amz-checksum-sha256`, and there is no signed `x-amz-checksum-sha256`; anything not signed is not eligible;
+  (c) the envelope's `required` carries bit 18 (`validate_envelope`; `validate_header` holds `required` to the
+  negotiated set). Otherwise the dispatch is refused. The permit's alg must equal the dispatch's
+  `TransportPlan.digest_alg` (`PermitContext.digest_alg`), else `PermitBinding { field: "digest.alg" }`.
 - 0.5 serves `local_ipc` with `LocalProcess` protection only. A known other kind is refused with
   `TRANSPORT_UNAVAILABLE` and is never served over another path (INV-RPC-04).
 - `window_size` is a power of two from 64 KiB to 16 MiB, and `initial_window_credits` is 1-65535 (SEAM-09 §3.9).
@@ -1650,7 +1658,8 @@ P5-2).
   `Reconcile` the key alone no longer binds the permit to its session. A binding mismatch is `PERMIT_MISMATCH`, and a
   foreign scope is `NAMESPACE_MISMATCH`.
 - **Field rules.**
-  - `digest` is SHA-256 (32 bytes) and `content_md5` is 16 bytes.
+  - `digest` is alg 1 SHA-256 (32 bytes) or, under the alg-2 rule, alg 2 CRC-32C (4 bytes); its alg equals the
+    dispatch's `digest_alg`. `content_md5` is 16 bytes.
   - At most 8 checksums, each with an ASCII algorithm name of 1-16 bytes and a value of 1-64 bytes.
   - `validated` sets only the SEAM-05 bits 0-4.
   - `issuer` is a valid `InstanceRef`.
@@ -1668,19 +1677,22 @@ P5-2).
   target kind u8 (1 = Put) ‖ target.commit_id 16
   exec.worker 16 ‖ exec.instance_generation u64 ‖ exec.execution_generation u64
   actual_len u64
-  digest.alg u32 ‖ digest.value 32
+  digest.alg u32 ‖ digest.value (32 for alg 1, 4 for alg 2)
   content_md5 16
   validated u32
   checksum count u8, then per checksum: algorithm length u8 ‖ algorithm ‖ value length u8 ‖ value
   issuer.instance_id 16 ‖ issuer.generation u64
   auth.key_ref 16 ‖ auth.key_generation u64
   ```
+  The alg is inside the MAC, so a permit cannot be re-labelled to another alg.
   `auth.alg` is not in the input: it selects the function, and only `alg` 1 exists. `auth.value` is the output.
 - **Verification.** The binding check above, then the `alg` 1 field rules, then the key looked up by (`key_ref`,
   `key_generation`), then a constant-time tag comparison. On a live stream the key must be that session's key; a
   `Reconcile` looks up a retained key (§3.6 rule 14). Every refusal is `PERMIT_MISMATCH` and is audited as a security
   event, naming the cause (unknown algorithm, unknown key, bad tag), never the key or the tag (§7).
-- **Scope.** The worker's own length and digest match is SEAM-09 §3.10, and it still runs before publication.
+- **Scope.** The worker's own length and digest match is SEAM-09 §3.10, and it still runs before publication. For
+  alg 2 the worker's own digest is the CRC-32C combine of the window CRC-32Cs it verified over the received bytes, in
+  posting order (`WorkerPut::on_permit_with_crc32c`), and `VerifiedPermit.digest` stays the worker's own SHA-256.
 
 **Completion and reconciliation**
 - `Completed.outcome` matches the target: `Committed` for a Put, carrying the stream's `CommitId`, and `ReadDone`
@@ -2086,7 +2098,7 @@ thermally guarded scenarios. Performance numbers from fsp01 are not representati
 | OD-RPC-09 | Capability expiry time base on cards with unreliable clocks | (a) wall-clock with bounded skew policy; (b) issuer-relative TTL checked against receive time | Interim (M0 freeze, 6 November 2026): defer to SEAM-14/06 time policy; this seam uses relative budgets only | M0 |
 | OD-RPC-10 | Who mints `CommitId` | (a) LB at pin; (b) worker at accept | Decided (b): the storage kernel allocates the CommitId at W1 when it accepts the Dispatch (SEAM-05 §3.5, SEAM-02 ID 0x0006); it is returned in `Accepted.commit_id`, and the LB reconciles with it after `Accepted` | Decided 31 October 2026 (cross-seam audit) |
 | OD-RPC-11 | Protection write topology | (a) coordinator fan-out to each target; (b) chained replication | Interim (M0 freeze, 6 November 2026): (a): no forwarding chains, simpler fencing | M0 with SEAM-05/11 |
-| OD-RPC-12 | Permit digest algorithm | SHA-256, CRC64-NVME, BLAKE3 | Closed (7 November 2026), closed at M0 by WP-M0-10 evidence: SHA-256 (`digest_alg` 1), the recorded default. The fsp01 card's crypto-enabled B3220 SKU exposes the Arm SHA-2 instructions (detected at run time by `aws-lc-rs` 1.18.2), and the per-core cost on its A78AE is 1.34 GB/s, 0.75 ns per byte (1 MiB median 784.6 µs; 4 KiB 1.31 GB/s), with its known answer passing on the card; nv-stx-lb and the worker each pay it on every permit-covered byte. An alternative algorithm comes only as a new feature bit. Single-card development evidence (D24); the BF4 Arm cores are release-gate evidence, NOT_AVAILABLE (D8). | M0 |
+| OD-RPC-12 | Permit digest algorithm | SHA-256, CRC64-NVME, BLAKE3 | Closed (7 November 2026), closed at M0 by WP-M0-10 evidence: SHA-256 (`digest_alg` 1), the recorded default. The fsp01 card's crypto-enabled B3220 SKU exposes the Arm SHA-2 instructions (detected at run time by `aws-lc-rs` 1.18.2), and the per-core cost on its A78AE is 1.34 GB/s, 0.75 ns per byte (1 MiB median 784.6 µs; 4 KiB 1.31 GB/s), with its known answer passing on the card; nv-stx-lb and the worker each pay it on every permit-covered byte. An alternative algorithm comes only as a new feature bit. Single-card development evidence (D24); the BF4 Arm cores are release-gate evidence, NOT_AVAILABLE (D8). (1.x) Alg 2 CRC-32C was added as feature bit 18 for an unsigned PutObject only (XO operator directive, 7 November 2026, P2); SHA-256 stays the default and the only alg for every other target. | M0 |
 | OD-RPC-13 | Whether nv-stx-lb/nv-stx-storage expose their own management listeners or are managed only through nv-stx-agent (COV L33 lists only node `/services`) | owned by SEAM-17 (OD-MGT-14) with SEAM-19 (OD-DEP-27): (a) no own listeners, local supervisor channel only; (b) per-service HTTPS | Decided (a): nv-stx-lb and nv-stx-storage expose no management listeners of their own; drain and other management messages arrive through the SEAM-19 §3.7 supervisor channel (SEAM-17 §3.21.1; OD-MGT-14 closed), which does not use `nvrpc/1`; this seam only propagates `GOAWAY` (§3.22) | Decided 31 October 2026 (cross-seam reconciliation, SEAM-17 OD-MGT-14) |
 | OD-RPC-14 | Default `route.mode` at M1 before profile evidence, and the tuned thresholds | `round_robin`, `locality_load` | `round_robin` with eligibility and load filtering; switch per workload profile once MVP §18 L1364 evidence exists; tune band, candidate counts and improvement threshold from complete-path measurements and pin the supported ordinary-HTTPS and direct-cuObject delivery profiles (MVP §23 L1684) | M1 (thresholds re-tuned at M3) |
 | OD-RPC-15 | Does an atomic reserve-on-dispatch (`ReserveInline`) satisfy MVP §12 L896 "reserve bounded execution credits at the chosen worker before dispatch"? | (a) always explicit `ReserveCredits` then `Dispatch`; (b) allow `ReserveInline` under feature bit 12 when the worker's load report is fresh, with decline guaranteed before any execution or staging | Closed (1.1, 7 November 2026): (b), under bit 12, as §3.9 states it (negotiated and required; reserved and consumed at the credit check; a full table declines before any execution; a repeat is the dedupe answer). XO GO with co-owner lane nv-stx (D36: remove a round trip; the x86 A/B is the measurement). Was interim (a) at the M0 freeze, 6 November 2026. The SEAM-21 review of the credit terms is owed; the load-report freshness condition applies once C3 exists (§3.9) | M0 review with SEAM-21 |
