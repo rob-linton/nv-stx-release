@@ -1127,8 +1127,28 @@ impl ExecClient {
     /// (operator q44 R-E) The relay slots for one GET of `h`'s namespace, when the session bound a pool and enough of
     /// it is free.
     fn relay_slots(&self, h: &MetaHeader) -> Option<StreamSlots> {
-        let namespace: [u8; 16] = h.scope.namespace.as_slice().try_into().ok()?;
-        self.peer.relay.as_ref()?.take(relay::POOL_SLOTS, namespace)
+        let r = self.peer.relay.as_ref()?;
+        let Ok(namespace) = <[u8; 16]>::try_from(h.scope.namespace.as_slice()) else {
+            if r.once(1) {
+                tracing::warn!(
+                    len = h.scope.namespace.len(),
+                    "lb: a GET scope without a 16-byte namespace runs inline"
+                );
+            }
+            return None;
+        };
+        let slots = r.take(relay::POOL_SLOTS, namespace);
+        match &slots {
+            Some(_) if r.once(2) => {
+                tracing::info!("lb: first relay GET on this session")
+            }
+            None if r.once(4) => tracing::warn!(
+                fenced = r.is_fenced(),
+                "lb: a GET found the session's relay slots taken or retired; it runs inline"
+            ),
+            _ => {}
+        }
+        slots
     }
 
     #[allow(
@@ -1271,7 +1291,12 @@ impl ExecClient {
                             })?;
                             check_window_bytes(&w, s.bytes(slot, len), self.peer.hop)?;
                             last_seq = w.seq;
-                            op.on_window_posted(&w).map_err(|_| {
+                            op.on_window_posted(&w).map_err(|e| {
+                                // the rule and the window, once per session (the bench found storage posting a wrong `len`)
+                                if s.relay().once(8) {
+                                    tracing::warn!(err = ?e, seq = w.seq, offset = w.logical_offset,
+                                        len = w.len, "lb: a relay GET window the read operation refuses");
+                                }
                                 internal("a GET window out of order or past the object")
                             })?;
                             let written = out
