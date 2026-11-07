@@ -7,7 +7,8 @@
 //! `nv_stx_plugin_sdk::__private::dispatch`, whose parameter type is `fn(&MetadataContext) -> Decision`, so a
 //! handler with any other signature fails to compile.
 //!
-//! Only catalogued hooks are accepted, and of those only the synchronous metadata gates the M0 runtime serves. Any
+//! Only catalogued hooks are accepted, and of those only the synchronous metadata gates the M0 runtime serves and the
+//! `object.committed` observer (`fn(&CommittedEvent) -> Result<(), Reason>`, WP-D1-07 task 5). Any
 //! other name is a compile error that says which case applies.
 #![forbid(unsafe_code)]
 
@@ -184,16 +185,24 @@ mod tests {
     use nv_stx_extension_api::hooks::{CATALOGUE, DispatchMode, HookId};
 
     #[test]
-    fn supported_hooks_are_catalogued_sync_metadata_gates() {
+    fn supported_hooks_are_catalogued_sync_metadata_gates_or_async_observers() {
         for (name, code) in SUPPORTED {
             let d = HookId::from_name(name).map(HookId::descriptor);
+            // an observer is an async hook (it never gates); every other supported hook is a sync metadata gate
+            let observer = OBSERVERS.contains(&name);
             assert!(
                 d.is_some_and(|d| d.id.code() == code
-                    && d.mode == DispatchMode::Sync
-                    && !d.byte_access.may_read_bytes()
-                    && d.subscribable),
+                    && d.subscribable
+                    && if observer {
+                        d.mode == DispatchMode::Async
+                    } else {
+                        d.mode == DispatchMode::Sync && !d.byte_access.may_read_bytes()
+                    }),
                 "{name} {code:#06x}"
             );
+        }
+        for name in OBSERVERS {
+            assert!(SUPPORTED.iter().any(|(n, _)| *n == name), "{name}");
         }
     }
 
@@ -207,7 +216,8 @@ mod tests {
     fn validate_pairs() {
         assert_eq!(validate("put.admit"), Ok(0x0001));
         assert_eq!(validate("list.admit"), Ok(0x0019));
-        assert!(validate("object.committed").is_err_and(|e| e.contains("catalogued")));
+        assert_eq!(validate("object.committed"), Ok(0x0008));
+        assert!(validate("get.completed").is_err_and(|e| e.contains("catalogued")));
         assert!(validate("put.inspect").is_err_and(|e| e.contains("catalogued")));
         assert!(validate("put.amdit").is_err_and(|e| e.contains("not a SEAM-16")));
         assert!(validate("").is_err());
