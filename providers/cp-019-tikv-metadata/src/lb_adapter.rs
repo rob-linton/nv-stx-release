@@ -154,6 +154,33 @@ pub trait PolicySnapshot: Send {
     ) -> impl Future<Output = Result<ScanPairs, MdError>> + Send;
 }
 
+/// A borrowed snapshot reads as the snapshot itself (so a [`Prefetch`] can wrap either `&mut P` or an owned one).
+impl<P: PolicySnapshot> PolicySnapshot for &mut P {
+    fn get(
+        &mut self,
+        key: Vec<u8>,
+    ) -> impl Future<Output = Result<Option<Vec<u8>>, MdError>> + Send {
+        (**self).get(key)
+    }
+
+    fn get_many(
+        &mut self,
+        keys: Vec<Vec<u8>>,
+        max_value_len: usize,
+    ) -> impl Future<Output = Result<Vec<Option<Vec<u8>>>, MdError>> + Send {
+        (**self).get_many(keys, max_value_len)
+    }
+
+    fn scan(
+        &mut self,
+        start: Vec<u8>,
+        end: Vec<u8>,
+        limit: u32,
+    ) -> impl Future<Output = Result<ScanPairs, MdError>> + Send {
+        (**self).scan(start, end, limit)
+    }
+}
+
 /// Stored `(key, value)` pairs of one [`PolicySnapshot::scan`], in key order.
 pub type ScanPairs = Vec<(Vec<u8>, Vec<u8>)>;
 
@@ -1371,19 +1398,20 @@ async fn read_records<R: Record, P: PolicySnapshot>(
 }
 
 /// D37: one request's read-through cache over its one snapshot, so the reads an answer will make are fetched in a few
-/// batch round trips (`prime`) instead of one serial read each. It borrows the snapshot, so it lives for that one
-/// request and never outlives the snapshot; nothing is shared across requests, so a policy or credential change is
-/// never served stale. A primed key with no record is that snapshot's absence (exactly what `get` would answer at the
-/// same timestamp); a key never primed is read from the snapshot, never taken as absent. Every record still passes
-/// `read_record`'s §3.5 checks when the answer reads it, so prefetching changes which round trip carries a value,
-/// never what is checked or answered.
-pub(crate) struct Prefetch<'s, P> {
-    snap: &'s mut P,
+/// batch round trips (`prime`) instead of one serial read each. It wraps (borrows, or for storage's held GET snapshot
+/// owns) the snapshot, so it lives for that one request and never outlives the snapshot; nothing is shared across
+/// requests, so a policy or credential change is never served stale. A primed key with no record is that snapshot's
+/// absence (exactly what `get` would answer at the same timestamp); a key never primed is read from the snapshot, never
+/// taken as absent. Every record still passes `read_record`'s §3.5 checks (or `ScopedSnapshot::get`'s) when the answer
+/// reads it, so prefetching changes which round trip carries a value, never what is checked or answered. Only CP-019
+/// builds one.
+pub struct Prefetch<S> {
+    snap: S,
     cache: HashMap<Vec<u8>, Option<Vec<u8>>>,
 }
 
-impl<'s, P: PolicySnapshot> Prefetch<'s, P> {
-    pub(crate) fn new(snap: &'s mut P) -> Self {
+impl<S: PolicySnapshot> Prefetch<S> {
+    pub(crate) fn new(snap: S) -> Self {
         Self {
             snap,
             cache: HashMap::new(),
@@ -1418,7 +1446,7 @@ impl<'s, P: PolicySnapshot> Prefetch<'s, P> {
     }
 }
 
-impl<P: PolicySnapshot> PolicySnapshot for Prefetch<'_, P> {
+impl<S: PolicySnapshot> PolicySnapshot for Prefetch<S> {
     async fn get(&mut self, key: Vec<u8>) -> Result<Option<Vec<u8>>, MdError> {
         if let Some(v) = self.cache.get(&key) {
             return Ok(v.clone());
@@ -1502,7 +1530,7 @@ pub(crate) fn guard_first_keys(scope: &NamespaceScope, keys: &[PolicyGuardKey]) 
 /// D37: the keys `read_guard` reads second (a credential's `0x08` body, named by its primed `0x45` index), from the
 /// cache. A key that cannot be derived is left out: the guard read then reads and refuses exactly as it would.
 pub(crate) async fn guard_second_keys<P: PolicySnapshot>(
-    snap: &mut Prefetch<'_, P>,
+    snap: &mut Prefetch<P>,
     scope: &NamespaceScope,
     keys: &[PolicyGuardKey],
 ) -> Vec<Vec<u8>> {
@@ -1532,7 +1560,7 @@ pub(crate) async fn guard_second_keys<P: PolicySnapshot>(
 /// policy document), from the cache. Nothing when the entry is absent or does not name a bucket: `read_bucket` then
 /// answers or refuses exactly as it would.
 async fn bucket_second_keys<P: PolicySnapshot>(
-    snap: &mut Prefetch<'_, P>,
+    snap: &mut Prefetch<P>,
     scope: &NamespaceScope,
     name_key: Vec<u8>,
 ) -> Vec<Vec<u8>> {

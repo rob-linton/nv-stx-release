@@ -32,7 +32,7 @@ use nv_stx_cp_019_tikv_metadata::bed_source::{
     BedConfigSource, BedHostClock, DevTrustDomain, SharedBedSource,
 };
 use nv_stx_cp_019_tikv_metadata::client::{MetaCaBundle, MetaTls};
-use nv_stx_cp_019_tikv_metadata::lb_adapter::exec_reads::HeldSnapshot;
+use nv_stx_cp_019_tikv_metadata::lb_adapter::exec_reads::{HeldScoped, HeldSnapshot};
 use nv_stx_cp_019_tikv_metadata::lb_adapter::{
     AdapterPorts, EndpointDirectory, GuardStandIns, HolderDirectory, LbAdapter, PolicyStateStore,
     ServeMetaError, ServiceAssignments,
@@ -212,7 +212,7 @@ impl SnapshotSource for SharedAuthority {
 pub(crate) struct HeldView(pub(crate) HeldSnapshot);
 
 impl HeldRead for HeldView {
-    type Snap = <TikvAuthority as SnapshotSource>::Snap<'static>;
+    type Snap = HeldScoped;
 
     fn scoped(self, scope: &MetadataScope) -> Result<Self::Snap, NvStxError> {
         self.0.into_scoped(scope)

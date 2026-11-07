@@ -34,7 +34,7 @@ use nv_stx_metadata::records::publication::{
 use nv_stx_metadata::records::record_directory::{
     ManifestPageBody, ProtectionState, RecordDirectoryEntry,
 };
-use nv_stx_types::id::{EndpointId, InternalGenerationId, ManifestId, NodeId, RecordId};
+use nv_stx_types::id::{BucketId, EndpointId, InternalGenerationId, ManifestId, NodeId, RecordId};
 use nv_stx_types::name::ObjectKey;
 use nv_stx_types::principal::AuthorityScope;
 use nv_stx_types::token::{TokenHeader, TokenKind};
@@ -55,13 +55,52 @@ use super::{
 /// round 1 names (credential bodies, the head's current version and its release row). A key that cannot be derived is
 /// left out, and `build_plan` then reads and refuses exactly as it would; nothing here decides an answer.
 async fn prime_resolve<P: PolicySnapshot>(
-    snap: &mut Prefetch<'_, P>,
+    snap: &mut Prefetch<P>,
     scope: &NamespaceScope,
     req: &nv_stx_metadata::lb_adapter::ResolveRead,
     key: &ObjectKey,
 ) -> Result<(), MdError> {
+    // D37 item 3: owned keys, so no borrowing iterator is held across a read and the future stays `Send`; bounded by
+    // MAX_POLICY_GUARDS (1,024)
+    let guard_keys: Vec<PolicyGuardKey> = req.ctx.guards.pairs().map(|(k, _)| k.clone()).collect();
+    prime_object_read(snap, scope, req.bucket, key, None, &guard_keys, Vec::new()).await
+}
+
+/// D37, S6.11: primes `snap` with what one object read reads before its manifest, in two batch rounds. Round 1 is the
+/// keys known up front: NsPolicy stripe 0, `extra` (storage's view adds its BucketRecord), each guard's first record,
+/// and the object head, or for a named `generation` its version and release row. Round 2 is what round 1 names:
+/// credential bodies, and the head's current version and its release row. Shared by `ResolveRead` (lb) and storage's
+/// held GET snapshot (B3 moved the resolve there). A key that cannot be derived is left out, and the reader then reads
+/// and refuses exactly as it would; nothing here decides an answer.
+pub(crate) async fn prime_object_read<P: PolicySnapshot>(
+    snap: &mut Prefetch<P>,
+    scope: &NamespaceScope,
+    bucket: BucketId,
+    key: &ObjectKey,
+    generation: Option<InternalGenerationId>,
+    guard_keys: &[PolicyGuardKey],
+    extra: Vec<Vec<u8>>,
+) -> Result<(), MdError> {
+    let version_keys = |generation: InternalGenerationId| {
+        [
+            ObjectVersionKey {
+                bucket,
+                key: key.clone(),
+                generation,
+            }
+            .encode_in(scope),
+            VersionReleaseRowKey {
+                bucket,
+                key: key.clone(),
+                generation,
+            }
+            .encode_in(scope),
+        ]
+        .into_iter()
+        .filter_map(Result::ok)
+    };
     let head_key = ObjectHeadKey {
-        bucket: req.bucket,
+        bucket,
         key: key.clone(),
     }
     .encode_in(scope)?;
@@ -71,37 +110,22 @@ async fn prime_resolve<P: PolicySnapshot>(
             stripe: 0,
         }
         .encode_in(scope)?,
-        head_key.clone(),
     ];
-    // D37 item 3: owned keys, so no borrowing iterator is held across a read and the future stays `Send`; bounded by
-    // MAX_POLICY_GUARDS (1,024)
-    let guard_keys: Vec<PolicyGuardKey> = req.ctx.guards.pairs().map(|(k, _)| k.clone()).collect();
-    first.extend(guard_first_keys(scope, &guard_keys));
+    first.extend(extra);
+    match generation {
+        None => first.push(head_key.clone()),
+        Some(g) => first.extend(version_keys(g)),
+    }
+    first.extend(guard_first_keys(scope, guard_keys));
     snap.prime(first, MIXED_VALUE_MAX).await?;
-    let mut second = guard_second_keys(snap, scope, &guard_keys).await;
-    if let Ok(Some(head)) = read_record::<ObjectHead, _>(snap, head_key).await
+    let mut second = guard_second_keys(snap, scope, guard_keys).await;
+    if generation.is_none()
+        && let Ok(Some(head)) = read_record::<ObjectHead, _>(snap, head_key).await
         && let Some(generation) = <[u8; 16]>::try_from(head.current.as_slice())
             .ok()
             .and_then(|g| InternalGenerationId::from_bytes(g).ok())
     {
-        second.extend(
-            [
-                ObjectVersionKey {
-                    bucket: req.bucket,
-                    key: key.clone(),
-                    generation,
-                }
-                .encode_in(scope),
-                VersionReleaseRowKey {
-                    bucket: req.bucket,
-                    key: key.clone(),
-                    generation,
-                }
-                .encode_in(scope),
-            ]
-            .into_iter()
-            .filter_map(Result::ok),
-        );
+        second.extend(version_keys(generation));
     }
     snap.prime(second, MIXED_VALUE_MAX).await
 }

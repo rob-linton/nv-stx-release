@@ -17,7 +17,7 @@
 //! `bed-config-source` build only.
 
 use nv_stx_cp_019_tikv_metadata::lb_adapter::exec_reads::{
-    ExecFacts, read_exec_facts, read_exec_facts_held,
+    ExecFacts, ObjectPrime, read_exec_facts, read_exec_facts_held,
 };
 use nv_stx_cp_019_tikv_metadata::lb_adapter::{GuardStandIns, PolicyStateStore};
 use nv_stx_errors::md;
@@ -82,7 +82,8 @@ impl<S: PolicyStateStore, G: GuardStandIns> ExecReads<S, G> {
 impl<G: GuardStandIns> ExecReads<crate::meta_host::SharedAuthority, G> {
     /// [`ExecReads::view`] for a GET, also returning the snapshot it read at, which the GET engine's resolve then reads
     /// at (`GetEngine::get_held`): one TSO for both. `None` when nothing was read (a namespace the peer is not
-    /// authorized for).
+    /// authorized for). S6.11: `object` is what the GET reads next (its records and carried guards), fetched in the
+    /// view's batch rounds.
     ///
     /// # Errors
     /// As [`ExecReads::view`].
@@ -92,15 +93,21 @@ impl<G: GuardStandIns> ExecReads<crate::meta_host::SharedAuthority, G> {
         peer_admission: AdmissionRef,
         scope: NamespaceScope,
         bucket: Option<BucketId>,
+        object: Option<ObjectPrime<'_>>,
     ) -> Result<(ExecView, Option<crate::meta_host::HeldView>), ReadFailed> {
-        // SEAM-08 INV-RPC-01: nothing about a namespace the peer is not authorized for is read
+        // SEAM-08 INV-RPC-01: nothing about a namespace the peer is not authorized for is read (nor primed)
         if !peer.authorizes(&scope.namespace) {
             return Ok((ExecView::empty(scope, peer, peer_admission), None));
         }
-        let (facts, held) =
-            read_exec_facts_held(self.store.authority(), &self.stand_ins, &scope, bucket)
-                .await
-                .map_err(|e| read_failed(&e, &scope))?;
+        let (facts, held) = read_exec_facts_held(
+            self.store.authority(),
+            &self.stand_ins,
+            &scope,
+            bucket,
+            object,
+        )
+        .await
+        .map_err(|e| read_failed(&e, &scope))?;
         let view = ExecView::from_facts(scope, bucket, peer, peer_admission, facts);
         Ok((view, Some(crate::meta_host::HeldView(held))))
     }
