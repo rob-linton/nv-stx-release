@@ -61,6 +61,7 @@ fn main() -> std::process::ExitCode {
             return std::process::ExitCode::from(1);
         }
     };
+    println!("diag {}", region.diag());
     println!("descriptor {}", region.descriptor());
     let line = match arg::<String>(&args, "--control") {
         Some(path) => match wait_for(&path) {

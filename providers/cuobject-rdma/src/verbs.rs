@@ -782,6 +782,10 @@ impl DciEngine {
             port = self.cfg.port,
             gid_index = self.cfg.gid_index,
             bounce_bytes = self.buf.len(),
+            dc_key = format_args!("0x{:x}", self.cfg.dc_key),
+            path_mtu = self.cfg.path_mtu,
+            timeout = self.cfg.timeout,
+            hop_limit = self.cfg.hop_limit,
             "cuobject-rdma: DCI ready"
         );
         Ok(())
@@ -1096,6 +1100,7 @@ pub struct HostRegion {
     buf: *mut u8,
     layout: std::alloc::Layout,
     descriptor: String,
+    diag: String,
 }
 
 #[cfg(feature = "client")]
@@ -1136,6 +1141,7 @@ impl HostRegion {
             buf,
             layout,
             descriptor: String::new(),
+            diag: String::new(),
         };
         r.build(port, gid_index, size, dc_key)?;
         Ok(r)
@@ -1267,6 +1273,14 @@ impl HostRegion {
         }
         // SAFETY: ownership: our live DCT; bounds: reads `qp_num`; aliasing: read only; lifetime: the QP's.
         let dctn = unsafe { (*self.qp).qp_num };
+        // SAFETY: ownership: our live DCT; bounds: reads `state` (libibverbs records it on each modify); aliasing:
+        // read only; lifetime: the QP's.
+        let state = unsafe { (*self.qp).state };
+        let access = IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE;
+        self.diag = format!(
+            "mr_access=0x{access:x} dct_access=0x{access:x} dctn=0x{:06x} dc_key=0x{dc_key:x} dct_state={state} port={port} gid_index={gid_index}",
+            dctn & 0x00ff_ffff
+        );
         let gid_hex: String = gid.raw.iter().map(|b| format!("{b:02x}")).collect();
         self.descriptor = format!(
             "{:016x}:{:08x}:{:08x}:{:04x}:{:06x}:1:{gid_hex}",
@@ -1277,6 +1291,12 @@ impl HostRegion {
             dctn & 0x00ff_ffff
         );
         Ok(())
+    }
+
+    /// What the client advertised beside the descriptor, for the run record: the MR and DCT access flags, the DCT
+    /// number and key, the DCT's state (2 = RTR), port and GID index. Never the rkey or the address.
+    pub fn diag(&self) -> &str {
+        &self.diag
     }
 
     /// The region's P-5 descriptor (81 characters): the `x-amz-rdma-token` a cuObject client sends.
