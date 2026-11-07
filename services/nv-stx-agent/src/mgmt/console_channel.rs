@@ -80,6 +80,7 @@ use tokio::net::TcpStream;
 use tokio::time::Instant;
 use tokio_rustls::TlsConnector;
 
+use super::console::delegation::{ConsoleOp, SessionAuth, answered, refusal, update_delegation};
 use super::console::renew::RenewStore;
 use super::console_contact::{self, CONNECT_TIMEOUT, Origin, REGISTERED_DEVICES_PATH};
 use super::listener::OsEntropy;
@@ -418,6 +419,10 @@ pub(crate) struct ChannelTarget {
     pub(crate) credential_not_after: u64,
     /// Key 13.
     pub(crate) delegation_revision: u64,
+    /// Key 11: the effective delegated set, strictly ascending (SEAM-23 §3.12 check 7).
+    pub(crate) delegated_actions: Vec<ActionGroup>,
+    /// Key 21 (§3.12 check 3).
+    pub(crate) revoked_credential_floor: Option<u64>,
     /// Key 8.
     pub(crate) key_epoch: u64,
     /// Key 9: `[leaf, CA]` DER.
@@ -913,6 +918,10 @@ impl Session {
         keys: &Keys,
         renewal: &mut Renewal,
     ) -> Close {
+        // C3 (R-C3-9): the session's target follows an applied delegation update, so a renewal REQUEST carries the
+        // new key 13; the §3.12 view of console requests
+        let mut tt = t.clone();
+        let mut auth = SessionAuth::new(t);
         let max_body = ack.limits.max_frame_body;
         let period = Duration::from_millis(hb);
         let silence = Duration::from_millis(hb.saturating_mul(SILENCE_HEARTBEATS));
@@ -924,7 +933,7 @@ impl Session {
         let mut seq = NonZeroU64::MIN;
         let mut inflight: Option<InFlight> = None;
         let mut failed_here = false;
-        let mut wake = renewal.wake(t, failed_here);
+        let mut wake = renewal.wake(&tt, failed_here);
         loop {
             tokio::select! {
                 // RN-7: a renewal is due, or the one in flight had no RESPONSE within RENEW_TTL_MS
@@ -932,12 +941,12 @@ impl Session {
                     if inflight.take().is_some() {
                         // C2d ruling: a renewal timeout closes the session; retry_at_s is set, so the next session
                         // renews at once (the RN-5 retry)
-                        renewal.failed(t, "timeout", 0);
+                        renewal.failed(&tt, "timeout", 0);
                         self.goaway(err::ERR_DEADLINE_EXCEEDED.get());
                         return Close::RenewTimeout;
-                    } else if !renewal.renew_now(t, renewal.now_s(), failed_here) {
+                    } else if !renewal.renew_now(&tt, renewal.now_s(), failed_here) {
                         // the capped wait ended before the renewal point: re-armed below (C2c review HIGH-1)
-                    } else if let Some((request_id, body)) = renew_request(t, ack, seq, keys) {
+                    } else if let Some((request_id, body)) = renew_request(&tt, ack, seq, keys) {
                         if let Err(c) = self.send_frame_on(next_stream, FrameType::Request, 0, &body) {
                             return c;
                         }
@@ -949,12 +958,12 @@ impl Session {
                         next_stream = next_stream.saturating_add(2);
                         seq = seq.saturating_add(1);
                     } else {
-                        renewal.failed(t, "request_not_built", 0);
+                        renewal.failed(&tt, "request_not_built", 0);
                         failed_here = true;
                     }
                     wake = match &inflight {
                         Some(f) => f.deadline,
-                        None => renewal.wake(t, failed_here),
+                        None => renewal.wake(&tt, failed_here),
                     };
                 }
                 _ = ping.tick() => {
@@ -993,7 +1002,7 @@ impl Session {
                                 let Some(f) = inflight.take() else {
                                     return self.error(err::ERR_INTERNAL);
                                 };
-                                match renew_outcome(&body, f.request_id, t, &renewal.store) {
+                                match renew_outcome(&body, f.request_id, &tt, &renewal.store) {
                                     Ok(_) => {
                                         renewal.installed();
                                         // RN-7 step 4: the new credential is durable; close and reconnect with it
@@ -1001,17 +1010,69 @@ impl Session {
                                         return Close::Renewed;
                                     }
                                     Err((cause, code)) => {
-                                        renewal.failed(t, cause, code);
+                                        renewal.failed(&tt, cause, code);
                                         failed_here = true;
-                                        wake = renewal.wake(t, failed_here);
+                                        wake = renewal.wake(&tt, failed_here);
                                     }
                                 }
                             }
                             // a late RESPONSE to a renewal this session already gave up on (an even stream it opened)
                             FrameType::Response
                                 if header.stream_id % 2 == 0 && header.stream_id < next_stream => {}
-                            // R-C3: the card serves no console REQUEST, DATA, EVENT, CANCEL or WINDOW_UPDATE yet, and a
-                            // RESPONSE on a stream the card never opened is refused with them
+                            // C3: a console REQUEST on its odd stream (the reader checked the parity)
+                            FrameType::Request => {
+                                let received = Instant::now();
+                                if let Err(code) = auth.stream(header.stream_id) {
+                                    return self.error(code);
+                                }
+                                let req = match ChannelRequest::decode(&body) {
+                                    Ok(r) => r,
+                                    Err(BodyError::UnknownCriticalKey(_)) => {
+                                        return self.error(err::ERR_UNKNOWN_REQUIRED_CAPABILITY);
+                                    }
+                                    Err(_) => return self.error(err::ERR_MALFORMED_MESSAGE),
+                                };
+                                if let Err(code) = auth.seq(&req) {
+                                    return self.error(code);
+                                }
+                                let resp = match auth.authorize(&req, received, Instant::now()) {
+                                    Ok(ConsoleOp::DelegationUpdate(u)) => match update_delegation(
+                                        &renewal.store,
+                                        tt.binding_id,
+                                        auth.delegation_revision,
+                                        &u,
+                                    ) {
+                                        Ok(a) => {
+                                            // R-C3-9: durable now; the next request is checked against it
+                                            auth.delegated(&a);
+                                            tt.delegation_revision = a.delegation_revision.get();
+                                            tt.delegated_actions.clone_from(&a.effective);
+                                            answered(req.request_id, &a)
+                                                .unwrap_or_else(|| refusal(req.request_id, err::ERR_INTERNAL))
+                                        }
+                                        Err(code) => refusal(req.request_id, code),
+                                    },
+                                    Ok(ConsoleOp::Unimplemented) => refusal(req.request_id, err::ERR_UNSUPPORTED),
+                                    Err(code) => refusal(req.request_id, code),
+                                };
+                                if let Some(e) = &resp.error {
+                                    tracing::warn!(
+                                        binding_generation = tt.g.get(),
+                                        code = e.code,
+                                        "nvcc/1 console request refused"
+                                    );
+                                }
+                                let Ok(out) = resp.encode() else {
+                                    return self.error(err::ERR_INTERNAL);
+                                };
+                                if let Err(c) =
+                                    self.send_frame_on(header.stream_id, FrameType::Response, FLAG_END_STREAM, &out)
+                                {
+                                    return c;
+                                }
+                            }
+                            // R-C3: the card serves no console DATA, EVENT, CANCEL or WINDOW_UPDATE yet, and a RESPONSE on
+                            // a stream the card never opened is refused with them
                             _ => return self.error(err::ERR_UNSUPPORTED),
                         }
                     }
@@ -1067,6 +1128,8 @@ mod tests {
             credential_not_before: 1_800_000_000 - LIFE,
             credential_not_after: 1_800_000_000,
             delegation_revision: 1,
+            delegated_actions: vec![ActionGroup::Observe],
+            revoked_credential_floor: None,
             key_epoch: 3,
             chain: Vec::new(),
             journal_high_seq: 9,

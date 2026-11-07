@@ -285,6 +285,8 @@ fn channel_target(
         credential_not_before,
         credential_not_after: e.credential_not_after,
         delegation_revision: e.delegation_revision,
+        delegated_actions: e.delegated_actions.clone(),
+        revoked_credential_floor: b.revoked_credential_floor,
         key_epoch: e.key_epoch,
         chain,
         journal_high_seq,
@@ -1488,6 +1490,7 @@ pub(crate) async fn route<S: AsyncRead + Unpin>(
     ConsoleHost::register(c, session.principal_id, &key, &body).await
 }
 
+pub(crate) mod delegation;
 pub(crate) mod renew;
 
 #[cfg(test)]

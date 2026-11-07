@@ -187,6 +187,11 @@ impl RenewStore {
         }
     }
 
+    /// The host journal (C3: [`super::delegation::update_delegation`] journals under its lock).
+    pub(crate) fn journal(&self) -> &Arc<Mutex<dyn Journal>> {
+        &self.journal
+    }
+
     /// The card's wall clock, Unix milliseconds (no trusted time, SEAM-06; OQ-14).
     pub(crate) fn now_unix_ms(&self) -> u64 {
         let elapsed = u64::try_from(self.origin.elapsed().as_millis()).unwrap_or(u64::MAX);

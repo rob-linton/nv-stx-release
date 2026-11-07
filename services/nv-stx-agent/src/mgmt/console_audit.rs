@@ -14,12 +14,12 @@
 
 use aws_lc_rs::rand::SystemRandom;
 use nv_stx_telemetry::audit::kinds::{
-    CON_BINDING_ACTIVATED, CON_BINDING_REMOVED, CON_BINDING_REQUESTED,
+    CON_BINDING_ACTIVATED, CON_BINDING_REMOVED, CON_BINDING_REQUESTED, CON_DELEGATION_UPDATED,
 };
 use nv_stx_telemetry::audit::proto::{
-    self, AuditEvent, ConBindingActivated, ConBindingRemoved, ConBindingRequested, TelemetryScope,
-    actor::Actor as ActorForm, audit_details::Details, audit_outcome::Outcome,
-    audit_source::Source, mode_stamp::Mode,
+    self, AuditEvent, ConBindingActivated, ConBindingRemoved, ConBindingRequested,
+    ConDelegationUpdated, TelemetryScope, actor::Actor as ActorForm, audit_details::Details,
+    audit_outcome::Outcome, audit_source::Source, mode_stamp::Mode,
 };
 use nv_stx_telemetry::audit::{AuditCodecError, SCHEMA_VERSION, encode};
 use nv_stx_types::id::AuditEventId;
@@ -176,6 +176,20 @@ pub(crate) struct Removed {
     pub(crate) cause: u32,
 }
 
+/// What `con.delegation.updated` (0x000B0004) records of one applied `con.delegation.update` (WP-D1-01 C3; nv-stx3's
+/// ruling R-C3-8): never key material.
+#[derive(Debug, Clone)]
+pub(crate) struct DelegationUpdated {
+    pub(crate) binding_id: [u8; 16],
+    pub(crate) binding_generation: u64,
+    /// Key 13 before; key 13 after is `from_revision` + 1.
+    pub(crate) from_revision: u64,
+    /// The console's approval set's §3.5.3 codes, ascending.
+    pub(crate) approval: Vec<u8>,
+    /// Key 11 after: approval ∩ the key-12 ceiling, ascending.
+    pub(crate) effective: Vec<u8>,
+}
+
 /// A node-stream J1 event of the poller: the system agent as the actor (no session), action 10, the binding as the
 /// target, no request ID or idempotency digest.
 fn system_event(
@@ -290,6 +304,43 @@ pub(crate) fn removed_event(
             cause: r.cause,
         }),
     )
+}
+
+/// The `con.delegation.updated` event of `d`, unencoded (the system agent as the actor, action 10, the binding as the
+/// target, like the poller's records).
+pub(crate) fn delegation_updated_event(
+    event_id: [u8; 16],
+    node: [u8; 16],
+    occurred_unix_ns: i64,
+    d: &DelegationUpdated,
+) -> AuditEvent {
+    system_event(
+        event_id,
+        node,
+        occurred_unix_ns,
+        CON_DELEGATION_UPDATED,
+        d.binding_id,
+        Details::ConDelegationUpdated(ConDelegationUpdated {
+            binding_id: d.binding_id.to_vec(),
+            binding_generation: d.binding_generation,
+            from_revision: d.from_revision,
+            to_revision: d.from_revision.saturating_add(1),
+            approval_groups: d.approval.clone(),
+            effective_groups: d.effective.clone(),
+        }),
+    )
+}
+
+/// The journal record of `d`, under a fresh event ID.
+///
+/// # Errors
+/// [`CoreAuditError`].
+pub(crate) fn delegation_updated_record(
+    node: [u8; 16],
+    occurred_unix_ns: i64,
+    d: &DelegationUpdated,
+) -> Result<(u16, u16, Vec<u8>), CoreAuditError> {
+    to_record(|id| delegation_updated_event(id, node, occurred_unix_ns, d))
 }
 
 /// The journal record of `a`, under a fresh event ID.
