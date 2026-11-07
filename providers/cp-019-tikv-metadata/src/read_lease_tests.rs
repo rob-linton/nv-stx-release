@@ -1,7 +1,8 @@
 //! S6 B1 (q40 B) read-lease tests. Deny: a write that revokes another process's lease never returns before that
-//! lease could have run out, whatever any clock says; an entry is never served after a foreign PUT, DELETE or guard
-//! bump returned; a GET that asks an entry for a key it lacks fails closed. Allow: a write with no listed holder and a
-//! single-node write never wait; a live entry answers with no store read.
+//! lease could have run out, whatever any clock says, and neither does a second writer during the first one's wait;
+//! an entry is never served after a foreign PUT, DELETE or guard bump returned; a revoked holder is never renewed; a
+//! GET that asks an entry for a key it lacks fails closed. Allow: a write with no listed holder and a single-node write
+//! never wait; a live entry answers with no store read.
 
 use super::*;
 use crate::authority::TikvPolicySnapshot;
@@ -9,6 +10,7 @@ use crate::lb_adapter::{PolicySnapshot, Prefetch};
 
 const A: [u8; 16] = [0xA1; 16];
 const B: [u8; 16] = [0xB2; 16];
+const C: [u8; 16] = [0xC3; 16];
 /// Scaled-down lease and wait with the product's ratio (2 s → 2.3 s).
 const TTL: Duration = Duration::from_millis(200);
 const WAIT: Duration = Duration::from_millis(230);
@@ -38,17 +40,50 @@ fn rt() -> tokio::runtime::Runtime {
         .expect("runtime")
 }
 
-/// An entry of `l` holding the head and NsPolicy stripe 0, as a populate at `t0` would insert it.
-fn cached(l: &ReadLeases, token: u64, t0: Instant) -> Vec<u8> {
-    let e = entry_key(&head(), b"shape");
+/// The head's lease row key.
+fn lrow() -> Vec<u8> {
+    lease_key(&head()).expect("leased")
+}
+
+fn live(node: [u8; 16], token: u64) -> Holder {
+    Holder {
+        node,
+        token,
+        revoked: false,
+    }
+}
+
+/// The head's lease row value listing `holders`.
+fn row_of(holders: &[Holder]) -> Vec<u8> {
+    encode_row(&lrow(), holders).expect("encodes")
+}
+
+/// An entry of `l` over the head and NsPolicy stripe 0, held under this node's tokens `tok` on both rows, as a
+/// populate at `t0` that wrote them would insert it.
+fn cached(l: &ReadLeases, shape: &[u8], tok: u64, t0: Instant) -> Vec<u8> {
+    let e = entry_key(&head(), shape);
     let map = [
         (head(), Some(b"head-v1".to_vec())),
         (stripe0(), Some(b"gen-7".to_vec())),
     ]
     .into_iter()
     .collect();
+    let rows = vec![(lrow(), tok), (lease_key(&stripe0()).expect("leased"), tok)];
+    let current = l.tokens(&[rows[0].0.clone(), rows[1].0.clone()]);
+    let fresh: Vec<(Vec<u8>, u64)> = rows
+        .iter()
+        .filter(|(r, t)| current.get(r) != Some(t))
+        .cloned()
+        .collect();
     let epoch = l.cache.lock().expect("lock").epoch;
-    assert!(l.insert(e.clone(), LeasedValues { ts: 42, map }, token, t0, epoch));
+    assert!(l.insert(
+        e.clone(),
+        LeasedValues { ts: 42, map },
+        rows,
+        &fresh,
+        t0,
+        epoch
+    ));
     e
 }
 
@@ -66,35 +101,20 @@ fn b1_lease_keys_cover_only_leased_namespace_families() {
     assert!(lease_key(&admin).is_none());
 }
 
-/// The head's lease row key.
-fn lrow() -> Vec<u8> {
-    lease_key(&head()).expect("leased")
-}
-
-/// The head's lease row value listing `holders`.
-fn row(holders: &[Holder]) -> Vec<u8> {
-    encode_row(&lrow(), holders).expect("encodes")
-}
-
-/// Whether a writer that read the head's row as `value` waits.
-fn waits(value: Option<&[u8]>, me: Option<[u8; 16]>) -> bool {
-    let k = lrow();
-    must_wait([(k.as_slice(), value)], me)
-}
-
 #[test]
 fn b1_lease_rows_carry_the_md_value_header() {
     // nv-stx5 (SEAM-03 §3.5, INV-MD-38): the standard header, so a family walk never meets headerless bytes
-    let v = row(&[Holder { node: A, token: 7 }]);
+    let v = row_of(&[live(A, 7)]);
     let (kh, _) = read_header(&lrow()).expect("key");
     let d = decode_value(&kh, &v, &[]).expect("a valid §3.5 value");
     assert_eq!(d.header.family, FAMILY_READ_LEASE);
     assert_eq!(d.header.schema_id, READ_LEASE_SCHEMA_ID);
     assert_eq!(d.header.owner_namespace, [0x22; 16]);
-    assert_eq!(
-        decode_row(&lrow(), &v),
-        Some(vec![Holder { node: A, token: 7 }])
-    );
+    assert_eq!(decode_row(&lrow(), &v), Some(vec![live(A, 7)]));
+    assert!(v.len() <= ROW_VALUE_MAX);
+    // a full row still fits the write-set allowance
+    let full: Vec<Holder> = (1..=16).map(|t| live(A, t)).collect();
+    assert!(row_of(&full).len() <= ROW_VALUE_MAX);
     // the value is bound to its key: under another namespace's row key it does not decode
     let mut other = lrow();
     other[18] ^= 0xFF;
@@ -104,32 +124,68 @@ fn b1_lease_rows_carry_the_md_value_header() {
 #[test]
 fn b1_deny_a_write_waits_out_a_foreign_holder() {
     // DENY: B writes a key whose row lists A, so B's commit returns no sooner than WAIT after the commit
-    let row = row(&[Holder { node: A, token: 7 }]);
-    assert!(waits(Some(&row), Some(B)));
-    let r = Revoke {
-        written: vec![head()],
-        foreign: true,
-    };
-    let t = Instant::now();
-    rt().block_on(settle(r, None, WAIT));
-    assert!(t.elapsed() >= WAIT, "returned after {:?}", t.elapsed());
-}
-
-#[test]
-fn b1_deny_a_forward_pd_clock_jump_cannot_shorten_the_wait() {
-    // DENY: a row holds holders only, never a time; the same holders encode the same bytes whatever PD's clock reads
-    // (the API takes no timestamp), so the decision and the wait cannot move with a TSO jump. The wait runs on the
-    // monotonic clock from after the commit returned
-    let before = row(&[Holder { node: A, token: 7 }]);
-    let _pd_jumped_an_hour = 3_600_000u64 << 18;
-    let after = row(&[Holder { node: A, token: 7 }]);
-    assert_eq!(before, after);
-    assert!(waits(Some(&after), Some(B)));
+    let v = row_of(&[live(A, 7)]);
+    let rr = revoke_row(&lrow(), Some(&v), Some(B));
+    assert!(rr.wait);
+    assert_eq!(rr.waited, vec![live(A, 7)]);
+    // the row is rewritten with A kept and revoked, so a renewal of A's token fails
+    let new = rr.value.expect("A stays listed");
+    assert!(!holds(&lrow(), Some(&new), A, 7));
     let t = Instant::now();
     rt().block_on(settle(
         Revoke {
             written: vec![head()],
-            foreign: true,
+            wait: true,
+            waited: Vec::new(),
+        },
+        None,
+        WAIT,
+    ));
+    assert!(t.elapsed() >= WAIT, "returned after {:?}", t.elapsed());
+}
+
+#[test]
+fn b1_deny_a_second_writer_during_the_first_ones_wait_waits_too() {
+    // pilot review H1: W1 (B) revoked A and waits; W2 (C) writes the same object meanwhile. W2 reads W1's row, which
+    // still lists A (revoked), so W2 waits too and never returns while A may still serve
+    let v = row_of(&[live(A, 7)]);
+    let w1 = revoke_row(&lrow(), Some(&v), Some(B));
+    let after_w1 = w1.value.expect("A stays listed");
+    let w2 = revoke_row(&lrow(), Some(&after_w1), Some(C));
+    assert!(w2.wait, "a second writer must wait out A too");
+    assert_eq!(
+        w2.waited,
+        vec![Holder {
+            revoked: true,
+            ..live(A, 7)
+        }]
+    );
+    // only after W1's wait are the waited-out holders removed (remove_waited's edit): then a writer needs no wait
+    let mut hs = decode_row(&lrow(), &after_w1).expect("row");
+    hs.retain(|h| !(h.revoked && w1.waited.iter().any(|x| h.is(x.node, x.token))));
+    assert!(hs.is_empty());
+    assert!(!revoke_row(&lrow(), None, Some(C)).wait);
+}
+
+#[test]
+fn b1_deny_a_forward_pd_clock_jump_cannot_shorten_the_wait() {
+    // DENY: a row holds holders only, never a time, and `revoke_row`/`settle` take no timestamp: the same holders give
+    // the same bytes and the same decision whatever PD's clock reads. The wait runs on the monotonic clock from after
+    // the commit returned
+    let before = row_of(&[live(A, 7)]);
+    let after = row_of(&[live(A, 7)]);
+    assert_eq!(before, after);
+    assert_eq!(
+        revoke_row(&lrow(), Some(&before), Some(B)),
+        revoke_row(&lrow(), Some(&after), Some(B))
+    );
+    assert!(revoke_row(&lrow(), Some(&after), Some(B)).wait);
+    let t = Instant::now();
+    rt().block_on(settle(
+        Revoke {
+            written: vec![head()],
+            wait: true,
+            waited: Vec::new(),
         },
         None,
         WAIT,
@@ -139,35 +195,31 @@ fn b1_deny_a_forward_pd_clock_jump_cannot_shorten_the_wait() {
 
 #[test]
 fn b1_deny_a_malformed_row_waits() {
-    // fail closed: a row this writer cannot read may list anyone
-    assert!(waits(Some(&b"\x09garbage"[..]), Some(A)));
-    // a header-less body (B1 before nv-stx5's header ask) is malformed too
-    assert!(waits(
-        Some(&encode_body(&[Holder { node: A, token: 1 }])),
-        Some(A)
-    ));
+    // fail closed: a row this writer cannot read may list anyone; it is rewritten as no row
+    let rr = revoke_row(&lrow(), Some(&b"\x09garbage"[..]), Some(A));
+    assert!(rr.wait);
+    assert!(rr.value.is_none());
+    // a header-less body is malformed too
+    assert!(revoke_row(&lrow(), Some(&encode_body(&[live(A, 1)])), Some(A)).wait);
     assert!(decode_body(&[ROW_VERSION, 1, 0]).is_none());
-    // a zero token is malformed
-    let mut zero = encode_body(&[Holder { node: A, token: 1 }]);
+    // a zero token and an unknown flag byte are malformed
+    let mut zero = encode_body(&[live(A, 1)]);
     let n = zero.len();
-    zero[n - 8..].copy_from_slice(&0u64.to_be_bytes());
+    zero[n - 9..n - 1].copy_from_slice(&0u64.to_be_bytes());
     assert!(decode_body(&zero).is_none());
+    let mut flag = encode_body(&[live(A, 1)]);
+    flag[n - 1] = 2;
+    assert!(decode_body(&flag).is_none());
 }
 
 #[test]
 fn b1_allow_a_write_with_no_listed_holder_does_not_wait() {
     // ALLOW: no row (never read, or released) means no wait
-    assert!(!waits(None, Some(A)));
-    assert!(!waits(None, None));
+    assert!(!revoke_row(&lrow(), None, Some(A)).wait);
+    assert!(!revoke_row(&lrow(), None, None).wait);
+    assert!(!revoke_row(&lrow(), Some(&row_of(&[])), Some(B)).wait);
     let t = Instant::now();
-    rt().block_on(settle(
-        Revoke {
-            written: vec![head()],
-            foreign: false,
-        },
-        None,
-        WAIT,
-    ));
+    rt().block_on(settle(Revoke::default(), None, WAIT));
     assert!(t.elapsed() < WAIT / 2, "waited {:?}", t.elapsed());
 }
 
@@ -175,46 +227,36 @@ fn b1_allow_a_write_with_no_listed_holder_does_not_wait() {
 fn b1_allow_a_single_node_write_never_waits_and_evicts_its_own_entry() {
     // ALLOW: the only holder is this process, so no wait; its own entry goes before commit returns
     let a = ReadLeases::with_node(A, TTL);
-    let e = cached(&a, 9, Instant::now());
-    let row = row(&[Holder { node: A, token: 9 }]);
-    assert!(!waits(Some(&row), Some(A)));
+    let e = cached(&a, b"s", 9, Instant::now());
+    let rr = revoke_row(&lrow(), Some(&row_of(&[live(A, 9)])), Some(A));
+    assert!(!rr.wait);
+    assert!(rr.waited.is_empty());
     let t = Instant::now();
-    rt().block_on(settle(
-        Revoke {
-            written: vec![head()],
-            foreign: false,
-        },
-        Some(&a),
-        WAIT,
-    ));
+    a.evict_written(&[head()]);
+    rt().block_on(settle(Revoke::default(), None, WAIT));
     assert!(t.elapsed() < WAIT / 2);
     assert!(a.lookup(&e).is_none(), "a written entry is never served");
-    // and its rows are released (taken out of the lease rows by the keeper)
-    let dead = a.take_dead();
-    assert_eq!(dead.len(), 1);
-    assert_eq!(dead[0].0, 9);
-    assert_eq!(dead[0].1.len(), 2);
+    // both of its holders are released (taken out of the lease rows by the keeper)
+    assert_eq!(a.take_dead().len(), 2);
 }
 
 /// DENY for a cross-node write: B commits a write of `written` while A holds an entry over it. Once B's commit
-/// returned (after its wait), A never serves the entry: a renewal finds the row gone, and without one the entry's lease
-/// ran out before B's wait did.
+/// returned (after its wait), A never serves the entry: a renewal finds A's token revoked, and without one the entry's
+/// lease ran out before B's wait did.
 fn cross_node_write_is_never_served_stale(written: Vec<u8>) {
     let a = ReadLeases::with_node(A, TTL);
-    let t0 = Instant::now();
-    let e = cached(&a, 5, t0);
+    let e = cached(&a, b"s", 5, Instant::now());
     assert!(a.lookup(&e).is_some(), "served while held");
-    let row = row(&[Holder { node: A, token: 5 }]);
-    // B's apply read the row under its lock: A is foreign, so B waits
-    assert!(waits(Some(&row), Some(B)));
-    assert!(holds(&lrow(), Some(&row), Holder { node: A, token: 5 }));
-    // B's commit deleted the row: A's renewal check fails and the entry goes
-    assert!(!holds(&lrow(), None, Holder { node: A, token: 5 }));
-    // without a renewal, B's wait outlasts A's lease (both from before B's commit returned)
+    let rr = revoke_row(&lrow(), Some(&row_of(&[live(A, 5)])), Some(B));
+    assert!(rr.wait, "B's apply read A under its lock: B waits");
+    let after = rr.value.expect("A kept, revoked");
+    assert!(!holds(&lrow(), Some(&after), A, 5), "no renewal accepts it");
+    // without a renewal, B's wait outlasts A's lease (both measured from before B's commit returned)
     rt().block_on(settle(
         Revoke {
             written: vec![written],
-            foreign: true,
+            wait: true,
+            waited: Vec::new(),
         },
         None,
         WAIT,
@@ -223,16 +265,13 @@ fn cross_node_write_is_never_served_stale(written: Vec<u8>) {
         a.lookup(&e).is_none(),
         "a foreign write returned; the entry must not be served"
     );
-    // and a renewal that found the row gone evicts it outright
+    // and a renewal that found the token revoked evicts the entry (and every entry held under it) outright
     let a2 = ReadLeases::with_node(A, TTL);
-    let e2 = cached(&a2, 6, Instant::now());
-    a2.renewed(
-        &e2,
-        6,
-        holds(&lrow(), None, Holder { node: A, token: 6 }),
-        Instant::now(),
-    );
+    let e2 = cached(&a2, b"s", 6, Instant::now());
+    let e3 = cached(&a2, b"t", 6, Instant::now());
+    a2.renewed(std::slice::from_ref(&e2), &[(lrow(), 6)], Instant::now());
     assert!(a2.lookup(&e2).is_none());
+    assert!(a2.lookup(&e3).is_none());
 }
 
 #[test]
@@ -244,8 +283,6 @@ fn b1_deny_stale_entry_after_a_cross_node_put() {
 fn b1_deny_stale_entry_after_a_cross_node_delete() {
     // a DELETE writes the head too (a delete marker or a removed current version)
     cross_node_write_is_never_served_stale(head());
-    // an empty row (every holder released) needs no wait
-    assert!(!waits(Some(&row(&[])), Some(B)));
 }
 
 #[test]
@@ -254,7 +291,7 @@ fn b1_deny_a_revoked_capability_is_not_served_from_the_cache() {
     // by another process it waits out the lease, after which the entry is gone (the next GET re-reads the guard and
     // step 6 refuses the stale capability)
     let a = ReadLeases::with_node(A, TTL);
-    let e = cached(&a, 3, Instant::now());
+    let e = cached(&a, b"s", 3, Instant::now());
     a.evict_written(&[stripe0()]);
     assert!(
         a.lookup(&e).is_none(),
@@ -264,27 +301,63 @@ fn b1_deny_a_revoked_capability_is_not_served_from_the_cache() {
 }
 
 #[test]
+fn b1_entries_share_one_token_per_row_and_release_it_last() {
+    // pilot review M3: every entry of a namespace reads NsPolicy stripe 0; they share this node's one token on it, so
+    // the row lists one holder per node, not one per object
+    let a = ReadLeases::with_node(A, TTL);
+    let e1 = cached(&a, b"one", 4, Instant::now());
+    let e2 = cached(&a, b"two", 4, Instant::now());
+    assert_eq!(a.len(), 2);
+    a.evict(&e1);
+    assert!(a.take_dead().is_empty(), "still held by the other entry");
+    assert!(a.lookup(&e2).is_some());
+    a.evict(&e2);
+    assert_eq!(a.take_dead().len(), 2, "released with the last entry");
+}
+
+#[test]
+fn b1_only_a_confirmed_get_is_populated() {
+    // pilot review M2: a GET that was refused or failed (no confirmation) never leaves an entry, in either order
+    let a = ReadLeases::with_node(A, TTL);
+    let reads = vec![(head(), Some(b"v".to_vec()))];
+    a.want(b"refused".to_vec(), reads.clone());
+    assert!(a.take_pending().is_empty(), "not confirmed yet");
+    a.want(b"served".to_vec(), reads.clone());
+    a.confirm(b"served".to_vec());
+    a.confirm(b"early".to_vec());
+    a.want(b"early".to_vec(), reads);
+    let ready: Vec<Vec<u8>> = a.take_pending().into_iter().map(|p| p.entry).collect();
+    assert_eq!(ready, vec![b"served".to_vec(), b"early".to_vec()]);
+    // a GET that read an unleasable key is never queued
+    a.want(b"x".to_vec(), vec![(key(0x16, b"m"), None)]);
+    a.confirm(b"x".to_vec());
+    assert!(a.take_pending().is_empty());
+}
+
+#[test]
 fn b1_a_populate_that_began_before_a_local_write_caches_nothing() {
     let a = ReadLeases::with_node(A, TTL);
     let epoch = a.cache.lock().expect("lock").epoch;
     a.evict_written(&[head()]);
     let map = [(head(), Some(b"old".to_vec()))].into_iter().collect();
+    let fresh = vec![(lrow(), 4)];
     assert!(!a.insert(
         entry_key(&head(), b"s"),
         LeasedValues { ts: 1, map },
-        4,
+        fresh.clone(),
+        &fresh,
         Instant::now(),
         epoch
     ));
     assert_eq!(a.len(), 0);
-    assert_eq!(a.take_dead().len(), 1, "its rows are released");
+    assert_eq!(a.take_dead().len(), 1, "its fresh holder is released");
 }
 
 #[test]
 fn b1_allow_a_cache_hit_reads_no_store_and_a_gap_fails_closed() {
     // ALLOW: a live entry answers every key it holds (the leased snapshot has no store at all)
     let a = Arc::new(ReadLeases::with_node(A, TTL));
-    let e = cached(&a, 8, Instant::now());
+    let e = cached(&a, b"s", 8, Instant::now());
     let values = a.lookup(&e).expect("live");
     let mut snap = Prefetch::new(TikvPolicySnapshot::leased(
         values,
@@ -315,15 +388,21 @@ fn b1_allow_a_cache_hit_reads_no_store_and_a_gap_fails_closed() {
 #[test]
 fn b1_entries_expire_and_only_used_entries_are_renewed() {
     let a = ReadLeases::with_node(A, TTL);
-    let e = cached(&a, 2, Instant::now() - TTL);
+    let e = cached(&a, b"s", 2, Instant::now() - TTL);
     assert!(a.lookup(&e).is_none(), "an expired entry is never served");
     a.expire(Instant::now());
     assert_eq!(a.len(), 0);
-    let e = cached(&a, 3, Instant::now() - TTL / 2 - Duration::from_millis(1));
-    assert!(a.due(Instant::now()).is_empty(), "unused: not renewed");
+    let e = cached(
+        &a,
+        b"s",
+        3,
+        Instant::now() - TTL / 2 - Duration::from_millis(1),
+    );
+    assert!(a.due(Instant::now()).0.is_empty(), "unused: not renewed");
     assert!(a.lookup(&e).is_some());
-    let due = a.due(Instant::now());
+    let (due, pairs) = a.due(Instant::now());
     assert_eq!(due.len(), 1);
-    a.renewed(&e, 3, true, Instant::now());
+    assert_eq!(pairs.len(), 2);
+    a.renewed(&due, &[], Instant::now());
     assert!(a.lookup(&e).is_some());
 }

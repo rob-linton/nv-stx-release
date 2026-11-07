@@ -1927,6 +1927,10 @@ fn s6_11_a_recorded_keys_make_a_repeat_get_one_round() {
 
     // what a read log's sink was handed: nothing yet, then Some(keys) or Some(None) (forget)
     type Handed = Arc<Mutex<Option<Option<Vec<Vec<u8>>>>>>;
+    // S6 B1: the log hands over each key with its value; this test checks the keys
+    fn keys_of(reads: Option<Vec<crate::lb_adapter::LoggedRead>>) -> Option<Vec<Vec<u8>>> {
+        reads.map(|r| r.into_iter().map(|(k, _)| k).collect())
+    }
     // the first GET: two rounds, then a later serial read; its reads are recorded
     let log: Handed = Arc::new(Mutex::new(None));
     let mut pf = Prefetch::new(run(m.snapshot()).unwrap());
@@ -1941,7 +1945,10 @@ fn s6_11_a_recorded_keys_make_a_repeat_get_one_round() {
     ))
     .unwrap();
     let sink = Arc::clone(&log);
-    pf.record_reads(8, Box::new(move |keys| *sink.lock().unwrap() = Some(keys)));
+    pf.record_reads(
+        8,
+        Box::new(move |reads| *sink.lock().unwrap() = Some(keys_of(reads))),
+    );
     for k in [version.clone(), row.clone(), later.clone()] {
         run(pf.get(k)).unwrap();
     }
@@ -1972,7 +1979,10 @@ fn s6_11_a_recorded_keys_make_a_repeat_get_one_round() {
     let log2: Handed = Arc::new(Mutex::new(None));
     let sink = Arc::clone(&log2);
     let mut pf = Prefetch::new(run(m.snapshot()).unwrap());
-    pf.record_reads(2, Box::new(move |keys| *sink.lock().unwrap() = Some(keys)));
+    pf.record_reads(
+        2,
+        Box::new(move |reads| *sink.lock().unwrap() = Some(keys_of(reads))),
+    );
     for s in 0..3 {
         run(pf.get(vec![s])).unwrap();
     }

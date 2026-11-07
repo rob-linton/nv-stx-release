@@ -17,7 +17,7 @@
 //! `bed-config-source` build only.
 
 use nv_stx_cp_019_tikv_metadata::lb_adapter::exec_reads::{
-    ExecFacts, GetHints, ObjectPrime, read_exec_facts, read_exec_facts_held,
+    ExecFacts, GetHints, ObjectPrime, lease_entry_key, read_exec_facts, read_exec_facts_held,
 };
 use nv_stx_cp_019_tikv_metadata::lb_adapter::{GuardStandIns, PolicyStateStore};
 use nv_stx_errors::md;
@@ -123,6 +123,22 @@ impl<G: GuardStandIns> ExecReads<crate::meta_host::SharedAuthority, G> {
         .map_err(|e| read_failed(&e, &scope))?;
         let view = ExecView::from_facts(scope, bucket, peer, peer_admission, facts);
         Ok((view, Some(crate::meta_host::HeldView(held))))
+    }
+
+    /// S6 B1: the GET of the current version of `key` with `shape` completed (every byte sent), so the read-lease
+    /// keeper may cache what it read (pilot review M2: a refused or failed GET never leaves an entry).
+    pub(crate) fn confirm_get(
+        &self,
+        scope: &NamespaceScope,
+        bucket: BucketId,
+        key: &ObjectKey,
+        shape: &[u8],
+    ) {
+        if let Some(l) = self.store.authority().read_leases()
+            && let Ok(k) = lease_entry_key(scope, bucket, key, shape)
+        {
+            l.confirm(k);
+        }
     }
 
     /// B3: whether the `Dispatch`'s carried guard set is current in `held`, the snapshot the view was read at, so an

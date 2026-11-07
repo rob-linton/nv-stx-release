@@ -222,13 +222,35 @@ pub(crate) fn remember_reads<S: PolicySnapshot>(
     let lease = lease.map(|(l, k)| (Arc::clone(l), k));
     raw.record_reads(
         HINT_MAX_KEYS,
-        Box::new(move |keys| {
-            if let (Some((l, k)), Some(keys)) = (lease, keys.as_ref()) {
-                l.want(k, keys.clone());
+        Box::new(move |reads| {
+            if let (Some((l, k)), Some(reads)) = (lease, reads.as_ref()) {
+                l.want(k, reads.clone());
             }
-            hints.put(head_key, keys);
+            hints.put(
+                head_key,
+                reads.map(|r| r.into_iter().map(|(k, _)| k).collect()),
+            );
         }),
     );
+}
+
+/// S6 B1: the read-lease entry key of a GET of the current version of `key` in `bucket` under `scope` with `shape`
+/// (for the success confirmation that lets the keeper populate it).
+///
+/// # Errors
+/// `MD_VALUE_MALFORMED` for a key the codec refuses.
+pub fn lease_entry_key(
+    scope: &NamespaceScope,
+    bucket: BucketId,
+    key: &ObjectKey,
+    shape: &[u8],
+) -> Result<Vec<u8>, MdError> {
+    let head = ObjectHeadKey {
+        bucket,
+        key: key.clone(),
+    }
+    .encode_in(scope)?;
+    Ok(entry_key(&head, shape))
 }
 
 impl HeldSnapshot {

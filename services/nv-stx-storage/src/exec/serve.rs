@@ -425,9 +425,7 @@ fn spawn_lease_keeper(meta: SharedAuthority, rt: Handle) {
         .spawn(move || {
             loop {
                 std::thread::sleep(nv_stx_cp_019_tikv_metadata::read_lease::KEEPER_TICK);
-                if let Some(l) = meta.authority().read_leases() {
-                    rt.block_on(meta.authority().keep_read_leases(l));
-                }
+                rt.block_on(meta.authority().keep_read_leases());
             }
         });
     if spawned.is_err() {
@@ -812,6 +810,7 @@ impl SessionExec {
         t: &px::ReadTarget,
         held: Option<crate::meta_host::HeldView>,
         window: usize,
+        shape: &[u8],
         io: &mut dyn StreamIo,
     ) -> proto::ResponseEnvelope {
         let Some(data) = self.host.data.get() else {
@@ -966,6 +965,12 @@ impl SessionExec {
             total_len: sent,
         }))) {
             return code(RpcStatus::Failed, err::ERR_TRANSPORT_LOST);
+        }
+        // S6 B1: only a GET of the current version that sent every byte lets the read-lease keeper cache its reads
+        if matches!(req.version, VersionSelector::Current) {
+            self.host
+                .reads
+                .confirm_get(&scope, req.bucket, &req.key, shape);
         }
         tracing::info!(bytes = sent, windows = seq, payload_check = ?get.payload_check(), "exec: GET served (pilot)");
         ok_with(proto::response_envelope::Body::Completed(read_done(
@@ -1738,7 +1743,7 @@ impl SessionExec {
             .and_then(|b| BucketId::from_bytes(b).ok());
         let carried = PolicyGuardSet::from_cbe_slice(&d.policy_guards);
         // D37 item 2: a GET's resolve reads at its view's timestamp (one TSO for both); other kinds hold nothing
-        let shape;
+        let mut shape = Vec::new();
         let (view, mut held) = if let Some(px::target_identity::Kind::Read(t)) = target {
             // S6.11: the GET's object records (and an unresolved GET's carried guards, re-read below) come in the view's
             // batch rounds. A cache only: everything is still read and checked after admission, under the request's
@@ -1820,7 +1825,7 @@ impl SessionExec {
                     return code(RpcStatus::Failed, err::ERR_FEATURE_DISABLED);
                 }
                 let window = get_window(d.transport.as_ref(), io);
-                self.get(&admitted, scope, t, held, window, io)
+                self.get(&admitted, scope, t, held, window, &shape, io)
             }
             (Some(px::target_identity::Kind::Put(_)), AdmittedTarget::Put { .. }) => {
                 self.put(admitted, scope, io)

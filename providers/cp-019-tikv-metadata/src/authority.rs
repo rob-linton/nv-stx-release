@@ -187,8 +187,9 @@ impl WriteBuffer {
             .filter_map(|m| crate::read_lease::lease_key(&m.key))
             .filter(|r| seen.insert(r.clone()))
             .collect();
+        // a row is rewritten with its holders revoked: its key and at most a full row value
         let bytes = rows.iter().try_fold(self.bytes, |b, r| {
-            b.checked_add(u64::try_from(r.len()).ok()?)
+            b.checked_add(u64::try_from(r.len() + crate::read_lease::ROW_VALUE_MAX).ok()?)
         });
         match bytes {
             Some(b)
@@ -1219,8 +1220,8 @@ pub struct TikvTxn<'a> {
     lease_rows: Vec<Vec<u8>>,
     /// S6 B1: what `commit` owes those leases once the commit returned (set by `apply`).
     revoke: Option<crate::read_lease::Revoke>,
-    leases: Option<&'a crate::read_lease::ReadLeases>,
-    lease_wait: Duration,
+    /// S6 B1: the authority (its read leases, the writer's wait, and the post-wait removal of waited-out holders).
+    owner: &'a TikvAuthority,
     _p: PhantomData<&'a ()>,
 }
 
@@ -1311,8 +1312,7 @@ impl MetadataAuthority for TikvAuthority {
             },
             lease_rows: Vec::new(),
             revoke: None,
-            leases: self.leases.as_deref(),
-            lease_wait: self.lease_wait,
+            owner: self,
             _p: PhantomData,
         })
     }
@@ -1549,24 +1549,34 @@ impl TikvTxn<'_> {
             return Err(unsupported());
         }
         let mut writes = Vec::with_capacity(muts.len() + self.lease_rows.len());
-        if !self.lease_rows.is_empty() {
-            // S6 B1 (q40 B): a holder listed on any of these rows that is not this process makes `commit` wait out its
-            // lease; every row is deleted in this commit (a populate that read before it then conflicts)
-            let me = self.leases.map(crate::read_lease::ReadLeases::node);
-            let foreign = crate::read_lease::must_wait(
-                self.lease_rows
-                    .iter()
-                    .map(|r| (r.as_slice(), stored.get(r).map(Vec::as_slice))),
-                me,
-            );
-            self.revoke = Some(crate::read_lease::Revoke {
-                written: muts
-                    .iter()
-                    .filter(|m| crate::read_lease::lease_key(&m.key).is_some())
-                    .map(|m| m.key.clone())
-                    .collect(),
-                foreign,
+        // S6 B1 (q40 B): every row is rewritten in this commit with its holders kept and revoked (a populate that read
+        // before it then conflicts; a later writer still sees them and waits); a holder that is not this process makes
+        // `commit` wait out its lease
+        let me = self
+            .owner
+            .leases
+            .as_deref()
+            .map(crate::read_lease::ReadLeases::node);
+        let mut lease_writes = Vec::with_capacity(self.lease_rows.len());
+        let mut revoke = crate::read_lease::Revoke::default();
+        for r in &self.lease_rows {
+            let rr = crate::read_lease::revoke_row(r, stored.get(r).map(Vec::as_slice), me);
+            revoke.wait |= rr.wait;
+            if !rr.waited.is_empty() {
+                revoke.waited.push((r.clone(), rr.waited));
+            }
+            lease_writes.push(match rr.value {
+                Some(v) => tikv_client::transaction::Mutation::Put(r.clone().into(), v),
+                None => tikv_client::transaction::Mutation::Delete(r.clone().into()),
             });
+        }
+        if !self.lease_rows.is_empty() {
+            revoke.written = muts
+                .iter()
+                .filter(|m| crate::read_lease::lease_key(&m.key).is_some())
+                .map(|m| m.key.clone())
+                .collect();
+            self.revoke = Some(revoke);
         }
         for m in muts {
             let current = stored
@@ -1587,11 +1597,7 @@ impl TikvTxn<'_> {
             });
         }
         // after the write set, so its first key stays the primary lock
-        writes.extend(
-            self.lease_rows
-                .iter()
-                .map(|r| tikv_client::transaction::Mutation::Delete(r.clone().into())),
-        );
+        writes.extend(lease_writes);
         self.txn
             .batch_mutate(writes)
             .await
@@ -1888,7 +1894,7 @@ impl GuardedTxn for TikvTxn<'_> {
         // transaction, nv-stx5), on every outcome (an ambiguous commit may have committed, and its reconcile may then
         // acknowledge it): this process's entries go, and another process's lease is waited out on the monotonic clock
         if let Some(r) = self.revoke.take() {
-            crate::read_lease::settle(r, self.leases, self.lease_wait).await;
+            crate::read_lease::settle(r, Some(self.owner), self.owner.lease_wait).await;
         }
         out
     }
