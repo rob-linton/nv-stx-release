@@ -18,9 +18,9 @@
 
 use md5::{Digest as _, Md5};
 use nv_stx_auth::capability::CapKind;
-use nv_stx_cp_021_s3::adapter::CopySource;
+use nv_stx_cp_021_s3::adapter::{CopySource, PartCopy};
 use nv_stx_cp_021_s3::ingest::IngestHasher;
-use nv_stx_errors::{dep, err, io};
+use nv_stx_errors::{dep, dm, err, io};
 use nv_stx_kernel::authority::capability::op as cap_op;
 use nv_stx_kernel::authority::{
     AuthenticatedNamespaceAuthority, LocalService, OwnedBucket, RequestParts, mint_request_context,
@@ -34,11 +34,11 @@ use nv_stx_s3::adapter::{
     ParsedRequest, S3Error, S3ProtocolAdapter as _, S3Response, SuccessOutcome,
 };
 use nv_stx_s3::op::{
-    BodyPlan, Conditions, GetArgs, NormalizedOperation, OperationArgs, PutArgs, S3OperationId,
-    VerifiedRequestEvidence,
+    BodyPlan, Conditions, GetArgs, NormalizedOperation, OperationArgs, PartArgs, PutArgs,
+    RangeSpec, S3OperationId, VerifiedRequestEvidence,
 };
 use nv_stx_s3::sigv4::EndpointBindingRef;
-use nv_stx_types::context::{AccessClass, ObjectTarget, RequestContext};
+use nv_stx_types::context::{AccessClass, ObjectTarget, OperationCode, RequestContext};
 use nv_stx_types::handle::ByteRange;
 use nv_stx_types::id::{
     InternalGenerationId, InternalGenerationKind, RequestKind, ScopedCapabilityKind,
@@ -160,13 +160,17 @@ impl<C: MonotonicClock> Pipeline<C> {
             .copy_source_plan(&c, &src)
             .await
             .map_err(at(Stage::Relay))?;
+        // the pilot gathers the source whole: one over the limit is 501 (CopyObject's own 5 GiB, OD-S3-20, is above it)
+        if plan.logical_length > COPY_LIMIT {
+            return Err((S3Error::code(err::ERR_UNSUPPORTED), Stage::Relay));
+        }
         let Some(pool) = self.exec.as_ref() else {
             // SEAM-07 INV-S3-22: no EXEC client is the explicit not-ready 503, never a fake success
             return Err((S3Error::code(dep::DEP_NOT_READY), Stage::Authorized));
         };
         let exec = pool.pick();
         let bytes = self
-            .copy_read(&exec, &c, &src, &plan)
+            .copy_read(&exec, &c, &src, &plan, (0, plan.logical_length))
             .await
             .map_err(at(Stage::Relay))?;
         let committed = self
@@ -192,6 +196,76 @@ impl<C: MonotonicClock> Pipeline<C> {
         ))
     }
 
+    /// One UploadPartCopy (S4.6, pilot): both decisions (`s3:GetObject` on the source, the upload's `s3:PutObject` on
+    /// the destination), then the source's range (or all of it) read and written as the part, on one EXEC session.
+    ///
+    /// # Errors
+    /// The [`S3Error`] the client's response renders, with the stage it failed at.
+    pub(super) async fn part_copy(
+        &self,
+        c: Copy<'_, '_>,
+        pc: &PartCopy,
+    ) -> Result<S3Response, Failed> {
+        let (Some(dst_bucket), Some(dst_key)) = (c.p.bucket(), c.p.key()) else {
+            tracing::error!("an UploadPartCopy without a destination passed parse_head");
+            return Err(internal(Stage::Authz));
+        };
+        // SEAM-07 INV-S3-16: source read and part write are authorized separately, both decided before any byte moves
+        let src = self
+            .copy_side(
+                &c,
+                S3OperationId::GetObject,
+                &c.source.bucket,
+                &c.source.key,
+            )
+            .await?;
+        let dst = self
+            .copy_side(&c, S3OperationId::UploadPart, dst_bucket, dst_key)
+            .await?;
+        let plan = self
+            .copy_source_plan(&c, &src)
+            .await
+            .map_err(at(Stage::Relay))?;
+        let total = plan.logical_length;
+        // per SEAM-07 §3.11, the range resolves against the pinned version's length, unsatisfiable before any transfer
+        let (first, end) = match pc.range {
+            None => (0, total),
+            Some((first, last)) if last < total => (first, last.saturating_add(1)),
+            Some(_) => return Err((S3Error::code(dm::DM_RANGE_INVALID), Stage::Relay)),
+        };
+        // the pilot gathers the part whole: one over the limit is 501 (S3's own part limit, 5 GiB, is above it)
+        if end.saturating_sub(first) > COPY_LIMIT {
+            return Err((S3Error::code(err::ERR_UNSUPPORTED), Stage::Relay));
+        }
+        let Some(pool) = self.exec.as_ref() else {
+            // SEAM-07 INV-S3-22: no EXEC client is the explicit not-ready 503, never a fake success
+            return Err((S3Error::code(dep::DEP_NOT_READY), Stage::Authorized));
+        };
+        let exec = pool.pick();
+        let bytes = self
+            .copy_read(&exec, &c, &src, &plan, (first, end))
+            .await
+            .map_err(at(Stage::Relay))?;
+        let etag = self
+            .copy_part_write(&exec, &c, &dst, dst_bucket, dst_key, pc, &bytes)
+            .await
+            .map_err(at(Stage::Relay))?;
+        // the qualified time after the part was staged
+        let now = self
+            .clock
+            .as_ref()
+            .and_then(super::clock::BedClock::now)
+            .and_then(|n| u64::try_from(n.upper().as_millis()).ok())
+            .ok_or_else(|| internal(Stage::Served))?;
+        Ok(self.adapter.render_success(
+            SuccessOutcome::UploadPartCopy {
+                etag: &etag,
+                last_modified_ms: now,
+            },
+            &c.header.request_id,
+        ))
+    }
+
     /// The request context of one side: from that side's authority alone, for its bucket and key (SEAM-02 INV-DM-09),
     /// under the request id and deadline of `header`, the side's own envelope header.
     fn copy_context(
@@ -199,8 +273,9 @@ impl<C: MonotonicClock> Pipeline<C> {
         side: &Side,
         exec: &ExecClient,
         key: &ObjectKey,
-        read: bool,
+        operation: OperationCode,
     ) -> Result<std::sync::Arc<RequestContext>, S3Error> {
+        let read = operation == cap_op::GET_OBJECT;
         let peer = exec.peer();
         let scope = *side.authority.scope();
         let bucket = side.decided.bucket.clone();
@@ -213,11 +288,8 @@ impl<C: MonotonicClock> Pipeline<C> {
             RequestParts {
                 request_id: header.request_id,
                 target_scope: scope,
-                operation: if read {
-                    cap_op::GET_OBJECT
-                } else {
-                    cap_op::PUT_OBJECT
-                },
+                // SEAM-14 INV-AUZ-31: the context's operation is the side's (GET, PUT or UploadPart)
+                operation,
                 access: if read {
                     AccessClass::Read
                 } else {
@@ -286,7 +358,8 @@ impl<C: MonotonicClock> Pipeline<C> {
         })
     }
 
-    /// The source's current version (C2), refused unless it is a released object version within the pilot's limit.
+    /// The source's current version (C2), refused unless it is a released object version (the caller bounds what it
+    /// reads of it by [`COPY_LIMIT`]).
     async fn copy_source_plan(&self, c: &Copy<'_, '_>, src: &Side) -> Result<LbReadPlan, S3Error> {
         let scope = *src.authority.scope();
         let eh = MetaHeader {
@@ -305,27 +378,31 @@ impl<C: MonotonicClock> Pipeline<C> {
         };
         // Per SEAM-05 INV-IO-29 (§3.16 "a quarantined/pending source cannot be a COPY source"), a released object version,
         // else NoSuchKey or 403, before a read capability exists
-        let plan = self.resolve_current(&r, &eh, scope, &c.source.key).await?;
-        if plan.logical_length > COPY_LIMIT {
-            return Err(S3Error::code(err::ERR_UNSUPPORTED));
-        }
-        Ok(plan)
+        self.resolve_current(&r, &eh, scope, &c.source.key).await
     }
 
-    /// The source's pinned version, read whole (SEAM-05 INV-IO-28: one pinned generation).
+    /// The bytes `[first, end)` of the source's pinned version, gathered whole (SEAM-05 INV-IO-28: one pinned
+    /// generation); the caller checked the range lies within the version and within [`COPY_LIMIT`].
     async fn copy_read(
         &self,
         exec: &ExecClient,
         c: &Copy<'_, '_>,
         src: &Side,
         plan: &LbReadPlan,
+        (first, end): (u64, u64),
     ) -> Result<Vec<u8>, S3Error> {
         let key = ObjectKey::from_wire_bytes(&c.source.key)
             .map_err(|_| S3Error::code(err::ERR_INTERNAL))?;
         let total = plan.logical_length;
-        if total == 0 {
+        if end > total || first > end {
+            return Err(S3Error::code(err::ERR_INTERNAL));
+        }
+        let len = end.saturating_sub(first);
+        if len == 0 {
             return Ok(Vec::new());
         }
+        // the whole version is read with no range, as a GET of it; a part's range as a GET with that range
+        let spec = (len != total).then(|| RangeSpec::FromTo(first, end.saturating_sub(1)));
         // Per SEAM-08 §3.9, ReserveCredits and Dispatch are idempotent on (request_id, route_attempt), so the source read
         // is a delegated request of its own: a request id the lb mints for it, never the client's, which the
         // destination write carries (the bed showed the write's reservation declined when both shared it). The
@@ -343,7 +420,7 @@ impl<C: MonotonicClock> Pipeline<C> {
             scope: envelope_scope(&scope, &src.decided.view),
             ..c.header.clone()
         };
-        let ctx = Self::copy_context(&eh, src, exec, &key, true)?;
+        let ctx = Self::copy_context(&eh, src, exec, &key, cap_op::GET_OBJECT)?;
         let bucket = String::from_utf8(c.source.bucket.clone())
             .map_err(|_| S3Error::code(err::ERR_INTERNAL))?;
         let op = NormalizedOperation {
@@ -353,12 +430,13 @@ impl<C: MonotonicClock> Pipeline<C> {
             bucket,
             key,
             version: PublicVersionSelector::Current,
-            args: OperationArgs::GetObject(GetArgs { range: None }),
+            args: OperationArgs::GetObject(GetArgs { range: spec }),
             body: BodyPlan::None,
             required_capabilities: Vec::new(),
             conditions: Conditions::default(),
         };
-        let range = ByteRange::new(0, total).ok_or_else(|| S3Error::code(err::ERR_INTERNAL))?;
+        // the capability and the target name exactly the bytes read (storage verifies the target inside the token)
+        let range = ByteRange::new(first, end).ok_or_else(|| S3Error::code(err::ERR_INTERNAL))?;
         let parts = Self::copy_parts(
             c,
             src,
@@ -374,8 +452,8 @@ impl<C: MonotonicClock> Pipeline<C> {
             key: c.source.key.clone(),
             generation: plan.generation.as_bytes().to_vec(),
             range: Some(px::ByteRange {
-                start: 0,
-                end_exclusive: total,
+                start: first,
+                end_exclusive: end,
             }),
         };
         let head = ResolvedHead {
@@ -386,10 +464,10 @@ impl<C: MonotonicClock> Pipeline<C> {
         // the source's bytes are buffered (no response head): they become the destination's body, never the client's
         let mut bytes = Vec::new();
         let mut out = GetOut::new(&mut bytes, Vec::new());
-        exec.get(&eh, parts, target, head, 0, total, &mut out)
+        exec.get(&eh, parts, target, head, first, len, &mut out)
             .await
             .map_err(exec_err)?;
-        if u64::try_from(bytes.len()).ok() != Some(total) {
+        if u64::try_from(bytes.len()).ok() != Some(len) {
             tracing::error!("a copy source read returned another length than its pinned version's");
             return Err(S3Error::code(io::IO_INTEGRITY_FAILURE));
         }
@@ -416,7 +494,7 @@ impl<C: MonotonicClock> Pipeline<C> {
             ..c.header.clone()
         };
         let len = u64::try_from(bytes.len()).map_err(|_| S3Error::code(err::ERR_INTERNAL))?;
-        let ctx = Self::copy_context(&eh, dst, exec, &key, false)?;
+        let ctx = Self::copy_context(&eh, dst, exec, &key, cap_op::PUT_OBJECT)?;
         let bucket = String::from_utf8(bucket_name.to_vec())
             .map_err(|_| S3Error::code(err::ERR_INTERNAL))?;
         let op = NormalizedOperation {
@@ -479,6 +557,99 @@ impl<C: MonotonicClock> Pipeline<C> {
             .map_err(|_| S3Error::code(err::ERR_INTERNAL))?;
         // SEAM-05 INV-IO-19: the permit carries the length and digest of exactly the bytes posted; storage matches its own
         put.finish(peer, md5, sha256, VALIDATED_FRAMING_LENGTH)
+            .await
+            .map_err(exec_err)
+    }
+
+    /// An UploadPartCopy's part, written through the UploadPart path (a `PartTarget` streamed as a PUT is, with a
+    /// fresh generation) and staged with the permit over exactly `bytes`; the staged part's ETag.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "one part write's inputs, each from its own source"
+    )]
+    async fn copy_part_write(
+        &self,
+        exec: &ExecClient,
+        c: &Copy<'_, '_>,
+        dst: &Side,
+        bucket_name: &[u8],
+        key_bytes: &[u8],
+        pc: &PartCopy,
+        bytes: &[u8],
+    ) -> Result<Vec<u8>, S3Error> {
+        let peer = exec.peer();
+        let key =
+            ObjectKey::from_wire_bytes(key_bytes).map_err(|_| S3Error::code(err::ERR_INTERNAL))?;
+        let scope = *dst.authority.scope();
+        let eh = MetaHeader {
+            scope: envelope_scope(&scope, &dst.decided.view),
+            ..c.header.clone()
+        };
+        let len = u64::try_from(bytes.len()).map_err(|_| S3Error::code(err::ERR_INTERNAL))?;
+        let ctx = Self::copy_context(&eh, dst, exec, &key, cap_op::UPLOAD_PART)?;
+        let bucket = String::from_utf8(bucket_name.to_vec())
+            .map_err(|_| S3Error::code(err::ERR_INTERNAL))?;
+        let op = NormalizedOperation {
+            op: S3OperationId::UploadPart,
+            request_id: c.header.request_id,
+            evidence: c.ev.clone(),
+            bucket,
+            key,
+            version: PublicVersionSelector::Current,
+            args: OperationArgs::UploadPart(PartArgs {
+                part_number: pc.part_number,
+                content_length: len,
+                content_md5: None,
+            }),
+            body: BodyPlan::Relay {
+                declared_length: len,
+            },
+            required_capabilities: Vec::new(),
+            conditions: Conditions::default(),
+        };
+        // SEAM-14 INV-AUZ-64: a fresh generation for the step, as every UploadPart's
+        let generation = ids::mint::<ids::Lb, InternalGenerationKind>(&mut Entropy::new())
+            .map_err(|_| S3Error::code(err::ERR_INTERNAL))?;
+        let range = ByteRange::new(0, len).ok_or_else(|| S3Error::code(err::ERR_INTERNAL))?;
+        let parts = Self::copy_parts(
+            c,
+            dst,
+            exec,
+            &ctx,
+            &op,
+            CapKind::ObjectStage,
+            (Some(generation), None),
+            range,
+        )?;
+        let target = px::PartTarget {
+            bucket: dst.decided.bucket.bucket.as_bytes().to_vec(),
+            key: key_bytes.to_vec(),
+            upload_id: pc.upload.as_bytes().to_vec(),
+            part_number: u32::from(pc.part_number),
+            declared_len: Some(len),
+            generation: generation.as_bytes().to_vec(),
+            // a copied part carries no trailer checksum; storage refuses one other than the upload's
+            checksum_alg: px::CHECKSUM_ALG_NONE,
+        };
+        let mut put = exec
+            .begin_part(&eh, parts, target)
+            .await
+            .map_err(exec_err)?;
+        let mut md5 = Md5::new();
+        let mut sha = IngestHasher::new(false);
+        for window in bytes.chunks(INLINE_WINDOW) {
+            md5.update(window);
+            sha.absorb(window);
+            put.post(window).await.map_err(exec_err)?;
+        }
+        let (sha256, hashed) = sha.finish();
+        if hashed != len {
+            return Err(S3Error::code(err::ERR_INTERNAL));
+        }
+        let md5: [u8; 16] = <[u8; 16]>::try_from(md5.finalize().as_slice())
+            .map_err(|_| S3Error::code(err::ERR_INTERNAL))?;
+        // SEAM-05 INV-IO-19: the permit carries the length and digest of exactly the bytes posted
+        put.finish_part(peer, md5, sha256, VALIDATED_FRAMING_LENGTH)
             .await
             .map_err(exec_err)
     }

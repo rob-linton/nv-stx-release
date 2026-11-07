@@ -228,6 +228,7 @@ fn operation_id(op: Op) -> S3OperationId {
         Op::DeleteObjects => S3OperationId::DeleteObjects,
         Op::CreateMultipartUpload => S3OperationId::CreateMultipartUpload,
         Op::UploadPart => S3OperationId::UploadPart,
+        Op::UploadPartCopy => S3OperationId::UploadPartCopy,
         Op::CompleteMultipartUpload => S3OperationId::CompleteMultipartUpload,
         Op::AbortMultipartUpload => S3OperationId::AbortMultipartUpload,
         Op::ListMultipartUploads => S3OperationId::ListMultipartUploads,
@@ -642,6 +643,116 @@ fn copy_source(raw: &[u8]) -> Result<CopySource, S3Error> {
         bucket: bucket.to_vec(),
         key: key.to_vec(),
     })
+}
+
+/// An UploadPartCopy's source and part (S4.6, pilot; SEAM-07 §3.15, §3.16): the lb reads the source's bytes (the range,
+/// or all of it) and writes them as the part, through the paths a GET and an UploadPart take.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PartCopy {
+    /// The source, as for CopyObject.
+    pub source: CopySource,
+    /// `x-amz-copy-source-range`, as the inclusive `(first, last)` bytes; `None`: the whole source. Checked against the
+    /// source's length only once the lb has resolved it.
+    pub range: Option<(u64, u64)>,
+    /// The part number, 1-10,000.
+    pub part_number: u16,
+    /// The upload.
+    pub upload: UploadId,
+}
+
+/// UploadPartCopy's checks (S4.6, pilot), the lb op gate's oracle for it (it is never normalized). Before any lookup: a
+/// valid destination, its `uploadId` and `partNumber`, no request body, no header this version cannot honour, a copy
+/// source of the one form §3.16 admits and, if present, a signed `x-amz-copy-source-range` of the form `bytes=a-b`
+/// with `a ≤ b`. Refused `501` (`S3_HEADER_UNSUPPORTED`), never ignored (SEAM-07 INV-S3-22): every other
+/// `x-amz-copy-source-*` (conditions, customer keys), `x-amz-meta-*`, `Content-MD5`, a metadata or tagging directive, a
+/// storage class, and every header a PUT refuses.
+///
+/// # Errors
+/// As [`copy_object_args`], plus [`upload_id`]'s and `S3_URI_INVALID` for a part number outside 1-10,000;
+/// `DM_RANGE_INVALID` for a range of any other form; `S3_SIGNATURE_MISMATCH` (403) for a range outside
+/// `SignedHeaders`.
+pub fn upload_part_copy_args(req: &ParsedRequest<'_>) -> Result<PartCopy, S3Error> {
+    target(req)?;
+    let upload = upload_id(req)?;
+    let part_number = part_number(req.raw_query())?;
+    if !matches!(req.framing(), Framing::None | Framing::Length(0)) {
+        return Err(fail(codes::S3_OPERATION_UNSUPPORTED));
+    }
+    let headers = req.headers();
+    // SEAM-07 INV-S3-33: a cuObject-selecting request is refused before qualification, as on a PUT
+    if headers.iter().any(|&(n, _)| cuobject(n)) {
+        return Err(fail(codes::S3_CUOBJECT_NOT_QUALIFIED));
+    }
+    // SEAM-07 INV-S3-22: what a PUT cannot store, a conditional, or a copy header this version does not serve is an
+    // explicit 501, never dropped
+    if headers.iter().any(|&(n, v)| {
+        od_md_33_refused(n, v)
+            || conditional(n)
+            || put_header_unsupported(n, v)
+            || part_copy_header_unsupported(n)
+    }) {
+        return Err(fail(codes::S3_HEADER_UNSUPPORTED));
+    }
+    let value = single(headers, b"x-amz-copy-source")
+        .ok()
+        .flatten()
+        .ok_or_else(|| fail(codes::S3_KEY_INVALID))?;
+    // SEAM-07 INV-S3-02: the source and its range name the bytes read, so each counts only when the signature covers it
+    let auth = parse_authorization(&raw(req)).map_err(sig)?;
+    if !auth.is_signed(b"x-amz-copy-source") {
+        return Err(sig(SigV4Error::SignedHeaderMissing));
+    }
+    let source = copy_source(value)?;
+    let range = match single(headers, b"x-amz-copy-source-range") {
+        Ok(None) => None,
+        Ok(Some(v)) => {
+            if !auth.is_signed(b"x-amz-copy-source-range") {
+                return Err(sig(SigV4Error::SignedHeaderMissing));
+            }
+            Some(copy_range(v)?)
+        }
+        Err(()) => return Err(fail(dm::DM_RANGE_INVALID)),
+    };
+    Ok(PartCopy {
+        source,
+        range,
+        part_number,
+        upload,
+    })
+}
+
+/// The copy headers an UploadPartCopy does not serve: every `x-amz-copy-source-*` but the range, the metadata a part
+/// cannot carry, the directives, and a storage class (a part has none of its own).
+fn part_copy_header_unsupported(name: &[u8]) -> bool {
+    (starts_with_ci(name, b"x-amz-copy-source-")
+        && !name.eq_ignore_ascii_case(b"x-amz-copy-source-range"))
+        || starts_with_ci(name, b"x-amz-meta-")
+        || name.eq_ignore_ascii_case(b"content-md5")
+        || name.eq_ignore_ascii_case(b"x-amz-metadata-directive")
+        || name.eq_ignore_ascii_case(b"x-amz-tagging-directive")
+        || name.eq_ignore_ascii_case(b"x-amz-storage-class")
+}
+
+/// `x-amz-copy-source-range: bytes=a-b`, `a ≤ b`, as `(a, b)`; any other form is `DM_RANGE_INVALID`.
+fn copy_range(v: &[u8]) -> Result<(u64, u64), S3Error> {
+    let bad = || fail(dm::DM_RANGE_INVALID);
+    let num = |s: &[u8]| -> Option<u64> {
+        if s.is_empty() || !s.iter().all(u8::is_ascii_digit) {
+            return None;
+        }
+        core::str::from_utf8(s).ok()?.parse().ok()
+    };
+    let rest = v.strip_prefix(b"bytes=").ok_or_else(bad)?;
+    let dash = rest.iter().position(|&c| c == b'-').ok_or_else(bad)?;
+    let first = rest.get(..dash).and_then(num).ok_or_else(bad)?;
+    let last = rest
+        .get(dash.saturating_add(1)..)
+        .and_then(num)
+        .ok_or_else(bad)?;
+    if first > last {
+        return Err(bad());
+    }
+    Ok((first, last))
 }
 
 /// The bucket and key of an object operation.
@@ -1835,6 +1946,40 @@ impl S3ProtocolAdapter for Cp021Adapter {
                 body.push_str("</LastModified><ETag>");
                 xml_text(&etag, &mut body);
                 body.push_str("</ETag></CopyObjectResult>");
+                headers.push(("Content-Type", "application/xml".to_owned()));
+                S3Response {
+                    status: 200,
+                    headers,
+                    body: body.into_bytes(),
+                }
+            }
+            SuccessOutcome::UploadPartCopy {
+                etag,
+                last_modified_ms,
+            } => {
+                let (Some(etag), Some(time)) = (
+                    header_value(etag).filter(|e| !e.is_empty()),
+                    crate::list::iso8601_ms(last_modified_ms),
+                ) else {
+                    let target = ErrorTarget {
+                        head_only: false,
+                        op: Some(S3OperationId::UploadPartCopy),
+                        version_selected: false,
+                    };
+                    return self.render_error(
+                        &S3Error::code(err::ERR_INTERNAL),
+                        target,
+                        request_id,
+                    );
+                };
+                let mut body = String::from(XML_DECL);
+                body.push_str("<CopyPartResult xmlns=\"");
+                body.push_str(S3_XMLNS);
+                body.push_str("\"><LastModified>");
+                body.push_str(&time);
+                body.push_str("</LastModified><ETag>");
+                xml_text(&etag, &mut body);
+                body.push_str("</ETag></CopyPartResult>");
                 headers.push(("Content-Type", "application/xml".to_owned()));
                 S3Response {
                     status: 200,
