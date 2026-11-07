@@ -1,13 +1,15 @@
 //! The console store (SEAM-23 §3.24; OD-CON-01 (a)): one local append-only `NVJ1` journal, `console.journal` in the
 //! state directory, reusing the SEAM-19 frame ([`nv_stx_journal::frame`]) with console-owned record types in `0xC0xx`.
 //!
-//! WP-D0-10 slice 1 holds two families only:
+//! Families (slice 1, then slice 2's enrollment records):
 //! - `0xC001` `console.identity` (singleton, written once by `init`): the role, the `ConsoleId` and the console realm.
 //! - `0xC002` console administrator (upsert by `PrincipalId`): the account and its local password credential
 //!   (SEAM-14 §3.4: the Argon2id verifier only, never the password).
+//! - `0xC003` `device_authorization` (upsert by `dz`) and `0xC004` `registered_device` (upsert by `node_id`): the
+//!   SEAM-23 §3.4 ceremony and §3.15.1 registry, as JSON payloads ([`enrollment`]). A redeem writes both in one batch.
 //!
-//! Interim (slice 1): the payloads are a fixed binary layout (below), not the deterministic CBOR §3.24 proposes; every
-//! batch is one frame; there are no snapshots or compaction; any torn, damaged, unknown or out-of-order frame fails
+//! Interim: the payloads are a fixed binary layout (below) or JSON, not the deterministic CBOR §3.24 proposes; a
+//! batch is applied only once its `BATCH_END` frame is read; there are no snapshots or compaction; any torn, damaged, unknown or out-of-order frame fails
 //! the open (nothing is repaired or skipped). Each commit is durable (`fdatasync`) before it returns.
 //!
 //! Payload v1 layouts (integers big-endian):
@@ -30,12 +32,21 @@ use nv_stx_types::generation::CredentialGeneration;
 use nv_stx_types::id::{ConsoleId, CredentialId, PrincipalId, RealmId};
 use nv_stx_types::principal::AuthorityScope;
 
+mod enrollment;
+pub(crate) use enrollment::{
+    AuthState, DeviceAuthorization, Enrollment, Rec, RegisteredDevice, TxnError,
+};
+
 /// The journal's file name in the state directory.
 pub(crate) const JOURNAL_FILE: &str = "console.journal";
 /// `console.identity`.
 pub(crate) const REC_IDENTITY: u16 = 0xC001;
 /// A console administrator (upsert).
 pub(crate) const REC_ADMIN: u16 = 0xC002;
+/// A device authorization (SEAM-23 §3.4, upsert by `dz`; JSON payload, WP-D0-10 slice 2).
+pub(crate) const REC_DEVICE_AUTHORIZATION: u16 = 0xC003;
+/// A registered device (SEAM-23 §3.15.1, upsert by `node_id`; JSON payload, WP-D0-10 slice 2).
+pub(crate) const REC_REGISTERED_DEVICE: u16 = 0xC004;
 /// The only payload version slice 1 writes or reads.
 const PAYLOAD_V1: u16 = 1;
 /// The role byte of a PDK console (SEAM-23 console role).
@@ -107,6 +118,7 @@ struct State {
     file: File,
     next_seq: u64,
     admins: Vec<Admin>,
+    enrollment: Enrollment,
     /// A write failed: the file may end in a partial frame, so nothing more is appended until a restart replays it.
     broken: bool,
 }
@@ -282,6 +294,7 @@ impl ConsoleStore {
                 file,
                 next_seq: 3,
                 admins: vec![admin],
+                enrollment: Enrollment::default(),
                 broken: false,
             }),
         }))
@@ -299,6 +312,9 @@ impl ConsoleStore {
         let mut expect_seq = 1u64;
         let mut identity = None;
         let mut admins = Vec::new();
+        let mut enrollment = Enrollment::default();
+        // the frames of the batch being read: applied only once its BATCH_END frame is read
+        let mut batch: Vec<Frame> = Vec::new();
         while at < bytes.len() {
             let rest = bytes
                 .get(at..)
@@ -308,30 +324,48 @@ impl ConsoleStore {
                 Decoded::Short => return Err(ConsoleStoreError::Damaged("torn final frame")),
                 Decoded::Invalid { .. } => return Err(ConsoleStoreError::Damaged("invalid frame")),
             };
+            let starts = f.flags & FLAG_BATCH_START != 0;
             if f.seq != expect_seq
-                || f.flags != FLAG_BATCH_START | FLAG_BATCH_END
+                || f.flags & !(FLAG_BATCH_START | FLAG_BATCH_END) != 0
+                || starts != batch.is_empty()
                 || f.payload_version != PAYLOAD_V1
             {
                 return Err(ConsoleStoreError::Damaged(
-                    "frame out of order or of another version",
+                    "frame out of order, outside a batch or of another version",
                 ));
             }
-            match (f.record_type, identity.is_some()) {
-                (REC_IDENTITY, false) => {
-                    identity = Some(
-                        decode_identity(&f.payload)
-                            .ok_or(ConsoleStoreError::Damaged("identity record"))?,
-                    );
+            let ends = f.flags & FLAG_BATCH_END != 0;
+            batch.push(f);
+            if ends {
+                for f in batch.drain(..) {
+                    match (f.record_type, identity.is_some()) {
+                        (REC_IDENTITY, false) => {
+                            identity = Some(
+                                decode_identity(&f.payload)
+                                    .ok_or(ConsoleStoreError::Damaged("identity record"))?,
+                            );
+                        }
+                        (REC_ADMIN, true) => apply_admin(
+                            &mut admins,
+                            decode_admin(&f.payload)
+                                .ok_or(ConsoleStoreError::Damaged("admin record"))?,
+                        ),
+                        (REC_DEVICE_AUTHORIZATION | REC_REGISTERED_DEVICE, true) => enrollment
+                            .apply(
+                                Rec::decode(f.record_type, &f.payload)
+                                    .ok_or(ConsoleStoreError::Damaged("enrollment record"))?,
+                            ),
+                        // a second identity, a record before the identity, or a type this build does not know (all
+                        // critical)
+                        _ => return Err(ConsoleStoreError::Damaged("unexpected record type")),
+                    }
                 }
-                (REC_ADMIN, true) => apply_admin(
-                    &mut admins,
-                    decode_admin(&f.payload).ok_or(ConsoleStoreError::Damaged("admin record"))?,
-                ),
-                // a second identity, a record before the identity, or a type slice 1 does not know (all critical)
-                _ => return Err(ConsoleStoreError::Damaged("unexpected record type")),
             }
             at = at.saturating_add(len);
             expect_seq = expect_seq.saturating_add(1);
+        }
+        if !batch.is_empty() {
+            return Err(ConsoleStoreError::Damaged("torn batch"));
         }
         let identity = identity.ok_or(ConsoleStoreError::Damaged("no identity record"))?;
         let file = OpenOptions::new().append(true).open(&path)?;
@@ -341,9 +375,79 @@ impl ConsoleStore {
                 file,
                 next_seq: expect_seq,
                 admins,
+                enrollment,
                 broken: false,
             }),
         }))
+    }
+
+    /// Reads the enrollment state.
+    ///
+    /// # Errors
+    /// [`StoreError::Unavailable`] if the store's lock is poisoned.
+    pub(crate) fn read<R>(&self, f: impl FnOnce(&Enrollment) -> R) -> Result<R, StoreError> {
+        let s = self.state.lock().map_err(|_| StoreError::Unavailable)?;
+        Ok(f(&s.enrollment))
+    }
+
+    /// One enrollment transaction under the store lock: `f` reads the state and returns the records to commit (one
+    /// durable batch, `fdatasync` before return) and its answer. The records are applied to the state only once the
+    /// batch is durable; with no records nothing is written.
+    ///
+    /// # Errors
+    /// `f`'s error; [`TxnError::Store`] when the batch is refused before its first write or may or may not be
+    /// durable (the next open's replay decides; nothing more is appended until then).
+    pub(crate) fn transact<R, E>(
+        &self,
+        f: impl FnOnce(&Enrollment) -> Result<(Vec<Rec>, R), E>,
+    ) -> Result<R, TxnError<E>> {
+        let mut s = self
+            .state
+            .lock()
+            .map_err(|_| TxnError::Store(StoreError::Unavailable))?;
+        let (recs, answer) = f(&s.enrollment).map_err(TxnError::Refused)?;
+        if recs.is_empty() {
+            return Ok(answer);
+        }
+        if s.broken {
+            return Err(TxnError::Store(StoreError::Unavailable));
+        }
+        let mut bytes = Vec::new();
+        let n = recs.len();
+        for (i, r) in recs.iter().enumerate() {
+            let mut flags = 0;
+            if i == 0 {
+                flags |= FLAG_BATCH_START;
+            }
+            if i + 1 == n {
+                flags |= FLAG_BATCH_END;
+            }
+            let (record_type, payload) =
+                r.encode().ok_or(TxnError::Store(StoreError::Unavailable))?;
+            let frame = Frame {
+                flags,
+                seq: s.next_seq.saturating_add(i as u64),
+                record_type,
+                payload_version: PAYLOAD_V1,
+                payload,
+            }
+            .encode()
+            .map_err(|_| TxnError::Store(StoreError::Unavailable))?;
+            bytes.extend_from_slice(&frame);
+        }
+        if s.file
+            .write_all(&bytes)
+            .and_then(|()| s.file.sync_data())
+            .is_err()
+        {
+            s.broken = true;
+            return Err(TxnError::Store(StoreError::OutcomeUnknown));
+        }
+        s.next_seq = s.next_seq.saturating_add(n as u64);
+        for r in recs {
+            s.enrollment.apply(r);
+        }
+        Ok(answer)
     }
 
     /// The console's identity.

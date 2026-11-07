@@ -38,6 +38,8 @@ tokio-rustls = { workspace = true }
 rustls = { workspace = true }
 aws-lc-rs = { workspace = true }
 serde_json = { workspace = true }
+# WP-D0-10 slice 2: the enrollment records' and wire bodies' derives
+serde = { workspace = true }
 tracing = { workspace = true }
 
 [lints]

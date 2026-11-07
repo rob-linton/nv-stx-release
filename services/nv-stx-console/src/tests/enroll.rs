@@ -1,0 +1,263 @@
+//! WP-D0-10 slice 2, end to end over loopback TLS: the device-authorization ceremony and the registry.
+//!
+//! - ALLOW: a card's create (no session) is 201 with g = `binding_floor` + 1. An administrator finds it by user code,
+//!   approves it with a console session, and the card's redeem at a fresh `poll_seq` with its `device_code` and `MK`
+//!   proof answers 200 and registers the device, listed and read with the console session. A repeat redeem re-delivers
+//!   the same body. The registration survives a store reopen.
+//! - DENY:
+//!   - a node's `NodeMgmt` token or no credential on approve and on the registry is 401;
+//!   - an unapproved code's redeem is `CON_AUTHORIZATION_PENDING` and registers nothing;
+//!   - a wrong `device_code` is the concealed 404, a wrong proof `ID_KEY_POSSESSION_FAILED`, a reused `poll_seq`
+//!     `CON_REPLAY_REJECTED`;
+//!   - a create with a bad request signature or for another console is refused;
+//!   - an approve with the wrong fingerprint or actions beyond the request is refused.
+
+use std::net::SocketAddr;
+
+use aws_lc_rs::rand::SystemRandom;
+use aws_lc_rs::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair};
+use nv_stx_auth::local::PasswordPolicy;
+use nv_stx_identity::node::NodeFingerprint;
+use nv_stx_types::id::NodeId;
+
+use super::{PASSWORD, ask, client, code, login, node_token};
+use crate::api::enroll::{
+    CREATE_SCHEMA, P256_SPKI_PREFIX, POP_ALG, b64, redeem_digest, request_digest, unb64,
+};
+use crate::store::ConsoleStore;
+use crate::store::tests::scratch;
+use crate::{TLS_CERT_FILE, init, prepare};
+
+/// The card: its node, `MK` and request nonce.
+struct Card {
+    node: NodeId,
+    key: EcdsaKeyPair,
+    spki: Vec<u8>,
+    nonce: [u8; 32],
+}
+
+impl Card {
+    fn new() -> Self {
+        let rng = SystemRandom::new();
+        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
+        let key =
+            EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref()).unwrap();
+        let spki = [&P256_SPKI_PREFIX[..], key.public_key().as_ref()].concat();
+        Self {
+            node: NodeId::from_bytes([0x21; 16]).unwrap(),
+            key,
+            spki,
+            nonce: [7; 32],
+        }
+    }
+
+    fn sign(&self, msg: &[u8]) -> String {
+        b64(
+            self.key.sign(&SystemRandom::new(), msg).unwrap().as_ref(),
+            false,
+        )
+    }
+
+    fn fingerprint(&self) -> String {
+        NodeFingerprint::compute(self.node.as_bytes(), &self.spki)
+            .unwrap()
+            .display()
+    }
+
+    fn create(&self, console_identity: &str, sig: Option<String>) -> serde_json::Value {
+        self.create_at(console_identity, sig, 0)
+    }
+
+    fn create_at(
+        &self,
+        console_identity: &str,
+        sig: Option<String>,
+        floor: u64,
+    ) -> serde_json::Value {
+        serde_json::json!({
+            "schema": CREATE_SCHEMA,
+            "request_id": "rq-card-1",
+            "node_id": self.node.to_text(),
+            "key_epoch": 1,
+            "mk_spki_der_b64": b64(&self.spki, false),
+            "request_nonce_b64": b64(&self.nonce, false),
+            "binding_floor": floor,
+            "fingerprint": self.fingerprint(),
+            "expected_console_identity": console_identity,
+            "requested_actions": ["dev", "observe"],
+            "request_sig_b64": sig.unwrap_or_else(|| self.sign(&request_digest(&self.nonce, floor))),
+        })
+    }
+
+    fn redeem(&self, dz: &str, device_code: &str, poll_seq: u64) -> serde_json::Value {
+        let dz_bytes = nv_stx_types::id::DeviceAuthorizationId::parse_text(dz).unwrap();
+        serde_json::json!({
+            "device_code": device_code,
+            "poll_seq": poll_seq,
+            "pop": {"alg": POP_ALG, "sig_b64": self.sign(&redeem_digest(dz_bytes.as_bytes(), &self.nonce, poll_seq))},
+        })
+    }
+}
+
+fn post(path: &str, auth: Option<&str>, body: &serde_json::Value) -> String {
+    let body = body.to_string();
+    let auth = auth.map_or_else(String::new, |a| format!("authorization: Bearer {a}\r\n"));
+    format!(
+        "POST {path} HTTP/1.1\r\nhost: localhost\r\n{auth}content-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+fn get(path: &str, auth: Option<&str>) -> String {
+    let auth = auth.map_or_else(String::new, |a| format!("authorization: Bearer {a}\r\n"));
+    format!("GET {path} HTTP/1.1\r\nhost: localhost\r\n{auth}\r\n")
+}
+
+fn val(body: &str) -> serde_json::Value {
+    serde_json::from_str(body).unwrap()
+}
+
+#[test]
+fn an_approved_redeem_registers_the_device_and_a_node_token_or_an_unapproved_code_is_refused() {
+    let d = scratch("enroll");
+    let (console_id, _) =
+        init(&d, "root-admin", PASSWORD.as_bytes(), PasswordPolicy::FLOOR).unwrap();
+    let identity = format!("console.{}", console_id.to_text());
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let card = Card::new();
+    rt.block_on(async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr: SocketAddr = listener.local_addr().unwrap();
+        let (console, cfg) = prepare(&d, addr, PasswordPolicy::FLOOR).unwrap();
+        let server = tokio::spawn(crate::api::serve(
+            listener,
+            tokio_rustls::TlsAcceptor::from(cfg),
+            console,
+        ));
+        let c = client(&std::fs::read(d.join(TLS_CERT_FILE)).unwrap(), &[&rustls::version::TLS13]);
+        let ask = |req: String| ask(&c, addr, req);
+        let (_, body) = ask(login("root-admin", PASSWORD)).await.unwrap();
+        let admin = val(&body)["access_token"].as_str().unwrap().to_owned();
+        let node = node_token();
+        let auths = "/v1/system/device-authorizations";
+
+        // DENY: a create whose MK proof does not verify, or that names another console
+        let bad_sig = card.sign(b"not the request digest");
+        let (st, body) = ask(post(auths, None, &card.create(&identity, Some(bad_sig)))).await.unwrap();
+        assert_eq!(code(&body), "ID_KEY_POSSESSION_FAILED", "{st} {body}");
+        let (st, body) = ask(post(auths, None, &card.create("console.other", None))).await.unwrap();
+        assert_eq!(code(&body), "CON_WRONG_CONSOLE", "{st} {body}");
+
+        // ALLOW: the card's create, pre-authentication
+        let (st, body) = ask(post(auths, None, &card.create(&identity, None))).await.unwrap();
+        assert_eq!(st, 201, "{body}");
+        let created = val(&body);
+        let dz = created["device_authorization_id"].as_str().unwrap().to_owned();
+        let user_code = created["user_code"].as_str().unwrap().to_owned();
+        let device_code = created["device_code"].as_str().unwrap().to_owned();
+        assert_eq!(created["binding_generation"], 1);
+        assert_eq!(created["console_identity"], identity.as_str());
+        assert_eq!(unb64(&device_code, true).map(|b| b.len()), Some(32));
+        let redeem = format!("{auths}/{dz}/redeem");
+        let approve = format!("{auths}/{dz}/approve");
+
+        // DENY: an unapproved code is pending, and registers nothing
+        let (st, body) = ask(post(&redeem, None, &card.redeem(&dz, &device_code, 1))).await.unwrap();
+        assert_eq!((st, code(&body).as_str()), (400, "CON_AUTHORIZATION_PENDING"), "{body}");
+        // DENY: a wrong device_code is the concealed 404; a wrong proof is refused; a reused poll_seq is a replay
+        let wrong = b64(&[9; 32], true);
+        let (st, _) = ask(post(&redeem, None, &card.redeem(&dz, &wrong, 2))).await.unwrap();
+        assert_eq!(st, 404);
+        let mut forged = card.redeem(&dz, &device_code, 2);
+        forged["pop"]["sig_b64"] = serde_json::json!(card.sign(b"forged"));
+        let (_, body) = ask(post(&redeem, None, &forged)).await.unwrap();
+        assert_eq!(code(&body), "ID_KEY_POSSESSION_FAILED", "{body}");
+        let (_, body) = ask(post(&redeem, None, &card.redeem(&dz, &device_code, 1))).await.unwrap();
+        assert_eq!(code(&body), "CON_REPLAY_REJECTED", "{body}");
+
+        // DENY: approve with a node token or without a credential
+        let approval = serde_json::json!({"expected_fingerprint": card.fingerprint(), "delegated_actions": ["dev"], "reason": "lab"});
+        for a in [Some(node.as_str()), None] {
+            let (st, body) = ask(post(&approve, a, &approval)).await.unwrap();
+            assert_eq!((st, code(&body).as_str()), (401, "AUZ_TOKEN_INVALID"), "{body}");
+        }
+        // the administrator finds it by user code (case and '-' normalised), never with its device_code
+        let (st, body) = ask(get(&format!("{auths}?user_code={}", user_code.to_lowercase().replace('-', "")), Some(&admin)))
+            .await
+            .unwrap();
+        assert_eq!(st, 200, "{body}");
+        assert_eq!(val(&body)["items"][0]["device_authorization_id"], dz.as_str());
+        assert_eq!(val(&body)["items"][0]["fingerprint"], card.fingerprint().as_str());
+        assert!(!body.contains(&device_code));
+        // DENY: the wrong fingerprint, or actions beyond the request
+        let mut wrong_fp = approval.clone();
+        wrong_fp["expected_fingerprint"] = serde_json::json!("nvfp1:not-this-card");
+        let (_, body) = ask(post(&approve, Some(&admin), &wrong_fp)).await.unwrap();
+        assert_eq!(code(&body), "CON_FINGERPRINT_MISMATCH", "{body}");
+        let mut too_much = approval.clone();
+        too_much["delegated_actions"] = serde_json::json!(["dev", "admin"]);
+        let (_, body) = ask(post(&approve, Some(&admin), &too_much)).await.unwrap();
+        assert_eq!(code(&body), "CON_ACTION_NOT_DELEGATED", "{body}");
+        // ALLOW: the administrator approves
+        let (st, body) = ask(post(&approve, Some(&admin), &approval)).await.unwrap();
+        assert_eq!(st, 200, "{body}");
+        assert_eq!(val(&body)["state"], "approved");
+
+        // ALLOW: the approved redeem registers the device, and a repeat re-delivers the same body
+        let (st, body) = ask(post(&redeem, None, &card.redeem(&dz, &device_code, 3))).await.unwrap();
+        assert_eq!(st, 200, "{body}");
+        let r = val(&body);
+        assert_eq!(r["binding_generation"], 1);
+        assert_eq!(r["credential_generation"], 1);
+        assert_eq!(r["delegated_actions"], serde_json::json!(["dev"]));
+        assert_eq!(r["console_id"], console_id.to_text().as_str());
+        let (st, again) = ask(post(&redeem, None, &card.redeem(&dz, &device_code, 4))).await.unwrap();
+        assert_eq!((st, val(&again)), (200, r));
+
+        // the registry, with the console session only
+        let devices = "/v1/system/registered-devices";
+        let one = format!("{devices}/{}", card.node.to_text());
+        let (st, body) = ask(get(devices, Some(&admin))).await.unwrap();
+        assert_eq!(st, 200, "{body}");
+        assert_eq!(val(&body)["items"][0]["node_id"], card.node.to_text().as_str());
+        let (st, body) = ask(get(&one, Some(&admin))).await.unwrap();
+        assert_eq!((st, val(&body)["state"].clone()), (200, serde_json::json!("registered")));
+        for a in [Some(node.as_str()), None] {
+            let (st, body) = ask(get(devices, a)).await.unwrap();
+            assert_eq!((st, code(&body).as_str()), (401, "AUZ_TOKEN_INVALID"), "{body}");
+        }
+
+        // DENY (SEAM-23 §3.4.3, registered under a different MK): the same node under a new key, at the next
+        // generation, is created but never approved without the recovery path, and the registered key stays
+        let impostor = Card::new();
+        assert_eq!(impostor.node, card.node);
+        let (st, body) = ask(post(auths, None, &impostor.create_at(&identity, None, 1))).await.unwrap();
+        assert_eq!(st, 201, "{body}");
+        let created = val(&body);
+        let dz2 = created["device_authorization_id"].as_str().unwrap().to_owned();
+        let code2 = created["device_code"].as_str().unwrap().to_owned();
+        let other = serde_json::json!({"expected_fingerprint": impostor.fingerprint(), "delegated_actions": ["dev"], "reason": "lab"});
+        let (st, body) = ask(post(&format!("{auths}/{dz2}/approve"), Some(&admin), &other)).await.unwrap();
+        assert_eq!((st, code(&body).as_str()), (409, "CON_OWNER_CONFLICT"), "{body}");
+        let (_, body) = ask(post(&format!("{auths}/{dz2}/redeem"), None, &impostor.redeem(&dz2, &code2, 1)))
+            .await
+            .unwrap();
+        assert_eq!(code(&body), "CON_AUTHORIZATION_PENDING", "{body}");
+        let (st, body) = ask(get(&one, Some(&admin))).await.unwrap();
+        assert_eq!(st, 200, "{body}");
+        assert_eq!(val(&body)["fingerprint"], card.fingerprint().as_str());
+        server.abort();
+    });
+    // the registration is durable: the store replays it
+    let s = ConsoleStore::open(&d).unwrap();
+    let node_text = card.node.to_text();
+    assert!(
+        s.read(|e| e.device(&node_text).map(|d| d.binding_generation))
+            .unwrap()
+            == Some(1)
+    );
+    let _ = std::fs::remove_dir_all(&d);
+}
