@@ -4817,6 +4817,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "nv-stx-build",
+ "nv-stx-package",
  "nv-stx-testkit",
  "object",
  "regex",
