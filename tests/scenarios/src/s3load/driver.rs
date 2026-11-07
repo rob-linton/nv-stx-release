@@ -59,6 +59,10 @@ pub struct Target {
     pub health_probe: HealthProbe,
     /// The cuObject mode's regions (RDMA R4), or `None` for bodies on the connection.
     pub direct: Option<DirectRegions>,
+    /// Called once for each PUT body staged before the op's clock starts (see [`run`]), after a successful staging and
+    /// on the same blocking-pool thread: a test stands slow staging work in with it. `None` in every run of the
+    /// `s3-load` binary.
+    pub stage_hook: Option<StageHook>,
 }
 
 /// A cuObject client's registered region (RDMA R4, development-only): the server RDMA-writes a GET's body into it and
@@ -77,6 +81,9 @@ pub trait DirectRegion: Send {
 /// Opens worker `w`'s region of at least `size` bytes.
 pub type DirectRegions =
     Arc<dyn Fn(usize, u64) -> Result<Box<dyn DirectRegion>, String> + Send + Sync>;
+
+/// [`Target::stage_hook`].
+pub type StageHook = Arc<dyn Fn() + Send + Sync>;
 
 /// The harness probe's form.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -356,33 +363,85 @@ fn direct_answer(status: u16, headers: &[(String, String)], wire: u64) -> Result
     Ok(())
 }
 
-/// One cuObject PUT (RDMA R4): the object into `region`, then a signed PUT naming it, with no wire body; the server
-/// reads the body out of the region before it answers. `keep` as for [`put`].
-#[allow(clippy::too_many_arguments)]
-async fn put_direct(
-    c: &mut Conn,
-    t: &Target,
+/// Stages object `i` in `buf` (its whole body) and returns its MD5, the ETag the answer must carry.
+fn stage_body(content: gen_data::Content, seed: u64, i: u64, buf: &mut [u8]) -> String {
+    use md5::Digest;
+    gen_data::fill_as(content, seed, i, 0, buf);
+    gen_data::hex(&md5::Md5::digest(&*buf))
+}
+
+/// [`stage_body`] into a cuObject region's first `size` bytes.
+fn stage_region(
     region: &mut dyn DirectRegion,
     content: gen_data::Content,
     seed: u64,
     i: u64,
     size: u64,
-    keep: &mut bool,
-) -> Result<(), Refusal> {
-    use md5::Digest;
-    *keep = false;
+) -> Result<String, Refusal> {
     let tr = |e: String| Refusal::Transport(e);
     let n = usize::try_from(size).map_err(|_| tr("object larger than the address space".into()))?;
     let mut want = String::new();
-    let fits = region.write(n, &mut |buf| {
-        gen_data::fill_as(content, seed, i, 0, buf);
-        want = gen_data::hex(&md5::Md5::digest(&*buf));
-    });
-    if !fits {
+    if !region.write(n, &mut |buf| want = stage_body(content, seed, i, buf)) {
         return Err(tr(format!(
             "the region is smaller than the {size}-byte object"
         )));
     }
+    Ok(want)
+}
+
+/// One PUT of the staged `body` whose MD5 is `want`. `keep` as for [`put`].
+async fn put_staged(
+    c: &mut Conn,
+    t: &Target,
+    seed: u64,
+    i: u64,
+    body: &[u8],
+    want: &str,
+    keep: &mut bool,
+) -> Result<(), Refusal> {
+    *keep = false;
+    let tr = |e: String| Refusal::Transport(e);
+    let (first, headers) = signed_head(
+        t,
+        "PUT",
+        &gen_data::key(seed, i),
+        Some(body.len() as u64),
+        &[],
+    )
+    .map_err(tr)?;
+    http1::write_head(c, &first, &headers)
+        .await
+        .map_err(|e| tr(e.to_string()))?;
+    c.write_all(body).await.map_err(|e| tr(e.to_string()))?;
+    c.flush().await.map_err(|e| tr(e.to_string()))?;
+    let head = http1::read_head(c)
+        .await
+        .map_err(|e| tr(e.to_string()))?
+        .ok_or_else(|| tr("connection closed".into()))?;
+    let r = http1::parse_response(&head).map_err(|e| tr(e.to_string()))?;
+    let fr = http1::framing(&r.headers, false).map_err(|e| tr(e.to_string()))?;
+    http1::read_body(c, fr, 64 << 10, |_| {})
+        .await
+        .map_err(|e| tr(e.to_string()))?;
+    *keep = keeps_alive(&r.headers);
+    check_put(r.status, http1::header(&r.headers, "etag"), want)
+}
+
+/// One cuObject PUT (RDMA R4) of the object staged in `region` (its MD5 is `want`): a signed PUT naming the region,
+/// with no wire body; the server reads the body out of the region before it answers. `keep` as for [`put`].
+#[allow(clippy::too_many_arguments)]
+async fn put_direct(
+    c: &mut Conn,
+    t: &Target,
+    region: &mut dyn DirectRegion,
+    seed: u64,
+    i: u64,
+    size: u64,
+    want: &str,
+    keep: &mut bool,
+) -> Result<(), Refusal> {
+    *keep = false;
+    let tr = |e: String| Refusal::Transport(e);
     let extra = [
         ("x-amz-rdma-token", region.descriptor().to_owned()),
         ("x-amz-decoded-content-length", size.to_string()),
@@ -396,7 +455,7 @@ async fn put_direct(
     let (status, headers, wire) = bodiless_response(c).await?;
     *keep = keeps_alive(&headers);
     direct_answer(status, &headers, wire)?;
-    check_put(status, http1::header(&headers, "etag"), &want)
+    check_put(status, http1::header(&headers, "etag"), want)
 }
 
 /// One cuObject GET (RDMA R4), verified in `region` against `want` once the server answered. `keep` as for [`put`].
@@ -558,9 +617,17 @@ pub async fn run(t: Target, cfg: Config) -> Result<Report, String> {
             None => None,
         });
     }
+    // A timed PUT measures the exchange only, in both arms (the XO's ruling of 7 November 2026 on the RDMA R4 split):
+    // each op's body is generated and MD5'd before its clock starts, into the worker's cuObject region or, on the
+    // connection arm, into a worker buffer of the object's size (the memory the cuObject arm's region already takes).
+    // A `Populate` on the connection still streams its body: it is never timed, and a buffer per worker of a large
+    // population's objects would cost c x size bytes for nothing.
+    let stage_len = usize::try_from(cfg.size).map_err(|_| "size larger than the address space")?;
     let t = Arc::new(t);
     let mut tasks = Vec::new();
     for mut region in regions {
+        let mut stage_buf =
+            (region.is_none() && cfg.mode == Mode::Put).then(|| vec![0u8; stage_len]);
         let (t, next, connects, ops, expected, cfg) = (
             t.clone(),
             next.clone(),
@@ -584,33 +651,93 @@ pub async fn run(t: Target, cfg: Config) -> Result<Report, String> {
                 } else {
                     k
                 };
-                let start = Instant::now();
-                let outcome = match &mut conn {
-                    Some(c) => Ok(c),
-                    None => {
-                        connects.fetch_add(1, Ordering::Relaxed);
-                        connect(&t).await.map(|c| conn.insert(c))
+                // the body, staged before the clock (above): never timed in either arm, and on the blocking pool,
+                // never a runtime thread, so one worker's staging cannot stall another worker's timed op (#1145 M2)
+                let (content, seed, size, hook) =
+                    (cfg.content, cfg.seed, cfg.size, t.stage_hook.clone());
+                let staged = match (cfg.mode, region.take(), stage_buf.take()) {
+                    (Mode::Put | Mode::Populate, Some(mut r), b) => {
+                        let (r, s) = tokio::task::spawn_blocking(move || {
+                            let s = stage_region(r.as_mut(), content, seed, i, size);
+                            if let Some(h) = hook.filter(|_| s.is_ok()) {
+                                h();
+                            }
+                            (r, s)
+                        })
+                        .await
+                        .map_err(|_| "staging panicked")?;
+                        (region, stage_buf) = (Some(r), b);
+                        Some(s)
+                    }
+                    (Mode::Put, None, Some(mut b)) => {
+                        let (b, want) = tokio::task::spawn_blocking(move || {
+                            let want = stage_body(content, seed, i, &mut b);
+                            if let Some(h) = hook {
+                                h();
+                            }
+                            (b, want)
+                        })
+                        .await
+                        .map_err(|_| "staging panicked")?;
+                        stage_buf = Some(b);
+                        Some(Ok(want))
+                    }
+                    (_, r, b) => {
+                        (region, stage_buf) = (r, b);
+                        None
                     }
                 };
+                let start = Instant::now();
                 let mut keep = false;
-                let outcome = match outcome {
-                    Err(e) => Err(Refusal::Transport(e)),
-                    Ok(c) => match (cfg.mode, region.as_deref_mut()) {
-                        (Mode::Put | Mode::Populate, None) => {
-                            put(c, &t, cfg.content, cfg.seed, i, cfg.size, &mut keep).await
+                let outcome = match staged {
+                    Some(Err(e)) => Err(e),
+                    staged => {
+                        let c = match &mut conn {
+                            Some(c) => Ok(c),
+                            None => {
+                                connects.fetch_add(1, Ordering::Relaxed);
+                                connect(&t).await.map(|c| conn.insert(c))
+                            }
+                        };
+                        match (c, staged) {
+                            (Err(e), _) => Err(Refusal::Transport(e)),
+                            (Ok(c), Some(Ok(want))) => match (region.as_deref_mut(), &stage_buf) {
+                                (Some(r), _) => {
+                                    put_direct(c, &t, r, cfg.seed, i, cfg.size, &want, &mut keep)
+                                        .await
+                                }
+                                (None, Some(b)) => {
+                                    put_staged(c, &t, cfg.seed, i, b, &want, &mut keep).await
+                                }
+                                (None, None) => {
+                                    Err(Refusal::Transport("a staged body without a buffer".into()))
+                                }
+                            },
+                            (Ok(c), _) => match (cfg.mode, region.as_deref_mut()) {
+                                (Mode::Get, None) => {
+                                    get(c, &t, cfg.seed, i, cfg.size, &expected[&i], &mut keep)
+                                        .await
+                                }
+                                (Mode::Get, Some(r)) => {
+                                    get_direct(
+                                        c,
+                                        &t,
+                                        r,
+                                        cfg.seed,
+                                        i,
+                                        cfg.size,
+                                        &expected[&i],
+                                        &mut keep,
+                                    )
+                                    .await
+                                }
+                                // a connection-arm `Populate`, streamed (never timed)
+                                (Mode::Put | Mode::Populate, _) => {
+                                    put(c, &t, cfg.content, cfg.seed, i, cfg.size, &mut keep).await
+                                }
+                            },
                         }
-                        (Mode::Get, None) => {
-                            get(c, &t, cfg.seed, i, cfg.size, &expected[&i], &mut keep).await
-                        }
-                        (Mode::Put | Mode::Populate, Some(r)) => {
-                            put_direct(c, &t, r, cfg.content, cfg.seed, i, cfg.size, &mut keep)
-                                .await
-                        }
-                        (Mode::Get, Some(r)) => {
-                            get_direct(c, &t, r, cfg.seed, i, cfg.size, &expected[&i], &mut keep)
-                                .await
-                        }
-                    },
+                    }
                 };
                 // a transport error, or a response that closed the connection: the next op reconnects
                 if !keep {
