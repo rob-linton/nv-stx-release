@@ -12,5 +12,8 @@ pub mod channels;
 /// One payload channel, many streams: the writer mux and the reader demux (SEAM-09 §3.13, WP-D0-16 P2c).
 pub mod mux;
 pub mod peer;
+/// The lb-owned GET relay pool on one machine (operator q44 R-E; SEAM-09 TL-01 local).
+#[cfg(feature = "ipc-relay")]
+pub mod relay;
 /// `AF_UNIX` `SOCK_SEQPACKET` connect, listen, send, receive and `SO_PEERCRED`, one packet per nvrpc/1 frame.
 pub mod seqpacket;

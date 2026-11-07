@@ -181,3 +181,36 @@ fn bind_never_replaces_an_existing_file_and_connect_to_nothing_fails() {
     assert!(connect(&d.join("absent.sock")).is_err());
     std::fs::remove_dir_all(&d).expect("cleanup");
 }
+
+// SEAM-09 §3.13 "Loans": a descriptor sent with a packet arrives with that packet and no other
+#[test]
+fn a_descriptor_travels_with_its_packet_only() {
+    let d = scratch("fd");
+    let path = d.join("rpc.sock");
+    let l = SeqpacketListener::bind(&path, 0o660).expect("bind");
+    let c = connect(&path).expect("connect");
+    let s = l.accept().expect("accept");
+    let file = std::fs::File::open("/proc/self/exe").expect("open");
+    c.send(b"before").expect("send");
+    c.send_vectored_with_fd(&[IoSlice::new(b"with "), IoSlice::new(b"fd")], file.as_fd())
+        .expect("send fd");
+    c.send(b"after").expect("send");
+    let mut buf = [0u8; 64];
+    let (n, fd) = s.recv_with_fd(&mut buf).expect("recv");
+    assert_eq!((&buf[..n], fd.is_none()), (&b"before"[..], true));
+    let (n, fd) = s.recv_with_fd(&mut buf).expect("recv");
+    assert_eq!(&buf[..n], b"with fd");
+    let got = rustix::fs::fstat(fd.expect("the packet's descriptor")).expect("fstat");
+    let want = rustix::fs::fstat(&file).expect("fstat");
+    assert_eq!((got.st_dev, got.st_ino), (want.st_dev, want.st_ino));
+    let (n, fd) = s.recv_with_fd(&mut buf).expect("recv");
+    assert_eq!((&buf[..n], fd.is_none()), (&b"after"[..], true));
+    // a packet over the buffer is still refused whole when it carries a descriptor
+    c.try_send_vectored_with_fd(&[IoSlice::new(&[7u8; 100])], file.as_fd())
+        .expect("send");
+    assert!(matches!(
+        s.recv_with_fd(&mut buf),
+        Err(SeqpacketError::Truncated { len: 100 })
+    ));
+    std::fs::remove_dir_all(&d).expect("cleanup");
+}
