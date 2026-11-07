@@ -105,6 +105,19 @@ pub(crate) struct RegisteredDevice {
     /// records written before C1b-1 and left out of the JSON while unknown, so those records encode unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) binding_id: Option<String>,
+    /// The credential generation a channel renewal replaced (S1.9 C2b; SEAM-23 §3.6.2, owner rulings RN-4 and RN-6):
+    /// admitted on the channel only while `now < overlap_until_unix_ms` and until the first session admitted with the
+    /// current generation, which clears it. Absent outside an overlap and from records written before C2b, and left
+    /// out of the JSON while absent, so those records encode unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) previous_credential_generation: Option<u64>,
+    /// The end of the previous generation's overlap, Unix milliseconds (`now + credential.overlap_s` at the renewal).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) overlap_until_unix_ms: Option<u64>,
+    /// The `operation_key` of the last successful renewal (RN-5: a retry of it at the previous generation, inside the
+    /// overlap, gets the stored chain again).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) last_renew_operation_key: Option<String>,
 }
 
 /// SEAM-17 §3.18.5's session states.

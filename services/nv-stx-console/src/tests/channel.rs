@@ -19,6 +19,13 @@
 //!   second session.
 //! - R-C7: a card that never answers is closed after 3 × the (injected) heartbeat; the view is `disconnected`.
 //!
+//! - S1.9 C2b, credential renewal (SEAM-23 §3.6.1, §3.6.2; owner rulings RN-2..RN-6): ALLOW renew → 200 at
+//!   generation 2 under the console CA (same MK and SAN), the views at generation 2, the new chain admitted; the RN-6
+//!   overlap admits the old credential until the first new-generation session or `overlap_until`, then 409; the RN-5
+//!   retry replays the stored chain; DENY wrong nonce, replayed nonce, another key's or another generation's
+//!   `pop_sig`, another target, a stale generation and `con.key.rotate`, each persisting nothing; a REQUEST before
+//!   `HELLO_ACK`, on an odd or a reused stream ID, is `SESSION_ERROR`, then close.
+//!
 //! HTTP/1.1 is unchanged: the existing console tests run over the same listener.
 #![allow(
     clippy::unwrap_used,
@@ -34,19 +41,27 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use nv_stx_auth::local::PasswordPolicy;
+use nv_stx_console_proto::action_groups::ActionGroup;
 use nv_stx_console_proto::binding::ConsoleRole;
-use nv_stx_console_proto::frame::{FrameHeader, FrameType, HARD_MAX_FRAME_BODY, HEADER_LEN};
+use nv_stx_console_proto::envelope::{
+    BodyDescriptor, ChannelOp, ChannelRequest, ChannelResponse, RENEW_OP, RENEW_TTL_MS,
+    RenewRequest, RenewResponse,
+};
+use nv_stx_console_proto::frame::{
+    FLAG_END_STREAM, FrameHeader, FrameType, HARD_MAX_FRAME_BODY, HEADER_LEN,
+};
 use nv_stx_console_proto::hello::{
     ChannelLimits, CredentialStatus, FeatureSet, Hello, HelloAck, ModeCode, ProcessInstance,
     Readiness, feature,
 };
 use nv_stx_console_proto::session::{GoAway, SessionError};
-use nv_stx_errors::{ErrorCode, con};
+use nv_stx_errors::{ErrorCode, con, err, id};
+use nv_stx_identity::cert::{check_mgmt_credential, renew_digest, renew_operation_key};
 use nv_stx_identity::keystore::{FileKeyStore, ServiceKeyStore};
 use nv_stx_identity::node::MK_KEY_NAME;
 use nv_stx_identity::tls::mgmt::KeyStoreTlsKey;
 use nv_stx_types::ArtifactDigest;
-use nv_stx_types::id::{ConsoleBindingId, ConsoleId, NodeId};
+use nv_stx_types::id::{ConsoleBindingId, ConsoleId, NodeId, RequestId};
 use rustls::client::ResolvesClientCert;
 use rustls::pki_types::{CertificateDer, ServerName};
 use rustls::sign::CertifiedKey;
@@ -231,12 +246,24 @@ type Opened = Result<(u16, Option<Session>, String), String>;
 /// Opens `POST /v1/system/registered-devices/{device}/channel`; the status, and the session on a 200. `Err` names the
 /// stage when no TLS or h2 session (or no response) was established.
 async fn open(c: &tokio_rustls::TlsConnector, addr: SocketAddr, device: &NodeId, g: u64) -> Opened {
+    open_cg(c, addr, device, g, 1).await
+}
+
+/// [`open`] with the credential generation header `cg`.
+async fn open_cg(
+    c: &tokio_rustls::TlsConnector,
+    addr: SocketAddr,
+    device: &NodeId,
+    g: u64,
+    cg: u64,
+) -> Opened {
     open_path(
         c,
         addr,
         "POST",
         &format!("/v1/system/registered-devices/{}/channel", device.to_text()),
         g,
+        cg,
     )
     .await
 }
@@ -247,6 +274,7 @@ async fn open_path(
     method: &str,
     path: &str,
     g: u64,
+    cg: u64,
 ) -> Opened {
     let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
     let tls = c
@@ -266,7 +294,7 @@ async fn open_path(
         .uri(format!("https://localhost:{}{path}", addr.port()))
         .header("content-type", CHANNEL_CONTENT_TYPE)
         .header(BINDING_GENERATION_HEADER, g.to_string())
-        .header(CREDENTIAL_GENERATION_HEADER, "1")
+        .header(CREDENTIAL_GENERATION_HEADER, cg.to_string())
         .body(())
         .unwrap();
     let (resp, send) = h2c
@@ -542,7 +570,9 @@ fn channel_allow_and_paired_authn_denies() {
 
         // DENY: any other request over h2 is the concealed 404, with or without a credential
         for conn in [&c, &none] {
-            let (st, _, body) = open_path(conn, b.addr, "GET", "/v1/me", g).await.unwrap();
+            let (st, _, body) = open_path(conn, b.addr, "GET", "/v1/me", g, 1)
+                .await
+                .unwrap();
             assert_eq!((st, detail_code(&body).as_str()), (404, ""), "{body}");
         }
 
@@ -712,5 +742,382 @@ fn channel_an_unadmitted_connection_is_closed_and_an_admitted_session_outlives_t
             (FrameType::Pong, &b"post-ddl"[..])
         );
         await_state(&b.http, b.addr, &b.token, &card.node, "connected").await;
+    });
+}
+
+// ---- S1.9 C2b: credential renewal over the channel (SEAM-23 §3.6.1, §3.6.2; owner rulings RN-2..RN-6)
+
+/// [`hello`] at credential generation `cg`.
+fn hello_cg(card: &Card, console_id: ConsoleId, g: u64, binding: [u8; 16], cg: u64) -> Hello {
+    Hello {
+        credential_generation: NonZeroU64::new(cg).unwrap(),
+        ..hello(card, console_id, g, binding)
+    }
+}
+
+/// `MK`'s `pop_sig` over the renew digest of (`node`, `session`, `nonce`, `cg`), signed in `keys`.
+fn pop(
+    keys: &dyn ServiceKeyStore,
+    node: &NodeId,
+    session: &[u8; 16],
+    nonce: &[u8; 32],
+    cg: u64,
+) -> Vec<u8> {
+    keys.sign(
+        MK_KEY_NAME,
+        &renew_digest(node.as_bytes(), session, nonce, cg),
+    )
+    .unwrap()
+}
+
+/// The valid renew body of `card` in the session `ack` at (`g`, `cg`).
+fn renew_body(card: &Card, ack: &HelloAck, g: u64, cg: u64) -> RenewRequest {
+    RenewRequest {
+        binding_generation: NonZeroU64::new(g).unwrap(),
+        credential_generation: NonZeroU64::new(cg).unwrap(),
+        key_epoch: 1,
+        renew_nonce: ack.renew_nonce,
+        pop_sig: pop(
+            card.keys.as_ref(),
+            &card.node,
+            ack.session_id.as_bytes(),
+            &ack.renew_nonce,
+            cg,
+        ),
+        critical_keys: Vec::new(),
+    }
+}
+
+/// The RN-2 envelope of `body` from `card`, request `seq`.
+fn renew_envelope(card: &Card, seq: u64, body: &RenewRequest) -> ChannelRequest {
+    let cg = body.credential_generation.get();
+    ChannelRequest {
+        request_id: RequestId::from_bytes([u8::try_from(seq).unwrap() | 0x80; 16]).unwrap(),
+        seq: NonZeroU64::new(seq).unwrap(),
+        target: card.node,
+        binding_generation: body.binding_generation,
+        credential_generation: body.credential_generation,
+        delegation_revision: 1,
+        action_group: ActionGroup::Observe,
+        op: ChannelOp::Named(RENEW_OP.to_owned()),
+        operation_key: Some(renew_operation_key(
+            &ConsoleBindingId::from_bytes(BINDING).unwrap(),
+            cg,
+        )),
+        expected_revision: None,
+        headers: Vec::new(),
+        ttl_ms: RENEW_TTL_MS,
+        body: BodyDescriptor::Inline(body.encode().unwrap()),
+        critical_keys: Vec::new(),
+    }
+}
+
+impl Session {
+    /// A REQUEST frame of `body` on `stream`.
+    fn request_raw(&mut self, stream: u64, body: &[u8]) {
+        let h = FrameHeader {
+            frame_type: FrameType::Request,
+            flags: 0,
+            stream_id: stream,
+            body_len: u32::try_from(body.len()).unwrap(),
+        };
+        let mut out = h.to_bytes().to_vec();
+        out.extend_from_slice(body);
+        self.send.send_data(Bytes::from(out), false).unwrap();
+    }
+
+    /// Sends `req` on `stream` and returns the console's RESPONSE, which must come on the same stream with END_STREAM.
+    async fn call(&mut self, stream: u64, req: &ChannelRequest) -> ChannelResponse {
+        self.request_raw(stream, &req.encode().unwrap());
+        let (h, body) = tokio::time::timeout(Duration::from_secs(5), self.next_non_ping())
+            .await
+            .expect("a RESPONSE in 5 s")
+            .expect("RESPONSE");
+        assert_eq!(h.frame_type, FrameType::Response, "{h:?}");
+        assert_eq!(h.stream_id, stream);
+        assert_eq!(h.flags & FLAG_END_STREAM, FLAG_END_STREAM);
+        let r = ChannelResponse::decode(&body).unwrap();
+        assert_eq!(r.request_id, req.request_id);
+        r
+    }
+
+    /// The console's `SESSION_ERROR`, then the end of its body.
+    async fn session_error_then_close(&mut self) -> SessionError {
+        let (h, body) = self.next_non_ping().await.expect("SESSION_ERROR");
+        assert_eq!(h.frame_type, FrameType::SessionError, "{h:?}");
+        assert!(
+            self.next().await.is_none(),
+            "the console closes after SESSION_ERROR"
+        );
+        SessionError::decode(&body).unwrap()
+    }
+}
+
+/// A refusal RESPONSE: `status`, the `error` carrying `code`, and no body.
+fn assert_refused(r: &ChannelResponse, status: u16, code: ErrorCode) {
+    assert_eq!(
+        (r.http_status, r.error.as_ref().map(|e| e.code)),
+        (status, Some(code.get())),
+        "{r:?}"
+    );
+    assert!(r.body.bytes().is_empty(), "a refusal carries no body");
+}
+
+/// A 200 RESPONSE's renew body.
+fn renewed(r: &ChannelResponse) -> RenewResponse {
+    assert_eq!((r.http_status, r.error.as_ref()), (200, None), "{r:?}");
+    RenewResponse::decode(r.body.bytes()).unwrap()
+}
+
+fn der_chain(r: &RenewResponse) -> Vec<CertificateDer<'static>> {
+    r.credential_chain
+        .iter()
+        .map(|d| CertificateDer::from(d.clone()))
+        .collect()
+}
+
+/// ALLOW, the paired DENYs on the same device (keys/authn: each refusal persists nothing), the RN-5 retry, the RN-6
+/// overlap admitting the old credential until the first new-generation session, and the old credential refused after
+/// it.
+#[test]
+fn channel_renew_allow_retry_overlap_and_paired_denies() {
+    rt().block_on(async {
+        let b = bed("chan-renew").await;
+        let g = 2;
+        let card = Card::new(&b.console, 0x81, g);
+        let old = h2_client(&b.server_cert, card.certified(card.chain.clone()));
+        let (st, s, _) = open_cg(&old, b.addr, &card.node, g, 1).await.unwrap();
+        assert_eq!(st, 200);
+        let mut s = s.unwrap();
+        let ack = handshake(&mut s, &hello_cg(&card, b.console_id, g, BINDING, 1)).await;
+        let before = b.console.device_for_test(&card.node);
+        assert_eq!(before.credential_generation, 1);
+        let mut stream = 0;
+        let mut seq = 0;
+        let mut next = || {
+            stream += 2;
+            seq += 1;
+            (stream, seq)
+        };
+
+        // DENY: another card-originated name (403 CON_ACTION_NOT_DELEGATED)
+        let (sid, n) = next();
+        let mut req = renew_envelope(&card, n, &renew_body(&card, &ack, g, 1));
+        req.op = ChannelOp::Named("con.key.rotate".to_owned());
+        assert_refused(&s.call(sid, &req).await, 403, con::CON_ACTION_NOT_DELEGATED);
+        // DENY: target another node (403 ID_ROLE_MISMATCH)
+        let (sid, n) = next();
+        let mut req = renew_envelope(&card, n, &renew_body(&card, &ack, g, 1));
+        req.target = NodeId::from_bytes([0x99; 16]).unwrap();
+        assert_refused(&s.call(sid, &req).await, 403, id::ID_ROLE_MISMATCH);
+        // DENY: a stale envelope binding generation (409 CON_BINDING_STALE)
+        let (sid, n) = next();
+        let mut req = renew_envelope(&card, n, &renew_body(&card, &ack, g, 1));
+        req.binding_generation = NonZeroU64::new(g - 1).unwrap();
+        assert_refused(&s.call(sid, &req).await, 409, con::CON_BINDING_STALE);
+        // DENY: a nonce that is not this session's (the pop_sig over it is valid): 401 ID_KEY_POSSESSION_FAILED
+        let (sid, n) = next();
+        let mut body = renew_body(&card, &ack, g, 1);
+        body.renew_nonce = [0x07; 32];
+        body.pop_sig = pop(
+            card.keys.as_ref(),
+            &card.node,
+            ack.session_id.as_bytes(),
+            &body.renew_nonce,
+            1,
+        );
+        assert_refused(
+            &s.call(sid, &renew_envelope(&card, n, &body)).await,
+            401,
+            id::ID_KEY_POSSESSION_FAILED,
+        );
+        // DENY: pop_sig by another key (401)
+        let (sid, n) = next();
+        let other: Arc<dyn ServiceKeyStore + Send + Sync> =
+            Arc::new(FileKeyStore::create(scratch("chan-renew-other").join("keys")).unwrap());
+        other.generate(MK_KEY_NAME).unwrap();
+        let mut body = renew_body(&card, &ack, g, 1);
+        body.pop_sig = pop(
+            other.as_ref(),
+            &card.node,
+            ack.session_id.as_bytes(),
+            &ack.renew_nonce,
+            1,
+        );
+        assert_refused(
+            &s.call(sid, &renew_envelope(&card, n, &body)).await,
+            401,
+            id::ID_KEY_POSSESSION_FAILED,
+        );
+        // DENY: pop_sig over another credential generation (401)
+        let (sid, n) = next();
+        let mut body = renew_body(&card, &ack, g, 1);
+        body.pop_sig = pop(
+            card.keys.as_ref(),
+            &card.node,
+            ack.session_id.as_bytes(),
+            &ack.renew_nonce,
+            5,
+        );
+        assert_refused(
+            &s.call(sid, &renew_envelope(&card, n, &body)).await,
+            401,
+            id::ID_KEY_POSSESSION_FAILED,
+        );
+        // nothing was persisted by any refusal
+        assert_eq!(b.console.device_for_test(&card.node), before);
+
+        // ALLOW: renew -> 200, generation 2, a leaf under this console's CA over the same MK and SAN, not_after ahead
+        let (sid, n) = next();
+        let good = renew_envelope(&card, n, &renew_body(&card, &ack, g, 1));
+        let r = renewed(&s.call(sid, &good).await);
+        assert_eq!(r.credential_generation.get(), 2);
+        let (ca, identity) = b.console.issuer_for_test();
+        let now_s = b.console.wall_s_for_test();
+        let new_chain = der_chain(&r);
+        let facts = check_mgmt_credential(
+            &[new_chain[0].clone(), ca],
+            &card.spki,
+            &identity,
+            &card.node,
+            g,
+            now_s,
+        )
+        .expect("the renewed leaf verifies under the console CA, with the same MK and SAN");
+        assert_eq!(facts.not_after, r.credential_not_after);
+        assert!(r.credential_not_after > now_s);
+        assert_ne!(new_chain[0], card.chain[0], "a new leaf was issued");
+        let after = b.console.device_for_test(&card.node);
+        assert_eq!(
+            (
+                after.credential_generation,
+                after.previous_credential_generation,
+                after.last_renew_operation_key.clone()
+            ),
+            (2, Some(1), good.operation_key.clone())
+        );
+        assert!(after.overlap_until_unix_ms.unwrap() > b.console.wall_s_for_test() * 1000);
+        // RN-8: both views show credential_generation 2
+        let (item, entry) = views(&b.http, b.addr, &b.token, &card.node).await;
+        assert_eq!(
+            (
+                &item["credential_generation"],
+                &entry["credential_generation"]
+            ),
+            (&serde_json::json!(2), &serde_json::json!(2))
+        );
+
+        // DENY: the nonce of the successful renewal again (401), nothing persisted
+        let (sid, n) = next();
+        let again = renew_envelope(&card, n, &renew_body(&card, &ack, g, 1));
+        assert_refused(
+            &s.call(sid, &again).await,
+            401,
+            id::ID_KEY_POSSESSION_FAILED,
+        );
+        assert_eq!(b.console.device_for_test(&card.node), after);
+
+        // ALLOW (overlap): the old credential at header 1 is still admitted, and its HELLO accepted
+        let (st, s2, body) = open_cg(&old, b.addr, &card.node, g, 1).await.unwrap();
+        assert_eq!(st, 200, "{body}");
+        let mut s2 = s2.unwrap();
+        let ack2 = handshake(&mut s2, &hello_cg(&card, b.console_id, g, BINDING, 1)).await;
+        // Retry (RN-5): the same operation_key at record - 1 gets the byte-identical chain; nothing new is issued
+        let retry = renew_envelope(&card, 1, &renew_body(&card, &ack2, g, 1));
+        assert_eq!(retry.operation_key, good.operation_key);
+        let r2 = renewed(&s2.call(2, &retry).await);
+        assert_eq!(r2, r, "the retry replays the stored renewal");
+        assert_eq!(b.console.device_for_test(&card.node), after);
+
+        // ALLOW: a session with the new chain and header 2 is admitted; it ends the overlap
+        let new = h2_client(&b.server_cert, card.certified(new_chain.clone()));
+        let (st, s3, body) = open_cg(&new, b.addr, &card.node, g, 2).await.unwrap();
+        assert_eq!(st, 200, "{body}");
+        let mut s3 = s3.unwrap();
+        handshake(&mut s3, &hello_cg(&card, b.console_id, g, BINDING, 2)).await;
+        let cleared = b.console.device_for_test(&card.node);
+        assert_eq!(
+            (
+                cleared.previous_credential_generation,
+                cleared.overlap_until_unix_ms
+            ),
+            (None, None)
+        );
+        // DENY: after the first new-generation session the old credential gets 409
+        let (st, _, body) = open_cg(&old, b.addr, &card.node, g, 1).await.unwrap();
+        assert_eq!(
+            (st, detail_code(&body).as_str()),
+            (409, "CON_BINDING_STALE")
+        );
+        // ... and the new one is still admitted (paired)
+        s3.send(FrameType::Ping, b"still-up");
+        let (fh, _) = s3.next_non_ping().await.expect("PONG");
+        assert_eq!(fh.frame_type, FrameType::Pong);
+    });
+}
+
+/// RN-6: the old credential after `overlap_until` (injected short) gets 409 while the new one is admitted; and the
+/// protocol violations: a REQUEST before HELLO_ACK, on an odd stream ID or on a reused one is SESSION_ERROR, then close
+/// (paired with a REQUEST on a new even stream that gets its RESPONSE).
+#[test]
+fn channel_renew_overlap_expires_and_protocol_violations_close() {
+    rt().block_on(async {
+        let b = bed("chan-renew-expiry").await;
+        b.console.channels.set_overlap_ms(400);
+        let g = 1;
+        let card = Card::new(&b.console, 0x91, g);
+        let old = h2_client(&b.server_cert, card.certified(card.chain.clone()));
+        let (_, s, _) = open_cg(&old, b.addr, &card.node, g, 1).await.unwrap();
+        let mut s = s.unwrap();
+        let ack = handshake(&mut s, &hello_cg(&card, b.console_id, g, BINDING, 1)).await;
+        let r = renewed(
+            &s.call(2, &renew_envelope(&card, 1, &renew_body(&card, &ack, g, 1)))
+                .await,
+        );
+        drop(s);
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        // DENY: past overlap_until the old credential gets 409
+        let (st, _, body) = open_cg(&old, b.addr, &card.node, g, 1).await.unwrap();
+        assert_eq!(
+            (st, detail_code(&body).as_str()),
+            (409, "CON_BINDING_STALE")
+        );
+        // ALLOW: the new credential at header 2
+        let new = h2_client(&b.server_cert, card.certified(der_chain(&r)));
+        let (st, s, _) = open_cg(&new, b.addr, &card.node, g, 2).await.unwrap();
+        assert_eq!(st, 200);
+        let mut s = s.unwrap();
+        let ack = handshake(&mut s, &hello_cg(&card, b.console_id, g, BINDING, 2)).await;
+
+        // a REQUEST on a new even stream gets its RESPONSE (here a refusal: another name)
+        let mut req = renew_envelope(&card, 1, &renew_body(&card, &ack, g, 2));
+        req.op = ChannelOp::Named("con.key.rotate".to_owned());
+        assert_refused(&s.call(2, &req).await, 403, con::CON_ACTION_NOT_DELEGATED);
+        // DENY: the same stream ID again is a violation
+        req.seq = NonZeroU64::new(2).unwrap();
+        s.request_raw(2, &req.encode().unwrap());
+        let e = s.session_error_then_close().await;
+        assert_eq!(e.status.code, code_of(err::ERR_MALFORMED_MESSAGE));
+
+        // DENY: an odd stream ID
+        let (_, s, _) = open_cg(&new, b.addr, &card.node, g, 2).await.unwrap();
+        let mut s = s.unwrap();
+        let ack = handshake(&mut s, &hello_cg(&card, b.console_id, g, BINDING, 2)).await;
+        let req = renew_envelope(&card, 1, &renew_body(&card, &ack, g, 2));
+        s.request_raw(3, &req.encode().unwrap());
+        let e = s.session_error_then_close().await;
+        assert_eq!(e.status.code, code_of(err::ERR_MALFORMED_MESSAGE));
+
+        // DENY: a REQUEST before HELLO_ACK
+        let (_, s, _) = open_cg(&new, b.addr, &card.node, g, 2).await.unwrap();
+        let mut s = s.unwrap();
+        s.request_raw(2, &req.encode().unwrap());
+        let e = s.session_error_then_close().await;
+        assert_eq!(e.status.code, code_of(err::ERR_MALFORMED_MESSAGE));
+        // and nothing of it was persisted: the record is the renewal's
+        assert_eq!(
+            b.console.device_for_test(&card.node).credential_generation,
+            2
+        );
     });
 }

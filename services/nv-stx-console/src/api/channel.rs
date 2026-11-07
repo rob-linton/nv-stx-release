@@ -24,6 +24,17 @@
 //!   for 3 × heartbeat is dead and the session closes. A newer session of the same device supersedes the older one,
 //!   which gets `GOAWAY(CON_SESSION_SUPERSEDED)` (§3.10 diagram, INV-CON-43). Any frame C1b does not carry (R-C3) is
 //!   `SESSION_ERROR(ERR_UNSUPPORTED)`.
+//! - **Credential renewal** (S1.9 C2b; SEAM-23 §3.6.1, §3.6.2, §3.9.2, §3.11; owner rulings RN-2, RN-4, RN-5, RN-6).
+//!   After `HELLO_ACK` the card may send a REQUEST on a new even stream ID, strictly increasing, with a strictly
+//!   increasing `seq`; an odd or reused stream ID, or an envelope or renew body that does not decode, is
+//!   `SESSION_ERROR`, then close. [`renew`] runs RN-4's checks in order (name 403 `CON_ACTION_NOT_DELEGATED`, target
+//!   403 `ID_ROLE_MISMATCH`, generations 409 `CON_BINDING_STALE`, the session's single-use nonce and the `MK`
+//!   `pop_sig` over `renew_digest` 401 `ID_KEY_POSSESSION_FAILED`, a removed device 409 `CON_CREDENTIAL_REVOKED`),
+//!   then issues generation + 1 and writes the credential, the previous generation, `overlap_until` and the
+//!   `operation_key` in one store transaction; the RESPONSE goes on the same stream with END_STREAM. The same
+//!   `operation_key` from the previous generation inside the overlap gets the stored chain again (RN-5). The previous
+//!   generation is admitted (R-C4 header, R-C5 HELLO) only while `now < overlap_until` and until the first session
+//!   admitted with the current one, which clears it (RN-6; `credential.overlap_s`, default 3 600 s).
 //! - **View** (R-C8): the in-memory [`Channels`] table, never persisted, feeds `channel {state, session_id?,
 //!   connected_at?}` in the registered-devices views.
 //!
@@ -35,6 +46,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
+use aws_lc_rs::constant_time::verify_slices_are_equal;
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use bytes::Bytes;
 use h2::server::SendResponse;
@@ -42,6 +54,10 @@ use h2::{RecvStream, SendStream};
 use http::{Method, Request, Response, StatusCode};
 use nv_stx_console_proto::binding::ConsoleRole;
 use nv_stx_console_proto::cbor::BodyError;
+use nv_stx_console_proto::envelope::{
+    BodyDescriptor, ChannelOp, ChannelRequest, ChannelResponse, RENEW_OP, RenewRequest,
+    RenewResponse, is_renew_operation_key,
+};
 use nv_stx_console_proto::frame::{
     DEFAULT_MAX_FRAME_BODY, FLAG_END_STREAM, FrameError, FrameHeader, FrameType, HEADER_LEN, Side,
     check_stream,
@@ -51,10 +67,14 @@ use nv_stx_console_proto::hello::{
     PROTO_MINOR, feature,
 };
 use nv_stx_console_proto::session::{GoAway, PING_BODY_LEN, SessionError, StatusFields};
+use nv_stx_errors::map::problem::http_status_for;
+use nv_stx_errors::map::rpc::ErrorStatus;
 use nv_stx_errors::{ErrorCode, auz, con, err, id, registry};
-use nv_stx_identity::cert::{CredentialRefusal, check_mgmt_credential};
+use nv_stx_identity::cert::{
+    CredentialRefusal, check_mgmt_credential, renew_digest, renew_operation_key,
+};
 use nv_stx_mgmt_api::meta::Rfc3339Millis;
-use nv_stx_types::id::{ChannelSessionId, NodeId};
+use nv_stx_types::id::{ChannelSessionId, ConsoleBindingId, NodeId};
 use rustls::pki_types::CertificateDer;
 use rustls::server::danger::ClientCertVerifier;
 use serde::Serialize;
@@ -76,6 +96,8 @@ pub(crate) const SILENCE_HEARTBEATS: u64 = 3;
 const SUPPORTED: FeatureSet = FeatureSet::EMPTY.with(feature::CHANNEL_CORE);
 /// The registry state of a removed device.
 const REMOVED: &str = "removed";
+/// `credential.overlap_s`'s default (SEAM-23 §8: 1 h; owner ruling RN-6).
+pub(crate) const DEFAULT_OVERLAP_S: u64 = 3_600;
 
 /// The verifier of `console.api`'s OPTIONAL client certificate: webpki under the device-management CA certificate
 /// `ca` as the one trust anchor. An anchor is a subject and a key, so a card's stored `[leaf, CA]` chain verifies even
@@ -113,6 +135,8 @@ struct Live {
 pub(crate) struct Channels {
     heartbeat_ms: AtomicU64,
     admit_ms: AtomicU64,
+    /// `credential.overlap_s` (SEAM-23 §8, owner ruling RN-6), held in milliseconds so tests can inject a short one.
+    overlap_ms: AtomicU64,
     live: Mutex<HashMap<String, Live>>,
 }
 
@@ -159,8 +183,20 @@ impl Channels {
             admit_ms: AtomicU64::new(
                 u64::try_from(REQUEST_DEADLINE.as_millis()).unwrap_or(u64::MAX),
             ),
+            overlap_ms: AtomicU64::new(DEFAULT_OVERLAP_S.saturating_mul(1000)),
             live: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// The previous credential generation's overlap after a renewal (RN-6, `credential.overlap_s`, default
+    /// [`DEFAULT_OVERLAP_S`]). Tests inject a short one.
+    #[cfg(test)]
+    pub(crate) fn set_overlap_ms(&self, ms: u64) {
+        self.overlap_ms.store(ms.max(1), Ordering::Relaxed);
+    }
+
+    fn overlap_ms(&self) -> u64 {
+        self.overlap_ms.load(Ordering::Relaxed).max(1)
     }
 
     /// How long an h2 connection may live before one of its streams is admitted ([`REQUEST_DEADLINE`]). Tests inject
@@ -444,11 +480,24 @@ fn admit<B>(req: &Request<B>, peer: &Peer, console: &Console) -> Result<Admitted
     };
     // §3.8: the generation headers are redundant with HELLO; a mismatch is 409 before streaming
     if generation(BINDING_GENERATION_HEADER)? != record.binding_generation
-        || generation(CREDENTIAL_GENERATION_HEADER)? != record.credential_generation
+        || !credential_generation_admissible(
+            &record,
+            generation(CREDENTIAL_GENERATION_HEADER)?,
+            console.wall_ms(),
+        )
     {
         return Err(con::CON_BINDING_STALE);
     }
     Ok(Admitted { node, record })
+}
+
+/// RN-6: the record's current credential generation, or the previous one while `now_ms < overlap_until` (the first
+/// session admitted with the current generation clears the previous one, [`pin_binding`]).
+fn credential_generation_admissible(d: &RegisteredDevice, cg: u64, now_ms: u64) -> bool {
+    // SEAM-23 INV-CON-16: an older generation is admitted only inside the recorded overlap, never after it
+    cg == d.credential_generation
+        || (d.previous_credential_generation == Some(cg)
+            && d.overlap_until_unix_ms.is_some_and(|t| now_ms < t))
 }
 
 /// Why the frame reader stopped.
@@ -515,12 +564,17 @@ impl FrameReader {
     }
 }
 
-/// One frame's bytes: the header and `body`.
+/// One session-stream frame's bytes: the header and `body`.
 fn frame(frame_type: FrameType, flags: u16, body: &[u8]) -> Option<Bytes> {
+    frame_on(frame_type, flags, 0, body)
+}
+
+/// One frame's bytes on `stream_id`.
+fn frame_on(frame_type: FrameType, flags: u16, stream_id: u64, body: &[u8]) -> Option<Bytes> {
     let header = FrameHeader {
         frame_type,
         flags,
-        stream_id: 0,
+        stream_id,
         body_len: u32::try_from(body.len()).ok()?,
     };
     let mut out = header.to_bytes().to_vec();
@@ -565,9 +619,14 @@ fn check_hello(hello: &Hello, a: &Admitted, console: &Console) -> Result<(), Err
     if hello.node_id != a.node || hello.console_id != console.store.identity().console_id {
         return Err(con::CON_WRONG_CONSOLE);
     }
-    // R-C5 (§3.10.1 keys 8-10): the generation triple is the record's
+    // R-C5 (§3.10.1 keys 8-10): the generation triple is the record's (the credential generation the current one, or
+    // the previous one inside the RN-6 overlap)
     if hello.binding_generation.get() != a.record.binding_generation
-        || hello.credential_generation.get() != a.record.credential_generation
+        || !credential_generation_admissible(
+            &a.record,
+            hello.credential_generation.get(),
+            console.wall_ms(),
+        )
         || hello.delegation_revision != a.record.delegation_revision
     {
         return Err(con::CON_BINDING_STALE);
@@ -576,9 +635,13 @@ fn check_hello(hello: &Hello, a: &Admitted, console: &Console) -> Result<(), Err
 }
 
 /// The card's binding ID: equal to the one the record holds, or learned now (one durable write) when the record of this
-/// binding generation has none. A different one is `CON_BINDING_STALE`.
+/// binding generation has none. A different one is `CON_BINDING_STALE`. The credential generation is checked again
+/// on the record read here (RN-6), and the first session at the current generation ends the previous generation's
+/// overlap in the same write.
 fn pin_binding(hello: &Hello, a: &Admitted, console: &Console) -> Result<(), ErrorCode> {
     let text = hello.binding_id.to_text();
+    let cg = hello.credential_generation.get();
+    let now_ms = console.wall_ms();
     let r = console.store.transact(|e| {
         let Some(d) = e.device(&a.record.node_id) else {
             return Err(con::CON_WRONG_CONSOLE);
@@ -586,14 +649,25 @@ fn pin_binding(hello: &Hello, a: &Admitted, console: &Console) -> Result<(), Err
         if d.binding_generation != a.record.binding_generation {
             return Err(con::CON_BINDING_STALE);
         }
+        // SEAM-23 INV-CON-16: a newer session may have ended the overlap since admission
+        if !credential_generation_admissible(d, cg, now_ms) {
+            return Err(con::CON_BINDING_STALE);
+        }
+        let mut next = d.clone();
         match &d.binding_id {
-            Some(b) if *b == text => Ok((Vec::new(), ())),
-            Some(_) => Err(con::CON_BINDING_STALE),
-            None => {
-                let mut learned = d.clone();
-                learned.binding_id = Some(text.clone());
-                Ok((vec![Rec::Device(learned)], ()))
-            }
+            Some(b) if *b == text => {}
+            Some(_) => return Err(con::CON_BINDING_STALE),
+            None => next.binding_id = Some(text.clone()),
+        }
+        // RN-6: the first session admitted with the current generation clears the previous one at once
+        if cg == d.credential_generation && d.previous_credential_generation.is_some() {
+            next.previous_credential_generation = None;
+            next.overlap_until_unix_ms = None;
+        }
+        if next == *d {
+            Ok((Vec::new(), ()))
+        } else {
+            Ok((vec![Rec::Device(next)], ()))
         }
     });
     match r {
@@ -673,6 +747,16 @@ async fn session(
     let node = a.record.node_id.as_str();
     let mut superseded = console.channels.open(node, session_id, console.wall_ms());
     tracing::info!(f.node_id = %node, f.session_id = %session_id.to_text(), "nvcc/1 session open");
+    let mut st = RenewSession {
+        node: a.node,
+        session_id,
+        binding_generation: hello.binding_generation.get(),
+        credential_generation: hello.credential_generation.get(),
+        key_epoch: hello.key_epoch,
+        nonce: Some(nonce),
+        last_stream: 0,
+        last_seq: 0,
+    };
     if send.send_data(ack, false).is_ok() {
         run(
             &mut reader,
@@ -681,6 +765,8 @@ async fn session(
             &mut superseded,
             hb,
             limits.max_frame_body,
+            &mut st,
+            console,
         )
         .await;
     }
@@ -689,6 +775,7 @@ async fn session(
 }
 
 /// The session loop after HELLO_ACK.
+#[allow(clippy::too_many_arguments)]
 async fn run(
     reader: &mut FrameReader,
     recv: &mut RecvStream,
@@ -696,6 +783,8 @@ async fn run(
     superseded: &mut oneshot::Receiver<()>,
     hb: u64,
     max_body: u32,
+    st: &mut RenewSession,
+    console: &Console,
 ) {
     let period = Duration::from_millis(hb);
     let silence = Duration::from_millis(hb.saturating_mul(SILENCE_HEARTBEATS));
@@ -744,6 +833,24 @@ async fn run(
                         FrameType::Ping | FrameType::Pong | FrameType::Hello => {
                             return session_error(send, err::ERR_MALFORMED_MESSAGE);
                         }
+                        // RN-2/RN-4: a card-originated request on a new even stream (the reader refused an odd one)
+                        FrameType::Request => {
+                            match on_request(st, header.stream_id, &body, console) {
+                                Ok(resp) => {
+                                    let Some(f) = resp
+                                        .encode()
+                                        .ok()
+                                        .and_then(|b| frame_on(FrameType::Response, FLAG_END_STREAM, header.stream_id, &b))
+                                    else {
+                                        return session_error(send, err::ERR_INTERNAL);
+                                    };
+                                    if send.send_data(f, false).is_err() {
+                                        return;
+                                    }
+                                }
+                                Err(code) => return session_error(send, code),
+                            }
+                        }
                         // the card closes the session
                         FrameType::GoAway | FrameType::SessionError => {
                             let _ = send.send_data(Bytes::new(), true);
@@ -767,8 +874,282 @@ async fn run(
     }
 }
 
+/// One session's state for card-originated requests (S1.9 C2b; owner rulings RN-2, RN-4): the session's node, ID and
+/// HELLO generations, its `HELLO_ACK` renew nonce (single use: `None` once a renewal consumed it), and the last stream
+/// ID and `seq` the card used.
+pub(crate) struct RenewSession {
+    node: NodeId,
+    session_id: ChannelSessionId,
+    binding_generation: u64,
+    credential_generation: u64,
+    key_epoch: u64,
+    nonce: Option<[u8; 32]>,
+    last_stream: u64,
+    last_seq: u64,
+}
+
+/// Why a renewal was not answered with `200`.
+#[derive(Debug, PartialEq, Eq)]
+enum Refusal {
+    /// A protocol violation: `SESSION_ERROR(code)`, then close.
+    Violation(ErrorCode),
+    /// A RESPONSE with the code's own status and `error`, no body; the session goes on.
+    Status(ErrorCode),
+}
+
+/// SEAM-20 `ErrorStatus` fields 1-4 of `code` (the registry's kind, retry class and effect). Fields 5-12 stay empty:
+/// the channel-response codec refuses fields 8-12 (RN-1), and a refusal here carries no guard, hint or reconcile.
+fn wire_status(code: ErrorCode) -> Option<(u16, ErrorStatus)> {
+    let entry = registry::lookup(code)?;
+    Some((
+        http_status_for(entry),
+        ErrorStatus {
+            code: code.get(),
+            kind: u32::from(entry.kind().to_wire()),
+            retry: u32::from(entry.retry().to_wire()),
+            effect: u32::from(entry.effect().to_wire()),
+            ..ErrorStatus::default()
+        },
+    ))
+}
+
+/// A REQUEST frame of the card on `stream_id` (even: the reader refused an odd one) after `HELLO_ACK`: the RESPONSE
+/// to send on the same stream, or the code of the protocol violation (`SESSION_ERROR`, then close). The work behind it
+/// is [`renew`]; no h2 here.
+fn on_request(
+    st: &mut RenewSession,
+    stream_id: u64,
+    body: &[u8],
+    console: &Console,
+) -> Result<ChannelResponse, ErrorCode> {
+    // RN-2: card streams are even, from 2, strictly increasing per session; a reused or older one is a violation
+    if stream_id <= st.last_stream {
+        return Err(err::ERR_MALFORMED_MESSAGE);
+    }
+    st.last_stream = stream_id;
+    let req = match ChannelRequest::decode(body) {
+        Ok(r) => r,
+        Err(BodyError::UnknownCriticalKey(_)) => return Err(err::ERR_UNKNOWN_REQUIRED_CAPABILITY),
+        Err(_) => return Err(err::ERR_MALFORMED_MESSAGE),
+    };
+    // RN-2: `seq` counts the card's requests, strictly increasing
+    if req.seq.get() <= st.last_seq {
+        return Err(err::ERR_MALFORMED_MESSAGE);
+    }
+    st.last_seq = req.seq.get();
+    let node = st.node.to_text();
+    let old = st.credential_generation;
+    match renew(st, &req, console) {
+        Ok(r) => {
+            tracing::info!(
+                f.node_id = %node,
+                f.credential_generation_old = old,
+                f.credential_generation_new = r.credential_generation.get(),
+                "nvcc/1 credential renewed"
+            );
+            let body = r.encode().map_err(|_| err::ERR_INTERNAL)?;
+            Ok(ChannelResponse {
+                request_id: req.request_id,
+                http_status: 200,
+                error: None,
+                headers: Vec::new(),
+                operation_id: None,
+                body: BodyDescriptor::Inline(body),
+                critical_keys: Vec::new(),
+            })
+        }
+        Err(Refusal::Violation(code)) => Err(code),
+        Err(Refusal::Status(code)) => {
+            tracing::warn!(
+                f.node_id = %node,
+                f.code = registry::lookup(code).map_or("unregistered", |e| e.name()),
+                "nvcc/1 credential renewal refused"
+            );
+            let (http_status, status) = wire_status(code).ok_or(err::ERR_INTERNAL)?;
+            Ok(ChannelResponse {
+                request_id: req.request_id,
+                http_status,
+                error: Some(status),
+                headers: Vec::new(),
+                operation_id: None,
+                body: BodyDescriptor::Empty,
+                critical_keys: Vec::new(),
+            })
+        }
+    }
+}
+
+/// RN-4's checks in order, then the renewal (RN-4) or the replay of the stored one (RN-5). On success the session's
+/// nonce is consumed; on any refusal nothing is written and the nonce stays.
+fn renew(
+    st: &mut RenewSession,
+    req: &ChannelRequest,
+    console: &Console,
+) -> Result<RenewResponse, Refusal> {
+    use Refusal::{Status, Violation};
+    // 1. SEAM-23 INV-CON-14: the only card-originated name this console serves is con.credential.renew (403)
+    if !matches!(&req.op, ChannelOp::Named(n) if n == RENEW_OP) {
+        return Err(Status(con::CON_ACTION_NOT_DELEGATED));
+    }
+    // 2. SEAM-23 INV-CON-15: the target is the session's own node (the SAN's), never another card (403)
+    if req.target != st.node {
+        return Err(Status(id::ID_ROLE_MISMATCH));
+    }
+    let body = match RenewRequest::decode(req.body.bytes()) {
+        Ok(b) => b,
+        Err(BodyError::UnknownCriticalKey(_)) => {
+            return Err(Violation(err::ERR_UNKNOWN_REQUIRED_CAPABILITY));
+        }
+        Err(_) => return Err(Violation(err::ERR_MALFORMED_MESSAGE)),
+    };
+    // RN-2: the renewal's operation_key is required, in its shape (400)
+    let Some(op_key) = req
+        .operation_key
+        .as_deref()
+        .filter(|k| is_renew_operation_key(k))
+    else {
+        return Err(Status(err::ERR_MALFORMED_MESSAGE));
+    };
+    let now_ms = console.wall_ms();
+    let overlap_ms = console.channels.overlap_ms();
+    let nonce = st.nonce;
+    let session_id = st.session_id;
+    let node_text = st.node.to_text();
+    let r = console.store.transact(|e| {
+        // a record gone since admission keeps no channel (409)
+        let Some(d) = e.device(&node_text) else {
+            return Err(Status(con::CON_CREDENTIAL_REVOKED));
+        };
+        // 3. SEAM-23 INV-CON-15: the envelope's generations and revision, and the body's, are the record's and the
+        // session's (409)
+        let generations = req.binding_generation.get() == d.binding_generation
+            && req.binding_generation.get() == st.binding_generation
+            && req.credential_generation.get() == st.credential_generation
+            && req.delegation_revision == d.delegation_revision
+            && body.binding_generation == req.binding_generation
+            && body.credential_generation == req.credential_generation
+            && body.key_epoch == st.key_epoch;
+        let fresh = st.credential_generation == d.credential_generation;
+        // RN-5: the last renewal again, from the previous generation inside the overlap
+        let retry = !fresh
+            && d.previous_credential_generation == Some(st.credential_generation)
+            && d.overlap_until_unix_ms.is_some_and(|t| now_ms < t)
+            && d.last_renew_operation_key.as_deref() == Some(op_key);
+        if !generations || !(fresh || retry) {
+            return Err(Status(con::CON_BINDING_STALE));
+        }
+        // RN-2: the key is derived from this binding and the generation being renewed; another one is stale (409)
+        let expected = d
+            .binding_id
+            .as_deref()
+            .and_then(|b| ConsoleBindingId::parse_text(b).ok())
+            .map(|b| renew_operation_key(&b, st.credential_generation));
+        if expected.as_deref() != Some(op_key) {
+            return Err(Status(con::CON_BINDING_STALE));
+        }
+        // 4. SEAM-23 INV-CON-03: this session's HELLO_ACK nonce, single use (401)
+        let Some(n) = nonce.filter(|n| verify_slices_are_equal(n, &body.renew_nonce).is_ok())
+        else {
+            return Err(Status(id::ID_KEY_POSSESSION_FAILED));
+        };
+        // 5. SEAM-23 INV-CON-03: pop_sig by the record's MK over this node, session, nonce and generation (401)
+        let spki = enroll::unhex(&d.mk_spki_hex).unwrap_or_default();
+        let digest = renew_digest(
+            st.node.as_bytes(),
+            session_id.as_bytes(),
+            &n,
+            body.credential_generation.get(),
+        );
+        if !enroll::verify(&spki, &digest, &body.pop_sig) {
+            return Err(Status(id::ID_KEY_POSSESSION_FAILED));
+        }
+        // 6. a removed device renews nothing (409)
+        if d.state == REMOVED {
+            return Err(Status(con::CON_CREDENTIAL_REVOKED));
+        }
+        if retry {
+            // RN-5: the stored chain, byte-identical; nothing issued, nothing written
+            return Ok((Vec::new(), stored_response(d).ok_or(Status(err::ERR_INTERNAL))?));
+        }
+        let next_g = d
+            .credential_generation
+            .checked_add(1)
+            .and_then(NonZeroU64::new)
+            .ok_or(Status(err::ERR_INTERNAL))?;
+        // SEAM-13 INV-ID-15: the same MK, binding generation and SAN, under this console's device-management CA; the
+        // CA key signs inside the key store (INV-ID-14)
+        let c = console
+            .issuer
+            .issue(
+                &spki,
+                &console.name.identity,
+                &st.node,
+                d.binding_generation,
+                now_ms / 1000,
+            )
+            .map_err(|e| {
+                tracing::error!(f.node_id = %d.node_id, f.error = %e, "nvcc/1 renewal: the credential could not be issued");
+                Status(err::ERR_INTERNAL)
+            })?;
+        let mut next = d.clone();
+        next.credential_generation = next_g.get();
+        next.credential_chain_der_hex = c.chain.iter().map(|der| enroll::hex(der.as_ref())).collect();
+        next.credential_not_after_unix_s = c.not_after;
+        next.previous_credential_generation = Some(d.credential_generation);
+        next.overlap_until_unix_ms = Some(now_ms.saturating_add(overlap_ms));
+        next.last_renew_operation_key = Some(op_key.to_owned());
+        let answer = RenewResponse {
+            credential_generation: next_g,
+            credential_chain: c.chain.iter().map(|der| der.as_ref().to_vec()).collect(),
+            credential_not_after: c.not_after,
+            critical_keys: Vec::new(),
+        };
+        // RN-4: one store transaction (one durable batch) for the credential, the overlap and the operation key
+        Ok((vec![Rec::Device(next)], answer))
+    });
+    match r {
+        Ok(answer) => {
+            // RN-4: the nonce is consumed only on success
+            st.nonce = None;
+            Ok(answer)
+        }
+        Err(TxnError::Refused(refusal)) => Err(refusal),
+        Err(TxnError::Store(_)) => Err(Status(auz::AUZ_DEPENDENCY_UNAVAILABLE)),
+    }
+}
+
+/// The record's stored credential as a renew 200 body (RN-5).
+fn stored_response(d: &RegisteredDevice) -> Option<RenewResponse> {
+    let chain = d
+        .credential_chain_der_hex
+        .iter()
+        .map(|c| enroll::unhex(c))
+        .collect::<Option<Vec<_>>>()
+        .filter(|c| !c.is_empty())?;
+    Some(RenewResponse {
+        credential_generation: NonZeroU64::new(d.credential_generation)?,
+        credential_chain: chain,
+        credential_not_after: d.credential_not_after_unix_s,
+        critical_keys: Vec::new(),
+    })
+}
+
 #[cfg(test)]
 impl Console {
+    /// The record of `node`, as the store holds it.
+    #[allow(clippy::expect_used)]
+    pub(crate) fn device_for_test(&self, node: &NodeId) -> RegisteredDevice {
+        self.store
+            .read(|e| e.device(&node.to_text()).cloned())
+            .expect("read the store")
+            .expect("the device")
+    }
+
+    /// The device-management CA certificate and the console identity the credentials name.
+    pub(crate) fn issuer_for_test(&self) -> (CertificateDer<'static>, String) {
+        (self.issuer.ca_cert().clone(), self.name.identity.clone())
+    }
+
     /// Registers `node` with the card key `mk_spki` at binding generation `g` the way a consuming redeem does (the
     /// credential from this console's issuer, `issue_mgmt_credential`), and returns the chain `[leaf, CA]`.
     #[allow(clippy::expect_used)]
@@ -796,6 +1177,9 @@ impl Console {
             credential_chain_der_hex: c.chain.iter().map(|d| enroll::hex(d.as_ref())).collect(),
             credential_not_after_unix_s: c.not_after,
             binding_id: None,
+            previous_credential_generation: None,
+            overlap_until_unix_ms: None,
+            last_renew_operation_key: None,
         };
         self.store
             .transact(|_| Ok::<_, ()>((vec![Rec::Device(d)], ())))

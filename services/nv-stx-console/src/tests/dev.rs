@@ -47,6 +47,9 @@ fn device(node: &str, actions: &[&str]) -> RegisteredDevice {
         credential_chain_der_hex: Vec::new(),
         credential_not_after_unix_s: 0,
         binding_id: None,
+        previous_credential_generation: None,
+        overlap_until_unix_ms: None,
+        last_renew_operation_key: None,
     }
 }
 
