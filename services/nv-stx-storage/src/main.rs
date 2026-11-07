@@ -112,6 +112,14 @@ fn run(args: impl IntoIterator<Item = std::ffi::OsString>) -> u8 {
             );
             #[cfg(feature = "bed-file-identity")]
             tracing::info!(identity = ?cfg.identity, "bed file identity (paths only)");
+            // S6.18: the request-path spin window, set once before any session or read thread starts
+            nv_stx_runtime::wait_spin::set_wait_spin_us(cfg.wait_spin_us);
+            if cfg.wait_spin_us > 0 {
+                tracing::info!(
+                    wait_spin_us = cfg.wait_spin_us,
+                    "request-path waits spin before they block"
+                );
+            }
             serve::run(&cfg)
         }
         Err(e) => {

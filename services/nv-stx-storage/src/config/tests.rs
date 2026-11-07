@@ -160,6 +160,23 @@ fn the_tikv_connection_count_defaults_to_four_and_is_bounded() {
     }
 }
 
+/// S6.18: `wait_spin_us` is off (0) when absent, takes 0-200 and refuses anything else.
+#[test]
+fn the_wait_spin_window_defaults_to_off_and_is_bounded() {
+    let c = parse_t(&file(values("wait-spin-absent"), ROLE)).expect("valid");
+    assert_eq!(c.wait_spin_us, 0);
+    for n in [0_u32, 50, 200] {
+        let mut v = values("wait-spin");
+        v["wait_spin_us"] = json!(n);
+        assert_eq!(parse_t(&file(v, ROLE)).expect("valid").wait_spin_us, n);
+    }
+    for bad in [json!(201), json!(-1), json!("50")] {
+        let mut v = values("wait-spin-bad");
+        v["wait_spin_us"] = bad.clone();
+        assert!(parse_t(&file(v, ROLE)).is_err(), "{bad} must be refused");
+    }
+}
+
 /// F DENY (operator ruling q40): a plaintext TiKV link with any PD endpoint off this host is refused at parse, as is an
 /// unknown link mode; mutual TLS stays the default.
 #[test]

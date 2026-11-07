@@ -1067,7 +1067,10 @@ impl SessionExec {
         let mut sent: u64 = 0;
         loop {
             let t = super::spans::Timer::start();
-            let next = rt.block_on(get.next());
+            // S6.18: with `wait_spin_us` set, the read is polled for that long before this thread parks (the storage-read
+            // worker usually hands the window over within it); 0, the default, is the plain await
+            let spin = nv_stx_runtime::wait_spin::wait_spin();
+            let next = rt.block_on(nv_stx_runtime::wait_spin::spin_then_await(spin, get.next()));
             if let Some(r) = &next {
                 t.end("cp014.read", r.is_ok());
             }

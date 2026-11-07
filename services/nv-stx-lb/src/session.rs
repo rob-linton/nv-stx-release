@@ -388,6 +388,9 @@ struct Sock {
     send_idle: Duration,
     /// The received frames' buffers, reused ([`RecvPool`]).
     pool: Arc<RecvPool>,
+    /// S6.18: the streams the session task has open, which it publishes after each step ([`Sock::set_open`]). The
+    /// reader spins before a blocking receive only while it is non-zero, so an idle session's reader never spins.
+    open: Arc<AtomicUsize>,
 }
 
 /// The buffers the reader receives frames into, reused across frames (D36 GET CPU, XO 7 November 2026): a 64 MiB GET
@@ -483,15 +486,17 @@ impl Sock {
         let progress = Arc::new(AtomicU64::new(0));
         let (tx, rx) = tokio::sync::mpsc::channel(RX_QUEUE);
         let pool = Arc::new(RecvPool::new());
-        let (s2, w2, p2, pool2) = (
+        let open = Arc::new(AtomicUsize::new(0));
+        let (s2, w2, p2, pool2, o2) = (
             Arc::clone(&sock),
             Arc::clone(&want),
             Arc::clone(&progress),
             Arc::clone(&pool),
+            Arc::clone(&open),
         );
         std::thread::Builder::new()
             .name("lb-storage-rx".into())
-            .spawn(move || reader(&s2, &w2, &p2, &pool2, &tx))?;
+            .spawn(move || reader(&s2, &w2, &p2, &pool2, &o2, &tx))?;
         Ok(Sock {
             sock,
             rx,
@@ -499,7 +504,13 @@ impl Sock {
             progress,
             send_idle: SEND_IDLE,
             pool,
+            open,
         })
+    }
+
+    /// S6.18: how many streams the session has open, for the reader's spin gate.
+    fn set_open(&self, n: usize) {
+        self.open.store(n, Ordering::Relaxed);
     }
 
     fn inner(&self) -> &SeqpacketSocket {
@@ -578,11 +589,19 @@ fn reader(
     want: &AtomicUsize,
     progress: &AtomicU64,
     pool: &RecvPool,
+    open: &AtomicUsize,
     tx: &tokio::sync::mpsc::Sender<Rx>,
 ) {
     let mut discarded = 0usize;
     loop {
         let bound = want.load(Ordering::Relaxed).max(1);
+        // S6.18: with `wait_spin_us` set and a stream open, the next packet is probed for (MSG_DONTWAIT) for that long
+        // before the blocking receive below; it usually arrives within it (storage's next window). 0, the default,
+        // probes nothing. Whatever the probe finds, the receive below is the one that takes the packet.
+        let spin = nv_stx_runtime::wait_spin::wait_spin();
+        if !spin.is_zero() && open.load(Ordering::Relaxed) > 0 {
+            nv_stx_runtime::wait_spin::spin_until(spin, || packet_waiting(sock));
+        }
         // The packet's own length first (MSG_PEEK | MSG_TRUNC consumes nothing), so it is received into a buffer that
         // takes it, and that buffer is handed over whole: no copy of the frame, and none kept here (a HELLO_ACK
         // carries the permit key; the consumer wipes its frame, SEAM-08 INV-RPC-19). Over the bound it is refused as
@@ -608,6 +627,21 @@ fn reader(
             }
         }
     }
+}
+
+/// S6.18: whether the blocking receive would return at once: a packet, EOF or an error is waiting (`MSG_PEEK |
+/// MSG_DONTWAIT`, consuming nothing). Only "would block" is false.
+fn packet_waiting(sock: &SeqpacketSocket) -> bool {
+    !matches!(
+        rustix::net::recv(
+            sock,
+            &mut [0u8; 0][..],
+            rustix::net::RecvFlags::PEEK
+                | rustix::net::RecvFlags::TRUNC
+                | rustix::net::RecvFlags::DONTWAIT,
+        ),
+        Err(rustix::io::Errno::AGAIN)
+    )
 }
 
 /// The full length of the next packet, without receiving it (`MSG_PEEK | MSG_TRUNC` into no buffer; 0 at EOF).

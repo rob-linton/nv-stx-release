@@ -12,6 +12,7 @@ pub mod exit;
 pub mod notify;
 pub mod panic;
 pub mod service;
+pub mod wait_spin;
 
 pub use panic::{
     FailStopGuard, PanicPolicyError, Policy, RequestPanicked, contain_request, fail_stop_scope,

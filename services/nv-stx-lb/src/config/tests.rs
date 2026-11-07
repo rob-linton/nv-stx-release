@@ -113,6 +113,23 @@ fn refused(v: Value) -> LbConfigError {
     parse_mapped(&file(v, ROLE)).expect_err("refused")
 }
 
+/// S6.18: `wait_spin_us` is off (0) when absent, takes 0-200 and refuses anything else.
+#[test]
+fn the_wait_spin_window_defaults_to_off_and_is_bounded() {
+    let c = parse_mapped(&file(values("wait-spin-absent"), ROLE)).expect("valid");
+    assert_eq!(c.wait_spin_us, 0);
+    for n in [0_u32, 50, 200] {
+        let mut v = values("wait-spin");
+        v["wait_spin_us"] = json!(n);
+        assert_eq!(parse_mapped(&file(v, ROLE)).expect("valid").wait_spin_us, n);
+    }
+    for bad in [json!(201), json!(-1), json!("50")] {
+        let mut v = values("wait-spin-bad");
+        v["wait_spin_us"] = bad.clone();
+        let _ = refused(v);
+    }
+}
+
 #[test]
 fn a_valid_config_gives_the_listener_and_socket_inputs() {
     // PRESERVE: the address, interface and port reach the SEAM-12 inputs; the sockets are the §3.3 paths.

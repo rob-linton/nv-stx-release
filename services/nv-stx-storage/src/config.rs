@@ -54,6 +54,10 @@ pub(crate) struct Values {
     metadata: Metadata,
     #[serde(default)]
     runtime_dir: Option<String>,
+    /// S6.18 ([`WAIT_SPIN_KEY`]): how long, in microseconds, a request-path waiter polls before it blocks, 0 to
+    /// `nv_stx_runtime::wait_spin::MAX_WAIT_SPIN_US`; absent is 0 (off).
+    #[serde(default)]
+    wait_spin_us: Option<u32>,
     #[cfg(feature = "bed-file-identity")]
     identity: Identity,
     /// D9-1b: the SEAM-19 bootstrap `[topology]` keys (SEAM-11 meaning), carried into the effective config as nv-stx8
@@ -182,6 +186,8 @@ pub(crate) const BED_SOURCE_KEY: &str = "metadata.bed_source";
 
 /// S6.12: the key path of the TiKV connection count per store.
 pub(crate) const TIKV_CONNECTIONS_KEY: &str = "metadata.tikv_connections_per_store";
+/// S6.18: the key path of the request-path spin window (`nv_stx_runtime::wait_spin`).
+pub(crate) const WAIT_SPIN_KEY: &str = "wait_spin_us";
 /// S6.12: one HTTP/2 connection keeps every stream's state behind one lock; on b1 (7 Nov 2026, 64 KiB GET c32) that
 /// lock was 40 % of storage's context switches with one connection per store, so requests spread over four.
 pub(crate) const DEFAULT_TIKV_CONNECTIONS: usize = 4;
@@ -296,6 +302,9 @@ pub(crate) struct StorageConfig {
     pub(crate) tikv_loopback_plaintext: bool,
     /// The SEAM-19 runtime directory.
     pub(crate) runtime_dir: PathBuf,
+    /// S6.18: the request-path spin window in microseconds ([`WAIT_SPIN_KEY`]); 0 is off. `main` hands it to
+    /// `nv_stx_runtime::wait_spin` once, before the start sequence.
+    pub(crate) wait_spin_us: u32,
     /// The bed's identity files.
     #[cfg(feature = "bed-file-identity")]
     pub(crate) identity: IdentityFiles,
@@ -665,6 +674,11 @@ fn parse_inner(
     };
     // D36 lane fan-out: refused outside 1..=8 at start, never clamped silently
     #[cfg(feature = "bed-config-source")]
+    let wait_spin_us = match v.wait_spin_us {
+        None => 0,
+        Some(n) if n <= nv_stx_runtime::wait_spin::MAX_WAIT_SPIN_US => n,
+        Some(_) => return Err(field(WAIT_SPIN_KEY, "must be 0-200")),
+    };
     let small_record_lanes = match v.metadata.bed_small_record_lanes {
         None => nv_stx_cp_014_xfs_store::store::DEFAULT_SMALL_RECORD_LANES,
         Some(n) if (1..=nv_stx_cp_014_xfs_store::store::MAX_SMALL_RECORD_LANES).contains(&n) => n,
@@ -676,6 +690,7 @@ fn parse_inner(
         tikv_connections_per_store,
         tikv_loopback_plaintext,
         runtime_dir,
+        wait_spin_us,
         #[cfg(feature = "bed-file-identity")]
         identity,
         #[cfg(feature = "bed-file-identity")]

@@ -35,6 +35,10 @@ pub(crate) struct Values {
     net: Net,
     #[serde(default)]
     runtime_dir: Option<String>,
+    /// S6.18: how long, in microseconds, a storage session's reader polls before it blocks while an operation is in
+    /// flight, 0 to `nv_stx_runtime::wait_spin::MAX_WAIT_SPIN_US`; absent is 0 (off).
+    #[serde(default)]
+    wait_spin_us: Option<u32>,
     #[cfg(feature = "bed-file-identity")]
     identity: Identity,
     /// P5-3c-2: the SEAM-19 bootstrap `[topology]` keys `site`, `rack` and `server` (node.toml, SEAM-19 §3.10; SEAM-11
@@ -173,6 +177,9 @@ pub(crate) struct LbConfig {
     pub(crate) lb_s3: ListenerOverride,
     /// The SEAM-19 runtime directory.
     pub(crate) runtime_dir: PathBuf,
+    /// S6.18: the storage reader's spin window in microseconds (`wait_spin_us`); 0 is off. `main` hands it to
+    /// `nv_stx_runtime::wait_spin` once, before any session starts.
+    pub(crate) wait_spin_us: u32,
     /// The bed's identity files.
     #[cfg(feature = "bed-file-identity")]
     pub(crate) identity: IdentityFiles,
@@ -441,6 +448,11 @@ pub(crate) fn parse_with(bytes: &[u8], uids: UidView) -> Result<LbConfig, LbConf
         }
         t
     };
+    let wait_spin_us = match v.wait_spin_us {
+        None => 0,
+        Some(n) if n <= nv_stx_runtime::wait_spin::MAX_WAIT_SPIN_US => n,
+        Some(_) => return Err(field("wait_spin_us", "must be 0-200")),
+    };
     #[cfg(feature = "bed-file-identity")]
     let exec_sessions = match v.exec_sessions {
         None => MAX_EXEC_SESSIONS,
@@ -484,6 +496,7 @@ pub(crate) fn parse_with(bytes: &[u8], uids: UidView) -> Result<LbConfig, LbConf
             disabled: false,
         },
         runtime_dir,
+        wait_spin_us,
         #[cfg(feature = "bed-file-identity")]
         identity,
         #[cfg(feature = "bed-file-identity")]

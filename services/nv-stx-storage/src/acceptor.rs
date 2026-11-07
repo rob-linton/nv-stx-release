@@ -1231,7 +1231,16 @@ impl Conn {
             }
             // packets that queued while this thread was blocked in a send (up to SEND_IDLE) are read before the timer
             // judges the peer silent: a PONG among them answers the outstanding PING (SEAM-08 §3.6 rule 10)
-            let waiting = matches!(poll_in(self.sock.as_fd(), 0), Ok(true));
+            let mut waiting = matches!(poll_in(self.sock.as_fd(), 0), Ok(true));
+            if !waiting {
+                // S6.18: with `wait_spin_us` set, the socket is probed for that long before this thread blocks in
+                // poll (0, the default, probes nothing). Only the socket is probed: a wake that arrives meanwhile is
+                // seen at the next turn, at most one window late.
+                let spin = nv_stx_runtime::wait_spin::wait_spin();
+                waiting = nv_stx_runtime::wait_spin::spin_until(spin, || {
+                    matches!(poll_in(self.sock.as_fd(), 0), Ok(true))
+                });
+            }
             let since = self.reading_since.get().unwrap_or_else(Instant::now);
             self.reading_since.set(Some(since));
             if !waiting || since.elapsed() >= TIMER_DEFER {

@@ -17,7 +17,8 @@ tokio = { workspace = true, features = ["rt", "rt-multi-thread", "signal", "time
 tracing = { workspace = true }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["rt", "rt-multi-thread", "signal", "time", "macros"] }
+# `sync`: the wait_spin tests' channel
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "signal", "time", "macros", "sync"] }
 
 [package.metadata.nv-stx]
 seams-owned    = ["SEAM-19"]

@@ -174,6 +174,14 @@ fn run_with(args: impl IntoIterator<Item = std::ffi::OsString>, start: &Start) -
         storage_payload = %cfg.storage_payload_socket().display(),
         "configuration valid"
     );
+    // S6.18: the storage reader's spin window, set once before any session starts
+    nv_stx_runtime::wait_spin::set_wait_spin_us(cfg.wait_spin_us);
+    if cfg.wait_spin_us > 0 {
+        tracing::info!(
+            wait_spin_us = cfg.wait_spin_us,
+            "storage readers spin before they block while an operation is in flight"
+        );
+    }
     start_client(&cfg, start)
 }
 

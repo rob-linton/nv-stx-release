@@ -666,6 +666,8 @@ async fn run(
             }
         };
         hand_back(&mut r.conn, &mut routes);
+        // S6.18: the reader spins before a blocking receive only while a stream is open
+        r.conn.sock.set_open(routes.len());
         if let Err(e) = step {
             // every route is dropped with the task: each open stream's caller sees Ending::Lost
             return Held::Lost(e);
