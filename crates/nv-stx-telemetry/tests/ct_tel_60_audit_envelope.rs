@@ -432,6 +432,13 @@ impl Flat {
                     f.s(&format!("{p}alg_credential"), &x.alg_credential);
                     f.s(&format!("{p}alg_desired_state"), &x.alg_desired_state);
                 }
+                Some(Details::ConDevSessionInvalidated(x)) => {
+                    let p = f.m("details.con_dev_session_invalidated");
+                    f.b(&format!("{p}node_id"), &x.node_id);
+                    f.u(&format!("{p}pinned_epoch"), x.pinned_epoch);
+                    f.u(&format!("{p}observed_epoch"), x.observed_epoch);
+                    f.u(&format!("{p}observed_mode"), u64::from(x.observed_mode));
+                }
                 Some(Details::ConDesiredStateUpdated(x)) => {
                     let p = f.m("details.con_desired_state_updated");
                     f.u(&format!("{p}from_revision"), x.from_revision);

@@ -46,6 +46,10 @@ pub(crate) const ACTION_SESSION_EXPIRE: u32 = 19;
 pub(crate) const ACTION_LOGIN_CREDENTIALS_CHANGE: u32 = 20;
 /// SEAM-17 audit code 21, `system.registered_devices.desired_state.update` (nv-stx3's ruling, 8 November 2026).
 pub(crate) const ACTION_DESIRED_STATE_UPDATE: u32 = 21;
+/// SEAM-17 audit code 23, `dev.sessions.start` (nv-stx3's ruling, 8 November 2026; 22 is the agent's core enable).
+pub(crate) const ACTION_DEV_SESSIONS_START: u32 = 23;
+/// SEAM-17 audit code 24, `dev.sessions.invalidate`: the console fenced a session on a card's HELLO.
+pub(crate) const ACTION_DEV_SESSIONS_INVALIDATE: u32 = 24;
 /// SEAM-17 audit code 13, `system.console_bindings.revoke`.
 pub(crate) const ACTION_BINDINGS_REVOKE: u32 = 13;
 /// SEAM-17 audit code 14, `system.console_bindings.delete`.
@@ -108,6 +112,8 @@ pub(crate) enum What {
     Console,
     /// A console administrator's password credential (its `CredentialId`).
     Credential([u8; 16]),
+    /// A PDK development session (its `DevSessionId`; WP-D1-01 T6b).
+    DevSession([u8; 16]),
 }
 
 /// One event to record.
@@ -183,6 +189,11 @@ pub(crate) fn event(
             scope: Some(system()),
             resource_kind: "console_credential".into(),
             resource_id: c.to_vec(),
+        },
+        What::DevSession(ds) => proto::AuditTarget {
+            scope: Some(system()),
+            resource_kind: "development_session".into(),
+            resource_id: ds.to_vec(),
         },
         What::Console => proto::AuditTarget {
             scope: Some(system()),

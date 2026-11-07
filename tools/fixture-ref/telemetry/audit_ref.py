@@ -549,6 +549,11 @@ def validate_member(name, m):
         need(id16(m.get("claim_id", b"")), "details.claim_id")
         need(m.get("binding_generation", 0) >= 1, "details.binding_generation")
         need(m.get("cause", 0) in range(1, 9), "details.cause")
+    elif name == "con_dev_session_invalidated":
+        need(id16(m.get("node_id", b"")), "details.node_id")
+        need(m.get("pinned_epoch", 0) >= 1, "details.pinned_epoch")
+        need(m.get("observed_epoch", 0) >= 1, "details.observed_epoch")
+        need(m.get("observed_mode", 0) <= 4, "details.observed_mode")
     elif name == "con_desired_state_updated":
         need(m.get("to_revision", 0) >= 1 and m.get("to_revision", 0) > m.get("from_revision", 0),
              "details.to_revision")
@@ -700,6 +705,8 @@ CONSOLE_BINDINGS_UPDATE_DELEGATION = 18
 K_CON_REVOKED, K_CON_ADMIN_REMOVED = 0x000B0005, 0x000B0006
 K_DESIRED_STATE_UPDATED = 0x000B000B  # WP-D1-01 T5: con.desired_state.updated (nv-stx3's ruling)
 DESIRED_STATE_UPDATE = 21  # SEAM-17 system.registered_devices.desired_state.update
+K_DEV_SESSION_STARTED, K_DEV_SESSION_INVALIDATED = 0x000B000C, 0x000B000D  # WP-D1-01 T6b (nv-stx3's rulings)
+DEV_SESSIONS_START, DEV_SESSIONS_INVALIDATE = 23, 24  # SEAM-17 dev.sessions.start / dev.sessions.invalidate
 K_GRANT_CREATED, K_GRANT_REVOKED, K_GRANT_CONSUMED, K_GRANT_MISMATCH = 0x000B0007, 0x000B0008, 0x000B0009, 0x000B000A
 BINDINGS_REVOKE, BINDINGS_DELETE = 13, 14
 GRANTS_CREATE, GRANTS_REVOKE, GRANTS_REDEEM = 15, 16, 17
@@ -709,6 +716,7 @@ C1_STREAM = {"scope": dict(SYSTEM_SCOPE), "stream_kind": 7}
 GRANT = bytes.fromhex("65670000000000000000000000000012")
 CONSOLE_SESSION = bytes.fromhex("63720000000000000000000000000013")
 CON_CREDENTIAL = bytes.fromhex("63720000000000000000000000000014")  # C1c: the console administrator's password credential
+DEV_SESSION = bytes.fromhex("64730000000000000000000000000015")  # T6b: a PDK development session (ds)
 
 
 def eid(n):
@@ -1026,6 +1034,19 @@ def goldens():
               target={"scope": dict(NODE_SCOPE), "resource_kind": "registered_device", "resource_id": CON_BINDING},
               details={"con_desired_state_updated": {"from_revision": 1, "to_revision": 2}})
     g["kind-con-desired-state-updated"] = ev
+    # T6b: a development session started by the administrator (action 23) and invalidated by the console itself when a
+    # HELLO showed its card at another epoch (action 24); the dev session is the target
+    dev_session = {"scope": dict(SYSTEM_SCOPE), "resource_kind": "development_session", "resource_id": DEV_SESSION}
+    ev = base(59, K_DEV_SESSION_STARTED)
+    ev.update(stream=dict(C1_STREAM), source=_copy(CONSOLE_SOURCE), actor=_copy(admin), action=DEV_SESSIONS_START,
+              request_id=b"", claim_class=3, target=dict(dev_session))
+    g["kind-con-dev-session-started"] = ev
+    ev = base(60, K_DEV_SESSION_INVALIDATED)
+    ev.update(stream=dict(C1_STREAM), source=_copy(CONSOLE_SOURCE), actor={"system": {"service": "console"}},
+              action=DEV_SESSIONS_INVALIDATE, request_id=b"", claim_class=3, target=dict(dev_session),
+              details={"con_dev_session_invalidated": {"node_id": NODE, "pinned_epoch": 2,
+                                                       "observed_epoch": 3, "observed_mode": 2}})
+    g["kind-con-dev-session-invalidated"] = ev
     # ... and on its enrollment grants: created and revoked by the administrator, consumed or refused at a card's
     # redeem (anonymous: the card is not authenticated to the console there; never the presented user_code)
     for n, kind, name, action, actor, outcome in (
@@ -1160,6 +1181,9 @@ def refusals(g):
     mutate("refuse-console-kind-on-j1", "kind-con-binding-revoked", "Invalid(stream.stream_kind)",
            lambda e: e.update(stream={"scope": dict(SYSTEM_SCOPE), "stream_kind": 4},
                               source={"live": {"node_id": NODE, "service": "agent"}}))
+    mutate("refuse-dev-session-invalidated-mode-5", "kind-con-dev-session-invalidated",
+           "Invalid(details.observed_mode)",
+           lambda e: e["details"]["con_dev_session_invalidated"].update(observed_mode=5))
     mutate("refuse-desired-state-revision-not-greater", "kind-con-desired-state-updated", "Invalid(details.to_revision)",
            lambda e: e["details"]["con_desired_state_updated"].update(to_revision=1))
     mutate("refuse-refusal-ceiling-zero", "kind-tel-audit-refusal-ceiling-reached", "Invalid(details.ceiling)",
