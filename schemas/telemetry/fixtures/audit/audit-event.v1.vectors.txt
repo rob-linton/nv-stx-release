@@ -904,6 +904,133 @@ mode.development={}
 mode.development.epoch=2
 mode.development.signature_policy=2
 
+== kind-mgt-session-created-claim
+hex: 08011210a02400000000000000000000000000241884801c22180a14080212106e640000000000000000000000000001100428b99a89cd818081f11832020801
+hex: 3a1b0a190a106e64000000000000000000000000000112056167656e74422d0a2b0a107072000000000000000000000000000712056c6f63616c1a1073650000
+hex: 0000000000000000000000084a360a14080212106e640000000000000000000000000001120c6e6f64655f73657373696f6e1a10736500000000000000000000
+hex: 0000000850025a020a00980103aa01020a00
+kind=mgt.session.created
+reencode=identical
+schema_version=1
+event_id=a0240000000000000000000000000024
+kind_code=458756
+stream={}
+stream.scope={}
+stream.scope.kind=2
+stream.scope.node_id=6e640000000000000000000000000001
+stream.stream_kind=4
+occurred_unix_ns=1793000000123456825
+clock={}
+clock.state=1
+source={}
+source.live={}
+source.live.node_id=6e640000000000000000000000000001
+source.live.service=agent
+actor={}
+actor.principal={}
+actor.principal.principal_id=70720000000000000000000000000007
+actor.principal.realm=local
+actor.principal.session_id=73650000000000000000000000000008
+target={}
+target.scope={}
+target.scope.kind=2
+target.scope.node_id=6e640000000000000000000000000001
+target.resource_kind=node_session
+target.resource_id=73650000000000000000000000000008
+action=2
+outcome={}
+outcome.succeeded={}
+claim_class=3
+mode={}
+mode.production={}
+
+== kind-mgt-session-login-failed
+hex: 08011210a02500000000000000000000000000251886801c22180a14080212106e640000000000000000000000000001100428ba9a89cd818081f11832020801
+hex: 3a1b0a190a106e64000000000000000000000000000112056167656e7442022a004a160a14080212106e64000000000000000000000000000150085a1412120a
+hex: 1041555a5f4c4f47494e5f4641494c4544980103aa01020a00ba012ab280e001250a1a08011214617574682e73657373696f6e732e6372656174651801120504
+hex: c00002071804
+kind=mgt.session.login_failed
+reencode=identical
+schema_version=1
+event_id=a0250000000000000000000000000025
+kind_code=458758
+stream={}
+stream.scope={}
+stream.scope.kind=2
+stream.scope.node_id=6e640000000000000000000000000001
+stream.stream_kind=4
+occurred_unix_ns=1793000000123456826
+clock={}
+clock.state=1
+source={}
+source.live={}
+source.live.node_id=6e640000000000000000000000000001
+source.live.service=agent
+actor={}
+actor.anonymous={}
+target={}
+target.scope={}
+target.scope.kind=2
+target.scope.node_id=6e640000000000000000000000000001
+action=8
+outcome={}
+outcome.denied={}
+outcome.denied.reason=AUZ_LOGIN_FAILED
+claim_class=3
+mode={}
+mode.production={}
+details={}
+details.mgt_session_login_failed={}
+details.mgt_session_login_failed.common={}
+details.mgt_session_login_failed.common.origin=1
+details.mgt_session_login_failed.common.operation_name=auth.sessions.create
+details.mgt_session_login_failed.common.route_registry_version=1
+details.mgt_session_login_failed.source_key=04c0000207
+details.mgt_session_login_failed.suppressed=4
+
+== kind-mgt-session-login-throttled
+hex: 08011210a02600000000000000000000000000261887801c22180a14080212106e640000000000000000000000000001100428bb9a89cd818081f11832020801
+hex: 3a1b0a190a106e64000000000000000000000000000112056167656e7442022a004a160a14080212106e64000000000000000000000000000150085a1412120a
+hex: 1041555a5f524154455f4c494d49544544980103aa01020a00ba0128ba80e001230a1a08011214617574682e73657373696f6e732e6372656174651801120504
+hex: c0000207
+kind=mgt.session.login_throttled
+reencode=identical
+schema_version=1
+event_id=a0260000000000000000000000000026
+kind_code=458759
+stream={}
+stream.scope={}
+stream.scope.kind=2
+stream.scope.node_id=6e640000000000000000000000000001
+stream.stream_kind=4
+occurred_unix_ns=1793000000123456827
+clock={}
+clock.state=1
+source={}
+source.live={}
+source.live.node_id=6e640000000000000000000000000001
+source.live.service=agent
+actor={}
+actor.anonymous={}
+target={}
+target.scope={}
+target.scope.kind=2
+target.scope.node_id=6e640000000000000000000000000001
+action=8
+outcome={}
+outcome.denied={}
+outcome.denied.reason=AUZ_RATE_LIMITED
+claim_class=3
+mode={}
+mode.production={}
+details={}
+details.mgt_session_login_throttled={}
+details.mgt_session_login_throttled.common={}
+details.mgt_session_login_throttled.common.origin=1
+details.mgt_session_login_throttled.common.operation_name=auth.sessions.create
+details.mgt_session_login_throttled.common.route_registry_version=1
+details.mgt_session_login_throttled.source_key=04c0000207
+
 == outcome-failed
 hex: 08011210a00500000000000000000000000000051882801c22180a14080212106e6400000000000000000000000000011004289a9a89cd818081f11832020801
 hex: 3a1d0a1b0a106e64000000000000000000000000000112056167656e741803420d120b18922120e8072a03726f624a340a14080212106e640000000000000000

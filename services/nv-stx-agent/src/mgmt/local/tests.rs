@@ -394,8 +394,18 @@ fn the_claim_route_audits_refusals_folded_and_the_consume_in_its_batch() {
     let got = audits(&d.0);
     assert_eq!(
         got.len(),
-        3,
-        "two refusal records (uid 1000's repeats folded) and the consume"
+        4,
+        "two refusal records (uid 1000's repeats folded), the consume and the restricted session"
+    );
+    let (types, ev) = &got[3];
+    assert_eq!(
+        (ev.kind_code, ev.action, types.as_slice()),
+        (
+            nv_stx_telemetry::audit::kinds::MGT_SESSION_CREATED,
+            2,
+            &[crate::journal::store::AUDIT_RECORD][..]
+        ),
+        "the claim's restricted session (action 2 local.node.claim), through the audit-only door"
     );
     for (i, uid) in [(0, 1000u32), (1, 1001)] {
         let (types, ev) = &got[i];

@@ -797,7 +797,7 @@ fn session_events(store: &Arc<Mutex<Store>>) -> Vec<(u32, u32, Vec<u8>, Vec<u8>)
                 .event()
                 .clone()
         })
-        .filter(|ev| ev.kind_code >> 16 == 0x0007 && ev.kind_code & 0xFFFF >= 4)
+        .filter(|ev| ev.kind_code >> 16 == 0x0007 && (4..=5).contains(&(ev.kind_code & 0xFFFF)))
         .map(|ev| {
             let Some(A::Principal(a)) = ev.actor.as_ref().unwrap().actor.clone() else {
                 panic!("actor {:?}", ev.actor);
@@ -827,7 +827,12 @@ fn login_and_logout_write_their_session_audit_records() {
     let j: Arc<Mutex<dyn Journal>> = store.clone();
     let h = Arc::new(ClaimHost::open(j, node(9), 1_762_400_000_000).unwrap().0);
     claim(&h, "admin");
-    assert!(session_events(&store).is_empty());
+    // the claim's restricted session is audited in the claim (action 2 local.node.claim)
+    let got = session_events(&store);
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert_eq!((got[0].0, got[0].1), (MGT_SESSION_CREATED, 2));
+    let principal = got[0].2.clone();
+    assert_eq!(principal.len(), 16);
 
     // ALLOW: a login is audited with its session
     let (status, _, body) = ask(&h, &login_request("local", "admin", PW));
@@ -836,11 +841,14 @@ fn login_and_logout_write_their_session_audit_records() {
     let sid = CredentialId::parse_text(v["session"]["session_id"].as_str().unwrap()).unwrap();
     let token = v["access_token"].as_str().unwrap().to_owned();
     let got = session_events(&store);
-    assert_eq!(got.len(), 1, "{got:?}");
-    let principal = got[0].2.clone();
-    assert_eq!(principal.len(), 16);
+    assert_eq!(got.len(), 2, "{got:?}");
+    assert_ne!(
+        got[0].3,
+        sid.as_bytes().to_vec(),
+        "the claim's session is another session"
+    );
     assert_eq!(
-        got[0],
+        got[1],
         (
             MGT_SESSION_CREATED,
             8,
@@ -849,10 +857,10 @@ fn login_and_logout_write_their_session_audit_records() {
         )
     );
 
-    // DENY: a wrong password issues nothing and records nothing
+    // DENY: a wrong password issues nothing and records no session event
     let (status, _, body) = ask(&h, &login_request("local", "admin", "wrong"));
     assert_eq!(status, 401, "{body}");
-    assert_eq!(session_events(&store).len(), 1);
+    assert_eq!(session_events(&store).len(), 2);
 
     // ALLOW: the logout is audited with the same session
     let bearer = format!("Bearer {token}");
@@ -863,7 +871,7 @@ fn login_and_logout_write_their_session_audit_records() {
     assert_eq!(status, 204, "{body}");
     let got = session_events(&store);
     assert_eq!(
-        got[1..],
+        got[2..],
         [(MGT_SESSION_REVOKED, 9, principal, sid.as_bytes().to_vec())]
     );
 
@@ -876,7 +884,136 @@ fn login_and_logout_write_their_session_audit_records() {
         (status, detail(&body)),
         (401, "AUZ_SESSION_REVOKED".to_owned())
     );
+    assert_eq!(session_events(&store).len(), 3);
+}
+
+/// The J1 refused-login events in the journal, in order: (kind, denial reason, source key, suppressed). Each is
+/// anonymous, targets the node with action 8 and carries `MgtLoginRefused`.
+fn login_refusals(store: &Arc<Mutex<Store>>) -> Vec<(u32, String, Vec<u8>, u32)> {
+    use nv_stx_telemetry::audit::kinds::{MGT_SESSION_LOGIN_FAILED, MGT_SESSION_LOGIN_THROTTLED};
+    use nv_stx_telemetry::audit::proto::actor::Actor as A;
+    use nv_stx_telemetry::audit::proto::audit_details::Details as D;
+    use nv_stx_telemetry::audit::proto::audit_outcome::Outcome as O;
+    let s = store.lock().unwrap();
+    s.frames()
+        .iter()
+        .filter(|f| f.record_type == crate::journal::store::AUDIT_RECORD)
+        .map(|f| {
+            nv_stx_telemetry::audit::decode(&f.payload)
+                .unwrap()
+                .event()
+                .clone()
+        })
+        .filter(|ev| {
+            ev.kind_code == MGT_SESSION_LOGIN_FAILED || ev.kind_code == MGT_SESSION_LOGIN_THROTTLED
+        })
+        .map(|ev| {
+            assert!(matches!(
+                ev.actor.as_ref().unwrap().actor,
+                Some(A::Anonymous(_))
+            ));
+            assert_eq!(ev.action, 8);
+            let t = ev.target.as_ref().unwrap();
+            assert!(t.resource_kind.is_empty() && t.resource_id.is_empty());
+            let Some(O::Denied(d)) = ev.outcome.as_ref().unwrap().outcome.clone() else {
+                panic!("outcome {:?}", ev.outcome);
+            };
+            let m = match ev.details.as_ref().unwrap().details.clone() {
+                Some(D::MgtSessionLoginFailed(m) | D::MgtSessionLoginThrottled(m)) => m,
+                other => panic!("details {other:?}"),
+            };
+            (ev.kind_code, d.reason, m.source_key, m.suppressed)
+        })
+        .collect()
+}
+
+/// WP-D0-11 (S1.11 item 4): refused logins are folded per source and kind. Guessing buys one `login_failed` record per
+/// source per window, not one `fdatasync` per attempt, and the throttle's refusals one `login_throttled`; the folded
+/// count is written at a clean stop. A correct login is still audited as a session.
+#[test]
+fn refused_logins_are_folded_per_source_and_flushed_at_stop() {
+    use nv_stx_auth::local::limiter::PAIR_FREE;
+    use nv_stx_telemetry::audit::kinds::{MGT_SESSION_LOGIN_FAILED, MGT_SESSION_LOGIN_THROTTLED};
+    let d = tmp("login-fold");
+    let store = Arc::new(Mutex::new(
+        Store::open_settled(&d.0, *node(9).as_bytes()).unwrap(),
+    ));
+    let j: Arc<Mutex<dyn Journal>> = store.clone();
+    let h = Arc::new(ClaimHost::open(j, node(9), 1_762_400_000_000).unwrap().0);
+    claim(&h, "admin");
+
+    // ALLOW: a correct login writes its session record and no refusal
+    let (status, _, body) = ask(&h, &login_request("local", "admin", PW));
+    assert_eq!(status, 201, "{body}");
+    assert!(login_refusals(&store).is_empty());
     assert_eq!(session_events(&store).len(), 2);
+
+    // DENY: PAIR_FREE wrong passwords from one source are PAIR_FREE 401s and one record, the window's first
+    for _ in 0..PAIR_FREE {
+        let (status, _, body) = ask(&h, &login_request("local", "admin", "wrong"));
+        assert_eq!(
+            (status, detail(&body)),
+            (401, "AUZ_LOGIN_FAILED".to_owned())
+        );
+    }
+    let frames = store.lock().unwrap().frames().len();
+    assert_eq!(
+        login_refusals(&store),
+        [(
+            MGT_SESSION_LOGIN_FAILED,
+            "AUZ_LOGIN_FAILED".to_owned(),
+            SOURCE.to_vec(),
+            0
+        )]
+    );
+    // DENY: the throttle's refusals write one login_throttled record, then fold
+    for _ in 0..3 {
+        let (status, _, body) = ask(&h, &login_request("local", "admin", "wrong"));
+        assert_eq!(
+            (status, detail(&body)),
+            (429, "AUZ_RATE_LIMITED".to_owned())
+        );
+    }
+    let got = login_refusals(&store);
+    assert_eq!(got.len(), 2, "{got:?}");
+    assert_eq!(
+        got[1],
+        (
+            MGT_SESSION_LOGIN_THROTTLED,
+            "AUZ_RATE_LIMITED".to_owned(),
+            SOURCE.to_vec(),
+            0
+        )
+    );
+    assert_eq!(
+        store.lock().unwrap().frames().len(),
+        frames + 1,
+        "one write for three refusals"
+    );
+
+    // a clean stop writes each fold's outstanding count: PAIR_FREE - 1 failures and 2 throttled refusals
+    h.flush_refusals();
+    let got = login_refusals(&store);
+    assert_eq!(
+        got[2..],
+        [
+            (
+                MGT_SESSION_LOGIN_FAILED,
+                "AUZ_LOGIN_FAILED".to_owned(),
+                SOURCE.to_vec(),
+                PAIR_FREE - 1
+            ),
+            (
+                MGT_SESSION_LOGIN_THROTTLED,
+                "AUZ_RATE_LIMITED".to_owned(),
+                SOURCE.to_vec(),
+                2
+            ),
+        ]
+    );
+    // nothing is held twice
+    h.flush_refusals();
+    assert_eq!(login_refusals(&store).len(), 4);
 }
 
 /// DENY (SEAM-12 INV-NET-36, SEAM-17 INV-MGT-23): the development routes are never served on `agent.mgmt` or

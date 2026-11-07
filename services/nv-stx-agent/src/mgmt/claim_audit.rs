@@ -18,6 +18,7 @@
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::hash::Hash;
 
 use aws_lc_rs::rand::SystemRandom;
 use nv_stx_mgmt_api::auth::LOCAL_CLAIM_PATH;
@@ -184,20 +185,21 @@ struct Window {
     folded: u32,
 }
 
-/// The local socket's refusal fold (SEAM-18 §3.7): per uid, at most one record per [`FOLD_WINDOW_MS`]; at most
-/// [`FOLD_KEYS`] uids, then one overflow key, so the socket writes at most `FOLD_KEYS + 1` records per window.
+/// A refusal fold (SEAM-18 §3.7): per key (the local socket's uid; a TCP listener's `SourceKey`, [`K`] = its bytes), at
+/// most one record per [`FOLD_WINDOW_MS`]; at most [`FOLD_KEYS`] keys, then one overflow key, so one transport writes at
+/// most `FOLD_KEYS + 1` records per window.
 #[derive(Debug, Default)]
-pub(crate) struct RefusalFold {
-    keys: HashMap<u32, Window>,
+pub(crate) struct RefusalFold<K = u32> {
+    keys: HashMap<K, Window>,
     spill: Option<Window>,
-    /// The uid whose refusal last opened the spill key's window: the actor its records name.
-    spill_uid: u32,
+    /// The key whose refusal last opened the spill key's window: the one its records name.
+    spill_uid: K,
 }
 
-impl RefusalFold {
+impl<K: Eq + Hash + Ord + Clone> RefusalFold<K> {
     /// Notes a refusal of `uid` at `now_ms` (monotonic). `Some(suppressed)` when it opens a window, so a record is
     /// written carrying the earlier window's folded count; `None` when it folds into the open window.
-    pub(crate) fn note(&mut self, uid: u32, now_ms: u64) -> Option<u32> {
+    pub(crate) fn note(&mut self, uid: K, now_ms: u64) -> Option<u32> {
         if !self.keys.contains_key(&uid) && self.keys.len() >= FOLD_KEYS {
             // a window with nothing folded holds nothing to lose: its key's place is free once it has closed
             self.keys
@@ -208,7 +210,7 @@ impl RefusalFold {
             folded: 0,
         };
         let w = if self.keys.contains_key(&uid) || self.keys.len() < FOLD_KEYS {
-            match self.keys.entry(uid) {
+            match self.keys.entry(uid.clone()) {
                 Entry::Occupied(o) => o.into_mut(),
                 Entry::Vacant(v) => {
                     // a new key: its first window opens with this refusal
@@ -243,15 +245,15 @@ impl RefusalFold {
     /// Every key's outstanding count, `(uid, folded)` for each key (the spill key under the uid that opened its window)
     /// with refusals folded since its last record, each set back to 0: what a clean stop writes (SEAM-18 §3.7, "a
     /// clean stop writes the outstanding counts, which can be a key's second record in one window").
-    pub(crate) fn drain(&mut self) -> Vec<(u32, u32)> {
-        let mut out: Vec<(u32, u32)> = self
+    pub(crate) fn drain(&mut self) -> Vec<(K, u32)> {
+        let mut out: Vec<(K, u32)> = self
             .keys
             .iter_mut()
             .filter(|(_, w)| w.folded > 0)
-            .map(|(uid, w)| (*uid, std::mem::take(&mut w.folded)))
+            .map(|(uid, w)| (uid.clone(), std::mem::take(&mut w.folded)))
             .collect();
         if let Some(w) = self.spill.as_mut().filter(|w| w.folded > 0) {
-            out.push((self.spill_uid, std::mem::take(&mut w.folded)));
+            out.push((self.spill_uid.clone(), std::mem::take(&mut w.folded)));
         }
         out.sort_unstable();
         out
@@ -260,8 +262,8 @@ impl RefusalFold {
     /// The record [`Self::note`] asked for was not written: this refusal and the count it carried fold back into
     /// `uid`'s open window (or the spill key's), so the key's next record carries them and none is dropped uncounted
     /// (SEAM-18 §3.7, "Visible loss").
-    pub(crate) fn unwritten(&mut self, uid: u32, suppressed: u32) {
-        let w = match self.keys.get_mut(&uid) {
+    pub(crate) fn unwritten(&mut self, uid: &K, suppressed: u32) {
+        let w = match self.keys.get_mut(uid) {
             Some(w) => Some(w),
             None => self.spill.as_mut(),
         };

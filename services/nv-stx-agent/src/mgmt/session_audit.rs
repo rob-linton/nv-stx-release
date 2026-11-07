@@ -8,13 +8,22 @@
 //! - Actor: the session's principal, `local` realm, with the session ID; claim class RuntimeObserved; no details
 //!   (SEAM-14's members are owed).
 //! - `action`: the route's SEAM-17 MGT audit_code, 8 `auth.sessions.create` or 9 `auth.sessions.delete_current`.
+//! - The claim's restricted session (`POST /local/v1/node/claim`) is a `mgt.session.created` too, `action` 2; the
+//!   restricted session is issued after the consume batch, so its record follows that batch, before the 201.
+//! - A refused login (`AUZ_LOGIN_FAILED`, or the SEAM-14 §3.5.1 throttle's `AUZ_RATE_LIMITED`) is
+//!   `mgt.session.login_failed` 0x00070006 or `mgt.session.login_throttled` 0x00070007, folded per source
+//!   ([`super::claim_audit::RefusalFold`]) and written after the answer: actor `anonymous` (nothing was verified),
+//!   target the node, `action` 8, outcome denied with the code, details `MgtLoginRefused` (the throttle's source key
+//!   and the previous window's folded count). Never the login name, the secret or whether the account exists.
 //! - The event ID is drawn from the OS CSPRNG (`[mint.kinds]` grants the agent 0x00A3); a failed draw writes nothing.
 
 use aws_lc_rs::rand::SystemRandom;
-use nv_stx_telemetry::audit::kinds::{MGT_SESSION_CREATED, MGT_SESSION_REVOKED};
+use nv_stx_telemetry::audit::kinds::{
+    MGT_SESSION_CREATED, MGT_SESSION_LOGIN_FAILED, MGT_SESSION_LOGIN_THROTTLED, MGT_SESSION_REVOKED,
+};
 use nv_stx_telemetry::audit::proto::{
-    self, AuditEvent, TelemetryScope, actor::Actor as ActorForm, audit_outcome::Outcome,
-    audit_source::Source, mode_stamp::Mode,
+    self, AuditEvent, TelemetryScope, actor::Actor as ActorForm, audit_details::Details,
+    audit_outcome::Outcome, audit_source::Source, mode_stamp::Mode,
 };
 use nv_stx_telemetry::audit::{AuditCodecError, SCHEMA_VERSION, encode};
 use nv_stx_types::id::AuditEventId;
@@ -27,6 +36,8 @@ use crate::mgmt::listener::OsEntropy;
 pub(crate) const ACTION_SESSION_CREATE: u32 = 8;
 /// `action` of a logout: SEAM-17's MGT audit_code 9, `auth.sessions.delete_current`.
 pub(crate) const ACTION_SESSION_DELETE_CURRENT: u32 = 9;
+/// `action` of the claim's restricted session: SEAM-17's MGT audit_code 2, `local.node.claim`.
+const ACTION_LOCAL_NODE_CLAIM: u32 = super::claim_audit::ACTION_LOCAL_NODE_CLAIM;
 /// The source's `service`, the agent's `svc`.
 const SOURCE_SERVICE: &str = "agent";
 
@@ -35,6 +46,8 @@ const SOURCE_SERVICE: &str = "agent";
 pub(crate) enum SessionEvent {
     /// A password login issued the session.
     Created,
+    /// The local claim issued its restricted session.
+    ClaimCreated,
     /// Its holder logged out.
     Revoked,
 }
@@ -55,6 +68,7 @@ pub(crate) fn event(
     };
     let (kind_code, action) = match e {
         SessionEvent::Created => (MGT_SESSION_CREATED, ACTION_SESSION_CREATE),
+        SessionEvent::ClaimCreated => (MGT_SESSION_CREATED, ACTION_LOCAL_NODE_CLAIM),
         SessionEvent::Revoked => (MGT_SESSION_REVOKED, ACTION_SESSION_DELETE_CURRENT),
     };
     AuditEvent {
@@ -102,6 +116,125 @@ pub(crate) fn event(
         }),
         ..Default::default()
     }
+}
+
+/// Why a login was refused: the kind it records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LoginRefusal {
+    /// `AUZ_LOGIN_FAILED`: an unknown name or a wrong password, never told apart.
+    Failed,
+    /// `AUZ_RATE_LIMITED`: the login-attempt throttle (SEAM-14 §3.5.1).
+    Throttled,
+}
+
+/// The refused-login event `r` from `source_key`, carrying `suppressed` folded refusals, on `node` at
+/// `occurred_unix_ns`, unencoded.
+pub(crate) fn refused_event(
+    event_id: [u8; 16],
+    node: [u8; 16],
+    occurred_unix_ns: i64,
+    r: LoginRefusal,
+    source_key: &[u8],
+    suppressed: u32,
+) -> AuditEvent {
+    let scope = TelemetryScope {
+        kind: proto::ScopeKind::Node as i32,
+        node_id: node.to_vec(),
+        ..Default::default()
+    };
+    let m = proto::MgtLoginRefused {
+        common: Some(proto::MgtCommon {
+            origin: proto::MgtOrigin::HttpNode as i32,
+            operation_name: "auth.sessions.create".into(),
+            route_registry_version: 1,
+            accepted_async: false,
+        }),
+        source_key: source_key.to_vec(),
+        suppressed,
+    };
+    let (kind_code, code, details) = match r {
+        LoginRefusal::Failed => (
+            MGT_SESSION_LOGIN_FAILED,
+            "AUZ_LOGIN_FAILED",
+            Details::MgtSessionLoginFailed(m),
+        ),
+        LoginRefusal::Throttled => (
+            MGT_SESSION_LOGIN_THROTTLED,
+            "AUZ_RATE_LIMITED",
+            Details::MgtSessionLoginThrottled(m),
+        ),
+    };
+    AuditEvent {
+        schema_version: SCHEMA_VERSION,
+        event_id: event_id.to_vec(),
+        kind_code,
+        stream: Some(proto::AuditStreamRef {
+            scope: Some(scope.clone()),
+            stream_kind: proto::StreamKind::J1 as i32,
+            partition: vec![],
+        }),
+        occurred_unix_ns,
+        clock: Some(proto::ClockQualityStamp {
+            state: proto::ClockState::Unqualified as i32,
+            uncertainty_ns: None,
+            policy_generation: 0,
+        }),
+        source: Some(proto::AuditSource {
+            source: Some(Source::Live(proto::LiveSource {
+                node_id: node.to_vec(),
+                service: SOURCE_SERVICE.into(),
+                boot_epoch: 0,
+            })),
+        }),
+        actor: Some(proto::Actor {
+            actor: Some(ActorForm::Anonymous(proto::AnonymousActor {})),
+        }),
+        target: Some(proto::AuditTarget {
+            scope: Some(scope),
+            ..Default::default()
+        }),
+        action: ACTION_SESSION_CREATE,
+        outcome: Some(proto::AuditOutcome {
+            outcome: Some(Outcome::Denied(proto::Denied {
+                reason: code.into(),
+            })),
+        }),
+        claim_class: proto::ClaimClass::RuntimeObserved as i32,
+        mode: Some(proto::ModeStamp {
+            mode: Some(Mode::Production(proto::Production {})),
+        }),
+        details: Some(proto::AuditDetails {
+            details: Some(details),
+        }),
+        ..Default::default()
+    }
+}
+
+/// The journal record of a refused-login window, under a fresh event ID.
+///
+/// # Errors
+/// [`CoreAuditError`]: no ID from the CSPRNG, or an event the codec refuses.
+pub(crate) fn refused_record(
+    node: [u8; 16],
+    occurred_unix_ns: i64,
+    r: LoginRefusal,
+    source_key: &[u8],
+    suppressed: u32,
+) -> Result<(u16, u16, Vec<u8>), CoreAuditError> {
+    let id = AuditEventId::generate(&mut OsEntropy(SystemRandom::new()))
+        .map_err(|_| CoreAuditError::Entropy)?;
+    let ev = refused_event(
+        *id.as_bytes(),
+        node,
+        occurred_unix_ns,
+        r,
+        source_key,
+        suppressed,
+    );
+    let bytes = encode(&ev).map_err(CoreAuditError::Codec)?;
+    let version = u16::try_from(SCHEMA_VERSION)
+        .map_err(|_| CoreAuditError::Codec(AuditCodecError::Invalid("schema_version")))?;
+    Ok((AUDIT_RECORD, version, bytes))
 }
 
 /// The journal record (`0x0100`, schema version, the event's exact SEAM-18 bytes) of `e`, under a fresh event ID.
@@ -171,6 +304,11 @@ mod tests {
         for (n, e, case) in [
             (30u8, SessionEvent::Created, "kind-mgt-session-created"),
             (31, SessionEvent::Revoked, "kind-mgt-session-revoked"),
+            (
+                36,
+                SessionEvent::ClaimCreated,
+                "kind-mgt-session-created-claim",
+            ),
         ] {
             let mut eid = [0u8; 16];
             eid[0] = 0xA0;
@@ -183,6 +321,44 @@ mod tests {
                 id(*b"pr", 7),
                 id(*b"se", 8),
                 e,
+            );
+            assert_eq!(
+                encode(&ev).expect("the codec admits it"),
+                vector(case),
+                "{case}"
+            );
+        }
+    }
+
+    /// Each refused-login event is byte-identical to the reference golden built from the same inputs.
+    #[test]
+    fn refused_login_events_match_the_reference_goldens() {
+        const T0: i64 = 1_793_000_000_123_456_789;
+        for (n, r, folded, case) in [
+            (
+                37u8,
+                LoginRefusal::Failed,
+                4,
+                "kind-mgt-session-login-failed",
+            ),
+            (
+                38,
+                LoginRefusal::Throttled,
+                0,
+                "kind-mgt-session-login-throttled",
+            ),
+        ] {
+            let mut eid = [0u8; 16];
+            eid[0] = 0xA0;
+            eid[1] = n;
+            eid[15] = n;
+            let ev = refused_event(
+                eid,
+                id(*b"nd", 1),
+                T0 + i64::from(n),
+                r,
+                &[4, 192, 0, 2, 7],
+                folded,
             );
             assert_eq!(
                 encode(&ev).expect("the codec admits it"),

@@ -20,9 +20,12 @@
 //!   The body is read after the route and the session are decided: at most 16 KiB, or one upload chunk on
 //!   [`super::package`]'s chunk route (S1.7 PR-1). A request refused before its body is answered without reading it.
 //!
-//! Residuals (in the PR body): refresh and `GET /v1/auth/sessions/current`; `must_change` is not enforced; login and
-//! logout are logged with `tracing`, not audited (the J1 writer); the throttle's source key is an interim encoding of
-//! the peer address (SEAM-21 `SourceKey` is owed).
+//! Audit (WP-D0-11): a login and a logout write J1 `mgt.session.created`/`revoked` before the answer
+//! ([`super::session_audit`]); a refused login (`AUZ_LOGIN_FAILED`, the throttle's `AUZ_RATE_LIMITED`) is folded per
+//! source and written after the answer ([`ClaimHost::login_refused`]).
+//!
+//! Residuals (in the PR body): refresh and `GET /v1/auth/sessions/current`; `must_change` is not enforced; the
+//! throttle's source key is an interim encoding of the peer address (SEAM-21 `SourceKey` is owed).
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -49,7 +52,7 @@ use super::local::{
     response, response_with,
 };
 use super::package;
-use super::session_audit::SessionEvent;
+use super::session_audit::{LoginRefusal, SessionEvent};
 use crate::bootstrap_store::JournalBootstrapStore;
 
 /// The authority of the listener a login arrived on (SEAM-17 OD-MGT-01).
@@ -206,9 +209,18 @@ pub(crate) async fn respond<S: AsyncRead + AsyncWrite + Unpin>(
     host: &Arc<ClaimHost>,
     authority: Authority,
 ) {
+    let src = source.clone();
     let answer = match read_head(s).await {
         Ok(head) => route(s, head, source, host, authority).await,
         Err(r) => Answer::Refused(r),
+    };
+    // only the login route answers these two (SEAM-14 §3.5.1, INV-AUZ-41)
+    let refused_login = match &answer {
+        Answer::Throttled(_) => Some(LoginRefusal::Throttled),
+        Answer::Refused(Refusal::Problem { code, .. }) if *code == auz::AUZ_LOGIN_FAILED => {
+            Some(LoginRefusal::Failed)
+        }
+        _ => None,
     };
     let Some(rq) = request_id() else {
         let _ = s.shutdown().await;
@@ -258,6 +270,11 @@ pub(crate) async fn respond<S: AsyncRead + AsyncWrite + Unpin>(
         let _ = s.write_all(&b).await;
     }
     let _ = s.shutdown().await;
+    // after the answer, so a refused login's answer and timing never wait on the journal (SEAM-18 §3.7)
+    if let Some(r) = refused_login {
+        let h = Arc::clone(host);
+        let _ = tokio::task::spawn_blocking(move || h.login_refused(r, &src)).await;
+    }
 }
 
 /// Reads one request head (a malformed request line closes with nothing rendered, as before PR-3) and its framing.

@@ -468,6 +468,9 @@ def validate_member(name, m):
         common_ok(m.get("common"))
         need(1 <= utf8len(m.get("route", "")) <= 128, "details.route")
         need(m.get("transport", 0) in (1, 2, 3), "details.transport")
+    elif name in ("mgt_session_login_failed", "mgt_session_login_throttled"):
+        common_ok(m.get("common"))
+        need(1 <= len(m.get("source_key", b"")) <= 16, "details.source_key")
     elif name == "tel_audit_reserve_tier_changed":
         f, t = m.get("from_tier", 0), m.get("to_tier", 0)
         need(f in (1, 2, 3, 4) and t in (1, 2, 3, 4) and f != t, "details.tier")
@@ -581,6 +584,8 @@ K_CORE_ENABLED = 0x000A0001  # WP-D0-11 (d): dep.core.enabled, the first enable'
 # audit_code, XO ruling (a))
 PACKAGE_UPLOAD = 4
 K_SESSION_CREATED, K_SESSION_REVOKED = 0x00070004, 0x00070005  # WP-D0-11: SEAM-14 §3.21 mgt.session.*
+K_LOGIN_FAILED, K_LOGIN_THROTTLED = 0x00070006, 0x00070007  # WP-D0-11: refused logins, folded per source
+SOURCE_V4 = bytes([4, 192, 0, 2, 7])  # the throttle's interim SourceKey of 192.0.2.7
 K_PKG_VERIFIED = 0x00080001
 K_PKG_REJECTED = 0x00080002
 K_PKG_UPLOAD_ABORTED = 0x00080003
@@ -749,6 +754,24 @@ def goldens():
               mode={"development": {"epoch": 2, "signature_policy": 2}},
               target={"scope": dict(NODE_SCOPE), "resource_kind": "node_mode"})
     g["dev-mode-refused-precondition"] = ev
+    # ... the claim's restricted session, after the claim's consume batch and before the answer: action 2 local.node.claim
+    ev = base(36, K_SESSION_CREATED)
+    ev.update(source=agent, action=2, request_id=b"", claim_class=3,
+              actor={"principal": {"principal_id": PRINCIPAL, "realm": "local", "session_id": SESSION}},
+              target={"scope": dict(NODE_SCOPE), "resource_kind": "node_session", "resource_id": SESSION})
+    g["kind-mgt-session-created-claim"] = ev
+    # WP-D0-11 (S1.11): a refused login, folded per source: nothing verified (anonymous), the node as the target, action
+    # 8, denied with the code; the details carry the source and the previous window's folded count
+    for n, kind, name, member, code, folded in (
+            (37, K_LOGIN_FAILED, "kind-mgt-session-login-failed", "mgt_session_login_failed", "AUZ_LOGIN_FAILED", 4),
+            (38, K_LOGIN_THROTTLED, "kind-mgt-session-login-throttled", "mgt_session_login_throttled",
+             "AUZ_RATE_LIMITED", 0)):
+        ev = base(n, kind)
+        ev.update(source=agent, actor={"anonymous": {}}, action=8, request_id=b"", claim_class=3,
+                  outcome={"denied": {"reason": code}}, target={"scope": dict(NODE_SCOPE)},
+                  details={member: {"common": common("auth.sessions.create", origin=1), "source_key": SOURCE_V4,
+                                    "suppressed": folded}})
+        g[name] = ev
     # every outcome (succeeded and denied above)
     ev = base(5)
     ev["outcome"] = {"failed": {"error_code": "MGT_LOCAL_PERSIST_FAILED"}}
