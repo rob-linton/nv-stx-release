@@ -305,6 +305,14 @@ impl Stage {
             Stage::Served => "served",
         }
     }
+
+    /// The request's SigV4 verified before this stage answered it (authorization onwards).
+    fn authenticated(self) -> bool {
+        matches!(
+            self,
+            Stage::Authz | Stage::Authorized | Stage::Relay | Stage::List | Stage::Served
+        )
+    }
 }
 
 /// The registered code of an answer; `None` for a success (no `ErrorCode` names one).
@@ -429,8 +437,10 @@ impl<C: MonotonicClock> Pipeline<C> {
         // so the answer was lost. The rest of a framed body is read and discarded first, while the client keeps sending
         // (SEAM-07 §3.2 "graceful HTTP drain"): the client gets the answer, and a body read to its end keeps the
         // connection (plan D2.5). A client that sends nothing (waiting for a 100 that never came) is waited for at most
-        // UNREAD_BODY_IDLE.
-        if let Some(n) = counted.expected() {
+        // UNREAD_BODY_IDLE. Only for a request whose SigV4 verified: a refusal before it (an anonymous or unsigned
+        // body) keeps the close's own small drain, so an unauthenticated client gets no 10 s bandwidth sink (SEAM-07
+        // INV-S3-07, pre-authentication budgets)
+        if let Some(n) = counted.expected().filter(|_| answer.stage.authenticated()) {
             discard_unread(&mut counted, n.saturating_sub(read_before)).await;
         }
         answer.keep_alive = answer.keep_alive && counted.complete();

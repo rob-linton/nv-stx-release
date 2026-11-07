@@ -390,6 +390,25 @@ fn a_put_answered_before_its_body_drains_it_and_keeps_the_connection() {
         a.keep_alive,
         "PRESERVE: a body read to its end keeps the connection"
     );
+    // DENY: a refusal before SigV4 verified (a wrong signature, 403) never reads an anonymous body (the close's own
+    // small drain only)
+    let bad = signed_at(
+        "PUT",
+        NAME,
+        "/own/k",
+        &[("content-length", "1048576")],
+        OWNER_KEY,
+        "not-the-secret",
+        0,
+    );
+    let (a, _, left) = answer_reading(
+        "p-drain-preauth",
+        bad,
+        std::io::Cursor::new(vec![0x5Au8; BODY]),
+    );
+    assert_eq!(a.response.status, 403, "a wrong signature");
+    assert_eq!(left, BODY as u64, "DENY: no pre-auth body byte read");
+    assert!(!a.keep_alive, "DENY: and the connection closes");
     // a client that never sends its body: a duplex whose write half is held open and never written
     let (rd, held) = tokio::io::duplex(64);
     let (a, took, _) = answer_reading("p-drain-silent", head, tokio::io::BufReader::new(rd));
