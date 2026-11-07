@@ -317,6 +317,16 @@ fn ack_expect(a: &HelloAck) -> String {
     .join(";")
 }
 
+/// Decode only, so a refusal is the decoder's and never the encoder's (a decoder that accepted an unknown critical
+/// key would otherwise be masked by the encoder refusing to write it back; found by the falsification run).
+fn decode_only(msg: &str, raw: &[u8]) -> Result<String, BodyError> {
+    match msg {
+        "hello" => Hello::decode(raw).map(|h| hello_expect(&h)),
+        "ack" => HelloAck::decode(raw).map(|a| ack_expect(&a)),
+        other => panic!("message {other}"),
+    }
+}
+
 /// Decode as `msg`, returning the expect string and the re-encoding.
 fn roundtrip(msg: &str, raw: &[u8]) -> Result<(String, Vec<u8>), BodyError> {
     match msg {
@@ -389,8 +399,8 @@ fn ct_con_41_bad_bodies_are_refused_with_their_class() {
         .map(|f| (f[1], f[2], f[3], patched(f[1], f[4], f[5])));
     let mut n = 0;
     for (msg, label, class, raw) in full.chain(patches) {
-        match roundtrip(msg, &raw) {
-            Ok((got, _)) => panic!("{msg} {label}: accepted {got}"),
+        match decode_only(msg, &raw) {
+            Ok(got) => panic!("{msg} {label}: accepted {got}"),
             Err(e) => assert_eq!(e.class(), class, "{msg} {label}: {e}"),
         }
         n += 1;
