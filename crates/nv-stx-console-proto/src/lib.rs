@@ -5,7 +5,8 @@
 //! `ConsoleBinding` and `0x8023` console-claim payloads, §3.5.1) and [`action_groups`] (§3.5.3). S1.9 C1a adds the
 //! `nvcc/1` protocol code with no transport: [`frame`] (the §3.9 header, frame types, flags and the stateless stream
 //! rule), [`cbor`] (the §3.9.3 body rules) and [`hello`] (the §3.10.1 `HELLO` and §3.10.2 `HELLO_ACK` bodies, the
-//! §3.10.3 feature set and the §3.14.6 limits).
+//! §3.10.3 feature set and the §3.14.6 limits). S1.9 C1b-1 adds [`session`] (the `GOAWAY` and `SESSION_ERROR`
+//! bodies) and makes nested maps ignore unlisted unknown keys (owner ruling R-C1).
 #![forbid(unsafe_code)]
 // Parsers of untrusted bytes must not panic (SEAM-01 §3.11).
 #![deny(
@@ -19,6 +20,7 @@ pub mod binding;
 pub mod cbor;
 pub mod frame;
 pub mod hello;
+pub mod session;
 
 /// Version of the seam document this crate implements (`PLANS/architecture/seams/SEAM-23-console-distribution.md`).
 pub const SEAM_VERSION: &str = "1.0";

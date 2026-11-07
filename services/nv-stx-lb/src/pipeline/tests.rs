@@ -5501,25 +5501,29 @@ fn ct_s3_50_keep_alive_serves_pipelined_and_sequential_requests_with_their_own_i
         two.extend(get_own());
         s.write_all(&two).await.unwrap();
         let (h1, _) = response(&mut s, false).await.expect("the first");
-        let (h2, _) = response(&mut s, false).await.expect("the second");
+        let (head2, _) = response(&mut s, false).await.expect("the second");
         // a third, sent after the two were read, with Connection: close
         s.write_all(&signed("GET", "/own/k", &[("connection", "close")]))
             .await
             .unwrap();
         let third = response(&mut s, false).await;
         let closed = closes(&mut s).await;
-        ((h1, h2, third), closed)
+        ((h1, head2, third), closed)
     });
-    let ((h1, h2, third), closed) = (ids, closed);
+    let ((h1, head2, third), closed) = (ids, closed);
     let Some((h3, _)) = third else {
-        panic!("the third: none; the connection ended {o:?}; h1 {h1}; h2 {h2}");
+        panic!("the third: none; the connection ended {o:?}; h1 {h1}; head2 {head2}");
     };
-    for h in [&h1, &h2, &h3] {
+    for h in [&h1, &head2, &h3] {
         assert!(h.starts_with("HTTP/1.1 503 "), "{h}");
     }
-    assert!(!h1.contains("Connection: close") && !h2.contains("Connection: close"));
+    assert!(!h1.contains("Connection: close") && !head2.contains("Connection: close"));
     assert!(h3.contains("Connection: close"), "{h3}");
-    let ids = [request_id_of(&h1), request_id_of(&h2), request_id_of(&h3)];
+    let ids = [
+        request_id_of(&h1),
+        request_id_of(&head2),
+        request_id_of(&h3),
+    ];
     assert!(
         ids[0] != ids[1] && ids[1] != ids[2] && ids[0] != ids[2],
         "{ids:?}"

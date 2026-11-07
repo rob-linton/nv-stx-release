@@ -5,8 +5,9 @@
 //! * `tls.mgmt` (`agent.mgmt`, SEAM-13 `mgmt-tls-v1`), for WP-D0-05 S4;
 //! * `tls.s3` (`lb.s3`, `lb.s3.proxied`, SEAM-13 `endpoint-tls-v1`), for the lb READY milestone (WP-D0-16 P5-3d);
 //! * `tls.console` (`console.api`, SEAM-13 `console-tls-v1`), for WP-D0-10 slice 1: administrator sessions without a
-//!   client certificate. The card channel route's client-certificate half is a later slice and needs its own
-//!   configuration (a client verifier under the device-management CA); this one never accepts a client certificate.
+//!   client certificate. The card channel route's client-certificate half (S1.9 C1b-1) is
+//!   [`console_server_config`]: the same row plus an optional client certificate under the caller's verifier (the
+//!   device-management CA).
 //!
 //! Server identity has two shapes (SEAM-12 owner ruling, 3 November 2026):
 //! * [`ServerIdentity::Endpoints`]: an endpoint-bearing listener (`lb.s3`). It selects the certificate by SNI, and a
@@ -30,6 +31,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use rustls::crypto::{CryptoProvider, GetRandomFailed, SupportedKxGroup, aws_lc_rs};
+use rustls::server::danger::ClientCertVerifier;
 use rustls::server::{
     ClientHello, NoServerSessionStorage, ProducesTickets, ResolvesServerCert,
     ServerSessionMemoryCache,
@@ -299,6 +301,57 @@ fn s3_ticket_key() -> Result<Box<dyn ProducesTickets>, GetRandomFailed> {
         .map_err(|_| GetRandomFailed)
 }
 
+/// The `tls.console` configuration of `console.api` with the card channel route's client-certificate half (SEAM-12
+/// §3.6 `tls.console` row; SEAM-13 `console-tls-v1`; SEAM-23 §3.8 and owner ruling R-C4, 7 November 2026): everything
+/// [`server_config`] builds for `tls.console`, plus `clients`, the verifier of an OPTIONAL client certificate (the
+/// card's management credential under the console's device-management CA). Administrators keep connecting without
+/// one; the channel route, not the TLS layer, requires it.
+///
+/// # Errors
+/// [`TlsConfigError::IdentityMismatch`] for [`ServerIdentity::Endpoints`]; [`TlsConfigError::Tls`] for a verifier that
+/// makes a client certificate mandatory (it would lock administrators out) or a configuration rustls refuses.
+pub fn console_server_config(
+    identity: ServerIdentity,
+    clients: Arc<dyn ClientCertVerifier>,
+) -> Result<ServerConfig, TlsConfigError> {
+    let ServerIdentity::Node(source) = identity else {
+        return Err(TlsConfigError::IdentityMismatch(TlsPolicyId::Console));
+    };
+    if clients.client_auth_mandatory() {
+        return Err(TlsConfigError::Tls(rustls::Error::General(
+            "tls.console takes an optional client certificate only".into(),
+        )));
+    }
+    console_config(source, Some(clients))
+}
+
+fn console_config(
+    source: Arc<dyn NodeCertSource>,
+    clients: Option<Arc<dyn ClientCertVerifier>>,
+) -> Result<ServerConfig, TlsConfigError> {
+    let builder = ServerConfig::builder_with_provider(Arc::new(provider(CONSOLE_KX_GROUPS)))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(TlsConfigError::Tls)?;
+    let builder = match clients {
+        Some(v) => builder.with_client_cert_verifier(v),
+        None => builder.with_no_client_auth(),
+    };
+    let mut cfg = builder.with_cert_resolver(Arc::new(NodeIdentity {
+        source,
+        alpn: &CONSOLE_ALPN,
+    }));
+    cfg.alpn_protocols = CONSOLE_ALPN.iter().map(|p| p.to_vec()).collect();
+    // SEAM-12 INV-NET-06: 0-RTT is refused on every listener.
+    cfg.max_early_data_size = 0;
+    // Resumption is allowed on tls.console (§3.6 row), from this configuration's own memory only: the builder's
+    // ticketer produces no stateless tickets, so no ticket key exists that another process could open. The channel
+    // route refuses a resumed session (SEAM-23 §3.8: no resumption across credential generations).
+    cfg.session_storage = ServerSessionMemoryCache::new(CONSOLE_SESSION_CACHE);
+    cfg.send_tls13_tickets = 1;
+    cfg.key_log = Arc::new(NoKeyLog);
+    Ok(cfg)
+}
+
 /// The `rustls::ServerConfig` of a listener under `policy` (SEAM-12 §3.6, §3.19).
 ///
 /// `tls.mgmt` (with [`ServerIdentity::Node`]):
@@ -326,7 +379,8 @@ fn s3_ticket_key() -> Result<Box<dyn ProducesTickets>, GetRandomFailed> {
 /// * no early data (INV-NET-06);
 /// * resumption within this configuration only: a stateful in-memory cache of [`CONSOLE_SESSION_CACHE`] sessions and
 ///   no stateless tickets, so nothing resumes in another process or configuration;
-/// * no client certificate (administrators use sessions; the card channel route is a later configuration); no key log.
+/// * no client certificate (administrators use sessions; the card channel route's optional client certificate is
+///   [`console_server_config`]); no key log.
 ///
 /// # Errors
 /// [`TlsConfigError::PolicyNotImplemented`] for every other policy, [`TlsConfigError::IdentityMismatch`] for the
@@ -373,26 +427,7 @@ pub fn server_config(
             cfg.key_log = Arc::new(NoKeyLog);
             Ok(cfg)
         }
-        (TlsPolicyId::Console, ServerIdentity::Node(source)) => {
-            let mut cfg =
-                ServerConfig::builder_with_provider(Arc::new(provider(CONSOLE_KX_GROUPS)))
-                    .with_protocol_versions(&[&rustls::version::TLS13])
-                    .map_err(TlsConfigError::Tls)?
-                    .with_no_client_auth()
-                    .with_cert_resolver(Arc::new(NodeIdentity {
-                        source,
-                        alpn: &CONSOLE_ALPN,
-                    }));
-            cfg.alpn_protocols = CONSOLE_ALPN.iter().map(|p| p.to_vec()).collect();
-            // SEAM-12 INV-NET-06: 0-RTT is refused on every listener.
-            cfg.max_early_data_size = 0;
-            // Resumption is allowed on tls.console (§3.6 row), from this configuration's own memory only: the builder's
-            // ticketer produces no stateless tickets, so no ticket key exists that another process could open.
-            cfg.session_storage = ServerSessionMemoryCache::new(CONSOLE_SESSION_CACHE);
-            cfg.send_tls13_tickets = 1;
-            cfg.key_log = Arc::new(NoKeyLog);
-            Ok(cfg)
-        }
+        (TlsPolicyId::Console, ServerIdentity::Node(source)) => console_config(source, None),
         (TlsPolicyId::Mgmt | TlsPolicyId::S3 | TlsPolicyId::Console, _) => {
             Err(TlsConfigError::IdentityMismatch(policy))
         }

@@ -265,8 +265,8 @@ mod tests {
             let mut got = Vec::new();
             let n = read_body(&mut r, framing(&h.headers, false).unwrap(), 100, |b| got.extend_from_slice(b)).await.unwrap();
             assert_eq!((n, got.as_slice()), (5, &b"hello"[..]));
-            let h2 = parse_response(&read_head(&mut r).await.unwrap().unwrap()).unwrap();
-            assert_eq!(framing(&h2.headers, false).unwrap(), Framing::Chunked);
+            let head2 = parse_response(&read_head(&mut r).await.unwrap().unwrap()).unwrap();
+            assert_eq!(framing(&head2.headers, false).unwrap(), Framing::Chunked);
             let mut got2 = Vec::new();
             let n2 = read_body(&mut r, Framing::Chunked, 100, |b| got2.extend_from_slice(b)).await.unwrap();
             assert_eq!((n2, got2.as_slice()), (5, &b"abcde"[..]));

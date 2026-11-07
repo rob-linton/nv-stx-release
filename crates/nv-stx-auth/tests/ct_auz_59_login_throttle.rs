@@ -682,7 +682,7 @@ fn ct_auz_59_a_throttled_attempt_never_waits_for_a_hash_permit() {
     };
     // two holders take both permits and block in lookup
     let h1 = spawn("hold1", wrong());
-    let h2 = spawn("hold2", wrong());
+    let hold2 = spawn("hold2", wrong());
     let start = Instant::now();
     while a.store().lookups.load(Ordering::SeqCst) < 2 {
         assert!(
@@ -700,7 +700,7 @@ fn ct_auz_59_a_throttled_attempt_never_waits_for_a_hash_permit() {
     tx.send(()).unwrap();
     let bob_got = bob.recv_timeout(Duration::from_secs(20));
     tx.send(()).unwrap();
-    for h in [h1.0, h2.0, ha, hb] {
+    for h in [h1.0, hold2.0, ha, hb] {
         h.join().unwrap();
     }
     assert_eq!(
@@ -727,7 +727,7 @@ fn ct_auz_59_a_local_socket_attempt_is_served_before_queued_remote_ones() {
     };
     // two holders take both permits and block in lookup
     let h1 = spawn("hold1", LoginChannel::Remote);
-    let h2 = spawn("hold2", LoginChannel::Remote);
+    let hold2 = spawn("hold2", LoginChannel::Remote);
     let wait_for = |n: usize| {
         let start = Instant::now();
         while a.store().order.lock().unwrap().len() < n {
@@ -752,7 +752,7 @@ fn ct_auz_59_a_local_socket_attempt_is_served_before_queued_remote_ones() {
     // release the second holder before asserting, so a failure never leaves a thread blocked on the gate
     tx.send(()).unwrap();
     assert_eq!(order[2], "local", "{order:?}");
-    for h in [h1, h2, r, l] {
+    for h in [h1, hold2, r, l] {
         h.join().unwrap();
     }
     assert_eq!(a.store().order.lock().unwrap().len(), 4);

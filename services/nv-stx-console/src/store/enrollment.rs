@@ -99,6 +99,12 @@ pub(crate) struct RegisteredDevice {
     /// The leaf's `notAfter`, Unix seconds (0 with an empty chain).
     #[serde(default)]
     pub(crate) credential_not_after_unix_s: u64,
+    /// The card's `0x8021` `binding_id` (`cb_…`, the SEAM-23 registry's `binding_id` row), learned from the first HELLO the channel
+    /// accepts for this binding generation, over the card's management credential (S1.9 C1b-1: the create request
+    /// does not carry it). A redeem writes a new record without it, so a new binding is learned again. Absent from
+    /// records written before C1b-1 and left out of the JSON while unknown, so those records encode unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) binding_id: Option<String>,
 }
 
 /// SEAM-17 §3.18.5's session states.

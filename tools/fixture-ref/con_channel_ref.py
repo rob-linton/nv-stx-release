@@ -22,8 +22,10 @@ named; the helper returns required & ~known.
 Bodies (§3.9.3): one nvstx-dcbor-v1 map with unsigned-integer keys. Key 0, when present, is a non-empty, strictly
 ascending array of uints; a listed key that is not a field of the message is UnknownCriticalKey; unlisted unknown keys
 are ignored (the "ignore" lines: the decoded value re-encodes to the canonical bytes without them). A top-level key
-that is not an unsigned integer is Rule. Nested maps (readiness, its roles, pending operations, resume, limits) are
-closed: any other key is UnknownKey. Missing required keys and wrong types are Rule.
+that is not an unsigned integer is Rule. Nested maps (readiness, its roles, pending operations, resume, limits) follow
+the top level (SEAM-23 owner ruling R-C1, 7 November 2026, §5 minor-version window): an unlisted unsigned-integer key
+above the table is ignored, while key 0 (nested maps have no critical list) and a key that is not an unsigned integer
+are UnknownKey. Missing required keys and wrong types are Rule.
 
 HELLO (§3.10.1) keys: 1 proto [1, minor]; 2, 3 feature sets; 4 "node"; 5 node_id, 6 binding_id, 7 console_id (16-byte
 IDs, never all-zero); 8 binding_generation >= 1, 9 credential_generation >= 1, 10 delegation_revision, 11 key_epoch;
@@ -427,6 +429,14 @@ HELLO_IGNORE = [
     ("unknown-key-1000-map", hello(), hello({1000: {1: "x"}})),
     ("unknown-key-unlisted-with-critical", hello({0: [12]}), hello({0: [12], 30: b"\x00"})),
     ("unknown-keys-in-full", FULL_HELLO, apply(FULL_HELLO, {25: [1, 2], 64: "future", U64_MAX: 0})),
+    # R-C1: nested maps ignore unlisted unknown keys like the top level
+    ("readiness-unknown-key-4", hello(), hello({20: {1: False, 2: False, 3: [], 4: 0}})),
+    ("readiness-role-unknown-key", hello({20: {1: True, 2: True, 3: [{1: "lb", 2: 1}]}}),
+     hello({20: {1: True, 2: True, 3: [{1: "lb", 2: 1, 3: 0}]}})),
+    ("pending-operation-unknown-key", hello({21: [op()]}), hello({21: [op(extra={4: 0})]})),
+    ("resume-unknown-key", hello({22: {1: LAST_SESSION, 2: 0}}), hello({22: {1: LAST_SESSION, 2: 0, 3: 0}})),
+    ("limits-unknown-key-10", hello(), hello({23: limits(over={10: 1})})),
+    ("limits-unknown-key-u64-max", hello(), hello({23: limits(over={U64_MAX: "future"})})),
 ]
 
 
@@ -472,20 +482,21 @@ HELLO_REFUSE = [
     ("process-counter-text", "Rule", hello({14: [BOOT, "0"]})),
     ("loaded-core-31-bytes", "Rule", hello({15: CORE[:31]})),
     ("capabilities-digest-33-bytes", "Rule", hello({18: CAPS + b"\x00"})),
-    ("readiness-unknown-key-4", "UnknownKey", hello({20: {1: True, 2: True, 3: [], 4: 0}})),
+    ("readiness-key-0", "UnknownKey", hello({20: {0: [1], 1: True, 2: True, 3: []}})),
+    ("readiness-text-key", "UnknownKey", hello({20: {1: True, 2: True, 3: [], "x": 0}})),
     ("readiness-missing-3", "Rule", hello({20: {1: True, 2: True}})),
     ("readiness-bool-as-uint", "Rule", hello({20: {1: 1, 2: True, 3: []}})),
-    ("readiness-role-unknown-key", "UnknownKey", hello({20: {1: True, 2: True, 3: [{1: "lb", 2: 1, 3: 0}]}})),
+    ("readiness-role-key-0", "UnknownKey", hello({20: {1: True, 2: True, 3: [{0: 0, 1: "lb", 2: 1}]}})),
     ("readiness-role-state-text", "Rule", hello({20: {1: True, 2: True, 3: [{1: "lb", 2: "ready"}]}})),
     ("readiness-role-name-bytes", "Rule", hello({20: {1: True, 2: True, 3: [{1: b"lb", 2: 1}]}})),
     ("pending-operation-id-all-zero", "Rule", hello({21: [op(bytes(16))]})),
     ("idempotency-key-15-bytes", "Rule", hello({21: [op(OP1, "k" * 15)]})),
     ("idempotency-key-129-bytes", "Rule", hello({21: [op(OP1, "k" * 129)]})),
-    ("pending-operation-unknown-key", "UnknownKey", hello({21: [op(extra={4: 0})]})),
+    ("pending-operation-negative-key", "UnknownKey", hello({21: [op(extra={-1: 0})]})),
     ("pending-operation-missing-state", "Rule", hello({21: [op(extra={3: None})]})),
     ("pending-operations-not-array", "Rule", hello({21: {}})),
     ("resume-session-all-zero", "Rule", hello({22: {1: bytes(16), 2: 0}})),
-    ("resume-unknown-key", "UnknownKey", hello({22: {1: LAST_SESSION, 2: 0, 3: 0}})),
+    ("resume-key-0", "UnknownKey", hello({22: {0: 0, 1: LAST_SESSION, 2: 0}})),
     ("resume-null", "Rule", hello({22: Raw(b"\xf6")})),
     ("desired-state-revision-text", "Rule", hello({24: "1"})),
     ("limits-max-frame-body-0", "Rule", hello({23: limits(over={1: 0})})),
@@ -502,7 +513,7 @@ HELLO_REFUSE = [
     ("limits-card-streams-0", "Rule", hello({23: limits(over={4: 0})})),
     ("limits-u64-max", "Rule", hello({23: limits(over={6: U64_MAX})})),
     ("limits-missing-9", "Rule", hello({23: limits(over={9: None})})),
-    ("limits-unknown-key-10", "UnknownKey", hello({23: limits(over={10: 1})})),
+    ("limits-key-0", "UnknownKey", hello({23: limits(over={0: 1})})),
     ("float-value", "Malformed", hello({17: Raw(b"\xf9\x3c\x00")})),
 ] + missing(hello, [k for k in range(1, 24) if k != 22], "HELLO")
 
@@ -550,6 +561,8 @@ ACK_ACCEPT = [
 ACK_IGNORE = [
     ("unknown-key-12", ack(), ack({12: 1})),
     ("unknown-key-unlisted-with-critical", ack({0: [5]}), ack({0: [5], 99: [b"x"]})),
+    # R-C1: the nested limits map ignores an unlisted unknown key like the top level
+    ("limits-unknown-key-10", ack(), ack({8: limits(over={10: [1, 2]})})),
 ]
 
 ACK_REFUSE = [

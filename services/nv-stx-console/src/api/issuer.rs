@@ -108,6 +108,12 @@ impl Issuer {
         })
     }
 
+    /// The device-management CA certificate this `serve` issued over [`DEVICE_CA_KEY`]: the trust anchor (its subject
+    /// and key, never its DER) of the channel route's client certificates (SEAM-23 owner ruling R-C4).
+    pub(crate) fn ca_cert(&self) -> &CertificateDer<'static> {
+        &self.ca_cert
+    }
+
     /// The desired-state key's SubjectPublicKeyInfo DER.
     pub(crate) fn desired_state_spki(&self) -> &[u8] {
         &self.desired_state_spki

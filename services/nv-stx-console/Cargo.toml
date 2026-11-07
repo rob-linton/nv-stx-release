@@ -33,7 +33,13 @@ nv-stx-journal = { workspace = true }
 # tokio-rustls (TLS over nv-stx-net's `server_config(tls.console, ..)`, aws-lc-rs provider), rustls (the
 # `CertifiedKey` type), aws-lc-rs `SystemRandom` (the IDs and the process boot id) and serde_json (the wire records).
 # All [library] and already in the graph through nv-stx-agent and nv-stx-identity
-tokio = { workspace = true, features = ["rt", "net", "io-util", "time", "sync"] }
+tokio = { workspace = true, features = ["rt", "net", "io-util", "time", "sync", "macros"] }
+# S1.9 C1b-1 (SEAM-23 §3.8 OD-CON-02, §3.10): the channel route's h2 server (one full-duplex POST per session; h2
+# confined to nv-stx-agent and nv-stx-console, no hyper), with its request/response types (http) and buffers (bytes);
+# tokio `macros` for the session loop's select (tokio-macros is already in the graph through nv-stx-runtime)
+h2 = { workspace = true }
+http = { workspace = true }
+bytes = { workspace = true }
 tokio-rustls = { workspace = true }
 rustls = { workspace = true }
 aws-lc-rs = { workspace = true }

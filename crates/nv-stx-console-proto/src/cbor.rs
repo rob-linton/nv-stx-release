@@ -5,7 +5,8 @@
 //! - Key `0`, when present, is a non-empty, strictly ascending array of unsigned integers, so the same set has one
 //!   encoding (INV-CON-44). A listed key that is not a field of the message is [`BodyError::UnknownCriticalKey`].
 //! - An unlisted unknown top-level key is ignored.
-//! - Nested maps are closed: any key outside their table is [`BodyError::UnknownKey`].
+//! - Nested maps ignore an unlisted unknown unsigned-integer key like the top level (SEAM-23 owner ruling R-C1);
+//!   key `0` or a key that is not an unsigned integer there is [`BodyError::UnknownKey`].
 
 use core::fmt;
 
@@ -18,7 +19,7 @@ pub enum BodyError {
     Malformed(DcborError),
     /// Key `0` lists a key this message does not define (INV-CON-41).
     UnknownCriticalKey(u64),
-    /// A key outside the table of a nested map.
+    /// Key `0` or a key that is not an unsigned integer inside a nested map.
     UnknownKey,
     /// A body rule is broken; the text names it.
     Rule(&'static str),
@@ -155,18 +156,21 @@ pub(crate) fn encode_body(
     Ok(bytes)
 }
 
-/// The entries of a closed nested map whose keys are uints in `1..=last`; any other key is [`BodyError::UnknownKey`].
-pub(crate) fn closed_map<'a>(
+/// The entries of a nested map (SEAM-23 owner ruling R-C1, 7 November 2026). The caller reads its table's keys
+/// (`1..=last`) with [`field`] / [`need`], so an unsigned-integer key above the table is ignored, like an unlisted
+/// unknown top-level key (§3.9.3, the §5 minor-version window). Key `0` (a nested map has no critical list) and a key
+/// that is not an unsigned integer are [`BodyError::UnknownKey`].
+pub(crate) fn nested_map<'a>(
     v: &'a DValue,
-    last: u64,
     not_a_map: &'static str,
 ) -> Res<&'a [(DValue, DValue)]> {
     let DValue::Map(entries) = v else {
         return Err(BodyError::Rule(not_a_map));
     };
+    // SEAM-23 INV-CON-41: only a listed critical key refuses; nested maps list none, so a key 0 there is refused
     if entries
         .iter()
-        .any(|(k, _)| !matches!(k, DValue::Uint(n) if (1..=last).contains(n)))
+        .any(|(k, _)| !matches!(k, DValue::Uint(n) if *n >= 1))
     {
         return Err(BodyError::UnknownKey);
     }

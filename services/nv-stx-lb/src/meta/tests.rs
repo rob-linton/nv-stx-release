@@ -306,7 +306,7 @@ fn preserve_read_policy_state_and_resolve_read_answers_decode() {
     let mut rr_header = header(NS, 2);
     rr_header.scope.tenant = rr.ctx.scope.tenant.as_bytes().to_vec();
     rr_header.scope.namespace = rr.ctx.scope.namespace.as_bytes().to_vec();
-    let (rps2, rr2, h2) = (rps.clone(), rr.clone(), rr_header.clone());
+    let (rps2, rr2, hdr2) = (rps.clone(), rr.clone(), rr_header.clone());
     let (got, held, r) = with_meta(
         "m-policy",
         |s| {
@@ -322,7 +322,7 @@ fn preserve_read_policy_state_and_resolve_read_answers_decode() {
         },
         async move |m| {
             let a = m.read_policy_state(&header(NS, 1), &rps2).await;
-            let b = m.resolve_read(&h2, &rr2).await;
+            let b = m.resolve_read(&hdr2, &rr2).await;
             (a, b)
         },
     );

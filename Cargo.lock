@@ -2110,6 +2110,9 @@ name = "nv-stx-console"
 version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
+ "bytes",
+ "h2",
+ "http",
  "nv-stx-auth",
  "nv-stx-config",
  "nv-stx-console-proto",

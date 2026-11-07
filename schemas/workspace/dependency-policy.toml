@@ -355,5 +355,11 @@ rcgen         = { normal = ["nv-stx-identity"], dev = ["nv-stx-cp-019-tikv-metad
 # only (lb `bed-file-identity`, storage `bed-config-source`); libraries never do (SEAM-18 §3.3). loom still brings it
 # transitively, under cfg(loom), as a dev-dependency of nv-stx-nvidia.
 tracing-subscriber = ["nv-stx-lb", "nv-stx-storage"]
+# S1.9 C1b (nv-stx's SEAM-01 ruling (a), 7 November 2026; SEAM-23 §3.8 OD-CON-02): the outbound channel's h2, one
+# full-duplex POST, at the version already in Cargo.lock with default features off. Only the channel's two ends name
+# it: nv-stx-console (the server, C1b-1) and nv-stx-agent (the client, C1b-2). CP-019's transitive tonic/hyper path
+# in nv-stx-storage is unaffected. Its chain (http, bytes, tokio-util, slab, indexmap, fnv, atomic-waker,
+# futures-core, futures-sink, tracing) was already classed with the CP-019 stack, so this adds no class row.
+h2            = ["nv-stx-agent", "nv-stx-console"]
 # yasna and time (rcgen's chain) are confined on the built graph instead, by deny.toml `wrappers` (only their
 # third-party parents): first-party crates have local `time` modules, so a `time::` source scan cannot tell them apart

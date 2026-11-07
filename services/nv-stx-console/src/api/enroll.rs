@@ -47,6 +47,7 @@ use nv_stx_mgmt_api::meta::Rfc3339Millis;
 use nv_stx_types::id::{DeviceAuthorizationId, NodeId};
 use serde::{Deserialize, Serialize};
 
+use super::channel::{ChannelView, Channels};
 use super::{Answer, Console, entropy};
 use crate::store::{
     AuthState, DeviceAuthorization, Enrollment, Rec, RegisteredDevice, TxnError, role_name,
@@ -97,7 +98,7 @@ pub(crate) fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
-fn unhex(s: &str) -> Option<Vec<u8>> {
+pub(crate) fn unhex(s: &str) -> Option<Vec<u8>> {
     if !s.len().is_multiple_of(2) {
         return None;
     }
@@ -401,6 +402,8 @@ struct DeviceView {
     delegation_revision: u64,
     delegated_actions: Vec<String>,
     registered_at: Option<Rfc3339Millis>,
+    /// SEAM-23 owner ruling R-C8: the channel's state from the in-memory session table.
+    channel: ChannelView,
 }
 
 #[derive(Debug, Serialize)]
@@ -422,8 +425,9 @@ fn authorization_view(a: &DeviceAuthorization) -> AuthorizationView {
     }
 }
 
-fn device_view(d: &RegisteredDevice) -> DeviceView {
+fn device_view(d: &RegisteredDevice, channels: &Channels) -> DeviceView {
     DeviceView {
+        channel: channels.view(&d.node_id),
         node_id: d.node_id.clone(),
         fingerprint: d.fingerprint.clone(),
         state: d.state.clone(),
@@ -1010,6 +1014,7 @@ pub(crate) async fn redeem(dz: &str, body: &[u8], console: &Arc<Console>) -> Ans
                             .map(|der| hex(der.as_ref()))
                             .collect(),
                         credential_not_after_unix_s: credential.not_after,
+                        binding_id: None,
                     };
                     let redeemed = DeviceAuthorization {
                         state: AuthState::Redeemed,
@@ -1062,10 +1067,12 @@ pub(crate) async fn redeem(dz: &str, body: &[u8], console: &Arc<Console>) -> Ans
 
 /// `GET /v1/system/registered-devices`.
 pub(crate) fn devices(console: &Console) -> Answer {
-    match console
-        .store
-        .read(|e| e.devices.iter().map(device_view).collect::<Vec<_>>())
-    {
+    match console.store.read(|e| {
+        e.devices
+            .iter()
+            .map(|d| device_view(d, &console.channels))
+            .collect::<Vec<_>>()
+    }) {
         Ok(items) => json(200, &Items { items }),
         Err(_) => Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None),
     }
@@ -1073,7 +1080,10 @@ pub(crate) fn devices(console: &Console) -> Answer {
 
 /// `GET /v1/system/registered-devices/{node_id}`.
 pub(crate) fn device(node_id: &str, console: &Console) -> Answer {
-    match console.store.read(|e| e.device(node_id).map(device_view)) {
+    match console
+        .store
+        .read(|e| e.device(node_id).map(|d| device_view(d, &console.channels)))
+    {
         Ok(Some(v)) => json(200, &v),
         Ok(None) => Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None),
         Err(_) => Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None),
