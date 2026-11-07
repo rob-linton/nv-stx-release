@@ -1154,6 +1154,11 @@ impl TikvAuthority {
         self.leases.as_ref()
     }
 
+    /// S6 B1: how long a write, or a full-row compaction, that revoked another process's lease waits after its commit.
+    pub(crate) fn lease_wait(&self) -> Duration {
+        self.lease_wait
+    }
+
     pub(crate) fn client(&self) -> &TransactionClient {
         &self.client
     }

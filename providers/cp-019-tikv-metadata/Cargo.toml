@@ -114,6 +114,13 @@ name = "bed-meta-probe"
 path = "examples/bed-meta-probe/main.rs"
 required-features = ["bed-config-source"]
 
+# a read-only census of the bed's B1 read-lease rows (family 0x1A: holders per row, revoked, distinct nodes), test
+# tooling never packaged (SEAM-01 INV-WS-50)
+[[example]]
+name = "bed-lease-dump"
+path = "examples/bed-lease-dump/main.rs"
+required-features = ["bed-config-source"]
+
 # the bed's T1 audit read and verification (WP-D0-11 (e) slice 2c-2; tools/bed/bed-remote.py `audit`), test tooling
 # never packaged (SEAM-01 INV-WS-50)
 [[example]]
