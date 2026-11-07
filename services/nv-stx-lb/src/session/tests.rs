@@ -1672,3 +1672,37 @@ fn an_event_body_is_wiped_unless_the_put_window_post_built_it_as_payload() {
     );
     assert_eq!(&packet.as_slice()[HEADER_LEN..], window.as_slice());
 }
+
+#[test]
+fn a_pooled_payload_frame_is_wiped_before_another_stream_can_reuse_its_buffer() {
+    // Rule (SEAM-09 INV-TR-05; XO ruling, 7 November 2026): a session's exec streams carry every namespace's requests, so the
+    // buffer of namespace A's payload frame may next receive namespace B's frame. ALLOW: A's payload body reads its own
+    // bytes while it lives, and B's frame, received into the same buffer, reads exactly B's bytes. DENY: once A's body
+    // is dropped, the buffer the pool keeps holds no byte of A's (all zero over A's length) before B is handed it
+    // (`GIVEN` is what the real `give` kept; removing its wipe fails this).
+    let (lb, st) = pair("poolwipe");
+    let pool = Arc::new(RecvPool::new());
+    let a: Vec<u8> = (0..20_000u32)
+        .map(|i| u8::try_from(i % 250 + 1).expect("byte"))
+        .collect();
+    st.send(&a).expect("send");
+    let mut p = recv_frame(&lb, &pool, a.len(), POOL_BUF).expect("recv");
+    let at = p.as_ptr();
+    let mut body = streams::Body::pooled(std::mem::take(&mut *p), HEADER_LEN, Arc::clone(&pool));
+    body.payload();
+    assert_eq!(body.as_slice(), &a[HEADER_LEN..], "A reads its own payload");
+    drop(body);
+    let kept = GIVEN
+        .with(|g| g.borrow_mut().take())
+        .expect("the buffer went back to the pool");
+    assert_eq!(kept.len(), a.len());
+    assert!(
+        kept.iter().all(|&x| x == 0),
+        "no byte of A's payload is kept for the next stream"
+    );
+    let b = vec![0x5Au8; POOL_MIN];
+    st.send(&b).expect("send");
+    let q = recv_frame(&lb, &pool, b.len(), POOL_BUF).expect("recv");
+    assert_eq!(q.as_ptr(), at, "B is handed A's buffer");
+    assert_eq!(&q[..], &b[..], "B reads exactly its own bytes");
+}
