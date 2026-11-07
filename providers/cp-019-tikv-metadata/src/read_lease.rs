@@ -586,12 +586,20 @@ impl ReadLeases {
             }
             return false;
         }
+        // this entry's references first (pilot review of B1c, MED 1): nothing below (a forgotten old token, the entry
+        // this one replaces, or an eviction) may release a row the new entry holds, or the entry would be served under
+        // a token no longer listed, and a writer on another node would not wait for it
+        for (r, _) in held.iter().filter(|p| !fresh.contains(p)) {
+            if let Some(h) = c.rows.get_mut(r) {
+                h.refs += 1;
+            }
+        }
         for (r, t) in fresh {
             // the row no longer listed this node's old token unrevoked: entries held under it go
             if let Some(old) = c.rows.get(r).map(|h| h.token) {
                 c.forget(r, old);
             }
-            c.rows.insert(r.clone(), RowHold { token: *t, refs: 0 });
+            c.rows.insert(r.clone(), RowHold { token: *t, refs: 1 });
         }
         c.remove(&entry_key);
         // bounded memory: evict arbitrary entries until the new one fits (their holders are released)
@@ -600,11 +608,6 @@ impl ReadLeases {
                 break;
             };
             c.remove(&k);
-        }
-        for (r, _) in &held {
-            if let Some(h) = c.rows.get_mut(r) {
-                h.refs += 1;
-            }
         }
         for k in values.map.keys() {
             c.by_key

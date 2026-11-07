@@ -88,6 +88,32 @@ fn cached(l: &ReadLeases, shape: &[u8], tok: u64, t0: Instant) -> Vec<u8> {
 }
 
 #[test]
+fn b1_deny_an_entry_is_never_held_under_a_token_its_own_insert_released() {
+    // pilot review of B1c, MED 1: re-caching an entry under its own key, as the only holder of its rows, used to drop
+    // the old entry's last references first, releasing the rows (dead queue, deleted from TiKV) while the new entry
+    // was served under those tokens, so a writer on another node found no holder and did not wait
+    let a = ReadLeases::with_node(A, TTL);
+    let e = cached(&a, b"s", 4, Instant::now());
+    assert_eq!(a.take_dead(), Vec::new());
+    assert_eq!(cached(&a, b"s", 4, Instant::now()), e);
+    assert_eq!(
+        a.take_dead(),
+        Vec::new(),
+        "no row the live entry holds is released"
+    );
+    assert!(a.lookup(&e).is_some());
+    let rows = [lrow(), lease_key(&stripe0()).expect("leased")];
+    assert_eq!(
+        a.tokens(&rows).len(),
+        2,
+        "both rows still list this node's token"
+    );
+    // allow: the entry's own eviction still releases them, once
+    a.evict(&e);
+    assert_eq!(a.take_dead().len(), 2);
+}
+
+#[test]
 fn b1_lease_keys_cover_only_leased_namespace_families() {
     let k = lease_key(&head()).expect("a head is leased");
     assert_eq!(k[NS_HEADER], FAMILY_READ_LEASE);
