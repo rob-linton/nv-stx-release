@@ -32,7 +32,8 @@
 //!   `dev-<id>` issuing CA ([`nv_stx_identity::cert::dev_root`]) lives in [`DEV_IDENTITY_DIR`] (0700, files 0600, owner
 //!   the agent's uid). It is created in the enable's effects only after the epoch + 1 `0x8050` batch is durable, held
 //!   while the node is in `Development`, reloaded from the store by an agent that starts in `Development`, and
-//!   destroyed (unlink, then `fsync` of the directory) by the disable step `revoke_development_capabilities`, before
+//!   destroyed (unlink each file, `rmdir` the store, `fsync` its parent) by the disable step
+//!   `revoke_development_capabilities`, before
 //!   `ProductionIneligible` is persisted. A root that cannot be created or reloaded in `Development` is a typed fault
 //!   ([`RootFault`]): the node stays in `Development` (the mode record is durable and is never rolled back) and
 //!   issuance is refused ([`DevMode::dev_root`]) until the next entry creates a new root. No route or CLI issues
@@ -131,9 +132,15 @@ pub(crate) const DISABLE_STEPS: [(&str, &str); 6] = [
     ),
 ];
 
-/// Where the development root lives on a card (SEAM-13 OD-ID-17 ruling Q1; SEAM-19 §3.9 `/var/lib/nv-stx/dev/`, which
-/// exists only in development mode). A `bed-probe-root` build with a state root uses `<state root>/dev/identity`.
-pub(crate) const DEV_IDENTITY_DIR: &str = "/var/lib/nv-stx/dev/identity";
+/// Where the development root lives on a card: inside the agent's own StateDirectory (`/var/lib/nv-stx/agent`, 0700
+/// `nvstx-agent`, writable under `ProtectSystem=strict` with no provisioning), as `dev-identity/` (0700, files 0600).
+/// The store exists only while a root does: created at enable after the durable batch, removed (directory included)
+/// at disable before `ProductionIneligible`, and removed at start outside development mode (SEAM-13 OD-ID-17 Q1 as
+/// changed by its owner on 7 November 2026; XO ruling (a) the same day: `/var/lib/nv-stx/dev/` would need provisioning
+/// that `prepare` cannot do without breaking SEAM-19 §3.9's "exists only in development mode"). It is not part of
+/// any agent state export or backup set (none exists in this build). A `bed-probe-root` build with a state root uses
+/// `<state root>/dev-identity`.
+pub(crate) const DEV_IDENTITY_DIR: &str = "/var/lib/nv-stx/agent/dev-identity";
 
 /// Why the agent holds no usable development root while in `Development` (module doc, "The development root").
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -368,9 +375,32 @@ impl DevMode {
         match mode {
             NodeMode::Disabling => dev.resume_disable(actor_uid),
             NodeMode::Development => dev.reload_root(),
-            _ => {}
+            _ => dev.remove_stray_root(),
         }
         Ok(dev)
+    }
+
+    /// Crash safety (the SEAM-13 owner's condition of 7 November 2026): an agent starting in a mode other than
+    /// `Development` or `Disabling` removes a development root store it finds (a crash between the enable batch and
+    /// a later removal, an older agent's leftover, a restored state tree) with the same sequence as the disable step,
+    /// and logs one warning. It runs inside `open`, before any request is served or any key is read. A failed removal
+    /// is logged; the root is never loaded or used outside `Development` either way (`dev_root` refuses).
+    fn remove_stray_root(&self) {
+        if std::fs::symlink_metadata(&self.dev_identity).is_err() {
+            return;
+        }
+        match DevRoot::destroy(&self.dev_identity) {
+            Ok(removed) => tracing::warn!(
+                f.files_removed = removed,
+                "development mode: a development root store was found outside development mode and removed \
+                 (SEAM-13 OD-ID-17)"
+            ),
+            Err(e) => tracing::warn!(
+                error = %e,
+                "development mode: a development root store was found outside development mode and could not be \
+                 removed; it is never used outside development"
+            ),
+        }
     }
 
     fn root_slot(&self) -> MutexGuard<'_, RootSlot> {

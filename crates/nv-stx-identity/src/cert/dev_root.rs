@@ -358,9 +358,15 @@ impl DevRoot {
     /// [`DevRootError`]; a failure part-way leaves a partial root that [`DevRoot::load`] refuses and
     /// [`DevRoot::destroy`] removes.
     pub fn create(dir: &Path, now: IssueTime) -> Result<Self, DevRootError> {
-        let store = open_or_create_store(dir)?;
-        // SEAM-13 OD-ID-17: a re-entry never reuses an earlier entry's root or domain
+        // SEAM-13 OD-ID-17: a re-entry never reuses an earlier entry's root or domain; the destroy removes the store
+        // directory too, so the store is opened (created 0700) after it. An existing path is first opened as a store,
+        // so one that cannot be (not a directory, wrong owner or mode) fails as it always did: a store that cannot be
+        // created, never a destroy of whatever is there
+        if fs::symlink_metadata(dir).is_ok() {
+            drop(FileKeyStore::open(dir)?);
+        }
         Self::destroy(dir)?;
+        let store = open_or_create_store(dir)?;
         let mut id = [0u8; DEV_ID_HEX_LEN / 2];
         SystemRandom::new()
             .fill(&mut id)
@@ -456,13 +462,15 @@ impl DevRoot {
         })
     }
 
-    /// Destroys the root in `dir` (Q1): the metadata is unlinked first (so no partial state ever loads), then every
-    /// other file of the directory (the certificate, the key and any stale temporary), then the directory is
-    /// `fsync`ed. Idempotent: a missing directory or file is nothing to do. Returns how many files were removed.
+    /// Destroys the root in `dir` (Q1; the SEAM-13 owner's removal sequence of 7 November 2026): the metadata is
+    /// unlinked first (so no partial state ever loads), then every other file of the directory (the certificate, the
+    /// key and any stale temporary), then the directory itself is removed and its parent `fsync`ed, so the store
+    /// exists only while a root does (SEAM-19 §3.9: development state exists only in development mode). Idempotent:
+    /// a missing directory or file is nothing to do. Returns how many files were removed.
     ///
     /// # Errors
     /// [`DevRootError::Corrupt`] when `dir` is not a real directory (a symlink is refused, never followed); the I/O
-    /// error of an unlink or of the directory `fsync`.
+    /// error of an unlink, of the `rmdir` (a subdirectory left inside makes it fail, closed) or of the parent `fsync`.
     pub fn destroy(dir: &Path) -> Result<usize, DevRootError> {
         let m = match fs::symlink_metadata(dir) {
             Ok(m) => m,
@@ -492,6 +500,10 @@ impl DevRoot {
             }
         }
         sync_dir(dir)?;
+        fs::remove_dir(dir)?;
+        if let Some(parent) = dir.parent() {
+            sync_dir(parent)?;
+        }
         Ok(removed)
     }
 

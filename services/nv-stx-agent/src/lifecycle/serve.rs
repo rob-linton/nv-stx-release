@@ -417,12 +417,12 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
     // verification policy reads, the status view and the agent.admin.local transitions. The identity start read the
     // same 0x8050 history first, so a refusal here is unexpected; without it the node verifies under the production
     // policy and its mode cannot change (fail closed)
-    // the development root's store (SEAM-13 OD-ID-17): /var/lib/nv-stx/dev/identity on a card, under the state root in a
-    // bed-probe-root build that names one
+    // the development root's store (SEAM-13 OD-ID-17): /var/lib/nv-stx/agent/dev-identity on a card (the agent's own
+    // StateDirectory), <state root>/dev-identity in a bed-probe-root build that names one
     #[cfg(feature = "bed-probe-root")]
     let dev_identity = a.state_root.as_ref().map_or_else(
         || PathBuf::from(crate::devmode::DEV_IDENTITY_DIR),
-        |r| r.join("dev").join("identity"),
+        |r| r.join("dev-identity"),
     );
     #[cfg(not(feature = "bed-probe-root"))]
     let dev_identity = PathBuf::from(crate::devmode::DEV_IDENTITY_DIR);
