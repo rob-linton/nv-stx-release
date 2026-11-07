@@ -749,7 +749,11 @@ pub(crate) struct ServerProbe<'a> {
 
 /// The scenarios that need a [`ServerProbe`]; a run without one lists them with [`PROBE_REASON`].
 pub(crate) fn probe_scenarios() -> &'static [&'static str] {
-    &["s17_one_phase_commit", "s18_split_write_set_two_phase"]
+    &[
+        "s17_one_phase_commit",
+        "s18_split_write_set_two_phase",
+        "s19_lock_ahead_one_request",
+    ]
 }
 
 /// Why a scenario needing the server probe did not run.
@@ -762,8 +766,9 @@ pub(crate) const PROBE_REASON: &str =
 ///
 /// It is the oracle for one phase against two because the vendored client takes a timestamp per pessimistic lock
 /// (`for_update_ts`) and, in two phases only, one more for the commit; a one-phase commit's commit point is TiKV's
-/// prewrite. The publication of [`publish`] therefore takes 4 timestamps in one phase (begin, the head's
-/// `get_for_update`, commit's `batch_get_for_update` and `batch_mutate`'s lock) and 5 in two.
+/// prewrite. The publication of [`publish`] therefore takes 3 timestamps in one phase (begin, the head's
+/// `get_for_update`, commit's locking read of the keys not held yet; `batch_mutate` locks nothing again, vendored
+/// patch 0003) and 4 in two. Before that patch it took 4 and 5 (`batch_mutate` locked the whole write set again).
 fn tso_handled(probe: &ServerProbe<'_>) -> Result<f64, String> {
     let text = (probe.pd_get)("/metrics")?;
     let mut sum = None;
@@ -784,10 +789,67 @@ fn tso_handled(probe: &ServerProbe<'_>) -> Result<f64, String> {
     })
 }
 
+/// How a measured publication locks its head and version keys before it stages them.
+#[derive(Clone, Copy, Debug)]
+enum Locks {
+    /// [`publish`]: the head only, by `get_for_update`.
+    Head,
+    /// The head, then the version, each by its own `get_for_update` (the kernel's publication before D37's lock batch).
+    PerKey,
+    /// Both in one `lock_ahead` request, head first, then the same two `get_for_update` calls (the kernel's
+    /// publication since the lock batch); they are answered from the batch.
+    Ahead,
+}
+
+/// [`publish`] with the head and version locked as `locks` says. The version must be absent and the head at the
+/// revision read; the commit writes the head, the version and the marker.
+async fn publish_locked(
+    auth: &TikvAuthority,
+    s: &MetadataScope,
+    bucket: BucketId,
+    k: &str,
+    g: &InternalGenerationId,
+    commit: &[u8; 16],
+    locks: Locks,
+) -> Result<CommitOutcome, MdError> {
+    if matches!(locks, Locks::Head) {
+        return publish(auth, s, bucket, k, g, commit, None).await;
+    }
+    let mut t = auth.begin(s, TxnOptions::publication(s.deadline())).await?;
+    let ok = || key(k).map_err(|_| md_malformed());
+    let hk = ObjectHeadKey { bucket, key: ok()? };
+    let vk = ObjectVersionKey {
+        bucket,
+        key: ok()?,
+        generation: *g,
+    };
+    let read = async {
+        if matches!(locks, Locks::Ahead) {
+            t.lock_ahead(&[&hk, &vk]).await?;
+        }
+        let cur: Option<Versioned<ObjectHead>> = t.get_for_update(&hk).await?;
+        let existing: Option<Versioned<ObjectVersion>> = t.get_for_update(&vk).await?;
+        if existing.is_some() {
+            return Err(md_malformed());
+        }
+        let base = cur.as_ref().map(|h| h.revision);
+        let seq = cur.as_ref().map_or(1, |h| h.record.last_version_seq + 1);
+        t.put(&vk, &version(g, seq, commit))?;
+        t.put_if_revision(&hk, &head(g, seq, base.map_or(1, |r| r + 1), commit), base)
+    }
+    .await;
+    if let Err(e) = read {
+        let _ = t.rollback().await;
+        return Err(e);
+    }
+    t.commit(Some(marker(commit, bucket, k, g))).await
+}
+
 /// The fewest timestamp requests PD served across up to three publications of `prefix-0..2` (each a fresh key and
 /// generation), stopping at the first that took exactly `want`. Other timestamp users on the run's PD (TiKV's own
 /// resolved-ts) can only add to a window, so the minimum is the publication's own count. Every publication must
 /// commit, and each key's resolve is checked by the caller through the returned names.
+#[allow(clippy::too_many_arguments)]
 async fn publish_tso_min(
     auth: &TikvAuthority,
     s: &MetadataScope,
@@ -796,6 +858,7 @@ async fn publish_tso_min(
     prefix: &str,
     seed: u8,
     want: f64,
+    locks: Locks,
 ) -> Result<Vec<(String, InternalGenerationId)>, String> {
     let mut seen = Vec::new();
     let mut done = Vec::new();
@@ -804,7 +867,10 @@ async fn publish_tso_min(
         let g = generation(seed.wrapping_add(2 * i))?;
         let c = run_bytes(seed.wrapping_add(2 * i + 1))?;
         let t0 = tso_handled(probe)?;
-        step_ok(publish(auth, s, bucket, &k, &g, &c, None).await, "publish")?;
+        step_ok(
+            publish_locked(auth, s, bucket, &k, &g, &c, locks).await,
+            "publish",
+        )?;
         let d = tso_handled(probe)? - t0;
         seen.push(d);
         done.push((k, g));
@@ -856,7 +922,7 @@ async fn s17_one_phase_commit(
     probe: &ServerProbe<'_>,
 ) -> Result<(), String> {
     let c = run_bytes(0x72)?;
-    for (k, g) in publish_tso_min(auth, s, bucket, probe, "s17", 0x71, 4.0).await? {
+    for (k, g) in publish_tso_min(auth, s, bucket, probe, "s17", 0x71, 3.0, Locks::Head).await? {
         same(resolve(auth, s, bucket, &k).await?, &g, "resolve")?;
     }
     // abort after staging: nothing resolves
@@ -885,6 +951,51 @@ async fn s17_one_phase_commit(
         other => Err(format!(
             "the rolled-back object resolved: {:?}",
             other.map_err(|e| e.code())
+        )),
+    }
+}
+
+/// S19 (D37, the up-front lock batch): a publication that locks its head and version keys one `get_for_update` each
+/// takes 4 timestamps in one phase (begin, two locks, commit's locking read of the marker); the same publication with
+/// both keys in one `lock_ahead` takes 3, its two `get_for_update` calls answered from the batch. Both resolve whole,
+/// and a second publication over the same key through the batch moves the head to revision 2 (commit's revision check
+/// is answered from the batch's read of the head, not skipped).
+async fn s19_lock_ahead_one_request(
+    auth: &TikvAuthority,
+    s: &MetadataScope,
+    bucket: BucketId,
+    probe: &ServerProbe<'_>,
+) -> Result<(), String> {
+    for (k, g) in publish_tso_min(
+        auth,
+        s,
+        bucket,
+        probe,
+        "s19-perkey",
+        0x91,
+        4.0,
+        Locks::PerKey,
+    )
+    .await?
+    {
+        same(resolve(auth, s, bucket, &k).await?, &g, "per-key resolve")?;
+    }
+    let ahead =
+        publish_tso_min(auth, s, bucket, probe, "s19-ahead", 0xA1, 3.0, Locks::Ahead).await?;
+    for (k, g) in &ahead {
+        same(resolve(auth, s, bucket, k).await?, g, "lock-ahead resolve")?;
+    }
+    let (k, _) = ahead.first().ok_or("no lock-ahead publication")?;
+    let (g2, c2) = (generation(0xB1)?, run_bytes(0xB2)?);
+    step_ok(
+        publish_locked(auth, s, bucket, k, &g2, &c2, Locks::Ahead).await,
+        "overwrite through the batch",
+    )?;
+    same(resolve(auth, s, bucket, k).await?, &g2, "overwrite resolve")?;
+    match head_revision(auth, s, bucket, k).await? {
+        Some(2) => Ok(()),
+        r => Err(format!(
+            "{k}: head revision {r:?} after the overwrite, want Some(2)"
         )),
     }
 }
@@ -961,7 +1072,7 @@ async fn s18_split_write_set_two_phase(
             "PD lists no region starting at the split key {want} after 10 s; region starts {starts:?}"
         ));
     }
-    for (k, g) in publish_tso_min(auth, s, bucket, probe, "s18", 0x81, 5.0).await? {
+    for (k, g) in publish_tso_min(auth, s, bucket, probe, "s18", 0x81, 4.0, Locks::Head).await? {
         same(resolve(auth, s, bucket, &k).await?, &g, "resolve")?;
         match head_revision(auth, s, bucket, &k).await? {
             Some(1) => {}
@@ -1366,6 +1477,11 @@ pub(crate) async fn run(
         out.push((
             "s17_one_phase_commit",
             s17_one_phase_commit(auth, &a, bucket, p).await,
+        ));
+        // S19 before S18: S18 leaves the namespace's head and version families in two regions
+        out.push((
+            "s19_lock_ahead_one_request",
+            s19_lock_ahead_one_request(auth, &a, bucket, p).await,
         ));
         out.push((
             "s18_split_write_set_two_phase",

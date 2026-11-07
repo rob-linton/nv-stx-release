@@ -211,6 +211,11 @@ impl Buffer {
         }
     }
 
+    /// Whether this transaction holds a lock on `key` that no write has replaced yet (nv-stx patch 0003).
+    pub fn is_locked(&self, key: &Key) -> bool {
+        matches!(self.entry_map.get(key), Some(BufferEntry::Locked(_)))
+    }
+
     /// Unlock the given key if locked.
     pub fn unlock(&mut self, key: &Key) {
         if let Some(value) = self.entry_map.get_mut(key) {
