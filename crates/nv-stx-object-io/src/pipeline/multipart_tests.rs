@@ -450,7 +450,7 @@ fn part_deny_number_out_of_range() {
 
 // ---------------------------------------------------------------- CompleteMultipartUpload (S2)
 
-const E1: &[u8] = b"\"0123456789abcdef0123456789abcdef\"";
+pub(crate) const E1: &[u8] = b"\"0123456789abcdef0123456789abcdef\"";
 const E2: &[u8] = b"\"fedcba9876543210fedcba9876543210\"";
 const COMPLETE_GEN: u8 = 0xA7;
 const COMPLETE_MANIFEST: u8 = 0xA8;
@@ -504,7 +504,7 @@ fn complete_gen() -> InternalGenerationId {
     InternalGenerationId::from_bytes([COMPLETE_GEN; 16]).unwrap()
 }
 
-fn complete(
+pub(crate) fn complete(
     md: &Mem,
     ctx: &RequestContext,
     k: &[u8],
@@ -545,6 +545,7 @@ fn complete_with(
             parts: listed,
             committed_at_ns: 1_762_000_000_000_000_001,
             placement_generation: 7,
+            handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x27; 16]).unwrap(),
         },
     ))
 }

@@ -1245,6 +1245,7 @@ async fn preserve_complete_then_get_round_trip() {
             parts: &listed,
             committed_at_ns: now_ns as i64 + 1,
             placement_generation: 7,
+            handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x27; 16]).unwrap(),
         },
     )
     .await
@@ -2218,4 +2219,80 @@ fn an_overwrite_frees_the_old_inline_value() {
     ))
     .unwrap();
     assert_eq!(again.retired_rows, 0, "nothing is left to free");
+}
+
+/// A CompleteMultipartUpload that replaces an inline object frees the old inline value: the Complete commits the
+/// `gc.handoff` of the inline version it supersedes, and CP-017's consumer deletes that version's three rows.
+#[test]
+fn a_complete_over_an_inline_object_frees_its_value() {
+    use crate::pipeline::gc_handoff::partition;
+    use crate::pipeline::multipart::tests::{E1, complete, create, part, seed_bucket};
+    use crate::pipeline::reclaim::{LiveLeases, consume_handoffs};
+    use nv_stx_errors::Deadline;
+    use nv_stx_metadata::authority::MetadataScope;
+    use nv_stx_metadata::records::policy_state::Versioning;
+    use std::time::{Duration, Instant};
+
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    let st = MemStore::default();
+    let put = put_req(4000);
+    let b = body(4000);
+    let mut s = PutSession::begin_object(&ctx, &st, scope(2), &put, &LIMITS, lease()).unwrap();
+    block_on(s.write(&b, &mut Counter(0))).unwrap();
+    let ready = s.finish().unwrap();
+    assert!(ready.inline().is_some());
+    let digest = *ready.sha256();
+    let v = ready
+        .verdict(commit(), [0x5A; 16], put.len, &digest)
+        .unwrap();
+    block_on(publish(&md, &publish_req(&ctx, &put, &ready, &v))).unwrap();
+    let old = ObjectVersionKey {
+        bucket: put.bucket,
+        key: put.key.clone(),
+        generation: put.generation,
+    };
+    assert!(read::<ObjectVersion>(&md, &ctx, &old).is_some());
+
+    let k = put.key.as_bytes().to_vec();
+    create(&md, &ctx, &k).unwrap();
+    part(&md, &ctx, 1, 0x21, 0x31).unwrap();
+    let out = complete(&md, &ctx, &k, &[(1, E1)], 0xC5).unwrap();
+    let scope = MetadataScope::for_maintenance(
+        &ctx,
+        Deadline::after(Instant::now(), Duration::from_secs(30)),
+    );
+    let c = block_on(consume_handoffs(
+        &md,
+        &scope,
+        partition(put.bucket, &put.key),
+        put.bucket,
+        &LiveLeases::default(),
+        1_000,
+        {
+            let mut n = 0u8;
+            move || -> Result<CommitId, NvStxError> {
+                n += 1;
+                Ok(
+                    CommitId::from_bytes([0xE7, n, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1])
+                        .unwrap(),
+                )
+            }
+        },
+    ))
+    .unwrap();
+    assert_eq!((c.retired_rows, c.stopped), (3, false));
+    assert!(
+        read::<ObjectVersion>(&md, &ctx, &old).is_none(),
+        "the old inline value is freed"
+    );
+    let cur = ObjectVersionKey {
+        generation: out.generation,
+        ..old
+    };
+    assert!(
+        read::<ObjectVersion>(&md, &ctx, &cur).is_some(),
+        "the completed object is untouched"
+    );
 }

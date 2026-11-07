@@ -1342,3 +1342,37 @@ fn the_outbox_consumer_retires_overwritten_and_deleted_versions_from_their_hando
         ProtectionState::Protected
     );
 }
+
+/// A CompleteMultipartUpload that replaces an existing (record) object commits the `gc.handoff` of the version it
+/// supersedes, so CP-017's consumer retires that version's records; the assembled object's part record stays
+/// `Protected`. Before, a Complete emitted no handoff and the old version's records leaked.
+#[test]
+fn a_complete_over_an_object_retires_the_version_it_replaces() {
+    use crate::pipeline::gc_handoff::partition;
+    use crate::pipeline::multipart::tests::{E1, complete, create, part};
+    use crate::pipeline::reclaim::{LiveLeases, consume_handoffs};
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    put(&md, &ctx, 0x53);
+    create(&md, &ctx, KEY).unwrap();
+    part(&md, &ctx, 1, 0x21, 0x31).unwrap();
+    complete(&md, &ctx, KEY, &[(1, E1)], 0xC5).unwrap();
+    let key = ObjectKey::from_wire_bytes(KEY).unwrap();
+    let c = block_on(consume_handoffs(
+        &md,
+        &maintenance(&ctx),
+        partition(bucket_ctx().bucket, &key),
+        bucket_ctx().bucket,
+        &LiveLeases::default(),
+        RETIRED_AT,
+        mint(),
+    ))
+    .unwrap();
+    assert_eq!((c.retired_rows, c.stopped), (1, false));
+    assert_eq!(state(&md, &ctx, record_of(0x53)), ProtectionState::Retiring);
+    assert_eq!(
+        state(&md, &ctx, record_of(0x21)),
+        ProtectionState::Protected
+    );
+}

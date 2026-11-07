@@ -1424,9 +1424,11 @@ impl SessionExec {
         };
         // SEAM-02 INV-DM-24: kernel-issued and random; an entropy failure is an error, never a substitute
         let mut entropy = OsEntropy::new();
-        let (Ok(commit_id), Ok(manifest_id)) = (
+        // WP-D0-13 task 6: also the ID of the `gc.handoff` event a Complete over an existing object commits with
+        let (Ok(commit_id), Ok(manifest_id), Ok(handoff_event_id)) = (
             ids::mint::<Storage, CommitKind>(&mut entropy),
             ids::mint::<Storage, ManifestKind>(&mut entropy),
+            ids::mint::<Storage, OutboxEventKind>(&mut entropy),
         ) else {
             return code(RpcStatus::Internal, err::ERR_INTERNAL);
         };
@@ -1451,6 +1453,7 @@ impl SessionExec {
             parts: &parts,
             committed_at_ns,
             placement_generation: a.placement,
+            handoff_event_id,
         };
         // one transaction whose time grows with the part count (3.7 ms a part measured on b1, 7 November 2026): it runs
         // off the session thread, which keeps answering PING meanwhile, so the lb's liveness never ends the session

@@ -616,6 +616,9 @@ pub struct CompleteRequest<'a> {
     pub committed_at_ns: i64,
     /// The placement generation the Dispatch pins; never 0.
     pub placement_generation: u64,
+    /// The ID of the `gc.handoff` outbox event (SEAM-02 0x0022) the Complete commits with when it takes the head from
+    /// another generation (an unversioned overwrite), so CP-017 reclaims the version it supersedes.
+    pub handoff_event_id: OutboxEventId,
 }
 
 /// A committed CompleteMultipartUpload.
@@ -1063,6 +1066,30 @@ pub async fn complete_upload<Md: MetadataAuthority>(
         let mut completed = upload.record.clone();
         completed.state = UploadState::Completed as i32;
         txn.put_if_revision(&upload_key, &completed, Some(upload.revision))?;
+        // WP-D0-13 task 6: a Complete that replaces an existing object hands the version it supersedes to CP-017, as
+        // a PUT publication does (the bucket is unversioned, checked above), in the same commit, its partition head
+        // locked last (SEAM-03 §3.12, OD-MD-06); without it the old version's records (or inline bytes) leak
+        let superseded = current
+            .as_ref()
+            .and_then(|h| <[u8; 16]>::try_from(h.record.current.as_slice()).ok())
+            .and_then(|g| InternalGenerationId::from_bytes(g).ok())
+            .filter(|g| *g != req.generation);
+        if let Some(generation) = superseded {
+            let h = Handoff::Superseded {
+                bucket: req.bucket,
+                key: req.key.clone(),
+                generation,
+            };
+            let ev = gc_handoff::draft(
+                ctx,
+                req.handoff_event_id,
+                req.commit_id,
+                req.committed_at_ns,
+                &h,
+            )
+            .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
+            txn.emit(ev).await?;
+        }
         out = Some((set.version.version_seq, a.total, a.etag));
         Ok(())
     })
