@@ -5274,8 +5274,9 @@ fn part_copy_head(akid: &str, secret: &str, src: &str, dst: &str, range: Option<
 /// UploadPartCopy (S4.6, pilot) decides its source read (`s3:GetObject`) and its part write (the upload's
 /// `s3:PutObject`) separately, in the endpoint's namespace, as CopyObject does. DENY: a non-owner (its source read),
 /// another principal's destination, a key restricted to `s3:GetObject` (its part write), a source bucket of another
-/// namespace (404, byte for byte as a bucket that exists nowhere), a range past the source's end (416 after the
-/// source resolves, before any transfer), and a range of another form (416 before any lookup). None of the first four
+/// namespace (404, byte for byte as a bucket that exists nowhere), a range past the source's end (400 InvalidArgument
+/// after the source resolves, before any transfer, as AWS answers), and a range of another form (400 before any lookup).
+/// None of the first four
 /// resolves the source. PRESERVE: the owner's part copy, whole and with a range inside the source, is authorized and
 /// reaches the EXEC step (the 503 of no storage session in this harness).
 #[test]
@@ -5350,8 +5351,13 @@ fn ct_s3_16_upload_part_copy_decides_source_and_part_separately_in_the_endpoints
     assert_authorized(&a[5], "the owner's whole-source part copy");
     assert_authorized(&a[6], "the owner's part copy of a range inside the source");
     // the golden version is 5 bytes long: byte 5 is past its end
-    assert_refused(&a[7], 416, "InvalidRange", "a range past the source's end");
-    assert_eq!(a[7].code, nv_stx_errors::dm::DM_RANGE_INVALID);
+    assert_refused(
+        &a[7],
+        400,
+        "InvalidArgument",
+        "a range past the source's end",
+    );
+    assert_eq!(a[7].code, s3_codes::S3_COPY_SOURCE_RANGE_INVALID);
     assert_eq!(
         resolve_calls(&d),
         3,
@@ -5370,7 +5376,8 @@ fn ct_s3_16_upload_part_copy_decides_source_and_part_separately_in_the_endpoints
             world().serving_plan(),
             part_copy_head(OWNER_KEY, SECRET, "/own/src", "/own/dst", Some(range)),
         );
-        assert_refused(&a, 416, "InvalidRange", what);
+        assert_refused(&a, 400, "InvalidArgument", what);
+        assert_eq!(a.code, s3_codes::S3_COPY_SOURCE_RANGE_INVALID, "{what}");
         assert_eq!(a.stage, Stage::Parse, "{what}");
         assert!(d.seen.lock().unwrap().is_empty(), "{what}: no META call");
     }
@@ -5441,6 +5448,68 @@ fn ct_s3_16_an_unsigned_copy_source_is_refused_before_any_lookup() {
         copy_head(OWNER_KEY, SECRET, "/own/src", "/own/dst"),
     );
     assert_authorized(&a, "a signed copy source");
+    assert_eq!(resolve_calls(&d), 1);
+}
+
+/// UploadPartCopy's source, range and source condition count only when signed (SEAM-07 INV-S3-02; #1063 review MED-1).
+/// DENY: a validly signed part copy with `x-amz-copy-source`, `x-amz-copy-source-range` or
+/// `x-amz-copy-source-if-match` added after signing (outside `SignedHeaders`, as a proxy could inject it, to name other
+/// bytes or pin another version) is 403 SignatureDoesNotMatch at the op gate, with no credential lookup, no decision
+/// and no resolution. PRESERVE: the same part copy with every header signed is authorized.
+#[test]
+fn ct_s3_16_an_unsigned_part_copy_source_range_or_condition_is_refused_before_any_lookup() {
+    const QUERY: &str = "partNumber=1&uploadId=up_0123456789abcdefghjkmnpqrs";
+    let signed_with = |extra: &[(&str, &str)]| {
+        let mut h = vec![("content-length", "0")];
+        h.extend_from_slice(extra);
+        signed_query_at("PUT", NAME, "/own/dst", QUERY, &h, OWNER_KEY, SECRET, 0)
+    };
+    let source = ("x-amz-copy-source", "/own/src");
+    for (signed, added, what) in [
+        (
+            vec![],
+            "x-amz-copy-source: /own/src\r\n",
+            "an unsigned copy source",
+        ),
+        (
+            vec![source],
+            "x-amz-copy-source-range: bytes=0-4\r\n",
+            "an unsigned copy-source range",
+        ),
+        (
+            vec![source],
+            "x-amz-copy-source-if-match: *\r\n",
+            "an unsigned copy-source condition",
+        ),
+    ] {
+        let mut head = signed_with(&signed);
+        let at = head.len() - 2;
+        head.splice(at..at, added.bytes());
+        let (a, d) = one("p-part-copy-unsigned", world().serving_plan(), head);
+        assert_refused(&a, 403, "SignatureDoesNotMatch", what);
+        assert_eq!(a.code, s3_codes::S3_SIGNATURE_MISMATCH, "{what}");
+        assert_eq!(a.op, Some(S3OperationId::UploadPartCopy), "{what}");
+        assert_eq!(
+            d.calls(double::LOOKUP_CREDENTIAL),
+            0,
+            "{what}: refused before any lookup"
+        );
+        assert_eq!(d.calls(double::READ_POLICY_STATE), 0, "{what}");
+        assert_eq!(resolve_calls(&d), 0, "{what}");
+    }
+    let (a, d) = one(
+        "p-part-copy-signed",
+        world().serving_plan(),
+        signed_with(&[
+            source,
+            ("x-amz-copy-source-range", "bytes=0-4"),
+            ("x-amz-copy-source-if-match", "*"),
+        ]),
+    );
+    assert_authorized(
+        &a,
+        "a part copy with its source, range and condition signed",
+    );
     assert_eq!(resolve_calls(&d), 1);
 }
 
