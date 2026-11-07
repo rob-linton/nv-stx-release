@@ -1198,6 +1198,102 @@ details.con_binding_requested.console_identity=console.example.com
 details.con_binding_requested.requested_groups=01020304050607
 details.con_binding_requested.channel_enabled=true
 
+== kind-con-binding-activated
+hex: 08011210a02a000000000000000000000000002a1882802c22180a14080212106e640000000000000000000000000001100428bf9a89cd818081f11832020801
+hex: 3a1b0a190a106e64000000000000000000000000000112056167656e74420922070a056167656e744a390a14080212106e640000000000000000000000000001
+hex: 120f636f6e736f6c655f62696e64696e671a1063620000000000000000000000000010500a5a020a00980103aa01020a00ba01729280e0026d0a106362000000
+hex: 000000000000000000001012106e63000000000000000000000000001118022210400000000000000000000000000000c0280130013a0301020340015080eebc
+hex: c8065a20000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f6003
+kind=con.binding.activated
+reencode=identical
+schema_version=1
+event_id=a02a000000000000000000000000002a
+kind_code=720898
+stream={}
+stream.scope={}
+stream.scope.kind=2
+stream.scope.node_id=6e640000000000000000000000000001
+stream.stream_kind=4
+occurred_unix_ns=1793000000123456831
+clock={}
+clock.state=1
+source={}
+source.live={}
+source.live.node_id=6e640000000000000000000000000001
+source.live.service=agent
+actor={}
+actor.system={}
+actor.system.service=agent
+target={}
+target.scope={}
+target.scope.kind=2
+target.scope.node_id=6e640000000000000000000000000001
+target.resource_kind=console_binding
+target.resource_id=63620000000000000000000000000010
+action=10
+outcome={}
+outcome.succeeded={}
+claim_class=3
+mode={}
+mode.production={}
+details={}
+details.con_binding_activated={}
+details.con_binding_activated.binding_id=63620000000000000000000000000010
+details.con_binding_activated.claim_id=6e630000000000000000000000000011
+details.con_binding_activated.binding_generation=2
+details.con_binding_activated.console_id=400000000000000000000000000000c0
+details.con_binding_activated.credential_generation=1
+details.con_binding_activated.delegation_revision=1
+details.con_binding_activated.delegated_groups=010203
+details.con_binding_activated.console_role=1
+details.con_binding_activated.credential_not_after=1762604800
+details.con_binding_activated.leaf_sha256=000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f
+details.con_binding_activated.key_epoch=3
+
+== kind-con-binding-removed
+hex: 08011210a02b000000000000000000000000002b1883802c22180a14080212106e640000000000000000000000000001100428c09a89cd818081f11832020801
+hex: 3a1b0a190a106e64000000000000000000000000000112056167656e74420922070a056167656e744a390a14080212106e640000000000000000000000000001
+hex: 120f636f6e736f6c655f62696e64696e671a1063620000000000000000000000000010500a5a020a00980103aa01020a00ba012d9a80e002280a106362000000
+hex: 000000000000000000001012106e63000000000000000000000000001118022001
+kind=con.binding.removed
+reencode=identical
+schema_version=1
+event_id=a02b000000000000000000000000002b
+kind_code=720899
+stream={}
+stream.scope={}
+stream.scope.kind=2
+stream.scope.node_id=6e640000000000000000000000000001
+stream.stream_kind=4
+occurred_unix_ns=1793000000123456832
+clock={}
+clock.state=1
+source={}
+source.live={}
+source.live.node_id=6e640000000000000000000000000001
+source.live.service=agent
+actor={}
+actor.system={}
+actor.system.service=agent
+target={}
+target.scope={}
+target.scope.kind=2
+target.scope.node_id=6e640000000000000000000000000001
+target.resource_kind=console_binding
+target.resource_id=63620000000000000000000000000010
+action=10
+outcome={}
+outcome.succeeded={}
+claim_class=3
+mode={}
+mode.production={}
+details={}
+details.con_binding_removed={}
+details.con_binding_removed.binding_id=63620000000000000000000000000010
+details.con_binding_removed.claim_id=6e630000000000000000000000000011
+details.con_binding_removed.binding_generation=2
+details.con_binding_removed.cause=1
+
 == outcome-failed
 hex: 08011210a00500000000000000000000000000051882801c22180a14080212106e6400000000000000000000000000011004289a9a89cd818081f11832020801
 hex: 3a1d0a1b0a106e64000000000000000000000000000112056167656e741803420d120b18922120e8072a03726f624a340a14080212106e640000000000000000

@@ -353,3 +353,28 @@ requirement    = "A1"
 details_schema = "audit-event.v1.proto#ConBindingRequested"
 owner_seam     = "SEAM-23"
 arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); SEAM-23 §3.4.1, §3.5.1 (console register journals a pending binding)"
+
+# MASTER_PLAN §9.4.19 task 1, slice 3b (nv-stx3's rulings of 7 November 2026): the card redeemed its console_pairing
+# claim and moved the pending 0x8021 binding to active, in the activation batch beside the 0x8020 ConsumedClaim. The
+# actor is the system agent (the poller, not a session); `action` 10 = system.console_bindings.create (the route that
+# began it). The details never carry a certificate, a key, the device code or a nonce.
+[[kind]]
+code           = 0x000B0002
+name           = "con.binding.activated"
+stream         = "node"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#ConBindingActivated"
+owner_seam     = "SEAM-23"
+arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); SEAM-23 §3.4.4, §3.5.1 (redeem moves the same binding to active)"
+
+# MASTER_PLAN §9.4.19 task 1, slice 3b: the card ended a pending binding whose claim failed (denied, expired, consumed,
+# owner conflict, unknown, PoP refused, unsealable or expired locally), in the failure batch beside the failed 0x8023
+# claim. Actor the system agent; `action` 10.
+[[kind]]
+code           = 0x000B0003
+name           = "con.binding.removed"
+stream         = "node"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#ConBindingRemoved"
+owner_seam     = "SEAM-23"
+arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); SEAM-23 §3.5.1 (a pending binding moves to removed)"

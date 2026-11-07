@@ -337,6 +337,76 @@ impl RealConsole {
         assert_eq!(st, 200, "console lookup: {body}");
         json(&body)
     }
+
+    /// The administrator approves `dz` for `fingerprint` with `actions` (§3.4.3).
+    fn approve(&self, token: &str, dz: &str, fingerprint: &str, actions: &[&str]) -> (u16, String) {
+        let body = serde_json::json!({
+            "expected_fingerprint": fingerprint,
+            "delegated_actions": actions,
+            "reason": "e2e",
+        })
+        .to_string();
+        self.ask(format!(
+            "POST /v1/system/device-authorizations/{dz}/approve HTTP/1.1\r\nhost: {NAME}:{}\r\n\
+             authorization: Bearer {token}\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+            self.port,
+            body.len()
+        ))
+    }
+
+    /// The administrator denies `dz` (§3.4.3).
+    fn deny(&self, token: &str, dz: &str) -> (u16, String) {
+        let body = serde_json::json!({"reason": "e2e"}).to_string();
+        self.ask(format!(
+            "POST /v1/system/device-authorizations/{dz}/deny HTTP/1.1\r\nhost: {NAME}:{}\r\n\
+             authorization: Bearer {token}\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+            self.port,
+            body.len()
+        ))
+    }
+
+    /// The console's registry entry for `node`.
+    fn registered_device(&self, token: &str, node: &NodeId) -> (u16, String) {
+        self.ask(format!(
+            "GET /v1/system/registered-devices/{} HTTP/1.1\r\nhost: {NAME}:{}\r\n\
+             authorization: Bearer {token}\r\n\r\n",
+            node.to_text(),
+            self.port
+        ))
+    }
+
+    /// The single pending authorization under `user_code`: its dz text.
+    fn dz_of(&self, token: &str, user_code: &str) -> String {
+        let view = self.lookup(token, user_code);
+        assert_eq!(view["items"].as_array().unwrap().len(), 1, "{view}");
+        view["items"][0]["device_authorization_id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    }
+}
+
+/// The e2e poller: 100 ms units, so the console's 5 s interval is 500 ms.
+const E2E: PollTiming = PollTiming {
+    unit: Duration::from_millis(100),
+    grace: Duration::from_secs(600),
+};
+
+/// Waits up to 30 s for the card's latest `0x8021` of `binding_id` to be `state`.
+fn wait_state(card: &RealCard, binding_id: &str, state: BindingState, console: &RealConsole) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let latest = find_latest(card, binding_id).map(|b| b.state);
+        if latest == Some(state) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the binding is {latest:?}, not {state:?}, after 30 s; console log: {}",
+            console.log()
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 /// A card over a real journal and key store in `d`, claimed, with its node admin's bearer.
@@ -348,6 +418,10 @@ struct RealCard {
 }
 
 fn real_card(d: &Path, last: u8) -> RealCard {
+    real_card_timed(d, last, QUIET)
+}
+
+fn real_card_timed(d: &Path, last: u8, timing: PollTiming) -> RealCard {
     let fj = Arc::new(Mutex::new(FaultJournal {
         store: Store::open_settled(&jdir(d), *node(last).as_bytes()).unwrap(),
         fail_next: false,
@@ -355,13 +429,8 @@ fn real_card(d: &Path, last: u8) -> RealCard {
     }));
     let j: Arc<Mutex<dyn Journal>> = fj.clone();
     let keys = keys_in(d);
-    let console = ConsoleHost::open(
-        Arc::clone(&j),
-        Arc::clone(&keys),
-        Arc::new(FixedEpoch(KEY_EPOCH)),
-        WALL_MS,
-    )
-    .unwrap();
+    let console =
+        open_console(&j, &keys, Arc::new(FixedEpoch(KEY_EPOCH)), WALL_MS, timing).unwrap();
     let host = Arc::new(
         ClaimHost::open(j, node(last), WALL_MS)
             .unwrap()
@@ -678,4 +747,270 @@ fn a_card_pinned_before_a_console_restart_is_accepted_after_it_and_refused_by_an
         store_before,
         "the other console recorded nothing"
     );
+}
+
+/// The card's own view of `binding_id` (`GET /v1/system/console-bindings/{id}` as node.admin).
+fn card_view(card: &RealCard, binding_id: &str) -> serde_json::Value {
+    let req = format!(
+        "GET /v1/system/console-bindings/{binding_id} HTTP/1.1\r\nhost: node\r\nauthorization: {}\r\n\r\n",
+        card.admin
+    );
+    let (st, _, body) = ask_on(&card.host, Authority::Node, req.as_bytes());
+    assert_eq!(st, 200, "card view: {body}");
+    json(&body)
+}
+
+/// The latest `0x8021` of `binding_id` in the card's journal.
+fn latest_binding(card: &RealCard, binding_id: &str) -> ConsoleBinding {
+    find_latest(card, binding_id).unwrap()
+}
+
+fn find_latest(card: &RealCard, binding_id: &str) -> Option<ConsoleBinding> {
+    card.journal
+        .lock()
+        .unwrap()
+        .frames()
+        .iter()
+        .rev()
+        .filter(|f| f.record_type == BINDING_RECORD_TYPE)
+        .filter_map(|f| decode_binding(&f.payload, f.payload_version).ok())
+        .find(|b| b.binding_id.to_text() == binding_id)
+}
+
+/// Slice 3b e2e 1, ALLOW: register against the real console, its administrator approves two groups with the card's
+/// fingerprint, and the card's own poller (100 ms units, so the console's 5 s interval is 500 ms) redeems and
+/// activates. The card's journal after the register's two batches holds exactly [0x8021 active, 0x8020,
+/// con.binding.activated]; the active record's chain is [leaf, CA] with the leaf over the card's MK; the console's
+/// registry shows this node at the same g with credential_generation 1 and the approved groups; the card's view says
+/// `active`, the claim `consumed`. The poller stops (no further redeem; the console's store is unchanged after it).
+#[test]
+fn register_then_admin_approves_then_the_card_activates() {
+    let started = Instant::now();
+    let console = RealConsole::start("approve");
+    let d = tmp("real-approve");
+    let card = real_card_timed(&d.0, 0x34, E2E);
+    let before = card.record_types().len();
+    let (st, out) = card.register(
+        KEY,
+        &register_body(&console.url(), &console.anchor_sha256()),
+    );
+    assert_eq!(st, 202, "{out}\nconsole log: {}", console.log());
+    let v = json(&out);
+    let binding_id = v["binding_id"].as_str().unwrap().to_owned();
+    let user_code = v["user_code"].as_str().unwrap().to_owned();
+    let token = console.admin_token();
+    let dz = console.dz_of(&token, &user_code);
+    let fp = card.fingerprint(0x34);
+
+    // the card polls a pending authorization and journals nothing while it waits
+    std::thread::sleep(Duration::from_millis(1200));
+    assert_eq!(
+        card.record_types().len(),
+        before + 4,
+        "pending: nothing journalled"
+    );
+    assert_eq!(
+        latest_binding(&card, &binding_id).state,
+        BindingState::Pending
+    );
+
+    let (st, body) = console.approve(&token, &dz, &fp, &["observe", "packages"]);
+    assert_eq!(st, 200, "approve: {body}");
+    wait_state(&card, &binding_id, BindingState::Active, &console);
+    assert_eq!(
+        card.record_types()[before..],
+        [
+            BINDING_RECORD_TYPE,
+            CLAIM_RECORD_TYPE,
+            AUDIT_RECORD,
+            CLAIM_RECORD_TYPE,
+            BINDING_RECORD_TYPE,
+            CONSUMED_RECORD_TYPE,
+            AUDIT_RECORD
+        ]
+    );
+    let active = latest_binding(&card, &binding_id);
+    let e = active.established.clone().unwrap();
+    assert_eq!(active.binding_generation, 1);
+    assert_eq!((e.credential_generation, e.delegation_revision), (1, 1));
+    assert_eq!(
+        e.delegated_actions,
+        vec![ActionGroup::Observe, ActionGroup::Packages]
+    );
+    assert_eq!(e.credential_chain.len(), 2);
+    let mk = card.keys.public_key_spki(MK_KEY_NAME).unwrap();
+    assert_eq!(
+        nv_stx_identity::peer_binding::leaf_spki(&e.credential_chain[0]).unwrap(),
+        mk,
+        "the delivered leaf certifies the card's MK"
+    );
+
+    // the console's registry, as its administrator
+    let (st, body) = console.registered_device(&token, &node(0x34));
+    assert_eq!(st, 200, "registered device: {body}");
+    let dev = json(&body);
+    assert_eq!(dev["binding_generation"], 1, "{dev}");
+    assert_eq!(dev["credential_generation"], 1, "{dev}");
+    assert_eq!(dev["fingerprint"], fp.as_str(), "{dev}");
+    assert_eq!(
+        dev["delegated_actions"],
+        serde_json::json!(["observe", "packages"]),
+        "{dev}"
+    );
+
+    // the card's view
+    let view = card_view(&card, &binding_id);
+    assert_eq!(view["state"], "active", "{view}");
+    assert_eq!(view["credential_generation"], "1", "{view}");
+    assert_eq!(view["enrollment"]["state"], "consumed", "{view}");
+    assert_eq!(view["console_identity"], NAME, "{view}");
+
+    // polling stopped: nothing more reaches the console or the journal
+    let n = card.record_types().len();
+    let store = console.store_bytes();
+    std::thread::sleep(Duration::from_millis(1200));
+    assert_eq!(card.record_types().len(), n);
+    assert_eq!(
+        console.store_bytes(),
+        store,
+        "the stopped poller sent nothing"
+    );
+    assert_eq!(card.host.console.as_ref().unwrap().polling(), None);
+    tracing::info!(
+        elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        "console e2e: approve done"
+    );
+}
+
+/// Slice 3b e2e 2, DENY: the console's administrator denies the authorization (`/deny`), and the card's next redeem
+/// gets 403 `CON_AUTHORIZATION_DENIED`: the card journals exactly [0x8021 removed, 0x8023 failed + cause,
+/// con.binding.removed], never a 0x8020, and the view says `removed` with the claim `failed`/`denied`. The console
+/// registers no device for this node. The paired ALLOW is e2e 1 (same console binary and card path, approve instead
+/// of deny).
+#[test]
+fn register_then_admin_denies_then_the_claim_fails() {
+    let console = RealConsole::start("deny-redeem");
+    let d = tmp("real-deny-redeem");
+    let card = real_card_timed(&d.0, 0x35, E2E);
+    let before = card.record_types().len();
+    let (st, out) = card.register(
+        KEY,
+        &register_body(&console.url(), &console.anchor_sha256()),
+    );
+    assert_eq!(st, 202, "{out}\nconsole log: {}", console.log());
+    let v = json(&out);
+    let binding_id = v["binding_id"].as_str().unwrap().to_owned();
+    let token = console.admin_token();
+    let dz = console.dz_of(&token, v["user_code"].as_str().unwrap());
+    let (st, body) = console.deny(&token, &dz);
+    assert_eq!(st, 200, "deny: {body}");
+    wait_state(&card, &binding_id, BindingState::Removed, &console);
+    assert_eq!(
+        card.record_types()[before..],
+        [
+            BINDING_RECORD_TYPE,
+            CLAIM_RECORD_TYPE,
+            AUDIT_RECORD,
+            CLAIM_RECORD_TYPE,
+            BINDING_RECORD_TYPE,
+            CLAIM_RECORD_TYPE,
+            AUDIT_RECORD
+        ]
+    );
+    let claim = card.last_claim();
+    assert_eq!(
+        (claim.state, claim.rev, claim.cause),
+        (ClaimState::Failed, 3, Some(ClaimCause::Denied))
+    );
+    assert_eq!(claim.sealed, None, "the failed claim drops the seal");
+    let removed = latest_binding(&card, &binding_id);
+    assert!(removed.established.is_none() && removed.reservation.is_none());
+    let view = card_view(&card, &binding_id);
+    assert_eq!(view["state"], "removed", "{view}");
+    assert_eq!(view["enrollment"]["state"], "failed", "{view}");
+    assert_eq!(view["enrollment"]["cause"], "denied", "{view}");
+    let (st, body) = console.registered_device(&token, &node(0x35));
+    assert_eq!(st, 404, "a denied card is not registered: {body}");
+    let n = card.record_types().len();
+    std::thread::sleep(Duration::from_millis(1200));
+    assert_eq!(card.record_types().len(), n, "polling stopped");
+}
+
+/// Slice 3b e2e 3, resume across a restart: the first agent (its poller waits hours) registers and the administrator
+/// approves; the console restarts (its device-management CA is re-issued, same key, new serial); a restarted agent
+/// (a later wall clock) resumes the authorized claim and activates it once, at a poll seq above its own clock, so the
+/// console never answers `CON_REPLAY_REJECTED` (the activation is the proof: a refused redeem journals nothing). A
+/// third start finds the claim consumed: no poller, nothing journalled, the console's store unchanged.
+#[test]
+fn resume_after_restart_activates_once() {
+    let mut console = RealConsole::start("resume");
+    let d = tmp("real-resume");
+    let card = real_card(&d.0, 0x36);
+    let before = card.record_types().len();
+    let (st, out) = card.register(
+        KEY,
+        &register_body(&console.url(), &console.anchor_sha256()),
+    );
+    assert_eq!(st, 202, "{out}\nconsole log: {}", console.log());
+    let v = json(&out);
+    let binding_id = v["binding_id"].as_str().unwrap().to_owned();
+    let token = console.admin_token();
+    let dz = console.dz_of(&token, v["user_code"].as_str().unwrap());
+    let (st, body) = console.approve(&token, &dz, &card.fingerprint(0x36), &["observe"]);
+    assert_eq!(st, 200, "approve: {body}");
+    console.restart();
+    assert_eq!(
+        card.record_types().len(),
+        before + 4,
+        "the first agent never polled"
+    );
+
+    let dynj: Arc<Mutex<dyn Journal>> = card.journal.clone();
+    let later = WALL_MS + 60_000;
+    let resumed = Arc::new(
+        open_console(
+            &dynj,
+            &card.keys,
+            Arc::new(FixedEpoch(KEY_EPOCH)),
+            later,
+            E2E,
+        )
+        .unwrap(),
+    );
+    resumed.resume();
+    wait_state(&card, &binding_id, BindingState::Active, &console);
+    assert_eq!(
+        card.record_types()[before + 4..],
+        [BINDING_RECORD_TYPE, CONSUMED_RECORD_TYPE, AUDIT_RECORD]
+    );
+    let e = latest_binding(&card, &binding_id).established.unwrap();
+    assert_eq!(e.credential_generation, 1);
+    assert_eq!(e.delegated_actions, vec![ActionGroup::Observe]);
+    let token = console.admin_token();
+    let (st, body) = console.registered_device(&token, &node(0x36));
+    assert_eq!(st, 200, "{body}");
+    assert_eq!(json(&body)["credential_generation"], 1, "{body}");
+
+    // a third start: the claim is consumed
+    let n = card.record_types().len();
+    let store = console.store_bytes();
+    let third = Arc::new(
+        open_console(
+            &dynj,
+            &card.keys,
+            Arc::new(FixedEpoch(KEY_EPOCH)),
+            later + 60_000,
+            E2E,
+        )
+        .unwrap(),
+    );
+    third.resume();
+    assert_eq!(
+        third.polling(),
+        None,
+        "a consumed claim is never polled again"
+    );
+    std::thread::sleep(Duration::from_millis(1200));
+    assert_eq!(card.record_types().len(), n);
+    assert_eq!(console.store_bytes(), store);
 }

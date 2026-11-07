@@ -124,6 +124,8 @@ fn console_claim_round_trips_and_refuses_rev_0() {
         state: ClaimState::Pending,
         rev: 1,
         sealed: None,
+        issued: None,
+        cause: None,
     };
     let bytes = encode_console_claim(&c).unwrap();
     assert_eq!(decode_console_claim(&bytes, PAYLOAD_VERSION).unwrap(), c);
@@ -153,6 +155,8 @@ fn an_authorized_claim_carries_keys_6_and_7_exactly() {
         state: ClaimState::Authorized,
         rev: 2,
         sealed: Some(sealed.clone()),
+        issued: Some(issued()),
+        cause: None,
     };
     let bytes = encode_console_claim(&c).unwrap();
     assert_eq!(decode_console_claim(&bytes, PAYLOAD_VERSION).unwrap(), c);
@@ -184,4 +188,130 @@ fn an_authorized_claim_carries_keys_6_and_7_exactly() {
             Err(CodecError::Rule(_))
         ));
     }
+}
+
+fn issued() -> IssuedFacts {
+    IssuedFacts {
+        expires_at_unix_ms: 1_762_400_900_000,
+        console_id: ConsoleId::from_bytes(id16(0xC0)).unwrap(),
+        console_role: ConsoleRole::Pdk,
+    }
+}
+
+fn authorized_claim() -> ConsoleClaim {
+    ConsoleClaim {
+        kind: ConsoleClaimKind::ConsolePairing,
+        claim_id: EnrollmentClaimId::from_bytes(id16(0x1B)).unwrap(),
+        binding_id: binding_id(),
+        request_id: RequestId::from_bytes(id16(0x16)).unwrap(),
+        state: ClaimState::Authorized,
+        rev: 2,
+        sealed: Some(SealedSecrets {
+            sealed: vec![0xa5; SEALED_LEN],
+            seal_key_epoch: 1,
+        }),
+        issued: Some(issued()),
+        cause: None,
+    }
+}
+
+/// OQ-3: keys 8-10 exactly in state 2. ALLOW the authorized claim with them; DENY it without them, with them in state
+/// 1, and with key 8 = 0.
+#[test]
+fn keys_8_to_10_are_present_exactly_in_state_2() {
+    let c = authorized_claim();
+    assert_eq!(
+        decode_console_claim(&encode_console_claim(&c).unwrap(), PAYLOAD_VERSION).unwrap(),
+        c
+    );
+    let without = ConsoleClaim {
+        issued: None,
+        ..c.clone()
+    };
+    let pending_with = ConsoleClaim {
+        state: ClaimState::Pending,
+        sealed: None,
+        ..c.clone()
+    };
+    let zero = ConsoleClaim {
+        issued: Some(IssuedFacts {
+            expires_at_unix_ms: 0,
+            ..issued()
+        }),
+        ..c
+    };
+    for bad in [without, pending_with, zero] {
+        assert!(matches!(
+            encode_console_claim(&bad),
+            Err(CodecError::Rule(_))
+        ));
+    }
+}
+
+/// OQ-4: state 3 carries key 11 and nothing sealed. ALLOW every cause round-tripping; DENY state 3 without a cause, a
+/// cause in state 2, and state 3 still carrying the seal.
+#[test]
+fn a_failed_claim_carries_key_11_only() {
+    for cause in ClaimCause::ALL {
+        let c = ConsoleClaim {
+            state: ClaimState::Failed,
+            rev: 3,
+            sealed: None,
+            issued: None,
+            cause: Some(cause),
+            ..authorized_claim()
+        };
+        let back =
+            decode_console_claim(&encode_console_claim(&c).unwrap(), PAYLOAD_VERSION).unwrap();
+        assert_eq!(back, c);
+        assert_eq!(ClaimCause::from_code(cause.code()), Some(cause));
+    }
+    let failed = ConsoleClaim {
+        state: ClaimState::Failed,
+        rev: 3,
+        sealed: None,
+        issued: None,
+        cause: Some(ClaimCause::Denied),
+        ..authorized_claim()
+    };
+    let no_cause = ConsoleClaim {
+        cause: None,
+        ..failed.clone()
+    };
+    let cause_in_2 = ConsoleClaim {
+        cause: Some(ClaimCause::Denied),
+        ..authorized_claim()
+    };
+    let still_sealed = ConsoleClaim {
+        sealed: authorized_claim().sealed,
+        issued: authorized_claim().issued,
+        ..failed
+    };
+    for bad in [no_cause, cause_in_2, still_sealed] {
+        assert!(matches!(
+            encode_console_claim(&bad),
+            Err(CodecError::Rule(_))
+        ));
+    }
+    assert_eq!(ClaimCause::from_code(0), None);
+    assert_eq!(ClaimCause::from_code(9), None);
+}
+
+/// The 0x8020 codec: ALLOW a round trip; DENY a payload version 2 of the same bytes.
+#[test]
+fn a_consumed_claim_round_trips() {
+    let c = ConsumedClaim {
+        claim_id: EnrollmentClaimId::from_bytes(id16(0x1B)).unwrap(),
+        kind: ConsoleClaimKind::ConsolePairing,
+        request_key: [0x5a; 32],
+        console_id: ConsoleId::from_bytes(id16(0xC0)).unwrap(),
+        consumed_at: 42,
+        prune_not_before: 1_762_487_300,
+    };
+    let bytes = encode_consumed_claim(&c).unwrap();
+    assert_eq!(decode_consumed_claim(&bytes, PAYLOAD_VERSION).unwrap(), c);
+    assert_eq!(
+        decode_consumed_claim(&bytes, 2),
+        Err(CodecError::UnknownPayloadVersion(2))
+    );
 }

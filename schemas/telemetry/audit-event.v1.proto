@@ -292,6 +292,8 @@ message AuditDetails {
     MgtLoginRefused mgt_session_login_throttled = 458759;             // 0x00070007, SEAM-14 (held here)
     IoObjectPublished io_object_published = 131073;                   // 0x00020001, SEAM-05 (0.15)
     ConBindingRequested con_binding_requested = 720897;               // 0x000B0001, SEAM-23
+    ConBindingActivated con_binding_activated = 720898;               // 0x000B0002, SEAM-23
+    ConBindingRemoved con_binding_removed = 720899;                   // 0x000B0003, SEAM-23
     TelAuditReserveTierChanged tel_audit_reserve_tier_changed = 786433; // 0x000C0001, SEAM-18
     RpcRequestRejected rpc_request_rejected = 983041;                 // 0x000F0001, SEAM-08 (0.15)
   }
@@ -364,6 +366,33 @@ message ConBindingRequested {
   bytes requested_groups = 6;                   // 0-8 B, one byte per SEAM-23 §3.5.3 code (1-8), strictly ascending:
                                                 // the card-side ceiling (0x8021 key 12)
   bool channel_enabled = 7;                     // 0x8021 key 15
+}
+
+// con.binding.activated: the card redeemed its console_pairing claim and moved the pending binding to active, in one
+// batch with the 0x8020 ConsumedClaim (SEAM-23 §3.4.4, §3.5.1). Never a certificate, a key, the device code or a nonce.
+message ConBindingActivated {
+  bytes binding_id = 1;                         // 16 B, the 0x8021 binding_id (cb)
+  bytes claim_id = 2;                           // 16 B, the consumed 0x8023 claim_id (nc)
+  uint64 binding_generation = 3;                // >= 1 (0x8021 key 6)
+  bytes console_id = 4;                         // 16 B, the console's ConsoleId (0x8021 key 5)
+  uint64 credential_generation = 5;             // >= 1 (0x8021 key 7)
+  uint64 delegation_revision = 6;               // >= 1 (0x8021 key 13)
+  bytes delegated_groups = 7;                   // 0-8 B, one byte per SEAM-23 §3.5.3 code (1-8), strictly ascending
+                                                // (0x8021 key 11)
+  uint32 console_role = 8;                      // 0 production, 1 pdk (0x8021 key 16)
+  bool role_changed = 9;                        // the success body's role differs from the 201's
+  uint64 credential_not_after = 10;             // >= 1, Unix seconds, the leaf's notAfter (0x8021 key 10)
+  bytes leaf_sha256 = 11;                       // 32 B, SHA-256 of the credential leaf's DER
+  uint64 key_epoch = 12;                        // >= 1, the MK KeyEpoch at activation (0x8021 key 8)
+}
+
+// con.binding.removed: the card ended a pending binding whose console_pairing claim failed, in one batch with the
+// failed 0x8023 claim (SEAM-23 §3.5.1).
+message ConBindingRemoved {
+  bytes binding_id = 1;                         // 16 B, the 0x8021 binding_id (cb)
+  bytes claim_id = 2;                           // 16 B, the failed 0x8023 claim_id (nc)
+  uint64 binding_generation = 3;                // >= 1 (0x8021 key 6)
+  uint32 cause = 4;                             // 1-8, the 0x8023 key 11 claim-cause code
 }
 
 // --- SEAM-18 members ---

@@ -411,6 +411,31 @@ impl Flat {
                     f.b(&format!("{p}requested_groups"), &x.requested_groups);
                     f.t(&format!("{p}channel_enabled"), x.channel_enabled);
                 }
+                Some(Details::ConBindingActivated(x)) => {
+                    let p = f.m("details.con_binding_activated");
+                    f.b(&format!("{p}binding_id"), &x.binding_id);
+                    f.b(&format!("{p}claim_id"), &x.claim_id);
+                    f.u(&format!("{p}binding_generation"), x.binding_generation);
+                    f.b(&format!("{p}console_id"), &x.console_id);
+                    f.u(
+                        &format!("{p}credential_generation"),
+                        x.credential_generation,
+                    );
+                    f.u(&format!("{p}delegation_revision"), x.delegation_revision);
+                    f.b(&format!("{p}delegated_groups"), &x.delegated_groups);
+                    f.u(&format!("{p}console_role"), u64::from(x.console_role));
+                    f.t(&format!("{p}role_changed"), x.role_changed);
+                    f.u(&format!("{p}credential_not_after"), x.credential_not_after);
+                    f.b(&format!("{p}leaf_sha256"), &x.leaf_sha256);
+                    f.u(&format!("{p}key_epoch"), x.key_epoch);
+                }
+                Some(Details::ConBindingRemoved(x)) => {
+                    let p = f.m("details.con_binding_removed");
+                    f.b(&format!("{p}binding_id"), &x.binding_id);
+                    f.b(&format!("{p}claim_id"), &x.claim_id);
+                    f.u(&format!("{p}binding_generation"), x.binding_generation);
+                    f.u(&format!("{p}cause"), u64::from(x.cause));
+                }
                 Some(Details::TelAuditReserveTierChanged(x)) => {
                     let p = f.m("details.tel_audit_reserve_tier_changed");
                     f.e(&format!("{p}from_tier"), x.from_tier);

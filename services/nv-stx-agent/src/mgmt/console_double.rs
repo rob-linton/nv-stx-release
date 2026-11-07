@@ -1,8 +1,13 @@
-//! Test only: a console double that speaks the SEAM-23 §3.4.2 device-authorization create over `tls.console` (owner
-//! ruling G6 of 7 November 2026: nv-stx-console's own route still speaks the interim body, so slice 2a tests against
-//! this double). It runs on its own thread and runtime, on an ephemeral loopback port, with a self-signed
-//! `console-tls-v1` leaf issued from a temporary key store. It counts TCP connections, records every request that got
-//! past the handshake, and answers from a [`Script`].
+//! Test only: a console double that speaks the SEAM-23 §3.4.2 device-authorization create and the §3.4.4 redeem over
+//! `tls.console` (owner ruling G6 of 7 November 2026: nv-stx-console's own route still speaks the interim body, so
+//! slice 2a tests against this double). It runs on its own thread and runtime, on an ephemeral loopback port, with a
+//! self-signed `console-tls-v1` leaf issued from a temporary key store. It counts TCP connections, records every
+//! request that got past the handshake, and answers a create from a [`Script`] and a redeem from a [`Redeem`] queue.
+//!
+//! A redeem is checked as the console checks it (enroll.rs): the device code, then the MK proof over
+//! `redeem_digest(dz, nonce, poll_seq)` under the SPKI of the create's CSR, then `poll_seq` strictly above the last
+//! accepted one (`CON_REPLAY_REJECTED`). A `200` carries a real management credential from the double's own
+//! device-management CA ([`Pki`]), optionally broken by a [`Tweak`].
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -11,26 +16,34 @@
     clippy::arithmetic_side_effects
 )]
 
+use std::collections::VecDeque;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use nv_stx_identity::cert::{IssueTime, MgmtSan, issue_console_tls_cert};
+use aws_lc_rs::signature::{ECDSA_P256_SHA256_ASN1, UnparsedPublicKey};
+use nv_stx_identity::cert::{
+    CREDENTIAL_SIG_ALG, CredentialRequest, IssueTime, MGMT_CREDENTIAL_TTL_S, MgmtSan,
+    enrollment_csr_spki, issue_console_tls_cert, issue_device_mgmt_ca, issue_mgmt_credential,
+    redeem_digest,
+};
 use nv_stx_identity::keystore::{FileKeyStore, ServiceKeyStore};
 use nv_stx_identity::node::MK_KEY_NAME;
 use nv_stx_identity::peer_binding::leaf_spki_sha256;
 use nv_stx_identity::tls::console::ConsolePin;
 use nv_stx_identity::tls::mgmt::KeyStoreTlsKey;
+use nv_stx_mgmt_api::meta::Rfc3339Millis;
 use nv_stx_net::tls::{NodeCertSource, ServerIdentity, TlsPolicyId, server_config};
 use nv_stx_package::sha256;
-use nv_stx_types::id::{ConsoleId, DeviceAuthorizationId};
+use nv_stx_types::id::{ConsoleId, DeviceAuthorizationId, NodeId};
 use rustls::sign::CertifiedKey;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_rustls::TlsAcceptor;
 
 use super::console::KeyEpochs;
+use super::console_contact::{b64, unb64};
 use crate::identity_floors::Keys;
 
 /// The device code every scripted `201` carries (distinctive bytes, so a leak is findable in raw journal bytes).
@@ -90,7 +103,7 @@ pub(crate) fn device_code_b64url() -> String {
     out
 }
 
-/// How the double answers the next request.
+/// How the double answers the next create.
 #[derive(Clone, Debug)]
 pub(crate) enum Script {
     /// A `201`, its `binding_generation` the request's `binding_floor` + 1 + `g_delta`; `identity` replaces the echoed
@@ -117,6 +130,244 @@ impl Script {
     }
 }
 
+/// How the double answers a redeem that passed its code, proof and seq checks.
+#[derive(Clone, Debug)]
+pub(crate) enum Redeem {
+    /// A problem document with this status and `detail_code`.
+    Problem { status: u16, detail_code: String },
+    /// The concealed `404`: a problem document with no `detail_code`.
+    Concealed,
+    /// A `200` with a credential for the last create, varied by the tweak.
+    Approve(Tweak),
+    /// These exact response bytes.
+    Raw(Vec<u8>),
+}
+
+impl Redeem {
+    /// `CON_AUTHORIZATION_PENDING`, the double's default answer.
+    pub(crate) fn pending() -> Self {
+        Self::problem(400, "CON_AUTHORIZATION_PENDING")
+    }
+
+    /// A problem with `status` and `detail_code`.
+    pub(crate) fn problem(status: u16, detail_code: &str) -> Self {
+        Redeem::Problem {
+            status,
+            detail_code: detail_code.to_owned(),
+        }
+    }
+}
+
+/// One way to vary (or break) a `200` (slice-3 plan §8, "Credential"). Every broken chain is a legitimate issuance for
+/// something else, since the issuer checks its own output.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Tweak {
+    /// The conforming `200`.
+    Good,
+    /// `binding_generation` = g + the delta (the chain stays for g).
+    BodyG(i64),
+    /// A chain issued for another node.
+    ChainOtherNode,
+    /// A chain issued for g + 1.
+    ChainOtherG,
+    /// A chain issued over another P-256 key than the MK.
+    ChainOtherSpki,
+    /// The leaf of CA 1 with the certificate of CA 2.
+    LeafOtherCa,
+    /// `[CA, leaf]`.
+    Reversed,
+    /// `[leaf]` only.
+    Single,
+    /// A leaf issued 8 days before the double's issue time (the TTL is 7 days).
+    Expired,
+    /// `credential_not_after` one second after the leaf's.
+    NotAfterMismatch,
+    /// The desired-state key is the CA's.
+    DesiredIsCa,
+    /// The desired-state key is the MK.
+    DesiredIsMk,
+    /// A delegated action outside the default ceiling (`transfer`).
+    OutsideCeiling,
+    /// A delegated action that is no §3.5.3 name.
+    UnknownGroup,
+    /// `channel_url` on another origin.
+    ChannelOffOrigin,
+    /// `console_identity` of another console (the chain stays for this one).
+    WrongIdentity,
+    /// `console_id` of another console.
+    WrongConsoleId,
+    /// A member the §3.4.4 table does not have.
+    UnknownField,
+    /// `console_role` `production` (the `201` said `pdk`): accepted, and audited as a change.
+    RoleProduction,
+}
+
+/// What the double saw in the last create: what a redeem is checked and answered against.
+#[derive(Clone, Debug)]
+pub(crate) struct CreateSeen {
+    pub(crate) nonce: [u8; 32],
+    pub(crate) mk_spki: Vec<u8>,
+    pub(crate) node_id: NodeId,
+    pub(crate) g: u64,
+    pub(crate) identity: String,
+}
+
+/// One redeem the double received, and what its checks found.
+#[derive(Clone, Debug)]
+pub(crate) struct RedeemSeen {
+    pub(crate) seq: u64,
+    pub(crate) code_ok: bool,
+    pub(crate) pop_ok: bool,
+    pub(crate) at: Instant,
+}
+
+/// The double's device-management PKI: two CA keys, a desired-state key and a stranger's P-256 key, in one store.
+pub(crate) struct Pki {
+    keys: Arc<dyn ServiceKeyStore + Send + Sync>,
+}
+
+impl Pki {
+    /// A fresh PKI in `dir` (created).
+    pub(crate) fn create(dir: &Path) -> Self {
+        let s = FileKeyStore::create(dir).unwrap();
+        for k in ["ca1", "ca2", "desired", "stranger"] {
+            s.generate(k).unwrap();
+        }
+        Self { keys: Arc::new(s) }
+    }
+
+    /// The SPKI DER of key `name`.
+    pub(crate) fn spki(&self, name: &str) -> Vec<u8> {
+        self.keys.public_key_spki(name).unwrap()
+    }
+
+    fn ca(&self, ca: &str, at: u64) -> Vec<u8> {
+        let cid = ConsoleId::from_bytes(CONSOLE).unwrap();
+        issue_device_mgmt_ca(self.keys.as_ref(), ca, &cid, IssueTime(at))
+            .unwrap()
+            .as_ref()
+            .to_vec()
+    }
+
+    /// `[leaf, CA]` from CA `ca` over `spki`, for `identity`, `node` and `g`, issued at `at`.
+    pub(crate) fn issue(
+        &self,
+        ca: &str,
+        spki: &[u8],
+        identity: &str,
+        node: &NodeId,
+        g: u64,
+        at: u64,
+    ) -> Vec<Vec<u8>> {
+        let cid = ConsoleId::from_bytes(CONSOLE).unwrap();
+        let ca_cert = issue_device_mgmt_ca(self.keys.as_ref(), ca, &cid, IssueTime(at)).unwrap();
+        let c = issue_mgmt_credential(
+            self.keys.as_ref(),
+            ca,
+            &ca_cert,
+            &cid,
+            &CredentialRequest {
+                mk_spki: spki,
+                console_identity: identity,
+                node_id: node,
+                binding_generation: g,
+            },
+            IssueTime(at),
+        )
+        .unwrap();
+        c.chain.iter().map(|d| d.as_ref().to_vec()).collect()
+    }
+
+    /// The §3.4.4 `200` body for `seen`, as a console at `https://localhost:<port>` answers it at `at`, varied by `t`.
+    pub(crate) fn redeemed_body(&self, seen: &CreateSeen, port: u16, t: Tweak, at: u64) -> Vec<u8> {
+        let other_node =
+            NodeId::from_bytes([0x40, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xee]).unwrap();
+        let node = if t == Tweak::ChainOtherNode {
+            other_node
+        } else {
+            seen.node_id
+        };
+        let cg = if t == Tweak::ChainOtherG {
+            seen.g + 1
+        } else {
+            seen.g
+        };
+        let spki = if t == Tweak::ChainOtherSpki {
+            self.spki("stranger")
+        } else {
+            seen.mk_spki.clone()
+        };
+        let at = if t == Tweak::Expired {
+            at - 8 * 86_400
+        } else {
+            at
+        };
+        let mut chain = self.issue("ca1", &spki, &seen.identity, &node, cg, at);
+        match t {
+            Tweak::LeafOtherCa => chain[1] = self.ca("ca2", at),
+            Tweak::Reversed => chain.swap(0, 1),
+            Tweak::Single => chain.truncate(1),
+            _ => {}
+        }
+        let mut not_after = at + MGMT_CREDENTIAL_TTL_S;
+        if t == Tweak::NotAfterMismatch {
+            not_after += 1;
+        }
+        let desired = match t {
+            Tweak::DesiredIsCa => self.spki("ca1"),
+            Tweak::DesiredIsMk => seen.mk_spki.clone(),
+            _ => self.spki("desired"),
+        };
+        let delegated = match t {
+            Tweak::OutsideCeiling => vec!["observe", "transfer"],
+            Tweak::UnknownGroup => vec!["observe", "bogus"],
+            _ => vec!["observe", "packages"],
+        };
+        let origin = if t == Tweak::ChannelOffOrigin {
+            "https://evil.test".to_owned()
+        } else {
+            format!("https://localhost:{port}")
+        };
+        let console_id = if t == Tweak::WrongConsoleId {
+            ConsoleId::from_bytes([0x40, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xc1]).unwrap()
+        } else {
+            ConsoleId::from_bytes(CONSOLE).unwrap()
+        };
+        let mut v = serde_json::json!({
+            "console_id": console_id.to_text(),
+            "console_identity": if t == Tweak::WrongIdentity { "other.test" } else { seen.identity.as_str() },
+            "console_role": if t == Tweak::RoleProduction { "production" } else { "pdk" },
+            "binding_generation": match t {
+                Tweak::BodyG(d) => u64::try_from(i128::from(seen.g) + i128::from(d)).unwrap_or(0),
+                _ => seen.g,
+            },
+            "credential_generation": 1,
+            "delegation_revision": 1,
+            "delegated_actions": delegated,
+            "credential_chain_der_b64": chain.iter().map(|c| b64(c)).collect::<Vec<_>>(),
+            "credential_not_after": Rfc3339Millis::from_unix_millis(not_after * 1000).unwrap().as_str(),
+            "desired_state_key_spki_b64": b64(&desired),
+            "alg": {"credential_sig": CREDENTIAL_SIG_ALG, "desired_state_sig": "ecdsa-p256-sha256"},
+            "channel_url": format!("{origin}/v1/system/registered-devices/{}/channel", seen.node_id.to_text()),
+            "channel_params": {},
+        });
+        if t == Tweak::UnknownField {
+            v["extra"] = serde_json::json!(1);
+        }
+        serde_json::to_vec(&v).unwrap()
+    }
+}
+
+struct RedeemState {
+    queue: VecDeque<Redeem>,
+    default: Redeem,
+    created: Option<CreateSeen>,
+    last_seq: u64,
+    seen: Vec<RedeemSeen>,
+    issue_at: u64,
+    expires_in: u32,
+}
+
 #[derive(Debug)]
 struct Fixed(Arc<CertifiedKey>);
 impl NodeCertSource for Fixed {
@@ -141,6 +392,7 @@ pub(crate) struct Double {
     script: Arc<Mutex<Script>>,
     /// How long the double waits after a request before it answers.
     delay: Arc<Mutex<Duration>>,
+    redeem: Arc<Mutex<RedeemState>>,
     _dir: TmpDir,
 }
 
@@ -184,11 +436,22 @@ impl Double {
         let requests = Arc::new(Mutex::new(Vec::new()));
         let script = Arc::new(Mutex::new(Script::created()));
         let delay = Arc::new(Mutex::new(Duration::ZERO));
-        let (c, r, s, dl) = (
+        let pki = Arc::new(Pki::create(&dir.join("pki")));
+        let redeem = Arc::new(Mutex::new(RedeemState {
+            queue: VecDeque::new(),
+            default: Redeem::pending(),
+            created: None,
+            last_seq: 0,
+            seen: Vec::new(),
+            issue_at: now_s(),
+            expires_in: 900,
+        }));
+        let (c, r, s, dl, rd) = (
             Arc::clone(&connections),
             Arc::clone(&requests),
             Arc::clone(&script),
             Arc::clone(&delay),
+            Arc::clone(&redeem),
         );
         std::thread::spawn(move || {
             let rt = tokio::runtime::Builder::new_current_thread()
@@ -202,19 +465,25 @@ impl Double {
                         return;
                     };
                     c.fetch_add(1, Ordering::SeqCst);
-                    let (acceptor, r, s, dl) = (
+                    let (acceptor, r, s, dl, rd, pki) = (
                         acceptor.clone(),
                         Arc::clone(&r),
                         Arc::clone(&s),
                         Arc::clone(&dl),
+                        Arc::clone(&rd),
+                        Arc::clone(&pki),
                     );
                     tokio::spawn(async move {
                         let Ok(mut tls) = acceptor.accept(tcp).await else {
                             return; // a refused handshake: nothing recorded
                         };
                         let req = read_request(&mut tls).await;
-                        let script = s.lock().unwrap().clone();
-                        let resp = answer(&script, &req, port);
+                        let resp = if is_redeem(&req) {
+                            answer_redeem(&mut rd.lock().unwrap(), &pki, &req, port)
+                        } else {
+                            let script = s.lock().unwrap().clone();
+                            answer(&script, &req, port, &mut rd.lock().unwrap())
+                        };
                         r.lock().unwrap().push(req);
                         let wait = *dl.lock().unwrap();
                         if !wait.is_zero() {
@@ -233,6 +502,7 @@ impl Double {
             requests,
             script,
             delay,
+            redeem,
             _dir: TmpDir(dir),
         }
     }
@@ -271,9 +541,39 @@ impl Double {
         }
     }
 
-    /// Answers the next requests with `s`.
+    /// Answers the next creates with `s`.
     pub(crate) fn set(&self, s: Script) {
         *self.script.lock().unwrap() = s;
+    }
+
+    /// Answers every redeem not queued with `r` (default: pending).
+    pub(crate) fn set_redeem(&self, r: Redeem) {
+        self.redeem.lock().unwrap().default = r;
+    }
+
+    /// Answers the next accepted redeem with `r`, before the default.
+    pub(crate) fn queue_redeem(&self, r: Redeem) {
+        self.redeem.lock().unwrap().queue.push_back(r);
+    }
+
+    /// The `expires_in` of the next `201`s (default 900).
+    pub(crate) fn set_expires_in(&self, s: u32) {
+        self.redeem.lock().unwrap().expires_in = s;
+    }
+
+    /// The issue time of the credentials the double delivers (default: the system clock at start).
+    pub(crate) fn set_issue_at(&self, s: u64) {
+        self.redeem.lock().unwrap().issue_at = s;
+    }
+
+    /// The redeems received so far.
+    pub(crate) fn redeems(&self) -> Vec<RedeemSeen> {
+        self.redeem.lock().unwrap().seen.clone()
+    }
+
+    /// The last create the double answered `201`.
+    pub(crate) fn created(&self) -> Option<CreateSeen> {
+        self.redeem.lock().unwrap().created.clone()
     }
 
     /// TCP connections accepted so far.
@@ -325,31 +625,45 @@ fn http(status: u16, reason: &str, body: &[u8]) -> Vec<u8> {
     out
 }
 
-fn answer(script: &Script, req: &[u8], port: u16) -> Vec<u8> {
+fn problem(status: u16, detail_code: Option<&str>) -> Vec<u8> {
+    let mut body = serde_json::json!({
+        "type": "about:blank",
+        "title": "Refused",
+        "status": status,
+        "code": "state_conflict",
+        "detail": "scripted",
+        "request_id": "rq_double",
+    });
+    if let Some(d) = detail_code {
+        body["detail_code"] = serde_json::json!(d);
+    }
+    http(status, "Refused", &serde_json::to_vec(&body).unwrap())
+}
+
+fn body_of(req: &[u8]) -> serde_json::Value {
+    let at = req.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+    serde_json::from_slice(&req[at + 4..]).unwrap_or(serde_json::Value::Null)
+}
+
+fn is_redeem(req: &[u8]) -> bool {
+    let line_end = req.windows(2).position(|w| w == b"\r\n").unwrap_or(0);
+    let line = String::from_utf8_lossy(&req[..line_end]);
+    line.starts_with("POST /v1/system/device-authorizations/") && line.contains("/redeem ")
+}
+
+fn answer(script: &Script, req: &[u8], port: u16, rd: &mut RedeemState) -> Vec<u8> {
     match script {
         Script::Raw(b) => b.clone(),
         Script::Problem {
             status,
             detail_code,
-        } => {
-            let body = serde_json::json!({
-                "type": "about:blank",
-                "title": "Refused",
-                "status": status,
-                "code": "state_conflict",
-                "detail_code": detail_code,
-                "detail": "scripted",
-                "request_id": "rq_double",
-            });
-            http(*status, "Refused", &serde_json::to_vec(&body).unwrap())
-        }
+        } => problem(*status, Some(detail_code)),
         Script::Created {
             g_delta,
             identity,
             verification_uri,
         } => {
-            let at = req.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
-            let v: serde_json::Value = serde_json::from_slice(&req[at + 4..]).unwrap();
+            let v = body_of(req);
             let floor = v["binding_floor"].as_u64().unwrap();
             let g = i128::from(floor) + 1 + i128::from(*g_delta);
             let identity = identity
@@ -358,12 +672,36 @@ fn answer(script: &Script, req: &[u8], port: u16) -> Vec<u8> {
             let uri = verification_uri
                 .clone()
                 .unwrap_or_else(|| format!("https://localhost:{port}/device"));
+            // what a redeem is checked against; console_contact's own tests send a placeholder CSR, so a create
+            // whose CSR or nonce does not parse records nothing (and any redeem after it fails the PoP check)
+            let nonce = v["request_nonce_b64"]
+                .as_str()
+                .and_then(unb64)
+                .and_then(|n| <[u8; 32]>::try_from(n).ok());
+            let spki = v["csr_der_b64"]
+                .as_str()
+                .and_then(unb64)
+                .and_then(|c| enrollment_csr_spki(&c).map(|s| s.to_vec()));
+            let node_id = v["node_id"]
+                .as_str()
+                .and_then(|n| NodeId::parse_text(n).ok());
+            rd.created = match (nonce, spki, node_id) {
+                (Some(nonce), Some(mk_spki), Some(node_id)) => Some(CreateSeen {
+                    nonce,
+                    mk_spki,
+                    node_id,
+                    g: u64::try_from(g).unwrap_or(0),
+                    identity: identity.clone(),
+                }),
+                _ => None,
+            };
+            rd.last_seq = 0;
             let body = serde_json::json!({
                 "device_authorization_id": DeviceAuthorizationId::from_bytes(DZ).unwrap().to_text(),
                 "user_code": USER_CODE,
                 "verification_uri": uri,
                 "verification_uri_complete": format!("{uri}?user_code={USER_CODE}"),
-                "expires_in": 900,
+                "expires_in": rd.expires_in,
                 "interval": 5,
                 "device_code": device_code_b64url(),
                 "console_id": ConsoleId::from_bytes(CONSOLE).unwrap().to_text(),
@@ -373,5 +711,54 @@ fn answer(script: &Script, req: &[u8], port: u16) -> Vec<u8> {
             });
             http(201, "Created", &serde_json::to_vec(&body).unwrap())
         }
+    }
+}
+
+fn answer_redeem(rd: &mut RedeemState, pki: &Pki, req: &[u8], port: u16) -> Vec<u8> {
+    let v = body_of(req);
+    let seq = v["poll_seq"].as_u64().unwrap_or(0);
+    let Some(created) = rd.created.clone() else {
+        return problem(404, None);
+    };
+    let code_ok = v["device_code"].as_str() == Some(device_code_b64url().as_str());
+    let digest = redeem_digest(&DZ, &created.nonce, seq);
+    let pop_ok = v["pop"]["alg"].as_str() == Some("ecdsa-p256-sha256")
+        && v["pop"]["sig_b64"]
+            .as_str()
+            .and_then(unb64)
+            .is_some_and(|sig| {
+                UnparsedPublicKey::new(&ECDSA_P256_SHA256_ASN1, &created.mk_spki[26..])
+                    .verify(&digest, &sig)
+                    .is_ok()
+            });
+    rd.seen.push(RedeemSeen {
+        seq,
+        code_ok,
+        pop_ok,
+        at: Instant::now(),
+    });
+    if !code_ok {
+        return problem(404, None);
+    }
+    if !pop_ok {
+        return problem(401, Some("ID_KEY_POSSESSION_FAILED"));
+    }
+    if seq <= rd.last_seq {
+        return problem(400, Some("CON_REPLAY_REJECTED"));
+    }
+    rd.last_seq = seq;
+    let next = rd.queue.pop_front().unwrap_or_else(|| rd.default.clone());
+    match next {
+        Redeem::Problem {
+            status,
+            detail_code,
+        } => problem(status, Some(&detail_code)),
+        Redeem::Concealed => problem(404, None),
+        Redeem::Raw(b) => b,
+        Redeem::Approve(t) => http(
+            200,
+            "OK",
+            &pki.redeemed_body(&created, port, t, rd.issue_at),
+        ),
     }
 }

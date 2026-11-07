@@ -138,7 +138,60 @@ fn card(d: &Path, last: u8, claim: bool) -> (Card, String, String) {
     card_with(d, last, claim, Double::localhost("card"))
 }
 
+/// The long-lived runtime the console store's redeem poller runs on (a request's `rt()` is dropped after it).
+fn fixture_rt() -> &'static tokio::runtime::Runtime {
+    static RT: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
+    RT.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap()
+    })
+}
+
+/// A poller that never sends within a test (the first poll waits five hours): the slice-2a tests' timing.
+const QUIET: PollTiming = PollTiming {
+    unit: std::time::Duration::from_secs(3600),
+    grace: std::time::Duration::from_secs(600),
+};
+
+/// A poller in milliseconds: 4 ms units (the first poll after 20 ms), a 300 ms grace.
+const FAST: PollTiming = PollTiming {
+    unit: std::time::Duration::from_millis(4),
+    grace: std::time::Duration::from_millis(300),
+};
+
+/// A console store over `j` on the fixture runtime.
+fn open_console(
+    j: &Arc<Mutex<dyn Journal>>,
+    keys: &Keys,
+    epochs: Arc<dyn KeyEpochs>,
+    wall_ms: u64,
+    timing: PollTiming,
+) -> Result<ConsoleHost, ConsoleOpenError> {
+    ConsoleHost::open(
+        Arc::clone(j),
+        Arc::clone(keys),
+        epochs,
+        wall_ms,
+        fixture_rt().handle().clone(),
+        timing,
+    )
+}
+
 fn card_with(d: &Path, last: u8, claim: bool, double: Double) -> (Card, String, String) {
+    card_timed(d, last, claim, double, QUIET, WALL_MS)
+}
+
+fn card_timed(
+    d: &Path,
+    last: u8,
+    claim: bool,
+    double: Double,
+    timing: PollTiming,
+    wall_ms: u64,
+) -> (Card, String, String) {
     let fj = Arc::new(Mutex::new(FaultJournal {
         store: Store::open_settled(&jdir(d), *node(last).as_bytes()).unwrap(),
         fail_next: false,
@@ -146,15 +199,10 @@ fn card_with(d: &Path, last: u8, claim: bool, double: Double) -> (Card, String, 
     }));
     let j: Arc<Mutex<dyn Journal>> = fj.clone();
     let keys = keys_in(d);
-    let console = ConsoleHost::open(
-        Arc::clone(&j),
-        Arc::clone(&keys),
-        Arc::new(FixedEpoch(KEY_EPOCH)),
-        WALL_MS,
-    )
-    .unwrap();
+    let console =
+        open_console(&j, &keys, Arc::new(FixedEpoch(KEY_EPOCH)), wall_ms, timing).unwrap();
     let host = Arc::new(
-        ClaimHost::open(j, node(last), WALL_MS)
+        ClaimHost::open(j, node(last), wall_ms)
             .unwrap()
             .0
             .with_console(Some(Arc::new(console))),
@@ -518,11 +566,12 @@ fn register_journals_two_batches_and_answers_202() {
 /// `floor`, and the admin logs in.
 fn regression_reopen(c: &Card, last: u8, floor: u64) {
     let dynj: Arc<Mutex<dyn Journal>> = c.journal.clone();
-    let console = ConsoleHost::open(
-        Arc::clone(&dynj),
-        Arc::clone(&c.keys),
+    let console = open_console(
+        &dynj,
+        &c.keys,
         Arc::new(FixedEpoch(KEY_EPOCH)),
         WALL_MS,
+        QUIET,
     )
     .unwrap();
     assert_eq!(console.floor(), floor);
@@ -1245,6 +1294,8 @@ fn a_persist_failure_is_503_and_a_restart_continues_the_floor() {
         let (status, _, body) = post(&c, &admin, "ik_console_register_0004", &c.body());
         assert_eq!(status, 202, "{body}");
         assert_eq!(json(&body)["binding_generation"], "3");
+        // the process exits: its (quiet) redeem poller goes with it and releases the journal's lock
+        c.host.console.as_ref().unwrap().stop_polling();
     }
     // restart: a new store and console host over the same directory fold the durable maximum (3)
     let (c, _, _) = card(&d.0, 14, false);
@@ -1271,7 +1322,7 @@ fn an_undecodable_binding_fails_the_open_closed() {
         .unwrap();
     let j: Arc<Mutex<dyn Journal>> = Arc::new(Mutex::new(s));
     assert!(matches!(
-        ConsoleHost::open(j, keys_in(&d.0), Arc::new(FixedEpoch(1)), WALL_MS),
+        open_console(&j, &keys_in(&d.0), Arc::new(FixedEpoch(1)), WALL_MS, QUIET),
         Err(ConsoleOpenError::Undecodable)
     ));
 }
@@ -1288,13 +1339,7 @@ fn an_unreadable_key_epoch_sends_nothing() {
     let d = tmp("no-epoch");
     let (c, admin, _) = card(&d.0, 16, true);
     let dynj: Arc<Mutex<dyn Journal>> = c.journal.clone();
-    let console = ConsoleHost::open(
-        Arc::clone(&dynj),
-        Arc::clone(&c.keys),
-        Arc::new(NoEpoch),
-        WALL_MS,
-    )
-    .unwrap();
+    let console = open_console(&dynj, &c.keys, Arc::new(NoEpoch), WALL_MS, QUIET).unwrap();
     let host = Arc::new(
         ClaimHost::open(dynj, node(16), WALL_MS)
             .unwrap()
@@ -1322,3 +1367,6 @@ fn an_unreadable_key_epoch_sends_nothing() {
 
 /// Slice 2b: the same register path against the real `nv-stx-console serve` process.
 mod real_console_e2e;
+
+/// Slice 3b against the double: redeem, activation, failure, resume and the view.
+mod redeem;

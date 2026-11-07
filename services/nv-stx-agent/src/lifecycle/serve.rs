@@ -484,6 +484,9 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
                 node.keys.clone(),
                 std::sync::Arc::new(node.floors.clone()),
                 now.saturating_mul(1000),
+                // slice 3b: the redeem poller runs on the agent's runtime, never a request's
+                tokio::runtime::Handle::current(),
+                mgmt::console_poll::PollTiming::PRODUCTION,
             )
             .map_err(|e| tracing::error!(error = ?e, "console bindings: the store did not open"))
             .ok()
@@ -604,6 +607,10 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
         ))
     });
     let at_stop = std::sync::Arc::clone(&claim_host);
+    // slice 3b §6: after the listeners, resume the one eligible enrollment claim (never before READY, never delaying it)
+    if let Some(console) = claim_host.console.clone() {
+        tokio::spawn(async move { console.resume() });
+    }
     let _local = tokio::spawn(mgmt::local::serve(local, claim_host));
     // agent.admin.local (SEAM-12 0x0006; SEAM-17 §3.18.2; SEAM-19 OD-DEP-13): the root-only development verbs, on their
     // own thread (one connection at a time). A refused bind leaves the node serving without it: the mode then cannot

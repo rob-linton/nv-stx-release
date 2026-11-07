@@ -527,13 +527,25 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
     )
     .unwrap();
     // and the console-binding store its registrations (0x8021, 0x8023)
+    // (a poller that never polls within the test: the first poll waits an hour per unit; the runtime outlives it)
+    let poll_rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
     let console = super::super::console::ConsoleHost::open(
         Arc::clone(&j),
         super::super::console_double::mk_store(&d.0.join("keys")),
         Arc::new(super::super::console_double::FixedEpoch(1)),
         1_762_400_000_000,
+        poll_rt.handle().clone(),
+        super::super::console_poll::PollTiming {
+            unit: std::time::Duration::from_secs(3600),
+            grace: std::time::Duration::from_secs(600),
+        },
     )
     .unwrap();
+    let journal = Arc::clone(&j);
     let h = Arc::new(
         ClaimHost::open(j, node(11), 1_762_400_000_000)
             .unwrap()
@@ -553,7 +565,7 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
             ops.push((method.to_uppercase(), path.clone()));
         }
     }
-    assert_eq!(ops.len(), 12, "the routes main serves: {ops:?}");
+    assert_eq!(ops.len(), 13, "the routes main serves: {ops:?}");
     // logout revokes the bearer, so it runs last
     ops.sort_by_key(|(m, p)| (m.as_str(), p.as_str()) == ("DELETE", CURRENT_SESSION_PATH));
     let mut uploads = 0u32;
@@ -608,6 +620,36 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
                 body.len()
             );
             ask(&h, req.as_bytes())
+        } else if path.contains("{binding_id}") {
+            // a pending binding in the journal, so the item view answers 200 (an unknown ID is the concealed 404)
+            use nv_stx_console_proto::binding::{self, ConsolePin, PendingTarget, TrustRef};
+            let id = nv_stx_types::id::ConsoleBindingId::from_bytes([
+                0x40, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x35,
+            ])
+            .unwrap();
+            let target = PendingTarget {
+                console_url: "https://console.example.com".to_owned(),
+                console_identity: "console.example.com".to_owned(),
+                console_pin: ConsolePin {
+                    trust: TrustRef::CaSha256([7; 32]),
+                    spki_sha256: None,
+                },
+                card_ceiling: nv_stx_console_proto::action_groups::ActionGroup::DEFAULT_CEILING
+                    .to_vec(),
+                channel_enabled: true,
+            };
+            let b = binding::pending_binding(id, target, 1000, Vec::new()).unwrap();
+            journal
+                .lock()
+                .unwrap()
+                .append_batch(&[(
+                    binding::BINDING_RECORD_TYPE,
+                    binding::PAYLOAD_VERSION,
+                    binding::encode_binding(&b).unwrap(),
+                )])
+                .unwrap();
+            let target = path.replace("{binding_id}", &id.to_text());
+            ask(&h, &with_auth(method, &target, Some(&bearer)))
         } else if path.starts_with("/local/") {
             // on a fresh, unclaimed host, so the documented 201 is what comes back
             let body = format!(r#"{{"admin":"admin","password":"{PW}"}}"#);

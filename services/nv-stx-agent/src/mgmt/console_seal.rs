@@ -38,10 +38,6 @@ pub(crate) const SEAL_AAD_LEN: usize = 100;
 /// The plaintext's length.
 pub(crate) const PLAINTEXT_LEN: usize = 89;
 const NONCE_LEN: usize = 12;
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the opener's: redeem (slice 2b) opens the seal")
-)]
 const TAG_LEN: usize = 16;
 
 /// What a seal is bound to (the AAD's fields).
@@ -76,10 +72,6 @@ pub(crate) enum SealError {
     /// The key store, the CSPRNG or the AEAD failed: nothing was sealed.
     Unavailable,
     /// The seal does not open under this card's MK, this record and this epoch, or its plaintext is not the R-S1 shape.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the opener's: redeem (slice 2b) opens the seal")
-    )]
     NotOpenable,
 }
 
@@ -134,10 +126,6 @@ fn plaintext(s: &ClaimSecrets) -> Zeroizing<[u8; PLAINTEXT_LEN]> {
     pt
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the opener's: redeem (slice 2b) opens the seal")
-)]
 fn parse_plaintext(pt: &[u8]) -> Option<ClaimSecrets> {
     if pt.len() != PLAINTEXT_LEN
         || pt.get(..3)? != [0xa3, 0x01, 0x50]
@@ -225,10 +213,6 @@ fn seal_with(
 ///
 /// # Errors
 /// [`SealError::NotOpenable`] for any seal that does not open; [`SealError::Unavailable`] if the key store fails.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "redeem (slice 2b) opens the seal")
-)]
 pub(crate) fn open<S: ServiceKeyStore + ?Sized>(
     keys: &S,
     ctx: &SealContext,
@@ -241,10 +225,6 @@ pub(crate) fn open<S: ServiceKeyStore + ?Sized>(
     open_with(&gcm_key(keys)?, ctx, sealed)
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "redeem (slice 2b) opens the seal")
-)]
 fn open_with(
     key: &LessSafeKey,
     ctx: &SealContext,

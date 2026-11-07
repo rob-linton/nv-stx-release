@@ -1,5 +1,6 @@
 //! CT-CON-44 (one deterministic encoding, pinned by golden fixtures) for the card's console-binding journal payloads:
-//! the `0x8021` `ConsoleBinding` (SEAM-23 §3.5.1) and the `0x8023` console-claim-v1 body (ruling R1), payload version 1.
+//! the `0x8021` `ConsoleBinding` (SEAM-23 §3.5.1), the `0x8023` console-claim-v1 body (ruling R1) and the `0x8020`
+//! `ConsumedClaim` (slice 3b), payload version 1.
 //!
 //! The vectors come from `tools/fixture-ref/con_host_journal_ref.py`, a stdlib hand-encoder written from
 //! `schemas/records/con/host-journal-con.v1.cddl`, never from this codec. Each `accept` line decodes to the expectation
@@ -15,9 +16,9 @@
 )]
 
 use nv_stx_console_proto::binding::{
-    BindingState, CodecError, ConsoleBinding, ConsoleClaim, ConsoleRole, MAX_CLAMPS,
+    BindingState, CodecError, ConsoleBinding, ConsoleClaim, ConsoleRole, ConsumedClaim, MAX_CLAMPS,
     MAX_CONSOLE_URL, PAYLOAD_VERSION, TrustRef, decode_binding, decode_console_claim,
-    encode_binding, encode_console_claim,
+    decode_consumed_claim, encode_binding, encode_console_claim, encode_consumed_claim,
 };
 use nv_stx_dcbor::{DValue, encode};
 
@@ -146,8 +147,21 @@ fn claim_expect(c: &ConsoleClaim) -> String {
         || ("-".to_owned(), "-".to_owned()),
         |s| (hex(&s.sealed), s.seal_key_epoch.to_string()),
     );
+    let (exp, cs, role) = c.issued.as_ref().map_or_else(
+        || ("-".to_owned(), "-".to_owned(), "-".to_owned()),
+        |i| {
+            (
+                i.expires_at_unix_ms.to_string(),
+                hex(i.console_id.as_bytes()),
+                i.console_role.code().to_string(),
+            )
+        },
+    );
+    let cause = c
+        .cause
+        .map_or_else(|| "-".to_owned(), |k| k.code().to_string());
     format!(
-        "k={};id={};b={};rq={};st={};rev={};sealed={sealed};sek={sek}",
+        "k={};id={};b={};rq={};st={};rev={};sealed={sealed};sek={sek};exp={exp};cs={cs};role={role};cause={cause}",
         c.kind.code(),
         hex(c.claim_id.as_bytes()),
         hex(c.binding_id.as_bytes()),
@@ -155,6 +169,28 @@ fn claim_expect(c: &ConsoleClaim) -> String {
         c.state.code(),
         c.rev
     )
+}
+
+fn consumed_expect(c: &ConsumedClaim) -> String {
+    format!(
+        "id={};k={};rk={};cs={};at={};pnb={}",
+        hex(c.claim_id.as_bytes()),
+        c.kind.code(),
+        hex(&c.request_key),
+        hex(c.console_id.as_bytes()),
+        c.consumed_at,
+        c.prune_not_before
+    )
+}
+
+/// Decodes `bytes` as the named record under `version`, discarding the value.
+fn decode_as(record: &str, bytes: &[u8], version: u16) -> Result<(), CodecError> {
+    match record {
+        "8021" => decode_binding(bytes, version).map(|_| ()),
+        "8023" => decode_console_claim(bytes, version).map(|_| ()),
+        "8020" => decode_consumed_claim(bytes, version).map(|_| ()),
+        other => panic!("harness: record {other}"),
+    }
 }
 
 struct Line<'a> {
@@ -183,12 +219,12 @@ fn lines() -> Vec<Line<'static>> {
         .collect()
 }
 
-/// Every vector line is one of the three verbs over one of the two records, and each kind of line is present.
+/// Every vector line is one of the three verbs over one of the three records, and each kind of line is present.
 #[test]
-fn ct_con_44_vectors_cover_both_records_and_every_verb() {
+fn ct_con_44_vectors_cover_every_record_and_every_verb() {
     let all = lines();
     for verb in ["accept", "refuse", "refuse-version"] {
-        for rec in ["8021", "8023"] {
+        for rec in ["8021", "8023", "8020"] {
             assert!(
                 all.iter().any(|l| l.verb == verb && l.record == rec),
                 "no {verb} {rec} line"
@@ -199,7 +235,10 @@ fn ct_con_44_vectors_cover_both_records_and_every_verb() {
         all.iter()
             .all(|l| ["accept", "refuse", "refuse-version"].contains(&l.verb))
     );
-    assert!(all.iter().all(|l| ["8021", "8023"].contains(&l.record)));
+    assert!(
+        all.iter()
+            .all(|l| ["8021", "8023", "8020"].contains(&l.record))
+    );
 }
 
 /// PRESERVE: each accepted `0x8021` decodes to the reference's expectation and re-encodes to the same bytes.
@@ -243,25 +282,45 @@ fn ct_con_44_claim_vectors_decode_and_reencode_byte_identically() {
         );
         n += 1;
     }
-    // four pending claims and the two authorized ones of ruling R-S1
-    assert_eq!(n, 6);
+    // four pending claims, three authorized ones (R-S1, OQ-3) and three failed ones (OQ-4)
+    assert_eq!(n, 10);
+}
+
+/// PRESERVE: each accepted `0x8020` consumed claim decodes to the expectation and re-encodes to the same bytes.
+#[test]
+fn ct_con_44_consumed_vectors_decode_and_reencode_byte_identically() {
+    let mut n = 0;
+    for l in lines()
+        .iter()
+        .filter(|l| l.verb == "accept" && l.record == "8020")
+    {
+        let c = decode_consumed_claim(&l.bytes, PAYLOAD_VERSION)
+            .unwrap_or_else(|e| panic!("{}: refused: {e}", l.label));
+        assert_eq!(consumed_expect(&c), l.expect, "{}", l.label);
+        assert_eq!(
+            encode_consumed_claim(&c).unwrap(),
+            l.bytes,
+            "{}: re-encoding",
+            l.label
+        );
+        n += 1;
+    }
+    assert_eq!(n, 4);
 }
 
 /// DENY: each refused frame is refused with the reference's class, never decoded.
 #[test]
 fn ct_con_44_refused_vectors_get_their_class() {
     let mut n = 0;
+    let mut consumed = 0;
     for l in lines().iter().filter(|l| l.verb == "refuse") {
-        let got = if l.record == "8021" {
-            decode_binding(&l.bytes, PAYLOAD_VERSION).map(|_| ())
-        } else {
-            decode_console_claim(&l.bytes, PAYLOAD_VERSION).map(|_| ())
-        };
-        let e = got.expect_err(l.label);
+        let e = decode_as(l.record, &l.bytes, PAYLOAD_VERSION).expect_err(l.label);
         assert_eq!(e.class(), l.expect, "{} {}: {e}", l.record, l.label);
         n += 1;
+        consumed += usize::from(l.record == "8020");
     }
-    assert!(n >= 80, "refuse lines: {n}");
+    assert!(n >= 120, "refuse lines: {n}");
+    assert!(consumed >= 18, "refuse 8020 lines: {consumed}");
 }
 
 /// DENY: payload versions 0 and 2 are refused as unknown, never read as version 1 (their bytes are a valid version-1
@@ -271,17 +330,8 @@ fn ct_con_44_unknown_payload_versions_are_refused() {
     let mut n = 0;
     for l in lines().iter().filter(|l| l.verb == "refuse-version") {
         let v: u16 = l.expect.parse().unwrap();
-        let (refused, preserved) = if l.record == "8021" {
-            (
-                decode_binding(&l.bytes, v).map(|_| ()),
-                decode_binding(&l.bytes, PAYLOAD_VERSION).map(|_| ()),
-            )
-        } else {
-            (
-                decode_console_claim(&l.bytes, v).map(|_| ()),
-                decode_console_claim(&l.bytes, PAYLOAD_VERSION).map(|_| ()),
-            )
-        };
+        let refused = decode_as(l.record, &l.bytes, v);
+        let preserved = decode_as(l.record, &l.bytes, PAYLOAD_VERSION);
         assert_eq!(
             refused,
             Err(CodecError::UnknownPayloadVersion(v)),
@@ -291,7 +341,7 @@ fn ct_con_44_unknown_payload_versions_are_refused() {
         assert_eq!(preserved, Ok(()), "{}: version 1", l.label);
         n += 1;
     }
-    assert_eq!(n, 4);
+    assert_eq!(n, 6);
 }
 
 // ---- the size boundaries, built from nv-stx-dcbor values (never the binding encoder)
