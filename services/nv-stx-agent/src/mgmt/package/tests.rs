@@ -1954,6 +1954,179 @@ fn chunks_are_bounded_checked_and_idempotent() {
     );
 }
 
+/// [`host`] whose packages store is opened as `open_for_node` opens it, with node.toml's `staging_budget_bytes` set to
+/// `configured` (it enforces [`effective_staging_budget`] of it).
+fn budget_host(d: &Path, configured: u64) -> Arc<ClaimHost> {
+    let j: Arc<Mutex<dyn Journal>> = Arc::new(Mutex::new(
+        Store::open_settled_with(&d.join("journal"), *node().as_bytes(), BUDGETS).unwrap(),
+    ));
+    let trust = d.join("trust");
+    fs::create_dir_all(&trust).unwrap();
+    fs::write(trust.join("policy.json"), fixture("policy-fixture.json")).unwrap();
+    let packages = d.join("packages");
+    fs::create_dir_all(&packages).unwrap();
+    let mut p = PackageHost::open_with_budget(
+        &packages,
+        trust.join("policy.json"),
+        card_facts(),
+        NOW_MS,
+        Arc::clone(&j),
+        NonZeroU64::new(configured).unwrap(),
+    )
+    .unwrap();
+    p.progress_stride = 1;
+    let h = ClaimHost::open(j, node(), 1_762_400_000_000).unwrap().0;
+    Arc::new(h.with_packages(Some(Arc::new(p))))
+}
+
+/// Every journal frame (any record type).
+fn frame_count(h: &Arc<ClaimHost>) -> usize {
+    let p = h.packages.as_ref().unwrap();
+    let j = p.journal.lock().unwrap();
+    j.frames().len()
+}
+
+const MIB: u64 = 1024 * 1024;
+
+/// XO ruling on #1279 (a): node.toml's staging budget is enforced at upload create. DENY: with the budget lowered to
+/// 1 MiB, a reservation of 1 MiB + 1 is 413 `ERR_LIMIT_EXCEEDED`, and nothing is reserved, journalled or created on
+/// disk; a second session that would take the open sessions' reserved bytes past the budget is refused too, with
+/// nothing journalled; a real artifact over a budget one byte below its size is refused at create. ALLOW: exactly
+/// 1 MiB is reserved (201). The sink half is `a_signed_artifact_stages_under_a_lowered_staging_budget`.
+#[test]
+fn an_upload_over_a_lowered_staging_budget_is_refused() {
+    let d = tmp("budget-deny");
+    let h = budget_host(&d.0, MIB);
+    let (_, admin) = tokens(&h);
+    let frames = frame_count(&h);
+    // DENY: one byte over the budget
+    let over = reservation("core", "0.3.0", SIGNED_DIGEST, (MIB + 1) as usize);
+    let (s, b) = reserve(&h, &admin, "ik_over_0123456789ab", &over);
+    assert_eq!((s, detail(&b)), (413, "ERR_LIMIT_EXCEEDED".to_owned()));
+    assert_eq!(frame_count(&h), frames, "a refused create journals nothing");
+    assert_eq!(
+        upload_dirs(&d.0).len(),
+        0,
+        "a refused create reserves nothing"
+    );
+    // ALLOW: exactly the budget
+    let at = reservation("core", "0.3.0", SIGNED_DIGEST, MIB as usize);
+    let (s, b) = reserve(&h, &admin, "ik_at_0123456789abcd", &at);
+    assert_eq!(s, 201, "{b}");
+    assert_eq!(upload_dirs(&d.0).len(), 1);
+    // DENY: the open sessions' reserved bytes together stay within the same budget
+    let frames = frame_count(&h);
+    let more = reservation("core", "0.3.1", SIGNED_DIGEST, 1);
+    let (s, b) = reserve(&h, &admin, "ik_more_0123456789ab", &more);
+    assert_eq!(detail(&b), "ERR_LIMIT_EXCEEDED", "{s} {b}");
+    assert_eq!(frame_count(&h), frames);
+    assert_eq!(upload_dirs(&d.0).len(), 1);
+
+    // DENY: a real artifact's size over a budget one byte below it is refused at create
+    let artifact = fixture("valid-signed-fixture.nvx");
+    let d = tmp("budget-tight");
+    let h = budget_host(&d.0, artifact.len() as u64 - 1);
+    let (_, admin) = tokens(&h);
+    let (s, b) = reserve(
+        &h,
+        &admin,
+        "ik_tight_0123456789a",
+        &reservation("core", "0.3.0", SIGNED_DIGEST, artifact.len()),
+    );
+    assert_eq!((s, detail(&b)), (413, "ERR_LIMIT_EXCEEDED".to_owned()));
+}
+
+/// XO ruling on #1279 (a), the sink half: under a lowered 1 MiB staging budget a signed artifact uploads, verifies and
+/// stages, so DirSink holds the same budget create enforces. The fixture key is trusted only through a fixture-class
+/// policy, which only a `bed-probe-root` build honours (as `a_signed_artifact_is_verified_and_staged_inert`).
+#[cfg(feature = "bed-probe-root")]
+#[test]
+fn a_signed_artifact_stages_under_a_lowered_staging_budget() {
+    let d = tmp("budget-allow");
+    let h = budget_host(&d.0, MIB);
+    let (_, admin) = tokens(&h);
+    let artifact = fixture("valid-signed-fixture.nvx");
+    assert!((artifact.len() as u64) < MIB);
+    let v = upload(
+        &h,
+        &admin,
+        "ik_budget_0123456789",
+        &reservation("core", "0.3.0", SIGNED_DIGEST, artifact.len()),
+        &artifact,
+    );
+    assert_eq!(v["state"], "verified", "{v}");
+    assert_eq!(staged(&d.0), vec![SIGNED_DIGEST.to_owned()]);
+}
+
+/// The reservation SUM under a lowered staging budget (1 MiB), both halves. ALLOW: two open sessions of 512 KiB each
+/// bring the reserved bytes EXACTLY to the budget and both are created (201). DENY: a third create of one byte would
+/// take the sum past the budget and is refused `ERR_LIMIT_EXCEEDED` (400, the aggregate bound's status), journalling
+/// and creating nothing.
+#[test]
+fn the_reservation_sum_may_reach_the_staging_budget_exactly() {
+    let d = tmp("budget-sum");
+    let h = budget_host(&d.0, MIB);
+    let (_, admin) = tokens(&h);
+    let half = (MIB / 2) as usize;
+    // ALLOW: 512 KiB + 512 KiB = the budget
+    let first = reservation("core", "0.3.0", SIGNED_DIGEST, half);
+    let (s, b) = reserve(&h, &admin, "ik_sum_a_0123456789a", &first);
+    assert_eq!(s, 201, "{b}");
+    let second = reservation("core", "0.3.1", GENERIC_DIGEST, half);
+    let (s, b) = reserve(&h, &admin, "ik_sum_b_0123456789a", &second);
+    assert_eq!(s, 201, "the sum may reach the budget exactly: {b}");
+    assert_eq!(upload_dirs(&d.0).len(), 2);
+    // DENY: one byte more over the full sum. The aggregate bound answers the registry status of ERR_LIMIT_EXCEEDED
+    // (400, `Refusal::problem`), not the 413 a single over-budget reservation gets. SEAM-17 owner ruling (nv-stx3,
+    // 8 Nov 2026): the sum refusal renders ERR_LIMIT_EXCEEDED at its registry status, 400; the single-reservation
+    // refusal stays 413
+    let frames = frame_count(&h);
+    let more = reservation("core", "0.3.2", SIGNED_DIGEST, 1);
+    let (s, b) = reserve(&h, &admin, "ik_sum_c_0123456789a", &more);
+    assert_eq!((s, detail(&b)), (400, "ERR_LIMIT_EXCEEDED".to_owned()));
+    assert_eq!(frame_count(&h), frames, "a refused create journals nothing");
+    assert_eq!(upload_dirs(&d.0).len(), 2);
+}
+
+/// XO ruling on #1279 (a): the packages store enforces `min(node.toml, MAX_TOTAL_SIZE)`, the value
+/// [`effective_staging_budget`] gives, so a configured value above 2 GiB enforces 2 GiB; the resource-policy view
+/// reports this value under `enforced.staging_budget_bytes`. DENY: on a store configured with 4 GiB, a reservation of
+/// 2 GiB + 1 is 413; ALLOW: 2 GiB is reserved.
+#[test]
+fn the_staging_budget_enforced_is_min_of_configured_and_two_gib() {
+    let two_gib = MAX_TOTAL_SIZE;
+    assert_eq!(two_gib, 2_147_483_648);
+    for (configured, want) in [
+        (MIB, MIB),
+        (two_gib - 1, two_gib - 1),
+        (two_gib, two_gib),
+        (two_gib + 1, two_gib),
+        (4 * 1024 * MIB, two_gib),
+        (u64::MAX, two_gib),
+    ] {
+        let d = tmp("budget-view");
+        let h = budget_host(&d.0, configured);
+        let enforced = h.packages.as_ref().unwrap().staging_budget.get();
+        assert_eq!(enforced, want, "{configured}");
+        assert_eq!(
+            effective_staging_budget(NonZeroU64::new(configured).unwrap()).get(),
+            want,
+            "{configured}"
+        );
+    }
+    // behaviourally: a 4 GiB node.toml value enforces 2 GiB at create
+    let d = tmp("budget-4g");
+    let h = budget_host(&d.0, 4 * 1024 * MIB);
+    let (_, admin) = tokens(&h);
+    let over = reservation("core", "0.3.0", SIGNED_DIGEST, (two_gib + 1) as usize);
+    let (s, b) = reserve(&h, &admin, "ik_4g_over_012345678", &over);
+    assert_eq!((s, detail(&b)), (413, "ERR_LIMIT_EXCEEDED".to_owned()));
+    assert_eq!(upload_dirs(&d.0).len(), 0);
+    let at = reservation("core", "0.3.0", SIGNED_DIGEST, two_gib as usize);
+    let (s, b) = reserve(&h, &admin, "ik_4g_at_0123456789a", &at);
+    assert_eq!(s, 201, "{b}");
+}
+
 #[test]
 fn the_staging_sink_bounds_what_an_unverified_manifest_declares() {
     // review H1: files reach the sink before the signature is checked, so the sink bounds them itself
@@ -1991,6 +2164,100 @@ fn the_staging_sink_bounds_what_an_unverified_manifest_declares() {
         io::ErrorKind::StorageFull
     );
     assert!(!d.0.join("big").exists());
+}
+
+/// XO order "enforce ... in DirSink, with a deny test", DirSink alone at a 1 KiB budget. ALLOW: files declaring 1024
+/// bytes together are staged whole. DENY: one more declared byte is refused with the budget error before its file is
+/// created, and a fresh sink refuses a single file declaring 1025 bytes the same way; neither file is left in place.
+#[test]
+fn the_staging_sink_refuses_one_byte_past_its_budget() {
+    let budget_error = |e: io::Error| (e.kind(), e.to_string());
+    let refused = (
+        io::ErrorKind::StorageFull,
+        "the staging budget is exhausted".to_owned(),
+    );
+    let d = tmp("sink-1k");
+    let mut s = DirSink::new(d.0.clone(), 1024, 0);
+    // ALLOW: 1000 + 24 = the budget
+    s.begin_file("bin/a", 1000).unwrap();
+    s.write(&[1u8; 1000]).unwrap();
+    s.end_file().unwrap();
+    s.begin_file("share/b", 24).unwrap();
+    s.write(&[2u8; 24]).unwrap();
+    s.end_file().unwrap();
+    assert_eq!(fs::read(d.0.join("bin/a")).unwrap().len(), 1000);
+    assert_eq!(fs::read(d.0.join("share/b")).unwrap().len(), 24);
+    // DENY: one byte past the budget
+    assert_eq!(
+        budget_error(s.begin_file("share/c", 1).unwrap_err()),
+        refused
+    );
+    assert!(!d.0.join("share/c").exists());
+    // DENY: one file of the budget plus one byte
+    let d = tmp("sink-1k-one");
+    let mut s = DirSink::new(d.0.clone(), 1024, 0);
+    assert_eq!(
+        budget_error(s.begin_file("bin/big", 1025).unwrap_err()),
+        refused
+    );
+    assert!(!d.0.join("bin/big").exists());
+}
+
+/// The declared unpacked sizes of `valid-signed-fixture.nvx`'s files (90 + 1520 + 61 + 46), what DirSink counts
+/// against the budget; its manifest `total_size_bytes` is the stored total, 1685 (step 2 holds it to that).
+const SIGNED_UNPACKED: u64 = 1717;
+
+/// [`PackageHost::verify_and_stage`] of the signed fixture, placed as an upload's artifact, under staging budget
+/// `budget`.
+fn stage_signed_under(d: &Path, budget: u64) -> Result<Staged, UploadFailure> {
+    let h = budget_host(d, budget);
+    let p = h.packages.as_ref().unwrap();
+    let id = "up_budget_stage";
+    let dir = p.dir_of(id);
+    fs::create_dir_all(&dir).unwrap();
+    let artifact = fixture("valid-signed-fixture.nvx");
+    fs::write(dir.join(ARTIFACT_FILE), &artifact).unwrap();
+    let r: UploadReservation =
+        serde_json::from_slice(&reservation("core", "0.3.0", SIGNED_DIGEST, artifact.len()))
+            .unwrap();
+    p.verify_and_stage(id, &r)
+}
+
+/// XO order "enforce ... in DirSink, with a deny test", through [`PackageHost::verify_and_stage`]: the sink the host
+/// builds holds the host's staging budget. DENY: under a budget one byte below the fixture's declared unpacked bytes,
+/// the verification is refused by DirSink's budget before the verifier evaluates the manifest (no step, so neither a
+/// signature code nor step 8's `DEP_PRESET_UNFIT`), and nothing is left under `staged/`, not even the `.tmp-` tree.
+/// CONTROL: under exactly those bytes the budget no longer refuses: a default build fails later, at the signature
+/// (the fixture key is not honoured), and a `bed-probe-root` build stages the artifact.
+#[test]
+fn verify_and_stage_refuses_unpacked_bytes_over_the_staging_budget() {
+    let d = tmp("budget-stage-deny");
+    match stage_signed_under(&d.0, SIGNED_UNPACKED - 1) {
+        Ok(_) => panic!("staged over the staging budget"),
+        Err(f) => {
+            assert_eq!(f.code, name(err::ERR_INTERNAL), "{}", f.detail);
+            assert!(
+                f.detail.contains("the staging budget is exhausted"),
+                "{}",
+                f.detail
+            );
+            assert!(f.step.is_none(), "{}", f.detail);
+        }
+    }
+    assert!(staged(&d.0).is_empty(), "{:?}", staged(&d.0));
+    // CONTROL: the same artifact under exactly its unpacked bytes gets past the budget
+    let d = tmp("budget-stage-allow");
+    match stage_signed_under(&d.0, SIGNED_UNPACKED) {
+        Ok(_) if cfg!(feature = "bed-probe-root") => {
+            assert_eq!(staged(&d.0), vec![SIGNED_DIGEST.to_owned()]);
+        }
+        Ok(_) => panic!("staged in a default build: only a bed build trusts the fixture key"),
+        Err(f) => {
+            assert!(!f.detail.contains("staging budget"), "{}", f.detail);
+            assert_eq!(f.code, "DEP_SIGNATURE_REQUIRED", "{}", f.detail);
+            assert!(staged(&d.0).is_empty());
+        }
+    }
 }
 
 #[test]
@@ -2056,7 +2323,7 @@ fn verify_generic(facts: &PlatformFacts, mode: AdmissionMode) -> Option<(&'stati
         platform: facts,
         // step 6 against `facts`' own inventory, so a test can vary the node's ABIs (the installation basis)
         abi_basis: AbiBasis::InstalledHost,
-        staging_budget_bytes: STAGING_BUDGET,
+        staging_budget_bytes: MAX_TOTAL_SIZE,
         expected_digest: Some(GENERIC_DIGEST.parse().unwrap()),
         now_unix_s: Some(NOW_MS / 1000),
         // a core artifact: step 8's extension checks (and so the ceilings) never run for it; node scope as in production
@@ -3230,7 +3497,7 @@ fn verify_worker_plugin(
         trust: Some(&trust),
         platform: &facts,
         abi_basis: basis,
-        staging_budget_bytes: STAGING_BUDGET,
+        staging_budget_bytes: MAX_TOTAL_SIZE,
         expected_digest: Some(WORKER_PLUGIN_DIGEST.parse().unwrap()),
         now_unix_s: Some(NOW_MS / 1000),
         install_authority: nv_stx_package::InstallAuthority::Node,

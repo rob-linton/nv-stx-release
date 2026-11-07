@@ -1494,7 +1494,8 @@ fn the_node_resource_policy_is_self_only_and_needs_node_admin() {
         }
     }
 
-    // ALLOW: exactly the v1 members, policy_revision null, no entity tag
+    // ALLOW: exactly the v1 members, policy_revision null, no entity tag; the declared 4 GiB at top level, the 2 GiB
+    // the agent enforces under `enforced`, and the state budget not enforced (null)
     let (status, head, body) = ask(&h, ctl(&path, Some(&token)).as_bytes());
     assert_eq!(status, 200, "{body}");
     assert!(head.contains("content-type: application/json"), "{head}");
@@ -1508,7 +1509,11 @@ fn the_node_resource_policy_is_self_only_and_needs_node_admin() {
             "policy_revision": null,
             "preset": "empty-core@2",
             "state_budget_bytes": "1073741824",
-            "staging_budget_bytes": "4294967296"
+            "staging_budget_bytes": "4294967296",
+            "enforced": {
+                "staging_budget_bytes": "2147483648",
+                "state_budget_bytes": null
+            }
         })
     );
 
@@ -1557,7 +1562,8 @@ fn the_resource_policy_words_and_members_are_pinned() {
             "policy_revision",
             "preset",
             "state_budget_bytes",
-            "staging_budget_bytes"
+            "staging_budget_bytes",
+            "enforced"
         ]
     );
     let v = serde_json::to_value(super::resource_policy_view(
@@ -1573,9 +1579,54 @@ fn the_resource_policy_words_and_members_are_pinned() {
     assert_eq!(v["preset"], "rack-dense@7");
     assert_eq!(v["state_budget_bytes"], "1");
     assert_eq!(v["staging_budget_bytes"], "18446744073709551615");
+    assert_eq!(v["enforced"]["staging_budget_bytes"], "2147483648");
     assert!(v["policy_revision"].is_null());
     for word in RESERVED_SOURCE_WORDS {
         assert!(!v.to_string().contains(&format!("\"{word}\"")), "{word}");
+    }
+}
+
+/// The view's top level is the declared node.toml budget and `enforced.staging_budget_bytes` is exactly
+/// `package::effective_staging_budget` of it, the function upload create, the reservation sum and `DirSink` use: a
+/// declared 4 GiB shows 4 GiB at top level and 2 GiB enforced; at or under 2 GiB the two agree. The state budget is not
+/// enforced: `enforced.state_budget_bytes` is present and JSON null, never omitted.
+#[test]
+fn the_resource_policy_reports_declared_and_enforced_budgets() {
+    use std::num::NonZeroU64;
+    const MIB: u64 = 1024 * 1024;
+    for (configured, enforced) in [
+        (4 * 1024 * MIB, 2 * 1024 * MIB),
+        (2 * 1024 * MIB + 1, 2 * 1024 * MIB),
+        (2 * 1024 * MIB, 2 * 1024 * MIB),
+        (MIB, MIB),
+    ] {
+        let v = serde_json::to_value(super::resource_policy_view(
+            "nd_x".to_owned(),
+            &resources("empty-core", 2, 16 * MIB, configured),
+        ))
+        .unwrap();
+        // pin (i): declared at top level, the enforcing function's value under `enforced`
+        assert_eq!(v["staging_budget_bytes"], configured.to_string());
+        assert_eq!(
+            v["enforced"]["staging_budget_bytes"],
+            super::super::package::effective_staging_budget(NonZeroU64::new(configured).unwrap())
+                .to_string(),
+            "{configured}"
+        );
+        assert_eq!(
+            v["enforced"]["staging_budget_bytes"],
+            enforced.to_string(),
+            "{configured}"
+        );
+        // pin (ii): the state budget is not enforced, null and present
+        assert_eq!(v["state_budget_bytes"], (16 * MIB).to_string());
+        let e = v["enforced"].as_object().unwrap();
+        assert!(e.contains_key("state_budget_bytes"), "{v}");
+        assert!(e["state_budget_bytes"].is_null(), "{v}");
+        assert!(
+            v.to_string().contains(r#""state_budget_bytes":null"#),
+            "{v}"
+        );
     }
 }
 

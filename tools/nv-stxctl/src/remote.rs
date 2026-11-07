@@ -347,8 +347,8 @@ pub(crate) fn topology_table(body: &[u8]) -> Option<String> {
 }
 
 /// The `node resource-policy get` table (SEAM-19 §3.10 view v1): key/value rows NODE, SOURCE, REVISION (`-` while
-/// null), PRESET, STATE-BUDGET and STAGING-BUDGET, the budgets as the exact byte integers the body carries, never a
-/// rounded unit. Members the view does not know are ignored; `None` when the body is not the view, and the raw body is
+/// null), PRESET, STATE-BUDGET and STAGING-BUDGET (declared), ENFORCED-STAGING and ENFORCED-STATE (what the agent
+/// applies, `-` for null = not enforced), the budgets as the exact byte integers the body carries, never a rounded unit. Members the view does not know are ignored; `None` when the body is not the view, and the raw body is
 /// printed instead.
 pub(crate) fn resource_policy_table(body: &[u8]) -> Option<String> {
     let v: NodeResourcePolicyView = serde_json::from_slice(body).ok()?;
@@ -362,6 +362,13 @@ pub(crate) fn resource_policy_table(body: &[u8]) -> Option<String> {
         ("PRESET", v.preset),
         ("STATE-BUDGET", v.state_budget_bytes),
         ("STAGING-BUDGET", v.staging_budget_bytes),
+        ("ENFORCED-STAGING", v.enforced.staging_budget_bytes),
+        (
+            "ENFORCED-STATE",
+            v.enforced
+                .state_budget_bytes
+                .unwrap_or_else(|| "-".to_owned()),
+        ),
     ];
     let w = rows.iter().map(|(k, _)| k.len()).max().unwrap_or(0);
     let mut s = String::new();

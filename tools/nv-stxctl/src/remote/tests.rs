@@ -1061,7 +1061,7 @@ fn node_topology_show_runs_readiness_then_the_item() {
 }
 
 /// A resource policy view v1 body.
-const RPOL: &str = r#"{"node_id":"nd_00000000000000000000000001","authority_scope":"node","source":"node_config","policy_revision":null,"preset":"empty-core@2","state_budget_bytes":"16777216","staging_budget_bytes":"18446744073709551615"}"#;
+const RPOL: &str = r#"{"node_id":"nd_00000000000000000000000001","authority_scope":"node","source":"node_config","policy_revision":null,"preset":"empty-core@2","state_budget_bytes":"16777216","staging_budget_bytes":"18446744073709551615","enforced":{"staging_budget_bytes":"2147483648","state_budget_bytes":null}}"#;
 
 /// `node resource-policy get [--node <node_id>]` parses, `--node` belongs to it, a bad `--node` and an unknown verb
 /// are usage errors, and the table renders the view v1 with exact byte integers and `-` for the null revision; a body
@@ -1112,13 +1112,28 @@ fn the_resource_policy_verb_parses_and_renders_its_table() {
             row("PRESET", "empty-core@2"),
             row("STATE-BUDGET", "16777216"),
             row("STAGING-BUDGET", "18446744073709551615"),
+            row("ENFORCED-STAGING", "2147483648"),
+            row("ENFORCED-STATE", "-"),
         ]
     );
+    // an enforced state budget renders its integer instead of `-`
+    let set = RPOL.replacen(
+        r#""state_budget_bytes":null"#,
+        r#""state_budget_bytes":"16777216""#,
+        1,
+    );
+    assert_ne!(set, RPOL);
+    let ts = resource_policy_table(set.as_bytes()).unwrap();
+    assert_eq!(
+        topo_rows(&ts).last(),
+        Some(&row("ENFORCED-STATE", "16777216"))
+    );
     // the values line up in one column
+    // (the value ends its line; rfind, since a `-` value also occurs inside the key ENFORCED-STATE)
     let cols: std::collections::BTreeSet<usize> = t
         .lines()
         .zip(topo_rows(&t))
-        .map(|(l, (_, v))| l.find(&v).unwrap())
+        .map(|(l, (_, v))| l.rfind(&v).unwrap())
         .collect();
     assert_eq!(cols.len(), 1, "{t}");
     // an extra member, at the top level, still renders the same table

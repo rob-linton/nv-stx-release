@@ -271,9 +271,18 @@
         "type": "object"
       },
       "NodeResourcePolicy": {
-        "description": "GET /v1/system/nodes/{node_id}/resource-policy (SEAM-17 §3.12 node routes, self only; SEAM-19 §3.10 [resources], view v1): nv-stx-mgmt-api `resource_policy::NodeResourcePolicyView`. The values the agent applies: node.toml's [resources] after the parser's defaults; preset is <name>@<revision>; the budgets are exact byte counts as decimal strings, never 0; source is node_config (journal is reserved); policy_revision is always null in v1 and there is no ETag. A response view: clients ignore members they do not know",
+        "description": "GET /v1/system/nodes/{node_id}/resource-policy (SEAM-17 §3.12 node routes, self only; SEAM-19 §3.10 [resources], view v1): nv-stx-mgmt-api `resource_policy::NodeResourcePolicyView`. node.toml's [resources] after the parser's defaults: preset is <name>@<revision>; the budgets are declared at top level; `enforced` holds what the agent applies; null = not enforced; state accounting fills `enforced.state_budget_bytes` in the same change. enforced.staging_budget_bytes is the declared staging budget capped at the 2 GiB per-upload maximum (the value upload create, the reservation sum and staging enforce). The budgets are exact byte counts as decimal strings, never 0; source is node_config (journal is reserved); policy_revision is always null in v1 and there is no ETag. A response view: clients ignore members they do not know",
         "properties": {
           "authority_scope": { "enum": ["node"], "type": "string" },
+          "enforced": {
+            "description": "The budgets the agent applies; null = not enforced (never omitted)",
+            "properties": {
+              "staging_budget_bytes": { "pattern": "^[1-9][0-9]{0,19}$", "type": "string" },
+              "state_budget_bytes": { "pattern": "^[1-9][0-9]{0,19}$", "type": ["string", "null"] }
+            },
+            "required": ["staging_budget_bytes", "state_budget_bytes"],
+            "type": "object"
+          },
           "node_id": { "pattern": "^nd_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
           "policy_revision": { "type": "null" },
           "preset": { "pattern": "^[a-z0-9-]+@[1-9][0-9]*$", "type": "string" },
@@ -288,7 +297,8 @@
           "policy_revision",
           "preset",
           "state_budget_bytes",
-          "staging_budget_bytes"
+          "staging_budget_bytes",
+          "enforced"
         ],
         "type": "object"
       },

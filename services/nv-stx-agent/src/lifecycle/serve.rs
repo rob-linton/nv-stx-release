@@ -478,6 +478,8 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
         deployment_profile: platform.deployment_profile,
         tags: topology_tags,
     };
+    // the same [resources] the resource-policy view reports: the packages store enforces its effective staging budget
+    let staging_budget = resources.staging_budget_bytes;
     let claim_host = claim_host
         .with_ownership(Some(std::sync::Arc::clone(&ownership)))
         .with_topology(Some(topology))
@@ -491,6 +493,7 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
             node.journal.clone(),
             devmode.clone(),
             &share,
+            staging_budget,
         ))
         .with_footprint(footprint)
         .with_devmode(devmode.clone())
