@@ -998,7 +998,57 @@ pub struct TikvTxn<'a> {
     buf: WriteBuffer,
     /// Keys `Guard::NoWriterLock` requires absent: locked and checked in `apply`'s one batch, with no write.
     absent: Vec<Vec<u8>>,
+    /// D37 instrumentation: where this transaction's wall time went, logged once at commit.
+    phases: Phases,
     _p: PhantomData<&'a ()>,
+}
+
+/// D37 (XO, 7 November 2026: break the publish down before cutting it): wall time per TiKV call class of one
+/// transaction, in microseconds. `begin` is the start TSO; `lock` is every locking read before commit (each one a
+/// for_update_ts TSO plus a pessimistic-lock RPC in the pinned client); `read` every snapshot read; `apply` commit's
+/// one locking batch over the write set; `commit` the client's commit (prewrite, commit TSO, commit primary).
+/// Logged at debug as numbers only (target `cp019.phase`; SEAM-03 INV-MD-41: no key, name or value).
+#[derive(Default)]
+struct Phases {
+    begin_us: u64,
+    lock_n: u32,
+    lock_us: u64,
+    read_n: u32,
+    read_us: u64,
+    apply_us: u64,
+}
+
+fn us_since(t: Instant) -> u64 {
+    u64::try_from(t.elapsed().as_micros()).unwrap_or(u64::MAX)
+}
+
+impl Phases {
+    fn note(&mut self, lock: bool, t: Instant) {
+        let us = us_since(t);
+        if lock {
+            self.lock_n += 1;
+            self.lock_us = self.lock_us.saturating_add(us);
+        } else {
+            self.read_n += 1;
+            self.read_us = self.read_us.saturating_add(us);
+        }
+    }
+
+    fn log(&self, muts: usize, commit_us: u64, ok: bool) {
+        tracing::debug!(
+            target: "cp019.phase",
+            begin_us = self.begin_us,
+            lock_n = self.lock_n,
+            lock_us = self.lock_us,
+            read_n = self.read_n,
+            read_us = self.read_us,
+            apply_us = self.apply_us,
+            commit_us,
+            muts,
+            ok,
+            "cp-019: transaction phases"
+        );
+    }
 }
 
 impl MetadataAuthority for TikvAuthority {
@@ -1019,6 +1069,7 @@ impl MetadataAuthority for TikvAuthority {
         if scope.deadline().expired(Instant::now()) {
             return Err(NvStxError::builder(md::MD_DEADLINE).build());
         }
+        let t = Instant::now();
         let txn = self
             .client
             .begin_with_options(Self::txn_options())
@@ -1029,6 +1080,10 @@ impl MetadataAuthority for TikvAuthority {
             scope: scope.clone(),
             buf: WriteBuffer::new(&opts),
             absent: Vec::new(),
+            phases: Phases {
+                begin_us: us_since(t),
+                ..Phases::default()
+            },
             _p: PhantomData,
         })
     }
@@ -1116,6 +1171,7 @@ impl TikvTxn<'_> {
     ) -> Result<Option<Versioned<R>>, MdError> {
         // SEAM-03 INV-MD-02: the key is built under this transaction's scope, never from a caller's bytes
         let key = k.encode(&self.scope)?;
+        let t = Instant::now();
         let got = if lock {
             // A lock that loses to a write committed after its for_update_ts (another transaction held the same key and
             // committed while this one waited: concurrent part re-uploads all lock their one upload record) is taken
@@ -1137,6 +1193,7 @@ impl TikvTxn<'_> {
             self.txn.get(key.clone()).await
         }
         .map_err(|e| map_client_error(&e, None))?;
+        self.phases.note(lock, t);
         got.map(|bytes| decode::<R>(&self.scope, &key, &bytes))
             .transpose()
     }
@@ -1263,12 +1320,14 @@ impl GuardedTxn for TikvTxn<'_> {
         // one batch per chunk instead of one round trip (and, locked, one for_update_ts) per key; chunks go in
         // ascending key order (read_batches)
         for chunk in read_batches(&keys) {
+            let t = Instant::now();
             let pairs: Vec<tikv_client::KvPair> = if lock {
                 self.txn.batch_get_for_update(chunk).await
             } else {
                 self.txn.batch_get(chunk).await.map(Iterator::collect)
             }
             .map_err(|e| map_client_error(&e, None))?;
+            self.phases.note(lock, t);
             for tikv_client::KvPair(k, v) in pairs {
                 found.insert(Vec::<u8>::from(k), v);
             }
@@ -1347,6 +1406,7 @@ impl GuardedTxn for TikvTxn<'_> {
         if key != fence_key {
             keys.push(key.clone());
         }
+        let t = Instant::now();
         let got: std::collections::HashMap<Vec<u8>, Vec<u8>> = self
             .txn
             .batch_get(keys)
@@ -1354,6 +1414,7 @@ impl GuardedTxn for TikvTxn<'_> {
             .map_err(|e| map_client_error(&e, None))?
             .map(|tikv_client::KvPair(k, v)| (Vec::<u8>::from(k), v))
             .collect();
+        self.phases.note(false, t);
         let fence = got
             .get(&fence_key)
             .map(|bytes| decode::<NamespaceFence>(&self.scope, &fence_key, bytes))
@@ -1452,10 +1513,16 @@ impl GuardedTxn for TikvTxn<'_> {
         })) {
             return Err(self.abort(e).await);
         }
+        let muts = self.buf.muts.len();
+        let t = Instant::now();
         if let Err(e) = self.apply().await {
             return Err(self.abort(e).await);
         }
-        match self.txn.commit().await {
+        self.phases.apply_us = us_since(t);
+        let t = Instant::now();
+        let r = self.txn.commit().await;
+        self.phases.log(muts, us_since(t), r.is_ok());
+        match r {
             Ok(ts) => Ok(CommitOutcome::Committed {
                 commit_ts: ts.map_or(0, |t| t.version()),
             }),
