@@ -568,12 +568,14 @@ impl Rec {
 enum C1Fact {
     Expired([u8; 16]),
     RefusedSignIn,
+    CeilingReached,
     Other,
 }
 
 fn c1_fact(event: &[u8]) -> C1Fact {
     use nv_stx_telemetry::audit::kinds::{
         MGT_SESSION_EXPIRED, MGT_SESSION_LOGIN_FAILED, MGT_SESSION_LOGIN_THROTTLED,
+        TEL_AUDIT_REFUSAL_CEILING_REACHED,
     };
     let Ok(d) = nv_stx_telemetry::audit::decode(event) else {
         return C1Fact::Other;
@@ -586,6 +588,7 @@ fn c1_fact(event: &[u8]) -> C1Fact {
             .and_then(|t| <[u8; 16]>::try_from(t.resource_id.as_slice()).ok())
             .map_or(C1Fact::Other, C1Fact::Expired),
         MGT_SESSION_LOGIN_FAILED | MGT_SESSION_LOGIN_THROTTLED => C1Fact::RefusedSignIn,
+        TEL_AUDIT_REFUSAL_CEILING_REACHED => C1Fact::CeilingReached,
         _ => C1Fact::Other,
     }
 }
@@ -612,6 +615,8 @@ pub(crate) struct Enrollment {
     pub(crate) expired_sessions: std::collections::BTreeSet<[u8; 16]>,
     /// How many refused sign-in records C1 holds (counted at open and as written): the ceiling's measure.
     pub(crate) refused_sign_ins: u64,
+    /// Whether C1 holds the `tel.audit.refusal_ceiling_reached` marker (written once).
+    pub(crate) refusal_ceiling_reached: bool,
 }
 
 impl Enrollment {
@@ -718,6 +723,7 @@ impl Enrollment {
                     C1Fact::RefusedSignIn => {
                         self.refused_sign_ins = self.refused_sign_ins.saturating_add(1);
                     }
+                    C1Fact::CeilingReached => self.refusal_ceiling_reached = true,
                     C1Fact::Other => {}
                 }
                 self.c1.push(x);

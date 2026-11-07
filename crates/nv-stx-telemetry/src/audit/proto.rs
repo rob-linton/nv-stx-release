@@ -556,7 +556,7 @@ pub struct AuditDetails {
     /// The member.
     #[prost(
         oneof = "audit_details::Details",
-        tags = "131073, 458754, 458755, 458758, 458759, 458760, 458761, 720897, 720898, 720899, 720900, 786433, 983041"
+        tags = "131073, 458754, 458755, 458758, 458759, 458760, 458761, 720897, 720898, 720899, 720900, 786433, 786434, 983041"
     )]
     pub details: Option<audit_details::Details>,
 }
@@ -603,6 +603,9 @@ pub mod audit_details {
         /// 0x000C0001 `tel.audit.reserve_tier_changed` (SEAM-18).
         #[prost(message, tag = "786433")]
         TelAuditReserveTierChanged(super::TelAuditReserveTierChanged),
+        /// 0x000C0002 `tel.audit.refusal_ceiling_reached` (SEAM-18).
+        #[prost(message, tag = "786434")]
+        TelAuditRefusalCeilingReached(super::TelAuditRefusalCeilingReached),
         /// 0x000F0001 `rpc.request.rejected` (SEAM-08; 0.15).
         #[prost(message, tag = "983041")]
         RpcRequestRejected(super::RpcRequestRejected),
@@ -899,6 +902,14 @@ pub struct ConBindingRemoved {
     /// 1-8, the `0x8023` key 11 claim-cause code.
     #[prost(uint32, tag = "4")]
     pub cause: u32,
+}
+
+/// `TelAuditRefusalCeilingReached`: the refused sign-in ceiling in force when it tripped.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct TelAuditRefusalCeilingReached {
+    /// At least 1.
+    #[prost(uint64, tag = "1")]
+    pub ceiling: u64,
 }
 
 /// `TelAuditReserveTierChanged`.

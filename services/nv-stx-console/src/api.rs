@@ -357,30 +357,46 @@ impl Console {
     pub(crate) fn login_refused(&self, r: audit::LoginRefusal, source: &[u8]) {
         let fold = self.login_fold(r);
         let now = self.now_ms();
-        let Some(suppressed) = fold.lock().ok().and_then(|mut f| f.note(source, now)) else {
+        let ceiling = self
+            .refusal_ceiling
+            .load(std::sync::atomic::Ordering::SeqCst);
+        // past the ceiling every source folds into the overflow key: one record per kind per window
+        let past = self
+            .store
+            .read(|e| e.refused_sign_ins >= ceiling)
+            .unwrap_or(true);
+        let Some((suppressed, overflow)) =
+            fold.lock().ok().and_then(|mut f| f.note(source, now, past))
+        else {
             return;
         };
         let draft = audit::login_refused(r, source, suppressed);
         let console_id = self.store.console_id_bytes();
         let wall = self.wall_ms();
-        let ceiling = self
-            .refusal_ceiling
-            .load(std::sync::atomic::Ordering::SeqCst);
-        // the ceiling is read under the store lock, in the batch it bounds
+        // the ceiling is read again under the store lock, in the batch it bounds; the marker is written once
         match self.store.transact(|e| {
-            if e.refused_sign_ins >= ceiling {
-                return Ok((Vec::new(), false));
+            let at = e.refused_sign_ins >= ceiling;
+            let mut drafts = Vec::new();
+            if at && !e.refusal_ceiling_reached {
+                drafts.push(audit::refusal_ceiling_reached(ceiling));
             }
-            audit::record(e, console_id, wall, &draft).map(|rec| (vec![rec], true))
+            if !at || overflow {
+                drafts.push(draft.clone());
+            }
+            let written = !at || overflow;
+            audit::records(e, console_id, wall, &drafts).map(|recs| (recs, written))
         }) {
             Ok(true) => {}
             Ok(false) => {
-                tracing::warn!(f.refusal = ?r, f.suppressed = suppressed, f.ceiling = ceiling, "refused console login: the store holds the ceiling of refused sign-in records; this one is not written");
+                // a per-source window opened just as the ceiling tripped: its count joins the overflow key's
+                if let Ok(mut f) = fold.lock() {
+                    f.unwritten(source, suppressed, true);
+                }
             }
             Err(e) => {
-                // its count is carried into the source's next record, never dropped uncounted
+                // its count is carried into the next record, never dropped uncounted
                 if let Ok(mut f) = fold.lock() {
-                    f.unwritten(source, suppressed);
+                    f.unwritten(source, suppressed, overflow);
                 }
                 tracing::warn!(f.refusal = ?r, f.suppressed = suppressed, error = ?e, "refused console login: the C1 audit record was not written; its count is carried forward");
             }

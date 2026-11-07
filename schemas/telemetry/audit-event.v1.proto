@@ -299,6 +299,7 @@ message AuditDetails {
     ConBindingRemoved con_binding_removed = 720899;                   // 0x000B0003, SEAM-23
     ConDelegationUpdated con_delegation_updated = 720900;             // 0x000B0004, SEAM-23
     TelAuditReserveTierChanged tel_audit_reserve_tier_changed = 786433; // 0x000C0001, SEAM-18
+    TelAuditRefusalCeilingReached tel_audit_refusal_ceiling_reached = 786434; // 0x000C0002, SEAM-18
     RpcRequestRejected rpc_request_rejected = 983041;                 // 0x000F0001, SEAM-08 (0.15)
   }
 }
@@ -460,6 +461,12 @@ message TelAuditReserveTierChanged {
   ReserveTier from_tier = 1;                    // required
   ReserveTier to_tier = 2;                      // required, different from from_tier
   AuditReserve reserve = 3;                     // required
+}
+
+// tel.audit.refusal_ceiling_reached: the refused sign-in ceiling in force when it tripped; past it only the one
+// overflow record per kind per window is written.
+message TelAuditRefusalCeilingReached {
+  uint64 ceiling = 1;                           // >= 1
 }
 
 // --- SEAM-05 member (0.15; held here like the SEAM-17 members) ---

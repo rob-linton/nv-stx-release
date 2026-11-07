@@ -125,6 +125,20 @@ details_schema = "audit-event.v1.proto#TelAuditReserveTierChanged"
 owner_seam     = "SEAM-18"
 arch_source    = "MVP §16 L1195 (explicit reserve-full behaviour); SEAM-18 §3.9"
 
+# The console's refused sign-in ceiling (#1259, the XO's ruling and nv-stx3's as SEAM-18 owner, 8 November 2026, code
+# first): written once, durably, the first time the store's refused sign-in records reach the ceiling; from then
+# on only the one overflow record per kind per window is written (the audit never goes blind, its growth is bounded).
+# Actor system (the writer), target the system scope, `action` 8 `auth.sessions.create`, outcome succeeded; details
+# the ceiling in force (>= 1).
+[[kind]]
+code           = 0x000C0002
+name           = "tel.audit.refusal_ceiling_reached"
+stream         = "per-scope"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#TelAuditRefusalCeilingReached"
+owner_seam     = "SEAM-18"
+arch_source    = "MVP §16 L1195 (explicit reserve-full behaviour); SEAM-18 §3.7 (refusal folding)"
+
 # S3 access (XO, 4 November 2026, for nv-stx-lb). A2 is the begin-durable class of a read whose namespace policy
 # requires read audit; an audited mutation's record is A1 (§3.7). The details content is SEAM-14's (with SEAM-07).
 # `action` is the nv_stx_s3::op::S3OperationId code (u16, 0x0001-0x7FFF, append-only; INV-S3-43).

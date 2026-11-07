@@ -507,6 +507,8 @@ def validate_member(name, m):
         h = m.get("policy_sha256", "")
         need(len(h) == 64 and all(c in "0123456789abcdef" for c in h), "details.policy_sha256")
         need(m.get("policy_class", "") in ("production", "pre-release", "fixture"), "details.policy_class")
+    elif name == "tel_audit_refusal_ceiling_reached":
+        need(m.get("ceiling", 0) >= 1, "details.ceiling")
     elif name == "tel_audit_reserve_tier_changed":
         f, t = m.get("from_tier", 0), m.get("to_tier", 0)
         need(f in (1, 2, 3, 4) and t in (1, 2, 3, 4) and f != t, "details.tier")
@@ -661,6 +663,7 @@ K_CORE_ENABLED = 0x000A0001  # WP-D0-11 (d): dep.core.enabled, the first enable'
 # audit_code, XO ruling (a))
 PACKAGE_UPLOAD = 4
 K_SESSION_CREATED, K_SESSION_REVOKED = 0x00070004, 0x00070005  # WP-D0-11: SEAM-14 §3.21 mgt.session.*
+K_CEILING = 0x000C0002  # #1259: tel.audit.refusal_ceiling_reached (nv-stx3's ruling)
 K_SESSION_EXPIRED = 0x0007000A  # C1b: a session's idle or absolute deadline passed (nv-stx3's ruling Q4)
 SESSION_EXPIRE = 19  # SEAM-17 action auth.sessions.expire
 K_LOGIN_FAILED, K_LOGIN_THROTTLED = 0x00070006, 0x00070007  # WP-D0-11: refused logins, folded per source
@@ -981,6 +984,12 @@ def goldens():
     ev.update(stream=dict(C1_STREAM), source=_copy(CONSOLE_SOURCE), actor={"system": {"service": "console"}},
               action=SESSION_EXPIRE, request_id=b"", claim_class=3, target=dict(session_target))
     g["console-mgt-session-expired"] = ev
+    # #1259: the console's refused sign-in ceiling tripped, once (actor system, action 8 the capped operation)
+    ev = base(56, K_CEILING)
+    ev.update(stream=dict(C1_STREAM), source=_copy(CONSOLE_SOURCE), actor={"system": {"service": "console"}},
+              action=8, request_id=b"", claim_class=3, target={"scope": dict(SYSTEM_SCOPE)},
+              details={"tel_audit_refusal_ceiling_reached": {"ceiling": 10000}})
+    g["kind-tel-audit-refusal-ceiling-reached"] = ev
     # ... and a refused one, folded per source and realm, its origin the console's own console.api
     ev = base(48, K_LOGIN_FAILED)
     ev.update(stream=dict(C1_STREAM), source=_copy(CONSOLE_SOURCE), actor={"anonymous": {}}, action=8,
@@ -1131,6 +1140,8 @@ def refusals(g):
     mutate("refuse-console-kind-on-j1", "kind-con-binding-revoked", "Invalid(stream.stream_kind)",
            lambda e: e.update(stream={"scope": dict(SYSTEM_SCOPE), "stream_kind": 4},
                               source={"live": {"node_id": NODE, "service": "agent"}}))
+    mutate("refuse-refusal-ceiling-zero", "kind-tel-audit-refusal-ceiling-reached", "Invalid(details.ceiling)",
+           lambda e: e["details"]["tel_audit_refusal_ceiling_reached"].update(ceiling=0))
     mutate("refuse-c1-source-node-id", "console-mgt-session-created", "Invalid(source)",
            lambda e: e["source"]["live"].update(node_id=NODE, console_id=b""))
     mutate("refuse-c1-source-both-ids", "console-mgt-session-created", "Invalid(source)",

@@ -266,8 +266,9 @@ fn sign_in_is_audited_on_c1_once_with_ids_only() {
 
 /// The XO's cap (#1254 review M1): an unauthenticated caller rotating through sources cannot grow the store without
 /// bound. DENY: N sources over the cap write at most `FOLD_KEYS + 1` refused sign-in records per kind per window (the
-/// rest fold into one overflow record, which carries their count into the next window); at the global ceiling nothing
-/// more is written, and the count survives a reopen. ALLOW: refused sign-ins still answer 401, and a legitimate
+/// rest fold into one overflow record, which carries their count into the next window); past the global ceiling only
+/// the overflow record per kind per window is written, still with its count, and one durable
+/// `tel.audit.refusal_ceiling_reached` marker, exactly once across a reopen. ALLOW: refused sign-ins still answer 401, and a legitimate
 /// sign-in still succeeds and writes `mgt.session.created`.
 #[test]
 fn rotating_sources_leave_the_store_bounded_and_a_sign_in_still_works() {
@@ -281,7 +282,7 @@ fn rotating_sources_leave_the_store_bounded_and_a_sign_in_still_works() {
         .enable_all()
         .build()
         .unwrap();
-    rt.block_on(async {
+    let total = rt.block_on(async {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (console, cfg) = prepare(&d, addr, None, PasswordPolicy::FLOOR).unwrap();
@@ -331,17 +332,49 @@ fn rotating_sources_leave_the_store_bounded_and_a_sign_in_still_works() {
             "the overflow count is carried: {:?}",
             failed.iter().map(|x| refused(x).2).collect::<Vec<_>>()
         );
-        // the global ceiling: at it, nothing more is written however many windows pass
+        // the global ceiling (the XO's ruling on #1259): past it no per-source records, but each kind's one overflow
+        // record per window still comes with its folded count, and one durable marker says the ceiling tripped
         let total = held.store().read(|e| e.refused_sign_ins).unwrap();
         assert_eq!(total, 3 * cap as u64);
         held.refusal_ceiling.store(total, Ordering::SeqCst);
-        for w in 2..5u64 {
-            held.skew_ms.store(w * 61_000, Ordering::SeqCst);
-            rotate(4 + w as u8, 200, LoginRefusal::Failed);
-            rotate(4 + w as u8, 200, LoginRefusal::Throttled);
-        }
-        assert_eq!(held.store().read(|e| e.refused_sign_ins).unwrap(), total);
-        assert_eq!(held.store().read(|e| e.c1.len()).unwrap() as u64, total);
+        let markers = || count("tel.audit.refusal_ceiling_reached");
+        let last = |kind: &str| {
+            let v: Vec<_> = held
+                .store()
+                .read(c1_view)
+                .unwrap()
+                .into_iter()
+                .filter(|x| x.kind == kind)
+                .collect();
+            refused(v.last().unwrap()).2
+        };
+        // window 3 (+122 s): each kind's overflow record carries the window-2 count (467 failed, 67 throttled)
+        held.skew_ms.store(122_000, Ordering::SeqCst);
+        rotate(6, 200, LoginRefusal::Failed);
+        rotate(6, 200, LoginRefusal::Throttled);
+        assert_eq!(held.store().read(|e| e.refused_sign_ins).unwrap(), total + 2);
+        assert_eq!((last("mgt.session.login_failed"), last("mgt.session.login_throttled")), (467, 67));
+        assert_eq!(markers(), 1);
+        let marker = held
+            .store()
+            .read(c1_view)
+            .unwrap()
+            .into_iter()
+            .find(|x| x.kind == "tel.audit.refusal_ceiling_reached")
+            .unwrap();
+        assert_eq!((marker.action, marker.principal.as_deref(), marker.denied.as_deref()), (8, None, None));
+        assert!(matches!(
+            marker.event.details.as_ref().and_then(|d| d.details.as_ref()),
+            Some(nv_stx_telemetry::audit::proto::audit_details::Details::TelAuditRefusalCeilingReached(c))
+                if c.ceiling == total
+        ));
+        // window 4: one overflow record per kind, carrying window 3's 199 folded refusals; no second marker
+        held.skew_ms.store(183_000, Ordering::SeqCst);
+        rotate(7, 200, LoginRefusal::Failed);
+        rotate(7, 200, LoginRefusal::Throttled);
+        assert_eq!(held.store().read(|e| e.refused_sign_ins).unwrap(), total + 4);
+        assert_eq!((last("mgt.session.login_failed"), last("mgt.session.login_throttled")), (199, 199));
+        assert_eq!(markers(), 1);
 
         // ALLOW: a refused sign-in still answers as before, and the administrator still signs in, recorded
         let (st, body) = ask(&c, addr, login("root-admin", "not it")).await.unwrap();
@@ -356,12 +389,41 @@ fn rotating_sources_leave_the_store_bounded_and_a_sign_in_still_works() {
         server.abort();
         total
     });
-    // the ceiling's measure is rebuilt from C1 at open
-    let reopened = crate::store::ConsoleStore::open(&d).unwrap();
+    // a reopen (a crash or restart past the marker): the measure and the marker are rebuilt from C1, the overflow
+    // records keep coming and no second marker is written
+    let (again, _) = prepare(
+        &d,
+        "127.0.0.1:9".parse().unwrap(),
+        None,
+        PasswordPolicy::FLOOR,
+    )
+    .unwrap();
     assert_eq!(
-        reopened.read(|e| e.refused_sign_ins).unwrap(),
-        3 * (crate::api::audit::FOLD_KEYS as u64 + 1)
+        again
+            .store()
+            .read(|e| (e.refused_sign_ins, e.refusal_ceiling_reached))
+            .unwrap(),
+        (total + 4, true)
     );
-    drop(reopened);
+    again
+        .refusal_ceiling
+        .store(total, std::sync::atomic::Ordering::SeqCst);
+    for i in 0..50u8 {
+        again.login_refused(crate::api::audit::LoginRefusal::Failed, &[4, 10, 9, 0, i]);
+    }
+    let after = again.store().read(c1_view).unwrap();
+    assert_eq!(
+        after
+            .iter()
+            .filter(|x| x.kind == "tel.audit.refusal_ceiling_reached")
+            .count(),
+        1
+    );
+    assert_eq!(
+        again.store().read(|e| e.refused_sign_ins).unwrap(),
+        total + 5,
+        "one overflow record"
+    );
+    drop(again);
     let _ = std::fs::remove_dir_all(&d);
 }
