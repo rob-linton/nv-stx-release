@@ -2765,3 +2765,41 @@ fn deny_a_half_or_misplaced_n_rdma_config() {
         assert!(b.calls().is_empty(), "{tag}: nothing ran");
     }
 }
+
+/// PRESERVE (RDMA R4 rehearsal, r4reh-20261107-mtcp): on the MinIO arm with the s3load client, every guarded MinIO
+/// start (which wipes the drive) is followed by `mc mb` of the session bucket before s3-load runs, since s3-load,
+/// unlike warp, never creates its bucket. Without it every PUT is reset and every GET is 404.
+#[test]
+fn preserve_s3load_on_minio_creates_the_bucket_after_every_start() {
+    let b = Bed::new("s3load-mc", json!({"s3load": true}));
+    let o = b.run();
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+    let (mut need_mb, mut loads, mut starts) = (false, 0, 0);
+    for c in b.calls() {
+        let argv: Vec<String> = c["argv"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a.as_str().unwrap_or_default().to_owned())
+            .collect();
+        if c["tool"] == "card-guard"
+            && argv.first().is_some_and(|a| a == "run")
+            && argv.iter().any(|a| a.contains("-minio-"))
+        {
+            need_mb = true;
+            starts += 1;
+        } else if c["tool"] == "mc" && argv.iter().any(|a| a == "mb") {
+            need_mb = false;
+        } else if c["tool"] == "s3load" {
+            assert!(
+                !need_mb,
+                "s3-load ran after a MinIO start with no mc mb: {argv:?}"
+            );
+            loads += 1;
+        }
+    }
+    assert!(
+        loads > 0 && starts > 1,
+        "MinIO starts {starts}, s3-load runs {loads}"
+    );
+}
