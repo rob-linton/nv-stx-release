@@ -623,16 +623,22 @@ impl ReadLeases {
         }
     }
 
-    /// The revoked holders whose wait has passed at `now`.
-    pub(crate) fn take_due(&self, now: Instant) -> Vec<(Vec<u8>, Vec<Holder>)> {
+    /// At most `max` rows of revoked holders whose wait has passed at `now` (the rest stay for a later tick, so one
+    /// removal transaction stays within INV-MD-08's mutation bound however many removals failed before).
+    pub(crate) fn take_due(&self, now: Instant, max: usize) -> Vec<(Vec<u8>, Vec<Holder>)> {
         let Ok(mut c) = self.compact.lock() else {
             return Vec::new();
         };
-        let (due, later): (Vec<_>, Vec<_>) = core::mem::take(&mut c.waiting)
-            .into_iter()
-            .partition(|(at, _, _)| *at <= now);
-        c.waiting = later;
-        due.into_iter().map(|(_, r, hs)| (r, hs)).collect()
+        let mut due = Vec::new();
+        c.waiting.retain(|(at, r, hs)| {
+            if *at <= now && due.len() < max {
+                due.push((r.clone(), hs.clone()));
+                false
+            } else {
+                true
+            }
+        });
+        due
     }
 
     pub(crate) fn note(&self, s: Stat) {
@@ -1143,7 +1149,8 @@ impl TikvAuthority {
     /// wait ([`compact_holders`]). A row that is no longer full under the transaction is left alone. Failures only
     /// delay: the rows are queued again.
     async fn compact_full_rows(&self, leases: &ReadLeases) {
-        let due = leases.take_due(Instant::now());
+        // pilot review M1: one removal transaction writes at most COMPACT_PER_TICK rows (SEAM-03 INV-MD-08)
+        let due = leases.take_due(Instant::now(), COMPACT_PER_TICK);
         if !due.is_empty() {
             let n = due.iter().map(|(_, hs)| hs.len()).sum::<usize>();
             match self.remove_waited(due.clone()).await {

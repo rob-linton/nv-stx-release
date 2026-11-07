@@ -593,10 +593,10 @@ fn b1_allow_a_row_full_of_exited_holders_caches_again_after_one_compaction() {
         "a row waiting out its compaction is not compacted again"
     );
     assert!(
-        c.take_due(t0).is_empty(),
+        c.take_due(t0, COMPACT_PER_TICK).is_empty(),
         "nothing is removed before the wait"
     );
-    let due = c.take_due(t0 + WAIT);
+    let due = c.take_due(t0 + WAIT, COMPACT_PER_TICK);
     assert_eq!(due.len(), 1);
     let mut after = back;
     drop_waited(&mut after, &due[0].1);
