@@ -818,14 +818,41 @@ impl<C: MonotonicClock> Pipeline<C> {
             };
         }
         // PUT
-        let declared = declared_len(r.p, r.ev)?;
+        // RDMA R3 (development-only; the SEAM-07 §3.20 dev row): a cuObject PutObject's body comes out of the client's
+        // region, `x-amz-decoded-content-length` bytes the precheck bounded by it; there is no wire body
+        let direct_put = match nv_stx_cp_021_s3::adapter::cuobject_token(r.p) {
+            Some(t) if normalized.op == S3OperationId::PutObject => {
+                let Some(reader) = self.direct_read.clone() else {
+                    return Err(code(s3_codes::S3_CUOBJECT_NOT_QUALIFIED));
+                };
+                let region = nv_stx_transport::cuobject::Descriptor::parse(t)
+                    .map_err(|_| code(err::ERR_MALFORMED_MESSAGE))?;
+                let OperationArgs::PutObject(p) = &normalized.args else {
+                    return Err(code(err::ERR_INTERNAL));
+                };
+                if !region.holds(0, p.content_length) {
+                    return Err(code(dm::DM_RANGE_INVALID));
+                }
+                Some((reader, region, p.content_length))
+            }
+            _ => None,
+        };
+        let declared = match &direct_put {
+            Some((_, _, n)) => *n,
+            None => declared_len(r.p, r.ev)?,
+        };
         let generation = ids::mint::<ids::Lb, InternalGenerationKind>(&mut entropy)
             .map_err(|_| code(err::ERR_INTERNAL))?;
         let range = ByteRange::new(0, declared).ok_or_else(|| code(err::ERR_INTERNAL))?;
         let token = issue_with(Some(generation), None, range, CapKind::ObjectStage)?;
         parts.capability = Zeroizing::new(token.into_token());
-        let validator = self.adapter.body_validator(r.p, r.ev, body_key(&r)?)?;
-        let left = body_left(&r)?;
+        let wire = match direct_put {
+            Some(_) => None,
+            None => Some((
+                self.adapter.body_validator(r.p, r.ev, body_key(&r)?)?,
+                body_left(&r)?,
+            )),
+        };
         let mut put = exec
             .begin_put(
                 &eh,
@@ -837,6 +864,39 @@ impl<C: MonotonicClock> Pipeline<C> {
             )
             .await
             .map_err(exec_err)?;
+        let Some((validator, left)) = wire else {
+            let Some((reader, region, _)) = direct_put else {
+                return Err(code(err::ERR_INTERNAL));
+            };
+            // the owner's rule: a hex payload hash is checked over the bytes read, before the permit
+            let expected = match r.ev.payload {
+                PayloadMode::SignedSha256(h) => Some(h),
+                _ => None,
+            };
+            let (md5, sha256) = Self::pull_direct(
+                reader.as_ref(),
+                &region,
+                declared,
+                expected,
+                Sink::Put(&mut put),
+            )
+            .await?;
+            let committed = put
+                .finish(peer, md5, sha256, VALIDATED_FRAMING_LENGTH)
+                .await
+                .map_err(exec_err)?;
+            let mut rendered = self.adapter.render_success(
+                SuccessOutcome::PutObject {
+                    etag: &committed.etag,
+                    version_id: Some(committed.public_version_id.as_slice()),
+                },
+                &r.header.request_id,
+            );
+            rendered
+                .headers
+                .push(("x-amz-rdma-reply", super::direct::reply(declared)));
+            return Ok(Relayed::Response(rendered));
+        };
         Self::send_continue(&r, body).await?;
         let (md5, sha256, validated) = self
             .pump(&r, body, validator, left, declared, Sink::Put(&mut put))
@@ -852,6 +912,53 @@ impl<C: MonotonicClock> Pipeline<C> {
             },
             &r.header.request_id,
         )))
+    }
+
+    /// RDMA R3 (development-only; the SEAM-07 §3.20 dev row): a cuObject PutObject's body, read out of the client's
+    /// region through `reader`, exactly `declared` bytes from offset 0 in reads of at most [`INLINE_WINDOW`] bytes,
+    /// each into `sink` (the precheck bounded `declared` by the region). Returns the bytes' MD5 and SHA-256. A hex
+    /// `x-amz-content-sha256` (`expected`) that differs from them is `S3_CONTENT_SHA256_MISMATCH`, decided before the
+    /// caller asks for a permit, so the object is never published. A failed or short read fails the request; the
+    /// provider's drop fence (SEAM-16 OD-EXT-39 (a)) covers a read dropped with the request.
+    ///
+    /// # Errors
+    /// The read's failure, the payload-hash mismatch, or the sink's error.
+    pub(super) async fn pull_direct(
+        reader: &dyn nv_stx_transport::cuobject::DirectClientReader,
+        region: &nv_stx_transport::cuobject::Descriptor,
+        declared: u64,
+        expected: Option<[u8; 32]>,
+        mut sink: Sink<'_>,
+    ) -> Result<([u8; 16], [u8; 32]), S3Error> {
+        let mut md5 = Md5::new();
+        let mut sha = aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA256);
+        let window = u64::try_from(INLINE_WINDOW).map_err(|_| code(err::ERR_INTERNAL))?;
+        let mut off = 0u64;
+        while off < declared {
+            let n = u32::try_from(declared.saturating_sub(off).min(window))
+                .map_err(|_| code(err::ERR_INTERNAL))?;
+            let bytes = reader.read(region, off, n).await.map_err(|e| {
+                tracing::warn!(error = ?e, "a cuObject PUT's RDMA read failed; the PUT is refused");
+                code(err::ERR_TRANSPORT_LOST)
+            })?;
+            if u64::try_from(bytes.len()).ok() != Some(u64::from(n)) {
+                return Err(code(err::ERR_TRANSPORT_LOST));
+            }
+            md5.update(&bytes);
+            sha.update(&bytes);
+            sink.take(&bytes).await?;
+            off = off.saturating_add(u64::from(n));
+        }
+        let md5: [u8; 16] = md5.finalize().into();
+        let sha: [u8; 32] = sha
+            .finish()
+            .as_ref()
+            .try_into()
+            .map_err(|_| code(err::ERR_INTERNAL))?;
+        if expected.is_some_and(|e| e != sha) {
+            return Err(code(s3_codes::S3_CONTENT_SHA256_MISMATCH));
+        }
+        Ok((md5, sha))
     }
 
     /// Answers `Expect: 100-continue` with the interim `100 Continue` (RFC 9110 §15.2.1) when the request sent it.

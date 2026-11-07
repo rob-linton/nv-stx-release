@@ -65,6 +65,8 @@ pub struct Cp021Adapter {
     generation: NonZeroU64,
     /// [`Cp021Adapter::with_cuobject_get`].
     cuobject_get: bool,
+    /// [`Cp021Adapter::with_cuobject_put`].
+    cuobject_put: bool,
 }
 
 impl Cp021Adapter {
@@ -74,6 +76,7 @@ impl Cp021Adapter {
             digest: adapter_digest,
             generation: instance_generation,
             cuobject_get: false,
+            cuobject_put: false,
         }
     }
 
@@ -85,6 +88,71 @@ impl Cp021Adapter {
         self.cuobject_get = true;
         self
     }
+
+    /// Admits one SigV4-signed `x-amz-rdma-token` on PutObject (RDMA R3; the lb then reads the object out of the
+    /// client's RDMA region). DEVELOPMENT-ONLY, not M0-qualified (SEAM-07 OD-S3-24/29; the XO's ruling (a) of
+    /// 7 November 2026): the wire `Content-Length` is 0 and the object length is the signed
+    /// `x-amz-decoded-content-length` ([`cuobject_put_precheck`]). Without it a cuObject PUT stays
+    /// `501 S3_CUOBJECT_NOT_QUALIFIED`.
+    pub fn with_cuobject_put(mut self) -> Self {
+        self.cuobject_put = true;
+        self
+    }
+}
+
+/// The lb's check of a PutObject's cuObject headers before it dispatches (the rule `put_args` applies, so a refusal
+/// never depends on a storage session): none is `Ok(None)`; with `enabled` false (no provider) it is
+/// `501 S3_CUOBJECT_NOT_QUALIFIED`; with `enabled`, the object length [`cuobject_put_admitted`] admits.
+pub fn cuobject_put_precheck(
+    req: &ParsedRequest<'_>,
+    enabled: bool,
+) -> Result<Option<u64>, S3Error> {
+    if !req.headers().iter().any(|&(n, _)| cuobject(n)) {
+        return Ok(None);
+    }
+    if !enabled {
+        return Err(fail(codes::S3_CUOBJECT_NOT_QUALIFIED));
+    }
+    cuobject_put_admitted(req).map(Some)
+}
+
+/// The cuObject PUT admission (development-only, [`Cp021Adapter::with_cuobject_put`]; the SEAM-07 §3.20 dev row ACKed
+/// by its owner, 7 November 2026): the GET token rule ([`cuobject_get_admitted`]); no wire body (`Content-Length: 0`
+/// or none, else `S3_RDMA_WRONG_OPERATION`); no streaming payload mode and no `aws-chunked` content encoding (400);
+/// and the object length from exactly one signed `x-amz-decoded-content-length` of at least 1 (absent, malformed or 0:
+/// `S3_MISSING_CONTENT_LENGTH`; unsigned: the SigV4 signed-header refusal). The lb checks the length against the
+/// descriptor's region size, and a hex `x-amz-content-sha256` and any `Content-MD5` against the bytes it read.
+fn cuobject_put_admitted(req: &ParsedRequest<'_>) -> Result<u64, S3Error> {
+    cuobject_get_admitted(req)?;
+    let wrong = || fail(codes::S3_RDMA_WRONG_OPERATION);
+    match req.framing() {
+        Framing::Length(0) | Framing::None => {}
+        _ => return Err(wrong()),
+    }
+    let headers = req.headers();
+    if single(headers, b"x-amz-content-sha256")
+        .ok()
+        .flatten()
+        .is_some_and(|v| v.starts_with(b"STREAMING-"))
+    {
+        return Err(wrong());
+    }
+    if headers.iter().any(|&(n, v)| {
+        n.eq_ignore_ascii_case(b"content-encoding")
+            && v.split(|&c| c == b',')
+                .any(|t| t.trim_ascii().eq_ignore_ascii_case(b"aws-chunked"))
+    }) {
+        return Err(wrong());
+    }
+    let len = decoded_length(req)?;
+    if len == 0 {
+        return Err(fail(codes::S3_MISSING_CONTENT_LENGTH));
+    }
+    let auth = parse_authorization(&raw(req)).map_err(sig)?;
+    if !auth.is_signed(b"x-amz-decoded-content-length") {
+        return Err(sig(SigV4Error::SignedHeaderMissing));
+    }
+    Ok(len)
 }
 
 /// The GetObject's `x-amz-rdma-token` bytes, when it carries one (opaque here; the lb parses the descriptor). Never
@@ -841,16 +909,32 @@ fn target(req: &ParsedRequest<'_>) -> Result<(String, ObjectKey), S3Error> {
 }
 
 fn put_args(req: &ParsedRequest<'_>, ev: &VerifiedRequestEvidence) -> Result<PutArgs, S3Error> {
+    put_args_with(req, ev, false)
+}
+
+/// [`put_args`], with `cuobject_put` admitting a signed `x-amz-rdma-token` on PutObject
+/// ([`Cp021Adapter::with_cuobject_put`]): the object length is then the admitted `x-amz-decoded-content-length`.
+fn put_args_with(
+    req: &ParsedRequest<'_>,
+    ev: &VerifiedRequestEvidence,
+    cuobject_put: bool,
+) -> Result<PutArgs, S3Error> {
     let unsupported = || fail(codes::S3_HEADER_UNSUPPORTED);
     let mut user_metadata: Vec<(String, String)> = Vec::new();
     let mut total: usize = 0;
     let headers = req.headers();
     // The refusal is chosen by precedence over all headers, never by header order (§3.23 "Other §3.10 headers"):
     // cuObject, then a named-header 501, then the storage class, then the user-metadata checks below.
-    // SEAM-07 INV-S3-33: a cuObject-selecting PUT is refused before qualification, never relayed as an HTTPS body
-    if headers.iter().any(|&(n, _)| cuobject(n)) {
-        return Err(fail(codes::S3_CUOBJECT_NOT_QUALIFIED));
-    }
+    // SEAM-07 INV-S3-33: a cuObject-selecting PUT is refused before qualification, never relayed as an HTTPS body;
+    // the development-only cuObject PUT (RDMA R3) is admitted only with the adapter's flag and its own rule
+    let cuobject_len = if headers.iter().any(|&(n, _)| cuobject(n)) {
+        if !cuobject_put {
+            return Err(fail(codes::S3_CUOBJECT_NOT_QUALIFIED));
+        }
+        Some(cuobject_put_admitted(req)?)
+    } else {
+        None
+    };
     let trailer = trailer_algorithm(req, ev.payload)?;
     // SEAM-07 INV-S3-22: a header whose meaning cannot be stored yet (OD-MD-33), a conditional, or a §3.10 header
     // this version does not serve is an explicit 501, never dropped (no false SSE, ACL, lock or tagging claim)
@@ -891,11 +975,12 @@ fn put_args(req: &ParsedRequest<'_>, ev: &VerifiedRequestEvidence) -> Result<Put
         return Err(fail(codes::S3_METADATA_TOO_LARGE));
     }
     user_metadata.sort();
-    let content_length = match (ev.payload, req.framing()) {
-        (PayloadMode::Streaming { .. }, Framing::Length(_) | Framing::Chunked) => {
+    let content_length = match (cuobject_len, ev.payload, req.framing()) {
+        (Some(n), _, _) => n,
+        (None, PayloadMode::Streaming { .. }, Framing::Length(_) | Framing::Chunked) => {
             decoded_length(req)?
         }
-        (PayloadMode::SignedSha256(_) | PayloadMode::Unsigned, Framing::Length(n)) => n,
+        (None, PayloadMode::SignedSha256(_) | PayloadMode::Unsigned, Framing::Length(n)) => n,
         _ => return Err(fail(codes::S3_MISSING_CONTENT_LENGTH)),
     };
     let content_md5 = match single(req.headers(), b"content-md5") {
@@ -1366,7 +1451,7 @@ impl S3ProtocolAdapter for Cp021Adapter {
     ) -> Result<NormalizedOperation, S3Error> {
         let (args, body) = match req.op() {
             S3OperationId::PutObject => {
-                let put = put_args(req, ev)?;
+                let put = put_args_with(req, ev, self.cuobject_put)?;
                 let declared_length = put.content_length;
                 (
                     OperationArgs::PutObject(put),

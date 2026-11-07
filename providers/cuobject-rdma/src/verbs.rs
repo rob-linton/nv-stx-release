@@ -290,6 +290,7 @@ const IBV_QPT_DRIVER: c_int = 0xff;
 const IBV_QP_INIT_ATTR_PD: u32 = 1 << 0;
 const IBV_QP_INIT_ATTR_SEND_OPS_FLAGS: u32 = 1 << 6;
 const IBV_QP_EX_WITH_RDMA_WRITE: u64 = 1 << 0;
+const IBV_QP_EX_WITH_RDMA_READ: u64 = 1 << 4;
 const MLX5DV_QP_INIT_ATTR_MASK_QP_CREATE_FLAGS: u64 = 1 << 0;
 const MLX5DV_QP_INIT_ATTR_MASK_DC: u64 = 1 << 1;
 const MLX5DV_QP_CREATE_DISABLE_SCATTER_TO_CQE: u32 = 1 << 3;
@@ -320,6 +321,8 @@ const IBV_WC_SUCCESS: c_int = 0;
 const MLX5DV_DCTYPE_DCT: c_int = 1;
 #[cfg(feature = "client")]
 const IBV_ACCESS_REMOTE_WRITE: c_int = 1 << 1;
+#[cfg(feature = "client")]
+const IBV_ACCESS_REMOTE_READ: c_int = 1 << 2;
 
 /// The most address handles one engine caches; past it the cache is emptied (a client chooses the GID, so the cache
 /// is bounded).
@@ -706,7 +709,7 @@ impl DciEngine {
                 rx_hash_fields_mask: 0,
             },
             source_qpn: 0,
-            send_ops_flags: IBV_QP_EX_WITH_RDMA_WRITE,
+            send_ops_flags: IBV_QP_EX_WITH_RDMA_WRITE | IBV_QP_EX_WITH_RDMA_READ,
         };
         let mut dv = Mlx5QpInitAttr {
             comp_mask: MLX5DV_QP_INIT_ATTR_MASK_DC | MLX5DV_QP_INIT_ATTR_MASK_QP_CREATE_FLAGS,
@@ -860,13 +863,15 @@ impl DciEngine {
         Ok(ah)
     }
 
-    /// Posts one signalled RDMA_WRITE of `len` bounce bytes to `remote`.
+    /// Posts one signalled RDMA_WRITE of `len` bounce bytes to `remote` or, with `read`, one RDMA_READ of `len` bytes
+    /// at `remote` into the bounce buffer.
     fn post(
         &mut self,
         d: &Descriptor,
         ah: *mut IbvAh,
         remote: u64,
         len: u32,
+        read: bool,
     ) -> Result<u64, DirectError> {
         let id = self.next_wr;
         self.next_wr = self.next_wr.wrapping_add(1);
@@ -880,6 +885,7 @@ impl DciEngine {
             lkey: self.lkey,
             addr: self.buf.as_ptr() as u64,
             len,
+            read,
         };
         // SAFETY: ownership: `qpx` and `mqpx` are our live QP's views, and the worker thread is the QP's only user;
         // bounds: the remote range was checked inside the client's region by the caller and `len` ≤ the bounce
@@ -894,7 +900,8 @@ impl DciEngine {
                 rc,
                 errno = errno(),
                 len,
-                "cuobject-rdma: ibv_wr_complete refused the write"
+                read,
+                "cuobject-rdma: ibv_wr_complete refused the work request"
             );
             return Err(DirectError::Failed);
         }
@@ -1021,11 +1028,35 @@ impl Engine for DciEngine {
             // `holds` bounded offset + len by the u32 region size, and parse refused an address that overflows
             let remote = d.addr + offset + done;
             let n32 = u32::try_from(n).map_err(|_| DirectError::OutOfRegion)?;
-            let id = self.post(d, ah, remote, n32)?;
+            let id = self.post(d, ah, remote, n32, false)?;
             self.reap(id)?;
             done += u64::from(n32);
         }
         Ok(())
+    }
+
+    /// RDMA R3: `len` bytes at `offset` of the client's region, read into the bounce buffer one bounce-sized RDMA_READ
+    /// at a time (each reaped before the next, the fence) and copied out.
+    fn read(&mut self, d: &Descriptor, offset: u64, len: u32) -> Result<Vec<u8>, DirectError> {
+        if self.dead {
+            return Err(DirectError::Unavailable);
+        }
+        if len == 0 || !d.holds(offset, u64::from(len)) {
+            return Err(DirectError::OutOfRegion);
+        }
+        let ah = self.ah_for(d)?;
+        let bounce = u32::try_from(self.buf.len().max(1)).unwrap_or(u32::MAX);
+        let mut out = Vec::with_capacity(len as usize);
+        let mut done: u32 = 0;
+        while done < len {
+            let n = (len - done).min(bounce);
+            let remote = d.addr + offset + u64::from(done);
+            let id = self.post(d, ah, remote, n, true)?;
+            self.reap(id)?;
+            out.extend_from_slice(&self.buf[..n as usize]);
+            done += n;
+        }
+        Ok(out)
     }
 }
 
@@ -1068,6 +1099,8 @@ struct DcWr {
     lkey: u32,
     addr: u64,
     len: u32,
+    /// An RDMA_READ of `len` bytes at `remote` into the local range, not an RDMA_WRITE from it.
+    read: bool,
 }
 
 /// The work-request functions of one QP, read from its views now.
@@ -1075,6 +1108,7 @@ struct Ops {
     start: WrStart,
     complete: WrComplete,
     rdma_write: WrRdma,
+    rdma_read: WrRdma,
     set_sge: WrSetSge,
     set_dc_addr: WrSetDcAddr,
 }
@@ -1094,12 +1128,13 @@ unsafe fn ops(q: *mut IbvQpEx, mq: *mut Mlx5QpEx) -> Option<Ops> {
         start: q.wr_start?,
         complete: q.wr_complete?,
         rdma_write: q.wr_rdma_write?,
+        rdma_read: q.wr_rdma_read?,
         set_sge: q.wr_set_sge?,
         set_dc_addr,
     })
 }
 
-/// Posts one signalled DC RDMA_WRITE on the QP, with its work-request functions read from the QP at this call and
+/// Posts one signalled DC RDMA_WRITE (or, with `wr.read`, RDMA_READ) on the QP, with its work-request functions read from the QP at this call and
 /// never from a copy. mlx5 swaps `wr_complete` with the QP's state: outside RTS it is `mlx5_send_wr_complete_error`,
 /// which always returns EINVAL, and the move to RTS installs the real one (rdma-core `providers/mlx5/verbs.c`
 /// `set_qp_operational_state`). A copy taken when the QP was created, before RTS, therefore refused every post with
@@ -1124,9 +1159,10 @@ unsafe fn post_dc(q: *mut IbvQpEx, mq: *mut Mlx5QpEx, wr: &DcWr) -> Result<(), c
     // SAFETY: ownership: the QP's `wr_flags` member, between wr_start and wr_complete; bounds: one u32 write;
     // aliasing: the only writer; lifetime: the QP's.
     unsafe { (*q).wr_flags = IBV_SEND_SIGNALED };
-    // SAFETY: ownership: the caller's live QP; bounds: the caller checked the remote range; aliasing: none; lifetime:
-    // the QP's.
-    unsafe { (f.rdma_write)(q, wr.rkey, wr.remote) };
+    let op = if wr.read { f.rdma_read } else { f.rdma_write };
+    // SAFETY: ownership: the caller's live QP; bounds: the caller checked the remote range (a read lands in the local
+    // range, `len` bytes); aliasing: none; lifetime: the QP's.
+    unsafe { op(q, wr.rkey, wr.remote) };
     // SAFETY: ownership: the QP's mlx5 view and the caller's AH; bounds: none; aliasing: none; lifetime: both outlive
     // the work request.
     unsafe { (f.set_dc_addr)(mq, wr.ah, wr.dctn, wr.dc_key) };
@@ -1279,7 +1315,9 @@ impl HostRegion {
         let mut a = IbvQpAttr {
             qp_state: IBV_QPS_INIT,
             port_num: port,
-            qp_access_flags: (IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE) as c_uint,
+            qp_access_flags: (IBV_ACCESS_LOCAL_WRITE
+                | IBV_ACCESS_REMOTE_WRITE
+                | IBV_ACCESS_REMOTE_READ) as c_uint,
             ..IbvQpAttr::default()
         };
         modify(
@@ -1311,7 +1349,7 @@ impl HostRegion {
                 self.pd,
                 self.buf.cast(),
                 size as usize,
-                IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE,
+                IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE | IBV_ACCESS_REMOTE_READ,
             )
         };
         if self.mr.is_null() {
@@ -1331,7 +1369,7 @@ impl HostRegion {
         // SAFETY: ownership: our live DCT; bounds: reads `state` (libibverbs records it on each modify); aliasing:
         // read only; lifetime: the QP's.
         let state = unsafe { (*self.qp).state };
-        let access = IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE;
+        let access = IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE | IBV_ACCESS_REMOTE_READ;
         self.diag = format!(
             "mr_access=0x{access:x} dct_access=0x{access:x} dctn=0x{:06x} dc_key=0x{dc_key:x} dct_state={state} port={port} gid_index={gid_index}",
             dctn & 0x00ff_ffff
@@ -1451,6 +1489,9 @@ mod tests {
     unsafe extern "C" fn fake_write(_: *mut IbvQpEx, _: u32, _: u64) {
         SEEN.lock().unwrap().push("rdma_write");
     }
+    unsafe extern "C" fn fake_read(_: *mut IbvQpEx, _: u32, _: u64) {
+        SEEN.lock().unwrap().push("rdma_read");
+    }
     unsafe extern "C" fn fake_dc(_: *mut Mlx5QpEx, _: *mut IbvAh, _: u32, _: u64) {
         SEEN.lock().unwrap().push("dc_addr");
     }
@@ -1485,6 +1526,7 @@ mod tests {
         };
         q.wr_start = Some(fake_start);
         q.wr_rdma_write = Some(fake_write);
+        q.wr_rdma_read = Some(fake_read);
         q.wr_set_sge = Some(fake_sge);
         q.wr_complete = Some(fake_complete_error);
         let wr = DcWr {
@@ -1497,6 +1539,7 @@ mod tests {
             lkey: 2,
             addr: 0,
             len: 4096,
+            read: false,
         };
         // SAFETY: ownership: the test's mirrors; bounds: the fakes touch nothing; aliasing: the only user; lifetime:
         // the test's.
@@ -1522,10 +1565,20 @@ mod tests {
             ["start", "rdma_write", "dc_addr", "sge", "complete"]
         );
         assert_eq!((q.wr_id, q.wr_flags), (7, IBV_SEND_SIGNALED));
+        SEEN.lock().unwrap().clear();
+        let rd = DcWr { read: true, ..wr };
+        // SAFETY: ownership: the test's mirrors; bounds: the fakes touch nothing; aliasing: the only user; lifetime:
+        // the test's.
+        assert_eq!(unsafe { post_dc(&mut q, &mut mq, &rd) }, Ok(()));
+        assert_eq!(
+            SEEN.lock().unwrap()[1],
+            "rdma_read",
+            "R3's read takes the read op"
+        );
         q.wr_set_sge = None;
         // SAFETY: ownership: the test's mirrors; bounds: the fakes touch nothing; aliasing: the only user; lifetime:
         // the test's.
-        let missing = unsafe { post_dc(&mut q, &mut mq, &wr) };
+        let missing = unsafe { post_dc(&mut q, &mut mq, &rd) };
         assert_eq!(
             missing,
             Err(libc::ENOSYS),

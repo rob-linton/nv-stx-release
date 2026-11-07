@@ -142,6 +142,23 @@ pub trait DirectClientWriter: Send + Sync + 'static {
     fn write(&self, region: &Descriptor, offset: u64, bytes: Vec<u8>) -> WriteFuture;
 }
 
+/// A boxed read in flight: the bytes read, exactly the length asked.
+pub type ReadFuture = Pin<Box<dyn Future<Output = Result<Vec<u8>, DirectError>> + Send>>;
+
+/// A provider that reads bytes out of a client's registered region (PUT by RDMA_READ; RDMA R3, DEVELOPMENT-ONLY).
+/// Implemented only outside the core; the core calls it only after [`Descriptor::holds`] passed for the read.
+///
+/// The drop fence (SEAM-16 OD-EXT-39 (a), as for [`DirectClientWriter`]): a dropped [`ReadFuture`] fences before its
+/// drop returns, so the provider's local landing buffer is never written after the drop returns and is never handed
+/// to anyone else while a read into it is posted. A read not yet posted is cancelled and never posted; a posted read
+/// makes the drop block until its completion is reaped, or until the provider has quiesced the path. The core treats
+/// a dropped read as failed: no byte of it reaches the object.
+pub trait DirectClientReader: Send + Sync + 'static {
+    /// Reads `len` bytes at `offset` from the region `region` names; resolves with exactly `len` bytes once the read
+    /// completed, or with the reason it did not.
+    fn read(&self, region: &Descriptor, offset: u64, len: u32) -> ReadFuture;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

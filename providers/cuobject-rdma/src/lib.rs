@@ -23,7 +23,9 @@ use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll, Waker};
 
-pub use nv_stx_transport::cuobject::{Descriptor, DirectClientWriter, DirectError, WriteFuture};
+pub use nv_stx_transport::cuobject::{
+    Descriptor, DirectClientReader, DirectClientWriter, DirectError, ReadFuture, WriteFuture,
+};
 
 // SEAM-01 INV-WS-05: the only module of this crate where `unsafe` is allowed (schemas/workspace/unsafe-allowlist.toml).
 #[allow(unsafe_code)]
@@ -103,16 +105,19 @@ impl fmt::Display for OpenError {
 
 impl std::error::Error for OpenError {}
 
-/// One synchronous writer over one device: [`verbs::DciEngine`] in the product, a fake in the tests. `write` returns
-/// only once the write's bytes have landed or can no longer land (the fence).
+/// One synchronous writer and reader over one device: [`verbs::DciEngine`] in the product, a fake in the tests.
+/// `write` returns only once the write's bytes have landed or can no longer land, and `read` only once the read's
+/// bytes are in the engine's own buffer and copied out, or can no longer arrive (the fence, OD-EXT-39 (a)).
 pub(crate) trait Engine {
     fn write(&mut self, region: &Descriptor, offset: u64, bytes: &[u8]) -> Result<(), DirectError>;
+    fn read(&mut self, region: &Descriptor, offset: u64, len: u32) -> Result<Vec<u8>, DirectError>;
 }
 
 enum State {
     Queued,
     Running,
-    Done(Result<(), DirectError>),
+    /// A write's result carries no bytes; a read's carries the bytes read.
+    Done(Result<Vec<u8>, DirectError>),
     Cancelled,
     Taken,
 }
@@ -128,11 +133,16 @@ impl Slot {
     }
 }
 
+enum Op {
+    Write(Vec<u8>),
+    Read(u32),
+}
+
 struct Job {
     slot: Arc<Slot>,
     region: Descriptor,
     offset: u64,
-    bytes: Vec<u8>,
+    op: Op,
 }
 
 /// The provider: a worker thread owning the device resources, fed one write at a time.
@@ -192,7 +202,12 @@ fn run<E: Engine>(engine: &mut E, job: Job) {
         }
         g.0 = State::Running;
     }
-    let r = engine.write(&job.region, job.offset, &job.bytes);
+    let r = match &job.op {
+        Op::Write(bytes) => engine
+            .write(&job.region, job.offset, bytes)
+            .map(|()| Vec::new()),
+        Op::Read(len) => engine.read(&job.region, job.offset, *len),
+    };
     let waker = {
         let mut g = job.slot.lock();
         g.0 = State::Done(r);
@@ -204,18 +219,19 @@ fn run<E: Engine>(engine: &mut E, job: Job) {
     }
 }
 
-/// The future of one write (the drop fence is its `Drop`).
-struct Pending {
+/// The future of one write or read (the drop fence is its `Drop`); `map` turns the bytes into the output.
+struct Pending<T> {
     slot: Arc<Slot>,
+    map: fn(Vec<u8>) -> T,
 }
 
-impl Future for Pending {
-    type Output = Result<(), DirectError>;
+impl<T> Future for Pending<T> {
+    type Output = Result<T, DirectError>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let mut g = self.slot.lock();
         match std::mem::replace(&mut g.0, State::Taken) {
-            State::Done(r) => Poll::Ready(r),
+            State::Done(r) => Poll::Ready(r.map(self.map)),
             State::Taken | State::Cancelled => Poll::Ready(Err(DirectError::Failed)),
             other => {
                 g.0 = other;
@@ -226,7 +242,7 @@ impl Future for Pending {
     }
 }
 
-impl Drop for Pending {
+impl<T> Drop for Pending<T> {
     fn drop(&mut self) {
         let mut g = self.slot.lock();
         loop {
@@ -244,12 +260,9 @@ impl Drop for Pending {
     }
 }
 
-impl DirectClientWriter for CuObjectRdma {
-    fn write(&self, region: &Descriptor, offset: u64, bytes: Vec<u8>) -> WriteFuture {
-        let fits = u64::try_from(bytes.len()).is_ok_and(|n| region.holds(offset, n));
-        if !fits {
-            return Box::pin(std::future::ready(Err(DirectError::OutOfRegion)));
-        }
+impl CuObjectRdma {
+    /// Queues `op`; `None` when the worker is gone.
+    fn submit(&self, region: &Descriptor, offset: u64, op: Op) -> Option<Arc<Slot>> {
         let slot = Arc::new(Slot {
             m: Mutex::new((State::Queued, None)),
             cv: Condvar::new(),
@@ -258,18 +271,42 @@ impl DirectClientWriter for CuObjectRdma {
             slot: Arc::clone(&slot),
             region: region.clone(),
             offset,
-            bytes,
+            op,
         };
-        let sent = self
-            .jobs
+        self.jobs
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .send(job)
-            .is_ok();
-        if !sent {
-            return Box::pin(std::future::ready(Err(DirectError::Unavailable)));
+            .is_ok()
+            .then_some(slot)
+    }
+}
+
+impl DirectClientWriter for CuObjectRdma {
+    fn write(&self, region: &Descriptor, offset: u64, bytes: Vec<u8>) -> WriteFuture {
+        let fits = u64::try_from(bytes.len()).is_ok_and(|n| region.holds(offset, n));
+        if !fits {
+            return Box::pin(std::future::ready(Err(DirectError::OutOfRegion)));
         }
-        Box::pin(Pending { slot })
+        match self.submit(region, offset, Op::Write(bytes)) {
+            Some(slot) => Box::pin(Pending { slot, map: |_| () }),
+            None => Box::pin(std::future::ready(Err(DirectError::Unavailable))),
+        }
+    }
+}
+
+impl DirectClientReader for CuObjectRdma {
+    fn read(&self, region: &Descriptor, offset: u64, len: u32) -> ReadFuture {
+        if len == 0 || !region.holds(offset, u64::from(len)) {
+            return Box::pin(std::future::ready(Err(DirectError::OutOfRegion)));
+        }
+        match self.submit(region, offset, Op::Read(len)) {
+            Some(slot) => Box::pin(Pending {
+                slot,
+                map: |bytes| bytes,
+            }),
+            None => Box::pin(std::future::ready(Err(DirectError::Unavailable))),
+        }
     }
 }
 
@@ -304,6 +341,21 @@ mod tests {
             let o = usize::try_from(offset).unwrap();
             r[o..o + bytes.len()].copy_from_slice(bytes);
             Ok(())
+        }
+
+        /// The read's DMA into the engine's own buffer is in flight until `release`, then 50 ms more.
+        fn read(&mut self, _: &Descriptor, offset: u64, len: u32) -> Result<Vec<u8>, DirectError> {
+            let _ = self.started.send(offset);
+            let (m, cv) = &*self.release;
+            let mut go = m.lock().unwrap();
+            while !*go {
+                go = cv.wait(go).unwrap();
+            }
+            drop(go);
+            std::thread::sleep(Duration::from_millis(50));
+            let r = self.region.lock().unwrap();
+            let o = usize::try_from(offset).unwrap();
+            Ok(r[o..o + len as usize].to_vec())
         }
     }
 
@@ -398,6 +450,63 @@ mod tests {
             "the cancelled write was never posted"
         );
         opener.join().unwrap();
+    }
+
+    #[test]
+    fn a_read_resolves_with_exactly_the_bytes_asked() {
+        let (p, _started, release, region) = fake();
+        region.lock().unwrap()[4..8].copy_from_slice(&[9, 8, 7, 6]);
+        open_gate(&release);
+        let d = Descriptor::parse(GOOD.as_bytes()).unwrap();
+        let mut f = DirectClientReader::read(&p, &d, 4, 4);
+        let mut cx = Context::from_waker(Waker::noop());
+        let r = loop {
+            if let Poll::Ready(r) = f.as_mut().poll(&mut cx) {
+                break r;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(r, Ok(vec![9, 8, 7, 6]));
+    }
+
+    /// OD-EXT-39 (a) for reads (RDMA R3): a read dropped while posted fences before the drop returns (the engine's
+    /// buffer is no longer being written); a read dropped while queued is never posted; a read past the region or of
+    /// zero bytes is refused before any post.
+    #[test]
+    fn a_dropped_read_fences_and_a_queued_one_is_never_posted() {
+        let (p, started, release, _region) = fake();
+        let d = Descriptor::parse(GOOD.as_bytes()).unwrap();
+        let posted = DirectClientReader::read(&p, &d, 0, 8);
+        let queued = DirectClientReader::read(&p, &d, 16, 8);
+        assert_eq!(started.recv_timeout(Duration::from_secs(5)), Ok(0));
+        drop(queued);
+        let gate = Arc::clone(&release);
+        let opened = Arc::new(AtomicBool::new(false));
+        let o2 = Arc::clone(&opened);
+        let opener = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            o2.store(true, Ordering::SeqCst);
+            open_gate(&gate);
+        });
+        drop(posted);
+        assert!(
+            opened.load(Ordering::SeqCst),
+            "the drop waited for the in-flight read"
+        );
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(
+            started.try_recv().is_err(),
+            "the cancelled read was never posted"
+        );
+        opener.join().unwrap();
+        let mut cx = Context::from_waker(Waker::noop());
+        for (off, len) in [(u64::from(d.size) - 2, 4), (0, 0)] {
+            let mut f = DirectClientReader::read(&p, &d, off, len);
+            assert_eq!(
+                f.as_mut().poll(&mut cx),
+                Poll::Ready(Err(DirectError::OutOfRegion))
+            );
+        }
     }
 
     #[test]

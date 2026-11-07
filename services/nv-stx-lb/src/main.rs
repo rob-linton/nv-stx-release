@@ -619,6 +619,8 @@ struct FrontInputs {
     /// RDMA R2: the cuObject direct-client provider, when the config names its device (dev-only); `None` keeps the
     /// 501 for a GET with an `x-amz-rdma-token`.
     direct: Option<std::sync::Arc<dyn nv_stx_transport::cuobject::DirectClientWriter>>,
+    /// RDMA R3: the same provider, for a cuObject PutObject's RDMA_READ (dev-only); `None` keeps the 501.
+    direct_read: Option<std::sync::Arc<dyn nv_stx_transport::cuobject::DirectClientReader>>,
 }
 
 #[cfg(all(feature = "provider-cp-021", feature = "bed-file-identity"))]
@@ -671,6 +673,7 @@ impl FrontInputs {
             cluster: self.cluster,
             exec: Some(exec),
             direct: self.direct,
+            direct_read: self.direct_read,
             stage: pipeline::stage::LbStage {
                 meters,
                 _spool: spool,
@@ -738,7 +741,7 @@ fn front_end_inputs(
         nv_stx_types::ArtifactDigest(cfg.release),
         core::num::NonZeroU64::MIN,
     );
-    let (adapter, direct) = cuobject_provider(cfg, adapter)?;
+    let (adapter, direct, direct_read) = cuobject_provider(cfg, adapter)?;
     Ok(FrontInputs {
         adapter,
         endpoints,
@@ -747,6 +750,7 @@ fn front_end_inputs(
         config_generation,
         cluster,
         direct,
+        direct_read,
     })
 }
 
@@ -760,6 +764,7 @@ fn cuobject_provider(
     (
         nv_stx_cp_021_s3::adapter::Cp021Adapter,
         Option<std::sync::Arc<dyn nv_stx_transport::cuobject::DirectClientWriter>>,
+        Option<std::sync::Arc<dyn nv_stx_transport::cuobject::DirectClientReader>>,
     ),
     config::LbConfigError,
 > {
@@ -771,13 +776,18 @@ fn cuobject_provider(
         })?;
         tracing::warn!(
             device = %c.device,
-            "cuobject-rdma: GET with x-amz-rdma-token admitted (DEVELOPMENT-ONLY, not M0-qualified)"
+            "cuobject-rdma: GET and PUT with x-amz-rdma-token admitted (DEVELOPMENT-ONLY, not M0-qualified)"
         );
-        return Ok((adapter.with_cuobject_get(), Some(std::sync::Arc::new(p))));
+        let p = std::sync::Arc::new(p);
+        return Ok((
+            adapter.with_cuobject_get().with_cuobject_put(),
+            Some(p.clone()),
+            Some(p),
+        ));
     }
     #[cfg(not(feature = "provider-cuobject-rdma"))]
     let _ = cfg;
-    Ok((adapter, None))
+    Ok((adapter, None, None))
 }
 
 /// The META-only sessions: how many beside a pool, and where a re-established session goes.

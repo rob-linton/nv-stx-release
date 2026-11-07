@@ -175,6 +175,9 @@ pub(crate) struct Pipeline<C = BoottimeClock> {
     /// WP RDMA R1: the direct-client RDMA writer of a cuObject GET (the provider crate's, behind a feature); `None`: a
     /// cuObject header is CP-021's `501 S3_CUOBJECT_NOT_QUALIFIED`, as before.
     pub(crate) direct: Option<std::sync::Arc<dyn nv_stx_transport::cuobject::DirectClientWriter>>,
+    /// RDMA R3 (development-only): the provider a cuObject PutObject's body is read through; `None` keeps the 501.
+    pub(crate) direct_read:
+        Option<std::sync::Arc<dyn nv_stx_transport::cuobject::DirectClientReader>>,
     /// What the tests observe of the decision path without unsealing anything (P5-3d-3a).
     #[cfg(test)]
     pub(crate) probe: Probe,
@@ -1249,14 +1252,25 @@ impl<C> Pipeline<C> {
     /// WP RDMA R1 (development-only; SEAM-07 OD-S3-24/29, XO ruling of 7 November 2026): a GetObject's cuObject token
     /// is admitted only signed and only with a provider, and its descriptor (P-5) must parse, before any dispatch, so
     /// no refused token ever reaches a transfer. Every other operation is unchanged (its own refusals stand).
+    /// RDMA R3 (the XO's ruling (a)): a PutObject's likewise, with its signed object length, which must fit the
+    /// descriptor's region (`DM_RANGE_INVALID` otherwise), so a forged or oversize region never reaches a read.
     fn cuobject_precheck(&self, p: &nv_stx_s3::adapter::ParsedRequest<'_>) -> Result<(), S3Error> {
-        if p.op() != S3OperationId::GetObject {
-            return Ok(());
-        }
-        nv_stx_cp_021_s3::adapter::cuobject_get_precheck(p, self.direct.is_some())?;
+        let length = match p.op() {
+            S3OperationId::GetObject => {
+                nv_stx_cp_021_s3::adapter::cuobject_get_precheck(p, self.direct.is_some())?;
+                None
+            }
+            S3OperationId::PutObject => {
+                nv_stx_cp_021_s3::adapter::cuobject_put_precheck(p, self.direct_read.is_some())?
+            }
+            _ => return Ok(()),
+        };
         if let Some(t) = nv_stx_cp_021_s3::adapter::cuobject_token(p) {
-            nv_stx_transport::cuobject::Descriptor::parse(t)
+            let d = nv_stx_transport::cuobject::Descriptor::parse(t)
                 .map_err(|_| S3Error::code(nv_stx_errors::err::ERR_MALFORMED_MESSAGE))?;
+            if length.is_some_and(|n| !d.holds(0, n)) {
+                return Err(S3Error::code(nv_stx_errors::dm::DM_RANGE_INVALID));
+            }
         }
         Ok(())
     }
