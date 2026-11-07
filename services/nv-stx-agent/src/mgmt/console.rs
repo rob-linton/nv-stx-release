@@ -264,8 +264,8 @@ fn channel_target(
         .iter()
         .map(|d| rustls::pki_types::CertificateDer::from(d.clone()))
         .collect();
-    // SEAM-23 RN-7: the renewal schedule is the leaf's own lifetime; a stored chain with no readable window (it was
-    // checked at install, so only a corrupt record) dials nothing
+    // owner ruling RN-7: the renewal schedule is the leaf's own lifetime; a stored chain with no readable window (it
+    // was checked at install, so only a corrupt record) dials nothing
     let Some((credential_not_before, _)) = nv_stx_identity::cert::mgmt_credential_validity(&chain)
     else {
         tracing::warn!(
