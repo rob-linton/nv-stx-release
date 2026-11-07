@@ -202,25 +202,25 @@ fn normalise_user_code(s: &str) -> String {
 }
 
 /// An action-group name: 1-64 bytes of `[a-z0-9._-]`.
-fn valid_action(a: &str) -> bool {
+pub(super) fn valid_action(a: &str) -> bool {
     (1..=64).contains(&a.len())
         && a.bytes().all(|b| {
             b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
         })
 }
 
-fn now_ms() -> u64 {
+pub(super) fn now_ms() -> u64 {
     crate::now_unix().1
 }
 
-fn json<T: Serialize>(status: u16, v: &T) -> Answer {
+pub(super) fn json<T: Serialize>(status: u16, v: &T) -> Answer {
     serde_json::to_vec(v).map_or_else(
         |_| Answer::Problem(err::ERR_INTERNAL, None),
         |b| Answer::Json(status, b),
     )
 }
 
-fn store_answer<E>(e: TxnError<E>, f: impl FnOnce(E) -> Answer) -> Answer {
+pub(super) fn store_answer<E>(e: TxnError<E>, f: impl FnOnce(E) -> Answer) -> Answer {
     match e {
         TxnError::Refused(r) => f(r),
         TxnError::Store(nv_stx_auth::local::StoreError::OutcomeUnknown) => {
@@ -231,7 +231,7 @@ fn store_answer<E>(e: TxnError<E>, f: impl FnOnce(E) -> Answer) -> Answer {
 }
 
 /// One JSON object of type `T` (serde would also take the array form of a struct).
-fn parse<T: for<'de> Deserialize<'de>>(body: &[u8]) -> Option<T> {
+pub(super) fn parse<T: for<'de> Deserialize<'de>>(body: &[u8]) -> Option<T> {
     let v: serde_json::Value = serde_json::from_slice(body).ok()?;
     if !v.is_object() {
         return None;
@@ -336,8 +336,8 @@ struct DeviceView {
 }
 
 #[derive(Debug, Serialize)]
-struct Items<T> {
-    items: Vec<T>,
+pub(super) struct Items<T> {
+    pub(super) items: Vec<T>,
 }
 
 fn authorization_view(a: &DeviceAuthorization) -> AuthorizationView {

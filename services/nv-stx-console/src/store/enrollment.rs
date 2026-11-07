@@ -1,10 +1,11 @@
 //! The enrollment families of the console store (WP-D0-10 slice 2): `device_authorization` (SEAM-23 §3.4, §3.4.7)
 //! and `registered_device` (§3.15.1). JSON payloads (serde, `deny_unknown_fields`); IDs, keys and digests as their
-//! text or lowercase hex forms. The `device_code` is never stored, only its SHA-256 (§3.4.4).
+//! text or lowercase hex forms. The `device_code` is never stored, only its SHA-256 (§3.4.4). WP-D1-01 T1 adds the PDK
+//! role's `dev_session` family (SEAM-23 §3.20.1, §3.24; shape SEAM-17 §3.18.5).
 
 use serde::{Deserialize, Serialize};
 
-use super::{REC_DEVICE_AUTHORIZATION, REC_REGISTERED_DEVICE};
+use super::{REC_DEV_SESSION, REC_DEVICE_AUTHORIZATION, REC_REGISTERED_DEVICE};
 
 /// §3.4.7's states.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -80,11 +81,48 @@ pub(crate) struct RegisteredDevice {
     pub(crate) registered_unix_ms: u64,
 }
 
+/// SEAM-17 §3.18.5's session states.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum DevSessionState {
+    Created,
+    Active,
+    Stopping,
+    Stopped,
+    Invalidated,
+}
+
+/// One PDK development session: the pin of SEAM-17 §3.18.5 (exact cards, workspace, permitted operations, external
+/// test endpoints). `development_epochs` is pinned at `start`, from the cards' HELLO (SEAM-23 §3.20.1), so a session
+/// this slice creates holds none and stays `created`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DevSession {
+    /// `ds_…`.
+    pub(crate) id: String,
+    /// The exact registered cards, `nd_…`.
+    pub(crate) cards: Vec<String>,
+    /// (`nd_…`, `development_epoch`), pinned at start.
+    pub(crate) development_epochs: Vec<(String, u64)>,
+    /// The disposable workspace's name.
+    pub(crate) workspace: String,
+    pub(crate) permitted_operations: Vec<String>,
+    pub(crate) external_test_endpoints: Vec<String>,
+    pub(crate) state: DevSessionState,
+    /// The administrator who created it, `pr_…`.
+    pub(crate) created_by: String,
+    /// Unix milliseconds (the console's system clock).
+    pub(crate) created_unix_ms: u64,
+    /// Unix milliseconds.
+    pub(crate) expires_unix_ms: u64,
+}
+
 /// A record of an enrollment batch.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Rec {
     Authorization(DeviceAuthorization),
     Device(RegisteredDevice),
+    Session(DevSession),
 }
 
 impl Rec {
@@ -92,6 +130,7 @@ impl Rec {
         match self {
             Self::Authorization(a) => Some((REC_DEVICE_AUTHORIZATION, serde_json::to_vec(a).ok()?)),
             Self::Device(d) => Some((REC_REGISTERED_DEVICE, serde_json::to_vec(d).ok()?)),
+            Self::Session(x) => Some((REC_DEV_SESSION, serde_json::to_vec(x).ok()?)),
         }
     }
 
@@ -101,20 +140,22 @@ impl Rec {
                 .ok()
                 .map(Self::Authorization),
             REC_REGISTERED_DEVICE => serde_json::from_slice(payload).ok().map(Self::Device),
+            REC_DEV_SESSION => serde_json::from_slice(payload).ok().map(Self::Session),
             _ => None,
         }
     }
 }
 
-/// The enrollment state the journal replays to.
+/// The enrollment and session state the journal replays to.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Enrollment {
     pub(crate) authorizations: Vec<DeviceAuthorization>,
     pub(crate) devices: Vec<RegisteredDevice>,
+    pub(crate) sessions: Vec<DevSession>,
 }
 
 impl Enrollment {
-    /// Upserts `r` (authorizations by `id`, devices by `node_id`).
+    /// Upserts `r` (authorizations and sessions by `id`, devices by `node_id`).
     pub(crate) fn apply(&mut self, r: Rec) {
         match r {
             Rec::Authorization(a) => {
@@ -131,12 +172,24 @@ impl Enrollment {
                     self.devices.push(d);
                 }
             }
+            Rec::Session(x) => {
+                if let Some(slot) = self.sessions.iter_mut().find(|y| y.id == x.id) {
+                    *slot = x;
+                } else {
+                    self.sessions.push(x);
+                }
+            }
         }
     }
 
     /// The authorization `id`.
     pub(crate) fn authorization(&self, id: &str) -> Option<&DeviceAuthorization> {
         self.authorizations.iter().find(|a| a.id == id)
+    }
+
+    /// The session `id`.
+    pub(crate) fn session(&self, id: &str) -> Option<&DevSession> {
+        self.sessions.iter().find(|x| x.id == id)
     }
 
     /// The registered device `node_id`.
