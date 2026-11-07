@@ -1700,7 +1700,8 @@ impl ExecConn for SessionExec {
     ) -> proto::ResponseEnvelope {
         // WP-D0-11 PR-4a: one span per answered Dispatch; the answer itself is never changed
         // EX-D0-11: the provider calls it makes become child spans under its own span ID
-        let (start_ns, started) = (unix_ns(), Instant::now());
+        // the span start in ns, from the span clock its children use too (record times stay on `unix_ns`)
+        let (start_ns, started) = (super::spans::now_unix_ns(), Instant::now());
         // PILOT (XO item 2): a write keeps a worker awake for its CP-019 replies (reads gained nothing in the A/B)
         let _warm = (self.host.warm.as_ref())
             .filter(|_| matches!(kind, TargetKind::Put | TargetKind::Part))
