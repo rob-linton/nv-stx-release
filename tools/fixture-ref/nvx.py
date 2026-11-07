@@ -1066,6 +1066,9 @@ def seed_key(label):
 PUB_SK, PUB_PK = seed_key("nv-stx fixture publisher key 1")
 BLD_SK, BLD_PK = seed_key("nv-stx fixture builder key 1")
 PUB_KID, BLD_KID = "fixture-publisher-1", "fixture-builder-1"
+# a key no policy lists (WP-D0-02 task 5's wrong-signer negatives)
+STRANGER_SK, STRANGER_PK = seed_key("nv-stx fixture stranger key 1")
+STRANGER_KID = "stranger-publisher-1"
 REV, TREE, LOCK = "0123456789abcdef0123456789abcdef01234567", "11" * 32, "22" * 32
 RUSTC = "rustc 1.98.1 (48a229cea 2026-09-01)\nbinary: rustc\nhost: aarch64-unknown-linux-gnu\nrelease: 1.98.1"
 
@@ -1254,7 +1257,9 @@ class Art:
                   "name": m["name"], "version": m["version"], "security_version": m["security_version"], "release_id": m["release_id"]}
             if self.release_mutator: st = self.release_mutator(st)
             body = jcs(st)
-            env = json.loads(envelope(REL_TYPE, body, [(PUB_KID, PUB_SK)]))
+            # WP-D0-02 task 5: "stranger" signs under an unlisted key ID, "wrong-key" under the publisher's listed ID
+            signer = {"stranger": (STRANGER_KID, STRANGER_SK), "wrong-key": (PUB_KID, STRANGER_SK)}.get(self.sign, (PUB_KID, PUB_SK))
+            env = json.loads(envelope(REL_TYPE, body, [signer]))
             if self.sign == "tamper":
                 env["payload"] = b64(body.replace(b"fixture-0.3.0", b"fixture-0.3.9"))
             envs.append(jcs(env))
@@ -1322,6 +1327,15 @@ def cases():
     oe, od = Art(sign=True, provenance=True, release_mutator=lambda s: dict(s, artifact_digest="sha256:" + "ab" * 32)).build()
     add("statement-for-other-artifact", "validly signed statement naming another digest", assemble(oe),
         [dict(prod, expect="DEP_SIGNER_NOT_TRUSTED", step=10)], od)
+    # WP-D0-02 task 5: wrong signer. A valid signature by a key no policy lists is skipped, so nothing is admitted; the
+    # same key under the publisher's listed key ID fails that key's check
+    xe, xd = Art(sign="stranger", provenance=True).build()
+    add("unknown-signer", "a valid release signature by a key no policy lists", assemble(xe),
+        [dict(prod, expect="DEP_SIGNER_NOT_TRUSTED", step=10),
+         dict(dev, expect="ok", signature_status="not_required_development", provenance_status="unverified")], xd)
+    we, wd = Art(sign="wrong-key", provenance=True).build()
+    add("wrong-key-under-listed-id", "a release signature by another key under the publisher's listed key ID", assemble(we),
+        [dict(prod, expect="DEP_SIGNER_NOT_TRUSTED", step=10)], wd)
     me, md = Art(sign=True).build()
     add("missing-provenance", "release envelope only", assemble(me), [dict(prod, expect="DEP_PROVENANCE_INVALID", step=11)], md)
     add("stale-trust-timestamp", "valid-signed-fixture bytes at a time after the trust timestamp expired", assemble(se),
@@ -1339,6 +1353,11 @@ def cases():
                 + b"".join(tar_entry(p, d) for p, d in base_entries[2:]) + tar_end())
     add("symlink-entry", "a symbolic link entry", special(b"2", "/etc/passwd"), [L])
     add("hardlink-entry", "a hard link entry", special(b"1", "manifest.json"), [L])
+    # WP-D0-02 task 5: oversize, a files table one entry over MAX_FILES (refused before any entry is read)
+    pad = [{"path": "share/pad/%04d" % i, "size": 0, "sha256": hashlib.sha256(b"").hexdigest(), "mode": "0444",
+            "encoding": "none"} for i in range(MAX_FILES + 1 - len(Art().files()))]
+    oe2, _ = Art(manifest_patch={"files": lambda fs: fs + pad}).build()
+    add("too-many-files", "a files table of MAX_FILES + 1 entries", assemble(oe2), [L])
     add("chardev-entry", "a character device entry", special(b"3"), [L])
     add("fifo-entry", "a FIFO entry", special(b"6"), [L])
     add("directory-entry", "a directory entry", special(b"5"), [L])
