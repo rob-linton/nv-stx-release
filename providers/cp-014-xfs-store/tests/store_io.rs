@@ -1234,3 +1234,32 @@ fn lane_fanout_spreads_small_batches_over_the_keys_lanes_and_keeps_large_and_str
     );
     assert_eq!(segments(&pool1), 1);
 }
+
+/// D36 lane fan-out, review L1: each key takes its own turn. Two keys (two security domains) whose small batches
+/// strictly alternate still spread over both of their lanes; a store-wide counter pinned each to one slot.
+#[test]
+fn lane_fanout_turns_are_per_key_so_alternating_keys_each_use_every_lane() {
+    let pool = pool_with(AllocationState::Active);
+    let st = store(&pool).with_small_record_lanes(2);
+    let sc = scope(&OWNER, rw());
+    let tlvs = [profile_context()];
+    let (d1, d2) = (OWNER.security_domain_id, [0xE5; 16]);
+    let p = pattern(80, 16 << 10);
+    let mut segs: [Vec<[u8; 16]>; 2] = [Vec::new(), Vec::new()];
+    for (n, id) in (600u64..608).enumerate() {
+        let d = if n % 2 == 0 { d1 } else { d2 };
+        let r = block_on(st.write_records(&sc, batch(&[record(id, d, &p, &tlvs)])))
+            .unwrap()
+            .remove(0);
+        assert_eq!(read_all(&st, &sc, &r), p);
+        segs[n % 2].push(r.locator.segment_id);
+    }
+    for (k, s) in segs.iter().enumerate() {
+        assert_ne!(
+            s[0], s[1],
+            "key {k}: consecutive batches take different lanes"
+        );
+        assert_eq!((s[0], s[1]), (s[2], s[3]), "key {k}: and alternate");
+    }
+    assert_eq!(segments(&pool), 4, "two lanes per key");
+}

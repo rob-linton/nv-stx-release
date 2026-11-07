@@ -132,8 +132,9 @@ pub struct XfsStore {
     streams: Mutex<HashMap<[u8; 16], Vec<StreamSegment>>>,
     /// D36 lane fan-out: lanes per key for small-record batches (1: no fan-out).
     small_record_lanes: u8,
-    /// Round-robin over those lanes.
-    next_slot: AtomicU64,
+    /// Round-robin over those lanes, one turn counter per key (its slot-0 form): a store-wide counter would let keys
+    /// that alternate pin each key to one slot.
+    next_slot: Mutex<HashMap<LaneKey, u8>>,
 }
 
 fn mismatch() -> NvStxError {
@@ -181,7 +182,7 @@ impl XfsStore {
             lanes: Mutex::new(HashMap::new()),
             streams: Mutex::new(HashMap::new()),
             small_record_lanes: 1,
-            next_slot: AtomicU64::new(0),
+            next_slot: Mutex::new(HashMap::new()),
         }
     }
 
@@ -369,6 +370,7 @@ impl XfsStore {
         // D36 lane fan-out: a small-record group takes the next of its key's lanes; its records stay together, so one
         // group is still one append and one sync
         if self.small_record_lanes > 1 && stream.is_none() {
+            let mut turns = self.next_slot.lock().map_err(|_| poisoned_lock())?;
             for (key, idx) in &mut groups {
                 let small = idx.iter().all(|&i| {
                     batch
@@ -377,10 +379,16 @@ impl XfsStore {
                         .is_some_and(|r| r.payload.len() <= FANOUT_MAX_PAYLOAD)
                 });
                 if small {
-                    let n = self.next_slot.fetch_add(1, Ordering::Relaxed);
-                    key.slot = n
-                        .checked_rem(u64::from(self.small_record_lanes))
-                        .and_then(|s| u8::try_from(s).ok())
+                    // the key's own turn: its next slot, wrapping at the lane count (one entry per key ever written,
+                    // as bounded as the lane map's keys)
+                    let turn = match turns.get_mut(key) {
+                        Some(t) => t,
+                        None => turns.entry(key.clone()).or_insert(0),
+                    };
+                    key.slot = *turn;
+                    *turn = turn
+                        .checked_add(1)
+                        .filter(|t| *t < self.small_record_lanes)
                         .unwrap_or(0);
                 }
             }
