@@ -47,7 +47,8 @@ L1 = [["nv-stx-mgmt-api", "nv-stx-telemetry"],
       ["nv-stx-billing", "nv-stx-telemetry"],     # ProducerId/ProducerKind re-export (SEAM-25 §3.9)
       ["nv-stx-mgmt-api", "nv-stx-config"],       # NodeMode, readiness projections (SEAM-17 §3.18.3)
       ["nv-stx-config", "nv-stx-dcbor"],          # 0x8041 CoreUpgrade payload codec (SEAM-19 §3.18.1; SEAM-01 0.37)
-      ["nv-stx-mgmt-api", "nv-stx-dcbor"]]        # 0x0040/0x0042 payload codecs (SEAM-17 §3.10.5; SEAM-01 0.63, P7)
+      ["nv-stx-mgmt-api", "nv-stx-dcbor"],        # 0x0040/0x0042 payload codecs (SEAM-17 §3.10.5; SEAM-01 0.63, P7)
+      ["nv-stx-console-proto", "nv-stx-dcbor"]]   # 0x8021 and 0x8023 console-claim payload codecs (SEAM-23 §3.5.1; WP-D0-09 slice 1, code first)
 L2 = [["nv-stx-locks", "nv-stx-metadata"], ["nv-stx-kms-client", "nv-stx-identity"],
       ["nv-stx-s3", "nv-stx-locks"], ["nv-stx-kms-client", "nv-stx-locks"],   # QualifiedNow (nv-stx-s3), TrustedTime, MonotonicClock
       ["nv-stx-identity", "nv-stx-net"],
@@ -147,7 +148,8 @@ allowed-literals = [
 # until the kernel AuditAdmission replaces it, with no change to the bytes. WP-D0-07 S1.7 PR-1 (XO ruling Q1, code
 # first; the SEAM-01 row follows in the docs PR) adds PackageUploadId 0x004E: the upload session ID the management host
 # issues at reservation (SEAM-17 §3.14.2; SEAM-02 §3.2).
-"nv-stx-agent"    = ["0x000F", "0x0010", "0x0018", "0x001B", "0x004E", "0x00A3", "0x00D0"]
+# WP-D0-09 slice 1 (XO GO of 7 November 2026, code first; the SEAM-01/02 row follows in the docs PR) adds ConsoleBindingId 0x001A: the binding ID `POST /v1/system/console-bindings` issues with its pending 0x8021 (SEAM-17 §3.17.2; SEAM-23 §3.3).
+"nv-stx-agent"    = ["0x000F", "0x0010", "0x0018", "0x001A", "0x001B", "0x004E", "0x00A3", "0x00D0"]
 
 [mint.kernel-kinds]       # SEAM-01 0.53 §3.5, INV-WS-40; SEAM-02 §3.2 "Issued by": the kernel-issued kinds each
                           # kernel-linked package draws, only as nv-stx-kernel::ids::mint::<its marker, kind>. A "*"

@@ -11,6 +11,7 @@
 )]
 
 pub mod auth;
+pub mod console;
 #[cfg(feature = "dev")]
 pub mod dev;
 pub mod footprint;

@@ -1956,7 +1956,9 @@ pub(crate) async fn route<S: AsyncRead + Unpin>(
     }
 }
 
-fn idempotency_key(head: &Head) -> Result<String, Refusal> {
+/// The request's one `Idempotency-Key` (SEAM-20 §3.17): required, 16-128 bytes of `[A-Za-z0-9._~-]`. Read from the head,
+/// so a route checks it before a byte of the body (the upload routes and `POST /v1/system/console-bindings`).
+pub(crate) fn idempotency_key(head: &Head) -> Result<String, Refusal> {
     match head.headers.all("idempotency-key").as_slice() {
         [] => Err(Refusal::problem(err::ERR_IDEMPOTENCY_KEY_REQUIRED)),
         [k] if valid_idempotency_key(k) => Ok((*k).to_owned()),
