@@ -1139,7 +1139,9 @@ pub(crate) async fn redeem(dz: &str, body: &[u8], console: &Arc<Console>) -> Ans
                         revision: previous.map_or(0, |p| p.revision().saturating_add(1)),
                         revoked_credential_floor: 0,
                         pending_delegation: None,
-                        desired: None,
+                        // ... and its desired state at its revision (§3.15.2; #1287 review M1): a revision that
+                        // restarted at 0 would let an If-Match taken before the re-registration match again
+                        desired: previous.and_then(|p| p.desired.clone()),
                     };
                     let redeemed = DeviceAuthorization {
                         state: AuthState::Redeemed,
