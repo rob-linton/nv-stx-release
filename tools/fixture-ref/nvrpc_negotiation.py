@@ -30,7 +30,7 @@ Check:      python3 -I tools/fixture-ref/nvrpc_negotiation.py --check schemas/rp
 """
 import sys
 
-REGISTERED = (1 << 19) - 1 | 1 << 64
+REGISTERED = (1 << 20) - 1 | 1 << 64
 HARD = 1 << 20
 
 
@@ -95,7 +95,7 @@ def cases():
     add("both-require-each-lacks", side(BASE | b(13), b(13)), side(BASE | b(14), b(14)))
     # bit 19 is the first unregistered bit (bit 17 is exec.complete-continuation and bit 18 permit.crc32c since
     # 7 November 2026)
-    add("peer-reserved-supported", side(BASE, CORE), side(BASE | b(19), CORE))
+    add("peer-reserved-supported", side(BASE, CORE), side(BASE | b(20), CORE))
     add("peer-reserved-required", side(BASE, CORE), side(BASE | b(127), b(127)))
     add("peer-reserved-bit-63", side(BASE, CORE), side(BASE | b(63), CORE))
     add("our-reserved-supported", side(BASE | b(65), CORE), side(BASE, CORE))
@@ -108,14 +108,14 @@ def cases():
     add("major-touching", side(BASE, CORE, (1, 2, 0)), side(BASE, CORE, (2, 3, 0)))
     add("our-major-min-zero", side(BASE, CORE, (0, 1, 0)), side(BASE, CORE))
     add("peer-major-inverted", side(BASE, CORE), side(BASE, CORE, (3, 2, 0)))
-    add("version-wins-over-features", side(BASE, CORE, (1, 1, 0)), side(BASE | b(19), b(19), (2, 2, 0)))
-    add("peer-unknown-supported-and-unbuilt-required", side(BASE, CORE), side(b(0, 8, 19), b(8)))
+    add("version-wins-over-features", side(BASE, CORE, (1, 1, 0)), side(BASE | b(20), b(20), (2, 2, 0)))
+    add("peer-unknown-supported-and-unbuilt-required", side(BASE, CORE), side(b(0, 8, 20), b(8)))
     # nv-stx7's #422 advisory (a): an unknown required bit the peer does not even list as supported is status 7, so the
     # unknown-required check runs before the required-within-supported check
-    add("peer-requires-unknown-unlisted", side(BASE, CORE), side(BASE, b(19)))
-    add("newer-minor-peer", side(BASE, CORE), side(BASE | b(19), CORE, (1, 1, 1)))
-    add("newer-peer-requires-new-bit", side(BASE, CORE), side(BASE | b(19), b(0, 19), (1, 1, 1)))
-    add("our-reserved-required", side(BASE | b(19), b(19)), side(BASE, CORE))
+    add("peer-requires-unknown-unlisted", side(BASE, CORE), side(BASE, b(20)))
+    add("newer-minor-peer", side(BASE, CORE), side(BASE | b(20), CORE, (1, 1, 1)))
+    add("newer-peer-requires-new-bit", side(BASE, CORE), side(BASE | b(20), b(0, 20), (1, 1, 1)))
+    add("our-reserved-required", side(BASE | b(20), b(20)), side(BASE, CORE))
     add("limits-minimum", side(BASE, CORE, lim=(65536, 100, 8)), side(BASE, CORE, lim=(200000, 50, 16)))
     add("limits-body-capped", side(BASE, CORE, lim=(4294967295, 10, 1)), side(BASE, CORE, lim=(4294967295, 20, 2)))
     add("limits-zero-passes", side(BASE, CORE, lim=(0, 0, 0)), side(BASE, CORE, lim=(10, 10, 10)))

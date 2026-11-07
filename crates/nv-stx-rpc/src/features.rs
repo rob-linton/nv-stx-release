@@ -302,15 +302,19 @@ mod tests {
             || b == 19
             || b == 64));
         assert_eq!(
-            FeatureSet::from_bits(1 << 19 | 1 << 127)
+            FeatureSet::from_bits(1 << 20 | 1 << 127)
                 .unregistered()
                 .bits()
                 .collect::<Vec<_>>(),
-            [19, 127]
+            [20, 127]
         );
         assert!(FeatureSet::REGISTERED.unregistered().is_empty());
         assert_eq!(FeatureSet::from_bits(5).to_bits(), 5);
-        assert_eq!(Feature::from_bit(19), None);
+        assert_eq!(Feature::from_bit(20), None);
+        assert_eq!(
+            Feature::from_bit(19).map(Feature::name),
+            Some("transport.local-relay")
+        );
         assert_eq!(
             Feature::from_bit(18).map(Feature::name),
             Some("permit.crc32c")

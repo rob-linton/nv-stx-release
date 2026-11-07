@@ -2451,9 +2451,9 @@ fn relay_events_name_a_12_byte_slot_and_never_carry_bytes() {
         event: Some(stream_event::Event::WindowGrant(WindowGrant {
             grants: refs
                 .iter()
-                .enumerate()
-                .map(|(i, r)| WindowGrantEntry {
-                    window_seq: i as u32,
+                .zip(0u32..)
+                .map(|(r, i)| WindowGrantEntry {
+                    window_seq: i,
                     remote_window: r.to_vec(),
                 })
                 .collect(),
