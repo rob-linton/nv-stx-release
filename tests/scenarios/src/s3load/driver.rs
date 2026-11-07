@@ -139,6 +139,12 @@ pub struct Window {
     pub t_end_unix: f64,
     pub p50_ms: f64,
     pub p99_ms: f64,
+    /// Crediting by bytes (RDMA R4): every credited op's size spread evenly over its own `[start, end]`, the part
+    /// inside this window. An op that started in the warm-up or ended after the last window adds its in-window share
+    /// here (and nothing to `tally`); a refused or withdrawn op adds nothing. So the window need not be long against
+    /// one operation, which completion crediting (`tally`, `gb_per_s`) requires.
+    pub prorated_bytes: u64,
+    pub prorated_gb_per_s: f64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -148,6 +154,8 @@ pub struct Report {
     pub warmup_ops: u64,
     /// Ops that completed after the last window (in flight at the deadline): counted, credited nowhere.
     pub late_ops: u64,
+    /// The windows' `prorated_bytes`, summed.
+    pub prorated_bytes: u64,
     /// Milliseconds from the run's start to its first completed op (any outcome), or `None` with no op: the first
     /// connect, TLS handshake and request together. It settles a stall like train-20261104T014043Z's from the record.
     pub first_completion_ms: Option<f64>,
@@ -872,15 +880,20 @@ fn tally(
         .collect();
     let mut lat: Vec<Vec<f64>> = vec![Vec::new(); n_windows as usize];
     let begin = t0 + if timed { cfg.warmup } else { Duration::ZERO };
+    // completion crediting: the window an op's completion falls in; `None` in the warm-up
+    let slot = |o: &Op| {
+        (o.end >= begin).then(|| {
+            if timed {
+                ((o.end - begin).as_secs_f64() / cfg.window.as_secs_f64()) as usize
+            } else {
+                0
+            }
+        })
+    };
     for o in ops {
-        if o.end < begin {
+        let Some(k) = slot(o) else {
             rep.warmup_ops += 1;
             continue;
-        }
-        let k = if timed {
-            ((o.end - begin).as_secs_f64() / cfg.window.as_secs_f64()) as usize
-        } else {
-            0
         };
         let Some(w) = win.get_mut(k) else {
             rep.late_ops += 1; // completed after the last window: credited nowhere, as warm-up ops are
@@ -915,9 +928,38 @@ fn tally(
             .map_or(0.0, |e| (e - t0).as_secs_f64())
             .max(1e-9)
     };
+    let bounds = |k: u32| {
+        let s = begin + Duration::from_secs_f64(span * f64::from(k));
+        (s, s + Duration::from_secs_f64(span))
+    };
+    // Crediting by bytes: each credited op's size spread evenly over its own [start, end], and the part inside window
+    // k credited to k. An op of zero duration counts wholly where completion crediting puts it (`slot`).
+    let mut share = vec![0f64; win.len()];
+    for o in ops {
+        if !matches!((&o.outcome, withdrawn.get(&o.i)), (Ok(()), None)) {
+            continue;
+        }
+        let d = o.end.saturating_duration_since(o.start).as_secs_f64();
+        if d == 0.0 {
+            if let Some(s) = slot(o).and_then(|k| share.get_mut(k)) {
+                *s += cfg.size as f64;
+            }
+            continue;
+        }
+        for (k, s) in (0u32..).zip(share.iter_mut()) {
+            let (ws, we) = bounds(k);
+            let (lo, hi) = (o.start.max(ws), o.end.min(we));
+            *s += cfg.size as f64 * hi.saturating_duration_since(lo).as_secs_f64() / d;
+        }
+    }
+    for (w, b) in win.iter_mut().zip(&share) {
+        w.prorated_bytes = b.round() as u64;
+        w.prorated_gb_per_s = b / span / 1e9;
+        rep.prorated_bytes += w.prorated_bytes;
+    }
     for (w, l) in win.iter_mut().zip(lat.iter_mut()) {
         w.gb_per_s = w.tally.credited_bytes as f64 / span / 1e9;
-        let start = begin + Duration::from_secs_f64(span * f64::from(w.index));
+        let (start, _) = bounds(w.index);
         (w.t_start_unix, w.t_end_unix) = (unix(start), unix(start) + span);
         l.sort_by(f64::total_cmp);
         let q = |p: f64| {
@@ -1024,6 +1066,58 @@ mod tests {
             "{:?}",
             r.windows[0]
         );
+    }
+
+    /// Crediting by bytes (the XO's conditions, 7 November 2026): a verified op that straddles two windows is credited
+    /// in both, its shares summing to its size; a refused op that straddles one is credited nothing anywhere.
+    #[test]
+    fn prorated_bytes_split_a_verified_op_across_windows_and_never_credit_a_refusal() {
+        let t0 = Instant::now();
+        let shares =
+            |r: &Report| -> Vec<u64> { r.windows.iter().map(|w| w.prorated_bytes).collect() };
+        let none = BTreeMap::new();
+        // windows: [150, 400) and [400, 650) ms
+        let straddles = [op(t0, 0, 300, 500, Ok(()))];
+        let r = tally(&straddles, &timed_cfg(), true, t0, 0.0, &none);
+        assert_eq!(shares(&r), [500, 500], "{r:?}");
+        assert_eq!(r.prorated_bytes, 1000, "the shares sum to the op's size");
+        let credited: Vec<u64> = r.windows.iter().map(|w| w.tally.credited_bytes).collect();
+        assert_eq!(credited, [0, 1000], "completion crediting is unchanged");
+        let refused = [op(t0, 0, 200, 450, Err(Refusal::Status(503)))];
+        let r = tally(&refused, &timed_cfg(), true, t0, 0.0, &none);
+        assert_eq!((shares(&r), r.prorated_bytes), (vec![0, 0], 0), "{r:?}");
+
+        // the edges: a warm-up op, a late op, a withdrawn op and a zero-duration op
+        let ops = [
+            op(t0, 0, 300, 500, Ok(())),                    // 500 + 500
+            op(t0, 1, 200, 450, Err(Refusal::Status(503))), // nothing
+            op(t0, 2, 160, 600, Ok(())), // acknowledged, read-back failed: nothing
+            op(t0, 3, 50, 250, Ok(())), // started in the warm-up: its last 100 of 200 ms, 500, in window 0
+            op(t0, 4, 600, 900, Ok(())), // late: its first 50 of 300 ms, 167, in window 1
+            op(t0, 5, 420, 420, Ok(())), // zero duration: wholly where it completes, window 1
+        ];
+        let withdrawn = BTreeMap::from([(
+            2,
+            Refusal::ReadbackFailed(Box::new(Refusal::DigestMismatch)),
+        )]);
+        let r = tally(&ops, &timed_cfg(), true, t0, 0.0, &withdrawn);
+        assert_eq!(shares(&r), [1000, 1667], "{r:?}");
+        assert_eq!(r.prorated_bytes, 2667);
+        assert!(
+            (r.windows[1].prorated_gb_per_s - (500.0 + 1000.0 / 6.0 + 1000.0) / 0.25 / 1e9).abs()
+                < 1e-15
+        );
+        // completion crediting of the same ops: window 0 has op 3, window 1 has ops 0 and 5; op 4 is late
+        let credited: Vec<u64> = r.windows.iter().map(|w| w.tally.credited_bytes).collect();
+        assert_eq!(credited, [1000, 2000]);
+        assert_eq!(r.late_ops, 1);
+
+        // an untimed run's one window holds every verified op whole
+        let mut cfg = timed_cfg();
+        cfg.limit = Some(2);
+        let ops = [op(t0, 0, 0, 100, Ok(())), op(t0, 1, 100, 300, Ok(()))];
+        let r = tally(&ops, &cfg, false, t0, 0.0, &none);
+        assert_eq!((shares(&r), r.prorated_bytes), (vec![2000], 2000), "{r:?}");
     }
 
     #[test]
