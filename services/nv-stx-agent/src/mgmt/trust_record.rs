@@ -9,9 +9,135 @@ use nv_stx_config::trust_record::{self as rec, RecordError, TrustRecord};
 use nv_stx_journal::frame::Frame;
 use nv_stx_package::TrustPolicy;
 
-#[cfg_attr(not(test), allow(unused_imports))] // S6h-2 journals with it; the tests seed with it
 pub(crate) use nv_stx_config::trust_record::PAYLOAD_VERSION;
 pub(crate) use nv_stx_config::trust_record::RECORD_TYPE;
+
+/// `action` of `mgt.trust.updated`: SEAM-17's MGT audit_code 11, `system.trust.update`.
+pub(crate) const ACTION_TRUST_UPDATE: u32 = 11;
+/// The route's operation name (`details.common.operation_name`).
+const OPERATION: &str = "system.trust.update";
+
+/// The wire name of a policy class (the trust view's and the audit record's).
+pub(crate) fn class_name(c: nv_stx_package::PolicyClass) -> &'static str {
+    match c {
+        nv_stx_package::PolicyClass::Production => "production",
+        nv_stx_package::PolicyClass::PreRelease => "pre-release",
+        nv_stx_package::PolicyClass::Fixture => "fixture",
+    }
+}
+
+/// The `mgt.trust.updated` event (S1.6 S6-R25) of `principal` replacing generation `from` with `to` (`json` its exact
+/// bytes) on `node` at `occurred_unix_ns`, unencoded. Never key bytes.
+pub(crate) fn update_event(
+    event_id: [u8; 16],
+    node: [u8; 16],
+    occurred_unix_ns: i64,
+    principal: [u8; 16],
+    from: u64,
+    to: &TrustPolicy,
+    json: &[u8],
+) -> nv_stx_telemetry::audit::proto::AuditEvent {
+    use nv_stx_telemetry::audit::proto::{
+        self, actor::Actor as ActorForm, audit_details::Details, audit_outcome::Outcome,
+        audit_source::Source, mode_stamp::Mode,
+    };
+    let scope = proto::TelemetryScope {
+        kind: proto::ScopeKind::Node as i32,
+        node_id: node.to_vec(),
+        ..Default::default()
+    };
+    proto::AuditEvent {
+        schema_version: nv_stx_telemetry::audit::SCHEMA_VERSION,
+        event_id: event_id.to_vec(),
+        kind_code: nv_stx_telemetry::audit::kinds::MGT_TRUST_UPDATED,
+        stream: Some(proto::AuditStreamRef {
+            scope: Some(scope.clone()),
+            stream_kind: proto::StreamKind::J1 as i32,
+            partition: vec![],
+        }),
+        occurred_unix_ns,
+        clock: Some(proto::ClockQualityStamp {
+            state: proto::ClockState::Unqualified as i32,
+            uncertainty_ns: None,
+            policy_generation: 0,
+        }),
+        source: Some(proto::AuditSource {
+            source: Some(Source::Live(proto::LiveSource {
+                node_id: node.to_vec(),
+                service: "agent".into(),
+                boot_epoch: 0,
+            })),
+        }),
+        actor: Some(proto::Actor {
+            actor: Some(ActorForm::Principal(proto::PrincipalActor {
+                principal_id: principal.to_vec(),
+                realm: "local".into(),
+                ..Default::default()
+            })),
+        }),
+        target: Some(proto::AuditTarget {
+            scope: Some(scope),
+            resource_kind: "trust_policy".into(),
+            resource_id: vec![],
+        }),
+        action: ACTION_TRUST_UPDATE,
+        outcome: Some(proto::AuditOutcome {
+            outcome: Some(Outcome::Succeeded(proto::Succeeded {})),
+        }),
+        claim_class: proto::ClaimClass::RuntimeObserved as i32,
+        mode: Some(proto::ModeStamp {
+            mode: Some(Mode::Production(proto::Production {})),
+        }),
+        details: Some(proto::AuditDetails {
+            details: Some(Details::MgtTrustUpdated(proto::MgtTrustUpdated {
+                common: Some(proto::MgtCommon {
+                    origin: proto::MgtOrigin::HttpNode as i32,
+                    operation_name: OPERATION.into(),
+                    route_registry_version: 1,
+                    accepted_async: false,
+                }),
+                from_generation: from,
+                to_generation: to.generation,
+                policy_sha256: nv_stx_package::digest::hex(&nv_stx_package::sha256(json)),
+                policy_class: class_name(to.policy_class).into(),
+            })),
+        }),
+        ..Default::default()
+    }
+}
+
+/// The journal record (`0x0100`, schema version, the exact SEAM-18 bytes) of [`update_event`], under a fresh event ID.
+///
+/// # Errors
+/// [`crate::mgmt::core_audit::CoreAuditError`]: no ID from the CSPRNG, or an event the codec refuses.
+pub(crate) fn update_audit_record(
+    node: [u8; 16],
+    occurred_unix_ns: i64,
+    principal: [u8; 16],
+    from: u64,
+    to: &TrustPolicy,
+    json: &[u8],
+) -> Result<(u16, u16, Vec<u8>), crate::mgmt::core_audit::CoreAuditError> {
+    use crate::mgmt::core_audit::CoreAuditError;
+    use nv_stx_telemetry::audit::{AuditCodecError, SCHEMA_VERSION, encode};
+    let id = nv_stx_types::id::AuditEventId::generate(&mut crate::mgmt::listener::OsEntropy(
+        aws_lc_rs::rand::SystemRandom::new(),
+    ))
+    .map_err(|_| CoreAuditError::Entropy)?;
+    let ev = update_event(
+        *id.as_bytes(),
+        node,
+        occurred_unix_ns,
+        principal,
+        from,
+        to,
+        json,
+    );
+    let bytes = encode(&ev).map_err(CoreAuditError::Codec)?;
+    let version = u16::try_from(SCHEMA_VERSION)
+        .map_err(|_| CoreAuditError::Codec(AuditCodecError::Invalid("schema_version")))?;
+    Ok((crate::journal::store::AUDIT_RECORD, version, bytes))
+}
 
 /// Why a `0x8011` payload is refused, or a policy cannot be recorded. Every refusal makes the record corrupt.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

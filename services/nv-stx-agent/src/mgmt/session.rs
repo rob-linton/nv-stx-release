@@ -208,6 +208,8 @@ pub(crate) enum Answer {
     Located(u16, Vec<u8>, String),
     /// A JSON answer with an `ETag` header, the quoted entity tag (S6-R20: the trust view's generation).
     Tagged(u16, Vec<u8>, String),
+    /// [`Answer::Replayed`] of a [`Answer::Tagged`] answer: the first response's status, body and entity tag.
+    ReplayedTagged(u16, Vec<u8>, String),
     NoContent,
     Refused(Refusal),
     /// `AUZ_RATE_LIMITED` with its `Retry-After`.
@@ -263,6 +265,13 @@ pub(crate) async fn respond<S: AsyncRead + AsyncWrite + Unpin>(
             reason(status),
             "application/json",
             &format!("etag: {tag}\r\n"),
+            &body,
+        )),
+        Answer::ReplayedTagged(status, body, tag) => Some(response_with(
+            status,
+            reason(status),
+            "application/json",
+            &format!("idempotent-replayed: true\r\netag: {tag}\r\n"),
             &body,
         )),
         Answer::NoContent => Some(response_with(204, reason(204), "application/json", "", &[])),
@@ -434,6 +443,10 @@ async fn route<S: AsyncRead + Unpin>(
     if head.method == "POST" && head.target == CONSOLE_BINDINGS_PATH {
         return console::route(s, head, &session, host).await;
     }
+    // S1.6 S6-R24: the trust PUT checks node.admin, Idempotency-Key and If-Match before it reads the body
+    if head.method == "PUT" && head.target == nv_stx_mgmt_api::trust::TRUST_PATH {
+        return package::trust_update_route(s, head, &session, host).await;
+    }
     let rq = match small(s, head).await {
         Ok(rq) => rq,
         Err(r) => return Answer::Refused(r),
@@ -467,6 +480,8 @@ async fn route<S: AsyncRead + Unpin>(
         "system.nodes.get" => node_view(&params, &session, host),
         // S1.6 S6-R20: the trust policy the package verifier runs under, for node.admin only
         "system.trust.get" => package::trust_route(&session, host),
+        // served above, before the body is read; a target with a query string is not that route
+        "system.trust.update" => concealed(),
         // S1.6 S6-R11: this node's roles and services, self only, for node.admin only
         "system.nodes.roles.list" => node_roles(&params, &session, host),
         "system.nodes.services.list" => node_services(&params, &session, host),

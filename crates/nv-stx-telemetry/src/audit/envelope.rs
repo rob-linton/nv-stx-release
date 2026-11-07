@@ -305,6 +305,7 @@ const DETAILS: Shape = Shape {
         (kinds::MGT_LOCAL_ONLY_REFUSED, &MGT_MEMBER),
         (kinds::MGT_SESSION_LOGIN_FAILED, &MGT_MEMBER),
         (kinds::MGT_SESSION_LOGIN_THROTTLED, &MGT_MEMBER),
+        (kinds::MGT_TRUST_UPDATED, &MGT_MEMBER),
         (kinds::CON_BINDING_REQUESTED, &LEAF),
         (kinds::CON_BINDING_ACTIVATED, &LEAF),
         (kinds::CON_BINDING_REMOVED, &LEAF),
@@ -367,6 +368,7 @@ fn member_number(d: &Details) -> u32 {
         Details::MgtLocalOnlyRefused(_) => kinds::MGT_LOCAL_ONLY_REFUSED,
         Details::MgtSessionLoginFailed(_) => kinds::MGT_SESSION_LOGIN_FAILED,
         Details::MgtSessionLoginThrottled(_) => kinds::MGT_SESSION_LOGIN_THROTTLED,
+        Details::MgtTrustUpdated(_) => kinds::MGT_TRUST_UPDATED,
         Details::ConBindingRequested(_) => kinds::CON_BINDING_REQUESTED,
         Details::ConBindingActivated(_) => kinds::CON_BINDING_ACTIVATED,
         Details::ConBindingRemoved(_) => kinds::CON_BINDING_REMOVED,
@@ -710,6 +712,22 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
                     Err(_) | Ok(proto::LocalOnlyTransport::Unspecified)
                 ),
                 "details.transport",
+            )
+        }
+        Details::MgtTrustUpdated(m) => {
+            common_ok(m.common.as_ref())?;
+            ensure(m.from_generation >= 1, "details.from_generation")?;
+            ensure(m.to_generation > m.from_generation, "details.to_generation")?;
+            ensure(
+                m.policy_sha256.len() == 64
+                    && m.policy_sha256
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+                "details.policy_sha256",
+            )?;
+            ensure(
+                ["production", "pre-release", "fixture"].contains(&m.policy_class.as_str()),
+                "details.policy_class",
             )
         }
         Details::MgtSessionLoginFailed(m) | Details::MgtSessionLoginThrottled(m) => {

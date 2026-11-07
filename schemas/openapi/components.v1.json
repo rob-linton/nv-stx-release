@@ -432,6 +432,10 @@
           "version": { "type": "string" }
         }
       },
+      "TrustPolicyDocument": {
+        "type": "object",
+        "description": "A trust-policy.v1 document (schemas/formats/trust-policy.v1.schema.json; SEAM-19 §3.15), sent as its exact JSON bytes, which the node journals unchanged in record 0x8011. Permissive here: the agent parses it with TrustPolicy::from_json and refuses an unparseable, inadmissible or class-changing policy (S1.6 S6-R24)"
+      },
       "UploadReservation": {
         "type": "object",
         "additionalProperties": false,

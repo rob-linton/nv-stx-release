@@ -579,6 +579,9 @@ pub mod audit_details {
         /// 0x00070007 `mgt.session.login_throttled` (SEAM-14, held here).
         #[prost(message, tag = "458759")]
         MgtSessionLoginThrottled(super::MgtLoginRefused),
+        /// 0x00070008 `mgt.trust.updated` (SEAM-17).
+        #[prost(message, tag = "458760")]
+        MgtTrustUpdated(super::MgtTrustUpdated),
         /// 0x000B0001 `con.binding.requested` (SEAM-23).
         #[prost(message, tag = "720897")]
         ConBindingRequested(super::ConBindingRequested),
@@ -644,6 +647,26 @@ pub struct MgtClaimRenewed {
     /// At least 1.
     #[prost(uint64, tag = "3")]
     pub secret_generation: u64,
+}
+
+/// `MgtTrustUpdated` (S1.6 S6-R25): never key bytes.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct MgtTrustUpdated {
+    /// Required.
+    #[prost(message, optional, tag = "1")]
+    pub common: Option<MgtCommon>,
+    /// At least 1: the replaced policy's generation.
+    #[prost(uint64, tag = "2")]
+    pub from_generation: u64,
+    /// Greater than `from_generation`.
+    #[prost(uint64, tag = "3")]
+    pub to_generation: u64,
+    /// 64 lowercase hex: SHA-256 of the new policy's exact JSON bytes.
+    #[prost(string, tag = "4")]
+    pub policy_sha256: String,
+    /// `production`, `pre-release` or `fixture`.
+    #[prost(string, tag = "5")]
+    pub policy_class: String,
 }
 
 /// `LocalOnlyTransport`.

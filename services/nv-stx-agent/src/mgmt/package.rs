@@ -191,7 +191,21 @@ pub(crate) struct PackageHost {
     /// The latest `0x8011` record the journal holds (S6-R23), folded at start and replaced only after a durable
     /// append ([`PackageHost::set_journal_trust`]).
     journal_trust: Mutex<JournalTrust>,
+    /// The trust PUT's answers by (principal, Idempotency-Key), newest last, at most [`TRUST_REPLAYS`]; held across a
+    /// whole PUT, so two PUTs never both pass the If-Match check (a restart forgets them).
+    trust_updates: Mutex<Vec<TrustReplay>>,
     inner: Mutex<Inner>,
+}
+
+/// The trust PUT answers kept for replay (SEAM-17 INV-MGT-10); the oldest is forgotten first.
+const TRUST_REPLAYS: usize = 64;
+
+/// One accepted trust PUT: its key, the body's SHA-256 and its `200` answer (body and entity tag).
+struct TrustReplay {
+    key: (String, String),
+    digest: [u8; 32],
+    body: Vec<u8>,
+    tag: String,
 }
 
 impl std::fmt::Debug for PackageHost {
@@ -455,6 +469,41 @@ pub(crate) fn trust_route(v: &VerifiedSession, host: &ClaimHost) -> Answer {
     }
 }
 
+/// `PUT /v1/system/trust` (`system.trust.update`, S1.6 S6-R24), in the ruling's order: node.admin (the session is
+/// verified by the caller: 401 before this), Idempotency-Key, If-Match present (428), the body within
+/// [`MAX_BODY_BYTES`] (413), then [`PackageHost::update_trust`]. Every refusal journals nothing.
+pub(crate) async fn trust_update_route<S: AsyncRead + Unpin>(
+    s: &mut S,
+    head: Head,
+    v: &VerifiedSession,
+    host: &ClaimHost,
+) -> Answer {
+    let refuse = |r: Refusal| Answer::Refused(r);
+    // SEAM-14 INV-AUZ-13: node configuration is node.admin's, never the claim's restricted session
+    if let Err(r) = host.require_node_admin(v) {
+        return refuse(r);
+    }
+    let key = match idempotency_key(&head) {
+        Ok(k) => k,
+        Err(r) => return refuse(r),
+    };
+    // SEAM-17 INV-MGT-11: a revision-guarded mutation without If-Match is 428, never applied blind
+    let if_match = match head.headers.all("if-match").as_slice() {
+        [] => return refuse(Refusal::problem(err::ERR_PRECONDITION_REQUIRED)),
+        [one] => (*one).to_owned(),
+        _ => return refuse(Refusal::problem(err::ERR_REVISION_CONFLICT)),
+    };
+    let body = match read_body(s, &head, MAX_BODY_BYTES).await {
+        Ok(b) => b,
+        Err(r) => return refuse(r),
+    };
+    match host.packages.as_deref() {
+        Some(p) => p.update_trust(v.principal_id, &key, &if_match, &body),
+        // SEAM-17 INV-MGT-34: no packages store, no verifier policy to replace
+        None => refuse(Refusal::problem(err::ERR_DEPENDENCY_UNAVAILABLE)),
+    }
+}
+
 /// Whether the agent may verify under `policy`: never a `fixture`-class policy, except in a build with the sealed
 /// test feature `bed-probe-root`, whose bed reads the policy from its state root.
 fn admissible_policy(policy: &TrustPolicy) -> bool {
@@ -525,6 +574,7 @@ impl PackageHost {
             progress_stride: PROGRESS_STRIDE,
             devmode: None,
             journal_trust: Mutex::new(journal_trust),
+            trust_updates: Mutex::new(Vec::new()),
             inner: Mutex::new(Inner::default()),
         };
         let staged = host.load_staged()?;
@@ -729,6 +779,123 @@ impl PackageHost {
             Ok(mut j) => *j = next,
             Err(p) => *p.into_inner() = next,
         }
+    }
+
+    /// The trust PUT after its head checks (S1.6 S6-R24): replay or conflict on the key, If-Match against the current
+    /// effective policy's ETag (stale when there is none), the body parses, is admissible and keeps the current
+    /// `policy_class`, its generation is strictly greater; then ONE batch of the `0x8011` record and its
+    /// `mgt.trust.updated` audit record, and only once it is durable the new policy takes effect.
+    pub(crate) fn update_trust(
+        &self,
+        principal: PrincipalId,
+        key: &str,
+        if_match: &str,
+        body: &[u8],
+    ) -> Answer {
+        let refuse = |c: ErrorCode| Answer::Refused(Refusal::problem(c));
+        let digest = sha256(body);
+        let idem = (principal.to_text(), key.to_owned());
+        // held to the end: the If-Match check and the append are one step for every PUT
+        let mut replays = match self.trust_updates.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        // SEAM-17 INV-MGT-10: the same key and body replay the first answer; another body is a conflict
+        if let Some(r) = replays.iter().find(|r| r.key == idem) {
+            if r.digest != digest {
+                return refuse(err::ERR_IDEMPOTENCY_KEY_REUSED);
+            }
+            return Answer::ReplayedTagged(200, r.body.clone(), r.tag.clone());
+        }
+        let (_, current) = self.effective_trust();
+        // SEAM-19 §3.15: with no current policy every If-Match is stale (the first comes from operator provisioning)
+        let Some(current) = current else {
+            return refuse(err::ERR_REVISION_CONFLICT);
+        };
+        if if_match != format!("\"{}\"", current.generation) {
+            return refuse(err::ERR_REVISION_CONFLICT);
+        }
+        let Ok(next) = TrustPolicy::from_json(body) else {
+            return Answer::Refused(Refusal::field("policy"));
+        };
+        // SEAM-19 INV-DEP-52: a policy this build may not verify under is never recorded
+        if !admissible_policy(&next) {
+            return Answer::Refused(Refusal::field("policy_class"));
+        }
+        // S6-R24: no class change through this route
+        if next.policy_class != current.policy_class {
+            return Answer::Refused(Refusal::field("policy_class"));
+        }
+        // SEAM-19 §3.15: the trust generation never goes back or repeats
+        if next.generation <= current.generation {
+            return refuse(dep::DEP_ROLLBACK_REFUSED);
+        }
+        let payload = match super::trust_record::encode_trust_record(body, &next) {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::warn!(error = %e, "trust update: no 0x8011 record");
+                return refuse(err::ERR_LIMIT_EXCEEDED);
+            }
+        };
+        let Some(at) =
+            super::claim_audit::unix_ns(self.wall_origin_ms.saturating_add(self.now_ms()))
+        else {
+            return refuse(err::ERR_INTERNAL);
+        };
+        {
+            let Ok(mut journal) = self.journal.lock() else {
+                return refuse(mgt::MGT_LOCAL_PERSIST_FAILED);
+            };
+            let Some(node) = journal.node_id() else {
+                return refuse(err::ERR_INTERNAL);
+            };
+            let audit = match super::trust_record::update_audit_record(
+                node,
+                at,
+                *principal.as_bytes(),
+                current.generation,
+                &next,
+                body,
+            ) {
+                Ok(r) => r,
+                Err(e) => {
+                    tracing::warn!(error = %e, "trust update: no audit record");
+                    return refuse(err::ERR_INTERNAL);
+                }
+            };
+            let batch = vec![
+                (
+                    super::trust_record::RECORD_TYPE,
+                    super::trust_record::PAYLOAD_VERSION,
+                    payload,
+                ),
+                audit,
+            ];
+            // SEAM-19 INV-DEP-09: one change is one batch, in force only after its fdatasync
+            if let Err(e) = journal.append_batch(&batch) {
+                tracing::warn!(error = %e, "trust update: the 0x8011 batch was not journalled");
+                return refuse(e.code(PersistPhase::Append));
+            }
+        }
+        let generation = next.generation;
+        self.set_journal_trust(body.to_vec(), next.clone());
+        let tag = format!("\"{generation}\"");
+        let view = trust_view((TrustSource::Journal, Some(next)))
+            .and_then(|(v, _)| serde_json::to_vec(&v).ok());
+        let Some(b) = view else {
+            // in force and journalled; only the view failed to render
+            return refuse(err::ERR_INTERNAL);
+        };
+        if replays.len() >= TRUST_REPLAYS {
+            replays.remove(0);
+        }
+        replays.push(TrustReplay {
+            key: idem,
+            digest,
+            body: b.clone(),
+            tag: tag.clone(),
+        });
+        Answer::Tagged(200, b, tag)
     }
 
     pub(crate) fn with_builtin_trust(mut self, path: PathBuf) -> Self {
