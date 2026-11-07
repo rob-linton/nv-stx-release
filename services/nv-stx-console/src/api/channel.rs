@@ -1586,6 +1586,7 @@ impl Console {
             revision: 0,
             revoked_credential_floor: 0,
             pending_delegation: None,
+            desired: None,
         };
         self.store
             .transact(|_| Ok::<_, ()>((vec![Rec::Device(d)], ())))

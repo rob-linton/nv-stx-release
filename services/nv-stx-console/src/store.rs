@@ -58,9 +58,9 @@ mod enrollment;
 pub(crate) mod groups;
 pub(crate) use enrollment::{
     AuditRecord, AuthState, BootstrapVerification, BuildProfile, BuildState, BundleState, C1Record,
-    CoreBootstrap, DevArtifact, DevBuild, DevBundle, DevSession, DevSessionState,
-    DeviceAuthorization, Enrollment, EnrollmentGrant, GrantState, OsAction, OsActionKind,
-    PendingDelegation, Rec, RegisteredDevice, TxnError,
+    CoreBootstrap, DesiredInstallation, DesiredNodeConfig, DesiredState, DevArtifact, DevBuild,
+    DevBundle, DevSession, DevSessionState, DeviceAuthorization, Enrollment, EnrollmentGrant,
+    GrantState, OsAction, OsActionKind, PendingDelegation, Rec, RegisteredDevice, TxnError,
 };
 
 /// The journal's file name in the state directory.
