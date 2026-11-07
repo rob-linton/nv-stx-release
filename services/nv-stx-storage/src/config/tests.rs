@@ -160,6 +160,52 @@ fn the_tikv_connection_count_defaults_to_four_and_is_bounded() {
     }
 }
 
+/// F DENY (operator ruling q40): a plaintext TiKV link with any PD endpoint off this host is refused at parse, as is an
+/// unknown link mode; mutual TLS stays the default.
+#[test]
+fn a_plaintext_tikv_link_to_a_remote_pd_is_refused() {
+    let c = parse_t(&file(values("tikv-link-absent"), ROLE)).expect("valid");
+    assert!(!c.tikv_loopback_plaintext, "mutual TLS is the default");
+    for eps in [
+        json!(["10.0.0.5:2379"]),
+        json!(["127.0.0.1:2379", "10.0.0.5:2379"]),
+        json!(["[fd00::7]:2379"]),
+    ] {
+        let mut v = values("tikv-link-remote");
+        v["metadata"]["pd_endpoints"] = eps.clone();
+        v["metadata"]["tikv_link"] = json!("loopback-plaintext");
+        let e = parse_t(&file(v, ROLE)).expect_err("a remote PD without mTLS");
+        assert!(e.to_string().contains(TIKV_LINK_KEY), "{eps}: {e}");
+    }
+    for bad in [json!("plaintext"), json!("none"), json!(true)] {
+        let mut v = values("tikv-link-bad");
+        v["metadata"]["tikv_link"] = bad.clone();
+        assert!(parse_t(&file(v, ROLE)).is_err(), "{bad} must be refused");
+    }
+}
+
+/// F ALLOW: every PD endpoint on loopback (v4 or v6) takes the plaintext link; `mtls` stays explicit TLS.
+#[test]
+fn a_plaintext_tikv_link_to_a_loopback_pd_is_accepted() {
+    for eps in [
+        json!(["127.0.0.1:2379"]),
+        json!(["127.0.0.1:2379", "[::1]:2380"]),
+    ] {
+        let mut v = values("tikv-link-local");
+        v["metadata"]["pd_endpoints"] = eps.clone();
+        v["metadata"]["tikv_link"] = json!("loopback-plaintext");
+        let c = parse_t(&file(v, ROLE)).expect("loopback plaintext");
+        assert!(c.tikv_loopback_plaintext, "{eps}");
+    }
+    let mut v = values("tikv-link-mtls");
+    v["metadata"]["tikv_link"] = json!("mtls");
+    assert!(
+        !parse_t(&file(v, ROLE))
+            .expect("mtls")
+            .tikv_loopback_plaintext
+    );
+}
+
 #[test]
 fn defaults_apply_when_optional_keys_are_absent() {
     // PRESERVE: the minimal config: one pool, one endpoint, the SEAM-19 runtime directory

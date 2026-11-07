@@ -261,6 +261,28 @@ fn an_unavailable_cause_is_named_from_a_closed_vocabulary() {
     assert_eq!((cause, detail), ("Other", ""));
 }
 
+/// F (operator ruling q40): the pinned client's plaintext dial gate (vendor patch 0002) refuses a remote address, and
+/// the logged cause keeps that reason as a fixed name, never the address. The error comes from the real client.
+#[test]
+fn a_refused_plaintext_dial_is_named_in_the_unavailable_cause() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let e = rt
+        .block_on(tikv_client::SecurityManager::default().connect("10.0.0.5:2379", |c| c))
+        .expect_err("a remote address without TLS");
+    assert_eq!(
+        client_error_cause(&e),
+        ("InternalError", "plaintext-non-loopback")
+    );
+    // the loopback address passes the gate (no refusal); the dial itself then fails or succeeds on its own
+    let near = rt.block_on(tikv_client::SecurityManager::default().connect("127.0.0.1:9", |c| c));
+    if let Err(e) = near {
+        assert_ne!(client_error_cause(&e).1, "plaintext-non-loopback");
+    }
+}
+
 fn scope(tenant: u8, namespace: u8) -> MetadataScope {
     MetadataScope::for_test(TestScopeParts {
         tenant: TenantId::from_bytes([tenant; 16]).unwrap(),

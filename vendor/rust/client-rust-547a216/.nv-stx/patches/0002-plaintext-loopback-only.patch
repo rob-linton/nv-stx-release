@@ -1,0 +1,95 @@
+nv-stx patch 0002 (F, lane nv-stx5, 7 Nov 2026; operator ruling q40): without TLS the client dials only a loopback IP
+(127.0.0.0/8 or ::1), refusing any other address before a channel is built. The client also dials the store
+addresses PD returns, so this is the gate that keeps a remote PD/TiKV on mutual TLS. Exports is_loopback_addr.
+Apply from the tree root with `patch -p1` after 0001.
+
+diff --git a/src/common/security.rs b/src/common/security.rs
+index d8d013ecc..3bd300da6 100644
+--- a/src/common/security.rs
++++ b/src/common/security.rs
+@@ -20,6 +20,14 @@ lazy_static::lazy_static! {
+     static ref SCHEME_REG: Regex = Regex::new(r"^\s*(https?://)").unwrap();
+ }
+ 
++/// nv-stx patch 0002: whether `addr` (`host:port`, no scheme) names a loopback IP: `127.0.0.0/8` or `[::1]`. A name
++/// (even `localhost`) is not resolved here and so is not loopback.
++pub fn is_loopback_addr(addr: &str) -> bool {
++    addr.trim()
++        .parse::<std::net::SocketAddr>()
++        .is_ok_and(|a| a.ip().is_loopback())
++}
++
+ fn check_pem_file(tag: &str, path: &Path) -> Result<File> {
+     File::open(path)
+         .map_err(|e| internal_err!("failed to open {} to load {}: {:?}", path.display(), tag, e))
+@@ -163,7 +171,16 @@ impl SecurityManager {
+     }
+ 
+     async fn default_channel(&self, addr: &str) -> Result<Endpoint> {
+-        let addr = "http://".to_string() + &SCHEME_REG.replace(addr, "");
++        // nv-stx patch 0002 (operator ruling q40, 7 Nov 2026): without TLS, dial only a loopback address. The
++        // client also dials the store addresses PD returns, so this is the gate, not the caller's endpoint list.
++        let bare = SCHEME_REG.replace(addr, "").to_string();
++        if !is_loopback_addr(&bare) {
++            return Err(internal_err!(
++                "plaintext connection refused: {} is not a loopback address",
++                bare
++            ));
++        }
++        let addr = "http://".to_string() + &bare;
+         self.endpoint(addr)
+     }
+ 
+@@ -185,6 +202,40 @@ mod tests {
+ 
+     use super::*;
+ 
++    /// nv-stx patch 0002 DENY: without TLS, a remote address (or an unresolved name) is refused before any dial.
++    #[tokio::test]
++    async fn plaintext_refuses_a_non_loopback_address() {
++        let mgr = SecurityManager::default();
++        assert!(!mgr.tls_configured());
++        for addr in [
++            "10.0.0.5:2379",
++            "http://192.168.1.2:20160",
++            "pd.example:2379",
++            "localhost:2379",
++            "[2001:db8::1]:2379",
++        ] {
++            let e = mgr.default_channel(addr).await.unwrap_err();
++            assert!(
++                format!("{e:?}").contains("not a loopback address"),
++                "{addr}"
++            );
++        }
++    }
++
++    /// nv-stx patch 0002 ALLOW: without TLS, a loopback address still builds a plaintext endpoint.
++    #[tokio::test]
++    async fn plaintext_allows_a_loopback_address() {
++        let mgr = SecurityManager::default();
++        for addr in [
++            "127.0.0.1:2379",
++            "http://127.0.0.1:20160",
++            "[::1]:2379",
++            "127.8.9.10:1",
++        ] {
++            assert!(mgr.default_channel(addr).await.is_ok(), "{addr}");
++        }
++    }
++
+     #[tokio::test]
+     async fn test_security() {
+         let temp = tempfile::tempdir().unwrap();
+diff --git a/src/lib.rs b/src/lib.rs
+index 89b25f458..ddb6ceac5 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -119,6 +119,7 @@ mod mock;
+ mod proptests;
+ 
+ #[doc(inline)]
++pub use common::security::is_loopback_addr;
+ pub use common::security::SecurityManager;
+ #[doc(inline)]
+ pub use common::Error;

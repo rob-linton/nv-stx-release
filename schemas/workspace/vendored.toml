@@ -30,16 +30,17 @@
 # script, no C/C++ or assembly (the protobuf code is pre-generated under src/generated/). Used with
 # default-features = false, so the `prometheus/push` feature and its reqwest -> native-tls -> openssl chain stay out.
 # Patch 0001 (S6.12, 7 Nov 2026): N gRPC connections per TiKV store, round-robin (Config.kv_connections_per_store,
-# default 1 as upstream; nv-stx-storage sets 4); tree-sha256 is the patched tree's.
+# default 1 as upstream; nv-stx-storage sets 4). Patch 0002 (F, 7 Nov 2026, operator ruling q40): without TLS the
+# client dials only a loopback IP. tree-sha256 is the tree with both patches applied.
 [[tree]]
 path        = "vendor/rust/client-rust-547a216"
 upstream    = "https://github.com/tikv/client-rust"
 commit      = "547a216fa1a4c2cca5dce5443b04d59e97014774"
 commit-date = "2026-10-13"
 license     = "Apache-2.0"
-tree-sha256 = "55cae537e2a9fe9e40cd90439eb6bb65db54018271a7f00c1bb4ed77713c3444"
+tree-sha256 = "e1b4eac65c8de13831f60bbdbbedab4bec705b792f18e65bf6ca7e9b033ffe01"
 crates      = ["tikv-client"]
 consumers   = ["nv-stx-cp-019-tikv-metadata"]
 native      = false
 reason      = "SEAM-03 OD-MD-02 (a): pin the upstream Rust client and maintain a vendored copy; WP-M0-11 task 1"
-patches     = ["0001-kv-connections-per-store.patch"]
+patches     = ["0001-kv-connections-per-store.patch", "0002-plaintext-loopback-only.patch"]

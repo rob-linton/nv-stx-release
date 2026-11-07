@@ -31,7 +31,7 @@ use nv_stx_cp_019_tikv_metadata::authority::TikvAuthority;
 use nv_stx_cp_019_tikv_metadata::bed_source::{
     BedConfigSource, BedHostClock, DevTrustDomain, SharedBedSource,
 };
-use nv_stx_cp_019_tikv_metadata::client::{MetaCaBundle, MetaTls};
+use nv_stx_cp_019_tikv_metadata::client::{MetaCaBundle, MetaLink, MetaTls};
 use nv_stx_cp_019_tikv_metadata::lb_adapter::exec_reads::{HeldScoped, HeldSnapshot};
 use nv_stx_cp_019_tikv_metadata::lb_adapter::{
     AdapterPorts, EndpointDirectory, GuardStandIns, HolderDirectory, LbAdapter, PolicyStateStore,
@@ -330,12 +330,19 @@ pub(crate) async fn build(
         cert: files.metadata_cert_chain.clone(),
         key: files.metadata_key.clone(),
     };
+    // F (operator ruling q40): no TLS only when every PD endpoint is loopback (checked at config parse, again by
+    // CP-019, and the pinned client refuses a plaintext dial to any other address); mutual TLS otherwise
+    let link = if cfg.tikv_loopback_plaintext {
+        MetaLink::LoopbackPlaintext
+    } else {
+        MetaLink::Mtls(tls)
+    };
     let endpoints = cfg.pd_endpoints.iter().map(ToString::to_string).collect();
     let store = match tokio::time::timeout(
         PD_CONNECT_TIMEOUT,
         TikvAuthority::connect(
             endpoints,
-            &tls,
+            &link,
             TIKV_REQUEST_TIMEOUT,
             cfg.tikv_connections_per_store,
         ),
