@@ -280,7 +280,7 @@ by SEAM-19; per-member values):
 | XML element count per document | 70,000 | elements | `400 MalformedXML` |
 | XML DTD / external entity / processing instruction | rejected | - | `400 MalformedXML` [ARCH no external entities] |
 | Idle keep-alive between requests | 60 | s | Close |
-| Requests per connection | 100 | requests | The last response carries `Connection: close`, then close (0.7) |
+| Requests per connection | 10,000 | requests | The last response carries `Connection: close`, then close (0.7; 100 until 7 November 2026, when a c32 64 KiB GET reconnected, with a full TLS handshake, every 100 requests) |
 | Body progress deadline | 60 s without any new body byte | s | `400 RequestTimeout`, staging abandoned |
 | Total body duration | no cap while progress continues and length ≤ declared | - | [ARCH] full advertised object size streams (MVP §7 L504) |
 | Pre-auth memory per connection, lb-owned | 36 | KiB | Close |
