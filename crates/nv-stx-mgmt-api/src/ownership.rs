@@ -39,9 +39,26 @@ pub const fn owner_name(owner_id: u64) -> Option<&'static str> {
     }
 }
 
+/// The exact v1 members of [`NodeOwnershipView`], in their wire order. A response view: a reader tolerates members it
+/// does not know (XO ruling, 8 November 2026), so the view and its parts do not deny unknown fields; these lists pin
+/// what v1 emits.
+pub const MEMBERS: [&str; 4] = ["node_id", "registry_generation", "owners", "records"];
+/// The exact members of an [`OwnerView`] (`owners[]`), in wire order.
+pub const OWNER_MEMBERS: [&str; 2] = ["owner_id", "name"];
+/// The exact members of an [`OwnershipRecordView`] (`records[]`), in wire order.
+pub const RECORD_MEMBERS: [&str; 6] = [
+    "kind",
+    "resource",
+    "generation",
+    "state",
+    "owner_id",
+    "delegations",
+];
+/// The exact members of a [`DelegationView`] (`records[].delegations[]`), in wire order.
+pub const DELEGATION_MEMBERS: [&str; 3] = ["delegate_id", "rights", "active"];
+
 /// `GET /v1/system/nodes/{node_id}/resource-ownership`: the registry's records and the owners they name.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct NodeOwnershipView {
     /// This node's ID text.
     pub node_id: String,
@@ -55,7 +72,6 @@ pub struct NodeOwnershipView {
 
 /// One owner.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct OwnerView {
     /// The owner id (u64 decimal string).
     pub owner_id: String,
@@ -65,7 +81,6 @@ pub struct OwnerView {
 
 /// One resource's ownership record.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct OwnershipRecordView {
     /// The resource kind's name (`clock-servo`, `storage-controller`, `writable-disk`).
     pub kind: String,
@@ -83,7 +98,6 @@ pub struct OwnershipRecordView {
 
 /// One delegation of a record's owner to another owner.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct DelegationView {
     /// The delegate's owner id (u64 decimal string).
     pub delegate_id: String,
@@ -146,13 +160,26 @@ mod tests {
         );
     }
 
+    /// A response view tolerates unknown members (XO ruling, 8 November 2026): an extra member at each level still
+    /// deserialises, to the same view. A missing member or a wrong type is still refused.
     #[test]
-    fn unknown_fields_are_refused_at_every_level() {
-        for bad in [
+    fn extra_members_are_tolerated_at_every_level() {
+        for extra in [
             BASELINE.replacen(r#""node_id""#, r#""x":1,"node_id""#, 1),
             BASELINE.replacen(r#""owner_id":"1","#, r#""owner_id":"1","x":1,"#, 1),
-            BASELINE.replacen(r#""kind""#, r#""x":1,"kind""#, 1),
+            BASELINE.replacen(r#""kind""#, r#""x":{"a":[1]},"kind""#, 1),
             BASELINE.replacen(r#""delegate_id""#, r#""x":1,"delegate_id""#, 1),
+        ] {
+            assert_ne!(extra, BASELINE);
+            assert_eq!(
+                serde_json::from_str::<NodeOwnershipView>(&extra).unwrap(),
+                baseline(),
+                "{extra}"
+            );
+        }
+        for bad in [
+            BASELINE.replacen(r#""registry_generation":"1","#, "", 1),
+            BASELINE.replacen(r#""active":true"#, r#""active":"yes""#, 1),
         ] {
             assert_ne!(bad, BASELINE);
             assert!(
@@ -160,6 +187,33 @@ mod tests {
                 "{bad}"
             );
         }
+    }
+
+    /// The member lists are pinned (a rename fails here) and are exactly what the view emits, at every level.
+    #[test]
+    fn the_ownership_members_are_pinned_and_exact() {
+        assert_eq!(
+            MEMBERS,
+            ["node_id", "registry_generation", "owners", "records"]
+        );
+        let keys = |v: &serde_json::Value| {
+            let mut k: Vec<String> = v.as_object().unwrap().keys().cloned().collect();
+            k.sort_unstable();
+            k
+        };
+        let sorted = |m: &[&str]| {
+            let mut k: Vec<String> = m.iter().map(|s| (*s).to_owned()).collect();
+            k.sort_unstable();
+            k
+        };
+        let v = serde_json::to_value(baseline()).unwrap();
+        assert_eq!(keys(&v), sorted(&MEMBERS));
+        assert_eq!(keys(&v["owners"][0]), sorted(&OWNER_MEMBERS));
+        assert_eq!(keys(&v["records"][0]), sorted(&RECORD_MEMBERS));
+        assert_eq!(
+            keys(&v["records"][0]["delegations"][0]),
+            sorted(&DELEGATION_MEMBERS)
+        );
     }
 
     #[test]

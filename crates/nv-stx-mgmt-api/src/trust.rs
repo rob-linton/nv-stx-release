@@ -38,9 +38,46 @@ pub enum TrustSourceWire {
     None,
 }
 
+/// The exact v1 members of [`TrustView`], in their wire order. A response view: a reader tolerates members it does
+/// not know (XO ruling, 8 November 2026), so the view and its parts do not deny unknown fields; these lists pin what
+/// v1 emits.
+pub const MEMBERS: [&str; 13] = [
+    "authority_scope",
+    "source",
+    "revision",
+    "policy_class",
+    "generation",
+    "roots",
+    "publishers",
+    "builders",
+    "freshness",
+    "freshness_max_age_s",
+    "anti_rollback",
+    "unavailable_reason",
+    "latest_record_seq",
+];
+/// The members of [`MEMBERS`] emitted only when set: `unavailable_reason` without a policy, `latest_record_seq` only
+/// when the latest `0x8011` record is why.
+pub const OPTIONAL_MEMBERS: [&str; 2] = ["unavailable_reason", "latest_record_seq"];
+/// The exact members of a [`KeyView`] (`roots[]`, `publishers[].keys[]`, `builders[].keys[]`), in wire order.
+pub const KEY_MEMBERS: [&str; 3] = ["key_id", "alg", "fingerprint"];
+/// The exact members of a [`PublisherView`], in wire order.
+pub const PUBLISHER_MEMBERS: [&str; 4] =
+    ["publisher_id", "keys", "allowed_kinds", "allowed_classes"];
+/// The exact members of a [`BuilderView`], in wire order.
+pub const BUILDER_MEMBERS: [&str; 3] = ["builder_id", "keys", "allowed_source_repos"];
+/// The exact members of a [`FreshnessView`], in wire order.
+pub const FRESHNESS_MEMBERS: [&str; 6] = [
+    "sequence",
+    "issued_at",
+    "expires_at",
+    "revoked_digests",
+    "revoked_keys",
+    "min_security_version",
+];
+
 /// A trust key without its public key bytes.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct KeyView {
     pub key_id: String,
     /// The schema string (`ed25519`, `ecdsa-p256-sha256`, `ml-dsa-65`).
@@ -51,7 +88,6 @@ pub struct KeyView {
 
 /// A publisher rule.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct PublisherView {
     pub publisher_id: String,
     pub keys: Vec<KeyView>,
@@ -61,7 +97,6 @@ pub struct PublisherView {
 
 /// A builder rule.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct BuilderView {
     pub builder_id: String,
     pub keys: Vec<KeyView>,
@@ -70,7 +105,6 @@ pub struct BuilderView {
 
 /// The last accepted trust timestamp.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct FreshnessView {
     pub sequence: u64,
     pub issued_at: Rfc3339Millis,
@@ -85,7 +119,6 @@ pub struct FreshnessView {
 /// `unavailable_reason` is [`NO_ADMISSIBLE_POLICY`], or (S6i C5) [`LATEST_RECORD_UNREADABLE`] or
 /// [`LATEST_RECORD_INADMISSIBLE`] with `latest_record_seq`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct TrustView {
     pub authority_scope: AuthorityScopeWire,
     pub source: TrustSourceWire,
@@ -143,10 +176,136 @@ impl TrustView {
 }
 
 #[cfg(test)]
+#[allow(clippy::indexing_slicing, clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
 
-    /// The `none` view's wire form: every policy field null or empty, the reason named; an unknown field is refused.
+    fn key(id: &str) -> KeyView {
+        KeyView {
+            key_id: id.to_owned(),
+            alg: "ed25519".to_owned(),
+            fingerprint: "ab".repeat(32),
+        }
+    }
+
+    /// A view with every part filled: a root, a publisher, a builder and the freshness.
+    fn full() -> TrustView {
+        TrustView {
+            authority_scope: AuthorityScopeWire::Node,
+            source: TrustSourceWire::Operator,
+            revision: Some("7".to_owned()),
+            policy_class: Some("pre-release".to_owned()),
+            generation: Some("7".to_owned()),
+            roots: vec![key("root-1")],
+            publishers: vec![PublisherView {
+                publisher_id: "pub-1".to_owned(),
+                keys: vec![key("pub-key-1")],
+                allowed_kinds: vec!["core".to_owned()],
+                allowed_classes: vec!["core".to_owned()],
+            }],
+            builders: vec![BuilderView {
+                builder_id: "bld-1".to_owned(),
+                keys: vec![key("bld-key-1")],
+                allowed_source_repos: vec!["nv-stx".to_owned()],
+            }],
+            freshness: Some(FreshnessView {
+                sequence: 1,
+                issued_at: Rfc3339Millis::parse("2026-11-08T00:00:00.000Z").unwrap(),
+                expires_at: Rfc3339Millis::parse("2026-11-09T00:00:00.000Z").unwrap(),
+                revoked_digests: Vec::new(),
+                revoked_keys: Vec::new(),
+                min_security_version: BTreeMap::new(),
+            }),
+            freshness_max_age_s: Some(86_400),
+            anti_rollback: BTreeMap::new(),
+            unavailable_reason: None,
+            latest_record_seq: None,
+        }
+    }
+
+    fn keys(v: &serde_json::Value) -> Vec<String> {
+        let mut k: Vec<String> = v.as_object().unwrap().keys().cloned().collect();
+        k.sort_unstable();
+        k
+    }
+
+    fn sorted(m: &[&str]) -> Vec<String> {
+        let mut k: Vec<String> = m.iter().map(|s| (*s).to_owned()).collect();
+        k.sort_unstable();
+        k
+    }
+
+    /// The member lists are pinned (a rename fails here) and are exactly what a full view emits, at every level; the
+    /// optional members appear only when set.
+    #[test]
+    fn the_trust_view_members_are_pinned_and_exact() {
+        assert_eq!(
+            MEMBERS,
+            [
+                "authority_scope",
+                "source",
+                "revision",
+                "policy_class",
+                "generation",
+                "roots",
+                "publishers",
+                "builders",
+                "freshness",
+                "freshness_max_age_s",
+                "anti_rollback",
+                "unavailable_reason",
+                "latest_record_seq"
+            ]
+        );
+        let v = serde_json::to_value(full()).unwrap();
+        let required: Vec<&str> = MEMBERS
+            .into_iter()
+            .filter(|m| !OPTIONAL_MEMBERS.contains(m))
+            .collect();
+        assert_eq!(keys(&v), sorted(&required));
+        assert_eq!(keys(&v["roots"][0]), sorted(&KEY_MEMBERS));
+        assert_eq!(keys(&v["publishers"][0]), sorted(&PUBLISHER_MEMBERS));
+        assert_eq!(keys(&v["publishers"][0]["keys"][0]), sorted(&KEY_MEMBERS));
+        assert_eq!(keys(&v["builders"][0]), sorted(&BUILDER_MEMBERS));
+        assert_eq!(keys(&v["builders"][0]["keys"][0]), sorted(&KEY_MEMBERS));
+        assert_eq!(keys(&v["freshness"]), sorted(&FRESHNESS_MEMBERS));
+        let failed =
+            serde_json::to_value(TrustView::latest_record_failed(LATEST_RECORD_UNREADABLE, 3))
+                .unwrap();
+        assert_eq!(keys(&failed), sorted(&MEMBERS));
+    }
+
+    /// A response view tolerates unknown members (XO ruling, 8 November 2026): a body with an extra member at the top
+    /// level and inside every part still deserialises, to the same view. A wrong type is still refused.
+    #[test]
+    fn the_trust_view_tolerates_extra_members_at_every_level() {
+        let v = serde_json::to_value(full()).unwrap();
+        let mut extra = v.clone();
+        for path in [
+            "",
+            "/roots/0",
+            "/publishers/0",
+            "/publishers/0/keys/0",
+            "/builders/0",
+            "/builders/0/keys/0",
+            "/freshness",
+        ] {
+            extra
+                .pointer_mut(path)
+                .unwrap()
+                .as_object_mut()
+                .unwrap()
+                .insert("future_member".to_owned(), serde_json::json!({"a": [1]}));
+        }
+        assert_ne!(extra, v);
+        assert_eq!(serde_json::from_value::<TrustView>(extra).unwrap(), full());
+        let mut wrong = v;
+        wrong["roots"] = serde_json::json!("x");
+        assert!(serde_json::from_value::<TrustView>(wrong).is_err());
+    }
+
+    /// The `none` view's wire form: every policy field null or empty, the reason named; an extra member is tolerated
+    /// (a response view).
     #[test]
     fn the_unavailable_trust_view_wire_form() {
         let v = serde_json::to_value(TrustView::unavailable()).unwrap();
@@ -162,7 +321,10 @@ mod tests {
         if let Some(map) = extra.as_object_mut() {
             map.insert("public_key".to_owned(), serde_json::json!("AA=="));
         }
-        assert!(serde_json::from_value::<TrustView>(extra).is_err());
+        assert_eq!(
+            serde_json::from_value::<TrustView>(extra).unwrap(),
+            TrustView::unavailable()
+        );
         assert_eq!(
             serde_json::from_value::<TrustView>(v).unwrap(),
             TrustView::unavailable()

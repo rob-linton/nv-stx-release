@@ -1219,6 +1219,77 @@ fn the_ownership_view_words_and_order_are_pinned() {
     );
 }
 
+/// The member names of the JSON object `v`, sorted, and `members` sorted: a set-equality pair.
+fn member_sets(v: &serde_json::Value, members: &[&str]) -> (Vec<String>, Vec<String>) {
+    let mut got: Vec<String> = v
+        .as_object()
+        .unwrap_or_else(|| panic!("not an object: {v}"))
+        .keys()
+        .cloned()
+        .collect();
+    got.sort_unstable();
+    let mut want: Vec<String> = members.iter().map(|m| (*m).to_owned()).collect();
+    want.sort_unstable();
+    (got, want)
+}
+
+/// The ownership view the agent emits has exactly the v1 members of `nv_stx_mgmt_api::ownership`, at every level
+/// (top, every owner, every record, every delegation): nothing extra, nothing missing.
+#[test]
+fn the_ownership_view_emits_exactly_its_members() {
+    use nv_stx_mgmt_api::ownership::{DELEGATION_MEMBERS, MEMBERS, OWNER_MEMBERS, RECORD_MEMBERS};
+    use nv_stx_platform::ownership::{
+        DelegatedRights as R, Delegation, OwnerId, OwnershipState as S, PlatformResourceKind as K,
+        RegistrySnapshot, ResourceId, ResourceOwnershipRecord,
+    };
+    let snap = RegistrySnapshot {
+        registry_generation: 5,
+        records: vec![
+            ResourceOwnershipRecord {
+                kind: K::StorageController,
+                resource: ResourceId::new("nvme0").unwrap(),
+                generation: 3,
+                state: S::Assigned,
+                owner: OwnerId(9),
+                delegations: vec![Delegation {
+                    delegate: OwnerId::NVSTX,
+                    rights: R::Observe,
+                    active: true,
+                }],
+            },
+            ResourceOwnershipRecord {
+                kind: K::WritableDisk,
+                resource: ResourceId::new("nvme0n1").unwrap(),
+                generation: 1,
+                state: S::Unassigned,
+                owner: OwnerId::NONE,
+                delegations: vec![],
+            },
+        ],
+    };
+    let v = serde_json::to_value(super::ownership_view("nd_x".to_owned(), &snap)).unwrap();
+    let (got, want) = member_sets(&v, &MEMBERS);
+    assert_eq!(got, want, "exactly the v1 members");
+    let owners = v["owners"].as_array().unwrap();
+    let records = v["records"].as_array().unwrap();
+    assert!(!owners.is_empty() && records.len() == 2, "{v}");
+    for o in owners {
+        let (got, want) = member_sets(o, &OWNER_MEMBERS);
+        assert_eq!(got, want, "exactly the owner members");
+    }
+    let mut delegations = 0;
+    for r in records {
+        let (got, want) = member_sets(r, &RECORD_MEMBERS);
+        assert_eq!(got, want, "exactly the record members");
+        for d in r["delegations"].as_array().unwrap() {
+            delegations += 1;
+            let (got, want) = member_sets(d, &DELEGATION_MEMBERS);
+            assert_eq!(got, want, "exactly the delegation members");
+        }
+    }
+    assert_eq!(delegations, 1, "{v}");
+}
+
 /// node.toml's `[topology]` with the given tags set (melbourne-dc1, rack-07, storage-server-012, feed-a-b).
 fn topology_source(site: bool, rack: bool, server: bool, power: bool) -> local::NodeTopologySource {
     let s = |on: bool, v: &str| on.then(|| v.to_owned());
@@ -1408,6 +1479,36 @@ fn the_topology_words_and_field_order_are_pinned() {
     for word in RESERVED_STATE_WORDS.iter().chain(&RESERVED_SOURCE_WORDS) {
         assert!(!v.to_string().contains(&format!("\"{word}\"")), "{word}");
         assert!(!none.to_string().contains(&format!("\"{word}\"")), "{word}");
+    }
+}
+
+/// The topology view the agent emits has exactly the v1 members of `nv_stx_mgmt_api::topology`, at every level: the
+/// top, `tags` (every tag present, null when unset) and `tag_status` (`fields` only when tags are missing).
+#[test]
+fn the_topology_view_emits_exactly_its_members() {
+    use nv_stx_mgmt_api::topology::{MEMBERS, TAG_STATUS_MEMBERS, TAGS_MEMBERS};
+    let view = |s| serde_json::to_value(super::topology_view("nd_x".to_owned(), &s)).unwrap();
+    for (src, status_members) in [
+        (
+            topology_source(true, true, true, true),
+            &TAG_STATUS_MEMBERS[..1],
+        ),
+        (
+            topology_source(false, false, false, false),
+            &TAG_STATUS_MEMBERS[..],
+        ),
+        (
+            topology_source(true, false, true, false),
+            &TAG_STATUS_MEMBERS[..],
+        ),
+    ] {
+        let v = view(src);
+        let (got, want) = member_sets(&v, &MEMBERS);
+        assert_eq!(got, want, "exactly the v1 members: {v}");
+        let (got, want) = member_sets(&v["tags"], &TAGS_MEMBERS);
+        assert_eq!(got, want, "exactly the tags members: {v}");
+        let (got, want) = member_sets(&v["tag_status"], status_members);
+        assert_eq!(got, want, "exactly the tag_status members: {v}");
     }
 }
 

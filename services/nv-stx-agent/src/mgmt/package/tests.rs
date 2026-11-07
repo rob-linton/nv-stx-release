@@ -357,6 +357,7 @@ fn the_trust_view_needs_node_admin_and_shows_the_verifier_policy() {
     );
     assert_eq!(v["freshness"]["sequence"], serde_json::json!(1));
     assert_eq!(v["freshness_max_age_s"], serde_json::json!(86400));
+    trust_members_exact(&v, &["unavailable_reason", "latest_record_seq"]);
     // the view is the verifier's own policy: the same load_trust over the same paths
     let policy = load_trust(&operator, None).unwrap();
     assert_eq!(view.generation, Some(policy.generation.to_string()));
@@ -366,6 +367,50 @@ fn the_trust_view_needs_node_admin_and_shows_the_verifier_policy() {
     let pk_hex: String = pk.iter().map(|b| format!("{b:02x}")).collect();
     for leak in [pk_hex.as_str(), "ktjfDqKdrNf8e3x7es5/t08fLpE", "public_key"] {
         assert!(!body.contains(leak), "{leak}: {body}");
+    }
+}
+
+/// The served trust view `v` has exactly `nv_stx_mgmt_api::trust::MEMBERS` less `absent` (optional members not
+/// set), and every root, publisher, publisher key, builder, builder key and the freshness exactly its parts' members.
+fn trust_members_exact(v: &serde_json::Value, absent: &[&str]) {
+    use nv_stx_mgmt_api::trust::{
+        BUILDER_MEMBERS, FRESHNESS_MEMBERS, KEY_MEMBERS, MEMBERS, OPTIONAL_MEMBERS,
+        PUBLISHER_MEMBERS,
+    };
+    let sets = |o: &serde_json::Value, members: &[&str]| {
+        let mut got: Vec<String> = o
+            .as_object()
+            .unwrap_or_else(|| panic!("not an object: {o}"))
+            .keys()
+            .cloned()
+            .collect();
+        got.sort_unstable();
+        let mut want: Vec<String> = members.iter().map(|m| (*m).to_owned()).collect();
+        want.sort_unstable();
+        assert_eq!(got, want, "exactly the members: {o}");
+    };
+    assert!(absent.iter().all(|a| OPTIONAL_MEMBERS.contains(a)));
+    let top: Vec<&str> = MEMBERS
+        .into_iter()
+        .filter(|m| !absent.contains(m))
+        .collect();
+    sets(v, &top);
+    let keys = |list: &serde_json::Value| {
+        for k in list.as_array().unwrap() {
+            sets(k, &KEY_MEMBERS);
+        }
+    };
+    keys(&v["roots"]);
+    for p in v["publishers"].as_array().unwrap() {
+        sets(p, &PUBLISHER_MEMBERS);
+        keys(&p["keys"]);
+    }
+    for b in v["builders"].as_array().unwrap() {
+        sets(b, &BUILDER_MEMBERS);
+        keys(&b["keys"]);
+    }
+    if !v["freshness"].is_null() {
+        sets(&v["freshness"], &FRESHNESS_MEMBERS);
     }
 }
 
@@ -395,6 +440,7 @@ fn the_trust_view_fails_closed_without_an_admissible_policy() {
         }
         assert_eq!(v["roots"], serde_json::json!([]));
         assert!(!head.contains("etag"), "{head}");
+        trust_members_exact(&v, &["latest_record_seq"]);
     };
     // neither file
     let (status, head, body) = trust_get(&h, Some(&admin));
