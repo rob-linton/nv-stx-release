@@ -150,6 +150,8 @@ fn an_object_committed_observer_acks_with_dataset_id_and_errs_without() {
     let exe = wdir.join("demo-committed");
     std::fs::copy(shared_target().join("debug/demo-committed"), &exe).unwrap();
     let sock = parent.join("gate.sock");
+    // the serve log is kept: the first-launch pin's refusal (below) is read from it
+    let serve_log = parent.join("serve.stderr");
     let mut child = Command::new(BIN)
         .arg("dev")
         .arg("--worker")
@@ -157,7 +159,7 @@ fn an_object_committed_observer_acks_with_dataset_id_and_errs_without() {
         .arg("--serve")
         .arg(&sock)
         .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
+        .stderr(std::fs::File::create(&serve_log).unwrap())
         .spawn()
         .unwrap();
     let stdout = child.stdout.take().unwrap();
@@ -363,6 +365,38 @@ fn an_object_committed_observer_acks_with_dataset_id_and_errs_without() {
         Ok(()),
         "the pinned release never relaunched ({:?})",
         restored.elapsed()
+    );
+
+    // #1288 M1 (the XO's follow-up): a NEW host session's first worker runs only the release the ready line announced.
+    // DENY: with other bytes on disk, a new session gets no worker (its HELLO never comes, so the gate fails closed),
+    // and the serve log names the pre-spawn refusal, `DigestMismatch`, which only the pin check answers: a spawned
+    // worker of other bytes would have been refused at HELLO by the host instead, and logged nothing of the kind
+    let new_session = || {
+        DevGate::new(DevGateConfig {
+            socket: sock.clone(),
+            release_digest,
+            provider_uid: u32::try_from(ready["provider_uid"].as_u64().unwrap()).unwrap(),
+        })
+    };
+    let refusals = |log: &str| log.matches("DigestMismatch").count();
+    let before = refusals(&std::fs::read_to_string(&serve_log).unwrap());
+    replace(&exe, &swapped);
+    assert_eq!(
+        new_session().committed(id + 1, committed, event(&with), DEADLINE),
+        Err(ExtError::ProviderUnavailable),
+        "a new session's first worker ran other bytes"
+    );
+    let log = std::fs::read_to_string(&serve_log).unwrap();
+    assert_eq!(
+        refusals(&log),
+        before + 1,
+        "the first launch was not refused before the spawn: {log}"
+    );
+    // ALLOW: the announced release back on disk, a new session's first worker acknowledges
+    replace(&exe, &original);
+    assert_eq!(
+        new_session().committed(id + 2, committed, event(&with), DEADLINE),
+        Ok(())
     );
 
     drop(gate);
