@@ -90,6 +90,9 @@ pub(crate) mod put;
 pub(crate) mod reclaim;
 #[cfg(feature = "bed-config-source")]
 pub(crate) mod route_put;
+// PILOT (XO item 2): one runtime worker kept awake while a PUT is in flight
+#[cfg(feature = "bed-config-source")]
+pub(crate) mod warm;
 // the D9-3b PUT tests (`exec/put_tests.rs`) are a child of `tests`, so they share its fixtures; the acceptor's
 // session tests (`meta_host/tests.rs`) borrow its GET envelope
 #[cfg(test)]

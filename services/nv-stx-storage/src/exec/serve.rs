@@ -247,6 +247,8 @@ pub(crate) struct ExecHost {
     whole_digest_on: std::collections::BTreeSet<nv_stx_types::id::NamespaceId>,
     /// The engine limits every PUT runs under; B4's inline threshold comes from `namespace_profiles.inline_max_bytes`.
     limits: nv_stx_object_io::pipeline::engine::EngineLimits,
+    /// PILOT (XO item 2): keeps one main-runtime worker awake while a PUT or part is in flight.
+    warm: super::warm::WarmWorker,
 }
 
 impl ExecHost {
@@ -279,6 +281,7 @@ impl ExecHost {
         ));
         spawn_sealer(sealer.clone(), meta.clone(), rt.clone());
         spawn_lease_keeper(meta.clone(), rt.clone());
+        let warm = super::warm::WarmWorker::start(&rt, super::warm::SPIN_TAIL);
         Self {
             reads: ExecReads::new(meta.clone(), source.clone()),
             meta,
@@ -302,6 +305,7 @@ impl ExecHost {
             spans: super::spans::ExecSpans::default(),
             whole_digest_on: std::collections::BTreeSet::new(),
             limits: nv_stx_object_io::pipeline::engine::EngineLimits::DEFAULT,
+            warm,
         }
     }
 
@@ -1691,6 +1695,9 @@ impl ExecConn for SessionExec {
         // WP-D0-11 PR-4a: one span per answered Dispatch; the answer itself is never changed
         // EX-D0-11: the provider calls it makes become child spans under its own span ID
         let (start_ns, started) = (unix_ns(), Instant::now());
+        // PILOT (XO item 2): a write keeps a worker awake for its CP-019 replies (reads gained nothing in the A/B)
+        let _warm =
+            matches!(kind, TargetKind::Put | TargetKind::Part).then(|| self.host.warm.busy());
         super::spans::open();
         let answer = self.dispatch_traced(env, d, kind, io);
         let children = super::spans::close();
