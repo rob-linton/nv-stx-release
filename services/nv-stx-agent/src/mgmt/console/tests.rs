@@ -1370,3 +1370,6 @@ mod real_console_e2e;
 
 /// Slice 3b against the double: redeem, activation, failure, resume and the view.
 mod redeem;
+
+/// S1.9 C2c: the install of a renewed credential (RN-7), each DENY paired with an ALLOW.
+mod renew;

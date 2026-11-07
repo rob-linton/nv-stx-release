@@ -22,9 +22,19 @@
 //!   cannot make the card buffer more than [`OUTGOING_LIMIT`] past the stream's send capacity: past it the session
 //!   closes and reconnects.
 //! - **View** (R-C8): [`ChannelState`] says whether a session is up, in memory only.
+//! - **Renewal** (S1.9 C2c; SEAM-23 §3.6.1; owner rulings RN-2, RN-3, RN-7). Inside a live session after HELLO_ACK the
+//!   card renews its credential when the card's clock reaches notBefore + lifetime × f of the current leaf, f drawn once
+//!   per binding generation from U(0.4, 0.6) ([`Renewal`]); a test-only override ([`ChannelTiming::renew_below`])
+//!   renews at once below a credential generation. The REQUEST goes on the session's next even stream (from 2, seq
+//!   from 1), `con.credential.renew` with key 6 = the binding's `delegation_revision`, key 9 = `renew_operation_key`
+//!   and `pop_sig` signed by `MK` in the key store over `renew_digest` of the HELLO_ACK's session and nonce. The
+//!   RESPONSE is awaited for `RENEW_TTL_MS`. A 200 goes to [`RenewStore::install`]; once that is durable the card sends
+//!   `GOAWAY(CON_SESSION_SUPERSEDED)` and reconnects at once, and the task re-reads the binding (the new credential)
+//!   before every attempt. A refusal, a timeout or a refused install is one warn with its cause and retries at the
+//!   next session or after 10 % of the remaining lifetime, whichever is sooner.
 //!
-//! Logs: one info when a session is up (its session ID), one warn per close with its cause; never a key, a nonce or a
-//! certificate.
+//! Logs: one info when a session is up (its session ID), one warn per close with its cause, one warn per failed
+//! renewal with its cause; never a key, a nonce, a signature or a certificate.
 
 use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -34,7 +44,12 @@ use std::time::Duration;
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use bytes::Bytes;
 use h2::{RecvStream, SendStream};
+use nv_stx_console_proto::action_groups::ActionGroup;
 use nv_stx_console_proto::cbor::BodyError;
+use nv_stx_console_proto::envelope::{
+    BodyDescriptor, ChannelOp, ChannelRequest, ChannelResponse, RENEW_OP, RENEW_TTL_MS,
+    RenewRequest, RenewResponse,
+};
 use nv_stx_console_proto::frame::{
     DEFAULT_MAX_FRAME_BODY, FLAG_END_STREAM, FrameError, FrameHeader, FrameType, HEADER_LEN, Side,
     check_stream,
@@ -48,19 +63,23 @@ use nv_stx_console_proto::session::{
     GoAway, PING_BODY_LEN, SessionError, StatusFields,
 };
 use nv_stx_errors::{ErrorCode, con, err, registry};
+use nv_stx_identity::cert::{MGMT_CREDENTIAL_TTL_S, renew_digest, renew_operation_key};
 use nv_stx_identity::node::MK_KEY_NAME;
 use nv_stx_identity::tls::console::{
     CONSOLE_CHANNEL_ALPN, ConsolePin, console_channel_client_config,
 };
 use nv_stx_identity::tls::mgmt::KeyStoreTlsKey;
+use nv_stx_kernel::ids::{self, Agent};
 use nv_stx_types::ArtifactDigest;
-use nv_stx_types::id::{ConsoleBindingId, ConsoleId, NodeId};
+use nv_stx_types::id::{ConsoleBindingId, ConsoleId, NodeId, RequestId, RequestKind};
 use rustls::pki_types::{CertificateDer, ServerName};
 use tokio::net::TcpStream;
 use tokio::time::Instant;
 use tokio_rustls::TlsConnector;
 
+use super::console::renew::RenewStore;
 use super::console_contact::{self, CONNECT_TIMEOUT, Origin, REGISTERED_DEVICES_PATH};
+use super::listener::OsEntropy;
 use crate::identity_floors::Keys;
 
 /// R-C7: a console silent for this many heartbeats is dead.
@@ -83,14 +102,185 @@ pub(crate) struct ChannelTiming {
     pub(crate) backoff_base: Duration,
     /// The longest wait.
     pub(crate) backoff_cap: Duration,
+    /// Test-only override of the RN-7 schedule: renew at once in every session while the binding's credential
+    /// generation is below this value. Always `None` in production.
+    pub(crate) renew_below: Option<NonZeroU64>,
 }
 
 impl ChannelTiming {
-    /// Production: 1 s doubling to 60 s.
+    /// Production: 1 s doubling to 60 s; the RN-7 schedule.
     pub(crate) const PRODUCTION: Self = Self {
         backoff_base: Duration::from_secs(1),
         backoff_cap: Duration::from_secs(60),
+        renew_below: None,
     };
+}
+
+/// RN-7: f of the schedule is drawn from U(0.4, 0.6), in thousandths.
+const FRACTION_PM: (u64, u64) = (400, 600);
+/// The longest single wait for a renewal point; a later one is re-computed after it.
+const MAX_RENEW_WAIT_S: u64 = 86_400;
+
+/// RN-7: the renewal point of a leaf whose `notAfter` is `not_after` (Unix s): notBefore + lifetime × f, f in
+/// thousandths. The lifetime is the credential profile's (`MGMT_CREDENTIAL_TTL_S`; the leaf is valid from issue to
+/// issue + that), so notBefore is `not_after` − lifetime.
+pub(crate) fn scheduled_renewal_s(not_after: u64, fraction_pm: u64) -> u64 {
+    let not_before = not_after.saturating_sub(MGMT_CREDENTIAL_TTL_S);
+    not_before.saturating_add(MGMT_CREDENTIAL_TTL_S.saturating_mul(fraction_pm) / 1000)
+}
+
+/// RN-7: after a failure at `now_s`, the in-session retry point: 10 % of the remaining lifetime later.
+pub(crate) fn retry_after_failure_s(not_after: u64, now_s: u64) -> u64 {
+    now_s.saturating_add(not_after.saturating_sub(now_s) / 10)
+}
+
+/// RN-7's renewal state of one channel task, that is of one binding generation: the fraction drawn for it, the test
+/// override and the retry point after a failure.
+pub(crate) struct Renewal {
+    store: Arc<RenewStore>,
+    renew_below: Option<NonZeroU64>,
+    /// f in thousandths, drawn once.
+    fraction_pm: u64,
+    /// Set by a failure: the next session renews at once, and this session retries at this time (Unix s).
+    retry_at_s: Option<u64>,
+}
+
+impl Renewal {
+    fn new(store: Arc<RenewStore>, timing: ChannelTiming) -> Self {
+        let span = FRACTION_PM
+            .1
+            .saturating_sub(FRACTION_PM.0)
+            .saturating_add(1);
+        Self {
+            store,
+            renew_below: timing.renew_below,
+            fraction_pm: FRACTION_PM.0.saturating_add(jitter() % span),
+            retry_at_s: None,
+        }
+    }
+
+    fn now_s(&self) -> u64 {
+        self.store.now_unix_ms() / 1000
+    }
+
+    /// When to renew `t`'s credential (Unix s) at `now_s`: after a failure in this session its retry point; at once
+    /// under the test override or after a failure in an earlier session; else the RN-7 schedule.
+    pub(crate) fn due_s(&self, t: &ChannelTarget, now_s: u64, failed_here: bool) -> u64 {
+        let scheduled = scheduled_renewal_s(t.credential_not_after, self.fraction_pm);
+        if failed_here {
+            return self.retry_at_s.unwrap_or(scheduled);
+        }
+        let forced = self
+            .renew_below
+            .is_some_and(|n| t.credential_generation < n);
+        if forced || self.retry_at_s.is_some() {
+            now_s
+        } else {
+            scheduled
+        }
+    }
+
+    /// The instant of [`Renewal::due_s`], at most [`MAX_RENEW_WAIT_S`] ahead.
+    fn wake(&self, t: &ChannelTarget, failed_here: bool) -> Instant {
+        let now_s = self.now_s();
+        let wait = self
+            .due_s(t, now_s, failed_here)
+            .saturating_sub(now_s)
+            .min(MAX_RENEW_WAIT_S);
+        Instant::now() + Duration::from_secs(wait)
+    }
+
+    /// One failed renewal: one warn with its cause, and the retry point.
+    fn failed(&mut self, t: &ChannelTarget, cause: &str, code: u32) {
+        let now_s = self.now_s();
+        self.retry_at_s = Some(retry_after_failure_s(t.credential_not_after, now_s));
+        tracing::warn!(
+            binding_id = %t.binding_id.to_text(),
+            binding_generation = t.g.get(),
+            credential_generation = t.credential_generation.get(),
+            cause,
+            code,
+            "nvcc/1 credential renewal failed; retried at the next session or after 10 % of the remaining lifetime"
+        );
+    }
+}
+
+/// The renewal REQUEST of `t` in the session of `ack`, request `seq` (RN-2, RN-3): its request ID and envelope bytes,
+/// or `None` when the key store cannot sign, no request ID can be drawn or nothing encodes.
+fn renew_request(
+    t: &ChannelTarget,
+    ack: &HelloAck,
+    seq: NonZeroU64,
+    keys: &Keys,
+) -> Option<(RequestId, Vec<u8>)> {
+    let digest = renew_digest(
+        t.node_id.as_bytes(),
+        ack.session_id.as_bytes(),
+        &ack.renew_nonce,
+        t.credential_generation.get(),
+    );
+    // SEAM-13 INV-ID-14: MK signs inside the key store; the private key never leaves it
+    let pop_sig = keys.sign(MK_KEY_NAME, &digest).ok()?;
+    let body = RenewRequest {
+        binding_generation: t.g,
+        credential_generation: t.credential_generation,
+        key_epoch: t.key_epoch,
+        renew_nonce: ack.renew_nonce,
+        pop_sig,
+        critical_keys: Vec::new(),
+    }
+    .encode()
+    .ok()?;
+    // the rq kind comes through the kernel minter (the agent's own [mint.kinds] do not include it)
+    let request_id = ids::mint::<Agent, RequestKind>(&mut OsEntropy(SystemRandom::new())).ok()?;
+    let req = ChannelRequest {
+        request_id,
+        seq,
+        target: t.node_id,
+        binding_generation: t.g,
+        credential_generation: t.credential_generation,
+        delegation_revision: t.delegation_revision,
+        // RN-2: key 7 is Observe; for a card-originated con.* name the session itself is the authority
+        action_group: ActionGroup::Observe,
+        op: ChannelOp::Named(RENEW_OP.to_owned()),
+        operation_key: Some(renew_operation_key(
+            &t.binding_id,
+            t.credential_generation.get(),
+        )),
+        expected_revision: None,
+        headers: Vec::new(),
+        ttl_ms: RENEW_TTL_MS,
+        body: BodyDescriptor::Inline(body),
+        critical_keys: Vec::new(),
+    };
+    Some((request_id, req.encode().ok()?))
+}
+
+/// What a RESPONSE to the renewal `request_id` of `t` came to: the installed generation, or the failure's cause and
+/// code (0 for none).
+fn renew_outcome(
+    body: &[u8],
+    request_id: RequestId,
+    t: &ChannelTarget,
+    store: &RenewStore,
+) -> Result<NonZeroU64, (&'static str, u32)> {
+    let r = ChannelResponse::decode(body).map_err(|_| ("response_malformed", 0))?;
+    if r.request_id != request_id {
+        return Err(("response_request_id", 0));
+    }
+    if let Some(e) = r.error.as_ref() {
+        let name = ErrorCode::from_wire(e.code)
+            .and_then(ErrorCode::name)
+            .unwrap_or("refused");
+        return Err((name, e.code));
+    }
+    if r.http_status != 200 {
+        return Err(("refused", u32::from(r.http_status)));
+    }
+    let renewed = RenewResponse::decode(r.body.bytes()).map_err(|_| ("body_malformed", 0))?;
+    store
+        .install(t.binding_id, t.credential_generation, &renewed)
+        .map_err(|e| (e.cause(), 0))
 }
 
 /// The wait before the next attempt after `failures` (≥ 1) consecutive failed ones: `base × 2^(failures − 1)` capped,
@@ -173,6 +363,8 @@ pub(crate) struct ChannelTarget {
     pub(crate) g: NonZeroU64,
     /// Key 7.
     pub(crate) credential_generation: NonZeroU64,
+    /// Key 10: the leaf's `notAfter`, Unix seconds (RN-7's schedule).
+    pub(crate) credential_not_after: u64,
     /// Key 13.
     pub(crate) delegation_revision: u64,
     /// Key 8.
@@ -208,6 +400,8 @@ pub(crate) enum Close {
     Sent(ErrorCode),
     /// The console stopped reading past [`OUTGOING_LIMIT`].
     Backpressure,
+    /// A renewed credential is durable: the card closed with `GOAWAY` to reconnect with it at once (RN-7 step 4).
+    Renewed,
 }
 
 impl Close {
@@ -224,6 +418,7 @@ impl Close {
             Close::SessionError(_) => "session_error",
             Close::Sent(_) => "card_session_error",
             Close::Backpressure => "backpressure",
+            Close::Renewed => "renewed",
         }
     }
 
@@ -296,19 +491,36 @@ fn hello(t: &ChannelTarget) -> Hello {
     }
 }
 
-/// The channel task: sessions until aborted, with the R-C7 backoff between them.
+/// The channel task: sessions until aborted, with the R-C7 backoff between them. Before every attempt it re-reads the
+/// binding through `renew` (a renewed credential is dialled at once); a binding it cannot re-read keeps the last one.
 pub(crate) async fn run(
     t: ChannelTarget,
     keys: Keys,
     timing: ChannelTiming,
     state: Arc<ChannelState>,
+    renew: Arc<RenewStore>,
 ) {
+    let mut t = t;
+    // RN-7: f is drawn once for this binding generation (the task's)
+    let mut renewal = Renewal::new(renew, timing);
     let mut failures: u32 = 0;
     loop {
-        let close = attempt(&t, &keys, &state).await;
+        if let Some(fresh) = renewal.store.current(t.binding_id) {
+            t = fresh;
+        }
+        let close = attempt(&t, &keys, &state, &mut renewal).await;
         let was_up = state.is_connected();
         state.set(false);
         state.closed(close);
+        if close == Close::Renewed {
+            // RN-7 step 4: reconnect at once with the new credential
+            tracing::info!(
+                binding_generation = t.g.get(),
+                "nvcc/1 channel closed to reconnect with the renewed credential"
+            );
+            failures = 0;
+            continue;
+        }
         tracing::warn!(
             binding_generation = t.g.get(),
             cause = close.cause(),
@@ -324,7 +536,12 @@ pub(crate) async fn run(
 }
 
 /// One connection: TCP, TLS (R-C9), h2, the POST and the session.
-async fn attempt(t: &ChannelTarget, keys: &Keys, state: &ChannelState) -> Close {
+async fn attempt(
+    t: &ChannelTarget,
+    keys: &Keys,
+    state: &ChannelState,
+    renewal: &mut Renewal,
+) -> Close {
     let Some(origin) = Origin::of(&t.console_url) else {
         return Close::Config;
     };
@@ -366,7 +583,7 @@ async fn attempt(t: &ChannelTarget, keys: &Keys, state: &ChannelState) -> Close 
     };
     let close = tokio::select! {
         _ = &mut conn => return Close::Ended,
-        c = exchange(client, t, &origin, state) => c,
+        c = exchange(client, t, &origin, state, keys, renewal) => c,
     };
     // the session's handles are gone: let a last SESSION_ERROR leave, bounded
     let _ = tokio::time::timeout(FLUSH, &mut conn).await;
@@ -379,6 +596,8 @@ async fn exchange(
     t: &ChannelTarget,
     origin: &Origin,
     state: &ChannelState,
+    keys: &Keys,
+    renewal: &mut Renewal,
 ) -> Close {
     let Ok(mut client) = client.ready().await else {
         return Close::H2;
@@ -423,7 +642,7 @@ async fn exchange(
         buf: Vec::new(),
         unsent: 0,
     };
-    s.run(t, state, handshake).await
+    s.run(t, state, handshake, keys, renewal).await
 }
 
 /// Why the frame reader stopped.
@@ -445,12 +664,12 @@ impl From<FrameError> for Fault {
     }
 }
 
-/// One frame's bytes on stream 0.
-fn frame(frame_type: FrameType, flags: u16, body: &[u8]) -> Option<Bytes> {
+/// One frame's bytes on `stream_id` (0 for a session frame).
+fn frame(frame_type: FrameType, flags: u16, stream_id: u64, body: &[u8]) -> Option<Bytes> {
     let header = FrameHeader {
         frame_type,
         flags,
-        stream_id: 0,
+        stream_id,
         body_len: u32::try_from(body.len()).ok()?,
     };
     let mut out = header.to_bytes().to_vec();
@@ -469,9 +688,20 @@ struct Session {
 }
 
 impl Session {
-    /// Queues one frame, never more than [`OUTGOING_LIMIT`] past the send capacity.
+    /// Queues one session frame (stream 0), never more than [`OUTGOING_LIMIT`] past the send capacity.
     fn send_frame(&mut self, frame_type: FrameType, flags: u16, body: &[u8]) -> Result<(), Close> {
-        let Some(f) = frame(frame_type, flags, body) else {
+        self.send_frame_on(0, frame_type, flags, body)
+    }
+
+    /// Queues one frame on `stream_id`, never more than [`OUTGOING_LIMIT`] past the send capacity.
+    fn send_frame_on(
+        &mut self,
+        stream_id: u64,
+        frame_type: FrameType,
+        flags: u16,
+        body: &[u8],
+    ) -> Result<(), Close> {
+        let Some(f) = frame(frame_type, flags, stream_id, body) else {
             return Err(Close::Config);
         };
         let len = f.len();
@@ -549,7 +779,14 @@ impl Session {
     }
 
     /// HELLO, the HELLO_ACK checks, then the R-C7 loop.
-    async fn run(&mut self, t: &ChannelTarget, state: &ChannelState, handshake: Duration) -> Close {
+    async fn run(
+        &mut self,
+        t: &ChannelTarget,
+        state: &ChannelState,
+        handshake: Duration,
+        keys: &Keys,
+        renewal: &mut Renewal,
+    ) -> Close {
         let Ok(body) = hello(t).encode() else {
             return Close::Config;
         };
@@ -592,18 +829,58 @@ impl Session {
             "nvcc/1 channel connected"
         );
         let hb = ack.heartbeat_ms.get().clamp(HEARTBEAT_MS.0, HEARTBEAT_MS.1);
-        self.heartbeat(hb, ack.limits.max_frame_body).await
+        self.heartbeat(hb, &ack, t, keys, renewal).await
     }
 
-    /// The session after HELLO_ACK: PING every `hb` ms, PONG every PING, dead after 3 × `hb` of silence.
-    async fn heartbeat(&mut self, hb: u64, max_body: u32) -> Close {
+    /// The session after HELLO_ACK: PING every `hb` ms, PONG every PING, dead after 3 × `hb` of silence; the RN-7
+    /// renewal when it is due.
+    async fn heartbeat(
+        &mut self,
+        hb: u64,
+        ack: &HelloAck,
+        t: &ChannelTarget,
+        keys: &Keys,
+        renewal: &mut Renewal,
+    ) -> Close {
+        let max_body = ack.limits.max_frame_body;
         let period = Duration::from_millis(hb);
         let silence = Duration::from_millis(hb.saturating_mul(SILENCE_HEARTBEATS));
         let mut ping = tokio::time::interval_at(Instant::now() + period, period);
         let mut ping_seq: u64 = 0;
         let mut last_seen = Instant::now();
+        // RN-2: the card's streams are even, from 2; its requests count from 1
+        let mut next_stream: u64 = 2;
+        let mut seq = NonZeroU64::MIN;
+        let mut inflight: Option<InFlight> = None;
+        let mut failed_here = false;
+        let mut wake = renewal.wake(t, failed_here);
         loop {
             tokio::select! {
+                // RN-7: a renewal is due, or the one in flight had no RESPONSE within RENEW_TTL_MS
+                () = tokio::time::sleep_until(wake) => {
+                    if inflight.take().is_some() {
+                        renewal.failed(t, "timeout", 0);
+                        failed_here = true;
+                    } else if let Some((request_id, body)) = renew_request(t, ack, seq, keys) {
+                        if let Err(c) = self.send_frame_on(next_stream, FrameType::Request, 0, &body) {
+                            return c;
+                        }
+                        inflight = Some(InFlight {
+                            stream: next_stream,
+                            request_id,
+                            deadline: Instant::now() + Duration::from_millis(RENEW_TTL_MS),
+                        });
+                        next_stream = next_stream.saturating_add(2);
+                        seq = seq.saturating_add(1);
+                    } else {
+                        renewal.failed(t, "request_not_built", 0);
+                        failed_here = true;
+                    }
+                    wake = match &inflight {
+                        Some(f) => f.deadline,
+                        None => renewal.wake(t, failed_here),
+                    };
+                }
                 _ = ping.tick() => {
                     let seq = ping_seq.to_be_bytes();
                     ping_seq = ping_seq.wrapping_add(1);
@@ -633,7 +910,43 @@ impl Session {
                             FrameType::SessionError => {
                                 return Close::SessionError(session_error_code(&body));
                             }
-                            // R-C3: C1b carries no REQUEST, RESPONSE, DATA, EVENT, CANCEL or WINDOW_UPDATE yet
+                            // RN-2: the RESPONSE to the renewal in flight, on its stream
+                            FrameType::Response
+                                if inflight.as_ref().is_some_and(|f| f.stream == header.stream_id) =>
+                            {
+                                let Some(f) = inflight.take() else {
+                                    return self.error(err::ERR_INTERNAL);
+                                };
+                                match renew_outcome(&body, f.request_id, t, &renewal.store) {
+                                    Ok(_) => {
+                                        renewal.retry_at_s = None;
+                                        // RN-7 step 4: the new credential is durable; close and reconnect with it
+                                        let goaway = GoAway {
+                                            last_accepted_stream: 0,
+                                            reason: con::CON_SESSION_SUPERSEDED.get(),
+                                            retry_after_ms: 0,
+                                        }
+                                        .encode();
+                                        match goaway {
+                                            Ok(b) => {
+                                                let _ = self.send_frame(FrameType::GoAway, FLAG_END_STREAM, &b);
+                                            }
+                                            Err(_) => self.send.send_reset(h2::Reason::NO_ERROR),
+                                        }
+                                        return Close::Renewed;
+                                    }
+                                    Err((cause, code)) => {
+                                        renewal.failed(t, cause, code);
+                                        failed_here = true;
+                                        wake = renewal.wake(t, failed_here);
+                                    }
+                                }
+                            }
+                            // a late RESPONSE to a renewal this session already gave up on (an even stream it opened)
+                            FrameType::Response
+                                if header.stream_id % 2 == 0 && header.stream_id < next_stream => {}
+                            // R-C3: the card serves no console REQUEST, DATA, EVENT, CANCEL or WINDOW_UPDATE yet, and a
+                            // RESPONSE on a stream the card never opened is refused with them
                             _ => return self.error(err::ERR_UNSUPPORTED),
                         }
                     }
@@ -643,6 +956,14 @@ impl Session {
             }
         }
     }
+}
+
+/// The renewal REQUEST a session waits on.
+struct InFlight {
+    stream: u64,
+    request_id: RequestId,
+    /// `RENEW_TTL_MS` after the REQUEST was queued.
+    deadline: Instant,
 }
 
 fn session_error_code(body: &[u8]) -> u32 {
@@ -655,7 +976,7 @@ fn goaway_reason(body: &[u8]) -> u32 {
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used)] // test module
+    #![allow(clippy::unwrap_used, clippy::arithmetic_side_effects)] // test module
     use nv_stx_console_proto::binding::ConsoleRole;
     use nv_stx_console_proto::hello::CredentialStatus;
     use nv_stx_types::id::ChannelSessionId;
@@ -675,11 +996,69 @@ mod tests {
             },
             g: NonZeroU64::new(4).unwrap(),
             credential_generation: NonZeroU64::MIN,
+            credential_not_after: 1_800_000_000,
             delegation_revision: 1,
             key_epoch: 3,
             chain: Vec::new(),
             journal_high_seq: 9,
         }
+    }
+
+    /// RN-7's schedule: notBefore + lifetime × f with f in [0.4, 0.6]; the retry point is 10 % of the remaining
+    /// lifetime; a failure makes the next session renew at once, the same session wait for the retry point; the test
+    /// override renews at once only below its generation.
+    #[test]
+    fn renewal_is_due_at_the_drawn_fraction_and_retries_per_rn7() {
+        let t = target();
+        let nb = t.credential_not_after - MGMT_CREDENTIAL_TTL_S;
+        assert_eq!(
+            scheduled_renewal_s(t.credential_not_after, 500),
+            nb + MGMT_CREDENTIAL_TTL_S / 2
+        );
+        assert_eq!(
+            scheduled_renewal_s(t.credential_not_after, 400),
+            nb + MGMT_CREDENTIAL_TTL_S * 4 / 10
+        );
+        assert_eq!(
+            scheduled_renewal_s(t.credential_not_after, 600),
+            nb + MGMT_CREDENTIAL_TTL_S * 6 / 10
+        );
+        assert_eq!(retry_after_failure_s(1_000, 900), 910);
+        assert_eq!(retry_after_failure_s(1_000, 2_000), 2_000);
+
+        let d = std::env::temp_dir().join(format!("nvstx-renew-due-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&d);
+        let store = crate::journal::store::Store::open_settled(&d, [0x42; 16]).unwrap();
+        let j: Arc<Mutex<dyn crate::bootstrap_store::Journal>> = Arc::new(Mutex::new(store));
+        let keys: Keys =
+            Arc::new(nv_stx_identity::keystore::FileKeyStore::create(d.join("k")).unwrap());
+        let rs = Arc::new(RenewStore::new(j, keys, std::time::Instant::now(), 0));
+        for timing in [
+            ChannelTiming::PRODUCTION,
+            ChannelTiming {
+                renew_below: NonZeroU64::new(2),
+                ..ChannelTiming::PRODUCTION
+            },
+        ] {
+            let mut r = Renewal::new(Arc::clone(&rs), timing);
+            assert!((FRACTION_PM.0..=FRACTION_PM.1).contains(&r.fraction_pm));
+            let sched = scheduled_renewal_s(t.credential_not_after, r.fraction_pm);
+            let now = nb + 10;
+            let forced = timing.renew_below.is_some();
+            assert_eq!(r.due_s(&t, now, false), if forced { now } else { sched });
+            // the override stops at its generation
+            let mut t2 = t.clone();
+            t2.credential_generation = NonZeroU64::new(2).unwrap();
+            assert_eq!(r.due_s(&t2, now, false), sched);
+            // after a failure: this session waits for the retry point, the next one renews at once
+            r.retry_at_s = Some(retry_after_failure_s(t.credential_not_after, now));
+            assert_eq!(
+                r.due_s(&t, now, true),
+                now + (t.credential_not_after - now) / 10
+            );
+            assert_eq!(r.due_s(&t2, now, false), now);
+        }
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     fn ack(t: &ChannelTarget) -> HelloAck {

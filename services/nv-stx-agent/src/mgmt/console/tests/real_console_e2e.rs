@@ -406,6 +406,7 @@ const E2E: PollTiming = PollTiming {
 const E2E_CHANNEL: ChannelTiming = ChannelTiming {
     backoff_base: Duration::from_millis(100),
     backoff_cap: Duration::from_millis(500),
+    renew_below: None,
 };
 
 /// The console's view of `node`'s channel (R-C8): `channel.state` of its registered-devices item.
@@ -1134,6 +1135,140 @@ fn the_channel_goes_down_with_the_console_and_reconnects_after_its_restart() {
         "the console's channel view connected after the restart",
         &console,
         || console_channel(&console, &token, &node(0x37)) == "connected",
+    );
+}
+
+/// The `0x8021` frames of `binding_id` in the card's journal.
+fn binding_frames(card: &RealCard, binding_id: &str) -> Vec<ConsoleBinding> {
+    card.journal
+        .lock()
+        .unwrap()
+        .frames()
+        .iter()
+        .filter(|f| f.record_type == BINDING_RECORD_TYPE)
+        .filter_map(|f| decode_binding(&f.payload, f.payload_version).ok())
+        .filter(|b| b.binding_id.to_text() == binding_id)
+        .collect()
+}
+
+/// The console's registered-devices item of `node`.
+fn console_device(console: &RealConsole, token: &str, node: &NodeId) -> serde_json::Value {
+    let (st, body) = console.registered_device(token, node);
+    assert_eq!(st, 200, "registered device: {body}");
+    json(&body)
+}
+
+/// S1.9 C2c e2e ALLOW (RN-7, RN-8), against the real console: register → approve → active, and the channel connects at
+/// credential generation 1 (both views; the console's session ID recorded). The agent restarts with the test override
+/// N = 2, so its first session renews at once: the card sends `con.credential.renew`, verifies and journals the
+/// console's chain, closes the session with GOAWAY and reconnects with the new credential. Then: the card journal holds
+/// exactly one more `0x8021` for the binding, at generation 2 with a new leaf over the card's MK; the console's
+/// registered-devices item and the card's console-bindings view both say `credential_generation` 2 and `connected`;
+/// the card's last close was the renewal's, and the console's session ID is a new one (a session under the new
+/// credential). No second renewal follows (the override stops at N).
+#[test]
+fn the_card_renews_its_credential_over_the_channel_and_reconnects_with_it() {
+    let console = RealConsole::start("chan-renew");
+    let d = tmp("real-chan-renew");
+    let card = real_card_timed(&d.0, 0x39, E2E);
+    let binding_id = activate_on(&card, &console, 0x39);
+    let token = console.admin_token();
+    wait_for("the card's channel view connected", &console, || {
+        card_view(&card, &binding_id)["channel"] == "connected"
+    });
+    wait_for("the console's channel view connected", &console, || {
+        console_channel(&console, &token, &node(0x39)) == "connected"
+    });
+    let dev = console_device(&console, &token, &node(0x39));
+    assert_eq!(dev["credential_generation"], 1, "{dev}");
+    let first_session = dev["channel"]["session_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no channel.session_id in {dev}"))
+        .to_owned();
+    assert_eq!(card_view(&card, &binding_id)["credential_generation"], "1");
+    let before = binding_frames(&card, &binding_id);
+    let old = before.last().unwrap().established.clone().unwrap();
+    assert_eq!(old.credential_generation, 1);
+
+    // the agent restarts with the override N = 2
+    card.host.console.as_ref().unwrap().stop_channel();
+    let dynj: Arc<Mutex<dyn Journal>> = card.journal.clone();
+    let renewing = Arc::new(
+        open_console(
+            &dynj,
+            &card.keys,
+            Arc::new(FixedEpoch(KEY_EPOCH)),
+            WALL_MS + 60_000,
+            QUIET,
+        )
+        .unwrap()
+        .with_channel_timing(ChannelTiming {
+            renew_below: std::num::NonZeroU64::new(2),
+            ..E2E_CHANNEL
+        }),
+    );
+    renewing.resume();
+
+    wait_for("the card journals the renewed credential", &console, || {
+        binding_frames(&card, &binding_id).len() > before.len()
+    });
+    wait_for(
+        "the console's item at credential generation 2, connected",
+        &console,
+        || {
+            let dev = console_device(&console, &token, &node(0x39));
+            dev["credential_generation"] == 2 && dev["channel"]["state"] == "connected"
+        },
+    );
+    wait_for(
+        "the card's view at generation 2, connected",
+        &console,
+        || {
+            renewing.view(&binding_id).is_ok_and(|v| {
+                v.channel == "connected" && v.credential_generation.as_deref() == Some("2")
+            })
+        },
+    );
+    let (bound, running, last) = renewing.channel_probe().expect("a channel task");
+    assert_eq!(bound.to_text(), binding_id);
+    assert!(running);
+    assert_eq!(
+        last,
+        Some(console_channel::Close::Renewed),
+        "the session closed for the renewal; console log: {}",
+        console.log()
+    );
+    let dev = console_device(&console, &token, &node(0x39));
+    let session = dev["channel"]["session_id"].as_str().unwrap().to_owned();
+    assert_ne!(session, first_session, "a new session: {dev}");
+
+    // exactly one more 0x8021 for the binding: generation 2, a new leaf over the card's MK, every other key kept
+    std::thread::sleep(Duration::from_millis(1500));
+    let after = binding_frames(&card, &binding_id);
+    assert_eq!(after.len(), before.len() + 1, "one renewal, no second one");
+    let renewed = after.last().unwrap();
+    let e = renewed.established.clone().unwrap();
+    assert_eq!(e.credential_generation, 2);
+    assert_ne!(e.credential_chain[0], old.credential_chain[0]);
+    assert_eq!(
+        nv_stx_identity::peer_binding::leaf_spki(&e.credential_chain[0]).unwrap(),
+        card.keys.public_key_spki(MK_KEY_NAME).unwrap()
+    );
+    let kept = |b: &ConsoleBinding| {
+        let mut b = b.clone();
+        b.established = b.established.map(|mut x| {
+            x.credential_generation = 0;
+            x.credential_chain.clear();
+            x.credential_not_after = 0;
+            x
+        });
+        b
+    };
+    assert_eq!(kept(renewed), kept(before.last().unwrap()));
+    assert_eq!(
+        console_device(&console, &token, &node(0x39))["channel"]["session_id"],
+        session.as_str(),
+        "the session under the new credential stays up"
     );
 }
 
