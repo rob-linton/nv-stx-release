@@ -49,6 +49,18 @@ pub struct ReleaseCredits {
     pub grant_id: u64,
 }
 
+/// EXEC method 5 (operator q44 R-E, feature bit 19): binds the lb-owned GET relay pool; the memfd rides as the packet's
+/// one `SCM_RIGHTS`.
+#[derive(Clone, Copy, PartialEq, Eq, ::prost::Message)]
+pub struct BindRelayPool {
+    /// The slot count, 1..=[`crate::exec::MAX_RELAY_SLOTS`].
+    #[prost(uint32, tag = "1")]
+    pub slots: u32,
+    /// The slot size, exactly [`crate::exec::RELAY_SLOT_SIZE`].
+    #[prost(uint32, tag = "2")]
+    pub slot_size: u32,
+}
+
 /// EXEC method 3: `DelegatedOperation` (§3.10).
 #[derive(Clone, PartialEq, Eq, ::prost::Message)]
 pub struct Dispatch {

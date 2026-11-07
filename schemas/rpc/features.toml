@@ -126,6 +126,12 @@ first_stage = "DEV-0"
 meaning = "Permit digest algorithm CRC-32C (alg 2) for an unsigned PutObject with no SHA-256 checksum (§3.14 rule 14)"
 
 [[feature]]
+bit = 19
+name = "transport.local-relay"
+first_stage = "DEV-0"
+meaning = "lb-owned GET relay pool on one machine: BindRelayPool, plan kind LocalRelay, slot windows (operator q44 R-E)"
+
+[[feature]]
 bit = 64
 name = "conf.ext-context"
 first_stage = "C1 (reserved)"
