@@ -1005,8 +1005,10 @@ pub struct TikvTxn<'a> {
 
 /// D37 (XO, 7 November 2026: break the publish down before cutting it): wall time per TiKV call class of one
 /// transaction, in microseconds. `begin` is the start TSO; `lock` is every locking read before commit (each one a
-/// for_update_ts TSO plus a pessimistic-lock RPC in the pinned client); `read` every snapshot read; `apply` commit's
-/// one locking batch over the write set; `commit` the client's commit (prewrite, commit TSO, commit primary).
+/// for_update_ts TSO plus a pessimistic-lock RPC in the pinned client, retakes included); `read` every snapshot read;
+/// `apply` commit's locking of the write set (a locking batch read, then the client's `batch_mutate`, which locks every
+/// key again: two lock round trips); `commit` the client's commit (prewrite, commit TSO, commit primary). Logged only
+/// when the commit is reached.
 /// Logged at debug as numbers only (target `cp019.phase`; SEAM-03 INV-MD-41: no key, name or value).
 #[derive(Default)]
 struct Phases {
