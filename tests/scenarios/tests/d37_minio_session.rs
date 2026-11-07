@@ -370,7 +370,16 @@ fn preserve_a_full_session_counts_and_tears_down() {
     // every guarded run has its own run id, so the post-tier iperf3 never reuses (or overwrites) the pre-tier run's
     // definition, out_dir or result (b05; checked on the outputs, whatever the host's `install` does with an existing
     // file)
-    for rid in ["t1-iperf", "t1-iperf-r", "t1-iperf-post"] {
+    // L pre and post are each the median of 3 readings (XO ruling, 7 Nov 2026), R one reading: seven runs
+    for rid in [
+        "t1-iperf",
+        "t1-iperf-pre-b",
+        "t1-iperf-pre-c",
+        "t1-iperf-r",
+        "t1-iperf-post",
+        "t1-iperf-post-b",
+        "t1-iperf-post-c",
+    ] {
         let r = read_json(&b.p(&format!("stub/shared/results/{rid}.json")));
         assert_eq!(r["run_id"], rid, "{r}");
         // the write-back settle gate ran before each iperf3 run and settled on the quiet stub card; the 1 Hz samples
@@ -387,7 +396,23 @@ fn preserve_a_full_session_counts_and_tears_down() {
         );
     }
     let settle: Vec<_> = steps(&l, "iperf.settle");
-    assert_eq!(settle.len(), 3, "{l}");
+    assert_eq!(settle.len(), 7, "{l}");
+    // the tier's L is the median of its 3 readings, and the readings are kept beside it
+    let lpre = &steps(&l, "tier.t1.L")[0];
+    let samples: Vec<f64> = lpre["L_samples"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x.as_f64().unwrap())
+        .collect();
+    let mut sorted = samples.clone();
+    sorted.sort_by(f64::total_cmp);
+    assert_eq!(
+        (samples.len(), lpre["L"].as_f64().unwrap()),
+        (3, sorted[1]),
+        "{lpre}"
+    );
+    assert_eq!(steps(&l, "tier.t1.L-post").len(), 1, "{l}");
     assert!(
         settle
             .iter()
@@ -405,7 +430,7 @@ fn preserve_a_full_session_counts_and_tears_down() {
     }
     assert_eq!(
         b.resources().iter().filter(|k| *k == "iperf-pid").count(),
-        3,
+        7,
         "{l}"
     );
     // the step-2 reads (C3): T1 growth at the 1 s boundary passes, both management routes resolve
