@@ -232,7 +232,8 @@ pub fn run(args: &[String]) -> Result<bool> {
             })?;
             let nvx = if has("--nvx") {
                 let need = |n: &str| {
-                    flag(args, n).ok_or_else(|| anyhow::anyhow!("package-core --nvx needs {n}\n{USAGE}"))
+                    flag(args, n)
+                        .ok_or_else(|| anyhow::anyhow!("package-core --nvx needs {n}\n{USAGE}"))
                 };
                 let num = |n: &str| -> Result<u64> {
                     let v = need(n)?;

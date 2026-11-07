@@ -102,12 +102,16 @@ pub fn assemble(
 ) -> Result<(ArtifactManifest, Vec<(String, FileMode, Vec<u8>)>)> {
     let recs: Vec<Value> = d
         .iter()
-        .map(|x| parse_strict(&x.record_bytes, true).map_err(|e| anyhow::anyhow!("build record: {e}")))
+        .map(|x| {
+            parse_strict(&x.record_bytes, true).map_err(|e| anyhow::anyhow!("build record: {e}"))
+        })
         .collect::<Result<_>>()?;
     let a = &recs[0];
     let version = text(a, &["version"])?;
     let revision = text(a, &["source", "revision"])?;
-    let short_rev = revision.get(..12).context("source.revision shorter than 12")?;
+    let short_rev = revision
+        .get(..12)
+        .context("source.revision shorter than 12")?;
     let cpu = text(a, &["cpu_baseline"])?;
     let mut glibc = (0, 0);
     let mut glibc_text = String::new();
@@ -149,16 +153,28 @@ pub fn assemble(
         entrypoints.push(json!({"name": bin, "path": path, "kind": entry_kind(bin)}));
         files.push((path, FileMode::Executable, x.binary.clone()));
     }
-    files.push((format!("payload/{deb_name}"), FileMode::ReadOnly, deb.to_vec()));
+    files.push((
+        format!("payload/{deb_name}"),
+        FileMode::ReadOnly,
+        deb.to_vec(),
+    ));
     for ((bin, _), x) in CORE_BINARIES.iter().zip(d) {
         let path = format!("share/build-record.{bin}.json");
         records.push(json!({"entrypoint": bin, "path": path}));
         files.push((path, FileMode::ReadOnly, x.record_bytes.clone()));
     }
     for ((bin, _), x) in CORE_BINARIES.iter().zip(d) {
-        files.push((format!("share/sbom.{bin}.cdx.json"), FileMode::ReadOnly, x.sbom.clone()));
+        files.push((
+            format!("share/sbom.{bin}.cdx.json"),
+            FileMode::ReadOnly,
+            x.sbom.clone(),
+        ));
     }
-    files.push((CONFIG_PATH.into(), FileMode::ReadOnly, CONFIGLESS_SCHEMA.to_vec()));
+    files.push((
+        CONFIG_PATH.into(),
+        FileMode::ReadOnly,
+        CONFIGLESS_SCHEMA.to_vec(),
+    ));
     let manifest = json!({
         "schema": "nv-stx.artifact.v1",
         "artifact_kind": "core",
@@ -197,7 +213,12 @@ pub fn assemble(
 }
 
 /// The in-toto v1 provenance statement for `digest_hex` (the verifier's step 11 shape).
-pub fn provenance(artifact: &str, digest_hex: &str, revision: &str, ids: &Identities) -> Result<Vec<u8>> {
+pub fn provenance(
+    artifact: &str,
+    digest_hex: &str,
+    revision: &str,
+    ids: &Identities,
+) -> Result<Vec<u8>> {
     let st = json!({
         "_type": "https://in-toto.io/Statement/v1",
         "subject": [{"name": artifact, "digest": {"sha256": digest_hex}}],
@@ -221,18 +242,29 @@ fn b64(data: &[u8]) -> String {
 }
 
 /// Writes the unsigned `nv-stx-core_<v>_<arch>.nvx` and `signing-request.json` into `out`; returns the `.nvx` name.
-pub fn write(out: &Path, d: &[DistOutput; 3], deb_name: &str, deb: &[u8], o: &NvxOpts) -> Result<String> {
+pub fn write(
+    out: &Path,
+    d: &[DistOutput; 3],
+    deb_name: &str,
+    deb: &[u8],
+    o: &NvxOpts,
+) -> Result<String> {
     let policy_bytes = std::fs::read(&o.trust_policy)
         .with_context(|| format!("reading {}", o.trust_policy.display()))?;
     let policy = TrustPolicy::from_json(&policy_bytes)
         .map_err(|e| anyhow::anyhow!("trust policy {}: {e:?}", o.trust_policy.display()))?;
     let ids = identities(&policy)?;
     let (template, files) = assemble(d, deb_name, deb, &ids, o)?;
-    let sources: Vec<&dyn FileSource> = files.iter().map(|(_, _, b)| b as &dyn FileSource).collect();
+    let sources: Vec<&dyn FileSource> =
+        files.iter().map(|(_, _, b)| b as &dyn FileSource).collect();
     let wf = files
         .iter()
         .zip(&sources)
-        .map(|((p, m, _), s)| WriterFile { path: p.clone(), mode: *m, source: *s })
+        .map(|((p, m, _), s)| WriterFile {
+            path: p.clone(),
+            mode: *m,
+            source: *s,
+        })
         .collect();
     let w = ArtifactWriter::new(template, wf).map_err(|e| anyhow::anyhow!("core .nvx: {e}"))?;
     let name = deb_name
@@ -240,10 +272,13 @@ pub fn write(out: &Path, d: &[DistOutput; 3], deb_name: &str, deb: &[u8], o: &Nv
         .map(|s| format!("{s}.nvx"))
         .context("the .deb name")?;
     let digest = w.artifact_digest().to_string();
-    let hex = digest.strip_prefix("sha256:").context("artifact digest form")?;
+    let hex = digest
+        .strip_prefix("sha256:")
+        .context("artifact digest form")?;
     let prov = provenance(&name, hex, &w.manifest().build.source_revision, &ids)?;
     let mut buf = Vec::new();
-    w.write_to(&mut buf, &[]).map_err(|e| anyhow::anyhow!("core .nvx: {e}"))?;
+    w.write_to(&mut buf, &[])
+        .map_err(|e| anyhow::anyhow!("core .nvx: {e}"))?;
     let request = json!({
         "schema": REQUEST_SCHEMA,
         "artifact": name,
@@ -257,7 +292,10 @@ pub fn write(out: &Path, d: &[DistOutput; 3], deb_name: &str, deb: &[u8], o: &Nv
         std::fs::rename(&tmp, out.join(n)).with_context(|| format!("renaming {}", tmp.display()))
     };
     put(&name, &buf)?;
-    put("signing-request.json", serde_json::to_string_pretty(&request)?.as_bytes())?;
+    put(
+        "signing-request.json",
+        serde_json::to_string_pretty(&request)?.as_bytes(),
+    )?;
     println!(
         "package-core: wrote {} (unsigned, {} bytes, artifact digest {digest}) and signing-request.json",
         out.join(&name).display(),
@@ -272,7 +310,8 @@ mod tests {
     use crate::package_core::tests::three;
 
     fn policy_path() -> PathBuf {
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packaging/trust/pre-release.trust-policy.json")
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../packaging/trust/pre-release.trust-policy.json")
     }
 
     fn opts() -> NvxOpts {
@@ -300,12 +339,16 @@ mod tests {
         let name = write(&dir, &three(), deb_name, &deb, &opts()).unwrap();
         assert_eq!(name, "nv-stx-core_0.1.0_amd64.nvx");
         let req: Value =
-            serde_json::from_slice(&std::fs::read(dir.join("signing-request.json")).unwrap()).unwrap();
+            serde_json::from_slice(&std::fs::read(dir.join("signing-request.json")).unwrap())
+                .unwrap();
         assert_eq!(req["schema"], REQUEST_SCHEMA);
         assert_eq!(req["artifact"], name.as_str());
         // the request's digest is the SHA-256 of its manifest bytes, and those bytes are the .nvx's manifest.json
         let mbytes = b64d(&req["manifest"]);
-        assert_eq!(req["artifact_digest"], format!("sha256:{}", sha256_hex(&mbytes)).as_str());
+        assert_eq!(
+            req["artifact_digest"],
+            format!("sha256:{}", sha256_hex(&mbytes)).as_str()
+        );
         let nvx = std::fs::read(dir.join(&name)).unwrap();
         assert!(nvx.windows(mbytes.len()).any(|w| w == mbytes.as_slice()));
         let m: Value = serde_json::from_slice(&mbytes).unwrap();
@@ -313,7 +356,12 @@ mod tests {
         assert_eq!(m["publisher"]["id"], "nv-stx-prerelease");
         assert_eq!(m["development_only"], false);
         assert_eq!(m["target"]["deployment_profile"], "generic-host");
-        let eps: Vec<_> = m["entrypoints"].as_array().unwrap().iter().map(|e| e["name"].clone()).collect();
+        let eps: Vec<_> = m["entrypoints"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["name"].clone())
+            .collect();
         assert_eq!(eps, ["nv-stx-agent", "nv-stx-helper", "nv-stxctl"]);
         assert_eq!(m["entrypoints"][0]["kind"], "service");
         let payload = m["files"]
@@ -325,9 +373,15 @@ mod tests {
         assert_eq!(payload["sha256"], sha256_hex(&deb).as_str());
         // the provenance statement names this artifact, this revision and the policy's builder and repository
         let p: Value = serde_json::from_slice(&b64d(&req["provenance"])).unwrap();
-        assert_eq!(p["subject"][0]["digest"]["sha256"], sha256_hex(&mbytes).as_str());
+        assert_eq!(
+            p["subject"][0]["digest"]["sha256"],
+            sha256_hex(&mbytes).as_str()
+        );
         assert_eq!(p["subject"][0]["name"], name.as_str());
-        assert_eq!(p["predicate"]["runDetails"]["builder"]["id"], "nv-stx-prerelease-fleet-signer");
+        assert_eq!(
+            p["predicate"]["runDetails"]["builder"]["id"],
+            "nv-stx-prerelease-fleet-signer"
+        );
         let ext = &p["predicate"]["buildDefinition"]["externalParameters"];
         assert_eq!(ext["source_repository"], "github.com/rob-linton/nv-stx");
         assert_eq!(ext["source_revision"], m["build"]["source_revision"]);
@@ -337,15 +391,22 @@ mod tests {
     #[test]
     fn a_policy_with_two_builders_or_repositories_is_refused() {
         let base: Value = serde_json::from_slice(&std::fs::read(policy_path()).unwrap()).unwrap();
-        let ids = identities(&TrustPolicy::from_json(&serde_json::to_vec(&base).unwrap()).unwrap()).unwrap();
-        assert_eq!(ids.publisher_id, "nv-stx-prerelease", "PRESERVE: the shipped policy names one of each");
+        let ids = identities(&TrustPolicy::from_json(&serde_json::to_vec(&base).unwrap()).unwrap())
+            .unwrap();
+        assert_eq!(
+            ids.publisher_id, "nv-stx-prerelease",
+            "PRESERVE: the shipped policy names one of each"
+        );
         let mut two = base.clone();
         two["builders"][0]["allowed_source_repos"]
             .as_array_mut()
             .unwrap()
             .push(json!("github.com/example/other"));
         let p = TrustPolicy::from_json(&serde_json::to_vec(&two).unwrap()).unwrap();
-        assert!(identities(&p).is_err(), "DENY: the package never picks one of two repositories");
+        assert!(
+            identities(&p).is_err(),
+            "DENY: the package never picks one of two repositories"
+        );
     }
 
     #[test]
