@@ -1013,7 +1013,8 @@ pub(crate) fn bucket_accepts_writes(
 /// DEV-0 row): the NamespaceFence `0x0F` record must be present, `Active` and at the epoch the request was admitted
 /// under (`LK_NAMESPACE_EPOCH_STALE` otherwise, SEAM-06 §3.9 row 1), and no WriterLock `0x12` record may exist for the
 /// key (`ERR_FEATURE_DISABLED`: no lock can be honoured yet). The fence is a snapshot read and the lock key joins the
-/// commit's one locking batch, so neither serialises the namespace's publications. The fence is read with the
+/// transaction's next `lock_ahead` request (D37 cut 4; the PUT path's), or else the commit's one locking batch, so
+/// neither serialises the namespace's publications nor costs a lock request of its own. The fence is read with the
 /// bucket's BucketRecord, which every publication path reads (never locked) anyway, so it adds no round trip (the D36
 /// fold): the record is returned for the caller's own checks.
 pub(crate) async fn fenced_bucket<T: GuardedTxn>(
