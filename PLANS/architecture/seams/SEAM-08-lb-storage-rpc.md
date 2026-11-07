@@ -213,7 +213,8 @@ targeting CompleteMultipartUpload may reach the agreed `max_frame_body`, up to t
 plan's `window_size`; the stream's own check against that `window_size` bounds it further. Every other frame, PUT
 windows and META stay at 65 536. Storage raises `SO_SNDBUF` on every connection, as nv-stx-lb does, and sends GET
 windows of min(plan `window_size`, min(agreed body bound, packet cap) − 64); nv-stx-lb plans `window_size` = 262 144
-(16 credits × 256 KiB × 32 streams = the SEAM-19 128 MiB relay budget). Any other frame over 65 536 bytes is
+(16 event credits per stream × 256 KiB × 32 streams = the SEAM-19 128 MiB relay budget; the plan's
+`initial_window_credits` is 4 and a GET does not use it). Any other frame over 65 536 bytes is
 `PROTOCOL_VIOLATION`. Both sides check it: the receiver in the session machine
 (`nv_stx_rpc::exec::body_within_bound`), and nv-stx-lb before it sends.
 - **Offers:** nv-stx-storage offers the hard cap. nv-stx-lb offers it on exec sessions and 65 536 on META-only sessions.
@@ -1185,7 +1186,8 @@ admits about 8.2k `Dispatch`/s per session over a 2 s `grant_ttl_ms` (#1200, bba
 SHA-256 digest of the admitted terms, never the terms: domain `nv-stx/rpc/exec-dedupe-terms/v1\0`, then tenant,
 namespace, `capability_id`, bucket and generation (16 B each), `declared_len` tagged (0, or 1 then 8 B), and the key
 with a u64 length prefix; an equal digest is the dedupe answer and any other digest is the concealed refusal. Expired
-entries leave through a FIFO queue. About 2.4 MiB per session at the bound. The lb's `SeenTable` is unchanged.
+entries leave through a FIFO queue. About 1.6-2.4 MiB per session at the bound (an entry is the key, the digest and
+a FIFO slot). This table is separate from SEAM-14's first-seen `SeenTable`, which is unchanged.
 
 ### 3.20 Placement-hint query and invalidations (C2)
 
