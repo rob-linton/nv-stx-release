@@ -575,6 +575,21 @@ pub trait EgressPolicy: Send + Sync {
 | Import source credentials are write-only scoped references; source/destination/redirect policy and transfer budgets keep the console's import API from becoming an unrestricted URL fetcher | [ARCH] (ADMIN §5.2 L198) |
 | The empty core polls nothing (no NVIDIA, Kubernetes, fleet, registry or console polling) | [ARCH] (ADMIN §9.7 L368; CPD L39) |
 
+[PROPOSED] (#1122, lane nv-stx3) **E-01 widening: the card's pre-auth create on `console.api`. [PROPOSED]** The card dials the console before it has a management credential (no client certificate), under these conditions:
+
+- **Exact allowlist:** `POST /v1/system/device-authorizations` (create), plus `POST /v1/system/device-authorizations/{dz}/redeem` (declared only; it lands in slice 2b). Any other method or path is refused before a socket is opened.
+- **TLS:** TLS 1.3 only, no 0-RTT, no resumption. SNI and the SAN check use the pinned console identity.
+- **Trust:** the pinned anchor must be in the presented chain, and the SPKI pin is checked when present. System roots are never used.
+- **HTTP:** no redirects (a 3xx is refused). The proxy environment variables are ignored. Transfer-Encoding and a bad or duplicate Content-Length are refused. The response body is capped at 16 KiB, in a zeroizing buffer.
+- **Deadlines:** connect 5 s, whole exchange 15 s.
+- **Failures:** SEAM-20 codes (`ERR_DEPENDENCY_UNAVAILABLE` for transport failures), and no retry.
+- **Logging:** response material is never logged.
+- **Tests:** `deny_a_third_path_opens_no_connection` (zero connections), `deny_a_wrong_anchor_spki_name_or_expired_leaf`, `allow_create_sends_the_section_3_4_2_body`.
+
+[PROPOSED] (#1122, lane nv-stx3) **Note.** The path of `console_url` is ignored: only the origin (https, host, port 443 by default, no userinfo) is used.
+
+[PROPOSED] (#1171, lane nv-stx3) **SEAM-12:** an egress row for the card's channel dial.
+
 ### 3.6 TLS termination placement and listener TLS policy
 
 | Traffic | TLS server (terminator) | Never terminates it | Source |
@@ -670,6 +685,8 @@ Session tickets and resumption on shared listeners:
 | R-C, kTLS on the lb's client connections (`tls.s3`): after the handshake nv-stx-lb hands the session's traffic keys to the kernel (kTLS); the certificate's private key stays in the lb, so SEAM-12 and SEAM-13 key custody is unchanged; where the kernel offers no kTLS for the negotiated suite, the connection stays on userspace TLS, and that fallback is recorded as the row above requires. **Not on main yet:** main's `lb.s3` runs userspace rustls only; the kTLS path is #1184 (open) | Operator decision, 7 November 2026 20:07 (q44 R-C); mechanism [PROPOSED] when it lands |
 | Application work is accepted only after the authenticated handshake completes, including for GET, HEAD and LIST, because hooks and audit have side effects and TLS 1.3 0-RTT can be replayed across distributed ingress members; ordinary resumption stays supported within the namespace | [ARCH] (MVP §12 L868; CHECK L86, L251) |
 | Any future early-data profile needs its own replay/side-effect qualification across every ingress member and is never enabled as an incidental performance setting; enabling one is a seam version change that adds a new TLS policy ID, never a flag on an existing policy | [ARCH] separate qualification (MVP §12 L868); policy-ID rule [PROPOSED] |
+
+[PROPOSED] (#1170, lane nv-stx3) **SEAM-12:** `console_server_config` with an optional client verifier, and ALPN `["h2","http/1.1"]` on 0x0050.
 
 ### 3.7 Pre-authentication connection and handshake budgets
 

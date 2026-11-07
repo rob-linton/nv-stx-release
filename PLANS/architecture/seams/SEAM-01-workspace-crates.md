@@ -486,6 +486,11 @@ storage and kms with `audit-spool` off. `nv-stx-storage` leaves the row's `from`
 only through `nv-stx-kernel/audit-spool`, never directly or through any other crate. A resolution failure fails
 closed. The row and the check are X10b's (CT-WS-61).
 
+[PROPOSED] (#1103, lane nv-stx3) **SEAM-01 §3.3 / §3.5.**
+
+- Add the same-layer L1 edge `nv-stx-console-proto` → `nv-stx-dcbor` (the 0x8021/0x8023 payload codecs), which is in layers.toml.
+- Add the agent mint grant 0x001A.
+
 ### 3.4 Contract-to-crate ownership map
 
 Principle [PROPOSED]: a contract trait lives in the contract crate of the seam that defines its semantics;
@@ -1016,6 +1021,8 @@ registry names them as issuer of. In every OD-DM-17 option SEAM-03 returns an un
 that the kernel mints after the ownership check. Mint sealing is defence in depth inside the trusted computing
 base, not a substitute for process isolation of untrusted plugins [ARCH] (MVP §4 L312).
 
+[PROPOSED] (#1210, lane nv-stx3) **SEAM-01 §3.5 (nv-stx's, already queued):** the `[mint.kinds]` agent row gains 0x0017, and CT-WS-23 moves OperationId to passing.
+
 ### 3.6 Artifacts and linkage plan
 
 `link-mode` values [PROPOSED]: `static` (linked into the matching-build service binary), `cdylib` (an
@@ -1086,6 +1093,18 @@ wrapper, an example of `nv-stx-testkit`) is built by `xtask dist --example` with
 split and build record as an artifact, marked `artifact_kind = "example"`. It is not an artifact of the table above:
 it has no `[artifacts]` row, SEAM-19 never packages it, and it reaches a card only as a run-plan artifact copied into
 a scratch directory (INV-WS-50).
+
+[PROPOSED] (#1126, lane nv-stx3) The code PR has the agent read `nv-stx-extension-api::nvwk` through its existing edge. SEAM-01 §3.6 restricts that edge to `provider_channel` (L1030 linkage row, L1070 bullet; `schemas/workspace/layers.toml` comment on the agent's `[artifacts]` row), so these rows are owed:
+
+- L1030 (`nv-stx-agent` linkage row): "extension-api (modules `provider_channel`, the `nvpv/1` codec for provider processes ...; and `nvwk`, the const-only `nvwk` version for the platform release's host ABIs, SEAM-19 §3.15 'ABI basis'; SEAM-16 §3.1; ...)".
+
+[PROPOSED] (#1126, lane nv-stx3) L1070 bullet: "The agent's `nv-stx-extension-api` edge exists for the `provider_channel` module and the const-only `nvwk` module only. ..." (the unsafe-reach rationale is unchanged: `nvwk` reaches no code).
+
+[PROPOSED] (#1126, lane nv-stx3) `layers.toml` `[artifacts]` comment on the agent row: `# provider_channel and nvwk only`.
+
+[PROPOSED] (#1126, lane nv-stx3) Optional, if the owners want `pack` to read the constant in product code rather than through tests: an `[artifacts]` edge `nv-stx-plugin` → `nv-stx-extension-api` (today a dev-dependency only, for the agreement tests).
+
+[PROPOSED] (#1171, lane nv-stx3) **SEAM-01 §3.6:** the edge row above; tokio `macros` in the agent.
 
 ### 3.7 Root workspace manifest
 
@@ -1600,6 +1619,8 @@ recorded in that tree's `.nv-stx/patches/`. Vendored crates are third-party code
   (`third_party_vendored`; native trees also under `third_party_native`, INV-WS-44).
 - The consumer's own rules still apply: a vendored `tikv-client` is still CP-019 only (INV-WS-13, `deny.toml`
   wrappers), and "pinned exactly" means the registered commit SHA and tree digest.
+
+[PROPOSED] (#1170, lane nv-stx3) SEAM-01: the confined row `h2 = ["nv-stx-agent","nv-stx-console"]`. check-deps' whole-word scan collides with local identifiers; propose a path-anchored match.
 
 ### 3.15 Toolchain, target and platforms
 

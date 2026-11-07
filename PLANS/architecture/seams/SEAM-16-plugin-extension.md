@@ -179,6 +179,8 @@ only on `nv-stx-plugin-sdk` and `-macros` [ARCH] same public SDK, no private fir
 L153); the crate-edge form of that rule is [PROPOSED]. Every enforcement point carries
 `// SEAM-16 INV-EXT-NN: reason`.
 
+[PROPOSED] (#1126, lane nv-stx3) §3.1 crate layout, `nv-stx-extension-api` line: add `src/nvwk.rs  the nvwk version (RPC_VERSION), the one source`.
+
 ### 3.2 Extension classes, hosting modes and processing profiles
 
 Three extension classes [ARCH] (MVP §20 L1442-L1446; MKT §3 L76-L80); authentication providers and NVIDIA
@@ -564,6 +566,15 @@ pub struct StateSchemaId { pub name: String, pub version: u16 }        // name [
 
 [ARCH] A Cargo `.crate`, a checkout, an `.rlib`, install scripts or a mutable build command are never a
 package (ADMIN §5.2 L196; PDE §5 L105; DIST §1 L9, L23); the card runs no Cargo or compiler (PDE §5 L105).
+
+[PROPOSED] (#1126, lane nv-stx3) §3.4.2 field table, row `abi`, append to the `worker_rpc` sentence:
+
+> The `nvwk` version has one source, `nv-stx-extension-api::nvwk::RPC_VERSION` (manifest form
+> `nvwk::MANIFEST_ABI_VERSION`, key `nvwk::MANIFEST_ABI_KEY`); the broker re-exports it
+> (`nv-stx-extension::rpc::RPC_VERSION`) and nv-stx-agent reads it for the platform release's host ABIs (SEAM-19
+> §3.15 "ABI basis"). `nv-stx-plugin-sdk-rt::RPC_VERSION` (L5p, no first-party edge) and `nv-stx-plugin pack`/`check`
+> (no linkage edge) keep their own value and are held to it by tests (`nvwk_version_agrees`, `pack`
+> `worker_rpc_is_the_one_nvwk_version`, `check` `the_admitted_sdk_abi_is_the_one_nvwk_version`) [PROPOSED].
 
 ### 3.5 Package payload layout
 

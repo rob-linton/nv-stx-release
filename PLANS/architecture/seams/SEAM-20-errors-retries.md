@@ -1940,6 +1940,10 @@ dropped and counted, no error.
 | Confidential freshness (C-stages only) | Strict freshness: operations fail (`freshness_unavailable`) when required freshness cannot be established; bounded rollback detection: new writes stop being acknowledged once the maximum checkpoint age is exceeded, including during witness loss | [ARCH] (CONF §8 L332-L333) |
 | Shared filesystem/database/ingress/KMS failure | May affect several namespaces; the failure scope is reported per namespace, never claimed as independent availability | [ARCH] (CONF §1.2 L54) |
 
+[PROPOSED] (#1175, lane nv-stx3) **SEAM-20:** whether channel ErrorStatus carries reconcile kinds beyond those defined today (review MED-1).
+
+[PROPOSED] (#1196, lane nv-stx3) **SEAM-20:** confirm `ERR_DEADLINE_EXCEEDED` as the GOAWAY reason when the card closes on a renewal timeout.
+
 ### 3.26 nv-stxctl, nv-stx-plugin and PDK MCP rendering
 
 nv-stxctl exit codes (`schemas/errors/cli-exit-codes.v1.toml`) [PROPOSED] (OD-ERR-15):

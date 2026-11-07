@@ -1457,6 +1457,10 @@ its DM-CBE and JSON encodings; this seam owns its meaning and text form (the Art
 `nv-stx-package`); SEAM-19 keeps its meaning and the set of kinds (0.19, nv-stx's ruling for nv-stx4's WP-D1-03 task 2
 slice 3a; no rename, no wire change) [PROPOSED].
 
+[PROPOSED] (#1126, lane nv-stx3) §3.14 manifest field table, row `abi` (today L1332: "Versions checked against the installed host/services | [ARCH] (ADMIN §5.2 L196)"), replace the notes cell with:
+
+| `abi` | `{ sdk?, worker_rpc?, provider_abi?, mgmt_api?, supervisor? }` | yes | Versions checked at step 6 against the inventory of the verification's ABI basis (§3.15 "ABI basis") | [ARCH] (ADMIN §5.2 L196, L200) |
+
 ### 3.15 Signatures, trust policy and verification
 
 A digest identifies bytes, a signature identifies an authorized signer and provenance describes the admitted
@@ -1655,6 +1659,31 @@ Offline export/import uses this same mode-aware verification path and preserves 
 available trust evidence; an unsigned offline bundle is admissible only in development mode [ARCH] (DIST §4 L123;
 ADMIN §1.3 L74). An artifact installed or restored during node recovery still needs current cluster admission
 before it serves product requests [ARCH] (MKT §16 L712; CPD §1 L49).
+
+[PROPOSED] (#1126, lane nv-stx3) §3.15 verification table, row 6 (today L1565: "ABI versions against the installed host and services"), replace with:
+
+| 6 | ABI versions against the inventory of the policy's ABI basis: at staging (upload completion) the platform release's host ABIs; at installation the installed host and services | ✔ | ✔ | `DEP_ABI_INCOMPATIBLE` |
+
+[PROPOSED] (#1126, lane nv-stx3) New §3.15 paragraph "ABI basis" after the table:
+
+> **ABI basis.** [ARCH] Upload completion is verified staging only, and execution needs a separately authorised
+> installation (ADMIN §5.2 L200); the same verifier serves both modes (ADMIN §5.2 L196). So step 6 reads one of two
+> inventories, named by the verification policy (`VerificationPolicy.abi_basis`; every caller states it, there is no
+> default) [PROPOSED]:
+>
+> | Basis | When | Inventory step 6 reads | Wire name |
+> |---|---|---|---|
+> | `PlatformRelease` | Staging: the upload complete path (SEAM-17 §3.14.2), which is inert | The host ABIs the nv-stx release defines, by `abi` key: `mgmt_api` (SEAM-17 §5 `MGMT_API_ABI`) and `worker_rpc` (SEAM-16 §3.4.2: `"<rpc_version>.0"` from `nv-stx-extension-api::nvwk::RPC_VERSION`) | `platform_release` |
+> | `InstalledHost` | Installation (`/v1/system/plugin-installations`, `/v1/system/service-upgrades`, core upgrades) | `PlatformFacts.installed_abis`: the agent binary's ABIs, plus `worker_rpc` only when a worker host (nv-stx-storage with the extension host, the data-service release) is installed | `installed_host` |
+>
+> Installation re-checks every declared `abi` key against the installed host and refuses `DEP_ABI_INCOMPATIBLE` when
+> no compatible host is installed; a missing host is never "nothing to check" (fail closed, INV-DEP-12). A key the
+> selected inventory lacks refuses on either basis. The `0x8030` record does not carry the basis (its payload bytes are
+> unchanged); the served upload view names it (SEAM-17 §3.14.2). Until the agent has an installation route, the
+> installation half is the verifier policy (`AbiBasis::InstalledHost`) and the agent's `installed_host_abis()`, which
+> detects no worker host in this build. Golden coverage: reference `tools/fixture-ref/nvx.py` v12, run key
+> `abi_basis`, files `abis-platform-release.json` and `platform-fixture-worker-host.json`, golden `plugin-worker-rpc`
+> (CT-DEP-11).
 
 ### 3.16 Core-only package
 
@@ -2688,6 +2717,8 @@ seq (as above), `AuditRef.spool.seq` is the frame seq of the event's `0x0100` fr
 
 It takes none of the host journal's 16 MiB budgets, batch classes, snapshots or compaction: its budget, segments and
 reserve tiers are SEAM-18's (§3.7-§3.9 there; OD-TEL-24 records that nothing trims it in SEAM-18 0.15).
+
+[PROPOSED] (#1183, lane nv-stx3) **SEAM-19:** one `0x8021` per renewal; no audit event.
 
 ### 3.21 Development-mode state machine
 
