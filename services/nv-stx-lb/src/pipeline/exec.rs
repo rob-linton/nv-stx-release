@@ -40,8 +40,8 @@ use zeroize::Zeroizing;
 
 use super::multipart::CompletePlan;
 use crate::meta::MetaHeader;
-use crate::session::ExecPeer;
 use crate::session::streams::{Client, EventError, EventSent, Inbound, OpenError, Stream};
+use crate::session::{ExecPeer, Hop};
 
 /// The most payload bytes one inline window carries: the session's 64 KiB `max_frame_body` less the `StreamEvent`
 /// framing (pilot rule agreed with storage).
@@ -1050,11 +1050,15 @@ impl ExecClient {
                         };
                         // object payload: its frame is dropped without the wipe (session::streams::Body)
                         b.payload();
-                        check_window_bytes(&w, b.get(at.clone()).unwrap_or_default())?;
+                        check_window_bytes(
+                            &w,
+                            b.get(at.clone()).unwrap_or_default(),
+                            self.peer.hop,
+                        )?;
                         op.on_window_posted(&w).map_err(|_| {
                             internal("a GET window out of order or past the object")
                         })?;
-                        // checked above (CRC, order, inside the object): only then may the client have it
+                        // checked above (length, the CRC on a cross-machine hop, order, inside the object): only then may the client have it
                         out.window(Window::Frame { body: b, at })
                             .await
                             .map_err(client_gone)?;
@@ -1087,11 +1091,11 @@ impl ExecClient {
                             }
                         }
                         px::stream_event::Event::WindowPosted(w) => {
-                            check_window(&w)?;
+                            check_window(&w, self.peer.hop)?;
                             op.on_window_posted(&w).map_err(|_| {
                                 internal("a GET window out of order or past the object")
                             })?;
-                            // checked above (CRC, order, inside the object): only then may the client have it
+                            // checked above (length, the CRC on a cross-machine hop, order, inside the object): only then may the client have it
                             out.window(w.window).await.map_err(client_gone)?;
                         }
                         px::stream_event::Event::StreamEnd(e) => {
@@ -1772,20 +1776,22 @@ fn borrowed_window(body: &[u8]) -> Option<(px::WindowPosted, std::ops::Range<usi
     Some((w, window))
 }
 
-/// A GET window's inline bytes: exactly `len` of them, under their CRC-32C.
-fn check_window(w: &px::WindowPosted) -> Result<(), ExecFail> {
-    check_window_bytes(w, &w.window)
+/// A GET window's inline bytes: exactly `len` of them, and on a cross-machine hop under their CRC-32C.
+fn check_window(w: &px::WindowPosted, hop: Hop) -> Result<(), ExecFail> {
+    check_window_bytes(w, &w.window, hop)
 }
 
-/// [`check_window`] for a window whose bytes are `bytes` (borrowed from the received frame, [`borrowed_window`]).
-fn check_window_bytes(w: &px::WindowPosted, bytes: &[u8]) -> Result<(), ExecFail> {
+/// [`check_window`] for a window whose bytes are `bytes` (borrowed from the received frame, [`borrowed_window`]). The
+/// length check always runs. Operator q44 R-D (7 November 2026 20:07): on the same-machine hop the lb does not
+/// recompute the CRC-32C, which storage verified against the stored record before posting; a cross-machine hop keeps it.
+fn check_window_bytes(w: &px::WindowPosted, bytes: &[u8], hop: Hop) -> Result<(), ExecFail> {
     if usize::try_from(w.len).ok() != Some(bytes.len()) {
         return Err(fail(
             err::ERR_MALFORMED_MESSAGE,
             "a GET window without its inline bytes",
         ));
     }
-    if Crc32c.crc32c(bytes) != w.crc32c {
+    if hop.verifies_window_crc() && Crc32c.crc32c(bytes) != w.crc32c {
         return Err(fail(
             err::ERR_MALFORMED_MESSAGE,
             "a GET window whose CRC-32C does not match",
@@ -2523,5 +2529,62 @@ mod required_tests {
             required_features(&put_with(exec::DIGEST_SHA256)),
             FeatureSet::EMPTY.with(Feature::CORE_V1)
         );
+    }
+}
+
+/// Operator q44 R-D (7 November 2026 20:07): the GET window checks by hop.
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::indexing_slicing, reason = "test harness")]
+mod window_check_tests {
+    use super::*;
+
+    fn window(bytes: &[u8], crc32c: u32) -> px::WindowPosted {
+        px::WindowPosted {
+            seq: 0,
+            logical_offset: 0,
+            len: u32::try_from(bytes.len()).unwrap_or(u32::MAX),
+            window: bytes.to_vec(),
+            crc32c,
+        }
+    }
+
+    /// DENY, cross-machine: a window whose bytes do not match their CRC-32C (a flipped byte, a forged CRC) is refused,
+    /// whether borrowed from the frame or decoded. ALLOW: the same window with its true CRC passes.
+    #[test]
+    fn a_cross_machine_hop_still_refuses_a_corrupt_window() {
+        let bytes: Vec<u8> = (0..4096u32).map(|i| (i % 251) as u8).collect();
+        let crc = Crc32c.crc32c(&bytes);
+        let mut flipped = bytes.clone();
+        flipped[1234] ^= 0x01;
+        for (w, b) in [
+            (window(&bytes, crc ^ 1), bytes.clone()),
+            (window(&flipped, crc), flipped.clone()),
+        ] {
+            let e = check_window_bytes(&w, &b, Hop::CrossMachine).expect_err("refused");
+            assert_eq!(e.code, err::ERR_MALFORMED_MESSAGE);
+            assert!(check_window(&w, Hop::CrossMachine).is_err());
+        }
+        assert!(check_window_bytes(&window(&bytes, crc), &bytes, Hop::CrossMachine).is_ok());
+        assert!(check_window(&window(&bytes, crc), Hop::CrossMachine).is_ok());
+    }
+
+    /// The same-machine hop. ALLOW: a window is passed on without the lb recomputing its CRC (storage verified it
+    /// against the stored record before posting), so even a CRC that would not match is not re-checked here. DENY: the
+    /// check that remains, the window's length against its bytes, still refuses a short, long or missing window.
+    #[test]
+    fn the_same_machine_hop_skips_only_the_crc() {
+        let bytes = vec![0xAB; 1000];
+        let crc = Crc32c.crc32c(&bytes);
+        assert!(check_window_bytes(&window(&bytes, crc), &bytes, Hop::SameMachine).is_ok());
+        assert!(
+            check_window_bytes(&window(&bytes, crc ^ 0xFFFF), &bytes, Hop::SameMachine).is_ok()
+        );
+        let w = window(&bytes, crc);
+        for b in [&bytes[..999], &[0xAB; 1001][..], &[][..]] {
+            let e = check_window_bytes(&w, b, Hop::SameMachine).expect_err("length refused");
+            assert_eq!(e.code, err::ERR_MALFORMED_MESSAGE);
+        }
+        assert!(!Hop::SameMachine.verifies_window_crc());
+        assert!(Hop::CrossMachine.verifies_window_crc());
     }
 }
