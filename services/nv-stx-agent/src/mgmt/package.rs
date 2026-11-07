@@ -98,6 +98,9 @@ use super::session::{Answer, Head, read_body};
 pub(crate) const PRODUCTION_PACKAGES_DIR: &str = "/var/lib/nv-stx/packages";
 /// The production trust policy (XO ruling Q4; seam note in the PR body).
 pub(crate) const PRODUCTION_TRUST_POLICY: &str = "/etc/nv-stx/trust/policy.json";
+/// The core package's built-in trust anchors, relative to the share directory (WP-D0-02 task 4; `xtask package-core`
+/// installs the pre-release policy there): `/usr/lib/nv-stx/core/share/trust/policy.json` in production.
+pub(crate) const BUILTIN_TRUST_REL: &str = "trust/policy.json";
 /// The chunk bound (interim: below SEAM-17's 8 MiB default because a chunk is held in memory once).
 pub(crate) const MAX_CHUNK_BYTES: u32 = 1024 * 1024;
 /// [`MAX_CHUNK_BYTES`] as a length.
@@ -133,7 +136,9 @@ pub(crate) fn open_for_node(
     wall_origin_ms: u64,
     journal: Arc<Mutex<dyn Journal>>,
     devmode: Option<Arc<crate::devmode::DevMode>>,
+    share: &Path,
 ) -> Option<Arc<PackageHost>> {
+    let builtin = share.join(BUILTIN_TRUST_REL);
     let (dir, trust) = bed_state.map_or_else(
         || {
             (
@@ -144,7 +149,9 @@ pub(crate) fn open_for_node(
         |s| (s.join("packages"), s.join("trust").join("policy.json")),
     );
     match PackageHost::open(&dir, trust, platform, wall_origin_ms, journal) {
-        Ok(p) => Some(Arc::new(p.with_devmode(devmode))),
+        Ok(p) => Some(Arc::new(
+            p.with_devmode(devmode).with_builtin_trust(builtin),
+        )),
         Err(e) => {
             tracing::warn!(
                 f.path = %dir.display(),
@@ -161,6 +168,8 @@ pub(crate) struct PackageHost {
     uploads: PathBuf,
     staged: PathBuf,
     trust_path: PathBuf,
+    /// The installed core's built-in trust anchors (WP-D0-02 task 4), read only while `trust_path` does not exist.
+    builtin_trust: Option<PathBuf>,
     platform: PlatformFacts,
     origin: Instant,
     wall_origin_ms: u64,
@@ -242,7 +251,21 @@ pub(crate) enum StagedRefusal {
     Ineligible(ErrorCode),
 }
 
-/// Creates `d` 0750 if absent; it must then be a directory, never a symlink.
+/// The trust policy a verification runs under (SEAM-19 §3.15; WP-D0-02 task 4). The operator-provisioned policy at
+/// `operator` wins whenever it exists; one that cannot be read or parsed, or is not admissible, gives no policy, and
+/// never falls back, so a damaged operator policy fails closed. Only when `operator` does not exist are the installed
+/// core's built-in anchors (`builtin`) read, under the same admissibility rule.
+pub(crate) fn load_trust(operator: &Path, builtin: Option<&Path>) -> Option<TrustPolicy> {
+    let parse = |b: Vec<u8>| TrustPolicy::from_json(&b).ok().filter(admissible_policy);
+    match fs::read(operator) {
+        Ok(b) => parse(b),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            builtin.and_then(|p| fs::read(p).ok()).and_then(parse)
+        }
+        Err(_) => None,
+    }
+}
+
 /// Whether the agent may verify under `policy`: never a `fixture`-class policy, except in a build with the sealed
 /// test feature `bed-probe-root`, whose bed reads the policy from its state root.
 fn admissible_policy(policy: &TrustPolicy) -> bool {
@@ -250,6 +273,7 @@ fn admissible_policy(policy: &TrustPolicy) -> bool {
     cfg!(feature = "bed-probe-root") || policy.acceptable_on_card()
 }
 
+/// Creates `d` 0750 if absent; it must then be a directory, never a symlink.
 fn ensure_dir(d: &Path) -> io::Result<()> {
     match DirBuilder::new().mode(0o750).create(d) {
         Ok(()) => Ok(()),
@@ -298,6 +322,7 @@ impl PackageHost {
             uploads,
             staged,
             trust_path,
+            builtin_trust: None,
             platform,
             origin: Instant::now(),
             wall_origin_ms,
@@ -324,6 +349,13 @@ impl PackageHost {
     /// The store verifying under the node's development-mode state (S1.8 task 3).
     pub(crate) fn with_devmode(mut self, devmode: Option<Arc<crate::devmode::DevMode>>) -> Self {
         self.devmode = devmode;
+        self
+    }
+
+    /// The installed core's built-in trust anchors (WP-D0-02 task 4; SEAM-19 §3.15), used only while no operator
+    /// policy exists at the trust path.
+    pub(crate) fn with_builtin_trust(mut self, path: PathBuf) -> Self {
+        self.builtin_trust = Some(path);
         self
     }
 
@@ -1309,10 +1341,7 @@ impl PackageHost {
             detail: detail.to_owned(),
         };
         // a missing or unreadable trust policy verifies with none: production then refuses DEP_SIGNATURE_REQUIRED
-        let trust = fs::read(&self.trust_path)
-            .ok()
-            .and_then(|b| TrustPolicy::from_json(&b).ok())
-            .filter(admissible_policy);
+        let trust = load_trust(&self.trust_path, self.builtin_trust.as_deref());
         let artifact = File::open(self.dir_of(id).join(ARTIFACT_FILE))
             .map_err(|_| internal("the uploaded artifact could not be read"))?;
         let tmp = self.staged.join(format!(".tmp-{id}"));
