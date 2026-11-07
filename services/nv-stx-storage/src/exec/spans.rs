@@ -239,6 +239,29 @@ pub(crate) fn child_line(env: &proto::Envelope, parent: [u8; 8], c: &Child) -> S
     )
 }
 
+/// The Dispatch's span line followed by its child lines (`children` only under a span ID), newline-separated with no
+/// trailing newline, for one [`ExecSpans::record`]: one lock and one write per Dispatch instead of one per line (x86
+/// attribution, 7 November 2026: the per-line writes were 1.7 % of storage CPU at 64 KiB PUT c32), and a Dispatch's
+/// lines are never interleaved with another's.
+pub(crate) fn dispatch_lines(
+    env: &proto::Envelope,
+    op: &'static str,
+    start_unix_ns: u64,
+    duration_ns: u64,
+    span_id: Option<[u8; 8]>,
+    answer: &proto::ResponseEnvelope,
+    children: &[Child],
+) -> String {
+    let mut s = line(env, op, start_unix_ns, duration_ns, span_id, answer);
+    if let Some(span) = span_id {
+        for c in children {
+            s.push('\n');
+            s.push_str(&child_line(env, span, c));
+        }
+    }
+    s
+}
+
 fn hex(b: &[u8]) -> String {
     use std::fmt::Write as _;
     b.iter()
@@ -350,6 +373,41 @@ mod tests {
         spans.record(&l);
         let text = std::fs::read_to_string(spool_dir(&mount).join(SPAN_FILE)).unwrap();
         assert_eq!(text, format!("{l}\n"));
+        let _ = std::fs::remove_dir_all(&mount);
+    }
+
+    /// A Dispatch's span and child lines go to the spool in one write, byte for byte what the per-line writes wrote
+    /// (the Dispatch line, then each child line in order, each ending in a newline); without a span ID only the
+    /// Dispatch line is written.
+    #[test]
+    fn a_dispatchs_lines_are_one_write_with_the_per_line_bytes() {
+        let env = envelope(*rid().as_bytes());
+        let ok = proto::ResponseEnvelope::default();
+        open();
+        Timer::start().end("cp019.view", true);
+        Timer::start().end("cp014.write", false);
+        let children = close();
+        assert_eq!(children.len(), 2);
+        let span = [0x34; 8];
+        let all = dispatch_lines(&env, "put", 1_000, 250, Some(span), &ok, &children);
+        let per_line = [
+            line(&env, "put", 1_000, 250, Some(span), &ok),
+            child_line(&env, span, &children[0]),
+            child_line(&env, span, &children[1]),
+        ];
+        assert_eq!(all, per_line.join("\n"));
+        assert_eq!(
+            dispatch_lines(&env, "put", 1_000, 250, None, &ok, &children),
+            line(&env, "put", 1_000, 250, None, &ok)
+        );
+
+        let mount = std::env::temp_dir().join(format!("nvstx-spans-one-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&mount);
+        let spans = ExecSpans::default();
+        spans.attach(&mount);
+        spans.record(&all);
+        let text = std::fs::read_to_string(spool_dir(&mount).join(SPAN_FILE)).unwrap();
+        assert_eq!(text, per_line.map(|l| format!("{l}\n")).concat());
         let _ = std::fs::remove_dir_all(&mount);
     }
 
