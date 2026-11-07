@@ -779,17 +779,21 @@ fn terminal_states_write_their_audit_record_in_the_same_batch() {
     assert_eq!(got.len(), 3, "one record per terminal state");
     let staged_rec = staged_rec::RECORD_TYPE;
     let audit = crate::journal::store::AUDIT_RECORD;
+    // a completed upload's outcome also settles its operation (owner ruling S6-R16): the operation's rev 2
+    // (0x0040) is in the same batch as the state and its audit record; an aborted session never completed, so it has
+    // no operation and its batch is unchanged
+    let operation = nv_stx_mgmt_api::operation::RECORD_TYPE;
     let expect = [
         (
             EXT_PACKAGE_VERIFIED,
-            vec![staged_rec, progress::RECORD_TYPE, audit],
+            vec![staged_rec, progress::RECORD_TYPE, operation, audit],
             ProgressState::Verified,
             v["upload_id"].clone(),
             None,
         ),
         (
             EXT_PACKAGE_REJECTED,
-            vec![progress::RECORD_TYPE, audit],
+            vec![progress::RECORD_TYPE, operation, audit],
             ProgressState::Failed,
             r["upload_id"].clone(),
             r["failure"]["code"].as_str(),
