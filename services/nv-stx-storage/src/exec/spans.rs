@@ -141,11 +141,17 @@ pub(crate) fn close() -> Vec<Child> {
     OPEN.with(|o| o.borrow_mut().take().unwrap_or_default())
 }
 
-/// The bed system clock (this module exists only in a bed build), in ms resolution like the Dispatch line's start.
-fn now_unix_ns() -> u64 {
-    crate::acceptor::bed_system_clock()
-        .0
-        .saturating_mul(1_000_000)
+/// The bed system clock in nanoseconds (this module exists only in a bed build): every span line's `start_unix_ns`, the
+/// Dispatch's and its children's, so the phases of one Dispatch can be ordered and the gaps between them measured (the
+/// XO's order of 7 November 2026; a millisecond start hid 1.7 ms of every 64 KiB c1 PUT).
+#[allow(
+    clippy::disallowed_methods,
+    reason = "SEAM-18 span `start_unix_ns` is the producer's wall clock, informational like the log's `ts` (spool.rs); SEAM-06 TrustedTime is not wired to the spans"
+)]
+pub(crate) fn now_unix_ns() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
 }
 
 /// Times one provider call; [`Timer::end`] records it in the open Dispatch's collector, if any.
@@ -379,6 +385,26 @@ mod tests {
     /// A Dispatch's span and child lines go to the spool in one write, byte for byte what the per-line writes wrote
     /// (the Dispatch line, then each child line in order, each ending in a newline); without a span ID only the
     /// Dispatch line is written.
+    /// The XO's order of 7 November 2026: span starts are nanoseconds, so a Dispatch's phases order inside one
+    /// millisecond and the gaps between them can be measured.
+    #[test]
+    fn span_starts_are_nanoseconds_in_call_order() {
+        let before = now_unix_ns();
+        open();
+        Timer::start().end("cp019.view", true);
+        Timer::start().end("cp019.guards", true);
+        let children = close();
+        let after = now_unix_ns();
+        assert_eq!(children.len(), 2);
+        let (v, g) = (children[0].start_unix_ns, children[1].start_unix_ns);
+        assert!(
+            before <= v && v <= g && g <= after,
+            "{before} {v} {g} {after}"
+        );
+        // a millisecond clock gives only multiples of 1e6: ten such reads in a row would be one in 10^60
+        assert!((0..10).map(|_| now_unix_ns()).any(|t| t % 1_000_000 != 0));
+    }
+
     #[test]
     fn a_dispatchs_lines_are_one_write_with_the_per_line_bytes() {
         let env = envelope(*rid().as_bytes());
