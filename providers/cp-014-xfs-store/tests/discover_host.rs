@@ -13,11 +13,12 @@ use std::fs;
 use std::os::unix::fs::{MetadataExt, symlink};
 use std::path::{Path, PathBuf};
 
-use nv_stx_cp_014_xfs_store::discovery::sysfs::read_disks;
+use nv_stx_cp_014_xfs_store::discovery::sysfs::{read_disks, read_software_devices};
 use nv_stx_cp_014_xfs_store::discovery::{HostRoots, discover_host, read_mountinfo};
 use nv_stx_cp_014_xfs_store::probe::ProbeError;
 use nv_stx_encoded_store::pool::{
-    Attachment, DescriptorPresence, FabricTransport, Qualification, ReportedUuid, UuidSource,
+    Attachment, DescriptorPresence, Exclusion, FabricTransport, Qualification, ReportedUuid,
+    UuidSource,
 };
 use nv_stx_errors::NvStxError;
 
@@ -36,8 +37,24 @@ struct Host {
     dev: (u32, u32),
 }
 
+/// How the data disk (on the mount directory's device number) is attached.
+enum Data {
+    /// fsp01's: a multipath NVMe-oF/RDMA namespace.
+    Fabric,
+    /// A plain namespace under a PCIe controller with this `model` attribute (as sysfs reads it, padding included).
+    Pcie(&'static str),
+}
+
+/// The controller of a plain PCIe data disk; the layout is b1's EBS volume as read on 7 November 2026
+/// (`/sys/devices/pci0000:00/0000:00:04.0/nvme/nvme0/nvme0n1`), on another slot.
+const DATA_PCI: &str = "devices/pci0000:00/0000:00:1f.0/nvme/nvme2";
+
 impl Host {
     fn new(name: &str) -> Self {
+        Self::with(name, Data::Fabric)
+    }
+
+    fn with(name: &str, data: Data) -> Self {
         let root =
             std::env::temp_dir().join(format!("nvstx-cp014-host-{}-{name}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
@@ -50,7 +67,7 @@ impl Host {
             root,
             mnt,
         };
-        h.sysfs();
+        h.sysfs(&data);
         h
     }
 
@@ -68,7 +85,7 @@ impl Host {
     }
 
     /// The window-5 sysfs layout, with the data disk on the mount directory's device number.
-    fn sysfs(&self) {
+    fn sysfs(&self, data: &Data) {
         self.file(&format!("sys/{PCI}/transport"), "pcie\n");
         self.file(&format!("sys/{PCI}/nvme0n1/dev"), "259:0\n");
         self.file(&format!("sys/{PCI}/nvme0n1/nvme0n1p2/partition"), "2\n");
@@ -79,16 +96,38 @@ impl Host {
             &format!("sys/{PCI}/nvme0n1/nvme0n1p2"),
         );
         self.link("sys/class/nvme/nvme0", &format!("sys/{PCI}"));
-        self.file(&format!("sys/{SUBSYS}/subsysnqn"), "nqn.kingston\n");
-        self.file(
-            &format!("sys/{SUBSYS}/nvme1n1/dev"),
-            &format!("{}:{}\n", self.dev.0, self.dev.1),
-        );
-        self.link("sys/class/block/nvme1n1", &format!("sys/{SUBSYS}/nvme1n1"));
-        self.file(&format!("sys/{FABRIC}/transport"), "rdma\n");
-        self.file(&format!("sys/{FABRIC}/subsysnqn"), "nqn.kingston\n");
-        self.link("sys/class/nvme/nvme1", &format!("sys/{FABRIC}"));
+        let dev = format!("{}:{}\n", self.dev.0, self.dev.1);
+        match data {
+            Data::Fabric => {
+                self.file(&format!("sys/{SUBSYS}/subsysnqn"), "nqn.kingston\n");
+                self.file(&format!("sys/{SUBSYS}/nvme1n1/dev"), &dev);
+                self.link("sys/class/block/nvme1n1", &format!("sys/{SUBSYS}/nvme1n1"));
+                self.file(&format!("sys/{FABRIC}/transport"), "rdma\n");
+                self.file(&format!("sys/{FABRIC}/subsysnqn"), "nqn.kingston\n");
+                self.link("sys/class/nvme/nvme1", &format!("sys/{FABRIC}"));
+            }
+            Data::Pcie(model) => {
+                self.file(&format!("sys/{DATA_PCI}/transport"), "pcie\n");
+                self.file(&format!("sys/{DATA_PCI}/model"), model);
+                self.file(&format!("sys/{DATA_PCI}/nvme1n1/dev"), &dev);
+                self.link(
+                    "sys/class/block/nvme1n1",
+                    &format!("sys/{DATA_PCI}/nvme1n1"),
+                );
+                self.link("sys/class/nvme/nvme2", &format!("sys/{DATA_PCI}"));
+            }
+        }
         fs::create_dir_all(self.root.join("udev")).unwrap();
+    }
+
+    /// A loop device as the kernel lists it: under `devices/virtual/block`, with `queue/rotational` and an empty
+    /// `slaves/` (fsp01 and b1 both list `loop0`..`loop7` there).
+    fn loop_device(&self, n: u32) {
+        let d = format!("sys/devices/virtual/block/loop{n}");
+        self.file(&format!("{d}/dev"), &format!("7:{n}\n"));
+        self.file(&format!("{d}/queue/rotational"), "0\n");
+        fs::create_dir_all(self.root.join(format!("{d}/slaves"))).unwrap();
+        self.link(&format!("sys/class/block/loop{n}"), &d);
     }
 
     fn mountinfo(&self, extra: &str) {
@@ -202,4 +241,90 @@ fn ct_pf_32_unit_discover_host_candidates_and_fail_closed() {
     ));
     let e = discover_host(&h.roots(), [7; 16]).unwrap_err();
     assert_eq!(probe_reason(&e), ProbeError::MountChanged);
+}
+
+/// A mounted loop image is not a candidate (SEAM-04 §3.2): the pass still discovers the real data disk. The loop
+/// mount's path does not exist, so probing it would fail the call; it is neither probed nor reported. Paired: an XFS
+/// mount on a stacked device (device-mapper over the boot disk) in the same directory still fails the pass closed.
+#[test]
+fn ct_pf_32_unit_loop_mount_is_skipped_and_the_real_disk_is_discovered() {
+    let h = Host::new("loop");
+    h.loop_device(0);
+    h.loop_device(1);
+    let gone = h.root.join("loop-image-mnt");
+    h.mountinfo(&format!(
+        "401 74 7:0 / {} rw,relatime - xfs /dev/loop0 rw,attr2,inode64\n",
+        gone.display()
+    ));
+    h.udev();
+    h.healthy();
+    assert_eq!(
+        read_software_devices(&h.root.join("sys")).unwrap(),
+        [(7, 0), (7, 1)],
+        "harness: both loop devices are listed as software devices"
+    );
+    let rs = discover_host(&h.roots(), [7; 16]).unwrap();
+    assert_eq!(rs.len(), 1, "only the real disk: {rs:?}");
+    assert_eq!(Path::new(&rs[0].mount_ref), h.mnt);
+    assert_eq!(
+        rs[0].attachment,
+        Attachment::HostExported {
+            transport: FabricTransport::Rdma
+        }
+    );
+
+    // device-mapper is under devices/virtual/block too, but stacked: never a software device, so still unresolved
+    let dm = "sys/devices/virtual/block/dm-0";
+    h.file(&format!("{dm}/dev"), "253:0\n");
+    h.file(&format!("{dm}/queue/rotational"), "0\n");
+    h.link(
+        &format!("{dm}/slaves/nvme0n1p2"),
+        &format!("sys/{PCI}/nvme0n1/nvme0n1p2"),
+    );
+    h.link("sys/class/block/dm-0", dm);
+    assert!(
+        !read_software_devices(&h.root.join("sys"))
+            .unwrap()
+            .contains(&(253, 0))
+    );
+    h.mountinfo(&format!(
+        "402 74 253:0 / {} rw - xfs /dev/mapper/vg-data rw\n",
+        h.mnt.display()
+    ));
+    assert!(discover_host(&h.roots(), [7; 16]).is_err());
+}
+
+/// An EBS volume (b1's sysfs shape: a plain namespace under a PCIe controller, transport `pcie`, model padded with
+/// spaces) is never `dpu-pcie`: it is `unknown`, unqualified, and excluded as a network block device.
+#[test]
+fn ct_pf_32_unit_ebs_nvme_is_not_dpu_pcie_and_is_excluded() {
+    let h = Host::with(
+        "ebs",
+        Data::Pcie("Amazon Elastic Block Store              \n"),
+    );
+    h.mountinfo("");
+    h.udev();
+    h.healthy();
+    let rs = discover_host(&h.roots(), [7; 16]).unwrap();
+    assert_eq!(rs.len(), 1, "{rs:?}");
+    assert_eq!(rs[0].attachment, Attachment::Unknown);
+    assert_eq!(rs[0].qualification, Qualification::Unqualified);
+    assert_eq!(rs[0].excluded, Some(Exclusion::NetworkBlockDevice));
+}
+
+/// The paired positive: a true PCIe NVMe (a non-Amazon model, same layout) keeps `dpu-pcie` and is not excluded.
+#[test]
+fn ct_pf_32_unit_true_pcie_nvme_keeps_dpu_pcie() {
+    let h = Host::with(
+        "dpu",
+        Data::Pcie("SAMSUNG MZQL2960HCJR-00A07              \n"),
+    );
+    h.mountinfo("");
+    h.udev();
+    h.healthy();
+    let rs = discover_host(&h.roots(), [7; 16]).unwrap();
+    assert_eq!(rs.len(), 1, "{rs:?}");
+    assert_eq!(rs[0].attachment, Attachment::DpuPcie);
+    assert_eq!(rs[0].qualification, Qualification::Unqualified);
+    assert_eq!(rs[0].excluded, None);
 }

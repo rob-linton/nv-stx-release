@@ -86,6 +86,9 @@ pub enum Exclusion {
     TrayCacheOrBoot,
     NotEnrolledForCoHosting,
     OtherOwner,
+    /// Network block storage behind a local-looking front end (Amazon EBS: NVMe transport `pcie`), never a pool
+    /// (§3.24, OD-PF-23).
+    NetworkBlockDevice,
 }
 
 /// Where a reported fs UUID came from (§3.2 step 2, 0.6; OD-PF-22).

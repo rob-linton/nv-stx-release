@@ -58,6 +58,7 @@ fn disk(
         dev,
         partitions: parts.to_vec(),
         nvme_transport: transport.map(Into::into),
+        nvme_model: None,
         identity: ident(name),
         media_class: if name.starts_with("mmc") {
             MediaClass::Emmc
@@ -90,6 +91,7 @@ fn fsp01() -> HostFacts {
         mounts: parse_mountinfo(FSP01_MOUNTINFO).unwrap(),
         disks: vec![nvme0, nvme1, disk("mmcblk0", (179, 0), &[], None)],
         probes: vec![probe(101)],
+        software: Vec::new(),
     }
 }
 

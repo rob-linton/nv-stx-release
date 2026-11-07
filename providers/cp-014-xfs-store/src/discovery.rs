@@ -54,6 +54,9 @@ pub struct BlockDeviceFacts {
     pub partitions: Vec<DevNo>,
     /// The NVMe controller's `transport` attribute as read (a trailing newline may remain); `None` for a non-NVMe disk.
     pub nvme_transport: Option<String>,
+    /// The NVMe controller's (or multipath subsystem's) `model` attribute, trimmed; `None` for a non-NVMe disk or
+    /// when sysfs has none.
+    pub nvme_model: Option<String>,
     pub identity: DeviceIdentity,
     pub media_class: MediaClass,
 }
@@ -76,6 +79,9 @@ pub struct HostFacts {
     pub mounts: Vec<MountEntry>,
     pub disks: Vec<BlockDeviceFacts>,
     pub probes: Vec<CandidateProbe>,
+    /// Device numbers of software block devices (loop, ram, zram; `sysfs::read_software_devices`): a candidate mount
+    /// on one is skipped, never reported and never a failure.
+    pub software: Vec<DevNo>,
 }
 
 /// Why discovery could not produce a trustworthy result. Travels only as the never-rendered source of a `PF_IO`
@@ -207,8 +213,28 @@ pub fn read_mountinfo(path: &Path) -> Result<Vec<MountEntry>, NvStxError> {
     parse_mountinfo(&text)
 }
 
+/// The NVMe model string of an Amazon EBS volume, as sysfs reports it (trailing padding trimmed). Read on the x86
+/// bed host b1 (an EC2 instance) on 7 November 2026: transport `pcie`, model `Amazon Elastic Block Store`.
+pub const EBS_MODEL: &str = "Amazon Elastic Block Store";
+/// Every NVMe device an EC2 instance presents (EBS and instance store) has a model beginning with this.
+pub const AMAZON_MODEL_PREFIX: &str = "Amazon ";
+
+/// True when the disk is an Amazon EBS volume: network block storage behind an NVMe PCIe front end.
+pub fn is_network_block_device(disk: &BlockDeviceFacts) -> bool {
+    disk.nvme_model.as_deref() == Some(EBS_MODEL)
+}
+
 /// Classifies a disk's attachment from its NVMe controller `transport` attribute (§3.2 step 3 table, 0.4).
 pub fn classify_attachment(disk: &BlockDeviceFacts) -> Attachment {
+    // SEAM-04 INV-PF-42 OD-PF-23: an EC2 NVMe device (EBS or instance store) reads `pcie` but is never on a
+    // DPU-reachable hierarchy, so it is never DPU-owned; the generic-host `host-pcie` class is D35 item 2
+    if disk
+        .nvme_model
+        .as_deref()
+        .is_some_and(|m| m.starts_with(AMAZON_MODEL_PREFIX))
+    {
+        return Attachment::Unknown;
+    }
     let Some(raw) = disk.nvme_transport.as_deref() else {
         // a non-NVMe device stays unknown until the HBA probe is qualified in M0
         return Attachment::Unknown;
@@ -262,6 +288,18 @@ pub fn is_candidate(m: &MountEntry) -> bool {
     m.fstype == "xfs" && m.root == "/"
 }
 
+/// The candidate mounts that are probed and reported: `is_candidate`, less any mount on a software block device
+/// (`software`, from `sysfs::read_software_devices`). Per SEAM-04 §3.2 a loop, ram or zram device is not a candidate,
+/// so a mounted loop image is passed over and never fails the pass. `discover` and `discover_host` both use it.
+pub fn candidates<'a>(
+    mounts: &'a [MountEntry],
+    software: &'a [DevNo],
+) -> impl Iterator<Item = &'a MountEntry> {
+    mounts
+        .iter()
+        .filter(move |m| is_candidate(m) && !software.contains(&m.dev))
+}
+
 /// Where a host's discovery facts live.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct HostRoots {
@@ -291,22 +329,24 @@ pub fn discover_host(
     // SEAM-04 INV-PF-22: discovery only reads; every step below lists, resolves or reads, never writes
     let mounts = read_mountinfo(&roots.mountinfo)?;
     let disks = sysfs::read_disks(&roots.sys)?;
+    let software = sysfs::read_software_devices(&roots.sys)?;
     let mut probes = Vec::new();
-    for m in mounts.iter().filter(|m| is_candidate(m)) {
+    for m in candidates(&mounts, &software) {
         probes.push(crate::probe::probe_candidate(m, cluster, &roots.udev_data)?);
     }
     discover(&HostFacts {
         mounts,
         disks,
         probes,
+        software,
     })
 }
 
-/// Builds the discovery records: one per candidate mount (`is_candidate`, §3.2, 0.4).
+/// Builds the discovery records: one per candidate mount (`candidates`, §3.2, 0.4).
 pub fn discover(facts: &HostFacts) -> Result<Vec<StorageDiscovery>, NvStxError> {
     let os = os_disks(&facts.mounts, &facts.disks)?;
     let mut out = Vec::new();
-    for m in facts.mounts.iter().filter(|m| is_candidate(m)) {
+    for m in candidates(&facts.mounts, &facts.software) {
         let disk = disk_of(&facts.disks, m.dev)
             .ok_or(io_err(DiscoveryError::CandidateDeviceUnresolved))?;
         let probe = facts
@@ -326,7 +366,14 @@ pub fn discover(facts: &HostFacts) -> Result<Vec<StorageDiscovery>, NvStxError> 
             descriptor: probe.descriptor,
             occupied: probe.occupied,
             qualification: attachment.discovery_qualification(),
-            excluded: os.contains(&disk.name).then_some(Exclusion::RootOrOsState),
+            excluded: if os.contains(&disk.name) {
+                Some(Exclusion::RootOrOsState)
+            } else if is_network_block_device(disk) {
+                // SEAM-04 INV-PF-42 OD-PF-23: EBS is network block storage; it is never a candidate for a pool
+                Some(Exclusion::NetworkBlockDevice)
+            } else {
+                None
+            },
         });
     }
     Ok(out)
@@ -378,5 +425,32 @@ mod tests {
         assert!(is_candidate(&m("xfs", "/")));
         assert!(!is_candidate(&m("xfs", "/sub")));
         assert!(!is_candidate(&m("ext4", "/")));
+    }
+
+    #[test]
+    fn ec2_nvme_models_are_never_dpu_pcie() {
+        let d = |model: Option<&str>| BlockDeviceFacts {
+            name: "nvme1n1".into(),
+            dev: (259, 1),
+            partitions: Vec::new(),
+            nvme_transport: Some("pcie\n".into()),
+            nvme_model: model.map(Into::into),
+            identity: DeviceIdentity {
+                kind: nv_stx_encoded_store::pool::DeviceIdKind::None,
+                id: Vec::new(),
+                serial: String::new(),
+            },
+            media_class: MediaClass::Nvme,
+        };
+        let ebs = d(Some(EBS_MODEL));
+        assert_eq!(classify_attachment(&ebs), Attachment::Unknown);
+        assert!(is_network_block_device(&ebs));
+        let store = d(Some("Amazon EC2 NVMe Instance Storage"));
+        assert_eq!(classify_attachment(&store), Attachment::Unknown);
+        assert!(!is_network_block_device(&store));
+        for local in [None, Some("SAMSUNG MZQL2960HCJR-00A07")] {
+            assert_eq!(classify_attachment(&d(local)), Attachment::DpuPcie);
+            assert!(!is_network_block_device(&d(local)));
+        }
     }
 }
