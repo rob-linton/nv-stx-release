@@ -30,6 +30,7 @@
 //! `Idempotency-Key` on approve and deny, `con.*` audit. Expiry and the credential's validity read the system clock
 //! (no SEAM-06 trusted time yet).
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use aws_lc_rs::constant_time::verify_slices_are_equal;
@@ -44,7 +45,7 @@ use nv_stx_identity::cert::{
 };
 use nv_stx_identity::node::NodeFingerprint;
 use nv_stx_mgmt_api::meta::Rfc3339Millis;
-use nv_stx_types::id::{DeviceAuthorizationId, NodeId};
+use nv_stx_types::id::{DeviceAuthorizationId, DeviceGroupId, NodeId};
 use serde::{Deserialize, Serialize};
 
 use super::channel::{ChannelView, Channels};
@@ -410,6 +411,10 @@ struct DeviceView {
     registered_at: Option<Rfc3339Millis>,
     /// SEAM-23 owner ruling R-C8: the channel's state from the in-memory session table.
     channel: ChannelView,
+    /// §3.15.1 selection labels and groups (never authority), and the revision `If-Match` takes as `"r<revision>"`.
+    labels: BTreeMap<String, String>,
+    groups: Vec<String>,
+    revision: u64,
 }
 
 #[derive(Debug, Serialize)]
@@ -442,6 +447,9 @@ fn device_view(d: &RegisteredDevice, channels: &Channels) -> DeviceView {
         delegation_revision: d.delegation_revision,
         delegated_actions: d.delegated_actions.clone(),
         registered_at: Rfc3339Millis::from_unix_millis(d.registered_unix_ms),
+        labels: d.labels.clone(),
+        groups: d.groups.clone(),
+        revision: d.revision(),
     }
 }
 
@@ -1076,6 +1084,7 @@ pub(crate) async fn redeem(dz: &str, body: &[u8], console: &Arc<Console>) -> Ans
                             return Err(err::ERR_INTERNAL);
                         }
                     };
+                    let previous = e.device(&a.node_id);
                     let device = RegisteredDevice {
                         node_id: a.node_id.clone(),
                         mk_spki_hex: a.mk_spki_hex.clone(),
@@ -1098,6 +1107,10 @@ pub(crate) async fn redeem(dz: &str, body: &[u8], console: &Arc<Console>) -> Ans
                         previous_leaf_sha256_hex: None,
                         overlap_until_unix_ms: None,
                         last_renew_operation_key: None,
+                        // a re-registration of the node keeps its selection labels and groups (§3.15.1)
+                        labels: previous.map(|p| p.labels.clone()).unwrap_or_default(),
+                        groups: previous.map(|p| p.groups.clone()).unwrap_or_default(),
+                        revision: previous.map_or(0, |p| p.revision().saturating_add(1)),
                     };
                     let redeemed = DeviceAuthorization {
                         state: AuthState::Redeemed,
@@ -1149,10 +1162,33 @@ pub(crate) async fn redeem(dz: &str, body: &[u8], console: &Arc<Console>) -> Ans
 }
 
 /// `GET /v1/system/registered-devices`.
-pub(crate) fn devices(console: &Console) -> Answer {
+/// `GET /v1/system/registered-devices[?…]` (§11: filters `label` and `group` in this slice): each `label=<key>:<value>`
+/// and `group=gp_…` must hold (AND; a filter may repeat). Any other key, an empty query or a malformed value is
+/// `ERR_MALFORMED_MESSAGE`.
+pub(crate) fn devices(query: Option<&str>, console: &Console) -> Answer {
+    let (mut labels, mut groups) = (Vec::new(), Vec::new());
+    if let Some(q) = query {
+        for kv in q.split('&') {
+            match kv.split_once('=') {
+                Some(("label", v)) => match v.split_once(':') {
+                    Some((k, v)) if label_key_ok(k) && label_value_ok(v) => labels.push((k, v)),
+                    _ => return Answer::Problem(err::ERR_MALFORMED_MESSAGE, None),
+                },
+                Some(("group", g)) if DeviceGroupId::parse_text(g).is_ok() => groups.push(g),
+                _ => return Answer::Problem(err::ERR_MALFORMED_MESSAGE, None),
+            }
+        }
+    }
+    let selected = |d: &RegisteredDevice| {
+        labels
+            .iter()
+            .all(|(k, v)| d.labels.get(*k).is_some_and(|x| x == v))
+            && groups.iter().all(|g| d.groups.iter().any(|x| x == g))
+    };
     match console.store.read(|e| {
         e.devices
             .iter()
+            .filter(|d| selected(d))
             .map(|d| device_view(d, &console.channels))
             .collect::<Vec<_>>()
     }) {
@@ -1162,6 +1198,108 @@ pub(crate) fn devices(console: &Console) -> Answer {
 }
 
 /// `GET /v1/system/registered-devices/{node_id}`.
+/// §3.15.1: at most 32 labels and 32 groups.
+const MAX_SELECTORS: usize = 32;
+
+/// A label key: 1-63 bytes of `[a-z0-9._/-]`.
+fn label_key_ok(k: &str) -> bool {
+    (1..=63).contains(&k.len())
+        && k.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'/' | b'-')
+        })
+}
+
+/// A label value: 0-63 bytes of `[A-Za-z0-9._-]`.
+fn label_value_ok(v: &str) -> bool {
+    v.len() <= 63
+        && v.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// The §11 PATCH body of this slice: each field present replaces that set whole. `delegated_actions` is not taken yet.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DevicePatch {
+    #[serde(default)]
+    labels: Option<BTreeMap<String, String>>,
+    #[serde(default)]
+    groups: Option<Vec<String>>,
+}
+
+/// `PATCH /v1/system/registered-devices/{device_id}` (§11 `console:devices.admin`; labels and groups): `If-Match:
+/// "r<revision>"` is required (missing: 428 `ERR_PRECONDITION_REQUIRED`; another revision or form: 412
+/// `ERR_REVISION_CONFLICT`, nothing written). The session must be unrestricted and not under `must_change`. Answers
+/// the device's view at the next revision.
+pub(crate) async fn patch_device(
+    node_id: &str,
+    if_match: Option<&str>,
+    body: &[u8],
+    session: &VerifiedSession,
+    console: &Arc<Console>,
+) -> Answer {
+    if let Err(code) = grants::admit(session, console) {
+        return Answer::Problem(code, None);
+    }
+    let Some(if_match) = if_match else {
+        return Answer::Problem(err::ERR_PRECONDITION_REQUIRED, None);
+    };
+    let Some(req) = parse::<DevicePatch>(body) else {
+        return Answer::Problem(err::ERR_MALFORMED_MESSAGE, None);
+    };
+    if req.labels.is_none() && req.groups.is_none() {
+        return Answer::Problem(err::ERR_MALFORMED_MESSAGE, None);
+    }
+    if req.labels.as_ref().is_some_and(|l| {
+        l.len() > MAX_SELECTORS || !l.iter().all(|(k, v)| label_key_ok(k) && label_value_ok(v))
+    }) {
+        return Answer::Problem(err::ERR_MALFORMED_MESSAGE, None);
+    }
+    let groups = match req.groups {
+        None => None,
+        Some(g) => {
+            if g.len() > MAX_SELECTORS || !g.iter().all(|x| DeviceGroupId::parse_text(x).is_ok()) {
+                return Answer::Problem(err::ERR_MALFORMED_MESSAGE, None);
+            }
+            let mut g = g;
+            g.sort();
+            g.dedup();
+            Some(g)
+        }
+    };
+    let (c, node_id, if_match) = (Arc::clone(console), node_id.to_owned(), if_match.to_owned());
+    let done = tokio::task::spawn_blocking(move || {
+        c.store.transact(|e: &Enrollment| {
+            let Some(d) = e.device(&node_id) else {
+                return Err(err::ERR_CONCEALED_NOT_FOUND);
+            };
+            if if_match != format!("\"r{}\"", d.revision()) {
+                return Err(err::ERR_REVISION_CONFLICT);
+            }
+            let next = RegisteredDevice {
+                labels: req.labels.unwrap_or_else(|| d.labels.clone()),
+                groups: groups.unwrap_or_else(|| d.groups.clone()),
+                revision: d.revision().saturating_add(1),
+                ..d.clone()
+            };
+            Ok((vec![Rec::Device(next.clone())], next))
+        })
+    })
+    .await;
+    match done {
+        Ok(Ok(d)) => {
+            tracing::info!(
+                f.node_id = %d.node_id,
+                f.principal_id = %session.principal_id.to_text(),
+                f.revision = d.revision,
+                "console: registered device labels or groups changed"
+            );
+            json(200, &device_view(&d, &console.channels))
+        }
+        Ok(Err(e)) => store_answer(e, |code: ErrorCode| Answer::Problem(code, None)),
+        Err(_) => Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None),
+    }
+}
+
 pub(crate) fn device(node_id: &str, console: &Console) -> Answer {
     match console
         .store

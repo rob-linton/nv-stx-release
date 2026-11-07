@@ -522,6 +522,16 @@ async fn route<S: AsyncRead + Unpin>(
         .strip_prefix(grants::ENROLLMENT_GRANTS_PATH)
         .and_then(|r| r.strip_prefix('/'));
     let grant_item = grant_rest.filter(|g| !g.is_empty() && !g.contains('/'));
+    let registry_query = head
+        .target
+        .strip_prefix(enroll::REGISTERED_DEVICES_PATH)
+        .and_then(|r| r.strip_prefix('?'));
+    // one If-Match (SEAM-17 §3.3); a repeated header is no revision this console issued (412)
+    let if_match = match head.all("if-match").as_slice() {
+        [] => None,
+        [one] => Some(*one),
+        _ => Some(""),
+    };
     let grant_revoke = grant_rest
         .and_then(|r| r.strip_suffix("/revoke"))
         .filter(|g| !g.is_empty() && !g.contains('/'));
@@ -571,7 +581,19 @@ async fn route<S: AsyncRead + Unpin>(
                 .unwrap_or_default();
             enroll::deny(dz, &body, &session, console).await
         }
-        ("GET", enroll::REGISTERED_DEVICES_PATH) => enroll::devices(console),
+        ("GET", enroll::REGISTERED_DEVICES_PATH) => enroll::devices(None, console),
+        ("GET", _) if registry_query.is_some() => enroll::devices(registry_query, console),
+        // §11 PATCH of labels and groups (console:devices.admin), If-Match required
+        ("PATCH", _) if device.is_some() => {
+            enroll::patch_device(
+                device.unwrap_or_default(),
+                if_match,
+                &body,
+                &session,
+                console,
+            )
+            .await
+        }
         // the §3.4.5 unattended enrollment grants (console:devices.approve)
         ("POST", grants::ENROLLMENT_GRANTS_PATH) => grants::create(&body, &session, console).await,
         ("GET", grants::ENROLLMENT_GRANTS_PATH) => grants::list(&session, console),

@@ -1209,6 +1209,9 @@ impl Console {
             previous_leaf_sha256_hex: None,
             overlap_until_unix_ms: None,
             last_renew_operation_key: None,
+            labels: std::collections::BTreeMap::new(),
+            groups: Vec::new(),
+            revision: 0,
         };
         self.store
             .transact(|_| Ok::<_, ()>((vec![Rec::Device(d)], ())))
