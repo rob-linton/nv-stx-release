@@ -1120,7 +1120,17 @@ impl Session {
                                         }
                                         Err(code) => refusal(req.request_id, code),
                                     },
-                                    Ok(ConsoleOp::Dev(op)) => dev::answer(op, req.request_id),
+                                    Ok(ConsoleOp::Dev(op)) => {
+                                        // T6d: the binding as the journal holds it now (this session's view if the
+                                        // binding is no longer active), the mode and epoch check 8 just read
+                                        let now = renewal.store.current(tt.binding_id);
+                                        let ctx = dev::DevContext {
+                                            target: now.as_ref().unwrap_or(&tt),
+                                            mode,
+                                            development_epoch: epoch,
+                                        };
+                                        dev::answer(op, req.request_id, &ctx)
+                                    }
                                     Ok(ConsoleOp::Unimplemented) => refusal(req.request_id, err::ERR_UNSUPPORTED),
                                     Err(code) => refusal(req.request_id, code),
                                 };

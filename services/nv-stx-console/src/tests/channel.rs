@@ -2427,16 +2427,19 @@ async fn get_capabilities(
 impl Session {
     /// The console's next REQUEST, a `dev.capabilities.get`.
     async fn dev_request(&mut self) -> (u64, ChannelRequest) {
+        self.dev_request_of(nv_stx_console_proto::envelope::DEV_CAPABILITIES_GET_OP)
+            .await
+    }
+
+    /// The console's next REQUEST, the `dev.*` op `op`.
+    async fn dev_request_of(&mut self, op: &str) -> (u64, ChannelRequest) {
         let (h, body) = tokio::time::timeout(Duration::from_secs(5), self.next_non_ping())
             .await
             .expect("a REQUEST in 5 s")
             .expect("REQUEST");
         assert_eq!(h.frame_type, FrameType::Request, "{h:?}");
         let req = ChannelRequest::decode(&body).unwrap();
-        assert_eq!(
-            req.op,
-            ChannelOp::Named(nv_stx_console_proto::envelope::DEV_CAPABILITIES_GET_OP.to_owned())
-        );
+        assert_eq!(req.op, ChannelOp::Named(op.to_owned()));
         (h.stream_id, req)
     }
 }
@@ -2619,5 +2622,118 @@ fn dev_capabilities_reach_the_pinned_card_for_the_owner_and_pass_its_answer_thro
             (504, "CON_CHANNEL_DISCONNECTED"),
             "{body}"
         );
+    });
+}
+
+/// WP-D1-01 T6d, `GET D/cards/{node_id}/state` (nv-stx3's ruling (5)). ALLOW: the owner's active session, for the card
+/// it pinned: the console sends `dev.state.snapshot` (group `dev`, no operation key, key 14 at the pinned epoch) and
+/// renders the card's dCBOR uints as decimal strings (exact at `u64::MAX`), the mode as its `NodeMode` name and the
+/// loaded core as `sha256:<hex>`, or `null` without one. DENY: a card the session did not pin (the concealed 404),
+/// nothing sent.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn dev_state_reaches_the_pinned_card_and_renders_u64s_as_decimal_strings() {
+    use nv_stx_console_proto::envelope::{DEV_STATE_SNAPSHOT_OP, DevStateSnapshot};
+    use nv_stx_types::ArtifactDigest;
+    rt().block_on(async {
+        let b = bed("chan-dev-state").await;
+        b.console.channels.set_heartbeat_ms(20_000);
+        let g = 3;
+        let card = Card::new(&b.console, 0x4d, g);
+        let other = Card::new(&b.console, 0x4e, g);
+        delegate_dev(&b.console, &card.node);
+        let node = card.node.to_text();
+        let ds = dev_session(&b, &card.node).await;
+        let mut s = connect(
+            &b,
+            &card,
+            g,
+            &dev_hello(&card, &b, g, true, ModeCode::Development, 5),
+        )
+        .await;
+        let (st, body) = start_session(&b, &ds).await;
+        assert_eq!(st, 200, "{body}");
+        let read = |n: String| {
+            let (http, addr, token, ds) = (b.http.clone(), b.addr, b.token.clone(), ds.clone());
+            tokio::spawn(async move {
+                ask(
+                    &http,
+                    addr,
+                    format!(
+                        "GET /dev/v1/sessions/{ds}/cards/{n}/state HTTP/1.1\r\nhost: localhost\r\nauthorization: Bearer {token}\r\n\r\n"
+                    ),
+                )
+                .await
+                .unwrap()
+            })
+        };
+        let snapshot = DevStateSnapshot {
+            binding_generation: NonZeroU64::new(g).unwrap(),
+            credential_generation: NonZeroU64::MIN,
+            delegation_revision: 2,
+            key_epoch: 1,
+            mode: ModeCode::Development,
+            development_epoch: NonZeroU64::new(5).unwrap(),
+            journal_high_seq: u64::MAX,
+            loaded_core: Some(ArtifactDigest([0xab; 32])),
+            critical_keys: Vec::new(),
+        };
+        for (x, core) in [
+            (
+                snapshot.clone(),
+                serde_json::json!(format!("sha256:{}", "ab".repeat(32))),
+            ),
+            (
+                DevStateSnapshot {
+                    loaded_core: None,
+                    ..snapshot
+                },
+                serde_json::Value::Null,
+            ),
+        ] {
+            let p = read(node.clone());
+            let (stream, req) = s.dev_request_of(DEV_STATE_SNAPSHOT_OP).await;
+            let d = req.dev.clone().expect("key 14");
+            assert_eq!(
+                (
+                    req.action_group,
+                    req.operation_key.is_none(),
+                    d.node_id,
+                    d.development_epoch.get()
+                ),
+                (ActionGroup::Dev, true, card.node, 5)
+            );
+            s.respond(
+                stream,
+                &ChannelResponse {
+                    request_id: req.request_id,
+                    http_status: 200,
+                    error: None,
+                    headers: Vec::new(),
+                    operation_id: None,
+                    body: BodyDescriptor::Inline(x.encode().unwrap()),
+                    critical_keys: Vec::new(),
+                },
+            );
+            let (st, body) = p.await.unwrap();
+            assert_eq!(st, 200, "{body}");
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&body).unwrap(),
+                serde_json::json!({
+                    "binding_generation": "3",
+                    "credential_generation": "1",
+                    "delegation_revision": "2",
+                    "key_epoch": "1",
+                    "mode": "development",
+                    "development_epoch": "5",
+                    "journal_high_seq": "18446744073709551615",
+                    "loaded_core": core,
+                })
+            );
+        }
+        // DENY: a card the session did not pin
+        let (st, body) = read(other.node.to_text()).await.unwrap();
+        assert_eq!((st, detail_code(&body)), (404, String::new()), "{body}");
+        s.still_up().await;
     });
 }

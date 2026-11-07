@@ -8,19 +8,34 @@
 //! current epoch, within the shorter of the two TTLs. Reads are exempt from check 9 (`operation_key`): a key a read
 //! carries is ignored and no idempotency record is written. No dev read is audited (nv-stx3's ruling).
 
+use std::num::NonZeroU64;
+
 use nv_stx_console_proto::envelope::{
-    BodyDescriptor, ChannelResponse, DEV_CAPABILITIES_GET_OP, DevCapabilities,
+    BodyDescriptor, ChannelResponse, DEV_CAPABILITIES_GET_OP, DEV_STATE_SNAPSHOT_OP,
+    DevCapabilities, DevStateSnapshot,
 };
+use nv_stx_console_proto::hello::ModeCode;
 use nv_stx_errors::err;
 use nv_stx_types::id::RequestId;
 
 use super::delegation::refusal;
+use crate::mgmt::console_channel::ChannelTarget;
 
 /// What serves a listed op.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Handler {
     /// [`capabilities`].
     Capabilities,
+    /// [`snapshot`] (T6d).
+    Snapshot,
+}
+
+/// What an op reads at the request: the binding as the journal holds it now (generations, revision, key epoch,
+/// journal high seq) and the node's mode and epoch now.
+pub(crate) struct DevContext<'a> {
+    pub(crate) target: &'a ChannelTarget,
+    pub(crate) mode: ModeCode,
+    pub(crate) development_epoch: NonZeroU64,
 }
 
 /// One `dev.*` operation this card build serves.
@@ -33,11 +48,18 @@ pub(crate) struct DevOp {
 }
 
 /// Every `dev.*` operation this card build serves (the one table).
-pub(crate) const DEV_OPS: &[DevOp] = &[DevOp {
-    name: DEV_CAPABILITIES_GET_OP,
-    read: true,
-    handler: Handler::Capabilities,
-}];
+pub(crate) const DEV_OPS: &[DevOp] = &[
+    DevOp {
+        name: DEV_CAPABILITIES_GET_OP,
+        read: true,
+        handler: Handler::Capabilities,
+    },
+    DevOp {
+        name: DEV_STATE_SNAPSHOT_OP,
+        read: true,
+        handler: Handler::Snapshot,
+    },
+];
 
 /// The listed op named `name`.
 pub(crate) fn lookup(name: &str) -> Option<&'static DevOp> {
@@ -54,10 +76,27 @@ pub(crate) fn capabilities() -> DevCapabilities {
     }
 }
 
-/// The RESPONSE of `request_id` for `op`, which passed the §3.12 checks.
-pub(crate) fn answer(op: &DevOp, request_id: RequestId) -> ChannelResponse {
+/// The `dev.state.snapshot` answer (T6d; nv-stx3's ruling (5)): `ctx` as it is at the request. The loaded core is
+/// absent: the card does not report it yet (its HELLO key 15 is zeros).
+pub(crate) fn snapshot(ctx: &DevContext<'_>) -> DevStateSnapshot {
+    DevStateSnapshot {
+        binding_generation: ctx.target.g,
+        credential_generation: ctx.target.credential_generation,
+        delegation_revision: ctx.target.delegation_revision,
+        key_epoch: ctx.target.key_epoch,
+        mode: ctx.mode,
+        development_epoch: ctx.development_epoch,
+        journal_high_seq: ctx.target.journal_high_seq,
+        loaded_core: None,
+        critical_keys: Vec::new(),
+    }
+}
+
+/// The RESPONSE of `request_id` for `op`, which passed the §3.12 checks, reading `ctx`.
+pub(crate) fn answer(op: &DevOp, request_id: RequestId, ctx: &DevContext<'_>) -> ChannelResponse {
     let body = match op.handler {
         Handler::Capabilities => capabilities().encode(),
+        Handler::Snapshot => snapshot(ctx).encode(),
     };
     match body {
         Ok(b) => ChannelResponse {

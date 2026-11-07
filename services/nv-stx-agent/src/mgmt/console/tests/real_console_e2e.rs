@@ -1561,7 +1561,7 @@ fn a_narrowing_changes_the_delegation_revision_on_both_ends_and_the_channel_stay
 /// `dev`, creates a development session over it and starts it (the epoch pinned from the card's HELLO), then
 /// `GET D/cards/{node}/capabilities` reaches the card over `nvcc/1`, which runs the §3.12 checks 6-8 against its own
 /// binding (key 16 `pdk`) and current mode and answers from its op table: `{ops: [dev.capabilities.get], debug: [],
-/// faults: []}`.
+/// faults: []}`; T6d: `GET D/cards/{node}/state` answers the card's journal state at the request.
 #[test]
 fn a_pdk_session_reads_the_real_cards_dev_capabilities_over_the_channel() {
     use crate::devmode::tests::{ROOT, dev_card, request};
@@ -1613,6 +1613,42 @@ fn a_pdk_session_reads_the_real_cards_dev_capabilities_over_the_channel() {
     assert_eq!(st, 200, "{body}; console log: {}", console.log());
     assert_eq!(
         json(&body),
-        serde_json::json!({"ops": ["dev.capabilities.get"], "debug": [], "faults": []})
+        serde_json::json!({
+            "ops": ["dev.capabilities.get", "dev.state.snapshot"],
+            "debug": [],
+            "faults": []
+        })
+    );
+    // T6d: the card's state as its own journal holds it (oracle: the card's latest 0x8021 and last frame seq, read
+    // here, not through the channel)
+    let (st, body) = send(
+        "GET",
+        &format!("/dev/v1/sessions/{ds}/cards/{nd}/state"),
+        "",
+    );
+    assert_eq!(st, 200, "{body}; console log: {}", console.log());
+    let b = latest_binding(&card, &binding_id);
+    let e = b.established.clone().unwrap();
+    let seq = card
+        .journal
+        .lock()
+        .unwrap()
+        .store
+        .frames()
+        .last()
+        .unwrap()
+        .seq;
+    assert_eq!(
+        json(&body),
+        serde_json::json!({
+            "binding_generation": b.binding_generation.to_string(),
+            "credential_generation": e.credential_generation.to_string(),
+            "delegation_revision": e.delegation_revision.to_string(),
+            "key_epoch": e.key_epoch.to_string(),
+            "mode": "development",
+            "development_epoch": epoch.to_string(),
+            "journal_high_seq": seq.to_string(),
+            "loaded_core": null,
+        })
     );
 }

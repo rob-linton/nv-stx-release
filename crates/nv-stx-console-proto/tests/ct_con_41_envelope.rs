@@ -515,7 +515,7 @@ fn dev_capabilities_answer_round_trips_and_refuses_unordered_or_foreign_lists() 
         console_op_group(DEV_CAPABILITIES_GET_OP),
         Some(ActionGroup::Dev)
     );
-    assert_eq!(console_op_group("dev.state.snapshot"), None);
+    assert_eq!(console_op_group("dev.traces.query"), None);
     let full = DevCapabilities {
         ops: vec!["dev.capabilities.get".into(), "dev.state.snapshot".into()],
         debug: vec![1, 4],
@@ -565,6 +565,92 @@ fn dev_capabilities_answer_round_trips_and_refuses_unordered_or_foreign_lists() 
             DevCapabilities::decode(&bytes).unwrap_err().class(),
             "Rule",
             "{c:?}"
+        );
+    }
+}
+
+/// WP-D1-01 T6d, the `dev.state.snapshot` answer (nv-stx3's ruling (5)): ALLOW with and without `loaded_core`, byte-exact
+/// round trips, and the op carries group `dev`; DENY (`Rule`) a generation or epoch of 0, a mode outside 0-4, a digest
+/// that is not 32 bytes and a missing key.
+#[test]
+fn dev_state_snapshot_round_trips_and_refuses_zero_generations_and_unknown_modes() {
+    use std::num::NonZeroU64;
+
+    use nv_stx_console_proto::action_groups::ActionGroup;
+    use nv_stx_console_proto::envelope::{
+        DEV_STATE_SNAPSHOT_OP, DevStateSnapshot, console_op_group,
+    };
+    use nv_stx_console_proto::hello::ModeCode;
+    use nv_stx_types::ArtifactDigest;
+    assert_eq!(
+        console_op_group(DEV_STATE_SNAPSHOT_OP),
+        Some(ActionGroup::Dev)
+    );
+    let s = DevStateSnapshot {
+        binding_generation: NonZeroU64::new(3).unwrap(),
+        credential_generation: NonZeroU64::new(2).unwrap(),
+        delegation_revision: 4,
+        key_epoch: 1,
+        mode: ModeCode::Development,
+        development_epoch: NonZeroU64::new(5).unwrap(),
+        journal_high_seq: 77,
+        loaded_core: None,
+        critical_keys: Vec::new(),
+    };
+    let with_core = DevStateSnapshot {
+        loaded_core: Some(ArtifactDigest([0xab; 32])),
+        ..s.clone()
+    };
+    for x in [s, with_core] {
+        let b = x.encode().unwrap();
+        let back = DevStateSnapshot::decode(&b).unwrap();
+        assert_eq!(back, x);
+        assert_eq!(back.encode().unwrap(), b);
+    }
+    let map = |entries: Vec<(u64, DValue)>| {
+        nv_stx_dcbor::encode(&DValue::Map(
+            entries
+                .into_iter()
+                .map(|(k, v)| (DValue::Uint(k), v))
+                .collect(),
+        ))
+        .unwrap()
+    };
+    let good = |k: u64| -> DValue {
+        match k {
+            1 | 2 | 6 => DValue::Uint(1),
+            5 => DValue::Uint(2),
+            _ => DValue::Uint(0),
+        }
+    };
+    let with = |k: u64, v: Option<DValue>| {
+        let e: Vec<(u64, DValue)> = (1..=7)
+            .filter_map(|i| {
+                if i == k {
+                    v.clone().map(|v| (i, v))
+                } else {
+                    Some((i, good(i)))
+                }
+            })
+            .chain((k == 8).then(|| (8, v.clone().unwrap())))
+            .collect();
+        map(e)
+    };
+    assert!(DevStateSnapshot::decode(&with(0, None)).is_ok());
+    for (k, v) in [
+        (1, Some(DValue::Uint(0))),
+        (2, Some(DValue::Uint(0))),
+        (6, Some(DValue::Uint(0))),
+        (5, Some(DValue::Uint(5))),
+        (8, Some(DValue::Bytes(vec![1; 31]))),
+        (7, None),
+    ] {
+        assert_eq!(
+            DevStateSnapshot::decode(&with(k, v.clone()))
+                .unwrap_err()
+                .class(),
+            "Rule",
+            "key {k} = {v:?}"
         );
     }
 }

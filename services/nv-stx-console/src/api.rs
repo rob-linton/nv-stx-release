@@ -774,7 +774,7 @@ async fn route<S: AsyncRead + Unpin>(
         .and_then(|r| r.strip_prefix('/'))
         .and_then(|r| r.strip_suffix(dev::START_SUFFIX))
         .filter(|n| !n.is_empty() && !n.contains('/'));
-    let dev_capabilities = dev::capabilities_path(&head.target);
+    let dev_card_read = dev::card_read_path(&head.target);
     let dev_build = dev::build_path(&head.target);
     let dev_artifact = dev::artifact_path(&head.target);
     let dev_bundle = dev::bundle_path(&head.target);
@@ -964,11 +964,11 @@ async fn route<S: AsyncRead + Unpin>(
         ("POST", _) if dev_start.is_some() => {
             dev::start(dev_start.unwrap_or_default(), &session, console).await
         }
-        // T6c: D/cards/{node_id}/capabilities sends dev.capabilities.get to the card
-        ("GET", _) if dev_capabilities.is_some() => {
-            let (ds, node) = dev_capabilities.unwrap_or_default();
-            dev::capabilities(ds, node, &session, console).await
-        }
+        // T6c/T6d: D/cards/{node_id}/capabilities and /state send dev.capabilities.get or dev.state.snapshot to the card
+        ("GET", _) if dev_card_read.is_some() => match dev_card_read {
+            Some((ds, node, what)) => dev::card_read(ds, node, what, &session, console).await,
+            None => Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None),
+        },
         // the D/core-bootstraps routes (SEAM-23 §3.20 "Bootstrap record")
         (method, _) if dev_core_bootstrap.is_some() => match (method, dev_core_bootstrap) {
             ("POST", Some((ds, None))) => {

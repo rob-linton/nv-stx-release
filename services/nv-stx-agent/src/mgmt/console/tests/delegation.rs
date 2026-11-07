@@ -558,12 +558,18 @@ fn dev_ops_are_served_only_on_a_negotiated_pdk_binding_with_dev_delegated_at_the
 
 /// WP-D1-01 T6c (nv-stx3's ruling): one table. Every op in `DEV_OPS` passes check 6 in group `dev` and is answered
 /// 200, and `dev.capabilities.get` lists exactly the table's names, sorted; an op not in the table is not dispatched
-/// (`dev.state.snapshot` is refused at check 6 until its slice lists it).
+/// (`dev.traces.query` is refused at check 6 until a slice lists it).
 #[test]
 fn every_listed_dev_op_dispatches_and_capabilities_lists_exactly_the_table() {
-    use crate::mgmt::console::dev::{DEV_OPS, answer, capabilities, lookup};
+    use crate::mgmt::console::dev::{DEV_OPS, DevContext, answer, capabilities, lookup};
     let card = DelegationCard::new("deleg-dev-table");
     let mut a = card.dev_auth(ConsoleRole::Pdk, true);
+    let t = card.store.current(DelegationCard::binding_id()).unwrap();
+    let ctx = DevContext {
+        target: &t,
+        mode: DEV_NOW.0,
+        development_epoch: NonZeroU64::new(DEV_NOW.1).unwrap(),
+    };
     let mut names: Vec<&str> = DEV_OPS.iter().map(|o| o.name).collect();
     names.sort_unstable();
     assert_eq!(capabilities().ops, names);
@@ -577,7 +583,7 @@ fn every_listed_dev_op_dispatches_and_capabilities_lists_exactly_the_table() {
         let mut r = dev_req(20 + u8::try_from(i).unwrap());
         r.op = ChannelOp::Named(op.name.to_owned());
         assert_eq!(dev_check(&mut a, &r, DEV_NOW), Ok(ConsoleOp::Dev(op)));
-        let resp = answer(op, r.request_id);
+        let resp = answer(op, r.request_id, &ctx);
         assert_eq!(
             (resp.http_status, resp.error.is_none()),
             (200, true),
@@ -589,16 +595,79 @@ fn every_listed_dev_op_dispatches_and_capabilities_lists_exactly_the_table() {
     let resp = answer(
         lookup(DEV_CAPABILITIES_GET_OP).unwrap(),
         RequestId::from_bytes([9; 16]).unwrap(),
+        &ctx,
     );
     let BodyDescriptor::Inline(b) = resp.body else {
         panic!("an inline answer")
     };
     assert_eq!(DevCapabilities::decode(&b).unwrap(), capabilities());
     let mut unlisted = dev_req(40);
-    unlisted.op = ChannelOp::Named("dev.state.snapshot".to_owned());
-    assert!(lookup("dev.state.snapshot").is_none());
+    unlisted.op = ChannelOp::Named("dev.traces.query".to_owned());
+    assert!(lookup("dev.traces.query").is_none());
     assert_eq!(
         dev_check(&mut a, &unlisted, DEV_NOW),
         Err(con::CON_ACTION_NOT_DELEGATED)
     );
+}
+
+/// WP-D1-01 T6d, `dev.state.snapshot` (nv-stx3's ruling (5)): the card answers its binding as the JOURNAL holds it at
+/// the request (oracle: the latest `0x8021` record and the last frame's seq, read from the journal, never the
+/// session's target) and the mode and epoch check 8 read; after a delegation update the next snapshot carries the new
+/// revision and the higher seq. No loaded core is reported (key 8 absent).
+#[test]
+fn the_state_snapshot_reads_the_journal_at_the_request() {
+    use nv_stx_console_proto::envelope::{DEV_STATE_SNAPSHOT_OP, DevStateSnapshot};
+
+    use crate::mgmt::console::dev::{DevContext, answer, lookup};
+    let card = DelegationCard::new("deleg-dev-snapshot");
+    let op = lookup(DEV_STATE_SNAPSHOT_OP).expect("listed");
+    let read = || {
+        let t = card.store.current(DelegationCard::binding_id()).unwrap();
+        let resp = answer(
+            op,
+            RequestId::from_bytes([7; 16]).unwrap(),
+            &DevContext {
+                target: &t,
+                mode: DEV_NOW.0,
+                development_epoch: NonZeroU64::new(DEV_NOW.1).unwrap(),
+            },
+        );
+        assert_eq!((resp.http_status, resp.error), (200, None));
+        let BodyDescriptor::Inline(b) = resp.body else {
+            panic!("an inline answer")
+        };
+        DevStateSnapshot::decode(&b).unwrap()
+    };
+    let oracle = || {
+        let b = card.latest();
+        let e = b.established.clone().unwrap();
+        let seq = card.journal.lock().unwrap().frames().last().unwrap().seq;
+        (
+            b.binding_generation,
+            e.credential_generation,
+            e.delegation_revision,
+            e.key_epoch,
+            seq,
+        )
+    };
+    let fields = |x: &DevStateSnapshot| {
+        (
+            x.binding_generation.get(),
+            x.credential_generation.get(),
+            x.delegation_revision,
+            x.key_epoch,
+            x.journal_high_seq,
+        )
+    };
+    let first = read();
+    assert_eq!(fields(&first), oracle());
+    assert_eq!(
+        (first.mode, first.development_epoch.get(), first.loaded_core),
+        (ModeCode::Development, 4, None)
+    );
+    card.update(1, &[ActionGroup::Observe], 2).unwrap();
+    let second = read();
+    assert_eq!(fields(&second), oracle());
+    assert_eq!(second.delegation_revision, 2);
+    assert!(second.journal_high_seq > first.journal_high_seq);
 }
