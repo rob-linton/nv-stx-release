@@ -6,8 +6,8 @@
 use serde::{Deserialize, Serialize};
 
 use super::{
-    REC_DEV_ARTIFACT, REC_DEV_BUILD, REC_DEV_SESSION, REC_DEVICE_AUTHORIZATION, REC_OS_ACTION,
-    REC_REGISTERED_DEVICE,
+    REC_DEV_ARTIFACT, REC_DEV_BUILD, REC_DEV_BUNDLE, REC_DEV_SESSION, REC_DEVICE_AUTHORIZATION,
+    REC_OS_ACTION, REC_REGISTERED_DEVICE,
 };
 
 /// §3.4.7's states.
@@ -183,7 +183,7 @@ pub(crate) struct DevBuild {
     pub(crate) package: String,
     pub(crate) profile: BuildProfile,
     pub(crate) state: BuildState,
-    /// The produced artifact's SHA-256, lowercase hex.
+    /// The produced artifact's digest, `sha256:<64 lowercase hex>` (`ArtifactDigest`'s canonical text).
     pub(crate) artifact_digest: Option<String>,
     /// The administrator who requested it, `pr_…`.
     pub(crate) requested_by: String,
@@ -202,7 +202,7 @@ pub(crate) struct DevBuild {
 pub(crate) struct DevArtifact {
     /// `ds_…`.
     pub(crate) session: String,
-    /// The package (`.nvx`) SHA-256, lowercase hex.
+    /// The package (`.nvx`) digest, `sha256:<64 lowercase hex>` (`ArtifactDigest`'s canonical text).
     pub(crate) artifact_digest: String,
     /// The package name.
     pub(crate) package: String,
@@ -222,6 +222,41 @@ pub(crate) struct DevArtifact {
     pub(crate) created_unix_ms: u64,
 }
 
+/// A bundle's states. Slice T1 writes `requested`; the capture (`dev.bundles.capture` over the channel) moves the
+/// others.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum BundleState {
+    Requested,
+    Capturing,
+    Captured,
+    Failed,
+}
+
+/// One `D/bundles` reproduction-bundle record (SEAM-17 §3.18.5-§3.18.6), keyed by (`session`, `seq`): the cards and
+/// artifacts it covers, labelled `crash_consistent` (no real quiescing exists yet, so it never claims `consistent`),
+/// and the bundle's own digest once captured.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DevBundle {
+    /// `ds_…`.
+    pub(crate) session: String,
+    /// 1, 2, … within the session.
+    pub(crate) seq: u32,
+    pub(crate) label: String,
+    /// `nd_…`, a subset of the session's cards.
+    pub(crate) cards: Vec<String>,
+    /// `sha256:…`, a subset of the session's artifacts.
+    pub(crate) artifact_digests: Vec<String>,
+    pub(crate) state: BundleState,
+    /// The captured bundle's SHA-256, lowercase hex.
+    pub(crate) bundle_digest: Option<String>,
+    /// The administrator who requested it, `pr_…`.
+    pub(crate) requested_by: String,
+    /// Unix milliseconds (the console's system clock).
+    pub(crate) created_unix_ms: u64,
+}
+
 /// A record of an enrollment batch.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Rec {
@@ -231,6 +266,7 @@ pub(crate) enum Rec {
     OsAction(OsAction),
     Build(DevBuild),
     Artifact(DevArtifact),
+    Bundle(DevBundle),
 }
 
 impl Rec {
@@ -242,6 +278,7 @@ impl Rec {
             Self::OsAction(x) => Some((REC_OS_ACTION, serde_json::to_vec(x).ok()?)),
             Self::Build(x) => Some((REC_DEV_BUILD, serde_json::to_vec(x).ok()?)),
             Self::Artifact(x) => Some((REC_DEV_ARTIFACT, serde_json::to_vec(x).ok()?)),
+            Self::Bundle(x) => Some((REC_DEV_BUNDLE, serde_json::to_vec(x).ok()?)),
         }
     }
 
@@ -255,6 +292,7 @@ impl Rec {
             REC_OS_ACTION => serde_json::from_slice(payload).ok().map(Self::OsAction),
             REC_DEV_BUILD => serde_json::from_slice(payload).ok().map(Self::Build),
             REC_DEV_ARTIFACT => serde_json::from_slice(payload).ok().map(Self::Artifact),
+            REC_DEV_BUNDLE => serde_json::from_slice(payload).ok().map(Self::Bundle),
             _ => None,
         }
     }
@@ -269,10 +307,11 @@ pub(crate) struct Enrollment {
     pub(crate) os_actions: Vec<OsAction>,
     pub(crate) builds: Vec<DevBuild>,
     pub(crate) artifacts: Vec<DevArtifact>,
+    pub(crate) bundles: Vec<DevBundle>,
 }
 
 impl Enrollment {
-    /// Upserts `r` (authorizations and sessions by `id`, devices by `node_id`, OS actions and builds by (`session`, `seq`), artifacts by (`session`, `artifact_digest`)).
+    /// Upserts `r` (authorizations and sessions by `id`, devices by `node_id`, OS actions, builds and bundles by (`session`, `seq`), artifacts by (`session`, `artifact_digest`)).
     pub(crate) fn apply(&mut self, r: Rec) {
         match r {
             Rec::Authorization(a) => {
@@ -327,6 +366,17 @@ impl Enrollment {
                     *slot = x;
                 } else {
                     self.artifacts.push(x);
+                }
+            }
+            Rec::Bundle(x) => {
+                if let Some(slot) = self
+                    .bundles
+                    .iter_mut()
+                    .find(|y| y.session == x.session && y.seq == x.seq)
+                {
+                    *slot = x;
+                } else {
+                    self.bundles.push(x);
                 }
             }
         }

@@ -18,9 +18,14 @@
 //!   `cargo xtask dist`) moves it on. Cancel turns `requested` or `running` into `cancelled` (a repeat answers the
 //!   same record); a succeeded or failed build is `ERR_OPERATION_NOT_CANCELLABLE`.
 //! - `POST /dev/v1/sessions/{ds}/artifacts`, `GET …/artifacts`, `GET …/artifacts/{artifact_digest}` (console session):
-//!   `D/artifacts`, keyed by the package digest, with the source, target, ABI and symbol identities (WP-D1-05 task 4).
+//!   `D/artifacts`, keyed by the package digest (`sha256:<hex>`, the `ArtifactDigest` text form), with the source, target, ABI and symbol identities (WP-D1-05 task 4).
 //!   A record naming a `build_seq` fills that build's empty `artifact_digest` in the same batch (another digest there
 //!   is `ERR_REVISION_CONFLICT`); a repeated digest answers the first record (200, nothing written).
+//!
+//! - `POST /dev/v1/sessions/{ds}/bundles`, `GET …/bundles`, `GET …/bundles/{seq}` (console session): `D/bundles`
+//!   create/list/detail (SEAM-17 §3.18.5-§3.18.6). A bundle names a subset of the session's cards (default all) and
+//!   of its recorded artifacts, is labelled `crash_consistent` (no real quiescing yet, so never `consistent`) and stays
+//!   `requested` until the channel's `dev.bundles.capture` exists; restore and export come with the capture.
 //!
 //! Operations (SEAM-17 §3.18.5 "permitted_operations"): creating a build needs `builds` and recording an artifact
 //! needs `artifacts` in the session's list (else `CON_ACTION_NOT_DELEGATED`); every write needs a live session.
@@ -36,14 +41,15 @@ use std::sync::Arc;
 use nv_stx_auth::session::VerifiedSession;
 use nv_stx_errors::{auz, con, err};
 use nv_stx_mgmt_api::meta::Rfc3339Millis;
+use nv_stx_types::ArtifactDigest;
 use nv_stx_types::id::{DevSessionId, NodeId};
 use serde::{Deserialize, Serialize};
 
 use super::enroll::{Items, json, now_ms, parse, store_answer, valid_action};
 use super::{Answer, Console, entropy};
 use crate::store::{
-    BuildProfile, BuildState, DevArtifact, DevBuild, DevSession, DevSessionState, Enrollment,
-    OsAction, OsActionKind, ROLE_PDK, Rec,
+    BuildProfile, BuildState, BundleState, DevArtifact, DevBuild, DevBundle, DevSession,
+    DevSessionState, Enrollment, OsAction, OsActionKind, ROLE_PDK, Rec,
 };
 
 /// The session collection.
@@ -69,6 +75,9 @@ pub(crate) const OS_ACTIONS_SUFFIX: &str = "/os-actions";
 /// The permitted-operation names of `D/builds` and `D/artifacts` (interim names, the SEAM-17 §3.18.5 family rows).
 const OP_BUILDS: &str = "builds";
 const OP_ARTIFACTS: &str = "artifacts";
+const OP_BUNDLES: &str = "bundles";
+/// Bundles per session.
+const MAX_BUNDLES: usize = 64;
 /// Artifacts per session.
 const MAX_ARTIFACTS: usize = 256;
 /// Builds per session.
@@ -652,12 +661,18 @@ pub(crate) fn artifact_path(target: &str) -> Option<ArtifactPath<'_>> {
         "" => Some(ArtifactPath::Collection(ds)),
         r => r
             .strip_prefix('/')
-            .filter(|d| valid_digest(d))
+            .filter(|d| canonical_artifact_digest(d))
             .map(|d| ArtifactPath::Item(ds, d)),
     }
 }
 
-/// A SHA-256 in lowercase hex.
+/// An artifact digest in its one canonical text form, `sha256:` plus 64 lowercase hex (SEAM-02 §3.16, SEAM-19
+/// §3.14: `ArtifactDigest`'s `FromStr`, which `nv-stx-package` and the runner's serde form produce).
+fn canonical_artifact_digest(d: &str) -> bool {
+    d.parse::<ArtifactDigest>().is_ok()
+}
+
+/// A SHA-256 in lowercase hex (the source and symbol digests).
 fn valid_digest(d: &str) -> bool {
     d.len() == 64
         && d.bytes()
@@ -723,7 +738,7 @@ pub(crate) async fn create_artifact(
         return Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None);
     }
     let Some(req) = parse::<ArtifactRequest>(body).filter(|r| {
-        valid_digest(&r.artifact_digest)
+        canonical_artifact_digest(&r.artifact_digest)
             && valid_package(&r.package)
             && r.source_digest.as_deref().is_none_or(valid_digest)
             && r.symbol_digest.as_deref().is_none_or(valid_digest)
@@ -838,6 +853,194 @@ pub(crate) fn artifact(ds: &str, digest: &str, console: &Console) -> Answer {
             .map(artifact_view)
     }) {
         Ok(Some(v)) => json(200, &v),
+        Ok(None) => Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None),
+        Err(_) => Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None),
+    }
+}
+
+/// Parses a `D/bundles` target: `(ds, None)` for the collection, `(ds, Some(seq))` for one bundle.
+pub(crate) fn bundle_path(target: &str) -> Option<(&str, Option<u32>)> {
+    let rest = target.strip_prefix(DEV_SESSIONS_PATH)?.strip_prefix('/')?;
+    let (ds, rest) = rest.split_once("/bundles")?;
+    if ds.is_empty() || ds.contains('/') {
+        return None;
+    }
+    match rest {
+        "" => Some((ds, None)),
+        r => r.strip_prefix('/').and_then(seq).map(|n| (ds, Some(n))),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BundleRequest {
+    label: String,
+    #[serde(default)]
+    cards: Option<Vec<String>>,
+    #[serde(default)]
+    artifact_digests: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct BundleView {
+    session_id: String,
+    seq: u32,
+    label: String,
+    cards: Vec<String>,
+    artifact_digests: Vec<String>,
+    /// Always `crash_consistent` until real quiescing exists (SEAM-17 §3.18.6).
+    consistency: &'static str,
+    state: BundleState,
+    bundle_digest: Option<String>,
+    created_at: Option<Rfc3339Millis>,
+}
+
+fn bundle_view(x: &DevBundle) -> BundleView {
+    BundleView {
+        session_id: x.session.clone(),
+        seq: x.seq,
+        label: x.label.clone(),
+        cards: x.cards.clone(),
+        artifact_digests: x.artifact_digests.clone(),
+        consistency: "crash_consistent",
+        state: x.state,
+        bundle_digest: x.bundle_digest.clone(),
+        created_at: Rfc3339Millis::from_unix_millis(x.created_unix_ms),
+    }
+}
+
+/// `POST /dev/v1/sessions/{ds}/bundles`.
+pub(crate) async fn create_bundle(
+    ds: &str,
+    body: &[u8],
+    session: &VerifiedSession,
+    console: &Arc<Console>,
+) -> Answer {
+    if !pdk(console) {
+        return Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None);
+    }
+    let malformed = || Answer::Problem(err::ERR_MALFORMED_MESSAGE, None);
+    let Some(req) = parse::<BundleRequest>(body) else {
+        return malformed();
+    };
+    let cards = match &req.cards {
+        None => None,
+        Some(cs) => {
+            let mut out = Vec::with_capacity(cs.len());
+            for c in cs {
+                let Ok(n) = NodeId::parse_text(c) else {
+                    return malformed();
+                };
+                if out.contains(&n.to_text()) {
+                    return malformed();
+                }
+                out.push(n.to_text());
+            }
+            Some(out)
+        }
+    };
+    let mut digests = req.artifact_digests.clone();
+    digests.sort_unstable();
+    digests.dedup();
+    if !valid_action(&req.label)
+        || cards
+            .as_ref()
+            .is_some_and(|c| c.is_empty() || c.len() > MAX_CARDS)
+        || digests.len() != req.artifact_digests.len()
+        || req.artifact_digests.len() > MAX_ARTIFACTS
+        || !req
+            .artifact_digests
+            .iter()
+            .all(|d| canonical_artifact_digest(d))
+    {
+        return malformed();
+    }
+    let (c, ds, by, now) = (
+        Arc::clone(console),
+        ds.to_owned(),
+        session.principal_id.to_text(),
+        now_ms(),
+    );
+    let done = tokio::task::spawn_blocking(move || {
+        c.store.transact(|e: &Enrollment| {
+            let Some(x) = e.session(&ds).filter(|x| live(x, now)) else {
+                return Err(err::ERR_CONCEALED_NOT_FOUND);
+            };
+            if !permits(x, OP_BUNDLES) {
+                return Err(con::CON_ACTION_NOT_DELEGATED);
+            }
+            let cards = cards.unwrap_or_else(|| x.cards.clone());
+            // target confinement: only the session's cards and its recorded artifacts
+            if !cards.iter().all(|n| x.cards.contains(n)) {
+                return Err(con::CON_TARGET_MISMATCH);
+            }
+            if !req.artifact_digests.iter().all(|d| {
+                e.artifacts
+                    .iter()
+                    .any(|a| a.session == ds && a.artifact_digest == *d)
+            }) {
+                return Err(err::ERR_CONCEALED_NOT_FOUND);
+            }
+            let n = e.bundles.iter().filter(|b| b.session == ds).count();
+            if n >= MAX_BUNDLES {
+                return Err(err::ERR_LIMIT_EXCEEDED);
+            }
+            let rec = DevBundle {
+                session: ds.clone(),
+                seq: u32::try_from(n + 1).map_err(|_| err::ERR_LIMIT_EXCEEDED)?,
+                label: req.label,
+                cards,
+                artifact_digests: req.artifact_digests,
+                state: BundleState::Requested,
+                bundle_digest: None,
+                requested_by: by,
+                created_unix_ms: now,
+            };
+            let answer = bundle_view(&rec);
+            Ok((vec![Rec::Bundle(rec)], answer))
+        })
+    })
+    .await;
+    match done {
+        Ok(Ok(v)) => {
+            tracing::info!(
+                f.dev_session_id = %v.session_id,
+                f.seq = v.seq,
+                f.principal_id = %session.principal_id.to_text(),
+                "console: development bundle requested"
+            );
+            json(201, &v)
+        }
+        Ok(Err(e)) => store_answer(e, |code| Answer::Problem(code, None)),
+        Err(_) => Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None),
+    }
+}
+
+/// `GET /dev/v1/sessions/{ds}/bundles` and `…/bundles/{seq}`.
+pub(crate) fn bundles(ds: &str, one: Option<u32>, console: &Console) -> Answer {
+    if !pdk(console) {
+        return Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None);
+    }
+    let read = console.store.read(|e| {
+        let of = e.bundles.iter().filter(|b| b.session == ds);
+        match one {
+            Some(n) => e
+                .bundles
+                .iter()
+                .find(|b| b.session == ds && b.seq == n)
+                .map(|b| json(200, &bundle_view(b))),
+            None => e.session(ds).map(|_| {
+                json(
+                    200,
+                    &Items {
+                        items: of.map(bundle_view).collect::<Vec<_>>(),
+                    },
+                )
+            }),
+        }
+    });
+    match read {
+        Ok(Some(a)) => a,
         Ok(None) => Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None),
         Err(_) => Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None),
     }
