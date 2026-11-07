@@ -11,7 +11,8 @@
 //!   scope, or the redeeming card's node when one is known, `enrollment_grant`, its ID); a registered card (its node's
 //!   scope, `registered_device`, the binding ID the console learned, empty when it never learned one); a device group
 //!   (system scope, `console_device_group`, its ID).
-//! - **Action.** SEAM-17 audit codes: 8 `auth.sessions.create`, 9 `auth.sessions.delete_current`, 13
+//! - **Action.** SEAM-17 audit codes: 8 `auth.sessions.create`, 9 `auth.sessions.delete_current`, 19
+//!   `auth.sessions.expire` (actor system: the console itself), 13
 //!   `system.console_bindings.revoke`, 14 `system.console_bindings.delete`, 15 `console.enrollment_grants.create`, 16
 //!   `console.enrollment_grants.revoke`, 17 `console.enrollment_grants.redeem`, 29 (a device group's create, rename
 //!   or delete).
@@ -24,7 +25,8 @@ use std::collections::HashMap;
 
 use nv_stx_errors::{ErrorCode, auz, err, registry};
 use nv_stx_telemetry::audit::kinds::{
-    MGT_SESSION_CREATED, MGT_SESSION_LOGIN_FAILED, MGT_SESSION_LOGIN_THROTTLED,
+    MGT_SESSION_CREATED, MGT_SESSION_EXPIRED, MGT_SESSION_LOGIN_FAILED,
+    MGT_SESSION_LOGIN_THROTTLED, MGT_SESSION_REVOKED,
 };
 use nv_stx_telemetry::audit::proto::{
     self, AuditEvent, TelemetryScope, actor::Actor as ActorForm, audit_details::Details,
@@ -38,6 +40,10 @@ use crate::store::{C1Record, Enrollment, Rec};
 
 /// SEAM-17 audit code 8, `auth.sessions.create`: a console sign-in, issued or refused.
 pub(crate) const ACTION_SESSION_CREATE: u32 = 8;
+/// SEAM-17 audit code 9, `auth.sessions.delete_current`: a console sign-out.
+pub(crate) const ACTION_SESSION_DELETE_CURRENT: u32 = 9;
+/// SEAM-17 audit code 19, `auth.sessions.expire`: a session's idle or absolute deadline passed (nv-stx3's ruling).
+pub(crate) const ACTION_SESSION_EXPIRE: u32 = 19;
 /// SEAM-17 audit code 13, `system.console_bindings.revoke`.
 pub(crate) const ACTION_BINDINGS_REVOKE: u32 = 13;
 /// SEAM-17 audit code 14, `system.console_bindings.delete`.
@@ -67,6 +73,8 @@ pub(crate) enum Who {
     },
     /// Nothing verified.
     Anonymous,
+    /// The console itself (a session's expiry).
+    System,
 }
 
 /// What the event concerns.
@@ -139,6 +147,9 @@ pub(crate) fn event(
             ..Default::default()
         }),
         Who::Anonymous => ActorForm::Anonymous(proto::AnonymousActor {}),
+        Who::System => ActorForm::System(proto::SystemActor {
+            service: SERVICE.into(),
+        }),
     };
     let target = match d.what {
         What::Session(s) => proto::AuditTarget {
@@ -221,17 +232,36 @@ pub(crate) fn record(
     now_ms: u64,
     d: &Draft,
 ) -> Result<Rec, ErrorCode> {
-    let event_id = draw_event_id().ok_or(err::ERR_INTERNAL)?;
+    records(e, console_id, now_ms, std::slice::from_ref(d))?
+        .pop()
+        .ok_or(err::ERR_INTERNAL)
+}
+
+/// The C1 records of `drafts` for one batch, chained after `e`'s last record and to each other (each a fresh event ID).
+/// `ERR_INTERNAL` when any draw or encode fails: the caller writes none of them.
+pub(crate) fn records(
+    e: &Enrollment,
+    console_id: [u8; 16],
+    now_ms: u64,
+    drafts: &[Draft],
+) -> Result<Vec<Rec>, ErrorCode> {
     let occurred =
         i64::try_from(now_ms.saturating_mul(1_000_000)).map_err(|_| err::ERR_INTERNAL)?;
-    let ev = event(event_id, console_id, occurred.max(1), d).ok_or(err::ERR_INTERNAL)?;
-    let bytes = encode(&ev).map_err(|_| err::ERR_INTERNAL)?;
-    let (index, prev) = e.c1_next();
-    Ok(Rec::C1(C1Record {
-        index,
-        prev,
-        event: bytes,
-    }))
+    let (mut index, mut prev) = e.c1_next();
+    let mut out = Vec::with_capacity(drafts.len());
+    for d in drafts {
+        let event_id = draw_event_id().ok_or(err::ERR_INTERNAL)?;
+        let ev = event(event_id, console_id, occurred.max(1), d).ok_or(err::ERR_INTERNAL)?;
+        let r = C1Record {
+            index,
+            prev,
+            event: encode(&ev).map_err(|_| err::ERR_INTERNAL)?,
+        };
+        prev = r.digest();
+        index = index.checked_add(1).ok_or(err::ERR_INTERNAL)?;
+        out.push(Rec::C1(r));
+    }
+    Ok(out)
 }
 
 /// The `mgt.session.created` draft of console session `session` issued to `principal` (action 8).
@@ -243,6 +273,27 @@ pub(crate) fn session_created(principal: [u8; 16], session: [u8; 16]) -> Draft {
             principal,
             session: Some(session),
         },
+        what: What::Session(session),
+        refused: None,
+        details: None,
+    }
+}
+
+/// The `mgt.session.revoked` draft of `principal`'s sign-out of its console session `session` (action 9).
+pub(crate) fn session_revoked(principal: [u8; 16], session: [u8; 16]) -> Draft {
+    Draft {
+        kind: MGT_SESSION_REVOKED,
+        action: ACTION_SESSION_DELETE_CURRENT,
+        ..session_created(principal, session)
+    }
+}
+
+/// The `mgt.session.expired` draft of console session `session`: by the console itself (actor system), action 19.
+pub(crate) fn session_expired(session: [u8; 16]) -> Draft {
+    Draft {
+        kind: MGT_SESSION_EXPIRED,
+        action: ACTION_SESSION_EXPIRE,
+        who: Who::System,
         what: What::Session(session),
         refused: None,
         details: None,
