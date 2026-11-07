@@ -401,6 +401,16 @@ impl Flat {
                     f.b(&format!("{p}source_key"), &x.source_key);
                     f.u(&format!("{p}suppressed"), u64::from(x.suppressed));
                 }
+                Some(Details::ConBindingRequested(x)) => {
+                    let p = f.m("details.con_binding_requested");
+                    f.b(&format!("{p}binding_id"), &x.binding_id);
+                    f.b(&format!("{p}claim_id"), &x.claim_id);
+                    f.u(&format!("{p}binding_generation"), x.binding_generation);
+                    f.u(&format!("{p}binding_floor"), x.binding_floor);
+                    f.s(&format!("{p}console_identity"), &x.console_identity);
+                    f.b(&format!("{p}requested_groups"), &x.requested_groups);
+                    f.t(&format!("{p}channel_enabled"), x.channel_enabled);
+                }
                 Some(Details::TelAuditReserveTierChanged(x)) => {
                     let p = f.m("details.tel_audit_reserve_tier_changed");
                     f.e(&format!("{p}from_tier"), x.from_tier);

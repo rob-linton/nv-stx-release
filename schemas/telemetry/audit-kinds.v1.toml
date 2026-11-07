@@ -340,3 +340,16 @@ requirement    = "A1"
 details_schema = "none"
 owner_seam     = "SEAM-19"
 arch_source    = "ADMIN §9.5 L336, L344 (disable sequence, production-ineligible until requalification); PDE §8 L168 (interrupted restoration stays fail-closed); MVP §16 L1087 (security audit)"
+
+# MASTER_PLAN §9.4.19 task 1, slice 1 (nv-stx3's ruling R3, 7 November 2026): the card-side record of `POST
+# /v1/system/console-bindings`, written by the agent in the register batch beside the pending 0x8021 binding and its
+# 0x8023 console_pairing claim. The first CON row; `action` 10 = system.console_bindings.create (SEAM-17 MGT
+# audit_code); the details never carry the URL's path or query, a trust digest or a secret.
+[[kind]]
+code           = 0x000B0001
+name           = "con.binding.requested"
+stream         = "node"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#ConBindingRequested"
+owner_seam     = "SEAM-23"
+arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); SEAM-23 §3.4.1, §3.5.1 (console register journals a pending binding)"

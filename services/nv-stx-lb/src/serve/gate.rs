@@ -46,8 +46,10 @@ pub(crate) struct Limits {
     /// (P5-3d-2) A keep-alive connection's wait between a complete response and the next request's first byte, then
     /// close (SEAM-07 §3.3 "Idle keep-alive between requests": 60 s).
     pub(crate) idle: Duration,
-    /// (P5-3d-2) The requests one connection serves before it closes (SEAM-07 0.7 §3.3 "Requests per connection",
-    /// interim: 100).
+    /// (P5-3d-2) The requests one connection serves before it closes (SEAM-07 §3.3 "Requests per connection": 10,000).
+    /// It was 100: a c32 64 KiB GET then closed every connection after 100 requests, each new one paying a full TLS
+    /// handshake (b1, 7 November 2026: 452 connections against MinIO's 32). The cap still rotates a client's
+    /// connections across lb members now and then, at one handshake per 10,000 requests.
     pub(crate) requests_per_connection: usize,
 }
 
@@ -67,7 +69,7 @@ impl Limits {
             drain_bytes: 256 * 1024,
             held_below: HELD_BELOW,
             idle: Duration::from_secs(60),
-            requests_per_connection: 100,
+            requests_per_connection: 10_000,
         }
     }
 }

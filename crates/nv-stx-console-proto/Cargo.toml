@@ -6,6 +6,14 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
+[dependencies]
+# SEAM-23 §3.5.1: the 0x8021 ConsoleBinding and 0x8023 console-claim-v1 payloads are nvstx-dcbor-v1 items (SEAM-02
+# §3.16b); the L1 [same-layer] edge console-proto -> dcbor in layers.toml (WP-D0-09 slice 1)
+nv-stx-dcbor = { workspace = true }
+# L0: the SEAM-02 IDs the payloads carry (ConsoleBindingId, EnrollmentClaimId, RequestId, ConsoleId), decoded through
+# their constructors so an all-zero one is refused (INV-DM-24)
+nv-stx-types = { workspace = true }
+
 [lints]
 workspace = true
 

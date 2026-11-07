@@ -208,6 +208,7 @@ fn admit_admin(
 ) -> Result<BucketAdmitted, Refused> {
     // 0: SEAM-14 INV-AUZ-48: nothing stands in for a missing authority
     let Some(source) = authority else {
+        super::release_named_grant(s, d);
         return Err(refused(
             AdmitCheck::Authority,
             RpcStatus::AuthorityUnavailable,

@@ -22,6 +22,32 @@ pub const DEV_PUBLISHER: &str = "dev-local";
 /// The configless descriptor: an empty object schema that admits no key (the SEAM-16 INV-EXT-45 form).
 pub const CONFIGLESS_SCHEMA: &[u8] = br#"{"additionalProperties":false,"type":"object"}"#;
 
+/// The packed configless `ReleaseDescriptor` (SEAM-17 §3.16.2 packed form, D1) of `package_id` with one scope, and its
+/// 32-byte `schema_digest`: SHA-256 over JCS(`scopes`). The manifest's `config.schema_sha256` is that digest as bare
+/// lowercase hex (SEAM-19 §3.14 `config`, D2), and SEAM-16 V9 checks both.
+pub fn configless_release_descriptor(
+    package_id: &str,
+    scope: &str,
+) -> Result<(Vec<u8>, crate::digest::Sha256Bytes), String> {
+    let schema: Value = serde_json::from_slice(CONFIGLESS_SCHEMA).map_err(|e| e.to_string())?;
+    // D1: sorted by ConfigScope declaration order, duplicates refused; one scope here, so the order is trivially kept
+    let scopes = json!([{"scope": scope, "schema": schema}]);
+    let digest = sha256(&crate::json::jcs(&scopes)?);
+    // the packed form never carries release_id or artifact_digest; the installer fills them (SEAM-17 §3.16.2)
+    let d = json!({
+        "descriptor_version": "1",
+        "schema_version": "1",
+        "schema_digest": format!("sha256:{}", hex(&digest)),
+        "package_id": package_id,
+        "required_features": [],
+        "scopes": scopes,
+        "fields": [],
+        "callbacks": [],
+        "configless": true,
+    });
+    Ok((crate::json::jcs(&d)?, digest))
+}
+
 /// Package paths inside the `.nvx`.
 pub const BUILD_RECORD_PATH: &str = "share/build-record.v1.json";
 /// SBOM path inside the `.nvx`.

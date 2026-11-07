@@ -11,8 +11,7 @@ nv-stx-errors = { workspace = true, features = ["serde"] }  # L0; the SEAM-20 §
 # ArtifactKind (SEAM-02 §3.7c), ArtifactDigest (§3.7b) and generations in UpgradePlanRequest (SEAM-17 §3.15)
 nv-stx-types = { workspace = true, features = ["serde"] }
 serde = { workspace = true }
-
-[dev-dependencies]
+# `pcfg`: the packed ReleaseDescriptor is lint-checked as a serde_json::Value (SEAM-17 §3.16; SEAM-16 §3.22.6 V9)
 serde_json = { workspace = true }
 
 [features]

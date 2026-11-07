@@ -3253,6 +3253,63 @@ mod policy_state {
             );
         }
 
+        /// B3 (SEAM-14 INV-AUZ-29): an unresolved GET's carried guards re-read in the held snapshot, as ResolveRead's
+        /// check_context read them. PRESERVE: the seeded generations are current. DENY: a moved bucket policy, a moved
+        /// namespace policy and a guard naming a bucket with no record are each "not current" (one answer, never an
+        /// error), so storage refuses the read as stale; another namespace's snapshot never sees A's guards current.
+        #[test]
+        fn b3_carried_guards_are_current_only_at_their_generations() {
+            use crate::lb_adapter::exec_reads::guards_current_in;
+            use nv_stx_types::{PolicyGuardKey, PolicyGuardSet};
+            let m = seeded();
+            let check = |s: (u8, u8), pairs: Vec<(PolicyGuardKey, u64)>| {
+                let set = PolicyGuardSet::new(
+                    pairs
+                        .into_iter()
+                        .map(|(k, g)| (k, core::num::NonZeroU64::new(g).unwrap()))
+                        .collect(),
+                )
+                .unwrap();
+                let mut snap = run((&m).snapshot()).unwrap();
+                run(guards_current_in(
+                    &mut snap,
+                    &&Stand { tenant: true },
+                    &ns(s),
+                    &set,
+                ))
+                .expect("a read, never an error")
+            };
+            let ns0 = |g| (PolicyGuardKey::NsPolicy { stripe: 0 }, g);
+            let photos = |g| {
+                (
+                    PolicyGuardKey::BucketPolicy {
+                        bucket: bucket(PHOTOS),
+                    },
+                    g,
+                )
+            };
+            assert!(check(NS_A, vec![ns0(4), photos(7)]));
+            assert!(
+                !check(NS_A, vec![ns0(4), photos(6)]),
+                "a moved bucket policy"
+            );
+            assert!(
+                !check(NS_A, vec![ns0(3), photos(7)]),
+                "a moved namespace policy"
+            );
+            let unknown = (
+                PolicyGuardKey::BucketPolicy {
+                    bucket: bucket(0x77),
+                },
+                1,
+            );
+            assert!(
+                !check(NS_A, vec![ns0(4), unknown]),
+                "a bucket with no record"
+            );
+            assert!(!check(NS_B, vec![ns0(4), photos(7)]), "A's guards under B");
+        }
+
         // PRESERVE: the namespace view at stripe 0's generation and the Active bucket's context, in one snapshot
         #[test]
         fn an_owned_active_bucket_and_its_namespace_are_answered() {

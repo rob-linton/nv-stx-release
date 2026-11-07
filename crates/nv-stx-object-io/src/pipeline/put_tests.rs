@@ -876,7 +876,7 @@ async fn preserve_put_then_get_round_trip() {
             bucket: put.bucket,
             key: put.key.clone(),
             version: VersionSelector::Current,
-            range: None,
+            range: None.into(),
         };
         let mut g = engine
             .get(
@@ -1087,7 +1087,7 @@ async fn preserve_complete_then_get_round_trip() {
             bucket,
             key: okey.clone(),
             version: VersionSelector::Current,
-            range,
+            range: range.into(),
         };
         let mut g = engine
             .get(
@@ -1306,7 +1306,7 @@ async fn preserve_chunked_put_round_trip_one_gib() {
             bucket: put.bucket,
             key: put.key.clone(),
             version: VersionSelector::Current,
-            range,
+            range: range.into(),
         };
         // each GET is its own request with its own 5 s deadline: the 1 GiB PUT above can outlast the PUT's context
         // on a slow (aarch64 debug) build, and a read must not inherit a deadline the write already spent
@@ -1622,7 +1622,7 @@ async fn preserve_a_new_put_after_a_failed_chunked_put_publishes_and_reads_back(
         bucket: put2.bucket,
         key: put2.key.clone(),
         version: VersionSelector::Current,
-        range: None,
+        range: None.into(),
     };
     let mut g = engine
         .get(

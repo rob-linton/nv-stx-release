@@ -318,6 +318,32 @@ fn unreachable_code() -> StructCode {
     panic!("CAPABILITY_BINDING_CODE is a valid struct code")
 }
 
+/// The generation a capability binding names (SEAM-02 §3.13, B3). On the wire it is the 16 generation bytes; the
+/// all-zero value, which is never an [`InternalGenerationId`], is [`BoundGeneration::UnresolvedCurrent`], and only an
+/// `ObjectRead` body may carry it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BoundGeneration {
+    /// The object's current version, which the holder resolves once and pins for the whole response.
+    UnresolvedCurrent,
+    /// That exact version.
+    Resolved(InternalGenerationId),
+}
+
+impl From<InternalGenerationId> for BoundGeneration {
+    fn from(g: InternalGenerationId) -> Self {
+        Self::Resolved(g)
+    }
+}
+
+impl BoundGeneration {
+    fn encode(&self, w: &mut Writer) {
+        match self {
+            Self::UnresolvedCurrent => w.raw(&[0u8; 16]),
+            Self::Resolved(g) => g.encode(w),
+        }
+    }
+}
+
 /// The DM fields a scoped capability binds (SEAM-02 §3.13; [ARCH] MVP §9 L613): the exact object version, the byte
 /// range, the operation, the worker, the writer fence where relevant, the provider profile, the plugin binding and the
 /// policy generation. Built only by nv-stx-kernel (`new` behind `mint-ids`, sealed by `check-layers`; INV-DM-32).
@@ -347,7 +373,8 @@ fn unreachable_code() -> StructCode {
 /// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CapabilityBinding {
-    version: ObjectVersionIdentity,
+    object: ObjectIdentity,
+    generation: BoundGeneration,
     range: ByteRange,
     operation: OperationCode,
     worker: ServiceInstanceRef,
@@ -377,7 +404,8 @@ impl CapabilityBinding {
         policy: PolicyGeneration,
     ) -> Self {
         Self {
-            version,
+            object: version.object().clone(),
+            generation: BoundGeneration::Resolved(version.generation()),
             range,
             operation,
             worker,
@@ -388,9 +416,48 @@ impl CapabilityBinding {
         }
     }
 
-    /// The exact object version.
-    pub fn version(&self) -> &ObjectVersionIdentity {
-        &self.version
+    /// The kernel's constructor for a read of the object's current version that the lb has not resolved (SEAM-02
+    /// §3.13, B3): the generation is [`BoundGeneration::UnresolvedCurrent`] and the holder pins the one it resolves.
+    /// The caller (the kernel issuer) restricts it to an `ObjectRead` GET of the current version; a holder accepts the
+    /// unresolved form only in an `ObjectRead` body ([`CapabilityBindingClaim::decode_object_read`]).
+    // SEAM-02 INV-DM-32: only the kernel builds a capability binding; the token is the seal
+    #[cfg(feature = "mint-ids")]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the token, then the SEAM-02 §3.13 fields in their declared order, the generation left unresolved"
+    )]
+    pub fn new_unresolved_read(
+        _seal: &crate::MintToken,
+        object: ObjectIdentity,
+        range: ByteRange,
+        operation: OperationCode,
+        worker: ServiceInstanceRef,
+        fence: Option<FencingCounter>,
+        provider_profile: ProviderProfileGeneration,
+        binding: Option<(BindingId, BindingGeneration)>,
+        policy: PolicyGeneration,
+    ) -> Self {
+        Self {
+            object,
+            generation: BoundGeneration::UnresolvedCurrent,
+            range,
+            operation,
+            worker,
+            fence,
+            provider_profile,
+            binding,
+            policy,
+        }
+    }
+
+    /// The exact object.
+    pub fn object(&self) -> &ObjectIdentity {
+        &self.object
+    }
+
+    /// The bound generation: an exact version, or the current one for the holder to resolve.
+    pub fn generation(&self) -> BoundGeneration {
+        self.generation
     }
 
     /// The byte range.
@@ -432,7 +499,8 @@ impl CapabilityBinding {
     /// §3.16). Byte-identical to the encoding of the claim a holder decodes from it.
     pub fn encode_cbe(&self, w: &mut Writer) {
         w.struct_header(capability_binding_code(), CAPABILITY_BINDING_VERSION);
-        self.version.encode_cbe(w);
+        self.object.encode(w);
+        self.generation.encode(w);
         encode_tail(
             w,
             self.range,
@@ -455,8 +523,8 @@ impl CapabilityBinding {
     /// Whether `claim` names exactly this binding, field by field (the holder's check, SEAM-14 §3.15 step 5). A claim
     /// is compared, never converted (INV-DM-32).
     pub fn is_claimed_by(&self, claim: &CapabilityBindingClaim) -> bool {
-        self.version.object() == &claim.object
-            && self.version.generation() == claim.generation
+        self.object == claim.object
+            && self.generation == claim.generation
             && self.range == claim.range
             && self.operation == claim.operation
             && self.worker == claim.worker
@@ -474,8 +542,9 @@ impl CapabilityBinding {
 pub struct CapabilityBindingClaim {
     /// The exact object.
     pub object: ObjectIdentity,
-    /// The internal generation.
-    pub generation: InternalGenerationId,
+    /// The internal generation, or the current one unresolved (only ever decoded by
+    /// [`CapabilityBindingClaim::decode_object_read`]).
+    pub generation: BoundGeneration,
     /// The byte range.
     pub range: ByteRange,
     /// The operation.
@@ -539,13 +608,42 @@ impl Cbe for CapabilityBindingClaim {
             self.policy,
         );
     }
+    /// Refuses the all-zero generation (`InvalidId`), as every other context does; only
+    /// [`CapabilityBindingClaim::decode_object_read`] accepts it.
     fn decode(r: &mut Reader<'_>) -> Result<Self, DomainError> {
+        Self::decode_with(r, false)
+    }
+}
+
+impl CapabilityBindingClaim {
+    /// Decodes the claim of an `ObjectRead` capability body (SEAM-14 §3.15, B3): as [`Cbe::decode`], except that the
+    /// all-zero generation decodes to [`BoundGeneration::UnresolvedCurrent`] before any [`InternalGenerationId`] is
+    /// built. Only the holder's `ObjectRead` body decoder calls it.
+    pub fn decode_object_read(r: &mut Reader<'_>) -> Result<Self, DomainError> {
+        Self::decode_with(r, true)
+    }
+
+    fn decode_with(r: &mut Reader<'_>, object_read: bool) -> Result<Self, DomainError> {
         if r.struct_header(capability_binding_code())? != CAPABILITY_BINDING_VERSION {
             return Err(DomainError::UnsupportedSchema);
         }
+        let object = ObjectIdentity::decode(r)?;
+        let raw: [u8; 16] = r.array()?;
+        // SEAM-02 INV-DM-32: the all-zero generation is never an identity; it means "current, unresolved" only inside
+        // an ObjectRead binding, and is mapped before from_bytes sees it (from_bytes keeps refusing it)
+        let generation = if raw == [0u8; 16] {
+            if !object_read {
+                return Err(DomainError::InvalidId);
+            }
+            BoundGeneration::UnresolvedCurrent
+        } else {
+            BoundGeneration::Resolved(
+                InternalGenerationId::from_bytes(raw).map_err(|_| DomainError::InvalidId)?,
+            )
+        };
         Ok(Self {
-            object: ObjectIdentity::decode(r)?,
-            generation: InternalGenerationId::decode(r)?,
+            object,
+            generation,
             range: ByteRange::decode(r)?,
             operation: OperationCode::decode(r)?,
             worker: ServiceInstanceRef::decode(r)?,

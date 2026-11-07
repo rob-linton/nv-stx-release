@@ -898,6 +898,9 @@ fn verify_generic(facts: &PlatformFacts, mode: AdmissionMode) -> Option<(&'stati
         staging_budget_bytes: STAGING_BUDGET,
         expected_digest: Some(GENERIC_DIGEST.parse().unwrap()),
         now_unix_s: Some(NOW_MS / 1000),
+        // a core artifact: step 8's extension checks (and so the ceilings) never run for it; node scope as in production
+        install_authority: nv_stx_package::InstallAuthority::Node,
+        ceilings: None,
     };
     match verify_stream(
         artifact.as_slice(),
@@ -1954,6 +1957,96 @@ fn unsigned_code_is_staged_only_in_development() {
         "{v}"
     );
     assert_eq!(staged_records(&c).len(), 1);
+}
+
+/// `plugin-v10-v12-pass.nvx`: an unsigned bucket plugin (BF3 target, `platform-fixture.json`) that passes every step-8
+/// check under node authority and the interim node ceilings (its expect file, `tools/fixture-ref/nvx.py` v11).
+const PLUGIN_DIGEST: &str =
+    "sha256:1a57a4499f6d4272ef2c559251bc300c10af5ea4052f2800ff61b6d7b4fbad98";
+
+/// SEAM-16 INV-EXT-08 OD-EXT-34, SEAM-19 INV-DEP-14 (S1.8 / WP-D0-08, EX-D0-07), ALLOW: in `Development` (epoch 2)
+/// the unsigned plugin passes step 8 against the interim node ceilings the agent supplies and is staged, its view and
+/// its `0x8030` record carrying signature `not_required_development` and provenance `unverified`.
+#[test]
+fn an_unsigned_plugin_is_staged_in_development_under_the_interim_node_ceilings() {
+    let d = tmp("dev-plugin");
+    let (h, c) = dev_pkg_host_with(&d.0, card_facts());
+    let (_, admin) = tokens(&h);
+    c.dev
+        .enable(
+            crate::devmode::tests::ROOT,
+            &crate::devmode::tests::request(Some("area")),
+        )
+        .unwrap();
+    let artifact = fixture("plugin-v10-v12-pass.nvx");
+    let body = reservation("plugin", "0.3.0", PLUGIN_DIGEST, artifact.len());
+    let v = upload(&h, &admin, "ik_devplugin_01234567", &body, &artifact);
+    assert_eq!(v["state"], "verified", "{v}");
+    assert_eq!(
+        (
+            v["verification"]["artifact_digest"].as_str(),
+            v["verification"]["signature_status"].as_str(),
+            v["verification"]["provenance_status"].as_str()
+        ),
+        (
+            Some(PLUGIN_DIGEST),
+            Some("not_required_development"),
+            Some("unverified")
+        ),
+        "{v}"
+    );
+    assert_eq!(staged(&d.0), vec![PLUGIN_DIGEST.to_owned()]);
+    let recs = staged_records(&c);
+    assert_eq!(recs.len(), 1);
+    assert_eq!(
+        (
+            recs[0].kind,
+            recs[0].mode,
+            recs[0].development_epoch,
+            recs[0].signature_status,
+            recs[0].provenance_status
+        ),
+        (
+            ArtifactKind::Plugin,
+            Mode::Development,
+            Some(2),
+            SignatureCode::NotRequiredDevelopment,
+            ProvenanceCode::Unverified
+        )
+    );
+}
+
+/// SEAM-19 INV-DEP-11, SEAM-16 INV-EXT-06 (S1.8 / WP-D0-08, EX-D0-07), DENY: in `Production`, under the shipped
+/// pre-release trust policy (a non-fixture class, honoured by every build, so verification runs past the no-policy
+/// refusal), the same unsigned plugin passes step 8 (the interim node ceilings apply in both modes) and is refused at
+/// step 10 `DEP_SIGNATURE_REQUIRED` for its missing release envelope; nothing is staged and no `0x8030` record is
+/// written.
+#[test]
+fn an_unsigned_plugin_is_refused_in_production() {
+    let d = tmp("prod-plugin");
+    let (h, c) = dev_pkg_host_with(&d.0, card_facts());
+    fs::write(d.0.join("trust/policy.json"), shipped_anchors()).unwrap();
+    let (_, admin) = tokens(&h);
+    let artifact = fixture("plugin-v10-v12-pass.nvx");
+    let body = reservation("plugin", "0.3.0", PLUGIN_DIGEST, artifact.len());
+    let v = upload(&h, &admin, "ik_prodplugin_0123456", &body, &artifact);
+    assert_eq!(
+        (
+            v["state"].as_str(),
+            v["failure"]["code"].as_str(),
+            v["failure"]["step"].as_u64(),
+            v["failure"]["detail"].as_str()
+        ),
+        (
+            Some("failed"),
+            Some("DEP_SIGNATURE_REQUIRED"),
+            Some(10),
+            Some("no release envelope")
+        ),
+        "{v}"
+    );
+    assert!(staged(&d.0).is_empty(), "{:?}", staged(&d.0));
+    assert!(staged_records(&c).is_empty());
 }
 
 /// SEAM-19 INV-DEP-14 (S1.8 task 3), DENY: an outcome verified under development epoch 2 is not journalled once the

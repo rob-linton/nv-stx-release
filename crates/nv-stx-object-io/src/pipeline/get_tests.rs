@@ -374,6 +374,9 @@ struct MemStore {
     read_pause: Mutex<Option<Duration>>,
     reading: AtomicUsize,
     most_reading: AtomicUsize,
+    /// The sealed whole read (SEAM-04 §3.17): when set, `read_record_for_seal` of a whole record returns every block's
+    /// put-time table CRC from block 0, as CP-014 does; unset, it is the trait's default, `read_record`.
+    sealed: std::sync::atomic::AtomicBool,
 }
 
 fn owner_mismatch() -> PfError {
@@ -404,6 +407,7 @@ impl MemStore {
         scope: &StoreScope,
         req: ReadRequest,
         buf: &'b mut [u8],
+        for_seal: bool,
     ) -> Result<EncodedRecord<&'b mut [u8]>, PfError> {
         // the lock is released before the panic, so no other read is poisoned
         let boom = *self.panic_on.lock().unwrap() == Some(*req.record_id.as_bytes());
@@ -444,7 +448,16 @@ impl MemStore {
                     start: 0,
                     len: stored,
                 };
-                (whole, whole, None)
+                let blocks = if for_seal && self.sealed.load(Ordering::Relaxed) {
+                    Some(VerifiedBlocks::from_table(
+                        rec.header.check_block_size,
+                        0,
+                        &rec.table,
+                    )?)
+                } else {
+                    None
+                };
+                (whole, whole, blocks)
             }
             Some(r) => {
                 let cbs = rec.header.check_block_size;
@@ -514,7 +527,16 @@ impl EncodedStore for MemStore {
         req: ReadRequest,
         buf: &'b mut [u8],
     ) -> impl Future<Output = Result<EncodedRecord<&'b mut [u8]>, PfError>> + Send {
-        let out = self.read_into(scope, req, buf);
+        let out = self.read_into(scope, req, buf, false);
+        async move { out }
+    }
+    fn read_record_for_seal<'b>(
+        &self,
+        scope: &StoreScope,
+        req: ReadRequest,
+        buf: &'b mut [u8],
+    ) -> impl Future<Output = Result<EncodedRecord<&'b mut [u8]>, PfError>> + Send {
+        let out = self.read_into(scope, req, buf, true);
         async move { out }
     }
 }
@@ -1076,7 +1098,7 @@ fn get_req(
         bucket: bucket_id(bucket),
         key: ObjectKey::from_wire_bytes(key).unwrap(),
         version,
-        range,
+        range: range.into(),
     }
 }
 
@@ -1228,6 +1250,55 @@ async fn preserve_the_digest_thread_hashes_the_next_record_while_the_consumer_ho
     got.extend_from_slice(&d.bytes);
     assert_eq!(got, bytes);
     assert_eq!(s.payload_check(), PayloadCheck::DigestVerified);
+}
+
+/// The threads of this process whose name starts with `prefix` (Linux `/proc/self/task/*/comm`).
+fn threads_named(prefix: &str) -> usize {
+    std::fs::read_dir("/proc/self/task")
+        .map(|d| {
+            d.filter_map(Result::ok)
+                .filter(|t| {
+                    std::fs::read_to_string(t.path().join("comm"))
+                        .is_ok_and(|c| c.trim_end().starts_with(prefix))
+                })
+                .count()
+        })
+        .unwrap_or(0)
+}
+
+/// PRESERVE + S6.10: whole GETs with a digest hash on the process's fixed pool, so GETs start no thread. After the first
+/// GET has started the pool, 20 more GETs (verified, whole and in order) leave the count of `get-sha256` threads
+/// unchanged and within the pool's bound; before S6.10 each GET spawned its own (b1: 7,606 `clone3` over 7,102 GETs).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn preserve_digest_gets_hash_on_a_fixed_pool_and_start_no_thread() {
+    let w = world();
+    let ctx = context(NS_A, BUCKET);
+    let bytes = data(25_000, 6);
+    put(&w, &ctx, BUCKET, b"obj", &bytes, &Opts::default());
+    let mut s = open(&w, &ctx, &whole(b"obj")).await.unwrap();
+    assert!(
+        s.hasher.is_some(),
+        "a whole GET with a digest uses the pool"
+    );
+    let d = drain(&mut s).await;
+    assert!(d.failure.is_none(), "{:?}", d.failure);
+    // The pool's size, computed independently of `HashPool::start`. A thread names itself after `spawn` returns, so
+    // wait (bounded) for every pool thread to show its name before counting.
+    let cpus = std::thread::available_parallelism().map_or(2, std::num::NonZeroUsize::get);
+    let pool = (cpus / 2).clamp(2, 32);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while threads_named("get-sha256") < pool && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(threads_named("get-sha256"), pool, "the pool's threads");
+    for _ in 0..20 {
+        let mut s = open(&w, &ctx, &whole(b"obj")).await.unwrap();
+        let d = drain(&mut s).await;
+        assert!(d.failure.is_none(), "{:?}", d.failure);
+        assert_eq!(d.bytes, bytes);
+        assert_eq!(s.payload_check(), PayloadCheck::DigestVerified);
+    }
+    assert_eq!(threads_named("get-sha256"), pool, "no GET started a thread");
 }
 
 /// PRESERVE: `next` is cancel-safe with the digest thread. Every call is polled once and dropped if not ready (a zero
@@ -1775,6 +1846,74 @@ async fn deny_a_directory_crc_changed_under_the_get() {
     entry.payload_crc32c ^= 1;
     w.meta.put(&wr.scope, &key, &entry);
     let d = drain(&mut open(&w, &ctx, &whole(b"obj")).await.unwrap()).await;
+    assert_eq!(d.bytes, bytes);
+}
+
+/// The sealed whole read (SEAM-04 §3.17): the store makes no data pass and returns every block's table CRC, so the
+/// sealed verifier's per-block pass is the one pass over the bytes, and the table's combined CRC-32C is checked against
+/// the directory's payload_crc32c (a consistency check derived from that table; SEAM-09 INV-TR-45 (a) unchanged).
+/// - PRESERVE: the object reads back byte-exact.
+/// - DENY, localized: a flipped byte in the first, the middle and the short last block of the first record is refused
+///   before any byte, naming exactly that block.
+/// - DENY: a record whose table is self-consistent but whose directory payload_crc32c differs (a swapped record) is
+///   refused as a whole-payload CRC mismatch before any byte, whatever its blocks say.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_sealed_whole_read_is_one_pass_and_refuses_flips_and_a_swapped_crc() {
+    let w = world();
+    w.store.sealed.store(true, Ordering::Relaxed);
+    let ctx = context(NS_A, BUCKET);
+    let bytes = data(25_000, 12);
+    let wr = put(&w, &ctx, BUCKET, b"obj", &bytes, &Opts::default());
+    let d = drain(&mut open(&w, &ctx, &whole(b"obj")).await.unwrap()).await;
+    assert!(d.failure.is_none(), "{:?}", d.failure);
+    assert_eq!(d.bytes, bytes);
+    // 10,000-byte records of 4 KiB blocks: blocks 0 and 1 whole, block 2 short (1,808 bytes)
+    for (at, block) in [(7usize, 0usize), (4096 + 5, 1), (9_999, 2)] {
+        w.store.flip(&wr.records[0], at);
+        let mut s = open(&w, &ctx, &whole(b"obj")).await.unwrap();
+        let d = drain(&mut s).await;
+        assert!(
+            matches!(
+                d.failure,
+                Some(GetError::Integrity(Integrity::Record(VerifyError::Crc {
+                    block: Some(b),
+                    ..
+                }))) if b == block
+            ),
+            "flip at {at}: {:?}",
+            d.failure
+        );
+        assert_eq!(s.emitted(), 0);
+        w.store.flip(&wr.records[0], at);
+    }
+    let key = RecordDirectoryKey {
+        record: RecordId::from_bytes(wr.records[0]).unwrap(),
+    };
+    let mut entry = directory_entry(wr.records[0], &bytes[..RECORD], NS_A, COMPRESSION_NONE);
+    entry.payload_crc32c ^= 1;
+    w.meta.put(&wr.scope, &key, &entry);
+    let mut s = open(&w, &ctx, &whole(b"obj")).await.unwrap();
+    let d = drain(&mut s).await;
+    assert!(
+        matches!(
+            d.failure,
+            Some(GetError::Integrity(Integrity::Record(VerifyError::Crc {
+                block: None,
+                ..
+            })))
+        ),
+        "{:?}",
+        d.failure
+    );
+    assert_eq!(s.emitted(), 0);
+    assert_eq!(
+        d.failure.unwrap().into_error().code(),
+        io::IO_INTEGRITY_FAILURE
+    );
+    entry.payload_crc32c ^= 1;
+    w.meta.put(&wr.scope, &key, &entry);
+    let d = drain(&mut open(&w, &ctx, &whole(b"obj")).await.unwrap()).await;
+    assert!(d.failure.is_none(), "{:?}", d.failure);
     assert_eq!(d.bytes, bytes);
 }
 
@@ -3496,4 +3635,21 @@ async fn a_held_snapshot_serves_the_get_at_its_timestamp_and_opens_none() {
         "{e:?}"
     );
     assert_eq!(scoped.load(Ordering::Relaxed), 0, "scoped before admission");
+}
+
+/// DENY: a confidential namespace never skips the whole-object digest, whatever the caller asks. PRESERVE: a
+/// trusted-infrastructure namespace gets the mode it asked for.
+#[test]
+fn a_confidential_namespace_always_verifies_the_digest() {
+    use nv_stx_types::profile::TrustClass;
+    for asked in [WholeDigest::Verify, WholeDigest::Skip] {
+        assert_eq!(
+            whole_digest_for(TrustClass::ConfidentialNamespace, asked),
+            WholeDigest::Verify
+        );
+        assert_eq!(
+            whole_digest_for(TrustClass::TrustedInfrastructure, asked),
+            asked
+        );
+    }
 }

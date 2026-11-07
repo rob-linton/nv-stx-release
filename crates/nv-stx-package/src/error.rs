@@ -27,11 +27,10 @@ pub enum DepCode {
     /// Step 8: resources do not fit the staging budget or preset.
     PresetUnfit,
     /// Step 8 for `plugin`/`provider`: a SEAM-16 extension check (V8-V12, SEAM-16 §3.6) refused the artifact; the
-    /// detail starts with the §3.6 reason (`error_declaration_invalid`, ...). Kind `validation_failed` (SEAM-20 §3.6).
+    /// detail starts with the §3.6 subcode (`error_declaration_invalid`, ...). Kind `validation_failed` (SEAM-20 §3.6).
+    /// The interim `EXT_CHECKS_NOT_IMPLEMENTED` is retired (`schemas/errors/ext.v1.toml` ordinal 2): every extension
+    /// check is implemented, so step 8 never raises it.
     ExtPackageRejected,
-    /// Step 8 for `plugin`/`provider`: SEAM-16 V8-V11 are not implemented here, so an artifact that passed V12 is
-    /// still refused (fail closed), never passed. Not a registered code.
-    ExtensionChecksNotImplemented,
     /// Step 9: source content, scripts or a non-ELF entrypoint.
     SourceArtifactRejected,
     /// Step 10: no release envelope in production.
@@ -63,7 +62,6 @@ impl DepCode {
             DepCode::PrivilegeExceeded => "DEP_PRIVILEGE_EXCEEDED",
             DepCode::PresetUnfit => "DEP_PRESET_UNFIT",
             DepCode::ExtPackageRejected => "EXT_PACKAGE_REJECTED",
-            DepCode::ExtensionChecksNotImplemented => "EXT_CHECKS_NOT_IMPLEMENTED",
             DepCode::SourceArtifactRejected => "DEP_SOURCE_ARTIFACT_REJECTED",
             DepCode::SignatureRequired => "DEP_SIGNATURE_REQUIRED",
             DepCode::SignerNotTrusted => "DEP_SIGNER_NOT_TRUSTED",
@@ -84,10 +82,7 @@ impl DepCode {
             DepCode::TargetMismatch => 5,
             DepCode::AbiIncompatible => 6,
             DepCode::DependencyMissing => 7,
-            DepCode::PrivilegeExceeded
-            | DepCode::PresetUnfit
-            | DepCode::ExtPackageRejected
-            | DepCode::ExtensionChecksNotImplemented => 8,
+            DepCode::PrivilegeExceeded | DepCode::PresetUnfit | DepCode::ExtPackageRejected => 8,
             DepCode::SourceArtifactRejected => 9,
             DepCode::SignatureRequired | DepCode::SignerNotTrusted => 10,
             DepCode::ProvenanceInvalid => 11,

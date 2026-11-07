@@ -694,6 +694,122 @@ fn ct_pf_51_a_window_longer_than_the_bound_or_the_buffer_is_refused() {
     assert_eq!(&rec.payload[100..110], &p[4196..4206]);
 }
 
+fn whole_req(r: &nv_stx_encoded_store::receipt::DurabilityReceipt) -> ReadRequest {
+    ReadRequest {
+        record_id: r.record_id,
+        security_domain: r.security_domain,
+        locator: r.locator,
+        range: None,
+    }
+}
+
+/// The sealed whole read (SEAM-04 §3.17, `read_record_for_seal`): a whole read straight into the caller's buffer
+/// that makes no data pass and returns every block's table CRC from block 0, against the test's own `crc32c_table`
+/// oracle over the bytes it wrote.
+/// - PRESERVE: an 18-block record (short last block) and a one-block record read whole with their exact bytes and
+///   CRCs, nothing past the payload written; a range read through it is exactly `read_record`; a record of more than
+///   `MAX_VERIFIED_BLOCKS` blocks takes the full store pass and returns no blocks.
+/// - DENY, localized: a flipped byte in the first, a middle and the short last block comes back with the table CRCs,
+///   and exactly the flipped block's bytes disagree with its CRC (what the caller's sealed verifier refuses and names);
+///   the default `read_record` refuses each flip itself (`PF_CHECKSUM_MISMATCH`: the default keeps its data pass), and
+///   so does the long record's sealed read. A buffer shorter than the payload and a scope without READ are refused.
+#[test]
+fn the_sealed_whole_read_makes_no_data_pass_and_returns_every_table_crc() {
+    let pool = pool_with(AllocationState::Active);
+    let st = store(&pool);
+    let sc = scope(&OWNER, rw());
+    let tlvs = [profile_context()];
+    let p = pattern(8, 70_000);
+    let small = pattern(9, 1000);
+    let long = pattern(10, (2 * MAX_READ_WINDOW + 100) as usize);
+    let rs = block_on(st.write_records(
+        &sc,
+        batch(&[
+            record(40, OWNER.security_domain_id, &p, &tlvs),
+            record(41, OWNER.security_domain_id, &small, &tlvs),
+            record(42, OWNER.security_domain_id, &long, &tlvs),
+        ]),
+    ))
+    .unwrap();
+    for (r, bytes) in [(&rs[0], &p[..]), (&rs[1], &small[..])] {
+        let mut buf = vec![0xEEu8; bytes.len() + 4096];
+        let rec = block_on(st.read_record_for_seal(&sc, whole_req(r), &mut buf)).unwrap();
+        assert_eq!(rec.payload, bytes);
+        assert_eq!(
+            rec.verified,
+            StoredRange {
+                start: 0,
+                len: bytes.len() as u64
+            }
+        );
+        let b = rec.blocks.expect("a sealed whole read returns its table");
+        assert_eq!(b.first_block(), 0);
+        assert_eq!(b.check_block_size(), CHECK_BLOCK);
+        assert_eq!(b.crcs(), &table_crcs(bytes)[..]);
+        assert!(
+            buf[bytes.len()..].iter().all(|b| *b == 0xEE),
+            "nothing past the payload was written"
+        );
+    }
+    // a range read through it is exactly read_record
+    let mut buf = vec![0u8; 8192];
+    let rec = block_on(st.read_record_for_seal(&sc, range_req(&rs[0], 100, 10), &mut buf)).unwrap();
+    assert_eq!(
+        rec.verified,
+        StoredRange {
+            start: 0,
+            len: 4096
+        }
+    );
+    assert_eq!(rec.blocks.unwrap().crcs(), &table_crcs(&p)[..1]);
+    // a table longer than MAX_VERIFIED_BLOCKS: the store makes its own pass and returns no blocks
+    let mut big = vec![0u8; long.len()];
+    let rec = block_on(st.read_record_for_seal(&sc, whole_req(&rs[2]), &mut big)).unwrap();
+    assert_eq!(rec.payload, &long[..]);
+    assert!(rec.blocks.is_none());
+    // DENY, localized: first, middle and short last block
+    for at in [5u64, 9 * 4096 + 17, 69_999] {
+        flip_payload(&pool, &rs[0], at);
+        let mut buf = vec![0u8; p.len()];
+        let rec = block_on(st.read_record_for_seal(&sc, whole_req(&rs[0]), &mut buf)).unwrap();
+        let b = rec.blocks.unwrap();
+        let bad: Vec<usize> = rec
+            .payload
+            .chunks(CHECK_BLOCK as usize)
+            .zip(b.crcs())
+            .enumerate()
+            .filter(|(_, (c, w))| crc32c_table(0, c) != **w)
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(
+            bad,
+            vec![(at / u64::from(CHECK_BLOCK)) as usize],
+            "flip at {at}"
+        );
+        // the default whole read keeps its data pass
+        let e = block_on(st.read_record(&sc, whole_req(&rs[0]), &mut buf)).unwrap_err();
+        assert_eq!(e.code(), pf::PF_CHECKSUM_MISMATCH, "flip at {at}");
+        // undo the flip (the same bit again)
+        flip_payload(&pool, &rs[0], at);
+    }
+    assert_eq!(read_all(&st, &sc, &rs[0]), p);
+    flip_payload(&pool, &rs[2], 10);
+    let e = block_on(st.read_record_for_seal(&sc, whole_req(&rs[2]), &mut big)).unwrap_err();
+    assert_eq!(e.code(), pf::PF_CHECKSUM_MISMATCH);
+    let mut short = vec![0u8; p.len() - 1];
+    let e = block_on(st.read_record_for_seal(&sc, whole_req(&rs[0]), &mut short)).unwrap_err();
+    assert_eq!(e.code(), pf::PF_LENGTH_OVERFLOW);
+    let mut buf = vec![0u8; p.len()];
+    let e = block_on(st.read_record_for_seal(
+        &scope(&OWNER, StoreOps::WRITE),
+        whole_req(&rs[0]),
+        &mut buf,
+    ))
+    .unwrap_err();
+    assert_ne!(e.code(), pf::PF_CHECKSUM_MISMATCH);
+    assert!(block_on(st.read_record_for_seal(&sc, whole_req(&rs[0]), &mut buf)).is_ok());
+}
+
 /// Fails its first `n` draws with the entropy source's own SEAM-02 error, then counts like `Counter`.
 struct FailFirst(AtomicU64, u64);
 impl SegmentIdSource for FailFirst {

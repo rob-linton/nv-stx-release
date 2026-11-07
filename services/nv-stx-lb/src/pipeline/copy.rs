@@ -20,7 +20,7 @@ use md5::{Digest as _, Md5};
 use nv_stx_auth::capability::CapKind;
 use nv_stx_cp_021_s3::adapter::{CopySource, PartCopy};
 use nv_stx_cp_021_s3::ingest::IngestHasher;
-use nv_stx_errors::{dep, dm, err, io};
+use nv_stx_errors::{dep, err, io, s3 as s3_codes};
 use nv_stx_kernel::authority::capability::op as cap_op;
 use nv_stx_kernel::authority::{
     AuthenticatedNamespaceAuthority, LocalService, OwnedBucket, RequestParts, mint_request_context,
@@ -231,11 +231,17 @@ impl<C: MonotonicClock> Pipeline<C> {
         if pc.if_match.as_ref().is_some_and(|m| !m.matches(&plan.etag)) {
             return Err((S3Error::code(io::IO_PRECONDITION_FAILED), Stage::Relay));
         }
-        // per SEAM-07 §3.11, the range resolves against the pinned version's length, unsatisfiable before any transfer
+        // per SEAM-07 §3.11, the range resolves against the pinned version's length, refused before any transfer
         let (first, end) = match pc.range {
             None => (0, total),
             Some((first, last)) if last < total => (first, last.saturating_add(1)),
-            Some(_) => return Err((S3Error::code(dm::DM_RANGE_INVALID), Stage::Relay)),
+            // 400 InvalidArgument, as AWS answers (and MinIO, bar a first byte past the end), not a GET's 416
+            Some(_) => {
+                return Err((
+                    S3Error::code(s3_codes::S3_COPY_SOURCE_RANGE_INVALID),
+                    Stage::Relay,
+                ));
+            }
         };
         // the pilot gathers the part whole: one over the limit is 501 (S3's own part limit, 5 GiB, is above it)
         if end.saturating_sub(first) > COPY_LIMIT {
@@ -459,11 +465,13 @@ impl<C: MonotonicClock> Pipeline<C> {
                 start: first,
                 end_exclusive: end,
             }),
+            ..px::ReadTarget::default()
         };
+        // B3: storage's HeadConfirm carries the stored ETag, the same bytes ResolveRead answered
         let head = ResolvedHead {
             internal_generation: plan.generation.as_bytes().to_vec(),
             length: total,
-            etag: Vec::new(),
+            etag: plan.etag.clone(),
         };
         // the source's bytes are buffered (no response head): they become the destination's body, never the client's
         let mut bytes = Vec::new();

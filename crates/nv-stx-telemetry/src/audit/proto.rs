@@ -553,7 +553,7 @@ pub struct AuditDetails {
     /// The member.
     #[prost(
         oneof = "audit_details::Details",
-        tags = "131073, 458754, 458755, 458758, 458759, 786433, 983041"
+        tags = "131073, 458754, 458755, 458758, 458759, 720897, 786433, 983041"
     )]
     pub details: Option<audit_details::Details>,
 }
@@ -579,6 +579,9 @@ pub mod audit_details {
         /// 0x00070007 `mgt.session.login_throttled` (SEAM-14, held here).
         #[prost(message, tag = "458759")]
         MgtSessionLoginThrottled(super::MgtLoginRefused),
+        /// 0x000B0001 `con.binding.requested` (SEAM-23).
+        #[prost(message, tag = "720897")]
+        ConBindingRequested(super::ConBindingRequested),
         /// 0x000C0001 `tel.audit.reserve_tier_changed` (SEAM-18).
         #[prost(message, tag = "786433")]
         TelAuditReserveTierChanged(super::TelAuditReserveTierChanged),
@@ -720,6 +723,32 @@ pub enum AuditReserve {
     V1Store = 6,
     /// nv-stx-console C1 store.
     C1Store = 7,
+}
+
+/// `ConBindingRequested` (SEAM-23 §3.4.1): never the URL's path or query, a trust digest or a secret.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ConBindingRequested {
+    /// 16 bytes, the `0x8021` `binding_id`.
+    #[prost(bytes = "vec", tag = "1")]
+    pub binding_id: Vec<u8>,
+    /// 16 bytes, the `0x8023` `claim_id`.
+    #[prost(bytes = "vec", tag = "2")]
+    pub claim_id: Vec<u8>,
+    /// At least 1: the reservation g.
+    #[prost(uint64, tag = "3")]
+    pub binding_generation: u64,
+    /// `binding_generation` - 1.
+    #[prost(uint64, tag = "4")]
+    pub binding_floor: u64,
+    /// 1-253 bytes, the URL's host.
+    #[prost(string, tag = "5")]
+    pub console_identity: String,
+    /// At most 8 bytes, one per SEAM-23 §3.5.3 code (1-8), strictly ascending.
+    #[prost(bytes = "vec", tag = "6")]
+    pub requested_groups: Vec<u8>,
+    /// `0x8021` key 15.
+    #[prost(bool, tag = "7")]
+    pub channel_enabled: bool,
 }
 
 /// `TelAuditReserveTierChanged`.

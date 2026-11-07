@@ -1,0 +1,28 @@
+{
+  "x-nv-stx-seam": "SEAM-16",
+  "x-nv-stx-seam-version": "1.0",
+  "schema": "nv-stx.ext.capability-registry.v1",
+  "description": "SEAM-16 §3.14.1's capability registry in machine-readable form: one entry per capability name, with its version, the extension classes it is admissible for, `privileged` (true: never admitted under tenant authority, §3.6 V10; §3.14.1 'never via tenant approval'), the §3.14.1 body class, and `parameters` for a parameterised name (`<name>:<parameter>`; `values`, when present, is the closed set). The §3.14 capabilities are broker host calls of `nvwk/1` sandboxed workers, so every entry is admissible for `bucket-plugin` only; a capability no entry lists is refused (V11 `capability_ceiling`). Read by both verifiers at SEAM-19 step 8 (V10's authority half and V11): nv_stx_package::extension::ceilings::CapabilityRegistry and tools/fixture-ref/nvx.py. A test holds the names, the body classes and the privileged rows equal to the seam document's §3.14.1 table. Append-only: a name is never renumbered, reused or removed.",
+  "capabilities": [
+    {"name": "metadata.read", "version": "1", "classes": ["bucket-plugin"], "privileged": false, "body_class": "non-body"},
+    {"name": "source.read", "version": "1", "classes": ["bucket-plugin"], "privileged": false, "body_class": "body"},
+    {"name": "source.range", "version": "1", "classes": ["bucket-plugin"], "privileged": false, "body_class": "body"},
+    {"name": "source.inspect-quarantined", "version": "1", "classes": ["bucket-plugin"], "privileged": false, "body_class": "body"},
+    {"name": "derived.create", "version": "1", "classes": ["bucket-plugin"], "privileged": false, "body_class": "non-body"},
+    {"name": "metadata.propose", "version": "1", "classes": ["bucket-plugin"], "privileged": false, "body_class": "non-body"},
+    {"name": "mutation.propose", "version": "1", "classes": ["bucket-plugin"], "privileged": false, "body_class": "non-body",
+     "parameters": {"name": "mutation", "values": ["copy", "tag", "delete"]}},
+    {"name": "state.private", "version": "1", "classes": ["bucket-plugin"], "privileged": false, "body_class": "non-body"},
+    {"name": "catalog.list", "version": "1", "classes": ["bucket-plugin"], "privileged": false, "body_class": "non-body"},
+    {"name": "catalog.snapshot", "version": "1", "classes": ["bucket-plugin"], "privileged": false, "body_class": "non-body"},
+    {"name": "job.submit", "version": "1", "classes": ["bucket-plugin"], "privileged": false, "body_class": "non-body"},
+    {"name": "egress", "version": "1", "classes": ["bucket-plugin"], "privileged": false, "body_class": "non-body",
+     "parameters": {"name": "destination-profile"}},
+    {"name": "native.op", "version": "1", "classes": ["bucket-plugin"], "privileged": false, "body_class": "body",
+     "parameters": {"name": "operation"}},
+    {"name": "native.map-window", "version": "1", "classes": ["bucket-plugin"], "privileged": true, "body_class": "body"},
+    {"name": "transfer.remote", "version": "1", "classes": ["bucket-plugin"], "privileged": true, "body_class": "body"},
+    {"name": "metric.emit", "version": "1", "classes": ["bucket-plugin"], "privileged": false, "body_class": "non-body"},
+    {"name": "log.emit", "version": "1", "classes": ["bucket-plugin"], "privileged": false, "body_class": "non-body"}
+  ]
+}

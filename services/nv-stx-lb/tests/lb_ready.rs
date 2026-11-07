@@ -72,12 +72,36 @@ fn unmapped() -> bool {
         .is_none()
 }
 
+/// A port for `lb.s3`, free when picked and outside the kernel's ephemeral range. A port-0 probe hands out an ephemeral
+/// port, and once the probe's listener closes, a parallel test's own port-0 bind or outbound connect can be given the
+/// same port before the lb binds it: the lb then exits 78 (train-20261107T043221Z, l10, hypothesis nv-stx5). Outside
+/// `ip_local_port_range` the kernel never hands a port out on its own, so only another explicit pick could collide, and
+/// picks are random over the whole span used.
 fn free_port() -> u16 {
-    TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-        .expect("harness: a free port")
-        .local_addr()
-        .expect("addr")
-        .port()
+    use std::hash::BuildHasher as _;
+    let range =
+        std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range").unwrap_or_default();
+    let mut bounds = range.split_whitespace().map(|v| v.parse::<u16>().ok());
+    let (first, last) = match (bounds.next().flatten(), bounds.next().flatten()) {
+        (Some(f), Some(l)) => (f, l),
+        _ => (32_768, 60_999),
+    };
+    // below the ephemeral range when it leaves room there (Linux's default 32768-60999), else above it
+    let (lo, hi) = if first > 11_000 {
+        (10_000u16, first)
+    } else {
+        (last.saturating_add(1).min(65_000), 65_535)
+    };
+    // RandomState is seeded from OS randomness per process, so parallel test processes pick independently
+    let seed = std::collections::hash_map::RandomState::new();
+    for i in 0u32..1_000 {
+        let pick = seed.hash_one(i) % u64::from(hi - lo);
+        let port = lo + u16::try_from(pick).expect("below the range width");
+        if TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok() {
+            return port;
+        }
+    }
+    panic!("harness: no free port in {lo}..{hi}");
 }
 
 /// What storage does in a case.
@@ -277,14 +301,23 @@ impl Case {
 
     /// The binary with `NOTIFY_SOCKET` set to `notify`.
     fn spawn_notifying(&self, notify: &std::path::Path) -> Lb {
+        // the binary's own log, read back when it exits before READY (`Case::ready`), so a failure names its cause
+        let stderr = std::fs::File::create(self.dir.join("lb.stderr")).expect("harness: lb.stderr");
         Lb(Command::new(env!("CARGO_BIN_EXE_nv-stx-lb"))
             .args(["--config", self.config.to_str().expect("utf-8")])
             .env("NOTIFY_SOCKET", notify)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(stderr)
             .spawn()
             .expect("harness: spawn nv-stx-lb"))
+    }
+
+    /// The last lines of the binary's stderr (its JSON log), for a failure message.
+    fn stderr_tail(&self) -> String {
+        let all = std::fs::read_to_string(self.dir.join("lb.stderr")).unwrap_or_default();
+        let lines: Vec<&str> = all.lines().collect();
+        lines[lines.len().saturating_sub(8)..].join("\n")
     }
 
     /// The next notification within `within`, if any.
@@ -307,7 +340,13 @@ impl Case {
                 assert_eq!(m, "READY=1", "the first notification is READY=1");
                 return true;
             }
-            if matches!(lb.0.try_wait(), Ok(Some(_))) {
+            if let Ok(Some(status)) = lb.0.try_wait() {
+                // a READY case's exit names its cause in the run log (a fail-closed case expects it and asserts 78)
+                eprintln!(
+                    "lb_ready: nv-stx-lb exited {status} before READY=1 (port {}); stderr tail:\n{}",
+                    self.port,
+                    self.stderr_tail()
+                );
                 return false;
             }
         }

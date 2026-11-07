@@ -345,7 +345,7 @@ fn ct_auz_62_bucket_admin_deny_a_malformed_or_mis_kinded_token_at_step_1() {
         },
         &RequestFacts {
             object: &obj,
-            generation: tid::<_>(4),
+            generation: nv_stx_types::context::BoundGeneration::Resolved(tid(4)),
             range: ByteRange::new(0, 0).unwrap(),
             operation: OperationCode(CREATE_BUCKET),
             ops: CapOps::BUCKET_ADMIN,

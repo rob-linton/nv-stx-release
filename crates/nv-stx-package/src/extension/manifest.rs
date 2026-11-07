@@ -14,8 +14,9 @@
 //!   0.9 V10 cross-field rules and [`ExtensionManifest::check_declared_text`] the 0.9 V12 rule for author text.
 //!
 //! Not here: V3's registry checks (an unknown `required_features` entry, critical `extensions` entry, capability or
-//! profile) and the wiring of these checks into `verify.rs` steps 3 and 8, which still refuses every
-//! `plugin`/`provider` artifact.
+//! profile) and the wiring of these checks into `verify.rs` steps 3 and 8. V3's capability-name and profile checks
+//! stay unimplemented at step 3; an unregistered capability is refused at step 8 by V11 (`capability_ceiling`,
+//! [`super::ceilings`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
