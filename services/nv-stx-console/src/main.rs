@@ -310,10 +310,7 @@ pub(crate) fn prepare(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(Failure(EX_IOERR, format!("certificate file: {}", e.kind()))),
     };
-    let reused = stored
-        .filter(|der| console_leaf_reusable(der, &sans, now_s, REUSE_MARGIN_S))
-        .map(|der| CertifiedKey::new(vec![der.into()], Arc::clone(&key)))
-        .filter(|ck| ck.keys_match().is_ok());
+    let reused = stored.and_then(|der| reusable_leaf(der, &key, &sans, now_s));
     let ck = if let Some(ck) = reused {
         tracing::info!("console.api serving its stored certificate (the pin is unchanged)");
         ck
@@ -358,7 +355,12 @@ pub(crate) fn prepare(
 
 /// `pin`: the `ca_sha256` a card registers with (`expected_trust.ca_sha256`, SEAM-23 §3.4.1): the SHA-256 of the
 /// `console.api` leaf `serve` wrote to `<state-dir>/console-tls.der`, as 64 lowercase hex characters.
-pub(crate) fn pin(state_dir: &Path) -> Result<String, Failure> {
+///
+/// Also whether the next `serve` presents that leaf again: `false` when it expires within [`REUSE_MARGIN_S`], is not
+/// valid now or is not the stored key's, so `serve` would issue a new one and the pin would change (main warns on
+/// stderr). A `serve` with a `--name` or `--listen` address the leaf does not name also issues a new one; `pin` does
+/// not know those.
+pub(crate) fn pin(state_dir: &Path) -> Result<(String, bool), Failure> {
     let der = std::fs::read(state_dir.join(TLS_CERT_FILE)).map_err(|e| match e.kind() {
         std::io::ErrorKind::NotFound => Failure(
             EX_CONFIG,
@@ -366,8 +368,29 @@ pub(crate) fn pin(state_dir: &Path) -> Result<String, Failure> {
         ),
         k => Failure(EX_IOERR, format!("certificate file: {k}")),
     })?;
+    let keys: Arc<dyn ServiceKeyStore + Send + Sync> =
+        Arc::new(FileKeyStore::open(state_dir.join(KEYS_DIR)).map_err(|e| key_failure(&e))?);
+    let key = KeyStoreTlsKey::new(keys, TLS_KEY).map_err(|e| key_failure(&e))?;
+    let key: Arc<dyn rustls::sign::SigningKey> = Arc::new(key);
     let d = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &der);
-    Ok(d.as_ref().iter().map(|b| format!("{b:02x}")).collect())
+    let reused = reusable_leaf(der, &key, &[], now_unix().0).is_some();
+    Ok((
+        d.as_ref().iter().map(|b| format!("{b:02x}")).collect(),
+        reused,
+    ))
+}
+
+/// The stored leaf `der` as the served certificate, when `serve` may present it again (nv-stx3's SEAM-23 ruling on
+/// #1131): [`console_leaf_reusable`] for `sans` at `now_s` with [`REUSE_MARGIN_S`], and the stored key's.
+fn reusable_leaf(
+    der: Vec<u8>,
+    key: &Arc<dyn rustls::sign::SigningKey>,
+    sans: &[MgmtSan],
+    now_s: u64,
+) -> Option<CertifiedKey> {
+    console_leaf_reusable(&der, sans, now_s, REUSE_MARGIN_S)
+        .then(|| CertifiedKey::new(vec![der.into()], Arc::clone(key)))
+        .filter(|ck| ck.keys_match().is_ok())
 }
 
 fn serve(state_dir: &Path, listen: SocketAddr, name: Option<&str>) -> Result<(), Failure> {
@@ -424,8 +447,16 @@ fn main() -> ExitCode {
             listen,
             name,
         } => serve(&state_dir, listen, name.as_deref()),
-        Command::Pin { state_dir } => pin(&state_dir).map(|p| {
+        Command::Pin { state_dir } => pin(&state_dir).map(|(p, reused)| {
             let _ = writeln!(stdout, "ca_sha256 {p}");
+            if !reused {
+                let _ = writeln!(
+                    stderr,
+                    "nv-stx-console: warning: the next serve issues a new certificate (this one expires within a \
+                     day, is not valid now or is not the console's key), so this pin will change: run serve, then \
+                     pin again"
+                );
+            }
         }),
     };
     match result {

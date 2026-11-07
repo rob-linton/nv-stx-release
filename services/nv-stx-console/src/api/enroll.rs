@@ -574,30 +574,50 @@ pub(crate) async fn create(body: &[u8], console: &Arc<Console>) -> Answer {
     )
 }
 
-/// `GET /v1/system/device-authorizations?user_code=…`: at most one pending item.
-pub(crate) fn lookup(query: &str, console: &Console) -> Answer {
-    let code = query
-        .split('&')
-        .find_map(|kv| kv.strip_prefix("user_code="))
-        .map(normalise_user_code)
-        .unwrap_or_default();
+/// `GET /v1/system/device-authorizations` with exactly one filter (SEAM-23 §11 `S/device-authorizations`, "GET list
+/// (filters `user_code`, `state`)"; nv-stx3's ruling, 7 November 2026):
+/// - `?user_code=…` (§3.4.3): at most one pending item;
+/// - `?state=pending`: every pending authorization, oldest first, the cards waiting for approval (at most
+///   `PENDING_PER_CONSOLE` by the §3.4.6 budget). An expired one is not pending (§3.4.7).
+///
+/// Both filters, neither, a repeated or unknown key, or another `state` is `ERR_MALFORMED_MESSAGE`. No item carries
+/// the `device_code`, its digest or the user code.
+pub(crate) fn list(query: &str, console: &Console) -> Answer {
+    let (mut code, mut state) = (None, None);
+    for kv in query.split('&') {
+        match kv.split_once('=') {
+            Some(("user_code", v)) if code.is_none() => code = Some(normalise_user_code(v)),
+            Some(("state", v)) if state.is_none() => state = Some(v),
+            _ => return Answer::Problem(err::ERR_MALFORMED_MESSAGE, None),
+        }
+    }
+    let one = match (code, state) {
+        (Some(c), None) => Some(c),
+        (None, Some("pending")) => None,
+        _ => return Answer::Problem(err::ERR_MALFORMED_MESSAGE, None),
+    };
     let now = now_ms();
-    let items = console
-        .store
-        .read(|e| {
-            e.authorizations
-                .iter()
-                .filter(|a| {
-                    !code.is_empty()
-                        && a.user_code == code
-                        && live_state(a, now) == AuthState::Pending
-                })
+    match console.store.read(|e| {
+        let pending = e
+            .authorizations
+            .iter()
+            .filter(|a| live_state(a, now) == AuthState::Pending);
+        match &one {
+            Some(c) => pending
+                .filter(|a| !c.is_empty() && a.user_code == *c)
                 .take(1)
                 .map(authorization_view)
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-    json(200, &Items { items })
+                .collect::<Vec<_>>(),
+            None => {
+                let mut v: Vec<_> = pending.collect();
+                v.sort_by_key(|a| a.created_unix_ms);
+                v.into_iter().map(authorization_view).collect()
+            }
+        }
+    }) {
+        Ok(items) => json(200, &Items { items }),
+        Err(_) => Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None),
+    }
 }
 
 /// `GET /v1/system/device-authorizations/{dz}`.

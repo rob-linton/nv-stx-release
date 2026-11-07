@@ -484,11 +484,16 @@ async fn route<S: AsyncRead + Unpin>(
         ("GET", ME_PATH) => me(&session, console),
         // A console session (the SEAM-23 §3.4.3 and §3.15.1 routes); every slice-2 administrator holds
         // console:devices.approve
-        ("GET", _) if authorization.as_deref().is_some_and(|r| r.starts_with('?')) => {
-            enroll::lookup(
+        // the collection: `?user_code=…` or `?state=pending`; no query is a malformed list request
+        ("GET", _)
+            if authorization
+                .as_deref()
+                .is_some_and(|r| r.is_empty() || r.starts_with('?')) =>
+        {
+            enroll::list(
                 authorization
                     .as_deref()
-                    .and_then(|r| r.strip_prefix('?'))
+                    .map(|r| r.strip_prefix('?').unwrap_or(r))
                     .unwrap_or_default(),
                 console,
             )
