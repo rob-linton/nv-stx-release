@@ -70,7 +70,7 @@ use nv_stx_console_proto::frame::{
     check_stream,
 };
 use nv_stx_console_proto::hello::{
-    ChannelLimits, CredentialStatus, DEFAULT_HEARTBEAT_MS, FeatureSet, Hello, HelloAck,
+    ChannelLimits, CredentialStatus, DEFAULT_HEARTBEAT_MS, FeatureSet, Hello, HelloAck, ModeCode,
     PROTO_MINOR, feature,
 };
 use nv_stx_console_proto::session::{GoAway, PING_BODY_LEN, SessionError, StatusFields};
@@ -188,10 +188,20 @@ struct Command {
     reply: oneshot::Sender<Settled>,
 }
 
+/// What a live session's accepted HELLO and its HELLO_ACK said (WP-D1-01 T6b): the card's mode and development
+/// epoch, and whether `channel.dev` is enabled on the session. `POST /dev/v1/sessions/{ds}/start` pins from it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Observed {
+    pub(crate) mode: ModeCode,
+    pub(crate) epoch: u64,
+    pub(crate) dev: bool,
+}
+
 /// One live session in the table.
 struct Live {
     session_id: ChannelSessionId,
     connected_unix_ms: u64,
+    observed: Observed,
     supersede: Option<oneshot::Sender<Ended>>,
     /// Console-originated work for the session: one outstanding at a time (capacity 1; more is `CON_CHANNEL_BUSY`).
     commands: mpsc::Sender<Command>,
@@ -287,6 +297,7 @@ impl Channels {
         node: &str,
         session_id: ChannelSessionId,
         connected_unix_ms: u64,
+        observed: Observed,
     ) -> (oneshot::Receiver<Ended>, mpsc::Receiver<Command>) {
         let (tx, rx) = oneshot::channel();
         let (commands, inbox) = mpsc::channel(1);
@@ -295,6 +306,7 @@ impl Channels {
             Live {
                 session_id,
                 connected_unix_ms,
+                observed,
                 supersede: Some(tx),
                 commands,
             },
@@ -311,6 +323,11 @@ impl Channels {
     /// Whether `node` has a live session now.
     pub(crate) fn is_live(&self, node: &str) -> bool {
         self.table().contains_key(node)
+    }
+
+    /// What `node`'s current live session's HELLO said, or `None` without one (T6b; never an earlier session's).
+    pub(crate) fn observed(&self, node: &str) -> Option<Observed> {
+        self.table().get(node).map(|l| l.observed)
     }
 
     /// Hands `pending` to `node`'s live session, which sends it as `con.delegation.update` and settles the record;
@@ -867,6 +884,7 @@ async fn session(
     };
     let hb = console.channels.heartbeat_ms();
     let limits = ChannelLimits::DEFAULT.negotiate(&hello.limits_offer);
+    let features_enabled = enabled(hello.features_supported, console.role());
     let ack = HelloAck {
         // the highest common minor: this console speaks minor PROTO_MINOR (0), which every card minor covers
         proto_minor: PROTO_MINOR,
@@ -881,7 +899,7 @@ async fn session(
         renew_nonce: nonce,
         console_time_ms: console.wall_ms(),
         // T6a: what this session may use, channel.dev only in role pdk
-        features_enabled: Some(enabled(hello.features_supported, console.role())),
+        features_enabled: Some(features_enabled),
         critical_keys: Vec::new(),
     };
     let Some(ack) = ack
@@ -892,7 +910,15 @@ async fn session(
         return session_error(&mut send, err::ERR_INTERNAL);
     };
     let node = a.record.node_id.as_str();
-    let (mut superseded, mut commands) = console.channels.open(node, session_id, console.wall_ms());
+    let observed = Observed {
+        mode: hello.mode,
+        epoch: hello.development_epoch.get(),
+        dev: features_enabled.contains(feature::CHANNEL_DEV),
+    };
+    let (mut superseded, mut commands) =
+        console
+            .channels
+            .open(node, session_id, console.wall_ms(), observed);
     // §3.6.2: a revoke is durable before it ends the table's session, so one that landed after pin_binding and before
     // this session was in the table is seen here; one that lands later finds the session in the table
     let cg = hello.credential_generation.get();
@@ -905,6 +931,12 @@ async fn session(
         console.channels.close(node, &session_id);
         return session_error(&mut send, con::CON_CREDENTIAL_REVOKED);
     };
+    // T6b (SEAM-23 §3.20.1): sessions pinned to another epoch are invalidated, durably, before the console acts on this
+    // HELLO further; a fence it cannot write ends the session
+    if super::dev::fence(console, node, hello.mode, hello.development_epoch.get()).is_err() {
+        console.channels.close(node, &session_id);
+        return session_error(&mut send, auz::AUZ_DEPENDENCY_UNAVAILABLE);
+    }
     tracing::info!(f.node_id = %node, f.session_id = %session_id.to_text(), "nvcc/1 session open");
     let mut st = RenewSession {
         node: a.node,
