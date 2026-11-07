@@ -771,6 +771,29 @@ fn pilot_the_bed_build_takes_the_per_namespace_get_digest_switch() {
     assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY");
 }
 
+/// B4 (PILOT, XO 7 November 2026): a `bed-config-source` build takes `namespace_profiles.inline_max_bytes`, 0 to
+/// 131,072; absent keeps the engine default. DENY: above SEAM-03's `INLINE_PAYLOAD_MAX` is refused (exit 78), never
+/// clamped.
+#[cfg(feature = "bed-config-source")]
+#[test]
+fn pilot_the_bed_build_takes_the_inline_threshold() {
+    for n in [0u64, 16_384, 131_072] {
+        let mut v = values("inline-max");
+        v["namespace_profiles"] = json!({"inline_max_bytes": n});
+        assert_eq!(parse_t(&file(v, ROLE)).expect("valid").inline_max, Some(n));
+    }
+    assert_eq!(
+        parse_t(&file(values("inline-max-absent"), ROLE))
+            .expect("valid")
+            .inline_max,
+        None,
+        "absent: the engine default"
+    );
+    let mut v = values("inline-max-big");
+    v["namespace_profiles"] = json!({"inline_max_bytes": 131_073});
+    assert_eq!(refused(v).rule(), "DEP_CONFIG_INVALID");
+}
+
 /// Q8, condition (1), PRESERVE half at the parser: a `bed-config-source` build takes `[metadata] bed_source` as an
 /// absolute path, and its absence builds no META host (`None`). DENY: a relative path and a `..` component.
 #[cfg(feature = "bed-config-source")]

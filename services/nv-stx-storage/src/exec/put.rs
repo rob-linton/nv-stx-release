@@ -512,7 +512,14 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
         let commit_id = ids::mint::<Storage, CommitKind>(&mut entropy).map_err(minted)?;
         let manifest_id = ids::mint::<Storage, ManifestKind>(&mut entropy).map_err(minted)?;
         let lease = ids::mint::<Storage, StagingLeaseKind>(&mut entropy).map_err(minted)?;
-        let ingest = PutSession::begin(&ctx, store, scope, &req, limits, lease).map_err(engine)?;
+        // B4: a whole PUT of at most 128 KiB carries its body inline in its version (no record write, no fdatasync:
+        // it is durable with the publication's commit); a part is always written as records
+        let ingest = if part.is_some() {
+            PutSession::begin(&ctx, store, scope, &req, limits, lease)
+        } else {
+            PutSession::begin_object(&ctx, store, scope, &req, limits, lease)
+        }
+        .map_err(engine)?;
         let local = session.local;
         let exec = px::ExecutionRef {
             worker: local.instance.id.as_bytes().to_vec(),
@@ -1041,6 +1048,8 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
                 commit_id: self.commit_id,
                 manifest_id: self.manifest_id,
                 receipts: ready.receipts(),
+                // B4: a part is never inline (it begins with `PutSession::begin`)
+                inline: None,
                 etag: prepared.etag.clone(),
                 committed_at_ns,
                 placement_generation: self.placement,
@@ -1080,6 +1089,7 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
             commit_id: self.commit_id,
             manifest_id: self.manifest_id,
             receipts: ready.receipts(),
+            inline: ready.inline(),
             etag: prepared.etag.clone(),
             committed_at_ns,
             placement_generation: self.placement,

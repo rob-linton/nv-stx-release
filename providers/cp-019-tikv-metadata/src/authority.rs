@@ -802,12 +802,17 @@ pub(crate) const DIRECTORY_VALUE_MAX: usize = 3 * 1024;
 /// `max_value_len`) within [`BATCH_ANSWER_BUDGET`]. A part-page read gets about 120 keys a batch, a directory-row read
 /// 1,024. The one sizing rule for every CP-019 batch read (D37; nv-stx5's `complete_upload` part reads use it too).
 pub(crate) fn batch_lens(keys: &[Vec<u8>], max_value_len: usize) -> Vec<usize> {
+    batch_lens_by(keys, |_| max_value_len)
+}
+
+/// [`batch_lens`] with each key's own largest value, `bound(key)`.
+fn batch_lens_by(keys: &[Vec<u8>], bound: impl Fn(&[u8]) -> usize) -> Vec<usize> {
     let mut lens = Vec::new();
     let (mut n, mut bytes) = (0usize, 0usize);
     for k in keys {
         let one = k
             .len()
-            .saturating_add(max_value_len)
+            .saturating_add(bound(k))
             .saturating_add(BATCH_PAIR_FRAMING);
         if n > 0 && (n == MAX_BATCH_KEYS || bytes.saturating_add(one) > BATCH_ANSWER_BUDGET) {
             lens.push(n);
@@ -823,8 +828,8 @@ pub(crate) fn batch_lens(keys: &[Vec<u8>], max_value_len: usize) -> Vec<usize> {
 }
 
 /// The batches of a transaction's [`GuardedTxn::get_many`]: the distinct keys of `keys` in ascending byte order, sized by
-/// [`batch_lens`] at the store-wide value bound ([`nv_stx_metadata::value::MAX_VALUE_LEN`], which holds for any record
-/// type, so no per-family bound needs proving). The sort makes the request order deterministic whatever the caller's
+/// [`batch_lens`] at each key's own family bound ([`key_value_bound`]: 64 KiB, or 192 KiB for an ObjectVersion, which
+/// may carry an inline payload). The sort makes the request order deterministic whatever the caller's
 /// order. It is not a deadlock guarantee: tikv-client locks one batch's regions concurrently, and TiKV's deadlock
 /// detector answers a lock-wait cycle as a pessimistic-lock error, which `map_client_error` maps to `MD_CONFLICT`.
 fn read_batches(keys: &[Vec<u8>]) -> Vec<Vec<Vec<u8>>> {
@@ -833,12 +838,21 @@ fn read_batches(keys: &[Vec<u8>]) -> Vec<Vec<Vec<u8>>> {
     sorted.dedup();
     let mut rest = sorted.as_slice();
     let mut out = Vec::new();
-    for n in batch_lens(rest, nv_stx_metadata::value::MAX_VALUE_LEN) {
+    for n in batch_lens_by(rest, key_value_bound) {
         let (chunk, tail) = rest.split_at(n);
         out.push(chunk.to_vec());
         rest = tail;
     }
     out
+}
+
+/// The largest stored value under `key`: its family's bound (`nv_stx_metadata::value::max_value_len`); a key that does
+/// not parse is sized at the largest bound of any family, so a batch never exceeds its answer budget.
+pub(crate) fn key_value_bound(key: &[u8]) -> usize {
+    nv_stx_metadata::key::read_header(key)
+        .map_or(nv_stx_metadata::value::MAX_STORED_VALUE_LEN, |(h, _)| {
+            nv_stx_metadata::value::max_value_len(&h)
+        })
 }
 
 /// A batch read's answer (the present pairs, any order) as one value per key of `keys`, in `keys` order: `None` for a
@@ -1176,6 +1190,7 @@ impl MetadataAuthority for TikvAuthority {
             etag: matches!(kind, VersionKind::Object).then(|| v.etag.clone()),
             content_type: matches!(kind, VersionKind::Object).then(|| v.content_type.clone()),
             committed_at_ns: matches!(kind, VersionKind::Object).then_some(v.committed_at_ns),
+            inline_payload: (!v.inline_payload.is_empty()).then_some(v.inline_payload),
             manifest_root: v.manifest_root,
             logical_length: matches!(kind, VersionKind::Object).then_some(v.logical_length),
             owner_tenant: t,

@@ -15,9 +15,9 @@
 
 use nv_stx_metadata::MdCodecError;
 use nv_stx_metadata::records::publication::{
-    Body, Checksum, HeadSummary, ManifestRootRef, MetadataEntry, ObjectHead, ObjectVersion,
-    ObjectVersionOrder, PolicyStripe, PublicationMarker, Representation, VersionReleaseRow,
-    decode_body, decode_object_head, encode_body,
+    Body, Checksum, HeadSummary, INLINE_PAYLOAD_MAX, ManifestRootRef, MetadataEntry, ObjectHead,
+    ObjectVersion, ObjectVersionOrder, PolicyStripe, PublicationMarker, Representation,
+    VersionReleaseRow, decode_body, decode_object_head, encode_body,
 };
 use nv_stx_types::id::{PackageId, ReleaseId};
 use nv_stx_types::processing::ReleaseState;
@@ -105,6 +105,7 @@ fn head_object() -> ObjectHead {
         }),
         head_revision: 9,
         last_commit_id: b(0x63, 16),
+        payload_inline: false,
     }
 }
 
@@ -138,6 +139,8 @@ fn version_object() -> ObjectVersion {
         owner_principal: b(0x66, 16),
         // R19 (0.24): absent, no whole-object digest recorded
         payload_sha256: vec![],
+        // B4: absent, the bytes are in the manifest's records
+        inline_payload: vec![],
         // R5 (0.20): absent, the zero-plugin state
         provider_attachment: vec![],
     }
@@ -500,6 +503,107 @@ fn ct_md_04_payload_sha256_absent_is_none_and_other_lengths_are_refused() {
         })
         .is_ok()
     );
+}
+
+/// B4: ObjectVersion field 22 `inline_payload` is the whole object (1..=128 KiB, `logical_length` bytes) of a kind
+/// Object with no manifest and a recorded digest; ObjectHead field 9 `payload_inline` says so with no manifest.
+#[test]
+fn ct_md_04_inline_payload_is_the_whole_object_with_no_manifest() {
+    let inline = |n: usize| ObjectVersion {
+        logical_length: n as u64,
+        manifest_root: None,
+        inline_payload: b(0x5C, n),
+        payload_sha256: payload_sha(),
+        ..version_object()
+    };
+    // PRESERVE: encodes, and decodes to the same bytes, read through `inline()`
+    for n in [1, 64 * 1024, INLINE_PAYLOAD_MAX] {
+        let v = inline(n);
+        let back: ObjectVersion = decode_body(&encode_body(&v).unwrap()).unwrap();
+        assert_eq!(back.inline(), Some(b(0x5C, n).as_slice()), "{n}");
+    }
+    assert_eq!(version_object().inline(), None);
+    // DENY (writer, and so the reader): every broken coupling
+    let cases = [
+        (
+            "with a manifest",
+            ObjectVersion {
+                manifest_root: Some(manifest()),
+                ..inline(10)
+            },
+        ),
+        (
+            "length not logical_length",
+            ObjectVersion {
+                logical_length: 11,
+                ..inline(10)
+            },
+        ),
+        ("above 128 KiB", inline(INLINE_PAYLOAD_MAX + 1)),
+        (
+            "without payload_sha256",
+            ObjectVersion {
+                payload_sha256: vec![],
+                ..inline(10)
+            },
+        ),
+        (
+            "on a delete marker",
+            ObjectVersion {
+                kind: 2,
+                payload_sha256: vec![],
+                ..inline(10)
+            },
+        ),
+        (
+            "an object with neither",
+            ObjectVersion {
+                manifest_root: None,
+                ..version_object()
+            },
+        ),
+    ];
+    for (name, v) in cases {
+        assert!(
+            matches!(encode_body(&v), Err(MdCodecError::ValueMalformed(_))),
+            "{name}"
+        );
+    }
+    // the head: inline means no manifest; a manifest means not inline; a delete marker is never inline
+    let head_inline = ObjectHead {
+        manifest_root: None,
+        payload_inline: true,
+        ..head_object()
+    };
+    assert!(encode_body(&head_inline).is_ok());
+    for (name, h) in [
+        (
+            "inline with a manifest",
+            ObjectHead {
+                payload_inline: true,
+                ..head_object()
+            },
+        ),
+        (
+            "neither",
+            ObjectHead {
+                manifest_root: None,
+                ..head_object()
+            },
+        ),
+        (
+            "inline delete marker",
+            ObjectHead {
+                current_kind: 2,
+                ..head_inline.clone()
+            },
+        ),
+    ] {
+        assert!(
+            matches!(encode_body(&h), Err(MdCodecError::ValueMalformed(_))),
+            "{name}"
+        );
+    }
 }
 
 #[test]

@@ -86,7 +86,16 @@ struct NamespaceProfiles {
     /// every byte before it is sent.
     #[serde(default)]
     get_whole_digest_on: Vec<String>,
+    /// B4 (PILOT, XO 7 November 2026): the largest whole PUT stored inline in its version, in bytes, for every
+    /// namespace ([`INLINE_MAX_KEY`]); 0 never inlines, at most SEAM-03's `INLINE_PAYLOAD_MAX`. Absent: the engine
+    /// default (`EngineLimits::DEFAULT.inline_max`).
+    #[serde(default)]
+    inline_max_bytes: Option<u64>,
 }
+
+/// The key path of the B4 inline threshold.
+#[cfg(feature = "bed-config-source")]
+pub(crate) const INLINE_MAX_KEY: &str = "namespace_profiles.inline_max_bytes";
 
 /// The SEAM-19 bootstrap `topology.site`, `topology.rack` and `topology.server` keys (SEAM-11 owns their meaning).
 #[cfg(feature = "bed-file-identity")]
@@ -228,6 +237,9 @@ pub(crate) struct StorageConfig {
     /// empty (the default) skips it in every namespace.
     #[cfg(feature = "bed-config-source")]
     pub(crate) get_whole_digest_on: std::collections::BTreeSet<nv_stx_types::id::NamespaceId>,
+    /// B4: the inline threshold in bytes ([`INLINE_MAX_KEY`]); `None` keeps the engine default.
+    #[cfg(feature = "bed-config-source")]
+    pub(crate) inline_max: Option<u64>,
     /// The effective-config generation.
     pub(crate) generation: u64,
 }
@@ -562,6 +574,14 @@ fn parse_inner(
             })
             .collect::<Result<std::collections::BTreeSet<_>, _>>()?
     };
+    // B4: never above SEAM-03's bound on an inline payload (a larger value is refused at the write, never truncated)
+    #[cfg(feature = "bed-config-source")]
+    let inline_max = match v.namespace_profiles.inline_max_bytes {
+        Some(n) if n > nv_stx_metadata::value::INLINE_PAYLOAD_MAX as u64 => {
+            return Err(field(INLINE_MAX_KEY, "at most 131072 (128 KiB)"));
+        }
+        n => n,
+    };
     Ok(StorageConfig {
         pools,
         pd_endpoints,
@@ -578,6 +598,8 @@ fn parse_inner(
         bed_plain_pools: v.metadata.bed_plain_pools,
         #[cfg(feature = "bed-config-source")]
         get_whole_digest_on,
+        #[cfg(feature = "bed-config-source")]
+        inline_max,
         generation: eff.generation,
     })
 }

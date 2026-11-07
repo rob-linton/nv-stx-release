@@ -69,10 +69,12 @@ message ObjectHead {
   EntryKind current_kind = 2;     // present exactly when `current` is
   uint64 last_version_seq = 3;    // >= 1
   bytes null_version = 4;         // optional InternalGenerationId
-  ManifestRootRef manifest_root = 5; // present exactly when current_kind = OBJECT
+  ManifestRootRef manifest_root = 5; // present exactly when current_kind = OBJECT and payload_inline is false
   HeadSummary summary = 6;        // present exactly when `current` is
   uint64 head_revision = 7;       // equals the §3.5 header record_revision
   bytes last_commit_id = 8;       // SEAM-02 CommitId (kind 0x0006)
+  bool payload_inline = 9;        // B4: the current version carries its bytes inline (ObjectVersion field 22);
+                                  // current_kind OBJECT only
 }
 
 message Checksum {
@@ -118,6 +120,8 @@ message ObjectVersion {
   reserved 20; // the core `published_under` (SEAM-06 WriterFenceRef); refused until defined (0.20)
   bytes payload_sha256 = 21;      // R19 (0.24): empty = absent, else exactly 32 B, SHA-256 of the logical bytes;
                                   // kind OBJECT only; internal, never an S3 checksum
+  bytes inline_payload = 22;      // B4: empty = absent; else the whole object, 1..=128 KiB, logical_length bytes;
+                                  // kind OBJECT only, with manifest_root absent and payload_sha256 present
   bytes provider_attachment = 64; // R5 (0.20): empty = absent, else one SEAM-02 ProviderAttachment, <= 1096 B
 }
 

@@ -92,8 +92,8 @@ use nv_stx_types::name::ObjectKey;
 use super::gc_handoff::{self, Handoff};
 use super::publication::{
     PAGE_FORMAT_VERSION, PUBLISH_CONFLICT_RETRIES, Pacer as _, PublishRequest, StagedManifest,
-    TokioPacer, VersionFacts, backoff, commit_ambiguous, deadline_exceeded, head_sequence,
-    precheck, sha256, staged_manifest, version_absent, version_rows,
+    TokioPacer, VersionBody, VersionFacts, backoff, commit_ambiguous, deadline_exceeded,
+    head_sequence, precheck, sha256, staged_manifest, version_absent, version_rows,
 };
 
 const ORIGIN: &str = "nv-stx-object-io/pipeline.multipart";
@@ -456,6 +456,10 @@ pub async fn commit_part<Md: MetadataAuthority>(
     // SEAM-05 INV-IO-19: the part is committed only for the verdict matched to this commit and length (G12), with the
     // publication's namespace, security-domain and record checks
     let bucket = precheck(staged)?.bucket;
+    // B4: a part is always written as records (its page is referenced by the assembly); never an inline body
+    if staged.inline.is_some() {
+        return Err(refuse(err::ERR_INTERNAL));
+    }
     if !is_part_number(u32::from(req.part_number)) {
         return Err(refuse(err::ERR_INTERNAL));
     }
@@ -1032,16 +1036,19 @@ pub async fn complete_upload<Md: MetadataAuthority>(
         // the assembly writes no RecordDirectory entry: its records are the parts', written with them
         let set = version_rows(
             &facts,
-            root,
-            page,
-            Vec::new(),
+            VersionBody::Staged(StagedManifest {
+                root,
+                page,
+                directory: Vec::new(),
+            }),
             head_sequence(current.as_ref())?,
         )?;
         txn.put_if_revision(&set.head_key, &set.head, set.base_revision)?;
         txn.put_if_revision(&set.version_key, &set.version, None)?;
         txn.put_if_revision(&set.order_key, &set.order, None)?;
         txn.put_if_revision(&set.release_key, &set.release, None)?;
-        txn.put_if_revision(&set.page_key, &set.page, None)?;
+        let page = set.page.as_ref().ok_or_else(|| refuse(err::ERR_INTERNAL))?;
+        txn.put_if_revision(&set.page_key, page, None)?;
         // SEAM-05 INV-IO-04: every page of the manifest is written in the one commit (at most 21 pages); a fresh
         // manifest's page keys are expected absent
         for (number, bytes) in children {

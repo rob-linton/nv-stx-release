@@ -141,6 +141,7 @@ fn scope(namespace: u8) -> StoreScope {
 const LIMITS: EngineLimits = EngineLimits {
     record_size: 4096,
     max_inline_records: 16,
+    inline_max: nv_stx_metadata::value::INLINE_PAYLOAD_MAX as u64,
 };
 
 /// The FIPS 180-2 known answers.
@@ -344,6 +345,12 @@ fn deny_selected_transform_writes_nothing() {
         let e = PutSession::begin(&ctx, &st, scope(2), &put_req(10), &LIMITS, lease()).unwrap_err();
         assert_eq!(e.code(), err::ERR_UNSUPPORTED, "{name}");
         assert!(st.0.lock().unwrap().payloads.is_empty(), "{name}");
+        // B4: the inline door refuses it too, so a transformed (encrypted, compressed) body never lands in TiKV
+        // as an inline plaintext value
+        let e = PutSession::begin_object(&ctx, &st, scope(2), &put_req(10), &LIMITS, lease())
+            .unwrap_err();
+        assert_eq!(e.code(), err::ERR_UNSUPPORTED, "{name} (inline)");
+        assert!(st.0.lock().unwrap().payloads.is_empty(), "{name} (inline)");
     }
 }
 
@@ -501,6 +508,7 @@ fn publish_req<'a>(
         commit_id: commit(),
         manifest_id: ManifestId::from_bytes([0x71; 16]).unwrap(),
         receipts: r.receipts(),
+        inline: r.inline(),
         etag: b"\"e\"".to_vec(),
         committed_at_ns: 1,
         placement_generation: 1,
@@ -923,6 +931,185 @@ async fn preserve_put_then_get_round_trip() {
     }
 }
 
+/// B4 PRESERVE end to end: a one-record whole PUT begun with `begin_object` carries its body inline. Nothing reaches
+/// the store, the publication writes the bytes into ObjectVersion field 22 (no manifest page, no directory row), the
+/// head says inline, and `pipeline::get` serves the bytes from the version alone: whole (checked against field 21,
+/// `DigestVerified`) and by a range (`RecordCrcs`). A two-record body under `begin_object` is still written as records.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn preserve_inline_put_then_get_round_trip() {
+    use crate::pipeline::engine::{GetRequest, VersionSelector};
+    use crate::pipeline::get::{GetEngine, PayloadCheck};
+    use crate::pipeline::read::ReadConfig;
+    use nv_stx_kernel::resources::buffers::{HostPool, PoolConfig};
+    use nv_stx_metadata::authority::{ManifestPageKey, ObjectHeadKey};
+    use nv_stx_metadata::records::publication::ObjectHead;
+    use nv_stx_metadata::records::record_directory::ManifestPageBody;
+    use nv_stx_types::generation::ExecutionGeneration;
+
+    let ctx = context();
+    let md = Mem::default();
+    let store = Arc::new(RoundTripStore::default());
+    let b = body(4000);
+    let put = put_req(b.len() as u64);
+    let mut s =
+        PutSession::begin_object(&ctx, store.as_ref(), scope(2), &put, &LIMITS, lease()).unwrap();
+    let mut ids = Counter(0);
+    for w in b.chunks(1000) {
+        s.write(w, &mut ids).await.unwrap();
+    }
+    let ready = s.finish().unwrap();
+    assert!(
+        ready.receipts().is_empty(),
+        "an inline body writes no record"
+    );
+    assert_eq!(ready.inline().map(|i| i.bytes().to_vec()), Some(b.clone()));
+    assert_eq!(ids.0, 0, "no record ID is drawn");
+    assert!(
+        store.recs.lock().unwrap().is_empty(),
+        "nothing reaches the store"
+    );
+    let digest = *ready.sha256();
+    let v = ready
+        .verdict(commit(), [0x5A; 16], b.len() as u64, &digest)
+        .unwrap();
+    publish(&md, &publish_req(&ctx, &put, &ready, &v))
+        .await
+        .unwrap();
+    let ver = read::<ObjectVersion>(
+        &md,
+        &ctx,
+        &ObjectVersionKey {
+            bucket: put.bucket,
+            key: put.key.clone(),
+            generation: put.generation,
+        },
+    )
+    .unwrap()
+    .record;
+    assert_eq!(ver.inline_payload, b);
+    assert!(ver.manifest_root.is_none());
+    assert_eq!(ver.payload_sha256, digest.to_vec());
+    let head = read::<ObjectHead>(
+        &md,
+        &ctx,
+        &ObjectHeadKey {
+            bucket: put.bucket,
+            key: put.key.clone(),
+        },
+    )
+    .unwrap()
+    .record;
+    assert!(head.payload_inline && head.manifest_root.is_none());
+    let page = read::<ManifestPageBody>(
+        &md,
+        &ctx,
+        &ManifestPageKey {
+            manifest: ManifestId::from_bytes([0x71; 16]).unwrap(),
+            page: 0,
+        },
+    );
+    assert!(page.is_none(), "an inline version writes no manifest page");
+
+    let pool = HostPool::new(PoolConfig {
+        slots: 8,
+        slot_bytes: 8192,
+        align: 64,
+    })
+    .unwrap();
+    let engine = GetEngine::start(
+        md.clone(),
+        Arc::clone(&store),
+        pool,
+        ReadConfig {
+            read_workers: 1,
+            verify_workers: 1,
+            decode_workers: 1,
+            depth: 4,
+            max_streams: 2,
+            readahead: 2,
+            respawn: crate::pipeline::stage::DEFAULT_RESPAWN,
+        },
+    );
+    for (range, want, check) in [
+        (None, b.clone(), PayloadCheck::DigestVerified),
+        (
+            nv_stx_types::ByteRange::new(100, 1100),
+            b[100..1100].to_vec(),
+            PayloadCheck::RecordCrcs,
+        ),
+    ] {
+        let mut read_scope = scope(2);
+        read_scope.ops = StoreOps::READ;
+        read_scope.writer_epoch = None;
+        let req = GetRequest {
+            bucket: put.bucket,
+            key: put.key.clone(),
+            version: VersionSelector::Current,
+            range: range.into(),
+        };
+        let mut g = engine
+            .get(
+                Arc::clone(&ctx),
+                &req,
+                read_scope,
+                ExecutionGeneration::new(1).unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(g.meta().generation, put.generation);
+        let mut got = Vec::new();
+        while let Some(item) = g.next().await {
+            got.extend_from_slice(item.unwrap().view());
+        }
+        assert_eq!(got, want, "the GET serves the inline bytes ({range:?})");
+        assert_eq!(g.payload_check(), check);
+    }
+
+    // a body of more than one record is never inline, even under begin_object
+    let two = body(5000);
+    let put2 = put_req(two.len() as u64);
+    let mut s =
+        PutSession::begin_object(&ctx, store.as_ref(), scope(2), &put2, &LIMITS, lease()).unwrap();
+    for w in two.chunks(1000) {
+        s.write(w, &mut ids).await.unwrap();
+    }
+    let ready2 = s.finish().unwrap();
+    assert!(ready2.inline().is_none());
+    assert_eq!(ready2.receipts().len(), 2);
+}
+
+/// B4 DENY (INV-IO-19): publication refuses an inline body the verdict did not match (its digest is not the
+/// verdict's), before any transaction, and writes nothing.
+#[test]
+fn deny_inline_body_without_its_verdict_publishes_nothing() {
+    let ctx = context();
+    let md = Mem::default();
+    let st = MemStore::default();
+    let b = body(4000);
+    let put = put_req(b.len() as u64);
+    let mut s = PutSession::begin_object(&ctx, &st, scope(2), &put, &LIMITS, lease()).unwrap();
+    block_on(s.write(&b, &mut Counter(0))).unwrap();
+    let ready = s.finish().unwrap();
+    assert!(ready.inline().is_some());
+    // a verdict for this commit and length whose digest is not the body's
+    let v = PermitVerdict::for_test(commit(), b.len() as u64);
+    let err = block_on(publish(&md, &publish_req(&ctx, &put, &ready, &v))).unwrap_err();
+    assert_eq!(err.code(), err::ERR_INTERNAL);
+    assert!(
+        read::<ObjectVersion>(
+            &md,
+            &ctx,
+            &ObjectVersionKey {
+                bucket: put.bucket,
+                key: put.key.clone(),
+                generation: put.generation,
+            },
+        )
+        .is_none(),
+        "nothing is published"
+    );
+}
+
 /// PRESERVE end to end, multipart (PILOT S2; the path `aws s3 cp` takes for a large object): two parts are written by
 /// the PUT session and committed by `commit_part`, the upload is completed by `complete_upload`, and the assembled
 /// object is read back through `pipeline::get` from the same stores, whole and by a range that crosses the part
@@ -950,6 +1137,7 @@ async fn preserve_complete_then_get_round_trip() {
     let limits = EngineLimits {
         record_size: MIB,
         max_inline_records: 16,
+        inline_max: 0,
     };
     let parts: [Vec<u8>; 2] = [
         body(MIN_PART_SIZE as usize),
@@ -1008,6 +1196,7 @@ async fn preserve_complete_then_get_round_trip() {
             commit_id,
             manifest_id: ManifestId::from_bytes([0x81 + n; 16]).unwrap(),
             receipts: ready.receipts(),
+            inline: None,
             etag: etag.clone(),
             committed_at_ns: now_ns as i64,
             placement_generation: 7,
@@ -1229,6 +1418,7 @@ async fn preserve_chunked_put_round_trip_one_gib() {
             commit_id: commit(),
             manifest_id,
             receipts: ready.receipts(),
+            inline: None,
             etag: b"\"e\"".to_vec(),
             committed_at_ns: 1,
             placement_generation: 1,
@@ -1389,6 +1579,7 @@ fn deny_crash_after_a_chunk_leaves_only_unreferenced_staging() {
         commit_id: commit(),
         manifest_id: ManifestId::from_bytes([0x71; 16]).unwrap(),
         receipts: ready.receipts(),
+        inline: None,
         etag: b"\"e\"".to_vec(),
         committed_at_ns: 1,
         placement_generation: 1,
@@ -1499,6 +1690,7 @@ fn deny_crash_after_a_chunk_leaves_only_unreferenced_staging() {
             commit_id: restart_commit,
             manifest_id: ManifestId::from_bytes([0x72; 16]).unwrap(),
             receipts: again.receipts(),
+            inline: None,
             etag: b"\"e\"".to_vec(),
             committed_at_ns: 1,
             placement_generation: 1,
@@ -1601,6 +1793,7 @@ async fn preserve_a_new_put_after_a_failed_chunked_put_publishes_and_reads_back(
             commit_id: commit2,
             manifest_id: ManifestId::from_bytes([0x72; 16]).unwrap(),
             receipts: ready2.receipts(),
+            inline: None,
             etag: b"\"e2\"".to_vec(),
             committed_at_ns: 2,
             placement_generation: 1,
@@ -1830,6 +2023,7 @@ fn staged_rows_of_a_chunked_put_that_never_published_retire_through_the_outbox_c
         commit_id: commit(),
         manifest_id: ManifestId::from_bytes([0x71; 16]).unwrap(),
         receipts: ready.receipts(),
+        inline: None,
         etag: b"\"e\"".to_vec(),
         committed_at_ns: 1,
         placement_generation: 1,

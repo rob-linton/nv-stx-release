@@ -70,7 +70,7 @@ use nv_stx_types::name::ObjectKey;
 use super::digest::{PIPELINE_DIGEST_ALG, pipeline_digest};
 use super::engine::{MAX_INLINE_RECORDS, PutCondition, PutRequest};
 use super::gc_handoff::{self, Handoff};
-use super::put::{PermitVerdict, RAW};
+use super::put::{InlineBody, PermitVerdict, RAW};
 use super::write::LostAt;
 
 /// The record format version of the skeleton's raw records (SEAM-04 v1).
@@ -105,6 +105,9 @@ pub struct PublishRequest<'a> {
     pub manifest_id: ManifestId,
     /// The records, in object order.
     pub receipts: &'a [DurabilityReceipt],
+    /// B4: the body carried inline in the version (`PutReady::inline`), with no records (`receipts` and `chunks` are
+    /// empty); `None` for a body written as records.
+    pub inline: Option<&'a InlineBody>,
     /// The S3 ETag bytes (at most 64), computed by the engine, never a client or plugin value: an over-long one is a
     /// wiring fault (`ERR_INTERNAL`). A caller that ever takes an ETag from elsewhere validates it first.
     pub etag: Vec<u8>,
@@ -194,9 +197,9 @@ pub struct PublicationSet {
     pub release: VersionReleaseRow,
     /// ManifestPage `0x20`, the root page.
     pub page_key: ManifestPageKey,
-    /// The SEAM-04 page bytes.
-    pub page: ManifestPageBody,
-    /// RecordDirectory `0x22`, one per record.
+    /// The SEAM-04 page bytes; `None` for an inline version (B4), which has no manifest.
+    pub page: Option<ManifestPageBody>,
+    /// RecordDirectory `0x22`, one per record (none for an inline version).
     pub directory: Vec<(RecordDirectoryKey, RecordDirectoryEntry)>,
     /// The marker the commit writes.
     pub marker: PublicationMarker,
@@ -381,6 +384,20 @@ pub(crate) fn precheck<'c>(req: &PublishRequest<'c>) -> Result<&'c BucketContext
             return Err(refuse(err::ERR_INTERNAL));
         }
     }
+    if let Some(body) = req.inline {
+        // SEAM-05 INV-IO-19: B4, an inline body is the engine's own bytes (only `PutSession::finish` builds one), and
+        // the verdict matched exactly them: the same SHA-256 and the declared length; it has no record of its own
+        if body.sha256() != req.verdict.digest()
+            || u64::try_from(body.bytes().len()).ok() != Some(req.put.len)
+            || body.bytes().is_empty()
+            || body.bytes().len() > nv_stx_metadata::value::INLINE_PAYLOAD_MAX
+            || !req.receipts.is_empty()
+            || !req.chunks.is_empty()
+        {
+            return Err(refuse(err::ERR_INTERNAL));
+        }
+        return Ok(bucket);
+    }
     let scope = req.ctx.scope();
     let lease = req.receipts.first().map(|r| r.staging_lease_id);
     for (i, r) in req.receipts.iter().enumerate() {
@@ -435,7 +452,24 @@ pub fn build(
     current: Option<&Versioned<ObjectHead>>,
 ) -> Result<PublicationSet, NvStxError> {
     precheck(req)?;
-    build_over(req, current, staged_manifest(req)?)
+    build_over(req, current, version_body(req)?)
+}
+
+/// What a version publishes its bytes as: the manifest of its records, or (B4) the bytes themselves.
+#[derive(Debug, Clone)]
+pub(crate) enum VersionBody<'a> {
+    /// A root manifest page and its RecordDirectory entries.
+    Staged(StagedManifest),
+    /// The whole object, carried in the ObjectVersion (field 22), with no manifest and no record.
+    Inline(&'a [u8]),
+}
+
+/// The body of a PUT that stages no chunks: its inline bytes, or its one leaf page (pure).
+fn version_body<'a>(req: &PublishRequest<'a>) -> Result<VersionBody<'a>, NvStxError> {
+    Ok(match req.inline {
+        Some(b) => VersionBody::Inline(b.bytes()),
+        None => VersionBody::Staged(staged_manifest(req)?),
+    })
 }
 
 /// [`build`] over the version's root manifest: a PUT's one leaf page ([`staged_manifest`]) or a chunked PUT's ASSEMBLY
@@ -443,14 +477,9 @@ pub fn build(
 fn build_over(
     req: &PublishRequest<'_>,
     current: Option<&Versioned<ObjectHead>>,
-    manifest: StagedManifest,
+    body: VersionBody<'_>,
 ) -> Result<PublicationSet, NvStxError> {
     let bucket = precheck(req)?;
-    let StagedManifest {
-        root: manifest_root,
-        page,
-        directory,
-    } = manifest;
     let facts = VersionFacts {
         ctx: req.ctx,
         bucket,
@@ -469,13 +498,7 @@ fn build_over(
         // client's checksum, which PublishRequest cannot carry
         payload_sha256: req.verdict.digest().to_vec(),
     };
-    version_rows(
-        &facts,
-        manifest_root,
-        page,
-        directory,
-        head_sequence(current)?,
-    )
+    version_rows(&facts, body, head_sequence(current)?)
 }
 
 /// R8: the version sequence the publication takes, the head revision it read (`None`: absent) and the revision the
@@ -803,15 +826,28 @@ async fn stage_chunks<Md: MetadataAuthority>(
 /// [`head_sequence`]'s values (pure).
 pub(crate) fn version_rows(
     f: &VersionFacts<'_>,
-    manifest_root: ManifestRootRef,
-    page: ManifestPageBody,
-    directory: Vec<(RecordDirectoryKey, RecordDirectoryEntry)>,
+    body: VersionBody<'_>,
     (version_seq, base_revision, head_revision): (u64, Option<u64>, u64),
 ) -> Result<PublicationSet, NvStxError> {
     let bucket = f.bucket;
     let len = f.len;
     let generation = f.generation.as_bytes().to_vec();
     let commit_id = f.commit_id.as_bytes().to_vec();
+    // SEAM-03 INV-MD-38: B4, an inline version carries its bytes and its whole-object digest, and no manifest
+    let (manifest_root, page, directory, inline_payload) = match body {
+        VersionBody::Staged(StagedManifest {
+            root,
+            page,
+            directory,
+        }) => (Some(root), Some(page), directory, Vec::new()),
+        VersionBody::Inline(bytes) => {
+            if f.payload_sha256.len() != 32 || u64::try_from(bytes.len()).ok() != Some(len) {
+                return Err(refuse(err::ERR_INTERNAL));
+            }
+            (None, None, Vec::new(), bytes.to_vec())
+        }
+    };
+    let payload_inline = !inline_payload.is_empty();
 
     let version = ObjectVersion {
         generation: generation.clone(),
@@ -822,7 +858,7 @@ pub(crate) fn version_rows(
         committed_at_ns: f.committed_at_ns,
         logical_length: len,
         etag: f.etag.to_vec(),
-        manifest_root: Some(manifest_root.clone()),
+        manifest_root: manifest_root.clone(),
         representation: Some(Representation {
             encryption_profile: bucket.encryption.id.as_bytes().to_vec(),
             pipeline_digest_alg: PIPELINE_DIGEST_ALG,
@@ -837,6 +873,7 @@ pub(crate) fn version_rows(
         binding_set_generation: 0,
         owner_principal: f.ctx.principal().principal.as_bytes().to_vec(),
         payload_sha256: f.payload_sha256.clone(),
+        inline_payload,
         // SEAM-03 INV-MD-38: R5, field 64 absent (no versioning or lock provider bound); never filler
         provider_attachment: Vec::new(),
         ..Default::default()
@@ -846,7 +883,8 @@ pub(crate) fn version_rows(
         current_kind: EntryKind::Object as i32,
         last_version_seq: version_seq,
         null_version: generation.clone(),
-        manifest_root: Some(manifest_root),
+        manifest_root,
+        payload_inline,
         summary: Some(HeadSummary {
             logical_length: len,
             etag: f.etag.to_vec(),
@@ -1002,7 +1040,7 @@ async fn attempt<T: GuardedTxn + Send>(
     req: &PublishRequest<'_>,
     head_key: &ObjectHeadKey,
     version_key: &ObjectVersionKey,
-    manifest: &StagedManifest,
+    body: &VersionBody<'_>,
     metering: Metering,
 ) -> Result<
     (
@@ -1030,14 +1068,17 @@ async fn attempt<T: GuardedTxn + Send>(
     if !g3_holds(&req.put.conditional, current.as_ref()) {
         return Err(precondition_failed());
     }
-    let set = build_over(req, current.as_ref(), manifest.clone())?;
+    let set = build_over(req, current.as_ref(), body.clone())?;
     txn.put_if_revision(&set.head_key, &set.head, set.base_revision)?;
     // SEAM-05 INV-IO-54: the version is written only where none exists (E2 expected absent), so a concurrent insert at
     // the generation conflicts and is refused on the retry, never overwritten
     txn.put_if_revision(&set.version_key, &set.version, None)?;
     txn.put_if_revision(&set.order_key, &set.order, None)?;
     txn.put_if_revision(&set.release_key, &set.release, None)?;
-    txn.put_if_revision(&set.page_key, &set.page, None)?;
+    // B4: an inline version writes no page and no directory entry; its bytes commit in the version row above
+    if let Some(page) = &set.page {
+        txn.put_if_revision(&set.page_key, page, None)?;
+    }
     for (k, v) in &set.directory {
         txn.put_if_revision(k, v, None)?;
     }
@@ -1262,9 +1303,9 @@ async fn publish_metered_paced<Md: MetadataAuthority, P: Pacer>(
     // the version's root manifest, built once: one leaf page, or (a chunked PUT) the ASSEMBLY root over chunks staged
     // here, each in its own transaction, before the version transaction begins
     let manifest = if req.chunks.is_empty() {
-        staged_manifest(req)?
+        version_body(req)?
     } else {
-        stage_chunks(md, &scope, req, bucket).await?
+        VersionBody::Staged(stage_chunks(md, &scope, req, bucket).await?)
     };
     let mut retries = 0u32;
     loop {
