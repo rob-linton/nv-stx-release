@@ -69,3 +69,603 @@ schema = "nv-stx.evidence.run.v1"
 reason = "unpublished run record, not evidence: runner output kept beside the window README, which reports the result but publishes no run record; ct_ids names CT-MD-39 and this file is not evidence for it, a claim needs a published run; the record was never published (secrets_removed false); check-secrets clean (5 November 2026)"
 until  = "permanent while the file is kept: a claim needs a published run; the entry goes with the file. Digest pinned in the run's README.md L82"
 sha256 = "e9819ef01081ef94d33f200e77a4d31f73c2a066c32b15ec0394d8c602ad58c6"
+
+# Bench output committed as `.json` with no run record listing it, in 11 run directories of 7 November 2026. The train's
+# pilot steps did not run `evidence validate`, so these reached main (8 November 2026). Each entry is pinned, so an edit
+# to the file voids it; a run record that lists the file (path and sha256), or a rename to `.json.raw`, retires it.
+
+# d36-cp014-fanout-default4-arm64-20261107 (#1256)
+
+[[exempt]]
+path   = "evidence/runs/d36-cp014-fanout-default4-arm64-20261107/run/n1a/matrix.json"
+schema = "nv-stx2.bench.minio-matrix.v1"
+reason = "bench output (nv-stx2.bench.minio-matrix.v1), not a SEAM-01 record; #1256"
+until  = "a run record lists it, or it becomes .json.raw"
+sha256 = "26e7c106bc0a955a8cb08306694b87f72219210beb3c752e48729218cb046e9a"
+
+[[exempt]]
+path   = "evidence/runs/d36-cp014-fanout-default4-arm64-20261107/run/n1b/matrix.json"
+schema = "nv-stx2.bench.minio-matrix.v1"
+reason = "bench output (nv-stx2.bench.minio-matrix.v1), not a SEAM-01 record; #1256"
+until  = "a run record lists it, or it becomes .json.raw"
+sha256 = "3af9657f040636df2b668545032630cbf8aa91a629bf60c006e036ecc3d5821e"
+
+[[exempt]]
+path   = "evidence/runs/d36-cp014-fanout-default4-arm64-20261107/run/n4a/matrix.json"
+schema = "nv-stx2.bench.minio-matrix.v1"
+reason = "bench output (nv-stx2.bench.minio-matrix.v1), not a SEAM-01 record; #1256"
+until  = "a run record lists it, or it becomes .json.raw"
+sha256 = "ef87f320a979da9d49524db3be8d25df32568a81eff29fb207f73a9aef852721"
+
+[[exempt]]
+path   = "evidence/runs/d36-cp014-fanout-default4-arm64-20261107/run/n4b/matrix.json"
+schema = "nv-stx2.bench.minio-matrix.v1"
+reason = "bench output (nv-stx2.bench.minio-matrix.v1), not a SEAM-01 record; #1256"
+until  = "a run record lists it, or it becomes .json.raw"
+sha256 = "15f110fa92651f4748bb70b4a08988d439d76ff2445e92f04140b35c49748bf3"
+
+[[exempt]]
+path   = "evidence/runs/d36-cp014-fanout-default4-arm64-20261107/run/warm/matrix.json"
+schema = "nv-stx2.bench.minio-matrix.v1"
+reason = "bench output (nv-stx2.bench.minio-matrix.v1), not a SEAM-01 record; #1256"
+until  = "a run record lists it, or it becomes .json.raw"
+sha256 = "fc182900d0fc8808d5361976cb1659076cda8b19fe6728e5d553c195e4a08051"
+
+# d36-cp014-fanout-n34-and-1m-p99-probe-gp3-20261107 (#1236)
+
+[[exempt]]
+path   = "evidence/runs/d36-cp014-fanout-n34-and-1m-p99-probe-gp3-20261107/n2a/matrix.json"
+schema = "nv-stx2.bench.minio-matrix.v1"
+reason = "bench output (nv-stx2.bench.minio-matrix.v1), not a SEAM-01 record; #1236"
+until  = "a run record lists it, or it becomes .json.raw"
+sha256 = "b5db2eaa67306dc4447ab318b46a11a1e5af2253206a8d240729b055d1ad26f1"
+
+[[exempt]]
+path   = "evidence/runs/d36-cp014-fanout-n34-and-1m-p99-probe-gp3-20261107/n2b/matrix.json"
+schema = "nv-stx2.bench.minio-matrix.v1"
+reason = "bench output (nv-stx2.bench.minio-matrix.v1), not a SEAM-01 record; #1236"
+until  = "a run record lists it, or it becomes .json.raw"
+sha256 = "4c647479e779afafdfe62bc21735ecaf037dd6f826dd7c4fc72591bc01e3bbb9"
+
+[[exempt]]
+path   = "evidence/runs/d36-cp014-fanout-n34-and-1m-p99-probe-gp3-20261107/n3a/matrix.json"
+schema = "nv-stx2.bench.minio-matrix.v1"
+reason = "bench output (nv-stx2.bench.minio-matrix.v1), not a SEAM-01 record; #1236"
+until  = "a run record lists it, or it becomes .json.raw"
+sha256 = "069cce24174ef3e362aa9cc489923b5017715910eaad271b406eec6bf3958556"
+
+[[exempt]]
+path   = "evidence/runs/d36-cp014-fanout-n34-and-1m-p99-probe-gp3-20261107/n3b/matrix.json"
+schema = "nv-stx2.bench.minio-matrix.v1"
+reason = "bench output (nv-stx2.bench.minio-matrix.v1), not a SEAM-01 record; #1236"
+until  = "a run record lists it, or it becomes .json.raw"
+sha256 = "c4369eaa93a1fa3a35666da9c38d00c8b3d51b334768fb5bc46f27b88d2bd698"
+
+[[exempt]]
+path   = "evidence/runs/d36-cp014-fanout-n34-and-1m-p99-probe-gp3-20261107/n4a/matrix.json"
+schema = "nv-stx2.bench.minio-matrix.v1"
+reason = "bench output (nv-stx2.bench.minio-matrix.v1), not a SEAM-01 record; #1236"
+until  = "a run record lists it, or it becomes .json.raw"
+sha256 = "adbde8cfbd61b1ac64bb742b1ff99f7c48eb40d4a5f81a3f588c0c65603bd2a5"
+
+[[exempt]]
+path   = "evidence/runs/d36-cp014-fanout-n34-and-1m-p99-probe-gp3-20261107/n4b/matrix.json"
+schema = "nv-stx2.bench.minio-matrix.v1"
+reason = "bench output (nv-stx2.bench.minio-matrix.v1), not a SEAM-01 record; #1236"
+until  = "a run record lists it, or it becomes .json.raw"
+sha256 = "5cc68a5519fc0b7fca13666724e8f695d86b17714edba45881a77140cb58dbfe"
+
+[[exempt]]
+path   = "evidence/runs/d36-cp014-fanout-n34-and-1m-p99-probe-gp3-20261107/sm1/matrix.json"
+schema = "nv-stx2.bench.minio-matrix.v1"
+reason = "bench output (nv-stx2.bench.minio-matrix.v1), not a SEAM-01 record; #1236"
+until  = "a run record lists it, or it becomes .json.raw"
+sha256 = "98a75f1d23d87e9837f744b85417244eed2da355bec8d8c25f63f07e435fc0a1"
+
+[[exempt]]
+path   = "evidence/runs/d36-cp014-fanout-n34-and-1m-p99-probe-gp3-20261107/sm2/matrix.json"
+schema = "nv-stx2.bench.minio-matrix.v1"
+reason = "bench output (nv-stx2.bench.minio-matrix.v1), not a SEAM-01 record; #1236"
+until  = "a run record lists it, or it becomes .json.raw"
+sha256 = "38fe482dd10c010b4d816a92508e5a2a4fdc42d12c6a2aa6562a3fdacd9c9052"
+
+[[exempt]]
+path   = "evidence/runs/d36-cp014-fanout-n34-and-1m-p99-probe-gp3-20261107/sq1/matrix.json"
+schema = "nv-stx2.bench.minio-matrix.v1"
+reason = "bench output (nv-stx2.bench.minio-matrix.v1), not a SEAM-01 record; #1236"
+until  = "a run record lists it, or it becomes .json.raw"
+sha256 = "97152225e811ec8df9e160bfd924232fd5f331d0e8610beaea4b7809e0bffc0d"
+
+[[exempt]]
+path   = "evidence/runs/d36-cp014-fanout-n34-and-1m-p99-probe-gp3-20261107/sq2/matrix.json"
+schema = "nv-stx2.bench.minio-matrix.v1"
+reason = "bench output (nv-stx2.bench.minio-matrix.v1), not a SEAM-01 record; #1236"
+until  = "a run record lists it, or it becomes .json.raw"
+sha256 = "906a311cfadcb4e3ba40f6d6efc7952ddfc3d812cbbe0eeb03c07427fa823cad"
+
+[[exempt]]
+path   = "evidence/runs/d36-cp014-fanout-n34-and-1m-p99-probe-gp3-20261107/warm/matrix.json"
+schema = "nv-stx2.bench.minio-matrix.v1"
+reason = "bench output (nv-stx2.bench.minio-matrix.v1), not a SEAM-01 record; #1236"
+until  = "a run record lists it, or it becomes .json.raw"
+sha256 = "55fa81caa6a34e35f745560da237ced1186ff664fce3986d8c3a895a6e16070e"
+
+# d36-cp014-fanout-prezero1m-ab-gp3-20261107 (#1236)
+
+[[exempt]]
+path   = "evidence/runs/d36-cp014-fanout-prezero1m-ab-gp3-20261107/m1/matrix.json"
+schema = "nv-stx2.bench.minio-matrix.v1"
+reason = "bench output (nv-stx2.bench.minio-matrix.v1), not a SEAM-01 record; #1236"
+until  = "a run record lists it, or it becomes .json.raw"
+sha256 = "ee9d2d7526328fd64054381a8728a1546972e0b3e8872363e89d686d65171843"
+
+[[exempt]]
+path   = "evidence/runs/d36-cp014-fanout-prezero1m-ab-gp3-20261107/m2/matrix.json"
+schema = "nv-stx2.bench.minio-matrix.v1"
+reason = "bench output (nv-stx2.bench.minio-matrix.v1), not a SEAM-01 record; #1236"
+until  = "a run record lists it, or it becomes .json.raw"
+sha256 = "23eae53092366151d612cf59fe143d34bfaeffc68459e11572dbcfeae4828e21"
+
+[[exempt]]
+path   = "evidence/runs/d36-cp014-fanout-prezero1m-ab-gp3-20261107/n1a/matrix.json"
+schema = "nv-stx2.bench.minio-matrix.v1"
+reason = "bench output (nv-stx2.bench.minio-matrix.v1), not a SEAM-01 record; #1236"
+until  = "a run record lists it, or it becomes .json.raw"
+sha256 = "a79943ebc2ac721e92b4ded69d4515cd401930b046ec8d87917a856de0af5035"
+
+[[exempt]]
+path   = "evidence/runs/d36-cp014-fanout-prezero1m-ab-gp3-20261107/n1b/matrix.json"
+schema = "nv-stx2.bench.minio-matrix.v1"
+reason = "bench output (nv-stx2.bench.minio-matrix.v1), not a SEAM-01 record; #1236"
+until  = "a run record lists it, or it becomes .json.raw"
+sha256 = "e3f5415484a14554b02d2ade612b5fa53781b1a194746ab7b77368ce288cb2d5"
+
+[[exempt]]
+path   = "evidence/runs/d36-cp014-fanout-prezero1m-ab-gp3-20261107/n2a/matrix.json"
+schema = "nv-stx2.bench.minio-matrix.v1"
+reason = "bench output (nv-stx2.bench.minio-matrix.v1), not a SEAM-01 record; #1236"
+until  = "a run record lists it, or it becomes .json.raw"
+sha256 = "5c95f27038caeebf563f847207bed6c3e0217bc04af42a98e85ea0a7daa7a114"
+
+[[exempt]]
+path   = "evidence/runs/d36-cp014-fanout-prezero1m-ab-gp3-20261107/n2b/matrix.json"
+schema = "nv-stx2.bench.minio-matrix.v1"
+reason = "bench output (nv-stx2.bench.minio-matrix.v1), not a SEAM-01 record; #1236"
+until  = "a run record lists it, or it becomes .json.raw"
+sha256 = "ca24bbb2cb02a60ed2b91222eecb2cbdb7db17f34c6357ba977d4b73fe2dca09"
+
+[[exempt]]
+path   = "evidence/runs/d36-cp014-fanout-prezero1m-ab-gp3-20261107/splitn1/matrix.json"
+schema = "nv-stx2.bench.minio-matrix.v1"
+reason = "bench output (nv-stx2.bench.minio-matrix.v1), not a SEAM-01 record; #1236"
+until  = "a run record lists it, or it becomes .json.raw"
+sha256 = "5a82f8003d9016394ce7d610227f65654c6815df40d4e463f381d4e9b6609d23"
+
+[[exempt]]
+path   = "evidence/runs/d36-cp014-fanout-prezero1m-ab-gp3-20261107/splitn2/matrix.json"
+schema = "nv-stx2.bench.minio-matrix.v1"
+reason = "bench output (nv-stx2.bench.minio-matrix.v1), not a SEAM-01 record; #1236"
+until  = "a run record lists it, or it becomes .json.raw"
+sha256 = "bab055eb0e59b13c42b9fac9cc4ac0bef013b702b3228bc379fb27b22af97999"
+
+[[exempt]]
+path   = "evidence/runs/d36-cp014-fanout-prezero1m-ab-gp3-20261107/warm/matrix.json"
+schema = "nv-stx2.bench.minio-matrix.v1"
+reason = "bench output (nv-stx2.bench.minio-matrix.v1), not a SEAM-01 record; #1236"
+until  = "a run record lists it, or it becomes .json.raw"
+sha256 = "3175afe82f756e66aa91f1d3ab41e9dff014f660d5d1c9c9049de0d6db8ca00e"
+
+[[exempt]]
+path   = "evidence/runs/d36-cp014-fanout-prezero1m-ab-gp3-20261107/z1/matrix.json"
+schema = "nv-stx2.bench.minio-matrix.v1"
+reason = "bench output (nv-stx2.bench.minio-matrix.v1), not a SEAM-01 record; #1236"
+until  = "a run record lists it, or it becomes .json.raw"
+sha256 = "43e42f102f6acd7b61d75232d5b9c5fb2d216e5ef35fa621256018085e8c06c1"
+
+[[exempt]]
+path   = "evidence/runs/d36-cp014-fanout-prezero1m-ab-gp3-20261107/z2/matrix.json"
+schema = "nv-stx2.bench.minio-matrix.v1"
+reason = "bench output (nv-stx2.bench.minio-matrix.v1), not a SEAM-01 record; #1236"
+until  = "a run record lists it, or it becomes .json.raw"
+sha256 = "2342a77c7343ac5ef3fbd50c3d0c763b85426f7ae27d9bb401bbc73ed27702f9"
+
+# d36-cp014-prezero-ab-gp3-20261107 (#1221)
+
+[[exempt]]
+path   = "evidence/runs/d36-cp014-prezero-ab-gp3-20261107/m1/matrix.json"
+schema = "nv-stx2.bench.minio-matrix.v1"
+reason = "bench output (nv-stx2.bench.minio-matrix.v1), not a SEAM-01 record; #1221"
+until  = "a run record lists it, or it becomes .json.raw"
+sha256 = "a6c973f3e109601ac686f93f7056770f8c61859d1061230a97dde0489df79de5"
+
+[[exempt]]
+path   = "evidence/runs/d36-cp014-prezero-ab-gp3-20261107/m2/matrix.json"
+schema = "nv-stx2.bench.minio-matrix.v1"
+reason = "bench output (nv-stx2.bench.minio-matrix.v1), not a SEAM-01 record; #1221"
+until  = "a run record lists it, or it becomes .json.raw"
+sha256 = "4b39f9f568526ae868aa642fbdc5d16cc6687877365c2b7c6ff86c5463ce7076"
+
+[[exempt]]
+path   = "evidence/runs/d36-cp014-prezero-ab-gp3-20261107/splitm-1MiBput1/matrix.json"
+schema = "nv-stx2.bench.minio-matrix.v1"
+reason = "bench output (nv-stx2.bench.minio-matrix.v1), not a SEAM-01 record; #1221"
+until  = "a run record lists it, or it becomes .json.raw"
+sha256 = "0f0aaf726eaf90cc4dcb68ff815eb1773e35afa562ddbfa01c89717ff8b81f1d"
+
+[[exempt]]
+path   = "evidence/runs/d36-cp014-prezero-ab-gp3-20261107/splitm-64KiBput1/matrix.json"
+schema = "nv-stx2.bench.minio-matrix.v1"
+reason = "bench output (nv-stx2.bench.minio-matrix.v1), not a SEAM-01 record; #1221"
+until  = "a run record lists it, or it becomes .json.raw"
+sha256 = "f384fbd07d9259a4060de2180a57d3b1eb9fe22ae248a0678011c70925be20f5"
+
+[[exempt]]
+path   = "evidence/runs/d36-cp014-prezero-ab-gp3-20261107/splitm-64KiBput32/matrix.json"
+schema = "nv-stx2.bench.minio-matrix.v1"
+reason = "bench output (nv-stx2.bench.minio-matrix.v1), not a SEAM-01 record; #1221"
+until  = "a run record lists it, or it becomes .json.raw"
+sha256 = "3e693ad66d2b5c9f9154b590013b498fe8c67b41a156309771a475c1f3c09a56"
+
+[[exempt]]
+path   = "evidence/runs/d36-cp014-prezero-ab-gp3-20261107/splitz-1MiBput1/matrix.json"
+schema = "nv-stx2.bench.minio-matrix.v1"
+reason = "bench output (nv-stx2.bench.minio-matrix.v1), not a SEAM-01 record; #1221"
+until  = "a run record lists it, or it becomes .json.raw"
+sha256 = "c8327ec6a6360718c7f9ce6af517bb5baa17dba6b6574440969528d8387bb674"
+
+[[exempt]]
+path   = "evidence/runs/d36-cp014-prezero-ab-gp3-20261107/splitz-64KiBput1/matrix.json"
+schema = "nv-stx2.bench.minio-matrix.v1"
+reason = "bench output (nv-stx2.bench.minio-matrix.v1), not a SEAM-01 record; #1221"
+until  = "a run record lists it, or it becomes .json.raw"
+sha256 = "f876b3aba88fd00534a139ef3f9f46f2587592f49993074dfa1f436f3a406c81"
+
+[[exempt]]
+path   = "evidence/runs/d36-cp014-prezero-ab-gp3-20261107/splitz-64KiBput32/matrix.json"
+schema = "nv-stx2.bench.minio-matrix.v1"
+reason = "bench output (nv-stx2.bench.minio-matrix.v1), not a SEAM-01 record; #1221"
+until  = "a run record lists it, or it becomes .json.raw"
+sha256 = "f1f10f22035c0bb939a90efd6b6a0cf3323a1eed2c2ad039a2c1774f16d355dd"
+
+[[exempt]]
+path   = "evidence/runs/d36-cp014-prezero-ab-gp3-20261107/z1/matrix.json"
+schema = "nv-stx2.bench.minio-matrix.v1"
+reason = "bench output (nv-stx2.bench.minio-matrix.v1), not a SEAM-01 record; #1221"
+until  = "a run record lists it, or it becomes .json.raw"
+sha256 = "8c1981d824ddd24c862a8f1628c31c03a3c6e909ae5908d6b9e798b67a3fae6d"
+
+[[exempt]]
+path   = "evidence/runs/d36-cp014-prezero-ab-gp3-20261107/z2/matrix.json"
+schema = "nv-stx2.bench.minio-matrix.v1"
+reason = "bench output (nv-stx2.bench.minio-matrix.v1), not a SEAM-01 record; #1221"
+until  = "a run record lists it, or it becomes .json.raw"
+sha256 = "9ba839b2547f8c066394d107c5d7c335fa361d7dc36dc4ccceab48053c8879ac"
+
+# d36-cp014-zero-step-cap-ab-gp3-20261107 (#1256)
+
+[[exempt]]
+path   = "evidence/runs/d36-cp014-zero-step-cap-ab-gp3-20261107/run/warm/matrix.json"
+schema = "nv-stx2.bench.minio-matrix.v1"
+reason = "bench output (nv-stx2.bench.minio-matrix.v1), not a SEAM-01 record; #1256"
+until  = "a run record lists it, or it becomes .json.raw"
+sha256 = "bdcc6ea31461d203d059e46e4a1f53cd748a7992f92ace280ff5da98d85457dd"
+
+[[exempt]]
+path   = "evidence/runs/d36-cp014-zero-step-cap-ab-gp3-20261107/run/z64a-1m/matrix.json"
+schema = "nv-stx2.bench.minio-matrix.v1"
+reason = "bench output (nv-stx2.bench.minio-matrix.v1), not a SEAM-01 record; #1256"
+until  = "a run record lists it, or it becomes .json.raw"
+sha256 = "d9667d6560a3325e6aca8e1bd327073cb9c79c0b08ec89cf4daa844b86b3e36d"
+
+[[exempt]]
+path   = "evidence/runs/d36-cp014-zero-step-cap-ab-gp3-20261107/run/z64a-64k/matrix.json"
+schema = "nv-stx2.bench.minio-matrix.v1"
+reason = "bench output (nv-stx2.bench.minio-matrix.v1), not a SEAM-01 record; #1256"
+until  = "a run record lists it, or it becomes .json.raw"
+sha256 = "3b8aa4f2bf9e5c0d343e0be802edb587af6be8c0f13980711d21a9e0047562ec"
+
+[[exempt]]
+path   = "evidence/runs/d36-cp014-zero-step-cap-ab-gp3-20261107/run/z64a-64m/matrix.json"
+schema = "nv-stx2.bench.minio-matrix.v1"
+reason = "bench output (nv-stx2.bench.minio-matrix.v1), not a SEAM-01 record; #1256"
+until  = "a run record lists it, or it becomes .json.raw"
+sha256 = "ca7329c363edad2feb0d3804cfb75c57099728bc30c8839cf00ffc0173d70531"
+
+[[exempt]]
+path   = "evidence/runs/d36-cp014-zero-step-cap-ab-gp3-20261107/run/z64b-1m/matrix.json"
+schema = "nv-stx2.bench.minio-matrix.v1"
+reason = "bench output (nv-stx2.bench.minio-matrix.v1), not a SEAM-01 record; #1256"
+until  = "a run record lists it, or it becomes .json.raw"
+sha256 = "7efb4206274c02a7caed9f26efdfed649bbb735ca6af3d0c6430b11f91b8c228"
+
+[[exempt]]
+path   = "evidence/runs/d36-cp014-zero-step-cap-ab-gp3-20261107/run/z64b-64k/matrix.json"
+schema = "nv-stx2.bench.minio-matrix.v1"
+reason = "bench output (nv-stx2.bench.minio-matrix.v1), not a SEAM-01 record; #1256"
+until  = "a run record lists it, or it becomes .json.raw"
+sha256 = "d34f90bc2711796b81ec5ead399e17bbccbe2e0ad3da82d5f6aff3719c4a006a"
+
+[[exempt]]
+path   = "evidence/runs/d36-cp014-zero-step-cap-ab-gp3-20261107/run/z64b-64m/matrix.json"
+schema = "nv-stx2.bench.minio-matrix.v1"
+reason = "bench output (nv-stx2.bench.minio-matrix.v1), not a SEAM-01 record; #1256"
+until  = "a run record lists it, or it becomes .json.raw"
+sha256 = "a831ae55d1a9979679b20215873357e92e88d57bb0edbb69925bd1aafd4a3696"
+
+[[exempt]]
+path   = "evidence/runs/d36-cp014-zero-step-cap-ab-gp3-20261107/run/z8a-1m/matrix.json"
+schema = "nv-stx2.bench.minio-matrix.v1"
+reason = "bench output (nv-stx2.bench.minio-matrix.v1), not a SEAM-01 record; #1256"
+until  = "a run record lists it, or it becomes .json.raw"
+sha256 = "0542ec3e5e5fa895fe7dfc2fbd259c110a697f70a012a1afcc2a48b6cbe0208b"
+
+[[exempt]]
+path   = "evidence/runs/d36-cp014-zero-step-cap-ab-gp3-20261107/run/z8a-64k/matrix.json"
+schema = "nv-stx2.bench.minio-matrix.v1"
+reason = "bench output (nv-stx2.bench.minio-matrix.v1), not a SEAM-01 record; #1256"
+until  = "a run record lists it, or it becomes .json.raw"
+sha256 = "daf7f3ac4fac99b0a766cdc8c9b58cbb0b8f01e986d7b999b820177a6ef60c4e"
+
+[[exempt]]
+path   = "evidence/runs/d36-cp014-zero-step-cap-ab-gp3-20261107/run/z8a-64m/matrix.json"
+schema = "nv-stx2.bench.minio-matrix.v1"
+reason = "bench output (nv-stx2.bench.minio-matrix.v1), not a SEAM-01 record; #1256"
+until  = "a run record lists it, or it becomes .json.raw"
+sha256 = "fba7e4c118875efd7b4cba995b3147bafe6804dae668cf6964bb270618c97f8a"
+
+[[exempt]]
+path   = "evidence/runs/d36-cp014-zero-step-cap-ab-gp3-20261107/run/z8b-1m/matrix.json"
+schema = "nv-stx2.bench.minio-matrix.v1"
+reason = "bench output (nv-stx2.bench.minio-matrix.v1), not a SEAM-01 record; #1256"
+until  = "a run record lists it, or it becomes .json.raw"
+sha256 = "b429fb558e0882db725d140f516a3d9468c9b536a6992321f0d9f2378fa6a990"
+
+[[exempt]]
+path   = "evidence/runs/d36-cp014-zero-step-cap-ab-gp3-20261107/run/z8b-64k/matrix.json"
+schema = "nv-stx2.bench.minio-matrix.v1"
+reason = "bench output (nv-stx2.bench.minio-matrix.v1), not a SEAM-01 record; #1256"
+until  = "a run record lists it, or it becomes .json.raw"
+sha256 = "c8b9d9badff4a18da50dfd34db34ce9b6037bd2a7a325821f5b3554447b08716"
+
+[[exempt]]
+path   = "evidence/runs/d36-cp014-zero-step-cap-ab-gp3-20261107/run/z8b-64m/matrix.json"
+schema = "nv-stx2.bench.minio-matrix.v1"
+reason = "bench output (nv-stx2.bench.minio-matrix.v1), not a SEAM-01 record; #1256"
+until  = "a run record lists it, or it becomes .json.raw"
+sha256 = "95b2c4a7c48233bed47aac9a2400626747243a16cf15d65a8fd792d5bfc8be6e"
+
+# d36-fdatasync-prealloc-probe-20261107 (#1221)
+
+[[exempt]]
+path   = "evidence/runs/d36-fdatasync-prealloc-probe-20261107/fsp01-xfs/attempt-1-result.json"
+schema = "nv-stx.m0.card-guard.result.v1"
+reason = "bench output (nv-stx.m0.card-guard.result.v1), not a SEAM-01 record; #1221"
+until  = "a run record lists it, or it becomes .json.raw"
+sha256 = "6746ba5931865cb3cbc7b511f296b711f369f5eab53530ec185e69470b866a70"
+
+[[exempt]]
+path   = "evidence/runs/d36-fdatasync-prealloc-probe-20261107/fsp01-xfs/attempt-2-result.json"
+schema = "nv-stx.m0.card-guard.result.v1"
+reason = "bench output (nv-stx.m0.card-guard.result.v1), not a SEAM-01 record; #1221"
+until  = "a run record lists it, or it becomes .json.raw"
+sha256 = "6000fe0bbcc2b2bff636c0f03bb40a861009e795351ae1005b25072bbefe89ce"
+
+[[exempt]]
+path   = "evidence/runs/d36-fdatasync-prealloc-probe-20261107/fsp01-xfs/result.json"
+schema = "nv-stx.m0.card-guard.result.v1"
+reason = "bench output (nv-stx.m0.card-guard.result.v1), not a SEAM-01 record; #1221"
+until  = "a run record lists it, or it becomes .json.raw"
+sha256 = "f5de3fc8159b4db363ca4054b97611a28cae1373cac7f291664d58bc5bf49e31"
+
+[[exempt]]
+path   = "evidence/runs/d36-fdatasync-prealloc-probe-20261107/scripts/def-prealloc.json"
+schema = "nv-stx.m0.card-guard.run-definition.v1"
+reason = "bench output (nv-stx.m0.card-guard.run-definition.v1), not a SEAM-01 record; #1221"
+until  = "a run record lists it, or it becomes .json.raw"
+sha256 = "a4b296c3ea583e23ec7fd7b677450cea53d6a2edd0003c1855afbed480f39964"
+
+# d36-put-one-sync-ab-gp3-20261107 (#1221)
+
+[[exempt]]
+path   = "evidence/runs/d36-put-one-sync-ab-gp3-20261107/m1/matrix.json"
+schema = "nv-stx2.bench.minio-matrix.v1"
+reason = "bench output (nv-stx2.bench.minio-matrix.v1), not a SEAM-01 record; #1221"
+until  = "a run record lists it, or it becomes .json.raw"
+sha256 = "46874a37a54b6bf8dfd7bb851f899fbb06117d3703af5323c971fa40105da9fc"
+
+[[exempt]]
+path   = "evidence/runs/d36-put-one-sync-ab-gp3-20261107/m2/matrix.json"
+schema = "nv-stx2.bench.minio-matrix.v1"
+reason = "bench output (nv-stx2.bench.minio-matrix.v1), not a SEAM-01 record; #1221"
+until  = "a run record lists it, or it becomes .json.raw"
+sha256 = "5ddd128ea9f48bc5be52135e314c5a73f7d4e54877898769ac3b6221bf1ac44f"
+
+[[exempt]]
+path   = "evidence/runs/d36-put-one-sync-ab-gp3-20261107/o1/matrix.json"
+schema = "nv-stx2.bench.minio-matrix.v1"
+reason = "bench output (nv-stx2.bench.minio-matrix.v1), not a SEAM-01 record; #1221"
+until  = "a run record lists it, or it becomes .json.raw"
+sha256 = "c6cad1ab4f407c411f242e7e04957f015d20f6f60e80f4bff7246ecfa983946e"
+
+[[exempt]]
+path   = "evidence/runs/d36-put-one-sync-ab-gp3-20261107/o2/matrix.json"
+schema = "nv-stx2.bench.minio-matrix.v1"
+reason = "bench output (nv-stx2.bench.minio-matrix.v1), not a SEAM-01 record; #1221"
+until  = "a run record lists it, or it becomes .json.raw"
+sha256 = "0908484385d87a4cc434ade2b10ec442955d99c71aa69cc2555291e3aba77d37"
+
+[[exempt]]
+path   = "evidence/runs/d36-put-one-sync-ab-gp3-20261107/p-1MiBput1/matrix.json"
+schema = "nv-stx2.bench.minio-matrix.v1"
+reason = "bench output (nv-stx2.bench.minio-matrix.v1), not a SEAM-01 record; #1221"
+until  = "a run record lists it, or it becomes .json.raw"
+sha256 = "7bdce59dd993150ca352c968d717c4cb988a50c5a78268e6ca01e22609441783"
+
+[[exempt]]
+path   = "evidence/runs/d36-put-one-sync-ab-gp3-20261107/p-64KiBput1/matrix.json"
+schema = "nv-stx2.bench.minio-matrix.v1"
+reason = "bench output (nv-stx2.bench.minio-matrix.v1), not a SEAM-01 record; #1221"
+until  = "a run record lists it, or it becomes .json.raw"
+sha256 = "63c5678c80e85018e880b1d39514e0d76cf1f319b84a29696de370758003f6b3"
+
+[[exempt]]
+path   = "evidence/runs/d36-put-one-sync-ab-gp3-20261107/splitm-64MiBput1/matrix.json"
+schema = "nv-stx2.bench.minio-matrix.v1"
+reason = "bench output (nv-stx2.bench.minio-matrix.v1), not a SEAM-01 record; #1221"
+until  = "a run record lists it, or it becomes .json.raw"
+sha256 = "649b23da1bafbfb529fc7f11ea4ee7ddd6123e3523490a31c35f1ab21b904bbb"
+
+[[exempt]]
+path   = "evidence/runs/d36-put-one-sync-ab-gp3-20261107/splito-64MiBput1/matrix.json"
+schema = "nv-stx2.bench.minio-matrix.v1"
+reason = "bench output (nv-stx2.bench.minio-matrix.v1), not a SEAM-01 record; #1221"
+until  = "a run record lists it, or it becomes .json.raw"
+sha256 = "12ebd72d16fa92d697248147879adb48968978bb2e29e36016b679cf4b4729c1"
+
+# d37-keylayout-proto-ab-x86-2-20261107 (#1277)
+
+[[exempt]]
+path   = "evidence/runs/d37-keylayout-proto-ab-x86-2-20261107/raw/r1A-64KiB-put-c32.regions.json"
+schema = ""
+reason = "bench output (no schema), not a SEAM-01 record; #1277"
+until  = "a run record lists it, or it becomes .json.raw"
+sha256 = "b9fb22694342fda3116bccfa28a887a54c59bab58739bed4ed61584a410f87df"
+
+[[exempt]]
+path   = "evidence/runs/d37-keylayout-proto-ab-x86-2-20261107/raw/r1B-64KiB-put-c32.regions.json"
+schema = ""
+reason = "bench output (no schema), not a SEAM-01 record; #1277"
+until  = "a run record lists it, or it becomes .json.raw"
+sha256 = "aaefb21631f23a5b74d7794f9aef48b642fe9a62643349aee44e1254594a8626"
+
+[[exempt]]
+path   = "evidence/runs/d37-keylayout-proto-ab-x86-2-20261107/raw/r2A-64KiB-put-c32.regions.json"
+schema = ""
+reason = "bench output (no schema), not a SEAM-01 record; #1277"
+until  = "a run record lists it, or it becomes .json.raw"
+sha256 = "9d1ce1d218ff2850014359450cff80aca2b6cdb96c90381bec167c5e39f9b2e2"
+
+[[exempt]]
+path   = "evidence/runs/d37-keylayout-proto-ab-x86-2-20261107/raw/r2B-64KiB-put-c32.regions.json"
+schema = ""
+reason = "bench output (no schema), not a SEAM-01 record; #1277"
+until  = "a run record lists it, or it becomes .json.raw"
+sha256 = "65fd9928431334d6e4ad1528714f1ebea59415f0740c8e5fabc4ca7a8c80c223"
+
+# s6-9-trailer-end-window-ab-x86-20261107 (#1226)
+
+[[exempt]]
+path   = "evidence/runs/s6-9-trailer-end-window-ab-x86-20261107/pr-x86tr-20261107T1603Z/a1/matrix.json"
+schema = "nv-stx2.bench.minio-matrix.v1"
+reason = "bench output (nv-stx2.bench.minio-matrix.v1), not a SEAM-01 record; #1226"
+until  = "a run record lists it, or it becomes .json.raw"
+sha256 = "ef147f1e0792fe0c014808996c234f6b17b25665dcd40d883ed5ce2ced5d90d0"
+
+[[exempt]]
+path   = "evidence/runs/s6-9-trailer-end-window-ab-x86-20261107/pr-x86tr-20261107T1603Z/a2/matrix.json"
+schema = "nv-stx2.bench.minio-matrix.v1"
+reason = "bench output (nv-stx2.bench.minio-matrix.v1), not a SEAM-01 record; #1226"
+until  = "a run record lists it, or it becomes .json.raw"
+sha256 = "7cd55365464607fe2fa5413b5eed66ceb9b211eeb1794605ab76a1830d772057"
+
+[[exempt]]
+path   = "evidence/runs/s6-9-trailer-end-window-ab-x86-20261107/pr-x86tr-20261107T1603Z/b1/matrix.json"
+schema = "nv-stx2.bench.minio-matrix.v1"
+reason = "bench output (nv-stx2.bench.minio-matrix.v1), not a SEAM-01 record; #1226"
+until  = "a run record lists it, or it becomes .json.raw"
+sha256 = "5c79b37ddd19d5ec6d1b742706e15a50d6545271092e45a99588e3c278300ae3"
+
+[[exempt]]
+path   = "evidence/runs/s6-9-trailer-end-window-ab-x86-20261107/pr-x86tr-20261107T1603Z/b2/matrix.json"
+schema = "nv-stx2.bench.minio-matrix.v1"
+reason = "bench output (nv-stx2.bench.minio-matrix.v1), not a SEAM-01 record; #1226"
+until  = "a run record lists it, or it becomes .json.raw"
+sha256 = "59a680018d19b06d37348e1f2e8dfce0b29cdf575b8e3a21275b8a8f55033f41"
+
+# s6-9-whole-record-pieces-ab-x86-20261107 (#1226)
+
+[[exempt]]
+path   = "evidence/runs/s6-9-whole-record-pieces-ab-x86-20261107/pr-x86-20261107T1522Z/a1/matrix.json"
+schema = "nv-stx2.bench.minio-matrix.v1"
+reason = "bench output (nv-stx2.bench.minio-matrix.v1), not a SEAM-01 record; #1226"
+until  = "a run record lists it, or it becomes .json.raw"
+sha256 = "d897fcf478768bd1bfe18913b1a71e7a3fe3ab8f9247930882ebacd0caa45a96"
+
+[[exempt]]
+path   = "evidence/runs/s6-9-whole-record-pieces-ab-x86-20261107/pr-x86-20261107T1522Z/a2/matrix.json"
+schema = "nv-stx2.bench.minio-matrix.v1"
+reason = "bench output (nv-stx2.bench.minio-matrix.v1), not a SEAM-01 record; #1226"
+until  = "a run record lists it, or it becomes .json.raw"
+sha256 = "e5965270f4f2a9b83274ff8084bcbc014559a439b601c98a63542c8349f90639"
+
+[[exempt]]
+path   = "evidence/runs/s6-9-whole-record-pieces-ab-x86-20261107/pr-x86-20261107T1522Z/b1/matrix.json"
+schema = "nv-stx2.bench.minio-matrix.v1"
+reason = "bench output (nv-stx2.bench.minio-matrix.v1), not a SEAM-01 record; #1226"
+until  = "a run record lists it, or it becomes .json.raw"
+sha256 = "f9ddc6c33d738ccfdec664f174e039d5046cf898962ac974e84860d46f313ab8"
+
+[[exempt]]
+path   = "evidence/runs/s6-9-whole-record-pieces-ab-x86-20261107/pr-x86-20261107T1522Z/b2/matrix.json"
+schema = "nv-stx2.bench.minio-matrix.v1"
+reason = "bench output (nv-stx2.bench.minio-matrix.v1), not a SEAM-01 record; #1226"
+until  = "a run record lists it, or it becomes .json.raw"
+sha256 = "dda5fcc42c1fb35de3b40b924f6d49e080a4268bc970d5c08d847538c066696b"
+
+# s6-9-wire-crc-ab-x86-20261107 (#1226)
+
+[[exempt]]
+path   = "evidence/runs/s6-9-wire-crc-ab-x86-20261107/pr-x86wcrc2-20261107T1752Z/a1/matrix.json"
+schema = "nv-stx2.bench.minio-matrix.v1"
+reason = "bench output (nv-stx2.bench.minio-matrix.v1), not a SEAM-01 record; #1226"
+until  = "a run record lists it, or it becomes .json.raw"
+sha256 = "98ea73c5327cea442284c13f94e0e467ce37ccc7db42984ef80b2cccaf08abd0"
+
+[[exempt]]
+path   = "evidence/runs/s6-9-wire-crc-ab-x86-20261107/pr-x86wcrc2-20261107T1752Z/a2/matrix.json"
+schema = "nv-stx2.bench.minio-matrix.v1"
+reason = "bench output (nv-stx2.bench.minio-matrix.v1), not a SEAM-01 record; #1226"
+until  = "a run record lists it, or it becomes .json.raw"
+sha256 = "de65058acf4d8691ebba12449b55c5955622c275d9d54c8ecbeb64984ac07c4f"
+
+[[exempt]]
+path   = "evidence/runs/s6-9-wire-crc-ab-x86-20261107/pr-x86wcrc2-20261107T1752Z/b1/matrix.json"
+schema = "nv-stx2.bench.minio-matrix.v1"
+reason = "bench output (nv-stx2.bench.minio-matrix.v1), not a SEAM-01 record; #1226"
+until  = "a run record lists it, or it becomes .json.raw"
+sha256 = "73591dfa1c45ac0d4a453f01cfa84bfbbe4b886627d11e471e3793b9b3f5dea2"
+
+[[exempt]]
+path   = "evidence/runs/s6-9-wire-crc-ab-x86-20261107/pr-x86wcrc2-20261107T1752Z/b2/matrix.json"
+schema = "nv-stx2.bench.minio-matrix.v1"
+reason = "bench output (nv-stx2.bench.minio-matrix.v1), not a SEAM-01 record; #1226"
+until  = "a run record lists it, or it becomes .json.raw"
+sha256 = "9abeaa5de70243bb2d5101370822093f332fbb10a0a247273a3f975d18b30631"
+
+[[exempt]]
+path   = "evidence/runs/s6-9-wire-crc-ab-x86-20261107/wcrc-x86-20261107T1717Z/a1/matrix.json"
+schema = "nv-stx2.bench.minio-matrix.v1"
+reason = "bench output (nv-stx2.bench.minio-matrix.v1), not a SEAM-01 record; #1226"
+until  = "a run record lists it, or it becomes .json.raw"
+sha256 = "3956bbf038cba213f0124e56d1c9b2cdf2ed5438c70469f3738af9d1d9c5aa75"
+
+[[exempt]]
+path   = "evidence/runs/s6-9-wire-crc-ab-x86-20261107/wcrc-x86-20261107T1717Z/a2/matrix.json"
+schema = "nv-stx2.bench.minio-matrix.v1"
+reason = "bench output (nv-stx2.bench.minio-matrix.v1), not a SEAM-01 record; #1226"
+until  = "a run record lists it, or it becomes .json.raw"
+sha256 = "2f45f0e50463504c5ebd2635c9aa22e2e9445d91a0dfd121982a6e4c9fa8ea82"
+
+[[exempt]]
+path   = "evidence/runs/s6-9-wire-crc-ab-x86-20261107/wcrc-x86-20261107T1717Z/b1/matrix.json"
+schema = "nv-stx2.bench.minio-matrix.v1"
+reason = "bench output (nv-stx2.bench.minio-matrix.v1), not a SEAM-01 record; #1226"
+until  = "a run record lists it, or it becomes .json.raw"
+sha256 = "61f84c07d94df88e5264d4bff36dd6e3a3f8ca2b6e13635a4933cb0573ff5ccf"
+
+[[exempt]]
+path   = "evidence/runs/s6-9-wire-crc-ab-x86-20261107/wcrc-x86-20261107T1717Z/b2/matrix.json"
+schema = "nv-stx2.bench.minio-matrix.v1"
+reason = "bench output (nv-stx2.bench.minio-matrix.v1), not a SEAM-01 record; #1226"
+until  = "a run record lists it, or it becomes .json.raw"
+sha256 = "71659c87e27cf11156701f5a91837387c7689dd5bb4a637fd34fcc569e255131"
