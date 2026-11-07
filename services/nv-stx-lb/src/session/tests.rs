@@ -1390,9 +1390,10 @@ fn a_send_to_a_peer_that_never_reads_or_sends_fails_after_the_idle_budget() {
 
 #[test]
 fn the_reader_hands_each_packet_over_whole_and_exactly_sized() {
-    // (a) of the lb GET profile (XO, 7 November 2026): each packet is received into a buffer of exactly its length and
-    // handed to the session as it is (no copy, nothing kept in the reader). PRESERVE: the bytes are the bytes sent,
-    // a packet over the bound is still refused as truncated (SEAM-08 INV-RPC-28), and EOF is still Closed
+    // (a) of the lb GET profile (XO, 7 November 2026): each packet is handed to the session as it is (no copy, nothing
+    // kept in the reader). A small packet gets a buffer of exactly its length; a window-sized one a pooled buffer
+    // (the GET CPU step, XO 7 November 2026: no zero-fill, no allocation per frame). PRESERVE: the bytes are the
+    // bytes sent, a packet over the bound is still refused as truncated (SEAM-08 INV-RPC-28), and EOF is still Closed
     let (lb, st) = pair("handover");
     let bound = 100_000;
     let sock = Sock::new(lb, bound).expect("sock");
@@ -1403,14 +1404,14 @@ fn the_reader_hands_each_packet_over_whole_and_exactly_sized() {
     st.send(&vec![7u8; bound + 1]).expect("send over the bound");
     rt().block_on(async move {
         let mut sock = sock;
-        for want in [&small, &window] {
+        for (want, cap) in [(&small, small.len()), (&window, POOL_BUF)] {
             match sock.recv().await {
                 Rx::Packet(p) => {
                     assert_eq!(p.as_slice(), want.as_slice());
                     assert_eq!(
                         p.capacity(),
-                        want.len(),
-                        "a buffer of exactly the packet's length"
+                        cap,
+                        "a small packet's own buffer, or a pooled one"
                     );
                 }
                 _ => panic!("a packet"),
@@ -1420,6 +1421,55 @@ fn the_reader_hands_each_packet_over_whole_and_exactly_sized() {
         drop(st);
         assert!(matches!(sock.recv().await, Rx::Closed));
     });
+}
+
+#[test]
+fn received_frames_reuse_pooled_buffers_and_show_only_their_own_packet() {
+    // D36 GET CPU (XO, 7 November 2026). PRESERVE: a packet is received whole into a pooled buffer (no zero-fill), and
+    // the buffer its dropped Body returns is the one the next receive uses, with no new allocation. DENY: the reused
+    // buffer's frame is exactly the next, shorter packet (the earlier frame's bytes are not part of it), a packet over
+    // the bound is refused as truncated, and a buffer that is not the pool's size is not kept. A packet under
+    // POOL_MIN gets its own buffer of exactly its length, which the pool does not keep.
+    let (lb, st) = pair("pool");
+    let pool = Arc::new(RecvPool::new());
+    let first: Vec<u8> = (0..5_000u32)
+        .map(|i| u8::try_from(i % 251 + 1).expect("byte"))
+        .collect();
+    st.send(&first).expect("send");
+    let mut p = recv_frame(&lb, &pool, first.len(), POOL_BUF).expect("recv");
+    assert_eq!(&p[..], &first[..]);
+    assert_eq!(p.capacity(), POOL_BUF, "a pool-sized buffer");
+    let at = p.as_ptr();
+    let frame = std::mem::take(&mut *p);
+    drop(streams::Body::pooled(frame, HEADER_LEN, Arc::clone(&pool)));
+    assert_eq!(
+        pool.free.lock().expect("pool").len(),
+        1,
+        "the dropped body's buffer came back"
+    );
+    let second = vec![0xA5u8; POOL_MIN];
+    st.send(&second).expect("send");
+    let q = recv_frame(&lb, &pool, second.len(), POOL_BUF).expect("recv");
+    assert_eq!(q.as_ptr(), at, "the same buffer, reused");
+    assert_eq!(&q[..], &second[..], "only the new packet's bytes");
+    assert!(pool.free.lock().expect("pool").is_empty());
+    // a small packet: its own buffer of exactly its length, freed when given back
+    st.send(b"0123456789").expect("send");
+    let mut s = recv_frame(&lb, &pool, 10, POOL_BUF).expect("recv");
+    assert_eq!((&s[..], s.capacity()), (&b"0123456789"[..], 10));
+    pool.give(std::mem::take(&mut *s));
+    assert!(pool.free.lock().expect("pool").is_empty());
+    // over the bound: refused as truncated, as `SeqpacketSocket::recv` does, and the buffer goes back
+    st.send(&first).expect("send");
+    assert!(matches!(
+        recv_frame(&lb, &pool, POOL_MIN, POOL_MIN),
+        Err(SeqpacketError::Truncated { len }) if len == first.len()
+    ));
+    assert_eq!(pool.free.lock().expect("pool").len(), 1);
+    // a buffer of another size is freed, never pooled
+    pool.give(Vec::with_capacity(POOL_BUF + 1));
+    assert_eq!(pool.free.lock().expect("pool").len(), 1);
+    drop(q);
 }
 
 #[test]

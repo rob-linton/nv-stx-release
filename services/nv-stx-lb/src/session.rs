@@ -349,6 +349,59 @@ struct Sock {
     progress: Arc<AtomicU64>,
     /// How long a send to a full socket waits with no [`progress`](Self::progress) before it fails ([`SEND_IDLE`]).
     send_idle: Duration,
+    /// The received frames' buffers, reused ([`RecvPool`]).
+    pool: Arc<RecvPool>,
+}
+
+/// The buffers the reader receives frames into, reused across frames (D36 GET CPU, XO 7 November 2026): a 64 MiB GET
+/// arrives as about 1,100 `WindowPosted` frames of about 61.5 KiB, and a fresh zero-filled buffer for each one, freed on
+/// another thread, cost about 2.7 % of the lb's CPU in libc's memset and about 5 % in the kernel's page clearing and
+/// freeing (profile `nv2-lbprof-20261107T0612Z`). A buffer comes back when its frame is dropped ([`streams::Body`]) or
+/// replaced (`Conn::take`), after the SEAM-08 INV-RPC-19 wipe its frame's kind calls for; the reader receives into a
+/// buffer's spare capacity, so only the bytes this packet wrote are ever read, and nothing is zero-filled first.
+pub(crate) struct RecvPool {
+    free: std::sync::Mutex<Vec<Vec<u8>>>,
+}
+
+/// Buffers a pool keeps (the rest are freed).
+const POOL_MAX: usize = 64;
+/// The capacity of a pooled buffer: a full default frame (a 64 KiB body and its header), so a reused buffer takes
+/// every frame storage sends the lb without growing; a larger frame gets its own buffer, freed when dropped.
+const POOL_BUF: usize = HEADER_LEN + 64 * 1024 + 1;
+/// The smallest frame received into a pooled buffer. A smaller one (a control frame, a credit, a short answer) gets a
+/// buffer of exactly its length, as before: allocating it is cheap, and a queued one never holds a 64 KiB buffer.
+const POOL_MIN: usize = 4 * 1024;
+
+impl RecvPool {
+    fn new() -> RecvPool {
+        RecvPool {
+            free: std::sync::Mutex::new(Vec::with_capacity(POOL_MAX)),
+        }
+    }
+
+    /// An empty buffer that can take `len` bytes: a pooled one when `len` is from [`POOL_MIN`] to [`POOL_BUF`], else
+    /// a new one of exactly `len`.
+    fn take(&self, len: usize) -> Vec<u8> {
+        if (POOL_MIN..=POOL_BUF).contains(&len) {
+            let reused = self.free.lock().ok().and_then(|mut f| f.pop());
+            return reused.unwrap_or_else(|| Vec::with_capacity(POOL_BUF));
+        }
+        Vec::with_capacity(len)
+    }
+
+    /// Takes back a buffer whose frame has had its wipe (the caller's duty, SEAM-08 INV-RPC-19); one of another size,
+    /// or one over [`POOL_MAX`], is freed.
+    pub(crate) fn give(&self, mut v: Vec<u8>) {
+        if v.capacity() != POOL_BUF {
+            return;
+        }
+        v.clear();
+        if let Ok(mut f) = self.free.lock()
+            && f.len() < POOL_MAX
+        {
+            f.push(v);
+        }
+    }
 }
 
 /// The reader's receive timeout: how often a blocked `recv` re-checks whether the session is still listening.
@@ -371,16 +424,23 @@ impl Sock {
         let want = Arc::new(AtomicUsize::new(buf_len));
         let progress = Arc::new(AtomicU64::new(0));
         let (tx, rx) = tokio::sync::mpsc::channel(RX_QUEUE);
-        let (s2, w2, p2) = (Arc::clone(&sock), Arc::clone(&want), Arc::clone(&progress));
+        let pool = Arc::new(RecvPool::new());
+        let (s2, w2, p2, pool2) = (
+            Arc::clone(&sock),
+            Arc::clone(&want),
+            Arc::clone(&progress),
+            Arc::clone(&pool),
+        );
         std::thread::Builder::new()
             .name("lb-storage-rx".into())
-            .spawn(move || reader(&s2, &w2, &p2, &tx))?;
+            .spawn(move || reader(&s2, &w2, &p2, &pool2, &tx))?;
         Ok(Sock {
             sock,
             rx,
             want,
             progress,
             send_idle: SEND_IDLE,
+            pool,
         })
     }
 
@@ -458,21 +518,18 @@ fn reader(
     sock: &SeqpacketSocket,
     want: &AtomicUsize,
     progress: &AtomicU64,
+    pool: &RecvPool,
     tx: &tokio::sync::mpsc::Sender<Rx>,
 ) {
     let mut discarded = 0usize;
     loop {
         let bound = want.load(Ordering::Relaxed).max(1);
-        // The packet's own length first (MSG_PEEK | MSG_TRUNC consumes nothing), so it is received into a buffer of
-        // exactly its size, and that buffer is handed over whole: no copy of the frame, and none kept here (a HELLO_ACK
-        // carries the permit key; the consumer wipes its frame, SEAM-08 INV-RPC-19). Over the bound, the bound's
-        // buffer makes `recv` refuse it as truncated; 0 (EOF) makes it report Closed.
-        let got = peek_len(sock).and_then(|full| {
-            let mut p = Zeroizing::new(vec![0u8; full.clamp(1, bound)]);
-            let k = sock.recv(&mut p[..])?;
-            p.truncate(k);
-            Ok(p)
-        });
+        // The packet's own length first (MSG_PEEK | MSG_TRUNC consumes nothing), so it is received into a buffer that
+        // takes it, and that buffer is handed over whole: no copy of the frame, and none kept here (a HELLO_ACK
+        // carries the permit key; the consumer wipes its frame, SEAM-08 INV-RPC-19). Over the bound it is refused as
+        // truncated; 0 (EOF) is Closed.
+        let got =
+            peek_len(sock).and_then(|full| recv_frame(sock, pool, full.clamp(1, bound), bound));
         let ev = match got {
             Ok(p) => {
                 // storage is alive and sending: a blocked send keeps waiting (Sock::send)
@@ -502,6 +559,41 @@ fn peek_len(sock: &SeqpacketSocket) -> Result<usize, SeqpacketError> {
         rustix::net::RecvFlags::PEEK | rustix::net::RecvFlags::TRUNC,
     )?;
     Ok(full)
+}
+
+/// Receives the next packet (`len` bytes by its peeked length, at most `bound`) into a [`RecvPool`] buffer's spare
+/// capacity: nothing is zero-filled first, and the buffer's length is what the kernel wrote. The same outcomes as
+/// `SeqpacketSocket::recv`: a packet over `bound` is `Truncated` (the kernel consumed it; the bytes received are wiped
+/// before the buffer goes back), EOF is `Closed`.
+fn recv_frame(
+    sock: &SeqpacketSocket,
+    pool: &RecvPool,
+    len: usize,
+    bound: usize,
+) -> Result<Zeroizing<Vec<u8>>, SeqpacketError> {
+    let mut v = pool.take(len);
+    // MSG_TRUNC makes the kernel report the packet's full length, so an oversized packet is detected
+    let got = rustix::net::recv(
+        sock,
+        rustix::buffer::spare_capacity(&mut v),
+        rustix::net::RecvFlags::TRUNC,
+    );
+    match got {
+        Ok((_, full)) if full > bound => {
+            v.as_mut_slice().zeroize();
+            pool.give(v);
+            Err(SeqpacketError::Truncated { len: full })
+        }
+        Ok((_, 0)) => {
+            pool.give(v);
+            Err(SeqpacketError::Closed)
+        }
+        Ok(_) => Ok(Zeroizing::new(v)),
+        Err(e) => {
+            pool.give(v);
+            Err(e.into())
+        }
+    }
 }
 
 /// What the reader does after a failed peek or receive.
@@ -863,6 +955,15 @@ impl Conn {
             .set_buf_len(buffer_len(self.session.decode_limits()));
     }
 
+    /// Makes `p` the current frame. The previous frame's bytes are wiped (SEAM-08 INV-RPC-19) and its buffer goes back
+    /// to the reader's [`RecvPool`]; a frame routed to its stream left an empty buffer here, and its `Body` returns it.
+    fn replace_buf(&mut self, p: Zeroizing<Vec<u8>>) {
+        let mut old = std::mem::replace(&mut self.buf, p);
+        let mut v = std::mem::take(&mut *old);
+        v.as_mut_slice().zeroize();
+        self.sock.pool.give(v);
+    }
+
     /// Wipes the first `n` bytes of the receive buffer (SEAM-08 INV-RPC-19; the owed META-4 A2).
     fn wipe(&mut self, n: usize) {
         if let Some(b) = self.buf.get_mut(..n) {
@@ -1014,7 +1115,7 @@ impl Conn {
         let n = match got {
             Rx::Packet(p) => {
                 // the previous frame's copy is wiped as it is replaced
-                self.buf = p;
+                self.replace_buf(p);
                 self.buf.len()
             }
             Rx::Truncated(len) => {
@@ -1060,7 +1161,7 @@ impl Conn {
             let got = tokio::time::timeout(DRAIN_WAIT, self.sock.recv()).await;
             let n = match got {
                 Ok(Rx::Packet(p)) => {
-                    self.buf = p;
+                    self.replace_buf(p);
                     self.buf.len()
                 }
                 Ok(Rx::Reset) => continue,
