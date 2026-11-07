@@ -342,3 +342,8 @@ fn a_v2_frame_that_is_not_a_c1_event_fails_the_open() {
         let _ = std::fs::remove_dir_all(&d);
     }
 }
+
+/// The 16 bytes of a `CredentialId` text form (a session ID in a response).
+pub(crate) fn credential_bytes(text: &str) -> [u8; 16] {
+    *CredentialId::parse_text(text).unwrap().as_bytes()
+}

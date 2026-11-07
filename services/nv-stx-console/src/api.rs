@@ -118,6 +118,9 @@ pub(crate) struct Console {
     /// The refused sign-ins' folds (SEAM-18 §3.7), failed and throttled.
     login_failed: std::sync::Mutex<audit::RefusalFold>,
     login_throttled: std::sync::Mutex<audit::RefusalFold>,
+    /// The refused password changes' folds (C1c follow-up), failed and throttled: their own windows, the same caps.
+    change_failed: std::sync::Mutex<audit::RefusalFold>,
+    change_throttled: std::sync::Mutex<audit::RefusalFold>,
     /// A test's crash between an expiry's C1 record and its in-memory mark (the record is durable, the mark is not).
     #[cfg(test)]
     pub(crate) crash_after_expiry_record: std::sync::atomic::AtomicBool,
@@ -183,6 +186,8 @@ impl Console {
             channels: channel::Channels::new(),
             login_failed: std::sync::Mutex::default(),
             login_throttled: std::sync::Mutex::default(),
+            change_failed: std::sync::Mutex::default(),
+            change_throttled: std::sync::Mutex::default(),
             #[cfg(test)]
             crash_after_expiry_record: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
@@ -347,10 +352,20 @@ impl Console {
         })
     }
 
-    fn login_fold(&self, r: audit::LoginRefusal) -> &std::sync::Mutex<audit::RefusalFold> {
-        match r {
-            audit::LoginRefusal::Failed => &self.login_failed,
-            audit::LoginRefusal::Throttled => &self.login_throttled,
+    fn refusal_fold(
+        &self,
+        r: audit::LoginRefusal,
+        what: audit::Verifying,
+    ) -> &std::sync::Mutex<audit::RefusalFold> {
+        match (what, r) {
+            (audit::Verifying::SignIn, audit::LoginRefusal::Failed) => &self.login_failed,
+            (audit::Verifying::SignIn, audit::LoginRefusal::Throttled) => &self.login_throttled,
+            (audit::Verifying::CredentialChange { .. }, audit::LoginRefusal::Failed) => {
+                &self.change_failed
+            }
+            (audit::Verifying::CredentialChange { .. }, audit::LoginRefusal::Throttled) => {
+                &self.change_throttled
+            }
         }
     }
 
@@ -358,7 +373,19 @@ impl Console {
     /// §3.7). Called off the answer path, so a refused sign-in's answer and timing never wait on the journal, and
     /// nothing in it depends on the login name or whether the account exists. Blocking: at most one store batch.
     pub(crate) fn login_refused(&self, r: audit::LoginRefusal, source: &[u8]) {
-        let fold = self.login_fold(r);
+        self.verification_refused(r, audit::Verifying::SignIn, source);
+    }
+
+    /// Folds a refused password verification `what` (a sign-in, or an own password change's current password) from
+    /// `source` and writes its C1 record when it opens the window: per-window cap, overflow record and the shared
+    /// global ceiling (SEAM-18 §3.7; #1259). Blocking: at most one store batch.
+    pub(crate) fn verification_refused(
+        &self,
+        r: audit::LoginRefusal,
+        what: audit::Verifying,
+        source: &[u8],
+    ) {
+        let fold = self.refusal_fold(r, what);
         let now = self.now_ms();
         let ceiling = self
             .refusal_ceiling
@@ -373,7 +400,7 @@ impl Console {
         else {
             return;
         };
-        let draft = audit::login_refused(r, source, suppressed);
+        let draft = audit::refused(r, what, source, suppressed);
         let console_id = self.store.console_id_bytes();
         let wall = self.wall_ms();
         // the ceiling is read again under the store lock, in the batch it bounds; the marker is written once
@@ -1001,7 +1028,8 @@ async fn logout(v: &VerifiedSession, console: &Arc<Console>) -> Answer {
 /// `POST /v1/me/login-credentials` (C1c; SEAM-14 §3.4 "Own change"): the administrator changes its own password.
 ///
 /// - The current password is verified through the login throttle (a wrong one counts as a failed login of the account
-///   from this source): wrong is 403 `AUZ_DENIED`, throttled is 429 `AUZ_RATE_LIMITED`.
+///   from this source): wrong is `AUZ_LOGIN_FAILED`, throttled is 429 `AUZ_RATE_LIMITED`, as a sign-in's; either is
+///   recorded through the sign-in's fold and cap with this session as the actor (C1c follow-up).
 /// - The new one must meet SEAM-14 §3.4's length rule and differ from the current one, else 422 `MGT_FIELD_INVALID`.
 /// - The new verifier, the generation advance (every session of the principal ends, this one included), `must_change`
 ///   cleared and the C1 `mgt.credential.rotated` record are one durable batch before the 204; a failed batch answers no
@@ -1029,13 +1057,24 @@ async fn change_password(
     let (principal, session) = (v.principal_id, v.session_id);
     let done = tokio::task::spawn_blocking(move || {
         let current = SecretBytes::submitted(req.current_password.expose().as_bytes());
+        let change = audit::Verifying::CredentialChange {
+            principal: *principal.as_bytes(),
+            session: *session.as_bytes(),
+        };
         match c.login(&login, &current, &source) {
             Ok(x) if x.principal_id == principal && x.generation == generation => {}
             Ok(_) => return Answer::Problem(auz::AUZ_DENIED, None),
+            // a refused current password is a credential-guessing signal from a live session: recorded through the
+            // sign-in's fold, cap and ceiling (C1c follow-up), before the answer
             Err(AuthError::RateLimited { .. }) => {
+                c.verification_refused(audit::LoginRefusal::Throttled, change, &source);
                 return Answer::Problem(auz::AUZ_RATE_LIMITED, None);
             }
-            Err(AuthError::LoginFailed) => return Answer::Problem(auz::AUZ_DENIED, None),
+            // the sign-in's answer exactly (nv-stx7's ruling): one AUZ_LOGIN_FAILED after one hash, no oracle
+            Err(AuthError::LoginFailed) => {
+                c.verification_refused(audit::LoginRefusal::Failed, change, &source);
+                return Answer::Problem(auz::AUZ_LOGIN_FAILED, None);
+            }
             Err(_) => return Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None),
         }
         // the same password again is no change (compared only after the current one verified)
