@@ -363,10 +363,11 @@ pub(crate) struct RecvPool {
     free: std::sync::Mutex<Vec<Vec<u8>>>,
 }
 
-/// Buffers a pool keeps (the rest are freed).
-const POOL_MAX: usize = 64;
-/// The capacity of a pooled buffer: a full default frame (a 64 KiB body and its header), so a reused buffer takes
-/// every frame storage sends the lb without growing; a larger frame gets its own buffer, freed when dropped.
+/// Buffers a pool keeps (the rest are freed). A pool only grows to the frames in flight at once (the reader's queue of
+/// [`RX_QUEUE`], the frames streams hold, one being received), so a session keeps at most this many of its largest
+/// frames: about 2 MiB at 61.5 KiB windows, about 13 MiB at 416 KiB ones.
+const POOL_MAX: usize = 32;
+/// The least capacity a new pooled buffer gets: a full default frame (a 64 KiB body and its header).
 const POOL_BUF: usize = HEADER_LEN + 64 * 1024 + 1;
 /// The smallest frame received into a pooled buffer. A smaller one (a control frame, a credit, a short answer) gets a
 /// buffer of exactly its length, as before: allocating it is cheap, and a queued one never holds a 64 KiB buffer.
@@ -379,20 +380,26 @@ impl RecvPool {
         }
     }
 
-    /// An empty buffer that can take `len` bytes: a pooled one when `len` is from [`POOL_MIN`] to [`POOL_BUF`], else
-    /// a new one of exactly `len`.
+    /// An empty buffer that can take `len` bytes (at most the session's frame bound, which the reader clamps it to). From
+    /// [`POOL_MIN`] up it is a pooled one when the pool's last buffer is large enough; else a new one of at least
+    /// [`POOL_BUF`]. The slots follow the frames the session actually gets, so a window larger than 64 KiB (a larger
+    /// negotiated `TransportPlan.window_size`) is reused too once the pool has grown to it. Under [`POOL_MIN`], a new one
+    /// of exactly `len`.
     fn take(&self, len: usize) -> Vec<u8> {
-        if (POOL_MIN..=POOL_BUF).contains(&len) {
-            let reused = self.free.lock().ok().and_then(|mut f| f.pop());
-            return reused.unwrap_or_else(|| Vec::with_capacity(POOL_BUF));
+        if len < POOL_MIN {
+            return Vec::with_capacity(len);
         }
-        Vec::with_capacity(len)
+        match self.free.lock().ok().and_then(|mut f| f.pop()) {
+            Some(v) if v.capacity() >= len => v,
+            // none, or one too small for this frame (it is freed; the larger one replaces it when it comes back)
+            _ => Vec::with_capacity(len.max(POOL_BUF)),
+        }
     }
 
-    /// Takes back a buffer whose frame has had its wipe (the caller's duty, SEAM-08 INV-RPC-19); one of another size,
-    /// or one over [`POOL_MAX`], is freed.
+    /// Takes back a buffer whose frame has had its wipe (the caller's duty, SEAM-08 INV-RPC-19); one under
+    /// [`POOL_MIN`], or one over [`POOL_MAX`], is freed.
     pub(crate) fn give(&self, mut v: Vec<u8>) {
-        if v.capacity() != POOL_BUF {
+        if v.capacity() < POOL_MIN {
             return;
         }
         v.clear();
