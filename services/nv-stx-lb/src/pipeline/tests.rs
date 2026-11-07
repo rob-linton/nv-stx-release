@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use nv_stx_auth::decision::{ChoiceError, EvaluatorChoice};
-use nv_stx_errors::{NvStxError, auz, err};
+use nv_stx_errors::{NvStxError, auz, dm, err};
 use nv_stx_locks::time::{QualifiedNow, TimeEvidenceId, UnixMillis};
 use nv_stx_metadata::lb_adapter::{CredentialAnswer, LookupCredential, SigningKey};
 use nv_stx_s3::adapter::ParsedRequest;
@@ -4311,6 +4311,67 @@ fn a_stale_cached_put_is_redecided_once() {
     );
     assert_eq!(seen.len(), 1, "a fresh decision is not decided again");
     assert_eq!(a[0].code, auz::AUZ_STALE_GENERATION);
+}
+
+/// Storage admission's refusal of a decision whose view is stale (`nv-stx-storage` `exec.rs` rows c, d, d2: a moved
+/// namespace epoch or profile; status 3 with the interim `DM_STALE_GENERATION`).
+const VIEW_STALE: (nv_stx_rpc::status::RpcStatus, ErrorCode) = (
+    nv_stx_rpc::status::RpcStatus::StaleGeneration,
+    dm::DM_STALE_GENERATION,
+);
+
+/// D36, #1166 review MED-1: a cached PutObject decision carries the view (namespace epoch, profile) it was decided
+/// under; when that moved, storage admission refuses the PUT `DM_STALE_GENERATION` before `Accepted`. That is the same
+/// case as a step-6 stale refusal, so it is decided once more on a fresh read, never answered 503 for the cache's 2 s:
+/// - ALLOW: the fresh decision allows: dispatched again and ended by storage, never the stale refusal (3 Dispatches,
+///   the third after reads #1 and #2 afresh).
+/// - DENY (bounded): a second stale refusal is the answer, with no third attempt (3 Dispatches, not 4).
+/// - PRESERVE: an uncached PUT refused this way is not re-decided (its decision was fresh): 1 Dispatch.
+#[test]
+fn a_cached_put_whose_view_went_stale_is_redecided_once() {
+    let (a, seen, written, _) = put_through_storage(
+        "p-putcache-view",
+        world(),
+        vec![ENDED, VIEW_STALE, ENDED],
+        1,
+        vec![(0, expect_put("k")), (0, expect_put("k"))],
+    );
+    assert_eq!(seen.len(), 3, "first, cached, redecided: {seen:?}");
+    assert_eq!(seen[1].reads, 2, "the cached Dispatch read nothing");
+    assert_eq!(
+        seen[2].reads, 4,
+        "the redecided Dispatch read #1 and #2 afresh"
+    );
+    assert_eq!(
+        a[1].code,
+        err::ERR_UNSUPPORTED,
+        "ALLOW: ended by storage, never the stale view's refusal"
+    );
+    assert!(written.is_empty(), "no 100 Continue");
+
+    let (a, seen, _, _) = put_through_storage(
+        "p-putcache-view-twice",
+        world(),
+        vec![ENDED, VIEW_STALE, VIEW_STALE],
+        1,
+        vec![(0, expect_put("k")), (0, expect_put("k"))],
+    );
+    assert_eq!(seen.len(), 3, "one re-decision only");
+    assert_eq!(
+        a[1].code,
+        dm::DM_STALE_GENERATION,
+        "DENY: the second stale answer stands"
+    );
+
+    let (a, seen, _, _) = put_through_storage(
+        "p-putcache-view-fresh",
+        world(),
+        vec![VIEW_STALE],
+        1,
+        vec![(0, expect_put("k"))],
+    );
+    assert_eq!(seen.len(), 1, "a fresh decision is not decided again");
+    assert_eq!(a[0].code, dm::DM_STALE_GENERATION);
 }
 
 /// #1151 review MED-3: CP-019 refuses a hinted read #2 naming a guard key it has no record of (`MD_GUARD_KEY_UNKNOWN`:
