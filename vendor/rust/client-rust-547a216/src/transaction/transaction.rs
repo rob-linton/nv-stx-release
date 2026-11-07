@@ -1560,7 +1560,9 @@ impl<PdC: PdClient> Committer<PdC> {
             };
             if crate::nvstx_hooks::prewrite_primary_only() {
                 // test hook: only the primary is prewritten (it still lists every secondary), as if the client died
-                // before its other regions' prewrites landed
+                // before its other regions' prewrites landed; a write set split over regions never tries 1PC
+                request.try_one_pc = false;
+                self.options.try_one_pc = false;
                 let keep: Vec<bool> = request
                     .mutations
                     .iter()
