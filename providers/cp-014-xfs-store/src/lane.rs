@@ -1103,12 +1103,13 @@ impl SegmentReader {
             first,
             file_off,
             full: start == 0 && end == stored,
+            ends: end == stored,
             trailer_off,
         })
     }
 
-    /// Verifies a window read for plan `p` against the decoded prefix `d`: every block, and for a full read the trailer
-    /// and the payload CRC.
+    /// Verifies a window read for plan `p` against the decoded prefix `d`: every block; for a full read the trailer and
+    /// the payload CRC; for a window that ends the record the trailer and its payload CRC against the block table.
     fn check_window(
         &self,
         d: &DecodedPrefix,
@@ -1118,12 +1119,27 @@ impl SegmentReader {
         let first = u32::try_from(p.first).map_err(|_| overflow())?;
         // SEAM-04 INV-PF-13: every block the range touches verifies before any byte is returned (§3.17 steps 4, 6)
         verify_blocks(d, first, window)?;
-        if p.full {
+        if p.full || p.ends {
             let mut t = [0u8; TRAILER_LEN];
             read_exact_at(self.seg.as_fd(), &mut t, p.trailer_off)?;
             let tr = verify_trailer(&d.header, d.prefix_crc, &t)?;
-            if crc32c(window) != tr.payload_crc {
-                return Err(FormatError::ChecksumMismatch("payload_crc32c").into());
+            if p.full {
+                if crc32c(window) != tr.payload_crc {
+                    return Err(FormatError::ChecksumMismatch("payload_crc32c").into());
+                }
+            } else {
+                // SEAM-04 INV-PF-13: a window that ends the record checks the trailer too (a whole read in pieces is
+                // never released with a torn or foreign trailer); its payload CRC against the table, the consistency
+                // check the sealed whole read makes, with no data pass
+                let whole = crc32c_of_blocks(
+                    &d.block_crcs,
+                    u64::from(d.header.check_block_size),
+                    d.header.stored_length,
+                )
+                .ok_or(FormatError::Torn("block table does not tile the payload"))?;
+                if whole != tr.payload_crc {
+                    return Err(FormatError::ChecksumMismatch("payload_crc32c").into());
+                }
             }
         }
         Ok(())
@@ -1140,6 +1156,8 @@ struct WindowPlan {
     file_off: u64,
     /// The request is the whole payload: the trailer and the payload CRC are checked too.
     full: bool,
+    /// The request ends at the payload's end: the trailer is checked too, and its payload CRC against the table.
+    ends: bool,
     trailer_off: u64,
 }
 
