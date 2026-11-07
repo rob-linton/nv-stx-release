@@ -1085,7 +1085,7 @@ impl ExecClient {
         let timer = crate::bed_spans::Timer::start();
         let dispatched = self.dispatch(h, parts, target, grant, false).await;
         timer.end("exec.dispatch", dispatched.is_ok());
-        let stream = Owned(dispatched?);
+        let stream = Owned(dispatched?, None);
         let until = until(h.deadline);
         let scope = h.scope.clone();
         let mut put = PutStream {
@@ -1197,7 +1197,7 @@ impl ExecClient {
         // operator q44 R-E: on a session with a bound relay pool, the GET's windows come in the pool's slots, all of
         // them this stream's from its grant to storage's terminal frame; with none free (or a fenced relay) it runs
         // inline
-        let mut slots = self.relay_slots(h);
+        let slots = self.relay_slots(h);
         // whether this GET's windows come in the slots: the plan's choice, until storage's Accepted says it serves the
         // GET inline (its length is outside the size band); the slots stay this stream's to storage's terminal frame
         let mut relay = slots.is_some();
@@ -1207,9 +1207,11 @@ impl ExecClient {
                 parts,
                 px::target_identity::Kind::Read(target),
                 grant,
-                slots.is_some(),
+                relay,
             )
             .await?,
+            // the GET's relay slots ride with its stream: an abandoned GET hands them to the drain (`Owned`'s drop)
+            slots,
         );
         // relay slots whose window went to the client, not yet granted again
         let mut released: Vec<u32> = Vec::with_capacity(relay::POOL_SLOTS);
@@ -1290,7 +1292,7 @@ impl ExecClient {
                             }
                             // the relay's first grant goes only to a GET storage relays (in the size band): it zeroes
                             // any slot another namespace last wrote, so a declined GET costs no zeroing (XO, 8 Nov)
-                            if relay && let Some(s) = slots.as_mut() {
+                            if relay && let Some(s) = stream.1.as_mut() {
                                 let g = s.initial_grants().ok_or_else(|| {
                                     internal("a relay slot generation out of range")
                                 })?;
@@ -1304,7 +1306,7 @@ impl ExecClient {
                             }
                         }
                         px::stream_event::Event::WindowPosted(w) => {
-                            let (true, Some(s)) = (relay, slots.as_mut()) else {
+                            let (true, Some(s)) = (relay, stream.1.as_mut()) else {
                                 check_window(&w, self.peer.hop)?;
                                 op.on_window_posted(&w).map_err(|_| {
                                     internal("a GET window out of order or past the object")
@@ -1373,7 +1375,7 @@ impl ExecClient {
                                 internal("a StreamEnd that is not the bytes received")
                             })?;
                             // a relay GET's half stayed open for its grants: storage posts no more, so it closes here
-                            if slots.is_some() {
+                            if stream.1.is_some() {
                                 settle(&stream, &mut in_flight).await?;
                                 let end = px::WindowReleased { seq: last_seq };
                                 send(
@@ -1419,14 +1421,14 @@ impl ExecClient {
                     if done.is_err() {
                         out.discard();
                     }
-                    if let Some(s) = slots.take() {
+                    if let Some(s) = stream.1.take() {
                         s.finish();
                     }
                     return done;
                 }
                 Inbound::Cancel { .. } => {
                     out.discard();
-                    if let Some(s) = slots.take() {
+                    if let Some(s) = stream.1.take() {
                         s.finish();
                     }
                     return Err(fail(err::ERR_CANCELLED, "storage cancelled the GET"));
@@ -1483,6 +1485,7 @@ impl ExecClient {
                 false,
             )
             .await?,
+            None,
         );
         match recv_until(&mut stream, until).await? {
             Inbound::Response { body, .. } => {
@@ -1607,7 +1610,7 @@ impl ExecClient {
         let until = until(h.deadline);
         let complete = matches!(target, px::target_identity::Kind::Complete(_));
         let grant = self.reserve(h, &mut op, OP_CLASS_WRITE, 0).await?;
-        let mut stream = Owned(self.dispatch(h, parts, target, grant, false).await?);
+        let mut stream = Owned(self.dispatch(h, parts, target, grant, false).await?, None);
         let n = trailer.len();
         for (i, ev) in trailer.into_iter().enumerate() {
             send(&stream.0, ev, i + 1 == n, until).await?;
@@ -1649,7 +1652,13 @@ struct PartPermit {
 /// An exec stream that is abandoned when dropped (review H2): every exit (a `?`, a refusal, a stalled client, a
 /// dropped future) closes the lb's half with a CANCEL if it is still open and drains storage's frames, so a stream never
 /// keeps a slot of the session (SEAM-08 §3.17). On a completed operation it finds the stream ended and does nothing.
-struct Owned(Stream);
+///
+/// A relay GET's slots (operator q44 R-E) ride in the second field until storage's terminal frame finishes them. A GET
+/// that ends before it (the client gone, BODY_IDLE, the deadline) hands them to the drain: storage may still write its
+/// granted slots until it ends its half, so they go back to the pool when the drain reaches that frame, and are retired
+/// for the session's life (`StreamSlots`' drop) only if it never comes. Before, every aborted GET retired all of the
+/// session's slots, and that session's later GETs ran inline (R-E review M1).
+struct Owned(Stream, Option<StreamSlots>);
 
 impl Drop for Owned {
     fn drop(&mut self) {
@@ -1659,7 +1668,11 @@ impl Drop for Owned {
             fence_seq: 0,
             detail: String::new(),
         };
-        self.0.abandon(Zeroizing::new(cancel.encode_to_vec()));
+        let cancel = Zeroizing::new(cancel.encode_to_vec());
+        match self.1.take() {
+            Some(slots) => self.0.abandon_then(cancel, move || slots.finish()),
+            None => self.0.abandon(cancel),
+        }
     }
 }
 

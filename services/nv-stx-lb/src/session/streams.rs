@@ -535,6 +535,17 @@ impl Stream {
     /// it is. Never blocks: the work runs on its own task (callable from `Drop`); outside a runtime it sends the CANCEL
     /// only, best effort.
     pub(crate) fn abandon(&mut self, cancel: Zeroizing<Vec<u8>>) {
+        self.abandon_then(cancel, || {});
+    }
+
+    /// [`Self::abandon`], then `on_end` once the drain reaches the frame that ends storage's half: storage sends nothing
+    /// on this stream after it (operator q44 R-E: a relay GET's slots go back to the pool there). If that frame never
+    /// comes (the session ends, or no runtime runs the drain), `on_end` is dropped uncalled.
+    pub(crate) fn abandon_then(
+        &mut self,
+        cancel: Zeroizing<Vec<u8>>,
+        on_end: impl FnOnce() + Send + 'static,
+    ) {
         let stream = self.id;
         let commands = self.commands.clone();
         let owed = core::mem::take(&mut self.owed);
@@ -573,7 +584,10 @@ impl Stream {
                     }
                     Inbound::Event { end: true, .. }
                     | Inbound::Response { end: true, .. }
-                    | Inbound::Cancel { end: true, .. } => return,
+                    | Inbound::Cancel { end: true, .. } => {
+                        on_end();
+                        return;
+                    }
                     Inbound::Response { .. } | Inbound::Cancel { .. } => {}
                 }
             }
