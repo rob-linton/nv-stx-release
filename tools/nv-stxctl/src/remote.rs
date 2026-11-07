@@ -60,6 +60,7 @@ use nv_stx_mgmt_api::health::{HEALTH_PATH, RequestError, get_request};
 use nv_stx_mgmt_api::node::{NODES_PATH, roles_path, services_path};
 use nv_stx_mgmt_api::ownership::{NodeOwnershipView, resource_ownership_path};
 use nv_stx_mgmt_api::package::UploadClient;
+use nv_stx_mgmt_api::topology::{NodeTopologyView, topology_path};
 use nv_stx_mgmt_api::trust::TRUST_PATH;
 use nv_stx_types::id::{ConsoleBindingId, NodeId, OperationId, PackageUploadId};
 use rustls::pki_types::ServerName;
@@ -76,6 +77,7 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl --endpoint https://<host>[:<por
      node roles [<node_id>]\n          \
      node services [<node_id>]\n          \
      node ownership list [--node <node_id>]\n          \
+     node topology show [--node <node_id>]\n          \
      system health show\n          \
      trust show\n          \
      trust update --file <policy.json> --if-match <generation> --idempotency-key <key>\n          \
@@ -112,6 +114,8 @@ pub(crate) const CLI_CALLS: &[(&str, &str)] = &[
     ("node services", "system.nodes.services.list"),
     ("node ownership list", "discovery.readiness.get"),
     ("node ownership list", "system.nodes.resource_ownership.get"),
+    ("node topology show", "discovery.readiness.get"),
+    ("node topology show", "system.nodes.topology.get"),
     ("system health show", "discovery.system_health.get"),
     ("trust show", "system.trust.get"),
     ("trust update", "system.trust.update"),
@@ -179,6 +183,10 @@ pub(crate) enum Command {
     /// `node ownership list [--node <node_id>]` (SEAM-26 §3.26): `GET /v1/system/nodes/{node_id}/resource-ownership`;
     /// `None` reads the ID from readiness. The table has KIND, RESOURCE, STATE, OWNER, GEN and DELEGATIONS.
     NodeOwnership(Option<String>),
+    /// `node topology show [--node <node_id>]` (SEAM-11 §3.6): `GET /v1/system/nodes/{node_id}/topology`; `None` reads
+    /// the ID from readiness. The table is key/value rows: NODE, INSTANCE-LABEL, PROFILE, the four tags, TAG-STATUS and
+    /// SOURCE.
+    NodeTopology(Option<String>),
     /// `system health show` (S6-R12): `GET /v1/system/health`.
     SystemHealthShow,
     /// `trust show` (S6-R21): `GET /v1/system/trust`.
@@ -204,6 +212,7 @@ impl Command {
             Command::NodeRoles(None) => Some(Command::NodeRoles(Some(id))),
             Command::NodeServices(None) => Some(Command::NodeServices(Some(id))),
             Command::NodeOwnership(None) => Some(Command::NodeOwnership(Some(id))),
+            Command::NodeTopology(None) => Some(Command::NodeTopology(Some(id))),
             _ => None,
         }
     }
@@ -295,6 +304,36 @@ pub(crate) fn ownership_table(body: &[u8]) -> Option<String> {
     Some(s)
 }
 
+/// The `node topology show` table (SEAM-11 §3.6 view v1): key/value rows NODE, INSTANCE-LABEL, PROFILE, SITE, RACK,
+/// SERVER, POWER-DOMAIN (`-` for a null tag), TAG-STATUS (the state, then `: ` and the unset fields when it lists any)
+/// and SOURCE; `None` when the body is not the view, and the raw body is printed instead.
+pub(crate) fn topology_table(body: &[u8]) -> Option<String> {
+    let v: NodeTopologyView = serde_json::from_slice(body).ok()?;
+    let tag = |t: &Option<String>| t.clone().unwrap_or_else(|| "-".to_owned());
+    let status = match &v.tag_status.fields {
+        Some(f) if !f.is_empty() => format!("{}: {}", v.tag_status.state, f.join(", ")),
+        _ => v.tag_status.state.clone(),
+    };
+    let rows = [
+        ("NODE", v.node_id.clone()),
+        ("INSTANCE-LABEL", v.instance_label.clone()),
+        ("PROFILE", v.deployment_profile.clone()),
+        ("SITE", tag(&v.tags.site)),
+        ("RACK", tag(&v.tags.rack)),
+        ("SERVER", tag(&v.tags.server)),
+        ("POWER-DOMAIN", tag(&v.tags.power_domain)),
+        ("TAG-STATUS", status),
+        ("SOURCE", v.tag_source.clone()),
+    ];
+    let w = rows.iter().map(|(k, _)| k.len()).max().unwrap_or(0);
+    let mut s = String::new();
+    for (k, val) in rows {
+        s.push_str(format!("{k:<w$}  {val}").trim_end());
+        s.push('\n');
+    }
+    Some(s)
+}
+
 /// An `api get` path (S6-R5): it starts with `/v1/`, has no `..` segment and no fragment, is at most 2048 bytes with
 /// its query, and is visible ASCII only, so it can neither leave `/v1` nor reshape the request line.
 fn api_path(s: &str) -> Result<String, String> {
@@ -325,6 +364,7 @@ pub(crate) fn get_target(c: &Command) -> Option<String> {
         Command::NodeRoles(Some(id)) => Some(roles_path(id)),
         Command::NodeServices(Some(id)) => Some(services_path(id)),
         Command::NodeOwnership(Some(id)) => Some(resource_ownership_path(id)),
+        Command::NodeTopology(Some(id)) => Some(topology_path(id)),
         Command::SystemHealthShow => Some(SYSTEM_HEALTH_PATH.to_owned()),
         Command::TrustShow => Some(TRUST_PATH.to_owned()),
         Command::OperationsList => Some(OPERATIONS_PATH.to_owned()),
@@ -333,6 +373,7 @@ pub(crate) fn get_target(c: &Command) -> Option<String> {
         | Command::NodeRoles(None)
         | Command::NodeServices(None)
         | Command::NodeOwnership(None)
+        | Command::NodeTopology(None)
         | Command::Upload { .. }
         | Command::UploadShow(_)
         | Command::UploadDelete(_)
@@ -485,6 +526,9 @@ pub(crate) fn parse_argv(argv: &[&str]) -> Result<Remote, String> {
         (["node", "ownership", "list"], None) => {
             Command::NodeOwnership(node_flag.map(node_id).transpose()?)
         }
+        (["node", "topology", "show"], None) => {
+            Command::NodeTopology(node_flag.map(node_id).transpose()?)
+        }
         (["system", "health", "show"], None) => Command::SystemHealthShow,
         (["trust", "show"], None) => Command::TrustShow,
         (["operations", "list"], None) => Command::OperationsList,
@@ -504,6 +548,7 @@ pub(crate) fn parse_argv(argv: &[&str]) -> Result<Remote, String> {
             return Err(
                 "the commands are `health show`, `capabilities show`, `readiness show`, `api get <path>`, \
                  `node footprint`, `node show|roles|services [<node_id>]`, `node ownership list [--node <node_id>]`, \
+                 `node topology show [--node <node_id>]`, \
                  `system health show`, `trust show`, `operations list`, `operations show <op_id>`, \
                  `plugins upload <file.nvx> [--resume <upload_id>]`, \
                  `plugins uploads show|delete <upload_id>` and `console bindings show <binding_id>`"
@@ -511,8 +556,15 @@ pub(crate) fn parse_argv(argv: &[&str]) -> Result<Remote, String> {
             );
         }
     };
-    if node_flag.is_some() && !matches!(command, Command::NodeOwnership(_)) {
-        return Err("--node belongs to `node ownership list` only".to_owned());
+    if node_flag.is_some()
+        && !matches!(
+            command,
+            Command::NodeOwnership(_) | Command::NodeTopology(_)
+        )
+    {
+        return Err(
+            "--node belongs to `node ownership list` and `node topology show` only".to_owned(),
+        );
     }
     let output = output_flag.map(output).transpose()?.unwrap_or_default();
     let endpoint = endpoint.ok_or("--endpoint is required")?;
@@ -775,7 +827,8 @@ pub(crate) fn run(r: &Remote, out: &mut impl Write, err: &mut impl Write) -> u8 
         Command::NodeShow(None)
         | Command::NodeRoles(None)
         | Command::NodeServices(None)
-        | Command::NodeOwnership(None) => {
+        | Command::NodeOwnership(None)
+        | Command::NodeTopology(None) => {
             match readiness_node(r, pin, &host, token.as_deref(), out, err) {
                 Ok(id) => match r.command.on_node(id) {
                     Some(c) => c,
@@ -829,11 +882,13 @@ pub(crate) fn run(r: &Remote, out: &mut impl Write, err: &mut impl Write) -> u8 
     match exchange(r, pin, &[req.as_bytes(), &payload]) {
         Ok((status, body)) => {
             print_identity(r, pin, err);
-            let table = (r.output == Output::Table
-                && (200..300).contains(&status)
-                && matches!(command, Command::NodeOwnership(_)))
-            .then(|| ownership_table(&body))
-            .flatten();
+            let table = (r.output == Output::Table && (200..300).contains(&status))
+                .then(|| match command {
+                    Command::NodeOwnership(_) => ownership_table(&body),
+                    Command::NodeTopology(_) => topology_table(&body),
+                    _ => None,
+                })
+                .flatten();
             match table {
                 Some(t) => {
                     let _ = out.write_all(t.as_bytes());

@@ -680,6 +680,15 @@ fn cli_calls_resolve_to_their_operations() {
             "node ownership list",
             get(Command::NodeOwnership(Some(ND.to_owned()))),
         ),
+        // node topology show without --node reads readiness first, then the item
+        (
+            "node topology show",
+            get_request(READINESS_PATH, "h:1", None, "t").unwrap(),
+        ),
+        (
+            "node topology show",
+            get(Command::NodeTopology(Some(ND.to_owned()))),
+        ),
         ("system health show", get(Command::SystemHealthShow)),
         ("trust show", get(Command::TrustShow)),
         ("trust update", client.trust_update_head(7, key, 2).unwrap()),
@@ -898,6 +907,148 @@ fn the_ownership_verb_parses_and_renders_its_table() {
     }
     // a body that is not the view is not a table (the raw body prints)
     assert_eq!(ownership_table(br#"{"x":1}"#), None);
+}
+
+/// A topology view v1 body with all four tags: unvalidated.
+const TOPO_FULL: &str = r#"{"node_id":"nd_00000000000000000000000001","authority_scope":"node","instance_label":"bf3-lab-01","deployment_profile":"bluefield","tags":{"site":"syd1","rack":"r07","server":"fsp01","power_domain":"pdu-a"},"tag_status":{"state":"unvalidated"},"tag_source":"node_config"}"#;
+/// A topology view v1 body with rack, server and power_domain unset: missing rack and server.
+const TOPO_MISSING: &str = r#"{"node_id":"nd_00000000000000000000000001","authority_scope":"node","instance_label":"bf3-lab-01","deployment_profile":"generic-host","tags":{"site":"syd1","rack":null,"server":null,"power_domain":null},"tag_status":{"state":"missing","fields":["rack","server"]},"tag_source":"node_config"}"#;
+
+/// The key/value rows of a topology table, split at the first run of blanks.
+fn topo_rows(t: &str) -> Vec<(String, String)> {
+    t.lines()
+        .map(|l| {
+            let (k, v) = l.split_once(' ').unwrap();
+            (k.to_owned(), v.trim_start().to_owned())
+        })
+        .collect()
+}
+
+/// `node topology show [--node <node_id>]` parses, `--node` belongs to it and `node ownership list` only, a bad
+/// `--node` and an unknown verb are usage errors, and the table renders the view v1 for an unvalidated and a missing
+/// tag status.
+#[test]
+fn the_topology_verb_parses_and_renders_its_table() {
+    let g = ["--endpoint", "https://h:1", "--ca-file", "/c"];
+    let parse = |words: &[&str]| parse_argv(&[&g[..], words].concat()).map(|r| r.command);
+    assert_eq!(
+        parse(&["node", "topology", "show"]),
+        Ok(Command::NodeTopology(None))
+    );
+    assert_eq!(
+        parse(&["node", "topology", "show", "--node", ND]),
+        Ok(Command::NodeTopology(Some(ND.to_owned())))
+    );
+    for bad in [
+        &["node", "topology", "show", "--node", "x"][..],
+        &[
+            "node",
+            "topology",
+            "show",
+            "--node",
+            "cb_00000000000000000000000001",
+        ],
+        &["node", "topology", "show", "--node"],
+        &["node", "topology", "show", ND],
+        &["node", "topology"],
+        &["node", "topology", "list"],
+        &["node", "show", "--node", ND],
+    ] {
+        assert!(parse(bad).is_err(), "{bad:?}");
+    }
+    assert!(USAGE.contains("node topology show [--node <node_id>]"));
+    assert_eq!(
+        get_target(&Command::NodeTopology(Some(ND.to_owned()))),
+        Some(format!("/v1/system/nodes/{ND}/topology"))
+    );
+    assert_eq!(get_target(&Command::NodeTopology(None)), None);
+
+    let row = |k: &str, v: &str| (k.to_owned(), v.to_owned());
+    let t = topology_table(TOPO_FULL.as_bytes()).unwrap();
+    assert_eq!(
+        topo_rows(&t),
+        vec![
+            row("NODE", ND),
+            row("INSTANCE-LABEL", "bf3-lab-01"),
+            row("PROFILE", "bluefield"),
+            row("SITE", "syd1"),
+            row("RACK", "r07"),
+            row("SERVER", "fsp01"),
+            row("POWER-DOMAIN", "pdu-a"),
+            row("TAG-STATUS", "unvalidated"),
+            row("SOURCE", "node_config"),
+        ]
+    );
+    // the values line up in one column
+    let cols: std::collections::BTreeSet<usize> = t
+        .lines()
+        .zip(topo_rows(&t))
+        .map(|(l, (_, v))| l.find(&v).unwrap())
+        .collect();
+    assert_eq!(cols.len(), 1, "{t}");
+
+    let t = topology_table(TOPO_MISSING.as_bytes()).unwrap();
+    assert_eq!(
+        topo_rows(&t),
+        vec![
+            row("NODE", ND),
+            row("INSTANCE-LABEL", "bf3-lab-01"),
+            row("PROFILE", "generic-host"),
+            row("SITE", "syd1"),
+            row("RACK", "-"),
+            row("SERVER", "-"),
+            row("POWER-DOMAIN", "-"),
+            row("TAG-STATUS", "missing: rack, server"),
+            row("SOURCE", "node_config"),
+        ]
+    );
+    // a body that is not the view is not a table (the raw body prints)
+    assert_eq!(topology_table(br#"{"x":1}"#), None);
+    assert_eq!(topology_table(b"not json"), None);
+}
+
+/// `node topology show` end to end against the serving double. ALLOW: without `--node` the run sends
+/// `GET /v1/readiness`, then the topology item under the readiness answer's `node_id`, on the same session, and prints
+/// the key/value table; with `--node` and `--output json` it sends exactly the item and prints the body byte-equal.
+/// DENY: a problem answer prints the raw problem (no table) and exits by it (3).
+#[test]
+fn node_topology_show_runs_readiness_then_the_item() {
+    let ready = format!(r#"{{"authority_scope":"node","node_id":"{ND}"}}"#);
+    let item = format!("GET /v1/system/nodes/{ND}/topology HTTP/1.1");
+    let (code, out, lines) = run_seq(
+        Command::NodeTopology(None),
+        Output::Table,
+        vec![(200, ready), (200, TOPO_MISSING.to_owned())],
+        "topo-table",
+    );
+    assert_eq!(code, 0);
+    assert_eq!(
+        lines,
+        vec!["GET /v1/readiness HTTP/1.1".to_owned(), item.clone()]
+    );
+    let out = String::from_utf8(out).unwrap();
+    assert_eq!(out, topology_table(TOPO_MISSING.as_bytes()).unwrap());
+    assert!(out.contains("missing: rack, server"), "{out}");
+    assert!(!out.contains('{'), "a table, not the body: {out}");
+
+    let (code, out, lines) = run_seq(
+        Command::NodeTopology(Some(ND.to_owned())),
+        Output::Json,
+        vec![(200, TOPO_FULL.to_owned())],
+        "topo-json",
+    );
+    assert_eq!((code, lines), (0, vec![item.clone()]));
+    assert_eq!(out, TOPO_FULL.as_bytes(), "json is the body unchanged");
+
+    // DENY: a refused item prints its problem as is, never a table
+    let (code, out, lines) = run_seq(
+        Command::NodeTopology(Some(ND.to_owned())),
+        Output::Table,
+        vec![(401, PROBLEM.to_owned())],
+        "topo-401",
+    );
+    assert_eq!((code, lines), (3, vec![item]));
+    assert_eq!(out, format!("{PROBLEM}\n").into_bytes());
 }
 
 const ND: &str = "nd_00000000000000000000000001";
