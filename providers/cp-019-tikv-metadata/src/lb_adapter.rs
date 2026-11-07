@@ -1085,6 +1085,22 @@ where
     R: TokenRootRing,
     H: HolderDirectory,
 {
+    /// D37 item 3, a compile-time assertion (never called): for ports that are `Sync`, [`LbAdapter::serve_meta`]'s
+    /// future is `Send`, so nv-stx-storage runs each META call as a task on its runtime instead of a blocking-pool
+    /// thread parked in `block_on`. A change that holds a borrowing iterator or closure across a read fails the build
+    /// here, not in storage.
+    #[allow(
+        dead_code,
+        reason = "a compile-time assertion; checked at definition, never called"
+    )]
+    fn serve_meta_is_send<'a>(&'a self, peer: &'a ServiceInstanceRef, body: &'a [u8])
+    where
+        Self: Sync,
+    {
+        fn is_send<T: Send>(_: &T) {}
+        is_send(&self.serve_meta(peer, method::READ_POLICY_STATE, body));
+    }
+
     /// One C2 META request (SEAM-08 §3.20): `method` and its encoded body from the authenticated `peer`, dispatched to
     /// the operation that serves it. Storage wires its C2 side to this.
     ///
@@ -1191,10 +1207,12 @@ where
             return Err(not_assigned());
         }
         // each distinct key is answered once, in first-seen order (check_against wants every distinct key once)
-        let mut keys: Vec<&PolicyGuardKey> = Vec::new();
+        // owned, not borrowed from the request: a borrowed key list held across the reads below makes the future
+        // non-`Send` (rustc's higher-ranked lifetime limit); at most 32 keys (§3.16), so the copy is bounded
+        let mut keys: Vec<PolicyGuardKey> = Vec::new();
         for k in &req.guard_keys {
-            if !keys.contains(&k) {
-                keys.push(k);
+            if !keys.contains(k) {
+                keys.push(k.clone());
             }
         }
         for k in &keys {
@@ -1238,11 +1256,11 @@ where
                 }
                 .encode_in(&scope)?,
             ];
-            first.extend(guard_first_keys(&scope, keys.iter().copied()));
+            first.extend(guard_first_keys(&scope, &keys));
             first.extend(name_key.clone());
             snap.prime(first, MIXED_VALUE_MAX).await?;
             // round 2, the records round 1 names: credential bodies, the bucket's record, stripe and document
-            let mut second = guard_second_keys(&mut snap, &scope, keys.iter().copied()).await;
+            let mut second = guard_second_keys(&mut snap, &scope, &keys).await;
             if let Some(k) = &name_key {
                 second.extend(bucket_second_keys(&mut snap, &scope, k.clone()).await);
             }
@@ -1262,10 +1280,8 @@ where
             .ok_or_else(malformed)?;
             let mut guards = Vec::with_capacity(keys.len());
             for k in keys {
-                guards.push((
-                    k.clone(),
-                    read_guard(&mut snap, &scope, k, stand_ins, stripe0).await?,
-                ));
+                let read = read_guard(&mut snap, &scope, &k, stand_ins, stripe0).await?;
+                guards.push((k, read));
             }
             let (bucket, bucket_policy, bucket_owner) = match (&req.bucket, name_key) {
                 (Some(name), Some(key)) => match read_bucket(&mut snap, &scope, name, key).await? {
@@ -1454,15 +1470,12 @@ pub(crate) const MIXED_VALUE_MAX: usize = nv_stx_metadata::value::MAX_VALUE_LEN;
 
 /// D37: the keys `read_guard` reads first for each of `keys` (its NsPolicy and bucket stripes, a credential's
 /// `0x45` index), known before any read. NsPolicy stripe 0 is answered from the stripe the caller read.
-pub(crate) fn guard_first_keys<'k>(
-    scope: &NamespaceScope,
-    keys: impl IntoIterator<Item = &'k PolicyGuardKey>,
-) -> Vec<Vec<u8>> {
+pub(crate) fn guard_first_keys(scope: &NamespaceScope, keys: &[PolicyGuardKey]) -> Vec<Vec<u8>> {
     let stripe = |scope_kind, stripe| PolicyStripeKey {
         scope: scope_kind,
         stripe,
     };
-    keys.into_iter()
+    keys.iter()
         .filter_map(|k| match k {
             PolicyGuardKey::NsPolicy { stripe: s } if *s != 0 => {
                 stripe(StripeScope::Namespace, *s).encode_in(scope).ok()
@@ -1488,10 +1501,10 @@ pub(crate) fn guard_first_keys<'k>(
 
 /// D37: the keys `read_guard` reads second (a credential's `0x08` body, named by its primed `0x45` index), from the
 /// cache. A key that cannot be derived is left out: the guard read then reads and refuses exactly as it would.
-pub(crate) async fn guard_second_keys<'k, P: PolicySnapshot>(
+pub(crate) async fn guard_second_keys<P: PolicySnapshot>(
     snap: &mut Prefetch<'_, P>,
     scope: &NamespaceScope,
-    keys: impl IntoIterator<Item = &'k PolicyGuardKey>,
+    keys: &[PolicyGuardKey],
 ) -> Vec<Vec<u8>> {
     let mut out = Vec::new();
     for k in keys {

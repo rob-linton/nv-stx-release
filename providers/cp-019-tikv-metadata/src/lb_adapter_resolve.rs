@@ -73,12 +73,12 @@ async fn prime_resolve<P: PolicySnapshot>(
         .encode_in(scope)?,
         head_key.clone(),
     ];
-    first.extend(guard_first_keys(
-        scope,
-        req.ctx.guards.pairs().map(|(k, _)| k),
-    ));
+    // D37 item 3: owned keys, so no borrowing iterator is held across a read and the future stays `Send`; bounded by
+    // MAX_POLICY_GUARDS (1,024)
+    let guard_keys: Vec<PolicyGuardKey> = req.ctx.guards.pairs().map(|(k, _)| k.clone()).collect();
+    first.extend(guard_first_keys(scope, &guard_keys));
     snap.prime(first, MIXED_VALUE_MAX).await?;
-    let mut second = guard_second_keys(snap, scope, req.ctx.guards.pairs().map(|(k, _)| k)).await;
+    let mut second = guard_second_keys(snap, scope, &guard_keys).await;
     if let Ok(Some(head)) = read_record::<ObjectHead, _>(snap, head_key).await
         && let Some(generation) = <[u8; 16]>::try_from(head.current.as_slice())
             .ok()
@@ -662,7 +662,12 @@ where
         }
         // the stripe 0 this snapshot just read answers an `NsPolicy{0}` guard pair without a second read (0.25)
         let stripe0 = NonZeroU64::new(ns0.policy_generation).ok_or_else(malformed)?;
-        for (k, g) in ctx.guards.pairs() {
+        // D37 item 3: owned pairs, so no borrowing iterator is held across a read and the future stays `Send`; bounded by
+        // MAX_POLICY_GUARDS (1,024)
+        let pairs: Vec<(PolicyGuardKey, NonZeroU64)> =
+            ctx.guards.pairs().map(|(k, g)| (k.clone(), g)).collect();
+        for (k, g) in &pairs {
+            let (k, g) = (k, *g);
             match read_guard(snap, scope, k, &self.ports.guards, stripe0).await {
                 // SEAM-03 INV-MD-16 OD-MD-36: a stored NsPolicy stripe that disagrees with stripe 0 is malformed
                 // state, never a policy change; ReadPolicyState refuses the same store (0.25)

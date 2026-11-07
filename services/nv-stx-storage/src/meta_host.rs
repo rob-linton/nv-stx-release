@@ -129,10 +129,10 @@ where
         served_outcome(served, method, bound)
     }
 
-    /// D37: the call runs as its own task on the process runtime's blocking pool, so a session's META calls no longer
-    /// wait for each other on its thread; the same bound applies, and `done` gets the outcome
-    /// [`MetaServe::serve_meta`] returns. A blocking-pool task, not an async one: CP-019's adapter futures are not
-    /// `Send` (a higher-ranked lifetime of its snapshot port rustc cannot prove), so they are driven where they start.
+    /// D37: the call runs as its own task on the process runtime, so a session's META calls never wait for each other
+    /// on its thread; the same bound applies, and `done` gets the outcome [`MetaServe::serve_meta`] returns. D37 item
+    /// 3: an async task, no longer a blocking-pool thread parked in `block_on` (CP-019's `serve_meta` future is `Send`,
+    /// asserted at compile time in CP-019), so no thread handoff per call.
     fn spawn_meta(
         self: Arc<Self>,
         peer: ServiceInstanceRef,
@@ -142,7 +142,12 @@ where
         done: MetaDone,
     ) {
         let rt = self.rt.clone();
-        rt.spawn_blocking(move || done(self.serve_meta(&peer, method, &body, budget)));
+        let bound = budget.min(MAX_META_CALL);
+        rt.spawn(async move {
+            let served =
+                tokio::time::timeout(bound, self.adapter.serve_meta(&peer, method, &body)).await;
+            done(served_outcome(served, method, bound));
+        });
     }
 }
 
