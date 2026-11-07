@@ -105,17 +105,25 @@ pub(crate) struct RegisteredDevice {
     /// records written before C1b-1 and left out of the JSON while unknown, so those records encode unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) binding_id: Option<String>,
-    /// The credential generation a channel renewal replaced (S1.9 C2b; SEAM-23 §3.6.2, owner rulings RN-4 and RN-6):
-    /// admitted on the channel only while `now < overlap_until_unix_ms` and until the first session admitted with the
-    /// current generation, which clears it. Absent outside an overlap and from records written before C2b, and left
-    /// out of the JSON while absent, so those records encode unchanged.
+    /// The credential generation a channel renewal replaced (S1.9 C2b; SEAM-23 §3.6.2, owner rulings RN-4, RN-5/RN-6
+    /// as amended 8 November 2026): admitted on the channel only while `now < overlap_until_unix_ms` (the previous
+    /// leaf's own `notAfter`) and until the first session admitted with the current generation, which clears it.
+    /// Absent outside that window and from records written before C2b, and left out of the JSON while absent, so those
+    /// records encode unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) previous_credential_generation: Option<u64>,
-    /// The end of the previous generation's overlap, Unix milliseconds (`now + credential.overlap_s` at the renewal).
+    /// SHA-256 of the previous generation's leaf DER, lower-case hex (S1.9 C2d, owner ruling RN-9): while the previous
+    /// generation is admissible, the leaf a card presents at admission may equal it instead of the current leaf.
+    /// Cleared with the previous generation; absent from records written before C2d (whose previous leaf is then never
+    /// admitted) and left out of the JSON while absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) previous_leaf_sha256_hex: Option<String>,
+    /// The end of the previous generation's window, Unix milliseconds: the previous leaf's own `notAfter` × 1000, set
+    /// at the renewal (RN-5/RN-6 as amended; the name is C2b's, kept so stored records decode unchanged).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) overlap_until_unix_ms: Option<u64>,
-    /// The `operation_key` of the last successful renewal (RN-5: a retry of it at the previous generation, inside the
-    /// overlap, gets the stored chain again).
+    /// The `operation_key` of the last successful renewal (RN-5: a retry of it at the previous generation, inside its
+    /// window, gets the stored chain again).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) last_renew_operation_key: Option<String>,
 }

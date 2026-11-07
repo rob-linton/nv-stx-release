@@ -30,11 +30,16 @@
 //!   `SESSION_ERROR`, then close. [`renew`] runs RN-4's checks in order (name 403 `CON_ACTION_NOT_DELEGATED`, target
 //!   403 `ID_ROLE_MISMATCH`, generations 409 `CON_BINDING_STALE`, the session's single-use nonce and the `MK`
 //!   `pop_sig` over `renew_digest` 401 `ID_KEY_POSSESSION_FAILED`, a removed device 409 `CON_CREDENTIAL_REVOKED`),
-//!   then issues generation + 1 and writes the credential, the previous generation, `overlap_until` and the
-//!   `operation_key` in one store transaction; the RESPONSE goes on the same stream with END_STREAM. The same
-//!   `operation_key` from the previous generation inside the overlap gets the stored chain again (RN-5). The previous
-//!   generation is admitted (R-C4 header, R-C5 HELLO) only while `now < overlap_until` and until the first session
-//!   admitted with the current one, which clears it (RN-6; `credential.overlap_s`, default 3 600 s).
+//!   then issues generation + 1 and writes the credential, the previous generation, the previous leaf's SHA-256 and
+//!   `notAfter` (held in `overlap_until_unix_ms`) and the `operation_key` in one store transaction; the RESPONSE goes
+//!   on the same stream with END_STREAM. The same `operation_key` from the previous generation inside its window gets
+//!   the stored chain again (RN-5). The previous generation is admitted (R-C4 header, R-C5 HELLO) only until the first
+//!   session admitted with the current one, which clears it, or until the previous leaf's own `notAfter`, whichever
+//!   comes first (RN-5/RN-6 as amended 8 November 2026; no `credential.overlap_s`).
+//! - **Leaf pinning** (RN-9). At R-C4 the presented leaf's SHA-256 must equal the stored current leaf's
+//!   (`credential_chain_der_hex[0]`), or the stored previous leaf's while the previous generation is admissible; the
+//!   credential-generation header and HELLO key 9 (`credential_generation`) must name the generation of the leaf actually presented. Any
+//!   mismatch is 409 `CON_BINDING_STALE` before `200`, nothing recorded.
 //! - **View** (R-C8): the in-memory [`Channels`] table, never persisted, feeds `channel {state, session_id?,
 //!   connected_at?}` in the registered-devices views.
 //!
@@ -96,8 +101,6 @@ pub(crate) const SILENCE_HEARTBEATS: u64 = 3;
 const SUPPORTED: FeatureSet = FeatureSet::EMPTY.with(feature::CHANNEL_CORE);
 /// The registry state of a removed device.
 const REMOVED: &str = "removed";
-/// `credential.overlap_s`'s default (SEAM-23 §8: 1 h; owner ruling RN-6).
-pub(crate) const DEFAULT_OVERLAP_S: u64 = 3_600;
 
 /// The verifier of `console.api`'s OPTIONAL client certificate: webpki under the device-management CA certificate
 /// `ca` as the one trust anchor. An anchor is a subject and a key, so a card's stored `[leaf, CA]` chain verifies even
@@ -135,8 +138,6 @@ struct Live {
 pub(crate) struct Channels {
     heartbeat_ms: AtomicU64,
     admit_ms: AtomicU64,
-    /// `credential.overlap_s` (SEAM-23 §8, owner ruling RN-6), held in milliseconds so tests can inject a short one.
-    overlap_ms: AtomicU64,
     live: Mutex<HashMap<String, Live>>,
 }
 
@@ -183,20 +184,8 @@ impl Channels {
             admit_ms: AtomicU64::new(
                 u64::try_from(REQUEST_DEADLINE.as_millis()).unwrap_or(u64::MAX),
             ),
-            overlap_ms: AtomicU64::new(DEFAULT_OVERLAP_S.saturating_mul(1000)),
             live: Mutex::new(HashMap::new()),
         }
-    }
-
-    /// The previous credential generation's overlap after a renewal (RN-6, `credential.overlap_s`, default
-    /// [`DEFAULT_OVERLAP_S`]). Tests inject a short one.
-    #[cfg(test)]
-    pub(crate) fn set_overlap_ms(&self, ms: u64) {
-        self.overlap_ms.store(ms.max(1), Ordering::Relaxed);
-    }
-
-    fn overlap_ms(&self) -> u64 {
-        self.overlap_ms.load(Ordering::Relaxed).max(1)
     }
 
     /// How long an h2 connection may live before one of its streams is admitted ([`REQUEST_DEADLINE`]). Tests inject
@@ -422,6 +411,9 @@ fn refuse(respond: &mut SendResponse<Bytes>, code: ErrorCode) {
 struct Admitted {
     node: NodeId,
     record: RegisteredDevice,
+    /// The credential generation of the leaf the card presented (RN-9): the record's current one, or its previous one
+    /// inside the previous generation's window.
+    credential_generation: u64,
 }
 
 /// The R-C4 checks before `200`, in the module doc's order. Nothing is written on any outcome.
@@ -478,23 +470,56 @@ fn admit<B>(req: &Request<B>, peer: &Peer, console: &Console) -> Result<Admitted
             .and_then(|v| v.parse::<u64>().ok())
             .ok_or(err::ERR_MALFORMED_MESSAGE)
     };
-    // §3.8: the generation headers are redundant with HELLO; a mismatch is 409 before streaming
-    if generation(BINDING_GENERATION_HEADER)? != record.binding_generation
-        || !credential_generation_admissible(
-            &record,
-            generation(CREDENTIAL_GENERATION_HEADER)?,
-            console.wall_ms(),
-        )
+    let bg = generation(BINDING_GENERATION_HEADER)?;
+    let cg = generation(CREDENTIAL_GENERATION_HEADER)?;
+    // §3.8: the generation headers are redundant with HELLO; a mismatch is 409 before streaming. SEAM-23 INV-CON-16
+    // (RN-9): the presented leaf is pinned to the stored current or previous leaf, and the credential-generation
+    // header names the generation of that leaf, never merely one the record admits
+    if bg != record.binding_generation
+        || presented_leaf_generation(&record, leaf, console.wall_ms()) != Some(cg)
     {
         return Err(con::CON_BINDING_STALE);
     }
-    Ok(Admitted { node, record })
+    Ok(Admitted {
+        node,
+        record,
+        credential_generation: cg,
+    })
 }
 
-/// RN-6: the record's current credential generation, or the previous one while `now_ms < overlap_until` (the first
-/// session admitted with the current generation clears the previous one, [`pin_binding`]).
+/// SHA-256 of `der`, lower-case hex.
+fn sha256_hex(der: &[u8]) -> String {
+    enroll::hex(aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, der).as_ref())
+}
+
+/// RN-9: the credential generation of the presented `leaf`: the record's current generation when SHA-256(leaf) equals
+/// the SHA-256 of the stored current leaf (`credential_chain_der_hex[0]`); the previous generation when it equals the
+/// stored previous leaf's SHA-256 while that generation is admissible; else none.
+fn presented_leaf_generation(
+    d: &RegisteredDevice,
+    leaf: &CertificateDer<'_>,
+    now_ms: u64,
+) -> Option<u64> {
+    let presented = sha256_hex(leaf.as_ref());
+    let current = d
+        .credential_chain_der_hex
+        .first()
+        .and_then(|h| enroll::unhex(h))
+        .map(|der| sha256_hex(&der));
+    if current.as_deref() == Some(presented.as_str()) {
+        return Some(d.credential_generation);
+    }
+    let previous = d.previous_credential_generation?;
+    (d.previous_leaf_sha256_hex.as_deref() == Some(presented.as_str())
+        && credential_generation_admissible(d, previous, now_ms))
+    .then_some(previous)
+}
+
+/// RN-5/RN-6 (amended 8 November 2026): the record's current credential generation, or the previous one while
+/// `now_ms < overlap_until_unix_ms`, which holds the previous leaf's own `notAfter` (the first session admitted with the
+/// current generation clears the previous one, [`pin_binding`]).
 fn credential_generation_admissible(d: &RegisteredDevice, cg: u64, now_ms: u64) -> bool {
-    // SEAM-23 INV-CON-16: an older generation is admitted only inside the recorded overlap, never after it
+    // SEAM-23 INV-CON-16: an older generation is admitted only inside its window, never after it
     cg == d.credential_generation
         || (d.previous_credential_generation == Some(cg)
             && d.overlap_until_unix_ms.is_some_and(|t| now_ms < t))
@@ -619,14 +644,11 @@ fn check_hello(hello: &Hello, a: &Admitted, console: &Console) -> Result<(), Err
     if hello.node_id != a.node || hello.console_id != console.store.identity().console_id {
         return Err(con::CON_WRONG_CONSOLE);
     }
-    // R-C5 (§3.10.1 keys 8-10): the generation triple is the record's (the credential generation the current one, or
-    // the previous one inside the RN-6 overlap)
+    // R-C5 (§3.10.1 keys 8-10): the generation triple is the record's; SEAM-23 INV-CON-16 (RN-9): the credential
+    // generation (key 9) is the presented leaf's, still admissible now
     if hello.binding_generation.get() != a.record.binding_generation
-        || !credential_generation_admissible(
-            &a.record,
-            hello.credential_generation.get(),
-            console.wall_ms(),
-        )
+        || hello.credential_generation.get() != a.credential_generation
+        || !credential_generation_admissible(&a.record, a.credential_generation, console.wall_ms())
         || hello.delegation_revision != a.record.delegation_revision
     {
         return Err(con::CON_BINDING_STALE);
@@ -662,6 +684,7 @@ fn pin_binding(hello: &Hello, a: &Admitted, console: &Console) -> Result<(), Err
         // RN-6: the first session admitted with the current generation clears the previous one at once
         if cg == d.credential_generation && d.previous_credential_generation.is_some() {
             next.previous_credential_generation = None;
+            next.previous_leaf_sha256_hex = None;
             next.overlap_until_unix_ms = None;
         }
         if next == *d {
@@ -1011,7 +1034,6 @@ fn renew(
         return Err(Status(err::ERR_MALFORMED_MESSAGE));
     };
     let now_ms = console.wall_ms();
-    let overlap_ms = console.channels.overlap_ms();
     let nonce = st.nonce;
     let session_id = st.session_id;
     let node_text = st.node.to_text();
@@ -1030,10 +1052,10 @@ fn renew(
             && body.credential_generation == req.credential_generation
             && body.key_epoch == st.key_epoch;
         let fresh = st.credential_generation == d.credential_generation;
-        // RN-5: the last renewal again, from the previous generation inside the overlap
+        // RN-5 (amended): the last renewal again, from the previous generation inside its window (until the first
+        // new-generation session or the previous leaf's notAfter)
         let retry = !fresh
-            && d.previous_credential_generation == Some(st.credential_generation)
-            && d.overlap_until_unix_ms.is_some_and(|t| now_ms < t)
+            && credential_generation_admissible(d, st.credential_generation, now_ms)
             && d.last_renew_operation_key.as_deref() == Some(op_key);
         if !generations || !(fresh || retry) {
             return Err(Status(con::CON_BINDING_STALE));
@@ -1096,7 +1118,13 @@ fn renew(
         next.credential_chain_der_hex = c.chain.iter().map(|der| enroll::hex(der.as_ref())).collect();
         next.credential_not_after_unix_s = c.not_after;
         next.previous_credential_generation = Some(d.credential_generation);
-        next.overlap_until_unix_ms = Some(now_ms.saturating_add(overlap_ms));
+        // RN-9: the previous leaf is pinned by its SHA-256; RN-5/RN-6 (amended): its window ends at its own notAfter
+        next.previous_leaf_sha256_hex = d
+            .credential_chain_der_hex
+            .first()
+            .and_then(|h| enroll::unhex(h))
+            .map(|der| sha256_hex(&der));
+        next.overlap_until_unix_ms = Some(d.credential_not_after_unix_s.saturating_mul(1000));
         next.last_renew_operation_key = Some(op_key.to_owned());
         let answer = RenewResponse {
             credential_generation: next_g,
@@ -1178,6 +1206,7 @@ impl Console {
             credential_not_after_unix_s: c.not_after,
             binding_id: None,
             previous_credential_generation: None,
+            previous_leaf_sha256_hex: None,
             overlap_until_unix_ms: None,
             last_renew_operation_key: None,
         };
@@ -1185,6 +1214,24 @@ impl Console {
             .transact(|_| Ok::<_, ()>((vec![Rec::Device(d)], ())))
             .expect("store the device");
         c.chain
+    }
+
+    /// The test hook of RN-5/RN-6 (amended): moves the end of `node`'s previous-generation window, the stored previous
+    /// leaf's `notAfter` (Unix milliseconds), as if that `notAfter` had been reached.
+    #[allow(clippy::expect_used)]
+    pub(crate) fn set_previous_not_after_for_test(&self, node: &NodeId, unix_ms: u64) {
+        self.store
+            .transact(|e| {
+                let mut d = e.device(&node.to_text()).cloned().ok_or(())?;
+                d.overlap_until_unix_ms = Some(unix_ms);
+                Ok::<_, ()>((vec![Rec::Device(d)], ()))
+            })
+            .expect("store the device");
+    }
+
+    /// The console's clock, Unix milliseconds.
+    pub(crate) fn wall_ms_for_test(&self) -> u64 {
+        self.wall_ms()
     }
 
     /// The console's clock, Unix seconds.

@@ -30,8 +30,11 @@
 //!   and `pop_sig` signed by `MK` in the key store over `renew_digest` of the HELLO_ACK's session and nonce. The
 //!   RESPONSE is awaited for `RENEW_TTL_MS`. A 200 goes to [`RenewStore::install`]; once that is durable the card sends
 //!   `GOAWAY(CON_SESSION_SUPERSEDED)` and reconnects at once, and the task re-reads the binding (the new credential)
-//!   before every attempt. A refusal, a timeout or a refused install is one warn with its cause and retries at the
-//!   next session or after 10 % of the remaining lifetime, whichever is sooner.
+//!   before every attempt. A refusal or a refused install is one warn with its cause and retries at the next session
+//!   or after 10 % of the remaining lifetime, whichever is sooner. No RESPONSE within `RENEW_TTL_MS` is one warn
+//!   (cause `timeout`), then `GOAWAY(ERR_DEADLINE_EXCEEDED)` and close ([`Close::RenewTimeout`], `renew_timeout`): the
+//!   task reconnects with the normal backoff and the next session renews at once (the RN-5 retry; C2d ruling). After
+//!   an install, no renewal is due before `max(0.4 × lifetime, 3600 s)` (#1187 MED-2).
 //!
 //! Logs: one info when a session is up (its session ID), one warn per close with its cause, one warn per failed
 //! renewal with its cause; never a key, a nonce, a signature or a certificate.
@@ -124,6 +127,14 @@ const MAX_RENEW_WAIT_S: u64 = 86_400;
 /// (RN-7's lower bound of f). A renewal point already in the past (a card clock ahead of the console's, a leaf shorter
 /// than the profile's lifetime) can then never renew again at once in a loop (C2c review HIGH-2).
 const MIN_RENEW_INTERVAL_PM: u64 = FRACTION_PM.0;
+/// The absolute lower bound of that interval, seconds (#1187 MED-2): a very short leaf never renews in a tight loop.
+const MIN_RENEW_FLOOR_S: u64 = 3_600;
+
+/// The anti-loop floor after an install, seconds: `max(0.4 × lifetime, MIN_RENEW_FLOOR_S)` of a leaf valid over
+/// `[not_before, not_after]`.
+fn install_floor_s(not_before: u64, not_after: u64) -> u64 {
+    lifetime_share_s(not_before, not_after, MIN_RENEW_INTERVAL_PM).max(MIN_RENEW_FLOOR_S)
+}
 
 /// RN-7: the renewal point of a leaf valid over `[not_before, not_after]` (Unix s, read from the leaf itself by
 /// `mgmt_credential_validity`): notBefore + lifetime × f, f in thousandths.
@@ -208,12 +219,11 @@ impl Renewal {
         } else {
             scheduled
         };
-        // C2c review HIGH-2: never sooner than the minimum interval after this task's last install
+        // C2c review HIGH-2, #1187 MED-2: never sooner than the floor after this task's last install
         match self.installed_at_s {
-            Some(at) => due.max(at.saturating_add(lifetime_share_s(
+            Some(at) => due.max(at.saturating_add(install_floor_s(
                 t.credential_not_before,
                 t.credential_not_after,
-                MIN_RENEW_INTERVAL_PM,
             ))),
             None => due,
         }
@@ -443,6 +453,9 @@ pub(crate) enum Close {
     Backpressure,
     /// A renewed credential is durable: the card closed with `GOAWAY` to reconnect with it at once (RN-7 step 4).
     Renewed,
+    /// The renewal in flight had no RESPONSE within `RENEW_TTL_MS`: the card closed with `GOAWAY`; the task reconnects
+    /// with the normal backoff and the next session renews at once (the RN-5 retry).
+    RenewTimeout,
 }
 
 impl Close {
@@ -460,6 +473,7 @@ impl Close {
             Close::Sent(_) => "card_session_error",
             Close::Backpressure => "backpressure",
             Close::Renewed => "renewed",
+            Close::RenewTimeout => "renew_timeout",
         }
     }
 
@@ -761,6 +775,22 @@ impl Session {
             .map_err(|_| Close::Ended)
     }
 
+    /// Sends `GOAWAY(reason)` and ends the request body (or resets the stream when the body cannot be encoded).
+    fn goaway(&mut self, reason: u32) {
+        let goaway = GoAway {
+            last_accepted_stream: 0,
+            reason,
+            retry_after_ms: 0,
+        }
+        .encode();
+        match goaway {
+            Ok(b) => {
+                let _ = self.send_frame(FrameType::GoAway, FLAG_END_STREAM, &b);
+            }
+            Err(_) => self.send.send_reset(h2::Reason::NO_ERROR),
+        }
+    }
+
     /// Sends `SESSION_ERROR(code)` and ends the request body (§3.9.2: the sender closes).
     fn error(&mut self, code: ErrorCode) -> Close {
         let body = registry::lookup(code).and_then(|entry| {
@@ -900,8 +930,11 @@ impl Session {
                 // RN-7: a renewal is due, or the one in flight had no RESPONSE within RENEW_TTL_MS
                 () = tokio::time::sleep_until(wake) => {
                     if inflight.take().is_some() {
+                        // C2d ruling: a renewal timeout closes the session; retry_at_s is set, so the next session
+                        // renews at once (the RN-5 retry)
                         renewal.failed(t, "timeout", 0);
-                        failed_here = true;
+                        self.goaway(err::ERR_DEADLINE_EXCEEDED.get());
+                        return Close::RenewTimeout;
                     } else if !renewal.renew_now(t, renewal.now_s(), failed_here) {
                         // the capped wait ended before the renewal point: re-armed below (C2c review HIGH-1)
                     } else if let Some((request_id, body)) = renew_request(t, ack, seq, keys) {
@@ -964,18 +997,7 @@ impl Session {
                                     Ok(_) => {
                                         renewal.installed();
                                         // RN-7 step 4: the new credential is durable; close and reconnect with it
-                                        let goaway = GoAway {
-                                            last_accepted_stream: 0,
-                                            reason: con::CON_SESSION_SUPERSEDED.get(),
-                                            retry_after_ms: 0,
-                                        }
-                                        .encode();
-                                        match goaway {
-                                            Ok(b) => {
-                                                let _ = self.send_frame(FrameType::GoAway, FLAG_END_STREAM, &b);
-                                            }
-                                            Err(_) => self.send.send_reset(h2::Reason::NO_ERROR),
-                                        }
+                                        self.goaway(con::CON_SESSION_SUPERSEDED.get());
                                         return Close::Renewed;
                                     }
                                     Err((cause, code)) => {
@@ -1119,6 +1141,35 @@ mod tests {
         assert!(r.renew_now(&t, scheduled_renewal_s(nb, na, r.fraction_pm), false));
         // the profile's lifetime is not used: a 7-day schedule point would be later than the 3-day leaf's
         assert!(r.renew_now(&t, nb + LIFE * 6 / 10, false));
+
+        // #1187 MED-2: for a short leaf (here 1 000 s, so 0.4 × lifetime = 400 s) the floor after an install is the
+        // absolute 3 600 s, never 0.4 × lifetime
+        assert_eq!(install_floor_s(1_000, 2_000), MIN_RENEW_FLOOR_S);
+        assert_eq!(install_floor_s(nb, na), LIFE * MIN_RENEW_INTERVAL_PM / 1000);
+        let mut r = Renewal::new(Arc::clone(&rs), ChannelTiming::PRODUCTION);
+        let mut short = t.clone();
+        short.credential_not_before = 1_000;
+        short.credential_not_after = 2_000;
+        let now = 1_500;
+        r.installed_at_s = Some(now);
+        assert!(r.due_s(&short, now, false) >= now + 3_600);
+        assert!(!r.renew_now(&short, now + 3_599, false));
+        assert!(r.renew_now(&short, now + 3_600, false));
+
+        // C2d ruling, the timeout decision: the failure the timeout branch records makes the next session renew at
+        // once (the RN-5 retry), and the close it returns names `renew_timeout`
+        let mut r = Renewal::new(Arc::clone(&rs), ChannelTiming::PRODUCTION);
+        assert_eq!(
+            r.due_s(&t, nb + 10, false),
+            scheduled_renewal_s(nb, na, r.fraction_pm)
+        );
+        r.failed(&t, "timeout", 0);
+        let now = r.now_s();
+        assert_eq!(r.due_s(&t, now, false), now);
+        assert_eq!(
+            (Close::RenewTimeout.cause(), Close::RenewTimeout.code()),
+            ("renew_timeout", 0)
+        );
         let _ = std::fs::remove_dir_all(&d);
     }
 

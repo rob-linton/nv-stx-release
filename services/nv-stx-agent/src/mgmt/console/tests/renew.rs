@@ -217,6 +217,22 @@ fn renew_deny_a_chain_under_another_ca_key() {
     c.deny_then_allow(&r, RenewRefusal::Credential("ID_CERT_CHAIN_INVALID"));
 }
 
+/// DENY (#1187 MED-1): a delivered CA with the stored CA's key but another subject. The key check and
+/// `check_mgmt_credential` under the stored CA both pass, but the delivered `[leaf, CA]` yields no validity window:
+/// refused, nothing journalled (paired with the ALLOW on the same card).
+#[test]
+fn renew_deny_a_delivered_ca_with_the_same_key_and_another_subject() {
+    let c = RenewCard::new("renew-ca-other-subject");
+    let mut r = c.valid();
+    r.credential_chain[1] = c.pki.ca_other_subject("ca1", now_s());
+    assert_eq!(
+        leaf_spki(&r.credential_chain[1]),
+        leaf_spki(&c.latest().established.unwrap().credential_chain[1]),
+        "the same CA key"
+    );
+    c.deny_then_allow(&r, RenewRefusal::Validity);
+}
+
 /// DENY: an expired leaf (issued 8 days before the card's clock, so past its notAfter): `ID_CERT_EXPIRED`.
 #[test]
 fn renew_deny_an_expired_leaf() {

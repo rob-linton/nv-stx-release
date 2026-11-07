@@ -11,7 +11,8 @@
 //!    delivered CA carries the stored key-9 CA's key (compared by SPKI, never by DER: the console re-issues its CA
 //!    certificate per serve); the leaf passes `check_mgmt_credential` under the STORED CA as the one anchor, for this
 //!    card's `MK`, this console, this node and this binding generation, at the card's clock (not expired); and
-//!    `credential_not_after` is the leaf's `notAfter`;
+//!    `credential_not_after` is the leaf's `notAfter`; and the delivered `[leaf, CA]` yields the leaf's own validity
+//!    window (`mgmt_credential_validity` is `Some`, #1187 MED-1);
 //! 4. one `0x8021` update of the same binding (keys 7, 9 and 10 changed, every other key kept), durable before it is
 //!    used.
 //!
@@ -27,7 +28,7 @@ use nv_stx_console_proto::binding::{
 };
 use nv_stx_console_proto::envelope::RenewResponse;
 use nv_stx_errors::ErrorCode;
-use nv_stx_identity::cert::{CertificateDer, check_mgmt_credential};
+use nv_stx_identity::cert::{CertificateDer, check_mgmt_credential, mgmt_credential_validity};
 use nv_stx_identity::node::MK_KEY_NAME;
 use nv_stx_identity::peer_binding::leaf_spki;
 use nv_stx_types::id::{ConsoleBindingId, NodeId};
@@ -53,6 +54,8 @@ pub(crate) enum RenewRefusal {
     Credential(&'static str),
     /// `credential_not_after` is not the leaf's `notAfter`, or not in the future.
     NotAfter,
+    /// The delivered `[leaf, CA]` has no readable validity window (`mgmt_credential_validity` is `None`).
+    Validity,
     /// The key store, the journal or the encoder failed: nothing is known to be journalled.
     Unavailable,
 }
@@ -67,6 +70,7 @@ impl RenewRefusal {
             RenewRefusal::CaKey => "ca_key",
             RenewRefusal::Credential(code) => code,
             RenewRefusal::NotAfter => "credential_not_after",
+            RenewRefusal::Validity => "validity_window",
             RenewRefusal::Unavailable => "unavailable",
         }
     }
@@ -145,6 +149,15 @@ pub(crate) fn check_renewed(
     .map_err(|c| RenewRefusal::Credential(c.code()))?;
     if facts.not_after != r.credential_not_after || facts.not_after <= now_s {
         return Err(RenewRefusal::NotAfter);
+    }
+    // #1187 MED-1: the chain as delivered must yield the leaf's own validity window, which the RN-7 schedule reads
+    // after the install (a delivered CA with the stored key but another subject has none: refused, never installed)
+    let delivered = [
+        CertificateDer::from(leaf.as_slice()),
+        CertificateDer::from(delivered_ca.as_slice()),
+    ];
+    if mgmt_credential_validity(&delivered).is_none() {
+        return Err(RenewRefusal::Validity);
     }
     Ok(next)
 }

@@ -21,7 +21,8 @@
 //!
 //! - S1.9 C2b, credential renewal (SEAM-23 §3.6.1, §3.6.2; owner rulings RN-2..RN-6): ALLOW renew → 200 at
 //!   generation 2 under the console CA (same MK and SAN), the views at generation 2, the new chain admitted; the RN-6
-//!   overlap admits the old credential until the first new-generation session or `overlap_until`, then 409; the RN-5
+//!   window (amended) admits the old leaf until the first new-generation session or the old leaf's notAfter, then 409;
+//!   RN-9 pins the presented leaf (old leaf + header 2, new leaf + header 1: 409, paired with the ALLOWs); the RN-5
 //!   retry replays the stored chain; DENY wrong nonce, replayed nonce, another key's or another generation's
 //!   `pop_sig`, another target, a stale generation and `con.key.rotate`, each persisting nothing; a REQUEST before
 //!   `HELLO_ACK`, on an odd or a reused stream ID, is `SESSION_ERROR`, then close.
@@ -996,7 +997,23 @@ fn channel_renew_allow_retry_overlap_and_paired_denies() {
             ),
             (2, Some(1), good.operation_key.clone())
         );
-        assert!(after.overlap_until_unix_ms.unwrap() > b.console.wall_s_for_test() * 1000);
+        // RN-9: the previous leaf is pinned by its SHA-256; RN-5/RN-6 (amended): its window ends at the previous leaf's
+        // own notAfter, not after a fixed overlap (it is later than C2b's 1 h)
+        let old_leaf_sha: String =
+            aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &card.chain[0])
+                .as_ref()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+        assert_eq!(
+            after.previous_leaf_sha256_hex.as_deref(),
+            Some(old_leaf_sha.as_str())
+        );
+        assert_eq!(
+            after.overlap_until_unix_ms,
+            Some(before.credential_not_after_unix_s * 1000)
+        );
+        assert!(after.overlap_until_unix_ms.unwrap() > b.console.wall_ms_for_test() + 3_600_000);
         // RN-8: both views show credential_generation 2
         let (item, entry) = views(&b.http, b.addr, &b.token, &card.node).await;
         assert_eq!(
@@ -1017,7 +1034,22 @@ fn channel_renew_allow_retry_overlap_and_paired_denies() {
         );
         assert_eq!(b.console.device_for_test(&card.node), after);
 
-        // ALLOW (overlap): the old credential at header 1 is still admitted, and its HELLO accepted
+        // RN-9 DENY: the old leaf naming generation 2 (the current one) in its header: 409, nothing recorded
+        let (st, _, body) = open_cg(&old, b.addr, &card.node, g, 2).await.unwrap();
+        assert_eq!(
+            (st, detail_code(&body).as_str()),
+            (409, "CON_BINDING_STALE")
+        );
+        // RN-9 DENY: the new leaf naming generation 1 (the previous one): 409, nothing recorded
+        let new = h2_client(&b.server_cert, card.certified(new_chain.clone()));
+        let (st, _, body) = open_cg(&new, b.addr, &card.node, g, 1).await.unwrap();
+        assert_eq!(
+            (st, detail_code(&body).as_str()),
+            (409, "CON_BINDING_STALE")
+        );
+        assert_eq!(b.console.device_for_test(&card.node), after);
+
+        // RN-9 ALLOW (paired, same device): the old leaf at header 1 is still admitted, and its HELLO accepted
         let (st, s2, body) = open_cg(&old, b.addr, &card.node, g, 1).await.unwrap();
         assert_eq!(st, 200, "{body}");
         let mut s2 = s2.unwrap();
@@ -1029,8 +1061,7 @@ fn channel_renew_allow_retry_overlap_and_paired_denies() {
         assert_eq!(r2, r, "the retry replays the stored renewal");
         assert_eq!(b.console.device_for_test(&card.node), after);
 
-        // ALLOW: a session with the new chain and header 2 is admitted; it ends the overlap
-        let new = h2_client(&b.server_cert, card.certified(new_chain.clone()));
+        // RN-9 ALLOW: a session with the new leaf and header 2 is admitted; it ends the previous generation's window
         let (st, s3, body) = open_cg(&new, b.addr, &card.node, g, 2).await.unwrap();
         assert_eq!(st, 200, "{body}");
         let mut s3 = s3.unwrap();
@@ -1039,16 +1070,21 @@ fn channel_renew_allow_retry_overlap_and_paired_denies() {
         assert_eq!(
             (
                 cleared.previous_credential_generation,
+                cleared.previous_leaf_sha256_hex.clone(),
                 cleared.overlap_until_unix_ms
             ),
-            (None, None)
+            (None, None, None)
         );
-        // DENY: after the first new-generation session the old credential gets 409
-        let (st, _, body) = open_cg(&old, b.addr, &card.node, g, 1).await.unwrap();
-        assert_eq!(
-            (st, detail_code(&body).as_str()),
-            (409, "CON_BINDING_STALE")
-        );
+        // RN-9 DENY: after the first new-generation session the old leaf gets 409 under either header
+        for header in [1, 2] {
+            let (st, _, body) = open_cg(&old, b.addr, &card.node, g, header).await.unwrap();
+            assert_eq!(
+                (st, detail_code(&body).as_str()),
+                (409, "CON_BINDING_STALE"),
+                "old leaf, header {header}"
+            );
+        }
+        assert_eq!(b.console.device_for_test(&card.node), cleared);
         // ... and the new one is still admitted (paired)
         s3.send(FrameType::Ping, b"still-up");
         let (fh, _) = s3.next_non_ping().await.expect("PONG");
@@ -1056,32 +1092,44 @@ fn channel_renew_allow_retry_overlap_and_paired_denies() {
     });
 }
 
-/// RN-6: the old credential after `overlap_until` (injected short) gets 409 while the new one is admitted; and the
-/// protocol violations: a REQUEST before HELLO_ACK, on an odd stream ID or on a reused one is SESSION_ERROR, then close
-/// (paired with a REQUEST on a new even stream that gets its RESPONSE).
+/// RN-5/RN-6 (amended): once the previous leaf's notAfter has passed (the test hook moves the stored one), the old leaf
+/// gets 409 and the RN-5 retry on a session opened before gets 409, while the new leaf is admitted; and the protocol
+/// violations: a REQUEST before HELLO_ACK, on an odd stream ID or on a reused one is SESSION_ERROR, then close (paired
+/// with a REQUEST on a new even stream that gets its RESPONSE).
 #[test]
-fn channel_renew_overlap_expires_and_protocol_violations_close() {
+fn channel_renew_previous_window_ends_at_old_not_after_and_protocol_violations_close() {
     rt().block_on(async {
         let b = bed("chan-renew-expiry").await;
-        b.console.channels.set_overlap_ms(400);
         let g = 1;
         let card = Card::new(&b.console, 0x91, g);
         let old = h2_client(&b.server_cert, card.certified(card.chain.clone()));
         let (_, s, _) = open_cg(&old, b.addr, &card.node, g, 1).await.unwrap();
         let mut s = s.unwrap();
         let ack = handshake(&mut s, &hello_cg(&card, b.console_id, g, BINDING, 1)).await;
-        let r = renewed(
-            &s.call(2, &renew_envelope(&card, 1, &renew_body(&card, &ack, g, 1)))
-                .await,
-        );
+        let good = renew_envelope(&card, 1, &renew_body(&card, &ack, g, 1));
+        let r = renewed(&s.call(2, &good).await);
         drop(s);
-        tokio::time::sleep(Duration::from_millis(700)).await;
-        // DENY: past overlap_until the old credential gets 409
+        // before the previous leaf's notAfter: the old leaf at header 1 is admitted (a session for the retry below)
+        let (st, s2, body) = open_cg(&old, b.addr, &card.node, g, 1).await.unwrap();
+        assert_eq!(st, 200, "{body}");
+        let mut s2 = s2.unwrap();
+        let ack2 = handshake(&mut s2, &hello_cg(&card, b.console_id, g, BINDING, 1)).await;
+        // the previous leaf's notAfter is reached
+        b.console
+            .set_previous_not_after_for_test(&card.node, b.console.wall_ms_for_test());
+        let expired = b.console.device_for_test(&card.node);
+        // DENY: the RN-5 retry (same operation_key, previous generation) past the window gets 409, nothing written
+        let retry = renew_envelope(&card, 1, &renew_body(&card, &ack2, g, 1));
+        assert_eq!(retry.operation_key, good.operation_key);
+        assert_refused(&s2.call(2, &retry).await, 409, con::CON_BINDING_STALE);
+        drop(s2);
+        // DENY: past the previous leaf's notAfter the old leaf gets 409
         let (st, _, body) = open_cg(&old, b.addr, &card.node, g, 1).await.unwrap();
         assert_eq!(
             (st, detail_code(&body).as_str()),
             (409, "CON_BINDING_STALE")
         );
+        assert_eq!(b.console.device_for_test(&card.node), expired);
         // ALLOW: the new credential at header 2
         let new = h2_client(&b.server_cert, card.certified(der_chain(&r)));
         let (st, s, _) = open_cg(&new, b.addr, &card.node, g, 2).await.unwrap();
