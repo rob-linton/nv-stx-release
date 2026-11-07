@@ -93,7 +93,7 @@ fn platform_consistent(pf: &PlatformFacts) -> bool {
 
 /// SEAM-19 0.32 §3.15 "Version facts": a release version is 2 to `max_parts` dot-separated parts of 1-9 ASCII digits.
 /// Anything else is `None`; step 5 refuses it and never reads it as a number.
-fn release_version(s: &str, max_parts: usize) -> Option<Vec<u64>> {
+pub(crate) fn release_version(s: &str, max_parts: usize) -> Option<Vec<u64>> {
     // At most `max_parts + 1` pieces: a longer value is refused by the count without being split further, so the cost
     // is bounded whatever the input length (the last piece then holds a '.', which no part may contain anyway).
     let parts: Vec<&str> = s.splitn(max_parts.saturating_add(1), '.').collect();
@@ -132,7 +132,7 @@ fn node_glibc_version(s: &str) -> Option<Vec<u64>> {
 }
 
 /// `a <= b`, compared numerically part by part, with a missing trailing part reading as 0 (`6.8` = `6.8.0`).
-fn version_le(a: &[u64], b: &[u64]) -> bool {
+pub(crate) fn version_le(a: &[u64], b: &[u64]) -> bool {
     let n = a.len().max(b.len());
     let at = |v: &[u64], i: usize| v.get(i).copied().unwrap_or(0);
     (0..n)
@@ -294,6 +294,8 @@ struct FileSeen {
     head: Vec<u8>,
     /// Entrypoints only: step 9's verdict, decided when the file ended (the bounded capture is already dropped).
     elf_check: Option<Result<(), &'static str>>,
+    /// Entrypoints only: the highest `GLIBC_x.y` its `DT_VERNEED` names, or why it cannot be read (step 5).
+    glibc_need: Option<Result<Option<Vec<u64>>, &'static str>>,
     /// Every file: its first (up to) four decoded bytes, for SEAM-16 V8 rule d (§3.6.1).
     magic: Vec<u8>,
     /// Entrypoints only: the first `DT_NEEDED` C++ runtime and the first other name that is neither in the V8 base set
@@ -510,15 +512,16 @@ fn stream<R: Read>(reader: R, sink: &mut dyn StagingSink) -> Result<Streamed, Ve
         sink.end_file().map_err(VerifyError::Sink)?;
         // decide the entrypoint's ELF verdict and V8 classes now and drop its capture: one capture at a time (SEAM-19
         // §3.23)
-        let (head, elf_check, undeclared_cxx, undeclared_other) =
+        let (head, elf_check, glibc_need, undeclared_cxx, undeclared_other) =
             match elf.map(|c| c.finish_classified(|name| v8_class(name, triple, &declared))) {
                 Some(f) => (
                     f.head,
                     Some(f.verdict),
+                    Some(f.glibc_need),
                     f.undeclared_cxx,
                     f.undeclared_other,
                 ),
-                None => (Vec::new(), None, None, None),
+                None => (Vec::new(), None, None, None, None),
             };
         files.insert(
             e.path,
@@ -528,6 +531,7 @@ fn stream<R: Read>(reader: R, sink: &mut dyn StagingSink) -> Result<Streamed, Ve
                 full,
                 head,
                 elf_check,
+                glibc_need,
                 magic,
                 undeclared_cxx,
                 undeclared_other,
@@ -835,6 +839,8 @@ fn evaluate(s: Streamed, p: &VerificationPolicy<'_>) -> Result<Verified, Rejecti
     }
     // SEAM-19 INV-DEP-51: each first-party Rust entrypoint is bound to its build record
     let mut dirty = false;
+    // step 5 compares each entrypoint's DT_VERNEED with its record's `binary.glibc_max`
+    let mut record_glibc: HashMap<&str, String> = HashMap::new();
     for r in &m.build.records {
         let Some(bytes) = seen(&r.path).and_then(|f| f.full.as_ref()) else {
             return reject(
@@ -867,6 +873,7 @@ fn evaluate(s: Streamed, p: &VerificationPolicy<'_>) -> Result<Verified, Rejecti
                 ),
             );
         }
+        record_glibc.insert(r.entrypoint.as_str(), rec.binary.glibc_max.clone());
         let ep_sha = eps
             .get(r.entrypoint.as_str())
             .and_then(|e| seen(&e.path))
@@ -1017,6 +1024,46 @@ fn evaluate(s: Streamed, p: &VerificationPolicy<'_>) -> Result<Verified, Rejecti
                         triple.arch_name()
                     ),
                 );
+            }
+        }
+    }
+    // WP-D0-02 (XO ruling, 7 November 2026): the GLIBC versions each ELF entrypoint needs (DT_VERNEED) are at most the
+    // node's glibc, the manifest's glibc_max and its build record's binary.glibc_max ("" = none needed), so a package
+    // that understates its needs is refused here instead of failing to load
+    for e in &m.entrypoints {
+        let Some(need) = seen(&e.path).and_then(|f| f.glibc_need.as_ref()) else {
+            continue;
+        };
+        let need = match need {
+            Err(why) => return reject(DepCode::TargetMismatch, format!("{}: {why}", e.path)),
+            Ok(None) => continue,
+            Ok(Some(v)) => v,
+        };
+        let shown = format!(
+            "GLIBC_{}",
+            need.iter()
+                .map(u64::to_string)
+                .collect::<Vec<_>>()
+                .join(".")
+        );
+        let above = |what: &str| {
+            reject(
+                DepCode::TargetMismatch,
+                format!("{} needs {shown}, above {what}", e.path),
+            )
+        };
+        if !version_le(need, &node_glibc) {
+            return above("the node's glibc");
+        }
+        if !version_le(need, &glibc_max) {
+            return above("the manifest's glibc_max");
+        }
+        if let Some(rg) = record_glibc.get(e.name.as_str()) {
+            let rv = rg
+                .strip_prefix("GLIBC_")
+                .and_then(|r| release_version(r, 3));
+            if rv.is_none_or(|rv| !version_le(need, &rv)) {
+                return above("its build record's glibc_max");
             }
         }
     }

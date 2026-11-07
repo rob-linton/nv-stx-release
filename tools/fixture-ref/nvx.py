@@ -101,6 +101,74 @@ def elf_capture(b, triple):
     return loader or (runtime_msg if runtime else None), names
 
 
+DT_VERNEED, DT_VERNEEDNUM, VERNEED_MAX, VERNAUX_MAX = 0x6FFFFFFE, 0x6FFFFFFF, 64, 1024
+
+
+def glibc_need(b):
+    """(why step 5 refuses, the highest GLIBC_x.y version b's DT_VERNEED table names or None). SEAM-19 step 5, WP-D0-02
+    (XO ruling, 7 November 2026). Only an ELF whose program headers and dynamic section read cleanly is inspected;
+    any other structure is step 9's to refuse, so this returns (None, None) for it. The table and its names must lie
+    in b[:ELF_PREFIX]. Names other than GLIBC_<release version> (GLIBC_PRIVATE, GCC_3.0) are ignored."""
+    p = b[:ELF_PREFIX]
+    u = lambda d, o, n: int.from_bytes(d[o:o + n], "little") if o + n <= len(d) else None  # noqa: E731
+    phoff, phentsize, phnum = u(p, 0x20, 8), u(p, 0x36, 2), u(p, 0x38, 2)
+    if phoff is None or phentsize is None or phnum is None or phnum == 0 or phentsize != 56 \
+            or phoff + phnum * 56 > len(p):
+        return None, None
+    loads, dyn = [], None
+    for i in range(phnum):
+        h = phoff + i * 56
+        kind, off, vaddr, filesz = u(p, h, 4), u(p, h + 8, 8), u(p, h + 16, 8), u(p, h + 32, 8)
+        if kind == 1: loads.append((off, vaddr, filesz))
+        elif kind == 2:
+            if dyn is not None: return None, None
+            dyn = (off, filesz)
+        elif kind == 3 and any(u(p, phoff + j * 56, 4) == 3 for j in range(i)): return None, None
+    if dyn is None or dyn[1] > DYN_MAX or dyn[0] + dyn[1] > len(b): return None, None
+    d = b[dyn[0]:dyn[0] + dyn[1]]
+    tags, terminated = {}, False
+    for i in range(0, len(d) - len(d) % 16, 16):
+        tag, val = u(d, i, 8), u(d, i + 8, 8)
+        if tag == 0: terminated = True; break
+        if tag in (5, 10, DT_VERNEED, DT_VERNEEDNUM): tags[tag] = val
+    if not terminated or DT_VERNEED not in tags: return None, None
+    num = tags.get(DT_VERNEEDNUM, 0)
+    if num == 0: return "DT_VERNEED without DT_VERNEEDNUM", None
+    if num > VERNEED_MAX: return "too many version-needs entries", None
+    if 5 not in tags or 10 not in tags: return "DT_VERNEED without DT_STRTAB and DT_STRSZ", None
+    to_off = lambda va: next((lo + (va - lva) for (lo, lva, sz) in loads if lva <= va < lva + sz), None)  # noqa: E731
+    t_off = to_off(tags[5])
+    if t_off is None or t_off + tags[10] > len(p): return "the dynamic string table lies outside the bounded prefix", None
+    table = p[t_off:t_off + tags[10]]
+    at = to_off(tags[DT_VERNEED])
+    if at is None: return "DT_VERNEED is not inside a PT_LOAD", None
+    outside = "the version-needs table lies outside the bounded prefix"
+    best, aux_total = None, 0
+    for i in range(num):
+        ver, cnt, aux, nxt = u(p, at, 2), u(p, at + 2, 2), u(p, at + 8, 4), u(p, at + 12, 4)
+        if None in (ver, cnt, aux, nxt): return outside, None
+        if ver != 1: return "a version-needs entry is not version 1", None
+        a = at + aux
+        for j in range(cnt):
+            aux_total += 1
+            if aux_total > VERNAUX_MAX: return "too many version-needs entries", None
+            name_at, anext = u(p, a + 8, 4), u(p, a + 12, 4)
+            if name_at is None or anext is None: return outside, None
+            if name_at >= len(table): return "a version name lies outside the string table", None
+            end = table.find(b"\0", name_at)
+            if end < 0: return "a version name is not terminated", None
+            name = table[name_at:end]
+            v = release_version(name[6:].decode("latin-1"), 3) if name.startswith(b"GLIBC_") else None
+            if v is not None and (best is None or not version_le(v, best)): best = v
+            if j < cnt - 1:
+                if anext == 0: return "a version-needs aux chain ends early", None
+                a += anext
+        if i < num - 1:
+            if nxt == 0: return "the version-needs chain ends early", None
+            at += nxt
+    return None, best
+
+
 def elf_dynamic_refusal(b, triple):
     """None, or why step 9 refuses this ELF entrypoint (an interpreter runtime, a foreign loader, a malformed or
     unseeable dynamic section)."""
@@ -933,6 +1001,25 @@ def verify(blob, mode, policy=None, platform=None, now=NOW, expected_digest=None
             matched.append("elf_machine")
             if b[4] != 2 or b[5] != 1 or struct.unpack_from("<H", b, 18)[0] != machine:  # keyed by the triple (0.16)
                 raise Reject("DEP_TARGET_MISMATCH", 5, f"{e['path']} is not an {arch} ELF64 LE executable")
+    # WP-D0-02 (XO ruling, 7 November 2026): the GLIBC versions each ELF entrypoint needs (DT_VERNEED) are at most the
+    # node's glibc, the manifest's glibc_max and its build record's binary.glibc_max ("" = none needed)
+    rec_glibc = {r["entrypoint"]: rec["binary"]["glibc_max"] for r, rec in zip(m["build"]["records"], records)}
+    for e in eps.values():
+        b = decoded[e["path"]][1]
+        if b[:4] != b"\x7fELF": continue
+        why, need = glibc_need(b)
+        if why: raise Reject("DEP_TARGET_MISMATCH", 5, f"{e['path']}: {why}")
+        if need is None: continue
+        shown = "GLIBC_" + ".".join(str(x) for x in need)
+        if not version_le(need, node_glibc):
+            raise Reject("DEP_TARGET_MISMATCH", 5, f"{e['path']} needs {shown}, above the node's glibc")
+        if not version_le(need, glibc_max):
+            raise Reject("DEP_TARGET_MISMATCH", 5, f"{e['path']} needs {shown}, above the manifest's glibc_max")
+        if e["name"] in rec_glibc:
+            rg = rec_glibc[e["name"]]
+            rv = release_version(rg[len("GLIBC_"):], 3) if rg.startswith("GLIBC_") else None
+            if rv is None or not version_le(need, rv):
+                raise Reject("DEP_TARGET_MISMATCH", 5, f"{e['path']} needs {shown}, above its build record's glibc_max")
     # ---- step 6: ABI; step 7: dependencies
     for k, v in m["abi"].items():
         if v not in pf["installed_abis"].get(k, []): raise Reject("DEP_ABI_INCOMPATIBLE", 6, f"abi {k} {v}")
@@ -1142,9 +1229,10 @@ def elf_stub(machine=183, text=b"nv-stx fixture entrypoint\n"):
     return bytes(h) + text
 
 
-def elf_stub_dyn(needed, interp=INTERP_OK + b"\0", strtab_vaddr=None, machine=183):
+def elf_stub_dyn(needed, interp=INTERP_OK + b"\0", strtab_vaddr=None, machine=183, verneed=None):
     """An ELF64 LE (AArch64 unless `machine` says otherwise) with PT_LOAD over the file, PT_INTERP and PT_DYNAMIC
-    (DT_NEEDED, DT_STRTAB, DT_STRSZ): the layout of a real dynamic entrypoint, small. vaddr = file offset."""
+    (DT_NEEDED, DT_STRTAB, DT_STRSZ): the layout of a real dynamic entrypoint, small. vaddr = file offset. `verneed`,
+    [(file, [version names])], adds a .gnu.version_r table and DT_VERNEED/DT_VERNEEDNUM (WP-D0-02 step 5)."""
     nph = 3 if interp is not None else 2
     b = bytearray(64 + nph * 56)
     b[0:4] = b"\x7fELF"; b[4] = 2; b[5] = 1; b[6] = 1
@@ -1156,11 +1244,24 @@ def elf_stub_dyn(needed, interp=INTERP_OK + b"\0", strtab_vaddr=None, machine=18
     offs = []
     for n in needed:
         offs.append(len(b) - strtab_off); b += n.encode() + b"\0"
+    vn_strs = []
+    for f, names in verneed or []:
+        fo = len(b) - strtab_off; b += f.encode() + b"\0"
+        no = []
+        for n in names: no.append(len(b) - strtab_off); b += n.encode() + b"\0"
+        vn_strs.append((fo, no))
     strsz = len(b) - strtab_off
     b += bytes((-len(b)) % 8)
+    vn_off = len(b)
+    for i, (fo, no) in enumerate(vn_strs):
+        last = i == len(vn_strs) - 1
+        b += struct.pack("<HHIII", 1, len(no), fo, 16, 0 if last else 16 + 16 * len(no))
+        for j, o in enumerate(no):
+            b += struct.pack("<IHHII", 0, 0, 2 + j, o, 0 if j == len(no) - 1 else 16)
     dyn_off = len(b)
     for o in offs: b += struct.pack("<QQ", 1, o)
     b += struct.pack("<QQ", 5, strtab_off if strtab_vaddr is None else strtab_vaddr) + struct.pack("<QQ", 10, strsz)
+    if verneed: b += struct.pack("<QQ", DT_VERNEED, vn_off) + struct.pack("<QQ", DT_VERNEEDNUM, len(vn_strs))
     b += struct.pack("<QQ", 0, 0)
     dyn_len = len(b) - dyn_off
     b += b"nv-stx dynamic fixture entrypoint\n"
@@ -1616,6 +1717,21 @@ def cases():
     for name, desc, ep, runs in (
             ("dynamic-entrypoint", "a dynamic entrypoint: libc, libgcc_s, the aarch64 glibc loader (accepted)",
              elf_stub_dyn(["libc.so.6", "libgcc_s.so.1"]), [ok]),
+            # WP-D0-02 (XO ruling, 7 November 2026): step 5 reads the GLIBC versions the entrypoint needs (DT_VERNEED).
+            # ALLOW: needs at most GLIBC_2.34 (= its build record, below the manifest's 2.35 and the card's 2.39);
+            # GLIBC_PRIVATE and GCC_3.0 are not glibc release versions
+            ("glibc-need-within-target", "an entrypoint needing GLIBC_2.17 and GLIBC_2.34 (accepted)",
+             elf_stub_dyn(["libc.so.6", "libgcc_s.so.1"], verneed=[("libgcc_s.so.1", ["GCC_3.0"]),
+                                                                   ("libc.so.6", ["GLIBC_2.17", "GLIBC_2.34", "GLIBC_PRIVATE"])]),
+             [ok]),
+            # DENY: the manifest (2.35) understates a GLIBC_2.38 need; the card has 2.39, so only the need is caught
+            ("glibc-need-above-manifest", "an entrypoint needing GLIBC_2.38 under glibc_max 2.35",
+             elf_stub_dyn(["libc.so.6"], verneed=[("libc.so.6", ["GLIBC_2.17", "GLIBC_2.38"])]),
+             [dict(dev, expect="DEP_TARGET_MISMATCH", step=5)]),
+            # DENY: the build record (GLIBC_2.34) understates a GLIBC_2.35 need the manifest admits
+            ("glibc-need-above-record", "an entrypoint needing GLIBC_2.35 whose build record says GLIBC_2.34",
+             elf_stub_dyn(["libc.so.6"], verneed=[("libc.so.6", ["GLIBC_2.35"])]),
+             [dict(dev, expect="DEP_TARGET_MISMATCH", step=5)]),
             ("interpreter-needed", "the entrypoint links libpython (DT_NEEDED)",
              elf_stub_dyn(["libc.so.6", "libpython3.12.so.1.0"]), [dict(dev, expect="DEP_SOURCE_ARTIFACT_REJECTED", step=9)]),
             ("interp-custom-loader", "PT_INTERP names a loader other than /lib/ld-linux-aarch64.so.1",
