@@ -179,7 +179,7 @@ pub(crate) trait ExecAuthority: LiveAuthority + Send + Sync {
     ) -> Result<Option<CommitId>, ReadFailed>;
 }
 
-/// One call's authority (D9 E3): the view read for this `Dispatch` or `ReserveCredits`, passed per call and never kept
+/// One call's authority (D9 E3): the view read for this `Dispatch` (D37 item 4: never for `ReserveCredits`), passed per call and never kept
 /// on the session, so a failed read can never fall back to an earlier call's view. `None` refuses before anything is
 /// decoded (plan §2.1): a `LiveAuthority` answering `None` cannot stand for "down", because `revalidate` reads that as
 /// the concealed "not yours".
@@ -757,6 +757,17 @@ fn revalidate_refusal(e: DomainError) -> Refused {
 /// target kind it returned; `received_at` is when the frame arrived, on the monotonic clock.
 ///
 /// # Errors
+/// D37 item 4 (XO condition 1): a reservation is granted without metadata, so on a row-0 refusal the grant the
+/// `Dispatch` names goes back to the table at once. Only this session's unused grant is released (any other ID is
+/// untouched, as `WorkerCredits::release` checks), so an outage holds no credit and cannot fill the table.
+pub(crate) fn release_named_grant(s: &ExecSession, d: &px::Dispatch) {
+    if let (Some(session), Some(px::credit_ref::Kind::GrantId(g))) =
+        (s.session, d.credit.as_ref().and_then(|c| c.kind.as_ref()))
+    {
+        s.credits.release(session, *g);
+    }
+}
+
 /// The first refused check, as a [`Refused`]. Nothing is executed, recorded or consumed for a refusal, except the
 /// SEAM-14 step 4 first sight of a token that reached step 4 (a consequence of SEAM-14's step order; plan §7).
 pub(crate) fn admit(
@@ -770,6 +781,7 @@ pub(crate) fn admit(
     // 0: no authority, no admission; refused before anything is decoded (SEAM-08 §6.1 status 12: fail closed)
     // SEAM-14 INV-AUZ-48: nothing stands in for a missing authority; with none, every Dispatch is refused
     let Some(source) = authority else {
+        release_named_grant(s, d);
         return Err(refused(
             AdmitCheck::Authority,
             RpcStatus::AuthorityUnavailable,

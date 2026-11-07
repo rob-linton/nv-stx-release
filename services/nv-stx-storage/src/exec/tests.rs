@@ -865,9 +865,9 @@ fn deny_0_no_authority_refuses_before_anything() {
     );
 }
 
-/// D37 item 4 (XO ruling (a)): with no authority source, a reservation is granted (a local credit, no metadata read),
-/// its `Dispatch` is refused at row 0 before any work and without spending the grant, and the unused grant goes back
-/// to the table: released by `ReleaseCredits`, or expired after `GRANT_TTL`.
+/// D37 item 4 (XO ruling (a), condition 1): with no authority source, a reservation is granted (a local credit, no
+/// metadata read), its `Dispatch` is refused at row 0 before any work, and the grant it names goes back to the table at
+/// once (never redeemed: the refusal releases it). A Dispatch naming another session's grant releases nothing.
 #[test]
 fn deny_0_a_reserved_dispatch_is_refused_and_its_credit_returns() {
     let credits = Arc::new(WorkerCredits::new(4, credits::GRANT_TTL));
@@ -876,11 +876,16 @@ fn deny_0_a_reserved_dispatch_is_refused_and_its_credit_returns() {
         credits: Some(credits.clone()),
         ..spec()
     });
-    let session = fx.s.session.unwrap();
+    let mut other = Fx::from(Spec {
+        live: None,
+        credits: Some(credits.clone()),
+        ..spec()
+    });
     // PRESERVE: the reservation is granted with metadata down
     let g = fx.reserve(A, 1, fx.t0);
-    assert_eq!(credits.live(fx.t0), 1);
-    // DENY: its Dispatch is refused first, at row 0, and the grant is not consumed by the refusal
+    let foreign = other.reserve(A, 1, other.t0);
+    assert_eq!(credits.live(fx.t0), 2);
+    // DENY: its Dispatch is refused first, at row 0, and its credit returns to the table at once
     let env = get(A, "token-get-a", g);
     deny(
         fx.admit(&env, fx.at(1)),
@@ -888,26 +893,31 @@ fn deny_0_a_reserved_dispatch_is_refused_and_its_credit_returns() {
         RpcStatus::AuthorityUnavailable,
         md::MD_AUTHORITY_UNAVAILABLE,
     );
-    assert_eq!(credits.live(fx.at(1)), 1, "unused, still the grant's");
-    // the credit returns: ReleaseCredits frees it at once
-    assert!(credits.release(session, g));
-    assert_eq!(credits.live(fx.at(2)), 0);
-    // or, unreleased, it expires after GRANT_TTL
-    let g2 = fx.reserve(A, 2, fx.at(3));
-    let env2 = get(A, "token-get-a", g2);
+    assert_eq!(
+        credits.live(fx.at(1)),
+        1,
+        "the refused Dispatch's grant is back"
+    );
+    // DENY: a Dispatch naming another session's grant is refused and leaves that grant alone
+    let env = get(A, "token-get-a", foreign);
     deny(
-        fx.admit(&env2, fx.at(4)),
+        fx.admit(&env, fx.at(2)),
         AdmitCheck::Authority,
         RpcStatus::AuthorityUnavailable,
         md::MD_AUTHORITY_UNAVAILABLE,
     );
-    assert_eq!(credits.live(fx.at(4)), 1);
-    assert_eq!(credits.live(fx.at(3) + credits::GRANT_TTL), 0);
+    assert_eq!(
+        credits.live(fx.at(2)),
+        1,
+        "another session's grant is untouched"
+    );
+    // and an unused grant still expires after GRANT_TTL
+    assert_eq!(credits.live(other.t0 + credits::GRANT_TTL), 0);
 }
 
-/// D37 item 4 (XO condition 2): with metadata down, a peer's repeated reservations stop at the table's bound
-/// (`DECLINED_OVERLOAD`, never an eviction) and never exceed it, so an outage cannot drain the table beyond its bound
-/// for longer than `GRANT_TTL`; once they expire, the table serves again.
+/// D37 item 4 (XO condition 2): with metadata down, a peer's reserve-then-Dispatch loop never holds credits (each
+/// refused Dispatch returns its grant), and bare reservations without a Dispatch stop at the table's bound
+/// (`DECLINED_OVERLOAD`, never an eviction) and expire after `GRANT_TTL`.
 #[test]
 fn deny_0_reservations_with_metadata_down_stay_bounded() {
     let cap = 8;
@@ -918,8 +928,22 @@ fn deny_0_reservations_with_metadata_down_stay_bounded() {
         ..spec()
     });
     let at = fx.at(1);
-    let mut granted = 0;
+    // the lb's pattern: reserve, then Dispatch; every one is granted and refused, and nothing accumulates
     for attempt in 1..=u32::try_from(cap * 4).unwrap() {
+        let g = fx.reserve(A, attempt, at);
+        let mut env = get(A, "token-get-a", g);
+        set_attempt(&mut env, attempt);
+        deny(
+            fx.admit(&env, at),
+            AdmitCheck::Authority,
+            RpcStatus::AuthorityUnavailable,
+            md::MD_AUTHORITY_UNAVAILABLE,
+        );
+        assert_eq!(credits.live(at), 0);
+    }
+    // bare reservations (no Dispatch) are bounded by the table and declined past it
+    let mut granted = 0;
+    for attempt in 1_000..1_000 + u32::try_from(cap * 2).unwrap() {
         match fx.reserve_class(A, attempt, 1, at) {
             Ok(_) => granted += 1,
             Err(e) => assert_eq!(
@@ -930,10 +954,9 @@ fn deny_0_reservations_with_metadata_down_stay_bounded() {
         assert!(credits.live(at) <= cap);
     }
     assert_eq!(granted, cap);
-    assert_eq!(credits.live(at), cap);
     // PRESERVE: past GRANT_TTL the unused grants have expired and a reservation is granted again
     let later = at + credits::GRANT_TTL;
-    assert!(fx.reserve_class(A, 1_000, 1, later).is_ok());
+    assert!(fx.reserve_class(A, 5_000, 1, later).is_ok());
     assert_eq!(credits.live(later), 1);
 }
 
