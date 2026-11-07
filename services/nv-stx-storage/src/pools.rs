@@ -52,6 +52,12 @@ pub(crate) const READ_WORKERS: NonZeroUsize = NonZeroUsize::MIN.saturating_add(3
 /// `RecordLargerThanSlot`, and the read window is 1 MiB. Derived, never retyped.
 pub(crate) const GET_SLOT_BYTES: u64 = EngineLimits::DEFAULT.record_size;
 
+/// The GET's wire window: 60 KiB, so an encoded `StreamEvent` fits the agreed 64 KiB frame body (nv-stx8's pilot
+/// framing, 6 November 2026). The engine's record verifier computes each window's CRC-32C in its own pass, so the
+/// exec server's `WindowPosted` reads no byte again for it (S6.9 profile, b1, 7 November 2026: that second pass was
+/// 7.7 % of storage's CPU on a 64 MiB GET at c32).
+pub(crate) const GET_WIRE_WINDOW: usize = 61_440;
+
 /// Records each GET stream reads ahead of its consumer. 4 lets a single cold stream keep reads in flight while it
 /// sends: b1, 6 November 2026, 64 MiB GET at c1 cold, 235 and 213 MiB/s at 2 → 257 and 264 MiB/s at 4 (with the read
 /// stage reading side by side, #835; evidence/verification/2026/get-readahead-4.json). It sizes the pool: see
@@ -670,9 +676,11 @@ impl<M: SnapshotSource + Send + Sync + 'static, P: EncodedStore + Send + Sync + 
         };
         let store = Arc::new(store);
         // object-io's precondition: the engine starts inside the runtime reserved for the read path
+        let window = u32::try_from(GET_WIRE_WINDOW).ok();
         let engine = {
             let _rt = self.read.enter();
-            Arc::new(GetEngine::start(meta, Arc::clone(&store), slots, GET_READ))
+            let e = GetEngine::start_windowed(meta, Arc::clone(&store), slots, GET_READ, window);
+            Arc::new(e)
         };
         // D9-4 PILOT: the exec server serves GETs through this engine and PUTs into this store
         #[cfg(feature = "bed-config-source")]

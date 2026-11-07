@@ -63,8 +63,8 @@ use nv_stx_transport::class::{NarrowError, OwnerScope, Raw, TypedBuf, Unverified
 use nv_stx_transport::error::TransportError;
 use nv_stx_transport::mint::{MintError, mint};
 use nv_stx_transport::state::{Event, Slot};
-use nv_stx_transport::verify::seal_record;
 pub use nv_stx_transport::verify::{CheckRange, RecordCheck, RecordFacts, RecordRepr, VerifyError};
+use nv_stx_transport::verify::{WindowCrcs, seal_record, seal_record_windows};
 use nv_stx_types::context::RequestContext;
 use nv_stx_types::generation::{ExecutionGeneration, OwnershipGeneration};
 
@@ -405,6 +405,9 @@ impl std::fmt::Debug for HostLease {
 pub struct VerifiedLease {
     core: LeaseCore,
     buf: TypedBuf<Raw, Verified>,
+    /// The verifier's per-window CRCs of exactly `buf` as sealed ([`HostLease::into_verified_windowed`]); dropped by
+    /// any narrowing that changes the bytes.
+    windows: Option<WindowCrcs>,
 }
 
 impl std::fmt::Debug for VerifiedLease {
@@ -445,11 +448,23 @@ impl VerifiedLease {
                   the no-allocation data path"
     )]
     pub fn narrow(self, start: u64, len: u64) -> Result<Self, (Self, NarrowError)> {
-        let Self { core, buf } = self;
+        let Self { core, buf, windows } = self;
+        // the window CRCs describe the sealed bytes from their start: only a narrowing to all of them keeps them
+        let windows = windows.filter(|_| start == 0 && len == buf.len());
         match buf.narrow(start, len) {
-            Ok(buf) => Ok(Self { core, buf }),
-            Err((buf, e)) => Err((Self { core, buf }, e)),
+            Ok(buf) => Ok(Self { core, buf, windows }),
+            Err((buf, e)) => Err((Self { core, buf, windows }, e)),
         }
+    }
+
+    /// The CRC-32C of each `window`-byte piece of [`VerifiedLease::view`], from its start, as the sealed verifier
+    /// computed them in its own pass over these bytes; `None` when it was not asked for that window size, or the lease
+    /// was narrowed since. A consumer framing the bytes in those windows uses them instead of a second pass.
+    pub fn window_crcs(&self, window: u32) -> Option<&[u32]> {
+        self.windows
+            .as_ref()
+            .filter(|w| w.window() == window && !w.crcs().is_empty())
+            .map(WindowCrcs::crcs)
     }
 
     /// Releases the slot now (the same as dropping the lease).
@@ -529,7 +544,40 @@ impl HostLease {
         let HostLease { core, buf, pending } = self;
         // SEAM-09 INV-TR-45: the kernel lease verifies its own slot bytes through the sealed verifier
         match seal_record(&issue(), buf, core.window(), header, check) {
-            Ok(buf) => Ok(VerifiedLease { core, buf }),
+            Ok(buf) => Ok(VerifiedLease {
+                core,
+                buf,
+                windows: None,
+            }),
+            Err((buf, e)) => Err((HostLease { core, buf, pending }, e)),
+        }
+    }
+
+    /// [`HostLease::into_verified`], with the verifier also computing the CRC-32C of each `window`-byte piece of the
+    /// bytes in its one pass over them; [`VerifiedLease::window_crcs`] returns them.
+    ///
+    /// # Errors
+    /// As [`HostLease::into_verified`].
+    #[allow(
+        clippy::result_large_err,
+        reason = "a refusal hands the lease back by value, so its slot is cleared on drop (rule (d)); boxing it would \
+                  allocate on the no-allocation data path"
+    )]
+    pub fn into_verified_windowed(
+        self,
+        header: &RecordFacts,
+        check: &RecordCheck<'_>,
+        window: u32,
+    ) -> Result<VerifiedLease, (HostLease, VerifyError)> {
+        let HostLease { core, buf, pending } = self;
+        let mut w = WindowCrcs::new(window);
+        // SEAM-09 INV-TR-45: the kernel lease verifies its own slot bytes through the sealed verifier
+        match seal_record_windows(&issue(), buf, core.window(), header, check, Some(&mut w)) {
+            Ok(buf) => Ok(VerifiedLease {
+                core,
+                buf,
+                windows: Some(w),
+            }),
             Err((buf, e)) => Err((HostLease { core, buf, pending }, e)),
         }
     }

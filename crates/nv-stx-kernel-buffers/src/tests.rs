@@ -266,6 +266,55 @@ fn ct_tr_56_a_lease_verifies_only_its_own_matching_bytes() {
     assert!(free_window(&p, i).iter().all(|b| *b == 0));
 }
 
+/// The windowed verify: the lease carries the verifier's per-window CRCs, equal to a separate pass over each window
+/// of its view, for that window size only; a narrowing to all of its bytes keeps them and any other drops them. DENY:
+/// a flipped byte is refused as by `into_verified`, the lease coming back unchanged.
+#[test]
+fn a_windowed_verify_carries_window_crcs_only_for_its_unnarrowed_bytes() {
+    let crc = |b: &[u8]| {
+        nv_stx_transport::local_ipc::channel::WindowCrc::crc32c(
+            &nv_stx_transport::local_ipc::channel::Crc32c,
+            b,
+        )
+    };
+    let p = pool(1, 8192);
+    let rec = record(5000);
+    let mut l = grant(&p, 1, 1).unwrap();
+    l.write(&rec).unwrap();
+    let v = l
+        .into_verified_windowed(&facts(5000), &whole(&rec), 2048)
+        .unwrap();
+    let want: Vec<u32> = rec.chunks(2048).map(crc).collect();
+    assert_eq!(v.window_crcs(2048), Some(&want[..]));
+    assert_eq!(v.window_crcs(4096), None, "another window size has none");
+    let v = v.narrow(0, 5000).unwrap();
+    assert_eq!(
+        v.window_crcs(2048),
+        Some(&want[..]),
+        "a narrowing to all of it keeps them"
+    );
+    let v = v.narrow(1, 4999).unwrap();
+    assert_eq!(
+        v.window_crcs(2048),
+        None,
+        "a narrowing that moves the start drops them"
+    );
+    drop(v);
+
+    let mut bad = rec.clone();
+    bad[4000] ^= 0x10;
+    let mut l = grant(&p, 2, 2).unwrap();
+    l.write(&bad).unwrap();
+    let (back, e) = l
+        .into_verified_windowed(&facts(5000), &whole(&rec), 2048)
+        .err()
+        .unwrap();
+    assert!(matches!(e, VerifyError::Crc { block: None, .. }), "{e:?}");
+    assert_eq!(back.view(), &bad[..], "the refused lease is unchanged");
+    back.release();
+    assert_eq!(p.available(), 1);
+}
+
 /// CT-TR-57, INV-TR-46 and INV-TR-13. A narrowed `VerifiedLease` shows exactly its range and keeps the slot leased,
 /// unzeroed, for as long as it is held: no other request can be granted that slot. Once it is dropped the slot is
 /// zeroed and granted again. A range outside the lease is refused with the lease unchanged.

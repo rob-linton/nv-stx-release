@@ -36,7 +36,9 @@
 //! }
 //! ```
 
-use nv_stx_format::crc32c::crc32c;
+use std::sync::OnceLock;
+
+use nv_stx_format::crc32c::{crc32c, crc32c_combine_shifted, crc32c_shift};
 use nv_stx_types::repr::{CHUNKING_RAW_FRAMING, COMPRESSION_NONE, ENCRYPTION_NONE};
 
 use crate::class::{Raw, TypedBuf, Unverified, Verified};
@@ -121,6 +123,77 @@ pub enum VerifyError {
     },
 }
 
+/// The most window CRCs one verified buffer carries: a 4 MiB GET slot in 32 KiB windows. A buffer needing more gets
+/// none, and its consumer computes its window CRCs itself.
+pub const MAX_WINDOW_CRCS: usize = 128;
+
+/// The CRC-32C of each `window`-byte piece of a verified buffer, counted from its start (the last piece may be short),
+/// computed in the verifier's own pass over the bytes, so a consumer that frames the buffer in those windows (the
+/// storage GET's `WindowPosted`, SEAM-09 §3.6) reads no byte again for its CRCs. Empty until a verification succeeds.
+#[derive(Clone, Copy)]
+pub struct WindowCrcs {
+    window: u32,
+    n: usize,
+    crcs: [u32; MAX_WINDOW_CRCS],
+}
+
+impl WindowCrcs {
+    /// No CRCs yet, for windows of `window` bytes.
+    pub fn new(window: u32) -> Self {
+        Self {
+            window,
+            n: 0,
+            crcs: [0; MAX_WINDOW_CRCS],
+        }
+    }
+
+    /// The window size the CRCs are for.
+    pub fn window(&self) -> u32 {
+        self.window
+    }
+
+    /// One CRC per window of the verified buffer, in order; empty when the verifier did not fill them.
+    pub fn crcs(&self) -> &[u32] {
+        self.crcs.get(..self.n).unwrap_or(&[])
+    }
+
+    fn push(&mut self, crc: u32) {
+        if let Some(c) = self.crcs.get_mut(self.n) {
+            *c = crc;
+            self.n = self.n.saturating_add(1);
+        }
+    }
+}
+
+impl std::fmt::Debug for WindowCrcs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WindowCrcs")
+            .field("window", &self.window)
+            .field("n", &self.n)
+            .finish()
+    }
+}
+
+/// `x^(8·k·4096) mod P` for k = 0..=256: the shift of every 4 KiB-multiple piece up to 1 MiB, computed once, so a
+/// piece's combine costs one GF(2) multiply (pieces are cut at check-block and window boundaries, both 4 KiB
+/// multiples on every pool and in the storage GET).
+fn shift_of(len: usize) -> u32 {
+    static SHIFTS: OnceLock<[u32; 257]> = OnceLock::new();
+    let table = SHIFTS.get_or_init(|| {
+        let mut t = [0u32; 257];
+        for (k, s) in (0u64..).zip(t.iter_mut()) {
+            *s = crc32c_shift(k.saturating_mul(4096));
+        }
+        t
+    });
+    if len.is_multiple_of(4096)
+        && let Some(s) = table.get(len / 4096)
+    {
+        return *s;
+    }
+    crc32c_shift(u64::try_from(len).unwrap_or(u64::MAX))
+}
+
 /// Checks `buf`'s bytes in `slot_mem` against `check` (with the record `header` the read returned) and, only if every
 /// check passes, re-types the same buffer `Verified`. The caller (the kernel lease) passes its own slot memory, after
 /// the read's completion was observed.
@@ -139,11 +212,48 @@ pub fn seal_record(
     header: &RecordFacts,
     check: &RecordCheck<'_>,
 ) -> Result<TypedBuf<Raw, Verified>, (TypedBuf<Raw, Unverified>, VerifyError)> {
-    match verify(&buf, slot_mem, header, check) {
+    seal_record_windows(_seal, buf, slot_mem, header, check, None)
+}
+
+/// [`seal_record`], also filling `windows` (when given) with the CRC-32C of each of its windows of the verified
+/// buffer, in the same pass over the bytes. `windows` is filled only when every check passed; a buffer of more than
+/// [`MAX_WINDOW_CRCS`] windows (or a zero window) is verified as before and leaves it empty.
+///
+/// # Errors
+/// As [`seal_record`]; `windows` is left empty.
+#[allow(
+    clippy::result_large_err,
+    reason = "a refusal hands the buffer back by value, so the kernel lease keeps its slot for the clear (rule (d)); \
+              boxing it would allocate on the no-allocation data path"
+)]
+pub fn seal_record_windows(
+    _seal: &nv_stx_buffer_seal::BufferSeal,
+    buf: TypedBuf<Raw, Unverified>,
+    slot_mem: &[u8],
+    header: &RecordFacts,
+    check: &RecordCheck<'_>,
+    mut windows: Option<&mut WindowCrcs>,
+) -> Result<TypedBuf<Raw, Verified>, (TypedBuf<Raw, Unverified>, VerifyError)> {
+    if let Some(w) = windows.as_deref_mut() {
+        w.n = 0;
+    }
+    match verify(&buf, slot_mem, header, check, windows.as_deref_mut()) {
         // SEAM-09 INV-TR-45: Verified only after every check passed over the lease's own bytes
         Ok(()) => Ok(TypedBuf::sealed_from(buf)),
-        Err(e) => Err((buf, e)),
+        Err(e) => {
+            if let Some(w) = windows {
+                w.n = 0;
+            }
+            Err((buf, e))
+        }
     }
+}
+
+/// The window size to fill CRCs for, when `windows` asks for some that fit [`MAX_WINDOW_CRCS`] over `len` bytes.
+fn wanted(windows: Option<&mut WindowCrcs>, len: usize) -> Option<(usize, &mut WindowCrcs)> {
+    let w = windows?;
+    let size = usize::try_from(w.window).ok().filter(|s| *s > 0)?;
+    (len.div_ceil(size) <= MAX_WINDOW_CRCS).then_some((size, w))
 }
 
 fn verify(
@@ -151,6 +261,7 @@ fn verify(
     slot_mem: &[u8],
     header: &RecordFacts,
     check: &RecordCheck<'_>,
+    windows: Option<&mut WindowCrcs>,
 ) -> Result<(), VerifyError> {
     let dir = check.directory;
     // SEAM-09 INV-TR-45: the header and the committed directory entry name the same record (rule (c))
@@ -171,7 +282,19 @@ fn verify(
                 });
             }
             let bytes = buf.view(slot_mem).ok_or(VerifyError::SlotMemory)?;
-            let actual = crc32c(bytes);
+            // one pass: with windows asked for, each window's CRC is computed and the payload's is their combination
+            let actual = match wanted(windows, bytes.len()) {
+                None => crc32c(bytes),
+                Some((size, w)) => {
+                    let mut acc = 0u32;
+                    for piece in bytes.chunks(size) {
+                        let c = crc32c(piece);
+                        w.push(c);
+                        acc = crc32c_combine_shifted(acc, c, shift_of(piece.len()));
+                    }
+                    acc
+                }
+            };
             if actual != check.payload_crc32c {
                 return Err(VerifyError::Crc {
                     block: None,
@@ -201,15 +324,54 @@ fn verify(
             }
             let bytes = buf.view(slot_mem).ok_or(VerifyError::SlotMemory)?;
             let step = usize::try_from(check_block_size).map_err(|_| VerifyError::BlockCoverage)?;
-            for (i, (block, &expected)) in bytes.chunks(step).zip(block_crcs).enumerate() {
-                let actual = crc32c(block);
-                if actual != expected {
-                    return Err(VerifyError::Crc {
-                        block: Some(i),
-                        expected,
-                        actual,
-                    });
+            let Some((size, w)) = wanted(windows, bytes.len()) else {
+                for (i, (block, &expected)) in bytes.chunks(step).zip(block_crcs).enumerate() {
+                    let actual = crc32c(block);
+                    if actual != expected {
+                        return Err(VerifyError::Crc {
+                            block: Some(i),
+                            expected,
+                            actual,
+                        });
+                    }
                 }
+                return Ok(());
+            };
+            // one pass: the bytes are cut at every block and every window boundary; each piece's CRC is combined into
+            // its block's (checked at the block's end, as above) and its window's (kept at the window's end)
+            let (mut at, mut block, mut block_acc, mut win_acc) = (0usize, 0usize, 0u32, 0u32);
+            while at < bytes.len() {
+                let block_end = block
+                    .saturating_add(1)
+                    .saturating_mul(step)
+                    .min(bytes.len());
+                let win_end = (at / size)
+                    .saturating_add(1)
+                    .saturating_mul(size)
+                    .min(bytes.len());
+                let end = block_end.min(win_end);
+                let piece = bytes.get(at..end).ok_or(VerifyError::BlockCoverage)?;
+                let c = crc32c(piece);
+                let shift = shift_of(piece.len());
+                block_acc = crc32c_combine_shifted(block_acc, c, shift);
+                win_acc = crc32c_combine_shifted(win_acc, c, shift);
+                if end == block_end {
+                    let expected = *block_crcs.get(block).ok_or(VerifyError::BlockCoverage)?;
+                    if block_acc != expected {
+                        return Err(VerifyError::Crc {
+                            block: Some(block),
+                            expected,
+                            actual: block_acc,
+                        });
+                    }
+                    block = block.saturating_add(1);
+                    block_acc = 0;
+                }
+                if end == win_end {
+                    w.push(win_acc);
+                    win_acc = 0;
+                }
+                at = end;
             }
             Ok(())
         }
@@ -522,5 +684,108 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    // The fused window CRCs (storage GET WindowPosted, 61,440-byte windows over 65,536-byte check blocks, so the two
+    // boundaries never line up): every window's CRC equals a separate pass over that window, for a whole record and a
+    // block window with a partial last block; a refused buffer leaves none; too many windows verify as before with none.
+    #[test]
+    fn sealed_window_crcs_equal_a_separate_pass_and_only_on_success() {
+        const W: usize = 61_440;
+        const CBS: usize = 65_536;
+        let stored = 9 * CBS + 1_234;
+        let rec = record(stored);
+        let h = facts(stored as u64);
+        let per_window = |b: &[u8]| b.chunks(W).map(crc32c).collect::<Vec<u32>>();
+
+        // whole record
+        let mut w = WindowCrcs::new(W as u32);
+        let v = seal_record_windows(
+            &issue(),
+            buf(stored as u64),
+            &rec,
+            &h,
+            &whole(&rec),
+            Some(&mut w),
+        );
+        assert!(v.is_ok());
+        assert_eq!(w.crcs(), &per_window(&rec)[..]);
+        assert_eq!(w.crcs().len(), stored.div_ceil(W));
+
+        // blocks 2.. of the record (its window holds the partial last block)
+        let table: Vec<u32> = rec.chunks(CBS).map(crc32c).collect();
+        let win = &rec[2 * CBS..];
+        let check = RecordCheck {
+            directory: h,
+            payload_crc32c: 0,
+            range: CheckRange::Blocks {
+                check_block_size: CBS as u32,
+                first_block: 2,
+                block_crcs: &table[2..],
+            },
+        };
+        let mut w = WindowCrcs::new(W as u32);
+        assert!(
+            seal_record_windows(
+                &issue(),
+                buf(win.len() as u64),
+                win,
+                &h,
+                &check,
+                Some(&mut w)
+            )
+            .is_ok()
+        );
+        assert_eq!(w.crcs(), &per_window(win)[..]);
+
+        // DENY: a flipped byte refuses the buffer, names its block, and leaves no window CRCs
+        let mut bad = win.to_vec();
+        bad[3 * CBS + 17] ^= 0x40;
+        let mut w = WindowCrcs::new(W as u32);
+        let (_, e) = seal_record_windows(
+            &issue(),
+            buf(win.len() as u64),
+            &bad,
+            &h,
+            &check,
+            Some(&mut w),
+        )
+        .err()
+        .unwrap();
+        assert!(
+            matches!(e, VerifyError::Crc { block: Some(3), .. }),
+            "{e:?}"
+        );
+        assert!(w.crcs().is_empty());
+        let mut flipped = rec.clone();
+        flipped[W + 5] ^= 1;
+        let mut w = WindowCrcs::new(W as u32);
+        assert!(
+            seal_record_windows(
+                &issue(),
+                buf(stored as u64),
+                &flipped,
+                &h,
+                &whole(&rec),
+                Some(&mut w)
+            )
+            .is_err()
+        );
+        assert!(w.crcs().is_empty());
+
+        // more windows than MAX_WINDOW_CRCS: verified as before, no CRCs
+        let mut w = WindowCrcs::new(4096);
+        assert!(
+            seal_record_windows(
+                &issue(),
+                buf(stored as u64),
+                &rec,
+                &h,
+                &whole(&rec),
+                Some(&mut w)
+            )
+            .is_ok()
+        );
+        assert!(w.crcs().is_empty());
     }
 }

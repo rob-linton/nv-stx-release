@@ -111,6 +111,17 @@ pub fn crc32c_combine(crc1: u32, crc2: u32, len2: u64) -> u32 {
     mul_mod_p(x_pow_8n(len2), crc1) ^ crc2
 }
 
+/// `x^(8·len) mod P(x)`: the operator [`crc32c_combine_shifted`] applies for a `len`-byte second part. Computing it
+/// costs about 40 GF(2) multiplies, so a caller combining many parts of the same length computes it once.
+pub fn crc32c_shift(len: u64) -> u32 {
+    x_pow_8n(len)
+}
+
+/// [`crc32c_combine`] with the second part's shift precomputed by [`crc32c_shift`]: one GF(2) multiply.
+pub fn crc32c_combine_shifted(crc1: u32, crc2: u32, shift: u32) -> u32 {
+    mul_mod_p(shift, crc1) ^ crc2
+}
+
 /// The CRC-32C of a `total_len`-byte payload from its block table: `crcs` are the CRCs of its `block_size` blocks in
 /// order, the last one possibly short. `None` when the table does not tile `[0, total_len)` exactly: a zero block
 /// size, or a count other than `total_len.div_ceil(block_size)`. No payload byte is read; the cost is one GF(2)
@@ -206,6 +217,31 @@ mod tests {
         assert_eq!(
             super::crc32c_combine(super::crc32c(a), super::crc32c(b""), 0),
             super::crc32c(a)
+        );
+    }
+
+    /// The precomputed shift gives the combine, against a full pass, for the lengths a seal pass uses (4 KiB
+    /// multiples, a short tail, 0).
+    #[test]
+    fn combine_with_a_precomputed_shift_equals_a_full_pass() {
+        let data: Vec<u8> = (0u32..300_000)
+            .map(|i| u8::try_from(i.wrapping_mul(2_654_435_761) >> 24).unwrap_or(0))
+            .collect();
+        for split in [0usize, 1, 4096, 61_440, 65_536, 123_457] {
+            let (a, b) = data.split_at(split);
+            let shift = super::crc32c_shift(u64::try_from(b.len()).unwrap_or(0));
+            assert_eq!(
+                super::crc32c_combine_shifted(super::crc32c(a), super::crc32c(b), shift),
+                super::crc32c(&data),
+                "split {split}"
+            );
+        }
+        // a wrong shift (one byte short) is detected
+        let (a, b) = data.split_at(4096);
+        let short = super::crc32c_shift(u64::try_from(b.len().saturating_sub(1)).unwrap_or(0));
+        assert_ne!(
+            super::crc32c_combine_shifted(super::crc32c(a), super::crc32c(b), short),
+            super::crc32c(&data)
         );
     }
 

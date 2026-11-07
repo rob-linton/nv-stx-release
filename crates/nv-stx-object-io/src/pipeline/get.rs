@@ -476,12 +476,14 @@ async fn fetch_verified<S: EncodedStore>(
     store: &S,
     pool: &HostPool,
     win: Window,
+    wire_window: Option<u32>,
 ) -> Result<VerifiedLease, GetError> {
+    let verify = |f| verify_now(f, wire_window);
     match tokio::runtime::Handle::try_current() {
         Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
-            tokio::task::block_in_place(|| h.block_on(fetch(store, pool, win)).and_then(verify_now))
+            tokio::task::block_in_place(|| h.block_on(fetch(store, pool, win)).and_then(verify))
         }
-        _ => fetch(store, pool, win).await.and_then(verify_now),
+        _ => fetch(store, pool, win).await.and_then(verify),
     }
 }
 
@@ -561,7 +563,10 @@ async fn fetch<S: EncodedStore>(
 /// A fetched window's verification, run by [`fetch_verified`] in the read stage's hop: the window check, the sealed
 /// record verifier over the lease's own bytes, then the narrowing to the part sent. A refused lease goes no further,
 /// so the verify, decode and emit stages only ever see verified bytes.
-fn verify_now(f: Fetched) -> Result<VerifiedLease, GetError> {
+///
+/// With `wire_window`, the verifier also computes the CRC of each `wire_window`-byte piece in its one pass over the
+/// bytes ([`VerifiedLease::window_crcs`]), for a consumer that frames them in those windows (storage's GET).
+fn verify_now(f: Fetched, wire_window: Option<u32>) -> Result<VerifiedLease, GetError> {
     let Fetched {
         lease,
         header,
@@ -631,9 +636,11 @@ fn verify_now(f: Fetched) -> Result<VerifiedLease, GetError> {
     }
     let check = record_check(&win.expected, blocks.as_ref());
     // SEAM-05 INV-IO-12: a record's bytes go on only as the verifier's output; a refused lease is dropped (zeroed)
-    let verified = lease
-        .into_verified(&header, &check)
-        .map_err(|(_refused, e)| report(Integrity::Record(e)))?;
+    let verified = match wire_window {
+        None => lease.into_verified(&header, &check),
+        Some(w) => lease.into_verified_windowed(&header, &check, w),
+    }
+    .map_err(|(_refused, e)| report(Integrity::Record(e)))?;
     let offset = win
         .start
         .checked_sub(extent.start)
@@ -774,6 +781,19 @@ impl<M: SnapshotSource> GetEngine<M> {
     /// driver enabled when `cfg.respawn.max > 0` (a panicked stage worker is replaced after a backoff; without the
     /// driver this panics here, at the start).
     pub fn start<S: EncodedStore>(meta: M, store: Arc<S>, pool: HostPool, cfg: ReadConfig) -> Self {
+        Self::start_windowed(meta, store, pool, cfg, None)
+    }
+
+    /// [`GetEngine::start`], with each verified lease also carrying the CRC of every `wire_window`-byte piece of its
+    /// bytes, computed in the record verifier's own pass ([`VerifiedLease::window_crcs`]): a consumer that frames a
+    /// GET in windows of that size (storage's `WindowPosted`, SEAM-09 §3.6) then reads no byte again for its CRCs.
+    pub fn start_windowed<S: EncodedStore>(
+        meta: M,
+        store: Arc<S>,
+        pool: HostPool,
+        cfg: ReadConfig,
+        wire_window: Option<u32>,
+    ) -> Self {
         let slot_bytes = pool.config().slot_bytes;
         let path = start_read_path(
             cfg,
@@ -783,7 +803,7 @@ impl<M: SnapshotSource> GetEngine<M> {
             move |w: Window| {
                 let store = Arc::clone(&store);
                 let pool = pool.clone();
-                async move { fetch_verified(&*store, &pool, w).await }
+                async move { fetch_verified(&*store, &pool, w, wire_window).await }
             },
             // the record verifier ran in the read stage's hop (`fetch_verified`); the verify stage passes the verified
             // lease on, so its meter counts the hand-on, not the CRC (the read meter's busy time now includes it)

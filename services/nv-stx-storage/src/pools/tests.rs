@@ -1139,7 +1139,10 @@ fn no_write_path_reaches_an_opened_pool() {
         "harness: the store is wrapped once"
     );
     assert_eq!(
-        count(concat!("GetEngine::start(meta, Arc::clone(&", "store)")),
+        count(concat!(
+            "GetEngine::start_windowed(meta, Arc::clone(&",
+            "store)"
+        )),
         1,
         "harness: the store's hand-off to the GET engine"
     );
@@ -1157,7 +1160,10 @@ fn no_write_path_reaches_an_opened_pool() {
             assert!(
                 !line.contains(needle)
                     || line.contains(concat!("let store = Arc::new(", "store);"))
-                    || line.contains(concat!("GetEngine::start(meta, Arc::clone(&", "store)"))
+                    || line.contains(concat!(
+                        "GetEngine::start_windowed(meta, Arc::clone(&",
+                        "store)"
+                    ))
                     || line.contains(concat!("Arc::clone(&", "store) as _")),
                 "src/pools.rs:{n}: the opened store is cloned or shared again: {line}"
             );

@@ -80,8 +80,9 @@ use crate::meta_host::SharedAuthority;
 mod placement;
 
 /// The largest inline window: 60 KiB, so an encoded `StreamEvent` fits the agreed 64 KiB frame body (nv-stx8's
-/// pilot framing, 6 November 2026).
-pub(crate) const WINDOW_BYTES: usize = 61_440;
+/// pilot framing, 6 November 2026). One definition with the GET engine's verifier windows (`pools::GET_WIRE_WINDOW`),
+/// so the verifier's window CRCs are the ones sent.
+pub(crate) const WINDOW_BYTES: usize = crate::pools::GET_WIRE_WINDOW;
 /// `PayloadChannelToken.ttl_ms` (validate_accepted: 1..=10 000). Nobody redeems the token in the pilot.
 const PAYLOAD_TTL_MS: u32 = 10_000;
 
@@ -759,10 +760,17 @@ impl SessionExec {
                 Some(Ok(l)) => l,
                 Some(Err(e)) => return failure(RpcStatus::Failed, &e.into_error()),
             };
-            for chunk in lease.view().chunks(WINDOW_BYTES) {
+            // the verifier's own window CRCs (one pass over the bytes, S6.9); none for a narrowed (range) lease
+            let sealed = u32::try_from(WINDOW_BYTES)
+                .ok()
+                .and_then(|w| lease.window_crcs(w));
+            for (i, chunk) in lease.view().chunks(WINDOW_BYTES).enumerate() {
                 let len = u32::try_from(chunk.len()).unwrap_or(u32::MAX);
-                // the hardware CRC32C (crc-fast); the byte-table one in nv-stx-metadata is for value bytes only
-                let crc32c = nv_stx_format::crc32c::crc32c(chunk);
+                // each window's CRC-32C is of exactly the bytes sent: the sealed verifier's, computed over this lease's
+                // own bytes, else the hardware CRC32C (crc-fast) over the chunk
+                let crc32c = sealed
+                    .and_then(|c| c.get(i).copied())
+                    .unwrap_or_else(|| nv_stx_format::crc32c::crc32c(chunk));
                 // sent from the lease's bytes, with no copy (StreamIo::send_window)
                 if !io.send_window(seq, offset, chunk, crc32c) {
                     return code(RpcStatus::Failed, err::ERR_TRANSPORT_LOST);
