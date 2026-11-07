@@ -99,8 +99,25 @@ pub(crate) const H2_MAX_STREAMS: u32 = 4;
 pub(crate) const SILENCE_HEARTBEATS: u64 = 3;
 /// R-C3: the only feature this console implements in C1b.
 const SUPPORTED: FeatureSet = FeatureSet::EMPTY.with(feature::CHANNEL_CORE);
-/// The registry state of a removed device.
-const REMOVED: &str = "removed";
+/// The registry states of a removed device and of one whose credential an administrator revoked (SEAM-23 §3.6.2,
+/// §3.7.3; WP-D1-01 T5c): neither keeps or opens a channel, nor renews.
+pub(crate) const REMOVED: &str = "removed";
+pub(crate) const REVOKED: &str = "revoked";
+
+/// Whether `d` may hold a channel at credential generation `cg`: not removed or revoked, and `cg` above the revoked
+/// floor (§3.6.2: HELLO with any generation ≤ revoked is refused).
+fn not_revoked(d: &RegisteredDevice, cg: u64) -> bool {
+    d.state != REMOVED && d.state != REVOKED && cg > d.revoked_credential_floor
+}
+
+/// Why the console ends a live session from outside it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ended {
+    /// A newer session of the device took over (INV-CON-43): `GOAWAY(CON_SESSION_SUPERSEDED)`.
+    Superseded,
+    /// An administrator revoked or removed the device (§3.6.2): `SESSION_ERROR(CON_CREDENTIAL_REVOKED)`.
+    Revoked,
+}
 
 /// The verifier of `console.api`'s OPTIONAL client certificate: webpki under the device-management CA certificate
 /// `ca` as the one trust anchor. An anchor is a subject and a key, so a card's stored `[leaf, CA]` chain verifies even
@@ -130,7 +147,7 @@ pub(crate) fn client_verifier(
 struct Live {
     session_id: ChannelSessionId,
     connected_unix_ms: u64,
-    supersede: Option<oneshot::Sender<()>>,
+    supersede: Option<oneshot::Sender<Ended>>,
 }
 
 /// The in-memory session table (R-C8; never persisted in C1b) and the heartbeat. At most one live session per device
@@ -223,7 +240,7 @@ impl Channels {
         node: &str,
         session_id: ChannelSessionId,
         connected_unix_ms: u64,
-    ) -> oneshot::Receiver<()> {
+    ) -> oneshot::Receiver<Ended> {
         let (tx, rx) = oneshot::channel();
         let older = self.table().insert(
             node.to_owned(),
@@ -237,9 +254,19 @@ impl Channels {
         if let Some(mut older) = older
             && let Some(tx) = older.supersede.take()
         {
-            let _ = tx.send(());
+            let _ = tx.send(Ended::Superseded);
         }
         rx
+    }
+
+    /// Ends `node`'s live session, if any, with `SESSION_ERROR(CON_CREDENTIAL_REVOKED)` (§3.6.2). Called after the
+    /// revocation or removal is durable.
+    pub(crate) fn revoke(&self, node: &str) {
+        if let Some(mut live) = self.table().remove(node)
+            && let Some(tx) = live.supersede.take()
+        {
+            let _ = tx.send(Ended::Revoked);
+        }
     }
 
     /// Removes `node`'s entry if it is still `session_id`'s (a superseded session never removes its successor).
@@ -456,8 +483,9 @@ fn admit<B>(req: &Request<B>, peer: &Peer, console: &Console) -> Result<Admitted
         CredentialRefusal::BindingGeneration => con::CON_BINDING_STALE,
         _ => forbidden,
     })?;
-    // §3.8 "device not Removed": a removed device keeps no channel (CON_CREDENTIAL_REVOKED is Fenced: 409)
-    if record.state == REMOVED {
+    // §3.8 "device not Removed", §3.6.2: a removed or revoked device keeps no channel (CON_CREDENTIAL_REVOKED is
+    // Fenced: 409); the generation is checked against the floor below, once it is known
+    if record.state == REMOVED || record.state == REVOKED {
         return Err(con::CON_CREDENTIAL_REVOKED);
     }
     let header = |name: &str| req.headers().get(name).and_then(|v| v.to_str().ok());
@@ -479,6 +507,9 @@ fn admit<B>(req: &Request<B>, peer: &Peer, console: &Console) -> Result<Admitted
         || presented_leaf_generation(&record, leaf, console.wall_ms()) != Some(cg)
     {
         return Err(con::CON_BINDING_STALE);
+    }
+    if !not_revoked(&record, cg) {
+        return Err(con::CON_CREDENTIAL_REVOKED);
     }
     Ok(Admitted {
         node,
@@ -803,7 +834,7 @@ async fn run(
     reader: &mut FrameReader,
     recv: &mut RecvStream,
     send: &mut SendStream<Bytes>,
-    superseded: &mut oneshot::Receiver<()>,
+    superseded: &mut oneshot::Receiver<Ended>,
     hb: u64,
     max_body: u32,
     st: &mut RenewSession,
@@ -816,8 +847,13 @@ async fn run(
     let mut last_seen = Instant::now();
     loop {
         tokio::select! {
-            // SEAM-23 INV-CON-43: a newer session of this device took over
-            _ = &mut *superseded => {
+            ended = &mut *superseded => {
+                // §3.6.2: an administrator revoked or removed the device
+                if matches!(ended, Ok(Ended::Revoked)) {
+                    tracing::info!(f.node_id = %st.node.to_text(), "nvcc/1 session ended: credential revoked");
+                    return session_error(send, con::CON_CREDENTIAL_REVOKED);
+                }
+                // SEAM-23 INV-CON-43: a newer session of this device took over
                 let body = GoAway {
                     last_accepted_stream: 0,
                     reason: con::CON_SESSION_SUPERSEDED.get(),
@@ -1085,8 +1121,8 @@ fn renew(
         if !enroll::verify(&spki, &digest, &body.pop_sig) {
             return Err(Status(id::ID_KEY_POSSESSION_FAILED));
         }
-        // 6. a removed device renews nothing (409)
-        if d.state == REMOVED {
+        // 6. a removed or revoked device renews nothing (409)
+        if !not_revoked(d, body.credential_generation.get()) {
             return Err(Status(con::CON_CREDENTIAL_REVOKED));
         }
         if retry {
@@ -1212,6 +1248,7 @@ impl Console {
             labels: std::collections::BTreeMap::new(),
             groups: Vec::new(),
             revision: 0,
+            revoked_credential_floor: 0,
         };
         self.store
             .transact(|_| Ok::<_, ()>((vec![Rec::Device(d)], ())))

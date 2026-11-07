@@ -140,6 +140,10 @@ pub(crate) struct RegisteredDevice {
     /// read as 1 ([`RegisteredDevice::revision`]); left out of the JSON while 0.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub(crate) revision: u64,
+    /// The highest credential generation an administrator revoked (§3.6.2 "revokes every `credential_generation` up to
+    /// the highest it issued"): a channel or renewal at or below it is refused. 0 (absent from the JSON) while none is.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub(crate) revoked_credential_floor: u64,
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)] // serde's skip_serializing_if passes a reference
