@@ -111,6 +111,12 @@ pub(crate) trait StreamIo {
             })),
         })
     }
+    /// The most payload bytes one GET `WindowPosted` frame of this stream can carry (the session's frame bound and the
+    /// socket's packet cap, less the frame header and the event's own fields). The default (test doubles) is the 64 KiB
+    /// frame's [`super::serve::WINDOW_BYTES`].
+    fn max_window(&self) -> usize {
+        super::serve::WINDOW_BYTES
+    }
     /// Serves the session for about `slice` while an operation runs off this thread: the timer runs and every frame
     /// that arrives is fed to the machine, so a PING is answered (SEAM-08 §3.6 rule 10) and the peer's liveness never
     /// closes a session whose worker is still busy. An `EVENT` of this stream is kept for [`StreamIo::recv_event`].
