@@ -250,6 +250,7 @@ fn pipeline(
         config_generation: NonZeroU64::new(3).unwrap(),
         cluster: nv_stx_types::id::ClusterId::from_bytes([0x5C; 16]).unwrap(),
         exec: None,
+        direct: None,
         stage: super::stage::LbStage::default(),
         probe: Probe::default(),
     }
@@ -5514,4 +5515,89 @@ fn an_empty_object_get_is_200_with_its_etag_and_any_range_is_416() {
     plan.logical_length = 5;
     assert!(super::relay::empty_object(&adapter, &plan, None, &rid).is_none());
     assert!(super::relay::empty_object(&adapter, &plan, Some(RangeSpec::From(0)), &rid).is_none());
+}
+
+/// Records every direct write it is asked for (WP RDMA R1).
+struct DirectRecorder(std::sync::Mutex<Vec<(u64, usize)>>);
+
+impl nv_stx_transport::cuobject::DirectClientWriter for DirectRecorder {
+    fn write(
+        &self,
+        _: &nv_stx_transport::cuobject::Descriptor,
+        offset: u64,
+        bytes: Vec<u8>,
+    ) -> nv_stx_transport::cuobject::WriteFuture {
+        self.0.lock().unwrap().push((offset, bytes.len()));
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// [`one`] on a pipeline holding the direct writer `w` and a CP-021 that admits a signed cuObject GET.
+fn one_direct(tag: &str, w: Arc<DirectRecorder>, head: Vec<u8>) -> Answer {
+    let d = Arc::new(world());
+    let (c, storage) = case(tag);
+    let sc = script(&storage, &d);
+    let (a, _, _) = with_streams(&c, storage, sc, async move |client| {
+        let mut p = pipeline(directory(NAME), true, client);
+        p.adapter = p.adapter.with_cuobject_get();
+        p.direct = Some(w);
+        let mut conn = tokio::io::join(tokio::io::empty(), Vec::new());
+        let deadline = Deadline::after(Instant::now(), Duration::from_secs(5));
+        Box::pin(p.answer(&facts(NAME), &head, mint(), deadline, false, &mut conn)).await
+    });
+    a
+}
+
+/// WP RDMA R1, development-only cuObject GET admission (SEAM-07 OD-S3-24/29; XO ruling, 7 November 2026), on the
+/// owner's GET:
+/// - DENY: with no provider, a signed token is CP-021's `501 S3_CUOBJECT_NOT_QUALIFIED`, as before; with a provider,
+///   a token outside `SignedHeaders` is `403 SignatureDoesNotMatch` (an injected header never redirects a body), a
+///   malformed descriptor (P-5) is `400`, and a request carrying `x-amz-rdma-reply` is refused; none issues a write.
+/// - PRESERVE: a signed, well-formed token with a provider is admitted (it reaches the authorized not-ready 503 of
+///   this build, which has no EXEC client).
+#[test]
+fn a_cuobject_get_needs_a_provider_a_signed_token_and_a_well_formed_descriptor() {
+    const TOKEN: &str =
+        "00007f0000001000:00100000:0000abcd:0000:00012a:1:00000000000000000000ffffc0a86201";
+    let token = [("x-amz-rdma-token", TOKEN)];
+    // no provider: today's 501
+    let (a, _) = one("rdma-none", world(), signed("GET", "/own/k", &token));
+    assert_eq!(a.response.status, 501, "{:?}", a.code.name());
+    assert_eq!(a.code, nv_stx_errors::s3::S3_CUOBJECT_NOT_QUALIFIED);
+    let w = Arc::new(DirectRecorder(std::sync::Mutex::new(Vec::new())));
+    // the token outside the signature: added after signing
+    let mut unsigned = get_own();
+    let at = unsigned
+        .windows(15)
+        .position(|x| x == b"Authorization: ")
+        .unwrap();
+    unsigned.splice(
+        at..at,
+        format!("x-amz-rdma-token: {TOKEN}\r\n").into_bytes(),
+    );
+    let a = one_direct("rdma-unsigned", w.clone(), unsigned);
+    assert_refused(&a, 403, "SignatureDoesNotMatch", "an unsigned token");
+    let bad = TOKEN.replacen(":1:", ":2:", 1);
+    let a = one_direct(
+        "rdma-bad",
+        w.clone(),
+        signed("GET", "/own/k", &[("x-amz-rdma-token", &bad)]),
+    );
+    assert_eq!(
+        a.response.status,
+        400,
+        "a malformed descriptor: {:?}",
+        a.code.name()
+    );
+    assert_eq!(a.code, nv_stx_errors::err::ERR_MALFORMED_MESSAGE);
+    let reply = [("x-amz-rdma-token", TOKEN), ("x-amz-rdma-reply", "1")];
+    let a = one_direct("rdma-reply", w.clone(), signed("GET", "/own/k", &reply));
+    assert_eq!(a.code, nv_stx_errors::s3::S3_RDMA_WRONG_OPERATION);
+    assert!(
+        w.0.lock().unwrap().is_empty(),
+        "no refused request issued a write"
+    );
+    // PRESERVE: admitted
+    let a = one_direct("rdma-ok", w.clone(), signed("GET", "/own/k", &token));
+    assert_authorized(&a, "a signed, well-formed token with a provider");
 }

@@ -705,6 +705,20 @@ impl<C: MonotonicClock> Pipeline<C> {
         }
         if get {
             // SEAM-05 INV-IO-29: the version is resolved (C2) before a read capability exists
+            // WP RDMA R1 (development-only; SEAM-07 OD-S3-24/29): CP-021 admitted the token only signed and only with a
+            // provider (`with_cuobject_get`); the descriptor is parsed before any read, and a malformed one, or one
+            // with no provider, never reaches a transfer
+            let direct = match nv_stx_cp_021_s3::adapter::cuobject_token(r.p) {
+                None => None,
+                Some(t) => {
+                    let Some(w) = self.direct.clone() else {
+                        return Err(code(s3_codes::S3_CUOBJECT_NOT_QUALIFIED));
+                    };
+                    let d = nv_stx_transport::cuobject::Descriptor::parse(t)
+                        .map_err(|_| code(err::ERR_MALFORMED_MESSAGE))?;
+                    Some((w, d))
+                }
+            };
             let plan = self.resolve_current(&r, &eh, scope, key_bytes).await?;
             precondition(&conditions, &plan)?;
             let total = plan.logical_length;
@@ -724,6 +738,10 @@ impl<C: MonotonicClock> Pipeline<C> {
             let version = plan.public_version.map(|v| v.to_string());
             let end = last.checked_add(1).ok_or_else(|| code(err::ERR_INTERNAL))?;
             let len = end.saturating_sub(first);
+            // the bytes read must fit the client's region, else 416 before any transfer (the SEAM-07 §3.20 "Ranges" row)
+            if direct.as_ref().is_some_and(|(_, d)| !d.holds(0, len)) {
+                return Err(code(dm::DM_RANGE_INVALID));
+            }
             // the capability and the target name exactly the bytes read (storage verifies the target inside the token)
             let range = ByteRange::new(first, end).ok_or_else(|| code(err::ERR_INTERNAL))?;
             let token = issue_with(None, Some(plan.generation), range, CapKind::ObjectRead)?;
@@ -760,6 +778,15 @@ impl<C: MonotonicClock> Pipeline<C> {
             if !(200..300).contains(&rendered.status) {
                 // CP-021 refused the head (SEAM-07 INV-S3-19: a range that is not the bytes read): before any byte
                 return Ok(Relayed::Response(rendered));
+            }
+            if let Some(region) = direct {
+                let read = DirectRead {
+                    target,
+                    head,
+                    first,
+                    len,
+                };
+                return direct_get(exec, &eh, parts, read, region, rendered, r.close, body).await;
             }
             let framed = super::render::frame(&rendered, true, r.close);
             let emit_at = Instant::now();
@@ -970,6 +997,71 @@ pub(super) enum Sink<'a> {
     Put(&'a mut PutStream),
     /// A control body the lb reads itself, at most `max` bytes (over it: `S3_CONTROL_TOO_LARGE`).
     Buf(&'a mut Vec<u8>, usize),
+}
+
+/// The read a cuObject direct GET serves: the target, the resolved head and the bytes `[first, first + len)`.
+struct DirectRead {
+    target: px::ReadTarget,
+    head: ResolvedHead,
+    first: u64,
+    len: u64,
+}
+
+/// WP RDMA R1 (development-only, [`super::direct`]): the GET's windows, checked as for any GET, go into the client's
+/// region through the provider; only once every byte is written does the head reach the client, with
+/// `Content-Length: 0` and `x-amz-rdma-reply`. Any failure renders an ordinary error (nothing is on the connection
+/// yet), and the transport never changes after a partial RDMA (SEAM-07 §3.20).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the dispatch's parts, the read, the client's region and writer, and the rendered head"
+)]
+async fn direct_get<W: AsyncWrite + Unpin>(
+    exec: &ExecClient,
+    eh: &MetaHeader,
+    parts: DispatchParts,
+    read: DirectRead,
+    (writer, region): (
+        std::sync::Arc<dyn nv_stx_transport::cuobject::DirectClientWriter>,
+        nv_stx_transport::cuobject::Descriptor,
+    ),
+    mut rendered: S3Response,
+    close: bool,
+    body: &mut W,
+) -> Result<Relayed, S3Error> {
+    let mut sink = super::direct::DirectSink::new(writer, region);
+    let mut out = GetOut::new(&mut sink, Vec::new());
+    exec.get(
+        eh,
+        parts,
+        read.target,
+        read.head,
+        read.first,
+        read.len,
+        &mut out,
+    )
+    .await
+    .map_err(exec_err)?;
+    drop(out);
+    if sink.written() != read.len {
+        return Err(code(err::ERR_INTERNAL));
+    }
+    for (name, value) in &mut rendered.headers {
+        if name.eq_ignore_ascii_case("Content-Length") {
+            *value = "0".to_owned();
+        }
+    }
+    rendered
+        .headers
+        .push(("x-amz-rdma-reply", super::direct::reply(sink.written())));
+    let framed = super::render::frame(&rendered, true, close);
+    body.write_all(&framed)
+        .await
+        .and(body.flush().await)
+        .map_err(|_| code(err::ERR_TRANSPORT_LOST))?;
+    Ok(Relayed::Streamed {
+        head: rendered,
+        aborted: None,
+    })
 }
 
 impl Sink<'_> {

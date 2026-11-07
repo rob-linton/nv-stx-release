@@ -62,6 +62,8 @@ mod counted;
 mod create_bucket;
 mod create_principal;
 mod delete_objects;
+/// WP RDMA R1: the cuObject direct-client GET sink (development-only).
+pub(crate) mod direct;
 pub(crate) mod endpoint;
 pub(crate) mod exec;
 mod list;
@@ -170,6 +172,9 @@ pub(crate) struct Pipeline<C = BoottimeClock> {
     pub(crate) exec: Option<exec::ExecPool>,
     /// WP-D0-11 PR-2b: the PUT ingest and GET emit meters, and their spool writer when one is configured.
     pub(crate) stage: stage::LbStage,
+    /// WP RDMA R1: the direct-client RDMA writer of a cuObject GET (the provider crate's, behind a feature); `None`: a
+    /// cuObject header is CP-021's `501 S3_CUOBJECT_NOT_QUALIFIED`, as before.
+    pub(crate) direct: Option<std::sync::Arc<dyn nv_stx_transport::cuobject::DirectClientWriter>>,
     /// What the tests observe of the decision path without unsealing anything (P5-3d-3a).
     #[cfg(test)]
     pub(crate) probe: Probe,
@@ -1127,6 +1132,9 @@ impl<C: MonotonicClock> Pipeline<C> {
                     self.tagging(r).await.map(relay::Relayed::Response)
                 } else {
                     // 8. The relay (pilot goal 1)
+                    if let Err(e) = self.cuobject_precheck(&p) {
+                        return fail(e, Stage::Authorized);
+                    }
                     let Some(pool) = self.exec.as_ref() else {
                         // SEAM-07 INV-S3-22: no EXEC client is the explicit not-ready 503, never a fake success
                         return fail(S3Error::code(dep::DEP_NOT_READY), Stage::Authorized);
@@ -1225,6 +1233,8 @@ impl<C: MonotonicClock> Pipeline<C> {
         let relayed = if a.p.op() == S3OperationId::HeadObject {
             self.head(r).await.map(relay::Relayed::Response)
         } else {
+            self.cuobject_precheck(a.p)
+                .map_err(|e| (e, Stage::Authorized))?;
             let Some(pool) = self.exec.as_ref() else {
                 return Err((S3Error::code(dep::DEP_NOT_READY), Stage::Authorized));
             };
@@ -1232,6 +1242,23 @@ impl<C: MonotonicClock> Pipeline<C> {
             self.relay(&exec, r, body).await
         };
         relayed.map_err(|e| (e, Stage::Relay))
+    }
+}
+
+impl<C> Pipeline<C> {
+    /// WP RDMA R1 (development-only; SEAM-07 OD-S3-24/29, XO ruling of 7 November 2026): a GetObject's cuObject token
+    /// is admitted only signed and only with a provider, and its descriptor (P-5) must parse, before any dispatch, so
+    /// no refused token ever reaches a transfer. Every other operation is unchanged (its own refusals stand).
+    fn cuobject_precheck(&self, p: &nv_stx_s3::adapter::ParsedRequest<'_>) -> Result<(), S3Error> {
+        if p.op() != S3OperationId::GetObject {
+            return Ok(());
+        }
+        nv_stx_cp_021_s3::adapter::cuobject_get_precheck(p, self.direct.is_some())?;
+        if let Some(t) = nv_stx_cp_021_s3::adapter::cuobject_token(p) {
+            nv_stx_transport::cuobject::Descriptor::parse(t)
+                .map_err(|_| S3Error::code(nv_stx_errors::err::ERR_MALFORMED_MESSAGE))?;
+        }
+        Ok(())
     }
 }
 

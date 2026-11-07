@@ -63,6 +63,8 @@ const EXPOSED_CODES: [ErrorCode; 1] = [nv_stx_errors::io::IO_PUBLISH_CONFLICT];
 pub struct Cp021Adapter {
     digest: ArtifactDigest,
     generation: NonZeroU64,
+    /// [`Cp021Adapter::with_cuobject_get`].
+    cuobject_get: bool,
 }
 
 impl Cp021Adapter {
@@ -71,8 +73,66 @@ impl Cp021Adapter {
         Self {
             digest: adapter_digest,
             generation: instance_generation,
+            cuobject_get: false,
         }
     }
+
+    /// Admits one SigV4-signed `x-amz-rdma-token` on GetObject (the lb then writes the body into the client's RDMA
+    /// region and answers `x-amz-rdma-reply`). DEVELOPMENT-ONLY and not M0-qualified (SEAM-07 OD-S3-24, OD-S3-29; XO
+    /// ruling of 7 November 2026): set only by an lb that holds a direct-client RDMA provider. Without it, and on
+    /// every other operation, a cuObject header stays `501 S3_CUOBJECT_NOT_QUALIFIED`.
+    pub fn with_cuobject_get(mut self) -> Self {
+        self.cuobject_get = true;
+        self
+    }
+}
+
+/// The GetObject's `x-amz-rdma-token` bytes, when it carries one (opaque here; the lb parses the descriptor). Never
+/// log or render them: the descriptor is a bearer capability (SEAM-07 INV-S3-14).
+pub fn cuobject_token<'a>(req: &ParsedRequest<'a>) -> Option<&'a [u8]> {
+    single(req.headers(), b"x-amz-rdma-token").ok().flatten()
+}
+
+/// The lb's check of a GetObject's cuObject headers before it dispatches (the same rule [`normalize`] applies, so a
+/// refusal never depends on a storage session being up): none is `Ok`; with `enabled` false (no provider) it is
+/// `501 S3_CUOBJECT_NOT_QUALIFIED`; with `enabled`, [`cuobject_get_admitted`]'s signed-token rule.
+///
+/// [`normalize`]: nv_stx_s3::adapter::S3ProtocolAdapter::normalize
+pub fn cuobject_get_precheck(req: &ParsedRequest<'_>, enabled: bool) -> Result<(), S3Error> {
+    if !req.headers().iter().any(|&(n, _)| cuobject(n)) {
+        return Ok(());
+    }
+    if !enabled {
+        return Err(fail(codes::S3_CUOBJECT_NOT_QUALIFIED));
+    }
+    cuobject_get_admitted(req)
+}
+
+/// The provisional bound on a cuObject header (SEAM-07 §3.20 "Opaque handling": 4 KiB until M0 measures it).
+const CUOBJECT_HEADER_MAX: usize = 4096;
+
+/// The cuObject GET admission (development-only, [`Cp021Adapter::with_cuobject_get`]): exactly one
+/// `x-amz-rdma-token` of at most 4 KiB, no `x-amz-rdma-reply` (a response header), and the token covered by the
+/// signature, so an injected header can never redirect a body into another region (SEAM-07 INV-S3-02, as for
+/// `x-amz-copy-source`).
+fn cuobject_get_admitted(req: &ParsedRequest<'_>) -> Result<(), S3Error> {
+    let headers = req.headers();
+    let wrong = || fail(codes::S3_RDMA_WRONG_OPERATION);
+    if headers
+        .iter()
+        .any(|&(n, _)| n.eq_ignore_ascii_case(b"x-amz-rdma-reply"))
+    {
+        return Err(wrong());
+    }
+    match single(headers, b"x-amz-rdma-token") {
+        Ok(Some(v)) if !v.is_empty() && v.len() <= CUOBJECT_HEADER_MAX => {}
+        _ => return Err(wrong()),
+    }
+    let auth = parse_authorization(&raw(req)).map_err(sig)?;
+    if !auth.is_signed(b"x-amz-rdma-token") {
+        return Err(sig(SigV4Error::SignedHeaderMissing));
+    }
+    Ok(())
 }
 
 fn fail(code: ErrorCode) -> S3Error {
@@ -959,10 +1019,19 @@ fn part_number(raw_query: &[u8]) -> Result<u16, S3Error> {
 }
 
 fn get_args(req: &ParsedRequest<'_>) -> Result<GetArgs, S3Error> {
+    get_args_with(req, false)
+}
+
+/// [`get_args`], with `cuobject_get` admitting a signed `x-amz-rdma-token` ([`Cp021Adapter::with_cuobject_get`]).
+fn get_args_with(req: &ParsedRequest<'_>, cuobject_get: bool) -> Result<GetArgs, S3Error> {
     let unsupported = || fail(codes::S3_HEADER_UNSUPPORTED);
-    // SEAM-07 INV-S3-33: a cuObject-selecting GET is refused before qualification, never served as an HTTPS body
+    // SEAM-07 INV-S3-33: a cuObject-selecting GET is refused before qualification, never served as an HTTPS body;
+    // the development-only provider path admits a signed token (OD-S3-24, OD-S3-29; XO ruling, 7 November 2026)
     if req.headers().iter().any(|&(n, _)| cuobject(n)) {
-        return Err(fail(codes::S3_CUOBJECT_NOT_QUALIFIED));
+        if !cuobject_get {
+            return Err(fail(codes::S3_CUOBJECT_NOT_QUALIFIED));
+        }
+        cuobject_get_admitted(req)?;
     }
     // SEAM-07 INV-S3-22: SSE-C, the other any-operation refusals of §3.10 and the processing-state opt-in (§3.19, not
     // carried by the 0.3 model) are explicit 501s on a GET
@@ -1304,7 +1373,10 @@ impl S3ProtocolAdapter for Cp021Adapter {
                     BodyPlan::Relay { declared_length },
                 )
             }
-            S3OperationId::GetObject => (OperationArgs::GetObject(get_args(req)?), BodyPlan::None),
+            S3OperationId::GetObject => (
+                OperationArgs::GetObject(get_args_with(req, self.cuobject_get)?),
+                BodyPlan::None,
+            ),
             // XO ruling R2: a key DELETE of the current version (the classifier admits no query on it, so never a
             // `versionId`); a request body or an unsupported header is refused, never ignored
             S3OperationId::DeleteObject => {

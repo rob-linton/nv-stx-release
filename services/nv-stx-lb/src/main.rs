@@ -667,6 +667,7 @@ impl FrontInputs {
             config_generation: self.config_generation,
             cluster: self.cluster,
             exec: Some(exec),
+            direct: None,
             stage: pipeline::stage::LbStage {
                 meters,
                 _spool: spool,
