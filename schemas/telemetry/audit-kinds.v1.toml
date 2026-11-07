@@ -404,3 +404,15 @@ requirement    = "A1"
 details_schema = "audit-event.v1.proto#ConBindingRemoved"
 owner_seam     = "SEAM-23"
 arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); SEAM-23 §3.5.1 (a pending binding moves to removed)"
+
+# WP-D1-01 C3 (nv-stx3's ruling R-C3-8, 8 November 2026): the card applied a console's con.delegation.update, journalling
+# the 0x8021 keys 11 and 13 and this record in one batch (SEAM-23 §3.13). Actor the system agent; `action` 10 (the
+# binding's route family, as the poller's records). An exact replay (R-C3-7) journals nothing. Never key material.
+[[kind]]
+code           = 0x000B0004
+name           = "con.delegation.updated"
+stream         = "node"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#ConDelegationUpdated"
+owner_seam     = "SEAM-23"
+arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); SEAM-23 §3.5.3, §3.13 (con.delegation.update journals keys 11 and 13)"

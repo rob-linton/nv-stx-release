@@ -527,6 +527,16 @@ def validate_member(name, m):
         need(id16(m.get("claim_id", b"")), "details.claim_id")
         need(m.get("binding_generation", 0) >= 1, "details.binding_generation")
         need(m.get("cause", 0) in range(1, 9), "details.cause")
+    elif name == "con_delegation_updated":
+        def grp(g):
+            return len(g) <= 8 and all(1 <= c <= 8 for c in g) and all(a < b for a, b in zip(g, g[1:]))
+        need(id16(m.get("binding_id", b"")), "details.binding_id")
+        need(m.get("binding_generation", 0) >= 1, "details.binding_generation")
+        need(m.get("from_revision", 0) >= 1, "details.from_revision")
+        need(m.get("to_revision", 0) == m.get("from_revision", 0) + 1, "details.to_revision")
+        appr = m.get("approval_groups", b"")
+        need(len(appr) >= 1 and grp(appr), "details.approval_groups")
+        need(grp(m.get("effective_groups", b"")), "details.effective_groups")
     elif name == "rpc_request_rejected":
         need(m.get("reason", 0) in range(1, 6), "details.reason")
         peer = m.get("peer_node_id", b"")
@@ -652,6 +662,8 @@ CON_BINDING = bytes.fromhex("63620000000000000000000000000010")
 CON_CLAIM = bytes.fromhex("6e630000000000000000000000000011")
 # slice 3b: the poller's activation and failure records (the system agent, action 10)
 K_CON_ACTIVATED, K_CON_REMOVED = 0x000B0002, 0x000B0003
+# WP-D1-01 C3: the card's con.delegation.update record
+K_CON_DELEGATION_UPDATED = 0x000B0004
 CON_CONSOLE = bytes.fromhex("400000000000000000000000000000c0")
 
 
@@ -902,6 +914,16 @@ def goldens():
         "common": common("local.trust.reprovision", origin=3), "from_generation": 5, "to_generation": 7,
         "policy_sha256": "0123456789abcdef" * 4, "policy_class": "pre-release", "unreadable_skipped": 1}}
     g["kind-mgt-trust-reprovisioned"] = ev
+    # WP-D1-01 C3 (R-C3-8): the card applied a console's con.delegation.update (the system agent, action 10, the binding
+    # as the target); the approval {observe, dev} meets a ceiling without dev, so the effective set is {observe}
+    ev = base(46, K_CON_DELEGATION_UPDATED)
+    ev.update(source=agent, actor={"system": {"service": "agent"}}, action=CONSOLE_BINDINGS_CREATE, request_id=b"",
+              claim_class=3,
+              target={"scope": dict(NODE_SCOPE), "resource_kind": "console_binding", "resource_id": CON_BINDING})
+    ev["details"] = {"con_delegation_updated": {
+        "binding_id": CON_BINDING, "binding_generation": 2, "from_revision": 1, "to_revision": 2,
+        "approval_groups": bytes([1, 7]), "effective_groups": bytes([1])}}
+    g["kind-con-delegation-updated"] = ev
     # every outcome (succeeded and denied above)
     ev = base(5)
     ev["outcome"] = {"failed": {"error_code": "MGT_LOCAL_PERSIST_FAILED"}}

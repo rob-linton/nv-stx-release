@@ -1395,6 +1395,52 @@ details.mgt_trust_reprovisioned.policy_sha256=0123456789abcdef0123456789abcdef01
 details.mgt_trust_reprovisioned.policy_class=pre-release
 details.mgt_trust_reprovisioned.unreadable_skipped=1
 
+== kind-con-delegation-updated
+hex: 08011210a02e000000000000000000000000002e1884802c22180a14080212106e640000000000000000000000000001100428c39a89cd818081f11832020801
+hex: 3a1b0a190a106e64000000000000000000000000000112056167656e74420922070a056167656e744a390a14080212106e640000000000000000000000000001
+hex: 120f636f6e736f6c655f62696e64696e671a1063620000000000000000000000000010500a5a020a00980103aa01020a00ba0124a280e0021f0a106362000000
+hex: 00000000000000000000101002180120022a020107320101
+kind=con.delegation.updated
+reencode=identical
+schema_version=1
+event_id=a02e000000000000000000000000002e
+kind_code=720900
+stream={}
+stream.scope={}
+stream.scope.kind=2
+stream.scope.node_id=6e640000000000000000000000000001
+stream.stream_kind=4
+occurred_unix_ns=1793000000123456835
+clock={}
+clock.state=1
+source={}
+source.live={}
+source.live.node_id=6e640000000000000000000000000001
+source.live.service=agent
+actor={}
+actor.system={}
+actor.system.service=agent
+target={}
+target.scope={}
+target.scope.kind=2
+target.scope.node_id=6e640000000000000000000000000001
+target.resource_kind=console_binding
+target.resource_id=63620000000000000000000000000010
+action=10
+outcome={}
+outcome.succeeded={}
+claim_class=3
+mode={}
+mode.production={}
+details={}
+details.con_delegation_updated={}
+details.con_delegation_updated.binding_id=63620000000000000000000000000010
+details.con_delegation_updated.binding_generation=2
+details.con_delegation_updated.from_revision=1
+details.con_delegation_updated.to_revision=2
+details.con_delegation_updated.approval_groups=0107
+details.con_delegation_updated.effective_groups=01
+
 == outcome-failed
 hex: 08011210a00500000000000000000000000000051882801c22180a14080212106e6400000000000000000000000000011004289a9a89cd818081f11832020801
 hex: 3a1d0a1b0a106e64000000000000000000000000000112056167656e741803420d120b18922120e8072a03726f624a340a14080212106e640000000000000000

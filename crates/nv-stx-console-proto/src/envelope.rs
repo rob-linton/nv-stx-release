@@ -47,6 +47,8 @@ const RESPONSE_LAST: u64 = 6;
 const RENEW_REQUEST_LAST: u64 = 5;
 /// The renew response body's highest key.
 const RENEW_RESPONSE_LAST: u64 = 3;
+/// The `con.delegation.update` request and answer bodies' highest key (nv-stx3's ruling R-C3-5).
+const DELEGATION_LAST: u64 = 2;
 
 /// Request keys §3.11.1 lists that this slice does not build (RN-1): 13 `on_behalf_of`, 14 `dev`, 15 `trace`.
 pub const UNBUILT_REQUEST_KEYS: [u64; 3] = [13, 14, 15];
@@ -73,6 +75,24 @@ pub const MAX_GUARD: usize = nv_stx_errors::map::rpc::MAX_GUARD;
 
 /// The card-originated credential renewal (§3.6.1, §3.13).
 pub const RENEW_OP: &str = "con.credential.renew";
+
+/// §3.13's console-originated named operations (WP-D1-01 C3).
+pub const DELEGATION_UPDATE_OP: &str = "con.delegation.update";
+/// §3.13: verify and journal a signed desired-state receipt (§3.15.3).
+pub const DESIRED_STATE_PUT_OP: &str = "con.desired_state.put";
+/// §3.13: verify and store an owner-issued transfer authorization (§3.7.2).
+pub const TRANSFER_OFFER_OP: &str = "con.transfer.offer";
+/// How long the console waits for the card's answer to `con.delegation.update` (`ttl_ms`, key 12).
+pub const DELEGATION_TTL_MS: u64 = 30_000;
+
+/// The fixed action group of a §3.13 console-originated named operation; `None` for any other name.
+pub fn console_op_group(name: &str) -> Option<ActionGroup> {
+    match name {
+        DELEGATION_UPDATE_OP | DESIRED_STATE_PUT_OP => Some(ActionGroup::Observe),
+        TRANSFER_OFFER_OP => Some(ActionGroup::Transfer),
+        _ => None,
+    }
+}
 /// RN-2: the `ttl_ms` of a renew request.
 pub const RENEW_TTL_MS: u64 = 30_000;
 /// RN-2: the renew `operation_key` is this prefix and 32 lowercase hex digits (`nv_stx_identity::cert::
@@ -891,6 +911,144 @@ impl ChannelResponse {
     }
 }
 
+// ---- delegation bodies (C3; nv-stx3's rulings R-C3-4, R-C3-5)
+
+/// The `con.delegation.update` request body: `{1: [+ uint] approval set (§3.5.3 codes, strictly ascending), 2: uint
+/// proposed delegation_revision}`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DelegationUpdate {
+    /// Key 1: the console's approval set, at least one group, strictly ascending.
+    pub approval: Vec<ActionGroup>,
+    /// Key 2: the card's current revision + 1 (or the current one, an exact replay, R-C3-7).
+    pub proposed_revision: NonZeroU64,
+    /// Key 0.
+    pub critical_keys: Vec<u64>,
+}
+
+/// The `con.delegation.update` 200 body: `{1: [* uint] effective set (approval ∩ the card's key-12 ceiling, strictly
+/// ascending), 2: uint delegation_revision}`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DelegationAnswer {
+    /// Key 1: possibly empty, strictly ascending.
+    pub effective: Vec<ActionGroup>,
+    /// Key 2: the card's revision after the update.
+    pub delegation_revision: NonZeroU64,
+    /// Key 0.
+    pub critical_keys: Vec<u64>,
+}
+
+fn ascending(g: &[ActionGroup]) -> bool {
+    g.windows(2)
+        .all(|w| matches!(w, [a, b] if a.code() < b.code()))
+}
+
+fn groups_value(g: &[ActionGroup]) -> DValue {
+    DValue::Array(g.iter().map(|a| u(u64::from(a.code()))).collect())
+}
+
+fn decode_groups(v: &DValue, what: &'static str) -> Res<Vec<ActionGroup>> {
+    let g = array(v, what)?
+        .iter()
+        .map(|c| uint(c, what).and_then(|c| ActionGroup::from_code(c).ok_or(BodyError::Rule(what))))
+        .collect::<Res<Vec<_>>>()?;
+    if ascending(&g) {
+        Ok(g)
+    } else {
+        Err(BodyError::Rule(what))
+    }
+}
+
+impl DelegationUpdate {
+    fn check(&self) -> Res<()> {
+        if self.approval.is_empty() || !ascending(&self.approval) {
+            return Err(BodyError::Rule(
+                "key 1 approval is not a non-empty strictly ascending set",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Encode the body.
+    ///
+    /// # Errors
+    /// `Rule` for an empty or unordered approval set; `UnknownCriticalKey`.
+    pub fn encode(&self) -> Result<Vec<u8>, BodyError> {
+        self.check()?;
+        encode_body(
+            vec![
+                (u(1), groups_value(&self.approval)),
+                (u(2), u(self.proposed_revision.get())),
+            ],
+            &self.critical_keys,
+            DELEGATION_LAST,
+        )
+    }
+
+    /// Decode a delegation update body.
+    ///
+    /// # Errors
+    /// `Malformed`, `UnknownCriticalKey`, `Rule` (a missing key, an unknown group code, an empty or unordered set, a
+    /// revision of 0).
+    pub fn decode(bytes_in: &[u8]) -> Result<DelegationUpdate, BodyError> {
+        let v = decode_value(bytes_in)?;
+        let b = body(&v, DELEGATION_LAST, "the delegation update is not a map")?;
+        let r = DelegationUpdate {
+            approval: decode_groups(
+                b.need(1, "key 1 approval is missing")?,
+                "key 1 approval is not a strictly ascending array of group codes",
+            )?,
+            proposed_revision: nonzero(
+                b.need(2, "key 2 proposed_revision is missing")?,
+                "key 2 proposed_revision is not a uint >= 1",
+            )?,
+            critical_keys: b.critical.clone(),
+        };
+        r.check()?;
+        Ok(r)
+    }
+}
+
+impl DelegationAnswer {
+    /// Encode the body.
+    ///
+    /// # Errors
+    /// `Rule` for an unordered set; `UnknownCriticalKey`.
+    pub fn encode(&self) -> Result<Vec<u8>, BodyError> {
+        if !ascending(&self.effective) {
+            return Err(BodyError::Rule("key 1 effective is not strictly ascending"));
+        }
+        encode_body(
+            vec![
+                (u(1), groups_value(&self.effective)),
+                (u(2), u(self.delegation_revision.get())),
+            ],
+            &self.critical_keys,
+            DELEGATION_LAST,
+        )
+    }
+
+    /// Decode a delegation answer body.
+    ///
+    /// # Errors
+    /// `Malformed`, `UnknownCriticalKey`, `Rule` (a missing key, an unknown group code, an unordered set, a revision
+    /// of 0).
+    pub fn decode(bytes_in: &[u8]) -> Result<DelegationAnswer, BodyError> {
+        let v = decode_value(bytes_in)?;
+        let b = body(&v, DELEGATION_LAST, "the delegation answer is not a map")?;
+        Ok(DelegationAnswer {
+            effective: decode_groups(
+                b.need(1, "key 1 effective is missing")?,
+                "key 1 effective is not a strictly ascending array of group codes",
+            )?,
+            delegation_revision: nonzero(
+                b.need(2, "key 2 delegation_revision is missing")?,
+                "key 2 delegation_revision is not a uint >= 1",
+            )?,
+            critical_keys: b.critical.clone(),
+        })
+    }
+}
+
 // ---- renew bodies (RN-3)
 
 impl RenewRequest {
@@ -1051,5 +1209,60 @@ mod tests {
         }
         assert_eq!(HttpMethod::from_code(0), None);
         assert_eq!(HttpMethod::from_code(7), None);
+    }
+
+    #[test]
+    fn delegation_bodies_round_trip_and_refuse_unordered_empty_or_unknown_sets() {
+        use nv_stx_dcbor::encode;
+        let rev = NonZeroU64::new(2).unwrap();
+        let up = DelegationUpdate {
+            approval: vec![ActionGroup::Observe, ActionGroup::Dev],
+            proposed_revision: rev,
+            critical_keys: vec![],
+        };
+        assert_eq!(DelegationUpdate::decode(&up.encode().unwrap()).unwrap(), up);
+        let ans = DelegationAnswer {
+            effective: vec![],
+            delegation_revision: rev,
+            critical_keys: vec![],
+        };
+        assert_eq!(
+            DelegationAnswer::decode(&ans.encode().unwrap()).unwrap(),
+            ans
+        );
+        for bad in [
+            vec![],
+            vec![ActionGroup::Dev, ActionGroup::Observe],
+            vec![ActionGroup::Dev, ActionGroup::Dev],
+        ] {
+            let up = DelegationUpdate {
+                approval: bad,
+                ..up.clone()
+            };
+            assert!(up.encode().is_err(), "{up:?}");
+        }
+        let raw = |groups: Vec<u64>, rev: u64| {
+            encode(&DValue::Map(vec![
+                (u(1), DValue::Array(groups.into_iter().map(u).collect())),
+                (u(2), u(rev)),
+            ]))
+            .unwrap()
+        };
+        assert!(DelegationUpdate::decode(&raw(vec![1, 7], 2)).is_ok());
+        for (g, r) in [(vec![1, 9], 2), (vec![7, 1], 2), (vec![], 2), (vec![1], 0)] {
+            assert!(
+                DelegationUpdate::decode(&raw(g.clone(), r)).is_err(),
+                "{g:?} {r}"
+            );
+        }
+        assert_eq!(
+            console_op_group(DELEGATION_UPDATE_OP),
+            Some(ActionGroup::Observe)
+        );
+        assert_eq!(
+            console_op_group(TRANSFER_OFFER_OP),
+            Some(ActionGroup::Transfer)
+        );
+        assert_eq!(console_op_group(RENEW_OP), None);
     }
 }
