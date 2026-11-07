@@ -178,8 +178,9 @@ pub enum ProblemRuleViolation {
     /// per-code override when it has one, otherwise the status of the `code` kind (413 is also allowed for
     /// `limit_exceeded`, the §3.21 400 row's call-site choice).
     StatusMismatch,
-    /// A `request` reconcile reference with an empty `id`: nothing to reconcile by.
-    RequestReconcileWithoutId,
+    /// A `request` reconcile reference whose `id` is not this document's `request_id` (an empty one included): it would
+    /// send the client to another request's audit record (SEAM-20 owner ruling, 8 November 2026).
+    RequestReconcileNotThisRequest,
 }
 
 /// Registered codes whose names are never rendered as `detail_code` (SEAM-20 §3.9; `schemas/errors/err.v1.toml`).
@@ -286,7 +287,9 @@ impl ProblemRuleViolation {
             Self::StatusMismatch => {
                 "problem status is not the detail_code's management status (SEAM-20 §3.21)"
             }
-            Self::RequestReconcileWithoutId => "a request reconcile reference needs the request ID",
+            Self::RequestReconcileNotThisRequest => {
+                "a request reconcile reference must name this document's request_id"
+            }
         }
     }
 }
@@ -338,14 +341,14 @@ impl Problem {
         if expected.is_some_and(|s| s != self.status) && !(overridden.is_none() && body_too_large) {
             return Err(ProblemRuleViolation::StatusMismatch);
         }
-        // SEAM-20 INV-ERR-13: a `request` reference names the request whose batch carries its audit record; an empty
-        // ID names nothing.
+        // SEAM-20 INV-ERR-13: a `request` reference names this request, whose batch carries its audit record; any other
+        // ID (an empty one included, as request_id is never empty) would point at another request's record.
         if self
             .reconcile
             .as_ref()
-            .is_some_and(|r| r.kind == ProblemReconcileKind::Request && r.id.is_empty())
+            .is_some_and(|r| r.kind == ProblemReconcileKind::Request && r.id != self.request_id)
         {
-            return Err(ProblemRuleViolation::RequestReconcileWithoutId);
+            return Err(ProblemRuleViolation::RequestReconcileNotThisRequest);
         }
         match self.effect {
             // SEAM-20 INV-ERR-13: an unknown effect always carries the identity to reconcile by.
@@ -644,7 +647,26 @@ mod tests {
         });
         assert_eq!(
             p.check(),
-            Err(ProblemRuleViolation::RequestReconcileWithoutId)
+            Err(ProblemRuleViolation::RequestReconcileNotThisRequest)
+        );
+        assert!(serde_json::to_value(&p).is_err());
+    }
+
+    /// DENY: a `request` reconcile reference naming ANOTHER request (a valid `rq_` text, not this document's
+    /// `request_id`) is refused: it would send the client to reconcile on another request's audit record.
+    #[test]
+    fn ct_err_05_a_request_reconcile_naming_another_request_is_refused() {
+        let mut p: Problem = serde_json::from_str(SEAM17_EXAMPLE).unwrap();
+        p.effect = Effect::Unknown;
+        let other = "rq_7zzzzzzzzzzzzzzzzzzzzzzzzz".to_owned();
+        assert_ne!(other, p.request_id);
+        p.reconcile = Some(ProblemReconcile {
+            kind: ProblemReconcileKind::Request,
+            id: other,
+        });
+        assert_eq!(
+            p.check(),
+            Err(ProblemRuleViolation::RequestReconcileNotThisRequest)
         );
         assert!(serde_json::to_value(&p).is_err());
     }
