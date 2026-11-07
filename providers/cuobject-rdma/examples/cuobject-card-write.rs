@@ -42,6 +42,46 @@ fn block_on<F: Future>(f: F) -> F::Output {
     }
 }
 
+/// The provider's diagnostics on stderr, one line per event at INFO and above, spans not recorded. Written against
+/// `tracing`'s own `Subscriber` trait: `tracing-subscriber` is confined to nv-stx-lb and nv-stx-storage
+/// (dependency-policy.toml, INV-WS-57), as in nv-stx-agent's log sink.
+struct StderrLog;
+
+struct Fields(String);
+
+impl tracing::field::Visit for Fields {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        use std::fmt::Write as _;
+        if field.name() == "message" {
+            let _ = write!(self.0, " {value:?}");
+        } else {
+            let _ = write!(self.0, " {}={value:?}", field.name());
+        }
+    }
+}
+
+impl tracing::Subscriber for StderrLog {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        *metadata.level() <= tracing::Level::INFO
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        let mut line = Fields(format!(
+            "{} {}:",
+            event.metadata().level(),
+            event.metadata().target()
+        ));
+        event.record(&mut line);
+        eprintln!("{}", line.0);
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
 fn arg<T: std::str::FromStr>(args: &[String], name: &str) -> Option<T> {
     args.iter()
         .position(|a| a == name)
@@ -50,14 +90,10 @@ fn arg<T: std::str::FromStr>(args: &[String], name: &str) -> Option<T> {
 }
 
 fn main() -> std::process::ExitCode {
-    // the provider's diagnostics (status, vendor_err, errno) on stderr; RUST_LOG overrides `info`
-    tracing_subscriber::fmt()
-        .with_writer(std::io::stderr)
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .init();
+    // the provider's diagnostics (status, vendor_err, errno) on stderr, INFO and above
+    if tracing::subscriber::set_global_default(StderrLog).is_err() {
+        eprintln!("cuobject-card-write: no stderr log (a subscriber is already set)");
+    }
     let args: Vec<String> = std::env::args().collect();
     let (Some(device), Some(port), Some(gid_index), Some(len), Some(window), Some(seed)) = (
         arg::<String>(&args, "--device"),
