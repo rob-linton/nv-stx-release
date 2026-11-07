@@ -99,8 +99,32 @@ pub(crate) use nv_stx_console_proto::session::{
 pub(crate) const H2_MAX_STREAMS: u32 = 4;
 /// R-C7: a peer silent for this many heartbeats is dead.
 pub(crate) const SILENCE_HEARTBEATS: u64 = 3;
-/// R-C3: the only feature this console implements in C1b.
+/// The features every console offers: `channel.core`.
 const SUPPORTED: FeatureSet = FeatureSet::EMPTY.with(feature::CHANNEL_CORE);
+
+/// The features a console of role byte `role` offers (WP-D1-01 T6a; nv-stx3's ruling, 8 November 2026): `channel.dev`
+/// only in role `pdk` (SEAM-23 OD-CON-25: a production console never serves development).
+pub(crate) const fn supported(role: u8) -> FeatureSet {
+    if role == crate::store::ROLE_PDK {
+        SUPPORTED.with(feature::CHANNEL_DEV)
+    } else {
+        SUPPORTED
+    }
+}
+
+/// HELLO_ACK key 12: the card's offer ∩ this console's (`supported(role)`).
+pub(crate) const fn enabled(card_supported: FeatureSet, role: u8) -> FeatureSet {
+    FeatureSet::from_bits(card_supported.bits() & supported(role).bits())
+}
+
+/// The HELLO_ACK role of role byte `role`: only [`crate::store::ROLE_PDK`] is `pdk`.
+const fn ack_role(role: u8) -> ConsoleRole {
+    if role == crate::store::ROLE_PDK {
+        ConsoleRole::Pdk
+    } else {
+        ConsoleRole::Production
+    }
+}
 /// The registry states of a removed device and of one whose credential an administrator revoked (SEAM-23 §3.6.2,
 /// §3.7.3; WP-D1-01 T5c): neither keeps or opens a channel, nor renews.
 pub(crate) const REMOVED: &str = "removed";
@@ -718,7 +742,11 @@ fn session_error(send: &mut SendStream<Bytes>, code: ErrorCode) {
 /// The R-C5 HELLO checks against the admitted record; the binding ID is checked by [`pin_binding`].
 fn check_hello(hello: &Hello, a: &Admitted, console: &Console) -> Result<(), ErrorCode> {
     // SEAM-23 INV-CON-41: a required feature this console does not implement is refused, never stripped
-    if !hello.features_required.unknown_in(SUPPORTED).is_empty() {
+    if !hello
+        .features_required
+        .unknown_in(supported(console.role()))
+        .is_empty()
+    {
         return Err(err::ERR_UNKNOWN_REQUIRED_CAPABILITY);
     }
     // SEAM-23 INV-CON-03: the HELLO's node is the certificate's, and it expects this console
@@ -844,7 +872,7 @@ async fn session(
         proto_minor: PROTO_MINOR,
         features_required: FeatureSet::EMPTY,
         console_id: console.store.identity().console_id,
-        console_role: ConsoleRole::Pdk,
+        console_role: ack_role(console.role()),
         session_id,
         binding_generation: hello.binding_generation,
         credential_status: CredentialStatus::Ok,
@@ -852,6 +880,8 @@ async fn session(
         heartbeat_ms: NonZeroU64::new(hb).unwrap_or(NonZeroU64::MIN),
         renew_nonce: nonce,
         console_time_ms: console.wall_ms(),
+        // T6a: what this session may use, channel.dev only in role pdk
+        features_enabled: Some(enabled(hello.features_supported, console.role())),
         critical_keys: Vec::new(),
     };
     let Some(ack) = ack
@@ -1155,6 +1185,7 @@ fn send_update(
         expected_revision: None,
         headers: Vec::new(),
         ttl_ms: DELEGATION_TTL_MS,
+        dev: None,
         body: BodyDescriptor::Inline(body),
         critical_keys: Vec::new(),
     };
