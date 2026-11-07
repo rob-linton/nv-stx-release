@@ -20,9 +20,12 @@
 //!   The body is read after the route and the session are decided: at most 16 KiB, or one upload chunk on
 //!   [`super::package`]'s chunk route (S1.7 PR-1). A request refused before its body is answered without reading it.
 //!
-//! Residuals (in the PR body): refresh and `GET /v1/auth/sessions/current`; `must_change` is not enforced; login and
-//! logout are logged with `tracing`, not audited (the J1 writer); the throttle's source key is an interim encoding of
-//! the peer address (SEAM-21 `SourceKey` is owed).
+//! Audit (WP-D0-11): a login and a logout write J1 `mgt.session.created`/`revoked` before the answer
+//! ([`super::session_audit`]); a refused login (`AUZ_LOGIN_FAILED`, the throttle's `AUZ_RATE_LIMITED`) is folded per
+//! source and written after the answer ([`ClaimHost::login_refused`]).
+//!
+//! Residuals (in the PR body): refresh and `GET /v1/auth/sessions/current`; `must_change` is not enforced; the
+//! throttle's source key is an interim encoding of the peer address (SEAM-21 `SourceKey` is owed).
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -37,9 +40,10 @@ use nv_stx_auth::realm::Audience;
 use nv_stx_auth::session::{PrincipalStanding, Restriction, RevokeReason, VerifiedSession};
 use nv_stx_errors::{ErrorCode, auz, err};
 use nv_stx_mgmt_api::auth::{CURRENT_SESSION_PATH, LoginRequest, ME_PATH, MeView, SESSIONS_PATH};
+use nv_stx_mgmt_api::footprint::FOOTPRINT_PATH;
 use nv_stx_mgmt_api::health::{HEALTH_PATH, HealthStatus, HealthView};
 use nv_stx_mgmt_api::package::UPLOADS_PATH;
-use nv_stx_types::id::RealmId;
+use nv_stx_types::id::{CredentialId, RealmId};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use super::listener::{MAX_HEAD_BYTES, request_id, request_line};
@@ -48,6 +52,7 @@ use super::local::{
     response, response_with,
 };
 use super::package;
+use super::session_audit::{LoginRefusal, SessionEvent};
 use crate::bootstrap_store::JournalBootstrapStore;
 
 /// The authority of the listener a login arrived on (SEAM-17 OD-MGT-01).
@@ -204,9 +209,18 @@ pub(crate) async fn respond<S: AsyncRead + AsyncWrite + Unpin>(
     host: &Arc<ClaimHost>,
     authority: Authority,
 ) {
+    let src = source.clone();
     let answer = match read_head(s).await {
         Ok(head) => route(s, head, source, host, authority).await,
         Err(r) => Answer::Refused(r),
+    };
+    // only the login route answers these two (SEAM-14 §3.5.1, INV-AUZ-41)
+    let refused_login = match &answer {
+        Answer::Throttled(_) => Some(LoginRefusal::Throttled),
+        Answer::Refused(Refusal::Problem { code, .. }) if *code == auz::AUZ_LOGIN_FAILED => {
+            Some(LoginRefusal::Failed)
+        }
+        _ => None,
     };
     let Some(rq) = request_id() else {
         let _ = s.shutdown().await;
@@ -256,6 +270,11 @@ pub(crate) async fn respond<S: AsyncRead + AsyncWrite + Unpin>(
         let _ = s.write_all(&b).await;
     }
     let _ = s.shutdown().await;
+    // after the answer, so a refused login's answer and timing never wait on the journal (SEAM-18 §3.7)
+    if let Some(r) = refused_login {
+        let h = Arc::clone(host);
+        let _ = tokio::task::spawn_blocking(move || h.login_refused(r, &src)).await;
+    }
 }
 
 /// Reads one request head (a malformed request line closes with nothing rendered, as before PR-3) and its framing.
@@ -384,7 +403,9 @@ async fn route<S: AsyncRead + Unpin>(
         ("GET", ME_PATH) => me(&session, host),
         // SEAM-17 OD-MGT-27: option (b), any session valid for this listener gets the verdict; no component detail
         ("GET", HEALTH_PATH) => health(),
-        ("DELETE", CURRENT_SESSION_PATH) => logout(&session, host),
+        // EX-D0-11: node inventory, for node.admin only
+        ("GET", FOOTPRINT_PATH) => footprint(&session, host).await,
+        ("DELETE", CURRENT_SESSION_PATH) => logout(&session, host).await,
         // SEAM-20 INV-ERR-06: an unknown route is the concealed not_found, for a verified caller only
         _ => Answer::Refused(Refusal::problem(err::ERR_CONCEALED_NOT_FOUND)),
     }
@@ -477,7 +498,24 @@ async fn login(
             Factor::Password,
         ) {
             Ok(r) => {
-                // the mgt.session.login audit record is owed with the J1 writer
+                // management audit before acknowledgement (WP-D0-11): the session's J1 mgt.session.created record is
+                // durable before the 201; one that is not written revokes the session and answers unavailable
+                let Ok(sid) = CredentialId::parse_text(&r.session.session_id) else {
+                    return Answer::Refused(Refusal::problem(auz::AUZ_DEPENDENCY_UNAVAILABLE));
+                };
+                let (h, principal) = (Arc::clone(host), v.principal_id);
+                let audited = tokio::task::spawn_blocking(move || {
+                    h.audit_session(&principal, &sid, SessionEvent::Created)
+                })
+                .await;
+                if !matches!(audited, Ok(Ok(()))) {
+                    tracing::warn!(
+                        f.session_id = %r.session.session_id,
+                        "node login: the session's audit record was not written; the session is revoked"
+                    );
+                    let _ = host.sessions.revoke(sid, RevokeReason::Administrative);
+                    return Answer::Refused(Refusal::problem(auz::AUZ_DEPENDENCY_UNAVAILABLE));
+                }
                 tracing::info!(
                     f.principal_id = %v.principal_id.to_text(),
                     f.session_id = %r.session.session_id,
@@ -538,11 +576,42 @@ fn health() -> Answer {
     )
 }
 
+/// `GET /v1/system/footprint` (EX-D0-11; `crate::footprint::FootprintHost`): the node's core footprint report for an
+/// unrestricted `node.admin` session. No footprint host is 503, never an empty report (SEAM-17 INV-MGT-34).
+async fn footprint(v: &VerifiedSession, host: &ClaimHost) -> Answer {
+    if let Err(r) = host.require_node_admin(v) {
+        return Answer::Refused(r);
+    }
+    let Some(f) = host.footprint.as_ref() else {
+        return Answer::Refused(Refusal::problem(err::ERR_DEPENDENCY_UNAVAILABLE));
+    };
+    match f.report_json().await {
+        Ok(body) => Answer::Json(200, body),
+        Err(e) => {
+            tracing::warn!(error = %e, "footprint report not served");
+            Answer::Refused(Refusal::problem(err::ERR_DEPENDENCY_UNAVAILABLE))
+        }
+    }
+}
+
 /// `DELETE /v1/auth/sessions/current`: revokes the presented session.
-fn logout(v: &VerifiedSession, host: &ClaimHost) -> Answer {
+async fn logout(v: &VerifiedSession, host: &Arc<ClaimHost>) -> Answer {
     match host.sessions.revoke(v.session_id, RevokeReason::Logout) {
         Ok(_) => {
-            // the mgt.session.logout audit record is owed with the J1 writer
+            // management audit before acknowledgement (WP-D0-11): the J1 mgt.session.revoked record is durable before
+            // the 204; the session stays revoked when it is not, and the answer says unavailable
+            let (h, principal, sid) = (Arc::clone(host), v.principal_id, v.session_id);
+            let audited = tokio::task::spawn_blocking(move || {
+                h.audit_session(&principal, &sid, SessionEvent::Revoked)
+            })
+            .await;
+            if !matches!(audited, Ok(Ok(()))) {
+                tracing::warn!(
+                    f.session_id = %v.session_id.to_text(),
+                    "node logout: the session is revoked, but its audit record was not written"
+                );
+                return Answer::Refused(Refusal::problem(auz::AUZ_DEPENDENCY_UNAVAILABLE));
+            }
             tracing::info!(f.session_id = %v.session_id.to_text(), "node logout on agent.mgmt");
             Answer::NoContent
         }

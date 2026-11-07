@@ -237,3 +237,22 @@ fn the_signer_refuses_bad_ids_and_keys_with_a_registered_code() {
         assert_eq!(e.code(), None);
     }
 }
+
+#[test]
+fn debug_never_prints_the_signature() {
+    for c in cases() {
+        let h = signed(&c);
+        let shown = format!("{h:?} {h:#?}");
+        for sig in h.signature.split(' ') {
+            let b64 = sig.strip_prefix("v1,").unwrap();
+            assert!(!shown.contains(b64), "{}: signature leaked", c.name);
+        }
+        // the id and timestamp may be logged (owner's ruling, item 3)
+        assert!(
+            shown.contains(&h.id) && shown.contains(&h.timestamp),
+            "{}",
+            c.name
+        );
+        assert!(shown.contains(&format!("<redacted, {} bytes>", h.signature.len())));
+    }
+}

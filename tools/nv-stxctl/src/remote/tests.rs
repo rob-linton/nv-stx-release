@@ -176,6 +176,16 @@ fn argv_and_endpoints() {
         (ok.host.as_str(), ok.port, &ok.command),
         ("127.0.0.1", 7443, &Command::HealthShow)
     );
+    let fp = parse_argv(&[
+        "--endpoint",
+        "https://127.0.0.1:7443",
+        "--ca-file",
+        "/c.pem",
+        "node",
+        "footprint",
+    ])
+    .unwrap();
+    assert_eq!(fp.command, Command::NodeFootprint);
     assert_eq!(
         parse_endpoint("https://[::1]:7443/"),
         Some(("::1".into(), 7443))

@@ -58,6 +58,10 @@ mod bootstrap_store;
 #[cfg_attr(not(test), allow(dead_code))]
 mod identity_floors;
 
+// S1.7 dev-mode policy and S1.8 tasks 2-3: the SEAM-19 §3.21 development-mode state machine behind agent.admin.local
+// and the mode the package verification policy reads.
+mod devmode;
+
 // WP-D1-03 task 3b: reading the core updater's step journal through nv-stx-journal; the service wires it in with the
 // upgrade path. Its reader's tests live in nv-stx-journal, so nothing here calls it in a test build either.
 #[allow(dead_code)]

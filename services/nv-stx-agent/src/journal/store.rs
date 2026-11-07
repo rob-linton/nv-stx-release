@@ -1530,6 +1530,11 @@ impl Store {
         Ok(())
     }
 
+    /// The node this journal belongs to (all-zero before the node has an identity).
+    pub(crate) fn node_id(&self) -> [u8; 16] {
+        self.node_id
+    }
+
     /// The SEAM-18 §3.9 tier of the audit share.
     pub(crate) fn audit_tier(&self) -> ReserveTier {
         tier_of(self.audit_used, self.budgets.audit)

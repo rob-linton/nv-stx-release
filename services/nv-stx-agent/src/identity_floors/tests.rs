@@ -132,8 +132,12 @@ impl Card {
     }
     /// Appends one raw record with the store's own framing (valid CRCs), outside the floor store.
     fn raw_append(&self, record_type: u16, payload: Vec<u8>) {
+        self.raw_append_v(record_type, 1, payload);
+    }
+    /// [`Card::raw_append`] with `payload_version` `v`.
+    fn raw_append_v(&self, record_type: u16, v: u16, payload: Vec<u8>) {
         let mut st = Store::open_settled(&self.jdir(), NODE).unwrap();
-        st.append_batch(&[(record_type, 1, payload)]).unwrap();
+        st.append_batch(&[(record_type, v, payload)]).unwrap();
     }
     fn mac(&self) -> [u8; 32] {
         *self.fks.derive_secret(MK_KEY_NAME, MAC_KEY_INFO).unwrap()
@@ -383,16 +387,170 @@ fn a_record_naming_another_mk_is_damaged() {
     );
 }
 
+/// A `0x8050` v1 record of `mode` at `epoch` by uid 0.
+fn mode_rec_of(mode: NodeMode, epoch: u64) -> DevelopmentModeRecord {
+    DevelopmentModeRecord {
+        mode,
+        development_epoch: DevelopmentEpoch::new(epoch).unwrap(),
+        actor_uid: 0,
+        actor_tty: None,
+    }
+}
+
+/// PRESERVE (SEAM-19 §3.21, the reader that replaces the interim rule): a v1 `0x8050` frame written with its floor
+/// advance no longer latches the floor reader damaged; it drives the mode floor, at open and on a live handle, and
+/// the history of an enable then a disable reads as the last record.
 #[test]
-fn a_mode_record_is_refused_until_its_codec_exists() {
-    let (card, _) = Card::activated("mode");
+fn a_v1_mode_record_drives_the_floor_and_no_longer_latches() {
+    let (card, _) = Card::activated("mode-v1");
+    let entered = card.with(card.keys(), |j, s| {
+        let before = frames_of(j);
+        let f = s
+            .advance_mode(&mode_rec_of(NodeMode::Development, 2), &[])
+            .unwrap();
+        assert_eq!(frames_of(j), before + 2, "the floors and the mode record");
+        assert_eq!(s.load().unwrap(), f, "the live handle");
+        f
+    });
+    assert_eq!(
+        (entered.mode, entered.development_epoch.get()),
+        (NodeMode::Development, 2)
+    );
+    assert_eq!(card.load().unwrap(), entered, "a restart reads the same");
+    card.with(card.keys(), |j, s| {
+        s.advance_mode(&mode_rec_of(NodeMode::Disabling, 3), &[])
+            .unwrap();
+        let frames = j.lock().unwrap().store.frames().to_vec();
+        assert_eq!(
+            persisted_mode(&frames).unwrap(),
+            (NodeMode::Disabling, DevelopmentEpoch::new(3).unwrap())
+        );
+        assert_eq!(mode_records(&frames).unwrap().len(), 2);
+    });
+    let f = card.load().unwrap();
+    assert_eq!(
+        (f.mode, f.development_epoch.get()),
+        (NodeMode::Disabling, 3)
+    );
+}
+
+/// DENY: a `0x8050` frame of an unknown `payload_version` still latches the reader damaged, never `Production`; so
+/// does a v1 frame its codec refuses.
+#[test]
+fn an_unknown_mode_payload_version_still_latches_damaged() {
+    let good = mode_rec::encode(&mode_rec_of(NodeMode::Development, 2)).unwrap();
+    for v in [0u16, 2, u16::MAX] {
+        let (card, _) = Card::activated("mode-unknown-version");
+        card.raw_append_v(DEVELOPMENT_MODE_RECORD, v, good.clone());
+        assert_eq!(
+            card.load(),
+            Err(FloorError::Damaged(
+                "a 0x8050 mode record has an unknown payload_version"
+            )),
+            "payload_version {v}"
+        );
+    }
+    let (card, _) = Card::activated("mode-undecodable");
     card.raw_append(DEVELOPMENT_MODE_RECORD, vec![0xa0]);
     assert_eq!(
         card.load(),
+        Err(FloorError::Damaged("a 0x8050 mode record does not decode"))
+    );
+}
+
+/// DENY: a mode record written without its floor advance (the floors still `Production` at 1) is a rollback of the
+/// mode; one on a card with no floors is damage; an epoch that does not rise is a rollback.
+#[test]
+fn mode_records_that_break_the_cross_check_are_refused() {
+    let dev2 = mode_rec::encode(&mode_rec_of(NodeMode::Development, 2)).unwrap();
+    let (card, _) = Card::activated("mode-alone");
+    card.raw_append(DEVELOPMENT_MODE_RECORD, dev2.clone());
+    assert_eq!(
+        card.load(),
+        Err(FloorError::Rollback {
+            field: FloorField::Mode
+        })
+    );
+    let card = Card::new("mode-no-floors");
+    card.raw_append(DEVELOPMENT_MODE_RECORD, dev2.clone());
+    assert_eq!(
+        card.load(),
         Err(FloorError::Damaged(
-            "a 0x8050 mode record is present and has no codec yet"
+            "a 0x8050 mode record exists without identity floors"
         ))
     );
+    let (card, _) = Card::activated("mode-epoch-flat");
+    card.with(card.keys(), |_, s| {
+        s.advance_mode(&mode_rec_of(NodeMode::Development, 2), &[])
+            .unwrap();
+    });
+    card.raw_append(DEVELOPMENT_MODE_RECORD, dev2);
+    assert_eq!(
+        card.load(),
+        Err(FloorError::Rollback {
+            field: FloorField::DevelopmentEpoch
+        })
+    );
+}
+
+/// DENY: `advance_mode` refuses an epoch that does not rise and writes nothing; a failed write is outcome unknown and
+/// latches the handle; a journal refusal writes nothing and answers its code.
+#[test]
+fn advance_mode_refusals_write_nothing_and_a_failed_write_latches() {
+    let (card, _) = Card::activated("mode-refusals");
+    card.with(card.keys(), |j, s| {
+        let before = frames_of(j);
+        assert_eq!(
+            s.advance_mode(&mode_rec_of(NodeMode::Development, 1), &[]),
+            Err(ModeWriteError::Floors(FloorError::Rollback {
+                field: FloorField::DevelopmentEpoch
+            }))
+        );
+        j.lock().unwrap().force_read_only = true;
+        assert_eq!(
+            s.advance_mode(&mode_rec_of(NodeMode::Development, 2), &[]),
+            Err(ModeWriteError::Journal(
+                nv_stx_errors::mgt::MGT_LOCAL_PERSIST_FAILED
+            )),
+            "a read-only journal refuses before any write, never latched"
+        );
+        j.lock().unwrap().force_read_only = false;
+        assert_eq!(frames_of(j), before);
+        assert_eq!(s.load().unwrap().mode, NodeMode::Production);
+        j.lock().unwrap().fail_next = true;
+        assert_eq!(
+            s.advance_mode(&mode_rec_of(NodeMode::Development, 2), &[]),
+            Err(ModeWriteError::Journal(
+                nv_stx_errors::err::ERR_OUTCOME_UNKNOWN
+            ))
+        );
+        assert_eq!(s.load(), Err(FloorError::OutcomeUnknown));
+    });
+}
+
+/// PRESERVE (CT-DEP-86 with a mode transition): the floors owner still folds after `advance_mode`; the mode record is
+/// kept, and the reopened card reads the same mode.
+#[test]
+fn floors_fold_after_a_mode_transition() {
+    let (card, _) = Card::activated("mode-fold");
+    card.with(card.keys(), |_, s| {
+        s.advance(|f| {
+            f.trust_bundle_generation = Some(TrustBundleGeneration::new(2).unwrap());
+            Ok(())
+        })
+        .unwrap();
+        s.advance_mode(&mode_rec_of(NodeMode::Development, 2), &[])
+            .unwrap();
+    });
+    let want = card.load().unwrap();
+    let mut st = Store::open_settled(&card.jdir(), NODE).unwrap();
+    st.compact(&[&IdentityFloorsFold::new(card.keys())])
+        .unwrap()
+        .expect("compacted");
+    assert_eq!(floors_frames(&st).len(), 1);
+    assert_eq!(mode_records(st.frames()).unwrap().len(), 1);
+    drop(st);
+    assert_eq!(card.load().unwrap(), want);
 }
 
 #[test]
@@ -630,17 +788,38 @@ fn an_unrelated_record_after_open_does_not_refold_the_step_3_window() {
 
 #[test]
 fn a_mode_record_landing_under_a_ready_handle_latches_it() {
-    // DENY: a 0x8050 frame is in the sync key, so a handle and a restart agree: both latch on it (no codec yet)
+    // DENY: a 0x8050 frame is in the sync key, so a handle and a restart agree: an undecodable one latches damaged,
+    // and a decodable one written without its floor advance latches a mode rollback
     let (card, _) = Card::activated("mode-live");
     card.with(card.keys(), |j, s| {
         s.load().unwrap();
         append_through(j, DEVELOPMENT_MODE_RECORD, vec![0xa0]);
         let before = frames_of(j);
-        let want = FloorError::Damaged("a 0x8050 mode record is present and has no codec yet");
+        let want = FloorError::Damaged("a 0x8050 mode record does not decode");
         assert_eq!(s.load(), Err(want.clone()));
         assert_eq!(s.advance(|_| Ok(())), Err(want));
         assert_eq!(frames_of(j), before);
     });
+    let (card, _) = Card::activated("mode-live-alone");
+    card.with(card.keys(), |j, s| {
+        s.load().unwrap();
+        append_through(
+            j,
+            DEVELOPMENT_MODE_RECORD,
+            mode_rec::encode(&mode_rec_of(NodeMode::Development, 2)).unwrap(),
+        );
+        let want = FloorError::Rollback {
+            field: FloorField::Mode,
+        };
+        assert_eq!(s.load(), Err(want));
+    });
+    assert_eq!(
+        card.load(),
+        Err(FloorError::Rollback {
+            field: FloorField::Mode
+        }),
+        "a restart agrees"
+    );
 }
 
 #[test]

@@ -1346,39 +1346,73 @@ fn acl_blob(named_uid: u32) -> Vec<u8> {
     b
 }
 
+/// The uid this test process creates files as, as its user namespace sees it, when `/proc/self/uid_map` maps it; `None`
+/// when it does not (an unmapped namespace sees the overflow uid, which an ACL entry cannot name: `fsetxattr` EINVAL).
+/// The named entry must be a mapped uid: the aarch64 runner's nested namespace maps only the builder's own uid
+/// (offcard_build.py `ci_netns_exec`), so the fixture's `uid + 4242` failed there with EINVAL (arm64 main, 6 Nov 2026).
+fn mapped_own_uid(tag: &str) -> Option<u32> {
+    let probe = std::env::temp_dir().join(format!("nvstx-acl-uid-{}-{tag}", std::process::id()));
+    std::fs::write(&probe, b"").ok()?;
+    let uid = std::fs::metadata(&probe).ok().map(|m| m.uid());
+    let _ = std::fs::remove_file(&probe);
+    let uid = uid?;
+    let map = std::fs::read_to_string("/proc/self/uid_map").ok()?;
+    map.lines()
+        .any(|l| {
+            let f: Vec<u64> = l
+                .split_whitespace()
+                .filter_map(|x| x.parse().ok())
+                .collect();
+            f.len() == 3 && (f[0]..f[0].saturating_add(f[2])).contains(&u64::from(uid))
+        })
+        .then_some(uid)
+}
+
+/// Reports a skipped pair: written to fd 2 directly, past libtest's capture of `eprintln!`, so the line reaches the ci
+/// log even though the test returns, and the aarch64 runner lists it under `skipped` (offcard_build.py `CI_SKIP_RE`).
+/// A skip is NO DATA for its pair, never evidence and never counted as that pair passing.
+fn report_skip(test: &str, reason: &str) {
+    use std::io::Write;
+    // one write of the whole line: stderr is unbuffered, and a split write could interleave with libtest's own lines
+    let line = format!("NVSTX-SKIP {test}: {reason}\n");
+    let _ = std::io::stderr().lock().write_all(line.as_bytes());
+}
+
 #[test]
 fn ct_dep_80_u21_a_posix_acl_is_refused() {
     for (case, xattr) in [
         ("access", "system.posix_acl_access"),
         ("default", "system.posix_acl_default"),
     ] {
+        let test = format!("ct_dep_80_u21_a_posix_acl_is_refused ({case} ACL)");
         let fx = Fx::prepared(&format!("u21-{case}"));
         pass(fx.run()); // PRESERVE: the same tree without the ACL
+        let Some(named) = mapped_own_uid(case) else {
+            report_skip(
+                &test,
+                "the test process's uid is not mapped in this user namespace, so no ACL entry can name a uid",
+            );
+            continue;
+        };
         let dir = rustix::fs::open(
             fx.root.p("var/lib/nv-stx/agent"),
             OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
             Mode::empty(),
         )
         .unwrap();
-        match rustix::fs::fsetxattr(
-            &dir,
-            xattr,
-            &acl_blob(fx.uid.wrapping_add(4242)),
-            XattrFlags::empty(),
-        ) {
+        match rustix::fs::fsetxattr(&dir, xattr, &acl_blob(named), XattrFlags::empty()) {
             Ok(()) => {}
             Err(Errno::OPNOTSUPP) => {
-                #[allow(clippy::print_stderr, reason = "the NO DATA line names the pair")]
-                {
-                    eprintln!(
-                        "NO DATA: ct_dep_80_u21 ({case} ACL): the test filesystem under {} refuses POSIX ACLs \
-                         (EOPNOTSUPP); this pair is not evidence",
+                report_skip(
+                    &test,
+                    &format!(
+                        "the test filesystem under {} refuses POSIX ACLs (EOPNOTSUPP)",
                         std::env::temp_dir().display()
-                    );
-                }
-                return;
+                    ),
+                );
+                continue;
             }
-            Err(e) => panic!("harness: fsetxattr {xattr}: {e} (NO DATA)"),
+            Err(e) => panic!("harness: fsetxattr {xattr} naming mapped uid {named}: {e} (NO DATA)"),
         }
         fx.exec.calls.borrow_mut().clear();
         let r = deny_before_tmpfiles(&fx, "acl", Class::Refused);

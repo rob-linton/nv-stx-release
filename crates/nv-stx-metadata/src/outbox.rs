@@ -94,6 +94,9 @@ event_classes! {
     AuditRequired = "audit.required",
     IndexChanged = "index.changed",
     NamespaceFenceChanged = "namespace.fence-changed",
+    // SEAM-03 INV-MD-30: appended (WP-D0-13 task 6, XO ruling of 7 November 2026, registry owner informed); the
+    // durable CP-017 handoff, emitted only inside the overwrite, DELETE, Abort and first chunk-staging transactions
+    GcHandoff = "gc.handoff",
 }
 
 impl EventClass {
@@ -257,7 +260,10 @@ mod tests {
 
     #[test]
     fn registry_round_trips_and_has_the_section_3_6_6_names() {
-        assert_eq!(EventClass::ALL.len(), 21);
+        assert_eq!(EventClass::ALL.len(), 22);
+        // append-only: the newest class is last, every earlier one keeps its place
+        assert_eq!(EventClass::ALL.last(), Some(&EventClass::GcHandoff));
+        assert_eq!(EventClass::GcHandoff.as_str(), "gc.handoff");
         for c in EventClass::ALL {
             assert_eq!(EventClass::parse(c.as_str()), Some(*c));
         }

@@ -1,0 +1,425 @@
+//! The durable CP-017 handoff (WP-D0-13 task 6, the XO's ruling of 7 November 2026): one SEAM-03 §3.6.6 `gc.handoff`
+//! outbox event, written inside the transaction that leaves records for CP-017, so the handoff commits with that
+//! transaction or not at all. A reply lost after the commit (R1), a restart that drops storage's in-memory queue (R2),
+//! a full queue, and a chunked PUT that fails after its chunks were staged all leave the event behind, and CP-017's
+//! outbox consumer retires through the existing rechecks.
+//!
+//! The emitters, each inside its existing transaction, never a new one:
+//! - an unversioned overwrite's version transaction: [`Handoff::Superseded`], in the same `emit_all` as the PUT's
+//!   `audit.required` event (one head read, so one extra key and no extra round trip);
+//! - a DELETE's transaction: [`Handoff::Deleted`] with the removed version's root (its version row is gone afterwards);
+//! - an AbortMultipartUpload's transaction: [`Handoff::Aborted`];
+//! - a chunked PUT's first chunk-staging transaction: [`Handoff::StagedChunks`], naming every chunk manifest the PUT
+//!   will stage and the PUT's staging lease (a consumer retires them only once no version of that generation exists).
+//!
+//! Payload v1 (namespace-private, never rendered; [`MAX_OUTBOX_DATA_LEN`] bounds it): big-endian, in this order, no
+//! trailing byte. `version` `0x01`; `kind` (1 superseded, 2 deleted, 3 aborted, 4 staged chunks); `bucket` 16 B;
+//! `generation` 16 B; `key_len` u16 then the key's bytes (1..=1,024); then by kind: nothing (1), the root as
+//! `manifest_id` 16 B, `page_count` u32, `root_digest` 32 B, `page_format_version` u32 (2), `upload` 16 B (3), or
+//! `staging_lease` 16 B, `count` u16 (1..=509) and `count` manifest IDs of 16 B (4). Every ID is a non-zero SEAM-02
+//! ID; anything else decodes as `None`, never as a default.
+use nv_stx_metadata::authority::{
+    OutboxEventDraft, outbox_partition_from_digest, stripe_hash_input,
+};
+use nv_stx_metadata::outbox::EventClass;
+use nv_stx_metadata::records::outbox::MAX_OUTBOX_DATA_LEN;
+use nv_stx_metadata::records::publication::ManifestRootRef;
+use nv_stx_types::context::RequestContext;
+use nv_stx_types::id::{
+    BucketId, CommitId, InternalGenerationId, ManifestId, OutboxEventId, StagingLeaseId, UploadId,
+};
+use nv_stx_types::name::ObjectKey;
+
+use super::engine::MAX_CHUNKED_RECORDS;
+use super::engine::MAX_INLINE_RECORDS;
+use super::publication::sha256;
+
+/// The payload's version byte.
+pub const PAYLOAD_VERSION: u8 = 1;
+/// The most chunk manifests one [`Handoff::StagedChunks`] names: a chunked PUT's chunk count.
+pub const MAX_CHUNKS: usize = (MAX_CHUNKED_RECORDS / MAX_INLINE_RECORDS as u64) as usize;
+/// The longest object key (SEAM-02 `ObjectKey`).
+const MAX_KEY: usize = ObjectKey::MAX_BYTES;
+
+/// What one `gc.handoff` event hands to CP-017.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Handoff {
+    /// An unversioned overwrite took `generation` out of the head; its version row stays and names its root.
+    Superseded {
+        bucket: BucketId,
+        key: ObjectKey,
+        generation: InternalGenerationId,
+    },
+    /// A DELETE removed `generation`, whose root (read in the DELETE's transaction) is `root`.
+    Deleted {
+        bucket: BucketId,
+        key: ObjectKey,
+        generation: InternalGenerationId,
+        root: ManifestRootRef,
+    },
+    /// An Abort (its own generation `generation`) closed `upload`; its committed parts are unreferenced staging.
+    Aborted {
+        bucket: BucketId,
+        key: ObjectKey,
+        upload: UploadId,
+        generation: InternalGenerationId,
+    },
+    /// A chunked PUT of `generation` under `lease` stages `chunks`; a chunk no version of `generation` references is
+    /// unreferenced staging.
+    StagedChunks {
+        bucket: BucketId,
+        key: ObjectKey,
+        generation: InternalGenerationId,
+        lease: StagingLeaseId,
+        chunks: Vec<ManifestId>,
+    },
+}
+
+impl Handoff {
+    fn kind(&self) -> u8 {
+        match self {
+            Self::Superseded { .. } => 1,
+            Self::Deleted { .. } => 2,
+            Self::Aborted { .. } => 3,
+            Self::StagedChunks { .. } => 4,
+        }
+    }
+
+    fn head(&self) -> (BucketId, &ObjectKey, InternalGenerationId) {
+        match self {
+            Self::Superseded {
+                bucket,
+                key,
+                generation,
+            }
+            | Self::Deleted {
+                bucket,
+                key,
+                generation,
+                ..
+            }
+            | Self::Aborted {
+                bucket,
+                key,
+                generation,
+                ..
+            }
+            | Self::StagedChunks {
+                bucket,
+                key,
+                generation,
+                ..
+            } => (*bucket, key, *generation),
+        }
+    }
+
+    /// The bucket and key the handoff names.
+    #[must_use]
+    pub fn object(&self) -> (BucketId, &ObjectKey) {
+        let (b, k, _) = self.head();
+        (b, k)
+    }
+
+    /// Payload v1 (module doc); `None` for a value the layout cannot hold (a key over 1,024 bytes, a root that is not
+    /// 16 + 32 bytes, no chunk or more than [`MAX_CHUNKS`]).
+    #[must_use]
+    pub fn encode(&self) -> Option<Vec<u8>> {
+        let (bucket, key, generation) = self.head();
+        let k = key.as_bytes();
+        if k.is_empty() || k.len() > MAX_KEY {
+            return None;
+        }
+        let mut out = Vec::with_capacity(40 + k.len());
+        out.push(PAYLOAD_VERSION);
+        out.push(self.kind());
+        out.extend_from_slice(bucket.as_bytes());
+        out.extend_from_slice(generation.as_bytes());
+        out.extend_from_slice(&u16::try_from(k.len()).ok()?.to_be_bytes());
+        out.extend_from_slice(k);
+        match self {
+            Self::Superseded { .. } => {}
+            Self::Deleted { root, .. } => {
+                if root.manifest_id.len() != 16 || root.root_digest.len() != 32 {
+                    return None;
+                }
+                out.extend_from_slice(&root.manifest_id);
+                out.extend_from_slice(&root.page_count.to_be_bytes());
+                out.extend_from_slice(&root.root_digest);
+                out.extend_from_slice(&root.page_format_version.to_be_bytes());
+            }
+            Self::Aborted { upload, .. } => out.extend_from_slice(upload.as_bytes()),
+            Self::StagedChunks { lease, chunks, .. } => {
+                if chunks.is_empty() || chunks.len() > MAX_CHUNKS {
+                    return None;
+                }
+                out.extend_from_slice(lease.as_bytes());
+                out.extend_from_slice(&u16::try_from(chunks.len()).ok()?.to_be_bytes());
+                for c in chunks {
+                    out.extend_from_slice(c.as_bytes());
+                }
+            }
+        }
+        (out.len() <= MAX_OUTBOX_DATA_LEN).then_some(out)
+    }
+
+    /// Payload v1 back; `None` for any byte outside the layout (unknown version or kind, a zero ID, a key out of
+    /// bounds, a short or long payload).
+    #[must_use]
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        let mut r = Reader(bytes);
+        if r.u8()? != PAYLOAD_VERSION {
+            return None;
+        }
+        let kind = r.u8()?;
+        let bucket = BucketId::from_bytes(r.id()?).ok()?;
+        let generation = InternalGenerationId::from_bytes(r.id()?).ok()?;
+        let key_len = usize::from(r.u16()?);
+        if key_len == 0 || key_len > MAX_KEY {
+            return None;
+        }
+        let key = ObjectKey::from_wire_bytes(r.take(key_len)?).ok()?;
+        let h = match kind {
+            1 => Self::Superseded {
+                bucket,
+                key,
+                generation,
+            },
+            2 => {
+                let manifest_id = r.take(16)?.to_vec();
+                if manifest_id.iter().all(|b| *b == 0) {
+                    return None;
+                }
+                let page_count = r.u32()?;
+                let root_digest = r.take(32)?.to_vec();
+                let page_format_version = r.u32()?;
+                Self::Deleted {
+                    bucket,
+                    key,
+                    generation,
+                    root: ManifestRootRef {
+                        manifest_id,
+                        page_count,
+                        root_digest,
+                        page_format_version,
+                    },
+                }
+            }
+            3 => Self::Aborted {
+                bucket,
+                key,
+                upload: UploadId::from_bytes(r.id()?).ok()?,
+                generation,
+            },
+            4 => {
+                let lease = StagingLeaseId::from_bytes(r.id()?).ok()?;
+                let n = usize::from(r.u16()?);
+                if n == 0 || n > MAX_CHUNKS {
+                    return None;
+                }
+                let mut chunks = Vec::with_capacity(n);
+                for _ in 0..n {
+                    chunks.push(ManifestId::from_bytes(r.id()?).ok()?);
+                }
+                Self::StagedChunks {
+                    bucket,
+                    key,
+                    generation,
+                    lease,
+                    chunks,
+                }
+            }
+            _ => return None,
+        };
+        r.0.is_empty().then_some(h)
+    }
+}
+
+struct Reader<'a>(&'a [u8]);
+
+impl Reader<'_> {
+    fn take(&mut self, n: usize) -> Option<&[u8]> {
+        if self.0.len() < n {
+            return None;
+        }
+        let (a, b) = self.0.split_at(n);
+        let out = a;
+        self.0 = b;
+        Some(out)
+    }
+    fn u8(&mut self) -> Option<u8> {
+        self.take(1)?.first().copied()
+    }
+    fn u16(&mut self) -> Option<u16> {
+        Some(u16::from_be_bytes(self.take(2)?.try_into().ok()?))
+    }
+    fn u32(&mut self) -> Option<u32> {
+        Some(u32::from_be_bytes(self.take(4)?.try_into().ok()?))
+    }
+    fn id(&mut self) -> Option<[u8; 16]> {
+        self.take(16)?.try_into().ok()
+    }
+}
+
+/// The outbox partition of an object's events: SHA-256(bucket_id ‖ esc(key)) mod P (SEAM-03 §3.12), the partition
+/// of the PUT's `audit.required` event for the same object.
+pub(crate) fn partition(bucket: BucketId, key: &ObjectKey) -> u16 {
+    let digest = sha256(&stripe_hash_input(bucket.as_bytes(), key.as_bytes()));
+    let mut d = [0u8; 32];
+    for (o, i) in d.iter_mut().zip(digest.iter()) {
+        *o = *i;
+    }
+    outbox_partition_from_digest(&d)
+}
+
+/// The `gc.handoff` draft of `h` under the request `ctx`, in the object's partition, for the transaction committing
+/// as `commit_id`. `None` when `h` does not encode (a wiring fault the caller refuses as `ERR_INTERNAL`).
+pub(crate) fn draft(
+    ctx: &RequestContext,
+    event_id: OutboxEventId,
+    commit_id: CommitId,
+    time_ns: i64,
+    h: &Handoff,
+) -> Option<OutboxEventDraft> {
+    let (bucket, key) = h.object();
+    Some(OutboxEventDraft {
+        event_id,
+        class: EventClass::GcHandoff,
+        partition: partition(bucket, key),
+        time_ns,
+        commit_id: Some(commit_id),
+        policy_generation: ctx.policy_generation().get(),
+        trace_id: Some(*ctx.request_id().as_bytes()),
+        data: h.encode()?,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn id16(b: u8) -> [u8; 16] {
+        let mut x = [b; 16];
+        x[0] = 0x01;
+        x
+    }
+
+    fn all() -> Vec<Handoff> {
+        let bucket = BucketId::from_bytes(id16(0x11)).unwrap();
+        let key = ObjectKey::from_wire_bytes(b"a/b").unwrap();
+        let generation = InternalGenerationId::from_bytes(id16(0x22)).unwrap();
+        vec![
+            Handoff::Superseded {
+                bucket,
+                key: key.clone(),
+                generation,
+            },
+            Handoff::Deleted {
+                bucket,
+                key: key.clone(),
+                generation,
+                root: ManifestRootRef {
+                    manifest_id: id16(0x33).to_vec(),
+                    page_count: 3,
+                    root_digest: vec![0x44; 32],
+                    page_format_version: 1,
+                },
+            },
+            Handoff::Aborted {
+                bucket,
+                key: key.clone(),
+                upload: UploadId::from_bytes(id16(0x55)).unwrap(),
+                generation,
+            },
+            Handoff::StagedChunks {
+                bucket,
+                key,
+                generation,
+                lease: StagingLeaseId::from_bytes(id16(0x66)).unwrap(),
+                chunks: (0..MAX_CHUNKS)
+                    .map(|i| {
+                        ManifestId::from_bytes(id16(u8::try_from(i % 200).unwrap() + 1)).unwrap()
+                    })
+                    .collect(),
+            },
+        ]
+    }
+
+    #[test]
+    fn every_kind_round_trips_within_the_outbox_bound() {
+        for h in all() {
+            let bytes = h.encode().unwrap();
+            assert!(bytes.len() <= MAX_OUTBOX_DATA_LEN);
+            assert_eq!(Handoff::decode(&bytes), Some(h));
+        }
+        // a 1,024-byte key with all 509 chunks still fits one event
+        let Handoff::StagedChunks {
+            bucket,
+            generation,
+            lease,
+            chunks,
+            ..
+        } = all().pop().unwrap()
+        else {
+            unreachable!()
+        };
+        let long = Handoff::StagedChunks {
+            bucket,
+            key: ObjectKey::from_wire_bytes(&[b'k'; MAX_KEY]).unwrap(),
+            generation,
+            lease,
+            chunks,
+        };
+        assert!(long.encode().is_some());
+    }
+
+    #[test]
+    fn anything_outside_the_layout_decodes_as_none() {
+        let good = all()[1].encode().unwrap();
+        // a trailing byte, a short payload, another version or kind
+        let mut long = good.clone();
+        long.push(0);
+        assert_eq!(Handoff::decode(&long), None);
+        assert_eq!(Handoff::decode(&good[..good.len() - 1]), None);
+        for (at, v) in [(0usize, 2u8), (1, 0), (1, 5)] {
+            let mut b = good.clone();
+            b[at] = v;
+            assert_eq!(Handoff::decode(&b), None, "byte {at} = {v}");
+        }
+        // a zero bucket or a zero root manifest ID
+        let mut zero = good.clone();
+        zero[2..18].fill(0);
+        assert_eq!(Handoff::decode(&zero), None);
+        let key_end = 2 + 32 + 2 + 3;
+        let mut zero_root = good;
+        zero_root[key_end..key_end + 16].fill(0);
+        assert_eq!(Handoff::decode(&zero_root), None);
+        // a chunk list that is empty or over the bound does not encode
+        let Handoff::StagedChunks {
+            bucket,
+            key,
+            generation,
+            lease,
+            mut chunks,
+        } = all().pop().unwrap()
+        else {
+            unreachable!()
+        };
+        chunks.push(chunks[0]);
+        let over = Handoff::StagedChunks {
+            bucket,
+            key: key.clone(),
+            generation,
+            lease,
+            chunks,
+        };
+        assert_eq!(over.encode(), None);
+        let none = Handoff::StagedChunks {
+            bucket,
+            key,
+            generation,
+            lease,
+            chunks: Vec::new(),
+        };
+        assert_eq!(none.encode(), None);
+    }
+}

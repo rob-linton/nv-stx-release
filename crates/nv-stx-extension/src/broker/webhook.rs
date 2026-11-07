@@ -63,8 +63,9 @@ impl WebhookError {
     }
 }
 
-/// The three headers the broker adds to the request.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// The three headers the broker adds to the request. `Debug` shows the id and timestamp and only the signature's
+/// length, so a log or trace that holds one never carries the signature (owner's OD-EXT-22 ruling, item 3).
+#[derive(Clone, PartialEq, Eq)]
 pub struct WebhookHeaders {
     /// [`HEADER_ID`]'s value.
     pub id: String,
@@ -72,6 +73,20 @@ pub struct WebhookHeaders {
     pub timestamp: String,
     /// [`HEADER_SIGNATURE`]'s value: one `v1,<base64>` per key, in key order, space-separated.
     pub signature: String,
+}
+
+impl core::fmt::Debug for WebhookHeaders {
+    // SEAM-16 OD-EXT-22: the signature value is never logged; the id and timestamp may be
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("WebhookHeaders")
+            .field("id", &self.id)
+            .field("timestamp", &self.timestamp)
+            .field(
+                "signature",
+                &format_args!("<redacted, {} bytes>", self.signature.len()),
+            )
+            .finish()
+    }
 }
 
 fn check_id(id: &str) -> Result<(), WebhookError> {

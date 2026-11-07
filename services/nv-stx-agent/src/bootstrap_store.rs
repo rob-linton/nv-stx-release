@@ -52,7 +52,9 @@ use nv_stx_types::id::{CredentialId, NodeId, PrincipalId, RealmId};
 use nv_stx_types::principal::AuthorityScope;
 
 use crate::journal::fold::{FoldError, FoldKey, FoldOwner};
-use crate::journal::store::{PersistError, Store};
+use nv_stx_telemetry::audit::{DecodedAuditEvent, SCHEMA_VERSION, decode};
+
+use crate::journal::store::{AUDIT_RECORD, LocalOnlyMutation, PersistError, Store};
 
 /// What this store needs of the host journal: the agent's [`Store`], or a fault-injecting fake in tests.
 pub(crate) trait Journal: Send {
@@ -66,9 +68,35 @@ pub(crate) trait Journal: Send {
     fn state_share(&self) -> Option<(u64, u64)> {
         None
     }
+    /// The node this journal belongs to, whose scope its J1 audit events carry; `None` for a test double.
+    fn node_id(&self) -> Option<[u8; 16]> {
+        None
+    }
+    /// Appends one SEAM-18 audit event not tied to a state mutation as its own batch: the agent's [`Store`] admits it
+    /// up to `mutation-floor` ([`Store::append_audit_event`]), where an ordinary batch is already refused. A test
+    /// double without tiers appends it as an ordinary one-record batch.
+    fn append_audit_event(&mut self, ev: &DecodedAuditEvent) -> Result<u64, PersistError> {
+        let version = u16::try_from(SCHEMA_VERSION).map_err(|_| PersistError::Invalid)?;
+        self.append_batch(&[(AUDIT_RECORD, version, ev.bytes().to_vec())])
+    }
+    /// Appends one `LocalOnly` route's mutation (SEAM-17 §3.13.1; the development-mode transitions of
+    /// `agent.admin.local`) as one batch, acknowledged after its `fdatasync`: the agent's [`Store`] gives it
+    /// `BatchClass::LocalOnly` (the shares and the capped reserve); a test double appends it as an ordinary batch.
+    fn append_local_only(&mut self, records: &[(u16, u16, Vec<u8>)]) -> Result<u64, PersistError> {
+        self.append_batch(records)
+    }
 }
 
 impl Journal for Store {
+    fn append_local_only(&mut self, records: &[(u16, u16, Vec<u8>)]) -> Result<u64, PersistError> {
+        Store::append::<LocalOnlyMutation>(self, records)
+    }
+    fn node_id(&self) -> Option<[u8; 16]> {
+        Some(Store::node_id(self))
+    }
+    fn append_audit_event(&mut self, ev: &DecodedAuditEvent) -> Result<u64, PersistError> {
+        Store::append_audit_event(self, ev)
+    }
     fn state_share(&self) -> Option<(u64, u64)> {
         let u = self.usage();
         Some((u.journal_used, u.budgets.journal))
@@ -277,12 +305,14 @@ impl JournalBootstrapStore {
     }
 
     /// Now, in Unix nanoseconds on the audit clock; `None` past `i64`.
-    fn now_unix_ns(&self) -> Option<i64> {
+    pub(crate) fn now_unix_ns(&self) -> Option<i64> {
         let mono = u64::try_from(self.origin.elapsed().as_millis()).ok()?;
         crate::mgmt::claim_audit::unix_ns(self.wall_origin_ms.checked_add(mono)?)
     }
 
-    /// Appends the J1 record of `e` as its own batch (a refusal, which changes no state).
+    /// Appends the J1 record of `e` as an audit-only event (a refusal, which changes no state), through
+    /// [`Journal::append_audit_event`]: admitted at `mutation-floor`, so a refusal is still recorded when the audit
+    /// share is nearly full (SEAM-18 §3.7, §3.9).
     ///
     /// # Errors
     /// `Unavailable` when the record cannot be built or the handle is damaged; the journal's persistence error.
@@ -291,9 +321,27 @@ impl JournalBootstrapStore {
         e: crate::mgmt::claim_audit::ClaimEvent,
     ) -> Result<(), StoreError> {
         let at = self.now_unix_ns().ok_or(StoreError::Unavailable)?;
-        let rec = crate::mgmt::claim_audit::record(*self.node.as_bytes(), at, e)
+        let (_, _, bytes) = crate::mgmt::claim_audit::record(*self.node.as_bytes(), at, e)
             .map_err(|_| StoreError::Unavailable)?;
-        self.with(|inner, j| append(inner, j, &[rec]))
+        self.append_audit_bytes(&bytes)
+    }
+
+    /// Appends one audit-only J1 event, its exact SEAM-18 bytes, through [`Journal::append_audit_event`].
+    ///
+    /// # Errors
+    /// `Unavailable` when the bytes do not decode or the handle is damaged; the journal's persistence error (an
+    /// unknown outcome latches the handle).
+    pub(crate) fn append_audit_bytes(&self, bytes: &[u8]) -> Result<(), StoreError> {
+        let ev = decode(bytes).map_err(|_| StoreError::Unavailable)?;
+        self.with(|inner, j| {
+            j.append_audit_event(&ev).map(|_| ()).map_err(|e| {
+                let mapped = persist_error(&e);
+                if mapped == StoreError::OutcomeUnknown {
+                    inner.damaged = true;
+                }
+                mapped
+            })
+        })
     }
 
     /// The node realm persisted in `journal`, read before any handle exists so the agent reuses it at every start and
@@ -396,6 +444,8 @@ impl BootstrapStore for JournalBootstrapStore {
         claim: ActivationClaim,
         expected_rev: Option<u64>,
     ) -> Result<bool, StoreError> {
+        let at = self.now_unix_ns();
+        let node = *self.node.as_bytes();
         self.with(|inner, j| {
             let cas = match (inner.fold.claim.as_ref(), expected_rev) {
                 // a first claim only on a node that never had one and never had an administrator in any state: a
@@ -414,8 +464,37 @@ impl BootstrapStore for JournalBootstrapStore {
             if !claim_step_ok(inner.fold.claim.as_ref(), &rec) {
                 return Ok(false);
             }
+            // a renewal (an open claim's secret replaced, `Bootstrap::renew`) carries its J1 mgt.claim.renewed record
+            // in the same batch (SEAM-18 OD-TEL-23), built before anything is written
+            let renewed = inner.fold.claim.as_ref().is_some_and(|s| {
+                s.claim.state == ClaimState::Open
+                    && rec.claim.state == ClaimState::Open
+                    && rec.claim.claim_id == s.claim.claim_id
+                    && rec.claim.secret_generation > s.claim.secret_generation
+            });
+            let audit = if renewed {
+                Some(
+                    crate::mgmt::claim_audit::record(
+                        node,
+                        at.ok_or(StoreError::Unavailable)?,
+                        crate::mgmt::claim_audit::ClaimEvent::Renewed {
+                            claim_id: *rec.claim.claim_id.as_bytes(),
+                            secret_generation: rec.claim.secret_generation,
+                        },
+                    )
+                    .map_err(|e| {
+                        tracing::warn!(error = %e, "node claim: the renewal's audit record could not be built");
+                        StoreError::Unavailable
+                    })?,
+                )
+            } else {
+                None
+            };
             let bytes = codec::encode_node_activation(&rec).map_err(|_| StoreError::Unavailable)?;
-            append(inner, j, &[(CLAIM_RECORD_TYPE, PAYLOAD_VERSION, bytes)])?;
+            let mut batch = vec![(CLAIM_RECORD_TYPE, PAYLOAD_VERSION, bytes)];
+            batch.extend(audit);
+            // the renewed claim and its audit record in one batch: both durable or neither
+            append(inner, j, &batch)?;
             inner.fold.claim = Some(rec);
             Ok(true)
         })
@@ -1151,7 +1230,11 @@ mod tests {
         assert_eq!(h.claim(), Ok(Some(c)));
         // PRESERVE: the current revision writes
         assert_eq!(h.put_claim(renewed.clone(), Some(1)), Ok(true));
-        assert_eq!(frame_count(&j), n + 1);
+        assert_eq!(
+            frame_count(&j),
+            n + 2,
+            "the renewed claim and its mgt.claim.renewed record"
+        );
         assert_eq!(h.claim(), Ok(Some(renewed)));
     }
 
@@ -1561,7 +1644,11 @@ mod tests {
         fake.lock().unwrap().fault = Fault::Off;
         assert_eq!(h.put_claim(renewed.clone(), Some(1)), Ok(true));
         assert_eq!(h.claim(), Ok(Some(renewed)));
-        assert_eq!(fake.lock().unwrap().frames.len(), n + 1);
+        assert_eq!(
+            fake.lock().unwrap().frames.len(),
+            n + 2,
+            "the renewed claim and its mgt.claim.renewed record"
+        );
     }
 
     // ---- atomicity ----

@@ -172,6 +172,61 @@ fn client_errors_map_to_their_seam_03_class() {
     );
 }
 
+/// A retaken lock is counted, and the counts go out on the first retake and then at most once per report interval,
+/// each line carrying the counts since the previous one.
+#[test]
+fn retaken_locks_are_counted_and_reported_at_most_once_per_interval() {
+    let r = Retaken::new();
+    assert_eq!(r.note(Duration::from_micros(1_500)), Some((1, 1_500)));
+    assert_eq!(r.note(Duration::from_micros(500)), None);
+    assert_eq!(r.note(Duration::from_micros(250)), None);
+    // the interval has not passed (a test runs in far less than REPORT_EVERY_S), so both stay counted, unreported
+    assert_eq!(r.count.load(Ordering::Relaxed), 2);
+    assert_eq!(r.waited_us.load(Ordering::Relaxed), 750);
+}
+
+// tikv-client keeps its proto module private, so the nested WriteConflict can only be reached through Default
+#[allow(clippy::field_reassign_with_default)]
+fn write_conflict(reason: i32) -> tikv_client::Error {
+    let mut k = tikv_client::ProtoKeyError::default();
+    k.conflict = Some(Default::default());
+    k.conflict.as_mut().unwrap().reason = reason;
+    tikv_client::Error::KeyError(Box::new(k))
+}
+
+#[test]
+fn only_a_pessimistic_retry_conflict_is_taken_again_in_place() {
+    use tikv_client::Error as E;
+    let wrap = |inner: E| E::PessimisticLockError {
+        inner: Box::new(inner),
+        success_keys: Vec::new(),
+    };
+    // the lock lost to a write committed after its for_update_ts: lock again with a fresh one
+    let retry = wrap(write_conflict(REASON_PESSIMISTIC_RETRY));
+    assert!(pessimistic_retry(&retry));
+    assert_eq!(conflict_kind(&retry), "write-conflict:pessimistic-retry");
+    assert!(pessimistic_retry(&E::MultipleKeyErrors(vec![
+        write_conflict(REASON_PESSIMISTIC_RETRY),
+        write_conflict(REASON_PESSIMISTIC_RETRY),
+    ])));
+    // every other conflict, a deadlock, a lock and a non-key error stay MD_CONFLICT for the caller's whole-txn retry
+    assert!(!pessimistic_retry(&wrap(write_conflict(0))));
+    assert!(!pessimistic_retry(&E::MultipleKeyErrors(vec![
+        write_conflict(REASON_PESSIMISTIC_RETRY),
+        write_conflict(0),
+    ])));
+    assert!(!pessimistic_retry(&E::MultipleKeyErrors(Vec::new())));
+    let dl = wrap(E::KeyError(Box::new(tikv_client::ProtoKeyError {
+        deadlock: Some(Default::default()),
+        ..Default::default()
+    })));
+    assert!(!pessimistic_retry(&dl));
+    assert_eq!(conflict_kind(&dl), "deadlock");
+    assert!(!pessimistic_retry(&E::KeyError(Box::default())));
+    assert!(!pessimistic_retry(&E::StringError("x".into())));
+    assert_eq!(code(&map_client_error(&retry, None)), md::MD_CONFLICT);
+}
+
 /// The unavailable answer's logged cause names the client error and the region error's field from a fixed vocabulary,
 /// never the error's text (which can carry key bytes, INV-MD-41).
 #[test]
@@ -979,4 +1034,40 @@ fn directory_value_max_holds_a_maximal_entry() {
         "a maximal directory value is {} B",
         stored.len()
     );
+}
+
+/// A transaction's batched read (CompleteMultipartUpload's C3 part locks): the batches cover every distinct key once,
+/// in ascending byte order, each sized by `batch_lens` at the store-wide value bound, whatever the caller's order.
+/// Ascending part numbers are ascending keys, so the request order is the part order the per-key path took. (Two
+/// Completes, or a Complete and an Abort, already serialise on the upload record, which each locks before its parts.)
+#[test]
+fn get_many_batches_lock_distinct_keys_in_ascending_order() {
+    let s = scope(1, 2);
+    let upload = nv_stx_types::id::UploadId::from_bytes([7; 16]).unwrap();
+    let key = |part: u16| {
+        nv_stx_metadata::authority::MultipartPartKey {
+            bucket: BucketId::from_bytes([3; 16]).unwrap(),
+            upload,
+            part,
+        }
+        .encode(&s)
+        .unwrap()
+    };
+    let ascending: Vec<Vec<u8>> = (1..=1000).map(key).collect();
+    assert!(ascending.windows(2).all(|w| w[0] < w[1]));
+    // the caller's order reversed, with a repeat: the batches are still the ascending distinct keys
+    let mut asked: Vec<Vec<u8>> = ascending.iter().rev().cloned().collect();
+    asked.push(key(500));
+    let batches = read_batches(&asked);
+    let lens: Vec<usize> = batches.iter().map(Vec::len).collect();
+    assert_eq!(
+        lens,
+        batch_lens(&ascending, nv_stx_metadata::value::MAX_VALUE_LEN)
+    );
+    assert!(
+        lens.len() > 1,
+        "1,000 keys at the store-wide bound take several batches"
+    );
+    assert_eq!(batches.concat(), ascending);
+    assert!(read_batches(&[]).is_empty());
 }

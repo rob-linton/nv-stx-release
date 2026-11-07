@@ -43,6 +43,9 @@ pub(crate) const CREATED_AT_NS: i64 = 1_793_923_200_000_000_000;
 pub(crate) const LIST_UPLOADS: u32 = 12;
 pub(crate) const LIST_PARTS: u32 = 13;
 
+/// One recorded `ListObjects` request: its (`start_after`, `continuation`).
+pub(crate) type ListRequest = (Vec<u8>, Option<Vec<u8>>);
+
 /// A credential's state at the double.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CredState {
@@ -140,8 +143,14 @@ pub(crate) struct Double {
     pub(crate) namespace_owner: Option<Option<[u8; 16]>>,
     /// `ResolveRead` answers [`resolved_plan`] (a released 5-byte version); otherwise the availability failure.
     pub(crate) serves_plan: bool,
+    /// With `serves_plan`: the `ResolveRead` calls (0-based, over the whole run) refused with a code instead.
+    pub(crate) resolve_refusals: Vec<(usize, ErrorCode)>,
     /// `ListObjects` answers one object ([`LIST_ENTRY_KEY`]) instead of an empty page.
     pub(crate) list_entry: bool,
+    /// (WP-D3-02 task 7) What the first `ListObjects` calls answer, in order; the later ones answer as `list_entry` says.
+    pub(crate) list_script: Mutex<Vec<nv_stx_metadata::lb_adapter::ListObjectsAnswer>>,
+    /// (WP-D3-02 task 7) Every `ListObjects` request's (`start_after`, `continuation`), in order.
+    pub(crate) list_requests: Mutex<Vec<ListRequest>>,
     /// WP-D0-17: the bucket policy document every answered bucket carries instead of the golden answer's.
     pub(crate) policy_document: Option<Vec<u8>>,
 }
@@ -376,7 +385,10 @@ impl Double {
             resolve_codes: Mutex::new(Vec::new()),
             namespace_owner: None,
             serves_plan: false,
+            resolve_refusals: Vec::new(),
             list_entry: false,
+            list_script: Mutex::new(Vec::new()),
+            list_requests: Mutex::new(Vec::new()),
             policy_document: None,
         }
     }
@@ -423,6 +435,22 @@ impl Double {
             .collect()
     }
 
+    /// One `ListObjects`: recorded, then the next scripted page, else [`list_page`].
+    fn list_objects(&self, body: &[u8]) -> Vec<u8> {
+        let req = wire::decode_list_objects(body).expect("harness: the lb's ListObjects");
+        self.list_requests
+            .lock()
+            .unwrap()
+            .push((req.start_after, req.continuation));
+        let mut script = self.list_script.lock().unwrap();
+        if script.is_empty() {
+            return list_page(body, self.list_entry);
+        }
+        let a = script.remove(0);
+        let bytes = wire::encode_list_objects_answer(&a).expect("harness: a list answer");
+        ok(proto::response_envelope::Body::ListObjectsAnswer(bytes))
+    }
+
     /// The `ResponseEnvelope` for one META request: `method`, the envelope's `namespace`, the SEAM-03 `body`.
     pub(crate) fn respond(&self, method: u32, namespace: &[u8], body: &[u8]) -> Vec<u8> {
         let policy_index = {
@@ -431,11 +459,25 @@ impl Double {
             s.iter().filter(|(m, _)| *m == READ_POLICY_STATE).count()
         };
         match method {
-            LIST_OBJECTS => list_page(body, self.list_entry),
+            LIST_OBJECTS => self.list_objects(body),
             LIST_BUCKETS => self.list_buckets(namespace, body),
             LIST_UPLOADS => uploads_page(body),
             LIST_PARTS => parts_page(body),
-            RESOLVE_READ if self.serves_plan => resolved_plan(body),
+            // the nth ResolveRead (0-based) of a plan-serving double refused (a guard that moved since the decision)
+            RESOLVE_READ if self.serves_plan => {
+                let n = self
+                    .seen
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|(m, _)| *m == RESOLVE_READ)
+                    .count()
+                    - 1;
+                match self.resolve_refusals.iter().find(|(i, _)| *i == n) {
+                    Some((_, c)) => refusal(RESOLVE_READ, *c),
+                    None => resolved_plan(body),
+                }
+            }
             LOOKUP_CREDENTIAL => self.lookup(namespace, body),
             READ_POLICY_STATE => self.policy(namespace, body, policy_index - 1),
             // the double holds no objects and serves no read plan: its ResolveRead answers a queued refusal, else the

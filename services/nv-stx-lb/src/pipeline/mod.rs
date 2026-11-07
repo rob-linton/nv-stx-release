@@ -60,6 +60,7 @@ pub(crate) mod connection;
 mod copy;
 mod counted;
 mod create_bucket;
+mod create_principal;
 mod delete_objects;
 pub(crate) mod endpoint;
 pub(crate) mod exec;
@@ -102,7 +103,11 @@ pub(crate) use endpoint::EndpointDirectory;
 /// The three bucket-policy operations are served too (WP-D0-17 PR-2): their oracles are CP-021's
 /// `put_bucket_policy_args` and `bucket_policy_args`; GetBucketPolicy is answered from the decision's read, the two
 /// writes are dispatched as `Bucket` targets, and a namespace with no authorization provider answers them 501.
-pub(crate) const SERVED: [S3OperationId; 21] = [
+/// CreateTenantPrincipal likewise (S1.14 task 3, pilot): its oracle is CP-021's `create_principal_args`, and it is
+/// dispatched as a `Principal` target, the namespace owner's alone.
+/// ListObjectVersions likewise (WP-D3-02 task 7): its oracle is CP-021's `versions_args`, and it is answered over the
+/// C2 `ListObjects` head scan (`list`), never relayed.
+pub(crate) const SERVED: [S3OperationId; 23] = [
     S3OperationId::GetObject,
     S3OperationId::HeadObject,
     S3OperationId::PutObject,
@@ -124,6 +129,8 @@ pub(crate) const SERVED: [S3OperationId; 21] = [
     S3OperationId::PutBucketPolicy,
     S3OperationId::GetBucketPolicy,
     S3OperationId::DeleteBucketPolicy,
+    S3OperationId::CreateTenantPrincipal,
+    S3OperationId::ListObjectVersions,
 ];
 
 /// The document a bucket with no policy record answers GetBucketPolicy with: CP-019's owner-only document (its
@@ -140,6 +147,8 @@ pub(crate) struct Pipeline<C = BoottimeClock> {
     pub(crate) clock: Option<BedClock>,
     /// The C2 META client on the storage session.
     pub(crate) meta: MetaClient,
+    /// GetObject and HeadObject read #2 answers, rechecked by each request's ResolveRead (authz::PolicyCache).
+    pub(crate) policy_cache: authz::PolicyCache,
     /// The grant cache and its fetch front (D4).
     pub(crate) keys: LbSigningKeyProvider<authn::CacheOnly, C>,
     /// SEAM-19 `ConfigGeneration` of every META envelope.
@@ -352,9 +361,10 @@ impl<C: MonotonicClock> Pipeline<C> {
         body: &mut R,
     ) -> Answer {
         let mut counted = counted::Counted::new(body);
-        let mut answer = self
-            .answer_counted(conn, head, request_id, deadline, last, &mut counted)
-            .await;
+        // boxed to keep the request future's size bounded (clippy large_futures)
+        let mut answer =
+            Box::pin(self.answer_counted(conn, head, request_id, deadline, last, &mut counted))
+                .await;
         answer.keep_alive = answer.keep_alive && counted.complete();
         answer
     }
@@ -468,6 +478,16 @@ impl<C: MonotonicClock> Pipeline<C> {
         } else {
             None
         };
+        // Per SEAM-07 §3.12 and §3.13, so is the ListObjectVersions query (a malformed version-id-marker included);
+        // boxed, so it does not grow every request's future (clippy::large_futures)
+        let versions_args = if p.op() == S3OperationId::ListObjectVersions {
+            match nv_stx_cp_021_s3::versions::versions_args(&p) {
+                Ok(a) => Some(Box::new(a)),
+                Err(e) => return fail(e, Stage::Parse),
+            }
+        } else {
+            None
+        };
         // Per SEAM-07 §3.15, the multipart listings' queries are refused, like LIST's, before any metadata call
         let mpl_args = match p.op() {
             S3OperationId::ListMultipartUploads => {
@@ -494,6 +514,12 @@ impl<C: MonotonicClock> Pipeline<C> {
         // per SEAM-07 §3.8 row 1, ListBuckets has no bucket, no body and no refused header, checked before any lookup
         if p.op() == S3OperationId::ListBuckets
             && let Err(e) = nv_stx_cp_021_s3::bucket::list_buckets_args(&p)
+        {
+            return fail(e, Stage::Parse);
+        }
+        // S1.14 task 3: CreateTenantPrincipal has ListBuckets' head (the service path, no body, no refused header)
+        if p.op() == S3OperationId::CreateTenantPrincipal
+            && let Err(e) = nv_stx_cp_021_s3::bucket::create_principal_args(&p)
         {
             return fail(e, Stage::Parse);
         }
@@ -602,7 +628,9 @@ impl<C: MonotonicClock> Pipeline<C> {
         // CreateBucket: the same namespace read, then the namespace-target decision and one `Bucket` dispatch
         if matches!(
             p.op(),
-            S3OperationId::ListBuckets | S3OperationId::CreateBucket
+            S3OperationId::ListBuckets
+                | S3OperationId::CreateBucket
+                | S3OperationId::CreateTenantPrincipal
         ) {
             let parts = authz::DecideParts {
                 endpoint: &ep.binding,
@@ -621,6 +649,38 @@ impl<C: MonotonicClock> Pipeline<C> {
                 Ok(d) => d,
                 Err(code) => return fail(S3Error::code(code), Stage::Authz),
             };
+            if p.op() == S3OperationId::CreateTenantPrincipal {
+                // SEAM-14 OD-AUZ-30: only the namespace owner may create a principal, decided and accepted before any
+                // dispatch, so a refusal mints and writes nothing
+                let accepted = match decided.accept_create_principal() {
+                    Ok(a) => a,
+                    Err(code) => return fail(S3Error::code(code), Stage::Authz),
+                };
+                let Some(pool) = self.exec.as_ref() else {
+                    // SEAM-07 INV-S3-22: no EXEC client is the explicit not-ready 503, never a fake success
+                    return fail(S3Error::code(dep::DEP_NOT_READY), Stage::Authorized);
+                };
+                let exec = pool.pick();
+                let c = create_principal::CreatePrincipal {
+                    p: &p,
+                    ev,
+                    decided: &decided,
+                    accepted: &accepted,
+                    header: &header,
+                };
+                return match self.create_principal(&exec, c).await {
+                    Ok(response) => Answer {
+                        response,
+                        head_only: target.head_only,
+                        keep_alive,
+                        stage: Stage::Served,
+                        code: AnswerCode(None),
+                        op: Some(p.op()),
+                        streamed: None,
+                    },
+                    Err(e) => fail(e, Stage::Relay),
+                };
+            }
             if p.op() == S3OperationId::CreateBucket {
                 // SEAM-14 OD-AUZ-30: only the namespace owner may create, decided and accepted before any dispatch
                 let accepted = match decided.accept_create() {
@@ -722,9 +782,32 @@ impl<C: MonotonicClock> Pipeline<C> {
             grant: verified.grant,
             restriction: verified.restriction.as_ref(),
         };
-        let decided = match authz::read_policy_state(&self.meta, &header, ev, bucket, key).await {
-            Ok(answer) => authz::decide(&parts, &answer),
+        // SEAM-14 INV-AUZ-29: a GET or HEAD may be decided from a cached answer, because its ResolveRead rechecks the
+        // decision's policy generation and guards in the snapshot it resolves from (authz::PolicyCache)
+        let cache = authz::policy_cacheable(p.op()).then_some(&self.policy_cache);
+        let mut from_cache = false;
+        let read = authz::read_policy_state_via(cache, &self.meta, &header, ev, bucket, key);
+        let decided = match read.await {
+            Ok((answer, cached)) => {
+                from_cache = cached;
+                authz::decide(&parts, &answer)
+            }
             Err(code) => Err(code),
+        };
+        // A refusal decided from a cached answer is never final: the slot is dropped and the request decided once
+        // more from a fresh read, which alone may refuse it
+        let decided = match (decided, cache) {
+            (Err(_), Some(c)) if from_cache => {
+                c.forget(&authz::slot_key(ev, bucket));
+                from_cache = false;
+                let read =
+                    authz::read_policy_state_via(cache, &self.meta, &header, ev, bucket, key);
+                match read.await {
+                    Ok((answer, _)) => authz::decide(&parts, &answer),
+                    Err(code) => Err(code),
+                }
+            }
+            (d, _) => d,
         };
         let decided = match decided {
             Ok(d) => d,
@@ -778,6 +861,30 @@ impl<C: MonotonicClock> Pipeline<C> {
                         header: &header,
                     };
                     return match self.list(l).await {
+                        Ok(response) => Answer {
+                            response,
+                            head_only: target.head_only,
+                            keep_alive,
+                            stage: Stage::Served,
+                            code: AnswerCode(None),
+                            op: Some(p.op()),
+                            streamed: None,
+                        },
+                        Err(e) => fail(e, Stage::List),
+                    };
+                }
+                // 8a''. ListObjectVersions: the same head scan, read-only, no capability; never relayed
+                if let Some(args) = versions_args.as_deref() {
+                    let v = list::Versions {
+                        scope: *authority.scope(),
+                        bucket_name: bucket,
+                        args,
+                        ev,
+                        decided: &decided,
+                        header: &header,
+                    };
+                    // boxed: its loop would otherwise grow every request's future (clippy::large_futures)
+                    return match Box::pin(self.list_versions(v)).await {
                         Ok(response) => Answer {
                             response,
                             head_only: target.head_only,
@@ -967,6 +1074,26 @@ impl<C: MonotonicClock> Pipeline<C> {
                     let exec = pool.pick();
                     self.relay(&exec, r, body).await
                 };
+                // SEAM-14 INV-AUZ-29: a decision made from the cache whose ResolveRead found the policy moved is made
+                // once more on a fresh read; the request is refused only if that decision refuses (nothing was written:
+                // a relay that wrote a head answers `Streamed`, never `Err`)
+                let answered = match answered {
+                    Err(e) if from_cache && e.error().code() == auz::AUZ_POLICY_CHANGED => {
+                        let again = Redecide {
+                            parts: &parts,
+                            p: &p,
+                            ev,
+                            header: &header,
+                            bucket,
+                            close: !keep_alive || last,
+                        };
+                        match Box::pin(self.redecide(again, body)).await {
+                            Ok(a) => Ok(a),
+                            Err((e, stage)) => return fail(e, stage),
+                        }
+                    }
+                    other => other,
+                };
                 match answered {
                     Ok(relay::Relayed::Response(response)) => Answer {
                         response,
@@ -999,4 +1126,60 @@ impl<C: MonotonicClock> Pipeline<C> {
             }
         }
     }
+
+    /// A GetObject or HeadObject decided again after its cached decision's ResolveRead found the policy moved
+    /// (SEAM-14 INV-AUZ-29, D37 policy cache): the entry is dropped, read #2 is read afresh and kept, and the decision,
+    /// the authority and the relay are made once more. Any refusal on the way is the request's answer, at its stage.
+    async fn redecide<R: AsyncBufRead + AsyncWrite + Unpin>(
+        &self,
+        a: Redecide<'_, '_>,
+        body: &mut R,
+    ) -> Result<relay::Relayed, (S3Error, Stage)> {
+        let ev = a.ev;
+        let authz_fail = |code| (S3Error::code(code), Stage::Authz);
+        // never through the cache: this is the fresh read
+        let answer = authz::read_policy_state(&self.meta, a.header, ev, a.bucket, a.p.key())
+            .await
+            .map_err(authz_fail)?;
+        let decided = authz::decide(a.parts, &answer).map_err(authz_fail)?;
+        let authority = AuthenticatedNamespaceAuthority::from_s3(&decided.input, &decided.accepted)
+            .map_err(|refusal| authz_fail(authz::authority_code(refusal)))?;
+        if let Some(k) = a.p.key() {
+            self.policy_cache.put(
+                authz::slot_key(ev, a.bucket),
+                k,
+                &answer,
+                std::time::Instant::now(),
+            );
+        }
+        let r = relay::Relay {
+            p: a.p,
+            ev,
+            decided: &decided,
+            authority: &authority,
+            header: a.header,
+            key: None,
+            close: a.close,
+        };
+        let relayed = if a.p.op() == S3OperationId::HeadObject {
+            self.head(r).await.map(relay::Relayed::Response)
+        } else {
+            let Some(pool) = self.exec.as_ref() else {
+                return Err((S3Error::code(dep::DEP_NOT_READY), Stage::Authorized));
+            };
+            let exec = pool.pick();
+            self.relay(&exec, r, body).await
+        };
+        relayed.map_err(|e| (e, Stage::Relay))
+    }
+}
+
+/// What [`Pipeline::redecide`] needs of the request it decides again.
+struct Redecide<'r, 'p> {
+    parts: &'r authz::DecideParts<'r>,
+    p: &'r nv_stx_s3::adapter::ParsedRequest<'p>,
+    ev: &'r nv_stx_s3::op::VerifiedRequestEvidence,
+    header: &'r MetaHeader,
+    bucket: &'r [u8],
+    close: bool,
 }

@@ -257,10 +257,12 @@ def max_guards():
 
 
 def dispatch(read=False, tgt=None, ev=None, pn=None, credit=None, pl=None, rt=None, cap_id=bytes([0x88] * 16),
-             guards=OWNER_GUARDS):
+             guards=OWNER_GUARDS, op=None, ctx=bytes([0xFF] * 300), cap=bytes([0x80] * 120)):
     if tgt is None:
         tgt = target(1, read_target(rng=byte_range(0, (1 << 33)))) if read else target(2, put_target(declared=0))
-    return (b(1, bytes([0xC3, 0x28]) + bytes(38)) + b(2, bytes([0xFF] * 300)) + b(3, bytes([0x80] * 120))
+    if op is None:
+        op = bytes([0xC3, 0x28]) + bytes(38)                     # a NormalizedOperation-shaped placeholder
+    return (b(1, op) + b(2, ctx) + b(3, cap)
             + b(4, cap_id) + msg(5, evidence() if ev is None else ev) + msg(6, pins() if pn is None else pn)
             + msg(7, tgt) + msg(8, credit_ref() if credit is None else credit) + msg(9, plan(read) if pl is None else pl)
             + msg(10, route() if rt is None else rt) + b(13, guards))
@@ -353,6 +355,20 @@ def committed_outcome(commit=COMMIT, version=b"null"):
 
 def completed(kind_tag, kind_body, required=False, persisted=b""):
     return msg(1, ld(kind_tag, kind_body)) + msg(2, u(1, required) + b(2, persisted))
+
+
+PRINCIPAL_OP = struct.pack(">H", 55)                             # S1.14 task 3: CreateTenantPrincipal's S3OperationId
+P_CTX, P_CAP = bytes([0xC7, 0x01, 0x5A]), bytes([0xCA, 0x9E, 0x13])  # short opaque placeholders (structure only)
+AKID = b"NXABCDEFGHIJKLMNOP27"                                   # "NX" + 18 RFC 4648 base32 characters
+
+
+def principal_target(op=1):
+    return target(10, u(1, op))                                  # PrincipalTarget { op }; 1 CREATE
+
+
+def principal_done(principal=bytes([0x61] * 16), akid=AKID, secret=bytes([0x5E] * 30), commit=bytes([0x7C] * 16)):
+    # PrincipalDone: principal_id 1, access_key_id 2, secret 3 (synthetic bytes, never a real secret), commit_id 4
+    return b(1, principal) + b(2, akid) + b(3, secret) + b(4, commit)
 
 
 def cancel(reason, transport_reason=None, fence=0, detail=""):
@@ -496,6 +512,23 @@ def cases():
         ("cancel-transport-zero-reason", "cancel", cancel(6, transport_reason=0, fence=(1 << 33) + 1), "ok"),
         ("cancel-transport-without-reason", "cancel", cancel(6), "Inconsistent"),
         ("cancel-unknown-reason", "cancel", cancel(99), "ok"),
+        # S1.14 task 3 (pilot): CreateTenantPrincipal, TargetIdentity field 10, its Dispatch op the 2-byte
+        # S3OperationId 55, answered by Outcome field 6 PrincipalDone
+        ("dispatch-principal-create", "envelope",
+         envelope(18, dispatch(tgt=principal_target(), op=PRINCIPAL_OP, ctx=P_CTX, cap=P_CAP)), "ok"),
+        ("dispatch-principal-op-0", "envelope",
+         envelope(18, dispatch(tgt=principal_target(0), op=PRINCIPAL_OP, ctx=P_CTX, cap=P_CAP)), "BadCode"),
+        ("dispatch-principal-normalized-op", "envelope",
+         envelope(18, dispatch(tgt=principal_target(), op=bytes([0xC3, 0x28]) + bytes(4), ctx=P_CTX, cap=P_CAP)),
+         "Inconsistent"),
+        ("completed-principal", "completed-principal", completed(6, principal_done()), "ok"),
+        ("completed-principal-secret-29", "completed-principal",
+         completed(6, principal_done(secret=bytes([0x5E] * 29))), "Length"),
+        ("completed-principal-akid-lowercase", "completed-principal",
+         completed(6, principal_done(akid=b"NXabcdefghijklmnop27")), "Inconsistent"),
+        ("completed-principal-zero-principal", "completed-principal",
+         completed(6, principal_done(principal=bytes(16))), "BadId"),
+        ("completed-principal-as-put", "completed-put", completed(6, principal_done()), "BodyMismatch"),
     ]
     c += meta_cases()
     return c

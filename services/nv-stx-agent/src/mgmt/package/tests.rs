@@ -124,7 +124,7 @@ fn host_with(
     stride: u64,
 ) -> (Arc<ClaimHost>, Arc<Mutex<Store>>) {
     let store = Arc::new(Mutex::new(
-        Store::open_settled_with(&d.join("journal"), [9; 16], budgets).unwrap(),
+        Store::open_settled_with(&d.join("journal"), *node().as_bytes(), budgets).unwrap(),
     ));
     let j: Arc<Mutex<dyn Journal>> = store.clone();
     let trust = d.join("trust");
@@ -429,6 +429,143 @@ fn a_signed_artifact_is_verified_and_staged_inert() {
         fs::read_dir(d.0.join("packages/uploads")).unwrap().count(),
         0
     );
+}
+
+#[cfg(feature = "bed-probe-root")]
+/// Every batch of the journal that holds an audit record: its record types, its `0x0031` record and its decoded
+/// audit event.
+fn audit_batches(
+    store: &Arc<Mutex<Store>>,
+) -> Vec<(
+    Vec<u16>,
+    Option<UploadProgressRecord>,
+    nv_stx_telemetry::audit::proto::AuditEvent,
+)> {
+    use nv_stx_journal::frame::{FLAG_BATCH_END, FLAG_BATCH_START};
+    let s = store.lock().unwrap();
+    let (mut out, mut batch) = (Vec::new(), Vec::new());
+    for f in s.frames() {
+        if f.flags & FLAG_BATCH_START != 0 {
+            batch.clear();
+        }
+        batch.push(f.clone());
+        if f.flags & FLAG_BATCH_END == 0 {
+            continue;
+        }
+        let types: Vec<u16> = batch.iter().map(|f| f.record_type).collect();
+        let progress = batch
+            .iter()
+            .find(|f| f.record_type == progress::RECORD_TYPE)
+            .map(|f| progress::decode(&f.payload, f.payload_version).unwrap());
+        for a in batch
+            .iter()
+            .filter(|f| f.record_type == crate::journal::store::AUDIT_RECORD)
+        {
+            let ev = nv_stx_telemetry::audit::decode(&a.payload).unwrap();
+            out.push((types.clone(), progress.clone(), ev.event().clone()));
+        }
+    }
+    out
+}
+
+/// ALLOW and DENY (WP-D0-11 residual (1), SEAM-18 OD-TEL-23): an upload session's terminal state is journalled with its
+/// J1 `ext.package.*` record in the same batch, the session's owner as the actor and the session as the target:
+/// verified (with its `0x8030` record), rejected (the failure code the API shows) and deleted while open. A delete by a
+/// session that may not upload (the claim's restricted session) is refused and writes no record.
+#[cfg(feature = "bed-probe-root")]
+#[test]
+fn terminal_states_write_their_audit_record_in_the_same_batch() {
+    use nv_stx_telemetry::audit::kinds::{
+        EXT_PACKAGE_REJECTED, EXT_PACKAGE_UPLOAD_ABORTED, EXT_PACKAGE_VERIFIED,
+    };
+    use nv_stx_telemetry::audit::proto::{actor::Actor as A, audit_outcome::Outcome};
+    let d = tmp("audit");
+    let (h, store) = host_with(&d.0, card_facts(), NOW_MS, BUDGETS, 1);
+    let (restricted, admin) = tokens(&h);
+    let signed = fixture("valid-signed-fixture.nvx");
+    let v = upload(
+        &h,
+        &admin,
+        "ik_audit_signed_0123456",
+        &reservation("core", "0.3.0", SIGNED_DIGEST, signed.len()),
+        &signed,
+    );
+    assert_eq!(v["state"], "verified", "{v}");
+    let unsigned = fixture("unsigned-production.nvx");
+    let r = upload(
+        &h,
+        &admin,
+        "ik_audit_unsigned_01234",
+        &reservation("core", "0.3.0", SIGNED_DIGEST, unsigned.len()),
+        &unsigned,
+    );
+    assert_eq!(r["state"], "failed", "{r}");
+    let open = reserved(
+        &h,
+        &admin,
+        "ik_audit_open_012345678",
+        &reservation("core", "0.3.0", SIGNED_DIGEST, signed.len()),
+    );
+    let before = audit_batches(&store).len();
+    // DENY: the restricted session may not delete it; nothing is audited
+    assert_eq!(delete(&h, &restricted, &open), 403);
+    assert_eq!(audit_batches(&store).len(), before);
+    // ALLOW: its owner deletes it
+    assert_eq!(delete(&h, &admin, &open), 204);
+
+    let got: Vec<_> = audit_batches(&store)
+        .into_iter()
+        .filter(|(_, _, ev)| ev.kind_code >> 16 == 0x0008)
+        .collect();
+    assert_eq!(got.len(), 3, "one record per terminal state");
+    let staged_rec = staged_rec::RECORD_TYPE;
+    let audit = crate::journal::store::AUDIT_RECORD;
+    let expect = [
+        (
+            EXT_PACKAGE_VERIFIED,
+            vec![staged_rec, progress::RECORD_TYPE, audit],
+            ProgressState::Verified,
+            v["upload_id"].clone(),
+            None,
+        ),
+        (
+            EXT_PACKAGE_REJECTED,
+            vec![progress::RECORD_TYPE, audit],
+            ProgressState::Failed,
+            r["upload_id"].clone(),
+            r["failure"]["code"].as_str(),
+        ),
+        (
+            EXT_PACKAGE_UPLOAD_ABORTED,
+            vec![progress::RECORD_TYPE, audit],
+            ProgressState::Aborted,
+            serde_json::json!(open),
+            None,
+        ),
+    ];
+    for ((types, progress, ev), (kind, want_types, state, id, code)) in got.iter().zip(expect) {
+        assert_eq!(ev.kind_code, kind);
+        assert_eq!(
+            types, &want_types,
+            "the state and its audit record are one batch"
+        );
+        let p = progress.as_ref().unwrap();
+        assert_eq!(p.state, state);
+        assert_eq!(p.upload_id.to_text(), id.as_str().unwrap());
+        // the actor is the session's owner, the target the session
+        assert!(matches!(&ev.actor.as_ref().unwrap().actor,
+            Some(A::Principal(a)) if a.principal_id == p.owner.as_bytes().to_vec() && a.realm == "local"));
+        let t = ev.target.as_ref().unwrap();
+        assert_eq!(
+            (t.resource_kind.as_str(), t.resource_id.clone()),
+            ("package_upload", p.upload_id.as_bytes().to_vec())
+        );
+        match (&ev.outcome.as_ref().unwrap().outcome, code) {
+            (Some(Outcome::Failed(f)), Some(c)) => assert_eq!(f.error_code, c),
+            (Some(Outcome::Succeeded(_)), None) => {}
+            other => panic!("outcome {other:?}"),
+        }
+    }
 }
 
 /// Steps 4 and 1 run only after trust is admitted, so this needs the fixture policy: a `bed-probe-root` build.
@@ -1554,7 +1691,7 @@ fn every_crash_state_of_a_whole_group_compaction_reopens() {
         if src_audit.exists() {
             copy_tree(&src_audit, &audit_dir_of(&j));
         }
-        let mut s = Store::open_settled(&j, [9; 16]).unwrap();
+        let mut s = Store::open_settled(&j, *node().as_bytes()).unwrap();
         failpoint::arm(k);
         let r = s.compact(&[&UploadProgressFold, &BootstrapFold]);
         let labels = failpoint::labels();
@@ -1564,7 +1701,7 @@ fn every_crash_state_of_a_whole_group_compaction_reopens() {
         let held = layout::rules_holding(&j, &audit_dir_of(&j)).unwrap();
         assert_eq!(held.len(), 1, "{k} {labels:?}: {held:?}");
         assert_ne!(held[0], Rule::Five, "{k} {labels:?}");
-        let s = Store::open_settled(&j, [9; 16]).unwrap();
+        let s = Store::open_settled(&j, *node().as_bytes()).unwrap();
         assert!(s.read_only().is_none(), "{k}: {:?}", s.read_only());
         let live: Vec<String> = fold_progress(s.frames())
             .into_iter()
@@ -1719,4 +1856,187 @@ fn the_cli_requests_drive_an_upload_through_the_router() {
         (404, Some("not_found")),
         "{b}"
     );
+}
+
+/// A claim host whose packages store verifies under a development card's mode (S1.8 task 3), on that card's journal;
+/// the claim host's node is the store's (the audit-only door refuses another node's event).
+fn dev_pkg_host(d: &Path) -> (Arc<ClaimHost>, crate::devmode::tests::DevCard) {
+    let c = crate::devmode::tests::dev_card(&d.join("card"), true);
+    let trust = d.join("trust");
+    fs::create_dir_all(&trust).unwrap();
+    fs::write(trust.join("policy.json"), fixture("policy-fixture.json")).unwrap();
+    let packages = d.join("packages");
+    fs::create_dir_all(&packages).unwrap();
+    let p = PackageHost::open(
+        &packages,
+        trust.join("policy.json"),
+        generic_facts(),
+        NOW_MS,
+        c.dyn_journal(),
+    )
+    .unwrap()
+    .with_devmode(Some(Arc::clone(&c.dev)));
+    let node = NodeId::from_bytes(crate::devmode::tests::NODE).unwrap();
+    let h = ClaimHost::open(c.dyn_journal(), node, 1_762_400_000_000)
+        .unwrap()
+        .0;
+    (Arc::new(h.with_packages(Some(Arc::new(p)))), c)
+}
+
+/// The `0x8030` records in the card's journal.
+fn staged_records(c: &crate::devmode::tests::DevCard) -> Vec<StagedArtifactRecord> {
+    c.frames()
+        .iter()
+        .filter(|f| f.record_type == staged_rec::RECORD_TYPE)
+        .map(|f| staged_rec::decode(&f.payload, f.payload_version).unwrap())
+        .collect()
+}
+
+/// SEAM-19 INV-DEP-11, INV-DEP-14 (S1.8 task 3). DENY: the unsigned generic-x86-64-valid is refused at step 10
+/// `DEP_SIGNATURE_REQUIRED` while the node is in `Production`. ALLOW: after a local enable (`Development`, epoch 2)
+/// the same bytes are verified and staged with signature `not_required_development` and a `0x8030` record of mode
+/// `development` at epoch 2. DENY: after the disable (`Disabling`, epoch 3) the production policy is back and the
+/// bytes are refused again.
+#[test]
+fn unsigned_code_is_staged_only_in_development() {
+    let d = tmp("dev-unsigned");
+    let (h, c) = dev_pkg_host(&d.0);
+    let (_, admin) = tokens(&h);
+    let artifact = fixture("generic-x86-64-valid.nvx");
+    let body = reservation("core", "0.3.0", GENERIC_DIGEST, artifact.len());
+    let v = upload(&h, &admin, "ik_devprod_0123456789", &body, &artifact);
+    assert_eq!(
+        (
+            v["state"].as_str(),
+            v["failure"]["code"].as_str(),
+            v["failure"]["step"].as_u64()
+        ),
+        (Some("failed"), Some("DEP_SIGNATURE_REQUIRED"), Some(10)),
+        "{v}"
+    );
+    assert!(staged(&d.0).is_empty());
+    // ALLOW
+    c.dev
+        .enable(
+            crate::devmode::tests::ROOT,
+            &crate::devmode::tests::request(Some("area")),
+        )
+        .unwrap();
+    let v = upload(&h, &admin, "ik_devmode_0123456789", &body, &artifact);
+    assert_eq!(v["state"], "verified", "{v}");
+    assert_eq!(
+        v["verification"]["signature_status"],
+        "not_required_development"
+    );
+    assert_eq!(staged(&d.0), vec![GENERIC_DIGEST.to_owned()]);
+    let recs = staged_records(&c);
+    assert_eq!(recs.len(), 1);
+    assert_eq!(
+        (recs[0].mode, recs[0].development_epoch),
+        (Mode::Development, Some(2))
+    );
+    // DENY: Disabling keeps the production policy
+    c.dev.disable(crate::devmode::tests::ROOT, "done").unwrap();
+    let v = upload(&h, &admin, "ik_devdisab_012345678", &body, &artifact);
+    assert_eq!(
+        (v["failure"]["code"].as_str(), v["failure"]["step"].as_u64()),
+        (Some("DEP_SIGNATURE_REQUIRED"), Some(10)),
+        "{v}"
+    );
+    assert_eq!(staged_records(&c).len(), 1);
+}
+
+/// SEAM-19 INV-DEP-14 (S1.8 task 3), DENY: an outcome verified under development epoch 2 is not journalled once the
+/// node has moved on (a disable to epoch 3 lands between verification and journalling): the session settles `failed`
+/// with `DEP_MODE_EPOCH_STALE`, its `failed` record and `ext.package.rejected` audit record are journalled, no `0x8030`
+/// is written and the tree this verification created is removed. PRESERVE: with no transition in between the same
+/// two steps stage it.
+#[test]
+fn a_stale_development_epoch_never_stages() {
+    let d = tmp("dev-stale");
+    let (h, c) = dev_pkg_host(&d.0);
+    let (_, admin) = tokens(&h);
+    let artifact = fixture("generic-x86-64-valid.nvx");
+    let body = reservation("core", "0.3.0", GENERIC_DIGEST, artifact.len());
+    c.dev
+        .enable(
+            crate::devmode::tests::ROOT,
+            &crate::devmode::tests::request(Some("area")),
+        )
+        .unwrap();
+    let p = Arc::clone(h.packages.as_ref().unwrap());
+    // the session fully received, verified by hand so a transition can land before the journalling
+    let received = |key: &str| {
+        let id = reserved(&h, &admin, key, &body);
+        let (s, b) = put(&h, &admin, &id, 0, &artifact, None);
+        assert_eq!(s, 200, "{b}");
+        let r = p.lock().sessions.get(&id).unwrap().reservation.clone();
+        let staged = p.verify_and_stage(&id, &r).unwrap();
+        assert!(staged.created);
+        assert!(matches!(
+            staged.verified.mode,
+            AdmissionMode::Development { .. }
+        ));
+        (id, staged)
+    };
+    let journal = |id: &str, s: Staged| {
+        let mut inner = p.lock();
+        let Inner {
+            sessions, staged, ..
+        } = &mut *inner;
+        p.journal_verified(sessions.get(id).unwrap(), staged, s)
+    };
+    // DENY
+    let (id, s) = received("ik_devstale_01234567");
+    c.dev.disable(crate::devmode::tests::ROOT, "done").unwrap();
+    let before = c.frames().len();
+    let failure = journal(&id, s).unwrap_err();
+    assert_eq!(failure.code, "DEP_MODE_EPOCH_STALE");
+    assert!(staged(&d.0).is_empty(), "{:?}", staged(&d.0));
+    assert!(staged_records(&c).is_empty());
+    let new: Vec<_> = c.frames()[before..].to_vec();
+    let failed: Vec<_> = new
+        .iter()
+        .filter(|f| f.record_type == progress::RECORD_TYPE)
+        .map(|f| {
+            progress::decode(&f.payload, f.payload_version)
+                .unwrap()
+                .state
+        })
+        .collect();
+    assert_eq!(failed, vec![ProgressState::Failed]);
+    assert_eq!(
+        new.iter()
+            .filter(|f| f.record_type == crate::journal::store::AUDIT_RECORD)
+            .count(),
+        1
+    );
+    // PRESERVE: a fresh card in Development, no transition in between
+    let d2 = tmp("dev-stale-preserve");
+    let (h2, c2) = dev_pkg_host(&d2.0);
+    let (_, admin2) = tokens(&h2);
+    c2.dev
+        .enable(
+            crate::devmode::tests::ROOT,
+            &crate::devmode::tests::request(Some("area")),
+        )
+        .unwrap();
+    let p2 = Arc::clone(h2.packages.as_ref().unwrap());
+    let id = reserved(&h2, &admin2, "ik_devfresh_01234567", &body);
+    assert_eq!(put(&h2, &admin2, &id, 0, &artifact, None).0, 200);
+    let r = p2.lock().sessions.get(&id).unwrap().reservation.clone();
+    let s = p2.verify_and_stage(&id, &r).unwrap();
+    let mut inner = p2.lock();
+    let Inner {
+        sessions,
+        staged: st,
+        ..
+    } = &mut *inner;
+    let v = p2
+        .journal_verified(sessions.get(&id).unwrap(), st, s)
+        .unwrap();
+    assert_eq!(v.signature_status, "not_required_development");
+    drop(inner);
+    assert_eq!(staged_records(&c2).len(), 1);
+    assert_eq!(staged(&d2.0), vec![GENERIC_DIGEST.to_owned()]);
 }

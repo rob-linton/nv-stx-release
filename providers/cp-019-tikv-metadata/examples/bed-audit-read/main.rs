@@ -71,7 +71,7 @@ fn args() -> Result<Args, String> {
             s.parse::<u16>()
                 .ok()
                 .filter(|p| *p < OUTBOX_PARTITIONS)
-                .ok_or("--partition must be 0..16")?,
+                .ok_or("--partition must be below OUTBOX_PARTITIONS (256)")?,
         ),
     };
     Ok(Args {

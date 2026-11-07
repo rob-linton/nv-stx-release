@@ -975,7 +975,7 @@ fn the_credential_answer_never_renders_its_key() {
     let rendered = format!(
         "{a:?} {:?}",
         crate::session::streams::Inbound::Response {
-            body: Zeroizing::new(golden_exec("meta-response-credential-answer")),
+            body: golden_exec("meta-response-credential-answer").into(),
             end: true
         }
     );

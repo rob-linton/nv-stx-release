@@ -1148,6 +1148,127 @@ fn bucket_target_both_halves() {
     );
 }
 
+/// S1.14 task 3: CreateTenantPrincipal is `TargetIdentity` field 10, unary. PRESERVE: a CREATE whose Dispatch op is
+/// 55 dispatches as `TargetKind::Principal`, and a `PrincipalDone` with a 16-byte principal and commit, an `NX` access
+/// key ID and a 30-byte secret answers it; its `Debug` shows lengths only. DENY: op 0 and 2, a Dispatch op of
+/// CreateBucket's code or a normalized form, any `Accepted`, a 29- or 31-byte secret, an access key ID of another
+/// length or alphabet, a zero principal or commit, a `Bucket` answer, and a `Principal` answer to a Bucket dispatch.
+#[test]
+fn principal_target_both_halves() {
+    // the contract's literals, never the constants under test
+    let principal = |op: u32| {
+        let mut e = with_target(target_identity::Kind::Principal(PrincipalTarget { op }));
+        dmut(&mut e).op = 55u16.to_be_bytes().to_vec();
+        e
+    };
+    assert_eq!(
+        dispatched(&principal(PRINCIPAL_OP_CREATE)),
+        Ok(TargetKind::Principal)
+    );
+    for op in [0, 2] {
+        assert_eq!(dispatched(&principal(op)), Err("BadCode"), "op {op}");
+    }
+    let mut e = principal(PRINCIPAL_OP_CREATE);
+    dmut(&mut e).op = BUCKET_OPERATION_CREATE.to_be_bytes().to_vec();
+    assert_eq!(dispatched(&e), Err("Inconsistent"));
+    dmut(&mut e).op = vec![1; 40];
+    assert_eq!(dispatched(&e), Err("Inconsistent"));
+    assert_eq!(
+        validate_accepted(&accepted(TargetKind::Put), TargetKind::Principal, &scope())
+            .map_err(ExecError::name),
+        Err("BodyMismatch")
+    );
+    const AKID: &[u8] = b"NXABCDEFGHIJKLMNOP27";
+    let done = |p: Vec<u8>, akid: &[u8], secret: Vec<u8>, commit: Vec<u8>| Completed {
+        outcome: Some(Outcome {
+            kind: Some(outcome::Kind::Principal(PrincipalDone {
+                principal_id: p,
+                access_key_id: akid.to_vec(),
+                secret,
+                commit_id: commit,
+            })),
+        }),
+        audit: audit_none(),
+    };
+    let ok = done(vec![0x61; 16], AKID, vec![0x5E; 30], vec![0x77; 16]);
+    assert!(validate_completed(&ok, TargetKind::Principal, &[]).is_ok());
+    // SEAM-08 INV-RPC-19: Debug never shows the access key ID or a secret byte
+    let shown = format!("{ok:?}");
+    assert!(
+        !shown.contains("NXABC") && !shown.contains("94, 94") && shown.contains("secret_len: 30"),
+        "{shown}"
+    );
+    let refused =
+        |c: Completed, k: TargetKind| validate_completed(&c, k, &[]).map_err(ExecError::name);
+    for (c, want) in [
+        (
+            done(vec![0x61; 16], AKID, vec![0x5E; 29], vec![0x77; 16]),
+            "Length",
+        ),
+        (
+            done(vec![0x61; 16], AKID, vec![0x5E; 31], vec![0x77; 16]),
+            "Length",
+        ),
+        (
+            done(
+                vec![0x61; 16],
+                b"NXABCDEFGHIJKLMNOP2",
+                vec![0x5E; 30],
+                vec![0x77; 16],
+            ),
+            "Length",
+        ),
+        (
+            done(
+                vec![0x61; 16],
+                b"AKIDEFGHIJKLMNOP2345",
+                vec![0x5E; 30],
+                vec![0x77; 16],
+            ),
+            "Inconsistent",
+        ),
+        (
+            done(
+                vec![0x61; 16],
+                b"NXabcdefghijklmnop27",
+                vec![0x5E; 30],
+                vec![0x77; 16],
+            ),
+            "Inconsistent",
+        ),
+        (
+            done(
+                vec![0x61; 16],
+                b"NXABCDEFGHIJKLMNOP18",
+                vec![0x5E; 30],
+                vec![0x77; 16],
+            ),
+            "Inconsistent",
+        ),
+        (
+            done(vec![0; 16], AKID, vec![0x5E; 30], vec![0x77; 16]),
+            "BadId",
+        ),
+        (done(vec![0x61; 16], AKID, vec![0x5E; 30], vec![]), "BadId"),
+    ] {
+        assert_eq!(refused(c, TargetKind::Principal), Err(want));
+    }
+    let bucket_done = Completed {
+        outcome: Some(Outcome {
+            kind: Some(outcome::Kind::Bucket(BucketDone {
+                bucket: vec![0x66; 16],
+                commit_id: vec![0x77; 16],
+            })),
+        }),
+        audit: audit_none(),
+    };
+    assert_eq!(
+        refused(bucket_done, TargetKind::Principal),
+        Err("BodyMismatch")
+    );
+    assert_eq!(refused(ok, TargetKind::Bucket), Err("BodyMismatch"));
+}
+
 /// `Dispatch.policy_guards` (0.14, §3.28 "The policy guard set"). The bounds are the contract's literals (32 pairs,
 /// 33,668 bytes), never the constants under test.
 #[test]

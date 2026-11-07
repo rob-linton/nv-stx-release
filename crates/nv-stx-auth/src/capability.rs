@@ -1053,6 +1053,12 @@ pub enum BucketAdminTarget {
         /// The bucket.
         bucket: BucketId,
     },
+    /// (S1.14 task 3, pilot allocation: wire tag 3, no payload; the SEAM-14 §3.15 row is owed in lane nv-stx's docs
+    /// PR) `CreateTenantPrincipal` (operation 55) in the binding's namespace. It names nothing else: storage mints the
+    /// principal, the credential, the access key ID and the secret, so the request can name none of them. Kind 13 is
+    /// the narrowest existing kind: an owner-only administrative write on the namespace target with no object,
+    /// generation or byte range, exactly CreateBucket's shape (SEAM-14 OD-AUZ-30).
+    CreatePrincipal,
 }
 
 impl core::fmt::Debug for BucketAdminTarget {
@@ -1061,6 +1067,7 @@ impl core::fmt::Debug for BucketAdminTarget {
         match self {
             Self::Create { name } => write!(f, "Create(<name len={}>)", name.len()),
             Self::Delete { bucket } => f.debug_tuple("Delete").field(bucket).finish(),
+            Self::CreatePrincipal => f.write_str("CreatePrincipal"),
         }
     }
 }
@@ -1104,6 +1111,7 @@ impl BucketAdminBinding {
                 w.u8(2);
                 bucket.encode(w);
             }
+            BucketAdminTarget::CreatePrincipal => w.u8(3),
         }
         self.operation.encode(w);
         self.worker.encode(w);
@@ -1129,6 +1137,7 @@ impl BucketAdminBinding {
             2 => BucketAdminTarget::Delete {
                 bucket: BucketId::decode(r).map_err(dm)?,
             },
+            3 => BucketAdminTarget::CreatePrincipal,
             _ => return Err(invalid()),
         };
         Ok(Self {

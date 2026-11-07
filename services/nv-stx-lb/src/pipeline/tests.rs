@@ -245,6 +245,7 @@ fn pipeline(
         endpoints: dir,
         clock: clock.then(|| BedClock::admit("dev-bed", node()).expect("the bed clock")),
         meta: MetaClient::new(client),
+        policy_cache: authz::PolicyCache::default(),
         keys: LbSigningKeyProvider::new(authn::CacheOnly, BoottimeClock),
         config_generation: NonZeroU64::new(3).unwrap(),
         cluster: nv_stx_types::id::ClusterId::from_bytes([0x5C; 16]).unwrap(),
@@ -309,8 +310,7 @@ fn answers_probed(
         for (sni, head) in reqs {
             let deadline = Deadline::after(Instant::now(), Duration::from_secs(5));
             out.push(
-                p.answer(&facts(sni), &head, mint(), deadline, false, &mut conn)
-                    .await,
+                Box::pin(p.answer(&facts(sni), &head, mint(), deadline, false, &mut conn)).await,
             );
         }
         let probed = Probed {
@@ -888,6 +888,155 @@ fn ct_s3_50_fetch_owner_names_the_bucket_owner_and_never_to_another_tenant() {
     );
 }
 
+/// WP-D3-02 task 7: ListObjectVersions is authorized as `s3:ListBucketVersions` on the bucket. DENY: another principal
+/// of the namespace is refused 403, and the owner's key of another namespace is never answered 200; neither reaches
+/// `ListObjects`. PRESERVE: the owner's page is served over the head scan, each head the `null`, latest version, naming
+/// the bucket's owner.
+#[test]
+fn list_object_versions_a_non_owner_is_denied_and_the_owner_lists_null_versions() {
+    let lv = |akid, secret| signed_query_at("GET", NAME, "/own", "versions", &[], akid, secret, 0);
+    let mut d = world();
+    d.list_entry = true;
+    let (a, d, p) = answers_probed(
+        "p-versions",
+        d,
+        directory(NAME),
+        true,
+        vec![
+            (NAME, lv(OTHER_KEY, OTHER_SECRET)),
+            (NAME, lv(FOREIGN_KEY, SECRET)),
+            (NAME, lv(OWNER_KEY, SECRET)),
+        ],
+    );
+    assert!(p.authorities > 0, "the probe built an authority");
+    assert_refused(&a[0], 403, "AccessDenied", "a non-owner ListObjectVersions");
+    assert_eq!(a[0].code, auz::AUZ_DENIED);
+    assert_ne!(a[1].response.status, 200, "the owner's key of namespace B");
+    let body = String::from_utf8(a[2].response.body.clone()).unwrap();
+    assert_eq!(
+        (a[2].response.status, a[2].stage, a[2].op),
+        (200, Stage::Served, Some(S3OperationId::ListObjectVersions)),
+        "{body}"
+    );
+    let owner = PrincipalId::from_bytes(OWNER).unwrap().to_string();
+    assert!(
+        body.contains(&format!(
+            "<Version><Key>{}</Key><VersionId>null</VersionId><IsLatest>true</IsLatest>",
+            double::LIST_ENTRY_KEY
+        )) && body.contains(&format!(
+            "<Owner><ID>{owner}</ID></Owner><StorageClass>STANDARD</StorageClass></Version>"
+        )) && body.contains("<IsTruncated>false</IsTruncated>"),
+        "{body}"
+    );
+    assert_eq!(
+        d.calls(double::LIST_OBJECTS),
+        1,
+        "only the owner's listing reaches ListObjects"
+    );
+}
+
+fn list_answer(
+    keys: &[&str],
+    prefixes: &[&str],
+    next: Option<&[u8]>,
+) -> nv_stx_metadata::lb_adapter::ListObjectsAnswer {
+    nv_stx_metadata::lb_adapter::ListObjectsAnswer {
+        entries: keys
+            .iter()
+            .map(|k| nv_stx_metadata::lb_adapter::ListEntry {
+                key: k.as_bytes().to_vec(),
+                logical_length: 5,
+                etag: double::PLAN_ETAG.as_bytes().to_vec(),
+                last_modified_ms: 1_762_000_000_000,
+            })
+            .collect(),
+        common_prefixes: prefixes.iter().map(|p| p.as_bytes().to_vec()).collect(),
+        is_truncated: next.is_some(),
+        next_continuation: next.map(<[u8]>::to_vec),
+    }
+}
+
+/// ListObjectVersions paging: the client's `key-marker` is `start_after`; a common prefix at or before it (returned on
+/// the client's previous page) is dropped; a truncated page left empty is continued with CP-019's own token, which
+/// never reaches the client; the next markers name the last returned version.
+#[test]
+fn list_object_versions_resumes_after_the_key_marker_and_continues_an_empty_page() {
+    let d = world();
+    *d.list_script.lock().unwrap() = vec![
+        list_answer(&[], &["a/"], Some(b"t1")),
+        list_answer(&["b"], &[], Some(b"t2")),
+    ];
+    let q = "delimiter=%2F&key-marker=a%2Fb&max-keys=1&version-id-marker=null&versions";
+    let (a, d, p) = one_probed(
+        "p-versions-page",
+        d,
+        signed_query_at("GET", NAME, "/own", q, &[], OWNER_KEY, SECRET, 0),
+    );
+    assert!(p.authorities > 0, "the probe built an authority");
+    let body = String::from_utf8(a.response.body.clone()).unwrap();
+    assert_eq!((a.response.status, a.stage), (200, Stage::Served), "{body}");
+    assert!(
+        body.contains(
+            "<KeyMarker>a/b</KeyMarker><VersionIdMarker>null</VersionIdMarker><NextKeyMarker>b</NextKeyMarker><NextVersionIdMarker>null</NextVersionIdMarker>"
+        ) && body.contains("<IsTruncated>true</IsTruncated><Version><Key>b</Key>")
+            && !body.contains("<CommonPrefixes>")
+            && !body.contains("t1")
+            && !body.contains("t2"),
+        "{body}"
+    );
+    assert_eq!(
+        *d.list_requests.lock().unwrap(),
+        vec![
+            (b"a/b".to_vec(), None),
+            (b"a/b".to_vec(), Some(b"t1".to_vec()))
+        ]
+    );
+}
+
+/// SEAM-07 OD-S3-27: a run of empty truncated pages stops at the hard budget, `503` with
+/// `S3_LIST_SCAN_BUDGET_EXHAUSTED`, never an empty `200` that claims more; and a malformed `version-id-marker` is
+/// `400 InvalidArgument` before any metadata call.
+#[test]
+fn list_object_versions_stops_at_the_scan_budget_and_refuses_a_malformed_marker_first() {
+    let d = world();
+    *d.list_script.lock().unwrap() = (0..list::VERSIONS_CALLS)
+        .map(|_| list_answer(&[], &[], Some(b"t")))
+        .collect();
+    let (a, d, _) = one_probed(
+        "p-versions-budget",
+        d,
+        signed_query_at("GET", NAME, "/own", "versions", &[], OWNER_KEY, SECRET, 0),
+    );
+    assert_refused(&a, 503, "SlowDown", "an exhausted versions scan");
+    assert_eq!(a.code, nv_stx_errors::s3::S3_LIST_SCAN_BUDGET_EXHAUSTED);
+    assert_eq!(
+        d.calls(double::LIST_OBJECTS),
+        usize::try_from(list::VERSIONS_CALLS).unwrap()
+    );
+    let (a, d, _) = one_probed(
+        "p-versions-bad-marker",
+        world(),
+        signed_query_at(
+            "GET",
+            NAME,
+            "/own",
+            "key-marker=k&version-id-marker=nope&versions",
+            &[],
+            OWNER_KEY,
+            SECRET,
+            0,
+        ),
+    );
+    assert_refused(&a, 400, "InvalidArgument", "a malformed version-id-marker");
+    assert_eq!(a.stage, Stage::Parse);
+    assert_eq!(d.calls(double::LIST_OBJECTS), 0);
+    assert_eq!(
+        d.calls(double::LOOKUP_CREDENTIAL),
+        0,
+        "refused before any lookup"
+    );
+}
+
 /// The owner's LIST past authorization. With an authority (`from_s3` built one: the principal's facts are served,
 /// #738) it is one C2 `ListObjects` and a served `200` `ListBucketResult` (the double's empty page); without one, the
 /// not-ready `503` and no `ListObjects` call. The probe, not the answer, decides which applies.
@@ -1116,6 +1265,637 @@ fn create_bucket_is_allowed_to_the_namespace_owner_only() {
     let (a, _) = one("p-mb-noowner", d, create_bucket(OWNER_KEY, SECRET));
     assert_refused(&a, 403, "AccessDenied", "no namespace owner answered");
     assert_eq!(a.stage, Stage::Authz);
+}
+
+/// A signed CreateTenantPrincipal (`POST /?x-nv-stx-principals`, no body).
+fn create_principal(akid: &str, secret: &str) -> Vec<u8> {
+    signed_query_at(
+        "POST",
+        NAME,
+        "/",
+        "x-nv-stx-principals",
+        &[("content-length", "0")],
+        akid,
+        secret,
+        0,
+    )
+}
+
+/// S1.14 task 3 (SEAM-14 OD-AUZ-30): `nvstx:CreateTenantPrincipal` on the namespace target, as CreateBucket.
+/// PRESERVE: the namespace owner's create passes the decision and the kernel's acceptance (with no EXEC client, the
+/// authorized 503), after one namespace read naming no bucket.
+/// DENY: a member who is not the namespace owner, a restricted key of the owner, and any caller when the read answered
+/// no owner are refused 403 `AUZ_DENIED` at authorization; namespace B's key never authenticates on A's endpoint. Each
+/// refusal's rendered error (status, headers, body) carries no `SecretAccessKey` and no `<AccessKeyId>`, and storage is
+/// never dispatched: refused at `Stage::Authz`, before the EXEC check, and the only META calls are the credential lookup
+/// and the namespace read, so nothing is minted or written (SEAM-07 owner nv-stx8's added assertion).
+#[test]
+fn create_tenant_principal_is_allowed_to_the_namespace_owner_only() {
+    let mut d = world();
+    d.namespace_owner = Some(Some(OWNER));
+    let (a, d) = answers(
+        "p-ctp",
+        d,
+        directory(NAME),
+        true,
+        vec![
+            (NAME, create_principal(OWNER_KEY, SECRET)),
+            (NAME, create_principal(OTHER_KEY, OTHER_SECRET)),
+            (NAME, create_principal(GET_ONLY_KEY, SECRET)),
+            (NAME, create_principal(FOREIGN_KEY, SECRET)),
+        ],
+    );
+    assert_eq!(
+        (a[0].response.status, a[0].stage, a[0].code, a[0].op),
+        (
+            503,
+            Stage::Authorized,
+            dep::DEP_NOT_READY.into(),
+            Some(S3OperationId::CreateTenantPrincipal)
+        ),
+        "PRESERVE the namespace owner: accepted, got {:?}",
+        a[0].code.name()
+    );
+    let no_credential_in = |x: &Answer, what: &str| {
+        let body = String::from_utf8_lossy(&x.response.body).into_owned();
+        assert!(
+            !body.contains("SecretAccessKey") && !body.contains("<AccessKeyId>"),
+            "{what}: {body}"
+        );
+        for (n, v) in &x.response.headers {
+            assert!(
+                !v.contains("SecretAccessKey")
+                    && !v.contains("<AccessKeyId>")
+                    && !v.starts_with("NX"),
+                "{what}: header {n}"
+            );
+        }
+        assert_ne!(
+            x.response.header("cache-control"),
+            Some("no-store"),
+            "{what}"
+        );
+    };
+    for (x, what) in a[1..3].iter().zip([
+        "a member who is not the owner",
+        "the owner's restricted key",
+    ]) {
+        assert_refused(x, 403, "AccessDenied", what);
+        assert_eq!(x.code, auz::AUZ_DENIED, "{what}");
+        assert_eq!(x.stage, Stage::Authz, "{what}");
+        no_credential_in(x, what);
+    }
+    // SEAM-07 INV-S3-03: namespace B's key on A's endpoint is an unknown key there
+    assert_refused(&a[3], 403, "InvalidAccessKeyId", "a key of namespace B");
+    assert_eq!(a[3].code, auz::AUZ_CREDENTIAL_UNKNOWN);
+    no_credential_in(&a[3], "a key of namespace B");
+    no_credential_in(&a[0], "the owner's not-ready 503");
+    assert!(
+        d.namespaces().iter().all(|n| n.as_slice() == A),
+        "every envelope carries the endpoint's namespace"
+    );
+    // storage never dispatched and nothing written: the only META calls are reads
+    assert!(
+        d.seen
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|(m, _)| matches!(*m, double::LOOKUP_CREDENTIAL | double::READ_POLICY_STATE)),
+        "a principal create's refusal reaches no other call"
+    );
+    use nv_stx_types::PolicyGuardKey as K;
+    let keys = d.policy_keys.lock().unwrap();
+    assert!(
+        keys.iter()
+            .all(|k| !k.iter().any(|k| matches!(k, K::BucketPolicy { .. }))),
+        "a principal create's read names no bucket: {keys:?}"
+    );
+    drop(keys);
+    // no owner answered: nobody is the owner (SEAM-14 INV-AUZ-62: an absent owner never matches)
+    let mut d = world();
+    d.namespace_owner = Some(None);
+    let (a, _) = one("p-ctp-noowner", d, create_principal(OWNER_KEY, SECRET));
+    assert_refused(&a, 403, "AccessDenied", "no namespace owner answered");
+    assert_eq!((a.stage, a.code), (Stage::Authz, auz::AUZ_DENIED.into()));
+    no_credential_in(&a, "no namespace owner answered");
+    // a body, a bucket path or an extra parameter never reaches a lookup (CP-021's `create_principal_args`/classifier)
+    let with_body = signed_query_at(
+        "POST",
+        NAME,
+        "/",
+        "x-nv-stx-principals",
+        &[("content-length", "3")],
+        OWNER_KEY,
+        SECRET,
+        0,
+    );
+    let (a, d) = one("p-ctp-body", world(), with_body);
+    assert_eq!((a.response.status, a.stage), (501, Stage::Parse));
+    assert!(d.seen.lock().unwrap().is_empty(), "no META call");
+}
+
+/// A test-only subscriber recording every event and span field at every level, TRACE included, on the thread it is
+/// the default of.
+#[derive(Default)]
+struct AllLog(std::sync::Mutex<Vec<String>>);
+
+struct AllFields(String);
+
+impl tracing::field::Visit for AllFields {
+    fn record_debug(&mut self, f: &tracing::field::Field, v: &dyn core::fmt::Debug) {
+        self.0.push_str(&format!("{}={v:?};", f.name()));
+    }
+}
+
+impl tracing::Subscriber for AllLog {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn max_level_hint(&self) -> Option<tracing::level_filters::LevelFilter> {
+        Some(tracing::level_filters::LevelFilter::TRACE)
+    }
+    fn new_span(&self, a: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        let mut f = AllFields(a.metadata().name().to_owned());
+        a.record(&mut f);
+        self.0.lock().unwrap().push(f.0);
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, r: &tracing::span::Record<'_>) {
+        let mut f = AllFields(String::new());
+        r.record(&mut f);
+        self.0.lock().unwrap().push(f.0);
+    }
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, e: &tracing::Event<'_>) {
+        let mut f = AllFields(String::new());
+        e.record(&mut f);
+        self.0.lock().unwrap().push(f.0);
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+/// S1.14 task 3, the KEYS test at the lb boundary (SEAM-07 INV-S3-39, XO ruling (a)): storage's `PrincipalDone`
+/// (synthetic bytes) rendered by `create_principal::render_created` under a TRACE-level capture.
+/// ALLOW: the one 2xx body carries the secret's text form exactly once, with the principal's canonical text and the
+/// access key ID, and `Cache-Control: no-store`. DENY: no header carries the secret or the access key ID, no captured
+/// line carries any spelling of the secret (raw bytes, hex, text) or the access key ID, and the response's `Debug` shows
+/// neither; a malformed outcome (a 29-byte secret, a lowercase access key ID) is `ERR_INTERNAL`, never a document.
+#[test]
+fn create_tenant_principal_renders_the_secret_once_and_logs_none_of_it() {
+    const AKID: &str = "NXSYNTHETICAAAAAAAAA";
+    let secret = [0x5E_u8; 30];
+    let principal = PrincipalId::from_bytes([0x61; 16]).unwrap();
+    let done = |secret: &[u8], akid: &str| nv_stx_rpc::proto::exec::PrincipalDone {
+        principal_id: principal.as_bytes().to_vec(),
+        access_key_id: akid.as_bytes().to_vec(),
+        secret: secret.to_vec(),
+        commit_id: vec![0x7C; 16],
+    };
+    let adapter = Cp021Adapter::new(ArtifactDigest([7; 32]), NonZeroU64::MIN);
+    let rid = mint();
+    let log = Arc::new(AllLog::default());
+    let (ok, short, lower) = tracing::subscriber::with_default(Arc::clone(&log), || {
+        tracing::callsite::rebuild_interest_cache();
+        (
+            super::create_principal::render_created(&adapter, &done(&secret, AKID), &rid),
+            super::create_principal::render_created(&adapter, &done(&secret[..29], AKID), &rid),
+            super::create_principal::render_created(
+                &adapter,
+                &done(&secret, "NXsyntheticaaaaaaaaa"),
+                &rid,
+            ),
+        )
+    });
+    let r = ok.expect("rendered");
+    let text = nv_stx_auth::s3cred::secret_text(&secret);
+    let text = core::str::from_utf8(&*text).unwrap().to_owned();
+    // ALLOW
+    assert_eq!(r.status, 200);
+    assert_eq!(r.header("cache-control"), Some("no-store"));
+    let body = core::str::from_utf8(&r.body).unwrap();
+    assert_eq!(body.matches(text.as_str()).count(), 1, "{}", body.len());
+    assert!(body.contains(&format!("<Principal>{}</Principal>", principal.to_text())));
+    assert!(body.contains(&format!("<AccessKeyId>{AKID}</AccessKeyId>")));
+    // DENY
+    for (n, v) in &r.headers {
+        assert!(
+            !v.contains(text.as_str()) && !v.contains(AKID),
+            "header {n}"
+        );
+    }
+    let hex: String = secret.iter().map(|b| format!("{b:02x}")).collect();
+    let raw = format!("{:?}", &secret[..]);
+    let raw = raw.trim_start_matches('[').trim_end_matches(']').to_owned();
+    let lines = log.0.lock().unwrap();
+    for leak in [text.as_str(), hex.as_str(), raw.as_str(), AKID] {
+        assert!(
+            lines.iter().all(|l| !l.contains(leak)),
+            "a captured line carries a secret spelling"
+        );
+        assert!(
+            !format!("{r:?}").contains(leak),
+            "Debug carries a secret spelling"
+        );
+    }
+    assert!(
+        !lines.is_empty(),
+        "the refusals' error events were captured"
+    );
+    for e in [short, lower] {
+        assert_eq!(e.expect_err("refused").error().code(), err::ERR_INTERNAL);
+    }
+}
+
+/// Every EXEC REQUEST envelope the acceptor received, in arrival order.
+type ExecSeen = Arc<std::sync::Mutex<Vec<nv_stx_rpc::proto::Envelope>>>;
+
+/// [`script`], also answering the EXEC service the way storage does (`nv-stx-storage` `exec/serve.rs`,
+/// `create_principal_with`): `ReserveCredits` gets SEAM-08's golden `response-credit-grant`, and a `Dispatch` gets an
+/// OK `Completed` holding `done` with `AuditEvidence { required: false }`. Any other EXEC request is refused with
+/// `ERR_UNSUPPORTED`. Every EXEC request is recorded in `seen`; META requests go to the double.
+fn principal_script(
+    s: &StorageId,
+    d: &Arc<Double>,
+    done: nv_stx_rpc::proto::exec::PrincipalDone,
+    seen: ExecSeen,
+) -> Script {
+    use nv_stx_rpc::proto::{self, exec as px};
+    use prost::Message as _;
+    let d = Arc::clone(d);
+    let mut sc = Script::meta(s, Vec::new());
+    sc.policy_state = true;
+    sc.responder = Some(Arc::new(
+        move |m: &crate::session::tests::acceptor::MetaSeen, _| {
+            let e = proto::Envelope::decode(m.envelope.as_slice()).expect("harness: an Envelope");
+            if e.service != nv_stx_rpc::exec::service::EXEC {
+                d.record_envelope(&m.request_id, &m.trace);
+                return d.respond(m.method, &m.namespace, &m.body);
+            }
+            let ok = |body| {
+                proto::ResponseEnvelope {
+                    status: nv_stx_rpc::status::RpcStatus::Ok.to_wire(),
+                    error: None,
+                    required: None,
+                    body: Some(body),
+                }
+                .encode_to_vec()
+            };
+            let answer = match &e.body {
+                Some(proto::envelope::Body::ReserveCredits(_)) => {
+                    crate::session::tests::acceptor::golden_exec("response-credit-grant")
+                }
+                Some(proto::envelope::Body::Dispatch(_)) => {
+                    ok(proto::response_envelope::Body::Completed(px::Completed {
+                        outcome: Some(px::Outcome {
+                            kind: Some(px::outcome::Kind::Principal(done.clone())),
+                        }),
+                        audit: Some(px::AuditEvidence {
+                            required: false,
+                            persisted: Vec::new(),
+                        }),
+                    }))
+                }
+                _ => proto::ResponseEnvelope {
+                    status: nv_stx_rpc::status::RpcStatus::Failed.to_wire(),
+                    error: Some(
+                        NvStxError::builder(err::ERR_UNSUPPORTED)
+                            .build()
+                            .to_status()
+                            .into(),
+                    ),
+                    required: None,
+                    body: None,
+                }
+                .encode_to_vec(),
+            };
+            seen.lock().unwrap().push(e);
+            answer
+        },
+    ));
+    sc
+}
+
+/// `needle` occurs in `hay` (byte search).
+fn holds(hay: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty() && hay.windows(needle.len()).any(|w| w == needle)
+}
+
+/// S1.14 task 3, PR-B2: CreateTenantPrincipal end to end through `Pipeline::answer` with a real EXEC client on a real
+/// storage session. The acceptor answers the EXEC service as storage does ([`principal_script`]), with synthetic
+/// `PrincipalDone` bytes. One fixture (one session) carries, in order, a non-owner's create, the namespace owner's create,
+/// and the non-owner's again.
+/// ALLOW: the owner gets 200 with `Cache-Control: no-store`. The body holds the access key ID, the principal's canonical
+/// text and the secret's 40-character text form exactly once (oracle: `nv_stx_auth::s3cred::secret_text` over the bytes
+/// served). Storage received exactly `ReserveCredits` and then one `Dispatch` for that request. The `Dispatch` passes the
+/// receiver's `validate_dispatch` as a `Principal` dispatch, with op 55 big-endian, target op `PRINCIPAL_OP_CREATE` and a
+/// non-empty capability. The capability verifies under `verify_bucket_admin` as kind 13 target `CreatePrincipal`,
+/// operation 55, for the owner. The holder's instance and device digest come from the acceptor's own values.
+/// DENY (keys): no response header and no byte written on the connection carries the secret text, the raw secret or the
+/// access key ID. The raw secret is nowhere in the framed response. No log line captured on the lb's thread carries a
+/// spelling of either. The same token is refused for CreateBucket's operation (2).
+/// DENY (authz): both non-owner creates are 403 `AccessDenied` (`AUZ_DENIED`, `Stage::Authz`) with neither value in
+/// them, and no EXEC request of theirs reached storage (no `ReserveCredits`, no `Dispatch`), so nothing was minted or
+/// written. Every META call of the run is a read.
+#[test]
+fn create_tenant_principal_relays_the_owners_create_and_dispatches_nothing_for_a_non_owner() {
+    use nv_stx_auth::capability::{
+        BucketAdminTarget, BucketBodyClaim, BucketCurrencyCheck, BucketRequestFacts, CapHeader,
+        HolderContext, SeenTable, device_context_digest, verify_bucket_admin,
+    };
+    use nv_stx_rpc::proto::{self, exec as px};
+    use nv_stx_types::context::OperationCode;
+    use nv_stx_types::id::{AdmissionId, InstanceId, ScopedCapabilityId};
+    use nv_stx_types::topology::InstanceRef;
+
+    struct Current;
+    impl BucketCurrencyCheck for Current {
+        fn is_current(
+            &self,
+            _: &CapHeader,
+            _: &BucketBodyClaim,
+        ) -> Result<bool, nv_stx_auth::error::AuthError> {
+            Ok(true)
+        }
+        fn is_revoked(
+            &self,
+            _: &ScopedCapabilityId,
+        ) -> Result<bool, nv_stx_auth::error::AuthError> {
+            Ok(false)
+        }
+    }
+
+    const AKID: &str = "NXE2ETESTPRINCIPALAB";
+    // synthetic and non-uniform, every byte >= 0x80, so it can never occur by chance in ASCII text
+    let secret: [u8; 30] =
+        core::array::from_fn(|i| u8::try_from(i).unwrap().wrapping_mul(37) | 0x80);
+    let principal = PrincipalId::from_bytes([0x64; 16]).unwrap();
+    let done = px::PrincipalDone {
+        principal_id: principal.as_bytes().to_vec(),
+        access_key_id: AKID.as_bytes().to_vec(),
+        secret: secret.to_vec(),
+        commit_id: vec![0x7D; 16],
+    };
+    let text = nv_stx_auth::s3cred::secret_text(&secret);
+    let text = core::str::from_utf8(&*text).unwrap().to_owned();
+    assert_eq!(text.len(), 40);
+    // harness: the golden grant is an OK CreditGrant that `validate_credit_grant` accepts
+    {
+        use prost::Message as _;
+        let g = proto::ResponseEnvelope::decode(
+            crate::session::tests::acceptor::golden_exec("response-credit-grant").as_slice(),
+        )
+        .unwrap();
+        assert_eq!(g.status, nv_stx_rpc::status::RpcStatus::Ok.to_wire());
+        let Some(proto::response_envelope::Body::CreditGrant(cg)) = &g.body else {
+            panic!("harness: the golden grant holds a CreditGrant");
+        };
+        nv_stx_rpc::exec::validate_credit_grant(cg).expect("harness: a valid grant");
+    }
+
+    let mut w = world();
+    w.namespace_owner = Some(Some(OWNER));
+    let d = Arc::new(w);
+    let seen: ExecSeen = Arc::default();
+    let (c, storage) = case("p-ctp-e2e");
+    // the holder as the acceptor presents it: its HELLO_ACK instance ([0x1D; 16], generation 1) and its decision's keys
+    // 7, 30 and 33, rebuilt by the shared fixture writer (not the lb's reading of them)
+    let decision = crate::session::tests::acceptor::storage_decision(
+        storage.spki_sha256,
+        &c.bed.member,
+        c.now_ms,
+        crate::session::tests::acceptor::ROLE_STORAGE,
+    );
+    let device = device_context_digest(
+        &NodeId::from_bytes(decision.common.node_id).unwrap(),
+        &AdmissionId::from_bytes(decision.service.as_ref().unwrap().device_decision.0).unwrap(),
+        &storage.spki_sha256,
+    );
+    let sc = principal_script(&storage, &d, done, Arc::clone(&seen));
+    let (rid_other, rid_owner, rid_other2) = (mint(), mint(), mint());
+    let reqs = vec![
+        (rid_other, create_principal(OTHER_KEY, OTHER_SECRET)),
+        (rid_owner, create_principal(OWNER_KEY, SECRET)),
+        (rid_other2, create_principal(OTHER_KEY, OTHER_SECRET)),
+    ];
+    let seen_in = Arc::clone(&seen);
+    let log = Arc::new(AllLog::default());
+    let ((a, written, verdicts), held, _) =
+        tracing::subscriber::with_default(Arc::clone(&log), || {
+            tracing::callsite::rebuild_interest_cache();
+            crate::session::tests::with_exec_streams(&c, storage, sc, async move |client, peer| {
+                let mut p = pipeline(directory(NAME), true, client.clone());
+                p.exec =
+                    super::exec::ExecPool::new(vec![super::exec::ExecClient::new(client, peer)]);
+                assert!(p.exec.is_some(), "harness: an EXEC pool");
+                let mut out = Vec::new();
+                let mut conn = tokio::io::join(tokio::io::empty(), Vec::new());
+                for (rid, head) in reqs {
+                    let deadline = Deadline::after(Instant::now(), Duration::from_secs(5));
+                    out.push(
+                        Box::pin(p.answer(&facts(NAME), &head, rid, deadline, false, &mut conn))
+                            .await,
+                    );
+                }
+                // the owner's Dispatch capability, verified as storage's kernel would (SEAM-14 §3.15 steps 1-7)
+                let token = seen_in
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .find_map(|e| match &e.body {
+                        Some(proto::envelope::Body::Dispatch(x)) => Some(x.capability.clone()),
+                        _ => None,
+                    })
+                    .unwrap_or_default();
+                let picked = p.exec.as_ref().unwrap().pick();
+                let verify = |operation: u16| {
+                    verify_bucket_admin(
+                        &token,
+                        &HolderContext {
+                            key: &picked.peer().cap_key,
+                            instance: InstanceRef {
+                                id: InstanceId::from_bytes([0x1D; 16]).unwrap(),
+                                generation: nv_stx_types::generation::InstanceGeneration::new(1)
+                                    .unwrap(),
+                            },
+                            device_context_digest: device,
+                            now_ns: 1_000,
+                            trusted_now_ms: None,
+                        },
+                        &BucketRequestFacts {
+                            scope: &NamespaceScope {
+                                tenant: TenantId::from_bytes(T).unwrap(),
+                                namespace: NamespaceId::from_bytes(A).unwrap(),
+                            },
+                            target: &BucketAdminTarget::CreatePrincipal,
+                            operation: OperationCode(operation),
+                        },
+                        &Current,
+                        &mut SeenTable::new(8),
+                    )
+                    .map(|v| (v.header().kind, v.body().principal))
+                    .map_err(|r| r.error)
+                };
+                let verdicts = (verify(55), verify(2));
+                drop(picked);
+                (out, conn.into_inner().1, verdicts)
+            })
+        });
+    assert_eq!(held, crate::session::Held::Stopped, "the session stayed up");
+
+    // ALLOW: the owner's create
+    let owner = &a[1];
+    assert_eq!(
+        (
+            owner.response.status,
+            owner.stage,
+            owner.code.error(),
+            owner.op
+        ),
+        (
+            200,
+            Stage::Served,
+            None,
+            Some(S3OperationId::CreateTenantPrincipal)
+        ),
+        "PRESERVE the namespace owner: served, got {:?} {}",
+        owner.code.name(),
+        s3_code(owner)
+    );
+    assert_eq!(owner.response.header("cache-control"), Some("no-store"));
+    let body = core::str::from_utf8(&owner.response.body).unwrap();
+    assert_eq!(
+        body.matches(text.as_str()).count(),
+        1,
+        "the secret's text once"
+    );
+    assert!(body.contains(&format!("<AccessKeyId>{AKID}</AccessKeyId>")));
+    assert!(body.contains(&format!("<Principal>{}</Principal>", principal.to_text())));
+    // storage saw exactly ReserveCredits then one Dispatch, all for the owner's request
+    let seen = seen.lock().unwrap();
+    let of = |rid: &RequestId| {
+        seen.iter()
+            .filter(|e| {
+                e.ids
+                    .as_ref()
+                    .is_some_and(|i| i.request_id == rid.as_bytes())
+            })
+            .collect::<Vec<_>>()
+    };
+    let mine = of(&rid_owner);
+    assert_eq!(
+        mine.iter().map(|e| e.method).collect::<Vec<_>>(),
+        vec![
+            nv_stx_rpc::exec::method::RESERVE_CREDITS,
+            nv_stx_rpc::exec::method::DISPATCH
+        ],
+        "the owner's create: one reservation, one Dispatch"
+    );
+    assert_eq!(seen.len(), 2, "no other EXEC request reached storage");
+    let dispatch = mine[1];
+    let Some(proto::envelope::Body::Dispatch(x)) = &dispatch.body else {
+        panic!("the second EXEC request is a Dispatch");
+    };
+    assert_eq!(
+        nv_stx_rpc::exec::validate_dispatch(
+            x,
+            dispatch.ids.as_ref().unwrap(),
+            dispatch.scope.as_ref().unwrap()
+        ),
+        Ok(nv_stx_rpc::exec::TargetKind::Principal),
+        "the receiver's structural rules"
+    );
+    assert_eq!(x.op, vec![0x00, 55], "op is S3OperationId 55, big-endian");
+    assert_eq!(
+        x.target.as_ref().and_then(|t| t.kind.clone()),
+        Some(px::target_identity::Kind::Principal(px::PrincipalTarget {
+            op: px::PRINCIPAL_OP_CREATE
+        }))
+    );
+    assert!(!x.capability.is_empty() && x.capability_id.len() == 16);
+    assert_eq!(dispatch.scope.as_ref().unwrap().namespace, A.to_vec());
+    let (ok, other_op) = verdicts;
+    assert_eq!(
+        ok,
+        Ok((
+            nv_stx_auth::capability::CapKind::BucketAdmin,
+            PrincipalId::from_bytes(OWNER).unwrap()
+        )),
+        "kind 13, target CreatePrincipal, operation 55, the owner"
+    );
+    assert!(
+        other_op.is_err(),
+        "DENY the same token for CreateBucket's operation"
+    );
+
+    // DENY (keys): nothing outside the body carries the secret or the access key ID
+    let frame = render::frame(&owner.response, owner.head_only, !owner.keep_alive);
+    let head_end = frame
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("a framed head");
+    let head = &frame[..head_end];
+    for (what, leak) in [
+        ("the secret's text", text.as_bytes()),
+        ("the raw secret", &secret[..]),
+        ("the access key ID", AKID.as_bytes()),
+    ] {
+        assert!(!holds(head, leak), "a response header carries {what}");
+        assert!(
+            !holds(&written, leak),
+            "the connection was written {what} outside the response"
+        );
+    }
+    assert!(
+        !holds(&frame, &secret),
+        "the raw secret is nowhere in the response"
+    );
+    let hex: String = secret.iter().map(|b| format!("{b:02x}")).collect();
+    let raw = format!("{:?}", &secret[..]);
+    let raw = raw.trim_start_matches('[').trim_end_matches(']').to_owned();
+    let lines = log.0.lock().unwrap();
+    assert!(!lines.is_empty(), "harness: the lb's events were captured");
+    for leak in [text.as_str(), hex.as_str(), raw.as_str(), AKID] {
+        assert!(
+            lines.iter().all(|l| !l.contains(leak)),
+            "a captured line carries a secret spelling"
+        );
+    }
+    drop(lines);
+
+    // DENY (authz): the non-owner, before and after the owner's create, on the same session
+    for (x, rid, what) in [
+        (&a[0], &rid_other, "a non-owner before the owner's create"),
+        (&a[2], &rid_other2, "a non-owner after the owner's create"),
+    ] {
+        assert_refused(x, 403, "AccessDenied", what);
+        assert_eq!(
+            (x.stage, x.code),
+            (Stage::Authz, auz::AUZ_DENIED.into()),
+            "{what}"
+        );
+        assert_ne!(
+            x.response.header("cache-control"),
+            Some("no-store"),
+            "{what}"
+        );
+        assert!(
+            !holds(&x.response.body, text.as_bytes()) && !holds(&x.response.body, AKID.as_bytes())
+        );
+        assert!(
+            of(rid).is_empty(),
+            "{what}: no ReserveCredits and no Dispatch reached storage"
+        );
+    }
+    drop(seen);
+    assert!(
+        d.seen
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|(m, _)| matches!(*m, double::LOOKUP_CREDENTIAL | double::READ_POLICY_STATE)),
+        "every META call is a read: the create's write went over EXEC only"
+    );
 }
 
 /// CreateBucket's own checks run before any lookup (SEAM-07 §3.8 row 2, CP-021's `create_bucket_args`): a name
@@ -1361,6 +2141,191 @@ fn ct_s3_50_head_a_non_owner_is_denied_and_the_owner_is_authorized() {
     let (a, d) = one("p-head-owner-ok", world().serving_plan(), own);
     assert_head_served(&a, "PRESERVE the owner's HEAD");
     assert_eq!(d.calls(double::RESOLVE_READ), 1, "one ResolveRead");
+}
+
+/// D37 policy cache, PRESERVE: repeated GetObject/HeadObject decisions reuse read #2's answer. Three owner HEADs on
+/// one pipeline are all served with the first request's two `ReadPolicyState` calls only, each still through its own
+/// ResolveRead (the recheck). Tenancy: another principal's HEAD of the same bucket never sees that answer: it makes
+/// its own reads and is denied.
+#[test]
+fn policy_cache_serves_repeated_heads_from_one_read_and_never_another_principal() {
+    let own = || signed("HEAD", "/own/k", &[]);
+    let other = signed_at("HEAD", NAME, "/own/k", &[], OTHER_KEY, OTHER_SECRET, 0);
+    let (a, d) = answers(
+        "p-policy-cache-hit",
+        world().serving_plan(),
+        directory(NAME),
+        true,
+        vec![(NAME, own()), (NAME, own()), (NAME, own()), (NAME, other)],
+    );
+    for (i, x) in a.iter().take(3).enumerate() {
+        assert_head_served(x, &format!("PRESERVE owner HEAD {i}"));
+    }
+    assert_eq!(
+        (a[3].response.status, a[3].code, a[3].head_only),
+        (403, auz::AUZ_DENIED.into(), true),
+        "DENY the other principal's HEAD"
+    );
+    assert_eq!(
+        d.calls(double::READ_POLICY_STATE),
+        4,
+        "the owner's two reads once, the other principal's two"
+    );
+    assert_eq!(
+        d.calls(double::RESOLVE_READ),
+        3,
+        "every served HEAD resolved"
+    );
+}
+
+/// D37 policy cache, DENY: a decision from a cached answer whose ResolveRead finds a guard or the policy generation
+/// moved is never served on that answer. It is decided once more on a fresh read, and that decision refuses: the
+/// bucket's owner changed, so the owner's second HEAD is 403, with no second ResolveRead.
+#[test]
+fn policy_cache_moved_policy_is_redecided_and_the_fresh_decision_refuses() {
+    let own = || signed("HEAD", "/own/k", &[]);
+    let mut d = world().serving_plan();
+    d.resolve_refusals = vec![(1, auz::AUZ_POLICY_CHANGED)];
+    // the re-decision's read #2 (the 4th ReadPolicyState) answers the bucket owned by another principal
+    d.tweaks = vec![(3, double::Tweak::Owner(OTHER))];
+    let (a, d) = answers(
+        "p-policy-cache-moved-deny",
+        d,
+        directory(NAME),
+        true,
+        vec![(NAME, own()), (NAME, own())],
+    );
+    assert_head_served(&a[0], "PRESERVE the first HEAD");
+    assert_eq!(
+        (a[1].response.status, a[1].code, a[1].head_only),
+        (403, auz::AUZ_DENIED.into(), true),
+        "DENY: the fresh decision refuses"
+    );
+    assert_eq!(
+        d.calls(double::READ_POLICY_STATE),
+        4,
+        "two reads, none for the cached decision, two for the re-decision"
+    );
+    assert_eq!(
+        d.calls(double::RESOLVE_READ),
+        2,
+        "the refused re-decision never resolves"
+    );
+}
+
+/// D37 policy cache, a refusal from a cached answer is never final. The first HEAD's read answers the bucket owned by
+/// another principal: DENY, 403. The policy then moves back to the owner: the second HEAD's cached answer still
+/// refuses, so the slot is dropped and the fresh decision serves it (PRESERVE); the third HEAD is served from that
+/// fresh answer with no further read.
+#[test]
+fn policy_cache_refusal_from_a_cached_answer_is_decided_again_on_a_fresh_read() {
+    let own = || signed("HEAD", "/own/k", &[]);
+    let mut d = world().serving_plan();
+    d.tweaks = vec![(1, double::Tweak::Owner(OTHER))];
+    let (a, d) = answers(
+        "p-policy-cache-refusal-redecided",
+        d,
+        directory(NAME),
+        true,
+        vec![(NAME, own()), (NAME, own()), (NAME, own())],
+    );
+    assert_eq!(
+        (a[0].response.status, a[0].code, a[0].head_only),
+        (403, auz::AUZ_DENIED.into(), true),
+        "DENY the HEAD decided while another principal owned the bucket"
+    );
+    assert_head_served(&a[1], "PRESERVE: the fresh decision allows");
+    assert_head_served(&a[2], "PRESERVE: served from the fresh answer");
+    assert_eq!(
+        d.calls(double::READ_POLICY_STATE),
+        4,
+        "two reads for the refused HEAD, two for the second HEAD's fresh decision, none for the third"
+    );
+    assert_eq!(
+        d.calls(double::RESOLVE_READ),
+        2,
+        "only the served HEADs resolved"
+    );
+}
+
+/// D37 policy cache, PRESERVE after a change: a cached decision whose ResolveRead finds the policy moved, but whose
+/// fresh decision still allows, is served (never a 503 for a change that does not concern it), and the fresh answer
+/// is kept: the third HEAD is served from it with no further read.
+#[test]
+fn policy_cache_moved_but_still_allowed_is_served_after_the_redecision() {
+    let own = || signed("HEAD", "/own/k", &[]);
+    let mut d = world().serving_plan();
+    d.resolve_refusals = vec![(1, auz::AUZ_POLICY_CHANGED)];
+    let (a, d) = answers(
+        "p-policy-cache-moved-allow",
+        d,
+        directory(NAME),
+        true,
+        vec![(NAME, own()), (NAME, own()), (NAME, own())],
+    );
+    for (i, x) in a.iter().enumerate() {
+        assert_head_served(x, &format!("PRESERVE HEAD {i}"));
+    }
+    assert_eq!(
+        d.calls(double::READ_POLICY_STATE),
+        4,
+        "two reads, two for the re-decision, none for the third HEAD"
+    );
+    assert_eq!(
+        d.calls(double::RESOLVE_READ),
+        4,
+        "the second HEAD resolved twice (refused, then on its fresh decision)"
+    );
+}
+
+/// The cache's own rules: an answer older than [`authz::POLICY_CACHE_TTL`] is never used; another credential
+/// generation, endpoint generation or bucket name is another slot; an answer without a bucket is never kept.
+#[test]
+fn policy_cache_ages_out_and_keys_on_every_read_input() {
+    use nv_stx_metadata::lb_adapter::wire;
+    let req = wire::decode_read_policy_state(&double::md_golden("read-policy-state")).unwrap();
+    let answer =
+        wire::decode_policy_state_answer(&double::md_golden("policy-state-answer-owners"), &req)
+            .unwrap();
+    let cred = [0x0Cu8; 16];
+    let slot = |ep_gen: u64, cred_gen: u64, bucket: &[u8]| -> authz::SlotKey {
+        ([0x0E; 16], ep_gen, cred, cred_gen, bucket.to_vec())
+    };
+    let c = authz::PolicyCache::default();
+    let t0 = Instant::now();
+    c.put(slot(1, 1, b"own"), b"k", &answer, t0);
+    assert_eq!(
+        c.get(&slot(1, 1, b"own"), b"k", t0),
+        Some(answer.clone()),
+        "PRESERVE a fresh answer"
+    );
+    assert_eq!(
+        c.get(&slot(1, 1, b"own"), b"k", t0 + authz::POLICY_CACHE_TTL),
+        None,
+        "DENY an aged answer"
+    );
+    c.put(slot(1, 1, b"own"), b"k", &answer, t0);
+    for (what, other) in [
+        ("another bucket name", slot(1, 1, b"other")),
+        ("another credential generation", slot(1, 2, b"own")),
+        ("another endpoint generation", slot(2, 1, b"own")),
+    ] {
+        assert_eq!(c.get(&other, b"k", t0), None, "{what}");
+    }
+    let bucket = answer.bucket.as_ref().unwrap().bucket;
+    c.evict(
+        &nv_stx_types::id::CredentialId::from_bytes(cred).unwrap(),
+        &bucket,
+    );
+    assert_eq!(c.get(&slot(1, 1, b"own"), b"k", t0), None, "evicted");
+    let mut absent = answer;
+    absent.bucket = None;
+    c.put(slot(1, 1, b"own"), b"k", &absent, t0);
+    assert_eq!(
+        c.get(&slot(1, 1, b"own"), b"k", t0),
+        None,
+        "no bucket, never kept"
+    );
 }
 
 /// A HEAD served from the double's plan: 200, head-only, the golden version's length and the stored ETag.
@@ -2770,7 +3735,15 @@ fn the_op_gate_serves_exactly_what_cp021_normalizes() {
         ("content-md5", "1B2M2Y8AsgTpgAmY7PhCfg=="),
     ];
     const POLICY: Headers = &[("content-length", "64")];
-    let cases: [Case; 21] = [
+    let cases: [Case; 23] = [
+        (O::ListObjectVersions, "GET", "/own", "versions", &[]),
+        (
+            O::CreateTenantPrincipal,
+            "POST",
+            "/",
+            "x-nv-stx-principals",
+            &[],
+        ),
         (O::PutBucketPolicy, "PUT", "/own", "policy", POLICY),
         (O::GetBucketPolicy, "GET", "/own", "policy", &[]),
         (O::DeleteBucketPolicy, "DELETE", "/own", "policy", &[]),
@@ -2833,6 +3806,9 @@ fn the_op_gate_serves_exactly_what_cp021_normalizes() {
                 nv_stx_cp_021_s3::adapter::head_bucket_args(p)
             } else if p.op() == O::ListBuckets {
                 nv_stx_cp_021_s3::bucket::list_buckets_args(p)
+            } else if p.op() == O::CreateTenantPrincipal {
+                // S1.14 task 3: dispatched as a Principal target, never normalized: CP-021's CreateTenantPrincipal checks
+                nv_stx_cp_021_s3::bucket::create_principal_args(p)
             } else if p.op() == O::CreateBucket {
                 // dispatched as a Bucket target (SEAM-08 0.15), never normalized: CP-021's CreateBucket checks
                 nv_stx_cp_021_s3::bucket::create_bucket_args(p).map(|_| ())
@@ -2844,6 +3820,9 @@ fn the_op_gate_serves_exactly_what_cp021_normalizes() {
                 nv_stx_cp_021_s3::delete::delete_objects_args(p).map(|_| ())
             } else if p.op() == O::ListMultipartUploads {
                 nv_stx_cp_021_s3::mpl_list::uploads_args(p).map(|_| ())
+            } else if p.op() == O::ListObjectVersions {
+                // WP-D3-02 task 7: answered over the C2 head scan, never normalized: CP-021's versions query checks
+                nv_stx_cp_021_s3::versions::versions_args(p).map(|_| ())
             } else if p.op() == O::ListParts {
                 nv_stx_cp_021_s3::mpl_list::parts_args(p).map(|_| ())
             } else if p.op() == O::PutBucketPolicy {
@@ -3830,8 +4809,7 @@ fn answers_with_bodies(
             let mut conn = tokio::io::join(&body[..], Vec::new());
             let deadline = Deadline::after(Instant::now(), Duration::from_secs(5));
             out.push(
-                p.answer(&facts(NAME), &head, mint(), deadline, false, &mut conn)
-                    .await,
+                Box::pin(p.answer(&facts(NAME), &head, mint(), deadline, false, &mut conn)).await,
             );
         }
         let accepted = p.probe.accepted.lock().unwrap().clone();

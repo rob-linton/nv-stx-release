@@ -3,10 +3,11 @@
 //! `nv-stx-identity` for `IdentityFloors.mode`, SEAM-13 §3.3), because an L1 or L2 crate cannot depend on the agent
 //! service crate (SEAM-01 §3.3; OD-DEP-29).
 //!
-//! Only the states are here. The transitions, the preconditions, `DevelopmentModeRecord` and the payload of host-journal
-//! record `0x8050 DevelopmentModeTransition` stay with the agent's development-mode work package (SEAM-19 §3.21); no
-//! `0x8050` codec exists yet. Until it does, a reader that needs the mode reads a journal with no `0x8050` frame as
-//! [`NEVER_ENTERED`] and treats any `0x8050` frame as undecodable, so management-only, never `Production` (SEAM-19 §3.21,
+//! Only the states are here. The transitions and the preconditions stay with the agent's development-mode state
+//! machine (`services/nv-stx-agent/src/devmode.rs`, SEAM-19 §3.21); the payload of host-journal record
+//! `0x8050 DevelopmentModeTransition` is [`crate::devmode_record`]. A reader that needs the mode reads a journal with no
+//! `0x8050` frame as [`NEVER_ENTERED`], and the last decodable `0x8050` frame otherwise; a frame of an unknown
+//! `payload_version`, or one its codec refuses, is undecodable, so management-only, never `Production` (SEAM-19 §3.21,
 //! the floor reading of `0x8050`).
 //!
 //! Two things this enum never is:

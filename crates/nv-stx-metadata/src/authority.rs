@@ -256,11 +256,12 @@ pub enum ScopePurpose {
     PrincipalAdmin = 11,
 }
 
-/// (S1.14 task 3, pilot allocation) The nv-stx administrative operation CreatePrincipal: a principal of the context's
-/// tenant, its mirror in the context's namespace and its first S3 credential. A management operation, so it lies in
-/// SEAM-17's `0x8000`-`0xFFFF` range (SEAM-07 INV-S3-43 keeps `0x0001`-`0x7FFF` for S3 codes) and no S3 operation can
-/// ever carry it; its SEAM-17 registry row is owed with the daily docs PR.
-pub const OP_CREATE_PRINCIPAL: OperationCode = OperationCode(0x8001);
+/// (S1.14 task 3, pilot allocation) The nv-stx operation CreatePrincipal: a principal of the context's tenant, its
+/// mirror in the context's namespace and its first S3 credential. An nv-stx extension of the S3 surface, SEAM-07 §3.9
+/// `S3OperationId::CreateTenantPrincipal` (55, the next ordinal; `POST /?x-nv-stx-principals`), served by nv-stx-lb to
+/// the namespace owner only. Equal to the kernel's `op::CREATE_PRINCIPAL` (nv-stx-kernel's authority tests compare the
+/// two). The SEAM-07 §3.9 row is owed in lane nv-stx's docs PR.
+pub const OP_CREATE_PRINCIPAL: OperationCode = OperationCode(55);
 
 /// SEAM-07 §3.9 `CreateBucket`, the operation a `BucketAdmin` scope may carry for a create.
 pub const OP_CREATE_BUCKET: OperationCode = OperationCode(2);
@@ -1153,10 +1154,14 @@ multipart_record!(
 pub const FAMILY_OUTBOX_EVENT: u8 = 0x70;
 pub const FAMILY_OUTBOX_PARTITION_HEAD: u8 = 0x71;
 
-/// §3.12: a namespace's outbox partition count `P`, a stand-in at the §3.12 default (16) for every namespace until the
-/// NamespaceDescriptor carries `P` (OD-MD-36's stand-ins; XO ruling Q3, 7 November 2026). With `P` = 16 an object
-/// event's partition equals its §3.8 policy stripe: both are the first two bytes of SHA-256(bucket_id ‖ esc(key)) mod 16.
-pub const OUTBOX_PARTITIONS: u16 = 16;
+/// §3.12: a namespace's outbox partition count `P`, a stand-in for every namespace until the NamespaceDescriptor
+/// carries `P` (OD-MD-36's stand-ins; XO ruling Q3, 7 November 2026). 256, the Frontier v1 maximum, not the §3.12
+/// default 16 (D36, XO ruling of 7 November 2026): every PUT locks its partition's `OutboxPartitionHead` `0x71`, so with
+/// 16 heads 32 concurrent PUTs of distinct keys retried about 1.4 locks each. An object event's partition is the first
+/// two bytes of SHA-256(bucket_id ‖ esc(key)) mod 256, so its §3.8 policy stripe is still that partition mod 16.
+pub const OUTBOX_PARTITIONS: u16 = 256;
+// Frontier v1 holds 1..=MAX_PARTITIONS partitions (§3.12); a larger stand-in does not build
+const _: () = assert!(OUTBOX_PARTITIONS >= 1 && OUTBOX_PARTITIONS <= crate::outbox::MAX_PARTITIONS);
 
 /// §3.12: an object event's partition from the caller's SHA-256 of [`stripe_hash_input`] (the crate stays crypto-free,
 /// INV-MD-59); namespace-level events use partition 0.
@@ -1851,7 +1856,7 @@ pub trait MetadataAuthority: Send + Sync + 'static {
 }
 
 /// §3.7 `GuardedTxn`, the §3.7a subset plus §3.12 `emit` (WP-D0-11 (e)); `scan` is deferred.
-pub trait GuardedTxn {
+pub trait GuardedTxn: Send {
     fn start_ts(&self) -> u64;
     fn get<R: Record>(
         &mut self,
@@ -1861,6 +1866,34 @@ pub trait GuardedTxn {
         &mut self,
         k: &R::Key,
     ) -> impl Future<Output = Result<Option<Versioned<R>>, MdError>> + Send;
+    /// Reads every key of `ks`, answering one value per key in `ks` order (`None` for an absent key, a key asked twice
+    /// answered twice). With `lock`, every key is read as [`GuardedTxn::get_for_update`] reads it, else as
+    /// [`GuardedTxn::get`]. The answers are those of the per-key reads; only the round trips differ.
+    ///
+    /// An implementor that batches sends the distinct keys in ascending encoded-key order whatever the order of `ks`
+    /// (a deterministic request order, not a deadlock guarantee: a store may lock one batch's regions concurrently, and
+    /// its deadlock detector answers a lock-wait cycle as a conflict). The default reads one key at a time, in `ks`
+    /// order.
+    ///
+    /// # Errors
+    /// As the per-key reads; the first failure ends the read.
+    fn get_many<R: Record>(
+        &mut self,
+        ks: &[R::Key],
+        lock: bool,
+    ) -> impl Future<Output = Result<Vec<Option<Versioned<R>>>, MdError>> + Send {
+        async move {
+            let mut out = Vec::with_capacity(ks.len());
+            for k in ks {
+                out.push(if lock {
+                    self.get_for_update::<R>(k).await?
+                } else {
+                    self.get::<R>(k).await?
+                });
+            }
+            Ok(out)
+        }
+    }
     /// Queues a write.
     ///
     /// # Errors
@@ -1912,56 +1945,93 @@ pub trait GuardedTxn {
         Self: Send,
     {
         async move {
+            let mut at = self.emit_all(vec![ev]).await?;
+            at.pop().ok_or_else(|| {
+                MdError::from(MdCodecError::ValueMalformed("outbox emit gave no position"))
+            })
+        }
+    }
+    /// §3.12 `emit` for several events of one partition in this transaction (WP-D0-13 task 6: the PUT's
+    /// `audit.required` event and its `gc.handoff`). The partition head is read once and written once, so the events
+    /// take consecutive orders: a second [`GuardedTxn::emit`] in one transaction would read the head as stored, not
+    /// as this transaction left it, and two events would claim one order. Positions are returned in `evs` order.
+    ///
+    /// # Errors
+    /// [`GuardedTxn::emit`]'s; `MD_KEY_MALFORMED` for no event, or events of different partitions.
+    fn emit_all(
+        &mut self,
+        evs: Vec<OutboxEventDraft>,
+    ) -> impl Future<Output = Result<Vec<OutboxPosition>, MdError>> + Send
+    where
+        Self: Send,
+    {
+        async move {
+            let partition = match evs.first() {
+                Some(e) if evs.iter().all(|x| x.partition == e.partition) => e.partition,
+                Some(_) => {
+                    return Err(MdCodecError::KeyMalformed(
+                        "outbox events of one emit span partitions",
+                    )
+                    .into());
+                }
+                None => return Err(MdCodecError::KeyMalformed("outbox emit of no event").into()),
+            };
             // SEAM-03 INV-MD-30: the partition is one of the namespace's P (§3.12), never a caller's free choice
-            if ev.partition >= OUTBOX_PARTITIONS {
+            if partition >= OUTBOX_PARTITIONS {
                 return Err(MdCodecError::KeyMalformed("outbox partition outside 0..P").into());
             }
-            let head_key = OutboxPartitionHeadKey {
-                partition: ev.partition,
-            };
+            let head_key = OutboxPartitionHeadKey { partition };
             let head = self
                 .get_for_update::<outbox::OutboxPartitionHead>(&head_key)
                 .await?;
-            let (order, revision) = match &head {
+            let (mut order, revision) = match &head {
                 Some(h) => (h.record.next_order, Some(h.revision)),
                 None => (1, None),
             };
-            let next = order.checked_add(1).ok_or(MdCodecError::ValueMalformed(
-                "outbox head next_order exhausted",
-            ))?;
-            let body = outbox::OutboxEvent {
-                id: ev.event_id.as_bytes().to_vec(),
-                r#type: outbox::event_type(ev.class),
-                time_ns: ev.time_ns,
-                partition: u32::from(ev.partition),
-                commit_order: order,
-                commit_id: ev
-                    .commit_id
-                    .map(|c| c.as_bytes().to_vec())
-                    .unwrap_or_default(),
-                policy_generation: ev.policy_generation,
-                trace_id: ev.trace_id.map(|t| t.to_vec()).unwrap_or_default(),
-                data: ev.data,
-            };
-            let key = OutboxEventKey {
-                partition: ev.partition,
-                commit_order: order,
-                event: ev.event_id,
-            };
-            // SEAM-03 INV-MD-31: the event at `order` is new, and the head commits only at the revision read here
-            self.put_if_revision(&key, &body, None)?;
+            let mut out = Vec::with_capacity(evs.len());
+            let mut last = None;
+            for ev in evs {
+                let body = outbox::OutboxEvent {
+                    id: ev.event_id.as_bytes().to_vec(),
+                    r#type: outbox::event_type(ev.class),
+                    time_ns: ev.time_ns,
+                    partition: u32::from(partition),
+                    commit_order: order,
+                    commit_id: ev
+                        .commit_id
+                        .map(|c| c.as_bytes().to_vec())
+                        .unwrap_or_default(),
+                    policy_generation: ev.policy_generation,
+                    trace_id: ev.trace_id.map(|t| t.to_vec()).unwrap_or_default(),
+                    data: ev.data,
+                };
+                let key = OutboxEventKey {
+                    partition,
+                    commit_order: order,
+                    event: ev.event_id,
+                };
+                // SEAM-03 INV-MD-31: each event at its own new order, consecutive, no gap
+                self.put_if_revision(&key, &body, None)?;
+                out.push(OutboxPosition {
+                    partition,
+                    commit_order: order,
+                });
+                last = Some(ev.event_id);
+                order = order.checked_add(1).ok_or(MdCodecError::ValueMalformed(
+                    "outbox head next_order exhausted",
+                ))?;
+            }
+            let last = last.ok_or(MdCodecError::KeyMalformed("outbox emit of no event"))?;
+            // SEAM-03 INV-MD-31: the head commits only at the revision read here
             self.put_if_revision(
                 &head_key,
                 &outbox::OutboxPartitionHead {
-                    next_order: next,
-                    last_event_id: ev.event_id.as_bytes().to_vec(),
+                    next_order: order,
+                    last_event_id: last.as_bytes().to_vec(),
                 },
                 revision,
             )?;
-            Ok(OutboxPosition {
-                partition: ev.partition,
-                commit_order: order,
-            })
+            Ok(out)
         }
     }
     /// §3.12 `read_outbox`, the bounded subset for the audit sealer (WP-D0-11 (e) slice 2c): at most `limit` (≤

@@ -201,3 +201,129 @@ requirement    = "A1"
 details_schema = "none"
 owner_seam     = "SEAM-19"
 arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); SEAM-19 §3.5 (core enable); SEAM-13 §3.5 (first enable activates the node)"
+
+# Package uploads (WP-D0-11 (S1.11) residual (1), EX-D0-11; XO order of 7 November 2026): the J1 records of an upload
+# session's terminal state, written by the agent in the same host-journal batch as the session's terminal 0x0031
+# UploadProgress record, so the state and its audit commit together or not at all. `action` 4 = `package.upload`
+# (SEAM-17's MGT audit_code, the next free row; XO ruling (a), 7 November 2026); the actor is the session's principal; claim class RuntimeObserved.
+# `verified`: the artifact passed SEAM-19 §3.15 verification and is staged (inert, nothing installed).
+[[kind]]
+code           = 0x00080001
+name           = "ext.package.verified"
+stream         = "node"
+requirement    = "A1"
+details_schema = "none"
+owner_seam     = "SEAM-16"
+arch_source    = "MVP §16 L1087 (security audit); MKT §8 L269 (package lifecycle audited); ADMIN §3 L106 (every administrative mutation is audited)"
+
+# `rejected`: verification failed (or the verified tree could not be staged); nothing is staged.
+[[kind]]
+code           = 0x00080002
+name           = "ext.package.rejected"
+stream         = "node"
+requirement    = "A1"
+details_schema = "none"
+owner_seam     = "SEAM-16"
+arch_source    = "MVP §16 L1087 (security audit); MKT §8 L269 (package lifecycle audited); ADMIN §3 L106 (every administrative mutation is audited)"
+
+# `upload_aborted`: the session's owner deleted it: an open session (aborted, nothing staged) or a verified one (the
+# session forgotten, its staged tree kept).
+[[kind]]
+code           = 0x00080003
+name           = "ext.package.upload_aborted"
+stream         = "node"
+requirement    = "A1"
+details_schema = "none"
+owner_seam     = "SEAM-16"
+arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); SEAM-17 §3.14.2 (upload sessions)"
+
+# Management sessions (WP-D0-11 (S1.11), XO order of 7 November 2026; SEAM-14 §3.21's requested names, registered
+# code-first): the J1 records of a node management session issued by a password login (`POST /v1/auth/sessions`) and
+# revoked by its logout (`DELETE /v1/auth/sessions/current`), written by the agent before the answer. `action` is the
+# route's SEAM-17 MGT audit_code (8 `auth.sessions.create`, 9 `auth.sessions.delete_current`); the actor is the
+# session's principal, the target the session; claim class RuntimeObserved. The claim's restricted session is also a
+# `mgt.session.created`, with `action` 2 `local.node.claim`, written after the consume batch and before the 201.
+[[kind]]
+code           = 0x00070004
+name           = "mgt.session.created"
+stream         = "node"
+requirement    = "A1"
+details_schema = "auz-audit-details.v1.proto#MgtSessionCreated (owed)"
+owner_seam     = "SEAM-14"
+arch_source    = "MVP §16 L1091 (authentication audited); ADMIN §3 L106 (every administrative mutation is audited); SEAM-14 §3.21"
+
+[[kind]]
+code           = 0x00070005
+name           = "mgt.session.revoked"
+stream         = "node"
+requirement    = "A1"
+details_schema = "auz-audit-details.v1.proto#MgtSessionRevoked (owed)"
+owner_seam     = "SEAM-14"
+arch_source    = "MVP §16 L1091 (authentication audited); ADMIN §3 L106 (every administrative mutation is audited); SEAM-14 §3.21"
+
+# Development mode (SEAM-19 §3.21; SEAM-17 §3.18.2; the kinds ruled by nv-stx3 as SEAM-18 owner, 7 November 2026, code
+# first, the seam rows in the docs PR): the J1 records of the local enable and disable routes on agent.admin.local.
+# `action` is the route's SEAM-17 MGT audit_code: 5 = `local.development.enable`, 6 = `local.development.disable`
+# (`dev.mode.refused` carries the refused route's code, or 1 `unrouted`). Claim class RuntimeObserved. No details:
+# the outcome carries the registered code, never free text, a secret or the request body.
+# `enable`: a persisted transition to development at epoch + 1, in the batch of its 0x8050 record and 0x8013 floor
+# advance; actor node-root (uid 0); the event's mode stamp is development at the new epoch, signature policy bypassed.
+[[kind]]
+code           = 0x000A0002
+name           = "dev.mode.enable"
+stream         = "node"
+requirement    = "A1"
+details_schema = "none"
+owner_seam     = "SEAM-19"
+arch_source    = "ADMIN §9.5 L332-L336 (local root enable, ordering); MVP §16 L1087 (security audit); SEAM-18 INV-TEL-44 (mode records development epoch and signature bypass)"
+
+# `disable`: a persisted transition to disabling at epoch + 1, in the batch of its 0x8050 record and 0x8013 floor
+# advance; actor node-root (uid 0); mode stamp production (the signature policy is enforced from this record on).
+[[kind]]
+code           = 0x000A0003
+name           = "dev.mode.disable"
+stream         = "node"
+requirement    = "A1"
+details_schema = "none"
+owner_seam     = "SEAM-19"
+arch_source    = "ADMIN §9.5 L336, L344 (disable sequence); MVP §16 L1087 (security audit)"
+
+# `refused`: an enable or disable that changed nothing: a non-root peer (`Denied`, MGT_LOCAL_ONLY_OPERATION, actor the
+# local peer, folded per uid as SEAM-18 §3.7), a failed precondition or transition (`Denied`, MGT_MODE_ENTRY_REJECTED,
+# actor node-root) or a persistence failure (`Failed`, the persistence code). Written as an audit-only event after
+# the answer; a record the journal refuses (recovery-floor, an invalid stream) is logged, never a 2xx or a state change.
+[[kind]]
+code           = 0x000A0004
+name           = "dev.mode.refused"
+stream         = "node"
+requirement    = "A1"
+details_schema = "none"
+owner_seam     = "SEAM-19"
+arch_source    = "ADMIN §9.5 L332 (local-only enable and disable); ADMIN §3 L106 (refused administrative mutations are audited); SEAM-18 §3.7 (refusal folding)"
+
+# Refused logins (WP-D0-11 (S1.11), XO order of 7 November 2026; SEAM-14 §3.21's requested names, registered
+# code-first): a `POST /v1/auth/sessions` answered `AUZ_LOGIN_FAILED` (`login_failed`) or `AUZ_RATE_LIMITED`
+# (`login_throttled`, the §3.5.1 throttle's refusal), folded per source (SEAM-18 §3.7 "Refusal folding": per throttle
+# `SourceKey` and kind, one record per 60 s window, at most 1,024 sources plus one overflow key), written off the
+# answer path so a refused login's answer and timing never wait on the journal, and a guesser buys at most one
+# `fdatasync` per source per window. The actor is `anonymous` (nothing verified), the target the node, `action` 8
+# `auth.sessions.create`, the outcome `denied` with the code; never the login name, the secret, or whether the account
+# exists. The details member (`MgtLoginRefused`, held in audit-event.v1.proto until SEAM-14 publishes
+# auz-audit-details.v1.proto) carries the source and the window's folded count.
+[[kind]]
+code           = 0x00070006
+name           = "mgt.session.login_failed"
+stream         = "node"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#MgtLoginRefused"
+owner_seam     = "SEAM-14"
+arch_source    = "MVP §16 L1091 (authentication audited); SEAM-14 §3.21 (login failed: reason class, never the secret or whether the account exists)"
+
+[[kind]]
+code           = 0x00070007
+name           = "mgt.session.login_throttled"
+stream         = "node"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#MgtLoginRefused"
+owner_seam     = "SEAM-14"
+arch_source    = "MVP §16 L1091 (authentication audited); SEAM-14 §3.5.1 (login-attempt throttle), §3.21"

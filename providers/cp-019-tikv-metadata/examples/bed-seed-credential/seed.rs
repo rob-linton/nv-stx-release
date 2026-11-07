@@ -483,6 +483,8 @@ fn seed_and_emit(
         }],
         "token_root_active": 1,
         "s3_credential_seal": [{ "key_id": a.seal_key_id, "key_file": seal_path }],
+        // S1.14 task 3: the member CreateTenantPrincipal seals new secrets under (the one seal member)
+        "s3_credential_seal_active": a.seal_key_id,
     });
     let bytes = serde_json::to_vec_pretty(&doc).map_err(|_| "the fragment does not encode")?;
     BedConfigSource::from_json(&bytes, domain)

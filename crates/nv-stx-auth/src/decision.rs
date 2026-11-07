@@ -273,6 +273,13 @@ impl OwnerOnlyEvaluator {
     /// Its identity, `core.owner-only/1`.
     pub const NAME: &'static str = "core.owner-only";
 
+    /// The closed list of actions the namespace owner (tenant root) may take on the `Namespace` target (OD-AUZ-30):
+    /// `s3:CreateBucket` and (S1.14 task 3, pilot allocation in the `nvstx:` plane; the SEAM-14 §3.9 row is owed in
+    /// lane nv-stx's docs PR) `nvstx:CreateTenantPrincipal`, which creates a principal of the namespace with its first
+    /// S3 credential. Anything else is denied on the namespace target.
+    pub const OWNER_NAMESPACE_ACTIONS: &'static [&'static str] =
+        &["s3:CreateBucket", "nvstx:CreateTenantPrincipal"];
+
     /// The closed list of bucket-scoped data actions an owner may take on their own bucket (target `Bucket`): the
     /// bucket rows of the SEAM-14 §3.10 S3 action map, plus `s3:ListBuckets` evaluated per candidate bucket.
     /// Anything else is denied on a bucket target (§3.11.1 rule 2).
@@ -377,8 +384,9 @@ impl OwnerOnlyEvaluator {
         match &req.target {
             AuthzTarget::Namespace => {
                 // SEAM-14 INV-AUZ-62 OD-AUZ-30: at namespace scope only the namespace owner (tenant root) may act,
-                // and only to create a bucket; an absent owner never matches.
-                if action != "s3:CreateBucket" {
+                // and only to create a bucket or (S1.14 task 3, pilot action; SEAM-14 §3.9/§3.11.1 text owed in lane
+                // nv-stx's docs PR) a principal of the namespace; an absent owner never matches.
+                if !Self::OWNER_NAMESPACE_ACTIONS.contains(&action) {
                     return Deny(DenyReason::ActionNotPermitted);
                 }
                 match &snap.namespace_owner {
@@ -576,6 +584,64 @@ mod ct_auz_64 {
         let mut s = snap(None);
         s.bucket = None;
         let r = req(NS_OWNER, "s3:CreateBucket", AuthzTarget::Namespace);
+        assert_eq!(effect(&r, &s), DecisionEffect::Allow);
+    }
+
+    /// S1.14 task 3, PRESERVE: the namespace owner may create a principal of the namespace (`nvstx:CreateTenantPrincipal`
+    /// on the `Namespace` target), exactly as it may create a bucket (OD-AUZ-30).
+    #[test]
+    fn preserve_namespace_owner_creates_tenant_principal() {
+        let mut s = snap(None);
+        s.bucket = None;
+        let r = req(
+            NS_OWNER,
+            "nvstx:CreateTenantPrincipal",
+            AuthzTarget::Namespace,
+        );
+        assert_eq!(effect(&r, &s), DecisionEffect::Allow);
+    }
+
+    /// S1.14 task 3, DENY (the XO's: an ordinary principal's signed CreateTenantPrincipal is refused): a member who is
+    /// not the namespace owner is `NotOwner`, an unread owner is `OwnerUnknown`, a non-member is `NotMember`, and the
+    /// action on a bucket target is not permitted even for that bucket's owner. Paired with the PRESERVE above.
+    #[test]
+    fn deny_create_tenant_principal_to_anyone_but_the_namespace_owner() {
+        const A: &str = "nvstx:CreateTenantPrincipal";
+        let mut s = snap(Some(OWNER));
+        s.bucket = None;
+        // an ordinary member of the namespace
+        let r = req(OTHER, A, AuthzTarget::Namespace);
+        assert_eq!(effect(&r, &s), DecisionEffect::Deny(DenyReason::NotOwner));
+        // a bucket's owner is not the namespace owner
+        let r = req(OWNER, A, AuthzTarget::Namespace);
+        assert_eq!(effect(&r, &s), DecisionEffect::Deny(DenyReason::NotOwner));
+        // no owner read: nobody is the owner
+        let mut unread = s.clone();
+        unread.namespace_owner = None;
+        let r = req(NS_OWNER, A, AuthzTarget::Namespace);
+        assert_eq!(
+            effect(&r, &unread),
+            DecisionEffect::Deny(DenyReason::OwnerUnknown)
+        );
+        // membership read for another principal never counts, even for the owner's request
+        let mut other_member = s.clone();
+        other_member.namespace_member = Some(principal(OTHER));
+        other_member.guards = set(read_for(principal(NS_OWNER)));
+        assert_eq!(
+            effect_raw(&r, &other_member),
+            DecisionEffect::Deny(DenyReason::NotMember)
+        );
+        // on a bucket target the action is outside the closed list, even for that bucket's owner
+        let b = req(
+            OWNER,
+            "nvstx:CreateTenantPrincipal",
+            AuthzTarget::Bucket(bucket(BKT)),
+        );
+        assert_eq!(
+            effect(&b, &snap(Some(OWNER))),
+            DecisionEffect::Deny(DenyReason::ActionNotPermitted)
+        );
+        // the paired PRESERVE on the same fixture: the namespace owner is allowed
         assert_eq!(effect(&r, &s), DecisionEffect::Allow);
     }
 

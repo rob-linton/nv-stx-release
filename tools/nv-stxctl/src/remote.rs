@@ -3,6 +3,7 @@
 //! `nv-stxctl --endpoint https://<host>[:<port>] --ca-file <mk.pem> [--token-file <path>] <command>`, commands:
 //!
 //! - `health show`;
+//! - `node footprint` (EX-D0-11): the node's core footprint report, `GET /v1/system/footprint`;
 //! - `plugins upload <file.nvx> [--resume <upload_id>]` (S1.7 PR-3, [`upload`]): reserve, send the missing chunks,
 //!   complete, then wait for the verification;
 //! - `plugins uploads show <upload_id>` and `plugins uploads delete <upload_id>`.
@@ -36,6 +37,7 @@ use nv_stx_errors::map::problem::Problem;
 use nv_stx_errors::{Effect, ErrorKind};
 use nv_stx_identity::cert::pem_certificates;
 use nv_stx_identity::tls::mgmt::{MgmtPin, mgmt_client_config};
+use nv_stx_mgmt_api::footprint::FOOTPRINT_PATH;
 use nv_stx_mgmt_api::health::{HEALTH_PATH, RequestError, get_request};
 use nv_stx_mgmt_api::package::UploadClient;
 use nv_stx_types::id::PackageUploadId;
@@ -66,6 +68,8 @@ const USER_AGENT: &str = concat!("nv-stxctl/", env!("CARGO_PKG_VERSION"));
 pub(crate) enum Command {
     /// `health show`.
     HealthShow,
+    /// `node footprint`.
+    NodeFootprint,
     /// `plugins upload <file> [--resume <upload_id>]`.
     Upload {
         file: PathBuf,
@@ -152,6 +156,7 @@ pub(crate) fn parse_argv(argv: &[&str]) -> Result<Remote, String> {
     }
     let command = match (words.as_slice(), resume) {
         (["health", "show"], None) => Command::HealthShow,
+        (["node", "footprint"], None) => Command::NodeFootprint,
         (["plugins", "upload", file], resume) => Command::Upload {
             file: PathBuf::from(file),
             resume: resume.map(upload_id).transpose()?,
@@ -161,7 +166,7 @@ pub(crate) fn parse_argv(argv: &[&str]) -> Result<Remote, String> {
         (_, Some(_)) => return Err("--resume belongs to `plugins upload` only".to_owned()),
         _ => {
             return Err(
-                "the commands are `health show`, `plugins upload <file.nvx> [--resume <upload_id>]` and \
+                "the commands are `health show`, `node footprint`, `plugins upload <file.nvx> [--resume <upload_id>]` and \
                  `plugins uploads show|delete <upload_id>`"
                     .to_owned(),
             );
@@ -387,6 +392,10 @@ pub(crate) fn run(r: &Remote, out: &mut impl Write, err: &mut impl Write) -> u8 
     let (built, mutation) = match &r.command {
         Command::HealthShow => (
             get_request(HEALTH_PATH, &host, token.as_deref(), USER_AGENT),
+            false,
+        ),
+        Command::NodeFootprint => (
+            get_request(FOOTPRINT_PATH, &host, token.as_deref(), USER_AGENT),
             false,
         ),
         Command::UploadShow(id) => (client.session(id), false),

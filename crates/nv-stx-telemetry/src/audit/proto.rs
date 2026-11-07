@@ -553,7 +553,7 @@ pub struct AuditDetails {
     /// The member.
     #[prost(
         oneof = "audit_details::Details",
-        tags = "131073, 458754, 458755, 786433, 983041"
+        tags = "131073, 458754, 458755, 458758, 458759, 786433, 983041"
     )]
     pub details: Option<audit_details::Details>,
 }
@@ -573,6 +573,12 @@ pub mod audit_details {
         /// 0x00070003 `mgt.local_only.refused` (SEAM-17).
         #[prost(message, tag = "458755")]
         MgtLocalOnlyRefused(super::MgtLocalOnlyRefused),
+        /// 0x00070006 `mgt.session.login_failed` (SEAM-14, held here).
+        #[prost(message, tag = "458758")]
+        MgtSessionLoginFailed(super::MgtLoginRefused),
+        /// 0x00070007 `mgt.session.login_throttled` (SEAM-14, held here).
+        #[prost(message, tag = "458759")]
+        MgtSessionLoginThrottled(super::MgtLoginRefused),
         /// 0x000C0001 `tel.audit.reserve_tier_changed` (SEAM-18).
         #[prost(message, tag = "786433")]
         TelAuditReserveTierChanged(super::TelAuditReserveTierChanged),
@@ -660,6 +666,21 @@ pub struct MgtLocalOnlyRefused {
     pub transport: i32,
     /// Refusals from the same uid folded into this record.
     #[prost(uint32, tag = "4")]
+    pub suppressed: u32,
+}
+
+/// `MgtLoginRefused` (SEAM-14's, held here): one refused-login window of one source, for `mgt.session.login_failed`
+/// and `mgt.session.login_throttled`. Never the login name, the secret or whether the account exists.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct MgtLoginRefused {
+    /// Required.
+    #[prost(message, optional, tag = "1")]
+    pub common: Option<MgtCommon>,
+    /// 1-16 bytes: the throttle's `SourceKey` of the window's first refusal.
+    #[prost(bytes = "vec", tag = "2")]
+    pub source_key: Vec<u8>,
+    /// Refusals of the same kind from the same source folded into the source's previous window.
+    #[prost(uint32, tag = "3")]
     pub suppressed: u32,
 }
 

@@ -1649,12 +1649,63 @@ fn t5_emit_orders_each_partition_gap_free_and_aborts_consume_no_number() {
     big.data = vec![0; outbox::MAX_OUTBOX_DATA_LEN + 1];
     assert_eq!(code(&emit(big, true).unwrap_err()), md::MD_VALUE_MALFORMED);
     assert_eq!(emit(draft(0x68, 3), true).unwrap(), at(3, 3));
-    // the partition of an object event is its stripe while P = 16 (§3.8, §3.12)
-    let digest = [0xAB; 32];
+    // WP-D0-13 task 6: two events of one transaction take consecutive orders from one head read, and the head names
+    // the last; one emit spanning partitions, or of no event, is refused and writes nothing
+    let emit_all = |evs: Vec<OutboxEventDraft>| {
+        block_on(async {
+            let mut t = mem
+                .begin(&s, TxnOptions::publication(s.deadline()))
+                .await
+                .unwrap();
+            let pos = t.emit_all(evs).await;
+            if pos.is_ok() {
+                t.commit(None).await.unwrap();
+            } else {
+                t.rollback().await.unwrap();
+            }
+            pos
+        })
+    };
+    let mut gc = draft(0x6A, 3);
+    gc.class = EventClass::GcHandoff;
     assert_eq!(
-        outbox_partition_from_digest(&digest),
-        stripe_from_digest(&digest)
+        emit_all(vec![draft(0x69, 3), gc]).unwrap(),
+        vec![at(3, 4), at(3, 5)]
     );
+    let second = read(OutboxEventKey {
+        partition: 3,
+        commit_order: 5,
+        event: id(0x6A),
+    })
+    .unwrap()
+    .record;
+    assert_eq!(second.r#type, "nvstx.gc.handoff.v1");
+    assert_eq!(emit(draft(0x6B, 3), true).unwrap(), at(3, 6));
+    assert_eq!(
+        code(&emit_all(vec![draft(0x6C, 3), draft(0x6D, 4)]).unwrap_err()),
+        md::MD_KEY_MALFORMED
+    );
+    assert_eq!(
+        code(&emit_all(Vec::new()).unwrap_err()),
+        md::MD_KEY_MALFORMED
+    );
+    assert_eq!(emit(draft(0x6E, 3), true).unwrap(), at(3, 7));
+    assert_eq!(emit(draft(0x6F, 4), true).unwrap(), at(4, 1));
+    // an object event's partition is the digest's first two bytes mod P = 256 (§3.12; D36), within the Frontier v1
+    // bound (a compile-time assertion beside the constant), and its §3.8 stripe is that partition mod 16
+    for (digest, want) in [
+        ([0xAB; 32], 0xAB_u16),
+        ([0x01; 32], 0x01),
+        ([0xFF; 32], 0xFF),
+    ] {
+        let p = outbox_partition_from_digest(&digest);
+        assert_eq!(p, want);
+        assert_eq!(p % 16, stripe_from_digest(&digest));
+    }
+    let mut d = [0u8; 32];
+    d[0] = 0x12;
+    d[1] = 0x34;
+    assert_eq!(outbox_partition_from_digest(&d), 0x1234 % 256);
 }
 
 /// WP-D0-11 (e) slice 2c: the OutboxConsumer `0x72` and AuditBatch `0x90` keys validate against the generated
@@ -1716,7 +1767,12 @@ fn t6_consumer_and_audit_batch_keys_match_the_registry() {
     ] {
         assert_eq!(code(&bad.encode(&a).unwrap_err()), md::MD_KEY_MALFORMED);
     }
-    for (id_, p) in [("", 1), ("has space", 1), (&*"x".repeat(65), 1), ("ok", 16)] {
+    for (id_, p) in [
+        ("", 1),
+        ("has space", 1),
+        (&*"x".repeat(65), 1),
+        ("ok", OUTBOX_PARTITIONS),
+    ] {
         let k = OutboxConsumerKey {
             consumer_id: id_.into(),
             partition: p,

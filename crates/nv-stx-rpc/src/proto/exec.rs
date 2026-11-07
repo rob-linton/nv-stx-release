@@ -152,7 +152,7 @@ pub struct PinnedGenerations {
 #[derive(Clone, PartialEq, Eq, ::prost::Message)]
 pub struct TargetIdentity {
     /// The variant; `None` when absent or unknown to this release.
-    #[prost(oneof = "target_identity::Kind", tags = "1, 2, 3, 4, 5, 8, 9")]
+    #[prost(oneof = "target_identity::Kind", tags = "1, 2, 3, 4, 5, 8, 9, 10")]
     pub kind: Option<target_identity::Kind>,
 }
 
@@ -182,8 +182,24 @@ pub mod target_identity {
         /// A CreateBucket or DeleteBucket (bucket ops), unary.
         #[prost(message, tag = "9")]
         Bucket(super::BucketTarget),
+        /// (S1.14 task 3, pilot) A CreateTenantPrincipal, unary.
+        #[prost(message, tag = "10")]
+        Principal(super::PrincipalTarget),
     }
 }
+
+/// (S1.14 task 3, pilot allocation; the SEAM-08 §3.10 row is owed in lane nv-stx's docs PR) A CreateTenantPrincipal
+/// target, carrying a SEAM-14 kind 13 token whose binding target is `CreatePrincipal`. It names nothing but the
+/// operation: storage mints every ID, the access key ID and the secret.
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+pub struct PrincipalTarget {
+    /// [`PRINCIPAL_OP_CREATE`]; 0 and every other code are refused.
+    #[prost(uint32, tag = "1")]
+    pub op: u32,
+}
+
+/// `PrincipalTarget.op`: CreateTenantPrincipal.
+pub const PRINCIPAL_OP_CREATE: u32 = 1;
 
 /// A CreateBucket or DeleteBucket target (bucket ops; SEAM-14 kind 13 token).
 #[derive(Clone, PartialEq, Eq, ::prost::Message)]
@@ -536,7 +552,7 @@ pub struct Completed {
 #[derive(Clone, PartialEq, Eq, ::prost::Message)]
 pub struct Outcome {
     /// The variant; `None` when absent or unknown to this release.
-    #[prost(oneof = "outcome::Kind", tags = "1, 2, 3, 4, 5")]
+    #[prost(oneof = "outcome::Kind", tags = "1, 2, 3, 4, 5, 6")]
     pub kind: Option<outcome::Kind>,
 }
 
@@ -560,6 +576,50 @@ pub mod outcome {
         /// A committed CreateBucket or DeleteBucket (bucket ops).
         #[prost(message, tag = "5")]
         Bucket(super::BucketDone),
+        /// (S1.14 task 3, pilot) A committed CreateTenantPrincipal, with its new secret.
+        #[prost(message, tag = "6")]
+        Principal(super::PrincipalDone),
+    }
+}
+
+/// (S1.14 task 3, pilot) A committed CreateTenantPrincipal: the one message that carries a new S3 secret, from storage
+/// to the lb, once. `Debug` shows only lengths, never the access key ID or a secret byte, and the secret is wiped on
+/// drop (as `HelloAck`'s permit key).
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+#[prost(skip_debug)]
+pub struct PrincipalDone {
+    /// 16-byte storage-minted `PrincipalId`.
+    #[prost(bytes = "vec", tag = "1")]
+    pub principal_id: Vec<u8>,
+    /// The new access key ID, `NX` and 18 RFC 4648 base32 characters.
+    #[prost(bytes = "vec", tag = "2")]
+    pub access_key_id: Vec<u8>,
+    /// The new secret, exactly 30 bytes.
+    #[prost(bytes = "vec", tag = "3")]
+    pub secret: Vec<u8>,
+    /// 16-byte storage-minted `CommitId`.
+    #[prost(bytes = "vec", tag = "4")]
+    pub commit_id: Vec<u8>,
+}
+
+impl core::fmt::Debug for PrincipalDone {
+    // SEAM-08 INV-RPC-19: a client secret never reaches a log, trace or ErrorStatus through this message
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("PrincipalDone")
+            .field("principal_id_len", &self.principal_id.len())
+            .field("access_key_id_len", &self.access_key_id.len())
+            .field("secret_len", &self.secret.len())
+            .field("commit_id_len", &self.commit_id.len())
+            .finish()
+    }
+}
+
+// SEAM-08 INV-RPC-19: the secret and its access key ID are zeroized when the message is dropped, on every path
+impl Drop for PrincipalDone {
+    fn drop(&mut self) {
+        use zeroize::Zeroize as _;
+        self.secret.zeroize();
+        self.access_key_id.zeroize();
     }
 }
 

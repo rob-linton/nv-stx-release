@@ -7,13 +7,15 @@
 //! A packet that does not fit the caller's buffer is refused (`SeqpacketError::Truncated`), never cut short: the
 //! kernel would otherwise drop the rest of the packet silently.
 
+use std::io::IoSlice;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
 use rustix::net::{
-    AddressFamily, RecvFlags, SendFlags, SocketAddrUnix, SocketFlags, SocketType, accept_with,
-    bind, connect as connect_fd, listen, recv, send, socket_with, sockopt,
+    AddressFamily, RecvFlags, SendAncillaryBuffer, SendFlags, SocketAddrUnix, SocketFlags,
+    SocketType, accept_with, bind, connect as connect_fd, listen, recv, send, sendmsg, socket_with,
+    sockopt,
 };
 
 use super::peer::PeerCred;
@@ -97,6 +99,55 @@ impl SeqpacketSocket {
         }
         match send(&self.0, packet, SendFlags::NOSIGNAL | SendFlags::DONTWAIT) {
             Ok(n) if n == packet.len() => Ok(true),
+            Ok(_) => Err(SeqpacketError::Io(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "seqpacket: short send",
+            ))),
+            Err(rustix::io::Errno::AGAIN) => Ok(false),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// [`Self::send`] of one packet gathered from `parts` (`sendmsg`'s iovec): the kernel joins the parts into a single
+    /// packet, so a caller sends a frame whose payload stays in its own buffer, with no userspace copy into a packet
+    /// buffer. The packet is all of `parts` in order, or nothing; an empty total is refused as by [`Self::send`].
+    pub fn send_vectored(&self, parts: &[IoSlice<'_>]) -> Result<(), SeqpacketError> {
+        match self.sendmsg_whole(parts, SendFlags::NOSIGNAL)? {
+            true => Ok(()),
+            // without MSG_DONTWAIT a full socket blocks (or times out as an `Io` error), so this is not reached
+            false => Err(SeqpacketError::Io(std::io::ErrorKind::WouldBlock.into())),
+        }
+    }
+
+    /// [`Self::try_send`] of one packet gathered from `parts`: `Ok(true)` when it was sent whole, `Ok(false)` when the
+    /// socket has no room for it now and nothing was sent.
+    pub fn try_send_vectored(&self, parts: &[IoSlice<'_>]) -> Result<bool, SeqpacketError> {
+        self.sendmsg_whole(parts, SendFlags::NOSIGNAL | SendFlags::DONTWAIT)
+    }
+
+    /// One `sendmsg` of `parts` as one packet: `Ok(false)` on `EAGAIN`, an error for an empty total or a short send.
+    fn sendmsg_whole(
+        &self,
+        parts: &[IoSlice<'_>],
+        flags: SendFlags,
+    ) -> Result<bool, SeqpacketError> {
+        let total = parts
+            .iter()
+            .try_fold(0usize, |n, p| n.checked_add(p.len()))
+            .ok_or_else(|| {
+                SeqpacketError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "seqpacket: the parts' total length overflows",
+                ))
+            })?;
+        if total == 0 {
+            return Err(SeqpacketError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "seqpacket: an empty packet reads as a close",
+            )));
+        }
+        match sendmsg(&self.0, parts, &mut SendAncillaryBuffer::default(), flags) {
+            Ok(n) if n == total => Ok(true),
             Ok(_) => Err(SeqpacketError::Io(std::io::Error::new(
                 std::io::ErrorKind::WriteZero,
                 "seqpacket: short send",

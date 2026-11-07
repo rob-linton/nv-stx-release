@@ -24,9 +24,10 @@ use nv_stx_metadata::records::publication::{
     PublicationMarker, VersionReleaseRow,
 };
 use nv_stx_types::context::RequestContext;
-use nv_stx_types::id::{BucketId, CommitId, InternalGenerationId};
+use nv_stx_types::id::{BucketId, CommitId, InternalGenerationId, OutboxEventId};
 use nv_stx_types::name::ObjectKey;
 
+use super::gc_handoff::{self, Handoff};
 use super::publication::{PUBLISH_CONFLICT_RETRIES, fenced_bucket};
 
 const ORIGIN: &str = "nv-stx-object-io/pipeline.delete";
@@ -44,6 +45,11 @@ pub struct DeleteRequest<'a> {
     pub generation: InternalGenerationId,
     /// The DELETE's own commit identity, storage-minted and fresh.
     pub commit_id: CommitId,
+    /// (WP-D0-13 task 6) The ID of the `gc.handoff` outbox event the DELETE commits with (SEAM-02 0x0022),
+    /// kernel-minted by the caller.
+    pub handoff_event_id: OutboxEventId,
+    /// When the DELETE runs (the event's advisory time; informational, never a decision, SEAM-06 INV-LK-31).
+    pub now_ns: i64,
 }
 
 /// A committed DELETE.
@@ -63,7 +69,7 @@ fn refuse(code: nv_stx_errors::ErrorCode) -> NvStxError {
 }
 
 /// One attempt's reads, checks and buffered deletes. Lock order: the head, then the version key, as a publication.
-async fn attempt<T: GuardedTxn>(
+async fn attempt<T: GuardedTxn + Send>(
     txn: &mut T,
     req: &DeleteRequest<'_>,
     head_key: &ObjectHeadKey,
@@ -138,6 +144,19 @@ async fn attempt<T: GuardedTxn>(
         key: req.key.clone(),
         generation: req.generation,
     })?;
+    // WP-D0-13 task 6 (XO ruling, 7 November 2026): the durable handoff of the removed version commits with the
+    // DELETE, carrying its root (the version row is gone afterwards); its partition head is locked last (OD-MD-06)
+    if let Some(root) = &version.record.manifest_root {
+        let h = Handoff::Deleted {
+            bucket: req.bucket,
+            key: req.key.clone(),
+            generation: req.generation,
+            root: root.clone(),
+        };
+        let ev = gc_handoff::draft(req.ctx, req.handoff_event_id, req.commit_id, req.now_ns, &h)
+            .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
+        txn.emit(ev).await?;
+    }
     // the head was read for update, so a concurrent PUT conflicts this commit and the loop re-evaluates both checks
     Ok(version.record.manifest_root)
 }

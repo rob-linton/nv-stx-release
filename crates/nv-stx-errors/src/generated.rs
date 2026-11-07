@@ -58,6 +58,9 @@ pub mod tel;
 #[rustfmt::skip]
 pub mod lk;
 
+#[rustfmt::skip]
+pub mod bil;
+
 /// The SEAM-20 §3.20 kind defaults and `not_found` resource table, from `schemas/errors/s3-mapping.v1.toml`; read
 /// through [`crate::map::s3`].
 #[rustfmt::skip]
@@ -81,4 +84,5 @@ pub(crate) static DOMAINS: &[&[CodeEntry]] = &[
     &adm::ENTRIES,
     &con::ENTRIES,
     &tel::ENTRIES,
+    &bil::ENTRIES,
 ];

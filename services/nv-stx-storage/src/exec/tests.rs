@@ -3034,3 +3034,7 @@ mod put_tests;
 
 #[path = "bucket_tests.rs"]
 mod bucket_tests;
+
+#[cfg(test)]
+#[path = "principal_tests.rs"]
+mod principal_tests;
