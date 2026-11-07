@@ -554,6 +554,51 @@ details.mgt_local_only_refused.route=/local/v1/node/claim
 details.mgt_local_only_refused.transport=1
 details.mgt_local_only_refused.suppressed=3
 
+== claim-renewed-local
+hex: 08011210a02700000000000000000000000000271882801c22180a14080212106e640000000000000000000000000001100428bc9a89cd818081f11832020801
+hex: 3a1b0a190a106e64000000000000000000000000000112056167656e74420212004a340a14080212106e640000000000000000000000000001120a6e6f64655f
+hex: 636c61696d1a10636c000000000000000000000000000450035a020a00980103aa01020a00ba01369280e001310a1b080312156c6f63616c2e6e6f64652e636c
+hex: 61696d5f696e666f18011210636c00000000000000000000000000041802
+kind=mgt.claim.renewed
+reencode=identical
+schema_version=1
+event_id=a0270000000000000000000000000027
+kind_code=458754
+stream={}
+stream.scope={}
+stream.scope.kind=2
+stream.scope.node_id=6e640000000000000000000000000001
+stream.stream_kind=4
+occurred_unix_ns=1793000000123456828
+clock={}
+clock.state=1
+source={}
+source.live={}
+source.live.node_id=6e640000000000000000000000000001
+source.live.service=agent
+actor={}
+actor.node_root={}
+target={}
+target.scope={}
+target.scope.kind=2
+target.scope.node_id=6e640000000000000000000000000001
+target.resource_kind=node_claim
+target.resource_id=636c0000000000000000000000000004
+action=3
+outcome={}
+outcome.succeeded={}
+claim_class=3
+mode={}
+mode.production={}
+details={}
+details.mgt_claim_renewed={}
+details.mgt_claim_renewed.common={}
+details.mgt_claim_renewed.common.origin=3
+details.mgt_claim_renewed.common.operation_name=local.node.claim_info
+details.mgt_claim_renewed.common.route_registry_version=1
+details.mgt_claim_renewed.claim_id=636c0000000000000000000000000004
+details.mgt_claim_renewed.secret_generation=2
+
 == kind-ext-package-verified
 hex: 08011210a01900000000000000000000000000191881802022180a14080212106e640000000000000000000000000001100428ae9a89cd818081f11832020801
 hex: 3a1b0a190a106e64000000000000000000000000000112056167656e74421b0a190a107072000000000000000000000000000712056c6f63616c4a380a140802

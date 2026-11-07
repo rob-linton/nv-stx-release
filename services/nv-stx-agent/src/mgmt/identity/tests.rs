@@ -83,6 +83,12 @@ fn first_enable_then_restart_keeps_the_node_id() {
     );
     let leaf_a = a.certified.cert[0].clone();
     let (node, fp) = (a.node_id, a.fingerprint);
+    // claim-info's pin: the MK SPKI SHA-256, never the per-start leaf's
+    let mk_pin = a.mk_spki_sha256().expect("the MK certificate parses");
+    assert_ne!(
+        Some(mk_pin),
+        nv_stx_identity::peer_binding::leaf_spki_sha256(leaf_a.as_ref())
+    );
     drop(a);
 
     let b = start_settled(&d.0).unwrap();
@@ -97,6 +103,11 @@ fn first_enable_then_restart_keeps_the_node_id() {
         "every start issues its own MTK leaf"
     );
     assert_eq!(file_pin(&b).fingerprint, fp);
+    assert_eq!(
+        b.mk_spki_sha256(),
+        Some(mk_pin),
+        "the pin survives a restart"
+    );
 }
 
 /// DENY: a journal lost under an existing MK, or an MK lost under an existing journal, refuses the start (69, never

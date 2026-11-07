@@ -84,6 +84,16 @@ impl fmt::Debug for NodeIdentity {
     }
 }
 
+impl NodeIdentity {
+    /// SHA-256 of the `MK` certificate's SubjectPublicKeyInfo (the chain's second certificate): the pin `claim-info`
+    /// returns (SEAM-17 §3.10.5). `MK` never changes (SEAM-13 INV-ID-13), unlike the per-start `MTK` leaf. `None` when
+    /// the chain has no second certificate or it does not parse.
+    pub(crate) fn mk_spki_sha256(&self) -> Option<[u8; 32]> {
+        let mk = self.certified.cert.get(1)?;
+        nv_stx_identity::peer_binding::leaf_spki_sha256(mk.as_ref())
+    }
+}
+
 /// Why the node identity could not be established. No variant carries key material.
 #[derive(Debug)]
 pub(crate) enum IdentityError {

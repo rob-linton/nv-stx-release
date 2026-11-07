@@ -444,6 +444,8 @@ impl BootstrapStore for JournalBootstrapStore {
         claim: ActivationClaim,
         expected_rev: Option<u64>,
     ) -> Result<bool, StoreError> {
+        let at = self.now_unix_ns();
+        let node = *self.node.as_bytes();
         self.with(|inner, j| {
             let cas = match (inner.fold.claim.as_ref(), expected_rev) {
                 // a first claim only on a node that never had one and never had an administrator in any state: a
@@ -462,8 +464,37 @@ impl BootstrapStore for JournalBootstrapStore {
             if !claim_step_ok(inner.fold.claim.as_ref(), &rec) {
                 return Ok(false);
             }
+            // a renewal (an open claim's secret replaced, `Bootstrap::renew`) carries its J1 mgt.claim.renewed record
+            // in the same batch (SEAM-18 OD-TEL-23), built before anything is written
+            let renewed = inner.fold.claim.as_ref().is_some_and(|s| {
+                s.claim.state == ClaimState::Open
+                    && rec.claim.state == ClaimState::Open
+                    && rec.claim.claim_id == s.claim.claim_id
+                    && rec.claim.secret_generation > s.claim.secret_generation
+            });
+            let audit = if renewed {
+                Some(
+                    crate::mgmt::claim_audit::record(
+                        node,
+                        at.ok_or(StoreError::Unavailable)?,
+                        crate::mgmt::claim_audit::ClaimEvent::Renewed {
+                            claim_id: *rec.claim.claim_id.as_bytes(),
+                            secret_generation: rec.claim.secret_generation,
+                        },
+                    )
+                    .map_err(|e| {
+                        tracing::warn!(error = %e, "node claim: the renewal's audit record could not be built");
+                        StoreError::Unavailable
+                    })?,
+                )
+            } else {
+                None
+            };
             let bytes = codec::encode_node_activation(&rec).map_err(|_| StoreError::Unavailable)?;
-            append(inner, j, &[(CLAIM_RECORD_TYPE, PAYLOAD_VERSION, bytes)])?;
+            let mut batch = vec![(CLAIM_RECORD_TYPE, PAYLOAD_VERSION, bytes)];
+            batch.extend(audit);
+            // the renewed claim and its audit record in one batch: both durable or neither
+            append(inner, j, &batch)?;
             inner.fold.claim = Some(rec);
             Ok(true)
         })
@@ -1199,7 +1230,11 @@ mod tests {
         assert_eq!(h.claim(), Ok(Some(c)));
         // PRESERVE: the current revision writes
         assert_eq!(h.put_claim(renewed.clone(), Some(1)), Ok(true));
-        assert_eq!(frame_count(&j), n + 1);
+        assert_eq!(
+            frame_count(&j),
+            n + 2,
+            "the renewed claim and its mgt.claim.renewed record"
+        );
         assert_eq!(h.claim(), Ok(Some(renewed)));
     }
 
@@ -1609,7 +1644,11 @@ mod tests {
         fake.lock().unwrap().fault = Fault::Off;
         assert_eq!(h.put_claim(renewed.clone(), Some(1)), Ok(true));
         assert_eq!(h.claim(), Ok(Some(renewed)));
-        assert_eq!(fake.lock().unwrap().frames.len(), n + 1);
+        assert_eq!(
+            fake.lock().unwrap().frames.len(),
+            n + 2,
+            "the renewed claim and its mgt.claim.renewed record"
+        );
     }
 
     // ---- atomicity ----

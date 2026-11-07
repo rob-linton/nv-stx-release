@@ -1,6 +1,8 @@
 //! `agent.mgmt.local` (SEAM-12 0x0002; SEAM-17 §3.10.4, §3.10.5; WP-D0-05 S1.5 PR-2): the uid-0 Unix socket and its
-//! routes, `POST /local/v1/node/claim` and (S1.8 task 2) `GET /local/v1/development`, the read-only development-mode
-//! view. A non-root peer on the status route gets 403 `MGT_LOCAL_ONLY_OPERATION` and is not audited (no MGT
+//! routes, `POST /local/v1/node/claim`, `POST /local/v1/node/claim-info` (no body: renews the claim secret and returns
+//! it once with the `MK` SPKI SHA-256, its J1 `mgt.claim.renewed` record in the renewal's batch) and (S1.8 task 2)
+//! `GET /local/v1/development`, the read-only development-mode view. All are local-only: the TLS listeners have no
+//! such route. A non-root peer on the status route gets 403 `MGT_LOCAL_ONLY_OPERATION` and is not audited (no MGT
 //! audit_code names the route yet; residual in the PR body). The mode changes only on `agent.admin.local`
 //! ([`super::admin`]).
 //!
@@ -23,7 +25,7 @@
 //!
 //! Residuals of this slice (in the PR body): the `0x0040` operation and `0x0042` idempotency record are not in the
 //! consume batch yet (S4c-2 codecs), so a retry with the same key is not replayed and `secret_not_replayed`/409 are not
-//! served; `claim-info`; the socket group `nvstx-admin`; sessions live in memory (OD-AUZ-05, XO ruling Q2). A clean
+//! served; the socket group `nvstx-admin`; sessions live in memory (OD-AUZ-05, XO ruling Q2). A clean
 //! stop writes the refusal fold's outstanding counts ([`ClaimHost::flush_refusals`]).
 
 use std::collections::HashMap;
@@ -48,8 +50,8 @@ use nv_stx_errors::map::problem::{
 };
 use nv_stx_errors::{ErrorCode, auz, err, mgt, registry};
 use nv_stx_mgmt_api::auth::{
-    ClaimRequest, ClaimResponse, LOCAL_CLAIM_PATH, LoginResponse, PrincipalRef, Secret,
-    SessionView, WARNING_LOGIN_REQUIRED, WarningView,
+    ClaimInfoResponse, ClaimRequest, ClaimResponse, LOCAL_CLAIM_INFO_PATH, LOCAL_CLAIM_PATH,
+    LoginResponse, PrincipalRef, Secret, SessionView, WARNING_LOGIN_REQUIRED, WarningView,
 };
 use nv_stx_mgmt_api::meta::Rfc3339Millis;
 use nv_stx_types::generation::CredentialGeneration;
@@ -104,11 +106,15 @@ pub(crate) struct ClaimHost {
     origin: Instant,
     /// The wall clock at `origin`, in Unix milliseconds, for display only (no trusted time, SEAM-06).
     wall_origin_ms: u64,
-    /// The local-only refusals' fold (SEAM-18 §3.7, [`super::claim_audit::RefusalFold`]).
+    /// The local-only refusals' fold (SEAM-18 §3.7, [`super::claim_audit::RefusalFold`]), one per route.
     refusals: Mutex<super::claim_audit::RefusalFold>,
+    info_refusals: Mutex<super::claim_audit::RefusalFold>,
     /// The refused logins' folds, one per kind, keyed by the throttle's source key (SEAM-18 §3.7).
     login_failed: Mutex<super::claim_audit::RefusalFold<Vec<u8>>>,
     login_throttled: Mutex<super::claim_audit::RefusalFold<Vec<u8>>>,
+    /// SHA-256 of the `MK` certificate's SubjectPublicKeyInfo, which `claim-info` returns; `None` until attached, and
+    /// `claim-info` then answers `AUZ_DEPENDENCY_UNAVAILABLE` before renewing anything.
+    mgmt_spki_sha256: Option<[u8; 32]>,
 }
 
 impl std::fmt::Debug for ClaimHost {
@@ -208,11 +214,29 @@ impl ClaimHost {
                 origin: Instant::now(),
                 wall_origin_ms,
                 refusals: Mutex::new(super::claim_audit::RefusalFold::default()),
+                info_refusals: Mutex::new(super::claim_audit::RefusalFold::default()),
                 login_failed: Mutex::new(super::claim_audit::RefusalFold::default()),
                 login_throttled: Mutex::new(super::claim_audit::RefusalFold::default()),
+                mgmt_spki_sha256: None,
             },
             created,
         ))
+    }
+
+    /// The host with the `MK` SPKI SHA-256 that `claim-info` returns (SEAM-17 §3.10.5).
+    pub(crate) fn with_mgmt_spki_sha256(mut self, spki_sha256: Option<[u8; 32]>) -> Self {
+        self.mgmt_spki_sha256 = spki_sha256;
+        self
+    }
+
+    fn fold(
+        &self,
+        route: super::claim_audit::LocalRoute,
+    ) -> &Mutex<super::claim_audit::RefusalFold> {
+        match route {
+            super::claim_audit::LocalRoute::Claim => &self.refusals,
+            super::claim_audit::LocalRoute::ClaimInfo => &self.info_refusals,
+        }
     }
 
     /// The host with its packages store (S1.7 PR-1).
@@ -260,19 +284,24 @@ impl ClaimHost {
         u64::try_from(self.origin.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
 
-    /// Folds a local-only refusal of `uid` and writes its J1 record when it opens a window (SEAM-18 §3.7). Called
-    /// after the answer was written, so the refusal's answer never waits on the journal.
-    pub(crate) fn refused(&self, uid: u32) {
+    /// Folds a local-only refusal of `uid` on `route` and writes its J1 record when it opens a window (SEAM-18 §3.7).
+    /// Called after the answer was written, so the refusal's answer never waits on the journal.
+    pub(crate) fn refused(&self, uid: u32, route: super::claim_audit::LocalRoute) {
         let now = self.now_ms();
-        let Some(suppressed) = self.refusals.lock().ok().and_then(|mut f| f.note(uid, now)) else {
+        let fold = self.fold(route);
+        let Some(suppressed) = fold.lock().ok().and_then(|mut f| f.note(uid, now)) else {
             return;
         };
         if let Err(e) = self
             .store
-            .append_audit(super::claim_audit::ClaimEvent::Refused { uid, suppressed })
+            .append_audit(super::claim_audit::ClaimEvent::Refused {
+                uid,
+                suppressed,
+                route,
+            })
         {
             // its count is carried into the uid's next record, never dropped uncounted
-            if let Ok(mut f) = self.refusals.lock() {
+            if let Ok(mut f) = fold.lock() {
                 f.unwritten(&uid, suppressed);
             }
             tracing::warn!(
@@ -311,24 +340,32 @@ impl ClaimHost {
     /// record per key with refusals folded since its last record, which can be that key's second record in its window.
     /// Returns the records written; a record that is not written is logged (the stop goes on).
     pub(crate) fn flush_refusals(&self) -> usize {
-        let held = self
-            .refusals
-            .lock()
-            .map(|mut f| f.drain())
-            .unwrap_or_default();
         let mut written = 0usize;
-        for (uid, suppressed) in held {
-            match self
-                .store
-                .append_audit(super::claim_audit::ClaimEvent::Refused { uid, suppressed })
-            {
-                Ok(()) => written = written.saturating_add(1),
-                Err(e) => tracing::warn!(
-                    f.uid = uid,
-                    f.suppressed = suppressed,
-                    error = ?e,
-                    "local-only refusals at stop: the J1 audit record was not written"
-                ),
+        for route in [
+            super::claim_audit::LocalRoute::Claim,
+            super::claim_audit::LocalRoute::ClaimInfo,
+        ] {
+            let held = self
+                .fold(route)
+                .lock()
+                .map(|mut f| f.drain())
+                .unwrap_or_default();
+            for (uid, suppressed) in held {
+                match self
+                    .store
+                    .append_audit(super::claim_audit::ClaimEvent::Refused {
+                        uid,
+                        suppressed,
+                        route,
+                    }) {
+                    Ok(()) => written = written.saturating_add(1),
+                    Err(e) => tracing::warn!(
+                        f.uid = uid,
+                        f.suppressed = suppressed,
+                        error = ?e,
+                        "local-only refusals at stop: the J1 audit record was not written"
+                    ),
+                }
             }
         }
         for r in [
@@ -405,6 +442,44 @@ impl ClaimHost {
                 "refused login: the J1 audit record was not written; its count is carried forward"
             );
         }
+    }
+
+    /// Renews the claim secret (SEAM-17 §3.10.5 `claim-info`): the batch writes the claim at the next
+    /// `secret_generation` with its J1 `mgt.claim.renewed` record, and the new secret is returned once. It is never
+    /// logged; only its hash is stored (SEAM-14 INV-AUZ-42).
+    fn renew(&self) -> Result<ClaimInfoResponse, Refusal> {
+        // checked before anything is renewed, so a host without it never burns a secret it cannot pair with its pin
+        let spki = self
+            .mgmt_spki_sha256
+            .ok_or(Refusal::problem(auz::AUZ_DEPENDENCY_UNAVAILABLE))?;
+        // Per SEAM-14 §3.19 S4-1, the proof is LocalRoot, which only the uid-0 path of `respond` reaches
+        let (issued, event) = self
+            .bootstrap
+            .renew(ClaimProof::LocalRoot)
+            .map_err(|e| match e {
+                AuthError::BootstrapClosed => Refusal::problem(auz::AUZ_BOOTSTRAP_CLOSED),
+                AuthError::OutcomeUnknown => Refusal::problem(err::ERR_OUTCOME_UNKNOWN),
+                _ => Refusal::problem(auz::AUZ_DEPENDENCY_UNAVAILABLE),
+            })?;
+        let BootstrapEvent::ClaimRenewed {
+            claim_id,
+            secret_generation,
+        } = event
+        else {
+            return Err(Refusal::problem(auz::AUZ_DEPENDENCY_UNAVAILABLE));
+        };
+        // its J1 mgt.claim.renewed record was committed in the renewal's batch; IDs only, never the secret
+        tracing::info!(
+            f.claim_id = %claim_id.to_text(),
+            f.secret_generation = secret_generation,
+            "node claim secret renewed on agent.mgmt.local (every earlier secret stops verifying)"
+        );
+        Ok(ClaimInfoResponse {
+            claim_id: issued.claim_id().to_text(),
+            secret: Secret::new(issued.text()),
+            secret_generation: secret_generation.to_string(),
+            spki_sha256: spki.iter().map(|b| format!("{b:02x}")).collect(),
+        })
     }
 
     fn wall(&self, mono_ms: u64) -> Result<Rfc3339Millis, ()> {
@@ -787,40 +862,44 @@ pub(crate) async fn respond<S: AsyncRead + AsyncWrite + Unpin>(
     uid: u32,
     host: &Arc<ClaimHost>,
 ) {
-    let mut status_route = false;
+    let mut route = None;
     let outcome =
-        match tokio::time::timeout(REQUEST_DEADLINE, read_request(s, uid, &mut status_route)).await
-        {
-            Ok(Ok(LocalRequest::Claim(req))) => {
+        match tokio::time::timeout(REQUEST_DEADLINE, read_request(s, uid, &mut route)).await {
+            Ok(Ok(input)) => {
+                // every handler reads or writes the journal under its lock: off the async workers
                 let host = Arc::clone(host);
-                match tokio::task::spawn_blocking(move || host.consume(&req.admin, &req.password))
-                    .await
+                match tokio::task::spawn_blocking(move || match input {
+                    Input::Claim(req) => host
+                        .consume(&req.admin, &req.password)
+                        .map(|r| Done::Claimed(Box::new(r))),
+                    Input::ClaimInfo => host.renew().map(Done::Renewed),
+                    Input::DevelopmentStatus => development_status(&host).map(Done::View),
+                })
+                .await
                 {
-                    Ok(Ok(body)) => serde_json::to_vec(&body)
-                        .map(|b| (201, b))
-                        .map_err(|_| Refusal::problem(err::ERR_INTERNAL)),
-                    Ok(Err(r)) => Err(r),
+                    Ok(r) => r,
                     Err(_) => Err(Refusal::problem(auz::AUZ_DEPENDENCY_UNAVAILABLE)),
                 }
-            }
-            Ok(Ok(LocalRequest::DevelopmentStatus)) => {
-                // the view reads the journal under its lock: off the async workers, as the claim is
-                let host = Arc::clone(host);
-                tokio::task::spawn_blocking(move || development_status(&host))
-                    .await
-                    .unwrap_or_else(|_| Err(Refusal::problem(err::ERR_INTERNAL)))
             }
             Ok(Err(refusal)) => Err(refusal),
             // an expired deadline: closed, nothing rendered (SEAM-20 §3.21 PreAuthGate precedent)
             Err(_) => Err(Refusal::Close),
         };
-    // a local-only refusal on the claim route is audited (folded per uid, SEAM-18 §3.7), after its answer; the status
-    // route's refusal is not (no MGT audit_code names it yet, and the fold's record names the claim route; seam note)
-    let local_only = uid != 0
-        && !status_route
-        && matches!(&outcome, Err(Refusal::Problem { code, .. }) if *code == mgt::MGT_LOCAL_ONLY_OPERATION);
+    // a local-only refusal on the claim routes is audited (folded per uid and route, SEAM-18 §3.7), after its answer;
+    // the status route's refusal is not (`route` stays `None`: no MGT audit_code names it yet; seam note)
+    let local_only = route.filter(|_| {
+        uid != 0
+            && matches!(&outcome, Err(Refusal::Problem { code, .. }) if *code == mgt::MGT_LOCAL_ONLY_OPERATION)
+    });
     let bytes = match outcome {
-        Ok((status, body)) => Some(response(status, reason(status), "application/json", &body)),
+        // both answers carry `cache-control: no-store` ([`response`]); the claim-info secret is in this body only
+        Ok(Done::Claimed(body)) => serde_json::to_vec(&body)
+            .ok()
+            .map(|b| response(201, "Created", "application/json", &b)),
+        Ok(Done::Renewed(body)) => serde_json::to_vec(&body)
+            .ok()
+            .map(|b| response(200, "OK", "application/json", &b)),
+        Ok(Done::View(body)) => Some(response(200, reason(200), "application/json", &body)),
         Err(Refusal::Close) => None,
         Err(Refusal::Problem {
             code,
@@ -832,22 +911,21 @@ pub(crate) async fn respond<S: AsyncRead + AsyncWrite + Unpin>(
         let _ = s.write_all(&b).await;
     }
     let _ = s.shutdown().await;
-    if local_only {
+    if let Some(route) = local_only {
         let host = Arc::clone(host);
-        let _ = tokio::task::spawn_blocking(move || host.refused(uid)).await;
+        let _ = tokio::task::spawn_blocking(move || host.refused(uid, route)).await;
     }
 }
 
 /// `GET /local/v1/development` (SEAM-17 §3.18.2, §3.18.3): the development-mode view, read-only.
-fn development_status(host: &ClaimHost) -> Result<(u16, Vec<u8>), Refusal> {
+fn development_status(host: &ClaimHost) -> Result<Vec<u8>, Refusal> {
     // never an empty or default view for a state machine that is not there (SEAM-20 INV-ERR-09)
     let dev = host
         .devmode
         .as_ref()
         .ok_or_else(|| Refusal::problem(err::ERR_DEPENDENCY_UNAVAILABLE))?;
     let view = dev.view().map_err(Refusal::problem)?;
-    let body = serde_json::to_vec(&view).map_err(|_| Refusal::problem(err::ERR_INTERNAL))?;
-    Ok((200, body))
+    serde_json::to_vec(&view).map_err(|_| Refusal::problem(err::ERR_INTERNAL))
 }
 
 /// A claim request that passed every refusal before the handler.
@@ -857,20 +935,30 @@ struct ClaimInput {
 }
 
 /// A request that passed every refusal before its handler.
-enum LocalRequest {
+enum Input {
     /// `POST /local/v1/node/claim`.
     Claim(ClaimInput),
+    /// `POST /local/v1/node/claim-info` (no body).
+    ClaimInfo,
     /// `GET /local/v1/development`.
     DevelopmentStatus,
 }
 
-/// Reads and checks one request, in SEAM-17 §3.10.5's order; `status_route` is set once the target is the
-/// development status route.
+/// A handler's answer.
+enum Done {
+    Claimed(Box<ClaimResponse>),
+    Renewed(ClaimInfoResponse),
+    /// The development-mode view's body (200).
+    View(Vec<u8>),
+}
+
+/// Reads and checks one request, in SEAM-17 §3.10.5's order. `route` is set once the target names an audited claim
+/// route; the development status route leaves it `None`.
 async fn read_request<S: AsyncRead + Unpin>(
     s: &mut S,
     uid: u32,
-    status_route: &mut bool,
-) -> Result<LocalRequest, Refusal> {
+    route: &mut Option<super::claim_audit::LocalRoute>,
+) -> Result<Input, Refusal> {
     // 1. the head, for every peer
     // SEAM-17 INV-MGT-57: bounded HTTP/1.1 only, one request, Content-Length framing, no Transfer-Encoding or Expect
     let mut buf = Vec::with_capacity(1024);
@@ -897,7 +985,6 @@ async fn read_request<S: AsyncRead + Unpin>(
     let headers = parse_headers(head).ok_or_else(malformed)?;
     // the development status route (SEAM-17 §3.10.4: LocalOnly, node-root on this socket; SEAM-12 INV-NET-36)
     if target == DEVELOPMENT_STATUS_PATH {
-        *status_route = true;
         // SEAM-17 OD-MGT-13: only uid 0 reads it; a non-root peer is refused before anything else is checked
         if uid != 0 {
             return Err(Refusal::problem(mgt::MGT_LOCAL_ONLY_OPERATION));
@@ -913,12 +1000,15 @@ async fn read_request<S: AsyncRead + Unpin>(
         {
             return Err(malformed());
         }
-        return Ok(LocalRequest::DevelopmentStatus);
+        return Ok(Input::DevelopmentStatus);
     }
-    // 2. a non-root peer on the claim route, before its body is read (SEAM-17 §3.10.4, CT-MGT-77)
-    if target != LOCAL_CLAIM_PATH {
-        return Err(Refusal::problem(err::ERR_CONCEALED_NOT_FOUND));
-    }
+    // 2. a non-root peer on a claim route, before its body is read (SEAM-17 §3.10.4, CT-MGT-77)
+    let this = match target {
+        LOCAL_CLAIM_PATH => super::claim_audit::LocalRoute::Claim,
+        LOCAL_CLAIM_INFO_PATH => super::claim_audit::LocalRoute::ClaimInfo,
+        _ => return Err(Refusal::problem(err::ERR_CONCEALED_NOT_FOUND)),
+    };
+    *route = Some(this);
     // SEAM-17 OD-MGT-13: only uid 0 (node-root) reaches a LocalOnly route; `respond` audits the refusal
     if uid != 0 {
         return Err(Refusal::problem(mgt::MGT_LOCAL_ONLY_OPERATION));
@@ -957,6 +1047,14 @@ async fn read_request<S: AsyncRead + Unpin>(
     if body.len() != declared {
         return Err(malformed());
     }
+    // claim-info has no body (SEAM-17 §3.10.5): a non-empty one is 400, and nothing is renewed
+    if this == super::claim_audit::LocalRoute::ClaimInfo {
+        return if declared == 0 {
+            Ok(Input::ClaimInfo)
+        } else {
+            Err(malformed())
+        };
+    }
     // one JSON object with exactly the two members (serde would also take the array form of a struct)
     let value: serde_json::Value = serde_json::from_slice(&body).map_err(|_| malformed())?;
     if !value.is_object() {
@@ -967,7 +1065,7 @@ async fn read_request<S: AsyncRead + Unpin>(
     // Per SEAM-14 §3.4, 15-256 bytes of UTF-8; the value is never echoed
     let password = SecretBytes::new_password(req.password.expose().as_bytes())
         .map_err(|_| Refusal::field("password"))?;
-    Ok(LocalRequest::Claim(ClaimInput { admin, password }))
+    Ok(Input::Claim(ClaimInput { admin, password }))
 }
 
 /// SEAM-20 §3.16: 16-128 bytes of `[A-Za-z0-9._~-]`.

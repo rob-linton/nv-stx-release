@@ -1,6 +1,10 @@
-//! `nv-stxctl node claim` over `agent.mgmt.local` (WP-D0-05 S1.5 PR-2; SEAM-17 §3.10.3, §3.10.5).
+//! `nv-stxctl node claim` and `node claim-info` over `agent.mgmt.local` (WP-D0-05 S1.5 PR-2; SEAM-17 §3.10.3, §3.10.5).
 //!
 //! `sudo nv-stxctl node claim --admin <username> [--password-fd N] [--socket <path>]`
+//! `sudo nv-stxctl node claim-info [--socket <path>]`
+//!
+//! - `claim-info` renews the claim secret and prints `claim_id`, `secret`, `secret_generation` and `spki_sha256` on
+//!   stdout, once: the agent never shows that secret again, and every earlier secret stops verifying.
 //!
 //! - The password is read from the TTY, typed twice with echo off, or from `--password-fd N`; never from an argument
 //!   (SEAM-17 INV-MGT-37). It travels only in the request body.
@@ -18,13 +22,15 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-use nv_stx_mgmt_api::auth::{ClaimRequest, ClaimResponse, LOCAL_CLAIM_PATH, Secret};
+use nv_stx_mgmt_api::auth::{
+    ClaimInfoResponse, ClaimRequest, ClaimResponse, LOCAL_CLAIM_INFO_PATH, LOCAL_CLAIM_PATH, Secret,
+};
 
 use crate::remote::{EXIT_USAGE, problem_exit};
 
 /// The usage line.
-pub(crate) const USAGE: &str =
-    "usage: nv-stxctl node claim --admin <username> [--password-fd N] [--socket <path>]";
+pub(crate) const USAGE: &str = "usage: nv-stxctl node claim --admin <username> [--password-fd N] [--socket <path>]\n       \
+     nv-stxctl node claim-info [--socket <path>]";
 /// The production socket (SEAM-19 §3.9).
 pub(crate) const DEFAULT_SOCKET: &str = "/run/nv-stx/agent/mgmt.sock";
 pub(crate) const EXIT_INTERNAL: u8 = 1;
@@ -43,9 +49,49 @@ pub(crate) struct Claim {
     pub(crate) socket: PathBuf,
 }
 
+/// `node claim-info`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ClaimInfo {
+    pub(crate) socket: PathBuf,
+}
+
+/// A local command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Local {
+    Claim(Claim),
+    ClaimInfo(ClaimInfo),
+}
+
 /// Whether `argv` is a local command this module serves.
 pub(crate) fn is_local(argv: &[&str]) -> bool {
-    matches!(argv, ["node", "claim", ..])
+    matches!(argv, ["node", "claim" | "claim-info", ..])
+}
+
+/// Parses a local command.
+///
+/// # Errors
+/// A usage message.
+pub(crate) fn parse_local(argv: &[&str]) -> Result<Local, String> {
+    match argv {
+        ["node", "claim-info", rest @ ..] => {
+            let socket = match rest {
+                [] => PathBuf::from(DEFAULT_SOCKET),
+                ["--socket", path] if !path.is_empty() => PathBuf::from(path),
+                // SEAM-17 INV-MGT-37: no flag carries a secret, and claim-info takes no other
+                [other, ..] => return Err(format!("unexpected argument {other:?}")),
+            };
+            Ok(Local::ClaimInfo(ClaimInfo { socket }))
+        }
+        _ => parse_argv(argv).map(Local::Claim),
+    }
+}
+
+/// Runs a local command.
+pub(crate) fn run_local(l: &Local, out: &mut impl Write, err: &mut impl Write) -> u8 {
+    match l {
+        Local::Claim(c) => run(c, out, err),
+        Local::ClaimInfo(c) => run_claim_info(c, out, err),
+    }
 }
 
 /// Parses `node claim ...`.
@@ -187,6 +233,52 @@ pub(crate) fn request(body: &[u8], key: &str) -> Vec<u8> {
     out
 }
 
+/// The `claim-info` request bytes: no body.
+pub(crate) fn claim_info_request(key: &str) -> Vec<u8> {
+    format!(
+        "POST {LOCAL_CLAIM_INFO_PATH} HTTP/1.1\r\nhost: localhost\r\nidempotency-key: {key}\r\n\
+         content-length: 0\r\nconnection: close\r\n\r\n"
+    )
+    .into_bytes()
+}
+
+/// Runs `node claim-info`.
+pub(crate) fn run_claim_info(c: &ClaimInfo, out: &mut impl Write, err: &mut impl Write) -> u8 {
+    let key = match idempotency_key() {
+        Ok(k) => k,
+        Err(e) => {
+            let _ = writeln!(err, "nv-stxctl: {e}");
+            return EXIT_USAGE;
+        }
+    };
+    match exchange(&c.socket, &claim_info_request(&key)) {
+        Ok((200, body)) => match serde_json::from_slice::<ClaimInfoResponse>(&body) {
+            Ok(r) => {
+                let _ = writeln!(out, "claim_id {}", r.claim_id);
+                let _ = writeln!(out, "secret {}", r.secret.expose());
+                let _ = writeln!(out, "secret_generation {}", r.secret_generation);
+                let _ = writeln!(out, "spki_sha256 {}", r.spki_sha256);
+                let _ = writeln!(
+                    err,
+                    "claim secret renewed: it is shown only now, and every earlier secret no longer verifies"
+                );
+                0
+            }
+            Err(_) => EXIT_INTERNAL,
+        },
+        Ok((status, body)) => {
+            let _ = out.write_all(&body);
+            let _ = writeln!(out);
+            let _ = writeln!(err, "HTTP {status}");
+            problem_exit(&body)
+        }
+        Err(e) => {
+            let _ = writeln!(err, "nv-stxctl: {}: {e}", c.socket.display());
+            EXIT_TRANSPORT
+        }
+    }
+}
+
 /// One request on the local socket at `socket`: the status and the body.
 pub(crate) fn exchange(socket: &Path, req: &[u8]) -> io::Result<(u16, Vec<u8>)> {
     let mut s = UnixStream::connect(socket)?;
@@ -311,6 +403,36 @@ mod tests {
             assert!(parse_argv(bad).is_err(), "{bad:?}");
         }
         assert!(is_local(&["node", "claim"]) && !is_local(&["health", "show"]));
+    }
+
+    #[test]
+    fn node_claim_info_parses_and_takes_no_other_argument() {
+        assert!(is_local(&["node", "claim-info"]));
+        assert_eq!(
+            parse_local(&["node", "claim-info"]).unwrap(),
+            Local::ClaimInfo(ClaimInfo {
+                socket: PathBuf::from(DEFAULT_SOCKET)
+            })
+        );
+        assert_eq!(
+            parse_local(&["node", "claim-info", "--socket", "/tmp/s"]).unwrap(),
+            Local::ClaimInfo(ClaimInfo {
+                socket: PathBuf::from("/tmp/s")
+            })
+        );
+        for bad in [
+            &["node", "claim-info", "--secret", "x"][..],
+            &["node", "claim-info", "--socket"],
+            &["node", "claim-info", "--socket", "/a", "--socket", "/b"],
+        ] {
+            assert!(parse_local(bad).is_err(), "{bad:?}");
+        }
+        let r = String::from_utf8(claim_info_request("ik_X")).unwrap();
+        assert!(r.starts_with("POST /local/v1/node/claim-info HTTP/1.1\r\n"));
+        assert!(
+            r.contains("idempotency-key: ik_X\r\n")
+                && r.ends_with("content-length: 0\r\nconnection: close\r\n\r\n")
+        );
     }
 
     #[test]

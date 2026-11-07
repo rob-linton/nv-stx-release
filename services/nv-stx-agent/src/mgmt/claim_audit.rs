@@ -11,9 +11,13 @@
 //!   window's first refusal after the answer, carrying in `suppressed` the earlier window's folded count. Actor the
 //!   refused `local_peer`.
 //!
-//! Both: stream and target scope `Node(<this node>)`, J1; source the agent; claim class RuntimeObserved; `action` 2,
-//! the SEAM-17 MGT code of `local.node.claim`; route registry version 1. The event ID is drawn from the OS CSPRNG
-//! (`[mint.kinds]` grants the agent 0x00A3); a failed draw writes nothing.
+//! - **`mgt.claim.renewed`** (0x00070002): `POST /local/v1/node/claim-info` replaced the claim secret. Written by
+//!   [`crate::bootstrap_store::JournalBootstrapStore`] in the renewal's batch, beside the renewed `0x8023` claim. Actor
+//!   node-root; target the claim; details `MgtClaimRenewed` `{claim_id, secret_generation}`, never the secret.
+//!
+//! All: stream and target scope `Node(<this node>)`, J1; source the agent; claim class RuntimeObserved; `action` the
+//! route's SEAM-17 MGT code (2 `local.node.claim`, 3 `local.node.claim_info`); route registry version 1. The event ID
+//! is drawn from the OS CSPRNG (`[mint.kinds]` grants the agent 0x00A3); a failed draw writes nothing.
 #![deny(clippy::arithmetic_side_effects)]
 
 use std::collections::HashMap;
@@ -21,8 +25,10 @@ use std::collections::hash_map::Entry;
 use std::hash::Hash;
 
 use aws_lc_rs::rand::SystemRandom;
-use nv_stx_mgmt_api::auth::LOCAL_CLAIM_PATH;
-use nv_stx_telemetry::audit::kinds::{MGT_LOCAL_ONLY_REFUSED, MGT_SESSION_BOOTSTRAP_CONSUMED};
+use nv_stx_mgmt_api::auth::{LOCAL_CLAIM_INFO_PATH, LOCAL_CLAIM_PATH};
+use nv_stx_telemetry::audit::kinds::{
+    MGT_CLAIM_RENEWED, MGT_LOCAL_ONLY_REFUSED, MGT_SESSION_BOOTSTRAP_CONSUMED,
+};
 use nv_stx_telemetry::audit::proto::{
     self, AuditEvent, TelemetryScope, actor::Actor as ActorForm, audit_details::Details,
     audit_outcome::Outcome, audit_source::Source, mode_stamp::Mode,
@@ -36,8 +42,41 @@ use crate::mgmt::listener::OsEntropy;
 
 /// `action`: the SEAM-17 MGT operation code of `local.node.claim` (§3.2 "MGT operation codes").
 pub(crate) const ACTION_LOCAL_NODE_CLAIM: u32 = 2;
-/// The operation name of that row.
-const OPERATION: &str = "local.node.claim";
+/// `action`: the SEAM-17 MGT operation code of `local.node.claim_info`.
+pub(crate) const ACTION_LOCAL_NODE_CLAIM_INFO: u32 = 3;
+
+/// A route of `agent.mgmt.local`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LocalRoute {
+    /// `POST /local/v1/node/claim`.
+    Claim,
+    /// `POST /local/v1/node/claim-info`.
+    ClaimInfo,
+}
+
+impl LocalRoute {
+    /// Its SEAM-17 MGT operation code.
+    pub(crate) const fn action(self) -> u32 {
+        match self {
+            Self::Claim => ACTION_LOCAL_NODE_CLAIM,
+            Self::ClaimInfo => ACTION_LOCAL_NODE_CLAIM_INFO,
+        }
+    }
+    /// Its SEAM-17 MGT operation name.
+    pub(crate) const fn operation(self) -> &'static str {
+        match self {
+            Self::Claim => "local.node.claim",
+            Self::ClaimInfo => "local.node.claim_info",
+        }
+    }
+    /// Its route template.
+    pub(crate) const fn path(self) -> &'static str {
+        match self {
+            Self::Claim => LOCAL_CLAIM_PATH,
+            Self::ClaimInfo => LOCAL_CLAIM_INFO_PATH,
+        }
+    }
+}
 /// The route registry's version.
 const ROUTE_REGISTRY_VERSION: u32 = 1;
 /// The source's `service`, the agent's `svc`.
@@ -55,12 +94,21 @@ pub(crate) enum ClaimEvent {
         /// The claim's 16 ID bytes.
         claim_id: [u8; 16],
     },
-    /// A peer of `uid` (never 0) refused, with `suppressed` refusals folded into this record.
+    /// A peer of `uid` (never 0) refused on `route`, with `suppressed` refusals folded into this record.
     Refused {
         /// The peer's uid.
         uid: u32,
         /// The earlier window's folded count.
         suppressed: u32,
+        /// The route refused (each route has its own fold).
+        route: LocalRoute,
+    },
+    /// Claim `claim_id`'s secret replaced; the new one is generation `secret_generation`.
+    Renewed {
+        /// The claim's 16 ID bytes.
+        claim_id: [u8; 16],
+        /// The new secret's generation (at least 2).
+        secret_generation: u64,
     },
 }
 
@@ -76,6 +124,17 @@ pub(crate) fn event(
         node_id: node.to_vec(),
         ..Default::default()
     };
+    let common = |route: LocalRoute| proto::MgtCommon {
+        origin: proto::MgtOrigin::LocalSocket as i32,
+        operation_name: route.operation().into(),
+        route_registry_version: ROUTE_REGISTRY_VERSION,
+        accepted_async: false,
+    };
+    let action = match e {
+        ClaimEvent::Consumed { .. } => LocalRoute::Claim.action(),
+        ClaimEvent::Refused { route, .. } => route.action(),
+        ClaimEvent::Renewed { .. } => LocalRoute::ClaimInfo.action(),
+    };
     let (kind_code, actor, target, outcome, details) = match e {
         ClaimEvent::Consumed { claim_id } => (
             MGT_SESSION_BOOTSTRAP_CONSUMED,
@@ -88,7 +147,31 @@ pub(crate) fn event(
             Outcome::Succeeded(proto::Succeeded {}),
             None,
         ),
-        ClaimEvent::Refused { uid, suppressed } => (
+        ClaimEvent::Renewed {
+            claim_id,
+            secret_generation,
+        } => (
+            MGT_CLAIM_RENEWED,
+            ActorForm::NodeRoot(proto::NodeRootActor::default()),
+            proto::AuditTarget {
+                scope: Some(scope.clone()),
+                resource_kind: "node_claim".into(),
+                resource_id: claim_id.to_vec(),
+            },
+            Outcome::Succeeded(proto::Succeeded {}),
+            Some(proto::AuditDetails {
+                details: Some(Details::MgtClaimRenewed(proto::MgtClaimRenewed {
+                    common: Some(common(LocalRoute::ClaimInfo)),
+                    claim_id: claim_id.to_vec(),
+                    secret_generation,
+                })),
+            }),
+        ),
+        ClaimEvent::Refused {
+            uid,
+            suppressed,
+            route,
+        } => (
             MGT_LOCAL_ONLY_REFUSED,
             ActorForm::LocalPeer(proto::LocalPeerActor {
                 uid,
@@ -104,13 +187,8 @@ pub(crate) fn event(
             }),
             Some(proto::AuditDetails {
                 details: Some(Details::MgtLocalOnlyRefused(proto::MgtLocalOnlyRefused {
-                    common: Some(proto::MgtCommon {
-                        origin: proto::MgtOrigin::LocalSocket as i32,
-                        operation_name: OPERATION.into(),
-                        route_registry_version: ROUTE_REGISTRY_VERSION,
-                        accepted_async: false,
-                    }),
-                    route: LOCAL_CLAIM_PATH.into(),
+                    common: Some(common(route)),
+                    route: route.path().into(),
                     transport: proto::LocalOnlyTransport::LocalSocket as i32,
                     suppressed,
                 })),
@@ -141,7 +219,7 @@ pub(crate) fn event(
         }),
         actor: Some(proto::Actor { actor: Some(actor) }),
         target: Some(target),
-        action: ACTION_LOCAL_NODE_CLAIM,
+        action,
         outcome: Some(proto::AuditOutcome {
             outcome: Some(outcome),
         }),
