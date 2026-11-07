@@ -10,6 +10,8 @@ publish.workspace = true
 nv-stx-testkit = { workspace = true }
 # SEAM-01 0.15 (INV-WS-56): the one build pipeline `dist` runs, with the workspace gates as its policy
 nv-stx-build = { workspace = true }
+# WP-D0-02 task 2: `package-core --nvx` wraps the core .deb in the SEAM-19 §3.14 `.nvx` (ArtifactWriter, JCS)
+nv-stx-package = { workspace = true }
 anyhow = { workspace = true }
 object = { workspace = true }
 regex = { workspace = true }
@@ -24,7 +26,7 @@ workspace = true
 
 [package.metadata.nv-stx]
 seams-owned    = ["SEAM-01"]
-seams-consumed = []
+seams-consumed = ["SEAM-19"]
 layer          = "test"
 role           = "build-tool"
 unsafe-policy  = "forbid"

@@ -346,8 +346,14 @@ impl Layers {
             .ok_or_else(|| format!("{to} has no layer"))?;
         let r = |l: &str| rank(l);
         let ok = match fl {
-            // SEAM-01 INV-WS-56: xtask links only the evidence crate and the one build pipeline (0.15)
-            "T" => from.name != "xtask" || to == "nv-stx-testkit" || to == "nv-stx-build",
+            // SEAM-01 INV-WS-56: xtask links only the evidence crate, the one build pipeline (0.15) and the `.nvx`
+            // container codec that `package-core --nvx` writes with (WP-D0-02 task 2, as `nv-stx-plugin pack` does)
+            "T" => {
+                from.name != "xtask"
+                    || to == "nv-stx-testkit"
+                    || to == "nv-stx-build"
+                    || to == "nv-stx-package"
+            }
             _ if fl == tl => self.same_layer_ok(fl, &from.name, to),
             "L0" => false,
             "L1" => tl == "L0",
@@ -6378,11 +6384,11 @@ mod tests {
     #[test]
     fn ct_ws_53_build_pipeline_edges() {
         let l = layers();
-        // PRESERVE: the two edges the contract lists
+        // PRESERVE: the edges the contract lists (nv-stx-package since WP-D0-02 task 2: `package-core --nvx`)
         let xtask = ws(vec![test_pkg(
             "xtask",
             json!({}),
-            &["nv-stx-testkit", "nv-stx-build"],
+            &["nv-stx-testkit", "nv-stx-build", "nv-stx-package"],
         )]);
         assert!(only_edges(&xtask, &l).ok(), "{:?}", only_edges(&xtask, &l));
         let pack = ws(vec![test_pkg(
@@ -6392,7 +6398,7 @@ mod tests {
         )]);
         assert!(only_edges(&pack, &l).ok(), "{:?}", only_edges(&pack, &l));
         // DENY: xtask still links no other first-party crate, and no other tool reaches the pipeline
-        let wider = ws(vec![test_pkg("xtask", json!({}), &["nv-stx-package"])]);
+        let wider = ws(vec![test_pkg("xtask", json!({}), &["nv-stx-kernel"])]);
         assert!(!only_edges(&wider, &l).ok());
         let other = ws(vec![test_pkg("nv-stxctl", json!({}), &["nv-stx-build"])]);
         assert!(!only_edges(&other, &l).ok());

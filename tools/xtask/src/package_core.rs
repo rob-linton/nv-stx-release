@@ -9,8 +9,8 @@
 //! writing anything, and writes `nv-stx-core_<version>_<arch>.deb` (through `nv_stx_build::deb`, the §3.16 dialect)
 //! plus `package-core.json` (digests, sizes and the budget table). Debug files never enter the package.
 //!
-//! No core `.nvx` is built here: SEAM-19 OD-DEP-34 decides how it wraps the `.deb` (WP-D0-02 slice B), and signing
-//! is never done on a builder (SEAM-19 §3.15).
+//! With `--nvx` it also writes the unsigned core `.nvx` around the `.deb` and its signing request (`core_nvx`, SEAM-19
+//! OD-DEP-34 default (a)); signing is never done on a builder (SEAM-19 §3.15).
 
 use crate::util::{Findings, sha256_hex};
 use anyhow::{Context, Result, bail};
@@ -93,6 +93,8 @@ pub struct Opts {
     pub version: Option<String>,
     /// `SOURCE_DATE_EPOCH`: the mtime of every entry.
     pub source_date_epoch: u64,
+    /// `--nvx`: also write the unsigned core `.nvx` and its signing request (WP-D0-02 task 2).
+    pub nvx: Option<crate::core_nvx::NvxOpts>,
 }
 
 /// One dist output, read into memory.
@@ -522,6 +524,11 @@ pub fn run(root: &Path, o: &Opts) -> Result<bool> {
         Ok(())
     };
     write(&name, &bytes)?;
+    // WP-D0-02 task 2: the core .nvx wraps exactly the .deb written above; it is written before the report, so the
+    // report's presence still implies every output
+    if let Some(n) = &o.nvx {
+        crate::core_nvx::write(&o.out, &d, &name, &bytes, n)?;
+    }
     write(
         "package-core.json",
         serde_json::to_string_pretty(&report)?.as_bytes(),
@@ -536,7 +543,7 @@ pub fn run(root: &Path, o: &Opts) -> Result<bool> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn packaging() -> PathBuf {
@@ -557,6 +564,7 @@ mod tests {
             out: s.0.join("out"),
             version: None,
             source_date_epoch: 0,
+            nvx: None,
         };
         let e = run(&s.0, &o)
             .expect_err("PRESERVE: a stamped tree passes the gate and reads the dists");
@@ -591,7 +599,7 @@ mod tests {
         }
     }
 
-    fn three() -> [DistOutput; 3] {
+    pub(crate) fn three() -> [DistOutput; 3] {
         [
             dist("nv-stx-agent", "nv-stx-agent", b"\x7fELF agent"),
             dist("nv-stx-helper", "nv-stx-agent", b"\x7fELF helper"),
