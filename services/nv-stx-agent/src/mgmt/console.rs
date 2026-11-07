@@ -259,6 +259,21 @@ fn channel_target(
     journal_high_seq: u64,
 ) -> Option<ChannelTarget> {
     let e = b.established.as_ref()?;
+    let chain: Vec<rustls::pki_types::CertificateDer<'static>> = e
+        .credential_chain
+        .iter()
+        .map(|d| rustls::pki_types::CertificateDer::from(d.clone()))
+        .collect();
+    // owner ruling RN-7: the renewal schedule is the leaf's own lifetime; a stored chain with no readable window (it
+    // was checked at install, so only a corrupt record) dials nothing
+    let Some((credential_not_before, _)) = nv_stx_identity::cert::mgmt_credential_validity(&chain)
+    else {
+        tracing::warn!(
+            binding_id = %b.binding_id.to_text(),
+            "nvcc/1 channel not started: the stored credential's validity cannot be read"
+        );
+        return None;
+    };
     Some(ChannelTarget {
         binding_id: b.binding_id,
         node_id: node,
@@ -267,14 +282,11 @@ fn channel_target(
         pin: tls_pin(b)?,
         g: std::num::NonZeroU64::new(b.binding_generation)?,
         credential_generation: std::num::NonZeroU64::new(e.credential_generation)?,
+        credential_not_before,
         credential_not_after: e.credential_not_after,
         delegation_revision: e.delegation_revision,
         key_epoch: e.key_epoch,
-        chain: e
-            .credential_chain
-            .iter()
-            .map(|d| rustls::pki_types::CertificateDer::from(d.clone()))
-            .collect(),
+        chain,
         journal_high_seq,
     })
 }

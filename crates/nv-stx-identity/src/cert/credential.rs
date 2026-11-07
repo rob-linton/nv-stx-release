@@ -365,3 +365,40 @@ pub fn check_mgmt_credential(
         leaf_sha256,
     })
 }
+
+/// The validity window `(notBefore, notAfter)` of a management credential `[leaf, CA]`, Unix seconds, as webpki reads
+/// the leaf (SEAM-23 RN-7: the card renews at a fraction of the current leaf's own lifetime). `None` for a chain that
+/// is not exactly `[leaf, CA]`, an unparseable leaf, or a leaf that does not chain to that CA for clientAuth. This reads
+/// times only: it is never an authorization decision ([`check_mgmt_credential`] is).
+#[must_use]
+pub fn mgmt_credential_validity(chain: &[CertificateDer<'_>]) -> Option<(u64, u64)> {
+    let [leaf, ca] = chain else {
+        return None;
+    };
+    let ee = webpki::EndEntityCert::try_from(leaf).ok()?;
+    let anchors = [webpki::anchor_from_trusted_cert(ca).ok()?];
+    let verify_at = |secs: u64| {
+        ee.verify_for_usage(
+            SIG_ALGS,
+            &anchors,
+            &[],
+            UnixTime::since_unix_epoch(Duration::from_secs(secs)),
+            webpki::KeyUsage::required(EKU_CLIENT_AUTH),
+            None,
+            None,
+        )
+        .map(|_| ())
+    };
+    // before every notBefore and past every notAfter, verification reports exactly that bound
+    let not_before = match verify_at(0) {
+        Err(webpki::Error::CertNotValidYet { not_before, .. }) => not_before.as_secs(),
+        _ => return None,
+    };
+    let not_after = match verify_at(u64::MAX) {
+        Err(webpki::Error::CertExpired { not_after, .. }) => not_after.as_secs(),
+        _ => return None,
+    };
+    // the leaf must also verify inside its own window (a leaf its CA did not sign has no window here)
+    verify_at(not_before).ok()?;
+    (not_before <= not_after).then_some((not_before, not_after))
+}

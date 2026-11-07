@@ -27,7 +27,8 @@ use x509_parser::prelude::X509Certificate;
 use nv_stx_identity::cert::{
     CertError, CertificateDer, CredentialRefusal, CredentialRequest, IssueTime,
     MGMT_CREDENTIAL_TTL_S, MgmtCredential, SKEW_S, check_mgmt_credential, issue_device_mgmt_ca,
-    issue_mgmt_credential, mgmt_credential_uri, redeem_digest, renew_digest, renew_operation_key,
+    issue_mgmt_credential, mgmt_credential_uri, mgmt_credential_validity, redeem_digest,
+    renew_digest, renew_operation_key,
 };
 use nv_stx_identity::evidence::IdCode;
 use nv_stx_identity::keystore::{FileKeyStore, ServiceKeyStore};
@@ -660,5 +661,40 @@ fn the_committed_rust_issued_credential_passes_the_card_check() {
             .as_ref()
             .windows(ca_spki.len())
             .any(|w| w == ca_spki)
+    );
+}
+
+/// SEAM-23 RN-7's accessor: the leaf's own window, as issued, and as x509-parser (independent of webpki) reads it;
+/// no window for a chain that is not `[leaf, its CA]`.
+#[test]
+fn the_credential_validity_is_the_leaf_s_own_window() {
+    let f = fx("validity");
+    let other = fx("validity-other");
+    let cred = f.issue();
+    let (leaf, ca) = (cred.chain[0].clone(), cred.chain[1].clone());
+    let x = parse(&leaf);
+    let window = (
+        u64::try_from(x.validity().not_before.timestamp()).unwrap(),
+        u64::try_from(x.validity().not_after.timestamp()).unwrap(),
+    );
+    assert_eq!(window, (NOW, NOW + MGMT_CREDENTIAL_TTL_S));
+    assert_eq!(mgmt_credential_validity(&cred.chain), Some(window));
+    // none: reversed, a lone leaf, three entries, another console key's CA, a flipped signature byte
+    assert_eq!(mgmt_credential_validity(&[ca.clone(), leaf.clone()]), None);
+    assert_eq!(mgmt_credential_validity(std::slice::from_ref(&leaf)), None);
+    assert_eq!(
+        mgmt_credential_validity(&[leaf.clone(), ca.clone(), ca.clone()]),
+        None
+    );
+    assert_eq!(
+        mgmt_credential_validity(&[leaf.clone(), other.ca.clone()]),
+        None
+    );
+    let mut tampered = leaf.as_ref().to_vec();
+    let n = tampered.len();
+    tampered[n - 2] ^= 0x01;
+    assert_eq!(
+        mgmt_credential_validity(&[CertificateDer::from(tampered), ca]),
+        None
     );
 }
