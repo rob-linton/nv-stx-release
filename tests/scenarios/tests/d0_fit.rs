@@ -3036,10 +3036,14 @@ fn the_sampler_records_units_host_and_throttle_sources() {
     std::fs::write(d.join("phase"), "matrix\n").unwrap();
     // killed and reaped if the test panics before the stop file ends it (check-your-work round 7)
     let mut child = KillOnDrop(fit_cmd(&all, &[("FIT_TEST", "1")]).spawn().unwrap());
-    // the stub /proc/stat advances 30 jiffies (9 busy) every 0.3 s until the sampler exits, as a live host's does, so
+    // the stub /proc/stat advances at a live host's 100 jiffies a second (30 % busy) until the sampler exits, so
     // cpu0 gets judged intervals (a start cpufreq source never judged is NoData: check-security MED-1, #672 round 3)
-    // and no span reads as stopped counters (check-your-work round 5 advisory 5: one advance left a 0.78 s margin
-    // under the 2 s rule). Renamed into place, so no sample reads half a file.
+    // and no span reads as stopped counters (check-your-work round 5 advisory 5: the 2 s rule). Renamed into place,
+    // so no sample reads half a file. It advances in 2-jiffy steps every 20 ms, as a tick does, never in bursts: the
+    // sampler's "faster than the tick" rule (fit.py, 150 jiffies/s + 10 slack) allows one step in any span and k steps
+    // in (k-1) x 20 ms with over 50 ms of stamp jitter to spare. The former 30-jiffy step every 0.3 s tripped it on a
+    // loaded train host (30 jiffies in a 0.13 s span, train-20261107T013402Z). The rule's own deny test is
+    // `idle faster than the tick` above.
     let done = Arc::new(AtomicBool::new(false));
     // set on every exit from this scope, a panic included (check-your-work round 6 A2)
     let _stop = StopOnDrop(Arc::clone(&done));
@@ -3056,9 +3060,11 @@ fn the_sampler_records_units_host_and_throttle_sources() {
             }
             let mut n: u64 = 0;
             while !done.load(Ordering::Relaxed) {
-                std::thread::sleep(Duration::from_millis(300));
+                std::thread::sleep(Duration::from_millis(20));
                 n += 1;
-                let line = format!("{} 0 10 {} 0 0 0 0 0 0", 10 + 9 * n, 80 + 21 * n);
+                // after n steps, 2n jiffies more, 30 % of them busy (whole jiffies, busy rounded down)
+                let busy = 3 * n / 5;
+                let line = format!("{} 0 10 {} 0 0 0 0 0 0", 10 + busy, 80 + 2 * n - busy);
                 std::fs::write(dir.join("stat.new"), format!("cpu  {line}\ncpu0 {line}\n"))
                     .unwrap();
                 std::fs::rename(dir.join("stat.new"), dir.join("stat")).unwrap();
