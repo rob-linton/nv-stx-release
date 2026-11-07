@@ -1,0 +1,239 @@
+//! The host-journal record `0x8011` `TrustPolicy` (SEAM-19 §3.15, §3.20; S1.6 rulings S6-R22, S6-R23): the full codec
+//! and the start-time fold. The map layer (keys, the 256 KiB bound, key 3 against key 1) is
+//! `nv_stx_config::trust_record`; this module adds the two rules that need the parsed policy: key 1 parses with
+//! `TrustPolicy::from_json`, and key 2 equals that parsed policy's generation. Golden vectors:
+//! `schemas/formats/fixtures/host-journal/trust-policy-record.v1.vectors.txt`, from
+//! `tools/fixture-ref/dep_trust_record_ref.py`.
+
+use nv_stx_config::trust_record::{self as rec, RecordError, TrustRecord};
+use nv_stx_journal::frame::Frame;
+use nv_stx_package::TrustPolicy;
+
+#[cfg_attr(not(test), allow(unused_imports))] // S6h-2 journals with it; the tests seed with it
+pub(crate) use nv_stx_config::trust_record::PAYLOAD_VERSION;
+pub(crate) use nv_stx_config::trust_record::RECORD_TYPE;
+
+/// Why a `0x8011` payload is refused, or a policy cannot be recorded. Every refusal makes the record corrupt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TrustRecordError {
+    /// The map layer refused it.
+    Record(RecordError),
+    /// Key 1 does not parse with `TrustPolicy::from_json`.
+    Json,
+    /// Key 2 is not the parsed policy's generation.
+    Generation,
+}
+
+impl TrustRecordError {
+    /// The class name the golden vectors use.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn class(&self) -> &'static str {
+        match self {
+            TrustRecordError::Record(e) => e.class(),
+            TrustRecordError::Json => "Json",
+            TrustRecordError::Generation => "Generation",
+        }
+    }
+}
+
+impl std::fmt::Display for TrustRecordError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            TrustRecordError::Record(e) => write!(f, "{e}"),
+            TrustRecordError::Json => write!(f, "0x8011 payload: policy_json does not parse"),
+            TrustRecordError::Generation => {
+                write!(
+                    f,
+                    "0x8011 payload: generation is not the policy's generation"
+                )
+            }
+        }
+    }
+}
+
+/// The `0x8011` payload of `policy`, whose exact JSON bytes are `json`.
+///
+/// # Errors
+/// `TooLarge` for a `json` over 256 KiB; [`TrustRecordError::Json`] when `json` does not parse;
+/// [`TrustRecordError::Generation`] when `json` is not `policy` (another generation).
+#[cfg_attr(not(test), allow(dead_code))] // S6h-2: the PUT route journals the accepted policy with it
+pub(crate) fn encode_trust_record(
+    json: &[u8],
+    policy: &TrustPolicy,
+) -> Result<Vec<u8>, TrustRecordError> {
+    if json.len() > rec::MAX_POLICY_JSON {
+        return Err(TrustRecordError::Record(RecordError::TooLarge));
+    }
+    let parsed = TrustPolicy::from_json(json).map_err(|_| TrustRecordError::Json)?;
+    if parsed.generation != policy.generation {
+        return Err(TrustRecordError::Generation);
+    }
+    rec::encode(&TrustRecord {
+        policy_json: json.to_vec(),
+        generation: parsed.generation,
+    })
+    .map_err(TrustRecordError::Record)
+}
+
+/// Decodes a `0x8011` payload of `payload_version`: the policy's exact JSON bytes and the policy they parse to.
+///
+/// # Errors
+/// The map layer's refusal, then [`TrustRecordError::Json`], then [`TrustRecordError::Generation`].
+pub(crate) fn decode_trust_record(
+    bytes: &[u8],
+    payload_version: u16,
+) -> Result<(Vec<u8>, TrustPolicy), TrustRecordError> {
+    let r = rec::decode(bytes, payload_version).map_err(TrustRecordError::Record)?;
+    // S6-R22: parse key 1 once, then compare key 2 with the parsed policy's generation
+    let policy = TrustPolicy::from_json(&r.policy_json).map_err(|_| TrustRecordError::Json)?;
+    if policy.generation != r.generation {
+        return Err(TrustRecordError::Generation);
+    }
+    Ok((r.policy_json, policy))
+}
+
+/// What the journal says about the trust policy (S6-R23): the LATEST `0x8011` record only.
+#[derive(Clone, Debug)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "one value per packages host, held for the process lifetime"
+)]
+pub(crate) enum JournalTrust {
+    /// No `0x8011` record: the operator file, else the built-in anchors.
+    Absent,
+    /// The latest record decodes: its policy is the only candidate (admissibility is still checked).
+    Policy {
+        /// The policy's exact JSON bytes (key 1).
+        #[allow(dead_code, reason = "S6h-2's PUT route reads it")]
+        json: Vec<u8>,
+        policy: TrustPolicy,
+    },
+    /// The latest record is corrupt: no policy, never an older record or the file.
+    Corrupt,
+}
+
+/// The fold at start (S6-R23): the latest `0x8011` frame decides, alone.
+pub(crate) fn fold_trust<'a>(frames: impl IntoIterator<Item = &'a Frame>) -> JournalTrust {
+    let Some(f) = frames
+        .into_iter()
+        .filter(|f| f.record_type == RECORD_TYPE)
+        .max_by_key(|f| f.seq)
+    else {
+        return JournalTrust::Absent;
+    };
+    match decode_trust_record(&f.payload, f.payload_version) {
+        Ok((json, policy)) => JournalTrust::Policy { json, policy },
+        Err(e) => {
+            // SEAM-19 INV-DEP-52: a corrupt latest trust record fails closed; nothing older is served
+            tracing::error!(
+                f.record_type = RECORD_TYPE,
+                f.seq = f.seq,
+                error = %e,
+                "trust policy: the latest 0x8011 record is corrupt; no policy"
+            );
+            JournalTrust::Corrupt
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const VECTORS: &str = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../schemas/formats/fixtures/host-journal/trust-policy-record.v1.vectors.txt"
+    ));
+
+    fn unhex(s: &str) -> Vec<u8> {
+        assert!(s.len().is_multiple_of(2), "odd hex length");
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    /// Every vector of the independent reference: each accept vector is reproduced byte for byte and round-trips,
+    /// every refuse vector is refused with its class.
+    #[test]
+    fn the_codec_matches_the_reference_vectors() {
+        let (mut accepts, mut classes) = (0, std::collections::BTreeSet::new());
+        for line in VECTORS
+            .lines()
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        {
+            let f: Vec<&str> = line.split(' ').collect();
+            match f[0] {
+                "accept" => {
+                    let (generation, json, bytes) =
+                        (f[2].parse::<u64>().unwrap(), unhex(f[3]), unhex(f[4]));
+                    let (got_json, policy) =
+                        decode_trust_record(&bytes, 1).unwrap_or_else(|e| panic!("{}: {e}", f[1]));
+                    assert_eq!(got_json, json, "{}", f[1]);
+                    assert_eq!(policy.generation, generation, "{}", f[1]);
+                    assert!(policy.acceptable_on_card(), "{}: admissible", f[1]);
+                    let again = encode_trust_record(&json, &policy).unwrap();
+                    assert_eq!(again, bytes, "{}: byte for byte", f[1]);
+                    assert_eq!(decode_trust_record(&again, 1).unwrap().0, json);
+                    accepts += 1;
+                }
+                "refuse" => {
+                    let e = decode_trust_record(&unhex(f[3]), 1).unwrap_err();
+                    assert_eq!(e.class(), f[2], "{}", f[1]);
+                    classes.insert(f[2].to_owned());
+                }
+                "refuse-version" => {
+                    let v = f[2].parse::<u16>().unwrap();
+                    let e = decode_trust_record(&unhex(f[3]), v).unwrap_err();
+                    assert_eq!(e.class(), "UnknownPayloadVersion", "{}", f[1]);
+                    classes.insert("UnknownPayloadVersion".to_owned());
+                }
+                "refuse-fill" => {
+                    let mut b = unhex(f[3]);
+                    let fill = unhex(f[4])[0];
+                    b.extend(std::iter::repeat_n(fill, f[5].parse::<usize>().unwrap()));
+                    b.extend(unhex(f[6]));
+                    let e = decode_trust_record(&b, 1).unwrap_err();
+                    assert_eq!(e.class(), f[2], "{}", f[1]);
+                    classes.insert(f[2].to_owned());
+                }
+                other => panic!("unknown vector line {other}"),
+            }
+        }
+        assert!(accepts >= 2, "{accepts} accept vectors");
+        for c in [
+            "Malformed",
+            "UnknownKey",
+            "UnknownPayloadVersion",
+            "Digest",
+            "Json",
+            "Generation",
+        ] {
+            assert!(classes.contains(c), "no {c} refuse vector");
+        }
+    }
+
+    /// The encoder refuses what a record may not hold: a JSON over 256 KiB, a JSON that does not parse, and a JSON
+    /// that is not the given policy.
+    #[test]
+    fn the_encoder_refuses_what_a_record_may_not_hold() {
+        let line = VECTORS.lines().find(|l| l.starts_with("accept ")).unwrap();
+        let f: Vec<&str> = line.split(' ').collect();
+        let (json, policy) = decode_trust_record(&unhex(f[4]), 1).unwrap();
+        let big = vec![b' '; rec::MAX_POLICY_JSON + 1];
+        assert_eq!(
+            encode_trust_record(&big, &policy).unwrap_err().class(),
+            "TooLarge"
+        );
+        assert_eq!(
+            encode_trust_record(b"{not json", &policy).unwrap_err(),
+            TrustRecordError::Json
+        );
+        let mut other = policy.clone();
+        other.generation += 1;
+        assert_eq!(
+            encode_trust_record(&json, &other).unwrap_err(),
+            TrustRecordError::Generation
+        );
+    }
+}

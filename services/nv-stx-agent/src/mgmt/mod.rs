@@ -21,3 +21,4 @@ pub(crate) mod package;
 pub(crate) mod package_audit;
 pub(crate) mod session;
 pub(crate) mod session_audit;
+pub(crate) mod trust_record;

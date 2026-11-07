@@ -97,6 +97,7 @@ use super::listener::OsEntropy;
 use super::local::{ClaimHost, MAX_BODY_BYTES, Refusal, valid_idempotency_key};
 use super::operations::{self as ops, OperationStore};
 use super::session::{Answer, Head, read_body};
+use super::trust_record::{JournalTrust, fold_trust};
 
 /// The production packages directory (SEAM-19 §3.9; `nvstx-agent` 0750, created by the core `tmpfiles.d`).
 pub(crate) const PRODUCTION_PACKAGES_DIR: &str = "/var/lib/nv-stx/packages";
@@ -187,6 +188,9 @@ pub(crate) struct PackageHost {
     /// The node's development-mode state (S1.8 task 3): the verification policy's mode, and the stale-epoch check
     /// before a verified outcome is journalled. `None` verifies under the production policy.
     devmode: Option<Arc<crate::devmode::DevMode>>,
+    /// The latest `0x8011` record the journal holds (S6-R23), folded at start and replaced only after a durable
+    /// append ([`PackageHost::set_journal_trust`]).
+    journal_trust: Mutex<JournalTrust>,
     inner: Mutex<Inner>,
 }
 
@@ -286,24 +290,39 @@ fn interim_node_ceilings() -> Option<&'static Ceilings> {
 /// The trust policy a verification runs under (SEAM-19 §3.15; WP-D0-02 task 4). The operator-provisioned policy at
 /// `operator` wins whenever it exists; one that cannot be read or parsed, or is not admissible, gives no policy, and
 /// never falls back, so a damaged operator policy fails closed. Only when `operator` does not exist are the installed
-/// core's built-in anchors (`builtin`) read, under the same admissibility rule.
+/// core's built-in anchors (`builtin`) read, under the same admissibility rule. This is the chain of a journal with no
+/// `0x8011` record; the verifier and the view run [`load_trust_with_source`] with the journal's latest record first.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn load_trust(operator: &Path, builtin: Option<&Path>) -> Option<TrustPolicy> {
-    load_trust_with_source(operator, builtin).1
+    load_trust_with_source(&JournalTrust::Absent, operator, builtin).1
 }
 
-/// Where [`load_trust`]'s policy came from (S1.6 S6-R20).
+/// Where [`load_trust_with_source`]'s policy came from (S1.6 S6-R20, S6-R23).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TrustSource {
+    Journal,
     Operator,
     Builtin,
     None,
 }
 
-/// [`load_trust`] with the policy's source; `TrustSource::None` exactly when the policy is `None`.
+/// The effective trust policy and its source (S6-R23); `TrustSource::None` exactly when the policy is `None`. If the
+/// journal holds any `0x8011` record, its latest one alone decides: its policy when it decodes and is admissible,
+/// otherwise no policy, never an older record, the operator file or the built-in anchors. With no `0x8011` record,
+/// the operator file, else the built-in anchors ([`load_trust`]).
 pub(crate) fn load_trust_with_source(
+    journal: &JournalTrust,
     operator: &Path,
     builtin: Option<&Path>,
 ) -> (TrustSource, Option<TrustPolicy>) {
+    match journal {
+        JournalTrust::Policy { policy, .. } if admissible_policy(policy) => {
+            return (TrustSource::Journal, Some(policy.clone()));
+        }
+        // SEAM-19 INV-DEP-52: a corrupt or inadmissible latest 0x8011 record fails closed (S6-R23)
+        JournalTrust::Policy { .. } | JournalTrust::Corrupt => return (TrustSource::None, None),
+        JournalTrust::Absent => {}
+    }
     let parse = |b: Vec<u8>| TrustPolicy::from_json(&b).ok().filter(admissible_policy);
     let (source, policy) = match fs::read(operator) {
         Ok(b) => (TrustSource::Operator, parse(b)),
@@ -329,16 +348,15 @@ fn key_view(k: &nv_stx_package::trust::TrustKeyRef) -> nv_stx_mgmt_api::trust::K
     }
 }
 
-/// `TrustView` of the policy [`load_trust`] gives (S1.6 S6-R20), with the policy's generation for the ETag; `None`
-/// when a freshness time has no RFC 3339 form.
+/// `TrustView` of the effective policy [`load_trust_with_source`] gives (S1.6 S6-R20, S6-R23), with the policy's
+/// generation for the ETag; `None` when a freshness time has no RFC 3339 form.
 pub(crate) fn trust_view(
-    operator: &Path,
-    builtin: Option<&Path>,
+    effective: (TrustSource, Option<TrustPolicy>),
 ) -> Option<(nv_stx_mgmt_api::trust::TrustView, Option<u64>)> {
     use nv_stx_mgmt_api::trust::{
         BuilderView, FreshnessView, PublisherView, TrustSourceWire, TrustView,
     };
-    let (source, policy) = load_trust_with_source(operator, builtin);
+    let (source, policy) = effective;
     let Some(p) = policy else {
         return Some((TrustView::unavailable(), None));
     };
@@ -360,6 +378,7 @@ pub(crate) fn trust_view(
     let view = TrustView {
         authority_scope: nv_stx_mgmt_api::meta::AuthorityScopeWire::Node,
         source: match source {
+            TrustSource::Journal => TrustSourceWire::Journal,
             TrustSource::Operator => TrustSourceWire::Operator,
             TrustSource::Builtin => TrustSourceWire::Builtin,
             TrustSource::None => TrustSourceWire::None,
@@ -423,7 +442,7 @@ pub(crate) fn trust_route(v: &VerifiedSession, host: &ClaimHost) -> Answer {
         return Answer::Refused(r);
     }
     let view = match host.packages.as_deref() {
-        Some(p) => trust_view(&p.trust_path, p.builtin_trust.as_deref()),
+        Some(p) => trust_view(p.effective_trust()),
         None => Some((nv_stx_mgmt_api::trust::TrustView::unavailable(), None)),
     };
     let Some((view, generation)) = view else {
@@ -488,6 +507,11 @@ impl PackageHost {
         let (uploads, staged) = (root.join("uploads"), root.join("staged"));
         ensure_dir(&uploads)?;
         ensure_dir(&staged)?;
+        // S6-R23: the latest 0x8011 record, folded once; an unreadable journal is no policy (fail closed)
+        let journal_trust = match journal.lock() {
+            Ok(j) => fold_trust(j.frames()),
+            Err(_) => JournalTrust::Corrupt,
+        };
         let host = Self {
             uploads,
             staged,
@@ -500,6 +524,7 @@ impl PackageHost {
             journal,
             progress_stride: PROGRESS_STRIDE,
             devmode: None,
+            journal_trust: Mutex::new(journal_trust),
             inner: Mutex::new(Inner::default()),
         };
         let staged = host.load_staged()?;
@@ -686,6 +711,26 @@ impl PackageHost {
 
     /// The installed core's built-in trust anchors (WP-D0-02 task 4; SEAM-19 §3.15), used only while no operator
     /// policy exists at the trust path.
+    /// The effective trust policy and its source (S6-R23): the one source of the verifier and `GET /v1/system/trust`.
+    pub(crate) fn effective_trust(&self) -> (TrustSource, Option<TrustPolicy>) {
+        match self.journal_trust.lock() {
+            Ok(j) => load_trust_with_source(&j, &self.trust_path, self.builtin_trust.as_deref()),
+            // a poisoned holder is no policy, never the file (fail closed)
+            Err(_) => (TrustSource::None, None),
+        }
+    }
+
+    /// Replaces the journal-held latest `0x8011` record with `policy` (exact JSON bytes `json`). The caller calls it
+    /// only after the batch holding that record is durable (S6-R23; the PUT route, S6h-2).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn set_journal_trust(&self, json: Vec<u8>, policy: TrustPolicy) {
+        let next = JournalTrust::Policy { json, policy };
+        match self.journal_trust.lock() {
+            Ok(mut j) => *j = next,
+            Err(p) => *p.into_inner() = next,
+        }
+    }
+
     pub(crate) fn with_builtin_trust(mut self, path: PathBuf) -> Self {
         self.builtin_trust = Some(path);
         self
@@ -1799,7 +1844,7 @@ impl PackageHost {
             detail: detail.to_owned(),
         };
         // a missing or unreadable trust policy verifies with none: production then refuses DEP_SIGNATURE_REQUIRED
-        let trust = load_trust(&self.trust_path, self.builtin_trust.as_deref());
+        let trust = self.effective_trust().1;
         let artifact = File::open(self.dir_of(id).join(ARTIFACT_FILE))
             .map_err(|_| internal("the uploaded artifact could not be read"))?;
         let tmp = self.staged.join(format!(".tmp-{id}"));
