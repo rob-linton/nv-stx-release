@@ -1,0 +1,37 @@
+[package]
+name = "nv-stx-node"
+description = "nv-stx-node: the single-process lb + storage deployment profile (B5); opt-in, never the default"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+# B5 (PLANS/implementation/notes/B5-single-process-node.md): the node runs the two service libraries in one process. Its
+# features forward to both halves, so a node build is the lb build and the storage build of the same feature set.
+[features]
+default = ["nv-stx-lb/default", "nv-stx-storage/default"]
+# SEAM-01 §3.22: the generic-host feature set of both halves
+generic = ["nv-stx-lb/generic", "nv-stx-storage/generic"]
+# The bed builds of both halves (the lb's and storage's bed file identity; storage's bed metadata source)
+bed-file-identity = ["nv-stx-lb/bed-file-identity", "nv-stx-storage/bed-file-identity"]
+bed-config-source = ["nv-stx-storage/bed-config-source"]
+
+[dependencies]
+nv-stx-lb      = { path = "../nv-stx-lb", default-features = false }
+nv-stx-storage = { path = "../nv-stx-storage", default-features = false }
+# the supervisor notifier (one READY=1 for both halves)
+nv-stx-runtime = { workspace = true }
+tracing = { workspace = true }
+
+[lints]
+workspace = true
+
+[package.metadata.nv-stx]
+seams-owned    = []
+seams-consumed = ["SEAM-01", "SEAM-08", "SEAM-14", "SEAM-19"]
+layer          = "service"
+role           = "service"
+unsafe-policy  = "forbid"
+unsafe-modules = []
+targets        = ["card"]
+owner          = "framework"

@@ -73,6 +73,48 @@ fn product_dep_info() -> (PathBuf, String) {
     (d, text)
 }
 
+/// B5: the service is the `nv_stx_storage` library and the binary's `main.rs` only calls it, so the product's sources
+/// are the binary's dep-info and the dep-info of the library rlib it links. That rlib is the newest
+/// `deps/libnv_stx_storage-<hash>.rlib` written no later than the product binary: cargo builds the library before the
+/// binary that links it in the same run, and any later library build (another feature set) postdates the binary.
+fn product_lib_dep_info() -> (PathBuf, String) {
+    let exe = PathBuf::from(env!("CARGO_BIN_EXE_nv-stx-storage"));
+    let exe_time = std::fs::metadata(&exe)
+        .and_then(|m| m.modified())
+        .expect("harness: the product binary's mtime");
+    let deps = exe
+        .parent()
+        .expect("harness: the binary's directory")
+        .join("deps");
+    let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
+    for e in std::fs::read_dir(&deps).unwrap_or_else(|e| panic!("harness: {}: {e}", deps.display()))
+    {
+        let p = e.unwrap().path();
+        let is_rlib = p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with("libnv_stx_storage-") && n.ends_with(".rlib"));
+        if !is_rlib {
+            continue;
+        }
+        let t = std::fs::metadata(&p).and_then(|m| m.modified()).unwrap();
+        if t <= exe_time && best.as_ref().is_none_or(|(bt, _)| t > *bt) {
+            best = Some((t, p));
+        }
+    }
+    let (_, rlib) = best.expect("harness: the library rlib the product binary links");
+    let stem = rlib
+        .file_name()
+        .and_then(|n| n.to_str())
+        .and_then(|n| n.strip_prefix("lib"))
+        .and_then(|n| n.strip_suffix(".rlib"))
+        .expect("harness: an rlib name");
+    let d = deps.join(format!("{stem}.d"));
+    let text = std::fs::read_to_string(&d)
+        .unwrap_or_else(|e| panic!("harness: dep-info {}: {e}", d.display()));
+    (d, text)
+}
+
 /// The files of the dep-info's first rule (`target: dep dep ...`; a space inside a path is written `\ `), resolved
 /// against the workspace root, rustc's working directory, when relative.
 fn rule_files(text: &str, ws: &Path) -> Vec<PathBuf> {
@@ -95,12 +137,19 @@ fn the_product_binary_compiles_no_write_path() {
     let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let ws = crate_dir.join("../..");
     let src = canon(&crate_dir.join("src"));
-    let (d, text) = product_dep_info();
-    let read = rule_files(&text, &ws);
-    // harness: the right file, or the check proves nothing. Every build compiles main.rs and the modules it declares
-    // with no cfg (a default build reads 8 files, a bed-config-source build more)
+    let (bin_d, bin_text) = product_dep_info();
+    let (d, text) = product_lib_dep_info();
+    let mut read = rule_files(&bin_text, &ws);
+    read.extend(rule_files(&text, &ws));
+    // harness: the right files, or the check proves nothing. Every build compiles main.rs (the binary, {bin_d}),
+    // lib.rs and the modules it declares with no cfg (a default build reads 9 files, a bed-config-source build more)
+    assert!(
+        read.contains(&canon(&src.join("main.rs"))),
+        "harness: {} does not name src/main.rs",
+        bin_d.display()
+    );
     for always in [
-        "main.rs",
+        "lib.rs",
         "config.rs",
         "engines.rs",
         "exec.rs",

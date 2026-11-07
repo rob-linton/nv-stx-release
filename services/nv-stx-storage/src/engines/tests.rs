@@ -197,7 +197,7 @@ fn child_serve_run_policy() {
     marker(STARTED);
     let cfg = crate::config::tests::valid_config("e2b-med2");
     assert_eq!(
-        crate::serve::run(&cfg),
+        crate::serve::run(&cfg, None),
         70,
         "the malformed NOTIFY_SOCKET refuses"
     );

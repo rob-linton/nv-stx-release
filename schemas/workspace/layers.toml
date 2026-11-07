@@ -31,7 +31,8 @@ L5  = ["nv-stx-cp-005-backup", "nv-stx-cp-006-telemetry-export", "nv-stx-cp-009-
 L5p = ["nv-stx-plugin-sdk", "nv-stx-plugin-sdk-rt", "nv-stx-plugin-sdk-macros"]
 L6  = ["nv-stx-cp-001-notifications", "nv-stx-cp-002-inventory", "nv-stx-cp-003-bulk-jobs",
        "nv-stx-cp-004-lifecycle", "nv-stx-cp-007-validator", "nv-stx-cp-008-derived-output"]
-L7  = ["nv-stx-agent", "nv-stx-lb", "nv-stx-storage", "nv-stx-kms", "nv-stx-console", "nv-stx-verifier"]
+L7  = ["nv-stx-agent", "nv-stx-lb", "nv-stx-storage", "nv-stx-kms", "nv-stx-console", "nv-stx-verifier",
+       "nv-stx-node"]   # B5: the opt-in single-process lb + storage profile; links the two service libraries only
 L8  = ["nv-stxctl", "nv-stx-plugin", "nv-stx-pdk-mcp", "nv-stx-build"]   # nv-stx-build: lib, the one build pipeline (0.15)
 T   = ["nv-stx-testkit", "nv-stx-alloc-count", "xtask", "nv-stx-scenarios"]
 
@@ -67,6 +68,7 @@ L2 = [["nv-stx-locks", "nv-stx-metadata"], ["nv-stx-kms-client", "nv-stx-identit
 L2n = [["nv-stx-nvidia", "nv-stx-nvidia-sys"], ["nv-stx-fabric", "nv-stx-fabric-sys"]]
 L3  = [["nv-stx-kernel", "nv-stx-kernel-buffers"]]   # 0.69: kernel feature `buffers` (SEAM-01 §3.5, CT-WS-66)
 L5p = [["nv-stx-plugin-sdk", "nv-stx-plugin-sdk-rt"], ["nv-stx-plugin-sdk", "nv-stx-plugin-sdk-macros"]]
+L7  = [["nv-stx-node", "nv-stx-lb"], ["nv-stx-node", "nv-stx-storage"]]   # B5: the node links the two service libraries; INV-WS-18's `from` excludes it, and no service links another
 L8  = [["nv-stx-plugin", "nv-stx-build"]]   # `pack` builds through the one pipeline (SEAM-01 0.15, INV-WS-56)
 
 [native-providers]        # L5 packages that may depend on L2n nv-stx-nvidia (never on nv-stx-nvidia-sys)
@@ -199,6 +201,7 @@ allowed-literals = [
 "nv-stx-plugin" = ["nv-stx-mgmt-api", "nv-stx-package", "nv-stx-config", "nv-stx-errors",
                    "nv-stx-build"]   # `pack` builds through the one pipeline (SEAM-01 0.15, INV-WS-56)
 "nv-stx-pdk-mcp" = ["nv-stx-mgmt-api", "nv-stx-config"]
+"nv-stx-node"   = ["nv-stx-lb", "nv-stx-storage", "nv-stx-runtime"]   # B5: the two halves' own rows govern their edges
 
 [kernel-features]         # SEAM-01 §3.5: kernel features each artifact package may enable
 "nv-stx-agent"   = []                      # default only (authority, audit, admission)

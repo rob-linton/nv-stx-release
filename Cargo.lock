@@ -2599,6 +2599,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "nv-stx-node"
+version = "0.1.0"
+dependencies = [
+ "nv-stx-lb",
+ "nv-stx-runtime",
+ "nv-stx-storage",
+ "tracing",
+]
+
+[[package]]
 name = "nv-stx-nvidia"
 version = "0.1.0"
 dependencies = [

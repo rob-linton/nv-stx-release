@@ -32,6 +32,7 @@ members = [            # explicit list (SEAM-01 §3.7); plugins/ and fuzz/ are n
   # L7 services
   "services/nv-stx-agent", "services/nv-stx-lb", "services/nv-stx-storage", "services/nv-stx-kms",
   "services/nv-stx-console", "services/nv-stx-verifier",
+  "services/nv-stx-node",   # B5: the opt-in single-process lb + storage profile (links the two service libraries)
   # L5 providers
   "providers/cp-005-backup", "providers/cp-006-telemetry-export", "providers/cp-009-dedup",
   "providers/cp-010-compression", "providers/cp-011-crypto-at-rest", "providers/cp-012-ec",

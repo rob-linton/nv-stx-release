@@ -365,7 +365,8 @@ fn rt_workers(cores: Option<std::num::NonZeroUsize>) -> std::num::NonZeroUsize {
 }
 
 /// Runs storage after its configuration is valid: steps 4-9 of plan §9 D1. Returns the exit code.
-pub(crate) fn run(cfg: &StorageConfig) -> u8 {
+/// `notify_socket` is the single-process node's per-half `NOTIFY_SOCKET` (B5); `None` reads the environment's.
+pub(crate) fn run(cfg: &StorageConfig, notify_socket: Option<&'static std::ffi::OsStr>) -> u8 {
     // SEAM-01 OD-WS-07: (§3.12) the service policy, before any thread: a panic inside a fail-stop scope (a publication,
     // a stage holding registered memory; `crate::engines`) aborts the process, any other panic is contained
     if let Err(e) = nv_stx_runtime::install_panic_policy(nv_stx_runtime::Policy::Service) {
@@ -403,7 +404,7 @@ pub(crate) fn run(cfg: &StorageConfig) -> u8 {
     #[cfg(not(feature = "bed-config-source"))]
     let read: Option<tokio::runtime::Handle> = None;
     let code = rt.block_on(async {
-        match start_and_serve(cfg, read).await {
+        match start_and_serve(cfg, read, notify_socket).await {
             Ok(()) => 0,
             Err(e) => {
                 // SEAM-19 INV-DEP-30: a refused start never sent READY=1; 78 is never restarted (70 follows the unit)
@@ -435,11 +436,18 @@ fn eprintln_reason(e: &StartError) {
 async fn start_and_serve(
     cfg: &StorageConfig,
     read: Option<tokio::runtime::Handle>,
+    notify_socket: Option<&'static std::ffi::OsStr>,
 ) -> Result<(), StartError> {
     // step 4: the stop path exists before any long step
     let mut signals = ShutdownSignals::install().map_err(|e| internal("signals", e))?;
     // a malformed NOTIFY_SOCKET refuses the start here, before any pool or socket file is written (step 7 uses it)
-    let notifier = Notifier::from_env().map_err(|e| internal("NOTIFY_SOCKET", e))?;
+    let notifier = match notify_socket {
+        Some(sock) => Notifier::from_lookup(|k| {
+            (k == "NOTIFY_SOCKET").then(|| sock.to_string_lossy().into_owned())
+        }),
+        None => Notifier::from_env(),
+    }
+    .map_err(|e| internal("NOTIFY_SOCKET", e))?;
     // pilot shortcut 7b.3 (1), overriding SEAM-19 INV-DEP-14 for the pilot: the node mode is a constant, known at once;
     // nothing here waits for a supervisor channel
     let node = crate::node_mode::at_start();
