@@ -811,7 +811,7 @@ impl SessionExec {
         t: &px::ReadTarget,
         held: Option<crate::meta_host::HeldView>,
         window: usize,
-        shape: &[u8],
+        served: &std::sync::atomic::AtomicBool,
         io: &mut dyn StreamIo,
     ) -> proto::ResponseEnvelope {
         let Some(data) = self.host.data.get() else {
@@ -967,11 +967,9 @@ impl SessionExec {
         }))) {
             return code(RpcStatus::Failed, err::ERR_TRANSPORT_LOST);
         }
-        // S6 B1: only a GET of the current version that sent every byte lets the read-lease keeper cache its reads
+        // S6 B1: only a GET of the current version that sent every byte lets the read-lease keeper cache its own reads
         if matches!(req.version, VersionSelector::Current) {
-            self.host
-                .reads
-                .confirm_get(&scope, req.bucket, &req.key, shape);
+            served.store(true, std::sync::atomic::Ordering::Release);
         }
         tracing::info!(bytes = sent, windows = seq, payload_check = ?get.payload_check(), "exec: GET served (pilot)");
         ok_with(proto::response_envelope::Body::Completed(read_done(
@@ -1744,7 +1742,8 @@ impl SessionExec {
             .and_then(|b| BucketId::from_bytes(b).ok());
         let carried = PolicyGuardSet::from_cbe_slice(&d.policy_guards);
         // D37 item 2: a GET's resolve reads at its view's timestamp (one TSO for both); other kinds hold nothing
-        let mut shape = Vec::new();
+        // S6 B1: this GET's own success flag; its read log carries it to the lease keeper
+        let served: nv_stx_cp_019_tikv_metadata::read_lease::Served = Arc::default();
         let (view, mut held) = if let Some(px::target_identity::Kind::Read(t)) = target {
             // S6.11: the GET's object records (and an unresolved GET's carried guards, re-read below) come in the view's
             // batch rounds. A cache only: everything is still read and checked after admission, under the request's
@@ -1754,7 +1753,7 @@ impl SessionExec {
                 .ok()
                 .and_then(|g| InternalGenerationId::from_bytes(g).ok());
             // S6 B1: with the object, these decide which keys the GET reads (part of a read-lease entry's key)
-            shape = read_shape(&d.policy_guards, t);
+            let shape = read_shape(&d.policy_guards, t);
             let object = key.as_ref().map(|key| ObjectPrime {
                 key,
                 generation,
@@ -1768,6 +1767,7 @@ impl SessionExec {
                 // S6 B1: the view adds the process's read leases (ExecReads holds them)
                 leases: None,
                 shape: &shape,
+                served: Some(&served),
             });
             self.view_held(scope, bucket, object)
         } else if let Some(px::target_identity::Kind::Put(_)) = target {
@@ -1826,7 +1826,7 @@ impl SessionExec {
                     return code(RpcStatus::Failed, err::ERR_FEATURE_DISABLED);
                 }
                 let window = get_window(d.transport.as_ref(), io);
-                self.get(&admitted, scope, t, held, window, &shape, io)
+                self.get(&admitted, scope, t, held, window, &served, io)
             }
             (Some(px::target_identity::Kind::Put(_)), AdmittedTarget::Put { .. }) => {
                 self.put(admitted, scope, io)
