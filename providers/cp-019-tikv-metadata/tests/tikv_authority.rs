@@ -972,7 +972,21 @@ fn tikv_authority_on_pinned_tikv_pd() {
         key: PathBuf::from(client_key),
     };
     let t1 = Instant::now();
-    let results = scenarios::connect_and_run(&pd_addr.to_string(), &tls, SCENARIO_LIMIT);
+    // D37 S17-S18: PD's own TSO counter and its split API, over the run's meta-plane mTLS
+    let pd_post = |path: &str, body: &str| {
+        probe::tls_http_post(pd_addr, path, body, std::sync::Arc::clone(&clients.health))
+            .ok_or_else(|| format!("PD POST {path}: no 200 answer"))
+    };
+    let pd_get = |path: &str| {
+        probe::tls_http_get(pd_addr, path, std::sync::Arc::clone(&clients.health))
+            .ok_or_else(|| format!("PD GET {path}: no 200 answer"))
+    };
+    let server = scenarios::ServerProbe {
+        pd_get: &pd_get,
+        pd_post: &pd_post,
+    };
+    let results =
+        scenarios::connect_and_run(&pd_addr.to_string(), &tls, SCENARIO_LIMIT, Some(&server));
     let scenarios_s = t1.elapsed().as_secs_f64();
 
     // 6. teardown: the harness gate, stop both processes, delete everything
