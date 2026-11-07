@@ -294,13 +294,14 @@ mod derived {
 
     #[test]
     fn allowlist_plus_socket_lets_the_forbidden_worker_serve() {
-        // control that keeps the DENY test honest: with only `socket` added to WORKER_ALLOW, the same `forbidden`
-        // worker serves the whole exercise, so `allowlist_kills_a_forbidden_syscall`'s SIGSYS is the `socket` call and
-        // nothing else. On the card's glibc 2.39 (DCR-12, 7 November 2026) that test passed on an `fstat` kill (kernel
-        // audit `syscall=80`) while `fstat` was missing from the list, and the forbidden worker would have been killed
-        // there with `socket` allowed too, failing this control
+        // control that keeps the DENY test honest: with only the forbidden path's own calls (`UdpSocket::bind`:
+        // `socket`, `bind`) added to WORKER_ALLOW, the same `forbidden` worker serves the whole exercise, so
+        // `allowlist_kills_a_forbidden_syscall`'s SIGSYS is that path and nothing else. On the card's glibc 2.39
+        // (DCR-12, 7 November 2026) that test passed on an `fstat` kill (kernel audit `syscall=80`) while `fstat` was
+        // missing from the list, and the forbidden worker would have been killed there with these allowed too,
+        // failing this control
         let mut plus: Vec<&'static str> = WORKER_ALLOW.to_vec();
-        plus.push("socket");
+        plus.extend(["socket", "bind"]);
         assert_eq!(
             run_worker(worker_plan(Some(&plus), "forbidden"), exercise),
             Run {
