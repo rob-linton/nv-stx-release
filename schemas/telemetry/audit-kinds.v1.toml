@@ -327,3 +327,16 @@ requirement    = "A1"
 details_schema = "audit-event.v1.proto#MgtLoginRefused"
 owner_seam     = "SEAM-14"
 arch_source    = "MVP §16 L1091 (authentication audited); SEAM-14 §3.5.1 (login-attempt throttle), §3.21"
+
+# `ineligible` (S1.8 task 7, ruling R6): the disable sequence ended, a persisted transition to production_ineligible at
+# the disabling record's epoch, in the batch of its 0x8050 record and 0x8013 floor advance; `action` 6 (it completes
+# the disable route); actor node-root in the disable request, or the system `agent` when the agent resumes an
+# interrupted disable at start; mode stamp production.
+[[kind]]
+code           = 0x000A0005
+name           = "dev.mode.ineligible"
+stream         = "node"
+requirement    = "A1"
+details_schema = "none"
+owner_seam     = "SEAM-19"
+arch_source    = "ADMIN §9.5 L336, L344 (disable sequence, production-ineligible until requalification); PDE §8 L168 (interrupted restoration stays fail-closed); MVP §16 L1087 (security audit)"

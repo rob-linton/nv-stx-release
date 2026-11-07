@@ -1076,6 +1076,78 @@ details.mgt_session_login_throttled.common.operation_name=auth.sessions.create
 details.mgt_session_login_throttled.common.route_registry_version=1
 details.mgt_session_login_throttled.source_key=04c0000207
 
+== kind-dev-mode-ineligible
+hex: 08011210a02700000000000000000000000000271885802822180a14080212106e640000000000000000000000000001100428bc9a89cd818081f11832020801
+hex: 3a1b0a190a106e64000000000000000000000000000112056167656e74420512031892214a210a14080212106e64000000000000000000000000000112096e6f
+hex: 64655f6d6f646550065a020a00980103aa01020a00
+kind=dev.mode.ineligible
+reencode=identical
+schema_version=1
+event_id=a0270000000000000000000000000027
+kind_code=655365
+stream={}
+stream.scope={}
+stream.scope.kind=2
+stream.scope.node_id=6e640000000000000000000000000001
+stream.stream_kind=4
+occurred_unix_ns=1793000000123456828
+clock={}
+clock.state=1
+source={}
+source.live={}
+source.live.node_id=6e640000000000000000000000000001
+source.live.service=agent
+actor={}
+actor.node_root={}
+actor.node_root.pid=4242
+target={}
+target.scope={}
+target.scope.kind=2
+target.scope.node_id=6e640000000000000000000000000001
+target.resource_kind=node_mode
+action=6
+outcome={}
+outcome.succeeded={}
+claim_class=3
+mode={}
+mode.production={}
+
+== dev-mode-ineligible-resumed
+hex: 08011210a02800000000000000000000000000281885802822180a14080212106e640000000000000000000000000001100428bd9a89cd818081f11832020801
+hex: 3a1b0a190a106e64000000000000000000000000000112056167656e74420922070a056167656e744a210a14080212106e640000000000000000000000000001
+hex: 12096e6f64655f6d6f646550065a020a00980103aa01020a00
+kind=dev.mode.ineligible
+reencode=identical
+schema_version=1
+event_id=a0280000000000000000000000000028
+kind_code=655365
+stream={}
+stream.scope={}
+stream.scope.kind=2
+stream.scope.node_id=6e640000000000000000000000000001
+stream.stream_kind=4
+occurred_unix_ns=1793000000123456829
+clock={}
+clock.state=1
+source={}
+source.live={}
+source.live.node_id=6e640000000000000000000000000001
+source.live.service=agent
+actor={}
+actor.system={}
+actor.system.service=agent
+target={}
+target.scope={}
+target.scope.kind=2
+target.scope.node_id=6e640000000000000000000000000001
+target.resource_kind=node_mode
+action=6
+outcome={}
+outcome.succeeded={}
+claim_class=3
+mode={}
+mode.production={}
+
 == outcome-failed
 hex: 08011210a00500000000000000000000000000051882801c22180a14080212106e6400000000000000000000000000011004289a9a89cd818081f11832020801
 hex: 3a1d0a1b0a106e64000000000000000000000000000112056167656e741803420d120b18922120e8072a03726f624a340a14080212106e640000000000000000

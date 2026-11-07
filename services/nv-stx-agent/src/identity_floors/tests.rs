@@ -434,6 +434,85 @@ fn a_v1_mode_record_drives_the_floor_and_no_longer_latches() {
     );
 }
 
+/// S1.8 task 7, ruling R1: an equal epoch is accepted only for the step `Disabling → ProductionIneligible`. The rule
+/// over every pair of modes; ALLOW: `advance_mode` writes that step and a restart reads it. DENY: every other
+/// equal-epoch step and a lower epoch are a `DevelopmentEpoch` rollback, from `advance_mode` (nothing written) and
+/// from the reader at open (a replayed completion, an equal epoch after `Development`).
+#[test]
+fn an_equal_epoch_is_accepted_only_to_complete_a_disable() {
+    use NodeMode::{Development, Disabling, Production, ProductionIneligible};
+    let e = |n| DevelopmentEpoch::new(n).unwrap();
+    for p in NodeMode::ALL {
+        for n in NodeMode::ALL {
+            assert_eq!(
+                follows((p, e(3)), (n, e(3))),
+                p == Disabling && n == ProductionIneligible,
+                "{p:?} -> {n:?}"
+            );
+            assert!(!follows((p, e(3)), (n, e(2))), "{p:?} -> {n:?} lower");
+            assert!(follows((p, e(3)), (n, e(4))), "{p:?} -> {n:?} higher");
+        }
+    }
+    let rollback = FloorError::Rollback {
+        field: FloorField::DevelopmentEpoch,
+    };
+    let (card, _) = Card::activated("mode-equal-epoch");
+    card.with(card.keys(), |j, s| {
+        s.advance_mode(&mode_rec_of(Development, 2), &[]).unwrap();
+        s.advance_mode(&mode_rec_of(Disabling, 3), &[]).unwrap();
+        let before = frames_of(j);
+        for (m, ep) in [
+            (Disabling, 3),
+            (Development, 3),
+            (Production, 3),
+            (ProductionIneligible, 2),
+        ] {
+            assert_eq!(
+                s.advance_mode(&mode_rec_of(m, ep), &[]),
+                Err(ModeWriteError::Floors(rollback.clone())),
+                "{m:?} at {ep}"
+            );
+        }
+        assert_eq!(frames_of(j), before, "a refused step writes nothing");
+        let f = s
+            .advance_mode(&mode_rec_of(ProductionIneligible, 3), &[])
+            .unwrap();
+        assert_eq!(
+            (f.mode, f.development_epoch.get()),
+            (ProductionIneligible, 3)
+        );
+        assert_eq!(
+            s.advance_mode(&mode_rec_of(ProductionIneligible, 3), &[]),
+            Err(ModeWriteError::Floors(rollback.clone())),
+            "a replayed completion"
+        );
+    });
+    let f = card.load().unwrap();
+    assert_eq!(
+        (f.mode, f.development_epoch.get()),
+        (ProductionIneligible, 3),
+        "a restart reads it"
+    );
+    card.raw_append(
+        DEVELOPMENT_MODE_RECORD,
+        mode_rec::encode(&mode_rec_of(ProductionIneligible, 3)).unwrap(),
+    );
+    assert_eq!(card.load(), Err(rollback.clone()), "a replayed completion");
+    let (card, _) = Card::activated("mode-equal-other");
+    card.with(card.keys(), |_, s| {
+        s.advance_mode(&mode_rec_of(Development, 2), &[]).unwrap();
+    });
+    card.raw_append(
+        DEVELOPMENT_MODE_RECORD,
+        mode_rec::encode(&mode_rec_of(Disabling, 2)).unwrap(),
+    );
+    assert_eq!(
+        card.load(),
+        Err(rollback),
+        "an equal epoch after Development"
+    );
+}
+
 /// DENY: a `0x8050` frame of an unknown `payload_version` still latches the reader damaged, never `Production`; so
 /// does a v1 frame its codec refuses.
 #[test]

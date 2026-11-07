@@ -24,7 +24,9 @@ use nv_stx_identity::node::activate;
 use nv_stx_journal::frame::Frame;
 use nv_stx_package::verify::AdmissionMode;
 use nv_stx_telemetry::audit::DecodedAuditEvent;
-use nv_stx_telemetry::audit::kinds::{DEV_MODE_DISABLE, DEV_MODE_ENABLE, DEV_MODE_REFUSED};
+use nv_stx_telemetry::audit::kinds::{
+    DEV_MODE_DISABLE, DEV_MODE_ENABLE, DEV_MODE_INELIGIBLE, DEV_MODE_REFUSED,
+};
 use nv_stx_types::generation::DevelopmentEpoch;
 
 use super::*;
@@ -58,6 +60,9 @@ pub(crate) struct TestJournal {
     pub(crate) store: Store,
     pub(crate) audit_full: bool,
     pub(crate) fail_next: bool,
+    /// `Some(n)`: the next `n` `LocalOnly` batches succeed and the one after fails as an I/O error, writing nothing (a
+    /// crash between two transition batches).
+    pub(crate) local_only_ok: Option<u32>,
 }
 
 impl Journal for TestJournal {
@@ -91,6 +96,14 @@ impl Journal for TestJournal {
     fn append_local_only(&mut self, records: &[(u16, u16, Vec<u8>)]) -> Result<u64, PersistError> {
         if std::mem::take(&mut self.fail_next) {
             return Err(PersistError::Io(io::Error::other("injected")));
+        }
+        match self.local_only_ok {
+            Some(0) => {
+                self.local_only_ok = None;
+                return Err(PersistError::Io(io::Error::other("injected crash")));
+            }
+            Some(n) => self.local_only_ok = Some(n - 1),
+            None => {}
         }
         if self.audit_full {
             return Err(PersistError::AuditReserveFull);
@@ -152,6 +165,7 @@ pub(crate) fn dev_card(dir: &Path, dedicated_card: bool) -> DevCard {
         store: Store::open_settled(&dir.join("journal"), NODE).unwrap(),
         audit_full: false,
         fail_next: false,
+        local_only_ok: None,
     }));
     let dynj: Arc<Mutex<dyn Journal>> = journal.clone();
     let floors = JournalFloorStore::open(Arc::clone(&dynj), keys).unwrap();
@@ -306,19 +320,116 @@ fn transitions_leave_only_their_source_states() {
     assert_eq!(c.mode_frames(), 1);
 }
 
-/// SEAM-19 INV-DEP-18 (this PR's half): disable persists `Disabling` at epoch + 1 first, with its floor advance and
-/// its `dev.mode.disable` record; the production policy is back in force; the node stays in `Disabling` (task 7 owes
-/// the rest), from which enable is refused; a restart restores it.
+/// The `0x8050` records' `(mode, epoch)`, in journal order.
+fn mode_history(c: &DevCard) -> Vec<(NodeMode, u64)> {
+    crate::identity_floors::mode_records(&c.frames())
+        .unwrap()
+        .into_iter()
+        .map(|(_, r)| (r.mode, r.development_epoch.get()))
+        .collect()
+}
+
+/// The decoded J1 audit events of `kind`.
+fn audit_events(c: &DevCard, kind: u32) -> Vec<nv_stx_telemetry::audit::proto::AuditEvent> {
+    c.frames()
+        .iter()
+        .filter(|f| f.record_type == AUDIT_RECORD)
+        .map(|f| {
+            nv_stx_telemetry::audit::decode(&f.payload)
+                .unwrap()
+                .event()
+                .clone()
+        })
+        .filter(|e| e.kind_code == kind)
+        .collect()
+}
+
+/// SEAM-19 INV-DEP-18, CT-DEP-18 (unit half; S1.8 task 7, rulings R1, R5, R6): disable persists `Disabling` at
+/// epoch + 1 first, then the sequence runs and `ProductionIneligible` is persisted at the same epoch, each batch with
+/// its floor advance and its audit record (`dev.mode.disable`, then `dev.mode.ineligible`, action 6, node-root); the
+/// production policy is in force; a restart reads `ProductionIneligible`; enable from it works, at epoch + 1 again.
 #[test]
-fn disable_persists_disabling_at_epoch_plus_one() {
+fn ct_dep_18_disable_reaches_production_ineligible() {
     let d = tmp("disable");
     {
         let c = dev_card(&d.0, true);
         c.dev.enable(ROOT, &request(Some("area"))).unwrap();
+        let before = c.frames().len();
         let after = c.dev.disable(ROOT, "done").unwrap();
-        assert_eq!(after, state(NodeMode::Disabling, 3));
+        assert_eq!(after, state(NodeMode::ProductionIneligible, 3));
         assert_eq!(c.dev.state().admission(), AdmissionMode::Production);
-        assert_eq!(c.audit_kinds(), vec![DEV_MODE_ENABLE, DEV_MODE_DISABLE]);
+        // two batches: floors, mode record, audit record, each
+        let new: Vec<u16> = c.frames()[before..].iter().map(|f| f.record_type).collect();
+        assert_eq!(
+            new,
+            vec![
+                FLOORS_RECORD,
+                MODE_RECORD,
+                AUDIT_RECORD,
+                FLOORS_RECORD,
+                MODE_RECORD,
+                AUDIT_RECORD
+            ]
+        );
+        assert_eq!(
+            mode_history(&c),
+            vec![
+                (NodeMode::Development, 2),
+                (NodeMode::Disabling, 3),
+                (NodeMode::ProductionIneligible, 3)
+            ]
+        );
+        assert_eq!(
+            c.audit_kinds(),
+            vec![DEV_MODE_ENABLE, DEV_MODE_DISABLE, DEV_MODE_INELIGIBLE]
+        );
+        let ev = audit_events(&c, DEV_MODE_INELIGIBLE);
+        assert_eq!(ev[0].action, audit::ACTION_DISABLE);
+        assert!(matches!(
+            ev[0].actor.as_ref().and_then(|a| a.actor.as_ref()),
+            Some(nv_stx_telemetry::audit::proto::actor::Actor::NodeRoot(_))
+        ));
+        let f = c.floors.load().unwrap();
+        assert_eq!(
+            (f.mode, f.development_epoch),
+            (NodeMode::ProductionIneligible, epoch(3))
+        );
+    }
+    let c = dev_card(&d.0, true);
+    assert_eq!(
+        c.dev.state(),
+        state(NodeMode::ProductionIneligible, 3),
+        "a restart reads ProductionIneligible"
+    );
+    // ruling R7: enable from ProductionIneligible works, epoch + 1 again
+    assert_eq!(
+        c.dev.enable(ROOT, &request(Some("area"))).unwrap(),
+        state(NodeMode::Development, 4)
+    );
+}
+
+/// SEAM-19 §3.21 "interrupted restoration stays fail-closed and recoverable" (S1.8 task 7, rulings R5, R7). A crash
+/// between the `Disabling` batch and the `ProductionIneligible` batch (the second fails as an I/O error, writing
+/// nothing): DENY the request answers `ERR_OUTCOME_UNKNOWN`, never a 2xx; the node is `Disabling` with the production
+/// policy; an enable is refused `transition_not_allowed`; the status view owes every step. A restart resumes the
+/// sequence and reaches `ProductionIneligible` at the same epoch, its `dev.mode.ineligible` record by the agent.
+#[test]
+fn ct_dep_18_an_interrupted_disable_resumes_at_start() {
+    let d = tmp("disable-crash");
+    {
+        let c = dev_card(&d.0, true);
+        c.dev.enable(ROOT, &request(Some("area"))).unwrap();
+        c.journal.lock().unwrap().local_only_ok = Some(1);
+        assert_eq!(
+            c.dev.disable(ROOT, "done"),
+            Err(Refused::Code(nv_stx_errors::err::ERR_OUTCOME_UNKNOWN))
+        );
+        assert_eq!(c.dev.state(), state(NodeMode::Disabling, 3));
+        assert_eq!(c.dev.state().admission(), AdmissionMode::Production);
+        assert_eq!(
+            mode_history(&c),
+            vec![(NodeMode::Development, 2), (NodeMode::Disabling, 3)]
+        );
         assert_eq!(
             c.dev.enable(ROOT, &request(Some("area"))),
             Err(Refused::Entry {
@@ -326,11 +437,55 @@ fn disable_persists_disabling_at_epoch_plus_one() {
                 mode: NodeMode::Disabling
             })
         );
+        let v = c.dev.view().unwrap();
+        assert!(!v.production_eligible);
+        assert_eq!(
+            v.transition.map(|t| t.remaining),
+            Some(DISABLE_STEPS.iter().map(|(s, _)| *s).collect())
+        );
     }
+    let c = dev_card(&d.0, true);
+    assert_eq!(c.dev.state(), state(NodeMode::ProductionIneligible, 3));
     assert_eq!(
-        dev_card(&d.0, true).dev.state(),
-        state(NodeMode::Disabling, 3)
+        mode_history(&c),
+        vec![
+            (NodeMode::Development, 2),
+            (NodeMode::Disabling, 3),
+            (NodeMode::ProductionIneligible, 3)
+        ]
     );
+    let ev = audit_events(&c, DEV_MODE_INELIGIBLE);
+    assert_eq!(ev.len(), 1);
+    assert!(matches!(
+        ev[0].actor.as_ref().and_then(|a| a.actor.as_ref()),
+        Some(nv_stx_telemetry::audit::proto::actor::Actor::System(s)) if s.service == "agent"
+    ));
+    // a second restart has nothing left to resume
+    let n = c.frames().len();
+    drop(c);
+    let c = dev_card(&d.0, true);
+    assert_eq!(c.frames().len(), n);
+    assert_eq!(c.dev.state(), state(NodeMode::ProductionIneligible, 3));
+}
+
+/// The status view in `ProductionIneligible` (ruling R7): never production-eligible, no unfinished transition, every
+/// re-entry requirement pending, the production policy.
+#[test]
+fn the_view_of_a_disabled_node_is_requalification_pending() {
+    let d = tmp("view-ineligible");
+    let c = dev_card(&d.0, true);
+    c.dev.enable(ROOT, &request(Some("area"))).unwrap();
+    c.dev.disable(ROOT, "done").unwrap();
+    let v = c.dev.view().unwrap();
+    assert_eq!(v.mode, NodeMode::ProductionIneligible);
+    assert!(!v.production_eligible);
+    assert!(v.transition.is_none());
+    assert_eq!(v.verification_policy, "production_signed");
+    assert_eq!(v.reentry_requirements.len(), 4);
+    assert!(v.reentry_requirements.iter().all(|r| r.state == "pending"));
+    let json = serde_json::to_value(&v).unwrap();
+    assert_eq!(json["mode"], "production_ineligible");
+    assert_eq!(json["development_epoch"], "3");
 }
 
 /// DENY (the ruling on refused audits): with the audit share full, a refused enable is still the same refusal and

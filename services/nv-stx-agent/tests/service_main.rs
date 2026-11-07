@@ -536,6 +536,15 @@ fn ready_then_watchdog_then_sigterm_stops_cleanly() {
     assert_eq!(before, ["READY=1"], "nothing precedes READY=1");
     let status = bed::recv(&sock, Duration::from_secs(2)).expect("STATUS= after READY=1");
     assert!(status.starts_with("STATUS=agent.mgmt serving"), "{status}");
+    // the text says what main serves: session login is implemented
+    assert!(!status.contains("not yet implemented"), "{status}");
+    assert!(
+        status.starts_with(
+            "STATUS=agent.mgmt serving (local password login at POST /v1/auth/sessions; any other request without a \
+             session bearer is 401)"
+        ),
+        "{status}"
+    );
     // WP-D0-04 task 7: the empty host is management-ready and data unconfigured, per role (INV-DEP-31); task 8: the
     // ownership registry is hosted with the M0 baseline record and no adapter
     assert!(

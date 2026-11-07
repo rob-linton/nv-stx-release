@@ -64,8 +64,8 @@ const WORKER_THREADS: NonZeroUsize = NonZeroUsize::MIN.saturating_add(1);
 const MAX_BLOCKING_THREADS: NonZeroUsize = NonZeroUsize::MIN.saturating_add(3);
 
 /// The `STATUS=` text after `READY=1`.
-pub(crate) const STATUS_STARTED: &str =
-    "agent.mgmt serving (sessions not yet implemented: every request is 401)";
+pub(crate) const STATUS_STARTED: &str = "agent.mgmt serving (local password login at POST /v1/auth/sessions; any \
+     other request without a session bearer is 401)";
 /// The test-only state-root flag (sealed feature `bed-probe-root`): the node identity's directory instead of
 /// `/var/lib/nv-stx/agent`.
 #[cfg(feature = "bed-probe-root")]
