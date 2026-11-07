@@ -577,6 +577,126 @@ print(json.dumps({{'ok1': ok1, 'mode': mode, 'ok2': ok2, 'ok3': ok3, 'out2': os.
     std::fs::remove_dir_all(d).unwrap();
 }
 
+/// Step P (T1-37 plan §4, `step_p: true`) runs only its configurations, with the stages, the planner and the scored
+/// tiers left out. The test replaces the measuring methods with recorders, so no host is touched.
+/// - **PRESERVE:** L three times (once plus its two repeats); then one 64 MiB c32 GET on both arms (10 windows); then
+///   one 64 MiB c32 PUT on the nv-stx arm alone. The arms are restored afterwards, no profile window runs, and a
+///   MinIO-only config runs the GET and no PUT.
+/// - **DENY:** when the cap watchdog fires in the GET configuration, the PUT never starts, every arm is stopped and the
+///   session jumps to closing. The stages never run in either case.
+/// - **Feasibility and `cap_start_unix`:** a cap that leaves less than r4's measured §4 time above the closing reserve
+///   runs nothing timed and is NoData; the same cap counted from the driver's start runs; a future cap start is refused.
+#[test]
+fn step_p_runs_only_its_configurations_and_honours_the_cap_watchdog() {
+    let d = scratch("step-p");
+    let code = r#"import os
+import t1_bed, t1_bed_run
+d = D_PATH
+class T:
+    def run(self, h, argv, timeout=0, env=None): return 0, '', ''
+    def put(self, *a): pass
+    def get(self, *a): pass
+def go(arms, cap_in_get, cap_min=90, cap_start=None):
+    cfg = {'hosts': {'storage': {'alias': 'l'}, 'client': {'alias': 'l'}}, 'outbox': os.path.join(d, 'ob'),
+           'run_dir': d, 'remote_dir': os.path.join(d, 'rem'), 'bindir': d, 'profile': 'rehearsal', 'arms': arms,
+           'step_p': True, 'cap_min': cap_min}
+    if cap_start is not None: cfg['cap_start_unix'] = cap_start
+    s = t1_bed.Session('rehearsal', cfg, transport=T(), clock=lambda: 0.0)
+    r = t1_bed_run.Run(s); r.bg = []; r.cuts = []
+    calls = []
+    r.line_rate = lambda tag: calls.append(('L', tag)) or 10.0
+    r.line_rate_repeats = lambda tag: calls.append(('L2', tag)) or [10.0, 10.0]
+    def stages(): raise AssertionError('stages ran')
+    r.stages = stages
+    r.arm_stop = lambda arm: calls.append(('stop', arm))
+    def tier(n, specs, w):
+        calls.append(('tier', n, [list(x) for x in specs], w, list(r.arms)))
+        if cap_in_get and specs[0][0] == 'get': raise t1_bed_run.CapReached('get')
+    r.tier = tier
+    nodata = t1_bed_run.sessions_body(r, s)
+    steps = [e['step'] for e in s.ledger]
+    return {'calls': calls, 'arms': r.arms, 'nodata': nodata, 'steps': steps, 'step_p': s.session.get('step_p'),
+            'cuts': r.cuts, 'L': [s.session.get('L_pre_gbit'), s.session.get('L_pre_repeat_gbit')]}
+try:
+    go(['minio'], False, cap_start=10.0); future = 'accepted'
+except ValueError as e:
+    future = str(e)
+print(json.dumps({'preserve': go(['minio', 'nvstx'], False), 'minio_only': go(['minio'], False),
+                  'deny': go(['minio', 'nvstx'], True),
+                  'fits_75': go(['minio', 'nvstx'], False, cap_min=75),
+                  'late_75': go(['minio', 'nvstx'], False, cap_min=75, cap_start=-1200.0),
+                  'short_60': go(['minio', 'nvstx'], False, cap_min=60), 'future': future}))"#;
+    let r = py(&code.replace("D_PATH", &format!("{d:?}")));
+    let m = 64 << 20;
+    let p = &r["preserve"];
+    assert_eq!(
+        p["calls"],
+        json!([
+            ["L", "pre"],
+            ["L2", "pre"],
+            ["tier", 1, [["get", m, 32]], 10, ["minio", "nvstx"]],
+            ["tier", 1, [["put", m, 32]], 10, ["nvstx"]]
+        ]),
+        "{r}"
+    );
+    assert_eq!(p["arms"], json!(["minio", "nvstx"]), "arms restored: {r}");
+    assert_eq!(p["step_p"], json!(true));
+    assert_eq!(p["L"], json!([10.0, [10.0, 10.0]]));
+    assert!(p["cuts"].as_array().unwrap().contains(&json!("profile")));
+    assert_eq!(p["nodata"], Value::Null);
+    let mo = &r["minio_only"]["calls"];
+    assert_eq!(mo.as_array().unwrap().len(), 3, "GET only, no PUT: {r}");
+    let dn = &r["deny"];
+    assert_eq!(
+        dn["calls"],
+        json!([
+            ["L", "pre"],
+            ["L2", "pre"],
+            ["tier", 1, [["get", m, 32]], 10, ["minio", "nvstx"]],
+            ["stop", "minio"],
+            ["stop", "nvstx"]
+        ]),
+        "{r}"
+    );
+    assert!(
+        dn["steps"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("cap watchdog")),
+        "{r}"
+    );
+    // Feasibility: §4's work (L 2 + GET 11.6 × 2 + PUT 19.3 = 44.5 min) above the 20 min closing reserve.
+    // PRESERVE: a 75 min cap counted from the driver's start leaves 55 min, so Step P runs.
+    assert_eq!(r["fits_75"]["calls"].as_array().unwrap().len(), 4, "{r}");
+    assert_eq!(r["fits_75"]["nodata"], Value::Null, "{r}");
+    // DENY: the same cap counted from a launch 20 min earlier (`cap_start_unix`) leaves 35 min, and a 60 min cap from
+    // the driver's start leaves 40: nothing timed runs, and the session is NoData with the figures.
+    for k in ["late_75", "short_60"] {
+        assert_eq!(r[k]["calls"], json!([]), "{k}: {r}");
+        let why = r[k]["nodata"].as_str().unwrap_or_default();
+        assert!(
+            why.starts_with("Step P does not fit the cap") && why.contains("44.5 min needed"),
+            "{k}: {r}"
+        );
+    }
+    assert!(
+        r["late_75"]["nodata"]
+            .as_str()
+            .unwrap()
+            .contains("35.0 min left"),
+        "{r}"
+    );
+    // A cap start in the future would lengthen the cap: refused.
+    assert!(
+        r["future"]
+            .as_str()
+            .unwrap()
+            .starts_with("cap_start_unix must be"),
+        "{r}"
+    );
+    std::fs::remove_dir_all(d).unwrap();
+}
+
 /// The cap watchdog (§9, A2.4 step 5): a configuration that would eat into the 20 min closing reserve is never
 /// started. DENY: with 15 min left of a 30 min cap, `config` raises CapReached before any host is touched. PRESERVE:
 /// with 60 min left it starts (its first remote call is the kit's start). An injected clock and a recording transport.
