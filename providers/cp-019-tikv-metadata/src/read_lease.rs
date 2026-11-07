@@ -414,7 +414,10 @@ pub(crate) enum Stat {
     Hit,
     MissAbsent,
     MissLapsed,
+    // counted on the bed GET path (exec_reads), which only a bed-config-source build compiles
+    #[cfg_attr(not(feature = "bed-config-source"), allow(dead_code))]
     Skipped,
+    #[cfg_attr(not(feature = "bed-config-source"), allow(dead_code))]
     LogDropped,
     Want,
     WantUnleasable,
