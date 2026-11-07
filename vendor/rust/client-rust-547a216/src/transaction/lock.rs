@@ -155,9 +155,12 @@ pub async fn resolve_locks(
                         {
                             // nv-stx patch 0006 (client-go resolveAsyncCommitLock): check_txn_status never rolls back
                             // an expired async-commit primary, so upstream kept it live and readers were refused until
-                            // GC's cleanup_locks. Its secondaries decide: all prewritten => committed at the largest
-                            // min_commit_ts (or the commit one of them already has); one missing => TiKV rolled it
-                            // back and answers fallback_2pc, and check_txn_status (force_sync_commit) settles it
+                            // GC's cleanup_locks. Its secondaries decide (client-go addKeys): one already committed =>
+                            // committed at its commit_ts; one fell back (a lock without async commit) =>
+                            // check_txn_status (force_sync_commit) settles it; one missing (no lock and no commit:
+                            // CheckSecondaryLocks rolled it back) => rolled back; else all prewritten => committed at
+                            // the largest min_commit_ts
+                            let asked = lock_info.secondaries.len();
                             let sec = lock_resolver
                                 .check_all_secondaries(
                                     pd_client.clone(),
@@ -189,6 +192,8 @@ pub async fn resolve_locks(
                                         None
                                     }
                                 }
+                            } else if sec.missing_lock(asked) {
+                                Some(0)
                             } else {
                                 Some(sec.commit_ts.as_ref().map_or_else(
                                     || sec.min_commit_ts.max(lock_info.min_commit_ts),
@@ -462,8 +467,11 @@ impl LockResolver {
                 } else {
                     let commit_ts = if let Some(commit_ts) = &secondary_status.commit_ts {
                         commit_ts.version()
+                    } else if secondary_status.missing_lock(lock_info.secondaries.len()) {
+                        // nv-stx patch 0006: a secondary was never prewritten (rolled back by the check): roll back
+                        0
                     } else {
-                        secondary_status.min_commit_ts
+                        secondary_status.min_commit_ts.max(lock_info.min_commit_ts)
                     };
                     txn_infos.insert(txn_id, (commit_ts, l.is_txn_file));
                     continue;

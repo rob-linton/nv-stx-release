@@ -15,7 +15,8 @@ pub mod switches {
     /// After a successful async-commit prewrite, the commit reports an undetermined outcome and sends no commit RPC,
     /// as if the prewrite's answer was lost.
     pub static UNDETERMINED_AFTER_PREWRITE: AtomicBool = AtomicBool::new(false);
-    /// An async-commit prewrite carries `max_commit_ts` = start_ts + 1, so every region must fall back to 2PC.
+    /// An async-commit prewrite carries `max_commit_ts` = start_ts, below every min_commit_ts (at least start_ts + 1),
+    /// so every region must fall back to 2PC.
     pub static FORCE_FALLBACK: AtomicBool = AtomicBool::new(false);
     /// The read path keeps an expired async-commit lock as live, as upstream's resolver does (the deny arm).
     pub static UPSTREAM_RESOLVER: AtomicBool = AtomicBool::new(false);

@@ -1553,7 +1553,8 @@ impl<PdC: PdClient> Committer<PdC> {
             let start = self.start_version.version();
             request.min_commit_ts = start.max(for_update) + 1;
             request.max_commit_ts = if crate::nvstx_hooks::force_fallback() {
-                start + 1
+                // below every min_commit_ts (at least start + 1): TiKV must answer CommitTsTooLarge's fallback
+                start
             } else {
                 start + (ASYNC_COMMIT_WINDOW_MS << 18)
             };

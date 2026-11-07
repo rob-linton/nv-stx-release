@@ -274,14 +274,15 @@ impl Shardable for kvrpcpb::PrewriteRequest {
     }
 
     fn apply_shard(&mut self, shard: Self::Shard) {
+        // Only if there is only one request to send. nv-stx patch 0006: checked before the secondaries are cleared
+        // below, so a one-key shard without the primary never keeps 1PC on under async commit
+        if self.try_one_pc && shard.len() != self.secondaries.len() + 1 {
+            self.try_one_pc = false;
+        }
+
         // Only need to set secondary keys if we're sending the primary key.
         if self.use_async_commit && !self.mutations.iter().any(|m| m.key == self.primary_lock) {
             self.secondaries = vec![];
-        }
-
-        // Only if there is only one request to send
-        if self.try_one_pc && shard.len() != self.secondaries.len() + 1 {
-            self.try_one_pc = false;
         }
 
         // nv-stx patch 0004: the per-mutation actions follow their mutations into the shard (TiKV pairs them by
@@ -804,9 +805,13 @@ impl Merge<kvrpcpb::CheckSecondaryLocksResponse> for Collect {
             commit_ts: None,
             min_commit_ts: 0,
             fallback_2pc: false,
+            locks_found: 0,
         };
         for resp in input {
             let resp = resp?;
+            // nv-stx patch 0006: a key with no lock gets no entry (TiKV rolled it back, or it committed and
+            // commit_ts says so); the caller compares this count with the keys it asked about (client-go addKeys)
+            out.locks_found += resp.locks.len();
             for lock in resp.locks.into_iter() {
                 if !lock.use_async_commit {
                     out.fallback_2pc = true;
@@ -835,6 +840,17 @@ pub struct SecondaryLocksStatus {
     pub commit_ts: Option<Timestamp>,
     pub min_commit_ts: u64,
     pub fallback_2pc: bool,
+    /// nv-stx patch 0006: how many locks the responses carried (one per key that still holds one).
+    pub locks_found: usize,
+}
+
+impl SecondaryLocksStatus {
+    /// nv-stx patch 0006 (client-go addKeys): no key reports a commit and fewer locks came back than the `asked`
+    /// secondaries, so one was never prewritten: CheckSecondaryLocks rolled it back, and the transaction must be rolled
+    /// back, never committed at the largest min_commit_ts.
+    pub fn missing_lock(&self, asked: usize) -> bool {
+        self.commit_ts.is_none() && !self.fallback_2pc && self.locks_found < asked
+    }
 }
 
 pair_locks!(kvrpcpb::BatchGetResponse);
