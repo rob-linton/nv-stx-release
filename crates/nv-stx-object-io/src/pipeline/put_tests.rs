@@ -12,7 +12,7 @@ use super::*;
 
 use std::sync::{Arc, Mutex};
 
-use nv_stx_encoded_store::store::{EncodedRecord, ReadRequest, StoredRange};
+use nv_stx_encoded_store::store::{EncodedRecord, ReadRequest, StoredRange, VerifiedBlocks};
 use nv_stx_errors::io;
 use nv_stx_format::desc::{FlushProfile, Qualification};
 use nv_stx_format::locator::RecordLocatorV1;
@@ -715,8 +715,8 @@ struct RoundTripStore {
     recs: Mutex<StoredRecords>,
 }
 
-/// Record ID → (the header the write stated, the stored payload).
-type StoredRecords = std::collections::HashMap<[u8; 16], (RecordHeaderV1, Vec<u8>)>;
+/// Record ID → (the header the write stated, the stored payload, its block table computed once at write time).
+type StoredRecords = std::collections::HashMap<[u8; 16], (RecordHeaderV1, Vec<u8>, Vec<u32>)>;
 
 impl EncodedStore for RoundTripStore {
     async fn write_records(
@@ -755,7 +755,12 @@ impl EncodedStore for RoundTripStore {
                 staging_lease_id: *r.staging_lease.as_bytes(),
                 tlvs: Vec::new(),
             };
-            recs.insert(*r.record_id.as_bytes(), (header, r.payload.to_vec()));
+            let table = r
+                .payload
+                .chunks(header.check_block_size as usize)
+                .map(nv_stx_format::crc32c::crc32c)
+                .collect();
+            recs.insert(*r.record_id.as_bytes(), (header, r.payload.to_vec(), table));
             out.push(DurabilityReceipt {
                 receipt_version: 1,
                 record_id: r.record_id,
@@ -798,7 +803,7 @@ impl EncodedStore for RoundTripStore {
         scope.ops.check(StoreOps::READ)?;
         let recs = self.recs.lock().unwrap();
         let mismatch = || NvStxError::builder(nv_stx_errors::pf::PF_OWNERSHIP_MISMATCH).build();
-        let (header, payload) = recs.get(req.record_id.as_bytes()).ok_or_else(mismatch)?;
+        let (header, payload, table) = recs.get(req.record_id.as_bytes()).ok_or_else(mismatch)?;
         if header.tenant != *scope.tenant.as_bytes()
             || header.namespace != *scope.namespace.as_bytes()
             || header.allocation_id != *scope.allocation.as_bytes()
@@ -807,28 +812,39 @@ impl EncodedStore for RoundTripStore {
         {
             return Err(mismatch());
         }
-        // Rule (SEAM-04 §3.17 step 4, 0.12): a whole read is the payload with no blocks. The round trip reads whole
-        // records only (every leaf covers its record); this double keeps no block table, so a range read is refused
-        // with an error rather than answered without its covering window's CRCs. An error, never a panic: a panic in
-        // a read-stage worker leaves the GET stream open (the #624 gate's M-whole-range mutant hung), an error ends
-        // the GET at once
-        if req.range.is_some() {
-            return Err(NvStxError::builder(nv_stx_errors::err::ERR_UNSUPPORTED).build());
-        }
-        let range = StoredRange {
+        // Rule (SEAM-04 §3.17 step 4, 0.12), as CP-014 does: a whole read is the payload with no blocks; a range read
+        // is its covering block window with the window's CRCs from the table computed at write time (never from the
+        // current bytes). The round trip's 4 MiB records are read in 1 MiB pieces since S6.9. Errors, never panics: a
+        // panic in a read-stage worker leaves the GET stream open (the #624 gate's M-whole-range mutant hung)
+        let stored = payload.len() as u64;
+        let overflow = || NvStxError::builder(nv_stx_errors::pf::PF_LENGTH_OVERFLOW).build();
+        let cbs = header.check_block_size;
+        let whole = StoredRange {
             start: 0,
-            len: payload.len() as u64,
+            len: stored,
         };
-        let end = range.end_within(payload.len() as u64)?;
+        let (range, blocks) = match req.range {
+            None => (whole, None),
+            Some(r) => {
+                let w = r.covering_window(cbs, stored)?;
+                let first = w.start / u64::from(cbs);
+                let count = w.len.div_ceil(u64::from(cbs)) as usize;
+                let crcs = table
+                    .get(first as usize..first as usize + count)
+                    .ok_or_else(overflow)?;
+                (w, Some(VerifiedBlocks::from_table(cbs, first, crcs)?))
+            }
+        };
+        let end = range.end_within(stored)?;
         let (out, _) = buf
             .split_at_mut_checked(range.len as usize)
-            .ok_or_else(|| NvStxError::builder(nv_stx_errors::pf::PF_LENGTH_OVERFLOW).build())?;
+            .ok_or_else(overflow)?;
         out.copy_from_slice(&payload[range.start as usize..end as usize]);
         Ok(EncodedRecord {
             header: header.clone(),
             payload: out,
             verified: range,
-            blocks: None,
+            blocks,
         })
     }
 }

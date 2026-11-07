@@ -2216,6 +2216,67 @@ async fn get_range(w: &World, ctx: &Arc<RequestContext>, key: &[u8], a: u64, b: 
     drain(&mut s).await
 }
 
+/// S6.9: a whole GET of a record longer than the read window (`BIG`, at the full 1 MiB `MAX_READ_WINDOW`) reads it in
+/// four read-window pieces, each verified as a range piece.
+/// - PRESERVE: the object reads back byte-exact, in four pieces, each byte read once.
+/// - DENY, per piece (SEAM-04 INV-PF-13): a flipped byte in piece 0 is refused before any byte; one in piece 2 is
+///   refused before any byte of piece 2 leaves (at most pieces 0 and 1 were released, and they are the object's).
+/// - DENY: a directory payload_crc32c that differs from the record's self-consistent table (a swapped record) is the
+///   whole read's refusal, a whole-payload CRC mismatch, and the record's last piece is never released.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn whole_records_longer_than_the_read_window_read_in_verified_pieces() {
+    let (w, ctx, bytes, wr) = big_world();
+    let copied = w.store.copied();
+    let d = drain(&mut open(&w, &ctx, &whole(b"big")).await.unwrap()).await;
+    assert!(d.failure.is_none(), "{:?}", d.failure);
+    assert_eq!(d.bytes, bytes);
+    assert_eq!(d.chunks, 4, "four 1 MiB pieces");
+    assert_eq!(w.store.copied() - copied, BIG as u64, "each byte read once");
+    assert_eq!(w.pool.stats().in_use, 0);
+    for (at, piece) in [(7usize, 0u64), (2 * MIB as usize + 5, 2)] {
+        w.store.flip(&wr.records[0], at);
+        let mut s = open(&w, &ctx, &whole(b"big")).await.unwrap();
+        let d = drain(&mut s).await;
+        assert!(
+            matches!(
+                integrity(&d.failure),
+                Some(Integrity::Record(VerifyError::Crc { block: Some(_), .. }))
+            ),
+            "flip at {at}: {:?}",
+            d.failure
+        );
+        let out = s.emitted();
+        assert!(out <= piece * MIB, "flip at {at}: {out} bytes out");
+        assert_eq!(d.bytes, bytes[..d.bytes.len()]);
+        w.store.flip(&wr.records[0], at);
+    }
+    let key = RecordDirectoryKey {
+        record: RecordId::from_bytes(wr.records[0]).unwrap(),
+    };
+    let mut entry = directory_entry(wr.records[0], &bytes, NS_A, COMPRESSION_NONE);
+    entry.payload_crc32c ^= 1;
+    w.meta.put(&wr.scope, &key, &entry);
+    let mut s = open(&w, &ctx, &whole(b"big")).await.unwrap();
+    let d = drain(&mut s).await;
+    assert!(
+        matches!(
+            integrity(&d.failure),
+            Some(Integrity::Record(VerifyError::Crc { block: None, .. }))
+        ),
+        "{:?}",
+        d.failure
+    );
+    let out = s.emitted();
+    assert!(out <= 3 * MIB, "last piece withheld: {out} out");
+    assert_eq!(d.bytes, bytes[..d.bytes.len()]);
+    entry.payload_crc32c ^= 1;
+    w.meta.put(&wr.scope, &key, &entry);
+    let d = drain(&mut open(&w, &ctx, &whole(b"big")).await.unwrap()).await;
+    assert!(d.failure.is_none(), "{:?}", d.failure);
+    assert_eq!(d.bytes, bytes);
+    assert_eq!(w.pool.stats().in_use, 0);
+}
+
 /// PRESERVE: a one-byte range inside a 4 MiB raw record reads only its covering 4 KiB block window: the store double
 /// copies one block out, not the record.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

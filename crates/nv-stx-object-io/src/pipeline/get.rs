@@ -17,7 +17,10 @@
 //! - **Every lease from its own request** (SEAM-09 INV-TR-01). The read path is shared by every stream, so each window
 //!   carries its request's `Arc<RequestContext>` and `StoreScope`; the read stage grants and reads with those only.
 //! - **Ranges** (X5-c4, SEAM-04 0.12 §3.17). A range that covers whole records reads them whole and checks
-//!   `payload_crc32c` (`CheckRange::Whole`). A range that covers part of a record is split at record offsets that are
+//!   `payload_crc32c` (`CheckRange::Whole`); at the full `MAX_READ_WINDOW`, a whole record longer than it is read in
+//!   read-window pieces instead (S6.9, cache locality), each verified as a range piece and the pieces' combined table
+//!   CRC checked against `payload_crc32c` before the record's last piece is released ([`WholePieces`]). A range
+//!   that covers part of a record is split at record offsets that are
 //!   multiples of the read window `W` (the largest power of two ≤ min(slot, `MAX_READ_WINDOW`)); each piece is one
 //!   `read_record` range read, which returns the piece's covering block window and that window's CRCs from the
 //!   record's block table (`EncodedRecord.blocks`). The GET first checks that the returned window IS the covering
@@ -52,7 +55,7 @@
 
 use std::future::Future;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use aws_lc_rs::digest::{Context, SHA256};
 use nv_stx_encoded_store::store::{
@@ -60,7 +63,7 @@ use nv_stx_encoded_store::store::{
 };
 use nv_stx_errors::{ErrorCode, NvStxError, dm, err, io, md as md_codes, pf};
 use nv_stx_format::FormatError;
-use nv_stx_format::crc32c::crc32c_of_blocks;
+use nv_stx_format::crc32c::{crc32c_combine, crc32c_of_blocks};
 use nv_stx_format::locator::decode_locator;
 use nv_stx_format::manifest::{
     AuthTagPolicy, Entries, LeafEntry, ManifestPageV1, verify_part, verify_root,
@@ -472,6 +475,8 @@ struct Window {
     len: u64,
     /// Shared by every window of one GET: cleared once its session has handed out a failure or been dropped.
     live: Arc<AtomicBool>,
+    /// A piece of a whole record read in pieces (S6.9): the record's shared check, and this piece's index.
+    whole: Option<(Arc<WholePieces>, usize)>,
 }
 
 /// A record read into a lease, not yet verified.
@@ -668,6 +673,23 @@ fn verify_now(f: Fetched) -> Result<VerifiedLease, GetError> {
     let verified = lease
         .into_verified(&header, &check)
         .map_err(|(_refused, e)| report(Integrity::Record(e)))?;
+    // S6.9: a piece of a whole record has had its own bytes verified against its table CRCs just above (SEAM-04
+    // INV-PF-13); the piece that completes the record also checks the pieces' combined table CRC against the
+    // directory's payload_crc32c, the whole read's check, before it (and so the record's last piece) is released
+    if let (Some((pieces, i)), Some(b)) = (win.whole.as_ref(), blocks.as_ref()) {
+        let crc = crc32c_of_blocks(b.crcs(), u64::from(check_block_size), extent.len)
+            .ok_or_else(|| report(Integrity::WindowMismatch))?;
+        if let Some(whole) = pieces.record(*i, crc) {
+            let actual = whole.ok_or_else(|| report(Integrity::WindowMismatch))?;
+            if actual != win.expected.payload_crc32c {
+                return Err(report(Integrity::Record(VerifyError::Crc {
+                    block: None,
+                    expected: win.expected.payload_crc32c,
+                    actual,
+                })));
+            }
+        }
+    }
     let offset = win
         .start
         .checked_sub(extent.start)
@@ -821,6 +843,59 @@ struct PlannedRead {
     expected: ExpectedRecord,
     start: u64,
     len: u64,
+    /// A piece of a whole record read in pieces (S6.9): the record's shared check, and this piece's index.
+    whole: Option<(Arc<WholePieces>, usize)>,
+}
+
+/// S6.9: the whole-record check of a record read in read-window pieces. Each piece is verified against its own table
+/// CRCs before it leaves (SEAM-04 INV-PF-13, as every range read); this adds the whole read's check on top: the pieces'
+/// table CRCs, combined in order, must be the directory's `payload_crc32c`. The piece whose verification completes the
+/// set makes the check; every piece after it in object order is still behind it in the stream, so on a mismatch the
+/// record's last piece is never released.
+#[derive(Debug)]
+struct WholePieces {
+    /// Each piece's stored length, in order.
+    lens: Vec<u64>,
+    /// Each piece's combined table CRC once verified: `1 << 32 | crc`; 0 before.
+    crcs: Vec<AtomicU64>,
+    /// Pieces not yet verified.
+    left: AtomicUsize,
+}
+
+impl WholePieces {
+    fn new(lens: Vec<u64>) -> Self {
+        let n = lens.len();
+        Self {
+            crcs: (0..n).map(|_| AtomicU64::new(0)).collect(),
+            left: AtomicUsize::new(n),
+            lens,
+        }
+    }
+
+    /// Records piece `i`'s CRC; `Some(whole)` from the piece that completes the set: the record's combined CRC-32C, or
+    /// `None` inside it when a slot is unset or out of range (never a CRC that was not combined from every piece).
+    fn record(&self, i: usize, crc: u32) -> Option<Option<u32>> {
+        let Some(slot) = self.crcs.get(i) else {
+            return Some(None);
+        };
+        slot.store(1 << 32 | u64::from(crc), Ordering::Release);
+        if self.left.fetch_sub(1, Ordering::AcqRel) != 1 {
+            return None;
+        }
+        let mut whole: Option<u32> = None;
+        for (slot, &len) in self.crcs.iter().zip(&self.lens) {
+            let v = slot.load(Ordering::Acquire);
+            if v >> 32 != 1 {
+                return Some(None);
+            }
+            let c = u32::try_from(v & u64::from(u32::MAX)).unwrap_or(0);
+            whole = Some(match whole {
+                None => c,
+                Some(acc) => crc32c_combine(acc, c, len),
+            });
+        }
+        Some(whole)
+    }
 }
 
 struct Plan {
@@ -1044,6 +1119,7 @@ impl<M: SnapshotSource> GetEngine<M> {
                 start: p.start,
                 len: p.len,
                 live: Arc::clone(&session.live),
+                whole: p.whole,
             })
             .collect();
         // SEAM-05 INV-IO-28: the stream pins the resolved generation until every window has drained
@@ -1460,12 +1536,41 @@ impl<M: SnapshotSource> GetEngine<M> {
             range,
         };
         if start == 0 && len == entry.stored_length {
-            reads.push(PlannedRead {
-                req: req(None),
-                expected,
-                start,
-                len,
-            });
+            // S6.9: a whole record longer than the read window is read in read-window pieces, so each piece's later
+            // passes (verify, send, release) find it in cache (64 MiB GET c32, x86: storage 1.205 → 1.022 s/GiB). Only
+            // at the full MAX_READ_WINDOW, which is at least every check_block_size (SEAM-04 §3.22): the pieces then
+            // start on block boundaries and tile the record, so each piece's covering window is the piece itself
+            if self.window_bytes < MAX_READ_WINDOW || entry.stored_length <= self.window_bytes {
+                reads.push(PlannedRead {
+                    req: req(None),
+                    expected,
+                    start,
+                    len,
+                    whole: None,
+                });
+                return Ok(());
+            }
+            let w = self.window_bytes;
+            let stored = entry.stored_length;
+            let mut lens = Vec::new();
+            let mut s = 0u64;
+            while s < stored {
+                let n = w.min(stored.checked_sub(s).ok_or(GetError::Internal)?);
+                lens.push(n);
+                s = s.checked_add(n).ok_or(GetError::Internal)?;
+            }
+            let pieces = Arc::new(WholePieces::new(lens));
+            let mut s = 0u64;
+            for (i, &n) in pieces.lens.iter().enumerate() {
+                reads.push(PlannedRead {
+                    req: req(Some(StoredRange { start: s, len: n })),
+                    expected,
+                    start: s,
+                    len: n,
+                    whole: Some((Arc::clone(&pieces), i)),
+                });
+                s = s.checked_add(n).ok_or(GetError::Internal)?;
+            }
             return Ok(());
         }
         // SEAM-05 OD-IO-21: option (b), a sub-record range reads only its covering block windows, one per read-window
@@ -1489,6 +1594,7 @@ impl<M: SnapshotSource> GetEngine<M> {
                 expected,
                 start: piece.start,
                 len: piece.len,
+                whole: None,
             });
             s = next;
         }
