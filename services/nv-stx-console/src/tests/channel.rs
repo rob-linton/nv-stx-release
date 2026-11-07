@@ -2148,3 +2148,275 @@ fn dev_session_fence_invalidates_on_an_epoch_change_and_keeps_the_session_on_the
         );
     });
 }
+
+/// WP-D1-01 T6c: sets `node`'s delegated actions in the registry (an applied narrowing or widening).
+fn set_delegation(console: &Console, node: &NodeId, actions: &[&str]) {
+    use crate::store::{Rec, RegisteredDevice};
+    let n = node.to_text();
+    console
+        .store()
+        .transact(|e| {
+            let d = e.device(&n).unwrap().clone();
+            Ok::<_, ()>((
+                vec![Rec::Device(RegisteredDevice {
+                    delegated_actions: actions.iter().map(|a| (*a).to_owned()).collect(),
+                    ..d
+                })],
+                (),
+            ))
+        })
+        .unwrap();
+}
+
+/// WP-D1-01 T6c (the XO's T6b MED): `start` re-checks the registry's `dev` delegation. DENY: a card whose delegation
+/// was narrowed to `observe` after create, with its channel otherwise startable, is `CON_ACTION_NOT_DELEGATED` with
+/// nothing written. ALLOW: delegated `dev` again, the same start pins and turns `active`.
+#[test]
+fn dev_session_start_is_refused_when_the_dev_delegation_was_revoked_after_create() {
+    rt().block_on(async {
+        let b = bed("chan-dev-start-deleg").await;
+        let g = 3;
+        let card = Card::new(&b.console, 0x4a, g);
+        delegate_dev(&b.console, &card.node);
+        let ds = dev_session(&b, &card.node).await;
+        let unstarted = session_view(&b, &ds).await;
+        let _s = connect(
+            &b,
+            &card,
+            g,
+            &dev_hello(&card, &b, g, true, ModeCode::Development, 5),
+        )
+        .await;
+        set_delegation(&b.console, &card.node, &["observe"]);
+        let (st, body) = start_session(&b, &ds).await;
+        assert_eq!(
+            (st, detail_code(&body).as_str()),
+            (403, "CON_ACTION_NOT_DELEGATED"),
+            "{body}"
+        );
+        assert_eq!(session_view(&b, &ds).await, unstarted);
+        assert!(records(&b, "con.dev_session.started").is_empty());
+        set_delegation(&b.console, &card.node, &["observe", "dev"]);
+        let (st, body) = start_session(&b, &ds).await;
+        assert_eq!(st, 200, "{body}");
+        assert_eq!(session_view(&b, &ds).await["state"], "active");
+    });
+}
+
+/// `GET /dev/v1/sessions/{ds}/cards/{node}/capabilities` as the bed's administrator, from a task the test can await
+/// while the card answers.
+async fn get_capabilities(
+    http: tokio_rustls::TlsConnector,
+    addr: SocketAddr,
+    token: String,
+    ds: String,
+    node: String,
+) -> (u16, String) {
+    ask(
+        &http,
+        addr,
+        format!(
+            "GET /dev/v1/sessions/{ds}/cards/{node}/capabilities HTTP/1.1\r\nhost: localhost\r\nauthorization: Bearer {token}\r\n\r\n"
+        ),
+    )
+    .await
+    .unwrap()
+}
+
+impl Session {
+    /// The console's next REQUEST, a `dev.capabilities.get`.
+    async fn dev_request(&mut self) -> (u64, ChannelRequest) {
+        let (h, body) = tokio::time::timeout(Duration::from_secs(5), self.next_non_ping())
+            .await
+            .expect("a REQUEST in 5 s")
+            .expect("REQUEST");
+        assert_eq!(h.frame_type, FrameType::Request, "{h:?}");
+        let req = ChannelRequest::decode(&body).unwrap();
+        assert_eq!(
+            req.op,
+            ChannelOp::Named(nv_stx_console_proto::envelope::DEV_CAPABILITIES_GET_OP.to_owned())
+        );
+        (h.stream_id, req)
+    }
+}
+
+/// WP-D1-01 T6c, `GET D/cards/{node_id}/capabilities` (nv-stx3's rulings). ALLOW: the owner of the active session,
+/// for the card it pinned, over the card's live channel: the console sends `dev.capabilities.get` (group `dev`, no
+/// operation key, key 14 = this card, g, the caller, the session, the pinned epoch 5, both TTLs 5 s) and returns the
+/// card's answer as `{ops, debug, faults}`; no C1 record. DENY, each before anything is sent: another
+/// administrator's session, a card the session did not pin, an unknown or not-started session (the concealed 404);
+/// no live channel (`CON_CHANNEL_DISCONNECTED`). The card's refusal passes through with its code; an unanswered read is
+/// `CON_REQUEST_EXPIRED` and the session stays up, its late answer dropped.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn dev_capabilities_reach_the_pinned_card_for_the_owner_and_pass_its_answer_through() {
+    use crate::store::{DevSession, Rec};
+    use nv_stx_console_proto::envelope::DevCapabilities;
+    use nv_stx_types::id::{DevSessionId, PrincipalId};
+    rt().block_on(async {
+        let b = bed("chan-dev-caps").await;
+        // the card answers no PING while a read waits: only the read's TTL is under test, never R-C7's silence
+        b.console.channels.set_heartbeat_ms(20_000);
+        let g = 3;
+        let card = Card::new(&b.console, 0x4b, g);
+        let other_card = Card::new(&b.console, 0x4c, g);
+        delegate_dev(&b.console, &card.node);
+        let node = card.node.to_text();
+        let caps = |ds: &str, n: &str| {
+            tokio::spawn(get_capabilities(
+                b.http.clone(),
+                b.addr,
+                b.token.clone(),
+                ds.to_owned(),
+                n.to_owned(),
+            ))
+        };
+        let ds = dev_session(&b, &card.node).await;
+        let mut s = connect(
+            &b,
+            &card,
+            g,
+            &dev_hello(&card, &b, g, true, ModeCode::Development, 5),
+        )
+        .await;
+
+        // DENY: not started yet (no pins): the concealed 404, nothing sent
+        let (st, _) = caps(&ds, &node).await.unwrap();
+        assert_eq!(st, 404);
+        let (st, body) = start_session(&b, &ds).await;
+        assert_eq!(st, 200, "{body}");
+        let c1_before = b
+            .console
+            .store()
+            .read(crate::store::tests::c1_view)
+            .unwrap()
+            .len();
+
+        // ALLOW
+        let p = caps(&ds, &node);
+        let (stream, req) = s.dev_request().await;
+        let d = req.dev.clone().expect("key 14");
+        let owner = b
+            .console
+            .store()
+            .read(|e| e.session(&ds).map(|x| x.created_by.clone()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (
+                req.action_group,
+                req.operation_key.is_none(),
+                req.ttl_ms,
+                d.node_id,
+                d.binding_generation.get(),
+                d.principal.to_text(),
+                d.dev_session_id.to_text(),
+                d.development_epoch.get(),
+                d.grant_id,
+                d.ttl_ms,
+            ),
+            (
+                ActionGroup::Dev,
+                true,
+                5_000,
+                card.node,
+                g,
+                owner,
+                ds.clone(),
+                5,
+                None,
+                5_000
+            )
+        );
+        let answer = DevCapabilities {
+            ops: vec!["dev.capabilities.get".to_owned()],
+            ..DevCapabilities::default()
+        };
+        s.respond(
+            stream,
+            &ChannelResponse {
+                request_id: req.request_id,
+                http_status: 200,
+                error: None,
+                headers: Vec::new(),
+                operation_id: None,
+                body: BodyDescriptor::Inline(answer.encode().unwrap()),
+                critical_keys: Vec::new(),
+            },
+        );
+        let (st, body) = p.await.unwrap();
+        assert_eq!(st, 200, "{body}");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&body).unwrap(),
+            serde_json::json!({"ops": ["dev.capabilities.get"], "debug": [], "faults": []})
+        );
+
+        // the card's refusal passes through with its code
+        let p = caps(&ds, &node);
+        let (stream, req) = s.dev_request().await;
+        s.refuse(stream, &req, 409, con::CON_MODE_EPOCH_STALE);
+        let (st, body) = p.await.unwrap();
+        assert_eq!(
+            (st, detail_code(&body).as_str()),
+            (409, "CON_MODE_EPOCH_STALE"),
+            "{body}"
+        );
+
+        // DENY: another administrator's session over the same card, a card the session did not pin, an unknown one
+        let theirs = DevSessionId::from_bytes([0x5c; 16]).unwrap().to_text();
+        let x = b
+            .console
+            .store()
+            .read(|e| e.session(&ds).cloned())
+            .unwrap()
+            .unwrap();
+        b.console
+            .store()
+            .transact(|_| {
+                Ok::<_, ()>((
+                    vec![Rec::Session(DevSession {
+                        id: theirs.clone(),
+                        created_by: PrincipalId::from_bytes([0x5a; 16]).unwrap().to_text(),
+                        ..x
+                    })],
+                    (),
+                ))
+            })
+            .unwrap();
+        for (d, n) in [
+            (theirs.as_str(), node.as_str()),
+            (ds.as_str(), other_card.node.to_text().as_str()),
+            ("ds_unknown", node.as_str()),
+        ] {
+            let (st, body) = caps(d, n).await.unwrap();
+            assert_eq!((st, detail_code(&body)), (404, String::new()), "{d} {n}");
+        }
+        // reads are not audited
+        assert_eq!(
+            b.console
+                .store()
+                .read(crate::store::tests::c1_view)
+                .unwrap()
+                .len(),
+            c1_before
+        );
+
+        // an unanswered read: CON_REQUEST_EXPIRED after the TTL; the session stays up and drops the late answer
+        let p = caps(&ds, &node);
+        let (stream, req) = s.dev_request().await;
+        let (st, body) = p.await.unwrap();
+        assert_eq!(detail_code(&body), "CON_REQUEST_EXPIRED", "{st} {body}");
+        s.refuse(stream, &req, 409, con::CON_MODE_EPOCH_STALE);
+        s.still_up().await;
+
+        // DENY: no live channel
+        drop(s);
+        await_state(&b.http, b.addr, &b.token, &card.node, "disconnected").await;
+        let (st, body) = caps(&ds, &node).await.unwrap();
+        assert_eq!(
+            (st, detail_code(&body).as_str()),
+            (504, "CON_CHANNEL_DISCONNECTED"),
+            "{body}"
+        );
+    });
+}

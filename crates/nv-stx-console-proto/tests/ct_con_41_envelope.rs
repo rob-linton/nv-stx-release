@@ -501,3 +501,70 @@ fn ct_con_41_encoders_refuse_what_decoders_refuse() {
     p.credential_chain.clear();
     assert_eq!(p.encode().unwrap_err().class(), "Rule");
 }
+
+/// WP-D1-01 T6c, the `dev.capabilities.get` answer (nv-stx3's ruling): ALLOW the empty answer and a full one round
+/// trip byte-exactly, and `dev.capabilities.get` carries group `dev`; DENY (`Rule`, on encode and on decode) an
+/// unordered or repeated list, an op outside `dev.*`, an empty fault name and a list over the bound.
+#[test]
+fn dev_capabilities_answer_round_trips_and_refuses_unordered_or_foreign_lists() {
+    use nv_stx_console_proto::action_groups::ActionGroup;
+    use nv_stx_console_proto::envelope::{
+        DEV_CAPABILITIES_GET_OP, DevCapabilities, MAX_DEV_CAPABILITIES, console_op_group,
+    };
+    assert_eq!(
+        console_op_group(DEV_CAPABILITIES_GET_OP),
+        Some(ActionGroup::Dev)
+    );
+    assert_eq!(console_op_group("dev.state.snapshot"), None);
+    let full = DevCapabilities {
+        ops: vec!["dev.capabilities.get".into(), "dev.state.snapshot".into()],
+        debug: vec![1, 4],
+        faults: vec!["io.put.after_stage".into()],
+        critical_keys: Vec::new(),
+    };
+    for c in [DevCapabilities::default(), full.clone()] {
+        let b = c.encode().unwrap();
+        let back = DevCapabilities::decode(&b).unwrap();
+        assert_eq!(back, c);
+        assert_eq!(back.encode().unwrap(), b);
+    }
+    let raw = |ops: Vec<DValue>, debug: Vec<DValue>, faults: Vec<DValue>| {
+        nv_stx_dcbor::encode(&DValue::Map(vec![
+            (DValue::Uint(1), DValue::Array(ops)),
+            (DValue::Uint(2), DValue::Array(debug)),
+            (DValue::Uint(3), DValue::Array(faults)),
+        ]))
+        .unwrap()
+    };
+    let t = |s: &str| DValue::Text(s.to_owned());
+    let mut bad = Vec::new();
+    let mut c = full.clone();
+    c.ops.reverse();
+    bad.push((c, raw(vec![t("dev.z"), t("dev.a")], vec![], vec![])));
+    let mut c = full.clone();
+    c.ops = vec!["con.delegation.update".into()];
+    bad.push((c, raw(vec![t("con.delegation.update")], vec![], vec![])));
+    let mut c = full.clone();
+    c.debug = vec![4, 4];
+    bad.push((
+        c,
+        raw(vec![], vec![DValue::Uint(4), DValue::Uint(4)], vec![]),
+    ));
+    let mut c = full.clone();
+    c.faults = vec![String::new()];
+    bad.push((c, raw(vec![], vec![], vec![t("")])));
+    let mut c = full;
+    c.faults = (0..=MAX_DEV_CAPABILITIES)
+        .map(|i| format!("f{i:03}"))
+        .collect();
+    let long: Vec<DValue> = c.faults.iter().map(|f| t(f)).collect();
+    bad.push((c, raw(vec![], vec![], long)));
+    for (c, bytes) in bad {
+        assert_eq!(c.encode().unwrap_err().class(), "Rule", "{c:?}");
+        assert_eq!(
+            DevCapabilities::decode(&bytes).unwrap_err().class(),
+            "Rule",
+            "{c:?}"
+        );
+    }
+}

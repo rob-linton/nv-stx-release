@@ -45,6 +45,11 @@
 //!   `Development` `CON_MODE_EPOCH_STALE`; the first failing card refuses the start with nothing written. The pins,
 //!   the state `active` and `con.dev_session.started` (action 23) are one durable batch. A repeat on an `active`
 //!   session answers it unchanged (no re-pin, no record).
+//!   T6c: start also re-checks, per card, that the registry still delegates `dev` (`CON_ACTION_NOT_DELEGATED`, as
+//!   at create), so a delegation narrowed after create never starts.
+//! - `GET /dev/v1/sessions/{ds}/cards/{node_id}/capabilities` ([`capabilities`], WP-D1-01 T6c): the card's
+//!   `dev.capabilities.get` over its live `nvcc/1` session, for the session's owner, only for a card the active
+//!   session pinned; a read, not audited.
 //! - Epoch fencing ([`fence`], SEAM-23 §3.20.1): on every accepted HELLO, every `active` session pinning that card at
 //!   another epoch, or whose card's HELLO is out of `Development`, becomes `invalidated`, with one
 //!   `con.dev_session.invalidated` record each (action 24), in one durable batch before the console acts on that HELLO
@@ -455,9 +460,13 @@ pub(crate) async fn start(ds: &str, session: &VerifiedSession, console: &Arc<Con
                 DevSessionState::Created => {}
                 _ => return Err(err::ERR_CONCEALED_NOT_FOUND),
             }
-            // each card's CURRENT live session's HELLO, in the session's card order; the first failure refuses all
+            // each card's CURRENT live session's HELLO, in the session's card order; the first failure refuses all.
+            // T6c (the XO's T6b MED): the registry must still delegate `dev`, as at create
             let mut pins = Vec::with_capacity(x.cards.len());
             for card in &x.cards {
+                if !e.device(card).is_some_and(|d| d.delegates(DEV_GROUP)) {
+                    return Err(con::CON_ACTION_NOT_DELEGATED);
+                }
                 let o = c
                     .channels
                     .observed(card)
@@ -504,6 +513,109 @@ pub(crate) async fn start(ds: &str, session: &VerifiedSession, console: &Arc<Con
         }
         Ok(Err(e)) => store_answer(e, |code| Answer::Problem(code, None)),
         Err(_) => Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None),
+    }
+}
+
+/// `…/{ds}/cards/{node_id}/capabilities`: `(ds, node_id)`.
+pub(crate) fn capabilities_path(target: &str) -> Option<(&str, &str)> {
+    let rest = target.strip_prefix(DEV_SESSIONS_PATH)?.strip_prefix('/')?;
+    let rest = rest.strip_suffix(CAPABILITIES_SUFFIX)?;
+    let (ds, node) = rest.split_once(CARDS_SEGMENT)?;
+    (!ds.is_empty() && !ds.contains('/') && !node.is_empty() && !node.contains('/'))
+        .then_some((ds, node))
+}
+
+/// The segment before a card in a session path.
+const CARDS_SEGMENT: &str = "/cards/";
+/// The suffix of `GET D/cards/{node_id}/capabilities`.
+const CAPABILITIES_SUFFIX: &str = "/capabilities";
+/// The TTL of a console `dev.*` read (keys 12 and 14.7), well inside the HTTP deadline.
+const DEV_READ_TTL_MS: u64 = 5_000;
+
+/// The JSON of a card's `dev.capabilities.get` answer (nv-stx3's ruling: the CBOR members' names).
+#[derive(Debug, Serialize)]
+struct CapabilitiesView {
+    ops: Vec<String>,
+    debug: Vec<u64>,
+    faults: Vec<String>,
+}
+
+/// `GET /dev/v1/sessions/{ds}/cards/{node_id}/capabilities` (WP-D1-01 T6c; nv-stx3's rulings): in order, the caller
+/// owns the live session (else the concealed 404, as for a dead one), it is `active` and pins the card (else the
+/// concealed 404), and the card has a live channel (`CON_CHANNEL_DISCONNECTED`). The console then sends
+/// `dev.capabilities.get` with key 14 = {the card, its binding generation, the caller, the session, its pinned epoch,
+/// no grant, [`DEV_READ_TTL_MS`]}; a card refusal passes through with the card's code, no answer within the TTL is
+/// `CON_REQUEST_EXPIRED`. A read: no C1 record.
+pub(crate) async fn capabilities(
+    ds: &str,
+    node: &str,
+    session: &VerifiedSession,
+    console: &Console,
+) -> Answer {
+    use nv_stx_console_proto::envelope::{DEV_CAPABILITIES_GET_OP, DevCapabilities};
+    if !pdk(console) {
+        return Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None);
+    }
+    let Ok(id) = DevSessionId::parse_text(ds) else {
+        return Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None);
+    };
+    let by = session.principal_id.to_text();
+    let now = now_ms();
+    let pinned = console.store.read(|e| {
+        e.session(ds)
+            .filter(|x| live(x, now) && x.created_by == by && x.state == DevSessionState::Active)
+            .and_then(|x| x.development_epochs.iter().find(|(n, _)| n == node))
+            .map(|&(_, epoch)| epoch)
+    });
+    let epoch = match pinned {
+        Ok(Some(p)) => p,
+        Ok(None) => return Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None),
+        Err(_) => return Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None),
+    };
+    let Some(epoch) = std::num::NonZeroU64::new(epoch) else {
+        return Answer::Problem(err::ERR_INTERNAL, None);
+    };
+    let call = super::channel::DevCall {
+        op: DEV_CAPABILITIES_GET_OP,
+        principal: session.principal_id,
+        dev_session_id: id,
+        development_epoch: epoch,
+        ttl_ms: DEV_READ_TTL_MS,
+    };
+    let rx = match console.channels.send_dev(node, call) {
+        Ok(rx) => rx,
+        Err(code) => return Answer::Problem(code, None),
+    };
+    // the session answers CON_REQUEST_EXPIRED at the TTL; the margin covers its timer, never a second wait
+    let wait = std::time::Duration::from_millis(DEV_READ_TTL_MS + 1_000);
+    let answer = match tokio::time::timeout(wait, rx).await {
+        Ok(Ok(a)) => a,
+        // the session ended before the card answered
+        Ok(Err(_)) => Err(con::CON_CHANNEL_DISCONNECTED),
+        Err(_) => Err(con::CON_REQUEST_EXPIRED),
+    };
+    match answer.map(|b| DevCapabilities::decode(&b)) {
+        Ok(Ok(c)) => {
+            tracing::info!(
+                f.dev_session_id = %ds,
+                f.node_id = %node,
+                f.ops = c.ops.len(),
+                "console: card capabilities read"
+            );
+            json(
+                200,
+                &CapabilitiesView {
+                    ops: c.ops,
+                    debug: c.debug,
+                    faults: c.faults,
+                },
+            )
+        }
+        Ok(Err(_)) => {
+            tracing::warn!(f.node_id = %node, "console: the card's capabilities answer does not decode");
+            Answer::Problem(err::ERR_INTERNAL, None)
+        }
+        Err(code) => Answer::Problem(code, None),
     }
 }
 

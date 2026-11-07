@@ -62,7 +62,7 @@ use nv_stx_console_proto::binding::ConsoleRole;
 use nv_stx_console_proto::cbor::BodyError;
 use nv_stx_console_proto::envelope::{
     BodyDescriptor, ChannelOp, ChannelRequest, ChannelResponse, DELEGATION_TTL_MS,
-    DELEGATION_UPDATE_OP, DelegationAnswer, DelegationUpdate, RENEW_OP, RenewRequest,
+    DELEGATION_UPDATE_OP, DelegationAnswer, DelegationUpdate, DevBinding, RENEW_OP, RenewRequest,
     RenewResponse, is_renew_operation_key,
 };
 use nv_stx_console_proto::frame::{
@@ -81,7 +81,9 @@ use nv_stx_identity::cert::{
     CredentialRefusal, check_mgmt_credential, renew_digest, renew_operation_key,
 };
 use nv_stx_mgmt_api::meta::Rfc3339Millis;
-use nv_stx_types::id::{ChannelSessionId, ConsoleBindingId, NodeId, RequestId};
+use nv_stx_types::id::{
+    ChannelSessionId, ConsoleBindingId, DevSessionId, NodeId, PrincipalId, RequestId,
+};
 use rustls::pki_types::CertificateDer;
 use rustls::server::danger::ClientCertVerifier;
 use serde::Serialize;
@@ -182,10 +184,39 @@ pub(crate) enum Settled {
     Unknown,
 }
 
-/// A delegation change handed to a live session, and where its outcome goes.
-struct Command {
-    pending: PendingDelegation,
-    reply: oneshot::Sender<Settled>,
+/// A `dev.*` read for a live session (WP-D1-01 T6c): the op and the development binding's caller-side keys; the
+/// session fills keys 1-2 (this card, its binding generation) so key 14 always matches the envelope.
+#[derive(Clone, Debug)]
+pub(crate) struct DevCall {
+    pub(crate) op: &'static str,
+    pub(crate) principal: PrincipalId,
+    pub(crate) dev_session_id: DevSessionId,
+    pub(crate) development_epoch: NonZeroU64,
+    pub(crate) ttl_ms: u64,
+}
+
+/// The card's answer to a [`DevCall`]: the 200's inline body, or the refusal's code.
+pub(crate) type DevAnswer = Result<Vec<u8>, ErrorCode>;
+
+/// Work handed to a live session, and where its outcome goes.
+enum Command {
+    /// A delegation change (T5b).
+    Delegation {
+        pending: PendingDelegation,
+        reply: oneshot::Sender<Settled>,
+    },
+    /// A `dev.*` read (T6c).
+    Dev {
+        call: DevCall,
+        reply: oneshot::Sender<DevAnswer>,
+    },
+}
+
+fn busy_or_gone<T>(e: mpsc::error::TrySendError<T>) -> ErrorCode {
+    match e {
+        mpsc::error::TrySendError::Full(_) => con::CON_CHANNEL_BUSY,
+        mpsc::error::TrySendError::Closed(_) => con::CON_CHANNEL_DISCONNECTED,
+    }
 }
 
 /// What a live session's accepted HELLO and its HELLO_ACK said (WP-D1-01 T6b): the card's mode and development
@@ -342,11 +373,25 @@ impl Channels {
         let live = t.get(node).ok_or(con::CON_CHANNEL_DISCONNECTED)?;
         let (reply, rx) = oneshot::channel();
         live.commands
-            .try_send(Command { pending, reply })
-            .map_err(|e| match e {
-                mpsc::error::TrySendError::Full(_) => con::CON_CHANNEL_BUSY,
-                mpsc::error::TrySendError::Closed(_) => con::CON_CHANNEL_DISCONNECTED,
-            })?;
+            .try_send(Command::Delegation { pending, reply })
+            .map_err(busy_or_gone)?;
+        Ok(rx)
+    }
+
+    /// Hands the `dev.*` read `call` to `node`'s live session (T6c); the receiver gets the card's answer, and a dropped
+    /// sender means the session ended or the answer was overdue. `CON_CHANNEL_DISCONNECTED` when no session is live,
+    /// `CON_CHANNEL_BUSY` when it already holds one command.
+    pub(crate) fn send_dev(
+        &self,
+        node: &str,
+        call: DevCall,
+    ) -> Result<oneshot::Receiver<DevAnswer>, ErrorCode> {
+        let t = self.table();
+        let live = t.get(node).ok_or(con::CON_CHANNEL_DISCONNECTED)?;
+        let (reply, rx) = oneshot::channel();
+        live.commands
+            .try_send(Command::Dev { call, reply })
+            .map_err(busy_or_gone)?;
         Ok(rx)
     }
 
@@ -984,13 +1029,23 @@ struct SessionIo<'a> {
     commands: &'a mut mpsc::Receiver<Command>,
 }
 
-/// The console's one outstanding REQUEST (R-C3-2): its stream, ID, the change it carries, who waits for the outcome
-/// and when the card's answer is overdue.
+/// What the console's one outstanding REQUEST waits for.
+enum Waiting {
+    /// A delegation update: the change it carries and who waits for the outcome (T5b).
+    Delegation {
+        pending: PendingDelegation,
+        reply: Option<oneshot::Sender<Settled>>,
+    },
+    /// A `dev.*` read: who waits for the card's answer (T6c).
+    Dev { reply: oneshot::Sender<DevAnswer> },
+}
+
+/// The console's one outstanding REQUEST (R-C3-2): its stream, ID, what it waits for and when the card's answer is
+/// overdue.
 struct Outstanding {
     stream: u64,
     request_id: RequestId,
-    pending: PendingDelegation,
-    reply: Option<oneshot::Sender<Settled>>,
+    waiting: Waiting,
     deadline: Instant,
 }
 
@@ -1019,6 +1074,8 @@ async fn run(
         }
     }
     let mut inbox_open = true;
+    // T6c: the stream of a dev.* read whose answer was overdue; its late RESPONSE is dropped, never a protocol error
+    let mut overdue_dev: Option<u64> = None;
     let period = Duration::from_millis(hb);
     let silence = Duration::from_millis(hb.saturating_mul(SILENCE_HEARTBEATS));
     let mut ping = tokio::time::interval_at(Instant::now() + period, period);
@@ -1027,17 +1084,30 @@ async fn run(
     loop {
         tokio::select! {
             cmd = commands.recv(), if inbox_open && outstanding.is_none() => {
-                let Some(Command { pending, reply }) = cmd else {
+                let Some(cmd) = cmd else {
                     inbox_open = false;
                     continue;
                 };
-                match send_update(send, st, pending, Some(reply)) {
+                let sent = match cmd {
+                    Command::Delegation { pending, reply } => send_update(send, st, pending, Some(reply)),
+                    Command::Dev { call, reply } => send_dev(send, st, &call, reply),
+                };
+                match sent {
                     Ok(o) => outstanding = Some(o),
                     Err(code) => return session_error(send, code),
                 }
             }
-            // R-C3-2: no answer in the update's ttl; the change stays pending and the next HELLO settles it
             () = sleep_until_or_never(outstanding.as_ref().map(|o| o.deadline)) => {
+                // T6c: an overdue dev.* read is answered CON_REQUEST_EXPIRED; the session stays up
+                if let Some(Outstanding { stream, waiting: Waiting::Dev { reply }, .. }) =
+                    outstanding.take_if(|o| matches!(o.waiting, Waiting::Dev { .. }))
+                {
+                    tracing::warn!(f.node_id = %st.node.to_text(), "nvcc/1 dev.* read unanswered within its ttl");
+                    let _ = reply.send(Err(con::CON_REQUEST_EXPIRED));
+                    overdue_dev = Some(stream);
+                    continue;
+                }
+                // R-C3-2: no answer in the update's ttl; the change stays pending and the next HELLO settles it
                 tracing::warn!(f.node_id = %st.node.to_text(), "nvcc/1 delegation update unanswered, closing");
                 send.send_reset(h2::Reason::CANCEL);
                 return;
@@ -1108,13 +1178,27 @@ async fn run(
                         // R-C3-2: the card's answer to the console's one outstanding REQUEST; any other is unsolicited
                         FrameType::Response => {
                             let Some(o) = outstanding.take_if(|o| o.stream == header.stream_id) else {
+                                // T6c: the late answer to an overdue dev.* read is dropped
+                                if overdue_dev.take_if(|s| *s == header.stream_id).is_some() {
+                                    continue;
+                                }
                                 return session_error(send, err::ERR_MALFORMED_MESSAGE);
                             };
-                            let Some(settled) = on_response(st, &o, &body, console) else {
+                            let (pending, reply) = match o.waiting {
+                                Waiting::Delegation { pending, reply } => (pending, reply),
+                                Waiting::Dev { reply } => {
+                                    let Some(a) = dev_answer(o.request_id, &body) else {
+                                        return session_error(send, err::ERR_MALFORMED_MESSAGE);
+                                    };
+                                    let _ = reply.send(a);
+                                    continue;
+                                }
+                            };
+                            let Some(settled) = on_response(st, o.request_id, &pending, &body, console) else {
                                 return session_error(send, err::ERR_MALFORMED_MESSAGE);
                             };
-                            let replayed = st.delegation_revision == o.pending.proposed;
-                            if let Some(reply) = o.reply {
+                            let replayed = st.delegation_revision == pending.proposed;
+                            if let Some(reply) = reply {
                                 let _ = reply.send(settled);
                             }
                             // the HELLO claimed the pending revision and the card refused the replay: the revision it
@@ -1183,17 +1267,7 @@ fn send_update(
     ) else {
         return Err(err::ERR_INTERNAL);
     };
-    // console streams are odd, from 1, strictly increasing; console seq counts from 1 (§3.9)
-    let stream = if st.console_stream == 0 {
-        1
-    } else {
-        st.console_stream.checked_add(2).ok_or(err::ERR_INTERNAL)?
-    };
-    let seq = st
-        .console_seq
-        .checked_add(1)
-        .and_then(NonZeroU64::new)
-        .ok_or(err::ERR_INTERNAL)?;
+    let (stream, seq) = next_request(st)?;
     let body = DelegationUpdate {
         approval,
         proposed_revision: proposed,
@@ -1238,33 +1312,126 @@ fn send_update(
     Ok(Outstanding {
         stream,
         request_id,
-        pending,
-        reply,
+        waiting: Waiting::Delegation { pending, reply },
         deadline: Instant::now() + Duration::from_millis(DELEGATION_TTL_MS),
     })
+}
+
+/// The console's next stream and `seq`: streams are odd, from 1, strictly increasing; `seq` counts from 1 (§3.9).
+fn next_request(st: &RenewSession) -> Result<(u64, NonZeroU64), ErrorCode> {
+    let stream = if st.console_stream == 0 {
+        1
+    } else {
+        st.console_stream.checked_add(2).ok_or(err::ERR_INTERNAL)?
+    };
+    let seq = st
+        .console_seq
+        .checked_add(1)
+        .and_then(NonZeroU64::new)
+        .ok_or(err::ERR_INTERNAL)?;
+    Ok((stream, seq))
+}
+
+/// Sends the `dev.*` read `call` (T6c; nv-stx3's rulings): group `dev`, no operation key (a read), key 14 naming this
+/// card and the session's binding generation, both TTLs `call.ttl_ms`. The code is the `SESSION_ERROR` to close with
+/// when it cannot be built or sent.
+fn send_dev(
+    send: &mut SendStream<Bytes>,
+    st: &mut RenewSession,
+    call: &DevCall,
+    reply: oneshot::Sender<DevAnswer>,
+) -> Result<Outstanding, ErrorCode> {
+    let (Some(bg), Some(cg), Ok(request_id)) = (
+        NonZeroU64::new(st.binding_generation),
+        NonZeroU64::new(st.credential_generation),
+        RequestId::generate(&mut entropy()),
+    ) else {
+        return Err(err::ERR_INTERNAL);
+    };
+    let (stream, seq) = next_request(st)?;
+    let req = ChannelRequest {
+        request_id,
+        seq,
+        target: st.node,
+        binding_generation: bg,
+        credential_generation: cg,
+        delegation_revision: st.delegation_revision,
+        action_group: ActionGroup::Dev,
+        op: ChannelOp::Named(call.op.to_owned()),
+        operation_key: None,
+        expected_revision: None,
+        headers: Vec::new(),
+        ttl_ms: call.ttl_ms,
+        dev: Some(DevBinding {
+            node_id: st.node,
+            binding_generation: bg,
+            principal: call.principal,
+            dev_session_id: call.dev_session_id,
+            development_epoch: call.development_epoch,
+            grant_id: None,
+            ttl_ms: call.ttl_ms,
+        }),
+        body: BodyDescriptor::Empty,
+        critical_keys: Vec::new(),
+    };
+    let f = req
+        .encode()
+        .ok()
+        .and_then(|b| frame_on(FrameType::Request, 0, stream, &b))
+        .ok_or(err::ERR_INTERNAL)?;
+    send.send_data(f, false).map_err(|_| err::ERR_INTERNAL)?;
+    st.console_stream = stream;
+    st.console_seq = seq.get();
+    tracing::info!(
+        f.node_id = %st.node.to_text(),
+        f.op = call.op,
+        f.development_epoch = call.development_epoch.get(),
+        "nvcc/1 dev.* request sent"
+    );
+    Ok(Outstanding {
+        stream,
+        request_id,
+        waiting: Waiting::Dev { reply },
+        deadline: Instant::now() + Duration::from_millis(call.ttl_ms),
+    })
+}
+
+/// The card's RESPONSE to a `dev.*` read: the 200's inline body or the refusal's code; `None` when it is not a
+/// well-formed answer to `request_id` (`SESSION_ERROR`).
+fn dev_answer(request_id: RequestId, body: &[u8]) -> Option<DevAnswer> {
+    let resp = ChannelResponse::decode(body).ok()?;
+    if resp.request_id != request_id {
+        return None;
+    }
+    match (resp.http_status, &resp.error, resp.body) {
+        (200, None, BodyDescriptor::Inline(b)) => Some(Ok(b)),
+        (s, Some(e), _) if s >= 400 => Some(Err(ErrorCode::from_wire(e.code)?)),
+        _ => None,
+    }
 }
 
 /// The card's RESPONSE to the outstanding update, settled in the record (R-C3-2, R-C3-9): `None` when it is not a
 /// well-formed answer to that request (`SESSION_ERROR`, the change stays pending).
 fn on_response(
     st: &mut RenewSession,
-    o: &Outstanding,
+    request_id: RequestId,
+    pending: &PendingDelegation,
     body: &[u8],
     console: &Console,
 ) -> Option<Settled> {
     let resp = ChannelResponse::decode(body).ok()?;
-    if resp.request_id != o.request_id {
+    if resp.request_id != request_id {
         return None;
     }
     let (settled, effective) = match (resp.http_status, &resp.error, &resp.body) {
         (200, None, BodyDescriptor::Inline(b)) => {
             let a = DelegationAnswer::decode(b).ok()?;
             // the card applies at most the approval, at exactly the proposed revision (R-C3-1, R-C3-4)
-            if a.delegation_revision.get() != o.pending.proposed
+            if a.delegation_revision.get() != pending.proposed
                 || !a
                     .effective
                     .iter()
-                    .all(|g| o.pending.approval.iter().any(|x| x == g.name()))
+                    .all(|g| pending.approval.iter().any(|x| x == g.name()))
             {
                 return None;
             }
@@ -1279,7 +1446,7 @@ fn on_response(
             // the next HELLO's revision settles it. A stale refusal of the replay (key 6 = proposed) proves the card
             // holds another set at that revision: refused.
             let ambiguous =
-                code == con::CON_BINDING_STALE && st.delegation_revision != o.pending.proposed;
+                code == con::CON_BINDING_STALE && st.delegation_revision != pending.proposed;
             if code == err::ERR_OUTCOME_UNKNOWN || ambiguous {
                 (Settled::Unknown, None)
             } else {
@@ -1297,14 +1464,14 @@ fn on_response(
             return Ok::<_, ()>((Vec::new(), ()));
         };
         // only the change this request carried is settled
-        if d.pending_delegation.as_ref() != Some(&o.pending) {
+        if d.pending_delegation.as_ref() != Some(pending) {
             return Ok((Vec::new(), ()));
         }
         let mut next = d.clone();
         next.pending_delegation = None;
         if let Some(names) = &effective {
             next.delegated_actions.clone_from(names);
-            next.delegation_revision = o.pending.proposed;
+            next.delegation_revision = pending.proposed;
         }
         Ok((vec![Rec::Device(next)], ()))
     });
@@ -1313,11 +1480,11 @@ fn on_response(
         return Some(Settled::Unknown);
     }
     if settled == Settled::Applied {
-        st.delegation_revision = o.pending.proposed;
+        st.delegation_revision = pending.proposed;
     }
     tracing::info!(
         f.node_id = %node,
-        f.proposed_revision = o.pending.proposed,
+        f.proposed_revision = pending.proposed,
         f.outcome = ?settled,
         "nvcc/1 delegation update settled"
     );

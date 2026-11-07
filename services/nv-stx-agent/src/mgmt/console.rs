@@ -290,6 +290,8 @@ fn channel_target(
         key_epoch: e.key_epoch,
         chain,
         journal_high_seq,
+        // T6c: the role the card bound, never the one a HELLO_ACK claims
+        console_role: e.console_role,
         // the channel task reads the node's mode before every attempt (T6a)
         mode: nv_stx_console_proto::hello::ModeCode::Production,
         development_epoch: std::num::NonZeroU64::MIN,
@@ -1505,6 +1507,7 @@ pub(crate) async fn route<S: AsyncRead + Unpin>(
 }
 
 pub(crate) mod delegation;
+pub(crate) mod dev;
 pub(crate) mod renew;
 
 #[cfg(test)]
