@@ -1,0 +1,1 @@
+{"description":"an entrypoint needing GLIBC_2.35 whose build record says GLIBC_2.34","reference":"tools/fixture-ref/nvx.py v12","runs":[{"expect":"DEP_TARGET_MISMATCH","expected_digest":"sha256:55e2b364f667a7390f1117033e5ab6bce2c2c90a19d0e8a706d9c1fc16fdcb4a","mode":"development","step":5}],"schema":"nv-stx.fixture.nvx-expect.v1","seam":"SEAM-19","seam_version":"1.0"}

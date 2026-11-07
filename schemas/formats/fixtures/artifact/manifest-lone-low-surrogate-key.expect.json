@@ -1,1 +1,1 @@
-{"description":"an object key carries an unpaired low surrogate escape (\\udc00)","reference":"tools/fixture-ref/nvx.py v10","runs":[{"expect":"DEP_ARTIFACT_LAYOUT_INVALID","mode":"development","step":2}],"schema":"nv-stx.fixture.nvx-expect.v1","seam":"SEAM-19","seam_version":"1.0"}
+{"description":"an object key carries an unpaired low surrogate escape (\\udc00)","reference":"tools/fixture-ref/nvx.py v12","runs":[{"expect":"DEP_ARTIFACT_LAYOUT_INVALID","mode":"development","step":2}],"schema":"nv-stx.fixture.nvx-expect.v1","seam":"SEAM-19","seam_version":"1.0"}

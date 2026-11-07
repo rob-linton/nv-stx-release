@@ -257,6 +257,8 @@ struct Obj {
     /// The `0x81` release row's state code; `None`: no row.
     release_state: Option<i32>,
     records: Vec<RecordDirectoryEntry>,
+    /// B4: the version carries these bytes inline (then `page` is `None`).
+    inline: Option<Vec<u8>>,
 }
 
 fn object(owner: NamespaceScope) -> Obj {
@@ -277,6 +279,7 @@ fn object(owner: NamespaceScope) -> Obj {
             directory(RECORD_1, &[0x5A, 0x5B], 2_048, ProtectionState::Protected),
             directory(RECORD_2, &[0x5A], 2_048, ProtectionState::Protected),
         ],
+        inline: None,
     }
 }
 
@@ -346,6 +349,7 @@ fn store_with(objs: &[Obj]) -> MemPolicyStore {
                 }),
                 head_revision: 1,
                 last_commit_id: vec![0x99; 16],
+                payload_inline: o.inline.is_some(),
                 ..Default::default()
             },
         );
@@ -397,6 +401,12 @@ fn store_with(objs: &[Obj]) -> MemPolicyStore {
                 policy_generation: 4,
                 placement_generation: 9,
                 owner_principal: vec![6; 16],
+                payload_sha256: o
+                    .inline
+                    .as_deref()
+                    .map(|b| sha(b).to_vec())
+                    .unwrap_or_default(),
+                inline_payload: o.inline.clone().unwrap_or_default(),
                 ..Default::default()
             },
         );
@@ -655,6 +665,41 @@ fn preserve_a_multi_page_manifest_resolves_with_page_0_hints_only_and_seals_its_
     let rp = read_plan::decode(&ad.sealer().open(&&fx, &p.plan.0, &e).unwrap()).unwrap();
     assert_eq!(*rp.generation(), gen_(0x77));
     assert_eq!((rp.page_count(), rp.next_page()), (3, 1));
+}
+
+/// B4 PRESERVE: an inline version (ObjectVersion field 22, no manifest) resolves with its head fields, one whole-object
+/// summary with no candidates and confidence 0, and a token sealing one page; no ManifestPage or directory row is read.
+#[test]
+fn preserve_an_inline_version_resolves_with_one_summary_and_no_candidates() {
+    let fx = fixture();
+    let mut o = object(a());
+    o.page = None;
+    o.page_stored = false;
+    o.records = Vec::new();
+    o.inline = Some(vec![0x5C; 4_000]);
+    let ad = adapter(&fx, store_with(&[o]));
+    let p = ask(&ad, &lb(), &req()).unwrap();
+    assert_eq!(p.kind, VersionKind::Object);
+    assert_eq!(p.generation, gen_(0x77));
+    assert_eq!(p.logical_length, 4_000);
+    assert_eq!(p.etag, b"\"e1\"".to_vec());
+    assert_eq!(p.pages.len(), 1);
+    let pg = &p.pages[0];
+    assert_eq!((pg.page, pg.logical_start, pg.logical_len), (0, 0, 4_000));
+    assert!(pg.candidates.is_empty());
+    assert_eq!(pg.layout, LayoutTag::new(vec![LAYOUT_V1]).unwrap());
+    assert_eq!(p.confidence, 0);
+    let e = Expect {
+        kind: nv_stx_types::token::TokenKind::ReadPlan,
+        authority: AuthorityScope::Cluster(fx.cluster()),
+        scope: a(),
+        bucket: Some(bucket()),
+        scope_generation: 7,
+        now_ms: now(),
+    };
+    let rp = read_plan::decode(&ad.sealer().open(&&fx, &p.plan.0, &e).unwrap()).unwrap();
+    assert_eq!(*rp.generation(), gen_(0x77));
+    assert_eq!(rp.page_count(), 1);
 }
 
 #[test]
@@ -1758,4 +1803,179 @@ fn deny_a_named_ns_stripe_disagreeing_with_stripe_0_is_malformed_state() {
             "context stripe 3 at {g}"
         );
     }
+}
+
+/// S6.11: storage's held GET (B3 moved the resolve there) reads its view, its carried guards and its object's records
+/// in `prime_object_read`'s two batch rounds, the rounds `ResolveRead` makes: after them NsPolicy stripe 0, the view's
+/// BucketRecord, the guard, the head, the current version and its release row cost no round trip (they were 6 serial
+/// reads plus the guards' own batch). A named generation's version and release row are known up front: one round.
+#[test]
+fn s6_11_a_held_gets_reads_are_two_batch_rounds() {
+    let m = store_with(&[object(a())]);
+    let key = ObjectKey::from_wire_bytes(KEY).unwrap();
+    let guards = [PolicyGuardKey::NsPolicy { stripe: 3 }];
+    let bucket_record = nv_stx_metadata::authority::BucketRecordKey { bucket: bucket() }
+        .encode_in(&a())
+        .unwrap();
+    let stripe = |stripe| {
+        PolicyStripeKey {
+            scope: StripeScope::Namespace,
+            stripe,
+        }
+        .encode_in(&a())
+        .unwrap()
+    };
+    let head = ObjectHeadKey {
+        bucket: bucket(),
+        key: key.clone(),
+    }
+    .encode_in(&a())
+    .unwrap();
+    let version = ObjectVersionKey {
+        bucket: bucket(),
+        key: key.clone(),
+        generation: gen_(0x77),
+    }
+    .encode_in(&a())
+    .unwrap();
+    let row = VersionReleaseRowKey {
+        bucket: bucket(),
+        key: key.clone(),
+        generation: gen_(0x77),
+    }
+    .encode_in(&a())
+    .unwrap();
+
+    let mut pf = Prefetch::new(run(m.snapshot()).unwrap());
+    run(prime_object_read(
+        &mut pf,
+        &a(),
+        bucket(),
+        &key,
+        None,
+        &guards,
+        vec![bucket_record.clone()],
+    ))
+    .unwrap();
+    assert_eq!(m.trips(), 2, "two batch rounds");
+    for k in [
+        stripe(0),
+        stripe(3),
+        bucket_record.clone(),
+        head,
+        version.clone(),
+        row.clone(),
+    ] {
+        run(pf.get(k)).unwrap();
+    }
+    assert_eq!(m.trips(), 2, "every primed read is a cache hit");
+    assert!(
+        run(pf.get(version.clone())).unwrap().is_some(),
+        "the head's current version was primed"
+    );
+    assert!(run(pf.get(row.clone())).unwrap().is_some());
+
+    // a named generation: its version and release row in the first round, no head
+    let mut pf = Prefetch::new(run(m.snapshot()).unwrap());
+    run(prime_object_read(
+        &mut pf,
+        &a(),
+        bucket(),
+        &key,
+        Some(gen_(0x77)),
+        &guards,
+        vec![bucket_record],
+    ))
+    .unwrap();
+    assert_eq!(m.trips(), 3, "one batch round");
+    for k in [version, row] {
+        assert!(run(pf.get(k)).unwrap().is_some());
+    }
+    assert_eq!(m.trips(), 3, "every primed read is a cache hit");
+}
+
+/// S6.11 A: a GET whose keys an earlier GET of the same object recorded (`record_reads`) puts them in its first round,
+/// so a current-version GET takes ONE round trip instead of two, and the recorded later reads (the page and directory
+/// row in the product; another stripe here) are cache hits. A read log is only keys, handed over when the prefetch
+/// drops; past its bound it hands over `None` (forget), never a partial list.
+#[test]
+fn s6_11_a_recorded_keys_make_a_repeat_get_one_round() {
+    use std::sync::{Arc, Mutex};
+    let m = store_with(&[object(a())]);
+    let key = ObjectKey::from_wire_bytes(KEY).unwrap();
+    let guards = [PolicyGuardKey::NsPolicy { stripe: 3 }];
+    let version = ObjectVersionKey {
+        bucket: bucket(),
+        key: key.clone(),
+        generation: gen_(0x77),
+    }
+    .encode_in(&a())
+    .unwrap();
+    let row = VersionReleaseRowKey {
+        bucket: bucket(),
+        key: key.clone(),
+        generation: gen_(0x77),
+    }
+    .encode_in(&a())
+    .unwrap();
+    let later = PolicyStripeKey {
+        scope: StripeScope::Namespace,
+        stripe: 5,
+    }
+    .encode_in(&a())
+    .unwrap();
+
+    // what a read log's sink was handed: nothing yet, then Some(keys) or Some(None) (forget)
+    type Handed = Arc<Mutex<Option<Option<Vec<Vec<u8>>>>>>;
+    // the first GET: two rounds, then a later serial read; its reads are recorded
+    let log: Handed = Arc::new(Mutex::new(None));
+    let mut pf = Prefetch::new(run(m.snapshot()).unwrap());
+    run(prime_object_read(
+        &mut pf,
+        &a(),
+        bucket(),
+        &key,
+        None,
+        &guards,
+        Vec::new(),
+    ))
+    .unwrap();
+    let sink = Arc::clone(&log);
+    pf.record_reads(8, Box::new(move |keys| *sink.lock().unwrap() = Some(keys)));
+    for k in [version.clone(), row.clone(), later.clone()] {
+        run(pf.get(k)).unwrap();
+    }
+    assert_eq!(m.trips(), 3, "two rounds and one serial read");
+    drop(pf);
+    let recorded = log.lock().unwrap().clone().unwrap().unwrap();
+    assert_eq!(recorded, vec![version.clone(), row.clone(), later.clone()]);
+
+    // the repeat GET: the recorded keys join round 1, and nothing else is read
+    let mut pf = Prefetch::new(run(m.snapshot()).unwrap());
+    run(prime_object_read(
+        &mut pf,
+        &a(),
+        bucket(),
+        &key,
+        None,
+        &guards,
+        recorded,
+    ))
+    .unwrap();
+    assert_eq!(m.trips(), 4, "one round");
+    for k in [version, row, later] {
+        run(pf.get(k)).unwrap();
+    }
+    assert_eq!(m.trips(), 4, "every read is a cache hit");
+
+    // past the bound the log hands over None (the caller forgets), never a partial list
+    let log2: Handed = Arc::new(Mutex::new(None));
+    let sink = Arc::clone(&log2);
+    let mut pf = Prefetch::new(run(m.snapshot()).unwrap());
+    pf.record_reads(2, Box::new(move |keys| *sink.lock().unwrap() = Some(keys)));
+    for s in 0..3 {
+        run(pf.get(vec![s])).unwrap();
+    }
+    drop(pf);
+    assert_eq!(*log2.lock().unwrap(), Some(None));
 }

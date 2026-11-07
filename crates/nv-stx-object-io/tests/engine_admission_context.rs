@@ -144,7 +144,7 @@ fn get(b: u8) -> GetRequest {
         bucket: bucket_id(b),
         key: ObjectKey::from_wire_bytes(b"a/b").unwrap(),
         version: VersionSelector::Current,
-        range: None,
+        range: None.into(),
     }
 }
 

@@ -632,6 +632,10 @@ impl MetadataAuthority for Mem {
                 public_version: PublicVersionKind::try_from(v.public_version).unwrap(),
                 kind: VersionKind::Object,
                 payload_sha256: v.payload_digest(),
+                etag: Some(v.etag.clone()),
+                content_type: Some(v.content_type.clone()),
+                committed_at_ns: Some(v.committed_at_ns),
+                inline_payload: None,
                 manifest_root: v.manifest_root,
                 logical_length: Some(v.logical_length),
                 owner_tenant: scope.tenant_id().unwrap(),
@@ -799,6 +803,7 @@ fn version(gen_: &InternalGenerationId, seq: u64) -> ObjectVersion {
         binding_set_generation: 0,
         owner_principal: vec![6; 16],
         payload_sha256: vec![], // R19 (0.24): absent, no whole-object digest recorded
+        inline_payload: vec![], // B4: absent, the bytes are in records
         provider_attachment: vec![], // R5 (0.20): absent, no versioning/lock provider bound
     }
 }
@@ -879,6 +884,7 @@ fn publish_with(
                 }),
                 head_revision: head.map_or(1, |h| h.revision + 1),
                 last_commit_id: vec![commit; 16],
+                payload_inline: false,
             },
         )?;
         t.commit(Some(PublicationMarker {
@@ -954,6 +960,7 @@ fn t4_publication_sequence_and_conflict_through_the_traits() {
             }),
             head_revision: 2,
             last_commit_id: vec![0x52; 16],
+            payload_inline: false,
         },
     )
     .unwrap();
@@ -1335,6 +1342,7 @@ fn publish_other_key(mem: &Mem, s: &MetadataScope) {
                 }),
                 head_revision: 1,
                 last_commit_id: vec![0x59; 16],
+                payload_inline: false,
             },
         )
         .unwrap();

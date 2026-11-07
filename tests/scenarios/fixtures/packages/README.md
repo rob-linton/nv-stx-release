@@ -43,15 +43,23 @@ The positives built from the same fixture artifact are `valid-signed-fixture` (p
   whose manifest declares 2.35 but which links a 2.40 symbol therefore passes step 5. `target-glibc-too-new` covers only
   the declared value. Checking the symbol needs a verifier change (SEAM-19
   §3.15 step 5) before a golden can test it.
-- **`dev0-noop`.** `nv-stx-plugin new` + `pack --dir` builds a plugin, but the self-verify stops at step 8 with
-  `EXT_CHECKS_NOT_IMPLEMENTED` (SEAM-16 V8/V9/V11), so `pack` writes nothing. The XO routed those checks to the
-  SEAM-16 owner. The publisher is `dev-local`, as SEAM-19 says; the plan's `local` is corrected in the daily docs PR.
 - **Signed minimal test package with a static configuration descriptor: owed, open in S1.2 (XO ruling, 7 November
-  2026).** It depends on (1) SEAM-16 V9, the `ReleaseDescriptor` check, and (2) the agent's install, configure and
-  remove routes. A plugin's `config.descriptor_path` names a
-  SEAM-17 §3.16.2 `ReleaseDescriptor` checked by V9, which is not implemented. Every existing golden is configless. The
-  agent also has no install, configure or remove route yet (`services/nv-stx-agent/src/mgmt/package.rs`: upload, verify
-  and inert staging only), so the CPD §6 install/configure/remove test has nothing to run against.
+  2026).** SEAM-16 V9, the packed `ReleaseDescriptor` check, now runs in both verifiers (PR/plugin-pack-checks):
+  `plugin-v9-subset-pass` is a non-configless descriptor inside the admission subset, and `plugin-v9-*` hold its
+  refusals. What is still missing is the agent's install, configure and remove routes
+  (`services/nv-stx-agent/src/mgmt/package.rs`: upload, verify and inert staging only), so the CPD §6
+  install/configure/remove test has nothing to run against. Node-scope staging passes the interim node ceilings to
+  step 8 (`Ceilings::interim_node()`: the capability registry and the SEAM-16 §3.30 maxima; #1116), so an unsigned
+  dev plugin stages in Development and is refused in Production (`DEP_SIGNATURE_REQUIRED`). Staging checks the `abi`
+  keys against the platform release's host ABIs (`worker_rpc` included); installation re-checks them against the
+  installed host (nv-stx ruling R2, #1126).
+
+## Development plugin
+
+- **`dev0-noop`.** `nv-stx-plugin new` + `pack --dir` builds the plugin and its self-verify passes every step, step 8's
+  SEAM-16 V8-V12 included (node authority, the interim node ceilings: the capability registry and the SEAM-16 §3.30
+  sandbox maxima), so `pack` writes the unsigned `.nvx` with publisher `dev-local`
+  (`tools/nv-stx-plugin/src/pack.rs` `dev0_noop_packs_with_publisher_dev_local`). It is built by `pack`, not a golden.
 
 The signed core package (tasks 2 and 3) and its throwaway-key and unsigned negatives were shown on b1 in
 `evidence/runs/wp-d0-02-signed-core-nvx-b1-20261107` and `evidence/runs/wp-d0-02-builtin-trust-anchors-b1-20261107`.

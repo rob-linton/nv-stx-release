@@ -11,8 +11,8 @@ use nv_stx_package::manifest::FileMode;
 use nv_stx_package::trust::{SigAlg, TrustKeyRef};
 use nv_stx_package::{
     AdmissionMode, ArtifactDigest, ArtifactManifest, ArtifactWriter, DepCode, DiscardSink,
-    PlatformFacts, ProvenanceStatus, SignatureStatus, TrustPolicy, VerificationPolicy, WriterFile,
-    sha256, verify_slice, verify_stream,
+    InstallAuthority, PlatformFacts, ProvenanceStatus, SignatureStatus, TrustPolicy,
+    VerificationPolicy, WriterFile, sha256, verify_slice, verify_stream,
 };
 use serde_json::{Value, json};
 use std::io::Read;
@@ -176,9 +176,13 @@ fn dev(pf: &PlatformFacts, expected: ArtifactDigest) -> VerificationPolicy<'_> {
         },
         trust: None,
         platform: pf,
+        abi_basis: nv_stx_package::AbiBasis::InstalledHost,
         staging_budget_bytes: 1 << 31,
         expected_digest: Some(expected),
         now_unix_s: None,
+        // a core artifact: step 8's extension checks never run, so no ceiling source is needed
+        install_authority: InstallAuthority::Node,
+        ceilings: None,
     }
 }
 
@@ -251,9 +255,13 @@ fn prod<'a>(
         mode: AdmissionMode::Production,
         trust: Some(t),
         platform: pf,
+        abi_basis: nv_stx_package::AbiBasis::InstalledHost,
         staging_budget_bytes: 1 << 31,
         expected_digest: Some(expected),
         now_unix_s: Some(NOW),
+        // a core artifact: step 8's extension checks never run, so no ceiling source is needed
+        install_authority: InstallAuthority::Node,
+        ceilings: None,
     }
 }
 

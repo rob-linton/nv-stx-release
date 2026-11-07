@@ -665,6 +665,7 @@ impl FrontInputs {
             clock: Some(self.clock),
             meta,
             policy_cache: pipeline::authz::PolicyCache::default(),
+            bucket_hints: pipeline::authz::BucketHints::default(),
             keys: signing::LbSigningKeyProvider::new(
                 pipeline::authn::CacheOnly,
                 pipeline::BoottimeClock,

@@ -7,7 +7,7 @@
 //! - `GET /v1/me`: needs `Authorization: Bearer nvx1a_…` verified for `ConsoleMgmt(<this console>)` (SEAM-14
 //!   INV-AUZ-49). A node's token, another console's, or any other scheme is the §3.8 401 `AUZ_TOKEN_INVALID`.
 //! - The device-authorization ceremony and the registry ([`enroll`], slice 2): create and redeem without a session,
-//!   lookup, item, approve and the registry with this console's session.
+//!   lookup, item, approve, deny and the registry with this console's session.
 //! - Every other route needs the same session; a verified caller on an unknown route gets the concealed 404.
 //! - Framing: one HTTP/1.1 request per connection (ALPN `http/1.1`), the head and the body at most 16 KiB each,
 //!   `Content-Length` only; a request or handshake over [`REQUEST_DEADLINE`] is closed. At most [`MAX_CONNECTIONS`]
@@ -48,6 +48,7 @@ use crate::store::{Accounts, CONSOLE_ADMIN_ROLE, ConsoleStore};
 
 pub(crate) mod dev;
 pub(crate) mod enroll;
+pub(crate) mod issuer;
 
 /// The head and the body bound.
 pub(crate) const MAX_HEAD_BYTES: usize = 16 * 1024;
@@ -81,6 +82,19 @@ pub(crate) struct Console {
     sessions: Sessions<MemSessionStore>,
     origin: Instant,
     wall_origin_ms: u64,
+    /// This console's public name: `console_identity` (§3.4.2), a SAN of its `console.api` certificate, the host of
+    /// the `console_url` cards dial (SEAM-23 §3.1).
+    name: PublicName,
+    /// The device-management CA and the desired-state key (WP-D0-09 slice 3, PR 3a; [`issuer`]).
+    issuer: issuer::Issuer,
+}
+
+/// The console's public name and origin: `identity` is the host (a DNS name or an IP address), `origin` is
+/// `https://<identity>:<port>` (an IPv6 address in brackets).
+#[derive(Debug, Clone)]
+pub(crate) struct PublicName {
+    pub(crate) identity: String,
+    pub(crate) origin: String,
 }
 
 impl std::fmt::Debug for Console {
@@ -98,6 +112,8 @@ impl Console {
         store: Arc<ConsoleStore>,
         policy: PasswordPolicy,
         wall_origin_ms: u64,
+        name: PublicName,
+        issuer: issuer::Issuer,
     ) -> Option<Self> {
         // SEAM-14 OD-AUZ-05: interim for consoles (see nv-stx-auth::session), a per-process boot ID, so a restart ends
         // every session
@@ -116,6 +132,8 @@ impl Console {
             store,
             origin: Instant::now(),
             wall_origin_ms,
+            name,
+            issuer,
         })
     }
 
@@ -463,6 +481,15 @@ async fn route<S: AsyncRead + Unpin>(
         .strip_prefix(dev::DEV_SESSIONS_PATH)
         .and_then(|r| r.strip_prefix('/'))
         .filter(|n| !n.is_empty() && !n.contains('/'));
+    let dev_os_actions = head
+        .target
+        .strip_prefix(dev::DEV_SESSIONS_PATH)
+        .and_then(|r| r.strip_prefix('/'))
+        .and_then(|r| r.strip_suffix(dev::OS_ACTIONS_SUFFIX))
+        .filter(|n| !n.is_empty() && !n.contains('/'));
+    let dev_build = dev::build_path(&head.target);
+    let dev_artifact = dev::artifact_path(&head.target);
+    let dev_bundle = dev::bundle_path(&head.target);
     let item = authorization
         .as_deref()
         .and_then(|r| r.strip_prefix('/'))
@@ -471,11 +498,16 @@ async fn route<S: AsyncRead + Unpin>(
         ("GET", ME_PATH) => me(&session, console),
         // A console session (the SEAM-23 §3.4.3 and §3.15.1 routes); every slice-2 administrator holds
         // console:devices.approve
-        ("GET", _) if authorization.as_deref().is_some_and(|r| r.starts_with('?')) => {
-            enroll::lookup(
+        // the collection: `?user_code=…` or `?state=pending`; no query is a malformed list request
+        ("GET", _)
+            if authorization
+                .as_deref()
+                .is_some_and(|r| r.is_empty() || r.starts_with('?')) =>
+        {
+            enroll::list(
                 authorization
                     .as_deref()
-                    .and_then(|r| r.strip_prefix('?'))
+                    .map(|r| r.strip_prefix('?').unwrap_or(r))
                     .unwrap_or_default(),
                 console,
             )
@@ -494,12 +526,56 @@ async fn route<S: AsyncRead + Unpin>(
                 .unwrap_or_default();
             enroll::approve(dz, &body, &session, console).await
         }
+        // the §3.4.3 deny: the same console session as approve
+        ("POST", _)
+            if item
+                .is_some_and(|i| i.strip_suffix("/deny").is_some_and(|dz| !dz.contains('/'))) =>
+        {
+            let dz = item
+                .and_then(|i| i.strip_suffix("/deny"))
+                .unwrap_or_default();
+            enroll::deny(dz, &body, &session, console).await
+        }
         ("GET", enroll::REGISTERED_DEVICES_PATH) => enroll::devices(console),
         ("GET", _) if device.is_some() => enroll::device(device.unwrap_or_default(), console),
         // the PDK role's /dev/v1 sessions (SEAM-17 §3.18.5), console session only
         ("POST", dev::DEV_SESSIONS_PATH) => dev::create(&body, &session, console).await,
         ("GET", dev::DEV_SESSIONS_PATH) => dev::list(console),
         ("GET", _) if dev_session.is_some() => dev::get(dev_session.unwrap_or_default(), console),
+        // the D/bundles routes (SEAM-17 §3.18.5)
+        (method, _) if dev_bundle.is_some() => match (method, dev_bundle) {
+            ("POST", Some((ds, None))) => dev::create_bundle(ds, &body, &session, console).await,
+            ("GET", Some((ds, one))) => dev::bundles(ds, one, console),
+            _ => Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None),
+        },
+        // the D/artifacts routes (SEAM-17 §3.18.5)
+        (method, _) if dev_artifact.is_some() => match (method, dev_artifact) {
+            ("POST", Some(dev::ArtifactPath::Collection(ds))) => {
+                dev::create_artifact(ds, &body, &session, console).await
+            }
+            ("GET", Some(dev::ArtifactPath::Collection(ds))) => dev::artifacts(ds, console),
+            ("GET", Some(dev::ArtifactPath::Item(ds, d))) => dev::artifact(ds, d, console),
+            _ => Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None),
+        },
+        // the D/builds routes (SEAM-17 §3.18.5)
+        (method, _) if dev_build.is_some() => match (method, dev_build) {
+            ("POST", Some(dev::BuildPath::Collection(ds))) => {
+                dev::create_build(ds, &body, &session, console).await
+            }
+            ("POST", Some(dev::BuildPath::Cancel(ds, n))) => {
+                dev::cancel_build(ds, n, &session, console).await
+            }
+            ("GET", Some(dev::BuildPath::Collection(ds))) => dev::builds(ds, console),
+            ("GET", Some(dev::BuildPath::Item(ds, n))) => dev::build(ds, n, console),
+            _ => Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None),
+        },
+        ("POST", _) if dev_os_actions.is_some() => {
+            dev::report_os_action(dev_os_actions.unwrap_or_default(), &body, &session, console)
+                .await
+        }
+        ("GET", _) if dev_os_actions.is_some() => {
+            dev::os_actions(dev_os_actions.unwrap_or_default(), console)
+        }
         // SEAM-20 INV-ERR-06: an unknown route is the concealed not_found, for a verified caller only
         _ => Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None),
     }
@@ -619,6 +695,8 @@ const fn reason(status: u16) -> &'static str {
         401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
+        409 => "Conflict",
+        410 => "Gone",
         413 => "Content Too Large",
         429 => "Too Many Requests",
         500 => "Internal Server Error",

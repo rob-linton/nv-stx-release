@@ -121,7 +121,7 @@ fn console_api_issues_console_sessions_and_refuses_a_node_token() {
     rt.block_on(async {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let (console, cfg) = prepare(&d, addr, PasswordPolicy::FLOOR).unwrap();
+        let (console, cfg) = prepare(&d, addr, None, PasswordPolicy::FLOOR).unwrap();
         let server = tokio::spawn(crate::api::serve(
             listener,
             tokio_rustls::TlsAcceptor::from(cfg),
@@ -188,6 +188,12 @@ fn console_api_issues_console_sessions_and_refuses_a_node_token() {
 fn argv_is_exactly_one_of_the_three_forms() {
     let a = |s: &[&str]| s.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>();
     assert_eq!(parse(&a(&["--version"])), Some(Command::Version));
+    assert_eq!(
+        parse(&a(&["pin", "--state-dir", "/s"])),
+        Some(Command::Pin {
+            state_dir: "/s".into()
+        })
+    );
     assert!(matches!(
         parse(&a(&["init", "--state-dir", "/s", "--admin", "root-admin"])),
         Some(Command::Init { .. })
@@ -214,13 +220,71 @@ fn argv_is_exactly_one_of_the_three_forms() {
             "p",
         ],
         &["serve", "--state-dir", "/s", "--listen", "not-an-address"],
+        &["serve", "--state-dir", "/s", "--listen", "127.0.0.1:0"],
         &["serve", "--state-dir", "/s", "--state-dir", "/t"],
+        &[
+            "serve",
+            "--state-dir",
+            "/s",
+            "--listen",
+            "127.0.0.1:1",
+            "--port",
+            "2",
+        ],
         &["--version", "x"],
+        &["pin"],
+        &["pin", "--state-dir", "/s", "--name", "c.lab"],
         &[],
     ] {
         assert_eq!(parse(&a(bad)), None, "{bad:?}");
+    }
+    assert_eq!(
+        parse(&a(&[
+            "serve",
+            "--state-dir",
+            "/s",
+            "--listen",
+            "127.0.0.1:1",
+            "--name",
+            "c.lab"
+        ])),
+        Some(Command::Serve {
+            state_dir: "/s".into(),
+            listen: "127.0.0.1:1".parse().unwrap(),
+            name: Some("c.lab".into()),
+        })
+    );
+}
+
+/// SEAM-23 §3.1: `--name` is the console's identity (the cards' `console_url` host) and the origin of its
+/// `verification_uri`; only a DNS name or an IP address is accepted.
+#[test]
+fn the_public_name_is_the_url_host_and_origin_or_refused() {
+    for (name, identity, origin) in [
+        ("console.lab", "console.lab", "https://console.lab:9443"),
+        (
+            "192.168.100.1",
+            "192.168.100.1",
+            "https://192.168.100.1:9443",
+        ),
+        ("fd00::1", "fd00::1", "https://[fd00::1]:9443"),
+    ] {
+        let (_, p) = crate::public_name(name, 9443).unwrap();
+        assert_eq!((p.identity.as_str(), p.origin.as_str()), (identity, origin));
+    }
+    for bad in [
+        "",
+        "Console.lab",
+        "-x.lab",
+        "a..b",
+        "x/y",
+        "a b",
+        &"a".repeat(64),
+    ] {
+        assert!(crate::public_name(bad, 9443).is_none(), "{bad:?}");
     }
 }
 
 mod dev;
 mod enroll;
+mod restart;

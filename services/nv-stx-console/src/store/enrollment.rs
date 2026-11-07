@@ -1,11 +1,15 @@
 //! The enrollment families of the console store (WP-D0-10 slice 2): `device_authorization` (SEAM-23 §3.4, §3.4.7)
 //! and `registered_device` (§3.15.1). JSON payloads (serde, `deny_unknown_fields`); IDs, keys and digests as their
-//! text or lowercase hex forms. The `device_code` is never stored, only its SHA-256 (§3.4.4). WP-D1-01 T1 adds the PDK
+//! text or lowercase hex forms. The `device_code` is never stored, only its SHA-256 (§3.4.4); a registered device keeps
+//! the public certificate chain of its management credential, never a private key (WP-D0-09 PR 3a). WP-D1-01 T1 adds the PDK
 //! role's `dev_session` family (SEAM-23 §3.20.1, §3.24; shape SEAM-17 §3.18.5).
 
 use serde::{Deserialize, Serialize};
 
-use super::{REC_DEV_SESSION, REC_DEVICE_AUTHORIZATION, REC_REGISTERED_DEVICE};
+use super::{
+    REC_DEV_ARTIFACT, REC_DEV_BUILD, REC_DEV_BUNDLE, REC_DEV_SESSION, REC_DEVICE_AUTHORIZATION,
+    REC_OS_ACTION, REC_REGISTERED_DEVICE,
+};
 
 /// §3.4.7's states.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -79,6 +83,14 @@ pub(crate) struct RegisteredDevice {
     pub(crate) device_authorization_id: String,
     /// Unix milliseconds.
     pub(crate) registered_unix_ms: u64,
+    /// The management credential issued at the consuming redeem, `[leaf, device-management CA]` DER, hex (WP-D0-09
+    /// slice 3, PR 3a): stored so a re-delivery is byte-identical (SEAM-23 INV-CON-06). Public certificates only.
+    /// Empty in a record written before PR 3a, which is never re-delivered.
+    #[serde(default)]
+    pub(crate) credential_chain_der_hex: Vec<String>,
+    /// The leaf's `notAfter`, Unix seconds (0 with an empty chain).
+    #[serde(default)]
+    pub(crate) credential_not_after_unix_s: u64,
 }
 
 /// SEAM-17 §3.18.5's session states.
@@ -117,12 +129,153 @@ pub(crate) struct DevSession {
     pub(crate) expires_unix_ms: u64,
 }
 
+/// The SSH/OS actions of SEAM-23 §3.20.4.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum OsActionKind {
+    Inspect,
+    Restart,
+}
+
+/// One SSH/OS action the tooling reported in a session (SEAM-23 §3.20.4 `OsActionRecord {session, card, action,
+/// unit discovered, at}`). `at` is the console's receipt time; `reconciled` turns true once it is matched with the
+/// card's recovered host audit after reconnect (`dev.os_action.reconciled`, with the channel).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct OsAction {
+    /// `ds_…`.
+    pub(crate) session: String,
+    /// 1, 2, … within the session.
+    pub(crate) seq: u32,
+    /// `nd_…`, one of the session's cards.
+    pub(crate) card: String,
+    pub(crate) action: OsActionKind,
+    /// The systemd unit the tooling discovered.
+    pub(crate) unit: String,
+    /// The administrator who reported it, `pr_…`.
+    pub(crate) reported_by: String,
+    /// Unix milliseconds (the console's system clock).
+    pub(crate) at_unix_ms: u64,
+    pub(crate) reconciled: bool,
+}
+
+/// A build's profile (`cargo xtask dist --profile`, SEAM-01 §3.21).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum BuildProfile {
+    Dev,
+    Release,
+}
+
+/// A build's states. Slice T1 writes `requested` and `cancelled`; the off-card runner (WP-D1-05) moves the others.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum BuildState {
+    Requested,
+    Running,
+    Succeeded,
+    Failed,
+    Cancelled,
+}
+
+/// One `D/builds` record (SEAM-17 §3.18.5), keyed by (`session`, `seq`) because SEAM-23 names artifacts only by
+/// digest and has no build ID kind; the produced artifact is `artifact_digest` (SEAM-19 `ArtifactDigest`, hex) once
+/// the build has one.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DevBuild {
+    /// `ds_…`.
+    pub(crate) session: String,
+    /// 1, 2, … within the session.
+    pub(crate) seq: u32,
+    /// The package (`cargo xtask dist -p`).
+    pub(crate) package: String,
+    pub(crate) profile: BuildProfile,
+    pub(crate) state: BuildState,
+    /// The produced artifact's digest, `sha256:<64 lowercase hex>` (`ArtifactDigest`'s canonical text).
+    pub(crate) artifact_digest: Option<String>,
+    /// The administrator who requested it, `pr_…`.
+    pub(crate) requested_by: String,
+    /// Unix milliseconds (the console's system clock).
+    pub(crate) created_unix_ms: u64,
+    /// When it reached a terminal state.
+    pub(crate) finished_unix_ms: Option<u64>,
+}
+
+/// One `D/artifacts` record (SEAM-17 §3.18.5; WP-D1-05 task 4's inspection fields), keyed by (`session`,
+/// `artifact_digest`): the package digest (SEAM-19 `ArtifactDigest`, hex), the source, target, ABI and symbol
+/// identities. A development artifact is never signed or provenance-checked here (SEAM-23 §3.20.1 "Unsigned
+/// artifacts": the card records `not_required_development` and `unverified`), so the record carries no trust claim.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DevArtifact {
+    /// `ds_…`.
+    pub(crate) session: String,
+    /// The package (`.nvx`) digest, `sha256:<64 lowercase hex>` (`ArtifactDigest`'s canonical text).
+    pub(crate) artifact_digest: String,
+    /// The package name.
+    pub(crate) package: String,
+    /// The source tree's SHA-256, lowercase hex, when known.
+    pub(crate) source_digest: Option<String>,
+    /// The target triple.
+    pub(crate) target: String,
+    /// The ABI label.
+    pub(crate) abi: String,
+    /// The debug symbols' SHA-256 (the build-id `.debug` file), lowercase hex, when known.
+    pub(crate) symbol_digest: Option<String>,
+    /// The `D/builds` record that produced it, when one did.
+    pub(crate) build_seq: Option<u32>,
+    /// The administrator who recorded it, `pr_…`.
+    pub(crate) recorded_by: String,
+    /// Unix milliseconds (the console's system clock).
+    pub(crate) created_unix_ms: u64,
+}
+
+/// A bundle's states. Slice T1 writes `requested`; the capture (`dev.bundles.capture` over the channel) moves the
+/// others.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum BundleState {
+    Requested,
+    Capturing,
+    Captured,
+    Failed,
+}
+
+/// One `D/bundles` reproduction-bundle record (SEAM-17 §3.18.5-§3.18.6), keyed by (`session`, `seq`): the cards and
+/// artifacts it covers, labelled `crash_consistent` (no real quiescing exists yet, so it never claims `consistent`),
+/// and the bundle's own digest once captured.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DevBundle {
+    /// `ds_…`.
+    pub(crate) session: String,
+    /// 1, 2, … within the session.
+    pub(crate) seq: u32,
+    pub(crate) label: String,
+    /// `nd_…`, a subset of the session's cards.
+    pub(crate) cards: Vec<String>,
+    /// `sha256:…`, a subset of the session's artifacts.
+    pub(crate) artifact_digests: Vec<String>,
+    pub(crate) state: BundleState,
+    /// The captured bundle's SHA-256, lowercase hex.
+    pub(crate) bundle_digest: Option<String>,
+    /// The administrator who requested it, `pr_…`.
+    pub(crate) requested_by: String,
+    /// Unix milliseconds (the console's system clock).
+    pub(crate) created_unix_ms: u64,
+}
+
 /// A record of an enrollment batch.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Rec {
     Authorization(DeviceAuthorization),
     Device(RegisteredDevice),
     Session(DevSession),
+    OsAction(OsAction),
+    Build(DevBuild),
+    Artifact(DevArtifact),
+    Bundle(DevBundle),
 }
 
 impl Rec {
@@ -131,6 +284,10 @@ impl Rec {
             Self::Authorization(a) => Some((REC_DEVICE_AUTHORIZATION, serde_json::to_vec(a).ok()?)),
             Self::Device(d) => Some((REC_REGISTERED_DEVICE, serde_json::to_vec(d).ok()?)),
             Self::Session(x) => Some((REC_DEV_SESSION, serde_json::to_vec(x).ok()?)),
+            Self::OsAction(x) => Some((REC_OS_ACTION, serde_json::to_vec(x).ok()?)),
+            Self::Build(x) => Some((REC_DEV_BUILD, serde_json::to_vec(x).ok()?)),
+            Self::Artifact(x) => Some((REC_DEV_ARTIFACT, serde_json::to_vec(x).ok()?)),
+            Self::Bundle(x) => Some((REC_DEV_BUNDLE, serde_json::to_vec(x).ok()?)),
         }
     }
 
@@ -141,6 +298,10 @@ impl Rec {
                 .map(Self::Authorization),
             REC_REGISTERED_DEVICE => serde_json::from_slice(payload).ok().map(Self::Device),
             REC_DEV_SESSION => serde_json::from_slice(payload).ok().map(Self::Session),
+            REC_OS_ACTION => serde_json::from_slice(payload).ok().map(Self::OsAction),
+            REC_DEV_BUILD => serde_json::from_slice(payload).ok().map(Self::Build),
+            REC_DEV_ARTIFACT => serde_json::from_slice(payload).ok().map(Self::Artifact),
+            REC_DEV_BUNDLE => serde_json::from_slice(payload).ok().map(Self::Bundle),
             _ => None,
         }
     }
@@ -152,10 +313,14 @@ pub(crate) struct Enrollment {
     pub(crate) authorizations: Vec<DeviceAuthorization>,
     pub(crate) devices: Vec<RegisteredDevice>,
     pub(crate) sessions: Vec<DevSession>,
+    pub(crate) os_actions: Vec<OsAction>,
+    pub(crate) builds: Vec<DevBuild>,
+    pub(crate) artifacts: Vec<DevArtifact>,
+    pub(crate) bundles: Vec<DevBundle>,
 }
 
 impl Enrollment {
-    /// Upserts `r` (authorizations and sessions by `id`, devices by `node_id`).
+    /// Upserts `r` (authorizations and sessions by `id`, devices by `node_id`, OS actions, builds and bundles by (`session`, `seq`), artifacts by (`session`, `artifact_digest`)).
     pub(crate) fn apply(&mut self, r: Rec) {
         match r {
             Rec::Authorization(a) => {
@@ -177,6 +342,50 @@ impl Enrollment {
                     *slot = x;
                 } else {
                     self.sessions.push(x);
+                }
+            }
+            Rec::OsAction(x) => {
+                if let Some(slot) = self
+                    .os_actions
+                    .iter_mut()
+                    .find(|y| y.session == x.session && y.seq == x.seq)
+                {
+                    *slot = x;
+                } else {
+                    self.os_actions.push(x);
+                }
+            }
+            Rec::Build(x) => {
+                if let Some(slot) = self
+                    .builds
+                    .iter_mut()
+                    .find(|y| y.session == x.session && y.seq == x.seq)
+                {
+                    *slot = x;
+                } else {
+                    self.builds.push(x);
+                }
+            }
+            Rec::Artifact(x) => {
+                if let Some(slot) = self
+                    .artifacts
+                    .iter_mut()
+                    .find(|y| y.session == x.session && y.artifact_digest == x.artifact_digest)
+                {
+                    *slot = x;
+                } else {
+                    self.artifacts.push(x);
+                }
+            }
+            Rec::Bundle(x) => {
+                if let Some(slot) = self
+                    .bundles
+                    .iter_mut()
+                    .find(|y| y.session == x.session && y.seq == x.seq)
+                {
+                    *slot = x;
+                } else {
+                    self.bundles.push(x);
                 }
             }
         }

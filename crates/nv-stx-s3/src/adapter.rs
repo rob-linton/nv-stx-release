@@ -22,7 +22,7 @@ use nv_stx_types::id::{RequestId, UploadId};
 use nv_stx_types::name::ObjectKey;
 
 use crate::op::{
-    Addressing, NormalizedOperation, S3OperationId, SourceAddr, TransportFacts,
+    Addressing, NormalizedOperation, PayloadMode, S3OperationId, SourceAddr, TransportFacts,
     VerifiedRequestEvidence,
 };
 use crate::sigv4::{AccessKeyId, EndpointBindingRef, SigV4Date, SigningKeyProvider, SigningRegion};
@@ -94,6 +94,25 @@ pub trait S3ProtocolAdapter: ProtocolAdapter {
         ev: &VerifiedRequestEvidence,
         keys: &dyn SigningKeyProvider,
     ) -> Result<Box<dyn BodyValidator>, S3Error>;
+
+    /// Rule (SEAM-08 §3.14 rule 14, feature bit 18 `permit.crc32c`): [`S3ProtocolAdapter::body_validator`] for a
+    /// PutObject whose permit carries digest alg 2. The validator checks everything `body_validator`'s does, and takes
+    /// a running CRC-32C of the decoded bytes in place of their SHA-256, only for `UNSIGNED-PAYLOAD` and
+    /// `STREAMING-UNSIGNED-PAYLOAD-TRAILER` with no SHA-256 checksum. For every other payload mode it refuses
+    /// (`ERR_INTERNAL`): the caller asks for it only for an eligible request, so a refusal is a caller bug, never a
+    /// silent SHA-256. The default refuses for every request.
+    ///
+    /// # Errors
+    /// As `body_validator`; `ERR_INTERNAL` for a payload mode that is not eligible, or an adapter without it.
+    fn body_validator_crc32c(
+        &self,
+        req: &ParsedRequest<'_>,
+        ev: &VerifiedRequestEvidence,
+        keys: &dyn SigningKeyProvider,
+    ) -> Result<Box<dyn BodyValidator>, S3Error> {
+        let _ = (req, ev, keys);
+        Err(S3Error::code(nv_stx_errors::err::ERR_INTERNAL))
+    }
 
     /// The normalized operation of a request with a control body (the bounded XML envelope, §3.3). No operation of
     /// this version takes one, so the default answers `501`; an operation that needs one overrides it, additively.
@@ -352,6 +371,12 @@ pub enum SuccessOutcome<'a> {
     /// `ListObjectsV2`: `200` with the page's `ListBucketResult` document (§3.13). The adapter built and checked it
     /// before this call (CP-021's `list::list_document`, the step that can refuse a page), so this arm only frames it.
     ListObjectsV2 {
+        /// The XML document.
+        document: Vec<u8>,
+    },
+    /// `ListObjects` v1 (§3.8 row 11): `200` with the page's v1 `ListBucketResult` document (§3.13), built and checked
+    /// by CP-021's `list_v1::list_v1_document`; this arm only frames it.
+    ListObjects {
         /// The XML document.
         document: Vec<u8>,
     },
@@ -798,11 +823,62 @@ pub struct Fed {
 pub struct FinalValidation {
     /// The decoded length.
     pub decoded_length: u64,
-    /// The SHA-256 of the decoded bytes, bound into the permit.
-    pub received_digest: [u8; 32],
+    /// The digest of the decoded bytes bound into the permit: their SHA-256, or (an unsigned payload with no SHA-256
+    /// checksum, from [`S3ProtocolAdapter::body_validator_crc32c`]) their CRC-32C.
+    pub received_digest: ReceivedDigest,
     /// The trailer checksum the client sent and the validator matched over the decoded bytes (`-TRAILER` modes only);
     /// `None` otherwise. It goes into the permit, so storage keeps it with a part and a completion can verify it.
     pub checksum: Option<VerifiedChecksum>,
+}
+
+/// The permit digest of a completed body (SEAM-08 §3.14 rule 14). The SHA-256 form is the default for every payload
+/// mode. The CRC-32C form exists only for a payload the client did not sign and gave no SHA-256 for: its one
+/// constructor, [`ReceivedDigest::unsigned_crc32c`], refuses every signed mode, so a signed payload's digest is always
+/// its SHA-256 (the value its signature was checked against).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReceivedDigest(DigestValue);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DigestValue {
+    Sha256([u8; 32]),
+    Crc32c(u32),
+}
+
+impl ReceivedDigest {
+    /// The SHA-256 of the decoded bytes.
+    pub fn sha256(digest: [u8; 32]) -> Self {
+        Self(DigestValue::Sha256(digest))
+    }
+
+    /// The CRC-32C of the decoded bytes, for `UNSIGNED-PAYLOAD` or `STREAMING-UNSIGNED-PAYLOAD-TRAILER` whose trailer
+    /// checksum (if any) is not SHA-256; `None` for every other mode.
+    pub fn unsigned_crc32c(payload: PayloadMode, sha256_checksum: bool, crc: u32) -> Option<Self> {
+        let unsigned = match payload {
+            PayloadMode::Unsigned => true,
+            PayloadMode::Streaming {
+                chunk_signed: false,
+                trailer: true,
+            } => true,
+            PayloadMode::SignedSha256(_) | PayloadMode::Streaming { .. } => false,
+        };
+        (unsigned && !sha256_checksum).then_some(Self(DigestValue::Crc32c(crc)))
+    }
+
+    /// The SHA-256, when this is the SHA-256 form.
+    pub fn as_sha256(&self) -> Option<&[u8; 32]> {
+        match &self.0 {
+            DigestValue::Sha256(d) => Some(d),
+            DigestValue::Crc32c(_) => None,
+        }
+    }
+
+    /// The CRC-32C, when this is the CRC-32C form.
+    pub fn as_crc32c(&self) -> Option<u32> {
+        match self.0 {
+            DigestValue::Crc32c(c) => Some(c),
+            DigestValue::Sha256(_) => None,
+        }
+    }
 }
 
 /// A client checksum verified over the decoded bytes: the algorithm's SDK name (`CRC32`, `CRC32C`, `CRC64NVME`,

@@ -1807,6 +1807,15 @@ pub struct VersionRecordView {
     /// ObjectVersion `payload_sha256` (§3.6.11 R19, 0.24): the recorded whole-object SHA-256, `None` when the version
     /// records none. The reader checks it on whole-object GETs only (SEAM-05).
     pub payload_sha256: Option<[u8; 32]>,
+    /// B3: ObjectVersion `etag` (field 8), `content_type` (field 10) and `committed_at_ns` (field 6), the response
+    /// headers a worker that resolves the version itself reports in SEAM-08 `HeadConfirm`; all `None` for a delete
+    /// marker.
+    pub etag: Option<Vec<u8>>,
+    pub content_type: Option<Vec<u8>>,
+    pub committed_at_ns: Option<i64>,
+    /// B4: the object's whole bytes when the version carries them inline (ObjectVersion field 22; then
+    /// `manifest_root` is `None` and `payload_sha256` is `Some`), else `None`.
+    pub inline_payload: Option<Vec<u8>>,
     pub owner_tenant: TenantId,
     pub owner_namespace: NamespaceId,
 }
@@ -1893,6 +1902,23 @@ pub trait GuardedTxn: Send {
             }
             Ok(out)
         }
+    }
+    /// Locks every key of `keys` (records of any family, each built by its typed key under this transaction's scope)
+    /// in as few requests as the implementor can, ahead of the locking reads that need them (D37, the up-front lock
+    /// batch). It is a round-trip optimisation only: callers still read each key with
+    /// [`GuardedTxn::get_for_update`] or [`GuardedTxn::emit_all`] and check what they read, and an implementor may
+    /// answer those reads from this batch, because a key this transaction holds locked cannot change under it. The
+    /// keys are given in the caller's lock order (a publication: head, then version); a batching implementor sends
+    /// them in one request. The default does nothing, so the later reads lock one key at a time, as before.
+    ///
+    /// # Errors
+    /// The key codec's errors and the lock request's failure class, as [`GuardedTxn::get_for_update`].
+    fn lock_ahead(
+        &mut self,
+        keys: &[&dyn RecordKey],
+    ) -> impl Future<Output = Result<(), MdError>> + Send {
+        let _ = keys;
+        async { Ok(()) }
     }
     /// Queues a write.
     ///
@@ -2327,7 +2353,7 @@ fn version_view(
     bucket: BucketId,
     key: &ObjectKey,
     generation: InternalGenerationId,
-    v: &ObjectVersion,
+    v: ObjectVersion,
 ) -> Result<VersionRecordView, MdError> {
     // SEAM-03 INV-MD-38: the body names the generation it is stored under, never another version's
     if v.generation.as_slice() != generation.as_bytes() {
@@ -2347,9 +2373,13 @@ fn version_view(
         version_seq: v.version_seq,
         public_version,
         kind,
-        manifest_root: v.manifest_root.clone(),
         logical_length: matches!(kind, VersionKind::Object).then_some(v.logical_length),
         payload_sha256: v.payload_digest(),
+        etag: matches!(kind, VersionKind::Object).then(|| v.etag.clone()),
+        content_type: matches!(kind, VersionKind::Object).then(|| v.content_type.clone()),
+        committed_at_ns: matches!(kind, VersionKind::Object).then_some(v.committed_at_ns),
+        inline_payload: (!v.inline_payload.is_empty()).then_some(v.inline_payload),
+        manifest_root: v.manifest_root,
         owner_tenant: scope.tenant,
         owner_namespace: scope.namespace,
     })
@@ -2524,7 +2554,7 @@ pub trait ReadSnapshot: Send {
                 .await?
                 .ok_or_else(concealed_not_found)?
                 .record;
-            version_view(self.scope(), bucket, key, generation, &v)
+            version_view(self.scope(), bucket, key, generation, v)
         }
     }
 }

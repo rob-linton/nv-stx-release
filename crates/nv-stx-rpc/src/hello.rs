@@ -1248,7 +1248,7 @@ mod tests {
         );
         // A newer peer: an unknown supported bit negotiates without it; an unknown required bit is status 7.
         let mut h = sample(Transport::Uds);
-        h.features_supported = Some(FeatureSet::from_bits(1 | 1 << 18).into());
+        h.features_supported = Some(FeatureSet::from_bits(1 | 1 << 19).into());
         let n = negotiate_hello(
             &ours,
             &validate_hello(h, Transport::Uds, Side::Acceptor).unwrap(),
@@ -1256,8 +1256,8 @@ mod tests {
         .unwrap();
         assert_eq!(n.features, FeatureSet::EMPTY.with(Feature::CORE_V1));
         let mut h = sample(Transport::Uds);
-        h.features_supported = Some(FeatureSet::from_bits(1 | 1 << 18).into());
-        h.features_required = Some(FeatureSet::from_bits(1 << 18).into());
+        h.features_supported = Some(FeatureSet::from_bits(1 | 1 << 19).into());
+        h.features_required = Some(FeatureSet::from_bits(1 << 19).into());
         let e = negotiate_hello(
             &ours,
             &validate_hello(h, Transport::Uds, Side::Acceptor).unwrap(),

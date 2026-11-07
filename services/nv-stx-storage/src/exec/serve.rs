@@ -25,6 +25,7 @@ use nv_stx_cp_019_tikv_metadata::bucket_admin::{
     CreateBucketRequest, DeleteBucketRequest, OWNER_ONLY_POLICY, PutBucketPolicyRequest,
     create_bucket, delete_bucket, put_bucket_policy,
 };
+use nv_stx_cp_019_tikv_metadata::lb_adapter::exec_reads::ObjectPrime;
 use nv_stx_cp_019_tikv_metadata::principal_admin::{
     CreatePrincipalRequest, CreatedPrincipal, create_principal,
 };
@@ -36,7 +37,7 @@ use nv_stx_kernel::ids::{self, Storage};
 use nv_stx_kms_client::KeyProviderHandle;
 use nv_stx_metadata::authority::{MetadataScope, ScopePurpose};
 use nv_stx_object_io::pipeline::delete::{DeleteRequest, delete_current};
-use nv_stx_object_io::pipeline::engine::{GetRequest, VersionSelector};
+use nv_stx_object_io::pipeline::engine::{GetRequest, ReadRange, VersionSelector};
 use nv_stx_object_io::pipeline::export::StageSource;
 use nv_stx_object_io::pipeline::get::{GetEngine, PayloadCheck, WholeDigest};
 use nv_stx_object_io::pipeline::multipart::{
@@ -50,7 +51,7 @@ use nv_stx_rpc::permit::PermitKey;
 use nv_stx_rpc::proto;
 use nv_stx_rpc::proto::exec as px;
 use nv_stx_rpc::status::RpcStatus;
-use nv_stx_types::context::{AdmissionRef, RequestContext};
+use nv_stx_types::context::{AdmissionRef, BoundGeneration, RequestContext};
 use nv_stx_types::handle::ByteRange;
 use nv_stx_types::id::{
     AllocationId, BucketEncryptionProfileKind, BucketId, BucketKind, CommitKind, InstanceId,
@@ -60,6 +61,7 @@ use nv_stx_types::id::{
 use nv_stx_types::name::ObjectKey;
 use nv_stx_types::scope::NamespaceScope;
 use nv_stx_types::topology::{InstanceRef, ServiceInstanceRef};
+use nv_stx_types::version::VersionToken;
 use tokio::runtime::Handle;
 
 use super::audit_sealer::{AuditSealer, SEAL_TICK, SealFailpoint, SealSigner};
@@ -71,17 +73,29 @@ use super::reclaim::Reclaimer;
 use super::route_put::{MdPublisher, PutArgs, PutMeters, StreamIo, route_put};
 use super::{
     Admission, Admitted, AdmittedTarget, ExecAuthority, ExecLimits, ExecSession, Executions,
-    LocalExec, SessionParts, UploadOp, WorkerCredits, admit, credits, envelope_scope,
+    LocalExec, ReadFailed, SessionParts, UploadOp, WorkerCredits, admit, credits, envelope_scope,
 };
 use crate::acceptor::{ExecConn, ExecServe, LbExecPeer};
 use crate::meta_host::SharedAuthority;
+use nv_stx_types::Cbe as _;
+use nv_stx_types::guard::PolicyGuardSet;
 
 // WP-D0-15 task 5: CP-013's local-dev proposal and the kernel placement guard before an allocation is used
 mod placement;
 
-/// The largest inline window: 60 KiB, so an encoded `StreamEvent` fits the agreed 64 KiB frame body (nv-stx8's
-/// pilot framing, 6 November 2026).
+/// The inline window that fits a 64 KiB frame body: 60 KiB, so an encoded `StreamEvent` fits (nv-stx8's pilot framing,
+/// 6 November 2026). A GET now sends the plan's `window_size` where the stream can carry it ([`get_window`]); this is
+/// the window when the plan names none, and the test doubles' [`StreamIo::max_window`].
 pub(crate) const WINDOW_BYTES: usize = 61_440;
+
+/// A GET's window: the plan's `window_size` (the lb's receive bound, `validate_event`), capped by what one frame of
+/// this stream can carry. Never 0.
+fn get_window(plan: Option<&px::TransportPlan>, io: &dyn StreamIo) -> usize {
+    plan.and_then(|p| usize::try_from(p.window_size).ok())
+        .unwrap_or(WINDOW_BYTES)
+        .min(io.max_window())
+        .max(1)
+}
 /// `PayloadChannelToken.ttl_ms` (validate_accepted: 1..=10 000). Nobody redeems the token in the pilot.
 const PAYLOAD_TTL_MS: u32 = 10_000;
 
@@ -227,9 +241,12 @@ pub(crate) struct ExecHost {
     sealer: Arc<AuditSealer>,
     /// One span per answered Dispatch, once [`DataSink::attach_spans`] opened the spool (WP-D0-11 PR-4a).
     spans: super::spans::ExecSpans,
-    /// PILOT (owner nv-stx's ruling (b)): the namespaces whose whole-object GET skips the `payload_sha256` check
-    /// (`namespace_profiles.get_whole_digest_off`); empty checks it in every namespace.
-    whole_digest_off: std::collections::BTreeSet<nv_stx_types::id::NamespaceId>,
+    /// PILOT (owner nv-stx's ruling (b); default OFF since B2, the operator's "faster than MinIO" directive): the
+    /// namespaces whose whole-object GET also checks the `payload_sha256` (`namespace_profiles.get_whole_digest_on`);
+    /// empty skips it in every namespace, and the per-record CRC-32C still verifies every byte.
+    whole_digest_on: std::collections::BTreeSet<nv_stx_types::id::NamespaceId>,
+    /// The engine limits every PUT runs under; B4's inline threshold comes from `namespace_profiles.inline_max_bytes`.
+    limits: nv_stx_object_io::pipeline::engine::EngineLimits,
 }
 
 impl ExecHost {
@@ -282,33 +299,63 @@ impl ExecHost {
             failpoints: Failpoints::from_env(),
             sealer,
             spans: super::spans::ExecSpans::default(),
-            whole_digest_off: std::collections::BTreeSet::new(),
+            whole_digest_on: std::collections::BTreeSet::new(),
+            limits: nv_stx_object_io::pipeline::engine::EngineLimits::DEFAULT,
         }
     }
 
-    /// The per-namespace whole-object GET digest switch: `off` lists the namespaces that skip the check.
-    pub(crate) fn with_whole_digest_off(
-        mut self,
-        off: std::collections::BTreeSet<nv_stx_types::id::NamespaceId>,
-    ) -> Self {
-        if !off.is_empty() {
+    /// B4: the inline threshold (`namespace_profiles.inline_max_bytes`); `None` keeps the engine default. The parser
+    /// refused anything above SEAM-03's `INLINE_PAYLOAD_MAX`.
+    pub(crate) fn with_inline_max(mut self, inline_max: Option<u64>) -> Self {
+        if let Some(n) = inline_max {
             tracing::warn!(
-                namespaces = off.len(),
-                "exec: the whole-object GET digest is OFF for some namespaces (PILOT profile switch); \
-                 record CRCs still verify every byte"
+                inline_max = n,
+                "exec: the B4 inline threshold is set (PILOT profile switch)"
             );
+            self.limits.inline_max = n;
         }
-        self.whole_digest_off = off;
         self
     }
 
-    /// The namespace's whole-object digest rule: ON unless its profile turned it off.
-    fn whole_digest(&self, namespace: &nv_stx_types::id::NamespaceId) -> WholeDigest {
-        if self.whole_digest_off.contains(namespace) {
-            WholeDigest::Skip
-        } else {
-            WholeDigest::Verify
+    /// The per-namespace whole-object GET digest switch: `on` lists the namespaces that also check the digest.
+    pub(crate) fn with_whole_digest_on(
+        mut self,
+        on: std::collections::BTreeSet<nv_stx_types::id::NamespaceId>,
+    ) -> Self {
+        // the effective mode is visible at startup: the default, then each namespace that turned the check on, so a
+        // run that claims whole-object integrity can show it was ON (the SEAM-05 owner's condition on B2)
+        tracing::info!(
+            get_whole_digest.default = "off",
+            get_whole_digest.on_namespaces = on.len(),
+            "exec: the whole-object GET digest is OFF by default; record CRC-32C and identity checks stay on in every mode"
+        );
+        for ns in &on {
+            tracing::info!(
+                get_whole_digest.namespace = %ns,
+                get_whole_digest.mode = "on",
+                "exec: the whole-object GET digest is ON for this namespace (PILOT profile switch)"
+            );
         }
+        self.whole_digest_on = on;
+        self
+    }
+
+    /// The namespace's whole-object digest rule: OFF (B2's default) unless its profile turned it on. OFF skips only
+    /// the version's `payload_sha256`: each record's CRC-32C still verifies every byte before it is sent.
+    fn whole_digest(&self, namespace: &nv_stx_types::id::NamespaceId) -> WholeDigest {
+        whole_digest_rule(&self.whole_digest_on, namespace)
+    }
+}
+
+/// B2's rule: a namespace listed in `on` checks the whole-object digest; every other namespace skips it.
+pub(crate) fn whole_digest_rule(
+    on: &std::collections::BTreeSet<nv_stx_types::id::NamespaceId>,
+    namespace: &nv_stx_types::id::NamespaceId,
+) -> WholeDigest {
+    if on.contains(namespace) {
+        WholeDigest::Verify
+    } else {
+        WholeDigest::Skip
     }
 }
 
@@ -638,6 +685,16 @@ pub(crate) fn create_principal_with(
 /// The decline of a GET or PUT while no pool is open (`pools_not_open`): a dependency or startup condition, so SEAM-20's
 /// retryable `ERR_DEPENDENCY_UNAVAILABLE` (503), never `ERR_NOT_AVAILABLE` (a feature not installed: a 501 the client
 /// never retries). The lb passes this code through (#917).
+/// B3: SEAM-07 §3.11 `If-Match` with one entity tag, `tag` (unquoted, as the lb parsed it), against the stored ETag:
+/// strong and byte-exact (RFC 9110 §8.8.3.2), the comparison `nv_stx_s3::op::IfMatch::matches` makes.
+pub(super) fn etag_matches(stored: &[u8], tag: &[u8]) -> bool {
+    let s = stored
+        .strip_prefix(b"\"")
+        .and_then(|t| t.strip_suffix(b"\""))
+        .unwrap_or(stored);
+    !s.starts_with(b"W/") && s == tag
+}
+
 fn no_open_pool() -> proto::ResponseEnvelope {
     code(RpcStatus::DeclinedOverload, err::ERR_DEPENDENCY_UNAVAILABLE)
 }
@@ -660,10 +717,12 @@ impl SessionExec {
     }
 
     /// [`SessionExec::view`] for a GET: the view and the snapshot it read at, which the GET's resolve reads at too.
+    /// S6.11: `object` (the GET's object records and carried guards) is fetched in the view's batch rounds.
     fn view_held(
         &self,
         scope: NamespaceScope,
         bucket: Option<BucketId>,
+        object: Option<ObjectPrime<'_>>,
     ) -> (
         Option<super::bed_authority::ExecView>,
         Option<crate::meta_host::HeldView>,
@@ -675,6 +734,7 @@ impl SessionExec {
             self.lb_admission,
             scope,
             bucket,
+            object,
         ));
         t.end("cp019.view", v.is_ok());
         match v {
@@ -698,6 +758,7 @@ impl SessionExec {
         scope: NamespaceScope,
         t: &px::ReadTarget,
         held: Option<crate::meta_host::HeldView>,
+        window: usize,
         io: &mut dyn StreamIo,
     ) -> proto::ResponseEnvelope {
         let Some(data) = self.host.data.get() else {
@@ -714,12 +775,28 @@ impl SessionExec {
         ) else {
             return code(RpcStatus::ProtocolViolation, err::ERR_MALFORMED_MESSAGE);
         };
-        let range = match t.range {
-            Some(r) => match ByteRange::new(r.start, r.end_exclusive) {
-                Some(r) => Some(r),
+        // B3: an absolute range (a resolved read), or the S3 Range as sent, cut from the length this worker resolves
+        // (validate_target admitted at most one of them, and a RangeSpec only well formed and only unresolved)
+        let range = match (t.range, t.range_spec) {
+            (Some(r), None) => match ByteRange::new(r.start, r.end_exclusive) {
+                Some(r) => ReadRange::Exact(r),
                 None => return code(RpcStatus::ProtocolViolation, err::ERR_MALFORMED_MESSAGE),
             },
-            None => None,
+            (None, Some(s)) => match (s.first, s.last, s.suffix_len) {
+                (Some(first), last, None) => ReadRange::From { first, last },
+                (None, None, Some(n)) => ReadRange::Suffix(n),
+                _ => return code(RpcStatus::ProtocolViolation, err::ERR_MALFORMED_MESSAGE),
+            },
+            (None, None) => ReadRange::Whole,
+            (Some(_), Some(_)) => {
+                return code(RpcStatus::ProtocolViolation, err::ERR_MALFORMED_MESSAGE);
+            }
+        };
+        // SEAM-05 INV-IO-28: a named generation is read as named; an unresolved read resolves Current once, in the
+        // held snapshot, and that one generation is pinned and reported in HeadConfirm.internal_generation
+        let version = match generation {
+            BoundGeneration::Resolved(g) => VersionSelector::Generation(g),
+            BoundGeneration::UnresolvedCurrent => VersionSelector::Current,
         };
         let cap = *a.capability.header().capability_id.as_bytes();
         let Some(store_scope) = data.store_scope(&a.ctx, cap, StoreOps::READ) else {
@@ -729,9 +806,10 @@ impl SessionExec {
         let req = GetRequest {
             bucket,
             key,
-            version: VersionSelector::Generation(generation),
+            version,
             range,
         };
+        let if_match: &[u8] = &t.if_match;
         let rt = self.host.rt.clone();
         let t = super::spans::Timer::start();
         let whole = self.host.whole_digest(&scope.namespace);
@@ -754,6 +832,17 @@ impl SessionExec {
             Err(e) => return failure(RpcStatus::Failed, &e.into_error()),
         };
         let meta = *get.meta();
+        let head = get.head();
+        // B3: SEAM-07 §3.11 If-Match against the version this worker resolved, before Accepted and before any byte;
+        // the same strong, byte-exact comparison as the lb's (`nv_stx_s3::op::IfMatch::matches`, one tag)
+        if !if_match.is_empty() && !etag_matches(&head.etag, if_match) {
+            return code(RpcStatus::Failed, io::IO_PRECONDITION_FAILED);
+        }
+        // the stored Content-Type passed R3's checks at write; bytes that are not UTF-8 are a damaged record here
+        let Ok(content_type) = String::from_utf8(head.content_type.clone()) else {
+            return code(RpcStatus::Failed, err::ERR_INTERNAL);
+        };
+        let whole = meta.range.start() == 0 && meta.range.end_exclusive() == meta.logical_length;
         let Some(token) = payload_token() else {
             return code(RpcStatus::Failed, err::ERR_INTERNAL);
         };
@@ -761,12 +850,27 @@ impl SessionExec {
             exec: Some(self.execution_ref(a)),
             commit_id: Vec::new(),
             windows: Vec::new(),
+            // B3: everything the lb renders, from the one snapshot the bytes come from (SEAM-08 HeadConfirm 5-8)
             head: Some(px::HeadConfirm {
                 internal_generation: meta.generation.as_bytes().to_vec(),
                 length: meta.logical_length,
                 representation: Vec::new(),
-                // PILOT: no etag in the engine's version view; the lb compares generation and length
-                etag: Vec::new(),
+                etag: head.etag.clone(),
+                // SEAM-02 OD-DM-02: a versioned public versionId is the generation's token, i.e. its bytes
+                public_version: if head.versioned {
+                    VersionToken::of(meta.generation)
+                        .generation()
+                        .as_bytes()
+                        .to_vec()
+                } else {
+                    Vec::new()
+                },
+                last_modified_ms: head.last_modified_ms,
+                content_type,
+                served: (!whole).then(|| px::ByteRange {
+                    start: meta.range.start(),
+                    end_exclusive: meta.range.end_exclusive(),
+                }),
             }),
             payload_bind: Some(px::PayloadChannelToken {
                 namespace: scope.namespace.as_bytes().to_vec(),
@@ -791,7 +895,7 @@ impl SessionExec {
                 Some(Ok(l)) => l,
                 Some(Err(e)) => return failure(RpcStatus::Failed, &e.into_error()),
             };
-            for chunk in lease.view().chunks(WINDOW_BYTES) {
+            for chunk in lease.view().chunks(window) {
                 let len = u32::try_from(chunk.len()).unwrap_or(u32::MAX);
                 // the hardware CRC32C (crc-fast); the byte-table one in nv-stx-metadata is for value bytes only
                 let crc32c = nv_stx_format::crc32c::crc32c(chunk);
@@ -862,6 +966,7 @@ impl SessionExec {
             keys: &self.host.keys,
             meters: &self.host.put_meters,
             live: Some(self.host.reclaim.live()),
+            limits: self.host.limits,
         };
         match route_put(args, io) {
             Ok(c) => {
@@ -1497,16 +1602,12 @@ impl ExecConn for SessionExec {
         env: &proto::Envelope,
         r: &px::ReserveCredits,
     ) -> proto::ResponseEnvelope {
-        let Some(scope) = env.scope.as_ref().and_then(envelope_scope) else {
+        if env.scope.as_ref().and_then(envelope_scope).is_none() {
             return code(RpcStatus::ProtocolViolation, err::ERR_MALFORMED_MESSAGE);
-        };
-        let view = self.view(scope, None);
-        let pilot = view.as_ref().map(|v| PilotView::new(v, None));
-        let authority = pilot.as_ref().map(|p| p as &dyn ExecAuthority);
-        match self
-            .session
-            .reserve_credits(authority, env, r, Instant::now())
-        {
+        }
+        // D37 item 4: no CP-019 view (one TSO and one TiKV read per operation, used only as a liveness check); the
+        // reservation's tenancy check is row 1, and the Dispatch's own view runs row 0 before any work
+        match self.session.reserve_credits(env, r, Instant::now()) {
             Ok(g) => ok_with(proto::response_envelope::Body::CreditGrant(g)),
             Err(refused) => refused.to_response(),
         }
@@ -1582,15 +1683,64 @@ impl SessionExec {
         let bucket = <[u8; 16]>::try_from(bucket_wire.as_slice())
             .ok()
             .and_then(|b| BucketId::from_bytes(b).ok());
+        let carried = PolicyGuardSet::from_cbe_slice(&d.policy_guards);
         // D37 item 2: a GET's resolve reads at its view's timestamp (one TSO for both); other kinds hold nothing
-        let (view, held) = if matches!(target, Some(px::target_identity::Kind::Read(_))) {
-            self.view_held(scope, bucket)
+        let (view, mut held) = if let Some(px::target_identity::Kind::Read(t)) = target {
+            // S6.11: the GET's object records (and an unresolved GET's carried guards, re-read below) come in the view's
+            // batch rounds. A cache only: everything is still read and checked after admission, under the request's
+            // own scope; a malformed key or generation primes nothing (or only the head) and is refused as before
+            let key = ObjectKey::from_wire_bytes(&t.key).ok();
+            let generation = <[u8; 16]>::try_from(t.generation.as_slice())
+                .ok()
+                .and_then(|g| InternalGenerationId::from_bytes(g).ok());
+            let object = key.as_ref().map(|key| ObjectPrime {
+                key,
+                generation,
+                guards: if t.generation.is_empty() {
+                    carried.as_ref().ok()
+                } else {
+                    None
+                },
+                // S6.11 A: the view adds the process's read hints (ExecReads owns them)
+                hints: None,
+            });
+            self.view_held(scope, bucket, object)
+        } else if let Some(px::target_identity::Kind::Put(_)) = target {
+            // D37 item C (b) step 1: a PutObject holds its view's snapshot too, for the guard re-read below
+            self.view_held(scope, bucket, None)
         } else {
             (self.view(scope, bucket), None)
         };
-        let pilot = view
-            .as_ref()
-            .map(|v| PilotView::new(v, carried_guard_digest(&d.policy_guards)));
+        // B3: an unresolved GET had no lb ResolveRead to re-read its decision's guard pairs, so they are re-read here,
+        // in the snapshot the view was read at and the resolve will read at; step 6 refuses a moved one (stale) and a
+        // failed read (unavailable). No held snapshot means no re-read: refused, never served unchecked.
+        // D37 item C (b) step 1: a PutObject's too. Nothing later in a PUT rereads them (the publication transaction's
+        // PolicyGuards guard is still ERR_FEATURE_DISABLED in CP-019, SEAM-05 G2 owed), so before this the lb's
+        // ReadPolicyState was a PUT's only fresh read of its policy state
+        let live_guards = match (rereads_carried_guards(target), held.as_mut()) {
+            // SEAM-14 INV-AUZ-29: the decision's guard pairs, current in this Dispatch's own snapshot, or refused
+            (true, h) => {
+                Some(match (h, &carried) {
+                    (Some(h), Ok(set)) => {
+                        let t = super::spans::Timer::start();
+                        let r = self
+                            .host
+                            .rt
+                            .block_on(self.host.reads.guards_current(h, &scope, set));
+                        // part of the view's read, in its snapshot (no span class of its own)
+                        t.end("cp019.view", r.is_ok());
+                        r
+                    }
+                    // an undecodable carried set has no digest either, so step 6 refuses it as stale
+                    (Some(_), Err(_)) => Ok(false),
+                    (None, _) => Err(ReadFailed),
+                })
+            }
+            (false, _) => None,
+        };
+        let pilot = view.as_ref().map(|v| {
+            PilotView::new(v, carried_guard_digest(&d.policy_guards)).with_live_guards(live_guards)
+        });
         let authority = pilot.as_ref().map(|p| p as &dyn ExecAuthority);
         let admitted = match admit(&mut self.session, authority, env, d, kind, received_at) {
             Ok(Admission::New(a)) => *a,
@@ -1610,7 +1760,8 @@ impl SessionExec {
                     tracing::info!("exec: GET refused, the namespace requires read audit (pilot)");
                     return code(RpcStatus::Failed, err::ERR_FEATURE_DISABLED);
                 }
-                self.get(&admitted, scope, t, held, io)
+                let window = get_window(d.transport.as_ref(), io);
+                self.get(&admitted, scope, t, held, window, io)
             }
             (Some(px::target_identity::Kind::Put(_)), AdmittedTarget::Put { .. }) => {
                 self.put(admitted, scope, io)
@@ -1642,6 +1793,17 @@ impl SessionExec {
             },
             _ => code(RpcStatus::Failed, err::ERR_INTERNAL),
         }
+    }
+}
+
+/// Whether this worker re-reads a `Dispatch`'s carried guard pairs in its view's snapshot before step 6 (B3): an
+/// unresolved GET (the lb made no ResolveRead) and, D37 item C (b) step 1, a PutObject (nothing later in a PUT rereads
+/// them until SEAM-05 G2 lands at publication). Every other kind holds no snapshot and is not re-read here.
+pub(crate) fn rereads_carried_guards(target: Option<&px::target_identity::Kind>) -> bool {
+    match target {
+        Some(px::target_identity::Kind::Read(t)) => t.generation.is_empty(),
+        Some(px::target_identity::Kind::Put(_)) => true,
+        _ => false,
     }
 }
 
@@ -1719,6 +1881,19 @@ mod tests {
     use crate::exec::route_put::StreamClosed;
     use nv_stx_types::id::TenantId;
     use std::cell::Cell;
+
+    /// B2: the whole-object GET digest is OFF by default; a namespace the profile lists turns it back ON, and the
+    /// listing of one namespace never turns it on for another.
+    #[test]
+    fn b2_the_whole_object_get_digest_is_off_by_default_and_on_only_where_listed() {
+        let a = NamespaceId::from_bytes([0x22; 16]).unwrap();
+        let b = NamespaceId::from_bytes([0x33; 16]).unwrap();
+        let none = std::collections::BTreeSet::new();
+        assert_eq!(whole_digest_rule(&none, &a), WholeDigest::Skip);
+        let on: std::collections::BTreeSet<_> = [a].into_iter().collect();
+        assert_eq!(whole_digest_rule(&on, &a), WholeDigest::Verify);
+        assert_eq!(whole_digest_rule(&on, &b), WholeDigest::Skip);
+    }
 
     /// The lb's EVENTs on a Complete stream, in order; `None` for a lost stream.
     struct Events(std::collections::VecDeque<Option<px::StreamEvent>>);
@@ -1946,6 +2121,38 @@ mod tests {
         ] {
             assert_eq!(status(c), s.to_wire(), "{c:?}");
         }
+    }
+
+    /// A stream whose frames carry at most `.0` window bytes.
+    struct Capped(usize);
+
+    impl StreamIo for Capped {
+        fn recv_event(&mut self) -> Result<px::StreamEvent, StreamClosed> {
+            Err(StreamClosed)
+        }
+        fn send_event(&mut self, _: px::StreamEvent) -> bool {
+            true
+        }
+        fn max_window(&self) -> usize {
+            self.0
+        }
+    }
+
+    /// Stage 1: a GET's window is the plan's `window_size` where the stream can carry it, else the stream's cap; a
+    /// plan-less dispatch and the test doubles keep the 64 KiB frame's window; never 0.
+    #[test]
+    fn a_get_window_follows_the_plan_up_to_the_streams_cap() {
+        let plan = |window_size: u32| px::TransportPlan {
+            window_size,
+            ..Default::default()
+        };
+        let w = |p: Option<&px::TransportPlan>, cap: usize| get_window(p, &Capped(cap));
+        assert_eq!(w(Some(&plan(262_144)), 425_000), 262_144);
+        assert_eq!(w(Some(&plan(262_144)), 212_000), 212_000);
+        assert_eq!(w(Some(&plan(65_536)), 425_000), 65_536);
+        assert_eq!(w(None, 425_000), WINDOW_BYTES);
+        assert_eq!(w(Some(&plan(262_144)), 0), 1);
+        assert_eq!(get_window(Some(&plan(262_144)), &Slices(0)), WINDOW_BYTES);
     }
 
     /// A session whose keepalive serves for its whole slice, as `ConnStream`'s does, and counts its calls.

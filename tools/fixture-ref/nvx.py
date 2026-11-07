@@ -13,9 +13,13 @@
 import base64, hashlib, json, os, re, struct, sys, unicodedata
 from compression import zstd
 
-REFERENCE_VERSION = "10"
+REFERENCE_VERSION = "12"
 # SEAM-19 0.18: steps 3 and 8 check the SEAM-16 0.9 `extension` (schema, V10 cross-field, V12 text); 0.19: step 8 runs
-# SEAM-16 0.11 §3.6.1's V8 byte rules first; 0.32 (reference v10): step 5 reads the node's version facts strictly.
+# SEAM-16 0.11 §3.6.1's V8 byte rules first; 0.32 (reference v10): step 5 reads the node's version facts strictly;
+# reference v11 (PR/plugin-pack-checks): step 8 runs V9, V10's authority half and V11 too, so a plugin is admitted.
+# reference v12 (PR/staging-platform-abi, nv-stx ruling R2; ADMIN §5.2 L196, L200): step 6 reads the inventory of the
+# run's ABI basis, the installed host's (the platform file's installed_abis, the default) or the platform release's
+# (abis-platform-release.json, a run's "abi_basis": "platform_release").
 # The SEAM-19 version itself is read from the catalogue (seam_version()).
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 REL_TYPE = "application/vnd.nv-stx.release-statement.v1+json"
@@ -99,6 +103,74 @@ def elf_capture(b, triple):
         names.append(table[at:end])
     runtime = any(n.startswith(INTERPRETER_RUNTIMES) for n in names)
     return loader or (runtime_msg if runtime else None), names
+
+
+DT_VERNEED, DT_VERNEEDNUM, VERNEED_MAX, VERNAUX_MAX = 0x6FFFFFFE, 0x6FFFFFFF, 64, 1024
+
+
+def glibc_need(b):
+    """(why step 5 refuses, the highest GLIBC_x.y version b's DT_VERNEED table names or None). SEAM-19 step 5, WP-D0-02
+    (XO ruling, 7 November 2026). Only an ELF whose program headers and dynamic section read cleanly is inspected;
+    any other structure is step 9's to refuse, so this returns (None, None) for it. The table and its names must lie
+    in b[:ELF_PREFIX]. Names other than GLIBC_<release version> (GLIBC_PRIVATE, GCC_3.0) are ignored."""
+    p = b[:ELF_PREFIX]
+    u = lambda d, o, n: int.from_bytes(d[o:o + n], "little") if o + n <= len(d) else None  # noqa: E731
+    phoff, phentsize, phnum = u(p, 0x20, 8), u(p, 0x36, 2), u(p, 0x38, 2)
+    if phoff is None or phentsize is None or phnum is None or phnum == 0 or phentsize != 56 \
+            or phoff + phnum * 56 > len(p):
+        return None, None
+    loads, dyn = [], None
+    for i in range(phnum):
+        h = phoff + i * 56
+        kind, off, vaddr, filesz = u(p, h, 4), u(p, h + 8, 8), u(p, h + 16, 8), u(p, h + 32, 8)
+        if kind == 1: loads.append((off, vaddr, filesz))
+        elif kind == 2:
+            if dyn is not None: return None, None
+            dyn = (off, filesz)
+        elif kind == 3 and any(u(p, phoff + j * 56, 4) == 3 for j in range(i)): return None, None
+    if dyn is None or dyn[1] > DYN_MAX or dyn[0] + dyn[1] > len(b): return None, None
+    d = b[dyn[0]:dyn[0] + dyn[1]]
+    tags, terminated = {}, False
+    for i in range(0, len(d) - len(d) % 16, 16):
+        tag, val = u(d, i, 8), u(d, i + 8, 8)
+        if tag == 0: terminated = True; break
+        if tag in (5, 10, DT_VERNEED, DT_VERNEEDNUM): tags[tag] = val
+    if not terminated or DT_VERNEED not in tags: return None, None
+    num = tags.get(DT_VERNEEDNUM, 0)
+    if num == 0: return "DT_VERNEED without DT_VERNEEDNUM", None
+    if num > VERNEED_MAX: return "too many version-needs entries", None
+    if 5 not in tags or 10 not in tags: return "DT_VERNEED without DT_STRTAB and DT_STRSZ", None
+    to_off = lambda va: next((lo + (va - lva) for (lo, lva, sz) in loads if lva <= va < lva + sz), None)  # noqa: E731
+    t_off = to_off(tags[5])
+    if t_off is None or t_off + tags[10] > len(p): return "the dynamic string table lies outside the bounded prefix", None
+    table = p[t_off:t_off + tags[10]]
+    at = to_off(tags[DT_VERNEED])
+    if at is None: return "DT_VERNEED is not inside a PT_LOAD", None
+    outside = "the version-needs table lies outside the bounded prefix"
+    best, aux_total = None, 0
+    for i in range(num):
+        ver, cnt, aux, nxt = u(p, at, 2), u(p, at + 2, 2), u(p, at + 8, 4), u(p, at + 12, 4)
+        if None in (ver, cnt, aux, nxt): return outside, None
+        if ver != 1: return "a version-needs entry is not version 1", None
+        a = at + aux
+        for j in range(cnt):
+            aux_total += 1
+            if aux_total > VERNAUX_MAX: return "too many version-needs entries", None
+            name_at, anext = u(p, a + 8, 4), u(p, a + 12, 4)
+            if name_at is None or anext is None: return outside, None
+            if name_at >= len(table): return "a version name lies outside the string table", None
+            end = table.find(b"\0", name_at)
+            if end < 0: return "a version name is not terminated", None
+            name = table[name_at:end]
+            v = release_version(name[6:].decode("latin-1"), 3) if name.startswith(b"GLIBC_") else None
+            if v is not None and (best is None or not version_le(v, best)): best = v
+            if j < cnt - 1:
+                if anext == 0: return "a version-needs aux chain ends early", None
+                a += anext
+        if i < num - 1:
+            if nxt == 0: return "the version-needs chain ends early", None
+            at += nxt
+    return None, best
 
 
 def elf_dynamic_refusal(b, triple):
@@ -326,6 +398,256 @@ def v12_declared_text(ext):
     if g is not None and (len(g.encode()) > 4096 or any(
             unicodedata.category(ch) == "Cf" or (unicodedata.category(ch) == "Cc" and ch != "\n") for ch in g)):
         return "upgrade_guidance: not plain text (LF allowed) of at most 4096 bytes"
+    return None
+
+
+# ---------------------------------------------------------------- SEAM-16 V9 (step 8, plugin/provider; reference v11)
+# The packed ReleaseDescriptor (SEAM-17 §3.16.2) against the accepted subset the SEAM-17 owner ruled for admission
+# (7 November 2026), written from that ruling and SEAM-17 §3.16.2/§3.16.8, never from nv_stx_mgmt_api::pcfg (the code
+# under test). Subcodes (SEAM-16 §3.6 V9): `descriptor_invalid` and `schema_digest_mismatch`. SEAM-19 §3.14 `config`:
+# `schema_sha256` is the packed descriptor's `schema_digest` as bare hex; SEAM-17 §3.16.2: that digest is SHA-256 over
+# JCS(`scopes`). The lint runs completely before either digest comparison.
+DESC_MAX_BYTES = 256 * 1024          # SEAM-17 §3.16.8 descriptor size
+DESC_MAX_DEPTH = 16                  # §3.16.8 schema nesting depth (a scope's root node is level 1)
+DESC_MAX_NODES = 512                 # §3.16.8 fields per descriptor bounds the schema nodes
+DESC_MAX_STRING = 65536              # §3.16.8 string maxLength ceiling
+DESC_MAX_ITEMS = 4096                # §3.16.8 array maxItems ceiling
+DESC_MAX_ENUM = 64
+DESC_MAX_TEXT = 1024
+DESC_DIALECT = "https://json-schema.org/draft/2020-12/schema"
+CONFIG_SCOPES = ("system", "tenant_installation", "namespace_provider", "bucket_binding")  # §3.16.2 ConfigScope order
+DESC_KEYS = {"descriptor_version", "schema_version", "schema_digest", "package_id", "required_features", "scopes",
+             "fields", "callbacks", "configless"}
+PROP_RE = re.compile(r"[a-z][a-z0-9_]{0,63}")
+HEX64_RE = re.compile(r"[0-9a-f]{64}")
+# the invisible format characters a title or description may not carry, as an explicit list (no Unicode tables)
+INVISIBLE = [(0x00AD, 0x00AD), (0x061C, 0x061C), (0x180E, 0x180E), (0x200B, 0x200F), (0x202A, 0x202E),
+             (0x2060, 0x2064), (0x2066, 0x206F), (0xFEFF, 0xFEFF)]
+
+
+class DescInvalid(Exception):
+    pass
+
+
+def packed_descriptor(schema=None, configless=True, package_id="nv-stx-fixture", schema_digest=None):
+    """A packed descriptor with one `bucket_binding` scope; `schema_digest` defaults to the true SHA-256 of
+    JCS(scopes). The default schema is the configless empty object schema (SEAM-16 INV-EXT-45)."""
+    scopes = [{"scope": "bucket_binding",
+               "schema": {"type": "object", "additionalProperties": False} if schema is None else schema}]
+    sd = schema_digest or "sha256:" + hashlib.sha256(jcs(scopes)).hexdigest()
+    return {"descriptor_version": "1", "schema_version": "1", "schema_digest": sd, "package_id": package_id,
+            "required_features": [], "scopes": scopes, "fields": [], "callbacks": [], "configless": configless}
+
+
+def _uint(v):
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
+def _desc_text_ok(s):
+    def bad(c):
+        o = ord(c)
+        return o <= 0x1F or 0x7F <= o <= 0x9F or any(a <= o <= b for a, b in INVISIBLE)  # Cc, then the list
+    return isinstance(s, str) and len(s.encode()) <= DESC_MAX_TEXT and not any(bad(c) for c in s)
+
+
+def _desc_keys(obj, allowed, required, at):
+    extra = sorted(set(obj) - set(allowed))
+    if extra: raise DescInvalid(f"{at}: keyword or member {extra[0]!r} is outside the accepted subset")
+    missing = [k for k in required if k not in obj]
+    if missing: raise DescInvalid(f"{at}: {missing[0]} is required")
+
+
+def _desc_node(v, at, depth, root, count):
+    if depth > DESC_MAX_DEPTH: raise DescInvalid(f"{at}: deeper than {DESC_MAX_DEPTH} levels")
+    count[0] += 1
+    if count[0] > DESC_MAX_NODES: raise DescInvalid(f"more than {DESC_MAX_NODES} schema nodes")
+    if not isinstance(v, dict): raise DescInvalid(f"{at}: a schema node must be an object")
+    if "$schema" in v and (not root or v["$schema"] != DESC_DIALECT):
+        raise DescInvalid(f"{at}.$schema: only the 2020-12 dialect, on a scope's root")
+    for t in ("title", "description"):
+        if t in v and not _desc_text_ok(v[t]): raise DescInvalid(f"{at}.{t}: not plain text")
+    common = ["type", "title", "description", "$schema"]
+    ty = v.get("type")
+    def uint_of(k):
+        if k not in v: return None
+        if not _uint(v[k]): raise DescInvalid(f"{at}.{k}: not an integer")
+        return v[k]
+    def enum_of(ok):
+        if "enum" not in v: return
+        e = v["enum"]
+        if not isinstance(e, list) or not 1 <= len(e) <= DESC_MAX_ENUM: raise DescInvalid(f"{at}.enum: bad")
+        for i, x in enumerate(e):
+            if not ok(x) or x in e[:i]: raise DescInvalid(f"{at}.enum: a value of another type, or a duplicate")
+    if ty == "object":
+        _desc_keys(v, common + ["properties", "required", "additionalProperties"], ["additionalProperties"], at)
+        if v["additionalProperties"] is not False: raise DescInvalid(f"{at}.additionalProperties: only false")
+        props = v.get("properties", {})
+        if not isinstance(props, dict): raise DescInvalid(f"{at}.properties: not an object")
+        for name, child in sorted(props.items()):
+            if not PROP_RE.fullmatch(name): raise DescInvalid(f"{at}.properties: a property name outside the grammar")
+            _desc_node(child, f"{at}.properties.{name}", depth + 1, False, count)
+        if "required" in v:
+            req = v["required"]
+            if not isinstance(req, list): raise DescInvalid(f"{at}.required: not an array")
+            for i, n in enumerate(req):
+                if not isinstance(n, str) or n not in props: raise DescInvalid(f"{at}.required: names no property")
+                if n in req[:i]: raise DescInvalid(f"{at}.required: a duplicate entry")
+    elif ty == "string":
+        _desc_keys(v, common + ["maxLength", "minLength", "enum"], ["maxLength"], at)
+        mx = uint_of("maxLength")
+        if mx > DESC_MAX_STRING: raise DescInvalid(f"{at}.maxLength: above {DESC_MAX_STRING}")
+        mn = uint_of("minLength")
+        if mn is not None and mn > mx: raise DescInvalid(f"{at}.minLength: above maxLength")
+        enum_of(lambda x: isinstance(x, str))
+    elif ty == "integer":
+        _desc_keys(v, common + ["minimum", "maximum", "enum"], [], at)
+        lo, hi = uint_of("minimum"), uint_of("maximum")
+        if lo is not None and hi is not None and lo > hi: raise DescInvalid(f"{at}: minimum above maximum")
+        enum_of(_uint)
+    elif ty == "boolean":
+        _desc_keys(v, common, [], at)
+    elif ty == "array":
+        _desc_keys(v, common + ["items", "maxItems", "minItems"], ["items", "maxItems"], at)
+        mx = uint_of("maxItems")
+        if mx > DESC_MAX_ITEMS: raise DescInvalid(f"{at}.maxItems: above {DESC_MAX_ITEMS}")
+        mn = uint_of("minItems")
+        if mn is not None and mn > mx: raise DescInvalid(f"{at}.minItems: above maxItems")
+        _desc_node(v["items"], f"{at}.items", depth + 1, False, count)
+    else:
+        raise DescInvalid(f"{at}.type: missing, or not one of object, string, integer, boolean, array")
+
+
+def v9_descriptor(m, decoded):
+    """None, or why SEAM-16 §3.6 V9 refuses the packed descriptor at `config.descriptor_path` ("subcode: detail")."""
+    path = m["config"]["descriptor_path"]
+    b = decoded.get(path, (None, None))[1]
+    if b is None or len(b) > DESC_MAX_BYTES:
+        return f"descriptor_invalid: {path}: missing, or larger than {DESC_MAX_BYTES} bytes"
+    try:
+        d = ijson_loads(b)
+    except (ValueError, UnicodeDecodeError) as e:
+        return f"descriptor_invalid: {path} is not I-JSON: {e}"
+    try:
+        if not isinstance(d, dict): raise DescInvalid("not a JSON object")
+        if "release_id" in d or "artifact_digest" in d: raise DescInvalid("release_id or artifact_digest (packed form)")
+        _desc_keys(d, DESC_KEYS, sorted(DESC_KEYS - {"package_id"}), "descriptor")
+        if d["descriptor_version"] != "1": raise DescInvalid("descriptor_version: only \"1\"")
+        sv = d["schema_version"]
+        if not isinstance(sv, str) or not 1 <= len(sv) <= 64 or not all(0x20 <= ord(c) <= 0x7E for c in sv):
+            raise DescInvalid("schema_version: not 1-64 printable ASCII bytes")
+        sd = d["schema_digest"]
+        if not isinstance(sd, str) or not sd.startswith("sha256:") or not HEX64_RE.fullmatch(sd[7:]):
+            raise DescInvalid("schema_digest: not sha256: and 64 lowercase hex")
+        if "package_id" in d and d["package_id"] != m["name"]:
+            raise DescInvalid("package_id: not the artifact manifest's name")
+        for k in ("required_features", "fields", "callbacks"):
+            if d[k] != []: raise DescInvalid(f"{k}: only [] is accepted")
+        if not isinstance(d["configless"], bool): raise DescInvalid("configless: not a boolean")
+        scopes = d["scopes"]
+        if not isinstance(scopes, list) or not 1 <= len(scopes) <= len(CONFIG_SCOPES):
+            raise DescInvalid("scopes: not an array of 1-4 entries")
+        last, count = -1, [0]
+        for i, s in enumerate(scopes):
+            at = f"scopes[{i}]"
+            if not isinstance(s, dict): raise DescInvalid(f"{at}: not an object")
+            _desc_keys(s, ["scope", "schema"], ["scope", "schema"], at)
+            if s["scope"] not in CONFIG_SCOPES: raise DescInvalid(f"{at}.scope: not a ConfigScope")
+            pos = CONFIG_SCOPES.index(s["scope"])
+            if pos <= last: raise DescInvalid(f"{at}.scope: out of declaration order, or a duplicate")
+            last = pos
+            # SEAM-16 INV-EXT-45: a configless descriptor carries only the empty object schema
+            if d["configless"] and jcs(s["schema"]) != b'{"additionalProperties":false,"type":"object"}':
+                raise DescInvalid(f"{at}.schema: a configless descriptor carries only the empty object schema")
+            _desc_node(s["schema"], f"{at}.schema", 1, True, count)
+    except DescInvalid as e:
+        return f"descriptor_invalid: {e}"
+    declared = d["schema_digest"][len("sha256:"):]
+    if declared != m["config"]["schema_sha256"]:
+        return "schema_digest_mismatch: the descriptor's schema_digest is not the manifest's config.schema_sha256"
+    if hashlib.sha256(jcs(d["scopes"])).hexdigest() != declared:
+        return "schema_digest_mismatch: schema_digest is not the SHA-256 of the canonical (JCS) scopes"
+    return None
+
+
+# ---------------------------------------------------------------- SEAM-16 V10's authority half and V11 (step 8)
+# Written from SEAM-16 §3.6 (V10, V11 rows), §3.14.1 (the registry, read from its committed JSON) and §3.30 (the
+# sandbox maxima, the interim stand-in for SEAM-21's resource ceilings under OD-EXT-34 (a)), never from
+# nv_stx_package::extension::ceilings. A ceilings file (`ceilings-*.json`) is {node: {capabilities: {class: [names]},
+# worker: {...}}, tenant?: same shape, system_qualified_native: [sha256]}; a run's `ceilings: "none"` passes none.
+SANDBOX_MAXIMA = {"memory_bytes": 256 << 20, "cpu_milli": 1000, "pids": 32, "fds": 64, "scratch_bytes": 64 << 20,
+                  "output_ratio": 8000}  # SEAM-16 §3.30: 256 MiB / 1 CPU / 32 / 64 / 64 MiB; output ratio 8 (permille)
+
+
+def registry_resolve(name):
+    """The registry entry `name` resolves to: the name itself, or `<family>:<parameter>` of a parameterised entry
+    whose closed set (if any) holds the parameter; None for anything else."""
+    family, colon, param = name.partition(":")
+    e = next((c for c in CAPABILITY_REGISTRY["capabilities"] if c["name"] == family), None)
+    if e is None: return None
+    p = e.get("parameters")
+    if p is None: return e if not colon else None
+    if not colon or not param: return None
+    return e if p.get("values") is None or param in p["values"] else None
+
+
+def interim_node_ceilings():
+    caps = {}
+    for c in CAPABILITY_REGISTRY["capabilities"]:
+        for cls in c["classes"]: caps.setdefault(cls, set()).add(c["name"])
+    return {"node": {"capabilities": {k: sorted(v) for k, v in sorted(caps.items())}, "worker": dict(SANDBOX_MAXIMA)},
+            "system_qualified_native": []}
+
+
+def effective_ceiling(ceilings, authority):
+    node = ceilings["node"]
+    if authority == "node": return node
+    t = ceilings.get("tenant")
+    if t is None: return None
+    # SEAM-16 INV-EXT-14: the tenant's ceiling only narrows the node's (node ∩ tenant)
+    caps = {cls: sorted(set(names) & set(t["capabilities"][cls]))
+            for cls, names in node["capabilities"].items() if cls in t["capabilities"]}
+    return {"capabilities": caps, "worker": {k: min(v, t["worker"][k]) for k, v in node["worker"].items()}}
+
+
+def v10_authority(ext, authority, ceilings):
+    """None, or why V10's authority half refuses ("class_not_permitted: ...", SEAM-16 owner ruling, 7 November 2026):
+    under tenant authority a privileged class, an unsafe exception, or a native dependency the node has not
+    system-qualified. A privileged capability is V11's (the tenant ceiling excludes it)."""
+    if authority == "node": return None
+    if ext["class"] != "bucket-plugin": return f"class_not_permitted: class {ext['class']} is privileged"
+    if not ext["unsafe_inventory"]["forbid_unsafe"]: return "class_not_permitted: an unsafe exception"
+    qualified = set(ceilings["system_qualified_native"]) if ceilings else set()
+    for d in ext.get("native_dependencies", []):
+        if d["sha256"] not in qualified: return f"class_not_permitted: native dependency {d['name']} is not system-qualified"
+    return None
+
+
+def v11_ceilings(m, ext, authority, ceilings):
+    """None, or why V11 refuses ("capability_ceiling: ..." or "resource_ceiling: ...")."""
+    if ceilings is None: return "capability_ceiling: no ceilings were supplied (fail closed)"
+    eff = effective_ceiling(ceilings, authority)
+    if eff is None: return "capability_ceiling: tenant authority without a tenant ceiling (fail closed)"
+    cls = ext["class"]
+    for c in ext.get("capabilities", []):
+        e = registry_resolve(c["name"])
+        if e is None: return f"capability_ceiling: {c['name']} is not in the capability registry"
+        if e["version"] != c["version"]: return f"capability_ceiling: {c['name']} version {c['version']} is not registered"
+        if cls not in e["classes"]: return f"capability_ceiling: {c['name']} is not admissible for {cls}"
+        # §3.14.1 "never via tenant approval": the tenant ceiling excludes a privileged capability, whatever it lists
+        if authority == "tenant" and e["privileged"]:
+            return f"capability_ceiling: {c['name']} is privileged: the tenant ceiling excludes it"
+        if e["name"] not in eff["capabilities"].get(cls, []):
+            return f"capability_ceiling: {c['name']} is outside the installing authority's ceiling"
+    if cls != "bucket-plugin": return None
+    wr = ext.get("worker_resources")
+    if wr is None: return "resource_ceiling: a bucket plugin without worker_resources"
+    mx = eff["worker"]
+    for what, got, cap in (("resources.memory_bytes", m["resources"]["memory_bytes"], mx["memory_bytes"]),
+                           ("resources.cpu_milli", m["resources"]["cpu_milli"], mx["cpu_milli"]),
+                           ("worker_resources.pids", wr["pids"], mx["pids"]), ("worker_resources.fds", wr["fds"], mx["fds"]),
+                           ("worker_resources.scratch_bytes", wr["scratch_bytes"], mx["scratch_bytes"]),
+                           ("worker_resources.output_ratio", wr["output_ratio"], mx["output_ratio"])):
+        if got > cap: return f"resource_ceiling: {what} {got} is above the ceiling {cap}"
     return None
 
 
@@ -769,7 +1091,11 @@ def _sig_ok(key, msg, sig):
     return ed25519_verify(b64d(key["public_key"]), msg, sig)
 
 
-def verify(blob, mode, policy=None, platform=None, now=NOW, expected_digest=None):
+def verify(blob, mode, policy=None, platform=None, now=NOW, expected_digest=None, authority="node", ceilings=None,
+           release_abis=None):
+    """`authority` is "node" or "tenant"; `ceilings` the parsed ceilings file, or None (every plugin is refused).
+    v12: `release_abis` None is the installed-host basis (step 6 reads the platform's installed_abis); otherwise the
+    platform release's host ABIs, which step 6 reads instead (staging, ruling R2)."""
     prod = mode == "production"
     if prod and policy is None: raise ValueError("production needs a policy")
     # ---- step 2: container layout, manifest bytes, payload bounds
@@ -933,29 +1259,53 @@ def verify(blob, mode, policy=None, platform=None, now=NOW, expected_digest=None
             matched.append("elf_machine")
             if b[4] != 2 or b[5] != 1 or struct.unpack_from("<H", b, 18)[0] != machine:  # keyed by the triple (0.16)
                 raise Reject("DEP_TARGET_MISMATCH", 5, f"{e['path']} is not an {arch} ELF64 LE executable")
+    # WP-D0-02 (XO ruling, 7 November 2026): the GLIBC versions each ELF entrypoint needs (DT_VERNEED) are at most the
+    # node's glibc, the manifest's glibc_max and its build record's binary.glibc_max ("" = none needed)
+    rec_glibc = {r["entrypoint"]: rec["binary"]["glibc_max"] for r, rec in zip(m["build"]["records"], records)}
+    for e in eps.values():
+        b = decoded[e["path"]][1]
+        if b[:4] != b"\x7fELF": continue
+        why, need = glibc_need(b)
+        if why: raise Reject("DEP_TARGET_MISMATCH", 5, f"{e['path']}: {why}")
+        if need is None: continue
+        shown = "GLIBC_" + ".".join(str(x) for x in need)
+        if not version_le(need, node_glibc):
+            raise Reject("DEP_TARGET_MISMATCH", 5, f"{e['path']} needs {shown}, above the node's glibc")
+        if not version_le(need, glibc_max):
+            raise Reject("DEP_TARGET_MISMATCH", 5, f"{e['path']} needs {shown}, above the manifest's glibc_max")
+        if e["name"] in rec_glibc:
+            rg = rec_glibc[e["name"]]
+            rv = release_version(rg[len("GLIBC_"):], 3) if rg.startswith("GLIBC_") else None
+            if rv is None or not version_le(need, rv):
+                raise Reject("DEP_TARGET_MISMATCH", 5, f"{e['path']} needs {shown}, above its build record's glibc_max")
     # ---- step 6: ABI; step 7: dependencies
+    abis = pf["installed_abis"] if release_abis is None else release_abis  # v12: the run's ABI basis
     for k, v in m["abi"].items():
-        if v not in pf["installed_abis"].get(k, []): raise Reject("DEP_ABI_INCOMPATIBLE", 6, f"abi {k} {v}")
+        if v not in abis.get(k, []): raise Reject("DEP_ABI_INCOMPATIBLE", 6, f"abi {k} {v}")
     for d in m["dependencies"]:
         if d["artifact_digest"] not in pf["installed_dependencies"]: raise Reject("DEP_DEPENDENCY_MISSING", 7, d["name"])
-    # ---- step 8 (reference subset). plugin/provider: SEAM-16 0.11 §3.6.1 V8's byte rules (v9), then V10's consistency
-    # half, then V12; V9, V11 and V10's authority half are not implemented here (REFERENCE_UNSUPPORTED). §3.6 runs V9
-    # before V10 too: landing V9 must re-check every plugin-* golden (its verdict may move to the earlier check).
-    # Others: privileges and the staging budget
+    # ---- step 8. plugin/provider: SEAM-16 §3.6 in order: V8's byte rules (§3.6.1, v9), V9 (the descriptor, v11),
+    # V10's consistency half, V10's authority half (v11), V11 (v11), V12. These are a plugin's or provider's privilege
+    # ceiling; other kinds: non-empty privileges are refused. Then, for every kind, `.path` units and the staging budget
+    is_ext = m["artifact_kind"] in ("plugin", "provider")
     if v8_applies(m):
         why = v8_byte_rules(m, decoded)
         if why: raise Reject("EXT_PACKAGE_REJECTED", 8, why)
-    if m["artifact_kind"] in ("plugin", "provider"):
+    if is_ext:
+        why = v9_descriptor(m, decoded)
+        if why: raise Reject("EXT_PACKAGE_REJECTED", 8, why)
         why = v10_consistency(m) or v10_cross_field(m["extension"])  # SEAM-19 0.18: + the 0.9 cross-field rules
         if why: raise Reject("EXT_PACKAGE_REJECTED", 8, f"manifest_inconsistent: {why}")
+        why = v10_authority(m["extension"], authority, ceilings) or v11_ceilings(m, m["extension"], authority, ceilings)
+        if why: raise Reject("EXT_PACKAGE_REJECTED", 8, why)
         why = v12_errors(m["extension"])
         if why: raise Reject("EXT_PACKAGE_REJECTED", 8, f"error_declaration_invalid: {why}")
         why = v12_declared_text(m["extension"])
         if why: raise Reject("EXT_PACKAGE_REJECTED", 8, f"declared_text_invalid: {why}")
-        raise Reject("REFERENCE_UNSUPPORTED", 8, "SEAM-16 V9, V11 and V10's authority half are not implemented by this reference")
     if m["artifact_kind"] != "core" and any(u["unit"].endswith(".path") for u in m.get("units", [])):
         raise Reject("DEP_PRIVILEGE_EXCEEDED", 8, "a .path trigger unit is beyond this kind's ceiling (0.9, INV-DEP-49)")
-    if m["privileges"] != {}: raise Reject("DEP_PRIVILEGE_EXCEEDED", 8, "non-empty privileges (ceiling table not in the reference)")
+    if not is_ext and m["privileges"] != {}:
+        raise Reject("DEP_PRIVILEGE_EXCEEDED", 8, "non-empty privileges (ceiling table not in the reference)")
     if m["total_size_bytes"] > pf["staging_budget_bytes"]: raise Reject("DEP_PRESET_UNFIT", 8, "staging budget")
     # ---- step 9: source-only content and scripts
     for f in files:
@@ -1055,6 +1405,7 @@ BUILD_RECORD_SCHEMA = load_schema("schemas/workspace/build-record.v1.schema.json
 # SEAM-16 0.9 §3.4.2 (`extension` and `$defs/privileges`) and §3.9.1 (the hook catalogue V10 reads)
 EXT_SCHEMA = load_schema("schemas/records/ext-package-manifest.v1.schema.json")
 HOOK_CATALOGUE = load_schema("schemas/records/ext-hook-catalogue.v1.json")
+CAPABILITY_REGISTRY = load_schema("schemas/records/ext-capability-registry.v1.json")  # SEAM-16 §3.14.1 (v11)
 
 
 # ---------------------------------------------------------------- fixture construction
@@ -1094,6 +1445,17 @@ PLATFORM = {"note": "fixture card facts modelled on fsp01 (BF3 B3220, Ubuntu 24.
             "glibc": "2.39", "kernel": "6.8", "os": "ubuntu-24.04", "bsp": "BF-BSP-4.16.0", "doca": "3.5.0",
             "card": "bf3-b3220", "installed_abis": {"mgmt_api": ["1.0"], "supervisor": ["1.0"]},
             "installed_dependencies": [], "staging_budget_bytes": 2147483648}
+# v12 (ruling R2): the host ABIs the nv-stx release defines, the staging basis, written from the seam text and never from
+# the Rust constants it checks: mgmt_api is SEAM-17 §5's management API ABI "1.0"; worker_rpc is SEAM-16 §3.4.2's abi
+# row, "<rpc_version>.0" while nvwk has one version (nvwk/1 => "1.0")
+PLATFORM_RELEASE_ABIS = {"mgmt_api": ["1.0"], "worker_rpc": ["1.0"]}
+ABIS_PLATFORM_RELEASE_FILE = "abis-platform-release.json"
+# v12: the card fixture with a worker host (nv-stx-storage and the extension host) installed, so its installed basis
+# carries worker_rpc too; every other fact is the card fixture's
+WORKER_HOST_PLATFORM_FILE = "platform-fixture-worker-host.json"
+WORKER_HOST_PLATFORM = dict(PLATFORM, note="the card fixture with a worker host installed (installed_abis gains "
+                            "worker_rpc 1.0); not a measurement",
+                            installed_abis=dict(PLATFORM["installed_abis"], worker_rpc=["1.0"]))
 # SEAM-19 0.16 §3.28 (CT-DEP-71): generic-host nodes (no card, no BSP, no DOCA), selected by a run's "platform" key
 GENERIC_PLATFORMS = {
     "platform-generic-x86_64-nvme.json": {
@@ -1142,9 +1504,10 @@ def elf_stub(machine=183, text=b"nv-stx fixture entrypoint\n"):
     return bytes(h) + text
 
 
-def elf_stub_dyn(needed, interp=INTERP_OK + b"\0", strtab_vaddr=None, machine=183):
+def elf_stub_dyn(needed, interp=INTERP_OK + b"\0", strtab_vaddr=None, machine=183, verneed=None):
     """An ELF64 LE (AArch64 unless `machine` says otherwise) with PT_LOAD over the file, PT_INTERP and PT_DYNAMIC
-    (DT_NEEDED, DT_STRTAB, DT_STRSZ): the layout of a real dynamic entrypoint, small. vaddr = file offset."""
+    (DT_NEEDED, DT_STRTAB, DT_STRSZ): the layout of a real dynamic entrypoint, small. vaddr = file offset. `verneed`,
+    [(file, [version names])], adds a .gnu.version_r table and DT_VERNEED/DT_VERNEEDNUM (WP-D0-02 step 5)."""
     nph = 3 if interp is not None else 2
     b = bytearray(64 + nph * 56)
     b[0:4] = b"\x7fELF"; b[4] = 2; b[5] = 1; b[6] = 1
@@ -1156,11 +1519,24 @@ def elf_stub_dyn(needed, interp=INTERP_OK + b"\0", strtab_vaddr=None, machine=18
     offs = []
     for n in needed:
         offs.append(len(b) - strtab_off); b += n.encode() + b"\0"
+    vn_strs = []
+    for f, names in verneed or []:
+        fo = len(b) - strtab_off; b += f.encode() + b"\0"
+        no = []
+        for n in names: no.append(len(b) - strtab_off); b += n.encode() + b"\0"
+        vn_strs.append((fo, no))
     strsz = len(b) - strtab_off
     b += bytes((-len(b)) % 8)
+    vn_off = len(b)
+    for i, (fo, no) in enumerate(vn_strs):
+        last = i == len(vn_strs) - 1
+        b += struct.pack("<HHIII", 1, len(no), fo, 16, 0 if last else 16 + 16 * len(no))
+        for j, o in enumerate(no):
+            b += struct.pack("<IHHII", 0, 0, 2 + j, o, 0 if j == len(no) - 1 else 16)
     dyn_off = len(b)
     for o in offs: b += struct.pack("<QQ", 1, o)
     b += struct.pack("<QQ", 5, strtab_off if strtab_vaddr is None else strtab_vaddr) + struct.pack("<QQ", 10, strsz)
+    if verneed: b += struct.pack("<QQ", DT_VERNEED, vn_off) + struct.pack("<QQ", DT_VERNEEDNUM, len(vn_strs))
     b += struct.pack("<QQ", 0, 0)
     dyn_len = len(b) - dyn_off
     b += b"nv-stx dynamic fixture entrypoint\n"
@@ -1202,6 +1578,8 @@ class Art:
         self.sign = kw.get("sign", False)
         self.provenance = kw.get("provenance", False)
         self.release_mutator = kw.get("release_mutator", None)
+        # the bytes at config.descriptor_path; a plugin carries a packed release descriptor instead (v11, V9)
+        self.config = kw.get("config", jcs({"type": "object", "additionalProperties": False}))
 
     def files(self):
         rec = self.record if self.record is not None else build_record(self.ep)
@@ -1209,7 +1587,7 @@ class Art:
         if self.record is not NO_RECORD:  # a debug-tool carries no build record (SEAM-19 0.11 §3.14)
             out.append(("share/build-record.nv-stxctl-fixture.json", rec, "0444", False))
         out += [("share/sbom.cdx.json", jcs({"bomFormat": "CycloneDX", "specVersion": "1.6", "components": []}), "0444", False),
-                ("share/config.schema.json", jcs({"type": "object", "additionalProperties": False}), "0444", False)]
+                ("share/config.schema.json", self.config, "0444", False)]
         return out + self.files_extra
 
     def manifest(self, stored):
@@ -1230,7 +1608,7 @@ class Art:
              "files": files, "dependencies": [], "privileges": {},
              "resources": {"memory_bytes": 16 << 20, "memlock_bytes": 0, "cpu_milli": 100, "hugepages_2m": 0, "disk_bytes": 0},
              "config": {"descriptor_path": "share/config.schema.json",
-                        "schema_sha256": hashlib.sha256(jcs({"type": "object", "additionalProperties": False})).hexdigest()},
+                        "schema_sha256": hashlib.sha256(self.config).hexdigest()},
              "build": {"source_revision": REV, "source_tree_sha256": TREE, "lockfile_sha256": LOCK, "toolchain_rustc": RUSTC,
                        "records": [{"entrypoint": "nv-stxctl-fixture", "path": "share/build-record.nv-stxctl-fixture.json"}]},
              "sbom": {"path": "share/sbom.cdx.json", "format": "cyclonedx-json"},
@@ -1616,6 +1994,21 @@ def cases():
     for name, desc, ep, runs in (
             ("dynamic-entrypoint", "a dynamic entrypoint: libc, libgcc_s, the aarch64 glibc loader (accepted)",
              elf_stub_dyn(["libc.so.6", "libgcc_s.so.1"]), [ok]),
+            # WP-D0-02 (XO ruling, 7 November 2026): step 5 reads the GLIBC versions the entrypoint needs (DT_VERNEED).
+            # ALLOW: needs at most GLIBC_2.34 (= its build record, below the manifest's 2.35 and the card's 2.39);
+            # GLIBC_PRIVATE and GCC_3.0 are not glibc release versions
+            ("glibc-need-within-target", "an entrypoint needing GLIBC_2.17 and GLIBC_2.34 (accepted)",
+             elf_stub_dyn(["libc.so.6", "libgcc_s.so.1"], verneed=[("libgcc_s.so.1", ["GCC_3.0"]),
+                                                                   ("libc.so.6", ["GLIBC_2.17", "GLIBC_2.34", "GLIBC_PRIVATE"])]),
+             [ok]),
+            # DENY: the manifest (2.35) understates a GLIBC_2.38 need; the card has 2.39, so only the need is caught
+            ("glibc-need-above-manifest", "an entrypoint needing GLIBC_2.38 under glibc_max 2.35",
+             elf_stub_dyn(["libc.so.6"], verneed=[("libc.so.6", ["GLIBC_2.17", "GLIBC_2.38"])]),
+             [dict(dev, expect="DEP_TARGET_MISMATCH", step=5)]),
+            # DENY: the build record (GLIBC_2.34) understates a GLIBC_2.35 need the manifest admits
+            ("glibc-need-above-record", "an entrypoint needing GLIBC_2.35 whose build record says GLIBC_2.34",
+             elf_stub_dyn(["libc.so.6"], verneed=[("libc.so.6", ["GLIBC_2.35"])]),
+             [dict(dev, expect="DEP_TARGET_MISMATCH", step=5)]),
             ("interpreter-needed", "the entrypoint links libpython (DT_NEEDED)",
              elf_stub_dyn(["libc.so.6", "libpython3.12.so.1.0"]), [dict(dev, expect="DEP_SOURCE_ARTIFACT_REJECTED", step=9)]),
             ("interp-custom-loader", "PT_INTERP names a loader other than /lib/ld-linux-aarch64.so.1",
@@ -1627,9 +2020,15 @@ def cases():
     # SEAM-16 V10 and V12 (step 8): a bucket plugin that passes both, then one defect per case. Every
     # EXT_PACKAGE_REJECTED run names its §3.6 `subcode`, so a V10 failure reported as V12, or V12 reported first, is
     # caught by ct_dep_11 (which refuses such a run without one)
-    def plugin(ext_edit=None, priv_edit=None, art=None, **patch):
+    def plugin(ext_edit=None, priv_edit=None, art=None, desc=None, **patch):
         # v8 (SEAM-19 0.18): a full, schema-valid and V10-consistent bucket plugin, SEAM-16's own fixture with its
-        # hand-written privileges (not computed here), plus a second error declaration the V12 cases edit
+        # hand-written privileges (not computed here), plus a second error declaration the V12 cases edit.
+        # v11: it carries the packed configless descriptor (or `desc`, a descriptor object), and config.schema_sha256
+        # is the descriptor's schema_digest (SEAM-19 §3.14 `config`), so V9 passes
+        d = packed_descriptor() if desc is None else desc
+        art = dict({"config": jcs(d)}, **(art or {}))  # an explicit art["config"] replaces the descriptor bytes
+        patch.setdefault("config", {"descriptor_path": "share/config.schema.json",
+                                    "schema_sha256": d["schema_digest"][len("sha256:"):]})
         full = load_schema("schemas/records/fixtures/ext/package-manifest/valid/bucket-plugin-full.json")
         ext, priv = full["extension"], full["privileges"]
         ext["errors"] = [{"code": "dataset.missing", "kind": "validation_failed", "retry": "no",
@@ -1641,12 +2040,32 @@ def cases():
         p = {"artifact_kind": "plugin", "execution_class": "processing-worker", "extension": ext, "privileges": priv,
              "entrypoints": lambda eps: [dict(e, kind="worker") for e in eps]}
         p.update(patch)
-        return Art(manifest_patch=p, **(art or {})).build()  # v9: `art` sets the entrypoint, files or record
+        return Art(manifest_patch=p, **art).build()  # v9: `art` sets the entrypoint, files or record
     def ext_rejected(subcode): return [dict(dev, expect="EXT_PACKAGE_REJECTED", step=8, subcode=subcode)]
     V10, V12 = ext_rejected("manifest_inconsistent"), ext_rejected("error_declaration_invalid")
     TXT = ext_rejected("declared_text_invalid")
     FLW, UND = ext_rejected("foreign_language_worker"), ext_rejected("undeclared_native_dependency")  # v9, V8
-    PASS8 = [dict(dev, expect="REFERENCE_UNSUPPORTED", step=8)]
+    # v11: every step-8 check is implemented, so a plugin that passes them all is admitted
+    PASS8 = [dict(dev, expect="ok", signature_status="not_required_development", provenance_status="unverified")]
+    TENANT = dict(dev, authority="tenant", ceilings="ceilings-tenant.json")
+    def tenant_rejected(subcode, ceilings="ceilings-tenant.json"):
+        return dict(dev, authority="tenant", ceilings=ceilings, expect="EXT_PACKAGE_REJECTED", step=8, subcode=subcode)
+    D9, AUTH = ext_rejected("descriptor_invalid"), tenant_rejected("class_not_permitted")
+    def provider_fixture(name):
+        # SEAM-16's own valid provider fixture: its extension and privileges replace the bucket plugin's
+        f = load_schema(f"schemas/records/fixtures/ext/package-manifest/valid/{name}.json")
+        def ext(e): e.clear(); e.update(f["extension"])
+        def priv(p): p.clear(); p.update(f["privileges"])
+        return dict(ext_edit=ext, priv_edit=priv, artifact_kind=f["artifact_kind"], execution_class=f["execution_class"],
+                    entrypoints=lambda eps: [dict(e, kind="service") for e in eps])
+    DIG, CAP, RES = ext_rejected("schema_digest_mismatch"), ext_rejected("capability_ceiling"), ext_rejected("resource_ceiling")
+    def add_capability(name, version="1"):
+        def ext(e): e["capabilities"].append({"name": name, "version": version, "reason": "fixture"})
+        def priv(p): p.update(capabilities=sorted(set(p["capabilities"]) | {name}))
+        return ext, priv
+    def string_field(**extra):
+        return {"type": "object", "additionalProperties": False,
+                "properties": {"label": dict({"type": "string", "maxLength": 64}, **extra)}}
     def native(name, soname):
         return lambda e: e.update(native_dependencies=[{"name": name, "soname": soname, "version": "1.0.0",
                                                         "sha256": "ab" * 32, "qualification_ref": "fixture-qualification"}])
@@ -1658,9 +2077,55 @@ def cases():
         return lambda e: next(f for f in e["failure_modes"] if f["hook"] == name).update(
             on_timeout=policy, on_error=policy, on_crash=policy)
     for name, desc, a, runs in (
-            ("plugin-v10-v12-pass", "a bucket plugin whose V10 consistency and V12 declarations pass; V8, V9 and V11 are not"
-             " implemented, so step 8 still refuses (REFERENCE_UNSUPPORTED)", plugin(),
-             [dict(dev, expect="REFERENCE_UNSUPPORTED", step=8)]),
+            ("plugin-v10-v12-pass", "a bucket plugin that passes every step-8 check (v11): admitted under node authority "
+             "and under tenant authority with a tenant ceiling equal to the node's; refused with no ceilings, and under "
+             "tenant authority without a tenant ceiling (capability_ceiling, fail closed)", plugin(),
+             PASS8 + [dict(PASS8[0], **TENANT), dict(dev, ceilings="none", expect="EXT_PACKAGE_REJECTED", step=8,
+                                                     subcode="capability_ceiling"),
+                      tenant_rejected("capability_ceiling", ceilings="ceilings-node.json")]),
+            # v11: V9, the packed descriptor (SEAM-17 §3.16.2) against the admission subset
+            ("plugin-v9-schema-sha256-mismatch", "config.schema_sha256 is not the descriptor's schema_digest",
+             plugin(config=lambda c: dict(c, schema_sha256="00" * 32)), DIG),
+            ("plugin-v9-scopes-digest-mismatch", "the descriptor's schema_digest (which the manifest repeats) is not "
+             "the SHA-256 of JCS(scopes)", plugin(desc=packed_descriptor(schema_digest="sha256:" + "ab" * 32)), DIG),
+            ("plugin-v9-subset-pass", "a non-configless descriptor inside the subset (one bounded string): passes V9",
+             plugin(desc=packed_descriptor(string_field(), configless=False)), PASS8),
+            ("plugin-v9-pattern", "the same descriptor with a `pattern` keyword (regular expressions are refused)",
+             plugin(desc=packed_descriptor(string_field(pattern="^a+$"), configless=False)), D9),
+            ("plugin-v9-ref", "the same descriptor with a `$ref`",
+             plugin(desc=packed_descriptor(string_field(**{"$ref": "#/x"}), configless=False)), D9),
+            ("plugin-v9-unknown-keyword", "the same descriptor with an unknown keyword",
+             plugin(desc=packed_descriptor(string_field(**{"x-nv-stx-step": 1}), configless=False)), D9),
+            ("plugin-v9-not-a-descriptor", "the configless schema itself where the packed descriptor belongs",
+             plugin(art={"config": jcs({"type": "object", "additionalProperties": False})}, desc=packed_descriptor()), D9),
+            # v11: V11, the capability and resource ceilings (registry §3.14.1; interim maxima §3.30, OD-EXT-34 (a))
+            ("plugin-v11-unknown-capability", "a capability the registry does not list",
+             plugin(ext_edit=add_capability("source.teleport")[0], priv_edit=add_capability("source.teleport")[1]), CAP),
+            ("plugin-v11-capability-version", "a registered capability at a version the registry does not have",
+             plugin(ext_edit=lambda e: e["capabilities"][0].update(version="2")), CAP),
+            ("plugin-v11-pids-33", "worker_resources.pids 33, one above the sandbox maximum 32",
+             plugin(ext_edit=lambda e: e["worker_resources"].update(pids=33)), RES),
+            ("plugin-v11-pids-32", "worker_resources.pids 32, at the sandbox maximum: admitted",
+             plugin(ext_edit=lambda e: e["worker_resources"].update(pids=32)), PASS8),
+            ("plugin-v11-memory", "resources.memory_bytes one above 256 MiB",
+             plugin(resources=lambda r: dict(r, memory_bytes=(256 << 20) + 1)), RES),
+            ("plugin-v11-tenant-narrowed", "the tenant's own ceiling lacks source.read: admitted for the node, refused "
+             "for the tenant (node ∩ tenant)", plugin(),
+             PASS8 + [tenant_rejected("capability_ceiling", ceilings="ceilings-tenant-narrow.json")]),
+            # v11: V10's authority half (class_not_permitted) and V11's tenant exclusion of privileged capabilities
+            ("plugin-tenant-privileged-capability", "native.map-window (never via tenant approval): admitted for the "
+             "node, refused for the tenant by V11 (the tenant ceiling excludes it)",
+             plugin(ext_edit=add_capability("native.map-window")[0], priv_edit=add_capability("native.map-window")[1]),
+             PASS8 + [tenant_rejected("capability_ceiling")]),
+            ("plugin-tenant-privileged-class", "a data-path-provider (a privileged class): admitted for the node, "
+             "refused for the tenant", plugin(**provider_fixture("data-path-provider-static")), PASS8 + [AUTH]),
+            ("plugin-tenant-unsafe-exception", "an unsafe exception: admitted for the node, refused for the tenant",
+             plugin(ext_edit=lambda e: e["unsafe_inventory"].update(forbid_unsafe=False),
+                    priv_edit=lambda p: p.update(unsafe_exception=True)), PASS8 + [AUTH]),
+            ("plugin-tenant-native-unqualified", "a declared native dependency: admitted for the node, refused for the "
+             "tenant until the node has system-qualified it",
+             plugin(ext_edit=native("libfoo", "libfoo.so.1")),
+             PASS8 + [AUTH, dict(PASS8[0], authority="tenant", ceilings="ceilings-tenant-qualified.json")]),
             ("plugin-no-extension", "a plugin artifact without an extension object", plugin(extension=DEL), V10),
             ("plugin-class-mismatch", "a provider whose extension.class is bucket-plugin",
              plugin(artifact_kind="provider", execution_class="data-path-provider"), V10),
@@ -1713,7 +2178,7 @@ def cases():
             ("plugin-reason-bidi-override", "a capability reason with U+202E (right-to-left override, Cf)",
              plugin(ext_edit=lambda e: e["capabilities"][0].update(reason="read the ‮candidate")), TXT),
             # v9 (SEAM-19 0.19, SEAM-16 0.11 §3.6.1, CT-EXT-83): V8's byte rules, first in step 8; each refusal paired
-            # with an acceptance that reaches the later checks (REFERENCE_UNSUPPORTED)
+            # with an acceptance that passes the later checks too (v11: admitted, `ok`)
             ("plugin-v8-no-build-record", "an entrypoint no build.records[] entry binds: not first-party Rust (a)",
              plugin(art={"record": NO_RECORD}, build=lambda b: dict(b, records=[])), FLW),
             ("plugin-v8-cxx-runtime-undeclared", "DT_NEEDED libstdc++.so.6, not declared (b)",
@@ -1737,9 +2202,37 @@ def cases():
             ("plugin-v8-data-elf", "a data/ file starting with the ELF magic (d)",
              plugin(art={"files_extra": [("data/blob.bin", elf_stub(), "0444", False)]}), FLW),
             ("plugin-v8-data-other", "a data/ file of other bytes (# without !): passes V8 (d)",
-             plugin(art={"files_extra": [("data/rules.txt", b"#rules\n", "0444", False)]}), PASS8)):
+             plugin(art={"files_extra": [("data/rules.txt", b"#rules\n", "0444", False)]}), PASS8),
+            # v12 (ruling R2; ADMIN §5.2 L196, L200): a dev0-noop-like plugin whose only abi key is worker_rpc, as
+            # `nv-stx-plugin pack` writes it. On the card fixture (no worker host installed) it stages against the
+            # platform release's host ABIs, is refused at step 6 against the installed host's, and passes that basis
+            # once a worker host is installed
+            ("plugin-worker-rpc", "a plugin declaring only abi.worker_rpc 1.0 (as pack writes it): admitted on the "
+             "platform-release basis (staging) on a node with no worker host; refused at step 6 on the installed-host "
+             "basis there (installation); admitted on the installed-host basis once a worker host is installed",
+             plugin(abi={"worker_rpc": "1.0"}),
+             [dict(PASS8[0], abi_basis="platform_release"),
+              dict(dev, expect="DEP_ABI_INCOMPATIBLE", step=6),
+              dict(PASS8[0], platform=WORKER_HOST_PLATFORM_FILE)])):
         add(name, desc, assemble(a[0]), runs, a[1])
     return out
+
+
+def ceilings_files():
+    """v11: the ceilings files runs name (`ceilings`): the interim node ceilings, and three with a tenant ceiling."""
+    node = interim_node_ceilings()
+    tenant = dict(node, tenant=node["node"])
+    narrow = dict(node, tenant={"capabilities": {c: [n for n in ns if n != "source.read"]
+                                                 for c, ns in node["node"]["capabilities"].items()},
+                                "worker": node["node"]["worker"]})
+    qualified = dict(tenant, system_qualified_native=["ab" * 32])  # the sha256 the native() fixtures declare
+    return {"ceilings-node.json": node, "ceilings-tenant.json": tenant, "ceilings-tenant-narrow.json": narrow,
+            "ceilings-tenant-qualified.json": qualified}
+
+
+def abi_files():
+    """v12: the platform release's host ABIs (the staging basis) and the card fixture with a worker host installed."""
+    return {ABIS_PLATFORM_RELEASE_FILE: PLATFORM_RELEASE_ABIS, WORKER_HOST_PLATFORM_FILE: WORKER_HOST_PLATFORM}
 
 
 def policies():
@@ -1756,8 +2249,23 @@ def run_case(blob, run, d):
             pol = load_policy(ijson_loads(f.read()))
     with open(os.path.join(d, run.get("platform", "platform-fixture.json")), "rb") as f:  # SEAM-19 0.16 CT-DEP-71
         pf = ijson_loads(f.read())
+    # v11: the installing authority (default node) and the ceilings file (default the interim node ceilings; "none"
+    # passes none, which refuses every plugin)
+    ceil_file = run.get("ceilings", "ceilings-node.json")
+    ceilings = None
+    if ceil_file != "none":
+        with open(os.path.join(d, ceil_file), "rb") as f:
+            ceilings = ijson_loads(f.read())
+    # v12: the ABI basis (default the installed host's: the platform file's installed_abis)
+    basis, release_abis = run.get("abi_basis", "installed_host"), None
+    if basis == "platform_release":
+        with open(os.path.join(d, ABIS_PLATFORM_RELEASE_FILE), "rb") as f:
+            release_abis = ijson_loads(f.read())
+    elif basis != "installed_host":
+        raise ValueError(f"unknown abi_basis {basis!r}")
     try:
-        return verify(blob, run["mode"], pol, pf, run.get("now", NOW), run.get("expected_digest"))
+        return verify(blob, run["mode"], pol, pf, run.get("now", NOW), run.get("expected_digest"),
+                      run.get("authority", "node"), ceilings, release_abis)
     except Reject as e:
         return {"expect": e.code, "step": e.step, "detail": str(e), "message": e.msg}
 
@@ -1772,6 +2280,10 @@ def generate(d):
         with open(os.path.join(d, name), "wb") as f: f.write(jcs(p) + b"\n")
     for name in VERSION_FACT_PLATFORMS:
         with open(os.path.join(d, name), "wb") as f: f.write(jcs(version_fact_platform(name)) + b"\n")
+    for name, c in ceilings_files().items():
+        with open(os.path.join(d, name), "wb") as f: f.write(jcs(c) + b"\n")
+    for name, c in abi_files().items():  # v12
+        with open(os.path.join(d, name), "wb") as f: f.write(jcs(c) + b"\n")
     with open(os.path.join(d, "policies.expect.json"), "wb") as f:
         f.write(jcs({"schema": "nv-stx.fixture.policy-expect.v1", "policies": {n: e for n, (_, e) in policies().items()}}) + b"\n")
     for name, desc, blob, runs in cases():
@@ -1817,6 +2329,12 @@ def check(d):
             got = "policy_invalid"
         runs += 1
         if got != want: fails.append(f"{name}: policy load {got}, want {want}")
+    for name, c in ceilings_files().items():  # v11: the ceilings files are this reference's output, byte for byte
+        with open(os.path.join(d, name), "rb") as f:
+            if f.read() != jcs(c) + b"\n": fails.append(f"{name}: differs from the reference's ceilings (regenerate)")
+    for name, c in abi_files().items():  # v12: so are the ABI-basis files
+        with open(os.path.join(d, name), "rb") as f:
+            if f.read() != jcs(c) + b"\n": fails.append(f"{name}: differs from the reference's ABI facts (regenerate)")
     names = sorted(n[:-len(".expect.json")] for n in os.listdir(d) if n.endswith(".expect.json") and n != "policies.expect.json")
     for name in names:
         with open(os.path.join(d, name + ".nvx"), "rb") as f: blob = f.read()
@@ -1922,6 +2440,38 @@ def selftest():
     except Reject:
         pass
     if read_tar(assemble([("a", b"1")])) != [("a", b"1")]: errs.append("tar round trip")
+    # v11: V9 against the subset text, and the registry resolution (independent of the Rust verifier)
+    def v9(desc, cfg=None, raw=None):
+        b = jcs(desc) if raw is None else raw
+        m = {"name": "nv-stx-fixture", "config": {"descriptor_path": "d",
+                                                  "schema_sha256": cfg or desc["schema_digest"][len("sha256:"):]}}
+        r = v9_descriptor(m, {"d": (b, b)})
+        return r.split(":", 1)[0] if r else "ok"
+    obj = lambda **p: {"type": "object", "additionalProperties": False, "properties": p}  # noqa: E731
+    for desc, want in [(packed_descriptor(), "ok"),
+                       (packed_descriptor(obj(a={"type": "string", "maxLength": 8})), "descriptor_invalid"),  # configless
+                       (packed_descriptor(obj(a={"type": "string", "maxLength": 8}), configless=False), "ok"),
+                       (packed_descriptor(obj(a={"type": "string"}), configless=False), "descriptor_invalid"),
+                       (packed_descriptor(obj(a={"type": "string", "maxLength": 65537}), configless=False), "descriptor_invalid"),
+                       (packed_descriptor(obj(a={"type": "number"}), configless=False), "descriptor_invalid"),
+                       (packed_descriptor(obj(a={"type": "boolean", "default": True}), configless=False), "descriptor_invalid"),
+                       (packed_descriptor(obj(a={"type": "integer", "enum": [True]}), configless=False), "descriptor_invalid"),
+                       (packed_descriptor(obj(A={"type": "boolean"}), configless=False), "descriptor_invalid"),
+                       (packed_descriptor(obj(a={"type": "boolean", "title": "x​y"}), configless=False), "descriptor_invalid"),
+                       (packed_descriptor(package_id="other"), "descriptor_invalid"),
+                       (dict(packed_descriptor(), release_id="r"), "descriptor_invalid"),
+                       (packed_descriptor(schema_digest="sha256:" + "0" * 64), "schema_digest_mismatch")]:
+        if v9(desc) != want: errs.append(f"v9 {jcs(desc)[:120]!r}: {v9(desc)}, want {want}")
+    deep = {"type": "boolean"}
+    for _ in range(16): deep = obj(a=deep)
+    if v9(packed_descriptor(deep, configless=False)) != "descriptor_invalid": errs.append("v9 depth 17 accepted")
+    if v9(packed_descriptor(), cfg="00" * 32) != "schema_digest_mismatch": errs.append("v9 manifest digest")
+    if v9(packed_descriptor(), raw=b'{"a":null}') != "descriptor_invalid": errs.append("v9 null accepted")
+    for name, want in [("source.read", "source.read"), ("source.read:x", None), ("egress:sink", "egress"), ("egress", None),
+                       ("egress:", None), ("mutation.propose:copy", "mutation.propose"), ("mutation.propose:move", None),
+                       ("native.map-window", "native.map-window"), ("source.teleport", None)]:
+        got = (registry_resolve(name) or {}).get("name")
+        if got != want: errs.append(f"registry_resolve({name!r}) = {got!r}, want {want!r}")
     print("selftest:", "ok" if not errs else "FAILED " + ", ".join(errs))
     return 1 if errs else 0
 

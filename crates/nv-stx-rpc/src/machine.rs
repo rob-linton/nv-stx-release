@@ -148,6 +148,16 @@ pub fn session_error_for(status: RpcStatus) -> NvStxError {
     NvStxError::builder(code).build()
 }
 
+/// How many control-event credits a receiver gathers before it returns them in one `STREAM_CREDIT`: half the agreed
+/// `initial_event_credits`, at least 1. §3.6 rule 9 leaves the timing to the receiver ("as it frees queue space").
+/// A receiver that holds back fewer than this many leaves its peer more than half the window, so a peer is never
+/// stalled on credits the receiver holds; a small operation's events (a 64 KiB PUT's 4 and 5) fit in the first half
+/// and cost no `STREAM_CREDIT` at all. The bound is unchanged: credits still return only for events taken.
+pub const fn credit_batch(initial_event_credits: u32) -> u32 {
+    let half = initial_event_credits / 2;
+    if half == 0 { 1 } else { half }
+}
+
 /// Reads a received SESSION_ERROR body (SEAM-08 0.4, SEAM-20 §3.22).
 fn peer_error(body: &[u8]) -> Action {
     match proto::SessionError::decode(body) {
@@ -699,6 +709,11 @@ impl Session {
             .ok_or(LocalError::NoStream)?;
         s.our_credits = s.our_credits.checked_sub(1).ok_or(LocalError::NoCredit)?;
         Ok(())
+    }
+
+    /// [`credit_batch`] of this session's agreed `initial_event_credits` (1 before Ready).
+    pub fn credit_batch(&self) -> u32 {
+        credit_batch(self.initial_credits())
     }
 
     /// Returns `events` control-event credits to the peer on `stream_id`: the STREAM_CREDIT frame to send.

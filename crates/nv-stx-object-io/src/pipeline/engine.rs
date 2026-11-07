@@ -31,15 +31,29 @@ pub struct EngineLimits {
     /// The most records of one inline manifest page (≤ [`MAX_INLINE_RECORDS`]). Below the full width it is also the
     /// most records one object may have; at the full width a larger PUT is chunked, up to [`MAX_PUT_SIZE`].
     pub max_inline_records: u32,
+    /// B4: the largest whole PUT carried inline in its version (`PutSession::begin_object`), at most
+    /// `nv_stx_metadata::value::INLINE_PAYLOAD_MAX`; 0 writes every body as records.
+    pub inline_max: u64,
 }
 
 impl EngineLimits {
-    /// The skeleton's default: 4 MiB records, 16 per page (one-page objects up to 64 MiB; chunked above).
+    /// The skeleton's default: 4 MiB records, 16 per page (one-page objects up to 64 MiB; chunked above), bodies up
+    /// to [`DEFAULT_INLINE_MAX`] inline.
     pub const DEFAULT: Self = Self {
         record_size: 4 << 20,
         max_inline_records: MAX_INLINE_RECORDS,
+        inline_max: DEFAULT_INLINE_MAX,
     };
 }
+
+/// B4: the default inline threshold, 16 KiB. The x86 bench sweep of 7 November 2026 (inline vs record path, same
+/// binary, 4/16/64 KiB × PUT/GET × c1/c32, two rounds) found every cell up to 16 KiB faster inline, but 64 KiB PUT c32
+/// slower in both rounds (546/558 vs 567/572 obj/s; TiKV wrote ~1.8 GiB per cell against ~0.1 GiB), so a larger
+/// default would make some clean cell slower than the record path. A namespace can still raise it to
+/// `INLINE_PAYLOAD_MAX` (`namespace_profiles.inline_max_bytes`).
+pub const DEFAULT_INLINE_MAX: u64 = 16 << 10;
+
+const _: () = assert!(DEFAULT_INLINE_MAX <= nv_stx_metadata::value::INLINE_PAYLOAD_MAX as u64);
 
 /// A PUT's precondition (S3 `If-None-Match: *` / `If-Match`): SEAM-05 guard G3, evaluated by
 /// [`super::publication::publish`] on the head it reads for update inside the publication transaction, never through
@@ -90,8 +104,62 @@ pub struct GetRequest {
     pub key: ObjectKey,
     /// The version.
     pub version: VersionSelector,
-    /// The authorized range, if ranged; resolved against the version's length at read time.
-    pub range: Option<ByteRange>,
+    /// The range asked for, resolved against the version's length at read time.
+    pub range: ReadRange,
+}
+
+/// The bytes a GET asks for, before the version's length is known (B3: the worker resolves the version itself, so an
+/// S3 `Range` header that needs the length, SEAM-07 §3.11, is resolved here, at read time).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReadRange {
+    /// The whole object.
+    Whole,
+    /// Exactly these bytes; refused unless non-empty and within the length.
+    Exact(ByteRange),
+    /// `bytes=first-last` (`last` inclusive, clamped to the last byte) or `bytes=first-`; refused when `first` is past
+    /// the last byte, or `last < first`.
+    From {
+        /// The first byte.
+        first: u64,
+        /// The last byte, inclusive; `None` is the end of the object.
+        last: Option<u64>,
+    },
+    /// `bytes=-n`: the last `n` bytes (all of them when `n` is larger); refused for `n == 0` or an empty object.
+    Suffix(u64),
+}
+
+impl From<Option<ByteRange>> for ReadRange {
+    fn from(r: Option<ByteRange>) -> Self {
+        r.map_or(Self::Whole, Self::Exact)
+    }
+}
+
+impl ReadRange {
+    /// The served range for a version of `length` bytes, or `None` when the ask is unsatisfiable (S3 416).
+    pub fn resolve(self, length: u64) -> Option<ByteRange> {
+        match self {
+            Self::Whole => ByteRange::new(0, length),
+            Self::Exact(r) => (!r.is_empty() && r.end_exclusive() <= length).then_some(r),
+            Self::From { first, last } => {
+                let end = length.checked_sub(1)?;
+                let last = match last {
+                    Some(l) if l < first => return None,
+                    Some(l) => l.min(end),
+                    None => end,
+                };
+                if first > end {
+                    return None;
+                }
+                ByteRange::new(first, last.checked_add(1)?)
+            }
+            Self::Suffix(n) => {
+                if n == 0 || length == 0 {
+                    return None;
+                }
+                ByteRange::new(length.saturating_sub(n), length)
+            }
+        }
+    }
 }
 
 /// How an admitted PUT is cut into records: `count` records, each `record_size` long except the last, which is

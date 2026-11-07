@@ -305,6 +305,7 @@ const DETAILS: Shape = Shape {
         (kinds::MGT_LOCAL_ONLY_REFUSED, &MGT_MEMBER),
         (kinds::MGT_SESSION_LOGIN_FAILED, &MGT_MEMBER),
         (kinds::MGT_SESSION_LOGIN_THROTTLED, &MGT_MEMBER),
+        (kinds::CON_BINDING_REQUESTED, &LEAF),
         (kinds::TEL_AUDIT_RESERVE_TIER_CHANGED, &LEAF),
         (kinds::RPC_REQUEST_REJECTED, &LEAF),
     ],
@@ -364,6 +365,7 @@ fn member_number(d: &Details) -> u32 {
         Details::MgtLocalOnlyRefused(_) => kinds::MGT_LOCAL_ONLY_REFUSED,
         Details::MgtSessionLoginFailed(_) => kinds::MGT_SESSION_LOGIN_FAILED,
         Details::MgtSessionLoginThrottled(_) => kinds::MGT_SESSION_LOGIN_THROTTLED,
+        Details::ConBindingRequested(_) => kinds::CON_BINDING_REQUESTED,
         Details::TelAuditReserveTierChanged(_) => kinds::TEL_AUDIT_RESERVE_TIER_CHANGED,
         Details::RpcRequestRejected(_) => kinds::RPC_REQUEST_REJECTED,
     }
@@ -711,6 +713,26 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
             ensure(
                 !m.source_key.is_empty() && m.source_key.len() <= 16,
                 "details.source_key",
+            )
+        }
+        Details::ConBindingRequested(c) => {
+            ensure(id16(&c.binding_id), "details.binding_id")?;
+            ensure(id16(&c.claim_id), "details.claim_id")?;
+            ensure(
+                c.binding_generation >= 1
+                    && c.binding_floor.checked_add(1) == Some(c.binding_generation),
+                "details.binding_generation",
+            )?;
+            ensure(
+                !c.console_identity.is_empty() && c.console_identity.len() <= 253,
+                "details.console_identity",
+            )?;
+            let g = &c.requested_groups;
+            ensure(
+                g.len() <= 8
+                    && g.iter().all(|b| (1..=8).contains(b))
+                    && g.windows(2).all(|w| w.first() < w.get(1)),
+                "details.requested_groups",
             )
         }
         Details::TelAuditReserveTierChanged(t) => {

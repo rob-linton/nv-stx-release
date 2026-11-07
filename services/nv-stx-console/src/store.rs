@@ -8,6 +8,14 @@
 //! - `0xC003` `device_authorization` (upsert by `dz`) and `0xC004` `registered_device` (upsert by `node_id`): the
 //!   SEAM-23 §3.4 ceremony and §3.15.1 registry, as JSON payloads ([`enrollment`]). A redeem writes both in one batch.
 //! - `0xC005` `dev_session` (upsert by `ds`; WP-D1-01 T1, PDK role only): the SEAM-17 §3.18.5 session pin, JSON.
+//! - `0xC006` `os_action` (append by (`ds`, `seq`); WP-D1-01 T1, PDK role only): an SSH/OS action the tooling
+//!   reported in a session (SEAM-23 §3.20.4 `OsActionRecord`), JSON.
+//! - `0xC007` `dev_build` (upsert by (`ds`, `seq`); WP-D1-01 T1, PDK role only): a `D/builds` record (SEAM-17
+//!   §3.18.5), its produced `artifact_digest` once a build has one, JSON.
+//! - `0xC008` `dev_artifact` (insert by (`ds`, `artifact_digest`); WP-D1-01 T1, PDK role only): a `D/artifacts`
+//!   record (SEAM-17 §3.18.5, SEAM-23 §3.20.1 unsigned artifacts), JSON.
+//! - `0xC009` `dev_bundle` (upsert by (`ds`, `seq`); WP-D1-01 T1, PDK role only): a `D/bundles` reproduction-bundle
+//!   record (SEAM-17 §3.18.5-§3.18.6), JSON.
 //!
 //! Interim: the payloads are a fixed binary layout (below) or JSON, not the deterministic CBOR §3.24 proposes; a
 //! batch is applied only once its `BATCH_END` frame is read; there are no snapshots or compaction; any torn, damaged, unknown or out-of-order frame fails
@@ -35,8 +43,9 @@ use nv_stx_types::principal::AuthorityScope;
 
 mod enrollment;
 pub(crate) use enrollment::{
-    AuthState, DevSession, DevSessionState, DeviceAuthorization, Enrollment, Rec, RegisteredDevice,
-    TxnError,
+    AuthState, BuildProfile, BuildState, BundleState, DevArtifact, DevBuild, DevBundle, DevSession,
+    DevSessionState, DeviceAuthorization, Enrollment, OsAction, OsActionKind, Rec,
+    RegisteredDevice, TxnError,
 };
 
 /// The journal's file name in the state directory.
@@ -51,6 +60,14 @@ pub(crate) const REC_DEVICE_AUTHORIZATION: u16 = 0xC003;
 pub(crate) const REC_REGISTERED_DEVICE: u16 = 0xC004;
 /// A PDK development session (SEAM-23 §3.20.1, §3.24 `dev_session`, upsert by `ds`; JSON payload, WP-D1-01 T1).
 pub(crate) const REC_DEV_SESSION: u16 = 0xC005;
+/// An SSH/OS action reported in a PDK session (SEAM-23 §3.20.4, §3.24 `os_action`; JSON payload, WP-D1-01 T1).
+pub(crate) const REC_OS_ACTION: u16 = 0xC006;
+/// A `D/builds` record of a PDK session (SEAM-17 §3.18.5, SEAM-23 §3.20.3; JSON payload, WP-D1-01 T1).
+pub(crate) const REC_DEV_BUILD: u16 = 0xC007;
+/// A `D/artifacts` record of a PDK session (SEAM-17 §3.18.5, SEAM-23 §3.20.1; JSON payload, WP-D1-01 T1).
+pub(crate) const REC_DEV_ARTIFACT: u16 = 0xC008;
+/// A `D/bundles` record of a PDK session (SEAM-17 §3.18.5-§3.18.6; JSON payload, WP-D1-01 T1).
+pub(crate) const REC_DEV_BUNDLE: u16 = 0xC009;
 /// The only payload version slice 1 writes or reads.
 const PAYLOAD_V1: u16 = 1;
 /// The role byte of a PDK console (SEAM-23 console role).
@@ -355,7 +372,13 @@ impl ConsoleStore {
                                 .ok_or(ConsoleStoreError::Damaged("admin record"))?,
                         ),
                         (
-                            REC_DEVICE_AUTHORIZATION | REC_REGISTERED_DEVICE | REC_DEV_SESSION,
+                            REC_DEVICE_AUTHORIZATION
+                            | REC_REGISTERED_DEVICE
+                            | REC_DEV_SESSION
+                            | REC_OS_ACTION
+                            | REC_DEV_BUILD
+                            | REC_DEV_ARTIFACT
+                            | REC_DEV_BUNDLE,
                             true,
                         ) => enrollment.apply(
                             Rec::decode(f.record_type, &f.payload)

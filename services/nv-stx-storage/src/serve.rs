@@ -528,7 +528,8 @@ async fn start_and_serve(
                 tokio::runtime::Handle::current(),
                 ident.audit_seal_key(),
             )
-            .with_whole_digest_off(cfg.get_whole_digest_off.clone()),
+            .with_whole_digest_on(cfg.get_whole_digest_on.clone())
+            .with_inline_max(cfg.inline_max),
         )),
         (Some(_), None) => {
             tracing::error!(

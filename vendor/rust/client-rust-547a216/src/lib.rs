@@ -119,6 +119,7 @@ mod mock;
 mod proptests;
 
 #[doc(inline)]
+pub use common::security::is_loopback_addr;
 pub use common::security::SecurityManager;
 #[doc(inline)]
 pub use common::Error;

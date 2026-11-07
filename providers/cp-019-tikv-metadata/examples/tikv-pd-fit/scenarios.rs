@@ -739,13 +739,357 @@ async fn get_code(
     Ok(got.err().map(|e| e.code()))
 }
 
+/// D37 (S17, S18): the servers' own view of a commit, independent of CP-019. `pd_get(path)` and `pd_post(path, body)`
+/// call PD's HTTP API over the run's meta-plane mTLS. Only the real-TiKV test target has one; `tikv-pd-fit authority`
+/// lists S17 and S18 as not run.
+pub(crate) struct ServerProbe<'a> {
+    pub(crate) pd_get: &'a (dyn Fn(&str) -> Result<String, String> + Sync),
+    pub(crate) pd_post: &'a (dyn Fn(&str, &str) -> Result<String, String> + Sync),
+}
+
+/// The scenarios that need a [`ServerProbe`]; a run without one lists them with [`PROBE_REASON`].
+pub(crate) fn probe_scenarios() -> &'static [&'static str] {
+    &[
+        "s17_one_phase_commit",
+        "s18_split_write_set_two_phase",
+        "s19_lock_ahead_one_request",
+    ]
+}
+
+/// Why a scenario needing the server probe did not run.
+pub(crate) const PROBE_REASON: &str =
+    "not-run: needs PD's HTTP API probe (the real-TiKV test target only)";
+
+/// The timestamp requests PD has served: the sum of every `pd_server_handle_tso_duration_seconds_count` series in PD's
+/// `/metrics` (PD's own counter, updated as it answers). No such series is an error, so a renamed metric never reads
+/// as zero requests.
+///
+/// It is the oracle for one phase against two because the vendored client takes a timestamp per pessimistic lock
+/// (`for_update_ts`) and, in two phases only, one more for the commit; a one-phase commit's commit point is TiKV's
+/// prewrite. The publication of [`publish`] therefore takes 3 timestamps in one phase (begin, the head's
+/// `get_for_update`, commit's locking read of the keys not held yet; `batch_mutate` locks nothing again, vendored
+/// patch 0003) and 4 in two. Before that patch it took 4 and 5 (`batch_mutate` locked the whole write set again).
+fn tso_handled(probe: &ServerProbe<'_>) -> Result<f64, String> {
+    let text = (probe.pd_get)("/metrics")?;
+    let mut sum = None;
+    for l in text.lines() {
+        let Some(rest) = l.strip_prefix("pd_server_handle_tso_duration_seconds_count") else {
+            continue;
+        };
+        let v = match rest.split_once('}') {
+            Some((_, v)) if rest.starts_with('{') => v,
+            _ => rest,
+        };
+        if let Ok(v) = v.trim().parse::<f64>() {
+            *sum.get_or_insert(0.0) += v;
+        }
+    }
+    sum.ok_or_else(|| {
+        "PD /metrics has no pd_server_handle_tso_duration_seconds_count series".into()
+    })
+}
+
+/// How a measured publication locks its head and version keys before it stages them.
+#[derive(Clone, Copy, Debug)]
+enum Locks {
+    /// [`publish`]: the head only, by `get_for_update`.
+    Head,
+    /// The head, then the version, each by its own `get_for_update` (the kernel's publication before D37's lock batch).
+    PerKey,
+    /// Both in one `lock_ahead` request, head first, then the same two `get_for_update` calls (the kernel's
+    /// publication since the lock batch); they are answered from the batch.
+    Ahead,
+}
+
+/// [`publish`] with the head and version locked as `locks` says. The version must be absent and the head at the
+/// revision read; the commit writes the head, the version and the marker.
+async fn publish_locked(
+    auth: &TikvAuthority,
+    s: &MetadataScope,
+    bucket: BucketId,
+    k: &str,
+    g: &InternalGenerationId,
+    commit: &[u8; 16],
+    locks: Locks,
+) -> Result<CommitOutcome, MdError> {
+    if matches!(locks, Locks::Head) {
+        return publish(auth, s, bucket, k, g, commit, None).await;
+    }
+    let mut t = auth.begin(s, TxnOptions::publication(s.deadline())).await?;
+    let ok = || key(k).map_err(|_| md_malformed());
+    let hk = ObjectHeadKey { bucket, key: ok()? };
+    let vk = ObjectVersionKey {
+        bucket,
+        key: ok()?,
+        generation: *g,
+    };
+    let read = async {
+        if matches!(locks, Locks::Ahead) {
+            t.lock_ahead(&[&hk, &vk]).await?;
+        }
+        let cur: Option<Versioned<ObjectHead>> = t.get_for_update(&hk).await?;
+        let existing: Option<Versioned<ObjectVersion>> = t.get_for_update(&vk).await?;
+        if existing.is_some() {
+            return Err(md_malformed());
+        }
+        let base = cur.as_ref().map(|h| h.revision);
+        let seq = cur.as_ref().map_or(1, |h| h.record.last_version_seq + 1);
+        t.put(&vk, &version(g, seq, commit))?;
+        t.put_if_revision(&hk, &head(g, seq, base.map_or(1, |r| r + 1), commit), base)
+    }
+    .await;
+    if let Err(e) = read {
+        let _ = t.rollback().await;
+        return Err(e);
+    }
+    t.commit(Some(marker(commit, bucket, k, g))).await
+}
+
+/// The fewest timestamp requests PD served across up to three publications of `prefix-0..2` (each a fresh key and
+/// generation), stopping at the first that took exactly `want`. Other timestamp users on the run's PD (TiKV's own
+/// resolved-ts) can only add to a window, so the minimum is the publication's own count. Every publication must
+/// commit, and each key's resolve is checked by the caller through the returned names.
+#[allow(clippy::too_many_arguments)]
+async fn publish_tso_min(
+    auth: &TikvAuthority,
+    s: &MetadataScope,
+    bucket: BucketId,
+    probe: &ServerProbe<'_>,
+    prefix: &str,
+    seed: u8,
+    want: f64,
+    locks: Locks,
+) -> Result<Vec<(String, InternalGenerationId)>, String> {
+    let mut seen = Vec::new();
+    let mut done = Vec::new();
+    for i in 0..3u8 {
+        let k = format!("{prefix}-{i}");
+        let g = generation(seed.wrapping_add(2 * i))?;
+        let c = run_bytes(seed.wrapping_add(2 * i + 1))?;
+        let t0 = tso_handled(probe)?;
+        step_ok(
+            publish_locked(auth, s, bucket, &k, &g, &c, locks).await,
+            "publish",
+        )?;
+        let d = tso_handled(probe)? - t0;
+        seen.push(d);
+        done.push((k, g));
+        if d == want {
+            break;
+        }
+    }
+    let min = seen.iter().copied().fold(f64::INFINITY, f64::min);
+    if min != want {
+        return Err(format!(
+            "{prefix}: want {want} timestamp requests on PD for one publication, saw {seen:?}"
+        ));
+    }
+    Ok(done)
+}
+
+/// TiKV's memcomparable form of a transactional key, as PD stores region boundaries: 8-byte groups, each followed by
+/// `0xFF` minus its padding (a whole group of padding ends a key whose length is a multiple of 8).
+fn memcomparable(k: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity((k.len() / 8 + 1) * 9);
+    let mut i = 0;
+    loop {
+        let rest = k.len() - i;
+        if rest >= 8 {
+            out.extend_from_slice(&k[i..i + 8]);
+            out.push(0xFF);
+            i += 8;
+        } else {
+            let pad = 8 - rest;
+            out.extend_from_slice(&k[i..]);
+            out.extend(std::iter::repeat_n(0u8, pad));
+            out.push(0xFF - u8::try_from(pad).unwrap_or(8));
+            return out;
+        }
+    }
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// S17 (D37, one-phase commit): a publication whose write set is in one region takes no commit timestamp on PD (the
+/// commit point is TiKV's one-phase prewrite), and it resolves whole; a publication staged and rolled back leaves
+/// nothing (no half-published object either way: the marker is in the same write set, INV-MD-60).
+async fn s17_one_phase_commit(
+    auth: &TikvAuthority,
+    s: &MetadataScope,
+    bucket: BucketId,
+    probe: &ServerProbe<'_>,
+) -> Result<(), String> {
+    let c = run_bytes(0x72)?;
+    for (k, g) in publish_tso_min(auth, s, bucket, probe, "s17", 0x71, 3.0, Locks::Head).await? {
+        same(resolve(auth, s, bucket, &k).await?, &g, "resolve")?;
+    }
+    // abort after staging: nothing resolves
+    let ga = generation(0x7F)?;
+    let mut t = auth
+        .begin(s, TxnOptions::publication(s.deadline()))
+        .await
+        .map_err(|e| format!("begin: {:?}", e.code()))?;
+    let vk = ObjectVersionKey {
+        bucket,
+        key: key("s17-abort")?,
+        generation: ga,
+    };
+    let hk = ObjectHeadKey {
+        bucket,
+        key: key("s17-abort")?,
+    };
+    let staged = t
+        .put(&vk, &version(&ga, 1, &c))
+        .and_then(|()| t.put_if_revision(&hk, &head(&ga, 1, 1, &c), None));
+    let rb = t.rollback().await;
+    staged.map_err(|e| format!("stage: {:?}", e.code()))?;
+    rb.map_err(|e| format!("rollback: {:?}", e.code()))?;
+    match resolve(auth, s, bucket, "s17-abort").await? {
+        Err(e) if e.code() == err::ERR_CONCEALED_NOT_FOUND => Ok(()),
+        other => Err(format!(
+            "the rolled-back object resolved: {:?}",
+            other.map_err(|e| e.code())
+        )),
+    }
+}
+
+/// S19 (D37, the up-front lock batch): a publication that locks its head and version keys one `get_for_update` each
+/// takes 4 timestamps in one phase (begin, two locks, commit's locking read of the marker); the same publication with
+/// both keys in one `lock_ahead` takes 3, its two `get_for_update` calls answered from the batch. Both resolve whole,
+/// and a second publication over the same key through the batch moves the head to revision 2 (commit's revision check
+/// is answered from the batch's read of the head, not skipped).
+async fn s19_lock_ahead_one_request(
+    auth: &TikvAuthority,
+    s: &MetadataScope,
+    bucket: BucketId,
+    probe: &ServerProbe<'_>,
+) -> Result<(), String> {
+    for (k, g) in publish_tso_min(
+        auth,
+        s,
+        bucket,
+        probe,
+        "s19-perkey",
+        0x91,
+        4.0,
+        Locks::PerKey,
+    )
+    .await?
+    {
+        same(resolve(auth, s, bucket, &k).await?, &g, "per-key resolve")?;
+    }
+    let ahead =
+        publish_tso_min(auth, s, bucket, probe, "s19-ahead", 0xA1, 3.0, Locks::Ahead).await?;
+    for (k, g) in &ahead {
+        same(resolve(auth, s, bucket, k).await?, g, "lock-ahead resolve")?;
+    }
+    let (k, _) = ahead.first().ok_or("no lock-ahead publication")?;
+    let (g2, c2) = (generation(0xB1)?, run_bytes(0xB2)?);
+    step_ok(
+        publish_locked(auth, s, bucket, k, &g2, &c2, Locks::Ahead).await,
+        "overwrite through the batch",
+    )?;
+    same(resolve(auth, s, bucket, k).await?, &g2, "overwrite resolve")?;
+    match head_revision(auth, s, bucket, k).await? {
+        Some(2) => Ok(()),
+        r => Err(format!(
+            "{k}: head revision {r:?} after the overwrite, want Some(2)"
+        )),
+    }
+}
+
+/// S18 (D37, the 2PC fallback): PD splits the region at the boundary between the namespace's head and version
+/// families, so every publication's head and version keys lie in two regions and no one prewrite request carries the
+/// whole write set; the client sends 1PC off on every shard, the publication takes a commit timestamp (two phases)
+/// and resolves whole.
+async fn s18_split_write_set_two_phase(
+    auth: &TikvAuthority,
+    s: &MetadataScope,
+    bucket: BucketId,
+    probe: &ServerProbe<'_>,
+) -> Result<(), String> {
+    let hk = ObjectHeadKey {
+        bucket,
+        key: key("s18")?,
+    }
+    .encode(s)
+    .map_err(|e| format!("head key: {:?}", e.code()))?;
+    let vk = ObjectVersionKey {
+        bucket,
+        key: key("s18")?,
+        generation: generation(0x81)?,
+    }
+    .encode(s)
+    .map_err(|e| format!("version key: {:?}", e.code()))?;
+    // §3.4: key_format, domain_class, tenant[16], namespace[16], then the family byte at offset 34
+    const FAMILY_END: usize = 35;
+    if hk.len() <= FAMILY_END
+        || vk.len() <= FAMILY_END
+        || hk[..FAMILY_END - 1] != vk[..FAMILY_END - 1]
+        || hk[FAMILY_END - 1] == vk[FAMILY_END - 1]
+    {
+        return Err(format!(
+            "head and version keys do not share the 34-byte namespace header with distinct family bytes: {} / {}",
+            hex(&hk),
+            hex(&vk)
+        ));
+    }
+    let split = memcomparable(&std::cmp::max(&hk, &vk)[..FAMILY_END]);
+    let answer = (probe.pd_post)(
+        "/pd/api/v1/regions/split",
+        &format!("{{\"split_keys\":[\"{}\"],\"retry_limit\":5}}", hex(&split)),
+    )?;
+    let done: serde_json::Value =
+        serde_json::from_str(&answer).map_err(|e| format!("PD split answer: {e}: {answer}"))?;
+    if done["processed-percentage"].as_f64() != Some(100.0) {
+        return Err(format!("PD did not split the region: {answer}"));
+    }
+    // the split lands asynchronously: wait until PD lists a region that starts at the split key (a first run published
+    // into the unsplit region)
+    let want = hex(&split).to_uppercase();
+    let mut starts: Vec<String> = Vec::new();
+    for _ in 0..20 {
+        let regions = (probe.pd_get)("/pd/api/v1/regions")?;
+        let v: serde_json::Value =
+            serde_json::from_str(&regions).map_err(|e| format!("PD regions: {e}"))?;
+        starts = v["regions"]
+            .as_array()
+            .map(|rs| {
+                rs.iter()
+                    .filter_map(|r| r["start_key"].as_str().map(str::to_uppercase))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if starts.contains(&want) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    if !starts.contains(&want) {
+        return Err(format!(
+            "PD lists no region starting at the split key {want} after 10 s; region starts {starts:?}"
+        ));
+    }
+    for (k, g) in publish_tso_min(auth, s, bucket, probe, "s18", 0x81, 4.0, Locks::Head).await? {
+        same(resolve(auth, s, bucket, &k).await?, &g, "resolve")?;
+        match head_revision(auth, s, bucket, &k).await? {
+            Some(1) => {}
+            r => return Err(format!("{k}: head revision {r:?}, want Some(1)")),
+        }
+    }
+    Ok(())
+}
+
 /// Connects `TikvAuthority` and a second (raw) client to PD at `pd` over the meta-plane mTLS `tls` (INV-MD-01), on a
-/// runtime of its own, and runs S1-S6 within `limit`. A connect failure on a healthy harness is CP-019's own failure,
-/// never NO DATA; the caller applies the harness gate.
+/// runtime of its own, and runs the scenarios within `limit` (S17-S18 only with a `probe`). A connect failure on a
+/// healthy harness is CP-019's own failure, never NO DATA; the caller applies the harness gate.
 pub(crate) fn connect_and_run(
     pd: &str,
     tls: &nv_stx_cp_019_tikv_metadata::client::MetaTls,
     limit: Duration,
+    probe: Option<&ServerProbe<'_>>,
 ) -> Vec<Outcome> {
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -762,7 +1106,7 @@ pub(crate) fn connect_and_run(
         };
         let all = async {
             match (connect().await, connect().await) {
-                (Ok(client), Ok(raw)) => run(&TikvAuthority::new(client), &raw).await,
+                (Ok(client), Ok(raw)) => run(&TikvAuthority::new(client), &raw, probe).await,
                 (Err(e), _) | (_, Err(e)) => {
                     vec![("connect", Err(format!("TransactionClient: {e}")))]
                 }
@@ -779,7 +1123,11 @@ pub(crate) fn connect_and_run(
 
 /// Runs S1-S6 in order and returns each result. `raw` is a second client on the same deployment, used only by S6 to
 /// plant a record outside the authority.
-pub(crate) async fn run(auth: &TikvAuthority, raw: &TransactionClient) -> Vec<Outcome> {
+pub(crate) async fn run(
+    auth: &TikvAuthority,
+    raw: &TransactionClient,
+    probe: Option<&ServerProbe<'_>>,
+) -> Vec<Outcome> {
     let mut out: Vec<Outcome> = Vec::new();
     let setup = (|| {
         Ok::<_, String>((
@@ -1124,6 +1472,22 @@ pub(crate) async fn run(auth: &TikvAuthority, raw: &TransactionClient) -> Vec<Ou
         "s16_shared_lock_waiters",
         s16_shared_lock_waiters(auth, &a, bucket).await,
     ));
+    // S17-S18 need the servers' own counters; a run without the probe lists them as not run (the writer's job)
+    if let Some(p) = probe {
+        out.push((
+            "s17_one_phase_commit",
+            s17_one_phase_commit(auth, &a, bucket, p).await,
+        ));
+        // S19 before S18: S18 leaves the namespace's head and version families in two regions
+        out.push((
+            "s19_lock_ahead_one_request",
+            s19_lock_ahead_one_request(auth, &a, bucket, p).await,
+        ));
+        out.push((
+            "s18_split_write_set_two_phase",
+            s18_split_write_set_two_phase(auth, &a, bucket, p).await,
+        ));
+    }
     // S9-S11 exist only in a test-doubles build; otherwise `not_built` names them and nothing is pushed
     #[cfg(feature = "test-doubles")]
     out.push((

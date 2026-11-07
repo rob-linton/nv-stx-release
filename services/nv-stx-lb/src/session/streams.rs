@@ -17,8 +17,9 @@
 //! - **Overdue (P5-3d-2).** A unary call opened with [`Client::open_unary`] carries its forwarded budget; storage must
 //!   end the stream within it (INV-RPC-27). A caller that times out leaves the stream to storage's late answer, which
 //!   releases the slot; a stream still held [`ANSWER_GRACE`] past its budget ends the session (`overdue`).
-//! - **Credit.** [`Stream::recv`] returns one control-event credit for every `EVENT` it hands over, so the peer's
-//!   allowance follows what the caller has consumed (§3.12).
+//! - **Credit.** [`Stream::recv`] returns one control-event credit for every `EVENT` it hands over, in batches of
+//!   `machine::credit_batch` (half the agreed window), so the peer's allowance follows what the caller has consumed
+//!   (§3.12) and a small operation's events cost no `STREAM_CREDIT`.
 //! - **Ends.** A stream the machine hands back (`Unprocessed` after storage's GOAWAY, `Abandoned` at the drain budget or
 //!   a SESSION_ERROR) fails with that [`Ending`]; when the session is lost, every open stream's queue is dropped
 //!   ([`Ending::Lost`]) and the task returns [`Held::Lost`] (exit 75, P5-3c §0; P5-3d-4 replaces the exit with in-place
@@ -31,6 +32,7 @@
 
 use std::collections::HashMap;
 use std::future::Future;
+use std::sync::Arc;
 use std::time::Duration;
 
 use nv_stx_rpc::features::FeatureSet;
@@ -41,7 +43,7 @@ use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, oneshot};
 use zeroize::{Zeroize as _, Zeroizing};
 
-use super::{Conn, Held, Live, Rx, SessionError, TICK};
+use super::{Conn, Held, Live, RecvPool, Rx, SessionError, TICK};
 
 /// Commands queued between the callers and the session task (SEAM-08 INV-RPC-16: bounded; a full queue makes the caller
 /// wait, it never drops a command).
@@ -104,6 +106,8 @@ pub(crate) struct Body {
     frame: Vec<u8>,
     start: usize,
     payload: bool,
+    /// Where the frame's buffer goes once dropped (the session reader's pool), after the wipe.
+    pool: Option<Arc<RecvPool>>,
 }
 
 impl Body {
@@ -113,6 +117,17 @@ impl Body {
             frame,
             start,
             payload: false,
+            pool: None,
+        }
+    }
+
+    /// As [`of_frame`](Self::of_frame), with the frame's buffer handed back to `pool` when the body is dropped.
+    pub(crate) fn pooled(frame: Vec<u8>, start: usize, pool: Arc<RecvPool>) -> Body {
+        Body {
+            frame,
+            start,
+            payload: false,
+            pool: Some(pool),
         }
     }
 
@@ -125,8 +140,9 @@ impl Body {
         self.payload = true;
     }
 
-    /// The one wipe rule, run by `Drop`: the frame's bytes are zeroed in place (its length kept; the reader sizes a
-    /// frame exactly, so it has no spare capacity) unless its consumer marked it payload.
+    /// The one wipe rule, run by `Drop`: the frame's bytes are zeroed in place (its length kept) unless its consumer
+    /// marked it payload. A pooled buffer's spare capacity holds only bytes an earlier frame left after this same
+    /// rule (wiped, or payload), and the reader exposes only what the next packet writes.
     fn release(&mut self) {
         if !self.payload {
             self.frame.as_mut_slice().zeroize();
@@ -158,8 +174,18 @@ impl core::ops::Deref for Body {
 impl Drop for Body {
     fn drop(&mut self) {
         self.release();
-        #[cfg(test)]
-        DROPPED.with(|d| *d.borrow_mut() = Some(std::mem::take(&mut self.frame)));
+        match self.pool.take() {
+            Some(pool) => {
+                // the test hook sees what the pool would be handed (after the wipe), as a copy
+                #[cfg(test)]
+                DROPPED.with(|d| *d.borrow_mut() = Some(self.frame.clone()));
+                pool.give(std::mem::take(&mut self.frame))
+            }
+            #[cfg(test)]
+            None => DROPPED.with(|d| *d.borrow_mut() = Some(std::mem::take(&mut self.frame))),
+            #[cfg(not(test))]
+            None => {}
+        }
     }
 }
 
@@ -244,6 +270,9 @@ pub(crate) struct Client {
     features: FeatureSet,
     /// The largest REQUEST body this session can send: the agreed `max_frame_body` and the kernel's packet bound.
     request_cap: u32,
+    /// How many consumed events' credits a [`Stream`] gathers before it returns them (`machine::credit_batch` of the
+    /// agreed `initial_event_credits`).
+    credit_batch: u32,
 }
 
 impl core::fmt::Debug for Client {
@@ -322,6 +351,7 @@ impl Client {
             frames,
             commands: self.commands.clone(),
             owed: 0,
+            batch: self.credit_batch,
         })
     }
 }
@@ -345,6 +375,7 @@ impl Client {
                 commands,
                 features,
                 request_cap,
+                credit_batch: 1,
             },
             Box::new(queue),
         )
@@ -361,8 +392,10 @@ pub(crate) struct Stream {
     id: u64,
     frames: mpsc::Receiver<Item>,
     commands: mpsc::Sender<Command>,
-    /// Credits for events already handed over, returned before the next wait.
+    /// Credits for events already handed over, returned before the next wait once they reach `batch`.
     owed: u32,
+    /// The session's `credit_batch` (at least 1).
+    batch: u32,
 }
 
 impl core::fmt::Debug for Stream {
@@ -384,13 +417,14 @@ impl Stream {
     }
 
     /// The next frame of this stream. Every `EVENT` handed over earns storage one control-event credit back, returned
-    /// before this call waits for the next frame (§3.12), so storage's allowance follows what the caller has consumed.
-    /// Cancel-safe: a cancelled call loses neither a frame nor a credit.
+    /// before this call waits for the next frame (§3.12) once `credit_batch` of them are owed, so storage's allowance
+    /// follows what the caller has consumed and never drops below `initial - batch + 1` while the caller waits; a
+    /// small operation's events cost no STREAM_CREDIT. Cancel-safe: a cancelled call loses neither a frame nor a credit.
     ///
     /// # Errors
     /// The [`Ending`] of a stream that ended without its terminal frame.
     pub(crate) async fn recv(&mut self) -> Result<Inbound, Ending> {
-        if self.owed > 0 {
+        if self.owed >= self.batch {
             // SEAM-08 INV-RPC-16: the credit goes back only once the caller has taken the event; a session that is gone
             // takes none, and the wait below reports it
             if let Ok(permit) = self.commands.reserve().await {
@@ -513,6 +547,7 @@ pub(crate) fn serve(
         commands,
         features: r.negotiated.features,
         request_cap: r.request_cap(),
+        credit_batch: nv_stx_rpc::machine::credit_batch(r.negotiated.limits.initial_event_credits),
     };
     (client, run(r, queue, stop))
 }
@@ -812,7 +847,7 @@ fn route(conn: &mut Conn, routes: &mut Routes, h: FrameHeader, n: usize) {
     // the frame moves to its stream as it is (no copy); the session's buffer is left empty
     let mut frame = std::mem::take(&mut *conn.buf);
     frame.truncate(n);
-    let body = Body::of_frame(frame, HEADER_LEN);
+    let body = Body::pooled(frame, HEADER_LEN, Arc::clone(&conn.sock.pool));
     match tx.try_send(Item::Frame(make(body, end))) {
         Ok(()) if end => {
             routes.remove(&id);

@@ -68,23 +68,34 @@ pub(crate) struct Values {
 
 /// The key path of the per-namespace whole-object GET digest switch.
 #[cfg(feature = "bed-config-source")]
-pub(crate) const GET_WHOLE_DIGEST_OFF_KEY: &str = "namespace_profiles.get_whole_digest_off";
+pub(crate) const GET_WHOLE_DIGEST_ON_KEY: &str = "namespace_profiles.get_whole_digest_on";
 
-/// At most this many namespaces in [`GET_WHOLE_DIGEST_OFF_KEY`] (a bound on a list read at start).
+/// At most this many namespaces in [`GET_WHOLE_DIGEST_ON_KEY`] (a bound on a list read at start).
 #[cfg(feature = "bed-config-source")]
-pub(crate) const MAX_GET_WHOLE_DIGEST_OFF: usize = 1024;
+pub(crate) const MAX_GET_WHOLE_DIGEST_ON: usize = 1024;
 
-/// PILOT (XO, 7 November 2026; the SEAM-05 owner nv-stx's ruling (b)): the per-namespace profile switches storage
-/// applies. Accepted only in a `bed-config-source` build; every other build refuses it as an unknown key (exit 78).
+/// PILOT (XO, 7 November 2026; the operator's "faster than MinIO" directive, item B2): the per-namespace profile
+/// switches storage applies. Accepted only in a `bed-config-source` build; every other build refuses it as an unknown
+/// key (exit 78).
 #[cfg(feature = "bed-config-source")]
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct NamespaceProfiles {
-    /// The namespaces (SEAM-02 canonical text) whose whole-object GET skips the version's `payload_sha256` check
-    /// (switch OFF; the per-record CRC-32C still verifies every byte). Every other namespace checks it (ON, the default).
+    /// The namespaces (SEAM-02 canonical text) whose whole-object GET also checks the version's `payload_sha256`
+    /// (switch ON). Every other namespace skips it (OFF, the default since B2); the per-record CRC-32C still verifies
+    /// every byte before it is sent.
     #[serde(default)]
-    get_whole_digest_off: Vec<String>,
+    get_whole_digest_on: Vec<String>,
+    /// B4 (PILOT, XO 7 November 2026): the largest whole PUT stored inline in its version, in bytes, for every
+    /// namespace ([`INLINE_MAX_KEY`]); 0 never inlines, at most SEAM-03's `INLINE_PAYLOAD_MAX`. Absent: the engine
+    /// default (`EngineLimits::DEFAULT.inline_max`).
+    #[serde(default)]
+    inline_max_bytes: Option<u64>,
 }
+
+/// The key path of the B4 inline threshold.
+#[cfg(feature = "bed-config-source")]
+pub(crate) const INLINE_MAX_KEY: &str = "namespace_profiles.inline_max_bytes";
 
 /// The SEAM-19 bootstrap `topology.site`, `topology.rack` and `topology.server` keys (SEAM-11 owns their meaning).
 #[cfg(feature = "bed-file-identity")]
@@ -104,10 +115,29 @@ pub(crate) struct TopologyValues {
 #[cfg(feature = "bed-config-source")]
 pub(crate) const BED_SOURCE_KEY: &str = "metadata.bed_source";
 
+/// S6.12: the key path of the TiKV connection count per store.
+pub(crate) const TIKV_CONNECTIONS_KEY: &str = "metadata.tikv_connections_per_store";
+/// S6.12: one HTTP/2 connection keeps every stream's state behind one lock; on b1 (7 Nov 2026, 64 KiB GET c32) that
+/// lock was 40 % of storage's context switches with one connection per store, so requests spread over four.
+pub(crate) const DEFAULT_TIKV_CONNECTIONS: usize = 4;
+/// S6.12: the most connections per store a configuration may ask for.
+const MAX_TIKV_CONNECTIONS: u32 = 16;
+
+/// F (operator ruling q40, 7 Nov 2026): the key path of the storage-to-TiKV link mode: `mtls` (the default) or
+/// `loopback-plaintext`, allowed only when every PD endpoint is a loopback IP (PD and TiKV on this host).
+pub(crate) const TIKV_LINK_KEY: &str = "metadata.tikv_link";
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Metadata {
     pd_endpoints: Vec<String>,
+    /// S6.12: the gRPC connections CP-019's TiKV client opens to each TiKV store, used in turn
+    /// ([`TIKV_CONNECTIONS_KEY`]; absent is [`DEFAULT_TIKV_CONNECTIONS`]).
+    #[serde(default)]
+    tikv_connections_per_store: Option<u32>,
+    /// F: [`TIKV_LINK_KEY`]; absent is `mtls`.
+    #[serde(default)]
+    tikv_link: Option<String>,
     /// Q8: the path of CP-019's `nv-stx.bed-metadata-source.v1` file ([`BED_SOURCE_KEY`]). Accepted only in a
     /// `bed-config-source` build; every other build refuses it as an unknown key (SEAM-19 INV-DEP-41, exit 78). Absent
     /// in a bed build: no META host is built, as in a product build.
@@ -181,6 +211,14 @@ pub(crate) struct StorageConfig {
     pub(crate) pools: Vec<PathBuf>,
     /// CP-019's PD endpoints (SEAM-03 §3.1), each a named address and a non-zero port.
     pub(crate) pd_endpoints: Vec<SocketAddr>,
+    /// S6.12: CP-019's gRPC connections per TiKV store ([`TIKV_CONNECTIONS_KEY`]), 1-16. Read where storage connects
+    /// to TiKV, today only the bed build's META host (`meta_host`).
+    #[cfg_attr(not(feature = "bed-config-source"), allow(dead_code))]
+    pub(crate) tikv_connections_per_store: usize,
+    /// F: CP-019 reaches PD/TiKV without TLS ([`TIKV_LINK_KEY`] = `loopback-plaintext`); true only when every
+    /// `pd_endpoints` entry is a loopback IP. Mutual TLS otherwise.
+    #[cfg_attr(not(feature = "bed-config-source"), allow(dead_code))]
+    pub(crate) tikv_loopback_plaintext: bool,
     /// The SEAM-19 runtime directory.
     pub(crate) runtime_dir: PathBuf,
     /// The bed's identity files.
@@ -195,10 +233,13 @@ pub(crate) struct StorageConfig {
     /// PILOT: `[metadata] bed_plain_pools`, every pool a plain directory (see `Metadata`).
     #[cfg(feature = "bed-config-source")]
     pub(crate) bed_plain_pools: bool,
-    /// PILOT: the namespaces whose whole-object GET skips the `payload_sha256` check ([`GET_WHOLE_DIGEST_OFF_KEY`]);
-    /// empty (the default) checks it in every namespace.
+    /// PILOT: the namespaces whose whole-object GET also checks the `payload_sha256` ([`GET_WHOLE_DIGEST_ON_KEY`]);
+    /// empty (the default) skips it in every namespace.
     #[cfg(feature = "bed-config-source")]
-    pub(crate) get_whole_digest_off: std::collections::BTreeSet<nv_stx_types::id::NamespaceId>,
+    pub(crate) get_whole_digest_on: std::collections::BTreeSet<nv_stx_types::id::NamespaceId>,
+    /// B4: the inline threshold in bytes ([`INLINE_MAX_KEY`]); `None` keeps the engine default.
+    #[cfg(feature = "bed-config-source")]
+    pub(crate) inline_max: Option<u64>,
     /// The effective-config generation.
     pub(crate) generation: u64,
 }
@@ -427,6 +468,25 @@ fn parse_inner(
     let v = eff.values;
     let pools = pools(&v.pools)?;
     let pd_endpoints = pd_endpoints(&v.metadata.pd_endpoints)?;
+    let tikv_connections_per_store = match v.metadata.tikv_connections_per_store {
+        None => DEFAULT_TIKV_CONNECTIONS,
+        Some(n @ 1..=MAX_TIKV_CONNECTIONS) => {
+            usize::try_from(n).unwrap_or(DEFAULT_TIKV_CONNECTIONS)
+        }
+        Some(_) => return Err(field(TIKV_CONNECTIONS_KEY, "must be 1-16")),
+    };
+    // F (operator ruling q40): no TLS only to a PD/TiKV on this host; a remote endpoint keeps mutual TLS
+    let tikv_loopback_plaintext = match v.metadata.tikv_link.as_deref() {
+        None | Some("mtls") => false,
+        Some("loopback-plaintext") if pd_endpoints.iter().all(|a| a.ip().is_loopback()) => true,
+        Some("loopback-plaintext") => {
+            return Err(field(
+                TIKV_LINK_KEY,
+                "loopback-plaintext needs every metadata.pd_endpoints entry on loopback (127.0.0.0/8 or ::1)",
+            ));
+        }
+        Some(_) => return Err(field(TIKV_LINK_KEY, "must be mtls or loopback-plaintext")),
+    };
     let runtime_dir = normalized_absolute(
         v.runtime_dir.as_deref().unwrap_or(DEFAULT_RUNTIME_DIR),
         "runtime_dir",
@@ -498,25 +558,35 @@ fn parse_inner(
         .map(|p| normalized_absolute(p, BED_SOURCE_KEY))
         .transpose()?;
     #[cfg(feature = "bed-config-source")]
-    let get_whole_digest_off = {
-        let off = &v.namespace_profiles.get_whole_digest_off;
-        if off.len() > MAX_GET_WHOLE_DIGEST_OFF {
-            return Err(field(GET_WHOLE_DIGEST_OFF_KEY, "at most 1024 namespaces"));
+    let get_whole_digest_on = {
+        let on = &v.namespace_profiles.get_whole_digest_on;
+        if on.len() > MAX_GET_WHOLE_DIGEST_ON {
+            return Err(field(GET_WHOLE_DIGEST_ON_KEY, "at most 1024 namespaces"));
         }
-        off.iter()
+        on.iter()
             .map(|s| {
                 nv_stx_types::id::NamespaceId::parse_text(s).map_err(|_| {
                     field(
-                        GET_WHOLE_DIGEST_OFF_KEY,
+                        GET_WHOLE_DIGEST_ON_KEY,
                         "each must be a namespace ID in its canonical text",
                     )
                 })
             })
             .collect::<Result<std::collections::BTreeSet<_>, _>>()?
     };
+    // B4: never above SEAM-03's bound on an inline payload (a larger value is refused at the write, never truncated)
+    #[cfg(feature = "bed-config-source")]
+    let inline_max = match v.namespace_profiles.inline_max_bytes {
+        Some(n) if n > nv_stx_metadata::value::INLINE_PAYLOAD_MAX as u64 => {
+            return Err(field(INLINE_MAX_KEY, "at most 131072 (128 KiB)"));
+        }
+        n => n,
+    };
     Ok(StorageConfig {
         pools,
         pd_endpoints,
+        tikv_connections_per_store,
+        tikv_loopback_plaintext,
         runtime_dir,
         #[cfg(feature = "bed-file-identity")]
         identity,
@@ -527,7 +597,9 @@ fn parse_inner(
         #[cfg(feature = "bed-config-source")]
         bed_plain_pools: v.metadata.bed_plain_pools,
         #[cfg(feature = "bed-config-source")]
-        get_whole_digest_off,
+        get_whole_digest_on,
+        #[cfg(feature = "bed-config-source")]
+        inline_max,
         generation: eff.generation,
     })
 }

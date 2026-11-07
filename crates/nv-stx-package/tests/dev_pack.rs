@@ -7,8 +7,8 @@ use nv_stx_package::assemble::{
     AssembleError, DEV_PUBLISHER, DevPackOptions, DistInputs, dev_package_from_dist,
 };
 use nv_stx_package::{
-    AdmissionMode, ArtifactDigest, ArtifactWriter, PlatformFacts, VerificationPolicy, WriterFile,
-    sha256, verify_slice,
+    AdmissionMode, ArtifactDigest, ArtifactWriter, InstallAuthority, PlatformFacts,
+    VerificationPolicy, WriterFile, sha256, verify_slice,
 };
 use serde_json::{Value, json};
 use std::num::NonZeroU64;
@@ -117,9 +117,13 @@ fn dev(pf: &PlatformFacts, d: ArtifactDigest) -> VerificationPolicy<'_> {
         },
         trust: None,
         platform: pf,
+        abi_basis: nv_stx_package::AbiBasis::InstalledHost,
         staging_budget_bytes: 1 << 30,
         expected_digest: Some(d),
         now_unix_s: None,
+        // core artifacts only: step 8's extension checks never run, so no ceiling source is needed
+        install_authority: InstallAuthority::Node,
+        ceilings: None,
     }
 }
 

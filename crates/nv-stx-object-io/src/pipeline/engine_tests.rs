@@ -21,6 +21,7 @@ fn put(b: u8, len: u64) -> PutRequest {
 const L: EngineLimits = EngineLimits {
     record_size: 4096,
     max_inline_records: 16,
+    inline_max: 0,
 };
 
 fn code(r: Result<PutPlan, NvStxError>) -> ErrorCode {
@@ -69,7 +70,7 @@ fn deny_a_foreign_bucket_answers_like_an_absent_object() {
         bucket: bucket(4),
         key: ObjectKey::from_wire_bytes(b"k").unwrap(),
         version: VersionSelector::Current,
-        range: None,
+        range: None.into(),
     };
     assert_eq!(
         bind_bucket(Some(&bucket(3)), &get.bucket)
@@ -90,6 +91,7 @@ fn deny_an_object_above_the_inline_bound() {
     let narrow = EngineLimits {
         record_size: 4096,
         max_inline_records: 15,
+        inline_max: 0,
     };
     assert_eq!(
         code(plan_put(Some(&b), &put(3, 4096 * 15 + 1), &narrow)),
@@ -117,6 +119,7 @@ fn deny_an_object_above_the_inline_bound() {
     let huge = EngineLimits {
         record_size: u64::MAX,
         max_inline_records: 16,
+        inline_max: 0,
     };
     assert_eq!(
         code(plan_put(Some(&b), &put(3, 5), &huge)),
@@ -132,14 +135,17 @@ fn deny_invalid_limits() {
         EngineLimits {
             record_size: 0,
             max_inline_records: 16,
+            inline_max: 0,
         },
         EngineLimits {
             record_size: 4096,
             max_inline_records: 0,
+            inline_max: 0,
         },
         EngineLimits {
             record_size: 4096,
             max_inline_records: 17,
+            inline_max: 0,
         },
     ] {
         assert_eq!(code(plan_put(Some(&b), &put(3, 1), &l)), err::ERR_INTERNAL);
@@ -244,4 +250,30 @@ fn the_cutter_holds_at_most_one_record() {
         assert!(c.buf.capacity() <= 4096, "capacity {}", c.buf.capacity());
     }
     assert_eq!(c.finish().unwrap(), 16 * 4096);
+}
+
+/// B3: `ReadRange::resolve` cuts an S3 Range from the length the worker resolved, by SEAM-07 §3.11's rules (as
+/// `nv_stx_s3::op::RangeSpec::resolve`): clamp, suffix, 416; an exact range is never clamped.
+#[test]
+fn b3_read_range_resolves_like_seam_07() {
+    let r = |a, b| ByteRange::new(a, b);
+    let from = |first, last| ReadRange::From { first, last };
+    // PRESERVE
+    assert_eq!(ReadRange::Whole.resolve(100), r(0, 100));
+    assert_eq!(ReadRange::Whole.resolve(0), r(0, 0));
+    assert_eq!(from(0, Some(9)).resolve(100), r(0, 10));
+    assert_eq!(from(90, Some(500)).resolve(100), r(90, 100));
+    assert_eq!(from(10, None).resolve(100), r(10, 100));
+    assert_eq!(ReadRange::Suffix(30).resolve(100), r(70, 100));
+    assert_eq!(ReadRange::Suffix(300).resolve(100), r(0, 100));
+    assert_eq!(ReadRange::Exact(r(5, 6).unwrap()).resolve(100), r(5, 6));
+    // DENY (416): a first byte at or past the end, last < first, a zero suffix, any range of an empty object, and an
+    // exact range past the end or empty
+    assert_eq!(from(100, None).resolve(100), None);
+    assert_eq!(from(5, Some(4)).resolve(100), None);
+    assert_eq!(ReadRange::Suffix(0).resolve(100), None);
+    assert_eq!(ReadRange::Suffix(1).resolve(0), None);
+    assert_eq!(from(0, Some(0)).resolve(0), None);
+    assert_eq!(ReadRange::Exact(r(90, 101).unwrap()).resolve(100), None);
+    assert_eq!(ReadRange::Exact(r(5, 5).unwrap()).resolve(100), None);
 }

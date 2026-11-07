@@ -2133,6 +2133,10 @@ dependencies = [
 [[package]]
 name = "nv-stx-console-proto"
 version = "0.1.0"
+dependencies = [
+ "nv-stx-dcbor",
+ "nv-stx-types",
+]
 
 [[package]]
 name = "nv-stx-cp-005-backup"
@@ -2656,6 +2660,7 @@ version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
  "nv-stx-build",
+ "nv-stx-mgmt-api",
  "nv-stx-types",
  "ruzstd",
  "serde",
@@ -2686,6 +2691,7 @@ dependencies = [
  "nv-stx-build",
  "nv-stx-config",
  "nv-stx-errors",
+ "nv-stx-extension-api",
  "nv-stx-mgmt-api",
  "nv-stx-package",
  "nv-stx-testkit",

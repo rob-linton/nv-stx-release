@@ -356,6 +356,16 @@ impl EncodedStore for OpenPool {
         self.store.read_record(scope, req, buf).await
     }
 
+    // forwarded: the trait's default would make the open pool's GET reads take the full store pass
+    async fn read_record_for_seal<'b>(
+        &self,
+        scope: &StoreScope,
+        req: ReadRequest,
+        buf: &'b mut [u8],
+    ) -> Result<EncodedRecord<&'b mut [u8]>, PfError> {
+        self.store.read_record_for_seal(scope, req, buf).await
+    }
+
     async fn release_stream(
         &self,
         scope: &StoreScope,

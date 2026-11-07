@@ -374,6 +374,9 @@ struct MemStore {
     read_pause: Mutex<Option<Duration>>,
     reading: AtomicUsize,
     most_reading: AtomicUsize,
+    /// The sealed whole read (SEAM-04 §3.17): when set, `read_record_for_seal` of a whole record returns every block's
+    /// put-time table CRC from block 0, as CP-014 does; unset, it is the trait's default, `read_record`.
+    sealed: std::sync::atomic::AtomicBool,
 }
 
 fn owner_mismatch() -> PfError {
@@ -404,6 +407,7 @@ impl MemStore {
         scope: &StoreScope,
         req: ReadRequest,
         buf: &'b mut [u8],
+        for_seal: bool,
     ) -> Result<EncodedRecord<&'b mut [u8]>, PfError> {
         // the lock is released before the panic, so no other read is poisoned
         let boom = *self.panic_on.lock().unwrap() == Some(*req.record_id.as_bytes());
@@ -444,7 +448,16 @@ impl MemStore {
                     start: 0,
                     len: stored,
                 };
-                (whole, whole, None)
+                let blocks = if for_seal && self.sealed.load(Ordering::Relaxed) {
+                    Some(VerifiedBlocks::from_table(
+                        rec.header.check_block_size,
+                        0,
+                        &rec.table,
+                    )?)
+                } else {
+                    None
+                };
+                (whole, whole, blocks)
             }
             Some(r) => {
                 let cbs = rec.header.check_block_size;
@@ -514,7 +527,16 @@ impl EncodedStore for MemStore {
         req: ReadRequest,
         buf: &'b mut [u8],
     ) -> impl Future<Output = Result<EncodedRecord<&'b mut [u8]>, PfError>> + Send {
-        let out = self.read_into(scope, req, buf);
+        let out = self.read_into(scope, req, buf, false);
+        async move { out }
+    }
+    fn read_record_for_seal<'b>(
+        &self,
+        scope: &StoreScope,
+        req: ReadRequest,
+        buf: &'b mut [u8],
+    ) -> impl Future<Output = Result<EncodedRecord<&'b mut [u8]>, PfError>> + Send {
+        let out = self.read_into(scope, req, buf, true);
         async move { out }
     }
 }
@@ -769,6 +791,7 @@ fn head_body(
         }),
         head_revision: 1,
         last_commit_id: fresh().to_vec(),
+        payload_inline: false,
     }
 }
 
@@ -1076,7 +1099,7 @@ fn get_req(
         bucket: bucket_id(bucket),
         key: ObjectKey::from_wire_bytes(key).unwrap(),
         version,
-        range,
+        range: range.into(),
     }
 }
 
@@ -1230,10 +1253,61 @@ async fn preserve_the_digest_thread_hashes_the_next_record_while_the_consumer_ho
     assert_eq!(s.payload_check(), PayloadCheck::DigestVerified);
 }
 
+/// The threads of this process whose name starts with `prefix` (Linux `/proc/self/task/*/comm`).
+fn threads_named(prefix: &str) -> usize {
+    std::fs::read_dir("/proc/self/task")
+        .map(|d| {
+            d.filter_map(Result::ok)
+                .filter(|t| {
+                    std::fs::read_to_string(t.path().join("comm"))
+                        .is_ok_and(|c| c.trim_end().starts_with(prefix))
+                })
+                .count()
+        })
+        .unwrap_or(0)
+}
+
+/// PRESERVE + S6.10: whole GETs with a digest hash on the process's fixed pool, so GETs start no thread. After the first
+/// GET has started the pool, 20 more GETs (verified, whole and in order) leave the count of `get-sha256` threads
+/// unchanged and within the pool's bound; before S6.10 each GET spawned its own (b1: 7,606 `clone3` over 7,102 GETs).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn preserve_digest_gets_hash_on_a_fixed_pool_and_start_no_thread() {
+    let w = world();
+    let ctx = context(NS_A, BUCKET);
+    let bytes = data(25_000, 6);
+    put(&w, &ctx, BUCKET, b"obj", &bytes, &Opts::default());
+    let mut s = open(&w, &ctx, &whole(b"obj")).await.unwrap();
+    assert!(
+        s.hasher.is_some(),
+        "a whole GET with a digest uses the pool"
+    );
+    let d = drain(&mut s).await;
+    assert!(d.failure.is_none(), "{:?}", d.failure);
+    // The pool's size, computed independently of `HashPool::start`. A thread names itself after `spawn` returns, so
+    // wait (bounded) for every pool thread to show its name before counting.
+    let cpus = std::thread::available_parallelism().map_or(2, std::num::NonZeroUsize::get);
+    let pool = (cpus / 2).clamp(2, 32);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while threads_named("get-sha256") < pool && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(threads_named("get-sha256"), pool, "the pool's threads");
+    for _ in 0..20 {
+        let mut s = open(&w, &ctx, &whole(b"obj")).await.unwrap();
+        let d = drain(&mut s).await;
+        assert!(d.failure.is_none(), "{:?}", d.failure);
+        assert_eq!(d.bytes, bytes);
+        assert_eq!(s.payload_check(), PayloadCheck::DigestVerified);
+    }
+    assert_eq!(threads_named("get-sha256"), pool, "no GET started a thread");
+}
+
 /// PRESERVE: `next` is cancel-safe with the digest thread. Every call is polled once and dropped if not ready (a zero
 /// timeout), so calls are dropped while they wait for the thread to hand a record back; the next call takes that record
 /// back. Each GET still reads back whole, in order and with its digest verified, never short and never with a record
-/// skipped (review HIGH on #853: a dropped wait used to lose the record at the thread).
+/// skipped (review HIGH on #853: a dropped wait used to lose the record at the thread). Whether a call is still waiting
+/// when polled is up to the scheduler, so the test runs at least 50 GETs and keeps going (bounded) until a call has
+/// been dropped: a fixed count can see none (train-20261107T090731Z; a 5-GET count saw none in 149 of 300 runs).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn preserve_a_next_dropped_while_it_waits_for_the_digest_thread_loses_no_record() {
     let w = world();
@@ -1241,7 +1315,15 @@ async fn preserve_a_next_dropped_while_it_waits_for_the_digest_thread_loses_no_r
     let bytes = data(25_000, 5);
     put(&w, &ctx, BUCKET, b"obj", &bytes, &Opts::default());
     let mut dropped = 0usize;
-    for _ in 0..50 {
+    let mut gets = 0usize;
+    let until = std::time::Instant::now() + Duration::from_secs(30);
+    while gets < 50 || dropped == 0 {
+        // the bound applies only to the extra GETs: the first 50 run unbounded, as before
+        assert!(
+            gets < 50 || std::time::Instant::now() < until,
+            "no call was dropped part-way in {gets} GETs"
+        );
+        gets += 1;
         let mut s = open(&w, &ctx, &whole(b"obj")).await.unwrap();
         let mut got = Vec::new();
         let mut chunks = 0;
@@ -1775,6 +1857,74 @@ async fn deny_a_directory_crc_changed_under_the_get() {
     entry.payload_crc32c ^= 1;
     w.meta.put(&wr.scope, &key, &entry);
     let d = drain(&mut open(&w, &ctx, &whole(b"obj")).await.unwrap()).await;
+    assert_eq!(d.bytes, bytes);
+}
+
+/// The sealed whole read (SEAM-04 §3.17): the store makes no data pass and returns every block's table CRC, so the
+/// sealed verifier's per-block pass is the one pass over the bytes, and the table's combined CRC-32C is checked against
+/// the directory's payload_crc32c (a consistency check derived from that table; SEAM-09 INV-TR-45 (a) unchanged).
+/// - PRESERVE: the object reads back byte-exact.
+/// - DENY, localized: a flipped byte in the first, the middle and the short last block of the first record is refused
+///   before any byte, naming exactly that block.
+/// - DENY: a record whose table is self-consistent but whose directory payload_crc32c differs (a swapped record) is
+///   refused as a whole-payload CRC mismatch before any byte, whatever its blocks say.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_sealed_whole_read_is_one_pass_and_refuses_flips_and_a_swapped_crc() {
+    let w = world();
+    w.store.sealed.store(true, Ordering::Relaxed);
+    let ctx = context(NS_A, BUCKET);
+    let bytes = data(25_000, 12);
+    let wr = put(&w, &ctx, BUCKET, b"obj", &bytes, &Opts::default());
+    let d = drain(&mut open(&w, &ctx, &whole(b"obj")).await.unwrap()).await;
+    assert!(d.failure.is_none(), "{:?}", d.failure);
+    assert_eq!(d.bytes, bytes);
+    // 10,000-byte records of 4 KiB blocks: blocks 0 and 1 whole, block 2 short (1,808 bytes)
+    for (at, block) in [(7usize, 0usize), (4096 + 5, 1), (9_999, 2)] {
+        w.store.flip(&wr.records[0], at);
+        let mut s = open(&w, &ctx, &whole(b"obj")).await.unwrap();
+        let d = drain(&mut s).await;
+        assert!(
+            matches!(
+                d.failure,
+                Some(GetError::Integrity(Integrity::Record(VerifyError::Crc {
+                    block: Some(b),
+                    ..
+                }))) if b == block
+            ),
+            "flip at {at}: {:?}",
+            d.failure
+        );
+        assert_eq!(s.emitted(), 0);
+        w.store.flip(&wr.records[0], at);
+    }
+    let key = RecordDirectoryKey {
+        record: RecordId::from_bytes(wr.records[0]).unwrap(),
+    };
+    let mut entry = directory_entry(wr.records[0], &bytes[..RECORD], NS_A, COMPRESSION_NONE);
+    entry.payload_crc32c ^= 1;
+    w.meta.put(&wr.scope, &key, &entry);
+    let mut s = open(&w, &ctx, &whole(b"obj")).await.unwrap();
+    let d = drain(&mut s).await;
+    assert!(
+        matches!(
+            d.failure,
+            Some(GetError::Integrity(Integrity::Record(VerifyError::Crc {
+                block: None,
+                ..
+            })))
+        ),
+        "{:?}",
+        d.failure
+    );
+    assert_eq!(s.emitted(), 0);
+    assert_eq!(
+        d.failure.unwrap().into_error().code(),
+        io::IO_INTEGRITY_FAILURE
+    );
+    entry.payload_crc32c ^= 1;
+    w.meta.put(&wr.scope, &key, &entry);
+    let d = drain(&mut open(&w, &ctx, &whole(b"obj")).await.unwrap()).await;
+    assert!(d.failure.is_none(), "{:?}", d.failure);
     assert_eq!(d.bytes, bytes);
 }
 
@@ -2901,6 +3051,32 @@ async fn hold_all(s: &mut GetSession) -> (Vec<VerifiedLease>, Option<GetError>) 
     (held, None)
 }
 
+/// Waits until the read path is quiet: all `streams` read-stream slots open again (probe GETs of `key`, which submit
+/// nothing), so no window of an earlier stream is still in flight, since a stream's slot is freed only once every
+/// window it submitted has drained; then every pool slot is back. A window queued behind its stream's refusal still
+/// reaches the read stage, takes a pool slot there and is discarded only at the emitter (R7), so a pool that reads
+/// `in_use` 0 is not yet quiet.
+async fn quiesce(w: &World, ctx: &Arc<RequestContext>, key: &[u8], streams: usize) {
+    loop {
+        let mut probes = Vec::with_capacity(streams);
+        for _ in 0..streams {
+            match open(w, ctx, &whole(key)).await {
+                Ok(s) => probes.push(s),
+                Err(GetError::Backpressure) => break,
+                Err(e) => panic!("a probe GET failed: {e:?}"),
+            }
+        }
+        if probes.len() == streams {
+            break;
+        }
+        drop(probes);
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    while w.pool.stats().in_use > 0 {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+}
+
 /// DENY: a GET whose pool runs out of slots mid-stream ends at once with `Backpressure` (as `Terminated` after the
 /// first byte; `ERR_RESERVE_EXHAUSTED` before it), never waiting for a slot; bounded by a timeout. PRESERVE: once the
 /// held leases are released, the same GET reads back.
@@ -2930,13 +3106,9 @@ async fn deny_pool_exhaustion_fails_at_once_and_never_waits() {
     // every slot comes back once the session and its leases are gone (bounded)
     drop(s);
     drop(held);
-    tokio::time::timeout(bound, async {
-        while w.pool.stats().in_use > 0 {
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
-    })
-    .await
-    .expect("every slot is released");
+    tokio::time::timeout(bound, quiesce(&w, &ctx, b"obj", 4))
+        .await
+        .expect("every slot is released");
     // before the first byte: another GET holds both slots
     let mut first = open(
         &w,
@@ -2958,8 +3130,14 @@ async fn deny_pool_exhaustion_fails_at_once_and_never_waits() {
     let e = f.expect("refused");
     assert!(matches!(e, GetError::Backpressure), "{e:?}");
     assert_eq!(e.into_error().code(), err::ERR_RESERVE_EXHAUSTED);
-    // PRESERVE: the slots come back, and the GET reads
+    // PRESERVE: the slots come back, and the GET reads. `second`'s other window may still be queued behind its refusal
+    // and take a slot once `also_held` is gone, so the GET opens only once the read path is quiet (bounded)
     drop(also_held);
+    drop(second);
+    drop(first);
+    tokio::time::timeout(bound, quiesce(&w, &ctx, b"obj", 4))
+        .await
+        .expect("every slot is released");
     let d = tokio::time::timeout(bound, async {
         drain(&mut open(&w, &ctx, &whole(b"obj")).await.unwrap()).await
     })
@@ -2967,6 +3145,66 @@ async fn deny_pool_exhaustion_fails_at_once_and_never_waits() {
     .unwrap();
     assert!(d.failure.is_none(), "{:?}", d.failure);
     assert_eq!(d.bytes, bytes);
+}
+
+/// DENY (D36): a GET refused for want of a pool slot leaves no window behind that takes one later. Another GET holds
+/// both slots; the refused GET had submitted two windows. Once the holder lets go, no grant follows, so the pool is free
+/// at once and stays free. PRESERVE: the next GET reads at once. (Before, the refused GET's queued window could still
+/// reach the read stage, take a slot and be discarded at the emitter: train-20261107T082323Z.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deny_a_refused_gets_queued_window_never_takes_a_slot() {
+    let w = world_with(2, 4);
+    let ctx = context(NS_A, BUCKET);
+    let bytes = data(25_000, 35);
+    put(&w, &ctx, BUCKET, b"obj", &bytes, &Opts::default());
+    let bound = Duration::from_secs(10);
+    let mut holder = open(
+        &w,
+        &ctx,
+        &get_req(BUCKET, b"obj", VersionSelector::Current, range(0, 20_000)),
+    )
+    .await
+    .unwrap();
+    let (held, f) = tokio::time::timeout(bound, hold_all(&mut holder))
+        .await
+        .unwrap();
+    assert!(f.is_none(), "{f:?}");
+    assert_eq!(held.len(), 2);
+    let mut refused = open(&w, &ctx, &whole(b"obj")).await.unwrap();
+    let (none, f) = tokio::time::timeout(bound, hold_all(&mut refused))
+        .await
+        .unwrap();
+    assert!(none.is_empty());
+    assert!(matches!(f, Some(GetError::Backpressure)), "{f:?}");
+    let before = w.pool.stats();
+    let grants = before.grants;
+    let m0 = (
+        w.engine.meters().read.snapshot().ops,
+        w.engine.meters().emit.snapshot().ops,
+    );
+    drop(held);
+    assert_eq!(w.pool.stats().in_use, 0, "the pool is free at once");
+    // the refused GET's second window, if it was still queued, reaches the read stage well within this
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let st = w.pool.stats();
+    let m1 = (
+        w.engine.meters().read.snapshot().ops,
+        w.engine.meters().emit.snapshot().ops,
+    );
+    assert_eq!(
+        st.grants, grants,
+        "a dead GET's window took a slot: before {before:?} after {st:?} read/emit ops {m0:?} -> {m1:?}"
+    );
+    assert_eq!(st.in_use, 0);
+    let d = tokio::time::timeout(bound, async {
+        drain(&mut open(&w, &ctx, &whole(b"obj")).await.unwrap()).await
+    })
+    .await
+    .unwrap();
+    assert!(d.failure.is_none(), "{:?}", d.failure);
+    assert_eq!(d.bytes, bytes);
+    drop(refused);
+    drop(holder);
 }
 
 /// DENY: with every read-path stream slot in use, a new GET is refused at once with `Backpressure` before any read.
@@ -3496,4 +3734,21 @@ async fn a_held_snapshot_serves_the_get_at_its_timestamp_and_opens_none() {
         "{e:?}"
     );
     assert_eq!(scoped.load(Ordering::Relaxed), 0, "scoped before admission");
+}
+
+/// DENY: a confidential namespace never skips the whole-object digest, whatever the caller asks. PRESERVE: a
+/// trusted-infrastructure namespace gets the mode it asked for.
+#[test]
+fn a_confidential_namespace_always_verifies_the_digest() {
+    use nv_stx_types::profile::TrustClass;
+    for asked in [WholeDigest::Verify, WholeDigest::Skip] {
+        assert_eq!(
+            whole_digest_for(TrustClass::ConfidentialNamespace, asked),
+            WholeDigest::Verify
+        );
+        assert_eq!(
+            whole_digest_for(TrustClass::TrustedInfrastructure, asked),
+            asked
+        );
+    }
 }

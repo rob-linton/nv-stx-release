@@ -5,8 +5,8 @@
 //!   `extension` object against `schemas/records/ext-package-manifest.v1.schema.json`.
 //! - What the schema cannot express (a duplicate code, more than 256 UTF-8 bytes, a Cc or Cf character, a `{`/`}`) is
 //!   refused by V12 at step 8 (`EXT_PACKAGE_REJECTED`, `error_declaration_invalid`).
-//! - Valid declarations pass V10 and V12, and the artifact is still refused, because V8, V9, V11 and V10's authority
-//!   half are not implemented (fail closed).
+//! - Valid declarations pass V10 and V12, and with every other step-8 check passing (a packed configless descriptor
+//!   for V9, node authority and the interim ceilings for V10's authority half and V11) the artifact is admitted.
 //!
 //! The file also covers V10 (class consistency and the 0.9 cross-field rules, `manifest_inconsistent`) and V12's 0.9
 //! author-text rule (`declared_text_invalid`) through the same path. CT-EXT-79 is `unit + real-card` (DEV-2); the
@@ -16,15 +16,22 @@
 
 use std::num::NonZeroU64;
 
+use nv_stx_package::assemble::configless_release_descriptor;
 use nv_stx_package::manifest::FileMode;
 use nv_stx_package::{
-    AdmissionMode, ArtifactDigest, ArtifactManifest, ArtifactWriter, DepCode, PlatformFacts,
-    VerificationPolicy, VerifyError, WriterFile, sha256, verify_slice,
+    AdmissionMode, ArtifactDigest, ArtifactManifest, ArtifactWriter, Ceilings, DepCode,
+    InstallAuthority, PlatformFacts, VerificationPolicy, VerifyError, WriterFile, sha256,
+    verify_slice,
 };
 use serde_json::{Value, json};
 
 const REV: &str = "0123456789abcdef0123456789abcdef01234567";
 const RUSTC: &str = "rustc 1.98.1 (48a229cea 2026-09-01)";
+
+/// The packed configless descriptor of package `ct-ext-79` (SEAM-17 §3.16.2) and its `schema_digest`, so V9 passes.
+fn descriptor() -> (Vec<u8>, [u8; 32]) {
+    configless_release_descriptor("ct-ext-79", "bucket_binding").unwrap()
+}
 
 fn elf() -> Vec<u8> {
     let mut h = vec![0u8; 64];
@@ -69,7 +76,7 @@ fn manifest_json(errors: Value) -> Value {
         "privileges": {"class": "bucket-plugin", "capabilities": [], "egress_profiles": [],
                        "native_operations": [], "unsafe_exception": false},
         "resources": {"memory_bytes": 1, "memlock_bytes": 0, "cpu_milli": 1, "hugepages_2m": 0, "disk_bytes": 0},
-        "config": {"descriptor_path": "share/config.json", "schema_sha256": nv_stx_package::digest::hex(&sha256(b"{}"))},
+        "config": {"descriptor_path": "share/config.json", "schema_sha256": nv_stx_package::digest::hex(&descriptor().1)},
         "build": {"source_revision": REV, "source_tree_sha256": "11".repeat(32), "lockfile_sha256": "22".repeat(32),
                   "toolchain_rustc": RUSTC, "records": [{"entrypoint": "worker", "path": "share/build-record.json"}]},
         "sbom": {"path": "share/sbom.json", "format": "cyclonedx-json"},
@@ -99,7 +106,7 @@ fn build(manifest: Value) -> (Vec<u8>, ArtifactDigest) {
     let bin = elf();
     let rec = record(&bin);
     let sbom = b"{\"bomFormat\":\"CycloneDX\"}".to_vec();
-    let cfg = b"{}".to_vec();
+    let cfg = descriptor().0;
     let files = vec![
         WriterFile {
             path: "bin/worker".into(),
@@ -142,29 +149,38 @@ fn platform() -> PlatformFacts {
     }
 }
 
-/// Verifies in development mode and returns the refusal (code, step, detail); every case here is refused.
+/// Verifies in development mode and returns the refusal (code, step, detail).
 fn refusal(errors: Value) -> (DepCode, u8, String) {
     refusal_of(manifest_json(errors))
 }
 
-fn refusal_of(manifest: Value) -> (DepCode, u8, String) {
+/// Verifies under node authority with the interim node ceilings: `Ok` or the refusal (code, step, detail).
+fn verdict_of(manifest: Value) -> Result<(), (DepCode, u8, String)> {
     let (bytes, digest) = build(manifest);
     let pf = platform();
+    let ceilings = Ceilings::interim_node().unwrap();
     let policy = VerificationPolicy {
         mode: AdmissionMode::Development {
             epoch: NonZeroU64::new(3).unwrap(),
         },
         trust: None,
         platform: &pf,
+        abi_basis: nv_stx_package::AbiBasis::InstalledHost,
         staging_budget_bytes: 1 << 31,
         expected_digest: Some(digest),
         now_unix_s: None,
+        install_authority: InstallAuthority::Node,
+        ceilings: Some(&ceilings),
     };
     match verify_slice(&bytes, &policy) {
-        Err(VerifyError::Rejected(r)) => (r.code, r.step(), r.detail),
-        Ok(_) => panic!("a plugin artifact passed verification: V8-V11 are not implemented"),
+        Ok(_) => Ok(()),
+        Err(VerifyError::Rejected(r)) => Err((r.code, r.step(), r.detail)),
         Err(e) => panic!("no verdict: {e:?}"),
     }
+}
+
+fn refusal_of(manifest: Value) -> (DepCode, u8, String) {
+    verdict_of(manifest).expect_err("the case must be refused")
 }
 
 fn decl(code: &str, kind: &str, retry: &str) -> Value {
@@ -250,19 +266,14 @@ fn ct_ext_79_v12_refuses_what_the_schema_cannot_express_at_step_8() {
 }
 
 #[test]
-fn ct_ext_79_valid_declarations_pass_v12_and_step_8_still_refuses() {
-    // the paired positive: V10 and V12 pass (the code is not EXT_PACKAGE_REJECTED), and the artifact is still
-    // refused at step 8 because V8, V9, V11 and V10's authority half are not implemented (fail closed)
-    let (code, step, detail) = refusal(json!([
+fn ct_ext_79_valid_declarations_pass_v12_and_the_artifact_is_admitted() {
+    // the paired positive: V10 and V12 pass, and so does every other step-8 check (V8, V9, V10's authority half, V11),
+    // so the plugin is admitted
+    let got = verdict_of(manifest_json(json!([
         decl("dataset.missing", "validation_failed", "no"),
         decl("sink_down", "dependency_unavailable", "backoff"),
-    ]));
-    assert_eq!(code, DepCode::ExtensionChecksNotImplemented, "{detail}");
-    assert_eq!(step, 8);
-    assert_eq!(
-        detail,
-        "SEAM-16 V8, V9, V11 and V10's authority half are not implemented by this verifier"
-    );
+    ])));
+    assert_eq!(got, Ok(()));
 }
 
 /// One case: its name, the manifest edit, and the expected detail (or detail prefix).
@@ -378,11 +389,10 @@ fn extension_and_privileges_shape_is_refused_at_step_3() {
         assert_eq!(step, 3, "{what}");
         assert!(detail.starts_with(prefix), "{what}: {detail}");
     }
-    // paired positive: a non-critical unknown entry is ignored (INV-EXT-75) and the artifact reaches step 8
+    // paired positive: a non-critical unknown entry is ignored (INV-EXT-75) and the artifact is admitted
     let mut m = manifest_json(good_errors);
     m["extension"]["extensions"] = json!({"vendor.note": {"critical": false, "value": 1}});
-    let (code, step, _) = refusal_of(m);
-    assert_eq!((code, step), (DepCode::ExtensionChecksNotImplemented, 8));
+    assert_eq!(verdict_of(m), Ok(()));
 }
 
 /// V10's 0.9 cross-field rules and V12's 0.9 author-text rule at step 8.

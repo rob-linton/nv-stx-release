@@ -144,6 +144,47 @@
           "expires_in_s": {"type": "integer", "minimum": 1, "maximum": 604800, "description": "Default 86400"}
         }
       },
+      "ExpectedTrust": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "What the card pins when it first meets the console (SEAM-23 §3.5.1 key 4). ca_sha256 is required: the provisioned trust (trust-ref 0) is refused for now (G2, 422 MGT_FIELD_INVALID naming expected_trust)",
+        "required": ["ca_sha256"],
+        "properties": {
+          "ca_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$", "description": "SHA-256 of the anchor certificate's DER; the console must present that certificate in its chain"},
+          "spki_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$", "description": "SHA-256 of the console's SubjectPublicKeyInfo"}
+        }
+      },
+      "RegisterConsoleRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["console_url", "expected_trust"],
+        "properties": {
+          "console_url": {"type": "string", "maxLength": 2048, "pattern": "^https://", "description": "https only, a DNS host of at most 253 bytes, no userinfo; the host, lowercased, is the console identity"},
+          "expected_trust": {"$ref": "#/components/schemas/ExpectedTrust"},
+          "requested_groups": {"type": "array", "maxItems": 16, "uniqueItems": true, "items": {"type": "string", "enum": ["observe", "packages", "installations", "core_upgrade", "node_config", "service_ops", "dev", "transfer"]}, "description": "SEAM-23 §3.5.3 action groups, the card-side ceiling; absent means observe..dev (codes 1-7)"},
+          "channel_enabled": {"type": "boolean", "description": "Default true"}
+        }
+      },
+      "RegisterConsoleAccepted": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["binding_id", "claim_id", "binding_generation", "state", "user_code", "verification_uri", "verification_uri_complete", "expires_in", "console_id", "console_identity", "console_role", "fingerprint"],
+        "description": "The reserved binding and the display fields of the console's checked 201; never the device_code (SEAM-23 INV-CON-05)",
+        "properties": {
+          "binding_id": {"type": "string", "pattern": "^cb_[0-9a-hjkmnp-tv-z]{26}$"},
+          "claim_id": {"type": "string", "pattern": "^nc_[0-9a-hjkmnp-tv-z]{26}$"},
+          "binding_generation": {"type": "string", "pattern": "^[1-9][0-9]*$", "description": "The reservation g, a decimal string"},
+          "state": {"type": "string", "enum": ["pending"], "description": "The binding's state, pending until redeem"},
+          "user_code": {"type": "string", "pattern": "^[BCDFGHJKLMNPQRSTVWXZ]{4}-[BCDFGHJKLMNPQRSTVWXZ]{4}$"},
+          "verification_uri": {"type": "string", "format": "uri", "description": "Absolute https, on the console URL's origin (checked by the card)"},
+          "verification_uri_complete": {"type": "string", "format": "uri", "description": "Absolute https, on the console URL's origin (checked by the card)"},
+          "expires_in": {"type": "integer", "minimum": 1, "maximum": 3600, "description": "Seconds, from the console's 201"},
+          "console_id": {"type": "string", "pattern": "^cs_[0-9a-hjkmnp-tv-z]{26}$"},
+          "console_identity": {"type": "string", "maxLength": 253, "description": "Equal to the binding's console identity (checked by the card)"},
+          "console_role": {"type": "string", "enum": ["production", "pdk"]},
+          "fingerprint": {"type": "string", "pattern": "^nvfp1:", "description": "The card's fingerprint (SEAM-13 §3.5) for the approver to compare"}
+        }
+      },
       "ByteRange": {
         "type": "object",
         "additionalProperties": false,
@@ -153,11 +194,12 @@
       "VerificationResult": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["artifact_digest", "signature_status", "provenance_status"],
+        "required": ["artifact_digest", "signature_status", "provenance_status", "abi_basis"],
         "properties": {
           "artifact_digest": {"$ref": "#/components/schemas/ArtifactDigest"},
           "signature_status": {"type": "string", "enum": ["verified", "not_required_development"]},
-          "provenance_status": {"type": "string", "enum": ["verified", "unverified"]}
+          "provenance_status": {"type": "string", "enum": ["verified", "unverified"]},
+          "abi_basis": {"type": "string", "enum": ["platform_release"], "description": "The inventory SEAM-19 §3.15 step 6 checked the artifact's `abi` keys against: `platform_release`, the host ABIs the nv-stx release defines (staging is inert; ADMIN §5.2 L196, L200). Installation re-checks every key against the installed host"}
         }
       },
       "UploadFailure": {
@@ -284,6 +326,38 @@
           "404": {"description": "The claim is already consumed (`AUZ_BOOTSTRAP_CLOSED`)", "content": {"application/problem+json": {"schema": {"$ref": "#/components/schemas/Problem"}}}},
           "409": {"$ref": "#/components/responses/Problem"},
           "413": {"$ref": "#/components/responses/Problem"},
+          "503": {"$ref": "#/components/responses/Problem"}
+        }
+      }
+    },
+    "/v1/system/console-bindings": {
+      "post": {
+        "operationId": "system.console_bindings.create",
+        "summary": "Register with a console (SEAM-17 §3.17.2, SEAM-23 §3.4.1): journal a pending binding and its console_pairing claim in one batch, send the device-authorization create to the pinned console synchronously, check its 201, seal its secrets into the claim (second batch) and answer the display fields. Needs an unrestricted node.admin session",
+        "x-nv-stx-authority": "node",
+        "x-nv-stx-listener": "agent.mgmt",
+        "security": [{"session": []}],
+        "parameters": [
+          {"name": "Idempotency-Key", "in": "header", "required": true, "schema": {"type": "string"}}
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {"application/json": {"schema": {"$ref": "#/components/schemas/RegisterConsoleRequest"}}}
+        },
+        "responses": {
+          "202": {
+            "description": "Reserved and authorized by the console (or the replay of the same key and body, with Idempotent-Replayed: true)",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/RegisterConsoleAccepted"}}}
+          },
+          "400": {"$ref": "#/components/responses/Problem"},
+          "401": {"$ref": "#/components/responses/Problem"},
+          "403": {"$ref": "#/components/responses/Problem"},
+          "409": {"$ref": "#/components/responses/Problem"},
+          "413": {"$ref": "#/components/responses/Problem"},
+          "421": {"$ref": "#/components/responses/Problem"},
+          "422": {"$ref": "#/components/responses/Problem"},
+          "429": {"$ref": "#/components/responses/Problem"},
+          "500": {"$ref": "#/components/responses/Problem"},
           "503": {"$ref": "#/components/responses/Problem"}
         }
       }

@@ -111,6 +111,12 @@ pub(crate) trait StreamIo {
             })),
         })
     }
+    /// The most payload bytes one GET `WindowPosted` frame of this stream can carry (the session's frame bound and the
+    /// socket's packet cap, less the frame header and the event's own fields). The default (test doubles) is the 64 KiB
+    /// frame's [`super::serve::WINDOW_BYTES`].
+    fn max_window(&self) -> usize {
+        super::serve::WINDOW_BYTES
+    }
     /// Serves the session for about `slice` while an operation runs off this thread: the timer runs and every frame
     /// that arrives is fed to the machine, so a PING is answered (SEAM-08 §3.6 rule 10) and the peer's liveness never
     /// closes a session whose worker is still busy. An `EVENT` of this stream is kept for [`StreamIo::recv_event`].
@@ -265,6 +271,9 @@ pub(crate) struct PutArgs<'a, St, S, G, Pb> {
     /// (WP-D0-13 task 6 PR-2) The leases of the requests in flight: this one holds its own from `accept` until it
     /// returns, so CP-017 never takes its records as orphans; `None` holds nothing (tests without a reclaimer).
     pub(crate) live: Option<&'a LiveLeases>,
+    /// The engine's record and inline sizes (`EngineLimits::DEFAULT` in the server; B4's `inline_max` 0 writes every
+    /// body as records).
+    pub(crate) limits: EngineLimits,
 }
 
 fn event(e: Event) -> px::StreamEvent {
@@ -322,7 +331,7 @@ where
         a.scope,
         a.lb,
         Timeouts::default(),
-        &EngineLimits::DEFAULT,
+        &a.limits,
         entropy,
         Instant::now(),
     )?;

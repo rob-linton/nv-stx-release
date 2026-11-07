@@ -31,8 +31,8 @@ use nv_stx_cp_019_tikv_metadata::authority::TikvAuthority;
 use nv_stx_cp_019_tikv_metadata::bed_source::{
     BedConfigSource, BedHostClock, DevTrustDomain, SharedBedSource,
 };
-use nv_stx_cp_019_tikv_metadata::client::{MetaCaBundle, MetaTls};
-use nv_stx_cp_019_tikv_metadata::lb_adapter::exec_reads::HeldSnapshot;
+use nv_stx_cp_019_tikv_metadata::client::{MetaCaBundle, MetaLink, MetaTls};
+use nv_stx_cp_019_tikv_metadata::lb_adapter::exec_reads::{HeldScoped, HeldSnapshot};
 use nv_stx_cp_019_tikv_metadata::lb_adapter::{
     AdapterPorts, EndpointDirectory, GuardStandIns, HolderDirectory, LbAdapter, PolicyStateStore,
     ServeMetaError, ServiceAssignments,
@@ -130,10 +130,10 @@ where
         served_outcome(served, method, bound)
     }
 
-    /// D37: the call runs as its own task on the process runtime's blocking pool, so a session's META calls no longer
-    /// wait for each other on its thread; the same bound applies, and `done` gets the outcome
-    /// [`MetaServe::serve_meta`] returns. A blocking-pool task, not an async one: CP-019's adapter futures are not
-    /// `Send` (a higher-ranked lifetime of its snapshot port rustc cannot prove), so they are driven where they start.
+    /// D37: the call runs as its own task on the process runtime, so a session's META calls never wait for each other
+    /// on its thread; the same bound applies, and `done` gets the outcome [`MetaServe::serve_meta`] returns. D37 item
+    /// 3: an async task, no longer a blocking-pool thread parked in `block_on` (CP-019's `serve_meta` future is `Send`,
+    /// asserted at compile time in CP-019), so no thread handoff per call.
     fn spawn_meta(
         self: Arc<Self>,
         peer: ServiceInstanceRef,
@@ -143,7 +143,12 @@ where
         done: MetaDone,
     ) {
         let rt = self.rt.clone();
-        rt.spawn_blocking(move || done(self.serve_meta(&peer, method, &body, budget)));
+        let bound = budget.min(MAX_META_CALL);
+        rt.spawn(async move {
+            let served =
+                tokio::time::timeout(bound, self.adapter.serve_meta(&peer, method, &body)).await;
+            done(served_outcome(served, method, bound));
+        });
     }
 }
 
@@ -207,7 +212,7 @@ impl SnapshotSource for SharedAuthority {
 pub(crate) struct HeldView(pub(crate) HeldSnapshot);
 
 impl HeldRead for HeldView {
-    type Snap = <TikvAuthority as SnapshotSource>::Snap<'static>;
+    type Snap = HeldScoped;
 
     fn scoped(self, scope: &MetadataScope) -> Result<Self::Snap, NvStxError> {
         self.0.into_scoped(scope)
@@ -325,10 +330,22 @@ pub(crate) async fn build(
         cert: files.metadata_cert_chain.clone(),
         key: files.metadata_key.clone(),
     };
+    // F (operator ruling q40): no TLS only when every PD endpoint is loopback (checked at config parse, again by
+    // CP-019, and the pinned client refuses a plaintext dial to any other address); mutual TLS otherwise
+    let link = if cfg.tikv_loopback_plaintext {
+        MetaLink::LoopbackPlaintext
+    } else {
+        MetaLink::Mtls(tls)
+    };
     let endpoints = cfg.pd_endpoints.iter().map(ToString::to_string).collect();
     let store = match tokio::time::timeout(
         PD_CONNECT_TIMEOUT,
-        TikvAuthority::connect(endpoints, &tls, TIKV_REQUEST_TIMEOUT),
+        TikvAuthority::connect(
+            endpoints,
+            &link,
+            TIKV_REQUEST_TIMEOUT,
+            cfg.tikv_connections_per_store,
+        ),
     )
     .await
     {

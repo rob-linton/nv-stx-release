@@ -2,8 +2,9 @@
 //!
 //! Contract: `PLANS/architecture/seams/SEAM-19-deployment-runtime.md` §3.14-§3.15 and
 //! `schemas/formats/artifact-container.v1.md`; `PLANS/architecture/seams/SEAM-16-plugin-extension.md` owns the
-//! `extension` object and V8-V12 ([`extension`]): V12 (declared `errors[]`) is implemented, V8-V11 are not yet, so
-//! step 8 still refuses every `plugin`/`provider` artifact after V12 passes.
+//! `extension` object and the extension checks V8-V12 that step 8 runs ([`extension`]; V9 calls SEAM-17's
+//! `nv_stx_mgmt_api::pcfg` lint). A `plugin`/`provider` artifact passes step 8 only when all of them pass, under the
+//! installing authority and ceilings its [`VerificationPolicy`] names.
 //!
 //! - [`verify_stream`] / [`verify_slice`]: SEAM-19 §3.15 steps 2-14 with bounded memory.
 //! - [`ArtifactWriter`]: the `.nvx` v1 writer (two-pass, streaming).
@@ -38,11 +39,14 @@ pub mod writer;
 
 pub use digest::{ArtifactDigest, Sha256Bytes, artifact_digest, sha256};
 pub use error::{DepCode, Rejection, VerifyError};
+pub use extension::ceilings::{
+    CapabilityRegistry, CeilingSet, Ceilings, InstallAuthority, SANDBOX_MAXIMA, WorkerMaxima,
+};
 pub use manifest::{ArtifactManifest, DeploymentProfile, TargetTriple};
 pub use trust::{PolicyClass, PolicyInvalid, TrustPolicy};
 pub use verify::{
-    AdmissionMode, DiscardSink, PlatformFacts, ProvenanceStatus, SignatureStatus, StagingSink,
-    VerificationPolicy, Verified, verify_slice, verify_stream,
+    AbiBasis, AdmissionMode, DiscardSink, PlatformFacts, ProvenanceStatus, SignatureStatus,
+    StagingSink, VerificationPolicy, Verified, verify_slice, verify_stream,
 };
 pub use writer::{ArtifactWriter, FileSource, WriteError, WriterFile};
 

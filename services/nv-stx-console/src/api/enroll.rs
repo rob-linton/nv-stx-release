@@ -9,17 +9,25 @@
 //!   the `device_code`.
 //! - `POST …/{dz}/approve` (console session; `console:devices.approve`, which every slice-2 administrator holds):
 //!   `expected_fingerprint` must match (three mismatches expire it); `delegated_actions` ⊆ `requested_actions`.
+//! - `POST …/{dz}/deny` (the same console session; WP-D0-09 slice 3, PR 3a): `{reason}`, `Pending` → `Denied`
+//!   (terminal); a denied authorization's redeem is 403 `CON_AUTHORIZATION_DENIED`.
 //! - `POST …/{dz}/redeem` (no session): the `device_code` (constant-time digest compare; an unknown `dz` or a wrong
-//!   code is the concealed 404) and the `MK` proof over §3.4.4's digest at a strictly increasing `poll_seq`. Pending,
-//!   denied and expired answer their §3.4.4 codes; the first approved redeem consumes the authorization and creates the
-//!   `RegisteredDevice` in one durable batch; a repeat within 10 minutes re-delivers the same body.
+//!   code is the concealed 404) and the `MK` proof over §3.4.4's digest (`nv_stx_identity::cert::redeem_digest`, the
+//!   card's own implementation) at a strictly increasing `poll_seq`. Pending, denied and expired answer their §3.4.4
+//!   codes. The first approved redeem issues the card's management credential under the console's device-management
+//!   CA ([`super::issuer`]; SEAM-13 §3.6 profile over the CSR's `MK` key) and consumes the authorization, creating the
+//!   `RegisteredDevice` with the credential's chain in one durable batch; a repeat within 10 minutes re-delivers the
+//!   same bytes from that stored chain (INV-CON-06), never a new credential. The 200 is the full §3.4.4 success body:
+//!   the generations and `delegated_actions`, `credential_chain_der_b64` `[leaf, CA]`, `credential_not_after`,
+//!   `desired_state_key_spki_b64`, `alg`, the absolute `channel_url` and `channel_params` (`{}` until the channel
+//!   slice). It carries certificates and public keys only.
 //! - `GET /v1/system/registered-devices`, `…/{node_id}` (console session): the registry.
 //!
-//! Interim (slice 2; PR body): the create carries `mk_spki_der_b64` and `request_sig_b64` (an `MK` signature over the
-//! §3.4.2 digest) in place of the PKCS#10 `csr_der_b64` (a CSR parser is a dependency-policy change; it lands with the
-//! credential issuance); the redeem body carries no credential chain yet (no device-management CA). Not yet: deny,
-//! cancel, `slow_down`, the per-source and lookup budgets, create idempotency by `request_id`, `If-Match` and
-//! `Idempotency-Key` on approve, `con.*` audit. Expiry reads the system clock (no SEAM-06 trusted time yet).
+//! The create carries §3.4.2's PKCS#10 `csr_der_b64`, checked by `nv_stx_identity::cert::verify_enrollment_csr`
+//! (SEAM-13 §3.6 `csr` row); `device_hint` and `agent` are bounded but not yet stored or shown. Not yet: cancel,
+//! `slow_down`, the per-source and lookup budgets, create idempotency by `request_id`, `If-Match` and
+//! `Idempotency-Key` on approve and deny, `con.*` audit. Expiry and the credential's validity read the system clock
+//! (no SEAM-06 trusted time yet).
 
 use std::sync::Arc;
 
@@ -29,6 +37,10 @@ use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use aws_lc_rs::signature::{ECDSA_P256_SHA256_ASN1, UnparsedPublicKey};
 use nv_stx_auth::session::VerifiedSession;
 use nv_stx_errors::{ErrorCode, auz, con, err, id};
+// the §3.4.4 redeem digest is identity's: the one implementation the card signs over
+use nv_stx_identity::cert::{
+    CREDENTIAL_SIG_ALG, enrollment_csr_spki, redeem_digest, verify_enrollment_csr,
+};
 use nv_stx_identity::node::NodeFingerprint;
 use nv_stx_mgmt_api::meta::Rfc3339Millis;
 use nv_stx_types::id::{DeviceAuthorizationId, NodeId};
@@ -138,27 +150,6 @@ fn sha256(parts: &[&[u8]]) -> [u8; 32] {
     out
 }
 
-/// §3.4.2's request digest: SHA-256(`"nv-stx/con/enroll-request/v1"` ‖ 0x00 ‖ nonce(32) ‖ be64(`binding_floor`)).
-pub(crate) fn request_digest(nonce: &[u8; 32], binding_floor: u64) -> [u8; 32] {
-    sha256(&[
-        b"nv-stx/con/enroll-request/v1",
-        &[0],
-        nonce,
-        &binding_floor.to_be_bytes(),
-    ])
-}
-
-/// §3.4.4's redeem digest: SHA-256(`"nv-stx/con/redeem/v1"` ‖ 0x00 ‖ dz(16) ‖ nonce(32) ‖ be64(`poll_seq`)).
-pub(crate) fn redeem_digest(dz: &[u8; 16], nonce: &[u8; 32], poll_seq: u64) -> [u8; 32] {
-    sha256(&[
-        b"nv-stx/con/redeem/v1",
-        &[0],
-        dz,
-        nonce,
-        &poll_seq.to_be_bytes(),
-    ])
-}
-
 /// An `MK` (P-256) signature over `msg`, given the key as a SubjectPublicKeyInfo.
 fn verify(spki: &[u8], msg: &[u8], sig: &[u8]) -> bool {
     let Some(point) = spki.strip_prefix(&P256_SPKI_PREFIX[..]) else {
@@ -248,15 +239,54 @@ pub(crate) struct CreateRequest {
     pub(crate) request_id: String,
     pub(crate) node_id: String,
     pub(crate) key_epoch: u64,
-    pub(crate) mk_spki_der_b64: String,
+    pub(crate) csr_der_b64: String,
     pub(crate) request_nonce_b64: String,
     pub(crate) binding_floor: u64,
     pub(crate) fingerprint: String,
     pub(crate) expected_console_identity: String,
     pub(crate) requested_actions: Vec<String>,
-    pub(crate) request_sig_b64: String,
     #[serde(default)]
     pub(crate) claim_ref: Option<String>,
+    /// Display only, never an admission claim (§3.4.2); bounded here, not yet stored or shown.
+    #[serde(default)]
+    pub(crate) device_hint: Option<DeviceHint>,
+    /// Display only (§3.4.2); bounded here, not yet stored or shown.
+    #[serde(default)]
+    pub(crate) agent: Option<AgentHint>,
+}
+
+/// §3.4.2 `device_hint`: `{psid, model, serial?}`, each at most 64 bytes.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DeviceHint {
+    pub(crate) psid: String,
+    pub(crate) model: String,
+    #[serde(default)]
+    pub(crate) serial: Option<String>,
+}
+
+/// §3.4.2 `agent`: `{version, loaded_core_digest, mode, development_epoch}`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AgentHint {
+    pub(crate) version: String,
+    pub(crate) loaded_core_digest: String,
+    pub(crate) mode: String,
+    pub(crate) development_epoch: u64,
+}
+
+/// The display hints' bound: §3.4.2's 64 bytes per `device_hint` field, applied to `agent`'s strings as well (a
+/// `sha256:` digest text is 71 bytes, so `loaded_core_digest` gets 128).
+fn hints_bounded(d: Option<&DeviceHint>, a: Option<&AgentHint>) -> bool {
+    let short = |s: &str| s.len() <= 64;
+    d.is_none_or(|d| short(&d.psid) && short(&d.model) && d.serial.as_deref().is_none_or(short))
+        && a.is_none_or(|a| {
+            // a development_epoch is a SEAM-02 NonZeroU64 generation: 1 on a card never in development mode
+            short(&a.version)
+                && a.loaded_core_digest.len() <= 128
+                && short(&a.mode)
+                && a.development_epoch != 0
+        })
 }
 
 #[derive(Debug, Serialize)]
@@ -297,6 +327,25 @@ struct RedeemRequest {
     pop: Pop,
 }
 
+/// §3.4.3 deny.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DenyRequest {
+    reason: String,
+}
+
+/// §3.4.4 `alg`: the algorithms actually used (INV-CON-48).
+#[derive(Debug, Serialize)]
+struct RedeemAlg {
+    credential_sig: &'static str,
+    desired_state_sig: &'static str,
+}
+
+/// §3.4.4 `channel_params` (§3.14.6 initial limits): an empty object until the channel slice.
+#[derive(Debug, Serialize)]
+struct ChannelParams {}
+
+/// §3.4.4's success body.
 #[derive(Debug, Serialize)]
 struct RedeemResponse {
     console_id: String,
@@ -306,7 +355,13 @@ struct RedeemResponse {
     credential_generation: u64,
     delegation_revision: u64,
     delegated_actions: Vec<String>,
+    /// `[leaf, device-management CA]`, standard base64 of each DER.
+    credential_chain_der_b64: Vec<String>,
+    credential_not_after: Rfc3339Millis,
+    desired_state_key_spki_b64: String,
+    alg: RedeemAlg,
     channel_url: String,
+    channel_params: ChannelParams,
 }
 
 /// The administrator's view of an authorization: never the `device_code` or its digest.
@@ -369,11 +424,22 @@ fn device_view(d: &RegisteredDevice) -> DeviceView {
 
 impl Console {
     fn console_identity(&self) -> String {
-        format!("console.{}", self.store.identity().console_id.to_text())
+        // the SAN cards pin, the host of their console_url (§3.1)
+        self.name.identity.clone()
     }
 
-    fn redeem_body(&self, d: &RegisteredDevice) -> RedeemResponse {
-        RedeemResponse {
+    /// The §3.4.4 success body of `d`, from its stored credential, so a re-delivery is byte-identical (INV-CON-06);
+    /// `None` for a record with no stored credential.
+    fn redeem_body(&self, d: &RegisteredDevice) -> Option<RedeemResponse> {
+        if d.credential_chain_der_hex.is_empty() {
+            return None;
+        }
+        let chain = d
+            .credential_chain_der_hex
+            .iter()
+            .map(|c| unhex(c).map(|der| b64(&der, false)))
+            .collect::<Option<Vec<_>>>()?;
+        Some(RedeemResponse {
             console_id: self.store.identity().console_id.to_text(),
             console_identity: self.console_identity(),
             console_role: "pdk",
@@ -381,8 +447,23 @@ impl Console {
             credential_generation: d.credential_generation,
             delegation_revision: d.delegation_revision,
             delegated_actions: d.delegated_actions.clone(),
-            channel_url: format!("{REGISTERED_DEVICES_PATH}/{}/channel", d.node_id),
-        }
+            credential_chain_der_b64: chain,
+            credential_not_after: Rfc3339Millis::from_unix_millis(
+                d.credential_not_after_unix_s.checked_mul(1000)?,
+            )?,
+            desired_state_key_spki_b64: b64(self.issuer.desired_state_spki(), false),
+            // both are ECDSA P-256 SHA-256 keys of this console's store
+            alg: RedeemAlg {
+                credential_sig: CREDENTIAL_SIG_ALG,
+                desired_state_sig: CREDENTIAL_SIG_ALG,
+            },
+            // §3.4.4: an absolute URL on this console's origin
+            channel_url: format!(
+                "{}{REGISTERED_DEVICES_PATH}/{}/channel",
+                self.name.origin, d.node_id
+            ),
+            channel_params: ChannelParams {},
+        })
     }
 }
 
@@ -405,23 +486,28 @@ pub(crate) async fn create(body: &[u8], console: &Arc<Console>) -> Answer {
     if req.schema != CREATE_SCHEMA {
         return Answer::Problem(con::CON_SCHEMA_UNSUPPORTED, None);
     }
-    let (Ok(node), Some(spki), Some(nonce), Some(sig)) = (
+    let (Ok(node), Some(csr), Some(nonce)) = (
         NodeId::parse_text(&req.node_id),
-        unb64(&req.mk_spki_der_b64, false),
+        unb64(&req.csr_der_b64, false),
         unb64(&req.request_nonce_b64, false).and_then(|n| <[u8; 32]>::try_from(n).ok()),
-        unb64(&req.request_sig_b64, false),
     ) else {
         return malformed();
     };
     if req.request_id.is_empty()
         || req.requested_actions.len() > MAX_ACTIONS
         || !req.requested_actions.iter().all(|a| valid_action(a))
+        || !hints_bounded(req.device_hint.as_ref(), req.agent.as_ref())
     {
         return malformed();
     }
     let _ = (req.key_epoch, &req.claim_ref);
-    // ID_KEY_POSSESSION_FAILED: the MK proof covers the nonce and the floor (§3.4.2)
-    if !verify(&spki, &request_digest(&nonce, req.binding_floor), &sig) {
+    // ID_KEY_POSSESSION_FAILED (§3.4.2; SEAM-13 §3.6 `csr` row): the PKCS#10 is signed by the key it carries, its SAN
+    // is this node, and its digest extension covers the nonce and the floor. That key is MK only through the
+    // fingerprint below, which the administrator compares out of band at approve.
+    let Some(spki) = enrollment_csr_spki(&csr).map(<[u8]>::to_vec) else {
+        return Answer::Problem(id::ID_KEY_POSSESSION_FAILED, None);
+    };
+    if verify_enrollment_csr(&csr, &node, &nonce, req.binding_floor, &spki).is_err() {
         return Answer::Problem(id::ID_KEY_POSSESSION_FAILED, None);
     }
     let Ok(fp) = NodeFingerprint::compute(node.as_bytes(), &spki) else {
@@ -518,7 +604,8 @@ pub(crate) async fn create(body: &[u8], console: &Arc<Console>) -> Answer {
         f.node_id = %node.to_text(),
         "console: device authorization created (pending)"
     );
-    let uri = DEVICE_AUTHORIZATIONS_PATH.to_owned();
+    // §3.4.2: an absolute URL on this console's origin
+    let uri = format!("{}{DEVICE_AUTHORIZATIONS_PATH}", console.name.origin);
     json(
         201,
         &CreateResponse {
@@ -537,30 +624,50 @@ pub(crate) async fn create(body: &[u8], console: &Arc<Console>) -> Answer {
     )
 }
 
-/// `GET /v1/system/device-authorizations?user_code=…`: at most one pending item.
-pub(crate) fn lookup(query: &str, console: &Console) -> Answer {
-    let code = query
-        .split('&')
-        .find_map(|kv| kv.strip_prefix("user_code="))
-        .map(normalise_user_code)
-        .unwrap_or_default();
+/// `GET /v1/system/device-authorizations` with exactly one filter (SEAM-23 §11 `S/device-authorizations`, "GET list
+/// (filters `user_code`, `state`)"; nv-stx3's ruling, 7 November 2026):
+/// - `?user_code=…` (§3.4.3): at most one pending item;
+/// - `?state=pending`: every pending authorization, oldest first, the cards waiting for approval (at most
+///   `PENDING_PER_CONSOLE` by the §3.4.6 budget). An expired one is not pending (§3.4.7).
+///
+/// Both filters, neither, a repeated or unknown key, or another `state` is `ERR_MALFORMED_MESSAGE`. No item carries
+/// the `device_code`, its digest or the user code.
+pub(crate) fn list(query: &str, console: &Console) -> Answer {
+    let (mut code, mut state) = (None, None);
+    for kv in query.split('&') {
+        match kv.split_once('=') {
+            Some(("user_code", v)) if code.is_none() => code = Some(normalise_user_code(v)),
+            Some(("state", v)) if state.is_none() => state = Some(v),
+            _ => return Answer::Problem(err::ERR_MALFORMED_MESSAGE, None),
+        }
+    }
+    let one = match (code, state) {
+        (Some(c), None) => Some(c),
+        (None, Some("pending")) => None,
+        _ => return Answer::Problem(err::ERR_MALFORMED_MESSAGE, None),
+    };
     let now = now_ms();
-    let items = console
-        .store
-        .read(|e| {
-            e.authorizations
-                .iter()
-                .filter(|a| {
-                    !code.is_empty()
-                        && a.user_code == code
-                        && live_state(a, now) == AuthState::Pending
-                })
+    match console.store.read(|e| {
+        let pending = e
+            .authorizations
+            .iter()
+            .filter(|a| live_state(a, now) == AuthState::Pending);
+        match &one {
+            Some(c) => pending
+                .filter(|a| !c.is_empty() && a.user_code == *c)
                 .take(1)
                 .map(authorization_view)
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-    json(200, &Items { items })
+                .collect::<Vec<_>>(),
+            None => {
+                let mut v: Vec<_> = pending.collect();
+                v.sort_by_key(|a| a.created_unix_ms);
+                v.into_iter().map(authorization_view).collect()
+            }
+        }
+    }) {
+        Ok(items) => json(200, &Items { items }),
+        Err(_) => Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None),
+    }
 }
 
 /// `GET /v1/system/device-authorizations/{dz}`.
@@ -693,6 +800,70 @@ pub(crate) async fn approve(
     }
 }
 
+/// `POST /v1/system/device-authorizations/{dz}/deny` (§3.4.3; the console session approve takes): `Pending` →
+/// `Denied`, terminal, after which the card's redeem answers 403 `CON_AUTHORIZATION_DENIED`. The `reason` is bounded,
+/// not stored.
+pub(crate) async fn deny(
+    dz: &str,
+    body: &[u8],
+    session: &VerifiedSession,
+    console: &Arc<Console>,
+) -> Answer {
+    let Some(req) = parse::<DenyRequest>(body) else {
+        return Answer::Problem(err::ERR_MALFORMED_MESSAGE, None);
+    };
+    if req.reason.len() > 256 {
+        return Answer::Problem(err::ERR_MALFORMED_MESSAGE, None);
+    }
+    let (c, dz, now) = (Arc::clone(console), dz.to_owned(), now_ms());
+    let done = tokio::task::spawn_blocking(move || {
+        c.store.transact(|e: &Enrollment| {
+            let Some(a) = e.authorization(&dz) else {
+                return Err(err::ERR_CONCEALED_NOT_FOUND);
+            };
+            // §3.4.7: only Pending -> Denied
+            match live_state(a, now) {
+                AuthState::Pending => {}
+                AuthState::Expired => {
+                    let expired = DeviceAuthorization {
+                        state: AuthState::Expired,
+                        ..a.clone()
+                    };
+                    return Ok((
+                        vec![Rec::Authorization(expired)],
+                        Err(con::CON_AUTHORIZATION_EXPIRED),
+                    ));
+                }
+                AuthState::Denied => return Err(con::CON_AUTHORIZATION_DENIED),
+                AuthState::Redeemed => return Err(con::CON_AUTHORIZATION_CONSUMED),
+                AuthState::Approved | AuthState::Cancelled => {
+                    return Err(con::CON_OWNER_CONFLICT);
+                }
+            }
+            let denied = DeviceAuthorization {
+                state: AuthState::Denied,
+                ..a.clone()
+            };
+            let view = authorization_view(&denied);
+            Ok((vec![Rec::Authorization(denied)], Ok(view)))
+        })
+    })
+    .await;
+    match done {
+        Ok(Ok(Ok(view))) => {
+            tracing::info!(
+                f.device_authorization_id = %view.device_authorization_id,
+                f.principal_id = %session.principal_id.to_text(),
+                "console: device authorization denied"
+            );
+            json(200, &view)
+        }
+        Ok(Ok(Err(code))) => Answer::Problem(code, None),
+        Ok(Err(e)) => store_answer(e, |code: ErrorCode| Answer::Problem(code, None)),
+        Err(_) => Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None),
+    }
+}
+
 /// `POST /v1/system/device-authorizations/{dz}/redeem`.
 pub(crate) async fn redeem(dz: &str, body: &[u8], console: &Arc<Console>) -> Answer {
     // an unknown dz and a wrong device_code answer alike: the concealed 404
@@ -760,6 +931,29 @@ pub(crate) async fn redeem(dz: &str, body: &[u8], console: &Arc<Console>) -> Ans
                     {
                         return Err(con::CON_OWNER_CONFLICT);
                     }
+                    let Ok(node) = NodeId::parse_text(&a.node_id) else {
+                        return Err(err::ERR_INTERNAL);
+                    };
+                    // SEAM-13 INV-ID-15: the credential is issued over the key the CSR proved (MK), for this console,
+                    // node and accepted generation (§3.6); the CA key signs inside the key store and never leaves it
+                    // (INV-ID-14)
+                    let credential = match c.issuer.issue(
+                        &spki,
+                        &c.console_identity(),
+                        &node,
+                        a.binding_generation,
+                        now / 1000,
+                    ) {
+                        Ok(cr) => cr,
+                        Err(e) => {
+                            tracing::error!(
+                                f.device_authorization_id = %a.id,
+                                f.error = %e,
+                                "console: the management credential could not be issued"
+                            );
+                            return Err(err::ERR_INTERNAL);
+                        }
+                    };
                     let device = RegisteredDevice {
                         node_id: a.node_id.clone(),
                         mk_spki_hex: a.mk_spki_hex.clone(),
@@ -771,13 +965,19 @@ pub(crate) async fn redeem(dz: &str, body: &[u8], console: &Arc<Console>) -> Ans
                         state: "registered".to_owned(),
                         device_authorization_id: a.id.clone(),
                         registered_unix_ms: now,
+                        credential_chain_der_hex: credential
+                            .chain
+                            .iter()
+                            .map(|der| hex(der.as_ref()))
+                            .collect(),
+                        credential_not_after_unix_s: credential.not_after,
                     };
                     let redeemed = DeviceAuthorization {
                         state: AuthState::Redeemed,
                         redeemed_unix_ms: Some(now),
                         ..polled
                     };
-                    // one durable batch: the consumption and the registration (§3.4.4, single use)
+                    // one durable batch: the consumption, the registration and its credential (§3.4.4, single use)
                     Ok((
                         vec![Rec::Authorization(redeemed), Rec::Device(device.clone())],
                         Ok(device),
@@ -788,7 +988,12 @@ pub(crate) async fn redeem(dz: &str, body: &[u8], console: &Arc<Console>) -> Ans
                         .redeemed_unix_ms
                         .is_some_and(|t| now.saturating_sub(t) <= REDELIVER_MS);
                     match e.device(&a.node_id) {
-                        Some(d) if within && d.device_authorization_id == a.id => {
+                        // INV-CON-06: the stored credential, never a new one
+                        Some(d)
+                            if within
+                                && d.device_authorization_id == a.id
+                                && !d.credential_chain_der_hex.is_empty() =>
+                        {
                             Ok((vec![Rec::Authorization(polled)], Ok(d.clone())))
                         }
                         _ => Err(con::CON_AUTHORIZATION_CONSUMED),
@@ -805,7 +1010,10 @@ pub(crate) async fn redeem(dz: &str, body: &[u8], console: &Arc<Console>) -> Ans
                 f.binding_generation = device.binding_generation,
                 "console: device authorization redeemed; device registered"
             );
-            json(200, &console.redeem_body(&device))
+            console.redeem_body(&device).map_or_else(
+                || Answer::Problem(err::ERR_INTERNAL, None),
+                |b| json(200, &b),
+            )
         }
         Ok(Ok(Err(code))) => Answer::Problem(code, None),
         Ok(Err(e)) => store_answer(e, |code| Answer::Problem(code, None)),

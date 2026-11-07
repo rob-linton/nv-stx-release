@@ -52,6 +52,7 @@
 
 use std::future::Future;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use aws_lc_rs::digest::{Context, SHA256};
 use nv_stx_encoded_store::store::{
@@ -59,6 +60,7 @@ use nv_stx_encoded_store::store::{
 };
 use nv_stx_errors::{ErrorCode, NvStxError, dm, err, io, md as md_codes, pf};
 use nv_stx_format::FormatError;
+use nv_stx_format::crc32c::crc32c_of_blocks;
 use nv_stx_format::locator::decode_locator;
 use nv_stx_format::manifest::{
     AuthTagPolicy, Entries, LeafEntry, ManifestPageV1, verify_part, verify_root,
@@ -74,15 +76,16 @@ use nv_stx_metadata::authority::{
     ManifestPageKey, MetadataAuthority, MetadataScope, ObjectSelector, ReadSnapshot,
     RecordDirectoryKey, ScopePurpose, VersionReleaseRowKey,
 };
-use nv_stx_metadata::records::publication::VersionReleaseRow;
+use nv_stx_metadata::records::publication::{PublicVersionKind, VersionReleaseRow};
 use nv_stx_metadata::records::record_directory::{ManifestPageBody, RecordDirectoryEntry};
 use nv_stx_types::context::RequestContext;
 use nv_stx_types::generation::ExecutionGeneration;
 use nv_stx_types::id::{InternalGenerationId, ManifestId, RecordId, SecurityDomainId};
 use nv_stx_types::processing::ReleaseState;
+use nv_stx_types::profile::TrustClass;
 use nv_stx_types::{ByteRange, PublicVersionSelector, VersionKind};
 
-use super::engine::{GetRequest, VersionSelector, admit_get, bind_store_scope};
+use super::engine::{GetRequest, ReadRange, VersionSelector, admit_get, bind_store_scope};
 use super::read::{ReadConfig, ReadMeters, ReadPath, ReadRefused, ReadStream, start_read_path};
 
 /// Where the GET's metadata snapshot comes from: every [`MetadataAuthority`] (CP-019 in nv-stx-storage), through its
@@ -392,7 +395,8 @@ fn record_check<'a>(e: &ExpectedRecord, blocks: Option<&'a VerifiedBlocks>) -> R
 /// Rule (SEAM-04 §3.17, 0.12): the store returned exactly what was asked for, before the verifier runs. A range read's
 /// `verified` must be the covering window of the requested piece at the returned header's `check_block_size` and the
 /// directory's `stored_length`, its blocks must name that window's first block and block count at that block size, and
-/// the payload must be the window's length. A whole read carries no blocks and the whole payload. The verifier checks
+/// the payload must be the window's length. A whole read carries the whole payload and either no blocks or (the sealed
+/// whole read) exactly every block of the record from block 0. The verifier checks
 /// only CRC against bytes and length against `first_block`, so a window shifted by whole blocks with its own correct
 /// CRCs would otherwise pass it and serve the wrong bytes.
 fn window_check(
@@ -411,6 +415,23 @@ fn window_check(
                     start: 0,
                     len: stored,
                 })
+                || got != stored
+            {
+                return Err(bad);
+            }
+        }
+        // the sealed whole read (SEAM-04 §3.17): the whole payload with every block's table CRC from block 0
+        (None, Some(b)) => {
+            let cbs = u64::from(check_block_size);
+            if b.check_block_size() != check_block_size
+                || b.first_block() != 0
+                || cbs == 0
+                || u64::from(b.count()) != stored.div_ceil(cbs)
+                || verified
+                    != (StoredRange {
+                        start: 0,
+                        len: stored,
+                    })
                 || got != stored
             {
                 return Err(bad);
@@ -449,6 +470,8 @@ struct Window {
     /// the whole record; for a range read it is exactly `req.range`.
     start: u64,
     len: u64,
+    /// Shared by every window of one GET: cleared once its session has handed out a failure or been dropped.
+    live: Arc<AtomicBool>,
 }
 
 /// A record read into a lease, not yet verified.
@@ -497,6 +520,12 @@ async fn fetch<S: EncodedStore>(
     pool: &HostPool,
     win: Window,
 ) -> Result<Fetched, GetError> {
+    // D36: a window of a GET that has already failed or gone takes no slot. The read stage skips one it takes after the
+    // end; this catches one taken just before it, whose grant comes only after the `block_in_place` hand-off. Its
+    // result is discarded at the emitter (R7), so the refusal never reaches a client
+    if !win.live.load(Ordering::Acquire) {
+        return Err(GetError::Backpressure);
+    }
     // SEAM-09 INV-TR-01: the lease's owner scope is this window's request, never another stream's
     let mut lease = pool
         .grant(&win.ctx, win.exec)
@@ -512,10 +541,17 @@ async fn fetch<S: EncodedStore>(
         let buf = lease
             .spare(want)
             .map_err(|_| GetError::Unsupported(Unsupported::RecordLargerThanSlot))?;
-        let rec = store
-            .read_record(&win.store_scope, win.req, buf)
-            .await
-            .map_err(|e| {
+        // Rule (SEAM-04 §3.17, the sealed whole read): a whole read asks the store to skip its own data pass; the
+        // sealed verifier in verify_now is then the one pass over the bytes. A range read is unchanged
+        let read = match win.req.range {
+            None => {
+                store
+                    .read_record_for_seal(&win.store_scope, win.req, buf)
+                    .await
+            }
+            Some(_) => store.read_record(&win.store_scope, win.req, buf).await,
+        };
+        let rec = read.map_err(|e| {
                 // SEAM-04 INV-PF-50: a covering window longer than the read window is refused by the store; the GET
                 // fails closed with a typed refusal, never a raw PF code
                 if win.req.range.is_some() && e.code() == pf::PF_LENGTH_OVERFLOW {
@@ -612,6 +648,21 @@ fn verify_now(f: Fetched) -> Result<VerifiedLease, GetError> {
             "a range read narrows inside its covering window"
         ),
     }
+    // Rule (SEAM-04 §3.17, the sealed whole read): the store made no data pass and returned every block's table CRC.
+    // The table's combined CRC-32C must be the directory's payload_crc32c, a consistency check derived from the table
+    // the sealed verifier below checks every byte against (one pass; SEAM-09 INV-TR-45 (a) unchanged). A mismatch is
+    // the refusal a whole-payload check gives
+    if let (None, Some(b)) = (win.req.range, blocks.as_ref()) {
+        let combined = crc32c_of_blocks(b.crcs(), u64::from(check_block_size), stored)
+            .ok_or_else(|| report(Integrity::WindowMismatch))?;
+        if combined != win.expected.payload_crc32c {
+            return Err(report(Integrity::Record(VerifyError::Crc {
+                block: None,
+                expected: win.expected.payload_crc32c,
+                actual: combined,
+            })));
+        }
+    }
     let check = record_check(&win.expected, blocks.as_ref());
     // SEAM-05 INV-IO-12: a record's bytes go on only as the verifier's output; a refused lease is dropped (zeroed)
     let verified = lease
@@ -636,6 +687,21 @@ pub struct GetMeta {
     pub logical_length: u64,
     /// The bytes served.
     pub range: ByteRange,
+}
+
+/// B3: the version's response headers, read in the same snapshot as [`GetMeta`], so a worker that resolved the
+/// version itself can report them (SEAM-08 `HeadConfirm` fields 3, 5-7) and check `If-Match` against them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GetHead {
+    /// ObjectVersion `etag`, as stored.
+    pub etag: Vec<u8>,
+    /// ObjectVersion `content_type`, as stored (may be empty).
+    pub content_type: Vec<u8>,
+    /// `committed_at_ns` in milliseconds; 0 when the record holds none usable (the lb refuses to render that, as C2
+    /// `ResolveRead` refuses to answer it).
+    pub last_modified_ms: u64,
+    /// The version has a version ID (`PublicVersionKind::Versioned`); `false` is the null version.
+    pub versioned: bool,
 }
 
 /// What the session has proven about the bytes it sent.
@@ -665,6 +731,19 @@ pub enum WholeDigest {
     Skip,
 }
 
+/// The digest mode a GET uses: the caller's request, forced to [`WholeDigest::Verify`] for a confidential namespace,
+/// which may never turn it off (the SEAM-05 owner's B2 condition, 7 November 2026). A baseline build stores no
+/// confidential object (PUT refuses the trust class, SEAM-02 INV-DM-11); this keeps the rule fail-closed if one is
+/// ever read. Object Lock COMPLIANCE and an end-to-end-digest profile have no representation yet; the change that adds
+/// either one adds it here.
+pub(crate) fn whole_digest_for(trust: TrustClass, requested: WholeDigest) -> WholeDigest {
+    // SEAM-05 INV-IO-12: G-digest, the one choke point for the whole-object digest mode; a profile that may never skip it is forced to Verify here
+    match trust {
+        TrustClass::TrustedInfrastructure => requested,
+        TrustClass::ConfidentialNamespace => WholeDigest::Verify,
+    }
+}
+
 /// The GET engine: a metadata snapshot source, the GET's host pool and one shared read path.
 pub struct GetEngine<M> {
     meta: M,
@@ -674,6 +753,8 @@ pub struct GetEngine<M> {
     window_bytes: u64,
     readahead: usize,
     path: ReadPath<InternalGenerationId, Window, VerifiedLease, GetError>,
+    /// The GET's host pool, for an inline version's one lease (B4); the read path's stages hold clones of it.
+    pool: HostPool,
 }
 
 impl<M> std::fmt::Debug for GetEngine<M> {
@@ -687,11 +768,11 @@ impl<M> std::fmt::Debug for GetEngine<M> {
 }
 
 /// The served range: the whole object, or a non-empty `[start, end)` inside it (SEAM-02 INV-DM-21: never truncated).
-fn served_range(asked: Option<ByteRange>, length: u64) -> Result<ByteRange, GetError> {
-    match asked {
-        None => ByteRange::new(0, length).ok_or(GetError::Internal),
-        Some(r) if !r.is_empty() && r.end_exclusive() <= length => Ok(r),
-        Some(_) => Err(GetError::InvalidRange),
+fn served_range(asked: ReadRange, length: u64) -> Result<ByteRange, GetError> {
+    match (asked, asked.resolve(length)) {
+        (_, Some(r)) => Ok(r),
+        (ReadRange::Whole, None) => Err(GetError::Internal),
+        (_, None) => Err(GetError::InvalidRange),
     }
 }
 
@@ -744,11 +825,20 @@ struct PlannedRead {
 
 struct Plan {
     meta: GetMeta,
+    head: GetHead,
     /// The version's `payload_sha256`, kept only for a whole-object GET whose profile checks it.
     digest: Option<[u8; 32]>,
     /// A whole-object GET of a version with a recorded digest whose profile turned the check off.
     digest_skipped: bool,
     reads: Vec<PlannedRead>,
+    /// B4: the version's inline bytes (the whole object), read in the plan's snapshot; `reads` is then empty.
+    inline: Option<InlineRead>,
+}
+
+/// B4: an inline version's bytes and whether the plan already checked them against `payload_sha256`.
+struct InlineRead {
+    bytes: Vec<u8>,
+    verified: bool,
 }
 
 impl<M: SnapshotSource> GetEngine<M> {
@@ -758,6 +848,7 @@ impl<M: SnapshotSource> GetEngine<M> {
     /// driver this panics here, at the start).
     pub fn start<S: EncodedStore>(meta: M, store: Arc<S>, pool: HostPool, cfg: ReadConfig) -> Self {
         let slot_bytes = pool.config().slot_bytes;
+        let inline_pool = pool.clone();
         let path = start_read_path(
             cfg,
             verified_bytes,
@@ -782,6 +873,7 @@ impl<M: SnapshotSource> GetEngine<M> {
             window_bytes: read_window_bytes(slot_bytes),
             readahead: cfg.readahead.max(1),
             path,
+            pool: inline_pool,
         }
     }
 
@@ -892,6 +984,7 @@ impl<M: SnapshotSource> GetEngine<M> {
     ) -> Result<GetSession, GetError> {
         let mut session = GetSession {
             meta: plan.meta,
+            head: plan.head,
             stream: None,
             windows: Vec::new(),
             submitted: 0,
@@ -908,7 +1001,20 @@ impl<M: SnapshotSource> GetEngine<M> {
             },
             emitted: 0,
             ended: false,
+            live: Arc::new(AtomicBool::new(true)),
+            inline: None,
         };
+        if let Some(read) = plan.inline {
+            session.inline = Some(self.inline_lease(&ctx, exec, &plan.meta, &read.bytes)?);
+            session.check = if read.verified {
+                PayloadCheck::DigestVerified
+            } else if plan.digest_skipped {
+                PayloadCheck::DigestSkipped
+            } else {
+                PayloadCheck::RecordCrcs
+            };
+            return Ok(session);
+        }
         if plan.reads.is_empty() {
             // a zero-length object: no lease and no read; its recorded digest must be the empty input's
             if let Some(want) = plan.digest {
@@ -937,6 +1043,7 @@ impl<M: SnapshotSource> GetEngine<M> {
                 expected: p.expected,
                 start: p.start,
                 len: p.len,
+                live: Arc::clone(&session.live),
             })
             .collect();
         // SEAM-05 INV-IO-28: the stream pins the resolved generation until every window has drained
@@ -953,6 +1060,55 @@ impl<M: SnapshotSource> GetEngine<M> {
             session.check = PayloadCheck::DigestPending;
         }
         Ok(session)
+    }
+
+    /// B4: one lease of this GET's own request holding an inline version's served range. The whole payload is copied
+    /// into the slot and passes the sealed record verifier against the CRC-32C of the bytes the snapshot decoded
+    /// (SEAM-09 INV-TR-45: only verified bytes leave), then is narrowed to the range, as a record read is.
+    fn inline_lease(
+        &self,
+        ctx: &RequestContext,
+        exec: ExecutionGeneration,
+        meta: &GetMeta,
+        bytes: &[u8],
+    ) -> Result<VerifiedLease, GetError> {
+        let security_domain = *ctx
+            .bucket()
+            .ok_or(GetError::Internal)?
+            .encryption
+            .security_domain
+            .as_bytes();
+        // SEAM-09 INV-TR-01: the lease's owner scope is this GET's request
+        let mut lease = self
+            .pool
+            .grant(ctx, exec)
+            .map_err(|_| GetError::Backpressure)?;
+        lease
+            .write(bytes)
+            .map_err(|_| GetError::Unsupported(Unsupported::RecordLargerThanSlot))?;
+        let stored_length = u64::try_from(bytes.len()).map_err(|_| GetError::Internal)?;
+        let facts = RecordFacts {
+            record_id: *meta.generation.as_bytes(),
+            security_domain,
+            stored_length,
+            repr: RecordRepr::NONE,
+        };
+        let check = RecordCheck {
+            directory: facts,
+            payload_crc32c: nv_stx_format::crc32c::crc32c(bytes),
+            range: CheckRange::Whole,
+        };
+        // SEAM-05 INV-IO-12: the slot's bytes go on only as the verifier's output
+        let verified = lease.into_verified(&facts, &check).map_err(|(_l, e)| {
+            reported(
+                GetError::Integrity(Integrity::Record(e)),
+                &meta.generation,
+                None,
+            )
+        })?;
+        verified
+            .narrow(meta.range.start(), meta.range.len())
+            .map_err(|(_lease, _)| GetError::Internal)
     }
 
     /// The plan of SEAM-05 R1 and R5, all from one snapshot: resolve, release check, root page, directory entries.
@@ -976,6 +1132,8 @@ impl<M: SnapshotSource> GetEngine<M> {
         req: &GetRequest,
         whole_digest: WholeDigest,
     ) -> Result<Plan, GetError> {
+        // Every entry point (`get`, `get_with`, `get_held`) plans here, so the digest rule is applied once for all
+        let whole_digest = whole_digest_for(ctx.profile().trust_class, whole_digest);
         let view = match req.version {
             VersionSelector::Current => {
                 snap.resolve(&ObjectSelector {
@@ -1017,6 +1175,52 @@ impl<M: SnapshotSource> GetEngine<M> {
         let whole = range.start() == 0 && range.end_exclusive() == length;
         // every integrity failure below is reported once, with this generation (never bytes)
         let bad = |k: Integrity| reported(GetError::Integrity(k), &generation, None);
+        let mut view = view;
+        // B3: the headers come from the same version record, in the same snapshot, as the bytes (SEAM-05 INV-IO-28)
+        let head = GetHead {
+            etag: view.etag.clone().ok_or(GetError::Internal)?,
+            content_type: view.content_type.clone().unwrap_or_default(),
+            // 0 when the record holds no usable commit time; the renderer refuses it (the lb, as ResolveRead does)
+            last_modified_ms: view
+                .committed_at_ns
+                .and_then(|ns| u64::try_from(ns / 1_000_000).ok())
+                .unwrap_or(0),
+            versioned: view.public_version == PublicVersionKind::Versioned,
+        };
+        if let Some(bytes) = view.inline_payload.take() {
+            // B4: the version carries the whole object, read in this snapshot with its metadata (SEAM-05
+            // INV-IO-28: one generation, no file opened). The value's §3.5 CRC-32C covered these bytes at decode; a
+            // whole GET also checks them against the recorded payload_sha256 before any byte leaves (INV-IO-12)
+            if u64::try_from(bytes.len()).ok() != Some(length) {
+                return Err(bad(Integrity::ManifestMismatch));
+            }
+            let want = view
+                .payload_sha256
+                .ok_or_else(|| bad(Integrity::PayloadDigest))?;
+            let verified = match whole_digest {
+                WholeDigest::Verify if whole => {
+                    if sha256(&bytes) != want {
+                        return Err(bad(Integrity::PayloadDigest));
+                    }
+                    true
+                }
+                _ => false,
+            };
+            drop(snap);
+            return Ok(Plan {
+                meta: GetMeta {
+                    generation,
+                    version_seq: view.version_seq,
+                    logical_length: length,
+                    range,
+                },
+                head,
+                digest: None,
+                digest_skipped: whole && whole_digest == WholeDigest::Skip,
+                reads: Vec::new(),
+                inline: Some(InlineRead { bytes, verified }),
+            });
+        }
         let root = view
             .manifest_root
             .as_ref()
@@ -1104,6 +1308,7 @@ impl<M: SnapshotSource> GetEngine<M> {
                 logical_length: length,
                 range,
             },
+            head,
             // SEAM-05 INV-IO-12: with the digest skipped, each record's CRC-32C still verifies every byte before it is
             // sent; only the whole-object check of the version's `payload_sha256` is not made
             digest: match whole_digest {
@@ -1114,6 +1319,7 @@ impl<M: SnapshotSource> GetEngine<M> {
                 && whole_digest == WholeDigest::Skip
                 && view.payload_sha256.is_some(),
             reads,
+            inline: None,
         })
     }
 
@@ -1293,6 +1499,7 @@ impl<M: SnapshotSource> GetEngine<M> {
 /// One open GET: its verified buffers in object order through [`GetSession::next`].
 pub struct GetSession {
     meta: GetMeta,
+    head: GetHead,
     stream: Option<ReadStream<InternalGenerationId, Window, VerifiedLease, GetError>>,
     windows: Vec<Window>,
     submitted: usize,
@@ -1309,35 +1516,53 @@ pub struct GetSession {
     check: PayloadCheck,
     emitted: u64,
     ended: bool,
+    /// Every window's [`Window::live`].
+    live: Arc<AtomicBool>,
+    /// B4: an inline version's one verified lease, handed out first and alone.
+    inline: Option<VerifiedLease>,
 }
 
-/// The whole-object SHA-256 of one GET on its own thread (XO ruling of 6 November 2026, option (c)): it hashes record
-/// k+1 while the consumer sends record k. One thread and two capacity-1 channels per GET, nothing per record (D36
-/// rule (a)). Each record moves to the hasher and back, so a lease is never shared; the last record comes back with
-/// the digest, and the session withholds it unless the digest matches (SEAM-05 INV-IO-12). A session that holds a
-/// record at the hasher holds one lease more than its read-ahead (the pool's sizing, nv-stx-storage `GET_POOL`).
+impl Drop for GetSession {
+    fn drop(&mut self) {
+        // D36: no window still on its way takes a slot for a GET nobody reads
+        self.live.store(false, Ordering::Release);
+    }
+}
+
+/// The whole-object SHA-256 of one GET off the consumer's thread (XO ruling of 6 November 2026, option (c)): record k+1
+/// is hashed while the consumer sends record k. Each record moves to the hasher and back, so a lease is never shared;
+/// the last record comes back with the digest, and the session withholds it unless the digest matches (SEAM-05
+/// INV-IO-12). A session that holds a record at the hasher holds one lease more than its read-ahead (the pool's sizing,
+/// nv-stx-storage `GET_POOL`).
 ///
-/// The two capacity-1 channels are one slot each way under a mutex: a condvar wakes the thread, a [`tokio::sync::Notify`]
-/// wakes the session. Neither allocates per record, which a queue's growing block list could.
+/// The hashing runs on [`HashPool`], a fixed set of threads started once per process (MASTER_PLAN S6.10): a GET starts
+/// no thread. Before it, each GET spawned its own `get-sha256` thread (b1, 7 November 2026: 7,606 `clone3` over 7,102
+/// GETs, about ten more thread-lifecycle syscalls each, and CPU outside the storage threads' count). The GET's SHA-256
+/// context lives in its slot, so any pool thread can hash its next record, and a pool thread never waits on a GET: it
+/// hashes one queued record and moves on. That is also why the runtime's blocking pool is not used: a hasher parked
+/// there for a whole GET could fill its 64 threads and starve the `block_in_place` reads the hashers wait for.
+///
+/// Nothing allocates per record (D36 rule (a)): the slot is one record each way under a mutex, a
+/// [`tokio::sync::Notify`] wakes the session, and the pool's queue is a preallocated bounded channel.
 struct Hasher {
     slot: Arc<HashSlot>,
+    pool: &'static HashPool,
 }
 
 struct HashSlot {
     state: std::sync::Mutex<HashState>,
-    /// Wakes the thread: a record is in `inbox`, or the slot closed.
-    to_thread: std::sync::Condvar,
     /// Wakes the session: a record is in `outbox`, or the slot closed.
     back: tokio::sync::Notify,
 }
 
-#[derive(Default)]
 struct HashState {
     /// The record to hash, and whether it is the object's last.
     inbox: Option<(VerifiedLease, bool)>,
     /// The hashed record, with the whole-object digest after the last.
     outbox: Option<(VerifiedLease, Option<[u8; 32]>)>,
-    /// Either side has gone: the session ended or was dropped, or the thread ended.
+    /// The GET's running SHA-256; taken by the pool thread that hashes a record, put back with it, consumed by the last.
+    ctx: Option<Context>,
+    /// Either side has gone: the session ended or was dropped, or a pool thread failed on its record.
     closed: bool,
 }
 
@@ -1350,90 +1575,141 @@ impl HashSlot {
 
     fn close(&self) {
         self.lock().closed = true;
-        self.to_thread.notify_one();
+        self.back.notify_one();
+    }
+
+    /// One record's turn on a pool thread: hash it and hand it back. A closed slot, or an unclaimed record still in
+    /// `outbox` (never overwritten), closes the slot and drops the record, so its lease returns to the pool (SEAM-05
+    /// INV-IO-39).
+    fn hash_one(&self) {
+        let (v, last, mut ctx) = {
+            let mut g = self.lock();
+            if g.closed {
+                return;
+            }
+            let Some((v, last)) = g.inbox.take() else {
+                return;
+            };
+            let ctx = g.ctx.take();
+            (v, last, ctx)
+        };
+        if let Some(c) = ctx.as_mut() {
+            c.update(v.view());
+        }
+        // a context missing before the last record yields no digest: the session then fails the GET (fail closed)
+        let digest = if last {
+            ctx.take()
+                .and_then(|c| <[u8; 32]>::try_from(c.finish().as_ref()).ok())
+        } else {
+            None
+        };
+        {
+            let mut g = self.lock();
+            if g.closed || g.outbox.is_some() {
+                g.closed = true;
+            } else {
+                g.ctx = ctx;
+                g.outbox = Some((v, digest));
+            }
+        }
         self.back.notify_one();
     }
 }
 
-/// Closes the slot when the thread ends, however it ends, so a session waiting for a record is woken to fail.
-struct ThreadEnd(Arc<HashSlot>);
+/// The process's hashing threads: started on the first GET that needs one, never more, and kept for the process.
+struct HashPool {
+    queue: std::sync::mpsc::SyncSender<Arc<HashSlot>>,
+}
 
-impl Drop for ThreadEnd {
+/// One queued record per live hashed GET at most, so the queue is sized well above any session count the read pool
+/// (`GET_POOL`) admits; a full queue fails that GET (`give` returns `false`) rather than block the async thread.
+const HASH_QUEUE: usize = 4096;
+
+static HASH_POOL: std::sync::OnceLock<Option<HashPool>> = std::sync::OnceLock::new();
+
+/// Closes a slot whose record a pool thread was hashing when it unwound, so its session is woken to fail.
+struct JobGuard<'a>(&'a HashSlot, bool);
+
+impl Drop for JobGuard<'_> {
     fn drop(&mut self) {
-        self.0.close();
+        if !self.1 {
+            self.0.close();
+        }
+    }
+}
+
+impl HashPool {
+    /// Half the CPUs, between 2 and 32 threads; `None` when the OS gives no thread (GETs then hash in place).
+    fn start() -> Option<Self> {
+        let cpus = std::thread::available_parallelism().map_or(2, std::num::NonZeroUsize::get);
+        let threads = (cpus / 2).clamp(2, 32);
+        let (queue, rx) = std::sync::mpsc::sync_channel::<Arc<HashSlot>>(HASH_QUEUE);
+        let rx = Arc::new(std::sync::Mutex::new(rx));
+        let mut started = 0usize;
+        for i in 0..threads {
+            let rx = Arc::clone(&rx);
+            let spawned = std::thread::Builder::new()
+                .name(format!("get-sha256-{i}"))
+                .spawn(move || {
+                    loop {
+                        let job = rx
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .recv();
+                        let Ok(slot) = job else {
+                            return;
+                        };
+                        let mut guard = JobGuard(&slot, false);
+                        slot.hash_one();
+                        guard.1 = true;
+                    }
+                });
+            if spawned.is_ok() {
+                started = started.saturating_add(1);
+            }
+        }
+        (started > 0).then_some(Self { queue })
     }
 }
 
 impl Hasher {
-    /// The hasher's thread, or `None` when the OS refuses one (the caller then hashes in place).
+    /// A slot on the process's hashing pool, or `None` when the pool has no thread (the caller then hashes in place).
     fn start() -> Option<Self> {
+        let pool = HASH_POOL.get_or_init(HashPool::start).as_ref()?;
         let slot = Arc::new(HashSlot {
-            state: std::sync::Mutex::new(HashState::default()),
-            to_thread: std::sync::Condvar::new(),
+            state: std::sync::Mutex::new(HashState {
+                inbox: None,
+                outbox: None,
+                ctx: Some(Context::new(&SHA256)),
+                closed: false,
+            }),
             back: tokio::sync::Notify::new(),
         });
-        let end = ThreadEnd(Arc::clone(&slot));
-        std::thread::Builder::new()
-            .name("get-sha256".into())
-            .spawn(move || {
-                let slot = &end.0;
-                let mut ctx = Some(Context::new(&SHA256));
-                // ends when the session closes the slot (the GET ended or was dropped); a record still in the slot is
-                // dropped with it, so its lease returns to the pool (SEAM-05 INV-IO-39)
-                loop {
-                    let (v, last) = {
-                        let mut g = slot.lock();
-                        loop {
-                            if g.closed {
-                                return;
-                            }
-                            if let Some(item) = g.inbox.take() {
-                                break item;
-                            }
-                            g = slot
-                                .to_thread
-                                .wait(g)
-                                .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        }
-                    };
-                    let mut digest = None;
-                    if let Some(c) = ctx.as_mut() {
-                        c.update(v.view());
-                    }
-                    if last && let Some(c) = ctx.take() {
-                        digest = <[u8; 32]>::try_from(c.finish().as_ref()).ok();
-                    }
-                    {
-                        let mut g = slot.lock();
-                        // an unclaimed record still in `outbox` is never overwritten: the slot closes (ThreadEnd)
-                        if g.closed || g.outbox.is_some() {
-                            return;
-                        }
-                        g.outbox = Some((v, digest));
-                    }
-                    slot.back.notify_one();
-                }
-            })
-            .ok()?;
-        Some(Self { slot })
+        Some(Self { slot, pool })
     }
 
-    /// Hands a record to the thread; `false` when the thread has gone (the record is dropped, its lease returned).
-    /// One record is in flight at a time: a record still in either slot means the session lost track of one, so the
-    /// slot closes and the GET fails rather than overwrite it.
+    /// Hands a record to the pool; `false` when the slot has closed or the queue refused it (the record is dropped,
+    /// its lease returned). One record is in flight at a time: a record still in either slot means the session lost
+    /// track of one, so the slot closes and the GET fails rather than overwrite it.
     fn give(&self, v: VerifiedLease, last: bool) -> bool {
         {
             let mut g = self.slot.lock();
             if g.closed || g.inbox.is_some() || g.outbox.is_some() {
                 g.closed = true;
                 drop(g);
-                self.slot.to_thread.notify_one();
                 self.slot.back.notify_one();
                 return false;
             }
             g.inbox = Some((v, last));
         }
-        self.slot.to_thread.notify_one();
+        if self.pool.queue.try_send(Arc::clone(&self.slot)).is_err() {
+            let mut g = self.slot.lock();
+            g.closed = true;
+            drop(g.inbox.take());
+            drop(g);
+            self.slot.back.notify_one();
+            return false;
+        }
         true
     }
 
@@ -1480,6 +1756,11 @@ impl GetSession {
         &self.meta
     }
 
+    /// B3: the resolved version's response headers, from the same snapshot as [`GetSession::meta`].
+    pub fn head(&self) -> &GetHead {
+        &self.head
+    }
+
     /// What has been proven about the bytes sent so far.
     pub fn payload_check(&self) -> PayloadCheck {
         self.check
@@ -1495,6 +1776,10 @@ impl GetSession {
     /// emitted byte is [`GetError::Terminated`] with the failure as its cause; before it, the failure itself.
     pub async fn next(&mut self) -> Option<Result<VerifiedLease, GetError>> {
         let item = self.next_item().await?;
+        if item.is_err() {
+            // D36: the stream has ended; a window still on its way takes no slot (`fetch`)
+            self.live.store(false, Ordering::Release);
+        }
         Some(item.map_err(|e| {
             if self.emitted > 0 {
                 GetError::Terminated { cause: Box::new(e) }
@@ -1626,6 +1911,11 @@ impl GetSession {
     async fn next_item(&mut self) -> Option<Result<VerifiedLease, GetError>> {
         if self.ended {
             return None;
+        }
+        if let Some(v) = self.inline.take() {
+            self.ended = true;
+            self.emitted = self.emitted.saturating_add(v.buf().len());
+            return Some(Ok(v));
         }
         if self.hasher.is_some() {
             return self.next_hashed().await;

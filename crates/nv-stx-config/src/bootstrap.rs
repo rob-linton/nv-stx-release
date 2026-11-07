@@ -114,7 +114,7 @@ pub struct Management {
 /// `[resources]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Resources {
-    /// The admitted resource preset (default `empty-core@1`).
+    /// The admitted resource preset (default `empty-core@2`, SEAM-19 §3.10; `empty-core@1` still resolves).
     pub preset: PresetRef,
     /// Core-owned mutable state budget in bytes.
     pub state_budget_bytes: NonZeroU64,
@@ -292,7 +292,9 @@ impl NodeBootstrap {
             {
                 None => PresetRef {
                     name: "empty-core".into(),
-                    revision: NonZeroU32::MIN,
+                    // the §3.10 default is empty-core@2 (bound to the fsp01 BOM r3); a revision is immutable (§5),
+                    // so @1 keeps resolving for a node.toml that names it
+                    revision: NonZeroU32::MIN.saturating_add(1),
                 },
                 Some(v) => preset(v)?,
             },

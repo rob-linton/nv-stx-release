@@ -141,6 +141,7 @@ fn scope(namespace: u8) -> StoreScope {
 const LIMITS: EngineLimits = EngineLimits {
     record_size: 4096,
     max_inline_records: 16,
+    inline_max: nv_stx_metadata::value::INLINE_PAYLOAD_MAX as u64,
 };
 
 /// The FIPS 180-2 known answers.
@@ -275,6 +276,26 @@ fn deny_permit_mismatch_yields_no_verdict() {
     );
 }
 
+/// G12 for a CRC-32C permit (SEAM-08 bit 18). PRESERVE: the engine's own length and a permit CRC equal to the worker's
+/// received CRC (RFC 3720's check value of "123456789" stands in: G12 compares, it does not compute) yield a verdict
+/// whose digest is still the engine's own SHA-256. DENY: another CRC, or another length, yields none.
+#[test]
+fn g12_crc32c_matches_length_and_received_crc_and_keeps_the_engines_sha256() {
+    let st = MemStore::default();
+    let r = session_over(&st, b"abc", 2);
+    let v = r
+        .verdict_crc32c(commit(), [0x5A; 16], 3, 0xE306_9283, 0xE306_9283)
+        .unwrap();
+    assert_eq!(hex(v.digest()), SHA256_ABC);
+    assert_eq!((v.actual_len(), v.commit_id()), (3, commit()));
+    assert!(
+        r.verdict_crc32c(commit(), [0x5A; 16], 3, 0xE306_9283, 0xE306_9282)
+            .is_none()
+    );
+    assert!(r.verdict_crc32c(commit(), [0x5A; 16], 4, 7, 7).is_none());
+    assert!(r.verdict_crc32c(commit(), [0x5A; 16], 2, 7, 7).is_none());
+}
+
 /// DENY: a store scope of another namespace is refused before any write.
 #[test]
 fn deny_foreign_store_scope_writes_nothing() {
@@ -324,6 +345,12 @@ fn deny_selected_transform_writes_nothing() {
         let e = PutSession::begin(&ctx, &st, scope(2), &put_req(10), &LIMITS, lease()).unwrap_err();
         assert_eq!(e.code(), err::ERR_UNSUPPORTED, "{name}");
         assert!(st.0.lock().unwrap().payloads.is_empty(), "{name}");
+        // B4: the inline door refuses it too, so a transformed (encrypted, compressed) body never lands in TiKV
+        // as an inline plaintext value
+        let e = PutSession::begin_object(&ctx, &st, scope(2), &put_req(10), &LIMITS, lease())
+            .unwrap_err();
+        assert_eq!(e.code(), err::ERR_UNSUPPORTED, "{name} (inline)");
+        assert!(st.0.lock().unwrap().payloads.is_empty(), "{name} (inline)");
     }
 }
 
@@ -481,6 +508,7 @@ fn publish_req<'a>(
         commit_id: commit(),
         manifest_id: ManifestId::from_bytes([0x71; 16]).unwrap(),
         receipts: r.receipts(),
+        inline: r.inline(),
         etag: b"\"e\"".to_vec(),
         committed_at_ns: 1,
         placement_generation: 1,
@@ -876,7 +904,7 @@ async fn preserve_put_then_get_round_trip() {
             bucket: put.bucket,
             key: put.key.clone(),
             version: VersionSelector::Current,
-            range: None,
+            range: None.into(),
         };
         let mut g = engine
             .get(
@@ -901,6 +929,185 @@ async fn preserve_put_then_get_round_trip() {
             b.len()
         );
     }
+}
+
+/// B4 PRESERVE end to end: a one-record whole PUT begun with `begin_object` carries its body inline. Nothing reaches
+/// the store, the publication writes the bytes into ObjectVersion field 22 (no manifest page, no directory row), the
+/// head says inline, and `pipeline::get` serves the bytes from the version alone: whole (checked against field 21,
+/// `DigestVerified`) and by a range (`RecordCrcs`). A two-record body under `begin_object` is still written as records.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn preserve_inline_put_then_get_round_trip() {
+    use crate::pipeline::engine::{GetRequest, VersionSelector};
+    use crate::pipeline::get::{GetEngine, PayloadCheck};
+    use crate::pipeline::read::ReadConfig;
+    use nv_stx_kernel::resources::buffers::{HostPool, PoolConfig};
+    use nv_stx_metadata::authority::{ManifestPageKey, ObjectHeadKey};
+    use nv_stx_metadata::records::publication::ObjectHead;
+    use nv_stx_metadata::records::record_directory::ManifestPageBody;
+    use nv_stx_types::generation::ExecutionGeneration;
+
+    let ctx = context();
+    let md = Mem::default();
+    let store = Arc::new(RoundTripStore::default());
+    let b = body(4000);
+    let put = put_req(b.len() as u64);
+    let mut s =
+        PutSession::begin_object(&ctx, store.as_ref(), scope(2), &put, &LIMITS, lease()).unwrap();
+    let mut ids = Counter(0);
+    for w in b.chunks(1000) {
+        s.write(w, &mut ids).await.unwrap();
+    }
+    let ready = s.finish().unwrap();
+    assert!(
+        ready.receipts().is_empty(),
+        "an inline body writes no record"
+    );
+    assert_eq!(ready.inline().map(|i| i.bytes().to_vec()), Some(b.clone()));
+    assert_eq!(ids.0, 0, "no record ID is drawn");
+    assert!(
+        store.recs.lock().unwrap().is_empty(),
+        "nothing reaches the store"
+    );
+    let digest = *ready.sha256();
+    let v = ready
+        .verdict(commit(), [0x5A; 16], b.len() as u64, &digest)
+        .unwrap();
+    publish(&md, &publish_req(&ctx, &put, &ready, &v))
+        .await
+        .unwrap();
+    let ver = read::<ObjectVersion>(
+        &md,
+        &ctx,
+        &ObjectVersionKey {
+            bucket: put.bucket,
+            key: put.key.clone(),
+            generation: put.generation,
+        },
+    )
+    .unwrap()
+    .record;
+    assert_eq!(ver.inline_payload, b);
+    assert!(ver.manifest_root.is_none());
+    assert_eq!(ver.payload_sha256, digest.to_vec());
+    let head = read::<ObjectHead>(
+        &md,
+        &ctx,
+        &ObjectHeadKey {
+            bucket: put.bucket,
+            key: put.key.clone(),
+        },
+    )
+    .unwrap()
+    .record;
+    assert!(head.payload_inline && head.manifest_root.is_none());
+    let page = read::<ManifestPageBody>(
+        &md,
+        &ctx,
+        &ManifestPageKey {
+            manifest: ManifestId::from_bytes([0x71; 16]).unwrap(),
+            page: 0,
+        },
+    );
+    assert!(page.is_none(), "an inline version writes no manifest page");
+
+    let pool = HostPool::new(PoolConfig {
+        slots: 8,
+        slot_bytes: 8192,
+        align: 64,
+    })
+    .unwrap();
+    let engine = GetEngine::start(
+        md.clone(),
+        Arc::clone(&store),
+        pool,
+        ReadConfig {
+            read_workers: 1,
+            verify_workers: 1,
+            decode_workers: 1,
+            depth: 4,
+            max_streams: 2,
+            readahead: 2,
+            respawn: crate::pipeline::stage::DEFAULT_RESPAWN,
+        },
+    );
+    for (range, want, check) in [
+        (None, b.clone(), PayloadCheck::DigestVerified),
+        (
+            nv_stx_types::ByteRange::new(100, 1100),
+            b[100..1100].to_vec(),
+            PayloadCheck::RecordCrcs,
+        ),
+    ] {
+        let mut read_scope = scope(2);
+        read_scope.ops = StoreOps::READ;
+        read_scope.writer_epoch = None;
+        let req = GetRequest {
+            bucket: put.bucket,
+            key: put.key.clone(),
+            version: VersionSelector::Current,
+            range: range.into(),
+        };
+        let mut g = engine
+            .get(
+                Arc::clone(&ctx),
+                &req,
+                read_scope,
+                ExecutionGeneration::new(1).unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(g.meta().generation, put.generation);
+        let mut got = Vec::new();
+        while let Some(item) = g.next().await {
+            got.extend_from_slice(item.unwrap().view());
+        }
+        assert_eq!(got, want, "the GET serves the inline bytes ({range:?})");
+        assert_eq!(g.payload_check(), check);
+    }
+
+    // a body of more than one record is never inline, even under begin_object
+    let two = body(5000);
+    let put2 = put_req(two.len() as u64);
+    let mut s =
+        PutSession::begin_object(&ctx, store.as_ref(), scope(2), &put2, &LIMITS, lease()).unwrap();
+    for w in two.chunks(1000) {
+        s.write(w, &mut ids).await.unwrap();
+    }
+    let ready2 = s.finish().unwrap();
+    assert!(ready2.inline().is_none());
+    assert_eq!(ready2.receipts().len(), 2);
+}
+
+/// B4 DENY (INV-IO-19): publication refuses an inline body the verdict did not match (its digest is not the
+/// verdict's), before any transaction, and writes nothing.
+#[test]
+fn deny_inline_body_without_its_verdict_publishes_nothing() {
+    let ctx = context();
+    let md = Mem::default();
+    let st = MemStore::default();
+    let b = body(4000);
+    let put = put_req(b.len() as u64);
+    let mut s = PutSession::begin_object(&ctx, &st, scope(2), &put, &LIMITS, lease()).unwrap();
+    block_on(s.write(&b, &mut Counter(0))).unwrap();
+    let ready = s.finish().unwrap();
+    assert!(ready.inline().is_some());
+    // a verdict for this commit and length whose digest is not the body's
+    let v = PermitVerdict::for_test(commit(), b.len() as u64);
+    let err = block_on(publish(&md, &publish_req(&ctx, &put, &ready, &v))).unwrap_err();
+    assert_eq!(err.code(), err::ERR_INTERNAL);
+    assert!(
+        read::<ObjectVersion>(
+            &md,
+            &ctx,
+            &ObjectVersionKey {
+                bucket: put.bucket,
+                key: put.key.clone(),
+                generation: put.generation,
+            },
+        )
+        .is_none(),
+        "nothing is published"
+    );
 }
 
 /// PRESERVE end to end, multipart (PILOT S2; the path `aws s3 cp` takes for a large object): two parts are written by
@@ -930,6 +1137,7 @@ async fn preserve_complete_then_get_round_trip() {
     let limits = EngineLimits {
         record_size: MIB,
         max_inline_records: 16,
+        inline_max: 0,
     };
     let parts: [Vec<u8>; 2] = [
         body(MIN_PART_SIZE as usize),
@@ -988,6 +1196,7 @@ async fn preserve_complete_then_get_round_trip() {
             commit_id,
             manifest_id: ManifestId::from_bytes([0x81 + n; 16]).unwrap(),
             receipts: ready.receipts(),
+            inline: None,
             etag: etag.clone(),
             committed_at_ns: now_ns as i64,
             placement_generation: 7,
@@ -1087,7 +1296,7 @@ async fn preserve_complete_then_get_round_trip() {
             bucket,
             key: okey.clone(),
             version: VersionSelector::Current,
-            range,
+            range: range.into(),
         };
         let mut g = engine
             .get(
@@ -1209,6 +1418,7 @@ async fn preserve_chunked_put_round_trip_one_gib() {
             commit_id: commit(),
             manifest_id,
             receipts: ready.receipts(),
+            inline: None,
             etag: b"\"e\"".to_vec(),
             committed_at_ns: 1,
             placement_generation: 1,
@@ -1306,7 +1516,7 @@ async fn preserve_chunked_put_round_trip_one_gib() {
             bucket: put.bucket,
             key: put.key.clone(),
             version: VersionSelector::Current,
-            range,
+            range: range.into(),
         };
         // each GET is its own request with its own 5 s deadline: the 1 GiB PUT above can outlast the PUT's context
         // on a slow (aarch64 debug) build, and a read must not inherit a deadline the write already spent
@@ -1369,6 +1579,7 @@ fn deny_crash_after_a_chunk_leaves_only_unreferenced_staging() {
         commit_id: commit(),
         manifest_id: ManifestId::from_bytes([0x71; 16]).unwrap(),
         receipts: ready.receipts(),
+        inline: None,
         etag: b"\"e\"".to_vec(),
         committed_at_ns: 1,
         placement_generation: 1,
@@ -1479,6 +1690,7 @@ fn deny_crash_after_a_chunk_leaves_only_unreferenced_staging() {
             commit_id: restart_commit,
             manifest_id: ManifestId::from_bytes([0x72; 16]).unwrap(),
             receipts: again.receipts(),
+            inline: None,
             etag: b"\"e\"".to_vec(),
             committed_at_ns: 1,
             placement_generation: 1,
@@ -1581,6 +1793,7 @@ async fn preserve_a_new_put_after_a_failed_chunked_put_publishes_and_reads_back(
             commit_id: commit2,
             manifest_id: ManifestId::from_bytes([0x72; 16]).unwrap(),
             receipts: ready2.receipts(),
+            inline: None,
             etag: b"\"e2\"".to_vec(),
             committed_at_ns: 2,
             placement_generation: 1,
@@ -1622,7 +1835,7 @@ async fn preserve_a_new_put_after_a_failed_chunked_put_publishes_and_reads_back(
         bucket: put2.bucket,
         key: put2.key.clone(),
         version: VersionSelector::Current,
-        range: None,
+        range: None.into(),
     };
     let mut g = engine
         .get(
@@ -1810,6 +2023,7 @@ fn staged_rows_of_a_chunked_put_that_never_published_retire_through_the_outbox_c
         commit_id: commit(),
         manifest_id: ManifestId::from_bytes([0x71; 16]).unwrap(),
         receipts: ready.receipts(),
+        inline: None,
         etag: b"\"e\"".to_vec(),
         committed_at_ns: 1,
         placement_generation: 1,
@@ -1887,4 +2101,121 @@ fn staged_rows_of_a_chunked_put_that_never_published_retire_through_the_outbox_c
         "the handoff and the audit event"
     );
     assert!((0..20).all(|i| state(&md, i) == protected));
+}
+
+/// B4 M1 PRESERVE: an unversioned overwrite of an inline object frees the old inline value. Two inline PUTs at one
+/// key; the second commits the `gc.handoff` of the first, and CP-017's consumer, on that handoff, deletes the first
+/// version's rows (version, order, release), so its bytes no longer sit in TiKV. The current version is untouched
+/// and still inline, and a second pass deletes nothing (the cursor persisted, the rows are gone).
+#[test]
+fn an_overwrite_frees_the_old_inline_value() {
+    use crate::pipeline::gc_handoff::partition;
+    use crate::pipeline::multipart::tests::seed_bucket;
+    use crate::pipeline::reclaim::{LiveLeases, consume_handoffs};
+    use nv_stx_errors::Deadline;
+    use nv_stx_metadata::authority::{MetadataScope, ObjectVersionOrderKey, VersionReleaseRowKey};
+    use nv_stx_metadata::records::policy_state::Versioning;
+    use nv_stx_metadata::records::publication::{ObjectVersionOrder, VersionReleaseRow};
+    use std::time::{Duration, Instant};
+
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    let st = MemStore::default();
+    let first = put_req(4000);
+    let mut second = put_req(3000);
+    second.generation = InternalGenerationId::from_bytes([0x12; 16]).unwrap();
+    for (put, n) in [(&first, 0x61u8), (&second, 0x62)] {
+        let b = body(put.len as usize);
+        let mut s = PutSession::begin_object(&ctx, &st, scope(2), put, &LIMITS, lease()).unwrap();
+        block_on(s.write(&b, &mut Counter(0))).unwrap();
+        let ready = s.finish().unwrap();
+        assert!(ready.inline().is_some(), "{n:#x} is inline");
+        let id = CommitId::from_bytes([n; 16]).unwrap();
+        let digest = *ready.sha256();
+        let v = ready.verdict(id, [0x5A; 16], put.len, &digest).unwrap();
+        let req = PublishRequest {
+            commit_id: id,
+            manifest_id: ManifestId::from_bytes([n.wrapping_add(0x10); 16]).unwrap(),
+            audit_event_id: nv_stx_types::id::AuditEventId::from_bytes([n.wrapping_add(0x20); 16])
+                .unwrap(),
+            outbox_event_id: nv_stx_types::id::OutboxEventId::from_bytes(
+                [n.wrapping_add(0x30); 16],
+            )
+            .unwrap(),
+            handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes(
+                [n.wrapping_add(0x40); 16],
+            )
+            .unwrap(),
+            staged_event_id: None,
+            ..publish_req(&ctx, put, &ready, &v)
+        };
+        block_on(publish(&md, &req)).unwrap();
+    }
+    let version = |p: &PutRequest| {
+        read::<ObjectVersion>(
+            &md,
+            &ctx,
+            &ObjectVersionKey {
+                bucket: p.bucket,
+                key: p.key.clone(),
+                generation: p.generation,
+            },
+        )
+        .map(|v| v.record)
+    };
+    let old = version(&first).expect("the overwritten version is still there before the sweep");
+    assert_eq!(old.inline_payload, body(4000));
+    let order = ObjectVersionOrderKey {
+        bucket: first.bucket,
+        key: first.key.clone(),
+        version_seq: old.version_seq,
+    };
+    let release = VersionReleaseRowKey {
+        bucket: first.bucket,
+        key: first.key.clone(),
+        generation: first.generation,
+    };
+    assert!(read::<ObjectVersionOrder>(&md, &ctx, &order).is_some());
+    assert!(read::<VersionReleaseRow>(&md, &ctx, &release).is_some());
+
+    let scope = MetadataScope::for_maintenance(
+        &ctx,
+        Deadline::after(Instant::now(), Duration::from_secs(30)),
+    );
+    let mut next = 0u8;
+    let mut mint = || -> Result<CommitId, NvStxError> {
+        next += 1;
+        Ok(CommitId::from_bytes([0xE0, next, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1]).unwrap())
+    };
+    let live = LiveLeases::default();
+    let p = partition(first.bucket, &first.key);
+    let c = block_on(consume_handoffs(
+        &md,
+        &scope,
+        p,
+        first.bucket,
+        &live,
+        1_000,
+        &mut mint,
+    ))
+    .unwrap();
+    // two audit events and one handoff; the handoff deletes the three rows of the inline version
+    assert_eq!((c.events, c.retired_rows, c.stopped), (3, 3, false));
+    assert!(version(&first).is_none(), "the old inline value is freed");
+    assert!(read::<ObjectVersionOrder>(&md, &ctx, &order).is_none());
+    assert!(read::<VersionReleaseRow>(&md, &ctx, &release).is_none());
+    let cur = version(&second).expect("the current version is untouched");
+    assert_eq!(cur.inline_payload, body(3000));
+    let again = block_on(consume_handoffs(
+        &md,
+        &scope,
+        p,
+        first.bucket,
+        &live,
+        1_000,
+        &mut mint,
+    ))
+    .unwrap();
+    assert_eq!(again.retired_rows, 0, "nothing is left to free");
 }

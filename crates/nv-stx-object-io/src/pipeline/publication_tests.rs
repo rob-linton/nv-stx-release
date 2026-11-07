@@ -720,6 +720,7 @@ impl Case {
             commit_id: self.commit,
             manifest_id: self.manifest,
             receipts: &self.receipts,
+            inline: None,
             etag: b"\"0123456789abcdef0123456789abcdef\"".to_vec(),
             committed_at_ns: 1_762_000_000_000_000_000,
             placement_generation: self.placement_generation,

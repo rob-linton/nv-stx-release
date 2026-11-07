@@ -38,7 +38,7 @@ use nv_stx_cp_019_tikv_metadata::bed_source::{
     seed_bucket,
 };
 use nv_stx_cp_019_tikv_metadata::client::{
-    MetaCaBundle, MetaTls, client_config, install_crypto_provider,
+    MetaCaBundle, MetaLink, MetaTls, install_crypto_provider, link_config,
 };
 use nv_stx_identity::names::{LeafUsage, VerifiedLeaf};
 use nv_stx_types::NamespaceScope;
@@ -59,11 +59,12 @@ pub(crate) const FLAGS: &[&str] = &[
     "--principal",
     "--bucket",
     "--trust-domain",
+    "--meta-link",
 ];
 
 pub(crate) const USAGE: &str = "usage: bed-seed-bucket --pd <host:port> --ca <pem> --cert <pem> --key <0600 pem> \
 --tenant <tn_…> --namespace <ns_…> --principal <pi_…> [--bucket <name, default p5-3d-seed>] \
-[--trust-domain <dev-…>]";
+[--trust-domain <dev-…>] [--meta-link mtls|loopback-plaintext]";
 
 pub(crate) const EXIT_WRITTEN: i32 = 0;
 pub(crate) const EXIT_REFUSED: i32 = 1;
@@ -90,6 +91,8 @@ pub(crate) struct Args {
     pub(crate) principal: PrincipalId,
     pub(crate) bucket: String,
     pub(crate) trust_domain: Option<String>,
+    /// F: `--meta-link` (`mtls` when absent): how the write reaches PD/TiKV. The trust-domain gate runs either way.
+    pub(crate) meta_link: Option<String>,
 }
 
 /// The bucket-name rule (SEAM-02 §3.3 `BucketName`), the library's (`bed_source::is_bucket_name`), so a bad name is
@@ -147,6 +150,11 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Args, St
             .map_err(|_| "--principal is not a principal ID".to_string())?,
         bucket,
         trust_domain: opt("--trust-domain"),
+        meta_link: match opt("--meta-link") {
+            None => None,
+            Some(v) if v == "mtls" || v == "loopback-plaintext" => Some(v),
+            Some(_) => return Err("--meta-link must be mtls or loopback-plaintext".into()),
+        },
     })
 }
 
@@ -209,13 +217,14 @@ impl BucketWriter for TikvWriter {
             .enable_all()
             .build()
             .map_err(|_| "no async runtime")?;
+        let link = MetaLink::named(a.meta_link.as_deref(), tls)?;
+        let pd = vec![a.pd.clone()];
+        let cfg = link_config(&link, &pd, Duration::from_secs(10))
+            .ok_or("--meta-link loopback-plaintext needs a loopback --pd")?;
         rt.block_on(async {
             let write = async {
-                let client = tikv_client::TransactionClient::new_with_config(
-                    vec![a.pd.clone()],
-                    client_config(&tls, Duration::from_secs(10)),
-                )
-                .await
+                let client = tikv_client::TransactionClient::new_with_config(pd, cfg)
+                    .await
                 .map_err(|_| "the metadata store cannot be reached".to_string())?;
                 seed_bucket(&client, seed).await.map_err(|e| {
                     format!(

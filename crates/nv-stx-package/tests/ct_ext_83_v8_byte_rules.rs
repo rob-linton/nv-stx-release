@@ -1,8 +1,8 @@
 //! CT-EXT-83: SEAM-16 V8's extension part, the byte rules of §3.6.1 (0.11), through the real verifier.
 //!
-//! Every refusal is paired with an acceptance that differs from it in one place. An accepted case passes V8 and is then
-//! refused by the next check that is not implemented (`EXT_CHECKS_NOT_IMPLEMENTED`), which is how "passes V8" shows
-//! from outside: no plugin is admitted while V9 and V11 are open.
+//! Every refusal is paired with an acceptance that differs from it in one place. An accepted case passes V8 and every
+//! later step-8 check (a packed configless descriptor for V9, node authority and the interim ceilings for V10's
+//! authority half and V11), so "passes V8" shows from outside as an admitted plugin.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -14,11 +14,17 @@
 
 use std::num::NonZeroU64;
 
+use nv_stx_package::assemble::configless_release_descriptor;
 use nv_stx_package::manifest::FileMode;
 use nv_stx_package::{
-    AdmissionMode, ArtifactManifest, ArtifactWriter, DepCode, PlatformFacts, VerificationPolicy,
-    VerifyError, WriterFile, sha256, verify_slice,
+    AdmissionMode, ArtifactManifest, ArtifactWriter, Ceilings, DepCode, InstallAuthority,
+    PlatformFacts, VerificationPolicy, VerifyError, WriterFile, sha256, verify_slice,
 };
+
+/// The packed configless descriptor of package `ct-ext-83` (SEAM-17 §3.16.2) and its `schema_digest`, so V9 passes.
+fn descriptor() -> (Vec<u8>, [u8; 32]) {
+    configless_release_descriptor("ct-ext-83", "bucket_binding").unwrap()
+}
 use serde_json::{Value, json};
 
 const REV: &str = "0123456789abcdef0123456789abcdef01234567";
@@ -151,7 +157,7 @@ fn manifest(case: &Case) -> Value {
         "privileges": {"class": "bucket-plugin", "capabilities": [], "egress_profiles": [],
                        "native_operations": [], "unsafe_exception": false},
         "resources": {"memory_bytes": 1, "memlock_bytes": 0, "cpu_milli": 1, "hugepages_2m": 0, "disk_bytes": 0},
-        "config": {"descriptor_path": "share/config.json", "schema_sha256": nv_stx_package::digest::hex(&sha256(b"{}"))},
+        "config": {"descriptor_path": "share/config.json", "schema_sha256": nv_stx_package::digest::hex(&descriptor().1)},
         "build": {"source_revision": REV, "source_tree_sha256": "11".repeat(32), "lockfile_sha256": "22".repeat(32),
                   "toolchain_rustc": RUSTC, "records": records},
         "sbom": {"path": "share/sbom.json", "format": "cyclonedx-json"},
@@ -175,13 +181,14 @@ fn manifest(case: &Case) -> Value {
     })
 }
 
-/// Builds the case and verifies it in development mode; returns (code, step, detail).
-fn verdict(case: &Case) -> (DepCode, u8, String) {
+/// Builds the case and verifies it in development mode under node authority with the interim node ceilings; returns
+/// `Ok` or the refusal (code, step, detail).
+fn verdict(case: &Case) -> Result<(), (DepCode, u8, String)> {
     let template: ArtifactManifest = serde_json::from_value(manifest(case)).unwrap();
     let bin = elf(&case.needed);
     let rec = record(&bin);
     let sbom = b"{\"bomFormat\":\"CycloneDX\"}".to_vec();
-    let cfg = b"{}".to_vec();
+    let cfg = descriptor().0;
     let mut files = vec![WriterFile {
         path: "bin/worker".into(),
         mode: FileMode::Executable,
@@ -225,26 +232,30 @@ fn verdict(case: &Case) -> (DepCode, u8, String) {
         card: "bf3-b3220".into(),
         ..PlatformFacts::default()
     };
+    let ceilings = Ceilings::interim_node().unwrap();
     let policy = VerificationPolicy {
         mode: AdmissionMode::Development {
             epoch: NonZeroU64::new(3).unwrap(),
         },
         trust: None,
         platform: &pf,
+        abi_basis: nv_stx_package::AbiBasis::InstalledHost,
         staging_budget_bytes: 1 << 31,
         expected_digest: Some(w.artifact_digest()),
         now_unix_s: None,
+        install_authority: InstallAuthority::Node,
+        ceilings: Some(&ceilings),
     };
     match verify_slice(&bytes, &policy) {
-        Err(VerifyError::Rejected(r)) => (r.code, r.step(), r.detail),
-        Ok(_) => panic!("a plugin artifact passed verification: V9 and V11 are not implemented"),
+        Ok(_) => Ok(()),
+        Err(VerifyError::Rejected(r)) => Err((r.code, r.step(), r.detail)),
         Err(e) => panic!("no verdict: {e:?}"),
     }
 }
 
 /// Refused by V8 with `subcode`.
 fn refused(case: &Case, subcode: &str) {
-    let (code, step, detail) = verdict(case);
+    let (code, step, detail) = verdict(case).expect_err(subcode);
     assert_eq!(
         (code, step),
         (DepCode::ExtPackageRejected, 8),
@@ -256,14 +267,9 @@ fn refused(case: &Case, subcode: &str) {
     );
 }
 
-/// Passes V8 (and every implemented step-8 check), then meets the unimplemented V9/V11.
+/// Passes V8 and every later step-8 check: the plugin is admitted.
 fn passes(case: &Case) {
-    let (code, step, detail) = verdict(case);
-    assert_eq!(
-        (code, step),
-        (DepCode::ExtensionChecksNotImplemented, 8),
-        "{detail}"
-    );
+    assert_eq!(verdict(case), Ok(()));
 }
 
 const BASE: [&str; 3] = ["libc.so.6", "libgcc_s.so.1", "ld-linux-aarch64.so.1"];

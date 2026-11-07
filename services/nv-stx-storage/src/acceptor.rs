@@ -764,7 +764,10 @@ fn local_hello(meta_host: bool) -> Option<LocalHello> {
         .with(Feature::TRANSPORT_LOCAL_OWNED)
         .with(Feature::PERMIT_SHA256)
         // §3.3: the worker collects a continued Complete part list (exec::serve `collect_parts`)
-        .with(Feature::EXEC_COMPLETE_CONTINUATION);
+        .with(Feature::EXEC_COMPLETE_CONTINUATION)
+        // bit 18: an unsigned PutObject's permit may carry CRC-32C, matched with the combine of the verified window
+        // CRCs (exec::put `PutExec::window`)
+        .with(Feature::PERMIT_CRC32C);
     // SEAM-08 INV-RPC-05: bit 15 is offered only by a storage that serves method 8, and never made required
     if meta_host {
         supported = supported.with(Feature::META_POLICY_STATE);
@@ -1014,7 +1017,33 @@ struct Conn {
     /// wiped once, when the connection drops. Every other frame gets its own packet, wiped after its send.
     #[cfg_attr(not(feature = "bed-config-source"), allow(dead_code))]
     send_buf: std::cell::RefCell<Zeroizing<Vec<u8>>>,
+    /// The largest frame body the kernel takes in one packet on this socket ([`send_cap`]).
+    #[cfg_attr(not(feature = "bed-config-source"), allow(dead_code))]
+    send_cap: usize,
 }
+
+/// Raises the socket's send buffer so one packet can carry a hard-cap frame (a GET window at the lb's plan size), and
+/// returns the largest frame body the kernel then takes in one packet. An AF_UNIX `SOCK_SEQPACKET` packet is refused
+/// above `SO_SNDBUF` − 32 bytes, and the kernel caps `SO_SNDBUF` at twice `net.core.wmem_max`, which storage never
+/// changes: on a stock host (212,992) a packet is at most 425,952 bytes, as nv-stx-lb measured (its `send_cap`).
+fn send_cap(s: &SeqpacketSocket) -> usize {
+    use rustix::net::sockopt::{set_socket_send_buffer_size, socket_send_buffer_size};
+    let want = HEADER_LEN.saturating_add(usize::try_from(HARD_MAX_FRAME_BODY).unwrap_or(0));
+    // the kernel caps it at wmem_max; what it granted is read back below
+    let _ = set_socket_send_buffer_size(s, want.saturating_add(UNIX_PACKET_OVERHEAD));
+    socket_send_buffer_size(s)
+        .unwrap_or(0)
+        .saturating_sub(UNIX_PACKET_OVERHEAD)
+        .saturating_sub(HEADER_LEN)
+}
+
+/// The bytes of `SO_SNDBUF` an AF_UNIX datagram cannot use (Linux `unix_dgram_sendmsg`; nv-stx-lb's measurement).
+const UNIX_PACKET_OVERHEAD: usize = 32;
+
+/// The most bytes a GET `WindowPosted` event adds around its window: the oneof key and length, `seq`, `logical_offset`,
+/// `len`, the window's key and length, and `crc32c`, each at its longest varint (41 bytes), rounded up.
+#[cfg_attr(not(feature = "bed-config-source"), allow(dead_code))]
+const WINDOW_EVENT_OVERHEAD: usize = 64;
 
 /// How long `recv` may keep reading waiting packets before it runs the session timer anyway (a chatty peer cannot
 /// hold off the drain budget).
@@ -1333,6 +1362,7 @@ fn serve_connection(sock: SeqpacketSocket, ctx: &ProcessCtx, stop: &AtomicBool) 
     {
         return;
     }
+    let send_cap = send_cap(&sock);
     let mut conn = Conn {
         sock,
         session: Session::new(Side::Acceptor, SessionConfig::default(), 0),
@@ -1340,6 +1370,7 @@ fn serve_connection(sock: SeqpacketSocket, ctx: &ProcessCtx, stop: &AtomicBool) 
         buf: Zeroizing::new(Vec::new()),
         reading_since: std::cell::Cell::new(None),
         send_buf: std::cell::RefCell::new(Zeroizing::new(Vec::new())),
+        send_cap,
     };
     conn.size_buffer();
     #[cfg_attr(not(feature = "bed-config-source"), allow(unused_mut))]
@@ -2066,6 +2097,7 @@ fn answer_exec(
                 meta,
                 keys,
                 pending: std::collections::VecDeque::new(),
+                owed: 0,
             };
             exec.dispatch(env, d, kind, &mut io)
         }
@@ -2100,6 +2132,8 @@ struct ConnStream<'a> {
     keys: &'a ReadyKeys,
     /// Events of this stream read while waiting for credit, delivered first.
     pending: std::collections::VecDeque<nv_stx_rpc::proto::exec::StreamEvent>,
+    /// Credits for events received and not yet returned (fewer than the session's `credit_batch`).
+    owed: u32,
 }
 
 #[cfg(feature = "bed-config-source")]
@@ -2131,11 +2165,17 @@ impl ConnStream<'_> {
             if !ev.as_ref().is_ok_and(payload_window) {
                 self.conn.wipe(n);
             }
-            // the event is consumed: one credit back to the lb (its allowance stays at the initial window)
-            if let Ok(a) = self.conn.session.grant_credit(self.id, 1)
-                && self.conn.exec(vec![a])
-            {
-                return Err(StreamClosed);
+            // the event is consumed: its credit goes back to the lb in batches of half the window
+            // (`machine::credit_batch`), so the lb always keeps more than half its allowance and a small PUT's events
+            // cost no STREAM_CREDIT (SEAM-08 §3.6 rule 9; the bound is unchanged: one credit per event received)
+            self.owed = self.owed.saturating_add(1);
+            if self.owed >= self.conn.session.credit_batch() {
+                let owed = core::mem::take(&mut self.owed);
+                if let Ok(a) = self.conn.session.grant_credit(self.id, owed)
+                    && self.conn.exec(vec![a])
+                {
+                    return Err(StreamClosed);
+                }
             }
             return ev.map(Some).map_err(|_| StreamClosed);
         }
@@ -2359,6 +2399,22 @@ impl crate::exec::route_put::StreamIo for ConnStream<'_> {
         // send_window logs its own failure
         self.event_header(w.body_len())
             .is_some_and(|h| self.conn.send_window(&h, &w))
+    }
+
+    fn max_window(&self) -> usize {
+        self.conn.window_cap()
+    }
+}
+
+#[cfg(feature = "bed-config-source")]
+impl Conn {
+    /// The most window bytes one GET `WindowPosted` frame can carry on this connection: the session's agreed frame
+    /// bound or the socket's packet cap, whichever is lower, less the event's own fields.
+    fn window_cap(&self) -> usize {
+        usize::try_from(self.session.decode_limits().body_bound())
+            .unwrap_or(0)
+            .min(self.send_cap)
+            .saturating_sub(WINDOW_EVENT_OVERHEAD)
     }
 }
 
@@ -2962,6 +3018,7 @@ mod tests {
             buf: Zeroizing::new(Vec::new()),
             reading_since: std::cell::Cell::new(None),
             send_buf: std::cell::RefCell::new(Zeroizing::new(Vec::new())),
+            send_cap: usize::MAX,
         };
         conn.size_buffer();
         let h = FrameHeader::new(FrameType::Hello, 0, 0, 8, DecodeLimits::PRE_HELLO).expect("hdr");
@@ -3197,6 +3254,7 @@ mod tests {
             buf: Zeroizing::new(Vec::new()),
             reading_since: std::cell::Cell::new(None),
             send_buf: std::cell::RefCell::new(Zeroizing::new(Vec::new())),
+            send_cap: usize::MAX,
         };
         conn.size_buffer();
         let stop = AtomicBool::new(false);
@@ -3243,6 +3301,7 @@ mod tests {
             meta: None,
             keys: &keys,
             pending: std::collections::VecDeque::new(),
+            owed: 0,
         };
         // PRESERVE
         let n = send(&window.encode_to_vec());
@@ -3263,6 +3322,117 @@ mod tests {
         assert!(
             io.conn.buf[..n].iter().all(|b| *b == 0),
             "an undecodable frame is wiped"
+        );
+    }
+
+    /// XO order, 7 November 2026 (frame decode: 8 STREAM_CREDIT frames per 64 KiB PUT on main). PRESERVE: a 64 KiB
+    /// PUT's 4 lb events (2 WindowPosted, StreamEnd, the permit) cost no STREAM_CREDIT, and a 40-event stream still
+    /// flows, its credits returned in 5 batches of 8 (`credit_batch` of 16) with the lb never short of a credit.
+    /// DENY: flow control still bounds memory: with storage taking nothing more, the lb's machine sends exactly its
+    /// 16-credit window and refuses the 17th event.
+    #[cfg(feature = "bed-config-source")]
+    #[test]
+    fn a_small_puts_events_cost_no_stream_credit_and_a_long_stream_is_still_bounded() {
+        use nv_stx_rpc::proto::exec as px;
+        let (me, peer) = pair("credit-batch");
+        let mut lb = ready_machine(Side::Initiator, SessionConfig::default());
+        let id = lb.open_stream().expect("open");
+        let req = FrameHeader::new(FrameType::Request, 0, id, 1, lb.decode_limits()).expect("hdr");
+        peer.send(&[&req.encode()[..], &[0u8][..]].concat())
+            .expect("request");
+        let mut conn = Conn {
+            sock: me,
+            session: ready_machine(Side::Acceptor, SessionConfig::default()),
+            started: Instant::now(),
+            buf: Zeroizing::new(Vec::new()),
+            reading_since: std::cell::Cell::new(None),
+            send_buf: std::cell::RefCell::new(Zeroizing::new(Vec::new())),
+            send_cap: usize::MAX,
+        };
+        conn.size_buffer();
+        let stop = AtomicBool::new(false);
+        let Recv::Frame(h, n) = conn.recv(&stop) else {
+            panic!("the lb's REQUEST");
+        };
+        assert!(!conn.feed(h, n));
+        conn.wipe(n);
+        let keys = ready_keys();
+        let mut io = ConnStream {
+            conn: &mut conn,
+            id,
+            stop: &stop,
+            meta: None,
+            keys: &keys,
+            pending: std::collections::VecDeque::new(),
+            owed: 0,
+        };
+        let event = |seq: u32| px::StreamEvent {
+            event: Some(px::stream_event::Event::WindowPosted(px::WindowPosted {
+                seq,
+                logical_offset: u64::from(seq) * 16,
+                len: 16,
+                window: vec![0xA5; 16],
+                crc32c: 1,
+            })),
+        };
+        // the lb sends one event only with one of its machine's credits
+        let send = |lb: &mut Session, seq: u32| -> Result<(), nv_stx_rpc::machine::LocalError> {
+            lb.send_event(id)?;
+            let body = event(seq).encode_to_vec();
+            let len = u32::try_from(body.len()).expect("len");
+            let h =
+                FrameHeader::new(FrameType::Event, 0, id, len, lb.decode_limits()).expect("hdr");
+            peer.send(&[&h.encode()[..], &body].concat())
+                .expect("event");
+            Ok(())
+        };
+        // every STREAM_CREDIT storage has sent so far, fed to the lb's machine: (frames, events)
+        let mut buf = vec![0u8; HEADER_LEN + DEFAULT_MAX_FRAME_BODY as usize + 1];
+        let mut drain = |lb: &mut Session| {
+            let (mut frames, mut events) = (0u32, 0u32);
+            while matches!(poll_in(peer.as_fd(), 0), Ok(true)) {
+                let n = peer.recv(&mut buf).expect("recv");
+                let (h, body) =
+                    frame::decode_datagram(&buf[..n], lb.decode_limits()).expect("frame");
+                assert_eq!(
+                    h.frame_type(),
+                    FrameType::StreamCredit,
+                    "storage sends only credit here"
+                );
+                frames += 1;
+                events += proto::Credit::decode(body).expect("credit").events;
+                assert!(lb.on_frame(h, body, 1).is_empty());
+            }
+            (frames, events)
+        };
+        // PRESERVE: a 64 KiB PUT's 4 events
+        for seq in 0..4 {
+            send(&mut lb, seq).expect("a credit for each of the PUT's events");
+            assert_eq!(io.pump().ok().flatten(), Some(event(seq)));
+        }
+        assert_eq!(drain(&mut lb), (0, 0), "a small PUT costs no STREAM_CREDIT");
+        // PRESERVE: 36 more, each sent as soon as the lb has a credit
+        let (mut frames, mut events) = (0, 0);
+        for seq in 4..40 {
+            send(&mut lb, seq).expect("the lb is never short of a credit");
+            assert_eq!(io.pump().ok().flatten(), Some(event(seq)));
+            let (f, e) = drain(&mut lb);
+            frames += f;
+            events += e;
+        }
+        assert_eq!(
+            (frames, events),
+            (5, 40),
+            "40 events' credits in 5 batches of 8"
+        );
+        // DENY: storage takes nothing more; the lb sends its full window of 16 and no 17th
+        for seq in 40..56 {
+            send(&mut lb, seq).expect("the window");
+        }
+        assert_eq!(
+            send(&mut lb, 56),
+            Err(nv_stx_rpc::machine::LocalError::NoCredit),
+            "the 17th event past the last credit is refused"
         );
     }
 
@@ -3290,6 +3460,7 @@ mod tests {
             buf: Zeroizing::new(Vec::new()),
             reading_since: std::cell::Cell::new(None),
             send_buf: std::cell::RefCell::new(Zeroizing::new(Vec::new())),
+            send_cap: usize::MAX,
         };
         conn.size_buffer();
         let stop = AtomicBool::new(false);
@@ -3308,6 +3479,7 @@ mod tests {
                 meta: None,
                 keys: &keys,
                 pending: std::collections::VecDeque::new(),
+                owed: 0,
             };
             if serve {
                 assert_eq!(crate::exec::serve::serving(&mut io, op), Some(()));
@@ -3407,6 +3579,7 @@ mod tests {
             buf: Zeroizing::new(Vec::new()),
             reading_since: std::cell::Cell::new(None),
             send_buf: std::cell::RefCell::new(Zeroizing::new(Vec::new())),
+            send_cap: usize::MAX,
         };
         conn.size_buffer();
         let stop = AtomicBool::new(false);
@@ -3484,6 +3657,7 @@ mod tests {
             buf: Zeroizing::new(Vec::new()),
             reading_since: std::cell::Cell::new(None),
             send_buf: std::cell::RefCell::new(Zeroizing::new(Vec::new())),
+            send_cap: usize::MAX,
         };
         conn.size_buffer();
         let stop = AtomicBool::new(false);
@@ -3521,6 +3695,7 @@ mod tests {
             buf: Zeroizing::new(Vec::new()),
             reading_since: std::cell::Cell::new(None),
             send_buf: std::cell::RefCell::new(Zeroizing::new(Vec::new())),
+            send_cap: usize::MAX,
         };
         (conn, peer)
     }
@@ -3680,5 +3855,61 @@ mod tests {
             // the reused buffer holds the header and fields only, never the payload
             assert!(conn.send_buf.borrow().len() < HEADER_LEN + 32, "case {seq}");
         }
+    }
+
+    /// Stage 1 (XO GO, 7 November 2026): a GET window at the lb's 256 KiB plan size. DENY: on a socket with the default
+    /// send buffer the packet is refused (it exceeds `SO_SNDBUF` − 32), and a session before HELLO caps a window under
+    /// 64 KiB. ALLOW: after [`send_cap`]'s raise the same frame crosses in one packet, decodes as prost's `WindowPosted`
+    /// with every byte, and passes §3.3's bound.
+    #[cfg(feature = "bed-config-source")]
+    #[test]
+    fn a_256_kib_get_window_crosses_in_one_packet_after_the_sndbuf_raise() {
+        use nv_stx_rpc::proto::exec as px;
+        let n = 262_144usize;
+        let window: Vec<u8> = (0..n).map(|i| (i % 251) as u8).collect();
+        let w = WindowRef {
+            seq: 3,
+            logical_offset: 1 << 20,
+            len: u32::try_from(n).expect("len"),
+            window: &window,
+            crc32c: 9,
+        };
+        let limits = DecodeLimits {
+            max_body: HARD_MAX_FRAME_BODY,
+            inline_payload: false,
+        };
+        let body_len = u32::try_from(w.body_len()).expect("len");
+        let h = FrameHeader::new(FrameType::Event, 0, 7, body_len, limits).expect("hdr");
+        // DENY: the default buffer refuses the packet
+        let (plain, _plain_peer) = send_conn("window-plain");
+        assert!(!plain.send_window(&h, &w));
+        // ALLOW: after the raise
+        let (me, peer) = pair("window-big");
+        let cap = send_cap(&me);
+        assert!(cap >= w.body_len(), "send cap {cap}");
+        let conn = Conn {
+            sock: me,
+            session: Session::new(Side::Acceptor, SessionConfig::default(), 0),
+            started: Instant::now(),
+            buf: Zeroizing::new(Vec::new()),
+            reading_since: std::cell::Cell::new(None),
+            send_buf: std::cell::RefCell::new(Zeroizing::new(Vec::new())),
+            send_cap: cap,
+        };
+        assert!(conn.send_window(&h, &w));
+        let mut buf = vec![0u8; HEADER_LEN + HARD_MAX_FRAME_BODY as usize + 1];
+        let got = peer.recv(&mut buf).expect("recv");
+        assert_eq!(got, HEADER_LEN + w.body_len());
+        let body = &buf[HEADER_LEN..got];
+        assert!(nv_stx_rpc::exec::body_within_bound(FrameType::Event, body));
+        match px::StreamEvent::decode(body).expect("decode").event {
+            Some(px::stream_event::Event::WindowPosted(p)) => {
+                assert_eq!((p.seq, p.len, p.crc32c), (3, w.len, 9));
+                assert!(p.window == window, "the window's bytes");
+            }
+            other => panic!("not a window: {other:?}"),
+        }
+        // DENY: before HELLO the session's 64 KiB bound caps the window, whatever the socket takes
+        assert_eq!(conn.window_cap(), 65_536 - WINDOW_EVENT_OVERHEAD);
     }
 }

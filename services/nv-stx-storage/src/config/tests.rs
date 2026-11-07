@@ -141,6 +141,71 @@ fn a_valid_config_gives_the_pools_endpoints_and_sockets() {
     assert_eq!(c.generation, 4);
 }
 
+/// S6.12: `[metadata] tikv_connections_per_store` defaults to four, takes 1-16 and refuses anything else.
+#[test]
+fn the_tikv_connection_count_defaults_to_four_and_is_bounded() {
+    let c = parse_t(&file(values("tikv-conns-absent"), ROLE)).expect("valid");
+    assert_eq!(c.tikv_connections_per_store, DEFAULT_TIKV_CONNECTIONS);
+    assert_eq!(DEFAULT_TIKV_CONNECTIONS, 4);
+    for n in [1_u32, 8, 16] {
+        let mut v = values("tikv-conns");
+        v["metadata"]["tikv_connections_per_store"] = json!(n);
+        let got = parse_t(&file(v, ROLE)).expect("valid");
+        assert_eq!(got.tikv_connections_per_store, n as usize);
+    }
+    for bad in [json!(0), json!(17), json!(-1), json!("4")] {
+        let mut v = values("tikv-conns-bad");
+        v["metadata"]["tikv_connections_per_store"] = bad.clone();
+        assert!(parse_t(&file(v, ROLE)).is_err(), "{bad} must be refused");
+    }
+}
+
+/// F DENY (operator ruling q40): a plaintext TiKV link with any PD endpoint off this host is refused at parse, as is an
+/// unknown link mode; mutual TLS stays the default.
+#[test]
+fn a_plaintext_tikv_link_to_a_remote_pd_is_refused() {
+    let c = parse_t(&file(values("tikv-link-absent"), ROLE)).expect("valid");
+    assert!(!c.tikv_loopback_plaintext, "mutual TLS is the default");
+    for eps in [
+        json!(["10.0.0.5:2379"]),
+        json!(["127.0.0.1:2379", "10.0.0.5:2379"]),
+        json!(["[fd00::7]:2379"]),
+    ] {
+        let mut v = values("tikv-link-remote");
+        v["metadata"]["pd_endpoints"] = eps.clone();
+        v["metadata"]["tikv_link"] = json!("loopback-plaintext");
+        let e = parse_t(&file(v, ROLE)).expect_err("a remote PD without mTLS");
+        assert!(e.to_string().contains(TIKV_LINK_KEY), "{eps}: {e}");
+    }
+    for bad in [json!("plaintext"), json!("none"), json!(true)] {
+        let mut v = values("tikv-link-bad");
+        v["metadata"]["tikv_link"] = bad.clone();
+        assert!(parse_t(&file(v, ROLE)).is_err(), "{bad} must be refused");
+    }
+}
+
+/// F ALLOW: every PD endpoint on loopback (v4 or v6) takes the plaintext link; `mtls` stays explicit TLS.
+#[test]
+fn a_plaintext_tikv_link_to_a_loopback_pd_is_accepted() {
+    for eps in [
+        json!(["127.0.0.1:2379"]),
+        json!(["127.0.0.1:2379", "[::1]:2380"]),
+    ] {
+        let mut v = values("tikv-link-local");
+        v["metadata"]["pd_endpoints"] = eps.clone();
+        v["metadata"]["tikv_link"] = json!("loopback-plaintext");
+        let c = parse_t(&file(v, ROLE)).expect("loopback plaintext");
+        assert!(c.tikv_loopback_plaintext, "{eps}");
+    }
+    let mut v = values("tikv-link-mtls");
+    v["metadata"]["tikv_link"] = json!("mtls");
+    assert!(
+        !parse_t(&file(v, ROLE))
+            .expect("mtls")
+            .tikv_loopback_plaintext
+    );
+}
+
 #[test]
 fn defaults_apply_when_optional_keys_are_absent() {
     // PRESERVE: the minimal config: one pool, one endpoint, the SEAM-19 runtime directory
@@ -675,30 +740,57 @@ fn pilot_the_bed_config_source_build_takes_bed_plain_pools() {
 #[test]
 fn pilot_namespace_profiles_is_refused_outside_a_bed_config_source_build() {
     let mut v = values("no-ns-profiles");
-    v["namespace_profiles"] = json!({"get_whole_digest_off": []});
+    v["namespace_profiles"] = json!({"get_whole_digest_on": []});
     assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY");
 }
 
-/// PILOT per-namespace GET digest switch (owner nv-stx's ruling (b)): a `bed-config-source` build takes
-/// `namespace_profiles.get_whole_digest_off`, a list of canonical namespace IDs; absent means ON for every namespace.
-/// DENY: a namespace ID that is not in its canonical text is refused (exit 78), never ignored.
+/// PILOT per-namespace GET digest switch (B2, OFF by default): a `bed-config-source` build takes
+/// `namespace_profiles.get_whole_digest_on`, a list of canonical namespace IDs; absent means OFF for every namespace.
+/// DENY: a namespace ID that is not in its canonical text is refused (exit 78), never ignored; the retired
+/// `get_whole_digest_off` key is refused as unknown, so an old config cannot silently mean the opposite.
 #[cfg(feature = "bed-config-source")]
 #[test]
 fn pilot_the_bed_build_takes_the_per_namespace_get_digest_switch() {
     let ns = nv_stx_types::id::NamespaceId::from_bytes([0x22; 16]).expect("a namespace ID");
     let mut v = values("ns-profiles");
-    v["namespace_profiles"] = json!({"get_whole_digest_off": [ns.to_text()]});
-    let off = parse_t(&file(v, ROLE)).expect("valid").get_whole_digest_off;
-    assert_eq!(off.into_iter().collect::<Vec<_>>(), vec![ns]);
+    v["namespace_profiles"] = json!({"get_whole_digest_on": [ns.to_text()]});
+    let on = parse_t(&file(v, ROLE)).expect("valid").get_whole_digest_on;
+    assert_eq!(on.into_iter().collect::<Vec<_>>(), vec![ns]);
     assert!(
         parse_t(&file(values("ns-profiles-absent"), ROLE))
             .expect("valid")
-            .get_whole_digest_off
+            .get_whole_digest_on
             .is_empty(),
-        "absent: ON in every namespace"
+        "absent: OFF in every namespace"
     );
     let mut v = values("ns-profiles-bad");
-    v["namespace_profiles"] = json!({"get_whole_digest_off": ["not-a-namespace"]});
+    v["namespace_profiles"] = json!({"get_whole_digest_on": ["not-a-namespace"]});
+    assert_eq!(refused(v).rule(), "DEP_CONFIG_INVALID");
+    let mut v = values("ns-profiles-retired");
+    v["namespace_profiles"] = json!({"get_whole_digest_off": [ns.to_text()]});
+    assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY");
+}
+
+/// B4 (PILOT, XO 7 November 2026): a `bed-config-source` build takes `namespace_profiles.inline_max_bytes`, 0 to
+/// 131,072; absent keeps the engine default. DENY: above SEAM-03's `INLINE_PAYLOAD_MAX` is refused (exit 78), never
+/// clamped.
+#[cfg(feature = "bed-config-source")]
+#[test]
+fn pilot_the_bed_build_takes_the_inline_threshold() {
+    for n in [0u64, 16_384, 131_072] {
+        let mut v = values("inline-max");
+        v["namespace_profiles"] = json!({"inline_max_bytes": n});
+        assert_eq!(parse_t(&file(v, ROLE)).expect("valid").inline_max, Some(n));
+    }
+    assert_eq!(
+        parse_t(&file(values("inline-max-absent"), ROLE))
+            .expect("valid")
+            .inline_max,
+        None,
+        "absent: the engine default"
+    );
+    let mut v = values("inline-max-big");
+    v["namespace_profiles"] = json!({"inline_max_bytes": 131_073});
     assert_eq!(refused(v).rule(), "DEP_CONFIG_INVALID");
 }
 

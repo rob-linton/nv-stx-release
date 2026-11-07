@@ -526,11 +526,20 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
         Arc::clone(&j),
     )
     .unwrap();
+    // and the console-binding store its registrations (0x8021, 0x8023)
+    let console = super::super::console::ConsoleHost::open(
+        Arc::clone(&j),
+        super::super::console_double::mk_store(&d.0.join("keys")),
+        Arc::new(super::super::console_double::FixedEpoch(1)),
+        1_762_400_000_000,
+    )
+    .unwrap();
     let h = Arc::new(
         ClaimHost::open(j, node(11), 1_762_400_000_000)
             .unwrap()
             .0
-            .with_packages(Some(Arc::new(store))),
+            .with_packages(Some(Arc::new(store)))
+            .with_console(Some(Arc::new(console))),
     );
     claim(&h, "admin");
     let bearer = format!("Bearer {}", login(&h, "admin"));
@@ -544,7 +553,7 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
             ops.push((method.to_uppercase(), path.clone()));
         }
     }
-    assert_eq!(ops.len(), 11, "the routes main serves: {ops:?}");
+    assert_eq!(ops.len(), 12, "the routes main serves: {ops:?}");
     // logout revokes the bearer, so it runs last
     ops.sort_by_key(|(m, p)| (m.as_str(), p.as_str()) == ("DELETE", CURRENT_SESSION_PATH));
     let mut uploads = 0u32;
@@ -590,6 +599,15 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
             ask(&h, &req)
         } else if (method.as_str(), path.as_str()) == ("POST", UPLOADS_PATH) {
             ask(&h, &reserve(0))
+        } else if (method.as_str(), path.as_str()) == ("POST", CONSOLE_BINDINGS_PATH) {
+            let body =
+                r#"{"console_url":"https://console.example.com/enroll","expected_trust":{}}"#;
+            let req = format!(
+                "POST {path} HTTP/1.1\r\nhost: node\r\nauthorization: {bearer}\r\n\
+                 idempotency-key: ik_ct35console0000000000\r\ncontent-length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            ask(&h, req.as_bytes())
         } else if path.starts_with("/local/") {
             // on a fresh, unclaimed host, so the documented 201 is what comes back
             let body = format!(r#"{{"admin":"admin","password":"{PW}"}}"#);

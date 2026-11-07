@@ -475,6 +475,20 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
         ))
         .with_footprint(footprint)
         .with_devmode(devmode.clone())
+        // MASTER_PLAN §9.4.19 task 1: the console-binding store folds its floor from the journal; an undecodable
+        // 0x8021 frame leaves it unopened and the route answers ERR_DEPENDENCY_UNAVAILABLE. Slice 2a: it signs the
+        // enrollment CSR and seals the console's secrets with the MK, and reads the key epoch from the floors
+        .with_console(
+            mgmt::console::ConsoleHost::open(
+                node.journal.clone(),
+                node.keys.clone(),
+                std::sync::Arc::new(node.floors.clone()),
+                now.saturating_mul(1000),
+            )
+            .map_err(|e| tracing::error!(error = ?e, "console bindings: the store did not open"))
+            .ok()
+            .map(std::sync::Arc::new),
+        )
         .with_mgmt_spki_sha256(node.mk_spki_sha256());
     #[cfg(feature = "bed-probe-root")]
     let runtime_dir = a.state_root.as_ref().map_or_else(

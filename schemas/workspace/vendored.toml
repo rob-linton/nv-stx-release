@@ -29,14 +29,21 @@
 # 6355f0597ec977e02bb4a708910321fa6cc02418ae551c9ed2e6d6d36122e3f3) and copied unmodified; 171 files, no build
 # script, no C/C++ or assembly (the protobuf code is pre-generated under src/generated/). Used with
 # default-features = false, so the `prometheus/push` feature and its reqwest -> native-tls -> openssl chain stay out.
+# Patch 0001 (S6.12, 7 Nov 2026): N gRPC connections per TiKV store, round-robin (Config.kv_connections_per_store,
+# default 1 as upstream; nv-stx-storage sets 4). Patch 0002 (F, 7 Nov 2026, operator ruling q40): without TLS the
+# client dials only a loopback IP. Patch 0003 (D37 lock batch, 7 Nov 2026): a no-value pessimistic lock skips keys the
+# transaction already holds (as TiKV's Go client), so batch_mutate does not lock a write set again. tree-sha256 is the
+# tree with all three patches applied.
 [[tree]]
 path        = "vendor/rust/client-rust-547a216"
 upstream    = "https://github.com/tikv/client-rust"
 commit      = "547a216fa1a4c2cca5dce5443b04d59e97014774"
 commit-date = "2026-10-13"
 license     = "Apache-2.0"
-tree-sha256 = "a81de1a59570b0f996f0f71f903b45b58798cef7cce5410232170f113e7bb03b"
+tree-sha256 = "a1dc596f38028ab8e3a22d40f2476b508a2529d7e82ab69f598675564e03d702"
 crates      = ["tikv-client"]
 consumers   = ["nv-stx-cp-019-tikv-metadata"]
 native      = false
 reason      = "SEAM-03 OD-MD-02 (a): pin the upstream Rust client and maintain a vendored copy; WP-M0-11 task 1"
+patches     = ["0001-kv-connections-per-store.patch", "0002-plaintext-loopback-only.patch",
+               "0003-skip-relock-of-held-keys.patch"]

@@ -134,7 +134,8 @@ pub enum Step {
 #[derive(Clone, Debug)]
 enum Kind {
     Read {
-        head: ResolvedHead,
+        /// The head the lb resolved; `None` (B3) until the worker's `HeadConfirm` names the version it resolved.
+        head: Option<ResolvedHead>,
         /// The object offset of the first byte (SEAM-09 §3.9: `logical_offset` is the object's): 0 for a whole GET.
         start: u64,
         expected: u64,
@@ -196,9 +197,24 @@ impl Operation {
         Self::new(
             scope,
             Kind::Read {
-                head,
+                head: Some(head),
                 start,
                 expected: expected_bytes,
+                client_bytes_sent: false,
+            },
+        )
+    }
+
+    /// B3: a GET of the current version that the lb did not resolve. The worker resolves it once; the operation adopts
+    /// the `HeadConfirm` it answers with (generation, length, ETag) and its `served` range (else the whole object) as
+    /// the bytes the stream must deliver, then checks every window against them as for a resolved GET.
+    pub fn read_unresolved(scope: proto::EnvelopeScope) -> Self {
+        Self::new(
+            scope,
+            Kind::Read {
+                head: None,
+                start: 0,
+                expected: 0,
                 client_bytes_sent: false,
             },
         )
@@ -395,19 +411,48 @@ impl Operation {
             .clone()
             .ok_or(OrderError::Invalid(ExecError::Missing { field: "exec" }))?;
         self.accepted = Some((exec_ref, a.commit_id.clone()));
-        match &self.kind {
-            Kind::Read { head, .. } => {
+        match &mut self.kind {
+            Kind::Read {
+                head,
+                start,
+                expected,
+                ..
+            } => {
                 let h = a
                     .head
                     .as_ref()
                     .ok_or(OrderError::Invalid(ExecError::Missing { field: "head" }))?;
-                // SEAM-08 INV-RPC-14: the GET stays on the resolved version; headers only after a matching HeadConfirm
-                if h.internal_generation != head.internal_generation
-                    || h.length != head.length
-                    || h.etag != head.etag
-                {
-                    let step = Step::Cancel(cancel(CANCEL_CLIENT_ABORT), Failure::HeadMismatch);
-                    return Ok(self.finish(State::Failed, step));
+                match head {
+                    // SEAM-08 INV-RPC-14: the GET stays on the resolved version; headers only after a matching
+                    // HeadConfirm
+                    Some(head) => {
+                        if h.internal_generation != head.internal_generation
+                            || h.length != head.length
+                            || h.etag != head.etag
+                        {
+                            let step =
+                                Step::Cancel(cancel(CANCEL_CLIENT_ABORT), Failure::HeadMismatch);
+                            return Ok(self.finish(State::Failed, step));
+                        }
+                    }
+                    // B3: the worker resolved the version; its HeadConfirm (validate_accepted checked the generation and
+                    // that `served` lies within the length) is the head every later window is checked against
+                    None => {
+                        let (s, e) = h
+                            .served
+                            .map_or((0, h.length), |r| (r.start, r.end_exclusive));
+                        *expected = e.checked_sub(s).ok_or(OrderError::Invalid(
+                            ExecError::Inconsistent {
+                                rule: "head.served.start <= head.served.end_exclusive",
+                            },
+                        ))?;
+                        *start = s;
+                        *head = Some(ResolvedHead {
+                            internal_generation: h.internal_generation.clone(),
+                            length: h.length,
+                            etag: h.etag.clone(),
+                        });
+                    }
                 }
                 Ok(self.finish(State::Streaming, Step::HeadersMayBeSent))
             }
@@ -544,6 +589,11 @@ impl Operation {
             commit_id: &commit_id,
             total_len: total,
             issuer: &issuer,
+            // a self-check of the lb's own permit, as `issuer`: the worker holds the alg to its dispatch (bit 18)
+            digest_alg: permit
+                .digest
+                .as_ref()
+                .map_or(exec::DIGEST_SHA256, |d| d.alg),
         };
         // SEAM-08 INV-RPC-06: the permit binds the stream's namespace, commit, ExecutionRef and actual length
         permit::sign_permit(&mut permit, key).map_err(OrderError::Invalid)?;

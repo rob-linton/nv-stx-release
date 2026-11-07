@@ -360,6 +360,8 @@ pub(crate) struct Report {
     pub(crate) meta: Vec<MetaSeen>,
     /// (P5-3d-1) The control-event credits the lb returned (the sum of its STREAM_CREDITs).
     pub(crate) credits: u64,
+    /// The lb's STREAM_CREDIT frames (credit batching: one per `credit_batch` of consumed events).
+    pub(crate) credit_frames: u32,
     /// (pilot goal 1, review H2) The lb's CANCEL frames: (stream, END_STREAM set).
     pub(crate) cancels: Vec<(u64, bool)>,
     /// (P5-3d-1) The EVENTs sent.
@@ -799,6 +801,7 @@ fn take_lb_frame(machine: &mut Session, h: FrameHeader, body: &[u8], r: &mut Rep
         FrameType::GoAway => r.goaway = true,
         FrameType::StreamCredit => {
             r.credits += u64::from(proto::Credit::decode(body).expect("credit").events);
+            r.credit_frames += 1;
         }
         FrameType::Cancel => r.cancels.push((h.stream_id(), h.flags() & END_STREAM != 0)),
         FrameType::Event => r

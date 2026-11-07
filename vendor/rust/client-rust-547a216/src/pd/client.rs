@@ -1,6 +1,8 @@
 // Copyright 2018 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::collections::HashMap;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -214,7 +216,10 @@ pub trait PdClient: Send + Sync + 'static {
 pub struct PdRpcClient<KvC: KvConnect + Send + Sync + 'static = TikvConnect, Cl = Cluster> {
     pd: Arc<RetryClient<Cl>>,
     kv_connect: KvC,
-    kv_client_cache: Arc<RwLock<HashMap<String, KvC::KvClient>>>,
+    // nv-stx patch 0001: up to `kv_connections` clients (one gRPC connection each) per store, used round-robin
+    kv_client_cache: Arc<RwLock<HashMap<String, Vec<KvC::KvClient>>>>,
+    kv_connections: usize,
+    kv_next: AtomicUsize,
     enable_codec: bool,
     region_cache: RegionCache<RetryClient<Cl>>,
 }
@@ -334,6 +339,8 @@ impl<KvC: KvConnect + Send + Sync + 'static, Cl> PdRpcClient<KvC, Cl> {
         Ok(PdRpcClient {
             pd: pd.clone(),
             kv_client_cache,
+            kv_connections: config.kv_connections_per_store.max(1),
+            kv_next: AtomicUsize::new(0),
             kv_connect: kv_connect(security_mgr),
             enable_codec,
             region_cache: RegionCache::new(pd),
@@ -341,20 +348,24 @@ impl<KvC: KvConnect + Send + Sync + 'static, Cl> PdRpcClient<KvC, Cl> {
     }
 
     async fn kv_client(&self, address: &str) -> Result<KvC::KvClient> {
-        if let Some(cached) = self.kv_client_cache.read().await.get(address) {
-            return Ok(cached.clone());
+        // nv-stx patch 0001: the pool fills lazily to `kv_connections`; then requests take its clients in turn, so
+        // concurrent requests to one store do not all share one HTTP/2 connection's stream lock
+        let pick = self.kv_next.fetch_add(1, Ordering::Relaxed);
+        if let Some(pool) = self.kv_client_cache.read().await.get(address) {
+            if pool.len() >= self.kv_connections {
+                return Ok(pool[pick % pool.len()].clone());
+            }
         }
         info!("connect to tikv endpoint: {:?}", address);
-        match self.kv_connect.connect(address).await {
-            Ok(client) => {
-                self.kv_client_cache
-                    .write()
-                    .await
-                    .insert(address.to_owned(), client.clone());
-                Ok(client)
-            }
-            Err(e) => Err(e),
+        let client = self.kv_connect.connect(address).await?;
+        let mut cache = self.kv_client_cache.write().await;
+        let pool = cache.entry(address.to_owned()).or_default();
+        if pool.len() < self.kv_connections {
+            pool.push(client.clone());
+            return Ok(client);
         }
+        // another caller filled the pool while this one connected: keep the pool, drop this connection
+        Ok(pool[pick % pool.len()].clone())
     }
 
     async fn invalidate_kv_client_cache(&self, address: &str) {
@@ -484,6 +495,65 @@ pub mod test {
         assert_eq!(kv1.addr, "foo");
         assert_eq!(kv2.addr, "foo");
         assert_eq!(connects.load(Ordering::SeqCst), 2);
+    }
+
+    // nv-stx patch 0001
+    #[tokio::test]
+    async fn test_kv_client_cache_pools_connections_per_store() {
+        #[derive(Clone)]
+        struct CountingConnect {
+            connects: Arc<AtomicUsize>,
+        }
+
+        #[async_trait]
+        impl KvConnect for CountingConnect {
+            type KvClient = MockKvClient;
+
+            async fn connect(&self, address: &str) -> Result<Self::KvClient> {
+                self.connects.fetch_add(1, Ordering::SeqCst);
+                let mut client = MockKvClient::default();
+                client.addr = address.to_owned();
+                Ok(client)
+            }
+        }
+
+        let connects = Arc::new(AtomicUsize::new(0));
+        let connects_clone = connects.clone();
+        let client = PdRpcClient::new(
+            Config::default().with_kv_connections_per_store(3),
+            move |_| CountingConnect {
+                connects: connects_clone.clone(),
+            },
+            |sm| async move {
+                Ok(RetryClient::new_with_cluster(
+                    sm,
+                    Config::default().timeout,
+                    MockCluster,
+                ))
+            },
+            false,
+        )
+        .await
+        .unwrap();
+
+        for _ in 0..10 {
+            assert_eq!(client.kv_client("foo").await.unwrap().addr, "foo");
+        }
+        assert_eq!(connects.load(Ordering::SeqCst), 3);
+        assert_eq!(client.kv_client_cache.read().await["foo"].len(), 3);
+        client.kv_client("bar").await.unwrap();
+        assert_eq!(connects.load(Ordering::SeqCst), 4);
+        client.invalidate_kv_client_cache("foo").await;
+        for _ in 0..10 {
+            client.kv_client("foo").await.unwrap();
+        }
+        assert_eq!(connects.load(Ordering::SeqCst), 7);
+        assert_eq!(
+            Config::default()
+                .with_kv_connections_per_store(0)
+                .kv_connections_per_store,
+            1
+        );
     }
 
     #[test]

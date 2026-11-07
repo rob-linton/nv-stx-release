@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 
 const BIN: &str = env!("CARGO_BIN_EXE_nv-stx-agent");
 
-/// The smallest valid `node.toml` (SEAM-19 §3.10): the default preset `empty-core@1`.
+/// The smallest valid `node.toml` (SEAM-19 §3.10): the default preset `empty-core@2`.
 const NODE_TOML: &str = "schema = \"nv-stx.node-bootstrap.v1\"\ninstance_id = \"bf-test-1\"\n\n\
                          [management]\nbind = [\"127.0.0.1:7443\"]\ninterface = \"lo\"\n";
 
@@ -189,7 +189,7 @@ fn an_absent_preset_exits_78_naming_it() {
     #[cfg(not(feature = "bed-probe-root"))]
     let (code, err) = {
         assert!(
-            !Path::new("/usr/lib/nv-stx/core/share/presets/empty-core@1.json").exists(),
+            !Path::new("/usr/lib/nv-stx/core/share/presets/empty-core@2.json").exists(),
             "harness: this host has a production preset installed (NO DATA)"
         );
         run(&["--config", config.to_str().unwrap()], &[])
@@ -210,14 +210,15 @@ fn an_absent_preset_exits_78_naming_it() {
         r
     };
     assert_eq!(code, 78, "{err}");
-    assert!(err.contains("preset `empty-core@1` not found"), "{err}");
+    assert!(err.contains("preset `empty-core@2` not found"), "{err}");
     let _ = std::fs::remove_dir_all(d);
 }
 
 #[cfg(feature = "bed-probe-root")]
 mod bed {
     //! The feature build's fixture bed: a probe root with the fsp01 card's OS files and the card-facts file (values
-    //! from the r2 BOM), and a preset directory binding `empty-core@1` to the r2 BOM by its `bom_digest`.
+    //! from the r2 BOM), and a preset directory binding the default preset name `empty-core@2` to the r2 BOM by its
+    //! `bom_digest` (a bed fixture: the shipped @2 binds r3; the bed keeps r2 and its matching card facts).
 
     use super::*;
     use std::os::unix::net::UnixDatagram;
@@ -351,9 +352,9 @@ mod bed {
         put(&share, &format!("bom/{digest}.json"), bom.as_bytes());
         put(
             &share,
-            "presets/empty-core@1.json",
+            "presets/empty-core@2.json",
             format!(
-                "{{\"schema\":\"nv-stx.resource-preset.v1\",\"id\":\"empty-core@1\",\"bom\":\"{digest}\"}}"
+                "{{\"schema\":\"nv-stx.resource-preset.v1\",\"id\":\"empty-core@2\",\"bom\":\"{digest}\"}}"
             )
             .as_bytes(),
         );
@@ -723,8 +724,8 @@ fn a_bom_not_bound_to_the_preset_exits_78() {
     put(&b.share, &format!("bom/{other}.json"), bound.as_bytes());
     put(
         &b.share,
-        "presets/empty-core@1.json",
-        format!("{{\"schema\":\"nv-stx.resource-preset.v1\",\"id\":\"empty-core@1\",\"bom\":\"{other}\"}}")
+        "presets/empty-core@2.json",
+        format!("{{\"schema\":\"nv-stx.resource-preset.v1\",\"id\":\"empty-core@2\",\"bom\":\"{other}\"}}")
             .as_bytes(),
     );
     let (code, err) = run(&argv, &[]);

@@ -600,9 +600,17 @@ pub(crate) fn client_error_cause(e: &tikv_client::Error) -> (&'static str, &'sta
         E::Channel(_) => ("Channel", ""),
         E::Canceled(_) => ("Canceled", ""),
         E::UndeterminedError(_) => ("UndeterminedError", ""),
+        // F (vendor patch 0002): the plaintext dial gate's refusal keeps its reason as a fixed name (never the address)
+        E::InternalError { message } if message.contains(PLAINTEXT_REFUSAL) => {
+            ("InternalError", "plaintext-non-loopback")
+        }
         _ => ("Other", ""),
     }
 }
+
+/// The text of vendor patch 0002's refusal (`SecurityManager::default_channel`), a plaintext dial to a non-loopback
+/// address; the client's `internal_err!` puts `[file:line]: ` before it.
+const PLAINTEXT_REFUSAL: &str = "plaintext connection refused:";
 
 fn region_error_field(r: &tikv_client::ProtoRegionError) -> &'static str {
     let set: [(bool, &'static str); 22] = [
@@ -794,12 +802,17 @@ pub(crate) const DIRECTORY_VALUE_MAX: usize = 3 * 1024;
 /// `max_value_len`) within [`BATCH_ANSWER_BUDGET`]. A part-page read gets about 120 keys a batch, a directory-row read
 /// 1,024. The one sizing rule for every CP-019 batch read (D37; nv-stx5's `complete_upload` part reads use it too).
 pub(crate) fn batch_lens(keys: &[Vec<u8>], max_value_len: usize) -> Vec<usize> {
+    batch_lens_by(keys, |_| max_value_len)
+}
+
+/// [`batch_lens`] with each key's own largest value, `bound(key)`.
+fn batch_lens_by(keys: &[Vec<u8>], bound: impl Fn(&[u8]) -> usize) -> Vec<usize> {
     let mut lens = Vec::new();
     let (mut n, mut bytes) = (0usize, 0usize);
     for k in keys {
         let one = k
             .len()
-            .saturating_add(max_value_len)
+            .saturating_add(bound(k))
             .saturating_add(BATCH_PAIR_FRAMING);
         if n > 0 && (n == MAX_BATCH_KEYS || bytes.saturating_add(one) > BATCH_ANSWER_BUDGET) {
             lens.push(n);
@@ -815,8 +828,8 @@ pub(crate) fn batch_lens(keys: &[Vec<u8>], max_value_len: usize) -> Vec<usize> {
 }
 
 /// The batches of a transaction's [`GuardedTxn::get_many`]: the distinct keys of `keys` in ascending byte order, sized by
-/// [`batch_lens`] at the store-wide value bound ([`nv_stx_metadata::value::MAX_VALUE_LEN`], which holds for any record
-/// type, so no per-family bound needs proving). The sort makes the request order deterministic whatever the caller's
+/// [`batch_lens`] at each key's own family bound ([`key_value_bound`]: 64 KiB, or 192 KiB for an ObjectVersion, which
+/// may carry an inline payload). The sort makes the request order deterministic whatever the caller's
 /// order. It is not a deadlock guarantee: tikv-client locks one batch's regions concurrently, and TiKV's deadlock
 /// detector answers a lock-wait cycle as a pessimistic-lock error, which `map_client_error` maps to `MD_CONFLICT`.
 fn read_batches(keys: &[Vec<u8>]) -> Vec<Vec<Vec<u8>>> {
@@ -825,12 +838,21 @@ fn read_batches(keys: &[Vec<u8>]) -> Vec<Vec<Vec<u8>>> {
     sorted.dedup();
     let mut rest = sorted.as_slice();
     let mut out = Vec::new();
-    for n in batch_lens(rest, nv_stx_metadata::value::MAX_VALUE_LEN) {
+    for n in batch_lens_by(rest, key_value_bound) {
         let (chunk, tail) = rest.split_at(n);
         out.push(chunk.to_vec());
         rest = tail;
     }
     out
+}
+
+/// The largest stored value under `key`: its family's bound (`nv_stx_metadata::value::max_value_len`); a key that does
+/// not parse is sized at the largest bound of any family, so a batch never exceeds its answer budget.
+pub(crate) fn key_value_bound(key: &[u8]) -> usize {
+    nv_stx_metadata::key::read_header(key)
+        .map_or(nv_stx_metadata::value::MAX_STORED_VALUE_LEN, |(h, _)| {
+            nv_stx_metadata::value::max_value_len(&h)
+        })
 }
 
 /// A batch read's answer (the present pairs, any order) as one value per key of `keys`, in `keys` order: `None` for a
@@ -957,37 +979,95 @@ fn revision_of(key: &[u8], bytes: &[u8]) -> Result<u64, MdError> {
 /// CP-019's `MetadataAuthority` (§3.7a) over one TiKV/PD deployment.
 pub struct TikvAuthority {
     client: TransactionClient,
+    one_pc: OnePcGate,
+}
+
+/// How long after TiKV declined a one-phase commit new transactions commit in two phases (D37; XO, 7 November 2026,
+/// on #1154's review L2): the retry of the declined transaction runs in 2PC, so a write set TiKV always declines can
+/// never loop through the publish retries.
+const ONE_PC_HOLD_MS: u64 = 1_000;
+
+/// When this authority last saw TiKV decline a one-phase commit: milliseconds since [`OnePcGate::epoch`] plus 1, or 0
+/// for never.
+#[derive(Default)]
+struct OnePcGate(AtomicU64);
+
+impl OnePcGate {
+    fn epoch() -> Instant {
+        static EPOCH: OnceLock<Instant> = OnceLock::new();
+        *EPOCH.get_or_init(Instant::now)
+    }
+
+    fn now_ms() -> u64 {
+        u64::try_from(Self::epoch().elapsed().as_millis())
+            .unwrap_or(u64::MAX - 1)
+            .saturating_add(1)
+    }
+
+    fn declined(&self) {
+        self.0.store(Self::now_ms(), Ordering::Relaxed);
+    }
+
+    fn allows(&self) -> bool {
+        one_pc_allowed(self.0.load(Ordering::Relaxed), Self::now_ms())
+    }
+}
+
+/// Whether a transaction begun at `now_ms` may try a one-phase commit, given the last decline at `declined_ms` (0:
+/// never).
+fn one_pc_allowed(declined_ms: u64, now_ms: u64) -> bool {
+    declined_ms == 0 || now_ms.saturating_sub(declined_ms) >= ONE_PC_HOLD_MS
 }
 
 impl TikvAuthority {
     /// An authority over `client`, built from `client::client_config` (mTLS only, INV-MD-01).
     pub fn new(client: TransactionClient) -> Self {
-        Self { client }
+        Self {
+            client,
+            one_pc: OnePcGate::default(),
+        }
     }
 
     /// Connects an authority to the PD members `pd_endpoints` over the meta-plane mTLS `tls`, each request bounded by
     /// `request_timeout` (`client::client_config`). For a caller that may not name the TiKV client (nv-stx-storage's
     /// bed adapter host, Q8): CP-019 stays the only crate that links it (INV-MD-01). The connect itself is not bounded
-    /// here; the caller wraps it in its own timeout so a dead PD fails its start instead of hanging it.
+    /// here; the caller wraps it in its own timeout so a dead PD fails its start instead of hanging it. Requests to each
+    /// TiKV store spread over `kv_connections` gRPC connections (S6.12; 0 is taken as 1).
     ///
     /// # Errors
     /// The client's failure class through [`map_client_error`] (`MD_QUORUM_UNAVAILABLE` for an unreachable PD).
     pub async fn connect(
         pd_endpoints: Vec<String>,
-        tls: &crate::client::MetaTls,
+        link: &crate::client::MetaLink,
         request_timeout: std::time::Duration,
+        kv_connections: usize,
     ) -> Result<Self, MdError> {
-        // SEAM-03 INV-MD-01 OD-MD-02: the client is built only here, from the mTLS-only configuration
-        let cfg = crate::client::client_config(tls, request_timeout);
+        // SEAM-03 INV-MD-01 OD-MD-02: the client is built only here; mTLS, or plaintext only to a loopback PD/TiKV
+        // (operator ruling q40), refused before any dial otherwise
+        let Some(cfg) = crate::client::link_config(link, &pd_endpoints, request_timeout) else {
+            tracing::error!(
+                endpoints = pd_endpoints.len(),
+                "cp019: a plaintext meta-plane link is refused: every PD endpoint must be a loopback IP"
+            );
+            return Err(NvStxError::builder(err::ERR_UNSUPPORTED).build());
+        };
+        let cfg = cfg.with_kv_connections_per_store(kv_connections);
         TransactionClient::new_with_config(pd_endpoints, cfg)
             .await
             .map(Self::new)
             .map_err(|e| map_client_error(&e, None))
     }
 
-    fn txn_options() -> TransactionOptions {
-        // SEAM-05 OD-IO-05: pessimistic; a dropped transaction is logged, never a panic in the storage process
-        TransactionOptions::new_pessimistic().drop_check(CheckLevel::Warn)
+    fn txn_options(one_pc: bool) -> TransactionOptions {
+        // SEAM-05 OD-IO-05: pessimistic; a dropped transaction is logged, never a panic in the storage process.
+        // D37 (XO GO, 7 November 2026): one-phase commit. A write set that one prewrite request carries whole (one
+        // region, one batch) commits in that prewrite: no commit TSO, no commit RPC, one raft write instead of two.
+        // Any other write set is sent with 1PC off on every shard (the client's per-shard gate) and commits in 2PC.
+        // Either way INV-MD-60 (SEAM-03) holds: the PublicationMarker is in the same write set, and a 1PC prewrite
+        // whose outcome is unknown is undetermined, never a failure (the client's commit point classification).
+        // `one_pc` is off for ONE_PC_HOLD_MS after TiKV declined one (OnePcGate)
+        let o = TransactionOptions::new_pessimistic().drop_check(CheckLevel::Warn);
+        if one_pc { o.try_one_pc() } else { o }
     }
 }
 
@@ -998,7 +1078,65 @@ pub struct TikvTxn<'a> {
     buf: WriteBuffer,
     /// Keys `Guard::NoWriterLock` requires absent: locked and checked in `apply`'s one batch, with no write.
     absent: Vec<Vec<u8>>,
+    /// D37: every key this transaction holds locked, with the value its locking read returned (`None`: absent). A
+    /// held key cannot change under the transaction, so a later locking read of it, and `apply`'s check of its
+    /// revision, are answered from here with no request.
+    locked: std::collections::HashMap<Vec<u8>, Option<Vec<u8>>>,
+    /// The authority's one-phase-commit gate, told when TiKV declines one.
+    one_pc: &'a OnePcGate,
+    /// D37 instrumentation: where this transaction's wall time went, logged once at commit.
+    phases: Phases,
     _p: PhantomData<&'a ()>,
+}
+
+/// D37 (XO, 7 November 2026: break the publish down before cutting it): wall time per TiKV call class of one
+/// transaction, in microseconds. `begin` is the start TSO; `lock` is every locking read before commit (each one a
+/// for_update_ts TSO plus a pessimistic-lock RPC in the pinned client, retakes included); `read` every snapshot read;
+/// `apply` commit's locking of the write set (a locking batch read, then the client's `batch_mutate`, which locks every
+/// key again: two lock round trips); `commit` the client's commit (prewrite, commit TSO, commit primary). Logged only
+/// when the commit is reached.
+/// Logged at debug as numbers only (target `cp019.phase`; SEAM-03 INV-MD-41: no key, name or value).
+#[derive(Default)]
+struct Phases {
+    begin_us: u64,
+    lock_n: u32,
+    lock_us: u64,
+    read_n: u32,
+    read_us: u64,
+    apply_us: u64,
+}
+
+fn us_since(t: Instant) -> u64 {
+    u64::try_from(t.elapsed().as_micros()).unwrap_or(u64::MAX)
+}
+
+impl Phases {
+    fn note(&mut self, lock: bool, t: Instant) {
+        let us = us_since(t);
+        if lock {
+            self.lock_n += 1;
+            self.lock_us = self.lock_us.saturating_add(us);
+        } else {
+            self.read_n += 1;
+            self.read_us = self.read_us.saturating_add(us);
+        }
+    }
+
+    fn log(&self, muts: usize, commit_us: u64, ok: bool) {
+        tracing::debug!(
+            target: "cp019.phase",
+            begin_us = self.begin_us,
+            lock_n = self.lock_n,
+            lock_us = self.lock_us,
+            read_n = self.read_n,
+            read_us = self.read_us,
+            apply_us = self.apply_us,
+            commit_us,
+            muts,
+            ok,
+            "cp-019: transaction phases"
+        );
+    }
 }
 
 impl MetadataAuthority for TikvAuthority {
@@ -1019,9 +1157,10 @@ impl MetadataAuthority for TikvAuthority {
         if scope.deadline().expired(Instant::now()) {
             return Err(NvStxError::builder(md::MD_DEADLINE).build());
         }
+        let t = Instant::now();
         let txn = self
             .client
-            .begin_with_options(Self::txn_options())
+            .begin_with_options(Self::txn_options(self.one_pc.allows()))
             .await
             .map_err(|e| map_client_error(&e, None))?;
         Ok(TikvTxn {
@@ -1029,6 +1168,12 @@ impl MetadataAuthority for TikvAuthority {
             scope: scope.clone(),
             buf: WriteBuffer::new(&opts),
             absent: Vec::new(),
+            locked: std::collections::HashMap::new(),
+            one_pc: &self.one_pc,
+            phases: Phases {
+                begin_us: us_since(t),
+                ..Phases::default()
+            },
             _p: PhantomData,
         })
     }
@@ -1044,7 +1189,7 @@ impl MetadataAuthority for TikvAuthority {
             .current_timestamp()
             .await
             .map_err(|e| map_client_error(&e, None))?;
-        let mut snap = self.client.snapshot(ts, Self::txn_options());
+        let mut snap = self.client.snapshot(ts, Self::txn_options(true));
         let head_key = ObjectHeadKey {
             bucket: sel.bucket,
             key: sel.key.clone(),
@@ -1090,6 +1235,11 @@ impl MetadataAuthority for TikvAuthority {
             public_version,
             kind,
             payload_sha256: v.payload_digest(),
+            // B3: the response headers a worker that resolves Current itself reports; None for a delete marker
+            etag: matches!(kind, VersionKind::Object).then(|| v.etag.clone()),
+            content_type: matches!(kind, VersionKind::Object).then(|| v.content_type.clone()),
+            committed_at_ns: matches!(kind, VersionKind::Object).then_some(v.committed_at_ns),
+            inline_payload: (!v.inline_payload.is_empty()).then_some(v.inline_payload),
             manifest_root: v.manifest_root,
             logical_length: matches!(kind, VersionKind::Object).then_some(v.logical_length),
             owner_tenant: t,
@@ -1112,6 +1262,14 @@ impl TikvTxn<'_> {
     ) -> Result<Option<Versioned<R>>, MdError> {
         // SEAM-03 INV-MD-02: the key is built under this transaction's scope, never from a caller's bytes
         let key = k.encode(&self.scope)?;
+        if lock && let Some(held) = self.locked.get(&key) {
+            // D37: held since an earlier locking read or `lock_ahead`, so the stored value is the one read then
+            return held
+                .as_ref()
+                .map(|bytes| decode::<R>(&self.scope, &key, bytes))
+                .transpose();
+        }
+        let t = Instant::now();
         let got = if lock {
             // A lock that loses to a write committed after its for_update_ts (another transaction held the same key and
             // committed while this one waited: concurrent part re-uploads all lock their one upload record) is taken
@@ -1133,8 +1291,41 @@ impl TikvTxn<'_> {
             self.txn.get(key.clone()).await
         }
         .map_err(|e| map_client_error(&e, None))?;
+        self.phases.note(lock, t);
+        if lock {
+            self.locked.insert(key.clone(), got.clone());
+        }
         got.map(|bytes| decode::<R>(&self.scope, &key, &bytes))
             .transpose()
+    }
+
+    /// One locking batch read of `keys` (encoded, distinct), each lock that lost to a newer commit taken again as
+    /// [`TikvTxn::read`] does, recording every key in `locked` (absent ones as `None`).
+    async fn lock_batch(&mut self, keys: Vec<Vec<u8>>) -> Result<(), MdError> {
+        if keys.is_empty() {
+            return Ok(());
+        }
+        let t = Instant::now();
+        let mut tries = 0u32;
+        let pairs = loop {
+            let asked = Instant::now();
+            match self.txn.batch_get_for_update(keys.clone()).await {
+                Err(e) if tries < LOCK_RETRIES && pessimistic_retry(&e) => {
+                    RETAKEN.note(asked.elapsed());
+                    tries += 1;
+                }
+                r => break r,
+            }
+        }
+        .map_err(|e| map_client_error(&e, None))?;
+        self.phases.note(true, t);
+        for k in keys {
+            self.locked.entry(k).or_insert(None);
+        }
+        for tikv_client::KvPair(k, v) in pairs {
+            self.locked.insert(Vec::<u8>::from(k), Some(v));
+        }
+        Ok(())
     }
 
     fn queue<R: Record>(
@@ -1166,10 +1357,11 @@ impl TikvTxn<'_> {
 
     /// Locks every buffered key, checks its expectation and writes it with its next revision.
     ///
-    /// Two lock requests for the whole write set, not two per key: one locking read of every key, then one
-    /// batch of puts and deletes. Each pessimistic lock fetches its own `for_update_ts` from PD, so the
-    /// per-key form paid 2N lock round trips and 2N timestamps. A locking read sees TiKV, not this
-    /// transaction's buffer, so a key queued twice is checked against the stored value both times, as before.
+    /// At most one lock request for the whole write set: one locking read of every key this transaction does not
+    /// hold yet (none when the caller locked them all up front), then the puts and deletes, which lock nothing again
+    /// (vendored patch 0003). Each pessimistic lock fetches its own `for_update_ts` from PD, so every lock request
+    /// saved is a timestamp and a round trip saved. A locking read sees TiKV, not this transaction's buffer, so a key
+    /// queued twice is checked against the stored value both times, as before.
     async fn apply(&mut self) -> Result<(), MdError> {
         let muts = core::mem::take(&mut self.buf.muts);
         // first-seen order, so the first buffered key stays the transaction's primary lock
@@ -1182,15 +1374,28 @@ impl TikvTxn<'_> {
             }
         }
         drop(seen);
-        let stored: std::collections::HashMap<Vec<u8>, Vec<u8>> = self
-            .txn
-            .batch_get_for_update(keys)
-            .await
-            .map_err(|e| map_client_error(&e, None))?
-            .into_iter()
-            .map(|tikv_client::KvPair(k, v)| (Vec::<u8>::from(k), v))
+        // D37: a key already held (an earlier locking read or `lock_ahead`) is not locked again, here or in the
+        // client's `batch_mutate` (vendored patch 0003), so a write set read up front costs no lock request at commit
+        let fresh: Vec<Vec<u8>> = keys
+            .iter()
+            .filter(|k| !self.locked.contains_key(*k))
+            .cloned()
             .collect();
-        if self.absent.iter().any(|k| stored.contains_key(k)) {
+        self.lock_batch(fresh).await?;
+        let stored: std::collections::HashMap<&[u8], &[u8]> = keys
+            .iter()
+            .filter_map(|k| {
+                self.locked
+                    .get(k)
+                    .and_then(Option::as_deref)
+                    .map(|v| (k.as_slice(), v))
+            })
+            .collect();
+        if self
+            .absent
+            .iter()
+            .any(|k| stored.contains_key(k.as_slice()))
+        {
             // WP-D0-13 task 5: a writer-lock record exists, and no lock can be honoured yet: refused, never "no lock"
             tracing::warn!(
                 "cp-019: a writer-lock record guards this key; locks are not supported, so the write is refused"
@@ -1200,7 +1405,7 @@ impl TikvTxn<'_> {
         let mut writes = Vec::with_capacity(muts.len());
         for m in muts {
             let current = stored
-                .get(&m.key)
+                .get(m.key.as_slice())
                 .map(|bytes| revision_of(&m.key, bytes))
                 .transpose()?;
             let next = next_revision(current, m.expect)?;
@@ -1259,14 +1464,22 @@ impl GuardedTxn for TikvTxn<'_> {
         // one batch per chunk instead of one round trip (and, locked, one for_update_ts) per key; chunks go in
         // ascending key order (read_batches)
         for chunk in read_batches(&keys) {
+            let t = Instant::now();
             let pairs: Vec<tikv_client::KvPair> = if lock {
                 self.txn.batch_get_for_update(chunk).await
             } else {
                 self.txn.batch_get(chunk).await.map(Iterator::collect)
             }
             .map_err(|e| map_client_error(&e, None))?;
+            self.phases.note(lock, t);
             for tikv_client::KvPair(k, v) in pairs {
                 found.insert(Vec::<u8>::from(k), v);
+            }
+        }
+        if lock {
+            // D37: held now, so `apply` checks these keys without locking them again
+            for key in &keys {
+                self.locked.insert(key.clone(), found.get(key).cloned());
             }
         }
         keys.iter()
@@ -1277,6 +1490,20 @@ impl GuardedTxn for TikvTxn<'_> {
                     .transpose()
             })
             .collect()
+    }
+
+    async fn lock_ahead(&mut self, keys: &[&dyn RecordKey]) -> Result<(), MdError> {
+        // SEAM-03 INV-MD-02: every key is built under this transaction's scope by its typed builder
+        let mut fresh = Vec::with_capacity(keys.len());
+        for k in keys {
+            let key = k.encode(&self.scope)?;
+            if !self.locked.contains_key(&key) && !fresh.contains(&key) {
+                fresh.push(key);
+            }
+        }
+        // one request in the caller's order (the client splits it by region); the later locking reads of these keys
+        // and `apply`'s check are answered from `locked`
+        self.lock_batch(fresh).await
     }
 
     fn put<R: Record>(&mut self, k: &R::Key, v: &R) -> Result<(), MdError> {
@@ -1343,6 +1570,7 @@ impl GuardedTxn for TikvTxn<'_> {
         if key != fence_key {
             keys.push(key.clone());
         }
+        let t = Instant::now();
         let got: std::collections::HashMap<Vec<u8>, Vec<u8>> = self
             .txn
             .batch_get(keys)
@@ -1350,6 +1578,7 @@ impl GuardedTxn for TikvTxn<'_> {
             .map_err(|e| map_client_error(&e, None))?
             .map(|tikv_client::KvPair(k, v)| (Vec::<u8>::from(k), v))
             .collect();
+        self.phases.note(false, t);
         let fence = got
             .get(&fence_key)
             .map(|bytes| decode::<NamespaceFence>(&self.scope, &fence_key, bytes))
@@ -1448,10 +1677,28 @@ impl GuardedTxn for TikvTxn<'_> {
         })) {
             return Err(self.abort(e).await);
         }
+        let muts = self.buf.muts.len();
+        let t = Instant::now();
         if let Err(e) = self.apply().await {
             return Err(self.abort(e).await);
         }
-        match self.txn.commit().await {
+        self.phases.apply_us = us_since(t);
+        let t = Instant::now();
+        let r = self.txn.commit().await;
+        self.phases.log(muts, us_since(t), r.is_ok());
+        if matches!(r, Err(tikv_client::Error::OnePcFailure)) {
+            // TiKV answered the one-request prewrite but did not commit it (one_pc_commit_ts 0): a definite non-commit
+            // that leaves prewrite locks. They are rolled back here, and the caller retries the whole transaction as
+            // a conflict (SEAM-05 INV-IO-52 re-evaluates every guard), never as an ambiguous commit. The gate turns
+            // 1PC off for ONE_PC_HOLD_MS first, so the retry commits in two phases and a decline cannot repeat
+            self.one_pc.declined();
+            tracing::warn!(
+                "cp-019: TiKV declined the one-phase commit; rolled back, retried as a conflict in two phases"
+            );
+            let _ = self.txn.rollback().await;
+            return Err(conflict());
+        }
+        match r {
             Ok(ts) => Ok(CommitOutcome::Committed {
                 commit_ts: ts.map_or(0, |t| t.version()),
             }),

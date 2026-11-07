@@ -8,8 +8,42 @@ use nv_stx_rpc::features::{Feature, FeatureSet};
 use nv_stx_rpc::frame::{DecodeLimits, END_STREAM, FrameHeader, FrameType, INLINE_PAYLOAD};
 use nv_stx_rpc::hello::Negotiated;
 use nv_stx_rpc::machine::{
-    Action, GoAwayReason, LocalError, Phase, Session, SessionConfig, session_error_for,
+    Action, GoAwayReason, LocalError, Phase, Session, SessionConfig, credit_batch,
+    session_error_for,
 };
+
+/// The receiver's credit batch: half the agreed window, never 0, so a batched receiver always leaves its peer at least
+/// `initial - batch + 1` credits. DENY: the machine's bound is unchanged; a peer that sends past the allowance a
+/// batching receiver left it is still refused.
+#[test]
+fn credit_batch_is_half_the_window_and_never_zero() {
+    for (initial, batch) in [
+        (0, 1),
+        (1, 1),
+        (2, 1),
+        (3, 1),
+        (16, 8),
+        (17, 8),
+        (u32::MAX, u32::MAX / 2),
+    ] {
+        assert_eq!(credit_batch(initial), batch, "initial {initial}");
+        assert!(batch >= 1 && (initial == 0 || batch <= initial));
+    }
+    let mut s = ready(8, 16);
+    assert_eq!(s.credit_batch(), 8);
+    frame(&mut s, FrameType::Request, 0, 1, b"", 3);
+    // no credit returned: the 16 initial credits are the whole allowance
+    for _ in 0..16 {
+        assert!(frame(&mut s, FrameType::Event, 0, 1, b"", 4).is_empty());
+    }
+    assert!(
+        closed_with(
+            &frame(&mut s, FrameType::Event, 0, 1, b"", 4),
+            RpcStatus::ProtocolViolation
+        ),
+        "the 17th event without a credit is refused"
+    );
+}
 use nv_stx_rpc::proto;
 use nv_stx_rpc::session::{Limits, Side};
 use nv_stx_rpc::status::RpcStatus;
@@ -1179,4 +1213,113 @@ fn only_a_complete_dispatch_may_exceed_64_kib() {
     let huge = dispatch_with(complete_parts(1), cmax);
     assert!(huge.len() > cmax);
     assert!(!body_within_bound(FrameType::Request, &huge));
+}
+
+/// A GET window event of `len` bytes, encoded as storage sends it.
+fn window_event(len: usize) -> Vec<u8> {
+    proto::exec::StreamEvent {
+        event: Some(proto::exec::stream_event::Event::WindowPosted(
+            proto::exec::WindowPosted {
+                seq: 7,
+                logical_offset: 1 << 40,
+                len: u32::try_from(len).unwrap(),
+                window: vec![0x5A; len],
+                crc32c: 0xDEAD_BEEF,
+            },
+        )),
+    }
+    .encode_to_vec()
+}
+
+/// SEAM-08 §3.3's second exception (stage 1, XO GO of 7 November 2026). ALLOW: on a session that agreed 1 MiB, a
+/// `WindowPosted` EVENT of a 256 KiB window (the lb's plan window) is taken and its stream stays open. DENY: the same
+/// event followed by a second member (which would replace it on decode) ends the session; a `WindowPosted` over the
+/// 1 MiB hard cap is out of bound; and 64 KiB decode limits still refuse the window frame's header.
+#[test]
+fn a_get_window_event_may_exceed_64_kib() {
+    use nv_stx_rpc::exec::{FRAME_BODY_MAX, WINDOW_BODY_MAX, body_within_bound};
+    let ready = |max_frame_body: u32| {
+        let mut s = Session::new(Side::Acceptor, CFG, 0);
+        assert!(frame(&mut s, FrameType::Hello, 0, 0, b"", 1).is_empty());
+        let mut n = negotiated(8, 4, FeatureSet::EMPTY);
+        n.limits.max_frame_body = max_frame_body;
+        s.hello_verified(n, 2).unwrap();
+        assert!(frame(&mut s, FrameType::HelloFinish, 0, 0, b"", 2).is_empty());
+        s.finish_verified(2).unwrap();
+        assert!(frame(&mut s, FrameType::Request, 0, 1, b"", 3).is_empty());
+        s
+    };
+    let window = window_event(256 * 1024);
+    assert!(window.len() > usize::try_from(FRAME_BODY_MAX).unwrap());
+    assert!(body_within_bound(FrameType::Event, &window));
+    let mut s = ready(1 << 20);
+    let taken = frame(&mut s, FrameType::Event, 0, 1, &window, 4);
+    assert!(
+        !closed_with(&taken, RpcStatus::ProtocolViolation),
+        "{taken:?}"
+    );
+    assert_eq!(s.open_streams(), vec![1]);
+
+    // a trailing member: the first key's length no longer spans the body
+    let mut two = window.clone();
+    two.extend_from_slice(
+        &proto::exec::StreamEvent {
+            event: Some(proto::exec::stream_event::Event::StreamEnd(
+                proto::exec::StreamEnd { total_len: 1 },
+            )),
+        }
+        .encode_to_vec(),
+    );
+    assert!(!body_within_bound(FrameType::Event, &two));
+    let mut s = ready(1 << 20);
+    assert!(closed_with(
+        &frame(&mut s, FrameType::Event, 0, 1, &two, 4),
+        RpcStatus::ProtocolViolation
+    ));
+    // an EVENT over 64 KiB that is not a WindowPosted (a CompleteParts continuation) ends the session
+    let parts = proto::exec::StreamEvent {
+        event: Some(proto::exec::stream_event::Event::CompleteParts(
+            proto::exec::CompleteParts {
+                parts: (1..=2_000)
+                    .map(|n| proto::exec::CompletedPart {
+                        part_number: n,
+                        etag: format!("\"{n:032x}\"").into_bytes(),
+                        checksum_alg: 3,
+                        checksum: vec![0xC5; 32],
+                    })
+                    .collect(),
+                last: true,
+            },
+        )),
+    }
+    .encode_to_vec();
+    assert!(parts.len() > usize::try_from(FRAME_BODY_MAX).unwrap());
+    assert!(!body_within_bound(FrameType::Event, &parts));
+    let mut s = ready(1 << 20);
+    assert!(closed_with(
+        &frame(&mut s, FrameType::Event, 0, 1, &parts, 4),
+        RpcStatus::ProtocolViolation
+    ));
+    // the same window bytes as a REQUEST are not a window
+    assert!(!body_within_bound(FrameType::Request, &window));
+    // a META request over 64 KiB ends the session (only a Complete Dispatch may exceed it)
+    let meta = proto::Envelope {
+        service: nv_stx_rpc::exec::service::META,
+        method: 8,
+        body: Some(proto::envelope::Body::ReadPolicyState(vec![7; 70_000])),
+        ..Default::default()
+    }
+    .encode_to_vec();
+    assert!(!body_within_bound(FrameType::Request, &meta));
+    let mut s = ready(1 << 20);
+    assert!(closed_with(
+        &frame(&mut s, FrameType::Request, 0, 3, &meta, 4),
+        RpcStatus::ProtocolViolation
+    ));
+    // over the hard cap
+    let huge = window_event(usize::try_from(WINDOW_BODY_MAX).unwrap());
+    assert!(!body_within_bound(FrameType::Event, &huge));
+    // 64 KiB limits (a META session, or before HELLO): the frame header itself is refused
+    let len = u32::try_from(window.len()).unwrap();
+    assert!(FrameHeader::new(FrameType::Event, 0, 1, len, DecodeLimits::PRE_HELLO).is_err());
 }

@@ -102,6 +102,13 @@ def cases():
     c.append(("x-role-0", "service-instance-ref", service_instance_ref(role=0), "err=UnknownRepresentation"))
     c.append(("x-instance-generation-0", "instance-ref", INSTANCE + u64(0), "err=MalformedEncoding"))
     c.append(("x-extension-one-entry", "extension-context", u32(1), "err=MalformedEncoding"))
+    # B3 (SEAM-02 §3.13): the ObjectRead body decoder maps the all-zero generation to "current, unresolved" before any
+    # ID is built; the generic decoder above keeps refusing it (x-zero-generation-id), and every other zero ID stays
+    # refused under the ObjectRead decoder too
+    c.append(("ok-binding-unresolved-read", "binding-object-read",
+              binding(generation=ident(0), end=2**64 - 1, fence=None, bind=None), "ok"))
+    c.append(("ok-binding-object-read-resolved", "binding-object-read", binding(), "ok"))
+    c.append(("x-object-read-zero-tenant-id", "binding-object-read", binding(tenant=ident(0)), "err="))
     return c
 
 

@@ -109,6 +109,7 @@ fn ct_rpc_01_exec_bodies_golden_fixtures() {
         commit_id: &COMMIT,
         total_len: 5,
         issuer: &issuer,
+        digest_alg: ex::DIGEST_SHA256,
     };
     // The reference's session permit key (a fixed test vector, SEAM-08 0.6 §3.6 rule 14).
     let key = PermitKey::new(
@@ -421,6 +422,11 @@ const FIELDS: &[(&str, &str, &str, u32)] = &[
     ("exec", "ReadTarget", "key", 2),
     ("exec", "ReadTarget", "generation", 3),
     ("exec", "ReadTarget", "range", 4),
+    ("exec", "ReadTarget", "range_spec", 5),
+    ("exec", "ReadTarget", "if_match", 6),
+    ("exec", "RangeSpec", "first", 1),
+    ("exec", "RangeSpec", "last", 2),
+    ("exec", "RangeSpec", "suffix_len", 3),
     ("exec", "PutTarget", "bucket", 1),
     ("exec", "PutTarget", "key", 2),
     ("exec", "PutTarget", "declared_len", 3),
@@ -495,6 +501,10 @@ const FIELDS: &[(&str, &str, &str, u32)] = &[
     ("exec", "HeadConfirm", "length", 2),
     ("exec", "HeadConfirm", "representation", 3),
     ("exec", "HeadConfirm", "etag", 4),
+    ("exec", "HeadConfirm", "public_version", 5),
+    ("exec", "HeadConfirm", "last_modified_ms", 6),
+    ("exec", "HeadConfirm", "content_type", 7),
+    ("exec", "HeadConfirm", "served", 8),
     ("exec", "PayloadChannelToken", "namespace", 1),
     ("exec", "PayloadChannelToken", "token", 2),
     ("exec", "PayloadChannelToken", "ttl_ms", 3),

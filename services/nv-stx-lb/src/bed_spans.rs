@@ -12,12 +12,38 @@
 //!   file's 4 MiB the lb's spool stays within the 16 MiB state budget's split (OD-TEL-17).
 //! - Nothing is written until the admitted stage spool (`identity.files.stage_spool`, dev trust domain only) is
 //!   attached; a write error turns spans off. The answer and its write are never changed. Lb owner: nv-stx8.
+//!
+//! Child spans (D37 item C, the XO's order of 7 November 2026: instrument the lb's own share of a PUT before any fix):
+//! after a `PutObject` line come one child line per step class the request ran, in storage's child form
+//! (`services/nv-stx-storage/src/exec/spans.rs`): `parent_span_id` is the lb's root span, the class's calls fold into
+//! one line (`calls`, `failed`, `start_unix_ns` of the first call, `duration_ns` summed over the calls), and no child
+//! carries a field the root line lacks beyond the class, the counts and the timing. The classes, each named by the
+//! call site that times it:
+//! - `lb.authn`: authentication as a whole (the grant, SigV4 `verify`, a mismatch's one refetch), which holds
+//!   `lb.sigv4` (CP-021's `verify` alone, CPU only) and the first grant's `meta.lookup_credential` on a cache miss;
+//! - `meta.lookup_credential`, `meta.read_policy_state`: one C2 call on the storage session (SEAM-08 §3.20), queueing
+//!   for the session included;
+//! - `lb.authz`: the policy read and the decision, which holds `meta.read_policy_state` on a cache miss;
+//! - `lb.body_grant`: the PUT's grant fetched again for its body validator (a cache hit or one C2 lookup);
+//! - `lb.capability`: the capability minted for the Dispatch;
+//! - `exec.slot` (a stream slot on a storage session: the lb's admission), `exec.reserve` (ReserveCredits),
+//!   `exec.dispatch` (the Dispatch sent), `exec.accepted` (storage's `Accepted`): SEAM-08 §3.14's stream start;
+//! - `lb.body`: the body's intake, read from the client, validated and posted to storage;
+//! - `exec.finish`: the permit and `StreamEnd` to storage's `Completed`, which holds storage's write and publication.
+//!
+//! Placement (`ExecPool::pick`, one atomic step) is not timed. Classes overlap where named above, so the lb's own
+//! share is the root less the storage half, never a sum of its children. The collector is per request task and open
+//! only while spans are attached ([`collect`]); outside it a [`Timer`] reads no clock and records nothing. At most
+//! [`CHILD_OPS`] classes per request.
 
+use std::cell::RefCell;
 use std::fmt;
+use std::future::Future;
 use std::io;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use nv_stx_types::id::RequestId;
 
@@ -65,6 +91,107 @@ fn op_name<O: fmt::Debug>(op: Option<O>) -> String {
     }
 }
 
+/// The step classes one request may record (module doc); a further class is not recorded.
+pub(crate) const CHILD_OPS: usize = 16;
+
+/// The operations whose answer lines are followed by their child lines (module doc); every other operation's request
+/// still collects, but writes its root line only.
+const CHILD_SPAN_OPS: &[&str] = &["PutObject"];
+
+/// One step class of a request, its calls folded (module doc).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Child {
+    pub(crate) op: &'static str,
+    /// The first call's start.
+    pub(crate) first: Instant,
+    /// The calls' time, summed.
+    pub(crate) duration: Duration,
+    pub(crate) calls: u32,
+    pub(crate) failed: u32,
+}
+
+/// Folds one timed call of class `op` into `v`: into its class's line, or a new line while fewer than [`CHILD_OPS`]
+/// classes are held.
+fn fold(v: &mut Vec<Child>, op: &'static str, first: Instant, took: Duration, ok: bool) {
+    if let Some(have) = v.iter_mut().find(|c| c.op == op) {
+        have.calls = have.calls.saturating_add(1);
+        have.duration = have.duration.saturating_add(took);
+        have.failed = have.failed.saturating_add(u32::from(!ok));
+    } else if v.len() < CHILD_OPS {
+        v.push(Child {
+            op,
+            first,
+            duration: took,
+            calls: 1,
+            failed: u32::from(!ok),
+        });
+    }
+}
+
+tokio::task_local! {
+    /// The open request's step classes on this task; unset outside [`collect`].
+    static OPEN: RefCell<Vec<Child>>;
+}
+
+/// Set once spans are attached: until then no request opens a collector.
+static ON: AtomicBool = AtomicBool::new(false);
+
+/// Runs one request's answer `f` with a collector open when spans are attached, and returns what it recorded.
+pub(crate) async fn collect<T>(f: impl Future<Output = T>) -> (T, Vec<Child>) {
+    if ON.load(Ordering::Relaxed) {
+        collect_open(f).await
+    } else {
+        (f.await, Vec::new())
+    }
+}
+
+/// [`collect`] with the collector always open.
+pub(crate) async fn collect_open<T>(f: impl Future<Output = T>) -> (T, Vec<Child>) {
+    OPEN.scope(RefCell::new(Vec::new()), async move {
+        let out = f.await;
+        let children = OPEN.with(|o| std::mem::take(&mut *o.borrow_mut()));
+        (out, children)
+    })
+    .await
+}
+
+/// Times one step; [`Timer::end`] records it in the open request's collector, if any. Outside a collector it reads no
+/// clock.
+#[derive(Debug)]
+#[must_use = "a step is recorded only by `end`"]
+pub(crate) struct Timer(Option<Instant>);
+
+impl Timer {
+    pub(crate) fn start() -> Self {
+        Self(OPEN.try_with(|_| Instant::now()).ok())
+    }
+
+    /// Records the step as class `op`, failed unless `ok`.
+    pub(crate) fn end(self, op: &'static str, ok: bool) {
+        let Some(first) = self.0 else { return };
+        let took = first.elapsed();
+        let _ = OPEN.try_with(|o| fold(&mut o.borrow_mut(), op, first, took, ok));
+    }
+}
+
+/// One child line (no newline): class `c` of `request`, under the lb's root span, starting at `start_unix_ns`.
+pub(crate) fn child_line(request: &RequestId, c: &Child, start_unix_ns: u64) -> String {
+    let hex = |b: &[u8]| -> String { b.iter().map(|b| format!("{b:02x}")).collect() };
+    format!(
+        "{{\"schema\":\"nv-stx.span.v1\",\"svc\":\"lb\",\"request_id\":\"{}\",\"trace_id\":\"{}\",\
+         \"parent_span_id\":\"{}\",\"op\":\"{}\",\"start_unix_ns\":{start_unix_ns},\"duration_ns\":{},\"calls\":{},\
+         \"failed\":{},\"status\":\"{}\"}}",
+        request.to_text(),
+        hex(request.as_bytes()),
+        hex(&crate::pipeline::root_span_id(request)),
+        c.op,
+        u64::try_from(c.duration.as_nanos()).unwrap_or(u64::MAX),
+        c.calls,
+        c.failed,
+        if c.failed == 0 { "OK" } else { "FAILED" }
+    )
+}
+
 /// Where the lb's spans go: nowhere until [`SpanSink::attach`] names the admitted stage spool.
 #[derive(Debug)]
 pub(crate) struct SpanSink(Mutex<Option<SpoolFile>>);
@@ -74,17 +201,20 @@ impl SpanSink {
         Self(Mutex::new(None))
     }
 
-    /// Sends the following spans to the span file in `dir` (the admitted stage spool).
+    /// Sends the following spans to the span file in `dir` (the admitted stage spool), and opens a collector for every
+    /// request from then on ([`collect`]).
     ///
     /// # Errors
     /// The spool cannot be opened; no span is written.
     pub(crate) fn attach(&self, dir: &Path) -> io::Result<()> {
         let f = SpoolFile::open(dir, SPAN_FILE, SPAN_FILE_CAP)?;
         *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(f);
+        ON.store(true, Ordering::Relaxed);
         Ok(())
     }
 
-    /// Records one answered request that took `took` from its head's first byte.
+    /// Records one answered request that took `took` from its head's first byte, and after a [`CHILD_SPAN_OPS`]
+    /// operation's line its `children`, in one append.
     #[allow(
         clippy::disallowed_methods,
         reason = "SEAM-18 span start is the producer's wall clock, informational, as the bed log's `ts`; SEAM-06 TrustedTime is not wired to the bed spool"
@@ -96,18 +226,30 @@ impl SpanSink {
         took: Duration,
         http_status: u16,
         code: Option<&str>,
+        children: &[Child],
     ) {
         let mut file = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(f) = file.as_mut() else { return };
+        let began = Instant::now().checked_sub(took);
         let start = SystemTime::now()
             .checked_sub(took)
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
             .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX));
         let took = u64::try_from(took.as_nanos()).unwrap_or(u64::MAX);
-        let mut l = line(request, &op_name(op), start, took, http_status, code);
+        let op = op_name(op);
+        let mut l = line(request, &op, start, took, http_status, code);
         l.push('\n');
+        if CHILD_SPAN_OPS.contains(&op.as_str()) {
+            for c in children {
+                let after = began.map_or(Duration::ZERO, |b| c.first.saturating_duration_since(b));
+                let at = start.saturating_add(u64::try_from(after.as_nanos()).unwrap_or(u64::MAX));
+                l.push_str(&child_line(request, c, at));
+                l.push('\n');
+            }
+        }
         if f.append(l.as_bytes()).is_err() {
             *file = None;
+            ON.store(false, Ordering::Relaxed);
         }
     }
 }
@@ -161,21 +303,204 @@ mod tests {
             Duration::from_micros(5),
             200,
             Some("OK"),
+            &[],
         );
         assert!(!dir.join(SPAN_FILE).exists(), "nothing before attach");
         sink.attach(&dir).unwrap();
+        // a GET's collected classes are not written: its spool keeps one line per request
         sink.record_answer(
             &rid(),
             Some(Op::GetObject),
             Duration::from_micros(5),
             200,
             Some("OK"),
+            &[child("meta.resolve_read", 1)],
         );
         let text = std::fs::read_to_string(dir.join(SPAN_FILE)).unwrap();
         assert_eq!(text.lines().count(), 1, "{text}");
         assert!(
             text.contains("\"op\":\"GetObject\"") && text.contains("\"duration_ns\":5000,"),
             "{text}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn child(op: &'static str, ms: u64) -> Child {
+        Child {
+            op,
+            first: Instant::now(),
+            duration: Duration::from_millis(ms),
+            calls: 1,
+            failed: 0,
+        }
+    }
+
+    /// A child line is storage's child form under the lb's root span: the class, its counts and timing, the request's
+    /// IDs, and no other field.
+    #[test]
+    fn a_child_line_names_the_root_span_as_parent_and_carries_only_class_counts_and_timing() {
+        let mut c = child("exec.dispatch", 3);
+        c.calls = 2;
+        let l = child_line(&rid(), &c, 7);
+        assert_eq!(
+            l,
+            format!(
+                "{{\"schema\":\"nv-stx.span.v1\",\"svc\":\"lb\",\"request_id\":\"{}\",\"trace_id\":\"{}\",\
+                 \"parent_span_id\":\"{}\",\"op\":\"exec.dispatch\",\"start_unix_ns\":7,\"duration_ns\":3000000,\
+                 \"calls\":2,\"failed\":0,\"status\":\"OK\"}}",
+                rid().to_text(),
+                "09".repeat(16),
+                "09".repeat(8)
+            )
+        );
+        let v: serde_json::Value = serde_json::from_str(&l).unwrap();
+        let mut keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "calls",
+                "duration_ns",
+                "failed",
+                "op",
+                "parent_span_id",
+                "request_id",
+                "schema",
+                "start_unix_ns",
+                "status",
+                "svc",
+                "trace_id"
+            ]
+        );
+        c.failed = 1;
+        assert!(child_line(&rid(), &c, 7).ends_with(",\"failed\":1,\"status\":\"FAILED\"}"));
+    }
+
+    /// A class's calls fold into one line (counts and time summed, the first call's start kept), distinct classes get
+    /// their own lines, and past CHILD_OPS classes a new class is dropped while known ones still fold.
+    #[test]
+    fn calls_fold_per_class_up_to_the_class_bound() {
+        let t0 = Instant::now();
+        let mut v = Vec::new();
+        fold(
+            &mut v,
+            "meta.lookup_credential",
+            t0,
+            Duration::from_millis(2),
+            true,
+        );
+        fold(
+            &mut v,
+            "meta.lookup_credential",
+            t0 + Duration::from_millis(5),
+            Duration::from_millis(3),
+            false,
+        );
+        fold(&mut v, "lb.sigv4", t0, Duration::from_millis(1), true);
+        assert_eq!(v.len(), 2);
+        let lookup = v.first().unwrap();
+        assert_eq!(
+            (lookup.calls, lookup.failed, lookup.duration, lookup.first),
+            (2, 1, Duration::from_millis(5), t0)
+        );
+        const NAMES: [&str; 16] = [
+            "c0", "c1", "c2", "c3", "c4", "c5", "c6", "c7", "c8", "c9", "c10", "c11", "c12", "c13",
+            "c14", "c15",
+        ];
+        for n in NAMES {
+            fold(&mut v, n, t0, Duration::from_millis(1), true);
+        }
+        assert_eq!(v.len(), CHILD_OPS);
+        assert!(
+            !v.iter().any(|c| c.op == "c15"),
+            "a class past the bound is dropped"
+        );
+        fold(&mut v, "lb.sigv4", t0, Duration::from_millis(1), true);
+        assert_eq!(v.iter().find(|c| c.op == "lb.sigv4").unwrap().calls, 2);
+    }
+
+    /// PRESERVE: inside a collector a timed step is recorded with its class and outcome; DENY: outside one a timer
+    /// reads no clock and records nothing, and a collector holds only its own request's steps.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_timer_records_only_inside_its_requests_collector() {
+        let outside = Timer::start();
+        assert!(outside.0.is_none(), "no clock read outside a collector");
+        outside.end("lb.sigv4", true);
+        let ((), got) = collect_open(async {
+            let t = Timer::start();
+            tokio::task::yield_now().await;
+            t.end("exec.slot", true);
+            Timer::start().end("exec.slot", false);
+            Timer::start().end("lb.body", true);
+        })
+        .await;
+        let summary: Vec<(&str, u32, u32)> =
+            got.iter().map(|c| (c.op, c.calls, c.failed)).collect();
+        assert_eq!(summary, [("exec.slot", 2, 1), ("lb.body", 1, 0)]);
+        let ((), other) = collect_open(async { Timer::start().end("lb.authz", true) }).await;
+        assert_eq!(other.len(), 1, "a second request starts empty: {other:?}");
+    }
+
+    /// A PutObject's line is followed by its children, each starting at the root's start plus its offset, in one
+    /// append; its trace and parent are the root's.
+    #[test]
+    fn a_put_answer_writes_its_children_after_its_root_line() {
+        #[derive(Debug)]
+        enum Put {
+            PutObject,
+        }
+        let dir = std::env::temp_dir().join(format!("nvstx-lb-spans-put-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sink = SpanSink::new();
+        sink.attach(&dir).unwrap();
+        let first = Instant::now();
+        let kids = [
+            Child {
+                op: "lb.authn",
+                first,
+                duration: Duration::from_millis(1),
+                calls: 1,
+                failed: 0,
+            },
+            Child {
+                op: "exec.finish",
+                first: first + Duration::from_millis(4),
+                duration: Duration::from_millis(2),
+                calls: 1,
+                failed: 0,
+            },
+        ];
+        std::thread::sleep(Duration::from_millis(6));
+        sink.record_answer(
+            &rid(),
+            Some(Put::PutObject),
+            first.elapsed(),
+            200,
+            None,
+            &kids,
+        );
+        let text = std::fs::read_to_string(dir.join(SPAN_FILE)).unwrap();
+        let lines: Vec<serde_json::Value> = text
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 3, "{text}");
+        let root = lines.first().unwrap();
+        assert_eq!(root["op"], "PutObject");
+        let start = root["start_unix_ns"].as_u64().unwrap();
+        let (a, f) = (lines.get(1).unwrap(), lines.get(2).unwrap());
+        assert_eq!(
+            (a["op"].as_str(), f["op"].as_str()),
+            (Some("lb.authn"), Some("exec.finish"))
+        );
+        for c in [a, f] {
+            assert_eq!(c["parent_span_id"], root["span_id"]);
+            assert_eq!(c["trace_id"], root["trace_id"]);
+        }
+        let off = f["start_unix_ns"].as_u64().unwrap() - start;
+        assert!(
+            (3_000_000..6_000_000).contains(&off),
+            "the finish starts about 4 ms after the root: {off} ns"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

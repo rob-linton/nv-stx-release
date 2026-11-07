@@ -50,14 +50,14 @@
 //! system clock plus the monotonic clock, not SEAM-06 trusted time; the reservation is bound to the principal only (no console binding or epoch yet); uploads are
 //! logged with `tracing`, not audited.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, BufReader, Write};
 use std::num::NonZeroU64;
 use std::os::unix::fs::{DirBuilderExt, FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Instant;
 
 use nv_stx_auth::node::journal::NODE_ADMIN_ROLE;
@@ -77,9 +77,10 @@ use nv_stx_mgmt_api::package::{
     VerificationResult,
 };
 use nv_stx_package::verify::{
-    AdmissionMode, PlatformFacts, StagingSink, VerificationPolicy, Verified, verify_stream,
+    AbiBasis, AdmissionMode, PlatformFacts, StagingSink, VerificationPolicy, Verified,
+    verify_stream,
 };
-use nv_stx_package::{TrustPolicy, VerifyError, sha256};
+use nv_stx_package::{Ceilings, InstallAuthority, TrustPolicy, VerifyError, sha256};
 use nv_stx_types::id::{PackageUploadId, PrincipalId};
 use nv_stx_types::{ArtifactDigest, ArtifactKind};
 use tokio::io::AsyncRead;
@@ -88,6 +89,7 @@ use crate::bootstrap_store::Journal;
 use crate::devmode::ModeState;
 use crate::journal::fold::{FoldError, FoldKey, FoldOwner};
 use crate::journal::store::PersistPhase;
+use crate::lifecycle::facts::platform_release_abis;
 use crate::mgmt::package_audit::Terminal;
 
 use super::listener::OsEntropy;
@@ -171,6 +173,9 @@ pub(crate) struct PackageHost {
     /// The installed core's built-in trust anchors (WP-D0-02 task 4), read only while `trust_path` does not exist.
     builtin_trust: Option<PathBuf>,
     platform: PlatformFacts,
+    /// The host ABIs the nv-stx release defines ([`platform_release_abis`]): staging's ABI basis (nv-stx ruling R2).
+    /// `platform.installed_abis` is the installed host's, which installation re-checks against.
+    release_abis: BTreeMap<String, Vec<String>>,
     origin: Instant,
     wall_origin_ms: u64,
     /// The node's host journal, shared with the claim store; locked after `inner`, never before.
@@ -251,6 +256,26 @@ pub(crate) enum StagedRefusal {
     Ineligible(ErrorCode),
 }
 
+/// The ceilings node-scope staging verifies against (SEAM-16 §3.6 V11, OD-EXT-34 interim (a)): the interim node
+/// ceilings, the capability registry and SEAM-16 §3.30's sandbox maxima, standing in for SEAM-21's resource ceilings.
+/// Built once; a registry that cannot load is logged once and gives `None`, which step 8 refuses (fail closed).
+fn interim_node_ceilings() -> Option<&'static Ceilings> {
+    static CEILINGS: OnceLock<Option<Ceilings>> = OnceLock::new();
+    CEILINGS
+        .get_or_init(|| match Ceilings::interim_node() {
+            Ok(c) => Some(c),
+            Err(e) => {
+                // SEAM-16 INV-EXT-08: a missing ceiling input never passes; every plugin and provider is refused
+                tracing::warn!(
+                    error = %e,
+                    "package staging: the capability registry did not load; no ceilings, step 8 refuses every plugin and provider"
+                );
+                None
+            }
+        })
+        .as_ref()
+}
+
 /// The trust policy a verification runs under (SEAM-19 §3.15; WP-D0-02 task 4). The operator-provisioned policy at
 /// `operator` wins whenever it exists; one that cannot be read or parsed, or is not admissible, gives no policy, and
 /// never falls back, so a damaged operator policy fails closed. Only when `operator` does not exist are the installed
@@ -324,6 +349,7 @@ impl PackageHost {
             trust_path,
             builtin_trust: None,
             platform,
+            release_abis: platform_release_abis(),
             origin: Instant::now(),
             wall_origin_ms,
             journal,
@@ -344,6 +370,14 @@ impl PackageHost {
         resumed.staged = staged;
         *host.lock() = resumed;
         Ok(host)
+    }
+
+    /// The ABI basis staging verifies against and its view names (nv-stx ruling R2; ADMIN §5.2 L196, L200): upload
+    /// completion is verified, inert staging, so SEAM-19 §3.15 step 6 checks an artifact's `abi` keys against the
+    /// platform release's host ABIs. Installation re-checks every key against the installed host
+    /// (`AbiBasis::InstalledHost`) and refuses `DEP_ABI_INCOMPATIBLE` when no compatible host is installed.
+    fn abi_basis(&self) -> AbiBasis<'_> {
+        AbiBasis::PlatformRelease(&self.release_abis)
     }
 
     /// The store verifying under the node's development-mode state (S1.8 task 3).
@@ -563,6 +597,8 @@ impl PackageHost {
                 artifact_digest: ArtifactDigest(s.artifact),
                 signature_status: s.signature_status.as_str().to_owned(),
                 provenance_status: s.provenance_status.as_str().to_owned(),
+                // served only: the 0x8030 record keeps no basis, and every staged artifact was verified on staging's
+                abi_basis: self.abi_basis().as_str().to_owned(),
             }),
             staged_as: Some((s.mode, s.development_epoch)),
             ..upload_of(rec, expires_ms)
@@ -779,6 +815,7 @@ impl PackageHost {
             artifact_digest: digest,
             signature_status: s.verified.signature_status.as_str().to_owned(),
             provenance_status: s.verified.provenance_status.as_str().to_owned(),
+            abi_basis: self.abi_basis().as_str().to_owned(),
         })
     }
 
@@ -1361,9 +1398,17 @@ impl PackageHost {
             mode,
             trust: trust.as_ref(),
             platform: &self.platform,
+            // ruling R2: staging checks the platform release's host ABIs (a worker plugin stages on a core-only node)
+            abi_basis: self.abi_basis(),
             staging_budget_bytes: STAGING_BUDGET,
             expected_digest: Some(reservation.expected_digest),
             now_unix_s: Some(self.now_unix_s()),
+            // node-scope staging: the uploader is the node's administrator (SEAM-17 §3.14.2)
+            install_authority: InstallAuthority::Node,
+            // SEAM-16 INV-EXT-08 OD-EXT-34: node-scope staging verifies against the interim node ceilings (the
+            // capability registry and SEAM-16 §3.30's sandbox maxima, `Ceilings::interim_node`), in both modes, until the
+            // resource ceilings come from SEAM-21; a registry that cannot load passes none, which refuses
+            ceilings: interim_node_ceilings(),
         };
         let verified = verify_stream(BufReader::new(artifact), &policy, &mut sink);
         drop(sink);
@@ -1956,7 +2001,9 @@ pub(crate) async fn route<S: AsyncRead + Unpin>(
     }
 }
 
-fn idempotency_key(head: &Head) -> Result<String, Refusal> {
+/// The request's one `Idempotency-Key` (SEAM-20 §3.17): required, 16-128 bytes of `[A-Za-z0-9._~-]`. Read from the head,
+/// so a route checks it before a byte of the body (the upload routes and `POST /v1/system/console-bindings`).
+pub(crate) fn idempotency_key(head: &Head) -> Result<String, Refusal> {
     match head.headers.all("idempotency-key").as_slice() {
         [] => Err(Refusal::problem(err::ERR_IDEMPOTENCY_KEY_REQUIRED)),
         [k] if valid_idempotency_key(k) => Ok((*k).to_owned()),
