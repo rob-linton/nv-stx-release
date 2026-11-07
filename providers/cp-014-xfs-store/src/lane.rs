@@ -25,8 +25,8 @@
 //! `tests/lane_alloc.rs`).
 //!
 //! Not here (D36 S4a dependency table): the `StoreScope` capability check and the SEAM-04 `DurabilityReceipt` (S4b,
-//! with the SEAM-09 buffer traits), the OD-PF-15 group-commit window and the worker pool (S4b), preallocation, sealing
-//! and recovery (S8). Payload buffers are in-process `&[u8]` borrows, which nothing can mutate during the call. A
+//! with the SEAM-09 buffer traits), the OD-PF-15 group-commit window and the worker pool (S4b), sealing and recovery
+//! (S8). Preallocation is written zeros ahead of the records ([`crate::zero_ahead`], D36). Payload buffers are in-process `&[u8]` borrows, which nothing can mutate during the call. A
 //! buffer that another process or a remote peer can write (SEAM-09) is copied into a store-owned buffer first
 //! (§3.15 step 2) when S4b admits one.
 
@@ -42,9 +42,9 @@ use nv_stx_format::FormatError;
 use nv_stx_format::crc32c::{crc32c, crc32c_of_blocks};
 use nv_stx_format::locator::RecordLocatorV1;
 use nv_stx_format::record::{
-    DecodeOptions, DecodedPrefix, RecordHeaderV1, ReprRegistry, TRAILER_LEN, block_crcs_into,
-    decode_record_prefix_into, encode_record_prefix_into, encode_trailer, n_blocks, span_len,
-    verify_blocks, verify_trailer,
+    DecodeOptions, DecodedPrefix, MAX_RECORD_PAYLOAD, RECORD_MAGIC, RecordHeaderV1, ReprRegistry,
+    TRAILER_LEN, block_crcs_into, decode_record_prefix_into, encode_record_prefix_into,
+    encode_trailer, n_blocks, span_len, verify_blocks, verify_trailer,
 };
 use nv_stx_format::segment::{
     SegmentHeaderV1, decode_segment_header, encode_segment_header, first_record_offset,
@@ -53,6 +53,8 @@ use rustix::fs::{
     AtFlags, Mode, OFlags, ResolveFlags, fdatasync, fstat, fsync, mkdirat, openat2, unlinkat,
 };
 use rustix::io::{Errno, pread, pwritev};
+
+use crate::zero_ahead::{ZERO_AHEAD_MAX_SPAN, ZeroAhead, ZeroProgress};
 
 /// The segment header block (§3.7).
 const SEGMENT_HEADER_LEN: usize = 4096;
@@ -417,6 +419,8 @@ pub struct Lane {
     prefixes: Vec<u8>,
     crcs: Vec<u32>,
     pending: Vec<Pending>,
+    /// (D36, XO GO 7 Nov 2026) Written zeros ahead of the records, off the PUT path ([`crate::zero_ahead`]).
+    zero: ZeroAhead,
 }
 
 impl Lane {
@@ -455,11 +459,33 @@ impl Lane {
         if s_created {
             fsync(&alloc).map_err(|e| err(pf::PF_FLUSH_FAILED, e))?;
         }
-        let sync_fd = seg.try_clone().map_err(|e| {
+        let clone_err = |e: std::io::Error| {
             NvStxError::builder(pf::PF_IO)
                 .source(Errno::from_io_error(&e).unwrap_or(Errno::IO))
                 .build()
-        })?;
+        };
+        let sync_fd = seg.try_clone().map_err(clone_err)?;
+        // the zeroer's own descriptor: O_DIRECT, so its zeros leave no dirty page for a record's fdatasync to carry;
+        // a filesystem that refuses O_DIRECT gets a duplicate (buffered zeros, synced at once by the zeroer)
+        let (zero_fd, direct) = match openat2(
+            &ss,
+            name.as_str(),
+            OFlags::WRONLY | OFlags::DIRECT | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+            Mode::empty(),
+            resolve(),
+        ) {
+            Ok(fd) => (fd, true),
+            Err(_) => (seg.try_clone().map_err(clone_err)?, false),
+        };
+        // SEAM-04 INV-PF-09: the zeroer writes the very file this lane created, never another one at its name
+        let (a, b) = (
+            fstat(&seg).map_err(|e| err(pf::PF_IO, e))?,
+            fstat(&zero_fd).map_err(|e| err(pf::PF_IO, e))?,
+        );
+        if (a.st_dev, a.st_ino) != (b.st_dev, b.st_ino) {
+            return Err(mismatch("segment replaced while it was opened"));
+        }
+        let zero = ZeroAhead::new(zero_fd, direct, first, header.target_size_bytes);
         let pool = header.pool_id;
         Ok(Self {
             seg,
@@ -473,7 +499,18 @@ impl Lane {
             prefixes: Vec::new(),
             crcs: Vec::new(),
             pending: Vec::new(),
+            zero,
         })
+    }
+
+    /// What the lane's zero-ahead has done (tests and evidence).
+    pub fn zero_progress(&self) -> ZeroProgress {
+        self.zero.progress()
+    }
+
+    /// Waits until the lane's zero-ahead has no step wanted or in flight (tests and evidence).
+    pub fn quiesce_zero(&self) {
+        self.zero.quiesce();
     }
 
     /// The segment header this lane writes under.
@@ -496,6 +533,7 @@ impl Lane {
     /// it (its group-commit sync may still be pending, and a rescan sees its record), and none starts after.
     pub fn close(&mut self) {
         self.closed = true;
+        self.zero.stop();
     }
 
     /// Writes `batch` and makes it durable with an `fdatasync` covering it, then appends one receipt per record to
@@ -552,6 +590,14 @@ impl Lane {
             return Ok(0);
         }
         self.prepare(batch, reg)?;
+        // zero-ahead: wait out a zeroer claim on these spans, reserve them, and wake the zeroer for small records; before
+        // any I/O, so a refusal leaves the lane usable
+        let new_end = self
+            .pending
+            .last()
+            .map_or(self.end, |p| p.offset.saturating_add(p.span));
+        let small = self.pending.iter().all(|p| p.span <= ZERO_AHEAD_MAX_SPAN);
+        self.zero.reserve(self.end, new_end, small)?;
         // I/O: from here a failure poisons the lane (§3.15 step 8)
         if let Err(e) = self.write_pending(batch) {
             self.poisoned = true;
@@ -773,15 +819,81 @@ pub struct SegmentScan {
     pub header: SegmentHeaderV1,
     /// Every record from the first record offset up to where the scan stopped, in file order.
     pub records: Vec<ScannedSpan>,
-    /// The scan reached the end of the file on a record boundary. `false`: a record did not decode, named another
-    /// owner or generation, or ran past the end of the file; the records after it are unknown.
+    /// The scan reached the end of the log: EOF on a record boundary, or a torn tail and zero-ahead zeros that nothing
+    /// follows (`log_ends_at`). `false`: a record named another owner or generation, or bytes lie past a gap; the
+    /// records after it are unknown.
     pub clean: bool,
 }
 
+/// SEAM-04 §3.19 end of log (zero-ahead, with the SEAM-04 owner's amendment A, 7 November 2026): the scan stopped at
+/// `off`, where no prefix decodes or the decoded span runs past EOF. The log ends there, the bytes at `off` being at
+/// most one torn record (absent, as a torn tail always is), exactly when no record can follow it:
+/// - every byte from the largest span a record at `off` could have to EOF is zero (zero-ahead space no write
+///   reached), and
+/// - no aligned offset inside that span starts a decodable prefix (a record written after the torn one).
+///
+/// Otherwise the segment holds bytes past a gap: the scan is not clean and the segment is reported, never cut short.
+fn log_ends_at(
+    fd: BorrowedFd<'_>,
+    off: u64,
+    len: u64,
+    align: u32,
+    reg: &dyn ReprRegistry,
+) -> Result<bool, NvStxError> {
+    let max_prefix = u64::try_from(MAX_PREFIX_LEN).map_err(|_| overflow())?;
+    let bound = off
+        .saturating_add(span_len(max_prefix, MAX_RECORD_PAYLOAD, align)?)
+        .min(len);
+    if !zero_to_eof(fd, bound, len)? {
+        return Ok(false);
+    }
+    let step = u64::from(align.max(1));
+    let mut magic = [0u8; 8];
+    let mut buf = Vec::new();
+    let mut scratch: Option<DecodedPrefix> = None;
+    let mut c = off.saturating_add(step);
+    while c.saturating_add(8) <= bound {
+        read_exact_at(fd, &mut magic, c)?;
+        if magic == RECORD_MAGIC {
+            let n =
+                usize::try_from(len.saturating_sub(c).min(max_prefix)).map_err(|_| overflow())?;
+            buf.clear();
+            buf.resize(n, 0);
+            read_exact_at(fd, &mut buf, c)?;
+            if decode_record_prefix_into(&buf, reg, DecodeOptions::default(), &mut scratch).is_ok()
+            {
+                return Ok(false);
+            }
+        }
+        c = c.saturating_add(step);
+    }
+    Ok(true)
+}
+
+/// Whether every byte of `[off, len)` is zero (the zero-ahead tail of a segment).
+fn zero_to_eof(fd: BorrowedFd<'_>, mut off: u64, len: u64) -> Result<bool, NvStxError> {
+    let mut buf = vec![0u8; ZEROS.len()];
+    while off < len {
+        let n = usize::try_from(
+            len.saturating_sub(off)
+                .min(u64::try_from(buf.len()).map_err(|_| overflow())?),
+        )
+        .map_err(|_| overflow())?;
+        let chunk = buf.get_mut(..n).ok_or_else(overflow)?;
+        read_exact_at(fd, chunk, off)?;
+        if chunk.iter().any(|&b| b != 0) {
+            return Ok(false);
+        }
+        off = off.saturating_add(u64::try_from(n).map_err(|_| overflow())?);
+    }
+    Ok(true)
+}
+
 /// (WP-D0-13 task 6) Reads every record prefix of segment `segment_id` of `allocation`, from the first record offset
-/// to the end of the file (a segment is never preallocated, so its length is the end of its written records), and no
-/// payload byte. The caller reclaims a segment only from a `clean` scan, so a segment it could not read whole is never
-/// reclaimed (INV-PF-21's exact naming covers every record in it).
+/// to the end of the log, and no payload byte. The file's length is the written-ahead end: past the last record lie
+/// only the zero-ahead's zeros ([`crate::zero_ahead`]), so the log ends at the first undecodable prefix exactly when
+/// every byte from there to EOF is zero. The caller reclaims a segment only from a `clean` scan, so a segment it could
+/// not read whole is never reclaimed (INV-PF-21's exact naming covers every record in it).
 ///
 /// # Errors
 /// `PF_OWNERSHIP_MISMATCH` for a missing or symlinked segment, or a header naming another segment or allocation; the
@@ -824,7 +936,9 @@ pub fn scan_segment(
         read_exact_at(seg.as_fd(), &mut buf, off)?;
         let Ok(d) = decode_record_prefix_into(&buf, reg, DecodeOptions::default(), &mut scratch)
         else {
-            clean = false;
+            // SEAM-04 INV-PF-13: a torn tail (or zero-ahead space no record reached) ends the log only when nothing can
+            // follow it; bytes past a gap leave the scan not clean, so the segment is reported, never cut short
+            clean = log_ends_at(seg.as_fd(), off, len, header.record_alignment, reg)?;
             break;
         };
         let h = &d.header;
@@ -841,7 +955,8 @@ pub fn scan_segment(
             .ok()
             .and_then(|p| span_len(p, h.stored_length, header.record_alignment).ok());
         let Some(end) = span.and_then(|s| off.checked_add(s)).filter(|e| *e <= len) else {
-            clean = false;
+            // SEAM-04 INV-PF-13: a record whose span runs past EOF is a torn tail, by the same end-of-log rule
+            clean = log_ends_at(seg.as_fd(), off, len, header.record_alignment, reg)?;
             break;
         };
         records.push(ScannedSpan {
@@ -1376,6 +1491,10 @@ mod tests {
     }
 
     fn group_fixture(tag: &str) -> GroupFixture {
+        group_fixture_aligned(tag, 4096)
+    }
+
+    fn group_fixture_aligned(tag: &str, record_alignment: u32) -> GroupFixture {
         use nv_stx_format::desc::MediaClass;
         use nv_stx_format::record::{
             CHECKSUM_CRC32C_BLOCKED, COMPRESSION_NONE, ENCRYPTION_NONE, RecordKind, TLV_CRITICAL,
@@ -1402,7 +1521,7 @@ mod tests {
         let root = OwnedFd::from(std::fs::File::open(&dir).unwrap());
         let sh = SegmentHeaderV1 {
             optional_features: 0,
-            record_alignment: 4096,
+            record_alignment,
             check_block_size: 4096,
             segment_id: id(0x80),
             pool_id: id(0x81),
@@ -1559,5 +1678,246 @@ mod tests {
             segment_path(&a, &s),
             format!("a/ab/{}/s/01/{}.seg", "ab".repeat(16), "01".repeat(16))
         );
+    }
+
+    // ---- zero-ahead (D36, XO GO 7 Nov 2026; SEAM-04 §3.7 preallocation, §3.19 end of log) ----
+
+    const ZA_ALLOC: [u8; 16] = [0x82; 16];
+    const ZA_SEG: [u8; 16] = [0x80; 16];
+
+    fn za_root(f: &GroupFixture) -> OwnedFd {
+        OwnedFd::from(std::fs::File::open(&f.dir).unwrap())
+    }
+
+    fn za_file(f: &GroupFixture) -> std::path::PathBuf {
+        f.dir.join(segment_path(&ZA_ALLOC, &ZA_SEG))
+    }
+
+    fn za_owner() -> SegmentOwner {
+        SegmentOwner {
+            pool_id: [0x81; 16],
+            allocation_id: ZA_ALLOC,
+            tenant_id: [0x83; 16],
+            namespace_id: [0x84; 16],
+            security_domain_id: [0x85; 16],
+            allocation_generation: 1,
+        }
+    }
+
+    /// One record written and made durable (the receipt after its fdatasync).
+    fn put_durable(f: &mut GroupFixture, id: u8, payload: &[u8]) -> LaneReceipt {
+        let (end, mut r) = put_record(f, id, payload);
+        let seq = f.lane.sync().wait_durable(end).unwrap();
+        durable(&mut r, seq);
+        r.into_iter().next().unwrap()
+    }
+
+    fn span_end(r: &LaneReceipt) -> u64 {
+        r.locator
+            .offset
+            .checked_add(u64::from(r.locator.span_len))
+            .unwrap()
+    }
+
+    fn za_ids(scan: &SegmentScan) -> Vec<[u8; 16]> {
+        scan.records.iter().map(|r| r.record_id).collect()
+    }
+
+    fn za_write_at(f: &GroupFixture, bytes: &[u8], off: u64) {
+        use std::os::unix::fs::FileExt;
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(za_file(f))
+            .unwrap();
+        file.write_all_at(bytes, off).unwrap();
+        file.sync_data().unwrap();
+    }
+
+    fn za_read(f: &GroupFixture, off: u64, len: u64) -> Vec<u8> {
+        use std::os::unix::fs::FileExt;
+        let file = std::fs::File::open(za_file(f)).unwrap();
+        let mut b = vec![0u8; usize::try_from(len).unwrap()];
+        file.read_exact_at(&mut b, off).unwrap();
+        b
+    }
+
+    /// PRESERVE: a small record wakes the zeroer; its zeros are durable past the record (the file length is the
+    /// written-ahead end, every byte past the record is zero); the next record lands inside them; after a crash (the
+    /// lane dropped) a rescan is clean and finds exactly the committed records, whose payloads read back intact.
+    #[test]
+    fn zero_ahead_preserve_records_on_durable_zeros_and_a_rescan_finds_exactly_them() {
+        let mut f = group_fixture("za-preserve");
+        let small = vec![0x5Au8; 64 << 10];
+        let a = put_durable(&mut f, 0xA1, &small);
+        f.lane.quiesce_zero();
+        let p = f.lane.zero_progress();
+        assert_eq!(p.failed, None, "{p:?}");
+        assert!(p.steps >= 1, "{p:?}");
+        assert!(
+            p.zeroed_to >= span_end(&a) + crate::zero_ahead::FIRST_STEP,
+            "{p:?}"
+        );
+        let len = std::fs::metadata(za_file(&f)).unwrap().len();
+        assert_eq!(len, p.zeroed_to, "the file length is the written-ahead end");
+        assert!(
+            za_read(&f, span_end(&a), len - span_end(&a))
+                .iter()
+                .all(|&b| b == 0),
+            "only zeros past the record"
+        );
+        let b = put_durable(&mut f, 0xA2, &small);
+        assert!(
+            span_end(&b) <= p.zeroed_to,
+            "the next record lands on the zeros"
+        );
+        // crash: the lane goes away (its zeroer is joined) and the segment is rescanned
+        let GroupFixture { dir, lane, .. } = f;
+        drop(lane);
+        let root = OwnedFd::from(std::fs::File::open(&dir).unwrap());
+        let scan = scan_segment(root.as_fd(), &ZA_ALLOC, &ZA_SEG, &RawCodes).unwrap();
+        assert!(scan.clean, "records then zeros is a clean end of log");
+        assert_eq!(za_ids(&scan), vec![[0xA1; 16], [0xA2; 16]]);
+        let reader = SegmentReader::open(root.as_fd(), &ZA_SEG, &za_owner()).unwrap();
+        let mut scratch = ReadScratch::default();
+        for r in [a, b] {
+            let mut out = vec![0u8; small.len()];
+            reader
+                .read_range(
+                    &r.locator,
+                    &r.record_id,
+                    0,
+                    &mut out,
+                    &RawCodes,
+                    &mut scratch,
+                )
+                .unwrap();
+            assert_eq!(out, small);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// PRESERVE (SEAM-04 owner's amendment A): a torn record (the first bytes of its prefix reached the medium, the
+    /// rest did not) followed by zeros to EOF is a torn tail: the scan is clean and the torn record is absent, as a
+    /// torn tail is today.
+    #[test]
+    fn zero_ahead_torn_record_then_zeros_recovers_clean_with_the_record_absent() {
+        let mut f = group_fixture("za-torn");
+        let small = vec![0x5Au8; 64 << 10];
+        let a = put_durable(&mut f, 0xA1, &small);
+        f.lane.quiesce_zero();
+        let torn = za_read(&f, a.locator.offset, 64);
+        za_write_at(&f, &torn, span_end(&a));
+        let root = za_root(&f);
+        let scan = scan_segment(root.as_fd(), &ZA_ALLOC, &ZA_SEG, &RawCodes).unwrap();
+        assert!(scan.clean, "a torn tail before the zeros ends the log");
+        assert_eq!(za_ids(&scan), vec![[0xA1; 16]], "the torn record is absent");
+        let _ = std::fs::remove_dir_all(&f.dir);
+    }
+
+    /// DENY: after a torn record, a non-zero byte past the largest span that record could have is not part of it: the
+    /// scan is not clean (the segment is reported, never cut short) and lists only the committed record.
+    #[test]
+    fn zero_ahead_deny_bytes_past_a_torn_records_extent_make_the_scan_unclean() {
+        let mut f = group_fixture("za-past");
+        let small = vec![0x5Au8; 64 << 10];
+        let a = put_durable(&mut f, 0xA1, &small);
+        f.lane.quiesce_zero();
+        let torn = za_read(&f, a.locator.offset, 64);
+        za_write_at(&f, &torn, span_end(&a));
+        let max_prefix = u64::try_from(MAX_PREFIX_LEN).unwrap();
+        let past = span_end(&a) + span_len(max_prefix, MAX_RECORD_PAYLOAD, 4096).unwrap() + 4096;
+        assert!(
+            past < std::fs::metadata(za_file(&f)).unwrap().len(),
+            "inside the zero tail"
+        );
+        za_write_at(&f, &[0xFF], past);
+        let root = za_root(&f);
+        let scan = scan_segment(root.as_fd(), &ZA_ALLOC, &ZA_SEG, &RawCodes).unwrap();
+        assert!(
+            !scan.clean,
+            "bytes past a torn record's extent are reported"
+        );
+        assert_eq!(za_ids(&scan), vec![[0xA1; 16]]);
+        let _ = std::fs::remove_dir_all(&f.dir);
+    }
+
+    /// Falsifier (SEAM-04 owner's condition 4): a valid record after a zero gap is reported (scan not clean), never
+    /// silently dropped as part of a zero tail.
+    #[test]
+    fn zero_ahead_falsifier_a_valid_record_after_a_zero_gap_is_reported() {
+        let mut f = group_fixture("za-gap");
+        let small = vec![0x5Au8; 64 << 10];
+        let a = put_durable(&mut f, 0xA1, &small);
+        f.lane.quiesce_zero();
+        let whole = za_read(&f, a.locator.offset, u64::from(a.locator.span_len));
+        za_write_at(&f, &whole, span_end(&a) + (1 << 20));
+        let root = za_root(&f);
+        let scan = scan_segment(root.as_fd(), &ZA_ALLOC, &ZA_SEG, &RawCodes).unwrap();
+        assert!(
+            !scan.clean,
+            "a record past a zero gap is reported, never dropped"
+        );
+        assert_eq!(za_ids(&scan), vec![[0xA1; 16]]);
+        let _ = std::fs::remove_dir_all(&f.dir);
+    }
+
+    /// A large record (span above ZERO_AHEAD_MAX_SPAN) never wakes the zeroer: writeback-bound records are not doubled.
+    #[test]
+    fn zero_ahead_is_not_triggered_by_large_records() {
+        let mut f = group_fixture("za-large");
+        let large = vec![0x5Au8; 4 << 20];
+        let a = put_durable(&mut f, 0xA1, &large);
+        f.lane.quiesce_zero();
+        let p = f.lane.zero_progress();
+        assert_eq!(p.steps, 0, "{p:?}");
+        assert_eq!(std::fs::metadata(za_file(&f)).unwrap().len(), span_end(&a));
+        let _ = std::fs::remove_dir_all(&f.dir);
+    }
+
+    /// No zero ever lands on a record: 200 small records on a 512-byte-aligned lane, sized so their spans end mid-page
+    /// (the O_DIRECT zeroer's claims start on the next 4 KiB boundary, so no page is shared with the buffered records:
+    /// SEAM-04 owner's amendment B), written while the zeroer runs ahead in growing steps, all read back intact, and the
+    /// rescan is clean and lists each of them in order.
+    #[test]
+    fn zero_ahead_never_overwrites_a_record_while_it_runs_ahead() {
+        let mut f = group_fixture_aligned("za-race", 512);
+        let mut receipts = Vec::new();
+        let mut mid_page = 0;
+        for i in 1..=200u8 {
+            let payload = vec![i; (64 << 10) + 100 * usize::from(i)];
+            let r = put_durable(&mut f, i, &payload);
+            if !span_end(&r).is_multiple_of(4096) {
+                mid_page += 1;
+            }
+            receipts.push((r, payload));
+        }
+        assert!(mid_page > 100, "spans end mid-page: {mid_page}");
+        let p = f.lane.zero_progress();
+        assert_eq!(p.failed, None, "{p:?}");
+        assert!(p.steps >= 2, "{p:?}");
+        let root = za_root(&f);
+        let scan = scan_segment(root.as_fd(), &ZA_ALLOC, &ZA_SEG, &RawCodes).unwrap();
+        assert!(scan.clean);
+        assert_eq!(
+            za_ids(&scan),
+            (1..=200u8).map(|i| [i; 16]).collect::<Vec<_>>()
+        );
+        let reader = SegmentReader::open(root.as_fd(), &ZA_SEG, &za_owner()).unwrap();
+        let mut scratch = ReadScratch::default();
+        for (r, payload) in &receipts {
+            let mut out = vec![0u8; payload.len()];
+            reader
+                .read_range(
+                    &r.locator,
+                    &r.record_id,
+                    0,
+                    &mut out,
+                    &RawCodes,
+                    &mut scratch,
+                )
+                .unwrap();
+            assert_eq!(&out, payload);
+        }
+        let _ = std::fs::remove_dir_all(&f.dir);
     }
 }

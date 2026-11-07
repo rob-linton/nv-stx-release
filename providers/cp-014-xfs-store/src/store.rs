@@ -238,6 +238,21 @@ impl XfsStore {
         Lane::create(self.root.as_fd(), header)
     }
 
+    /// Waits until no lane's zero-ahead has a step wanted or in flight (tests and evidence: a pool's size is stable
+    /// only once the zeroers are idle).
+    pub fn quiesce_zero_ahead(&self) {
+        let lanes: Vec<Arc<Mutex<Lane>>> = self
+            .lanes
+            .lock()
+            .map(|m| m.values().cloned().collect())
+            .unwrap_or_default();
+        for l in lanes {
+            if let Ok(l) = l.lock() {
+                l.quiesce_zero();
+            }
+        }
+    }
+
     /// The lane for `key`, created on first use.
     fn lane_for(
         &self,

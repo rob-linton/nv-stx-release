@@ -96,7 +96,9 @@ fn t1b_first_record_offset_follows_the_alignment() {
         assert_eq!(lane.synced_len(), end);
         let path = pool.file(&segment_path(&OWNER.allocation_id, &seg));
         let bytes = std::fs::read(&path).unwrap();
-        assert_eq!(bytes.len() as u64, end);
+        // zero-ahead (D36): the file may run past the records with written zeros, never with anything else
+        assert!(bytes.len() as u64 >= end);
+        assert!(bytes[end as usize..].iter().all(|&x| x == 0));
         assert!(bytes[4096..first as usize].iter().all(|&x| x == 0));
 
         let reader = SegmentReader::open(pool.fd(), &seg, &OWNER).unwrap();
