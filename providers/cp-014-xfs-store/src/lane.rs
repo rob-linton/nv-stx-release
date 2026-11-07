@@ -908,10 +908,10 @@ pub fn scan_segment(
         read_exact_at(seg.as_fd(), &mut buf, off)?;
         let Ok(d) = decode_record_prefix_into(&buf, reg, DecodeOptions::default(), &mut scratch)
         else {
-            // SEAM-04 INV-PF-13 (owner's ruling for the reclaim scan, 7 Nov 2026): only a pure zero-ahead tail ends the
-            // log; any non-zero byte from here to EOF (a torn or unsupported record, or a record past a zero gap) leaves
-            // the scan not clean, so the segment is reported and never reclaimed. Torn-tail-as-absent is recovery's
-            // (§3.19, with the RecordDirectory cross-check), never this scan's.
+            // SEAM-04 INV-PF-13: only a pure zero-ahead tail ends the log (owner's ruling for the reclaim scan, 7 Nov
+            // 2026); any non-zero byte from here to EOF (a torn or unsupported record, or a record past a zero gap)
+            // leaves the scan not clean, so the segment is reported and never reclaimed. Torn-tail-as-absent is
+            // recovery's (§3.19, with the RecordDirectory cross-check), never this scan's.
             clean = zero_to_eof(seg.as_fd(), off, len)?;
             break;
         };
