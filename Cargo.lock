@@ -2313,6 +2313,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "nv-stx-cuobject-rdma"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "nv-stx-transport",
+ "tracing",
+]
+
+[[package]]
 name = "nv-stx-dcbor"
 version = "0.1.0"
 dependencies = [
@@ -2523,6 +2532,7 @@ dependencies = [
  "nv-stx-cp-015-nvidia-transport",
  "nv-stx-cp-018-authz",
  "nv-stx-cp-021-s3",
+ "nv-stx-cuobject-rdma",
  "nv-stx-dcbor",
  "nv-stx-errors",
  "nv-stx-extension",
@@ -2768,6 +2778,7 @@ dependencies = [
  "nv-stx-cp-010-compression",
  "nv-stx-cp-011-crypto-at-rest",
  "nv-stx-cp-012-ec",
+ "nv-stx-cuobject-rdma",
  "nv-stx-extension",
  "nv-stx-net",
  "nv-stx-provider-abi",

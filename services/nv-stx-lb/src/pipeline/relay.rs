@@ -823,6 +823,20 @@ impl<C: MonotonicClock> Pipeline<C> {
         }
         if get {
             // SEAM-05 INV-IO-29: the version is resolved (C2) before a read capability exists
+            // WP RDMA R1 (development-only; SEAM-07 OD-S3-24/29): CP-021 admitted the token only signed and only with a
+            // provider (`with_cuobject_get`); the descriptor is parsed before any read, and a malformed one, or one
+            // with no provider, never reaches a transfer
+            let direct = match nv_stx_cp_021_s3::adapter::cuobject_token(r.p) {
+                None => None,
+                Some(t) => {
+                    let Some(w) = self.direct.clone() else {
+                        return Err(code(s3_codes::S3_CUOBJECT_NOT_QUALIFIED));
+                    };
+                    let d = nv_stx_transport::cuobject::Descriptor::parse(t)
+                        .map_err(|_| code(err::ERR_MALFORMED_MESSAGE))?;
+                    Some((w, d))
+                }
+            };
             let plan = self.resolve_current(&r, &eh, scope, key_bytes).await?;
             precondition(&conditions, &plan)?;
             let total = plan.logical_length;
@@ -842,6 +856,10 @@ impl<C: MonotonicClock> Pipeline<C> {
             let version = plan.public_version.map(|v| v.to_string());
             let end = last.checked_add(1).ok_or_else(|| code(err::ERR_INTERNAL))?;
             let len = end.saturating_sub(first);
+            // the bytes read must fit the client's region, else 416 before any transfer (the SEAM-07 §3.20 "Ranges" row)
+            if direct.as_ref().is_some_and(|(_, d)| !d.holds(0, len)) {
+                return Err(code(dm::DM_RANGE_INVALID));
+            }
             // the capability and the target name exactly the bytes read (storage verifies the target inside the token)
             let range = ByteRange::new(first, end).ok_or_else(|| code(err::ERR_INTERNAL))?;
             let token = issue_with(None, Some(plan.generation), range, CapKind::ObjectRead)?;
@@ -881,6 +899,15 @@ impl<C: MonotonicClock> Pipeline<C> {
                 // CP-021 refused the head (SEAM-07 INV-S3-19: a range that is not the bytes read): before any byte
                 return Ok(Relayed::Response(rendered));
             }
+            if let Some(region) = direct {
+                let read = DirectRead {
+                    target,
+                    head,
+                    first,
+                    len,
+                };
+                return direct_get(exec, &eh, parts, read, region, rendered, r.close, body).await;
+            }
             let framed = super::render::frame(&rendered, true, r.close);
             let emit_at = Instant::now();
             let mut out = GetOut::new(body, framed);
@@ -911,7 +938,29 @@ impl<C: MonotonicClock> Pipeline<C> {
             };
         }
         // PUT
-        let declared = declared_len(r.p, r.ev)?;
+        // RDMA R3 (development-only; the SEAM-07 §3.20 dev row): a cuObject PutObject's body comes out of the client's
+        // region, `x-amz-decoded-content-length` bytes the precheck bounded by it; there is no wire body
+        let direct_put = match nv_stx_cp_021_s3::adapter::cuobject_token(r.p) {
+            Some(t) if normalized.op == S3OperationId::PutObject => {
+                let Some(reader) = self.direct_read.clone() else {
+                    return Err(code(s3_codes::S3_CUOBJECT_NOT_QUALIFIED));
+                };
+                let region = nv_stx_transport::cuobject::Descriptor::parse(t)
+                    .map_err(|_| code(err::ERR_MALFORMED_MESSAGE))?;
+                let OperationArgs::PutObject(p) = &normalized.args else {
+                    return Err(code(err::ERR_INTERNAL));
+                };
+                if !region.holds(0, p.content_length) {
+                    return Err(code(dm::DM_RANGE_INVALID));
+                }
+                Some((reader, region, p.content_length, p.content_md5))
+            }
+            _ => None,
+        };
+        let declared = match &direct_put {
+            Some((_, _, n, _)) => *n,
+            None => declared_len(r.p, r.ev)?,
+        };
         let generation = ids::mint::<ids::Lb, InternalGenerationKind>(&mut entropy)
             .map_err(|_| code(err::ERR_INTERNAL))?;
         let range = ByteRange::new(0, declared).ok_or_else(|| code(err::ERR_INTERNAL))?;
@@ -921,23 +970,31 @@ impl<C: MonotonicClock> Pipeline<C> {
         timer.end("lb.capability", token.is_ok());
         let token = token?;
         parts.capability = Zeroizing::new(token.into_token());
-        // Rule (SEAM-08 §3.14 rule 14, bit 18): one decision feeds both the validator's digest and the dispatch's alg.
-        // CRC-32C only on a session that negotiated bit 18 and for evidence the worker will accept (unsigned payload, no
-        // SHA-256 checksum); every other PUT keeps the SHA-256 the client's signature binds
-        let crc32c =
-            exec.permit_crc32c() && nv_stx_rpc::exec::crc32c_digest_eligible(&parts.evidence);
-        let validator = if crc32c {
-            parts.digest_alg = nv_stx_rpc::exec::DIGEST_CRC32C;
-            self.adapter
-                .body_validator_crc32c(r.p, r.ev, body_key(&r)?)?
-        } else {
-            self.adapter.body_validator(r.p, r.ev, body_key(&r)?)?
+        let wire = match direct_put {
+            // RDMA R3: a direct PUT has no wire body; its permit digest is the SHA-256 `pull_direct` computes over the
+            // region, never CRC-32C
+            Some(_) => None,
+            None => {
+                // Rule (SEAM-08 §3.14 rule 14, bit 18): one decision feeds both the validator's digest and the
+                // dispatch's alg. CRC-32C only on a session that negotiated bit 18 and for evidence the worker will
+                // accept (unsigned payload, no SHA-256 checksum); every other PUT keeps the SHA-256 the client's
+                // signature binds
+                let crc32c = exec.permit_crc32c()
+                    && nv_stx_rpc::exec::crc32c_digest_eligible(&parts.evidence);
+                let validator = if crc32c {
+                    parts.digest_alg = nv_stx_rpc::exec::DIGEST_CRC32C;
+                    self.adapter
+                        .body_validator_crc32c(r.p, r.ev, body_key(&r)?)?
+                } else {
+                    self.adapter.body_validator(r.p, r.ev, body_key(&r)?)?
+                };
+                tracing::debug!(
+                    digest_alg = if crc32c { "crc32c" } else { "sha256" },
+                    "put: the permit digest"
+                );
+                Some((validator, body_left(&r)?))
+            }
         };
-        tracing::debug!(
-            digest_alg = if crc32c { "crc32c" } else { "sha256" },
-            "put: the permit digest"
-        );
-        let left = body_left(&r)?;
         let mut put = exec
             .begin_put(
                 &eh,
@@ -949,6 +1006,45 @@ impl<C: MonotonicClock> Pipeline<C> {
             )
             .await
             .map_err(exec_err)?;
+        let Some((validator, left)) = wire else {
+            let Some((reader, region, _, content_md5)) = direct_put else {
+                return Err(code(err::ERR_INTERNAL));
+            };
+            // the owner's rule: a hex payload hash and a Content-MD5 are checked over the bytes read, before the permit
+            let expected = match r.ev.payload {
+                PayloadMode::SignedSha256(h) => Some(h),
+                _ => None,
+            };
+            let (md5, sha256) = Self::pull_direct(
+                reader.as_ref(),
+                &region,
+                declared,
+                expected,
+                content_md5,
+                Sink::Put(&mut put),
+            )
+            .await?;
+            let committed = put
+                .finish(
+                    peer,
+                    md5,
+                    ReceivedDigest::sha256(sha256),
+                    VALIDATED_FRAMING_LENGTH,
+                )
+                .await
+                .map_err(exec_err)?;
+            let mut rendered = self.adapter.render_success(
+                SuccessOutcome::PutObject {
+                    etag: &committed.etag,
+                    version_id: Some(committed.public_version_id.as_slice()),
+                },
+                &r.header.request_id,
+            );
+            rendered
+                .headers
+                .push(("x-amz-rdma-reply", super::direct::reply(declared)));
+            return Ok(Relayed::Response(rendered));
+        };
         Self::send_continue(&r, body).await?;
         let timer = crate::bed_spans::Timer::start();
         let pumped = self
@@ -967,6 +1063,61 @@ impl<C: MonotonicClock> Pipeline<C> {
             },
             &r.header.request_id,
         )))
+    }
+
+    /// RDMA R3 (development-only; the SEAM-07 §3.20 dev row): a cuObject PutObject's body, read out of the client's
+    /// region through `reader`, exactly `declared` bytes from offset 0 in reads of at most [`INLINE_WINDOW`] bytes,
+    /// each into `sink` (the precheck bounded `declared` by the region). Returns the bytes' MD5 and SHA-256. A hex
+    /// `x-amz-content-sha256` (`expected`) that differs from them is `S3_CONTENT_SHA256_MISMATCH`, decided before the
+    /// caller asks for a permit, so the object is never published; so is a Content-MD5 (`expected_md5`) that differs,
+    /// `S3_CONTENT_MD5_MISMATCH` (`400 BadDigest`). A failed or short read fails the request; the
+    /// provider's drop fence (SEAM-16 OD-EXT-39 (a)) covers a read dropped with the request.
+    ///
+    /// # Errors
+    /// The read's failure, the payload-hash or Content-MD5 mismatch, or the sink's error.
+    pub(super) async fn pull_direct(
+        reader: &dyn nv_stx_transport::cuobject::DirectClientReader,
+        region: &nv_stx_transport::cuobject::Descriptor,
+        declared: u64,
+        expected: Option<[u8; 32]>,
+        expected_md5: Option<[u8; 16]>,
+        mut sink: Sink<'_>,
+    ) -> Result<([u8; 16], [u8; 32]), S3Error> {
+        // the cuObject body is pulled window by window by this one task, so it hashes serially here, never through
+        // the multi-buffer pool ([`super::md5x`]) the connection relay uses
+        use md5::{Digest as _, Md5};
+        let mut md5 = Md5::new();
+        let mut sha = aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA256);
+        let window = u64::try_from(INLINE_WINDOW).map_err(|_| code(err::ERR_INTERNAL))?;
+        let mut off = 0u64;
+        while off < declared {
+            let n = u32::try_from(declared.saturating_sub(off).min(window))
+                .map_err(|_| code(err::ERR_INTERNAL))?;
+            let bytes = reader.read(region, off, n).await.map_err(|e| {
+                tracing::warn!(error = ?e, "a cuObject PUT's RDMA read failed; the PUT is refused");
+                code(err::ERR_TRANSPORT_LOST)
+            })?;
+            if u64::try_from(bytes.len()).ok() != Some(u64::from(n)) {
+                return Err(code(err::ERR_TRANSPORT_LOST));
+            }
+            md5.update(&bytes);
+            sha.update(&bytes);
+            sink.take(&bytes).await?;
+            off = off.saturating_add(u64::from(n));
+        }
+        let md5: [u8; 16] = md5.finalize().into();
+        let sha: [u8; 32] = sha
+            .finish()
+            .as_ref()
+            .try_into()
+            .map_err(|_| code(err::ERR_INTERNAL))?;
+        if expected.is_some_and(|e| e != sha) {
+            return Err(code(s3_codes::S3_CONTENT_SHA256_MISMATCH));
+        }
+        if expected_md5.is_some_and(|e| e != md5) {
+            return Err(code(s3_codes::S3_CONTENT_MD5_MISMATCH));
+        }
+        Ok((md5, sha))
     }
 
     /// Answers `Expect: 100-continue` with the interim `100 Continue` (RFC 9110 §15.2.1) when the request sent it.
@@ -1112,6 +1263,71 @@ pub(super) enum Sink<'a> {
     Put(&'a mut PutStream),
     /// A control body the lb reads itself, at most `max` bytes (over it: `S3_CONTROL_TOO_LARGE`).
     Buf(&'a mut Vec<u8>, usize),
+}
+
+/// The read a cuObject direct GET serves: the target, the resolved head and the bytes `[first, first + len)`.
+struct DirectRead {
+    target: px::ReadTarget,
+    head: ResolvedHead,
+    first: u64,
+    len: u64,
+}
+
+/// WP RDMA R1 (development-only, [`super::direct`]): the GET's windows, checked as for any GET, go into the client's
+/// region through the provider; only once every byte is written does the head reach the client, with
+/// `Content-Length: 0` and `x-amz-rdma-reply`. Any failure renders an ordinary error (nothing is on the connection
+/// yet), and the transport never changes after a partial RDMA (SEAM-07 §3.20).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the dispatch's parts, the read, the client's region and writer, and the rendered head"
+)]
+async fn direct_get<W: AsyncWrite + Unpin>(
+    exec: &ExecClient,
+    eh: &MetaHeader,
+    parts: DispatchParts,
+    read: DirectRead,
+    (writer, region): (
+        std::sync::Arc<dyn nv_stx_transport::cuobject::DirectClientWriter>,
+        nv_stx_transport::cuobject::Descriptor,
+    ),
+    mut rendered: S3Response,
+    close: bool,
+    body: &mut W,
+) -> Result<Relayed, S3Error> {
+    let mut sink = super::direct::DirectSink::new(writer, region);
+    let mut out = GetOut::new(&mut sink, Vec::new());
+    exec.get(
+        eh,
+        parts,
+        read.target,
+        read.head,
+        read.first,
+        read.len,
+        &mut out,
+    )
+    .await
+    .map_err(exec_err)?;
+    drop(out);
+    if sink.written() != read.len {
+        return Err(code(err::ERR_INTERNAL));
+    }
+    for (name, value) in &mut rendered.headers {
+        if name.eq_ignore_ascii_case("Content-Length") {
+            *value = "0".to_owned();
+        }
+    }
+    rendered
+        .headers
+        .push(("x-amz-rdma-reply", super::direct::reply(sink.written())));
+    let framed = super::render::frame(&rendered, true, close);
+    body.write_all(&framed)
+        .await
+        .and(body.flush().await)
+        .map_err(|_| code(err::ERR_TRANSPORT_LOST))?;
+    Ok(Relayed::Streamed {
+        head: rendered,
+        aborted: None,
+    })
 }
 
 impl Sink<'_> {

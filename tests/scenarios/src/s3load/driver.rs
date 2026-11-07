@@ -6,6 +6,12 @@
 //! - a PUT is acknowledged on 200 with the exact MD5 ETag, and credited only after its read-back matches. Every
 //!   object at ≤ 64 MiB is read back; above that, a seeded 10 % sample of at least 64;
 //! - a GET is credited only for a body whose length and streamed SHA-256 match the generator's.
+//!
+//! With [`Target::direct`] set (RDMA R4, development-only cuObject; SEAM-07 OD-S3-24/29), each worker owns one
+//! registered region and the bodies move by RDMA instead of on the connection: a GET signs `x-amz-rdma-token` and its
+//! body lands in the region (verified there by the same SHA-256 rule once the server answered 200 with
+//! `x-amz-rdma-reply`); a PUT fills the region with the object, then signs the token and `x-amz-decoded-content-length`
+//! with no wire body, and is acknowledged by the same MD5 ETag rule plus `x-amz-rdma-reply`. Read-back stays on TLS.
 
 use super::count::{Refusal, Tally, check_get, check_put};
 use super::{data as gen_data, http1};
@@ -51,7 +57,26 @@ pub struct Target {
     pub health_path: String,
     /// How [`probe`] checks the server.
     pub health_probe: HealthProbe,
+    /// The cuObject mode's regions (RDMA R4), or `None` for bodies on the connection.
+    pub direct: Option<DirectRegions>,
 }
+
+/// A cuObject client's registered region (RDMA R4, development-only): the server RDMA-writes a GET's body into it and
+/// RDMA-reads a PUT's body out of it. One per worker, at least the object size.
+pub trait DirectRegion: Send {
+    /// The region's P-5 descriptor, sent (signed) as `x-amz-rdma-token`.
+    fn descriptor(&self) -> &str;
+    /// Calls `f` with the region's first `n` bytes; `false` (and no call) when the region is shorter. Called only after
+    /// the server answered, when its transfer is complete.
+    fn read(&self, n: usize, f: &mut dyn FnMut(&[u8])) -> bool;
+    /// Calls `f` with the region's first `n` bytes to write; `false` (and no call) when the region is shorter. Called
+    /// only while no request naming the region is in flight.
+    fn write(&mut self, n: usize, f: &mut dyn FnMut(&mut [u8])) -> bool;
+}
+
+/// Opens worker `w`'s region of at least `size` bytes.
+pub type DirectRegions =
+    Arc<dyn Fn(usize, u64) -> Result<Box<dyn DirectRegion>, String> + Send + Sync>;
 
 /// The harness probe's form.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -86,6 +111,10 @@ pub struct Config {
     /// The object bytes (`--content`): PUT writes them, GET and the read-back expect them. `Random` is the T1
     /// workload; `Compressible` is T2-delta's.
     pub content: gen_data::Content,
+    /// Whether a `Populate` reads its objects back (`true`, the default). `false` (`--no-populate-readback`, populate
+    /// only; RDMA R4 ruling (c), 7 November 2026) credits a population on its PUT answers alone: nothing measured
+    /// rests on it, because every later GET checks each object's SHA-256 against the generated content.
+    pub populate_readback: bool,
 }
 
 /// One window's figures.
@@ -170,12 +199,15 @@ fn signed_head(
     method: &str,
     key: &str,
     len: Option<u64>,
+    extra: &[(&str, String)],
 ) -> Result<(String, Vec<(String, String)>), String> {
     let path = format!("/{}/{key}", t.bucket);
     let mut headers = vec![("host".to_owned(), t.host.clone())];
     if let Some(n) = len {
         headers.push(("content-length".into(), n.to_string()));
     }
+    // every header given here is signed (sigv4::sign signs the whole list): the token and the decoded length must be
+    headers.extend(extra.iter().map(|(n, v)| ((*n).to_owned(), v.clone())));
     // x-amz-date is the S3 client's own wall clock by definition (SigV4): this test client decides nothing with it,
     // the server judges the skew. Trusted time (SEAM-06) is a product runtime concern; same reasoning as
     // nv-stx-testkit's `SystemClock`.
@@ -231,7 +263,7 @@ async fn put(
     *keep = false;
     let tr = |e: String| Refusal::Transport(e);
     let (first, headers) =
-        signed_head(t, "PUT", &gen_data::key(seed, i), Some(size)).map_err(tr)?;
+        signed_head(t, "PUT", &gen_data::key(seed, i), Some(size), &[]).map_err(tr)?;
     http1::write_head(c, &first, &headers)
         .await
         .map_err(|e| tr(e.to_string()))?;
@@ -274,7 +306,7 @@ async fn get(
 ) -> Result<(), Refusal> {
     *keep = false;
     let tr = |e: String| Refusal::Transport(e);
-    let (first, headers) = signed_head(t, "GET", &gen_data::key(seed, i), None).map_err(tr)?;
+    let (first, headers) = signed_head(t, "GET", &gen_data::key(seed, i), None, &[]).map_err(tr)?;
     http1::write_head(c, &first, &headers)
         .await
         .map_err(|e| tr(e.to_string()))?;
@@ -294,6 +326,127 @@ async fn get(
     got.copy_from_slice(ctx.finish().as_ref());
     *keep = keeps_alive(&r.headers);
     check_get(r.status, n, size, &got, want)
+}
+
+/// Reads one response with an empty body: the status, the headers and the wire body's length.
+async fn bodiless_response(c: &mut Conn) -> Result<(u16, Vec<(String, String)>, u64), Refusal> {
+    let tr = |e: String| Refusal::Transport(e);
+    let head = http1::read_head(c)
+        .await
+        .map_err(|e| tr(e.to_string()))?
+        .ok_or_else(|| tr("connection closed".into()))?;
+    let r = http1::parse_response(&head).map_err(|e| tr(e.to_string()))?;
+    let fr = http1::framing(&r.headers, false).map_err(|e| tr(e.to_string()))?;
+    let n = http1::read_body(c, fr, 64 << 10, |_| {})
+        .await
+        .map_err(|e| tr(e.to_string()))?;
+    Ok((r.status, r.headers, n))
+}
+
+/// A 200 that moved its body by RDMA says so with `x-amz-rdma-reply` and carries no wire body.
+fn direct_answer(status: u16, headers: &[(String, String)], wire: u64) -> Result<(), Refusal> {
+    if status == 200 && http1::header(headers, "x-amz-rdma-reply").is_none() {
+        return Err(Refusal::Transport("200 without x-amz-rdma-reply".into()));
+    }
+    if status == 200 && wire != 0 {
+        return Err(Refusal::Transport(format!(
+            "{wire} body bytes beside x-amz-rdma-reply"
+        )));
+    }
+    Ok(())
+}
+
+/// One cuObject PUT (RDMA R4): the object into `region`, then a signed PUT naming it, with no wire body; the server
+/// reads the body out of the region before it answers. `keep` as for [`put`].
+#[allow(clippy::too_many_arguments)]
+async fn put_direct(
+    c: &mut Conn,
+    t: &Target,
+    region: &mut dyn DirectRegion,
+    content: gen_data::Content,
+    seed: u64,
+    i: u64,
+    size: u64,
+    keep: &mut bool,
+) -> Result<(), Refusal> {
+    use md5::Digest;
+    *keep = false;
+    let tr = |e: String| Refusal::Transport(e);
+    let n = usize::try_from(size).map_err(|_| tr("object larger than the address space".into()))?;
+    let mut want = String::new();
+    let fits = region.write(n, &mut |buf| {
+        gen_data::fill_as(content, seed, i, 0, buf);
+        want = gen_data::hex(&md5::Md5::digest(&*buf));
+    });
+    if !fits {
+        return Err(tr(format!(
+            "the region is smaller than the {size}-byte object"
+        )));
+    }
+    let extra = [
+        ("x-amz-rdma-token", region.descriptor().to_owned()),
+        ("x-amz-decoded-content-length", size.to_string()),
+    ];
+    let (first, headers) =
+        signed_head(t, "PUT", &gen_data::key(seed, i), Some(0), &extra).map_err(tr)?;
+    http1::write_head(c, &first, &headers)
+        .await
+        .map_err(|e| tr(e.to_string()))?;
+    c.flush().await.map_err(|e| tr(e.to_string()))?;
+    let (status, headers, wire) = bodiless_response(c).await?;
+    *keep = keeps_alive(&headers);
+    direct_answer(status, &headers, wire)?;
+    check_put(status, http1::header(&headers, "etag"), &want)
+}
+
+/// One cuObject GET (RDMA R4), verified in `region` against `want` once the server answered. `keep` as for [`put`].
+#[allow(clippy::too_many_arguments)]
+async fn get_direct(
+    c: &mut Conn,
+    t: &Target,
+    region: &mut dyn DirectRegion,
+    seed: u64,
+    i: u64,
+    size: u64,
+    want: &[u8; 32],
+    keep: &mut bool,
+) -> Result<(), Refusal> {
+    *keep = false;
+    let tr = |e: String| Refusal::Transport(e);
+    let n = usize::try_from(size).map_err(|_| tr("object larger than the address space".into()))?;
+    // the region is cleared first, so bytes an earlier GET left there can never pass for this GET's body
+    if !region.write(n, &mut |b| b.fill(0)) {
+        return Err(tr(format!(
+            "the region is smaller than the {size}-byte object"
+        )));
+    }
+    let extra = [("x-amz-rdma-token", region.descriptor().to_owned())];
+    let (first, headers) =
+        signed_head(t, "GET", &gen_data::key(seed, i), None, &extra).map_err(tr)?;
+    http1::write_head(c, &first, &headers)
+        .await
+        .map_err(|e| tr(e.to_string()))?;
+    c.flush().await.map_err(|e| tr(e.to_string()))?;
+    let (status, headers, wire) = bodiless_response(c).await?;
+    *keep = keeps_alive(&headers);
+    direct_answer(status, &headers, wire)?;
+    if status != 200 {
+        return Err(Refusal::Status(status));
+    }
+    // the lb's reply is the byte count it wrote (services/nv-stx-lb/src/pipeline/direct.rs); unparsable counts as 0
+    let written = http1::header(&headers, "x-amz-rdma-reply")
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+    let mut got = [0u8; 32];
+    let fits = region.read(n, &mut |body| {
+        got.copy_from_slice(aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, body).as_ref());
+    });
+    if !fits {
+        return Err(tr(format!(
+            "the region is smaller than the {size}-byte object"
+        )));
+    }
+    check_get(status, written, size, &got, want)
 }
 
 /// The harness probe on a fresh connection, per [`Target::health_probe`]: the status (200 is healthy), or why it
@@ -397,9 +550,17 @@ pub async fn run(t: Target, cfg: Config) -> Result<Report, String> {
     let next = Arc::new(AtomicU64::new(0));
     let connects = Arc::new(AtomicU64::new(0));
     let ops = Arc::new(Mutex::new(Vec::new()));
+    // one region per worker, opened before any timing (a failure is a setup error, never a refusal)
+    let mut regions = Vec::with_capacity(cfg.concurrency);
+    for w in 0..cfg.concurrency {
+        regions.push(match &t.direct {
+            Some(open) => Some(open(w, cfg.size).map_err(|e| format!("region {w}: {e}"))?),
+            None => None,
+        });
+    }
     let t = Arc::new(t);
     let mut tasks = Vec::new();
-    for _ in 0..cfg.concurrency {
+    for mut region in regions {
         let (t, next, connects, ops, expected, cfg) = (
             t.clone(),
             next.clone(),
@@ -434,12 +595,20 @@ pub async fn run(t: Target, cfg: Config) -> Result<Report, String> {
                 let mut keep = false;
                 let outcome = match outcome {
                     Err(e) => Err(Refusal::Transport(e)),
-                    Ok(c) => match cfg.mode {
-                        Mode::Put | Mode::Populate => {
+                    Ok(c) => match (cfg.mode, region.as_deref_mut()) {
+                        (Mode::Put | Mode::Populate, None) => {
                             put(c, &t, cfg.content, cfg.seed, i, cfg.size, &mut keep).await
                         }
-                        Mode::Get => {
+                        (Mode::Get, None) => {
                             get(c, &t, cfg.seed, i, cfg.size, &expected[&i], &mut keep).await
+                        }
+                        (Mode::Put | Mode::Populate, Some(r)) => {
+                            put_direct(c, &t, r, cfg.content, cfg.seed, i, cfg.size, &mut keep)
+                                .await
+                        }
+                        (Mode::Get, Some(r)) => {
+                            get_direct(c, &t, r, cfg.seed, i, cfg.size, &expected[&i], &mut keep)
+                                .await
                         }
                     },
                 };
@@ -468,7 +637,7 @@ pub async fn run(t: Target, cfg: Config) -> Result<Report, String> {
 
     // read-back for PUT and Populate: every acknowledged object at ≤ 64 MiB, else a seeded 10 % sample of ≥ 64
     let mut withdrawn: BTreeMap<u64, Refusal> = BTreeMap::new();
-    if matches!(cfg.mode, Mode::Put | Mode::Populate) {
+    if cfg.mode == Mode::Put || (cfg.mode == Mode::Populate && cfg.populate_readback) {
         let acked: Vec<u64> = ops
             .iter()
             .filter(|o| o.outcome.is_ok())
@@ -669,6 +838,7 @@ mod tests {
             windows: 2,
             window: 250 * MS,
             content: gen_data::Content::Random,
+            populate_readback: true,
         }
     }
 

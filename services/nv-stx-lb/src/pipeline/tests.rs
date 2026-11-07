@@ -251,6 +251,8 @@ fn pipeline(
         config_generation: NonZeroU64::new(3).unwrap(),
         cluster: nv_stx_types::id::ClusterId::from_bytes([0x5C; 16]).unwrap(),
         exec: None,
+        direct: None,
+        direct_read: None,
         stage: super::stage::LbStage::default(),
         probe: Probe::default(),
     }
@@ -6059,4 +6061,323 @@ fn an_empty_object_get_is_200_with_its_etag_and_any_range_is_416() {
     plan.logical_length = 5;
     assert!(super::relay::empty_object(&adapter, &plan, None, &rid).is_none());
     assert!(super::relay::empty_object(&adapter, &plan, Some(RangeSpec::From(0)), &rid).is_none());
+}
+
+/// Records every direct write it is asked for (WP RDMA R1).
+struct DirectRecorder(std::sync::Mutex<Vec<(u64, usize)>>);
+
+impl nv_stx_transport::cuobject::DirectClientWriter for DirectRecorder {
+    fn write(
+        &self,
+        _: &nv_stx_transport::cuobject::Descriptor,
+        offset: u64,
+        bytes: Vec<u8>,
+    ) -> nv_stx_transport::cuobject::WriteFuture {
+        self.0.lock().unwrap().push((offset, bytes.len()));
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// [`one`] on a pipeline holding the direct writer `w` and a CP-021 that admits a signed cuObject GET.
+fn one_direct(tag: &str, w: Arc<DirectRecorder>, head: Vec<u8>) -> Answer {
+    let d = Arc::new(world());
+    let (c, storage) = case(tag);
+    let sc = script(&storage, &d);
+    let (a, _, _) = with_streams(&c, storage, sc, async move |client| {
+        let mut p = pipeline(directory(NAME), true, client);
+        p.adapter = p.adapter.with_cuobject_get();
+        p.direct = Some(w);
+        let mut conn = tokio::io::join(tokio::io::empty(), Vec::new());
+        let deadline = Deadline::after(Instant::now(), Duration::from_secs(5));
+        Box::pin(p.answer(&facts(NAME), &head, mint(), deadline, false, &mut conn)).await
+    });
+    a
+}
+
+/// RDMA R3: a reader that serves a deterministic pattern and records every read it was asked for.
+struct ReadRecorder(std::sync::Mutex<Vec<(u64, u32)>>);
+
+impl nv_stx_transport::cuobject::DirectClientReader for ReadRecorder {
+    fn read(
+        &self,
+        _: &nv_stx_transport::cuobject::Descriptor,
+        offset: u64,
+        len: u32,
+    ) -> nv_stx_transport::cuobject::ReadFuture {
+        self.0.lock().unwrap().push((offset, len));
+        let bytes: Vec<u8> = (offset..offset + u64::from(len))
+            .map(|i| (i % 251) as u8)
+            .collect();
+        Box::pin(async move { Ok(bytes) })
+    }
+}
+
+/// [`one`] on a pipeline holding the direct reader `rd` and a CP-021 that admits a signed cuObject PUT.
+fn one_direct_put(tag: &str, rd: Arc<ReadRecorder>, head: Vec<u8>) -> Answer {
+    let d = Arc::new(world());
+    let (c, storage) = case(tag);
+    let sc = script(&storage, &d);
+    let (a, _, _) = with_streams(&c, storage, sc, async move |client| {
+        let mut p = pipeline(directory(NAME), true, client);
+        p.adapter = p.adapter.with_cuobject_put();
+        p.direct_read = Some(rd);
+        let mut conn = tokio::io::join(tokio::io::empty(), Vec::new());
+        let deadline = Deadline::after(Instant::now(), Duration::from_secs(5));
+        Box::pin(p.answer(&facts(NAME), &head, mint(), deadline, false, &mut conn)).await
+    });
+    a
+}
+
+/// RDMA R3, development-only cuObject PUT admission (the XO's ruling (a) and the SEAM-07 owner's dev row of
+/// 7 November 2026), on the owner's PUT:
+/// - DENY: no provider is `501 S3_CUOBJECT_NOT_QUALIFIED`; with one, an unsigned token is `403`; a missing, zero or
+///   unsigned `x-amz-decoded-content-length` is refused; a wire body is `S3_RDMA_WRONG_OPERATION`; a forged
+///   (malformed) descriptor is `400`; a length past the descriptor's region is `DM_RANGE_INVALID`; none issues a read.
+/// - PRESERVE: a signed token and a signed length that fits, with `Content-Length: 0`, is admitted (the authorized
+///   not-ready 503 of this build, which has no EXEC client).
+#[test]
+fn a_cuobject_put_needs_a_provider_signed_token_and_length_no_wire_body_and_a_region_that_fits() {
+    const TOKEN: &str =
+        "00007f0000001000:00100000:0000abcd:0000:00012a:1:00000000000000000000ffffc0a86201";
+    let put = |extra: &[(&str, &str)]| signed("PUT", "/own/k", extra);
+    let ok: [(&str, &str); 3] = [
+        ("x-amz-rdma-token", TOKEN),
+        ("x-amz-decoded-content-length", "4096"),
+        ("content-length", "0"),
+    ];
+    let (a, _) = one("rdma-put-none", world(), put(&ok));
+    assert_eq!(a.response.status, 501, "{:?}", a.code.name());
+    assert_eq!(a.code, nv_stx_errors::s3::S3_CUOBJECT_NOT_QUALIFIED);
+    let rd = Arc::new(ReadRecorder(std::sync::Mutex::new(Vec::new())));
+    // an extra header spliced in after signing (outside SignedHeaders)
+    let splice = |mut head: Vec<u8>, line: &str| {
+        let at = head
+            .windows(15)
+            .position(|x| x == b"Authorization: ")
+            .unwrap();
+        head.splice(at..at, line.as_bytes().to_vec());
+        head
+    };
+    let unsigned_token = splice(
+        put(&[
+            ("x-amz-decoded-content-length", "4096"),
+            ("content-length", "0"),
+        ]),
+        &format!("x-amz-rdma-token: {TOKEN}\r\n"),
+    );
+    let a = one_direct_put("rdma-put-unsigned-token", rd.clone(), unsigned_token);
+    assert_refused(&a, 403, "SignatureDoesNotMatch", "an unsigned token");
+    let unsigned_len = splice(
+        put(&[("x-amz-rdma-token", TOKEN), ("content-length", "0")]),
+        "x-amz-decoded-content-length: 4096\r\n",
+    );
+    let a = one_direct_put("rdma-put-unsigned-len", rd.clone(), unsigned_len);
+    assert_refused(&a, 403, "SignatureDoesNotMatch", "an unsigned length");
+    let a = one_direct_put(
+        "rdma-put-no-len",
+        rd.clone(),
+        put(&[("x-amz-rdma-token", TOKEN), ("content-length", "0")]),
+    );
+    assert_eq!(
+        a.code,
+        nv_stx_errors::s3::S3_MISSING_CONTENT_LENGTH,
+        "no length"
+    );
+    let a = one_direct_put(
+        "rdma-put-zero",
+        rd.clone(),
+        put(&[
+            ("x-amz-rdma-token", TOKEN),
+            ("x-amz-decoded-content-length", "0"),
+            ("content-length", "0"),
+        ]),
+    );
+    assert_eq!(
+        a.code,
+        nv_stx_errors::s3::S3_MISSING_CONTENT_LENGTH,
+        "length 0"
+    );
+    let a = one_direct_put(
+        "rdma-put-body",
+        rd.clone(),
+        put(&[
+            ("x-amz-rdma-token", TOKEN),
+            ("x-amz-decoded-content-length", "4096"),
+            ("content-length", "5"),
+        ]),
+    );
+    assert_eq!(
+        a.code,
+        nv_stx_errors::s3::S3_RDMA_WRONG_OPERATION,
+        "a wire body"
+    );
+    let forged = TOKEN.replacen(":1:", ":2:", 1);
+    let a = one_direct_put(
+        "rdma-put-forged",
+        rd.clone(),
+        put(&[
+            ("x-amz-rdma-token", &forged),
+            ("x-amz-decoded-content-length", "4096"),
+            ("content-length", "0"),
+        ]),
+    );
+    assert_eq!(
+        a.response.status,
+        400,
+        "a forged descriptor: {:?}",
+        a.code.name()
+    );
+    assert_eq!(a.code, nv_stx_errors::err::ERR_MALFORMED_MESSAGE);
+    let a = one_direct_put(
+        "rdma-put-oversize",
+        rd.clone(),
+        put(&[
+            ("x-amz-rdma-token", TOKEN),
+            ("x-amz-decoded-content-length", "1048577"),
+            ("content-length", "0"),
+        ]),
+    );
+    assert_eq!(
+        a.code,
+        nv_stx_errors::dm::DM_RANGE_INVALID,
+        "past the region"
+    );
+    assert!(
+        rd.0.lock().unwrap().is_empty(),
+        "no refused request issued a read"
+    );
+    // PRESERVE: admitted
+    let a = one_direct_put("rdma-put-ok", rd.clone(), put(&ok));
+    assert_authorized(&a, "a signed token and length that fit, no wire body");
+}
+
+/// RDMA R3: the PUT body comes out of the region in windows at running offsets, exactly the declared length, and a
+/// hex `x-amz-content-sha256` is checked over the bytes read (the SEAM-07 owner's rule): DENY a mismatch with
+/// `S3_CONTENT_SHA256_MISMATCH`; PRESERVE the matching hash and `UNSIGNED-PAYLOAD`.
+#[test]
+fn a_cuobject_put_body_is_read_in_windows_and_a_hex_payload_hash_must_match() {
+    const TOKEN: &str =
+        "00007f0000001000:00100000:0000abcd:0000:00012a:1:00000000000000000000ffffc0a86201";
+    let region = nv_stx_transport::cuobject::Descriptor::parse(TOKEN.as_bytes()).unwrap();
+    let declared = 2 * super::exec::INLINE_WINDOW as u64 + 17;
+    let want: Vec<u8> = (0..declared).map(|i| (i % 251) as u8).collect();
+    let sha: [u8; 32] = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &want)
+        .as_ref()
+        .try_into()
+        .unwrap();
+    let md5: [u8; 16] = {
+        use md5::Digest as _;
+        md5::Md5::digest(&want).into()
+    };
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    for (expected, expected_md5) in [(None, None), (Some(sha), Some(md5))] {
+        let rd = ReadRecorder(std::sync::Mutex::new(Vec::new()));
+        let mut buf = Vec::new();
+        let (got_md5, got_sha) = rt
+            .block_on(Pipeline::<super::BoottimeClock>::pull_direct(
+                &rd,
+                &region,
+                declared,
+                expected,
+                expected_md5,
+                super::relay::Sink::Buf(&mut buf, usize::MAX),
+            ))
+            .unwrap();
+        assert_eq!(buf, want, "exactly the declared bytes, in order");
+        assert_eq!(
+            (got_md5, got_sha),
+            (md5, sha),
+            "the ETag's MD5 is the bytes read"
+        );
+        let reads = rd.0.lock().unwrap().clone();
+        assert_eq!(reads.len(), 3);
+        assert_eq!(
+            reads[1].0,
+            super::exec::INLINE_WINDOW as u64,
+            "running offsets"
+        );
+        assert_eq!(reads[2].1, 17);
+    }
+    for (expected, expected_md5, want_code, why) in [
+        (
+            Some([0u8; 32]),
+            None,
+            "S3_CONTENT_SHA256_MISMATCH",
+            "a hex payload hash that does not match the bytes read",
+        ),
+        (
+            None,
+            Some([0u8; 16]),
+            "S3_CONTENT_MD5_MISMATCH",
+            "a Content-MD5 that does not match the bytes read (BadDigest)",
+        ),
+    ] {
+        let rd = ReadRecorder(std::sync::Mutex::new(Vec::new()));
+        let mut buf = Vec::new();
+        let r = rt.block_on(Pipeline::<super::BoottimeClock>::pull_direct(
+            &rd,
+            &region,
+            declared,
+            expected,
+            expected_md5,
+            super::relay::Sink::Buf(&mut buf, usize::MAX),
+        ));
+        assert_eq!(r.err().map(|e| e.code_name()), Some(want_code), "{why}");
+    }
+}
+
+/// WP RDMA R1, development-only cuObject GET admission (SEAM-07 OD-S3-24/29; XO ruling, 7 November 2026), on the
+/// owner's GET:
+/// - DENY: with no provider, a signed token is CP-021's `501 S3_CUOBJECT_NOT_QUALIFIED`, as before; with a provider,
+///   a token outside `SignedHeaders` is `403 SignatureDoesNotMatch` (an injected header never redirects a body), a
+///   malformed descriptor (P-5) is `400`, and a request carrying `x-amz-rdma-reply` is refused; none issues a write.
+/// - PRESERVE: a signed, well-formed token with a provider is admitted (it reaches the authorized not-ready 503 of
+///   this build, which has no EXEC client).
+#[test]
+fn a_cuobject_get_needs_a_provider_a_signed_token_and_a_well_formed_descriptor() {
+    const TOKEN: &str =
+        "00007f0000001000:00100000:0000abcd:0000:00012a:1:00000000000000000000ffffc0a86201";
+    let token = [("x-amz-rdma-token", TOKEN)];
+    // no provider: today's 501
+    let (a, _) = one("rdma-none", world(), signed("GET", "/own/k", &token));
+    assert_eq!(a.response.status, 501, "{:?}", a.code.name());
+    assert_eq!(a.code, nv_stx_errors::s3::S3_CUOBJECT_NOT_QUALIFIED);
+    let w = Arc::new(DirectRecorder(std::sync::Mutex::new(Vec::new())));
+    // the token outside the signature: added after signing
+    let mut unsigned = get_own();
+    let at = unsigned
+        .windows(15)
+        .position(|x| x == b"Authorization: ")
+        .unwrap();
+    unsigned.splice(
+        at..at,
+        format!("x-amz-rdma-token: {TOKEN}\r\n").into_bytes(),
+    );
+    let a = one_direct("rdma-unsigned", w.clone(), unsigned);
+    assert_refused(&a, 403, "SignatureDoesNotMatch", "an unsigned token");
+    let bad = TOKEN.replacen(":1:", ":2:", 1);
+    let a = one_direct(
+        "rdma-bad",
+        w.clone(),
+        signed("GET", "/own/k", &[("x-amz-rdma-token", &bad)]),
+    );
+    assert_eq!(
+        a.response.status,
+        400,
+        "a malformed descriptor: {:?}",
+        a.code.name()
+    );
+    assert_eq!(a.code, nv_stx_errors::err::ERR_MALFORMED_MESSAGE);
+    let reply = [("x-amz-rdma-token", TOKEN), ("x-amz-rdma-reply", "1")];
+    let a = one_direct("rdma-reply", w.clone(), signed("GET", "/own/k", &reply));
+    assert_eq!(a.code, nv_stx_errors::s3::S3_RDMA_WRONG_OPERATION);
+    assert!(
+        w.0.lock().unwrap().is_empty(),
+        "no refused request issued a write"
+    );
+    // PRESERVE: admitted
+    let a = one_direct("rdma-ok", w.clone(), signed("GET", "/own/k", &token));
+    assert_authorized(&a, "a signed, well-formed token with a provider");
 }

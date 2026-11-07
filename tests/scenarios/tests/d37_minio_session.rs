@@ -370,7 +370,16 @@ fn preserve_a_full_session_counts_and_tears_down() {
     // every guarded run has its own run id, so the post-tier iperf3 never reuses (or overwrites) the pre-tier run's
     // definition, out_dir or result (b05; checked on the outputs, whatever the host's `install` does with an existing
     // file)
-    for rid in ["t1-iperf", "t1-iperf-r", "t1-iperf-post"] {
+    // L pre and post are each the median of 3 readings (XO ruling, 7 Nov 2026), R one reading: seven runs
+    for rid in [
+        "t1-iperf",
+        "t1-iperf-pre-b",
+        "t1-iperf-pre-c",
+        "t1-iperf-r",
+        "t1-iperf-post",
+        "t1-iperf-post-b",
+        "t1-iperf-post-c",
+    ] {
         let r = read_json(&b.p(&format!("stub/shared/results/{rid}.json")));
         assert_eq!(r["run_id"], rid, "{r}");
         // the write-back settle gate ran before each iperf3 run and settled on the quiet stub card; the 1 Hz samples
@@ -387,7 +396,23 @@ fn preserve_a_full_session_counts_and_tears_down() {
         );
     }
     let settle: Vec<_> = steps(&l, "iperf.settle");
-    assert_eq!(settle.len(), 3, "{l}");
+    assert_eq!(settle.len(), 7, "{l}");
+    // the tier's L is the median of its 3 readings, and the readings are kept beside it
+    let lpre = &steps(&l, "tier.t1.L")[0];
+    let samples: Vec<f64> = lpre["L_samples"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x.as_f64().unwrap())
+        .collect();
+    let mut sorted = samples.clone();
+    sorted.sort_by(f64::total_cmp);
+    assert_eq!(
+        (samples.len(), lpre["L"].as_f64().unwrap()),
+        (3, sorted[1]),
+        "{lpre}"
+    );
+    assert_eq!(steps(&l, "tier.t1.L-post").len(), 1, "{l}");
     assert!(
         settle
             .iter()
@@ -405,7 +430,7 @@ fn preserve_a_full_session_counts_and_tears_down() {
     }
     assert_eq!(
         b.resources().iter().filter(|k| *k == "iperf-pid").count(),
-        3,
+        7,
         "{l}"
     );
     // the step-2 reads (C3): T1 growth at the 1 s boundary passes, both management routes resolve
@@ -2688,4 +2713,141 @@ fn deny_a_hosts_file_without_a_final_newline_is_never_appended_to() {
     );
     assert!(!b.p("stub/shared/sudo-hosts-add").exists(), "no sudo write");
     assert_eq!(b.ledger()["teardown"], "complete", "{}", b.ledger());
+}
+
+/// RDMA R4 (MASTER_PLAN S6.17): the N-RDMA arm's config, an s3-load client with `host_cuobject` on fsp01 and
+/// `lb_cuobject` on the card, all on the nvstx arm.
+fn n_rdma_config() -> Value {
+    json!({"client": "s3load", "s3load_amd64": "/nonexistent/s3-load", "s3load_sha256": "ab".repeat(32),
+           "host_cuobject": "mlx5_0:1:3", "lb_cuobject": "mlx5_2:1:1"})
+}
+
+/// PRESERVE: an N-RDMA config is accepted, and the listener definition card-guard gets carries the lb's cuobject
+/// table (`--lb-cuobject DEVICE:PORT:GID_INDEX`); without `lb_cuobject` (N-TCP) the argument is absent. Nothing runs.
+#[test]
+fn preserve_the_n_rdma_arm_passes_the_lb_cuobject_table() {
+    for (tag, rdma) in [("n-rdma", true), ("n-tcp", false)] {
+        let mut cfg = n_rdma_config();
+        if !rdma {
+            cfg["host_cuobject"] = Value::Null;
+            cfg["lb_cuobject"] = Value::Null;
+        }
+        let b = Bed::new(tag, json!({"arm": "nvstx", "config": cfg}));
+        let p = b.p("config.json");
+        let o = b.driver(&["defs", "--config", p.to_str().unwrap()], true);
+        assert_eq!(o.status.code(), Some(0), "{tag}: {}", text(&o));
+        let defs: Vec<RunDefinition> = serde_json::from_slice(&o.stdout).unwrap();
+        validate_definition(&defs[0]).unwrap();
+        let w = &defs[0].workload;
+        let at = w.iter().position(|a| a == "--lb-cuobject");
+        if rdma {
+            let i = at.unwrap_or_else(|| panic!("{tag}: {w:?}"));
+            assert_eq!(w[i + 1], "mlx5_2:1:1", "{tag}: {w:?}");
+        } else {
+            assert!(at.is_none(), "{tag}: {w:?}");
+        }
+        assert!(b.calls().is_empty(), "{tag}: nothing ran");
+    }
+}
+
+/// DENY: a half or misplaced N-RDMA config stops before any host command, naming the key: host_cuobject without
+/// lb_cuobject, a cuobject client on the MinIO arm, warp with cuobject, s3load without its pinned sha, a malformed
+/// DEVICE:PORT:GID_INDEX.
+#[test]
+fn deny_a_half_or_misplaced_n_rdma_config() {
+    let cases: [(&str, &str, &str, Value); 5] = [
+        ("half", "nvstx", "lb_cuobject", json!({"lb_cuobject": null})),
+        ("minio-arm", "minio", "host_cuobject", json!({})),
+        ("warp", "nvstx", "host_cuobject", json!({"client": "warp"})),
+        (
+            "no-sha",
+            "nvstx",
+            "s3load_sha256",
+            json!({"s3load_sha256": null}),
+        ),
+        (
+            "bad-form",
+            "nvstx",
+            "lb_cuobject",
+            json!({"lb_cuobject": "mlx5_2:1"}),
+        ),
+    ];
+    for (tag, arm, key, over) in cases {
+        let mut cfg = n_rdma_config();
+        for (k, v) in over.as_object().unwrap() {
+            cfg[k] = v.clone();
+        }
+        let opts = if arm == "nvstx" {
+            json!({"arm": "nvstx", "config": cfg})
+        } else {
+            json!({"config": cfg})
+        };
+        let b = Bed::new(&format!("nrdma-{tag}"), opts);
+        let p = b.p("config.json");
+        let o = b.driver(&["defs", "--config", p.to_str().unwrap()], true);
+        assert_ne!(o.status.code(), Some(0), "{tag}: {}", text(&o));
+        assert!(text(&o).contains(key), "{tag}: {}", text(&o));
+        assert!(b.calls().is_empty(), "{tag}: nothing ran");
+    }
+}
+
+/// PRESERVE (RDMA R4 rehearsal, r4reh-20261107-mtcp): on the MinIO arm with the s3load client, every guarded MinIO
+/// start (which wipes the drive) is followed by `mc mb` of the session bucket before s3-load runs, since s3-load,
+/// unlike warp, never creates its bucket. Without it every PUT is reset and every GET is 404.
+#[test]
+fn preserve_s3load_on_minio_creates_the_bucket_after_every_start() {
+    // a PUT tier and a GET tier: the GET tier populates, then reads
+    let tiers = json!([
+        {"name": "t1", "op": "put", "sizes": [1048576], "concurrency": [4], "window_s": 1, "windows": 2, "warmup_s": 0},
+        {"name": "t2", "op": "get", "sizes": [1048576], "concurrency": [4], "window_s": 1, "windows": 2, "warmup_s": 0}
+    ]);
+    let b = Bed::new(
+        "s3load-mc",
+        json!({"s3load": true, "config": {"tiers": tiers}}),
+    );
+    let o = b.run();
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+    let (mut need_mb, mut loads, mut starts, mut pops) = (false, 0, 0, 0);
+    for c in b.calls() {
+        let argv: Vec<String> = c["argv"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a.as_str().unwrap_or_default().to_owned())
+            .collect();
+        if c["tool"] == "card-guard"
+            && argv.first().is_some_and(|a| a == "run")
+            && argv.iter().any(|a| a.contains("-minio-"))
+        {
+            need_mb = true;
+            starts += 1;
+        } else if c["tool"] == "mc" && argv.iter().any(|a| a == "mb") {
+            need_mb = false;
+        } else if c["tool"] == "s3load" {
+            assert!(
+                !need_mb,
+                "s3-load ran after a MinIO start with no mc mb: {argv:?}"
+            );
+            loads += 1;
+            // RDMA R4 ruling (c): a population is written at c >= 32 with no read-back; a timed window keeps it
+            let val = |f: &str| {
+                argv.iter()
+                    .position(|a| a == f)
+                    .map(|i| argv[i + 1].clone())
+            };
+            let skip = argv.iter().any(|a| a == "--no-populate-readback");
+            if val("--mode").as_deref() == Some("populate") {
+                let conc: u32 = val("--concurrency").unwrap().parse().unwrap();
+                assert!(skip && conc >= 32, "populate: {argv:?}");
+                pops += 1;
+            } else {
+                assert!(!skip, "a timed window keeps its read-back: {argv:?}");
+            }
+        }
+    }
+    assert!(pops > 0, "a GET tier populated: {loads} runs");
+    assert!(
+        loads > 0 && starts > 1,
+        "MinIO starts {starts}, s3-load runs {loads}"
+    );
 }

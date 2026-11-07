@@ -28,6 +28,8 @@ crate = [
   { name = "nv-stx-plugin-sdk-rt", policy = "native",     modules = ["generated"],      owner-seam = "SEAM-16", qualification = "CT-EXT-*" },
   # the single `unsafe impl RegistrableMemory` (SEAM-10 §3.1, §3.15):
   { name = "nv-stx-cp-015-nvidia-transport", policy = "restricted", modules = ["native_mem"], owner-seam = "SEAM-10", qualification = "CT-FFI-*" },
+  # the cuObject direct-client provider's dlopened rdma-core verbs and their struct mirrors (XO ruling (b), 7 Nov 2026):
+  { name = "nv-stx-cuobject-rdma", policy = "restricted", modules = ["verbs"],       owner-seam = "SEAM-09", qualification = "CT-TR-*" },
   # (SEAM-01 0.18) the test-only counting allocator, a single-purpose crate; T layer, dev-dependency only, never in
   # a release graph:
   { name = "nv-stx-alloc-count",   policy = "restricted", modules = ["counting"],       owner-seam = "SEAM-01", qualification = "CT-WS-56" },

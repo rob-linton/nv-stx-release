@@ -330,6 +330,11 @@ def build(d, opts):
           + ("::1 ip6-localhost" if o.get("hosts_no_eol") else ""))  # H2: a last line with no newline
     if o.get("arm") == "nvstx":
         nvstx_build(d, o, c, b, stage, sh)
+    if o.get("s3load"):
+        # RDMA R4: the s3-load client in place of warp (a pinned stub that prints one window and a summary)
+        exe(os.path.join(b, "s3-load-amd64"), f"#!/bin/sh\nexec python3 -I '{HERE}' tool fsp01 s3load \"$@\"\n")
+        c.update({"client": "s3load", "s3load_amd64": os.path.join(b, "s3-load-amd64"),
+                  "s3load_sha256": sha256(os.path.join(b, "s3-load-amd64"))})
     os.makedirs(c["local_tmp"], exist_ok=True)
     if o.get("local_tmp_exists"):
         # a directory of the same name that this session did not create: refused, and never removed
@@ -504,10 +509,25 @@ def tool(host, name, argv):
         return iperf3(host, argv)
     elif name == "mc":
         return 0
+    elif name == "s3load":
+        return s3load(argv)
     elif name == "warp":
         return warp_help(argv)
     elif name == "fio":
         return fio(argv, m)
+    return 0
+
+
+def s3load(argv):
+    """The staged s3-load on fsp01: one `s3load.window` line (1 GB/s) and one clean `s3load.summary`, as the real
+    driver prints them (tests/scenarios/examples/s3-load.rs)."""
+    v = {argv[i]: argv[i + 1] for i in range(len(argv) - 1) if argv[i].startswith("--")}
+    mode, size = v.get("--mode", "get"), int(v.get("--size", "0"))
+    n = int(v.get("--objects", "1"))
+    print(json.dumps({"kind": "s3load.window", "index": 0, "mode": mode, "size": size, "gb_per_s": 1.0,
+                      "credited_objects": n, "refused": {}}))
+    print(json.dumps({"kind": "s3load.summary", "mode": mode, "size": size, "credited_objects": n, "refused": {},
+                      "product_failure": False}))
     return 0
 
 

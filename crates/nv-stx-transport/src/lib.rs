@@ -9,6 +9,8 @@ pub const SEAM_VERSION: &str = "1.0";
 
 pub mod buffer;
 pub mod class;
+/// SEAM-09 TL-05 (WP RDMA R1): the cuObject client descriptor and the provider-implemented direct writer.
+pub mod cuobject;
 pub mod error;
 pub mod local_ipc;
 /// SEAM-09 §3.4 (0.7): the broker's sealed constructor. Sealed by `&nv_stx_buffer_seal::BufferSeal` (SEAM-09 0.14,
