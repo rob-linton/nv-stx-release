@@ -563,6 +563,16 @@ impl Rec {
     }
 }
 
+/// The console session an encoded C1 event records the expiry of, if it is a `mgt.session.expired` event.
+fn expired_session(event: &[u8]) -> Option<[u8; 16]> {
+    let d = nv_stx_telemetry::audit::decode(event).ok()?;
+    let ev = d.event();
+    if ev.kind_code != nv_stx_telemetry::audit::kinds::MGT_SESSION_EXPIRED {
+        return None;
+    }
+    <[u8; 16]>::try_from(ev.target.as_ref()?.resource_id.as_slice()).ok()
+}
+
 /// The enrollment and session state the journal replays to.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Enrollment {
@@ -579,6 +589,10 @@ pub(crate) struct Enrollment {
     pub(crate) audit: Vec<AuditRecord>,
     /// The C1 audit records, in index order.
     pub(crate) c1: Vec<C1Record>,
+    /// The console sessions (`CredentialId` bytes) a C1 `mgt.session.expired` record already names, rebuilt from C1 at
+    /// open: an expiry is written once per session even across a crash between its record and the in-memory mark
+    /// (nv-stx3's C1b condition, 8 November 2026).
+    pub(crate) expired_sessions: std::collections::BTreeSet<[u8; 16]>,
 }
 
 impl Enrollment {
@@ -677,7 +691,12 @@ impl Enrollment {
                 }
             }
             Rec::Audit(x) => self.audit.push(x),
-            Rec::C1(x) => self.c1.push(x),
+            Rec::C1(x) => {
+                if let Some(s) = expired_session(&x.event) {
+                    self.expired_sessions.insert(s);
+                }
+                self.c1.push(x);
+            }
             // insert only: a record, once written, is never replaced
             Rec::CoreBootstrap(x) => {
                 if !self

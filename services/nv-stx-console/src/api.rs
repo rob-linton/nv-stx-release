@@ -42,7 +42,8 @@ use nv_stx_auth::session::{
 use nv_stx_errors::map::problem::{CONCEALED_CODES, Problem, ProblemRetry, http_status_for};
 use nv_stx_errors::{ErrorCode, auz, err, registry};
 use nv_stx_mgmt_api::auth::{
-    LoginRequest, LoginResponse, ME_PATH, MeView, PrincipalRef, SESSIONS_PATH, Secret, SessionView,
+    CURRENT_SESSION_PATH, LoginRequest, LoginResponse, ME_PATH, MeView, PrincipalRef,
+    SESSIONS_PATH, Secret, SessionView,
 };
 use nv_stx_mgmt_api::meta::Rfc3339Millis;
 use nv_stx_types::DomainError;
@@ -69,6 +70,18 @@ pub(crate) const MAX_BODY_BYTES: usize = 16 * 1024;
 pub(crate) const REQUEST_DEADLINE: Duration = Duration::from_secs(10);
 /// Connections served at once (SEAM-12 §3.21 `mgmt` row: 128).
 pub(crate) const MAX_CONNECTIONS: usize = 128;
+/// How often lapsed console sessions are expired and recorded.
+pub(crate) const EXPIRY_SWEEP: Duration = Duration::from_secs(60);
+
+/// Aborts its task when dropped (the server's own tasks end with it).
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// The password factor bit (SEAM-14 §3.6 `FactorSet` bit 0).
 const FACTOR_PASSWORD: u16 = 1;
 
@@ -103,6 +116,12 @@ pub(crate) struct Console {
     /// The refused sign-ins' folds (SEAM-18 §3.7), failed and throttled.
     login_failed: std::sync::Mutex<audit::RefusalFold>,
     login_throttled: std::sync::Mutex<audit::RefusalFold>,
+    /// A test's crash between an expiry's C1 record and its in-memory mark (the record is durable, the mark is not).
+    #[cfg(test)]
+    pub(crate) crash_after_expiry_record: std::sync::atomic::AtomicBool,
+    /// A test's clock skew, added to the console's monotonic time (moves sessions past their deadlines).
+    #[cfg(test)]
+    pub(crate) skew_ms: std::sync::atomic::AtomicU64,
 }
 
 /// The console's public name and origin: `identity` is the host (a DNS name or an IP address), `origin` is
@@ -159,6 +178,10 @@ impl Console {
             channels: channel::Channels::new(),
             login_failed: std::sync::Mutex::default(),
             login_throttled: std::sync::Mutex::default(),
+            #[cfg(test)]
+            crash_after_expiry_record: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            skew_ms: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
@@ -168,7 +191,10 @@ impl Console {
     }
 
     fn now_ms(&self) -> u64 {
-        u64::try_from(self.origin.elapsed().as_millis()).unwrap_or(u64::MAX)
+        let t = u64::try_from(self.origin.elapsed().as_millis()).unwrap_or(u64::MAX);
+        #[cfg(test)]
+        let t = t.saturating_add(self.skew_ms.load(std::sync::atomic::Ordering::SeqCst));
+        t
     }
 
     fn audience(&self) -> Audience {
@@ -217,12 +243,56 @@ impl Console {
         outcome.result
     }
 
+    /// Expires every console session whose idle or absolute deadline has passed (SEAM-18 `mgt.session.expired`, C1b):
+    /// one C1 record per session in one store batch, then the in-memory mark, under the session lock, so a session is
+    /// expired once. A session a C1 record already names (a crash between a record and its mark) gets no second record.
+    /// Called by the sweep, by the first refused use and before each sign-in. Blocking: at most one store batch.
+    pub(crate) fn expire_due(&self) -> usize {
+        let console_id = self.store.console_id_bytes();
+        let wall = self.wall_ms();
+        let record = |events: &[nv_stx_auth::session::SessionEvent]| {
+            let ids: Vec<[u8; 16]> = events
+                .iter()
+                .filter_map(|e| match e {
+                    nv_stx_auth::session::SessionEvent::Expired { session_id, .. } => {
+                        Some(*session_id.as_bytes())
+                    }
+                    _ => None,
+                })
+                .collect();
+            let written = self.store.transact(|e| {
+                let drafts: Vec<audit::Draft> = ids
+                    .iter()
+                    .filter(|s| !e.expired_sessions.contains(*s))
+                    .map(|s| audit::session_expired(*s))
+                    .collect();
+                audit::records(e, console_id, wall, &drafts).map(|recs| (recs, ()))
+            });
+            #[cfg(test)]
+            if self
+                .crash_after_expiry_record
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                return false;
+            }
+            if let Err(e) = &written {
+                tracing::warn!(error = ?e, f.sessions = ids.len(), "console session expiry: the C1 audit records were not written; the sessions stay due");
+            }
+            written.is_ok()
+        };
+        self.sessions
+            .expire_due(self.now_ms(), record)
+            .unwrap_or_default()
+    }
+
     /// Issues the `ConsoleMgmt` session of a verified login.
     fn issue(
         &self,
         v: &nv_stx_auth::local::LocalVerified,
         login: &LoginName,
     ) -> Option<LoginResponse> {
+        // a lapsed session is recorded before the issue's table sweep could remove it unrecorded
+        self.expire_due();
         let sid = CredentialId::generate(&mut entropy()).ok()?;
         let now = self.now_ms();
         let issued = self
@@ -348,6 +418,8 @@ pub(crate) enum Answer {
     Problem(ErrorCode, Option<u16>),
     /// The §3.8 401 with `www-authenticate: Bearer`.
     Unauthenticated(ErrorCode),
+    /// 204, no body.
+    NoContent,
     /// Closed, nothing rendered.
     Close,
 }
@@ -374,6 +446,17 @@ impl Head {
 /// Serves `listener` until the task is dropped.
 pub(crate) async fn serve(listener: TcpListener, acceptor: TlsAcceptor, console: Arc<Console>) {
     let permits = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    // the expiry sweep (SEAM-18 mgt.session.expired): a lapsed session is recorded within a minute even if never used
+    let sweeper = Arc::clone(&console);
+    let sweep = tokio::spawn(async move {
+        let mut tick = tokio::time::interval(EXPIRY_SWEEP);
+        loop {
+            tick.tick().await;
+            let c = Arc::clone(&sweeper);
+            let _ = tokio::task::spawn_blocking(move || c.expire_due()).await;
+        }
+    });
+    let _sweep = AbortOnDrop(sweep);
     loop {
         let Ok((tcp, peer)) = listener.accept().await else {
             continue;
@@ -601,6 +684,7 @@ async fn route<S: AsyncRead + Unpin>(
         .filter(|r| !r.is_empty());
     match (head.method.as_str(), head.target.as_str()) {
         ("GET", ME_PATH) => me(&session, console),
+        ("DELETE", CURRENT_SESSION_PATH) => logout(&session, console).await,
         // A console session (the SEAM-23 §3.4.3 and §3.15.1 routes); every slice-2 administrator holds
         // console:devices.approve
         // the collection: `?user_code=…` or `?state=pending`; no query is a malformed list request
@@ -763,7 +847,14 @@ fn bearer(head: &Head, console: &Console) -> Result<VerifiedSession, ErrorCode> 
     console
         .sessions
         .verify_access(token, &console.audience(), &standing, console.now_ms())
-        .map_err(session_refusal)
+        .map_err(|e| {
+            if e == AuthError::TokenExpired {
+                // the first refused use of a lapsed session records its expiry (a no-op when only its access token
+                // lapsed: the session is still live)
+                console.expire_due();
+            }
+            session_refusal(e)
+        })
 }
 
 async fn login(body: &[u8], source: Vec<u8>, console: &Arc<Console>) -> Answer {
@@ -824,6 +915,37 @@ async fn login(body: &[u8], source: Vec<u8>, console: &Arc<Console>) -> Answer {
         Err(AuthError::RateLimited { .. }) => Answer::Problem(auz::AUZ_RATE_LIMITED, None),
         Err(AuthError::LoginFailed) => Answer::Problem(auz::AUZ_LOGIN_FAILED, None),
         Err(_) => Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None),
+    }
+}
+
+/// `DELETE /v1/auth/sessions/current`: ends the presented console session. The C1 `mgt.session.revoked` record is
+/// written before the 204; when it is not, the session stays ended and the answer is 503 (as the agent's logout).
+async fn logout(v: &VerifiedSession, console: &Arc<Console>) -> Answer {
+    let c = Arc::clone(console);
+    let (principal, sid) = (v.principal_id, v.session_id);
+    let done = tokio::task::spawn_blocking(move || {
+        match c.sessions.revoke(sid, RevokeReason::Logout) {
+            Ok(Some(_)) => {}
+            // revoked or expired by another request since this one was verified: nothing to record
+            Ok(None) => return Ok(()),
+            Err(_) => return Err(()),
+        }
+        let console_id = c.store.console_id_bytes();
+        let wall = c.wall_ms();
+        let draft = audit::session_revoked(*principal.as_bytes(), *sid.as_bytes());
+        c.store
+            .transact(|e| audit::record(e, console_id, wall, &draft).map(|r| (vec![r], ())))
+            .map_err(|e| {
+                tracing::warn!(error = ?e, f.session_id = %sid.to_text(), "console logout: the session is ended, but its C1 audit record was not written");
+            })
+    })
+    .await;
+    match done {
+        Ok(Ok(())) => {
+            tracing::info!(f.session_id = %v.session_id.to_text(), "console logout on console.api");
+            Answer::NoContent
+        }
+        _ => Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None),
     }
 }
 
@@ -931,6 +1053,10 @@ fn render(a: Answer) -> Option<Vec<u8>> {
                 &b,
             )
         }),
+        Answer::NoContent => Some(
+            b"HTTP/1.1 204 No Content\r\ncache-control: no-store\r\nconnection: close\r\n\r\n"
+                .to_vec(),
+        ),
         Answer::Close => None,
     }
 }

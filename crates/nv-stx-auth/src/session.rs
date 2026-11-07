@@ -219,6 +219,13 @@ pub enum SessionEvent {
         /// Its principal.
         principal_id: PrincipalId,
     },
+    /// Its idle or absolute deadline passed, or it is of another boot; it is now `Expired` (`mgt.session.expired`).
+    Expired {
+        /// The session.
+        session_id: CredentialId,
+        /// Its principal.
+        principal_id: PrincipalId,
+    },
 }
 
 /// The principal's current standing, read at every use and refresh (ADMIN §3.1 L118).
@@ -1058,6 +1065,56 @@ impl<S: SessionStore> Sessions<S> {
             });
         }
         Ok(events)
+    }
+
+    /// Expires every active session whose idle or absolute deadline has passed at `now`, or that is of another boot
+    /// (SEAM-18 `mgt.session.expired`, exactly once). Under the store lock, `record` gets one `Expired` event per due
+    /// session first; only when it returns `true` (its records are durable) are those sessions marked `Expired`, so a
+    /// session is never expired without its record and, the lock held throughout, never reported twice by this
+    /// owner. A session whose access token alone lapsed is still live and not due. Returns how many it expired.
+    ///
+    /// # Errors
+    /// [`AuthError::DependencyUnavailable`] if the store fails or `record` returns `false` (nothing is marked; the
+    /// next call reports the same sessions again).
+    pub fn expire_due(
+        &self,
+        now: u64,
+        record: impl FnOnce(&[SessionEvent]) -> bool,
+    ) -> Result<usize, AuthError> {
+        let mut store = self.lock()?;
+        let due: Vec<SessionRecord> = store
+            .all()
+            .map_err(unavailable)?
+            .into_iter()
+            // only this owner's records: another owner's in a shared store are never expired here
+            .filter(|r| {
+                r.authority == self.owner.authority()
+                    && r.state == SessionState::Active
+                    && r.expired_at(now, &self.boot_id)
+            })
+            .collect();
+        if due.is_empty() {
+            return Ok(0);
+        }
+        let events: Vec<SessionEvent> = due
+            .iter()
+            .map(|r| SessionEvent::Expired {
+                session_id: r.session_id,
+                principal_id: r.principal_id,
+            })
+            .collect();
+        if !record(&events) {
+            return Err(AuthError::DependencyUnavailable);
+        }
+        for rec in &due {
+            let mut next = rec.clone();
+            next.state = SessionState::Expired;
+            next.rev = rec.rev.saturating_add(1);
+            if !store.put(next, rec.rev).map_err(unavailable)? {
+                return Err(AuthError::DependencyUnavailable);
+            }
+        }
+        Ok(due.len())
     }
 
     /// How many sessions the store holds.

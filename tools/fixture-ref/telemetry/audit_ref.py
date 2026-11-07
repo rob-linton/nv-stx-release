@@ -661,6 +661,8 @@ K_CORE_ENABLED = 0x000A0001  # WP-D0-11 (d): dep.core.enabled, the first enable'
 # audit_code, XO ruling (a))
 PACKAGE_UPLOAD = 4
 K_SESSION_CREATED, K_SESSION_REVOKED = 0x00070004, 0x00070005  # WP-D0-11: SEAM-14 §3.21 mgt.session.*
+K_SESSION_EXPIRED = 0x0007000A  # C1b: a session's idle or absolute deadline passed (nv-stx3's ruling Q4)
+SESSION_EXPIRE = 19  # SEAM-17 action auth.sessions.expire
 K_LOGIN_FAILED, K_LOGIN_THROTTLED = 0x00070006, 0x00070007  # WP-D0-11: refused logins, folded per source
 # S1.6 S6-R25: PUT /v1/system/trust's J1 record, action 11 = system.trust.update (SEAM-17 MGT audit_code)
 K_TRUST_UPDATED, SYSTEM_TRUST_UPDATE = 0x00070008, 11
@@ -838,6 +840,11 @@ def goldens():
                   actor={"principal": {"principal_id": PRINCIPAL, "realm": "local", "session_id": SESSION}},
                   target={"scope": dict(NODE_SCOPE), "resource_kind": "node_session", "resource_id": SESSION})
         g[name] = ev
+    # C1b: a node session's expiry, by the agent itself (actor system, action 19 auth.sessions.expire)
+    ev = base(55, K_SESSION_EXPIRED)
+    ev.update(source=agent, actor={"system": {"service": "agent"}}, action=SESSION_EXPIRE, request_id=b"",
+              claim_class=3, target={"scope": dict(NODE_SCOPE), "resource_kind": "node_session", "resource_id": SESSION})
+    g["kind-mgt-session-expired"] = ev
     # development mode: the transitions by node-root (its SO_PEERCRED uid, gid and pid), the node as the target
     # (`node_mode`), RuntimeObserved, no details member. enable is stamped development at the new epoch, signature
     # policy bypassed; disable is stamped production (enforced from that record on)
@@ -965,6 +972,15 @@ def goldens():
     ev.update(stream=dict(C1_STREAM), source=_copy(CONSOLE_SOURCE), actor=admin, action=8, request_id=b"",
               claim_class=3, target=session_target)
     g["console-mgt-session-created"] = ev
+    # C1b: ... its logout (action 9) and its expiry (by the console itself: actor system, action 19 auth.sessions.expire)
+    ev = base(53, K_SESSION_REVOKED)
+    ev.update(stream=dict(C1_STREAM), source=_copy(CONSOLE_SOURCE), actor=_copy(admin), action=9, request_id=b"",
+              claim_class=3, target=dict(session_target))
+    g["console-mgt-session-revoked"] = ev
+    ev = base(54, K_SESSION_EXPIRED)
+    ev.update(stream=dict(C1_STREAM), source=_copy(CONSOLE_SOURCE), actor={"system": {"service": "console"}},
+              action=SESSION_EXPIRE, request_id=b"", claim_class=3, target=dict(session_target))
+    g["console-mgt-session-expired"] = ev
     # ... and a refused one, folded per source and realm, its origin the console's own console.api
     ev = base(48, K_LOGIN_FAILED)
     ev.update(stream=dict(C1_STREAM), source=_copy(CONSOLE_SOURCE), actor={"anonymous": {}}, action=8,

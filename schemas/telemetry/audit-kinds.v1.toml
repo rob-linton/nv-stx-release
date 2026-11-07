@@ -360,6 +360,19 @@ details_schema = "audit-event.v1.proto#MgtTrustReprovisioned"
 owner_seam     = "SEAM-17"
 arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); SEAM-17 §3.12 trust row (DIST §4 L121; ADMIN §4 L140: 0x8011 changed in one journal batch with its audit record)"
 
+# C1b (nv-stx3's ruling Q4 of 8 November 2026, code first, the seam rows in the docs PR): a session whose idle or
+# absolute deadline passed (or of another boot), exactly once, written in the batch that marks it expired, by the sweep
+# or by the first refused use; a session whose access token alone lapsed is still live. Actor system (the writing
+# service), target the session, `action` 19 `auth.sessions.expire` (SEAM-17), outcome succeeded, no details.
+[[kind]]
+code           = 0x0007000A
+name           = "mgt.session.expired"
+stream         = ["node", "console"]
+requirement    = "A1"
+details_schema = "none"
+owner_seam     = "SEAM-14"
+arch_source    = "MVP §16 L1091 (authentication audited); SEAM-14 §3.7 (idle and absolute session lifetimes), §3.21"
+
 # `ineligible` (S1.8 task 7, ruling R6): the disable sequence ended, a persisted transition to production_ineligible at
 # the disabling record's epoch, in the batch of its 0x8050 record and 0x8013 floor advance; `action` 6 (it completes
 # the disable route); actor node-root in the disable request, or the system `agent` when the agent resumes an

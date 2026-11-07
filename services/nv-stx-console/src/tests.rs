@@ -293,3 +293,4 @@ mod keys;
 mod registry;
 mod restart;
 mod signin;
+mod signout;
