@@ -355,6 +355,12 @@ pub enum SuccessOutcome<'a> {
         /// The XML document.
         document: Vec<u8>,
     },
+    /// `ListObjects` v1 (§3.8 row 11): `200` with the page's v1 `ListBucketResult` document (§3.13), built and checked
+    /// by CP-021's `list_v1::list_v1_document`; this arm only frames it.
+    ListObjects {
+        /// The XML document.
+        document: Vec<u8>,
+    },
     /// `ListObjectVersions` (WP-D3-02 task 7): `200` with the page's `ListVersionsResult` document (§3.12, §3.13),
     /// built and checked by CP-021's `versions::versions_document`; this arm only frames it.
     ListObjectVersions {

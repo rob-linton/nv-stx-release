@@ -55,6 +55,7 @@ pub(crate) fn action_of(op: S3OperationId) -> Option<&'static str> {
         S3OperationId::PutObject => Some("s3:PutObject"),
         // HeadBucket and GetBucketLocation are authorized as s3:ListBucket on the bucket (SEAM-14 §3.10 S3 action map)
         S3OperationId::ListObjectsV2
+        | S3OperationId::ListObjects
         | S3OperationId::HeadBucket
         | S3OperationId::GetBucketLocation => Some("s3:ListBucket"),
         // WP-D3-02 (SEAM-14 §3.10 row 6, AWS): on the bucket target (`OwnerOnlyEvaluator::OWNER_BUCKET_ACTIONS`)
@@ -102,6 +103,7 @@ pub(crate) fn bucket_op(op: S3OperationId) -> bool {
     matches!(
         op,
         S3OperationId::ListObjectsV2
+            | S3OperationId::ListObjects
             | S3OperationId::HeadBucket
             | S3OperationId::GetBucketLocation
             | S3OperationId::GetBucketVersioning
