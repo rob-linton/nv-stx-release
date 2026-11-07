@@ -13,7 +13,10 @@ x-nv-stx-seam-version = "1.0"
 #   prefixes. Names are unique.
 # - Rows are append-only: a code or name is never renumbered or reused. A withdrawn kind moves to `[[reserved]]`
 #   (`{ code, name, note }`) and its code and name are never registered again. None is withdrawn yet.
-# - `stream`: namespace | infrastructure | administrative | node | kms | verifier | console | per-scope (§3.6, §3.7).
+# - `stream`: namespace | infrastructure | administrative | node | kms | verifier | console | per-scope (§3.6, §3.7),
+#   or a non-empty array of them without repeats (C1a, nv-stx3's ruling of 8 November 2026): the classes a kind may be
+#   admitted on. Each class admits its §3.7 paths: namespace T1 or S1, infrastructure T2 or S1, administrative T2,
+#   node J1, kms K1, verifier V1, console C1, per-scope any; the envelope codec refuses any other.
 #   `requirement`: A1 | A2 | policy (§3.7; `policy` = per the namespace audit policy).
 #   `details_schema`: `none`, or `<file under schemas/telemetry/>#<Message>`, with ` (owed)` when the owner has not
 #   published the message yet. Optional `action_zero = "pre-parse-denial"`, only on a `.denied` kind: field 10
@@ -243,10 +246,12 @@ arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); SEA
 # route's SEAM-17 MGT audit_code (8 `auth.sessions.create`, 9 `auth.sessions.delete_current`); the actor is the
 # session's principal, the target the session; claim class RuntimeObserved. The claim's restricted session is also a
 # `mgt.session.created`, with `action` 2 `local.node.claim`, written after the consume batch and before the 201.
+# C1a (nv-stx3's ruling of 8 November 2026): the same events of the console realm's own sessions are these kinds on the
+# console's C1 (`console.api` login and logout; actor the console principal, target the console session).
 [[kind]]
 code           = 0x00070004
 name           = "mgt.session.created"
-stream         = "node"
+stream         = ["node", "console"]
 requirement    = "A1"
 details_schema = "auz-audit-details.v1.proto#MgtSessionCreated (owed)"
 owner_seam     = "SEAM-14"
@@ -255,7 +260,7 @@ arch_source    = "MVP §16 L1091 (authentication audited); ADMIN §3 L106 (every
 [[kind]]
 code           = 0x00070005
 name           = "mgt.session.revoked"
-stream         = "node"
+stream         = ["node", "console"]
 requirement    = "A1"
 details_schema = "auz-audit-details.v1.proto#MgtSessionRevoked (owed)"
 owner_seam     = "SEAM-14"
@@ -308,12 +313,13 @@ arch_source    = "ADMIN §9.5 L332 (local-only enable and disable); ADMIN §3 L1
 # answer path so a refused login's answer and timing never wait on the journal, and a guesser buys at most one
 # `fdatasync` per source per window. The actor is `anonymous` (nothing verified), the target the node, `action` 8
 # `auth.sessions.create`, the outcome `denied` with the code; never the login name, the secret, or whether the account
-# exists. The details member (`MgtLoginRefused`, held in audit-event.v1.proto until SEAM-14 publishes
-# auz-audit-details.v1.proto) carries the source and the window's folded count.
+# exists. On the console (C1a) they are C1 records, folded per source and realm. The details member
+# (`MgtLoginRefused`, held in audit-event.v1.proto until SEAM-14 publishes auz-audit-details.v1.proto) carries the
+# source and the window's folded count.
 [[kind]]
 code           = 0x00070006
 name           = "mgt.session.login_failed"
-stream         = "node"
+stream         = ["node", "console"]
 requirement    = "A1"
 details_schema = "audit-event.v1.proto#MgtLoginRefused"
 owner_seam     = "SEAM-14"
@@ -322,7 +328,7 @@ arch_source    = "MVP §16 L1091 (authentication audited); SEAM-14 §3.21 (login
 [[kind]]
 code           = 0x00070007
 name           = "mgt.session.login_throttled"
-stream         = "node"
+stream         = ["node", "console"]
 requirement    = "A1"
 details_schema = "audit-event.v1.proto#MgtLoginRefused"
 owner_seam     = "SEAM-14"
@@ -407,7 +413,8 @@ arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); SEA
 
 # WP-D1-01 C3 (nv-stx3's ruling R-C3-8, 8 November 2026): the card applied a console's con.delegation.update, journalling
 # the 0x8021 keys 11 and 13 and this record in one batch (SEAM-23 §3.13). Actor the system agent; `action` 10 (the
-# binding's route family, as the poller's records). An exact replay (R-C3-7) journals nothing. Never key material.
+# binding's route family, as the poller's records; SEAM-17 audit code 18 `system.console_bindings.update_delegation` from
+# C1a, nv-stx3's ruling of 8 November 2026). An exact replay (R-C3-7) journals nothing. Never key material.
 [[kind]]
 code           = 0x000B0004
 name           = "con.delegation.updated"
@@ -416,3 +423,67 @@ requirement    = "A1"
 details_schema = "audit-event.v1.proto#ConDelegationUpdated"
 owner_seam     = "SEAM-23"
 arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); SEAM-23 §3.5.3, §3.13 (con.delegation.update journals keys 11 and 13)"
+
+# WP-D1-01 C1a (nv-stx3's rulings of 8 November 2026, SEAM-18/SEAM-23 owner; code first, the rows in the docs PR): the
+# console's own C1 records, written in the console store's 0xC00C v2 batch with the change they record, before the
+# answer. Stream console (C1), producer the ConsoleId (LiveSource.console_id), stream scope system; no details (the IDs
+# are the envelope's target, a refusal's code its outcome). Folds the interim string-kind records of #1229 and T5c.
+# `binding.revoked`: an administrator revoked a registered card's credential (`POST /v1/system/registered-devices/{id}/credentials/revoke`, action 13 `system.console_bindings.revoke`).
+[[kind]]
+code           = 0x000B0005
+name           = "con.binding.revoked"
+stream         = "console"
+requirement    = "A1"
+details_schema = "none"
+owner_seam     = "SEAM-23"
+arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); SEAM-23 §3.6.2 (revocation)"
+
+# `binding.admin_removed`: an administrator removed a registered card (`DELETE /v1/system/registered-devices/{id}`, action 14 `system.console_bindings.delete`); not `con.binding.removed`, the card's own end of a pending binding.
+[[kind]]
+code           = 0x000B0006
+name           = "con.binding.admin_removed"
+stream         = "console"
+requirement    = "A1"
+details_schema = "none"
+owner_seam     = "SEAM-23"
+arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); SEAM-23 §3.7.3 (remove)"
+
+# `enrollment.grant_created`: an administrator created an unattended enrollment grant (action 15 `console.enrollment_grants.create`).
+[[kind]]
+code           = 0x000B0007
+name           = "con.enrollment.grant_created"
+stream         = "console"
+requirement    = "A1"
+details_schema = "none"
+owner_seam     = "SEAM-23"
+arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); SEAM-23 §3.4.5 (enrollment grants)"
+
+# `enrollment.grant_revoked`: an administrator revoked an enrollment grant (action 16 `console.enrollment_grants.revoke`).
+[[kind]]
+code           = 0x000B0008
+name           = "con.enrollment.grant_revoked"
+stream         = "console"
+requirement    = "A1"
+details_schema = "none"
+owner_seam     = "SEAM-23"
+arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); SEAM-23 §3.4.5 (enrollment grants)"
+
+# `enrollment.grant_consumed`: a card's redeem consumed an enrollment grant (action 17 `console.enrollment_grants.redeem`; actor anonymous: the card is not authenticated to the console at redeem).
+[[kind]]
+code           = 0x000B0009
+name           = "con.enrollment.grant_consumed"
+stream         = "console"
+requirement    = "A1"
+details_schema = "none"
+owner_seam     = "SEAM-23"
+arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); SEAM-23 §3.4.5 (enrollment grants)"
+
+# `enrollment.grant_mismatch`: a card's redeem presented a grant that does not apply (action 17; outcome denied with the CON code; never the presented user_code).
+[[kind]]
+code           = 0x000B000A
+name           = "con.enrollment.grant_mismatch"
+stream         = "console"
+requirement    = "A1"
+details_schema = "none"
+owner_seam     = "SEAM-23"
+arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); SEAM-23 §3.4.5 (enrollment grants)"
