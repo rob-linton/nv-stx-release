@@ -1137,3 +1137,129 @@ fn baseline_repr_accepts_exactly_the_raw_baseline() {
     .remove(0);
     assert_eq!(read_all(&st, &sc, &r), p);
 }
+
+/// D36 lane fan-out (`with_small_record_lanes(2)`):
+/// - Small-record batches alternate over the key's two lanes, each its own segment, and every record reads back.
+/// - One batch's records stay in one lane (one append, one sync).
+/// - PRESERVE: a batch with a record over `FANOUT_MAX_PAYLOAD` always takes the key's first lane, and a stream batch
+///   its stream's own lane; the default store (1 lane) keeps every small batch on one segment.
+#[test]
+fn lane_fanout_spreads_small_batches_over_the_keys_lanes_and_keeps_large_and_stream_batches_on_one()
+{
+    use nv_stx_cp_014_xfs_store::store::FANOUT_MAX_PAYLOAD;
+    let pool = pool_with(AllocationState::Active);
+    let st = store(&pool).with_small_record_lanes(2);
+    let sc = scope(&OWNER, rw());
+    let tlvs = [profile_context()];
+    let d = OWNER.security_domain_id;
+    let small: Vec<Vec<u8>> = (0..4).map(|i| pattern(60 + i, 64 << 10)).collect();
+    let rs: Vec<_> = small
+        .iter()
+        .zip(500u64..)
+        .map(|(p, id)| {
+            block_on(st.write_records(&sc, batch(&[record(id, d, p, &tlvs)])))
+                .unwrap()
+                .remove(0)
+        })
+        .collect();
+    let seg = |i: usize| rs[i].locator.segment_id;
+    assert_ne!(
+        seg(0),
+        seg(1),
+        "consecutive small batches take different lanes"
+    );
+    assert_eq!(seg(0), seg(2), "and alternate");
+    assert_eq!(seg(1), seg(3));
+    assert_eq!(segments(&pool), 2);
+    for (r, p) in rs.iter().zip(&small) {
+        assert_eq!(&read_all(&st, &sc, r), p);
+    }
+
+    // one batch of two small records: one lane
+    let (a, b) = (pattern(70, 4096), pattern(71, 8192));
+    let two = block_on(st.write_records(
+        &sc,
+        batch(&[record(510, d, &a, &tlvs), record(511, d, &b, &tlvs)]),
+    ))
+    .unwrap();
+    assert_eq!(two[0].locator.segment_id, two[1].locator.segment_id);
+
+    // PRESERVE: large batches stay on the key's first lane, whatever the turn
+    let big = pattern(72, FANOUT_MAX_PAYLOAD + 1);
+    let large: Vec<_> = (520u64..523)
+        .map(|id| {
+            block_on(st.write_records(&sc, batch(&[record(id, d, &big, &tlvs)])))
+                .unwrap()
+                .remove(0)
+        })
+        .collect();
+    assert!(
+        large
+            .iter()
+            .all(|r| r.locator.segment_id == large[0].locator.segment_id),
+        "every large batch on one lane"
+    );
+    assert_eq!(read_all(&st, &sc, &large[2]), big);
+    assert_eq!(segments(&pool), 2, "large batches open no third lane");
+
+    // PRESERVE: a stream's small batches stay on its own lane
+    let s: Vec<_> = (530u64..533)
+        .map(|id| {
+            block_on(st.write_records(&sc, stream_batch(&[record(id, d, &small[0], &tlvs)])))
+                .unwrap()
+                .remove(0)
+        })
+        .collect();
+    assert!(
+        s.iter()
+            .all(|r| r.locator.segment_id == s[0].locator.segment_id)
+    );
+    assert_eq!(segments(&pool), 3, "one stream lane");
+
+    // PRESERVE: the default store keeps one lane per key
+    let pool1 = pool_with(AllocationState::Active);
+    let st1 = store(&pool1);
+    let one: Vec<_> = small
+        .iter()
+        .zip(540u64..)
+        .map(|(p, id)| {
+            block_on(st1.write_records(&sc, batch(&[record(id, d, p, &tlvs)])))
+                .unwrap()
+                .remove(0)
+        })
+        .collect();
+    assert!(
+        one.iter()
+            .all(|r| r.locator.segment_id == one[0].locator.segment_id)
+    );
+    assert_eq!(segments(&pool1), 1);
+}
+
+/// D36 lane fan-out, review L1: each key takes its own turn. Two keys (two security domains) whose small batches
+/// strictly alternate still spread over both of their lanes; a store-wide counter pinned each to one slot.
+#[test]
+fn lane_fanout_turns_are_per_key_so_alternating_keys_each_use_every_lane() {
+    let pool = pool_with(AllocationState::Active);
+    let st = store(&pool).with_small_record_lanes(2);
+    let sc = scope(&OWNER, rw());
+    let tlvs = [profile_context()];
+    let (d1, d2) = (OWNER.security_domain_id, [0xE5; 16]);
+    let p = pattern(80, 16 << 10);
+    let mut segs: [Vec<[u8; 16]>; 2] = [Vec::new(), Vec::new()];
+    for (n, id) in (600u64..608).enumerate() {
+        let d = if n % 2 == 0 { d1 } else { d2 };
+        let r = block_on(st.write_records(&sc, batch(&[record(id, d, &p, &tlvs)])))
+            .unwrap()
+            .remove(0);
+        assert_eq!(read_all(&st, &sc, &r), p);
+        segs[n % 2].push(r.locator.segment_id);
+    }
+    for (k, s) in segs.iter().enumerate() {
+        assert_ne!(
+            s[0], s[1],
+            "key {k}: consecutive batches take different lanes"
+        );
+        assert_eq!((s[0], s[1]), (s[2], s[3]), "key {k}: and alternate");
+    }
+    assert_eq!(segments(&pool), 4, "two lanes per key");
+}

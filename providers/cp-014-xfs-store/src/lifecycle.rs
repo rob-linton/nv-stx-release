@@ -129,6 +129,8 @@ pub struct XfsLifecycle {
     /// PILOT (bed only): the pool is a plain directory; only [`XfsLifecycle::bed_plain_dir`] (feature `bed-plain-dir`)
     /// sets it, so a build without the feature always runs the full open.
     plain_dir: bool,
+    /// D36 lane fan-out: [`XfsStore::with_small_record_lanes`] for every store this lifecycle opens (1: none).
+    small_record_lanes: u8,
 }
 
 impl XfsLifecycle {
@@ -137,7 +139,16 @@ impl XfsLifecycle {
             cfg,
             facts: Box::new(RealMountFacts),
             plain_dir: false,
+            small_record_lanes: 1,
         }
+    }
+
+    /// D36 lane fan-out: every store this lifecycle opens spreads small-record batches over `n` lanes per key
+    /// ([`XfsStore::with_small_record_lanes`]).
+    #[must_use]
+    pub fn with_small_record_lanes(mut self, n: u8) -> Self {
+        self.small_record_lanes = n;
+        self
     }
 
     /// PILOT (XO, 6 Nov 2026; the Captain's q15 fallback, no XFS device on the goal-1 bed): a lifecycle whose pools
@@ -163,6 +174,7 @@ impl XfsLifecycle {
             cfg,
             facts,
             plain_dir: false,
+            small_record_lanes: 1,
         }
     }
 
@@ -265,7 +277,8 @@ impl XfsLifecycle {
             },
             Arc::clone(&self.cfg.ids),
             Arc::clone(&self.cfg.repr),
-        );
+        )
+        .with_small_record_lanes(self.small_record_lanes);
         Ok(OpenPool { store, _lock: lock })
     }
 }

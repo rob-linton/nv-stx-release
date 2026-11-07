@@ -151,7 +151,16 @@ struct Metadata {
     #[cfg(feature = "bed-config-source")]
     #[serde(default)]
     bed_plain_pools: bool,
+    /// D36 lane fan-out (PILOT, XO 7 Nov 2026): CP-014 lanes per key for small-record batches
+    /// ([`SMALL_RECORD_LANES_KEY`]); absent is 1 (no fan-out). Bed build only, like `bed_plain_pools`.
+    #[cfg(feature = "bed-config-source")]
+    #[serde(default)]
+    bed_small_record_lanes: Option<u8>,
 }
+
+/// The key path of the D36 lane fan-out count, 1..=`MAX_SMALL_RECORD_LANES`.
+#[cfg(feature = "bed-config-source")]
+pub(crate) const SMALL_RECORD_LANES_KEY: &str = "metadata.bed_small_record_lanes";
 
 #[cfg(feature = "bed-file-identity")]
 #[derive(Debug, Deserialize)]
@@ -233,6 +242,9 @@ pub(crate) struct StorageConfig {
     /// PILOT: `[metadata] bed_plain_pools`, every pool a plain directory (see `Metadata`).
     #[cfg(feature = "bed-config-source")]
     pub(crate) bed_plain_pools: bool,
+    /// D36: `[metadata] bed_small_record_lanes` ([`SMALL_RECORD_LANES_KEY`]); 1 when absent.
+    #[cfg(feature = "bed-config-source")]
+    pub(crate) small_record_lanes: u8,
     /// PILOT: the namespaces whose whole-object GET also checks the `payload_sha256` ([`GET_WHOLE_DIGEST_ON_KEY`]);
     /// empty (the default) skips it in every namespace.
     #[cfg(feature = "bed-config-source")]
@@ -582,6 +594,13 @@ fn parse_inner(
         }
         n => n,
     };
+    // D36 lane fan-out: refused outside 1..=8 at start, never clamped silently
+    #[cfg(feature = "bed-config-source")]
+    let small_record_lanes = match v.metadata.bed_small_record_lanes {
+        None => 1,
+        Some(n) if (1..=nv_stx_cp_014_xfs_store::store::MAX_SMALL_RECORD_LANES).contains(&n) => n,
+        Some(_) => return Err(field(SMALL_RECORD_LANES_KEY, "1 to 8")),
+    };
     Ok(StorageConfig {
         pools,
         pd_endpoints,
@@ -596,6 +615,8 @@ fn parse_inner(
         bed_source,
         #[cfg(feature = "bed-config-source")]
         bed_plain_pools: v.metadata.bed_plain_pools,
+        #[cfg(feature = "bed-config-source")]
+        small_record_lanes,
         #[cfg(feature = "bed-config-source")]
         get_whole_digest_on,
         #[cfg(feature = "bed-config-source")]
