@@ -2564,6 +2564,13 @@ these limits:
 
   Integrity failures log the endpoint and the code only. The seal counter map is pruned of keys that can no longer
   seal when a new derived key would take it to 4,096 entries (lane nv-stx's A1 on #565).
+
+  **The unresolved `Current` GET (#1099, B3; lane nv-stx7; co-owner nv-stx5 ACKed with conditions)** [PROPOSED].
+  `ResolveRead` stays for HEAD, GetObjectTagging, DELETE and the COPY source. GET stops calling it. The lb sends an
+  unresolved `ReadTarget` (empty generation; `range_spec`; `if_match`, SEAM-08 §3.10), and storage resolves `Current`
+  in its admission snapshot (item (g)). nv-stx5's conditions, as merged: storage resolves exactly as `resolve` does; the
+  release row and the guards are read in the same snapshot; If-Match is compared with the resolved ETag; the GET path
+  has no kind-8 token and no `PageWindow`; the view fields are `None` for a delete marker.
 - **(g) Storage's exec reads** (0.30; D9 E3; the bed only, CP-019 feature `bed-config-source`; XO ruling of 5 November
   2026) [PROPOSED]. CP-019's `lb_adapter::exec_reads::read_exec_facts` gives nv-stx-storage the facts its SEAM-08
   `Dispatch` admission checks (SEAM-02 §3.13 `LiveAuthority`). **It is not an LB adapter operation:** nv-stx-lb cannot
@@ -2588,10 +2595,19 @@ these limits:
   - **Not answered yet, so storage fails closed:**
     - SEAM-14 §3.15 step 6's guard digest waits for the decision's carried `PolicyGuardSet`, which SEAM-08's
       `Dispatch` field and SEAM-14 0.26 bring. Storage will re-read the set's keys in the snapshot it admits from.
+      (#1099 does: see "The guard re-read" below.)
     - The writer fence waits for §3.7a's `WriterLock`.
     - The SEAM-05 W1 point read of a PUT's generation (ObjectVersion at `(bucket, key, generation)`, storage's
       `version_at` since D9-3a) waits for the bed's PUT path, so every PUT is refused as authority unavailable.
   - **Real-TiKV evidence:** scenario S13 in `tikv-pd-fit`.
+  - **The guard re-read and the unresolved GET (#1099, B3; lane nv-stx7; co-owner nv-stx5 ACKed)** [PROPOSED].
+    Storage's held exec-view snapshot (#1079) also does the worker's live re-read of the carried `policy_guards`
+    (SEAM-14 §3.15 step 6), by `ResolveRead`'s context-check rule: an NsPolicy stripe other than stripe 0 is
+    `MD_VALUE_MALFORMED`, and a caller-named key with no record, or with a changed generation, is stale (SEAM-08
+    `STALE_GENERATION`). This is CP-019 `exec_reads` code: a guard read alongside `read_exec_facts_held`, in the same
+    snapshot. `VersionRecordView` (nv-stx-metadata) gains `etag`, `content_type` and `committed_at_ns`, `None` for a
+    delete marker. The stored ObjectVersion already holds them, so `HeadConfirm` can carry them. This is an additive
+    view change.
 - **Server prerequisites.** The server's own prerequisites are recorded with the server slice, not settled here:
   - kind-8 token sealing (SEAM-02 §3.14);
   - ring keys (SEAM-13 §3.19);

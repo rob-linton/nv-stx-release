@@ -959,6 +959,35 @@ sequenceDiagram
 - [ARCH] A whole-object gate finishes before any bytes escape (MVP §9 L607).
 - [PROPOSED] The LB sends HTTP response headers only after `Accepted` with a `HeadConfirm` that matches the
   resolved head.
+- [PROPOSED] (#1099, B3; operator: "one metadata snapshot per GET across lb and storage") **An unresolved `Current`
+  GET.**
+  - `ReadTarget.generation` (field 3) may be empty: an unresolved read of the current version, which the worker
+    resolves in the snapshot it admits from. A non-empty value keeps its meaning.
+  - `oneof span { ByteRange range = 4; RangeSpec range_spec = 5; }`. `range_spec` is the S3 Range as sent, in typed
+    form (`first` and `last`, `first` alone, or `suffix_len`), which the worker resolves against the length it reads:
+    clamp and suffix, and an unsatisfiable range is `IO_INVALID_RANGE` (416). Any other combination is refused as
+    malformed at the structure check, never 416. Neither field means the whole object.
+  - Field 6 `if_match` (≤ 64 bytes; empty is none) is evaluated at the worker after the resolve and before `Accepted`:
+    a mismatch is `IO_PRECONDITION_FAILED` (412), and no byte is sent. Fields 7-9 are reserved for `if_none_match`
+    (304), `if_modified_since_ms` (304) and `if_unmodified_since_ms` (412), each to be evaluated at the worker before
+    `Accepted` when CP-021 stops refusing it. Today CP-021 refuses all three with 501 `S3_HEADER_UNSUPPORTED` before
+    normalization (SEAM-07 INV-S3-22), and an If-Match with several tags, or one tag that is too long, takes the
+    lb-resolved path, which answers 412.
+  - `HeadConfirm` fills field 4 `etag` and adds 5 `public_version`, 6 `last_modified_ms`, 7 `content_type` (≤ 1,024
+    bytes, `LbReadPlan.content_type`'s bound) and 8 `served` (the range served; absent is the whole object). The
+    object's length is field 2. For an unresolved read the lb adopts the head, never compares it, and renders the
+    response from it before the first window; for a resolved read the match above is unchanged.
+  - §3.8 check 5 for an unresolved read: the capability binds bucket, key and selector `Current`, with no generation
+    (SEAM-02 §3.13). The worker resolves in the same snapshot as its currency check, re-reads the carried
+    `policy_guards` there (SEAM-14 §3.15 step 6), and pins the resolved generation for the execution (SEAM-05
+    INV-IO-28). An unresolved read with an absolute `range` is admitted and served within its binding (L4); the
+    §3.19 dedupe terms carry neither `range_spec` nor `if_match`.
+  - Control round trips before a GET's first payload byte drop from 3 to 2 (`ReserveCredits`, `Dispatch`):
+    `ResolveRead` leaves the GET path. It stays for HEAD, GetObjectTagging, DELETE and the COPY source (SEAM-03 §3.16
+    item (f)).
+  - **Deploy order: storage before lb.** The unresolved `ReadTarget` has no HELLO feature bit. A storage built before
+    it refuses the zero-generation capability binding, so a new lb in front of an old storage fails every GET closed
+    (M4; accepted by the SEAM-08 co-owner).
 - [ARCH] Owner locality does not remove the ordinary HTTPS relay hop: remote execution still returns logical
   response bytes to the LB; only an execution role colocated with the LB avoids that relay (MVP §12 L922, L930;
   CHECK L99). Benchmarks therefore report encoded backend fetch bytes and expanded relay bytes separately.
@@ -1014,7 +1043,7 @@ owns the binding requirements of MVP §12 L954 and the rule that publication wai
 | `target` | `Put{commit_id}` or `Part{upload_id, part_number, part_generation, commit_id}` | equal dispatch target; `commit_id` equals `Accepted.commit_id` | [ARCH] (MVP §12 L954) |
 | `exec` | `ExecutionRef` | equal `Accepted.exec` | [ARCH] (MVP §12 L954) |
 | `actual_len` | u64 bytes | decoded payload length actually relayed; equals `StreamEnd.total_len` | [ARCH] (MVP §12 L954) |
-| `digest` | `{ alg: u16, bytes: [u8; 32] }` | over the decoded payload bytes in logical order. Alg 1 SHA-256 (32 bytes; OD-RPC-12) is the default. Alg 2 CRC-32C (Castagnoli, reflected polynomial 0x82F63B78, 4 bytes big-endian; feature bit 18 `permit.crc32c`) only under §3.28's alg-2 rule. The value length is fixed by the alg | [ARCH] digest of received bytes (MVP §12 L954); algorithm [PROPOSED] |
+| `digest` | `Digest { alg: u32 (field 1), value: bytes (field 2) }` (32 bytes for alg 1, 4 for alg 2) | over the decoded payload bytes in logical order. Alg 1 SHA-256 (32 bytes; OD-RPC-12) is the default. Alg 2 CRC-32C (Castagnoli, reflected polynomial 0x82F63B78, 4 bytes big-endian; feature bit 18 `permit.crc32c`) only under §3.28's alg-2 rule. The value length is fixed by the alg | [ARCH] digest of received bytes (MVP §12 L954); algorithm [PROPOSED] |
 | `content_md5` | `[u8; 16]` | MD5 of the decoded payload bytes; drives the S3 ETag (SEAM-07 §3.11 `FinalValidation.content_md5`); the worker writes it into the version or part record | [PROPOSED] |
 | `checksums` | `ChecksumSet` (SEAM-07 vocabulary) | values of every validated `x-amz-checksum-*` header or trailer (trailers arrive only at end of body); the worker writes them into the version or part record | [PROPOSED] |
 | `validated` | `ValidatedChecks` bitset (SEAM-05 §3.9 bits: `FRAMING`, `LENGTH`, `STREAM_SIGNATURE`, `TRAILER`, `CHECKSUMS`) | every bit required by the request must be set | [PROPOSED] |
