@@ -1953,6 +1953,27 @@ pub trait GuardedTxn: Send {
         k: &R::Key,
         expected: NamespaceEpoch,
     ) -> impl Future<Output = Result<Option<Versioned<R>>, MdError>> + Send;
+    /// [`GuardedTxn::get_fenced`] of `k` and [`GuardedTxn::lock_ahead`] of `keys` in one step (D37 cut 5a). The two are
+    /// independent (the fenced read is a snapshot read at the start timestamp, the locks are taken at a lock
+    /// timestamp), so an implementor may send them concurrently: one round trip instead of two. The answer is
+    /// `get_fenced`'s, checked exactly as there; a refused fence or a failed read is returned even when the locks were
+    /// taken, and the caller rolls the transaction back, as after any error. The default runs them one after the
+    /// other.
+    ///
+    /// # Errors
+    /// As [`GuardedTxn::get_fenced`], then as [`GuardedTxn::lock_ahead`].
+    fn get_fenced_lock_ahead<R: Record>(
+        &mut self,
+        k: &R::Key,
+        expected: NamespaceEpoch,
+        keys: &[&dyn RecordKey],
+    ) -> impl Future<Output = Result<Option<Versioned<R>>, MdError>> + Send {
+        async move {
+            let r = self.get_fenced::<R>(k, expected).await?;
+            self.lock_ahead(keys).await?;
+            Ok(r)
+        }
+    }
     /// §3.12 `emit` (WP-D0-11 (e)): writes `ev` into this transaction's namespace outbox. The partition head is read
     /// for update, the event is written at the head's `next_order` (1 for a partition with no head yet), and the head
     /// advances, all in this transaction, so the event commits with its mutation and an aborted transaction consumes

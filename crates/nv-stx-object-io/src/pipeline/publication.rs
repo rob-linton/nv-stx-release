@@ -1052,14 +1052,6 @@ async fn attempt<T: GuardedTxn + Send>(
     ),
     NvStxError,
 > {
-    let bucket = fenced_bucket(
-        txn,
-        req.ctx.fencing().namespace_epoch,
-        head_key.bucket,
-        &head_key.key,
-    )
-    .await?;
-    bucket_accepts_writes(bucket.as_ref())?;
     // D37 (XO GO, 7 November 2026): the keys this attempt locks, in one request and in the lock order (the
     // head, then the version key, then the audit event's outbox partition head), so the locking reads below and
     // `emit_all`'s head read cost no round trip of their own. The outbox head is locked earlier than `emit_all`
@@ -1095,7 +1087,26 @@ async fn attempt<T: GuardedTxn + Send>(
     }
     // SEAM-03 OD-MD-06: the outbox partition head stays last in the lock order
     ahead.push(&outbox_head);
-    txn.lock_ahead(&ahead).await?;
+    // WP-D0-13 task 5 (G1's epoch, G4's lock-record read), as `fenced_bucket`: the writer-lock guard is declared first,
+    // so its key joins the lock request (D37 cut 4). D37 cut 5a: the fenced BucketRecord read goes with the lock request,
+    // concurrently (one round trip, not two); a refused fence or bucket fails this attempt after the locks were taken,
+    // and the caller rolls them back, as after any error
+    txn.guard(Guard::NoWriterLock {
+        bucket: head_key.bucket,
+        key: head_key.key.clone(),
+    })
+    .await?;
+    // SEAM-06 INV-LK-04: the namespace epoch is rechecked inside the publication transaction
+    let bucket = txn
+        .get_fenced_lock_ahead::<BucketRecord>(
+            &BucketRecordKey {
+                bucket: head_key.bucket,
+            },
+            req.ctx.fencing().namespace_epoch,
+            &ahead,
+        )
+        .await?;
+    bucket_accepts_writes(bucket.as_ref())?;
     let current = txn.get_for_update::<ObjectHead>(head_key).await?;
     let existing = txn.get_for_update::<ObjectVersion>(version_key).await?;
     // R3 before G3 (plan §14 M-1): a replay of a committed attempt reconciles, never fails its own precondition

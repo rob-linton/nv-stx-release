@@ -45,6 +45,10 @@
 //!   absent race and exactly one commits (the other `MD_CONFLICT`); a writer-lock record still refuses a guarded
 //!   publication (`ERR_FEATURE_DISABLED`, DENY) and, removed, the publication commits (ALLOW). S17 also counts the
 //!   guarded publication's timestamps: 2, one lock request.
+//! - S23 (D37 cut 5a, the fenced read beside the lock request; test-doubles builds): a stale namespace epoch and a
+//!   `Deleting` bucket still refuse a publication whose fenced BucketRecord read runs concurrently with its
+//!   `lock_ahead`, and the rolled-back locks never hold up the next writer of the same keys (DENY); a race of two
+//!   writers still commits exactly one (DENY), and an `Active` bucket at the fence's epoch commits (ALLOW).
 
 use std::time::{Duration, Instant};
 
@@ -969,6 +973,196 @@ async fn s22_writer_lock_ahead(
         &gl,
         "s22-locked resolve",
     )
+}
+
+/// The kernel's publication order since D37 cut 5a (object-io `attempt`): `Guard::NoWriterLock`, then one
+/// `get_fenced_lock_ahead` (the fenced BucketRecord read on a snapshot at the transaction's start timestamp, concurrently
+/// with the lock request of the head and version), the bucket refused unless `Active` as object-io's
+/// `bucket_accepts_writes` refuses it (`ERR_CONCEALED_NOT_FOUND`), then the head read from the batch. Any refusal rolls
+/// the transaction back, as the kernel's publish loop does after every failed attempt.
+#[cfg(feature = "test-doubles")]
+#[allow(clippy::too_many_arguments)]
+async fn publish_fenced(
+    auth: &TikvAuthority,
+    s: &MetadataScope,
+    bucket: BucketId,
+    k: &str,
+    g: &InternalGenerationId,
+    commit: &[u8; 16],
+    epoch: NamespaceEpoch,
+    expected: Option<Option<u64>>,
+) -> Result<CommitOutcome, MdError> {
+    let mut t = auth.begin(s, TxnOptions::publication(s.deadline())).await?;
+    let ok = || key(k).map_err(|_| md_malformed());
+    let staged = async {
+        t.guard(Guard::NoWriterLock { bucket, key: ok()? }).await?;
+        let hk = ObjectHeadKey { bucket, key: ok()? };
+        let vk = ObjectVersionKey {
+            bucket,
+            key: ok()?,
+            generation: *g,
+        };
+        let b: Option<Versioned<BucketRecord>> = t
+            .get_fenced_lock_ahead(&BucketRecordKey { bucket }, epoch, &[&hk, &vk])
+            .await?;
+        if b.is_some_and(|b| b.record.state != BucketState::Active as i32) {
+            return Err(nv_stx_errors::NvStxError::builder(err::ERR_CONCEALED_NOT_FOUND).build());
+        }
+        let cur: Option<Versioned<ObjectHead>> = t.get_for_update(&hk).await?;
+        let base = expected.unwrap_or(cur.as_ref().map(|h| h.revision));
+        let seq = cur.as_ref().map_or(1, |h| h.record.last_version_seq + 1);
+        t.put_if_revision(&vk, &version(g, seq, commit), None)?;
+        t.put_if_revision(&hk, &head(g, seq, base.map_or(1, |r| r + 1), commit), base)
+    }
+    .await;
+    if let Err(e) = staged {
+        let _ = t.rollback().await;
+        return Err(e);
+    }
+    t.commit(Some(marker(commit, bucket, k, g))).await
+}
+
+/// S23 (D37 cut 5a, the fenced read beside the lock request), in the run's own namespace `0x23` with its NamespaceFence
+/// at epoch 2 and its BucketRecord `Active`. ALLOW: a publication commits and resolves. DENY: two publications of one
+/// object that both expected it absent race and exactly one commits (the read beside the lock request still takes the
+/// locks). DENY: admitted under epoch 1, the fence refuses the publication with `LK_NAMESPACE_EPOCH_STALE`; the bucket
+/// rewritten `Deleting` refuses it with `ERR_CONCEALED_NOT_FOUND`. After each refusal nothing resolves, and its locks
+/// were rolled back: the next writer of the same keys commits at once (well under TiKV's 1 s lock wait).
+#[cfg(feature = "test-doubles")]
+async fn s23_fenced_read_with_locks(
+    auth: &TikvAuthority,
+    raw: &TransactionClient,
+) -> Result<(), String> {
+    use nv_stx_metadata::authority::NamespaceFenceKey;
+    use nv_stx_metadata::records::namespace_fence::NamespaceFence;
+    let (s, owner) = (scope(1, 0x23)?, ns_scope(1, 0x23)?);
+    let bucket = ids(BucketId::from_bytes([0x23; 16]), "bucket")?;
+    let epoch = |e| NamespaceEpoch::new(e).ok_or_else(|| format!("epoch {e}"));
+    let (e1, e2) = (epoch(1)?, epoch(2)?);
+    let code = |e: MdError| format!("key: {:?}", e.code());
+    put_owned(
+        raw,
+        &owner,
+        NamespaceFenceKey.encode(&s).map_err(code)?,
+        &NamespaceFence::active(2),
+    )
+    .await?;
+    let context = BucketContext {
+        bucket,
+        bucket_generation: BucketGeneration::new(5).ok_or("bucket generation")?,
+        pipeline_generation: PipelineGeneration::new(2).ok_or("pipeline generation")?,
+        deduplication: Selection::None,
+        compression: Selection::None,
+        encryption: BucketEncryptionSummary {
+            id: ids(BucketEncryptionProfileId::from_bytes([0x0E; 16]), "profile")?,
+            mode: EncryptionSummary::None,
+            security_domain: ids(SecurityDomainId::from_bytes([0x0C; 16]), "domain")?,
+        },
+    }
+    .to_cbe_vec();
+    let record = |state: BucketState| BucketRecord {
+        bucket_id: bucket.as_bytes().to_vec(),
+        name: b"s23".to_vec(),
+        owner_principal: vec![0x50; 16],
+        created_at_ns: 1,
+        versioning: Versioning::Enabled as i32,
+        encryption_profile: vec![0x0E; 16],
+        pipeline_generation: 2,
+        bucket_policy_generation: 7,
+        state: state as i32,
+        context: context.clone(),
+    };
+    let bk = BucketRecordKey { bucket }.encode(&s).map_err(code)?;
+    put_owned(raw, &owner, bk.clone(), &record(BucketState::Active)).await?;
+    // ALLOW
+    let (g0, c0) = (generation(0x51)?, run_bytes(0x52)?);
+    step_ok(
+        publish_fenced(auth, &s, bucket, "s23-ok", &g0, &c0, e2, None).await,
+        "the fenced publication",
+    )?;
+    same(
+        resolve(auth, &s, bucket, "s23-ok").await?,
+        &g0,
+        "s23-ok resolve",
+    )?;
+    // DENY: the race
+    let (ga, gb) = (generation(0x53)?, generation(0x54)?);
+    let (ca, cb) = (run_bytes(0x55)?, run_bytes(0x56)?);
+    let mut got = join_all(vec![
+        publish_fenced(auth, &s, bucket, "s23-race", &ga, &ca, e2, Some(None)),
+        publish_fenced(auth, &s, bucket, "s23-race", &gb, &cb, e2, Some(None)),
+    ])
+    .await
+    .into_iter();
+    let (wg, lr) = match (got.next(), got.next()) {
+        (Some(Ok(_)), Some(r)) => (ga, r),
+        (Some(r), Some(Ok(_))) => (gb, r),
+        (a, b) => {
+            return Err(format!(
+                "neither writer committed: {:?} {:?}",
+                a.map(|r| r.map_err(|e| e.code())),
+                b.map(|r| r.map_err(|e| e.code()))
+            ));
+        }
+    };
+    conflicted(lr, "the second fenced writer of one object")?;
+    same(
+        resolve(auth, &s, bucket, "s23-race").await?,
+        &wg,
+        "s23-race resolve",
+    )?;
+    // DENY: a stale epoch, then a Deleting bucket; each refusal's locks rolled back
+    let stale = nv_stx_errors::lk::LK_NAMESPACE_EPOCH_STALE;
+    s23_refused(auth, &s, bucket, "s23-stale", 0x57, stale, e1).await?;
+    put_owned(raw, &owner, bk, &record(BucketState::Deleting)).await?;
+    s23_refused(
+        auth,
+        &s,
+        bucket,
+        "s23-deleting",
+        0x59,
+        err::ERR_CONCEALED_NOT_FOUND,
+        e2,
+    )
+    .await
+}
+
+/// S23's refusal arm: the fenced publication of `k` at epoch `at` is refused with `want` and nothing resolves; then the
+/// next writer of the same keys (the head and this generation's version) commits at once, so the refused attempt's
+/// locks were rolled back.
+#[cfg(feature = "test-doubles")]
+async fn s23_refused(
+    auth: &TikvAuthority,
+    s: &MetadataScope,
+    bucket: BucketId,
+    k: &str,
+    gt: u8,
+    want: ErrorCode,
+    at: NamespaceEpoch,
+) -> Result<(), String> {
+    let (g, c) = (generation(gt)?, run_bytes(gt.wrapping_add(1))?);
+    match publish_fenced(auth, s, bucket, k, &g, &c, at, None).await {
+        Err(e) if e.code() == want => {}
+        other => {
+            return Err(format!(
+                "{k}: want {want:?}, got {:?}",
+                other.map_err(|e| e.code())
+            ));
+        }
+    }
+    unresolved(auth, s, bucket, k).await?;
+    let t0 = Instant::now();
+    step_ok(
+        publish_guarded(auth, s, bucket, k, &g, &c, None).await,
+        "the writer after a refusal",
+    )?;
+    let waited = t0.elapsed();
+    if waited >= Duration::from_millis(500) {
+        return Err(format!(
+            "{k}: the writer after the refusal took {waited:?}: a lock was left behind"
+        ));
+    }
+    same(resolve(auth, s, bucket, k).await?, &g, "after the refusal")
 }
 
 /// A publication of `g` at `k` with commit `commit`, staged and not committed, in the kernel's write shapes: the head
@@ -1915,6 +2109,11 @@ pub(crate) async fn run(
     ));
     #[cfg(all(feature = "bed-config-source", feature = "test-doubles"))]
     out.push(("s13_exec_reads", s13_exec_reads(auth, raw).await));
+    #[cfg(feature = "test-doubles")]
+    out.push((
+        "s23_fenced_read_with_locks",
+        s23_fenced_read_with_locks(auth, raw).await,
+    ));
     out
 }
 
@@ -1938,11 +2137,16 @@ pub(crate) fn not_built() -> &'static [&'static str] {
             "s11_resolve_read",
             "s12_bed_seed_bucket_policy_state",
             "s13_exec_reads",
+            "s23_fenced_read_with_locks",
         ]
     }
     #[cfg(all(not(feature = "test-doubles"), not(feature = "bed-config-source")))]
     {
-        &["s9_read_policy_state", "s11_resolve_read"]
+        &[
+            "s9_read_policy_state",
+            "s11_resolve_read",
+            "s23_fenced_read_with_locks",
+        ]
     }
 }
 

@@ -990,6 +990,7 @@ mod tests {
                 want.push("s12_bed_seed_bucket_policy_state");
                 want.push("s13_exec_reads");
             }
+            want.push("s23_fenced_read_with_locks");
             assert_eq!(nb, want.as_slice());
         }
         assert_eq!(head["not_built"], serde_json::json!(nb));
