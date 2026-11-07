@@ -471,6 +471,25 @@ Rules [PROPOSED]:
    host never accepts it as a client operation. Its request and result bodies are SEAM-14's
    (`schemas/rpc/auz/authz-decision.v1.json`).
 
+[PROPOSED] (#1192, lane nv-stx3) **Registry format v1:**
+
+- `{schema, registry_version, routes}` at the top level, plus `path_params`;
+- per row, `audit_code` and a documentation-only `openapi` block;
+- `request_schema` and `response_schema`;
+- `components.v1.json`, which also holds `info` and `servers`.
+
+[PROPOSED] (#1192, lane nv-stx3) **Two operationId renames** to §3.2's spelling (above).
+
+[PROPOSED] (#1192, lane nv-stx3) **Uploads use `Fixed` actions**, because the code selects nothing by `artifact_kind`. `ByArtifactKind`, `Recovery`, `ProductDispatch` and `ConfigPatch` stay out until a row needs them.
+
+[PROPOSED] (#1192, lane nv-stx3) **Channel delegation:** channel_delegable is false on every row until the channel delegation slice.
+
+[PROPOSED] (#1192, lane nv-stx3) **Reserved rows** document 501 `ERR_FEATURE_PLANNED`.
+
+[PROPOSED] (#1192, lane nv-stx3) **The review's MED-1, LOW-1 and LOW-2:** the matching rule, async 202 with no operation, and the optional audit_code.
+
+[PROPOSED] (#1193, lane nv-stx3) **§3.2:** the router matches the path without its query; the two behaviour changes above.
+
 ### 3.3 Common HTTP conventions
 
 | Aspect | Rule | Tag |
@@ -730,6 +749,19 @@ stateDiagram-v2
 | Node-authority operations live in the journal (`Operation`, SEAM-19 type `0x0040`); terminal ones are retained for at least 7 days or the last 1 024, whichever is larger, within the state budget | [PROPOSED] |
 | Cluster-authority operations live in the MD admin-domain `Operation` family `0x0A` defined by SEAM-03 §3.4.6 (tenant or system scope). A namespace-scoped mutation answered with 202 cannot write that record in its own transaction (one scope per transaction, SEAM-03 §3.3), so it is two-step (OD-MGT-35): (1) an administrative-domain transaction writes the `Operation` in state `Queued` under the namespace's tenant; (2) the namespace transaction commits the mutation, the namespace-domain `Idempotency` record (holding the `operation_id`) and audit/outbox; 202 is returned only after (2). A `Queued` operation whose step (2) never committed is reconciled to `Failed` with `effect = none`; a retry with the same key then starts both steps again with a new operation | [PROPOSED] |
 
+[PROPOSED] (#1210, lane nv-stx3) **SEAM-17 §3.7:**
+
+- `GET /v1/operations` and `/{operation_id}` are served at node authority: node.admin sees all, others see their own, anything else gets the concealed 404, at most 100, and cursors come later.
+- The upload complete's 202 carries `operation_id` and `Location`.
+- The 0x0040 rev 1 record is journalled in the same batch as the 0x0031 Completing record.
+- Compaction of 0x0040 is a residual.
+
+[PROPOSED] (#1217, lane nv-stx3) **SEAM-17 §3.7:**
+
+- A corrupt operation (S6-R18 amended): node.admin or the initiator get 500 `ERR_INTERNAL`, others the concealed 404; it is unlisted and never reconciled, appended to or replaced by a new mint.
+- An unreadable store (S6-R18b): operations routes give 500 to every session until restart.
+- An `async_kind` row may answer 202 without an operation when its operation cannot be created. `Location` is then absent.
+
 ### 3.8 Errors, feature states and problem documents
 
 [ARCH] Return stable machine-readable error codes, a request ID and scoped details; distinguish
@@ -860,6 +892,11 @@ OD-ERR-11; a known function whose provider is not installed returns `feature_not
 `unavailable` returns `provider_unavailable`/`dependency_unavailable`/`authority_unavailable` by cause, with
 metadata quorum loss as `dependency_unavailable` (`MD_QUORUM_UNAVAILABLE`, OD-ERR-18); `failed` returns
 `provider_unavailable`.
+
+[PROPOSED] (#1103, lane nv-stx3) **§3.8 / SEAM-20 INV-ERR-13, finding.** An Io append failure maps to `ERR_OUTCOME_UNKNOWN` (effect unknown).
+`Problem::check` refuses effect=unknown without `reconcile`, so nothing is rendered and the connection closes.
+package.rs's Io path has the same gap. It stays until 0x0042 gives a reconcile identity, and needs a SEAM-17/20
+ruling.
 
 ### 3.9 Warnings
 
@@ -1319,6 +1356,15 @@ pub struct Footprint {
   whatever its size. Option (a) is recorded and rejected: a JSON integer, with a measurement above 2^53 - 1 reported
   as `unavailable` (`exceeds-json-integer`). It hides a real measurement, and its form would depend on the value.
 
+[PROPOSED] (#1193, lane nv-stx3) **§3.11:**
+
+- `Capabilities`, `FeatureStatus` and `Readiness` are served in the trimmed v1 form (S6-R4). The other fields are absent until their sources exist.
+- Readiness lists `agent.mgmt` and `agent.mgmt.local`, plus `agent.admin.local` when DevMode is present.
+
+[PROPOSED] (#1206, lane nv-stx3) **SEAM-17 §3.11:** `GET /v1/system/health` at node authority is served as `discovery.system_health.get`, with the trimmed v1 `SystemHealth` (S6-R10).
+
+[PROPOSED] (#1210, lane nv-stx3) **SEAM-17 §3.11:** the health inventory's overall status is the worst over the service components and the assigned roles (XO ruling).
+
 ### 3.12 Zero-plugin host route set
 
 [ARCH] With zero plugins the host authenticates a node administrator, serves its API, verifies packages under
@@ -1354,6 +1400,12 @@ activation; dynamic options or semantic validation that need absent providers re
 never fabricate choices (ADMIN §1.1 L40; MKT §9 L310; PCFG §1 L13). Removing a broken provider is a built-in
 lifecycle operation that never depends on its callbacks (ADMIN §1.1 L40). Missing tenant services report
 unsupported; installed services with missing dependencies report unavailable (PCFG §1 L15; PDE §2 L33).
+
+[PROPOSED] (#1201, lane nv-stx3) **SEAM-17 §3.12, Node group:** `GET /v1/system/nodes/{node_id}` is served as `system.nodes.get`, self only (another ID gets not_found), with the trimmed v1 `NodeView` (S6-R7). The route is already in the table at L1346.
+
+[PROPOSED] (#1206, lane nv-stx3) **SEAM-17 §3.12, Node group:** `/roles` is served as `system.nodes.roles.list` and `/services` as `system.nodes.services.list`. Both are self only and need node.admin (S6-R11).
+
+[PROPOSED] (#1222, lane nv-stx3) **SEAM-17 §3.12, Trust:** `GET /v1/system/trust` at node authority is served as `system.trust.get`, with node.admin and the trimmed v1 `TrustView`: it shows the verifier's own policy; KeyView carries fingerprints, never key bytes; `source` is operator, builtin or none; `ETag` is the generation. The record `0x8011` and the `PUT` follow in the next slice (S6-R20).
 
 ### 3.13 Host installation journal
 
@@ -1449,6 +1501,8 @@ on the secret-bearing routes of §3.10.5 the `0x0042` result is `{http_status, r
 
 Subsections 3.13.2 (record framing) and 3.13.3 (record types) of the first draft are retired: framing is SEAM-19
 §3.20 and the record mapping is §3.13.1.
+
+[PROPOSED] (#1210, lane nv-stx3) **SEAM-17 §3.13.1:** the `0x0040 OperationRecord` payload v1 (keys 1-12, code tables, fold rules) per S6-R13, published in host-journal-mgt.v1.cddl. Owner nv-stx3.
 
 #### 3.13.4 Budget and reserves
 
@@ -1591,6 +1645,16 @@ stateDiagram-v2
   Aborted --> [*]
   Expired --> [*]
 ```
+
+[PROPOSED] (#1126, lane nv-stx3) §3.14.2 `UploadSession` sketch, `verification` comment (today L1532): `// signature_status, provenance_status,
+abi_basis, target/ABI result`, and a new `VerificationResult` field row:
+
+| Field | Type | Notes |
+|---|---|---|
+| `abi_basis` | string, `platform_release` | The inventory SEAM-19 §3.15 step 6 checked the artifact's `abi` keys against. Upload completion is inert staging, so it is always `platform_release`, the host ABIs the nv-stx release defines; installation re-checks against the installed host (SEAM-19 §3.15 "ABI basis"). Served only, derived from the staging policy at every read (also for a session resumed after a restart); never in the `0x8030` record. `installed_host` is reserved for an installation view [PROPOSED] (ADMIN §5.2 L200) |
+
+OpenAPI: `schemas/openapi/nv-stx-management.v1.openapi.json` `VerificationResult` gains the required property
+`abi_basis` (enum `["platform_release"]`), already in the code PR.
 
 #### 3.14.3 System installations at node authority
 
@@ -2166,6 +2230,44 @@ pub struct ConsoleBindingView {
 | Card ceiling | `PATCH /{binding_id}/ceiling`, body `{"allow": [ActionGroup], "deny": [ActionGroup]}`, `If-Match` | Local authority only (`agent.mgmt.local`), never over the channel; narrowing applies at once and increments `delegation_revision`; widening also needs the console administrator's `PATCH` (SEAM-23 §3.5.3) [PROPOSED] |
 | Unregister | `DELETE /{binding_id}` | Removes the management relationship only; never erases data, leaves the cluster or removes providers [ARCH] (DIST §3 L96) |
 
+[PROPOSED] (#1103, lane nv-stx3) **§3.17.2 / §3.23, audit_code.** audit_code 10 = `system.console_bindings.create`. Code 7 was skipped because it
+is unaccounted for in the current table, so please confirm or fill 7.
+
+[PROPOSED] (#1103, lane nv-stx3) **§3.17.2, slice-1 interim (R2).**
+
+- The batch is 0x8021 + 0x8023 + 0x0100 only. There is no 0x0040 Operation and no 0x0042 IdempotencyRecord until
+  their CDDL lands (S4c-2).
+- Idempotency-Key is required and checked before the body (400 `ERR_IDEMPOTENCY_KEY_REQUIRED`/`_INVALID`, before
+  413). Replays are matched in process memory (at most 1024 entries):
+  - the same key and body get the same 202 plus `Idempotent-Replayed: true`;
+  - a different body gets 409 `ERR_IDEMPOTENCY_KEY_REUSED`;
+  - a restart forgets the keys (residual).
+- The 202 body is `{binding_id "cb_…", claim_id "nc_…", binding_generation "<decimal>", state "pending"}`, with no
+  Location.
+- The route is served only on agent.mgmt, to an unrestricted node.admin session. On agent.mgmt.cluster it gets
+  503 `AUZ_DEPENDENCY_UNAVAILABLE` before the bearer, like every route there today.
+- OpenAPI: operation `system.console_bindings.create`, coverage row API-P14 implemented-unqualified (slice-1 scope
+  in the row's notes).
+
+[PROPOSED] (#1103, lane nv-stx3) **§3.17.2, body refusals (R4), plan conflict to rule on.** The plan's test line says 400 for every bad body, but R4
+says "the SEAM-20 validation problem the other /v1 routes use". The code follows the other routes:
+
+- a parse failure or an unknown member is 400 `ERR_MALFORMED_MESSAGE`;
+- an invalid value is 422 `MGT_FIELD_INVALID`, with the constraint naming `console_url`, `expected_trust` or
+  `requested_groups`.
+
+Please confirm. Two more points:
+
+- The URL host grammar is [A-Za-z0-9.-]. IPv6 literals are refused (residual).
+- An optional port of 1-65535 is accepted and is not part of console_identity.
+
+[PROPOSED] (#1153, lane nv-stx3) **SEAM-17 §3.17.2:**
+
+- the item route `GET /v1/system/console-bindings/{id}` with the flat interim view (node.admin, concealed 404, binding_generation shown while pending, channel "disabled", `enrollment {claim_id, state, cause}`);
+- the fourth register refusal: `CON_OWNER_CONFLICT` while a binding is Active or Transferring.
+
+[PROPOSED] (#1171, lane nv-stx3) **SEAM-17:** the console-bindings view's `channel` values.
+
 #### 3.17.3 `nv-stxctl console register`
 
 [ARCH] `sudo nv-stxctl console register --url https://console.example.com` authenticates the expected
@@ -2196,6 +2298,37 @@ sequenceDiagram
   A-->>X: operation succeeded (binding id)
   A->>C: open authenticated outbound channel (SEAM-23)
 ```
+
+[PROPOSED] (#1122, lane nv-stx3) **The register response. [PROPOSED]** `RegisterConsoleAccepted` (202) has twelve fields:
+
+- from slice 1: `binding_id`, `claim_id`, `binding_generation` (decimal text), `state` (`pending`);
+- new: `user_code`, `verification_uri`, `verification_uri_complete`, `expires_in`, `console_id`,
+  `console_identity`, `console_role` and `fingerprint` (the card's `nvfp1:` MK fingerprint).
+
+There is no `device_code` member in any form (SEAM-23 INV-CON-05). Update the OpenAPI schema (done in code) and
+the §3.17.3 table to match.
+
+[PROPOSED] (#1122, lane nv-stx3) **The contact is synchronous (§3.17.3 order). [PROPOSED]**
+
+1. Batch 1 (0x8021 pending + 0x8023 claim at state 1 rev 1 + J1 `con.binding.requested`) is fdatasynced.
+2. The card POSTs SEAM-23 §3.4.2's create.
+3. The card checks the 201 and seals.
+4. Batch 2 (0x8023 rev 2 at state 2, with keys 6 and 7) is fdatasynced.
+5. Only then does the route answer 202.
+
+[PROPOSED] (#1122, lane nv-stx3) **Refusals after batch 1. [PROPOSED]**
+
+- The route answers the problem document.
+- The reservation stays: the binding floor is raised, so g is never reused.
+- The refusal is remembered under the `Idempotency-Key`, and a replay with the same key and body answers the same
+  problem.
+- A refusal before batch 1 is not remembered (nothing changed).
+
+[PROPOSED] (#1122, lane nv-stx3) **Serialization. [PROPOSED]** Registers on one host run one at a time under an async mutex, so a duplicate key
+waits and then replays the remembered answer or 202.
+
+[PROPOSED] (#1122, lane nv-stx3) **Body (G2).** A missing `expected_trust.ca_sha256` is 422 `MGT_FIELD_INVALID` naming `expected_trust`, with
+nothing journalled.
 
 #### 3.17.4 Operations a console binding may invoke over the channel
 
@@ -2905,6 +3038,16 @@ nv-stxctl [--local | --endpoint <https-url> [--pin sha256:<spki-hex>] [--ca-file
 | Warnings (§3.9) are printed to stderr verbatim; there is no confirmation prompt for plugin changes | [ARCH] (MVP §20 L1454) |
 | Uploads resume by digest and offset after interruption (`nv-stxctl plugins upload --resume <upload_id>`) | [ARCH] (MVP §15 L1033) |
 
+[PROPOSED] (#1156, lane nv-stx3) **SEAM-17 §3.24.1 (nv-stxctl grammar):** `console bindings show <binding_id>` gives `GET /v1/system/console-bindings/{binding_id}`. It takes canonical `cb_` IDs only, and node administrators only (the route's gate).
+
+[PROPOSED] (#1201, lane nv-stx3) **SEAM-17 §3.24.1:** the global `--output table|json`, where json prints the body unchanged. `yaml` is refused as a usage error, exit 2 per SEAM-20 §3.26 (S6-R9 as amended).
+
+[PROPOSED] (#1206, lane nv-stx3) **SEAM-17 §3.24.1:** the verbs `system health show`, `node roles` and `node services` (S6-R12).
+
+[PROPOSED] (#1217, lane nv-stx3) **SEAM-17 §3.24.1:** the verbs `operations list` and `operations show <op_id>`.
+
+[PROPOSED] (#1222, lane nv-stx3) **SEAM-17 §3.24.1:** the verb `trust show` (S6-R21).
+
 #### 3.24.2 Command groups
 
 | Group | Verbs (examples) | API family |
@@ -2990,6 +3133,8 @@ failure code's `ErrorKind` (1 when the code is unregistered); a problem document
 when the poll deadline (300 s) passes while the session is still `completing`; 12 when a mutation was sent and no
 answer came (never 13, which means nothing was done).
 
+[PROPOSED] (#1193, lane nv-stx3) **§3.24:** CLI rows for `capabilities show`, `readiness show` and `api get <path>`.
+
 ### 3.25 OpenAPI documents and generated clients
 
 [ARCH] `GET /v1/openapi.json` publishes operation IDs, request/response schemas, authentication, action/scope
@@ -3010,6 +3155,12 @@ SDK delivery does not wait for later worker integrations (MKT §9 L304; MKT §16
 | Errors | Every operation lists its possible error kinds and registered `detail_code`s (§3.8); responses use `schemas/errors/problem.v1.schema.json` (SEAM-20 §3.21) |
 | Clients | Rust client in `nv-stx-mgmt-api` feature `client` (used by `nv-stxctl`, `nv-stx-plugin`, `nv-stx-pdk-mcp`, `nv-stx-console`); other languages generated later from the same file |
 | Examples | Each operation has at least one success and one failure example taken from golden fixtures |
+
+[PROPOSED] (#1192, lane nv-stx3) **OpenAPI extensions:** `x-nv-stx-authority` is an array, and `x-nv-stx-listener` is kept.
+
+[PROPOSED] (#1193, lane nv-stx3) **§3.25:** the served document drops Reserved, staged and planned operations and empty paths. LocalOnly rows are still listed (LOW-4, to be ruled).
+
+[PROPOSED] (#1217, lane nv-stx3) **SEAM-17 §3.25:** the registry `success.headers` (documented response headers).
 
 ### 3.26 API coverage manifest and drift check
 
@@ -3061,6 +3212,10 @@ Drift check `cargo xtask coverage-check` [PROPOSED] fails when:
    `NoData` never satisfy it.
 6. Two paths serve the same resource (stale alias) [ARCH] (COV §1 L27).
 7. A cluster-only operation is advertised at node authority or a node operation projects tenant data.
+
+[PROPOSED] (#1193, lane nv-stx3) **§3.26 rule 2:** CLI call sites come from nv-stxctl's CLI_CALLS table. Console call sites are not covered yet.
+
+[PROPOSED] (#1201, lane nv-stx3) **SEAM-17 coverage:** API-B01 carries `system.nodes.get`.
 
 ### 3.27 Defaults and limits
 
