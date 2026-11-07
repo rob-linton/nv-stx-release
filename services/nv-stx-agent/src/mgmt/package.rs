@@ -334,7 +334,9 @@ pub(crate) fn load_trust_with_source(
             return (TrustSource::Journal, Some(policy.clone()));
         }
         // SEAM-19 INV-DEP-52: a corrupt or inadmissible latest 0x8011 record fails closed (S6-R23)
-        JournalTrust::Policy { .. } | JournalTrust::Corrupt => return (TrustSource::None, None),
+        JournalTrust::Policy { .. } | JournalTrust::Corrupt { .. } => {
+            return (TrustSource::None, None);
+        }
         JournalTrust::Absent => {}
     }
     let parse = |b: Vec<u8>| TrustPolicy::from_json(&b).ok().filter(admissible_policy);
@@ -528,6 +530,22 @@ fn ensure_dir(d: &Path) -> io::Result<()> {
     }
 }
 
+/// [`PackageHost::reprovision_trust`]'s answer (S1.6 S6-R27).
+#[allow(
+    dead_code,
+    reason = "S6i-2 (open): the agent.admin.local route reads it"
+)]
+pub(crate) enum Reprovision {
+    /// In force: the `TrustView` body and its ETag.
+    Done { body: Vec<u8>, tag: String },
+    /// Refused; nothing journalled.
+    Refused {
+        code: ErrorCode,
+        field: Option<&'static str>,
+        params: Option<BTreeMap<String, nv_stx_errors::map::problem::ParamValue>>,
+    },
+}
+
 /// The code a refusal renders, by name from the registry (never a second local spelling).
 fn name(code: ErrorCode) -> String {
     registry::lookup(code).map_or_else(String::new, |e| e.name().to_owned())
@@ -559,7 +577,7 @@ impl PackageHost {
         // S6-R23: the latest 0x8011 record, folded once; an unreadable journal is no policy (fail closed)
         let journal_trust = match journal.lock() {
             Ok(j) => fold_trust(j.frames()),
-            Err(_) => JournalTrust::Corrupt,
+            Err(_) => JournalTrust::Corrupt { seq: None },
         };
         let host = Self {
             uploads,
@@ -774,7 +792,20 @@ impl PackageHost {
     /// only after the batch holding that record is durable (S6-R23; the PUT route, S6h-2).
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn set_journal_trust(&self, json: Vec<u8>, policy: TrustPolicy) {
-        let next = JournalTrust::Policy { json, policy };
+        // the seq of the journal's latest 0x8011 record, the one just made durable (the journal is locked alone)
+        let seq = self
+            .journal
+            .lock()
+            .ok()
+            .and_then(|j| {
+                j.frames()
+                    .iter()
+                    .filter(|f| f.record_type == super::trust_record::RECORD_TYPE)
+                    .map(|f| f.seq)
+                    .max()
+            })
+            .unwrap_or(0);
+        let next = JournalTrust::Policy { json, policy, seq };
         match self.journal_trust.lock() {
             Ok(mut j) => *j = next,
             Err(p) => *p.into_inner() = next,
@@ -905,6 +936,147 @@ impl PackageHost {
             tag: tag.clone(),
         });
         Answer::Tagged(200, b, tag)
+    }
+
+    /// The journal's latest `0x8011` record's seq and why it gives no policy (S6i C5), or `None`.
+    #[allow(dead_code, reason = "S6i-2 (open): the C5 GET half reads it")]
+    pub(crate) fn latest_trust_failure(&self) -> Option<(u64, super::trust_record::LatestFailure)> {
+        use super::trust_record::LatestFailure;
+        match &*self.journal_trust.lock().ok()? {
+            JournalTrust::Corrupt { seq: Some(s) } => Some((*s, LatestFailure::Unreadable)),
+            JournalTrust::Policy { policy, seq, .. } if !admissible_policy(policy) => {
+                Some((*seq, LatestFailure::Inadmissible))
+            }
+            _ => None,
+        }
+    }
+
+    /// `POST /local/v1/trust/reprovision` after the socket's checks (S1.6 S6-R27): node-root `root` (gid, pid)
+    /// replaces the trust policy with `json` whatever the latest `0x8011` record says. In order: the policy parses
+    /// and is admissible; C2 its class is the class of the highest readable record (any admissible class when no
+    /// record's class can be read); C1 its generation is strictly greater than the highest generation any record's
+    /// key 2 gives, and when a record's generation cannot be read `over_unreadable` equals their count (the refusal
+    /// names their seqs); then C4 ONE batch of the `0x8011` record and `mgt.trust.reprovisioned`, in force only once
+    /// durable. Every refusal journals nothing.
+    #[allow(
+        dead_code,
+        reason = "S6i-2 (open): the agent.admin.local route calls it"
+    )]
+    pub(crate) fn reprovision_trust(
+        &self,
+        root: (u32, u32),
+        json: &[u8],
+        over_unreadable: Option<u64>,
+    ) -> Reprovision {
+        use super::trust_record::{self as tr, Reprovisioned};
+        let refuse = |code: ErrorCode, field: Option<&'static str>| Reprovision::Refused {
+            code,
+            field,
+            params: None,
+        };
+        // one step with every trust PUT: the checks and the append never interleave with another change
+        let _serial = match self.trust_updates.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        let Ok(next) = TrustPolicy::from_json(json) else {
+            return refuse(mgt::MGT_FIELD_INVALID, Some("policy"));
+        };
+        // SEAM-19 INV-DEP-52: a policy this build may not verify under is never recorded
+        if !admissible_policy(&next) {
+            return refuse(mgt::MGT_FIELD_INVALID, Some("policy_class"));
+        }
+        let payload = match tr::encode_trust_record(json, &next) {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::warn!(error = %e, "trust reprovision: no 0x8011 record");
+                return refuse(err::ERR_LIMIT_EXCEEDED, None);
+            }
+        };
+        let Some(at) =
+            super::claim_audit::unix_ns(self.wall_origin_ms.saturating_add(self.now_ms()))
+        else {
+            return refuse(err::ERR_INTERNAL, None);
+        };
+        {
+            let Ok(mut journal) = self.journal.lock() else {
+                return refuse(mgt::MGT_LOCAL_PERSIST_FAILED, None);
+            };
+            // S6-R27 C1: every 0x8011 record, not only the latest
+            let h = tr::fold_history(journal.frames(), admissible_policy);
+            // S6-R27 C2: no class change through recovery either
+            if h.class.is_some_and(|c| c != next.policy_class) {
+                return refuse(mgt::MGT_FIELD_INVALID, Some("policy_class"));
+            }
+            // Per SEAM-19 §3.15 and S6-R27 C1, the generation never goes back or repeats, corrupt records included
+            if h.highest.is_some_and(|g| next.generation <= g) {
+                return refuse(dep::DEP_ROLLBACK_REFUSED, None);
+            }
+            let count = h.unreadable.len();
+            // absent means none skipped; otherwise it must name exactly how many are
+            if over_unreadable.unwrap_or(0) != u64::try_from(count).unwrap_or(u64::MAX) {
+                use nv_stx_errors::map::problem::ParamValue;
+                let mut params = BTreeMap::new();
+                params.insert(
+                    "unreadable_seqs".to_owned(),
+                    ParamValue::List(
+                        h.unreadable
+                            .iter()
+                            .map(|s| ParamValue::Text(s.to_string()))
+                            .collect(),
+                    ),
+                );
+                return Reprovision::Refused {
+                    code: mgt::MGT_FIELD_INVALID,
+                    field: Some("over_unreadable"),
+                    params: Some(params),
+                };
+            }
+            let Some(node) = journal.node_id() else {
+                return refuse(err::ERR_INTERNAL, None);
+            };
+            let audit = match tr::reprovision_audit_record(
+                node,
+                at,
+                root,
+                &Reprovisioned {
+                    from: h.highest,
+                    to: &next,
+                    json,
+                    unreadable_skipped: u32::try_from(count).unwrap_or(u32::MAX),
+                },
+            ) {
+                Ok(r) => r,
+                Err(e) => {
+                    tracing::warn!(error = %e, "trust reprovision: no audit record");
+                    return refuse(err::ERR_INTERNAL, None);
+                }
+            };
+            let batch = vec![(tr::RECORD_TYPE, tr::PAYLOAD_VERSION, payload), audit];
+            // SEAM-19 INV-DEP-09: one change is one batch, in force only after its fdatasync
+            if let Err(e) = journal.append_batch(&batch) {
+                tracing::warn!(error = %e, "trust reprovision: the 0x8011 batch was not journalled");
+                return refuse(e.code(PersistPhase::Append), None);
+            }
+            tracing::warn!(
+                from_generation = ?h.highest,
+                to_generation = next.generation,
+                unreadable_skipped = count,
+                "trust reprovision: node-root replaced the trust policy"
+            );
+        }
+        let generation = next.generation;
+        self.set_journal_trust(json.to_vec(), next.clone());
+        let view = trust_view((TrustSource::Journal, Some(next)))
+            .and_then(|(v, _)| serde_json::to_vec(&v).ok());
+        match view {
+            Some(body) => Reprovision::Done {
+                body,
+                tag: format!("\"{generation}\""),
+            },
+            // in force and journalled; only the view failed to render
+            None => refuse(err::ERR_INTERNAL, None),
+        }
     }
 
     pub(crate) fn with_builtin_trust(mut self, path: PathBuf) -> Self {
