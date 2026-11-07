@@ -28,8 +28,9 @@ use nv_stx_cp_014_xfs_store::lane::{
     segment_path,
 };
 use nv_stx_errors::{ErrorCode, pf};
+use nv_stx_format::crc32c::crc32c;
 use nv_stx_format::locator::{decode_locator, encode_locator};
-use nv_stx_format::record::{DecodeOptions, decode_record_prefix};
+use nv_stx_format::record::{DecodeOptions, TRAILER_LEN, decode_record_prefix};
 
 const SIZES: [usize; 7] = [0, 1, 4095, 4096, 4097, 1 << 20, (1 << 20) + 1];
 
@@ -262,6 +263,88 @@ fn flip(pool: &Pool, seg: &[u8; 16], at: u64) {
     b[0] ^= 0x40;
     f.seek(SeekFrom::Start(at)).unwrap();
     f.write_all(&b).unwrap();
+}
+
+/// Rewrites `len` bytes of the segment at `at` through `f`; returns the bytes as they were.
+fn rewrite(pool: &Pool, seg: &[u8; 16], at: u64, len: usize, f: impl FnOnce(&mut [u8])) -> Vec<u8> {
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(pool.file(&segment_path(&OWNER.allocation_id, seg)))
+        .unwrap();
+    let mut b = vec![0u8; len];
+    file.seek(SeekFrom::Start(at)).unwrap();
+    file.read_exact(&mut b).unwrap();
+    let before = b.clone();
+    f(&mut b);
+    file.seek(SeekFrom::Start(at)).unwrap();
+    file.write_all(&b).unwrap();
+    before
+}
+
+/// T2b (S6.9 follow-up; SEAM-04 §3.17 step 4, INV-PF-13): a window that ends the record checks the trailer, as a full
+/// read does, so a whole read in read-window pieces never releases its last piece with a bad trailer.
+/// - DENY: a damaged trailer (its own CRC), and a self-consistent trailer whose payload CRC differs from the block
+///   table, each refuse every read that ends at the record's end, the full read included; no byte is returned.
+/// - PRESERVE: windows that stop short of the end still read the right bytes; with the trailer restored, the end
+///   window reads again.
+#[test]
+fn t2b_a_window_that_ends_the_record_checks_the_trailer() {
+    let pool = Pool::new(&OWNER);
+    let seg = test_id(0x53, 1);
+    let (_lane, payloads, receipts) = write_sizes(&pool, seg);
+    let reader = SegmentReader::open(pool.fd(), &seg, &OWNER).unwrap();
+    let mut scratch = ReadScratch::default();
+    // the 1 MiB + 1 byte record: 257 blocks, the last one byte
+    let (r, p) = (&receipts[6], &payloads[6]);
+    let n = p.len() as u64;
+    let toff = r.locator.offset + u64::from(r.locator.span_len) - TRAILER_LEN as u64;
+    let mut read = |s: u64, len: usize| {
+        let mut out = vec![0xEEu8; len];
+        let res = reader.read_range(
+            &r.locator,
+            &r.record_id,
+            s,
+            &mut out,
+            &RawCodes,
+            &mut scratch,
+        );
+        (res, out)
+    };
+    let (res, out) = read(n - 1, 1);
+    res.unwrap();
+    assert_eq!(out[..], p[p.len() - 1..]);
+    type Damage = fn(&mut [u8]);
+    let damage: [(&str, Damage); 2] = [
+        ("own crc", |t| t[5] ^= 0x40),
+        ("payload crc", |t| {
+            t[36] ^= 0x01;
+            let own = crc32c(&t[..44]);
+            t[44..48].copy_from_slice(&own.to_le_bytes());
+        }),
+    ];
+    for (name, f) in damage {
+        let before = rewrite(&pool, &seg, toff, TRAILER_LEN, f);
+        let tail = (n - (1 << 19)) as usize;
+        for (s, len) in [(n - 1, 1usize), (1 << 19, tail), (0, p.len())] {
+            let (res, out) = read(s, len);
+            let e = res.unwrap_err();
+            assert_eq!(code(&e), pf::PF_CHECKSUM_MISMATCH, "{name}: {s}+{len}");
+            let untouched = out.iter().all(|b| *b == 0xEE);
+            assert!(untouched, "{name}: no byte for {s}+{len}");
+        }
+        for (s, len) in [(0u64, 4096usize), (4096, (1 << 20) - 4096)] {
+            let (res, out) = read(s, len);
+            res.unwrap();
+            let want = &p[s as usize..s as usize + len];
+            assert_eq!(out[..], *want, "{name}: {s}+{len}");
+        }
+        let restore = |t: &mut [u8]| t.copy_from_slice(&before);
+        rewrite(&pool, &seg, toff, TRAILER_LEN, restore);
+    }
+    let (res, out) = read(n - 1, 1);
+    res.unwrap();
+    assert_eq!(out[..], p[p.len() - 1..]);
 }
 
 #[test]
