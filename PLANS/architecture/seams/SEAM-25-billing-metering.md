@@ -136,7 +136,7 @@ crates/nv-stx-billing/              L1, #![forbid(unsafe_code)], no I/O, no asyn
   src/meter.rs                      MeterId, MeterOrdinal, MeterDefinition, AttributionRule, CorrectionPolicy
   src/catalogue.rs                  base meter catalogue v1 (generated from schemas/records/bil/meters.v1.toml)
   src/request_class.rs              RequestClass and the success rules (§3.7)
-  src/evidence.rs                   MeteringEvidence and its bodies (generated from metering-evidence.v1.proto)
+  src/evidence.rs                   MeteringEvidence and its bodies (hand-written to metering-evidence.v1.proto)
   src/producer.rs                   ProducerId/ProducerKind re-exports (SEAM-18), SeriesKey, MeterCounterSet,
                                     SealedCheckpoint
   src/ledger.rs                     interval arithmetic, level integration, dedup decisions, IntervalState,
@@ -164,6 +164,8 @@ Rules [PROPOSED]:
   workflows here [CP-023]; the kernel retains identity, limit reservations, publication and audit guards" (CPD §4
   L163) and "CP-023 keeps product/tenant administration and billing outside the small kernel" (MVP §23 L1708).
   CT-BIL-36 checks that `nv-stx-billing` has no such module.
+- `evidence.rs` conforms to `metering-evidence.v1.proto` (hand-written; the golden vectors from
+  `tools/fixture-ref/bil_evidence.py` are the oracle) (owner ruling, nv-stx3, review of #983).
 - `nv-stx-billing` depends only on `nv-stx-types`, `nv-stx-errors`, `nv-stx-telemetry` (a same-layer L1 edge
   that SEAM-01 §3.3 lists in its complete L1 same-layer allowlist and in `layers.toml` as
   `["nv-stx-billing", "nv-stx-telemetry"]`, and that SEAM-18 §3.3 lists as a same-layer consumer; the edge
@@ -472,7 +474,7 @@ operation without a class fails CT-BIL-05) [PROPOSED]. The v1 mapping covers all
 | `requests.write` | PutObject (20), CopyObject (25), PutObjectTagging (27), DeleteObjectTagging (28), CreateMultipartUpload (30), UploadPart (31), UploadPartCopy (32), CompleteMultipartUpload (33), PutObjectRetention (42), PutObjectLegalHold (44) |
 | `requests.list` | ListBuckets (1), ListObjectsV2 (10), ListObjects (11), ListObjectVersions (12), ListParts (35), ListMultipartUploads (36) |
 | `requests.delete` | DeleteObject (23), DeleteObjects (24; one request per call, not per key), AbortMultipartUpload (34) |
-| `requests.other` | CreateBucket (2), DeleteBucket (3), HeadBucket (4), GetBucketLocation (5), GetBucketVersioning (6), PutBucketVersioning (7), PutBucketPolicy (8), GetBucketPolicy (9), DeleteBucketPolicy (13), PutObjectLockConfiguration (40), GetObjectLockConfiguration (41), PutBucketLifecycleConfiguration (50), GetBucketLifecycleConfiguration (51), DeleteBucketLifecycle (52), PutBucketNotificationConfiguration (53), GetBucketNotificationConfiguration (54) |
+| `requests.other` | CreateBucket (2), DeleteBucket (3), HeadBucket (4), GetBucketLocation (5), GetBucketVersioning (6), PutBucketVersioning (7), PutBucketPolicy (8), GetBucketPolicy (9), DeleteBucketPolicy (13), PutObjectLockConfiguration (40), GetObjectLockConfiguration (41), PutBucketLifecycleConfiguration (50), GetBucketLifecycleConfiguration (51), DeleteBucketLifecycle (52), PutBucketNotificationConfiguration (53), GetBucketNotificationConfiguration (54), CreateTenantPrincipal (55; S1.14 task 3 pilot allocation) |
 
 Success and retry rules [PROPOSED unless marked]:
 
@@ -516,6 +518,11 @@ When metering is disabled for the deployment (§3.22.4), nothing is captured.
 | Bucket ownership transfer | `AttributionTransfer` (§3.21) | | | old → new owner |
 | Restore promotion (SEAM-24) | `MeteringBoundary` kind `Restored` (levels per OD-BIL-24) | | | owners after restore |
 | Quota reconciliation correction (SEAM-21 §3.9.2) | `ReconcileDelta` (drift) | `ReconcileDelta` (drift) | - | bucket owner |
+
+[PROPOSED] Each transition row gets a stable u32 code, never 0, append-only, starting VersionPublished = 1,
+NullVersionOverwrite = 2, then the remaining rows in table order (owner ruling, nv-stx3, review of #983). The
+kernel produces 1 and 2 today (`kernel::resources::metering::LifecycleTransition`); `nv_stx_billing::evidence`
+refuses transition 0, and the golden sample `lifecycle-delete-anonymous` carries 4 (version permanently deleted).
 
 Payload (`schemas/records/bil/metering-evidence.v1.proto`) [PROPOSED]:
 
@@ -1045,7 +1052,10 @@ pub fn canonical_result(r: &RatingResult) -> Vec<u8>;
    quantity is priced at the tier price of the version in force for that interval. `Volume` pricing takes the
    tier index k of the period total under the last segment's version; each segment's quantity is then priced at
    its own version's tier-k price, one line per (meter, segment, tier), and a version with fewer than k tiers
-   prices at its highest tier.
+   prices at its highest tier. When versions in one period price a meter in different tier modes, each segment
+   is priced in its own version's mode; `Volume` takes k under the last segment's version that prices the meter
+   `Volume`, and the tier position for `Graduated` segments is the cumulative priced quantity across all priced
+   segments.
 5. For each `(meter, segment, tier)` the engine forms the exact amount
    `Σ q × price.value / (base_units_per_pricing_unit × 10^price.scale)` as an `Exact` rational and applies the
    meter's `QuantityRounding` once to the summed quantity before pricing.
@@ -2007,4 +2017,7 @@ When this seam changes, the following change together in one commit or pull requ
 | 1.0 | 6 November 2026 | M0 freeze (operator decision 7b.2, 6 November 2026; WP-M0-23; `PLANS/implementation/M0-FREEZE-D20-BATCH.md`): the document as on main is the frozen 1.0 contract. The 18 open decide-by-M0 ODs of §12 take their recorded default as the interim contract (D20 batch, F51 form "Interim (M0 freeze, 6 November 2026): …"; the default text is unchanged). Header: schema paths not yet created move to the "Planned schemas" row; the Version and Status rows say frozen, no longer draft. No section, ID, code or default changed |
 | 1.0 | 7 November 2026 | Owner ruling (nv-stx3, 7 November 2026, XO-confirmed, #969): §3.16.2 steps 3 and 4 state how the allowance and Volume tiers behave across a plan-version boundary; no ID, code or wire change |
 | 1.0 | 7 November 2026 | §3.7 classifies the SEAM-07 bucket-policy operations PutBucketPolicy (8), GetBucketPolicy (9) and DeleteBucketPolicy (13) as `requests.other`, as `request-classes.v1.toml` and `nv-stx-billing::request_class` do since #963 (lane nv-stx; XO order of 7 November 2026); clarified in place at 1.0. No meter, ID or wire change |
+| 1.0 | 7 November 2026 | §3.16.2 step 4 states how a period whose versions price one meter in different tier modes is rated, as `rating-v1` does since #991 (owner text nv-stx3); clarified in place at 1.0, no engine, ID or wire change |
+| 1.0 | 7 November 2026 | Owner text from the review of #983 (nv-stx3): §3.8 gives each transition row a stable u32 code, never 0 and append-only, from VersionPublished = 1 and NullVersionOverwrite = 2 in table order, as the kernel and `nv_stx_billing::evidence` use them; §3.2 says `evidence.rs` is hand-written to `metering-evidence.v1.proto` with the `bil_evidence.py` golden vectors as the oracle; clarified in place at 1.0 |
+| 1.0 | 7 November 2026 | §3.7 classifies the SEAM-07 operation CreateTenantPrincipal (55; S1.14 task 3 pilot allocation) as `requests.other`, as #1020 built it (lane nv-stx5); clarified in place at 1.0. No meter, ID or wire change |
 <!-- nv-stx:seam-changelog end -->
