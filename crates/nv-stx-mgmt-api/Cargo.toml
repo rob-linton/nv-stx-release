@@ -7,6 +7,8 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+# L1 same-layer edge (layers.toml): the 0x0040 OperationRecord payload codec (`operation`, SEAM-17 operations)
+nv-stx-dcbor = { workspace = true }
 nv-stx-errors = { workspace = true, features = ["serde"] }  # L0; the SEAM-20 §3.21 Problem model (SEAM-17 §3.8)
 # ArtifactKind (SEAM-02 §3.7c), ArtifactDigest (§3.7b) and generations in UpgradePlanRequest (SEAM-17 §3.15)
 nv-stx-types = { workspace = true, features = ["serde"] }
