@@ -1,0 +1,1007 @@
+//! S6 B1 (D36 Stage 6; operator ruling q40 B, XO rulings of 7 November 2026): storage's version-head cache with lease
+//! invalidation. A repeat GET of an unchanged object is answered from this process's memory with no TSO and no TiKV
+//! read, while S3 read-after-write stays strong across storage nodes.
+//!
+//! **The rule (q40 B):** every writer revokes the lease inside its commit, so a cached answer never outlives a write it
+//! does not show, and a cached guard decision never outlives a revocation.
+//!
+//! - **Lease rows** (namespace family `0x1A`, the SEAM-03 §3.5 value header with the provisional schema
+//!   [`READ_LEASE_SCHEMA_ID`]; registered in B1b with the #1021 docs row): one row per leased record key, under that
+//!   record's own namespace header, listing holders `(node, token, revoked)`. A node holds one token per row, shared by
+//!   all its entries that read that record. Only the families a GET reads are leased ([`lease_key`]); a GET that read
+//!   any other key, or scanned, is never cached.
+//! - **Populate (holder):** only after a GET succeeded, one optimistic transaction re-reads exactly the keys that GET
+//!   read and caches them only if every value is the one the GET saw. A row that does not list this node's token
+//!   unrevoked gets a new token, written in the same transaction: a writer that commits one of those records after the
+//!   transaction's timestamp also writes its row, so the populate aborts. A row that already lists the token unrevoked
+//!   at that timestamp is read, not written: any writer after it marks the token revoked and waits. The holder serves
+//!   until `Instant` (taken before the transaction began) + [`LEASE_TTL`], never by a TSO time.
+//! - **Revoke (every writer):** `TikvTxn::apply` locks the lease row of every leased key it writes in the same locking
+//!   read as the write set (no extra round trip, the newest committed holders) and rewrites it in the same commit with
+//!   every holder marked revoked ([`revoke_row`]). If any listed holder (revoked or not) is another process, `commit`
+//!   returns only after [`WRITER_WAIT`] on the monotonic clock, measured after the commit returned (XO ruling (1):
+//!   clock-free and fail closed; a row carries no time). A second writer during that wait still sees the revoked
+//!   holder and waits too (pilot review H1). After its wait a writer removes the holders it waited out (XO ruling (1));
+//!   a holder removes its own on eviction, so a long-ago read never makes a later write wait.
+//! - **Renew:** a read-only check at a fresh timestamp that every row still lists the entry's token unrevoked.
+//! - **Serving:** an entry holds exactly the keys and values its GET read (S6.11 A's read log), keyed by the object,
+//!   carried guard set and range. The GET runs its whole read path over those values, so every §3.5, R9, guard and
+//!   capability check runs as before; a key outside the entry fails the GET closed and evicts the entry, never mixing
+//!   in a value read at another timestamp (SEAM-03 INV-MD-62).
+
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use nv_stx_errors::err;
+use nv_stx_metadata::authority::MdError;
+use nv_stx_metadata::error::MdCodecError;
+use nv_stx_metadata::key::{DomainClass, KEY_FORMAT_V1, read_header};
+use nv_stx_metadata::value::{ValueHeader, ValueProtection, decode_value, encode_value};
+use tikv_client::{CheckLevel, TimestampExt, TransactionOptions};
+
+use crate::authority::{TikvAuthority, map_client_error};
+use crate::lb_adapter::LoggedRead;
+
+/// The lease row family (namespace domain).
+pub const FAMILY_READ_LEASE: u8 = 0x1A;
+/// The row's provisional `schema_id` (SEAM-03 §3.5; reserved with nv-stx5, registered with its R-rule and fixtures in
+/// B1b after the #1021 docs row).
+pub const READ_LEASE_SCHEMA_ID: u16 = 0x0313;
+/// How long a holder serves an entry after the populate or renew check that began at `Instant`.
+pub const LEASE_TTL: Duration = Duration::from_secs(2);
+/// How long a writer that revoked another process's lease waits after its commit returned: the TTL plus 1/8 for
+/// monotonic-clock rate differences between hosts, plus 50 ms.
+pub const WRITER_WAIT: Duration = Duration::from_millis(2_300);
+/// Holders one lease row lists at most (revoked ones included); a populate that would exceed it caches nothing.
+pub const MAX_HOLDERS: usize = 16;
+/// An entry is read again from TiKV after this age even while it is renewed (bounds the age of its timestamp).
+pub const ENTRY_MAX_AGE: Duration = Duration::from_secs(60);
+/// The bytes all entries of one process may take (keys and values).
+pub const CACHE_BUDGET_BYTES: usize = 64 << 20;
+/// The keeper's tick (populates, renewals, releases).
+pub const KEEPER_TICK: Duration = Duration::from_millis(100);
+/// The largest stored row value: the §3.5 header plus a full holder list.
+pub(crate) const ROW_VALUE_MAX: usize = 512;
+
+/// `[KEY_FORMAT_V1, domain, tenant16, namespace16]`: the family byte follows.
+const NS_HEADER: usize = 34;
+/// The families a GET reads and a writer revokes: BucketRecord, PolicyStripe (stripes and mirrors), PolicyDocument,
+/// S3Credential, ObjectHead, ObjectVersion, ManifestPage, RecordDirectory, S3CredentialById, ProcessingState.
+const LEASED: [u8; 10] = [0x03, 0x05, 0x06, 0x08, 0x10, 0x11, 0x20, 0x22, 0x45, 0x81];
+const PENDING_MAX: usize = 1_024;
+const DEAD_MAX: usize = 4_096;
+/// A GET's read log waits this long for its success confirmation (or the reverse), then is dropped.
+const CONFIRM_WINDOW: Duration = Duration::from_secs(2);
+/// One tick's populates stop after this (the rest wait for the next tick), so the renewals of the following tick are
+/// never starved past an entry's TTL by a long run of populates.
+const POPULATE_BUDGET: Duration = Duration::from_millis(250);
+const ROW_VERSION: u8 = 1;
+const HOLDER_LEN: usize = 25;
+
+/// The lease row of `key`, or `None` when `key` is not a namespace key of a leased family.
+#[must_use]
+pub fn lease_key(key: &[u8]) -> Option<Vec<u8>> {
+    if key.len() <= NS_HEADER
+        || key[0] != KEY_FORMAT_V1
+        || key[1] != DomainClass::Namespace.byte()
+        || !LEASED.contains(&key[NS_HEADER])
+    {
+        return None;
+    }
+    let mut k = Vec::with_capacity(key.len() + 1);
+    k.extend_from_slice(&key[..NS_HEADER]);
+    k.push(FAMILY_READ_LEASE);
+    k.extend_from_slice(&key[NS_HEADER..]);
+    Some(k)
+}
+
+/// One holder of a lease row: a storage process's token for the row, and whether a writer revoked it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Holder {
+    pub(crate) node: [u8; 16],
+    pub(crate) token: u64,
+    pub(crate) revoked: bool,
+}
+
+impl Holder {
+    fn is(&self, node: [u8; 16], token: u64) -> bool {
+        self.node == node && self.token == token
+    }
+}
+
+/// A row's holders from its stored value: the standard §3.5 header (the key's domain and family, owner stamp,
+/// `value_protection` none, CRC) around the body. `None` for anything malformed (which a writer treats as a foreign
+/// holder: fail closed).
+pub(crate) fn decode_row(row_key: &[u8], value: &[u8]) -> Option<Vec<Holder>> {
+    let (kh, _) = read_header(row_key).ok()?;
+    let v = decode_value(&kh, value, &[]).ok()?;
+    if v.header.family != FAMILY_READ_LEASE
+        || v.header.schema_id != READ_LEASE_SCHEMA_ID
+        || v.header.protection != ValueProtection::None
+    {
+        return None;
+    }
+    decode_body(&v.body)
+}
+
+/// The stored value of a row listing `holders`.
+///
+/// # Errors
+/// `MD_VALUE_MALFORMED` for a key that is not a namespace key.
+pub(crate) fn encode_row(row_key: &[u8], holders: &[Holder]) -> Result<Vec<u8>, MdError> {
+    let (kh, _) = read_header(row_key)?;
+    let (Some(owner_tenant), Some(owner_namespace)) = (kh.tenant, kh.namespace) else {
+        return Err(MdCodecError::ValueMalformed("a lease row outside a namespace").into());
+    };
+    let header = ValueHeader {
+        domain: kh.domain,
+        family: kh.family,
+        protection: ValueProtection::None,
+        schema_id: READ_LEASE_SCHEMA_ID,
+        schema_version: 1,
+        flags: 0,
+        owner_tenant,
+        owner_namespace,
+        record_revision: 1,
+        required_caps: Vec::new(),
+        ext: Vec::new(),
+    };
+    Ok(encode_value(&kh, &header, &encode_body(holders))?)
+}
+
+fn decode_body(b: &[u8]) -> Option<Vec<Holder>> {
+    let (&v, rest) = b.split_first()?;
+    let (&n, rest) = rest.split_first()?;
+    if v != ROW_VERSION || usize::from(n) > MAX_HOLDERS || rest.len() != usize::from(n) * HOLDER_LEN
+    {
+        return None;
+    }
+    let (chunks, tail) = rest.as_chunks::<HOLDER_LEN>();
+    if !tail.is_empty() {
+        return None;
+    }
+    chunks
+        .iter()
+        .map(|c| {
+            let node: [u8; 16] = c[..16].try_into().ok()?;
+            let token = u64::from_be_bytes(c[16..24].try_into().ok()?);
+            let revoked = match c[24] {
+                0 => false,
+                1 => true,
+                _ => return None,
+            };
+            (token != 0).then_some(Holder {
+                node,
+                token,
+                revoked,
+            })
+        })
+        .collect()
+}
+
+fn encode_body(holders: &[Holder]) -> Vec<u8> {
+    let mut b = Vec::with_capacity(2 + holders.len() * HOLDER_LEN);
+    b.push(ROW_VERSION);
+    b.push(u8::try_from(holders.len()).unwrap_or(u8::MAX));
+    for h in holders {
+        b.extend_from_slice(&h.node);
+        b.extend_from_slice(&h.token.to_be_bytes());
+        b.push(u8::from(h.revoked));
+    }
+    b
+}
+
+/// What a writer does to one lease row it read under its lock.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct RowRevoke {
+    /// The row's new value: every holder kept and marked revoked; `None` deletes the row (no holder, or unreadable).
+    /// Either is a write of the row, so a populate that read before it conflicts.
+    pub(crate) value: Option<Vec<u8>>,
+    /// The writer must wait out a lease: a holder (revoked or not) that is not `me`, or an unreadable row.
+    pub(crate) wait: bool,
+    /// The other processes' holders it waits out, removed from the row after the wait.
+    pub(crate) waited: Vec<Holder>,
+}
+
+/// A writer's revoke of the row at `row_key`, read as `value` (`None` = no row). Rows carry no time, so nothing here
+/// reads a clock. A holder stays listed (revoked) until it is waited out or released, so a second writer during the
+/// first one's wait still waits.
+pub(crate) fn revoke_row(row_key: &[u8], value: Option<&[u8]>, me: Option<[u8; 16]>) -> RowRevoke {
+    let Some(v) = value else {
+        return RowRevoke {
+            value: None,
+            wait: false,
+            waited: Vec::new(),
+        };
+    };
+    let Some(holders) = decode_row(row_key, v) else {
+        // fail closed: an unreadable row may list anyone; it is rewritten as no row
+        return RowRevoke {
+            value: None,
+            wait: true,
+            waited: Vec::new(),
+        };
+    };
+    let waited: Vec<Holder> = holders
+        .iter()
+        .copied()
+        .filter(|h| Some(h.node) != me)
+        .collect();
+    let revoked: Vec<Holder> = holders
+        .iter()
+        .map(|h| Holder {
+            revoked: true,
+            ..*h
+        })
+        .collect();
+    let value = if revoked.is_empty() {
+        None
+    } else {
+        encode_row(row_key, &revoked).ok()
+    };
+    RowRevoke {
+        // a row that cannot be re-encoded is deleted, and the wait still covers its holders
+        wait: !waited.is_empty() || (value.is_none() && !revoked.is_empty()),
+        value,
+        waited,
+    }
+}
+
+/// Whether the row at `row_key` (`None` = no row) lists `node`'s `token` unrevoked.
+pub(crate) fn holds(row_key: &[u8], value: Option<&[u8]>, node: [u8; 16], token: u64) -> bool {
+    value
+        .and_then(|v| decode_row(row_key, v))
+        .is_some_and(|hs| hs.iter().any(|h| h.is(node, token) && !h.revoked))
+}
+
+/// What a writer's commit owes the read leases of the keys it wrote (built in `apply`, settled after the commit).
+#[derive(Debug, Default)]
+pub(crate) struct Revoke {
+    /// The leased record keys written (this process's entries holding any of them are evicted).
+    pub(crate) written: Vec<Vec<u8>>,
+    /// Another process may be serving one of them: wait [`WRITER_WAIT`] before `commit` returns.
+    pub(crate) wait: bool,
+    /// The rows and the other processes' holders waited out, removed after the wait.
+    pub(crate) waited: Vec<(Vec<u8>, Vec<Holder>)>,
+}
+
+/// Settles `r` after the commit returned (whatever it returned: an ambiguous commit may have committed): evicts this
+/// process's entries, waits out another process's lease on the monotonic clock, then removes the holders it waited
+/// out (best effort: a failure only makes a later write wait once more).
+pub(crate) async fn settle(r: Revoke, authority: Option<&TikvAuthority>, wait: Duration) {
+    if let Some(l) = authority.and_then(TikvAuthority::read_leases) {
+        l.evict_written(&r.written);
+    }
+    if r.wait {
+        tokio::time::sleep(wait).await;
+        if let Some(a) = authority
+            && !r.waited.is_empty()
+            && let Err(e) = a.remove_waited(r.waited).await
+        {
+            tracing::debug!(code = %e.code(), "cp-019: waited-out lease holders not removed (a later write may wait once)");
+        }
+    }
+}
+
+/// The values one entry answers with, at the timestamp its populate read them.
+#[derive(Debug)]
+pub struct LeasedValues {
+    #[cfg_attr(not(feature = "bed-config-source"), allow(dead_code))]
+    pub(crate) ts: u64,
+    pub(crate) map: HashMap<Vec<u8>, Option<Vec<u8>>>,
+}
+
+#[derive(Debug)]
+struct Entry {
+    values: Arc<LeasedValues>,
+    /// the `(row, token)` pairs this entry is held under
+    rows: Vec<(Vec<u8>, u64)>,
+    valid_until: Instant,
+    born: Instant,
+    hit: bool,
+    bytes: usize,
+}
+
+/// A lease row and one of this node's tokens on it.
+type RowToken = (Vec<u8>, u64);
+
+/// This node's token on one row and the entries that hold it.
+#[derive(Debug)]
+struct RowHold {
+    token: u64,
+    refs: usize,
+}
+
+#[derive(Debug, Default)]
+struct Cache {
+    entries: HashMap<Vec<u8>, Entry>,
+    /// record key → the entries holding it
+    by_key: HashMap<Vec<u8>, HashSet<Vec<u8>>>,
+    /// row → this node's current token on it
+    rows: HashMap<Vec<u8>, RowHold>,
+    bytes: usize,
+    /// bumped by every local write's eviction: a populate that began before it inserts nothing
+    epoch: u64,
+    /// `(row, token)` holders of this node to take out of their rows
+    dead: Vec<(Vec<u8>, u64)>,
+}
+
+impl Cache {
+    fn remove(&mut self, entry_key: &[u8]) {
+        let Some(e) = self.entries.remove(entry_key) else {
+            return;
+        };
+        self.bytes = self.bytes.saturating_sub(e.bytes);
+        for k in e.values.map.keys() {
+            if let Some(set) = self.by_key.get_mut(k) {
+                set.remove(entry_key);
+                if set.is_empty() {
+                    self.by_key.remove(k);
+                }
+            }
+        }
+        for (row, tok) in e.rows {
+            let gone = match self.rows.get_mut(&row) {
+                Some(h) if h.token == tok => {
+                    h.refs = h.refs.saturating_sub(1);
+                    h.refs == 0
+                }
+                _ => false,
+            };
+            if gone {
+                self.rows.remove(&row);
+                self.push_dead(row, tok);
+            }
+        }
+    }
+
+    /// `(row, tok)` is no longer valid (revoked or gone): every entry held under it goes, and the holder is released.
+    fn forget(&mut self, row: &[u8], tok: u64) {
+        let users: Vec<Vec<u8>> = self
+            .entries
+            .iter()
+            .filter(|(_, e)| e.rows.iter().any(|(r, t)| r == row && *t == tok))
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in users {
+            self.remove(&k);
+        }
+        if self.rows.get(row).is_some_and(|h| h.token == tok) {
+            self.rows.remove(row);
+            self.push_dead(row.to_vec(), tok);
+        }
+    }
+
+    fn push_dead(&mut self, row: Vec<u8>, tok: u64) {
+        if self.dead.len() < DEAD_MAX {
+            self.dead.push((row, tok));
+        }
+    }
+}
+
+/// A populate a GET asked for.
+#[derive(Debug)]
+struct Pending {
+    entry: Vec<u8>,
+    reads: Vec<LoggedRead>,
+    epoch: u64,
+    confirmed: bool,
+    at: Instant,
+}
+
+#[derive(Debug, Default)]
+struct Queue {
+    pending: Vec<Pending>,
+    /// GETs confirmed before their read log arrived
+    early: HashMap<Vec<u8>, Instant>,
+}
+
+/// One storage process's read leases and cached entries.
+#[derive(Debug)]
+pub struct ReadLeases {
+    node: [u8; 16],
+    ttl: Duration,
+    cache: Mutex<Cache>,
+    queue: Mutex<Queue>,
+}
+
+/// The cache key of a GET: the object head key (its namespace header first, so an entry is only ever found under the
+/// asking namespace) and the request's shape (carried guard set and range), length-prefixed.
+#[must_use]
+pub fn entry_key(head_key: &[u8], shape: &[u8]) -> Vec<u8> {
+    let mut k = Vec::with_capacity(head_key.len() + shape.len() + 4);
+    k.extend_from_slice(
+        &u32::try_from(head_key.len())
+            .unwrap_or(u32::MAX)
+            .to_be_bytes(),
+    );
+    k.extend_from_slice(head_key);
+    k.extend_from_slice(shape);
+    k
+}
+
+fn random_bytes<const N: usize>() -> Result<[u8; N], MdError> {
+    use aws_lc_rs::rand::{SecureRandom, SystemRandom};
+    let mut b = [0u8; N];
+    SystemRandom::new()
+        .fill(&mut b)
+        .map_err(|_| nv_stx_errors::NvStxError::builder(err::ERR_INTERNAL).build())?;
+    Ok(b)
+}
+
+fn token() -> Result<u64, MdError> {
+    loop {
+        let t = u64::from_be_bytes(random_bytes::<8>()?);
+        if t != 0 {
+            return Ok(t);
+        }
+    }
+}
+
+impl ReadLeases {
+    /// A process's leases with a fresh random node identity.
+    ///
+    /// # Errors
+    /// `ERR_INTERNAL` when the OS RNG fails.
+    pub fn new() -> Result<Self, MdError> {
+        Ok(Self::with_node(random_bytes::<16>()?, LEASE_TTL))
+    }
+
+    pub(crate) fn with_node(node: [u8; 16], ttl: Duration) -> Self {
+        Self {
+            node,
+            ttl,
+            cache: Mutex::new(Cache::default()),
+            queue: Mutex::new(Queue::default()),
+        }
+    }
+
+    pub(crate) fn node(&self) -> [u8; 16] {
+        self.node
+    }
+
+    fn live(e: &Entry, now: Instant) -> bool {
+        now < e.valid_until && now.duration_since(e.born) < ENTRY_MAX_AGE
+    }
+
+    /// The values of a live entry for `entry_key` (and marks it used, so the keeper renews it).
+    pub fn lookup(&self, entry_key: &[u8]) -> Option<Arc<LeasedValues>> {
+        let now = Instant::now();
+        let mut c = self.cache.lock().ok()?;
+        let e = c.entries.get_mut(entry_key)?;
+        if !Self::live(e, now) {
+            return None;
+        }
+        e.hit = true;
+        Some(Arc::clone(&e.values))
+    }
+
+    fn contains_live(&self, entry_key: &[u8]) -> bool {
+        let now = Instant::now();
+        self.cache
+            .lock()
+            .is_ok_and(|c| c.entries.get(entry_key).is_some_and(|e| Self::live(e, now)))
+    }
+
+    /// A GET read `reads` for `entry_key`; the keeper populates the entry once the GET is also confirmed (pilot review
+    /// M2: a refused or failed GET never leaves a partial entry). Every key must be leasable.
+    pub fn want(&self, entry_key: Vec<u8>, reads: Vec<LoggedRead>) {
+        if reads.is_empty() || reads.iter().any(|(k, _)| lease_key(k).is_none()) {
+            return;
+        }
+        let Ok(epoch) = self.cache.lock().map(|c| c.epoch) else {
+            return;
+        };
+        let Ok(mut q) = self.queue.lock() else {
+            return;
+        };
+        let confirmed = q.early.remove(&entry_key).is_some();
+        if q.pending.len() < PENDING_MAX && !q.pending.iter().any(|p| p.entry == entry_key) {
+            q.pending.push(Pending {
+                entry: entry_key,
+                reads,
+                epoch,
+                confirmed,
+                at: Instant::now(),
+            });
+        }
+    }
+
+    /// The GET of `entry_key` completed successfully (every byte sent).
+    pub fn confirm(&self, entry_key: Vec<u8>) {
+        let Ok(mut q) = self.queue.lock() else {
+            return;
+        };
+        if let Some(p) = q.pending.iter_mut().find(|p| p.entry == entry_key) {
+            p.confirmed = true;
+        } else if q.early.len() < PENDING_MAX {
+            q.early.insert(entry_key, Instant::now());
+        }
+    }
+
+    /// A local write committed `written`: every entry holding one of them goes, and any populate in flight inserts
+    /// nothing.
+    pub(crate) fn evict_written(&self, written: &[Vec<u8>]) {
+        let Ok(mut c) = self.cache.lock() else {
+            return;
+        };
+        c.epoch = c.epoch.wrapping_add(1);
+        let hit: HashSet<Vec<u8>> = written
+            .iter()
+            .filter_map(|k| c.by_key.get(k))
+            .flat_map(|s| s.iter().cloned())
+            .collect();
+        for e in hit {
+            c.remove(&e);
+        }
+    }
+
+    /// The GET read a key outside the entry: it is gone (fail closed; the next GET reads TiKV).
+    pub(crate) fn evict(&self, entry_key: &[u8]) {
+        if let Ok(mut c) = self.cache.lock() {
+            c.remove(entry_key);
+        }
+    }
+
+    /// This node's current token on each of `rows` (none where it holds none).
+    fn tokens(&self, rows: &[Vec<u8>]) -> HashMap<Vec<u8>, u64> {
+        self.cache
+            .lock()
+            .map(|c| {
+                rows.iter()
+                    .filter_map(|r| c.rows.get(r).map(|h| (r.clone(), h.token)))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Inserts a populated entry held under `held` (`(row, token)`), of which `fresh` were written by this populate.
+    fn insert(
+        &self,
+        entry_key: Vec<u8>,
+        values: LeasedValues,
+        held: Vec<(Vec<u8>, u64)>,
+        fresh: &[(Vec<u8>, u64)],
+        t0: Instant,
+        epoch: u64,
+    ) -> bool {
+        let bytes = values
+            .map
+            .iter()
+            .map(|(k, v)| k.len() + v.as_ref().map_or(0, Vec::len) + 48)
+            .sum::<usize>()
+            + entry_key.len()
+            + 96;
+        let Ok(mut c) = self.cache.lock() else {
+            return false;
+        };
+        let reused_current = held
+            .iter()
+            .filter(|p| !fresh.contains(p))
+            .all(|(r, t)| c.rows.get(r).is_some_and(|h| h.token == *t));
+        if c.epoch != epoch || bytes > CACHE_BUDGET_BYTES || !reused_current {
+            for (r, t) in fresh {
+                c.push_dead(r.clone(), *t);
+            }
+            return false;
+        }
+        // this entry's references first (pilot review of B1c, MED 1): nothing below (a forgotten old token, the entry
+        // this one replaces, or an eviction) may release a row the new entry holds, or the entry would be served under
+        // a token no longer listed, and a writer on another node would not wait for it
+        for (r, _) in held.iter().filter(|p| !fresh.contains(p)) {
+            if let Some(h) = c.rows.get_mut(r) {
+                h.refs += 1;
+            }
+        }
+        for (r, t) in fresh {
+            // the row no longer listed this node's old token unrevoked: entries held under it go
+            if let Some(old) = c.rows.get(r).map(|h| h.token) {
+                c.forget(r, old);
+            }
+            c.rows.insert(r.clone(), RowHold { token: *t, refs: 1 });
+        }
+        c.remove(&entry_key);
+        // bounded memory: evict arbitrary entries until the new one fits (their holders are released)
+        while c.bytes + bytes > CACHE_BUDGET_BYTES {
+            let Some(k) = c.entries.keys().next().cloned() else {
+                break;
+            };
+            c.remove(&k);
+        }
+        for k in values.map.keys() {
+            c.by_key
+                .entry(k.clone())
+                .or_default()
+                .insert(entry_key.clone());
+        }
+        c.bytes += bytes;
+        c.entries.insert(
+            entry_key,
+            Entry {
+                values: Arc::new(values),
+                rows: held,
+                valid_until: t0 + self.ttl,
+                born: t0,
+                hit: false,
+                bytes,
+            },
+        );
+        true
+    }
+
+    /// Expired or too-old entries go (their holders are released when no entry holds them).
+    fn expire(&self, now: Instant) {
+        let Ok(mut c) = self.cache.lock() else {
+            return;
+        };
+        let gone: Vec<Vec<u8>> = c
+            .entries
+            .iter()
+            .filter(|(_, e)| !Self::live(e, now))
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in gone {
+            c.remove(&k);
+        }
+    }
+
+    /// Entries used since their last check and within half a TTL of expiry, and the `(row, token)` pairs they need.
+    fn due(&self, now: Instant) -> (Vec<Vec<u8>>, Vec<RowToken>) {
+        let Ok(c) = self.cache.lock() else {
+            return (Vec::new(), Vec::new());
+        };
+        let due: Vec<(&Vec<u8>, &Entry)> = c
+            .entries
+            .iter()
+            .filter(|(_, e)| e.hit && e.valid_until.saturating_duration_since(now) <= self.ttl / 2)
+            .collect();
+        let mut pairs: Vec<(Vec<u8>, u64)> = due
+            .iter()
+            .flat_map(|(_, e)| e.rows.iter().cloned())
+            .collect();
+        pairs.sort();
+        pairs.dedup();
+        (due.into_iter().map(|(k, _)| k.clone()).collect(), pairs)
+    }
+
+    /// The renew check at `t1` found `lost` no longer held: their entries go; the rest of `due` are renewed.
+    fn renewed(&self, due: &[Vec<u8>], lost: &[(Vec<u8>, u64)], t1: Instant) {
+        let Ok(mut c) = self.cache.lock() else {
+            return;
+        };
+        for (r, t) in lost {
+            c.forget(r, *t);
+        }
+        for k in due {
+            if let Some(e) = c.entries.get_mut(k) {
+                e.valid_until = t1 + self.ttl;
+                e.hit = false;
+            }
+        }
+    }
+
+    /// The populates ready to run (confirmed); unconfirmed logs and early confirmations past the window are dropped.
+    fn take_pending(&self) -> Vec<Pending> {
+        let now = Instant::now();
+        let Ok(mut q) = self.queue.lock() else {
+            return Vec::new();
+        };
+        q.early
+            .retain(|_, at| now.duration_since(*at) < CONFIRM_WINDOW);
+        let (ready, wait): (Vec<Pending>, Vec<Pending>) = core::mem::take(&mut q.pending)
+            .into_iter()
+            .partition(|p| p.confirmed);
+        q.pending = wait
+            .into_iter()
+            .filter(|p| now.duration_since(p.at) < CONFIRM_WINDOW)
+            .collect();
+        ready
+    }
+
+    /// Confirmed populates a tick had no time for: they run first next tick (their values are re-read and compared then).
+    fn defer(&self, rest: Vec<Pending>) {
+        if rest.is_empty() {
+            return;
+        }
+        let Ok(mut q) = self.queue.lock() else {
+            return;
+        };
+        let mut ahead = rest;
+        ahead.truncate(PENDING_MAX);
+        let queued: Vec<Pending> = core::mem::take(&mut q.pending)
+            .into_iter()
+            .filter(|w| !ahead.iter().any(|p| p.entry == w.entry))
+            .take(PENDING_MAX - ahead.len())
+            .collect();
+        ahead.extend(queued);
+        q.pending = ahead;
+    }
+
+    fn take_dead(&self) -> Vec<(Vec<u8>, u64)> {
+        self.cache
+            .lock()
+            .map(|mut c| core::mem::take(&mut c.dead))
+            .unwrap_or_default()
+    }
+
+    fn requeue_dead(&self, dead: Vec<(Vec<u8>, u64)>) {
+        if let Ok(mut c) = self.cache.lock() {
+            for (r, t) in dead {
+                c.push_dead(r, t);
+            }
+        }
+    }
+
+    /// Entries held (tests).
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.cache.lock().map(|c| c.entries.len()).unwrap_or(0)
+    }
+}
+
+fn optimistic() -> TransactionOptions {
+    // a dropped lease transaction is logged, never a panic in the storage process
+    TransactionOptions::new_optimistic().drop_check(CheckLevel::Warn)
+}
+
+fn read_only() -> TransactionOptions {
+    TransactionOptions::new_optimistic()
+        .read_only()
+        .drop_check(CheckLevel::Warn)
+}
+
+/// Rewrites each row of `rows` with `edit` applied to its holders (an emptied row is deleted), in one optimistic
+/// transaction.
+async fn edit_rows(
+    authority: &TikvAuthority,
+    rows: Vec<Vec<u8>>,
+    edit: impl Fn(&[u8], &mut Vec<Holder>),
+) -> Result<(), MdError> {
+    let mut txn = authority
+        .client()
+        .begin_with_options(optimistic())
+        .await
+        .map_err(|e| map_client_error(&e, None))?;
+    let got: Vec<(Vec<u8>, Vec<u8>)> = match txn.batch_get(rows).await {
+        Ok(it) => it
+            .map(|tikv_client::KvPair(k, v)| (Vec::<u8>::from(k), v))
+            .collect(),
+        Err(e) => {
+            let _ = txn.rollback().await;
+            return Err(map_client_error(&e, None));
+        }
+    };
+    for (row, bytes) in got {
+        let Some(mut hs) = decode_row(&row, &bytes) else {
+            continue;
+        };
+        let n = hs.clone();
+        edit(&row, &mut hs);
+        if hs == n {
+            continue;
+        }
+        let r = if hs.is_empty() {
+            txn.delete(row).await
+        } else {
+            match encode_row(&row, &hs) {
+                Ok(v) => txn.put(row, v).await,
+                Err(_) => continue,
+            }
+        };
+        if let Err(e) = r {
+            let _ = txn.rollback().await;
+            return Err(map_client_error(&e, None));
+        }
+    }
+    txn.commit()
+        .await
+        .map(|_| ())
+        .map_err(|e| map_client_error(&e, None))
+}
+
+impl TikvAuthority {
+    /// One keeper tick for this authority's read leases: expire, populate confirmed GETs, renew used entries, release
+    /// dropped holders. Every failure only means less caching; none is an error of any request.
+    pub async fn keep_read_leases(&self) {
+        let Some(leases) = self.read_leases() else {
+            return;
+        };
+        let start = Instant::now();
+        leases.expire(start);
+        // renewals first: a long run of populates never lets a used entry lapse
+        let (renewed, lost) = match self.renew(leases).await {
+            Ok(n) => n,
+            Err(e) => {
+                tracing::debug!(code = %e.code(), "cp-019: a read-lease renewal failed (entries expire)");
+                (0, 0)
+            }
+        };
+        let ready = leases.take_pending();
+        let n_ready = ready.len();
+        let (mut cached, mut refused, mut failed) = (0usize, 0usize, 0usize);
+        let mut rest = Vec::new();
+        for p in ready {
+            if start.elapsed() >= POPULATE_BUDGET {
+                rest.push(p);
+                continue;
+            }
+            if leases.contains_live(&p.entry) {
+                continue;
+            }
+            match self.populate(leases, p).await {
+                Ok(true) => cached += 1,
+                Ok(false) => refused += 1,
+                Err(e) => {
+                    failed += 1;
+                    tracing::debug!(code = %e.code(), "cp-019: a read-lease populate failed (nothing cached)");
+                }
+            }
+        }
+        let deferred = rest.len();
+        leases.defer(rest);
+        let took = start.elapsed();
+        if took >= LEASE_TTL / 4 {
+            tracing::warn!(
+                took_ms = u64::try_from(took.as_millis()).unwrap_or(u64::MAX),
+                renewed,
+                lost,
+                ready = n_ready,
+                cached,
+                refused,
+                failed,
+                deferred,
+                "cp-019: a slow read-lease keeper tick (entries may lapse before renewal)"
+            );
+        }
+        let dead = leases.take_dead();
+        if !dead.is_empty() {
+            let me = leases.node();
+            let mut rows: Vec<Vec<u8>> = dead.iter().map(|(r, _)| r.clone()).collect();
+            rows.sort();
+            rows.dedup();
+            let gone = dead.clone();
+            let r = edit_rows(self, rows, |row, hs| {
+                hs.retain(|h| !gone.iter().any(|(r, t)| r == row && h.is(me, *t)));
+            })
+            .await;
+            if let Err(e) = r {
+                // pilot review M3: a conflicted release is retried next tick, never lost
+                leases.requeue_dead(dead);
+                tracing::debug!(code = %e.code(), "cp-019: a read-lease release failed (retried)");
+            }
+        }
+    }
+
+    /// Removes, after a writer's wait, the other processes' holders it waited out (exactly those, and only while still
+    /// revoked: their leases ran out before the wait did, and no renewal accepts a revoked holder).
+    pub(crate) async fn remove_waited(
+        &self,
+        waited: Vec<(Vec<u8>, Vec<Holder>)>,
+    ) -> Result<(), MdError> {
+        let rows: Vec<Vec<u8>> = waited.iter().map(|(r, _)| r.clone()).collect();
+        edit_rows(self, rows, |row, hs| {
+            if let Some((_, w)) = waited.iter().find(|(r, _)| r == row) {
+                hs.retain(|h| !(h.revoked && w.iter().any(|x| h.is(x.node, x.token))));
+            }
+        })
+        .await
+    }
+
+    async fn populate(&self, leases: &ReadLeases, p: Pending) -> Result<bool, MdError> {
+        let rows: Vec<Vec<u8>> = p.reads.iter().filter_map(|(k, _)| lease_key(k)).collect();
+        if rows.len() != p.reads.len() {
+            return Ok(false);
+        }
+        let mine = leases.tokens(&rows);
+        let me = leases.node();
+        let t0 = Instant::now();
+        let mut txn = self
+            .client()
+            .begin_with_options(optimistic())
+            .await
+            .map_err(|e| map_client_error(&e, None))?;
+        let ts = txn.start_timestamp().version();
+        let mut all: Vec<Vec<u8>> = p.reads.iter().map(|(k, _)| k.clone()).collect();
+        all.extend(rows.iter().cloned());
+        let got: HashMap<Vec<u8>, Vec<u8>> = match txn.batch_get(all).await {
+            Ok(it) => it
+                .map(|tikv_client::KvPair(k, v)| (Vec::<u8>::from(k), v))
+                .collect(),
+            Err(e) => {
+                let _ = txn.rollback().await;
+                return Err(map_client_error(&e, None));
+            }
+        };
+        // pilot review M2: cache only what the GET itself read (the object may have changed since)
+        if p.reads.iter().any(|(k, v)| got.get(k) != v.as_ref()) {
+            let _ = txn.rollback().await;
+            return Ok(false);
+        }
+        let mut held = Vec::with_capacity(rows.len());
+        let mut fresh = Vec::new();
+        for row in &rows {
+            let mut holders = match got.get(row).map(|b| decode_row(row, b)) {
+                None => Vec::new(),
+                Some(Some(h)) => h,
+                Some(None) => {
+                    let _ = txn.rollback().await;
+                    return Ok(false);
+                }
+            };
+            // pilot review M3: this node's one token on the row, read (not written) while it is listed unrevoked
+            if let Some(t) = mine.get(row)
+                && holders.iter().any(|h| h.is(me, *t) && !h.revoked)
+            {
+                held.push((row.clone(), *t));
+                continue;
+            }
+            if holders.len() >= MAX_HOLDERS {
+                let _ = txn.rollback().await;
+                return Ok(false);
+            }
+            let t = token()?;
+            holders.push(Holder {
+                node: me,
+                token: t,
+                revoked: false,
+            });
+            let value = match encode_row(row, &holders) {
+                Ok(v) => v,
+                Err(e) => {
+                    let _ = txn.rollback().await;
+                    return Err(e);
+                }
+            };
+            if let Err(e) = txn.put(row.clone(), value).await {
+                let _ = txn.rollback().await;
+                return Err(map_client_error(&e, None));
+            }
+            held.push((row.clone(), t));
+            fresh.push((row.clone(), t));
+        }
+        // a write committed to any of these records after `ts` wrote its row too: a fresh token's put then conflicts,
+        // and a read-only row's token is revoked by it (and the writer waits)
+        if let Err(e) = txn.commit().await {
+            leases.requeue_dead(fresh);
+            return Err(map_client_error(&e, None));
+        }
+        let map = p.reads.into_iter().collect();
+        Ok(leases.insert(p.entry, LeasedValues { ts, map }, held, &fresh, t0, p.epoch))
+    }
+
+    /// Renews the used entries near expiry; returns how many were due and how many `(row, token)` pairs were lost.
+    async fn renew(&self, leases: &ReadLeases) -> Result<(usize, usize), MdError> {
+        let (due, pairs) = leases.due(Instant::now());
+        if due.is_empty() {
+            return Ok((0, 0));
+        }
+        // before the timestamp: a writer that commits after it reads the row and waits from its own later commit
+        let t1 = Instant::now();
+        let ts = self
+            .client()
+            .current_timestamp()
+            .await
+            .map_err(|e| map_client_error(&e, None))?;
+        let mut snap = self.client().snapshot(ts, read_only());
+        let mut want: Vec<Vec<u8>> = pairs.iter().map(|(r, _)| r.clone()).collect();
+        want.dedup();
+        let rows: HashMap<Vec<u8>, Vec<u8>> = snap
+            .batch_get(want)
+            .await
+            .map_err(|e| map_client_error(&e, None))?
+            .map(|tikv_client::KvPair(k, v)| (Vec::<u8>::from(k), v))
+            .collect();
+        let me = leases.node();
+        let lost: Vec<(Vec<u8>, u64)> = pairs
+            .into_iter()
+            .filter(|(r, t)| !holds(r, rows.get(r).map(Vec::as_slice), me, *t))
+            .collect();
+        leases.renewed(&due, &lost, t1);
+        Ok((due.len(), lost.len()))
+    }
+}
+
+#[cfg(test)]
+#[path = "read_lease_tests.rs"]
+mod tests;

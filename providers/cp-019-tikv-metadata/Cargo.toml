@@ -40,6 +40,9 @@ nv-stx-metadata = { workspace = true }
 nv-stx-types    = { workspace = true }
 rustls        = { workspace = true }
 tikv-client   = { path = "../../vendor/rust/client-rust-547a216", default-features = false }
+# S6 B1 (q40 B): a writer that revoked a foreign read lease waits it out after its commit returns (read_lease); timers
+# only, already in the graph through tikv-client (L5 provider: INV-WS-07 bars tokio only at L0/L1)
+tokio         = { workspace = true, features = ["time"] }
 zeroize       = { workspace = true }   # the encoded CredentialAnswer holds the signing key
 tracing       = { workspace = true }   # SEAM-18: the adapter's invariant-break record (no key material)
 # SEAM-03 0.21 OD-MD-29 (the XO's Q1 (b) ruling): optional, enabled only by `bed-config-source` below. SEAM-13

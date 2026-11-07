@@ -3487,7 +3487,7 @@ mod policy_state {
 
             let mut snap = run((&m).snapshot()).unwrap();
             let mut pf = Prefetch::new(&mut snap);
-            remember_reads(&mut pf, &hints, head_a.clone());
+            remember_reads(&mut pf, &hints, head_a.clone(), None);
             // a foreign key cannot be read under A's scope in the product; here it shows the header filter
             for k in [ka.clone(), kb.clone()] {
                 run(pf.get(k)).unwrap();
@@ -3507,7 +3507,7 @@ mod policy_state {
             // past the bound: the object is forgotten, never remembered in part
             let mut snap = run((&m).snapshot()).unwrap();
             let mut pf = Prefetch::new(&mut snap);
-            remember_reads(&mut pf, &hints, head_a.clone());
+            remember_reads(&mut pf, &hints, head_a.clone(), None);
             for n in 0..=HINT_MAX_KEYS {
                 let mut k = ka.clone();
                 k.push(u8::try_from(n).unwrap());

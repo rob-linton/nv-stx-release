@@ -28,6 +28,7 @@ use nv_stx_types::{PolicyGuardKey, PolicyGuardSet};
 
 use super::resolve::prime_object_read;
 use crate::authority::{TikvAuthority, TikvPolicySnapshot};
+use crate::read_lease::{ReadLeases, entry_key};
 use crate::read_snapshot::ScopedSnapshot;
 use nv_stx_metadata::authority::{
     BucketRecordKey, MdError, MetadataScope, NamespaceKey, ObjectHeadKey, PolicyStripeKey,
@@ -107,6 +108,11 @@ pub struct ObjectPrime<'a> {
     pub guards: Option<&'a PolicyGuardSet>,
     /// S6.11 A: the process's memory of which keys earlier GETs of this object read.
     pub hints: Option<&'a Arc<GetHints>>,
+    /// S6 B1: the process's read leases; a GET of the current version is answered from a live entry with no TiKV read.
+    pub leases: Option<&'a Arc<ReadLeases>>,
+    /// S6 B1: what besides the object decides which keys the GET reads (the carried guard set and the range, as the
+    /// lb sent them); part of the entry's key, so an entry only answers a GET that reads exactly its keys.
+    pub shape: &'a [u8],
 }
 
 /// S6.11 A: at most this many distinct keys are remembered for one object (a single-record object's GET reads about
@@ -204,16 +210,47 @@ pub(crate) fn hinted_keys(
 }
 
 /// S6.11 A: from here on, `raw` notes the keys this GET reads, and remembers them for `head_key` when the GET ends.
+/// S6 B1: with `lease` (the leases and this GET's entry key), the same keys are handed to the lease keeper, which
+/// populates the entry (reads them again in its own transaction, never these values).
 pub(crate) fn remember_reads<S: PolicySnapshot>(
     raw: &mut Prefetch<S>,
     hints: &Arc<GetHints>,
     head_key: Vec<u8>,
+    lease: Option<(&Arc<ReadLeases>, Vec<u8>)>,
 ) {
     let hints = Arc::clone(hints);
+    let lease = lease.map(|(l, k)| (Arc::clone(l), k));
     raw.record_reads(
         HINT_MAX_KEYS,
-        Box::new(move |keys| hints.put(head_key, keys)),
+        Box::new(move |reads| {
+            if let (Some((l, k)), Some(reads)) = (lease, reads.as_ref()) {
+                l.want(k, reads.clone());
+            }
+            hints.put(
+                head_key,
+                reads.map(|r| r.into_iter().map(|(k, _)| k).collect()),
+            );
+        }),
     );
+}
+
+/// S6 B1: the read-lease entry key of a GET of the current version of `key` in `bucket` under `scope` with `shape`
+/// (for the success confirmation that lets the keeper populate it).
+///
+/// # Errors
+/// `MD_VALUE_MALFORMED` for a key the codec refuses.
+pub fn lease_entry_key(
+    scope: &NamespaceScope,
+    bucket: BucketId,
+    key: &ObjectKey,
+    shape: &[u8],
+) -> Result<Vec<u8>, MdError> {
+    let head = ObjectHeadKey {
+        bucket,
+        key: key.clone(),
+    }
+    .encode_in(scope)?;
+    Ok(entry_key(&head, shape))
 }
 
 impl HeldSnapshot {
@@ -310,12 +347,39 @@ pub async fn read_exec_facts_held<G: GuardStandIns>(
 ) -> Result<(ExecFacts, HeldSnapshot), MdError> {
     // before the TSO, so the hold bound is never later than the snapshot's real age allows
     let opened = Instant::now();
+    // SEAM-03 OD-MD-29: a scope with no stand-in is answered "no namespace", and nothing of it is primed (no stripe)
+    let has_ns = stand_ins.namespace_authority(scope).is_some();
+    // S6 B1 (q40 B): a GET of the current version whose object, guard set and range were read before is answered from
+    // the live entry: the same read path over the values its populate read at one timestamp, no TSO, no TiKV read
+    let lease = match (has_ns, bucket, object) {
+        (true, Some(b), Some(o)) if o.generation.is_none() && o.guards.is_some() => {
+            o.leases.map(|l| {
+                let head = ObjectHeadKey {
+                    bucket: b,
+                    key: o.key.clone(),
+                }
+                .encode_in(scope);
+                (l, head.map(|h| entry_key(&h, o.shape)))
+            })
+        }
+        _ => None,
+    };
+    let lease = match lease {
+        Some((l, k)) => Some((l, k?)),
+        None => None,
+    };
+    if let Some((l, k)) = &lease
+        && let Some(values) = l.lookup(k)
+    {
+        let ts = values.ts;
+        let mut raw = Prefetch::new(TikvPolicySnapshot::leased(values, Arc::clone(l), k.clone()));
+        let facts = facts_in(&mut raw, stand_ins, scope, bucket).await?;
+        return Ok((facts, HeldSnapshot { raw, ts, opened }));
+    }
     let (ts, raw) = authority.snapshot_at(None).await?;
     let mut raw = Prefetch::new(raw);
     let bucket_key = bucket.map(|id| BucketRecordKey { bucket: id }.encode_in(scope));
     let bucket_key: Vec<Vec<u8>> = bucket_key.into_iter().filter_map(Result::ok).collect();
-    // SEAM-03 OD-MD-29: a scope with no stand-in is answered "no namespace", and nothing of it is primed (no stripe)
-    let has_ns = stand_ins.namespace_authority(scope).is_some();
     match (has_ns, bucket, object) {
         // S6.11: the view's records, the guards and the object's records in two batch rounds, not one read each
         (true, Some(b), Some(o)) => {
@@ -335,7 +399,7 @@ pub async fn read_exec_facts_held<G: GuardStandIns>(
             }
             prime_object_read(&mut raw, scope, b, o.key, o.generation, &guard_keys, extra).await?;
             if let Some(h) = o.hints {
-                remember_reads(&mut raw, h, head_key);
+                remember_reads(&mut raw, h, head_key, lease);
             }
         }
         _ => prime_view(&mut raw, scope, bucket_key, has_ns).await?,

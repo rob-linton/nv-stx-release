@@ -1413,28 +1413,35 @@ pub struct Prefetch<S> {
     reads: Option<ReadLog>,
 }
 
-/// Where a [`Prefetch`]'s read log goes when it is dropped: `Some(keys)` in first-read order, or `None` when the reader
-/// asked for more than the log's bound (the caller then forgets what it knew).
-pub(crate) type ReadSink = Box<dyn FnOnce(Option<Vec<Vec<u8>>>) + Send>;
+/// One read a [`Prefetch`] answered: the key and the value it answered with (`None`: no record).
+pub(crate) type LoggedRead = (Vec<u8>, Option<Vec<u8>>);
+
+/// Where a [`Prefetch`]'s read log goes when it is dropped: `Some(reads)` in first-read order, or `None` when the reader
+/// asked for more than the log's bound or a read failed (the caller then forgets what it knew).
+pub(crate) type ReadSink = Box<dyn FnOnce(Option<Vec<LoggedRead>>) + Send>;
 
 struct ReadLog {
-    keys: Vec<Vec<u8>>,
+    reads: Vec<LoggedRead>,
     max: usize,
     past_bound: bool,
     sink: Option<ReadSink>,
 }
 
 impl ReadLog {
-    fn note(&mut self, key: &[u8]) {
-        if self.past_bound || self.keys.iter().any(|k| k.as_slice() == key) {
+    fn note(&mut self, key: &[u8], value: Option<&[u8]>) {
+        if self.past_bound || self.reads.iter().any(|(k, _)| k.as_slice() == key) {
             return;
         }
-        if self.keys.len() >= self.max {
-            self.past_bound = true;
-            self.keys.clear();
+        if self.reads.len() >= self.max {
+            self.fail();
             return;
         }
-        self.keys.push(key.to_vec());
+        self.reads.push((key.to_vec(), value.map(<[u8]>::to_vec)));
+    }
+
+    fn fail(&mut self) {
+        self.past_bound = true;
+        self.reads.clear();
     }
 }
 
@@ -1443,7 +1450,7 @@ impl<S> Drop for Prefetch<S> {
         if let Some(mut log) = self.reads.take()
             && let Some(sink) = log.sink.take()
         {
-            sink((!log.past_bound).then_some(log.keys));
+            sink((!log.past_bound).then_some(log.reads));
         }
     }
 }
@@ -1457,12 +1464,13 @@ impl<S: PolicySnapshot> Prefetch<S> {
         }
     }
 
-    /// S6.11 A: from now on, note every key the reader asks for (at most `max` distinct ones), and hand the list to
-    /// `sink` when this prefetch is dropped. Only a record of which keys were read, never of their values.
+    /// S6.11 A: from now on, note every key the reader asks for (at most `max` distinct ones) with the value it was
+    /// answered, and hand the list to `sink` when this prefetch is dropped. S6 B1: the values let a read-lease populate
+    /// cache only what this very read saw.
     #[cfg_attr(not(feature = "bed-config-source"), allow(dead_code))]
     pub(crate) fn record_reads(&mut self, max: usize, sink: ReadSink) {
         self.reads = Some(ReadLog {
-            keys: Vec::new(),
+            reads: Vec::new(),
             max,
             past_bound: false,
             sink: Some(sink),
@@ -1499,13 +1507,22 @@ impl<S: PolicySnapshot> Prefetch<S> {
 
 impl<S: PolicySnapshot> PolicySnapshot for Prefetch<S> {
     async fn get(&mut self, key: Vec<u8>) -> Result<Option<Vec<u8>>, MdError> {
-        if let Some(log) = &mut self.reads {
-            log.note(&key);
-        }
         if let Some(v) = self.cache.get(&key) {
-            return Ok(v.clone());
+            let v = v.clone();
+            if let Some(log) = &mut self.reads {
+                log.note(&key, v.as_deref());
+            }
+            return Ok(v);
         }
-        self.snap.get(key).await
+        let logged = self.reads.is_some().then(|| key.clone());
+        let got = self.snap.get(key).await;
+        if let (Some(log), Some(k)) = (&mut self.reads, logged) {
+            match &got {
+                Ok(v) => log.note(&k, v.as_deref()),
+                Err(_) => log.fail(),
+            }
+        }
+        got
     }
 
     async fn get_many(
@@ -1513,11 +1530,36 @@ impl<S: PolicySnapshot> PolicySnapshot for Prefetch<S> {
         keys: Vec<Vec<u8>>,
         max_value_len: usize,
     ) -> Result<Vec<Option<Vec<u8>>>, MdError> {
+        let got = self.get_many_uncached(&keys, max_value_len).await;
         if let Some(log) = &mut self.reads {
-            for k in &keys {
-                log.note(k);
+            match &got {
+                Ok(vs) => {
+                    for (k, v) in keys.iter().zip(vs) {
+                        log.note(k, v.as_deref());
+                    }
+                }
+                Err(_) => log.fail(),
             }
         }
+        got
+    }
+
+    async fn scan(
+        &mut self,
+        start: Vec<u8>,
+        end: Vec<u8>,
+        limit: u32,
+    ) -> Result<ScanPairs, MdError> {
+        self.scan_through(start, end, limit).await
+    }
+}
+
+impl<S: PolicySnapshot> Prefetch<S> {
+    async fn get_many_uncached(
+        &mut self,
+        keys: &[Vec<u8>],
+        max_value_len: usize,
+    ) -> Result<Vec<Option<Vec<u8>>>, MdError> {
         // a primed key answers from the cache; the rest (a manifest's part pages and directory rows, never primed) go
         // to the snapshot in one get_many and are NOT cached: one copy of each value, linear work (#979 review M1)
         let mut out: Vec<Option<Option<Vec<u8>>>> =
@@ -1542,12 +1584,16 @@ impl<S: PolicySnapshot> PolicySnapshot for Prefetch<S> {
         Ok(out.into_iter().map(Option::flatten).collect())
     }
 
-    async fn scan(
+    async fn scan_through(
         &mut self,
         start: Vec<u8>,
         end: Vec<u8>,
         limit: u32,
-    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, MdError> {
+    ) -> Result<ScanPairs, MdError> {
+        // S6 B1: a scan is not a point read the log can replay; a logged request that scans is never cached
+        if let Some(log) = &mut self.reads {
+            log.fail();
+        }
         self.snap.scan(start, end, limit).await
     }
 }
