@@ -227,9 +227,10 @@ pub(crate) struct ExecHost {
     sealer: Arc<AuditSealer>,
     /// One span per answered Dispatch, once [`DataSink::attach_spans`] opened the spool (WP-D0-11 PR-4a).
     spans: super::spans::ExecSpans,
-    /// PILOT (owner nv-stx's ruling (b)): the namespaces whose whole-object GET skips the `payload_sha256` check
-    /// (`namespace_profiles.get_whole_digest_off`); empty checks it in every namespace.
-    whole_digest_off: std::collections::BTreeSet<nv_stx_types::id::NamespaceId>,
+    /// PILOT (owner nv-stx's ruling (b); default OFF since B2, the operator's "faster than MinIO" directive): the
+    /// namespaces whose whole-object GET also checks the `payload_sha256` (`namespace_profiles.get_whole_digest_on`);
+    /// empty skips it in every namespace, and the per-record CRC-32C still verifies every byte.
+    whole_digest_on: std::collections::BTreeSet<nv_stx_types::id::NamespaceId>,
 }
 
 impl ExecHost {
@@ -282,33 +283,41 @@ impl ExecHost {
             failpoints: Failpoints::from_env(),
             sealer,
             spans: super::spans::ExecSpans::default(),
-            whole_digest_off: std::collections::BTreeSet::new(),
+            whole_digest_on: std::collections::BTreeSet::new(),
         }
     }
 
-    /// The per-namespace whole-object GET digest switch: `off` lists the namespaces that skip the check.
-    pub(crate) fn with_whole_digest_off(
+    /// The per-namespace whole-object GET digest switch: `on` lists the namespaces that also check the digest.
+    pub(crate) fn with_whole_digest_on(
         mut self,
-        off: std::collections::BTreeSet<nv_stx_types::id::NamespaceId>,
+        on: std::collections::BTreeSet<nv_stx_types::id::NamespaceId>,
     ) -> Self {
-        if !off.is_empty() {
-            tracing::warn!(
-                namespaces = off.len(),
-                "exec: the whole-object GET digest is OFF for some namespaces (PILOT profile switch); \
-                 record CRCs still verify every byte"
+        if !on.is_empty() {
+            tracing::info!(
+                namespaces = on.len(),
+                "exec: the whole-object GET digest is ON for some namespaces (PILOT profile switch)"
             );
         }
-        self.whole_digest_off = off;
+        self.whole_digest_on = on;
         self
     }
 
-    /// The namespace's whole-object digest rule: ON unless its profile turned it off.
+    /// The namespace's whole-object digest rule: OFF (B2's default) unless its profile turned it on. OFF skips only
+    /// the version's `payload_sha256`: each record's CRC-32C still verifies every byte before it is sent.
     fn whole_digest(&self, namespace: &nv_stx_types::id::NamespaceId) -> WholeDigest {
-        if self.whole_digest_off.contains(namespace) {
-            WholeDigest::Skip
-        } else {
-            WholeDigest::Verify
-        }
+        whole_digest_rule(&self.whole_digest_on, namespace)
+    }
+}
+
+/// B2's rule: a namespace listed in `on` checks the whole-object digest; every other namespace skips it.
+pub(crate) fn whole_digest_rule(
+    on: &std::collections::BTreeSet<nv_stx_types::id::NamespaceId>,
+    namespace: &nv_stx_types::id::NamespaceId,
+) -> WholeDigest {
+    if on.contains(namespace) {
+        WholeDigest::Verify
+    } else {
+        WholeDigest::Skip
     }
 }
 
@@ -1715,6 +1724,19 @@ mod tests {
     use crate::exec::route_put::StreamClosed;
     use nv_stx_types::id::TenantId;
     use std::cell::Cell;
+
+    /// B2: the whole-object GET digest is OFF by default; a namespace the profile lists turns it back ON, and the
+    /// listing of one namespace never turns it on for another.
+    #[test]
+    fn b2_the_whole_object_get_digest_is_off_by_default_and_on_only_where_listed() {
+        let a = NamespaceId::from_bytes([0x22; 16]).unwrap();
+        let b = NamespaceId::from_bytes([0x33; 16]).unwrap();
+        let none = std::collections::BTreeSet::new();
+        assert_eq!(whole_digest_rule(&none, &a), WholeDigest::Skip);
+        let on: std::collections::BTreeSet<_> = [a].into_iter().collect();
+        assert_eq!(whole_digest_rule(&on, &a), WholeDigest::Verify);
+        assert_eq!(whole_digest_rule(&on, &b), WholeDigest::Skip);
+    }
 
     /// The lb's EVENTs on a Complete stream, in order; `None` for a lost stream.
     struct Events(std::collections::VecDeque<Option<px::StreamEvent>>);
