@@ -1003,6 +1003,44 @@ fn events_beyond_the_initial_credit_flow_as_the_lb_consumes_them() {
         "the lb returned credit for what it consumed: {}",
         r.credits
     );
+    // credit batching (XO order, 7 November 2026): the 24 or more credits come back in batches of 8
+    // (`credit_batch` of 16), never one STREAM_CREDIT per event as before
+    assert!(
+        (3..=5).contains(&r.credit_frames),
+        "credits in batches of 8: {} frames for {} credits",
+        r.credit_frames,
+        r.credits
+    );
+    assert_eq!(held, Held::Stopped);
+}
+
+/// XO order, 7 November 2026 (frame decode: 5 lb STREAM_CREDITs per 64 KiB PUT on main). PRESERVE: a stream of 5
+/// storage events (a 64 KiB PUT's count: Accepted, 2 WindowGrant, 2 WindowReleased; carried here on a META stream) and
+/// its terminal RESPONSE all arrive, and the lb returns no STREAM_CREDIT for them: 5 is below the batch of 8
+/// (`credit_batch` of 16). The red guard of the batching is the frame count of the 40-event test above (old code: one
+/// frame per event); the 17-against-16 test below is the bound.
+#[test]
+fn a_small_puts_events_cost_the_lb_no_stream_credit() {
+    let (c, storage) = case("small");
+    let script = Script::meta(&storage, vec![Answer::Events(5)]);
+    let (got, held, r) = with_streams(&c, storage, script, async |client: streams::Client| {
+        let mut s = client.open(lookup_envelope(1), true).await.expect("open");
+        let mut events = 0;
+        loop {
+            match s.recv().await.expect("a frame") {
+                streams::Inbound::Event { .. } => events += 1,
+                streams::Inbound::Response { end, .. } => return (events, end),
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+    });
+    assert_eq!(got, (5, true), "every event, then the terminal RESPONSE");
+    assert_eq!(r.events_sent, 5);
+    assert_eq!(
+        (r.credit_frames, r.credits),
+        (0, 0),
+        "no STREAM_CREDIT for a small PUT's events"
+    );
     assert_eq!(held, Held::Stopped);
 }
 
