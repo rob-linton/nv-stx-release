@@ -1,0 +1,344 @@
+//! The console's C1 audit records (WP-D1-01 C1a; SEAM-18 §3.7 path C1, "console store commit"; nv-stx3's rulings of 8
+//! November 2026 as SEAM-18 and SEAM-23 owner). Each is one canonical SEAM-18 `AuditEvent`, journalled as a `0xC00C`
+//! v2 [`C1Record`] in the same store batch as the change it records, before the answer; a failed draw, encode or
+//! append writes nothing and answers no 2xx.
+//!
+//! - **Stream and producer.** Stream C1 with a system scope and no partition; the source is the console itself
+//!   (`LiveSource.console_id` = this console's `ConsoleId`, `service` "console", no `node_id`).
+//! - **Actor.** The console administrator (`PrincipalActor`, realm "console", its session), or `anonymous` when nothing
+//!   was verified: a refused sign-in, and a card's redeem (the card is not authenticated to the console there).
+//! - **Target.** A console session (system scope, `console_session`, its `CredentialId`); an enrollment grant (system
+//!   scope, or the redeeming card's node when one is known, `enrollment_grant`, its ID); a registered card (its node's
+//!   scope, `registered_device`, the binding ID the console learned, empty when it never learned one).
+//! - **Action.** SEAM-17 audit codes: 8 `auth.sessions.create`, 9 `auth.sessions.delete_current`, 13
+//!   `system.console_bindings.revoke`, 14 `system.console_bindings.delete`, 15 `console.enrollment_grants.create`, 16
+//!   `console.enrollment_grants.revoke`, 17 `console.enrollment_grants.redeem`.
+//! - **Event ID.** `AuditEventId` 0x00A3 from the OS CSPRNG through the kind's generate path (nv-stx's SEAM-01 grant
+//!   of 8 November 2026), one per record, never derived from another ID.
+//!
+//! Never a password, token, cookie, grant bytes, device code or key: the records carry IDs, codes and counts only.
+
+use std::collections::HashMap;
+
+use nv_stx_errors::{ErrorCode, auz, err, registry};
+use nv_stx_telemetry::audit::kinds::{
+    MGT_SESSION_CREATED, MGT_SESSION_LOGIN_FAILED, MGT_SESSION_LOGIN_THROTTLED,
+};
+use nv_stx_telemetry::audit::proto::{
+    self, AuditEvent, TelemetryScope, actor::Actor as ActorForm, audit_details::Details,
+    audit_outcome::Outcome, audit_source::Source, mode_stamp::Mode,
+};
+use nv_stx_telemetry::audit::{SCHEMA_VERSION, encode};
+use nv_stx_types::id::AuditEventId;
+
+use super::entropy;
+use crate::store::{C1Record, Enrollment, Rec};
+
+/// SEAM-17 audit code 8, `auth.sessions.create`: a console sign-in, issued or refused.
+pub(crate) const ACTION_SESSION_CREATE: u32 = 8;
+/// SEAM-17 audit code 13, `system.console_bindings.revoke`.
+pub(crate) const ACTION_BINDINGS_REVOKE: u32 = 13;
+/// SEAM-17 audit code 14, `system.console_bindings.delete`.
+pub(crate) const ACTION_BINDINGS_DELETE: u32 = 14;
+/// SEAM-17 audit code 15, `console.enrollment_grants.create`.
+pub(crate) const ACTION_GRANTS_CREATE: u32 = 15;
+/// SEAM-17 audit code 16, `console.enrollment_grants.revoke`.
+pub(crate) const ACTION_GRANTS_REVOKE: u32 = 16;
+/// SEAM-17 audit code 17, `console.enrollment_grants.redeem` (consumed and mismatch).
+pub(crate) const ACTION_GRANTS_REDEEM: u32 = 17;
+/// SEAM-18 §3.7 refusal folding: one record per key per window ...
+pub(crate) const FOLD_WINDOW_MS: u64 = 60_000;
+/// ... and at most this many keys, then one overflow key.
+pub(crate) const FOLD_KEYS: usize = 1024;
+/// The source's `service`.
+const SERVICE: &str = "console";
+/// The administrator's realm name in the actor.
+const REALM: &str = "console";
+
+/// Who acted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Who {
+    /// The console administrator `principal` in `session`.
+    Admin {
+        principal: [u8; 16],
+        session: Option<[u8; 16]>,
+    },
+    /// Nothing verified.
+    Anonymous,
+}
+
+/// What the event concerns.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum What {
+    /// A console session.
+    Session([u8; 16]),
+    /// An enrollment grant (none when the presented grant is unknown), and the card it concerns when one is known.
+    Grant {
+        grant: Option<[u8; 16]>,
+        node: Option<[u8; 16]>,
+    },
+    /// A registered card and the binding the console learned from its HELLO, if any.
+    Device {
+        node: [u8; 16],
+        binding: Option<[u8; 16]>,
+    },
+    /// The console itself (a refused sign-in names no account).
+    Console,
+}
+
+/// One event to record.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Draft {
+    pub(crate) kind: u32,
+    pub(crate) action: u32,
+    pub(crate) who: Who,
+    pub(crate) what: What,
+    /// `None` succeeded; `Some(code)` denied with that registered code.
+    pub(crate) refused: Option<ErrorCode>,
+    pub(crate) details: Option<Details>,
+}
+
+/// One `AuditEventId`: the kind's generate path over the OS CSPRNG (the one place the console draws it).
+fn draw_event_id() -> Option<[u8; 16]> {
+    AuditEventId::generate(&mut entropy())
+        .ok()
+        .map(|id| *id.as_bytes())
+}
+
+fn system() -> TelemetryScope {
+    TelemetryScope {
+        kind: proto::ScopeKind::System as i32,
+        ..Default::default()
+    }
+}
+
+fn node_scope(node: [u8; 16]) -> TelemetryScope {
+    TelemetryScope {
+        kind: proto::ScopeKind::Node as i32,
+        node_id: node.to_vec(),
+        ..Default::default()
+    }
+}
+
+/// The event `d` by console `console_id` at `occurred_unix_ns`, unencoded.
+pub(crate) fn event(
+    event_id: [u8; 16],
+    console_id: [u8; 16],
+    occurred_unix_ns: i64,
+    d: &Draft,
+) -> Option<AuditEvent> {
+    let actor = match d.who {
+        Who::Admin { principal, session } => ActorForm::Principal(proto::PrincipalActor {
+            principal_id: principal.to_vec(),
+            realm: REALM.into(),
+            session_id: session.map(|s| s.to_vec()).unwrap_or_default(),
+            ..Default::default()
+        }),
+        Who::Anonymous => ActorForm::Anonymous(proto::AnonymousActor {}),
+    };
+    let target = match d.what {
+        What::Session(s) => proto::AuditTarget {
+            scope: Some(system()),
+            resource_kind: "console_session".into(),
+            resource_id: s.to_vec(),
+        },
+        What::Grant { grant, node } => proto::AuditTarget {
+            scope: Some(node.map_or_else(system, node_scope)),
+            resource_kind: "enrollment_grant".into(),
+            resource_id: grant.map(|g| g.to_vec()).unwrap_or_default(),
+        },
+        What::Device { node, binding } => proto::AuditTarget {
+            scope: Some(node_scope(node)),
+            resource_kind: "registered_device".into(),
+            resource_id: binding.map(|b| b.to_vec()).unwrap_or_default(),
+        },
+        What::Console => proto::AuditTarget {
+            scope: Some(system()),
+            ..Default::default()
+        },
+    };
+    let outcome = match d.refused {
+        None => Outcome::Succeeded(proto::Succeeded {}),
+        Some(code) => Outcome::Denied(proto::Denied {
+            reason: registry::lookup(code)?.name().into(),
+        }),
+    };
+    Some(AuditEvent {
+        schema_version: SCHEMA_VERSION,
+        event_id: event_id.to_vec(),
+        kind_code: d.kind,
+        stream: Some(proto::AuditStreamRef {
+            scope: Some(system()),
+            stream_kind: proto::StreamKind::C1 as i32,
+            partition: vec![],
+        }),
+        occurred_unix_ns,
+        clock: Some(proto::ClockQualityStamp {
+            state: proto::ClockState::Unqualified as i32,
+            uncertainty_ns: None,
+            policy_generation: 0,
+        }),
+        source: Some(proto::AuditSource {
+            source: Some(Source::Live(proto::LiveSource {
+                node_id: Vec::new(),
+                service: SERVICE.into(),
+                boot_epoch: 0,
+                console_id: console_id.to_vec(),
+            })),
+        }),
+        actor: Some(proto::Actor { actor: Some(actor) }),
+        target: Some(target),
+        action: d.action,
+        outcome: Some(proto::AuditOutcome {
+            outcome: Some(outcome),
+        }),
+        claim_class: proto::ClaimClass::RuntimeObserved as i32,
+        mode: Some(proto::ModeStamp {
+            mode: Some(Mode::Production(proto::Production {})),
+        }),
+        details: d
+            .details
+            .clone()
+            .map(|x| proto::AuditDetails { details: Some(x) }),
+        ..Default::default()
+    })
+}
+
+/// The C1 record of `d`, next in `e`'s chain: a fresh event ID, the encoded (checked) event, the next index and link.
+/// `ERR_INTERNAL` when the draw or the encode fails: the caller writes nothing.
+pub(crate) fn record(
+    e: &Enrollment,
+    console_id: [u8; 16],
+    now_ms: u64,
+    d: &Draft,
+) -> Result<Rec, ErrorCode> {
+    let event_id = draw_event_id().ok_or(err::ERR_INTERNAL)?;
+    let occurred =
+        i64::try_from(now_ms.saturating_mul(1_000_000)).map_err(|_| err::ERR_INTERNAL)?;
+    let ev = event(event_id, console_id, occurred.max(1), d).ok_or(err::ERR_INTERNAL)?;
+    let bytes = encode(&ev).map_err(|_| err::ERR_INTERNAL)?;
+    let (index, prev) = e.c1_next();
+    Ok(Rec::C1(C1Record {
+        index,
+        prev,
+        event: bytes,
+    }))
+}
+
+/// The `mgt.session.created` draft of console session `session` issued to `principal` (action 8).
+pub(crate) fn session_created(principal: [u8; 16], session: [u8; 16]) -> Draft {
+    Draft {
+        kind: MGT_SESSION_CREATED,
+        action: ACTION_SESSION_CREATE,
+        who: Who::Admin {
+            principal,
+            session: Some(session),
+        },
+        what: What::Session(session),
+        refused: None,
+        details: None,
+    }
+}
+
+/// Why a sign-in was refused: the kind it records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LoginRefusal {
+    /// `AUZ_LOGIN_FAILED`: an unknown name or a wrong password, never told apart.
+    Failed,
+    /// `AUZ_RATE_LIMITED`: the login-attempt throttle (SEAM-14 §3.5.1).
+    Throttled,
+}
+
+/// The refused sign-in draft `r` from `source_key`, carrying `suppressed` folded refusals: actor anonymous, target the
+/// console (system scope), action 8, denied with the code, details `MgtLoginRefused` with origin `http_console`.
+/// Never the login name, the secret or whether the account exists: nothing here depends on them.
+pub(crate) fn login_refused(r: LoginRefusal, source_key: &[u8], suppressed: u32) -> Draft {
+    let m = proto::MgtLoginRefused {
+        common: Some(proto::MgtCommon {
+            origin: proto::MgtOrigin::HttpConsole as i32,
+            operation_name: "auth.sessions.create".into(),
+            route_registry_version: 1,
+            accepted_async: false,
+        }),
+        source_key: source_key.to_vec(),
+        suppressed,
+    };
+    let (kind, code, details) = match r {
+        LoginRefusal::Failed => (
+            MGT_SESSION_LOGIN_FAILED,
+            auz::AUZ_LOGIN_FAILED,
+            Details::MgtSessionLoginFailed(m),
+        ),
+        LoginRefusal::Throttled => (
+            MGT_SESSION_LOGIN_THROTTLED,
+            auz::AUZ_RATE_LIMITED,
+            Details::MgtSessionLoginThrottled(m),
+        ),
+    };
+    Draft {
+        kind,
+        action: ACTION_SESSION_CREATE,
+        who: Who::Anonymous,
+        what: What::Console,
+        refused: Some(code),
+        details: Some(details),
+    }
+}
+
+/// One key's window: its start and the refusals folded after the first.
+#[derive(Debug, Clone, Copy)]
+struct Window {
+    start_ms: u64,
+    folded: u32,
+}
+
+/// A refused sign-in fold (SEAM-18 §3.7, as the agent's `RefusalFold`): per source key at most one record per
+/// [`FOLD_WINDOW_MS`]; at most [`FOLD_KEYS`] keys, then one overflow key, so a guesser buys at most `FOLD_KEYS + 1`
+/// appends per kind per window. The console has one realm, so the key is the source.
+#[derive(Debug, Default)]
+pub(crate) struct RefusalFold {
+    keys: HashMap<Vec<u8>, Window>,
+    spill: Option<Window>,
+}
+
+impl RefusalFold {
+    /// Notes a refusal from `source` at `now_ms` (monotonic): `Some(suppressed)` when it opens a window, so a record is
+    /// written carrying the earlier window's folded count; `None` when it folds into the open window.
+    pub(crate) fn note(&mut self, source: &[u8], now_ms: u64) -> Option<u32> {
+        if !self.keys.contains_key(source) && self.keys.len() >= FOLD_KEYS {
+            // a closed window with nothing folded holds nothing to lose: its place is free
+            self.keys
+                .retain(|_, w| w.folded > 0 || now_ms.saturating_sub(w.start_ms) < FOLD_WINDOW_MS);
+        }
+        let fresh = Window {
+            start_ms: now_ms,
+            folded: 0,
+        };
+        let w = if let Some(w) = self.keys.get_mut(source) {
+            w
+        } else if self.keys.len() < FOLD_KEYS {
+            self.keys.insert(source.to_vec(), fresh);
+            return Some(0);
+        } else if let Some(w) = self.spill.as_mut() {
+            w
+        } else {
+            self.spill = Some(fresh);
+            return Some(0);
+        };
+        if now_ms.saturating_sub(w.start_ms) >= FOLD_WINDOW_MS {
+            let suppressed = w.folded;
+            *w = fresh;
+            Some(suppressed)
+        } else {
+            w.folded = w.folded.saturating_add(1);
+            None
+        }
+    }
+
+    /// A record that opened `source`'s window was not written: its count (and itself) carry into the next record.
+    pub(crate) fn unwritten(&mut self, source: &[u8], suppressed: u32) {
+        if let Some(w) = self.keys.get_mut(source).or(self.spill.as_mut()) {
+            w.folded = w.folded.saturating_add(suppressed).saturating_add(1);
+        }
+    }
+}

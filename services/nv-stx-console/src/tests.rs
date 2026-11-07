@@ -294,3 +294,4 @@ mod keys;
 mod registry;
 mod restart;
 mod roles;
+mod signin;

@@ -138,7 +138,9 @@ allowed-literals = [
 # WP-D0-10 slice 1 (code first; the SEAM-01 row follows in the docs PR) adds the kinds of the console's own broker
 # (SEAM-14 §2: "own broker instance for console administrators"): PrincipalId 0x000F (the first console administrator),
 # CredentialId 0x0018 (its password credential and its sessions) and RealmId 0x00D0 (the console's local realm)
-"nv-stx-console"  = ["0x000F", "0x0016", "0x0017", "0x0018", "0x001D", "0x00C0-0x00CF", "0x00D0", "0x00E8"]
+# WP-D1-01 C1a (nv-stx's SEAM-01 grant of 8 November 2026, code first): AuditEventId 0x00A3, one per C1 audit record the
+# console journals in the 0xC00C v2 batch of the change it records, from the OS CSPRNG through the kind's generate path
+"nv-stx-console"  = ["0x000F", "0x0016", "0x0017", "0x0018", "0x001D", "0x00A3", "0x00C0-0x00CF", "0x00D0", "0x00E8"]
 # nv-stx-agent mints only kinds whose SEAM-02 §3.2 issuer cell names its built-in management host (SEAM-01 0.29
 # principle; 0.52, XO ruling of 4 November 2026; SEAM-02 0.30): PrincipalId 0x000F (the first node administrator),
 # NodeId 0x0010 at activation (SEAM-13 §3.5), CredentialId 0x0018 (node realm, SEAM-02 0.30 option (a)),
