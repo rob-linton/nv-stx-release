@@ -1253,6 +1253,21 @@ fn channel_an_admin_revoke_or_remove_ends_the_session_and_refuses_the_channel() 
             assert_eq!(fh.frame_type, FrameType::Pong);
         }
 
+        // DENY (review HIGH-1): a stream admitted before the revoke whose HELLO comes after it never becomes a session
+        let q = Card::new(&b.console, 0x64, 1);
+        let cq = h2_client(&b.server_cert, q.certified(q.chain.clone()));
+        let (st, sq, _) = open(&cq, b.addr, &q.node, 1).await.unwrap();
+        assert_eq!(st, 200);
+        let mut sq = sq.unwrap();
+        let revoke_q = format!("{devices}/{}/credentials/revoke", q.node.to_text());
+        let (st, body) = http(call("POST", &revoke_q, Some(token), reason)).await.unwrap();
+        assert_eq!(st, 200, "{body}");
+        sq.send(FrameType::Hello, &hello(&q, b.console_id, 1, BINDING).encode().unwrap());
+        let e = tokio::time::timeout(Duration::from_secs(3), sq.session_error_then_close()).await.unwrap();
+        assert_eq!(e.status.code, code_of(con::CON_CREDENTIAL_REVOKED));
+        let (item, _) = views(&b.http, b.addr, token, &q.node).await;
+        assert_eq!(item["channel"]["state"], "disconnected", "{item}");
+
         // ALLOW: revoke A; its session is ended with CON_CREDENTIAL_REVOKED and its channel refused from then on
         let (st, body) = http(call("POST", &revoke_a, Some(token), reason)).await.unwrap();
         assert_eq!(st, 200, "{body}");
@@ -1282,9 +1297,10 @@ fn channel_an_admin_revoke_or_remove_ends_the_session_and_refuses_the_channel() 
         let audit = b.console.store().read(|e| e.audit.clone()).unwrap();
         let of = |kind: &str| audit.iter().filter(|x| x.kind == kind).cloned().collect::<Vec<_>>();
         let (revoked, removed) = (of("con.binding.revoked"), of("con.binding.removed"));
-        assert_eq!(revoked.len(), 1, "{audit:?}");
+        assert_eq!(revoked.len(), 2, "A and Q: {audit:?}");
         assert_eq!(removed.len(), 1, "{audit:?}");
-        assert_eq!(revoked[0].node_id.as_deref(), Some(a.node.to_text().as_str()));
+        assert_eq!(revoked[0].node_id.as_deref(), Some(q.node.to_text().as_str()));
+        assert_eq!(revoked[1].node_id.as_deref(), Some(a.node.to_text().as_str()));
         assert_eq!(removed[0].node_id.as_deref(), Some(r.node.to_text().as_str()));
         for x in revoked.iter().chain(&removed) {
             assert_eq!(x.principal.as_deref(), Some(admin_id.to_text().as_str()));

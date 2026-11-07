@@ -702,6 +702,10 @@ fn pin_binding(hello: &Hello, a: &Admitted, console: &Console) -> Result<(), Err
         if d.binding_generation != a.record.binding_generation {
             return Err(con::CON_BINDING_STALE);
         }
+        // §3.6.2: an administrator may have revoked or removed the device since admission
+        if !not_revoked(d, cg) {
+            return Err(con::CON_CREDENTIAL_REVOKED);
+        }
         // SEAM-23 INV-CON-16: a newer session may have ended the overlap since admission
         if !credential_generation_admissible(d, cg, now_ms) {
             return Err(con::CON_BINDING_STALE);
@@ -800,6 +804,18 @@ async fn session(
     };
     let node = a.record.node_id.as_str();
     let mut superseded = console.channels.open(node, session_id, console.wall_ms());
+    // §3.6.2: a revoke is durable before it ends the table's session, so one that landed after pin_binding and before
+    // this session was in the table is seen here; one that lands later finds the session in the table
+    let cg = hello.credential_generation.get();
+    if !matches!(
+        console
+            .store
+            .read(|e| e.device(node).is_some_and(|d| not_revoked(d, cg))),
+        Ok(true)
+    ) {
+        console.channels.close(node, &session_id);
+        return session_error(&mut send, con::CON_CREDENTIAL_REVOKED);
+    }
     tracing::info!(f.node_id = %node, f.session_id = %session_id.to_text(), "nvcc/1 session open");
     let mut st = RenewSession {
         node: a.node,
