@@ -26,7 +26,7 @@ use crate::store::tests::{C1View, c1_view, scratch};
 use crate::{TLS_CERT_FILE, init, prepare};
 
 /// One request from loopback address `from` (127.0.0.0/8 is all loopback): the status and the body.
-async fn ask_from(
+pub(super) async fn ask_from(
     c: &tokio_rustls::TlsConnector,
     from: [u8; 4],
     addr: SocketAddr,

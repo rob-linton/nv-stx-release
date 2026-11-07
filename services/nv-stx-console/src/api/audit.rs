@@ -354,14 +354,48 @@ pub(crate) enum LoginRefusal {
     Throttled,
 }
 
-/// The refused sign-in draft `r` from `source_key`, carrying `suppressed` folded refusals: actor anonymous, target the
-/// console (system scope), action 8, denied with the code, details `MgtLoginRefused` with origin `http_console`.
-/// Never the login name, the secret or whether the account exists: nothing here depends on them.
-pub(crate) fn login_refused(r: LoginRefusal, source_key: &[u8], suppressed: u32) -> Draft {
+/// Which password verification was refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Verifying {
+    /// A sign-in (`POST /v1/auth/sessions`, action 8): nothing verified, so the actor is anonymous.
+    SignIn,
+    /// The current password of an own password change (`POST /v1/me/login-credentials`, action 20; C1c follow-up,
+    /// the XO's order of 8 November 2026): a credential-guessing signal from a live session, which is the actor.
+    CredentialChange {
+        principal: [u8; 16],
+        session: [u8; 16],
+    },
+}
+
+/// The refused verification draft `r` of `what` from `source_key`, carrying `suppressed` folded refusals: the
+/// `mgt.session.login_failed` / `_login_throttled` kinds (the check is a login verification through the same throttle),
+/// target the console (system scope), denied with the code, details `MgtLoginRefused` naming the operation, origin
+/// `http_console`. Never the login name or a secret.
+pub(crate) fn refused(
+    r: LoginRefusal,
+    what: Verifying,
+    source_key: &[u8],
+    suppressed: u32,
+) -> Draft {
+    let (operation, action, who) = match what {
+        Verifying::SignIn => (
+            "auth.sessions.create",
+            ACTION_SESSION_CREATE,
+            Who::Anonymous,
+        ),
+        Verifying::CredentialChange { principal, session } => (
+            "me.login_credentials.change",
+            ACTION_LOGIN_CREDENTIALS_CHANGE,
+            Who::Admin {
+                principal,
+                session: Some(session),
+            },
+        ),
+    };
     let m = proto::MgtLoginRefused {
         common: Some(proto::MgtCommon {
             origin: proto::MgtOrigin::HttpConsole as i32,
-            operation_name: "auth.sessions.create".into(),
+            operation_name: operation.into(),
             route_registry_version: 1,
             accepted_async: false,
         }),
@@ -382,8 +416,8 @@ pub(crate) fn login_refused(r: LoginRefusal, source_key: &[u8], suppressed: u32)
     };
     Draft {
         kind,
-        action: ACTION_SESSION_CREATE,
-        who: Who::Anonymous,
+        action,
+        who,
         what: What::Console,
         refused: Some(code),
         details: Some(details),

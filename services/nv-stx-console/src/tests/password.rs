@@ -3,7 +3,7 @@
 //! `mgt.credential.rotated` (nv-stx7's ruling as SEAM-14 owner, the code and action nv-stx3's, 8 November 2026).
 //!
 //! - DENY: a session under `must_change` is refused (403 `AUZ_DENIED`) on every route but the change and its sign-out;
-//!   a wrong current password (403 `AUZ_DENIED`), the same password again or a too-short one (422
+//!   a wrong current password (`AUZ_LOGIN_FAILED`, as a sign-in), the same password again or a too-short one (422
 //!   `MGT_FIELD_INVALID`) change nothing and write no record; after the change the old password and every session of
 //!   the principal (the changing one included) are refused.
 //! - ALLOW: under `must_change` the sign-out still works; the change answers 204 with one `mgt.credential.rotated`
@@ -108,7 +108,11 @@ fn own_password_change_clears_must_change_and_is_recorded_once() {
 
         // DENY: a wrong current password, the same password again, a too-short new one: nothing changes
         let (st, body) = ask(&c, addr, change(&a, WRONG, NEW)).await.unwrap();
-        assert_eq!((st, code(&body).as_str()), (403, "AUZ_DENIED"), "{body}");
+        assert_eq!(
+            (st, code(&body).as_str()),
+            (401, "AUZ_LOGIN_FAILED"),
+            "{body}"
+        );
         let (st, body) = ask(&c, addr, change(&a, PASSWORD, PASSWORD)).await.unwrap();
         assert_eq!(
             (st, code(&body).as_str()),
@@ -201,5 +205,133 @@ fn own_password_change_clears_must_change_and_is_recorded_once() {
     for s in [PASSWORD, NEW, WRONG] {
         assert!(!contains(&journal, s.as_bytes()), "{s} in the journal");
     }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The C1c follow-up (the XO's order on #1264 review M1): a refused password change is a credential-guessing signal
+/// from a live session, recorded through the sign-in's fold and cap. DENY: wrong current passwords give one
+/// `mgt.session.login_failed` record per source window naming the operation, the administrator and its session
+/// (action 20), the rest folded and carried with the right count; past the throttle one `_login_throttled` record;
+/// N rotating sources stay within the per-window cap. ALLOW: a correct change still answers 204 with its
+/// `mgt.credential.rotated` record.
+#[test]
+fn refused_password_changes_are_recorded_through_the_fold_and_cap() {
+    use std::sync::atomic::Ordering;
+
+    use nv_stx_telemetry::audit::proto::audit_details::Details;
+
+    use crate::api::audit::{FOLD_KEYS, LoginRefusal, Verifying};
+
+    let d = scratch("password-refused");
+    let (_, principal) =
+        init(&d, "root-admin", PASSWORD.as_bytes(), PasswordPolicy::FLOOR).unwrap();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (console, cfg) = prepare(&d, addr, None, PasswordPolicy::FLOOR).unwrap();
+        let held = std::sync::Arc::clone(&console);
+        let server = tokio::spawn(crate::api::serve(
+            listener,
+            tokio_rustls::TlsAcceptor::from(cfg),
+            console,
+        ));
+        let cert = std::fs::read(d.join(TLS_CERT_FILE)).unwrap();
+        let c = client(&cert, &[&rustls::version::TLS13]);
+        let (st, body) = ask(&c, addr, login("root-admin", PASSWORD)).await.unwrap();
+        assert_eq!(st, 201, "{body}");
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let a = v["access_token"].as_str().unwrap().to_owned();
+        let a_sid = v["session"]["session_id"].as_str().unwrap().to_owned();
+        // the refused-change records of `kind`: (session, suppressed), operation me.login_credentials.change only
+        let of = |kind: &str| -> Vec<(Option<String>, u32)> {
+            held.store()
+                .read(c1_view)
+                .unwrap()
+                .into_iter()
+                .filter(|x| x.kind == kind)
+                .filter_map(|x| {
+                    let m = match x.event.details.clone()?.details? {
+                        Details::MgtSessionLoginFailed(m)
+                        | Details::MgtSessionLoginThrottled(m) => m,
+                        _ => return None,
+                    };
+                    (m.common?.operation_name == "me.login_credentials.change").then(|| {
+                        assert_eq!(
+                            (x.action, x.principal.as_deref()),
+                            (20, Some(principal.to_text().as_str()))
+                        );
+                        (x.session.clone(), m.suppressed)
+                    })
+                })
+                .collect()
+        };
+        let from = [127, 0, 0, 2];
+
+        // DENY: three wrong current passwords: three AUZ_LOGIN_FAILED answers, one record (the session's), two folded
+        for _ in 0..3 {
+            let (st, body) = super::signin::ask_from(&c, from, addr, change(&a, WRONG, NEW)).await;
+            assert_eq!(
+                (st, code(&body).as_str()),
+                (401, "AUZ_LOGIN_FAILED"),
+                "{body}"
+            );
+        }
+        assert_eq!(of("mgt.session.login_failed"), [(Some(a_sid.clone()), 0)]);
+        // ... past the throttle (5 failures of the pair) a refusal is throttled: one record however many
+        let mut throttled = 0;
+        for _ in 0..6 {
+            let (st, body) = super::signin::ask_from(&c, from, addr, change(&a, WRONG, NEW)).await;
+            if st == 429 {
+                assert_eq!(code(&body), "AUZ_RATE_LIMITED");
+                throttled += 1;
+            } else {
+                assert_eq!(code(&body), "AUZ_LOGIN_FAILED", "{body}");
+            }
+        }
+        assert!(throttled >= 2, "the throttle engaged: {throttled}");
+        assert_eq!(of("mgt.session.login_throttled").len(), 1);
+        assert_eq!(of("mgt.session.login_failed").len(), 1);
+        // the next window's record carries the 4 failures folded into the first (5 failures before the throttle)
+        let change_of = Verifying::CredentialChange {
+            principal: *principal.as_bytes(),
+            session: crate::store::tests::credential_bytes(&a_sid),
+        };
+        held.skew_ms.store(61_000, Ordering::SeqCst);
+        held.verification_refused(LoginRefusal::Failed, change_of, &[4, 127, 0, 0, 2]);
+        assert_eq!(of("mgt.session.login_failed").last().unwrap().1, 4);
+        // N rotating sources in one window: at most FOLD_KEYS + 1 more records
+        held.skew_ms.store(122_000, Ordering::SeqCst);
+        for i in 0..500u16 {
+            let [hi, lo] = i.to_be_bytes();
+            held.verification_refused(LoginRefusal::Failed, change_of, &[4, 10, 1, hi, lo]);
+        }
+        assert_eq!(of("mgt.session.login_failed").len(), 2 + FOLD_KEYS + 1);
+        // the sign-in's folds are untouched: no refused sign-in was recorded
+        let sign_ins = held
+            .store()
+            .read(c1_view)
+            .unwrap()
+            .into_iter()
+            .filter(|x| x.kind == "mgt.session.login_failed" && x.action == 8)
+            .count();
+        assert_eq!(sign_ins, 0);
+
+        // ALLOW: the correct change still succeeds, with its record
+        let (st, body) = ask(&c, addr, change(&a, PASSWORD, NEW)).await.unwrap();
+        assert_eq!((st, body.as_str()), (204, ""));
+        let rotated = held
+            .store()
+            .read(c1_view)
+            .unwrap()
+            .into_iter()
+            .filter(|x| x.kind == "mgt.credential.rotated")
+            .count();
+        assert_eq!(rotated, 1);
+        server.abort();
+    });
     let _ = std::fs::remove_dir_all(&d);
 }
