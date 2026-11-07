@@ -222,4 +222,5 @@ fn argv_is_exactly_one_of_the_three_forms() {
     }
 }
 
+mod dev;
 mod enroll;

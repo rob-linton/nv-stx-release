@@ -46,6 +46,7 @@ use tokio_rustls::TlsAcceptor;
 
 use crate::store::{Accounts, CONSOLE_ADMIN_ROLE, ConsoleStore};
 
+pub(crate) mod dev;
 pub(crate) mod enroll;
 
 /// The head and the body bound.
@@ -457,6 +458,11 @@ async fn route<S: AsyncRead + Unpin>(
         .strip_prefix(enroll::REGISTERED_DEVICES_PATH)
         .and_then(|r| r.strip_prefix('/'))
         .filter(|n| !n.is_empty() && !n.contains('/'));
+    let dev_session = head
+        .target
+        .strip_prefix(dev::DEV_SESSIONS_PATH)
+        .and_then(|r| r.strip_prefix('/'))
+        .filter(|n| !n.is_empty() && !n.contains('/'));
     let item = authorization
         .as_deref()
         .and_then(|r| r.strip_prefix('/'))
@@ -490,6 +496,10 @@ async fn route<S: AsyncRead + Unpin>(
         }
         ("GET", enroll::REGISTERED_DEVICES_PATH) => enroll::devices(console),
         ("GET", _) if device.is_some() => enroll::device(device.unwrap_or_default(), console),
+        // the PDK role's /dev/v1 sessions (SEAM-17 §3.18.5), console session only
+        ("POST", dev::DEV_SESSIONS_PATH) => dev::create(&body, &session, console).await,
+        ("GET", dev::DEV_SESSIONS_PATH) => dev::list(console),
+        ("GET", _) if dev_session.is_some() => dev::get(dev_session.unwrap_or_default(), console),
         // SEAM-20 INV-ERR-06: an unknown route is the concealed not_found, for a verified caller only
         _ => Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None),
     }
