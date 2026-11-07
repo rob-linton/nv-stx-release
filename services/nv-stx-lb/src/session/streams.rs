@@ -17,8 +17,9 @@
 //! - **Overdue (P5-3d-2).** A unary call opened with [`Client::open_unary`] carries its forwarded budget; storage must
 //!   end the stream within it (INV-RPC-27). A caller that times out leaves the stream to storage's late answer, which
 //!   releases the slot; a stream still held [`ANSWER_GRACE`] past its budget ends the session (`overdue`).
-//! - **Credit.** [`Stream::recv`] returns one control-event credit for every `EVENT` it hands over, so the peer's
-//!   allowance follows what the caller has consumed (§3.12).
+//! - **Credit.** [`Stream::recv`] returns one control-event credit for every `EVENT` it hands over, in batches of
+//!   `machine::credit_batch` (half the agreed window), so the peer's allowance follows what the caller has consumed
+//!   (§3.12) and a small operation's events cost no `STREAM_CREDIT`.
 //! - **Ends.** A stream the machine hands back (`Unprocessed` after storage's GOAWAY, `Abandoned` at the drain budget or
 //!   a SESSION_ERROR) fails with that [`Ending`]; when the session is lost, every open stream's queue is dropped
 //!   ([`Ending::Lost`]) and the task returns [`Held::Lost`] (exit 75, P5-3c §0; P5-3d-4 replaces the exit with in-place
@@ -269,6 +270,9 @@ pub(crate) struct Client {
     features: FeatureSet,
     /// The largest REQUEST body this session can send: the agreed `max_frame_body` and the kernel's packet bound.
     request_cap: u32,
+    /// How many consumed events' credits a [`Stream`] gathers before it returns them (`machine::credit_batch` of the
+    /// agreed `initial_event_credits`).
+    credit_batch: u32,
 }
 
 impl core::fmt::Debug for Client {
@@ -347,6 +351,7 @@ impl Client {
             frames,
             commands: self.commands.clone(),
             owed: 0,
+            batch: self.credit_batch,
         })
     }
 }
@@ -370,6 +375,7 @@ impl Client {
                 commands,
                 features,
                 request_cap,
+                credit_batch: 1,
             },
             Box::new(queue),
         )
@@ -386,8 +392,10 @@ pub(crate) struct Stream {
     id: u64,
     frames: mpsc::Receiver<Item>,
     commands: mpsc::Sender<Command>,
-    /// Credits for events already handed over, returned before the next wait.
+    /// Credits for events already handed over, returned before the next wait once they reach `batch`.
     owed: u32,
+    /// The session's `credit_batch` (at least 1).
+    batch: u32,
 }
 
 impl core::fmt::Debug for Stream {
@@ -409,13 +417,14 @@ impl Stream {
     }
 
     /// The next frame of this stream. Every `EVENT` handed over earns storage one control-event credit back, returned
-    /// before this call waits for the next frame (§3.12), so storage's allowance follows what the caller has consumed.
-    /// Cancel-safe: a cancelled call loses neither a frame nor a credit.
+    /// before this call waits for the next frame (§3.12) once `credit_batch` of them are owed, so storage's allowance
+    /// follows what the caller has consumed and never drops below `initial - batch + 1` while the caller waits; a
+    /// small operation's events cost no STREAM_CREDIT. Cancel-safe: a cancelled call loses neither a frame nor a credit.
     ///
     /// # Errors
     /// The [`Ending`] of a stream that ended without its terminal frame.
     pub(crate) async fn recv(&mut self) -> Result<Inbound, Ending> {
-        if self.owed > 0 {
+        if self.owed >= self.batch {
             // SEAM-08 INV-RPC-16: the credit goes back only once the caller has taken the event; a session that is gone
             // takes none, and the wait below reports it
             if let Ok(permit) = self.commands.reserve().await {
@@ -538,6 +547,7 @@ pub(crate) fn serve(
         commands,
         features: r.negotiated.features,
         request_cap: r.request_cap(),
+        credit_batch: nv_stx_rpc::machine::credit_batch(r.negotiated.limits.initial_event_credits),
     };
     (client, run(r, queue, stop))
 }

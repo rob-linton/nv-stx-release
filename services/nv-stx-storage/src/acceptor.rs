@@ -2097,6 +2097,7 @@ fn answer_exec(
                 meta,
                 keys,
                 pending: std::collections::VecDeque::new(),
+                owed: 0,
             };
             exec.dispatch(env, d, kind, &mut io)
         }
@@ -2131,6 +2132,8 @@ struct ConnStream<'a> {
     keys: &'a ReadyKeys,
     /// Events of this stream read while waiting for credit, delivered first.
     pending: std::collections::VecDeque<nv_stx_rpc::proto::exec::StreamEvent>,
+    /// Credits for events received and not yet returned (fewer than the session's `credit_batch`).
+    owed: u32,
 }
 
 #[cfg(feature = "bed-config-source")]
@@ -2162,11 +2165,17 @@ impl ConnStream<'_> {
             if !ev.as_ref().is_ok_and(payload_window) {
                 self.conn.wipe(n);
             }
-            // the event is consumed: one credit back to the lb (its allowance stays at the initial window)
-            if let Ok(a) = self.conn.session.grant_credit(self.id, 1)
-                && self.conn.exec(vec![a])
-            {
-                return Err(StreamClosed);
+            // the event is consumed: its credit goes back to the lb in batches of half the window
+            // (`machine::credit_batch`), so the lb always keeps more than half its allowance and a small PUT's events
+            // cost no STREAM_CREDIT (SEAM-08 §3.6 rule 9; the bound is unchanged: one credit per event received)
+            self.owed = self.owed.saturating_add(1);
+            if self.owed >= self.conn.session.credit_batch() {
+                let owed = core::mem::take(&mut self.owed);
+                if let Ok(a) = self.conn.session.grant_credit(self.id, owed)
+                    && self.conn.exec(vec![a])
+                {
+                    return Err(StreamClosed);
+                }
             }
             return ev.map(Some).map_err(|_| StreamClosed);
         }
@@ -3292,6 +3301,7 @@ mod tests {
             meta: None,
             keys: &keys,
             pending: std::collections::VecDeque::new(),
+            owed: 0,
         };
         // PRESERVE
         let n = send(&window.encode_to_vec());
@@ -3312,6 +3322,116 @@ mod tests {
         assert!(
             io.conn.buf[..n].iter().all(|b| *b == 0),
             "an undecodable frame is wiped"
+        );
+    }
+
+    /// XO order, 7 November 2026 (frame decode: 8 STREAM_CREDIT frames per 64 KiB PUT on main). PRESERVE: a 64 KiB
+    /// PUT's 4 lb events (2 WindowPosted, StreamEnd, the permit) cost no STREAM_CREDIT, and a 40-event stream still
+    /// flows, its credits returned in 5 batches of 8 (`credit_batch` of 16) with the lb never short of a credit.
+    /// DENY: flow control still bounds memory: with storage taking nothing more, the lb's machine sends exactly its
+    /// 16-credit window and refuses the 17th event.
+    #[cfg(feature = "bed-config-source")]
+    #[test]
+    fn a_small_puts_events_cost_no_stream_credit_and_a_long_stream_is_still_bounded() {
+        use nv_stx_rpc::proto::exec as px;
+        let (me, peer) = pair("credit-batch");
+        let mut lb = ready_machine(Side::Initiator, SessionConfig::default());
+        let id = lb.open_stream().expect("open");
+        let req = FrameHeader::new(FrameType::Request, 0, id, 1, lb.decode_limits()).expect("hdr");
+        peer.send(&[&req.encode()[..], &[0u8][..]].concat())
+            .expect("request");
+        let mut conn = Conn {
+            sock: me,
+            session: ready_machine(Side::Acceptor, SessionConfig::default()),
+            started: Instant::now(),
+            buf: Zeroizing::new(Vec::new()),
+            reading_since: std::cell::Cell::new(None),
+            send_buf: std::cell::RefCell::new(Zeroizing::new(Vec::new())),
+        };
+        conn.size_buffer();
+        let stop = AtomicBool::new(false);
+        let Recv::Frame(h, n) = conn.recv(&stop) else {
+            panic!("the lb's REQUEST");
+        };
+        assert!(!conn.feed(h, n));
+        conn.wipe(n);
+        let keys = ready_keys();
+        let mut io = ConnStream {
+            conn: &mut conn,
+            id,
+            stop: &stop,
+            meta: None,
+            keys: &keys,
+            pending: std::collections::VecDeque::new(),
+            owed: 0,
+        };
+        let event = |seq: u32| px::StreamEvent {
+            event: Some(px::stream_event::Event::WindowPosted(px::WindowPosted {
+                seq,
+                logical_offset: u64::from(seq) * 16,
+                len: 16,
+                window: vec![0xA5; 16],
+                crc32c: 1,
+            })),
+        };
+        // the lb sends one event only with one of its machine's credits
+        let send = |lb: &mut Session, seq: u32| -> Result<(), nv_stx_rpc::machine::LocalError> {
+            lb.send_event(id)?;
+            let body = event(seq).encode_to_vec();
+            let len = u32::try_from(body.len()).expect("len");
+            let h =
+                FrameHeader::new(FrameType::Event, 0, id, len, lb.decode_limits()).expect("hdr");
+            peer.send(&[&h.encode()[..], &body].concat())
+                .expect("event");
+            Ok(())
+        };
+        // every STREAM_CREDIT storage has sent so far, fed to the lb's machine: (frames, events)
+        let mut buf = vec![0u8; HEADER_LEN + DEFAULT_MAX_FRAME_BODY as usize + 1];
+        let mut drain = |lb: &mut Session| {
+            let (mut frames, mut events) = (0u32, 0u32);
+            while matches!(poll_in(peer.as_fd(), 0), Ok(true)) {
+                let n = peer.recv(&mut buf).expect("recv");
+                let (h, body) =
+                    frame::decode_datagram(&buf[..n], lb.decode_limits()).expect("frame");
+                assert_eq!(
+                    h.frame_type(),
+                    FrameType::StreamCredit,
+                    "storage sends only credit here"
+                );
+                frames += 1;
+                events += proto::Credit::decode(body).expect("credit").events;
+                assert!(lb.on_frame(h, &body.to_vec(), 1).is_empty());
+            }
+            (frames, events)
+        };
+        // PRESERVE: a 64 KiB PUT's 4 events
+        for seq in 0..4 {
+            send(&mut lb, seq).expect("a credit for each of the PUT's events");
+            assert_eq!(io.pump().ok().flatten(), Some(event(seq)));
+        }
+        assert_eq!(drain(&mut lb), (0, 0), "a small PUT costs no STREAM_CREDIT");
+        // PRESERVE: 36 more, each sent as soon as the lb has a credit
+        let (mut frames, mut events) = (0, 0);
+        for seq in 4..40 {
+            send(&mut lb, seq).expect("the lb is never short of a credit");
+            assert_eq!(io.pump().ok().flatten(), Some(event(seq)));
+            let (f, e) = drain(&mut lb);
+            frames += f;
+            events += e;
+        }
+        assert_eq!(
+            (frames, events),
+            (5, 40),
+            "40 events' credits in 5 batches of 8"
+        );
+        // DENY: storage takes nothing more; the lb sends its full window of 16 and no 17th
+        for seq in 40..56 {
+            send(&mut lb, seq).expect("the window");
+        }
+        assert_eq!(
+            send(&mut lb, 56),
+            Err(nv_stx_rpc::machine::LocalError::NoCredit),
+            "the 17th event past the last credit is refused"
         );
     }
 
@@ -3358,6 +3478,7 @@ mod tests {
                 meta: None,
                 keys: &keys,
                 pending: std::collections::VecDeque::new(),
+                owed: 0,
             };
             if serve {
                 assert_eq!(crate::exec::serve::serving(&mut io, op), Some(()));

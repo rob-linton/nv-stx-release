@@ -8,8 +8,42 @@ use nv_stx_rpc::features::{Feature, FeatureSet};
 use nv_stx_rpc::frame::{DecodeLimits, END_STREAM, FrameHeader, FrameType, INLINE_PAYLOAD};
 use nv_stx_rpc::hello::Negotiated;
 use nv_stx_rpc::machine::{
-    Action, GoAwayReason, LocalError, Phase, Session, SessionConfig, session_error_for,
+    Action, GoAwayReason, LocalError, Phase, Session, SessionConfig, credit_batch,
+    session_error_for,
 };
+
+/// The receiver's credit batch: half the agreed window, never 0, so a batched receiver always leaves its peer at least
+/// `initial - batch + 1` credits. DENY: the machine's bound is unchanged; a peer that sends past the allowance a
+/// batching receiver left it is still refused.
+#[test]
+fn credit_batch_is_half_the_window_and_never_zero() {
+    for (initial, batch) in [
+        (0, 1),
+        (1, 1),
+        (2, 1),
+        (3, 1),
+        (16, 8),
+        (17, 8),
+        (u32::MAX, u32::MAX / 2),
+    ] {
+        assert_eq!(credit_batch(initial), batch, "initial {initial}");
+        assert!(batch >= 1 && (initial == 0 || batch <= initial));
+    }
+    let mut s = ready(8, 16);
+    assert_eq!(s.credit_batch(), 8);
+    frame(&mut s, FrameType::Request, 0, 1, b"", 3);
+    // no credit returned: the 16 initial credits are the whole allowance
+    for _ in 0..16 {
+        assert!(frame(&mut s, FrameType::Event, 0, 1, b"", 4).is_empty());
+    }
+    assert!(
+        closed_with(
+            &frame(&mut s, FrameType::Event, 0, 1, b"", 4),
+            RpcStatus::ProtocolViolation
+        ),
+        "the 17th event without a credit is refused"
+    );
+}
 use nv_stx_rpc::proto;
 use nv_stx_rpc::session::{Limits, Side};
 use nv_stx_rpc::status::RpcStatus;

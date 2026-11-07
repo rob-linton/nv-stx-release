@@ -1006,6 +1006,31 @@ fn events_beyond_the_initial_credit_flow_as_the_lb_consumes_them() {
     assert_eq!(held, Held::Stopped);
 }
 
+/// XO order, 7 November 2026 (frame decode: 5 lb STREAM_CREDITs per 64 KiB PUT on main). PRESERVE: storage's 5
+/// events of a 64 KiB PUT (Accepted, 2 WindowGrant, 2 WindowReleased) and its terminal RESPONSE all arrive, and the lb
+/// returns no STREAM_CREDIT for them: 5 is below the batch of 8 (`credit_batch` of 16). The 40-event test above is the
+/// long stream, still flowing on batched credits; the 17-against-16 test below is the bound.
+#[test]
+fn a_small_puts_events_cost_the_lb_no_stream_credit() {
+    let (c, storage) = case("small");
+    let script = Script::meta(&storage, vec![Answer::Events(5)]);
+    let (got, held, r) = with_streams(&c, storage, script, async |client: streams::Client| {
+        let mut s = client.open(lookup_envelope(1), true).await.expect("open");
+        let mut events = 0;
+        loop {
+            match s.recv().await.expect("a frame") {
+                streams::Inbound::Event { .. } => events += 1,
+                streams::Inbound::Response { end, .. } => return (events, end),
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+    });
+    assert_eq!(got, (5, true), "every event, then the terminal RESPONSE");
+    assert_eq!(r.events_sent, 5);
+    assert_eq!(r.credits, 0, "no STREAM_CREDIT for a small PUT's events");
+    assert_eq!(held, Held::Stopped);
+}
+
 /// A PUT posts its next window while the session task sends the previous one (`queue_event`, then `EventSent::sent`):
 /// three EVENTs queued without waiting are each confirmed, and storage receives them in the order queued, the last
 /// with END_STREAM. Storage never answers, so both halves stay open.
