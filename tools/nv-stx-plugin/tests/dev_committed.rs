@@ -46,6 +46,10 @@ fn seen(ev: &CommittedEvent) -> Result<(), Reason> {
             std::hint::spin_loop();
         }
     }
+    // a crashing observer: the panic ends the worker
+    if ev.key() == "boom" {
+        panic!("the observer crashed");
+    }
     match ev.user_metadata("dataset-id") {
         Some(_) if ev.bucket() == "b1" && ev.key() == "k/1" && ev.size() == 65536 => Ok(()),
         Some(_) => Err(Reason::new("unexpected object")),
@@ -209,7 +213,7 @@ fn an_object_committed_observer_acks_with_dataset_id_and_errs_without() {
             },
             DEADLINE,
         );
-        (r, std::time::Instant::now())
+        (r, std::time::Instant::now(), observer)
     });
     // the observer is in its loop (well before its deadline) when the gates are asked
     std::thread::sleep(Duration::from_millis(500));
@@ -237,7 +241,7 @@ fn an_object_committed_observer_acks_with_dataset_id_and_errs_without() {
     );
     let deny_took = t.elapsed();
     let gates_done = std::time::Instant::now();
-    let (observed, observer_done) = hung.join().unwrap();
+    let (observed, observer_done, observer) = hung.join().unwrap();
     assert_eq!(allow, Ok(GateOutcome::Continue));
     assert!(
         allow_took < fast,
@@ -258,6 +262,41 @@ fn an_object_committed_observer_acks_with_dataset_id_and_errs_without() {
         "the gates finished after the observer gave up"
     );
     assert!(observed.is_err(), "a wedged observer acked: {observed:?}");
+
+    // WP-D1-07 task 7: the wedged worker is never asked again. On the same host session, the next event is
+    // acknowledged by a fresh worker process (before this, the session stayed broken until `dev --serve` restarted)
+    assert_eq!(
+        observer.committed(7, committed, event(&with), DEADLINE),
+        Ok(())
+    );
+    // a crashing observer: its event fails (never an ack), and the session's next event is acknowledged by a fresh
+    // worker
+    let boom = CommittedView {
+        bucket: b"b1",
+        key: b"boom",
+        size: 1,
+        content_type: b"",
+        user_metadata: &[],
+    };
+    let crashed = observer.committed(8, committed, boom, DEADLINE);
+    assert!(crashed.is_err(), "a crashed observer acked: {crashed:?}");
+    assert_eq!(
+        observer.committed(9, committed, event(&with), DEADLINE),
+        Ok(())
+    );
+    // and the gate's own session never noticed
+    assert_eq!(
+        gate.gate(
+            10,
+            put_admit,
+            MetadataView {
+                content_type: b"text/csv",
+                user_metadata: &with,
+            },
+            DEADLINE
+        ),
+        Ok(GateOutcome::Continue)
+    );
 
     drop(gate);
     drop(_serving);

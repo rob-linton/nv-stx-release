@@ -276,13 +276,22 @@ pub fn serve_uid() -> u32 {
 /// host must run as this process's own user (`SO_PEERCRED`). Any failure to answer (an unknown hook, metadata that is
 /// not UTF-8, a worker that errs, times out or died) is the registered `EXT_PROVIDER_UNAVAILABLE`, so the host's gate
 /// fails closed, never open (SEAM-16 INV-EXT-18).
+///
+/// WP-D1-07 task 7: a worker that failed (it crashed, timed out, or broke its session) is never asked again. Before
+/// the session's next `DISPATCH` it is replaced by a fresh process from `relaunch` (INV-EXT-29, INV-EXT-59), whose
+/// digest must be the one this session's `HELLO` pinned; a relaunch that fails, or runs other bytes, answers
+/// `EXT_PROVIDER_UNAVAILABLE` and is tried again at the next `DISPATCH`. A typed author error (`HookError`) leaves the
+/// worker in place.
 #[cfg(feature = "local-launch")]
 pub fn serve_dev_gate(
     stream: &mut std::os::unix::net::UnixStream,
     worker: &mut LocalDevWorker,
+    mut relaunch: impl FnMut() -> Result<LocalDevWorker, LaunchError>,
 ) -> Result<ServeEnd, ServeError> {
     use nv_stx_extension_api::provider_channel::dev_gate;
     const UNAVAILABLE: &str = "EXT_PROVIDER_UNAVAILABLE";
+    let pinned = worker.digest;
+    let mut failed = false;
     let hello = nv_stx_provider_sdk::nvpv::ProviderHello {
         release_digest: worker.digest,
         families: vec![(
@@ -294,23 +303,57 @@ pub fn serve_dev_gate(
     };
     let me = serve_uid();
     nv_stx_provider_sdk::nvpv::serve(stream, &hello, Some(me), |_family, method, body| {
+        // SEAM-16 INV-EXT-29: a failed worker is replaced by a fresh process, never asked again
+        if failed {
+            let fresh = relaunch().map_err(|_| UNAVAILABLE)?;
+            if fresh.digest != pinned {
+                return Err(UNAVAILABLE);
+            }
+            *worker = fresh;
+            failed = false;
+        }
         let hook = HookId::from_code(method).ok_or(UNAVAILABLE)?;
-        if hook.name() == "object.committed" {
-            return serve_committed(worker, hook, body);
-        }
-        let req = dev_gate::decode_request(body).map_err(|_| UNAVAILABLE)?;
-        let content_type = String::from_utf8(req.content_type).map_err(|_| UNAVAILABLE)?;
-        let mut metadata = BTreeMap::new();
-        for e in req.user_metadata {
-            let name = String::from_utf8(e.name).map_err(|_| UNAVAILABLE)?;
-            let value = String::from_utf8(e.value).map_err(|_| UNAVAILABLE)?;
-            metadata.insert(name, value);
-        }
-        let outcome = worker
-            .invoke(hook, metadata, &content_type, SERVE_INVOKE_DEADLINE)
-            .map_err(|_| UNAVAILABLE)?;
-        dev_gate::encode_reply(&outcome).map_err(|_| UNAVAILABLE)
+        let answered = if hook.name() == "object.committed" {
+            serve_committed(worker, hook, body)
+        } else {
+            serve_gate(worker, hook, body)
+        };
+        answered.map_err(|f| {
+            failed |= f == Served::WorkerFailed;
+            UNAVAILABLE
+        })
     })
+}
+
+/// Why a served `DISPATCH` was not answered: the request itself, or the worker (which is then replaced).
+#[cfg(feature = "local-launch")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Served {
+    BadRequest,
+    WorkerFailed,
+}
+
+/// One served metadata gate: the worker's outcome, or why there is none.
+#[cfg(feature = "local-launch")]
+fn serve_gate(worker: &mut LocalDevWorker, hook: HookId, body: &[u8]) -> Result<Vec<u8>, Served> {
+    use nv_stx_extension_api::provider_channel::dev_gate;
+    let req = dev_gate::decode_request(body).map_err(|_| Served::BadRequest)?;
+    let utf8 = |b: Vec<u8>| String::from_utf8(b).map_err(|_| Served::BadRequest);
+    let content_type = utf8(req.content_type)?;
+    let mut metadata = BTreeMap::new();
+    for e in req.user_metadata {
+        metadata.insert(utf8(e.name)?, utf8(e.value)?);
+    }
+    let outcome = worker
+        .invoke(hook, metadata, &content_type, SERVE_INVOKE_DEADLINE)
+        .map_err(|e| {
+            if e == ExtError::HookError {
+                Served::BadRequest
+            } else {
+                Served::WorkerFailed
+            }
+        })?;
+    dev_gate::encode_reply(&outcome).map_err(|_| Served::BadRequest)
 }
 
 /// One served `object.committed` event (family minor 1): the worker's `Ack` is `COMMITTED_ACK`; its typed author
@@ -321,11 +364,10 @@ fn serve_committed(
     worker: &mut LocalDevWorker,
     hook: HookId,
     body: &[u8],
-) -> Result<Vec<u8>, &'static str> {
+) -> Result<Vec<u8>, Served> {
     use nv_stx_extension_api::provider_channel::dev_gate;
-    const UNAVAILABLE: &str = "EXT_PROVIDER_UNAVAILABLE";
-    let utf8 = |b: Vec<u8>| String::from_utf8(b).map_err(|_| UNAVAILABLE);
-    let req = dev_gate::decode_committed(body).map_err(|_| UNAVAILABLE)?;
+    let utf8 = |b: Vec<u8>| String::from_utf8(b).map_err(|_| Served::BadRequest);
+    let req = dev_gate::decode_committed(body).map_err(|_| Served::BadRequest)?;
     let mut user_metadata = BTreeMap::new();
     for e in req.user_metadata {
         user_metadata.insert(utf8(e.name)?, utf8(e.value)?);
@@ -342,7 +384,7 @@ fn serve_committed(
         Err(ExtError::HookError) => Ok(dev_gate::encode_committed_reply(Err(
             "the observer answered an error",
         ))),
-        Err(_) => Err(UNAVAILABLE),
+        Err(_) => Err(Served::WorkerFailed),
     }
 }
 
