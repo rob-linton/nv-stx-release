@@ -25,7 +25,8 @@ pub const MAX_STORED_VALUE_LEN: usize = MAX_VERSION_VALUE_LEN;
 /// The value bound of the family `key` names: [`MAX_VERSION_VALUE_LEN`] for a namespace (or restore-staging)
 /// ObjectVersion, [`MAX_VALUE_LEN`] for every other family.
 pub fn max_value_len(key: &KeyHeader) -> usize {
-    match (key.domain, key.family) {
+    // a grouped ObjectVersion (K-6) keeps its bound: the record family, not the 0xE7 key family
+    match (key.domain, key.record_family) {
         (DomainClass::Namespace | DomainClass::NamespaceStaging, FAMILY_OBJECT_VERSION) => {
             MAX_VERSION_VALUE_LEN
         }
@@ -136,7 +137,8 @@ fn check_ownership(key: &KeyHeader, h: &ValueHeader) -> Result<(), MdCodecError>
 }
 
 fn check_header(key: &KeyHeader, h: &ValueHeader) -> Result<(), MdCodecError> {
-    if h.domain != key.domain || h.family != key.family {
+    // D37 K-6: a grouped key's value carries its record's logical family, never 0xE7
+    if h.domain != key.domain || h.family != key.record_family {
         return Err(malformed("domain_class or family differs from the key"));
     }
     let [seam, _] = h.schema_id.to_be_bytes();
@@ -152,7 +154,9 @@ fn check_header(key: &KeyHeader, h: &ValueHeader) -> Result<(), MdCodecError> {
         key.domain,
         DomainClass::Namespace | DomainClass::NamespaceStaging
     );
-    if h.flags & FLAG_EXTERNAL_BODY != 0 && !(ns_domain && key.family == FAMILY_MANIFEST_PAGE) {
+    if h.flags & FLAG_EXTERNAL_BODY != 0
+        && !(ns_domain && key.record_family == FAMILY_MANIFEST_PAGE)
+    {
         return Err(malformed("external-body flag outside ManifestPage 0x20"));
     }
     if h.required_caps.contains(&0) {
@@ -471,6 +475,45 @@ mod tests {
         );
         assert!(decode_value(&k, &v, &[0x0042]).is_ok());
         assert!(encode_value(&k, &header(), &vec![0u8; MAX_VALUE_LEN]).is_err());
+    }
+
+    /// D37 K-6: a grouped key's value carries the record's logical family (never 0xE7); a grouped ObjectVersion keeps
+    /// its inline bound and a grouped ManifestPage may still be external.
+    #[test]
+    fn a_grouped_value_carries_its_record_family() {
+        let grouped = |family: u8, id: bool, page: bool| {
+            let mut b = KeyBuf::object_group(&T, &N, &[0x5A; 16], b"k", family).unwrap();
+            if id {
+                b.id(&[0x5A; 16]).unwrap();
+            }
+            if page {
+                b.u32(0);
+            }
+            read_header(b.as_bytes()).unwrap().0
+        };
+        let vk = grouped(0x11, true, false);
+        assert_eq!((vk.family, vk.record_family), (0xE7, 0x11));
+        let mut h = header();
+        h.family = 0x11;
+        h.schema_id = 0x0302;
+        // ALLOW: logical family; DENY: the key's 0xE7 byte, or another family
+        assert!(encode_value(&vk, &h, b"").is_ok());
+        h.family = 0xE7;
+        assert!(encode_value(&vk, &h, b"").is_err());
+        h.family = 0x10;
+        assert!(encode_value(&vk, &h, b"").is_err());
+        assert_eq!(max_value_len(&vk), MAX_VERSION_VALUE_LEN);
+        let pk = grouped(FAMILY_MANIFEST_PAGE, true, true);
+        let mut h = header();
+        h.family = FAMILY_MANIFEST_PAGE;
+        h.flags = FLAG_EXTERNAL_BODY;
+        assert!(encode_value(&pk, &h, b"").is_ok());
+        let lk = grouped(0x12, false, false);
+        let mut h = header();
+        h.family = 0x12;
+        h.flags = FLAG_EXTERNAL_BODY;
+        assert!(encode_value(&lk, &h, b"").is_err());
+        assert_eq!(max_value_len(&lk), MAX_VALUE_LEN);
     }
 
     /// B4: only a namespace ObjectVersion `0x11` value may exceed 64 KiB, by at most the 128 KiB inline payload;

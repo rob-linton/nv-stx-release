@@ -131,6 +131,20 @@ impl KeyBuf {
         Ok(k)
     }
 
+    /// ObjectGroup `0xE7` (K-6): `tenant_id`, `namespace_id`, `0xE7`, `bucket_id`, `esc(key)`, then the logical
+    /// `family`; the caller appends the family's tuple without its `bucket_id` and `key`.
+    pub fn object_group(
+        tenant: &[u8; 16],
+        namespace: &[u8; 16],
+        bucket: &[u8; 16],
+        key: &[u8],
+        family: u8,
+    ) -> Result<Self, MdCodecError> {
+        let mut k = Self::namespace(tenant, namespace, FAMILY_OBJECT_GROUP)?;
+        k.id(bucket)?.esc(key).0.push(family);
+        Ok(k)
+    }
+
     pub fn infrastructure(family: u8) -> Self {
         let mut k = Self::start(DomainClass::Infrastructure);
         k.0.push(family);
@@ -291,7 +305,14 @@ pub struct KeyHeader {
     /// Present for Administrative keys.
     pub admin_scope: Option<AdminScope>,
     pub family: u8,
+    /// The family of the record the key names: `family`, except under an ObjectGroup `0xE7` key, where it is the
+    /// logical family byte after `bucket_id ‖ esc(key)` (D37 key layout, K-6). Value headers carry this one.
+    pub record_family: u8,
 }
+
+/// ObjectGroup (D37 key layout, operator ruling q50): one object's records under
+/// `ns header ‖ 0xE7 ‖ bucket_id ‖ esc(key)`, then the logical family byte and its tuple without bucket and key.
+pub const FAMILY_OBJECT_GROUP: u8 = 0xE7;
 
 /// Reads tuple components after the header. Every read is bounds-checked; [`KeyReader::finish`] rejects trailing
 /// bytes (CT-MD-02).
@@ -417,6 +438,7 @@ pub fn read_header(key: &[u8]) -> Result<(KeyHeader, KeyReader<'_>), MdCodecErro
         restore: None,
         admin_scope: None,
         family: 0,
+        record_family: 0,
     };
     match domain {
         DomainClass::Namespace => {
@@ -440,6 +462,18 @@ pub fn read_header(key: &[u8]) -> Result<(KeyHeader, KeyReader<'_>), MdCodecErro
         DomainClass::Infrastructure | DomainClass::Deployment => {}
     }
     h.family = r.byte()?;
+    h.record_family = h.family;
+    let ns = matches!(
+        domain,
+        DomainClass::Namespace | DomainClass::NamespaceStaging
+    );
+    if ns && h.family == FAMILY_OBJECT_GROUP {
+        // the logical family follows bucket_id ‖ esc(key); the returned reader still starts at bucket_id
+        let mut peek = KeyReader { rest: r.rest };
+        peek.id()?;
+        peek.esc()?;
+        h.record_family = peek.byte()?;
+    }
     Ok((h, r))
 }
 
