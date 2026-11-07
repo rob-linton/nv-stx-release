@@ -2154,8 +2154,9 @@ The rules:
     `None`, meaning "current at the holder's resolve" (in code `BoundGeneration::UnresolvedCurrent`, SEAM-02 §3.13's
     one sentinel). Verify step 5 compares the
     generation only when the binding has one; for an unbound one, the holder pins the generation it resolves in its
-    step-6 snapshot. The token is still single-use per execution. The range binds the request's `range_spec` as sent,
-    and K8 still applies. The lb's policy-cache rule: a GET decided from a cached answer is decided again uncached when
+    step-6 snapshot. The token is still single-use per execution. The token binds the range [0, u64::MAX), never the
+    request's `range_spec` (as merged, `relay.rs`; SEAM-02 §3.13 condition 4): the served range is reported in
+    `HeadConfirm.served`. K8 still applies. The lb's policy-cache rule: a GET decided from a cached answer is decided again uncached when
     the worker answers `STALE_GENERATION` (as with ResolveRead's `AUZ_POLICY_CHANGED`).
   - (0.20, OD-AUZ-34 (a)) **An `ObjectDelete` needs a request that named its version.** The context's selector
     (SEAM-02 0.33 `RequestContext::selector()`, the request's own, kept on the resolved target) must be `Id(_)` or
