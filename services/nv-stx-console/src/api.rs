@@ -122,6 +122,8 @@ pub(crate) struct Console {
     /// A test's clock skew, added to the console's monotonic time (moves sessions past their deadlines).
     #[cfg(test)]
     pub(crate) skew_ms: std::sync::atomic::AtomicU64,
+    /// The refused sign-in records' global ceiling ([`audit::REFUSAL_CEILING`]; a test lowers it).
+    pub(crate) refusal_ceiling: std::sync::atomic::AtomicU64,
 }
 
 /// The console's public name and origin: `identity` is the host (a DNS name or an IP address), `origin` is
@@ -182,6 +184,7 @@ impl Console {
             crash_after_expiry_record: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             skew_ms: std::sync::atomic::AtomicU64::new(0),
+            refusal_ceiling: std::sync::atomic::AtomicU64::new(audit::REFUSAL_CEILING),
         })
     }
 
@@ -360,15 +363,27 @@ impl Console {
         let draft = audit::login_refused(r, source, suppressed);
         let console_id = self.store.console_id_bytes();
         let wall = self.wall_ms();
-        if let Err(e) = self
-            .store
-            .transact(|e| audit::record(e, console_id, wall, &draft).map(|rec| (vec![rec], ())))
-        {
-            // its count is carried into the source's next record, never dropped uncounted
-            if let Ok(mut f) = fold.lock() {
-                f.unwritten(source, suppressed);
+        let ceiling = self
+            .refusal_ceiling
+            .load(std::sync::atomic::Ordering::SeqCst);
+        // the ceiling is read under the store lock, in the batch it bounds
+        match self.store.transact(|e| {
+            if e.refused_sign_ins >= ceiling {
+                return Ok((Vec::new(), false));
             }
-            tracing::warn!(f.refusal = ?r, f.suppressed = suppressed, error = ?e, "refused console login: the C1 audit record was not written; its count is carried forward");
+            audit::record(e, console_id, wall, &draft).map(|rec| (vec![rec], true))
+        }) {
+            Ok(true) => {}
+            Ok(false) => {
+                tracing::warn!(f.refusal = ?r, f.suppressed = suppressed, f.ceiling = ceiling, "refused console login: the store holds the ceiling of refused sign-in records; this one is not written");
+            }
+            Err(e) => {
+                // its count is carried into the source's next record, never dropped uncounted
+                if let Ok(mut f) = fold.lock() {
+                    f.unwritten(source, suppressed);
+                }
+                tracing::warn!(f.refusal = ?r, f.suppressed = suppressed, error = ?e, "refused console login: the C1 audit record was not written; its count is carried forward");
+            }
         }
     }
 

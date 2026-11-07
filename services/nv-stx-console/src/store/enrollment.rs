@@ -563,14 +563,31 @@ impl Rec {
     }
 }
 
-/// The console session an encoded C1 event records the expiry of, if it is a `mgt.session.expired` event.
-fn expired_session(event: &[u8]) -> Option<[u8; 16]> {
-    let d = nv_stx_telemetry::audit::decode(event).ok()?;
+/// What the state keeps of an encoded C1 event: the console session it records the expiry of (`mgt.session.expired`),
+/// or whether it is a refused sign-in record (`mgt.session.login_failed` or `_login_throttled`).
+enum C1Fact {
+    Expired([u8; 16]),
+    RefusedSignIn,
+    Other,
+}
+
+fn c1_fact(event: &[u8]) -> C1Fact {
+    use nv_stx_telemetry::audit::kinds::{
+        MGT_SESSION_EXPIRED, MGT_SESSION_LOGIN_FAILED, MGT_SESSION_LOGIN_THROTTLED,
+    };
+    let Ok(d) = nv_stx_telemetry::audit::decode(event) else {
+        return C1Fact::Other;
+    };
     let ev = d.event();
-    if ev.kind_code != nv_stx_telemetry::audit::kinds::MGT_SESSION_EXPIRED {
-        return None;
+    match ev.kind_code {
+        MGT_SESSION_EXPIRED => ev
+            .target
+            .as_ref()
+            .and_then(|t| <[u8; 16]>::try_from(t.resource_id.as_slice()).ok())
+            .map_or(C1Fact::Other, C1Fact::Expired),
+        MGT_SESSION_LOGIN_FAILED | MGT_SESSION_LOGIN_THROTTLED => C1Fact::RefusedSignIn,
+        _ => C1Fact::Other,
     }
-    <[u8; 16]>::try_from(ev.target.as_ref()?.resource_id.as_slice()).ok()
 }
 
 /// The enrollment and session state the journal replays to.
@@ -593,6 +610,8 @@ pub(crate) struct Enrollment {
     /// open: an expiry is written once per session even across a crash between its record and the in-memory mark
     /// (nv-stx3's C1b condition, 8 November 2026).
     pub(crate) expired_sessions: std::collections::BTreeSet<[u8; 16]>,
+    /// How many refused sign-in records C1 holds (counted at open and as written): the ceiling's measure.
+    pub(crate) refused_sign_ins: u64,
 }
 
 impl Enrollment {
@@ -692,8 +711,14 @@ impl Enrollment {
             }
             Rec::Audit(x) => self.audit.push(x),
             Rec::C1(x) => {
-                if let Some(s) = expired_session(&x.event) {
-                    self.expired_sessions.insert(s);
+                match c1_fact(&x.event) {
+                    C1Fact::Expired(s) => {
+                        self.expired_sessions.insert(s);
+                    }
+                    C1Fact::RefusedSignIn => {
+                        self.refused_sign_ins = self.refused_sign_ins.saturating_add(1);
+                    }
+                    C1Fact::Other => {}
                 }
                 self.c1.push(x);
             }

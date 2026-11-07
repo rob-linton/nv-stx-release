@@ -54,8 +54,14 @@ pub(crate) const ACTION_GRANTS_REVOKE: u32 = 16;
 pub(crate) const ACTION_GRANTS_REDEEM: u32 = 17;
 /// SEAM-18 §3.7 refusal folding: one record per key per window ...
 pub(crate) const FOLD_WINDOW_MS: u64 = 60_000;
-/// ... and at most this many keys, then one overflow key.
-pub(crate) const FOLD_KEYS: usize = 1024;
+/// ... and at most this many source keys with records of their own, then one overflow key: per kind at most
+/// `FOLD_KEYS + 1` refused sign-in records per window, however many sources an unauthenticated caller rotates through
+/// (the XO's cap on #1254 review M1, 8 November 2026).
+pub(crate) const FOLD_KEYS: usize = 32;
+/// The global ceiling: once the store holds this many refused sign-in records (`mgt.session.login_failed` and
+/// `_login_throttled`), no more are written (each skipped one is logged with its count), so refusals cannot grow the
+/// store past it. Sign-in answers, the throttle and every other record are unaffected.
+pub(crate) const REFUSAL_CEILING: u64 = 10_000;
 /// The source's `service`.
 const SERVICE: &str = "console";
 /// The administrator's realm name in the actor.
