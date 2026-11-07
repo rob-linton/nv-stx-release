@@ -5,9 +5,15 @@
 //! critical-keys array, unlisted unknown keys ignored, nested maps under owner ruling R-C1. The 64 KiB structured-body
 //! cap of R-C2 ([`crate::cbor::MAX_BODY_CBOR`]) applies to the whole envelope, inline body included.
 //!
-//! Scope (SEAM-23 owner ruling RN-1, 7 November 2026): request keys 1-12 and 16, response keys 1-6. The inline body
-//! form only (`{1: bstr ≤ 65 536}`); the streamed form (`{2, 3}`) and request keys 13 `on_behalf_of`, 14 `dev` and 15
+//! Scope (SEAM-23 owner ruling RN-1, 7 November 2026): request keys 1-12, 14 and 16, response keys 1-6. The inline
+//! body form only (`{1: bstr ≤ 65 536}`); the streamed form (`{2, 3}`) and request keys 13 `on_behalf_of` and 15
 //! `trace` are refused when present (and when key 0 lists them), fail closed, until the slice that uses them.
+//!
+//! Request key 14 `dev` ([`DevBinding`], WP-D1-01 T6a; nv-stx3's ruling as SEAM-23/SEAM-17 owner, 8 November 2026):
+//! `{1: node_id id128, 2: binding_generation uint ≥ 1, 3: principal id128 (PrincipalId), 4: dev_session_id id128,
+//! 5: development_epoch uint ≥ 1, ? 6: grant_id id128 (DebugGrantId), 7: ttl_ms 1000-900000}`. It is present exactly
+//! when key 8 is a named `dev.*` operation. Unlike every other nested map here, an unknown key in it is refused, never
+//! ignored: it carries authority, so a new key comes with a new feature bit.
 //!
 //! Choices of this crate the seam text owes a row for:
 //! - Request key 8 `op.method` codes: 1 GET, 2 HEAD, 3 POST, 4 PUT, 5 PATCH, 6 DELETE ([`HttpMethod`]).
@@ -30,7 +36,7 @@ use std::num::NonZeroU64;
 
 use nv_stx_dcbor::DValue;
 use nv_stx_errors::map::rpc::{ErrorStatus, WireReconcile};
-use nv_stx_types::id::{NodeId, OperationId, RequestId};
+use nv_stx_types::id::{DebugGrantId, DevSessionId, NodeId, OperationId, PrincipalId, RequestId};
 
 use crate::action_groups::ActionGroup;
 use crate::cbor::{
@@ -50,8 +56,12 @@ const RENEW_RESPONSE_LAST: u64 = 3;
 /// The `con.delegation.update` request and answer bodies' highest key (nv-stx3's ruling R-C3-5).
 const DELEGATION_LAST: u64 = 2;
 
-/// Request keys §3.11.1 lists that this slice does not build (RN-1): 13 `on_behalf_of`, 14 `dev`, 15 `trace`.
-pub const UNBUILT_REQUEST_KEYS: [u64; 3] = [13, 14, 15];
+/// Request keys §3.11.1 lists that this slice does not build (RN-1): 13 `on_behalf_of`, 15 `trace`.
+pub const UNBUILT_REQUEST_KEYS: [u64; 2] = [13, 15];
+/// [`DevBinding`]'s highest key.
+const DEV_BINDING_LAST: u64 = 7;
+/// The named operations that carry a [`DevBinding`] (key 14) start with this.
+pub const DEV_OP_PREFIX: &str = "dev.";
 /// The longest route path, in bytes (key 8).
 pub const MAX_PATH: usize = 2048;
 /// The longest query, in bytes (key 8).
@@ -303,10 +313,113 @@ pub struct ChannelRequest {
     pub headers: Vec<(RequestHeader, String)>,
     /// Key 12: [`MIN_TTL_MS`]..=[`MAX_TTL_MS`].
     pub ttl_ms: u64,
+    /// Key 14: exactly when `op` is a named `dev.*` operation.
+    pub dev: Option<DevBinding>,
     /// Key 16.
     pub body: BodyDescriptor,
     /// Key 0: strictly ascending, known built keys only; empty = absent.
     pub critical_keys: Vec<u64>,
+}
+
+/// Request key 14 `dev` (SEAM-17 §3.18.4 `DevBinding`; keys by nv-stx3's ruling, 8 November 2026). The card checks it
+/// in §3.12 check 8 (a later slice): `node_id` is the target, `binding_generation` is key 4, the card is in
+/// development mode at `development_epoch`, and the deadline is the earlier of key 12 and `ttl_ms`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DevBinding {
+    /// Key 1.
+    pub node_id: NodeId,
+    /// Key 2.
+    pub binding_generation: NonZeroU64,
+    /// Key 3.
+    pub principal: PrincipalId,
+    /// Key 4.
+    pub dev_session_id: DevSessionId,
+    /// Key 5.
+    pub development_epoch: NonZeroU64,
+    /// Key 6: required by process-affecting operations only.
+    pub grant_id: Option<DebugGrantId>,
+    /// Key 7: [`MIN_TTL_MS`]..=[`MAX_TTL_MS`], relative to receipt.
+    pub ttl_ms: u64,
+}
+
+impl DevBinding {
+    fn value(&self) -> DValue {
+        let mut m = vec![
+            (u(1), bytes(self.node_id.as_bytes())),
+            (u(2), u(self.binding_generation.get())),
+            (u(3), bytes(self.principal.as_bytes())),
+            (u(4), bytes(self.dev_session_id.as_bytes())),
+            (u(5), u(self.development_epoch.get())),
+        ];
+        if let Some(g) = &self.grant_id {
+            m.push((u(6), bytes(g.as_bytes())));
+        }
+        m.push((u(7), u(self.ttl_ms)));
+        DValue::Map(m)
+    }
+
+    fn decode(v: &DValue) -> Res<DevBinding> {
+        let e = nested_map(v, "key 14 dev is not a map")?;
+        // nv-stx3's ruling: an unknown key in a DevBinding is refused, never ignored (it carries authority)
+        if e.iter()
+            .any(|(k, _)| !matches!(k, DValue::Uint(n) if (1..=DEV_BINDING_LAST).contains(n)))
+        {
+            return Err(BodyError::UnknownKey);
+        }
+        const NODE: &str = "key 14.1 node_id is not a 16-byte ID";
+        const PRIN: &str = "key 14.3 principal is not a 16-byte ID";
+        const SESS: &str = "key 14.4 dev_session_id is not a 16-byte ID";
+        const GRANT: &str = "key 14.6 grant_id is not a 16-byte ID";
+        let ttl_ms = uint(
+            need(e, 7, "key 14.7 ttl_ms is missing")?,
+            "key 14.7 is not a uint",
+        )?;
+        if !(MIN_TTL_MS..=MAX_TTL_MS).contains(&ttl_ms) {
+            return Err(BodyError::Rule("key 14.7 ttl_ms is not 1000-900000"));
+        }
+        Ok(DevBinding {
+            node_id: NodeId::from_bytes(id16(need(e, 1, "key 14.1 node_id is missing")?, NODE)?)
+                .map_err(|_| BodyError::Rule(NODE))?,
+            binding_generation: nonzero(
+                need(e, 2, "key 14.2 binding_generation is missing")?,
+                "key 14.2 binding_generation is not a uint >= 1",
+            )?,
+            principal: PrincipalId::from_bytes(id16(
+                need(e, 3, "key 14.3 principal is missing")?,
+                PRIN,
+            )?)
+            .map_err(|_| BodyError::Rule(PRIN))?,
+            dev_session_id: DevSessionId::from_bytes(id16(
+                need(e, 4, "key 14.4 dev_session_id is missing")?,
+                SESS,
+            )?)
+            .map_err(|_| BodyError::Rule(SESS))?,
+            development_epoch: nonzero(
+                need(e, 5, "key 14.5 development_epoch is missing")?,
+                "key 14.5 development_epoch is not a uint >= 1",
+            )?,
+            grant_id: field(e, 6)
+                .map(|g| {
+                    DebugGrantId::from_bytes(id16(g, GRANT)?).map_err(|_| BodyError::Rule(GRANT))
+                })
+                .transpose()?,
+            ttl_ms,
+        })
+    }
+}
+
+/// Key 14 is present exactly when key 8 is a named `dev.*` operation.
+fn check_dev(op: &ChannelOp, dev: Option<&DevBinding>) -> Res<()> {
+    let dev_op = matches!(op, ChannelOp::Named(n) if n.starts_with(DEV_OP_PREFIX));
+    if dev_op != dev.is_some() {
+        return Err(BodyError::Rule(
+            "key 14 dev is present exactly for a named dev.* operation",
+        ));
+    }
+    if dev.is_some_and(|d| !(MIN_TTL_MS..=MAX_TTL_MS).contains(&d.ttl_ms)) {
+        return Err(BodyError::Rule("key 14.7 ttl_ms is not 1000-900000"));
+    }
+    Ok(())
 }
 
 /// The `channel-response` envelope (§3.11.2 keys 1-6).
@@ -734,6 +847,7 @@ impl ChannelRequest {
         }
         check_headers(&self.headers)?;
         check_ttl(self.ttl_ms)?;
+        check_dev(&self.op, self.dev.as_ref())?;
         check_body(&self.body)
     }
 
@@ -764,6 +878,9 @@ impl ChannelRequest {
         if let Some(r) = &self.expected_revision {
             f.push((u(10), DValue::text(r)));
         }
+        if let Some(d) = &self.dev {
+            f.push((u(14), d.value()));
+        }
         encode_body(f, &self.critical_keys, REQUEST_LAST)
     }
 
@@ -777,10 +894,10 @@ impl ChannelRequest {
         let v = decode_value(bytes_in)?;
         let b = body(&v, REQUEST_LAST, "the channel-request is not a map")?;
         check_request_critical(&b.critical)?;
-        // SEAM-23 INV-CON-41: owner ruling RN-1, keys 13 on_behalf_of, 14 dev and 15 trace are refused until built
+        // SEAM-23 INV-CON-41: owner ruling RN-1, keys 13 on_behalf_of and 15 trace are refused until built
         // (fail closed)
         if UNBUILT_REQUEST_KEYS.iter().any(|k| b.get(*k).is_some()) {
-            return Err(BodyError::Rule("keys 13, 14 and 15 are not built"));
+            return Err(BodyError::Rule("keys 13 and 15 are not built"));
         }
         const RID: &str = "key 1 request_id is not a 16-byte ID";
         let request_id =
@@ -828,6 +945,7 @@ impl ChannelRequest {
                 b.need(12, "key 12 ttl_ms is missing")?,
                 "key 12 is not a uint",
             )?,
+            dev: b.get(14).map(DevBinding::decode).transpose()?,
             body: decode_body_descriptor(b.need(16, "key 16 body is missing")?)?,
             critical_keys: b.critical.clone(),
         };

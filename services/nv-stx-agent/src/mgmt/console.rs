@@ -290,6 +290,9 @@ fn channel_target(
         key_epoch: e.key_epoch,
         chain,
         journal_high_seq,
+        // the channel task reads the node's mode before every attempt (T6a)
+        mode: nv_stx_console_proto::hello::ModeCode::Production,
+        development_epoch: std::num::NonZeroU64::MIN,
     })
 }
 
@@ -331,6 +334,8 @@ pub(crate) struct ConsoleHost {
     /// The card's one channel task (S1.9 C1b-2), its binding and its state; replaced by a newer activation.
     channel: Mutex<Option<Channel>>,
     channel_timing: ChannelTiming,
+    /// The node's development-mode state, which the channel's HELLO reports (WP-D1-01 T6a).
+    devmode: Option<Arc<crate::devmode::DevMode>>,
 }
 
 /// The running channel task of one active binding.
@@ -410,7 +415,15 @@ impl ConsoleHost {
             timing,
             channel: Mutex::new(None),
             channel_timing: ChannelTiming::PRODUCTION,
+            devmode: None,
         })
+    }
+
+    /// The node's development-mode state, for the channel's HELLO keys 12 and 13 (WP-D1-01 T6a).
+    #[must_use]
+    pub(crate) fn with_devmode(mut self, devmode: Option<Arc<crate::devmode::DevMode>>) -> Self {
+        self.devmode = devmode;
+        self
     }
 
     /// The channel's reconnect backoff (production by default; tests inject short ones).
@@ -461,6 +474,7 @@ impl ConsoleHost {
             self.channel_timing,
             Arc::clone(&state),
             renew,
+            self.devmode.clone(),
         ));
         *slot = Some(Channel {
             binding_id: b.binding_id,
