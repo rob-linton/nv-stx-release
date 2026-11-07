@@ -146,7 +146,7 @@ pub(crate) fn close() -> Vec<Child> {
 /// XO's order of 7 November 2026; a millisecond start hid 1.7 ms of every 64 KiB c1 PUT).
 #[allow(
     clippy::disallowed_methods,
-    reason = "SEAM-18 span `start_unix_ns` is the producer's wall clock, informational like the log's `ts` (spool.rs); SEAM-06 TrustedTime is not wired to the spans"
+    reason = "the bed span line's start is the producer's wall clock, informational like SEAM-18 §3.4 `ts` (spool.rs); SEAM-06 TrustedTime is not wired to the spans"
 )]
 pub(crate) fn now_unix_ns() -> u64 {
     std::time::SystemTime::now()
@@ -382,11 +382,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&mount);
     }
 
-    /// A Dispatch's span and child lines go to the spool in one write, byte for byte what the per-line writes wrote
-    /// (the Dispatch line, then each child line in order, each ending in a newline); without a span ID only the
-    /// Dispatch line is written.
     /// The XO's order of 7 November 2026: span starts are nanoseconds, so a Dispatch's phases order inside one
-    /// millisecond and the gaps between them can be measured.
+    /// millisecond and the gaps between them can be measured (assumes no wall-clock step during the test).
     #[test]
     fn span_starts_are_nanoseconds_in_call_order() {
         let before = now_unix_ns();
@@ -405,6 +402,9 @@ mod tests {
         assert!((0..10).map(|_| now_unix_ns()).any(|t| t % 1_000_000 != 0));
     }
 
+    /// A Dispatch's span and child lines go to the spool in one write, byte for byte what the per-line writes wrote
+    /// (the Dispatch line, then each child line in order, each ending in a newline); without a span ID only the
+    /// Dispatch line is written.
     #[test]
     fn a_dispatchs_lines_are_one_write_with_the_per_line_bytes() {
         let env = envelope(*rid().as_bytes());
