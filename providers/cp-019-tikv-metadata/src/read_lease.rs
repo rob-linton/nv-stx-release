@@ -128,6 +128,21 @@ pub(crate) fn decode_row(row_key: &[u8], value: &[u8]) -> Option<Vec<Holder>> {
     decode_body(&v.body)
 }
 
+/// Bed tooling only (`examples/bed-lease-dump`): the holders `(node, token, revoked)` of a stored lease row, through
+/// [`decode_row`]; `None` for a key that is not a lease row or a malformed value. Read-only: nothing here writes.
+#[cfg(feature = "bed-config-source")]
+#[must_use]
+pub fn bed_row_holders(row_key: &[u8], value: &[u8]) -> Option<Vec<([u8; 16], u64, bool)>> {
+    if row_key.get(NS_HEADER) != Some(&FAMILY_READ_LEASE) {
+        return None;
+    }
+    decode_row(row_key, value).map(|hs| {
+        hs.into_iter()
+            .map(|h| (h.node, h.token, h.revoked))
+            .collect()
+    })
+}
+
 /// The stored value of a row listing `holders`.
 ///
 /// # Errors
