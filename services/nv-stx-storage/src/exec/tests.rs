@@ -2989,21 +2989,28 @@ mod bed_view {
         }
         .encode_in(&ns(A))
         .unwrap();
-        let value = encode_owned(
-            &ns(A),
-            &key,
-            &PolicyStripe {
-                policy_generation: 4,
-            },
-        )
-        .unwrap();
+        let value = encode_owned(&ns(A), &key, &stripe0(4)).unwrap();
         m.insert(key, value);
         let key = BucketRecordKey {
             bucket: tid(BUCKET),
         }
         .encode_in(&ns(A))
         .unwrap();
-        let record = BucketRecord {
+        let value = encode_owned(&ns(A), &key, &bucket_record(state)).unwrap();
+        m.insert(key, value);
+        m
+    }
+
+    /// A's NsPolicy stripe 0 at `generation` ([`store`]'s is 4).
+    pub(crate) fn stripe0(generation: u64) -> PolicyStripe {
+        PolicyStripe {
+            policy_generation: generation,
+        }
+    }
+
+    /// A's bucket `BUCKET` in `state`, as [`store`] holds it.
+    pub(crate) fn bucket_record(state: BucketState) -> BucketRecord {
+        BucketRecord {
             bucket_id: raw(BUCKET).to_vec(),
             name: b"photos".to_vec(),
             owner_principal: raw(0x50).to_vec(),
@@ -3014,10 +3021,7 @@ mod bed_view {
             bucket_policy_generation: 1,
             state: state as i32,
             context: bucket_ctx(BUCKET).to_cbe_vec(),
-        };
-        let value = encode_owned(&ns(A), &key, &record).unwrap();
-        m.insert(key, value);
-        m
+        }
     }
 
     fn peer(namespaces: &[u8]) -> AuthenticatedPeer {

@@ -829,7 +829,7 @@ enum Phase<'a> {
     /// The `PUBLISH` re-run in the same execution (SEAM-14 0.25): the pass, then steps 1, 2, 3a, 3b, 5, 6 and 7,
     /// never step 4 and no first-seen table.
     PublishRerun {
-        pass: StagePass,
+        pass: &'a StagePass,
         presenting: ExecutionGeneration,
     },
 }
@@ -892,6 +892,26 @@ pub fn verify(
 pub fn reverify_publish(
     token: &[u8],
     pass: StagePass,
+    presenting: ExecutionGeneration,
+    holder: &HolderContext<'_>,
+    request: &RequestFacts<'_>,
+    currency: &impl CurrencyCheck,
+) -> Result<VerifiedCapability, Refusal> {
+    reverify_publish_attempt(token, &pass, presenting, holder, request, currency)
+}
+
+/// [`reverify_publish`] for one publication attempt, with the pass borrowed (SEAM-14 owner ruling (i), nv-stx7, 7
+/// November 2026; the D36 permit-view fold): the re-run runs inside each publication-transaction attempt at that
+/// attempt's start timestamp, before its first write, and repeats on every conflict attempt. A conflict never consumes
+/// the pass; the caller drops it once the publication commits, is refused or ends ambiguous. A re-run on a retry is
+/// not a replay: step 4 ran once at the head, and no first-seen table is read here. The order and every check are
+/// [`reverify_publish`]'s.
+///
+/// # Errors
+/// As [`reverify_publish`].
+pub fn reverify_publish_attempt(
+    token: &[u8],
+    pass: &StagePass,
     presenting: ExecutionGeneration,
     holder: &HolderContext<'_>,
     request: &RequestFacts<'_>,
@@ -1493,6 +1513,68 @@ mod stage_pass {
         assert!(get.take_stage_pass(exec(1)).is_none());
         let mut publish_only = head("token-put-stage", 20, CapOps::PUBLISH).unwrap();
         assert!(publish_only.take_stage_pass(exec(1)).is_none());
+    }
+
+    /// One publication attempt's re-run of the reference PUT token with `pass` borrowed, `revoked` saying whether the
+    /// session's step 7 list holds the token.
+    fn attempt(pass: &StagePass, revoked: bool) -> Result<VerifiedCapability, Refusal> {
+        struct Live(bool);
+        impl CurrencyCheck for Live {
+            fn is_current(&self, _: &CapHeader, _: &CapBodyClaim) -> Result<bool, AuthError> {
+                Ok(true)
+            }
+            fn is_revoked(&self, _: &ScopedCapabilityId) -> Result<bool, AuthError> {
+                Ok(self.0)
+            }
+        }
+        let key = SessionCapKey::new(77, [0x5A; 32]);
+        let object = ObjectIdentity {
+            bucket: BucketScope {
+                ns: NamespaceScope {
+                    tenant: tid(1),
+                    namespace: tid(2),
+                },
+                bucket: tid(3),
+            },
+            key: ObjectKey::from_wire_bytes(b"photos/cat.jpg").unwrap(),
+        };
+        reverify_publish_attempt(
+            &v("token-put-stage"),
+            pass,
+            exec(7),
+            &HolderContext {
+                key: &key,
+                instance: InstanceRef {
+                    id: tid(40),
+                    generation: InstanceGeneration::new(3).unwrap(),
+                },
+                device_context_digest: device_context_digest(&tid(5), &tid(6), &[7u8; 32]),
+                now_ns: 2_000,
+                trusted_now_ms: None,
+            },
+            &RequestFacts {
+                object: &object,
+                generation: BoundGeneration::Resolved(tid(4)),
+                range: ByteRange::new(0, 512).unwrap(),
+                operation: OperationCode(20),
+                ops: CapOps::PUBLISH,
+            },
+            &Live(revoked),
+        )
+    }
+
+    /// SEAM-14 owner ruling (i) (nv-stx7, 7 November 2026), the D36 permit-view fold. ALLOW: the re-run repeats on a
+    /// conflict attempt with the same borrowed pass (a conflict never consumes it, and the retry is not a replay: no
+    /// first-seen table). DENY: a revocation between attempts refuses the retry's re-run.
+    #[test]
+    fn the_borrowed_pass_reruns_per_attempt_and_a_revoke_between_attempts_refuses() {
+        let mut cap = head("token-put-stage", 20, CapOps::STAGE).unwrap();
+        let pass = cap.take_stage_pass(exec(7)).unwrap();
+        assert!(attempt(&pass, false).is_ok(), "the first attempt");
+        assert!(attempt(&pass, false).is_ok(), "a plain retry");
+        let r = attempt(&pass, true).expect_err("revoked before the retry");
+        assert_eq!(r.error.code(), Some("AUZ_CAPABILITY_INVALID"));
+        assert!(!r.security_event, "a revoke is no security event");
     }
 }
 

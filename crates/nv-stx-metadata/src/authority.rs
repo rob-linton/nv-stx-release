@@ -1867,6 +1867,9 @@ pub trait MetadataAuthority: Send + Sync + 'static {
     ) -> impl Future<Output = Result<VersionRecordView, MdError>> + Send;
 }
 
+/// [`GuardedTxn::get_fenced_lock_ahead_also`]'s answer: the fenced record and the extra one, each `None` when absent.
+pub type FencedAlso<R, A> = (Option<Versioned<R>>, Option<Versioned<A>>);
+
 /// §3.7 `GuardedTxn`, the §3.7a subset plus §3.12 `emit` (WP-D0-11 (e)); `scan` is deferred.
 pub trait GuardedTxn: Send {
     fn start_ts(&self) -> u64;
@@ -1975,6 +1978,28 @@ pub trait GuardedTxn: Send {
             let r = self.get_fenced::<R>(k, expected).await?;
             self.lock_ahead(keys).await?;
             Ok(r)
+        }
+    }
+    /// [`GuardedTxn::get_fenced_lock_ahead`] plus a plain read of `also` from the fenced read's snapshot at the start
+    /// timestamp (the D36 permit-view fold: a publication's NsPolicy stripe 0, read with its BucketRecord). `also` is
+    /// read as [`GuardedTxn::get`] reads it (never locked, through the §3.5 owner check); a batching implementor adds it
+    /// to the fenced read's one request, so it costs no round trip. The fence is checked first, so a refused fence
+    /// returns neither record. The default runs the three one after the other.
+    ///
+    /// # Errors
+    /// As [`GuardedTxn::get_fenced_lock_ahead`], and as [`GuardedTxn::get`] for `also`.
+    fn get_fenced_lock_ahead_also<R: Record, A: Record>(
+        &mut self,
+        k: &R::Key,
+        expected: NamespaceEpoch,
+        keys: &[&dyn RecordKey],
+        also: &A::Key,
+    ) -> impl Future<Output = Result<FencedAlso<R, A>, MdError>> + Send {
+        async move {
+            let r = self.get_fenced::<R>(k, expected).await?;
+            let a = self.get::<A>(also).await?;
+            self.lock_ahead(keys).await?;
+            Ok((r, a))
         }
     }
     /// §3.12 `emit` (WP-D0-11 (e)): writes `ev` into this transaction's namespace outbox. The partition head is read
