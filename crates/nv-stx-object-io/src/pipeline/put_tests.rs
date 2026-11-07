@@ -2102,3 +2102,120 @@ fn staged_rows_of_a_chunked_put_that_never_published_retire_through_the_outbox_c
     );
     assert!((0..20).all(|i| state(&md, i) == protected));
 }
+
+/// B4 M1 PRESERVE: an unversioned overwrite of an inline object frees the old inline value. Two inline PUTs at one
+/// key; the second commits the `gc.handoff` of the first, and CP-017's consumer, on that handoff, deletes the first
+/// version's rows (version, order, release), so its bytes no longer sit in TiKV. The current version is untouched
+/// and still inline, and a second pass deletes nothing (the cursor persisted, the rows are gone).
+#[test]
+fn an_overwrite_frees_the_old_inline_value() {
+    use crate::pipeline::gc_handoff::partition;
+    use crate::pipeline::multipart::tests::seed_bucket;
+    use crate::pipeline::reclaim::{LiveLeases, consume_handoffs};
+    use nv_stx_errors::Deadline;
+    use nv_stx_metadata::authority::{MetadataScope, ObjectVersionOrderKey, VersionReleaseRowKey};
+    use nv_stx_metadata::records::policy_state::Versioning;
+    use nv_stx_metadata::records::publication::{ObjectVersionOrder, VersionReleaseRow};
+    use std::time::{Duration, Instant};
+
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    let st = MemStore::default();
+    let first = put_req(4000);
+    let mut second = put_req(3000);
+    second.generation = InternalGenerationId::from_bytes([0x12; 16]).unwrap();
+    for (put, n) in [(&first, 0x61u8), (&second, 0x62)] {
+        let b = body(put.len as usize);
+        let mut s = PutSession::begin_object(&ctx, &st, scope(2), put, &LIMITS, lease()).unwrap();
+        block_on(s.write(&b, &mut Counter(0))).unwrap();
+        let ready = s.finish().unwrap();
+        assert!(ready.inline().is_some(), "{n:#x} is inline");
+        let id = CommitId::from_bytes([n; 16]).unwrap();
+        let digest = *ready.sha256();
+        let v = ready.verdict(id, [0x5A; 16], put.len, &digest).unwrap();
+        let req = PublishRequest {
+            commit_id: id,
+            manifest_id: ManifestId::from_bytes([n.wrapping_add(0x10); 16]).unwrap(),
+            audit_event_id: nv_stx_types::id::AuditEventId::from_bytes([n.wrapping_add(0x20); 16])
+                .unwrap(),
+            outbox_event_id: nv_stx_types::id::OutboxEventId::from_bytes(
+                [n.wrapping_add(0x30); 16],
+            )
+            .unwrap(),
+            handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes(
+                [n.wrapping_add(0x40); 16],
+            )
+            .unwrap(),
+            staged_event_id: None,
+            ..publish_req(&ctx, put, &ready, &v)
+        };
+        block_on(publish(&md, &req)).unwrap();
+    }
+    let version = |p: &PutRequest| {
+        read::<ObjectVersion>(
+            &md,
+            &ctx,
+            &ObjectVersionKey {
+                bucket: p.bucket,
+                key: p.key.clone(),
+                generation: p.generation,
+            },
+        )
+        .map(|v| v.record)
+    };
+    let old = version(&first).expect("the overwritten version is still there before the sweep");
+    assert_eq!(old.inline_payload, body(4000));
+    let order = ObjectVersionOrderKey {
+        bucket: first.bucket,
+        key: first.key.clone(),
+        version_seq: old.version_seq,
+    };
+    let release = VersionReleaseRowKey {
+        bucket: first.bucket,
+        key: first.key.clone(),
+        generation: first.generation,
+    };
+    assert!(read::<ObjectVersionOrder>(&md, &ctx, &order).is_some());
+    assert!(read::<VersionReleaseRow>(&md, &ctx, &release).is_some());
+
+    let scope = MetadataScope::for_maintenance(
+        &ctx,
+        Deadline::after(Instant::now(), Duration::from_secs(30)),
+    );
+    let mut next = 0u8;
+    let mut mint = || -> Result<CommitId, NvStxError> {
+        next += 1;
+        Ok(CommitId::from_bytes([0xE0, next, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1]).unwrap())
+    };
+    let live = LiveLeases::default();
+    let p = partition(first.bucket, &first.key);
+    let c = block_on(consume_handoffs(
+        &md,
+        &scope,
+        p,
+        first.bucket,
+        &live,
+        1_000,
+        &mut mint,
+    ))
+    .unwrap();
+    // two audit events and one handoff; the handoff deletes the three rows of the inline version
+    assert_eq!((c.events, c.retired_rows, c.stopped), (3, 3, false));
+    assert!(version(&first).is_none(), "the old inline value is freed");
+    assert!(read::<ObjectVersionOrder>(&md, &ctx, &order).is_none());
+    assert!(read::<VersionReleaseRow>(&md, &ctx, &release).is_none());
+    let cur = version(&second).expect("the current version is untouched");
+    assert_eq!(cur.inline_payload, body(3000));
+    let again = block_on(consume_handoffs(
+        &md,
+        &scope,
+        p,
+        first.bucket,
+        &live,
+        1_000,
+        &mut mint,
+    ))
+    .unwrap();
+    assert_eq!(again.retired_rows, 0, "nothing is left to free");
+}

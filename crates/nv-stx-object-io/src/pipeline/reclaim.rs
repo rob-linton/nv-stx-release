@@ -35,7 +35,7 @@ use nv_stx_format::manifest::{
 use nv_stx_metadata::authority::{
     BucketRecordKey, GuardedTxn, MAX_OUTBOX_READ, ManifestPageKey, MetadataAuthority,
     MetadataScope, MultipartPartKey, MultipartUploadKey, ObjectHeadKey, ObjectVersionKey,
-    ObjectVersionOrderKey, OutboxConsumerKey, RecordDirectoryKey, TxnOptions,
+    ObjectVersionOrderKey, OutboxConsumerKey, RecordDirectoryKey, TxnOptions, VersionReleaseRowKey,
 };
 use nv_stx_metadata::outbox::EventClass;
 use nv_stx_metadata::records::multipart::{MultipartPart, MultipartUpload, UploadState};
@@ -43,7 +43,7 @@ use nv_stx_metadata::records::outbox::{OutboxConsumer, class_of};
 use nv_stx_metadata::records::policy_state::{BucketRecord, Versioning};
 use nv_stx_metadata::records::publication::{
     ManifestRootRef, MarkerOutcome, ObjectHead, ObjectVersion, ObjectVersionOrder,
-    PublicationMarker,
+    PublicationMarker, VersionReleaseRow,
 };
 use nv_stx_metadata::records::record_directory::{
     ManifestPageBody, ProtectionState, RecordDirectoryEntry,
@@ -224,19 +224,15 @@ fn marker(s: &Superseded, commit_id: CommitId) -> PublicationMarker {
     }
 }
 
-/// The reachability recheck (SEAM-05 INV-IO-33), in `txn`: the version of `s` is no longer reachable, and its root.
-/// `None` when it is still reachable (or cannot be shown unreachable): the caller retires nothing.
-async fn unreachable_root<T: GuardedTxn>(
-    txn: &mut T,
-    s: &Superseded,
-) -> Result<Option<ManifestRootRef>, NvStxError> {
-    // an unversioned bucket only: a superseded version of a versioned bucket stays readable by its versionId
+/// The first half of the reachability recheck (SEAM-05 INV-IO-33), in `txn`: the bucket of `s` is unversioned (a
+/// superseded version of a versioned bucket stays readable by its versionId) and its head names another generation.
+async fn out_of_head<T: GuardedTxn>(txn: &mut T, s: &Superseded) -> Result<bool, NvStxError> {
     match txn
         .get::<BucketRecord>(&BucketRecordKey { bucket: s.bucket })
         .await?
     {
         Some(b) if b.record.versioning == Versioning::Unversioned as i32 => {}
-        _ => return Ok(None),
+        _ => return Ok(false),
     }
     let head = txn
         .get::<ObjectHead>(&ObjectHeadKey {
@@ -244,7 +240,88 @@ async fn unreachable_root<T: GuardedTxn>(
             key: s.key.clone(),
         })
         .await?;
-    if head.is_some_and(|h| h.record.current == s.generation.as_bytes().as_slice()) {
+    Ok(!head.is_some_and(|h| h.record.current == s.generation.as_bytes().as_slice()))
+}
+
+/// B4 (M1): an overwritten version stored inline has no record to retire; its bytes live in its ObjectVersion row,
+/// so that row (with its order and release rows) is what holds the space. In `txn`: `None` when the version of `s`
+/// is gone or not inline (the record path applies), `Some(false)` when it is still reachable, `Some(true)` when the
+/// three rows were deleted, as a DELETE deletes them (`delete.rs`). The version is read for update, so a concurrent
+/// change to it conflicts this transaction instead of racing it.
+async fn drop_inline_in<T: GuardedTxn>(
+    txn: &mut T,
+    s: &Superseded,
+) -> Result<Option<bool>, NvStxError> {
+    let key = ObjectVersionKey {
+        bucket: s.bucket,
+        key: s.key.clone(),
+        generation: s.generation,
+    };
+    // no version row: a DELETE already removed it (and its inline bytes); a record version's root travels in `s`
+    let Some(v) = txn.get_for_update::<ObjectVersion>(&key).await? else {
+        return Ok(None);
+    };
+    if v.record.manifest_root.is_some() || v.record.inline_payload.is_empty() {
+        return Ok(None);
+    }
+    // SEAM-05 INV-IO-33: the same recheck as a record retirement, in the transaction that deletes
+    if !out_of_head(txn, s).await? {
+        return Ok(Some(false));
+    }
+    txn.delete::<ObjectVersion>(&key)?;
+    txn.delete::<ObjectVersionOrder>(&ObjectVersionOrderKey {
+        bucket: s.bucket,
+        key: s.key.clone(),
+        version_seq: v.record.version_seq,
+    })?;
+    txn.delete::<VersionReleaseRow>(&VersionReleaseRowKey {
+        bucket: s.bucket,
+        key: s.key.clone(),
+        generation: s.generation,
+    })?;
+    Ok(Some(true))
+}
+
+/// [`drop_inline_in`] in its own transaction, committed under a fresh `CommitId` from `mint`: `None` when the version
+/// is not inline, else the rows deleted (0 or 3).
+async fn drop_inline<M: MetadataAuthority>(
+    md: &M,
+    scope: &MetadataScope,
+    s: &Superseded,
+    mint: &mut impl FnMut() -> Result<CommitId, NvStxError>,
+) -> Result<Option<usize>, NvStxError> {
+    let mut txn = md
+        .begin(scope, TxnOptions::publication(scope.deadline()))
+        .await?;
+    match drop_inline_in(&mut txn, s).await {
+        Ok(Some(true)) => {}
+        Ok(other) => {
+            let _ = txn.rollback().await;
+            return Ok(other.map(|_| 0));
+        }
+        Err(e) => {
+            let _ = txn.rollback().await;
+            return Err(e);
+        }
+    }
+    let id = match mint() {
+        Ok(id) => id,
+        Err(e) => {
+            let _ = txn.rollback().await;
+            return Err(e);
+        }
+    };
+    txn.commit(Some(marker(s, id))).await?;
+    Ok(Some(3))
+}
+
+/// The reachability recheck (SEAM-05 INV-IO-33), in `txn`: the version of `s` is no longer reachable, and its root.
+/// `None` when it is still reachable (or cannot be shown unreachable): the caller retires nothing.
+async fn unreachable_root<T: GuardedTxn>(
+    txn: &mut T,
+    s: &Superseded,
+) -> Result<Option<ManifestRootRef>, NvStxError> {
+    if !out_of_head(txn, s).await? {
         return Ok(None);
     }
     let version = txn
@@ -374,7 +451,9 @@ async fn level0_records<T: GuardedTxn>(
 /// Marks the records of the superseded version `s` `Retiring` at `now_ms` (module doc), in batches of
 /// [`ROWS_PER_TXN`], each its own transaction that rechecks reachability first and commits under a fresh `CommitId`
 /// from `mint`. Returns the rows flipped. A version still reachable, or one whose manifest this basic reclamation does
-/// not walk, retires nothing. Only `Protected` rows flip; any other state is left as it is.
+/// not walk, retires nothing. Only `Protected` rows flip; any other state is left as it is. An unreachable inline
+/// version (B4) has no records: its version, order and release rows are deleted in one transaction instead, and the
+/// count returned is those rows (see `drop_inline_in`).
 ///
 /// # Errors
 /// Store errors, and a commit that is undetermined (the next sweep finds the rows as they were left: a flip is
@@ -386,6 +465,16 @@ pub async fn retire<M: MetadataAuthority>(
     now_ms: u64,
     mut mint: impl FnMut() -> Result<CommitId, NvStxError>,
 ) -> Result<usize, NvStxError> {
+    if let Some(dropped) = drop_inline(md, scope, s, &mut mint).await? {
+        if dropped > 0 {
+            tracing::info!(
+                rows = dropped,
+                origin = ORIGIN,
+                "io.reclaim: a superseded inline version's rows are deleted"
+            );
+        }
+        return Ok(dropped);
+    }
     let records = {
         let mut txn = md
             .begin(scope, TxnOptions::publication(scope.deadline()))
