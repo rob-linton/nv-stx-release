@@ -8,6 +8,10 @@
 //! - OS actions (SEAM-23 §3.20.4): ALLOW: the administrator records a `restart` of a unit on the session's card (201,
 //!   seq 1, unreconciled), listed and replayed. DENY: a node token or no credential is 401; a card the session did not
 //!   pin is `CON_TARGET_MISMATCH`; an unknown session is the concealed 404; none writes a record.
+//! - Builds (SEAM-17 §3.18.5 `D/builds`): ALLOW: the administrator requests a `dev` build of a package (201, seq 1,
+//!   `requested`, no artifact yet), reads and lists it, cancels it (a repeat answers the same record), and it replays.
+//!   DENY: a node token or no credential is 401; an unknown session is the concealed 404; a bad package name is
+//!   malformed; none writes a build.
 
 use std::net::SocketAddr;
 
@@ -16,7 +20,7 @@ use nv_stx_types::id::NodeId;
 
 use super::{PASSWORD, ask, client, code, login, node_token};
 use crate::store::tests::scratch;
-use crate::store::{ConsoleStore, Rec, RegisteredDevice, TxnError};
+use crate::store::{BuildState, ConsoleStore, Rec, RegisteredDevice, TxnError};
 use crate::{TLS_CERT_FILE, init, prepare};
 
 fn device(node: &str, actions: &[&str]) -> RegisteredDevice {
@@ -210,6 +214,46 @@ fn a_console_session_creates_a_dev_session_for_a_dev_card_and_a_node_token_or_an
         assert_eq!(recorded["reconciled"], false);
         let (st, body) = ask(get(&actions, Some(&admin))).await.unwrap();
         assert_eq!((st, val(&body)["items"].clone()), (200, serde_json::json!([recorded])));
+
+        // builds in the session
+        let builds = format!("{sessions}/{ds}/builds");
+        let build_req = serde_json::json!({"package": "nv-stx-plugin-hello", "profile": "dev"});
+        for a in [Some(node.as_str()), None] {
+            let (st, body) = ask(post(&builds, a, &build_req)).await.unwrap();
+            assert_eq!((st, code(&body).as_str()), (401, "AUZ_TOKEN_INVALID"), "{body}");
+            let (st, body) = ask(get(&builds, a)).await.unwrap();
+            assert_eq!((st, code(&body).as_str()), (401, "AUZ_TOKEN_INVALID"), "{body}");
+        }
+        let (st, _) = ask(post(&format!("{sessions}/ds_unknown/builds"), Some(&admin), &build_req))
+            .await
+            .unwrap();
+        assert_eq!(st, 404);
+        let bad = serde_json::json!({"package": "../etc", "profile": "dev"});
+        let (st, body) = ask(post(&builds, Some(&admin), &bad)).await.unwrap();
+        assert_eq!((st, code(&body).as_str()), (400, "ERR_MALFORMED_MESSAGE"), "{body}");
+        let (st, body) = ask(get(&builds, Some(&admin))).await.unwrap();
+        assert_eq!((st, val(&body)["items"].as_array().map(Vec::len)), (200, Some(0)), "{body}");
+        // ALLOW: request, read, list, cancel (twice)
+        let (st, body) = ask(post(&builds, Some(&admin), &build_req)).await.unwrap();
+        assert_eq!(st, 201, "{body}");
+        let requested = val(&body);
+        assert_eq!(requested["seq"], 1);
+        assert_eq!(requested["state"], "requested");
+        assert_eq!(requested["profile"], "dev");
+        assert_eq!(requested["artifact_digest"], serde_json::Value::Null);
+        let (st, body) = ask(get(&format!("{builds}/1"), Some(&admin))).await.unwrap();
+        assert_eq!((st, val(&body)), (200, requested.clone()));
+        let (st, body) = ask(get(&builds, Some(&admin))).await.unwrap();
+        assert_eq!((st, val(&body)["items"].clone()), (200, serde_json::json!([requested])));
+        let cancel = format!("{builds}/1/cancel");
+        let (st, body) = ask(post(&cancel, Some(&admin), &serde_json::json!({}))).await.unwrap();
+        assert_eq!(st, 200, "{body}");
+        let cancelled = val(&body);
+        assert_eq!(cancelled["state"], "cancelled");
+        let (st, body) = ask(post(&cancel, Some(&admin), &serde_json::json!({}))).await.unwrap();
+        assert_eq!((st, val(&body)), (200, cancelled));
+        let (st, _) = ask(get(&format!("{builds}/2"), Some(&admin))).await.unwrap();
+        assert_eq!(st, 404);
         server.abort();
         ds
     });
@@ -227,7 +271,49 @@ fn a_console_session_creates_a_dev_session_for_a_dev_card_and_a_node_token_or_an
             .map(|a| (a.session.clone(), a.seq))
             .collect::<Vec<_>>())
             .unwrap(),
-        vec![(session_id, 1)]
+        vec![(session_id.clone(), 1)]
+    );
+    assert_eq!(
+        s.read(|e| e
+            .builds
+            .iter()
+            .map(|b| (b.session.clone(), b.seq, b.state))
+            .collect::<Vec<_>>())
+            .unwrap(),
+        vec![(session_id, 1, BuildState::Cancelled)]
     );
     let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn build_paths_parse_only_the_four_d_builds_forms() {
+    use crate::api::dev::{BuildPath, build_path};
+    let p = "/dev/v1/sessions";
+    assert_eq!(
+        build_path(&format!("{p}/ds_a/builds")),
+        Some(BuildPath::Collection("ds_a"))
+    );
+    assert_eq!(
+        build_path(&format!("{p}/ds_a/builds/7")),
+        Some(BuildPath::Item("ds_a", 7))
+    );
+    assert_eq!(
+        build_path(&format!("{p}/ds_a/builds/7/cancel")),
+        Some(BuildPath::Cancel("ds_a", 7))
+    );
+    for bad in [
+        "/dev/v1/sessions/ds_a/builds/",
+        "/dev/v1/sessions/ds_a/builds/07",
+        "/dev/v1/sessions/ds_a/builds/0",
+        "/dev/v1/sessions/ds_a/builds/+1",
+        "/dev/v1/sessions/ds_a/builds/1/cancel/x",
+        "/dev/v1/sessions/ds_a/builds/1/stop",
+        "/dev/v1/sessions/ds_a/buildsx",
+        "/dev/v1/sessions//builds",
+        "/dev/v1/sessions/a/b/builds",
+        "/dev/v1/sessions/ds_a/builds/99999999999",
+        "/dev/v1/sessions/ds_a/os-actions",
+    ] {
+        assert_eq!(build_path(bad), None, "{bad}");
+    }
 }
