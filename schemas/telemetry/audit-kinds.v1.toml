@@ -387,6 +387,20 @@ details_schema = "none"
 owner_seam     = "SEAM-14"
 arch_source    = "MVP §16 L1091 (authentication audited); SEAM-14 §3.7 (idle and absolute session lifetimes), §3.21"
 
+# C1c (nv-stx7's ruling as SEAM-14 owner, the code nv-stx3's, 8 November 2026; registered code first, SEAM-14 §3.21
+# already names it): a user's own password change (`POST /v1/me/login-credentials`), the forced `must_change` one
+# included, written in the batch of the new verifier and the generation advance, before the answer. Actor the principal
+# with its session, target the credential, `action` 20 `me.login_credentials.change` (SEAM-17). An administrator's reset
+# of another's password is `mgt.credential.reset`, never this. No details: never the password, its hash or PHC string.
+[[kind]]
+code           = 0x0007000B
+name           = "mgt.credential.rotated"
+stream         = "console"
+requirement    = "A1"
+details_schema = "none"
+owner_seam     = "SEAM-14"
+arch_source    = "MVP §16 L1091 (authentication audited); ADMIN §3 L106; SEAM-14 §3.21"
+
 # `ineligible` (S1.8 task 7, ruling R6): the disable sequence ended, a persisted transition to production_ineligible at
 # the disabling record's epoch, in the batch of its 0x8050 record and 0x8013 floor advance; `action` 6 (it completes
 # the disable route); actor node-root in the disable request, or the system `agent` when the agent resumes an

@@ -40,10 +40,10 @@ use nv_stx_auth::session::{
     VerifiedSession,
 };
 use nv_stx_errors::map::problem::{CONCEALED_CODES, Problem, ProblemRetry, http_status_for};
-use nv_stx_errors::{ErrorCode, auz, err, registry};
+use nv_stx_errors::{ErrorCode, auz, err, mgt, registry};
 use nv_stx_mgmt_api::auth::{
-    CURRENT_SESSION_PATH, LoginRequest, LoginResponse, ME_PATH, MeView, PrincipalRef,
-    SESSIONS_PATH, Secret, SessionView,
+    CURRENT_SESSION_PATH, LOGIN_CREDENTIALS_PATH, LoginCredentialChange, LoginRequest,
+    LoginResponse, ME_PATH, MeView, PrincipalRef, SESSIONS_PATH, Secret, SessionView,
 };
 use nv_stx_mgmt_api::meta::Rfc3339Millis;
 use nv_stx_types::DomainError;
@@ -116,7 +116,8 @@ pub(crate) struct Console {
     issuer: issuer::Issuer,
     /// The channel's in-memory session table and heartbeat (S1.9 C1b-1; [`channel`]).
     pub(crate) channels: channel::Channels,
-    /// The password policy new administrators' passwords are hashed under (WP-D1-01 T3; [`admins`]).
+    /// The password policy new passwords are hashed under: new administrators' (WP-D1-01 T3; [`admins`]) and a
+    /// changed one's (C1c).
     policy: PasswordPolicy,
     /// The refused sign-ins' folds (SEAM-18 §3.7), failed and throttled.
     login_failed: std::sync::Mutex<audit::RefusalFold>,
@@ -667,6 +668,18 @@ async fn route<S: AsyncRead + Unpin>(
         }
         Err(code) => return Answer::Unauthenticated(code),
     };
+    // must_change (SEAM-14, C1c): until the password is changed, a session reaches only the change and its sign-out
+    let exempt = matches!(
+        (head.method.as_str(), head.target.as_str()),
+        ("DELETE", CURRENT_SESSION_PATH) | ("POST", LOGIN_CREDENTIALS_PATH)
+    );
+    if !exempt {
+        match console.store.admin_must_change(session.principal_id) {
+            Ok(Some(false)) => {}
+            Ok(_) => return Answer::Problem(auz::AUZ_DENIED, None),
+            Err(_) => return Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None),
+        }
+    }
     let body = match read_body(s, &head).await {
         Ok(b) => b,
         Err(a) => return a,
@@ -752,6 +765,9 @@ async fn route<S: AsyncRead + Unpin>(
     match (head.method.as_str(), head.target.as_str()) {
         ("GET", ME_PATH) => me(&session, console),
         ("DELETE", CURRENT_SESSION_PATH) => logout(&session, console).await,
+        ("POST", LOGIN_CREDENTIALS_PATH) => {
+            change_password(&body, &session, source.clone(), console).await
+        }
         // A console session (the SEAM-23 §3.4.3 and §3.15.1 routes), past the action gate above
         // the collection: `?user_code=…` or `?state=pending`; no query is a malformed list request
         ("GET", _)
@@ -1048,6 +1064,87 @@ async fn logout(v: &VerifiedSession, console: &Arc<Console>) -> Answer {
         }
         _ => Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None),
     }
+}
+
+/// `POST /v1/me/login-credentials` (C1c; SEAM-14 §3.4 "Own change"): the administrator changes its own password.
+///
+/// - The current password is verified through the login throttle (a wrong one counts as a failed login of the account
+///   from this source): wrong is 403 `AUZ_DENIED`, throttled is 429 `AUZ_RATE_LIMITED`.
+/// - The new one must meet SEAM-14 §3.4's length rule and differ from the current one, else 422 `MGT_FIELD_INVALID`.
+/// - The new verifier, the generation advance (every session of the principal ends, this one included), `must_change`
+///   cleared and the C1 `mgt.credential.rotated` record are one durable batch before the 204; a failed batch answers no
+///   2xx and changes nothing. The caller signs in again with the new password.
+async fn change_password(
+    body: &[u8],
+    v: &VerifiedSession,
+    source: Vec<u8>,
+    console: &Arc<Console>,
+) -> Answer {
+    let malformed = || Answer::Problem(err::ERR_MALFORMED_MESSAGE, None);
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return malformed();
+    };
+    if !value.is_object() {
+        return malformed();
+    }
+    let Ok(req) = serde_json::from_value::<LoginCredentialChange>(value) else {
+        return malformed();
+    };
+    let Ok(Some((login, generation))) = console.store.active_admin(v.principal_id) else {
+        return Answer::Problem(auz::AUZ_DENIED, None);
+    };
+    let c = Arc::clone(console);
+    let (principal, session) = (v.principal_id, v.session_id);
+    let done = tokio::task::spawn_blocking(move || {
+        let current = SecretBytes::submitted(req.current_password.expose().as_bytes());
+        match c.login(&login, &current, &source) {
+            Ok(x) if x.principal_id == principal && x.generation == generation => {}
+            Ok(_) => return Answer::Problem(auz::AUZ_DENIED, None),
+            Err(AuthError::RateLimited { .. }) => {
+                return Answer::Problem(auz::AUZ_RATE_LIMITED, None);
+            }
+            Err(AuthError::LoginFailed) => return Answer::Problem(auz::AUZ_DENIED, None),
+            Err(_) => return Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None),
+        }
+        // the same password again is no change (compared only after the current one verified)
+        let new = req.new_password.expose().as_bytes();
+        if new == req.current_password.expose().as_bytes() {
+            return Answer::Problem(mgt::MGT_FIELD_INVALID, None);
+        }
+        let Ok(new) = SecretBytes::new_password(new) else {
+            return Answer::Problem(mgt::MGT_FIELD_INVALID, None);
+        };
+        let Ok(verifier) = c.policy.hash(&new) else {
+            return Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None);
+        };
+        let console_id = c.store.console_id_bytes();
+        let wall = c.wall_ms();
+        let changed = c
+            .store
+            .change_admin_password(principal, generation, verifier, |e, credential| {
+                let d = audit::credential_rotated(
+                    *principal.as_bytes(),
+                    *session.as_bytes(),
+                    *credential.as_bytes(),
+                );
+                audit::records(e, console_id, wall, std::slice::from_ref(&d))
+            });
+        match changed {
+            Ok(()) => {
+                tracing::info!(f.principal_id = %principal.to_text(), f.session_id = %session.to_text(), "console password changed; the principal's sessions are ended");
+                Answer::NoContent
+            }
+            Err(crate::store::TxnError::Refused(code)) if code == auz::AUZ_STALE_GENERATION => {
+                Answer::Problem(auz::AUZ_DENIED, None)
+            }
+            Err(e) => {
+                tracing::warn!(error = ?e, f.principal_id = %principal.to_text(), "console password change not written");
+                Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None)
+            }
+        }
+    })
+    .await;
+    done.unwrap_or(Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None))
 }
 
 /// `GET /v1/me`: the console administrator and its session.
