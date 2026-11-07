@@ -659,6 +659,30 @@ impl SessionExec {
         v.ok()
     }
 
+    /// [`SessionExec::view`] for a GET: the view and the snapshot it read at, which the GET's resolve reads at too.
+    fn view_held(
+        &self,
+        scope: NamespaceScope,
+        bucket: Option<BucketId>,
+    ) -> (
+        Option<super::bed_authority::ExecView>,
+        Option<crate::meta_host::HeldView>,
+    ) {
+        let peer = &self.session.peer;
+        let t = super::spans::Timer::start();
+        let v = self.host.rt.block_on(self.host.reads.view_held(
+            peer,
+            self.lb_admission,
+            scope,
+            bucket,
+        ));
+        t.end("cp019.view", v.is_ok());
+        match v {
+            Ok((view, held)) => (Some(view), held),
+            Err(_) => (None, None),
+        }
+    }
+
     fn execution_ref(&self, a: &Admitted) -> px::ExecutionRef {
         px::ExecutionRef {
             worker: self.instance_id.to_vec(),
@@ -673,6 +697,7 @@ impl SessionExec {
         a: &Admitted,
         scope: NamespaceScope,
         t: &px::ReadTarget,
+        held: Option<crate::meta_host::HeldView>,
         io: &mut dyn StreamIo,
     ) -> proto::ResponseEnvelope {
         let Some(data) = self.host.data.get() else {
@@ -709,13 +734,20 @@ impl SessionExec {
         };
         let rt = self.host.rt.clone();
         let t = super::spans::Timer::start();
-        let got = rt.block_on(data.engine.get_with(
-            Arc::clone(&a.ctx),
-            &req,
-            store_scope,
-            a.execution,
-            self.host.whole_digest(&scope.namespace),
-        ));
+        let whole = self.host.whole_digest(&scope.namespace);
+        let ctx = Arc::clone(&a.ctx);
+        let got = match held {
+            Some(h) => {
+                rt.block_on(
+                    data.engine
+                        .get_held(ctx, &req, store_scope, a.execution, whole, h),
+                )
+            }
+            None => rt.block_on(
+                data.engine
+                    .get_with(ctx, &req, store_scope, a.execution, whole),
+            ),
+        };
         t.end("cp019.resolve", got.is_ok());
         let mut get = match got {
             Ok(g) => g,
@@ -1550,7 +1582,12 @@ impl SessionExec {
         let bucket = <[u8; 16]>::try_from(bucket_wire.as_slice())
             .ok()
             .and_then(|b| BucketId::from_bytes(b).ok());
-        let view = self.view(scope, bucket);
+        // D37 item 2: a GET's resolve reads at its view's timestamp (one TSO for both); other kinds hold nothing
+        let (view, held) = if matches!(target, Some(px::target_identity::Kind::Read(_))) {
+            self.view_held(scope, bucket)
+        } else {
+            (self.view(scope, bucket), None)
+        };
         let pilot = view
             .as_ref()
             .map(|v| PilotView::new(v, carried_guard_digest(&d.policy_guards)));
@@ -1573,7 +1610,7 @@ impl SessionExec {
                     tracing::info!("exec: GET refused, the namespace requires read audit (pilot)");
                     return code(RpcStatus::Failed, err::ERR_FEATURE_DISABLED);
                 }
-                self.get(&admitted, scope, t, io)
+                self.get(&admitted, scope, t, held, io)
             }
             (Some(px::target_identity::Kind::Put(_)), AdmittedTarget::Put { .. }) => {
                 self.put(admitted, scope, io)

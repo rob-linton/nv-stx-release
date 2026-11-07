@@ -3414,3 +3414,86 @@ async fn the_verifier_runs_in_the_read_hop_before_any_byte() {
     assert!(d.bytes.len() < bytes.len(), "the last chunk is withheld");
     assert_ne!(s.payload_check(), PayloadCheck::DigestVerified);
 }
+
+/// A snapshot held from an earlier read of the request (the cells as they were then), scoped by the engine.
+struct HeldMem {
+    cells: Cells,
+    scoped: Arc<AtomicUsize>,
+}
+
+impl HeldRead for HeldMem {
+    type Snap = MemSnap;
+    fn scoped(self, scope: &MetadataScope) -> Result<MemSnap, NvStxError> {
+        self.scoped.fetch_add(1, Ordering::Relaxed);
+        snapshot_scope(scope, None, Instant::now()).map(|scope| MemSnap {
+            scope,
+            cells: self.cells,
+            reads: 0,
+            stall: None,
+        })
+    }
+}
+
+/// D37 item 2: `get_held` plans from the held snapshot (the state at the view's timestamp) and opens none of its own;
+/// a later commit is invisible to it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_held_snapshot_serves_the_get_at_its_timestamp_and_opens_none() {
+    let w = world();
+    let ctx = context(NS_A, BUCKET);
+    let first = data(25_000, 1);
+    put(&w, &ctx, BUCKET, b"obj", &first, &Opts::default());
+    let scoped = Arc::new(AtomicUsize::new(0));
+    let h = HeldMem {
+        cells: w.meta.0.cells.lock().unwrap().clone(),
+        scoped: Arc::clone(&scoped),
+    };
+    let second = data(25_000, 2);
+    put(&w, &ctx, BUCKET, b"obj", &second, &Opts::default());
+    let before = w.meta.opens();
+    let get = |req: GetRequest, h: HeldMem| {
+        let ctx = Arc::clone(&ctx);
+        let w = &w;
+        async move {
+            let ss = store_scope(&ctx);
+            w.engine
+                .get_held(ctx, &req, ss, exec(), WholeDigest::Verify, h)
+                .await
+        }
+    };
+    // PRESERVE: the held state (the first PUT), no snapshot opened by the engine, the held one scoped once
+    let mut s = get(whole(b"obj"), h).await.unwrap();
+    let d = drain(&mut s).await;
+    assert!(d.failure.is_none(), "{:?}", d.failure);
+    assert_eq!(d.bytes, first);
+    assert_eq!(s.payload_check(), PayloadCheck::DigestVerified);
+    assert_eq!(w.meta.opens(), before, "no snapshot of its own");
+    assert_eq!(scoped.load(Ordering::Relaxed), 1);
+    // PRESERVE (paired control): a fresh GET sees the second PUT
+    let mut s = open(&w, &ctx, &whole(b"obj")).await.unwrap();
+    assert_eq!(drain(&mut s).await.bytes, second);
+    // DENY (tenancy): another namespace's store scope is refused at admission, before the held snapshot is scoped
+    let other = context(NS_B, BUCKET);
+    let scoped = Arc::new(AtomicUsize::new(0));
+    let h = HeldMem {
+        cells: w.meta.0.cells.lock().unwrap().clone(),
+        scoped: Arc::clone(&scoped),
+    };
+    let e = w
+        .engine
+        .get_held(
+            Arc::clone(&ctx),
+            &whole(b"obj"),
+            store_scope(&other),
+            exec(),
+            WholeDigest::Verify,
+            h,
+        )
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        matches!(&e, GetError::Scope(e) if e.code() == err::ERR_INTERNAL),
+        "{e:?}"
+    );
+    assert_eq!(scoped.load(Ordering::Relaxed), 0, "scoped before admission");
+}

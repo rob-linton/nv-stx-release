@@ -613,3 +613,76 @@ fn ct_md_66_a_snapshot_held_past_its_deadline_reads_nothing_and_cannot_be_pinned
     );
     assert_eq!(src.0.snapshots.load(Ordering::SeqCst), opened);
 }
+
+/// D37 item 2: a raw snapshot CP-019 opened for storage's exec view, re-scoped for the GET (`scoped_from_open`), reads at
+/// the view's own timestamp with no snapshot or TSO of its own, and its hold bound counts from the view's open.
+#[cfg(feature = "bed-config-source")]
+#[test]
+fn ct_md_66_a_held_view_snapshot_reads_at_the_views_timestamp_and_hold() {
+    let src = Source::default();
+    let s = scope(1, 2);
+    let t1 = src
+        .0
+        .commit(publication(&s, generation(0x41), 1, b"root page g1", None));
+    let opened = Instant::now();
+    let (ts, raw) = block_on(src.raw_snapshot(None)).unwrap();
+    // a commit after the view's open
+    src.0
+        .commit(publication(&s, generation(0x42), 2, b"root page g2", None));
+    let snaps = src.0.snapshots.load(Ordering::SeqCst);
+    let tso = src.0.tso.load(Ordering::SeqCst);
+    let mut held = scoped_from_open(raw, ts, opened, &s).unwrap();
+    // PRESERVE: the view's timestamp, so g1's whole read set, and no snapshot or TSO taken for it
+    assert_eq!(held.read_ts().store_version(), t1);
+    let (g, _, released, page, entries) = get_read_set(&mut held);
+    assert_eq!(g, *generation(0x41).as_bytes());
+    assert!(released);
+    assert_eq!(page, b"root page g1");
+    assert_eq!(entries, 2);
+    assert_eq!(src.0.snapshots.load(Ordering::SeqCst), snaps);
+    assert_eq!(src.0.tso.load(Ordering::SeqCst), tso);
+
+    // DENY (tenancy): the same raw snapshot re-scoped under another namespace reads only that namespace's keys, so
+    // namespace (1, 2)'s object is concealed from it, exactly as from a fresh snapshot of that scope
+    let (ts, raw) = block_on(src.raw_snapshot(None)).unwrap();
+    let mut other = scoped_from_open(raw, ts, Instant::now(), &scope(1, 3)).unwrap();
+    assert_eq!(
+        code(&block_on(other.resolve(&current())).unwrap_err()),
+        err::ERR_CONCEALED_NOT_FOUND
+    );
+    assert!(
+        block_on(other.get::<ManifestPageBody>(&page_key()))
+            .unwrap()
+            .is_none()
+    );
+
+    // DENY: a raw snapshot opened longer ago than MAX_SNAPSHOT_HOLD reads nothing, though the request's scope is fresh
+    let hk = ObjectHeadKey {
+        bucket: bucket(),
+        key: okey(),
+    };
+    let (ts, raw) = block_on(src.raw_snapshot(None)).unwrap();
+    let old = Instant::now()
+        .checked_sub(nv_stx_metadata::authority::MAX_SNAPSHOT_HOLD + Duration::from_secs(1))
+        .expect("host uptime above the hold bound");
+    let mut stale = scoped_from_open(raw, ts, old, &s).unwrap();
+    let reads = src.0.reads.load(Ordering::SeqCst);
+    assert_eq!(
+        code(&block_on(stale.get::<ObjectHead>(&hk)).unwrap_err()),
+        md::MD_DEADLINE
+    );
+    assert_eq!(src.0.reads.load(Ordering::SeqCst), reads);
+
+    // DENY: a request scope already past its deadline is refused before any read
+    let (ts, raw) = block_on(src.raw_snapshot(None)).unwrap();
+    let short = scope_until(1, 2, Duration::from_millis(1));
+    std::thread::sleep(Duration::from_millis(5));
+    assert_eq!(
+        code(
+            &scoped_from_open(raw, ts, Instant::now(), &short)
+                .err()
+                .unwrap()
+        ),
+        md::MD_DEADLINE
+    );
+}

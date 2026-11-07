@@ -917,7 +917,10 @@ impl crate::read_snapshot::SnapshotSource for TikvAuthority {
 impl TikvAuthority {
     /// One raw read-only snapshot, shared by the LB adapter's `PolicyStateStore` and §3.7b `read_snapshot` (SEAM-03
     /// 0.24): at `at`, or at one fresh TSO for `None`; returns the timestamp it reads at.
-    async fn snapshot_at(&self, at: Option<u64>) -> Result<(u64, TikvPolicySnapshot), MdError> {
+    pub(crate) async fn snapshot_at(
+        &self,
+        at: Option<u64>,
+    ) -> Result<(u64, TikvPolicySnapshot), MdError> {
         // SEAM-03 INV-MD-62: exactly one timestamp per snapshot: the caller's, or one TSO taken here
         let ts = match at {
             Some(v) => tikv_client::Timestamp::from_version(v),
