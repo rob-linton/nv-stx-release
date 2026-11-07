@@ -605,7 +605,9 @@ impl Lane {
             // batch gathers several 4 MiB records); the value is identical, and a full read still checks it with its
             // own pass over the bytes
             let payload_crc = crc32c_of_blocks(&self.crcs, u64::from(h.check_block_size), stored)
-                .ok_or(FormatError::LengthOverflow("block table does not tile the payload"))?;
+                .ok_or(FormatError::LengthOverflow(
+                "block table does not tile the payload",
+            ))?;
             let prefix_crc = encode_record_prefix_into(rh, &self.crcs, reg, &mut self.one_prefix)?;
             let prefix_len = self.one_prefix.len();
             let span = span_len(
