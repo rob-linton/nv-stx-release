@@ -293,6 +293,25 @@ mod derived {
     }
 
     #[test]
+    fn allowlist_plus_socket_lets_the_forbidden_worker_serve() {
+        // control that keeps the DENY test honest: with only the forbidden path's own calls (`UdpSocket::bind`:
+        // `socket`, `bind`) added to WORKER_ALLOW, the same `forbidden` worker serves the whole exercise, so
+        // `allowlist_kills_a_forbidden_syscall`'s SIGSYS is that path and nothing else. On the card's glibc 2.39
+        // (DCR-12, 7 November 2026) that test passed on an `fstat` kill (kernel audit `syscall=80`) while `fstat` was
+        // missing from the list, and the forbidden worker would have been killed there with these allowed too,
+        // failing this control
+        let mut plus: Vec<&'static str> = WORKER_ALLOW.to_vec();
+        plus.extend(["socket", "bind"]);
+        assert_eq!(
+            run_worker(worker_plan(Some(&plus), "forbidden"), exercise),
+            Run {
+                outcomes: Some(exercise_ok()),
+                exit: WorkerExit::Exited(0)
+            }
+        );
+    }
+
+    #[test]
     fn ct_ext_54_a_plugin_cannot_open_a_listener() {
         // CT-EXT-54, EXT half (INV-EXT-50: no plugin opens a listener). DENY: under the production program a worker
         // that tries to open a TCP listener is killed at `socket`, before its HELLO, and serves nothing. PRESERVE is

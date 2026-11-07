@@ -113,8 +113,14 @@ pub const WORKER_ALLOW: &[&str] = &[
 
 /// The aarch64 list, derived the same way on the native aarch64 builder (glibc 2.35): `offcard_build.py test
 /// --strace-exact` of the same two kill-list-only runs (build `20261101T053213Z-3ed1bcc95cdc`; design note §3.5 step
-/// 3). aarch64 has only the `*at` and `ppoll` forms, and its glibc abort path adds `rt_sigprocmask`. The card runs
-/// glibc 2.39, so the W.5 card rerun qualifies it there.
+/// 3). aarch64 has only the `*at` and `ppoll` forms, and its glibc abort path adds `rt_sigprocmask`.
+///
+/// `fstat` comes from the card's glibc 2.39 (fsp01, DCR-12, 7 November 2026). The worker was killed with SIGSYS at
+/// aarch64 syscall 80 (`fstat`; kernel audit `type=1326 … syscall=80`, all four kills). The same derivation over
+/// `strace -f` traces captured on the card (run `dcr12-strace-r2`: the two kill-list-only runs, trace sha256
+/// `fe49bc12…` and `28ad79ba…`) gives this list with `fstat` in place of `newfstatat`: glibc 2.39 calls `fstat` where
+/// 2.35 calls `newfstatat`. Both stay, because the list is the union of the two derivations and 2.35 still runs on
+/// the builders and on Ubuntu 22.04 generic hosts.
 #[cfg(target_arch = "aarch64")]
 pub const WORKER_ALLOW: &[&str] = &[
     "brk",
@@ -123,6 +129,7 @@ pub const WORKER_ALLOW: &[&str] = &[
     "exit_group",
     "faccessat",
     "fcntl",
+    "fstat",
     "getpid",
     "getrandom",
     "gettid",
@@ -352,6 +359,17 @@ mod tests {
             "getpid",
             "gettid",
         ] {
+            assert!(WORKER_ALLOW.contains(&s), "{s} missing from WORKER_ALLOW");
+        }
+    }
+
+    /// Both glibc derivations of the aarch64 list are kept: 2.35 (builder) stats an open file with `newfstatat`, 2.39
+    /// (the card, DCR-12) with `fstat`. Dropping either kills every worker on that glibc at start-up. The behavioural
+    /// oracle is `allowlist_runs_the_real_sdk_worker` on each glibc (the card: SIGSYS at syscall 80 without `fstat`).
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn aarch64_list_holds_both_glibc_stat_forms() {
+        for s in ["fstat", "newfstatat"] {
             assert!(WORKER_ALLOW.contains(&s), "{s} missing from WORKER_ALLOW");
         }
     }

@@ -117,6 +117,9 @@ pub fn syscall_nr(name: &str) -> Option<u32> {
         "ppoll" => libc::SYS_ppoll,
         "readlinkat" => libc::SYS_readlinkat,
         "rt_sigprocmask" => libc::SYS_rt_sigprocmask,
+        // on no production list: the DENY test's control adds them to WORKER_ALLOW (`UdpSocket::bind`)
+        "socket" => libc::SYS_socket,
+        "bind" => libc::SYS_bind,
         // x86_64-only numbers (aarch64 has only the `*at` and `ppoll` forms)
         #[cfg(target_arch = "x86_64")]
         "access" => libc::SYS_access,
