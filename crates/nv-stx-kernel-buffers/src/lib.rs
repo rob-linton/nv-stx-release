@@ -530,6 +530,12 @@ impl VerifiedLease {
 
     /// Releases the slot now (the same as dropping the lease).
     pub fn release(self) {}
+
+    /// Releases the slot and zeroes it, whatever the pool's [`Reuse`]: for a lease whose bytes verified but whose
+    /// record then failed a further check (a failed state: SEAM-09 INV-TR-05, the q46 ruling).
+    pub fn discard(mut self) {
+        self.core.verified = false;
+    }
 }
 
 impl LeaseCore {

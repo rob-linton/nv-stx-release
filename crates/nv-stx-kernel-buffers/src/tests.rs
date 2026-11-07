@@ -438,6 +438,14 @@ fn q46_deny_failed_and_uncertain_releases_wipe_even_within_a_namespace() {
         "failed verify: wiped"
     );
 
+    // a lease that verified but whose record then failed a further check: discarded, so wiped
+    let v = verified(&p, 1, 5, &rec);
+    v.discard();
+    assert!(
+        free_window(&p, i).iter().all(|x| *x == 0),
+        "a discarded verified lease kept its bytes"
+    );
+
     // an uncertain release: written (even shorter than the kept record), never verified, dropped
     drop(verified(&p, 1, 3, &rec));
     let mut l = grant(&p, 1, 4).unwrap();
