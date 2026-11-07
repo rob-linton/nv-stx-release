@@ -236,6 +236,61 @@ fn the_t_quantiles_match_the_published_table() {
     );
 }
 
+/// PREREGISTRATION Addendum 11, each rule against hand-worked figures (the oracle is the arithmetic written here).
+/// (a) §6: the host's irq + softirq and the sampler are subtracted with the kit. ALLOW: Step P's nv-stx GET window
+/// (other 1.60, kit 0.02, sampler 0.05, irq + softirq 1.50) is 0.03, kept. DENY: an unlisted busy process on top
+/// (other 2.30) is 0.73, still over 0.5. A record without the new fields subtracts only the kit (1.58).
+/// (b) L: the median of the pre runs; a post run 12 s after a pool delete is left out.
+/// (c) the uncached read: at least 90 % of the set from the drives, by diskstats.
+#[test]
+fn addendum_11_background_l_medians_and_the_uncached_read() {
+    let out = Command::new("python3")
+        .args(["-I", "-B", "-c"])
+        .arg(format!(
+            "import importlib.util as u, json\ns=u.spec_from_file_location('a',{:?});m=u.module_from_spec(s);s.loader.exec_module(m)\n\
+             r=lambda x: None if x is None else round(x, 4)\n\
+             print(json.dumps({{\n\
+             'allow': r(m.bg_excess({{'other_cpu':1.60,'kit_cpu':0.02,'sampler_cpu':0.05,'netstack_cpu':1.50}})),\n\
+             'deny': r(m.bg_excess({{'other_cpu':2.30,'kit_cpu':0.02,'sampler_cpu':0.05,'netstack_cpu':1.50}})),\n\
+             'old': r(m.bg_excess({{'other_cpu':1.60,'kit_cpu':0.02}})),\n\
+             'floor': r(m.bg_excess({{'other_cpu':1.00,'netstack_cpu':1.50}})),\n\
+             'step_p': [r(x) for x in m.l_medians({{'L_pre_gbit':34.45,'L_pre_repeat_gbit':[37.22,34.97],\n\
+               'L_post_gbit':29.16,'L_post_repeat_gbit':[36.92,36.28],\n\
+               'L_runs':[{{'label':'post','since_delete_s':12.0}},{{'label':'post repeat 1','since_delete_s':330.0}}]}})],\n\
+             'r4': [r(x) for x in m.l_medians({{'L_pre_gbit':34.87,'L_post_gbit':37.23}})],\n\
+             'all_late': [r(x) for x in m.l_medians({{'L_pre_gbit':35.0,'L_post_gbit':36.0,\n\
+               'L_runs':[{{'label':'post','since_delete_s':1.0}}]}})],\n\
+             'unc_ok': m.uncached_read({{'set_bytes':100,'disk_read_bytes':95}}),\n\
+             'unc_cached': m.uncached_read({{'set_bytes':100,'disk_read_bytes':50}}),\n\
+             'unc_none': m.uncached_read({{'set_bytes':100,'disk_read_bytes':None}}),\n\
+             'unc_absent': m.uncached_read(None)}}))",
+            bench().join("d36-raw-s3/t1/t1_analyse.py")
+        ))
+        .output()
+        .expect("python3 runs (harness)");
+    let r: Value = serde_json::from_slice(&out.stdout)
+        .unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&out.stderr)));
+    // (a) 1.60 - 0.02 - 0.05 - 1.50 = 0.03; 2.30 - 1.57 = 0.73 > 0.5; 1.60 - 0.02 = 1.58; never below 0
+    assert_eq!(r["allow"], 0.03, "{r}");
+    assert_eq!(r["deny"], 0.73, "{r}");
+    assert_eq!(r["old"], 1.58, "{r}");
+    assert_eq!(r["floor"], 0.0, "{r}");
+    // (b) pre: median(34.45, 37.22, 34.97) = 34.97; post: 29.16 is 12 s after a delete, so median(36.92, 36.28) = 36.60
+    assert_eq!(r["step_p"], json!([34.97, 36.6]), "{r}");
+    // a session with one run each keeps §3's figures: r4's 34.87 / 37.23, 6.5 % apart, stays NoData under the 5 % rule
+    assert_eq!(r["r4"], json!([34.87, 37.23]), "{r}");
+    // every post run too soon after a delete: no L(post)
+    assert_eq!(r["all_late"], json!([35.0, null]), "{r}");
+    // (c) 95 % from the drives is uncached; 50 % is not, and says so; no diskstats decides nothing but NoData
+    assert!(r["unc_ok"].is_null(), "{r}");
+    assert!(r["unc_cached"].as_str().unwrap().contains("50.0 %"), "{r}");
+    assert!(
+        r["unc_none"].as_str().unwrap().contains("no diskstats"),
+        "{r}"
+    );
+    assert!(r["unc_absent"].is_null(), "{r}");
+}
+
 #[test]
 fn faster_and_meets() {
     let ob = outbox(
