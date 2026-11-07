@@ -3310,6 +3310,92 @@ mod policy_state {
             assert!(!check(NS_B, vec![ns0(4), photos(7)]), "A's guards under B");
         }
 
+        /// The PUT guard fold (XO GO, 7 November 2026): the view's round also fetches the carried guards' records, so
+        /// the step-6 re-read in the same snapshot makes no round trip of its own and answers exactly as the unprimed
+        /// re-read does. PRESERVE: current guards stay current. DENY: a moved bucket policy, a moved namespace policy
+        /// and a bucket with no record stay "not current", folded or not.
+        #[test]
+        fn put_guard_fold_answers_the_reread_from_the_views_round() {
+            use crate::lb_adapter::exec_reads::{guards_current_in, prime_view};
+            use nv_stx_types::{PolicyGuardKey, PolicyGuardSet};
+            let m = seeded();
+            let ns0 = |g| (PolicyGuardKey::NsPolicy { stripe: 0 }, g);
+            let on = |b: u8, g| (PolicyGuardKey::BucketPolicy { bucket: bucket(b) }, g);
+            let cases = [
+                (vec![ns0(4), on(PHOTOS, 7)], true, "current"),
+                (vec![ns0(4), on(PHOTOS, 6)], false, "a moved bucket policy"),
+                (
+                    vec![ns0(3), on(PHOTOS, 7)],
+                    false,
+                    "a moved namespace policy",
+                ),
+                (vec![ns0(4), on(0x77, 1)], false, "a bucket with no record"),
+            ];
+            for (pairs, want, what) in cases {
+                let set = PolicyGuardSet::new(
+                    pairs
+                        .into_iter()
+                        .map(|(k, g)| (k, core::num::NonZeroU64::new(g).unwrap()))
+                        .collect(),
+                )
+                .unwrap();
+                let keys: Vec<PolicyGuardKey> = set.pairs().map(|(k, _)| k.clone()).collect();
+                // (folded, unfolded): the view's round with and without the guard keys, then the re-read
+                let mut answers = Vec::new();
+                for fold in [true, false] {
+                    let mut held = Prefetch::new(run((&m).snapshot()).unwrap());
+                    let view_keys = vec![
+                        BucketRecordKey {
+                            bucket: bucket(PHOTOS),
+                        }
+                        .encode_in(&ns(NS_A))
+                        .unwrap(),
+                    ];
+                    let start = m.trips.load(Ordering::SeqCst);
+                    let guard_keys: &[PolicyGuardKey] = if fold { &keys } else { &[] };
+                    run(prime_view(
+                        &mut held,
+                        &ns(NS_A),
+                        view_keys,
+                        true,
+                        guard_keys,
+                    ))
+                    .unwrap();
+                    let primed = m.trips.load(Ordering::SeqCst);
+                    assert_eq!(
+                        primed - start,
+                        1,
+                        "{what}: the view is one round, guards or not"
+                    );
+                    let got = run(guards_current_in(
+                        &mut held,
+                        &&Stand { tenant: true },
+                        &ns(NS_A),
+                        &set,
+                    ))
+                    .expect("a read, never an error");
+                    let reread = m.trips.load(Ordering::SeqCst) - primed;
+                    if fold {
+                        assert_eq!(
+                            reread, 0,
+                            "{what}: folded, the re-read is answered from the view's round"
+                        );
+                    } else {
+                        assert!(
+                            reread >= 1,
+                            "{what}: unfolded, the re-read makes its own round"
+                        );
+                    }
+                    answers.push(got);
+                }
+                assert_eq!(
+                    answers,
+                    vec![want, want],
+                    "{what}: the same answer folded or not"
+                );
+            }
+        }
+
         // PRESERVE: the namespace view at stripe 0's generation and the Active bucket's context, in one snapshot
         #[test]
         fn an_owned_active_bucket_and_its_namespace_are_answered() {

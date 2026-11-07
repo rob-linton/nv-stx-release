@@ -76,6 +76,7 @@ pub async fn read_exec_facts<S: PolicyStateStore, G: GuardStandIns>(
         scope,
         bucket_key.into_iter().filter_map(Result::ok).collect(),
         stand_ins.namespace_authority(scope).is_some(),
+        &[],
     )
     .await?;
     facts_in(&mut snap, stand_ins, scope, bucket).await
@@ -322,6 +323,11 @@ impl core::fmt::Debug for HeldSnapshot {
 
 /// [`read_exec_facts`] over `authority`, also returning the snapshot it read at for the request's object reads.
 ///
+/// `guards` (a request with no `object`, a PutObject): the carried guard set [`HeldSnapshot::guards_current`] re-reads
+/// next, fetched in the view's own batch rounds (the PUT twin of S6.11's [`ObjectPrime::guards`]), so that re-read is
+/// answered from the snapshot's cache with no round of its own. A cache only: the same snapshot, the same `read_guard`
+/// check and answer. Ignored when `object` is given (its own `guards` field) and for a scope with no stand-in.
+///
 /// # Errors
 /// As [`read_exec_facts`].
 pub async fn read_exec_facts_held<G: GuardStandIns>(
@@ -330,6 +336,7 @@ pub async fn read_exec_facts_held<G: GuardStandIns>(
     scope: &NamespaceScope,
     bucket: Option<BucketId>,
     object: Option<ObjectPrime<'_>>,
+    guards: Option<&PolicyGuardSet>,
 ) -> Result<(ExecFacts, HeldSnapshot), MdError> {
     // before the TSO, so the hold bound is never later than the snapshot's real age allows
     let opened = Instant::now();
@@ -396,18 +403,28 @@ pub async fn read_exec_facts_held<G: GuardStandIns>(
                 remember_reads(&mut raw, h, head_key, lease);
             }
         }
-        _ => prime_view(&mut raw, scope, bucket_key, has_ns).await?,
+        // the PUT guard fold: the carried guards' records join the view's round (none primed without a stand-in)
+        _ => {
+            let guard_keys: Vec<PolicyGuardKey> = guards
+                .filter(|_| has_ns)
+                .map(|g| g.pairs().map(|(k, _)| k.clone()).collect())
+                .unwrap_or_default();
+            prime_view(&mut raw, scope, bucket_key, has_ns, &guard_keys).await?;
+        }
     }
     let facts = facts_in(&mut raw, stand_ins, scope, bucket).await?;
     Ok((facts, HeldSnapshot { raw, ts, opened }))
 }
 
 /// S6.11: the view's records (the BucketRecord, and NsPolicy stripe 0 when the scope has a stand-in) in one batch round.
-async fn prime_view<P: PolicySnapshot>(
+/// The PUT guard fold: each of `guard_keys`' first records joins that round, and what they name (a credential's body)
+/// is a second round only when there is one, the rounds `guards_current_in` would otherwise make itself.
+pub(crate) async fn prime_view<P: PolicySnapshot>(
     snap: &mut Prefetch<P>,
     scope: &NamespaceScope,
     mut keys: Vec<Vec<u8>>,
     stripe0: bool,
+    guard_keys: &[PolicyGuardKey],
 ) -> Result<(), MdError> {
     if stripe0 {
         keys.push(
@@ -418,7 +435,11 @@ async fn prime_view<P: PolicySnapshot>(
             .encode_in(scope)?,
         );
     }
-    snap.prime(keys, MIXED_VALUE_MAX).await
+    keys.extend(guard_first_keys(scope, guard_keys));
+    snap.prime(keys, MIXED_VALUE_MAX).await?;
+    // `prime` reads nothing for an empty list, so no guard (or no credential guard) costs no round
+    let second = guard_second_keys(snap, scope, guard_keys).await;
+    snap.prime(second, MIXED_VALUE_MAX).await
 }
 
 async fn facts_in<P: PolicySnapshot, G: GuardStandIns>(

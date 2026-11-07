@@ -773,12 +773,14 @@ impl SessionExec {
     }
 
     /// [`SessionExec::view`] for a GET: the view and the snapshot it read at, which the GET's resolve reads at too.
-    /// S6.11: `object` (the GET's object records and carried guards) is fetched in the view's batch rounds.
+    /// S6.11: `object` (the GET's object records and carried guards) is fetched in the view's batch rounds; the PUT guard
+    /// fold: so is `guards`, a PutObject's carried set.
     fn view_held(
         &self,
         scope: NamespaceScope,
         bucket: Option<BucketId>,
         object: Option<ObjectPrime<'_>>,
+        guards: Option<&PolicyGuardSet>,
     ) -> (
         Option<super::bed_authority::ExecView>,
         Option<crate::meta_host::HeldView>,
@@ -791,6 +793,7 @@ impl SessionExec {
             scope,
             bucket,
             object,
+            guards,
         ));
         t.end("cp019.view", v.is_ok());
         match v {
@@ -1784,10 +1787,12 @@ impl SessionExec {
                 shape: &shape,
                 served: Some(&served),
             });
-            self.view_held(scope, bucket, object)
+            self.view_held(scope, bucket, object, None)
         } else if let Some(px::target_identity::Kind::Put(_)) = target {
-            // D37 item C (b) step 1: a PutObject holds its view's snapshot too, for the guard re-read below
-            self.view_held(scope, bucket, None)
+            // D37 item C (b) step 1: a PutObject holds its view's snapshot too, for the guard re-read below. The PUT
+            // guard fold: the carried set (`carried`, the one decode the re-read uses too) is fetched in the view's
+            // round, so that re-read is answered from this snapshot's cache with no round of its own
+            self.view_held(scope, bucket, None, carried.as_ref().ok())
         } else {
             (self.view(scope, bucket), None)
         };

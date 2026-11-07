@@ -90,7 +90,8 @@ impl<G: GuardStandIns> ExecReads<crate::meta_host::SharedAuthority, G> {
     /// [`ExecReads::view`] for a GET, also returning the snapshot it read at, which the GET engine's resolve then reads
     /// at (`GetEngine::get_held`): one TSO for both. `None` when nothing was read (a namespace the peer is not
     /// authorized for). S6.11: `object` is what the GET reads next (its records and carried guards), fetched in the
-    /// view's batch rounds.
+    /// view's batch rounds. The PUT guard fold: `guards` (a PutObject's carried set, with no `object`) is fetched in
+    /// those rounds too, so [`ExecReads::guards_current`] then re-reads it from the snapshot's cache.
     ///
     /// # Errors
     /// As [`ExecReads::view`].
@@ -101,6 +102,7 @@ impl<G: GuardStandIns> ExecReads<crate::meta_host::SharedAuthority, G> {
         scope: NamespaceScope,
         bucket: Option<BucketId>,
         object: Option<ObjectPrime<'_>>,
+        guards: Option<&nv_stx_types::guard::PolicyGuardSet>,
     ) -> Result<(ExecView, Option<crate::meta_host::HeldView>), ReadFailed> {
         // SEAM-08 INV-RPC-01: nothing about a namespace the peer is not authorized for is read (nor primed)
         if !peer.authorizes(&scope.namespace) {
@@ -118,6 +120,7 @@ impl<G: GuardStandIns> ExecReads<crate::meta_host::SharedAuthority, G> {
             &scope,
             bucket,
             object,
+            guards,
         )
         .await
         .map_err(|e| read_failed(&e, &scope))?;
