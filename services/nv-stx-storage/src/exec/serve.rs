@@ -803,6 +803,7 @@ impl SessionExec {
     }
 
     /// The GET arm: object-io's engine over the open pool, its verified leases sent as inline windows.
+    #[allow(clippy::too_many_arguments, reason = "the GET's inputs, one each")]
     fn get(
         &mut self,
         a: &Admitted,

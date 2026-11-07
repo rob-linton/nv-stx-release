@@ -1560,7 +1560,7 @@ impl TikvTxn<'_> {
         let mut lease_writes = Vec::with_capacity(self.lease_rows.len());
         let mut revoke = crate::read_lease::Revoke::default();
         for r in &self.lease_rows {
-            let rr = crate::read_lease::revoke_row(r, stored.get(r).map(Vec::as_slice), me);
+            let rr = crate::read_lease::revoke_row(r, stored.get(r.as_slice()).copied(), me);
             revoke.wait |= rr.wait;
             if !rr.waited.is_empty() {
                 revoke.waited.push((r.clone(), rr.waited));
@@ -1880,7 +1880,7 @@ impl GuardedTxn for TikvTxn<'_> {
             let _ = self.txn.rollback().await;
             // S6 B1: a definite non-commit still settles (every outcome, XO ruling (1)); the retry revokes again
             if let Some(r) = self.revoke.take() {
-                crate::read_lease::settle(r, self.leases, self.lease_wait).await;
+                crate::read_lease::settle(r, Some(self.owner), self.owner.lease_wait).await;
             }
             return Err(conflict());
         }
