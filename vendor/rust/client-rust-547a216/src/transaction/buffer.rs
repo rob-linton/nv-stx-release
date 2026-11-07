@@ -4,6 +4,7 @@ use std::collections::btree_map::Entry;
 use std::collections::btree_map::Range;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::future::Future;
 
 use crate::proto::kvrpcpb;
@@ -20,6 +21,8 @@ pub struct Buffer {
     primary_key: Option<Key>,
     entry_map: BTreeMap<Key, BufferEntry>,
     is_pessimistic: bool,
+    /// nv-stx patch 0004: keys buffered by [`Buffer::insert_unlocked`] (never pessimistically locked).
+    unlocked: HashSet<Key>,
 }
 
 impl Buffer {
@@ -28,7 +31,26 @@ impl Buffer {
             primary_key: None,
             entry_map: BTreeMap::new(),
             is_pessimistic,
+            unlocked: HashSet::new(),
         }
+    }
+
+    /// nv-stx patch 0004: buffer an Insert of a key the pessimistic transaction does not lock. Its prewrite carries
+    /// `DoConstraintCheck`, so TiKV checks there that the key does not exist and that nothing was written to it after
+    /// the start timestamp (TiDB's lazy uniqueness check), instead of a pessimistic lock request.
+    pub fn insert_unlocked(&mut self, key: Key, value: Value) {
+        self.unlocked.insert(key.clone());
+        self.insert_entry(key, BufferEntry::Insert(value));
+    }
+
+    /// nv-stx patch 0004: the keys of [`Buffer::insert_unlocked`] that are still buffered as Inserts, as the encoded
+    /// key bytes a prewrite mutation carries.
+    pub fn constraint_checked(&self) -> HashSet<Vec<u8>> {
+        self.unlocked
+            .iter()
+            .filter(|k| matches!(self.entry_map.get(*k), Some(BufferEntry::Insert(_))))
+            .map(|k| Vec::<u8>::from(k.clone()))
+            .collect()
     }
 
     /// Get the primary key of the buffer.

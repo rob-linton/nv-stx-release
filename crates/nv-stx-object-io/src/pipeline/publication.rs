@@ -1059,19 +1059,42 @@ async fn attempt<T: GuardedTxn + Send>(
     )
     .await?;
     bucket_accepts_writes(bucket.as_ref())?;
-    // D37 (XO GO, 7 November 2026): the three keys this attempt locks, in one request and in the lock order (the
+    // D37 (XO GO, 7 November 2026): the keys this attempt locks, in one request and in the lock order (the
     // head, then the version key, then the audit event's outbox partition head), so the locking reads below and
     // `emit_all`'s head read cost no round trip of their own. The outbox head is locked earlier than `emit_all`
     // would, but the work between is this attempt's own CPU work, and the head is now held for one lock request
     // less before the commit (SEAM-03 OD-MD-06). The reads still check everything they read
-    txn.lock_ahead(&[
-        head_key,
-        version_key,
-        &OutboxPartitionHeadKey {
-            partition: super::published_audit::partition_of(req),
-        },
-    ])
-    .await?;
+    // D37 cut 3: the leased keys this attempt writes join the same request too (the release row, and a staged body's
+    // root page and directory entries: keys `build_over` derives from the request alone), so CP-019 locks their S6 B1
+    // lease rows here and the commit has nothing left to lock (the order key, the outbox event and the marker are
+    // unleased, expected-absent inserts that TiKV checks at prewrite). A leased key left out costs one lock request
+    // at commit, never correctness
+    let release_key = VersionReleaseRowKey {
+        bucket: head_key.bucket,
+        key: head_key.key.clone(),
+        generation: version_key.generation,
+    };
+    let page_key = ManifestPageKey {
+        manifest: req.manifest_id,
+        page: 0,
+    };
+    let outbox_head = OutboxPartitionHeadKey {
+        partition: super::published_audit::partition_of(req),
+    };
+    let mut ahead: Vec<&dyn nv_stx_metadata::authority::RecordKey> =
+        vec![head_key, version_key, &release_key];
+    if let VersionBody::Staged(staged) = body {
+        ahead.push(&page_key);
+        ahead.extend(
+            staged
+                .directory
+                .iter()
+                .map(|(k, _)| k as &dyn nv_stx_metadata::authority::RecordKey),
+        );
+    }
+    // SEAM-03 OD-MD-06: the outbox partition head stays last in the lock order
+    ahead.push(&outbox_head);
+    txn.lock_ahead(&ahead).await?;
     let current = txn.get_for_update::<ObjectHead>(head_key).await?;
     let existing = txn.get_for_update::<ObjectVersion>(version_key).await?;
     // R3 before G3 (plan §14 M-1): a replay of a committed attempt reconciles, never fails its own precondition
