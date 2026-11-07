@@ -769,10 +769,13 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
         G: GuardStandIns,
     {
         let (scope, bucket) = self.read_scope();
+        // the permit re-run's own view, its own span class (the c1 breakdown found it untimed: about 1.2 ms per PUT)
+        let t = super::spans::Timer::start();
         let view = reads
             .view(&session.peer, peer_admission, scope, Some(bucket))
-            .await
-            .ok();
+            .await;
+        t.end("cp019.permit_view", view.is_ok());
+        let view = view.ok();
         // PILOT (D9-4): step 6 over the admitted guard digest, no writer fence, no W1 read (bed_authority::PilotView)
         let pilot = view
             .as_ref()

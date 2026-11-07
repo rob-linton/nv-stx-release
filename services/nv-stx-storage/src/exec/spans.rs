@@ -20,7 +20,8 @@
 //! storage call site that enters the provider: `cp019.view` (the exec authority's snapshot read), `cp019.guards` (the
 //! carried guard pairs re-read in that snapshot, for an unresolved GET and a PutObject; B3 and #1159), `exec.admit`
 //! (admission, SEAM-14 §3.15 steps 1-7; not a provider call, timed for the PUT split of D37 item C), `cp019.resolve` (the
-//! GET's version resolve and plan), `cp019.publish` (the PUT's publication commit), `cp014.read` (pool reads),
+//! GET's version resolve and plan), `cp019.permit_view` (a PUT's fresh view at the permit re-run, before publication),
+//! `cp019.publish` (the PUT's publication commit), `cp014.read` (pool reads),
 //! `cp014.write` (pool writes), `cp014.release` (the PUT's stream release) and `cp019.commit_part` (a part's commit).
 //! Two PUT phases that are not provider calls are timed too (D36, the XO's order of 7 November 2026: split the tail
 //! of a PUT before cutting it): `exec.body` (`Accepted` sent to every window durable and the first other event in
@@ -113,8 +114,10 @@ fn ids(env: &proto::Envelope) -> (String, String, String) {
     (request, trace, parent)
 }
 
-/// The provider call classes one Dispatch may record (module doc); a further class is not recorded.
-pub(crate) const CHILD_OPS: usize = 8;
+/// The provider call classes one Dispatch may record (module doc); a further class is not recorded. A committed PUT
+/// records nine (view, guards, admit, body, the writes, the permit wait, the permit view, publish, and the release on the
+/// paths that release), so 12 leaves room.
+pub(crate) const CHILD_OPS: usize = 12;
 
 /// One provider call class of a Dispatch, its calls folded (module doc).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -523,8 +526,12 @@ mod tests {
             "{ok}"
         );
 
+        // one class past the bound is dropped
+        let ops: Vec<&'static str> = (0..=CHILD_OPS)
+            .map(|i| &*Box::leak(format!("op{i}").into_boxed_str()))
+            .collect();
         open();
-        for op in ["a", "b", "c", "d", "e", "f", "g", "h", "i"] {
+        for &op in &ops {
             Timer::start().end(op, true);
         }
         assert_eq!(close().len(), CHILD_OPS);
