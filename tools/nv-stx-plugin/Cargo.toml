@@ -26,6 +26,9 @@ serde = { workspace = true }
 [dev-dependencies]
 # the run-outcome taxonomy owner (SEAM-01 §3.20): tests map `RunOutcome` to it one-to-one, both ways; never shipped
 nv-stx-testkit = { workspace = true }
+# the one `nvwk` version (nv-stx-extension-api::nvwk, SEAM-16 §3.4.2): tests hold `pack`'s abi.worker_rpc and
+# `check`'s accepted sdk-abi to it; a dev edge only, since SEAM-01 §3.6 lists no nv-stx-plugin → extension-api linkage
+nv-stx-extension-api = { workspace = true }
 
 [lints]
 workspace = true

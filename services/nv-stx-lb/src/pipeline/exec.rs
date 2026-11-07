@@ -43,11 +43,14 @@ use crate::meta::MetaHeader;
 use crate::session::streams::{Client, EventError, EventSent, Inbound, OpenError, Stream};
 use crate::session::{ExecPeer, Hop};
 
-/// The most payload bytes one inline window carries: the session's 64 KiB `max_frame_body` less the `StreamEvent`
-/// framing (pilot rule agreed with storage).
+/// The most payload bytes one inline PUT window carries: the 64 KiB §3.3 frame bound less the `StreamEvent` framing
+/// (pilot rule agreed with storage).
 pub(crate) const INLINE_WINDOW: usize = 61_440;
-/// `TransportPlan.window_size`: `validate_plan`'s minimum, a power of two, at least [`INLINE_WINDOW`].
-const PLAN_WINDOW: u32 = 65_536;
+/// `TransportPlan.window_size`: the largest GET window storage may send (stage 1, XO GO of 7 November 2026; storage
+/// sends less when its socket's packet cap is lower). A power of two in `validate_plan`'s range, at least
+/// [`INLINE_WINDOW`]. 256 KiB keeps 16 queued event credits × 32 streams inside the 128 MiB relay-window budget
+/// (SEAM-19 §3.10's lb ceiling).
+const PLAN_WINDOW: u32 = 262_144;
 /// `TransportPlan.initial_window_credits`.
 const PLAN_CREDITS: u32 = 4;
 /// SEAM-09 payload class of an object body.

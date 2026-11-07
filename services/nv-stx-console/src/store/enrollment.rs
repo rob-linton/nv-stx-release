@@ -5,7 +5,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::{REC_DEV_SESSION, REC_DEVICE_AUTHORIZATION, REC_REGISTERED_DEVICE};
+use super::{REC_DEV_SESSION, REC_DEVICE_AUTHORIZATION, REC_OS_ACTION, REC_REGISTERED_DEVICE};
 
 /// §3.4.7's states.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -117,12 +117,43 @@ pub(crate) struct DevSession {
     pub(crate) expires_unix_ms: u64,
 }
 
+/// The SSH/OS actions of SEAM-23 §3.20.4.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum OsActionKind {
+    Inspect,
+    Restart,
+}
+
+/// One SSH/OS action the tooling reported in a session (SEAM-23 §3.20.4 `OsActionRecord {session, card, action,
+/// unit discovered, at}`). `at` is the console's receipt time; `reconciled` turns true once it is matched with the
+/// card's recovered host audit after reconnect (`dev.os_action.reconciled`, with the channel).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct OsAction {
+    /// `ds_…`.
+    pub(crate) session: String,
+    /// 1, 2, … within the session.
+    pub(crate) seq: u32,
+    /// `nd_…`, one of the session's cards.
+    pub(crate) card: String,
+    pub(crate) action: OsActionKind,
+    /// The systemd unit the tooling discovered.
+    pub(crate) unit: String,
+    /// The administrator who reported it, `pr_…`.
+    pub(crate) reported_by: String,
+    /// Unix milliseconds (the console's system clock).
+    pub(crate) at_unix_ms: u64,
+    pub(crate) reconciled: bool,
+}
+
 /// A record of an enrollment batch.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Rec {
     Authorization(DeviceAuthorization),
     Device(RegisteredDevice),
     Session(DevSession),
+    OsAction(OsAction),
 }
 
 impl Rec {
@@ -131,6 +162,7 @@ impl Rec {
             Self::Authorization(a) => Some((REC_DEVICE_AUTHORIZATION, serde_json::to_vec(a).ok()?)),
             Self::Device(d) => Some((REC_REGISTERED_DEVICE, serde_json::to_vec(d).ok()?)),
             Self::Session(x) => Some((REC_DEV_SESSION, serde_json::to_vec(x).ok()?)),
+            Self::OsAction(x) => Some((REC_OS_ACTION, serde_json::to_vec(x).ok()?)),
         }
     }
 
@@ -141,6 +173,7 @@ impl Rec {
                 .map(Self::Authorization),
             REC_REGISTERED_DEVICE => serde_json::from_slice(payload).ok().map(Self::Device),
             REC_DEV_SESSION => serde_json::from_slice(payload).ok().map(Self::Session),
+            REC_OS_ACTION => serde_json::from_slice(payload).ok().map(Self::OsAction),
             _ => None,
         }
     }
@@ -152,10 +185,11 @@ pub(crate) struct Enrollment {
     pub(crate) authorizations: Vec<DeviceAuthorization>,
     pub(crate) devices: Vec<RegisteredDevice>,
     pub(crate) sessions: Vec<DevSession>,
+    pub(crate) os_actions: Vec<OsAction>,
 }
 
 impl Enrollment {
-    /// Upserts `r` (authorizations and sessions by `id`, devices by `node_id`).
+    /// Upserts `r` (authorizations and sessions by `id`, devices by `node_id`, OS actions by (`session`, `seq`)).
     pub(crate) fn apply(&mut self, r: Rec) {
         match r {
             Rec::Authorization(a) => {
@@ -177,6 +211,17 @@ impl Enrollment {
                     *slot = x;
                 } else {
                     self.sessions.push(x);
+                }
+            }
+            Rec::OsAction(x) => {
+                if let Some(slot) = self
+                    .os_actions
+                    .iter_mut()
+                    .find(|y| y.session == x.session && y.seq == x.seq)
+                {
+                    *slot = x;
+                } else {
+                    self.os_actions.push(x);
                 }
             }
         }

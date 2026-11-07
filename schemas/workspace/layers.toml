@@ -165,7 +165,7 @@ allowed-literals = [
 
 [artifacts]               # first-party edges allowed per L7/L8 artifact: the SEAM-01 §3.6 linkage plan
 "nv-stx-agent"  = ["nv-stx-runtime", "nv-stx-kernel", "nv-stx-auth", "nv-stx-identity", "nv-stx-package",
-                   "nv-stx-mgmt-api", "nv-stx-console-proto", "nv-stx-extension-api",  # provider_channel only
+                   "nv-stx-mgmt-api", "nv-stx-console-proto", "nv-stx-extension-api",  # provider_channel and the constant-only nvwk module
                    "nv-stx-kms-proto",                  # module admin only: SCC KmsAdmin relay (SEAM-22 OD-KMS-01)
                    "nv-stx-metadata", "nv-stx-platform", "nv-stx-config", "nv-stx-telemetry",
                    "nv-stx-topology", "nv-stx-net", "nv-stx-admission", "nv-stx-types", "nv-stx-errors",

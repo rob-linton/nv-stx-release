@@ -13,10 +13,13 @@
 import base64, hashlib, json, os, re, struct, sys, unicodedata
 from compression import zstd
 
-REFERENCE_VERSION = "11"
+REFERENCE_VERSION = "12"
 # SEAM-19 0.18: steps 3 and 8 check the SEAM-16 0.9 `extension` (schema, V10 cross-field, V12 text); 0.19: step 8 runs
 # SEAM-16 0.11 §3.6.1's V8 byte rules first; 0.32 (reference v10): step 5 reads the node's version facts strictly;
 # reference v11 (PR/plugin-pack-checks): step 8 runs V9, V10's authority half and V11 too, so a plugin is admitted.
+# reference v12 (PR/staging-platform-abi, nv-stx ruling R2; ADMIN §5.2 L196, L200): step 6 reads the inventory of the
+# run's ABI basis, the installed host's (the platform file's installed_abis, the default) or the platform release's
+# (abis-platform-release.json, a run's "abi_basis": "platform_release").
 # The SEAM-19 version itself is read from the catalogue (seam_version()).
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 REL_TYPE = "application/vnd.nv-stx.release-statement.v1+json"
@@ -1088,8 +1091,11 @@ def _sig_ok(key, msg, sig):
     return ed25519_verify(b64d(key["public_key"]), msg, sig)
 
 
-def verify(blob, mode, policy=None, platform=None, now=NOW, expected_digest=None, authority="node", ceilings=None):
-    """`authority` is "node" or "tenant"; `ceilings` the parsed ceilings file, or None (every plugin is refused)."""
+def verify(blob, mode, policy=None, platform=None, now=NOW, expected_digest=None, authority="node", ceilings=None,
+           release_abis=None):
+    """`authority` is "node" or "tenant"; `ceilings` the parsed ceilings file, or None (every plugin is refused).
+    v12: `release_abis` None is the installed-host basis (step 6 reads the platform's installed_abis); otherwise the
+    platform release's host ABIs, which step 6 reads instead (staging, ruling R2)."""
     prod = mode == "production"
     if prod and policy is None: raise ValueError("production needs a policy")
     # ---- step 2: container layout, manifest bytes, payload bounds
@@ -1273,8 +1279,9 @@ def verify(blob, mode, policy=None, platform=None, now=NOW, expected_digest=None
             if rv is None or not version_le(need, rv):
                 raise Reject("DEP_TARGET_MISMATCH", 5, f"{e['path']} needs {shown}, above its build record's glibc_max")
     # ---- step 6: ABI; step 7: dependencies
+    abis = pf["installed_abis"] if release_abis is None else release_abis  # v12: the run's ABI basis
     for k, v in m["abi"].items():
-        if v not in pf["installed_abis"].get(k, []): raise Reject("DEP_ABI_INCOMPATIBLE", 6, f"abi {k} {v}")
+        if v not in abis.get(k, []): raise Reject("DEP_ABI_INCOMPATIBLE", 6, f"abi {k} {v}")
     for d in m["dependencies"]:
         if d["artifact_digest"] not in pf["installed_dependencies"]: raise Reject("DEP_DEPENDENCY_MISSING", 7, d["name"])
     # ---- step 8. plugin/provider: SEAM-16 §3.6 in order: V8's byte rules (§3.6.1, v9), V9 (the descriptor, v11),
@@ -1438,6 +1445,17 @@ PLATFORM = {"note": "fixture card facts modelled on fsp01 (BF3 B3220, Ubuntu 24.
             "glibc": "2.39", "kernel": "6.8", "os": "ubuntu-24.04", "bsp": "BF-BSP-4.16.0", "doca": "3.5.0",
             "card": "bf3-b3220", "installed_abis": {"mgmt_api": ["1.0"], "supervisor": ["1.0"]},
             "installed_dependencies": [], "staging_budget_bytes": 2147483648}
+# v12 (ruling R2): the host ABIs the nv-stx release defines, the staging basis, written from the seam text and never from
+# the Rust constants it checks: mgmt_api is SEAM-17 §5's management API ABI "1.0"; worker_rpc is SEAM-16 §3.4.2's abi
+# row, "<rpc_version>.0" while nvwk has one version (nvwk/1 => "1.0")
+PLATFORM_RELEASE_ABIS = {"mgmt_api": ["1.0"], "worker_rpc": ["1.0"]}
+ABIS_PLATFORM_RELEASE_FILE = "abis-platform-release.json"
+# v12: the card fixture with a worker host (nv-stx-storage and the extension host) installed, so its installed basis
+# carries worker_rpc too; every other fact is the card fixture's
+WORKER_HOST_PLATFORM_FILE = "platform-fixture-worker-host.json"
+WORKER_HOST_PLATFORM = dict(PLATFORM, note="the card fixture with a worker host installed (installed_abis gains "
+                            "worker_rpc 1.0); not a measurement",
+                            installed_abis=dict(PLATFORM["installed_abis"], worker_rpc=["1.0"]))
 # SEAM-19 0.16 §3.28 (CT-DEP-71): generic-host nodes (no card, no BSP, no DOCA), selected by a run's "platform" key
 GENERIC_PLATFORMS = {
     "platform-generic-x86_64-nvme.json": {
@@ -2184,7 +2202,18 @@ def cases():
             ("plugin-v8-data-elf", "a data/ file starting with the ELF magic (d)",
              plugin(art={"files_extra": [("data/blob.bin", elf_stub(), "0444", False)]}), FLW),
             ("plugin-v8-data-other", "a data/ file of other bytes (# without !): passes V8 (d)",
-             plugin(art={"files_extra": [("data/rules.txt", b"#rules\n", "0444", False)]}), PASS8)):
+             plugin(art={"files_extra": [("data/rules.txt", b"#rules\n", "0444", False)]}), PASS8),
+            # v12 (ruling R2; ADMIN §5.2 L196, L200): a dev0-noop-like plugin whose only abi key is worker_rpc, as
+            # `nv-stx-plugin pack` writes it. On the card fixture (no worker host installed) it stages against the
+            # platform release's host ABIs, is refused at step 6 against the installed host's, and passes that basis
+            # once a worker host is installed
+            ("plugin-worker-rpc", "a plugin declaring only abi.worker_rpc 1.0 (as pack writes it): admitted on the "
+             "platform-release basis (staging) on a node with no worker host; refused at step 6 on the installed-host "
+             "basis there (installation); admitted on the installed-host basis once a worker host is installed",
+             plugin(abi={"worker_rpc": "1.0"}),
+             [dict(PASS8[0], abi_basis="platform_release"),
+              dict(dev, expect="DEP_ABI_INCOMPATIBLE", step=6),
+              dict(PASS8[0], platform=WORKER_HOST_PLATFORM_FILE)])):
         add(name, desc, assemble(a[0]), runs, a[1])
     return out
 
@@ -2199,6 +2228,11 @@ def ceilings_files():
     qualified = dict(tenant, system_qualified_native=["ab" * 32])  # the sha256 the native() fixtures declare
     return {"ceilings-node.json": node, "ceilings-tenant.json": tenant, "ceilings-tenant-narrow.json": narrow,
             "ceilings-tenant-qualified.json": qualified}
+
+
+def abi_files():
+    """v12: the platform release's host ABIs (the staging basis) and the card fixture with a worker host installed."""
+    return {ABIS_PLATFORM_RELEASE_FILE: PLATFORM_RELEASE_ABIS, WORKER_HOST_PLATFORM_FILE: WORKER_HOST_PLATFORM}
 
 
 def policies():
@@ -2222,9 +2256,16 @@ def run_case(blob, run, d):
     if ceil_file != "none":
         with open(os.path.join(d, ceil_file), "rb") as f:
             ceilings = ijson_loads(f.read())
+    # v12: the ABI basis (default the installed host's: the platform file's installed_abis)
+    basis, release_abis = run.get("abi_basis", "installed_host"), None
+    if basis == "platform_release":
+        with open(os.path.join(d, ABIS_PLATFORM_RELEASE_FILE), "rb") as f:
+            release_abis = ijson_loads(f.read())
+    elif basis != "installed_host":
+        raise ValueError(f"unknown abi_basis {basis!r}")
     try:
         return verify(blob, run["mode"], pol, pf, run.get("now", NOW), run.get("expected_digest"),
-                      run.get("authority", "node"), ceilings)
+                      run.get("authority", "node"), ceilings, release_abis)
     except Reject as e:
         return {"expect": e.code, "step": e.step, "detail": str(e), "message": e.msg}
 
@@ -2240,6 +2281,8 @@ def generate(d):
     for name in VERSION_FACT_PLATFORMS:
         with open(os.path.join(d, name), "wb") as f: f.write(jcs(version_fact_platform(name)) + b"\n")
     for name, c in ceilings_files().items():
+        with open(os.path.join(d, name), "wb") as f: f.write(jcs(c) + b"\n")
+    for name, c in abi_files().items():  # v12
         with open(os.path.join(d, name), "wb") as f: f.write(jcs(c) + b"\n")
     with open(os.path.join(d, "policies.expect.json"), "wb") as f:
         f.write(jcs({"schema": "nv-stx.fixture.policy-expect.v1", "policies": {n: e for n, (_, e) in policies().items()}}) + b"\n")
@@ -2289,6 +2332,9 @@ def check(d):
     for name, c in ceilings_files().items():  # v11: the ceilings files are this reference's output, byte for byte
         with open(os.path.join(d, name), "rb") as f:
             if f.read() != jcs(c) + b"\n": fails.append(f"{name}: differs from the reference's ceilings (regenerate)")
+    for name, c in abi_files().items():  # v12: so are the ABI-basis files
+        with open(os.path.join(d, name), "rb") as f:
+            if f.read() != jcs(c) + b"\n": fails.append(f"{name}: differs from the reference's ABI facts (regenerate)")
     names = sorted(n[:-len(".expect.json")] for n in os.listdir(d) if n.endswith(".expect.json") and n != "policies.expect.json")
     for name in names:
         with open(os.path.join(d, name + ".nvx"), "rb") as f: blob = f.read()

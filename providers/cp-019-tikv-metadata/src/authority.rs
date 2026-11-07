@@ -968,7 +968,8 @@ impl TikvAuthority {
     /// Connects an authority to the PD members `pd_endpoints` over the meta-plane mTLS `tls`, each request bounded by
     /// `request_timeout` (`client::client_config`). For a caller that may not name the TiKV client (nv-stx-storage's
     /// bed adapter host, Q8): CP-019 stays the only crate that links it (INV-MD-01). The connect itself is not bounded
-    /// here; the caller wraps it in its own timeout so a dead PD fails its start instead of hanging it.
+    /// here; the caller wraps it in its own timeout so a dead PD fails its start instead of hanging it. Requests to each
+    /// TiKV store spread over `kv_connections` gRPC connections (S6.12; 0 is taken as 1).
     ///
     /// # Errors
     /// The client's failure class through [`map_client_error`] (`MD_QUORUM_UNAVAILABLE` for an unreachable PD).
@@ -976,9 +977,11 @@ impl TikvAuthority {
         pd_endpoints: Vec<String>,
         tls: &crate::client::MetaTls,
         request_timeout: std::time::Duration,
+        kv_connections: usize,
     ) -> Result<Self, MdError> {
         // SEAM-03 INV-MD-01 OD-MD-02: the client is built only here, from the mTLS-only configuration
-        let cfg = crate::client::client_config(tls, request_timeout);
+        let cfg = crate::client::client_config(tls, request_timeout)
+            .with_kv_connections_per_store(kv_connections);
         TransactionClient::new_with_config(pd_endpoints, cfg)
             .await
             .map(Self::new)
@@ -986,8 +989,15 @@ impl TikvAuthority {
     }
 
     fn txn_options() -> TransactionOptions {
-        // SEAM-05 OD-IO-05: pessimistic; a dropped transaction is logged, never a panic in the storage process
-        TransactionOptions::new_pessimistic().drop_check(CheckLevel::Warn)
+        // SEAM-05 OD-IO-05: pessimistic; a dropped transaction is logged, never a panic in the storage process.
+        // D37 (XO GO, 7 November 2026): one-phase commit. A write set that one prewrite request carries whole (one
+        // region, one batch) commits in that prewrite: no commit TSO, no commit RPC, one raft write instead of two.
+        // Any other write set is sent with 1PC off on every shard (the client's per-shard gate) and commits in 2PC.
+        // Either way INV-MD-60 (SEAM-03) holds: the PublicationMarker is in the same write set, and a 1PC prewrite
+        // whose outcome is unknown is undetermined, never a failure (the client's commit point classification)
+        TransactionOptions::new_pessimistic()
+            .try_one_pc()
+            .drop_check(CheckLevel::Warn)
     }
 }
 
@@ -1524,6 +1534,16 @@ impl GuardedTxn for TikvTxn<'_> {
         let t = Instant::now();
         let r = self.txn.commit().await;
         self.phases.log(muts, us_since(t), r.is_ok());
+        if matches!(r, Err(tikv_client::Error::OnePcFailure)) {
+            // TiKV answered the one-request prewrite but did not commit it (one_pc_commit_ts 0): a definite non-commit
+            // that leaves prewrite locks. They are rolled back here, and the caller retries the whole transaction as
+            // a conflict (SEAM-05 INV-IO-52 re-evaluates every guard), never as an ambiguous commit
+            tracing::warn!(
+                "cp-019: TiKV declined the one-phase commit; rolled back, retried as a conflict"
+            );
+            let _ = self.txn.rollback().await;
+            return Err(conflict());
+        }
         match r {
             Ok(ts) => Ok(CommitOutcome::Committed {
                 commit_ts: ts.map_or(0, |t| t.version()),

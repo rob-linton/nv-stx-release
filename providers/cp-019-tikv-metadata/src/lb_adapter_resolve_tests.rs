@@ -1848,3 +1848,89 @@ fn s6_11_a_held_gets_reads_are_two_batch_rounds() {
     }
     assert_eq!(m.trips(), 3, "every primed read is a cache hit");
 }
+
+/// S6.11 A: a GET whose keys an earlier GET of the same object recorded (`record_reads`) puts them in its first round,
+/// so a current-version GET takes ONE round trip instead of two, and the recorded later reads (the page and directory
+/// row in the product; another stripe here) are cache hits. A read log is only keys, handed over when the prefetch
+/// drops; past its bound it hands over `None` (forget), never a partial list.
+#[test]
+fn s6_11_a_recorded_keys_make_a_repeat_get_one_round() {
+    use std::sync::{Arc, Mutex};
+    let m = store_with(&[object(a())]);
+    let key = ObjectKey::from_wire_bytes(KEY).unwrap();
+    let guards = [PolicyGuardKey::NsPolicy { stripe: 3 }];
+    let version = ObjectVersionKey {
+        bucket: bucket(),
+        key: key.clone(),
+        generation: gen_(0x77),
+    }
+    .encode_in(&a())
+    .unwrap();
+    let row = VersionReleaseRowKey {
+        bucket: bucket(),
+        key: key.clone(),
+        generation: gen_(0x77),
+    }
+    .encode_in(&a())
+    .unwrap();
+    let later = PolicyStripeKey {
+        scope: StripeScope::Namespace,
+        stripe: 5,
+    }
+    .encode_in(&a())
+    .unwrap();
+
+    // what a read log's sink was handed: nothing yet, then Some(keys) or Some(None) (forget)
+    type Handed = Arc<Mutex<Option<Option<Vec<Vec<u8>>>>>>;
+    // the first GET: two rounds, then a later serial read; its reads are recorded
+    let log: Handed = Arc::new(Mutex::new(None));
+    let mut pf = Prefetch::new(run(m.snapshot()).unwrap());
+    run(prime_object_read(
+        &mut pf,
+        &a(),
+        bucket(),
+        &key,
+        None,
+        &guards,
+        Vec::new(),
+    ))
+    .unwrap();
+    let sink = Arc::clone(&log);
+    pf.record_reads(8, Box::new(move |keys| *sink.lock().unwrap() = Some(keys)));
+    for k in [version.clone(), row.clone(), later.clone()] {
+        run(pf.get(k)).unwrap();
+    }
+    assert_eq!(m.trips(), 3, "two rounds and one serial read");
+    drop(pf);
+    let recorded = log.lock().unwrap().clone().unwrap().unwrap();
+    assert_eq!(recorded, vec![version.clone(), row.clone(), later.clone()]);
+
+    // the repeat GET: the recorded keys join round 1, and nothing else is read
+    let mut pf = Prefetch::new(run(m.snapshot()).unwrap());
+    run(prime_object_read(
+        &mut pf,
+        &a(),
+        bucket(),
+        &key,
+        None,
+        &guards,
+        recorded,
+    ))
+    .unwrap();
+    assert_eq!(m.trips(), 4, "one round");
+    for k in [version, row, later] {
+        run(pf.get(k)).unwrap();
+    }
+    assert_eq!(m.trips(), 4, "every read is a cache hit");
+
+    // past the bound the log hands over None (the caller forgets), never a partial list
+    let log2: Handed = Arc::new(Mutex::new(None));
+    let sink = Arc::clone(&log2);
+    let mut pf = Prefetch::new(run(m.snapshot()).unwrap());
+    pf.record_reads(2, Box::new(move |keys| *sink.lock().unwrap() = Some(keys)));
+    for s in 0..3 {
+        run(pf.get(vec![s])).unwrap();
+    }
+    drop(pf);
+    assert_eq!(*log2.lock().unwrap(), Some(None));
+}

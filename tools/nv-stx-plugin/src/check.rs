@@ -639,6 +639,20 @@ transport = ["accelerated-strict"]
         );
     }
 
+    /// The one `sdk-abi` check admits is the platform's `nvwk` version (`nv-stx-extension-api::nvwk`); the next one is
+    /// refused.
+    #[test]
+    fn the_admitted_sdk_abi_is_the_one_nvwk_version() {
+        let v = nv_stx_extension_api::nvwk::RPC_VERSION;
+        let at = HEAD.replace("sdk-abi = \"1\"", &format!("sdk-abi = \"{v}\""));
+        assert!(check_text(&at, true).is_ok());
+        let next = HEAD.replace("sdk-abi = \"1\"", &format!("sdk-abi = \"{}\"", v + 1));
+        assert_eq!(
+            check_text(&next, true).unwrap_err().kind,
+            ErrorKind::UnsupportedFeature
+        );
+    }
+
     #[test]
     fn unsafe_exception_follows_the_crate() {
         let out = check_text(HEAD, false).unwrap();

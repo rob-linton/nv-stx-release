@@ -21,8 +21,8 @@ build command (SEAM-01 §3.6; SEAM-19 §3.16).
 | `system-preset/90-nv-stx.preset` | `/usr/lib/systemd/system-preset/` | §3.9: `disable nv-stx-*` only, so preset policy never enables a unit (INV-DEP-01) |
 | `share/supervision-profile.json` | `/usr/lib/nv-stx/core/share/` | §3.22 |
 | `share/node.toml.example` | `/usr/lib/nv-stx/core/share/` | §3.10 |
-| `share/presets/empty-core@1.json` | `/usr/lib/nv-stx/core/share/presets/` | §3.27: the preset `node.toml` selects by default (`schema`, `id`, `bom`), bound to the r2 BOM |
-| `share/presets/empty-core@2.json` | `/usr/lib/nv-stx/core/share/presets/` | §3.27: the same three members, bound to the r3 BOM (a preset revision is immutable, §5, so a new BOM is a new revision) |
+| `share/presets/empty-core@1.json` | `/usr/lib/nv-stx/core/share/presets/` | §3.27: the first preset (`schema`, `id`, `bom`), bound to the r2 BOM; kept unchanged and still resolvable when `node.toml` names it |
+| `share/presets/empty-core@2.json` | `/usr/lib/nv-stx/core/share/presets/` | §3.27, §3.10: the preset `node.toml` selects by default; the same three members, bound to the r3 BOM (a preset revision is immutable, §5, so a new BOM is a new revision) |
 | `share/bom/040bc8c1….json` | `/usr/lib/nv-stx/core/share/bom/` | §3.27: the BOM `empty-core@1` binds, byte-identical to `evidence/bom/bf3-b3220-fsp01-dev-r2/bom.json.raw` |
 | `share/bom/c2bd9cec….json` | `/usr/lib/nv-stx/core/share/bom/` | §3.27: the BOM `empty-core@2` binds, byte-identical to `evidence/bom/bf3-b3220-fsp01-dev-r3/bom.json.raw` (part number in the DMI form) |
 

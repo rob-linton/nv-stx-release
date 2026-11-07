@@ -18,6 +18,8 @@ use super::{
     guard_second_keys, malformed, read_guard, read_record, stripe_generation,
 };
 use core::num::NonZeroU64;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use nv_stx_errors::md;
@@ -28,8 +30,10 @@ use super::resolve::prime_object_read;
 use crate::authority::{TikvAuthority, TikvPolicySnapshot};
 use crate::read_snapshot::ScopedSnapshot;
 use nv_stx_metadata::authority::{
-    BucketRecordKey, MdError, MetadataScope, NamespaceKey, PolicyStripeKey, StripeScope,
+    BucketRecordKey, MdError, MetadataScope, NamespaceKey, ObjectHeadKey, PolicyStripeKey,
+    StripeScope,
 };
+use nv_stx_metadata::key::KeyBuf;
 use nv_stx_metadata::lb_adapter::NamespaceAuthorityView;
 use nv_stx_metadata::records::policy_state::{BucketRecord, BucketState};
 use nv_stx_types::NamespaceScope;
@@ -101,6 +105,115 @@ pub struct ObjectPrime<'a> {
     pub generation: Option<InternalGenerationId>,
     /// The guard pairs the `Dispatch` carries, re-read after admission (B3).
     pub guards: Option<&'a PolicyGuardSet>,
+    /// S6.11 A: the process's memory of which keys earlier GETs of this object read.
+    pub hints: Option<&'a Arc<GetHints>>,
+}
+
+/// S6.11 A: at most this many distinct keys are remembered for one object (a single-record object's GET reads about
+/// ten; a larger read's keys are not remembered, and it keeps its two rounds plus its page batches).
+pub const HINT_MAX_KEYS: usize = 24;
+/// S6.11 A: the bytes all remembered keys may take in one storage process (keys only, never values).
+pub const HINT_BUDGET_BYTES: usize = 16 << 20;
+
+/// S6.11 A: which keys the last held GET of each object read, so the next GET of that object puts them in its view's
+/// first batch round, with one TSO and one round trip in place of four. Only *which keys* are remembered, never a
+/// value. Every value is read in the GET's own snapshot and checked when it is read (SEAM-03 INV-MD-62 unchanged). A
+/// stale hint (the object changed) only adds unused keys to that round, and the GET reads what it needs as it would
+/// have. Hints are keyed by the object head key (tenant, namespace, bucket and object key) and used only under that same
+/// namespace header.
+#[derive(Debug, Default)]
+pub struct GetHints {
+    inner: Mutex<HintMap>,
+}
+
+#[derive(Debug, Default)]
+struct HintMap {
+    map: HashMap<Vec<u8>, Vec<Vec<u8>>>,
+    bytes: usize,
+}
+
+fn hint_bytes(object: &[u8], keys: &[Vec<u8>]) -> usize {
+    keys.iter()
+        .map(|k| k.len() + 32)
+        .sum::<usize>()
+        .saturating_add(object.len() + 64)
+}
+
+impl GetHints {
+    /// The keys remembered for `object` (empty when none).
+    fn get(&self, object: &[u8]) -> Vec<Vec<u8>> {
+        // a poisoned lock only loses hints, never correctness
+        self.inner
+            .lock()
+            .map(|m| m.map.get(object).cloned().unwrap_or_default())
+            .unwrap_or_default()
+    }
+
+    /// Remembers `keys` for `object` (`None` forgets it), within [`HINT_BUDGET_BYTES`].
+    fn put(&self, object: Vec<u8>, keys: Option<Vec<Vec<u8>>>) {
+        let Ok(mut m) = self.inner.lock() else {
+            return;
+        };
+        if let Some(old) = m.map.remove(&object) {
+            m.bytes = m.bytes.saturating_sub(hint_bytes(&object, &old));
+        }
+        let Some(keys) = keys.filter(|k| !k.is_empty()) else {
+            return;
+        };
+        let b = hint_bytes(&object, &keys);
+        if b > HINT_BUDGET_BYTES {
+            return;
+        }
+        // bounded memory: evict arbitrary entries (the map's own order) until the new one fits
+        while m.bytes + b > HINT_BUDGET_BYTES {
+            let Some(k) = m.map.keys().next().cloned() else {
+                break;
+            };
+            if let Some(v) = m.map.remove(&k) {
+                m.bytes = m.bytes.saturating_sub(hint_bytes(&k, &v));
+            }
+        }
+        m.bytes += b;
+        m.map.insert(object, keys);
+    }
+
+    /// Objects remembered (tests).
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.inner.lock().map(|m| m.map.len()).unwrap_or(0)
+    }
+}
+
+/// S6.11 A: the remembered keys for the object at `head_key` that lie under `scope`'s own `(tenant, namespace)` key
+/// header (a hint is only a choice of keys to read; a key outside the request's namespace is never read for it).
+pub(crate) fn hinted_keys(
+    hints: &GetHints,
+    scope: &NamespaceScope,
+    head_key: &[u8],
+) -> Result<Vec<Vec<u8>>, MdError> {
+    // the header is everything before the family byte: `KeyBuf::namespace` ends with it
+    let mut header = KeyBuf::namespace(scope.tenant.as_bytes(), scope.namespace.as_bytes(), 0)
+        .and_then(KeyBuf::finish)
+        .map_err(|_| malformed())?;
+    header.pop();
+    Ok(hints
+        .get(head_key)
+        .into_iter()
+        .filter(|k| k.starts_with(&header))
+        .collect())
+}
+
+/// S6.11 A: from here on, `raw` notes the keys this GET reads, and remembers them for `head_key` when the GET ends.
+pub(crate) fn remember_reads<S: PolicySnapshot>(
+    raw: &mut Prefetch<S>,
+    hints: &Arc<GetHints>,
+    head_key: Vec<u8>,
+) {
+    let hints = Arc::clone(hints);
+    raw.record_reads(
+        HINT_MAX_KEYS,
+        Box::new(move |keys| hints.put(head_key, keys)),
+    );
 }
 
 impl HeldSnapshot {
@@ -210,16 +323,20 @@ pub async fn read_exec_facts_held<G: GuardStandIns>(
                 .guards
                 .map(|g| g.pairs().map(|(k, _)| k.clone()).collect())
                 .unwrap_or_default();
-            prime_object_read(
-                &mut raw,
-                scope,
-                b,
-                o.key,
-                o.generation,
-                &guard_keys,
-                bucket_key,
-            )
-            .await?;
+            // S6.11 A: the keys earlier GETs of this object read join the first round (one round trip on a hit)
+            let head_key = ObjectHeadKey {
+                bucket: b,
+                key: o.key.clone(),
+            }
+            .encode_in(scope)?;
+            let mut extra = bucket_key;
+            if let Some(h) = o.hints {
+                extra.extend(hinted_keys(h, scope, &head_key)?);
+            }
+            prime_object_read(&mut raw, scope, b, o.key, o.generation, &guard_keys, extra).await?;
+            if let Some(h) = o.hints {
+                remember_reads(&mut raw, h, head_key);
+            }
         }
         _ => prime_view(&mut raw, scope, bucket_key, has_ns).await?,
     }

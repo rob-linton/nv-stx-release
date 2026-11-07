@@ -117,6 +117,7 @@ fn dev(pf: &PlatformFacts, d: ArtifactDigest) -> VerificationPolicy<'_> {
         },
         trust: None,
         platform: pf,
+        abi_basis: nv_stx_package::AbiBasis::InstalledHost,
         staging_budget_bytes: 1 << 30,
         expected_digest: Some(d),
         now_unix_s: None,

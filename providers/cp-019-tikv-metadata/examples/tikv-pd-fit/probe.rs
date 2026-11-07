@@ -547,32 +547,76 @@ pub(crate) fn probe_plain(addr: SocketAddr) -> Outcome {
 /// `GET path` over TLS with `cfg` (HTTP/1.0, `Connection: close`); the body on a 200, else `None`. Used by the
 /// harness-health probe of a TLS cluster: any transport, TLS or HTTP failure reads unhealthy.
 pub(crate) fn tls_http_get(addr: SocketAddr, path: &str, cfg: Arc<ClientConfig>) -> Option<String> {
-    let (mut sock, mut conn) = open(addr, cfg).ok()?;
+    tls_http(
+        addr,
+        format!("GET {path} HTTP/1.0\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n").as_bytes(),
+        cfg,
+    )
+}
+
+/// One HTTP/1.0 POST of the JSON `body` over TLS with `cfg`; the body of a 200 answer, else `None` (D37 S18: PD's
+/// region split). Used by `tests/tikv_authority.rs` only; the example's `authority` mode runs no split.
+#[allow(dead_code)]
+pub(crate) fn tls_http_post(
+    addr: SocketAddr,
+    path: &str,
+    body: &str,
+    cfg: Arc<ClientConfig>,
+) -> Option<String> {
+    tls_http(
+        addr,
+        format!(
+            "POST {path} HTTP/1.0\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
+             Connection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .as_bytes(),
+        cfg,
+    )
+}
+
+fn tls_http(addr: SocketAddr, request: &[u8], cfg: Arc<ClientConfig>) -> Option<String> {
+    tls_http_why(addr, request, cfg, 4 << 20).ok()
+}
+
+fn tls_http_why(
+    addr: SocketAddr,
+    request: &[u8],
+    cfg: Arc<ClientConfig>,
+    cap: usize,
+) -> Result<String, String> {
+    let (mut sock, mut conn) = open(addr, cfg)?;
     let mut buf = Vec::new();
     {
         let mut s = rustls::Stream::new(&mut conn, &mut sock);
-        s.write_all(
-            format!("GET {path} HTTP/1.0\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
-                .as_bytes(),
-        )
-        .ok()?;
+        s.write_all(request).map_err(|e| format!("send: {e}"))?;
         let mut chunk = [0u8; 16 * 1024];
         loop {
             match s.read(&mut chunk) {
                 Ok(0) => break,
                 Ok(n) => {
-                    buf.extend_from_slice(chunk.get(..n)?);
-                    if buf.len() > 4 << 20 {
-                        return None;
+                    buf.extend_from_slice(chunk.get(..n).ok_or("read past the buffer")?);
+                    if buf.len() > cap {
+                        return Err(format!("answer over {cap} bytes"));
                     }
                 }
                 // a server that closes without close_notify still delivered its whole response
                 Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
-                Err(_) => return None,
+                Err(e) => return Err(format!("read after {} bytes: {e}", buf.len())),
             }
         }
     }
-    crate::health::http_body(&buf)
+    crate::health::http_body(&buf).ok_or_else(|| {
+        let status = String::from_utf8_lossy(buf.get(..buf.len().min(64)).unwrap_or_default())
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .to_owned();
+        format!(
+            "not a whole 200 answer ({} bytes, status line {status:?})",
+            buf.len()
+        )
+    })
 }
 
 /// One listener of a spawned process.

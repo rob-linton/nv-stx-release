@@ -24,13 +24,20 @@ pub mod server;
 /// §3.3 (clarified in place at 1.0, 7 November 2026): the body bound of every frame on a session, whatever
 /// `max_frame_body` it agreed, except the one frame below.
 pub const FRAME_BODY_MAX: u32 = DEFAULT_MAX_FRAME_BODY;
-/// The one exception: a `REQUEST` whose envelope is an EXEC `Dispatch` targeting CompleteMultipartUpload may reach
+/// The first exception: a `REQUEST` whose envelope is an EXEC `Dispatch` targeting CompleteMultipartUpload may reach
 /// the hard cap, so a 10,000-part list fits. Only a session that agreed `max_frame_body` this large carries one.
 pub const COMPLETE_BODY_MAX: u32 = HARD_MAX_FRAME_BODY;
+/// The second exception (stage 1 of the lb analysis, XO GO of 7 November 2026): an `EVENT` whose body is exactly one
+/// `StreamEvent` member 3, a `WindowPosted`, may reach the hard cap, so a GET window follows the plan's `window_size`
+/// instead of fitting 64 KiB. The stream's own check (`validate_event` against that `window_size`) bounds it further.
+pub const WINDOW_BODY_MAX: u32 = HARD_MAX_FRAME_BODY;
+/// `StreamEvent.window_posted`'s key: field 3, length-delimited.
+const WINDOW_POSTED_KEY: u8 = 3 << 3 | 2;
 
-/// Whether a frame of type `t` may carry `body` under §3.3's bound ([`FRAME_BODY_MAX`], or [`COMPLETE_BODY_MAX`] for
-/// a CompleteMultipartUpload `Dispatch`). Only a `REQUEST` body over [`FRAME_BODY_MAX`] is decoded; one that does not
-/// decode is out of bound. The session's agreed `max_frame_body` still applies on top.
+/// Whether a frame of type `t` may carry `body` under §3.3's bound ([`FRAME_BODY_MAX`], [`COMPLETE_BODY_MAX`] for a
+/// CompleteMultipartUpload `Dispatch`, or [`WINDOW_BODY_MAX`] for a `WindowPosted` `EVENT`). Only a `REQUEST` body over
+/// [`FRAME_BODY_MAX`] is decoded; one that does not decode is out of bound. An `EVENT` over it is read only as far as
+/// its first key and length, which must span the whole body. The session's agreed `max_frame_body` still applies on top.
 pub fn body_within_bound(t: FrameType, body: &[u8]) -> bool {
     let Ok(len) = u32::try_from(body.len()) else {
         return false;
@@ -38,9 +45,32 @@ pub fn body_within_bound(t: FrameType, body: &[u8]) -> bool {
     if len <= FRAME_BODY_MAX {
         return true;
     }
-    t == FrameType::Request
-        && len <= COMPLETE_BODY_MAX
-        && proto::Envelope::decode(body).is_ok_and(|e| is_complete_dispatch(&e))
+    match t {
+        FrameType::Request => {
+            len <= COMPLETE_BODY_MAX
+                && proto::Envelope::decode(body).is_ok_and(|e| is_complete_dispatch(&e))
+        }
+        FrameType::Event => len <= WINDOW_BODY_MAX && is_one_window_posted(body),
+        _ => false,
+    }
+}
+
+/// Whether `body` is exactly one `StreamEvent.window_posted` member: its key, then a length varint whose value covers
+/// every remaining byte (so no later member can replace it on decode).
+fn is_one_window_posted(body: &[u8]) -> bool {
+    let Some((&WINDOW_POSTED_KEY, rest)) = body.split_first() else {
+        return false;
+    };
+    let mut m: u64 = 0;
+    for (i, &b) in rest.iter().take(10).enumerate() {
+        let shift = u32::try_from(i.saturating_mul(7)).unwrap_or(u32::MAX);
+        m |= u64::from(b & 0x7f).checked_shl(shift).unwrap_or(0);
+        if b & 0x80 == 0 {
+            let left = rest.len().saturating_sub(i.saturating_add(1));
+            return u64::try_from(left).ok() == Some(m);
+        }
+    }
+    false
 }
 
 /// Whether `e` is an EXEC `Dispatch` whose target is CompleteMultipartUpload.

@@ -56,7 +56,7 @@ pub mod dev_root;
 pub mod enroll;
 pub use enroll::{
     ENROLL_REQUEST_DIGEST, NVSTX_OID_ROOT, enroll_request_digest, enrollment_csr,
-    verify_enrollment_csr,
+    enrollment_csr_spki, verify_enrollment_csr,
 };
 
 /// Certificate-signature algorithms a service chain may use: ECDSA P-256 and P-384 on aws-lc-rs only, as the KMS

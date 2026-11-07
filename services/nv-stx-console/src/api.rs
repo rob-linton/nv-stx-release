@@ -81,6 +81,17 @@ pub(crate) struct Console {
     sessions: Sessions<MemSessionStore>,
     origin: Instant,
     wall_origin_ms: u64,
+    /// This console's public name: `console_identity` (§3.4.2), a SAN of its `console.api` certificate, the host of
+    /// the `console_url` cards dial (SEAM-23 §3.1).
+    name: PublicName,
+}
+
+/// The console's public name and origin: `identity` is the host (a DNS name or an IP address), `origin` is
+/// `https://<identity>:<port>` (an IPv6 address in brackets).
+#[derive(Debug, Clone)]
+pub(crate) struct PublicName {
+    pub(crate) identity: String,
+    pub(crate) origin: String,
 }
 
 impl std::fmt::Debug for Console {
@@ -98,6 +109,7 @@ impl Console {
         store: Arc<ConsoleStore>,
         policy: PasswordPolicy,
         wall_origin_ms: u64,
+        name: PublicName,
     ) -> Option<Self> {
         // SEAM-14 OD-AUZ-05: interim for consoles (see nv-stx-auth::session), a per-process boot ID, so a restart ends
         // every session
@@ -116,6 +128,7 @@ impl Console {
             store,
             origin: Instant::now(),
             wall_origin_ms,
+            name,
         })
     }
 
@@ -463,6 +476,12 @@ async fn route<S: AsyncRead + Unpin>(
         .strip_prefix(dev::DEV_SESSIONS_PATH)
         .and_then(|r| r.strip_prefix('/'))
         .filter(|n| !n.is_empty() && !n.contains('/'));
+    let dev_os_actions = head
+        .target
+        .strip_prefix(dev::DEV_SESSIONS_PATH)
+        .and_then(|r| r.strip_prefix('/'))
+        .and_then(|r| r.strip_suffix(dev::OS_ACTIONS_SUFFIX))
+        .filter(|n| !n.is_empty() && !n.contains('/'));
     let item = authorization
         .as_deref()
         .and_then(|r| r.strip_prefix('/'))
@@ -500,6 +519,13 @@ async fn route<S: AsyncRead + Unpin>(
         ("POST", dev::DEV_SESSIONS_PATH) => dev::create(&body, &session, console).await,
         ("GET", dev::DEV_SESSIONS_PATH) => dev::list(console),
         ("GET", _) if dev_session.is_some() => dev::get(dev_session.unwrap_or_default(), console),
+        ("POST", _) if dev_os_actions.is_some() => {
+            dev::report_os_action(dev_os_actions.unwrap_or_default(), &body, &session, console)
+                .await
+        }
+        ("GET", _) if dev_os_actions.is_some() => {
+            dev::os_actions(dev_os_actions.unwrap_or_default(), console)
+        }
         // SEAM-20 INV-ERR-06: an unknown route is the concealed not_found, for a verified caller only
         _ => Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None),
     }

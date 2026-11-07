@@ -17,7 +17,7 @@
 //! `bed-config-source` build only.
 
 use nv_stx_cp_019_tikv_metadata::lb_adapter::exec_reads::{
-    ExecFacts, ObjectPrime, read_exec_facts, read_exec_facts_held,
+    ExecFacts, GetHints, ObjectPrime, read_exec_facts, read_exec_facts_held,
 };
 use nv_stx_cp_019_tikv_metadata::lb_adapter::{GuardStandIns, PolicyStateStore};
 use nv_stx_errors::md;
@@ -31,6 +31,7 @@ use nv_stx_types::name::ObjectKey;
 use nv_stx_types::profile::NamespaceProfileRef;
 use nv_stx_types::scope::NamespaceScope;
 use nv_stx_types::topology::ServiceInstanceRef;
+use std::sync::Arc;
 
 use super::{ExecAuthority, ReadFailed};
 
@@ -38,11 +39,17 @@ use super::{ExecAuthority, ReadFailed};
 pub(crate) struct ExecReads<S, G> {
     store: S,
     stand_ins: G,
+    /// S6.11 A: which keys earlier GETs of each object read (keys only, bounded; CP-019 `GetHints`).
+    hints: Arc<GetHints>,
 }
 
 impl<S: PolicyStateStore, G: GuardStandIns> ExecReads<S, G> {
     pub(crate) fn new(store: S, stand_ins: G) -> Self {
-        Self { store, stand_ins }
+        Self {
+            store,
+            stand_ins,
+            hints: Arc::new(GetHints::default()),
+        }
     }
 
     /// The store, for a test's snapshot count.
@@ -99,6 +106,10 @@ impl<G: GuardStandIns> ExecReads<crate::meta_host::SharedAuthority, G> {
         if !peer.authorizes(&scope.namespace) {
             return Ok((ExecView::empty(scope, peer, peer_admission), None));
         }
+        let object = object.map(|o| ObjectPrime {
+            hints: Some(&self.hints),
+            ..o
+        });
         let (facts, held) = read_exec_facts_held(
             self.store.authority(),
             &self.stand_ins,
@@ -287,8 +298,10 @@ impl ExecAuthority for ExecView {
 pub(crate) struct PilotView<'a> {
     view: &'a ExecView,
     carried_guards: Option<[u8; 16]>,
-    /// B3: the per-pair re-read of the carried guards in the view's snapshot, made for an unresolved GET; `None` for
-    /// every other `Dispatch` (their guard pairs are rechecked by `ResolveRead` or the publication transaction).
+    /// B3: the per-pair re-read of the carried guards in the view's snapshot, made for an unresolved GET and (D37 item
+    /// C (b) step 1) a PutObject; `None` for every other `Dispatch`. A resolved GET's pairs are rechecked by its
+    /// `ResolveRead`; the other kinds' are rechecked by nothing yet (the publication transaction's PolicyGuards guard,
+    /// SEAM-05 G2, is owed).
     live_guards: Option<Result<bool, ReadFailed>>,
 }
 

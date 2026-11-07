@@ -20,7 +20,7 @@ local_socket = true
 # the agent opens no outbound channel (MVP §3 L200).
 
 [resources]
-preset = "empty-core@1"
+preset = "empty-core@2"
 state_budget_bytes = 16777216            # 16 MiB core-owned mutable state (MVP §3 L197)
 staging_budget_bytes = 2147483648        # separately bounded package staging (DIST §4 L119)
 

@@ -10,8 +10,8 @@
 
 use nv_stx_package::extension::manifest::ExtensionClass;
 use nv_stx_package::{
-    AdmissionMode, ArtifactDigest, CeilingSet, Ceilings, DeploymentProfile, InstallAuthority,
-    PlatformFacts, TrustPolicy, VerificationPolicy, WorkerMaxima, verify_slice,
+    AbiBasis, AdmissionMode, ArtifactDigest, CeilingSet, Ceilings, DeploymentProfile,
+    InstallAuthority, PlatformFacts, TrustPolicy, VerificationPolicy, WorkerMaxima, verify_slice,
 };
 
 /// Strict artifact-digest text parse (`ArtifactDigest`'s `FromStr`, SEAM-02 §3.7b).
@@ -25,7 +25,7 @@ use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 
 const NOW: u64 = 1_793_491_200; // 2026-11-01T00:00:00Z, the reference's default
-const CASES: usize = 141; // 17 V9/V10-authority/V11 goldens in reference v11 (PR/plugin-pack-checks); 3 step-5 DT_VERNEED goldens (WP-D0-02, 7 Nov 2026); 3 WP-D0-02 task 5 negatives (unknown-signer, wrong-key-under-listed-id, too-many-files); 1 production-signed generic-x86-64 golden (S1.7 bed proof, 7 Nov 2026); 4 step-5 version-fact goldens in SEAM-19 0.32; 10 V8 goldens in 0.19 (SEAM-16 0.11 §3.6.1); 9 extension goldens in 0.18
+const CASES: usize = 142; // 1 ABI-basis golden in reference v12 (plugin-worker-rpc, ruling R2); 17 V9/V10-authority/V11 goldens in reference v11 (PR/plugin-pack-checks); 3 step-5 DT_VERNEED goldens (WP-D0-02, 7 Nov 2026); 3 WP-D0-02 task 5 negatives (unknown-signer, wrong-key-under-listed-id, too-many-files); 1 production-signed generic-x86-64 golden (S1.7 bed proof, 7 Nov 2026); 4 step-5 version-fact goldens in SEAM-19 0.32; 10 V8 goldens in 0.19 (SEAM-16 0.11 §3.6.1); 9 extension goldens in 0.18
 const POLICIES: usize = 3;
 /// The ceilings file a run names by default (reference v11): the interim node ceilings.
 const DEFAULT_CEILINGS: &str = "ceilings-node.json";
@@ -90,6 +90,12 @@ fn dir() -> PathBuf {
 
 fn json(p: &Path) -> Value {
     serde_json::from_slice(&std::fs::read(p).unwrap()).unwrap()
+}
+
+/// The platform release's host ABIs (reference v12, ruling R2): the inventory of a run naming
+/// `"abi_basis": "platform_release"`.
+fn release_abis(d: &Path) -> BTreeMap<String, Vec<String>> {
+    serde_json::from_value(json(&d.join("abis-platform-release.json"))).unwrap()
 }
 
 /// The platform file a run names (`"platform"`, SEAM-19 0.16 CT-DEP-71), else the card fixture.
@@ -175,10 +181,19 @@ fn run(blob: &[u8], r: &Value, d: &Path, pf: &PlatformFacts, budget: u64) -> Out
         Some(other) => panic!("unknown authority {other:?}"),
     };
     let ceilings = ceilings(d, r);
+    // reference v12: the run's ABI basis, the installed host's (the platform file's installed_abis) unless it names the
+    // platform release's
+    let release = release_abis(d);
+    let abi_basis = match r.get("abi_basis").and_then(Value::as_str) {
+        None | Some("installed_host") => AbiBasis::InstalledHost,
+        Some("platform_release") => AbiBasis::PlatformRelease(&release),
+        Some(other) => panic!("unknown abi_basis {other:?}"),
+    };
     let vp = VerificationPolicy {
         mode,
         trust: policy.as_ref(),
         platform: pf,
+        abi_basis,
         staging_budget_bytes: budget,
         expected_digest: r.get("expected_digest").and_then(Value::as_str).map(digest),
         now_unix_s: Some(r.get("now").and_then(Value::as_u64).unwrap_or(NOW)),

@@ -2691,6 +2691,7 @@ dependencies = [
  "nv-stx-build",
  "nv-stx-config",
  "nv-stx-errors",
+ "nv-stx-extension-api",
  "nv-stx-mgmt-api",
  "nv-stx-package",
  "nv-stx-testkit",

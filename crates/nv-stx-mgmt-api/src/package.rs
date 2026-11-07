@@ -85,6 +85,10 @@ pub struct VerificationResult {
     pub signature_status: String,
     /// `verified` or `unverified`.
     pub provenance_status: String,
+    /// The inventory SEAM-19 §3.15 step 6 checked the artifact's `abi` keys against: `platform_release`, the host ABIs
+    /// the nv-stx release defines (staging is inert; nv-stx ruling R2, ADMIN §5.2 L196, L200). Installation re-checks
+    /// against the installed host. Served only, derived from the staging policy; never in the `0x8030` record.
+    pub abi_basis: String,
 }
 
 /// Why verification failed (state `failed`).

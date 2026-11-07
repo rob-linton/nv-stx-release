@@ -83,9 +83,19 @@ use nv_stx_types::guard::PolicyGuardSet;
 // WP-D0-15 task 5: CP-013's local-dev proposal and the kernel placement guard before an allocation is used
 mod placement;
 
-/// The largest inline window: 60 KiB, so an encoded `StreamEvent` fits the agreed 64 KiB frame body (nv-stx8's
-/// pilot framing, 6 November 2026).
+/// The inline window that fits a 64 KiB frame body: 60 KiB, so an encoded `StreamEvent` fits (nv-stx8's pilot framing,
+/// 6 November 2026). A GET now sends the plan's `window_size` where the stream can carry it ([`get_window`]); this is
+/// the window when the plan names none, and the test doubles' [`StreamIo::max_window`].
 pub(crate) const WINDOW_BYTES: usize = 61_440;
+
+/// A GET's window: the plan's `window_size` (the lb's receive bound, `validate_event`), capped by what one frame of
+/// this stream can carry. Never 0.
+fn get_window(plan: Option<&px::TransportPlan>, io: &dyn StreamIo) -> usize {
+    plan.and_then(|p| usize::try_from(p.window_size).ok())
+        .unwrap_or(WINDOW_BYTES)
+        .min(io.max_window())
+        .max(1)
+}
 /// `PayloadChannelToken.ttl_ms` (validate_accepted: 1..=10 000). Nobody redeems the token in the pilot.
 const PAYLOAD_TTL_MS: u32 = 10_000;
 
@@ -732,6 +742,7 @@ impl SessionExec {
         scope: NamespaceScope,
         t: &px::ReadTarget,
         held: Option<crate::meta_host::HeldView>,
+        window: usize,
         io: &mut dyn StreamIo,
     ) -> proto::ResponseEnvelope {
         let Some(data) = self.host.data.get() else {
@@ -868,7 +879,7 @@ impl SessionExec {
                 Some(Ok(l)) => l,
                 Some(Err(e)) => return failure(RpcStatus::Failed, &e.into_error()),
             };
-            for chunk in lease.view().chunks(WINDOW_BYTES) {
+            for chunk in lease.view().chunks(window) {
                 let len = u32::try_from(chunk.len()).unwrap_or(u32::MAX);
                 // the hardware CRC32C (crc-fast); the byte-table one in nv-stx-metadata is for value bytes only
                 let crc32c = nv_stx_format::crc32c::crc32c(chunk);
@@ -1673,16 +1684,25 @@ impl SessionExec {
                 } else {
                     None
                 },
+                // S6.11 A: the view adds the process's read hints (ExecReads owns them)
+                hints: None,
             });
             self.view_held(scope, bucket, object)
+        } else if let Some(px::target_identity::Kind::Put(_)) = target {
+            // D37 item C (b) step 1: a PutObject holds its view's snapshot too, for the guard re-read below
+            self.view_held(scope, bucket, None)
         } else {
             (self.view(scope, bucket), None)
         };
         // B3: an unresolved GET had no lb ResolveRead to re-read its decision's guard pairs, so they are re-read here,
         // in the snapshot the view was read at and the resolve will read at; step 6 refuses a moved one (stale) and a
-        // failed read (unavailable). No held snapshot means no re-read: refused, never served unchecked
-        let live_guards = match (target, held.as_mut()) {
-            (Some(px::target_identity::Kind::Read(t)), h) if t.generation.is_empty() => {
+        // failed read (unavailable). No held snapshot means no re-read: refused, never served unchecked.
+        // D37 item C (b) step 1: a PutObject's too. Nothing later in a PUT rereads them (the publication transaction's
+        // PolicyGuards guard is still ERR_FEATURE_DISABLED in CP-019, SEAM-05 G2 owed), so before this the lb's
+        // ReadPolicyState was a PUT's only fresh read of its policy state
+        let live_guards = match (rereads_carried_guards(target), held.as_mut()) {
+            // SEAM-14 INV-AUZ-29: the decision's guard pairs, current in this Dispatch's own snapshot, or refused
+            (true, h) => {
                 Some(match (h, &carried) {
                     (Some(h), Ok(set)) => {
                         let t = super::spans::Timer::start();
@@ -1699,7 +1719,7 @@ impl SessionExec {
                     (None, _) => Err(ReadFailed),
                 })
             }
-            _ => None,
+            (false, _) => None,
         };
         let pilot = view.as_ref().map(|v| {
             PilotView::new(v, carried_guard_digest(&d.policy_guards)).with_live_guards(live_guards)
@@ -1723,7 +1743,8 @@ impl SessionExec {
                     tracing::info!("exec: GET refused, the namespace requires read audit (pilot)");
                     return code(RpcStatus::Failed, err::ERR_FEATURE_DISABLED);
                 }
-                self.get(&admitted, scope, t, held, io)
+                let window = get_window(d.transport.as_ref(), io);
+                self.get(&admitted, scope, t, held, window, io)
             }
             (Some(px::target_identity::Kind::Put(_)), AdmittedTarget::Put { .. }) => {
                 self.put(admitted, scope, io)
@@ -1755,6 +1776,17 @@ impl SessionExec {
             },
             _ => code(RpcStatus::Failed, err::ERR_INTERNAL),
         }
+    }
+}
+
+/// Whether this worker re-reads a `Dispatch`'s carried guard pairs in its view's snapshot before step 6 (B3): an
+/// unresolved GET (the lb made no ResolveRead) and, D37 item C (b) step 1, a PutObject (nothing later in a PUT rereads
+/// them until SEAM-05 G2 lands at publication). Every other kind holds no snapshot and is not re-read here.
+pub(crate) fn rereads_carried_guards(target: Option<&px::target_identity::Kind>) -> bool {
+    match target {
+        Some(px::target_identity::Kind::Read(t)) => t.generation.is_empty(),
+        Some(px::target_identity::Kind::Put(_)) => true,
+        _ => false,
     }
 }
 
@@ -2072,6 +2104,38 @@ mod tests {
         ] {
             assert_eq!(status(c), s.to_wire(), "{c:?}");
         }
+    }
+
+    /// A stream whose frames carry at most `.0` window bytes.
+    struct Capped(usize);
+
+    impl StreamIo for Capped {
+        fn recv_event(&mut self) -> Result<px::StreamEvent, StreamClosed> {
+            Err(StreamClosed)
+        }
+        fn send_event(&mut self, _: px::StreamEvent) -> bool {
+            true
+        }
+        fn max_window(&self) -> usize {
+            self.0
+        }
+    }
+
+    /// Stage 1: a GET's window is the plan's `window_size` where the stream can carry it, else the stream's cap; a
+    /// plan-less dispatch and the test doubles keep the 64 KiB frame's window; never 0.
+    #[test]
+    fn a_get_window_follows_the_plan_up_to_the_streams_cap() {
+        let plan = |window_size: u32| px::TransportPlan {
+            window_size,
+            ..Default::default()
+        };
+        let w = |p: Option<&px::TransportPlan>, cap: usize| get_window(p, &Capped(cap));
+        assert_eq!(w(Some(&plan(262_144)), 425_000), 262_144);
+        assert_eq!(w(Some(&plan(262_144)), 212_000), 212_000);
+        assert_eq!(w(Some(&plan(65_536)), 425_000), 65_536);
+        assert_eq!(w(None, 425_000), WINDOW_BYTES);
+        assert_eq!(w(Some(&plan(262_144)), 0), 1);
+        assert_eq!(get_window(Some(&plan(262_144)), &Slices(0)), WINDOW_BYTES);
     }
 
     /// A session whose keepalive serves for its whole slice, as `ConnStream`'s does, and counts its calls.

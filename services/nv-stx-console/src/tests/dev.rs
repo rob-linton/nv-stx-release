@@ -5,6 +5,9 @@
 //! - DENY: a node's `NodeMgmt` token or no credential is 401 on create and list; a card this console never registered
 //!   is the concealed 404 and a card whose binding does not delegate `dev` is `CON_ACTION_NOT_DELEGATED`, and neither
 //!   writes a session; a repeated card is malformed.
+//! - OS actions (SEAM-23 §3.20.4): ALLOW: the administrator records a `restart` of a unit on the session's card (201,
+//!   seq 1, unreconciled), listed and replayed. DENY: a node token or no credential is 401; a card the session did not
+//!   pin is `CON_TARGET_MISMATCH`; an unknown session is the concealed 404; none writes a record.
 
 use std::net::SocketAddr;
 
@@ -77,7 +80,7 @@ fn a_console_session_creates_a_dev_session_for_a_dev_card_and_a_node_token_or_an
     let session_id = rt.block_on(async {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr: SocketAddr = listener.local_addr().unwrap();
-        let (console, cfg) = prepare(&d, addr, PasswordPolicy::FLOOR).unwrap();
+        let (console, cfg) = prepare(&d, addr, None, PasswordPolicy::FLOOR).unwrap();
         let server = tokio::spawn(crate::api::serve(
             listener,
             tokio_rustls::TlsAcceptor::from(cfg),
@@ -177,6 +180,36 @@ fn a_console_session_creates_a_dev_session_for_a_dev_card_and_a_node_token_or_an
             .await
             .unwrap();
         assert_eq!(st, 404);
+
+        // OS actions in the session
+        let actions = format!("{sessions}/{ds}/os-actions");
+        let restart = |card: &str| {
+            serde_json::json!({"card": card, "action": "restart", "unit": "nv-stx-agent.service"})
+        };
+        for a in [Some(node.as_str()), None] {
+            let (st, body) = ask(post(&actions, a, &restart(&dev_card))).await.unwrap();
+            assert_eq!((st, code(&body).as_str()), (401, "AUZ_TOKEN_INVALID"), "{body}");
+            let (st, body) = ask(get(&actions, a)).await.unwrap();
+            assert_eq!((st, code(&body).as_str()), (401, "AUZ_TOKEN_INVALID"), "{body}");
+        }
+        // DENY: a card the session did not pin, and an unknown session; nothing written
+        let (st, body) = ask(post(&actions, Some(&admin), &restart(&observe_card))).await.unwrap();
+        assert_eq!((st, code(&body).as_str()), (403, "CON_TARGET_MISMATCH"), "{body}");
+        let unknown_session = format!("{sessions}/ds_unknown/os-actions");
+        let (st, _) = ask(post(&unknown_session, Some(&admin), &restart(&dev_card))).await.unwrap();
+        assert_eq!(st, 404);
+        let (st, body) = ask(get(&actions, Some(&admin))).await.unwrap();
+        assert_eq!((st, val(&body)["items"].as_array().map(Vec::len)), (200, Some(0)), "{body}");
+        // ALLOW: the administrator records the restart of the card's agent unit
+        let (st, body) = ask(post(&actions, Some(&admin), &restart(&dev_card))).await.unwrap();
+        assert_eq!(st, 201, "{body}");
+        let recorded = val(&body);
+        assert_eq!(recorded["seq"], 1);
+        assert_eq!(recorded["card"], dev_card.as_str());
+        assert_eq!(recorded["action"], "restart");
+        assert_eq!(recorded["reconciled"], false);
+        let (st, body) = ask(get(&actions, Some(&admin))).await.unwrap();
+        assert_eq!((st, val(&body)["items"].clone()), (200, serde_json::json!([recorded])));
         server.abort();
         ds
     });
@@ -186,6 +219,15 @@ fn a_console_session_creates_a_dev_session_for_a_dev_card_and_a_node_token_or_an
         s.read(|e| e.session(&session_id).map(|x| x.cards.clone()))
             .unwrap(),
         Some(vec![dev_card])
+    );
+    assert_eq!(
+        s.read(|e| e
+            .os_actions
+            .iter()
+            .map(|a| (a.session.clone(), a.seq))
+            .collect::<Vec<_>>())
+            .unwrap(),
+        vec![(session_id, 1)]
     );
     let _ = std::fs::remove_dir_all(&d);
 }
