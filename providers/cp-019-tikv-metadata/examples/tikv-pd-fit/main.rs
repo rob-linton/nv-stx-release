@@ -821,6 +821,12 @@ fn authority_head(
             serde_json::Value::String(scenarios::NOT_BUILT_REASON.to_owned()),
         );
     }
+    // D37: the scenarios that need the server probe, which this mode does not pass
+    for n in scenarios::probe_scenarios() {
+        cases
+            .entry((*n).to_owned())
+            .or_insert_with(|| serde_json::Value::String(scenarios::PROBE_REASON.to_owned()));
+    }
     serde_json::json!({"tool": "tikv-pd-fit", "step": "authority", "verdict": v, "reason": reason,
         "harness": if harness_healthy { "healthy" } else { "unhealthy" },
         "labels": mode.labels(), "host": mode.name(), "offcard": mode != Mode::Card, "scenarios": cases,
@@ -905,7 +911,9 @@ fn cmd_authority(bin: &Path, root: &str, source: &str, mode: Mode) -> Result<(),
         key: PathBuf::from(client_key),
     };
     let t1 = Instant::now();
-    let results = scenarios::connect_and_run(&pd_addr.to_string(), &tls, AUTHORITY_SCENARIO_LIMIT);
+    // no server probe (PD's HTTP API): S17-S18 are listed as not run
+    let results =
+        scenarios::connect_and_run(&pd_addr.to_string(), &tls, AUTHORITY_SCENARIO_LIMIT, None);
     let scenarios_s = t1.elapsed().as_secs_f64();
 
     let pre_stop = health::probe_with(get);
