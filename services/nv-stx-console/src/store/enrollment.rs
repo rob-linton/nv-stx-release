@@ -1,6 +1,7 @@
 //! The enrollment families of the console store (WP-D0-10 slice 2): `device_authorization` (SEAM-23 §3.4, §3.4.7)
 //! and `registered_device` (§3.15.1). JSON payloads (serde, `deny_unknown_fields`); IDs, keys and digests as their
-//! text or lowercase hex forms. The `device_code` is never stored, only its SHA-256 (§3.4.4). WP-D1-01 T1 adds the PDK
+//! text or lowercase hex forms. The `device_code` is never stored, only its SHA-256 (§3.4.4); a registered device keeps
+//! the public certificate chain of its management credential, never a private key (WP-D0-09 PR 3a). WP-D1-01 T1 adds the PDK
 //! role's `dev_session` family (SEAM-23 §3.20.1, §3.24; shape SEAM-17 §3.18.5).
 
 use serde::{Deserialize, Serialize};
@@ -79,6 +80,14 @@ pub(crate) struct RegisteredDevice {
     pub(crate) device_authorization_id: String,
     /// Unix milliseconds.
     pub(crate) registered_unix_ms: u64,
+    /// The management credential issued at the consuming redeem, `[leaf, device-management CA]` DER, hex (WP-D0-09
+    /// slice 3, PR 3a): stored so a re-delivery is byte-identical (SEAM-23 INV-CON-06). Public certificates only.
+    /// Empty in a record written before PR 3a, which is never re-delivered.
+    #[serde(default)]
+    pub(crate) credential_chain_der_hex: Vec<String>,
+    /// The leaf's `notAfter`, Unix seconds (0 with an empty chain).
+    #[serde(default)]
+    pub(crate) credential_not_after_unix_s: u64,
 }
 
 /// SEAM-17 §3.18.5's session states.

@@ -9,17 +9,25 @@
 //!   the `device_code`.
 //! - `POST …/{dz}/approve` (console session; `console:devices.approve`, which every slice-2 administrator holds):
 //!   `expected_fingerprint` must match (three mismatches expire it); `delegated_actions` ⊆ `requested_actions`.
+//! - `POST …/{dz}/deny` (the same console session; WP-D0-09 slice 3, PR 3a): `{reason}`, `Pending` → `Denied`
+//!   (terminal); a denied authorization's redeem is 403 `CON_AUTHORIZATION_DENIED`.
 //! - `POST …/{dz}/redeem` (no session): the `device_code` (constant-time digest compare; an unknown `dz` or a wrong
-//!   code is the concealed 404) and the `MK` proof over §3.4.4's digest at a strictly increasing `poll_seq`. Pending,
-//!   denied and expired answer their §3.4.4 codes; the first approved redeem consumes the authorization and creates the
-//!   `RegisteredDevice` in one durable batch; a repeat within 10 minutes re-delivers the same body.
+//!   code is the concealed 404) and the `MK` proof over §3.4.4's digest (`nv_stx_identity::cert::redeem_digest`, the
+//!   card's own implementation) at a strictly increasing `poll_seq`. Pending, denied and expired answer their §3.4.4
+//!   codes. The first approved redeem issues the card's management credential under the console's device-management
+//!   CA ([`super::issuer`]; SEAM-13 §3.6 profile over the CSR's `MK` key) and consumes the authorization, creating the
+//!   `RegisteredDevice` with the credential's chain in one durable batch; a repeat within 10 minutes re-delivers the
+//!   same bytes from that stored chain (INV-CON-06), never a new credential. The 200 is the full §3.4.4 success body:
+//!   the generations and `delegated_actions`, `credential_chain_der_b64` `[leaf, CA]`, `credential_not_after`,
+//!   `desired_state_key_spki_b64`, `alg`, the absolute `channel_url` and `channel_params` (`{}` until the channel
+//!   slice). It carries certificates and public keys only.
 //! - `GET /v1/system/registered-devices`, `…/{node_id}` (console session): the registry.
 //!
 //! The create carries §3.4.2's PKCS#10 `csr_der_b64`, checked by `nv_stx_identity::cert::verify_enrollment_csr`
-//! (SEAM-13 §3.6 `csr` row); `device_hint` and `agent` are bounded but not yet stored or shown. Interim: the redeem
-//! body carries no credential chain yet (no device-management CA). Not yet: deny,
-//! cancel, `slow_down`, the per-source and lookup budgets, create idempotency by `request_id`, `If-Match` and
-//! `Idempotency-Key` on approve, `con.*` audit. Expiry reads the system clock (no SEAM-06 trusted time yet).
+//! (SEAM-13 §3.6 `csr` row); `device_hint` and `agent` are bounded but not yet stored or shown. Not yet: cancel,
+//! `slow_down`, the per-source and lookup budgets, create idempotency by `request_id`, `If-Match` and
+//! `Idempotency-Key` on approve and deny, `con.*` audit. Expiry and the credential's validity read the system clock
+//! (no SEAM-06 trusted time yet).
 
 use std::sync::Arc;
 
@@ -29,7 +37,10 @@ use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use aws_lc_rs::signature::{ECDSA_P256_SHA256_ASN1, UnparsedPublicKey};
 use nv_stx_auth::session::VerifiedSession;
 use nv_stx_errors::{ErrorCode, auz, con, err, id};
-use nv_stx_identity::cert::{enrollment_csr_spki, verify_enrollment_csr};
+// the §3.4.4 redeem digest is identity's: the one implementation the card signs over
+use nv_stx_identity::cert::{
+    CREDENTIAL_SIG_ALG, enrollment_csr_spki, redeem_digest, verify_enrollment_csr,
+};
 use nv_stx_identity::node::NodeFingerprint;
 use nv_stx_mgmt_api::meta::Rfc3339Millis;
 use nv_stx_types::id::{DeviceAuthorizationId, NodeId};
@@ -137,17 +148,6 @@ fn sha256(parts: &[&[u8]]) -> [u8; 32] {
     let mut out = [0u8; 32];
     out.copy_from_slice(d.as_ref());
     out
-}
-
-/// §3.4.4's redeem digest: SHA-256(`"nv-stx/con/redeem/v1"` ‖ 0x00 ‖ dz(16) ‖ nonce(32) ‖ be64(`poll_seq`)).
-pub(crate) fn redeem_digest(dz: &[u8; 16], nonce: &[u8; 32], poll_seq: u64) -> [u8; 32] {
-    sha256(&[
-        b"nv-stx/con/redeem/v1",
-        &[0],
-        dz,
-        nonce,
-        &poll_seq.to_be_bytes(),
-    ])
 }
 
 /// An `MK` (P-256) signature over `msg`, given the key as a SubjectPublicKeyInfo.
@@ -327,6 +327,25 @@ struct RedeemRequest {
     pop: Pop,
 }
 
+/// §3.4.3 deny.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DenyRequest {
+    reason: String,
+}
+
+/// §3.4.4 `alg`: the algorithms actually used (INV-CON-48).
+#[derive(Debug, Serialize)]
+struct RedeemAlg {
+    credential_sig: &'static str,
+    desired_state_sig: &'static str,
+}
+
+/// §3.4.4 `channel_params` (§3.14.6 initial limits): an empty object until the channel slice.
+#[derive(Debug, Serialize)]
+struct ChannelParams {}
+
+/// §3.4.4's success body.
 #[derive(Debug, Serialize)]
 struct RedeemResponse {
     console_id: String,
@@ -336,7 +355,13 @@ struct RedeemResponse {
     credential_generation: u64,
     delegation_revision: u64,
     delegated_actions: Vec<String>,
+    /// `[leaf, device-management CA]`, standard base64 of each DER.
+    credential_chain_der_b64: Vec<String>,
+    credential_not_after: Rfc3339Millis,
+    desired_state_key_spki_b64: String,
+    alg: RedeemAlg,
     channel_url: String,
+    channel_params: ChannelParams,
 }
 
 /// The administrator's view of an authorization: never the `device_code` or its digest.
@@ -403,8 +428,18 @@ impl Console {
         self.name.identity.clone()
     }
 
-    fn redeem_body(&self, d: &RegisteredDevice) -> RedeemResponse {
-        RedeemResponse {
+    /// The §3.4.4 success body of `d`, from its stored credential, so a re-delivery is byte-identical (INV-CON-06);
+    /// `None` for a record with no stored credential.
+    fn redeem_body(&self, d: &RegisteredDevice) -> Option<RedeemResponse> {
+        if d.credential_chain_der_hex.is_empty() {
+            return None;
+        }
+        let chain = d
+            .credential_chain_der_hex
+            .iter()
+            .map(|c| unhex(c).map(|der| b64(&der, false)))
+            .collect::<Option<Vec<_>>>()?;
+        Some(RedeemResponse {
             console_id: self.store.identity().console_id.to_text(),
             console_identity: self.console_identity(),
             console_role: "pdk",
@@ -412,8 +447,23 @@ impl Console {
             credential_generation: d.credential_generation,
             delegation_revision: d.delegation_revision,
             delegated_actions: d.delegated_actions.clone(),
-            channel_url: format!("{REGISTERED_DEVICES_PATH}/{}/channel", d.node_id),
-        }
+            credential_chain_der_b64: chain,
+            credential_not_after: Rfc3339Millis::from_unix_millis(
+                d.credential_not_after_unix_s.checked_mul(1000)?,
+            )?,
+            desired_state_key_spki_b64: b64(self.issuer.desired_state_spki(), false),
+            // both are ECDSA P-256 SHA-256 keys of this console's store
+            alg: RedeemAlg {
+                credential_sig: CREDENTIAL_SIG_ALG,
+                desired_state_sig: CREDENTIAL_SIG_ALG,
+            },
+            // §3.4.4: an absolute URL on this console's origin
+            channel_url: format!(
+                "{}{REGISTERED_DEVICES_PATH}/{}/channel",
+                self.name.origin, d.node_id
+            ),
+            channel_params: ChannelParams {},
+        })
     }
 }
 
@@ -750,6 +800,70 @@ pub(crate) async fn approve(
     }
 }
 
+/// `POST /v1/system/device-authorizations/{dz}/deny` (§3.4.3; the console session approve takes): `Pending` →
+/// `Denied`, terminal, after which the card's redeem answers 403 `CON_AUTHORIZATION_DENIED`. The `reason` is bounded,
+/// not stored.
+pub(crate) async fn deny(
+    dz: &str,
+    body: &[u8],
+    session: &VerifiedSession,
+    console: &Arc<Console>,
+) -> Answer {
+    let Some(req) = parse::<DenyRequest>(body) else {
+        return Answer::Problem(err::ERR_MALFORMED_MESSAGE, None);
+    };
+    if req.reason.len() > 256 {
+        return Answer::Problem(err::ERR_MALFORMED_MESSAGE, None);
+    }
+    let (c, dz, now) = (Arc::clone(console), dz.to_owned(), now_ms());
+    let done = tokio::task::spawn_blocking(move || {
+        c.store.transact(|e: &Enrollment| {
+            let Some(a) = e.authorization(&dz) else {
+                return Err(err::ERR_CONCEALED_NOT_FOUND);
+            };
+            // §3.4.7: only Pending -> Denied
+            match live_state(a, now) {
+                AuthState::Pending => {}
+                AuthState::Expired => {
+                    let expired = DeviceAuthorization {
+                        state: AuthState::Expired,
+                        ..a.clone()
+                    };
+                    return Ok((
+                        vec![Rec::Authorization(expired)],
+                        Err(con::CON_AUTHORIZATION_EXPIRED),
+                    ));
+                }
+                AuthState::Denied => return Err(con::CON_AUTHORIZATION_DENIED),
+                AuthState::Redeemed => return Err(con::CON_AUTHORIZATION_CONSUMED),
+                AuthState::Approved | AuthState::Cancelled => {
+                    return Err(con::CON_OWNER_CONFLICT);
+                }
+            }
+            let denied = DeviceAuthorization {
+                state: AuthState::Denied,
+                ..a.clone()
+            };
+            let view = authorization_view(&denied);
+            Ok((vec![Rec::Authorization(denied)], Ok(view)))
+        })
+    })
+    .await;
+    match done {
+        Ok(Ok(Ok(view))) => {
+            tracing::info!(
+                f.device_authorization_id = %view.device_authorization_id,
+                f.principal_id = %session.principal_id.to_text(),
+                "console: device authorization denied"
+            );
+            json(200, &view)
+        }
+        Ok(Ok(Err(code))) => Answer::Problem(code, None),
+        Ok(Err(e)) => store_answer(e, |code: ErrorCode| Answer::Problem(code, None)),
+        Err(_) => Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None),
+    }
+}
+
 /// `POST /v1/system/device-authorizations/{dz}/redeem`.
 pub(crate) async fn redeem(dz: &str, body: &[u8], console: &Arc<Console>) -> Answer {
     // an unknown dz and a wrong device_code answer alike: the concealed 404
@@ -817,6 +931,29 @@ pub(crate) async fn redeem(dz: &str, body: &[u8], console: &Arc<Console>) -> Ans
                     {
                         return Err(con::CON_OWNER_CONFLICT);
                     }
+                    let Ok(node) = NodeId::parse_text(&a.node_id) else {
+                        return Err(err::ERR_INTERNAL);
+                    };
+                    // SEAM-13 INV-ID-15: the credential is issued over the key the CSR proved (MK), for this console,
+                    // node and accepted generation (§3.6); the CA key signs inside the key store and never leaves it
+                    // (INV-ID-14)
+                    let credential = match c.issuer.issue(
+                        &spki,
+                        &c.console_identity(),
+                        &node,
+                        a.binding_generation,
+                        now / 1000,
+                    ) {
+                        Ok(cr) => cr,
+                        Err(e) => {
+                            tracing::error!(
+                                f.device_authorization_id = %a.id,
+                                f.error = %e,
+                                "console: the management credential could not be issued"
+                            );
+                            return Err(err::ERR_INTERNAL);
+                        }
+                    };
                     let device = RegisteredDevice {
                         node_id: a.node_id.clone(),
                         mk_spki_hex: a.mk_spki_hex.clone(),
@@ -828,13 +965,19 @@ pub(crate) async fn redeem(dz: &str, body: &[u8], console: &Arc<Console>) -> Ans
                         state: "registered".to_owned(),
                         device_authorization_id: a.id.clone(),
                         registered_unix_ms: now,
+                        credential_chain_der_hex: credential
+                            .chain
+                            .iter()
+                            .map(|der| hex(der.as_ref()))
+                            .collect(),
+                        credential_not_after_unix_s: credential.not_after,
                     };
                     let redeemed = DeviceAuthorization {
                         state: AuthState::Redeemed,
                         redeemed_unix_ms: Some(now),
                         ..polled
                     };
-                    // one durable batch: the consumption and the registration (§3.4.4, single use)
+                    // one durable batch: the consumption, the registration and its credential (§3.4.4, single use)
                     Ok((
                         vec![Rec::Authorization(redeemed), Rec::Device(device.clone())],
                         Ok(device),
@@ -845,7 +988,12 @@ pub(crate) async fn redeem(dz: &str, body: &[u8], console: &Arc<Console>) -> Ans
                         .redeemed_unix_ms
                         .is_some_and(|t| now.saturating_sub(t) <= REDELIVER_MS);
                     match e.device(&a.node_id) {
-                        Some(d) if within && d.device_authorization_id == a.id => {
+                        // INV-CON-06: the stored credential, never a new one
+                        Some(d)
+                            if within
+                                && d.device_authorization_id == a.id
+                                && !d.credential_chain_der_hex.is_empty() =>
+                        {
                             Ok((vec![Rec::Authorization(polled)], Ok(d.clone())))
                         }
                         _ => Err(con::CON_AUTHORIZATION_CONSUMED),
@@ -862,7 +1010,10 @@ pub(crate) async fn redeem(dz: &str, body: &[u8], console: &Arc<Console>) -> Ans
                 f.binding_generation = device.binding_generation,
                 "console: device authorization redeemed; device registered"
             );
-            json(200, &console.redeem_body(&device))
+            console.redeem_body(&device).map_or_else(
+                || Answer::Problem(err::ERR_INTERNAL, None),
+                |b| json(200, &b),
+            )
         }
         Ok(Ok(Err(code))) => Answer::Problem(code, None),
         Ok(Err(e)) => store_answer(e, |code| Answer::Problem(code, None)),
