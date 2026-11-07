@@ -407,6 +407,24 @@ fn root_reprovisions_over_a_corrupt_latest_record_in_one_batch_across_a_restart(
     let (h, c) = card_host(&d.0, &[trust_record_at(5), bad]);
     let (_, admin) = tokens(&h);
     no_policy(&h, &admin);
+    // S6i C5: before the reprovision the GET names the reason and the corrupt record's journal seq
+    let bad_seq = c
+        .frames()
+        .iter()
+        .rev()
+        .find(|f| f.record_type == RECORD_TYPE)
+        .map(|f| f.seq)
+        .unwrap();
+    let (_, _, body) = trust_get(&h, Some(&admin));
+    let v = json(&body);
+    assert_eq!(
+        (&v["unavailable_reason"], &v["latest_record_seq"]),
+        (
+            &serde_json::json!("latest_record_unreadable"),
+            &serde_json::json!(bad_seq)
+        ),
+        "{body}"
+    );
     let before = c.frames().len();
     let gen7 = admissible_policy_json(7);
     let (status, head, body) = reprovision(&h, &c, ROOT, &post("", true, &gen7));
@@ -417,6 +435,14 @@ fn root_reprovisions_over_a_corrupt_latest_record_in_one_batch_across_a_restart(
         (&v["source"], &v["generation"]),
         (&serde_json::json!("journal"), &serde_json::json!("7"))
     );
+    // after it, neither the reason nor the seq: in the answer and in the GET
+    let (_, _, got) = trust_get(&h, Some(&admin));
+    for view in [&v, &json(&got)] {
+        assert!(
+            view.get("unavailable_reason").is_none() && view.get("latest_record_seq").is_none(),
+            "{view}"
+        );
+    }
     // exactly one batch: the 0x8011 record, then its audit record
     let frames = c.frames();
     let new = &frames[before..];

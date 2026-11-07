@@ -803,9 +803,15 @@ fn a_corrupt_latest_journal_trust_record_is_no_policy_never_a_fallback() {
     assert_eq!(status, 200, "{body}");
     let v = json(&body);
     assert_eq!(v["source"], serde_json::json!("none"), "{body}");
+    // S6i C5: the view names why (the latest record does not decode) and which record (its journal seq)
     assert_eq!(
         v["unavailable_reason"],
-        serde_json::json!("no_admissible_policy")
+        serde_json::json!("latest_record_unreadable")
+    );
+    assert_eq!(
+        v["latest_record_seq"],
+        serde_json::json!(latest_trust_seq(&h)),
+        "{body}"
     );
     assert!(
         v["generation"].is_null() && v["revision"].is_null(),
@@ -818,6 +824,59 @@ fn a_corrupt_latest_journal_trust_record_is_no_policy_never_a_fallback() {
     // the verifier side: no policy
     let p = h.packages.as_ref().unwrap();
     let (source, policy) = p.effective_trust();
+    assert_eq!(source, TrustSource::None);
+    assert!(policy.is_none());
+}
+
+/// The journal seq of the latest `0x8011` frame in `h`'s host journal.
+fn latest_trust_seq(h: &Arc<ClaimHost>) -> u64 {
+    journal_frames(h)
+        .iter()
+        .rev()
+        .find(|f| f.record_type == crate::mgmt::trust_record::RECORD_TYPE)
+        .map(|f| f.seq)
+        .unwrap()
+}
+
+/// S6i C5 DENY (a default build): the latest `0x8011` record is a fixture-class policy, which decodes but which no
+/// card build may verify under (SEAM-19 INV-DEP-52). The view is `source` none with `unavailable_reason`
+/// latest_record_inadmissible and that record's journal seq, without a generation or an ETag; the earlier valid
+/// gen 5 record never comes back, and the verifier has no policy.
+#[cfg(not(feature = "bed-probe-root"))]
+#[test]
+fn an_inadmissible_latest_journal_trust_record_names_its_reason_and_seq() {
+    let d = tmp("trust-journal-inadmissible");
+    let mut fx = json(&String::from_utf8(fixture("policy-fixture.json")).unwrap());
+    fx["generation"] = serde_json::json!(6);
+    let fx = serde_json::to_vec(&fx).unwrap();
+    let policy = TrustPolicy::from_json(&fx).unwrap();
+    assert_eq!(policy.policy_class, nv_stx_package::PolicyClass::Fixture);
+    assert!(!admissible_policy(&policy));
+    let record = crate::mgmt::trust_record::encode_trust_record(&fx, &policy).unwrap();
+    // PRESERVE: the record decodes (it is inadmissible, not unreadable)
+    assert!(crate::mgmt::trust_record::decode_trust_record(&record, 1).is_ok());
+    let (h, _, _) = trust_host_seeded(&d.0, &[trust_record_at(5), record]);
+    let seq = latest_trust_seq(&h);
+    let (_, admin) = tokens(&h);
+    let (status, head, body) = trust_get(&h, Some(&admin));
+    assert_eq!(status, 200, "{body}");
+    let v = json(&body);
+    assert_eq!(v["source"], serde_json::json!("none"), "{body}");
+    assert_eq!(
+        v["unavailable_reason"],
+        serde_json::json!("latest_record_inadmissible"),
+        "{body}"
+    );
+    assert_eq!(v["latest_record_seq"], serde_json::json!(seq), "{body}");
+    assert!(
+        v["generation"].is_null() && v["revision"].is_null() && v["policy_class"].is_null(),
+        "{body}"
+    );
+    for g in ["\"5\"", "\"6\""] {
+        assert!(!body.contains(g) && !head.contains(g), "{g}: {head}{body}");
+    }
+    assert!(!head.contains("etag"), "{head}");
+    let (source, policy) = h.packages.as_ref().unwrap().effective_trust();
     assert_eq!(source, TrustSource::None);
     assert!(policy.is_none());
 }

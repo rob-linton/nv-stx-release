@@ -358,12 +358,12 @@ pub(crate) enum LatestFailure {
 }
 
 impl LatestFailure {
-    /// The GET's `unavailable_reason`.
-    #[allow(dead_code, reason = "S6i (open): the C5 GET half reads it")]
+    /// The GET's `unavailable_reason` (S6i C5).
     pub(crate) fn reason(self) -> &'static str {
+        use nv_stx_mgmt_api::trust::{LATEST_RECORD_INADMISSIBLE, LATEST_RECORD_UNREADABLE};
         match self {
-            LatestFailure::Unreadable => "latest_record_unreadable",
-            LatestFailure::Inadmissible => "latest_record_inadmissible",
+            LatestFailure::Unreadable => LATEST_RECORD_UNREADABLE,
+            LatestFailure::Inadmissible => LATEST_RECORD_INADMISSIBLE,
         }
     }
 }

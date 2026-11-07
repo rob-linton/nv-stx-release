@@ -445,6 +445,7 @@ pub(crate) fn trust_view(
         freshness_max_age_s: Some(p.freshness_max_age_s),
         anti_rollback: p.anti_rollback.clone(),
         unavailable_reason: None,
+        latest_record_seq: None,
     };
     Some((view, Some(p.generation)))
 }
@@ -458,7 +459,20 @@ pub(crate) fn trust_route(v: &VerifiedSession, host: &ClaimHost) -> Answer {
         return Answer::Refused(r);
     }
     let view = match host.packages.as_deref() {
-        Some(p) => trust_view(p.effective_trust()),
+        // S6i C5: when the latest 0x8011 record is why no policy is in force, the view names it (reason and seq);
+        // it still serves no policy (SEAM-19 INV-DEP-52)
+        Some(p) => match trust_view(p.effective_trust()) {
+            Some((v, None)) if v.source == nv_stx_mgmt_api::trust::TrustSourceWire::None => {
+                Some(match p.latest_trust_failure() {
+                    Some((seq, f)) => (
+                        nv_stx_mgmt_api::trust::TrustView::latest_record_failed(f.reason(), seq),
+                        None,
+                    ),
+                    None => (v, None),
+                })
+            }
+            other => other,
+        },
         None => Some((nv_stx_mgmt_api::trust::TrustView::unavailable(), None)),
     };
     let Some((view, generation)) = view else {
@@ -935,7 +949,6 @@ impl PackageHost {
     }
 
     /// The journal's latest `0x8011` record's seq and why it gives no policy (S6i C5), or `None`.
-    #[allow(dead_code, reason = "S6i-2 (open): the C5 GET half reads it")]
     pub(crate) fn latest_trust_failure(&self) -> Option<(u64, super::trust_record::LatestFailure)> {
         use super::trust_record::LatestFailure;
         match &*self.journal_trust.lock().ok()? {
