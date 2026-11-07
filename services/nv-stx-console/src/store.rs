@@ -572,6 +572,104 @@ impl ConsoleStore {
             .map(|a| (a.login.clone(), a.generation)))
     }
 
+    /// Changes the active administrator `principal`'s password (C1c, `POST /v1/me/login-credentials`): one durable batch
+    /// of its `0xC002` record (the new `verifier`, the generation after `expected`, `must_change` cleared) and the C1
+    /// records `audit` builds from the state, so the change and its record are written together or not at all. The
+    /// generation advance ends every session of the principal (SEAM-14 §3.7 `session_generation`).
+    ///
+    /// # Errors
+    /// [`TxnError::Refused`] with `AUZ_STALE_GENERATION` when the administrator is no longer active at `expected` (a
+    /// concurrent change), or `audit`'s code; [`TxnError::Store`] when the batch is refused or its outcome unknown.
+    pub(crate) fn change_admin_password(
+        &self,
+        principal: PrincipalId,
+        expected: CredentialGeneration,
+        verifier: PhcString,
+        audit: impl FnOnce(&Enrollment, CredentialId) -> Result<Vec<Rec>, nv_stx_errors::ErrorCode>,
+    ) -> Result<(), TxnError<nv_stx_errors::ErrorCode>> {
+        let mut s = self
+            .state
+            .lock()
+            .map_err(|_| TxnError::Store(StoreError::Unavailable))?;
+        let current = s
+            .admins
+            .iter()
+            .find(|a| {
+                a.principal_id == principal
+                    && a.generation == expected
+                    && a.state == CredentialState::Active
+            })
+            .cloned()
+            .ok_or(TxnError::Refused(nv_stx_errors::auz::AUZ_STALE_GENERATION))?;
+        let generation = expected
+            .next()
+            .map_err(|_| TxnError::Refused(nv_stx_errors::auz::AUZ_STALE_GENERATION))?;
+        let updated = Admin {
+            verifier,
+            generation,
+            must_change: false,
+            ..current
+        };
+        let recs = audit(&s.enrollment, updated.credential_id).map_err(TxnError::Refused)?;
+        // the C1 records continue the chain, else nothing is written
+        let mut link = s.enrollment.c1_next();
+        for r in &recs {
+            let Rec::C1(c) = r else {
+                return Err(TxnError::Store(StoreError::Unavailable));
+            };
+            if (c.index, c.prev) != link {
+                return Err(TxnError::Store(StoreError::Unavailable));
+            }
+            link = (c.index.saturating_add(1), c.digest());
+        }
+        if s.broken {
+            return Err(TxnError::Store(StoreError::Unavailable));
+        }
+        let mut frames = vec![(
+            REC_ADMIN,
+            PAYLOAD_V1,
+            encode_admin(&updated).map_err(|_| TxnError::Store(StoreError::Unavailable))?,
+        )];
+        for r in &recs {
+            frames.push(r.encode().ok_or(TxnError::Store(StoreError::Unavailable))?);
+        }
+        let n = frames.len();
+        let mut bytes = Vec::new();
+        for (i, (record_type, payload_version, payload)) in frames.into_iter().enumerate() {
+            let mut flags = 0;
+            if i == 0 {
+                flags |= FLAG_BATCH_START;
+            }
+            if i + 1 == n {
+                flags |= FLAG_BATCH_END;
+            }
+            let frame = Frame {
+                flags,
+                seq: s.next_seq.saturating_add(i as u64),
+                record_type,
+                payload_version,
+                payload,
+            }
+            .encode()
+            .map_err(|_| TxnError::Store(StoreError::Unavailable))?;
+            bytes.extend_from_slice(&frame);
+        }
+        if s.file
+            .write_all(&bytes)
+            .and_then(|()| s.file.sync_data())
+            .is_err()
+        {
+            s.broken = true;
+            return Err(TxnError::Store(StoreError::OutcomeUnknown));
+        }
+        s.next_seq = s.next_seq.saturating_add(n as u64);
+        apply_admin(&mut s.admins, updated);
+        for r in recs {
+            s.enrollment.apply(r);
+        }
+        Ok(())
+    }
+
     /// Whether the active administrator `principal` must change its password first (`None`: no such administrator).
     ///
     /// # Errors
