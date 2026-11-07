@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use aws_lc_rs::digest::{SHA256, digest};
 use nv_stx_auth::local::PasswordPolicy;
-use nv_stx_identity::cert::{IssueTime, MgmtSan, issue_console_tls_cert};
+use nv_stx_identity::cert::{IssueTime, MGMT_LEAF_LIFETIME_S, MgmtSan, issue_console_tls_cert};
 use nv_stx_identity::keystore::FileKeyStore;
 use nv_stx_identity::tls::console::{ConsolePin, console_client_config, console_leaf_reusable};
 use rustls::pki_types::ServerName;
@@ -93,8 +93,8 @@ fn a_restarted_console_serves_the_same_certificate_and_a_card_pinned_to_it_is_ac
         let first = std::fs::read(d.join(TLS_CERT_FILE)).unwrap();
         let bound = sha256(&first);
         assert_eq!(card_login(addr, bound).await, Some(201));
-        // `pin` prints exactly the SHA-256 of the file a card must pin
-        assert_eq!(pin(&d).unwrap(), hex(&bound));
+        // `pin` prints exactly the SHA-256 of the file a card must pin, with no warning
+        assert_eq!(pin(&d).unwrap(), (hex(&bound), true));
         server.abort();
 
         // ALLOW: stop, serve again (a new port, the same name): the same DER, the same pin, the bound card logs in
@@ -104,7 +104,7 @@ fn a_restarted_console_serves_the_same_certificate_and_a_card_pinned_to_it_is_ac
             again == first,
             "the restarted console re-issued its certificate"
         );
-        assert_eq!(pin(&d).unwrap(), hex(&bound));
+        assert_eq!(pin(&d).unwrap(), (hex(&bound), true));
         assert_eq!(card_login(addr, bound).await, Some(201));
         server.abort();
 
@@ -126,7 +126,7 @@ fn a_restarted_console_serves_the_same_certificate_and_a_card_pinned_to_it_is_ac
         renamed != first,
         "a leaf without the new name was served again"
     );
-    assert_eq!(pin(&d).unwrap(), hex(&sha256(&renamed)));
+    assert_eq!(pin(&d).unwrap().0, hex(&sha256(&renamed)));
     // DENY: bytes that are not a certificate are replaced, never served
     std::fs::write(d.join(TLS_CERT_FILE), b"not a certificate").unwrap();
     rt.block_on(async {
@@ -173,4 +173,69 @@ fn a_stored_leaf_is_reused_only_while_valid_for_the_margin_and_naming_every_san(
     ));
     assert!(!console_leaf_reusable(b"not a certificate", &sans, t, 0));
     let _ = std::fs::remove_dir_all(&d);
+}
+
+/// `pin` warns exactly when the next `serve` changes the certificate, checked against what that `serve` then does.
+/// ALLOW: after a serve there is no warning, and the next serve keeps the pin. DENY: a stored leaf of this console's
+/// key that expires within the margin, and another console's leaf, both warn, and the next serve changes the pin.
+#[test]
+fn pin_warns_exactly_when_the_next_serve_changes_the_pin() {
+    let d = scratch("pin-warn");
+    init(&d, "root-admin", PASSWORD.as_bytes(), PasswordPolicy::FLOOR).unwrap();
+    let other = scratch("pin-warn-other");
+    init(
+        &other,
+        "root-admin",
+        PASSWORD.as_bytes(),
+        PasswordPolicy::FLOOR,
+    )
+    .unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let serve_once = |dir: &std::path::Path| {
+        rt.block_on(async {
+            let (_, server) = serve(dir, NAME).await;
+            server.abort();
+        });
+    };
+    // ALLOW
+    serve_once(&d);
+    let (kept, reused) = pin(&d).unwrap();
+    assert!(reused, "no warning after a serve");
+    serve_once(&d);
+    assert_eq!(
+        pin(&d).unwrap(),
+        (kept.clone(), true),
+        "the next serve kept it"
+    );
+
+    // DENY: this console's key, but the leaf expires in an hour (within the one-day margin)
+    let soon = {
+        let keys = FileKeyStore::open(d.join(crate::KEYS_DIR)).unwrap();
+        let console_id = ConsoleStore::open(&d).unwrap().identity().console_id;
+        let sans = [
+            MgmtSan::Dns("localhost".to_owned()),
+            MgmtSan::Ip("127.0.0.1".parse().unwrap()),
+        ];
+        let at = crate::now_unix().0 - MGMT_LEAF_LIFETIME_S + 3_600;
+        issue_console_tls_cert(&keys, crate::TLS_KEY, &console_id, &sans, IssueTime(at)).unwrap()
+    };
+    std::fs::write(d.join(TLS_CERT_FILE), soon.cert.as_ref()).unwrap();
+    let (warned, reused) = pin(&d).unwrap();
+    assert_eq!(warned, hex(&sha256(soon.cert.as_ref())));
+    assert!(!reused, "a leaf expiring within a day warns");
+    serve_once(&d);
+    assert_ne!(pin(&d).unwrap().0, warned, "the warned pin did change");
+
+    // DENY: another console's leaf (valid, but not this console's key)
+    serve_once(&other);
+    std::fs::copy(other.join(TLS_CERT_FILE), d.join(TLS_CERT_FILE)).unwrap();
+    let (warned, reused) = pin(&d).unwrap();
+    assert!(!reused, "another key's leaf warns");
+    serve_once(&d);
+    assert_ne!(pin(&d).unwrap().0, warned, "the warned pin did change");
+    let _ = std::fs::remove_dir_all(&d);
+    let _ = std::fs::remove_dir_all(&other);
 }

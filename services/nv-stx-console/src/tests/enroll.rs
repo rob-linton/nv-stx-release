@@ -179,6 +179,34 @@ fn an_approved_redeem_registers_the_device_and_a_node_token_or_an_unapproved_cod
         assert_eq!(unb64(&device_code, true).map(|b| b.len()), Some(32));
         let redeem = format!("{auths}/{dz}/redeem");
         let approve = format!("{auths}/{dz}/approve");
+        // ALLOW: the operator's list of the cards waiting for approval holds it, with the fingerprint to compare,
+        // never the device_code or the user code (nv-stx3's ruling: SEAM-23 §11 "GET list (filters user_code, state)")
+        let pending = format!("{auths}?state=pending");
+        let (st, body) = ask(get(&pending, Some(&admin))).await.unwrap();
+        assert_eq!(st, 200, "{body}");
+        let items = val(&body)["items"].as_array().unwrap().clone();
+        assert_eq!(items.len(), 1, "{body}");
+        assert_eq!(
+            (items[0]["device_authorization_id"].as_str(), items[0]["fingerprint"].as_str(), items[0]["state"].as_str()),
+            (Some(dz.as_str()), Some(card.fingerprint().as_str()), Some("pending"))
+        );
+        assert!(!body.contains(&device_code) && !body.contains(&user_code), "{body}");
+        // DENY: a node token or no credential; both filters, neither, another state or an unknown key
+        for a in [Some(node.as_str()), None] {
+            let (st, body) = ask(get(&pending, a)).await.unwrap();
+            assert_eq!((st, code(&body).as_str()), (401, "AUZ_TOKEN_INVALID"), "{body}");
+        }
+        for bad in [
+            format!("{auths}?state=pending&user_code={user_code}"),
+            auths.to_owned(),
+            format!("{auths}?"),
+            format!("{auths}?state=approved"),
+            format!("{auths}?state=pending&state=pending"),
+            format!("{auths}?status=pending"),
+        ] {
+            let (st, body) = ask(get(&bad, Some(&admin))).await.unwrap();
+            assert_eq!((st, code(&body).as_str()), (400, "ERR_MALFORMED_MESSAGE"), "{bad}: {body}");
+        }
 
         // DENY: an unapproved code is pending, and registers nothing
         let (st, body) = ask(post(&redeem, None, &card.redeem(&dz, &device_code, 1))).await.unwrap();
@@ -221,6 +249,9 @@ fn an_approved_redeem_registers_the_device_and_a_node_token_or_an_unapproved_cod
         let (st, body) = ask(post(&approve, Some(&admin), &approval)).await.unwrap();
         assert_eq!(st, 200, "{body}");
         assert_eq!(val(&body)["state"], "approved");
+        // an approved authorization is no longer waiting
+        let (st, body) = ask(get(&pending, Some(&admin))).await.unwrap();
+        assert_eq!((st, val(&body)["items"].as_array().map(Vec::len)), (200, Some(0)), "{body}");
 
         // ALLOW: the approved redeem registers the device, and a repeat re-delivers the same body
         let (st, body) = ask(post(&redeem, None, &card.redeem(&dz, &device_code, 3))).await.unwrap();
