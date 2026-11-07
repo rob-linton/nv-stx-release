@@ -1839,3 +1839,26 @@ fn deny_a_gate_conflict_code_is_never_retried() {
     assert_eq!(e.code(), err::ERR_INTERNAL);
     assert_eq!(counts(&md), (1, 0, 0, 1));
 }
+
+/// DENY (pilot review HIGH, the D36 fold): a chunked PUT stages its chunks in transactions of their own before the
+/// first attempt, so a gate could only refuse after those writes. A gate with chunks is refused `ERR_INTERNAL` before
+/// any transaction: no begin, and the gate never runs.
+#[test]
+fn deny_a_gate_on_a_chunked_put_is_refused_before_any_transaction() {
+    let ctx = context();
+    let md = Mem::default();
+    seed_stripe0(&md, &ctx, 4);
+    let c = Case::new(0x11, 0x61, &[10]);
+    let chunks = [ChunkIds {
+        commit_id: CommitId::from_bytes([0xC1; 16]).unwrap(),
+        manifest_id: ManifestId::from_bytes([0xC2; 16]).unwrap(),
+    }];
+    let gate = ScriptGate::new(0, nv_stx_errors::auz::AUZ_STALE_GENERATION);
+    let mut req = c.req(&ctx);
+    req.chunks = &chunks;
+    req.gate = Some(&gate);
+    let e = block_on(publish_paced(&md, &req, &TestPacer::new())).unwrap_err();
+    assert_eq!(e.code(), err::ERR_INTERNAL);
+    assert!(gate.runs().is_empty());
+    assert_eq!(counts(&md), (0, 0, 0, 1));
+}

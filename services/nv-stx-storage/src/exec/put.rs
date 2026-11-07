@@ -778,7 +778,10 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
         G: GuardStandIns + Sync,
     {
         let (scope, bucket) = self.read_scope();
-        if self.part.is_none() {
+        // a chunked PUT stages its chunks in transactions of their own before the version transaction's first attempt,
+        // so its re-run stays before publication (nothing written before a refusal; SEAM-05 owner ruling (b))
+        let records = self.ready.as_ref().map_or(0, |r| r.receipts().len());
+        if self.part.is_none() && chunk_count(records) == 0 {
             let folded = super::bed_authority::FoldedView::new(
                 reads,
                 &session.peer,

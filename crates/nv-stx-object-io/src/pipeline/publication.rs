@@ -1434,6 +1434,11 @@ async fn publish_metered_paced<Md: MetadataAuthority, P: Pacer>(
     pacer: &P,
     metering: Metering,
 ) -> Result<(PublishOutcome, Option<LifecycleDelta>), NvStxError> {
+    // a gate refuses before any write, and a chunked PUT writes its chunks before the first attempt: the two together
+    // are a wiring fault, refused before any transaction (the caller runs a chunked PUT's check before publication)
+    if req.gate.is_some() && !req.chunks.is_empty() {
+        return Err(refuse(err::ERR_INTERNAL));
+    }
     let bucket = precheck(req)?.bucket;
     // SEAM-03 INV-MD-02: the scope comes from the kernel-minted context only
     let scope = MetadataScope::from_verified(req.ctx, ScopePurpose::ObjectIo)?;
