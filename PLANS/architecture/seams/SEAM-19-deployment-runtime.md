@@ -1047,7 +1047,7 @@ local_socket = true
 # the agent opens no outbound channel (MVP §3 L200).
 
 [resources]
-preset = "empty-core@2"
+preset = "empty-core@1"
 state_budget_bytes = 16777216            # 16 MiB core-owned mutable state (MVP §3 L197)
 staging_budget_bytes = 2147483648        # separately bounded package staging (DIST §4 L119)
 
@@ -1064,7 +1064,9 @@ empty-core@1's values bound to the fsp01 platform BOM r3 (card.part_number in th
 immutable). The empty-core@2 preset file has shipped since #1008, but until lane nv-stx3's default flip (#1023)
 merges, main's compiled default (`nv-stx-config` bootstrap, revision 1) and the packaged
 `packaging/core/share/node.toml.example` still resolve `empty-core@1`, so a node.toml that names no preset gets
-empty-core@1 today.
+empty-core@1 today. The example above therefore still shows `empty-core@1`: CT-DEP-33 parses it as the independent
+source of the format and the defaults, so it changes to `empty-core@2` in the same change as the compiled default
+(#1023).
 
 Layering (lowest to highest precedence) [PROPOSED]:
 
