@@ -244,6 +244,178 @@ fn request(method: &str, target: &str, token: Option<&str>, extra: &str, body: &
     r
 }
 
+/// `GET /v1/system/trust` with `token`.
+fn trust_get(h: &Arc<ClaimHost>, token: Option<&str>) -> (u16, String, String) {
+    use nv_stx_mgmt_api::trust::TRUST_PATH;
+    ask(h, request("GET", TRUST_PATH, token, "", b""))
+}
+
+/// The key ID [`admissible_policy_json`] gives the fixture publisher key.
+const TRUST_VIEW_KEY_ID: &str = "trust-view-publisher-1";
+
+/// An admissible (pre-release) policy at `generation` whose publisher key is also its root. The shipped fixture is
+/// `policy_invalid` (policies.expect.json): its pre-release policy lists the reserved `fixture-` key ID, which only a
+/// fixture-class policy may (SEAM-19 INV-DEP-52, F83), and a fixture-class policy is not admissible on a card build.
+/// The same public key under a non-reserved key ID is an admissible pre-release policy in every build.
+fn admissible_policy_json(generation: u64) -> Vec<u8> {
+    let mut v =
+        json(&String::from_utf8(fixture("policy-pre-release-with-fixture-key.json")).unwrap());
+    v["publishers"][0]["keys"][0]["key_id"] = serde_json::json!(TRUST_VIEW_KEY_ID);
+    v["roots"] = v["publishers"][0]["keys"].clone();
+    v["generation"] = serde_json::json!(generation);
+    serde_json::to_vec(&v).unwrap()
+}
+
+/// A claim host whose packages store verifies under `operator` (`d/trust/policy.json`), falling back to the
+/// built-in anchors at `d/builtin.json` only while `operator` does not exist; returns the host, the operator path and
+/// the built-in path.
+fn trust_host(d: &Path) -> (Arc<ClaimHost>, PathBuf, PathBuf) {
+    let store = Arc::new(Mutex::new(
+        Store::open_settled_with(&d.join("journal"), *node().as_bytes(), BUDGETS).unwrap(),
+    ));
+    let j: Arc<Mutex<dyn Journal>> = store;
+    fs::create_dir_all(d.join("trust")).unwrap();
+    let packages = d.join("packages");
+    fs::create_dir_all(&packages).unwrap();
+    let (operator, builtin) = (d.join("trust/policy.json"), d.join("builtin.json"));
+    let p = PackageHost::open(
+        &packages,
+        operator.clone(),
+        card_facts(),
+        NOW_MS,
+        Arc::clone(&j),
+    )
+    .unwrap()
+    .with_builtin_trust(builtin.clone());
+    let h = ClaimHost::open(j, node(), 1_762_400_000_000).unwrap().0;
+    (
+        Arc::new(h.with_packages(Some(Arc::new(p)))),
+        operator,
+        builtin,
+    )
+}
+
+/// `GET /v1/system/trust` (S1.6 S6-R20). DENY: no session is 401 `AUZ_TOKEN_INVALID`; the claim's restricted session
+/// is 403 `AUZ_DENIED` with no policy in the body. ALLOW: node.admin gets the operator policy the verifier runs under
+/// (`source` operator, the generation as revision and ETag, the root and publisher keys as key_id/alg/fingerprint),
+/// and the body holds the public key in neither hex nor base64.
+#[test]
+fn the_trust_view_needs_node_admin_and_shows_the_verifier_policy() {
+    let d = tmp("trust-view");
+    let (h, operator, _) = trust_host(&d.0);
+    fs::write(&operator, admissible_policy_json(7)).unwrap();
+    let (restricted, admin) = tokens(&h);
+    // DENY: no session
+    let (status, _, body) = trust_get(&h, None);
+    assert_eq!(
+        (status, detail(&body)),
+        (401, "AUZ_TOKEN_INVALID".to_owned())
+    );
+    // DENY: the restricted claim session
+    let (status, head, body) = trust_get(&h, Some(&restricted));
+    assert_eq!(
+        (status, detail(&body)),
+        (403, "AUZ_DENIED".to_owned()),
+        "{body}"
+    );
+    assert!(
+        !body.contains("fixture-publisher") && !head.contains("etag"),
+        "{head}{body}"
+    );
+    // ALLOW: node.admin
+    let (status, head, body) = trust_get(&h, Some(&admin));
+    assert_eq!(status, 200, "{body}");
+    assert!(head.contains("etag: \"7\"\r\n"), "{head}");
+    let view: nv_stx_mgmt_api::trust::TrustView = serde_json::from_str(&body).unwrap();
+    let v = json(&body);
+    assert_eq!(
+        (
+            &v["source"],
+            &v["revision"],
+            &v["generation"],
+            &v["policy_class"]
+        ),
+        (
+            &serde_json::json!("operator"),
+            &serde_json::json!("7"),
+            &serde_json::json!("7"),
+            &serde_json::json!("pre-release")
+        )
+    );
+    assert!(view.unavailable_reason.is_none());
+    let fp = "b648ad0180bc93b04c3479fc2731d327d3b75750a009ca7a7ab7e73dc67fe5d5";
+    let key = serde_json::json!({"key_id": TRUST_VIEW_KEY_ID, "alg": "ed25519", "fingerprint": fp});
+    assert_eq!(v["roots"], serde_json::json!([key.clone()]));
+    assert_eq!(v["publishers"][0]["keys"], serde_json::json!([key]));
+    assert_eq!(
+        v["publishers"][0]["allowed_kinds"],
+        serde_json::json!(["core", "debug-tool"])
+    );
+    assert_eq!(
+        v["publishers"][0]["allowed_classes"],
+        serde_json::json!(["core", "debug-tool"])
+    );
+    assert_eq!(v["freshness"]["sequence"], serde_json::json!(1));
+    assert_eq!(v["freshness_max_age_s"], serde_json::json!(86400));
+    // the view is the verifier's own policy: the same load_trust over the same paths
+    let policy = load_trust(&operator, None).unwrap();
+    assert_eq!(view.generation, Some(policy.generation.to_string()));
+    // public key bytes are never in the body, in hex or base64
+    let pk = &policy.roots[0].public_key;
+    assert!(!pk.is_empty());
+    let pk_hex: String = pk.iter().map(|b| format!("{b:02x}")).collect();
+    for leak in [pk_hex.as_str(), "ktjfDqKdrNf8e3x7es5/t08fLpE", "public_key"] {
+        assert!(!body.contains(leak), "{leak}: {body}");
+    }
+}
+
+/// `GET /v1/system/trust` fails closed exactly as `load_trust` does (S1.6 S6-R20). ALLOW: with no operator file the
+/// built-in anchors are the source. DENY (no policy shown): an unparseable operator file is `source` none with
+/// `unavailable_reason` no_admissible_policy and no ETag, never the built-in anchors; with neither file, the same.
+#[test]
+fn the_trust_view_fails_closed_without_an_admissible_policy() {
+    let d = tmp("trust-none");
+    let (h, operator, builtin) = trust_host(&d.0);
+    let (_, admin) = tokens(&h);
+    let none = |head: &str, body: &str| {
+        let v = json(body);
+        assert_eq!(v["source"], serde_json::json!("none"), "{body}");
+        assert_eq!(
+            v["unavailable_reason"],
+            serde_json::json!("no_admissible_policy")
+        );
+        for f in [
+            "revision",
+            "generation",
+            "policy_class",
+            "freshness",
+            "freshness_max_age_s",
+        ] {
+            assert!(v[f].is_null(), "{f}: {body}");
+        }
+        assert_eq!(v["roots"], serde_json::json!([]));
+        assert!(!head.contains("etag"), "{head}");
+    };
+    // neither file
+    let (status, head, body) = trust_get(&h, Some(&admin));
+    assert_eq!(status, 200, "{body}");
+    none(&head, &body);
+    // ALLOW: no operator file, the built-in anchors
+    fs::write(&builtin, admissible_policy_json(3)).unwrap();
+    let (status, head, body) = trust_get(&h, Some(&admin));
+    assert_eq!(
+        (status, &json(&body)["source"]),
+        (200, &serde_json::json!("builtin"))
+    );
+    assert!(head.contains("etag: \"3\"\r\n"), "{head}");
+    // DENY: an unparseable operator file is no policy, never the built-in anchors
+    fs::write(&operator, b"{not json").unwrap();
+    assert!(load_trust(&operator, Some(&builtin)).is_none());
+    let (status, head, body) = trust_get(&h, Some(&admin));
+    assert_eq!(status, 200, "{body}");
+    none(&head, &body);
+}
+
 fn reservation(kind: &str, version: &str, digest: &str, size: usize) -> Vec<u8> {
     serde_json::to_vec(&serde_json::json!({
         "artifact_kind": kind,

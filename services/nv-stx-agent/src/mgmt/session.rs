@@ -206,6 +206,8 @@ pub(crate) enum Answer {
     Replayed(u16, Vec<u8>),
     /// A JSON answer with a `Location` header (S6-R16: the complete's 202 names its operation).
     Located(u16, Vec<u8>, String),
+    /// A JSON answer with an `ETag` header, the quoted entity tag (S6-R20: the trust view's generation).
+    Tagged(u16, Vec<u8>, String),
     NoContent,
     Refused(Refusal),
     /// `AUZ_RATE_LIMITED` with its `Retry-After`.
@@ -254,6 +256,13 @@ pub(crate) async fn respond<S: AsyncRead + AsyncWrite + Unpin>(
             reason(status),
             "application/json",
             &format!("location: {location}\r\n"),
+            &body,
+        )),
+        Answer::Tagged(status, body, tag) => Some(response_with(
+            status,
+            reason(status),
+            "application/json",
+            &format!("etag: {tag}\r\n"),
             &body,
         )),
         Answer::NoContent => Some(response_with(204, reason(204), "application/json", "", &[])),
@@ -456,6 +465,8 @@ async fn route<S: AsyncRead + Unpin>(
         "system.footprint.get" => footprint(&session, host).await,
         // S1.6 S6-R7: this node's view, self only, for node.admin only
         "system.nodes.get" => node_view(&params, &session, host),
+        // S1.6 S6-R20: the trust policy the package verifier runs under, for node.admin only
+        "system.trust.get" => package::trust_route(&session, host),
         // S1.6 S6-R11: this node's roles and services, self only, for node.admin only
         "system.nodes.roles.list" => node_roles(&params, &session, host),
         "system.nodes.services.list" => node_services(&params, &session, host),

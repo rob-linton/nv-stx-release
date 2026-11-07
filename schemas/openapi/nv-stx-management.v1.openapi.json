@@ -167,6 +167,17 @@
         "required": ["status"],
         "type": "object"
       },
+      "KeyView": {
+        "additionalProperties": false,
+        "description": "A package trust key without its public key bytes (S1.6 S6-R20): nv-stx-mgmt-api `trust::KeyView`",
+        "properties": {
+          "alg": { "enum": ["ed25519", "ecdsa-p256-sha256", "ml-dsa-65"], "type": "string" },
+          "fingerprint": { "pattern": "^[0-9a-f]{64}$", "type": "string" },
+          "key_id": { "type": "string" }
+        },
+        "required": ["key_id", "alg", "fingerprint"],
+        "type": "object"
+      },
       "LoginRequest": {
         "additionalProperties": false,
         "properties": {
@@ -590,6 +601,94 @@
           "status": { "enum": ["pass", "fail"], "type": "string" }
         },
         "required": ["authority_scope", "node_id", "as_of", "status", "components", "dependencies"],
+        "type": "object"
+      },
+      "TrustView": {
+        "additionalProperties": false,
+        "description": "GET /v1/system/trust at node authority (SEAM-19 §3.15; S1.6 S6-R20 trimmed v1): nv-stx-mgmt-api `trust::TrustView`, the policy the package verifier runs under, read through the verifier's own load_trust. Keys are KeyView (key_id, alg, fingerprint), never the public key bytes. Source none (no admissible policy, or an operator file that is unreadable, unparseable or inadmissible) has every policy field null or empty and unavailable_reason no_admissible_policy. No secret",
+        "properties": {
+          "anti_rollback": {
+            "additionalProperties": { "minimum": 0, "type": "integer" },
+            "type": "object"
+          },
+          "authority_scope": { "enum": ["node"], "type": "string" },
+          "builders": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "allowed_source_repos": { "items": { "type": "string" }, "type": "array" },
+                "builder_id": { "type": "string" },
+                "keys": { "items": { "$ref": "#/components/schemas/KeyView" }, "type": "array" }
+              },
+              "required": ["builder_id", "keys", "allowed_source_repos"],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "freshness": {
+            "additionalProperties": false,
+            "properties": {
+              "expires_at": { "format": "date-time", "type": "string" },
+              "issued_at": { "format": "date-time", "type": "string" },
+              "min_security_version": {
+                "additionalProperties": { "minimum": 0, "type": "integer" },
+                "type": "object"
+              },
+              "revoked_digests": {
+                "items": { "pattern": "^sha256:[0-9a-f]{64}$", "type": "string" },
+                "type": "array"
+              },
+              "revoked_keys": { "items": { "type": "string" }, "type": "array" },
+              "sequence": { "minimum": 0, "type": "integer" }
+            },
+            "required": [
+              "sequence",
+              "issued_at",
+              "expires_at",
+              "revoked_digests",
+              "revoked_keys",
+              "min_security_version"
+            ],
+            "type": ["object", "null"]
+          },
+          "freshness_max_age_s": { "minimum": 0, "type": ["integer", "null"] },
+          "generation": { "pattern": "^[0-9]+$", "type": ["string", "null"] },
+          "policy_class": {
+            "enum": ["production", "pre-release", "fixture", null],
+            "type": ["string", "null"]
+          },
+          "publishers": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "allowed_classes": { "items": { "type": "string" }, "type": "array" },
+                "allowed_kinds": { "items": { "type": "string" }, "type": "array" },
+                "keys": { "items": { "$ref": "#/components/schemas/KeyView" }, "type": "array" },
+                "publisher_id": { "type": "string" }
+              },
+              "required": ["publisher_id", "keys", "allowed_kinds", "allowed_classes"],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "revision": { "pattern": "^[0-9]+$", "type": ["string", "null"] },
+          "roots": { "items": { "$ref": "#/components/schemas/KeyView" }, "type": "array" },
+          "source": { "enum": ["operator", "builtin", "none"], "type": "string" },
+          "unavailable_reason": { "enum": ["no_admissible_policy"], "type": "string" }
+        },
+        "required": [
+          "authority_scope",
+          "source",
+          "revision",
+          "policy_class",
+          "generation",
+          "roots",
+          "publishers",
+          "builders",
+          "freshness",
+          "freshness_max_age_s",
+          "anti_rollback"
+        ],
         "type": "object"
       },
       "UploadFailure": {
@@ -1443,6 +1542,32 @@
         "x-nv-stx-dev-only": false,
         "x-nv-stx-feature": "API-B29",
         "x-nv-stx-idempotency": "required",
+        "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-route-class": "Builtin"
+      }
+    },
+    "/v1/system/trust": {
+      "get": {
+        "operationId": "system.trust.get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/TrustView" } }
+            },
+            "description": "The trust policy view"
+          },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "The package trust policy this node verifies under (SEAM-19 §3.15; S1.6 S6-R20 trimmed v1): source operator, builtin or none, the generation, the roots, publishers and builders as key_id/alg/fingerprint (never the public key bytes), freshness and anti-rollback; ETag is the generation when a policy is present. Needs an unrestricted node.admin session",
+        "x-nv-stx-action": "mgmt:system.trust.get",
+        "x-nv-stx-authority": ["node"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B29",
+        "x-nv-stx-idempotency": "not_applicable",
         "x-nv-stx-listener": "agent.mgmt",
         "x-nv-stx-route-class": "Builtin"
       }

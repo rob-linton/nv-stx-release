@@ -288,13 +288,151 @@ fn interim_node_ceilings() -> Option<&'static Ceilings> {
 /// never falls back, so a damaged operator policy fails closed. Only when `operator` does not exist are the installed
 /// core's built-in anchors (`builtin`) read, under the same admissibility rule.
 pub(crate) fn load_trust(operator: &Path, builtin: Option<&Path>) -> Option<TrustPolicy> {
+    load_trust_with_source(operator, builtin).1
+}
+
+/// Where [`load_trust`]'s policy came from (S1.6 S6-R20).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TrustSource {
+    Operator,
+    Builtin,
+    None,
+}
+
+/// [`load_trust`] with the policy's source; `TrustSource::None` exactly when the policy is `None`.
+pub(crate) fn load_trust_with_source(
+    operator: &Path,
+    builtin: Option<&Path>,
+) -> (TrustSource, Option<TrustPolicy>) {
     let parse = |b: Vec<u8>| TrustPolicy::from_json(&b).ok().filter(admissible_policy);
-    match fs::read(operator) {
-        Ok(b) => parse(b),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            builtin.and_then(|p| fs::read(p).ok()).and_then(parse)
-        }
-        Err(_) => None,
+    let (source, policy) = match fs::read(operator) {
+        Ok(b) => (TrustSource::Operator, parse(b)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => (
+            TrustSource::Builtin,
+            builtin.and_then(|p| fs::read(p).ok()).and_then(parse),
+        ),
+        // SEAM-19 INV-DEP-52: an unreadable operator policy fails closed, never the built-in anchors
+        Err(_) => (TrustSource::None, None),
+    };
+    match policy {
+        Some(p) => (source, Some(p)),
+        None => (TrustSource::None, None),
+    }
+}
+
+/// The view of a trust key: ID, algorithm and fingerprint, never the public key bytes (S1.6 S6-R20).
+fn key_view(k: &nv_stx_package::trust::TrustKeyRef) -> nv_stx_mgmt_api::trust::KeyView {
+    nv_stx_mgmt_api::trust::KeyView {
+        key_id: k.key_id.clone(),
+        alg: k.alg.as_str().to_owned(),
+        fingerprint: nv_stx_package::digest::hex(&k.fingerprint),
+    }
+}
+
+/// `TrustView` of the policy [`load_trust`] gives (S1.6 S6-R20), with the policy's generation for the ETag; `None`
+/// when a freshness time has no RFC 3339 form.
+pub(crate) fn trust_view(
+    operator: &Path,
+    builtin: Option<&Path>,
+) -> Option<(nv_stx_mgmt_api::trust::TrustView, Option<u64>)> {
+    use nv_stx_mgmt_api::trust::{
+        BuilderView, FreshnessView, PublisherView, TrustSourceWire, TrustView,
+    };
+    let (source, policy) = load_trust_with_source(operator, builtin);
+    let Some(p) = policy else {
+        return Some((TrustView::unavailable(), None));
+    };
+    let at = |s: u64| Rfc3339Millis::from_unix_millis(s.checked_mul(1000)?);
+    let freshness = FreshnessView {
+        sequence: p.freshness.sequence,
+        issued_at: at(p.freshness.issued_at_s)?,
+        expires_at: at(p.freshness.expires_at_s)?,
+        revoked_digests: p
+            .freshness
+            .revoked_digests
+            .iter()
+            .map(ToString::to_string)
+            .collect(),
+        revoked_keys: p.freshness.revoked_keys.clone(),
+        min_security_version: p.freshness.min_security_version.clone(),
+    };
+    let generation = p.generation.to_string();
+    let view = TrustView {
+        authority_scope: nv_stx_mgmt_api::meta::AuthorityScopeWire::Node,
+        source: match source {
+            TrustSource::Operator => TrustSourceWire::Operator,
+            TrustSource::Builtin => TrustSourceWire::Builtin,
+            TrustSource::None => TrustSourceWire::None,
+        },
+        revision: Some(generation.clone()),
+        policy_class: Some(
+            match p.policy_class {
+                nv_stx_package::PolicyClass::Production => "production",
+                nv_stx_package::PolicyClass::PreRelease => "pre-release",
+                nv_stx_package::PolicyClass::Fixture => "fixture",
+            }
+            .to_owned(),
+        ),
+        generation: Some(generation),
+        roots: p.roots.iter().map(key_view).collect(),
+        publishers: p
+            .publishers
+            .iter()
+            .map(|r| PublisherView {
+                publisher_id: r.publisher_id.clone(),
+                keys: r.keys.iter().map(key_view).collect(),
+                allowed_kinds: r
+                    .allowed_kinds
+                    .iter()
+                    .map(|k| k.as_str().to_owned())
+                    .collect(),
+                // the schema's kebab-case string: the enum's own serde form
+                allowed_classes: r
+                    .allowed_classes
+                    .iter()
+                    .filter_map(|c| match serde_json::to_value(c) {
+                        Ok(serde_json::Value::String(s)) => Some(s),
+                        _ => None,
+                    })
+                    .collect(),
+            })
+            .collect(),
+        builders: p
+            .builders
+            .iter()
+            .map(|r| BuilderView {
+                builder_id: r.builder_id.clone(),
+                keys: r.keys.iter().map(key_view).collect(),
+                allowed_source_repos: r.allowed_source_repos.clone(),
+            })
+            .collect(),
+        freshness: Some(freshness),
+        freshness_max_age_s: Some(p.freshness_max_age_s),
+        anti_rollback: p.anti_rollback.clone(),
+        unavailable_reason: None,
+    };
+    Some((view, Some(p.generation)))
+}
+
+/// `GET /v1/system/trust` (`system.trust.get`, S1.6 S6-R20): node.admin only; the policy the package verifier runs
+/// under, read through the same [`load_trust`] from the same paths. Without a packages store there is no verifier
+/// policy either: `source` `none`.
+pub(crate) fn trust_route(v: &VerifiedSession, host: &ClaimHost) -> Answer {
+    // SEAM-14 INV-AUZ-13: node configuration is node.admin's, never the claim's restricted session
+    if let Err(r) = host.require_node_admin(v) {
+        return Answer::Refused(r);
+    }
+    let view = match host.packages.as_deref() {
+        Some(p) => trust_view(&p.trust_path, p.builtin_trust.as_deref()),
+        None => Some((nv_stx_mgmt_api::trust::TrustView::unavailable(), None)),
+    };
+    let Some((view, generation)) = view else {
+        return Answer::Refused(Refusal::problem(err::ERR_INTERNAL));
+    };
+    match (serde_json::to_vec(&view), generation) {
+        (Ok(b), Some(g)) => Answer::Tagged(200, b, format!("\"{g}\"")),
+        (Ok(b), None) => Answer::Json(200, b),
+        (Err(_), _) => Answer::Refused(Refusal::problem(err::ERR_INTERNAL)),
     }
 }
 

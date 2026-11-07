@@ -672,6 +672,7 @@ fn cli_calls_resolve_to_their_operations() {
             get(Command::NodeServices(Some(ND.to_owned()))),
         ),
         ("system health show", get(Command::SystemHealthShow)),
+        ("trust show", get(Command::TrustShow)),
         ("operations list", get(Command::OperationsList)),
         (
             "operations show",
@@ -996,6 +997,52 @@ fn the_health_roles_and_services_verbs() {
     assert_eq!(code, 0);
     assert_eq!(lines, vec!["GET /v1/system/health HTTP/1.1".to_owned()]);
     assert_eq!(out, body.as_bytes());
+}
+
+/// `trust show` (S1.6 S6-R21). ALLOW: the verb parses and sends `GET /v1/system/trust` on the session; `--output json`
+/// prints the body byte-equal and `table` adds the newline. DENY: an extra or missing word is a usage error, and a
+/// refused request (401) exits 3 with the problem body.
+#[test]
+fn the_trust_show_verb() {
+    let g = ["--endpoint", "https://h:1", "--ca-file", "/c"];
+    let parse = |words: &[&str]| parse_argv(&[&g[..], words].concat()).map(|r| r.command);
+    assert_eq!(parse(&["trust", "show"]), Ok(Command::TrustShow));
+    for bad in [&["trust"][..], &["trust", "show", "x"], &["trust", "get"]] {
+        assert!(parse(bad).is_err(), "{bad:?}");
+    }
+    assert!(USAGE.contains("trust show"));
+    assert_eq!(
+        get_target(&Command::TrustShow).as_deref(),
+        Some("/v1/system/trust")
+    );
+    // bytes a re-encoding would change: spacing, member order and an escaped slash
+    let body = r#"{ "source" :"operator","generation":"7","p":"\/v1"}"#.to_owned();
+    let line = vec!["GET /v1/system/trust HTTP/1.1".to_owned()];
+    let (code, out, lines) = run_seq(
+        Command::TrustShow,
+        Output::Json,
+        vec![(200, body.clone())],
+        "trustjson",
+    );
+    assert_eq!((code, &lines), (0, &line));
+    assert_eq!(out, body.as_bytes(), "json is the body unchanged");
+    let (code, out, _) = run_seq(
+        Command::TrustShow,
+        Output::Table,
+        vec![(200, body.clone())],
+        "trusttable",
+    );
+    assert_eq!(code, 0);
+    assert_eq!(out, format!("{body}\n").into_bytes());
+    // DENY: a refused request exits by its problem
+    let (code, out, lines) = run_seq(
+        Command::TrustShow,
+        Output::Json,
+        vec![(401, PROBLEM.to_owned())],
+        "trust401",
+    );
+    assert_eq!((code, lines), (3, line));
+    assert_eq!(out, PROBLEM.as_bytes());
 }
 
 const OP: &str = "op_00000000000000000000000001";
