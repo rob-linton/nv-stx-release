@@ -1012,9 +1012,11 @@ impl<C: MonotonicClock> Pipeline<C> {
         let mut put = match begun {
             Ok(put) => put,
             Err(e) => {
-                // SEAM-14 INV-AUZ-29: storage step 6 found a guard pair or the policy generation moved (#1159): the
-                // cached answers for this bucket go, and the caller may decide once more (nothing was read or sent)
-                if e.code == auz::AUZ_STALE_GENERATION {
+                // SEAM-14 INV-AUZ-29: storage step 6 found a guard pair or the policy generation moved (#1159), or (D36,
+                // #1166 review MED-1) admission found the decision's view stale (a namespace epoch or profile moved,
+                // DM_STALE_GENERATION, as the GET path above treats it): the cached answers for this bucket go, and the
+                // caller may decide once more (nothing was read or sent)
+                if e.code == auz::AUZ_STALE_GENERATION || e.code == dm::DM_STALE_GENERATION {
                     self.policy_cache
                         .evict(&r.ev.credential, &r.decided.bucket.bucket);
                     if let Some(flag) = r.before_accepted {

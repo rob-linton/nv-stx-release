@@ -38,7 +38,7 @@ use core::num::NonZeroU64;
 use std::time::Instant;
 
 use nv_stx_cp_021_s3::adapter::Cp021Adapter;
-use nv_stx_errors::{Deadline, ErrorCode, auz, dep, net as net_codes, s3 as s3_codes};
+use nv_stx_errors::{Deadline, ErrorCode, auz, dep, dm, net as net_codes, s3 as s3_codes};
 use nv_stx_kernel::authority::AuthenticatedNamespaceAuthority;
 use nv_stx_locks::time::MonotonicClock;
 use nv_stx_s3::adapter::{
@@ -1256,10 +1256,13 @@ impl<C: MonotonicClock> Pipeline<C> {
                 // once more on a fresh read; the request is refused only if that decision refuses (nothing was written:
                 // a relay that wrote a head answers `Streamed`, never `Err`). A PutObject likewise when storage step 6
                 // refused it stale before `Accepted` (#1159): no body byte read, no 100 sent; a stale refusal after
-                // `Accepted` (the publication re-run) never sets the flag and stays the answer
+                // `Accepted` (the publication re-run) never sets the flag and stays the answer. D36 (#1166 review MED-1):
+                // a cached view refused stale at admission (DM_STALE_GENERATION, a moved namespace epoch or profile) is
+                // the same case: the decision's view is old, and a fresh decision reads the current one
                 let moved = |e: &S3Error| match p.op() {
                     S3OperationId::PutObject => {
-                        e.error().code() == auz::AUZ_STALE_GENERATION
+                        let c = e.error().code();
+                        (c == auz::AUZ_STALE_GENERATION || c == dm::DM_STALE_GENERATION)
                             && before_accepted.load(std::sync::atomic::Ordering::Relaxed)
                     }
                     _ => e.error().code() == auz::AUZ_POLICY_CHANGED,
