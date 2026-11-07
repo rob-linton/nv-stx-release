@@ -2707,7 +2707,7 @@ pub enum NodeMode {
 
 **`0x8050` payload v1 (1.0, #1027).** [PROPOSED] The `0x8050` DevelopmentModeRecord payload v1 is an nvstx-dcbor-v1
 map {1 `mode` (uint, `NodeMode` code), 2 `development_epoch` (uint ≥ 1), 3 `actor_uid` (uint), 4 `actor_tty` (optional
-tstr, printable ASCII, ≤ 64)}. An unknown key or `payload_version` is a typed refusal. The CDDL rule is
+tstr, printable ASCII, 1..64 bytes)}. An unknown key or `payload_version` is a typed refusal. The CDDL rule is
 `devmode-transition-v1` in `host-journal-dep.v1.cddl`, and the vectors come from
 `tools/fixture-ref/devmode_record_ref.py`. It is written in ONE `LocalOnly` batch with the `0x8013` floor advance and
 the audit record.
@@ -2723,12 +2723,8 @@ consistent state is caught remotely, by three things:
 - the `prod` decisions revoked at entry;
 - the role keys destroyed at entry.
 
-**Interim (0.31, until the DEP `0x8050` codec).** [PROPOSED]
-- A floor reader that cannot decode a `0x8050` frame's `payload_version` latches management-only *damaged*. Today that
-  is any version, since no codec exists.
-- That state is never `Production`, never a reset, and carries no ID code.
-- The journal itself stays writable for the other stores.
-- The PR that adds the DEP codec replaces this rule.
+The 0x8050 DevelopmentModeRecord payload v1 codec is `nv_stx_config::devmode_record` (on main since #1027); the
+payload v1 paragraph above is the rule, and no interim encoding remains.
 
 ```rust
 // services/nv-stx-agent/src/devmode.rs (sketch; journal record 0x8050; schemas/records/dep/devmode.v1.schema.json)
