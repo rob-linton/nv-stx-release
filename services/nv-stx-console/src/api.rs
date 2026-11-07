@@ -739,6 +739,12 @@ async fn route<S: AsyncRead + Unpin>(
         .and_then(|r| r.strip_prefix('/'))
         .and_then(|r| r.strip_suffix(dev::OS_ACTIONS_SUFFIX))
         .filter(|n| !n.is_empty() && !n.contains('/'));
+    let dev_start = head
+        .target
+        .strip_prefix(dev::DEV_SESSIONS_PATH)
+        .and_then(|r| r.strip_prefix('/'))
+        .and_then(|r| r.strip_suffix(dev::START_SUFFIX))
+        .filter(|n| !n.is_empty() && !n.contains('/'));
     let dev_build = dev::build_path(&head.target);
     let dev_artifact = dev::artifact_path(&head.target);
     let dev_bundle = dev::bundle_path(&head.target);
@@ -885,6 +891,10 @@ async fn route<S: AsyncRead + Unpin>(
         ("POST", dev::DEV_SESSIONS_PATH) => dev::create(&body, &session, console).await,
         ("GET", dev::DEV_SESSIONS_PATH) => dev::list(console),
         ("GET", _) if dev_session.is_some() => dev::get(dev_session.unwrap_or_default(), console),
+        // T6b: D/start pins each card's epoch from its live HELLO
+        ("POST", _) if dev_start.is_some() => {
+            dev::start(dev_start.unwrap_or_default(), &session, console).await
+        }
         // the D/core-bootstraps routes (SEAM-23 §3.20 "Bootstrap record")
         (method, _) if dev_core_bootstrap.is_some() => match (method, dev_core_bootstrap) {
             ("POST", Some((ds, None))) => {

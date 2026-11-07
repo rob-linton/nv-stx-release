@@ -556,7 +556,7 @@ pub struct AuditDetails {
     /// The member.
     #[prost(
         oneof = "audit_details::Details",
-        tags = "131073, 458754, 458755, 458758, 458759, 458760, 458761, 720897, 720898, 720899, 720900, 720907, 786433, 786434, 983041"
+        tags = "131073, 458754, 458755, 458758, 458759, 458760, 458761, 720897, 720898, 720899, 720900, 720907, 720909, 786433, 786434, 983041"
     )]
     pub details: Option<audit_details::Details>,
 }
@@ -603,6 +603,9 @@ pub mod audit_details {
         /// 0x000B000B `con.desired_state.updated` (SEAM-23; WP-D1-01 T5).
         #[prost(message, tag = "720907")]
         ConDesiredStateUpdated(super::ConDesiredStateUpdated),
+        /// 0x000B000D `con.dev_session.invalidated` (SEAM-23; WP-D1-01 T6b).
+        #[prost(message, tag = "720909")]
+        ConDevSessionInvalidated(super::ConDevSessionInvalidated),
         /// 0x000C0001 `tel.audit.reserve_tier_changed` (SEAM-18).
         #[prost(message, tag = "786433")]
         TelAuditReserveTierChanged(super::TelAuditReserveTierChanged),
@@ -876,6 +879,23 @@ pub struct ConDesiredStateUpdated {
     /// At least 1 and greater than `from_revision`.
     #[prost(uint64, tag = "2")]
     pub to_revision: u64,
+}
+
+/// `ConDevSessionInvalidated` (SEAM-23 §3.20.1): the card, its pin and what its HELLO showed.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ConDevSessionInvalidated {
+    /// 16 bytes, the card's `NodeId`.
+    #[prost(bytes = "vec", tag = "1")]
+    pub node_id: Vec<u8>,
+    /// At least 1: the session's pin for the card.
+    #[prost(uint64, tag = "2")]
+    pub pinned_epoch: u64,
+    /// At least 1: the HELLO's development epoch.
+    #[prost(uint64, tag = "3")]
+    pub observed_epoch: u64,
+    /// 0-4: the HELLO's mode code.
+    #[prost(uint32, tag = "4")]
+    pub observed_mode: u32,
 }
 
 /// `ConDelegationUpdated` (SEAM-23 §3.13; nv-stx3's ruling R-C3-8): never key material.

@@ -1825,3 +1825,326 @@ fn channel_a_slow_card_gets_the_admin_a_202_before_the_http_deadline() {
         );
     });
 }
+
+/// WP-D1-01 T6b: marks `node` delegated `dev` (the registry write T5b's PATCH makes once the card answers).
+fn delegate_dev(console: &Console, node: &NodeId) {
+    use crate::store::{Rec, RegisteredDevice};
+    let n = node.to_text();
+    console
+        .store()
+        .transact(|e| {
+            let d = e.device(&n).unwrap().clone();
+            Ok::<_, ()>((
+                vec![Rec::Device(RegisteredDevice {
+                    delegated_actions: vec!["observe".to_owned(), "dev".to_owned()],
+                    ..d
+                })],
+                (),
+            ))
+        })
+        .unwrap();
+}
+
+/// A JSON request over HTTP/1.1 with the administrator's session.
+fn admin_req(method: &str, path: &str, token: &str, body: &str) -> String {
+    format!(
+        "{method} {path} HTTP/1.1\r\nhost: localhost\r\nauthorization: Bearer {token}\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+/// Creates a development session over `card` as the bed's administrator; its `ds_…`.
+async fn dev_session(b: &Bed, card: &NodeId) -> String {
+    let body = serde_json::json!({
+        "cards": [card.to_text()],
+        "workspace": "ws-t6b",
+        "permitted_operations": ["dev.capabilities.get"],
+        "external_test_endpoints": ["https://s3.test.local:9000"],
+    })
+    .to_string();
+    let (st, body) = ask(
+        &b.http,
+        b.addr,
+        admin_req("POST", "/dev/v1/sessions", &b.token, &body),
+    )
+    .await
+    .unwrap();
+    assert_eq!(st, 201, "{body}");
+    serde_json::from_str::<serde_json::Value>(&body).unwrap()["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+/// `POST /dev/v1/sessions/{ds}/start`: the status and the body.
+async fn start_session(b: &Bed, ds: &str) -> (u16, String) {
+    ask(
+        &b.http,
+        b.addr,
+        admin_req(
+            "POST",
+            &format!("/dev/v1/sessions/{ds}/start"),
+            &b.token,
+            "",
+        ),
+    )
+    .await
+    .unwrap()
+}
+
+/// `GET /dev/v1/sessions/{ds}`.
+async fn session_view(b: &Bed, ds: &str) -> serde_json::Value {
+    let (st, body) = ask(
+        &b.http,
+        b.addr,
+        format!(
+            "GET /dev/v1/sessions/{ds} HTTP/1.1\r\nhost: localhost\r\nauthorization: Bearer {}\r\n\r\n",
+            b.token
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(st, 200, "{body}");
+    serde_json::from_str(&body).unwrap()
+}
+
+/// The C1 records of `kind`.
+fn records(b: &Bed, kind: &str) -> Vec<crate::store::tests::C1View> {
+    b.console
+        .store()
+        .read(crate::store::tests::c1_view)
+        .unwrap()
+        .into_iter()
+        .filter(|v| v.kind == kind)
+        .collect()
+}
+
+/// A HELLO of `card` offering `channel.dev` or not, in `mode` at development epoch `epoch`.
+fn dev_hello(card: &Card, b: &Bed, g: u64, dev: bool, mode: ModeCode, epoch: u64) -> Hello {
+    let mut h = hello(card, b.console_id, g, BINDING);
+    if dev {
+        h.features_supported = h.features_supported.with(feature::CHANNEL_DEV);
+    }
+    h.mode = mode;
+    h.development_epoch = NonZeroU64::new(epoch).unwrap();
+    h
+}
+
+/// Opens a session of `card` and completes the handshake with `h`; the open session.
+async fn connect(b: &Bed, card: &Card, g: u64, h: &Hello) -> Session {
+    let c = h2_client(&b.server_cert, card.certified(card.chain.clone()));
+    let (st, s, body) = open(&c, b.addr, &card.node, g).await.expect("h2 session");
+    assert_eq!(st, 200, "{body}");
+    let mut s = s.unwrap();
+    handshake(&mut s, h).await;
+    s
+}
+
+/// WP-D1-01 T6b, `POST /dev/v1/sessions/{ds}/start` (nv-stx3's rulings, 8 November 2026). DENY, each with nothing
+/// written (the session stays `created`, unpinned, and no `con.dev_session.started` record): no live channel
+/// `CON_CHANNEL_DISCONNECTED`; a live session without `channel.dev` `CON_ACTION_NOT_DELEGATED`; a live session with it
+/// in `Production` `CON_MODE_EPOCH_STALE`; another administrator's session the concealed 404. ALLOW: the owner's start
+/// with the card's current session in `Development` pins its epoch, turns `active` and writes one
+/// `con.dev_session.started` (action 23); a repeat answers it unchanged and writes no second record.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn dev_session_start_is_refused_on_each_code_and_allowed_when_all_pass() {
+    use crate::store::{DevSession, DevSessionState, Rec};
+    use nv_stx_types::id::{DevSessionId, PrincipalId};
+    rt().block_on(async {
+        let b = bed("chan-dev-start").await;
+        let g = 3;
+        let card = Card::new(&b.console, 0x48, g);
+        delegate_dev(&b.console, &card.node);
+        let ds = dev_session(&b, &card.node).await;
+        let unstarted = session_view(&b, &ds).await;
+        assert_eq!(unstarted["state"], "created");
+        let refused = |st: u16, body: &str, want: (u16, &str)| {
+            assert_eq!((st, detail_code(body).as_str()), want, "{body}");
+        };
+
+        // DENY: no live channel
+        let (st, body) = start_session(&b, &ds).await;
+        refused(st, &body, (504, "CON_CHANNEL_DISCONNECTED"));
+        assert_eq!(session_view(&b, &ds).await, unstarted);
+
+        // DENY: a live session without channel.dev (the card offers channel.core only)
+        let _s1 = connect(
+            &b,
+            &card,
+            g,
+            &dev_hello(&card, &b, g, false, ModeCode::Development, 5),
+        )
+        .await;
+        let (st, body) = start_session(&b, &ds).await;
+        refused(st, &body, (403, "CON_ACTION_NOT_DELEGATED"));
+        assert_eq!(session_view(&b, &ds).await, unstarted);
+
+        // DENY: channel.dev enabled, but the card's current session says Production
+        let _s2 = connect(
+            &b,
+            &card,
+            g,
+            &dev_hello(&card, &b, g, true, ModeCode::Production, 5),
+        )
+        .await;
+        let (st, body) = start_session(&b, &ds).await;
+        refused(st, &body, (409, "CON_MODE_EPOCH_STALE"));
+        assert_eq!(session_view(&b, &ds).await, unstarted);
+
+        // DENY: another administrator's session over the same card, otherwise startable (owner check first)
+        let other = DevSessionId::from_bytes([0x5b; 16]).unwrap().to_text();
+        let theirs = DevSession {
+            id: other.clone(),
+            created_by: PrincipalId::from_bytes([0x5a; 16]).unwrap().to_text(),
+            ..b.console
+                .store()
+                .read(|e| e.session(&ds).cloned())
+                .unwrap()
+                .unwrap()
+        };
+        b.console
+            .store()
+            .transact(|_| Ok::<_, ()>((vec![Rec::Session(theirs)], ())))
+            .unwrap();
+        let _s3 = connect(
+            &b,
+            &card,
+            g,
+            &dev_hello(&card, &b, g, true, ModeCode::Development, 5),
+        )
+        .await;
+        let (st, body) = start_session(&b, &other).await;
+        assert_eq!((st, detail_code(&body)), (404, String::new()), "{body}");
+        let (st, body) = start_session(&b, "ds_unknown").await;
+        assert_eq!((st, detail_code(&body)), (404, String::new()), "{body}");
+        assert_eq!(
+            b.console
+                .store()
+                .read(|e| e.session(&other).map(|x| x.state))
+                .unwrap(),
+            Some(DevSessionState::Created)
+        );
+        assert!(records(&b, "con.dev_session.started").is_empty());
+
+        // ALLOW: the owner's start pins epoch 5 from the current session's HELLO
+        let (st, body) = start_session(&b, &ds).await;
+        assert_eq!(st, 200, "{body}");
+        let started: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(started["state"], "active");
+        assert_eq!(
+            started["development_epochs"],
+            serde_json::json!([{"node_id": card.node.to_text(), "development_epoch": 5}])
+        );
+        assert_eq!(session_view(&b, &ds).await, started);
+        let r = records(&b, "con.dev_session.started");
+        assert_eq!(r.len(), 1);
+        let ds_bytes = DevSessionId::parse_text(&ds).unwrap();
+        assert_eq!(
+            (
+                r[0].action,
+                r[0].principal.is_some(),
+                r[0].node.as_deref(),
+                r[0].resource_kind.as_str(),
+                r[0].resource_id.as_slice(),
+                r[0].denied.as_deref(),
+            ),
+            (
+                crate::api::audit::ACTION_DEV_SESSIONS_START,
+                true,
+                None,
+                "development_session",
+                ds_bytes.as_bytes().as_slice(),
+                None
+            )
+        );
+
+        // a repeat answers the active session unchanged: no re-pin, no second record
+        let (st, body) = start_session(&b, &ds).await;
+        assert_eq!(st, 200, "{body}");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&body).unwrap(),
+            started
+        );
+        assert_eq!(records(&b, "con.dev_session.started").len(), 1);
+    });
+}
+
+/// WP-D1-01 T6b epoch fencing (SEAM-23 §3.20.1; nv-stx3's rulings, 8 November 2026). PRESERVE: a new HELLO at the
+/// pinned epoch in `Development` and a lost channel leave the session `active` with no record. DENY: a HELLO at
+/// another epoch invalidates it before the HELLO_ACK, with one `con.dev_session.invalidated` (system actor, action
+/// 24, details node / pinned / observed epoch / observed mode); a HELLO out of `Development` at the pinned epoch
+/// invalidates a session pinned there too.
+#[test]
+fn dev_session_fence_invalidates_on_an_epoch_change_and_keeps_the_session_on_the_same_epoch() {
+    use nv_stx_telemetry::audit::proto::audit_details::Details;
+    rt().block_on(async {
+        let b = bed("chan-dev-fence").await;
+        let g = 3;
+        let card = Card::new(&b.console, 0x49, g);
+        delegate_dev(&b.console, &card.node);
+        let at = |mode, epoch| dev_hello(&card, &b, g, true, mode, epoch);
+        let ds = dev_session(&b, &card.node).await;
+        let s = connect(&b, &card, g, &at(ModeCode::Development, 5)).await;
+        let (st, body) = start_session(&b, &ds).await;
+        assert_eq!(st, 200, "{body}");
+
+        // PRESERVE: a new session at the same epoch, then the channel lost
+        let s2 = connect(&b, &card, g, &at(ModeCode::Development, 5)).await;
+        assert_eq!(session_view(&b, &ds).await["state"], "active");
+        drop((s, s2));
+        await_state(&b.http, b.addr, &b.token, &card.node, "disconnected").await;
+        assert_eq!(session_view(&b, &ds).await["state"], "active");
+        assert!(records(&b, "con.dev_session.invalidated").is_empty());
+
+        // DENY: the card's HELLO says epoch 6; the session is invalidated by the time the HELLO_ACK arrives
+        let _s3 = connect(&b, &card, g, &at(ModeCode::Development, 6)).await;
+        assert_eq!(session_view(&b, &ds).await["state"], "invalidated");
+        let details = |v: &crate::store::tests::C1View| {
+            let Some(Details::ConDevSessionInvalidated(x)) =
+                v.event.details.as_ref().and_then(|d| d.details.clone())
+            else {
+                panic!("con.dev_session.invalidated without its details");
+            };
+            (
+                v.action,
+                v.principal.clone(),
+                v.resource_kind.clone(),
+                x.node_id,
+                x.pinned_epoch,
+                x.observed_epoch,
+                x.observed_mode,
+            )
+        };
+        let r = records(&b, "con.dev_session.invalidated");
+        assert_eq!(r.len(), 1);
+        assert_eq!(
+            details(&r[0]),
+            (
+                crate::api::audit::ACTION_DEV_SESSIONS_INVALIDATE,
+                None,
+                "development_session".to_owned(),
+                card.node.as_bytes().to_vec(),
+                5,
+                6,
+                2
+            )
+        );
+        // an invalidated session is dead: start is the concealed 404
+        let (st, _) = start_session(&b, &ds).await;
+        assert_eq!(st, 404);
+
+        // DENY: a session pinned at 6, then a HELLO in Production at 6
+        let ds2 = dev_session(&b, &card.node).await;
+        let (st, body) = start_session(&b, &ds2).await;
+        assert_eq!(st, 200, "{body}");
+        let _s4 = connect(&b, &card, g, &at(ModeCode::Production, 6)).await;
+        assert_eq!(session_view(&b, &ds2).await["state"], "invalidated");
+        let r = records(&b, "con.dev_session.invalidated");
+        assert_eq!(r.len(), 2);
+        assert_eq!(
+            (details(&r[1]).4, details(&r[1]).5, details(&r[1]).6),
+            (6, 6, 0)
+        );
+    });
+}

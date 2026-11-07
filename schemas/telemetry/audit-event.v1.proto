@@ -299,6 +299,7 @@ message AuditDetails {
     ConBindingRemoved con_binding_removed = 720899;                   // 0x000B0003, SEAM-23
     ConDelegationUpdated con_delegation_updated = 720900;             // 0x000B0004, SEAM-23
     ConDesiredStateUpdated con_desired_state_updated = 720907;        // 0x000B000B, SEAM-23
+    ConDevSessionInvalidated con_dev_session_invalidated = 720909;    // 0x000B000D, SEAM-23
     TelAuditReserveTierChanged tel_audit_reserve_tier_changed = 786433; // 0x000C0001, SEAM-18
     TelAuditRefusalCeilingReached tel_audit_refusal_ceiling_reached = 786434; // 0x000C0002, SEAM-18
     RpcRequestRejected rpc_request_rejected = 983041;                 // 0x000F0001, SEAM-08 (0.15)
@@ -429,6 +430,15 @@ message ConBindingRemoved {
 message ConDesiredStateUpdated {
   uint64 from_revision = 1;                     // the revision replaced; 0 = absent (first PUT); a revision is never 0
   uint64 to_revision = 2;                       // >= 1, > from_revision
+}
+
+// con.dev_session.invalidated: an accepted HELLO showed a pinned card at another epoch or out of development mode
+// (SEAM-23 §3.20.1; nv-stx3's ruling, 8 November 2026).
+message ConDevSessionInvalidated {
+  bytes node_id = 1;                            // 16 B, the card
+  uint64 pinned_epoch = 2;                      // >= 1, the session's pin for the card
+  uint64 observed_epoch = 3;                    // >= 1, the HELLO's development_epoch
+  uint32 observed_mode = 4;                     // 0-4, the HELLO's mode code (SEAM-23 §3.10.1 key 12)
 }
 
 // con.delegation.updated: the card applied a console's con.delegation.update, journalling 0x8021 keys 11 and 13 in the
