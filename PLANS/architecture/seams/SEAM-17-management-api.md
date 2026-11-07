@@ -2252,6 +2252,16 @@ SEAM-19 §3.21. They do not exist on `agent.mgmt.local`, any TCP listener, the c
 | `POST /local/v1/development/disable` | `agent.admin.local`, `SO_PEERCRED.uid == 0` | `{"reason": "<text ≤ 256>"}` | 202 + operation; `development_epoch` + 1 persisted at `Development → Disabling`, before fencing; on success `mode = production_ineligible` |
 | `GET /local/v1/development` | `agent.mgmt.local`, `node-root` (read-only) | none | `DevelopmentModeView` plus precondition evaluation and the mode history |
 
+[PROPOSED] Disable as built (#1056, lane nv-stx3):
+- The answer is 202 with the `DevelopmentModeView`. Its transition step names are SEAM-19 §3.21's six: `fence_roles`,
+  `stop_debug_attachments`, `revoke_development_capabilities`, `drain_transfers`, `detach_disposable_data` and
+  `mark_unsigned_ineligible`.
+- An upload completed under a stale (mode, epoch) is 409 `DEP_MODE_EPOCH_STALE`, with nothing staged.
+- The agent's `STATUS=` text reads "agent.mgmt serving (local password login at POST /v1/auth/sessions; any other
+  well-formed request without a valid session bearer is 401)".
+- Open item, not a rule (#1060): whether `DevelopmentModeView` gains `trust_domain` and `root_fingerprint`. Today the
+  development root's domain and fingerprint are only logged.
+
 [PROPOSED] Entry preconditions (SEAM-19 §3.21 checks them; this seam reports them), each named in
 `params.reasons[]` of a kind `state_conflict` (`MGT_MODE_ENTRY_REJECTED`) problem:
 

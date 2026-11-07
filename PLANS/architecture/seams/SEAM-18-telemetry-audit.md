@@ -460,6 +460,7 @@ First rows (WP-D0-05 S4c-1a; codes assigned in this order; SEAM-26 §3.20 alread
 | 0x000A0002 | `dev.mode.enable` (1.0) | node (J1) | A1 | none | SEAM-19 | ADMIN §9.5 L332-L336; `action` = SEAM-17 MGT audit_code 5 [PROPOSED] (S1.7/S1.8, #1027) |
 | 0x000A0003 | `dev.mode.disable` (1.0) | node (J1) | A1 | none | SEAM-19 | ADMIN §9.5 L336, L344; `action` = SEAM-17 MGT audit_code 6 [PROPOSED] (#1027) |
 | 0x000A0004 | `dev.mode.refused` (1.0) | node (J1) | A1 | none | SEAM-19 | ADMIN §9.5 L332; ADMIN §3 L106; `action` = MGT audit_code 5 or 6, and the record carries the route's code, or 1. One record per refusal, written before the answer, none on a persistence failure [PROPOSED] (#1027) |
+| 0x000A0005 | `dev.mode.ineligible` (1.0) | node (J1) | A1 | none | SEAM-19 | ADMIN §9.5 L344; `action` = SEAM-17 MGT audit_code 6, with the production mode stamp; written when the disable sequence persists `ProductionIneligible` (SEAM-19 §3.21) [PROPOSED] (#1056) |
 | 0x00010004 | `auz.peer.namespace_mismatch` (0.16) | infrastructure (S1, node scope; system-only, never a namespace or tenant stream) | A1, as 0x00010003 | `auz-audit-details.v1.proto#PeerNamespaceMismatch (owed)` | SEAM-14 | MVP §16 L1091; MVP §16 L1107; MVP §6 L448 (credential, endpoint binding and namespace service identity agree) |
 
 **Rows 0x00010003 and 0x00010004: details and dedupe (0.16)** [PROPOSED]. SEAM-14 owns both `details` messages
