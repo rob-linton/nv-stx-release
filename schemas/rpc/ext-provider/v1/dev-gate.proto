@@ -1,0 +1,30 @@
+// x-nv-stx-seam: SEAM-16
+// x-nv-stx-seam-version: 1.0
+//
+// nv-stx.dev-gate.v1 (WP-D1-07 slice 2): the development gate family, carried in nvpv/1 DISPATCH / DISPATCH_RESULT
+// bodies from a bed's nv-stx-storage (built with its bed feature `dev-gate`) to `nv-stx-plugin dev --serve`, which
+// runs the author's worker under the local development launch ("local development, never isolation evidence").
+// The DISPATCH method is the hook's SEAM-16 §3.9 code (put.admit's HookId code). One unary method per hook; no
+// host_methods, no session_secret, body_bound = max_body. Rust mirror: nv_stx_extension_api::provider_channel::dev_gate.
+// Field numbers are append-only.
+syntax = "proto3";
+
+package nvstx.ext.provider.devgate.v1;
+
+// One x-amz-meta-* pair: the name without its prefix, and the value.
+message MetadataEntry {
+  bytes name = 1;
+  bytes value = 2;
+}
+
+// DISPATCH body: the request's read-only metadata (no body handle, INV-EXT-32).
+message GateRequest {
+  bytes content_type = 1;                     // empty = none sent
+  repeated MetadataEntry user_metadata = 2;   // ascending by name
+}
+
+// DISPATCH_RESULT body. outcome: 1 continue, 2 deny, 3 restrict; any other value fails closed at the host.
+message GateReply {
+  uint32 outcome = 1;
+  string reason = 2;                          // deny reason or restriction, at most 256 bytes
+}

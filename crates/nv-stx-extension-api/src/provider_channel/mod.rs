@@ -9,6 +9,7 @@
 //! The 0.17 increment carries `HELLO`, `HELLO_ACK`, one `DISPATCH`/`DISPATCH_RESULT` at a time, `SESSION_ERROR` and
 //! `SHUTDOWN`. Every other §3.19.5 frame type is known and refused as `protocol_violation` (staged).
 
+pub mod dev_gate;
 pub mod frame;
 pub mod host;
 pub mod proto;

@@ -1,0 +1,34 @@
+[package]
+name = "nv-stx-dev-gate"
+description = "development gate provider, bed only: put.admit over nvpv/1 nv-stx.dev-gate.v1 to nv-stx-plugin dev --serve (SEAM-16)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+# HookDispatcher, GateOutcome, the nvpv/1 host session and the nv-stx.dev-gate.v1 bodies (SEAM-16 §3.19.5, §3.20.2)
+nv-stx-extension-api = { workspace = true }
+# RequestContext (the request's RequestId is the dispatch correlation)
+nv-stx-types = { workspace = true }
+# ReconcileRef for DispatchIds (SEAM-20)
+nv-stx-errors = { workspace = true }
+
+# Tests only: a real `nvpv/1` provider (`nvpv::serve`) on the other end of the socket, and this process's uid
+[dev-dependencies]
+nv-stx-provider-sdk = { workspace = true }
+rustix = { workspace = true, features = ["process"] }
+
+[lints]
+workspace = true
+
+[package.metadata.nv-stx]
+seams-owned    = []
+seams-consumed = ["SEAM-02", "SEAM-16", "SEAM-20"]
+layer          = "provider"
+role           = "provider"
+unsafe-policy  = "forbid"
+unsafe-modules = []
+targets        = ["card"]
+owner          = "processing"
+link-mode      = "static"

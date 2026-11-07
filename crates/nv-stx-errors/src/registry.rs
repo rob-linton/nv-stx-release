@@ -480,7 +480,8 @@ mod tests {
                 include_str!("../../../schemas/errors/fixtures/ext/codes.v1.json"),
                 "EXT_",
                 0x10,
-                5,
+                // 1-5, then EXT_HOOK_DENIED (6), WP-D1-07 slice 2
+                6,
             ),
             (
                 include_str!("../../../schemas/errors/fixtures/s3/codes.v1.json"),

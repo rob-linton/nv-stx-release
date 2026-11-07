@@ -50,7 +50,8 @@ nv-stx-plugin pack --dir <project> --target aarch64-unknown-linux-gnu --build-on
 nv-stx-plugin pack --dir <project> --target aarch64-unknown-linux-gnu --kernel-min <maj.min> --memory-bytes <n> \
 --cpu-milli <n> [--security-version <n>] [--license <spdx>] [--out <file.nvx>] [--force] [build flags]\n       \
 nv-stx-plugin test [--dir <project>] [--host-only]\n       \
-nv-stx-plugin dev --invoke <hook> [--dir <project>] [--meta <key>=<value>]... [--content-type <type>]";
+nv-stx-plugin dev --invoke <hook> [--dir <project>] [--meta <key>=<value>]... [--content-type <type>]\n       \
+nv-stx-plugin dev --serve <socket> [--dir <project>]";
 
 /// Parsed `pack` arguments.
 #[derive(Debug, PartialEq, Eq)]
@@ -584,7 +585,8 @@ fn main() -> ExitCode {
                 Err(f) => fail("test", f),
             }
         }
-        // WP-D1-07 slice 1: one gate on the project's worker, local development, never isolation evidence
+        // WP-D1-07 slice 1: one gate on the project's worker; slice 2: `--serve`, the bed's put.admit provider. Local
+        // development, never isolation evidence
         Some((verb, rest)) if verb == "dev" => {
             eprintln!(
                 "nv-stx-plugin dev: {}",
@@ -606,7 +608,7 @@ fn main() -> ExitCode {
         }
         _ => fail(
             "",
-            Failure::usage("the verbs are `new`, `pack`, `test` and `dev --invoke`"),
+            Failure::usage("the verbs are `new`, `pack`, `test` and `dev --invoke`/`dev --serve`"),
         ),
     }
 }

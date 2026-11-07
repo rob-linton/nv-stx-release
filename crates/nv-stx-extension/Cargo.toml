@@ -14,8 +14,9 @@ full = ["gate"]
 # (CT-EXT-95), because OD-WS-04 / OD-EXT-03 are not decided.
 cabi-prototype = ["dep:nv-stx-provider-abi", "dep:nv-stx-package", "dep:tracing", "dep:nv-stx-errors"]
 # `sandbox::local_dev` and `SpawnPlan::local_dev` (SEAM-16 §3.21 "Local development launch"; local development, never
-# isolation evidence): only nv-stx-plugin enables it, for `dev --invoke`; check-layers refuses it everywhere else
-local-launch = []
+# isolation evidence): only nv-stx-plugin enables it, for `dev --invoke` and `dev --serve` (the provider side of
+# `nvpv/1` for `nv-stx.dev-gate.v1`, through nv-stx-provider-sdk); check-layers refuses it everywhere else
+local-launch = ["dep:nv-stx-provider-sdk"]
 
 [dependencies]
 nv-stx-extension-api = { workspace = true }
@@ -29,6 +30,8 @@ aws-lc-rs = { workspace = true }
 # for SO_PASSCRED/SCM_CREDENTIALS, pidfd, waitid, rlimits and prctl (rustix; no new crate).
 libc = { workspace = true }
 rustix = { workspace = true, features = ["net", "process", "thread", "event", "stdio"] }
+# `local-launch` only: `nvpv::serve`, the provider side of `nv-stx.dev-gate.v1` that `nv-stx-plugin dev --serve` runs
+nv-stx-provider-sdk = { workspace = true, optional = true }
 # `cabi-prototype` only: the provider C ABI mirrors, and the SHA-256 of a provider library checked before dlopen
 nv-stx-provider-abi = { workspace = true, optional = true }
 nv-stx-package = { workspace = true, optional = true }

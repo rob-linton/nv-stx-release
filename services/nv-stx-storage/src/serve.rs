@@ -519,8 +519,8 @@ async fn start_and_serve(
     // GET engine and the store once the pool is open)
     #[cfg(feature = "bed-config-source")]
     let exec_host: Option<Arc<crate::exec::serve::ExecHost>> = match (&bed, ident.exec_service()) {
-        (Some(b), Some((service, digest))) => Some(Arc::new(
-            crate::exec::serve::ExecHost::new(
+        (Some(b), Some((service, digest))) => {
+            let host = crate::exec::serve::ExecHost::new(
                 b.meta.clone(),
                 b.source.clone(),
                 service,
@@ -529,8 +529,15 @@ async fn start_and_serve(
                 ident.audit_seal_key(),
             )
             .with_whole_digest_on(cfg.get_whole_digest_on.clone())
-            .with_inline_max(cfg.inline_max),
-        )),
+            .with_inline_max(cfg.inline_max);
+            // WP-D1-07 slice 2 (bed `dev-gate` builds): put.admit through `nv-stx-plugin dev --serve`
+            #[cfg(feature = "dev-gate")]
+            let host = match &cfg.dev_gate {
+                Some(g) => host.with_gate(Arc::new(nv_stx_dev_gate::DevGate::new(g.clone()))),
+                None => host,
+            };
+            Some(Arc::new(host))
+        }
         (Some(_), None) => {
             tracing::error!(
                 err.code = "ERR_INTERNAL",

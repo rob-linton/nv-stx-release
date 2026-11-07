@@ -1,11 +1,12 @@
 {
-  "description": "Hand-written golden values for the EXT domain (SEAM-20 §3.4 layout: domain 0x10 in bits 31-24, reserved bits 23-16 zero, ordinal in bits 15-0; ordinals in registration order, SEAM-16 0.7 and 0.17). Each value is \"<u32 hex> <kind> <default retry> <default effect>\" copied from the SEAM-20 §3.6 EXT rows (EXT_PACKAGE_REJECTED: validation_failed, no; EXT_CHECKS_NOT_IMPLEMENTED: unsupported_feature, no; EXT_PROVIDER_MISSING: plugin_missing, after_change; EXT_PROVIDER_UNAVAILABLE: provider_unavailable, backoff; EXT_EGRESS_REQUEST_INVALID: validation_failed, no, from the SEAM-16 owner's OD-EXT-22 ruling of 7 November 2026, its SEAM-20 §3.6 row following in the daily docs PR). The default effect is `none`: a step-8 refusal for the first two, and a refusal before any request reaches the provider for the last two (a raise site after a request was sent sets `unknown`, SEAM-16 §3.19.5); the fifth refuses before anything is sent. Independent of the generator and of schemas/errors/ext.v1.toml: crates/nv-stx-errors tests compare the generated registry with this file.",
+  "description": "Hand-written golden values for the EXT domain (SEAM-20 §3.4 layout: domain 0x10 in bits 31-24, reserved bits 23-16 zero, ordinal in bits 15-0; ordinals in registration order, SEAM-16 0.7 and 0.17). Each value is \"<u32 hex> <kind> <default retry> <default effect>\" copied from the SEAM-20 §3.6 EXT rows (EXT_PACKAGE_REJECTED: validation_failed, no; EXT_CHECKS_NOT_IMPLEMENTED: unsupported_feature, no; EXT_PROVIDER_MISSING: plugin_missing, after_change; EXT_PROVIDER_UNAVAILABLE: provider_unavailable, backoff; EXT_EGRESS_REQUEST_INVALID: validation_failed, no, from the SEAM-16 owner's OD-EXT-22 ruling of 7 November 2026, its SEAM-20 §3.6 row following in the daily docs PR; EXT_HOOK_DENIED: gate_rejected, no, from the SEAM-16 §6.1 row, WP-D1-07 slice 2, its SEAM-20 §3.6 row following in the daily docs PR). The default effect is `none`: a step-8 refusal for the first two, and a refusal before any request reaches the provider for the last two (a raise site after a request was sent sets `unknown`, SEAM-16 §3.19.5); the fifth refuses before anything is sent; the sixth refuses before anything is staged or accepted. Independent of the generator and of schemas/errors/ext.v1.toml: crates/nv-stx-errors tests compare the generated registry with this file.",
   "domain": "0x10",
   "codes": {
     "EXT_PACKAGE_REJECTED": "0x10000001 validation_failed no none",
     "EXT_CHECKS_NOT_IMPLEMENTED": "0x10000002 unsupported_feature no none",
     "EXT_PROVIDER_MISSING": "0x10000003 plugin_missing after_change none",
     "EXT_PROVIDER_UNAVAILABLE": "0x10000004 provider_unavailable backoff none",
-    "EXT_EGRESS_REQUEST_INVALID": "0x10000005 validation_failed no none"
+    "EXT_EGRESS_REQUEST_INVALID": "0x10000005 validation_failed no none",
+    "EXT_HOOK_DENIED": "0x10000006 gate_rejected no none"
   }
 }

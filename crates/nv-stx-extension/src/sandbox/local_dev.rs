@@ -73,6 +73,8 @@ pub struct LocalDevWorker {
     worker: SpawnedWorker,
     next_invocation: u64,
     reaped: bool,
+    /// The SHA-256 of the executed bytes: the pinned and launched digest, and `dev --serve`'s `HELLO` release digest.
+    digest: [u8; 32],
 }
 
 impl Drop for LocalDevWorker {
@@ -165,6 +167,7 @@ pub fn launch(exe: &Path, scratch: &Path) -> Result<LocalDevWorker, LaunchError>
             worker,
             next_invocation: 1,
             reaped: false,
+            digest,
         }),
         Err(e) => {
             // SEAM-16 INV-EXT-18: a worker that fails HELLO is killed, never served
@@ -179,6 +182,11 @@ impl LocalDevWorker {
     /// The worker's pid (diagnostics only: signals and waits go through the pidfd).
     pub fn pid(&self) -> i32 {
         self.worker.pid()
+    }
+
+    /// The SHA-256 of the bytes the worker was executed from.
+    pub fn digest(&self) -> [u8; 32] {
+        self.digest
     }
 
     /// Runs one metadata gate `hook` on `user_metadata` and `content_type` within `deadline`. An `Err` is a gate
@@ -225,6 +233,60 @@ impl LocalDevWorker {
         self.reaped = exit.is_ok();
         exit
     }
+}
+
+/// How a `dev --serve` session ended, and why one failed (the provider SDK's own types).
+#[cfg(feature = "local-launch")]
+pub use nv_stx_provider_sdk::nvpv::{ServeEnd, ServeError};
+
+/// The deadline one served gate gives the worker.
+#[cfg(feature = "local-launch")]
+pub const SERVE_INVOKE_DEADLINE: Duration = Duration::from_secs(2);
+
+/// The account [`serve_dev_gate`] serves as and requires of its host: this process's real uid.
+#[cfg(feature = "local-launch")]
+pub fn serve_uid() -> u32 {
+    rustix::process::getuid().as_raw()
+}
+
+/// Serves one `nvpv/1` host session of `nv-stx.dev-gate.v1` on `stream` (a bed's nv-stx-storage built with its
+/// `dev-gate` feature): each `DISPATCH` names a metadata hook by its §3.9 code, and its answer is `worker`'s outcome.
+/// The `HELLO` offers only that family, with the worker's executed digest as the release digest the host pins. The
+/// host must run as this process's own user (`SO_PEERCRED`). Any failure to answer (an unknown hook, metadata that is
+/// not UTF-8, a worker that errs, times out or died) is the registered `EXT_PROVIDER_UNAVAILABLE`, so the host's gate
+/// fails closed, never open (SEAM-16 INV-EXT-18).
+#[cfg(feature = "local-launch")]
+pub fn serve_dev_gate(
+    stream: &mut std::os::unix::net::UnixStream,
+    worker: &mut LocalDevWorker,
+) -> Result<ServeEnd, ServeError> {
+    use nv_stx_extension_api::provider_channel::dev_gate;
+    const UNAVAILABLE: &str = "EXT_PROVIDER_UNAVAILABLE";
+    let hello = nv_stx_provider_sdk::nvpv::ProviderHello {
+        release_digest: worker.digest,
+        families: vec![(
+            dev_gate::FAMILY.to_owned(),
+            dev_gate::MAJOR,
+            dev_gate::MINOR,
+        )],
+        service_identity_ref: "local-dev".to_owned(),
+    };
+    let me = serve_uid();
+    nv_stx_provider_sdk::nvpv::serve(stream, &hello, Some(me), |_family, method, body| {
+        let hook = HookId::from_code(method).ok_or(UNAVAILABLE)?;
+        let req = dev_gate::decode_request(body).map_err(|_| UNAVAILABLE)?;
+        let content_type = String::from_utf8(req.content_type).map_err(|_| UNAVAILABLE)?;
+        let mut metadata = BTreeMap::new();
+        for e in req.user_metadata {
+            let name = String::from_utf8(e.name).map_err(|_| UNAVAILABLE)?;
+            let value = String::from_utf8(e.value).map_err(|_| UNAVAILABLE)?;
+            metadata.insert(name, value);
+        }
+        let outcome = worker
+            .invoke(hook, metadata, &content_type, SERVE_INVOKE_DEADLINE)
+            .map_err(|_| UNAVAILABLE)?;
+        dev_gate::encode_reply(&outcome).map_err(|_| UNAVAILABLE)
+    })
 }
 
 fn sha256(bytes: &[u8]) -> [u8; 32] {

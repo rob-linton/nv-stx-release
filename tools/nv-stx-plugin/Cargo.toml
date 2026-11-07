@@ -33,6 +33,9 @@ nv-stx-testkit = { workspace = true }
 # the one `nvwk` version (nv-stx-extension-api::nvwk, SEAM-16 §3.4.2): tests hold `pack`'s abi.worker_rpc and
 # `check`'s accepted sdk-abi to it; a dev edge only, since SEAM-01 §3.6 lists no nv-stx-plugin → extension-api linkage
 nv-stx-extension-api = { workspace = true }
+# tests/dev_serve.rs: the bed storage's development gate client against the real `dev --serve` (WP-D1-07 slice 2); a
+# dev edge only, never linked into the tool
+nv-stx-dev-gate = { workspace = true }
 
 [lints]
 workspace = true
