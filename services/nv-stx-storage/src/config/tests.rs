@@ -794,6 +794,33 @@ fn pilot_the_bed_build_takes_the_inline_threshold() {
     assert_eq!(refused(v).rule(), "DEP_CONFIG_INVALID");
 }
 
+/// D36 lane fan-out (PILOT, XO 7 November 2026): a `bed-config-source` build takes
+/// `[metadata] bed_small_record_lanes`, 1 to 8; absent is 1. DENY: 0 and 9 are refused (exit 78), never clamped.
+#[cfg(feature = "bed-config-source")]
+#[test]
+fn pilot_the_bed_build_takes_the_small_record_lane_count() {
+    for n in [1u8, 2, 8] {
+        let mut v = values("lanes");
+        v["metadata"]["bed_small_record_lanes"] = json!(n);
+        assert_eq!(
+            parse_t(&file(v, ROLE)).expect("valid").small_record_lanes,
+            n
+        );
+    }
+    assert_eq!(
+        parse_t(&file(values("lanes-absent"), ROLE))
+            .expect("valid")
+            .small_record_lanes,
+        1,
+        "absent: one lane per key"
+    );
+    for n in [0u8, 9] {
+        let mut v = values("lanes-bad");
+        v["metadata"]["bed_small_record_lanes"] = json!(n);
+        assert_eq!(refused(v).rule(), "DEP_CONFIG_INVALID", "{n}");
+    }
+}
+
 /// Q8, condition (1), PRESERVE half at the parser: a `bed-config-source` build takes `[metadata] bed_source` as an
 /// absolute path, and its absence builds no META host (`None`). DENY: a relative path and a `..` component.
 #[cfg(feature = "bed-config-source")]

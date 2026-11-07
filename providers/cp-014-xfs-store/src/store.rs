@@ -98,7 +98,18 @@ struct LaneKey {
     profile: Vec<u8>,
     /// (0.14) `Some` for a stream lane: the stream's own segments (§3.7 "Stream lanes").
     stream: Option<[u8; 16]>,
+    /// D36 lane fan-out: which of the key's [`XfsStore::with_small_record_lanes`] lanes; always 0 for a stream lane,
+    /// for a batch with a record over [`FANOUT_MAX_PAYLOAD`], and with one lane (the default).
+    slot: u8,
 }
+
+/// D36 lane fan-out: the largest payload a batch may carry and still be spread over a key's lanes. Its span stays well
+/// inside zero-ahead's [`crate::zero_ahead::ZERO_AHEAD_MAX_SPAN`], so a fanned-out lane is one that writes on
+/// pre-zeroed space (an appending lane gains nothing from fan-out: each appending `fdatasync` commits the journal).
+pub const FANOUT_MAX_PAYLOAD: usize = 1 << 20;
+
+/// The most lanes per key [`XfsStore::with_small_record_lanes`] takes.
+pub const MAX_SMALL_RECORD_LANES: u8 = 8;
 
 /// (0.14) A segment this store opened for a stream: the only segments `release_stream` may reclaim.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -119,6 +130,10 @@ pub struct XfsStore {
     lanes: Mutex<HashMap<LaneKey, Arc<Mutex<Lane>>>>,
     /// (0.14) Per stream (its staging lease), every segment opened for it, until `release_stream`.
     streams: Mutex<HashMap<[u8; 16], Vec<StreamSegment>>>,
+    /// D36 lane fan-out: lanes per key for small-record batches (1: no fan-out).
+    small_record_lanes: u8,
+    /// Round-robin over those lanes.
+    next_slot: AtomicU64,
 }
 
 fn mismatch() -> NvStxError {
@@ -165,7 +180,19 @@ impl XfsStore {
             next_generation,
             lanes: Mutex::new(HashMap::new()),
             streams: Mutex::new(HashMap::new()),
+            small_record_lanes: 1,
+            next_slot: AtomicU64::new(0),
         }
+    }
+
+    /// D36 lane fan-out: spreads each key's small-record batches (every payload at most [`FANOUT_MAX_PAYLOAD`], no
+    /// stream) over `n` lanes in turn, each its own segment with its own zero-ahead and `fdatasync`. The default, 1,
+    /// keeps one lane per key; `n` is clamped to 1..=[`MAX_SMALL_RECORD_LANES`]. Large-record and stream batches always
+    /// use the key's first lane.
+    #[must_use]
+    pub fn with_small_record_lanes(mut self, n: u8) -> Self {
+        self.small_record_lanes = n.clamp(1, MAX_SMALL_RECORD_LANES);
+        self
     }
 
     pub fn config(&self) -> &XfsStoreConfig {
@@ -332,10 +359,30 @@ impl XfsStore {
                 lane_class: batch.lane.code(),
                 profile: lane_profile(profile_of(r.tlvs)?),
                 stream,
+                slot: 0,
             };
             match groups.iter_mut().find(|(k, _)| *k == key) {
                 Some((_, v)) => v.push(i),
                 None => groups.push((key, vec![i])),
+            }
+        }
+        // D36 lane fan-out: a small-record group takes the next of its key's lanes; its records stay together, so one
+        // group is still one append and one sync
+        if self.small_record_lanes > 1 && stream.is_none() {
+            for (key, idx) in &mut groups {
+                let small = idx.iter().all(|&i| {
+                    batch
+                        .records
+                        .get(i)
+                        .is_some_and(|r| r.payload.len() <= FANOUT_MAX_PAYLOAD)
+                });
+                if small {
+                    let n = self.next_slot.fetch_add(1, Ordering::Relaxed);
+                    key.slot = n
+                        .checked_rem(u64::from(self.small_record_lanes))
+                        .and_then(|s| u8::try_from(s).ok())
+                        .unwrap_or(0);
+                }
             }
         }
         let mut out: Vec<(usize, DurabilityReceipt)> = Vec::with_capacity(batch.records.len());
