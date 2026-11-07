@@ -80,12 +80,14 @@ impl Write for Log {
     }
 }
 
-/// `f`'s result and every line it logged.
+/// `f`'s result and every line it logged, as plain text: colour is off, because a workspace build with
+/// `--all-features` unifies tracing-subscriber's `ansi` feature on and the escape codes would split `by="cp-013"`.
 fn logged<T>(f: impl FnOnce() -> T) -> (T, String) {
     let log = Log::default();
     let w = log.clone();
     let sub = tracing_subscriber::fmt()
         .with_writer(move || w.clone())
+        .with_ansi(false)
         .with_max_level(tracing::Level::INFO)
         .finish();
     let out = tracing::subscriber::with_default(sub, f);
