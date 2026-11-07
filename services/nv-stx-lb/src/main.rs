@@ -679,6 +679,7 @@ impl FrontInputs {
                 meters,
                 _spool: spool,
             },
+            warns: &pipeline::warn_gate::PRE_AUTH,
             #[cfg(test)]
             probe: pipeline::Probe::default(),
         }
