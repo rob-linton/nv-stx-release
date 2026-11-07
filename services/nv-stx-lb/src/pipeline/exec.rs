@@ -340,11 +340,33 @@ pub(crate) enum Window {
 }
 
 impl Window {
-    fn as_slice(&self) -> &[u8] {
+    /// The window's bytes: a relay slot's are held as a read for as long as the view lives (the lb cannot clear the
+    /// slot under it, nv-stx4's review M4).
+    fn bytes(&self) -> WindowBytes<'_> {
         match self {
-            Window::Owned(v) => v,
-            Window::Frame { body, at } => body.get(at.clone()).unwrap_or_default(),
-            Window::Slot { relay, slot, len } => relay.bytes(*slot, *len),
+            Window::Owned(v) => WindowBytes::Plain(v),
+            Window::Frame { body, at } => {
+                WindowBytes::Plain(body.get(at.clone()).unwrap_or_default())
+            }
+            Window::Slot { relay, slot, len } => relay
+                .bytes(*slot, *len)
+                .map_or(WindowBytes::Plain(&[]), WindowBytes::Slot),
+        }
+    }
+}
+
+/// A [`Window`]'s bytes while they are written.
+enum WindowBytes<'a> {
+    Plain(&'a [u8]),
+    Slot(nv_stx_transport::local_ipc::relay::SlotRead<'a>),
+}
+
+impl core::ops::Deref for WindowBytes<'_> {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        match self {
+            WindowBytes::Plain(b) => b,
+            WindowBytes::Slot(r) => r,
         }
     }
 }
@@ -428,7 +450,10 @@ impl<'w, W: AsyncWrite + Unpin> GetOut<'w, W> {
     /// granted again only then).
     async fn window(&mut self, bytes: impl Into<Window>) -> std::io::Result<Option<Window>> {
         match self.held.replace(bytes.into()) {
-            Some(prev) => self.write(prev.as_slice()).await.map(|()| Some(prev)),
+            Some(prev) => {
+                let written = self.write(&prev.bytes()).await;
+                written.map(|()| Some(prev))
+            }
             None => Ok(None),
         }
     }
@@ -456,8 +481,8 @@ impl<'w, W: AsyncWrite + Unpin> GetOut<'w, W> {
     /// Storage's `Completed` was accepted: the held window, then the flush.
     async fn finish(&mut self) -> std::io::Result<()> {
         let last = self.held.take();
-        self.write(last.as_ref().map_or(&[][..], Window::as_slice))
-            .await?;
+        let bytes = last.as_ref().map(Window::bytes);
+        self.write(bytes.as_deref().unwrap_or_default()).await?;
         tokio::time::timeout(self.idle, self.out.flush())
             .await
             .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))?
@@ -1289,7 +1314,11 @@ impl ExecClient {
                                 );
                                 internal("a relay post outside its grant")
                             })?;
-                            check_window_bytes(&w, s.bytes(slot, len), self.peer.hop)?;
+                            check_window_bytes(
+                                &w,
+                                s.bytes(slot, len).as_deref().unwrap_or_default(),
+                                self.peer.hop,
+                            )?;
                             last_seq = w.seq;
                             op.on_window_posted(&w).map_err(|e| {
                                 // the rule and the window, once per session (the bench found storage posting a wrong `len`)

@@ -2541,8 +2541,8 @@ mod tests {
         assert_eq!(relay_window(&mut io, &mut grants, 0, 0, &a, 11), Ok(()));
         assert_eq!(relay_window(&mut io, &mut grants, 1, 1000, &b, 12), Ok(()));
         // the lb's own mapping reads what storage wrote, slot by slot
-        assert_eq!(pool.read(2, 1000), Some(&a[..]));
-        assert_eq!(pool.read(0, 300), Some(&b[..]));
+        assert_eq!(pool.read(2, 1000).as_deref(), Some(&a[..]));
+        assert_eq!(pool.read(0, 300).as_deref(), Some(&b[..]));
         let refs: Vec<_> = io
             .posted
             .iter()
