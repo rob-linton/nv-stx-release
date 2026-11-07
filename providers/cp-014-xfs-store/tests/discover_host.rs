@@ -15,9 +15,10 @@ use std::path::{Path, PathBuf};
 
 use nv_stx_cp_014_xfs_store::discovery::sysfs::{read_disks, read_software_devices};
 use nv_stx_cp_014_xfs_store::discovery::{HostRoots, discover_host, read_mountinfo};
+use nv_stx_cp_014_xfs_store::lifecycle::{AttachmentWarn, check_attachment};
 use nv_stx_cp_014_xfs_store::probe::ProbeError;
 use nv_stx_encoded_store::pool::{
-    Attachment, DescriptorPresence, Exclusion, FabricTransport, Qualification, ReportedUuid,
+    Attachment, AttachmentClass, DescriptorPresence, FabricTransport, Qualification, ReportedUuid,
     UuidSource,
 };
 use nv_stx_errors::NvStxError;
@@ -294,14 +295,11 @@ fn ct_pf_32_unit_loop_mount_is_skipped_and_the_real_disk_is_discovered() {
     assert!(discover_host(&h.roots(), [7; 16]).is_err());
 }
 
-/// An EBS volume (b1's sysfs shape: a plain namespace under a PCIe controller, transport `pcie`, model padded with
-/// spaces) is never `dpu-pcie`: it is `unknown`, unqualified, and excluded as a network block device.
-#[test]
-fn ct_pf_32_unit_ebs_nvme_is_not_dpu_pcie_and_is_excluded() {
-    let h = Host::with(
-        "ebs",
-        Data::Pcie("Amazon Elastic Block Store              \n"),
-    );
+/// An EC2 NVMe data disk in b1's sysfs shape (a plain namespace under a PCIe controller, transport `pcie`, the model
+/// padded with spaces) is `unknown`, never `dpu-pcie`, and is not excluded: the §8a check opens it with the
+/// attachment-unknown warning, whatever class the pool row declares, so EC2 beds still adopt their pools.
+fn ec2_disk_adopts(name: &str, model: &'static str) {
+    let h = Host::with(name, Data::Pcie(model));
     h.mountinfo("");
     h.udev();
     h.healthy();
@@ -309,10 +307,28 @@ fn ct_pf_32_unit_ebs_nvme_is_not_dpu_pcie_and_is_excluded() {
     assert_eq!(rs.len(), 1, "{rs:?}");
     assert_eq!(rs[0].attachment, Attachment::Unknown);
     assert_eq!(rs[0].qualification, Qualification::Unqualified);
-    assert_eq!(rs[0].excluded, Some(Exclusion::NetworkBlockDevice));
+    assert_eq!(rs[0].excluded, None);
+    for row in [AttachmentClass::DpuPcie, AttachmentClass::Unknown] {
+        assert_eq!(
+            check_attachment(row, &h.mnt, &rs),
+            Ok((Attachment::Unknown, Some(AttachmentWarn::AttachmentUnknown))),
+            "row {row:?}"
+        );
+    }
 }
 
-/// The paired positive: a true PCIe NVMe (a non-Amazon model, same layout) keeps `dpu-pcie` and is not excluded.
+#[test]
+fn ct_pf_32_unit_ebs_nvme_is_unknown_and_adopts() {
+    ec2_disk_adopts("ebs", "Amazon Elastic Block Store              \n");
+}
+
+#[test]
+fn ct_pf_32_unit_instance_store_nvme_is_unknown_and_adopts() {
+    ec2_disk_adopts("istore", "Amazon EC2 NVMe Instance Storage        \n");
+}
+
+/// The paired positive: a true PCIe NVMe (a non-Amazon model, same layout) keeps `dpu-pcie` and opens without a
+/// warning.
 #[test]
 fn ct_pf_32_unit_true_pcie_nvme_keeps_dpu_pcie() {
     let h = Host::with(
@@ -327,4 +343,8 @@ fn ct_pf_32_unit_true_pcie_nvme_keeps_dpu_pcie() {
     assert_eq!(rs[0].attachment, Attachment::DpuPcie);
     assert_eq!(rs[0].qualification, Qualification::Unqualified);
     assert_eq!(rs[0].excluded, None);
+    assert_eq!(
+        check_attachment(AttachmentClass::DpuPcie, &h.mnt, &rs),
+        Ok((Attachment::DpuPcie, None))
+    );
 }

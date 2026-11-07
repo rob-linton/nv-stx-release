@@ -213,28 +213,14 @@ pub fn read_mountinfo(path: &Path) -> Result<Vec<MountEntry>, NvStxError> {
     parse_mountinfo(&text)
 }
 
-/// The NVMe model string of an Amazon EBS volume, as sysfs reports it (trailing padding trimmed). Read on the x86
-/// bed host b1 (an EC2 instance) on 7 November 2026: transport `pcie`, model `Amazon Elastic Block Store`.
-pub const EBS_MODEL: &str = "Amazon Elastic Block Store";
-/// Every NVMe device an EC2 instance presents (EBS and instance store) has a model beginning with this.
+/// Every NVMe device an EC2 instance presents has a model beginning with this: EBS (`Amazon Elastic Block Store`,
+/// read on the x86 bed host b1 on 7 November 2026 with transport `pcie`) and instance store (`Amazon EC2 NVMe
+/// Instance Storage`, read on i4i.2xlarge and i8g.2xlarge on 1 November 2026, `schemas/config/presets/
+/// ec2-generic-host.v1.toml`).
 pub const AMAZON_MODEL_PREFIX: &str = "Amazon ";
-
-/// True when the disk is an Amazon EBS volume: network block storage behind an NVMe PCIe front end.
-pub fn is_network_block_device(disk: &BlockDeviceFacts) -> bool {
-    disk.nvme_model.as_deref() == Some(EBS_MODEL)
-}
 
 /// Classifies a disk's attachment from its NVMe controller `transport` attribute (§3.2 step 3 table, 0.4).
 pub fn classify_attachment(disk: &BlockDeviceFacts) -> Attachment {
-    // SEAM-04 INV-PF-42 OD-PF-23: an EC2 NVMe device (EBS or instance store) reads `pcie` but is never on a
-    // DPU-reachable hierarchy, so it is never DPU-owned; the generic-host `host-pcie` class is D35 item 2
-    if disk
-        .nvme_model
-        .as_deref()
-        .is_some_and(|m| m.starts_with(AMAZON_MODEL_PREFIX))
-    {
-        return Attachment::Unknown;
-    }
     let Some(raw) = disk.nvme_transport.as_deref() else {
         // a non-NVMe device stays unknown until the HBA probe is qualified in M0
         return Attachment::Unknown;
@@ -244,6 +230,18 @@ pub fn classify_attachment(disk: &BlockDeviceFacts) -> Attachment {
     // unknown, so no unrecognised string can reach production
     let host = |transport| Attachment::HostExported { transport };
     match value {
+        // SEAM-04 INV-PF-42 OD-PF-23: an EC2 NVMe device (EBS or instance store) reads `pcie` but is not on a
+        // DPU-reachable hierarchy, so it is `unknown`, never DPU-owned. Unknown still opens a development-only pool
+        // with the attachment-unknown warning (§8a), so EC2 beds keep their pools. A non-EC2 generic host's NVMe
+        // still reads `dpu-pcie` until discovery takes the deployment profile (`host-pcie`, D35 item 2)
+        "pcie"
+            if disk
+                .nvme_model
+                .as_deref()
+                .is_some_and(|m| m.starts_with(AMAZON_MODEL_PREFIX)) =>
+        {
+            Attachment::Unknown
+        }
         "pcie" => Attachment::DpuPcie,
         "rdma" => host(FabricTransport::Rdma),
         "tcp" => host(FabricTransport::Tcp),
@@ -366,14 +364,7 @@ pub fn discover(facts: &HostFacts) -> Result<Vec<StorageDiscovery>, NvStxError> 
             descriptor: probe.descriptor,
             occupied: probe.occupied,
             qualification: attachment.discovery_qualification(),
-            excluded: if os.contains(&disk.name) {
-                Some(Exclusion::RootOrOsState)
-            } else if is_network_block_device(disk) {
-                // SEAM-04 INV-PF-42 OD-PF-23: EBS is network block storage; it is never a candidate for a pool
-                Some(Exclusion::NetworkBlockDevice)
-            } else {
-                None
-            },
+            excluded: os.contains(&disk.name).then_some(Exclusion::RootOrOsState),
         });
     }
     Ok(out)
@@ -442,15 +433,23 @@ mod tests {
             },
             media_class: MediaClass::Nvme,
         };
-        let ebs = d(Some(EBS_MODEL));
-        assert_eq!(classify_attachment(&ebs), Attachment::Unknown);
-        assert!(is_network_block_device(&ebs));
-        let store = d(Some("Amazon EC2 NVMe Instance Storage"));
-        assert_eq!(classify_attachment(&store), Attachment::Unknown);
-        assert!(!is_network_block_device(&store));
+        for ec2 in [
+            "Amazon Elastic Block Store",
+            "Amazon EC2 NVMe Instance Storage",
+        ] {
+            assert_eq!(classify_attachment(&d(Some(ec2))), Attachment::Unknown);
+        }
         for local in [None, Some("SAMSUNG MZQL2960HCJR-00A07")] {
             assert_eq!(classify_attachment(&d(local)), Attachment::DpuPcie);
-            assert!(!is_network_block_device(&d(local)));
         }
+        // the model rule applies to `pcie` only: a fabric path keeps its host-exported label
+        let mut fabric = d(Some("Amazon Elastic Block Store"));
+        fabric.nvme_transport = Some("rdma\n".into());
+        assert_eq!(
+            classify_attachment(&fabric),
+            Attachment::HostExported {
+                transport: FabricTransport::Rdma
+            }
+        );
     }
 }
