@@ -118,6 +118,10 @@ pub(crate) struct ClaimHost {
     /// node.toml's label and `[topology]` tags behind `GET /v1/system/nodes/{node_id}/topology` (SEAM-11 §3.6); `None`
     /// until attached, and the route answers 503, never invented tags.
     pub(crate) topology: Option<NodeTopologySource>,
+    /// node.toml's `[resources]` with its defaults applied, the preset and budgets this agent applies, behind
+    /// `GET /v1/system/nodes/{node_id}/resource-policy` (SEAM-19 §3.10); `None` until attached, and the route answers
+    /// 503, never invented values.
+    pub(crate) resource_policy: Option<nv_stx_config::bootstrap::Resources>,
     /// The development-mode state machine behind `GET /local/v1/development`; `None` when it could not be opened.
     pub(crate) devmode: Option<Arc<crate::devmode::DevMode>>,
     /// The console-binding store behind `POST /v1/system/console-bindings`; `None` when it could not be opened.
@@ -232,6 +236,7 @@ impl ClaimHost {
                 footprint: None,
                 ownership: None,
                 topology: None,
+                resource_policy: None,
                 devmode: None,
                 console: None,
                 origin: Instant::now(),
@@ -301,6 +306,16 @@ impl ClaimHost {
     /// The host with node.toml's label and `[topology]` tags and the build's deployment profile (SEAM-11 §3.6).
     pub(crate) fn with_topology(mut self, topology: Option<NodeTopologySource>) -> Self {
         self.topology = topology;
+        self
+    }
+
+    /// The host with node.toml's effective `[resources]` (SEAM-19 §3.10): the preset and the two budgets after the
+    /// parser's defaults.
+    pub(crate) fn with_resource_policy(
+        mut self,
+        resources: Option<nv_stx_config::bootstrap::Resources>,
+    ) -> Self {
+        self.resource_policy = resources;
         self
     }
 

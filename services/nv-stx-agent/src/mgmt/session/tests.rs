@@ -610,9 +610,9 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
             ops.push((method.to_owned(), path.to_owned()));
         }
     }
-    // 26 = S6k's GET /v1/system/nodes/{node_id}/topology beside S6j's resource-ownership (25) and S6h's
-    // PUT /v1/system/trust (24)
-    assert_eq!(ops.len(), 26, "the routes this host serves: {ops:?}");
+    // 27 = S6l's GET /v1/system/nodes/{node_id}/resource-policy beside S6k's topology (26), S6j's
+    // resource-ownership (25) and S6h's PUT /v1/system/trust (24)
+    assert_eq!(ops.len(), 27, "the routes this host serves: {ops:?}");
     assert_eq!(reserved.len(), 1, "the Reserved rows: {reserved:?}");
     // logout revokes the bearer, so it runs last
     ops.sort_by_key(|(m, p)| (m.as_str(), p.as_str()) == ("DELETE", CURRENT_SESSION_PATH));
@@ -1409,6 +1409,216 @@ fn the_topology_words_and_field_order_are_pinned() {
         assert!(!v.to_string().contains(&format!("\"{word}\"")), "{word}");
         assert!(!none.to_string().contains(&format!("\"{word}\"")), "{word}");
     }
+}
+
+/// node.toml's `[resources]`: `<preset>@<revision>` and the two budgets in bytes.
+fn resources(
+    preset: &str,
+    revision: u32,
+    state: u64,
+    staging: u64,
+) -> nv_stx_config::bootstrap::Resources {
+    nv_stx_config::bootstrap::Resources {
+        preset: nv_stx_config::bootstrap::PresetRef {
+            name: preset.to_owned(),
+            revision: std::num::NonZeroU32::new(revision).unwrap(),
+        },
+        state_budget_bytes: std::num::NonZeroU64::new(state).unwrap(),
+        staging_budget_bytes: std::num::NonZeroU64::new(staging).unwrap(),
+    }
+}
+
+/// `GET /v1/system/nodes/{node_id}/resource-policy` (SEAM-17 §3.12, SEAM-19 §3.10 view v1, self only), as `nv-stxctl
+/// node resource-policy get` sends it. DENY: no session is 401; the claim's restricted session is 403 `AUZ_DENIED` with
+/// no body; another node's ID, `nd_` and `x` are the concealed 404, body-equal to an unknown route's. Guard order: on a
+/// host with no node configuration the restricted session is still 403 and a foreign ID still 404, never 503, so the
+/// 503 tells only node.admin that configuration is missing. ALLOW: node.admin on this node's own ID gets exactly the
+/// preset and budgets, with `policy_revision` null and no entity tag. No configuration: 503.
+#[test]
+fn the_node_resource_policy_is_self_only_and_needs_node_admin() {
+    use nv_stx_mgmt_api::health::get_request;
+    use nv_stx_mgmt_api::resource_policy::resource_policy_path;
+    let (d, d2) = (tmp("rpol"), tmp("rpol-none"));
+    let open = |dir: &std::path::Path, n: u8, r: Option<nv_stx_config::bootstrap::Resources>| {
+        let j: Arc<Mutex<dyn Journal>> = Arc::new(Mutex::new(
+            Store::open_settled(dir, *node(n).as_bytes()).unwrap(),
+        ));
+        Arc::new(
+            ClaimHost::open(j, node(n), 1_762_400_000_000)
+                .unwrap()
+                .0
+                .with_resource_policy(r),
+        )
+    };
+    let ctl = |target: &str, t: Option<&str>| {
+        get_request(target, "node:7443", t, "nv-stxctl/test").unwrap()
+    };
+    let h = open(
+        &d.0,
+        46,
+        Some(resources("empty-core", 2, 1_073_741_824, 4_294_967_296)),
+    );
+    let restricted = claim(&h, "admin");
+    let token = login(&h, "admin");
+    let (unknown_status, _, unknown_body) =
+        ask(&h, ctl("/v1/system/no-such-route", Some(&token)).as_bytes());
+    assert_eq!(unknown_status, 404, "{unknown_body}");
+    let own = node(46).to_text();
+    let path = resource_policy_path(&own);
+
+    // DENY: no session
+    let (status, _, body) = ask(&h, ctl(&path, None).as_bytes());
+    assert_eq!(
+        (status, detail(&body)),
+        (401, "AUZ_TOKEN_INVALID".to_owned())
+    );
+    // DENY: the restricted claim session on this node's own ID
+    let (status, _, body) = ask(&h, ctl(&path, Some(&restricted)).as_bytes());
+    assert_eq!(
+        (status, detail(&body)),
+        (403, "AUZ_DENIED".to_owned()),
+        "{body}"
+    );
+    assert!(!body.contains("empty-core"), "no body: {body}");
+    // DENY: another node's ID and malformed ones are the concealed 404, for either session
+    for other in [node(47).to_text(), "nd_".to_owned(), "x".to_owned()] {
+        for t in [&token, &restricted] {
+            let (status, _, body) = ask(&h, ctl(&resource_policy_path(&other), Some(t)).as_bytes());
+            assert_eq!(status, 404, "{other}: {body}");
+            assert!(json(&body).get("detail_code").is_none(), "{body}");
+            assert_eq!(
+                without_request_id(&body),
+                without_request_id(&unknown_body),
+                "{other}"
+            );
+        }
+    }
+
+    // ALLOW: exactly the v1 members, policy_revision null, no entity tag
+    let (status, head, body) = ask(&h, ctl(&path, Some(&token)).as_bytes());
+    assert_eq!(status, 200, "{body}");
+    assert!(head.contains("content-type: application/json"), "{head}");
+    assert!(!head.to_ascii_lowercase().contains("etag"), "{head}");
+    assert_eq!(
+        json(&body),
+        serde_json::json!({
+            "node_id": own,
+            "authority_scope": "node",
+            "source": "node_config",
+            "policy_revision": null,
+            "preset": "empty-core@2",
+            "state_budget_bytes": "1073741824",
+            "staging_budget_bytes": "4294967296"
+        })
+    );
+
+    // a host with no node configuration: the guards still run first, then 503 for node.admin only
+    let bare = open(&d2.0, 45, None);
+    let bare_restricted = claim(&bare, "admin");
+    let t2 = login(&bare, "admin");
+    let bare_path = resource_policy_path(&node(45).to_text());
+    let (status, _, body) = ask(&bare, ctl(&bare_path, Some(&bare_restricted)).as_bytes());
+    assert_eq!(
+        (status, detail(&body)),
+        (403, "AUZ_DENIED".to_owned()),
+        "never 503 before node.admin: {body}"
+    );
+    for other in [node(47).to_text(), "nd_".to_owned(), "x".to_owned()] {
+        for t in [&t2, &bare_restricted] {
+            let (status, _, body) = ask(
+                &bare,
+                ctl(&resource_policy_path(&other), Some(t)).as_bytes(),
+            );
+            assert_eq!(status, 404, "never 503 for a foreign ID: {other}: {body}");
+        }
+    }
+    let (status, _, body) = ask(&bare, ctl(&bare_path, Some(&t2)).as_bytes());
+    assert_eq!(
+        (status, detail(&body)),
+        (503, "ERR_DEPENDENCY_UNAVAILABLE".to_owned()),
+        "{body}"
+    );
+    assert!(!body.contains("budget"), "{body}");
+}
+
+/// The resource policy view v1's words and exact member set are pinned (a rename fails here), the budgets are exact
+/// decimal integers, and the reserved source `journal` is never emitted.
+#[test]
+fn the_resource_policy_words_and_members_are_pinned() {
+    use nv_stx_mgmt_api::resource_policy::{MEMBERS, RESERVED_SOURCE_WORDS, SOURCE_NODE_CONFIG};
+    assert_eq!(SOURCE_NODE_CONFIG, "node_config");
+    assert_eq!(RESERVED_SOURCE_WORDS, ["journal"]);
+    assert_eq!(
+        MEMBERS,
+        [
+            "node_id",
+            "authority_scope",
+            "source",
+            "policy_revision",
+            "preset",
+            "state_budget_bytes",
+            "staging_budget_bytes"
+        ]
+    );
+    let v = serde_json::to_value(super::resource_policy_view(
+        "nd_x".to_owned(),
+        &resources("rack-dense", 7, 1, u64::MAX),
+    ))
+    .unwrap();
+    let mut keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    let mut want = MEMBERS.to_vec();
+    want.sort_unstable();
+    assert_eq!(keys, want, "exactly the v1 members");
+    assert_eq!(v["preset"], "rack-dense@7");
+    assert_eq!(v["state_budget_bytes"], "1");
+    assert_eq!(v["staging_budget_bytes"], "18446744073709551615");
+    assert!(v["policy_revision"].is_null());
+    for word in RESERVED_SOURCE_WORDS {
+        assert!(!v.to_string().contains(&format!("\"{word}\"")), "{word}");
+    }
+}
+
+/// The view serves the values the agent applies: a node.toml without `[resources]` budget keys, parsed through the real
+/// `nv_stx_config::bootstrap` path, gives the parser's L0 defaults (`bootstrap::DEFAULT_STATE_BUDGET_BYTES`, 16 MiB,
+/// and `bootstrap::DEFAULT_STAGING_BUDGET_BYTES`, 2 GiB; SEAM-19 §3.10) and its default preset `empty-core@2`, never
+/// `0` and never an absent member. A file that sets them is served as written.
+#[test]
+fn the_resource_policy_serves_the_parser_defaults() {
+    use nv_stx_config::bootstrap::{
+        DEFAULT_STAGING_BUDGET_BYTES, DEFAULT_STATE_BUDGET_BYTES, NodeBootstrap,
+    };
+    let base = "schema = \"nv-stx.node-bootstrap.v1\"\ninstance_id = \"bf-1\"\n\
+                [management]\nbind = [\"10.9.1.2:7443\"]\ninterface = \"oob_net0\"\n";
+    let view = |text: &str| {
+        let parsed = NodeBootstrap::parse(text).unwrap();
+        serde_json::to_value(super::resource_policy_view(
+            "nd_x".to_owned(),
+            &parsed.resources,
+        ))
+        .unwrap()
+    };
+    for text in [base.to_owned(), format!("{base}[resources]\n")] {
+        let v = view(&text);
+        assert_eq!(v["preset"], "empty-core@2", "{text}");
+        assert_eq!(
+            v["state_budget_bytes"],
+            DEFAULT_STATE_BUDGET_BYTES.to_string(),
+            "{text}"
+        );
+        assert_eq!(
+            v["staging_budget_bytes"],
+            DEFAULT_STAGING_BUDGET_BYTES.to_string(),
+            "{text}"
+        );
+        assert_eq!(v["state_budget_bytes"], "16777216");
+        assert_eq!(v["staging_budget_bytes"], "2147483648");
+    }
+    let set = view(&format!(
+        "{base}[resources]\nstate_budget_bytes = 1073741824\nstaging_budget_bytes = 4294967296\n"
+    ));
+    assert_eq!(set["state_budget_bytes"], "1073741824");
+    assert_eq!(set["staging_budget_bytes"], "4294967296");
 }
 
 /// `GET /v1/system/nodes/{node_id}/roles` and `.../services` (S1.6 S6-R11, self only), each as `nv-stxctl node roles`

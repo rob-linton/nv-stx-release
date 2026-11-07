@@ -328,6 +328,7 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
             dedicated_card,
             instance_label,
             topology_tags,
+            resources,
         },
         platform,
     ) = match preflight(&a) {
@@ -480,6 +481,9 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
     let claim_host = claim_host
         .with_ownership(Some(std::sync::Arc::clone(&ownership)))
         .with_topology(Some(topology))
+        // node.toml's [resources] with its defaults applied (SEAM-19 §3.10), the preset and budgets this agent
+        // applies, served at GET /v1/system/nodes/{node_id}/resource-policy
+        .with_resource_policy(Some(resources))
         .with_packages(mgmt::package::open_for_node(
             bed_state,
             platform,
@@ -757,6 +761,7 @@ pub(crate) fn preflight(
             dedicated_card,
             instance_label: loaded.config.instance_id,
             topology_tags: loaded.config.topology,
+            resources: loaded.config.resources,
         },
         platform,
     ))
@@ -774,6 +779,8 @@ pub(crate) struct Binds {
     pub(crate) instance_label: String,
     /// node.toml's `[topology]` tags, absent ones `None`.
     pub(crate) topology_tags: nv_stx_config::bootstrap::Topology,
+    /// node.toml's `[resources]`, its absent keys at the parser's L0 defaults (SEAM-19 §3.10).
+    pub(crate) resources: nv_stx_config::bootstrap::Resources,
 }
 
 /// The watchdog's liveness probe: a no-op task spawned onto the runtime must report back within a quarter of the
