@@ -10,7 +10,8 @@
 //!   `ERR_REVISION_CONFLICT`. The body replaces the whole document. Digests are `sha256:` + 64 lowercase hex,
 //!   `package_id` is a package manifest name, at most 64 `staged` and 64 `installations`, one installation per
 //!   package, and unknown fields are refused (INV-CON-29: no item can carry a development-mode change). A revoked or
-//!   removed device is 409 `CON_CREDENTIAL_REVOKED`.
+//!   removed device is 409 `CON_CREDENTIAL_REVOKED`. A re-registration of the node keeps the document at its
+//!   revision, as it keeps the labels and groups, so an `If-Match` taken before it never matches again.
 //! - **Durability and audit.** The record at revision + 1 and its C1 record `con.desired_state.updated` (action 21,
 //!   details `from_revision`/`to_revision`; nv-stx3's ruling, 8 November 2026) are one durable batch before the answer.
 //! - **Delivery.** Nothing is sent to the card and nothing executes: the items are applied by ordinary node operations

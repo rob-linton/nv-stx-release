@@ -295,3 +295,136 @@ fn a_desired_state_put_needs_an_admin_and_the_revision_and_is_recorded_with_it()
     );
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// One registration of `card` at `floor` (create, approve with its fingerprint, redeem): the redeem's body.
+async fn register(
+    ask: &impl AsyncAsk,
+    card: &super::enroll::Card,
+    admin: &str,
+    floor: u64,
+) -> serde_json::Value {
+    use super::enroll::post;
+    let auths = "/v1/system/device-authorizations";
+    let (st, body) = ask
+        .ask(post(auths, None, &card.create_at("localhost", None, floor)))
+        .await;
+    assert_eq!(st, 201, "{body}");
+    let v = val(&body);
+    let dz = v["device_authorization_id"].as_str().unwrap().to_owned();
+    let device_code = v["device_code"].as_str().unwrap().to_owned();
+    let approval = serde_json::json!({"expected_fingerprint": card.fingerprint(), "delegated_actions": ["dev"], "reason": "lab"});
+    let (st, body) = ask
+        .ask(post(
+            &format!("{auths}/{dz}/approve"),
+            Some(admin),
+            &approval,
+        ))
+        .await;
+    assert_eq!(st, 200, "{body}");
+    let (st, body) = ask
+        .ask(post(
+            &format!("{auths}/{dz}/redeem"),
+            None,
+            &card.redeem(&dz, &device_code, 1),
+        ))
+        .await;
+    assert_eq!(st, 200, "{body}");
+    val(&body)
+}
+
+/// The test's request function, so [`register`] can take it.
+trait AsyncAsk {
+    async fn ask(&self, req: String) -> (u16, String);
+}
+
+struct Asker<'a> {
+    c: &'a tokio_rustls::TlsConnector,
+    addr: SocketAddr,
+}
+
+impl AsyncAsk for Asker<'_> {
+    async fn ask(&self, req: String) -> (u16, String) {
+        ask(self.c, self.addr, req).await.unwrap()
+    }
+}
+
+/// #1287 review M1 (the XO's follow-up): a re-registration keeps the desired state at its revision, so an `If-Match`
+/// taken before it is still stale (412) and the next PUT continues from the kept revision.
+#[test]
+fn a_re_registration_keeps_the_desired_state_and_a_stale_revision_stays_stale() {
+    let d = scratch("desired-rereg");
+    init(&d, "root-admin", PASSWORD.as_bytes(), PasswordPolicy::FLOOR).unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let card = super::enroll::Card::with_node(0x54);
+    rt.block_on(async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr: SocketAddr = listener.local_addr().unwrap();
+        let (console, cfg) = prepare(&d, addr, None, PasswordPolicy::FLOOR).unwrap();
+        let server = tokio::spawn(crate::api::serve(
+            listener,
+            tokio_rustls::TlsAcceptor::from(cfg),
+            console,
+        ));
+        let c = client(
+            &std::fs::read(d.join(TLS_CERT_FILE)).unwrap(),
+            &[&rustls::version::TLS13],
+        );
+        let asker = Asker { c: &c, addr };
+        let (_, body) = asker.ask(login("root-admin", PASSWORD)).await;
+        let admin = val(&body)["access_token"].as_str().unwrap().to_owned();
+        let first = register(&asker, &card, &admin, 0).await;
+        assert_eq!(first["binding_generation"], 1);
+        let item = format!("{DEVICES}/{}/desired-state", card.node.to_text());
+        let doc = serde_json::json!({"core": CORE, "staged": [A1]});
+        for (m, want) in [("\"r0\"", 1), ("\"r1\"", 2)] {
+            let (st, body) = asker.ask(put(&item, Some(&admin), &[m], &doc)).await;
+            assert_eq!(
+                (st, val(&body)["revision"].clone()),
+                (200, serde_json::json!(want)),
+                "{body}"
+            );
+        }
+        // the same card registers again, at the next generation
+        let second = register(&asker, &card, &admin, 1).await;
+        assert_eq!(second["binding_generation"], 2);
+        // ALLOW: the document and its revision are kept
+        let (st, body) = asker.ask(get(&item, Some(&admin))).await;
+        assert_eq!(st, 200, "{body}");
+        let v = val(&body);
+        assert_eq!(
+            (v["revision"].clone(), v["core"].clone()),
+            (serde_json::json!(2), serde_json::json!(CORE)),
+            "{body}"
+        );
+        // DENY: an If-Match taken before the re-registration (r0, r1) stays stale
+        for m in ["\"r0\"", "\"r1\""] {
+            let (st, body) = asker
+                .ask(put(&item, Some(&admin), &[m], &serde_json::json!({})))
+                .await;
+            assert_eq!(
+                (st, code(&body).as_str()),
+                (412, "ERR_REVISION_CONFLICT"),
+                "{m}: {body}"
+            );
+        }
+        // ALLOW: the next PUT continues from r2
+        let (st, body) = asker
+            .ask(put(
+                &item,
+                Some(&admin),
+                &["\"r2\""],
+                &serde_json::json!({}),
+            ))
+            .await;
+        assert_eq!(
+            (st, val(&body)["revision"].clone()),
+            (200, serde_json::json!(3)),
+            "{body}"
+        );
+        server.abort();
+    });
+    let _ = std::fs::remove_dir_all(&d);
+}
