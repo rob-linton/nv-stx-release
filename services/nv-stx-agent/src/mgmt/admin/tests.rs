@@ -26,6 +26,12 @@ const PEER: Peer = Peer {
     pid: 31337,
 };
 
+/// The development-route tests serve no packages store; the reprovision tests are in `package/tests.rs`.
+const NO_TRUST: TrustRoute<'static> = TrustRoute {
+    packages: None,
+    initial_pid_ns: true,
+};
+
 fn request(method: &str, path: &str, extra: &str, body: &str) -> Vec<u8> {
     format!(
         "{method} {path} HTTP/1.1\r\nhost: localhost\r\n{extra}content-length: {}\r\n\r\n{body}",
@@ -44,7 +50,7 @@ const DISABLE_BODY: &str = r#"{"reason":"done"}"#;
 
 /// The status and body of one request from `peer`.
 fn ask(dev: &DevMode, peer: Peer, req: &[u8]) -> (u16, serde_json::Value) {
-    let out = respond(&mut Cursor::new(req.to_vec()), peer, dev).expect("an answer");
+    let out = respond(&mut Cursor::new(req.to_vec()), peer, dev, &NO_TRUST).expect("an answer");
     split(&out)
 }
 
@@ -289,7 +295,7 @@ fn the_real_socket_refuses_the_builders_non_root_uid() {
             gid: cred.gid(),
             pid: u32::try_from(cred.pid()).unwrap_or(0),
         };
-        connection(stream, peer, &dev);
+        connection(stream, peer, &dev, &NO_TRUST);
         peer
     });
     let mut client = UnixStream::connect(run.join(SOCKET)).unwrap();

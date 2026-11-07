@@ -448,6 +448,22 @@ impl Flat {
                     f.s(&format!("{p}policy_sha256"), &x.policy_sha256);
                     f.s(&format!("{p}policy_class"), &x.policy_class);
                 }
+                Some(Details::MgtTrustReprovisioned(x)) => {
+                    let p = f.m("details.mgt_trust_reprovisioned");
+                    if let Some(c) = &x.common {
+                        f.common(&format!("{p}common"), c);
+                    }
+                    if let Some(g) = x.from_generation {
+                        f.u(&format!("{p}from_generation"), g);
+                    }
+                    f.u(&format!("{p}to_generation"), x.to_generation);
+                    f.s(&format!("{p}policy_sha256"), &x.policy_sha256);
+                    f.s(&format!("{p}policy_class"), &x.policy_class);
+                    f.u(
+                        &format!("{p}unreadable_skipped"),
+                        u64::from(x.unreadable_skipped),
+                    );
+                }
                 Some(Details::TelAuditReserveTierChanged(x)) => {
                     let p = f.m("details.tel_audit_reserve_tier_changed");
                     f.e(&format!("{p}from_tier"), x.from_tier);

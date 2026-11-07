@@ -16,6 +16,14 @@ pub const TRUST_PATH: &str = "/v1/system/trust";
 /// unreadable, unparseable or inadmissible: verification fails closed and so does the view).
 pub const NO_ADMISSIBLE_POLICY: &str = "no_admissible_policy";
 
+/// `unavailable_reason` when the latest host-journal `0x8011` record does not decode (S1.6 S6i C5); the view names
+/// that record by [`TrustView::latest_record_seq`].
+pub const LATEST_RECORD_UNREADABLE: &str = "latest_record_unreadable";
+
+/// `unavailable_reason` when the latest host-journal `0x8011` record decodes but this build may not verify under its
+/// policy (a fixture-class policy outside a bed build; S1.6 S6i C5); named by [`TrustView::latest_record_seq`].
+pub const LATEST_RECORD_INADMISSIBLE: &str = "latest_record_inadmissible";
+
 /// Where the policy the verifier uses came from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -74,7 +82,8 @@ pub struct FreshnessView {
 }
 
 /// `GET /v1/system/trust` (S1.6 S6-R20). With `source` `none` every policy field is null or empty and
-/// `unavailable_reason` is [`NO_ADMISSIBLE_POLICY`].
+/// `unavailable_reason` is [`NO_ADMISSIBLE_POLICY`], or (S6i C5) [`LATEST_RECORD_UNREADABLE`] or
+/// [`LATEST_RECORD_INADMISSIBLE`] with `latest_record_seq`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TrustView {
@@ -94,6 +103,10 @@ pub struct TrustView {
     pub anti_rollback: BTreeMap<String, u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unavailable_reason: Option<String>,
+    /// The host-journal seq of the latest `0x8011` record, only when that record is why no policy is in force
+    /// (`unavailable_reason` [`LATEST_RECORD_UNREADABLE`] or [`LATEST_RECORD_INADMISSIBLE`]; S1.6 S6i C5).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_record_seq: Option<u64>,
 }
 
 impl TrustView {
@@ -113,6 +126,18 @@ impl TrustView {
             freshness_max_age_s: None,
             anti_rollback: BTreeMap::new(),
             unavailable_reason: Some(NO_ADMISSIBLE_POLICY.to_owned()),
+            latest_record_seq: None,
+        }
+    }
+
+    /// The view without a policy because the latest `0x8011` record (journal seq `seq`) gives none: `reason` is
+    /// [`LATEST_RECORD_UNREADABLE`] or [`LATEST_RECORD_INADMISSIBLE`] (S1.6 S6i C5).
+    #[must_use]
+    pub fn latest_record_failed(reason: &str, seq: u64) -> Self {
+        Self {
+            unavailable_reason: Some(reason.to_owned()),
+            latest_record_seq: Some(seq),
+            ..Self::unavailable()
         }
     }
 }
@@ -142,5 +167,27 @@ mod tests {
             serde_json::from_value::<TrustView>(v).unwrap(),
             TrustView::unavailable()
         );
+    }
+
+    /// S6i C5: a failed latest `0x8011` record names its reason and its journal seq and stays a `none` view; the plain
+    /// `none` view has no `latest_record_seq` member.
+    #[test]
+    fn the_latest_record_failure_names_the_reason_and_the_seq() {
+        for reason in [LATEST_RECORD_UNREADABLE, LATEST_RECORD_INADMISSIBLE] {
+            let view = TrustView::latest_record_failed(reason, 42);
+            let v = serde_json::to_value(&view).unwrap();
+            assert_eq!(
+                v,
+                serde_json::json!({
+                    "authority_scope": "node", "source": "none", "revision": null, "policy_class": null,
+                    "generation": null, "roots": [], "publishers": [], "builders": [], "freshness": null,
+                    "freshness_max_age_s": null, "anti_rollback": {}, "unavailable_reason": reason,
+                    "latest_record_seq": 42
+                })
+            );
+            assert_eq!(serde_json::from_value::<TrustView>(v).unwrap(), view);
+        }
+        let plain = serde_json::to_value(TrustView::unavailable()).unwrap();
+        assert!(plain.get("latest_record_seq").is_none());
     }
 }

@@ -14,6 +14,7 @@ mod core;
 mod development;
 mod local;
 mod remote;
+mod reprovision;
 mod sys;
 
 use std::io::Write;
@@ -48,6 +49,10 @@ fn main() -> ExitCode {
                 ExitCode::from(remote::EXIT_USAGE)
             }
         };
+    }
+    // S1.6 S6-R27: `trust reprovision`, agent.admin.local only (no remote form)
+    if let Some(argv) = argv.as_deref().filter(|a| reprovision::is_reprovision(a)) {
+        return ExitCode::from(reprovision::cli(argv, &mut stdout, &mut stderr));
     }
     // WP-D0-05 S1.5 PR-2: `node claim` and `node claim-info` are the agent.mgmt.local path
     if let Some(argv) = argv.as_deref().filter(|a| local::is_local(a)) {

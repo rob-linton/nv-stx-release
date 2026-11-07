@@ -164,3 +164,30 @@ pub fn decode(bytes: &[u8], payload_version: u16) -> Result<TrustRecord, RecordE
         generation: *generation,
     })
 }
+
+/// What a `0x8011` payload [`decode`] refuses may still say (S1.6 S6-R27 C1): key 2 as a uint, with key 1 when it is
+/// a bstr, from bytes that are one `nvstx-dcbor-v1` map at `payload_version` 1. `None` when the generation cannot be
+/// read. Never a policy: the caller only learns a generation that a reprovision must exceed.
+#[must_use]
+pub fn salvage(bytes: &[u8], payload_version: u16) -> Option<(u64, Option<Vec<u8>>)> {
+    if payload_version != PAYLOAD_VERSION {
+        return None;
+    }
+    let Ok(DValue::Map(entries)) = nv_stx_dcbor::decode(bytes, MAX_CAP) else {
+        return None;
+    };
+    let field = |key: u64| {
+        entries
+            .iter()
+            .find(|(k, _)| *k == DValue::Uint(key))
+            .map(|(_, v)| v)
+    };
+    let Some(DValue::Uint(generation)) = field(K_GENERATION) else {
+        return None;
+    };
+    let json = match field(K_JSON) {
+        Some(DValue::Bytes(j)) => Some(j.clone()),
+        _ => None,
+    };
+    Some((*generation, json))
+}

@@ -1346,6 +1346,55 @@ details.mgt_trust_updated.to_generation=6
 details.mgt_trust_updated.policy_sha256=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
 details.mgt_trust_updated.policy_class=pre-release
 
+== kind-mgt-trust-reprovisioned
+hex: 08011210a02d000000000000000000000000002d1889801c22180a14080212106e640000000000000000000000000001100428c29a89cd818081f11832020801
+hex: 3a1b0a190a106e64000000000000000000000000000112056167656e74420512031892214a240a14080212106e640000000000000000000000000001120c7472
+hex: 7573745f706f6c696379500c5a020a00980103aa01020a00ba0179ca80e001740a1d080312176c6f63616c2e74727573742e726570726f766973696f6e180110
+hex: 05180722403031323334353637383961626364656630313233343536373839616263646566303132333435363738396162636465663031323334353637383961
+hex: 62636465662a0b7072652d72656c656173653001
+kind=mgt.trust.reprovisioned
+reencode=identical
+schema_version=1
+event_id=a02d000000000000000000000000002d
+kind_code=458761
+stream={}
+stream.scope={}
+stream.scope.kind=2
+stream.scope.node_id=6e640000000000000000000000000001
+stream.stream_kind=4
+occurred_unix_ns=1793000000123456834
+clock={}
+clock.state=1
+source={}
+source.live={}
+source.live.node_id=6e640000000000000000000000000001
+source.live.service=agent
+actor={}
+actor.node_root={}
+actor.node_root.pid=4242
+target={}
+target.scope={}
+target.scope.kind=2
+target.scope.node_id=6e640000000000000000000000000001
+target.resource_kind=trust_policy
+action=12
+outcome={}
+outcome.succeeded={}
+claim_class=3
+mode={}
+mode.production={}
+details={}
+details.mgt_trust_reprovisioned={}
+details.mgt_trust_reprovisioned.common={}
+details.mgt_trust_reprovisioned.common.origin=3
+details.mgt_trust_reprovisioned.common.operation_name=local.trust.reprovision
+details.mgt_trust_reprovisioned.common.route_registry_version=1
+details.mgt_trust_reprovisioned.from_generation=5
+details.mgt_trust_reprovisioned.to_generation=7
+details.mgt_trust_reprovisioned.policy_sha256=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+details.mgt_trust_reprovisioned.policy_class=pre-release
+details.mgt_trust_reprovisioned.unreadable_skipped=1
+
 == outcome-failed
 hex: 08011210a00500000000000000000000000000051882801c22180a14080212106e6400000000000000000000000000011004289a9a89cd818081f11832020801
 hex: 3a1d0a1b0a106e64000000000000000000000000000112056167656e741803420d120b18922120e8072a03726f624a340a14080212106e640000000000000000

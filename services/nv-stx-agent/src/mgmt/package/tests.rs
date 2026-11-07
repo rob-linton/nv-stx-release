@@ -435,6 +435,48 @@ fn trust_put(
     ask(h, request("PUT", TRUST_PATH, token, &extra, body))
 }
 
+/// S6i C5. DENY: with an empty journal and neither the operator file nor the built-in anchors there is no current
+/// policy, so the PUT is 412 `ERR_REVISION_CONFLICT` whose params name `reason` `no_current_policy` and `recovery`
+/// `nv-stxctl trust reprovision`, and nothing is journalled. PRESERVE: a stale If-Match under a current policy is
+/// still a plain 412 without those params.
+#[test]
+fn the_trust_put_without_a_policy_names_the_reason_and_the_recovery() {
+    let d = tmp("trust-put-none");
+    let (h, operator, _) = trust_host(&d.0);
+    let (_, admin) = tokens(&h);
+    let before = journal_frames(&h).len();
+    let (status, _, body) = trust_put(
+        &h,
+        Some(&admin),
+        Some("\"1\""),
+        Some(TRUST_KEY),
+        &admissible_policy_json(2),
+    );
+    assert_eq!(status, 412, "{body}");
+    let v = json(&body);
+    assert_eq!(
+        (&v["params"]["reason"], &v["params"]["recovery"]),
+        (
+            &serde_json::json!("no_current_policy"),
+            &serde_json::json!("nv-stxctl trust reprovision")
+        ),
+        "{body}"
+    );
+    assert_eq!(journal_frames(&h).len(), before, "nothing journalled");
+    // PRESERVE: an operator policy at gen 3 is current; a stale If-Match is 412 without the no-policy params
+    fs::write(&operator, admissible_policy_json(3)).unwrap();
+    let (status, _, body) = trust_put(
+        &h,
+        Some(&admin),
+        Some("\"1\""),
+        Some("trust-put-key-0000000002"),
+        &admissible_policy_json(4),
+    );
+    assert_eq!(status, 412, "{body}");
+    assert!(json(&body)["params"]["reason"].is_null(), "{body}");
+    assert_eq!(journal_frames(&h).len(), before, "nothing journalled");
+}
+
 /// Every frame of `h`'s host journal.
 fn journal_frames(h: &Arc<ClaimHost>) -> Vec<nv_stx_journal::frame::Frame> {
     h.packages
@@ -465,6 +507,9 @@ fn trust_in_force(h: &Arc<ClaimHost>, admin: &str) -> u64 {
 }
 
 const TRUST_KEY: &str = "trust-put-key-0000000001";
+
+/// `POST /local/v1/trust/reprovision` on `agent.admin.local` (S1.6 S6-R27), over these trust helpers.
+mod reprovision;
 
 /// S1.6 S6-R24 DENY, from a journalled gen 5 admissible policy: no session 401; the restricted claim session 403
 /// `AUZ_DENIED` (with the right If-Match); no Idempotency-Key; no If-Match 428; a stale `If-Match: "4"` 412; a body at
@@ -758,9 +803,15 @@ fn a_corrupt_latest_journal_trust_record_is_no_policy_never_a_fallback() {
     assert_eq!(status, 200, "{body}");
     let v = json(&body);
     assert_eq!(v["source"], serde_json::json!("none"), "{body}");
+    // S6i C5: the view names why (the latest record does not decode) and which record (its journal seq)
     assert_eq!(
         v["unavailable_reason"],
-        serde_json::json!("no_admissible_policy")
+        serde_json::json!("latest_record_unreadable")
+    );
+    assert_eq!(
+        v["latest_record_seq"],
+        serde_json::json!(latest_trust_seq(&h)),
+        "{body}"
     );
     assert!(
         v["generation"].is_null() && v["revision"].is_null(),
@@ -773,6 +824,59 @@ fn a_corrupt_latest_journal_trust_record_is_no_policy_never_a_fallback() {
     // the verifier side: no policy
     let p = h.packages.as_ref().unwrap();
     let (source, policy) = p.effective_trust();
+    assert_eq!(source, TrustSource::None);
+    assert!(policy.is_none());
+}
+
+/// The journal seq of the latest `0x8011` frame in `h`'s host journal.
+fn latest_trust_seq(h: &Arc<ClaimHost>) -> u64 {
+    journal_frames(h)
+        .iter()
+        .rev()
+        .find(|f| f.record_type == crate::mgmt::trust_record::RECORD_TYPE)
+        .map(|f| f.seq)
+        .unwrap()
+}
+
+/// S6i C5 DENY (a default build): the latest `0x8011` record is a fixture-class policy, which decodes but which no
+/// card build may verify under (SEAM-19 INV-DEP-52). The view is `source` none with `unavailable_reason`
+/// latest_record_inadmissible and that record's journal seq, without a generation or an ETag; the earlier valid
+/// gen 5 record never comes back, and the verifier has no policy.
+#[cfg(not(feature = "bed-probe-root"))]
+#[test]
+fn an_inadmissible_latest_journal_trust_record_names_its_reason_and_seq() {
+    let d = tmp("trust-journal-inadmissible");
+    let mut fx = json(&String::from_utf8(fixture("policy-fixture.json")).unwrap());
+    fx["generation"] = serde_json::json!(6);
+    let fx = serde_json::to_vec(&fx).unwrap();
+    let policy = TrustPolicy::from_json(&fx).unwrap();
+    assert_eq!(policy.policy_class, nv_stx_package::PolicyClass::Fixture);
+    assert!(!admissible_policy(&policy));
+    let record = crate::mgmt::trust_record::encode_trust_record(&fx, &policy).unwrap();
+    // PRESERVE: the record decodes (it is inadmissible, not unreadable)
+    assert!(crate::mgmt::trust_record::decode_trust_record(&record, 1).is_ok());
+    let (h, _, _) = trust_host_seeded(&d.0, &[trust_record_at(5), record]);
+    let seq = latest_trust_seq(&h);
+    let (_, admin) = tokens(&h);
+    let (status, head, body) = trust_get(&h, Some(&admin));
+    assert_eq!(status, 200, "{body}");
+    let v = json(&body);
+    assert_eq!(v["source"], serde_json::json!("none"), "{body}");
+    assert_eq!(
+        v["unavailable_reason"],
+        serde_json::json!("latest_record_inadmissible"),
+        "{body}"
+    );
+    assert_eq!(v["latest_record_seq"], serde_json::json!(seq), "{body}");
+    assert!(
+        v["generation"].is_null() && v["revision"].is_null() && v["policy_class"].is_null(),
+        "{body}"
+    );
+    for g in ["\"5\"", "\"6\""] {
+        assert!(!body.contains(g) && !head.contains(g), "{g}: {head}{body}");
+    }
+    assert!(!head.contains("etag"), "{head}");
+    let (source, policy) = h.packages.as_ref().unwrap().effective_trust();
     assert_eq!(source, TrustSource::None);
     assert!(policy.is_none());
 }

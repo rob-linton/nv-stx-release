@@ -139,6 +139,85 @@ pub(crate) fn update_audit_record(
     Ok((crate::journal::store::AUDIT_RECORD, version, bytes))
 }
 
+/// `action` of `mgt.trust.reprovisioned`: MGT audit_code 12, `local.trust.reprovision` (the next free code; the
+/// SEAM-17 §3.2 row is owed by the seam owner).
+pub(crate) const ACTION_TRUST_REPROVISION: u32 = 12;
+/// The reprovision route's operation name.
+const REPROVISION_OPERATION: &str = "local.trust.reprovision";
+
+/// What a reprovision replaced (S6-R27 C4).
+pub(crate) struct Reprovisioned<'a> {
+    /// The highest readable generation, absent when no record was readable.
+    pub(crate) from: Option<u64>,
+    pub(crate) to: &'a TrustPolicy,
+    /// The new policy's exact JSON bytes.
+    pub(crate) json: &'a [u8],
+    /// The records whose generation could not be read.
+    pub(crate) unreadable_skipped: u32,
+}
+
+/// The journal record of the `mgt.trust.reprovisioned` event (S6-R27 C4) of node-root `(gid, pid)` on `node`; actor
+/// node-root, origin the local socket, never key bytes.
+///
+/// # Errors
+/// [`crate::mgmt::core_audit::CoreAuditError`]: no ID from the CSPRNG, or an event the codec refuses.
+pub(crate) fn reprovision_audit_record(
+    node: [u8; 16],
+    occurred_unix_ns: i64,
+    root: (u32, u32),
+    r: &Reprovisioned<'_>,
+) -> Result<(u16, u16, Vec<u8>), crate::mgmt::core_audit::CoreAuditError> {
+    use crate::mgmt::core_audit::CoreAuditError;
+    use nv_stx_telemetry::audit::proto::{self, actor::Actor as ActorForm, audit_details::Details};
+    use nv_stx_telemetry::audit::{AuditCodecError, SCHEMA_VERSION, encode};
+    let id = nv_stx_types::id::AuditEventId::generate(&mut crate::mgmt::listener::OsEntropy(
+        aws_lc_rs::rand::SystemRandom::new(),
+    ))
+    .map_err(|_| CoreAuditError::Entropy)?;
+    // the update event's envelope, then this route's actor, action, kind and details
+    let mut ev = update_event(
+        *id.as_bytes(),
+        node,
+        occurred_unix_ns,
+        [0; 16],
+        r.from.unwrap_or(0),
+        r.to,
+        r.json,
+    );
+    ev.kind_code = nv_stx_telemetry::audit::kinds::MGT_TRUST_REPROVISIONED;
+    ev.action = ACTION_TRUST_REPROVISION;
+    // SEAM-17 OD-MGT-13: the actor is the kernel's peer, uid 0 = node-root
+    ev.actor = Some(proto::Actor {
+        actor: Some(ActorForm::NodeRoot(proto::NodeRootActor {
+            uid: 0,
+            gid: root.0,
+            pid: root.1,
+            ..Default::default()
+        })),
+    });
+    ev.details = Some(proto::AuditDetails {
+        details: Some(Details::MgtTrustReprovisioned(
+            proto::MgtTrustReprovisioned {
+                common: Some(proto::MgtCommon {
+                    origin: proto::MgtOrigin::LocalSocket as i32,
+                    operation_name: REPROVISION_OPERATION.into(),
+                    route_registry_version: 1,
+                    accepted_async: false,
+                }),
+                from_generation: r.from,
+                to_generation: r.to.generation,
+                policy_sha256: nv_stx_package::digest::hex(&nv_stx_package::sha256(r.json)),
+                policy_class: class_name(r.to.policy_class).into(),
+                unreadable_skipped: r.unreadable_skipped,
+            },
+        )),
+    });
+    let bytes = encode(&ev).map_err(CoreAuditError::Codec)?;
+    let version = u16::try_from(SCHEMA_VERSION)
+        .map_err(|_| CoreAuditError::Codec(AuditCodecError::Invalid("schema_version")))?;
+    Ok((crate::journal::store::AUDIT_RECORD, version, bytes))
+}
+
 /// Why a `0x8011` payload is refused, or a policy cannot be recorded. Every refusal makes the record corrupt.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TrustRecordError {
@@ -233,9 +312,12 @@ pub(crate) enum JournalTrust {
         #[allow(dead_code, reason = "S6h-2's PUT route reads it")]
         json: Vec<u8>,
         policy: TrustPolicy,
+        /// The record's journal seq (S6i C5: the GET names it when the policy is inadmissible).
+        seq: u64,
     },
-    /// The latest record is corrupt: no policy, never an older record or the file.
-    Corrupt,
+    /// The latest record is corrupt: no policy, never an older record or the file. `seq` is the record's journal seq
+    /// (`None` when the journal itself could not be read).
+    Corrupt { seq: Option<u64> },
 }
 
 /// The fold at start (S6-R23): the latest `0x8011` frame decides, alone.
@@ -248,7 +330,11 @@ pub(crate) fn fold_trust<'a>(frames: impl IntoIterator<Item = &'a Frame>) -> Jou
         return JournalTrust::Absent;
     };
     match decode_trust_record(&f.payload, f.payload_version) {
-        Ok((json, policy)) => JournalTrust::Policy { json, policy },
+        Ok((json, policy)) => JournalTrust::Policy {
+            json,
+            policy,
+            seq: f.seq,
+        },
         Err(e) => {
             // SEAM-19 INV-DEP-52: a corrupt latest trust record fails closed; nothing older is served
             tracing::error!(
@@ -257,9 +343,91 @@ pub(crate) fn fold_trust<'a>(frames: impl IntoIterator<Item = &'a Frame>) -> Jou
                 error = %e,
                 "trust policy: the latest 0x8011 record is corrupt; no policy"
             );
-            JournalTrust::Corrupt
+            JournalTrust::Corrupt { seq: Some(f.seq) }
         }
     }
+}
+
+/// Why the latest `0x8011` record gives no policy (S6i C5; S6-R27 C1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LatestFailure {
+    /// It does not decode.
+    Unreadable,
+    /// It decodes, but this build may not verify under its policy.
+    Inadmissible,
+}
+
+impl LatestFailure {
+    /// The GET's `unavailable_reason` (S6i C5).
+    pub(crate) fn reason(self) -> &'static str {
+        use nv_stx_mgmt_api::trust::{LATEST_RECORD_INADMISSIBLE, LATEST_RECORD_UNREADABLE};
+        match self {
+            LatestFailure::Unreadable => LATEST_RECORD_UNREADABLE,
+            LatestFailure::Inadmissible => LATEST_RECORD_INADMISSIBLE,
+        }
+    }
+}
+
+/// What ALL the journal's `0x8011` records say (S1.6 S6-R27 C1, C2), for a reprovision.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct TrustHistory {
+    /// The highest generation any record gives: a corrupt record whose key 2 decodes counts, at the higher of its
+    /// key 2 and its key 1 policy's generation when that policy parses.
+    pub(crate) highest: Option<u64>,
+    /// The class of the highest-generation record whose policy parses (C2).
+    pub(crate) class: Option<nv_stx_package::PolicyClass>,
+    /// The journal seqs of the records whose generation cannot be read, ascending.
+    pub(crate) unreadable: Vec<u64>,
+    /// The latest record's seq, and why it gives no policy (`None`: it is an admissible policy).
+    pub(crate) latest: Option<(u64, Option<LatestFailure>)>,
+}
+
+/// Folds every `0x8011` frame (S6-R27 C1); `admissible` is the agent's admissibility rule.
+pub(crate) fn fold_history<'a>(
+    frames: impl IntoIterator<Item = &'a Frame>,
+    admissible: impl Fn(&TrustPolicy) -> bool,
+) -> TrustHistory {
+    let mut h = TrustHistory::default();
+    // (generation, class) of the highest record whose class is known
+    let mut classed: Option<(u64, nv_stx_package::PolicyClass)> = None;
+    for f in frames.into_iter().filter(|f| f.record_type == RECORD_TYPE) {
+        let (generation, class, failure) = match decode_trust_record(&f.payload, f.payload_version)
+        {
+            Ok((_, p)) => {
+                let failure = (!admissible(&p)).then_some(LatestFailure::Inadmissible);
+                (Some(p.generation), Some(p.policy_class), failure)
+            }
+            Err(_) => match rec::salvage(&f.payload, f.payload_version) {
+                Some((g, json)) => {
+                    // C1 fails closed: a corrupt record counts at the HIGHER of its key 2 and the generation its
+                    // key 1 policy states, so a decayed key 2 can never lower the floor (S6i review HIGH-1); the
+                    // class comes from that policy whatever its generation
+                    let parsed = json.and_then(|j| TrustPolicy::from_json(&j).ok());
+                    let generation = parsed.as_ref().map_or(g, |p| g.max(p.generation));
+                    let class = parsed.map(|p| p.policy_class);
+                    (Some(generation), class, Some(LatestFailure::Unreadable))
+                }
+                None => (None, None, Some(LatestFailure::Unreadable)),
+            },
+        };
+        match generation {
+            Some(g) => {
+                h.highest = Some(h.highest.map_or(g, |x| x.max(g)));
+                if let Some(c) = class
+                    && classed.is_none_or(|(cg, _)| g >= cg)
+                {
+                    classed = Some((g, c));
+                }
+            }
+            None => h.unreadable.push(f.seq),
+        }
+        if h.latest.is_none_or(|(s, _)| f.seq > s) {
+            h.latest = Some((f.seq, failure));
+        }
+    }
+    h.unreadable.sort_unstable();
+    h.class = classed.map(|(_, c)| c);
+    h
 }
 
 #[cfg(test)]

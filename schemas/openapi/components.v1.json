@@ -251,7 +251,7 @@
       "TrustView": {
         "type": "object",
         "additionalProperties": false,
-        "description": "GET /v1/system/trust at node authority (SEAM-19 §3.15; S1.6 S6-R20 trimmed v1): nv-stx-mgmt-api `trust::TrustView`, the policy the package verifier runs under, read through the verifier's own load_trust_with_source. Source journal (S6-R23) is the latest host-journal 0x8011 record, which then alone decides. Keys are KeyView (key_id, alg, fingerprint), never the public key bytes. Source none (no admissible policy, a corrupt or inadmissible latest 0x8011 record, or an operator file that is unreadable, unparseable or inadmissible) has every policy field null or empty and unavailable_reason no_admissible_policy. No secret",
+        "description": "GET /v1/system/trust at node authority (SEAM-19 §3.15; S1.6 S6-R20 trimmed v1): nv-stx-mgmt-api `trust::TrustView`, the policy the package verifier runs under, read through the verifier's own load_trust_with_source. Source journal (S6-R23) is the latest host-journal 0x8011 record, which then alone decides. Keys are KeyView (key_id, alg, fingerprint), never the public key bytes. Source none has every policy field null or empty and an unavailable_reason: latest_record_unreadable or latest_record_inadmissible, with latest_record_seq the journal seq of that record, when the latest 0x8011 record is corrupt or inadmissible (S6i C5; recovery nv-stxctl trust reprovision); otherwise (no admissible policy, or an operator file that is unreadable, unparseable or inadmissible) no_admissible_policy without latest_record_seq. No secret",
         "required": ["authority_scope", "source", "revision", "policy_class", "generation", "roots", "publishers", "builders", "freshness", "freshness_max_age_s", "anti_rollback"],
         "properties": {
           "authority_scope": { "type": "string", "enum": ["node"] },
@@ -302,7 +302,8 @@
           },
           "freshness_max_age_s": { "type": ["integer", "null"], "minimum": 0 },
           "anti_rollback": { "type": "object", "additionalProperties": { "type": "integer", "minimum": 0 } },
-          "unavailable_reason": { "type": "string", "enum": ["no_admissible_policy"] }
+          "unavailable_reason": { "type": "string", "enum": ["no_admissible_policy", "latest_record_unreadable", "latest_record_inadmissible"] },
+          "latest_record_seq": { "type": "integer", "minimum": 0 }
         }
       },
       "NodeRoles": {

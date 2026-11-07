@@ -233,6 +233,32 @@ impl UploadClient<'_> {
             &[("Content-Length", "0")],
         )
     }
+
+    /// The head of `PUT /v1/system/trust` (`system.trust.update`, S1.6 S6-R26) for a policy body of `len` bytes,
+    /// under `If-Match: "<generation>"` and `idempotency_key`; the caller sends the policy file's exact bytes after
+    /// it.
+    ///
+    /// # Errors
+    /// [`RequestError`] for a header value that could inject a header, or a malformed key.
+    pub fn trust_update_head(
+        &self,
+        generation: u64,
+        idempotency_key: &str,
+        len: usize,
+    ) -> Result<String, RequestError> {
+        let key = idempotency(idempotency_key)?;
+        let (tag, len) = (format!("\"{generation}\""), len.to_string());
+        self.head(
+            "PUT",
+            crate::trust::TRUST_PATH,
+            &[
+                ("If-Match", &tag),
+                ("Idempotency-Key", key),
+                ("Content-Type", "application/json"),
+                ("Content-Length", &len),
+            ],
+        )
+    }
 }
 
 /// `UPLOADS_PATH/{upload_id}`, for the canonical SEAM-02 text of a `PackageUploadId` only (nothing else reaches a
@@ -242,8 +268,12 @@ fn session_path(upload_id: &str) -> Result<String, RequestError> {
     Ok(format!("{UPLOADS_PATH}/{upload_id}"))
 }
 
-/// A SEAM-20 §3.14 `Idempotency-Key`: 16-128 bytes of `[A-Za-z0-9._~-]`.
-fn idempotency(key: &str) -> Result<&str, RequestError> {
+/// A SEAM-20 §3.14 `Idempotency-Key`: 16-128 bytes of `[A-Za-z0-9._~-]` (the one validator `nv-stxctl` checks a key
+/// argument with).
+///
+/// # Errors
+/// [`RequestError::IdempotencyKey`] for any other key.
+pub fn idempotency(key: &str) -> Result<&str, RequestError> {
     let ok = (16..=128).contains(&key.len())
         && key
             .bytes()

@@ -19,9 +19,21 @@
 //! - **Connections.** One at a time on the accepting thread, each bounded by [`REQUEST_DEADLINE`]: the socket is 0600,
 //!   so only uid 0 and the agent's own uid can connect at all.
 //!
+//! - **Trust reprovision** (S1.6 S6-R27, conditions C1-C6; owner rulings R27-a..e): `POST
+//!   /local/v1/trust/reprovision` replaces the node's package-trust policy whatever the latest `0x8011` record says.
+//!   It is served here only (never on `agent.mgmt`, `agent.mgmt.local` or the console channel) and stays out of the
+//!   route registry, as the development routes do. Order: the head refusals; then, when the agent is not in the
+//!   initial pid namespace (or its `/proc/self/ns/pid` inode cannot be read, so the `SO_PEERCRED` uid cannot be
+//!   trusted), 403 `MGT_LOCAL_ONLY_OPERATION` for every peer; then a non-root peer gets the same 403 before its body
+//!   is read; both refusals are audited `dev.mode.refused` audit_code 1 `unrouted` (the route has no SEAM-17
+//!   audit_code yet). For uid 0: a method other than POST is the concealed 404; the framing (at most
+//!   [`REPROVISION_MAX_BODY_BYTES`], the `0x8011` record's 61,440-byte key 1 bound); the `Idempotency-Key`; the body, the policy file's exact bytes; the query (only
+//!   `over_unreadable=<decimal u64>`); then [`PackageHost::reprovision_trust`], whose answer is 200 with the
+//!   `TrustView` and `ETag: "<generation>"`, or its refusal as problem+json with its field and params.
+//!
 //! Residuals (in the PR body): the 202 carries no `0x0040` operation and the `Idempotency-Key` is required but not
-//! replayed (no `0x0042` record yet, as on the claim route); non-root refusals are not folded per uid (the 0600 mode
-//! bounds who can reach the socket).
+//! replayed (no `0x0042` record yet, as on the claim route), on the reprovision route too; non-root refusals are not
+//! folded per uid (the 0600 mode bounds who can reach the socket).
 
 use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
@@ -42,8 +54,10 @@ use serde::Deserialize;
 
 use super::listener::{request_id, request_line};
 use super::local::{
-    MAX_HEAD_BYTES, parse_headers, problem_body_with, reason, response, valid_idempotency_key,
+    Headers, MAX_HEAD_BYTES, parse_headers, problem_body_with, reason, response, response_with,
+    valid_idempotency_key,
 };
+use super::package::{PackageHost, Reprovision};
 use crate::devmode::audit::{ACTION_DISABLE, ACTION_ENABLE, ACTION_UNROUTED};
 use crate::devmode::{DevMode, EnableRequest, Peer, Refused, printable};
 
@@ -53,10 +67,38 @@ pub(crate) const SOCKET: &str = "agent/admin.sock";
 pub(crate) const ENABLE_PATH: &str = "/local/v1/development/enable";
 /// `development disable`.
 pub(crate) const DISABLE_PATH: &str = "/local/v1/development/disable";
+/// `trust reprovision` (S1.6 S6-R27).
+pub(crate) const REPROVISION_PATH: &str = "/local/v1/trust/reprovision";
 /// The request-body cap (two short text members).
 pub(crate) const MAX_BODY_BYTES: usize = 4 * 1024;
+/// The reprovision body cap (the XO's ruling replacing R27-b): the `0x8011` record's own key 1 bound, so every policy
+/// a record can hold can be reprovisioned; the one constant, never a second spelling.
+pub(crate) const REPROVISION_MAX_BODY_BYTES: usize = nv_stx_config::trust_record::MAX_POLICY_JSON;
 /// The whole request must arrive within this time of accept.
 pub(crate) const REQUEST_DEADLINE: Duration = Duration::from_secs(10);
+/// The nsfs inode of the initial pid namespace, the kernel's `PROC_PID_INIT_INO` (`0xEFFFFFFC`); the rule is
+/// `pid_ns_is_initial` in nv-stx-provider-sdk's `nvpv.rs` (SEAM-16 INV-EXT-85), copied: no dependency edge.
+const PID_NS_INIT_INO: u64 = 0xEFFF_FFFC;
+
+/// Whether this process is in the initial pid namespace, read once from `/proc/self/ns/pid`'s inode (R27-e). An
+/// inode that cannot be read is `false`: the kernel's `SO_PEERCRED` uid is then not trusted.
+pub(crate) fn initial_pid_ns() -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match std::fs::metadata("/proc/self/ns/pid") {
+        Ok(m) => m.ino() == PID_NS_INIT_INO,
+        Err(e) => {
+            tracing::warn!(error = %e, "agent.admin.local: /proc/self/ns/pid is unreadable");
+            false
+        }
+    }
+}
+
+/// What the reprovision route needs besides the development mode: the packages store and whether the peer's uid
+/// can be trusted (the agent is in the initial pid namespace, computed once at [`serve`]).
+pub(crate) struct TrustRoute<'a> {
+    pub(crate) packages: Option<&'a PackageHost>,
+    pub(crate) initial_pid_ns: bool,
+}
 
 /// SEAM-12 row 0x0006 `agent.admin.local`: `agent/admin.sock`, mode 0600, the binder's own group.
 pub(crate) fn spec() -> ListenerSpec {
@@ -86,7 +128,21 @@ pub(crate) fn bind(runtime_dir: &Path) -> Result<UnixListenerHandle, NetError> {
 }
 
 /// Serves the socket on the calling thread until the process ends.
-pub(crate) fn serve(l: &UnixListenerHandle, dev: &Arc<DevMode>) {
+pub(crate) fn serve(
+    l: &UnixListenerHandle,
+    dev: &Arc<DevMode>,
+    packages: Option<&Arc<PackageHost>>,
+) {
+    let initial = initial_pid_ns();
+    if !initial {
+        tracing::warn!(
+            "agent.admin.local: not in the initial pid namespace; every trust reprovision is refused"
+        );
+    }
+    let trust = TrustRoute {
+        packages: packages.map(|p| &**p),
+        initial_pid_ns: initial,
+    };
     loop {
         match l.accept() {
             Ok((stream, cred)) => {
@@ -96,7 +152,7 @@ pub(crate) fn serve(l: &UnixListenerHandle, dev: &Arc<DevMode>) {
                     gid: cred.gid(),
                     pid: u32::try_from(cred.pid()).unwrap_or(0),
                 };
-                connection(stream, peer, dev);
+                connection(stream, peer, dev, &trust);
             }
             Err(e) => {
                 tracing::warn!(listener = "agent.admin.local", error = ?e, "accept failed");
@@ -107,10 +163,10 @@ pub(crate) fn serve(l: &UnixListenerHandle, dev: &Arc<DevMode>) {
 }
 
 /// Answers one connection from `peer`, then closes it.
-pub(crate) fn connection(mut s: UnixStream, peer: Peer, dev: &DevMode) {
+pub(crate) fn connection(mut s: UnixStream, peer: Peer, dev: &DevMode, trust: &TrustRoute<'_>) {
     let deadline = Instant::now() + REQUEST_DEADLINE;
     let _ = s.set_write_timeout(Some(REQUEST_DEADLINE));
-    let bytes = respond(&mut DeadlineReader { s: &s, deadline }, peer, dev);
+    let bytes = respond(&mut DeadlineReader { s: &s, deadline }, peer, dev, trust);
     if let Some(b) = bytes {
         let _ = s.write_all(&b);
     }
@@ -140,7 +196,21 @@ enum Answer {
     Problem(ErrorCode, Option<&'static str>),
     Status(ErrorCode, u16),
     Entry(Vec<&'static str>, &'static str),
+    /// A refusal with its field and params (the reprovision route's).
+    Params(
+        ErrorCode,
+        Option<&'static str>,
+        Option<BTreeMap<String, ParamValue>>,
+    ),
     Close,
+}
+
+/// An answered request.
+enum Reply {
+    /// A transition: 202 with the mode view.
+    Accepted(Vec<u8>),
+    /// A reprovision: 200 with the `TrustView` and its ETag.
+    Tagged(Vec<u8>, String),
 }
 
 /// The enable body (SEAM-17 §3.18.2).
@@ -160,10 +230,24 @@ struct DisableBody {
 }
 
 /// The response bytes for one request from `peer` read from `input` (`None`: close, render nothing).
-pub(crate) fn respond(input: &mut impl Read, peer: Peer, dev: &DevMode) -> Option<Vec<u8>> {
-    let answer = match handle(input, peer, dev) {
-        Ok(body) => {
+pub(crate) fn respond(
+    input: &mut impl Read,
+    peer: Peer,
+    dev: &DevMode,
+    trust: &TrustRoute<'_>,
+) -> Option<Vec<u8>> {
+    let answer = match handle(input, peer, dev, trust) {
+        Ok(Reply::Accepted(body)) => {
             return Some(response(202, reason(202), "application/json", &body));
+        }
+        Ok(Reply::Tagged(body, tag)) => {
+            return Some(response_with(
+                200,
+                reason(200),
+                "application/json",
+                &format!("etag: {tag}\r\n"),
+                &body,
+            ));
         }
         Err(a) => a,
     };
@@ -171,6 +255,7 @@ pub(crate) fn respond(input: &mut impl Read, peer: Peer, dev: &DevMode) -> Optio
     let (code, status, field, params) = match answer {
         Answer::Close => return None,
         Answer::Problem(c, field) => (c, None, field, None),
+        Answer::Params(c, field, params) => (c, None, field, params),
         Answer::Status(c, s) => (c, Some(s), None, None),
         Answer::Entry(reasons, mode) => {
             let mut p = BTreeMap::new();
@@ -196,7 +281,12 @@ pub(crate) fn respond(input: &mut impl Read, peer: Peer, dev: &DevMode) -> Optio
     ))
 }
 
-fn handle(input: &mut impl Read, peer: Peer, dev: &DevMode) -> Result<Vec<u8>, Answer> {
+fn handle(
+    input: &mut impl Read,
+    peer: Peer,
+    dev: &DevMode,
+    trust: &TrustRoute<'_>,
+) -> Result<Reply, Answer> {
     // 1. the head, for every peer
     // SEAM-17 INV-MGT-57: bounded HTTP/1.1 only, one request, Content-Length framing, no Transfer-Encoding or Expect
     let mut buf = Vec::with_capacity(1024);
@@ -221,6 +311,14 @@ fn handle(input: &mut impl Read, peer: Peer, dev: &DevMode) -> Result<Vec<u8>, A
     let malformed = || Answer::Problem(err::ERR_MALFORMED_MESSAGE, None);
     let (method, target) = request_line(head).ok_or_else(malformed)?;
     let headers = parse_headers(head).ok_or_else(malformed)?;
+    // S1.6 S6-R27: the reprovision route, its query apart (R27-a)
+    let (path, query) = target
+        .split_once('?')
+        .map_or((target, None), |(p, q)| (p, Some(q)));
+    if path == REPROVISION_PATH {
+        let rest = buf.get(head_end.saturating_add(4)..).unwrap_or_default();
+        return reprovision(input, rest, method, query, &headers, peer, dev, trust);
+    }
     let action = match target {
         ENABLE_PATH => ACTION_ENABLE,
         DISABLE_PATH => ACTION_DISABLE,
@@ -294,12 +392,104 @@ fn handle(input: &mut impl Read, peer: Peer, dev: &DevMode) -> Result<Vec<u8>, A
     match outcome {
         Ok(_) => {
             let view = dev.view().map_err(|c| Answer::Problem(c, None))?;
-            serde_json::to_vec(&view).map_err(|_| Answer::Problem(err::ERR_INTERNAL, None))
+            serde_json::to_vec(&view)
+                .map(Reply::Accepted)
+                .map_err(|_| Answer::Problem(err::ERR_INTERNAL, None))
         }
         Err(Refused::Entry { reasons, mode }) => Err(Answer::Entry(reasons, mode.as_str())),
         Err(Refused::NotInDevelopment) => Err(Answer::Problem(mgt::MGT_DEV_MODE_REQUIRED, None)),
         Err(Refused::Code(c)) => Err(Answer::Problem(c, None)),
     }
+}
+
+/// `POST /local/v1/trust/reprovision` after the head (S1.6 S6-R27, R27-a..e); `rest` is what arrived after the head.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the head's parts, the peer and the two hosts"
+)]
+fn reprovision(
+    input: &mut impl Read,
+    rest: &[u8],
+    method: &str,
+    query: Option<&str>,
+    headers: &Headers,
+    peer: Peer,
+    dev: &DevMode,
+    trust: &TrustRoute<'_>,
+) -> Result<Reply, Answer> {
+    let malformed = || Answer::Problem(err::ERR_MALFORMED_MESSAGE, None);
+    // R27-e: outside the initial pid namespace SO_PEERCRED's uid is not this host's; refused for every peer, audited
+    if !trust.initial_pid_ns {
+        dev.refuse_peer(peer, ACTION_UNROUTED);
+        return Err(Answer::Problem(mgt::MGT_LOCAL_ONLY_OPERATION, None));
+    }
+    // a non-root peer, before its body is read: refused and audited as a development request is (SEAM-17 OD-MGT-13)
+    if peer.uid != 0 {
+        dev.refuse_peer(peer, ACTION_UNROUTED);
+        return Err(Answer::Problem(mgt::MGT_LOCAL_ONLY_OPERATION, None));
+    }
+    // uid 0 only from here
+    if method != "POST" {
+        return Err(Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None));
+    }
+    if headers.has("transfer-encoding") || headers.has("expect") {
+        return Err(malformed());
+    }
+    let declared = match headers.all("content-length").as_slice() {
+        [one] if !one.is_empty() && one.bytes().all(|b| b.is_ascii_digit()) => one
+            .parse::<usize>()
+            .map_err(|_| Answer::Status(err::ERR_LIMIT_EXCEEDED, 413))?,
+        _ => return Err(malformed()),
+    };
+    // R27-b
+    if declared > REPROVISION_MAX_BODY_BYTES {
+        return Err(Answer::Status(err::ERR_LIMIT_EXCEEDED, 413));
+    }
+    match headers.all("idempotency-key").as_slice() {
+        [] => return Err(Answer::Problem(err::ERR_IDEMPOTENCY_KEY_REQUIRED, None)),
+        [k] if valid_idempotency_key(k) => {}
+        _ => return Err(Answer::Problem(err::ERR_IDEMPOTENCY_KEY_INVALID, None)),
+    }
+    let mut body = rest.to_vec();
+    let mut chunk = [0u8; 4096];
+    while body.len() < declared {
+        let n = input.read(&mut chunk).map_err(|_| Answer::Close)?;
+        if n == 0 {
+            return Err(Answer::Close);
+        }
+        body.extend_from_slice(chunk.get(..n).ok_or(Answer::Close)?);
+    }
+    if body.len() != declared {
+        return Err(malformed());
+    }
+    // R27-a: the body is the policy file's exact bytes; the count of skipped unreadable records is the only query key
+    let over_unreadable = match query {
+        None => None,
+        Some(q) => Some(over_unreadable(q).ok_or(Answer::Problem(
+            mgt::MGT_FIELD_INVALID,
+            Some("over_unreadable"),
+        ))?),
+    };
+    let Some(packages) = trust.packages else {
+        return Err(Answer::Problem(err::ERR_DEPENDENCY_UNAVAILABLE, None));
+    };
+    match packages.reprovision_trust((peer.uid, peer.gid), &body, over_unreadable) {
+        Reprovision::Done { body, tag } => Ok(Reply::Tagged(body, tag)),
+        Reprovision::Refused {
+            code,
+            field,
+            params,
+        } => Err(Answer::Params(code, field, params)),
+    }
+}
+
+/// The query `over_unreadable=<decimal u64>` and nothing else (R27-a).
+fn over_unreadable(query: &str) -> Option<u64> {
+    let n = query.strip_prefix("over_unreadable=")?;
+    if n.is_empty() || !n.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    n.parse().ok()
 }
 
 #[cfg(test)]
