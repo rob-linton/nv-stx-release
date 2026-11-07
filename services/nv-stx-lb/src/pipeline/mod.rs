@@ -74,6 +74,7 @@ mod multipart;
 mod relay;
 pub(crate) mod render;
 pub(crate) mod stage;
+pub(crate) mod warn_gate;
 
 #[cfg(test)]
 pub(crate) mod double;
@@ -445,19 +446,28 @@ impl<C: MonotonicClock> Pipeline<C> {
         }
         answer.keep_alive = answer.keep_alive && counted.complete();
         if unread || answer.response.status >= 500 {
-            tracing::warn!(
-                listener = crate::serve::LB_S3_NAME,
-                req = %request_id,
-                op = ?answer.op,
-                stage = answer.stage.name(),
-                status = answer.response.status,
-                err.code = answer.code.name(),
-                body_declared = counted.expected(),
-                body_read = read_before,
-                body_drained = counted.consumed().saturating_sub(read_before),
-                keep_alive = answer.keep_alive,
-                "lb.s3 request answered with its body unread or a server error"
-            );
+            let emit = || {
+                tracing::warn!(
+                    listener = crate::serve::LB_S3_NAME,
+                    req = %request_id,
+                    op = ?answer.op,
+                    stage = answer.stage.name(),
+                    status = answer.response.status,
+                    err.code = answer.code.name(),
+                    body_declared = counted.expected(),
+                    body_read = read_before,
+                    body_drained = counted.consumed().saturating_sub(read_before),
+                    keep_alive = answer.keep_alive,
+                    "lb.s3 request answered with its body unread or a server error"
+                );
+            };
+            // SEAM-18: a refusal before SigV4 verified is anyone's to raise at request rate, so its line is
+            // rate-limited with a suppressed count; a verified request's is not
+            if answer.stage.authenticated() {
+                emit();
+            } else {
+                warn_gate::PRE_AUTH.warn(emit);
+            }
         }
         answer
     }

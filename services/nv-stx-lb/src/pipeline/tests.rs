@@ -1627,6 +1627,49 @@ fn create_tenant_principal_is_allowed_to_the_namespace_owner_only() {
     assert!(d.seen.lock().unwrap().is_empty(), "no META call");
 }
 
+/// SEAM-18 (WARN rate-limited with a suppressed count; #1198 review M2): N lines an unauthenticated client raises in
+/// one window write at most the gate's budget, and the next window writes one line carrying the rest's count. DENY: 50
+/// pre-auth WARNs in a window write 10. PRESERVE: the next window's first line is written, after exactly one
+/// suppressed-count line of 40.
+#[test]
+fn pre_auth_warnings_are_rate_limited_with_one_suppressed_count_line() {
+    use super::warn_gate::{PER_WINDOW, WINDOW_MS, WarnGate};
+    const N: u64 = 50;
+    let gate = WarnGate::new(PER_WINDOW, WINDOW_MS);
+    let log = Arc::new(AllLog::default());
+    tracing::subscriber::with_default(Arc::clone(&log), || {
+        tracing::callsite::rebuild_interest_cache();
+        for _ in 0..N {
+            gate.warn_at(7, || {
+                tracing::warn!("lb.s3 head read failed (the transport)");
+            });
+        }
+        gate.warn_at(7 + WINDOW_MS, || {
+            tracing::warn!("lb.s3 head read failed (the transport)");
+        });
+    });
+    let lines = log.0.lock().unwrap().clone();
+    let refusals = lines
+        .iter()
+        .filter(|l| l.contains("head read failed"))
+        .count();
+    let counts: Vec<&String> = lines
+        .iter()
+        .filter(|l| l.contains("warnings suppressed"))
+        .collect();
+    assert_eq!(
+        refusals,
+        usize::try_from(PER_WINDOW).unwrap() + 1,
+        "DENY: {N} in one window write the budget only: {lines:?}"
+    );
+    assert_eq!(counts.len(), 1, "one suppressed-count line: {lines:?}");
+    let left = N - u64::from(PER_WINDOW);
+    assert!(
+        counts[0].contains(&format!("suppressed={left};")),
+        "it carries the {left} suppressed: {counts:?}"
+    );
+}
+
 /// A test-only subscriber recording every event and span field at every level, TRACE included, on the thread it is
 /// the default of.
 #[derive(Default)]

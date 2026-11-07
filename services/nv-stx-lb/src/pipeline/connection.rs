@@ -51,13 +51,18 @@ impl ConnOutcome {
                 outcome = "no_sni",
                 "lb.s3 handshake completed without SNI; closed with no response"
             ),
-            // a close the client did not ask for (T1-37 r5: client-side `transport` refusals with a silent lb log)
-            ConnOutcome::Closed { requests, why } if abnormal(why) => tracing::warn!(
-                listener = LB_S3_NAME,
-                outcome = why,
-                requests,
-                "lb.s3 connection closed by the lb or the transport"
-            ),
+            // a close the client did not ask for (T1-37 r5: client-side `transport` refusals with a silent lb log); any
+            // client can cause one at connection rate, so the line is rate-limited (SEAM-18, warn_gate)
+            ConnOutcome::Closed { requests, why } if abnormal(why) => {
+                super::warn_gate::PRE_AUTH.warn(|| {
+                    tracing::warn!(
+                        listener = LB_S3_NAME,
+                        outcome = why,
+                        requests,
+                        "lb.s3 connection closed by the lb or the transport"
+                    );
+                });
+            }
             ConnOutcome::Closed { requests, why } => tracing::debug!(
                 listener = LB_S3_NAME,
                 outcome = why,
@@ -287,14 +292,17 @@ pub(crate) async fn connection<E: IdEntropy, C: MonotonicClock>(
                 })
                 .await;
                 if !matches!(sent, Ok(Ok(()))) {
-                    tracing::warn!(
-                        listener = LB_S3_NAME,
-                        req = %request_id,
-                        status = answer.response.status,
-                        timed_out = sent.is_err(),
-                        io.kind = ?sent.ok().and_then(Result::err).map(|e| e.kind()),
-                        "lb.s3 response write failed"
-                    );
+                    // a client that stops reading causes it, signed or not: rate-limited (SEAM-18, warn_gate)
+                    super::warn_gate::PRE_AUTH.warn(|| {
+                        tracing::warn!(
+                            listener = LB_S3_NAME,
+                            req = %request_id,
+                            status = answer.response.status,
+                            timed_out = sent.is_err(),
+                            io.kind = ?sent.as_ref().ok().and_then(|r| r.as_ref().err()).map(std::io::Error::kind),
+                            "lb.s3 response write failed"
+                        );
+                    });
                     return ConnOutcome::Closed {
                         requests: answered,
                         why: "write_failed",
@@ -337,12 +345,15 @@ fn refused_head(tls: Tls, answered: usize, e: &std::io::Error) -> ConnOutcome {
             why: "client_eof",
         };
     }
-    tracing::warn!(
-        listener = LB_S3_NAME,
-        requests = answered,
-        io.kind = ?e.kind(),
-        "lb.s3 head read failed (the transport)"
-    );
+    // any client can cause it (a reset mid-head): rate-limited (SEAM-18, warn_gate)
+    super::warn_gate::PRE_AUTH.warn(|| {
+        tracing::warn!(
+            listener = LB_S3_NAME,
+            requests = answered,
+            io.kind = ?e.kind(),
+            "lb.s3 head read failed (the transport)"
+        );
+    });
     ConnOutcome::Closed {
         requests: answered,
         why: "transport",
