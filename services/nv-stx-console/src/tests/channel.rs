@@ -298,11 +298,13 @@ async fn open_path(
     Ok((status, None, String::from_utf8(body).unwrap()))
 }
 
+/// The problem document's `detail_code` ("" when concealed); anything that is not a problem document comes back as
+/// `not a problem: <text>`, so a status assertion names what was served.
 fn detail_code(problem: &str) -> String {
-    serde_json::from_str::<serde_json::Value>(problem).unwrap()["detail_code"]
-        .as_str()
-        .unwrap_or_default()
-        .to_owned()
+    match serde_json::from_str::<serde_json::Value>(problem) {
+        Ok(v) => v["detail_code"].as_str().unwrap_or_default().to_owned(),
+        Err(_) => format!("not a problem: {problem}"),
+    }
 }
 
 fn code_of(code: ErrorCode) -> u32 {

@@ -313,9 +313,9 @@ fn ct_net_30_s3_alpn_and_groups_both_halves() {
     run.r.unwrap();
     assert_eq!(run.c.alpn_protocol(), Some(&b"http/1.1"[..]));
     // DENY: h2 only.
-    let h2 = Arc::new(client_with(&p, S3_KX_GROUPS, &[b"h2"]));
+    let h2_only = Arc::new(client_with(&p, S3_KX_GROUPS, &[b"h2"]));
     assert_eq!(
-        alert(connect(&h2, &srv, NAME).r),
+        alert(connect(&h2_only, &srv, NAME).r),
         AlertDescription::NoApplicationProtocol
     );
     // DENY: a client offering only secp384r1 shares no group with the row.

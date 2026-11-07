@@ -369,7 +369,7 @@ fn admit<B>(req: &Request<B>, peer: &Peer, console: &Console) -> Result<Admitted
         CredentialRefusal::BindingGeneration => con::CON_BINDING_STALE,
         _ => forbidden,
     })?;
-    // SEAM-23 INV-CON-10: a removed device keeps no channel (CON_CREDENTIAL_REVOKED is Fenced: 409)
+    // §3.8 "device not Removed": a removed device keeps no channel (CON_CREDENTIAL_REVOKED is Fenced: 409)
     if record.state == REMOVED {
         return Err(con::CON_CREDENTIAL_REVOKED);
     }
@@ -506,7 +506,7 @@ fn check_hello(hello: &Hello, a: &Admitted, console: &Console) -> Result<(), Err
     if hello.node_id != a.node || hello.console_id != console.store.identity().console_id {
         return Err(con::CON_WRONG_CONSOLE);
     }
-    // SEAM-23 INV-CON-16: the generation triple is the record's
+    // R-C5 (§3.10.1 keys 8-10): the generation triple is the record's
     if hello.binding_generation.get() != a.record.binding_generation
         || hello.credential_generation.get() != a.record.credential_generation
         || hello.delegation_revision != a.record.delegation_revision

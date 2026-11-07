@@ -328,7 +328,7 @@ pub(crate) async fn serve(listener: TcpListener, acceptor: TlsAcceptor, console:
             else {
                 return;
             };
-            // SEAM-23 §3.8 OD-CON-02: h2 carries the card channel route only (S1.9 C1b-1)
+            // SEAM-23 OD-CON-02: h2 carries the card channel route only (§3.8 default binding, S1.9 C1b-1)
             if tls.get_ref().1.alpn_protocol() == Some(b"h2".as_slice()) {
                 channel::serve_connection(tls, console).await;
                 return;

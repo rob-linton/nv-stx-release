@@ -74,7 +74,7 @@ impl HelloRefusal {
 /// # Errors
 /// The first failing check.
 pub(crate) fn check(prefix: &[u8; PREFIX_LEN]) -> Result<(), HelloRefusal> {
-    let [ty, v0, v1, l0, l1, hs, h0, h1, h2] = *prefix;
+    let [ty, v0, v1, l0, l1, hs, hl0, hl1, hl2] = *prefix;
     if ty != CONTENT_HANDSHAKE {
         return Err(HelloRefusal::NotHandshake);
     }
@@ -88,7 +88,7 @@ pub(crate) fn check(prefix: &[u8; PREFIX_LEN]) -> Result<(), HelloRefusal> {
         return Err(HelloRefusal::NotClientHello);
     }
     // SEAM-07 INV-S3-07: the pre-auth parser's allocation is bounded before rustls joins anything
-    if u32::from_be_bytes([0, h0, h1, h2]) > CLIENT_HELLO_MAX {
+    if u32::from_be_bytes([0, hl0, hl1, hl2]) > CLIENT_HELLO_MAX {
         return Err(HelloRefusal::TooLong);
     }
     Ok(())
@@ -362,8 +362,8 @@ impl Budget {
                 self.message_at = self.message_at.saturating_add(n);
                 rest = tail;
                 if self.message_at == self.message.len() {
-                    let [_, h0, h1, h2] = self.message;
-                    let declared = u32::from_be_bytes([0, h0, h1, h2]);
+                    let [_, hl0, hl1, hl2] = self.message;
+                    let declared = u32::from_be_bytes([0, hl0, hl1, hl2]);
                     // SEAM-07 INV-S3-07: §3.3 "ClientHello declared length" holds for every plaintext handshake
                     // message, the ClientHello after a HelloRetryRequest included
                     if declared > CLIENT_HELLO_MAX {
@@ -934,8 +934,8 @@ mod tests {
     fn prefix(ty: u8, ver: u16, rec: u16, hs: u8, len: u32) -> [u8; PREFIX_LEN] {
         let [v0, v1] = ver.to_be_bytes();
         let [l0, l1] = rec.to_be_bytes();
-        let [_, h0, h1, h2] = len.to_be_bytes();
-        [ty, v0, v1, l0, l1, hs, h0, h1, h2]
+        let [_, hl0, hl1, hl2] = len.to_be_bytes();
+        [ty, v0, v1, l0, l1, hs, hl0, hl1, hl2]
     }
 
     /// PRESERVE: a ClientHello of up to 16,384 declared bytes in record versions 0x0301-0x0303 passes. DENY: each
