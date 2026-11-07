@@ -7705,6 +7705,49 @@ mod tests {
         );
     }
 
+    /// The console's twin of [`ct_ws_23_agent_mints_its_issuer_kinds_only`] (nv-stx's SEAM-01 grant of 8 November 2026,
+    /// condition 4): nv-stx-console mints `AuditEventId` 0x00A3 for its own C1 records, and its grant is exactly this
+    /// list, so a later widening fails here.
+    #[test]
+    fn ct_ws_23_console_mints_its_c1_audit_event_ids() {
+        let l = layers();
+        for src in [
+            "fn audit() { let id = AuditEventId::generate(&mut e); }",
+            "fn audit() { let id = TypedId::<AuditEventKind>::generate(&mut e); }",
+        ] {
+            let v = mint_call_violations("nv-stx-console", src, &l);
+            assert!(v.is_empty(), "{v:?}");
+        }
+        for src in [
+            "fn audit() { let id = NodeId::generate(&mut e); }",
+            "fn audit() { let id = TenantId::generate(&mut e); }",
+        ] {
+            let v = mint_call_violations("nv-stx-console", src, &l);
+            assert!(
+                v.iter().any(|m| m.contains("outside its [mint.kinds]")),
+                "{v:?}"
+            );
+        }
+        assert_eq!(
+            l.mint_kinds().get("nv-stx-console").cloned(),
+            Some(
+                [
+                    "0x000F",
+                    "0x0016",
+                    "0x0017",
+                    "0x0018",
+                    "0x001D",
+                    "0x00A3",
+                    "0x00C0-0x00CF",
+                    "0x00D0",
+                    "0x00E8"
+                ]
+                .map(String::from)
+                .to_vec()
+            )
+        );
+    }
+
     /// SEAM-01 CT-WS-72 (0.68; SEAM-12 INV-NET-39): `PeerCred::from_socket_peer` is refused outside nv-stx-net and
     /// nv-stx-peer-seal by every route (path with and without a call, qualified path, `impl … for`, `use … as`,
     /// `type X =`, a macro metavariable), and passes in the two holders. PRESERVE: nv-stx-transport's unrelated

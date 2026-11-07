@@ -158,3 +158,187 @@ fn a_torn_or_damaged_journal_fails_the_open() {
     assert!(ConsoleStore::open(&d).is_ok());
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// A C1 audit event as the tests read it: the decoded envelope's fields by name, IDs as their canonical text.
+#[derive(Clone, Debug)]
+pub(crate) struct C1View {
+    pub(crate) index: u64,
+    pub(crate) kind: &'static str,
+    pub(crate) action: u32,
+    /// The administrator (`PrincipalId` text), `None` for an anonymous actor.
+    pub(crate) principal: Option<String>,
+    /// The actor's session (`CredentialId` text).
+    pub(crate) session: Option<String>,
+    /// The target scope's node (`NodeId` text), `None` for the system scope.
+    pub(crate) node: Option<String>,
+    pub(crate) resource_kind: String,
+    pub(crate) resource_id: Vec<u8>,
+    /// The denial's registered code, `None` when it succeeded.
+    pub(crate) denied: Option<String>,
+    pub(crate) event: nv_stx_telemetry::audit::proto::AuditEvent,
+}
+
+/// Every C1 record of `e`, decoded (each through the SEAM-18 envelope validator).
+pub(crate) fn c1_view(e: &super::Enrollment) -> Vec<C1View> {
+    use nv_stx_telemetry::audit::proto::{actor::Actor, audit_outcome::Outcome};
+    use nv_stx_types::id::NodeId;
+    e.c1.iter()
+        .map(|r| {
+            let d = nv_stx_telemetry::audit::decode(&r.event).expect("a C1 event decodes");
+            let ev = d.event().clone();
+            let text = |b: &[u8]| {
+                PrincipalId::from_bytes(<[u8; 16]>::try_from(b).unwrap())
+                    .unwrap()
+                    .to_text()
+            };
+            let (principal, session) = match ev.actor.as_ref().and_then(|a| a.actor.as_ref()) {
+                Some(Actor::Principal(p)) => (
+                    Some(text(&p.principal_id)),
+                    (!p.session_id.is_empty()).then(|| {
+                        CredentialId::from_bytes(<[u8; 16]>::try_from(&p.session_id[..]).unwrap())
+                            .unwrap()
+                            .to_text()
+                    }),
+                ),
+                _ => (None, None),
+            };
+            let t = ev.target.clone().unwrap_or_default();
+            let node = t.scope.as_ref().filter(|s| !s.node_id.is_empty()).map(|s| {
+                NodeId::from_bytes(<[u8; 16]>::try_from(&s.node_id[..]).unwrap())
+                    .unwrap()
+                    .to_text()
+            });
+            let denied = match ev.outcome.as_ref().and_then(|o| o.outcome.as_ref()) {
+                Some(Outcome::Denied(x)) => Some(x.reason.clone()),
+                _ => None,
+            };
+            C1View {
+                index: r.index,
+                kind: nv_stx_telemetry::audit::kinds::lookup(ev.kind_code)
+                    .expect("a registered kind")
+                    .name,
+                action: ev.action,
+                principal,
+                session,
+                node,
+                resource_kind: t.resource_kind,
+                resource_id: t.resource_id,
+                denied,
+                event: ev,
+            }
+        })
+        .collect()
+}
+
+/// One C1 record of a session created by the first administrator, next in `s`'s chain, written through `transact`.
+fn write_c1(s: &ConsoleStore, session: u8) {
+    let draft = crate::api::audit::session_created(*admin().principal_id.as_bytes(), [session; 16]);
+    s.transact(|e| {
+        crate::api::audit::record(e, s.console_id_bytes(), 1_700_000_000_000, &draft)
+            .map(|r| (vec![r], ()))
+    })
+    .unwrap();
+}
+
+#[test]
+fn a_legacy_v1_audit_record_is_read_explicitly_and_never_written_again() {
+    let d = scratch("c1-legacy");
+    let s = ConsoleStore::create(&d, identity(), admin()).unwrap();
+    // a dev store's interim v1 JSON 0xC00C record (before C1a)
+    let legacy = super::enrollment::AuditRecord {
+        kind: "con.enrollment.grant_created".into(),
+        at_unix_ms: 1,
+        principal: Some(admin().principal_id.to_text()),
+        grant: None,
+        device_authorization: None,
+        node_id: None,
+        outcome: "created".into(),
+    };
+    s.append_raw(
+        super::REC_AUDIT,
+        super::PAYLOAD_V1,
+        serde_json::to_vec(&legacy).unwrap(),
+    );
+    write_c1(&s, 7);
+    drop(s);
+    let s = ConsoleStore::open(&d).unwrap();
+    // read: the legacy record as legacy, the C1 record as its SEAM-18 event
+    assert_eq!(s.read(|e| e.audit.clone()).unwrap(), vec![legacy.clone()]);
+    let v = s.read(c1_view).unwrap();
+    assert_eq!(v.len(), 1);
+    assert_eq!((v[0].index, v[0].kind), (1, "mgt.session.created"));
+    // never written again: a batch carrying it is refused before any write
+    let before = std::fs::metadata(d.join(JOURNAL_FILE)).unwrap().len();
+    let r = s.transact(|_| Ok::<_, ()>((vec![super::Rec::Audit(legacy)], ())));
+    assert!(matches!(r, Err(super::TxnError::Store(_))));
+    assert_eq!(
+        std::fs::metadata(d.join(JOURNAL_FILE)).unwrap().len(),
+        before
+    );
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_c1_record_out_of_chain_is_refused_at_write_and_at_open() {
+    let d = scratch("c1-chain");
+    let s = ConsoleStore::create(&d, identity(), admin()).unwrap();
+    write_c1(&s, 1);
+    write_c1(&s, 2);
+    let v = s.read(|e| e.c1.clone()).unwrap();
+    assert_eq!((v[0].index, v[1].index, v[1].prev), (1, 2, v[0].digest()));
+    // DENY at write: a record reusing index 2, or not linking its predecessor, writes nothing
+    let before = std::fs::metadata(d.join(JOURNAL_FILE)).unwrap().len();
+    for (index, prev) in [(2, v[0].digest()), (3, [0; 32]), (4, v[1].digest())] {
+        let bad = super::C1Record {
+            index,
+            prev,
+            event: v[1].event.clone(),
+        };
+        let r = s.transact(|_| Ok::<_, ()>((vec![super::Rec::C1(bad)], ())));
+        assert!(matches!(r, Err(super::TxnError::Store(_))), "{index}");
+    }
+    assert_eq!(
+        std::fs::metadata(d.join(JOURNAL_FILE)).unwrap().len(),
+        before
+    );
+    // PRESERVE: the next in chain is written
+    write_c1(&s, 3);
+    // DENY at open: a planted record that reuses an index fails the open
+    let replay = super::C1Record {
+        index: 3,
+        prev: s.read(|e| e.c1[2].digest()).unwrap(),
+        event: v[1].event.clone(),
+    };
+    s.append_raw(super::REC_AUDIT, super::PAYLOAD_C1, replay.payload());
+    drop(s);
+    assert!(matches!(
+        ConsoleStore::open(&d),
+        Err(ConsoleStoreError::Damaged("C1 audit chain"))
+    ));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_v2_frame_that_is_not_a_c1_event_fails_the_open() {
+    for (tag, record_type, payload) in [
+        // v2 is the C1 payload of 0xC00C only
+        ("c1-family", super::REC_ENROLLMENT_GRANT, vec![0; 41]),
+        // a C1 payload whose event is not a SEAM-18 envelope
+        ("c1-event", super::REC_AUDIT, {
+            let mut p = 1u64.to_be_bytes().to_vec();
+            p.extend_from_slice(&[0; 32]);
+            p.extend_from_slice(b"not an event");
+            p
+        }),
+    ] {
+        let d = scratch(tag);
+        let s = ConsoleStore::create(&d, identity(), admin()).unwrap();
+        s.append_raw(record_type, super::PAYLOAD_C1, payload);
+        drop(s);
+        assert!(
+            matches!(ConsoleStore::open(&d), Err(ConsoleStoreError::Damaged(_))),
+            "{tag}"
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}

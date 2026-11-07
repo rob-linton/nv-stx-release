@@ -13,7 +13,8 @@
 //!     create `pending` (its redeem is `CON_AUTHORIZATION_PENDING`, no credential); a consumed grant cannot be revoked;
 //!   - the grant bytes appear in no response after the create's 201 (list and item), in no audit record, and nowhere
 //!     in the journal (read as bytes after the server stops: raw, base64 or base64url).
-//! - AUDIT: create (×3), revoke, consume and each mismatch outcome write one record, naming IDs only.
+//! - AUDIT: create (×3), revoke, consume and each mismatch outcome write one C1 record (SEAM-18 envelope, WP-D1-01
+//!   C1a), naming IDs only: the grant, the administrator, the redeeming node's scope, a mismatch's registered code.
 
 use std::net::SocketAddr;
 
@@ -32,7 +33,7 @@ use crate::api::enroll::{b64, hex, unb64};
 use crate::api::grants::{AUDIT_CONSUMED, AUDIT_CREATED, AUDIT_MISMATCH, AUDIT_REVOKED};
 use crate::api::issuer::DEVICE_CA_KEY;
 use crate::store::JOURNAL_FILE;
-use crate::store::tests::scratch;
+use crate::store::tests::{C1View, c1_view, scratch};
 use crate::{TLS_CERT_FILE, init, prepare};
 
 const GRANTS: &str = "/v1/system/enrollment-grants";
@@ -243,31 +244,54 @@ fn a_grant_enrols_its_card_once_and_never_leaves_its_one_reveal() {
             assert!(!body.contains(r.as_str()), "{body}");
         }
 
-        // AUDIT: one record per create, revoke and consume, and one per create whose grant did not apply
-        let audit = held.store().read(|e| e.audit.clone()).unwrap();
-        let of = |kind: &str| audit.iter().filter(|a| a.kind == kind).collect::<Vec<_>>();
-        let created: Vec<_> = of(AUDIT_CREATED).iter().map(|a| a.grant.clone().unwrap()).collect();
+        // AUDIT: one C1 record per create, revoke and consume, and one per create whose grant did not apply
+        let all = held.store().read(c1_view).unwrap();
+        // the administrators' sign-ins are records of their own (mgt.session.created); the grants' are con.enrollment.*
+        assert!(all.iter().all(|a| a.kind.starts_with("con.enrollment.") || a.kind == "mgt.session.created"), "{all:?}");
+        let audit: Vec<_> = all.iter().filter(|a| a.kind.starts_with("con.enrollment.")).cloned().collect();
+        let name = |code: u32| nv_stx_telemetry::audit::kinds::lookup(code).unwrap().name;
+        let of = |kind: u32| audit.iter().filter(|a| a.kind == name(kind)).collect::<Vec<_>>();
+        let grant_text = |a: &C1View| {
+            EnrollmentGrantId::from_bytes(<[u8; 16]>::try_from(&a.resource_id[..]).unwrap())
+                .unwrap()
+                .to_text()
+        };
+        assert!(audit.iter().all(|a| a.resource_kind == "enrollment_grant"), "{audit:?}");
+        let created: Vec<_> = of(AUDIT_CREATED).iter().map(|a| grant_text(a)).collect();
         assert_eq!(created, vec![ga.clone(), gr.clone(), gx.clone()]);
         assert!(of(AUDIT_CREATED).iter().all(|a| a.principal.as_deref() == Some(admin_id.to_text().as_str())));
         let revoked = of(AUDIT_REVOKED);
         assert_eq!(revoked.len(), 1, "a repeat revoke writes nothing: {audit:?}");
-        assert_eq!(revoked[0].grant.as_deref(), Some(gr.as_str()));
+        assert_eq!(grant_text(revoked[0]), gr);
         let consumed = of(AUDIT_CONSUMED);
         assert_eq!(consumed.len(), 1, "{audit:?}");
+        // the card is not authenticated to the console at redeem: anonymous, in the redeeming node's scope
         assert_eq!(
-            (consumed[0].grant.as_deref(), consumed[0].device_authorization.as_deref(), consumed[0].outcome.as_str()),
-            (Some(ga.as_str()), Some(dza.as_str()), "approved")
+            (grant_text(consumed[0]), consumed[0].principal.as_deref(), consumed[0].denied.as_deref()),
+            (ga.clone(), None, None)
         );
-        assert_eq!(consumed[0].node_id.as_deref(), Some(a_card.node.to_text().as_str()));
-        let mismatches: Vec<_> = of(AUDIT_MISMATCH).iter().map(|a| a.outcome.clone()).collect();
+        assert_eq!(consumed[0].node.as_deref(), Some(a_card.node.to_text().as_str()));
+        let mismatches: Vec<_> = of(AUDIT_MISMATCH).iter().map(|a| a.denied.clone().unwrap()).collect();
         assert_eq!(
             mismatches,
-            ["fingerprint_not_allowed", "consumed", "revoked", "expired", "unknown_grant"]
+            [
+                "CON_FINGERPRINT_MISMATCH",
+                "CON_AUTHORIZATION_CONSUMED",
+                "CON_CREDENTIAL_REVOKED",
+                "CON_AUTHORIZATION_EXPIRED",
+                "CON_AUTHORIZATION_DENIED",
+            ]
         );
+        // an unknown grant names none
+        assert!(of(AUDIT_MISMATCH).last().unwrap().resource_id.is_empty());
+        // C1 records are written once each, chained from index 1
+        assert!(all.iter().enumerate().all(|(i, a)| a.index == i as u64 + 1));
         let audit_text = format!("{audit:?}");
+        let audit_bytes = held.store().read(|e| e.c1.iter().flat_map(|r| r.event.clone()).collect::<Vec<u8>>()).unwrap();
         for r in [&ga_reveal, &gr_reveal, &gx_reveal] {
             let raw = unb64(r, false).unwrap();
             assert!(!audit_text.contains(r.as_str()) && !audit_text.contains(&hex(&raw)));
+            assert!(!contains(&audit_bytes, &raw) && !contains(&audit_bytes, r.as_bytes()));
         }
         server.abort();
         [ga_reveal, gr_reveal, gx_reveal]

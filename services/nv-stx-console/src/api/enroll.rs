@@ -46,14 +46,15 @@ use nv_stx_identity::cert::{
 };
 use nv_stx_identity::node::NodeFingerprint;
 use nv_stx_mgmt_api::meta::Rfc3339Millis;
-use nv_stx_types::id::{DeviceAuthorizationId, DeviceGroupId, NodeId};
+use nv_stx_telemetry::audit::kinds::{CON_BINDING_ADMIN_REMOVED, CON_BINDING_REVOKED};
+use nv_stx_types::id::{ConsoleBindingId, DeviceAuthorizationId, DeviceGroupId, NodeId};
 use serde::{Deserialize, Serialize};
 
 use super::channel::{ChannelView, Channels, Settled};
 use super::{Answer, Console, channel, entropy, grants};
 use crate::store::{
-    AuditRecord, AuthState, DeviceAuthorization, Enrollment, EnrollmentGrant, GrantState,
-    PendingDelegation, Rec, RegisteredDevice, TxnError, role_name,
+    AuthState, DeviceAuthorization, Enrollment, EnrollmentGrant, GrantState, PendingDelegation,
+    Rec, RegisteredDevice, TxnError, role_name,
 };
 
 /// The ceremony's collection.
@@ -638,7 +639,13 @@ pub(crate) async fn create(body: &[u8], console: &Arc<Console>) -> Answer {
             }
             match grant_digest.as_deref() {
                 None => recs.push(Rec::Authorization(rec)),
-                Some(digest) => recs.extend(apply_grant(e, digest, rec, now)),
+                Some(digest) => recs.extend(apply_grant(
+                    e,
+                    c.store.console_id_bytes(),
+                    digest,
+                    rec,
+                    now,
+                )?),
             }
             Ok((recs, ()))
         })
@@ -679,11 +686,39 @@ pub(crate) async fn create(body: &[u8], console: &Arc<Console>) -> Answer {
 /// node under another MK) approves `rec` with the grant's actions ∩ the requested ones (in request order) and is
 /// consumed by it, in this batch. Anything else leaves `rec` pending for a human. Either way one audit record names
 /// what happened; none carries the grant bytes.
-fn apply_grant(e: &Enrollment, digest: &str, rec: DeviceAuthorization, now: u64) -> Vec<Rec> {
-    let at = Some((rec.id.clone(), rec.node_id.clone()));
+///
+/// The C1 record's actor is anonymous (the card is not authenticated to the console at create), its target the grant
+/// in the card's node scope; a refusal carries the nearest registered CON code: an unknown grant
+/// `CON_AUTHORIZATION_DENIED`, consumed `CON_AUTHORIZATION_CONSUMED`, revoked `CON_CREDENTIAL_REVOKED`, expired
+/// `CON_AUTHORIZATION_EXPIRED`, a fingerprint it does not allow `CON_FINGERPRINT_MISMATCH`, no common action
+/// `CON_ACTION_NOT_DELEGATED`, another MK's registration `CON_OWNER_CONFLICT`.
+fn apply_grant(
+    e: &Enrollment,
+    console_id: [u8; 16],
+    digest: &str,
+    rec: DeviceAuthorization,
+    now: u64,
+) -> Result<Vec<Rec>, ErrorCode> {
+    let node = rec.node_id.clone();
+    let audit = |kind, grant: Option<&str>, refused| {
+        grants::audit(
+            e,
+            console_id,
+            now,
+            kind,
+            super::audit::Who::Anonymous,
+            grant,
+            Some(&node),
+            refused,
+        )
+    };
     let Some(g) = e.grant_by_digest(digest) else {
-        let a = grants::audit(grants::AUDIT_MISMATCH, now, None, None, at, "unknown_grant");
-        return vec![Rec::Authorization(rec), a];
+        let a = audit(
+            grants::AUDIT_MISMATCH,
+            None,
+            Some(con::CON_AUTHORIZATION_DENIED),
+        )?;
+        return Ok(vec![Rec::Authorization(rec), a]);
     };
     let delegated: Vec<String> = rec
         .requested_actions
@@ -692,47 +727,33 @@ fn apply_grant(e: &Enrollment, digest: &str, rec: DeviceAuthorization, now: u64)
         .cloned()
         .collect();
     let refusal = match g.state {
-        GrantState::Consumed => Some("consumed"),
-        GrantState::Revoked => Some("revoked"),
-        GrantState::Active if now >= g.not_after_unix_ms => Some("expired"),
+        GrantState::Consumed => Some(con::CON_AUTHORIZATION_CONSUMED),
+        GrantState::Revoked => Some(con::CON_CREDENTIAL_REVOKED),
+        GrantState::Active if now >= g.not_after_unix_ms => Some(con::CON_AUTHORIZATION_EXPIRED),
         GrantState::Active if !g.allowed_fingerprints.contains(&rec.fingerprint) => {
-            Some("fingerprint_not_allowed")
+            Some(con::CON_FINGERPRINT_MISMATCH)
         }
-        GrantState::Active if delegated.is_empty() => Some("no_common_action"),
-        GrantState::Active if registered_under_another_mk(e, &rec) => Some("recovery_required"),
+        GrantState::Active if delegated.is_empty() => Some(con::CON_ACTION_NOT_DELEGATED),
+        GrantState::Active if registered_under_another_mk(e, &rec) => Some(con::CON_OWNER_CONFLICT),
         GrantState::Active => None,
     };
-    if let Some(why) = refusal {
-        let a = grants::audit(
-            grants::AUDIT_MISMATCH,
-            now,
-            None,
-            Some(g.id.clone()),
-            at,
-            why,
-        );
-        return vec![Rec::Authorization(rec), a];
+    if let Some(code) = refusal {
+        let a = audit(grants::AUDIT_MISMATCH, Some(&g.id), Some(code))?;
+        return Ok(vec![Rec::Authorization(rec), a]);
     }
     let consumed = EnrollmentGrant {
         state: GrantState::Consumed,
         consumed_by: Some(rec.id.clone()),
         ..g.clone()
     };
-    let a = grants::audit(
-        grants::AUDIT_CONSUMED,
-        now,
-        Some(g.issued_by.clone()),
-        Some(g.id.clone()),
-        at,
-        "approved",
-    );
+    let a = audit(grants::AUDIT_CONSUMED, Some(&g.id), None)?;
     let approved = DeviceAuthorization {
         state: AuthState::Approved,
         delegated_actions: delegated,
         approved_by: Some(g.issued_by.clone()),
         ..rec
     };
-    vec![Rec::Authorization(approved), Rec::Grant(consumed), a]
+    Ok(vec![Rec::Authorization(approved), Rec::Grant(consumed), a])
 }
 
 /// `GET /v1/system/device-authorizations` with exactly one filter (SEAM-23 §11 `S/device-authorizations`, "GET list
@@ -1433,20 +1454,27 @@ pub(crate) async fn end_management(
     if !body_ok {
         return Answer::Problem(err::ERR_MALFORMED_MESSAGE, None);
     }
-    let (c, node_id, by, now) = (
-        Arc::clone(console),
-        node_id.to_owned(),
-        session.principal_id.to_text(),
-        now_ms(),
-    );
+    let (c, node_id, now) = (Arc::clone(console), node_id.to_owned(), now_ms());
+    let who = super::audit::Who::Admin {
+        principal: *session.principal_id.as_bytes(),
+        session: Some(*session.session_id.as_bytes()),
+    };
     let done = tokio::task::spawn_blocking(move || {
         c.store.transact(|e: &Enrollment| {
             let Some(d) = e.device(&node_id) else {
                 return Err(err::ERR_CONCEALED_NOT_FOUND);
             };
-            let (state, kind) = match action {
-                EndManagement::Revoke => (channel::REVOKED, "con.binding.revoked"),
-                EndManagement::Remove => (channel::REMOVED, "con.binding.removed"),
+            let (state, kind, audit_action) = match action {
+                EndManagement::Revoke => (
+                    channel::REVOKED,
+                    CON_BINDING_REVOKED,
+                    super::audit::ACTION_BINDINGS_REVOKE,
+                ),
+                EndManagement::Remove => (
+                    channel::REMOVED,
+                    CON_BINDING_ADMIN_REMOVED,
+                    super::audit::ACTION_BINDINGS_DELETE,
+                ),
             };
             let repeat = d.state == state
                 || (action == EndManagement::Revoke && d.state == channel::REMOVED);
@@ -1462,15 +1490,30 @@ pub(crate) async fn end_management(
                 overlap_until_unix_ms: None,
                 ..d.clone()
             };
-            let audit = Rec::Audit(AuditRecord {
-                kind: kind.to_owned(),
-                at_unix_ms: now,
-                principal: Some(by.clone()),
-                grant: None,
-                device_authorization: None,
-                node_id: Some(next.node_id.clone()),
-                outcome: format!("credential_generation<={}", next.revoked_credential_floor),
-            });
+            // C1a: the card (its node scope) and the binding the console learned from its HELLO as the target
+            let node = NodeId::parse_text(&next.node_id).map_err(|_| err::ERR_INTERNAL)?;
+            let binding = next
+                .binding_id
+                .as_deref()
+                .map(ConsoleBindingId::parse_text)
+                .transpose()
+                .map_err(|_| err::ERR_INTERNAL)?;
+            let audit = super::audit::record(
+                e,
+                c.store.console_id_bytes(),
+                now,
+                &super::audit::Draft {
+                    kind,
+                    action: audit_action,
+                    who,
+                    what: super::audit::What::Device {
+                        node: *node.as_bytes(),
+                        binding: binding.map(|b| *b.as_bytes()),
+                    },
+                    refused: None,
+                    details: None,
+                },
+            )?;
             Ok((vec![Rec::Device(next.clone()), audit], (next, true)))
         })
     })

@@ -1,0 +1,255 @@
+//! WP-D1-01 C1a, end to end over loopback TLS: the console's sign-in audit on its C1 stream (SEAM-18 path C1; nv-stx3's
+//! rulings Q1-Q2, 8 November 2026).
+//!
+//! - ALLOW: a sign-in is one `mgt.session.created` record, written before the 201: the administrator and its session,
+//!   target the console session, action 8.
+//! - DENY: a wrong password and an unknown name are each one `mgt.session.login_failed` record per source window
+//!   (anonymous, target the console, `AUZ_LOGIN_FAILED`, `MgtLoginRefused` with origin `http_console`), the same
+//!   record either way, and they take the same time; past the throttle a refused sign-in is one
+//!   `mgt.session.login_throttled` record; refusals inside a window fold into it.
+//! - IDs only: no password, login name, access or refresh token in any C1 event, and no password or token anywhere in
+//!   the journal (read as bytes after the server stops). The console sets no cookie.
+
+use std::net::SocketAddr;
+use std::time::{Duration, Instant};
+
+use nv_stx_auth::local::PasswordPolicy;
+use nv_stx_telemetry::audit::proto::{MgtOrigin, audit_details::Details};
+use nv_stx_types::id::CredentialId;
+use rustls::pki_types::ServerName;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+use super::enroll::contains;
+use super::{PASSWORD, ask, client, code, login};
+use crate::store::JOURNAL_FILE;
+use crate::store::tests::{C1View, c1_view, scratch};
+use crate::{TLS_CERT_FILE, init, prepare};
+
+/// One request from loopback address `from` (127.0.0.0/8 is all loopback): the status and the body.
+async fn ask_from(
+    c: &tokio_rustls::TlsConnector,
+    from: [u8; 4],
+    addr: SocketAddr,
+    req: String,
+) -> (u16, String) {
+    let sock = tokio::net::TcpSocket::new_v4().unwrap();
+    sock.bind(SocketAddr::from((from, 0))).unwrap();
+    let tcp = sock.connect(addr).await.unwrap();
+    let mut tls = c
+        .connect(ServerName::try_from("localhost").unwrap(), tcp)
+        .await
+        .unwrap();
+    tls.write_all(req.as_bytes()).await.unwrap();
+    let mut out = Vec::new();
+    let _ = tls.read_to_end(&mut out).await;
+    let text = String::from_utf8(out).unwrap();
+    let status = text[9..12].parse().unwrap();
+    (status, text.split_once("\r\n\r\n").unwrap().1.to_owned())
+}
+
+/// The C1 events of `kind`, waiting up to 5 s for `n` of them (refusals are written beside the answer).
+async fn wait_for(console: &crate::api::Console, kind: &str, n: usize) -> Vec<C1View> {
+    let until = Instant::now() + Duration::from_secs(5);
+    loop {
+        let v: Vec<C1View> = console
+            .store()
+            .read(c1_view)
+            .unwrap()
+            .into_iter()
+            .filter(|x| x.kind == kind)
+            .collect();
+        if v.len() >= n || Instant::now() > until {
+            return v;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// The refused-login details of `v`: (origin, source key, suppressed).
+fn refused(v: &C1View) -> (i32, Vec<u8>, u32) {
+    let m = match v.event.details.clone().and_then(|d| d.details) {
+        Some(Details::MgtSessionLoginFailed(m) | Details::MgtSessionLoginThrottled(m)) => m,
+        other => panic!("{other:?}"),
+    };
+    (m.common.unwrap().origin, m.source_key, m.suppressed)
+}
+
+#[test]
+fn sign_in_is_audited_on_c1_once_with_ids_only() {
+    let d = scratch("signin");
+    let (_, principal) =
+        init(&d, "root-admin", PASSWORD.as_bytes(), PasswordPolicy::FLOOR).unwrap();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let tokens = rt.block_on(async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (console, cfg) = prepare(&d, addr, None, PasswordPolicy::FLOOR).unwrap();
+        let held = std::sync::Arc::clone(&console);
+        let server = tokio::spawn(crate::api::serve(
+            listener,
+            tokio_rustls::TlsAcceptor::from(cfg),
+            console,
+        ));
+        let cert = std::fs::read(d.join(TLS_CERT_FILE)).unwrap();
+        let c = client(&cert, &[&rustls::version::TLS13]);
+
+        // ALLOW: the sign-in's record is in the store when the 201 arrives
+        let (st, body) = ask(&c, addr, login("root-admin", PASSWORD)).await.unwrap();
+        assert_eq!(st, 201, "{body}");
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let sid = v["session"]["session_id"].as_str().unwrap().to_owned();
+        let tokens = [
+            v["access_token"].as_str().unwrap().to_owned(),
+            v["refresh_token"].as_str().unwrap().to_owned(),
+        ];
+        let all = held.store().read(c1_view).unwrap();
+        assert_eq!(all.len(), 1, "{all:?}");
+        let created = &all[0];
+        assert_eq!(
+            (created.index, created.kind, created.action),
+            (1, "mgt.session.created", 8)
+        );
+        assert_eq!(
+            created.principal.as_deref(),
+            Some(principal.to_text().as_str())
+        );
+        assert_eq!(created.session.as_deref(), Some(sid.as_str()));
+        assert_eq!(created.resource_kind, "console_session");
+        assert_eq!(
+            created.resource_id,
+            CredentialId::parse_text(&sid).unwrap().as_bytes().to_vec()
+        );
+        assert_eq!(
+            (created.node.as_deref(), created.denied.as_deref()),
+            (None, None)
+        );
+
+        // DENY: a wrong password from .2 and an unknown name from .3, three times each, one answer, one time
+        let mut took = [Duration::MAX; 2];
+        for _ in 0..3 {
+            for (i, (from, user, pw)) in [
+                ([127, 0, 0, 2], "root-admin", "not the password at all"),
+                ([127, 0, 0, 3], "nobody-here", PASSWORD),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let t = Instant::now();
+                let (st, body) = ask_from(&c, from, addr, login(user, pw)).await;
+                took[i] = took[i].min(t.elapsed());
+                assert_eq!(
+                    (st, code(&body).as_str()),
+                    (401, "AUZ_LOGIN_FAILED"),
+                    "{user}"
+                );
+            }
+        }
+        let (fast, slow) = (took[0].min(took[1]), took[0].max(took[1]));
+        assert!(
+            slow < fast * 3,
+            "an unknown name and a wrong password differ in time: {took:?}"
+        );
+        // one record per source window (the other two folded), the same record but for the source
+        let failed = wait_for(&held, "mgt.session.login_failed", 2).await;
+        assert_eq!(failed.len(), 2, "{failed:?}");
+        for (f, from) in failed.iter().zip([[127u8, 0, 0, 2], [127, 0, 0, 3]]) {
+            assert_eq!((f.action, f.principal.as_deref()), (8, None));
+            assert_eq!(f.denied.as_deref(), Some("AUZ_LOGIN_FAILED"));
+            assert_eq!(
+                (
+                    f.resource_kind.as_str(),
+                    f.resource_id.as_slice(),
+                    f.node.as_deref()
+                ),
+                ("", &[][..], None)
+            );
+            assert_eq!(
+                refused(f),
+                (
+                    MgtOrigin::HttpConsole as i32,
+                    [&[4u8][..], &from].concat(),
+                    0
+                )
+            );
+        }
+        let strip = |v: &C1View| {
+            let mut e = v.event.clone();
+            e.event_id.clear();
+            e.occurred_unix_ns = 0;
+            e.details = None;
+            e
+        };
+        assert_eq!(strip(&failed[0]), strip(&failed[1]));
+
+        // DENY: past the throttle (5 failures of one pair) a refusal is throttled, one record however many
+        let mut throttled = 0;
+        for _ in 0..8 {
+            let (st, body) = ask_from(
+                &c,
+                [127, 0, 0, 2],
+                addr,
+                login("root-admin", "still not it"),
+            )
+            .await;
+            if code(&body) == "AUZ_RATE_LIMITED" {
+                assert_eq!(st, 429, "{body}");
+                throttled += 1;
+            }
+        }
+        assert!(throttled >= 2, "the throttle engaged: {throttled}");
+        let t = wait_for(&held, "mgt.session.login_throttled", 1).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let t2 = wait_for(&held, "mgt.session.login_throttled", 1).await;
+        assert_eq!((t.len(), t2.len()), (1, 1), "{t2:?}");
+        assert_eq!(t[0].denied.as_deref(), Some("AUZ_RATE_LIMITED"));
+        assert_eq!(refused(&t[0]).1, vec![4, 127, 0, 0, 2]);
+        // still one failed record per source: the window folded the rest
+        assert_eq!(
+            wait_for(&held, "mgt.session.login_failed", 3).await.len(),
+            2
+        );
+
+        // every record once, chained from 1; IDs only in the events
+        let all = held.store().read(c1_view).unwrap();
+        assert!(
+            all.iter().enumerate().all(|(i, a)| a.index == i as u64 + 1),
+            "{all:?}"
+        );
+        let events = held
+            .store()
+            .read(|e| {
+                e.c1.iter()
+                    .flat_map(|r| r.event.clone())
+                    .collect::<Vec<u8>>()
+            })
+            .unwrap();
+        for s in [
+            PASSWORD,
+            "not the password at all",
+            "still not it",
+            "root-admin",
+            "nobody-here",
+            &tokens[0],
+            &tokens[1],
+        ] {
+            assert!(!contains(&events, s.as_bytes()), "{s} in a C1 event");
+        }
+        server.abort();
+        tokens
+    });
+    // the journal, read as bytes after the server stops: no password and no token
+    let journal = std::fs::read(d.join(JOURNAL_FILE)).unwrap();
+    for s in [
+        PASSWORD,
+        "not the password at all",
+        "still not it",
+        &tokens[0],
+        &tokens[1],
+    ] {
+        assert!(!contains(&journal, s.as_bytes()), "{s} in the journal");
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}

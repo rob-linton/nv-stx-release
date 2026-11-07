@@ -21,12 +21,13 @@ use nv_stx_dcbor::DValue;
 use nv_stx_errors::{ErrorCode, auz, con, err};
 use nv_stx_identity::node::NodeFingerprint;
 use nv_stx_mgmt_api::meta::Rfc3339Millis;
-use nv_stx_types::id::EnrollmentGrantId;
+use nv_stx_types::id::{EnrollmentGrantId, NodeId};
 use serde::{Deserialize, Serialize};
 
+use super::audit;
 use super::enroll::{Items, b64, hex, json, now_ms, parse, sha256, store_answer};
 use super::{Answer, Console, entropy};
-use crate::store::{AuditRecord, Enrollment, EnrollmentGrant, GrantState, Rec};
+use crate::store::{Enrollment, EnrollmentGrant, GrantState, Rec};
 
 /// The collection.
 pub(crate) const ENROLLMENT_GRANTS_PATH: &str = "/v1/system/enrollment-grants";
@@ -40,10 +41,10 @@ const MAX_ALLOWED: usize = 16;
 const GRANT_VERSION: u64 = 1;
 
 /// The audit kinds (interim, until the console's SEAM-18 path C1).
-pub(crate) const AUDIT_CREATED: &str = "con.enrollment.grant_created";
-pub(crate) const AUDIT_REVOKED: &str = "con.enrollment.grant_revoked";
-pub(crate) const AUDIT_CONSUMED: &str = "con.enrollment.grant_consumed";
-pub(crate) const AUDIT_MISMATCH: &str = "con.enrollment.grant_mismatch";
+pub(crate) use nv_stx_telemetry::audit::kinds::{
+    CON_ENROLLMENT_GRANT_CONSUMED as AUDIT_CONSUMED, CON_ENROLLMENT_GRANT_CREATED as AUDIT_CREATED,
+    CON_ENROLLMENT_GRANT_MISMATCH as AUDIT_MISMATCH, CON_ENROLLMENT_GRANT_REVOKED as AUDIT_REVOKED,
+};
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -100,25 +101,45 @@ fn view(g: &EnrollmentGrant, now: u64) -> GrantView {
     }
 }
 
-/// One audit record of a grant change (IDs and an outcome word only).
+/// The C1 record of a grant change (C1a): the grant (and the redeeming card, when known) as the target, `who` as the
+/// actor, the refusal's code when `refused`; IDs and a code only, never the grant bytes or a user code.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn audit(
-    kind: &str,
+    e: &Enrollment,
+    console_id: [u8; 16],
     now: u64,
-    principal: Option<String>,
-    grant: Option<String>,
-    authorization: Option<(String, String)>,
-    outcome: &str,
-) -> Rec {
-    let (device_authorization, node_id) = authorization.unzip();
-    Rec::Audit(AuditRecord {
-        kind: kind.to_owned(),
-        at_unix_ms: now,
-        principal,
-        grant,
-        device_authorization,
-        node_id,
-        outcome: outcome.to_owned(),
-    })
+    kind: u32,
+    who: audit::Who,
+    grant: Option<&str>,
+    node: Option<&str>,
+    refused: Option<ErrorCode>,
+) -> Result<Rec, ErrorCode> {
+    let grant = grant
+        .map(|g| EnrollmentGrantId::parse_text(g).map(|g| *g.as_bytes()))
+        .transpose()
+        .map_err(|_| err::ERR_INTERNAL)?;
+    let node = node
+        .map(|n| NodeId::parse_text(n).map(|n| *n.as_bytes()))
+        .transpose()
+        .map_err(|_| err::ERR_INTERNAL)?;
+    let action = match kind {
+        AUDIT_CREATED => audit::ACTION_GRANTS_CREATE,
+        AUDIT_REVOKED => audit::ACTION_GRANTS_REVOKE,
+        _ => audit::ACTION_GRANTS_REDEEM,
+    };
+    audit::record(
+        e,
+        console_id,
+        now,
+        &audit::Draft {
+            kind,
+            action,
+            who,
+            what: audit::What::Grant { grant, node },
+            refused,
+            details: None,
+        },
+    )
 }
 
 /// The grant routes' session rule: unrestricted and not under `must_change` (`AUZ_DENIED`); a failed store read is
@@ -248,16 +269,22 @@ pub(crate) async fn create(
         enrollment_grant: b64(&signed, false),
     };
     let c = Arc::clone(console);
+    let who = audit::Who::Admin {
+        principal: *by.as_bytes(),
+        session: Some(*session.session_id.as_bytes()),
+    };
     let done = tokio::task::spawn_blocking(move || {
-        c.store.transact(|_: &Enrollment| {
+        c.store.transact(|e: &Enrollment| {
             let a = audit(
-                AUDIT_CREATED,
+                e,
+                c.store.console_id_bytes(),
                 now,
-                Some(grant.issued_by.clone()),
-                Some(grant.id.clone()),
+                AUDIT_CREATED,
+                who,
+                Some(&grant.id),
                 None,
-                "active",
-            );
+                None,
+            )?;
             Ok::<_, ErrorCode>((vec![Rec::Grant(grant), a], ()))
         })
     })
@@ -327,6 +354,10 @@ pub(crate) async fn revoke(
         session.principal_id.to_text(),
         now_ms(),
     );
+    let who = audit::Who::Admin {
+        principal: *session.principal_id.as_bytes(),
+        session: Some(*session.session_id.as_bytes()),
+    };
     let done = tokio::task::spawn_blocking(move || {
         c.store.transact(|e: &Enrollment| {
             let Some(g) = e.grant(&eg) else {
@@ -344,13 +375,15 @@ pub(crate) async fn revoke(
             };
             let v = view(&revoked, now);
             let a = audit(
-                AUDIT_REVOKED,
+                e,
+                c.store.console_id_bytes(),
                 now,
-                Some(by.clone()),
-                Some(revoked.id.clone()),
+                AUDIT_REVOKED,
+                who,
+                Some(&revoked.id),
                 None,
-                "revoked",
-            );
+                None,
+            )?;
             Ok((vec![Rec::Grant(revoked), a], v))
         })
     })

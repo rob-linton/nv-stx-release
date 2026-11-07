@@ -1295,15 +1295,17 @@ fn channel_an_admin_revoke_or_remove_ends_the_session_and_refuses_the_channel() 
         assert_eq!(st, 200, "a repeat remove");
 
         // the audit: exactly one record per change, naming the node and the administrator
-        let audit = b.console.store().read(|e| e.audit.clone()).unwrap();
+        let audit = b.console.store().read(crate::store::tests::c1_view).unwrap();
         let of = |kind: &str| audit.iter().filter(|x| x.kind == kind).cloned().collect::<Vec<_>>();
-        let (revoked, removed) = (of("con.binding.revoked"), of("con.binding.removed"));
+        let (revoked, removed) = (of("con.binding.revoked"), of("con.binding.admin_removed"));
         assert_eq!(revoked.len(), 2, "A and Q: {audit:?}");
         assert_eq!(removed.len(), 1, "{audit:?}");
-        assert_eq!(revoked[0].node_id.as_deref(), Some(q.node.to_text().as_str()));
-        assert_eq!(revoked[1].node_id.as_deref(), Some(a.node.to_text().as_str()));
-        assert_eq!(removed[0].node_id.as_deref(), Some(r.node.to_text().as_str()));
+        assert_eq!(revoked[0].node.as_deref(), Some(q.node.to_text().as_str()));
+        assert_eq!(revoked[1].node.as_deref(), Some(a.node.to_text().as_str()));
+        assert_eq!(removed[0].node.as_deref(), Some(r.node.to_text().as_str()));
+        assert!(revoked.iter().all(|x| x.action == 13) && removed[0].action == 14);
         for x in revoked.iter().chain(&removed) {
+            assert_eq!(x.resource_kind, "registered_device");
             assert_eq!(x.principal.as_deref(), Some(admin_id.to_text().as_str()));
         }
     });

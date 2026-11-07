@@ -17,8 +17,11 @@
 //!   ([`channel`], S1.9 C1b-1): until a channel stream is admitted it holds one of the connection permits and is
 //!   closed at the deadline or after a refusal; an admitted session returns its permit and outlives the deadline.
 //!
-//! Residuals of slice 1 (PR body): logout, refresh and session listing; login and session audit (SEAM-18 path C1, the
-//! `con.*`/`mgt.session.*` kinds); `must_change` is not enforced; the throttle's source key is the interim peer-address
+//! - Sign-in audit (SEAM-18 path C1, WP-D1-01 C1a; [`audit`]): a session issued is `mgt.session.created` in a store
+//!   batch before the 201; a refused sign-in is `mgt.session.login_failed` or `_login_throttled`, folded per source and
+//!   written off the answer path, the same record for an unknown name and a wrong password.
+//!
+//! Residuals of slice 1 (PR body): logout, refresh and session listing; `must_change` is not enforced; the throttle's source key is the interim peer-address
 //! encoding the agent uses; the sessions are in memory, so a console restart ends them.
 
 use std::net::{IpAddr, SocketAddr};
@@ -33,7 +36,8 @@ use nv_stx_auth::local::{
 };
 use nv_stx_auth::realm::Audience;
 use nv_stx_auth::session::{
-    Assurance, MemSessionStore, NodeLifetimes, PrincipalStanding, Sessions, VerifiedSession,
+    Assurance, MemSessionStore, NodeLifetimes, PrincipalStanding, RevokeReason, Sessions,
+    VerifiedSession,
 };
 use nv_stx_errors::map::problem::{CONCEALED_CODES, Problem, ProblemRetry, http_status_for};
 use nv_stx_errors::{ErrorCode, auz, err, registry};
@@ -50,6 +54,7 @@ use tokio_rustls::TlsAcceptor;
 
 use crate::store::{Accounts, CONSOLE_ADMIN_ROLE, ConsoleStore};
 
+pub(crate) mod audit;
 pub(crate) mod channel;
 pub(crate) mod dev;
 pub(crate) mod enroll;
@@ -95,6 +100,9 @@ pub(crate) struct Console {
     issuer: issuer::Issuer,
     /// The channel's in-memory session table and heartbeat (S1.9 C1b-1; [`channel`]).
     pub(crate) channels: channel::Channels,
+    /// The refused sign-ins' folds (SEAM-18 §3.7), failed and throttled.
+    login_failed: std::sync::Mutex<audit::RefusalFold>,
+    login_throttled: std::sync::Mutex<audit::RefusalFold>,
 }
 
 /// The console's public name and origin: `identity` is the host (a DNS name or an IP address), `origin` is
@@ -149,6 +157,8 @@ impl Console {
             name,
             issuer,
             channels: channel::Channels::new(),
+            login_failed: std::sync::Mutex::default(),
+            login_throttled: std::sync::Mutex::default(),
         })
     }
 
@@ -201,7 +211,7 @@ impl Console {
             .auth
             .login(&self.limiter, &attempt, realm, login, secret, &Instant::now);
         for e in &outcome.audit {
-            // the login-throttled audit record is owed with the console's C1 audit path
+            // the refused attempt itself is recorded by `login_refused` (mgt.session.login_throttled on C1)
             tracing::warn!(event = ?e, "console login throttle entered backoff");
         }
         outcome.result
@@ -230,6 +240,19 @@ impl Console {
                 now,
             )
             .ok()?;
+        // the C1 path: mgt.session.created in its own store batch before the answer; an unwritten record ends the
+        // session and the login answers no 2xx
+        let draft = audit::session_created(*v.principal_id.as_bytes(), *sid.as_bytes());
+        let console_id = self.store.console_id_bytes();
+        let wall = self.wall_ms();
+        if let Err(e) = self
+            .store
+            .transact(|e| audit::record(e, console_id, wall, &draft).map(|r| (vec![r], ())))
+        {
+            let _ = self.sessions.revoke(sid, RevokeReason::Administrative);
+            tracing::warn!(error = ?e, f.session_id = %sid.to_text(), "console login: the C1 audit record was not written; the session is ended");
+            return None;
+        }
         let refresh = issued.refresh?;
         let l = NodeLifetimes::DEFAULT;
         Some(LoginResponse {
@@ -246,6 +269,37 @@ impl Console {
                 ),
             )?,
         })
+    }
+
+    fn login_fold(&self, r: audit::LoginRefusal) -> &std::sync::Mutex<audit::RefusalFold> {
+        match r {
+            audit::LoginRefusal::Failed => &self.login_failed,
+            audit::LoginRefusal::Throttled => &self.login_throttled,
+        }
+    }
+
+    /// Folds a refused sign-in from `source` and writes its C1 record when it opens the source's window (SEAM-18
+    /// §3.7). Called off the answer path, so a refused sign-in's answer and timing never wait on the journal, and
+    /// nothing in it depends on the login name or whether the account exists. Blocking: at most one store batch.
+    pub(crate) fn login_refused(&self, r: audit::LoginRefusal, source: &[u8]) {
+        let fold = self.login_fold(r);
+        let now = self.now_ms();
+        let Some(suppressed) = fold.lock().ok().and_then(|mut f| f.note(source, now)) else {
+            return;
+        };
+        let draft = audit::login_refused(r, source, suppressed);
+        let console_id = self.store.console_id_bytes();
+        let wall = self.wall_ms();
+        if let Err(e) = self
+            .store
+            .transact(|e| audit::record(e, console_id, wall, &draft).map(|rec| (vec![rec], ())))
+        {
+            // its count is carried into the source's next record, never dropped uncounted
+            if let Ok(mut f) = fold.lock() {
+                f.unwritten(source, suppressed);
+            }
+            tracing::warn!(f.refusal = ?r, f.suppressed = suppressed, error = ?e, "refused console login: the C1 audit record was not written; its count is carried forward");
+        }
     }
 
     /// The SEAM-17 §3.10.2 view of a console session; `times` are (created, access expiry, absolute expiry).
@@ -733,6 +787,7 @@ async fn login(body: &[u8], source: Vec<u8>, console: &Arc<Console>) -> Answer {
     };
     let secret = SecretBytes::submitted(req.password.expose().as_bytes());
     let c = Arc::clone(console);
+    let from = source.clone();
     let verified = tokio::task::spawn_blocking(move || {
         c.login(&name, &secret, &source).map(|v| {
             let r = c.issue(&v, &name);
@@ -741,6 +796,18 @@ async fn login(body: &[u8], source: Vec<u8>, console: &Arc<Console>) -> Answer {
     })
     .await
     .unwrap_or(Err(AuthError::DependencyUnavailable));
+    let refusal = match &verified {
+        Err(AuthError::LoginFailed) => Some(audit::LoginRefusal::Failed),
+        Err(AuthError::RateLimited { .. }) => Some(audit::LoginRefusal::Throttled),
+        _ => None,
+    };
+    if let Some(r) = refusal {
+        // written beside the answer, never before it (SEAM-18 §3.7 folding)
+        let c = Arc::clone(console);
+        drop(tokio::task::spawn_blocking(move || {
+            c.login_refused(r, &from)
+        }));
+    }
     match verified {
         Ok((v, Some(r))) => {
             tracing::info!(

@@ -426,9 +426,9 @@ pub(crate) struct EnrollmentGrant {
     pub(crate) revoked_by: Option<String>,
 }
 
-/// One interim `con.*` audit record (WP-D1-01 task 4), written in the same store batch as the change it records until
-/// the console's SEAM-18 path C1 exists. It names IDs and outcomes only: never grant bytes, a device code or a
-/// credential.
+/// One interim `con.*` audit record (WP-D1-01 task 4; `0xC00C` payload v1). Legacy since C1a: nothing writes one, a
+/// store that holds one (a development bed) reads it here, and it is never presented or counted as a C1 event. It
+/// names IDs and outcomes only: never grant bytes, a device code or a credential.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct AuditRecord {
@@ -461,10 +461,65 @@ pub(crate) enum Rec {
     CoreBootstrap(CoreBootstrap),
     Grant(EnrollmentGrant),
     Audit(AuditRecord),
+    C1(C1Record),
 }
 
+/// One C1 audit record (`0xC00C` payload v2; SEAM-18 §3.7 C1, nv-stx3's rulings of 8 November 2026): its index in
+/// the console's C1 stream (from 1, assigned at write, strictly increasing, never reused), the SHA-256 of the previous
+/// record's payload (zeros before the first: the records are hash-chained, unsigned until anchored, OD-TEL-22 (a)) and
+/// one canonical SEAM-18 `AuditEvent` on stream C1. Payload: `index u64 BE ‖ prev [32] ‖ event`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct C1Record {
+    pub(crate) index: u64,
+    pub(crate) prev: [u8; 32],
+    pub(crate) event: Vec<u8>,
+}
+
+impl C1Record {
+    pub(crate) fn payload(&self) -> Vec<u8> {
+        let mut p = Vec::with_capacity(40 + self.event.len());
+        p.extend_from_slice(&self.index.to_be_bytes());
+        p.extend_from_slice(&self.prev);
+        p.extend_from_slice(&self.event);
+        p
+    }
+
+    /// A v2 payload: an index from 1 and an event that decodes as a valid C1 event; anything else is `None`.
+    fn from_payload(p: &[u8]) -> Option<Self> {
+        let index = u64::from_be_bytes(p.get(..8)?.try_into().ok()?);
+        let prev: [u8; 32] = p.get(8..40)?.try_into().ok()?;
+        let event = p.get(40..)?.to_vec();
+        let d = nv_stx_telemetry::audit::decode(&event).ok()?;
+        let c1 = d.event().stream.as_ref().is_some_and(|s| {
+            s.stream_kind == nv_stx_telemetry::audit::proto::StreamKind::C1 as i32
+        });
+        (index >= 1 && c1).then_some(Self { index, prev, event })
+    }
+
+    /// The chain link the next record carries: SHA-256 of this record's payload.
+    pub(crate) fn digest(&self) -> [u8; 32] {
+        let d = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &self.payload());
+        let mut out = [0u8; 32];
+        out.copy_from_slice(d.as_ref());
+        out
+    }
+}
+
+/// `0xC00C`'s payload versions: v1 the legacy interim JSON, v2 a [`C1Record`]; every other family is v1.
+pub(crate) const PAYLOAD_V1: u16 = 1;
+pub(crate) const PAYLOAD_C1: u16 = 2;
+
 impl Rec {
-    pub(crate) fn encode(&self) -> Option<(u16, Vec<u8>)> {
+    /// The record type, payload version and payload.
+    pub(crate) fn encode(&self) -> Option<(u16, u16, Vec<u8>)> {
+        if let Self::C1(x) = self {
+            return Some((REC_AUDIT, PAYLOAD_C1, x.payload()));
+        }
+        let (t, p) = self.encode_v1()?;
+        Some((t, PAYLOAD_V1, p))
+    }
+
+    fn encode_v1(&self) -> Option<(u16, Vec<u8>)> {
         match self {
             Self::Authorization(a) => Some((REC_DEVICE_AUTHORIZATION, serde_json::to_vec(a).ok()?)),
             Self::Device(d) => Some((REC_REGISTERED_DEVICE, serde_json::to_vec(d).ok()?)),
@@ -475,11 +530,19 @@ impl Rec {
             Self::Bundle(x) => Some((REC_DEV_BUNDLE, serde_json::to_vec(x).ok()?)),
             Self::CoreBootstrap(x) => Some((REC_CORE_BOOTSTRAP, serde_json::to_vec(x).ok()?)),
             Self::Grant(x) => Some((REC_ENROLLMENT_GRANT, serde_json::to_vec(x).ok()?)),
-            Self::Audit(x) => Some((REC_AUDIT, serde_json::to_vec(x).ok()?)),
+            // a legacy v1 audit record is read, never written again (nv-stx3's C1 ruling Q1, 8 November 2026)
+            Self::Audit(_) | Self::C1(_) => None,
         }
     }
 
-    pub(crate) fn decode(record_type: u16, payload: &[u8]) -> Option<Self> {
+    /// The record of `record_type` at `version`: v2 only for `0xC00C` (a C1 record), v1 for every family (`0xC00C`
+    /// v1 decodes as the legacy interim record).
+    pub(crate) fn decode(record_type: u16, version: u16, payload: &[u8]) -> Option<Self> {
+        match (record_type, version) {
+            (REC_AUDIT, PAYLOAD_C1) => return C1Record::from_payload(payload).map(Self::C1),
+            (_, PAYLOAD_V1) => {}
+            _ => return None,
+        }
         match record_type {
             REC_DEVICE_AUTHORIZATION => serde_json::from_slice(payload)
                 .ok()
@@ -512,10 +575,32 @@ pub(crate) struct Enrollment {
     pub(crate) bundles: Vec<DevBundle>,
     pub(crate) core_bootstraps: Vec<CoreBootstrap>,
     pub(crate) grants: Vec<EnrollmentGrant>,
+    /// Legacy interim `0xC00C` v1 records (read, never written; never C1 events).
     pub(crate) audit: Vec<AuditRecord>,
+    /// The C1 audit records, in index order.
+    pub(crate) c1: Vec<C1Record>,
 }
 
 impl Enrollment {
+    /// The index and chain link of the next C1 record: the highest stored index + 1 (from 1) and the last record's
+    /// digest (zeros before the first).
+    pub(crate) fn c1_next(&self) -> (u64, [u8; 32]) {
+        self.c1
+            .last()
+            .map_or((1, [0; 32]), |r| (r.index.saturating_add(1), r.digest()))
+    }
+
+    /// Whether the C1 records form one chain: indices strictly increasing from at least 1, each record linking the
+    /// previous one's digest (the first links zeros).
+    pub(crate) fn c1_chained(&self) -> bool {
+        let mut link = (0u64, [0u8; 32]);
+        self.c1.iter().all(|r| {
+            let ok = r.index > link.0 && r.prev == link.1;
+            link = (r.index, r.digest());
+            ok
+        })
+    }
+
     /// Upserts `r` (authorizations and sessions by `id`, devices by `node_id`, OS actions, builds and bundles by (`session`, `seq`), artifacts by (`session`, `artifact_digest`); core bootstraps are inserted by (`session`, `seq`) and never replaced).
     pub(crate) fn apply(&mut self, r: Rec) {
         match r {
@@ -592,6 +677,7 @@ impl Enrollment {
                 }
             }
             Rec::Audit(x) => self.audit.push(x),
+            Rec::C1(x) => self.c1.push(x),
             // insert only: a record, once written, is never replaced
             Rec::CoreBootstrap(x) => {
                 if !self

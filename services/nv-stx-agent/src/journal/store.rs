@@ -2996,8 +2996,8 @@ mod tests {
         }
     }
 
-    /// DENY: an event of another stream is not the J1 writer's to record: the S1 golden `s3-access-denied`, and the J1
-    /// refusal vector moved to S1 with its scope still this node; nothing is written. PRESERVE: the
+    /// DENY: an event of another stream is not the J1 writer's to record: the S1 golden `s3-access-denied`, and the
+    /// per-scope `kind-reserve-tier-changed` vector moved to S1 with its scope still this node; nothing is written. PRESERVE: the
     /// `kind-local-only-refused` golden is one frame with both batch flags and bit1, at the next seq, holding the
     /// vector's exact bytes, charged 32 + 251 bytes to the audit share and nothing to the journal share, acknowledged
     /// after its own `fdatasync`, in a `log-` segment (nothing else appears), and found again after a reopen.
@@ -3015,7 +3015,8 @@ mod tests {
             "harness: an S1 event"
         );
         assert_refused(&mut s, &d.0, invalid, |s| s.append_audit_event(&s1));
-        let s1_here = restream("kind-local-only-refused", VNODE, StreamKind::S1);
+        // a per-scope kind: the codec admits it on S1 (a J1-only kind on S1 is refused there already, SEAM-18 §3.6)
+        let s1_here = restream("kind-reserve-tier-changed", VNODE, StreamKind::S1);
         assert_refused(&mut s, &d.0, invalid, |s| s.append_audit_event(&s1_here));
         let (last, before) = (s.frames().last().unwrap().seq, s.usage());
         let seq = s.append_audit_event(&ev).unwrap();
