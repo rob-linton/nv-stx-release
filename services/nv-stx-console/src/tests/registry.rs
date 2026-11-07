@@ -5,8 +5,8 @@
 //!   - no credential or a node's token is 401; a session under `must_change` is 403 `AUZ_DENIED`;
 //!   - no `If-Match` is 428 `ERR_PRECONDITION_REQUIRED`; another revision, an unquoted one or two headers are 412
 //!     `ERR_REVISION_CONFLICT`;
-//!   - 33 labels, a malformed label key or value, a group that is not a `gp_` ID, `delegated_actions` (not in this
-//!     slice) or an empty patch is `ERR_MALFORMED_MESSAGE`; an unknown device is the concealed 404.
+//!   - 33 labels, a malformed label key or value, a group that is not a `gp_` ID, an unknown `delegated_actions`
+//!     group or an empty patch is `ERR_MALFORMED_MESSAGE`; an unknown device is the concealed 404.
 //! - ALLOW: a PATCH at `"r1"` answers revision 2 with the labels and groups; the old revision is then stale; the list
 //!   filtered by a label, a group or both returns exactly the patched device; the change survives a store reopen.
 
@@ -143,7 +143,7 @@ fn a_patch_needs_the_current_revision_and_an_admin_and_the_list_filters_by_its_l
                 "{m:?}: {body}"
             );
         }
-        // DENY: over 32 labels, a malformed key or value, a group that is no gp_ ID, delegated_actions, an empty patch
+        // DENY: over 32 labels, a malformed key or value, a group that is no gp_ ID, an unknown delegated_actions group, an empty patch
         let many: BTreeMap<String, String> =
             (0..33).map(|i| (format!("k{i}"), "v".to_owned())).collect();
         for bad in [
@@ -152,7 +152,7 @@ fn a_patch_needs_the_current_revision_and_an_admin_and_the_list_filters_by_its_l
             serde_json::json!({"labels": {"rack": "r 12"}}),
             serde_json::json!({"groups": ["engineering"]}),
             serde_json::json!({"groups": [a.clone()]}),
-            serde_json::json!({"delegated_actions": ["observe"]}),
+            serde_json::json!({"delegated_actions": ["bogus"]}),
             serde_json::json!({}),
         ] {
             let (st, body) = ask(patch(&item, Some(&admin), &["\"r1\""], &bad))

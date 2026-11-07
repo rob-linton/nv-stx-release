@@ -472,6 +472,18 @@ impl RealConsole {
         ))
     }
 
+    /// `PATCH /v1/system/registered-devices/{node}` at `If-Match: "r<revision>"` with the JSON `body`.
+    fn patch_device(&self, token: &str, node: &NodeId, revision: u64, body: &str) -> (u16, String) {
+        self.ask(format!(
+            "PATCH /v1/system/registered-devices/{} HTTP/1.1\r\nhost: {NAME}:{}\r\n\
+             authorization: Bearer {token}\r\nif-match: \"r{revision}\"\r\ncontent-type: application/json\r\n\
+             content-length: {}\r\n\r\n{body}",
+            node.to_text(),
+            self.port,
+            body.len()
+        ))
+    }
+
     /// The single pending authorization under `user_code`: its dz text.
     fn dz_of(&self, token: &str, user_code: &str) -> String {
         let view = self.lookup(token, user_code);
@@ -521,6 +533,11 @@ fn wait_for(what: &str, console: &RealConsole, mut cond: impl FnMut() -> bool) {
 
 /// Register, approve `observe` with the card's fingerprint, and wait for the card to activate: the binding ID.
 fn activate_on(card: &RealCard, console: &RealConsole, last: u8) -> String {
+    activate_with(card, console, last, &["observe"])
+}
+
+/// [`activate_on`], approving `actions`.
+fn activate_with(card: &RealCard, console: &RealConsole, last: u8, actions: &[&str]) -> String {
     let (st, out) = card.register(
         KEY,
         &register_body(&console.url(), &console.anchor_sha256()),
@@ -530,7 +547,7 @@ fn activate_on(card: &RealCard, console: &RealConsole, last: u8) -> String {
     let binding_id = v["binding_id"].as_str().unwrap().to_owned();
     let token = console.admin_token();
     let dz = console.dz_of(&token, v["user_code"].as_str().unwrap());
-    let (st, body) = console.approve(&token, &dz, &card.fingerprint(last), &["observe"]);
+    let (st, body) = console.approve(&token, &dz, &card.fingerprint(last), actions);
     assert_eq!(st, 200, "approve: {body}");
     wait_state(card, &binding_id, BindingState::Active, console);
     binding_id
@@ -1459,4 +1476,71 @@ fn a_taken_port_is_reported_taken_and_a_restart_waits_for_its_port() {
     freed.join().unwrap();
     assert!(console.child.try_wait().unwrap().is_none());
     assert!(std::net::TcpStream::connect(("127.0.0.1", console.port)).is_ok());
+}
+
+/// WP-D1-01 T5b/C3 e2e ALLOW (SEAM-23 owner rulings R-C3-2..R-C3-9), both ends real: the card is active with `observe`
+/// and `packages` at delegation revision 1 and its channel is up. The console administrator narrows the set to
+/// `observe` with `PATCH delegated_actions` at the item's revision; the console sends `con.delegation.update` on the
+/// live session, the card runs its §3.12 checks, journals the `0x8021` update with `con.delegation.updated` and
+/// answers. Then: the PATCH answers 200 at delegation revision 2 with `observe` only; the card's latest `0x8021` holds
+/// revision 2 and `observe` only; no change is pending; and the channel stays up on the same session (both views
+/// `connected`, the console's session ID unchanged).
+#[test]
+fn a_narrowing_changes_the_delegation_revision_on_both_ends_and_the_channel_stays_up() {
+    let console = RealConsole::start("chan-deleg");
+    let d = tmp("real-chan-deleg");
+    let card = real_card_timed(&d.0, 0x3a, E2E);
+    let binding_id = activate_with(&card, &console, 0x3a, &["observe", "packages"]);
+    let token = console.admin_token();
+    wait_for("the card's channel view connected", &console, || {
+        card_view(&card, &binding_id)["channel"] == "connected"
+    });
+    wait_for("the console's channel view connected", &console, || {
+        console_channel(&console, &token, &node(0x3a)) == "connected"
+    });
+    let dev = console_device(&console, &token, &node(0x3a));
+    assert_eq!(dev["delegation_revision"], 1, "{dev}");
+    let session = dev["channel"]["session_id"].as_str().unwrap().to_owned();
+    let before = latest_binding(&card, &binding_id).established.unwrap();
+    assert_eq!(
+        (before.delegation_revision, before.delegated_actions.clone()),
+        (1, vec![ActionGroup::Observe, ActionGroup::Packages])
+    );
+
+    let (st, body) = console.patch_device(
+        &token,
+        &node(0x3a),
+        dev["revision"].as_u64().unwrap(),
+        r#"{"delegated_actions":["observe"]}"#,
+    );
+    assert_eq!(st, 200, "{body}; console log: {}", console.log());
+    let v = json(&body);
+    assert_eq!(
+        (
+            v["delegation_revision"].clone(),
+            v["delegated_actions"].clone()
+        ),
+        (serde_json::json!(2), serde_json::json!(["observe"])),
+        "{body}"
+    );
+    assert!(v.get("pending_delegation").is_none(), "{body}");
+    let after = latest_binding(&card, &binding_id).established.unwrap();
+    assert_eq!(
+        (after.delegation_revision, after.delegated_actions),
+        (2, vec![ActionGroup::Observe])
+    );
+
+    // the channel stays up on the same session
+    std::thread::sleep(Duration::from_millis(1500));
+    let dev = console_device(&console, &token, &node(0x3a));
+    assert_eq!(
+        (
+            dev["channel"]["state"].as_str(),
+            dev["channel"]["session_id"].as_str()
+        ),
+        (Some("connected"), Some(session.as_str())),
+        "{dev}; console log: {}",
+        console.log()
+    );
+    assert_eq!(card_view(&card, &binding_id)["channel"], "connected");
 }

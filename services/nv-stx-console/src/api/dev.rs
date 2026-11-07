@@ -241,7 +241,7 @@ pub(crate) async fn create(
                 let Some(d) = e.device(n) else {
                     return Err(err::ERR_CONCEALED_NOT_FOUND);
                 };
-                if !d.delegated_actions.iter().any(|a| a == DEV_GROUP) {
+                if !d.delegates(DEV_GROUP) {
                     return Err(con::CON_ACTION_NOT_DELEGATED);
                 }
             }

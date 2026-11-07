@@ -51,6 +51,7 @@ use tokio::time::Instant;
 
 use super::fold;
 use super::renew::RenewStore;
+use crate::journal::store::PersistPhase;
 use crate::mgmt::console_audit::{self, DelegationUpdated};
 use crate::mgmt::console_channel::ChannelTarget;
 
@@ -247,8 +248,9 @@ fn codes(g: &[ActionGroup]) -> Vec<u8> {
 ///
 /// # Errors
 /// `CON_BINDING_STALE` (the binding is no longer active or established, its revision moved, `proposed` is neither
-/// current + 1 nor an exact replay); `ERR_INTERNAL` when the journal, the encoder or the audit record fails, with
-/// nothing journalled.
+/// current + 1 nor an exact replay); `ERR_INTERNAL` when the journal read, the encoder or the audit record fails,
+/// with nothing journalled; the append's own code when the batch fails (`ERR_OUTCOME_UNKNOWN` for an fsync-class
+/// failure, which may have left it durable: SEAM-20 INV-ERR-13).
 pub(crate) fn update_delegation(
     store: &RenewStore,
     binding_id: ConsoleBindingId,
@@ -320,7 +322,12 @@ pub(crate) fn update_delegation(
     .map_err(|_| err::ERR_INTERNAL)?;
     journal
         .append_batch(&[(BINDING_RECORD_TYPE, PAYLOAD_VERSION, bytes), audit])
-        .map_err(|_| err::ERR_INTERNAL)?;
+        .map_err(|e| {
+            // SEAM-20 INV-ERR-13: an fsync-class failure may leave the batch durable, so its outcome is unknown
+            // (ERR_OUTCOME_UNKNOWN), never "nothing happened"; the console keeps the change pending (R-C3-2)
+            tracing::warn!(from_revision = current, error = %e, "nvcc/1 delegation update not journalled");
+            e.code(PersistPhase::Append)
+        })?;
     tracing::info!(
         binding_id = %binding_id.to_text(),
         from_revision = current,

@@ -144,6 +144,19 @@ pub(crate) struct RegisteredDevice {
     /// the highest it issued"): a channel or renewal at or below it is refused. 0 (absent from the JSON) while none is.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub(crate) revoked_credential_floor: u64,
+    /// A `con.delegation.update` the console sent or will send and whose answer it has not stored (WP-D1-01 T5b;
+    /// SEAM-23 owner ruling R-C3-2): at most one. Absent from the JSON while none is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) pending_delegation: Option<PendingDelegation>,
+}
+
+/// A delegation change awaiting the card's answer (R-C3-2, R-C3-3): the approved groups (names, in `ActionGroup`
+/// order) and the proposed revision, exactly the stored revision + 1 (R-C3-4).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PendingDelegation {
+    pub(crate) approval: Vec<String>,
+    pub(crate) proposed: u64,
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)] // serde's skip_serializing_if passes a reference
@@ -155,6 +168,16 @@ impl RegisteredDevice {
     /// The revision `If-Match` compares: at least 1.
     pub(crate) const fn revision(&self) -> u64 {
         if self.revision == 0 { 1 } else { self.revision }
+    }
+
+    /// Whether the console may use `group` on this device now: delegated, and kept by a pending change, which
+    /// narrows the console's own sends at once (R-C3-3).
+    pub(crate) fn delegates(&self, group: &str) -> bool {
+        self.delegated_actions.iter().any(|a| a == group)
+            && self
+                .pending_delegation
+                .as_ref()
+                .is_none_or(|p| p.approval.iter().any(|a| a == group))
     }
 }
 

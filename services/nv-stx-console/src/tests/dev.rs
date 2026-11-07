@@ -71,6 +71,7 @@ pub(super) fn device(node: &str, actions: &[&str]) -> RegisteredDevice {
         groups: Vec::new(),
         revision: 0,
         revoked_credential_floor: 0,
+        pending_delegation: None,
     }
 }
 

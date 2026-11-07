@@ -57,10 +57,12 @@ use bytes::Bytes;
 use h2::server::SendResponse;
 use h2::{RecvStream, SendStream};
 use http::{Method, Request, Response, StatusCode};
+use nv_stx_console_proto::action_groups::ActionGroup;
 use nv_stx_console_proto::binding::ConsoleRole;
 use nv_stx_console_proto::cbor::BodyError;
 use nv_stx_console_proto::envelope::{
-    BodyDescriptor, ChannelOp, ChannelRequest, ChannelResponse, RENEW_OP, RenewRequest,
+    BodyDescriptor, ChannelOp, ChannelRequest, ChannelResponse, DELEGATION_TTL_MS,
+    DELEGATION_UPDATE_OP, DelegationAnswer, DelegationUpdate, RENEW_OP, RenewRequest,
     RenewResponse, is_renew_operation_key,
 };
 use nv_stx_console_proto::frame::{
@@ -79,15 +81,15 @@ use nv_stx_identity::cert::{
     CredentialRefusal, check_mgmt_credential, renew_digest, renew_operation_key,
 };
 use nv_stx_mgmt_api::meta::Rfc3339Millis;
-use nv_stx_types::id::{ChannelSessionId, ConsoleBindingId, NodeId};
+use nv_stx_types::id::{ChannelSessionId, ConsoleBindingId, NodeId, RequestId};
 use rustls::pki_types::CertificateDer;
 use rustls::server::danger::ClientCertVerifier;
 use serde::Serialize;
-use tokio::sync::{Notify, OwnedSemaphorePermit, oneshot};
+use tokio::sync::{Notify, OwnedSemaphorePermit, mpsc, oneshot};
 use tokio::time::Instant;
 
 use super::{Console, REQUEST_DEADLINE, enroll, entropy, problem};
-use crate::store::{Rec, RegisteredDevice, TxnError};
+use crate::store::{PendingDelegation, Rec, RegisteredDevice, TxnError};
 
 /// The §3.8 route suffix, content type and generation headers, shared with the card end (S1.9 C1b-2).
 pub(crate) use nv_stx_console_proto::session::{
@@ -106,7 +108,7 @@ pub(crate) const REVOKED: &str = "revoked";
 
 /// Whether `d` may hold a channel at credential generation `cg`: not removed or revoked, and `cg` above the revoked
 /// floor (§3.6.2: HELLO with any generation ≤ revoked is refused).
-fn not_revoked(d: &RegisteredDevice, cg: u64) -> bool {
+pub(crate) fn not_revoked(d: &RegisteredDevice, cg: u64) -> bool {
     d.state != REMOVED && d.state != REVOKED && cg > d.revoked_credential_floor
 }
 
@@ -143,11 +145,32 @@ pub(crate) fn client_verifier(
     .map_err(|_| "the client-certificate verifier was refused".to_owned())
 }
 
+/// What became of a delegation update the console sent (WP-D1-01 T5b; owner rulings R-C3-2, R-C3-9).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Settled {
+    /// The card answered 200: the record holds its effective set and the proposed revision, and the pending change is
+    /// cleared.
+    Applied,
+    /// The card refused it with this code: the pending change is cleared, nothing else changed.
+    Refused(ErrorCode),
+    /// No answer was stored (no live session, a timeout, a disconnect, or the card's own outcome unknown): the
+    /// pending change stays and is sent again after the card's next HELLO (R-C3-2).
+    Unknown,
+}
+
+/// A delegation change handed to a live session, and where its outcome goes.
+struct Command {
+    pending: PendingDelegation,
+    reply: oneshot::Sender<Settled>,
+}
+
 /// One live session in the table.
 struct Live {
     session_id: ChannelSessionId,
     connected_unix_ms: u64,
     supersede: Option<oneshot::Sender<Ended>>,
+    /// Console-originated work for the session: one outstanding at a time (capacity 1; more is `CON_CHANNEL_BUSY`).
+    commands: mpsc::Sender<Command>,
 }
 
 /// The in-memory session table (R-C8; never persisted in C1b) and the heartbeat. At most one live session per device
@@ -240,14 +263,16 @@ impl Channels {
         node: &str,
         session_id: ChannelSessionId,
         connected_unix_ms: u64,
-    ) -> oneshot::Receiver<Ended> {
+    ) -> (oneshot::Receiver<Ended>, mpsc::Receiver<Command>) {
         let (tx, rx) = oneshot::channel();
+        let (commands, inbox) = mpsc::channel(1);
         let older = self.table().insert(
             node.to_owned(),
             Live {
                 session_id,
                 connected_unix_ms,
                 supersede: Some(tx),
+                commands,
             },
         );
         // SEAM-23 INV-CON-43: at most one session per device; the older one is told to go away
@@ -256,7 +281,32 @@ impl Channels {
         {
             let _ = tx.send(Ended::Superseded);
         }
-        rx
+        (rx, inbox)
+    }
+
+    /// Whether `node` has a live session now.
+    pub(crate) fn is_live(&self, node: &str) -> bool {
+        self.table().contains_key(node)
+    }
+
+    /// Hands `pending` to `node`'s live session, which sends it as `con.delegation.update` and settles the record;
+    /// the receiver gets the outcome (a dropped sender means [`Settled::Unknown`]). `CON_CHANNEL_DISCONNECTED` when no
+    /// session is live, `CON_CHANNEL_BUSY` when it already holds one.
+    pub(crate) fn send_delegation(
+        &self,
+        node: &str,
+        pending: PendingDelegation,
+    ) -> Result<oneshot::Receiver<Settled>, ErrorCode> {
+        let t = self.table();
+        let live = t.get(node).ok_or(con::CON_CHANNEL_DISCONNECTED)?;
+        let (reply, rx) = oneshot::channel();
+        live.commands
+            .try_send(Command { pending, reply })
+            .map_err(|e| match e {
+                mpsc::error::TrySendError::Full(_) => con::CON_CHANNEL_BUSY,
+                mpsc::error::TrySendError::Closed(_) => con::CON_CHANNEL_DISCONNECTED,
+            })?;
+        Ok(rx)
     }
 
     /// Ends `node`'s live session, if any, with `SESSION_ERROR(CON_CREDENTIAL_REVOKED)` (§3.6.2). Called after the
@@ -680,11 +730,20 @@ fn check_hello(hello: &Hello, a: &Admitted, console: &Console) -> Result<(), Err
     if hello.binding_generation.get() != a.record.binding_generation
         || hello.credential_generation.get() != a.credential_generation
         || !credential_generation_admissible(&a.record, a.credential_generation, console.wall_ms())
-        || hello.delegation_revision != a.record.delegation_revision
+        || !hello_revision_ok(hello.delegation_revision, &a.record)
     {
         return Err(con::CON_BINDING_STALE);
     }
     Ok(())
+}
+
+/// R-C5 key 7 with R-C3-2: the record's delegation revision, or a pending change's proposed one (the card applied it
+/// and its answer was lost; the update sent after HELLO_ACK replays it).
+fn hello_revision_ok(revision: u64, d: &RegisteredDevice) -> bool {
+    revision == d.delegation_revision
+        || d.pending_delegation
+            .as_ref()
+            .is_some_and(|p| p.proposed == revision)
 }
 
 /// The card's binding ID: equal to the one the record holds, or learned now (one durable write) when the record of this
@@ -803,19 +862,19 @@ async fn session(
         return session_error(&mut send, err::ERR_INTERNAL);
     };
     let node = a.record.node_id.as_str();
-    let mut superseded = console.channels.open(node, session_id, console.wall_ms());
+    let (mut superseded, mut commands) = console.channels.open(node, session_id, console.wall_ms());
     // §3.6.2: a revoke is durable before it ends the table's session, so one that landed after pin_binding and before
     // this session was in the table is seen here; one that lands later finds the session in the table
     let cg = hello.credential_generation.get();
-    if !matches!(
-        console
-            .store
-            .read(|e| e.device(node).is_some_and(|d| not_revoked(d, cg))),
-        Ok(true)
-    ) {
+    let current = console.store.read(|e| {
+        e.device(node)
+            .filter(|d| not_revoked(d, cg))
+            .map(|d| d.pending_delegation.clone())
+    });
+    let Ok(Some(pending)) = current else {
         console.channels.close(node, &session_id);
         return session_error(&mut send, con::CON_CREDENTIAL_REVOKED);
-    }
+    };
     tracing::info!(f.node_id = %node, f.session_id = %session_id.to_text(), "nvcc/1 session open");
     let mut st = RenewSession {
         node: a.node,
@@ -826,16 +885,26 @@ async fn session(
         nonce: Some(nonce),
         last_stream: 0,
         last_seq: 0,
+        delegation_revision: hello.delegation_revision,
+        console_stream: 0,
+        console_seq: 0,
     };
     if send.send_data(ack, false).is_ok() {
+        let mut io = SessionIo {
+            reader: &mut reader,
+            recv: &mut recv,
+            send: &mut send,
+            superseded: &mut superseded,
+            commands: &mut commands,
+        };
+        // R-C3-2: a change the card has not answered goes first, at the session's revision (a replay when the card
+        // applied it and the answer was lost)
         run(
-            &mut reader,
-            &mut recv,
-            &mut send,
-            &mut superseded,
+            &mut io,
             hb,
             limits.max_frame_body,
             &mut st,
+            pending,
             console,
         )
         .await;
@@ -844,18 +913,50 @@ async fn session(
     tracing::info!(f.node_id = %node, f.session_id = %session_id.to_text(), "nvcc/1 session closed");
 }
 
+/// A session's channel ends and its table inputs.
+struct SessionIo<'a> {
+    reader: &'a mut FrameReader,
+    recv: &'a mut RecvStream,
+    send: &'a mut SendStream<Bytes>,
+    superseded: &'a mut oneshot::Receiver<Ended>,
+    commands: &'a mut mpsc::Receiver<Command>,
+}
+
+/// The console's one outstanding REQUEST (R-C3-2): its stream, ID, the change it carries, who waits for the outcome
+/// and when the card's answer is overdue.
+struct Outstanding {
+    stream: u64,
+    request_id: RequestId,
+    pending: PendingDelegation,
+    reply: Option<oneshot::Sender<Settled>>,
+    deadline: Instant,
+}
+
 /// The session loop after HELLO_ACK.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_lines)]
 async fn run(
-    reader: &mut FrameReader,
-    recv: &mut RecvStream,
-    send: &mut SendStream<Bytes>,
-    superseded: &mut oneshot::Receiver<Ended>,
+    io: &mut SessionIo<'_>,
     hb: u64,
     max_body: u32,
     st: &mut RenewSession,
+    first: Option<PendingDelegation>,
     console: &Console,
 ) {
+    let SessionIo {
+        reader,
+        recv,
+        send,
+        superseded,
+        commands,
+    } = io;
+    let mut outstanding: Option<Outstanding> = None;
+    if let Some(p) = first {
+        match send_update(send, st, p, None) {
+            Ok(o) => outstanding = Some(o),
+            Err(code) => return session_error(send, code),
+        }
+    }
+    let mut inbox_open = true;
     let period = Duration::from_millis(hb);
     let silence = Duration::from_millis(hb.saturating_mul(SILENCE_HEARTBEATS));
     let mut ping = tokio::time::interval_at(Instant::now() + period, period);
@@ -863,7 +964,23 @@ async fn run(
     let mut last_seen = Instant::now();
     loop {
         tokio::select! {
-            ended = &mut *superseded => {
+            cmd = commands.recv(), if inbox_open && outstanding.is_none() => {
+                let Some(Command { pending, reply }) = cmd else {
+                    inbox_open = false;
+                    continue;
+                };
+                match send_update(send, st, pending, Some(reply)) {
+                    Ok(o) => outstanding = Some(o),
+                    Err(code) => return session_error(send, code),
+                }
+            }
+            // R-C3-2: no answer in the update's ttl; the change stays pending and the next HELLO settles it
+            () = sleep_until_or_never(outstanding.as_ref().map(|o| o.deadline)) => {
+                tracing::warn!(f.node_id = %st.node.to_text(), "nvcc/1 delegation update unanswered, closing");
+                send.send_reset(h2::Reason::CANCEL);
+                return;
+            }
+            ended = &mut **superseded => {
                 // §3.6.2: an administrator revoked or removed the device
                 if matches!(ended, Ok(Ended::Revoked)) {
                     tracing::info!(f.node_id = %st.node.to_text(), "nvcc/1 session ended: credential revoked");
@@ -926,12 +1043,35 @@ async fn run(
                                 Err(code) => return session_error(send, code),
                             }
                         }
+                        // R-C3-2: the card's answer to the console's one outstanding REQUEST; any other is unsolicited
+                        FrameType::Response => {
+                            let Some(o) = outstanding.take_if(|o| o.stream == header.stream_id) else {
+                                return session_error(send, err::ERR_MALFORMED_MESSAGE);
+                            };
+                            let Some(settled) = on_response(st, &o, &body, console) else {
+                                return session_error(send, err::ERR_MALFORMED_MESSAGE);
+                            };
+                            let replayed = st.delegation_revision == o.pending.proposed;
+                            if let Some(reply) = o.reply {
+                                let _ = reply.send(settled);
+                            }
+                            // the HELLO claimed the pending revision and the card refused the replay: the revision it
+                            // holds is not one this console stored, so it is never adopted
+                            if replayed && matches!(settled, Settled::Refused(_)) {
+                                return session_error(send, con::CON_BINDING_STALE);
+                            }
+                            // the card's outcome is unknown: the next HELLO settles it
+                            if settled == Settled::Unknown {
+                                send.send_reset(h2::Reason::CANCEL);
+                                return;
+                            }
+                        }
                         // the card closes the session
                         FrameType::GoAway | FrameType::SessionError => {
                             let _ = send.send_data(Bytes::new(), true);
                             return;
                         }
-                        // R-C3: C1b carries no REQUEST, RESPONSE, DATA, EVENT, CANCEL or WINDOW_UPDATE yet
+                        // R-C3: no DATA, EVENT, CANCEL or WINDOW_UPDATE yet
                         _ => return session_error(send, err::ERR_UNSUPPORTED),
                     }
                 }
@@ -949,6 +1089,172 @@ async fn run(
     }
 }
 
+/// Sleeps until `deadline`, or forever when there is none.
+async fn sleep_until_or_never(deadline: Option<Instant>) {
+    match deadline {
+        Some(d) => tokio::time::sleep_until(d).await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Sends `pending` as `con.delegation.update` (§3.13, owner rulings R-C3-1..R-C3-4) on the console's next odd
+/// stream, with the session's revision as key 6 and the next console `seq`. The code is the `SESSION_ERROR` to close
+/// with when it cannot be built or sent.
+fn send_update(
+    send: &mut SendStream<Bytes>,
+    st: &mut RenewSession,
+    pending: PendingDelegation,
+    reply: Option<oneshot::Sender<Settled>>,
+) -> Result<Outstanding, ErrorCode> {
+    let mut approval: Vec<ActionGroup> = pending
+        .approval
+        .iter()
+        .filter_map(|a| ActionGroup::from_name(a))
+        .collect();
+    approval.sort();
+    approval.dedup();
+    let (Some(proposed), Some(bg), Some(cg), Ok(request_id)) = (
+        NonZeroU64::new(pending.proposed),
+        NonZeroU64::new(st.binding_generation),
+        NonZeroU64::new(st.credential_generation),
+        RequestId::generate(&mut entropy()),
+    ) else {
+        return Err(err::ERR_INTERNAL);
+    };
+    // console streams are odd, from 1, strictly increasing; console seq counts from 1 (§3.9)
+    let stream = if st.console_stream == 0 {
+        1
+    } else {
+        st.console_stream.checked_add(2).ok_or(err::ERR_INTERNAL)?
+    };
+    let seq = st
+        .console_seq
+        .checked_add(1)
+        .and_then(NonZeroU64::new)
+        .ok_or(err::ERR_INTERNAL)?;
+    let body = DelegationUpdate {
+        approval,
+        proposed_revision: proposed,
+        critical_keys: Vec::new(),
+    }
+    .encode()
+    .map_err(|_| err::ERR_INTERNAL)?;
+    let req = ChannelRequest {
+        request_id,
+        seq,
+        target: st.node,
+        binding_generation: bg,
+        credential_generation: cg,
+        delegation_revision: st.delegation_revision,
+        // §3.13's fixed group of the op, carried for check 6 only: the card exempts con.delegation.update from check 7
+        // by its name (R-C3-1), so this group never authorizes the change
+        action_group: ActionGroup::Observe,
+        op: ChannelOp::Named(DELEGATION_UPDATE_OP.to_owned()),
+        // one key per proposed revision of this binding: the replay after a lost answer carries the same one
+        operation_key: Some(format!("con-delegation-g{bg}-r{proposed}")),
+        expected_revision: None,
+        headers: Vec::new(),
+        ttl_ms: DELEGATION_TTL_MS,
+        body: BodyDescriptor::Inline(body),
+        critical_keys: Vec::new(),
+    };
+    let f = req
+        .encode()
+        .ok()
+        .and_then(|b| frame_on(FrameType::Request, 0, stream, &b))
+        .ok_or(err::ERR_INTERNAL)?;
+    send.send_data(f, false).map_err(|_| err::ERR_INTERNAL)?;
+    st.console_stream = stream;
+    st.console_seq = seq.get();
+    tracing::info!(
+        f.node_id = %st.node.to_text(),
+        f.delegation_revision = st.delegation_revision,
+        f.proposed_revision = pending.proposed,
+        "nvcc/1 delegation update sent"
+    );
+    Ok(Outstanding {
+        stream,
+        request_id,
+        pending,
+        reply,
+        deadline: Instant::now() + Duration::from_millis(DELEGATION_TTL_MS),
+    })
+}
+
+/// The card's RESPONSE to the outstanding update, settled in the record (R-C3-2, R-C3-9): `None` when it is not a
+/// well-formed answer to that request (`SESSION_ERROR`, the change stays pending).
+fn on_response(
+    st: &mut RenewSession,
+    o: &Outstanding,
+    body: &[u8],
+    console: &Console,
+) -> Option<Settled> {
+    let resp = ChannelResponse::decode(body).ok()?;
+    if resp.request_id != o.request_id {
+        return None;
+    }
+    let (settled, effective) = match (resp.http_status, &resp.error, &resp.body) {
+        (200, None, BodyDescriptor::Inline(b)) => {
+            let a = DelegationAnswer::decode(b).ok()?;
+            // the card applies at most the approval, at exactly the proposed revision (R-C3-1, R-C3-4)
+            if a.delegation_revision.get() != o.pending.proposed
+                || !a
+                    .effective
+                    .iter()
+                    .all(|g| o.pending.approval.iter().any(|x| x == g.name()))
+            {
+                return None;
+            }
+            let names = a.effective.iter().map(|g| g.name().to_owned()).collect();
+            (Settled::Applied, Some(names))
+        }
+        (s, Some(e), _) if s >= 400 => {
+            let code = ErrorCode::from_wire(e.code)?;
+            // SEAM-20 INV-ERR-13: an outcome the card could not confirm is not a refusal
+            if code == err::ERR_OUTCOME_UNKNOWN {
+                (Settled::Unknown, None)
+            } else {
+                (Settled::Refused(code), None)
+            }
+        }
+        _ => return None,
+    };
+    if settled == Settled::Unknown {
+        return Some(settled);
+    }
+    let node = st.node.to_text();
+    let r = console.store.transact(|e| {
+        let Some(d) = e.device(&node) else {
+            return Ok::<_, ()>((Vec::new(), ()));
+        };
+        // only the change this request carried is settled
+        if d.pending_delegation.as_ref() != Some(&o.pending) {
+            return Ok((Vec::new(), ()));
+        }
+        let mut next = d.clone();
+        next.pending_delegation = None;
+        if let Some(names) = &effective {
+            next.delegated_actions.clone_from(names);
+            next.delegation_revision = o.pending.proposed;
+        }
+        Ok((vec![Rec::Device(next)], ()))
+    });
+    if r.is_err() {
+        tracing::warn!(f.node_id = %node, "nvcc/1 delegation answer not stored; it stays pending");
+        return Some(Settled::Unknown);
+    }
+    if settled == Settled::Applied {
+        st.delegation_revision = o.pending.proposed;
+    }
+    tracing::info!(
+        f.node_id = %node,
+        f.proposed_revision = o.pending.proposed,
+        f.outcome = ?settled,
+        "nvcc/1 delegation update settled"
+    );
+    Some(settled)
+}
+
 /// One session's state for card-originated requests (S1.9 C2b; owner rulings RN-2, RN-4): the session's node, ID and
 /// HELLO generations, its `HELLO_ACK` renew nonce (single use: `None` once a renewal consumed it), and the last stream
 /// ID and `seq` the card used.
@@ -961,6 +1267,12 @@ pub(crate) struct RenewSession {
     nonce: Option<[u8; 32]>,
     last_stream: u64,
     last_seq: u64,
+    /// The delegation revision the card holds: its HELLO's (the stored one, or a pending change's proposed one the
+    /// replay settles), then each applied update's (R-C3-9). Renewal needs it equal to the stored one.
+    delegation_revision: u64,
+    /// The console's last stream ID (odd; 0 before its first REQUEST) and `seq`.
+    console_stream: u64,
+    console_seq: u64,
 }
 
 /// Why a renewal was not answered with `200`.
@@ -1100,6 +1412,8 @@ fn renew(
             && req.binding_generation.get() == st.binding_generation
             && req.credential_generation.get() == st.credential_generation
             && req.delegation_revision == d.delegation_revision
+            // R-C3-2: a session whose HELLO claimed a pending revision renews only once the replay's answer is stored
+            && st.delegation_revision == d.delegation_revision
             && body.binding_generation == req.binding_generation
             && body.credential_generation == req.credential_generation
             && body.key_epoch == st.key_epoch;
@@ -1265,6 +1579,7 @@ impl Console {
             groups: Vec::new(),
             revision: 0,
             revoked_credential_floor: 0,
+            pending_delegation: None,
         };
         self.store
             .transact(|_| Ok::<_, ()>((vec![Rec::Device(d)], ())))
