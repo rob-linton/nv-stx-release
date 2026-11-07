@@ -652,7 +652,10 @@ fn node_resource_policy(params: &[(&str, &str)], v: &VerifiedSession, host: &Cla
 }
 
 /// The view v1 of node.toml's effective `[resources]`: the preset in its `<name>@<revision>` Display form and the
-/// budgets as the parser left them (non-zero, defaults applied); the source and member words are the mgmt-api's
+/// budgets declared at top level as the parser left them (non-zero, defaults applied); `enforced` holds what the agent
+/// applies: the staging budget is [`super::package::effective_staging_budget`], the same function upload create, the
+/// reservation sum and `DirSink` use; the state budget is null = not enforced (state accounting fills
+/// `enforced.state_budget_bytes` in the same change). The source and member words are the mgmt-api's
 /// (`nv_stx_mgmt_api::resource_policy`).
 fn resource_policy_view(
     node_id: String,
@@ -663,6 +666,7 @@ fn resource_policy_view(
         r.preset.to_string(),
         r.state_budget_bytes,
         r.staging_budget_bytes,
+        super::package::effective_staging_budget(r.staging_budget_bytes),
     )
 }
 

@@ -2050,10 +2050,41 @@ fn an_upload_over_a_lowered_staging_budget_is_refused() {
     assert_eq!((s, detail(&b)), (413, "ERR_LIMIT_EXCEEDED".to_owned()));
 }
 
-/// XO ruling on #1279 (a): the packages store enforces `min(node.toml, MAX_TOTAL_SIZE)`, the value
-/// [`effective_staging_budget`] gives, so a configured value above 2 GiB enforces 2 GiB. DENY: on a store configured with 4 GiB, a reservation of 2 GiB + 1 is 413; ALLOW: 2 GiB is reserved.
+/// The reservation SUM under a lowered staging budget (1 MiB), both halves. ALLOW: two open sessions of 512 KiB each
+/// bring the reserved bytes EXACTLY to the budget and both are created (201). DENY: a third create of one byte would
+/// take the sum past the budget and is refused `ERR_LIMIT_EXCEEDED` (400, the aggregate bound's status), journalling
+/// and creating nothing.
 #[test]
-fn the_reported_staging_budget_is_the_enforced_one() {
+fn the_reservation_sum_may_reach_the_staging_budget_exactly() {
+    let d = tmp("budget-sum");
+    let h = budget_host(&d.0, MIB);
+    let (_, admin) = tokens(&h);
+    let half = (MIB / 2) as usize;
+    // ALLOW: 512 KiB + 512 KiB = the budget
+    let first = reservation("core", "0.3.0", SIGNED_DIGEST, half);
+    let (s, b) = reserve(&h, &admin, "ik_sum_a_0123456789a", &first);
+    assert_eq!(s, 201, "{b}");
+    let second = reservation("core", "0.3.1", GENERIC_DIGEST, half);
+    let (s, b) = reserve(&h, &admin, "ik_sum_b_0123456789a", &second);
+    assert_eq!(s, 201, "the sum may reach the budget exactly: {b}");
+    assert_eq!(upload_dirs(&d.0).len(), 2);
+    // DENY: one byte more over the full sum. The aggregate bound answers the registry status of ERR_LIMIT_EXCEEDED
+    // (400, `Refusal::problem`), not the 413 a single over-budget reservation gets; pinned as it stands, the status
+    // is open for a ruling (reported in the SBUD-2 lane report)
+    let frames = frame_count(&h);
+    let more = reservation("core", "0.3.2", SIGNED_DIGEST, 1);
+    let (s, b) = reserve(&h, &admin, "ik_sum_c_0123456789a", &more);
+    assert_eq!((s, detail(&b)), (400, "ERR_LIMIT_EXCEEDED".to_owned()));
+    assert_eq!(frame_count(&h), frames, "a refused create journals nothing");
+    assert_eq!(upload_dirs(&d.0).len(), 2);
+}
+
+/// XO ruling on #1279 (a): the packages store enforces `min(node.toml, MAX_TOTAL_SIZE)`, the value
+/// [`effective_staging_budget`] gives, so a configured value above 2 GiB enforces 2 GiB; the resource-policy view
+/// reports this value under `enforced.staging_budget_bytes`. DENY: on a store configured with 4 GiB, a reservation of
+/// 2 GiB + 1 is 413; ALLOW: 2 GiB is reserved.
+#[test]
+fn the_staging_budget_enforced_is_min_of_configured_and_two_gib() {
     let two_gib = MAX_TOTAL_SIZE;
     assert_eq!(two_gib, 2_147_483_648);
     for (configured, want) in [
