@@ -1262,7 +1262,12 @@ keys cross as `PolicyGuardKey` values named through `nv-stx-types` (SEAM-03 OD-M
 re-read (§3.15 step 6) and publication recheck remain the authoritative checks. (0.26) Until SEAM-03 serves a
 one-call stripe read (§13), nv-stx-lb issues two such requests: #1 names the bucket only, so the lb can compute the
 stripe, and #2 names exactly the five keys. The decision is made on #2's one read timestamp (§3.11 "Kernel acceptance
-as built").
+as built"). [PROPOSED] (1.0, D37 item C) A PutObject whose bucket ID nv-stx-lb already holds issues #2 alone. The ID is
+a hint, kept per (endpoint, endpoint generation, credential, credential generation, bucket name) from an earlier #1
+answer, and it is never authority: #2's answer decides only when it names that same bucket, which makes it exactly #2
+of an attempt whose #1 answered the hint, at one read timestamp. Any other outcome (another bucket, no bucket, or any
+failure, since CP-019 may refuse a stale hint's `BucketPolicy` key) drops the hint and runs #1 and #2 once, as the
+request's one retry: at most three reads, within the bound of four. Other operations keep the two requests.
 
 (0.26) The diagram below follows the 0.26 order (§3.11 "Kernel acceptance as built"): `verify`, `ReadPolicyState` #1
 and #2, the `Credential(c)` generation check, check 6, `bind`, evaluate, `accept_decision`, then `from_s3` and the

@@ -459,13 +459,13 @@ mod tests {
         assert_eq!(enabled, set(&[Feature::CORE_V1]));
         assert!(!enabled.contains(Feature::DIRECT_CUOBJECT));
         // §5 staged rollout: a newer peer's bit this build does not know.
-        let newer = FeatureSet::from_bits(1 | 1 << 18 | 1 << 100);
+        let newer = FeatureSet::from_bits(1 | 1 << 19 | 1 << 100);
         // Required by the peer: status 7, never ignored.
-        let e = Offer::from_peer(newer, FeatureSet::from_bits(1 << 18)).unwrap_err();
+        let e = Offer::from_peer(newer, FeatureSet::from_bits(1 << 19)).unwrap_err();
         assert_eq!(
             e,
             NegotiationError::RequiredFeatureUnknown {
-                bits: FeatureSet::from_bits(1 << 18)
+                bits: FeatureSet::from_bits(1 << 19)
             }
         );
         assert_eq!(e.status(), RpcStatus::RequiredFeatureUnknown);
@@ -477,14 +477,14 @@ mod tests {
         assert!(enabled.unregistered().is_empty());
         // The same bit in OUR offer is our build defect.
         for (sup, req) in [
-            (newer, FeatureSet::from_bits(1 << 18)),
+            (newer, FeatureSet::from_bits(1 << 19)),
             (newer, FeatureSet::from_bits(1)),
         ] {
             let e = Offer::new(sup, req).unwrap_err();
             assert_eq!(
                 e,
                 NegotiationError::ReservedBit {
-                    bits: FeatureSet::from_bits(1 << 18 | 1 << 100)
+                    bits: FeatureSet::from_bits(1 << 19 | 1 << 100)
                 }
             );
             assert_eq!(e.status(), RpcStatus::ProtocolViolation);

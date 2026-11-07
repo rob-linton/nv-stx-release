@@ -38,6 +38,7 @@ use nv_stx_auth::capability::{self, CapOps, Refusal, RequestFacts, StagePass};
 use nv_stx_auth::error::AuthError;
 use nv_stx_encoded_store::store::{EncodedStore, SegmentRef, StoreScope};
 use nv_stx_errors::{Effect, ErrorCode, ErrorKind, NvStxError, ReconcileRef, auz, dm, err, io, md};
+use nv_stx_format::crc32c::crc32c_combine;
 use nv_stx_kernel::ids::{self, Storage};
 use nv_stx_object_io::pipeline::engine::{EngineLimits, PutCondition, PutRequest};
 use nv_stx_object_io::pipeline::multipart::{PartCommitRequest, PartOutcome};
@@ -398,6 +399,10 @@ pub(crate) struct PutExec<'s, St: EncodedStore, E: IdEntropy> {
     manifest_id: ManifestId,
     placement: u64,
     worker: WorkerPut,
+    /// The CRC-32C of the bytes received so far, in posting order: the combine of the window CRC-32Cs route_put
+    /// verified over each window's bytes (`window_ok`) before `window` takes it. An alg-2 permit is matched with it
+    /// (SEAM-08 bit 18); the SHA-256 the version records stays the engine's own.
+    received_crc32c: u32,
     ingest: Option<PutSession<'s, St>>,
     ready: Option<PutReady>,
     entropy: E,
@@ -531,7 +536,8 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
             peer,
             timeouts,
             ms(session, at),
-        );
+        )
+        .with_digest_alg(admitted.digest_alg);
         Ok(Self {
             ctx,
             req,
@@ -545,6 +551,7 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
             manifest_id,
             placement: admitted.placement,
             worker,
+            received_crc32c: 0,
             stream: ingest.stream(),
             written: Vec::new(),
             publish_began: false,
@@ -627,6 +634,10 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
         if let PutStep::Abandon(reason) = self.worker.on_window(posted, ms(session, at)) {
             return Err(self.abandoned_by_worker(reason));
         }
+        // on_window held the offset to the bytes received so far, so the combine follows posting order: a dropped,
+        // duplicated or reordered window changes it (SEAM-08 bit 18)
+        self.received_crc32c =
+            crc32c_combine(self.received_crc32c, posted.crc32c, u64::from(posted.len));
         let Some(ingest) = self.ingest.as_mut() else {
             let r = internal(PutCheck::Order);
             return Err(self.abandon(r));
@@ -795,10 +806,13 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
         // 1. Before StreamEnd there is no digest yet; WorkerPut answers Order without comparing it
         let own = self.ready.as_ref().map_or([0u8; 32], |r| *r.sha256());
         // SEAM-08 INV-RPC-06: the permit verifies under the session key and matches the worker's own digest
-        match self
-            .worker
-            .on_permit(p, &own, session.permit_key(), ms(session, at))
-        {
+        match self.worker.on_permit_with_crc32c(
+            p,
+            &own,
+            Some(self.received_crc32c),
+            session.permit_key(),
+            ms(session, at),
+        ) {
             PutStep::PersistVerdict(_) => {}
             PutStep::Abandon(reason) => return Err(self.abandoned_by_worker(reason)),
             PutStep::Continue => {
@@ -823,13 +837,22 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
         let verdict = match (
             self.ready.as_ref(),
             <[u8; 16]>::try_from(p.permit_id.as_slice()),
-            p.digest
-                .as_ref()
-                .and_then(|d| <[u8; 32]>::try_from(d.value.as_slice()).ok()),
+            p.digest.as_ref(),
         ) {
-            (Some(ready), Ok(permit_id), Some(digest)) => {
-                ready.verdict(self.commit_id, permit_id, p.actual_len, &digest)
+            (Some(ready), Ok(permit_id), Some(d)) if d.alg == nv_stx_rpc::exec::DIGEST_CRC32C => {
+                <[u8; 4]>::try_from(d.value.as_slice()).ok().and_then(|c| {
+                    ready.verdict_crc32c(
+                        self.commit_id,
+                        permit_id,
+                        p.actual_len,
+                        u32::from_be_bytes(c),
+                        self.received_crc32c,
+                    )
+                })
             }
+            (Some(ready), Ok(permit_id), Some(d)) => <[u8; 32]>::try_from(d.value.as_slice())
+                .ok()
+                .and_then(|digest| ready.verdict(self.commit_id, permit_id, p.actual_len, &digest)),
             _ => None,
         };
         let Some(verdict) = verdict else {

@@ -675,7 +675,9 @@ pub(crate) fn local_hello(kind: SessionKind) -> Option<LocalHello> {
         .with(Feature::PERMIT_SHA256)
         .with(Feature::META_POLICY_STATE)
         // §3.3: a Complete part list over the session's request cap continues in CompleteParts EVENTs
-        .with(Feature::EXEC_COMPLETE_CONTINUATION);
+        .with(Feature::EXEC_COMPLETE_CONTINUATION)
+        // §3.14 rule 14: an unsigned PutObject's permit digest may be CRC-32C (alg 2) once storage offers it too
+        .with(Feature::PERMIT_CRC32C);
     let required = FeatureSet::EMPTY.with(Feature::CORE_V1);
     Some(LocalHello {
         role: ServiceRole::Lb,
@@ -1275,6 +1277,30 @@ pub(crate) struct ExecPeer {
     pub(crate) own: InstanceRef,
     /// The lb's own admission (its HELLO `admission_ref`): the request context's issuer.
     pub(crate) own_admission: AdmissionRef,
+    /// Which hop this session crosses: it decides which GET window checks the lb runs (operator q44 R-D).
+    pub(crate) hop: Hop,
+}
+
+/// The hop between the lb and the storage worker of a session (operator q44 R-D, 7 November 2026 20:07). On the
+/// same-machine hop the lb trusts the CRC-32C that storage verified against the stored record before posting a window,
+/// and does not compute it again: the kernel is the only party between the two processes, as it already is for the
+/// socket. A cross-machine hop keeps every check.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Hop {
+    /// An AF_UNIX `SOCK_SEQPACKET` session, whose peer is a process on this kernel (its credentials checked at
+    /// connect). Every session the lb opens today is one.
+    SameMachine,
+    /// A session to another machine (the RDMA relay, a remote transport). No such session exists yet; the window
+    /// checks for it are in place for when one does.
+    #[cfg_attr(not(test), allow(dead_code))]
+    CrossMachine,
+}
+
+impl Hop {
+    /// Whether the lb recomputes a GET window's CRC-32C on this hop.
+    pub(crate) fn verifies_window_crc(self) -> bool {
+        self == Hop::CrossMachine
+    }
 }
 
 impl core::fmt::Debug for ExecPeer {
@@ -1283,6 +1309,7 @@ impl core::fmt::Debug for ExecPeer {
         f.debug_struct("ExecPeer")
             .field("cap_key_id", &self.cap_key.key_id())
             .field("storage", &self.storage)
+            .field("hop", &self.hop)
             .finish_non_exhaustive()
     }
 }
@@ -1307,6 +1334,8 @@ impl Ready {
                 storage,
                 own,
                 own_admission,
+                // a Ready session's socket is a SeqpacketSocket: AF_UNIX, so its peer is on this machine
+                hop: Hop::SameMachine,
             },
         )
     }

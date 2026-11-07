@@ -165,6 +165,9 @@ pub(crate) struct Pipeline<C = BoottimeClock> {
     pub(crate) meta: MetaClient,
     /// GetObject and HeadObject read #2 answers, rechecked by each request's ResolveRead (authz::PolicyCache).
     pub(crate) policy_cache: authz::PolicyCache,
+    /// The bucket IDs PutObject's read #1 answered, so a later PutObject reads the policy state once
+    /// (authz::BucketHints; never authority).
+    pub(crate) bucket_hints: authz::BucketHints,
     /// The grant cache and its fetch front (D4).
     pub(crate) keys: LbSigningKeyProvider<authn::CacheOnly, C>,
     /// SEAM-19 `ConfigGeneration` of every META envelope.
@@ -636,13 +639,14 @@ impl<C: MonotonicClock> Pipeline<C> {
             header: &header,
         };
         let budget = deadline.remaining(Instant::now()).unwrap_or_default();
-        let verified =
-            match authn::authenticate(&self.adapter, &self.keys, &fetch, &p, &ctx, &now, budget)
-                .await
-            {
-                Ok(v) => v,
-                Err(e) => return fail(e, Stage::Authn),
-            };
+        let timer = crate::bed_spans::Timer::start();
+        let authenticated =
+            authn::authenticate(&self.adapter, &self.keys, &fetch, &p, &ctx, &now, budget).await;
+        timer.end("lb.authn", authenticated.is_ok());
+        let verified = match authenticated {
+            Ok(v) => v,
+            Err(e) => return fail(e, Stage::Authn),
+        };
         let ev = &verified.evidence;
         // 6. Authorization
         // 6d. DeleteObjects: the body, then one decision and one key DELETE per key (the first decision gates the
@@ -856,8 +860,12 @@ impl<C: MonotonicClock> Pipeline<C> {
         // SEAM-14 INV-AUZ-29: a GET or HEAD may be decided from a cached answer, because its ResolveRead rechecks the
         // decision's policy generation and guards in the snapshot it resolves from (authz::PolicyCache)
         let cache = authz::policy_cacheable(p.op()).then_some(&self.policy_cache);
+        // D37 item C: a PutObject skips read #1 when the bucket's ID is known; the hint decides nothing
+        // (authz::read_policy_state_hinted)
+        let hints = (p.op() == S3OperationId::PutObject).then_some(&self.bucket_hints);
         let mut from_cache = false;
-        let read = authz::read_policy_state_via(cache, &self.meta, &header, ev, bucket, key);
+        let authz_timer = crate::bed_spans::Timer::start();
+        let read = authz::read_policy_state_via(cache, hints, &self.meta, &header, ev, bucket, key);
         let decided = match read.await {
             Ok((answer, cached)) => {
                 from_cache = cached;
@@ -872,7 +880,7 @@ impl<C: MonotonicClock> Pipeline<C> {
                 c.forget(&authz::slot_key(ev, bucket));
                 from_cache = false;
                 let read =
-                    authz::read_policy_state_via(cache, &self.meta, &header, ev, bucket, key);
+                    authz::read_policy_state_via(cache, None, &self.meta, &header, ev, bucket, key);
                 match read.await {
                     Ok((answer, _)) => authz::decide(&parts, &answer),
                     Err(code) => Err(code),
@@ -880,6 +888,7 @@ impl<C: MonotonicClock> Pipeline<C> {
             }
             (d, _) => d,
         };
+        authz_timer.end("lb.authz", decided.is_ok());
         let decided = match decided {
             Ok(d) => d,
             Err(code) => return fail(S3Error::code(code), Stage::Authz),
@@ -1027,7 +1036,10 @@ impl<C: MonotonicClock> Pipeline<C> {
                 // fetched again after the decision for the body validator, on the asynchronous front and pinned, never
                 // through the grant cache's synchronous path (a 500 once the entry has aged past 5 s since verify)
                 let body_key = if relay::takes_body(p.op()) {
-                    match authn::body_grant(&self.keys, &fetch, &p, &ctx, &now).await {
+                    let timer = crate::bed_spans::Timer::start();
+                    let grant = authn::body_grant(&self.keys, &fetch, &p, &ctx, &now).await;
+                    timer.end("lb.body_grant", grant.is_ok());
+                    match grant {
                         Ok(k) => Some(k),
                         Err(e) => return fail(e, Stage::Relay),
                     }

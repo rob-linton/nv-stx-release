@@ -246,6 +246,7 @@ fn pipeline(
         clock: clock.then(|| BedClock::admit("dev-bed", node()).expect("the bed clock")),
         meta: MetaClient::new(client),
         policy_cache: authz::PolicyCache::default(),
+        bucket_hints: authz::BucketHints::default(),
         keys: LbSigningKeyProvider::new(authn::CacheOnly, BoottimeClock),
         config_generation: NonZeroU64::new(3).unwrap(),
         cluster: nv_stx_types::id::ClusterId::from_bytes([0x5C; 16]).unwrap(),
@@ -3454,6 +3455,195 @@ fn p5_3d_3b_the_lb_issues_a_capability_only_in_the_relay() {
     assert!(files.len() > 20, "harness: {} files", files.len());
     assert!(read_answer, "harness: the pipeline's source was not read");
     assert_eq!(in_relay, 2, "the relay names the issuer and its request");
+}
+
+/// D37 item C (child spans): a PutObject answered through the pipeline records its steps in its request's collector.
+/// PRESERVE: refused at authorization (a key restricted to `s3:GetObject`), it records `lb.authn` with CP-021's
+/// `lb.sigv4` inside, the C2 `meta.lookup_credential` of its grant and both `meta.read_policy_state` calls of its
+/// decision (one line, `calls` 2), and `lb.authz` as failed. DENY: no Dispatch step and no body is recorded for a request refused before them, and the
+/// next request's collector starts empty.
+#[test]
+fn a_put_records_its_authn_authz_and_c2_steps_and_nothing_past_its_refusal() {
+    let put = signed_at(
+        "PUT",
+        NAME,
+        "/own/k",
+        &[("content-length", "0")],
+        GET_ONLY_KEY,
+        SECRET,
+        0,
+    );
+    let get = signed_at("GET", NAME, "/own/k", &[], OWNER_KEY, SECRET, 0);
+    let d = Arc::new(world());
+    let (c, storage) = case("p-spans");
+    let sc = script(&storage, &d);
+    let (got, _, _) = with_streams(&c, storage, sc, async move |client| {
+        let p = pipeline(directory(NAME), true, client);
+        let mut conn = tokio::io::join(tokio::io::empty(), Vec::new());
+        let mut got = Vec::new();
+        for head in [put, get] {
+            let deadline = Deadline::after(Instant::now(), Duration::from_secs(5));
+            let answered = crate::bed_spans::collect_open(Box::pin(p.answer(
+                &facts(NAME),
+                &head,
+                mint(),
+                deadline,
+                false,
+                &mut conn,
+            )))
+            .await;
+            got.push(answered);
+        }
+        got
+    });
+    let (refused, put_steps) = got.first().unwrap();
+    assert_eq!(refused.code, auz::AUZ_DENIED);
+    let step = |op: &str| put_steps.iter().find(|c| c.op == op);
+    // an uncached decision is two ReadPolicyState calls (authz::read_policy_state: read #1 finds the bucket and the
+    // object's stripe, read #2 reads the decision keys), folded into one line with `calls` 2
+    for (op, calls) in [
+        ("lb.authn", 1),
+        ("lb.sigv4", 1),
+        ("meta.lookup_credential", 1),
+        ("meta.read_policy_state", 2),
+    ] {
+        let s = step(op).unwrap_or_else(|| panic!("{op} recorded: {put_steps:?}"));
+        assert_eq!((s.calls, s.failed), (calls, 0), "{op}");
+    }
+    let authz = step("lb.authz").unwrap();
+    assert_eq!(
+        (authz.calls, authz.failed),
+        (1, 1),
+        "the refusal is a failed step"
+    );
+    let authn = step("lb.authn").unwrap();
+    assert!(
+        step("lb.sigv4").unwrap().duration <= authn.duration,
+        "verify runs inside authentication"
+    );
+    for op in put_steps.iter().map(|c| c.op) {
+        assert!(
+            !op.starts_with("exec.") && op != "lb.body" && op != "lb.capability",
+            "nothing past the refusal: {put_steps:?}"
+        );
+    }
+    // the PUT's steps would make these 2
+    let (_, get_steps) = got.get(1).unwrap();
+    for op in ["lb.authn", "lb.authz"] {
+        assert_eq!(
+            get_steps.iter().find(|c| c.op == op).map(|c| c.calls),
+            Some(1),
+            "the next request's collector holds its own steps only: {get_steps:?}"
+        );
+    }
+}
+
+/// D37 item C (authz::BucketHints): a PutObject whose bucket ID is known reads the policy state once, and that one
+/// read decides as read #2 would.
+/// - PRESERVE: the owner's second PUT is authorized on one read of exactly read #2's keys (3 reads for 2 PUTs).
+/// - DENY: the bucket's owner changes before the second PUT; that PUT's one read sees it and is refused (403), never
+///   allowed on the first PUT's facts.
+/// - PRESERVE: the third PUT, the owner restored, is authorized on one read again (4 reads for 3 PUTs).
+#[test]
+fn a_put_with_a_known_bucket_reads_the_policy_state_once_and_sees_a_change_on_the_next_put() {
+    let put = || signed("PUT", "/own/k", &[("content-length", "0")]);
+    let (a, d) = answers(
+        "p-hint-allow",
+        world(),
+        directory(NAME),
+        true,
+        vec![(NAME, put()), (NAME, put())],
+    );
+    assert_authorized(&a[0], "the first PUT (reads #1 and #2)");
+    assert_authorized(&a[1], "the second PUT, on one read");
+    assert_eq!(d.calls(double::READ_POLICY_STATE), 3, "2 + 1");
+    let keys = d.policy_keys.lock().unwrap().clone();
+    assert_eq!(
+        keys.get(2),
+        keys.get(1),
+        "the one read asks exactly read #2's keys"
+    );
+
+    let mut changed = world();
+    // the second PUT's one read (the 3rd ReadPolicyState) answers the bucket owned by another principal
+    changed.tweaks = vec![(2, double::Tweak::Owner(OTHER))];
+    let (a, d) = answers(
+        "p-hint-deny",
+        changed,
+        directory(NAME),
+        true,
+        vec![(NAME, put()), (NAME, put()), (NAME, put())],
+    );
+    assert_authorized(&a[0], "the first PUT");
+    assert_refused(
+        &a[1],
+        403,
+        "AccessDenied",
+        "the PUT after the owner changed",
+    );
+    assert_eq!(a[1].code, auz::AUZ_DENIED);
+    assert_authorized(&a[2], "the PUT after the owner was restored");
+    assert_eq!(
+        d.calls(double::READ_POLICY_STATE),
+        4,
+        "2, then 1 for each later PUT"
+    );
+}
+
+/// D37 item C (authz::BucketHints), a hint that no longer holds is never the answer. The bucket is replaced under
+/// its name before the second PUT: the hinted read answers another bucket, so the hint is dropped and the PUT takes
+/// one full attempt, decided on the new bucket's keys (PRESERVE, 2 + 1 + 2 reads). The bucket is gone before the
+/// second PUT: the hinted read answers none, and the full attempt's read #1 answers the concealed 404 (DENY, 2 + 1 +
+/// 1 reads, never a fifth).
+#[test]
+fn a_put_whose_bucket_hint_no_longer_holds_takes_one_full_attempt() {
+    let put = || signed("PUT", "/own/k", &[("content-length", "0")]);
+    let new = [0x77; 16];
+    let mut replaced = world();
+    replaced.tweaks = (2..5).map(|i| (i, double::Tweak::BucketId(new))).collect();
+    let (a, d) = answers(
+        "p-hint-replaced",
+        replaced,
+        directory(NAME),
+        true,
+        vec![(NAME, put()), (NAME, put())],
+    );
+    assert_authorized(&a[0], "the first PUT");
+    assert_authorized(&a[1], "the PUT into the replaced bucket");
+    assert_eq!(d.calls(double::READ_POLICY_STATE), 5, "2 + 1 + 2");
+    let keys = d.policy_keys.lock().unwrap().clone();
+    let new_guard = nv_stx_types::PolicyGuardKey::BucketPolicy {
+        bucket: nv_stx_types::id::BucketId::from_bytes(new).unwrap(),
+    };
+    assert!(
+        keys[4].contains(&new_guard),
+        "decided on the new bucket's guard: {:?}",
+        keys[4]
+    );
+    assert!(
+        !keys[2].contains(&new_guard),
+        "the hinted read asked the old bucket's"
+    );
+
+    let mut gone = world();
+    gone.tweaks = vec![
+        (2, double::Tweak::BucketAbsent),
+        (3, double::Tweak::BucketAbsent),
+    ];
+    let (a, d) = answers(
+        "p-hint-gone",
+        gone,
+        directory(NAME),
+        true,
+        vec![(NAME, put()), (NAME, put())],
+    );
+    assert_authorized(&a[0], "the first PUT");
+    assert_eq!(
+        (a[1].response.status, a[1].code),
+        (404, err::ERR_CONCEALED_NOT_FOUND.into()),
+        "DENY: the bucket is gone"
+    );
+    assert_eq!(d.calls(double::READ_POLICY_STATE), 4, "2 + 1 + 1");
 }
 
 /// Fix round 3 (SEAM-14 owner review MED-3): SEAM-14 §3.8 binding check 6 at the lb. Every key here is the bucket

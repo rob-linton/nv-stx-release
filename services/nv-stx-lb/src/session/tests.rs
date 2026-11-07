@@ -843,6 +843,7 @@ fn the_lb_offers_the_agreed_features() {
             .with(Feature::PERMIT_SHA256)
             .with(Feature::META_POLICY_STATE)
             .with(Feature::EXEC_COMPLETE_CONTINUATION)
+            .with(Feature::PERMIT_CRC32C)
     );
     assert_eq!(o.role, ServiceRole::Lb);
     let _ = fixtures::NOW_MS;

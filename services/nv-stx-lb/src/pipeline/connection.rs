@@ -209,15 +209,16 @@ pub(crate) async fn connection<E: IdEntropy, C: MonotonicClock>(
         // SEAM-07 INV-S3-07: §3.3 "Requests per connection" (0.7) bounds one connection's requests; the last response
         // carries Connection: close
         let last = answered.saturating_add(1) >= limits.requests_per_connection;
-        // boxed: one request's future is large, and the connection future must not carry it inline
-        let answer = Box::pin(pipeline.answer(
+        // boxed: one request's future is large, and the connection future must not carry it inline. D37 item C: its
+        // steps are timed into a per-request collector while spans are attached (bed_spans, child spans)
+        let (answer, children) = crate::bed_spans::collect(Box::pin(pipeline.answer(
             &facts,
             buf.get(..len).unwrap_or_default(),
             request_id,
             deadline,
             last,
             &mut tls,
-        ))
+        )))
         .await;
         // the head may carry an Authorization value (secret-class, SEAM-08 INV-RPC-19): wiped after its last use. The
         // slice, never the Vec: `Vec::zeroize` also clears it to length 0, and the next head would read into nothing
@@ -239,6 +240,7 @@ pub(crate) async fn connection<E: IdEntropy, C: MonotonicClock>(
             started.elapsed(),
             answer.response.status,
             answer.code.name(),
+            &children,
         );
         let closing = !answer.keep_alive || last;
         match answer.streamed {

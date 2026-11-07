@@ -36,8 +36,8 @@ use nv_stx_rpc::exec::client::ResolvedHead;
 use nv_stx_rpc::proto;
 use nv_stx_rpc::proto::exec as px;
 use nv_stx_s3::adapter::{
-    BodyValidator, ContentRange, Framing, ParsedRequest, S3Error, S3ProtocolAdapter as _,
-    S3Response, SuccessOutcome,
+    BodyValidator, ContentRange, Framing, ParsedRequest, ReceivedDigest, S3Error,
+    S3ProtocolAdapter as _, S3Response, SuccessOutcome,
 };
 use nv_stx_s3::op::{
     Conditions, IfMatch, OperationArgs, PayloadMode, RangeSpec, S3OperationId,
@@ -617,6 +617,7 @@ impl<C: MonotonicClock> Pipeline<C> {
             // SEAM-14 INV-AUZ-68: the accepted decision's guard set, exactly as accepted; storage checks the token's
             // guard digest over these bytes
             policy_guards: r.decided.accepted.guard_bytes().to_vec(),
+            digest_alg: nv_stx_rpc::exec::DIGEST_SHA256,
         };
         let issue_with = |write: Option<nv_stx_types::id::InternalGenerationId>,
                           read: Option<nv_stx_types::id::InternalGenerationId>,
@@ -963,14 +964,36 @@ impl<C: MonotonicClock> Pipeline<C> {
         let generation = ids::mint::<ids::Lb, InternalGenerationKind>(&mut entropy)
             .map_err(|_| code(err::ERR_INTERNAL))?;
         let range = ByteRange::new(0, declared).ok_or_else(|| code(err::ERR_INTERNAL))?;
-        let token = issue_with(Some(generation), None, range, CapKind::ObjectStage)?;
+        // D37 item C: the PUT's own steps are child spans (bed_spans): the capability, the body, the finish
+        let timer = crate::bed_spans::Timer::start();
+        let token = issue_with(Some(generation), None, range, CapKind::ObjectStage);
+        timer.end("lb.capability", token.is_ok());
+        let token = token?;
         parts.capability = Zeroizing::new(token.into_token());
         let wire = match direct_put {
+            // RDMA R3: a direct PUT has no wire body; its permit digest is the SHA-256 `pull_direct` computes over the
+            // region, never CRC-32C
             Some(_) => None,
-            None => Some((
-                self.adapter.body_validator(r.p, r.ev, body_key(&r)?)?,
-                body_left(&r)?,
-            )),
+            None => {
+                // Rule (SEAM-08 §3.14 rule 14, bit 18): one decision feeds both the validator's digest and the
+                // dispatch's alg. CRC-32C only on a session that negotiated bit 18 and for evidence the worker will
+                // accept (unsigned payload, no SHA-256 checksum); every other PUT keeps the SHA-256 the client's
+                // signature binds
+                let crc32c = exec.permit_crc32c()
+                    && nv_stx_rpc::exec::crc32c_digest_eligible(&parts.evidence);
+                let validator = if crc32c {
+                    parts.digest_alg = nv_stx_rpc::exec::DIGEST_CRC32C;
+                    self.adapter
+                        .body_validator_crc32c(r.p, r.ev, body_key(&r)?)?
+                } else {
+                    self.adapter.body_validator(r.p, r.ev, body_key(&r)?)?
+                };
+                tracing::debug!(
+                    digest_alg = if crc32c { "crc32c" } else { "sha256" },
+                    "put: the permit digest"
+                );
+                Some((validator, body_left(&r)?))
+            }
         };
         let mut put = exec
             .begin_put(
@@ -1002,7 +1025,12 @@ impl<C: MonotonicClock> Pipeline<C> {
             )
             .await?;
             let committed = put
-                .finish(peer, md5, sha256, VALIDATED_FRAMING_LENGTH)
+                .finish(
+                    peer,
+                    md5,
+                    ReceivedDigest::sha256(sha256),
+                    VALIDATED_FRAMING_LENGTH,
+                )
                 .await
                 .map_err(exec_err)?;
             let mut rendered = self.adapter.render_success(
@@ -1018,13 +1046,16 @@ impl<C: MonotonicClock> Pipeline<C> {
             return Ok(Relayed::Response(rendered));
         };
         Self::send_continue(&r, body).await?;
-        let (md5, sha256, validated) = self
+        let timer = crate::bed_spans::Timer::start();
+        let pumped = self
             .pump(&r, body, validator, left, declared, Sink::Put(&mut put))
-            .await?;
-        let committed = put
-            .finish(peer, md5, sha256, validated)
-            .await
-            .map_err(exec_err)?;
+            .await;
+        timer.end("lb.body", pumped.is_ok());
+        let (md5, sha256, validated) = pumped?;
+        let timer = crate::bed_spans::Timer::start();
+        let committed = put.finish(peer, md5, sha256, validated).await;
+        timer.end("exec.finish", committed.is_ok());
+        let committed = committed.map_err(exec_err)?;
         Ok(Relayed::Response(self.adapter.render_success(
             SuccessOutcome::PutObject {
                 etag: &committed.etag,
@@ -1129,7 +1160,7 @@ impl<C: MonotonicClock> Pipeline<C> {
         mut left: Option<u64>,
         declared: u64,
         mut sink: Sink<'_>,
-    ) -> Result<([u8; 16], [u8; 32], u32), S3Error> {
+    ) -> Result<([u8; 16], ReceivedDigest, u32), S3Error> {
         let body_at = Instant::now();
         let mut md5 = Md5Lane::spawn();
         let mut window = Vec::with_capacity(INLINE_WINDOW);
