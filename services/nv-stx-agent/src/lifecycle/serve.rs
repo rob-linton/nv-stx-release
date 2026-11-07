@@ -326,6 +326,8 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
             node: binds,
             cluster: cluster_binds,
             dedicated_card,
+            instance_label,
+            topology_tags,
         },
         platform,
     ) = match preflight(&a) {
@@ -468,8 +470,16 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
     // platform's clock servo). Its guard is what the helper's ProvisionPool/MountPool will be checked against; the
     // claim host serves its snapshot at GET /v1/system/nodes/{node_id}/resource-ownership (SEAM-26 §3.26)
     let ownership = std::sync::Arc::new(RegistryGuard::new(Registry::with_records(m0_baseline())));
+    // SEAM-11 §3.6: node.toml's label and [topology] tags, served as declared at
+    // GET /v1/system/nodes/{node_id}/topology, with the admitted facts' deployment profile
+    let topology = mgmt::local::NodeTopologySource {
+        instance_label,
+        deployment_profile: platform.deployment_profile,
+        tags: topology_tags,
+    };
     let claim_host = claim_host
         .with_ownership(Some(std::sync::Arc::clone(&ownership)))
+        .with_topology(Some(topology))
         .with_packages(mgmt::package::open_for_node(
             bed_state,
             platform,
@@ -745,6 +755,8 @@ pub(crate) fn preflight(
             node: m.bind,
             cluster: m.cluster_bind,
             dedicated_card,
+            instance_label: loaded.config.instance_id,
+            topology_tags: loaded.config.topology,
         },
         platform,
     ))
@@ -758,6 +770,10 @@ pub(crate) struct Binds {
     pub(crate) cluster: Vec<std::net::SocketAddr>,
     /// `[development] dedicated_card`: the one development-mode precondition with a live source in this build.
     pub(crate) dedicated_card: bool,
+    /// node.toml's `instance_id`, the card's label (SEAM-11 §3.6; not a SEAM-02 `InstanceId`).
+    pub(crate) instance_label: String,
+    /// node.toml's `[topology]` tags, absent ones `None`.
+    pub(crate) topology_tags: nv_stx_config::bootstrap::Topology,
 }
 
 /// The watchdog's liveness probe: a no-op task spawned onto the runtime must report back within a quarter of the

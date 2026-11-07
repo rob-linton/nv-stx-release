@@ -83,6 +83,18 @@ pub(crate) const DEVELOPMENT_STATUS_PATH: &str = "/local/v1/development";
 /// The factor bit of a uid-0 peer on this socket (SEAM-14 §3.6 `FactorSet` bit 3, `local_peer`).
 const FACTOR_LOCAL_PEER: u16 = 1 << 3;
 
+/// What `GET /v1/system/nodes/{node_id}/topology` reads (SEAM-11 §3.6): node.toml's `instance_id` and `[topology]`
+/// table, as loaded at start, and the build's deployment profile.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct NodeTopologySource {
+    /// node.toml's `instance_id`: the card's label (served as `instance_label`), not a SEAM-02 `InstanceId`.
+    pub(crate) instance_label: String,
+    /// The deployment profile of this build (the admitted platform facts').
+    pub(crate) deployment_profile: nv_stx_package::DeploymentProfile,
+    /// node.toml's `[topology]` tags; absent tags stay `None`.
+    pub(crate) tags: nv_stx_config::bootstrap::Topology,
+}
+
 /// What the claim route needs: the node realm's claim and accounts over the host journal, and the in-memory sessions.
 pub(crate) struct ClaimHost {
     bootstrap: Bootstrap<JournalBootstrapStore>,
@@ -103,6 +115,9 @@ pub(crate) struct ClaimHost {
     /// The platform resource-ownership registry behind `GET /v1/system/nodes/{node_id}/resource-ownership` (SEAM-26
     /// §3.26); `None` until attached, and the route answers 503, never an empty list.
     pub(crate) ownership: Option<Arc<nv_stx_platform::ownership::RegistryGuard>>,
+    /// node.toml's label and `[topology]` tags behind `GET /v1/system/nodes/{node_id}/topology` (SEAM-11 §3.6); `None`
+    /// until attached, and the route answers 503, never invented tags.
+    pub(crate) topology: Option<NodeTopologySource>,
     /// The development-mode state machine behind `GET /local/v1/development`; `None` when it could not be opened.
     pub(crate) devmode: Option<Arc<crate::devmode::DevMode>>,
     /// The console-binding store behind `POST /v1/system/console-bindings`; `None` when it could not be opened.
@@ -216,6 +231,7 @@ impl ClaimHost {
                 packages: None,
                 footprint: None,
                 ownership: None,
+                topology: None,
                 devmode: None,
                 console: None,
                 origin: Instant::now(),
@@ -279,6 +295,12 @@ impl ClaimHost {
         ownership: Option<Arc<nv_stx_platform::ownership::RegistryGuard>>,
     ) -> Self {
         self.ownership = ownership;
+        self
+    }
+
+    /// The host with node.toml's label and `[topology]` tags and the build's deployment profile (SEAM-11 §3.6).
+    pub(crate) fn with_topology(mut self, topology: Option<NodeTopologySource>) -> Self {
+        self.topology = topology;
         self
     }
 

@@ -32,6 +32,8 @@ pub mod package;
 pub mod pcfg;
 /// The compiled route registry (SEAM-17 §3.2): the hand-written row types and the generated [`ROUTES`].
 pub mod route;
+/// The node's topology view (SEAM-17 §3.12; SEAM-11 §3.6 tags): `GET /v1/system/nodes/{node_id}/topology`.
+pub mod topology;
 /// The package trust policy view (SEAM-19 §3.15; S1.6 S6-R20): `GET /v1/system/trust`.
 pub mod trust;
 pub mod upgrade;

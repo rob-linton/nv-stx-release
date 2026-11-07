@@ -610,8 +610,9 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
             ops.push((method.to_owned(), path.to_owned()));
         }
     }
-    // 24 = S6h's PUT /v1/system/trust (system.trust.update) beside the 23 before it
-    assert_eq!(ops.len(), 25, "the routes this host serves: {ops:?}");
+    // 26 = S6k's GET /v1/system/nodes/{node_id}/topology beside S6j's resource-ownership (25) and S6h's
+    // PUT /v1/system/trust (24)
+    assert_eq!(ops.len(), 26, "the routes this host serves: {ops:?}");
     assert_eq!(reserved.len(), 1, "the Reserved rows: {reserved:?}");
     // logout revokes the bearer, so it runs last
     ops.sort_by_key(|(m, p)| (m.as_str(), p.as_str()) == ("DELETE", CURRENT_SESSION_PATH));
@@ -1216,6 +1217,198 @@ fn the_ownership_view_words_and_order_are_pinned() {
         serde_json::to_value(&v.records[0].delegations).unwrap(),
         serde_json::json!([{"delegate_id": "1", "rights": "use", "active": false}])
     );
+}
+
+/// node.toml's `[topology]` with the given tags set (melbourne-dc1, rack-07, storage-server-012, feed-a-b).
+fn topology_source(site: bool, rack: bool, server: bool, power: bool) -> local::NodeTopologySource {
+    let s = |on: bool, v: &str| on.then(|| v.to_owned());
+    local::NodeTopologySource {
+        instance_label: "bf-instance-017".to_owned(),
+        deployment_profile: nv_stx_package::DeploymentProfile::Bluefield,
+        tags: nv_stx_config::bootstrap::Topology {
+            site: s(site, "melbourne-dc1"),
+            rack: s(rack, "rack-07"),
+            server: s(server, "storage-server-012"),
+            power_domain: s(power, "feed-a-b"),
+        },
+    }
+}
+
+/// `GET /v1/system/nodes/{node_id}/topology` (SEAM-17 §3.12, SEAM-11 §3.6 view v1, self only), as `nv-stxctl node
+/// topology show` sends it. DENY: no session is 401; the claim's restricted session is 403 `AUZ_DENIED` with no body;
+/// another node's ID, `nd_` and `x` are the concealed 404, body-equal to an unknown route's; a host with no node
+/// configuration is 503, never invented tags. ALLOW: node.admin on this node's own ID gets exactly node.toml's label and
+/// tags, with no entity tag: all four tags unvalidated; rack and power_domain unset missing `["rack"]`; only
+/// power_domain unset still unvalidated.
+#[test]
+fn the_node_topology_is_self_only_and_needs_node_admin() {
+    use nv_stx_mgmt_api::health::get_request;
+    use nv_stx_mgmt_api::topology::topology_path;
+    let (d, d2) = (tmp("topology"), tmp("topology-none"));
+    let open = |dir: &std::path::Path, n: u8, src: Option<local::NodeTopologySource>| {
+        let j: Arc<Mutex<dyn Journal>> = Arc::new(Mutex::new(
+            Store::open_settled(dir, *node(n).as_bytes()).unwrap(),
+        ));
+        Arc::new(
+            ClaimHost::open(j, node(n), 1_762_400_000_000)
+                .unwrap()
+                .0
+                .with_topology(src),
+        )
+    };
+    let ctl = |target: &str, t: Option<&str>| {
+        get_request(target, "node:7443", t, "nv-stxctl/test").unwrap()
+    };
+    let expect = |own: &str, rack: Option<&str>, power: Option<&str>, status: serde_json::Value| {
+        serde_json::json!({
+            "node_id": own,
+            "authority_scope": "node",
+            "instance_label": "bf-instance-017",
+            "deployment_profile": "bluefield",
+            "tags": {"site": "melbourne-dc1", "rack": rack, "server": "storage-server-012", "power_domain": power},
+            "tag_status": status,
+            "tag_source": "node_config"
+        })
+    };
+    let h = open(&d.0, 46, Some(topology_source(true, true, true, true)));
+    let restricted = claim(&h, "admin");
+    let token = login(&h, "admin");
+    let (unknown_status, _, unknown_body) =
+        ask(&h, ctl("/v1/system/no-such-route", Some(&token)).as_bytes());
+    assert_eq!(unknown_status, 404, "{unknown_body}");
+    let own = node(46).to_text();
+    let path = topology_path(&own);
+
+    // DENY: no session
+    let (status, _, body) = ask(&h, ctl(&path, None).as_bytes());
+    assert_eq!(
+        (status, detail(&body)),
+        (401, "AUZ_TOKEN_INVALID".to_owned())
+    );
+    // DENY: the restricted claim session on this node's own ID
+    let (status, _, body) = ask(&h, ctl(&path, Some(&restricted)).as_bytes());
+    assert_eq!(
+        (status, detail(&body)),
+        (403, "AUZ_DENIED".to_owned()),
+        "{body}"
+    );
+    assert!(!body.contains("melbourne"), "no body: {body}");
+    // DENY: another node's ID and malformed ones are the concealed 404, for either session
+    for other in [node(47).to_text(), "nd_".to_owned(), "x".to_owned()] {
+        for t in [&token, &restricted] {
+            let (status, _, body) = ask(&h, ctl(&topology_path(&other), Some(t)).as_bytes());
+            assert_eq!(status, 404, "{other}: {body}");
+            assert!(json(&body).get("detail_code").is_none(), "{body}");
+            assert_eq!(
+                without_request_id(&body),
+                without_request_id(&unknown_body),
+                "{other}"
+            );
+        }
+    }
+
+    // ALLOW (a): all four tags set, unvalidated, no entity tag
+    let (status, head, body) = ask(&h, ctl(&path, Some(&token)).as_bytes());
+    assert_eq!(status, 200, "{body}");
+    assert!(head.contains("content-type: application/json"), "{head}");
+    assert!(!head.contains("etag:"), "{head}");
+    assert_eq!(
+        json(&body),
+        expect(
+            &own,
+            Some("rack-07"),
+            Some("feed-a-b"),
+            serde_json::json!({"state": "unvalidated"})
+        )
+    );
+
+    // ALLOW (b): rack and power_domain unset: missing ["rack"], power_domain null
+    // ALLOW (c): only power_domain unset: still unvalidated (§3.6 step 1 is site, rack and server)
+    for (n, src, rack, status_json) in [
+        (
+            48,
+            topology_source(true, false, true, false),
+            None,
+            serde_json::json!({"state": "missing", "fields": ["rack"]}),
+        ),
+        (
+            49,
+            topology_source(true, true, true, false),
+            Some("rack-07"),
+            serde_json::json!({"state": "unvalidated"}),
+        ),
+    ] {
+        let dir = tmp(&format!("topology-{n}"));
+        let hn = open(&dir.0, n, Some(src));
+        claim(&hn, "admin");
+        let tn = login(&hn, "admin");
+        let own_n = node(n).to_text();
+        let (status, _, body) = ask(&hn, ctl(&topology_path(&own_n), Some(&tn)).as_bytes());
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(json(&body), expect(&own_n, rack, None, status_json));
+    }
+
+    // DENY: a host with no node configuration answers 503, never invented tags
+    let bare = open(&d2.0, 45, None);
+    claim(&bare, "admin");
+    let t2 = login(&bare, "admin");
+    let (status, _, body) = ask(
+        &bare,
+        ctl(&topology_path(&node(45).to_text()), Some(&t2)).as_bytes(),
+    );
+    assert_eq!(
+        (status, detail(&body)),
+        (503, "ERR_DEPENDENCY_UNAVAILABLE".to_owned()),
+        "{body}"
+    );
+    assert!(!body.contains("tags"), "{body}");
+}
+
+/// The topology view v1's words are pinned (a rename fails here): the emitted and reserved state words, the emitted
+/// and reserved source words, and the order `fields` lists the unset tags in.
+#[test]
+fn the_topology_words_and_field_order_are_pinned() {
+    use nv_stx_mgmt_api::topology::{
+        EMITTED_STATE_WORDS, REQUIRED_TAG_FIELDS, RESERVED_SOURCE_WORDS, RESERVED_STATE_WORDS,
+        SOURCE_NODE_CONFIG,
+    };
+    assert_eq!(EMITTED_STATE_WORDS, ["missing", "unvalidated"]);
+    assert_eq!(RESERVED_STATE_WORDS, ["valid", "conflicting"]);
+    assert_eq!(SOURCE_NODE_CONFIG, "node_config");
+    assert_eq!(
+        RESERVED_SOURCE_WORDS,
+        [
+            "operator_edit",
+            "operator_inventory",
+            "enrollment",
+            "fleet_advice"
+        ]
+    );
+    assert_eq!(REQUIRED_TAG_FIELDS, ["site", "rack", "server"]);
+    let view = |s| serde_json::to_value(super::topology_view("nd_x".to_owned(), &s)).unwrap();
+    let none = view(topology_source(false, false, false, false));
+    assert_eq!(
+        none["tag_status"],
+        serde_json::json!({"state": "missing", "fields": ["site", "rack", "server"]})
+    );
+    assert_eq!(none["tag_source"], "node_config");
+    assert_eq!(
+        none["tags"],
+        serde_json::json!({"site": null, "rack": null, "server": null, "power_domain": null})
+    );
+    let mut generic = topology_source(true, true, false, true);
+    generic.deployment_profile = nv_stx_package::DeploymentProfile::GenericHost;
+    let v = view(generic);
+    assert_eq!(v["deployment_profile"], "generic-host");
+    assert_eq!(
+        v["tag_status"],
+        serde_json::json!({"state": "missing", "fields": ["server"]})
+    );
+    // the reserved words are never emitted
+    for word in RESERVED_STATE_WORDS.iter().chain(&RESERVED_SOURCE_WORDS) {
+        assert!(!v.to_string().contains(&format!("\"{word}\"")), "{word}");
+        assert!(!none.to_string().contains(&format!("\"{word}\"")), "{word}");
+    }
 }
 
 /// `GET /v1/system/nodes/{node_id}/roles` and `.../services` (S1.6 S6-R11, self only), each as `nv-stxctl node roles`

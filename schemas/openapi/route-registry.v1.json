@@ -298,6 +298,30 @@
       }
     },
     {
+      "operation": "system.nodes.topology.get",
+      "method": "GET",
+      "path_template": "/v1/system/nodes/{node_id}/topology",
+      "authorities": ["node"],
+      "class": { "kind": "builtin" },
+      "action": { "fixed": "mgmt:system.nodes.topology.get" },
+      "body": { "kind": "none" },
+      "idempotency": "not_applicable",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-B01",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": null,
+      "response_schema": "NodeTopology",
+      "openapi": {
+        "summary": "This node's placement tags as its node.toml declares them (SEAM-17 §3.12 node routes, self only; SEAM-11 §3.6 view v1): the card's instance label, the deployment profile, the site, rack, server and power_domain tags (null when unset), the tag status (missing with the unset site, rack or server, else unvalidated) and the tag source node_config. Needs an unrestricted node.admin session; a node_id other than this node's is the concealed 404, as for an unknown route; no node configuration is 503, never invented tags. No ETag",
+        "success": { "status": 200, "description": "The node's topology tags" },
+        "problems": [401, 403, 404, 500, 503]
+      }
+    },
+    {
       "operation": "discovery.system_health.get",
       "method": "GET",
       "path_template": "/v1/system/health",
