@@ -770,6 +770,9 @@ pub struct GetHead {
     pub etag: Vec<u8>,
     /// ObjectVersion `content_type`, as stored (may be empty).
     pub content_type: Vec<u8>,
+    /// ObjectVersion `user_metadata` (field 12), `(name, value)` in stored order (may be empty): SEAM-08
+    /// `HeadConfirm.user_metadata`, which the lb renders as `x-amz-meta-*`.
+    pub user_metadata: Vec<(Vec<u8>, Vec<u8>)>,
     /// `committed_at_ns` in milliseconds; 0 when the record holds none usable (the lb refuses to render that, as C2
     /// `ResolveRead` refuses to answer it).
     pub last_modified_ms: u64,
@@ -1308,6 +1311,7 @@ impl<M: SnapshotSource> GetEngine<M> {
         let head = GetHead {
             etag: view.etag.clone().ok_or(GetError::Internal)?,
             content_type: view.content_type.clone().unwrap_or_default(),
+            user_metadata: core::mem::take(&mut view.user_metadata),
             // 0 when the record holds no usable commit time; the renderer refuses it (the lb, as ResolveRead does)
             last_modified_ms: view
                 .committed_at_ns

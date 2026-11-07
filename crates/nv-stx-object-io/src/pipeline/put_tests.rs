@@ -28,7 +28,7 @@ use nv_stx_types::id::{
 use nv_stx_types::name::ObjectKey;
 use nv_stx_types::profile::{CodecSelection, DedupSelection, ProviderRef};
 
-use crate::pipeline::engine::{PutCondition, PutRequest};
+use crate::pipeline::engine::{PutCondition, PutMetadata, PutRequest};
 use crate::pipeline::publication::tests::{
     Mem, block_on, bucket_ctx, context, context_at, context_with, head_key, hex, read,
     resolve_current,
@@ -158,6 +158,7 @@ fn put_req(len: u64) -> PutRequest {
         len,
         conditional: PutCondition::None,
         generation: InternalGenerationId::from_bytes([0x11; 16]).unwrap(),
+        metadata: PutMetadata::default(),
     }
 }
 

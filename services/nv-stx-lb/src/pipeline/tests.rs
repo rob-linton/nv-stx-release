@@ -2857,6 +2857,48 @@ fn policy_cache_ages_out_and_keys_on_every_read_input() {
     );
 }
 
+/// WP-D1-07 slice 2 part B, through the pipeline: ALLOW, a HEAD of a version that stores a Content-Type and two
+/// user-metadata entries (`LbReadPlan` fields 14 and 15) answers them as `Content-Type` and `x-amz-meta-<name>` lines,
+/// in stored order, and the framed bytes carry each line once before the blank line; PRESERVE, a version that stores
+/// none answers neither (no Content-Type, no x-amz-meta-* and no x-amz-missing-meta line).
+#[test]
+fn a_head_answers_the_versions_stored_content_type_and_user_metadata() {
+    let own = signed("HEAD", "/own/k", &[]);
+    let (a, _) = one("p-head-meta", world().serving_plan_with_metadata(), own);
+    assert_head_served(&a, "ALLOW the owner's HEAD with metadata");
+    assert_eq!(
+        a.response.header("content-type"),
+        Some(double::PLAN_CONTENT_TYPE)
+    );
+    let want: Vec<(Vec<u8>, Vec<u8>)> = double::PLAN_USER_METADATA
+        .iter()
+        .map(|(n, v)| {
+            (
+                format!("x-amz-meta-{n}").into_bytes(),
+                v.as_bytes().to_vec(),
+            )
+        })
+        .collect();
+    assert_eq!(a.response.meta_headers, want);
+    let framed = render::frame(&a.response, a.head_only, !a.keep_alive);
+    let text = String::from_utf8(framed).unwrap();
+    let head = text.split("\r\n\r\n").next().unwrap();
+    for line in ["x-amz-meta-camera: x100v", "x-amz-meta-color: blue sky"] {
+        assert_eq!(head.matches(line).count(), 1, "{line} once in {head:?}");
+    }
+    let own = signed("HEAD", "/own/k", &[]);
+    let (a, _) = one(
+        "p-head-meta-none",
+        world().serving_plan_without_metadata(),
+        own,
+    );
+    assert_head_served(&a, "PRESERVE a version with no metadata");
+    assert!(a.response.meta_headers.is_empty());
+    assert_eq!(a.response.header("content-type"), None);
+    let framed = render::frame(&a.response, a.head_only, !a.keep_alive);
+    assert!(!String::from_utf8(framed).unwrap().contains("x-amz-meta"));
+}
+
 /// A HEAD served from the double's plan: 200, head-only, the golden version's length and the stored ETag.
 fn assert_head_served(a: &Answer, what: &str) {
     assert_eq!(

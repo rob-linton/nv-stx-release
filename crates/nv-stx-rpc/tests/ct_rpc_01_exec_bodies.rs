@@ -510,6 +510,7 @@ const FIELDS: &[(&str, &str, &str, u32)] = &[
     ("exec", "HeadConfirm", "last_modified_ms", 6),
     ("exec", "HeadConfirm", "content_type", 7),
     ("exec", "HeadConfirm", "served", 8),
+    ("exec", "HeadConfirm", "user_metadata", 9),
     ("exec", "PayloadChannelToken", "namespace", 1),
     ("exec", "PayloadChannelToken", "token", 2),
     ("exec", "PayloadChannelToken", "ttl_ms", 3),

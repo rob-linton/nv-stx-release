@@ -946,6 +946,15 @@ impl SessionExec {
                 },
                 last_modified_ms: head.last_modified_ms,
                 content_type,
+                // the stored x-amz-meta-* (ObjectVersion field 12), in stored (ascending) order, from the same snapshot
+                user_metadata: head
+                    .user_metadata
+                    .iter()
+                    .map(|(name, value)| px::UserMetadataEntry {
+                        name: name.clone(),
+                        value: value.clone(),
+                    })
+                    .collect(),
                 served: (!whole).then(|| px::ByteRange {
                     start: meta.range.start(),
                     end_exclusive: meta.range.end_exclusive(),
@@ -1864,7 +1873,8 @@ impl SessionExec {
                 return r.to_response();
             }
         };
-        match (target, admitted.target) {
+        // a copy of the target (a PUT's carries its metadata, at most ~3 KiB), so each arm still owns `admitted`
+        match (target, admitted.target.clone()) {
             (Some(px::target_identity::Kind::Read(t)), AdmittedTarget::Read { .. }) => {
                 // before Accepted: a GET is served only where read audit is not required (the A2 path is unbuilt)
                 if !view.as_ref().is_some_and(ExecView::reads_need_no_audit) {

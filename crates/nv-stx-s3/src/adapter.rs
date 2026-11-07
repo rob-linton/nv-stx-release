@@ -290,6 +290,8 @@ pub enum SuccessOutcome<'a> {
         version_id: Option<&'a [u8]>,
         /// The range served: `None` for the whole object (`200`), `Some` for `206`; the body is then exactly it.
         range: Option<ContentRange>,
+        /// The stored user metadata, `(name, value)` with the name as stored (no `x-amz-meta-` prefix).
+        user_metadata: &'a [(&'a [u8], &'a [u8])],
         /// The object's bytes, or the range's.
         body: Vec<u8>,
     },
@@ -303,6 +305,8 @@ pub enum SuccessOutcome<'a> {
         last_modified_ms: u64,
         /// The public version ID; `None` for an unversioned bucket.
         version_id: Option<&'a [u8]>,
+        /// The stored user metadata, `(name, value)` with the name as stored (no `x-amz-meta-` prefix).
+        user_metadata: &'a [(&'a [u8], &'a [u8])],
         /// The object's logical length in bytes.
         content_length: u64,
     },
@@ -365,6 +369,8 @@ pub enum SuccessOutcome<'a> {
         version_id: Option<&'a [u8]>,
         /// The range served: `None` for the whole object (`200`), `Some` for `206`; `content_length` is then its size.
         range: Option<ContentRange>,
+        /// The stored user metadata, `(name, value)` with the name as stored (no `x-amz-meta-` prefix).
+        user_metadata: &'a [(&'a [u8], &'a [u8])],
         /// The bytes the body will carry: the object's length, or the range's.
         content_length: u64,
     },
@@ -782,17 +788,22 @@ pub struct S3Response {
     pub status: u16,
     /// Headers, in order.
     pub headers: Vec<(&'static str, String)>,
+    /// The headers whose names are the client's, framed after `headers` as `name: value`: a GET's or HEAD's stored
+    /// user metadata as CP-021's `render_user_metadata` admits it (§3.10 Q7: `x-amz-meta-<token>` with an RFC 9110
+    /// field-value, then `x-amz-missing-meta` when it omitted any). Empty on every other response.
+    pub meta_headers: Vec<(Vec<u8>, Vec<u8>)>,
     /// The body; empty for HEAD.
     pub body: Vec<u8>,
 }
 
 impl core::fmt::Debug for S3Response {
     // SEAM-07 INV-S3-39: the body is shown as its length only, so a CreateTenantPrincipal body (the one response that
-    // carries a secret) never reaches a log through Debug
+    // carries a secret) never reaches a log through Debug; the tenant's metadata headers are shown as a count only
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("S3Response")
             .field("status", &self.status)
             .field("headers", &self.headers)
+            .field("meta_headers", &self.meta_headers.len())
             .field("body_len", &self.body.len())
             .finish()
     }

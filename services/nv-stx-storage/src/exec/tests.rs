@@ -1955,6 +1955,47 @@ fn reserve_write(fx: &mut Fx, n: u8, attempt: u32) -> u64 {
     fx.reserve_class(n, attempt, 2, at).unwrap().grant_id
 }
 
+/// WP-D1-07 slice 2 part B, ALLOW: a PUT's `PutTarget` fields 5 and 6 (validated by `validate_envelope`) are what
+/// admission hands the PUT path to store, byte for byte and in wire order; a PUT without them hands on none (the
+/// PRESERVE half is `ct_rpc_53_b_put_generation_match_admitted`'s empty `PutMetadata`).
+#[test]
+fn an_admitted_put_carries_its_target_metadata() {
+    let mut fx = Fx::std();
+    let g = reserve_write(&mut fx, A, 1);
+    let at = fx.at(1);
+    let mut env = put(A, "token-put-stage-a", GEN, Some(3), g);
+    let Some(proto::envelope::Body::Dispatch(d)) = env.body.as_mut() else {
+        unreachable!("put() builds a Dispatch")
+    };
+    let Some(px::target_identity::Kind::Put(t)) = d.target.as_mut().and_then(|t| t.kind.as_mut())
+    else {
+        unreachable!("put() targets a PUT")
+    };
+    t.content_type = b"image/jpeg".to_vec();
+    t.user_metadata = vec![
+        px::UserMetadataEntry {
+            name: b"camera".to_vec(),
+            value: b"x100v".to_vec(),
+        },
+        px::UserMetadataEntry {
+            name: b"color".to_vec(),
+            value: b"blue sky".to_vec(),
+        },
+    ];
+    let a = admitted(fx.admit(&env, at));
+    let AdmittedTarget::Put { metadata, .. } = &a.target else {
+        panic!("a PUT target, got {:?}", a.target)
+    };
+    assert_eq!(metadata.content_type, b"image/jpeg");
+    assert_eq!(
+        metadata.user_metadata,
+        vec![
+            (b"camera".to_vec(), b"x100v".to_vec()),
+            (b"color".to_vec(), b"blue sky".to_vec()),
+        ]
+    );
+}
+
 /// PRESERVE (CT-RPC-53 (b)): the gen-A PUT-stage token with `PutTarget.generation` A and a declared length inside the
 /// token's range is admitted; the minted context is the lb's and the `Write` grant is consumed.
 #[test]
@@ -1979,6 +2020,7 @@ fn ct_rpc_53_b_put_generation_match_admitted() {
         AdmittedTarget::Put {
             generation: InternalGenerationId::from_bytes(raw(GEN)).unwrap(),
             declared_len: 3,
+            metadata: nv_stx_object_io::pipeline::engine::PutMetadata::default(),
         }
     );
     assert_eq!(fx.s.dedupe_len(), 1);

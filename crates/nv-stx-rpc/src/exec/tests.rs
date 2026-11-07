@@ -1761,6 +1761,46 @@ fn accepted_both_halves() {
     assert!(validate_accepted(&a, TargetKind::Read, &s).is_ok());
 }
 
+/// `HeadConfirm.user_metadata` (field 9), the stored `x-amz-meta-*` the lb renders: ALLOW ascending names within
+/// SEAM-03 R3 (2,048 bytes of names plus values, exactly at the bound too); DENY an empty name, a repeated or
+/// descending name, and one byte over the bound, each before the lb renders anything.
+#[test]
+fn head_confirm_user_metadata_both_halves() {
+    let s = scope();
+    let with = |md: &[(&[u8], &[u8])]| {
+        let mut a = accepted(TargetKind::Read);
+        a.head.as_mut().expect("h").user_metadata = md
+            .iter()
+            .map(|(n, v)| UserMetadataEntry {
+                name: n.to_vec(),
+                value: v.to_vec(),
+            })
+            .collect();
+        validate_accepted(&a, TargetKind::Read, &s)
+    };
+    assert!(with(&[(b"camera", b"x100v"), (b"color", b"blue sky")]).is_ok());
+    let at_bound = vec![b'v'; MAX_PUT_USER_METADATA - 1];
+    assert!(with(&[(b"a", &at_bound)]).is_ok());
+    let over = vec![b'v'; MAX_PUT_USER_METADATA];
+    for (what, md, name) in [
+        ("empty name", vec![(&b""[..], &b"v"[..])], "Length"),
+        (
+            "repeated name",
+            vec![(&b"a"[..], &b"1"[..]), (b"a", b"2")],
+            "Malformed",
+        ),
+        (
+            "descending",
+            vec![(&b"b"[..], &b"1"[..]), (b"a", b"2")],
+            "Malformed",
+        ),
+        ("over 2 KiB", vec![(&b"a"[..], &over[..])], "Length"),
+    ] {
+        let r = with(&md).expect_err(what);
+        assert_eq!(r.name(), name, "{what}: {r:?}");
+    }
+}
+
 #[test]
 fn window_events() {
     let ev = |e| StreamEvent { event: Some(e) };

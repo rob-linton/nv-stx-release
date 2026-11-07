@@ -454,12 +454,15 @@ impl<C: MonotonicClock> Pipeline<C> {
         let plan = self.resolve_current(&r, &eh, scope, key_bytes).await?;
         precondition(&normalized.conditions, &plan)?;
         let version = plan.public_version.map(|v| v.to_string());
+        // LbReadPlan 15: the resolved version's stored user metadata
+        let meta = pairs(plan.user_metadata.iter().map(|e| (&e.name, &e.value)));
         Ok(self.adapter.render_success(
             SuccessOutcome::HeadObject {
                 etag: &plan.etag,
                 content_type: &plan.content_type,
                 last_modified_ms: plan.last_modified_ms.get(),
                 version_id: version.as_deref().map(str::as_bytes),
+                user_metadata: &meta,
                 content_length: plan.logical_length,
             },
             &r.header.request_id,
@@ -758,6 +761,8 @@ impl<C: MonotonicClock> Pipeline<C> {
                         .and_then(|b| InternalGenerationId::from_bytes(b).ok())?;
                     Some(PublicVersionId::Versioned(VersionToken::of(g)).to_string())
                 };
+                // HeadConfirm 9: the version's stored user metadata, from the same snapshot as the bytes
+                let meta = pairs(hc.user_metadata.iter().map(|e| (&e.name, &e.value)));
                 let head = adapter.render_success(
                     SuccessOutcome::GetObjectHead {
                         etag: &hc.etag,
@@ -770,6 +775,7 @@ impl<C: MonotonicClock> Pipeline<C> {
                             last: end.saturating_sub(1),
                             total: hc.length,
                         }),
+                        user_metadata: &meta,
                         content_length: len,
                     },
                     request_id,
@@ -887,6 +893,7 @@ impl<C: MonotonicClock> Pipeline<C> {
             };
             // D9-4d: the head is rendered now, with the Content-Length of exactly the bytes the target reads, and
             // reaches the client only with the first checked window
+            let meta = pairs(plan.user_metadata.iter().map(|e| (&e.name, &e.value)));
             let rendered = self.adapter.render_success(
                 SuccessOutcome::GetObjectHead {
                     etag: &plan.etag,
@@ -895,6 +902,7 @@ impl<C: MonotonicClock> Pipeline<C> {
                     version_id: version.as_deref().map(str::as_bytes),
                     // `None` for no Range header: the whole object, 200
                     range: requested.map(|_| ContentRange { first, last, total }),
+                    user_metadata: &meta,
                     content_length: len,
                 },
                 &r.header.request_id,
@@ -1388,6 +1396,7 @@ pub(super) fn empty_object(
         return Some(Err(code(dm::DM_RANGE_INVALID)));
     }
     let version = plan.public_version.map(|v| v.to_string());
+    let meta = pairs(plan.user_metadata.iter().map(|e| (&e.name, &e.value)));
     Some(Ok(adapter.render_success(
         SuccessOutcome::GetObject {
             etag: &plan.etag,
@@ -1395,10 +1404,18 @@ pub(super) fn empty_object(
             last_modified_ms: plan.last_modified_ms.get(),
             version_id: version.as_deref().map(str::as_bytes),
             range: None,
+            user_metadata: &meta,
             body: Vec::new(),
         },
         request_id,
     )))
+}
+
+/// Stored `(name, value)` pairs as the borrowed slices [`SuccessOutcome`]'s `user_metadata` takes.
+fn pairs<'a>(
+    entries: impl Iterator<Item = (&'a Vec<u8>, &'a Vec<u8>)>,
+) -> Vec<(&'a [u8], &'a [u8])> {
+    entries.map(|(n, v)| (n.as_slice(), v.as_slice())).collect()
 }
 
 /// SEAM-07 §3.11: a GET's or HEAD's `If-Match` against the version it resolved. The read that follows is pinned to

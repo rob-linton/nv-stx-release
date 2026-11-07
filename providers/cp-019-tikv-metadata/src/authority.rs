@@ -1418,6 +1418,7 @@ impl MetadataAuthority for TikvAuthority {
             etag: matches!(kind, VersionKind::Object).then(|| v.etag.clone()),
             content_type: matches!(kind, VersionKind::Object).then(|| v.content_type.clone()),
             committed_at_ns: matches!(kind, VersionKind::Object).then_some(v.committed_at_ns),
+            user_metadata: nv_stx_metadata::authority::metadata_pairs(kind, &v.user_metadata),
             inline_payload: (!v.inline_payload.is_empty()).then_some(v.inline_payload),
             manifest_root: v.manifest_root,
             logical_length: matches!(kind, VersionKind::Object).then_some(v.logical_length),
