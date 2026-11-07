@@ -583,6 +583,16 @@ fn real_card(d: &Path, last: u8) -> RealCard {
 }
 
 fn real_card_timed(d: &Path, last: u8, timing: PollTiming) -> RealCard {
+    real_card_with(d, last, timing, None)
+}
+
+/// [`real_card_timed`], its channel reading the node's mode from `devmode` (T6c).
+fn real_card_with(
+    d: &Path,
+    last: u8,
+    timing: PollTiming,
+    devmode: Option<Arc<crate::devmode::DevMode>>,
+) -> RealCard {
     let fj = Arc::new(Mutex::new(FaultJournal {
         store: Store::open_settled(&jdir(d), *node(last).as_bytes()).unwrap(),
         fail_next: false,
@@ -592,7 +602,8 @@ fn real_card_timed(d: &Path, last: u8, timing: PollTiming) -> RealCard {
     let keys = keys_in(d);
     let console = open_console(&j, &keys, Arc::new(FixedEpoch(KEY_EPOCH)), WALL_MS, timing)
         .unwrap()
-        .with_channel_timing(E2E_CHANNEL);
+        .with_channel_timing(E2E_CHANNEL)
+        .with_devmode(devmode);
     let host = Arc::new(
         ClaimHost::open(j, node(last), WALL_MS)
             .unwrap()
@@ -1543,4 +1554,65 @@ fn a_narrowing_changes_the_delegation_revision_on_both_ends_and_the_channel_stay
         console.log()
     );
     assert_eq!(card_view(&card, &binding_id)["channel"], "connected");
+}
+
+/// WP-D1-01 T6c e2e ALLOW, against the real console process (role `pdk`) and the real card channel: a card in
+/// `Development` (enabled by node-root, epoch read from its state) registers, the administrator approves `observe` and
+/// `dev`, creates a development session over it and starts it (the epoch pinned from the card's HELLO), then
+/// `GET D/cards/{node}/capabilities` reaches the card over `nvcc/1`, which runs the §3.12 checks 6-8 against its own
+/// binding (key 16 `pdk`) and current mode and answers from its op table: `{ops: [dev.capabilities.get], debug: [],
+/// faults: []}`.
+#[test]
+fn a_pdk_session_reads_the_real_cards_dev_capabilities_over_the_channel() {
+    use crate::devmode::tests::{ROOT, dev_card, request};
+    let console = RealConsole::start("chan-devcaps");
+    let d = tmp("real-chan-devcaps");
+    let dc = dev_card(&d.0.join("devmode"), true);
+    dc.dev.enable(ROOT, &request(Some("nvme1n1p1"))).unwrap();
+    let epoch = dc.dev.state().epoch.get();
+    let card = real_card_with(&d.0, 0x3b, E2E, Some(Arc::clone(&dc.dev)));
+    let binding_id = activate_with(&card, &console, 0x3b, &["observe", "dev"]);
+    let token = console.admin_token();
+    wait_for("the card's channel view connected", &console, || {
+        card_view(&card, &binding_id)["channel"] == "connected"
+    });
+    wait_for("the console's channel view connected", &console, || {
+        console_channel(&console, &token, &node(0x3b)) == "connected"
+    });
+    let nd = node(0x3b).to_text();
+    let send = |method: &str, path: &str, body: &str| {
+        console.ask(format!(
+            "{method} {path} HTTP/1.1\r\nhost: {NAME}:{}\r\nauthorization: Bearer {token}\r\n\
+             content-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+            console.port,
+            body.len()
+        ))
+    };
+    let create = serde_json::json!({
+        "cards": [nd],
+        "workspace": "ws-e2e",
+        "permitted_operations": ["dev.capabilities.get"],
+        "external_test_endpoints": ["https://s3.test.local:9000"],
+    })
+    .to_string();
+    let (st, body) = send("POST", "/dev/v1/sessions", &create);
+    assert_eq!(st, 201, "{body}; console log: {}", console.log());
+    let ds = json(&body)["session_id"].as_str().unwrap().to_owned();
+    let (st, body) = send("POST", &format!("/dev/v1/sessions/{ds}/start"), "");
+    assert_eq!(st, 200, "{body}; console log: {}", console.log());
+    assert_eq!(
+        json(&body)["development_epochs"],
+        serde_json::json!([{"node_id": nd, "development_epoch": epoch}]),
+        "{body}"
+    );
+    let (st, body) = send(
+        "GET",
+        &format!("/dev/v1/sessions/{ds}/cards/{nd}/capabilities"),
+        "",
+    );
+    assert_eq!(st, 200, "{body}; console log: {}", console.log());
+    assert_eq!(
+        json(&body),
+        serde_json::json!({"ops": ["dev.capabilities.get"], "debug": [], "faults": []})
+    );
 }

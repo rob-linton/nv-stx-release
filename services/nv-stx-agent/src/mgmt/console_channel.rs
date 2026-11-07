@@ -82,6 +82,7 @@ use tokio::time::Instant;
 use tokio_rustls::TlsConnector;
 
 use super::console::delegation::{ConsoleOp, SessionAuth, answered, refusal, update_delegation};
+use super::console::dev;
 use super::console::renew::RenewStore;
 use super::console_contact::{self, CONNECT_TIMEOUT, Origin, REGISTERED_DEVICES_PATH};
 use super::listener::OsEntropy;
@@ -434,6 +435,9 @@ pub(crate) struct ChannelTarget {
     pub(crate) chain: Vec<CertificateDer<'static>>,
     /// The journal's last seq when the channel started.
     pub(crate) journal_high_seq: u64,
+    /// `0x8021` key 16: the role of the console this card bound (WP-D1-01 T6c). A HELLO_ACK claiming another is
+    /// refused, and only a `pdk` binding's sessions serve `dev.*`.
+    pub(crate) console_role: ConsoleRole,
     /// HELLO key 12: the node's mode, read from the agent's development-mode state before every attempt
     /// (WP-D1-01 T6a); `Production` when the agent has none.
     pub(crate) mode: ModeCode,
@@ -456,11 +460,18 @@ pub(crate) const fn mode_code(m: nv_stx_config::devmode::NodeMode) -> ModeCode {
 /// `t` with the node's current mode and epoch from `devmode` (unchanged without one).
 fn with_mode(mut t: ChannelTarget, devmode: Option<&crate::devmode::DevMode>) -> ChannelTarget {
     if let Some(d) = devmode {
-        let s = d.state();
-        t.mode = mode_code(s.mode);
-        t.development_epoch = NonZeroU64::new(s.epoch.get()).unwrap_or(NonZeroU64::MIN);
+        (t.mode, t.development_epoch) = mode_now(d);
     }
     t
+}
+
+/// The node's mode and development epoch as `devmode` holds them now.
+fn mode_now(d: &crate::devmode::DevMode) -> (ModeCode, NonZeroU64) {
+    let s = d.state();
+    (
+        mode_code(s.mode),
+        NonZeroU64::new(s.epoch.get()).unwrap_or(NonZeroU64::MIN),
+    )
 }
 
 /// Why a session (or an attempt) ended.
@@ -534,10 +545,12 @@ pub(crate) fn check_ack(ack: &HelloAck, t: &ChannelTarget) -> Result<(), ErrorCo
     if !ack.unknown_required(SUPPORTED).is_empty() {
         return Err(err::ERR_UNKNOWN_REQUIRED_CAPABILITY);
     }
-    // nv-stx3's T6 ruling: key 12 names only features this card offered, and channel.dev only from a PDK console
+    // nv-stx3's T6 rulings: key 12 names only features this card offered; the console's role is the one this card
+    // bound (0x8021 key 16, T6c), and channel.dev is enabled only on a pdk binding
     let enabled = ack.enabled();
     if !enabled.unknown_in(SUPPORTED).is_empty()
-        || (enabled.contains(feature::CHANNEL_DEV) && ack.console_role != ConsoleRole::Pdk)
+        || ack.console_role != t.console_role
+        || (enabled.contains(feature::CHANNEL_DEV) && t.console_role != ConsoleRole::Pdk)
     {
         return Err(err::ERR_MALFORMED_MESSAGE);
     }
@@ -610,7 +623,7 @@ pub(crate) async fn run(
         }
         // T6a: every HELLO reports the mode and epoch as they are at this attempt
         t = with_mode(t, devmode.as_deref());
-        let close = attempt(&t, &keys, &state, &mut renewal).await;
+        let close = attempt(&t, &keys, &state, &mut renewal, devmode.as_ref()).await;
         let was_up = state.is_connected();
         state.set(false);
         state.closed(close);
@@ -643,6 +656,7 @@ async fn attempt(
     keys: &Keys,
     state: &ChannelState,
     renewal: &mut Renewal,
+    devmode: Option<&Arc<crate::devmode::DevMode>>,
 ) -> Close {
     let Some(origin) = Origin::of(&t.console_url) else {
         return Close::Config;
@@ -685,7 +699,7 @@ async fn attempt(
     };
     let close = tokio::select! {
         _ = &mut conn => return Close::Ended,
-        c = exchange(client, t, &origin, state, keys, renewal) => c,
+        c = exchange(client, t, &origin, state, keys, renewal, devmode) => c,
     };
     // the session's handles are gone: let a last SESSION_ERROR leave, bounded
     let _ = tokio::time::timeout(FLUSH, &mut conn).await;
@@ -700,6 +714,7 @@ async fn exchange(
     state: &ChannelState,
     keys: &Keys,
     renewal: &mut Renewal,
+    devmode: Option<&Arc<crate::devmode::DevMode>>,
 ) -> Close {
     let Ok(mut client) = client.ready().await else {
         return Close::H2;
@@ -743,6 +758,7 @@ async fn exchange(
         recv: resp.into_body(),
         buf: Vec::new(),
         unsent: 0,
+        devmode: devmode.cloned(),
     };
     s.run(t, state, handshake, keys, renewal).await
 }
@@ -787,6 +803,8 @@ struct Session {
     buf: Vec<u8>,
     /// Bytes handed to h2 beyond the stream's send capacity since the window was last open.
     unsent: usize,
+    /// The node's development-mode state, read at every `dev.*` request (§3.12 check 8, T6c).
+    devmode: Option<Arc<crate::devmode::DevMode>>,
 }
 
 impl Session {
@@ -965,7 +983,7 @@ impl Session {
         // C3 (R-C3-9): the session's target follows an applied delegation update, so a renewal REQUEST carries the
         // new key 13; the §3.12 view of console requests
         let mut tt = t.clone();
-        let mut auth = SessionAuth::new(t);
+        let mut auth = SessionAuth::new(t, ack.enabled().contains(feature::CHANNEL_DEV));
         let max_body = ack.limits.max_frame_body;
         let period = Duration::from_millis(hb);
         let silence = Duration::from_millis(hb.saturating_mul(SILENCE_HEARTBEATS));
@@ -1079,7 +1097,13 @@ impl Session {
                                 if let Err(code) = auth.seq(&req) {
                                     return self.error(code);
                                 }
-                                let resp = match auth.authorize(&req, received, Instant::now()) {
+                                // check 8 reads the node's mode and epoch as they are now, never the HELLO's; a card
+                                // without development-mode state is in Production
+                                let (mode, epoch) = self
+                                    .devmode
+                                    .as_deref()
+                                    .map_or((ModeCode::Production, NonZeroU64::MIN), mode_now);
+                                let resp = match auth.authorize(&req, received, Instant::now(), (mode, epoch.get())) {
                                     Ok(ConsoleOp::DelegationUpdate(u)) => match update_delegation(
                                         &renewal.store,
                                         tt.binding_id,
@@ -1096,6 +1120,7 @@ impl Session {
                                         }
                                         Err(code) => refusal(req.request_id, code),
                                     },
+                                    Ok(ConsoleOp::Dev(op)) => dev::answer(op, req.request_id),
                                     Ok(ConsoleOp::Unimplemented) => refusal(req.request_id, err::ERR_UNSUPPORTED),
                                     Err(code) => refusal(req.request_id, code),
                                 };
@@ -1177,6 +1202,7 @@ mod tests {
             key_epoch: 3,
             chain: Vec::new(),
             journal_high_seq: 9,
+            console_role: ConsoleRole::Pdk,
             mode: ModeCode::Production,
             development_epoch: NonZeroU64::MIN,
         }
@@ -1350,6 +1376,48 @@ mod tests {
         let mut a = ack(&t);
         a.features_enabled = Some(FeatureSet::EMPTY.with(feature::CHANNEL_DATA));
         assert_eq!(check_ack(&a, &t), Err(err::ERR_MALFORMED_MESSAGE));
+    }
+
+    /// WP-D1-01 T6c (the XO's T6a MED; nv-stx3's ruling): the console's role is the one the card bound (`0x8021` key
+    /// 16), never the HELLO_ACK's. DENY: a binding recorded `production` whose console claims `pdk` (with or without
+    /// channel.dev), and a `production` ack enabling channel.dev on it; a `pdk` binding whose console claims
+    /// `production`. ALLOW: a `pdk` binding with a `pdk` ack enabling channel.dev; a `production` binding with a
+    /// `production` ack and channel.core only.
+    #[test]
+    fn hello_ack_role_must_be_the_bound_role_and_channel_dev_needs_a_pdk_binding() {
+        let core = FeatureSet::EMPTY.with(feature::CHANNEL_CORE);
+        let dev = core.with(feature::CHANNEL_DEV);
+        let with = |role: ConsoleRole| {
+            let mut t = target();
+            t.console_role = role;
+            t
+        };
+        let acked = |t: &ChannelTarget, role: ConsoleRole, f: FeatureSet| {
+            let mut a = ack(t);
+            a.console_role = role;
+            a.features_enabled = Some(f);
+            a
+        };
+        let prod = with(ConsoleRole::Production);
+        let pdk = with(ConsoleRole::Pdk);
+        for (t, role, f) in [
+            (&prod, ConsoleRole::Pdk, dev),
+            (&prod, ConsoleRole::Pdk, core),
+            (&prod, ConsoleRole::Production, dev),
+            (&pdk, ConsoleRole::Production, core),
+        ] {
+            assert_eq!(
+                check_ack(&acked(t, role, f), t),
+                Err(err::ERR_MALFORMED_MESSAGE),
+                "bound {:?}, ack {role:?}",
+                t.console_role
+            );
+        }
+        assert_eq!(check_ack(&acked(&pdk, ConsoleRole::Pdk, dev), &pdk), Ok(()));
+        assert_eq!(
+            check_ack(&acked(&prod, ConsoleRole::Production, core), &prod),
+            Ok(())
+        );
     }
 
     /// The HELLO offers `channel.core` and `channel.dev`, requires nothing, and carries the binding's identity and
