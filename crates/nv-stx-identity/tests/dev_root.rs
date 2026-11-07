@@ -43,7 +43,7 @@ impl Drop for Tmp {
     }
 }
 
-/// A fresh scratch directory; the root store is `<it>/dev/identity`, as under the agent's state root.
+/// A fresh scratch directory; the root store is `<it>/dev-identity`, as under the agent's state root.
 fn tmp(tag: &str) -> (Tmp, PathBuf) {
     static N: AtomicU32 = AtomicU32::new(0);
     let base = std::env::temp_dir().join(format!(
@@ -53,7 +53,7 @@ fn tmp(tag: &str) -> (Tmp, PathBuf) {
     ));
     let _ = fs::remove_dir_all(&base);
     fs::create_dir_all(&base).unwrap();
-    let dir = base.join("dev").join("identity");
+    let dir = base.join("dev-identity");
     (Tmp(base), dir)
 }
 
@@ -556,6 +556,8 @@ fn reload_then_destroy() {
     drop(root);
     assert_eq!(DevRoot::destroy(&dir).unwrap(), 3);
     assert!(files(&dir).is_empty(), "the key files are gone");
+    // the SEAM-13 owner's removal sequence: the store directory itself is removed (it exists only while a root does)
+    assert!(!dir.exists(), "the store directory is gone");
     assert!(matches!(DevRoot::load(&dir), Err(DevRootError::Missing)));
     assert_eq!(DevRoot::destroy(&dir).unwrap(), 0, "idempotent");
     assert!(matches!(

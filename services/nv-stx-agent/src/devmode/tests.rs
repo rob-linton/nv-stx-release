@@ -150,9 +150,10 @@ impl DevCard {
     }
 }
 
-/// The development root's store of the card under `dir`: `dev/identity`, as under the agent's state root.
+/// The development root's store of the card under `dir`: `dev-identity`, as under the agent's state root
+/// (`/var/lib/nv-stx/agent/dev-identity` on a card).
 pub(crate) fn dev_identity(dir: &Path) -> PathBuf {
-    dir.join("dev").join("identity")
+    dir.join("dev-identity")
 }
 
 /// The card under `dir` (`journal/`, `keys/`): activated with its first floors at the first call, reopened after.
@@ -651,7 +652,13 @@ fn the_root_is_created_at_enable_and_reloaded_at_restart() {
             root_files(&d.0).is_empty(),
             "no root before the first enable"
         );
+        // XO ruling (a): the store directory itself is absent in Production
+        assert!(!dev_identity(&d.0).exists(), "no store in Production");
         c.dev.enable(ROOT, &request(Some("area"))).unwrap();
+        assert!(
+            dev_identity(&d.0).is_dir(),
+            "the store exists in Development"
+        );
         assert_eq!(root_files(&d.0), ["root.der", "root.meta", "root.p8"]);
         use std::os::unix::fs::PermissionsExt;
         let dir = dev_identity(&d.0);
@@ -699,6 +706,10 @@ fn disable_destroys_the_root_and_a_restart_has_none() {
             state(NodeMode::ProductionIneligible, 3)
         );
         assert!(root_files(&d.0).is_empty(), "the key files are gone");
+        assert!(
+            !dev_identity(&d.0).exists(),
+            "the store directory is gone after disable"
+        );
         assert_eq!(c.dev.dev_root().err(), Some(RootRefusal::NotInDevelopment));
         first
     };
@@ -706,6 +717,7 @@ fn disable_destroys_the_root_and_a_restart_has_none() {
     assert_eq!(c.dev.state(), state(NodeMode::ProductionIneligible, 3));
     assert_eq!(c.dev.dev_root().err(), Some(RootRefusal::NotInDevelopment));
     assert!(root_files(&d.0).is_empty());
+    assert!(!dev_identity(&d.0).exists());
     c.dev.enable(ROOT, &request(Some("area"))).unwrap();
     let second = c.dev.dev_root().unwrap().trust_domain().to_owned();
     assert_ne!(second, first, "a re-entry gets a new domain");
@@ -732,6 +744,85 @@ fn the_root_is_gone_before_production_ineligible() {
     let c = dev_card(&d.0, true);
     assert_eq!(c.dev.state(), state(NodeMode::ProductionIneligible, 3));
     assert!(root_files(&d.0).is_empty());
+    assert!(!dev_identity(&d.0).exists());
+}
+
+/// XO ruling (a): a restart in the middle of a disable still removes the store. The removal fails the first time (a
+/// directory left inside the store makes its `rmdir` fail), so the node stays in `Disabling` with the store present
+/// (fail closed: production policy, no issuance); once the obstacle is gone, the restart's resumed sequence removes
+/// the store, directory included, and reaches `ProductionIneligible`.
+#[test]
+fn a_restart_mid_disable_still_removes_the_store() {
+    let d = tmp("root-mid-disable");
+    {
+        let c = dev_card(&d.0, true);
+        c.dev.enable(ROOT, &request(Some("area"))).unwrap();
+        fs::create_dir(dev_identity(&d.0).join("obstacle")).unwrap();
+        assert_eq!(
+            c.dev.disable(ROOT, "done"),
+            Err(Refused::Code(mgt::MGT_LOCAL_PERSIST_FAILED))
+        );
+        assert_eq!(c.dev.state(), state(NodeMode::Disabling, 3));
+        assert_eq!(c.dev.state().admission(), AdmissionMode::Production);
+        assert!(dev_identity(&d.0).is_dir(), "the store is still there");
+        assert_eq!(c.dev.dev_root().err(), Some(RootRefusal::NotInDevelopment));
+    }
+    fs::remove_dir(dev_identity(&d.0).join("obstacle")).unwrap();
+    let c = dev_card(&d.0, true);
+    assert_eq!(c.dev.state(), state(NodeMode::ProductionIneligible, 3));
+    assert!(
+        !dev_identity(&d.0).exists(),
+        "the resumed disable removed it"
+    );
+}
+
+/// The SEAM-13 owner's crash-safety condition: an agent starting outside development mode removes a root store it
+/// finds (here planted as a real root: an older agent's leftover or a restored state tree) before any request, in
+/// Production (never entered) and in ProductionIneligible (after a disable). PRESERVE: a start in Development keeps
+/// and reloads its root.
+#[test]
+fn a_root_store_found_outside_development_is_removed_at_start() {
+    use nv_stx_identity::cert::IssueTime;
+    use nv_stx_identity::cert::dev_root::DevRoot;
+    let plant = |dir: &Path| {
+        DevRoot::create(&dev_identity(dir), IssueTime(1_762_400_000)).unwrap();
+        assert_eq!(root_files(dir), ["root.der", "root.meta", "root.p8"]);
+    };
+    // Production
+    let d = tmp("stray-production");
+    drop(dev_card(&d.0, true));
+    plant(&d.0);
+    let c = dev_card(&d.0, true);
+    assert_eq!(c.dev.state().mode, NodeMode::Production);
+    assert!(
+        !dev_identity(&d.0).exists(),
+        "removed at start in Production"
+    );
+    assert_eq!(c.dev.dev_root().err(), Some(RootRefusal::NotInDevelopment));
+    // ProductionIneligible
+    let d2 = tmp("stray-ineligible");
+    {
+        let c = dev_card(&d2.0, true);
+        c.dev.enable(ROOT, &request(Some("area"))).unwrap();
+        c.dev.disable(ROOT, "done").unwrap();
+    }
+    plant(&d2.0);
+    let c = dev_card(&d2.0, true);
+    assert_eq!(c.dev.state(), state(NodeMode::ProductionIneligible, 3));
+    assert!(
+        !dev_identity(&d2.0).exists(),
+        "removed at start in ProductionIneligible"
+    );
+    // PRESERVE: Development keeps its root across a restart
+    let d3 = tmp("kept-development");
+    let domain = {
+        let c = dev_card(&d3.0, true);
+        c.dev.enable(ROOT, &request(Some("area"))).unwrap();
+        c.dev.dev_root().unwrap().trust_domain().to_owned()
+    };
+    let c = dev_card(&d3.0, true);
+    assert!(dev_identity(&d3.0).is_dir());
+    assert_eq!(c.dev.dev_root().unwrap().trust_domain(), domain);
 }
 
 /// Ruling "a missing or corrupt root in Development is a typed error that keeps the node in Development and refuses
@@ -783,7 +874,6 @@ fn a_root_that_cannot_be_created_is_a_fault_and_disable_fails_closed() {
     let d = tmp("root-create-fails");
     {
         let c = dev_card(&d.0, true);
-        fs::create_dir_all(d.0.join("dev")).unwrap();
         fs::write(dev_identity(&d.0), b"not a directory").unwrap();
         assert_eq!(
             c.dev.enable(ROOT, &request(Some("area"))).unwrap(),
