@@ -80,6 +80,7 @@ use nv_stx_types::context::RequestContext;
 use nv_stx_types::generation::ExecutionGeneration;
 use nv_stx_types::id::{InternalGenerationId, ManifestId, RecordId, SecurityDomainId};
 use nv_stx_types::processing::ReleaseState;
+use nv_stx_types::profile::TrustClass;
 use nv_stx_types::{ByteRange, PublicVersionSelector, VersionKind};
 
 use super::engine::{GetRequest, VersionSelector, admit_get, bind_store_scope};
@@ -665,6 +666,18 @@ pub enum WholeDigest {
     Skip,
 }
 
+/// The digest mode a GET uses: the caller's request, forced to [`WholeDigest::Verify`] for a confidential namespace,
+/// which may never turn it off (the SEAM-05 owner's B2 condition, 7 November 2026). A baseline build stores no
+/// confidential object (PUT refuses the trust class, SEAM-02 INV-DM-11); this keeps the rule fail-closed if one is
+/// ever read. Object Lock COMPLIANCE and an end-to-end-digest profile have no representation yet; the change that adds
+/// either one adds it here.
+pub(crate) fn whole_digest_for(trust: TrustClass, requested: WholeDigest) -> WholeDigest {
+    match trust {
+        TrustClass::TrustedInfrastructure => requested,
+        TrustClass::ConfidentialNamespace => WholeDigest::Verify,
+    }
+}
+
 /// The GET engine: a metadata snapshot source, the GET's host pool and one shared read path.
 pub struct GetEngine<M> {
     meta: M,
@@ -976,6 +989,8 @@ impl<M: SnapshotSource> GetEngine<M> {
         req: &GetRequest,
         whole_digest: WholeDigest,
     ) -> Result<Plan, GetError> {
+        // Every entry point (`get`, `get_with`, `get_held`) plans here, so the digest rule is applied once for all
+        let whole_digest = whole_digest_for(ctx.profile().trust_class, whole_digest);
         let view = match req.version {
             VersionSelector::Current => {
                 snap.resolve(&ObjectSelector {

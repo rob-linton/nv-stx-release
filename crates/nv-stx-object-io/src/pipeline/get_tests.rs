@@ -1260,8 +1260,15 @@ async fn preserve_digest_gets_hash_on_a_fixed_pool_and_start_no_thread() {
     );
     let d = drain(&mut s).await;
     assert!(d.failure.is_none(), "{:?}", d.failure);
-    let pool = threads_named("get-sha256");
-    assert!((2..=32).contains(&pool), "the pool's threads: {pool}");
+    // The pool's size, computed independently of `HashPool::start`. A thread names itself after `spawn` returns, so
+    // wait (bounded) for every pool thread to show its name before counting.
+    let cpus = std::thread::available_parallelism().map_or(2, std::num::NonZeroUsize::get);
+    let pool = (cpus / 2).clamp(2, 32);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while threads_named("get-sha256") < pool && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(threads_named("get-sha256"), pool, "the pool's threads");
     for _ in 0..20 {
         let mut s = open(&w, &ctx, &whole(b"obj")).await.unwrap();
         let d = drain(&mut s).await;
@@ -3538,4 +3545,21 @@ async fn a_held_snapshot_serves_the_get_at_its_timestamp_and_opens_none() {
         "{e:?}"
     );
     assert_eq!(scoped.load(Ordering::Relaxed), 0, "scoped before admission");
+}
+
+/// DENY: a confidential namespace never skips the whole-object digest, whatever the caller asks. PRESERVE: a
+/// trusted-infrastructure namespace gets the mode it asked for.
+#[test]
+fn a_confidential_namespace_always_verifies_the_digest() {
+    use nv_stx_types::profile::TrustClass;
+    for asked in [WholeDigest::Verify, WholeDigest::Skip] {
+        assert_eq!(
+            whole_digest_for(TrustClass::ConfidentialNamespace, asked),
+            WholeDigest::Verify
+        );
+        assert_eq!(
+            whole_digest_for(TrustClass::TrustedInfrastructure, asked),
+            asked
+        );
+    }
 }
