@@ -1514,6 +1514,8 @@ development session owns [ARCH] (MVP §20 L1536; PDE §6 L131). Names are stable
 
 For an alg-2 permit (SEAM-08 bit 18), G12 matches the permit's length and CRC-32C against the worker's own received stream, and the verdict's digest, and so field 21 `payload_sha256`, stays the engine's own SHA-256: an alg-2 permit changes what binds the lb's bytes to the worker's, never what the version records. [PROPOSED] (code #1115)
 
+[PROPOSED] (#1099, B3; lane nv-stx7) **An unresolved `Current` GET (SEAM-08 §3.10).** INV-IO-29's order at the worker is unchanged: authorization (the lb's decision, then the worker's capability and currency checks), resolution R1, release check, `get.admit`/`get.prepare`, `authorize_read`. For a GET, the lb no longer resolves before the `Dispatch`: R1's snapshot is the worker's admission snapshot, one timestamp for currency, guards and resolve (with #1079). An unresolved GET's miss (no head, an empty current, a delete marker) is `IO_NOT_FOUND`, rendered the same as today's concealed miss (`NoSuchKey`; HEAD status only). The generation the worker resolves is pinned for the whole response (INV-IO-28). On the resolved GET and COPY-source paths, the lb's `ResolvedHead.etag` is the plan's ETag (`relay.rs`, `copy.rs`; H2), with no wire change.
+
 ## 5 Versioning and compatibility
 
 | Rule | Tag |

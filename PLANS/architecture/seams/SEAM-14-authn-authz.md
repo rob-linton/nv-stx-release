@@ -2149,6 +2149,15 @@ The rules:
     `RequestContext::with_resolved`, which checks the version's namespace, bucket and exact key (SEAM-02 INV-DM-18).
     The token names that version, and `write_generation` must be `None`. So the caller cannot pick the version a read
     or delete token names; a noncurrent version needs its own authorization.
+  - [PROPOSED] (#1099, B3; lane nv-stx7, owner text) **An unresolved `Current` read.** `ObjectRead` (GET_OBJECT) may be
+    issued from an unresolved `Current` context with no `read_generation`. Its `ObjectVersionIdentity.generation` is
+    `None`, meaning "current at the holder's resolve" (in code `BoundGeneration::UnresolvedCurrent`, SEAM-02 §3.13's
+    one sentinel). Verify step 5 compares the
+    generation only when the binding has one; for an unbound one, the holder pins the generation it resolves in its
+    step-6 snapshot. The token is still single-use per execution. The token binds the range [0, u64::MAX), never the
+    request's `range_spec` (as merged, `relay.rs`; SEAM-02 §3.13 condition 4): the served range is reported in
+    `HeadConfirm.served`. K8 still applies. The lb's policy-cache rule: a GET decided from a cached answer is decided again uncached when
+    the worker answers `STALE_GENERATION` (as with ResolveRead's `AUZ_POLICY_CHANGED`).
   - (0.20, OD-AUZ-34 (a)) **An `ObjectDelete` needs a request that named its version.** The context's selector
     (SEAM-02 0.33 `RequestContext::selector()`, the request's own, kept on the resolved target) must be `Id(_)` or
     `Null`: a version DELETE, which SEAM-05 §3.19 (L1004, "DELETE key + versionId | Any | Permanent version
@@ -2287,6 +2296,12 @@ and its code mapping are authoritative; SEAM-08 §3.8 checks 2-5 adopt this orde
 | 5 | Request fields (tenant, namespace, bucket, key, generation, range, operation) ⊆ body. (0.16) For a PUT the request's generation is SEAM-08 `PutTarget.generation`, never the token's own; a `Dispatch` lacking a valid one never reaches step 1 (SEAM-08 §3.28 `BadId`), and the `PUBLISH` re-run at publication compares the same adopted value | `AUZ_CAPABILITY_INVALID` | `CAPABILITY_INVALID` |
 | 6 | `admission` current for the holder (SEAM-13), `policy` and `guard_digest` current or refreshable by re-reading the guard set; writer fence current where present. (0.26) Before any re-read, the carried guard set's digest is compared with `guard_digest`: a mismatch is `AUZ_CAPABILITY_INVALID` (`CAPABILITY_INVALID`). A failed snapshot read is `AUZ_DEPENDENCY_UNAVAILABLE` (`AUTHORITY_UNAVAILABLE` (12)), except metadata quorum loss, which stays `MD_QUORUM_UNAVAILABLE` per §6; both are `AUTHORITY_UNAVAILABLE` (12) on the wire and both retryable (SEAM-14 owner ruling, 6 November 2026, correcting the B6/#712 wording); "Guard-set carriage" below | `AUZ_STALE_GENERATION` | `STALE_GENERATION` |
 | 7 | Not on the session's revocation list (bounded list of `capability_id`; (0.25) an entry is kept for the rest of the session's lifetime and never evicted. A revocation that does not fit tears the session down: atomically with the failed insert, and before the holder handles anything else under that key (a re-run included), the session fails step 2 for every token under its key. Fails closed. (0.25 r2, nv-stx's answer as SEAM-08 owner, #704, owed to SEAM-08's next version) The session sends `SESSION_ERROR` `RESOURCE_EXHAUSTED` and closes at once, never a `GOAWAY` drain. The list size is a SEAM-08 tunable, and a session nearing it rotates its key with a `CAP_KEY_ROTATION` `GOAWAY`) | `AUZ_CAPABILITY_INVALID` | `CAPABILITY_INVALID` |
+
+[PROPOSED] (#1099) SEAM-14 §3.15 step 6 and SEAM-03 §3.16 item (f), both for an unresolved Current GET: the lb skips ResolveRead, and so skips ResolveRead's guard screen. Storage therefore re-reads every carried `Dispatch.policy_guards` pair in the same held snapshot it resolves the version in, using CP-019 `HeldSnapshot::guards_current`. That call uses the same rounds as `check_context`: NsPolicy stripe 0 plus `read_guard` per pair.
+- A moved generation, or an unknown named guard (MD_GUARD_KEY_UNKNOWN), is not current, and step 6 refuses it as AUZ_STALE_GENERATION. The lb then evicts its cached decision.
+- A failed read refuses as AUZ_DEPENDENCY_UNAVAILABLE.
+- An NsPolicy stripe that differs from stripe 0 is MD_VALUE_MALFORMED, as in ResolveRead.
+- The resolved paths (versionId GET, multi-tag If-Match, copy source) are unchanged. They still go through ResolveRead's screen.
 
 (0.25) [PROPOSED] **The `PUBLISH` re-run** (nv-stx7's D9-3 Q4 ruling, 5 November 2026). A single-shot PUT's
 `ObjectStage` token carries `STAGE | PUBLISH`, and the holder presents `PUBLISH` again at publication.
