@@ -642,6 +642,20 @@ fn ct_md_66_a_held_view_snapshot_reads_at_the_views_timestamp_and_hold() {
     assert_eq!(src.0.snapshots.load(Ordering::SeqCst), snaps);
     assert_eq!(src.0.tso.load(Ordering::SeqCst), tso);
 
+    // DENY (tenancy): the same raw snapshot re-scoped under another namespace reads only that namespace's keys, so
+    // namespace (1, 2)'s object is concealed from it, exactly as from a fresh snapshot of that scope
+    let (ts, raw) = block_on(src.raw_snapshot(None)).unwrap();
+    let mut other = scoped_from_open(raw, ts, Instant::now(), &scope(1, 3)).unwrap();
+    assert_eq!(
+        code(&block_on(other.resolve(&current())).unwrap_err()),
+        err::ERR_CONCEALED_NOT_FOUND
+    );
+    assert!(
+        block_on(other.get::<ManifestPageBody>(&page_key()))
+            .unwrap()
+            .is_none()
+    );
+
     // DENY: a raw snapshot opened longer ago than MAX_SNAPSHOT_HOLD reads nothing, though the request's scope is fresh
     let hk = ObjectHeadKey {
         bucket: bucket(),

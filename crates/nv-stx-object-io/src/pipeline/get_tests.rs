@@ -3471,4 +3471,29 @@ async fn a_held_snapshot_serves_the_get_at_its_timestamp_and_opens_none() {
     // PRESERVE (paired control): a fresh GET sees the second PUT
     let mut s = open(&w, &ctx, &whole(b"obj")).await.unwrap();
     assert_eq!(drain(&mut s).await.bytes, second);
+    // DENY (tenancy): another namespace's store scope is refused at admission, before the held snapshot is scoped
+    let other = context(NS_B, BUCKET);
+    let scoped = Arc::new(AtomicUsize::new(0));
+    let h = HeldMem {
+        cells: w.meta.0.cells.lock().unwrap().clone(),
+        scoped: Arc::clone(&scoped),
+    };
+    let e = w
+        .engine
+        .get_held(
+            Arc::clone(&ctx),
+            &whole(b"obj"),
+            store_scope(&other),
+            exec(),
+            WholeDigest::Verify,
+            h,
+        )
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        matches!(&e, GetError::Scope(e) if e.code() == err::ERR_INTERNAL),
+        "{e:?}"
+    );
+    assert_eq!(scoped.load(Ordering::Relaxed), 0, "scoped before admission");
 }
