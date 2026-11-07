@@ -327,7 +327,10 @@ arch_source    = "ADMIN §9.5 L332 (local-only enable and disable); ADMIN §3 L1
 # answer path so a refused login's answer and timing never wait on the journal, and a guesser buys at most one
 # `fdatasync` per source per window. The actor is `anonymous` (nothing verified), the target the node, `action` 8
 # `auth.sessions.create`, the outcome `denied` with the code; never the login name, the secret, or whether the account
-# exists. On the console (C1a) they are C1 records, folded per source and realm. The details member
+# exists. On the console (C1a) they are C1 records, folded per source and realm. A refused verification on an
+# authenticated route (the console's own password change, `POST /v1/me/login-credentials`, its current password; C1c
+# follow-up, nv-stx7's ruling of 8 November 2026) is the same kind with the principal and its session as the actor,
+# `action` 20 `me.login_credentials.change` and that operation in the details, folded apart from sign-ins. The details member
 # (`MgtLoginRefused`, held in audit-event.v1.proto until SEAM-14 publishes auz-audit-details.v1.proto) carries the
 # source and the window's folded count.
 [[kind]]
