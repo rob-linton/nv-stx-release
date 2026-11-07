@@ -243,6 +243,16 @@ impl Pki {
         self.keys.public_key_spki(name).unwrap()
     }
 
+    /// A device-management CA certificate over key `ca` (the same key) for another console, so with another subject
+    /// (`CN=device-mgmt-ca.<cs_…>`), issued at `at`.
+    pub(crate) fn ca_other_subject(&self, ca: &str, at: u64) -> Vec<u8> {
+        let other = ConsoleId::from_bytes([0xc7; 16]).unwrap();
+        issue_device_mgmt_ca(self.keys.as_ref(), ca, &other, IssueTime(at))
+            .unwrap()
+            .as_ref()
+            .to_vec()
+    }
+
     fn ca(&self, ca: &str, at: u64) -> Vec<u8> {
         let cid = ConsoleId::from_bytes(CONSOLE).unwrap();
         issue_device_mgmt_ca(self.keys.as_ref(), ca, &cid, IssueTime(at))
