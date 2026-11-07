@@ -459,6 +459,16 @@ impl AuditSealer {
         }
     }
 
+    /// After a publication failed with `e`. An error that names a reconcile (SEAM-20 `ReconcileRef`: the commit may have
+    /// landed) queues every partition of the namespace now, so an audit event that did commit is sealed on the next
+    /// tick even when the reconcile never settles it. Nothing else queues a partition no `committed` call named (there
+    /// is no periodic sweep). Any other error committed nothing.
+    pub(crate) fn publish_failed(&self, ctx: &RequestContext, bucket: BucketId, e: &NvStxError) {
+        if e.reconcile().is_some() {
+            self.committed_somewhere(ctx, bucket);
+        }
+    }
+
     /// Seals every queued partition once (batch after batch while a partition has more), and re-queues one that failed.
     pub(crate) async fn run_once<M: MetadataAuthority>(&self, md: &M) -> SealRun {
         let work: Vec<Work> = match self.spaces.lock() {
@@ -712,3 +722,6 @@ fn mint_bytes<K: ids::IssuedBy<Storage>>() -> Result<[u8; 16], NvStxError> {
 // the unit tests live in `audit_sealer/tests.rs`, a child module (the Q5 scan admits no path attribute)
 #[cfg(test)]
 mod tests;
+// the run loop over an in-memory metadata double (a publish that may have committed is sealed with no reconcile)
+#[cfg(test)]
+mod run_tests;

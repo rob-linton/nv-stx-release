@@ -1,0 +1,481 @@
+//! The sealer's run loop over an in-memory metadata double (D37, the XO's L1 check): no periodic sweep queues a
+//! partition that no `committed` call named, so a publish whose commit may have landed (an error naming a reconcile)
+//! queues its namespace through `publish_failed`, and its audit event is sealed on the next tick even when no reconcile
+//! settles it. The double applies a transaction's reads and revisions at commit (a conflict otherwise), as
+//! `authority_tests`' `Mem` does, and keeps the outbox as typed events, since `outbox_after` is a range read. It is
+//! test-only, never integration evidence: the real-TiKV half is the bed (`tikv-pd-fit` S15).
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects
+)]
+
+use core::future::Future;
+use core::pin::pin;
+use core::task::{Context, Poll, Waker};
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use nv_stx_kernel::authority::{
+    AuthenticatedNamespaceAuthority, LocalService, OwnedBucket, RequestParts, mint_request_context,
+};
+use nv_stx_metadata::authority::{
+    CommitOutcome, Guard, MdError, ObjectSelector, ReadSnapshot, ReadTs, Record, RecordKey,
+    SnapshotRecord, VersionRecordView, Versioned, ambiguous_commit, conflict,
+};
+use nv_stx_telemetry::audit::batch::source_range::Range;
+use nv_stx_types::context::{
+    AccessClass, AdmissionRef, BucketContext, BucketEncryptionSummary, EncryptionSummary,
+    EndpointBinding, ObjectTarget, OperationCode, StorageFormatVersion,
+};
+use nv_stx_types::generation::{
+    AdmissionGeneration, BucketGeneration, CredentialGeneration, EndpointGeneration,
+    NamespaceEpoch, PipelineGeneration, PolicyGeneration, ProfileVersion,
+};
+use nv_stx_types::handle::ByteRange;
+use nv_stx_types::id::{IdKind, OutboxEventId, TypedId};
+use nv_stx_types::name::ObjectKey;
+use nv_stx_types::principal::{
+    AuthorityScope, CredentialRef, PrincipalContext, PrincipalHome, PrincipalKind,
+};
+use nv_stx_types::profile::{NamespaceProfileRef, Selection, TrustClass};
+use nv_stx_types::scope::{BucketScope, NamespaceScope};
+use nv_stx_types::topology::{ServiceInstanceRef, ServiceRole};
+use nv_stx_types::version::PublicVersionSelector;
+
+use super::*;
+
+const P: u16 = 5;
+const BUCKET: u8 = 0x14;
+
+fn block_on<F: Future>(f: F) -> F::Output {
+    let mut f = pin!(f);
+    let mut cx = Context::from_waker(Waker::noop());
+    loop {
+        if let Poll::Ready(v) = f.as_mut().poll(&mut cx) {
+            return v;
+        }
+    }
+}
+
+fn tid<K: IdKind>(n: u8) -> TypedId<K> {
+    let mut b = [0u8; 16];
+    b[15] = n;
+    TypedId::from_bytes(b).unwrap()
+}
+
+fn ns() -> NamespaceScope {
+    NamespaceScope {
+        tenant: tid(0x01),
+        namespace: tid(0x02),
+    }
+}
+
+/// A kernel-minted PUT context (the `windows` tests' builder), whose scope the sealer's maintenance scope copies.
+fn ctx() -> Arc<RequestContext> {
+    let issuer = ServiceInstanceRef {
+        node: tid(0x1E),
+        role: ServiceRole::Storage,
+    };
+    let service = LocalService {
+        issuer,
+        admission: AdmissionRef {
+            admission: tid(0x1F),
+            generation: AdmissionGeneration::new(2).unwrap(),
+            service: issuer,
+        },
+    };
+    let authority = AuthenticatedNamespaceAuthority::for_test(
+        ns(),
+        Some(EndpointBinding {
+            endpoint: tid(0x0C),
+            generation: EndpointGeneration::new(1).unwrap(),
+        }),
+        PrincipalContext {
+            principal: tid(0x08),
+            kind: PrincipalKind::LocalUser,
+            home: PrincipalHome::Tenant(tid(0x01)),
+            credential: CredentialRef {
+                id: tid(0x07),
+                generation: CredentialGeneration::new(1).unwrap(),
+            },
+            authority: AuthorityScope::Cluster(tid(0x12)),
+        },
+        NamespaceProfileRef {
+            profile_id: tid(0x09),
+            profile_version: ProfileVersion::new(3).unwrap(),
+            trust_class: TrustClass::TrustedInfrastructure,
+        },
+        PolicyGeneration::new(4).unwrap(),
+        StorageFormatVersion(1),
+        NamespaceEpoch::new(1).unwrap(),
+    );
+    let parts = RequestParts {
+        request_id: tid(0x0B),
+        target_scope: ns(),
+        operation: OperationCode(21),
+        access: AccessClass::Read,
+        bucket: Some(OwnedBucket {
+            scope: BucketScope {
+                ns: ns(),
+                bucket: tid(BUCKET),
+            },
+            context: BucketContext {
+                bucket: tid(BUCKET),
+                bucket_generation: BucketGeneration::new(1).unwrap(),
+                pipeline_generation: PipelineGeneration::new(1).unwrap(),
+                deduplication: Selection::None,
+                compression: Selection::None,
+                encryption: BucketEncryptionSummary {
+                    id: tid(0x0E),
+                    mode: EncryptionSummary::None,
+                    security_domain: tid(0x0F),
+                },
+            },
+        }),
+        object: Some(ObjectTarget::Unresolved {
+            key: ObjectKey::from_wire_bytes(b"k").unwrap(),
+            selector: PublicVersionSelector::Current,
+        }),
+        authorized_range: ByteRange::new(0, 1 << 30),
+        writer: None,
+        placement: None,
+        deadline: Deadline::after(Instant::now(), Duration::from_secs(30)),
+    };
+    mint_request_context(&authority, &service, parts).unwrap()
+}
+
+fn bucket() -> BucketId {
+    tid(BUCKET)
+}
+
+/// The audit event at `order` of partition `p`, as `emit_all` would have written it.
+fn event(p: u16, order: u64) -> (OutboxEventKey, OutboxEvent) {
+    let id = OutboxEventId::from_bytes([u8::try_from(order % 250).unwrap() + 1; 16]).unwrap();
+    (
+        OutboxEventKey {
+            partition: p,
+            commit_order: order,
+            event: id,
+        },
+        OutboxEvent {
+            id: id.as_bytes().to_vec(),
+            r#type: event_type(EventClass::AuditRequired),
+            time_ns: 1,
+            partition: u32::from(p),
+            commit_order: order,
+            commit_id: Vec::new(),
+            policy_generation: 1,
+            trace_id: Vec::new(),
+            data: vec![u8::try_from(order % 251).unwrap(); 40],
+        },
+    )
+}
+
+/// key bytes -> (revision, body)
+type Rows = BTreeMap<Vec<u8>, (u64, Vec<u8>)>;
+/// `(partition, order)` -> the event
+type Outbox = BTreeMap<(u16, u64), (OutboxEventKey, OutboxEvent)>;
+
+/// key bytes -> (revision, body); the outbox by `(partition, order)`; transaction counters.
+#[derive(Default)]
+struct Mem {
+    rows: Mutex<Rows>,
+    outbox: Mutex<Outbox>,
+    begins: AtomicUsize,
+    commits: AtomicUsize,
+    rollbacks: AtomicUsize,
+}
+
+impl Mem {
+    /// A publication's committed outbox event (its commit is the PUT's, not this test's).
+    fn publish(&self, p: u16, order: u64) {
+        let (k, e) = event(p, order);
+        self.outbox.lock().unwrap().insert((p, order), (k, e));
+    }
+    fn counts(&self) -> (usize, usize, usize) {
+        (
+            self.begins.swap(0, Ordering::SeqCst),
+            self.commits.swap(0, Ordering::SeqCst),
+            self.rollbacks.swap(0, Ordering::SeqCst),
+        )
+    }
+    fn get<R: Record>(&self, s: &MetadataScope, k: &R::Key) -> Option<R> {
+        let key = k.encode(s).unwrap();
+        self.rows
+            .lock()
+            .unwrap()
+            .get(&key)
+            .map(|(_, b)| R::decode_body(b, R::SCHEMA_VERSION).unwrap())
+    }
+}
+
+/// The double never opens a read snapshot (the sealer reads only in its transaction).
+struct NoSnap(MetadataScope);
+
+impl ReadSnapshot for NoSnap {
+    fn scope(&self) -> &MetadataScope {
+        &self.0
+    }
+    fn snapshot_version(&self) -> core::num::NonZeroU64 {
+        core::num::NonZeroU64::MIN
+    }
+    async fn get<R: SnapshotRecord>(
+        &mut self,
+        _k: &R::Key,
+    ) -> Result<Option<Versioned<R>>, MdError> {
+        Err(NvStxError::builder(err::ERR_FEATURE_DISABLED).build())
+    }
+}
+
+struct MemTxn<'a> {
+    mem: &'a Mem,
+    scope: MetadataScope,
+    reads: Vec<(Vec<u8>, Option<u64>)>,
+    writes: Vec<(Vec<u8>, Option<Vec<u8>>)>,
+}
+
+impl MetadataAuthority for Mem {
+    type Txn<'a> = MemTxn<'a>;
+    type Snapshot<'a> = NoSnap;
+    async fn read_snapshot(
+        &self,
+        _scope: &MetadataScope,
+        _at: Option<ReadTs>,
+    ) -> Result<NoSnap, MdError> {
+        Err(NvStxError::builder(err::ERR_FEATURE_DISABLED).build())
+    }
+    fn begin(
+        &self,
+        scope: &MetadataScope,
+        _opts: TxnOptions,
+    ) -> impl Future<Output = Result<MemTxn<'_>, MdError>> + Send {
+        self.begins.fetch_add(1, Ordering::SeqCst);
+        let t = MemTxn {
+            mem: self,
+            scope: scope.clone(),
+            reads: vec![],
+            writes: vec![],
+        };
+        async move { Ok(t) }
+    }
+    async fn resolve(
+        &self,
+        _scope: &MetadataScope,
+        _sel: &ObjectSelector,
+    ) -> Result<VersionRecordView, MdError> {
+        Err(NvStxError::builder(err::ERR_FEATURE_DISABLED).build())
+    }
+}
+
+impl MemTxn<'_> {
+    fn read<R: Record>(&mut self, k: &R::Key) -> Result<Option<Versioned<R>>, MdError> {
+        let key = k.encode(&self.scope)?;
+        let found = self.mem.rows.lock().unwrap().get(&key).cloned();
+        self.reads.push((key, found.as_ref().map(|(r, _)| *r)));
+        found
+            .map(|(revision, body)| {
+                Ok(Versioned {
+                    record: R::decode_body(&body, R::SCHEMA_VERSION)?,
+                    revision,
+                })
+            })
+            .transpose()
+    }
+}
+
+impl GuardedTxn for MemTxn<'_> {
+    fn start_ts(&self) -> u64 {
+        1
+    }
+    fn get<R: Record>(
+        &mut self,
+        k: &R::Key,
+    ) -> impl Future<Output = Result<Option<Versioned<R>>, MdError>> + Send {
+        let r = self.read(k);
+        async move { r }
+    }
+    fn get_for_update<R: Record>(
+        &mut self,
+        k: &R::Key,
+    ) -> impl Future<Output = Result<Option<Versioned<R>>, MdError>> + Send {
+        let r = self.read(k);
+        async move { r }
+    }
+    fn put<R: Record>(&mut self, k: &R::Key, v: &R) -> Result<(), MdError> {
+        let mut body = Vec::new();
+        v.encode_body(&mut body)?;
+        self.writes.push((k.encode(&self.scope)?, Some(body)));
+        Ok(())
+    }
+    fn put_if_revision<R: Record>(
+        &mut self,
+        k: &R::Key,
+        v: &R,
+        expected: Option<u64>,
+    ) -> Result<(), MdError> {
+        self.reads.push((k.encode(&self.scope)?, expected));
+        self.put(k, v)
+    }
+    fn delete<R: Record>(&mut self, k: &R::Key) -> Result<(), MdError> {
+        self.writes.push((k.encode(&self.scope)?, None));
+        Ok(())
+    }
+    async fn guard(&mut self, _g: Guard) -> Result<(), MdError> {
+        Ok(())
+    }
+    fn get_fenced<R: Record>(
+        &mut self,
+        k: &R::Key,
+        _expected: NamespaceEpoch,
+    ) -> impl Future<Output = Result<Option<Versioned<R>>, MdError>> + Send {
+        let r = self.read(k);
+        async move { r }
+    }
+    fn outbox_after(
+        &mut self,
+        partition: u16,
+        after: u64,
+        limit: u32,
+    ) -> impl Future<Output = Result<Vec<(OutboxEventKey, OutboxEvent)>, MdError>> + Send {
+        let page: Vec<_> = self
+            .mem
+            .outbox
+            .lock()
+            .unwrap()
+            .range((partition, after + 1)..=(partition, u64::MAX))
+            .take(usize::try_from(limit).unwrap())
+            .map(|(_, v)| v.clone())
+            .collect();
+        async move { Ok(page) }
+    }
+    fn last_audit_batch(
+        &mut self,
+        stream_kind: u8,
+        partition: u16,
+    ) -> impl Future<Output = Result<Option<(AuditBatchKey, AuditBatchBody)>, MdError>> + Send {
+        // the test chains stay short: the newest of the first 64 sequence numbers
+        let rows = self.mem.rows.lock().unwrap();
+        let r = (1..=64u64)
+            .rev()
+            .map(|batch_seq| AuditBatchKey {
+                stream_kind,
+                partition,
+                batch_seq,
+            })
+            .find_map(|k| {
+                let key = k.encode(&self.scope).unwrap();
+                rows.get(&key).map(|(_, b)| {
+                    (
+                        k,
+                        AuditBatchBody::decode_body(b, AuditBatchBody::SCHEMA_VERSION).unwrap(),
+                    )
+                })
+            });
+        async move { Ok(r) }
+    }
+    fn commit(
+        self,
+        marker: Option<PublicationMarker>,
+    ) -> impl Future<Output = Result<CommitOutcome, MdError>> + Send {
+        let r = (|| {
+            let mut rows = self.mem.rows.lock().unwrap();
+            for (k, rev) in &self.reads {
+                if rows.get(k).map(|(r, _)| *r) != *rev {
+                    return Err(conflict());
+                }
+            }
+            assert!(marker.is_some(), "a sealing commit carries its marker");
+            for (k, v) in self.writes {
+                match v {
+                    Some(b) => {
+                        let rev = rows.get(&k).map_or(1, |(r, _)| r + 1);
+                        rows.insert(k, (rev, b));
+                    }
+                    None => {
+                        rows.remove(&k);
+                    }
+                }
+            }
+            self.mem.commits.fetch_add(1, Ordering::SeqCst);
+            Ok(CommitOutcome::Committed { commit_ts: 1 })
+        })();
+        async move { r }
+    }
+    async fn rollback(self) -> Result<(), MdError> {
+        self.mem.rollbacks.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+fn scope(c: &RequestContext) -> MetadataScope {
+    MetadataScope::for_maintenance(c, Deadline::after(Instant::now(), STEP_DEADLINE))
+}
+
+/// The cursor's acked order and the batches of partition `p`, as `(batch_seq, first_order, last_order, events)`.
+fn chain(mem: &Mem, c: &RequestContext, p: u16) -> (u64, Vec<(u64, u64, u64, usize)>) {
+    let s = scope(c);
+    let acked = mem
+        .get::<OutboxConsumer>(
+            &s,
+            &OutboxConsumerKey {
+                consumer_id: CONSUMER.into(),
+                partition: p,
+            },
+        )
+        .map_or(0, |c| c.acked_order);
+    let batches = (1..=64u64)
+        .filter_map(|batch_seq| {
+            mem.get::<AuditBatchBody>(
+                &s,
+                &AuditBatchKey {
+                    stream_kind: STREAM_T1,
+                    partition: p,
+                    batch_seq,
+                },
+            )
+        })
+        .map(|body| {
+            let b = decode_batch(body.as_bytes()).unwrap();
+            let Some(Range::Outbox(o)) = b.source_range.as_ref().and_then(|r| r.range.as_ref())
+            else {
+                panic!("a T1 batch ranges over the outbox");
+            };
+            (b.batch_seq, o.first_order, o.last_order, b.events.len())
+        })
+        .collect();
+    (acked, batches)
+}
+
+/// The sealer with every partition of the test namespace already seen once (its first `committed` queues all of them,
+/// the restart resume), and the counters zeroed.
+fn primed(mem: &Mem, c: &RequestContext) -> AuditSealer {
+    let sealer = AuditSealer::new([1; 16], None, None);
+    sealer.committed(c, bucket(), P);
+    let run = block_on(sealer.run_once(mem));
+    assert_eq!((run.batches, run.failed), (0, 0));
+    let _ = mem.counts();
+    sealer
+}
+
+#[test]
+fn a_publish_that_may_have_committed_queues_its_namespace_and_one_that_did_not_queues_nothing() {
+    let (mem, c) = (Mem::default(), ctx());
+    let sealer = primed(&mem, &c);
+    // a PUT's commit landed but its answer was lost (MD_AMBIGUOUS_COMMIT names its reconcile), and no reconcile
+    // settles it: no `committed` call names the event's partition
+    mem.publish(P, 1);
+    let commit = nv_stx_types::id::CommitId::from_bytes([9; 16]).unwrap();
+    sealer.publish_failed(&c, bucket(), &ambiguous_commit(&commit));
+    let run = block_on(sealer.run_once(&mem));
+    assert_eq!((run.batches, run.events, run.failed), (1, 1, 0));
+    assert_eq!(chain(&mem, &c, P), (1, vec![(1, 1, 1, 1)]));
+    let _ = mem.counts();
+    // a refused publication committed nothing: nothing is queued, nothing begun
+    sealer.publish_failed(&c, bucket(), &conflict());
+    let run = block_on(sealer.run_once(&mem));
+    assert_eq!((run.batches, run.failed), (0, 0));
+    assert_eq!(mem.counts(), (0, 0, 0));
+}
