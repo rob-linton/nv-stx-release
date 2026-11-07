@@ -2313,12 +2313,14 @@ and its code mapping are authoritative; SEAM-08 §3.8 checks 2-5 adopt this orde
 
    (1.0, the permit-view hoist; nv-stx7's ruling of 7 November 2026) [PROPOSED] Step 6's re-read may come from a
    view the holder issued before the re-run, for the same execution and the same scope, read with the same call and
-   arguments as the re-run's own: for example at `StreamEnd`, beside the body's last durable write. It counts only if
-   it was read and is at most 2 ms old at the step-6 decision, measured on the holder's monotonic clock from before
-   its read was issued (one constant, so the read's own latency counts against it). A failed early read, or one older
-   than that, is never used: the re-run reads afresh. Steps 1, 2, 3a, 3b, 5 and 7 still run at the re-run. Authority
-   at publication is so never older than 2 ms of monotonic time. Widening the 2 ms bound waits for SEAM-05 G2 (the
-   guard re-check inside the publication transaction, owed). Code: `PERMIT_VIEW_MAX_AGE` and `EarlyView` in
+   arguments as the re-run's own: for example at `StreamEnd`, beside the body's last durable write (that read is not
+   the re-run, which still starts only on the holder's own presentation). It counts only if it was read and is at
+   most 2 ms old when the re-run starts, measured on the holder's monotonic clock from before its read was issued
+   (one constant, so the read's own latency counts against it); between that check and step 6 the re-run does only
+   local work, with no wait or I/O. A failed early read, or one older than that, is never used: the re-run reads
+   afresh. Steps 1, 2, 3a, 3b, 5 and 7 still run at the re-run. Widening the 2 ms bound waits for SEAM-05 G2 (the
+   guard re-check inside the publication transaction, owed); until G2, nothing re-checks the guards between step 6
+   and the publication commit, with or without an early view. Code: `PERMIT_VIEW_MAX_AGE` and `EarlyView` in
    nv-stx-storage `exec/put.rs`; tests `bed_rerun::*early*` (DENY: a policy change before the early view refuses; one
    after a stale early view is read again and refuses; PRESERVE: a fresh early view publishes with no second read, a
    stale or failed one is read again).

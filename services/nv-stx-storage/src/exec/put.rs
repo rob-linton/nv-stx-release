@@ -76,8 +76,8 @@ use {
 };
 
 /// The oldest an early permit view may be at the re-run (SEAM-14 §3.15 "The `PUBLISH` re-run" point 2, 1.0-11):
-/// measured on the monotonic clock from before its read was issued (so the read's own latency counts against it) up to
-/// the re-run's step-6 decision. Widening it waits for SEAM-05 G2, the guard re-check in the publication transaction.
+/// measured on the monotonic clock from before its read was issued (so the read's own latency counts against it) to
+/// the start of the re-run ([`PutExec::permit_over_reads`]), which then does only local work before step 6. Widening it waits for SEAM-05 G2, the guard re-check in the publication transaction.
 #[cfg(feature = "bed-config-source")]
 pub(crate) const PERMIT_VIEW_MAX_AGE: Duration = Duration::from_millis(2);
 
