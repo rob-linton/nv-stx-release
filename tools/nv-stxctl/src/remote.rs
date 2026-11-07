@@ -3,6 +3,8 @@
 //! `nv-stxctl --endpoint https://<host>[:<port>] --ca-file <mk.pem> [--token-file <path>] <command>`, commands:
 //!
 //! - `health show`;
+//! - `capabilities show` and `readiness show` (S1.6 S6-R5): `GET /v1/capabilities` and `GET /v1/readiness`;
+//! - `api get <path>` (S6-R5): a `GET` of one `/v1/` path, for example `/v1/openapi.json`, checked by `api_path`;
 //! - `node footprint` (EX-D0-11): the node's core footprint report, `GET /v1/system/footprint`;
 //! - `plugins upload <file.nvx> [--resume <upload_id>]` (S1.7 PR-3, [`upload`]): reserve, send the missing chunks,
 //!   complete, then wait for the verification;
@@ -40,6 +42,7 @@ use nv_stx_errors::{Effect, ErrorKind};
 use nv_stx_identity::cert::pem_certificates;
 use nv_stx_identity::tls::mgmt::{MgmtPin, mgmt_client_config};
 use nv_stx_mgmt_api::console::CONSOLE_BINDINGS_PATH;
+use nv_stx_mgmt_api::discovery::{CAPABILITIES_PATH, READINESS_PATH};
 use nv_stx_mgmt_api::footprint::FOOTPRINT_PATH;
 use nv_stx_mgmt_api::health::{HEALTH_PATH, RequestError, get_request};
 use nv_stx_mgmt_api::package::UploadClient;
@@ -50,10 +53,45 @@ use rustls::{ClientConnection, StreamOwned};
 /// The usage line.
 pub(crate) const USAGE: &str = "usage: nv-stxctl --endpoint https://<host>[:<port>] --ca-file <path> [--token-file <path>] <command>\n\
      commands: health show\n          \
+     capabilities show\n          \
+     readiness show\n          \
+     api get <path>\n          \
+     node footprint\n          \
      plugins upload <file.nvx> [--resume <upload_id>]\n          \
      plugins uploads show <upload_id>\n          \
      plugins uploads delete <upload_id>\n          \
      console bindings show <binding_id>";
+/// The longest `api get` path, query included (S6-R5).
+const MAX_API_PATH: usize = 2048;
+
+// coverage:cli-calls:begin
+/// Every operation a remote command reaches, as `(command, operation)` rows. `cargo xtask coverage-check` rule 2
+/// (SEAM-17 §3.26) reads these rows between the markers and requires each operation in the OpenAPI document and the
+/// route registry; `cli_calls_resolve_to_their_operations` proves each row against the request the command really
+/// builds (resolved through `nv_stx_mgmt_api::route::resolve`). `api get` reaches whatever registry row its path
+/// names, so only its documented example is a row. (Data for the check and the test; the binary never reads it.)
+#[cfg(test)]
+pub(crate) const CLI_CALLS: &[(&str, &str)] = &[
+    ("health show", "discovery.health.get"),
+    ("capabilities show", "discovery.capabilities.get"),
+    ("readiness show", "discovery.readiness.get"),
+    ("api get /v1/openapi.json", "discovery.openapi.get"),
+    ("node footprint", "system.footprint.get"),
+    ("plugins upload", "system.plugin_packages.uploads.create"),
+    (
+        "plugins upload",
+        "system.plugin_packages.uploads.chunks.update",
+    ),
+    ("plugins upload", "system.plugin_packages.uploads.complete"),
+    ("plugins upload", "system.plugin_packages.uploads.get"),
+    ("plugins uploads show", "system.plugin_packages.uploads.get"),
+    (
+        "plugins uploads delete",
+        "system.plugin_packages.uploads.delete",
+    ),
+    ("console bindings show", "system.console_bindings.get"),
+];
+// coverage:cli-calls:end
 /// Exit 2: usage or request invalid.
 pub(crate) const EXIT_USAGE: u8 = 2;
 /// Exit 1: internal or unexpected.
@@ -85,6 +123,42 @@ pub(crate) enum Command {
     UploadDelete(String),
     /// `console bindings show <binding_id>` (S1.9 slice 3): `GET /v1/system/console-bindings/{binding_id}`.
     BindingShow(String),
+    /// `capabilities show` (S6-R5): `GET /v1/capabilities`.
+    CapabilitiesShow,
+    /// `readiness show` (S6-R5): `GET /v1/readiness`.
+    ReadinessShow,
+    /// `api get <path>` (S6-R5): a `GET` of one checked `/v1/` path ([`api_path`]).
+    ApiGet(String),
+}
+
+/// An `api get` path (S6-R5): it starts with `/v1/`, has no `..` segment and no fragment, is at most 2048 bytes with
+/// its query, and is visible ASCII only, so it can neither leave `/v1` nor reshape the request line.
+fn api_path(s: &str) -> Result<String, String> {
+    let path = s.split_once('?').map_or(s, |(p, _)| p);
+    if !s.starts_with("/v1/")
+        || s.len() > MAX_API_PATH
+        || s.contains('#')
+        || !s.bytes().all(|b| (0x21..=0x7e).contains(&b))
+        || path.split('/').any(|seg| seg == "..")
+    {
+        return Err(format!(
+            "{s} is not an API path: /v1/..., no `..` segment, no fragment, at most {MAX_API_PATH} bytes"
+        ));
+    }
+    Ok(s.to_owned())
+}
+
+/// The target of a single-`GET` command; `None` for the commands that build their own requests.
+pub(crate) fn get_target(c: &Command) -> Option<String> {
+    match c {
+        Command::HealthShow => Some(HEALTH_PATH.to_owned()),
+        Command::NodeFootprint => Some(FOOTPRINT_PATH.to_owned()),
+        Command::CapabilitiesShow => Some(CAPABILITIES_PATH.to_owned()),
+        Command::ReadinessShow => Some(READINESS_PATH.to_owned()),
+        Command::ApiGet(p) => Some(p.clone()),
+        Command::BindingShow(id) => Some(format!("{CONSOLE_BINDINGS_PATH}/{id}")),
+        Command::Upload { .. } | Command::UploadShow(_) | Command::UploadDelete(_) => None,
+    }
 }
 
 /// One remote command.
@@ -177,10 +251,14 @@ pub(crate) fn parse_argv(argv: &[&str]) -> Result<Remote, String> {
         (["plugins", "uploads", "show", id], None) => Command::UploadShow(upload_id(id)?),
         (["plugins", "uploads", "delete", id], None) => Command::UploadDelete(upload_id(id)?),
         (["console", "bindings", "show", id], None) => Command::BindingShow(binding_id(id)?),
+        (["capabilities", "show"], None) => Command::CapabilitiesShow,
+        (["readiness", "show"], None) => Command::ReadinessShow,
+        (["api", "get", path], None) => Command::ApiGet(api_path(path)?),
         (_, Some(_)) => return Err("--resume belongs to `plugins upload` only".to_owned()),
         _ => {
             return Err(
-                "the commands are `health show`, `node footprint`, `plugins upload <file.nvx> [--resume <upload_id>]`, \
+                "the commands are `health show`, `capabilities show`, `readiness show`, `api get <path>`, \
+                 `node footprint`, `plugins upload <file.nvx> [--resume <upload_id>]`, \
                  `plugins uploads show|delete <upload_id>` and `console bindings show <binding_id>`"
                     .to_owned(),
             );
@@ -404,28 +482,18 @@ pub(crate) fn run(r: &Remote, out: &mut impl Write, err: &mut impl Write) -> u8 
         user_agent: USER_AGENT,
     };
     let (built, mutation) = match &r.command {
-        Command::HealthShow => (
-            get_request(HEALTH_PATH, &host, token.as_deref(), USER_AGENT),
-            false,
-        ),
-        Command::NodeFootprint => (
-            get_request(FOOTPRINT_PATH, &host, token.as_deref(), USER_AGENT),
-            false,
-        ),
         Command::UploadShow(id) => (client.session(id), false),
         Command::UploadDelete(id) => (client.delete(id), true),
-        Command::BindingShow(id) => (
-            get_request(
-                &format!("{CONSOLE_BINDINGS_PATH}/{id}"),
-                &host,
-                token.as_deref(),
-                USER_AGENT,
-            ),
-            false,
-        ),
         Command::Upload { file, resume } => {
             return upload::run(r, pin, &client, file, resume.as_deref(), out, err);
         }
+        c => match get_target(c) {
+            Some(target) => (
+                get_request(&target, &host, token.as_deref(), USER_AGENT),
+                false,
+            ),
+            None => return EXIT_INTERNAL,
+        },
     };
     let req = match built {
         Ok(q) => q,

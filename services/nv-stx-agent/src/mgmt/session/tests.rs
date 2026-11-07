@@ -14,6 +14,12 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use nv_stx_types::generation::CredentialGeneration;
 use nv_stx_types::id::{CredentialId, NodeId, PrincipalId};
 
+use nv_stx_mgmt_api::auth::{CURRENT_SESSION_PATH, ME_PATH};
+use nv_stx_mgmt_api::discovery::{
+    CAPABILITIES_PATH, Capabilities, FeatureState, OPENAPI_PATH, READINESS_PATH, Readiness,
+};
+use nv_stx_mgmt_api::health::HEALTH_PATH;
+
 use super::*;
 use crate::bootstrap_store::Journal;
 use crate::journal::store::Store;
@@ -558,16 +564,8 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
     );
     claim(&h, "admin");
     let bearer = format!("Bearer {}", login(&h, "admin"));
-    // S6b serves these: until then they reach no handler (dispatch is unchanged in S6a)
-    const AWAITING_S6B: [&str; 5] = [
-        "discovery.capabilities.get",
-        "discovery.readiness.get",
-        "discovery.openapi.get",
-        "system.upgrades.list",
-        "operations.list",
-    ];
     let mut ops: Vec<(String, String)> = Vec::new();
-    let mut pending: Vec<(String, String)> = Vec::new();
+    let mut reserved: Vec<(String, String)> = Vec::new();
     for r in nv_stx_mgmt_api::ROUTES {
         let (method, path) = (r.method.as_str(), r.path_template);
         // the generated document carries every row under its operation name
@@ -576,20 +574,14 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
             r.operation.0,
             "{method} {path}"
         );
-        let reserved = matches!(r.class, nv_stx_mgmt_api::route::RouteClass::Reserved { .. });
-        if reserved || AWAITING_S6B.contains(&r.operation.0) {
-            assert!(
-                AWAITING_S6B.contains(&r.operation.0),
-                "{:?}: a Reserved row S6b does not answer",
-                r.operation
-            );
-            pending.push((method.to_owned(), path.to_owned()));
+        if matches!(r.class, nv_stx_mgmt_api::route::RouteClass::Reserved { .. }) {
+            reserved.push((method.to_owned(), path.to_owned()));
         } else {
             ops.push((method.to_owned(), path.to_owned()));
         }
     }
-    assert_eq!(ops.len(), 13, "the routes main serves: {ops:?}");
-    assert_eq!(pending.len(), 5, "the rows S6b serves: {pending:?}");
+    assert_eq!(ops.len(), 16, "the routes this host serves: {ops:?}");
+    assert_eq!(reserved.len(), 2, "the Reserved rows: {reserved:?}");
     // logout revokes the bearer, so it runs last
     ops.sort_by_key(|(m, p)| (m.as_str(), p.as_str()) == ("DELETE", CURRENT_SESSION_PATH));
     let mut uploads = 0u32;
@@ -673,7 +665,18 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
                 )])
                 .unwrap();
             let target = path.replace("{binding_id}", &id.to_text());
-            ask(&h, &with_auth(method, &target, Some(&bearer)))
+            let answer = ask(&h, &with_auth(method, &target, Some(&bearer)));
+            // a query string is not part of the bound parameter: the same handler gives the same answer
+            let queried = ask(
+                &h,
+                &with_auth(method, &format!("{target}?x=1"), Some(&bearer)),
+            );
+            assert_eq!(
+                (queried.0, &queried.2),
+                (answer.0, &answer.2),
+                "{target}?x=1"
+            );
+            answer
         } else if path.starts_with("/local/") {
             // on a fresh, unclaimed host, so the documented 201 is what comes back
             let body = format!(r#"{{"admin":"admin","password":"{PW}"}}"#);
@@ -704,14 +707,16 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
         );
     }
     let bearer = format!("Bearer {}", login(&h, "admin"));
-    // the discovery and Reserved rows: compiled, documented, and still the concealed 404 until S6b dispatches them
-    for (method, path) in &pending {
+    // the Reserved rows: compiled, documented, and answering planned (INV-MGT-34), a status the document lists
+    for (method, path) in &reserved {
         let (status, _, body) = ask(&h, &with_auth(method, path, Some(&bearer)));
-        assert_eq!(status, 404, "{method} {path}: {body}");
-        assert!(
-            json(&body).get("detail_code").is_none(),
-            "{method} {path}: concealed"
+        assert_eq!(
+            (status, detail(&body)),
+            (501, "ERR_FEATURE_PLANNED".to_owned()),
+            "{method} {path}: {body}"
         );
+        let documented = &doc["paths"][path.as_str()][method.to_lowercase()]["responses"];
+        assert!(documented.get("501").is_some(), "{method} {path}");
     }
     // PRESERVE: a fresh verified caller on a path no row names
     let unnamed = "/v1/no-such-route";
@@ -941,6 +946,170 @@ fn ct_mgt_70_health_needs_a_session_and_answers_pass() {
     assert_eq!(status, 204);
     let (status, _, body) = ask(&a, ctl(Some(&token)).as_bytes());
     assert_eq!(status, 401, "{body}");
+}
+
+/// The discovery routes (SEAM-17 §3.11, OD-MGT-27 (b); S6-R4), sent as `nv-stxctl` sends them (`get_request`).
+/// DENY: without a session, and with a token that is no session, each of `/v1/capabilities`, `/v1/readiness` and
+/// `/v1/openapi.json` is the §3.8 401 `AUZ_TOKEN_INVALID` with no body of its own. ALLOW: the admin's session gets
+/// 200 and the body; the restricted claim session too (discovery is not permission to invoke, ADMIN §3 L95).
+#[test]
+fn discovery_routes_need_a_session_and_answer() {
+    use nv_stx_mgmt_api::health::get_request;
+    let d = tmp("disc");
+    let h = host(&d.0, 16);
+    let restricted = claim(&h, "admin");
+    let token = login(&h, "admin");
+    let ctl = |p: &str, t: Option<&str>| get_request(p, "node:7443", t, "nv-stxctl/test").unwrap();
+    for path in [CAPABILITIES_PATH, READINESS_PATH, OPENAPI_PATH] {
+        // DENY
+        for t in [None, Some("nvx1a_not-a-session")] {
+            let (status, head, body) = ask(&h, ctl(path, t).as_bytes());
+            assert_eq!(
+                (status, detail(&body)),
+                (401, "AUZ_TOKEN_INVALID".to_owned()),
+                "{path} {t:?}"
+            );
+            assert!(head.contains("www-authenticate: Bearer"), "{path}");
+            for leak in ["registry_version", "\"management\"", "\"paths\""] {
+                assert!(!body.contains(leak), "{path}: no body without a session");
+            }
+        }
+        // ALLOW
+        for t in [&token, &restricted] {
+            let (status, head, body) = ask(&h, ctl(path, Some(t)).as_bytes());
+            assert_eq!(status, 200, "{path}: {body}");
+            assert!(head.contains("content-type: application/json"), "{head}");
+        }
+    }
+}
+
+/// `GET /v1/capabilities` (S6-R4): node authority, this node's ID, `registry_version` = the compiled
+/// `REGISTRY_VERSION`, API-B24 `implemented-unqualified` (its rows are served) and API-B28 `planned` (its only rows
+/// are Reserved); a manifest feature with no registry row is not reported.
+#[test]
+fn capabilities_reports_the_compiled_features() {
+    let d = tmp("caps");
+    let h = host(&d.0, 17);
+    claim(&h, "admin");
+    let bearer = format!("Bearer {}", login(&h, "admin"));
+    let (status, _, body) = ask(&h, &with_auth("GET", CAPABILITIES_PATH, Some(&bearer)));
+    assert_eq!(status, 200, "{body}");
+    let c: Capabilities = serde_json::from_str(&body).unwrap();
+    assert_eq!(c.registry_version, nv_stx_mgmt_api::REGISTRY_VERSION);
+    assert_eq!(c.authority_id, node(17).to_text());
+    assert_eq!(c.api_versions, vec!["v1".to_owned()]);
+    let state = |id: &str| {
+        c.features
+            .iter()
+            .find(|f| f.feature_id == id)
+            .map(|f| f.state)
+    };
+    assert_eq!(state("API-B24"), Some(FeatureState::ImplementedUnqualified));
+    assert_eq!(state("API-B28"), Some(FeatureState::Planned));
+    assert_eq!(state("API-B01"), None, "no registry row, not reported");
+    assert_eq!(json(&body)["authority_scope"], "node");
+}
+
+/// `GET /v1/readiness` (S6-R4; INV-MGT-02): management ready, data not ready and unconfigured, the three roles
+/// unassigned, nothing installed. Without a development state machine the mode reads `production`/`1`; with one it
+/// is that machine's mode and epoch, and `agent.admin.local` is listed.
+#[test]
+fn readiness_is_the_empty_host_with_the_development_mode() {
+    let d = tmp("ready");
+    let card = crate::devmode::tests::dev_card(&d.0.join("dev"), false);
+    let plain = host(&d.0.join("a"), 18);
+    let j: Arc<Mutex<dyn Journal>> = Arc::new(Mutex::new(
+        Store::open_settled(&d.0.join("b"), *node(19).as_bytes()).unwrap(),
+    ));
+    let with_dev = Arc::new(
+        ClaimHost::open(j, node(19), 1_762_400_000_000)
+            .unwrap()
+            .0
+            .with_devmode(Some(Arc::clone(&card.dev))),
+    );
+    let s = card.dev.state();
+    for (h, mode, epoch, admin) in [
+        (&plain, "production".to_owned(), "1".to_owned(), false),
+        (
+            &with_dev,
+            s.mode.as_str().to_owned(),
+            s.epoch.get().to_string(),
+            true,
+        ),
+    ] {
+        claim(h, "admin");
+        let bearer = format!("Bearer {}", login(h, "admin"));
+        let (status, _, body) = ask(h, &with_auth("GET", READINESS_PATH, Some(&bearer)));
+        assert_eq!(status, 200, "{body}");
+        let r: Readiness = serde_json::from_str(&body).unwrap();
+        assert!(r.management.ready);
+        assert!(!r.data.ready);
+        assert_eq!(r.data.state, "unconfigured");
+        assert_eq!(r.roles.len(), 3);
+        for (role, want) in r.roles.iter().zip(["lb", "storage", "kms"]) {
+            assert_eq!(role.role, want);
+            assert!(!role.assigned && !role.ready, "{want}");
+        }
+        assert_eq!(r.installed_count, 0);
+        assert_eq!(
+            (
+                r.development.mode.as_str(),
+                r.development.development_epoch.as_str()
+            ),
+            (mode.as_str(), epoch.as_str())
+        );
+        assert_eq!(
+            r.management
+                .listeners
+                .iter()
+                .any(|l| l == "agent.admin.local"),
+            admin
+        );
+        assert!(r.as_of.as_str().starts_with("2025-"), "{:?}", r.as_of);
+    }
+}
+
+/// `GET /v1/openapi.json` (§3.25 "Served document"): every served registry row's operation is in it, and no
+/// Reserved row's operation is (nor a path left with none).
+#[test]
+fn openapi_json_serves_only_the_non_planned_operations() {
+    let d = tmp("oas");
+    let h = host(&d.0, 20);
+    claim(&h, "admin");
+    let bearer = format!("Bearer {}", login(&h, "admin"));
+    let (status, _, body) = ask(&h, &with_auth("GET", OPENAPI_PATH, Some(&bearer)));
+    assert_eq!(status, 200, "{body}");
+    let doc = json(&body);
+    for r in nv_stx_mgmt_api::ROUTES {
+        let op = &doc["paths"][r.path_template][r.method.as_str().to_lowercase()];
+        if matches!(r.class, RouteClass::Reserved { .. }) {
+            assert!(op.is_null(), "{} is Reserved but served", r.operation.0);
+            assert!(!body.contains(r.operation.0), "{}", r.operation.0);
+        } else {
+            assert_eq!(op["operationId"], r.operation.0);
+        }
+    }
+}
+
+/// A Reserved row (`GET /v1/operations`, INV-MGT-34). DENY: without a session it is the 401, before the planned
+/// answer. ALLOW: with one it is 501 `ERR_FEATURE_PLANNED`, never the concealed 404.
+#[test]
+fn a_reserved_row_answers_planned_only_to_a_session() {
+    let d = tmp("reserved");
+    let h = host(&d.0, 21);
+    claim(&h, "admin");
+    let bearer = format!("Bearer {}", login(&h, "admin"));
+    let (status, _, body) = ask(&h, &with_auth("GET", "/v1/operations", None));
+    assert_eq!(
+        (status, detail(&body)),
+        (401, "AUZ_TOKEN_INVALID".to_owned())
+    );
+    let (status, _, body) = ask(&h, &with_auth("GET", "/v1/operations", Some(&bearer)));
+    assert_eq!(
+        (status, detail(&body)),
+        (501, "ERR_FEATURE_PLANNED".to_owned()),
+        "{body}"
+    );
 }
 
 /// The J1 `mgt.session.*` events in the journal, in order: (kind, action, actor principal, target session ID).

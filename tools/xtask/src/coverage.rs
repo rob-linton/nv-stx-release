@@ -2,10 +2,15 @@
 //! SEAM-01 §3.21; CT-MGT-35).
 //!
 //! Statically checkable now: rule 1 (every OpenAPI operation is listed under a feature and every listed operation
-//! exists), rule 5 (a `qualified` feature has PASS evidence; Unsupported/NoData never satisfy it) and rule 6 (stale
-//! aliases: one operationId on two paths, or two paths that normalize to the same template). Rules 2-4 and 7 need the
-//! compiled route registry, CLI/console call sites and real-card capability runs (SEAM-17 work packages); they are
-//! reported as not applicable, never as passed.
+//! exists), rule 2 (every operation an `nv-stxctl` command reaches, the `CLI_CALLS` rows between the
+//! `coverage:cli-calls` markers of `tools/nv-stxctl/src/remote.rs`, is in the OpenAPI document and the route registry;
+//! nv-stxctl's own test proves those rows against the requests the commands build), rule 3 (every row of the compiled
+//! route registry, `schemas/openapi/route-registry.v1.json`, the source of `nv_stx_mgmt_api::ROUTES`, is the same
+//! method, path and operationId in the management OpenAPI document, and that document has no operation the registry
+//! lacks), rule 5 (a `qualified` feature has PASS evidence; Unsupported/NoData never satisfy it) and rule 6 (stale
+//! aliases: one operationId on two paths, or two paths that normalize to the same template). Rule 2 has no console
+//! call sites yet (the console calls no node route in-tree). Rules 4 and 7 need real-card capability runs and the
+//! cluster authority (SEAM-17 work packages); they are reported as not applicable, never as passed.
 
 use crate::util::{Findings, read};
 use anyhow::{Context, Result};
@@ -96,6 +101,89 @@ pub fn check(openapis: &[Value], manifest: &Value) -> Findings {
     f
 }
 
+/// The `(command, operation)` rows between the `coverage:cli-calls` markers of nv-stxctl's `remote.rs` text; `None`
+/// without both markers.
+pub fn cli_calls(source: &str) -> Option<Vec<(String, String)>> {
+    let (_, rest) = source.split_once("// coverage:cli-calls:begin")?;
+    let (block, _) = rest.split_once("// coverage:cli-calls:end")?;
+    let row = Regex::new(r#"\(\s*"([^"]+)"\s*,\s*"([^"]+)"\s*,?\s*\)"#).ok()?;
+    Some(
+        row.captures_iter(block)
+            .filter_map(|c| Some((c.get(1)?.as_str().to_owned(), c.get(2)?.as_str().to_owned())))
+            .collect(),
+    )
+}
+
+/// The registry rows as `operation → "METHOD path"`.
+fn registry_rows(registry: &Value) -> BTreeMap<String, String> {
+    registry["routes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|r| {
+            Some((
+                r["operation"].as_str()?.to_owned(),
+                format!("{} {}", r["method"].as_str()?, r["path_template"].as_str()?),
+            ))
+        })
+        .collect()
+}
+
+/// Rule 2: every CLI call's operation is in the OpenAPI documents and the route registry. No row at all fails: a
+/// missing table is never a pass.
+pub fn check_cli(openapis: &[Value], registry: &Value, calls: &[(String, String)]) -> Findings {
+    let mut f = Findings::default();
+    if calls.is_empty() {
+        f.err("CT-MGT-35 rule 2: no nv-stxctl call rows (CLI_CALLS) to check");
+    }
+    let mut ops = BTreeSet::new();
+    for d in openapis {
+        ops.extend(operations(d).into_keys());
+    }
+    let rows = registry_rows(registry);
+    for (cmd, op) in calls {
+        if !ops.contains(op) {
+            f.err(format!(
+                "CT-MGT-35 rule 2: `nv-stxctl {cmd}` reaches {op}, which is not in the OpenAPI document"
+            ));
+        }
+        if !rows.contains_key(op) {
+            f.err(format!(
+                "CT-MGT-35 rule 2: `nv-stxctl {cmd}` reaches {op}, which is not a route-registry row"
+            ));
+        }
+    }
+    f
+}
+
+/// Rule 3: the registry rows and the management document's operations are the same set of (operationId, method,
+/// path).
+pub fn check_registry(management: &Value, registry: &Value) -> Findings {
+    let mut f = Findings::default();
+    let rows = registry_rows(registry);
+    if rows.is_empty() {
+        f.err("CT-MGT-35 rule 3: the route registry has no rows");
+    }
+    let ops = operations(management);
+    for (op, at) in &rows {
+        if !ops.get(op).is_some_and(|ps| ps.contains(at)) {
+            f.err(format!(
+                "CT-MGT-35 rule 3: registry row {op} ({at}) is absent from the OpenAPI document"
+            ));
+        }
+    }
+    for (op, paths) in &ops {
+        for p in paths {
+            if rows.get(op) != Some(p) {
+                f.err(format!(
+                    "CT-MGT-35 rule 3: OpenAPI operation {op} ({p}) is not a route-registry row"
+                ));
+            }
+        }
+    }
+    f
+}
+
 /// Entry point.
 #[allow(clippy::print_stdout)] // CLI report
 pub fn run(root: &Path) -> Result<bool> {
@@ -128,8 +216,28 @@ pub fn run(root: &Path) -> Result<bool> {
     let manifest: Value = serde_json::from_str(&read(&manifest_path)?)?;
     let f2 = check(&openapis, &manifest);
     f.extend(f2);
+    let registry: Value = serde_json::from_str(&read(&dir.join("route-registry.v1.json"))?)
+        .context("route registry")?;
+    let management: Value =
+        serde_json::from_str(&read(&dir.join("nv-stx-management.v1.openapi.json"))?)
+            .context("management OpenAPI document")?;
+    let remote = root.join("tools/nv-stxctl/src/remote.rs");
+    match cli_calls(&read(&remote)?) {
+        Some(calls) => {
+            println!(
+                "coverage-check: rule 2 over {} nv-stxctl call row(s)",
+                calls.len()
+            );
+            f.extend(check_cli(&openapis, &registry, &calls));
+        }
+        None => f.err(format!(
+            "CT-MGT-35 rule 2: {} has no coverage:cli-calls markers",
+            remote.display()
+        )),
+    }
+    f.extend(check_registry(&management, &registry));
     println!(
-        "coverage-check: rules 2, 3, 4, 7 not applicable yet (no compiled route registry, CLI or real-card run)"
+        "coverage-check: rules 4, 7 not applicable yet (no real-card capability run, no cluster authority); rule 2 has no console call sites yet"
     );
     Ok(f.report("coverage-check"))
 }
@@ -161,6 +269,64 @@ mod tests {
         };
         assert!(check(&[api()], &m("PASS")).ok());
         assert!(check(&[api()], &m("NoData")).has("rule 5"));
+    }
+
+    fn registry() -> Value {
+        json!({"routes": [{"operation": "discovery.capabilities.get", "method": "GET", "path_template": "/v1/capabilities"}]})
+    }
+
+    #[test]
+    fn rule2_cli_calls_reach_documented_operations() {
+        let src = "x\n// coverage:cli-calls:begin\nconst C: &[(&str, &str)] = &[\n    (\"capabilities show\", \"discovery.capabilities.get\"),\n];\n// coverage:cli-calls:end\n";
+        let calls = cli_calls(src).unwrap();
+        assert_eq!(
+            calls,
+            vec![(
+                "capabilities show".to_owned(),
+                "discovery.capabilities.get".to_owned()
+            )]
+        );
+        assert!(check_cli(&[api()], &registry(), &calls).ok());
+        // doctored: a command reaching an operation neither the document nor the registry has
+        let stray = vec![("api get /v1/x".to_owned(), "x.get".to_owned())];
+        let f = check_cli(&[api()], &registry(), &stray);
+        assert!(
+            f.has("rule 2")
+                && f.has("not in the OpenAPI document")
+                && f.has("not a route-registry row")
+        );
+        // no table, or an empty one, is never a pass
+        assert_eq!(cli_calls("no markers"), None);
+        assert!(check_cli(&[api()], &registry(), &[]).has("rule 2"));
+    }
+
+    #[test]
+    fn rule3_registry_and_document_agree() {
+        assert!(check_registry(&api(), &registry()).ok());
+        // doctored: a registry row the document lacks, and a document operation the registry lacks
+        let more = json!({"routes": [{"operation": "discovery.capabilities.get", "method": "GET", "path_template": "/v1/capabilities"},
+            {"operation": "operations.list", "method": "GET", "path_template": "/v1/operations"}]});
+        assert!(check_registry(&api(), &more).has("is absent from the OpenAPI document"));
+        let doc = json!({"paths": {"/v1/capabilities": {"get": {"operationId": "discovery.capabilities.get"}},
+            "/v1/extra": {"get": {"operationId": "extra.get"}}}});
+        assert!(check_registry(&doc, &registry()).has("is not a route-registry row"));
+        // the same operation on another method is a mismatch both ways
+        let moved = json!({"paths": {"/v1/capabilities": {"post": {"operationId": "discovery.capabilities.get"}}}});
+        let f = check_registry(&moved, &registry());
+        assert!(f.has("absent") && f.has("not a route-registry row"));
+    }
+
+    #[test]
+    fn rules_2_and_3_pass_on_the_tree() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let load =
+            |p: &str| -> Value { serde_json::from_str(&read(&root.join(p)).unwrap()).unwrap() };
+        let doc = load("schemas/openapi/nv-stx-management.v1.openapi.json");
+        let reg = load("schemas/openapi/route-registry.v1.json");
+        let calls = cli_calls(&read(&root.join("tools/nv-stxctl/src/remote.rs")).unwrap()).unwrap();
+        assert!(calls.len() >= 10, "{calls:?}");
+        assert!(check_cli(std::slice::from_ref(&doc), &reg, &calls).ok());
+        assert!(check_registry(&doc, &reg).ok());
     }
 
     #[test]

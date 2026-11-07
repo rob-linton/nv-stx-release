@@ -494,7 +494,8 @@ impl ClaimHost {
         })
     }
 
-    fn wall(&self, mono_ms: u64) -> Result<Rfc3339Millis, ()> {
+    /// The display wall time of session-clock instant `mono_ms` (no trusted time, SEAM-06).
+    pub(crate) fn wall(&self, mono_ms: u64) -> Result<Rfc3339Millis, ()> {
         Rfc3339Millis::from_unix_millis(self.wall_origin_ms.saturating_add(mono_ms)).ok_or(())
     }
 

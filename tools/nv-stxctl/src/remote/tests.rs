@@ -518,3 +518,144 @@ fn the_reservation_comes_from_the_artifact() {
     assert!(upload::read_artifact(&d.join("absent.nvx")).is_err());
     let _ = std::fs::remove_dir_all(d);
 }
+
+/// `capabilities show`, `readiness show` and `api get <path>` (S6-R5). ALLOW: each parses, and sends exactly
+/// `GET <path>` with the token over the pinned connection, printing the body. DENY: an `api get` path without the
+/// `/v1/` prefix, with a `..` segment, a fragment, a byte outside visible ASCII or over 2048 bytes, a missing or extra
+/// word and `--resume` are usage errors, with no connection.
+#[test]
+fn the_discovery_verbs_and_api_get() {
+    let g = ["--endpoint", "https://h:1", "--ca-file", "/c"];
+    let parse = |words: &[&str]| parse_argv(&[&g[..], words].concat()).map(|r| r.command);
+    assert_eq!(
+        parse(&["capabilities", "show"]),
+        Ok(Command::CapabilitiesShow)
+    );
+    assert_eq!(parse(&["readiness", "show"]), Ok(Command::ReadinessShow));
+    assert_eq!(
+        parse(&["api", "get", "/v1/openapi.json"]),
+        Ok(Command::ApiGet("/v1/openapi.json".to_owned()))
+    );
+    assert_eq!(
+        parse(&["api", "get", "/v1/system/upgrades?page_size=5"]),
+        Ok(Command::ApiGet(
+            "/v1/system/upgrades?page_size=5".to_owned()
+        ))
+    );
+    let long = format!("/v1/{}", "a".repeat(2045));
+    for bad in [
+        &["api", "get", "v1/openapi.json"][..],
+        &["api", "get", "/v2/openapi.json"],
+        &["api", "get", "/v1"],
+        &["api", "get", "https://h/v1/me"],
+        &["api", "get", "/v1/../local/v1/node/claim"],
+        &["api", "get", "/v1/system/.."],
+        &["api", "get", "/v1/me#x"],
+        &["api", "get", "/v1/me HTTP/1.1\r\nX: y"],
+        &["api", "get", &long],
+        &["api", "get"],
+        &["api", "get", "/v1/me", "extra"],
+        &["api", "post", "/v1/me"],
+        &["api", "get", "/v1/me", "--resume", PU],
+        &["capabilities", "list"],
+        &["readiness", "show", "x"],
+    ] {
+        assert!(parse(bad).is_err(), "{bad:?}");
+    }
+    assert!(parse(&["api", "get", &long[..2048]]).is_ok(), "2048 bytes");
+    assert!(USAGE.contains("capabilities show") && USAGE.contains("node footprint"));
+
+    let d = tmp("discverbs");
+    std::fs::create_dir_all(&d).unwrap();
+    let (cfg, ca) = card(&d);
+    for (command, line) in [
+        (
+            Command::CapabilitiesShow,
+            "GET /v1/capabilities HTTP/1.1\r\n",
+        ),
+        (Command::ReadinessShow, "GET /v1/readiness HTTP/1.1\r\n"),
+        (
+            Command::ApiGet("/v1/openapi.json".to_owned()),
+            "GET /v1/openapi.json HTTP/1.1\r\n",
+        ),
+    ] {
+        let (port, head) = serve_pass(Arc::clone(&cfg));
+        let mut r = remote(port, ca.clone());
+        r.token_file = Some(token_file(&d, "tok", "nvx1a_secretvalue\n", 0o600));
+        r.command = command;
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        assert_eq!(
+            run(&r, &mut out, &mut err),
+            0,
+            "{}",
+            String::from_utf8_lossy(&err)
+        );
+        let head = head.recv().unwrap();
+        assert!(head.starts_with(line), "{head}");
+        assert!(
+            head.contains("\r\nAuthorization: Bearer nvx1a_secretvalue\r\n"),
+            "{head}"
+        );
+        assert!(String::from_utf8_lossy(&out).contains(r#""status":"pass""#));
+    }
+    let _ = std::fs::remove_dir_all(d);
+}
+
+/// The operation of one built request: its request line resolved against the compiled route registry.
+fn operation_of(request: &str) -> &'static str {
+    let line = request.lines().next().unwrap();
+    let mut it = line.split(' ');
+    let (method, target) = (it.next().unwrap(), it.next().unwrap());
+    nv_stx_mgmt_api::route::resolve(method, target)
+        .unwrap_or_else(|| panic!("{line}: no registry row"))
+        .0
+        .operation
+        .0
+}
+
+/// `CLI_CALLS` (the rows `cargo xtask coverage-check` rule 2 reads) is what the commands really send: each command's
+/// built requests, resolved through `nv_stx_mgmt_api::route::resolve`, reach exactly its listed operations, and every
+/// command is listed.
+#[test]
+fn cli_calls_resolve_to_their_operations() {
+    use std::collections::{BTreeMap, BTreeSet};
+    let client = UploadClient {
+        host_header: "h:1",
+        bearer: None,
+        user_agent: "t",
+    };
+    let key = "ik_0123456789ABCDEFGHJKMNPQRS";
+    let get = |c: Command| get_request(&get_target(&c).unwrap(), "h:1", None, "t").unwrap();
+    let sent: Vec<(&str, String)> = vec![
+        ("health show", get(Command::HealthShow)),
+        ("capabilities show", get(Command::CapabilitiesShow)),
+        ("readiness show", get(Command::ReadinessShow)),
+        (
+            "api get /v1/openapi.json",
+            get(Command::ApiGet("/v1/openapi.json".to_owned())),
+        ),
+        ("node footprint", get(Command::NodeFootprint)),
+        ("plugins upload", client.reserve(key, "{}").unwrap()),
+        (
+            "plugins upload",
+            client.chunk_head(PU, 0, &[0; 32], 1).unwrap(),
+        ),
+        ("plugins upload", client.complete(PU, key).unwrap()),
+        ("plugins upload", client.session(PU).unwrap()),
+        ("plugins uploads show", client.session(PU).unwrap()),
+        ("plugins uploads delete", client.delete(PU).unwrap()),
+        (
+            "console bindings show",
+            get(Command::BindingShow(CB.to_owned())),
+        ),
+    ];
+    let mut built: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for (cmd, req) in &sent {
+        built.entry(cmd).or_default().insert(operation_of(req));
+    }
+    let mut listed: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for (cmd, op) in CLI_CALLS {
+        listed.entry(cmd).or_default().insert(op);
+    }
+    assert_eq!(built, listed);
+}
