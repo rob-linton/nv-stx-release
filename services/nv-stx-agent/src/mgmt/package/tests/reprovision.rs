@@ -632,3 +632,77 @@ fn the_reprovision_audit_names_the_calling_root_process() {
         .collect();
     assert_eq!(actors, vec![(caller.uid, caller.gid, caller.pid)]);
 }
+
+/// An admissible policy JSON of `class` ("production" or "pre-release") at `generation`.
+#[cfg(not(feature = "bed-probe-root"))]
+fn class_policy_json(class: &str, generation: u64) -> Vec<u8> {
+    let mut v = json(&String::from_utf8(admissible_policy_json(generation)).unwrap());
+    v["policy_class"] = serde_json::json!(class);
+    serde_json::to_vec(&v).unwrap()
+}
+
+/// A fixture-class policy JSON at `generation` (inadmissible in a default build).
+#[cfg(not(feature = "bed-probe-root"))]
+fn fixture_policy_json(generation: u64) -> Vec<u8> {
+    let mut v = json(&String::from_utf8(fixture("policy-fixture.json")).unwrap());
+    v["generation"] = serde_json::json!(generation);
+    serde_json::to_vec(&v).unwrap()
+}
+
+/// The `0x8011` record of policy `json`.
+#[cfg(not(feature = "bed-probe-root"))]
+fn record_of(json: &[u8]) -> Vec<u8> {
+    let policy = TrustPolicy::from_json(json).unwrap();
+    crate::mgmt::trust_record::encode_trust_record(json, &policy).unwrap()
+}
+
+/// nv-stx's ruling on #1249 MED-2 (C2 takes its class only from records of a class this build admits), condition 4,
+/// in a default build. Journal [production g1, fixture g2]: DENY a pre-release g3 (a class change: production still
+/// pins C2) and a fixture g3 (inadmissible), and a production g2 (C1 still counts the fixture record's g2); ALLOW a
+/// production g3. Journal [fixture g1] alone: no admissible class pins C2, so a pre-release g2 and, on a fresh
+/// card, a production g2 are both accepted.
+#[cfg(not(feature = "bed-probe-root"))]
+#[test]
+fn a_fixture_class_record_never_pins_the_reprovision_class() {
+    let prod1 = record_of(&class_policy_json("production", 1));
+    let fx2 = record_of(&fixture_policy_json(2));
+    let d = tmp("reprov-c2-mixed");
+    let (h, c) = card_host(&d.0, &[prod1, fx2]);
+    let before = c.frames().len();
+    for (what, body, want) in [
+        (
+            "pre-release g3",
+            class_policy_json("pre-release", 3),
+            (422, "MGT_FIELD_INVALID"),
+        ),
+        (
+            "fixture g3",
+            fixture_policy_json(3),
+            (422, "MGT_FIELD_INVALID"),
+        ),
+        (
+            "production g2",
+            class_policy_json("production", 2),
+            (403, "DEP_ROLLBACK_REFUSED"),
+        ),
+    ] {
+        let (status, _, got) = reprovision(&h, &c, ROOT, &post("", true, &body));
+        assert_eq!((status, detail(&got).as_str()), want, "{what}: {got}");
+        assert_eq!(c.frames().len(), before, "{what}: journalled");
+    }
+    let (status, _, got) = reprovision(
+        &h,
+        &c,
+        ROOT,
+        &post("", true, &class_policy_json("production", 3)),
+    );
+    assert_eq!(status, 200, "production g3: {got}");
+    // a fixture record alone pins nothing: either admissible class is accepted
+    for (i, class) in ["pre-release", "production"].into_iter().enumerate() {
+        let d = tmp(&format!("reprov-c2-fixture-only-{i}"));
+        let (h, c) = card_host(&d.0, &[record_of(&fixture_policy_json(1))]);
+        let (status, _, got) =
+            reprovision(&h, &c, ROOT, &post("", true, &class_policy_json(class, 2)));
+        assert_eq!(status, 200, "{class} g2 over a fixture record: {got}");
+    }
+}
