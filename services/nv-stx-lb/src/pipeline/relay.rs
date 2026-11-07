@@ -476,6 +476,32 @@ impl<C: MonotonicClock> Pipeline<C> {
         ))
     }
 
+    /// Answers one authorized GetObjectTagging (S4.6, pilot) from the current version's resolution, like a HEAD: no
+    /// capability, no EXEC and no bytes. The version must exist and be released (a miss or a current delete marker is
+    /// `404 NoSuchKey`), and its tag set is empty, since no version stores tags yet.
+    ///
+    /// # Errors
+    /// The [`S3Error`] the client's response renders.
+    pub(crate) async fn tagging(&self, r: Relay<'_, '_>) -> Result<S3Response, S3Error> {
+        let scope = *r.authority.scope();
+        let eh = MetaHeader {
+            scope: envelope_scope(&scope, &r.decided.view),
+            ..r.header.clone()
+        };
+        let Some(key_bytes) = r.p.key() else {
+            return Err(code(err::ERR_INTERNAL));
+        };
+        // SEAM-05 INV-IO-29: the answer discloses only what the resolved, released version's plan holds (its version)
+        let plan = self.resolve_current(&r, &eh, scope, key_bytes).await?;
+        let version = plan.public_version.map(|v| v.to_string());
+        Ok(self.adapter.render_success(
+            SuccessOutcome::GetObjectTagging {
+                version_id: version.as_deref().map(str::as_bytes),
+            },
+            &r.header.request_id,
+        ))
+    }
+
     /// Relays one authorized GET, PUT or key DELETE; `body` is the connection, positioned after the request head. A PUT
     /// that sent `Expect: 100-continue` gets `100 Continue` on it once storage has accepted the PUT, before any body byte
     /// is read.

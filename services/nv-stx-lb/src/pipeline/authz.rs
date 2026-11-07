@@ -50,6 +50,8 @@ pub(crate) fn action_of(op: S3OperationId) -> Option<&'static str> {
     match op {
         // a HEAD reads what a GET reads, so it is the same action (AWS: HeadObject needs s3:GetObject)
         S3OperationId::GetObject | S3OperationId::HeadObject => Some("s3:GetObject"),
+        // S4.6 (AWS): its own action on the object, which the owner holds (`OWNER_OBJECT_ACTIONS`)
+        S3OperationId::GetObjectTagging => Some("s3:GetObjectTagging"),
         S3OperationId::PutObject => Some("s3:PutObject"),
         // HeadBucket and GetBucketLocation are authorized as s3:ListBucket on the bucket (SEAM-14 §3.10 S3 action map)
         S3OperationId::ListObjectsV2
