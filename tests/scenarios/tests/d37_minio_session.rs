@@ -2851,3 +2851,82 @@ fn preserve_s3load_on_minio_creates_the_bucket_after_every_start() {
         "MinIO starts {starts}, s3-load runs {loads}"
     );
 }
+
+/// RDMA R4 crediting by bytes (the XO's GO and ruling, 7 November 2026). The stub's s3-load completes 4 ops in each
+/// window, has 5 ops' worth of bytes inside it and verifies 6 (two finish after it), and the link counters carry the
+/// 6. PRESERVE: a `credit: bytes` tier's GB/s is the prorated figure, its oracle compares the counters with the
+/// verified bytes (ratio 1, bound 0) and decides `ok`, and every window and the summary row carry both figures. DENY:
+/// the same run under completion crediting (the default, unchanged) is `nodata-oracle`, since 6 ops on the counters
+/// against 4 credited is past its band and bound; and `credit: bytes` with warp, or an unknown `credit`, is refused
+/// before anything runs.
+#[test]
+fn credit_bytes_takes_the_prorated_figure_and_checks_the_counters_against_every_verified_byte() {
+    let size: u64 = 1_048_576;
+    let tier = |credit: Option<&str>| {
+        let mut t = json!({"name": "t1", "op": "put", "sizes": [size], "concurrency": [1], "window_s": 1,
+                           "windows": 2, "warmup_s": 0});
+        if let Some(c) = credit {
+            t["credit"] = json!(c);
+        }
+        json!([t])
+    };
+    let mib = size as f64 / 1e9;
+    let near = |a: f64, b: f64| (a - b).abs() < 1e-12;
+    for (tag, credit) in [("bytes", Some("bytes")), ("completion", None)] {
+        let b = Bed::new(
+            &format!("credit-{tag}"),
+            json!({"s3load": true, "config": {"tiers": tier(credit)}, "modes": {"s3load_bytes": true}}),
+        );
+        let o = b.run();
+        assert_eq!(o.status.code(), Some(0), "{tag}: {}", text(&o));
+        let w = steps(&b.ledger(), "window");
+        assert_eq!(w.len(), 2, "{tag}: {w:?}");
+        for x in &w {
+            let f = |k: &str| x[k].as_f64().unwrap_or(f64::NAN);
+            assert!(near(f("GBps_completion"), 4.0 * mib), "{tag}: {x}");
+            assert!(near(f("GBps_prorated"), 5.0 * mib), "{tag}: {x}");
+            if credit.is_some() {
+                assert_eq!(x["verdict"], "ok", "{x}");
+                assert!(near(f("GBps"), 5.0 * mib), "{x}");
+                // the stub's counters are whole bytes of size × overhead
+                assert!((f("oracle_ratio") - 1.0).abs() < 1e-6, "{x}");
+                assert_eq!(f("oracle_bound"), 0.0, "{x}");
+            } else {
+                assert_eq!(x["verdict"], "nodata-oracle", "{x}");
+                assert!(near(f("GBps"), 4.0 * mib), "{x}");
+                assert!((f("oracle_ratio") - 1.5).abs() < 1e-6, "{x}");
+            }
+        }
+        let s = read_json(&b.p(&format!("outbox/{SESSION}/summary.json.raw")));
+        let rows = s["rows"].as_array().unwrap();
+        if credit.is_some() {
+            assert_eq!(rows.len(), 1, "{s}");
+            let r = &rows[0];
+            let g = |k: &str| r[k].as_f64().unwrap_or(f64::NAN);
+            assert_eq!(r["credit"], "bytes", "{r}");
+            assert!(near(g("mean_GBps"), 5.0 * mib), "{r}");
+            assert!(near(g("mean_GBps_prorated"), 5.0 * mib), "{r}");
+            assert!(near(g("mean_GBps_completion"), 4.0 * mib), "{r}");
+        } else {
+            assert!(rows.is_empty(), "{s}");
+        }
+    }
+    // DENY: crediting by bytes is s3-load's, and `credit` takes two values only
+    let warp = json!({"client": "warp"});
+    for (tag, credit, extra, key) in [
+        ("warp", "bytes", warp, "credit bytes needs client s3load"),
+        ("bad", "objects", json!({}), "credit completion|bytes"),
+    ] {
+        let mut cfg = json!({"tiers": tier(Some(credit))});
+        for (k, v) in extra.as_object().unwrap() {
+            cfg[k] = v.clone();
+        }
+        let opts = json!({"s3load": tag != "warp", "config": cfg});
+        let b = Bed::new(&format!("credit-deny-{tag}"), opts);
+        let p = b.p("config.json");
+        let o = b.driver(&["defs", "--config", p.to_str().unwrap()], true);
+        assert_ne!(o.status.code(), Some(0), "{tag}: {}", text(&o));
+        assert!(text(&o).contains(key), "{tag}: {}", text(&o));
+        assert!(b.calls().is_empty(), "{tag}: nothing ran");
+    }
+}
