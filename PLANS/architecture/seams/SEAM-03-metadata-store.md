@@ -92,6 +92,13 @@ Explicit non-goals (owned by a neighbour; this document states only the interfac
 | If the TiKV resource/isolation gate fails, the hardware requirement or the database decision is revised explicitly; a custom RocksDB/Raft database is a separate engineering project, never a fallback. | [ARCH] (MVP §6 L393) |
 | Development cards run the real shared TiKV/PD on the card: explicitly configured single-member groups with qualified small resource settings and separate logical customer and infrastructure domains, in both the no-transform/no-data-KMS and the key-using configuration; never a host-side database, mock store or VM/emulator. | [ARCH] (MVP §3 L222, L230, L254) |
 
+**The meta link** [PROPOSED] (operator ruling q40, 7 November 2026; #1135). CP-019 reaches PD and TiKV over `MetaLink::Mtls`, which is mutual TLS on the `meta` plane and the default. The one exception is `MetaLink::LoopbackPlaintext`: no TLS, only when PD and every TiKV run on this host and are reached over loopback. That is enforced three times:
+1. nv-stx-storage's configuration refuses `metadata.tikv_link = "loopback-plaintext"` unless every `metadata.pd_endpoints` entry is a loopback IP (127.0.0.0/8 or ::1).
+2. CP-019's `client::link_config` gives no configuration for a plaintext link whose PD endpoints are not all loopback.
+3. The pinned client (vendor patch 0002) refuses a plaintext dial to any non-loopback address before a channel is built, including the store addresses PD returns.
+
+A remote PD or TiKV is therefore never reached without mutual TLS. **Connections per store** (#1132, S6.12): CP-019 spreads its TiKV RPCs over N gRPC connections per store, round-robin (vendor patch 0001, `Config.kv_connections_per_store`; upstream's single connection is N = 1). nv-stx-storage sets N from `metadata.tikv_connections_per_store`, 1-16, default 4: one HTTP/2 connection keeps every stream's state behind one lock, which was 40 % of storage's context switches at 64 KiB GET c32 on b1 (7 November 2026).
+
 Member counts per profile (counted per physical member, never per namespace):
 
 | Profile | TiKV replicas | PD members | Source |
@@ -3113,7 +3120,7 @@ fsp01 notes [PROPOSED unless marked]:
 | ID | Question | Options | Recommended default | Decide by |
 |---|---|---|---|---|
 | OD-MD-01 | MVP §4 and COV API-C06/C1 say `MetadataAuthority`; MVP §20 and COV API-B07 say `MetadataBackend`/`ScopedCatalog`. Which names? | (a) one trait `MetadataAuthority`, `MetadataBackend` = provider contract-family ID, `ScopedCatalog` = plugin facade; (b) two traits | Interim (M0 freeze, 6 November 2026): (a) | M0 freeze (C1 handoff) |
-| OD-MD-02 | Which TiKV client implementation? The upstream Rust client warns it is not production-ready (MVP §6 L395) | (a) pin upstream Rust client and maintain a vendored fork; (b) other-language client behind FFI; (c) revise the database decision | Interim (M0 freeze, 6 November 2026): (a), with the M0 support/maintenance record; no extra daemon | M0 |
+| OD-MD-02 | Which TiKV client implementation? The upstream Rust client warns it is not production-ready (MVP §6 L395) | (a) pin upstream Rust client and maintain a vendored fork; (b) other-language client behind FFI; (c) revise the database decision | Interim (M0 freeze, 6 November 2026): (a), with the M0 support/maintenance record; no extra daemon. The vendored copy carries patches 0001 (connections per store, #1132) and 0002 (plaintext dials only a loopback address, #1135), listed with their tree digest in `schemas/workspace/vendored.toml`. | M0 |
 | OD-MD-03 | Value body encoding | protobuf (prost, no maps) / deterministic CBOR / custom TLV | Interim (M0 freeze, 6 November 2026): protobuf, aligned with SEAM-08 | M0 |
 | OD-MD-04 | Internal generation identity shape (SEAM-02) | `inv_u64(per-key seq) + uid128` / uid only / TiKV timestamp | **Closed (31 Oct 2026)** per SEAM-02 OD-DM-02 and OD-DM-15 (a): the version key ends in the 16-byte `InternalGenerationId` (MVP §6 L474 unchanged) and newest-first order comes from the MD ordering index ObjectVersionOrder `0x19` keyed by `inv_u64(VersionSeq)` | M0 with SEAM-02 |
 | OD-MD-05 | Public S3 versionId mapping | Reversible encoding of the generation with `null` via `ObjectHead.null_version` / separate alias index | **Closed (31 Oct 2026)** per SEAM-02 OD-DM-02 and OD-DM-15 (a): `PublicVersionId` is SEAM-02's (`1` + base32 of the generation), decoded for one point read on `0x11`; no alias index | M0 with SEAM-07 |
