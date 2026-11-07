@@ -113,6 +113,8 @@ pub struct ObjectPrime<'a> {
     /// S6 B1: what besides the object decides which keys the GET reads (the carried guard set and the range, as the
     /// lb sent them); part of the entry's key, so an entry only answers a GET that reads exactly its keys.
     pub shape: &'a [u8],
+    /// S6 B1: this GET's own success flag, set once it has sent every byte; only then may its reads be cached.
+    pub served: Option<&'a crate::read_lease::Served>,
 }
 
 /// S6.11 A: at most this many distinct keys are remembered for one object (a single-record object's GET reads about
@@ -210,21 +212,24 @@ pub(crate) fn hinted_keys(
 }
 
 /// S6.11 A: from here on, `raw` notes the keys this GET reads, and remembers them for `head_key` when the GET ends.
-/// S6 B1: with `lease` (the leases and this GET's entry key), the same keys are handed to the lease keeper, which
-/// populates the entry (reads them again in its own transaction, never these values).
+/// S6 B1: with `lease` (the leases, this GET's entry key and its own served flag), the same keys are handed to the
+/// lease keeper, which populates the entry once that GET was served (reads them again in its own transaction, never
+/// these values).
 pub(crate) fn remember_reads<S: PolicySnapshot>(
     raw: &mut Prefetch<S>,
     hints: &Arc<GetHints>,
     head_key: Vec<u8>,
-    lease: Option<(&Arc<ReadLeases>, Vec<u8>)>,
+    lease: Option<(&Arc<ReadLeases>, Vec<u8>, &crate::read_lease::Served)>,
 ) {
     let hints = Arc::clone(hints);
-    let lease = lease.map(|(l, k)| (Arc::clone(l), k));
+    let lease = lease.map(|(l, k, s)| (Arc::clone(l), k, Arc::clone(s)));
     raw.record_reads(
         HINT_MAX_KEYS,
         Box::new(move |reads| {
-            if let (Some((l, k)), Some(reads)) = (lease, reads.as_ref()) {
-                l.want(k, reads.clone());
+            match (lease, reads.as_ref()) {
+                (Some((l, k, s)), Some(reads)) => l.want(k, reads.clone(), s),
+                (Some((l, _, _)), None) => l.note(crate::read_lease::Stat::LogDropped),
+                _ => {}
             }
             hints.put(
                 head_key,
@@ -232,25 +237,6 @@ pub(crate) fn remember_reads<S: PolicySnapshot>(
             );
         }),
     );
-}
-
-/// S6 B1: the read-lease entry key of a GET of the current version of `key` in `bucket` under `scope` with `shape`
-/// (for the success confirmation that lets the keeper populate it).
-///
-/// # Errors
-/// `MD_VALUE_MALFORMED` for a key the codec refuses.
-pub fn lease_entry_key(
-    scope: &NamespaceScope,
-    bucket: BucketId,
-    key: &ObjectKey,
-    shape: &[u8],
-) -> Result<Vec<u8>, MdError> {
-    let head = ObjectHeadKey {
-        bucket,
-        key: key.clone(),
-    }
-    .encode_in(scope)?;
-    Ok(entry_key(&head, shape))
 }
 
 impl HeldSnapshot {
@@ -351,6 +337,12 @@ pub async fn read_exec_facts_held<G: GuardStandIns>(
     let has_ns = stand_ins.namespace_authority(scope).is_some();
     // S6 B1 (q40 B): a GET of the current version whose object, guard set and range were read before is answered from
     // the live entry: the same read path over the values its populate read at one timestamp, no TSO, no TiKV read
+    if let Some(o) = &object
+        && let Some(l) = o.leases
+        && !(has_ns && bucket.is_some() && o.generation.is_none() && o.guards.is_some())
+    {
+        l.note(crate::read_lease::Stat::Skipped);
+    }
     let lease = match (has_ns, bucket, object) {
         (true, Some(b), Some(o)) if o.generation.is_none() && o.guards.is_some() => {
             o.leases.map(|l| {
@@ -399,6 +391,8 @@ pub async fn read_exec_facts_held<G: GuardStandIns>(
             }
             prime_object_read(&mut raw, scope, b, o.key, o.generation, &guard_keys, extra).await?;
             if let Some(h) = o.hints {
+                // S6 B1: only a GET that carries its own served flag can have its reads cached
+                let lease = lease.and_then(|(l, k)| o.served.map(|s| (l, k, s)));
                 remember_reads(&mut raw, h, head_key, lease);
             }
         }

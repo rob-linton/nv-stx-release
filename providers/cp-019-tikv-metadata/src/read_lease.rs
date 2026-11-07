@@ -34,7 +34,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use nv_stx_errors::err;
-use nv_stx_metadata::authority::MdError;
+use nv_stx_metadata::authority::{MAX_MUTATIONS, MdError};
 use nv_stx_metadata::error::MdCodecError;
 use nv_stx_metadata::key::{DomainClass, KEY_FORMAT_V1, read_header};
 use nv_stx_metadata::value::{ValueHeader, ValueProtection, decode_value, encode_value};
@@ -71,11 +71,14 @@ const NS_HEADER: usize = 34;
 const LEASED: [u8; 10] = [0x03, 0x05, 0x06, 0x08, 0x10, 0x11, 0x20, 0x22, 0x45, 0x81];
 const PENDING_MAX: usize = 1_024;
 const DEAD_MAX: usize = 4_096;
-/// A GET's read log waits this long for its success confirmation (or the reverse), then is dropped.
+/// A GET's read log waits this long for that GET to be served, then is dropped.
 const CONFIRM_WINDOW: Duration = Duration::from_secs(2);
 /// One tick's populates stop after this (the rest wait for the next tick), so the renewals of the following tick are
 /// never starved past an entry's TTL by a long run of populates.
 const POPULATE_BUDGET: Duration = Duration::from_millis(250);
+/// The entries one populate transaction caches (one TSO, one batch read, one commit for all of them): one transaction
+/// per entry warmed only about 20 entries a second at 64 KiB GET c32 (booking #18 counters).
+const POPULATE_BATCH: usize = 64;
 const ROW_VERSION: u8 = 1;
 const HOLDER_LEN: usize = 25;
 
@@ -380,21 +383,83 @@ impl Cache {
     }
 }
 
+/// A GET's own success flag: set once that GET has sent every byte. Its read log carries it, so a GET's success can
+/// only ever confirm that GET's own reads (never another GET's of the same entry key).
+pub type Served = Arc<std::sync::atomic::AtomicBool>;
+
 /// A populate a GET asked for.
 #[derive(Debug)]
 struct Pending {
     entry: Vec<u8>,
     reads: Vec<LoggedRead>,
     epoch: u64,
-    confirmed: bool,
+    served: Served,
     at: Instant,
+}
+
+impl Pending {
+    fn is_served(&self) -> bool {
+        self.served.load(std::sync::atomic::Ordering::Acquire)
+    }
 }
 
 #[derive(Debug, Default)]
 struct Queue {
     pending: Vec<Pending>,
-    /// GETs confirmed before their read log arrived
-    early: HashMap<Vec<u8>, Instant>,
+}
+
+/// Where GETs and populates went (diagnostics: the keeper logs them while they move).
+#[derive(Clone, Copy)]
+pub(crate) enum Stat {
+    Hit,
+    MissAbsent,
+    MissLapsed,
+    // counted on the bed GET path (exec_reads), which only a bed-config-source build compiles
+    #[cfg_attr(not(feature = "bed-config-source"), allow(dead_code))]
+    Skipped,
+    #[cfg_attr(not(feature = "bed-config-source"), allow(dead_code))]
+    LogDropped,
+    Want,
+    WantUnleasable,
+    WantFull,
+    Served,
+    PendingExpired,
+    Cached,
+    RefusedValues,
+    RefusedRow,
+    RefusedHolders,
+    RefusedInsert,
+    Failed,
+    CommitFailed,
+}
+
+/// One counter per [`Stat`] (the last variant's index + 1, so a new variant cannot index past the array).
+const N_STATS: usize = Stat::CommitFailed as usize + 1;
+
+const STAT_NAMES: [&str; N_STATS] = [
+    "hit",
+    "miss_absent",
+    "miss_lapsed",
+    "skipped",
+    "log_dropped",
+    "want",
+    "want_unleasable",
+    "want_full",
+    "served",
+    "pending_expired",
+    "cached",
+    "refused_values",
+    "refused_row",
+    "refused_holders",
+    "refused_insert",
+    "failed",
+    "commit_failed",
+];
+
+#[derive(Debug, Default)]
+struct Stats {
+    n: [std::sync::atomic::AtomicU64; N_STATS],
+    last: Mutex<Option<Instant>>,
 }
 
 /// One storage process's read leases and cached entries.
@@ -404,6 +469,7 @@ pub struct ReadLeases {
     ttl: Duration,
     cache: Mutex<Cache>,
     queue: Mutex<Queue>,
+    stats: Stats,
 }
 
 /// The cache key of a GET: the object head key (its namespace header first, so an entry is only ever found under the
@@ -454,7 +520,42 @@ impl ReadLeases {
             ttl,
             cache: Mutex::new(Cache::default()),
             queue: Mutex::new(Queue::default()),
+            stats: Stats::default(),
         }
+    }
+
+    pub(crate) fn note(&self, s: Stat) {
+        self.stats.n[s as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Every 5 s while they move: the counters since the last line (and resets them).
+    fn log_stats(&self) {
+        let now = Instant::now();
+        let Ok(mut last) = self.stats.last.lock() else {
+            return;
+        };
+        if last.is_some_and(|t| now.duration_since(t) < Duration::from_secs(5)) {
+            return;
+        }
+        *last = Some(now);
+        let v: Vec<u64> = self
+            .stats
+            .n
+            .iter()
+            .map(|a| a.swap(0, std::sync::atomic::Ordering::Relaxed))
+            .collect();
+        if v.iter().all(|n| *n == 0) {
+            return;
+        }
+        let entries = self.cache.lock().map(|c| c.entries.len()).unwrap_or(0);
+        let pending = self.queue.lock().map(|q| q.pending.len()).unwrap_or(0);
+        let counts: String = STAT_NAMES
+            .iter()
+            .zip(&v)
+            .filter(|(_, n)| **n != 0)
+            .map(|(k, n)| format!("{k}={n} "))
+            .collect();
+        tracing::info!(entries, pending, counts = %counts.trim_end(), "cp-019: read-lease counters (5 s)");
     }
 
     pub(crate) fn node(&self) -> [u8; 16] {
@@ -469,11 +570,16 @@ impl ReadLeases {
     pub fn lookup(&self, entry_key: &[u8]) -> Option<Arc<LeasedValues>> {
         let now = Instant::now();
         let mut c = self.cache.lock().ok()?;
-        let e = c.entries.get_mut(entry_key)?;
+        let Some(e) = c.entries.get_mut(entry_key) else {
+            self.note(Stat::MissAbsent);
+            return None;
+        };
         if !Self::live(e, now) {
+            self.note(Stat::MissLapsed);
             return None;
         }
         e.hit = true;
+        self.note(Stat::Hit);
         Some(Arc::clone(&e.values))
     }
 
@@ -484,39 +590,35 @@ impl ReadLeases {
             .is_ok_and(|c| c.entries.get(entry_key).is_some_and(|e| Self::live(e, now)))
     }
 
-    /// A GET read `reads` for `entry_key`; the keeper populates the entry once the GET is also confirmed (pilot review
-    /// M2: a refused or failed GET never leaves a partial entry). Every key must be leasable.
-    pub fn want(&self, entry_key: Vec<u8>, reads: Vec<LoggedRead>) {
+    /// A GET read `reads` for `entry_key`; the keeper populates the entry only once that same GET's `served` is set
+    /// (pilot review M2: a refused or failed GET never leaves a partial entry, and another GET's success never confirms
+    /// its reads). Every key must be leasable. A queued populate of the entry that is not served yet gives way to this
+    /// one; a served one stays.
+    pub fn want(&self, entry_key: Vec<u8>, reads: Vec<LoggedRead>, served: Served) {
         if reads.is_empty() || reads.iter().any(|(k, _)| lease_key(k).is_none()) {
+            self.note(Stat::WantUnleasable);
             return;
         }
+        self.note(Stat::Want);
         let Ok(epoch) = self.cache.lock().map(|c| c.epoch) else {
             return;
         };
         let Ok(mut q) = self.queue.lock() else {
             return;
         };
-        let confirmed = q.early.remove(&entry_key).is_some();
-        if q.pending.len() < PENDING_MAX && !q.pending.iter().any(|p| p.entry == entry_key) {
-            q.pending.push(Pending {
-                entry: entry_key,
-                reads,
-                epoch,
-                confirmed,
-                at: Instant::now(),
-            });
-        }
-    }
-
-    /// The GET of `entry_key` completed successfully (every byte sent).
-    pub fn confirm(&self, entry_key: Vec<u8>) {
-        let Ok(mut q) = self.queue.lock() else {
-            return;
+        let p = Pending {
+            entry: entry_key,
+            reads,
+            epoch,
+            served,
+            at: Instant::now(),
         };
-        if let Some(p) = q.pending.iter_mut().find(|p| p.entry == entry_key) {
-            p.confirmed = true;
-        } else if q.early.len() < PENDING_MAX {
-            q.early.insert(entry_key, Instant::now());
+        let full = q.pending.len() >= PENDING_MAX;
+        match q.pending.iter_mut().find(|w| w.entry == p.entry) {
+            Some(w) if w.is_served() => {}
+            Some(w) => *w = p,
+            None if !full => q.pending.push(p),
+            None => self.note(Stat::WantFull),
         }
     }
 
@@ -681,22 +783,51 @@ impl ReadLeases {
         }
     }
 
-    /// The populates ready to run (confirmed); unconfirmed logs and early confirmations past the window are dropped.
+    /// The populates ready to run (their GET was served); logs whose GET was not served within the window are dropped.
     fn take_pending(&self) -> Vec<Pending> {
         let now = Instant::now();
         let Ok(mut q) = self.queue.lock() else {
             return Vec::new();
         };
-        q.early
-            .retain(|_, at| now.duration_since(*at) < CONFIRM_WINDOW);
         let (ready, wait): (Vec<Pending>, Vec<Pending>) = core::mem::take(&mut q.pending)
             .into_iter()
-            .partition(|p| p.confirmed);
+            .partition(Pending::is_served);
+        for _ in &ready {
+            self.note(Stat::Served);
+        }
+        let n = wait.len();
         q.pending = wait
             .into_iter()
             .filter(|p| now.duration_since(p.at) < CONFIRM_WINDOW)
             .collect();
+        for _ in q.pending.len()..n {
+            self.note(Stat::PendingExpired);
+        }
         ready
+    }
+
+    /// The next populate batch from the front of `ready`: at most [`POPULATE_BATCH`] entries, with no more distinct lease
+    /// rows this node holds no token on (each one a put) than SEAM-03 INV-MD-08's `MAX_MUTATIONS`, so a cold batch is
+    /// split; always at least one entry (a GET reads at most `HINT_MAX_KEYS` keys).
+    fn next_batch(&self, ready: &mut Vec<Pending>) -> Vec<Pending> {
+        let mut n = 0;
+        if let Ok(c) = self.cache.lock() {
+            let mut writes: HashSet<Vec<u8>> = HashSet::new();
+            for p in ready.iter().take(POPULATE_BATCH) {
+                let new: Vec<Vec<u8>> = p
+                    .reads
+                    .iter()
+                    .filter_map(|(k, _)| lease_key(k))
+                    .filter(|r| !c.rows.contains_key(r) && !writes.contains(r))
+                    .collect();
+                if n > 0 && writes.len() + new.len() > usize::from(MAX_MUTATIONS) {
+                    break;
+                }
+                writes.extend(new);
+                n += 1;
+            }
+        }
+        ready.drain(..n.max(1).min(ready.len())).collect()
     }
 
     /// Confirmed populates a tick had no time for: they run first next tick (their values are re-read and compared then).
@@ -817,29 +948,32 @@ impl TikvAuthority {
                 (0, 0)
             }
         };
-        let ready = leases.take_pending();
+        let mut ready: Vec<Pending> = leases
+            .take_pending()
+            .into_iter()
+            .filter(|p| !leases.contains_live(&p.entry))
+            .collect();
         let n_ready = ready.len();
-        let (mut cached, mut refused, mut failed) = (0usize, 0usize, 0usize);
+        let (mut cached, mut failed) = (0usize, 0usize);
         let mut rest = Vec::new();
-        for p in ready {
+        while !ready.is_empty() {
+            let batch = leases.next_batch(&mut ready);
             if start.elapsed() >= POPULATE_BUDGET {
-                rest.push(p);
+                rest.extend(batch);
                 continue;
             }
-            if leases.contains_live(&p.entry) {
-                continue;
-            }
-            match self.populate(leases, p).await {
-                Ok(true) => cached += 1,
-                Ok(false) => refused += 1,
+            match self.populate(leases, batch).await {
+                Ok(n) => cached += n,
                 Err(e) => {
                     failed += 1;
+                    leases.note(Stat::Failed);
                     tracing::debug!(code = %e.code(), "cp-019: a read-lease populate failed (nothing cached)");
                 }
             }
         }
         let deferred = rest.len();
         leases.defer(rest);
+        leases.log_stats();
         let took = start.elapsed();
         if took >= LEASE_TTL / 4 {
             tracing::warn!(
@@ -848,7 +982,6 @@ impl TikvAuthority {
                 lost,
                 ready = n_ready,
                 cached,
-                refused,
                 failed,
                 deferred,
                 "cp-019: a slow read-lease keeper tick (entries may lapse before renewal)"
@@ -888,12 +1021,26 @@ impl TikvAuthority {
         .await
     }
 
-    async fn populate(&self, leases: &ReadLeases, p: Pending) -> Result<bool, MdError> {
-        let rows: Vec<Vec<u8>> = p.reads.iter().filter_map(|(k, _)| lease_key(k)).collect();
-        if rows.len() != p.reads.len() {
-            return Ok(false);
+    /// Populates `batch` (served GETs, at most [`POPULATE_BATCH`]) in one optimistic transaction: one TSO, one batch
+    /// read of every entry's keys and lease rows, one commit. Returns how many entries were cached.
+    async fn populate(&self, leases: &ReadLeases, batch: Vec<Pending>) -> Result<usize, MdError> {
+        let mut items: Vec<(Pending, Vec<Vec<u8>>)> = Vec::with_capacity(batch.len());
+        for p in batch {
+            let rows: Vec<Vec<u8>> = p.reads.iter().filter_map(|(k, _)| lease_key(k)).collect();
+            if rows.len() == p.reads.len() {
+                items.push((p, rows));
+            } else {
+                leases.note(Stat::RefusedRow);
+            }
         }
-        let mine = leases.tokens(&rows);
+        if items.is_empty() {
+            return Ok(0);
+        }
+        let mut all_rows: Vec<Vec<u8>> =
+            items.iter().flat_map(|(_, r)| r.iter().cloned()).collect();
+        all_rows.sort();
+        all_rows.dedup();
+        let mine = leases.tokens(&all_rows);
         let me = leases.node();
         let t0 = Instant::now();
         let mut txn = self
@@ -902,9 +1049,14 @@ impl TikvAuthority {
             .await
             .map_err(|e| map_client_error(&e, None))?;
         let ts = txn.start_timestamp().version();
-        let mut all: Vec<Vec<u8>> = p.reads.iter().map(|(k, _)| k.clone()).collect();
-        all.extend(rows.iter().cloned());
-        let got: HashMap<Vec<u8>, Vec<u8>> = match txn.batch_get(all).await {
+        let mut keys: Vec<Vec<u8>> = items
+            .iter()
+            .flat_map(|(p, _)| p.reads.iter().map(|(k, _)| k.clone()))
+            .chain(all_rows.iter().cloned())
+            .collect();
+        keys.sort();
+        keys.dedup();
+        let got: HashMap<Vec<u8>, Vec<u8>> = match txn.batch_get(keys).await {
             Ok(it) => it
                 .map(|tikv_client::KvPair(k, v)| (Vec::<u8>::from(k), v))
                 .collect(),
@@ -913,34 +1065,68 @@ impl TikvAuthority {
                 return Err(map_client_error(&e, None));
             }
         };
-        // pilot review M2: cache only what the GET itself read (the object may have changed since)
-        if p.reads.iter().any(|(k, v)| got.get(k) != v.as_ref()) {
-            let _ = txn.rollback().await;
-            return Ok(false);
-        }
-        let mut held = Vec::with_capacity(rows.len());
-        let mut fresh = Vec::new();
-        for row in &rows {
-            let mut holders = match got.get(row).map(|b| decode_row(row, b)) {
+        // pilot review M2: cache only what each GET itself read (the object may have changed since)
+        items.retain(|(p, _)| {
+            let same = p.reads.iter().all(|(k, v)| got.get(k) == v.as_ref());
+            if !same {
+                leases.note(Stat::RefusedValues);
+            }
+            same
+        });
+        // each row once: its holders, or unusable (malformed, or full with no token of this node to read)
+        let mut unusable: HashSet<Vec<u8>> = HashSet::new();
+        let mut listed: HashMap<Vec<u8>, Vec<Holder>> = HashMap::new();
+        for row in &all_rows {
+            let holders = match got.get(row).map(|b| decode_row(row, b)) {
                 None => Vec::new(),
                 Some(Some(h)) => h,
                 Some(None) => {
-                    let _ = txn.rollback().await;
-                    return Ok(false);
+                    leases.note(Stat::RefusedRow);
+                    unusable.insert(row.clone());
+                    continue;
                 }
             };
-            // pilot review M3: this node's one token on the row, read (not written) while it is listed unrevoked
+            let mine_listed = mine
+                .get(row)
+                .is_some_and(|t| holders.iter().any(|h| h.is(me, *t) && !h.revoked));
+            if !mine_listed && holders.len() >= MAX_HOLDERS {
+                leases.note(Stat::RefusedHolders);
+                unusable.insert(row.clone());
+                continue;
+            }
+            listed.insert(row.clone(), holders);
+        }
+        items.retain(|(_, rows)| !rows.iter().any(|r| unusable.contains(r)));
+        // pilot review M3: this node's one token per row, read (not written) while it is listed unrevoked; else one new
+        // token per row for the whole batch, written once
+        let mut token_of: HashMap<Vec<u8>, (u64, bool)> = HashMap::new();
+        let mut fresh_all: Vec<(Vec<u8>, u64)> = Vec::new();
+        let mut needed: Vec<&Vec<u8>> = items.iter().flat_map(|(_, r)| r.iter()).collect();
+        needed.sort();
+        needed.dedup();
+        for row in needed {
+            let Some(mut holders) = listed.remove(row) else {
+                continue;
+            };
             if let Some(t) = mine.get(row)
                 && holders.iter().any(|h| h.is(me, *t) && !h.revoked)
             {
-                held.push((row.clone(), *t));
+                token_of.insert(row.clone(), (*t, false));
                 continue;
             }
-            if holders.len() >= MAX_HOLDERS {
-                let _ = txn.rollback().await;
-                return Ok(false);
+            // SEAM-03 INV-MD-08: never more puts than the transaction bound (a token found revoked needs a put
+            // `next_batch` could not plan for); the entries needing more rows wait for a later batch
+            if fresh_all.len() >= usize::from(MAX_MUTATIONS) {
+                unusable.insert(row.clone());
+                continue;
             }
-            let t = token()?;
+            let t = match token() {
+                Ok(t) => t,
+                Err(e) => {
+                    let _ = txn.rollback().await;
+                    return Err(e);
+                }
+            };
             holders.push(Holder {
                 node: me,
                 token: t,
@@ -957,17 +1143,55 @@ impl TikvAuthority {
                 let _ = txn.rollback().await;
                 return Err(map_client_error(&e, None));
             }
-            held.push((row.clone(), t));
-            fresh.push((row.clone(), t));
+            token_of.insert(row.clone(), (t, true));
+            fresh_all.push((row.clone(), t));
+        }
+        if items.is_empty() {
+            let _ = txn.rollback().await;
+            return Ok(0);
         }
         // a write committed to any of these records after `ts` wrote its row too: a fresh token's put then conflicts,
         // and a read-only row's token is revoked by it (and the writer waits)
         if let Err(e) = txn.commit().await {
-            leases.requeue_dead(fresh);
+            leases.note(Stat::CommitFailed);
+            leases.requeue_dead(fresh_all);
             return Err(map_client_error(&e, None));
         }
-        let map = p.reads.into_iter().collect();
-        Ok(leases.insert(p.entry, LeasedValues { ts, map }, held, &fresh, t0, p.epoch))
+        // a fresh row is installed by the first entry that holds it; the rest hold it as already current, so an entry
+        // refused after that (or before: then no later one finds the token current) never orphans or forgets a token
+        let mut installed: HashSet<Vec<u8>> = HashSet::new();
+        let mut cached = 0;
+        for (p, rows) in items {
+            let held: Vec<(Vec<u8>, u64)> = rows
+                .iter()
+                .filter_map(|r| token_of.get(r).map(|(t, _)| (r.clone(), *t)))
+                .collect();
+            if held.len() != rows.len() {
+                leases.note(Stat::RefusedInsert);
+                continue;
+            }
+            let fresh: Vec<(Vec<u8>, u64)> = held
+                .iter()
+                .filter(|(r, _)| {
+                    token_of.get(r).is_some_and(|(_, f)| *f) && installed.insert(r.clone())
+                })
+                .cloned()
+                .collect();
+            let map = p.reads.into_iter().collect();
+            if leases.insert(p.entry, LeasedValues { ts, map }, held, &fresh, t0, p.epoch) {
+                cached += 1;
+                leases.note(Stat::Cached);
+            } else {
+                leases.note(Stat::RefusedInsert);
+            }
+        }
+        // a fresh token no entry took (every entry holding it refused before installing it) is released
+        let orphans: Vec<(Vec<u8>, u64)> = fresh_all
+            .into_iter()
+            .filter(|(r, _)| !installed.contains(r))
+            .collect();
+        leases.requeue_dead(orphans);
+        Ok(cached)
     }
 
     /// Renews the used entries near expiry; returns how many were due and how many `(row, token)` pairs were lost.

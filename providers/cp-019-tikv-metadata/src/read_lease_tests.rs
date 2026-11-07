@@ -4,6 +4,8 @@
 //! GET that asks an entry for a key it lacks fails closed. Allow: a write with no listed holder and a single-node write
 //! never wait; a live entry answers with no store read.
 
+use std::sync::atomic::Ordering;
+
 use super::*;
 use crate::authority::TikvPolicySnapshot;
 use crate::lb_adapter::{PolicySnapshot, Prefetch};
@@ -26,6 +28,11 @@ fn key(family: u8, rest: &[u8]) -> Vec<u8> {
 
 fn head() -> Vec<u8> {
     key(0x10, b"bucket/object")
+}
+
+/// A GET that has already been served.
+fn served() -> Served {
+    Arc::new(std::sync::atomic::AtomicBool::new(true))
 }
 
 fn stripe0() -> Vec<u8> {
@@ -85,6 +92,61 @@ fn cached(l: &ReadLeases, shape: &[u8], tok: u64, t0: Instant) -> Vec<u8> {
         epoch
     ));
     e
+}
+
+#[test]
+fn b1c_a_cold_batch_splits_under_the_transaction_mutation_bound() {
+    // SEAM-03 INV-MD-08: a cold 64-entry batch whose GETs each read five records of their own (five lease rows with no
+    // token of this node, five puts each) plus one shared stripe is split so no transaction writes more than
+    // MAX_MUTATIONS rows; every entry is still taken, in order
+    let a = ReadLeases::with_node(A, TTL);
+    let mut ready: Vec<Pending> = (0..64u8)
+        .map(|i| {
+            let mut reads: Vec<LoggedRead> = [0x10, 0x11, 0x20, 0x22, 0x81]
+                .into_iter()
+                .map(|f| (key(f, &[b'o', i]), Some(vec![i])))
+                .collect();
+            reads.push((stripe0(), Some(b"gen-7".to_vec())));
+            Pending {
+                entry: vec![i],
+                reads,
+                epoch: 0,
+                served: served(),
+                at: Instant::now(),
+            }
+        })
+        .collect();
+    let mut taken = Vec::new();
+    while !ready.is_empty() {
+        let batch = a.next_batch(&mut ready);
+        assert!(!batch.is_empty());
+        let rows: HashSet<Vec<u8>> = batch
+            .iter()
+            .flat_map(|p| p.reads.iter().filter_map(|(k, _)| lease_key(k)))
+            .collect();
+        assert!(
+            rows.len() <= usize::from(MAX_MUTATIONS),
+            "{} rows",
+            rows.len()
+        );
+        taken.extend(batch.into_iter().map(|p| p.entry));
+    }
+    assert_eq!(taken, (0..64u8).map(|i| vec![i]).collect::<Vec<_>>());
+    // allow: a warm batch (every row already holds this node's token) is not split below POPULATE_BATCH
+    let e = cached(&a, b"w", 9, Instant::now());
+    let warm = |i: u8| Pending {
+        entry: vec![b'w', i],
+        reads: vec![
+            (head(), Some(b"head-v1".to_vec())),
+            (stripe0(), Some(b"gen-7".to_vec())),
+        ],
+        epoch: 0,
+        served: served(),
+        at: Instant::now(),
+    };
+    let mut ready: Vec<Pending> = (0..64u8).map(warm).collect();
+    assert_eq!(a.next_batch(&mut ready).len(), POPULATE_BATCH);
+    assert!(a.lookup(&e).is_some());
 }
 
 #[test]
@@ -342,22 +404,53 @@ fn b1_entries_share_one_token_per_row_and_release_it_last() {
 }
 
 #[test]
-fn b1_only_a_confirmed_get_is_populated() {
-    // pilot review M2: a GET that was refused or failed (no confirmation) never leaves an entry, in either order
+fn b1_only_a_served_get_is_populated() {
+    // pilot review M2: a GET that was refused or failed (never served) never leaves an entry, whether its flag is set
+    // before or after its read log arrives
     let a = ReadLeases::with_node(A, TTL);
     let reads = vec![(head(), Some(b"v".to_vec()))];
-    a.want(b"refused".to_vec(), reads.clone());
-    assert!(a.take_pending().is_empty(), "not confirmed yet");
-    a.want(b"served".to_vec(), reads.clone());
-    a.confirm(b"served".to_vec());
-    a.confirm(b"early".to_vec());
-    a.want(b"early".to_vec(), reads);
+    a.want(b"refused".to_vec(), reads.clone(), Served::default());
+    assert!(a.take_pending().is_empty(), "not served");
+    let later = Served::default();
+    a.want(b"served".to_vec(), reads.clone(), Arc::clone(&later));
+    later.store(true, Ordering::Release);
+    a.want(b"early".to_vec(), reads, served());
     let ready: Vec<Vec<u8>> = a.take_pending().into_iter().map(|p| p.entry).collect();
     assert_eq!(ready, vec![b"served".to_vec(), b"early".to_vec()]);
     // a GET that read an unleasable key is never queued
-    a.want(b"x".to_vec(), vec![(key(0x16, b"m"), None)]);
-    a.confirm(b"x".to_vec());
+    a.want(b"x".to_vec(), vec![(key(0x16, b"m"), None)], served());
     assert!(a.take_pending().is_empty());
+}
+
+#[test]
+fn b1_deny_another_gets_success_never_confirms_a_refused_gets_reads() {
+    // a GET refused part-way queues its partial reads; a later served GET of the same entry key replaces them with its
+    // own, and its success never marks the refused GET's reads served
+    let a = ReadLeases::with_node(A, TTL);
+    let partial = vec![(head(), Some(b"v".to_vec()))];
+    let full = vec![
+        (head(), Some(b"v".to_vec())),
+        (key(0x11, b"ver"), Some(b"w".to_vec())),
+    ];
+    let refused = Served::default();
+    a.want(b"e".to_vec(), partial.clone(), Arc::clone(&refused));
+    a.want(b"e".to_vec(), full.clone(), served());
+    let ready = a.take_pending();
+    assert_eq!(ready.len(), 1);
+    assert_eq!(
+        ready[0].reads, full,
+        "the served GET's own reads, never the refused one's"
+    );
+    // allow: a served queued populate is never displaced by a later, not yet served GET of the same entry
+    a.want(b"f".to_vec(), full.clone(), served());
+    a.want(b"f".to_vec(), partial, Arc::clone(&refused));
+    let ready = a.take_pending();
+    assert_eq!(ready.len(), 1);
+    assert_eq!(ready[0].reads, full);
+    assert!(
+        a.take_pending().is_empty(),
+        "the refused GET's log is never ready"
+    );
 }
 
 #[test]
@@ -366,12 +459,11 @@ fn b1_populates_past_the_tick_budget_wait_confirmed_at_the_front() {
     let a = ReadLeases::with_node(A, TTL);
     let reads = vec![(head(), Some(b"v".to_vec()))];
     for k in [b"one", b"two"] {
-        a.want(k.to_vec(), reads.clone());
-        a.confirm(k.to_vec());
+        a.want(k.to_vec(), reads.clone(), served());
     }
     let ready = a.take_pending();
-    a.want(b"two".to_vec(), reads.clone());
-    a.want(b"new".to_vec(), reads);
+    a.want(b"two".to_vec(), reads.clone(), Served::default());
+    a.want(b"new".to_vec(), reads, Served::default());
     a.defer(ready);
     let q: Vec<(Vec<u8>, bool)> = a
         .queue
@@ -379,7 +471,7 @@ fn b1_populates_past_the_tick_budget_wait_confirmed_at_the_front() {
         .map(|q| {
             q.pending
                 .iter()
-                .map(|p| (p.entry.clone(), p.confirmed))
+                .map(|p| (p.entry.clone(), p.is_served()))
                 .collect()
         })
         .unwrap_or_default();
