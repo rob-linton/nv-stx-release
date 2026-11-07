@@ -898,6 +898,12 @@ metadata quorum loss as `dependency_unavailable` (`MD_QUORUM_UNAVAILABLE`, OD-ER
 package.rs's Io path has the same gap. It stays until 0x0042 gives a reconcile identity (an open SEAM-17/SEAM-20
 residual).
 
+[PROPOSED] (SEAM-17 owner ruling, lane nv-stx3, 8 November 2026; interim rule, the residual stays open until 0x0042)
+Until the 0x0042 reconcile record exists, a mutation whose journal append fails after the point of no return answers
+`ERR_OUTCOME_UNKNOWN` with no `reconcile` reference. The client re-reads the resource (GET, or the operation) before
+any retry, and a retry with the same Idempotency-Key never applies twice. 0x0042 adds the reference, and the residual
+closes then. (Code today still closes the connection without a body, as the finding above says, so this answer is owed.)
+
 ### 3.9 Warnings
 
 [ARCH] Every plugin and provider update, replacement, reconfiguration, disable or removal returns the same
@@ -2234,6 +2240,11 @@ pub struct ConsoleBindingView {
 after 9 as `console_audit.rs` assigns it. Code 7 is unaccounted for in the current table and stays unused until the
 SEAM-17 owner assigns or retires it (open).
 
+[PROPOSED] (SEAM-17 owner ruling, lane nv-stx3, 8 November 2026) audit_code 7 is retired and never assigned; codes are
+append-only and never reused. The next free code is the register's (22 at 8 Nov 2026: 12 local.trust.reprovision,
+13-18 console bindings and grants, 19 auth.sessions.expire, 20 me.login_credentials.change, 21
+system.registered_devices.desired_state.update).
+
 [PROPOSED] (#1103, lane nv-stx3) **§3.17.2, slice-1 interim (R2).**
 
 - The batch is 0x8021 + 0x8023 + 0x0100 only. There is no 0x0040 Operation and no 0x0042 IdempotencyRecord until
@@ -2261,6 +2272,11 @@ Two more points:
 
 - The URL host grammar is [A-Za-z0-9.-]. IPv6 literals are refused (residual).
 - An optional port of 1-65535 is accepted and is not part of console_identity.
+
+[PROPOSED] (SEAM-17 owner ruling, lane nv-stx3, 8 November 2026; closes the plan conflict) Body refusals follow
+SEAM-20's validation problem on every route: a body that does not parse, or has an unknown member, is 400
+`ERR_MALFORMED_MESSAGE`; a member whose value is invalid is 422 `MGT_FIELD_INVALID` with `field` (its registry
+status). A route never hand-sets a status for a registered code.
 
 [PROPOSED] (#1153, lane nv-stx3) **SEAM-17 §3.17.2:**
 
@@ -3160,6 +3176,11 @@ SDK delivery does not wait for later worker integrations (MKT §9 L304; MKT §16
 [PROPOSED] (#1192, lane nv-stx3) **OpenAPI extensions:** `x-nv-stx-authority` is an array, and `x-nv-stx-listener` is kept.
 
 [PROPOSED] (#1193, lane nv-stx3) **§3.25:** the served document drops Reserved, staged and planned operations and empty paths. LocalOnly rows are still listed (an open residual, #1193 review LOW-4).
+
+[PROPOSED] (SEAM-17 owner ruling, lane nv-stx3, 8 November 2026; code owed) LocalOnly registry rows
+(agent.mgmt.local, agent.admin.local) are not part of the network OpenAPI document; the registry keeps them, and
+codegen excludes them from `nv-stx-management.v1.openapi.json`. Until that codegen change lands (owed, lane nv-stx3),
+they appear there marked LocalOnly; an open residual, #1193 LOW-4.
 
 [PROPOSED] (#1217, lane nv-stx3) **SEAM-17 §3.25:** the registry `success.headers` (documented response headers).
 
