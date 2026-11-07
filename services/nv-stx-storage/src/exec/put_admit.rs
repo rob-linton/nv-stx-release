@@ -51,7 +51,49 @@ pub(crate) fn run(
         // profile has no enforcement point here), never a pass
         Ok(_) => Err((RpcStatus::Failed, ext::EXT_HOOK_DENIED)),
         // SEAM-16 INV-EXT-39: a missing or failed provider is an explicit error, never a fallback to no gate
-        Err(ExtError::ProviderMissing) => Err((RpcStatus::Failed, ext::EXT_PROVIDER_MISSING)),
-        Err(_) => Err((RpcStatus::Failed, ext::EXT_PROVIDER_UNAVAILABLE)),
+        Err(e) => Err((RpcStatus::Failed, gate_failure(e))),
+    }
+}
+
+/// The registered code a failed gate refuses with: a missing provider, a worker that missed its deadline or crashed
+/// (WP-D1-07 task 7, both `gate_indeterminate`), and every other failure as unavailable. All of them refuse.
+fn gate_failure(e: ExtError) -> ErrorCode {
+    match e {
+        ExtError::ProviderMissing => ext::EXT_PROVIDER_MISSING,
+        ExtError::HookTimeout => ext::EXT_HOOK_TIMEOUT,
+        ExtError::WorkerCrashed => ext::EXT_WORKER_CRASHED,
+        _ => ext::EXT_PROVIDER_UNAVAILABLE,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_gate_keeps_its_cause_and_never_passes() {
+        assert_eq!(gate_failure(ExtError::HookTimeout), ext::EXT_HOOK_TIMEOUT);
+        assert_eq!(
+            gate_failure(ExtError::WorkerCrashed),
+            ext::EXT_WORKER_CRASHED
+        );
+        assert_eq!(
+            gate_failure(ExtError::ProviderMissing),
+            ext::EXT_PROVIDER_MISSING
+        );
+        assert_eq!(
+            gate_failure(ExtError::HookError),
+            ext::EXT_PROVIDER_UNAVAILABLE
+        );
+        assert_eq!(
+            gate_failure(ExtError::ProviderUnavailable),
+            ext::EXT_PROVIDER_UNAVAILABLE
+        );
+        // every failure maps to a registered EXT code that is not the veto's: a failed gate is never a Deny
+        for e in ExtError::ALL {
+            let c = gate_failure(e);
+            assert_ne!(c, ext::EXT_HOOK_DENIED, "{e:?}");
+            assert!(nv_stx_errors::registry::lookup(c).is_some(), "{e:?}");
+        }
     }
 }

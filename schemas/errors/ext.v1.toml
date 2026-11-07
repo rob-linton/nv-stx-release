@@ -104,3 +104,35 @@ message        = "A required gate denied the request."
 status         = "active"
 since          = "1.0"
 source         = "(MVP §20 L1511); SEAM-16 §6.1, INV-EXT-18, INV-EXT-22; SEAM-20 §3.6"
+
+# WP-D1-07 task 7 slice 2 (XO GO, 8 November 2026): answered by `nv-stx-plugin dev --serve` when a served worker misses
+# its deadline (the worker is stopped and replaced before the session's next dispatch), and raised by nv-stx-storage
+# when a put.admit gate answers it. Never a pass: the gate fails closed (MKT §6 L226).
+[[code]]
+name           = "EXT_HOOK_TIMEOUT"
+ordinal        = 7
+kind           = "gate_indeterminate"
+retry          = "after_change"
+retry_allowed  = ["after_change"]
+effect         = "none"
+message_id     = "ext.hook_timeout"
+message        = "A gate did not answer within its deadline."
+status         = "active"
+since          = "1.0"
+source         = "(MKT §6 L226); SEAM-16 §6.1, INV-EXT-18, INV-EXT-29; SEAM-20 §3.6, §3.24"
+
+# WP-D1-07 task 7 slice 2 (XO GO, 8 November 2026): answered by `nv-stx-plugin dev --serve` when a served worker
+# crashed or broke its session (stopped, then replaced), and raised by nv-stx-storage when a put.admit gate answers it.
+# Kind per SEAM-16 §6.1 (worker death on a gate, SEAM-20 §3.24); never a pass.
+[[code]]
+name           = "EXT_WORKER_CRASHED"
+ordinal        = 8
+kind           = "gate_indeterminate"
+retry          = "after_change"
+retry_allowed  = ["after_change"]
+effect         = "none"
+message_id     = "ext.worker_crashed"
+message        = "A plugin worker failed while answering and was replaced."
+status         = "active"
+since          = "1.0"
+source         = "(MKT §6 L226); SEAM-16 §6.1, INV-EXT-18, INV-EXT-29; SEAM-20 §3.24"

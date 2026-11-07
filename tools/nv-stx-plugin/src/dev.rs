@@ -372,14 +372,19 @@ fn serve_session(exe: &Path, mut stream: std::os::unix::net::UnixStream) {
         }
     };
     match local_dev::launch(exe, &scratch) {
-        // WP-D1-07 task 7: a worker that crashed or timed out is replaced by a fresh one from the same executable
-        // before the session's next dispatch, so one bad hook never wedges the session
-        Ok(mut worker) => match local_dev::serve_dev_gate(&mut stream, &mut worker, || {
-            local_dev::launch(exe, &scratch)
-        }) {
-            Ok(end) => eprintln!("nv-stx-plugin dev --serve: session ended: {end:?}"),
-            Err(e) => eprintln!("nv-stx-plugin dev --serve: session failed: {e:?}"),
-        },
+        // WP-D1-07 task 7: a worker that crashed or timed out is replaced by a fresh one before the session's next
+        // dispatch, so one bad hook never wedges the session; the replacement runs only if the executable's bytes are
+        // still the release this session's HELLO pinned (checked on the descriptor it executes, before the spawn)
+        Ok(mut worker) => {
+            let pinned = worker.digest();
+            let served = local_dev::serve_dev_gate(&mut stream, &mut worker, || {
+                local_dev::launch_pinned(exe, &scratch, Some(pinned))
+            });
+            match served {
+                Ok(end) => eprintln!("nv-stx-plugin dev --serve: session ended: {end:?}"),
+                Err(e) => eprintln!("nv-stx-plugin dev --serve: session failed: {e:?}"),
+            }
+        }
         Err(e) => eprintln!("nv-stx-plugin dev --serve: session worker failed to launch: {e:?}"),
     }
     let _ = std::fs::remove_dir_all(&scratch);

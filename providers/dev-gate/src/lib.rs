@@ -70,6 +70,16 @@ impl DevGate {
     }
 }
 
+/// The gate failure a provider's status is: a served worker's missed deadline or crash keeps its registered cause;
+/// every other status (a refused relaunch included) is unavailable. Never a pass.
+fn status_error(status: Option<nv_stx_errors::ErrorCode>) -> ExtError {
+    match status {
+        Some(c) if c == nv_stx_errors::ext::EXT_HOOK_TIMEOUT => ExtError::HookTimeout,
+        Some(c) if c == nv_stx_errors::ext::EXT_WORKER_CRASHED => ExtError::WorkerCrashed,
+        _ => ExtError::ProviderUnavailable,
+    }
+}
+
 /// The gate failure a channel error is: an absent socket is a missing provider, everything else unavailable.
 fn gate_error(e: &ChannelError) -> ExtError {
     match e {
@@ -165,8 +175,9 @@ impl DevGate {
         // the provider offers exactly one family, so the negotiated family is index 0
         match session.dispatch(0, hook.code(), body, deadline, &ids) {
             Ok(reply) if reply.status_code().is_none() => Ok(reply.body),
-            // SEAM-16 INV-EXT-18: a provider status (its worker failed, timed out or died) is a gate failure
-            Ok(_) => Err(ExtError::ProviderUnavailable),
+            // SEAM-16 INV-EXT-18: a provider status is a gate failure, typed when it names how the worker failed
+            // (WP-D1-07 task 7); the session stays usable, since the provider answered
+            Ok(reply) => Err(status_error(reply.status_code())),
             Err(e) => {
                 // SEAM-16 INV-EXT-80: a failed or timed-out session is never reused
                 *held = None;
