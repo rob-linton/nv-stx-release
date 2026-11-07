@@ -111,6 +111,10 @@ pub struct Config {
     /// The object bytes (`--content`): PUT writes them, GET and the read-back expect them. `Random` is the T1
     /// workload; `Compressible` is T2-delta's.
     pub content: gen_data::Content,
+    /// Whether a `Populate` reads its objects back (`true`, the default). `false` (`--no-populate-readback`, populate
+    /// only; RDMA R4 ruling (c), 7 November 2026) credits a population on its PUT answers alone: nothing measured
+    /// rests on it, because every later GET checks each object's SHA-256 against the generated content.
+    pub populate_readback: bool,
 }
 
 /// One window's figures.
@@ -633,7 +637,7 @@ pub async fn run(t: Target, cfg: Config) -> Result<Report, String> {
 
     // read-back for PUT and Populate: every acknowledged object at ≤ 64 MiB, else a seeded 10 % sample of ≥ 64
     let mut withdrawn: BTreeMap<u64, Refusal> = BTreeMap::new();
-    if matches!(cfg.mode, Mode::Put | Mode::Populate) {
+    if cfg.mode == Mode::Put || (cfg.mode == Mode::Populate && cfg.populate_readback) {
         let acked: Vec<u64> = ops
             .iter()
             .filter(|o| o.outcome.is_ok())
@@ -834,6 +838,7 @@ mod tests {
             windows: 2,
             window: 250 * MS,
             content: gen_data::Content::Random,
+            populate_readback: true,
         }
     }
 

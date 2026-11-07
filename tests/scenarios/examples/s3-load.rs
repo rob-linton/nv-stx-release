@@ -93,7 +93,8 @@ fn usage(e: &str) -> ExitCode {
         "s3-load: {e}\nusage: s3-load --connect <ip:port> --host <name> --ca <pem> --creds <0600 file> --bucket <b> \
          --mode put|get|populate --size <bytes> [--objects N] [--concurrency N] [--seed N] [--warmup-s S] \
          [--windows N] [--window-s S] [--limit N] [--region R] [--health-path P] \
-         [--health-probe head|canary] [--content random|compressible:<ratio>] --out <jsonl>"
+         [--health-probe head|canary] [--content random|compressible:<ratio>] [--no-populate-readback] \
+         --out <jsonl>"
     );
     ExitCode::from(2)
 }
@@ -152,7 +153,12 @@ fn main() -> ExitCode {
                 .map(|v| v.parse::<Content>().map_err(|e| format!("--content: {e}")))
                 .transpose()?
                 .unwrap_or_default(),
+            // a flag, not a value: present means no read-back, and only a populate may skip it
+            populate_readback: !a.iter().any(|x| x == "--no-populate-readback"),
         };
+        if !c.populate_readback && c.mode != Mode::Populate {
+            return Err("--no-populate-readback is for --mode populate only".into());
+        }
         Ok((
             t,
             c,

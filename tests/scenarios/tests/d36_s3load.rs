@@ -109,6 +109,7 @@ fn cfg(mode: Mode, objects: u64, limit: Option<u64>, concurrency: usize) -> Conf
         windows: 1,
         window: Duration::from_secs(1),
         content: Content::Random,
+        populate_readback: true,
     }
 }
 
@@ -524,4 +525,34 @@ fn timed_windows_discard_the_warm_up_and_split_by_completion_time() {
         "warm-up {} ops, first completion {first} ms",
         r.warmup_ops
     );
+}
+
+/// RDMA R4 ruling (c): `populate_readback: false` (`--no-populate-readback`) credits a population on its PUT answers
+/// alone and sends no read-back GET; nothing is lost, because every later GET checks each object's SHA-256. PRESERVE:
+/// 4 populated objects, 0 read back, and the GETs over them are credited. DENY: the same population with a byte that
+/// the server flips on its 2nd GET is still refused there as a digest mismatch, so an unverified population can never
+/// stand in for correct bytes.
+#[test]
+fn a_population_without_read_back_is_still_checked_by_every_get() {
+    let b = bed(Faults {
+        flip_get: Some(2),
+        ..Faults::default()
+    });
+    let mut pc = cfg(Mode::Populate, 4, None, 2);
+    pc.populate_readback = false;
+    let pop = b.rt.block_on(driver::run(b.target.clone(), pc)).unwrap();
+    assert_eq!(
+        (
+            pop.total.credited_objects,
+            pop.readback_checked,
+            pop.product_failure
+        ),
+        (4, 0, false)
+    );
+    assert_eq!(b.stats.gets.load(Ordering::Relaxed), 0, "no read-back GET");
+    let r =
+        b.rt.block_on(driver::run(b.target.clone(), cfg(Mode::Get, 4, Some(5), 1)))
+            .unwrap();
+    assert_eq!(r.total.credited_objects, 4);
+    assert_eq!(r.total.refused.get("digest-mismatch"), Some(&1));
 }

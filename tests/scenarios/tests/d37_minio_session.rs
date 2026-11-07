@@ -2771,10 +2771,18 @@ fn deny_a_half_or_misplaced_n_rdma_config() {
 /// unlike warp, never creates its bucket. Without it every PUT is reset and every GET is 404.
 #[test]
 fn preserve_s3load_on_minio_creates_the_bucket_after_every_start() {
-    let b = Bed::new("s3load-mc", json!({"s3load": true}));
+    // a PUT tier and a GET tier: the GET tier populates, then reads
+    let tiers = json!([
+        {"name": "t1", "op": "put", "sizes": [1048576], "concurrency": [4], "window_s": 1, "windows": 2, "warmup_s": 0},
+        {"name": "t2", "op": "get", "sizes": [1048576], "concurrency": [4], "window_s": 1, "windows": 2, "warmup_s": 0}
+    ]);
+    let b = Bed::new(
+        "s3load-mc",
+        json!({"s3load": true, "config": {"tiers": tiers}}),
+    );
     let o = b.run();
     assert_eq!(o.status.code(), Some(0), "{}", text(&o));
-    let (mut need_mb, mut loads, mut starts) = (false, 0, 0);
+    let (mut need_mb, mut loads, mut starts, mut pops) = (false, 0, 0, 0);
     for c in b.calls() {
         let argv: Vec<String> = c["argv"]
             .as_array()
@@ -2796,8 +2804,23 @@ fn preserve_s3load_on_minio_creates_the_bucket_after_every_start() {
                 "s3-load ran after a MinIO start with no mc mb: {argv:?}"
             );
             loads += 1;
+            // RDMA R4 ruling (c): a population is written at c >= 32 with no read-back; a timed window keeps it
+            let val = |f: &str| {
+                argv.iter()
+                    .position(|a| a == f)
+                    .map(|i| argv[i + 1].clone())
+            };
+            let skip = argv.iter().any(|a| a == "--no-populate-readback");
+            if val("--mode").as_deref() == Some("populate") {
+                let conc: u32 = val("--concurrency").unwrap().parse().unwrap();
+                assert!(skip && conc >= 32, "populate: {argv:?}");
+                pops += 1;
+            } else {
+                assert!(!skip, "a timed window keeps its read-back: {argv:?}");
+            }
         }
     }
+    assert!(pops > 0, "a GET tier populated: {loads} runs");
     assert!(
         loads > 0 && starts > 1,
         "MinIO starts {starts}, s3-load runs {loads}"
