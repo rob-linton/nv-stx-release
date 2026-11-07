@@ -6,7 +6,8 @@
 //! * [`svc_uri_of`] reads the one identity URI of a leaf certificate through `webpki`; no ASN.1 is parsed here.
 //! * [`VerifiedLeaf::verify`] verifies a `svc`/`meta` chain (§3.15 checks 1 and 2) and then reads its identity URI
 //!   (the parse half of check 3). Comparing the domain and cluster with the caller's own is the caller's (check 3's
-//!   second half); [`require_dev`] is that comparison for development peers (INV-ID-17).
+//!   second half); [`VerifiedLeaf::require_domain`] is that comparison against the caller's own domain and cluster, and
+//!   [`require_dev`] the one for development peers (INV-ID-17).
 //!
 //! **Case.** RFC 5234 §2.3 makes quoted ABNF literals case-insensitive. This codec matches every literal of the §3.12
 //! grammar (`nvstx://`, `prod`, `dev-`, `/node/`, `/role/`, `/q/`, `/admission/` and the role names) exactly as
@@ -364,6 +365,25 @@ impl VerifiedLeaf {
     /// The identity URI's trust domain.
     pub fn trust_domain(&self) -> &str {
         self.uri.trust_domain()
+    }
+
+    /// The comparison half of §3.15 check 3: the leaf's trust domain and cluster are the verifier's own
+    /// (`expected_domain`, `expected_cluster`). A production verifier passes `prod`, so every `dev-*` leaf is refused;
+    /// a development verifier passes its own `dev-<id>`, so a leaf of another development domain is refused too.
+    ///
+    /// # Errors
+    /// `ID_TRUST_DOMAIN_MISMATCH` when either differs.
+    pub fn require_domain(
+        &self,
+        expected_domain: &str,
+        expected_cluster: ClusterId,
+    ) -> Result<(), IdCode> {
+        // SEAM-13 INV-ID-17: a credential of another trust domain (dev in prod, prod in dev, or another dev domain) is
+        // refused before any role or admission check
+        if self.uri.trust_domain() != expected_domain || self.uri.cluster() != expected_cluster {
+            return Err(IdCode::TrustDomainMismatch);
+        }
+        Ok(())
     }
 }
 

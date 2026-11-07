@@ -150,6 +150,11 @@ impl DevCard {
     }
 }
 
+/// The development root's store of the card under `dir`: `dev/identity`, as under the agent's state root.
+pub(crate) fn dev_identity(dir: &Path) -> PathBuf {
+    dir.join("dev").join("identity")
+}
+
 /// The card under `dir` (`journal/`, `keys/`): activated with its first floors at the first call, reopened after.
 pub(crate) fn dev_card(dir: &Path, dedicated_card: bool) -> DevCard {
     fs::create_dir_all(dir).unwrap();
@@ -180,6 +185,7 @@ pub(crate) fn dev_card(dir: &Path, dedicated_card: bool) -> DevCard {
             NODE,
             dedicated_card,
             1_793_491_200_000,
+            dev_identity(dir),
         )
         .unwrap(),
     );
@@ -571,4 +577,230 @@ fn the_view_projects_the_mode_record() {
     let json = serde_json::to_value(&v).unwrap();
     assert_eq!(json["mode"], "development");
     assert_eq!(json["development_epoch"], "2");
+    // the read-only projection (SEAM-17 §3.18.3) has no development-root field, so the view carries none
+    assert!(
+        json.as_object()
+            .unwrap()
+            .keys()
+            .all(|k| !k.contains("root") && !k.contains("trust_domain"))
+    );
+}
+
+/// The root files of the card under `dir`, sorted.
+fn root_files(dir: &Path) -> Vec<String> {
+    let mut v: Vec<String> = fs::read_dir(dev_identity(dir))
+        .map(|r| {
+            r.map(|e| e.unwrap().file_name().into_string().unwrap())
+                .collect()
+        })
+        .unwrap_or_default();
+    v.sort();
+    v
+}
+
+/// One `dev-*` leaf from the root `dev_root()` hands out, through a real proof of possession (SEAM-13 OD-ID-17 ruling
+/// Q3); returns the leaf's trust domain read back through the §3.15 verifier.
+fn issue_through_the_gate(c: &DevCard) -> String {
+    use aws_lc_rs::rand::SystemRandom;
+    use aws_lc_rs::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair};
+    use nv_stx_identity::cert::IssueTime;
+    use nv_stx_identity::cert::dev_root::pop_message;
+    use nv_stx_identity::names::{LeafUsage, VerifiedLeaf};
+    use nv_stx_types::ServiceRole;
+    use nv_stx_types::id::NodeId;
+
+    let root = c.dev.dev_root().unwrap();
+    let rng = SystemRandom::new();
+    let doc = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
+    let key = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, doc.as_ref()).unwrap();
+    let node = NodeId::from_bytes(NODE).unwrap();
+    let nonce = root.nonce().unwrap();
+    let msg = pop_message(root.trust_domain(), &node, ServiceRole::Storage, &nonce);
+    let pop = key.sign(&rng, &msg).unwrap();
+    let now = 1_793_491_200;
+    let leaf = root
+        .issue(
+            key.public_key().as_ref(),
+            pop.as_ref(),
+            &node,
+            ServiceRole::Storage,
+            &nonce,
+            IssueTime(now),
+        )
+        .unwrap();
+    let v = VerifiedLeaf::verify(
+        &[leaf.cert_der],
+        &[root.certificate()],
+        rustls::pki_types::UnixTime::since_unix_epoch(std::time::Duration::from_secs(now)),
+        LeafUsage::ClientAuth,
+    )
+    .unwrap();
+    v.trust_domain().to_owned()
+}
+
+/// SEAM-13 OD-ID-17 (c), rulings Q1-Q2 (S1.8 task 5): no root before the first enable (DENY: `dev_root` refuses
+/// outside `Development`); the enable creates it after its durable batch (0700 store, 0600 files) and it issues a
+/// `dev-<id>` leaf (PRESERVE); a restart in `Development` reloads the same root (same domain and fingerprint).
+#[test]
+fn the_root_is_created_at_enable_and_reloaded_at_restart() {
+    let d = tmp("root-enable");
+    let (domain, fingerprint) = {
+        let c = dev_card(&d.0, true);
+        assert_eq!(c.dev.dev_root().err(), Some(RootRefusal::NotInDevelopment));
+        assert!(
+            root_files(&d.0).is_empty(),
+            "no root before the first enable"
+        );
+        c.dev.enable(ROOT, &request(Some("area"))).unwrap();
+        assert_eq!(root_files(&d.0), ["root.der", "root.meta", "root.p8"]);
+        use std::os::unix::fs::PermissionsExt;
+        let dir = dev_identity(&d.0);
+        assert_eq!(
+            fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        for f in root_files(&d.0) {
+            assert_eq!(
+                fs::metadata(dir.join(&f)).unwrap().permissions().mode() & 0o777,
+                0o600,
+                "{f}"
+            );
+        }
+        let root = c.dev.dev_root().unwrap();
+        assert!(nv_stx_identity::names::is_dev_trust_domain(
+            root.trust_domain()
+        ));
+        assert_eq!(issue_through_the_gate(&c), root.trust_domain());
+        (root.trust_domain().to_owned(), root.fingerprint_sha256())
+    };
+    let c = dev_card(&d.0, true);
+    assert_eq!(c.dev.state(), state(NodeMode::Development, 2));
+    let root = c.dev.dev_root().unwrap();
+    assert_eq!(
+        (root.trust_domain(), root.fingerprint_sha256()),
+        (domain.as_str(), fingerprint),
+        "a restart reloads the same root"
+    );
+    assert_eq!(issue_through_the_gate(&c), domain);
+}
+
+/// SEAM-13 OD-ID-17 ruling Q1 (S1.8 task 5): disable destroys the root in its sequence, before `ProductionIneligible`:
+/// the key files are gone, `dev_root` refuses, and a restart in `ProductionIneligible` has no root. A re-entry gets a
+/// new root with a new trust domain (ruling Q2).
+#[test]
+fn disable_destroys_the_root_and_a_restart_has_none() {
+    let d = tmp("root-disable");
+    let first = {
+        let c = dev_card(&d.0, true);
+        c.dev.enable(ROOT, &request(Some("area"))).unwrap();
+        let first = c.dev.dev_root().unwrap().trust_domain().to_owned();
+        assert_eq!(
+            c.dev.disable(ROOT, "done").unwrap(),
+            state(NodeMode::ProductionIneligible, 3)
+        );
+        assert!(root_files(&d.0).is_empty(), "the key files are gone");
+        assert_eq!(c.dev.dev_root().err(), Some(RootRefusal::NotInDevelopment));
+        first
+    };
+    let c = dev_card(&d.0, true);
+    assert_eq!(c.dev.state(), state(NodeMode::ProductionIneligible, 3));
+    assert_eq!(c.dev.dev_root().err(), Some(RootRefusal::NotInDevelopment));
+    assert!(root_files(&d.0).is_empty());
+    c.dev.enable(ROOT, &request(Some("area"))).unwrap();
+    let second = c.dev.dev_root().unwrap().trust_domain().to_owned();
+    assert_ne!(second, first, "a re-entry gets a new domain");
+}
+
+/// Ruling Q1 ordering: the root is destroyed before `ProductionIneligible` is persisted. A disable whose second batch
+/// fails leaves the node in `Disabling` with the root already gone (DENY: no issuance); the restart's resumed sequence
+/// destroys again idempotently and reaches `ProductionIneligible` (PRESERVE).
+#[test]
+fn the_root_is_gone_before_production_ineligible() {
+    let d = tmp("root-order");
+    {
+        let c = dev_card(&d.0, true);
+        c.dev.enable(ROOT, &request(Some("area"))).unwrap();
+        c.journal.lock().unwrap().local_only_ok = Some(1);
+        assert!(c.dev.disable(ROOT, "done").is_err());
+        assert_eq!(c.dev.state(), state(NodeMode::Disabling, 3));
+        assert!(
+            root_files(&d.0).is_empty(),
+            "destroyed before the second batch"
+        );
+        assert_eq!(c.dev.dev_root().err(), Some(RootRefusal::NotInDevelopment));
+    }
+    let c = dev_card(&d.0, true);
+    assert_eq!(c.dev.state(), state(NodeMode::ProductionIneligible, 3));
+    assert!(root_files(&d.0).is_empty());
+}
+
+/// Ruling "a missing or corrupt root in Development is a typed error that keeps the node in Development and refuses
+/// issuance" (S1.8 task 5): a damaged root is `Fault(Corrupt)`, a removed one `Fault(Missing)`; the node stays in
+/// `Development` with the development policy; disable still completes (PRESERVE).
+#[test]
+fn a_damaged_root_in_development_is_a_fault_that_keeps_development() {
+    let d = tmp("root-fault");
+    {
+        let c = dev_card(&d.0, true);
+        c.dev.enable(ROOT, &request(Some("area"))).unwrap();
+    }
+    fs::write(dev_identity(&d.0).join("root.der"), b"damaged").unwrap();
+    {
+        let c = dev_card(&d.0, true);
+        assert_eq!(c.dev.state(), state(NodeMode::Development, 2));
+        assert_eq!(
+            c.dev.state().admission(),
+            AdmissionMode::Development {
+                epoch: NonZeroU64::new(2).unwrap()
+            }
+        );
+        assert_eq!(
+            c.dev.dev_root().err(),
+            Some(RootRefusal::Fault(RootFault::Corrupt))
+        );
+    }
+    for f in root_files(&d.0) {
+        fs::remove_file(dev_identity(&d.0).join(f)).unwrap();
+    }
+    let c = dev_card(&d.0, true);
+    assert_eq!(c.dev.state(), state(NodeMode::Development, 2));
+    assert_eq!(
+        c.dev.dev_root().err(),
+        Some(RootRefusal::Fault(RootFault::Missing))
+    );
+    assert_eq!(
+        c.dev.disable(ROOT, "done").unwrap(),
+        state(NodeMode::ProductionIneligible, 3)
+    );
+}
+
+/// A root that cannot be created at enable (the store path is not a directory): the durable transition stands
+/// (`Development`, never rolled back) with `Fault(Unavailable)`; a disable then cannot destroy the store and stays in
+/// `Disabling` (`MGT_LOCAL_PERSIST_FAILED`, fail closed: production policy); once the path is cleared a restart resumes
+/// and reaches `ProductionIneligible`.
+#[test]
+fn a_root_that_cannot_be_created_is_a_fault_and_disable_fails_closed() {
+    let d = tmp("root-create-fails");
+    {
+        let c = dev_card(&d.0, true);
+        fs::create_dir_all(d.0.join("dev")).unwrap();
+        fs::write(dev_identity(&d.0), b"not a directory").unwrap();
+        assert_eq!(
+            c.dev.enable(ROOT, &request(Some("area"))).unwrap(),
+            state(NodeMode::Development, 2)
+        );
+        assert_eq!(
+            c.dev.dev_root().err(),
+            Some(RootRefusal::Fault(RootFault::Unavailable))
+        );
+        assert_eq!(
+            c.dev.disable(ROOT, "done"),
+            Err(Refused::Code(mgt::MGT_LOCAL_PERSIST_FAILED))
+        );
+        assert_eq!(c.dev.state(), state(NodeMode::Disabling, 3));
+        assert_eq!(c.dev.state().admission(), AdmissionMode::Production);
+    }
+    fs::remove_file(dev_identity(&d.0)).unwrap();
+    let c = dev_card(&d.0, true);
+    assert_eq!(c.dev.state(), state(NodeMode::ProductionIneligible, 3));
 }

@@ -16,6 +16,9 @@
 //! Since SEAM-13 0.23 it also holds the service-chain check of §3.15 check 1 for the bed's Unix-domain sessions
 //! (§3.15a "Symmetric bed checks"): [`verify_chain_to_bundle`] verifies a peer's HELLO `service_cert_chain` to the
 //! anchors of a trust-bundle PEM ([`trust_anchors`]) through `rustls-webpki`, with no first-party ASN.1 parsing.
+//!
+//! [`dev_root`] is the development root of SEAM-13 OD-ID-17 (c): a card-local CA created at development-mode entry
+//! that issues `dev-<id>` leaves against a proof of possession of a bare P-256 key, with no CSR (INV-ID-32 unchanged).
 
 use core::fmt;
 use std::net::IpAddr;
@@ -42,6 +45,9 @@ use nv_stx_types::id::{ConsoleId, NodeId};
 /// The bed's scratch PKI (test tooling; feature `bed-test-pki`, enabled only from `[dev-dependencies]`).
 #[cfg(feature = "bed-test-pki")]
 pub mod bed_pki;
+
+/// The development root (SEAM-13 OD-ID-17 (c)): product code, no feature gate.
+pub mod dev_root;
 
 /// Certificate-signature algorithms a service chain may use: ECDSA P-256 and P-384 on aws-lc-rs only, as the KMS
 /// profile lists them (`tls.rs`).
