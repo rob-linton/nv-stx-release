@@ -169,6 +169,12 @@ pub(crate) enum Tweak {
     /// The `TenantMirror` guard is answered `Absent`: bytes SEAM-03's encoder refuses to write, built from its prost
     /// mirror here, as a broken broker would send them.
     TenantMirrorAbsent,
+    /// (D37 item C (b) step 2; #1151 review MED-3) This one read is refused with the code, as CP-019 refuses a read
+    /// naming a guard key it has no record of (`MD_GUARD_KEY_UNKNOWN`, a stale bucket hint).
+    Refuse(ErrorCode),
+    /// (D37 item C (b) step 2) The `Credential(c)` guard is answered at this generation (a revoked or disabled
+    /// credential has moved past the evidence's).
+    CredentialGeneration(u64),
 }
 
 /// The validity bound of every grant the double answers (1 January 2100).
@@ -637,6 +643,19 @@ impl Double {
             .filter(|(i, _)| *i == index)
             .map(|(_, t)| *t)
             .collect();
+        if let Some(code) = tweaks.iter().find_map(|t| match t {
+            Tweak::Refuse(c) => Some(*c),
+            _ => None,
+        }) {
+            return failed(code);
+        }
+        let credential_generation = tweaks
+            .iter()
+            .find_map(|t| match t {
+                Tweak::CredentialGeneration(g) => Some(*g),
+                _ => None,
+            })
+            .unwrap_or(self.credential_generation);
         let golden_req = wire::decode_read_policy_state(&md_golden("read-policy-state"))
             .expect("golden request");
         let base =
@@ -706,7 +725,7 @@ impl Double {
                 let g = match k {
                     PolicyGuardKey::NsPolicy { .. } => generation.get(),
                     PolicyGuardKey::BucketPolicy { .. } => bucket_policy.unwrap_or(1),
-                    PolicyGuardKey::Credential { .. } => self.credential_generation,
+                    PolicyGuardKey::Credential { .. } => credential_generation,
                     PolicyGuardKey::PrincipalMirror { .. } => self.mirror_generation,
                     _ => 1,
                 };

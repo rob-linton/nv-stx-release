@@ -17,7 +17,9 @@
 //!
 //! Provider spans (WP-D0-11 (S1.11), EX-D0-11 "trace context storage → CP-019/CP-014"): the Dispatch line carries its
 //! own random `span_id`, and after it come one child line per provider call class the Dispatch made, named by the
-//! storage call site that enters the provider: `cp019.view` (the exec authority's snapshot read), `cp019.resolve` (the
+//! storage call site that enters the provider: `cp019.view` (the exec authority's snapshot read), `cp019.guards` (the
+//! carried guard pairs re-read in that snapshot, for an unresolved GET and a PutObject; B3 and #1159), `exec.admit`
+//! (admission, SEAM-14 §3.15 steps 1-7; not a provider call, timed for the PUT split of D37 item C), `cp019.resolve` (the
 //! GET's version resolve and plan), `cp019.publish` (the PUT's publication commit), `cp014.read` (pool reads),
 //! `cp014.write` (pool writes), `cp014.release` (the PUT's stream release) and `cp019.commit_part` (a part's commit). A child's `parent_span_id` is the
 //! Dispatch's `span_id`, and its trace and request IDs are the Dispatch's. A class's calls fold into one line:

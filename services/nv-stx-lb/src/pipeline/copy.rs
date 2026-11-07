@@ -386,6 +386,7 @@ impl<C: MonotonicClock> Pipeline<C> {
             key: None,
             // the relay writes no response head for a copy
             close: false,
+            before_accepted: None,
         };
         // Per SEAM-05 INV-IO-29 (§3.16 "a quarantined/pending source cannot be a COPY source"), a released object version,
         // else NoSuchKey or 403, before a read capability exists

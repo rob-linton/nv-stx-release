@@ -1140,16 +1140,20 @@ impl<C: MonotonicClock> Pipeline<C> {
                         Err(e) => fail(e, Stage::Relay),
                     };
                 }
+                // D37 item C (b) step 2: whether storage refused a PutObject at step 6, before `Accepted`
+                let before_accepted = std::sync::atomic::AtomicBool::new(false);
+                let key_provider = body_key
+                    .as_ref()
+                    .map(|k| k as &dyn nv_stx_s3::sigv4::SigningKeyProvider);
                 let r = relay::Relay {
                     p: &p,
                     ev,
                     decided: &decided,
                     authority: &authority,
                     header: &header,
-                    key: body_key
-                        .as_ref()
-                        .map(|k| k as &dyn nv_stx_s3::sigv4::SigningKeyProvider),
+                    key: key_provider,
                     close: !keep_alive || last,
+                    before_accepted: Some(&before_accepted),
                 };
                 // 8b. A HEAD is answered from metadata alone (no EXEC session needed)
                 let answered = if p.op() == S3OperationId::HeadObject {
@@ -1172,9 +1176,18 @@ impl<C: MonotonicClock> Pipeline<C> {
                 };
                 // SEAM-14 INV-AUZ-29: a decision made from the cache whose ResolveRead found the policy moved is made
                 // once more on a fresh read; the request is refused only if that decision refuses (nothing was written:
-                // a relay that wrote a head answers `Streamed`, never `Err`)
+                // a relay that wrote a head answers `Streamed`, never `Err`). A PutObject likewise when storage step 6
+                // refused it stale before `Accepted` (#1159): no body byte read, no 100 sent; a stale refusal after
+                // `Accepted` (the publication re-run) never sets the flag and stays the answer
+                let moved = |e: &S3Error| match p.op() {
+                    S3OperationId::PutObject => {
+                        e.error().code() == auz::AUZ_STALE_GENERATION
+                            && before_accepted.load(std::sync::atomic::Ordering::Relaxed)
+                    }
+                    _ => e.error().code() == auz::AUZ_POLICY_CHANGED,
+                };
                 let answered = match answered {
-                    Err(e) if from_cache && e.error().code() == auz::AUZ_POLICY_CHANGED => {
+                    Err(e) if from_cache && moved(&e) => {
                         let again = Redecide {
                             parts: &parts,
                             p: &p,
@@ -1182,6 +1195,7 @@ impl<C: MonotonicClock> Pipeline<C> {
                             header: &header,
                             bucket,
                             close: !keep_alive || last,
+                            key: key_provider,
                         };
                         match Box::pin(self.redecide(again, body)).await {
                             Ok(a) => Ok(a),
@@ -1223,9 +1237,11 @@ impl<C: MonotonicClock> Pipeline<C> {
         }
     }
 
-    /// A GetObject or HeadObject decided again after its cached decision's ResolveRead found the policy moved
-    /// (SEAM-14 INV-AUZ-29, D37 policy cache): the entry is dropped, read #2 is read afresh and kept, and the decision,
-    /// the authority and the relay are made once more. Any refusal on the way is the request's answer, at its stage.
+    /// A GetObject or HeadObject decided again after its cached decision's ResolveRead found the policy moved, or a
+    /// PutObject after storage step 6 refused its cached decision stale before `Accepted` (SEAM-14 INV-AUZ-29, D37
+    /// policy cache): the entry is dropped, read #2 is read afresh and kept, and the decision, the authority and the
+    /// relay are made once more (a PUT with its body key; its body is still unread). Any refusal on the way is the
+    /// request's answer, at its stage: the redecided relay carries no flag, so a second stale refusal is final.
     async fn redecide<R: AsyncBufRead + AsyncWrite + Unpin>(
         &self,
         a: Redecide<'_, '_>,
@@ -1254,8 +1270,9 @@ impl<C: MonotonicClock> Pipeline<C> {
             decided: &decided,
             authority: &authority,
             header: a.header,
-            key: None,
+            key: a.key,
             close: a.close,
+            before_accepted: None,
         };
         let relayed = if a.p.op() == S3OperationId::HeadObject {
             self.head(r).await.map(relay::Relayed::Response)
@@ -1308,4 +1325,6 @@ struct Redecide<'r, 'p> {
     header: &'r MetaHeader,
     bucket: &'r [u8],
     close: bool,
+    /// A PutObject's body key (the grant pinned to the request), `None` for a GetObject or HeadObject.
+    key: Option<&'r dyn nv_stx_s3::sigv4::SigningKeyProvider>,
 }

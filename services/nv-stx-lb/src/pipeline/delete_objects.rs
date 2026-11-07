@@ -227,6 +227,7 @@ impl<C: MonotonicClock> Pipeline<C> {
             header: &header,
             key: None,
             close: false,
+            before_accepted: None,
         };
         // the same path as `DELETE /{bucket}/{key}`: an absent key, a current delete marker and a key removed between
         // the resolution and the commit are all deleted (§3.14: idempotent)
