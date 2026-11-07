@@ -5,12 +5,9 @@
 
 use std::process::Command;
 
-fn run_dir() -> std::path::PathBuf {
-    let d = std::env::temp_dir().join(format!(
-        "nvstx-node-opt-in-{}-{}",
-        std::process::id(),
-        line!()
-    ));
+fn run_dir(tag: &str) -> std::path::PathBuf {
+    // one directory per test: the tests run in parallel
+    let d = std::env::temp_dir().join(format!("nvstx-node-opt-in-{}-{tag}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
     d
@@ -18,7 +15,7 @@ fn run_dir() -> std::path::PathBuf {
 
 #[test]
 fn the_node_refuses_to_start_without_the_opt_in() {
-    let d = run_dir();
+    let d = run_dir("deny");
     // configs that do not exist: a start would fail later, but the refusal must come first and touch nothing
     for extra in [&[][..], &["--opt-in", "yes"][..]] {
         let out = Command::new(env!("CARGO_BIN_EXE_nv-stx-node"))
@@ -48,7 +45,7 @@ fn the_node_refuses_to_start_without_the_opt_in() {
 fn the_opt_in_passes_the_gate() {
     // ALLOW: with the opt-in the node gets past the gate and fails only later (storage cannot read a missing
     // config), so the exit is the software status, not usage
-    let d = run_dir();
+    let d = run_dir("allow");
     let out = Command::new(env!("CARGO_BIN_EXE_nv-stx-node"))
         .args([
             "--lb-config",
