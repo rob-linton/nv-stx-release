@@ -23,6 +23,15 @@ use crate::cbor::{
 /// A `PING` / `PONG` body is exactly 8 opaque bytes, echoed (§3.9.2).
 pub const PING_BODY_LEN: usize = 8;
 
+/// §3.8 channel route: its last segment, after `/v1/system/registered-devices/{device_id}` (both ends name it).
+pub const CHANNEL_SUFFIX: &str = "/channel";
+/// §3.8 request and response content type of the channel route.
+pub const CHANNEL_CONTENT_TYPE: &str = "application/vnd.nv-stx.channel.v1";
+/// §3.8 request header: the card's binding generation (redundant with HELLO key 8).
+pub const BINDING_GENERATION_HEADER: &str = "nv-stx-binding-generation";
+/// §3.8 request header: the card's credential generation (redundant with HELLO key 9).
+pub const CREDENTIAL_GENERATION_HEADER: &str = "nv-stx-credential-generation";
+
 /// The longest `SESSION_ERROR` detail, in bytes (§3.9.2 `detail tstr ≤ 256`).
 pub const MAX_DETAIL: usize = 256;
 

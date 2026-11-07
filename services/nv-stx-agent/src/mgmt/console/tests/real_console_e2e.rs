@@ -226,8 +226,18 @@ impl RealConsole {
 
     /// Stops `serve` and starts it again over the same state directory and port (a console restart).
     fn restart(&mut self) {
+        self.stop();
+        self.serve_again();
+    }
+
+    /// Stops `serve` (the process dies; its connections drop).
+    fn stop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+    }
+
+    /// Starts `serve` again over the same state directory and port, after [`Self::stop`].
+    fn serve_again(&mut self) {
         self.child = Self::spawn_serve(&self.dir, self.port);
         self.wait_serving();
     }
@@ -392,6 +402,52 @@ const E2E: PollTiming = PollTiming {
     grace: Duration::from_secs(600),
 };
 
+/// The e2e channel backoff (S1.9 C1b-2): 100 ms doubling to 500 ms, so a restart is reconnected within a second.
+const E2E_CHANNEL: ChannelTiming = ChannelTiming {
+    backoff_base: Duration::from_millis(100),
+    backoff_cap: Duration::from_millis(500),
+};
+
+/// The console's view of `node`'s channel (R-C8): `channel.state` of its registered-devices item.
+fn console_channel(console: &RealConsole, token: &str, node: &NodeId) -> String {
+    let (st, body) = console.registered_device(token, node);
+    assert_eq!(st, 200, "registered device: {body}");
+    json(&body)["channel"]["state"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no channel.state in {body}"))
+        .to_owned()
+}
+
+/// Waits up to 30 s for `cond`.
+fn wait_for(what: &str, console: &RealConsole, mut cond: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !cond() {
+        assert!(
+            Instant::now() < deadline,
+            "{what}: not reached in 30 s; console log: {}",
+            console.log()
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Register, approve `observe` with the card's fingerprint, and wait for the card to activate: the binding ID.
+fn activate_on(card: &RealCard, console: &RealConsole, last: u8) -> String {
+    let (st, out) = card.register(
+        KEY,
+        &register_body(&console.url(), &console.anchor_sha256()),
+    );
+    assert_eq!(st, 202, "{out}\nconsole log: {}", console.log());
+    let v = json(&out);
+    let binding_id = v["binding_id"].as_str().unwrap().to_owned();
+    let token = console.admin_token();
+    let dz = console.dz_of(&token, v["user_code"].as_str().unwrap());
+    let (st, body) = console.approve(&token, &dz, &card.fingerprint(last), &["observe"]);
+    assert_eq!(st, 200, "approve: {body}");
+    wait_state(card, &binding_id, BindingState::Active, console);
+    binding_id
+}
+
 /// Waits up to 30 s for the card's latest `0x8021` of `binding_id` to be `state`.
 fn wait_state(card: &RealCard, binding_id: &str, state: BindingState, console: &RealConsole) {
     let deadline = Instant::now() + Duration::from_secs(30);
@@ -429,8 +485,9 @@ fn real_card_timed(d: &Path, last: u8, timing: PollTiming) -> RealCard {
     }));
     let j: Arc<Mutex<dyn Journal>> = fj.clone();
     let keys = keys_in(d);
-    let console =
-        open_console(&j, &keys, Arc::new(FixedEpoch(KEY_EPOCH)), WALL_MS, timing).unwrap();
+    let console = open_console(&j, &keys, Arc::new(FixedEpoch(KEY_EPOCH)), WALL_MS, timing)
+        .unwrap()
+        .with_channel_timing(E2E_CHANNEL);
     let host = Arc::new(
         ClaimHost::open(j, node(last), WALL_MS)
             .unwrap()
@@ -865,7 +922,17 @@ fn register_then_admin_approves_then_the_card_activates() {
     assert_eq!(view["enrollment"]["state"], "consumed", "{view}");
     assert_eq!(view["console_identity"], NAME, "{view}");
 
-    // polling stopped: nothing more reaches the console or the journal
+    // S1.9 C1b-2 ALLOW (R-C6, R-C8, R-C9): the activated binding's channel connects to the real console, over the
+    // card's management credential and pin; both views say so
+    wait_for("the card's channel view connected", &console, || {
+        card_view(&card, &binding_id)["channel"] == "connected"
+    });
+    wait_for("the console's channel view connected", &console, || {
+        console_channel(&console, &token, &node(0x34)) == "connected"
+    });
+
+    // polling stopped: nothing more reaches the console or the journal (the channel's first HELLO pinned the binding
+    // ID in the console's store above, so the store is now quiet)
     let n = card.record_types().len();
     let store = console.store_bytes();
     std::thread::sleep(Duration::from_millis(1200));
@@ -975,7 +1042,8 @@ fn resume_after_restart_activates_once() {
             later,
             E2E,
         )
-        .unwrap(),
+        .unwrap()
+        .with_channel_timing(E2E_CHANNEL),
     );
     resumed.resume();
     wait_state(&card, &binding_id, BindingState::Active, &console);
@@ -990,8 +1058,15 @@ fn resume_after_restart_activates_once() {
     let (st, body) = console.registered_device(&token, &node(0x36));
     assert_eq!(st, 200, "{body}");
     assert_eq!(json(&body)["credential_generation"], 1, "{body}");
+    // S1.9 C1b-2: the activation opened the channel, whose first HELLO pinned the binding ID in the console's store;
+    // then this agent exits (its channel with it)
+    wait_for("the console's channel view connected", &console, || {
+        console_channel(&console, &token, &node(0x36)) == "connected"
+    });
+    resumed.stop_channel();
 
-    // a third start: the claim is consumed
+    // a third start: the claim is consumed (its channel dials the active binding: no store write, the binding ID is
+    // already the record's)
     let n = card.record_types().len();
     let store = console.store_bytes();
     let third = Arc::new(
@@ -1002,7 +1077,8 @@ fn resume_after_restart_activates_once() {
             later + 60_000,
             E2E,
         )
-        .unwrap(),
+        .unwrap()
+        .with_channel_timing(E2E_CHANNEL),
     );
     third.resume();
     assert_eq!(
@@ -1013,4 +1089,132 @@ fn resume_after_restart_activates_once() {
     std::thread::sleep(Duration::from_millis(1200));
     assert_eq!(card.record_types().len(), n);
     assert_eq!(console.store_bytes(), store);
+    // the start path (S1.9 C1b-2): the third agent's channel connected to the active binding at start
+    wait_for("the third agent's channel view connected", &console, || {
+        third
+            .view(&binding_id)
+            .is_ok_and(|v| v.channel == "connected")
+    });
+    wait_for("the console's channel view connected", &console, || {
+        console_channel(&console, &token, &node(0x36)) == "connected"
+    });
+}
+
+/// S1.9 C1b-2, R-C7 across a console restart: the card's channel is up on both views; the console process stops, and
+/// the card's view goes `disconnected`; a console serving again over the same state directory and port (its
+/// device-management CA re-issued, same key) is redialled within the injected backoff (100 ms doubling to 500 ms),
+/// and both views show `connected` again.
+#[test]
+fn the_channel_goes_down_with_the_console_and_reconnects_after_its_restart() {
+    let mut console = RealConsole::start("chan-restart");
+    let d = tmp("real-chan-restart");
+    let card = real_card_timed(&d.0, 0x37, E2E);
+    let binding_id = activate_on(&card, &console, 0x37);
+    let token = console.admin_token();
+    wait_for("the card's channel view connected", &console, || {
+        card_view(&card, &binding_id)["channel"] == "connected"
+    });
+    wait_for("the console's channel view connected", &console, || {
+        console_channel(&console, &token, &node(0x37)) == "connected"
+    });
+
+    console.stop();
+    wait_for("the card's channel view disconnected", &console, || {
+        card_view(&card, &binding_id)["channel"] == "disconnected"
+    });
+
+    console.serve_again();
+    let token = console.admin_token();
+    wait_for(
+        "the card's channel view connected after the restart",
+        &console,
+        || card_view(&card, &binding_id)["channel"] == "connected",
+    );
+    wait_for(
+        "the console's channel view connected after the restart",
+        &console,
+        || console_channel(&console, &token, &node(0x37)) == "connected",
+    );
+}
+
+/// S1.9 C1b-2 DENY (keys, R-C9), paired with its own ALLOW: the active binding first connects to the real console; the
+/// card then stops, and the same binding is journalled again with another console pin (one anchor byte flipped). A
+/// restarted agent dials it at start and its TLS handshake is refused by the pin (`ID_CERT_CHAIN_INVALID`) on every
+/// attempt: for 3 s of injected backoff the card's view stays `disconnected` and the console's view never `connected`.
+/// Same console, same credential, same binding: only the pin differs.
+#[test]
+fn a_binding_whose_pin_does_not_match_the_console_never_connects() {
+    let console = RealConsole::start("chan-pin");
+    let d = tmp("real-chan-pin");
+    let card = real_card_timed(&d.0, 0x38, E2E);
+    let binding_id = activate_on(&card, &console, 0x38);
+    let token = console.admin_token();
+    // ALLOW: the right pin connects
+    wait_for("the card's channel view connected", &console, || {
+        card_view(&card, &binding_id)["channel"] == "connected"
+    });
+    wait_for("the console's channel view connected", &console, || {
+        console_channel(&console, &token, &node(0x38)) == "connected"
+    });
+    card.host.console.as_ref().unwrap().stop_channel();
+    wait_for("the console's channel view disconnected", &console, || {
+        console_channel(&console, &token, &node(0x38)) == "disconnected"
+    });
+
+    // the same active binding under another pin, as its latest 0x8021
+    let mut b = latest_binding(&card, &binding_id);
+    let TrustRef::CaSha256(mut anchor) = b.console_pin.trust else {
+        panic!("a pinned anchor");
+    };
+    anchor[0] ^= 0xff;
+    b.console_pin.trust = TrustRef::CaSha256(anchor);
+    card.journal
+        .lock()
+        .unwrap()
+        .append_batch(&[(
+            BINDING_RECORD_TYPE,
+            PAYLOAD_VERSION,
+            binding::encode_binding(&b).unwrap(),
+        )])
+        .unwrap();
+    let dynj: Arc<Mutex<dyn Journal>> = card.journal.clone();
+    let restarted = Arc::new(
+        open_console(
+            &dynj,
+            &card.keys,
+            Arc::new(FixedEpoch(KEY_EPOCH)),
+            WALL_MS + 60_000,
+            QUIET,
+        )
+        .unwrap()
+        .with_channel_timing(E2E_CHANNEL),
+    );
+    restarted.resume();
+
+    // DENY: never connected on either side, across several backoff rounds
+    let until = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < until {
+        let Ok(v) = restarted.view(&binding_id) else {
+            panic!("the restarted card's view");
+        };
+        assert_eq!(v.channel, "disconnected", "the card's channel view");
+        assert_eq!(
+            console_channel(&console, &token, &node(0x38)),
+            "disconnected",
+            "the console's channel view"
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    // it did dial, and the pin refused the handshake
+    let (bound, running, last) = restarted.channel_probe().expect("a channel task");
+    assert_eq!(bound.to_text(), binding_id);
+    assert!(running, "the channel task keeps retrying");
+    assert_eq!(
+        last,
+        Some(console_channel::Close::Tls(
+            nv_stx_errors::id::ID_CERT_CHAIN_INVALID
+        )),
+        "console log: {}",
+        console.log()
+    );
 }

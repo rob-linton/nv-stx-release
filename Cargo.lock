@@ -1993,6 +1993,9 @@ name = "nv-stx-agent"
 version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
+ "bytes",
+ "h2",
+ "http",
  "nv-stx-admission",
  "nv-stx-auth",
  "nv-stx-config",
