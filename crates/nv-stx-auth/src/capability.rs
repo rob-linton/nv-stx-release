@@ -24,14 +24,12 @@ use nv_stx_types::canon::{Reader, StructCode};
 #[cfg(feature = "mint")]
 use nv_stx_types::context::CapabilityBinding;
 use nv_stx_types::context::{
-    AdmissionRef, CapabilityBindingClaim, ExtensionContext, OperationCode,
+    AdmissionRef, BoundGeneration, CapabilityBindingClaim, ExtensionContext, OperationCode,
 };
 use nv_stx_types::error::DomainError;
 use nv_stx_types::generation::{ExecutionGeneration, PolicyGeneration};
 use nv_stx_types::handle::ByteRange;
-use nv_stx_types::id::{
-    AdmissionId, BucketId, InternalGenerationId, NodeId, PrincipalId, ScopedCapabilityId,
-};
+use nv_stx_types::id::{AdmissionId, BucketId, NodeId, PrincipalId, ScopedCapabilityId};
 use nv_stx_types::scope::NamespaceScope;
 use nv_stx_types::topology::{InstanceRef, ServiceInstanceRef};
 use nv_stx_types::version::ObjectIdentity;
@@ -609,7 +607,14 @@ fn decode_body(r: &mut Reader<'_>, kind: CapKind) -> Result<CapBodyClaim, AuthEr
     if r.struct_header(body_code()?).map_err(dm)? != 1 {
         return Err(invalid());
     }
-    let binding = CapabilityBindingClaim::decode(r).map_err(dm)?;
+    // SEAM-14 INV-AUZ-68: only an ObjectRead body may name the current version unresolved; every other kind refuses
+    // the all-zero generation at decode
+    let binding = if kind == CapKind::ObjectRead {
+        CapabilityBindingClaim::decode_object_read(r)
+    } else {
+        CapabilityBindingClaim::decode(r)
+    }
+    .map_err(dm)?;
     let principal = PrincipalId::decode(r).map_err(dm)?;
     let guard_digest = r.array::<16>().map_err(dm)?;
     let admission = AdmissionRef::decode(r).map_err(dm)?;
@@ -658,8 +663,10 @@ pub struct HolderContext<'a> {
 pub struct RequestFacts<'a> {
     /// Tenant, namespace, bucket and exact key.
     pub object: &'a ObjectIdentity,
-    /// The internal generation.
-    pub generation: InternalGenerationId,
+    /// The internal generation the request names, or [`BoundGeneration::UnresolvedCurrent`] for a read of the current
+    /// version the holder resolves itself (B3). Step 5 compares it by equality: an unresolved claim admits only an
+    /// unresolved request, and a resolved claim only its own generation.
+    pub generation: BoundGeneration,
     /// The byte range the request touches.
     pub range: ByteRange,
     /// The operation.
@@ -1441,7 +1448,7 @@ mod stage_pass {
             },
             &RequestFacts {
                 object: &object,
-                generation: tid(4),
+                generation: BoundGeneration::Resolved(tid(4)),
                 range: ByteRange::new(0, 512).unwrap(),
                 operation: OperationCode(op),
                 ops,

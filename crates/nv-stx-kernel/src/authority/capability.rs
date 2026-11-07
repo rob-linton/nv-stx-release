@@ -454,17 +454,30 @@ fn check(req: &IssueRequest<'_>) -> Result<(u32, CapabilityBinding), Refused> {
     let fence = ctx.fencing().writer.map(|w| w.fencing_counter);
     // K6: the binding; every scope field from the context, the worker from the holder
     // SEAM-05 INV-IO-30: the token carries the full MVP §9 L613 scope, built here and never handed out
-    let binding = CapabilityBinding::new(
-        &SEAL,
-        version,
-        req.range,
-        ctx.operation(),
-        req.holder.service,
-        fence,
-        req.provider_profile,
-        req.plugin_binding,
-        ctx.policy_generation(),
-    );
+    let binding = match version {
+        Bound::Version(version) => CapabilityBinding::new(
+            &SEAL,
+            version,
+            req.range,
+            ctx.operation(),
+            req.holder.service,
+            fence,
+            req.provider_profile,
+            req.plugin_binding,
+            ctx.policy_generation(),
+        ),
+        Bound::UnresolvedCurrent(object) => CapabilityBinding::new_unresolved_read(
+            &SEAL,
+            object,
+            req.range,
+            ctx.operation(),
+            req.holder.service,
+            fence,
+            req.provider_profile,
+            req.plugin_binding,
+            ctx.policy_generation(),
+        ),
+    };
     Ok((ttl_ms, binding))
 }
 
@@ -717,11 +730,14 @@ fn accepted_for(
     Ok(())
 }
 
+/// What a binding names: an exact version, or (B3) an `ObjectRead` GET of the current version the holder resolves.
+enum Bound {
+    Version(ObjectVersionIdentity),
+    UnresolvedCurrent(ObjectIdentity),
+}
+
 /// K1: the object and version come only from the context.
-fn object_version(
-    req: &IssueRequest<'_>,
-    row: &IssueRow,
-) -> Result<ObjectVersionIdentity, Refused> {
+fn object_version(req: &IssueRequest<'_>, row: &IssueRow) -> Result<Bound, Refused> {
     let ctx = req.ctx;
     let Some(target) = ctx.object() else {
         return Err(refused("K1", "the context names no object"));
@@ -744,7 +760,7 @@ fn object_version(
             // none (`Current`, resolved to the current version). The holder keeps a `Current` DELETE from creating a
             // marker: storage refuses a key DELETE on any bucket that is not unversioned, and commits only while the
             // head's current generation is the bound one, so the token never deletes more than that one version
-            Ok(version.clone())
+            Ok(Bound::Version(version.clone()))
         }
         TargetForm::Unresolved => {
             let ObjectTarget::Unresolved { key, .. } = target else {
@@ -761,7 +777,7 @@ fn object_version(
             };
             // SEAM-14 INV-AUZ-68: tenant, namespace, bucket and key are the context's; only the generation is the
             // caller's, and its freshness is INV-AUZ-64's at the caller (CT-AUZ-66)
-            Ok(ObjectVersionIdentity::new(
+            Ok(Bound::Version(ObjectVersionIdentity::new(
                 &SEAL,
                 ObjectIdentity {
                     bucket: BucketScope {
@@ -771,7 +787,7 @@ fn object_version(
                     key: key.clone(),
                 },
                 generation,
-            ))
+            )))
         }
     }
 }
@@ -779,14 +795,19 @@ fn object_version(
 /// K1 for a GET whose context is still unresolved: the caller resolved `Current` through C2 `ResolveRead` and names
 /// the generation it will read (`IssueRequest::read_generation`); the token binds that exact version, so storage reads
 /// one generation and never another (SEAM-05 INV-IO-28). Only `ObjectRead` at `Current` qualifies.
+///
+/// B3: an `ObjectRead` GET at `Current` with no `read_generation` binds the current version unresolved
+/// ([`CapabilityBinding::new_unresolved_read`]); storage resolves it once in its own snapshot, pins that generation for
+/// the whole response and reports it in `HeadConfirm.internal_generation`. A named version, a HEAD and every other
+/// kind still need a resolved generation.
 fn read_from_unresolved(
     req: &IssueRequest<'_>,
     row: &IssueRow,
     target: &ObjectTarget,
-) -> Result<ObjectVersionIdentity, Refused> {
+) -> Result<Bound, Refused> {
     let ctx = req.ctx;
     let Some(generation) = req.read_generation else {
-        return Err(refused("K1", "a resolved kind from an unresolved context"));
+        return unresolved_current_read(req, row, target);
     };
     // SEAM-14 OD-AUZ-34: (XO ruling R2) a `Current` DELETE binds the resolved generation as a GET does; storage commits
     // it only while the head's current generation is that one, on an unversioned bucket
@@ -808,7 +829,7 @@ fn read_from_unresolved(
     };
     // SEAM-14 INV-AUZ-68: tenant, namespace, bucket and key are the context's; only the resolved generation is the
     // caller's, read through C2 ResolveRead under the same authority
-    Ok(ObjectVersionIdentity::new(
+    Ok(Bound::Version(ObjectVersionIdentity::new(
         &SEAL,
         ObjectIdentity {
             bucket: BucketScope {
@@ -818,5 +839,40 @@ fn read_from_unresolved(
             key: key.clone(),
         },
         generation,
-    ))
+    )))
+}
+
+/// B3, K1: an unresolved `Current` GET binds no generation. Only `ObjectRead` with the context's operation `GetObject`
+/// at `Current` qualifies; anything else without a generation is refused as before.
+fn unresolved_current_read(
+    req: &IssueRequest<'_>,
+    row: &IssueRow,
+    target: &ObjectTarget,
+) -> Result<Bound, Refused> {
+    let ctx = req.ctx;
+    // SEAM-14 INV-AUZ-68: the unbound form is an ObjectRead GET only; a HEAD, a DELETE or any other kind without a
+    // generation is refused (the zero generation is refused at decode in every other kind, SEAM-02 INV-DM-32)
+    if row.kind != CapKind::ObjectRead || ctx.operation() != op::GET_OBJECT {
+        return Err(refused("K1", "a resolved kind from an unresolved context"));
+    }
+    // SEAM-05 INV-IO-28: a GET naming a versionId always binds its generation; only `Current` is left unbound
+    let ObjectTarget::Unresolved {
+        key,
+        selector: PublicVersionSelector::Current,
+    } = target
+    else {
+        return Err(refused("K1", "an unresolved read of a named version"));
+    };
+    let Some(bucket) = ctx.bucket() else {
+        return Err(refused("K1", "the context names no bucket"));
+    };
+    // SEAM-14 INV-AUZ-68: tenant, namespace, bucket and key are the context's, so the unbound token reads only the
+    // current version of this one key: no permission wider than the per-key GET the decision allowed
+    Ok(Bound::UnresolvedCurrent(ObjectIdentity {
+        bucket: BucketScope {
+            ns: *ctx.scope(),
+            bucket: bucket.bucket,
+        },
+        key: key.clone(),
+    }))
 }

@@ -190,8 +190,24 @@ message DeleteTarget {
 message ReadTarget {
   bytes bucket = 1;                           // 16-byte BucketId
   bytes key = 2;                              // ObjectKey, 1..=1024 bytes, exactly as signed (INV-RPC-20)
-  bytes generation = 3;                       // 16-byte InternalGenerationId, resolved before the capability (§3.8)
-  ByteRange range = 4;                        // absent = the whole object
+  bytes generation = 3;                       // 16-byte InternalGenerationId, resolved before the capability (§3.8);
+                                              // empty (B3) = an unresolved read of the current version, resolved by
+                                              // the worker in the snapshot it admits from
+  oneof span {                                // both absent = the whole object
+    ByteRange range = 4;                      // an absolute range (a resolved read)
+    RangeSpec range_spec = 5;                 // B3: the S3 Range as sent, resolved by the worker against the length
+  }
+  bytes if_match = 6;                         // B3: an If-Match ETag, <= 64 bytes; checked by the worker before
+                                              // Accepted (IO_PRECONDITION_FAILED, 412); empty = none
+  reserved 7, 8, 9;                           // B3: if_none_match, if_modified_since_ms, if_unmodified_since_ms
+}
+
+// B3: one S3 byte range before resolution: `first` with an optional inclusive `last` (open to the end without it), or
+// `suffix_len` alone (the last n bytes). Any other combination is refused as malformed (never 416).
+message RangeSpec {
+  optional uint64 first = 1;
+  optional uint64 last = 2;
+  optional uint64 suffix_len = 3;
 }
 
 message PutTarget {
@@ -359,11 +375,16 @@ message Accepted {
 }
 
 // GET: the version the worker will serve; the LB sends HTTP headers only when it matches the resolved head (§3.13).
+// B3: for an unresolved read the LB adopts this head and renders the response from it before the first window.
 message HeadConfirm {
   bytes internal_generation = 1;              // 16-byte InternalGenerationId; equals the dispatched generation
   uint64 length = 2;                          // logical length
   bytes representation = 3;                   // SEAM-02 representation tag DM-CBE, <= 64 bytes
   bytes etag = 4;                             // 1..=64 bytes
+  bytes public_version = 5;                   // B3: 16-byte PublicVersionId; empty = the null version
+  uint64 last_modified_ms = 6;                // B3: the version's commit time, Unix ms
+  string content_type = 7;                    // B3: <= 1024 bytes, as LbReadPlan.content_type
+  ByteRange served = 8;                       // B3: the bytes the worker serves; absent = the whole object
 }
 
 message PayloadChannelToken {

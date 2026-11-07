@@ -211,6 +211,12 @@ def render():
         "token-principal-create-b=" + bucket_token(ns=NS_B, op=OP_CREATE_PRINCIPAL, create_principal=True).hex(),
         "token-principal-create-a-principal-other="
         + bucket_token(op=OP_CREATE_PRINCIPAL, create_principal=True, principal=PRINCIPAL_OTHER).hex(),
+        # B3 (SEAM-02 §3.13): A's ObjectRead GET of the current version, unresolved (all-zero generation), range
+        # [0, 2^64 - 1); and an ObjectDelete token carrying the same zero generation, which every non-ObjectRead decoder
+        # refuses
+        "token-get-a-unresolved=" + token(generation=bytes(16), rng=(0, 2**64 - 1)).hex(),
+        "token-delete-a-unresolved=" + token(kind="ObjectDelete", ops=OPS["DELETE"], op=OP_DELETE,
+                                             generation=bytes(16)).hex(),
     ]
     return "\n".join(lines) + "\n"
 

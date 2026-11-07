@@ -2908,6 +2908,46 @@ fn ct_s3_50_an_owner_get_reaching_from_s3_is_503_not_ready_with_no_context_minte
     );
 }
 
+/// B3 (SEAM-20 INV-ERR-06, nv-stx's SEAM-08 amendment): an unresolved GET's miss comes from the worker as
+/// `IO_NOT_FOUND` (absent key, foreign key and current delete marker alike), where the lb's own ResolveRead miss was
+/// `ERR_CONCEALED_NOT_FOUND`. The relay renders the worker's miss with [`relay::unresolved_get_code`], so the client
+/// gets byte for byte the concealed NoSuchKey it got before (the two codes' messages differ, so the mapping is needed).
+#[test]
+fn b3_the_workers_miss_renders_as_the_concealed_miss() {
+    let dir = directory(NAME);
+    let ep = dir.lookup(NAME).expect("the fixture endpoint");
+    let adapter = Cp021Adapter::new(ArtifactDigest([7; 32]), NonZeroU64::MIN);
+    let request_id = mint();
+    let ctx = ConnectionContext {
+        sni_host: NAME.as_bytes(),
+        endpoint_alias: ep.alias.as_bytes(),
+        endpoint: ep.binding,
+        signing_region: &ep.region,
+        state: ep.state,
+        transport: TransportFacts { resumed: false },
+        source: SourceAddr::V4([127, 0, 0, 1], 40_000),
+        request_id,
+    };
+    let head = signed("GET", "/own/k", &[]);
+    let p = adapter.parse_head(&ctx, &head).expect("parsed");
+    let target = ErrorTarget::for_request(&p);
+    let render = |c| adapter.render_error(&S3Error::code(c), target, &request_id);
+    let worker = render(super::relay::unresolved_get_code(
+        nv_stx_errors::io::IO_NOT_FOUND,
+    ));
+    let lb = render(nv_stx_errors::err::ERR_CONCEALED_NOT_FOUND);
+    // every other refusal passes through as the worker raised it
+    assert_eq!(
+        super::relay::unresolved_get_code(nv_stx_errors::io::IO_PRECONDITION_FAILED),
+        nv_stx_errors::io::IO_PRECONDITION_FAILED
+    );
+    assert_eq!(worker.status, 404);
+    assert_eq!(
+        (worker.status, &worker.headers, &worker.body),
+        (lb.status, &lb.headers, &lb.body)
+    );
+}
+
 /// CP-021's own rendering of `S3_SIGNATURE_MISMATCH` for `head` (the answer #701's authentication stage gives a bad
 /// signature: `fail(e, Stage::Authn)` over `parse_head`'s request), as an [`Answer`] for [`masked`].
 fn signature_mismatch_reference(head: &[u8]) -> Answer {

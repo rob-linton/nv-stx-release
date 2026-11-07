@@ -51,7 +51,7 @@ use nv_stx_rpc::permit::PermitKey;
 use nv_stx_rpc::proto;
 use nv_stx_rpc::proto::exec as px;
 use nv_stx_rpc::status::RpcStatus;
-use nv_stx_types::context::{ContextClaim, ObjectTarget, RequestContext};
+use nv_stx_types::context::{BoundGeneration, ContextClaim, ObjectTarget, RequestContext};
 use nv_stx_types::generation::{ExecutionGeneration, FencingCounter};
 use nv_stx_types::handle::ByteRange;
 use nv_stx_types::id::{
@@ -163,6 +163,11 @@ pub(crate) trait ExecAuthority: LiveAuthority + Send + Sync {
         scope: &NamespaceScope,
         bucket: BucketId,
     ) -> Result<[u8; 16], ReadFailed>;
+    /// B3: whether the guard pairs the token's decision bound are current, where this authority re-read them (an
+    /// unresolved GET, whose lb made no `ResolveRead`); `Ok(true)` where no re-read is owed.
+    fn guards_live(&self) -> Result<bool, ReadFailed> {
+        Ok(true)
+    }
     /// The current SEAM-06 writer fence of the key, if one is held.
     fn writer_fence(
         &self,
@@ -426,10 +431,11 @@ pub(crate) struct Admitted {
 /// The target an admitted `Dispatch` names, by kind (D9-3 plan §4).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum AdmittedTarget {
-    /// A GET of `ReadTarget.generation`.
+    /// A GET of `ReadTarget.generation`, or (B3) of the current version, which the worker resolves once in its held
+    /// snapshot and pins for the whole response.
     Read {
-        /// The generation read.
-        generation: InternalGenerationId,
+        /// The generation read, or `UnresolvedCurrent`.
+        generation: BoundGeneration,
     },
     /// A PUT. `generation` is the decoded `PutTarget.generation`, the lb-minted one the token was checked against: the
     /// only source the publication reads, never the token's own value (SEAM-05 INV-IO-54).
@@ -908,10 +914,18 @@ pub(crate) fn admit(
         .ok_or_else(structure)?;
     let key = ObjectKey::from_wire_bytes(key_wire).map_err(|_| structure())?;
     // SEAM-08 INV-RPC-37: for a PUT this is `PutTarget.generation`, which validate_target refused when absent, short
-    // or all zeros
-    let generation = id16(generation_wire)
-        .and_then(|g| InternalGenerationId::from_bytes(g).ok())
-        .ok_or_else(structure)?;
+    // or all zeros. B3: a Read target with no generation reads the current version, which this worker resolves once
+    // in its own snapshot (validate_target admits the empty generation only on a Read)
+    let unresolved = kind == TargetKind::Read && generation_wire.is_empty();
+    let named = if unresolved {
+        BoundGeneration::UnresolvedCurrent
+    } else {
+        BoundGeneration::Resolved(
+            id16(generation_wire)
+                .and_then(|g| InternalGenerationId::from_bytes(g).ok())
+                .ok_or_else(structure)?,
+        )
+    };
     let object = ObjectIdentity {
         bucket: BucketScope { ns: scope, bucket },
         key,
@@ -920,8 +934,11 @@ pub(crate) fn admit(
     // bound. A PUT: [0, declared length), which the token's range must contain
     // A DELETE reads and writes no byte: [0, 0), within any range its token binds from 0
     // A multipart Create or Abort reads and writes no byte either, nor does a Complete (its parts' bytes are staged)
+    // B3: an unresolved GET's length is not known until it resolves, so it asks for the whole object; only a token
+    // bound to [0, u64::MAX) admits it, and the range served is cut from the resolved length (SEAM-14 INV-AUZ-68)
     let range = match (declared_len, target_range) {
         _ if delete || upload || complete => ByteRange::new(0, 0),
+        _ if unresolved => ByteRange::new(0, u64::MAX),
         (Some(len), _) => ByteRange::new(0, len),
         (None, Some(r)) => ByteRange::new(r.start, r.end_exclusive),
         (None, None) => claim.authorized_range,
@@ -947,7 +964,7 @@ pub(crate) fn admit(
     // SEAM-14 INV-AUZ-64: step 5 compares PutTarget.generation, never the token's
     let facts = RequestFacts {
         object: &object,
-        generation,
+        generation: named,
         range,
         operation: claim.operation,
         ops,
@@ -1028,7 +1045,10 @@ pub(crate) fn admit(
         capability_id: *cap.header().capability_id.as_bytes(),
         bucket: *bucket.as_bytes(),
         key: key_wire.clone(),
-        generation: *generation.as_bytes(),
+        generation: match named {
+            BoundGeneration::Resolved(g) => *g.as_bytes(),
+            BoundGeneration::UnresolvedCurrent => [0u8; 16],
+        },
         declared_len,
     };
     // an entry lives admission time + grant_ttl_ms until D9-4 binds it to its stream (SEAM-08 L1108: stream lifetime
@@ -1056,85 +1076,94 @@ pub(crate) fn admit(
     // w: SEAM-05 W1, a PUT's generation names no version yet. After rows 1, d, d2 and d3, so the read only touches the
     // authorized namespace's bucket; after row 2, so a duplicate of an admitted attempt attaches instead (plan §6.2).
     // W6's expected-absent E2 write stays the authoritative refusal
-    let target = match (
-        declared_len,
-        d.target.as_ref().and_then(|t| t.kind.as_ref()),
-    ) {
-        // the DELETE's own transaction checks the head still names `generation` (XO ruling R2)
-        _ if delete => AdmittedTarget::Delete { generation },
-        // PILOT multipart: no version is named, so no W1 read; the part's and the upload's own transactions check the
-        // upload record
-        (Some(declared_len), Some(px::target_identity::Kind::Part(t))) => {
-            let upload_id = id16(&t.upload_id)
-                .and_then(|u| UploadId::from_bytes(u).ok())
-                .ok_or_else(structure)?;
-            let part_number = u16::try_from(t.part_number).map_err(|_| structure())?;
-            AdmittedTarget::Part {
-                generation,
-                declared_len,
-                upload_id,
-                part_number,
-                checksum_alg: t.checksum_alg,
-            }
-        }
-        (None, Some(px::target_identity::Kind::Upload(t))) => {
-            let upload_id = id16(&t.upload_id)
-                .and_then(|u| UploadId::from_bytes(u).ok())
-                .ok_or_else(structure)?;
-            let op = match t.op {
-                px::UPLOAD_OP_CREATE => UploadOp::Create,
-                px::UPLOAD_OP_ABORT => UploadOp::Abort,
-                _ => return Err(structure()),
-            };
-            AdmittedTarget::Upload {
-                generation,
-                upload_id,
-                op,
-            }
-        }
-        // PILOT multipart S2: a Complete publishes a version under `generation`, so W1 runs exactly as a PUT's; the
-        // Complete's own transaction (E2 expected absent) stays the authoritative refusal
-        (None, Some(px::target_identity::Kind::Complete(t))) => {
-            let upload_id = id16(&t.upload_id)
-                .and_then(|u| UploadId::from_bytes(u).ok())
-                .ok_or_else(structure)?;
-            // SEAM-05 INV-IO-54: the token-bound generation names no committed version
-            match source.version_at(&scope, bucket, &object.key, generation) {
-                Ok(None) => {}
-                Ok(Some(_)) => return Err(generation_exists(&ctx, generation)),
-                Err(ReadFailed) => {
-                    return Err(refused(
-                        AdmitCheck::Generation,
-                        RpcStatus::AuthorityUnavailable,
-                        md::MD_AUTHORITY_UNAVAILABLE,
-                        false,
-                    ));
+    // B3: a Read keeps its bound generation, unresolved or not; every other target names one
+    let target = if kind == TargetKind::Read {
+        AdmittedTarget::Read { generation: named }
+    } else {
+        let BoundGeneration::Resolved(generation) = named else {
+            return Err(structure());
+        };
+        match (
+            declared_len,
+            d.target.as_ref().and_then(|t| t.kind.as_ref()),
+        ) {
+            // the DELETE's own transaction checks the head still names `generation` (XO ruling R2)
+            _ if delete => AdmittedTarget::Delete { generation },
+            // PILOT multipart: no version is named, so no W1 read; the part's and the upload's own transactions check the
+            // upload record
+            (Some(declared_len), Some(px::target_identity::Kind::Part(t))) => {
+                let upload_id = id16(&t.upload_id)
+                    .and_then(|u| UploadId::from_bytes(u).ok())
+                    .ok_or_else(structure)?;
+                let part_number = u16::try_from(t.part_number).map_err(|_| structure())?;
+                AdmittedTarget::Part {
+                    generation,
+                    declared_len,
+                    upload_id,
+                    part_number,
+                    checksum_alg: t.checksum_alg,
                 }
             }
-            AdmittedTarget::Complete {
-                generation,
-                upload_id,
-            }
-        }
-        (Some(declared_len), _) => {
-            match source.version_at(&scope, bucket, &object.key, generation) {
-                Ok(None) => {}
-                Ok(Some(_)) => return Err(generation_exists(&ctx, generation)),
-                Err(ReadFailed) => {
-                    return Err(refused(
-                        AdmitCheck::Generation,
-                        RpcStatus::AuthorityUnavailable,
-                        md::MD_AUTHORITY_UNAVAILABLE,
-                        false,
-                    ));
+            (None, Some(px::target_identity::Kind::Upload(t))) => {
+                let upload_id = id16(&t.upload_id)
+                    .and_then(|u| UploadId::from_bytes(u).ok())
+                    .ok_or_else(structure)?;
+                let op = match t.op {
+                    px::UPLOAD_OP_CREATE => UploadOp::Create,
+                    px::UPLOAD_OP_ABORT => UploadOp::Abort,
+                    _ => return Err(structure()),
+                };
+                AdmittedTarget::Upload {
+                    generation,
+                    upload_id,
+                    op,
                 }
             }
-            AdmittedTarget::Put {
-                generation,
-                declared_len,
+            // PILOT multipart S2: a Complete publishes a version under `generation`, so W1 runs exactly as a PUT's; the
+            // Complete's own transaction (E2 expected absent) stays the authoritative refusal
+            (None, Some(px::target_identity::Kind::Complete(t))) => {
+                let upload_id = id16(&t.upload_id)
+                    .and_then(|u| UploadId::from_bytes(u).ok())
+                    .ok_or_else(structure)?;
+                // SEAM-05 INV-IO-54: the token-bound generation names no committed version
+                match source.version_at(&scope, bucket, &object.key, generation) {
+                    Ok(None) => {}
+                    Ok(Some(_)) => return Err(generation_exists(&ctx, generation)),
+                    Err(ReadFailed) => {
+                        return Err(refused(
+                            AdmitCheck::Generation,
+                            RpcStatus::AuthorityUnavailable,
+                            md::MD_AUTHORITY_UNAVAILABLE,
+                            false,
+                        ));
+                    }
+                }
+                AdmittedTarget::Complete {
+                    generation,
+                    upload_id,
+                }
             }
+            (Some(declared_len), _) => {
+                match source.version_at(&scope, bucket, &object.key, generation) {
+                    Ok(None) => {}
+                    Ok(Some(_)) => return Err(generation_exists(&ctx, generation)),
+                    Err(ReadFailed) => {
+                        return Err(refused(
+                            AdmitCheck::Generation,
+                            RpcStatus::AuthorityUnavailable,
+                            md::MD_AUTHORITY_UNAVAILABLE,
+                            false,
+                        ));
+                    }
+                }
+                AdmittedTarget::Put {
+                    generation,
+                    declared_len,
+                }
+            }
+            // validate_envelope tied every other kind to its own target
+            (None, _) => return Err(structure()),
         }
-        (None, _) => AdmittedTarget::Read { generation },
     };
     // e: SEAM-08 INV-RPC-09, the grant is consumed last, so no refusal above spends one
     let grant = match d.credit.as_ref().and_then(|c| c.kind.as_ref()) {

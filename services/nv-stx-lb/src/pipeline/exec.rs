@@ -255,6 +255,10 @@ impl From<Vec<u8>> for Window {
     }
 }
 
+/// B3: renders the framed response head from the worker's `HeadConfirm`; `None` refuses the stream before any client
+/// byte.
+pub(crate) type HeadRender<'r> = dyn FnMut(&px::HeadConfirm) -> Option<Vec<u8>> + Send + 'r;
+
 /// Where a streamed GET's bytes go (D9-4d): the response head, then the body in order, always one window behind
 /// storage. A window is written only when the next one arrives, and the last only when storage's `Completed` is
 /// accepted ([`GetOut::finish`]), so a GET that fails late (a digest or a read error at the end of the object) never
@@ -264,6 +268,8 @@ pub(crate) struct GetOut<'w, W> {
     out: &'w mut W,
     /// The framed response head, until it is written.
     head: Option<Vec<u8>>,
+    /// B3: the head is rendered only from the worker's `HeadConfirm`; until then nothing has been written.
+    pending: bool,
     /// The newest window, not yet written.
     held: Option<Window>,
     /// Each write (the head and a window, or the flush) has this long: a client that stops reading is cut after it,
@@ -277,9 +283,27 @@ impl<'w, W: AsyncWrite + Unpin> GetOut<'w, W> {
         GetOut {
             out,
             head: Some(head),
+            pending: false,
             held: None,
             idle: BODY_IDLE,
         }
+    }
+
+    /// B3: a GET body for `out` whose head is set at `Accepted` ([`GetOut::set_head`]), from the worker's resolution.
+    pub(crate) fn pending(out: &'w mut W) -> Self {
+        GetOut {
+            out,
+            head: None,
+            pending: true,
+            held: None,
+            idle: BODY_IDLE,
+        }
+    }
+
+    /// B3: the framed head rendered from the worker's `HeadConfirm`, written before the first window.
+    fn set_head(&mut self, head: Vec<u8>) {
+        self.head = Some(head);
+        self.pending = false;
     }
 
     /// A `GetOut` whose writes each have `idle` (tests; the product's is [`BODY_IDLE`]).
@@ -288,6 +312,7 @@ impl<'w, W: AsyncWrite + Unpin> GetOut<'w, W> {
         GetOut {
             out,
             head: Some(head),
+            pending: false,
             held: None,
             idle,
         }
@@ -296,7 +321,7 @@ impl<'w, W: AsyncWrite + Unpin> GetOut<'w, W> {
     /// A byte of the response is on the connection: a failure now can render nothing, and the connection must be
     /// aborted short of the body's `Content-Length`.
     pub(crate) fn started(&self) -> bool {
-        self.head.is_none()
+        self.head.is_none() && !self.pending
     }
 
     /// The next window: the one held before it goes to the client.
@@ -924,11 +949,47 @@ impl ExecClient {
         expected: u64,
         out: &mut GetOut<'_, W>,
     ) -> Result<(), ExecFail> {
+        let op = Operation::read_range(h.scope.clone(), head, start, expected);
+        self.read_stream(h, parts, target, op, expected, None, out)
+            .await
+    }
+
+    /// B3: one GET of the current version that the worker resolves itself (one metadata snapshot per GET). `out` is
+    /// [`GetOut::pending`]; at `Accepted`, `render` turns the worker's `HeadConfirm` into the framed response head
+    /// (`None` refuses the stream before any client byte), and every window is then checked against that head and its
+    /// `served` range exactly as for a resolved GET.
+    pub(crate) async fn get_unresolved<W: AsyncWrite + Unpin>(
+        &self,
+        h: &MetaHeader,
+        parts: DispatchParts,
+        target: px::ReadTarget,
+        render: &mut HeadRender<'_>,
+        out: &mut GetOut<'_, W>,
+    ) -> Result<(), ExecFail> {
+        let op = Operation::read_unresolved(h.scope.clone());
+        // the length is the worker's to find: the reservation's estimate is unknown (no reader uses it)
+        self.read_stream(h, parts, target, op, 0, Some(render), out)
+            .await
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the dispatch's parts, the read operation, its estimate and head renderer, and the client's writer"
+    )]
+    async fn read_stream<W: AsyncWrite + Unpin>(
+        &self,
+        h: &MetaHeader,
+        parts: DispatchParts,
+        target: px::ReadTarget,
+        mut op: Operation,
+        est_bytes: u64,
+        mut render: Option<&mut HeadRender<'_>>,
+        out: &mut GetOut<'_, W>,
+    ) -> Result<(), ExecFail> {
         let held = self.slot(h, SlotWait::Stream).await?;
         let h = &held.header;
         let until = until(h.deadline);
-        let mut op = Operation::read_range(h.scope.clone(), head, start, expected);
-        let grant = self.reserve(h, &mut op, OP_CLASS_READ, expected).await?;
+        let grant = self.reserve(h, &mut op, OP_CLASS_READ, est_bytes).await?;
         let mut stream = Owned(
             self.dispatch(h, parts, px::target_identity::Kind::Read(target), grant)
                 .await?,
@@ -974,15 +1035,26 @@ impl ExecClient {
                         b.payload();
                     }
                     match e {
-                        px::stream_event::Event::Accepted(a) => match op.on_accepted(&a) {
-                            Ok(Step::HeadersMayBeSent) => body = true,
-                            Ok(Step::Cancel(..)) => {
-                                return Err(internal(
-                                    "storage confirmed another head than the one resolved",
-                                ));
+                        px::stream_event::Event::Accepted(a) => {
+                            match op.on_accepted(&a) {
+                                Ok(Step::HeadersMayBeSent) => {
+                                    // B3: the head comes from the worker's resolution, rendered before any window
+                                    if let Some(render) = render.as_mut() {
+                                        let framed = a.head.as_ref().and_then(&mut **render).ok_or_else(
+                                        || internal("the worker's HeadConfirm renders no response head"),
+                                    )?;
+                                        out.set_head(framed);
+                                    }
+                                    body = true;
+                                }
+                                Ok(Step::Cancel(..)) => {
+                                    return Err(internal(
+                                        "storage confirmed another head than the one resolved",
+                                    ));
+                                }
+                                _ => return Err(internal("an Accepted out of order")),
                             }
-                            _ => return Err(internal("an Accepted out of order")),
-                        },
+                        }
                         px::stream_event::Event::WindowPosted(w) => {
                             check_window(&w)?;
                             op.on_window_posted(&w).map_err(|_| {

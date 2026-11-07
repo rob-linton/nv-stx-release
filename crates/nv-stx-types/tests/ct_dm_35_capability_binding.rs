@@ -72,6 +72,13 @@ fn run(c: &Case) -> Result<Vec<u8>, DomainError> {
     }
     match c.typ.as_str() {
         "binding" => rt::<CapabilityBindingClaim>(&c.bytes),
+        // B3: the ObjectRead body decoder, the only one that admits the all-zero (unresolved Current) generation
+        "binding-object-read" => {
+            let mut r = nv_stx_types::canon::Reader::new(&c.bytes);
+            let v = CapabilityBindingClaim::decode_object_read(&mut r)?;
+            r.finish()?;
+            Ok(v.to_cbe_vec())
+        }
         "service-instance-ref" => rt::<ServiceInstanceRef>(&c.bytes),
         "instance-ref" => rt::<InstanceRef>(&c.bytes),
         "admission-ref" => rt::<AdmissionRef>(&c.bytes),
@@ -85,11 +92,11 @@ fn run(c: &Case) -> Result<Vec<u8>, DomainError> {
 #[test]
 fn ct_dm_35_vectors_cover_both_halves() {
     let c = cases();
-    assert_eq!(c.len(), 22);
-    assert_eq!(c.iter().filter(|c| c.expect == "ok").count(), 8);
+    assert_eq!(c.len(), 25);
+    assert_eq!(c.iter().filter(|c| c.expect == "ok").count(), 10);
     assert_eq!(
         c.iter().filter(|c| c.expect.starts_with("err=")).count(),
-        14
+        15
     );
 }
 
@@ -216,4 +223,37 @@ fn ct_dm_35_kernel_binding_encodes_to_the_reference_and_its_claim_matches() {
         !minimal
             .is_claimed_by(&CapabilityBindingClaim::from_cbe_slice(&full.to_cbe_vec()).unwrap())
     );
+
+    // B3 PRESERVE: the kernel's unresolved read binding encodes to the reference, and only the ObjectRead decoder reads
+    // its claim back, as UnresolvedCurrent
+    use nv_stx_types::context::BoundGeneration;
+    let object = minimal.object().clone();
+    let unresolved = CapabilityBinding::new_unresolved_read(
+        &seal,
+        object,
+        ByteRange::new(0, u64::MAX).unwrap(),
+        OperationCode(21),
+        worker,
+        None,
+        ProviderProfileGeneration::new(3).unwrap(),
+        None,
+        PolicyGeneration::new(9).unwrap(),
+    );
+    let bytes = unresolved.to_cbe_vec();
+    assert_eq!(bytes, reference("ok-binding-unresolved-read"));
+    let mut r = nv_stx_types::canon::Reader::new(&bytes);
+    let claim = CapabilityBindingClaim::decode_object_read(&mut r).unwrap();
+    assert_eq!(claim.generation, BoundGeneration::UnresolvedCurrent);
+    assert!(unresolved.is_claimed_by(&claim));
+    // B3 DENY (SEAM-02 INV-DM-32): every other decoder refuses the zero generation, and a resolved binding is never
+    // claimed by an unresolved claim (nor the reverse)
+    assert!(matches!(
+        CapabilityBindingClaim::from_cbe_slice(&bytes),
+        Err(DomainError::InvalidId)
+    ));
+    assert!(!minimal.is_claimed_by(&claim));
+    let mut resolved = claim.clone();
+    resolved.generation = BoundGeneration::Resolved(generation);
+    assert!(!unresolved.is_claimed_by(&resolved));
+    assert!(InternalGenerationId::from_bytes([0u8; 16]).is_err());
 }
