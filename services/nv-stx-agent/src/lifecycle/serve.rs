@@ -63,9 +63,11 @@ const WORKER_THREADS: NonZeroUsize = NonZeroUsize::MIN.saturating_add(1);
 /// Blocking threads: main + 2 workers + the watchdog + these stay far under the unit's `TasksMax=64`.
 const MAX_BLOCKING_THREADS: NonZeroUsize = NonZeroUsize::MIN.saturating_add(3);
 
-/// The `STATUS=` text after `READY=1`.
+/// The `STATUS=` text after `READY=1`. Its claim is checked against the documented routes, not this literal
+/// (`mgmt::session::tests::status_started_says_what_agent_mgmt_serves`): a malformed or oversized request is refused
+/// before authentication (400, 413 or a close), hence "well-formed".
 pub(crate) const STATUS_STARTED: &str = "agent.mgmt serving (local password login at POST /v1/auth/sessions; any \
-     other request without a session bearer is 401)";
+     other well-formed request without a valid session bearer is 401)";
 /// The test-only state-root flag (sealed feature `bed-probe-root`): the node identity's directory instead of
 /// `/var/lib/nv-stx/agent`.
 #[cfg(feature = "bed-probe-root")]

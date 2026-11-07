@@ -540,8 +540,8 @@ fn ready_then_watchdog_then_sigterm_stops_cleanly() {
     assert!(!status.contains("not yet implemented"), "{status}");
     assert!(
         status.starts_with(
-            "STATUS=agent.mgmt serving (local password login at POST /v1/auth/sessions; any other request without a \
-             session bearer is 401)"
+            "STATUS=agent.mgmt serving (local password login at POST /v1/auth/sessions; any other well-formed \
+             request without a valid session bearer is 401)"
         ),
         "{status}"
     );
