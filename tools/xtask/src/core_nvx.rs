@@ -92,6 +92,9 @@ fn entry_kind(bin: &str) -> &'static str {
     }
 }
 
+/// One packaged file: its `.nvx` path, mode and bytes.
+pub type PackFile = (String, FileMode, Vec<u8>);
+
 /// The unsigned manifest template and the files, in `.nvx` order.
 pub fn assemble(
     d: &[DistOutput; 3],
@@ -99,7 +102,7 @@ pub fn assemble(
     deb: &[u8],
     ids: &Identities,
     o: &NvxOpts,
-) -> Result<(ArtifactManifest, Vec<(String, FileMode, Vec<u8>)>)> {
+) -> Result<(ArtifactManifest, Vec<PackFile>)> {
     let recs: Vec<Value> = d
         .iter()
         .map(|x| {
