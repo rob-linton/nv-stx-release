@@ -2258,6 +2258,7 @@ SEAM-19 §3.21. They do not exist on `agent.mgmt.local`, any TCP listener, the c
 | `no_active_work` | Supervisor channel `Readiness.in_flight_work`: no in-flight requests, jobs or uploads for production namespaces | RPC / EXT |
 | `no_attached_customer_data` | No customer pool attached; `disposable_data_area` is assigned and not a customer pool | PF / TOP |
 | `no_unsafe_dma` | Supervisor channel `Readiness.outstanding_registered_buffers` is zero and no role is `FencePending` | TR |
+| `transition_not_allowed` | (1.0, #1027) The current mode does not allow the transition: enable from `Disabling`, or disable outside `Development` | DEP (SEAM-19 §3.21) |
 
 All checks must pass in one evaluation. [ARCH] The operator first drains and fences production work and
 credentials through the ordinary production maintenance/drain workflow, then residual production credentials,

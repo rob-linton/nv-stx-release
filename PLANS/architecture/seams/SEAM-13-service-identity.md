@@ -2722,7 +2722,7 @@ Kinds this seam adds as new `id.*` rows of `audit-kinds.v1.yaml` (requested from
 Enrollment and mode events reuse other owners' kinds rather than duplicating them: console enrollment is SEAM-23
 `con.enrollment.*`, `con.card.registered` and `con.binding.*` (card-side mirror included), whose details carry the
 §3.6 identity fields (`node_id`, fingerprint, key epoch, console identity) and never the polling credential; mode
-changes are SEAM-19 `dev.mode.enabled` / `dev.mode.disabled` (SEAM-18 domain 0x000A), whose identity effects appear as
+changes are SEAM-19 `dev.mode.enable` / `dev.mode.disable` (SEAM-18 0x000A0002/3, as #1027 registered them), whose identity effects appear as
 `id.role.fenced`, `id.admission.revoked` and `id.recovery.*`.
 
 | Metric (reliable 1 Hz path) | Type | Labels | Meaning | SEAM-18 §3.12 |
