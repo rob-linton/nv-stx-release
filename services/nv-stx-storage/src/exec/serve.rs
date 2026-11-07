@@ -1675,14 +1675,21 @@ impl SessionExec {
                 },
             });
             self.view_held(scope, bucket, object)
+        } else if let Some(px::target_identity::Kind::Put(_)) = target {
+            // D37 item C (b) step 1: a PutObject holds its view's snapshot too, for the guard re-read below
+            self.view_held(scope, bucket, None)
         } else {
             (self.view(scope, bucket), None)
         };
         // B3: an unresolved GET had no lb ResolveRead to re-read its decision's guard pairs, so they are re-read here,
         // in the snapshot the view was read at and the resolve will read at; step 6 refuses a moved one (stale) and a
-        // failed read (unavailable). No held snapshot means no re-read: refused, never served unchecked
-        let live_guards = match (target, held.as_mut()) {
-            (Some(px::target_identity::Kind::Read(t)), h) if t.generation.is_empty() => {
+        // failed read (unavailable). No held snapshot means no re-read: refused, never served unchecked.
+        // D37 item C (b) step 1: a PutObject's too. Nothing later in a PUT rereads them (the publication transaction's
+        // PolicyGuards guard is still ERR_FEATURE_DISABLED in CP-019, SEAM-05 G2 owed), so before this the lb's
+        // ReadPolicyState was a PUT's only fresh read of its policy state
+        let live_guards = match (rereads_carried_guards(target), held.as_mut()) {
+            // SEAM-14 INV-AUZ-29: the decision's guard pairs, current in this Dispatch's own snapshot, or refused
+            (true, h) => {
                 Some(match (h, &carried) {
                     (Some(h), Ok(set)) => {
                         let t = super::spans::Timer::start();
@@ -1699,7 +1706,7 @@ impl SessionExec {
                     (None, _) => Err(ReadFailed),
                 })
             }
-            _ => None,
+            (false, _) => None,
         };
         let pilot = view.as_ref().map(|v| {
             PilotView::new(v, carried_guard_digest(&d.policy_guards)).with_live_guards(live_guards)
@@ -1755,6 +1762,17 @@ impl SessionExec {
             },
             _ => code(RpcStatus::Failed, err::ERR_INTERNAL),
         }
+    }
+}
+
+/// Whether this worker re-reads a `Dispatch`'s carried guard pairs in its view's snapshot before step 6 (B3): an
+/// unresolved GET (the lb made no ResolveRead) and, D37 item C (b) step 1, a PutObject (nothing later in a PUT rereads
+/// them until SEAM-05 G2 lands at publication). Every other kind holds no snapshot and is not re-read here.
+pub(crate) fn rereads_carried_guards(target: Option<&px::target_identity::Kind>) -> bool {
+    match target {
+        Some(px::target_identity::Kind::Read(t)) => t.generation.is_empty(),
+        Some(px::target_identity::Kind::Put(_)) => true,
+        _ => false,
     }
 }
 

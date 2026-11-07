@@ -287,8 +287,10 @@ impl ExecAuthority for ExecView {
 pub(crate) struct PilotView<'a> {
     view: &'a ExecView,
     carried_guards: Option<[u8; 16]>,
-    /// B3: the per-pair re-read of the carried guards in the view's snapshot, made for an unresolved GET; `None` for
-    /// every other `Dispatch` (their guard pairs are rechecked by `ResolveRead` or the publication transaction).
+    /// B3: the per-pair re-read of the carried guards in the view's snapshot, made for an unresolved GET and (D37 item
+    /// C (b) step 1) a PutObject; `None` for every other `Dispatch`. A resolved GET's pairs are rechecked by its
+    /// `ResolveRead`; the other kinds' are rechecked by nothing yet (the publication transaction's PolicyGuards guard,
+    /// SEAM-05 G2, is owed).
     live_guards: Option<Result<bool, ReadFailed>>,
 }
 
