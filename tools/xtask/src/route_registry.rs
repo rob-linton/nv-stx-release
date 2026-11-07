@@ -638,9 +638,11 @@ fn openapi_operation(row: &Row) -> Value {
     Value::Object(op)
 }
 
+/// The network management document `agent.mgmt` serves at `/v1/openapi.json`. A `local_only` row is served only on
+/// `agent.mgmt.local`, so it has no path here; the route registry and the coverage manifest keep it.
 fn render_openapi(r: &Registry, frame: &Frame) -> Result<String> {
     let mut paths: BTreeMap<String, Map<String, Value>> = BTreeMap::new();
-    for row in &r.routes {
+    for row in r.routes.iter().filter(|row| row.class.kind != "local_only") {
         let item = paths.entry(row.path_template.clone()).or_default();
         if !item.contains_key("parameters") {
             let names = template_params(&row.path_template).map_err(anyhow::Error::msg)?;
@@ -967,6 +969,64 @@ mod tests {
         );
     }
 
+    /// A `local_only` row is served only on `agent.mgmt.local`: the network document has no path for it, while a
+    /// builtin row beside it keeps its path. The Rust registry still compiles the local row.
+    #[test]
+    fn a_local_only_row_has_no_path_in_the_network_document() {
+        let builtin = row("me.get", "GET", "/v1/me");
+        let local = row("local.node.claim", "POST", "/local/v1/node/claim").replacen(
+            r#""class":{"kind":"builtin"}"#,
+            r#""class":{"kind":"local_only"}"#,
+            1,
+        );
+        assert!(local.contains(r#""kind":"local_only""#), "{local}");
+        // the test registry declares path parameter item_id, which some row must use
+        let item = row("things.get", "GET", "/v1/things/{item_id}");
+        let out = generate_from(&reg(&[builtin, item, local]), FRAME).unwrap();
+        let doc: Value = serde_json::from_str(&out[1].1).unwrap();
+        let paths = doc["paths"].as_object().unwrap();
+        assert_eq!(doc["paths"]["/v1/me"]["get"]["operationId"], "me.get");
+        assert_eq!(
+            doc["paths"]["/v1/things/{item_id}"]["get"]["operationId"],
+            "things.get"
+        );
+        assert!(
+            paths.get("/local/v1/node/claim").is_none(),
+            "{:?}",
+            paths.keys()
+        );
+        assert!(!out[1].1.contains("local.node.claim"), "{}", out[1].1);
+        assert_eq!(paths.len(), 2, "{:?}", paths.keys());
+        assert!(
+            out[0]
+                .1
+                .contains("operation: crate::route::OperationName(\"local.node.claim\"),")
+        );
+        assert!(out[0].1.contains("RouteClass::LocalOnly,"));
+    }
+
+    /// The committed network document has no `/local/v1` path (LocalOnly rows live on `agent.mgmt.local` only), and
+    /// what codegen renders from the committed registry agrees.
+    #[test]
+    fn the_committed_network_document_has_no_local_path() {
+        let committed: Value =
+            serde_json::from_str(&std::fs::read_to_string(crate::root().join(OPENAPI)).unwrap())
+                .unwrap();
+        let rendered: Value =
+            serde_json::from_str(&generate(&crate::root()).unwrap()[1].1).unwrap();
+        for doc in [&committed, &rendered] {
+            let paths = doc["paths"].as_object().unwrap();
+            assert!(!paths.is_empty());
+            let local: Vec<&String> = paths.keys().filter(|p| p.starts_with("/local/")).collect();
+            assert!(local.is_empty(), "{local:?}");
+            assert!(
+                paths.keys().all(|p| p.starts_with("/v1/")),
+                "{:?}",
+                paths.keys()
+            );
+        }
+    }
+
     /// The committed registry validates and renders (the drift itself is `codegen --check`'s).
     #[test]
     fn committed_registry_generates() {
@@ -982,7 +1042,13 @@ mod tests {
         .unwrap();
         let rows = registry["routes"].as_array().unwrap();
         assert!(rows.len() >= 19, "the registry lost rows: {}", rows.len());
-        assert_eq!(ops.len(), rows.len(), "{ops:?}");
+        // a LocalOnly row is served on agent.mgmt.local only and has no operation in the network document
+        let network = rows
+            .iter()
+            .filter(|r| r["class"]["kind"] != "local_only")
+            .count();
+        assert!(network < rows.len(), "the registry has a LocalOnly row");
+        assert_eq!(ops.len(), network, "{ops:?}");
         assert_eq!(
             doc["paths"]["/v1/system/upgrades"]["get"]["x-nv-stx-stage"], "M1",
             "a Reserved row keeps its stage"

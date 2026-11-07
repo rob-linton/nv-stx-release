@@ -156,16 +156,55 @@ pub fn check_cli(openapis: &[Value], registry: &Value, calls: &[(String, String)
     f
 }
 
-/// Rule 3: the registry rows and the management document's operations are the same set of (operationId, method,
-/// path).
+/// The operations of the registry's `local_only` rows, as a document of their own (`paths` → method →
+/// `operationId`). They are served only on `agent.mgmt.local`, so the network management document has none of them,
+/// yet the coverage manifest lists them (rule 1) like every other row.
+pub fn local_only_document(registry: &Value) -> Value {
+    let mut paths = serde_json::Map::new();
+    for r in registry["routes"].as_array().into_iter().flatten() {
+        if r["class"]["kind"].as_str() != Some("local_only") {
+            continue;
+        }
+        let (Some(op), Some(m), Some(p)) = (
+            r["operation"].as_str(),
+            r["method"].as_str(),
+            r["path_template"].as_str(),
+        ) else {
+            continue;
+        };
+        if let Some(item) = paths
+            .entry(p.to_owned())
+            .or_insert_with(|| Value::Object(serde_json::Map::new()))
+            .as_object_mut()
+        {
+            item.insert(
+                m.to_ascii_lowercase(),
+                serde_json::json!({ "operationId": op }),
+            );
+        }
+    }
+    serde_json::json!({ "paths": paths })
+}
+
+/// Rule 3: the registry rows other than `local_only` and the management document's operations are the same set of
+/// (operationId, method, path); a `local_only` row (served on `agent.mgmt.local` only) is absent from the document.
 pub fn check_registry(management: &Value, registry: &Value) -> Findings {
     let mut f = Findings::default();
     let rows = registry_rows(registry);
     if rows.is_empty() {
         f.err("CT-MGT-35 rule 3: the route registry has no rows");
     }
+    let local = operations(&local_only_document(registry));
     let ops = operations(management);
     for (op, at) in &rows {
+        if local.contains_key(op) {
+            if ops.contains_key(op) {
+                f.err(format!(
+                    "CT-MGT-35 rule 3: LocalOnly row {op} ({at}) is in the network OpenAPI document"
+                ));
+            }
+            continue;
+        }
         if !ops.get(op).is_some_and(|ps| ps.contains(at)) {
             f.err(format!(
                 "CT-MGT-35 rule 3: registry row {op} ({at}) is absent from the OpenAPI document"
@@ -214,10 +253,13 @@ pub fn run(root: &Path) -> Result<bool> {
         .map(|p| serde_json::from_str(&read(p)?).with_context(|| p.display().to_string()))
         .collect::<Result<Vec<Value>>>()?;
     let manifest: Value = serde_json::from_str(&read(&manifest_path)?)?;
-    let f2 = check(&openapis, &manifest);
-    f.extend(f2);
     let registry: Value = serde_json::from_str(&read(&dir.join("route-registry.v1.json"))?)
         .context("route registry")?;
+    // rule 1 also covers the LocalOnly rows, which no network document carries
+    let mut documented = openapis.clone();
+    documented.push(local_only_document(&registry));
+    let f2 = check(&documented, &manifest);
+    f.extend(f2);
     let management: Value =
         serde_json::from_str(&read(&dir.join("nv-stx-management.v1.openapi.json"))?)
             .context("management OpenAPI document")?;
@@ -314,6 +356,39 @@ mod tests {
         let moved = json!({"paths": {"/v1/capabilities": {"post": {"operationId": "discovery.capabilities.get"}}}});
         let f = check_registry(&moved, &registry());
         assert!(f.has("absent") && f.has("not a route-registry row"));
+    }
+
+    /// A LocalOnly row is absent from the network document (present there is a finding), its operation is known to
+    /// rule 1 through [`local_only_document`], and a builtin row is still required in the document.
+    #[test]
+    fn rule3_a_local_only_row_is_absent_from_the_network_document() {
+        let reg = json!({"routes": [
+            {"operation": "discovery.capabilities.get", "method": "GET", "path_template": "/v1/capabilities",
+             "class": {"kind": "builtin"}},
+            {"operation": "local.node.claim", "method": "POST", "path_template": "/local/v1/node/claim",
+             "class": {"kind": "local_only"}}]});
+        assert!(check_registry(&api(), &reg).ok());
+        let with_local = json!({"paths": {
+            "/v1/capabilities": {"get": {"operationId": "discovery.capabilities.get"}},
+            "/local/v1/node/claim": {"post": {"operationId": "local.node.claim"}}}});
+        assert!(check_registry(&with_local, &reg).has("is in the network OpenAPI document"));
+        assert!(
+            check_registry(&json!({"paths": {}}), &reg).has("is absent from the OpenAPI document")
+        );
+        let local = local_only_document(&reg);
+        assert_eq!(
+            local,
+            json!({"paths": {"/local/v1/node/claim": {"post": {"operationId": "local.node.claim"}}}})
+        );
+        let m = json!({"features": [{"feature_id": "F", "operations": ["discovery.capabilities.get", "local.node.claim"]}]});
+        assert!(check(&[api()], &m).has("local.node.claim"));
+        assert!(check(&[api(), local.clone()], &m).ok());
+        // deny: a LocalOnly row with no coverage row is still a rule 1 finding
+        let uncovered = json!({"features": [{"feature_id": "F", "operations": ["discovery.capabilities.get"]}]});
+        assert!(
+            check(&[api(), local], &uncovered)
+                .has("operation local.node.claim is not listed under any feature")
+        );
     }
 
     #[test]

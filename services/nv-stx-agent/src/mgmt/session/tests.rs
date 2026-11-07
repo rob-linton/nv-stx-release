@@ -596,9 +596,53 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
     let bearer = format!("Bearer {}", login(&h, "admin"));
     let mut ops: Vec<(String, String)> = Vec::new();
     let mut reserved: Vec<(String, String)> = Vec::new();
+    // a LocalOnly row is served on agent.mgmt.local only: the network document has no path for it, so its statuses
+    // come from the route registry's row (its `openapi.success` and `openapi.problems`)
+    let registry: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../../schemas/openapi/route-registry.v1.json"
+    ))
+    .unwrap();
+    let mut local_only: std::collections::BTreeMap<(String, String), Vec<u16>> =
+        std::collections::BTreeMap::new();
+    let documented_ops: Vec<&str> = doc["paths"]
+        .as_object()
+        .unwrap()
+        .values()
+        .flat_map(|item| item.as_object().unwrap().values())
+        .filter_map(|op| op["operationId"].as_str())
+        .collect();
     for r in nv_stx_mgmt_api::ROUTES {
         let (method, path) = (r.method.as_str(), r.path_template);
-        // the generated document carries every row under its operation name
+        if matches!(r.class, nv_stx_mgmt_api::route::RouteClass::LocalOnly) {
+            // ABSENT from the network document, under its path and under its operation name
+            assert!(doc["paths"].get(path).is_none(), "{method} {path}");
+            assert!(
+                !documented_ops.contains(&r.operation.0),
+                "{}",
+                r.operation.0
+            );
+            let row = registry["routes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["operation"] == r.operation.0)
+                .unwrap_or_else(|| panic!("{} has no registry row", r.operation.0));
+            assert_eq!(
+                (row["method"].as_str(), row["path_template"].as_str()),
+                (Some(method), Some(path))
+            );
+            assert_eq!(row["class"]["kind"], "local_only");
+            let mut statuses: Vec<u16> =
+                vec![u16::try_from(row["openapi"]["success"]["status"].as_u64().unwrap()).unwrap()];
+            for p in row["openapi"]["problems"].as_array().unwrap() {
+                let s = p.as_u64().or_else(|| p["status"].as_u64()).unwrap();
+                statuses.push(u16::try_from(s).unwrap());
+            }
+            local_only.insert((method.to_owned(), path.to_owned()), statuses);
+            ops.push((method.to_owned(), path.to_owned()));
+            continue;
+        }
+        // the generated document carries every other row under its operation name
         assert_eq!(
             doc["paths"][path][method.to_lowercase()]["operationId"],
             r.operation.0,
@@ -614,6 +658,7 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
     // resource-ownership (25) and S6h's PUT /v1/system/trust (24)
     assert_eq!(ops.len(), 28, "the routes this host serves: {ops:?}");
     assert_eq!(reserved.len(), 1, "the Reserved rows: {reserved:?}");
+    assert_eq!(local_only.len(), 1, "the LocalOnly rows: {local_only:?}");
     // logout revokes the bearer, so it runs last
     ops.sort_by_key(|(m, p)| (m.as_str(), p.as_str()) == ("DELETE", CURRENT_SESSION_PATH));
     let mut uploads = 0u32;
@@ -743,6 +788,13 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
             status != 0 && !unrouted,
             "{method} {path} is documented but not routed: {status} {body}"
         );
+        if let Some(statuses) = local_only.get(&(method.clone(), path.clone())) {
+            assert!(
+                statuses.contains(&status),
+                "{method} {path} answered {status}, which its registry row does not list ({statuses:?}): {body}"
+            );
+            continue;
+        }
         let documented = &doc["paths"][path.as_str()][method.to_lowercase()]["responses"];
         assert!(
             documented.get(status.to_string()).is_some(),
@@ -2163,8 +2215,9 @@ fn readiness_is_the_empty_host_with_the_development_mode() {
     }
 }
 
-/// `GET /v1/openapi.json` (§3.25 "Served document"): every served registry row's operation is in it, and no
-/// Reserved row's operation is (nor a path left with none).
+/// `GET /v1/openapi.json` (§3.25 "Served document"): every served network registry row's operation is in it, and no
+/// Reserved row's operation is (nor a path left with none). A LocalOnly row is served on `agent.mgmt.local` only, so
+/// neither its operation nor any `/local/v1` path is in the network document.
 #[test]
 fn openapi_json_serves_only_the_non_planned_operations() {
     let d = tmp("oas");
@@ -2174,15 +2227,30 @@ fn openapi_json_serves_only_the_non_planned_operations() {
     let (status, _, body) = ask(&h, &with_auth("GET", OPENAPI_PATH, Some(&bearer)));
     assert_eq!(status, 200, "{body}");
     let doc = json(&body);
+    let mut local_only = 0;
     for r in nv_stx_mgmt_api::ROUTES {
         let op = &doc["paths"][r.path_template][r.method.as_str().to_lowercase()];
         if matches!(r.class, RouteClass::Reserved { .. }) {
             assert!(op.is_null(), "{} is Reserved but served", r.operation.0);
             assert!(!body.contains(r.operation.0), "{}", r.operation.0);
+        } else if matches!(r.class, RouteClass::LocalOnly) {
+            local_only += 1;
+            assert!(
+                doc["paths"].get(r.path_template).is_none(),
+                "{} is LocalOnly but in the network document",
+                r.operation.0
+            );
+            assert!(!body.contains(r.operation.0), "{}", r.operation.0);
         } else {
             assert_eq!(op["operationId"], r.operation.0);
         }
     }
+    assert!(local_only >= 1, "the registry has a LocalOnly row");
+    let paths = doc["paths"].as_object().unwrap();
+    assert!(!paths.is_empty());
+    let local: Vec<&String> = paths.keys().filter(|p| p.starts_with("/local/")).collect();
+    assert!(local.is_empty(), "{local:?}");
+    assert!(!body.contains("/local/v1"), "{body}");
 }
 
 /// A Reserved row (`GET /v1/system/upgrades`, INV-MGT-34; `GET /v1/operations` is served since S6e-2). DENY: without a
