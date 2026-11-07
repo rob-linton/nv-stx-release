@@ -99,15 +99,56 @@ fn reports(msg: &[u8], field: &str) -> bool {
         .any(|line| line == field.as_bytes())
 }
 
+/// Relays a storage notification's `STATUS=` lines (the data readiness the launcher and `systemctl status` read) and
+/// `WATCHDOG=1` to the supervisor (B5 review MED-1). `READY=1` and `STOPPING=1` stay the node's own: the node is ready
+/// once both halves are, and it stops with the lb.
+fn relay(msg: &[u8], supervisor: &nv_stx_runtime::notify::Notifier) {
+    for line in msg.split(|b| *b == b'\n') {
+        if let Some(text) = line.strip_prefix(b"STATUS=") {
+            if let Ok(text) = std::str::from_utf8(text) {
+                let _ = supervisor.status(text);
+            }
+        } else if line == b"WATCHDOG=1" {
+            let _ = supervisor.watchdog();
+        }
+    }
+}
+
+/// After READY, keeps relaying storage's notifications until its socket fails (the process exits with the lb).
+fn relay_storage(sock: UnixDatagram, supervisor: nv_stx_runtime::notify::Notifier) {
+    let mut buf = [0u8; 4096];
+    loop {
+        match sock.recv(&mut buf) {
+            Ok(n) => relay(buf.get(..n).unwrap_or(&[]), &supervisor),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::Interrupted
+                ) => {}
+            Err(_) => return,
+        }
+    }
+}
+
 /// Waits until the half behind `sock` reports `READY=1`, its thread ends, or `budget` passes. `true` when it is ready.
-fn wait_ready(sock: &UnixDatagram, half: &JoinHandle<u8>, budget: Option<Duration>) -> bool {
+/// Every datagram read is handed to `seen` first.
+fn wait_ready(
+    sock: &UnixDatagram,
+    half: &JoinHandle<u8>,
+    budget: Option<Duration>,
+    mut seen: impl FnMut(&[u8]),
+) -> bool {
     let start = Instant::now();
     let mut buf = [0u8; 4096];
     loop {
-        if let Ok(n) = sock.recv(&mut buf)
-            && reports(buf.get(..n).unwrap_or(&[]), "READY=1")
-        {
-            return true;
+        if let Ok(n) = sock.recv(&mut buf) {
+            let msg = buf.get(..n).unwrap_or(&[]);
+            seen(msg);
+            if reports(msg, "READY=1") {
+                return true;
+            }
         }
         if half.is_finished() || budget.is_some_and(|b| start.elapsed() > b) {
             return false;
@@ -146,7 +187,9 @@ fn run(args: Args) -> u8 {
     let Ok(storage) = storage else {
         return EXIT_SOFTWARE;
     };
-    if !wait_ready(&st_sock, &storage, Some(STORAGE_READY_BUDGET)) {
+    if !wait_ready(&st_sock, &storage, Some(STORAGE_READY_BUDGET), |m| {
+        relay(m, &supervisor)
+    }) {
         tracing::error!("storage did not report READY; the lb is not started");
         return if storage.is_finished() {
             storage.join().unwrap_or(EXIT_SOFTWARE)
@@ -155,6 +198,14 @@ fn run(args: Args) -> u8 {
         };
     }
     tracing::info!("node: storage ready; starting the lb");
+    let relay_to = supervisor.clone();
+    if std::thread::Builder::new()
+        .name("node-storage-notify".into())
+        .spawn(move || relay_storage(st_sock, relay_to))
+        .is_err()
+    {
+        return EXIT_SOFTWARE;
+    }
     let lb_args = vec![OsString::from("--config"), args.lb_config];
     let lb = std::thread::Builder::new()
         .name("node-lb".into())
@@ -170,7 +221,7 @@ fn run(args: Args) -> u8 {
     let Ok(lb) = lb else {
         return EXIT_SOFTWARE;
     };
-    if wait_ready(&lb_sock, &lb, None) {
+    if wait_ready(&lb_sock, &lb, None, |_| {}) {
         tracing::info!("node: lb ready; READY=1");
         let _ = supervisor.ready();
         // relay the lb's stop report, then wait for it to end
@@ -313,6 +364,28 @@ mod tests {
             (a.lb_config, a.storage_config, a.run_dir),
             ("a".into(), "b".into(), PathBuf::from("c"))
         );
+    }
+
+    #[test]
+    fn storage_status_and_watchdog_are_relayed_but_never_its_ready() {
+        let dir = std::env::temp_dir().join(format!("nvstx-node-relay-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("sup.sock");
+        let sup = UnixDatagram::bind(&path).unwrap();
+        sup.set_nonblocking(true).unwrap();
+        let n = nv_stx_runtime::notify::Notifier::Path(path);
+        relay(
+            b"STATUS=data=ready; meta=ready\nREADY=1\nWATCHDOG=1\nSTOPPING=1",
+            &n,
+        );
+        let mut got = Vec::new();
+        let mut buf = [0u8; 256];
+        while let Ok(k) = sup.recv(&mut buf) {
+            got.push(String::from_utf8_lossy(&buf[..k]).into_owned());
+        }
+        assert_eq!(got, ["STATUS=data=ready; meta=ready", "WATCHDOG=1"]);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
