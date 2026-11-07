@@ -146,8 +146,64 @@ pub async fn resolve_locks(
                         Some(0)
                     }
                     TransactionStatusKind::Locked(_, lock_info) => {
-                        live_locks.push(lock_info.clone());
-                        None
+                        if lock_info.use_async_commit {
+                            crate::nvstx_hooks::count_async_lock_met();
+                        }
+                        if lock_info.use_async_commit
+                            && status.is_expired
+                            && !crate::nvstx_hooks::upstream_resolver()
+                        {
+                            // nv-stx patch 0006 (client-go resolveAsyncCommitLock): check_txn_status never rolls back
+                            // an expired async-commit primary, so upstream kept it live and readers were refused until
+                            // GC's cleanup_locks. Its secondaries decide: all prewritten => committed at the largest
+                            // min_commit_ts (or the commit one of them already has); one missing => TiKV rolled it
+                            // back and answers fallback_2pc, and check_txn_status (force_sync_commit) settles it
+                            let sec = lock_resolver
+                                .check_all_secondaries(
+                                    pd_client.clone(),
+                                    keyspace,
+                                    lock_info.secondaries.clone(),
+                                    lock.lock_version,
+                                )
+                                .await?;
+                            let decided = if sec.fallback_2pc {
+                                let st = lock_resolver
+                                    .check_txn_status(
+                                        pd_client.clone(),
+                                        keyspace,
+                                        lock.lock_version,
+                                        lock.primary_lock.clone(),
+                                        caller_start_ts,
+                                        current_ts,
+                                        true,
+                                        true,
+                                        lock.lock_type == kvrpcpb::Op::PessimisticLock as i32,
+                                        lock.is_txn_file,
+                                    )
+                                    .await?;
+                                match &st.kind {
+                                    TransactionStatusKind::Committed(ts) => Some(ts.version()),
+                                    TransactionStatusKind::RolledBack => Some(0),
+                                    TransactionStatusKind::Locked(_, li) => {
+                                        live_locks.push(li.clone());
+                                        None
+                                    }
+                                }
+                            } else {
+                                Some(sec.commit_ts.as_ref().map_or_else(
+                                    || sec.min_commit_ts.max(lock_info.min_commit_ts),
+                                    |t| t.version(),
+                                ))
+                            };
+                            if let Some(v) = decided {
+                                crate::nvstx_hooks::count_async_lock_resolved();
+                                commit_versions.insert(lock.lock_version, v);
+                            }
+                            decided
+                        } else {
+                            live_locks.push(lock_info.clone());
+                            None
+                        }
                     }
                 }
             }

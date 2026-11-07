@@ -772,6 +772,7 @@ pub(crate) fn probe_scenarios() -> &'static [&'static str] {
         "s17_one_phase_commit",
         "s18_split_write_set_two_phase",
         "s19_lock_ahead_one_request",
+        "s27_async_commit",
     ]
 }
 
@@ -1168,6 +1169,297 @@ async fn s23_refused(
         ));
     }
     same(resolve(auth, s, bucket, k).await?, &g, "after the refusal")
+}
+
+/// The vendored client's async-commit test hooks (patch 0006; `test-doubles` builds only), all off again on drop, so a
+/// failing step never leaves a switch on for a later scenario.
+#[cfg(feature = "test-doubles")]
+struct AsyncHooks;
+
+#[cfg(feature = "test-doubles")]
+impl AsyncHooks {
+    fn set(stop: bool, undetermined: bool, fallback: bool, upstream: bool) {
+        use std::sync::atomic::Ordering::Relaxed;
+        use tikv_client::nvstx_hooks::switches as h;
+        h::STOP_AFTER_PREWRITE.store(stop, Relaxed);
+        h::UNDETERMINED_AFTER_PREWRITE.store(undetermined, Relaxed);
+        h::FORCE_FALLBACK.store(fallback, Relaxed);
+        h::UPSTREAM_RESOLVER.store(upstream, Relaxed);
+    }
+
+    /// (async-commit locks the read path met still locked, of which it resolved)
+    fn counts() -> (u64, u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        use tikv_client::nvstx_hooks::switches as h;
+        (
+            h::ASYNC_LOCKS_MET.load(Relaxed),
+            h::ASYNC_LOCKS_RESOLVED.load(Relaxed),
+        )
+    }
+}
+
+#[cfg(feature = "test-doubles")]
+impl Drop for AsyncHooks {
+    fn drop(&mut self) {
+        Self::set(false, false, false, false);
+    }
+}
+
+/// Reads `k` every 100 ms while it is refused with `MD_CONFLICT` (a live lock), for at most `cap`: the answer, how long
+/// readers were held off and how many reads were refused.
+#[cfg(feature = "test-doubles")]
+async fn read_through_locks(
+    auth: &TikvAuthority,
+    s: &MetadataScope,
+    bucket: BucketId,
+    k: &str,
+    cap: Duration,
+) -> Result<(Result<[u8; 16], MdError>, Duration, u32), String> {
+    let t0 = Instant::now();
+    let mut refused = 0u32;
+    loop {
+        match resolve(auth, s, bucket, k).await? {
+            Err(e) if e.code() == md::MD_CONFLICT && t0.elapsed() < cap => {
+                refused += 1;
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            other => return Ok((other, t0.elapsed(), refused)),
+        }
+    }
+}
+
+/// S27 (D37 (A), async commit, vendored patch 0006; XO GO of 8 November 2026). Runs after S18's split, so a
+/// publication's write set spans two regions and is not one-phase. Each step takes a fresh scope from `fresh` (the
+/// crash cases wait out a lock TTL, longer than one scope's deadline).
+/// - Async commit: 1 PD timestamp per publication (begin only: no commit timestamp), resolves at once.
+/// - Forced fallback (`max_commit_ts` = start + 1, so every region answers `min_commit_ts` 0): 2 timestamps (2PC),
+///   commit timestamp above a timestamp taken before the publication, never 0; resolves; marker `Committed`.
+/// - Deny half (the upstream read-path resolver, test hook): a client that dies after its async prewrite leaves a key
+///   readers are still refused at the 25 s cap; the resolver met live async-commit locks and resolved none.
+/// - Allow half: with patch 0006's resolver the same key resolves to the dead client's publication within 5 s, and its
+///   marker is `Committed`.
+/// - A second dead client, and a client whose async prewrite answer is lost (test hook): that publish reports
+///   `MD_AMBIGUOUS_COMMIT` carrying its `CommitId`; readers of both keys are held off for at most the 20 s
+///   pessimistic-lock TTL (cap 30 s), then both resolve as committed, and the lost answer's marker, read by its
+///   `CommitId`, is `Committed` (INV-MD-60).
+/// - Two writers of one object race: exactly one commits, the other `MD_CONFLICT`.
+#[cfg(feature = "test-doubles")]
+async fn s27_async_commit(
+    auth: &TikvAuthority,
+    fresh: &dyn Fn() -> Result<MetadataScope, String>,
+    bucket: BucketId,
+    probe: &ServerProbe<'_>,
+) -> Result<(), String> {
+    let _reset = AsyncHooks;
+    let mut report = Vec::new();
+    let s = &fresh()?;
+    for (k, g) in
+        publish_tso_min(auth, s, bucket, probe, "s27-async", 0xD1, 1.0, Locks::Ahead).await?
+    {
+        same(resolve(auth, s, bucket, &k).await?, &g, "async resolve")?;
+    }
+    report.push("async: 1 TSO, resolves".to_owned());
+
+    AsyncHooks::set(false, false, true, false);
+    for (k, g) in publish_tso_min(
+        auth,
+        s,
+        bucket,
+        probe,
+        "s27-fallback",
+        0xD7,
+        2.0,
+        Locks::Ahead,
+    )
+    .await?
+    {
+        same(resolve(auth, s, bucket, &k).await?, &g, "fallback resolve")?;
+    }
+    // the floor: an async publication's commit timestamp just before (TSO-ordered, no wall clock); the fallback's
+    // commit timestamp is a fresh PD timestamp taken after it, so never below it and never 0 (the commit the unpatched
+    // client made on a fallback)
+    AsyncHooks::set(false, false, false, false);
+    let (gl, cl) = (generation(0xD8)?, run_bytes(0xD9)?);
+    let floor = match publish_locked(auth, s, bucket, "s27-floor", &gl, &cl, Locks::Ahead).await {
+        Ok(CommitOutcome::Committed { commit_ts }) if commit_ts > 0 => commit_ts,
+        other => {
+            return Err(format!(
+                "floor publication: {:?}",
+                other.map_err(|e| e.code())
+            ));
+        }
+    };
+    AsyncHooks::set(false, false, true, false);
+    let (gf, cf) = (generation(0xDA)?, run_bytes(0xDB)?);
+    let out = publish_locked(auth, s, bucket, "s27-fallback-ts", &gf, &cf, Locks::Ahead).await;
+    AsyncHooks::set(false, false, false, false);
+    match out {
+        Ok(CommitOutcome::Committed { commit_ts }) if commit_ts > 0 && commit_ts >= floor => {}
+        other => {
+            return Err(format!(
+                "forced fallback: {:?}, want a commit timestamp at or above {floor}",
+                other.map_err(|e| e.code())
+            ));
+        }
+    }
+    same(
+        resolve(auth, s, bucket, "s27-fallback-ts").await?,
+        &gf,
+        "fallback ts resolve",
+    )?;
+    committed_marker(auth, s, &cf, "forced fallback").await?;
+    report.push(
+        "forced fallback: 2 TSO (2PC), commit ts above the start, resolves, marker Committed"
+            .to_owned(),
+    );
+
+    // deny half: the upstream resolver keeps the dead client's expired async-commit locks live
+    let s = &fresh()?;
+    let (gd, cd) = (generation(0xDD)?, run_bytes(0xDE)?);
+    AsyncHooks::set(true, false, false, true);
+    let died = publish_locked(auth, s, bucket, "s27-died", &gd, &cd, Locks::Ahead).await;
+    AsyncHooks::set(false, false, false, true);
+    step_ok(
+        died,
+        "the publication whose client died after its async prewrite",
+    )?;
+    let (met0, res0) = AsyncHooks::counts();
+    let (r, held, refused) =
+        read_through_locks(auth, s, bucket, "s27-died", Duration::from_secs(25)).await?;
+    let (met1, res1) = AsyncHooks::counts();
+    match r {
+        Err(e) if e.code() == md::MD_CONFLICT => {}
+        other => {
+            return Err(format!(
+                "deny half: the upstream resolver answered {:?} after {:.1} s, want still refused",
+                other.map_err(|e| e.code()),
+                held.as_secs_f64()
+            ));
+        }
+    }
+    if met1 == met0 || res1 != res0 {
+        return Err(format!(
+            "deny half: the resolver met {} live async-commit locks and resolved {}, want some and none",
+            met1 - met0,
+            res1 - res0
+        ));
+    }
+    report.push(format!(
+        "deny (upstream resolver): still refused after {:.1} s ({refused} reads), {} live async-commit locks met, 0 resolved",
+        held.as_secs_f64(),
+        met1 - met0
+    ));
+    // allow half, the same key: patch 0006's resolver decides through the secondaries
+    AsyncHooks::set(false, false, false, false);
+    let (r, held, _) =
+        read_through_locks(auth, s, bucket, "s27-died", Duration::from_secs(5)).await?;
+    same(r, &gd, "allow half: the dead client's key")?;
+    let (_, res2) = AsyncHooks::counts();
+    if res2 == res1 {
+        return Err("allow half: resolved without the async-commit resolver".into());
+    }
+    committed_marker(auth, s, &cd, "the dead client's publication").await?;
+    report.push(format!(
+        "allow (patch 0006 resolver): the same key resolves in {:.2} s, committed, marker Committed",
+        held.as_secs_f64()
+    ));
+
+    // a second dead client and a lost prewrite answer, read together: held off at most the lock TTL
+    let s = &fresh()?;
+    let (g2, c2) = (generation(0xE1)?, run_bytes(0xE2)?);
+    let (g3, c3) = (generation(0xE3)?, run_bytes(0xE4)?);
+    AsyncHooks::set(true, false, false, false);
+    let died = publish_locked(auth, s, bucket, "s27-died-2", &g2, &c2, Locks::Ahead).await;
+    AsyncHooks::set(false, true, false, false);
+    let lost = publish_locked(auth, s, bucket, "s27-lost", &g3, &c3, Locks::Ahead).await;
+    AsyncHooks::set(false, false, false, false);
+    step_ok(died, "the second dead client's publication")?;
+    let want = u128::from_be_bytes(c3);
+    match &lost {
+        Err(e)
+            if e.code() == md::MD_AMBIGUOUS_COMMIT
+                && matches!(e.reconcile(), Some(nv_stx_errors::ReconcileRef::Commit { commit_id }) if *commit_id == want) =>
+            {}
+        other => {
+            return Err(format!(
+                "lost prewrite answer: {:?}, want MD_AMBIGUOUS_COMMIT with its CommitId",
+                other
+                    .as_ref()
+                    .map_err(|e| (e.code(), e.reconcile().cloned()))
+            ));
+        }
+    }
+    let cap = Duration::from_secs(30);
+    let mut both = join_all(vec![
+        read_through_locks(auth, s, bucket, "s27-died-2", cap),
+        read_through_locks(auth, s, bucket, "s27-lost", cap),
+    ])
+    .await
+    .into_iter();
+    let (Some(a), Some(b)) = (both.next(), both.next()) else {
+        return Err("the two readers did not both answer".into());
+    };
+    let ((ra, ha, _), (rb, hb, _)) = (a?, b?);
+    same(ra, &g2, "the second dead client's key")?;
+    same(rb, &g3, "the lost answer's key")?;
+    committed_marker(auth, s, &c2, "the second dead client's publication").await?;
+    committed_marker(
+        auth,
+        s,
+        &c3,
+        "the lost answer's publication, by its CommitId",
+    )
+    .await?;
+    report.push(format!(
+        "dead client and lost answer: readers held off {:.1} s and {:.1} s, both committed; the lost answer was \
+         MD_AMBIGUOUS_COMMIT with its CommitId and reconciles Committed",
+        ha.as_secs_f64(),
+        hb.as_secs_f64()
+    ));
+
+    // two writers of one object
+    let (ga, gb) = (generation(0xE5)?, generation(0xE6)?);
+    let (ca, cb) = (run_bytes(0xE7)?, run_bytes(0xE8)?);
+    let mut got = join_all(vec![
+        publish_guarded(auth, s, bucket, "s27-race", &ga, &ca, Some(None)),
+        publish_guarded(auth, s, bucket, "s27-race", &gb, &cb, Some(None)),
+    ])
+    .await
+    .into_iter();
+    let (wg, lr) = match (got.next(), got.next()) {
+        (Some(Ok(_)), Some(r)) => (ga, r),
+        (Some(r), Some(Ok(_))) => (gb, r),
+        (a, b) => {
+            return Err(format!(
+                "neither async writer committed: {:?} {:?}",
+                a.map(|r| r.map_err(|e| e.code())),
+                b.map(|r| r.map_err(|e| e.code()))
+            ));
+        }
+    };
+    conflicted(lr, "the second async writer of one object")?;
+    same(
+        resolve(auth, s, bucket, "s27-race").await?,
+        &wg,
+        "race resolve",
+    )?;
+    report.push("race: one commits, the other MD_CONFLICT".to_owned());
+    eprintln!("tikv-pd-fit: s27 {}", report.join("; "));
+    Ok(())
+}
+
+/// The marker of `commit` is stored and `Committed`.
+#[cfg(feature = "test-doubles")]
+async fn committed_marker(
+    auth: &TikvAuthority,
+    s: &MetadataScope,
+    commit: &[u8; 16],
+    what: &str,
+) -> Result<(), String> {
+    match stored_marker(auth, s, commit).await? {
+        Some(m) if m.outcome == MarkerOutcome::Committed as i32 => Ok(()),
+        other => Err(format!("{what}: marker {other:?}, want Committed")),
+    }
 }
 
 /// S26 (D37 cut 5b, the first lock at the start timestamp, vendored patch 0005): a publication whose first lock request
@@ -1666,8 +1958,8 @@ async fn s19_lock_ahead_one_request(
 
 /// S18 (D37, the 2PC fallback): PD splits the region at the boundary between the namespace's head and version
 /// families, so every publication's head and version keys lie in two regions and no one prewrite request carries the
-/// whole write set; the client sends 1PC off on every shard, the publication takes a commit timestamp (two phases)
-/// and resolves whole.
+/// whole write set; the client sends 1PC off on every shard, the publication commits at its async-commit prewrite (D37
+/// (A); before it, two phases with a commit timestamp) and resolves whole.
 async fn s18_split_write_set_two_phase(
     auth: &TikvAuthority,
     s: &MetadataScope,
@@ -1737,8 +2029,9 @@ async fn s18_split_write_set_two_phase(
         ));
     }
     // D37 cut 3, the kernel's shape: begin, one lock_ahead and the commit timestamp (was 4, with commit's lock); D37
-    // cut 5b: the lock_ahead is the first lock, at the start timestamp (was 3)
-    for (k, g) in publish_tso_min(auth, s, bucket, probe, "s18", 0x81, 2.0, Locks::Ahead).await? {
+    // cut 5b: the lock_ahead is the first lock, at the start timestamp (was 3); D37 (A): async commit, so a write set in
+    // two regions commits at its prewrite with no commit timestamp (was 2; S27's forced fallback keeps the 2PC count)
+    for (k, g) in publish_tso_min(auth, s, bucket, probe, "s18", 0x81, 1.0, Locks::Ahead).await? {
         same(resolve(auth, s, bucket, &k).await?, &g, "resolve")?;
         match head_revision(auth, s, bucket, &k).await? {
             Some(1) => {}
@@ -2163,6 +2456,12 @@ pub(crate) async fn run(
             "s18_split_write_set_two_phase",
             s18_split_write_set_two_phase(auth, &a, bucket, p).await,
         ));
+        // after S18: the head and version families are in two regions, so a publication is not one-phase
+        #[cfg(feature = "test-doubles")]
+        out.push((
+            "s27_async_commit",
+            s27_async_commit(auth, &|| scope(1, 2), bucket, p).await,
+        ));
     }
     // S9-S11 exist only in a test-doubles build; otherwise `not_built` names them and nothing is pushed
     #[cfg(feature = "test-doubles")]
@@ -2216,6 +2515,7 @@ pub(crate) fn not_built() -> &'static [&'static str] {
             "s12_bed_seed_bucket_policy_state",
             "s13_exec_reads",
             "s23_fenced_read_with_locks",
+            "s27_async_commit",
         ]
     }
     #[cfg(all(not(feature = "test-doubles"), not(feature = "bed-config-source")))]
@@ -2224,6 +2524,7 @@ pub(crate) fn not_built() -> &'static [&'static str] {
             "s9_read_policy_state",
             "s11_resolve_read",
             "s23_fenced_read_with_locks",
+            "s27_async_commit",
         ]
     }
 }

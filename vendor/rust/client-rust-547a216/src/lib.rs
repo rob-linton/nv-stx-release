@@ -94,6 +94,8 @@
 #![allow(clippy::result_large_err)]
 
 pub mod backoff;
+/// nv-stx patch 0006: async-commit test hooks (feature `nvstx-test-hooks` only; inert otherwise).
+pub mod nvstx_hooks;
 #[doc(hidden)]
 pub mod raw;
 pub mod request;

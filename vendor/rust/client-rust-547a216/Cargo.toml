@@ -15,6 +15,8 @@ prometheus = ["prometheus/push", "prometheus/process"]
 # Enable integration tests with a running TiKV and PD instance.
 # Use $PD_ADDRS, comma separated, to set the addresses the tests use.
 integration-tests = []
+# nv-stx patch 0006: async-commit crash-case switches (src/nvstx_hooks.rs); only CP-019's sealed `test-doubles` enables it
+nvstx-test-hooks = []
 
 [lib]
 name = "tikv_client"
