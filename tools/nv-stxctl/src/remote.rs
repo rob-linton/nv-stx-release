@@ -12,6 +12,8 @@
 //! - `node roles [<node_id>]` and `node services [<node_id>]` (S1.6 S6-R12): `GET /v1/system/nodes/{node_id}/roles`
 //!   and `.../services`, the ID taken from readiness as for `node show`;
 //! - `system health show` (S6-R12): the node-authority health inventory, `GET /v1/system/health`;
+//! - `trust show` (S1.6 S6-R21): the package trust policy the node verifies under, `GET /v1/system/trust`
+//!   (node administrators only; key IDs, algorithms and fingerprints, never the public key bytes);
 //! - `operations list` and `operations show <op_id>` (S1.6 S6-R17): `GET /v1/operations` and
 //!   `GET /v1/operations/{op_id}`, the ID checked as SEAM-02 `op_…` text;
 //! - `plugins upload <file.nvx> [--resume <upload_id>]` (S1.7 PR-3, [`upload`]): reserve, send the missing chunks,
@@ -57,6 +59,7 @@ use nv_stx_mgmt_api::footprint::FOOTPRINT_PATH;
 use nv_stx_mgmt_api::health::{HEALTH_PATH, RequestError, get_request};
 use nv_stx_mgmt_api::node::{NODES_PATH, roles_path, services_path};
 use nv_stx_mgmt_api::package::UploadClient;
+use nv_stx_mgmt_api::trust::TRUST_PATH;
 use nv_stx_types::id::{ConsoleBindingId, NodeId, OperationId, PackageUploadId};
 use rustls::pki_types::ServerName;
 use rustls::{ClientConnection, StreamOwned};
@@ -72,6 +75,7 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl --endpoint https://<host>[:<por
      node roles [<node_id>]\n          \
      node services [<node_id>]\n          \
      system health show\n          \
+     trust show\n          \
      operations list\n          \
      operations show <op_id>\n          \
      plugins upload <file.nvx> [--resume <upload_id>]\n          \
@@ -103,6 +107,7 @@ pub(crate) const CLI_CALLS: &[(&str, &str)] = &[
     ("node services", "discovery.readiness.get"),
     ("node services", "system.nodes.services.list"),
     ("system health show", "discovery.system_health.get"),
+    ("trust show", "system.trust.get"),
     ("operations list", "operations.list"),
     ("operations show", "operations.get"),
     ("plugins upload", "system.plugin_packages.uploads.create"),
@@ -166,6 +171,8 @@ pub(crate) enum Command {
     NodeServices(Option<String>),
     /// `system health show` (S6-R12): `GET /v1/system/health`.
     SystemHealthShow,
+    /// `trust show` (S6-R21): `GET /v1/system/trust`.
+    TrustShow,
     /// `operations list` (S6-R17): `GET /v1/operations`.
     OperationsList,
     /// `operations show <op_id>` (S6-R17): `GET /v1/operations/{op_id}`.
@@ -245,6 +252,7 @@ pub(crate) fn get_target(c: &Command) -> Option<String> {
         Command::NodeRoles(Some(id)) => Some(roles_path(id)),
         Command::NodeServices(Some(id)) => Some(services_path(id)),
         Command::SystemHealthShow => Some(SYSTEM_HEALTH_PATH.to_owned()),
+        Command::TrustShow => Some(TRUST_PATH.to_owned()),
         Command::OperationsList => Some(OPERATIONS_PATH.to_owned()),
         Command::OperationShow(id) => Some(format!("{OPERATIONS_PATH}/{id}")),
         Command::NodeShow(None)
@@ -364,6 +372,7 @@ pub(crate) fn parse_argv(argv: &[&str]) -> Result<Remote, String> {
         (["node", "services"], None) => Command::NodeServices(None),
         (["node", "services", id], None) => Command::NodeServices(Some(node_id(id)?)),
         (["system", "health", "show"], None) => Command::SystemHealthShow,
+        (["trust", "show"], None) => Command::TrustShow,
         (["operations", "list"], None) => Command::OperationsList,
         (["operations", "show", id], None) => Command::OperationShow(op_id(id)?),
         (["plugins", "upload", file], resume) => Command::Upload {
@@ -380,7 +389,7 @@ pub(crate) fn parse_argv(argv: &[&str]) -> Result<Remote, String> {
         _ => {
             return Err(
                 "the commands are `health show`, `capabilities show`, `readiness show`, `api get <path>`, \
-                 `node footprint`, `node show|roles|services [<node_id>]`, `system health show`, `operations list`, `operations show <op_id>`, \
+                 `node footprint`, `node show|roles|services [<node_id>]`, `system health show`, `trust show`, `operations list`, `operations show <op_id>`, \
                  `plugins upload <file.nvx> [--resume <upload_id>]`, \
                  `plugins uploads show|delete <upload_id>` and `console bindings show <binding_id>`"
                     .to_owned(),

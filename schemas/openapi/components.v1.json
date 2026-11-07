@@ -237,6 +237,74 @@
           "operations": { "type": "array", "maxItems": 100, "items": { "$ref": "#/components/schemas/Operation" } }
         }
       },
+      "KeyView": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "A package trust key without its public key bytes (S1.6 S6-R20): nv-stx-mgmt-api `trust::KeyView`",
+        "required": ["key_id", "alg", "fingerprint"],
+        "properties": {
+          "key_id": { "type": "string" },
+          "alg": { "type": "string", "enum": ["ed25519", "ecdsa-p256-sha256", "ml-dsa-65"] },
+          "fingerprint": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+        }
+      },
+      "TrustView": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "GET /v1/system/trust at node authority (SEAM-19 §3.15; S1.6 S6-R20 trimmed v1): nv-stx-mgmt-api `trust::TrustView`, the policy the package verifier runs under, read through the verifier's own load_trust. Keys are KeyView (key_id, alg, fingerprint), never the public key bytes. Source none (no admissible policy, or an operator file that is unreadable, unparseable or inadmissible) has every policy field null or empty and unavailable_reason no_admissible_policy. No secret",
+        "required": ["authority_scope", "source", "revision", "policy_class", "generation", "roots", "publishers", "builders", "freshness", "freshness_max_age_s", "anti_rollback"],
+        "properties": {
+          "authority_scope": { "type": "string", "enum": ["node"] },
+          "source": { "type": "string", "enum": ["operator", "builtin", "none"] },
+          "revision": { "type": ["string", "null"], "pattern": "^[0-9]+$" },
+          "policy_class": { "type": ["string", "null"], "enum": ["production", "pre-release", "fixture", null] },
+          "generation": { "type": ["string", "null"], "pattern": "^[0-9]+$" },
+          "roots": { "type": "array", "items": { "$ref": "#/components/schemas/KeyView" } },
+          "publishers": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["publisher_id", "keys", "allowed_kinds", "allowed_classes"],
+              "properties": {
+                "publisher_id": { "type": "string" },
+                "keys": { "type": "array", "items": { "$ref": "#/components/schemas/KeyView" } },
+                "allowed_kinds": { "type": "array", "items": { "type": "string" } },
+                "allowed_classes": { "type": "array", "items": { "type": "string" } }
+              }
+            }
+          },
+          "builders": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["builder_id", "keys", "allowed_source_repos"],
+              "properties": {
+                "builder_id": { "type": "string" },
+                "keys": { "type": "array", "items": { "$ref": "#/components/schemas/KeyView" } },
+                "allowed_source_repos": { "type": "array", "items": { "type": "string" } }
+              }
+            }
+          },
+          "freshness": {
+            "type": ["object", "null"],
+            "additionalProperties": false,
+            "required": ["sequence", "issued_at", "expires_at", "revoked_digests", "revoked_keys", "min_security_version"],
+            "properties": {
+              "sequence": { "type": "integer", "minimum": 0 },
+              "issued_at": { "type": "string", "format": "date-time" },
+              "expires_at": { "type": "string", "format": "date-time" },
+              "revoked_digests": { "type": "array", "items": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" } },
+              "revoked_keys": { "type": "array", "items": { "type": "string" } },
+              "min_security_version": { "type": "object", "additionalProperties": { "type": "integer", "minimum": 0 } }
+            }
+          },
+          "freshness_max_age_s": { "type": ["integer", "null"], "minimum": 0 },
+          "anti_rollback": { "type": "object", "additionalProperties": { "type": "integer", "minimum": 0 } },
+          "unavailable_reason": { "type": "string", "enum": ["no_admissible_policy"] }
+        }
+      },
       "NodeRoles": {
         "type": "object",
         "additionalProperties": false,

@@ -298,6 +298,30 @@
       }
     },
     {
+      "operation": "system.trust.get",
+      "method": "GET",
+      "path_template": "/v1/system/trust",
+      "authorities": ["node"],
+      "class": { "kind": "builtin" },
+      "action": { "fixed": "mgmt:system.trust.get" },
+      "body": { "kind": "none" },
+      "idempotency": "not_applicable",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-B29",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": null,
+      "response_schema": "TrustView",
+      "openapi": {
+        "summary": "The package trust policy this node verifies under (SEAM-19 §3.15; S1.6 S6-R20 trimmed v1): source operator, builtin or none, the generation, the roots, publishers and builders as key_id/alg/fingerprint (never the public key bytes), freshness and anti-rollback; ETag is the generation when a policy is present. Needs an unrestricted node.admin session",
+        "success": { "status": 200, "description": "The trust policy view" },
+        "problems": [401, 403, 500]
+      }
+    },
+    {
       "operation": "local.node.claim",
       "method": "POST",
       "path_template": "/local/v1/node/claim",
