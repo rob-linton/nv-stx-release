@@ -38,13 +38,22 @@ pub struct EngineLimits {
 
 impl EngineLimits {
     /// The skeleton's default: 4 MiB records, 16 per page (one-page objects up to 64 MiB; chunked above), bodies up
-    /// to 128 KiB inline.
+    /// to [`DEFAULT_INLINE_MAX`] inline.
     pub const DEFAULT: Self = Self {
         record_size: 4 << 20,
         max_inline_records: MAX_INLINE_RECORDS,
-        inline_max: nv_stx_metadata::value::INLINE_PAYLOAD_MAX as u64,
+        inline_max: DEFAULT_INLINE_MAX,
     };
 }
+
+/// B4: the default inline threshold, 16 KiB. The x86 bench sweep of 7 November 2026 (inline vs record path, same
+/// binary, 4/16/64 KiB × PUT/GET × c1/c32, two rounds) found every cell up to 16 KiB faster inline, but 64 KiB PUT c32
+/// slower in both rounds (546/558 vs 567/572 obj/s; TiKV wrote ~1.8 GiB per cell against ~0.1 GiB), so a larger
+/// default would make some clean cell slower than the record path. A namespace can still raise it to
+/// `INLINE_PAYLOAD_MAX` (`namespace_profiles.inline_max_bytes`).
+pub const DEFAULT_INLINE_MAX: u64 = 16 << 10;
+
+const _: () = assert!(DEFAULT_INLINE_MAX <= nv_stx_metadata::value::INLINE_PAYLOAD_MAX as u64);
 
 /// A PUT's precondition (S3 `If-None-Match: *` / `If-Match`): SEAM-05 guard G3, evaluated by
 /// [`super::publication::publish`] on the head it reads for update inside the publication transaction, never through
