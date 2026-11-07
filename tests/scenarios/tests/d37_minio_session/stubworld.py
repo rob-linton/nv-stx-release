@@ -527,12 +527,13 @@ def s3load(argv):
     if modes().get("s3load_bytes") and mode != "populate":
         # crediting by bytes (RDMA R4): 4 ops complete in the window, 5 ops' worth of bytes fall inside it, 6 ops
         # are verified in all (two finish after it), and the link counters carry the 6 at the stub's overhead
-        secs = float(v.get("--window-s", "1"))
+        # (mode `s3load_prorated` replaces the 5, to break the proration bound)
+        secs, p = float(v.get("--window-s", "1")), modes().get("s3load_prorated", 5)
         print(json.dumps({"kind": "s3load.window", "index": 0, "mode": mode, "size": size,
                           "gb_per_s": 4 * size / secs / 1e9, "credited_objects": 4, "credited_bytes": 4 * size,
-                          "prorated_bytes": 5 * size, "prorated_gb_per_s": 5 * size / secs / 1e9, "refused": {}}))
+                          "prorated_bytes": p * size, "prorated_gb_per_s": p * size / secs / 1e9, "refused": {}}))
         print(json.dumps({"kind": "s3load.summary", "mode": mode, "size": size, "credited_objects": 4,
-                          "prorated_bytes": 5 * size, "verified_bytes": 6 * size, "refused": {},
+                          "prorated_bytes": p * size, "verified_bytes": 6 * size, "refused": {},
                           "product_failure": False}))
         netdev_add(rx=6 * size * OVERHEAD) if mode == "put" else netdev_add(tx=6 * size * OVERHEAD)
         if mode == "put":
