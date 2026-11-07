@@ -44,6 +44,8 @@ pub(crate) const ACTION_SESSION_DELETE_CURRENT: u32 = 9;
 pub(crate) const ACTION_SESSION_EXPIRE: u32 = 19;
 /// SEAM-17 audit code 20, `me.login_credentials.change`: the caller's own password change (nv-stx3's ruling).
 pub(crate) const ACTION_LOGIN_CREDENTIALS_CHANGE: u32 = 20;
+/// SEAM-17 audit code 21, `system.registered_devices.desired_state.update` (nv-stx3's ruling, 8 November 2026).
+pub(crate) const ACTION_DESIRED_STATE_UPDATE: u32 = 21;
 /// SEAM-17 audit code 13, `system.console_bindings.revoke`.
 pub(crate) const ACTION_BINDINGS_REVOKE: u32 = 13;
 /// SEAM-17 audit code 14, `system.console_bindings.delete`.

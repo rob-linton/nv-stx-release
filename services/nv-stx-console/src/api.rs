@@ -57,6 +57,7 @@ use crate::store::{Accounts, CONSOLE_ADMIN_ROLE, ConsoleStore};
 
 pub(crate) mod audit;
 pub(crate) mod channel;
+pub(crate) mod desired;
 pub(crate) mod dev;
 pub(crate) mod enroll;
 pub(crate) mod grants;
@@ -753,6 +754,12 @@ async fn route<S: AsyncRead + Unpin>(
         .and_then(|r| r.strip_prefix('/'))
         .and_then(|r| r.strip_suffix("/credentials/revoke"))
         .filter(|n| !n.is_empty() && !n.contains('/'));
+    let device_desired = head
+        .target
+        .strip_prefix(enroll::REGISTERED_DEVICES_PATH)
+        .and_then(|r| r.strip_prefix('/'))
+        .and_then(|r| r.strip_suffix(desired::SUFFIX))
+        .filter(|n| !n.is_empty() && !n.contains('/'));
     let registry_query = head
         .target
         .strip_prefix(enroll::REGISTERED_DEVICES_PATH)
@@ -843,6 +850,20 @@ async fn route<S: AsyncRead + Unpin>(
         ("PATCH", _) if device.is_some() => {
             enroll::patch_device(
                 device.unwrap_or_default(),
+                if_match,
+                &body,
+                &session,
+                console,
+            )
+            .await
+        }
+        // §3.15.2 desired state (console:devices.admin), the PUT with If-Match
+        ("GET", _) if device_desired.is_some() => {
+            desired::get(device_desired.unwrap_or_default(), &session, console)
+        }
+        ("PUT", _) if device_desired.is_some() => {
+            desired::put(
+                device_desired.unwrap_or_default(),
                 if_match,
                 &body,
                 &session,

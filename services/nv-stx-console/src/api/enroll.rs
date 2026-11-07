@@ -1139,6 +1139,7 @@ pub(crate) async fn redeem(dz: &str, body: &[u8], console: &Arc<Console>) -> Ans
                         revision: previous.map_or(0, |p| p.revision().saturating_add(1)),
                         revoked_credential_floor: 0,
                         pending_delegation: None,
+                        desired: None,
                     };
                     let redeemed = DeviceAuthorization {
                         state: AuthState::Redeemed,

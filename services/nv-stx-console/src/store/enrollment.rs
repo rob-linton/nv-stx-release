@@ -148,6 +148,49 @@ pub(crate) struct RegisteredDevice {
     /// SEAM-23 owner ruling R-C3-2): at most one. Absent from the JSON while none is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) pending_delegation: Option<PendingDelegation>,
+    /// The administrator's desired state for the card (WP-D1-01 T5; SEAM-23 §3.15.2): absent until the first
+    /// `PUT …/desired-state`, and left out of the JSON while absent, so older records encode unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) desired: Option<Box<DesiredState>>,
+}
+
+/// A registered card's desired state (SEAM-23 §3.15.2; OD-CON-10 default: the node-authority items only) at its own
+/// `DesiredStateRevision` (at least 1). It is the console's record of intent: nothing in it executes by itself, and
+/// every change still reaches the card as an ordinary authorized node operation (§3.12).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DesiredState {
+    pub(crate) revision: u64,
+    /// `core`: the core artifact, `sha256:…`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) core: Option<String>,
+    /// `staged`: artifacts to keep staged, `sha256:…`, sorted, without repeats.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) staged: Vec<String>,
+    /// `installations`: system-scope plugin installations, one per `package_id`, sorted by it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) installations: Vec<DesiredInstallation>,
+    /// `node_config`: the node configuration document to apply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) node_config: Option<DesiredNodeConfig>,
+}
+
+/// One §3.15.2 `installations` entry (`config`, a `ConfigDocRef`, is not accepted until that type is defined).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DesiredInstallation {
+    pub(crate) package_id: String,
+    pub(crate) artifact_digest: String,
+    /// `enabled`, `disabled` or `absent`.
+    pub(crate) desired_state: String,
+}
+
+/// The §3.15.2 `node_config` item.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DesiredNodeConfig {
+    pub(crate) document_digest: String,
+    pub(crate) revision: u64,
 }
 
 /// A delegation change awaiting the card's answer (R-C3-2, R-C3-3): the approved groups (names, in `ActionGroup`
