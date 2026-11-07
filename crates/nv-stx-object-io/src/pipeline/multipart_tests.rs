@@ -531,6 +531,18 @@ fn complete_with(
     listed: &[ListedPart<'_>],
     commit: u8,
 ) -> Result<CompleteOutcome, NvStxError> {
+    complete_event(md, ctx, k, listed, commit, None)
+}
+
+/// [`complete_with`] naming `committed_event_id` (WP-D1-07 task 5).
+fn complete_event(
+    md: &Mem,
+    ctx: &RequestContext,
+    k: &[u8],
+    listed: &[ListedPart<'_>],
+    commit: u8,
+    committed_event_id: Option<nv_stx_types::id::OutboxEventId>,
+) -> Result<CompleteOutcome, NvStxError> {
     let k = key(k);
     block_on(complete_upload(
         md,
@@ -546,6 +558,7 @@ fn complete_with(
             committed_at_ns: 1_762_000_000_000_000_001,
             placement_generation: 7,
             handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x27; 16]).unwrap(),
+            committed_event_id,
         },
     ))
 }
@@ -1435,6 +1448,65 @@ fn complete_reads_its_parts_in_batches_not_once_per_part() {
         io::IO_PUBLISH_CONFLICT
     );
     assert_eq!(rows(&md), before, "the conflicted Complete wrote nothing");
+}
+
+/// WP-D1-07 task 5 (XO, 8 November 2026): a CompleteMultipartUpload that names an `object.committed` ID commits exactly
+/// one event, in its own transaction, with the assembled object's final size; its parts write none, a Complete that
+/// names none writes none, and a refused second Complete writes none.
+#[test]
+fn complete_commits_exactly_one_object_committed_with_the_final_size() {
+    use crate::pipeline::committed_event::{Committed, partition_of};
+    use crate::pipeline::publication::tests::committed_events;
+    let listed = |e2: &'static [u8]| {
+        vec![
+            ListedPart {
+                part_number: 1,
+                etag: E1,
+                checksum_alg: 0,
+                checksum: &[],
+            },
+            ListedPart {
+                part_number: 2,
+                etag: e2,
+                checksum_alg: 0,
+                checksum: &[],
+            },
+        ]
+    };
+    let id = nv_stx_types::id::OutboxEventId::from_bytes([0x28; 16]).unwrap();
+    // DENY: no ID named (every node without a consumer), no event
+    let ctx = context();
+    let none = Mem::default();
+    two_parts(&none, &ctx);
+    complete_event(&none, &ctx, KEY, &listed(E2), 0xC5, None).unwrap();
+    assert!(committed_events(&none, &ctx).is_empty());
+    // ALLOW: named, exactly one event, the assembled version's
+    let md = Mem::default();
+    two_parts(&md, &ctx);
+    assert!(
+        committed_events(&md, &ctx).is_empty(),
+        "a part is not a version"
+    );
+    let out = complete_event(&md, &ctx, KEY, &listed(E2), 0xC5, Some(id)).unwrap();
+    assert_eq!(out.logical_length, MIN_PART_SIZE + 7);
+    let got = committed_events(&md, &ctx);
+    assert_eq!(got.len(), 1, "exactly one event: {got:?}");
+    let (p, _, c) = &got[0];
+    assert_eq!(*p, partition_of(bucket_ctx().bucket, &key(KEY)));
+    assert_eq!(
+        *c,
+        Committed {
+            bucket: bucket_ctx().bucket,
+            key: key(KEY),
+            generation: complete_gen(),
+            commit_id: CommitId::from_bytes([0xC5; 16]).unwrap(),
+            version_seq: out.version_seq,
+            length: MIN_PART_SIZE + 7,
+        }
+    );
+    // a second Complete of the same upload is refused and commits nothing
+    assert!(complete_event(&md, &ctx, KEY, &listed(E2), 0xC6, Some(id)).is_err());
+    assert_eq!(committed_events(&md, &ctx).len(), 1);
 }
 
 /// WP-D0-13 task 6 (XO ruling, 7 November 2026): an Abort commits its `gc.handoff` (the upload, for CP-017 to find

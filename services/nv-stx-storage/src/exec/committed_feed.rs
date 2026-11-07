@@ -1,7 +1,8 @@
 //! WP-D1-07 task 5 slice 2: the bed's `object.committed` outbox consumer (SEAM-16 §3.18.4; SEAM-05 §3.28). With a
-//! feed configured, every PutObject publication writes its version's `object.committed` event in its own W6
-//! transaction ([`CommittedFeed::event_id`], `nv_stx_object_io::pipeline::committed_event`), so the event commits with
-//! the version or not at all. After the commit the PUT arm hands the namespace and partition here
+//! feed configured, every PutObject publication and every CompleteMultipartUpload writes its version's
+//! `object.committed` event in its own transaction ([`CommittedFeed::event_id`],
+//! `nv_stx_object_io::pipeline::committed_event`), so the event commits with the version or not at all. After the
+//! commit the PUT (or Complete) arm hands the namespace and partition here
 //! ([`CommittedFeed::committed`]), as it does to the audit sealer. Every [`FEED_TICK`] a background thread
 //! ([`CommittedFeed::run_once`]) drains each queued partition:
 //! 1. one metadata transaction reads the consumer row [`CONSUMER`] (OutboxConsumer `0x72`), the partition's outbox

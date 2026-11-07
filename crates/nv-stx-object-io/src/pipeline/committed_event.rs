@@ -88,6 +88,13 @@ impl Committed {
     }
 }
 
+/// The outbox partition an object's `object.committed` event is written in (SEAM-03 §3.12: SHA-256(bucket_id ‖
+/// esc(key)) mod P), for a consumer told of a commit that returns no outbox position (a CompleteMultipartUpload).
+#[must_use]
+pub fn partition_of(bucket: BucketId, key: &ObjectKey) -> u16 {
+    partition(bucket, key)
+}
+
 /// The `object.committed` draft of `c` under the request `ctx`, in the object's partition (the partition of the PUT's
 /// `audit.required` event). `None` when `c` does not encode (a wiring fault the caller refuses as `ERR_INTERNAL`).
 pub(crate) fn draft(

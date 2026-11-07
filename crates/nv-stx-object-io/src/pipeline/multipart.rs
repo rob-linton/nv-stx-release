@@ -619,6 +619,9 @@ pub struct CompleteRequest<'a> {
     /// The ID of the `gc.handoff` outbox event (SEAM-02 0x0022) the Complete commits with when it takes the head from
     /// another generation (an unversioned overwrite), so CP-017 reclaims the version it supersedes.
     pub handoff_event_id: OutboxEventId,
+    /// (WP-D1-07 task 5) The ID of the `object.committed` outbox event the Complete commits with
+    /// ([`super::committed_event`]), kernel-minted by the caller; `None` writes none (a node with no consumer).
+    pub committed_event_id: Option<OutboxEventId>,
 }
 
 /// A committed CompleteMultipartUpload.
@@ -1074,21 +1077,42 @@ pub async fn complete_upload<Md: MetadataAuthority>(
             .and_then(|h| <[u8; 16]>::try_from(h.record.current.as_slice()).ok())
             .and_then(|g| InternalGenerationId::from_bytes(g).ok())
             .filter(|g| *g != req.generation);
+        let mut events = Vec::new();
         if let Some(generation) = superseded {
             let h = Handoff::Superseded {
                 bucket: req.bucket,
                 key: req.key.clone(),
                 generation,
             };
-            let ev = gc_handoff::draft(
-                ctx,
-                req.handoff_event_id,
-                req.commit_id,
-                req.committed_at_ns,
-                &h,
-            )
-            .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
-            txn.emit(ev).await?;
+            events.push(
+                gc_handoff::draft(
+                    ctx,
+                    req.handoff_event_id,
+                    req.commit_id,
+                    req.committed_at_ns,
+                    &h,
+                )
+                .ok_or_else(|| refuse(err::ERR_INTERNAL))?,
+            );
+        }
+        // WP-D1-07 task 5 (SEAM-05 §3.28): the assembled version's object.committed event commits with it, as a PUT
+        // publication's does, in the same emit (the object's partition: one head read), only when a consumer exists
+        if let Some(event_id) = req.committed_event_id {
+            let c = super::committed_event::Committed {
+                bucket: req.bucket,
+                key: req.key.clone(),
+                generation: req.generation,
+                commit_id: req.commit_id,
+                version_seq: set.version.version_seq,
+                length: a.total,
+            };
+            events.push(
+                super::committed_event::draft(ctx, event_id, req.committed_at_ns, &c)
+                    .ok_or_else(|| refuse(err::ERR_INTERNAL))?,
+            );
+        }
+        if !events.is_empty() {
+            txn.emit_all(events).await?;
         }
         out = Some((set.version.version_seq, a.total, a.etag));
         Ok(())
