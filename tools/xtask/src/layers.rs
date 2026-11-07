@@ -2708,6 +2708,8 @@ const SEALED_FNS: &[&str] = &[
     "new",
     "for_test",
     "bed_probe_root",
+    // B3: CapabilityBinding's unresolved-read constructor
+    "new_unresolved_read",
 ];
 
 /// The modules whose path segment, followed by a pasted one, can reach a sealed entry point: the kernel's `ids`
@@ -4771,6 +4773,8 @@ pub const KERNEL_ONLY_CONSTRUCTORS: &[(&str, &str)] = &[
     ("ObjectVersionIdentity", "new"),
     // since SEAM-02 0.22 (D36 D4a), the capability binding; bytes decode only to `CapabilityBindingClaim`
     ("CapabilityBinding", "new"),
+    // B3: the unresolved-Current read binding, the kernel issuer's alone
+    ("CapabilityBinding", "new_unresolved_read"),
 ];
 
 /// The kernel-only constructors of SEAM-02 (INV-DM-32, OD-DM-17; CT-DM-12): `RequestContext::mint`,

@@ -41,16 +41,17 @@ use nv_stx_s3::adapter::{
     S3Response, SuccessOutcome,
 };
 use nv_stx_s3::op::{
-    Conditions, OperationArgs, PayloadMode, S3OperationId, VerifiedRequestEvidence,
+    Conditions, IfMatch, OperationArgs, PayloadMode, RangeSpec, S3OperationId,
+    VerifiedRequestEvidence,
 };
 use nv_stx_s3::sigv4::SigningKeyProvider;
 use nv_stx_types::context::{AccessClass, ObjectTarget};
 use nv_stx_types::handle::ByteRange;
-use nv_stx_types::id::{InternalGenerationKind, ScopedCapabilityKind};
+use nv_stx_types::id::{InternalGenerationId, InternalGenerationKind, ScopedCapabilityKind};
 use nv_stx_types::name::ObjectKey;
 use nv_stx_types::processing::ReleaseState;
 use nv_stx_types::scope::BucketScope;
-use nv_stx_types::version::VersionKind;
+use nv_stx_types::version::{PublicVersionId, VersionKind, VersionToken};
 use nv_stx_types::{Cbe as _, DomainError, NamespaceScope, PublicVersionSelector};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use zeroize::Zeroizing;
@@ -201,6 +202,17 @@ pub(super) fn body_key<'r>(r: &Relay<'r, '_>) -> Result<&'r dyn SigningKeyProvid
 
 pub(super) fn code(c: ErrorCode) -> S3Error {
     S3Error::code(c)
+}
+
+/// B3 (SEAM-20 INV-ERR-06): the code an unresolved GET's refusal renders with. The worker answers an absent key, a
+/// foreign key and a current delete marker alike with `IO_NOT_FOUND`; the client gets exactly the concealed miss the
+/// lb's own ResolveRead gave a missing key (`ERR_CONCEALED_NOT_FOUND`), so the move changes no response byte.
+pub(super) fn unresolved_get_code(c: ErrorCode) -> ErrorCode {
+    if c == io::IO_NOT_FOUND {
+        err::ERR_CONCEALED_NOT_FOUND
+    } else {
+        c
+    }
 }
 
 pub(super) fn exec_err(e: ExecFail) -> S3Error {
@@ -701,6 +713,137 @@ impl<C: MonotonicClock> Pipeline<C> {
                 // removed between the resolution and the commit: the key is gone, as the client asked
                 Err(e) if e.code == io::IO_NOT_FOUND => Ok(deleted()),
                 Err(e) => Err(exec_err(e)),
+            };
+        }
+        // B3: one metadata snapshot per GET. Unless If-Match lists more than one tag (or one too long for the wire), the
+        // lb resolves nothing: the worker resolves the current version once, in the snapshot it admits from, checks
+        // the range and If-Match against it and confirms the head the response is rendered from
+        let unresolved_if_match = match &conditions.if_match {
+            None | Some(IfMatch::Any) => Some(Vec::new()),
+            Some(IfMatch::Tags(t)) => match t.as_slice() {
+                [one] if one.len() <= nv_stx_rpc::exec::MAX_ETAG => Some(one.clone()),
+                _ => None,
+            },
+        };
+        if let (true, Some(if_match)) = (get, unresolved_if_match) {
+            // SEAM-14 INV-AUZ-68: an ObjectRead GET of Current binds no generation and the whole range; storage pins
+            // the generation it resolves and serves only bytes of it (XO GO, SEAM-02 row: conditions (1)-(4))
+            let all = ByteRange::new(0, u64::MAX).ok_or_else(|| code(err::ERR_INTERNAL))?;
+            let token = issue_with(None, None, all, CapKind::ObjectRead)?;
+            parts.capability = Zeroizing::new(token.into_token());
+            let target = px::ReadTarget {
+                bucket: bucket.bucket.as_bytes().to_vec(),
+                key: key_bytes.to_vec(),
+                // empty: the current version, unresolved
+                generation: Vec::new(),
+                range: None,
+                range_spec: requested.map(|s| match s {
+                    RangeSpec::FromTo(first, last) => px::RangeSpec {
+                        first: Some(first),
+                        last: Some(last),
+                        suffix_len: None,
+                    },
+                    RangeSpec::From(first) => px::RangeSpec {
+                        first: Some(first),
+                        last: None,
+                        suffix_len: None,
+                    },
+                    RangeSpec::Suffix(n) => px::RangeSpec {
+                        first: None,
+                        last: None,
+                        suffix_len: Some(n),
+                    },
+                }),
+                if_match,
+            };
+            let mut rendered: Option<(S3Response, u64)> = None;
+            let adapter = &self.adapter;
+            let request_id = &r.header.request_id;
+            let close = r.close;
+            // the head the worker confirms is the one rendered: its generation, length, ETag, type, time, version
+            // and the bytes it serves (SEAM-08 HeadConfirm 3-8), so headers and body come from one snapshot
+            let mut render = |hc: &px::HeadConfirm| -> Option<Vec<u8>> {
+                let (first, end) = hc
+                    .served
+                    .map_or((0, hc.length), |s| (s.start, s.end_exclusive));
+                let len = end.checked_sub(first)?;
+                // a commit time ResolveRead would refuse to answer (ERR_INTERNAL) is never rendered either
+                if hc.last_modified_ms == 0 {
+                    return None;
+                }
+                let version = if hc.public_version.is_empty() {
+                    None
+                } else {
+                    let g = <[u8; 16]>::try_from(hc.public_version.as_slice())
+                        .ok()
+                        .and_then(|b| InternalGenerationId::from_bytes(b).ok())?;
+                    Some(PublicVersionId::Versioned(VersionToken::of(g)).to_string())
+                };
+                let head = adapter.render_success(
+                    SuccessOutcome::GetObjectHead {
+                        etag: &hc.etag,
+                        content_type: hc.content_type.as_bytes(),
+                        last_modified_ms: hc.last_modified_ms,
+                        version_id: version.as_deref().map(str::as_bytes),
+                        // `None` for no Range header: the whole object, 200
+                        range: requested.map(|_| ContentRange {
+                            first,
+                            last: end.saturating_sub(1),
+                            total: hc.length,
+                        }),
+                        content_length: len,
+                    },
+                    request_id,
+                );
+                // CP-021 refused the head (SEAM-07 INV-S3-19): nothing reaches the client, the stream is refused
+                if !(200..300).contains(&head.status) {
+                    return None;
+                }
+                let framed = super::render::frame(&head, true, close);
+                rendered = Some((head, len));
+                Some(framed)
+            };
+            let emit_at = Instant::now();
+            let mut out = GetOut::pending(body);
+            let result = exec
+                .get_unresolved(&eh, parts, target, &mut render, &mut out)
+                .await;
+            let started = out.started();
+            return match (result, rendered) {
+                (Ok(()), Some((head, len))) => {
+                    self.stage.meters.emit.record(len, emit_at.elapsed());
+                    Ok(Relayed::Streamed {
+                        head,
+                        aborted: None,
+                    })
+                }
+                (Ok(()), None) => Err(code(err::ERR_INTERNAL)),
+                // nothing on the connection yet: the worker's refusal renders as a resolved GET's would (a miss and a
+                // current delete marker are the one concealed NoSuchKey, IO_NOT_FOUND; 412; 416; 403 unreleased)
+                (Err(e), _) if !started => {
+                    // SEAM-14 INV-AUZ-29: the worker found the decision's policy or a guard moved since it was read;
+                    // the cached answer for this credential and bucket is dropped, and the request refused
+                    if e.code == auz::AUZ_STALE_GENERATION || e.code == dm::DM_STALE_GENERATION {
+                        self.policy_cache
+                            .evict(&r.ev.credential, &r.decided.bucket.bucket);
+                    }
+                    let c = unresolved_get_code(e.code);
+                    Err(exec_err(ExecFail { code: c, ..e }))
+                }
+                (Err(e), rendered) => {
+                    tracing::warn!(
+                        err.code = e.code.name(),
+                        rule = e.rule,
+                        "a streamed GET stopped after its head; the connection is aborted"
+                    );
+                    let Some((head, _)) = rendered else {
+                        return Err(code(err::ERR_INTERNAL));
+                    };
+                    Ok(Relayed::Streamed {
+                        head,
+                        aborted: Some(e.code),
+                    })
+                }
             };
         }
         if get {

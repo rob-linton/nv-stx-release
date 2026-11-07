@@ -370,6 +370,51 @@ fn get_happy_path_and_byte_rules() {
     assert!(ranged().on_window_posted(&posted(4, 6)).is_err(), "past");
 }
 
+/// B3: an unresolved GET adopts the worker's `HeadConfirm` at `Accepted` and then holds every window to it: the whole
+/// object when `served` is absent, else exactly the served range from its first byte. DENY: windows outside the adopted
+/// head, and an Accepted with no head.
+#[test]
+fn b3_an_unresolved_get_adopts_the_confirmed_head_and_its_served_range() {
+    let unresolved = |served: Option<ByteRange>| {
+        let mut op = Operation::read_unresolved(scope());
+        op.reserve().expect("reserve");
+        op.credit_granted(&grant()).expect("grant");
+        let mut a = accepted_read(&head());
+        if let Some(h) = a.head.as_mut() {
+            h.served = served;
+        }
+        assert_eq!(op.on_accepted(&a), Ok(Step::HeadersMayBeSent));
+        op
+    };
+    // PRESERVE: the whole object (length 10)
+    let mut op = unresolved(None);
+    op.on_window_posted(&posted(0, 10)).expect("whole");
+    op.on_stream_end(&StreamEnd { total_len: 10 })
+        .expect("whole end");
+    // PRESERVE: the served range [4, 9)
+    let range = || {
+        unresolved(Some(ByteRange {
+            start: 4,
+            end_exclusive: 9,
+        }))
+    };
+    let mut op = range();
+    op.on_window_posted(&posted(4, 5)).expect("served");
+    op.on_stream_end(&StreamEnd { total_len: 5 })
+        .expect("served end");
+    // DENY: outside the adopted head
+    assert!(unresolved(None).on_window_posted(&posted(0, 11)).is_err());
+    assert!(range().on_window_posted(&posted(0, 5)).is_err(), "from 0");
+    assert!(range().on_window_posted(&posted(4, 6)).is_err(), "past");
+    // DENY: an Accepted without a head
+    let mut op = Operation::read_unresolved(scope());
+    op.reserve().expect("reserve");
+    op.credit_granted(&grant()).expect("grant");
+    let mut a = accepted_read(&head());
+    a.head = None;
+    assert!(op.on_accepted(&a).is_err());
+}
+
 #[test]
 fn a_get_completed_needs_its_audit_evidence() {
     // §3.28 / exec.proto: `Completed.audit` is required on every Completed, a GET's ReadDone included. The b1 shape of 6
