@@ -288,7 +288,8 @@ async fn serve_conn<E: IdEntropy, C: MonotonicClock>(
         let last = answered.saturating_add(1) >= limits.requests_per_connection;
         // boxed: one request's future is large, and the connection future must not carry it inline. D37 item C: its
         // steps are timed into a per-request collector while spans are attached (bed_spans, child spans)
-        // SEAM-18 INV-TEL-45: the root decides its trace's sampling once; storage honours it from the envelopes
+        // SEAM-18 INV-TEL-45: the root's trace ID is its RequestId; the root also decides the trace's sampling once
+        // (§3.14), and storage honours that from the envelopes
         let root = super::Root {
             id: request_id,
             flags: crate::bed_spans::SPANS.root(&request_id),
