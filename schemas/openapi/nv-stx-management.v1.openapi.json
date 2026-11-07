@@ -199,6 +199,50 @@
         "required": ["principal_id", "login", "audience", "roles", "session"],
         "type": "object"
       },
+      "NodeRoles": {
+        "additionalProperties": false,
+        "description": "GET /v1/system/nodes/{node_id}/roles (SEAM-17 §3.12 node routes, self only; S1.6 S6-R11): nv-stx-mgmt-api `node::NodeRoles`, the same role list readiness and the node view report",
+        "properties": {
+          "node_id": { "pattern": "^nd_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "roles": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "assigned": { "type": "boolean" },
+                "ready": { "type": "boolean" },
+                "role": { "enum": ["lb", "storage", "kms"], "type": "string" }
+              },
+              "required": ["role", "assigned", "ready"],
+              "type": "object"
+            },
+            "type": "array"
+          }
+        },
+        "required": ["node_id", "roles"],
+        "type": "object"
+      },
+      "NodeServices": {
+        "additionalProperties": false,
+        "description": "GET /v1/system/nodes/{node_id}/services (SEAM-17 §3.12 node routes, self only; S1.6 S6-R11): nv-stx-mgmt-api `node::NodeServices`, the agent and the three role services with their systemd units",
+        "properties": {
+          "node_id": { "pattern": "^nd_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "services": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "service": { "type": "string" },
+                "state": { "enum": ["running", "not_installed"], "type": "string" },
+                "unit": { "type": "string" }
+              },
+              "required": ["service", "unit", "state"],
+              "type": "object"
+            },
+            "type": "array"
+          }
+        },
+        "required": ["node_id", "services"],
+        "type": "object"
+      },
       "NodeView": {
         "additionalProperties": false,
         "description": "GET /v1/system/nodes/{node_id} (SEAM-17 §3.12 node routes, self only), trimmed v1 (S1.6 S6-R7): nv-stx-mgmt-api `node::NodeView`. `platform` is null, with `platform_unavailable_reason`, when the agent holds no platform facts",
@@ -434,6 +478,43 @@
           "policy_generation",
           "restricted_host_maintenance"
         ],
+        "type": "object"
+      },
+      "SystemHealth": {
+        "additionalProperties": false,
+        "description": "GET /v1/system/health at node authority (SEAM-17 §3.11; S1.6 S6-R10 trimmed v1): nv-stx-mgmt-api `discovery::SystemHealth`. `status` is pass when every service component passes; an unassigned role or an unassociated cluster is no failure on an empty host (INV-MGT-02). No secret, path or address",
+        "properties": {
+          "as_of": { "format": "date-time", "type": "string" },
+          "authority_scope": { "enum": ["node"], "type": "string" },
+          "components": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "kind": { "enum": ["service", "role"], "type": "string" },
+                "name": { "type": "string" },
+                "status": { "enum": ["pass", "fail", "not_assigned"], "type": "string" }
+              },
+              "required": ["name", "kind", "status"],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "dependencies": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "name": { "type": "string" },
+                "status": { "enum": ["not_associated"], "type": "string" }
+              },
+              "required": ["name", "status"],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "node_id": { "pattern": "^nd_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "status": { "enum": ["pass", "fail"], "type": "string" }
+        },
+        "required": ["authority_scope", "node_id", "as_of", "status", "components", "dependencies"],
         "type": "object"
       },
       "UploadFailure": {
@@ -900,6 +981,31 @@
         "x-nv-stx-route-class": "Builtin"
       }
     },
+    "/v1/system/health": {
+      "get": {
+        "operationId": "discovery.system_health.get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/SystemHealth" } }
+            },
+            "description": "System health"
+          },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "The serving node's health inventory (SEAM-17 §3.11 at node authority; S1.6 S6-R10 trimmed v1): overall status, the service and role components and the cluster dependency; needs a session (OD-MGT-27 (b))",
+        "x-nv-stx-action": "mgmt:discovery.system_health.get",
+        "x-nv-stx-authority": ["node"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B24",
+        "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-route-class": "Builtin"
+      }
+    },
     "/v1/system/nodes/{node_id}": {
       "get": {
         "operationId": "system.nodes.get",
@@ -918,6 +1024,76 @@
         "security": [{ "session": [] }],
         "summary": "This node's view (SEAM-17 §3.12 node routes, self only; S1.6 S6-R7 trimmed v1): core build, platform facts, development mode, roles and links. Needs an unrestricted node.admin session; a node_id other than this node's is the concealed 404, as for an unknown route",
         "x-nv-stx-action": "mgmt:system.nodes.get",
+        "x-nv-stx-authority": ["node"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B01",
+        "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-route-class": "Builtin"
+      },
+      "parameters": [
+        {
+          "in": "path",
+          "name": "node_id",
+          "required": true,
+          "schema": { "pattern": "^nd_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ]
+    },
+    "/v1/system/nodes/{node_id}/roles": {
+      "get": {
+        "operationId": "system.nodes.roles.list",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/NodeRoles" } }
+            },
+            "description": "The node's roles"
+          },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "This node's roles (SEAM-17 §3.12 node routes, self only; S1.6 S6-R11): lb, storage and kms with assigned and ready, the list readiness reports. Needs an unrestricted node.admin session; a node_id other than this node's is the concealed 404, as for an unknown route",
+        "x-nv-stx-action": "mgmt:system.nodes.roles.list",
+        "x-nv-stx-authority": ["node"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B01",
+        "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-route-class": "Builtin"
+      },
+      "parameters": [
+        {
+          "in": "path",
+          "name": "node_id",
+          "required": true,
+          "schema": { "pattern": "^nd_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ]
+    },
+    "/v1/system/nodes/{node_id}/services": {
+      "get": {
+        "operationId": "system.nodes.services.list",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/NodeServices" } }
+            },
+            "description": "The node's services"
+          },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "This node's services (SEAM-17 §3.12 node routes, self only; S1.6 S6-R11): the agent and the lb, storage and kms services with their systemd units and state. Needs an unrestricted node.admin session; a node_id other than this node's is the concealed 404, as for an unknown route",
+        "x-nv-stx-action": "mgmt:system.nodes.services.list",
         "x-nv-stx-authority": ["node"],
         "x-nv-stx-channel-delegable": false,
         "x-nv-stx-dev-only": false,

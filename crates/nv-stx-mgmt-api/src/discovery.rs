@@ -25,6 +25,8 @@ pub const CAPABILITIES_PATH: &str = "/v1/capabilities";
 pub const READINESS_PATH: &str = "/v1/readiness";
 /// `GET /v1/openapi.json`.
 pub const OPENAPI_PATH: &str = "/v1/openapi.json";
+/// `GET /v1/system/health` (S1.6 S6-R10).
+pub const SYSTEM_HEALTH_PATH: &str = "/v1/system/health";
 
 /// The committed coverage manifest (SEAM-17 §3.26), compiled in.
 const COVERAGE_MANIFEST: &str = include_str!("../../../schemas/openapi/coverage-manifest.json");
@@ -159,17 +161,112 @@ impl Readiness {
                 state: "unconfigured".to_owned(),
                 reasons: vec!["no_storage_profile_installed".to_owned()],
             },
-            roles: ["lb", "storage", "kms"]
-                .into_iter()
-                .map(|role| RoleReadiness {
-                    role: role.to_owned(),
-                    assigned: false,
-                    ready: false,
-                })
-                .collect(),
+            roles: crate::node::empty_host_roles(),
             installed_count: 0,
             development,
         }
+    }
+}
+
+/// One component of [`SystemHealth`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HealthComponent {
+    /// A service name (`nv-stx-agent`) or a role (`lb`, `storage`, `kms`).
+    pub name: String,
+    /// `service` or `role`.
+    pub kind: String,
+    /// `pass` or `fail`; a role not assigned to this node is `not_assigned`.
+    pub status: String,
+}
+
+/// One dependency of [`SystemHealth`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HealthDependency {
+    /// `cluster`.
+    pub name: String,
+    /// `not_associated` while the node has no cluster association (DEV-0).
+    pub status: String,
+}
+
+/// `GET /v1/system/health` (SEAM-17 §3.11 health inventory at node authority; S1.6 S6-R10 trimmed v1).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SystemHealth {
+    /// `node`.
+    pub authority_scope: AuthorityScopeWire,
+    /// The node ID text.
+    pub node_id: String,
+    /// When the answer was computed.
+    pub as_of: Rfc3339Millis,
+    /// `pass` when every service component passes, else `fail`.
+    pub status: String,
+    /// The installed services, then the roles.
+    pub components: Vec<HealthComponent>,
+    /// The external dependencies.
+    pub dependencies: Vec<HealthDependency>,
+}
+
+impl SystemHealth {
+    /// The health of a node with these `services` and `roles` (S6-R10): an installed service is a component that
+    /// passes when `running`; a role is a component, `not_assigned` unless assigned, then `pass` when ready. A service
+    /// not installed and an unassigned role are no failure on an empty host (INV-MGT-02): the overall status is `pass`
+    /// when every service component passes. The cluster dependency is `not_associated` (no CP-023 association in DEV-0).
+    #[must_use]
+    pub fn of(
+        node_id: String,
+        as_of: Rfc3339Millis,
+        services: &[crate::node::NodeService],
+        roles: &[RoleReadiness],
+    ) -> Self {
+        let pass_fail = |ok: bool| if ok { "pass" } else { "fail" }.to_owned();
+        let mut components: Vec<HealthComponent> = services
+            .iter()
+            .filter(|s| s.state != "not_installed")
+            .map(|s| HealthComponent {
+                name: s.service.clone(),
+                kind: "service".to_owned(),
+                status: pass_fail(s.state == "running"),
+            })
+            .collect();
+        components.extend(roles.iter().map(|r| HealthComponent {
+            name: r.role.clone(),
+            kind: "role".to_owned(),
+            status: if r.assigned {
+                pass_fail(r.ready)
+            } else {
+                "not_assigned".to_owned()
+            },
+        }));
+        let status = pass_fail(
+            components
+                .iter()
+                .filter(|c| c.kind == "service")
+                .all(|c| c.status == "pass"),
+        );
+        Self {
+            authority_scope: AuthorityScopeWire::Node,
+            node_id,
+            as_of,
+            status,
+            components,
+            dependencies: vec![HealthDependency {
+                name: "cluster".to_owned(),
+                status: "not_associated".to_owned(),
+            }],
+        }
+    }
+
+    /// The zero-plugin host's health, from the same role and service lists the node routes report.
+    #[must_use]
+    pub fn empty_host(node_id: String, as_of: Rfc3339Millis) -> Self {
+        Self::of(
+            node_id,
+            as_of,
+            &crate::node::empty_host_services(),
+            &crate::node::empty_host_roles(),
+        )
     }
 }
 
@@ -390,6 +487,52 @@ mod tests {
         assert_eq!(v["data"]["state"], "unconfigured");
         assert_eq!(v["roles"].as_array().unwrap().len(), 3);
         assert_eq!(v["as_of"], "1970-01-01T00:00:00.000Z");
+        // S6-R11: readiness's role list is the node routes' one source
+        assert_eq!(r.roles, crate::node::empty_host_roles());
         assert_eq!(serde_json::from_value::<Readiness>(v).unwrap(), r);
+    }
+
+    /// S6-R10: the empty host passes (the agent service passes; the unassigned roles and the unassociated cluster are
+    /// no failure), with the agent, then lb/storage/kms not_assigned, and the cluster not_associated. DENY: a service
+    /// that is installed but not running fails the whole answer; an assigned role that is not ready is a failed
+    /// component but, as a role, does not fail the answer.
+    #[test]
+    fn the_system_health_body() {
+        let t = || Rfc3339Millis::from_unix_millis(0).unwrap();
+        let h = SystemHealth::empty_host("nd_x".to_owned(), t());
+        let v = serde_json::to_value(&h).unwrap();
+        assert_eq!(
+            v,
+            serde_json::json!({"authority_scope": "node", "node_id": "nd_x",
+                "as_of": "1970-01-01T00:00:00.000Z", "status": "pass",
+                "components": [
+                    {"name": "nv-stx-agent", "kind": "service", "status": "pass"},
+                    {"name": "lb", "kind": "role", "status": "not_assigned"},
+                    {"name": "storage", "kind": "role", "status": "not_assigned"},
+                    {"name": "kms", "kind": "role", "status": "not_assigned"}],
+                "dependencies": [{"name": "cluster", "status": "not_associated"}]})
+        );
+        assert_eq!(serde_json::from_value::<SystemHealth>(v).unwrap(), h);
+
+        let mut services = crate::node::empty_host_services();
+        services[1].state = "failed".to_owned();
+        let failed = SystemHealth::of("nd_x".to_owned(), t(), &services, &[]);
+        assert_eq!(failed.status, "fail");
+        assert_eq!(failed.components[1].status, "fail");
+        let mut roles = crate::node::empty_host_roles();
+        roles[0].assigned = true;
+        let unready = SystemHealth::of(
+            "nd_x".to_owned(),
+            t(),
+            &crate::node::empty_host_services(),
+            &roles,
+        );
+        assert_eq!(
+            (
+                unready.status.as_str(),
+                unready.components[1].status.as_str()
+            ),
+            ("pass", "fail")
+        );
     }
 }

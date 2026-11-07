@@ -580,7 +580,7 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
             ops.push((method.to_owned(), path.to_owned()));
         }
     }
-    assert_eq!(ops.len(), 17, "the routes this host serves: {ops:?}");
+    assert_eq!(ops.len(), 20, "the routes this host serves: {ops:?}");
     assert_eq!(reserved.len(), 2, "the Reserved rows: {reserved:?}");
     // logout revokes the bearer, so it runs last
     ops.sort_by_key(|(m, p)| (m.as_str(), p.as_str()) == ("DELETE", CURRENT_SESSION_PATH));
@@ -984,6 +984,160 @@ fn the_node_view_is_self_only_and_needs_node_admin() {
         v.platform_unavailable_reason.as_deref(),
         Some(PLATFORM_FACTS_UNAVAILABLE)
     );
+}
+
+/// `GET /v1/system/nodes/{node_id}/roles` and `.../services` (S1.6 S6-R11, self only), each as `nv-stxctl node roles`
+/// and `node services` send it. DENY: no session is 401; the claim's restricted session is 403 `AUZ_DENIED` with no
+/// body; another node's ID and a malformed one are the concealed 404, body-equal to an unknown route's, for the admin
+/// and the restricted session alike. ALLOW: node.admin on this node's own ID gets the roles (lb, storage, kms
+/// unassigned and not ready, exactly readiness's list) and the services (the agent running, the role services not
+/// installed, each with its unit).
+#[test]
+fn the_node_roles_and_services_are_self_only_and_need_node_admin() {
+    use nv_stx_mgmt_api::health::get_request;
+    use nv_stx_mgmt_api::node::{NodeRoles, NodeServices, roles_path, services_path};
+    let d = tmp("noderoles");
+    let h = host(&d.0, 41);
+    let restricted = claim(&h, "admin");
+    let token = login(&h, "admin");
+    let ctl = |target: &str, t: Option<&str>| {
+        get_request(target, "node:7443", t, "nv-stxctl/test").unwrap()
+    };
+    let (unknown_status, _, unknown_body) =
+        ask(&h, ctl("/v1/system/no-such-route", Some(&token)).as_bytes());
+    assert_eq!(unknown_status, 404, "{unknown_body}");
+    let own = node(41).to_text();
+    for (path, leak) in [
+        (roles_path as fn(&str) -> String, "\"roles\""),
+        (services_path, "\"services\""),
+    ] {
+        // DENY: no session
+        let (status, _, body) = ask(&h, ctl(&path(&own), None).as_bytes());
+        assert_eq!(
+            (status, detail(&body)),
+            (401, "AUZ_TOKEN_INVALID".to_owned()),
+            "{}",
+            path(&own)
+        );
+        // DENY: the restricted claim session on this node's own ID
+        let (status, _, body) = ask(&h, ctl(&path(&own), Some(&restricted)).as_bytes());
+        assert_eq!(
+            (status, detail(&body)),
+            (403, "AUZ_DENIED".to_owned()),
+            "{body}"
+        );
+        assert!(!body.contains(leak), "no body: {body}");
+        // DENY: another node's ID and a malformed one are the concealed 404
+        for other in [node(42).to_text(), "nd_".to_owned(), "x".to_owned()] {
+            for t in [&token, &restricted] {
+                let (status, _, body) = ask(&h, ctl(&path(&other), Some(t)).as_bytes());
+                assert_eq!(status, 404, "{other}: {body}");
+                assert!(json(&body).get("detail_code").is_none(), "{body}");
+                assert_eq!(
+                    without_request_id(&body),
+                    without_request_id(&unknown_body),
+                    "{other}"
+                );
+            }
+        }
+    }
+
+    // ALLOW: node.admin on its own ID
+    let (status, head, body) = ask(&h, ctl(&roles_path(&own), Some(&token)).as_bytes());
+    assert_eq!(status, 200, "{body}");
+    assert!(head.contains("content-type: application/json"), "{head}");
+    let roles: NodeRoles = serde_json::from_str(&body).unwrap();
+    assert_eq!(roles.node_id, own);
+    let got: Vec<_> = roles
+        .roles
+        .iter()
+        .map(|r| (r.role.as_str(), r.assigned, r.ready))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ("lb", false, false),
+            ("storage", false, false),
+            ("kms", false, false)
+        ]
+    );
+    // the same list readiness reports (one source)
+    let (_, _, ready) = ask(&h, ctl(READINESS_PATH, Some(&token)).as_bytes());
+    assert_eq!(json(&ready)["roles"], json(&body)["roles"]);
+
+    let (status, _, body) = ask(&h, ctl(&services_path(&own), Some(&token)).as_bytes());
+    assert_eq!(status, 200, "{body}");
+    let services: NodeServices = serde_json::from_str(&body).unwrap();
+    assert_eq!(services.node_id, own);
+    let got: Vec<_> = services
+        .services
+        .iter()
+        .map(|s| (s.service.as_str(), s.unit.as_str(), s.state.as_str()))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ("nv-stx-agent", "nv-stx-agent.service", "running"),
+            ("nv-stx-lb", "nv-stx-lb.service", "not_installed"),
+            ("nv-stx-storage", "nv-stx-storage.service", "not_installed"),
+            ("nv-stx-kms", "nv-stx-kms.service", "not_installed")
+        ]
+    );
+}
+
+/// `GET /v1/system/health` (S1.6 S6-R10), as `nv-stxctl system health show` sends it. DENY: no session and a token
+/// that is no session are 401 with no health body. ALLOW: the admin and the restricted claim session get 200: node
+/// authority, this node's ID, status `pass` on the empty host, the agent service passing, the three roles
+/// `not_assigned` and the cluster `not_associated`.
+#[test]
+fn system_health_needs_a_session_and_passes_on_an_empty_host() {
+    use nv_stx_mgmt_api::discovery::{SYSTEM_HEALTH_PATH, SystemHealth};
+    use nv_stx_mgmt_api::health::get_request;
+    let d = tmp("syshealth");
+    let h = host(&d.0, 43);
+    let restricted = claim(&h, "admin");
+    let token = login(&h, "admin");
+    let ctl = |t: Option<&str>| {
+        get_request(SYSTEM_HEALTH_PATH, "node:7443", t, "nv-stxctl/test").unwrap()
+    };
+    for t in [None, Some("nvx1a_not-a-session")] {
+        let (status, _, body) = ask(&h, ctl(t).as_bytes());
+        assert_eq!(
+            (status, detail(&body)),
+            (401, "AUZ_TOKEN_INVALID".to_owned()),
+            "{t:?}"
+        );
+        assert!(!body.contains("components"), "no body: {body}");
+    }
+    for t in [&token, &restricted] {
+        let (status, head, body) = ask(&h, ctl(Some(t)).as_bytes());
+        assert_eq!(status, 200, "{body}");
+        assert!(head.contains("content-type: application/json"), "{head}");
+        let v: SystemHealth = serde_json::from_str(&body).unwrap();
+        assert_eq!(v.status, "pass", "{body}");
+        assert_eq!(v.node_id, node(43).to_text());
+        assert_eq!(json(&body)["authority_scope"], "node");
+        let comps: Vec<_> = v
+            .components
+            .iter()
+            .map(|c| (c.name.as_str(), c.kind.as_str(), c.status.as_str()))
+            .collect();
+        assert_eq!(
+            comps,
+            [
+                ("nv-stx-agent", "service", "pass"),
+                ("lb", "role", "not_assigned"),
+                ("storage", "role", "not_assigned"),
+                ("kms", "role", "not_assigned")
+            ]
+        );
+        let deps: Vec<_> = v
+            .dependencies
+            .iter()
+            .map(|x| (x.name.as_str(), x.status.as_str()))
+            .collect();
+        assert_eq!(deps, [("cluster", "not_associated")]);
+    }
 }
 
 /// The agent's `STATUS=` text (lifecycle::serve::STATUS_STARTED; XO, 7 November 2026) is true of what agent.mgmt

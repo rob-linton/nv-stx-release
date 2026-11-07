@@ -657,6 +657,21 @@ fn cli_calls_resolve_to_their_operations() {
             get_request(READINESS_PATH, "h:1", None, "t").unwrap(),
         ),
         ("node show", get(Command::NodeShow(Some(ND.to_owned())))),
+        // S6-R12: node roles|services without an ID read readiness first, then the item
+        (
+            "node roles",
+            get_request(READINESS_PATH, "h:1", None, "t").unwrap(),
+        ),
+        ("node roles", get(Command::NodeRoles(Some(ND.to_owned())))),
+        (
+            "node services",
+            get_request(READINESS_PATH, "h:1", None, "t").unwrap(),
+        ),
+        (
+            "node services",
+            get(Command::NodeServices(Some(ND.to_owned()))),
+        ),
+        ("system health show", get(Command::SystemHealthShow)),
     ];
     let mut built: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
     for (cmd, req) in &sent {
@@ -879,4 +894,101 @@ fn the_output_flag_is_table_or_json() {
         assert_eq!(code, 0, "{command:?}");
         assert_eq!(out, format!("{body}\n").into_bytes(), "{command:?}");
     }
+}
+
+/// `system health show`, `node roles [<node_id>]` and `node services [<node_id>]` (S6-R12). ALLOW: each verb parses
+/// and builds its request (`GET /v1/system/health`, `.../nodes/<id>/roles`, `.../nodes/<id>/services`); without an ID
+/// the readiness request goes first and the item uses the ID it names, on the same session; `--output json` prints
+/// `system health show`'s and `node roles`'s body byte-equal. DENY: a malformed ID, an extra word and a refused
+/// readiness (exit 3, no second request) stop the verb.
+#[test]
+fn the_health_roles_and_services_verbs() {
+    let g = ["--endpoint", "https://h:1", "--ca-file", "/c"];
+    let parse = |words: &[&str]| parse_argv(&[&g[..], words].concat()).map(|r| r.command);
+    assert_eq!(
+        parse(&["system", "health", "show"]),
+        Ok(Command::SystemHealthShow)
+    );
+    assert_eq!(parse(&["node", "roles"]), Ok(Command::NodeRoles(None)));
+    assert_eq!(
+        parse(&["node", "roles", ND]),
+        Ok(Command::NodeRoles(Some(ND.to_owned())))
+    );
+    assert_eq!(
+        parse(&["node", "services"]),
+        Ok(Command::NodeServices(None))
+    );
+    assert_eq!(
+        parse(&["node", "services", ND]),
+        Ok(Command::NodeServices(Some(ND.to_owned())))
+    );
+    for bad in [
+        &["node", "roles", "cb_00000000000000000000000001"][..],
+        &["node", "services", "../footprint"],
+        &["node", "roles", ND, "x"],
+        &["system", "health"],
+        &["system", "health", "show", "x"],
+    ] {
+        assert!(parse(bad).is_err(), "{bad:?}");
+    }
+    for verb in [
+        "node roles [<node_id>]",
+        "node services [<node_id>]",
+        "system health show",
+    ] {
+        assert!(USAGE.contains(verb), "{verb}");
+    }
+    assert_eq!(
+        get_target(&Command::SystemHealthShow).as_deref(),
+        Some("/v1/system/health")
+    );
+
+    let ready = format!(r#"{{"authority_scope":"node","node_id":"{ND}"}}"#);
+    // bytes a re-encoding would change: spacing and an escaped slash
+    let body = r#"{ "node_id" :"x","p":"\/v1"}"#.to_owned();
+    for (none, some, suffix) in [
+        (
+            Command::NodeRoles(None),
+            Command::NodeRoles(Some(ND.to_owned())),
+            "roles",
+        ),
+        (
+            Command::NodeServices(None),
+            Command::NodeServices(Some(ND.to_owned())),
+            "services",
+        ),
+    ] {
+        let item = format!("GET /v1/system/nodes/{ND}/{suffix} HTTP/1.1");
+        let (code, out, lines) = run_seq(
+            none.clone(),
+            Output::Json,
+            vec![(200, ready.clone()), (200, body.clone())],
+            suffix,
+        );
+        assert_eq!(code, 0, "{none:?}");
+        assert_eq!(
+            lines,
+            vec!["GET /v1/readiness HTTP/1.1".to_owned(), item.clone()]
+        );
+        assert_eq!(out, body.as_bytes(), "{none:?}: json is the body unchanged");
+        let (code, _, lines) = run_seq(some, Output::Table, vec![(200, body.clone())], suffix);
+        assert_eq!((code, lines), (0, vec![item]));
+        // DENY: a refused readiness exits by its problem, with no second request
+        let (code, _, lines) = run_seq(
+            none,
+            Output::Table,
+            vec![(401, PROBLEM.to_owned()), (200, body.clone())],
+            suffix,
+        );
+        assert_eq!((code, lines.len()), (3, 1), "{lines:?}");
+    }
+    let (code, out, lines) = run_seq(
+        Command::SystemHealthShow,
+        Output::Json,
+        vec![(200, body.clone())],
+        "syshealth",
+    );
+    assert_eq!(code, 0);
+    assert_eq!(lines, vec!["GET /v1/system/health HTTP/1.1".to_owned()]);
+    assert_eq!(out, body.as_bytes());
 }

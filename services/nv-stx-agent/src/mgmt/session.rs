@@ -446,6 +446,11 @@ async fn route<S: AsyncRead + Unpin>(
         "system.footprint.get" => footprint(&session, host).await,
         // S1.6 S6-R7: this node's view, self only, for node.admin only
         "system.nodes.get" => node_view(&params, &session, host),
+        // S1.6 S6-R11: this node's roles and services, self only, for node.admin only
+        "system.nodes.roles.list" => node_roles(&params, &session, host),
+        "system.nodes.services.list" => node_services(&params, &session, host),
+        // S1.6 S6-R10: the node-authority health inventory, for any session (as readiness)
+        "discovery.system_health.get" => system_health(host),
         "auth.sessions.delete_current" => logout(&session, host).await,
         // WP-D0-09 slice 3b (OQ-7): the flat binding view, for node.admin only
         "system.console_bindings.get" => console::view_route(path, &session, host),
@@ -502,17 +507,10 @@ fn readiness(host: &ClaimHost) -> Answer {
 
 /// `GET /v1/system/nodes/{node_id}` (SEAM-17 §3.12 node routes, S1.6 S6-R7): this node's view, self only.
 fn node_view(params: &[(&str, &str)], v: &VerifiedSession, host: &ClaimHost) -> Answer {
-    // SEAM-17 INV-MGT-08: an ID resolves only under this node; another node's (or a malformed) ID answers exactly as
-    // an unknown route does, before the permission check, so the answer says nothing about any other node
-    // SEAM-20 INV-ERR-06: the concealed not_found
-    let own = host.node.to_text();
-    if !matches!(params, [("node_id", id)] if *id == own) {
-        return Answer::Refused(Refusal::problem(err::ERR_CONCEALED_NOT_FOUND));
-    }
-    // SEAM-14 INV-AUZ-13: node inventory is node.admin's, never the claim's restricted session
-    if let Err(r) = host.require_node_admin(v) {
-        return Answer::Refused(r);
-    }
+    let own = match own_node_admin(params, v, host) {
+        Ok(own) => own,
+        Err(a) => return a,
+    };
     let core = node::CoreBuild {
         version: env!("CARGO_PKG_VERSION").to_owned(),
         source_revision: crate::build_info::SOURCE_REVISION.to_owned(),
@@ -539,6 +537,62 @@ fn node_view(params: &[(&str, &str)], v: &VerifiedSession, host: &ClaimHost) -> 
         |_| Answer::Refused(Refusal::problem(err::ERR_INTERNAL)),
         |b| Answer::Json(200, b),
     )
+}
+
+/// The node routes' gate (S6-R7, S6-R11): this node's own ID text when `params` names it and `v` is node.admin.
+fn own_node_admin(
+    params: &[(&str, &str)],
+    v: &VerifiedSession,
+    host: &ClaimHost,
+) -> Result<String, Answer> {
+    // SEAM-17 INV-MGT-08: an ID resolves only under this node; another node's (or a malformed) ID answers exactly as
+    // an unknown route does, before the permission check, so the answer says nothing about any other node
+    // SEAM-20 INV-ERR-06: the concealed not_found
+    let own = host.node.to_text();
+    if !matches!(params, [("node_id", id)] if *id == own) {
+        return Err(Answer::Refused(Refusal::problem(
+            err::ERR_CONCEALED_NOT_FOUND,
+        )));
+    }
+    // SEAM-14 INV-AUZ-13: node inventory is node.admin's, never the claim's restricted session
+    host.require_node_admin(v).map_err(Answer::Refused)?;
+    Ok(own)
+}
+
+/// A body as `200 application/json`, or `ERR_INTERNAL` when it does not serialize.
+fn json_200(body: &impl serde::Serialize) -> Answer {
+    serde_json::to_vec(body).map_or_else(
+        |_| Answer::Refused(Refusal::problem(err::ERR_INTERNAL)),
+        |b| Answer::Json(200, b),
+    )
+}
+
+/// `GET /v1/system/nodes/{node_id}/roles` (S1.6 S6-R11): the role list readiness and the node view report.
+fn node_roles(params: &[(&str, &str)], v: &VerifiedSession, host: &ClaimHost) -> Answer {
+    match own_node_admin(params, v, host) {
+        Ok(own) => json_200(&node::NodeRoles::empty_host(own)),
+        Err(a) => a,
+    }
+}
+
+/// `GET /v1/system/nodes/{node_id}/services` (S1.6 S6-R11): the agent running, the role services not installed.
+fn node_services(params: &[(&str, &str)], v: &VerifiedSession, host: &ClaimHost) -> Answer {
+    match own_node_admin(params, v, host) {
+        Ok(own) => json_200(&node::NodeServices::empty_host(own)),
+        Err(a) => a,
+    }
+}
+
+/// `GET /v1/system/health` (SEAM-17 §3.11 at node authority, S1.6 S6-R10): any session; the health inventory built
+/// from the same role and service lists the node routes report.
+fn system_health(host: &ClaimHost) -> Answer {
+    let Ok(as_of) = host.wall(host.now_ms()) else {
+        return Answer::Refused(Refusal::problem(err::ERR_INTERNAL));
+    };
+    json_200(&discovery::SystemHealth::empty_host(
+        host.node.to_text(),
+        as_of,
+    ))
 }
 
 /// The read-only development-mode projection (§3.18.3): the state machine's mode and epoch, `production`/`1`
