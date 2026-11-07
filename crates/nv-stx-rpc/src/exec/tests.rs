@@ -1788,7 +1788,7 @@ fn permit_binding_both_halves() {
         ("stale execution generation", |p| p.exec.as_mut().expect("e").execution_generation = 40, "PermitBinding", RpcStatus::PermitMismatch),
         ("other worker", |p| p.exec.as_mut().expect("e").worker = vec![0x98; 16], "PermitBinding", RpcStatus::PermitMismatch),
         ("length differs from StreamEnd", |p| p.actual_len = 6, "PermitBinding", RpcStatus::PermitMismatch),
-        ("digest alg", |p| p.digest.as_mut().expect("d").alg = 2, "BadCode", RpcStatus::ProtocolViolation),
+        ("digest alg", |p| p.digest.as_mut().expect("d").alg = 3, "BadCode", RpcStatus::ProtocolViolation),
         ("digest 31 bytes", |p| p.digest.as_mut().expect("d").value = vec![1; 31], "Length", RpcStatus::ProtocolViolation),
         ("md5 15 bytes", |p| p.content_md5 = vec![1; 15], "Length", RpcStatus::ProtocolViolation),
         ("9 checksums", |p| p.checksums = vec![p.checksums[0].clone(); 9], "Length", RpcStatus::ProtocolViolation),

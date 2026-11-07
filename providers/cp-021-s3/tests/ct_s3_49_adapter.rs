@@ -2476,7 +2476,8 @@ fn ct_s3_49_the_crc32c_validator_serves_only_unsigned_payloads() {
         .err()
         .or_else(|| v.finish().err())
         .expect("a wrong trailer value is refused");
-    assert_eq!(code(&e), "S3_BAD_DIGEST");
+    assert_eq!(code(&e), "S3_CHECKSUM_MISMATCH");
+    assert_eq!(rendered(&e), (400, "BadDigest".into()));
 
     // DENY: an unsigned trailer naming SHA-256 keeps the SHA-256 digest
     let sha_body = unsigned_trailer_body("x-amz-checksum-sha256", HELLO_SHA256_B64);

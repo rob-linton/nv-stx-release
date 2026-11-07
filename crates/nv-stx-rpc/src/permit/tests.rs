@@ -333,7 +333,7 @@ fn the_input_rejects_what_it_cannot_encode() {
         ("no target", |p| p.target = None, "Missing"),
         ("unknown target", |p| p.target = Some(PermitTarget { kind: None }), "UnknownVariant"),
         ("execution generation 0", |p| p.exec.as_mut().expect("e").execution_generation = 0, "Zero"),
-        ("digest alg 2", |p| p.digest.as_mut().expect("d").alg = 2, "BadCode"),
+        ("digest alg 3", |p| p.digest.as_mut().expect("d").alg = 3, "BadCode"),
         ("digest 31 bytes", |p| { p.digest.as_mut().expect("d").value.pop(); }, "Length"),
         ("md5 17 bytes", |p| p.content_md5.push(0), "Length"),
         ("9 checksums", |p| p.checksums = vec![p.checksums[0].clone(); 9], "Length"),
@@ -435,7 +435,10 @@ fn the_digest_alg_is_inside_the_mac() {
     let d = relabelled.digest.as_mut().expect("digest");
     d.alg = exec::DIGEST_SHA256;
     d.value.resize(32, 0);
-    assert_eq!(check(&relabelled, &key()).map_err(|e| e.name()), Err("Tag"));
+    assert_eq!(
+        check(&relabelled, &key()).map_err(|e| e.name()),
+        Err("PermitTagInvalid")
+    );
     let mut long = p.clone();
     long.digest.as_mut().expect("digest").value = vec![0xEE; 32];
     assert_eq!(permit_mac_input(&long).map_err(|e| e.name()), Err("Length"));

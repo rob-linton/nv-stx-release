@@ -289,22 +289,26 @@ mod tests {
         assert!(FeatureSet::EMPTY.is_empty() && !a.is_empty());
         let all = FeatureSet::from_bits(u128::MAX);
         assert_eq!(all.bits().count(), 128);
-        assert_eq!(all.unregistered().bits().count(), 128 - 19);
-        assert!(
-            !all.unregistered()
-                .bits()
-                .any(|b| b == 0 || b == 16 || b == 17 || b == 64)
-        );
+        assert_eq!(all.unregistered().bits().count(), 128 - 20);
+        assert!(!all.unregistered().bits().any(|b| b == 0
+            || b == 16
+            || b == 17
+            || b == 18
+            || b == 64));
         assert_eq!(
-            FeatureSet::from_bits(1 << 18 | 1 << 127)
+            FeatureSet::from_bits(1 << 19 | 1 << 127)
                 .unregistered()
                 .bits()
                 .collect::<Vec<_>>(),
-            [18, 127]
+            [19, 127]
         );
         assert!(FeatureSet::REGISTERED.unregistered().is_empty());
         assert_eq!(FeatureSet::from_bits(5).to_bits(), 5);
-        assert_eq!(Feature::from_bit(18), None);
+        assert_eq!(Feature::from_bit(19), None);
+        assert_eq!(
+            Feature::from_bit(18).map(Feature::name),
+            Some("permit.crc32c")
+        );
         assert_eq!(
             Feature::from_bit(64).map(Feature::name),
             Some("conf.ext-context")
