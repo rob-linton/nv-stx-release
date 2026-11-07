@@ -439,7 +439,7 @@ mod tests {
         ] {
             assert_eq!(classify_attachment(&d(Some(ec2))), Attachment::Unknown);
         }
-        for local in [None, Some("SAMSUNG MZQL2960HCJR-00A07")] {
+        for local in [None, Some("Example PCIe NVMe SSD")] {
             assert_eq!(classify_attachment(&d(local)), Attachment::DpuPcie);
         }
         // the model rule applies to `pcie` only: a fabric path keeps its host-exported label

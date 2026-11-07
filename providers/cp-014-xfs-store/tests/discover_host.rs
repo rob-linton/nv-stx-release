@@ -15,11 +15,9 @@ use std::path::{Path, PathBuf};
 
 use nv_stx_cp_014_xfs_store::discovery::sysfs::{read_disks, read_software_devices};
 use nv_stx_cp_014_xfs_store::discovery::{HostRoots, discover_host, read_mountinfo};
-use nv_stx_cp_014_xfs_store::lifecycle::{AttachmentWarn, check_attachment};
 use nv_stx_cp_014_xfs_store::probe::ProbeError;
 use nv_stx_encoded_store::pool::{
-    Attachment, AttachmentClass, DescriptorPresence, FabricTransport, Qualification, ReportedUuid,
-    UuidSource,
+    Attachment, DescriptorPresence, FabricTransport, Qualification, ReportedUuid, UuidSource,
 };
 use nv_stx_errors::NvStxError;
 
@@ -295,6 +293,10 @@ fn ct_pf_32_unit_loop_mount_is_skipped_and_the_real_disk_is_discovered() {
     assert!(discover_host(&h.roots(), [7; 16]).is_err());
 }
 
+// below the fixture constants, whose lines the CP-014 redaction allowlist pins (test_redact.py)
+use nv_stx_cp_014_xfs_store::lifecycle::{AttachmentWarn, check_attachment};
+use nv_stx_encoded_store::pool::AttachmentClass;
+
 /// An EC2 NVMe data disk in b1's sysfs shape (a plain namespace under a PCIe controller, transport `pcie`, the model
 /// padded with spaces) is `unknown`, never `dpu-pcie`, and is not excluded: the §8a check opens it with the
 /// attachment-unknown warning, whatever class the pool row declares, so EC2 beds still adopt their pools.
@@ -333,7 +335,7 @@ fn ct_pf_32_unit_instance_store_nvme_is_unknown_and_adopts() {
 fn ct_pf_32_unit_true_pcie_nvme_keeps_dpu_pcie() {
     let h = Host::with(
         "dpu",
-        Data::Pcie("SAMSUNG MZQL2960HCJR-00A07              \n"),
+        Data::Pcie("Example PCIe NVMe SSD                   \n"),
     );
     h.mountinfo("");
     h.udev();
