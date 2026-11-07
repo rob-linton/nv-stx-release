@@ -1401,6 +1401,19 @@ The rules:
 - `MetadataAuthority::resolve` (§3.7a) still opens its own snapshot; a reader that needs more than the version uses
   `read_snapshot`. Its `VersionRecordView`, like the snapshot's, now carries `payload_sha256` (R19), so a reader never
   re-reads the version for it.
+- **Bed-only held view snapshot** (CP-019 feature `bed-config-source`; #1079, D37 item 2). This is the one exception to
+  `read_snapshot` as the only public way to a `ScopedSnapshot`.
+  - Storage's exec view (`exec_reads::read_exec_facts_held`) keeps the raw snapshot it read at as an opaque
+    `HeldSnapshot`, which has private fields and is built only there.
+  - After admission has minted the request context, `HeldSnapshot::into_scoped(&MetadataScope)` re-scopes it into a
+    `ScopedSnapshot` (`read_snapshot::scoped_from_open`, crate-private) through `snapshot_scope`.
+  - That path checks the scope's purpose (`ObjectIo`) and its deadline at that moment. It counts the hold bound
+    (`MAX_SNAPSHOT_HOLD`) from the raw snapshot's open, never from the re-scope, and takes no TSO.
+  - Every key is still built by `snapshot_key` under the request's own scope, and every value is decoded with the §3.5
+    checks.
+  - The GET engine reads it through object-io's `GetEngine::get_held` (object-io's `HeldRead` seam), so a GET's view
+    and resolve share one timestamp (INV-MD-62).
+  - `ReadTs` is still minted only by `ReadSnapshot::read_ts`, and `SnapshotSource`/`open` stay crate-private.
 
 ### 3.8 Transactions and guards
 
