@@ -906,12 +906,20 @@ impl ExecClient {
         declared_len: u64,
         part: Option<PartPermit>,
     ) -> Result<PutStream, ExecFail> {
-        let held = self.slot(h, SlotWait::Stream).await?;
+        // D37 item C: each step of SEAM-08 §3.14's stream start is a child span (bed_spans)
+        let timer = crate::bed_spans::Timer::start();
+        let held = self.slot(h, SlotWait::Stream).await;
+        timer.end("exec.slot", held.is_ok());
+        let held = held?;
         let h = &held.header;
-        let grant = self
-            .reserve(h, &mut op, OP_CLASS_WRITE, declared_len)
-            .await?;
-        let stream = Owned(self.dispatch(h, parts, target, grant).await?);
+        let timer = crate::bed_spans::Timer::start();
+        let grant = self.reserve(h, &mut op, OP_CLASS_WRITE, declared_len).await;
+        timer.end("exec.reserve", grant.is_ok());
+        let grant = grant?;
+        let timer = crate::bed_spans::Timer::start();
+        let dispatched = self.dispatch(h, parts, target, grant).await;
+        timer.end("exec.dispatch", dispatched.is_ok());
+        let stream = Owned(dispatched?);
         let until = until(h.deadline);
         let scope = h.scope.clone();
         let mut put = PutStream {
@@ -927,7 +935,10 @@ impl ExecClient {
             held,
             checksum: None,
         };
-        put.accepted().await?;
+        let timer = crate::bed_spans::Timer::start();
+        let accepted = put.accepted().await;
+        timer.end("exec.accepted", accepted.is_ok());
+        accepted?;
         Ok(put)
     }
 
