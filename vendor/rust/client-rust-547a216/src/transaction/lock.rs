@@ -170,7 +170,9 @@ pub async fn resolve_locks(
                                 )
                                 .await?;
                             let decided = if sec.fallback_2pc {
-                                let st = lock_resolver
+                                // a fresh resolver: this resolver's cache holds the primary's "Locked, expired"
+                                // answer from above, which would answer this force-sync check without asking TiKV
+                                let st = LockResolver::new(ResolveLocksContext::default())
                                     .check_txn_status(
                                         pd_client.clone(),
                                         keyspace,
@@ -450,7 +452,9 @@ impl LockResolver {
 
                 if secondary_status.fallback_2pc {
                     debug!("fallback to 2pc, txn_id:{}, check_txn_status again", txn_id);
-                    status = self
+                    // nv-stx patch 0006: a fresh resolver, so the cached "Locked" answer above cannot answer this
+                    // force-sync check
+                    status = LockResolver::new(ResolveLocksContext::default())
                         .check_txn_status(
                             pd_client.clone(),
                             keyspace,

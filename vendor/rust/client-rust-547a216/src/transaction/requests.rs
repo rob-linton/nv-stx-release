@@ -284,6 +284,13 @@ impl Shardable for kvrpcpb::PrewriteRequest {
         if self.use_async_commit && !self.mutations.iter().any(|m| m.key == self.primary_lock) {
             self.secondaries = vec![];
         }
+        // nv-stx patch 0006 test hook: a shard without the primary falls back (max_commit_ts below its min_commit_ts)
+        if self.use_async_commit
+            && crate::nvstx_hooks::mixed_fallback()
+            && !shard.iter().any(|m| m.key == self.primary_lock)
+        {
+            self.max_commit_ts = self.start_version;
+        }
 
         // nv-stx patch 0004: the per-mutation actions follow their mutations into the shard (TiKV pairs them by
         // position); a key the full request did not list keeps the pessimistic check

@@ -1187,6 +1187,14 @@ impl AsyncHooks {
         h::UPSTREAM_RESOLVER.store(upstream, Relaxed);
     }
 
+    /// The partial-prewrite hooks: only the primary prewritten, or the shards without it falling back.
+    fn partial(primary_only: bool, mixed: bool) {
+        use std::sync::atomic::Ordering::Relaxed;
+        use tikv_client::nvstx_hooks::switches as h;
+        h::PREWRITE_PRIMARY_ONLY.store(primary_only, Relaxed);
+        h::MIXED_FALLBACK.store(mixed, Relaxed);
+    }
+
     /// (async-commit locks the read path met still locked, of which it resolved)
     fn counts() -> (u64, u64) {
         use std::sync::atomic::Ordering::Relaxed;
@@ -1202,6 +1210,7 @@ impl AsyncHooks {
 impl Drop for AsyncHooks {
     fn drop(&mut self) {
         Self::set(false, false, false, false);
+        Self::partial(false, false);
     }
 }
 
@@ -1242,6 +1251,9 @@ async fn read_through_locks(
 ///   `MD_AMBIGUOUS_COMMIT` carrying its `CommitId`; readers of both keys are held off for at most the 20 s
 ///   pessimistic-lock TTL (cap 30 s), then both resolve as committed, and the lost answer's marker, read by its
 ///   `CommitId`, is `Committed` (INV-MD-60).
+/// - Review H1/M1: a client that dies after prewriting only its primary (the secondaries never prewritten), and one
+///   that dies after a mixed prewrite (the primary's region accepted async commit, the other fell back): readers roll
+///   both back within the lock TTL (absent), and neither marker reads `Committed` (never a half-published object).
 /// - Two writers of one object race: exactly one commits, the other `MD_CONFLICT`.
 #[cfg(feature = "test-doubles")]
 async fn s27_async_commit(
@@ -1413,6 +1425,63 @@ async fn s27_async_commit(
     report.push(format!(
         "dead client and lost answer: readers held off {:.1} s and {:.1} s, both committed; the lost answer was \
          MD_AMBIGUOUS_COMMIT with its CommitId and reconciles Committed",
+        ha.as_secs_f64(),
+        hb.as_secs_f64()
+    ));
+
+    // review H1: the client dies after only its primary was prewritten (async), so the secondaries hold at most a
+    // pessimistic lock; review M1: the client dies after a mixed prewrite (the primary's region accepted async commit,
+    // the other region fell back). Readers must roll both back (the old state: absent) within the lock TTL, and
+    // neither marker may read Committed
+    let s = &fresh()?;
+    let (gm, cm) = (generation(0xE9)?, run_bytes(0xEA)?);
+    let (gx, cx) = (generation(0xEB)?, run_bytes(0xEC)?);
+    AsyncHooks::set(true, false, false, false);
+    AsyncHooks::partial(true, false);
+    let missing = publish_locked(auth, s, bucket, "s27-missing", &gm, &cm, Locks::Ahead).await;
+    AsyncHooks::partial(false, true);
+    let mixed = publish_locked(auth, s, bucket, "s27-mixed", &gx, &cx, Locks::Ahead).await;
+    AsyncHooks::partial(false, false);
+    AsyncHooks::set(false, false, false, false);
+    step_ok(missing, "the publication that prewrote only its primary")?;
+    step_ok(
+        mixed,
+        "the publication with a mixed accept/fallback prewrite",
+    )?;
+    let mut both = join_all(vec![
+        read_through_locks(auth, s, bucket, "s27-missing", cap),
+        read_through_locks(auth, s, bucket, "s27-mixed", cap),
+    ])
+    .await
+    .into_iter();
+    let (Some(a), Some(b)) = (both.next(), both.next()) else {
+        return Err("the two readers did not both answer".into());
+    };
+    let ((ra, ha, _), (rb, hb, _)) = (a?, b?);
+    for (r, what) in [
+        (ra, "missing secondary (review H1)"),
+        (rb, "mixed accept/fallback (review M1)"),
+    ] {
+        match r {
+            Err(e) if e.code() == err::ERR_CONCEALED_NOT_FOUND => {}
+            other => {
+                return Err(format!(
+                    "{what}: a reader got {:?}, want the transaction rolled back (absent)",
+                    other.map_err(|e| e.code())
+                ));
+            }
+        }
+    }
+    for (c, what) in [(&cm, "missing secondary"), (&cx, "mixed accept/fallback")] {
+        if let Some(m) = stored_marker(auth, s, c).await?
+            && m.outcome == MarkerOutcome::Committed as i32
+        {
+            return Err(format!("{what}: marker Committed after a rollback"));
+        }
+    }
+    report.push(format!(
+        "missing secondary + dead client: rolled back after {:.1} s, absent; mixed accept/fallback + dead client: \
+         rolled back after {:.1} s, absent; neither marker Committed",
         ha.as_secs_f64(),
         hb.as_secs_f64()
     ));

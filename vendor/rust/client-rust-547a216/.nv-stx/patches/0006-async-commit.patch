@@ -6,8 +6,10 @@ an up-front gate (256 mutations, 4,096 key bytes) keeps larger write sets on 2PC
 async-commit min_commit_ts is undetermined. The read path's resolve_locks resolves an expired async-commit lock through
 its secondaries (client-go resolveAsyncCommitLock) instead of keeping it live; a secondary with no lock and no commit
 (CheckSecondaryLocks rolled it back) rolls the transaction back, here and in cleanup_locks (client-go addKeys). The
-per-shard 1PC check runs before an async non-primary shard's secondaries are cleared. Feature `nvstx-test-hooks`
-(src/nvstx_hooks.rs) adds crash-case switches; without it they are constant false.
+per-shard 1PC check runs before an async non-primary shard's secondaries are cleared. A fallback found through the secondaries is
+settled by a force-sync check_txn_status from a fresh resolver (the cached "Locked" answer would hide it), here and
+in cleanup_locks. Feature `nvstx-test-hooks`
+(src/nvstx_hooks.rs) adds crash-case switches (incl. a primary-only and a mixed accept/fallback prewrite); without it they are constant false.
 Apply from the tree root with `patch -p1`.
 
 diff --git a/Cargo.toml b/Cargo.toml
@@ -38,10 +40,10 @@ index ddb6ceac5..80ee539a7 100644
  pub mod request;
 diff --git a/src/nvstx_hooks.rs b/src/nvstx_hooks.rs
 new file mode 100644
-index 000000000..bf46223dd
+index 000000000..c7c8428ff
 --- /dev/null
 +++ b/src/nvstx_hooks.rs
-@@ -0,0 +1,70 @@
+@@ -0,0 +1,90 @@
 +// nv-stx patch 0006: test hooks for async commit's crash cases.
 +//
 +// They exist only with the feature `nvstx-test-hooks`, which only nv-stx's CP-019 `test-doubles` feature enables
@@ -62,6 +64,12 @@ index 000000000..bf46223dd
 +    /// An async-commit prewrite carries `max_commit_ts` = start_ts, below every min_commit_ts (at least start_ts + 1),
 +    /// so every region must fall back to 2PC.
 +    pub static FORCE_FALLBACK: AtomicBool = AtomicBool::new(false);
++    /// An async-commit prewrite carries only the primary's mutation (still listing every secondary), so the
++    /// secondaries are never prewritten: a client that died between its regions' prewrites.
++    pub static PREWRITE_PRIMARY_ONLY: AtomicBool = AtomicBool::new(false);
++    /// Every prewrite shard without the primary carries `max_commit_ts` = start_ts, so those regions fall back while
++    /// the primary's accepts async commit (a mixed transaction).
++    pub static MIXED_FALLBACK: AtomicBool = AtomicBool::new(false);
 +    /// The read path keeps an expired async-commit lock as live, as upstream's resolver does (the deny arm).
 +    pub static UPSTREAM_RESOLVER: AtomicBool = AtomicBool::new(false);
 +    /// How many times the read path met an async-commit lock its primary reported as still locked.
@@ -96,6 +104,20 @@ index 000000000..bf46223dd
 +    false
 +}
 +
++pub(crate) fn prewrite_primary_only() -> bool {
++    #[cfg(feature = "nvstx-test-hooks")]
++    return on(&switches::PREWRITE_PRIMARY_ONLY);
++    #[cfg(not(feature = "nvstx-test-hooks"))]
++    false
++}
++
++pub(crate) fn mixed_fallback() -> bool {
++    #[cfg(feature = "nvstx-test-hooks")]
++    return on(&switches::MIXED_FALLBACK);
++    #[cfg(not(feature = "nvstx-test-hooks"))]
++    false
++}
++
 +pub(crate) fn upstream_resolver() -> bool {
 +    #[cfg(feature = "nvstx-test-hooks")]
 +    return on(&switches::UPSTREAM_RESOLVER);
@@ -113,10 +135,10 @@ index 000000000..bf46223dd
 +    switches::ASYNC_LOCKS_RESOLVED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 +}
 diff --git a/src/transaction/lock.rs b/src/transaction/lock.rs
-index 98bb36837..c6076ebd9 100644
+index 98bb36837..fdd233ed7 100644
 --- a/src/transaction/lock.rs
 +++ b/src/transaction/lock.rs
-@@ -146,8 +146,69 @@ pub async fn resolve_locks(
+@@ -146,8 +146,71 @@ pub async fn resolve_locks(
                          Some(0)
                      }
                      TransactionStatusKind::Locked(_, lock_info) => {
@@ -146,7 +168,9 @@ index 98bb36837..c6076ebd9 100644
 +                                )
 +                                .await?;
 +                            let decided = if sec.fallback_2pc {
-+                                let st = lock_resolver
++                                // a fresh resolver: this resolver's cache holds the primary's "Locked, expired"
++                                // answer from above, which would answer this force-sync check without asking TiKV
++                                let st = LockResolver::new(ResolveLocksContext::default())
 +                                    .check_txn_status(
 +                                        pd_client.clone(),
 +                                        keyspace,
@@ -188,7 +212,18 @@ index 98bb36837..c6076ebd9 100644
                      }
                  }
              }
-@@ -406,8 +467,11 @@ impl LockResolver {
+@@ -389,7 +452,9 @@ impl LockResolver {
+ 
+                 if secondary_status.fallback_2pc {
+                     debug!("fallback to 2pc, txn_id:{}, check_txn_status again", txn_id);
+-                    status = self
++                    // nv-stx patch 0006: a fresh resolver, so the cached "Locked" answer above cannot answer this
++                    // force-sync check
++                    status = LockResolver::new(ResolveLocksContext::default())
+                         .check_txn_status(
+                             pd_client.clone(),
+                             keyspace,
+@@ -406,8 +471,11 @@ impl LockResolver {
                  } else {
                      let commit_ts = if let Some(commit_ts) = &secondary_status.commit_ts {
                          commit_ts.version()
@@ -202,10 +237,10 @@ index 98bb36837..c6076ebd9 100644
                      txn_infos.insert(txn_id, (commit_ts, l.is_txn_file));
                      continue;
 diff --git a/src/transaction/requests.rs b/src/transaction/requests.rs
-index 92064bf81..c1fba3c29 100644
+index 92064bf81..2b01128c8 100644
 --- a/src/transaction/requests.rs
 +++ b/src/transaction/requests.rs
-@@ -274,16 +274,17 @@ impl Shardable for kvrpcpb::PrewriteRequest {
+@@ -274,14 +274,22 @@ impl Shardable for kvrpcpb::PrewriteRequest {
      }
  
      fn apply_shard(&mut self, shard: Self::Shard) {
@@ -219,16 +254,20 @@ index 92064bf81..c1fba3c29 100644
          if self.use_async_commit && !self.mutations.iter().any(|m| m.key == self.primary_lock) {
              self.secondaries = vec![];
          }
- 
+-
 -        // Only if there is only one request to send
 -        if self.try_one_pc && shard.len() != self.secondaries.len() + 1 {
 -            self.try_one_pc = false;
--        }
--
++        // nv-stx patch 0006 test hook: a shard without the primary falls back (max_commit_ts below its min_commit_ts)
++        if self.use_async_commit
++            && crate::nvstx_hooks::mixed_fallback()
++            && !shard.iter().any(|m| m.key == self.primary_lock)
++        {
++            self.max_commit_ts = self.start_version;
+         }
+ 
          // nv-stx patch 0004: the per-mutation actions follow their mutations into the shard (TiKV pairs them by
-         // position); a key the full request did not list keeps the pessimistic check
-         if !self.pessimistic_actions.is_empty() {
-@@ -804,9 +805,13 @@ impl Merge<kvrpcpb::CheckSecondaryLocksResponse> for Collect {
+@@ -804,9 +812,13 @@ impl Merge<kvrpcpb::CheckSecondaryLocksResponse> for Collect {
              commit_ts: None,
              min_commit_ts: 0,
              fallback_2pc: false,
@@ -242,7 +281,7 @@ index 92064bf81..c1fba3c29 100644
              for lock in resp.locks.into_iter() {
                  if !lock.use_async_commit {
                      out.fallback_2pc = true;
-@@ -835,6 +840,17 @@ pub struct SecondaryLocksStatus {
+@@ -835,6 +847,17 @@ pub struct SecondaryLocksStatus {
      pub commit_ts: Option<Timestamp>,
      pub min_commit_ts: u64,
      pub fallback_2pc: bool,
@@ -261,7 +300,7 @@ index 92064bf81..c1fba3c29 100644
  
  pair_locks!(kvrpcpb::BatchGetResponse);
 diff --git a/src/transaction/transaction.rs b/src/transaction/transaction.rs
-index 177fd036c..d87dc678e 100644
+index 177fd036c..518b5c98e 100644
 --- a/src/transaction/transaction.rs
 +++ b/src/transaction/transaction.rs
 @@ -1172,6 +1172,13 @@ impl<PdC: PdClient> Drop for Transaction<PdC> {
@@ -328,7 +367,7 @@ index 177fd036c..d87dc678e 100644
          } else {
              match self.commit_primary_with_retry().await {
                  Ok(commit_ts) => commit_ts,
-@@ -1506,7 +1543,22 @@ impl<PdC: PdClient> Committer<PdC> {
+@@ -1506,7 +1543,43 @@ impl<PdC: PdClient> Committer<PdC> {
              .filter(|m| self.primary_key.as_ref().unwrap() != m.key.as_ref())
              .map(|m| m.key.clone())
              .collect();
@@ -348,11 +387,32 @@ index 177fd036c..d87dc678e 100644
 +            } else {
 +                start + (ASYNC_COMMIT_WINDOW_MS << 18)
 +            };
++            if crate::nvstx_hooks::prewrite_primary_only() {
++                // test hook: only the primary is prewritten (it still lists every secondary), as if the client died
++                // before its other regions' prewrites landed
++                let keep: Vec<bool> = request
++                    .mutations
++                    .iter()
++                    .map(|m| m.key == request.primary_lock)
++                    .collect();
++                let mut i = 0;
++                request.mutations.retain(|_| {
++                    i += 1;
++                    keep[i - 1]
++                });
++                if !request.pessimistic_actions.is_empty() {
++                    let mut j = 0;
++                    request.pessimistic_actions.retain(|_| {
++                        j += 1;
++                        keep[j - 1]
++                    });
++                }
++            }
 +        }
  
          let builder = PlanBuilder::new(self.rpc.clone(), self.keyspace, request).resolve_lock(
              self.start_version.clone(),
-@@ -1529,6 +1581,15 @@ impl<PdC: PdClient> Committer<PdC> {
+@@ -1529,6 +1602,15 @@ impl<PdC: PdClient> Committer<PdC> {
  
          if self.options.try_one_pc && response.len() == 1 {
              if response[0].one_pc_commit_ts == 0 {
@@ -368,7 +428,7 @@ index 177fd036c..d87dc678e 100644
                  return Err(Error::OnePcFailure);
              }
  
-@@ -1537,6 +1598,10 @@ impl<PdC: PdClient> Committer<PdC> {
+@@ -1537,6 +1619,10 @@ impl<PdC: PdClient> Committer<PdC> {
  
          self.options.try_one_pc = false;
  

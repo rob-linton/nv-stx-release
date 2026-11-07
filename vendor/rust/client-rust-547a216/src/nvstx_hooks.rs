@@ -18,6 +18,12 @@ pub mod switches {
     /// An async-commit prewrite carries `max_commit_ts` = start_ts, below every min_commit_ts (at least start_ts + 1),
     /// so every region must fall back to 2PC.
     pub static FORCE_FALLBACK: AtomicBool = AtomicBool::new(false);
+    /// An async-commit prewrite carries only the primary's mutation (still listing every secondary), so the
+    /// secondaries are never prewritten: a client that died between its regions' prewrites.
+    pub static PREWRITE_PRIMARY_ONLY: AtomicBool = AtomicBool::new(false);
+    /// Every prewrite shard without the primary carries `max_commit_ts` = start_ts, so those regions fall back while
+    /// the primary's accepts async commit (a mixed transaction).
+    pub static MIXED_FALLBACK: AtomicBool = AtomicBool::new(false);
     /// The read path keeps an expired async-commit lock as live, as upstream's resolver does (the deny arm).
     pub static UPSTREAM_RESOLVER: AtomicBool = AtomicBool::new(false);
     /// How many times the read path met an async-commit lock its primary reported as still locked.
@@ -48,6 +54,20 @@ pub(crate) fn undetermined_after_prewrite() -> bool {
 pub(crate) fn force_fallback() -> bool {
     #[cfg(feature = "nvstx-test-hooks")]
     return on(&switches::FORCE_FALLBACK);
+    #[cfg(not(feature = "nvstx-test-hooks"))]
+    false
+}
+
+pub(crate) fn prewrite_primary_only() -> bool {
+    #[cfg(feature = "nvstx-test-hooks")]
+    return on(&switches::PREWRITE_PRIMARY_ONLY);
+    #[cfg(not(feature = "nvstx-test-hooks"))]
+    false
+}
+
+pub(crate) fn mixed_fallback() -> bool {
+    #[cfg(feature = "nvstx-test-hooks")]
+    return on(&switches::MIXED_FALLBACK);
     #[cfg(not(feature = "nvstx-test-hooks"))]
     false
 }

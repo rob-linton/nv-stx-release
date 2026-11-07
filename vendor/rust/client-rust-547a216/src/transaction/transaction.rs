@@ -1558,6 +1558,27 @@ impl<PdC: PdClient> Committer<PdC> {
             } else {
                 start + (ASYNC_COMMIT_WINDOW_MS << 18)
             };
+            if crate::nvstx_hooks::prewrite_primary_only() {
+                // test hook: only the primary is prewritten (it still lists every secondary), as if the client died
+                // before its other regions' prewrites landed
+                let keep: Vec<bool> = request
+                    .mutations
+                    .iter()
+                    .map(|m| m.key == request.primary_lock)
+                    .collect();
+                let mut i = 0;
+                request.mutations.retain(|_| {
+                    i += 1;
+                    keep[i - 1]
+                });
+                if !request.pessimistic_actions.is_empty() {
+                    let mut j = 0;
+                    request.pessimistic_actions.retain(|_| {
+                        j += 1;
+                        keep[j - 1]
+                    });
+                }
+            }
         }
 
         let builder = PlanBuilder::new(self.rpc.clone(), self.keyspace, request).resolve_lock(
