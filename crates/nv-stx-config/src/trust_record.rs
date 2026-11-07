@@ -14,9 +14,11 @@ use nv_stx_dcbor::{DValue, DcborError, MAX_CAP};
 pub const RECORD_TYPE: u16 = 0x8011;
 /// The only `payload_version` this codec reads and writes.
 pub const PAYLOAD_VERSION: u16 = 1;
-/// The ceiling on key 1 (S6-R22). The journal's own frame ceiling and the D1 decode cap (64 KiB) are lower, so a
-/// stored record never reaches it; it bounds what an encoder accepts.
-pub const MAX_POLICY_JSON: usize = 256 * 1024;
+/// The ceiling on key 1: 61,440 bytes (60 KiB; S6-R22 as amended 8 November 2026). It sits below the host journal's
+/// largest frame payload and the D1 decode cap (both 65,536 bytes), so the whole record (key 1 plus the map head, key
+/// 2 and key 3) always fits one journal frame. A payload over 64 KiB is refused by D1 as `Malformed` before any key is
+/// read; a key 1 over this bound in a smaller payload is refused as `TooLarge`.
+pub const MAX_POLICY_JSON: usize = 61_440;
 
 const K_JSON: u64 = 1;
 const K_GENERATION: u64 = 2;
@@ -70,7 +72,7 @@ impl std::fmt::Display for RecordError {
             RecordError::UnknownPayloadVersion(v) => {
                 write!(f, "0x8011 payload: unknown payload_version {v}")
             }
-            RecordError::TooLarge => write!(f, "0x8011 payload: policy_json over 256 KiB"),
+            RecordError::TooLarge => write!(f, "0x8011 payload: policy_json over 61,440 bytes"),
             RecordError::Digest => {
                 write!(
                     f,

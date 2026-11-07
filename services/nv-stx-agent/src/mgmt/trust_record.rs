@@ -1,5 +1,5 @@
 //! The host-journal record `0x8011` `TrustPolicy` (SEAM-19 §3.15, §3.20; S1.6 rulings S6-R22, S6-R23): the full codec
-//! and the start-time fold. The map layer (keys, the 256 KiB bound, key 3 against key 1) is
+//! and the start-time fold. The map layer (keys, the 61,440-byte bound, key 3 against key 1) is
 //! `nv_stx_config::trust_record`; this module adds the two rules that need the parsed policy: key 1 parses with
 //! `TrustPolicy::from_json`, and key 2 equals that parsed policy's generation. Golden vectors:
 //! `schemas/formats/fixtures/host-journal/trust-policy-record.v1.vectors.txt`, from
@@ -180,7 +180,7 @@ impl std::fmt::Display for TrustRecordError {
 /// The `0x8011` payload of `policy`, whose exact JSON bytes are `json`.
 ///
 /// # Errors
-/// `TooLarge` for a `json` over 256 KiB; [`TrustRecordError::Json`] when `json` does not parse;
+/// `TooLarge` for a `json` over 61,440 bytes; [`TrustRecordError::Json`] when `json` does not parse;
 /// [`TrustRecordError::Generation`] when `json` is not `policy` (another generation).
 #[cfg_attr(not(test), allow(dead_code))] // S6h-2: the PUT route journals the accepted policy with it
 pub(crate) fn encode_trust_record(
@@ -331,6 +331,7 @@ mod tests {
             "Malformed",
             "UnknownKey",
             "UnknownPayloadVersion",
+            "TooLarge",
             "Digest",
             "Json",
             "Generation",
@@ -339,7 +340,7 @@ mod tests {
         }
     }
 
-    /// The encoder refuses what a record may not hold: a JSON over 256 KiB, a JSON that does not parse, and a JSON
+    /// The encoder refuses what a record may not hold: a JSON over 61,440 bytes, a JSON that does not parse, and a JSON
     /// that is not the given policy.
     #[test]
     fn the_encoder_refuses_what_a_record_may_not_hold() {

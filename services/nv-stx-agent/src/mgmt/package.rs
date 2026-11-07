@@ -808,7 +808,7 @@ impl PackageHost {
             return Answer::ReplayedTagged(200, r.body.clone(), r.tag.clone());
         }
         let (_, current) = self.effective_trust();
-        // SEAM-19 §3.15: with no current policy every If-Match is stale (the first comes from operator provisioning)
+        // Per SEAM-19 §3.15, with no current policy every If-Match is stale (the first comes from operator provisioning)
         let Some(current) = current else {
             return refuse(err::ERR_REVISION_CONFLICT);
         };
@@ -826,7 +826,7 @@ impl PackageHost {
         if next.policy_class != current.policy_class {
             return Answer::Refused(Refusal::field("policy_class"));
         }
-        // SEAM-19 §3.15: the trust generation never goes back or repeats
+        // Per SEAM-19 §3.15, the trust generation never goes back or repeats
         if next.generation <= current.generation {
             return refuse(dep::DEP_ROLLBACK_REFUSED);
         }

@@ -5,11 +5,14 @@ CDDL rule trust-policy-record-v1 (SEAM-19 §3.15, §3.20) with its own stdlib ha
 rules as dcbor_ref.py), never from the Rust codec.
 
 One map with uint keys:
-  1 policy_json (bstr: the exact trust-policy.v1 JSON bytes, at most 256 KiB; it must parse as JSON),
+  1 policy_json (bstr: the exact trust-policy.v1 JSON bytes, at most 61,440 bytes (60 KiB,
+     S6-R22 as amended 8 November 2026, so the whole record fits one 65,536-byte host-journal frame); it must parse
+     as JSON),
   2 generation (uint, equal to the parsed policy's "generation"),
   3 policy_sha256 (bstr 32, the SHA-256 of key 1).
 Unknown keys and any payload_version other than 1 are refused. SEAM-02 §3.16b D1 caps every nvstx-dcbor-v1 decode
-at 65536 bytes, so a payload whose key 1 is over 256 KiB is refused as Malformed before any key is read.
+at 65536 bytes, so a payload over 64 KiB is refused as Malformed before any key is read; a key 1 over 61,440 bytes in
+a payload under that cap is refused as TooLarge.
 
 Lines:
   accept <label> <generation> <policy_json hex> <bytes>
@@ -17,7 +20,8 @@ Lines:
   refuse-version <label> <payload_version> <bytes>          refused as UnknownPayloadVersion
   refuse-fill <label> <class> <head> <fill byte> <count> <tail>   bytes = head || fill * count || tail
 class: Malformed (not nvstx-dcbor-v1), UnknownKey, Rule (a missing key or a mistyped value), Digest (key 3 is not
-the SHA-256 of key 1), Json (key 1 does not parse), Generation (key 2 is not the policy's generation).
+the SHA-256 of key 1), Json (key 1 does not parse), Generation (key 2 is not the policy's generation), TooLarge
+(key 1 is over 61,440 bytes).
 <bytes>, <head>, <tail> and <fill byte> are lowercase hex.
 
 Run: python3 -I tools/fixture-ref/dep_trust_record_ref.py [--print | --check | --write]
@@ -33,7 +37,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 OUT = os.path.join(ROOT, "schemas", "formats", "fixtures", "host-journal", "trust-policy-record.v1.vectors.txt")
 
 D1_CAP = 65536
-MAX_POLICY_JSON = 256 * 1024
+MAX_POLICY_JSON = 61440
 
 
 def head(major: int, n: int) -> bytes:
@@ -158,13 +162,27 @@ def render() -> str:
     out.append(f"refuse truncated-item Malformed {head(4, 1).hex()}")
     for v in (0, 2):
         out.append(f"refuse-version payload-version-{v} {v} {good.hex()}")
-    # key 1 over 256 KiB: refused by the D1 cap before any key is read
-    n = MAX_POLICY_JSON + 1
     fill = b" "
-    big_head = head(5, 3) + enc(1) + head(2, n)
-    big_tail = enc(2) + enc(1) + enc(3) + enc(sha(fill * n))
+
+    def fill_rec(n: int):
+        """A record whose key 1 is n fill bytes, key 2 = 1 and key 3 its true digest: (map, head, tail)."""
+        m = {1: fill * n, 2: 1, 3: sha(fill * n)}
+        h = head(5, 3) + enc(1) + head(2, n)
+        t = enc(2) + enc(1) + enc(3) + enc(m[3])
+        assert h + fill * n + t == enc(m)
+        return m, h, t
+
+    # key 1 one byte over 61,440 in a payload under the D1 cap: decoded, then refused by the bound
+    n = MAX_POLICY_JSON + 1
+    m, big_head, big_tail = fill_rec(n)
+    assert len(big_head) + n + len(big_tail) <= D1_CAP
+    assert classify(m) == "TooLarge"
+    out.append(f"refuse-fill key-1-over-61440 TooLarge {big_head.hex()} {fill.hex()} {n} {big_tail.hex()}")
+    # a payload over 64 KiB: refused by the D1 cap before any key is read
+    n = D1_CAP
+    m, big_head, big_tail = fill_rec(n)
     assert len(big_head) + n + len(big_tail) > D1_CAP
-    out.append(f"refuse-fill key-1-over-256-kib Malformed {big_head.hex()} {fill.hex()} {n} {big_tail.hex()}")
+    out.append(f"refuse-fill payload-over-64-kib Malformed {big_head.hex()} {fill.hex()} {n} {big_tail.hex()}")
     return "\n".join(out) + "\n"
 
 
