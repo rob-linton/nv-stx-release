@@ -724,4 +724,4 @@ fn mint_bytes<K: ids::IssuedBy<Storage>>() -> Result<[u8; 16], NvStxError> {
 mod tests;
 // the run loop over an in-memory metadata double (a publish that may have committed is sealed with no reconcile)
 #[cfg(test)]
-mod run_tests;
+pub(crate) mod run_tests;

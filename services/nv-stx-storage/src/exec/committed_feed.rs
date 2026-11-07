@@ -1,0 +1,523 @@
+//! WP-D1-07 task 5 slice 2: the bed's `object.committed` outbox consumer (SEAM-16 §3.18.4; SEAM-05 §3.28). With a
+//! feed configured, every PutObject publication writes its version's `object.committed` event in its own W6
+//! transaction ([`CommittedFeed::event_id`], `nv_stx_object_io::pipeline::committed_event`), so the event commits with
+//! the version or not at all. After the commit the PUT arm hands the namespace and partition here
+//! ([`CommittedFeed::committed`]), as it does to the audit sealer. Every [`FEED_TICK`] a background thread
+//! ([`CommittedFeed::run_once`]) drains each queued partition:
+//! 1. one metadata transaction reads the consumer row [`CONSUMER`] (OutboxConsumer `0x72`), the partition's outbox
+//!    events after its `acked_order` (at most 256, SEAM-03 `outbox_after`), and for each `object.committed` event the
+//!    bucket's name (BucketRecord `0x05`) and the version's `Content-Type` and user metadata (ObjectVersion `0x11`);
+//!    it is rolled back, never held across a delivery;
+//! 2. each event is delivered in commit order through the [`Deliver`] port, outside any transaction;
+//! 3. a second transaction advances `acked_order` to the last event delivered (guarded by the row's revision) and
+//!    commits.
+//!
+//! At least once (SEAM-16 INV-EXT-34): a delivery the observer answered (an ack or its own error) counts as delivered;
+//! a failed one (no provider, a broken session, a timeout) stops the partition at that event, which is delivered
+//! again on the next tick, and so is every event delivered before a crash between steps 2 and 3. Nothing here reaches
+//! a PUT: the event is read only after its PUT committed and was answered (INV-EXT-24), and the deliverer is its own
+//! provider session, never the one `put.admit` uses, so a slow, crashed or wedged observer cannot delay or refuse a
+//! gate (the XO's slice 2 condition, 8 November 2026).
+//!
+//! An event whose version is gone (deleted since) or whose bucket record is missing is delivered with what the event
+//! holds (no `Content-Type`, no metadata, the bucket ID in hex for its name); a payload that does not decode is
+//! skipped and logged. Residuals, as the sealer's: a namespace is drained again only after a PUT notes it in this
+//! process (the first note of a namespace queues all its partitions, the resume after a restart); the cursor commit's
+//! PublicationMarker names the noting PUT's bucket, the key [`MARKER_KEY`] and a fresh generation.
+use std::collections::{BTreeSet, HashMap};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use nv_stx_errors::{Deadline, NvStxError, err};
+use nv_stx_kernel::ids::{self, Storage};
+use nv_stx_metadata::authority::{
+    BucketRecordKey, GuardedTxn, MAX_OUTBOX_READ, MetadataAuthority, MetadataScope,
+    ObjectVersionKey, OutboxConsumerKey, TxnOptions,
+};
+use nv_stx_metadata::outbox::EventClass;
+use nv_stx_metadata::records::outbox::{OutboxConsumer, event_type};
+use nv_stx_metadata::records::policy_state::BucketRecord;
+use nv_stx_metadata::records::publication::{MarkerOutcome, ObjectVersion, PublicationMarker};
+use nv_stx_object_io::pipeline::committed_event::Committed;
+use nv_stx_types::context::RequestContext;
+use nv_stx_types::id::{
+    BucketId, CommitKind, InternalGenerationKind, OutboxEventId, OutboxEventKind,
+};
+
+use super::entropy::OsEntropy;
+
+/// How often the feed thread looks for queued partitions.
+pub(crate) const FEED_TICK: Duration = Duration::from_millis(200);
+/// The consumer ID of the feed's cursor rows (SEAM-03 §3.12; 1..=64 printable ASCII).
+pub(crate) const CONSUMER: &str = "dev-gate/object.committed";
+/// One step's metadata deadline.
+const STEP_DEADLINE: Duration = Duration::from_secs(10);
+/// The most namespaces the feed tracks.
+const NAMESPACES_CAP: usize = 1_024;
+const PARTITIONS: u16 = nv_stx_metadata::authority::OUTBOX_PARTITIONS;
+/// The PublicationMarker key of a cursor commit.
+const MARKER_KEY: &[u8] = b"object-committed-feed";
+
+type NsKey = ([u8; 16], [u8; 16]);
+
+/// One `object.committed` event as the observer receives it (SEAM-16 `CommittedInput`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CommittedEvent {
+    /// The dispatch's correlation: the publication's `CommitId` (SEAM-20 `ReconcileRef::Operation`, never 0).
+    pub(crate) operation_id: u128,
+    pub(crate) bucket: Vec<u8>,
+    pub(crate) key: Vec<u8>,
+    pub(crate) size: u64,
+    pub(crate) content_type: Vec<u8>,
+    /// `x-amz-meta-*` (name without the prefix, value), ascending by name.
+    pub(crate) user_metadata: Vec<(Vec<u8>, Vec<u8>)>,
+}
+
+/// What one delivery came to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Delivery {
+    /// The observer answered (its ack, or its own error): the event is consumed.
+    Delivered,
+    /// Not delivered (no provider, a broken session, a timeout): the event is delivered again later.
+    Retry,
+}
+
+/// The feed's delivery port: one provider session of its own.
+pub(crate) trait Deliver: Send + Sync {
+    fn deliver(&self, ev: &CommittedEvent) -> Delivery;
+}
+
+/// A namespace the feed has seen, with the latest kernel-minted context and bucket handed over for it.
+struct Space {
+    ctx: RequestContext,
+    bucket: BucketId,
+    dirty: BTreeSet<u16>,
+}
+
+/// What one [`CommittedFeed::run_once`] did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct FeedRun {
+    pub(crate) delivered: usize,
+    pub(crate) retried: usize,
+    pub(crate) failed: usize,
+}
+
+/// The `object.committed` consumer: the namespaces and partitions queued for delivery and the delivery port.
+pub(crate) struct CommittedFeed {
+    deliver: Box<dyn Deliver>,
+    spaces: Mutex<HashMap<NsKey, Space>>,
+}
+
+impl core::fmt::Debug for CommittedFeed {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("CommittedFeed").finish_non_exhaustive()
+    }
+}
+
+impl CommittedFeed {
+    pub(crate) fn new(deliver: Box<dyn Deliver>) -> Self {
+        Self {
+            deliver,
+            spaces: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// A fresh `object.committed` event ID for one publication (SEAM-02 0x0022, the storage kernel's); `None` when the
+    /// entropy source fails, and the PUT then refuses (`ERR_INTERNAL`) rather than commit without its event.
+    pub(crate) fn event_id(&self) -> Option<OutboxEventId> {
+        ids::mint::<Storage, OutboxEventKind>(&mut OsEntropy::new()).ok()
+    }
+
+    /// After a PUT publication committed its events in `partition`: queue the partition. A namespace seen for the
+    /// first time queues all its partitions (the resume after a restart).
+    pub(crate) fn committed(&self, ctx: &RequestContext, bucket: BucketId, partition: u16) {
+        let Ok(mut spaces) = self.spaces.lock() else {
+            return;
+        };
+        let s = ctx.scope();
+        let ns = (*s.tenant.as_bytes(), *s.namespace.as_bytes());
+        if let Some(space) = spaces.get_mut(&ns) {
+            space.ctx = ctx.clone();
+            space.bucket = bucket;
+            space.dirty.insert(partition);
+        } else if spaces.len() < NAMESPACES_CAP {
+            spaces.insert(
+                ns,
+                Space {
+                    ctx: ctx.clone(),
+                    bucket,
+                    dirty: (0..PARTITIONS).collect(),
+                },
+            );
+        } else {
+            tracing::warn!(
+                "object.committed feed: namespace table full; this namespace is not delivered"
+            );
+        }
+    }
+
+    /// After a publication whose outbox position is not known committed (a reconcile settled it): queue every
+    /// partition of its namespace.
+    pub(crate) fn committed_somewhere(&self, ctx: &RequestContext, bucket: BucketId) {
+        for p in 0..PARTITIONS {
+            self.committed(ctx, bucket, p);
+        }
+    }
+
+    /// After a publication failed with `e`: an error that names a reconcile (the commit may have landed) queues every
+    /// partition, so a committed event is delivered even when no reconcile settles it.
+    pub(crate) fn publish_failed(&self, ctx: &RequestContext, bucket: BucketId, e: &NvStxError) {
+        if e.reconcile().is_some() {
+            self.committed_somewhere(ctx, bucket);
+        }
+    }
+
+    /// Drains every queued partition once (page after page while a partition has more), and re-queues one that
+    /// stopped at an undelivered event or failed.
+    pub(crate) async fn run_once<M: MetadataAuthority>(&self, md: &M) -> FeedRun {
+        let work: Vec<(NsKey, RequestContext, BucketId, Vec<u16>)> = match self.spaces.lock() {
+            Ok(mut spaces) => spaces
+                .iter_mut()
+                .filter(|(_, s)| !s.dirty.is_empty())
+                .map(|(ns, s)| {
+                    (
+                        *ns,
+                        s.ctx.clone(),
+                        s.bucket,
+                        std::mem::take(&mut s.dirty).into_iter().collect(),
+                    )
+                })
+                .collect(),
+            Err(_) => return FeedRun::default(),
+        };
+        let mut run = FeedRun::default();
+        for (ns, ctx, bucket, partitions) in work {
+            for p in partitions {
+                loop {
+                    let scope = MetadataScope::for_maintenance(
+                        &ctx,
+                        Deadline::after(Instant::now(), STEP_DEADLINE),
+                    );
+                    match self.drain_page(md, &scope, bucket, p, &mut run).await {
+                        Ok(Drained::More) => {}
+                        Ok(Drained::Done) => break,
+                        Ok(Drained::Stopped) => {
+                            run.retried = run.retried.saturating_add(1);
+                            self.requeue(ns, p);
+                            break;
+                        }
+                        Err(e) => {
+                            tracing::warn!(partition = p, code = %e.code(), "object.committed feed: a page failed; retried next tick");
+                            run.failed = run.failed.saturating_add(1);
+                            self.requeue(ns, p);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        run
+    }
+
+    fn requeue(&self, ns: NsKey, partition: u16) {
+        if let Ok(mut spaces) = self.spaces.lock()
+            && let Some(s) = spaces.get_mut(&ns)
+        {
+            s.dirty.insert(partition);
+        }
+    }
+
+    /// Steps 1-3 of the module doc for one page of `partition`.
+    async fn drain_page<M: MetadataAuthority>(
+        &self,
+        md: &M,
+        scope: &MetadataScope,
+        bucket: BucketId,
+        partition: u16,
+        run: &mut FeedRun,
+    ) -> Result<Drained, NvStxError> {
+        let ck = OutboxConsumerKey {
+            consumer_id: CONSUMER.into(),
+            partition,
+        };
+        // step 1: read, then roll back; no transaction is open while the observer runs
+        let mut t = md
+            .begin(scope, TxnOptions::publication(scope.deadline()))
+            .await?;
+        let page = read_page(&mut t, &ck, partition).await;
+        let _ = t.rollback().await;
+        let Page {
+            acked,
+            events,
+            full,
+        } = page?;
+        if events.is_empty() {
+            return Ok(Drained::Done);
+        }
+        // step 2: deliver in commit order, stopping at the first event not delivered
+        let mut last = acked;
+        let mut stopped = false;
+        for (order, ev) in &events {
+            if let Some(ev) = ev {
+                match self.deliver.deliver(ev) {
+                    Delivery::Delivered => run.delivered = run.delivered.saturating_add(1),
+                    Delivery::Retry => {
+                        stopped = true;
+                        break;
+                    }
+                }
+            }
+            last = *order;
+        }
+        // step 3: advance the cursor past what was delivered (or consumed: other classes, undecodable payloads)
+        if last > acked {
+            self.advance(md, scope, bucket, &ck, acked, last).await?;
+        }
+        Ok(if stopped {
+            Drained::Stopped
+        } else if full {
+            Drained::More
+        } else {
+            Drained::Done
+        })
+    }
+
+    /// Moves `ck`'s `acked_order` from `from` to `to`, refusing (`ERR_INTERNAL`, retried) when the row moved meanwhile.
+    async fn advance<M: MetadataAuthority>(
+        &self,
+        md: &M,
+        scope: &MetadataScope,
+        bucket: BucketId,
+        ck: &OutboxConsumerKey,
+        from: u64,
+        to: u64,
+    ) -> Result<(), NvStxError> {
+        let mut t = md
+            .begin(scope, TxnOptions::publication(scope.deadline()))
+            .await?;
+        let queued = async {
+            // SEAM-03 INV-MD-16: the cursor row is locked before it is written
+            let cursor = t.get_for_update::<OutboxConsumer>(ck).await?;
+            let (acked, revision, fence) = cursor.as_ref().map_or((0, None, 1), |c| {
+                (
+                    c.record.acked_order,
+                    Some(c.revision),
+                    c.record.consumer_fence,
+                )
+            });
+            if acked != from {
+                return Err(internal("the cursor moved while its events were delivered"));
+            }
+            let now_ns = i64::try_from(crate::acceptor::bed_system_clock().0)
+                .unwrap_or(i64::MAX)
+                .saturating_mul(1_000_000);
+            t.put_if_revision(
+                ck,
+                &OutboxConsumer {
+                    consumer_id: CONSUMER.into(),
+                    mandatory: false,
+                    class_filter: vec![EventClass::ObjectCommitted.as_str().into()],
+                    max_evidence_version: 0,
+                    acked_order: to,
+                    consumer_fence: fence,
+                    updated_ns: now_ns,
+                },
+                revision,
+            )?;
+            Ok::<_, NvStxError>(())
+        }
+        .await;
+        if let Err(e) = queued {
+            let _ = t.rollback().await;
+            return Err(e);
+        }
+        // SEAM-20 INV-ERR-13: a writing commit carries its reconcile identity
+        let marker = PublicationMarker {
+            commit_id: mint_bytes::<CommitKind>()?.to_vec(),
+            outcome: MarkerOutcome::Committed as i32,
+            bucket_id: bucket.as_bytes().to_vec(),
+            key: MARKER_KEY.to_vec(),
+            generation: mint_bytes::<InternalGenerationKind>()?.to_vec(),
+            expires_after_ns: 0,
+        };
+        t.commit(Some(marker)).await?;
+        Ok(())
+    }
+}
+
+/// What one [`CommittedFeed::drain_page`] came to.
+enum Drained {
+    /// A full page was consumed: read the next.
+    More,
+    /// Nothing more to read.
+    Done,
+    /// An event was not delivered; the partition is queued again.
+    Stopped,
+}
+
+/// One page read in step 1: the cursor, each event's commit order with its delivery (`None`: consumed unseen), and
+/// whether the page was full.
+struct Page {
+    acked: u64,
+    events: Vec<(u64, Option<CommittedEvent>)>,
+    full: bool,
+}
+
+async fn read_page<T: GuardedTxn + Send>(
+    t: &mut T,
+    ck: &OutboxConsumerKey,
+    partition: u16,
+) -> Result<Page, NvStxError> {
+    let acked = t
+        .get::<OutboxConsumer>(ck)
+        .await?
+        .map_or(0, |c| c.record.acked_order);
+    let rows = t.outbox_after(partition, acked, MAX_OUTBOX_READ).await?;
+    let full = rows.len() >= MAX_OUTBOX_READ as usize;
+    let wanted = event_type(EventClass::ObjectCommitted);
+    let mut names: HashMap<[u8; 16], Vec<u8>> = HashMap::new();
+    let mut events = Vec::with_capacity(rows.len());
+    for (k, ev) in rows {
+        if ev.r#type != wanted {
+            events.push((k.commit_order, None));
+            continue;
+        }
+        let Some(c) = Committed::decode(&ev.data) else {
+            tracing::warn!(
+                partition,
+                order = k.commit_order,
+                "object.committed feed: an event payload does not decode; skipped"
+            );
+            events.push((k.commit_order, None));
+            continue;
+        };
+        let name = match names.get(c.bucket.as_bytes()) {
+            Some(n) => n.clone(),
+            None => {
+                let n = t
+                    .get::<BucketRecord>(&BucketRecordKey { bucket: c.bucket })
+                    .await?
+                    .map_or_else(|| hex(c.bucket.as_bytes()), |b| b.record.name);
+                names.insert(*c.bucket.as_bytes(), n.clone());
+                n
+            }
+        };
+        let version = t
+            .get::<ObjectVersion>(&ObjectVersionKey {
+                bucket: c.bucket,
+                key: c.key.clone(),
+                generation: c.generation,
+            })
+            .await?;
+        let (content_type, user_metadata) = version.map_or_else(Default::default, |v| {
+            (
+                v.record.content_type,
+                v.record
+                    .user_metadata
+                    .into_iter()
+                    .map(|e| (e.name, e.value))
+                    .collect(),
+            )
+        });
+        events.push((
+            k.commit_order,
+            Some(CommittedEvent {
+                operation_id: u128::from_be_bytes(*c.commit_id.as_bytes()),
+                bucket: name,
+                key: c.key.as_bytes().to_vec(),
+                size: c.length,
+                content_type,
+                user_metadata,
+            }),
+        ));
+    }
+    Ok(Page {
+        acked,
+        events,
+        full,
+    })
+}
+
+fn hex(b: &[u8]) -> Vec<u8> {
+    const D: &[u8; 16] = b"0123456789abcdef";
+    let mut out = Vec::with_capacity(b.len() * 2);
+    for x in b {
+        out.push(D[usize::from(x >> 4)]);
+        out.push(D[usize::from(x & 0x0F)]);
+    }
+    out
+}
+
+fn internal(why: &'static str) -> NvStxError {
+    tracing::warn!(why, "object.committed feed: a step was refused");
+    NvStxError::builder(err::ERR_INTERNAL).build()
+}
+
+/// A fresh storage-kernel ID of kind `K` (SEAM-02 INV-DM-24: random, never derived; an entropy failure is an error).
+fn mint_bytes<K: ids::IssuedBy<Storage>>() -> Result<[u8; 16], NvStxError> {
+    ids::mint::<Storage, K>(&mut OsEntropy::new())
+        .map(|id| *id.as_bytes())
+        .map_err(|_| NvStxError::builder(err::ERR_INTERNAL).build())
+}
+
+/// The development gate as the feed's delivery port: its own `DevGate`, so its own `nvpv/1` session to
+/// `nv-stx-plugin dev --serve`, which serves each session on its own worker (bed `dev-gate` builds only).
+#[cfg(feature = "dev-gate")]
+pub(crate) struct GateDeliver {
+    gate: nv_stx_dev_gate::DevGate,
+    hook: nv_stx_extension_api::hooks::HookId,
+}
+
+#[cfg(feature = "dev-gate")]
+impl GateDeliver {
+    /// How long one delivery may take.
+    pub(crate) const DEADLINE: Duration = Duration::from_secs(2);
+
+    /// A deliverer with a session of its own to `cfg`'s socket; `None` if the catalogue lacks the hook.
+    pub(crate) fn new(cfg: nv_stx_dev_gate::DevGateConfig) -> Option<Self> {
+        Some(Self {
+            gate: nv_stx_dev_gate::DevGate::new(cfg),
+            hook: nv_stx_extension_api::hooks::HookId::from_name("object.committed")?,
+        })
+    }
+}
+
+#[cfg(feature = "dev-gate")]
+impl Deliver for GateDeliver {
+    fn deliver(&self, ev: &CommittedEvent) -> Delivery {
+        use nv_stx_extension_api::errors::ExtError;
+        let md: Vec<(&[u8], &[u8])> = ev
+            .user_metadata
+            .iter()
+            .map(|(n, v)| (n.as_slice(), v.as_slice()))
+            .collect();
+        let view = nv_stx_extension_api::provider_channel::dev_gate::CommittedView {
+            bucket: &ev.bucket,
+            key: &ev.key,
+            size: ev.size,
+            content_type: &ev.content_type,
+            user_metadata: &md,
+        };
+        match self
+            .gate
+            .committed(ev.operation_id, self.hook, view, Self::DEADLINE)
+        {
+            Ok(()) => {
+                tracing::debug!("object.committed feed: acknowledged");
+                Delivery::Delivered
+            }
+            Err(ExtError::HookError) => {
+                tracing::warn!("object.committed feed: the observer answered an error (consumed)");
+                Delivery::Delivered
+            }
+            Err(e) => {
+                tracing::warn!(error = ?e, "object.committed feed: not delivered; retried (the PUT stands, SEAM-16 INV-EXT-24)");
+                Delivery::Retry
+            }
+        }
+    }
+}
+
+// the run loop over an in-memory metadata double: deliver, stop and resume, advance the cursor
+#[cfg(test)]
+mod tests;

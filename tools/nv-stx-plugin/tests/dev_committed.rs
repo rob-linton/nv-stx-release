@@ -3,6 +3,7 @@
 //! `dev --invoke object.committed`, then `dev --serve` asked by the very client a bed's nv-stx-storage uses after an
 //! acknowledged PUT (`nv_stx_dev_gate::DevGate::committed`, `nv-stx.dev-gate.v1` minor 1). The observer acknowledges
 //! an object that carries `dataset-id` and answers an author error otherwise, so each half has an ALLOW and a DENY.
+//! Slice 2: a wedged observer on its own session never delays the gate's `put.admit` ALLOW or DENY.
 //! Local development, never isolation evidence.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // an integration-test file; SEAM-01 §3.11 allows these in tests
 
@@ -30,12 +31,21 @@ const WORKER: &str = r#"#![forbid(unsafe_code)]
 use nv_stx_plugin_sdk::prelude::*;
 
 #[hook("put.admit")]
-fn admit(_ctx: &MetadataContext) -> Decision {
-    Decision::Continue
+fn admit(ctx: &MetadataContext) -> Decision {
+    match ctx.user_metadata("dataset-id") {
+        Some(_) => Decision::Continue,
+        None => Decision::Deny(Reason::new("dataset-id metadata is required")),
+    }
 }
 
 #[hook("object.committed")]
 fn seen(ev: &CommittedEvent) -> Result<(), Reason> {
+    // a wedged observer: never answers
+    if ev.key() == "hang" {
+        loop {
+            std::hint::spin_loop();
+        }
+    }
     match ev.user_metadata("dataset-id") {
         Some(_) if ev.bucket() == "b1" && ev.key() == "k/1" && ev.size() == 65536 => Ok(()),
         Some(_) => Err(Reason::new("unexpected object")),
@@ -177,6 +187,78 @@ fn an_object_committed_observer_acks_with_dataset_id_and_errs_without() {
         ),
         Ok(GateOutcome::Continue)
     );
+
+    // WP-D1-07 task 5 slice 2 (the XO's condition): storage delivers object.committed on a session of its own. While
+    // a wedged observer holds that session (and its worker) for its whole deadline, put.admit on the gate's session
+    // still answers ALLOW and DENY at once
+    let observer = DevGate::new(DevGateConfig {
+        socket: sock.clone(),
+        release_digest,
+        provider_uid: u32::try_from(ready["provider_uid"].as_u64().unwrap()).unwrap(),
+    });
+    let hung = std::thread::spawn(move || {
+        let r = observer.committed(
+            4,
+            committed,
+            CommittedView {
+                bucket: b"b1",
+                key: b"hang",
+                size: 1,
+                content_type: b"",
+                user_metadata: &[],
+            },
+            DEADLINE,
+        );
+        (r, std::time::Instant::now())
+    });
+    // the observer is in its loop (well before its deadline) when the gates are asked
+    std::thread::sleep(Duration::from_millis(500));
+    let fast = Duration::from_secs(1);
+    let t = std::time::Instant::now();
+    let allow = gate.gate(
+        5,
+        put_admit,
+        MetadataView {
+            content_type: b"text/csv",
+            user_metadata: &with,
+        },
+        DEADLINE,
+    );
+    let allow_took = t.elapsed();
+    let t = std::time::Instant::now();
+    let deny = gate.gate(
+        6,
+        put_admit,
+        MetadataView {
+            content_type: b"text/csv",
+            user_metadata: &without,
+        },
+        DEADLINE,
+    );
+    let deny_took = t.elapsed();
+    let gates_done = std::time::Instant::now();
+    let (observed, observer_done) = hung.join().unwrap();
+    assert_eq!(allow, Ok(GateOutcome::Continue));
+    assert!(
+        allow_took < fast,
+        "ALLOW waited {allow_took:?} on the observer"
+    );
+    assert!(
+        matches!(deny, Ok(GateOutcome::Deny { .. })),
+        "DENY: {deny:?}"
+    );
+    assert!(
+        deny_took < fast,
+        "DENY waited {deny_took:?} on the observer"
+    );
+    // both gates were answered while the observer was still wedged (it gives up only at the served worker's 2 s
+    // deadline), and a wedged observer is never an ack
+    assert!(
+        gates_done < observer_done,
+        "the gates finished after the observer gave up"
+    );
+    assert!(observed.is_err(), "a wedged observer acked: {observed:?}");
+
     drop(gate);
     drop(_serving);
     let _ = std::fs::remove_dir_all(&parent);

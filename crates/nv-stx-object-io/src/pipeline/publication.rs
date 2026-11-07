@@ -91,7 +91,7 @@ const ORIGIN: &str = "nv-stx-object-io/pipeline.publication";
 /// receipts are the records' durability receipts in object order (each follows its `fdatasync`, SEAM-04 INV-PF-11).
 /// The key, the generation and the precondition come only from `put`, the payload length and digest only from
 /// `verdict`; there is no other digest or checksum input.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct PublishRequest<'a> {
     /// The kernel-minted request context; scope, bucket, principal and policy come from it, never from a field.
     pub ctx: &'a RequestContext,
@@ -130,6 +130,10 @@ pub struct PublishRequest<'a> {
     /// kernel-minted by the caller: required exactly when [`PublishRequest::chunks`] is not empty (`ERR_INTERNAL`
     /// otherwise, before any transaction).
     pub staged_event_id: Option<OutboxEventId>,
+    /// (WP-D1-07 task 5 slice 2) The ID of the `object.committed` outbox event the version transaction writes
+    /// ([`super::committed_event`]), kernel-minted by the caller; `None` writes none (a node with no `object.committed`
+    /// consumer).
+    pub committed_event_id: Option<OutboxEventId>,
 }
 
 /// The kernel-minted identities of one chunk sub-manifest of a chunked PUT: its own staging commit (the marker its
@@ -1161,6 +1165,22 @@ async fn attempt<T: GuardedTxn + Send>(
                 &h,
             )
             .ok_or_else(|| refuse(err::ERR_INTERNAL))?,
+        );
+    }
+    // WP-D1-07 task 5 slice 2 (SEAM-05 §3.28, W6): the version's `object.committed` event commits with it, in the same
+    // emit (the object's partition, as the audit event's), only when a consumer exists to read it
+    if let Some(event_id) = req.committed_event_id {
+        let c = super::committed_event::Committed {
+            bucket: req.put.bucket,
+            key: req.put.key.clone(),
+            generation: req.put.generation,
+            commit_id: req.commit_id,
+            version_seq: set.version.version_seq,
+            length: req.put.len,
+        };
+        events.push(
+            super::committed_event::draft(req.ctx, event_id, req.committed_at_ns, &c)
+                .ok_or_else(|| refuse(err::ERR_INTERNAL))?,
         );
     }
     let mut at = txn.emit_all(events).await?;

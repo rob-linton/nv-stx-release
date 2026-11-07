@@ -66,6 +66,7 @@ use tokio::runtime::Handle;
 
 use super::audit_sealer::{AuditSealer, SEAL_TICK, SealFailpoint, SealSigner};
 use super::bed_authority::{ExecReads, ExecView, PilotView, carried_guard_digest};
+use super::committed_feed::{CommittedFeed, FEED_TICK};
 use super::entropy::OsEntropy;
 use super::failpoint::{self, Failpoints, W6};
 use super::put::engine_status;
@@ -253,10 +254,9 @@ pub(crate) struct ExecHost {
     /// WP-D1-07 slice 2: the `put.admit` gate every PutObject runs before `Accepted`; the zero-plugin host unless a
     /// `dev-gate` bed configured the development gate ([`ExecHost::with_gate`]).
     gate: Arc<dyn nv_stx_extension_api::dispatch::HookDispatcher>,
-    /// WP-D1-07 task 5 slice 1 (bed `dev-gate` builds only): delivers `object.committed` after each acknowledged
-    /// PutObject ([`ExecHost::with_committed`]); `None` delivers nothing.
-    #[cfg(feature = "dev-gate")]
-    committed: Option<Arc<super::put_admit::Committer>>,
+    /// WP-D1-07 task 5 slice 2: the `object.committed` outbox consumer ([`ExecHost::with_committed`]). `None` (every
+    /// build without a configured observer): no PUT writes the event, and nothing is delivered.
+    committed: Option<Arc<CommittedFeed>>,
 }
 
 impl ExecHost {
@@ -315,16 +315,21 @@ impl ExecHost {
             limits: nv_stx_object_io::pipeline::engine::EngineLimits::DEFAULT,
             warm,
             gate: super::put_admit::zero_plugin_gate(),
-            #[cfg(feature = "dev-gate")]
             committed: None,
         }
     }
 
-    /// WP-D1-07 task 5 slice 1 (bed `dev-gate` builds only): `gate` also receives `object.committed` after each
-    /// acknowledged PutObject, on its own thread (SEAM-16 INV-EXT-24).
-    #[cfg(feature = "dev-gate")]
-    pub(crate) fn with_committed(mut self, gate: Arc<nv_stx_dev_gate::DevGate>) -> Self {
-        self.committed = super::put_admit::Committer::start(gate).map(Arc::new);
+    /// WP-D1-07 task 5 slice 2: every PutObject from here writes its `object.committed` event with its version, and a
+    /// background thread delivers the events through `deliver` (its own provider session, never the gate's) at least
+    /// once, after their PUTs were answered (SEAM-16 INV-EXT-24, INV-EXT-34).
+    #[cfg_attr(not(feature = "dev-gate"), allow(dead_code))]
+    pub(crate) fn with_committed(
+        mut self,
+        deliver: Box<dyn super::committed_feed::Deliver>,
+    ) -> Self {
+        let feed = Arc::new(CommittedFeed::new(deliver));
+        spawn_feed(feed.clone(), self.meta.clone(), self.rt.clone());
+        self.committed = Some(feed);
         self
     }
 
@@ -481,6 +486,25 @@ fn spawn_sealer(sealer: Arc<AuditSealer>, meta: SharedAuthority, rt: Handle) {
         });
     if spawned.is_err() {
         tracing::error!("exec: the audit sealer thread did not start; no T1 batch is sealed");
+    }
+}
+
+/// WP-D1-07 task 5 slice 2: the `object.committed` feed's thread, one pass every [`FEED_TICK`] for the life of the
+/// process. A delivery blocks this thread only, never a request.
+#[cfg_attr(not(feature = "dev-gate"), allow(dead_code))]
+fn spawn_feed(feed: Arc<CommittedFeed>, meta: SharedAuthority, rt: Handle) {
+    let spawned = std::thread::Builder::new()
+        .name("ext-committed".into())
+        .spawn(move || {
+            loop {
+                std::thread::sleep(FEED_TICK);
+                rt.block_on(feed.run_once(meta.authority()));
+            }
+        });
+    if spawned.is_err() {
+        tracing::error!(
+            "exec: the object.committed feed thread did not start; no event is delivered"
+        );
     }
 }
 
@@ -1048,6 +1072,7 @@ impl SessionExec {
             Some((&*self.host.reclaim, cap)),
             Some(&self.host.failpoints),
             Some(&*self.host.sealer),
+            self.host.committed.as_deref(),
         );
         let args = PutArgs {
             session: &self.session,
@@ -1891,15 +1916,6 @@ impl SessionExec {
                 {
                     tracing::info!(code = %c, "exec: PUT refused by put.admit");
                     return code(status, c);
-                }
-                // WP-D1-07 task 5 slice 1: the event is copied before the PUT runs (only when a peer is configured)
-                // and queued only after its response is built, so nothing it returns can alter that response
-                #[cfg(feature = "dev-gate")]
-                if let Some(c) = self.host.committed.clone() {
-                    let ev = super::put_admit::CommittedEvent::of(&admitted.ctx, t);
-                    let resp = self.put(admitted, scope, io);
-                    c.after(&resp, ev);
-                    return resp;
                 }
                 self.put(admitted, scope, io)
             }
