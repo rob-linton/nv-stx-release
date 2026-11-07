@@ -510,7 +510,7 @@ impl Sock {
     }
 }
 
-/// The reader thread: blocking `recv`s, each packet into its own buffer of exactly its length (at most `want`),
+/// The reader thread: blocking `recv`s, each packet into a pooled buffer or one of exactly its length ([`RecvPool`]),
 /// handed to the session as it is. A reset does not stop it, so the frames storage sent before it closed still arrive after the
 /// `Reset` (storage lane, #576). Once the session has closed its end of the channel, the reader discards what is still
 /// queued (bounded), so storage reads the lb's last frame rather than a reset, then stops.

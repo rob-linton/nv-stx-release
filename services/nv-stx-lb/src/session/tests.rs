@@ -1505,4 +1505,41 @@ fn a_stream_frame_is_wiped_once_dropped_unless_its_consumer_took_it_as_payload()
     body.payload();
     drop(body);
     assert_eq!(left(), secret, "a payload frame keeps its bytes");
+    // The same split on the product's path, a pooled Body (the reader's buffers): DENY: a non-payload frame is wiped
+    // before its buffer goes back to the pool. PRESERVE: the buffer does go back, and a payload frame is not wiped
+    let pool = std::sync::Arc::new(RecvPool::new());
+    let pooled = |bytes: &[u8]| {
+        let mut v = Vec::with_capacity(POOL_BUF);
+        v.extend_from_slice(bytes);
+        v
+    };
+    let frame = pooled(&secret);
+    let at = frame.as_ptr();
+    drop(streams::Body::pooled(
+        frame,
+        HEADER_LEN,
+        std::sync::Arc::clone(&pool),
+    ));
+    let wiped = left();
+    assert_eq!(wiped.len(), secret.len());
+    assert!(
+        wiped.iter().all(|&b| b == 0),
+        "a pooled non-payload frame is wiped before its buffer is reused"
+    );
+    let back = pool
+        .free
+        .lock()
+        .expect("pool")
+        .pop()
+        .expect("the buffer went back");
+    assert_eq!(
+        (back.as_ptr(), back.len()),
+        (at, 0),
+        "its own buffer, empty"
+    );
+    let mut body = streams::Body::pooled(pooled(&secret), HEADER_LEN, std::sync::Arc::clone(&pool));
+    body.payload();
+    drop(body);
+    assert_eq!(left(), secret, "a pooled payload frame keeps its bytes");
+    assert_eq!(pool.free.lock().expect("pool").len(), 1);
 }

@@ -174,7 +174,12 @@ impl Drop for Body {
     fn drop(&mut self) {
         self.release();
         match self.pool.take() {
-            Some(pool) => pool.give(std::mem::take(&mut self.frame)),
+            Some(pool) => {
+                // the test hook sees what the pool would be handed (after the wipe), as a copy
+                #[cfg(test)]
+                DROPPED.with(|d| *d.borrow_mut() = Some(self.frame.clone()));
+                pool.give(std::mem::take(&mut self.frame))
+            }
             #[cfg(test)]
             None => DROPPED.with(|d| *d.borrow_mut() = Some(std::mem::take(&mut self.frame))),
             #[cfg(not(test))]
