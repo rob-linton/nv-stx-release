@@ -59,6 +59,8 @@ struct Faults {
     no_reply: bool,
     /// Write one wrong byte into the region on a direct GET.
     flip: bool,
+    /// Answer every direct GET after the first 200 with the reply but write nothing (a server that skipped the RDMA).
+    skip_after_first: bool,
 }
 
 fn pki() -> (
@@ -97,6 +99,7 @@ async fn conn<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     mut c: BufStream<S>,
     fabric: &Fabric,
     faults: Faults,
+    gets: &AtomicU64,
 ) -> std::io::Result<()> {
     use md5::Digest;
     let empty = || vec![("content-length".to_owned(), "0".to_owned())];
@@ -114,7 +117,8 @@ async fn conn<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
             // the client's region named by a signed token: the body lands there, none on the wire
             ("GET", Some(mem)) if signed("x-amz-rdma-token") => {
                 let (seed, i) = data::parse_key(key).unwrap();
-                {
+                let nth = gets.fetch_add(1, Ordering::Relaxed);
+                if !(faults.skip_after_first && nth > 0) {
                     let mut m = mem.lock().unwrap();
                     data::fill_as(Content::Random, seed, i, 0, &mut m[..SIZE as usize]);
                     if faults.flip {
@@ -123,7 +127,7 @@ async fn conn<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
                 }
                 let mut h = empty();
                 if !faults.no_reply {
-                    h.push(("x-amz-rdma-reply".into(), "1".into()));
+                    h.push(("x-amz-rdma-reply".into(), SIZE.to_string()));
                 }
                 respond(&mut c, "200 OK", h).await?;
             }
@@ -187,13 +191,14 @@ fn bed(faults: Faults) -> Bed {
         .unwrap();
     let addr = l.local_addr().unwrap();
     let f = fabric.clone();
+    let gets = Arc::new(AtomicU64::new(0));
     rt.spawn(async move {
         loop {
             let (tcp, _) = l.accept().await.unwrap();
-            let (server, f) = (server.clone(), f.clone());
+            let (server, f, gets) = (server.clone(), f.clone(), gets.clone());
             tokio::spawn(async move {
                 if let Ok(t) = tokio_rustls::TlsAcceptor::from(server).accept(tcp).await {
-                    let _ = conn(BufStream::new(t), &f, faults).await;
+                    let _ = conn(BufStream::new(t), &f, faults, &gets).await;
                 }
             });
         }
@@ -282,14 +287,14 @@ fn deny_a_200_without_the_rdma_reply_or_with_wrong_region_bytes_is_never_credite
         (
             Faults {
                 no_reply: true,
-                flip: false,
+                ..Faults::default()
             },
             "transport",
         ),
         (
             Faults {
-                no_reply: false,
                 flip: true,
+                ..Faults::default()
             },
             "digest-mismatch",
         ),
@@ -306,4 +311,25 @@ fn deny_a_200_without_the_rdma_reply_or_with_wrong_region_bytes_is_never_credite
             get.total.refused
         );
     }
+}
+
+/// DENY (review HIGH): one worker GETs the same key again and again; the first GET is written, every later one is
+/// answered 200 with the reply but nothing written. The bytes the first left in the region must never pass for a later
+/// GET's body: only the first is credited.
+#[test]
+fn deny_bytes_an_earlier_get_left_in_the_region_never_pass_for_a_later_one() {
+    let b = bed(Faults {
+        skip_after_first: true,
+        ..Faults::default()
+    });
+    let get =
+        b.rt.block_on(driver::run(b.target.clone(), cfg(Mode::Get, 1, Some(3), 1)))
+            .unwrap();
+    assert_eq!(get.total.credited_objects, 1, "{:?}", get.total);
+    assert_eq!(
+        get.total.refused.get("digest-mismatch"),
+        Some(&2),
+        "{:?}",
+        get.total.refused
+    );
 }

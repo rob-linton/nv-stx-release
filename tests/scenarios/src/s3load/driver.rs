@@ -410,6 +410,12 @@ async fn get_direct(
     *keep = false;
     let tr = |e: String| Refusal::Transport(e);
     let n = usize::try_from(size).map_err(|_| tr("object larger than the address space".into()))?;
+    // the region is cleared first, so bytes an earlier GET left there can never pass for this GET's body
+    if !region.write(n, &mut |b| b.fill(0)) {
+        return Err(tr(format!(
+            "the region is smaller than the {size}-byte object"
+        )));
+    }
     let extra = [("x-amz-rdma-token", region.descriptor().to_owned())];
     let (first, headers) =
         signed_head(t, "GET", &gen_data::key(seed, i), None, &extra).map_err(tr)?;
@@ -423,6 +429,10 @@ async fn get_direct(
     if status != 200 {
         return Err(Refusal::Status(status));
     }
+    // the lb's reply is the byte count it wrote (services/nv-stx-lb/src/pipeline/direct.rs); unparsable counts as 0
+    let written = http1::header(&headers, "x-amz-rdma-reply")
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(0);
     let mut got = [0u8; 32];
     let fits = region.read(n, &mut |body| {
         got.copy_from_slice(aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, body).as_ref());
@@ -432,7 +442,7 @@ async fn get_direct(
             "the region is smaller than the {size}-byte object"
         )));
     }
-    check_get(status, size, size, &got, want)
+    check_get(status, written, size, &got, want)
 }
 
 /// The harness probe on a fresh connection, per [`Target::health_probe`]: the status (200 is healthy), or why it
