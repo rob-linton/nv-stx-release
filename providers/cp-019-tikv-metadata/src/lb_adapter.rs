@@ -1408,6 +1408,44 @@ async fn read_records<R: Record, P: PolicySnapshot>(
 pub struct Prefetch<S> {
     snap: S,
     cache: HashMap<Vec<u8>, Option<Vec<u8>>>,
+    /// S6.11 A: the keys the reader asked for after [`Prefetch::record_reads`], handed to its sink when the request
+    /// ends (storage's held GET only; `None` everywhere else).
+    reads: Option<ReadLog>,
+}
+
+/// Where a [`Prefetch`]'s read log goes when it is dropped: `Some(keys)` in first-read order, or `None` when the reader
+/// asked for more than the log's bound (the caller then forgets what it knew).
+pub(crate) type ReadSink = Box<dyn FnOnce(Option<Vec<Vec<u8>>>) + Send>;
+
+struct ReadLog {
+    keys: Vec<Vec<u8>>,
+    max: usize,
+    past_bound: bool,
+    sink: Option<ReadSink>,
+}
+
+impl ReadLog {
+    fn note(&mut self, key: &[u8]) {
+        if self.past_bound || self.keys.iter().any(|k| k.as_slice() == key) {
+            return;
+        }
+        if self.keys.len() >= self.max {
+            self.past_bound = true;
+            self.keys.clear();
+            return;
+        }
+        self.keys.push(key.to_vec());
+    }
+}
+
+impl<S> Drop for Prefetch<S> {
+    fn drop(&mut self) {
+        if let Some(mut log) = self.reads.take()
+            && let Some(sink) = log.sink.take()
+        {
+            sink((!log.past_bound).then_some(log.keys));
+        }
+    }
 }
 
 impl<S: PolicySnapshot> Prefetch<S> {
@@ -1415,7 +1453,20 @@ impl<S: PolicySnapshot> Prefetch<S> {
         Self {
             snap,
             cache: HashMap::new(),
+            reads: None,
         }
+    }
+
+    /// S6.11 A: from now on, note every key the reader asks for (at most `max` distinct ones), and hand the list to
+    /// `sink` when this prefetch is dropped. Only a record of which keys were read, never of their values.
+    #[cfg_attr(not(feature = "bed-config-source"), allow(dead_code))]
+    pub(crate) fn record_reads(&mut self, max: usize, sink: ReadSink) {
+        self.reads = Some(ReadLog {
+            keys: Vec::new(),
+            max,
+            past_bound: false,
+            sink: Some(sink),
+        });
     }
 
     /// Fetches the not yet cached `keys` (each at most once) in batch reads sized by `max_value_len`.
@@ -1448,6 +1499,9 @@ impl<S: PolicySnapshot> Prefetch<S> {
 
 impl<S: PolicySnapshot> PolicySnapshot for Prefetch<S> {
     async fn get(&mut self, key: Vec<u8>) -> Result<Option<Vec<u8>>, MdError> {
+        if let Some(log) = &mut self.reads {
+            log.note(&key);
+        }
         if let Some(v) = self.cache.get(&key) {
             return Ok(v.clone());
         }
@@ -1459,6 +1513,11 @@ impl<S: PolicySnapshot> PolicySnapshot for Prefetch<S> {
         keys: Vec<Vec<u8>>,
         max_value_len: usize,
     ) -> Result<Vec<Option<Vec<u8>>>, MdError> {
+        if let Some(log) = &mut self.reads {
+            for k in &keys {
+                log.note(k);
+            }
+        }
         // a primed key answers from the cache; the rest (a manifest's part pages and directory rows, never primed) go
         // to the snapshot in one get_many and are NOT cached: one copy of each value, linear work (#979 review M1)
         let mut out: Vec<Option<Option<Vec<u8>>>> =
