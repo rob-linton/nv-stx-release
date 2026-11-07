@@ -32,14 +32,18 @@ pub(crate) struct DevArgs {
     pub(crate) dir: PathBuf,
     pub(crate) hook: Option<String>,
     pub(crate) serve: Option<PathBuf>,
+    /// `--worker`: a worker executable already built for this host, run instead of building `dir` (a host with no
+    /// cargo, such as a bench host; exclusive with `--dir`).
+    pub(crate) worker: Option<PathBuf>,
     pub(crate) meta: BTreeMap<String, String>,
     pub(crate) content_type: String,
 }
 
-/// `dev --invoke <hook> [--dir <project>] [--meta <key>=<value>]... [--content-type <type>]`, or
-/// `dev --serve <socket> [--dir <project>]`.
+/// `dev --invoke <hook> [--dir <project> | --worker <exe>] [--meta <key>=<value>]... [--content-type <type>]`, or
+/// `dev --serve <socket> [--dir <project> | --worker <exe>]`.
 pub(crate) fn parse_dev(args: &[String]) -> Result<DevArgs, String> {
     let (mut dir, mut hook, mut content_type, mut serve) = (None, None, None, None);
+    let mut worker = None;
     let mut meta = BTreeMap::new();
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -63,6 +67,11 @@ pub(crate) fn parse_dev(args: &[String]) -> Result<DevArgs, String> {
             "--serve" => {
                 if serve.replace(PathBuf::from(value()?)).is_some() {
                     return Err("--serve given twice".into());
+                }
+            }
+            "--worker" => {
+                if worker.replace(PathBuf::from(value()?)).is_some() {
+                    return Err("--worker given twice".into());
                 }
             }
             "--meta" => {
@@ -89,10 +98,14 @@ pub(crate) fn parse_dev(args: &[String]) -> Result<DevArgs, String> {
         }
         _ => {}
     }
+    if dir.is_some() && worker.is_some() {
+        return Err("--dir and --worker are exclusive".into());
+    }
     Ok(DevArgs {
         dir: dir.unwrap_or_else(|| PathBuf::from(".")),
         hook,
         serve,
+        worker,
         meta,
         content_type: content_type.unwrap_or_else(|| "application/octet-stream".to_owned()),
     })
@@ -206,10 +219,32 @@ fn make_scratch() -> Result<PathBuf, Failure> {
 pub(crate) fn run_dev(a: &DevArgs) -> Result<Value, Failure> {
     match (&a.hook, &a.serve) {
         (Some(h), _) => run_invoke(a, h),
-        (None, Some(sock)) => run_serve(&a.dir, sock),
+        (None, Some(sock)) => run_serve(a, sock),
         (None, None) => Err(Failure::usage(
             "dev needs --invoke <hook> or --serve <socket>",
         )),
+    }
+}
+
+/// The worker to run: `--worker` as given (it must be an existing file), else the project's host build.
+fn worker_exe(a: &DevArgs) -> Result<PathBuf, Failure> {
+    match &a.worker {
+        Some(w) if w.is_file() => Ok(w.clone()),
+        Some(w) => Err(Failure::new(
+            ErrorKind::NotFound,
+            format!("{}: no worker executable", w.display()),
+        )),
+        None => build_host(&a.dir),
+    }
+}
+
+/// Removes the socket `dev --serve` bound, when it stops: created only after its own `bind` succeeded, so a path it
+/// never bound (one that already existed, or another instance's live socket) is never unlinked.
+struct BoundSocket(PathBuf);
+
+impl Drop for BoundSocket {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
     }
 }
 
@@ -223,16 +258,21 @@ fn hex(b: &[u8]) -> String {
 /// `socket`, the worker's `release_digest` and the `provider_uid`, the values storage's `[dev_gate]` table takes. It
 /// serves until killed; the worker dies with it (parent death). Local development, never isolation evidence.
 #[allow(clippy::print_stderr)] // each session's end, on stderr so stdout stays the one ready line
-fn run_serve(dir: &Path, sock: &Path) -> Result<Value, Failure> {
+fn run_serve(a: &DevArgs, sock: &Path) -> Result<Value, Failure> {
     use std::io::Write;
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::UnixListener;
-    let exe = build_host(dir)?;
+    // storage's [dev_gate].socket must be absolute, so the ready line names the absolute path
+    let sock = std::path::absolute(sock).map_err(|e| Failure::io(sock, &e))?;
+    let sock = sock.as_path();
+    let exe = worker_exe(a)?;
     let scratch = make_scratch()?;
     let served = (|| {
         let mut worker = local_dev::launch(&exe, &scratch).map_err(launch_failure)?;
-        // bind refuses a path that exists, so an old socket or another file is never replaced
+        // bind refuses a path that exists, so an old socket or another file is never replaced, and only a socket this
+        // call bound is removed when it stops
         let listener = UnixListener::bind(sock).map_err(|e| Failure::io(sock, &e))?;
+        let _bound = BoundSocket(sock.to_path_buf());
         std::fs::set_permissions(sock, std::fs::Permissions::from_mode(0o600))
             .map_err(|e| Failure::io(sock, &e))?;
         let ready = json!({
@@ -263,7 +303,6 @@ fn run_serve(dir: &Path, sock: &Path) -> Result<Value, Failure> {
         }
         Err::<Value, _>(Failure::internal("the listener stopped"))
     })();
-    let _ = std::fs::remove_file(sock);
     let _ = std::fs::remove_dir_all(&scratch);
     served
 }
@@ -273,7 +312,7 @@ fn run_serve(dir: &Path, sock: &Path) -> Result<Value, Failure> {
 fn run_invoke(a: &DevArgs, name: &str) -> Result<Value, Failure> {
     let hook = HookId::from_name(name)
         .ok_or_else(|| Failure::usage(format!("{name:?} is not a catalogued hook")))?;
-    let exe = build_host(&a.dir)?;
+    let exe = worker_exe(a)?;
     let scratch = make_scratch()?;
     let run = (|| {
         let mut worker = local_dev::launch(&exe, &scratch).map_err(launch_failure)?;
@@ -321,6 +360,8 @@ mod tests {
             (s.hook, s.serve),
             (None, Some(PathBuf::from("/run/g.sock")))
         );
+        let w = parse_dev(&v(&["--serve", "/run/g.sock", "--worker", "/w/demo"])).unwrap();
+        assert_eq!(w.worker, Some(PathBuf::from("/w/demo")));
         assert_eq!(a.dir, PathBuf::from("p"));
         assert_eq!(a.meta.get("dataset-id").map(String::as_str), Some("ds-1"));
         assert_eq!(a.meta.get("note").map(String::as_str), Some("a=b"));
@@ -338,6 +379,8 @@ mod tests {
             &["--serve", "/s", "--serve", "/t"][..],
             &["--serve", "/s", "--meta", "k=v"][..],
             &["--serve", "/s", "--content-type", "text/csv"][..],
+            &["--serve", "/s", "--worker", "/w", "--dir", "p"][..],
+            &["--serve", "/s", "--worker", "/w", "--worker", "/x"][..],
         ] {
             assert!(parse_dev(&v(bad)).is_err(), "{bad:?}");
         }
