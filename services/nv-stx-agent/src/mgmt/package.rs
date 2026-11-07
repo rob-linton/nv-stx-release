@@ -57,7 +57,7 @@ use std::num::NonZeroU64;
 use std::os::unix::fs::{DirBuilderExt, FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Instant;
 
 use nv_stx_auth::node::journal::NODE_ADMIN_ROLE;
@@ -79,7 +79,7 @@ use nv_stx_mgmt_api::package::{
 use nv_stx_package::verify::{
     AdmissionMode, PlatformFacts, StagingSink, VerificationPolicy, Verified, verify_stream,
 };
-use nv_stx_package::{InstallAuthority, TrustPolicy, VerifyError, sha256};
+use nv_stx_package::{Ceilings, InstallAuthority, TrustPolicy, VerifyError, sha256};
 use nv_stx_types::id::{PackageUploadId, PrincipalId};
 use nv_stx_types::{ArtifactDigest, ArtifactKind};
 use tokio::io::AsyncRead;
@@ -249,6 +249,26 @@ pub(crate) enum StagedRefusal {
     NotServed,
     /// Served, but not eligible: `DEP_DEV_ONLY_ARTIFACT` (ruling R2).
     Ineligible(ErrorCode),
+}
+
+/// The ceilings node-scope staging verifies against (SEAM-16 §3.6 V11, OD-EXT-34 interim (a)): the interim node
+/// ceilings, the capability registry and SEAM-16 §3.30's sandbox maxima, standing in for SEAM-21's resource ceilings.
+/// Built once; a registry that cannot load is logged once and gives `None`, which step 8 refuses (fail closed).
+fn interim_node_ceilings() -> Option<&'static Ceilings> {
+    static CEILINGS: OnceLock<Option<Ceilings>> = OnceLock::new();
+    CEILINGS
+        .get_or_init(|| match Ceilings::interim_node() {
+            Ok(c) => Some(c),
+            Err(e) => {
+                // SEAM-16 INV-EXT-08: a missing ceiling input never passes; every plugin and provider is refused
+                tracing::warn!(
+                    error = %e,
+                    "package staging: the capability registry did not load; no ceilings, step 8 refuses every plugin and provider"
+                );
+                None
+            }
+        })
+        .as_ref()
 }
 
 /// The trust policy a verification runs under (SEAM-19 §3.15; WP-D0-02 task 4). The operator-provisioned policy at
@@ -1366,9 +1386,10 @@ impl PackageHost {
             now_unix_s: Some(self.now_unix_s()),
             // node-scope staging: the uploader is the node's administrator (SEAM-17 §3.14.2)
             install_authority: InstallAuthority::Node,
-            // SEAM-16 INV-EXT-08 OD-EXT-34: the agent has no node or system ceiling policy yet (SEAM-21 supplies the
-            // resource ceilings; no store exists), so it passes none and step 8 refuses every plugin and provider
-            ceilings: None,
+            // SEAM-16 INV-EXT-08 OD-EXT-34: node-scope staging verifies against the interim node ceilings (the
+            // capability registry and SEAM-16 §3.30's sandbox maxima, `Ceilings::interim_node`), in both modes, until the
+            // resource ceilings come from SEAM-21; a registry that cannot load passes none, which refuses
+            ceilings: interim_node_ceilings(),
         };
         let verified = verify_stream(BufReader::new(artifact), &policy, &mut sink);
         drop(sink);
