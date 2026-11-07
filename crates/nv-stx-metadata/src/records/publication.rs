@@ -10,6 +10,7 @@
 
 use crate::error::MdCodecError;
 use crate::lb_adapter::release_state_from_code;
+pub use crate::value::INLINE_PAYLOAD_MAX;
 use nv_stx_types::Cbe;
 use nv_stx_types::ProviderAttachment;
 use nv_stx_types::processing::ReleaseState;
@@ -181,6 +182,9 @@ pub struct ObjectHead {
     pub head_revision: u64,
     #[prost(bytes = "vec", tag = "8")]
     pub last_commit_id: Vec<u8>,
+    /// B4: the current version carries its bytes inline (ObjectVersion field 22), so it has no manifest root.
+    #[prost(bool, tag = "9")]
+    pub payload_inline: bool,
 }
 
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -261,6 +265,11 @@ pub struct ObjectVersion {
     /// never an S3 checksum (those are `checksums`).
     #[prost(bytes = "vec", tag = "21")]
     pub payload_sha256: Vec<u8>,
+    /// B4: empty = absent (the bytes are in records the manifest names); otherwise the whole object, 1..=
+    /// [`INLINE_PAYLOAD_MAX`] bytes, exactly `logical_length` of them, with `manifest_root` absent and
+    /// `payload_sha256` present. Read it through [`ObjectVersion::inline`].
+    #[prost(bytes = "vec", tag = "22")]
+    pub inline_payload: Vec<u8>,
     /// Empty = absent (no versioning/lock provider bound); otherwise the DM-CBE of one `ProviderAttachment`, whose
     /// provider bytes MD never interprets (R5).
     #[prost(bytes = "vec", tag = "64")]
@@ -354,9 +363,13 @@ impl Body for ObjectHead {
         }
         // SEAM-03 INV-MD-38: R8 presence couplings, never a defaulted current version
         if self.current.is_empty() {
-            if self.current_kind != 0 || self.summary.is_some() || self.manifest_root.is_some() {
+            if self.current_kind != 0
+                || self.summary.is_some()
+                || self.manifest_root.is_some()
+                || self.payload_inline
+            {
                 return Err(bad(
-                    "head without current carries a kind, summary or manifest",
+                    "head without current carries a kind, summary, manifest or inline flag",
                 ));
             }
             return Ok(());
@@ -369,10 +382,13 @@ impl Body for ObjectHead {
             .ok_or_else(|| bad("head with current has no summary"))?;
         at_most(&s.etag, MAX_ETAG_LEN, "summary etag above 64 bytes")?;
         in_range(s.storage_class, 0, 255, "storage_class above 255")?;
-        match (kind, &self.manifest_root) {
-            (EntryKind::Object, Some(m)) => m.check(),
-            (EntryKind::DeleteMarker, None) => Ok(()),
-            _ => Err(bad("manifest_root present exactly for kind Object")),
+        // SEAM-03 INV-MD-38: B4, an inline current version has no manifest; every other object has one
+        match (kind, self.payload_inline, &self.manifest_root) {
+            (EntryKind::Object, false, Some(m)) => m.check(),
+            (EntryKind::Object, true, None) | (EntryKind::DeleteMarker, false, None) => Ok(()),
+            _ => Err(bad(
+                "manifest_root present exactly for a non-inline kind Object",
+            )),
         }
     }
 }
@@ -438,10 +454,27 @@ impl Body for ObjectVersion {
             0xFFFF,
             "record_format_version outside 1..=65535",
         )?;
-        match (kind, &self.manifest_root) {
-            (EntryKind::Object, Some(m)) => m.check()?,
-            (EntryKind::DeleteMarker, None) => {}
-            _ => return Err(bad("manifest_root present exactly for kind Object")),
+        // SEAM-03 INV-MD-38: B4, an inline object (field 22) carries its whole payload and no manifest; it records
+        // its whole-object SHA-256 (field 21), which a reader checks the bytes against
+        let inline = !self.inline_payload.is_empty();
+        match (kind, inline, &self.manifest_root) {
+            (EntryKind::Object, false, Some(m)) => m.check()?,
+            (EntryKind::Object, true, None) => {
+                if self.inline_payload.len() > INLINE_PAYLOAD_MAX
+                    || u64::try_from(self.inline_payload.len()).ok() != Some(self.logical_length)
+                {
+                    return Err(bad("inline_payload is not the whole object of 1..=128 KiB"));
+                }
+                if self.payload_sha256.is_empty() {
+                    return Err(bad("inline_payload without payload_sha256"));
+                }
+            }
+            (EntryKind::DeleteMarker, false, None) => {}
+            _ => {
+                return Err(bad(
+                    "manifest_root present exactly for a non-inline kind Object",
+                ));
+            }
         }
         // SEAM-03 INV-MD-38: R5, field 64 is absent or exactly one structurally valid attachment, never filler;
         // the provider's own bytes are not interpreted here (SEAM-02 §3.13d).
@@ -472,6 +505,11 @@ impl ObjectVersion {
     /// in memory and never checked) is `None` too, never a truncated or padded digest.
     pub fn payload_digest(&self) -> Option<[u8; PAYLOAD_SHA256_LEN]> {
         <[u8; PAYLOAD_SHA256_LEN]>::try_from(self.payload_sha256.as_slice()).ok()
+    }
+
+    /// B4: the object's bytes when the version carries them inline (field 22), else `None`.
+    pub fn inline(&self) -> Option<&[u8]> {
+        (!self.inline_payload.is_empty()).then_some(self.inline_payload.as_slice())
     }
 }
 

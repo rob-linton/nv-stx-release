@@ -31,13 +31,18 @@ pub struct EngineLimits {
     /// The most records of one inline manifest page (≤ [`MAX_INLINE_RECORDS`]). Below the full width it is also the
     /// most records one object may have; at the full width a larger PUT is chunked, up to [`MAX_PUT_SIZE`].
     pub max_inline_records: u32,
+    /// B4: the largest whole PUT carried inline in its version (`PutSession::begin_object`), at most
+    /// `nv_stx_metadata::value::INLINE_PAYLOAD_MAX`; 0 writes every body as records.
+    pub inline_max: u64,
 }
 
 impl EngineLimits {
-    /// The skeleton's default: 4 MiB records, 16 per page (one-page objects up to 64 MiB; chunked above).
+    /// The skeleton's default: 4 MiB records, 16 per page (one-page objects up to 64 MiB; chunked above), bodies up
+    /// to 128 KiB inline.
     pub const DEFAULT: Self = Self {
         record_size: 4 << 20,
         max_inline_records: MAX_INLINE_RECORDS,
+        inline_max: nv_stx_metadata::value::INLINE_PAYLOAD_MAX as u64,
     };
 }
 

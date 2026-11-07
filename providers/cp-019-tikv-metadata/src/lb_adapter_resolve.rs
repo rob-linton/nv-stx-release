@@ -374,9 +374,22 @@ where
                 0,
             )),
             Ok(EntryKind::Object) => {
-                let (pages, confidence, page_count) = self
-                    .one_page(snap, scope, &req.ctx.endpoint, &version)
-                    .await?;
+                // SEAM-03 INV-MD-33: B4, an inline version has no manifest and no record holders: one summary of the
+                // whole object with no candidates and confidence 0 (a hint, never authority), as a multi-page manifest
+                // answers; storage serves the bytes from the version it reads in its own snapshot
+                let (pages, confidence, page_count) = if version.inline().is_some() {
+                    let summary = PageSummary {
+                        page: 0,
+                        logical_start: 0,
+                        logical_len: version.logical_length,
+                        candidates: Vec::new(),
+                        layout: LayoutTag::new(vec![LAYOUT_V1]).map_err(|_| malformed())?,
+                    };
+                    (vec![summary], 0, 1)
+                } else {
+                    self.one_page(snap, scope, &req.ctx.endpoint, &version)
+                        .await?
+                };
                 let plan = self.seal_plan(scope, req, generation, page_count, now)?;
                 Ok(common(
                     VersionKind::Object,

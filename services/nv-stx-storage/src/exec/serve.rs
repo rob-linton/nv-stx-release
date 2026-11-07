@@ -950,6 +950,7 @@ impl SessionExec {
             keys: &self.host.keys,
             meters: &self.host.put_meters,
             live: Some(self.host.reclaim.live()),
+            limits: nv_stx_object_io::pipeline::engine::EngineLimits::DEFAULT,
         };
         match route_put(args, io) {
             Ok(c) => {

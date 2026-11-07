@@ -131,6 +131,7 @@ async fn attempt<T: GuardedTxn + Send>(
             .checked_add(1)
             .ok_or_else(|| refuse(err::ERR_INTERNAL))?,
         last_commit_id: req.commit_id.as_bytes().to_vec(),
+        payload_inline: false,
     };
     txn.put_if_revision::<ObjectHead>(head_key, &emptied, Some(head.revision))?;
     txn.delete::<ObjectVersion>(version_key)?;

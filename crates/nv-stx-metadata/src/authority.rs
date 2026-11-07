@@ -1813,6 +1813,9 @@ pub struct VersionRecordView {
     pub etag: Option<Vec<u8>>,
     pub content_type: Option<Vec<u8>>,
     pub committed_at_ns: Option<i64>,
+    /// B4: the object's whole bytes when the version carries them inline (ObjectVersion field 22; then
+    /// `manifest_root` is `None` and `payload_sha256` is `Some`), else `None`.
+    pub inline_payload: Option<Vec<u8>>,
     pub owner_tenant: TenantId,
     pub owner_namespace: NamespaceId,
 }
@@ -2333,7 +2336,7 @@ fn version_view(
     bucket: BucketId,
     key: &ObjectKey,
     generation: InternalGenerationId,
-    v: &ObjectVersion,
+    v: ObjectVersion,
 ) -> Result<VersionRecordView, MdError> {
     // SEAM-03 INV-MD-38: the body names the generation it is stored under, never another version's
     if v.generation.as_slice() != generation.as_bytes() {
@@ -2353,12 +2356,13 @@ fn version_view(
         version_seq: v.version_seq,
         public_version,
         kind,
-        manifest_root: v.manifest_root.clone(),
         logical_length: matches!(kind, VersionKind::Object).then_some(v.logical_length),
         payload_sha256: v.payload_digest(),
         etag: matches!(kind, VersionKind::Object).then(|| v.etag.clone()),
         content_type: matches!(kind, VersionKind::Object).then(|| v.content_type.clone()),
         committed_at_ns: matches!(kind, VersionKind::Object).then_some(v.committed_at_ns),
+        inline_payload: (!v.inline_payload.is_empty()).then_some(v.inline_payload),
+        manifest_root: v.manifest_root,
         owner_tenant: scope.tenant,
         owner_namespace: scope.namespace,
     })
@@ -2533,7 +2537,7 @@ pub trait ReadSnapshot: Send {
                 .await?
                 .ok_or_else(concealed_not_found)?
                 .record;
-            version_view(self.scope(), bucket, key, generation, &v)
+            version_view(self.scope(), bucket, key, generation, v)
         }
     }
 }

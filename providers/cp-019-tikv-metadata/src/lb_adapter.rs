@@ -1553,7 +1553,7 @@ impl<S: PolicySnapshot> PolicySnapshot for Prefetch<S> {
 }
 
 /// The largest stored value a prefetch of mixed records may draw: the store's own bound (the batches stay small).
-pub(crate) const MIXED_VALUE_MAX: usize = nv_stx_metadata::value::MAX_VALUE_LEN;
+pub(crate) const MIXED_VALUE_MAX: usize = nv_stx_metadata::value::MAX_STORED_VALUE_LEN;
 
 /// D37: the keys `read_guard` reads first for each of `keys` (its NsPolicy and bucket stripes, a credential's
 /// `0x45` index), known before any read. NsPolicy stripe 0 is answered from the stripe the caller read.

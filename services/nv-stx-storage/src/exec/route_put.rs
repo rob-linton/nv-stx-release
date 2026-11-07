@@ -271,6 +271,9 @@ pub(crate) struct PutArgs<'a, St, S, G, Pb> {
     /// (WP-D0-13 task 6 PR-2) The leases of the requests in flight: this one holds its own from `accept` until it
     /// returns, so CP-017 never takes its records as orphans; `None` holds nothing (tests without a reclaimer).
     pub(crate) live: Option<&'a LiveLeases>,
+    /// The engine's record and inline sizes (`EngineLimits::DEFAULT` in the server; B4's `inline_max` 0 writes every
+    /// body as records).
+    pub(crate) limits: EngineLimits,
 }
 
 fn event(e: Event) -> px::StreamEvent {
@@ -328,7 +331,7 @@ where
         a.scope,
         a.lb,
         Timeouts::default(),
-        &EngineLimits::DEFAULT,
+        &a.limits,
         entropy,
         Instant::now(),
     )?;

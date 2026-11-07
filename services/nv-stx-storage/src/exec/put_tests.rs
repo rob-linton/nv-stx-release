@@ -211,6 +211,8 @@ struct Seen {
     committed_at_ns: i64,
     records: Vec<RecordId>,
     leases: Vec<[u8; 16]>,
+    /// B4: the inline body publication received.
+    inline: Option<Vec<u8>>,
 }
 
 /// One marker read: the scope, bucket, key and generation it was made under, and the commit it asked about.
@@ -292,6 +294,7 @@ impl Publish for Pub {
                 .iter()
                 .map(|r| *r.staging_lease_id.as_bytes())
                 .collect(),
+            inline: req.inline.map(|b| b.bytes().to_vec()),
         });
         let ok = |commit_id| PublishOutcome {
             generation: req.put.generation,
@@ -401,6 +404,22 @@ fn open_with<'s>(
 }
 
 fn accept<'s>(fx: &Fx, a: Admitted, store: &'s MemStore, entropy: Seq) -> Put<'s> {
+    accept_limits(fx, a, store, entropy, &RECORD_PATH)
+}
+
+/// The server's limits with B4's inline bodies off: every body is written as records, the path these tests watch.
+const RECORD_PATH: EngineLimits = EngineLimits {
+    inline_max: 0,
+    ..EngineLimits::DEFAULT
+};
+
+fn accept_limits<'s>(
+    fx: &Fx,
+    a: Admitted,
+    store: &'s MemStore,
+    entropy: Seq,
+    limits: &EngineLimits,
+) -> Put<'s> {
     PutExec::accept(
         &fx.s,
         a,
@@ -408,7 +427,7 @@ fn accept<'s>(fx: &Fx, a: Admitted, store: &'s MemStore, entropy: Seq) -> Put<'s
         store_scope(),
         lb_peer(),
         Timeouts::default(),
-        &EngineLimits::DEFAULT,
+        limits,
         entropy,
         fx.at(1),
     )
@@ -558,6 +577,32 @@ fn nothing_published(put: &Put<'_>, publisher: &Pub) {
 /// and `Completed` names the stream's commit. The permit frame carries no token: the re-run's MAC passes over the
 /// admitted bytes. The signer and the oracle agree on the MAC input and the tag. After `Completed`, a late copy of the
 /// permit is ignored (one publish) and the commit reads back as committed (MED-B1 (b)).
+/// B4 PRESERVE: with the server's limits, "abc" is carried inline: nothing reaches the store, and publication receives
+/// exactly the body (no record, no lease), under the same oracle permit and digest as the record path.
+#[test]
+fn put_abc_inline_writes_no_record_and_publishes_its_bytes() {
+    let mut fx = Fx::std();
+    let store = MemStore::default();
+    let g = reserve_write(&mut fx, A, 1);
+    let mut env = put_with(A, &lb_put_claim(A), v("token-put-stage-a"), GEN, Some(3), g);
+    set_attempt(&mut env, 1);
+    let a = admitted(fx.admit(&env, fx.at(1)));
+    let mut put = accept_limits(&fx, a, &store, Seq(0xC1), &EngineLimits::DEFAULT);
+    send(&fx, &mut put, b"abc");
+    let publisher = Pub::new(Then::Commit);
+    let c = completed(run(&fx, &mut put, &permit_abc(), &publisher));
+    assert_eq!(committed_put(&c).internal_generation, raw(GEN).to_vec());
+    assert!(
+        store.written.lock().unwrap().is_empty(),
+        "no record written"
+    );
+    let seen = publisher.seen.borrow();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].inline.as_deref(), Some(&b"abc"[..]));
+    assert!(seen[0].records.is_empty() && seen[0].leases.is_empty());
+    assert_eq!(seen[0].digest.to_vec(), pv("sha256-abc"));
+}
+
 #[test]
 fn put_abc_publishes_with_the_oracle_permit() {
     let mut fx = Fx::std();
@@ -1341,6 +1386,8 @@ fn open_chunked<'s>(fx: &mut Fx, store: &'s MemStore) -> Put<'s> {
         &EngineLimits {
             record_size: 4,
             max_inline_records: EngineLimits::DEFAULT.max_inline_records,
+            // the record path (B4's inline bodies are proven in object-io and `put_abc_inline_*`)
+            inline_max: 0,
         },
         Seq(0xC1),
         fx.at(1),
@@ -1853,6 +1900,8 @@ mod bed_rerun {
                     keys: &KeyProviderHandle::Absent,
                     meters,
                     live,
+                    // the record path: this test watches the records' staging lease
+                    limits: RECORD_PATH,
                 },
                 script,
                 Seq(0xC1),
