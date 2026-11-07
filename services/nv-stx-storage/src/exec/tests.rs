@@ -3373,3 +3373,118 @@ mod bucket_tests;
 #[cfg(test)]
 #[path = "principal_tests.rs"]
 mod principal_tests;
+
+/// A GET's dedupe terms in namespace `n` for `key`.
+fn terms_of(n: u8, key: &[u8]) -> DedupeTerms {
+    DedupeTerms {
+        scope: ns(n),
+        capability_id: [0x11; 16],
+        bucket: [0x22; 16],
+        key: key.to_vec(),
+        generation: [0x33; 16],
+        declared_len: None,
+    }
+}
+
+fn dkey(i: u32) -> DedupeKey {
+    DedupeKey {
+        request_id: [0x0B; 16],
+        route_attempt: i,
+    }
+}
+
+/// Check 2's digest (SEAM-08 §3.9): two terms that differ in any one field digest apart, so no field the digest left
+/// out could turn a reused id into a `Duplicate` (scope, token, bucket, key, generation, declared length, and a key
+/// boundary moved into `declared_len`'s encoding).
+#[test]
+fn deny_2_terms_differing_in_any_field_digest_apart() {
+    let base = terms_of(A, b"k");
+    let mut variants = vec![terms_of(B, b"k"), terms_of(A, b"k2"), terms_of(A, b"")];
+    let mut t = terms_of(A, b"k");
+    t.capability_id[15] ^= 1;
+    variants.push(t);
+    let mut t = terms_of(A, b"k");
+    t.bucket[0] ^= 1;
+    variants.push(t);
+    let mut t = terms_of(A, b"k");
+    t.generation[7] ^= 1;
+    variants.push(t);
+    let mut t = terms_of(A, b"k");
+    t.declared_len = Some(0);
+    variants.push(t);
+    let mut t = terms_of(A, b"k");
+    t.declared_len = Some(1);
+    variants.push(t);
+    let mut digests: Vec<[u8; 32]> = variants.iter().map(DedupeTerms::digest).collect();
+    for d in &digests {
+        assert_ne!(*d, base.digest(), "a changed field must change the digest");
+    }
+    digests.push(base.digest());
+    let n = digests.len();
+    digests.sort_unstable();
+    digests.dedup();
+    assert_eq!(
+        digests.len(),
+        n,
+        "every variant digests apart from every other"
+    );
+    // PRESERVE: the same terms digest alike (a true replay is a `Duplicate`)
+    assert_eq!(terms_of(A, b"k").digest(), base.digest());
+}
+
+/// Check 2's table (SEAM-08 §3.9): DENY, a replay inside `grant_ttl_ms` is answered (`Duplicate`, or `Mismatch` for
+/// other terms) until its entry expires, and a table full of live entries refuses; an expired entry frees its slot.
+#[test]
+fn deny_2_a_replay_inside_grant_ttl_is_answered_and_a_live_full_table_refuses() {
+    let t0 = Instant::now();
+    let at = |ms: u64| t0 + Duration::from_millis(ms);
+    let ttl = credits::GRANT_TTL;
+    let mut table = DedupeTable::new(2);
+    let d = terms_of(A, b"k").digest();
+    assert_eq!(table.check(&dkey(1), &d, at(0)), DedupeCheck::New);
+    table.insert(dkey(1), d, at(0) + ttl);
+    // a replay just before the entry's expiry: still answered
+    let last = ttl.saturating_sub(Duration::from_millis(1));
+    assert_eq!(table.check(&dkey(1), &d, t0 + last), DedupeCheck::Duplicate);
+    let other = terms_of(B, b"k").digest();
+    assert_eq!(
+        table.check(&dkey(1), &other, t0 + last),
+        DedupeCheck::Mismatch
+    );
+    assert_eq!(table.check(&dkey(2), &d, at(1)), DedupeCheck::New);
+    table.insert(dkey(2), d, at(1) + ttl);
+    // full of live entries: a new key is refused, the live ones still answer
+    assert_eq!(table.check(&dkey(3), &d, at(2)), DedupeCheck::Full);
+    assert_eq!(table.check(&dkey(1), &d, at(2)), DedupeCheck::Duplicate);
+    // PRESERVE: once the first expires, its slot is free and it is no longer a replay
+    assert_eq!(table.check(&dkey(3), &d, at(0) + ttl), DedupeCheck::New);
+    assert_eq!(table.len(), 1);
+}
+
+/// Check 2's bound (ALLOW): a burst at twice the measured 64 KiB GET c32 rate per session (about 1.7k admissions/s,
+/// nv-stx7 #31) for a whole `grant_ttl_ms` and more never fills the default table; each entry stays answerable for its
+/// whole window.
+#[test]
+fn allow_2_a_burst_at_twice_the_c32_rate_never_exhausts_the_default_table() {
+    let t0 = Instant::now();
+    let ttl = credits::GRANT_TTL;
+    let mut table = DedupeTable::new(ExecLimits::default().dedupe_entries);
+    let d = terms_of(A, b"k").digest();
+    // 3,400 admissions/s for 3 s: every 294 us
+    let step = Duration::from_micros(294);
+    let mut now = t0;
+    let mut peak = 0;
+    for i in 0..10_200u32 {
+        assert_eq!(
+            table.check(&dkey(i), &d, now),
+            DedupeCheck::New,
+            "admission {i}"
+        );
+        table.insert(dkey(i), d, now + ttl);
+        peak = peak.max(table.len());
+        now += step;
+    }
+    assert!(peak < ExecLimits::default().dedupe_entries, "peak {peak}");
+    // the burst's last admission is still a replay inside its window
+    assert_eq!(table.check(&dkey(10_199), &d, now), DedupeCheck::Duplicate);
+}

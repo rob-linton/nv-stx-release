@@ -34,10 +34,10 @@
 //! until the carried guard set and SEAM-03's `WriterLock` exist. Not wired yet: the session (E4) passes the view, the
 //! production peer constructor arrives with D9-4, and an admitted `Dispatch` has no engine yet.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use nv_stx_auth::capability::{
     self, CapKind, CapOps, HolderContext, Refusal, RequestFacts, SeenTable, SessionCapKey,
@@ -97,8 +97,12 @@ pub(crate) mod tests;
 
 pub(crate) use credits::{CreditClass, Decline, GrantFor, GrantSlot, SessionId, WorkerCredits};
 
-/// SEAM-08 `exec.dedupe_entries_per_session` default (L1108).
-pub(crate) const DEDUPE_ENTRIES: usize = 2_048;
+/// SEAM-08 `exec.dedupe_entries_per_session` default (L1108). An entry lives admission + `grant_ttl_ms`, so the
+/// table must hold every admission of that window: 16,384 / 2 s ≈ 8.2k admissions/s per session (about 262k/s over the
+/// lb's 32 sessions; 64 KiB GET c32 measured about 1.7k/s per session, nv-stx7 #31). An entry is the key, a 32-byte
+/// digest and a FIFO slot (about 100 B with the map's overhead): about 1.6 MiB per session at the bound. 2,048 (sized
+/// as twice `rpc.max_streams_per_session`) capped 64 KiB GET c32 at about 32k/s with RESOURCE_EXHAUSTED refusals.
+pub(crate) const DEDUPE_ENTRIES: usize = 16_384;
 /// The SEAM-14 step 4 first-seen table's bound per session. An entry lives its token's TTL, so the table admits
 /// `SEEN_ENTRIES` ÷ TTL new tokens per second per session: with the lb's 5 s object tokens about 3,200/s (2,048 at the
 /// 30 s default capped a session at about 68/s, and an lb's 32 sessions at about 2,200/s; b1, 7 November 2026).
@@ -398,10 +402,130 @@ struct DedupeTerms {
     declared_len: Option<u64>,
 }
 
+/// The domain separator of [`DedupeTerms::digest`].
+const DEDUPE_TERMS_DOMAIN: &[u8] = b"nv-stx/rpc/exec-dedupe-terms/v1\0";
+
+impl DedupeTerms {
+    /// SHA-256 of the terms under [`DEDUPE_TERMS_DOMAIN`]: every fixed-size field, then `declared_len` tagged (0 absent,
+    /// 1 and its 8 bytes), then the key length-prefixed, so two different terms never encode alike. The table keeps
+    /// this instead of the terms (the key can be 1 KiB): an equal digest is a `Duplicate`, any other a concealed reuse.
+    fn digest(&self) -> [u8; 32] {
+        let mut c = aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA256);
+        c.update(DEDUPE_TERMS_DOMAIN);
+        c.update(self.scope.tenant.as_bytes());
+        c.update(self.scope.namespace.as_bytes());
+        c.update(&self.capability_id);
+        c.update(&self.bucket);
+        c.update(&self.generation);
+        match self.declared_len {
+            None => c.update(&[0]),
+            Some(n) => {
+                c.update(&[1]);
+                c.update(&n.to_be_bytes());
+            }
+        }
+        c.update(
+            &u64::try_from(self.key.len())
+                .unwrap_or(u64::MAX)
+                .to_be_bytes(),
+        );
+        c.update(&self.key);
+        let mut out = [0u8; 32];
+        out.copy_from_slice(c.finish().as_ref());
+        out
+    }
+}
+
+/// What the dedupe table says about an admission ([`DedupeTable::check`]).
+#[derive(Debug, PartialEq, Eq)]
+enum DedupeCheck {
+    /// No live entry for the key, and room for one.
+    New,
+    /// A live entry with the same terms.
+    Duplicate,
+    /// A live entry with other terms: a reused id.
+    Mismatch,
+    /// No live entry, and the table is full.
+    Full,
+}
+
+/// How often a session logs that its full dedupe table refused Dispatches: at warn, so the next ceiling shows in the
+/// spool at the default level (the 2,048 cap stayed hidden behind the S3 clients' silent retries of its 503s).
+const DEDUPE_FULL_NOTE: Duration = Duration::from_secs(5);
+
+/// One session's SEAM-08 §3.9 dedupe table: each admission's key and terms digest, kept admission + `grant_ttl_ms`
+/// and never evicted before (every replay inside that window is answered), freed in admission order from a FIFO
+/// (`grant_ttl_ms` is one constant, so the expiries come in that order).
 #[derive(Debug)]
-struct DedupeEntry {
-    terms: DedupeTerms,
-    expires: Instant,
+struct DedupeTable {
+    entries: HashMap<DedupeKey, [u8; 32]>,
+    expiry: VecDeque<(Instant, DedupeKey)>,
+    max: usize,
+    /// Refusals since the last note, and when that note was logged.
+    refused: u64,
+    noted: Option<Instant>,
+}
+
+impl DedupeTable {
+    fn new(max: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            expiry: VecDeque::new(),
+            max,
+            refused: 0,
+            noted: None,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Drops every entry (tests: a re-presented grant once its dedupe entry is gone).
+    #[cfg(test)]
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.expiry.clear();
+    }
+
+    /// Frees every entry expired by `now`, then answers for `key` with terms `digest`.
+    fn check(&mut self, key: &DedupeKey, digest: &[u8; 32], now: Instant) -> DedupeCheck {
+        while let Some(&(at, k)) = self.expiry.front() {
+            if at > now {
+                break;
+            }
+            self.expiry.pop_front();
+            self.entries.remove(&k);
+        }
+        match self.entries.get(key) {
+            Some(d) if d == digest => DedupeCheck::Duplicate,
+            Some(_) => DedupeCheck::Mismatch,
+            None if self.entries.len() >= self.max => {
+                self.refused = self.refused.saturating_add(1);
+                if self
+                    .noted
+                    .is_none_or(|t| now.saturating_duration_since(t) >= DEDUPE_FULL_NOTE)
+                {
+                    tracing::warn!(
+                        refused = self.refused,
+                        entries = self.entries.len(),
+                        max = self.max,
+                        "exec: the session's dispatch dedupe table is full; Dispatches are refused RESOURCE_EXHAUSTED"
+                    );
+                    self.refused = 0;
+                    self.noted = Some(now);
+                }
+                DedupeCheck::Full
+            }
+            None => DedupeCheck::New,
+        }
+    }
+
+    /// Records an admission after [`DedupeTable::check`] answered `New`.
+    fn insert(&mut self, key: DedupeKey, digest: [u8; 32], expires: Instant) {
+        self.entries.insert(key, digest);
+        self.expiry.push_back((expires, key));
+    }
 }
 
 /// An admitted `Dispatch`. Not `Clone`: one admission, one execution (D9-4).
@@ -520,8 +644,7 @@ pub(crate) struct ExecSession {
     executions: Arc<Executions>,
     session: Option<SessionId>,
     seen: SeenTable,
-    dedupe: HashMap<DedupeKey, DedupeEntry>,
-    dedupe_max: usize,
+    dedupe: DedupeTable,
     revoked: BTreeSet<[u8; 16]>,
     torn_down: bool,
     epoch: Instant,
@@ -577,8 +700,7 @@ impl ExecSession {
             executions: p.executions,
             session,
             seen: SeenTable::new(p.limits.seen_entries),
-            dedupe: HashMap::new(),
-            dedupe_max: p.limits.dedupe_entries,
+            dedupe: DedupeTable::new(p.limits.dedupe_entries),
             revoked: BTreeSet::new(),
             torn_down: false,
             epoch: p.epoch,
@@ -1056,22 +1178,20 @@ pub(crate) fn admit(
     };
     // an entry lives admission time + grant_ttl_ms until D9-4 binds it to its stream (SEAM-08 L1108: stream lifetime
     // plus grant_ttl_ms); an expired entry frees its slot, a live one is never evicted
-    s.dedupe.retain(|_, e| e.expires > received_at);
-    if let Some(e) = s.dedupe.get(&dedupe) {
-        return if e.terms == terms {
-            Ok(Admission::Duplicate(dedupe))
-        } else {
-            // a reused id never crosses scope, token or target
-            Err(concealed(AdmitCheck::Dedupe))
-        };
-    }
-    if s.dedupe.len() >= s.dedupe_max {
-        return Err(refused(
-            AdmitCheck::Dedupe,
-            RpcStatus::ResourceExhausted,
-            err::ERR_RESERVE_EXHAUSTED,
-            false,
-        ));
+    let digest = terms.digest();
+    match s.dedupe.check(&dedupe, &digest, received_at) {
+        DedupeCheck::Duplicate => return Ok(Admission::Duplicate(dedupe)),
+        // a reused id never crosses scope, token or target
+        DedupeCheck::Mismatch => return Err(concealed(AdmitCheck::Dedupe)),
+        DedupeCheck::Full => {
+            return Err(refused(
+                AdmitCheck::Dedupe,
+                RpcStatus::ResourceExhausted,
+                err::ERR_RESERVE_EXHAUSTED,
+                false,
+            ));
+        }
+        DedupeCheck::New => {}
     }
     let expires = received_at
         .checked_add(credits::GRANT_TTL)
@@ -1204,7 +1324,7 @@ pub(crate) fn admit(
             false,
         ));
     };
-    s.dedupe.insert(dedupe, DedupeEntry { terms, expires });
+    s.dedupe.insert(dedupe, digest, expires);
     // SEAM-14 INV-AUZ-32: the head's pass is bound to this execution; a duplicate's own pass was dropped above with its
     // VerifiedCapability, never attached
     let stage_pass = cap.take_stage_pass(execution);
