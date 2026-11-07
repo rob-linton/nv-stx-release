@@ -21,7 +21,6 @@
 
 use std::time::Instant;
 
-use md5::{Digest as _, Md5};
 use nv_stx_auth::capability::CapKind;
 use nv_stx_errors::{ErrorCode, auz, dm, err, io, s3 as s3_codes};
 use nv_stx_kernel::authority::capability::{self, HolderFacts, IssueRequest, op as cap_op};
@@ -79,65 +78,30 @@ const VALIDATED_STREAM_SIGNATURE: u32 = 0b0100;
 /// its checksum equal to the decoded bytes' (SEAM-07 §3.11; validated, not stored: SEAM-03 OD-MD-33 (a)).
 const VALIDATED_TRAILER_CHECKSUMS: u32 = 0b1_1000;
 
-/// The posted windows an [`Md5Lane`] may hold before the relay waits for it: about 1 MiB per PUT.
-const MD5_LANE_DEPTH: usize = 16;
-/// At most this many PUTs hash on a lane at once: a quarter of the lb runtime's blocking pool (nv-stx-runtime's
-/// default 64), so lanes never take the threads a session's socket send needs (`session::Sock::send` runs there when
-/// the socket is full). A PUT that finds none free hashes inline, as before the lane.
-const MD5_LANES: usize = 16;
-static MD5_LANE_PERMITS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(MD5_LANES);
-
-/// A PUT body's MD5 (the ETag's input) over the windows the relay has posted, in posting order. On a lane, a blocking
-/// thread of its own hashes them while the relay validates and posts the next window; MD5 is serial and was most of
-/// the relay's per-window cost (about 100 of 135 µs per 60 KiB window). Every decoded byte is in exactly one posted
-/// window, so the digest is the one a single hasher over the decoded bytes gives.
-enum Md5Lane {
-    Lane {
-        tx: tokio::sync::mpsc::Sender<Vec<u8>>,
-        done: tokio::task::JoinHandle<[u8; 16]>,
-    },
-    Inline(Md5),
-}
+/// A PUT body's MD5 (the ETag's input) over the windows the relay has posted, in posting order, hashed off the relay
+/// by the lb-wide multi-buffer pool ([`super::md5x`]), side by side with other PUTs' windows. MD5 is serial within one
+/// body and was most of the lb's PUT CPU (47 % of lb samples on 64 MiB PUT c32, x86 and arm64 profiles of
+/// 7 November 2026). Every decoded byte is in exactly one posted window, so the digest is the one a single hasher over
+/// the decoded bytes gives.
+struct Md5Lane(super::md5x::Md5Body);
 
 impl Md5Lane {
     fn spawn() -> Self {
-        let Ok(permit) = MD5_LANE_PERMITS.try_acquire() else {
-            return Self::Inline(Md5::new());
-        };
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(MD5_LANE_DEPTH);
-        let done = tokio::task::spawn_blocking(move || {
-            // the lane's slot is free again only when its thread is
-            let _permit = permit;
-            let mut md5 = Md5::new();
-            while let Some(w) = rx.blocking_recv() {
-                md5.update(&w);
-            }
-            md5.finalize().into()
-        });
-        Self::Lane { tx, done }
+        Self(super::md5x::Md5Body::start())
     }
 
-    /// Hands over one posted window. `Err` only when the lane's thread is gone.
+    /// Hands over one posted window; waits while the body has [`super::md5x::BODY_DEPTH`] windows unhashed. `Err`
+    /// only when the pool failed while hashing this body.
     async fn push(&mut self, window: Vec<u8>) -> Result<(), S3Error> {
-        match self {
-            Self::Lane { tx, .. } => tx.send(window).await.map_err(|_| code(err::ERR_INTERNAL)),
-            Self::Inline(md5) => {
-                md5.update(&window);
-                Ok(())
-            }
-        }
+        self.0
+            .push(window)
+            .await
+            .map_err(|_| code(err::ERR_INTERNAL))
     }
 
-    /// The digest of every window pushed. A relay that stops early drops the lane: its thread hashes what was
-    /// already queued (at most [`MD5_LANE_DEPTH`] windows), then ends with the channel.
+    /// The digest of every window pushed. A relay that stops early drops the lane: what is still queued is discarded.
     async fn finish(self) -> Result<[u8; 16], S3Error> {
-        match self {
-            Self::Lane { tx, done } => {
-                drop(tx);
-                done.await.map_err(|_| code(err::ERR_INTERNAL))
-            }
-            Self::Inline(md5) => Ok(md5.finalize().into()),
-        }
+        self.0.finish().await.map_err(|_| code(err::ERR_INTERNAL))
     }
 }
 
@@ -1205,6 +1169,7 @@ pub(super) fn declared_len(
 #[cfg(test)]
 mod md5_lane_tests {
     use super::*;
+    use md5::{Digest as _, Md5};
 
     /// One hasher over `bytes`, the relay's digest before the lane.
     fn one_shot(bytes: &[u8]) -> [u8; 16] {
@@ -1216,7 +1181,7 @@ mod md5_lane_tests {
     #[test]
     fn the_lane_digests_the_posted_windows_as_one_hasher_over_the_body() {
         // full windows, a short last window, more windows than the lane holds, and no window at all
-        let body: Vec<u8> = (0..(INLINE_WINDOW * (MD5_LANE_DEPTH + 3) + 4321))
+        let body: Vec<u8> = (0..(INLINE_WINDOW * (super::super::md5x::BODY_DEPTH + 3) + 4321))
             .map(|i| u8::try_from(i % 251).unwrap_or(0))
             .collect();
         for len in [0, 1, INLINE_WINDOW, body.len()] {
@@ -1230,29 +1195,6 @@ mod md5_lane_tests {
             });
             assert_eq!(got, one_shot(part), "body of {len} bytes");
         }
-        // every lane taken (the blocking pool's share is used up): the PUT hashes inline, with the same digest
-        crate::session::tests::rt().block_on(async {
-            let all = MD5_LANE_PERMITS
-                .acquire_many(u32::try_from(MD5_LANES).expect("lanes"))
-                .await
-                .expect("permits");
-            let mut lane = Md5Lane::spawn();
-            assert!(matches!(lane, Md5Lane::Inline(_)), "no lane past the cap");
-            for w in body.chunks(INLINE_WINDOW) {
-                lane.push(w.to_vec()).await.expect("push");
-            }
-            assert_eq!(lane.finish().await.expect("finish"), one_shot(&body));
-            drop(all);
-            // a lane's slot comes back once its thread has ended
-            let lane = Md5Lane::spawn();
-            assert!(matches!(lane, Md5Lane::Lane { .. }), "a lane again");
-            lane.finish().await.expect("finish");
-            let back = MD5_LANE_PERMITS
-                .acquire_many(u32::try_from(MD5_LANES).expect("lanes"))
-                .await
-                .expect("every slot back");
-            drop(back);
-        });
         // RFC 1321 A.5: MD5("") (the empty body's ETag input)
         assert_eq!(
             one_shot(b"")
