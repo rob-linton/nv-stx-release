@@ -346,9 +346,41 @@ pub(crate) fn prepare(
     .map_err(|_| tls_err("the tls.console configuration was refused"))?;
     // this server speaks HTTP/1.1 only (the tls.console row allows narrowing the ALPN list)
     cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
-    // WP-D0-09 PR 3a: the device-management CA certificate over its stored key (the keys created if absent)
-    let issuer = api::issuer::Issuer::open(Arc::clone(&keys), store.identity().console_id, now_s)
-        .map_err(|why| Failure(EX_CONFIG, format!("console key store: {why}")))?;
+    // WP-D0-09 PR 3a: the device-management CA certificate over its stored key. A missing key is created only while
+    // no registered device holds a credential chain; with one, serve refuses (exit 78) and never re-creates it
+    let bound = store
+        .read(|e| {
+            e.devices
+                .iter()
+                .any(|d| !d.credential_chain_der_hex.is_empty())
+        })
+        .map_err(|_| Failure(EX_SOFTWARE, "the console store's lock is poisoned".into()))?;
+    let issuer = api::issuer::Issuer::open(
+        Arc::clone(&keys),
+        store.identity().console_id,
+        now_s,
+        bound,
+    )
+    .map_err(|e| match e {
+        api::issuer::OpenError::Missing(key) => {
+            let dir = state_dir.join(KEYS_DIR);
+            tracing::error!(
+                f.key = key,
+                f.path = %dir.display(),
+                "console: a key is missing while registered devices hold credentials under it; refusing to serve \
+                 (re-creating it would break every bound card)"
+            );
+            Failure(
+                EX_CONFIG,
+                format!(
+                    "console key store: the {key} key is missing from {} while registered devices hold credentials \
+                     under it; refusing to serve (it is never re-created over bound devices)",
+                    dir.display()
+                ),
+            )
+        }
+        api::issuer::OpenError::Other(why) => Failure(EX_CONFIG, format!("console key store: {why}")),
+    })?;
     let console = api::Console::new(store, policy, now_ms, public, issuer).ok_or_else(|| {
         Failure(
             EX_SOFTWARE,
