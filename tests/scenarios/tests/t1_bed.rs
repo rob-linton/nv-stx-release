@@ -3815,7 +3815,8 @@ print(json.dumps(res))
 ///   host's irq/softirq/system/user split; listing the burner's PID (as the arm's) takes it out of `other_top`.
 /// - **ENA:** `parse_ena` reads `ethtool -S`'s allowance counters, and a window's row carries their increments; every
 ///   L run is recorded with both hosts' increments, and L(pre) gets two record-only repeats.
-/// - **page-dir:** precheck refuses a `page_dir` without perf-data.json (r4's analysis exited 1 there); unset passes.
+/// - **page-dir:** precheck refuses a `page_dir` without perf-data.json (r4's analysis exited 1 there) or without
+///   perf_page.py (r5's); unset passes.
 #[test]
 fn a_background_window_names_its_processes_and_the_ena_counters() {
     let r = py(r#"
@@ -3846,6 +3847,8 @@ pg = os.path.join(d, 'page')
 os.makedirs(pg)
 out['page'] = [pre({}), pre({'page_dir': os.path.join(d, 'missing')}), pre({'page_dir': pg})]
 open(os.path.join(pg, 'perf-data.json'), 'w').write('{}')
+out['page'].append(pre({'page_dir': pg}))  # T1-37 r5's page_dir: perf-data.json without perf_page.py
+open(os.path.join(pg, 'perf_page.py'), 'w').write('')
 out['page'].append(pre({'page_dir': pg}))
 class T:
     def __init__(self): self.n = 0
@@ -3890,7 +3893,11 @@ print(json.dumps(out))
         r["ena"],
         json!({"bw_in_allowance_exceeded": 12, "pps_allowance_exceeded": 0})
     );
-    assert_eq!(r["page"], json!([[true], [false], [false], [true]]), "{r}");
+    assert_eq!(
+        r["page"],
+        json!([[true], [false], [false], [false], [true]]),
+        "{r}"
+    );
     assert_eq!(r["L"], json!([35.0, 35.0, 35.0]));
     let runs = r["L_runs"].as_array().unwrap();
     assert_eq!(runs.len(), 3, "{r}");
