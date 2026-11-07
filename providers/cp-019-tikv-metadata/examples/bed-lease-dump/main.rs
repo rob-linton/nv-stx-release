@@ -3,8 +3,10 @@
 //! `refused_holders` counted, rows at `MAX_HOLDERS`; XO, 7 November 2026: dump a row before the fix). Bed tooling, built
 //! only with `bed-config-source`, never packaged (SEAM-01 INV-WS-50).
 //!
-//! One snapshot at one TSO, read-only (no lock, no write): every key of `key_format 0x01` is scanned in pages and a
-//! key whose family byte is `0x1A` is decoded through CP-019's own row codec (`read_lease::bed_row_holders`). Prints
+//! One snapshot at one TSO, read-only (no lock, no write): the keys (only, no values) of `key_format 0x01` are scanned
+//! in pages, and only the lease rows among them (`read_lease::bed_is_lease_row`: a namespace key of family `0x1A`) are
+//! read, in small batches, and decoded through CP-019's own row codec (`read_lease::bed_row_holders`). (A value scan
+//! overran gRPC's 4 MiB message bound on inline 64 KiB objects, booking #31.) Prints
 //! one JSON line: rows, malformed rows, the holder-count histogram, revoked holders, distinct holder nodes, and the
 //! `--top` fullest rows (the leased family, the holders' node prefixes and revoked flags). No key or value byte other
 //! than the leased family and holder identities is printed.
@@ -22,11 +24,14 @@ use std::time::Duration;
 use nv_stx_cp_019_tikv_metadata::client::{
     MetaCaBundle, MetaLink, MetaTls, install_crypto_provider, link_config,
 };
-use nv_stx_cp_019_tikv_metadata::read_lease::{FAMILY_READ_LEASE, bed_row_holders};
+use nv_stx_cp_019_tikv_metadata::read_lease::{bed_is_lease_row, bed_row_holders};
 
 /// `[KEY_FORMAT_V1, domain, tenant16, namespace16]`: the family byte follows (SEAM-03 §3.4).
 const FAMILY_AT: usize = 34;
+/// Keys per scan page (keys only, so a page stays far below gRPC's 4 MiB message bound).
 const PAGE: u32 = 8_192;
+/// Lease rows per batch read (each value at most about 512 bytes).
+const ROWS_PER_READ: usize = 1_024;
 
 /// One lease row's holders: `(node, token, revoked)`.
 type Holders = Vec<([u8; 16], u64, bool)>;
@@ -100,42 +105,55 @@ async fn census(a: &Args) -> Result<Census, String> {
     let mut c = Census::default();
     let end = vec![0x02u8];
     let mut from = vec![0x01u8];
+    let mut rows: Vec<Vec<u8>> = Vec::new();
     loop {
-        let page: Vec<tikv_client::KvPair> = snap
-            .scan(from.clone()..end.clone(), PAGE)
+        let page: Vec<Vec<u8>> = snap
+            .scan_keys(from.clone()..end.clone(), PAGE)
             .await
-            .map_err(|e| format!("the scan was refused: {e}"))?
+            .map_err(|e| format!("the key scan was refused: {e}"))?
+            .map(Vec::<u8>::from)
             .collect();
         let n = page.len();
-        for tikv_client::KvPair(k, v) in page {
-            let k = Vec::<u8>::from(k);
+        for k in page {
             c.keys += 1;
-            if k.get(FAMILY_AT) == Some(&FAMILY_READ_LEASE) {
-                c.rows += 1;
-                match bed_row_holders(&k, &v) {
-                    None => c.malformed += 1,
-                    Some(hs) => {
-                        *c.by_count.entry(hs.len()).or_default() += 1;
-                        c.revoked += hs.iter().filter(|h| h.2).count();
-                        c.nodes.extend(hs.iter().map(|h| h.0));
-                        let leased = k.get(FAMILY_AT + 1).copied().unwrap_or(0);
-                        c.top.push((hs.len(), leased, hs));
-                        c.top.sort_by_key(|x| std::cmp::Reverse(x.0));
-                        c.top.truncate(a.top);
-                    }
-                }
+            if bed_is_lease_row(&k) {
+                rows.push(k.clone());
             }
             // the next page starts just after this key
             from = k;
             from.push(0);
         }
         if n < PAGE as usize {
-            return Ok(c);
+            break;
         }
         if c.keys >= a.max_keys {
             return Err(format!("more than --max-keys {} keys", a.max_keys));
         }
     }
+    for chunk in rows.chunks(ROWS_PER_READ) {
+        let got: Vec<tikv_client::KvPair> = snap
+            .batch_get(chunk.to_vec())
+            .await
+            .map_err(|e| format!("the row read was refused: {e}"))?
+            .collect();
+        for tikv_client::KvPair(k, v) in got {
+            let k = Vec::<u8>::from(k);
+            c.rows += 1;
+            match bed_row_holders(&k, &v) {
+                None => c.malformed += 1,
+                Some(hs) => {
+                    *c.by_count.entry(hs.len()).or_default() += 1;
+                    c.revoked += hs.iter().filter(|h| h.2).count();
+                    c.nodes.extend(hs.iter().map(|h| h.0));
+                    let leased = k.get(FAMILY_AT + 1).copied().unwrap_or(0);
+                    c.top.push((hs.len(), leased, hs));
+                    c.top.sort_by_key(|x| std::cmp::Reverse(x.0));
+                    c.top.truncate(a.top);
+                }
+            }
+        }
+    }
+    Ok(c)
 }
 
 fn hex(b: &[u8]) -> String {

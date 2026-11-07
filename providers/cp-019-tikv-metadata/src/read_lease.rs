@@ -132,12 +132,23 @@ pub(crate) fn decode_row(row_key: &[u8], value: &[u8]) -> Option<Vec<Holder>> {
     decode_body(&v.body)
 }
 
+/// Bed tooling only (`examples/bed-lease-dump`): whether `key` is a lease row (a namespace key of family `0x1A`), the
+/// shape [`lease_key`] builds, so the tool reads only those rows' values.
+#[cfg(feature = "bed-config-source")]
+#[must_use]
+pub fn bed_is_lease_row(key: &[u8]) -> bool {
+    key.len() > NS_HEADER + 1
+        && key[0] == KEY_FORMAT_V1
+        && key[1] == DomainClass::Namespace.byte()
+        && key[NS_HEADER] == FAMILY_READ_LEASE
+}
+
 /// Bed tooling only (`examples/bed-lease-dump`): the holders `(node, token, revoked)` of a stored lease row, through
 /// [`decode_row`]; `None` for a key that is not a lease row or a malformed value. Read-only: nothing here writes.
 #[cfg(feature = "bed-config-source")]
 #[must_use]
 pub fn bed_row_holders(row_key: &[u8], value: &[u8]) -> Option<Vec<([u8; 16], u64, bool)>> {
-    if row_key.get(NS_HEADER) != Some(&FAMILY_READ_LEASE) {
+    if !bed_is_lease_row(row_key) {
         return None;
     }
     decode_row(row_key, value).map(|hs| {
