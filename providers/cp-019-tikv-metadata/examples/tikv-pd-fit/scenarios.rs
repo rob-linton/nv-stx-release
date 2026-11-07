@@ -44,11 +44,15 @@
 //! - S22 (D37 cut 4, the writer-lock guard locked ahead): two guarded writers of one object that both expected it
 //!   absent race and exactly one commits (the other `MD_CONFLICT`); a writer-lock record still refuses a guarded
 //!   publication (`ERR_FEATURE_DISABLED`, DENY) and, removed, the publication commits (ALLOW). S17 also counts the
-//!   guarded publication's timestamps: 2, one lock request.
+//!   guarded publication's timestamps: 1 since D37 cut 5b (begin; its one lock request is the first lock, at the
+//!   start timestamp, vendored patch 0005).
 //! - S23 (D37 cut 5a, the fenced read beside the lock request; test-doubles builds): a stale namespace epoch and a
 //!   `Deleting` bucket still refuse a publication whose fenced BucketRecord read runs concurrently with its
 //!   `lock_ahead`, and the rolled-back locks never hold up the next writer of the same keys (DENY); a race of two
 //!   writers still commits exactly one (DENY), and an `Active` bucket at the fence's epoch commits (ALLOW).
+//! - S26 (D37 cut 5b, the first lock at the start timestamp): a publication whose first lock meets a head written after
+//!   its start timestamp locks the newer head (revision 1, after the lock batch's retry), never the stale view, and
+//!   commits at revision 2. S17-S19 count one timestamp fewer per publication.
 
 use std::time::{Duration, Instant};
 
@@ -780,11 +784,12 @@ pub(crate) const PROBE_REASON: &str =
 /// as zero requests.
 ///
 /// It is the oracle for one phase against two because the vendored client takes a timestamp per pessimistic lock
-/// (`for_update_ts`) and, in two phases only, one more for the commit; a one-phase commit's commit point is TiKV's
-/// prewrite. The kernel's publication shape ([`Locks::Ahead`]) therefore takes 2 timestamps in one phase (begin, one
-/// `lock_ahead` of the head and version with their S6 B1 lease rows; the marker is an unlocked insert, vendored patch
-/// 0004) and 3 in two. Before D37 cut 3 it took 3 and 4 (commit's locking read of the marker and the lease rows), and
-/// before patch 0003 one more (`batch_mutate` locked the whole write set again).
+/// (`for_update_ts`) after the first, whose for_update_ts is the start timestamp (vendored patch 0005, D37 cut 5b),
+/// and, in two phases only, one more for the commit; a one-phase commit's commit point is TiKV's prewrite. The
+/// kernel's publication shape ([`Locks::Ahead`]) therefore takes 1 timestamp in one phase (begin; its one `lock_ahead`
+/// of the head and version with their S6 B1 lease rows is the first lock; the marker is an unlocked insert, vendored
+/// patch 0004) and 2 in two. Before cut 5b it took 2 and 3, before D37 cut 3 3 and 4 (commit's locking read of the
+/// marker and the lease rows), and before patch 0003 one more (`batch_mutate` locked the whole write set again).
 fn tso_handled(probe: &ServerProbe<'_>) -> Result<f64, String> {
     let text = (probe.pd_get)("/metrics")?;
     let mut sum = None;
@@ -1165,6 +1170,72 @@ async fn s23_refused(
     same(resolve(auth, s, bucket, k).await?, &g, "after the refusal")
 }
 
+/// S26 (D37 cut 5b, the first lock at the start timestamp, vendored patch 0005): a publication whose first lock request
+/// meets a write committed to its head after its start timestamp never locks the stale view. TiKV refuses that lock
+/// (a PessimisticRetry write conflict) and CP-019's lock batch takes it again under a fresh timestamp, so the head read
+/// under the lock is the newer writer's (revision 1, never the start timestamp's absent head), and the publication
+/// commits at revision 2 and resolves (no lost update).
+async fn s26_first_lock_meets_a_newer_write(
+    auth: &TikvAuthority,
+    s: &MetadataScope,
+    bucket: BucketId,
+) -> Result<(), String> {
+    let k = "s26";
+    let code = |e: MdError| format!("{:?}", e.code());
+    let (g1, c1) = (generation(0xC1)?, run_bytes(0xC2)?);
+    let (g2, c2) = (generation(0xC3)?, run_bytes(0xC4)?);
+    let mut t = auth
+        .begin(s, TxnOptions::publication(s.deadline()))
+        .await
+        .map_err(code)?;
+    // another publication of the same key commits after t's start timestamp, before t's first lock
+    step_ok(
+        publish_locked(auth, s, bucket, k, &g1, &c1, Locks::Ahead).await,
+        "the newer writer",
+    )?;
+    let hk = ObjectHeadKey {
+        bucket,
+        key: key(k)?,
+    };
+    let vk = ObjectVersionKey {
+        bucket,
+        key: key(k)?,
+        generation: g2,
+    };
+    let staged = async {
+        t.lock_ahead(&[&hk, &vk]).await?;
+        let cur: Option<Versioned<ObjectHead>> = t.get_for_update(&hk).await?;
+        let Some(cur) = cur else {
+            return Ok(None);
+        };
+        let seq = cur.record.last_version_seq + 1;
+        t.put_if_revision(&vk, &version(&g2, seq, &c2), None)?;
+        t.put_if_revision(
+            &hk,
+            &head(&g2, seq, cur.revision + 1, &c2),
+            Some(cur.revision),
+        )?;
+        Ok::<_, MdError>(Some(cur.revision))
+    }
+    .await;
+    match staged {
+        Ok(Some(1)) => {}
+        other => {
+            let _ = t.rollback().await;
+            return Err(format!(
+                "the head under the first lock after a newer write: {:?}, want revision 1",
+                other.map_err(|e| e.code())
+            ));
+        }
+    }
+    step_ok(t.commit(Some(marker(&c2, bucket, k, &g2))).await, "commit")?;
+    same(resolve(auth, s, bucket, k).await?, &g2, "s26 resolve")?;
+    match head_revision(auth, s, bucket, k).await? {
+        Some(2) => Ok(()),
+        other => Err(format!("s26 head revision {other:?}, want 2")),
+    }
+}
+
 /// A publication of `g` at `k` with commit `commit`, staged and not committed, in the kernel's write shapes: the head
 /// locked by `get_for_update`, the version written expected absent, the head at the next revision (D37 cut 3: the
 /// version, like the marker `commit` adds, is an unlocked insert).
@@ -1277,13 +1348,14 @@ async fn s17_one_phase_commit(
 ) -> Result<(), String> {
     let c = run_bytes(0x72)?;
     // D37 cut 3, the kernel's shape: begin and one lock_ahead (head, version and their lease rows); the marker is an
-    // unlocked insert, so commit locks nothing (was 3)
-    for (k, g) in publish_tso_min(auth, s, bucket, probe, "s17", 0x71, 2.0, Locks::Ahead).await? {
+    // unlocked insert, so commit locks nothing (was 3). D37 cut 5b: the lock_ahead is the first lock, at the start
+    // timestamp (vendored patch 0005), so only begin takes one (was 2)
+    for (k, g) in publish_tso_min(auth, s, bucket, probe, "s17", 0x71, 1.0, Locks::Ahead).await? {
         same(resolve(auth, s, bucket, &k).await?, &g, "resolve")?;
     }
     // D37 cut 4: the kernel's publication also declares Guard::NoWriterLock before lock_ahead; its key joins the one
-    // lock request, so the guarded publication also takes 2 (begin and exactly one lock request; was 3, the guard's
-    // key locked at commit)
+    // lock request, so the guarded publication also takes 1 (begin, and exactly one lock request, the first, at the
+    // start timestamp; 2 before cut 5b, 3 before cut 4, the guard's key locked at commit)
     for (k, g) in publish_tso_min(
         auth,
         s,
@@ -1291,7 +1363,7 @@ async fn s17_one_phase_commit(
         probe,
         "s17-guarded",
         0x38,
-        2.0,
+        1.0,
         Locks::Guarded,
     )
     .await?
@@ -1545,8 +1617,9 @@ async fn s21_abandon_race(
 }
 
 /// S19 (D37, the up-front lock batch): a publication that locks its head and version keys one `get_for_update` each
-/// takes 4 timestamps in one phase (begin, two locks, and commit's locking read of their S6 B1 lease rows); the same
-/// publication with both keys in one `lock_ahead` takes 2 (3 before D37 cut 3), its two `get_for_update` calls
+/// takes 3 timestamps in one phase (begin, the second lock, and commit's locking read of their S6 B1 lease rows; the
+/// first lock is at the start timestamp, vendored patch 0005; 4 before D37 cut 5b); the same publication with both
+/// keys in one `lock_ahead` takes 1 (2 before cut 5b, 3 before D37 cut 3), its two `get_for_update` calls
 /// answered from the batch, which also holds the keys' lease rows, and its marker an unlocked insert, so commit locks
 /// nothing. Both resolve whole,
 /// and a second publication over the same key through the batch moves the head to revision 2 (commit's revision check
@@ -1564,7 +1637,7 @@ async fn s19_lock_ahead_one_request(
         probe,
         "s19-perkey",
         0x91,
-        4.0,
+        3.0,
         Locks::PerKey,
     )
     .await?
@@ -1572,7 +1645,7 @@ async fn s19_lock_ahead_one_request(
         same(resolve(auth, s, bucket, &k).await?, &g, "per-key resolve")?;
     }
     let ahead =
-        publish_tso_min(auth, s, bucket, probe, "s19-ahead", 0xA1, 2.0, Locks::Ahead).await?;
+        publish_tso_min(auth, s, bucket, probe, "s19-ahead", 0xA1, 1.0, Locks::Ahead).await?;
     for (k, g) in &ahead {
         same(resolve(auth, s, bucket, k).await?, g, "lock-ahead resolve")?;
     }
@@ -1663,8 +1736,9 @@ async fn s18_split_write_set_two_phase(
             "PD lists no region starting at the split key {want} after 10 s; region starts {starts:?}"
         ));
     }
-    // D37 cut 3, the kernel's shape: begin, one lock_ahead and the commit timestamp (was 4, with commit's lock)
-    for (k, g) in publish_tso_min(auth, s, bucket, probe, "s18", 0x81, 3.0, Locks::Ahead).await? {
+    // D37 cut 3, the kernel's shape: begin, one lock_ahead and the commit timestamp (was 4, with commit's lock); D37
+    // cut 5b: the lock_ahead is the first lock, at the start timestamp (was 3)
+    for (k, g) in publish_tso_min(auth, s, bucket, probe, "s18", 0x81, 2.0, Locks::Ahead).await? {
         same(resolve(auth, s, bucket, &k).await?, &g, "resolve")?;
         match head_revision(auth, s, bucket, &k).await? {
             Some(1) => {}
@@ -2069,6 +2143,10 @@ pub(crate) async fn run(
     out.push((
         "s22_writer_lock_ahead",
         s22_writer_lock_ahead(auth, raw, &a, bucket).await,
+    ));
+    out.push((
+        "s26_first_lock_meets_a_newer_write",
+        s26_first_lock_meets_a_newer_write(auth, &a, bucket).await,
     ));
     // S17-S18 need the servers' own counters; a run without the probe lists them as not run (the writer's job)
     if let Some(p) = probe {
