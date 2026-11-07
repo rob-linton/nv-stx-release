@@ -1233,7 +1233,9 @@ async fn preserve_the_digest_thread_hashes_the_next_record_while_the_consumer_ho
 /// PRESERVE: `next` is cancel-safe with the digest thread. Every call is polled once and dropped if not ready (a zero
 /// timeout), so calls are dropped while they wait for the thread to hand a record back; the next call takes that record
 /// back. Each GET still reads back whole, in order and with its digest verified, never short and never with a record
-/// skipped (review HIGH on #853: a dropped wait used to lose the record at the thread).
+/// skipped (review HIGH on #853: a dropped wait used to lose the record at the thread). The thread holds each GET's
+/// first record until that first call has been dropped, so every GET has at least one dropped wait: the train once saw
+/// none in 50 GETs (train-20261107T035201Z), when the thread always won the race against the zero timeout.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn preserve_a_next_dropped_while_it_waits_for_the_digest_thread_loses_no_record() {
     let w = world();
@@ -1243,8 +1245,18 @@ async fn preserve_a_next_dropped_while_it_waits_for_the_digest_thread_loses_no_r
     let mut dropped = 0usize;
     for _ in 0..50 {
         let mut s = open(&w, &ctx, &whole(b"obj")).await.unwrap();
+        let hold = |s: &GetSession, on: bool| {
+            s.hasher
+                .as_ref()
+                .expect("a whole GET with a digest hashes on its thread")
+                .slot
+                .hold
+                .store(on, std::sync::atomic::Ordering::Release);
+        };
+        hold(&s, true);
         let mut got = Vec::new();
         let mut chunks = 0;
+        let mut held = true;
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         loop {
             assert!(std::time::Instant::now() < deadline, "the GET never ended");
@@ -1257,15 +1269,23 @@ async fn preserve_a_next_dropped_while_it_waits_for_the_digest_thread_loses_no_r
                 Ok(None) => break,
                 Err(_) => {
                     dropped += 1;
+                    if held {
+                        hold(&s, false);
+                        held = false;
+                    }
                     tokio::task::yield_now().await;
                 }
             }
+            assert!(!held, "the first call waits for the held record");
         }
         assert_eq!(chunks, 3);
         assert_eq!(got, bytes, "whole and in order, nothing skipped");
         assert_eq!(s.payload_check(), PayloadCheck::DigestVerified);
     }
-    assert!(dropped > 0, "some calls were dropped part-way");
+    assert!(
+        dropped >= 50,
+        "every GET had a call dropped while it waited"
+    );
 }
 
 /// PRESERVE: a whole GET dropped part-way, with a record at its digest thread, returns that record's lease to the

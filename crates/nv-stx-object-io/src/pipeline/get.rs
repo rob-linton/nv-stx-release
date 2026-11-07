@@ -1329,6 +1329,10 @@ struct HashSlot {
     to_thread: std::sync::Condvar,
     /// Wakes the session: a record is in `outbox`, or the slot closed.
     back: tokio::sync::Notify,
+    /// Tests only: while set, the thread keeps a hashed record instead of publishing it, so a `next` waiting for it
+    /// is pending for certain (get_tests.rs, the cancel-safety PRESERVE).
+    #[cfg(test)]
+    hold: std::sync::atomic::AtomicBool,
 }
 
 #[derive(Default)]
@@ -1371,6 +1375,8 @@ impl Hasher {
             state: std::sync::Mutex::new(HashState::default()),
             to_thread: std::sync::Condvar::new(),
             back: tokio::sync::Notify::new(),
+            #[cfg(test)]
+            hold: std::sync::atomic::AtomicBool::new(false),
         });
         let end = ThreadEnd(Arc::clone(&slot));
         std::thread::Builder::new()
@@ -1402,6 +1408,12 @@ impl Hasher {
                     }
                     if last && let Some(c) = ctx.take() {
                         digest = <[u8; 32]>::try_from(c.finish().as_ref()).ok();
+                    }
+                    #[cfg(test)]
+                    while slot.hold.load(std::sync::atomic::Ordering::Acquire)
+                        && !slot.lock().closed
+                    {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
                     }
                     {
                         let mut g = slot.lock();
