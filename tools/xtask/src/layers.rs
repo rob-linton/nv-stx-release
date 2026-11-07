@@ -373,7 +373,13 @@ impl Layers {
             "L5p" => false,
             "L6" => to == "nv-stx-plugin-sdk" || to == "nv-stx-plugin-sdk-macros",
             "L7" => r(tl) <= 5 && tl != "L2n" && tl != "L5p",
-            "L8" => r(tl) <= 1 || to == "nv-stx-package" || to == "nv-stx-identity",
+            "L8" => {
+                r(tl) <= 1
+                    || to == "nv-stx-package"
+                    || to == "nv-stx-identity"
+                    // `dev --invoke`'s local-development launch, nv-stx-plugin only (SEAM-01 §3.3 L8 row, 1.0)
+                    || (from.name == "nv-stx-plugin" && to == "nv-stx-extension")
+            }
             _ => false,
         };
         if ok {
@@ -6430,6 +6436,30 @@ mod tests {
             src_path: "/nonexistent/main.rs".into(),
         }];
         assert!(check(&ws(vec![bin]), &l).has("nv-stx-build has no layers.toml [artifacts] entry"));
+    }
+
+    /// SEAM-01 1.0 §3.3 L8 row: nv-stx-plugin may link nv-stx-extension (`dev --invoke`, WP-D1-07 slice 1); no other
+    /// tool may, and nv-stx-plugin reaches no other L2-L4 crate through it.
+    #[test]
+    fn l8_only_the_plugin_tool_links_the_extension_host() {
+        let l = layers();
+        // PRESERVE: the one listed edge
+        let dev = ws(vec![test_pkg(
+            "nv-stx-plugin",
+            json!({}),
+            &["nv-stx-extension", "nv-stx-package"],
+        )]);
+        assert!(only_edges(&dev, &l).ok(), "{:?}", only_edges(&dev, &l));
+        // DENY: another tool, and another L2-L4 crate from nv-stx-plugin
+        for (from, to) in [
+            ("nv-stxctl", "nv-stx-extension"),
+            ("nv-stx-pdk-mcp", "nv-stx-extension"),
+            ("nv-stx-plugin", "nv-stx-extension-api"),
+            ("nv-stx-plugin", "nv-stx-kernel"),
+        ] {
+            let bad = ws(vec![test_pkg(from, json!({}), &[to])]);
+            assert!(!only_edges(&bad, &l).ok(), "{from} -> {to}");
+        }
     }
 
     #[test]

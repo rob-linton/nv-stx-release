@@ -202,7 +202,8 @@ allowed-literals = [
                    "nv-stx-attest-tpm", "nv-stx-attest-bf3"]   # only under the optional features provider-attest-* (SEAM-01 §3.6)
 "nv-stxctl"     = ["nv-stx-mgmt-api", "nv-stx-identity", "nv-stx-config", "nv-stx-types", "nv-stx-errors"]
 "nv-stx-plugin" = ["nv-stx-mgmt-api", "nv-stx-package", "nv-stx-config", "nv-stx-errors",
-                   "nv-stx-build"]   # `pack` builds through the one pipeline (SEAM-01 0.15, INV-WS-56)
+                   "nv-stx-build",   # `pack` builds through the one pipeline (SEAM-01 0.15, INV-WS-56)
+                   "nv-stx-extension"]   # `dev --invoke`: sandbox::local_dev only (SEAM-01 §3.6, 1.0)
 "nv-stx-pdk-mcp" = ["nv-stx-mgmt-api", "nv-stx-config"]
 
 [kernel-features]         # SEAM-01 §3.5: kernel features each artifact package may enable

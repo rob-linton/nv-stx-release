@@ -2434,6 +2434,21 @@ Spawn sequence [PROPOSED]:
 
 Delegation of the cgroup subtree and the uid range is a SEAM-19 deployment setting (OD-EXT-05).
 
+Local development launch [PROPOSED] (WP-D1-07 slice 1). Deliberate debugger relaxations are session-scoped,
+recorded and excluded from production isolation claims [ARCH] (PDE §5 L109); this is one, for the author's own
+machine:
+- `SpawnPlan::local_dev` is labelled exactly "local development, never isolation evidence"
+  (`sandbox::plan::LOCAL_DEV_LABEL`). It is the plan of the validated production policy with only the controls the
+  spawner implements (seccomp with the production program, Landlock, rlimits, no-new-privs, fd hygiene, parent
+  death) and no namespace flag: no namespace, private mount, uid map or cgroup.
+- `sandbox::local_dev::launch(exe, scratch)` grants read and execute beneath the executable's directory and the
+  directories of the shared objects mapped into the launching process, read and write beneath `scratch`, runs
+  `exe` through the descriptor whose bytes it hashed (pinned and launched digest both that SHA-256, a fresh random
+  spawn nonce) and completes `HELLO` under the §3.12.1 peer check; a failed `HELLO` kills the worker.
+- Its one caller is `nv-stx-plugin dev --invoke <hook>` (SEAM-01 §3.6), which builds the project for the host and
+  calls one metadata gate. Nothing is installed, bound, admitted or sent to a card, and no result of it is host,
+  integration, isolation or card evidence (INV-EXT-68). No service calls `launch`.
+
 ### 3.22 Configuration descriptors (PCFG): carriage, admission and callbacks
 
 PLUGIN-CONFIGURATION-API is normative for every plugin class; a configless plugin ships an empty object

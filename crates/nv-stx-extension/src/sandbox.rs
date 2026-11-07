@@ -3,6 +3,7 @@
 //! credentials (safe, rustix). The allowlisted `unsafe` module `sandbox::spawn` applies a plan.
 
 pub mod landlock;
+pub mod local_dev;
 pub mod peer;
 pub mod plan;
 pub mod policy;

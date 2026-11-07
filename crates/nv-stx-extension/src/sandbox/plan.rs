@@ -201,7 +201,25 @@ impl SpawnPlan {
             .filter(|c| !IMPLEMENTED.contains(c))
             .collect()
     }
+
+    /// local development, never isolation evidence: the plan of a validated policy reduced to the controls the
+    /// spawner implements (`IMPLEMENTED`), with no namespace flag. Seccomp, Landlock and the rlimits are the
+    /// production ones of `policy`; there is no namespace, private mount, uid map or cgroup (SEAM-16 §3.21 "Local
+    /// development launch"). A run under it is never isolation, conformance or card evidence.
+    pub fn local_dev(
+        policy: &SandboxPolicy,
+        paths: &WorkerPaths,
+        entry: &str,
+    ) -> Result<SpawnPlan, PlanError> {
+        let mut plan = SpawnPlan::from_policy(policy, paths, entry)?;
+        plan.controls = IMPLEMENTED.into_iter().collect();
+        plan.clone_flags = libc::CLONE_PIDFD as u64;
+        Ok(plan)
+    }
 }
+
+/// The label every local-development plan and its runs carry (SEAM-16 §3.21 "Local development launch").
+pub const LOCAL_DEV_LABEL: &str = "local development, never isolation evidence";
 
 #[cfg(test)]
 mod tests {
@@ -246,6 +264,35 @@ mod tests {
             (64, 0, 0)
         );
         assert_eq!(p.landlock.len(), 3);
+    }
+
+    /// The local-development plan keeps the production seccomp program, Landlock rules and rlimits, needs only the
+    /// implemented controls and asks `clone3` for no namespace (SEAM-16 §3.21 "Local development launch").
+    #[test]
+    fn local_dev_plan_is_the_production_plan_without_namespaces() {
+        let policy = SandboxPolicy::for_worker(DEFAULT_LIMITS);
+        let prod = SpawnPlan::from_policy(&policy, &paths(), "w").unwrap();
+        let dev = SpawnPlan::local_dev(&policy, &paths(), "w").unwrap();
+        assert!(dev.unimplemented().is_empty());
+        assert_eq!(
+            dev.controls().iter().copied().collect::<Vec<_>>(),
+            IMPLEMENTED.to_vec()
+        );
+        assert_eq!(dev.clone_flags(), libc::CLONE_PIDFD as u64);
+        assert_eq!(dev.seccomp.len(), prod.seccomp.len());
+        assert!(
+            dev.seccomp
+                .iter()
+                .zip(&prod.seccomp)
+                .all(|(a, b)| (a.code, a.jt, a.jf, a.k) == (b.code, b.jt, b.jf, b.k))
+        );
+        assert_eq!(dev.landlock, prod.landlock);
+        assert_eq!(dev.rlimits, prod.rlimits);
+        assert_eq!(dev.argv, prod.argv);
+        assert_eq!(
+            LOCAL_DEV_LABEL,
+            "local development, never isolation evidence"
+        );
     }
 
     /// T2-16 (design note §6): each path gets the rights SEAM-16 §3.21 states, "read and execute beneath the package
