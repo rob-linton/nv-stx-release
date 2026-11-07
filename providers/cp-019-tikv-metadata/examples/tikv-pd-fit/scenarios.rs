@@ -2571,7 +2571,14 @@ pub(crate) async fn run(
     // S24 last, after S27: its GC call cleans up locks across the whole keyspace (S27's crash cases are done by then)
     // and moves PD's GC safe point to about now
     #[cfg(feature = "test-doubles")]
-    out.push(("s24_mvcc_safe_point", s24_mvcc_safe_point(raw, &a).await));
+    // on a fresh scope: S27 runs longer than the shared scope's deadline
+    out.push((
+        "s24_mvcc_safe_point",
+        match scope(1, 2) {
+            Ok(fresh) => s24_mvcc_safe_point(raw, &fresh).await,
+            Err(e) => Err(e),
+        },
+    ));
     out
 }
 
