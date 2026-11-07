@@ -556,7 +556,7 @@ pub struct AuditDetails {
     /// The member.
     #[prost(
         oneof = "audit_details::Details",
-        tags = "131073, 458754, 458755, 458758, 458759, 458760, 458761, 720897, 720898, 720899, 720900, 786433, 786434, 983041"
+        tags = "131073, 458754, 458755, 458758, 458759, 458760, 458761, 720897, 720898, 720899, 720900, 720907, 786433, 786434, 983041"
     )]
     pub details: Option<audit_details::Details>,
 }
@@ -600,6 +600,9 @@ pub mod audit_details {
         /// 0x000B0004 `con.delegation.updated` (SEAM-23; WP-D1-01 C3).
         #[prost(message, tag = "720900")]
         ConDelegationUpdated(super::ConDelegationUpdated),
+        /// 0x000B000B `con.desired_state.updated` (SEAM-23; WP-D1-01 T5).
+        #[prost(message, tag = "720907")]
+        ConDesiredStateUpdated(super::ConDesiredStateUpdated),
         /// 0x000C0001 `tel.audit.reserve_tier_changed` (SEAM-18).
         #[prost(message, tag = "786433")]
         TelAuditReserveTierChanged(super::TelAuditReserveTierChanged),
@@ -862,6 +865,17 @@ pub struct ConBindingActivated {
     /// 1-64 ASCII graphic bytes: the success body's `alg.desired_state_sig` (SEAM-23 INV-CON-48).
     #[prost(string, tag = "14")]
     pub alg_desired_state: String,
+}
+
+/// `ConDesiredStateUpdated` (SEAM-23 §3.15.2): the revision replaced and the new one.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ConDesiredStateUpdated {
+    /// The revision replaced: 0 (absent) on the first PUT, else at least 1.
+    #[prost(uint64, tag = "1")]
+    pub from_revision: u64,
+    /// At least 1 and greater than `from_revision`.
+    #[prost(uint64, tag = "2")]
+    pub to_revision: u64,
 }
 
 /// `ConDelegationUpdated` (SEAM-23 §3.13; nv-stx3's ruling R-C3-8): never key material.

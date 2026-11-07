@@ -432,6 +432,11 @@ impl Flat {
                     f.s(&format!("{p}alg_credential"), &x.alg_credential);
                     f.s(&format!("{p}alg_desired_state"), &x.alg_desired_state);
                 }
+                Some(Details::ConDesiredStateUpdated(x)) => {
+                    let p = f.m("details.con_desired_state_updated");
+                    f.u(&format!("{p}from_revision"), x.from_revision);
+                    f.u(&format!("{p}to_revision"), x.to_revision);
+                }
                 Some(Details::ConDelegationUpdated(x)) => {
                     let p = f.m("details.con_delegation_updated");
                     f.b(&format!("{p}binding_id"), &x.binding_id);

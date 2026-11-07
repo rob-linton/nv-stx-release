@@ -549,6 +549,9 @@ def validate_member(name, m):
         need(id16(m.get("claim_id", b"")), "details.claim_id")
         need(m.get("binding_generation", 0) >= 1, "details.binding_generation")
         need(m.get("cause", 0) in range(1, 9), "details.cause")
+    elif name == "con_desired_state_updated":
+        need(m.get("to_revision", 0) >= 1 and m.get("to_revision", 0) > m.get("from_revision", 0),
+             "details.to_revision")
     elif name == "con_delegation_updated":
         def grp(g):
             return len(g) <= 8 and all(1 <= c <= 8 for c in g) and all(a < b for a, b in zip(g, g[1:]))
@@ -695,6 +698,8 @@ CON_CONSOLE = bytes.fromhex("400000000000000000000000000000c0")
 # console's own C1 records: the console (LiveSource.console_id) as the producer, system stream scope, no details
 CONSOLE_BINDINGS_UPDATE_DELEGATION = 18
 K_CON_REVOKED, K_CON_ADMIN_REMOVED = 0x000B0005, 0x000B0006
+K_DESIRED_STATE_UPDATED = 0x000B000B  # WP-D1-01 T5: con.desired_state.updated (nv-stx3's ruling)
+DESIRED_STATE_UPDATE = 21  # SEAM-17 system.registered_devices.desired_state.update
 K_GRANT_CREATED, K_GRANT_REVOKED, K_GRANT_CONSUMED, K_GRANT_MISMATCH = 0x000B0007, 0x000B0008, 0x000B0009, 0x000B000A
 BINDINGS_REVOKE, BINDINGS_DELETE = 13, 14
 GRANTS_CREATE, GRANTS_REVOKE, GRANTS_REDEEM = 15, 16, 17
@@ -1014,6 +1019,13 @@ def goldens():
                   request_id=b"", claim_class=3,
                   target={"scope": dict(NODE_SCOPE), "resource_kind": "registered_device", "resource_id": CON_BINDING})
         g[name] = ev
+    # ... its desired state replaced (action 21): revision 1 by revision 2
+    ev = base(58, K_DESIRED_STATE_UPDATED)
+    ev.update(stream=dict(C1_STREAM), source=_copy(CONSOLE_SOURCE), actor=_copy(admin), action=DESIRED_STATE_UPDATE,
+              request_id=b"", claim_class=3,
+              target={"scope": dict(NODE_SCOPE), "resource_kind": "registered_device", "resource_id": CON_BINDING},
+              details={"con_desired_state_updated": {"from_revision": 1, "to_revision": 2}})
+    g["kind-con-desired-state-updated"] = ev
     # ... and on its enrollment grants: created and revoked by the administrator, consumed or refused at a card's
     # redeem (anonymous: the card is not authenticated to the console there; never the presented user_code)
     for n, kind, name, action, actor, outcome in (
@@ -1148,6 +1160,8 @@ def refusals(g):
     mutate("refuse-console-kind-on-j1", "kind-con-binding-revoked", "Invalid(stream.stream_kind)",
            lambda e: e.update(stream={"scope": dict(SYSTEM_SCOPE), "stream_kind": 4},
                               source={"live": {"node_id": NODE, "service": "agent"}}))
+    mutate("refuse-desired-state-revision-not-greater", "kind-con-desired-state-updated", "Invalid(details.to_revision)",
+           lambda e: e["details"]["con_desired_state_updated"].update(to_revision=1))
     mutate("refuse-refusal-ceiling-zero", "kind-tel-audit-refusal-ceiling-reached", "Invalid(details.ceiling)",
            lambda e: e["details"]["tel_audit_refusal_ceiling_reached"].update(ceiling=0))
     mutate("refuse-c1-source-node-id", "console-mgt-session-created", "Invalid(source)",

@@ -311,6 +311,7 @@ const DETAILS: Shape = Shape {
         (kinds::CON_BINDING_ACTIVATED, &LEAF),
         (kinds::CON_BINDING_REMOVED, &LEAF),
         (kinds::CON_DELEGATION_UPDATED, &LEAF),
+        (kinds::CON_DESIRED_STATE_UPDATED, &LEAF),
         (kinds::TEL_AUDIT_RESERVE_TIER_CHANGED, &LEAF),
         (kinds::TEL_AUDIT_REFUSAL_CEILING_REACHED, &LEAF),
         (kinds::RPC_REQUEST_REJECTED, &LEAF),
@@ -377,6 +378,7 @@ fn member_number(d: &Details) -> u32 {
         Details::ConBindingActivated(_) => kinds::CON_BINDING_ACTIVATED,
         Details::ConBindingRemoved(_) => kinds::CON_BINDING_REMOVED,
         Details::ConDelegationUpdated(_) => kinds::CON_DELEGATION_UPDATED,
+        Details::ConDesiredStateUpdated(_) => kinds::CON_DESIRED_STATE_UPDATED,
         Details::TelAuditReserveTierChanged(_) => kinds::TEL_AUDIT_RESERVE_TIER_CHANGED,
         Details::TelAuditRefusalCeilingReached(_) => kinds::TEL_AUDIT_REFUSAL_CEILING_REACHED,
         Details::RpcRequestRejected(_) => kinds::RPC_REQUEST_REJECTED,
@@ -836,6 +838,10 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
             ensure(c.binding_generation >= 1, "details.binding_generation")?;
             ensure((1..=8).contains(&c.cause), "details.cause")
         }
+        Details::ConDesiredStateUpdated(c) => ensure(
+            c.to_revision >= 1 && c.to_revision > c.from_revision,
+            "details.to_revision",
+        ),
         Details::ConDelegationUpdated(c) => {
             let groups = |g: &[u8]| {
                 g.len() <= 8
