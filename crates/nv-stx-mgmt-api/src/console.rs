@@ -247,7 +247,7 @@ pub struct ConsoleBindingView {
     pub delegated_actions: Vec<String>,
     /// SEAM-23 §3.5.3 names, ascending by code (the card-side ceiling).
     pub card_ceiling: Vec<String>,
-    /// `disabled` until the channel slice.
+    /// SEAM-23 R-C8: `connected` or `disconnected` for an active binding whose channel is enabled, `disabled` otherwise.
     pub channel: String,
     /// The binding's claim; absent when no claim names the binding.
     #[serde(default, skip_serializing_if = "Option::is_none")]

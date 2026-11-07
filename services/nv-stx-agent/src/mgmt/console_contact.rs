@@ -331,7 +331,7 @@ async fn dial(
     parse_response(&resp)
 }
 
-fn host_header(o: &Origin) -> String {
+pub(crate) fn host_header(o: &Origin) -> String {
     let host = if o.host.contains(':') {
         format!("[{}]", o.host)
     } else {
@@ -345,7 +345,7 @@ fn host_header(o: &Origin) -> String {
 }
 
 /// The G3 code of a refused handshake.
-fn handshake_refusal(e: &std::io::Error) -> ErrorCode {
+pub(crate) fn handshake_refusal(e: &std::io::Error) -> ErrorCode {
     let code = match e.get_ref().and_then(|i| i.downcast_ref::<TlsError>()) {
         // SEAM-13 INV-ID-15: the console pin is checked before any pairing byte is sent
         Some(TlsError::InvalidCertificate(CertificateError::Expired)) => id::ID_CERT_EXPIRED,

@@ -55,7 +55,9 @@ nv-stx-errors = { workspace = true, features = ["serde"] }
 # (TLS over nv-stx-net's `server_config(tls.mgmt, ..)`, aws-lc-rs provider; it adds no provider of its own), rustls (the
 # `ServerConfig` and `CertifiedKey` types), aws-lc-rs `SystemRandom` (the `rq_` request IDs) and serde_json (the
 # problem body). All [library] and already in the workspace graph through nv-stx-lb and nv-stx-identity; no openssl
-tokio = { workspace = true, features = ["rt", "net", "io-util", "time", "sync"] }
+# S1.9 C1b-2: `macros` for the channel session's `tokio::select!` (tokio-macros is already classed and in the card
+# artifact graph through nv-stx-lb and nv-stx-storage)
+tokio = { workspace = true, features = ["rt", "net", "io-util", "time", "sync", "macros"] }
 tokio-rustls = { workspace = true }
 rustls = { workspace = true }
 aws-lc-rs = { workspace = true }
@@ -75,6 +77,13 @@ tracing = { workspace = true }
 # SEAM-19 0.36 §3.23: the `FootprintReport` JSON form (schemas/telemetry/footprint-report.v1.schema.json); Serialize
 # only. Already in the agent's graph through nv-stx-mgmt-api and nv-stx-config, so no crate enters the artifact
 serde = { workspace = true }
+# S1.9 C1b-2 (nv-stx's SEAM-01 ruling (a), 7 November 2026; SEAM-23 §3.8 OD-CON-02): the card end of the outbound
+# `nvcc/1` channel, one full-duplex h2 POST to the console (dependency-policy.toml's confined h2 row names this crate;
+# default features off, no hyper), with its request type (http) and buffers (bytes). All three are already in the
+# workspace graph (nv-stx-console, CP-019's stack); no crate enters the lock file
+h2 = { workspace = true }
+http = { workspace = true }
+bytes = { workspace = true }
 
 [dev-dependencies]
 

@@ -15,17 +15,21 @@
 //!
 //! The card maps these (G3): 1, 2 and 4 to `ID_CERT_CHAIN_INVALID`, an expired leaf to `ID_CERT_EXPIRED`, 3 to
 //! `CON_WRONG_CONSOLE`.
+//!
+//! The `nvcc/1` channel (S1.9 C1b-2, R-C9) dials with [`console_channel_client_config`]: the same profile and verifier,
+//! ALPN exactly `h2`, and the card's management credential as the client certificate.
 
 use std::sync::Arc;
 
 use ::aws_lc_rs::constant_time::verify_slices_are_equal;
 use ::aws_lc_rs::digest::{SHA256, digest};
-use rustls::client::Resumption;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::client::{ResolvesClientCert, Resumption};
 use rustls::crypto::{
     CryptoProvider, SupportedKxGroup, WebPkiSupportedAlgorithms, aws_lc_rs, verify_tls13_signature,
 };
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::sign::{CertifiedKey, SigningKey};
 use rustls::{
     CertificateError, ClientConfig, DigitallySignedStruct, Error, NoKeyLog, SignatureScheme,
 };
@@ -213,6 +217,63 @@ pub fn console_client_config(pin: ConsolePin) -> Result<ClientConfig, TlsConfigE
     cfg.resumption = Resumption::disabled();
     cfg.key_log = Arc::new(NoKeyLog);
     cfg.alpn_protocols = vec![CONSOLE_CLIENT_ALPN.to_vec()];
+    Ok(cfg)
+}
+
+/// The one ALPN of the card's `nvcc/1` channel connection (SEAM-23 §3.8 OD-CON-02: one full-duplex h2 POST).
+pub const CONSOLE_CHANNEL_ALPN: &[u8] = b"h2";
+
+/// The card's channel credential: always the stored chain over the key-store signer.
+#[derive(Debug)]
+struct ChannelCredential(Arc<CertifiedKey>);
+
+impl ResolvesClientCert for ChannelCredential {
+    fn resolve(&self, _: &[&[u8]], _: &[SignatureScheme]) -> Option<Arc<CertifiedKey>> {
+        Some(Arc::clone(&self.0))
+    }
+
+    fn has_certs(&self) -> bool {
+        true
+    }
+}
+
+/// The card's `nvcc/1` channel client configuration (SEAM-23 owner ruling R-C9, S1.9 C1b-2): [`console_client_config`]'s
+/// profile (TLS 1.3 only, [`CONSOLE_KX_GROUPS`], no early data, no resumption, no key log, the server authenticated only
+/// by `pin` through [`ConsolePinVerifier`]) with ALPN exactly [`CONSOLE_CHANNEL_ALPN`] and a client certificate:
+/// `chain` is the binding's stored `0x8021` key 9 `[leaf, CA]`, `signer` the `MK` through the key store
+/// ([`super::mgmt::KeyStoreTlsKey`]), so the private key never leaves the store (SEAM-13 INV-ID-14).
+///
+/// # Errors
+/// [`TlsConfigError::ChainShape`] for an empty chain; [`TlsConfigError::Rustls`] if rustls refuses the protocol and
+/// provider combination.
+pub fn console_channel_client_config(
+    pin: ConsolePin,
+    chain: Vec<CertificateDer<'static>>,
+    signer: Arc<dyn SigningKey>,
+) -> Result<ClientConfig, TlsConfigError> {
+    if chain.is_empty() {
+        return Err(TlsConfigError::ChainShape);
+    }
+    let provider = CryptoProvider {
+        kx_groups: CONSOLE_KX_GROUPS.to_vec(),
+        signature_verification_algorithms: CONSOLE_SIG_ALGS,
+        ..aws_lc_rs::default_provider()
+    };
+    let credential = ChannelCredential(Arc::new(CertifiedKey::new(chain, signer)));
+    let mut cfg = ClientConfig::builder_with_provider(Arc::new(provider))
+        // SEAM-13 INV-ID-30: TLS 1.3 only
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(TlsConfigError::Rustls)?
+        // SEAM-23 INV-CON-13: the pin replaces the WebPKI CA verifier; verification is never disabled
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(ConsolePinVerifier::new(pin)))
+        // SEAM-23 INV-CON-13: mTLS with the card's management credential over MK
+        .with_client_cert_resolver(Arc::new(credential));
+    // SEAM-13 INV-ID-21: never early data; no resumption across credential generations (§3.8 TLS row)
+    cfg.enable_early_data = false;
+    cfg.resumption = Resumption::disabled();
+    cfg.key_log = Arc::new(NoKeyLog);
+    cfg.alpn_protocols = vec![CONSOLE_CHANNEL_ALPN.to_vec()];
     Ok(cfg)
 }
 

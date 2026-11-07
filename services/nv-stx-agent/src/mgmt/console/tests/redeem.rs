@@ -186,7 +186,9 @@ fn a_checked_200_activates_the_pending_binding_in_one_batch() {
         serde_json::json!(["observe", "packages"])
     );
     assert_eq!(view["enrollment"]["state"], "consumed");
-    assert_eq!(view["channel"], "disabled");
+    // R-C8 (S1.9 C1b-2): an active binding's channel is connected or disconnected; the double speaks no h2 (its ALPN is
+    // http/1.1 only), so the channel never comes up
+    assert_eq!(view["channel"], "disconnected");
     assert!(view["enrollment"].get("cause").is_none());
 
     // DENY (keys): the device code is in no journal byte and not in the view

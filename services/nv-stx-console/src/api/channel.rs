@@ -64,14 +64,10 @@ use tokio::time::Instant;
 use super::{Console, REQUEST_DEADLINE, enroll, entropy, problem};
 use crate::store::{Rec, RegisteredDevice, TxnError};
 
-/// The channel route's last segment, after `/v1/system/registered-devices/{device_id}`.
-pub(crate) const CHANNEL_SUFFIX: &str = "/channel";
-/// §3.8 request and response content type.
-pub(crate) const CHANNEL_CONTENT_TYPE: &str = "application/vnd.nv-stx.channel.v1";
-/// §3.8 request header: the card's binding generation.
-pub(crate) const BINDING_GENERATION_HEADER: &str = "nv-stx-binding-generation";
-/// §3.8 request header: the card's credential generation.
-pub(crate) const CREDENTIAL_GENERATION_HEADER: &str = "nv-stx-credential-generation";
+/// The §3.8 route suffix, content type and generation headers, shared with the card end (S1.9 C1b-2).
+pub(crate) use nv_stx_console_proto::session::{
+    BINDING_GENERATION_HEADER, CHANNEL_CONTENT_TYPE, CHANNEL_SUFFIX, CREDENTIAL_GENERATION_HEADER,
+};
 /// Concurrent h2 streams per connection: one channel stream and a few refused requests.
 pub(crate) const H2_MAX_STREAMS: u32 = 4;
 /// R-C7: a peer silent for this many heartbeats is dead.

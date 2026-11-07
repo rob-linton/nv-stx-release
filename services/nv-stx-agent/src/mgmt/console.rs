@@ -49,6 +49,11 @@
 //!   `unsealable` and is never sent (R-S1); a key store that cannot be read sends and journals nothing.
 //! - `GET /v1/system/console-bindings/{binding_id}` ([`view_route`]) is the flat interim view (OQ-7), for `node.admin`;
 //!   an unknown or malformed ID is the concealed `404`.
+//!
+//! S1.9 C1b-2 (owner rulings R-C8, R-C9): the card's one `nvcc/1` channel task ([`super::console_channel`]) starts on
+//! the agent's runtime after a durable activation, and at start ([`ConsoleHost::resume`]) for the binding already
+//! active with key 15 `channel_enabled`. A newer activation replaces it; dropping the host ends it. The view's `channel`
+//! is `connected` or `disconnected` for an active binding (in memory, from the task), `disabled` otherwise.
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -87,6 +92,7 @@ use crate::identity_floors::{JournalFloorStore, Keys};
 use crate::journal::store::{PersistError, PersistPhase};
 
 use super::console_audit::{self, Activated, Removed, Requested};
+use super::console_channel::{self, ChannelState, ChannelTarget, ChannelTiming};
 use super::console_contact::{self, CreateRequest, Redeemed};
 use super::console_poll::{self, MIN_INTERVAL, PollTarget, PollTiming};
 use super::console_seal::{self, ClaimSecrets, SealContext, SealError};
@@ -275,6 +281,30 @@ pub(crate) struct ConsoleHost {
     /// The agent's long-lived runtime, on which the redeem poller runs (never a request's runtime).
     handle: Handle,
     timing: PollTiming,
+    /// The card's one channel task (S1.9 C1b-2), its binding and its state; replaced by a newer activation.
+    channel: Mutex<Option<Channel>>,
+    channel_timing: ChannelTiming,
+}
+
+/// The running channel task of one active binding.
+struct Channel {
+    binding_id: ConsoleBindingId,
+    state: Arc<ChannelState>,
+    task: AbortHandle,
+}
+
+impl Drop for ConsoleHost {
+    fn drop(&mut self) {
+        // the channel task holds no reference to the host: it ends with it
+        let channel = self
+            .channel
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(c) = channel {
+            c.task.abort();
+        }
+    }
 }
 
 /// What the console contact needs from batch 1.
@@ -331,7 +361,130 @@ impl ConsoleHost {
             wall_origin_ms,
             handle,
             timing,
+            channel: Mutex::new(None),
+            channel_timing: ChannelTiming::PRODUCTION,
         })
+    }
+
+    /// The channel's reconnect backoff (production by default; tests inject short ones).
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn with_channel_timing(mut self, timing: ChannelTiming) -> Self {
+        self.channel_timing = timing;
+        self
+    }
+
+    fn channel_slot(&self) -> MutexGuard<'_, Option<Channel>> {
+        // a poisoned lock only means a panicking caller; the slot is one assignment
+        self.channel
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Starts the channel of `b` (an `active` `0x8021` with its key 5-9 and 13, on `node`), replacing the running one.
+    /// A binding with `channel_enabled` false, a provisioned trust or a chain the card cannot use starts nothing (and
+    /// still stops the older task).
+    fn start_channel(&self, b: &ConsoleBinding, node: NodeId, journal_high_seq: u64) {
+        let mut slot = self.channel_slot();
+        if let Some(old) = slot.take() {
+            old.task.abort();
+        }
+        // SEAM-23 INV-CON-12: no outbound connection while unenrolled or channel-disabled
+        if b.state != BindingState::Active || !b.channel_enabled {
+            return;
+        }
+        let target = b.established.as_ref().and_then(|e| {
+            Some(ChannelTarget {
+                binding_id: b.binding_id,
+                node_id: node,
+                console_id: e.console_id,
+                console_url: b.console_url.clone(),
+                pin: tls_pin(b)?,
+                g: std::num::NonZeroU64::new(b.binding_generation)?,
+                credential_generation: std::num::NonZeroU64::new(e.credential_generation)?,
+                delegation_revision: e.delegation_revision,
+                key_epoch: e.key_epoch,
+                chain: e
+                    .credential_chain
+                    .iter()
+                    .map(|d| rustls::pki_types::CertificateDer::from(d.clone()))
+                    .collect(),
+                journal_high_seq,
+            })
+        });
+        let Some(target) = target else {
+            tracing::warn!(
+                binding_generation = b.binding_generation,
+                "nvcc/1 channel: the active binding has no pinned trust or generations; not dialled"
+            );
+            return;
+        };
+        let state = Arc::new(ChannelState::default());
+        let task = self.handle.spawn(console_channel::run(
+            target,
+            Arc::clone(&self.keys),
+            self.channel_timing,
+            Arc::clone(&state),
+        ));
+        *slot = Some(Channel {
+            binding_id: b.binding_id,
+            state,
+            task: task.abort_handle(),
+        });
+    }
+
+    /// At start: the channel of the binding already active, if any (S1.9 C1b-2).
+    fn connect_active(&self) {
+        let found = {
+            let Ok(journal) = self.journal.lock() else {
+                return;
+            };
+            let Ok(f) = fold(journal.frames()) else {
+                return;
+            };
+            let node = journal.node_id().and_then(|n| NodeId::from_bytes(n).ok());
+            let active = f
+                .bindings
+                .iter()
+                .find(|b| b.state == BindingState::Active)
+                .cloned();
+            node.zip(active)
+                .map(|(n, b)| (n, b, next_seq(journal.frames()).saturating_sub(1)))
+        };
+        if let Some((node, b, high)) = found {
+            self.start_channel(&b, node, high);
+        }
+    }
+
+    /// The R-C8 `channel` of `b` in the view.
+    fn channel_view(&self, b: &ConsoleBinding) -> &'static str {
+        if b.state != BindingState::Active || !b.channel_enabled {
+            return "disabled";
+        }
+        let up = self
+            .channel_slot()
+            .as_ref()
+            .is_some_and(|c| c.binding_id == b.binding_id && c.state.is_connected());
+        if up { "connected" } else { "disconnected" }
+    }
+
+    /// The channel task's binding, whether the task still runs, and why its last session or attempt ended.
+    #[cfg(test)]
+    pub(crate) fn channel_probe(
+        &self,
+    ) -> Option<(ConsoleBindingId, bool, Option<console_channel::Close>)> {
+        self.channel_slot()
+            .as_ref()
+            .map(|c| (c.binding_id, !c.task.is_finished(), c.state.last_close()))
+    }
+
+    /// Ends the channel task as a process exit does.
+    #[cfg(test)]
+    pub(crate) fn stop_channel(&self) {
+        let channel = self.channel_slot().take();
+        if let Some(c) = channel {
+            c.task.abort();
+        }
     }
 
     /// The binding floor in memory.
@@ -974,11 +1127,18 @@ impl ConsoleHost {
             audit,
         ];
         match journal.append_batch(&batch) {
-            Ok(last) if last == seq.saturating_add(2) => tracing::info!(
-                binding_generation = t.g,
-                credential_generation,
-                "console redeem: the binding is active"
-            ),
+            Ok(last) if last == seq.saturating_add(2) => {
+                tracing::info!(
+                    binding_generation = t.g,
+                    credential_generation,
+                    "console redeem: the binding is active"
+                );
+                // S1.9 C1b-2: the channel dials only after the activation is durable
+                match NodeId::from_bytes(node) {
+                    Ok(node) => self.start_channel(&active, node, last),
+                    Err(_) => tracing::error!("nvcc/1 channel: the journal's node is not an ID"),
+                }
+            }
             Ok(last) => tracing::error!(
                 binding_generation = t.g,
                 expected = seq.saturating_add(2),
@@ -1085,6 +1245,8 @@ impl ConsoleHost {
     /// that does not open fails `unsealable` and its secrets are never sent (R-S1); a key store or floors that cannot
     /// be read send and journal nothing (the next start retries). Stale claims stay inert (OQ-11).
     pub(crate) fn resume(self: &Arc<Self>) {
+        // S1.9 C1b-2: an already active binding's channel dials at start
+        self.connect_active();
         // the floors handle locks itself and then the journal: read it before taking either lock
         let key_epoch = self.epochs.key_epoch();
         let found = {
@@ -1231,8 +1393,8 @@ impl ConsoleHost {
                 .and_then(Rfc3339Millis::from_unix_millis),
             delegated_actions: e.map(|e| names(&e.delegated_actions)).unwrap_or_default(),
             card_ceiling: names(&b.card_ceiling),
-            // INV-CON-12: no channel exists before the channel slice
-            channel: "disabled".to_owned(),
+            // R-C8: connected | disconnected for an active binding with key 15 set, disabled otherwise (INV-CON-12)
+            channel: self.channel_view(b).to_owned(),
             enrollment,
         })
     }
