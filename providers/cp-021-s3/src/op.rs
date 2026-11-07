@@ -43,6 +43,8 @@ pub enum Op {
     DeleteObject,
     CreateMultipartUpload,
     UploadPart,
+    /// (S4.6, pilot) `PUT /{bucket}/{key}?partNumber&uploadId` with `x-amz-copy-source`: a part copied from an object.
+    UploadPartCopy,
     CompleteMultipartUpload,
     AbortMultipartUpload,
     ListMultipartUploads,
@@ -212,7 +214,8 @@ pub fn classify<'a>(
                     (false, false, false) => Op::PutObject,
                     (false, false, true) => Op::CopyObject,
                     (true, true, false) => Op::UploadPart,
-                    // UploadPartCopy is DEV-1; half a multipart pair is not an operation.
+                    // S4.6: UploadPartCopy (pilot); half a multipart pair is not an operation.
+                    (true, true, true) => Op::UploadPartCopy,
                     _ => return Classified::NotImplemented,
                 }
             }
@@ -328,6 +331,13 @@ mod tests {
                 Some("partNumber=1&uploadId=u"),
                 false,
                 Op::UploadPart,
+            ),
+            (
+                "PUT",
+                "/b/k",
+                Some("partNumber=1&uploadId=u"),
+                true,
+                Op::UploadPartCopy,
             ),
             (
                 "POST",
@@ -479,7 +489,7 @@ mod tests {
             ("DELETE", "/b/k", Some("tagging"), false), // DeleteObjectTagging
             ("GET", "/b/k", Some("versionId=1abc"), false), // versions (DEV-1)
             ("GET", "/b/k", Some("response-content-type=x"), false), // response overrides
-            ("PUT", "/b/k", Some("partNumber=1&uploadId=u"), true), // UploadPartCopy (DEV-1)
+            ("PUT", "/b/k", Some("partNumber=1"), true), // half a part copy's pair
             ("PUT", "/b/k", Some("partNumber=1"), false), // half a multipart pair
             ("PATCH", "/b/k", None, false),
             ("GET", "//k", None, false),

@@ -310,6 +310,14 @@ pub enum SuccessOutcome<'a> {
         /// The part's verified trailer checksum, echoed as `x-amz-checksum-<alg>` (as S3 answers); `None` without one.
         checksum: Option<&'a VerifiedChecksum>,
     },
+    /// `UploadPartCopy` (S4.6, pilot): `200` with the `CopyPartResult` document, the staged part's ETag (the MD5 of its
+    /// bytes) and the time the copy was answered.
+    UploadPartCopy {
+        /// The stored part ETag bytes (already quoted).
+        etag: &'a [u8],
+        /// The qualified time after the part was staged, Unix milliseconds.
+        last_modified_ms: u64,
+    },
     /// `CompleteMultipartUpload`: `200` with the `CompleteMultipartUploadResult` document, sent only once the
     /// completion's outcome is known (OD-S3-11 default: no `200` followed by an error body).
     CompleteMultipartUpload {

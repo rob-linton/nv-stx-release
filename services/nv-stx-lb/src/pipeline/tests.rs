@@ -3922,7 +3922,7 @@ fn the_op_gate_serves_exactly_what_cp021_normalizes() {
         ("content-md5", "1B2M2Y8AsgTpgAmY7PhCfg=="),
     ];
     const POLICY: Headers = &[("content-length", "64")];
-    let cases: [Case; 25] = [
+    let cases: [Case; 26] = [
         (O::GetBucketVersioning, "GET", "/own", "versioning", &[]),
         (O::ListObjectVersions, "GET", "/own", "versions", &[]),
         (
@@ -3944,6 +3944,13 @@ fn the_op_gate_serves_exactly_what_cp021_normalizes() {
         (O::ListObjectsV2, "GET", "/own", "list-type=2", &[]),
         (O::PutObject, "PUT", "/own/k", "", CL),
         (O::CopyObject, "PUT", "/own/k", "", COPY),
+        (
+            O::UploadPartCopy,
+            "PUT",
+            "/own/k",
+            "partNumber=1&uploadId=up_0123456789abcdefghjkmnpqrs",
+            COPY,
+        ),
         (O::GetObject, "GET", "/own/k", "", &[]),
         (O::HeadObject, "HEAD", "/own/k", "", &[]),
         (O::GetObjectTagging, "GET", "/own/k", "tagging", &[]),
@@ -4025,6 +4032,9 @@ fn the_op_gate_serves_exactly_what_cp021_normalizes() {
             } else if p.op() == O::GetObjectTagging {
                 // S4.6: answered from the resolved version, never normalized: CP-021's GetObjectTagging checks
                 nv_stx_cp_021_s3::adapter::get_object_tagging_args(p)
+            } else if p.op() == O::UploadPartCopy {
+                // S4.6: relayed as a ranged GET of the source and an UploadPart, never normalized: CP-021's checks
+                nv_stx_cp_021_s3::adapter::upload_part_copy_args(p).map(|_| ())
             } else if p.op() == O::CopyObject {
                 // relayed as a GET of the source and a PUT of the destination, never normalized: CP-021's copy checks
                 nv_stx_cp_021_s3::adapter::copy_object_args(p).map(|_| ())
@@ -5240,6 +5250,162 @@ fn ct_s3_16_copy_decides_source_and_destination_separately_in_the_endpoints_name
         d.namespaces().iter().all(|n| n.as_slice() == A),
         "every envelope binds A"
     );
+}
+
+/// An UploadPartCopy request: part 1 of an upload of `dst`, copied from `src`, with an `x-amz-copy-source-range` if
+/// given.
+fn part_copy_head(akid: &str, secret: &str, src: &str, dst: &str, range: Option<&str>) -> Vec<u8> {
+    let mut extra = vec![("content-length", "0"), ("x-amz-copy-source", src)];
+    if let Some(r) = range {
+        extra.push(("x-amz-copy-source-range", r));
+    }
+    signed_query_at(
+        "PUT",
+        NAME,
+        dst,
+        "partNumber=1&uploadId=up_0123456789abcdefghjkmnpqrs",
+        &extra,
+        akid,
+        secret,
+        0,
+    )
+}
+
+/// UploadPartCopy (S4.6, pilot) decides its source read (`s3:GetObject`) and its part write (the upload's
+/// `s3:PutObject`) separately, in the endpoint's namespace, as CopyObject does. DENY: a non-owner (its source read),
+/// another principal's destination, a key restricted to `s3:GetObject` (its part write), a source bucket of another
+/// namespace (404, byte for byte as a bucket that exists nowhere), a range past the source's end (416 after the
+/// source resolves, before any transfer), and a range of another form (416 before any lookup). None of the first four
+/// resolves the source. PRESERVE: the owner's part copy, whole and with a range inside the source, is authorized and
+/// reaches the EXEC step (the 503 of no storage session in this harness).
+#[test]
+fn ct_s3_16_upload_part_copy_decides_source_and_part_separately_in_the_endpoints_namespace() {
+    let mut d = world().serving_plan();
+    d.buckets.push((A, b"theirs".to_vec(), OTHER));
+    d.buckets.push((B, b"inb".to_vec(), OWNER));
+    let (a, d) = answers(
+        "p-part-copy",
+        d,
+        directory(NAME),
+        true,
+        vec![
+            (
+                NAME,
+                part_copy_head(OTHER_KEY, OTHER_SECRET, "/own/src", "/own/dst", None),
+            ),
+            (
+                NAME,
+                part_copy_head(OWNER_KEY, SECRET, "/own/src", "/theirs/dst", None),
+            ),
+            (
+                NAME,
+                part_copy_head(GET_ONLY_KEY, SECRET, "/own/src", "/own/dst", None),
+            ),
+            (
+                NAME,
+                part_copy_head(OWNER_KEY, SECRET, "/inb/src", "/own/dst", None),
+            ),
+            (
+                NAME,
+                part_copy_head(OWNER_KEY, SECRET, "/nowhere/src", "/own/dst", None),
+            ),
+            (
+                NAME,
+                part_copy_head(OWNER_KEY, SECRET, "/own/src", "/own/dst", None),
+            ),
+            (
+                NAME,
+                part_copy_head(OWNER_KEY, SECRET, "/own/src", "/own/dst", Some("bytes=1-4")),
+            ),
+            (
+                NAME,
+                part_copy_head(OWNER_KEY, SECRET, "/own/src", "/own/dst", Some("bytes=0-5")),
+            ),
+        ],
+    );
+    assert_refused(&a[0], 403, "AccessDenied", "a non-owner's source read");
+    assert_refused(
+        &a[1],
+        403,
+        "AccessDenied",
+        "another principal's destination",
+    );
+    assert_refused(
+        &a[2],
+        403,
+        "AccessDenied",
+        "a GetObject-only key's part write",
+    );
+    for denied in &a[..3] {
+        assert_eq!(denied.code, auz::AUZ_DENIED);
+        assert_eq!(denied.op, Some(S3OperationId::UploadPartCopy));
+    }
+    assert_eq!(a[3].code, err::ERR_CONCEALED_NOT_FOUND);
+    assert_eq!(a[3].response.status, 404);
+    assert_eq!(
+        masked(&a[3]),
+        masked(&a[4]),
+        "a source bucket of another namespace answers as an absent one"
+    );
+    assert_authorized(&a[5], "the owner's whole-source part copy");
+    assert_authorized(&a[6], "the owner's part copy of a range inside the source");
+    // the golden version is 5 bytes long: byte 5 is past its end
+    assert_refused(&a[7], 416, "InvalidRange", "a range past the source's end");
+    assert_eq!(a[7].code, nv_stx_errors::dm::DM_RANGE_INVALID);
+    assert_eq!(
+        resolve_calls(&d),
+        3,
+        "only the owner's three part copies resolve their source"
+    );
+    assert!(
+        d.namespaces().iter().all(|n| n.as_slice() == A),
+        "every envelope binds A"
+    );
+    for (range, what) in [
+        ("bytes=1-", "an open range"),
+        ("bytes=4-1", "a reversed range"),
+    ] {
+        let (a, d) = one(
+            "p-part-copy-form",
+            world().serving_plan(),
+            part_copy_head(OWNER_KEY, SECRET, "/own/src", "/own/dst", Some(range)),
+        );
+        assert_refused(&a, 416, "InvalidRange", what);
+        assert_eq!(a.stage, Stage::Parse, "{what}");
+        assert!(d.seen.lock().unwrap().is_empty(), "{what}: no META call");
+    }
+    // `x-amz-copy-source-if-match` (aws-cli sends the source's ETag on every part): PRESERVE the source's own ETag is
+    // authorized; DENY another is 412 against the version pinned, before any transfer
+    let with_if_match = |etag: &str| {
+        signed_query_at(
+            "PUT",
+            NAME,
+            "/own/dst",
+            "partNumber=1&uploadId=up_0123456789abcdefghjkmnpqrs",
+            &[
+                ("content-length", "0"),
+                ("x-amz-copy-source", "/own/src"),
+                ("x-amz-copy-source-range", "bytes=0-4"),
+                ("x-amz-copy-source-if-match", etag),
+            ],
+            OWNER_KEY,
+            SECRET,
+            0,
+        )
+    };
+    let (a, _) = one(
+        "p-part-copy-if",
+        world().serving_plan(),
+        with_if_match(double::PLAN_ETAG),
+    );
+    assert_authorized(&a, "the source's own ETag");
+    let (a, _) = one(
+        "p-part-copy-if-412",
+        world().serving_plan(),
+        with_if_match("\"0123456789abcdef0123456789abcdee\""),
+    );
+    assert_refused(&a, 412, "PreconditionFailed", "another ETag");
+    assert_eq!(a.code, nv_stx_errors::io::IO_PRECONDITION_FAILED);
 }
 
 /// CopyObject's source counts only when signed (XO, #818; SEAM-07 INV-S3-02). DENY: a validly signed copy whose

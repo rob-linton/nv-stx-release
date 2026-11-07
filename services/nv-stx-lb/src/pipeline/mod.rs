@@ -112,7 +112,9 @@ pub(crate) use endpoint::EndpointDirectory;
 /// GetBucketVersioning likewise (WP-D3-02): HeadBucket's checks and authorization (`s3:GetBucketVersioning`), then
 /// answered unversioned, as every bucket is with no versioning provider (operator directive, 3 November 2026);
 /// PutBucketVersioning stays 501 (`versioning_is_answered_unversioned_only_while_put_bucket_versioning_is_unserved`).
-pub(crate) const SERVED: [S3OperationId; 25] = [
+/// UploadPartCopy likewise (S4.6, pilot): its oracle is CP-021's `upload_part_copy_args`, and it is relayed as a GET of
+/// the source's range and an UploadPart of the bytes (`copy::part_copy`), never normalized as one operation.
+pub(crate) const SERVED: [S3OperationId; 26] = [
     S3OperationId::GetObject,
     S3OperationId::HeadObject,
     S3OperationId::GetObjectTagging,
@@ -133,6 +135,7 @@ pub(crate) const SERVED: [S3OperationId; 25] = [
     S3OperationId::ListMultipartUploads,
     S3OperationId::ListParts,
     S3OperationId::CopyObject,
+    S3OperationId::UploadPartCopy,
     S3OperationId::PutBucketPolicy,
     S3OperationId::GetBucketPolicy,
     S3OperationId::DeleteBucketPolicy,
@@ -582,6 +585,16 @@ impl<C: MonotonicClock> Pipeline<C> {
         } else {
             None
         };
+        // S4.6: UploadPartCopy's part, source form, range form and refused headers, before any lookup
+        let part_copy = if p.op() == S3OperationId::UploadPartCopy {
+            match nv_stx_cp_021_s3::adapter::upload_part_copy_args(&p) {
+                // boxed: it is held across every await of the request future, which clippy bounds
+                Ok(pc) => Some(Box::new(pc)),
+                Err(e) => return fail(e, Stage::Parse),
+            }
+        } else {
+            None
+        };
         // 4. Qualified time
         // SEAM-06 OD-LK-25: the bed producer only (dev trust domain, bed-file-identity); none: 503, never the system
         // clock
@@ -760,6 +773,31 @@ impl<C: MonotonicClock> Pipeline<C> {
                 source,
             };
             return match self.copy(c).await {
+                Ok(response) => Answer {
+                    response,
+                    head_only: target.head_only,
+                    keep_alive,
+                    stage: Stage::Served,
+                    code: AnswerCode(None),
+                    op: Some(p.op()),
+                    streamed: None,
+                },
+                Err((e, stage)) => fail(e, stage),
+            };
+        }
+        // 6b'. UploadPartCopy (S4.6): the same two decisions (source read, the upload's write), then a ranged GET and
+        // an UploadPart of its own
+        if let Some(pc) = part_copy.as_deref() {
+            let c = copy::Copy {
+                p: &p,
+                endpoint: &ep.binding,
+                ev,
+                grant: verified.grant,
+                restriction: verified.restriction.as_ref(),
+                header: &header,
+                source: &pc.source,
+            };
+            return match self.part_copy(c, pc).await {
                 Ok(response) => Answer {
                     response,
                     head_only: target.head_only,
