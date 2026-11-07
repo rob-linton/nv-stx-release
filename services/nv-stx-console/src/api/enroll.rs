@@ -24,8 +24,9 @@
 //! - `GET /v1/system/registered-devices`, `…/{node_id}` (console session): the registry.
 //!
 //! The create carries §3.4.2's PKCS#10 `csr_der_b64`, checked by `nv_stx_identity::cert::verify_enrollment_csr`
-//! (SEAM-13 §3.6 `csr` row); `device_hint` and `agent` are bounded but not yet stored or shown. Not yet: cancel,
-//! `slow_down`, the per-source and lookup budgets, create idempotency by `request_id`, `If-Match` and
+//! (SEAM-13 §3.6 `csr` row); `device_hint` and `agent` are bounded but not yet stored or shown. A pending poll inside the
+//! interval is `CON_AUTHORIZATION_SLOW_DOWN` (+5 s each; the third expires it). Not yet: cancel, the per-source and
+//! lookup budgets, create idempotency by `request_id`, `If-Match` and
 //! `Idempotency-Key` on approve and deny, `con.*` audit. Expiry and the credential's validity read the system clock
 //! (no SEAM-06 trusted time yet).
 
@@ -47,7 +48,9 @@ use nv_stx_types::id::{DeviceAuthorizationId, NodeId};
 use serde::{Deserialize, Serialize};
 
 use super::{Answer, Console, entropy};
-use crate::store::{AuthState, DeviceAuthorization, Enrollment, Rec, RegisteredDevice, TxnError};
+use crate::store::{
+    AuthState, DeviceAuthorization, Enrollment, Rec, RegisteredDevice, TxnError, role_name,
+};
 
 /// The ceremony's collection.
 pub(crate) const DEVICE_AUTHORIZATIONS_PATH: &str = "/v1/system/device-authorizations";
@@ -67,6 +70,16 @@ const PENDING_PER_NODE: usize = 3;
 const PENDING_PER_CONSOLE: usize = 1024;
 /// §3.4.6: three failed approvals expire the authorization.
 const MAX_FAILED_APPROVALS: u32 = 3;
+/// §3.4.6: the `slow_down` answer that expires the authorization.
+const MAX_SLOW_DOWNS: u32 = 3;
+
+/// Whether a redeem of `a` at `now` (Unix ms) comes before the interval: `INTERVAL_S` plus 5 s per `slow_down` so far,
+/// from the previous redeem with a valid proof (never before the first).
+fn too_soon(a: &DeviceAuthorization, now: u64) -> bool {
+    let interval_s = INTERVAL_S.saturating_add(a.slow_downs.saturating_mul(5));
+    a.last_poll_unix_ms != 0
+        && now.saturating_sub(a.last_poll_unix_ms) < u64::from(interval_s).saturating_mul(1000)
+}
 /// §3.4.2: at most 16 requested action groups.
 const MAX_ACTIONS: usize = 16;
 /// The user-code alphabet (RFC 8628 §6.1 style, §3.4.2).
@@ -442,7 +455,7 @@ impl Console {
         Some(RedeemResponse {
             console_id: self.store.identity().console_id.to_text(),
             console_identity: self.console_identity(),
-            console_role: "pdk",
+            console_role: role_name(self.store.identity().role),
             binding_generation: d.binding_generation,
             credential_generation: d.credential_generation,
             delegation_revision: d.delegation_revision,
@@ -552,6 +565,8 @@ pub(crate) async fn create(body: &[u8], console: &Arc<Console>) -> Answer {
         approved_by: None,
         failed_approvals: 0,
         last_poll_seq: 0,
+        last_poll_unix_ms: 0,
+        slow_downs: 0,
         redeemed_unix_ms: None,
     };
     let c = Arc::clone(console);
@@ -618,7 +633,7 @@ pub(crate) async fn create(body: &[u8], console: &Arc<Console>) -> Answer {
             device_code: b64(&device_code, true),
             console_id: console.store.identity().console_id.to_text(),
             console_identity: console.console_identity(),
-            console_role: "pdk",
+            console_role: role_name(console.store.identity().role),
             binding_generation: g,
         },
     )
@@ -909,14 +924,38 @@ pub(crate) async fn redeem(dz: &str, body: &[u8], console: &Arc<Console>) -> Ans
             }
             let polled = DeviceAuthorization {
                 last_poll_seq: req.poll_seq,
+                last_poll_unix_ms: now,
                 ..a.clone()
             };
             match live_state(a, now) {
+                // §3.4.6: a pending poll inside the interval (5 s, plus 5 s per slow_down so far) is slow_down, and the
+                // third expires the authorization. Counted only after the device_code and the MK proof, so nobody but
+                // the card can spend its slow_downs
+                AuthState::Pending if too_soon(a, now) => {
+                    let slow_downs = a.slow_downs.saturating_add(1);
+                    let (state, answer) = if slow_downs >= MAX_SLOW_DOWNS {
+                        (AuthState::Expired, con::CON_AUTHORIZATION_EXPIRED)
+                    } else {
+                        (AuthState::Pending, con::CON_AUTHORIZATION_SLOW_DOWN)
+                    };
+                    Ok((
+                        vec![Rec::Authorization(DeviceAuthorization {
+                            state,
+                            slow_downs,
+                            ..polled
+                        })],
+                        Err(answer),
+                    ))
+                }
                 AuthState::Pending => Ok((
                     vec![Rec::Authorization(polled)],
                     Err(con::CON_AUTHORIZATION_PENDING),
                 )),
-                AuthState::Denied => Err(con::CON_AUTHORIZATION_DENIED),
+                // the poll_seq is kept, as for every other state, so a replayed denied poll is CON_REPLAY_REJECTED
+                AuthState::Denied => Ok((
+                    vec![Rec::Authorization(polled)],
+                    Err(con::CON_AUTHORIZATION_DENIED),
+                )),
                 AuthState::Expired | AuthState::Cancelled => Ok((
                     vec![Rec::Authorization(DeviceAuthorization {
                         state: AuthState::Expired,

@@ -56,6 +56,14 @@ pub(crate) struct DeviceAuthorization {
     pub(crate) failed_approvals: u32,
     /// The highest redeem `poll_seq` accepted.
     pub(crate) last_poll_seq: u64,
+    /// When the last redeem with a valid proof arrived, Unix milliseconds; 0 before the first (and in a record written
+    /// before slow_down existed).
+    #[serde(default)]
+    pub(crate) last_poll_unix_ms: u64,
+    /// The `slow_down` answers so far: each adds 5 s to the interval and the third expires the authorization
+    /// (SEAM-23 §3.4.6).
+    #[serde(default)]
+    pub(crate) slow_downs: u32,
     /// When it was redeemed, Unix milliseconds.
     pub(crate) redeemed_unix_ms: Option<u64>,
 }
