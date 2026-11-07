@@ -143,6 +143,8 @@ pub(crate) struct Double {
     pub(crate) namespace_owner: Option<Option<[u8; 16]>>,
     /// `ResolveRead` answers [`resolved_plan`] (a released 5-byte version); otherwise the availability failure.
     pub(crate) serves_plan: bool,
+    /// With `serves_plan`: the `ResolveRead` calls (0-based, over the whole run) refused with a code instead.
+    pub(crate) resolve_refusals: Vec<(usize, ErrorCode)>,
     /// `ListObjects` answers one object ([`LIST_ENTRY_KEY`]) instead of an empty page.
     pub(crate) list_entry: bool,
     /// (WP-D3-02 task 7) What the first `ListObjects` calls answer, in order; the later ones answer as `list_entry` says.
@@ -383,6 +385,7 @@ impl Double {
             resolve_codes: Mutex::new(Vec::new()),
             namespace_owner: None,
             serves_plan: false,
+            resolve_refusals: Vec::new(),
             list_entry: false,
             list_script: Mutex::new(Vec::new()),
             list_requests: Mutex::new(Vec::new()),
@@ -460,7 +463,21 @@ impl Double {
             LIST_BUCKETS => self.list_buckets(namespace, body),
             LIST_UPLOADS => uploads_page(body),
             LIST_PARTS => parts_page(body),
-            RESOLVE_READ if self.serves_plan => resolved_plan(body),
+            // the nth ResolveRead (0-based) of a plan-serving double refused (a guard that moved since the decision)
+            RESOLVE_READ if self.serves_plan => {
+                let n = self
+                    .seen
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|(m, _)| *m == RESOLVE_READ)
+                    .count()
+                    - 1;
+                match self.resolve_refusals.iter().find(|(i, _)| *i == n) {
+                    Some((_, c)) => refusal(RESOLVE_READ, *c),
+                    None => resolved_plan(body),
+                }
+            }
             LOOKUP_CREDENTIAL => self.lookup(namespace, body),
             READ_POLICY_STATE => self.policy(namespace, body, policy_index - 1),
             // the double holds no objects and serves no read plan: its ResolveRead answers a queued refusal, else the

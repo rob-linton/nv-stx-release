@@ -424,8 +424,15 @@ impl<C: MonotonicClock> Pipeline<C> {
         let resolve = Self::resolve_request(r, scope, key_bytes);
         let plan = self.meta.resolve_read(eh, &resolve).await.map_err(|e| {
             tracing::debug!(class = e.class(), "ResolveRead refused");
+            let c = e.resolve_code();
+            // SEAM-14 INV-AUZ-29: the decision's generation or a guard moved since it was read, so a cached answer for
+            // this credential and bucket is dropped, and the request is refused (never served on the old answer)
+            if c == auz::AUZ_POLICY_CHANGED {
+                self.policy_cache
+                    .evict(&r.ev.credential, &r.decided.bucket.bucket);
+            }
             // (#735 follow-up) a missing key is NoSuchKey 404, never a 500: SEAM-03 §3.16 item (f)'s miss code
-            code(e.resolve_code())
+            code(c)
         })?;
         if plan.kind == VersionKind::DeleteMarker {
             // SEAM-05 INV-IO-28: a current delete marker has no bytes to pin; NoSuchKey (SEAM-07 §3.19)

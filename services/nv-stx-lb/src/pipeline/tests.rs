@@ -245,6 +245,7 @@ fn pipeline(
         endpoints: dir,
         clock: clock.then(|| BedClock::admit("dev-bed", node()).expect("the bed clock")),
         meta: MetaClient::new(client),
+        policy_cache: authz::PolicyCache::default(),
         keys: LbSigningKeyProvider::new(authn::CacheOnly, BoottimeClock),
         config_generation: NonZeroU64::new(3).unwrap(),
         cluster: nv_stx_types::id::ClusterId::from_bytes([0x5C; 16]).unwrap(),
@@ -2140,6 +2141,191 @@ fn ct_s3_50_head_a_non_owner_is_denied_and_the_owner_is_authorized() {
     let (a, d) = one("p-head-owner-ok", world().serving_plan(), own);
     assert_head_served(&a, "PRESERVE the owner's HEAD");
     assert_eq!(d.calls(double::RESOLVE_READ), 1, "one ResolveRead");
+}
+
+/// D37 policy cache, PRESERVE: repeated GetObject/HeadObject decisions reuse read #2's answer. Three owner HEADs on
+/// one pipeline are all served with the first request's two `ReadPolicyState` calls only, each still through its own
+/// ResolveRead (the recheck). Tenancy: another principal's HEAD of the same bucket never sees that answer: it makes
+/// its own reads and is denied.
+#[test]
+fn policy_cache_serves_repeated_heads_from_one_read_and_never_another_principal() {
+    let own = || signed("HEAD", "/own/k", &[]);
+    let other = signed_at("HEAD", NAME, "/own/k", &[], OTHER_KEY, OTHER_SECRET, 0);
+    let (a, d) = answers(
+        "p-policy-cache-hit",
+        world().serving_plan(),
+        directory(NAME),
+        true,
+        vec![(NAME, own()), (NAME, own()), (NAME, own()), (NAME, other)],
+    );
+    for (i, x) in a.iter().take(3).enumerate() {
+        assert_head_served(x, &format!("PRESERVE owner HEAD {i}"));
+    }
+    assert_eq!(
+        (a[3].response.status, a[3].code, a[3].head_only),
+        (403, auz::AUZ_DENIED.into(), true),
+        "DENY the other principal's HEAD"
+    );
+    assert_eq!(
+        d.calls(double::READ_POLICY_STATE),
+        4,
+        "the owner's two reads once, the other principal's two"
+    );
+    assert_eq!(
+        d.calls(double::RESOLVE_READ),
+        3,
+        "every served HEAD resolved"
+    );
+}
+
+/// D37 policy cache, DENY: a decision from a cached answer whose ResolveRead finds a guard or the policy generation
+/// moved is never served on that answer. It is decided once more on a fresh read, and that decision refuses: the
+/// bucket's owner changed, so the owner's second HEAD is 403, with no second ResolveRead.
+#[test]
+fn policy_cache_moved_policy_is_redecided_and_the_fresh_decision_refuses() {
+    let own = || signed("HEAD", "/own/k", &[]);
+    let mut d = world().serving_plan();
+    d.resolve_refusals = vec![(1, auz::AUZ_POLICY_CHANGED)];
+    // the re-decision's read #2 (the 4th ReadPolicyState) answers the bucket owned by another principal
+    d.tweaks = vec![(3, double::Tweak::Owner(OTHER))];
+    let (a, d) = answers(
+        "p-policy-cache-moved-deny",
+        d,
+        directory(NAME),
+        true,
+        vec![(NAME, own()), (NAME, own())],
+    );
+    assert_head_served(&a[0], "PRESERVE the first HEAD");
+    assert_eq!(
+        (a[1].response.status, a[1].code, a[1].head_only),
+        (403, auz::AUZ_DENIED.into(), true),
+        "DENY: the fresh decision refuses"
+    );
+    assert_eq!(
+        d.calls(double::READ_POLICY_STATE),
+        4,
+        "two reads, none for the cached decision, two for the re-decision"
+    );
+    assert_eq!(
+        d.calls(double::RESOLVE_READ),
+        2,
+        "the refused re-decision never resolves"
+    );
+}
+
+/// D37 policy cache, a refusal from a cached answer is never final. The first HEAD's read answers the bucket owned by
+/// another principal: DENY, 403. The policy then moves back to the owner: the second HEAD's cached answer still
+/// refuses, so the slot is dropped and the fresh decision serves it (PRESERVE); the third HEAD is served from that
+/// fresh answer with no further read.
+#[test]
+fn policy_cache_refusal_from_a_cached_answer_is_decided_again_on_a_fresh_read() {
+    let own = || signed("HEAD", "/own/k", &[]);
+    let mut d = world().serving_plan();
+    d.tweaks = vec![(1, double::Tweak::Owner(OTHER))];
+    let (a, d) = answers(
+        "p-policy-cache-refusal-redecided",
+        d,
+        directory(NAME),
+        true,
+        vec![(NAME, own()), (NAME, own()), (NAME, own())],
+    );
+    assert_eq!(
+        (a[0].response.status, a[0].code, a[0].head_only),
+        (403, auz::AUZ_DENIED.into(), true),
+        "DENY the HEAD decided while another principal owned the bucket"
+    );
+    assert_head_served(&a[1], "PRESERVE: the fresh decision allows");
+    assert_head_served(&a[2], "PRESERVE: served from the fresh answer");
+    assert_eq!(
+        d.calls(double::READ_POLICY_STATE),
+        4,
+        "two reads for the refused HEAD, two for the second HEAD's fresh decision, none for the third"
+    );
+    assert_eq!(
+        d.calls(double::RESOLVE_READ),
+        2,
+        "only the served HEADs resolved"
+    );
+}
+
+/// D37 policy cache, PRESERVE after a change: a cached decision whose ResolveRead finds the policy moved, but whose
+/// fresh decision still allows, is served (never a 503 for a change that does not concern it), and the fresh answer
+/// is kept: the third HEAD is served from it with no further read.
+#[test]
+fn policy_cache_moved_but_still_allowed_is_served_after_the_redecision() {
+    let own = || signed("HEAD", "/own/k", &[]);
+    let mut d = world().serving_plan();
+    d.resolve_refusals = vec![(1, auz::AUZ_POLICY_CHANGED)];
+    let (a, d) = answers(
+        "p-policy-cache-moved-allow",
+        d,
+        directory(NAME),
+        true,
+        vec![(NAME, own()), (NAME, own()), (NAME, own())],
+    );
+    for (i, x) in a.iter().enumerate() {
+        assert_head_served(x, &format!("PRESERVE HEAD {i}"));
+    }
+    assert_eq!(
+        d.calls(double::READ_POLICY_STATE),
+        4,
+        "two reads, two for the re-decision, none for the third HEAD"
+    );
+    assert_eq!(
+        d.calls(double::RESOLVE_READ),
+        4,
+        "the second HEAD resolved twice (refused, then on its fresh decision)"
+    );
+}
+
+/// The cache's own rules: an answer older than [`authz::POLICY_CACHE_TTL`] is never used; another credential
+/// generation, endpoint generation or bucket name is another slot; an answer without a bucket is never kept.
+#[test]
+fn policy_cache_ages_out_and_keys_on_every_read_input() {
+    use nv_stx_metadata::lb_adapter::wire;
+    let req = wire::decode_read_policy_state(&double::md_golden("read-policy-state")).unwrap();
+    let answer =
+        wire::decode_policy_state_answer(&double::md_golden("policy-state-answer-owners"), &req)
+            .unwrap();
+    let cred = [0x0Cu8; 16];
+    let slot = |ep_gen: u64, cred_gen: u64, bucket: &[u8]| -> authz::SlotKey {
+        ([0x0E; 16], ep_gen, cred, cred_gen, bucket.to_vec())
+    };
+    let c = authz::PolicyCache::default();
+    let t0 = Instant::now();
+    c.put(slot(1, 1, b"own"), b"k", &answer, t0);
+    assert_eq!(
+        c.get(&slot(1, 1, b"own"), b"k", t0),
+        Some(answer.clone()),
+        "PRESERVE a fresh answer"
+    );
+    assert_eq!(
+        c.get(&slot(1, 1, b"own"), b"k", t0 + authz::POLICY_CACHE_TTL),
+        None,
+        "DENY an aged answer"
+    );
+    c.put(slot(1, 1, b"own"), b"k", &answer, t0);
+    for (what, other) in [
+        ("another bucket name", slot(1, 1, b"other")),
+        ("another credential generation", slot(1, 2, b"own")),
+        ("another endpoint generation", slot(2, 1, b"own")),
+    ] {
+        assert_eq!(c.get(&other, b"k", t0), None, "{what}");
+    }
+    let bucket = answer.bucket.as_ref().unwrap().bucket;
+    c.evict(
+        &nv_stx_types::id::CredentialId::from_bytes(cred).unwrap(),
+        &bucket,
+    );
+    assert_eq!(c.get(&slot(1, 1, b"own"), b"k", t0), None, "evicted");
+    let mut absent = answer;
+    absent.bucket = None;
+    c.put(slot(1, 1, b"own"), b"k", &absent, t0);
+    assert_eq!(
+        c.get(&slot(1, 1, b"own"), b"k", t0),
+        None,
+        "no bucket, never kept"
+    );
 }
 
 /// A HEAD served from the double's plan: 200, head-only, the golden version's length and the stored ETag.
