@@ -2309,6 +2309,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "nv-stx-cuobject-rdma"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "nv-stx-transport",
+ "tracing",
+]
+
+[[package]]
 name = "nv-stx-dcbor"
 version = "0.1.0"
 dependencies = [
@@ -2519,6 +2528,7 @@ dependencies = [
  "nv-stx-cp-015-nvidia-transport",
  "nv-stx-cp-018-authz",
  "nv-stx-cp-021-s3",
+ "nv-stx-cuobject-rdma",
  "nv-stx-dcbor",
  "nv-stx-errors",
  "nv-stx-extension",

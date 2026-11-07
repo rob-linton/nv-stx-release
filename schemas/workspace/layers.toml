@@ -27,6 +27,7 @@ L5  = ["nv-stx-cp-005-backup", "nv-stx-cp-006-telemetry-export", "nv-stx-cp-009-
        "nv-stx-cp-014-xfs-store", "nv-stx-cp-015-nvidia-transport", "nv-stx-cp-016-repair", "nv-stx-cp-017-gc",
        "nv-stx-cp-018-authz", "nv-stx-cp-019-tikv-metadata", "nv-stx-cp-020-rack-telemetry", "nv-stx-cp-021-s3",
        "nv-stx-cp-022-kms-adapters", "nv-stx-cp-023-admin", "nv-stx-authn-reference", "nv-stx-fabric-transport",
+       "nv-stx-cuobject-rdma",   # cuObject direct-client RDMA over dlopened verbs, no CP number (XO ruling (b), 7 Nov 2026)
        "nv-stx-attest-tpm", "nv-stx-attest-bf3"]   # attestation providers, no CP number (0.50; SEAM-16 §3.19.6)
 L5p = ["nv-stx-plugin-sdk", "nv-stx-plugin-sdk-rt", "nv-stx-plugin-sdk-macros"]
 L6  = ["nv-stx-cp-001-notifications", "nv-stx-cp-002-inventory", "nv-stx-cp-003-bulk-jobs",
@@ -176,7 +177,8 @@ allowed-literals = [
                    "nv-stx-topology", "nv-stx-metadata", "nv-stx-locks", "nv-stx-admission", "nv-stx-kms-client",
                    "nv-stx-billing", "nv-stx-telemetry", "nv-stx-config", "nv-stx-types", "nv-stx-errors",
                    "nv-stx-cp-021-s3", "nv-stx-cp-018-authz", "nv-stx-cp-013-placement", "nv-stx-cp-015-nvidia-transport",
-                   "nv-stx-fabric-transport"]   # only under the off-by-default feature provider-fabric (SEAM-01 §3.6)
+                   "nv-stx-fabric-transport",   # only under the off-by-default feature provider-fabric (SEAM-01 §3.6)
+                   "nv-stx-cuobject-rdma"]      # only under the off-by-default feature provider-cuobject-rdma
 "nv-stx-storage" = ["nv-stx-runtime", "nv-stx-kernel", "nv-stx-object-io", "nv-stx-extension", "nv-stx-extension-api",
                    "nv-stx-rpc", "nv-stx-mgmt-api", "nv-stx-transport", "nv-stx-metadata", "nv-stx-encoded-store",
                    "nv-stx-locks", "nv-stx-topology", "nv-stx-admission", "nv-stx-kms-client", "nv-stx-backup",
@@ -218,14 +220,15 @@ rule = "INV-WS-08"
 from = ["nv-stx-kernel", "nv-stx-kernel-buffers"]   # 0.69: the broker crate is bound by every kernel rule
 to = ["nv-stx-cp-*", "nv-stx-authn-reference", "tikv-client", "hyper", "http", "quick-xml", "xml-rs", "roxmltree",
       "nv-stx-nvidia", "nv-stx-nvidia-sys", "nv-stx-fabric", "nv-stx-fabric-sys", "nv-stx-fabric-transport",
-      "nv-stx-object-io", "nv-stx-extension"]
+      "nv-stx-cuobject-rdma", "nv-stx-object-io", "nv-stx-extension"]
 transitive = true
 
 [[forbidden]]
 rule = "INV-WS-09"
 from = ["nv-stx-agent", "nv-stxctl"]
 to = ["nv-stx-cp-*", "nv-stx-authn-reference", "nv-stx-nvidia", "nv-stx-nvidia-sys", "nv-stx-fabric", "nv-stx-fabric-sys",
-      "nv-stx-fabric-transport", "nv-stx-kms-core", "tikv-client", "nv-stx-object-io", "nv-stx-extension",
+      "nv-stx-fabric-transport", "nv-stx-cuobject-rdma", "nv-stx-kms-core", "tikv-client", "nv-stx-object-io",
+      "nv-stx-extension",
       "nv-stx-attest-*"]   # (0.50) the attestation providers, linked only by nv-stx-verifier (SEAM-16 §3.19.6)
 transitive = true
 
@@ -284,7 +287,7 @@ to = ["tss-esapi*", "tpm2-*", "tss2-*", "ibverbs*", "rdma-*", "rdmacm*", "libfab
       "cuda-*", "cust", "cust_core", "cust_raw", "doca-*", "nixl*", "cuobj*", "nvidia-*",
       "reed-solomon*", "reed_solomon*", "isa-l*", "isal*", "gf-*", "gf256*", "galois*", "leopard-*", "erasure-*",
       "nv-stx-nvidia", "nv-stx-nvidia-sys", "nv-stx-fabric", "nv-stx-fabric-sys", "nv-stx-fabric-transport",
-      "nv-stx-cp-*", "nv-stx-authn-reference", "nv-stx-attest-*"]   # (0.50) attestation providers: verifier only
+      "nv-stx-cuobject-rdma", "nv-stx-cp-*", "nv-stx-authn-reference", "nv-stx-attest-*"]   # (0.50) attestation providers: verifier only
 transitive = true
 
 [[forbidden]]

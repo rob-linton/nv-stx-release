@@ -616,6 +616,9 @@ struct FrontInputs {
     clock: pipeline::BedClock,
     config_generation: core::num::NonZeroU64,
     cluster: nv_stx_types::id::ClusterId,
+    /// RDMA R2: the cuObject direct-client provider, when the config names its device (dev-only); `None` keeps the
+    /// 501 for a GET with an `x-amz-rdma-token`.
+    direct: Option<std::sync::Arc<dyn nv_stx_transport::cuobject::DirectClientWriter>>,
 }
 
 #[cfg(all(feature = "provider-cp-021", feature = "bed-file-identity"))]
@@ -667,7 +670,7 @@ impl FrontInputs {
             config_generation: self.config_generation,
             cluster: self.cluster,
             exec: Some(exec),
-            direct: None,
+            direct: self.direct,
             stage: pipeline::stage::LbStage {
                 meters,
                 _spool: spool,
@@ -735,6 +738,7 @@ fn front_end_inputs(
         nv_stx_types::ArtifactDigest(cfg.release),
         core::num::NonZeroU64::MIN,
     );
+    let (adapter, direct) = cuobject_provider(cfg, adapter)?;
     Ok(FrontInputs {
         adapter,
         endpoints,
@@ -742,7 +746,38 @@ fn front_end_inputs(
         clock,
         config_generation,
         cluster,
+        direct,
     })
+}
+
+/// The adapter's cuObject flag and the provider it relays through (RDMA R2, dev-only): both only when the config's
+/// `cuobject` table names a device, which opens before anything is served (a device that does not open is exit 78).
+#[cfg(all(feature = "provider-cp-021", feature = "bed-file-identity"))]
+fn cuobject_provider(
+    cfg: &config::LbConfig,
+    adapter: nv_stx_cp_021_s3::adapter::Cp021Adapter,
+) -> Result<
+    (
+        nv_stx_cp_021_s3::adapter::Cp021Adapter,
+        Option<std::sync::Arc<dyn nv_stx_transport::cuobject::DirectClientWriter>>,
+    ),
+    config::LbConfigError,
+> {
+    #[cfg(feature = "provider-cuobject-rdma")]
+    if let Some(c) = &cfg.cuobject {
+        let p = nv_stx_cuobject_rdma::CuObjectRdma::open(c.clone()).map_err(|e| {
+            tracing::error!(error = %e, device = %c.device, "cuobject-rdma: the provider did not open");
+            config::field("cuobject.device", "the RDMA device did not open")
+        })?;
+        tracing::warn!(
+            device = %c.device,
+            "cuobject-rdma: GET with x-amz-rdma-token admitted (DEVELOPMENT-ONLY, not M0-qualified)"
+        );
+        return Ok((adapter.with_cuobject_get(), Some(std::sync::Arc::new(p))));
+    }
+    #[cfg(not(feature = "provider-cuobject-rdma"))]
+    let _ = cfg;
+    Ok((adapter, None))
 }
 
 /// The META-only sessions: how many beside a pool, and where a re-established session goes.

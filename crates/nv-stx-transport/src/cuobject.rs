@@ -129,8 +129,16 @@ pub type WriteFuture = Pin<Box<dyn Future<Output = Result<(), DirectError>> + Se
 
 /// A provider that writes bytes into a client's registered region (GET by RDMA_WRITE). Implemented only outside the
 /// core; the core calls it only after [`Descriptor::holds`] passed for the write.
+///
+/// The drop fence (SEAM-16 OD-EXT-39, default (a); the XO's M3 contract of 7 November 2026): the core may drop a
+/// [`WriteFuture`] before it resolves (a body timeout, a client gone). A dropped future fences before its drop
+/// returns: no byte of its write lands in the client's region after the drop returns. A write not yet posted is
+/// cancelled and never posted. A posted write makes the drop block until its completion is reaped, or until the
+/// provider has quiesced the path (the queue pair destroyed, the source region deregistered). The core treats a
+/// dropped write as failed, never as written, and never answers the request over another transport after it.
 pub trait DirectClientWriter: Send + Sync + 'static {
-    /// Writes `bytes` at `offset` into the region `region` names; resolves once the write completed.
+    /// Writes `bytes` at `offset` into the region `region` names; resolves once the write completed (its bytes are
+    /// in the client's region), or with the reason it did not.
     fn write(&self, region: &Descriptor, offset: u64, bytes: Vec<u8>) -> WriteFuture;
 }
 

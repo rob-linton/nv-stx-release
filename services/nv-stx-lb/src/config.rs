@@ -53,6 +53,22 @@ pub(crate) struct Values {
     #[cfg(all(feature = "bed-file-identity", feature = "provider-cp-018"))]
     #[serde(default)]
     authz: Option<Authz>,
+    /// RDMA R2 (bed only, with the cuObject provider linked; DEVELOPMENT-ONLY): the RDMA device the lb answers a GET
+    /// with an `x-amz-rdma-token` through. Absent: no provider is opened, and such a GET stays 501.
+    #[cfg(all(feature = "bed-file-identity", feature = "provider-cuobject-rdma"))]
+    #[serde(default)]
+    cuobject: Option<CuObject>,
+}
+
+/// RDMA R2: `cuobject.device` (the RDMA device name, 1-64 bytes), `cuobject.port` (1-255) and `cuobject.gid_index`
+/// (the local GID, the IPv4-mapped RoCEv2 GID of the interface clients reach).
+#[cfg(all(feature = "bed-file-identity", feature = "provider-cuobject-rdma"))]
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CuObject {
+    device: String,
+    port: u8,
+    gid_index: u8,
 }
 
 /// WP-D0-17 task 1: `authz.cp018_provider`, the SEAM-02 `ProviderRef` (DM-CBE, 64 bytes as 128 lowercase hex digits,
@@ -169,6 +185,9 @@ pub(crate) struct LbConfig {
     /// WP-D0-17 task 1: the provider release the linked CP-018 answers to (`authz.cp018_provider`), if any.
     #[cfg(all(feature = "bed-file-identity", feature = "provider-cp-018"))]
     pub(crate) cp018_provider: Option<nv_stx_types::profile::ProviderRef>,
+    /// RDMA R2: the cuObject provider's device (`cuobject`), if any.
+    #[cfg(all(feature = "bed-file-identity", feature = "provider-cuobject-rdma"))]
+    pub(crate) cuobject: Option<nv_stx_cuobject_rdma::Config>,
     /// The effective-config generation.
     pub(crate) generation: u64,
     /// The effective config's `release`: the SHA-256 of the role release whose schema validated it (SEAM-19 §3.10).
@@ -436,6 +455,19 @@ pub(crate) fn parse_with(bytes: &[u8], uids: UidView) -> Result<LbConfig, LbConf
             "must be a ProviderRef: 128 lowercase hex digits, no all-zero ID",
         ))?),
     };
+    #[cfg(all(feature = "bed-file-identity", feature = "provider-cuobject-rdma"))]
+    let cuobject = match v.cuobject {
+        None => None,
+        Some(c) if c.device.is_empty() || c.device.len() > 64 => {
+            return Err(field("cuobject.device", "must be 1-64 bytes"));
+        }
+        Some(c) if c.port == 0 => return Err(field("cuobject.port", "must be 1-255")),
+        Some(c) => Some(nv_stx_cuobject_rdma::Config::new(
+            c.device,
+            c.port,
+            c.gid_index,
+        )),
+    };
     Ok(LbConfig {
         frontend: PlaneBinding {
             plane: NetworkPlane::Frontend,
@@ -460,6 +492,8 @@ pub(crate) fn parse_with(bytes: &[u8], uids: UidView) -> Result<LbConfig, LbConf
         exec_sessions,
         #[cfg(all(feature = "bed-file-identity", feature = "provider-cp-018"))]
         cp018_provider,
+        #[cfg(all(feature = "bed-file-identity", feature = "provider-cuobject-rdma"))]
+        cuobject,
         generation: eff.generation,
         release: hex32(&eff.release)
             .ok_or(LbConfigError::Effective(ConfigError::Envelope("release")))?,
