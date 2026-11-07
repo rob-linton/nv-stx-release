@@ -42,7 +42,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use nv_stx_errors::{NvStxError, err, md};
-use nv_stx_metadata::authority::MdError;
+use nv_stx_metadata::authority::{MAX_SNAPSHOT_HOLD, MdError};
 use nv_stx_metadata::records::deployment_gc::{
     self as dg, GcCallOutcome, GcCoordinatorLease, InstanceRef, LeaseKind, LeaseState,
     OwnerScopeKind, ProtectedTimestampLease, RegistrationEpoch, SafePoint,
@@ -101,6 +101,9 @@ pub struct GcConfig {
     pub min_mvcc_history: Duration,
     /// How long past `expires_at` the coordinator waits before fencing a lease.
     pub grace: Duration,
+    /// Set only by [`GcConfig::for_test`]: lets a test run with `min_mvcc_history` at or below
+    /// [`MAX_SNAPSHOT_HOLD`]. Private, so outside this crate a config comes only from `default()` or `for_test`.
+    short_history_for_test: bool,
 }
 
 impl Default for GcConfig {
@@ -113,6 +116,7 @@ impl Default for GcConfig {
             cycle: Duration::from_secs(60),
             min_mvcc_history: Duration::from_secs(600),
             grace: Duration::from_secs(10),
+            short_history_for_test: false,
         }
     }
 }
@@ -130,7 +134,21 @@ impl GcConfig {
             cycle: Duration::ZERO,
             min_mvcc_history,
             grace: ttl / 3,
+            short_history_for_test: true,
         }
+    }
+
+    /// OD-MD-35: `min_mvcc_history` must exceed [`MAX_SNAPSHOT_HOLD`], so a snapshot held to its bound is never below
+    /// the safe point before its hold ends. A shorter history (a mutated public field) is refused: the broker never
+    /// registers and the coordinator never advances.
+    ///
+    /// # Errors
+    /// The reason, when the history is at or below the hold bound outside [`GcConfig::for_test`].
+    pub fn check(&self) -> Result<(), &'static str> {
+        if !self.short_history_for_test && self.min_mvcc_history <= MAX_SNAPSHOT_HOLD {
+            return Err("min_mvcc_history is not above MAX_SNAPSHOT_HOLD (OD-MD-35)");
+        }
+        Ok(())
     }
 
     /// A holder stops using a lease this long after its last successful renewal was sent: TTL − 10 s at the
@@ -294,6 +312,11 @@ impl BrokerLease {
     /// # Errors
     /// `ERR_INTERNAL` when the system RNG fails.
     pub fn new(cfg: GcConfig) -> Result<Arc<Self>, MdError> {
+        if let Err(why) = cfg.check() {
+            // SEAM-03 INV-MD-21 OD-MD-35: a history inside the snapshot hold bound could collect a held snapshot
+            tracing::error!(why, "cp-019: MVCC broker lease refused its configuration");
+            return Err(NvStxError::builder(err::ERR_INTERNAL).build());
+        }
         Ok(Arc::new(Self {
             active: ActiveSet::default(),
             state: Mutex::new(HolderState {
@@ -704,6 +727,8 @@ impl GcCoordinator {
 
     /// One advancement (§3.14 step 3), then the fencing of expired leases (step 4) and the GC call.
     async fn advance(&self, client: &TransactionClient, epoch: u64) -> Result<Tick, &'static str> {
+        // SEAM-03 INV-MD-20 OD-MD-35: never advance under a history inside the snapshot hold bound
+        self.cfg.check()?;
         if !self.st().valid_until.is_some_and(|t| Instant::now() < t) {
             return Err("coordinator lease not current");
         }
