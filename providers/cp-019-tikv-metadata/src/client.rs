@@ -74,6 +74,21 @@ pub enum MetaLink {
     LoopbackPlaintext,
 }
 
+impl MetaLink {
+    /// A bed tool's `--meta-link` value: `mtls` (also when absent) gives `Mtls(tls)`, `loopback-plaintext` the
+    /// plaintext link (which [`link_config`] still refuses for a non-loopback PD).
+    ///
+    /// # Errors
+    /// Any other value, named by the flag only.
+    pub fn named(name: Option<&str>, tls: MetaTls) -> Result<Self, String> {
+        match name {
+            None | Some("mtls") => Ok(Self::Mtls(tls)),
+            Some("loopback-plaintext") => Ok(Self::LoopbackPlaintext),
+            Some(_) => Err("--meta-link must be mtls or loopback-plaintext".into()),
+        }
+    }
+}
+
 /// Whether every endpoint in `pd_endpoints` (at least one) is a loopback IP address (`127.0.0.0/8`, `[::1]`).
 pub fn all_loopback(pd_endpoints: &[String]) -> bool {
     !pd_endpoints.is_empty()
