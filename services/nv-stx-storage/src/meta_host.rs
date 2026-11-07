@@ -37,6 +37,7 @@ use nv_stx_cp_019_tikv_metadata::lb_adapter::{
     AdapterPorts, EndpointDirectory, GuardStandIns, HolderDirectory, LbAdapter, PolicyStateStore,
     ServeMetaError, ServiceAssignments,
 };
+use nv_stx_cp_019_tikv_metadata::read_lease::ReadLeases;
 use nv_stx_cp_019_tikv_metadata::token_seal::TokenRootRing;
 use nv_stx_errors::{NvStxError, err};
 use nv_stx_identity::cert::{self, CertificateDer, UnixTime};
@@ -365,6 +366,19 @@ pub(crate) async fn build(
     };
     let shared = SharedBedSource::new(source);
     let cluster = shared.source().cluster();
+    // S6 B1 (q40 B): the bed's read leases, unless `NVSTX_BED_READ_LEASES=0` turns them off (the A/B's other arm). The
+    // writes of this authority revoke them in their commits either way (CP-019 `TikvTxn::apply`)
+    let store = if std::env::var("NVSTX_BED_READ_LEASES").as_deref() == Ok("0") {
+        tracing::warn!(
+            "storage: read leases are OFF (NVSTX_BED_READ_LEASES=0): every GET reads TiKV"
+        );
+        store
+    } else {
+        let leases = ReadLeases::new().map_err(|e| {
+            HostRefused::Internal(format!("read leases: no node identity ({})", e.code()))
+        })?;
+        store.with_read_leases(Arc::new(leases))
+    };
     // one PD client: the adapter and the GET engine share it
     let meta = SharedAuthority(Arc::new(store));
     tracing::info!(

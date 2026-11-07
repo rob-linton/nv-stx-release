@@ -278,6 +278,7 @@ impl ExecHost {
             SealFailpoint::from_env(),
         ));
         spawn_sealer(sealer.clone(), meta.clone(), rt.clone());
+        spawn_lease_keeper(meta.clone(), rt.clone());
         Self {
             reads: ExecReads::new(meta.clone(), source.clone()),
             meta,
@@ -412,6 +413,28 @@ impl DataSink for ExecHost {
 }
 
 /// WP-D0-11 (e) slice 2c-2: the sealer's thread, one pass every [`SEAL_TICK`] for the life of the process (bed only).
+/// S6 B1 (q40 B): the read-lease keeper's thread (populates, renewals, releases), one pass every
+/// `read_lease::KEEPER_TICK` for the life of the process, when the bed holds read leases. A failed pass only caches
+/// less; no request waits on it.
+fn spawn_lease_keeper(meta: SharedAuthority, rt: Handle) {
+    if meta.authority().read_leases().is_none() {
+        return;
+    }
+    let spawned = std::thread::Builder::new()
+        .name("nvstx-read-lease".into())
+        .spawn(move || {
+            loop {
+                std::thread::sleep(nv_stx_cp_019_tikv_metadata::read_lease::KEEPER_TICK);
+                if let Some(l) = meta.authority().read_leases() {
+                    rt.block_on(meta.authority().keep_read_leases(l));
+                }
+            }
+        });
+    if spawned.is_err() {
+        tracing::error!("exec: the read-lease keeper thread did not start; GETs read TiKV");
+    }
+}
+
 fn spawn_sealer(sealer: Arc<AuditSealer>, meta: SharedAuthority, rt: Handle) {
     let spawned = std::thread::Builder::new()
         .name("nvstx-audit-seal".into())
@@ -697,6 +720,36 @@ pub(super) fn etag_matches(stored: &[u8], tag: &[u8]) -> bool {
 
 fn no_open_pool() -> proto::ResponseEnvelope {
     code(RpcStatus::DeclinedOverload, err::ERR_DEPENDENCY_UNAVAILABLE)
+}
+
+/// S6 B1: what besides the object decides which keys a GET reads: the carried guard set's bytes, whether a generation
+/// was named, and the range as sent. Every field has a fixed width or a length prefix, so two shapes are equal only
+/// when every input is.
+fn read_shape(guards: &[u8], t: &px::ReadTarget) -> Vec<u8> {
+    fn opt(b: &mut Vec<u8>, v: Option<u64>) {
+        match v {
+            Some(v) => {
+                b.push(1);
+                b.extend_from_slice(&v.to_be_bytes());
+            }
+            None => b.push(0),
+        }
+    }
+    let mut b = Vec::with_capacity(guards.len() + 48);
+    b.extend_from_slice(
+        &u32::try_from(guards.len())
+            .unwrap_or(u32::MAX)
+            .to_be_bytes(),
+    );
+    b.extend_from_slice(guards);
+    b.push(u8::from(t.generation.is_empty()));
+    opt(&mut b, t.range.map(|r| r.start));
+    opt(&mut b, t.range.map(|r| r.end_exclusive));
+    opt(&mut b, t.range_spec.and_then(|s| s.first));
+    opt(&mut b, t.range_spec.and_then(|s| s.last));
+    opt(&mut b, t.range_spec.and_then(|s| s.suffix_len));
+    b.push(u8::from(t.range_spec.is_some()));
+    b
 }
 
 impl SessionExec {
@@ -1685,6 +1738,7 @@ impl SessionExec {
             .and_then(|b| BucketId::from_bytes(b).ok());
         let carried = PolicyGuardSet::from_cbe_slice(&d.policy_guards);
         // D37 item 2: a GET's resolve reads at its view's timestamp (one TSO for both); other kinds hold nothing
+        let shape;
         let (view, mut held) = if let Some(px::target_identity::Kind::Read(t)) = target {
             // S6.11: the GET's object records (and an unresolved GET's carried guards, re-read below) come in the view's
             // batch rounds. A cache only: everything is still read and checked after admission, under the request's
@@ -1693,6 +1747,8 @@ impl SessionExec {
             let generation = <[u8; 16]>::try_from(t.generation.as_slice())
                 .ok()
                 .and_then(|g| InternalGenerationId::from_bytes(g).ok());
+            // S6 B1: with the object, these decide which keys the GET reads (part of a read-lease entry's key)
+            shape = read_shape(&d.policy_guards, t);
             let object = key.as_ref().map(|key| ObjectPrime {
                 key,
                 generation,
@@ -1703,6 +1759,9 @@ impl SessionExec {
                 },
                 // S6.11 A: the view adds the process's read hints (ExecReads owns them)
                 hints: None,
+                // S6 B1: the view adds the process's read leases (ExecReads holds them)
+                leases: None,
+                shape: &shape,
             });
             self.view_held(scope, bucket, object)
         } else if let Some(px::target_identity::Kind::Put(_)) = target {

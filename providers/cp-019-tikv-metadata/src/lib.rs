@@ -31,6 +31,8 @@ pub mod client;
 pub mod lb_adapter;
 /// CreatePrincipal metadata: a principal mirror row and its first S3 credential in one transaction (S1.14 task 3).
 pub mod principal_admin;
+/// S6 B1 (q40 B): storage's version-head cache with lease invalidation; every writer revokes in its commit.
+pub mod read_lease;
 /// The read-only snapshot of one read, `MetadataAuthority::read_snapshot` (SEAM-03 §3.7b, 0.24; D36 X5-c2).
 pub mod read_snapshot;
 /// A record's owner-stamped stored value, for writes outside `TikvTxn` (SEAM-03 0.21).

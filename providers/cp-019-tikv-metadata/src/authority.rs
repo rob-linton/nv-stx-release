@@ -173,6 +173,34 @@ impl WriteBuffer {
         self.muts.push(m);
         Ok(())
     }
+
+    /// S6 B1: the lease rows of the buffered leased keys (one each, deduplicated), counted against the same bounds
+    /// as the writes themselves (INV-MD-08: a lease delete is one more mutation of the transaction).
+    ///
+    /// # Errors
+    /// `MD_BOUND_EXCEEDED` when the write set with its lease rows exceeds the mutation count or the byte budget.
+    fn lease_rows(&mut self) -> Result<Vec<Vec<u8>>, MdError> {
+        let mut seen = std::collections::HashSet::new();
+        let rows: Vec<Vec<u8>> = self
+            .muts
+            .iter()
+            .filter_map(|m| crate::read_lease::lease_key(&m.key))
+            .filter(|r| seen.insert(r.clone()))
+            .collect();
+        let bytes = rows.iter().try_fold(self.bytes, |b, r| {
+            b.checked_add(u64::try_from(r.len()).ok()?)
+        });
+        match bytes {
+            Some(b)
+                if self.muts.len() + rows.len() <= usize::from(self.max_mutations)
+                    && b <= u64::from(self.max_bytes) =>
+            {
+                self.bytes = b;
+                Ok(rows)
+            }
+            _ => Err(NvStxError::builder(md::MD_BOUND_EXCEEDED).build()),
+        }
+    }
 }
 
 /// BucketEncryptionProfile, BucketTransformConfig, BucketNameCatalog and BucketRecord family tags (SEAM-03 §3.4.4).
@@ -863,17 +891,70 @@ fn in_key_order(keys: &[Vec<u8>], pairs: Vec<(Vec<u8>, Vec<u8>)>) -> Vec<Option<
 }
 
 /// A read-only TiKV snapshot for the LB adapter (SEAM-03 §3.16 skeleton item (d)): reads only, at one timestamp.
+/// S6 B1: or a storage GET's leased entry (`read_lease`), the values one populate read at one timestamp, answered with
+/// no TiKV read while the lease holds; a key outside the entry fails closed and evicts it (never a value read at
+/// another timestamp: SEAM-03 INV-MD-62).
 pub struct TikvPolicySnapshot {
-    snap: tikv_client::Snapshot,
+    src: SnapSrc,
+}
+
+enum SnapSrc {
+    Tikv(Box<tikv_client::Snapshot>),
+    // built only by the bed's held GET (exec_reads)
+    #[cfg_attr(not(feature = "bed-config-source"), allow(dead_code))]
+    Leased {
+        values: std::sync::Arc<crate::read_lease::LeasedValues>,
+        leases: std::sync::Arc<crate::read_lease::ReadLeases>,
+        entry: Vec<u8>,
+    },
+}
+
+impl TikvPolicySnapshot {
+    /// S6 B1: the snapshot of a live leased entry (storage's held GET only).
+    #[cfg_attr(not(feature = "bed-config-source"), allow(dead_code))]
+    pub(crate) fn leased(
+        values: std::sync::Arc<crate::read_lease::LeasedValues>,
+        leases: std::sync::Arc<crate::read_lease::ReadLeases>,
+        entry: Vec<u8>,
+    ) -> Self {
+        Self {
+            src: SnapSrc::Leased {
+                values,
+                leases,
+                entry,
+            },
+        }
+    }
+}
+
+/// S6 B1: a leased entry was asked for a key it does not hold. The entry goes and the GET fails closed (retryable);
+/// the next GET reads TiKV.
+fn lease_gap(leases: &crate::read_lease::ReadLeases, entry: &[u8]) -> MdError {
+    leases.evict(entry);
+    tracing::warn!(
+        "cp-019: a leased GET entry lacked a key its GET read; evicted, the GET fails closed"
+    );
+    NvStxError::builder(err::ERR_NOT_AVAILABLE).build()
 }
 
 impl PolicySnapshot for TikvPolicySnapshot {
     async fn get(&mut self, key: Vec<u8>) -> Result<Option<Vec<u8>>, MdError> {
+        let snap = match &mut self.src {
+            SnapSrc::Tikv(s) => s,
+            SnapSrc::Leased {
+                values,
+                leases,
+                entry,
+            } => {
+                return values
+                    .map
+                    .get(&key)
+                    .cloned()
+                    .ok_or_else(|| lease_gap(leases, entry));
+            }
+        };
         // SEAM-03 INV-MD-19: a store failure is its class, never an empty answer
-        self.snap
-            .get(key)
-            .await
-            .map_err(|e| map_client_error(&e, None))
+        snap.get(key).await.map_err(|e| map_client_error(&e, None))
     }
 
     async fn get_many(
@@ -881,14 +962,32 @@ impl PolicySnapshot for TikvPolicySnapshot {
         keys: Vec<Vec<u8>>,
         max_value_len: usize,
     ) -> Result<Vec<Option<Vec<u8>>>, MdError> {
+        let snap = match &mut self.src {
+            SnapSrc::Tikv(s) => s,
+            SnapSrc::Leased {
+                values,
+                leases,
+                entry,
+            } => {
+                return keys
+                    .iter()
+                    .map(|k| {
+                        values
+                            .map
+                            .get(k)
+                            .cloned()
+                            .ok_or_else(|| lease_gap(leases, entry))
+                    })
+                    .collect();
+            }
+        };
         let mut out = Vec::with_capacity(keys.len());
         let mut rest = keys.as_slice();
         for n in batch_lens(&keys, max_value_len) {
             let (chunk, tail) = rest.split_at(n);
             rest = tail;
             // SEAM-03 INV-MD-19: one batch read per chunk at the snapshot's timestamp; a store failure is its class
-            let pairs: Vec<(Vec<u8>, Vec<u8>)> = self
-                .snap
+            let pairs: Vec<(Vec<u8>, Vec<u8>)> = snap
                 .batch_get(chunk.to_vec())
                 .await
                 .map_err(|e| map_client_error(&e, None))?
@@ -905,10 +1004,14 @@ impl PolicySnapshot for TikvPolicySnapshot {
         end: Vec<u8>,
         limit: u32,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, MdError> {
+        let snap = match &mut self.src {
+            SnapSrc::Tikv(s) => s,
+            // a GET reads no range; a leased entry answers none
+            SnapSrc::Leased { leases, entry, .. } => return Err(lease_gap(leases, entry)),
+        };
         // SEAM-03 INV-MD-19: a bounded forward range at the snapshot's timestamp (INV-MD-07); a store failure is its
         // class, never a short answer
-        let pairs = self
-            .snap
+        let pairs = snap
             .scan(start..end, limit)
             .await
             .map_err(|e| map_client_error(&e, None))?;
@@ -956,7 +1059,7 @@ impl TikvAuthority {
         Ok((
             version,
             TikvPolicySnapshot {
-                snap: self.client.snapshot(ts, Self::snapshot_options()),
+                src: SnapSrc::Tikv(Box::new(self.client.snapshot(ts, Self::snapshot_options()))),
             },
         ))
     }
@@ -980,6 +1083,11 @@ fn revision_of(key: &[u8], bytes: &[u8]) -> Result<u64, MdError> {
 pub struct TikvAuthority {
     client: TransactionClient,
     one_pc: OnePcGate,
+    /// S6 B1: this process's read leases (storage's bed build); `None` everywhere else, where every listed holder is
+    /// another process's, so a write that revokes one always waits.
+    leases: Option<std::sync::Arc<crate::read_lease::ReadLeases>>,
+    /// S6 B1: how long a write that revoked another process's lease waits after its commit returned.
+    lease_wait: Duration,
 }
 
 /// How long after TiKV declined a one-phase commit new transactions commit in two phases (D37; XO, 7 November 2026,
@@ -1025,7 +1133,28 @@ impl TikvAuthority {
         Self {
             client,
             one_pc: OnePcGate::default(),
+            leases: None,
+            lease_wait: crate::read_lease::WRITER_WAIT,
         }
+    }
+
+    /// S6 B1: this authority's writes evict `leases`' entries in process (and wait only for other processes' leases).
+    #[must_use]
+    pub fn with_read_leases(
+        mut self,
+        leases: std::sync::Arc<crate::read_lease::ReadLeases>,
+    ) -> Self {
+        self.leases = Some(leases);
+        self
+    }
+
+    /// S6 B1: this process's read leases, when it holds any.
+    pub fn read_leases(&self) -> Option<&std::sync::Arc<crate::read_lease::ReadLeases>> {
+        self.leases.as_ref()
+    }
+
+    pub(crate) fn client(&self) -> &TransactionClient {
+        &self.client
     }
 
     /// Connects an authority to the PD members `pd_endpoints` over the meta-plane mTLS `tls`, each request bounded by
@@ -1086,6 +1215,12 @@ pub struct TikvTxn<'a> {
     one_pc: &'a OnePcGate,
     /// D37 instrumentation: where this transaction's wall time went, logged once at commit.
     phases: Phases,
+    /// S6 B1: the lease rows of the leased keys this commit writes (locked and deleted in `apply`).
+    lease_rows: Vec<Vec<u8>>,
+    /// S6 B1: what `commit` owes those leases once the commit returned (set by `apply`).
+    revoke: Option<crate::read_lease::Revoke>,
+    leases: Option<&'a crate::read_lease::ReadLeases>,
+    lease_wait: Duration,
     _p: PhantomData<&'a ()>,
 }
 
@@ -1174,6 +1309,10 @@ impl MetadataAuthority for TikvAuthority {
                 begin_us: us_since(t),
                 ..Phases::default()
             },
+            lease_rows: Vec::new(),
+            revoke: None,
+            leases: self.leases.as_deref(),
+            lease_wait: self.lease_wait,
             _p: PhantomData,
         })
     }
@@ -1368,7 +1507,14 @@ impl TikvTxn<'_> {
         let mut keys: Vec<Vec<u8>> = Vec::with_capacity(muts.len() + self.absent.len());
         let mut seen = std::collections::HashSet::with_capacity(muts.len() + self.absent.len());
         // SEAM-03 INV-MD-16: the NoWriterLock keys join the same locking read, so the guard costs no round trip
-        for k in muts.iter().map(|m| &m.key).chain(self.absent.iter()) {
+        // S6 B1 (q40 B): every leased key's lease row joins the same locking read, so the revoke costs no round trip and
+        // reads the newest committed holders (a lock, never this transaction's start-timestamp view)
+        for k in muts
+            .iter()
+            .map(|m| &m.key)
+            .chain(self.absent.iter())
+            .chain(self.lease_rows.iter())
+        {
             if seen.insert(k.as_slice()) {
                 keys.push(k.clone());
             }
@@ -1402,7 +1548,26 @@ impl TikvTxn<'_> {
             );
             return Err(unsupported());
         }
-        let mut writes = Vec::with_capacity(muts.len());
+        let mut writes = Vec::with_capacity(muts.len() + self.lease_rows.len());
+        if !self.lease_rows.is_empty() {
+            // S6 B1 (q40 B): a holder listed on any of these rows that is not this process makes `commit` wait out its
+            // lease; every row is deleted in this commit (a populate that read before it then conflicts)
+            let me = self.leases.map(crate::read_lease::ReadLeases::node);
+            let foreign = crate::read_lease::must_wait(
+                self.lease_rows
+                    .iter()
+                    .map(|r| (r.as_slice(), stored.get(r).map(Vec::as_slice))),
+                me,
+            );
+            self.revoke = Some(crate::read_lease::Revoke {
+                written: muts
+                    .iter()
+                    .filter(|m| crate::read_lease::lease_key(&m.key).is_some())
+                    .map(|m| m.key.clone())
+                    .collect(),
+                foreign,
+            });
+        }
         for m in muts {
             let current = stored
                 .get(m.key.as_slice())
@@ -1421,6 +1586,12 @@ impl TikvTxn<'_> {
                 Op::Delete => tikv_client::transaction::Mutation::Delete(m.key.into()),
             });
         }
+        // after the write set, so its first key stays the primary lock
+        writes.extend(
+            self.lease_rows
+                .iter()
+                .map(|r| tikv_client::transaction::Mutation::Delete(r.clone().into())),
+        );
         self.txn
             .batch_mutate(writes)
             .await
@@ -1677,6 +1848,11 @@ impl GuardedTxn for TikvTxn<'_> {
         })) {
             return Err(self.abort(e).await);
         }
+        // S6 B1 (q40 B): every writer revokes the read leases of the leased keys it writes, inside this commit
+        match self.buf.lease_rows() {
+            Ok(rows) => self.lease_rows = rows,
+            Err(e) => return Err(self.abort(e).await),
+        }
         let muts = self.buf.muts.len();
         let t = Instant::now();
         if let Err(e) = self.apply().await {
@@ -1696,14 +1872,25 @@ impl GuardedTxn for TikvTxn<'_> {
                 "cp-019: TiKV declined the one-phase commit; rolled back, retried as a conflict in two phases"
             );
             let _ = self.txn.rollback().await;
+            // S6 B1: a definite non-commit still settles (every outcome, XO ruling (1)); the retry revokes again
+            if let Some(r) = self.revoke.take() {
+                crate::read_lease::settle(r, self.leases, self.lease_wait).await;
+            }
             return Err(conflict());
         }
-        match r {
+        let out = match r {
             Ok(ts) => Ok(CommitOutcome::Committed {
                 commit_ts: ts.map_or(0, |t| t.version()),
             }),
             Err(e) => Err(map_client_error(&e, commit_id.as_ref())),
+        };
+        // S6 B1 (q40 B; XO ruling (1)): after the commit returned and its locks are gone (never inside the open
+        // transaction, nv-stx5), on every outcome (an ambiguous commit may have committed, and its reconcile may then
+        // acknowledge it): this process's entries go, and another process's lease is waited out on the monotonic clock
+        if let Some(r) = self.revoke.take() {
+            crate::read_lease::settle(r, self.leases, self.lease_wait).await;
         }
+        out
     }
 
     async fn rollback(mut self) -> Result<(), MdError> {

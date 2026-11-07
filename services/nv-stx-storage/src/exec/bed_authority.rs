@@ -108,6 +108,8 @@ impl<G: GuardStandIns> ExecReads<crate::meta_host::SharedAuthority, G> {
         }
         let object = object.map(|o| ObjectPrime {
             hints: Some(&self.hints),
+            // S6 B1: the shared authority's read leases (none when the bed turned them off)
+            leases: self.store.authority().read_leases(),
             ..o
         });
         let (facts, held) = read_exec_facts_held(
