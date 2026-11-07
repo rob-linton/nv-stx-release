@@ -2277,6 +2277,70 @@ async fn whole_records_longer_than_the_read_window_read_in_verified_pieces() {
     assert_eq!(w.pool.stats().in_use, 0);
 }
 
+/// The sender's windows of one session (storage `serve.rs`): each window's wire CRC as the session derives it from the
+/// table CRCs, checked against the CRC-32C of its bytes, which is the receiver's check. DENY: one changed byte in a
+/// window fails that check against the derived CRC. Returns (derived, computed from the bytes).
+async fn wire_windows(s: &mut GetSession, window: usize) -> (usize, usize) {
+    let (mut derived, mut computed) = (0, 0);
+    while let Some(item) = s.next().await {
+        let lease = item.unwrap();
+        for (i, chunk) in lease.view().chunks(window).enumerate() {
+            let Some(crc) = s.wire_crc32c(i * window, chunk.len()) else {
+                computed += 1;
+                continue;
+            };
+            derived += 1;
+            assert_eq!(crc, nv_stx_format::crc32c::crc32c(chunk), "window {i}");
+            let mut changed = chunk.to_vec();
+            changed[chunk.len() / 2] ^= 0x10;
+            assert_ne!(
+                nv_stx_format::crc32c::crc32c(&changed),
+                crc,
+                "window {i}: a changed byte fails the receiver's check"
+            );
+        }
+    }
+    (derived, computed)
+}
+
+/// S6.9 PRESERVE: the wire CRC a session derives from the record's table CRCs is the CRC-32C of exactly the window's
+/// bytes, for every 61,440-byte window of a whole 4 MiB record read in 1 MiB pieces (17 windows and one of 4,096 bytes
+/// each, all on the block grid) and for a range ending in the record's short last block; a window off the block grid,
+/// or ending inside a block, gets none and the sender computes it. DENY: a byte changed after verification fails the
+/// receiver's window check against the derived CRC (`wire_windows`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_wire_crc_from_the_table_is_the_windows_crc_and_a_changed_byte_fails_it() {
+    let (w, ctx, _bytes, _wr) = big_world();
+    let mut s = open(&w, &ctx, &whole(b"big")).await.unwrap();
+    assert_eq!(wire_windows(&mut s, 61_440).await, (4 * 18, 0));
+    // an unaligned window size: only each piece's first window starts on the grid, and none ends on it
+    let mut s = open(&w, &ctx, &whole(b"big")).await.unwrap();
+    let (derived, computed) = wire_windows(&mut s, 61_441).await;
+    assert_eq!(derived, 0);
+    assert!(computed > 0);
+    assert_eq!(w.pool.stats().in_use, 0);
+    let w = world();
+    let ctx = context(NS_A, BUCKET);
+    let bytes = data(25_000, 4);
+    put(&w, &ctx, BUCKET, b"obj", &bytes, &Opts::default());
+    // records [0, 10000), [10000, 20000), [20000, 25000); 4 KiB blocks, record 0's last block is 1,808 bytes
+    for (a, b, want) in [
+        (4_096u64, 10_000u64, (1usize, 0usize)),
+        (5_000, 9_000, (0, 1)),
+        (10_000, 15_000, (0, 1)),
+    ] {
+        let mut s = open(
+            &w,
+            &ctx,
+            &get_req(BUCKET, b"obj", VersionSelector::Current, range(a, b)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(wire_windows(&mut s, 61_440).await, want, "[{a}, {b})");
+    }
+    assert_eq!(w.pool.stats().in_use, 0);
+}
+
 /// PRESERVE: a one-byte range inside a 4 MiB raw record reads only its covering 4 KiB block window: the store double
 /// copies one block out, not the record.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

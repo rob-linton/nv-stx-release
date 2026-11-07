@@ -953,10 +953,13 @@ impl SessionExec {
                 Some(Ok(l)) => l,
                 Some(Err(e)) => return failure(RpcStatus::Failed, &e.into_error()),
             };
-            for chunk in lease.view().chunks(window) {
+            for (i, chunk) in lease.view().chunks(window).enumerate() {
                 let len = u32::try_from(chunk.len()).unwrap_or(u32::MAX);
-                // the hardware CRC32C (crc-fast); the byte-table one in nv-stx-metadata is for value bytes only
-                let crc32c = nv_stx_format::crc32c::crc32c(chunk);
+                // S6.9: an aligned window's CRC-32C comes from the record's table CRCs the lease was verified against,
+                // with no second pass over the bytes; any other window takes the hardware CRC32C (crc-fast) of its bytes
+                let crc32c = get
+                    .wire_crc32c(i.saturating_mul(window), chunk.len())
+                    .unwrap_or_else(|| nv_stx_format::crc32c::crc32c(chunk));
                 // sent from the lease's bytes, with no copy (StreamIo::send_window)
                 if !io.send_window(seq, offset, chunk, crc32c) {
                     return code(RpcStatus::Failed, err::ERR_TRANSPORT_LOST);
