@@ -1319,3 +1319,6 @@ fn an_unreadable_key_epoch_sends_nothing() {
     // the paired ALLOW on the readable host over the same journal
     assert_eq!(post(&c, &admin, "ik_console_epoch_allow", &c.body()).0, 202);
 }
+
+/// Slice 2b: the same register path against the real `nv-stx-console serve` process.
+mod real_console_e2e;
