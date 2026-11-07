@@ -367,6 +367,86 @@ fn ct_con_41_unlisted_unknown_keys_are_ignored() {
     }
 }
 
+/// SEAM-23 owner ruling R-C1 (7 November 2026): every nested map of HELLO and HELLO_ACK (readiness, its roles, the
+/// pending operations, resume, limits) ignores an unlisted unknown key like the top level, and still refuses key 0
+/// (no critical list there) and a key that is not an unsigned integer. Each nested map has its ignore vector here and
+/// at least one refusal, so neither half can pass on the other's lines.
+#[test]
+fn ct_con_41_r_c1_nested_maps_ignore_unlisted_keys() {
+    let ignore: Vec<(String, String)> = lines("ignore")
+        .into_iter()
+        .map(|f| (f[1].to_owned(), f[2].to_owned()))
+        .collect();
+    for (msg, label) in [
+        ("hello", "readiness-unknown-key-4"),
+        ("hello", "readiness-role-unknown-key"),
+        ("hello", "pending-operation-unknown-key"),
+        ("hello", "resume-unknown-key"),
+        ("hello", "limits-unknown-key-10"),
+        ("hello", "limits-unknown-key-u64-max"),
+        ("ack", "limits-unknown-key-10"),
+    ] {
+        assert!(
+            ignore.contains(&(msg.to_owned(), label.to_owned())),
+            "{msg} {label} is an ignore vector"
+        );
+    }
+    let refused: Vec<(String, String, String)> = lines("refuse-patch")
+        .into_iter()
+        .map(|f| (f[1].to_owned(), f[2].to_owned(), f[3].to_owned()))
+        .collect();
+    for label in [
+        "readiness-key-0",
+        "readiness-text-key",
+        "readiness-role-key-0",
+        "pending-operation-negative-key",
+        "resume-key-0",
+        "limits-key-0",
+    ] {
+        assert!(
+            refused.contains(&("hello".into(), label.into(), "UnknownKey".into())),
+            "hello {label} is refused as UnknownKey"
+        );
+    }
+    // and directly: an unknown key 9 inside a role is ignored, the decoded role is the listed fields only
+    let f = lines("accept")
+        .into_iter()
+        .find(|f| f[1] == "hello" && f[2] == "minimal")
+        .expect("minimal hello");
+    let mut role = vec![
+        (u(1), DValue::Text("lb".into())),
+        (u(2), u(1)),
+        (u(9), DValue::Text("future".into())),
+    ];
+    let raw = |role: Vec<(DValue, DValue)>| {
+        let DValue::Map(mut entries) =
+            nv_stx_dcbor::decode(&unhex(f[4]), nv_stx_dcbor::MAX_CAP).expect("dcbor item")
+        else {
+            panic!("not a map")
+        };
+        entries.retain(|(k, _)| *k != u(20));
+        entries.push((
+            u(20),
+            DValue::Map(vec![
+                (u(1), DValue::Bool(true)),
+                (u(2), DValue::Bool(true)),
+                (u(3), DValue::Array(vec![DValue::Map(role)])),
+            ]),
+        ));
+        nv_stx_dcbor::encode(&DValue::Map(entries)).expect("encode")
+    };
+    let h = Hello::decode(&raw(role.clone())).expect("an unknown nested key is ignored");
+    assert_eq!(h.readiness.roles.len(), 1);
+    assert_eq!(h.readiness.roles[0].role, "lb");
+    assert_eq!(h.readiness.roles[0].state, 1);
+    role[2].0 = u(0);
+    assert_eq!(
+        Hello::decode(&raw(role)).map(|_| ()),
+        Err(BodyError::UnknownKey),
+        "key 0 in a nested map is still refused"
+    );
+}
+
 /// The `base` accept vector of `msg` with the reference's top-level edits applied through `nv-stx-dcbor` map
 /// operations (never the hello codec), re-encoded deterministically.
 fn patched(msg: &str, base: &str, patch: &str) -> Vec<u8> {

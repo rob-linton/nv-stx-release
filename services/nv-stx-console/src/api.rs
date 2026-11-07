@@ -11,7 +11,8 @@
 //! - Every other route needs the same session; a verified caller on an unknown route gets the concealed 404.
 //! - Framing: one HTTP/1.1 request per connection (ALPN `http/1.1`), the head and the body at most 16 KiB each,
 //!   `Content-Length` only; a request or handshake over [`REQUEST_DEADLINE`] is closed. At most [`MAX_CONNECTIONS`]
-//!   connections (SEAM-12 §3.21 `mgmt` row).
+//!   connections (SEAM-12 §3.21 `mgmt` row). A connection that negotiates ALPN `h2` carries the card channel only
+//!   ([`channel`], S1.9 C1b-1): its session outlives the deadline, and it holds one of the connection permits.
 //!
 //! Residuals of slice 1 (PR body): logout, refresh and session listing; login and session audit (SEAM-18 path C1, the
 //! `con.*`/`mgt.session.*` kinds); `must_change` is not enforced; the throttle's source key is the interim peer-address
@@ -46,6 +47,7 @@ use tokio_rustls::TlsAcceptor;
 
 use crate::store::{Accounts, CONSOLE_ADMIN_ROLE, ConsoleStore};
 
+pub(crate) mod channel;
 pub(crate) mod dev;
 pub(crate) mod enroll;
 pub(crate) mod issuer;
@@ -87,6 +89,8 @@ pub(crate) struct Console {
     name: PublicName,
     /// The device-management CA and the desired-state key (WP-D0-09 slice 3, PR 3a; [`issuer`]).
     issuer: issuer::Issuer,
+    /// The channel's in-memory session table and heartbeat (S1.9 C1b-1; [`channel`]).
+    pub(crate) channels: channel::Channels,
 }
 
 /// The console's public name and origin: `identity` is the host (a DNS name or an IP address), `origin` is
@@ -134,7 +138,13 @@ impl Console {
             wall_origin_ms,
             name,
             issuer,
+            channels: channel::Channels::new(),
         })
+    }
+
+    /// The wall clock in Unix milliseconds (the console's system clock at start plus its monotonic time since).
+    fn wall_ms(&self) -> u64 {
+        self.wall_origin_ms.saturating_add(self.now_ms())
     }
 
     fn now_ms(&self) -> u64 {
@@ -311,14 +321,19 @@ pub(crate) async fn serve(listener: TcpListener, acceptor: TlsAcceptor, console:
         let (acceptor, console) = (acceptor.clone(), Arc::clone(&console));
         tokio::spawn(async move {
             let _permit = permit;
-            let _ = tokio::time::timeout(REQUEST_DEADLINE, async move {
-                // TLS 1.3 only, ALPN required (tls.console); a failed handshake is closed
-                let Ok(mut tls) = acceptor.accept(tcp).await else {
-                    return;
-                };
-                respond(&mut tls, peer, &console).await;
-            })
-            .await;
+            // one deadline for the handshake and an HTTP/1.1 request, as before; a channel session outlives it
+            let deadline = tokio::time::Instant::now() + REQUEST_DEADLINE;
+            // TLS 1.3 only, ALPN required (tls.console); a failed handshake is closed
+            let Ok(Ok(mut tls)) = tokio::time::timeout_at(deadline, acceptor.accept(tcp)).await
+            else {
+                return;
+            };
+            // SEAM-23 §3.8 OD-CON-02: h2 carries the card channel route only (S1.9 C1b-1)
+            if tls.get_ref().1.alpn_protocol() == Some(b"h2".as_slice()) {
+                channel::serve_connection(tls, console).await;
+                return;
+            }
+            let _ = tokio::time::timeout_at(deadline, respond(&mut tls, peer, &console)).await;
         });
     }
 }

@@ -203,6 +203,10 @@ kio                 = { version = "=0.5.9", default-features = false }   # 2026-
 # request and buffer types of the WebTransport API (bytes 1.12.1 is already in Cargo.lock)
 http                = { version = "=1.5.0", default-features = false, features = ["std"] }
 bytes               = { version = "=1.12.1", default-features = false, features = ["std"] }
+# S1.9 C1b (nv-stx's SEAM-01 ruling (a), 7 November 2026): the SEAM-23 §3.8 OD-CON-02 channel binding, one h2
+# full-duplex POST. The version already in Cargo.lock (CP-019's tonic/hyper chain), default features off (no `stream`,
+# no `unstable`), no hyper. Confined to nv-stx-agent and nv-stx-console ([first-party.confined])
+h2                  = { version = "=0.4.20", default-features = false }
 url                 = { version = "=2.5.8", default-features = false, features = ["std"] }
 # Safe Linux syscall wrappers (fallocate, pwritev2 with RWF_DSYNC, O_DIRECT, statvfs) for the WP-M0-12 durability
 # probe and the WP-M0-11 fit harness, both test tooling (dev-dependencies); CP-014 itself will need the same calls.

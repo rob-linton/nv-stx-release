@@ -43,7 +43,7 @@ use nv_stx_identity::cert::{IssueTime, MgmtSan, issue_console_tls_cert};
 use nv_stx_identity::keystore::{FileKeyStore, KeyStoreError, ServiceKeyStore};
 use nv_stx_identity::tls::console::console_leaf_reusable;
 use nv_stx_identity::tls::mgmt::KeyStoreTlsKey;
-use nv_stx_net::tls::{NodeCertSource, ServerIdentity, TlsPolicyId, server_config};
+use nv_stx_net::tls::{NodeCertSource, ServerIdentity, console_server_config};
 use nv_stx_types::generation::CredentialGeneration;
 use nv_stx_types::id::{ConsoleId, CredentialId, PrincipalId, RealmId};
 use rustls::sign::CertifiedKey;
@@ -339,13 +339,6 @@ pub(crate) fn prepare(
             .map_err(|_| tls_err("the certificate is not the stored key's"))?;
         ck
     };
-    let mut cfg = server_config(
-        TlsPolicyId::Console,
-        ServerIdentity::Node(Arc::new(Fixed(Arc::new(ck)))),
-    )
-    .map_err(|_| tls_err("the tls.console configuration was refused"))?;
-    // this server speaks HTTP/1.1 only (the tls.console row allows narrowing the ALPN list)
-    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
     // WP-D0-09 PR 3a: the device-management CA certificate over its stored key. A missing key is created only while
     // no registered device holds a credential chain; with one, serve refuses (exit 78) and never re-creates it
     let bound = store
@@ -381,6 +374,11 @@ pub(crate) fn prepare(
         }
         api::issuer::OpenError::Other(why) => Failure(EX_CONFIG, format!("console key store: {why}")),
     })?;
+    // S1.9 C1b-1 (SEAM-23 §3.8, owner ruling R-C4): ALPN h2 (the card channel) and http/1.1 (everything else), and an
+    // OPTIONAL client certificate verified under the device-management CA's subject and key
+    let clients = api::channel::client_verifier(issuer.ca_cert()).map_err(|why| tls_err(&why))?;
+    let cfg = console_server_config(ServerIdentity::Node(Arc::new(Fixed(Arc::new(ck)))), clients)
+        .map_err(|_| tls_err("the tls.console configuration was refused"))?;
     let console = api::Console::new(store, policy, now_ms, public, issuer).ok_or_else(|| {
         Failure(
             EX_SOFTWARE,

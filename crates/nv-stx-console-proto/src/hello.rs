@@ -2,7 +2,7 @@
 //! [`FeatureSet`] (§3.10.3) and the negotiated [`ChannelLimits`] (§3.14.6).
 //!
 //! Both bodies follow the §3.9.3 rules in [`crate::cbor`]: deterministic CBOR, integer keys, key `0` the critical-keys
-//! array, unlisted unknown keys ignored. Nested maps are closed.
+//! array, unlisted unknown keys ignored. Nested maps ignore unlisted unknown keys too (SEAM-23 owner ruling R-C1).
 //!
 //! The seam gives the §3.14.6 limits no key numbers. This crate numbers them in the table's row order (1
 //! `max_frame_body` .. 9 GOAWAY drain), every one required. The seam text owes that row.
@@ -15,8 +15,8 @@ use nv_stx_types::id::{ChannelSessionId, ConsoleBindingId, ConsoleId, NodeId, Op
 
 use crate::binding::ConsoleRole;
 use crate::cbor::{
-    BodyError, Res, array, body, boolean, bytes, closed_map, decode_value, encode_body, fixed,
-    id16, need, text, u, uint,
+    BodyError, Res, array, body, boolean, bytes, decode_value, encode_body, fixed, id16, need,
+    nested_map, text, u, uint,
 };
 use crate::frame::HARD_MAX_FRAME_BODY;
 
@@ -373,7 +373,7 @@ impl ChannelLimits {
     }
 
     fn decode(v: &DValue, what: &'static str) -> Res<Self> {
-        let e = closed_map(v, 9, what)?;
+        let e = nested_map(v, what)?;
         let mut out = [0u32; 9];
         for ((slot, (lo, hi, rule)), k) in out.iter_mut().zip(LIMIT_RANGES).zip(1u64..) {
             let n = uint(need(e, k, rule)?, rule)?;
@@ -614,7 +614,7 @@ impl Hello {
     ///
     /// # Errors
     /// `Malformed` for bytes that are not one `nvstx-dcbor-v1` item; `UnknownCriticalKey` for a key 0 entry HELLO does
-    /// not define; `UnknownKey` for a key outside a nested map's table; `Rule` for a missing key, a wrong type or a
+    /// not define; `UnknownKey` for key 0 or a non-uint key inside a nested map; `Rule` for a missing key, a wrong type or a
     /// broken bound.
     pub fn decode(bytes_in: &[u8]) -> Result<Hello, BodyError> {
         let value = decode_value(bytes_in)?;
@@ -747,7 +747,7 @@ impl Hello {
 }
 
 fn decode_readiness(v: &DValue) -> Res<Readiness> {
-    let e = closed_map(v, 3, "key 20 readiness is not a map")?;
+    let e = nested_map(v, "key 20 readiness is not a map")?;
     let management_ready = boolean(
         need(e, 1, "key 20.1 management_ready is missing")?,
         "key 20.1 is not a bool",
@@ -762,7 +762,7 @@ fn decode_readiness(v: &DValue) -> Res<Readiness> {
     )?
     .iter()
     .map(|r| {
-        let re = closed_map(r, 2, "a key 20.3 role is not a map")?;
+        let re = nested_map(r, "a key 20.3 role is not a map")?;
         Ok(RoleReadiness {
             role: text(
                 need(re, 1, "a role has no name")?,
@@ -794,7 +794,7 @@ fn decode_pending(v: &DValue) -> Res<Vec<PendingOperation>> {
     items
         .iter()
         .map(|o| {
-            let e = closed_map(o, 3, "a key 21 entry is not a map")?;
+            let e = nested_map(o, "a key 21 entry is not a map")?;
             const OP: &str = "key 21 op_id is not a 16-byte ID";
             let op_id =
                 OperationId::from_bytes(id16(need(e, 1, "a key 21 entry has no op_id")?, OP)?)
@@ -817,7 +817,7 @@ fn decode_pending(v: &DValue) -> Res<Vec<PendingOperation>> {
 }
 
 fn decode_resume(v: &DValue) -> Res<Resume> {
-    let e = closed_map(v, 2, "key 22 resume is not a map")?;
+    let e = nested_map(v, "key 22 resume is not a map")?;
     const SID: &str = "key 22 last_session_id is not a 16-byte ID";
     let last_session_id =
         ChannelSessionId::from_bytes(id16(need(e, 1, "key 22 has no last_session_id")?, SID)?)
