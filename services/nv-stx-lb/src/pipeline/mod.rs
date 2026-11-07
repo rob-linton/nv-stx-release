@@ -163,6 +163,9 @@ pub(crate) struct Pipeline<C = BoottimeClock> {
     pub(crate) meta: MetaClient,
     /// GetObject and HeadObject read #2 answers, rechecked by each request's ResolveRead (authz::PolicyCache).
     pub(crate) policy_cache: authz::PolicyCache,
+    /// The bucket IDs PutObject's read #1 answered, so a later PutObject reads the policy state once
+    /// (authz::BucketHints; never authority).
+    pub(crate) bucket_hints: authz::BucketHints,
     /// The grant cache and its fetch front (D4).
     pub(crate) keys: LbSigningKeyProvider<authn::CacheOnly, C>,
     /// SEAM-19 `ConfigGeneration` of every META envelope.
@@ -849,9 +852,12 @@ impl<C: MonotonicClock> Pipeline<C> {
         // SEAM-14 INV-AUZ-29: a GET or HEAD may be decided from a cached answer, because its ResolveRead rechecks the
         // decision's policy generation and guards in the snapshot it resolves from (authz::PolicyCache)
         let cache = authz::policy_cacheable(p.op()).then_some(&self.policy_cache);
+        // D37 item C: a PutObject skips read #1 when the bucket's ID is known; the hint decides nothing
+        // (authz::read_policy_state_hinted)
+        let hints = (p.op() == S3OperationId::PutObject).then_some(&self.bucket_hints);
         let mut from_cache = false;
         let authz_timer = crate::bed_spans::Timer::start();
-        let read = authz::read_policy_state_via(cache, &self.meta, &header, ev, bucket, key);
+        let read = authz::read_policy_state_via(cache, hints, &self.meta, &header, ev, bucket, key);
         let decided = match read.await {
             Ok((answer, cached)) => {
                 from_cache = cached;
@@ -866,7 +872,7 @@ impl<C: MonotonicClock> Pipeline<C> {
                 c.forget(&authz::slot_key(ev, bucket));
                 from_cache = false;
                 let read =
-                    authz::read_policy_state_via(cache, &self.meta, &header, ev, bucket, key);
+                    authz::read_policy_state_via(cache, None, &self.meta, &header, ev, bucket, key);
                 match read.await {
                     Ok((answer, _)) => authz::decide(&parts, &answer),
                     Err(code) => Err(code),
