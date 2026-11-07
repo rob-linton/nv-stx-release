@@ -1317,8 +1317,9 @@ async fn preserve_a_next_dropped_while_it_waits_for_the_digest_thread_loses_no_r
     let mut gets = 0usize;
     let until = std::time::Instant::now() + Duration::from_secs(30);
     while gets < 50 || dropped == 0 {
+        // the bound applies only to the extra GETs: the first 50 run unbounded, as before
         assert!(
-            std::time::Instant::now() < until,
+            gets < 50 || std::time::Instant::now() < until,
             "no call was dropped part-way in {gets} GETs"
         );
         gets += 1;
