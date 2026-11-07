@@ -1052,6 +1052,9 @@ impl<C: MonotonicClock> Pipeline<C> {
         expected_md5: Option<[u8; 16]>,
         mut sink: Sink<'_>,
     ) -> Result<([u8; 16], [u8; 32]), S3Error> {
+        // the cuObject body is pulled window by window by this one task, so it hashes serially here, never through
+        // the multi-buffer pool ([`super::md5x`]) the connection relay uses
+        use md5::{Digest as _, Md5};
         let mut md5 = Md5::new();
         let mut sha = aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA256);
         let window = u64::try_from(INLINE_WINDOW).map_err(|_| code(err::ERR_INTERNAL))?;
