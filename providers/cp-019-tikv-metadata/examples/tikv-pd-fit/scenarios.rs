@@ -2525,12 +2525,6 @@ pub(crate) async fn run(
             "s18_split_write_set_two_phase",
             s18_split_write_set_two_phase(auth, &a, bucket, p).await,
         ));
-        // after S18: the head and version families are in two regions, so a publication is not one-phase
-        #[cfg(feature = "test-doubles")]
-        out.push((
-            "s27_async_commit",
-            s27_async_commit(auth, &|| scope(1, 2), bucket, p).await,
-        ));
     }
     // S9-S11 exist only in a test-doubles build; otherwise `not_built` names them and nothing is pushed
     #[cfg(feature = "test-doubles")]
@@ -2560,6 +2554,15 @@ pub(crate) async fn run(
         "s23_fenced_read_with_locks",
         s23_fenced_read_with_locks(auth, raw).await,
     ));
+    // S27 last: it runs after S18's split (head and version families in two regions, so a publication is not
+    // one-phase), and its crash cases wait out lock TTLs on fresh scopes, longer than the shared scope's deadline
+    #[cfg(feature = "test-doubles")]
+    if let Some(p) = probe {
+        out.push((
+            "s27_async_commit",
+            s27_async_commit(auth, &|| scope(1, 2), bucket, p).await,
+        ));
+    }
     out
 }
 
