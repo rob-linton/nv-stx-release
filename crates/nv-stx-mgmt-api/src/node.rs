@@ -1,0 +1,194 @@
+//! The node view (SEAM-17 §3.12 node routes): `GET /v1/system/nodes/{node_id}`, self only.
+//!
+//! The body is S1.6 S6-R7's trimmed v1 `NodeView`: this node's ID, its core build, the platform facts the agent's
+//! lifecycle preflight admitted (or `null` with a reason when the agent holds none), the development-mode projection,
+//! the three roles (unassigned on the zero-plugin host), the installed count and a link to the footprint report. A
+//! `node_id` other than this node's text is the concealed 404, as for an unknown route; the route needs an
+//! unrestricted `node.admin` session, as `system.footprint.get` does.
+
+use serde::{Deserialize, Serialize};
+
+use crate::discovery::DevelopmentSummary;
+use crate::footprint::FOOTPRINT_PATH;
+use crate::meta::AuthorityScopeWire;
+
+/// `GET /v1/system/nodes/{node_id}`: the collection prefix; the item is `{NODES_PATH}/{node_id}`.
+pub const NODES_PATH: &str = "/v1/system/nodes";
+
+/// The reason [`NodeView::platform`] is `null` when the agent holds no platform facts.
+pub const PLATFORM_FACTS_UNAVAILABLE: &str = "platform_facts_unavailable";
+
+/// `core` of [`NodeView`]: the running agent's own build.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CoreBuild {
+    /// The core version (the agent's package version, as the footprint report's `core_version`).
+    pub version: String,
+    /// The source revision `xtask dist` embedded, or `unknown`.
+    pub source_revision: String,
+    /// The build profile `xtask dist` embedded (`release`, `dev`), or `unknown`.
+    pub build_profile: String,
+}
+
+/// `platform` of [`NodeView`]: the admitted platform facts (SEAM-19 §3.28.2), without the CPU features and ABIs.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NodePlatform {
+    /// `bluefield` or `generic-host`.
+    pub deployment_profile: String,
+    /// The generic host class; absent on a BlueField.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_class: Option<String>,
+    /// The node's target triple.
+    pub triple: String,
+    /// The OS slug.
+    pub os: String,
+    /// The kernel release.
+    pub kernel: String,
+    /// The glibc version.
+    pub glibc: String,
+    /// The BSP version; absent when the node has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bsp: Option<String>,
+    /// The card slug; absent on a generic host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub card: Option<String>,
+    /// The DOCA version; absent when the node has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doca: Option<String>,
+}
+
+/// One role of [`NodeView`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NodeRole {
+    /// `lb`, `storage` or `kms`.
+    pub role: String,
+    /// The role is assigned to this node.
+    pub assigned: bool,
+}
+
+/// `links` of [`NodeView`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NodeLinks {
+    /// `GET /v1/system/footprint`.
+    pub footprint: String,
+}
+
+/// `GET /v1/system/nodes/{node_id}` (S1.6 S6-R7, trimmed v1).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NodeView {
+    /// This node's ID text.
+    pub node_id: String,
+    /// `node`.
+    pub authority_scope: AuthorityScopeWire,
+    /// The running core's build.
+    pub core: CoreBuild,
+    /// The admitted platform facts, or `null` with [`Self::platform_unavailable_reason`].
+    pub platform: Option<NodePlatform>,
+    /// Why `platform` is `null`; absent when it is not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub platform_unavailable_reason: Option<String>,
+    /// The development-mode projection (`production`/`1` without a development state machine).
+    pub development: DevelopmentSummary,
+    /// The three roles.
+    pub roles: Vec<NodeRole>,
+    /// Installed plugin and provider count.
+    pub installed_count: u32,
+    /// Related resources.
+    pub links: NodeLinks,
+}
+
+impl NodeView {
+    /// The zero-plugin host's view: no role assigned, nothing installed. `platform` `None` sets
+    /// [`PLATFORM_FACTS_UNAVAILABLE`] as the reason, so a `null` platform always says why.
+    #[must_use]
+    pub fn empty_host(
+        node_id: String,
+        core: CoreBuild,
+        platform: Option<NodePlatform>,
+        development: DevelopmentSummary,
+    ) -> Self {
+        let platform_unavailable_reason = platform
+            .is_none()
+            .then(|| PLATFORM_FACTS_UNAVAILABLE.to_owned());
+        Self {
+            node_id,
+            authority_scope: AuthorityScopeWire::Node,
+            core,
+            platform,
+            platform_unavailable_reason,
+            development,
+            roles: ["lb", "storage", "kms"]
+                .into_iter()
+                .map(|role| NodeRole {
+                    role: role.to_owned(),
+                    assigned: false,
+                })
+                .collect(),
+            installed_count: 0,
+            links: NodeLinks {
+                footprint: FOOTPRINT_PATH.to_owned(),
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::indexing_slicing, clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    fn core() -> CoreBuild {
+        CoreBuild {
+            version: "0.1.0".to_owned(),
+            source_revision: "unknown".to_owned(),
+            build_profile: "unknown".to_owned(),
+        }
+    }
+
+    fn dev() -> DevelopmentSummary {
+        DevelopmentSummary {
+            mode: "production".to_owned(),
+            development_epoch: "1".to_owned(),
+        }
+    }
+
+    /// No platform facts: `platform` is `null` and the reason is present; with facts there is no reason member, and the
+    /// optional facts that are absent are omitted. Both forms read back unchanged, and an unknown member is refused.
+    #[test]
+    fn the_node_view_wire_form() {
+        let none = NodeView::empty_host("nd_x".to_owned(), core(), None, dev());
+        let v = serde_json::to_value(&none).unwrap();
+        assert!(v["platform"].is_null());
+        assert_eq!(v["platform_unavailable_reason"], PLATFORM_FACTS_UNAVAILABLE);
+        assert_eq!(v["authority_scope"], "node");
+        assert_eq!(v["links"]["footprint"], "/v1/system/footprint");
+        assert_eq!(v["installed_count"], 0);
+        assert_eq!(v["roles"].as_array().map(Vec::len), Some(3));
+
+        let p = NodePlatform {
+            deployment_profile: "generic-host".to_owned(),
+            host_class: Some("generic-x86_64-nvme".to_owned()),
+            triple: "x86_64-unknown-linux-gnu".to_owned(),
+            os: "ubuntu-22.04".to_owned(),
+            kernel: "6.8".to_owned(),
+            glibc: "2.35".to_owned(),
+            bsp: None,
+            card: None,
+            doca: None,
+        };
+        let some = NodeView::empty_host("nd_x".to_owned(), core(), Some(p), dev());
+        let v = serde_json::to_value(&some).unwrap();
+        assert!(v.get("platform_unavailable_reason").is_none());
+        assert!(v["platform"].get("card").is_none() && v["platform"].get("doca").is_none());
+        for view in [none, some] {
+            let text = serde_json::to_string(&view).unwrap();
+            assert_eq!(serde_json::from_str::<NodeView>(&text).unwrap(), view);
+        }
+        let extra = r#"{"node_id":"nd_x","authority_scope":"node","core":{"version":"1","source_revision":"u","build_profile":"u"},"platform":null,"development":{"mode":"production","development_epoch":"1"},"roles":[],"installed_count":0,"links":{"footprint":"/v1/system/footprint"},"x":1}"#;
+        assert!(serde_json::from_str::<NodeView>(extra).is_err());
+    }
+}

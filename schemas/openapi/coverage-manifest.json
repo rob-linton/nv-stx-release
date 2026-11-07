@@ -11,10 +11,16 @@
       "title": "deployment roles, combined development and cluster shape",
       "interface_class": "public-management",
       "stage": "M0",
-      "state": "planned",
-      "operations": [],
-      "tests": [],
-      "requirement_refs": ["COV API-B01"]
+      "state": "implemented-unqualified",
+      "operations": ["system.nodes.get"],
+      "tests": ["ct_mgt_35_every_documented_operation_is_routed", "the_node_view_is_self_only_and_needs_node_admin", "capabilities_reports_the_compiled_features", "the_node_view_wire_form", "node_show_reads_readiness_then_the_node", "the_output_flag_is_table_or_json", "cli_calls_resolve_to_their_operations"],
+      "owner": {
+        "seam": "SEAM-17",
+        "provider": null
+      },
+      "requirement_refs": ["COV API-B01", "ADMIN §9.3 L295", "SEAM-17 §3.12"],
+      "cli_commands": ["nv-stxctl node show"],
+      "notes": "GET /v1/system/nodes/{node_id} (system.nodes.get, S1.6 S6-R7), self only at node authority: the trimmed v1 NodeView (node_id, authority_scope node, core version/source_revision/build_profile, the admitted platform facts or null with platform_unavailable_reason, the development mode and epoch, the three roles unassigned, installed_count 0, a link to /v1/system/footprint). Deny: no session 401, the restricted claim session 403 AUZ_DENIED, another node's or a malformed node_id the concealed 404 an unknown route gets; allow: node.admin on its own ID 200. `nv-stxctl node show [<node_id>]` reads node_id from GET /v1/readiness when none is given (S6-R8). Planned: node /roles, /services and service start/drain/restart, /capabilities, desired/effective configuration and the combined/separate role profiles."
     },
     {
       "feature_id": "API-B02",
@@ -255,7 +261,7 @@
       },
       "requirement_refs": ["ADMIN §1.1 L21", "ADMIN §1.1 L46", "SEAM-17 §3.10.5"],
       "cli_commands": ["nv-stxctl node claim", "nv-stxctl health show", "nv-stxctl node footprint", "nv-stxctl capabilities show", "nv-stxctl readiness show", "nv-stxctl api get", "nv-stxctl core enable", "nv-stxctl core disable"],
-      "notes": "The zero-plugin host's first claim on agent.mgmt.local (deny: non-root peer 403, a second claim; allow: uid 0 claims once). GET /v1/health with a session answers {\"status\":\"pass\"} (deny: no session, another node's, a logged-out one; allow: the admin and the restricted claim session); `nv-stxctl health show --token-file` sends the token from a 0600 file. `core enable|disable` are local/offline and call no route (SEAM-17 §3.24.2). GET /v1/capabilities, /v1/readiness and /v1/openapi.json (discovery.capabilities.get, discovery.readiness.get, discovery.openapi.get) are served since S1.6 S6b, which dispatches every request through the compiled route registry, each after the session check (deny: no session or a token that is no session 401 AUZ_TOKEN_INVALID; allow: the admin and the restricted claim session 200). Capabilities lists the manifest features that have a registry row (implemented-unqualified when a row is served, planned when all are Reserved); readiness is the empty host's (management ready, data unconfigured, roles unassigned, the development mode); openapi.json is the committed document without the Reserved and planned operations. `nv-stxctl capabilities show`, `readiness show` and `api get <path>` (GET of one /v1/ path, no `..` segment, at most 2048 bytes) call them. Planned: POST /local/v1/node/claim-info, package inventory/import/install, /v1/recovery. GET /v1/system/footprint serves the footprint-report.v1 record from the agent's start to the request (EX-D0-11; deny: no session 401, the restricted claim session 403; allow: node.admin 200); `nv-stxctl node footprint` calls it."
+      "notes": "The zero-plugin host's first claim on agent.mgmt.local (deny: non-root peer 403, a second claim; allow: uid 0 claims once). GET /v1/health with a session answers {\"status\":\"pass\"} (deny: no session, another node's, a logged-out one; allow: the admin and the restricted claim session); `nv-stxctl health show --token-file` sends the token from a 0600 file. `core enable|disable` are local/offline and call no route (SEAM-17 §3.24.2). GET /v1/capabilities, /v1/readiness and /v1/openapi.json (discovery.capabilities.get, discovery.readiness.get, discovery.openapi.get) are served since S1.6 S6b, which dispatches every request through the compiled route registry, each after the session check (deny: no session or a token that is no session 401 AUZ_TOKEN_INVALID; allow: the admin and the restricted claim session 200). Capabilities lists the manifest features that have a registry row (implemented-unqualified when a row is served, planned when all are Reserved); readiness is the empty host's (management ready, data unconfigured, roles unassigned, the development mode); openapi.json is the committed document without the Reserved and planned operations. `nv-stxctl capabilities show`, `readiness show` and `api get <path>` (GET of one /v1/ path, no `..` segment, at most 2048 bytes) call them. Planned: POST /local/v1/node/claim-info, package inventory/import/install, /v1/recovery. GET /v1/system/footprint serves the footprint-report.v1 record from the agent's start to the request (EX-D0-11; deny: no session 401, the restricted claim session 403; allow: node.admin 200); `nv-stxctl node footprint` calls it. Every remote verb takes the global `--output table|json` (S1.6 S6-R9, SEAM-17 §3.24.1): `json` prints the response body bytes unchanged, `table` (the default) the body and a newline; `yaml` is a usage error until a slice needs it (test the_output_flag_is_table_or_json)."
     },
     {
       "feature_id": "API-B25",

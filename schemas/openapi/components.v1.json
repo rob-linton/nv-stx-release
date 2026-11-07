@@ -118,6 +118,78 @@
         "type": "object",
         "description": "SEAM-19 §3.23 FootprintReport v1; the record's schema is schemas/telemetry/footprint-report.v1.schema.json (each measured field SEAM-17 §3.11.1 Measured<T>, never 0 for a failed read)"
       },
+      "NodeView": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "GET /v1/system/nodes/{node_id} (SEAM-17 §3.12 node routes, self only), trimmed v1 (S1.6 S6-R7): nv-stx-mgmt-api `node::NodeView`. `platform` is null, with `platform_unavailable_reason`, when the agent holds no platform facts",
+        "required": ["node_id", "authority_scope", "core", "platform", "development", "roles", "installed_count", "links"],
+        "properties": {
+          "node_id": { "type": "string", "pattern": "^nd_[0-9a-hjkmnp-tv-z]{26}$" },
+          "authority_scope": { "type": "string", "enum": ["node"] },
+          "core": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["version", "source_revision", "build_profile"],
+            "properties": {
+              "version": { "type": "string" },
+              "source_revision": { "type": "string" },
+              "build_profile": { "type": "string" }
+            }
+          },
+          "platform": {
+            "oneOf": [
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["deployment_profile", "triple", "os", "kernel", "glibc"],
+                "properties": {
+                  "deployment_profile": { "type": "string", "enum": ["bluefield", "generic-host"] },
+                  "host_class": { "type": "string" },
+                  "triple": { "type": "string" },
+                  "os": { "type": "string" },
+                  "kernel": { "type": "string" },
+                  "glibc": { "type": "string" },
+                  "bsp": { "type": "string" },
+                  "card": { "type": "string" },
+                  "doca": { "type": "string" }
+                }
+              },
+              { "type": "null" }
+            ]
+          },
+          "platform_unavailable_reason": { "type": "string" },
+          "development": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["mode", "development_epoch"],
+            "properties": {
+              "mode": { "type": "string" },
+              "development_epoch": { "type": "string", "pattern": "^[1-9][0-9]*$" }
+            }
+          },
+          "roles": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["role", "assigned"],
+              "properties": {
+                "role": { "type": "string", "enum": ["lb", "storage", "kms"] },
+                "assigned": { "type": "boolean" }
+              }
+            }
+          },
+          "installed_count": { "type": "integer", "minimum": 0 },
+          "links": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["footprint"],
+            "properties": {
+              "footprint": { "type": "string" }
+            }
+          }
+        }
+      },
       "ClaimRequest": {
         "type": "object",
         "additionalProperties": false,

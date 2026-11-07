@@ -1,11 +1,14 @@
 //! The remote management client (WP-D0-05 PR-1; SEAM-17 §3.24.1 grammar, SEAM-13 §3.13 `mgmt-tls-v1`).
 //!
-//! `nv-stxctl --endpoint https://<host>[:<port>] --ca-file <mk.pem> [--token-file <path>] <command>`, commands:
+//! `nv-stxctl --endpoint https://<host>[:<port>] --ca-file <mk.pem> [--token-file <path>] [--output table|json]
+//! <command>`, commands:
 //!
 //! - `health show`;
 //! - `capabilities show` and `readiness show` (S1.6 S6-R5): `GET /v1/capabilities` and `GET /v1/readiness`;
 //! - `api get <path>` (S6-R5): a `GET` of one `/v1/` path, for example `/v1/openapi.json`, checked by `api_path`;
 //! - `node footprint` (EX-D0-11): the node's core footprint report, `GET /v1/system/footprint`;
+//! - `node show [<node_id>]` (S1.6 S6-R8): `GET /v1/system/nodes/{node_id}`; without an ID it first reads `node_id`
+//!   from `GET /v1/readiness` (one extra request, same session);
 //! - `plugins upload <file.nvx> [--resume <upload_id>]` (S1.7 PR-3, [`upload`]): reserve, send the missing chunks,
 //!   complete, then wait for the verification;
 //! - `plugins uploads show <upload_id>` and `plugins uploads delete <upload_id>`;
@@ -21,7 +24,9 @@
 //!   `mgmt_client_config(pin)`: chain shape, the pinned `MK`, the leaf under it. No OS trust store, no host name, no
 //!   disabled verification.
 //! - The node's identity is printed to stderr once the response arrived over the verified connection; the response
-//!   body goes to stdout unchanged (a `204` prints nothing).
+//!   body goes to stdout (a `204` prints nothing). `--output` (S6-R9, SEAM-17 §3.24.1) applies to every remote verb:
+//!   `table`, the default, is the body followed by a newline; `json` is the body bytes exactly as received. `yaml` is
+//!   refused as a usage error until a slice needs it.
 //! - Each request goes on its own verified connection (`Connection: close`).
 //! - Exit codes (SEAM-20 §3.26): 0 for a 2xx; a problem document exits by its kind and effect (`unauthenticated` is
 //!   3); a refused handshake or a failed connection is 13 (`transport_failure`, nothing done), but a mutation whose
@@ -45,18 +50,20 @@ use nv_stx_mgmt_api::console::CONSOLE_BINDINGS_PATH;
 use nv_stx_mgmt_api::discovery::{CAPABILITIES_PATH, READINESS_PATH};
 use nv_stx_mgmt_api::footprint::FOOTPRINT_PATH;
 use nv_stx_mgmt_api::health::{HEALTH_PATH, RequestError, get_request};
+use nv_stx_mgmt_api::node::NODES_PATH;
 use nv_stx_mgmt_api::package::UploadClient;
-use nv_stx_types::id::{ConsoleBindingId, PackageUploadId};
+use nv_stx_types::id::{ConsoleBindingId, NodeId, PackageUploadId};
 use rustls::pki_types::ServerName;
 use rustls::{ClientConnection, StreamOwned};
 
 /// The usage line.
-pub(crate) const USAGE: &str = "usage: nv-stxctl --endpoint https://<host>[:<port>] --ca-file <path> [--token-file <path>] <command>\n\
+pub(crate) const USAGE: &str = "usage: nv-stxctl --endpoint https://<host>[:<port>] --ca-file <path> [--token-file <path>] [--output table|json] <command>\n\
      commands: health show\n          \
      capabilities show\n          \
      readiness show\n          \
      api get <path>\n          \
      node footprint\n          \
+     node show [<node_id>]\n          \
      plugins upload <file.nvx> [--resume <upload_id>]\n          \
      plugins uploads show <upload_id>\n          \
      plugins uploads delete <upload_id>\n          \
@@ -77,6 +84,8 @@ pub(crate) const CLI_CALLS: &[(&str, &str)] = &[
     ("readiness show", "discovery.readiness.get"),
     ("api get /v1/openapi.json", "discovery.openapi.get"),
     ("node footprint", "system.footprint.get"),
+    ("node show", "discovery.readiness.get"),
+    ("node show", "system.nodes.get"),
     ("plugins upload", "system.plugin_packages.uploads.create"),
     (
         "plugins upload",
@@ -129,6 +138,39 @@ pub(crate) enum Command {
     ReadinessShow,
     /// `api get <path>` (S6-R5): a `GET` of one checked `/v1/` path ([`api_path`]).
     ApiGet(String),
+    /// `node show [<node_id>]` (S6-R8): `GET /v1/system/nodes/{node_id}`; `None` reads the ID from `/v1/readiness`.
+    NodeShow(Option<String>),
+}
+
+/// `--output` (S6-R9; SEAM-17 §3.24.1): how a response body is printed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum Output {
+    /// The current rendering: the body, then a newline.
+    #[default]
+    Table,
+    /// The response body bytes unchanged (SEAM-17 §3.24.1: exact numeric tokens preserved).
+    Json,
+}
+
+/// An `--output` value: `table` or `json`; `yaml` is refused until a slice needs it (S6-R9).
+fn output(s: &str) -> Result<Output, String> {
+    match s {
+        "table" => Ok(Output::Table),
+        "json" => Ok(Output::Json),
+        "yaml" => Err("--output yaml is not supported yet: use table or json".to_owned()),
+        _ => Err(format!("--output {s}: use table or json")),
+    }
+}
+
+/// Prints a response body on `out` as `--output` says; an empty body prints nothing.
+pub(crate) fn print_body(r: &Remote, body: &[u8], out: &mut impl Write) {
+    if body.is_empty() {
+        return;
+    }
+    let _ = out.write_all(body);
+    if r.output == Output::Table {
+        let _ = writeln!(out);
+    }
 }
 
 /// An `api get` path (S6-R5): it starts with `/v1/`, has no `..` segment and no fragment, is at most 2048 bytes with
@@ -157,7 +199,11 @@ pub(crate) fn get_target(c: &Command) -> Option<String> {
         Command::ReadinessShow => Some(READINESS_PATH.to_owned()),
         Command::ApiGet(p) => Some(p.clone()),
         Command::BindingShow(id) => Some(format!("{CONSOLE_BINDINGS_PATH}/{id}")),
-        Command::Upload { .. } | Command::UploadShow(_) | Command::UploadDelete(_) => None,
+        Command::NodeShow(Some(id)) => Some(format!("{NODES_PATH}/{id}")),
+        Command::NodeShow(None)
+        | Command::Upload { .. }
+        | Command::UploadShow(_)
+        | Command::UploadDelete(_) => None,
     }
 }
 
@@ -174,6 +220,8 @@ pub(crate) struct Remote {
     pub(crate) token_file: Option<PathBuf>,
     /// The command.
     pub(crate) command: Command,
+    /// `--output` (S6-R9).
+    pub(crate) output: Output,
 }
 
 /// `https://host[:port][/]` into host and port (443 when absent). IPv6 literals are bracketed.
@@ -206,6 +254,13 @@ fn binding_id(s: &str) -> Result<String, String> {
         .map_err(|_| format!("{s} is not a console-binding ID (cb_…)"))
 }
 
+/// A node ID argument: the canonical SEAM-02 `nd_…` text only, so it can never reshape the path.
+fn node_id(s: &str) -> Result<String, String> {
+    NodeId::parse_text(s)
+        .map(|_| s.to_owned())
+        .map_err(|_| format!("{s} is not a node ID (nd_…)"))
+}
+
 /// An upload ID argument: the canonical SEAM-02 `pu_…` text only.
 fn upload_id(s: &str) -> Result<String, String> {
     PackageUploadId::parse_text(s)
@@ -219,6 +274,7 @@ fn upload_id(s: &str) -> Result<String, String> {
 /// A usage message.
 pub(crate) fn parse_argv(argv: &[&str]) -> Result<Remote, String> {
     let (mut endpoint, mut ca_file, mut token_file, mut resume) = (None, None, None, None);
+    let mut output_flag = None;
     let mut it = argv.iter();
     let mut words = Vec::new();
     while let Some(&a) = it.next() {
@@ -227,6 +283,7 @@ pub(crate) fn parse_argv(argv: &[&str]) -> Result<Remote, String> {
             "--ca-file" => &mut ca_file,
             "--token-file" => &mut token_file,
             "--resume" => &mut resume,
+            "--output" => &mut output_flag,
             _ if a.starts_with("--") => return Err(format!("unknown option {a}")),
             _ => {
                 words.push(a);
@@ -244,6 +301,8 @@ pub(crate) fn parse_argv(argv: &[&str]) -> Result<Remote, String> {
     let command = match (words.as_slice(), resume) {
         (["health", "show"], None) => Command::HealthShow,
         (["node", "footprint"], None) => Command::NodeFootprint,
+        (["node", "show"], None) => Command::NodeShow(None),
+        (["node", "show", id], None) => Command::NodeShow(Some(node_id(id)?)),
         (["plugins", "upload", file], resume) => Command::Upload {
             file: PathBuf::from(file),
             resume: resume.map(upload_id).transpose()?,
@@ -258,12 +317,13 @@ pub(crate) fn parse_argv(argv: &[&str]) -> Result<Remote, String> {
         _ => {
             return Err(
                 "the commands are `health show`, `capabilities show`, `readiness show`, `api get <path>`, \
-                 `node footprint`, `plugins upload <file.nvx> [--resume <upload_id>]`, \
+                 `node footprint`, `node show [<node_id>]`, `plugins upload <file.nvx> [--resume <upload_id>]`, \
                  `plugins uploads show|delete <upload_id>` and `console bindings show <binding_id>`"
                     .to_owned(),
             );
         }
     };
+    let output = output_flag.map(output).transpose()?.unwrap_or_default();
     let endpoint = endpoint.ok_or("--endpoint is required")?;
     let (host, port) = parse_endpoint(endpoint)
         .ok_or_else(|| format!("--endpoint {endpoint} is not https://host[:port]"))?;
@@ -274,6 +334,7 @@ pub(crate) fn parse_argv(argv: &[&str]) -> Result<Remote, String> {
         ca_file,
         token_file: token_file.map(PathBuf::from),
         command,
+        output,
     })
 }
 
@@ -459,6 +520,43 @@ pub(crate) fn problem_exit(body: &[u8]) -> u8 {
         .unwrap_or(EXIT_INTERNAL)
 }
 
+/// `node show` without an ID (S6-R8): `GET /v1/readiness` with the same token, and the `node_id` it names. A refusal
+/// is printed and exits as any response does; an answer without a valid `nd_…` ID is 1, and nothing more is sent.
+fn readiness_node(
+    r: &Remote,
+    pin: MgmtPin,
+    host: &str,
+    token: Option<&str>,
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> Result<String, u8> {
+    let req = get_request(READINESS_PATH, host, token, USER_AGENT).map_err(|e| {
+        let _ = writeln!(err, "nv-stxctl: {}", request_error(e, host));
+        EXIT_USAGE
+    })?;
+    let (status, body) = exchange(r, pin, &[req.as_bytes()]).map_err(|f| {
+        report_failure(r, &f, err);
+        transport_exit(&f, false)
+    })?;
+    if !(200..300).contains(&status) {
+        print_identity(r, pin, err);
+        print_body(r, &body, out);
+        let _ = writeln!(err, "HTTP {status}");
+        return Err(problem_exit(&body));
+    }
+    serde_json::from_slice::<serde_json::Value>(&body)
+        .ok()
+        .and_then(|v| v.get("node_id").and_then(|n| n.as_str()).map(str::to_owned))
+        .filter(|id| NodeId::parse_text(id).is_ok())
+        .ok_or_else(|| {
+            let _ = writeln!(
+                err,
+                "nv-stxctl: HTTP {status}: the readiness answer names no node ID (nd_…)"
+            );
+            EXIT_INTERNAL
+        })
+}
+
 /// Runs `r`.
 pub(crate) fn run(r: &Remote, out: &mut impl Write, err: &mut impl Write) -> u8 {
     let pin = match load_pin(r) {
@@ -481,7 +579,17 @@ pub(crate) fn run(r: &Remote, out: &mut impl Write, err: &mut impl Write) -> u8 
         bearer: token.as_deref(),
         user_agent: USER_AGENT,
     };
-    let (built, mutation) = match &r.command {
+    // S6-R8: `node show` without an ID takes this node's ID from /v1/readiness first, on the same session
+    let command = match &r.command {
+        Command::NodeShow(None) => {
+            match readiness_node(r, pin, &host, token.as_deref(), out, err) {
+                Ok(id) => Command::NodeShow(Some(id)),
+                Err(code) => return code,
+            }
+        }
+        c => c.clone(),
+    };
+    let (built, mutation) = match &command {
         Command::UploadShow(id) => (client.session(id), false),
         Command::UploadDelete(id) => (client.delete(id), true),
         Command::Upload { file, resume } => {
@@ -505,10 +613,7 @@ pub(crate) fn run(r: &Remote, out: &mut impl Write, err: &mut impl Write) -> u8 
     match exchange(r, pin, &[req.as_bytes()]) {
         Ok((status, body)) => {
             print_identity(r, pin, err);
-            if !body.is_empty() {
-                let _ = out.write_all(&body);
-                let _ = writeln!(out);
-            }
+            print_body(r, &body, out);
             if (200..300).contains(&status) {
                 0
             } else {

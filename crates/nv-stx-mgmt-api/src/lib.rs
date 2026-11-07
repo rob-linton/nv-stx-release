@@ -20,6 +20,8 @@ pub mod footprint;
 pub mod generated;
 pub mod health;
 pub mod meta;
+/// The node view (SEAM-17 §3.12 node routes, self only): `GET /v1/system/nodes/{node_id}`.
+pub mod node;
 pub mod package;
 /// The bounded, fail-closed descriptor admission lint SEAM-16 V9 runs (SEAM-17 §3.16 subset; SEAM-16 §3.22.6).
 pub mod pcfg;

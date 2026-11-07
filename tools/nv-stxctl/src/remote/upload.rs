@@ -30,8 +30,8 @@ use nv_stx_mgmt_api::package::{
 use nv_stx_types::{ArtifactDigest, ArtifactKind};
 
 use super::{
-    EXIT_INTERNAL, EXIT_USAGE, Remote, exchange, print_identity, problem_exit, report_failure,
-    request_error, transport_exit,
+    EXIT_INTERNAL, EXIT_USAGE, Remote, exchange, print_body, print_identity, problem_exit,
+    report_failure, request_error, transport_exit,
 };
 
 /// The first entry's exact content (container §2 row 1).
@@ -217,8 +217,7 @@ impl<O: Write, E: Write> Flow<'_, O, E> {
             self.identified = true;
         }
         if !(200..300).contains(&status) {
-            let _ = self.out.write_all(&body);
-            let _ = writeln!(self.out);
+            print_body(self.r, &body, self.out);
             let _ = writeln!(self.err, "HTTP {status}");
             return Err(problem_exit(&body));
         }
@@ -234,9 +233,9 @@ impl<O: Write, E: Write> Flow<'_, O, E> {
         }
     }
 
+    /// The final session, as `--output` says (S6-R9).
     fn finish(&mut self, body: &[u8]) {
-        let _ = self.out.write_all(body);
-        let _ = writeln!(self.out);
+        print_body(self.r, body, self.out);
     }
 
     fn go(&mut self, file: &File, want: &UploadReservation, resume: Option<&str>) -> Step<u8> {

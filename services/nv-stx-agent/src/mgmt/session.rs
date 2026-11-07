@@ -46,6 +46,7 @@ use nv_stx_mgmt_api::console::CONSOLE_BINDINGS_PATH;
 use nv_stx_mgmt_api::discovery;
 use nv_stx_mgmt_api::health::{HealthStatus, HealthView};
 use nv_stx_mgmt_api::meta::AuthorityScopeWire;
+use nv_stx_mgmt_api::node;
 use nv_stx_mgmt_api::package::UPLOADS_PATH;
 use nv_stx_mgmt_api::route::{self, RouteClass};
 use nv_stx_types::id::{CredentialId, RealmId};
@@ -426,7 +427,7 @@ async fn route<S: AsyncRead + Unpin>(
         .target
         .split_once('?')
         .map_or(rq.target.as_str(), |(p, _)| p);
-    let Some((row, _)) = route::resolve(&rq.method, path) else {
+    let Some((row, params)) = route::resolve(&rq.method, path) else {
         return concealed();
     };
     // SEAM-17 INV-MGT-34: a Reserved row answers planned (501 unsupported_feature), never a silent no-op or a 404
@@ -443,6 +444,8 @@ async fn route<S: AsyncRead + Unpin>(
         "discovery.openapi.get" => openapi(),
         // EX-D0-11: node inventory, for node.admin only
         "system.footprint.get" => footprint(&session, host).await,
+        // S1.6 S6-R7: this node's view, self only, for node.admin only
+        "system.nodes.get" => node_view(&params, &session, host),
         "auth.sessions.delete_current" => logout(&session, host).await,
         // WP-D0-09 slice 3b (OQ-7): the flat binding view, for node.admin only
         "system.console_bindings.get" => console::view_route(path, &session, host),
@@ -485,7 +488,63 @@ fn capabilities(host: &ClaimHost) -> Answer {
 /// (INV-MGT-02). Mode and epoch come from the development state machine, and read `production`/`1` without one.
 fn readiness(host: &ClaimHost) -> Answer {
     let internal = || Answer::Refused(Refusal::problem(err::ERR_INTERNAL));
-    let development = host.devmode.as_ref().map_or_else(
+    let development = development_summary(host);
+    let mut listeners = vec!["agent.mgmt".to_owned(), "agent.mgmt.local".to_owned()];
+    if host.devmode.is_some() {
+        listeners.push("agent.admin.local".to_owned());
+    }
+    let Ok(as_of) = host.wall(host.now_ms()) else {
+        return internal();
+    };
+    let body = discovery::Readiness::empty_host(host.node.to_text(), as_of, listeners, development);
+    serde_json::to_vec(&body).map_or_else(|_| internal(), |b| Answer::Json(200, b))
+}
+
+/// `GET /v1/system/nodes/{node_id}` (SEAM-17 §3.12 node routes, S1.6 S6-R7): this node's view, self only.
+fn node_view(params: &[(&str, &str)], v: &VerifiedSession, host: &ClaimHost) -> Answer {
+    // SEAM-17 INV-MGT-08: an ID resolves only under this node; another node's (or a malformed) ID answers exactly as
+    // an unknown route does, before the permission check, so the answer says nothing about any other node
+    // SEAM-20 INV-ERR-06: the concealed not_found
+    let own = host.node.to_text();
+    if !matches!(params, [("node_id", id)] if *id == own) {
+        return Answer::Refused(Refusal::problem(err::ERR_CONCEALED_NOT_FOUND));
+    }
+    // SEAM-14 INV-AUZ-13: node inventory is node.admin's, never the claim's restricted session
+    if let Err(r) = host.require_node_admin(v) {
+        return Answer::Refused(r);
+    }
+    let core = node::CoreBuild {
+        version: env!("CARGO_PKG_VERSION").to_owned(),
+        source_revision: crate::build_info::SOURCE_REVISION.to_owned(),
+        build_profile: crate::build_info::BUILD_PROFILE.to_owned(),
+    };
+    // the facts the packages store verifies against (lifecycle::facts::admit); none without a store, never invented
+    let platform = host.packages.as_ref().map(|p| {
+        let f = p.platform();
+        let some = |s: &str| (!s.is_empty()).then(|| s.to_owned());
+        node::NodePlatform {
+            deployment_profile: f.deployment_profile.as_str().to_owned(),
+            host_class: f.host_class.clone(),
+            triple: f.triple.clone(),
+            os: f.os.clone(),
+            kernel: f.kernel.clone(),
+            glibc: f.glibc.clone(),
+            bsp: some(&f.bsp),
+            card: some(&f.card),
+            doca: f.doca.clone(),
+        }
+    });
+    let body = node::NodeView::empty_host(own, core, platform, development_summary(host));
+    serde_json::to_vec(&body).map_or_else(
+        |_| Answer::Refused(Refusal::problem(err::ERR_INTERNAL)),
+        |b| Answer::Json(200, b),
+    )
+}
+
+/// The read-only development-mode projection (§3.18.3): the state machine's mode and epoch, `production`/`1`
+/// without one.
+fn development_summary(host: &ClaimHost) -> discovery::DevelopmentSummary {
+    host.devmode.as_ref().map_or_else(
         || discovery::DevelopmentSummary {
             mode: "production".to_owned(),
             development_epoch: "1".to_owned(),
@@ -497,16 +556,7 @@ fn readiness(host: &ClaimHost) -> Answer {
                 development_epoch: s.epoch.get().to_string(),
             }
         },
-    );
-    let mut listeners = vec!["agent.mgmt".to_owned(), "agent.mgmt.local".to_owned()];
-    if host.devmode.is_some() {
-        listeners.push("agent.admin.local".to_owned());
-    }
-    let Ok(as_of) = host.wall(host.now_ms()) else {
-        return internal();
-    };
-    let body = discovery::Readiness::empty_host(host.node.to_text(), as_of, listeners, development);
-    serde_json::to_vec(&body).map_or_else(|_| internal(), |b| Answer::Json(200, b))
+    )
 }
 
 /// `GET /v1/openapi.json` (SEAM-17 §3.25): the committed document without the planned operations.

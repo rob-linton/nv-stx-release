@@ -580,7 +580,7 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
             ops.push((method.to_owned(), path.to_owned()));
         }
     }
-    assert_eq!(ops.len(), 16, "the routes this host serves: {ops:?}");
+    assert_eq!(ops.len(), 17, "the routes this host serves: {ops:?}");
     assert_eq!(reserved.len(), 2, "the Reserved rows: {reserved:?}");
     // logout revokes the bearer, so it runs last
     ops.sort_by_key(|(m, p)| (m.as_str(), p.as_str()) == ("DELETE", CURRENT_SESSION_PATH));
@@ -677,6 +677,10 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
                 "{target}?x=1"
             );
             answer
+        } else if path.contains("{node_id}") {
+            // the node view is self only: this host's own ID answers (another node's is the concealed 404)
+            let target = path.replace("{node_id}", &node(11).to_text());
+            ask(&h, &with_auth(method, &target, Some(&bearer)))
         } else if path.starts_with("/local/") {
             // on a fresh, unclaimed host, so the documented 201 is what comes back
             let body = format!(r#"{{"admin":"admin","password":"{PW}"}}"#);
@@ -832,6 +836,153 @@ fn footprint_needs_node_admin_and_serves_the_report() {
         (status, detail(&body)),
         (503, "ERR_DEPENDENCY_UNAVAILABLE".to_owned()),
         "{body}"
+    );
+}
+
+/// `GET /v1/system/nodes/{node_id}` (S1.6 S6-R7, self only). DENY: no session is 401; the claim's restricted
+/// host-maintenance session is 403 `AUZ_DENIED` with no view; another node's ID, and a malformed one, are the router's
+/// concealed 404 (no `detail_code`), the same answer as an unknown route, for the admin and the restricted session
+/// alike. ALLOW: node.admin on this node's own ID gets the view, with the platform facts the packages store holds, or
+/// `platform: null` and the reason on a host without them (`nv-stxctl node show`'s request).
+#[test]
+fn the_node_view_is_self_only_and_needs_node_admin() {
+    use nv_stx_mgmt_api::health::get_request;
+    use nv_stx_mgmt_api::node::{NODES_PATH, NodeView, PLATFORM_FACTS_UNAVAILABLE};
+    let (d, d2) = (tmp("nodeview"), tmp("nodeview-bare"));
+    let packages = d.0.join("packages");
+    std::fs::create_dir_all(&packages).unwrap();
+    let facts = nv_stx_package::PlatformFacts {
+        deployment_profile: nv_stx_package::DeploymentProfile::GenericHost,
+        host_class: Some("generic-x86_64-nvme".to_owned()),
+        triple: "x86_64-unknown-linux-gnu".to_owned(),
+        cpu_features: vec!["sse4_2".to_owned()],
+        glibc: "2.35".to_owned(),
+        kernel: "6.8".to_owned(),
+        os: "ubuntu-22.04".to_owned(),
+        bsp: String::new(),
+        doca: None,
+        card: String::new(),
+        installed_abis: std::collections::BTreeMap::new(),
+        installed_dependencies: Vec::new(),
+    };
+    let j: Arc<Mutex<dyn Journal>> = Arc::new(Mutex::new(
+        Store::open_settled(&d.0.join("journal"), *node(31).as_bytes()).unwrap(),
+    ));
+    let store = super::super::package::PackageHost::open(
+        &packages,
+        d.0.join("no-trust-policy.json"),
+        facts,
+        1_762_400_000_000,
+        Arc::clone(&j),
+    )
+    .unwrap();
+    let h = Arc::new(
+        ClaimHost::open(j, node(31), 1_762_400_000_000)
+            .unwrap()
+            .0
+            .with_packages(Some(Arc::new(store))),
+    );
+    let restricted = claim(&h, "admin");
+    let token = login(&h, "admin");
+    let item = |id: &str| format!("{NODES_PATH}/{id}");
+    let ctl = |target: &str, t: Option<&str>| {
+        get_request(target, "node:7443", t, "nv-stxctl/test").unwrap()
+    };
+    let own = item(&node(31).to_text());
+
+    // DENY: no session
+    let (status, _, body) = ask(&h, ctl(&own, None).as_bytes());
+    assert_eq!(
+        (status, detail(&body)),
+        (401, "AUZ_TOKEN_INVALID".to_owned())
+    );
+    // DENY: the restricted claim session on this node's own ID
+    let (status, _, body) = ask(&h, ctl(&own, Some(&restricted)).as_bytes());
+    assert_eq!(
+        (status, detail(&body)),
+        (403, "AUZ_DENIED".to_owned()),
+        "{body}"
+    );
+    assert!(!body.contains("source_revision"), "no view: {body}");
+    // DENY: another node's ID and a malformed one are the concealed 404, exactly an unknown route's answer
+    let (unknown_status, _, unknown_body) =
+        ask(&h, ctl("/v1/system/no-such-route", Some(&token)).as_bytes());
+    assert_eq!(unknown_status, 404, "{unknown_body}");
+    for other in [node(32).to_text(), "nd_".to_owned(), "x".to_owned()] {
+        for t in [&token, &restricted] {
+            let (status, _, body) = ask(&h, ctl(&item(&other), Some(t)).as_bytes());
+            assert_eq!(status, 404, "{other}: {body}");
+            assert!(json(&body).get("detail_code").is_none(), "{body}");
+            assert_eq!(
+                without_request_id(&body),
+                without_request_id(&unknown_body),
+                "{other}"
+            );
+        }
+    }
+
+    // ALLOW: node.admin on its own ID
+    let (status, head, body) = ask(&h, ctl(&own, Some(&token)).as_bytes());
+    assert_eq!(status, 200, "{body}");
+    assert!(head.contains("content-type: application/json"), "{head}");
+    let v: NodeView = serde_json::from_str(&body).unwrap();
+    assert_eq!(v.node_id, node(31).to_text());
+    assert_eq!(json(&body)["authority_scope"], "node");
+    assert_eq!(v.core.version, env!("CARGO_PKG_VERSION"));
+    assert_eq!(v.core.source_revision, crate::build_info::SOURCE_REVISION);
+    assert_eq!(v.core.build_profile, crate::build_info::BUILD_PROFILE);
+    let p = v.platform.as_ref().expect("the packages store's facts");
+    assert_eq!(
+        (
+            p.deployment_profile.as_str(),
+            p.host_class.as_deref(),
+            p.triple.as_str(),
+            p.os.as_str(),
+            p.kernel.as_str(),
+            p.glibc.as_str()
+        ),
+        (
+            "generic-host",
+            Some("generic-x86_64-nvme"),
+            "x86_64-unknown-linux-gnu",
+            "ubuntu-22.04",
+            "6.8",
+            "2.35"
+        )
+    );
+    assert_eq!((&p.card, &p.bsp, &p.doca), (&None, &None, &None));
+    assert!(!body.contains("sse4_2"), "no CPU features: {body}");
+    assert_eq!(v.platform_unavailable_reason, None);
+    assert_eq!(
+        (
+            v.development.mode.as_str(),
+            v.development.development_epoch.as_str()
+        ),
+        ("production", "1")
+    );
+    let roles: Vec<_> = v
+        .roles
+        .iter()
+        .map(|r| (r.role.as_str(), r.assigned))
+        .collect();
+    assert_eq!(roles, [("lb", false), ("storage", false), ("kms", false)]);
+    assert_eq!(v.installed_count, 0);
+    assert_eq!(v.links.footprint, "/v1/system/footprint");
+
+    // ALLOW: a host without platform facts says so, never an invented platform
+    let bare = host(&d2.0, 33);
+    claim(&bare, "admin");
+    let t2 = login(&bare, "admin");
+    let (status, _, body) = ask(&bare, ctl(&item(&node(33).to_text()), Some(&t2)).as_bytes());
+    assert_eq!(status, 200, "{body}");
+    let v: NodeView = serde_json::from_str(&body).unwrap();
+    assert!(
+        v.platform.is_none() && json(&body)["platform"].is_null(),
+        "{body}"
+    );
+    assert_eq!(
+        v.platform_unavailable_reason.as_deref(),
+        Some(PLATFORM_FACTS_UNAVAILABLE)
     );
 }
 
@@ -1006,7 +1157,9 @@ fn capabilities_reports_the_compiled_features() {
     };
     assert_eq!(state("API-B24"), Some(FeatureState::ImplementedUnqualified));
     assert_eq!(state("API-B28"), Some(FeatureState::Planned));
-    assert_eq!(state("API-B01"), None, "no registry row, not reported");
+    // S6-R7: API-B01's node view row is served
+    assert_eq!(state("API-B01"), Some(FeatureState::ImplementedUnqualified));
+    assert_eq!(state("API-B02"), None, "no registry row, not reported");
     assert_eq!(json(&body)["authority_scope"], "node");
 }
 
