@@ -90,6 +90,72 @@ pub(crate) const WINDOW_BYTES: usize = 61_440;
 
 /// A GET's window: the plan's `window_size` (the lb's receive bound, `validate_event`), capped by what one frame of
 /// this stream can carry. Never 0.
+/// How a GET's windows leave: `window` bytes each, inline frames or (operator q44 R-E, `relay`) slots of the session's
+/// relay pool.
+#[derive(Clone, Copy, Debug)]
+struct GetEgress {
+    window: usize,
+    relay: bool,
+}
+
+/// (operator q44 R-E) One GET window over the session's relay pool: waits for the lb's grant of window `seq` (its
+/// `WindowGrant` entries arrive in window order, ahead of the windows they open), copies `chunk` into that slot, then
+/// posts `WindowPosted` naming the slot. Storage never writes a slot it was not granted for this window (SEAM-09
+/// INV-TR-05/31); the lb checks the slot and its generation against its own ledger before any byte leaves.
+///
+/// # Errors
+/// The rule broken: the stream ended, a non-grant event, a grant out of order or malformed, the pool absent, a slot
+/// the pool does not have.
+fn relay_window(
+    io: &mut dyn StreamIo,
+    grants: &mut std::collections::VecDeque<(u32, Vec<u8>)>,
+    seq: u32,
+    offset: u64,
+    chunk: &[u8],
+    crc32c: u32,
+) -> Result<(), &'static str> {
+    while grants.is_empty() {
+        let ev = io.recv_event().map_err(|_| "the stream ended")?;
+        nv_stx_rpc::exec::validate_relay_event(&ev)
+            .map_err(|_| "a relay event outside its shape")?;
+        match ev.event {
+            Some(px::stream_event::Event::WindowGrant(g)) => {
+                grants.extend(
+                    g.grants
+                        .into_iter()
+                        .map(|e| (e.window_seq, e.remote_window)),
+                );
+            }
+            _ => return Err("an event other than a WindowGrant on a LocalRelay GET"),
+        }
+    }
+    let (granted, r) = grants.pop_front().ok_or("no grant")?;
+    if granted != seq {
+        return Err("a grant out of window order");
+    }
+    let slot =
+        nv_stx_transport::local_ipc::relay::LocalSlotRef::decode(&r).ok_or("a slot reference")?;
+    let pool = io.relay().ok_or("no relay pool")?;
+    if !pool.write(slot.slot, chunk) {
+        return Err("a slot outside the pool");
+    }
+    let len = u32::try_from(chunk.len()).map_err(|_| "a window over u32")?;
+    let posted = px::StreamEvent {
+        event: Some(px::stream_event::Event::WindowPosted(px::WindowPosted {
+            seq,
+            logical_offset: offset,
+            len,
+            window: r,
+            crc32c,
+        })),
+    };
+    if io.send_event(posted) {
+        Ok(())
+    } else {
+        Err("the session is gone")
+    }
+}
+
 fn get_window(plan: Option<&px::TransportPlan>, io: &dyn StreamIo) -> usize {
     plan.and_then(|p| usize::try_from(p.window_size).ok())
         .unwrap_or(WINDOW_BYTES)
@@ -758,9 +824,10 @@ impl SessionExec {
         scope: NamespaceScope,
         t: &px::ReadTarget,
         held: Option<crate::meta_host::HeldView>,
-        window: usize,
+        egress: GetEgress,
         io: &mut dyn StreamIo,
     ) -> proto::ResponseEnvelope {
+        let GetEgress { window, relay } = egress;
         let Some(data) = self.host.data.get() else {
             return no_open_pool();
         };
@@ -884,6 +951,8 @@ impl SessionExec {
         let mut seq: u32 = 0;
         let mut offset = meta.range.start();
         let mut sent: u64 = 0;
+        // operator q44 R-E: the slots the lb granted this stream and storage has not yet written, in window order
+        let mut grants = std::collections::VecDeque::new();
         loop {
             let t = super::spans::Timer::start();
             let next = rt.block_on(get.next());
@@ -899,8 +968,14 @@ impl SessionExec {
                 let len = u32::try_from(chunk.len()).unwrap_or(u32::MAX);
                 // the hardware CRC32C (crc-fast); the byte-table one in nv-stx-metadata is for value bytes only
                 let crc32c = nv_stx_format::crc32c::crc32c(chunk);
-                // sent from the lease's bytes, with no copy (StreamIo::send_window)
-                if !io.send_window(seq, offset, chunk, crc32c) {
+                if relay {
+                    // operator q44 R-E: copied once, from the lease into the slot granted for this window
+                    if let Err(r) = relay_window(io, &mut grants, seq, offset, chunk, crc32c) {
+                        tracing::warn!(rule = r, seq, "exec: a LocalRelay GET window refused");
+                        return code(RpcStatus::ProtocolViolation, err::ERR_MALFORMED_MESSAGE);
+                    }
+                } else if !io.send_window(seq, offset, chunk, crc32c) {
+                    // sent from the lease's bytes, with no copy (StreamIo::send_window)
                     return code(RpcStatus::Failed, err::ERR_TRANSPORT_LOST);
                 }
                 seq = seq.wrapping_add(1);
@@ -1760,8 +1835,22 @@ impl SessionExec {
                     tracing::info!("exec: GET refused, the namespace requires read audit (pilot)");
                     return code(RpcStatus::Failed, err::ERR_FEATURE_DISABLED);
                 }
-                let window = get_window(d.transport.as_ref(), io);
-                self.get(&admitted, scope, t, held, window, io)
+                // operator q44 R-E: a LocalRelay plan's windows are slots of the session's bound pool, one slot wide;
+                // never served inline instead (SEAM-08 INV-RPC-04: no silent transport substitution)
+                let relay = d
+                    .transport
+                    .as_ref()
+                    .is_some_and(|p| p.kind == nv_stx_rpc::exec::TRANSPORT_LOCAL_RELAY);
+                if relay && io.relay().is_none() {
+                    tracing::warn!("exec: a LocalRelay GET on a session with no bound relay pool");
+                    return code(RpcStatus::TransportUnavailable, err::ERR_UNSUPPORTED);
+                }
+                let window = if relay {
+                    nv_stx_transport::local_ipc::relay::SLOT_SIZE
+                } else {
+                    get_window(d.transport.as_ref(), io)
+                };
+                self.get(&admitted, scope, t, held, GetEgress { window, relay }, io)
             }
             (Some(px::target_identity::Kind::Put(_)), AdmittedTarget::Put { .. }) => {
                 self.put(admitted, scope, io)
@@ -2136,6 +2225,143 @@ mod tests {
         fn max_window(&self) -> usize {
             self.0
         }
+    }
+
+    /// (operator q44 R-E) A stream over a relay pool: the lb's grants are queued, the posts recorded.
+    struct RelayIo {
+        pool: nv_stx_transport::local_ipc::relay::RelayPool,
+        events: std::collections::VecDeque<px::StreamEvent>,
+        posted: Vec<px::StreamEvent>,
+    }
+
+    impl StreamIo for RelayIo {
+        fn recv_event(&mut self) -> Result<px::StreamEvent, StreamClosed> {
+            self.events.pop_front().ok_or(StreamClosed)
+        }
+        fn send_event(&mut self, ev: px::StreamEvent) -> bool {
+            self.posted.push(ev);
+            true
+        }
+        fn relay(&self) -> Option<&nv_stx_transport::local_ipc::relay::RelayPool> {
+            Some(&self.pool)
+        }
+    }
+
+    fn relay_grant(entries: &[(u32, u32, u64)]) -> px::StreamEvent {
+        use nv_stx_transport::local_ipc::relay::LocalSlotRef;
+        px::StreamEvent {
+            event: Some(px::stream_event::Event::WindowGrant(px::WindowGrant {
+                grants: entries
+                    .iter()
+                    .map(|&(window_seq, slot, owner_gen)| px::WindowGrantEntry {
+                        window_seq,
+                        remote_window: LocalSlotRef { slot, owner_gen }.encode().to_vec(),
+                    })
+                    .collect(),
+            })),
+        }
+    }
+
+    // ALLOW: storage writes each window into the slot granted for it and posts that slot's reference, in order
+    #[test]
+    fn a_relay_window_goes_into_its_granted_slot_and_posts_the_reference() {
+        use nv_stx_transport::local_ipc::relay::{LocalSlotRef, RelayPool};
+        let pool = RelayPool::create(4).expect("pool");
+        let mine = RelayPool::adopt(
+            rustix::io::fcntl_dupfd_cloexec(pool.fd(), 0).expect("dup"),
+            4,
+        )
+        .expect("adopt");
+        let mut io = RelayIo {
+            pool: mine,
+            events: [relay_grant(&[(0, 2, 7), (1, 0, 9)])].into(),
+            posted: Vec::new(),
+        };
+        let mut grants = std::collections::VecDeque::new();
+        let a = vec![0xA5u8; 1000];
+        let b = vec![0x5Au8; 300];
+        assert_eq!(relay_window(&mut io, &mut grants, 0, 0, &a, 11), Ok(()));
+        assert_eq!(relay_window(&mut io, &mut grants, 1, 1000, &b, 12), Ok(()));
+        // the lb's own mapping reads what storage wrote, slot by slot
+        assert_eq!(pool.read(2, 1000), Some(&a[..]));
+        assert_eq!(pool.read(0, 300), Some(&b[..]));
+        let refs: Vec<_> = io
+            .posted
+            .iter()
+            .map(|e| match &e.event {
+                Some(px::stream_event::Event::WindowPosted(w)) => (
+                    w.seq,
+                    w.logical_offset,
+                    w.len,
+                    LocalSlotRef::decode(&w.window),
+                    w.crc32c,
+                ),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            refs,
+            [
+                (
+                    0,
+                    0,
+                    1000,
+                    Some(LocalSlotRef {
+                        slot: 2,
+                        owner_gen: 7
+                    }),
+                    11
+                ),
+                (
+                    1,
+                    1000,
+                    300,
+                    Some(LocalSlotRef {
+                        slot: 0,
+                        owner_gen: 9
+                    }),
+                    12
+                )
+            ]
+        );
+    }
+
+    // DENY: storage writes no slot without the grant for that very window: no grant (the stream ended), a grant for
+    // another window, a slot the pool does not have, or another event in its place
+    #[test]
+    fn a_relay_window_without_its_grant_writes_nothing() {
+        use nv_stx_transport::local_ipc::relay::RelayPool;
+        let run = |events: Vec<px::StreamEvent>| {
+            let pool = RelayPool::create(2).expect("pool");
+            let mut io = RelayIo {
+                pool,
+                events: events.into(),
+                posted: Vec::new(),
+            };
+            let r = relay_window(
+                &mut io,
+                &mut std::collections::VecDeque::new(),
+                0,
+                0,
+                &[1u8; 64],
+                0,
+            );
+            let untouched = (0..2).all(|s| {
+                io.pool
+                    .read(s, 64)
+                    .is_some_and(|b| b.iter().all(|x| *x == 0))
+            });
+            (r.is_err(), io.posted.is_empty(), untouched)
+        };
+        assert_eq!(run(vec![]), (true, true, true));
+        assert_eq!(run(vec![relay_grant(&[(1, 0, 1)])]), (true, true, true));
+        assert_eq!(run(vec![relay_grant(&[(0, 5, 1)])]), (true, true, true));
+        let end = px::StreamEvent {
+            event: Some(px::stream_event::Event::StreamEnd(px::StreamEnd {
+                total_len: 0,
+            })),
+        };
+        assert_eq!(run(vec![end]), (true, true, true));
     }
 
     /// Stage 1: a GET's window is the plan's `window_size` where the stream can carry it, else the stream's cap; a

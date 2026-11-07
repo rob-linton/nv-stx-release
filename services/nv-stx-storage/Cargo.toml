@@ -50,7 +50,8 @@ nv-stx-extension = { workspace = true, features = ["full"] }
 nv-stx-extension-api = { workspace = true }
 nv-stx-rpc = { workspace = true }
 nv-stx-mgmt-api = { workspace = true }
-nv-stx-transport = { workspace = true }
+# operator q44 R-E: `ipc-relay`, the lb-owned GET relay pool this storage adopts after BindRelayPool (SEAM-09 TL-01 local)
+nv-stx-transport = { workspace = true, features = ["ipc-relay"] }
 nv-stx-metadata = { workspace = true }
 nv-stx-encoded-store = { workspace = true }
 nv-stx-locks = { workspace = true }
