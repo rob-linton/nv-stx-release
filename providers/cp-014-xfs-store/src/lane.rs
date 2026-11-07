@@ -34,10 +34,12 @@ use std::io::IoSlice;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
-use nv_stx_encoded_store::store::{MAX_READ_WINDOW, StoredRange, VerifiedBlocks};
+use nv_stx_encoded_store::store::{
+    MAX_READ_WINDOW, MAX_VERIFIED_BLOCKS, StoredRange, VerifiedBlocks,
+};
 use nv_stx_errors::{NvStxError, pf};
 use nv_stx_format::FormatError;
-use nv_stx_format::crc32c::crc32c;
+use nv_stx_format::crc32c::{crc32c, crc32c_of_blocks};
 use nv_stx_format::locator::RecordLocatorV1;
 use nv_stx_format::record::{
     DecodeOptions, DecodedPrefix, RecordHeaderV1, ReprRegistry, TRAILER_LEN, block_crcs_into,
@@ -976,6 +978,61 @@ impl SegmentReader {
             window: p.window,
             blocks: VerifiedBlocks::from_table(cbs, p.first, crcs)?,
         })
+    }
+
+    /// Rule (SEAM-04 §3.17, the sealed whole read; `EncodedStore::read_record_for_seal`): reads the record's whole
+    /// payload straight into `out[.. stored_length]` and returns the stored length with, when this read made no data
+    /// pass, every block's CRC from the record's table. The prefix and its CRC, the record's identity and span, and the
+    /// trailer are checked as on every read, each with its own error. With 1 to `MAX_VERIFIED_BLOCKS` blocks the bytes
+    /// are not read again here: the table must tile the payload, its combined CRC-32C must equal the trailer's
+    /// `payload_crc32c`, and the caller verifies every byte against the returned CRCs before using any. A longer
+    /// table takes the full checks of `read_range` and returns `None`.
+    ///
+    /// # Errors
+    /// As [`SegmentReader::read_range`]; `PF_LENGTH_OVERFLOW` for an `out` shorter than the payload, before it is read.
+    pub fn read_whole_for_seal(
+        &self,
+        loc: &RecordLocatorV1,
+        record_id: &[u8; 16],
+        out: &mut [u8],
+        reg: &dyn ReprRegistry,
+        scratch: &mut ReadScratch,
+    ) -> Result<(u64, Option<VerifiedBlocks>), NvStxError> {
+        // SEAM-04 INV-PF-09: the prefix, its CRC and the record's identity and span, before any payload byte
+        let p = self.plan_window(loc, record_id, 0, 0, reg, scratch)?;
+        let d = scratch.prefix.as_ref().ok_or_else(overflow)?;
+        let stored = d.header.stored_length;
+        let len = usize::try_from(stored).map_err(|_| overflow())?;
+        let payload = out.get_mut(..len).ok_or_else(|| {
+            NvStxError::from(FormatError::LengthOverflow(
+                "buffer shorter than the payload",
+            ))
+        })?;
+        read_exact_at(self.seg.as_fd(), payload, p.file_off)?;
+        let mut t = [0u8; TRAILER_LEN];
+        read_exact_at(self.seg.as_fd(), &mut t, p.trailer_off)?;
+        let tr = verify_trailer(&d.header, d.prefix_crc, &t)?;
+        let cbs = d.header.check_block_size;
+        if (1..=MAX_VERIFIED_BLOCKS).contains(&d.block_crcs.len()) {
+            // SEAM-04 INV-PF-13: no data pass here; the table (protected by the prefix CRC the locator names) must tile
+            // the payload and agree with the trailer, and the caller's sealed verifier checks every block against it
+            // before any byte is used. The payload_crc32c check is a consistency check of the table, not of the bytes
+            let whole = crc32c_of_blocks(&d.block_crcs, u64::from(cbs), stored)
+                .ok_or(FormatError::Torn("block table does not tile the payload"))?;
+            if whole != tr.payload_crc {
+                return Err(FormatError::ChecksumMismatch("payload_crc32c").into());
+            }
+            return Ok((
+                stored,
+                Some(VerifiedBlocks::from_table(cbs, 0, &d.block_crcs)?),
+            ));
+        }
+        // SEAM-04 INV-PF-13: a table too long to return: every block and the payload CRC verify here, as read_range
+        verify_blocks(d, 0, payload)?;
+        if crc32c(payload) != tr.payload_crc {
+            return Err(FormatError::ChecksumMismatch("payload_crc32c").into());
+        }
+        Ok((stored, None))
     }
 
     /// §3.17 steps 3-4 before any payload byte: the locator against the segment, the prefix and its CRC, the record's
