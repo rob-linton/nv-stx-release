@@ -28,14 +28,18 @@ pub const SEAM_VERSION: &str = "1.0";
 pub mod context;
 pub mod decision;
 
-pub use context::MetadataContext;
+pub use context::{CommittedEvent, MetadataContext};
 pub use nv_stx_plugin_sdk_macros::hook;
 pub use nv_stx_plugin_sdk_rt::HookEntry;
 
-use decision::Decision;
+use decision::{Decision, Reason};
 
 /// The signature of a metadata gate.
 pub type HookFn = fn(&MetadataContext) -> Decision;
+
+/// The signature of an `object.committed` observer: `Ok(())` acknowledges the event; `Err` is a typed author error
+/// with a bounded reason. Neither changes the acknowledged PUT (SEAM-16 INV-EXT-24).
+pub type EventFn = fn(&CommittedEvent) -> Result<(), Reason>;
 
 /// Runs a worker with the given hooks; `plugin!` calls it from `main`.
 pub fn run(entry: &str, hooks: &[HookEntry]) -> std::process::ExitCode {
@@ -56,13 +60,25 @@ macro_rules! plugin {
 /// Used by the code `#[hook]` generates; not part of the author API.
 #[doc(hidden)]
 pub mod __private {
-    use crate::{HookFn, MetadataContext};
-    pub use nv_stx_plugin_sdk_rt::proto::{Decision as WireDecision, MetadataInput};
+    use crate::{CommittedEvent, EventFn, HookFn, MetadataContext};
+    pub use nv_stx_plugin_sdk_rt::Handler;
+    pub use nv_stx_plugin_sdk_rt::proto::{
+        CommittedInput, Decision as WireDecision, MetadataInput, WorkerError,
+    };
 
     /// Runs the typed handler `f` of `hook` on a wire input and returns the wire decision. The parameter type
     /// pins the handler signature: a `#[hook]` function with another signature does not compile.
     pub fn dispatch(hook: &str, input: &MetadataInput, f: HookFn) -> WireDecision {
         f(&MetadataContext::from_input(hook, input)).to_proto()
+    }
+
+    /// Runs the typed observer `f` on a committed-object input: `Ok` becomes the wire `Ack`, `Err` a typed author
+    /// error carrying the reason. The parameter type pins the observer signature, as for [`dispatch`].
+    pub fn dispatch_event(input: &CommittedInput, f: EventFn) -> Result<(), WorkerError> {
+        f(&CommittedEvent::from_input(input)).map_err(|r| WorkerError {
+            code: String::new(),
+            detail: r.as_str().to_owned(),
+        })
     }
 }
 
@@ -70,5 +86,5 @@ pub mod __private {
 pub mod prelude {
     pub use crate::decision::{Decision, Reason};
     pub use crate::hook;
-    pub use crate::{HookEntry, MetadataContext};
+    pub use crate::{CommittedEvent, HookEntry, MetadataContext};
 }

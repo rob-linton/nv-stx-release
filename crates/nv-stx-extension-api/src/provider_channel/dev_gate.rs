@@ -5,6 +5,9 @@
 //!
 //! Development only: the family is bound only by storage's bed feature `dev-gate`, which no default, generic or
 //! release graph enables, and nothing it answers is isolation, integration or card evidence.
+//!
+//! Minor 1 (WP-D1-07 task 5 slice 1) adds the `object.committed` method (code 0x0008): a [`CommittedRequest`]
+//! answered by a [`CommittedReply`], delivered after the PUT is acknowledged, so no answer alters it (INV-EXT-24).
 
 use prost::Message as _;
 
@@ -16,8 +19,103 @@ use crate::hooks::{BoundedReason, GateOutcome};
 pub const FAMILY: &str = "nv-stx.dev-gate.v1";
 /// Its major version.
 pub const MAJOR: u32 = 1;
-/// Its minor version.
-pub const MINOR: u32 = 0;
+/// Its minor version (1: the `object.committed` method).
+pub const MINOR: u32 = 1;
+
+/// `CommittedReply.outcome`: the worker acknowledged the event.
+pub const COMMITTED_ACK: u32 = 1;
+/// `CommittedReply.outcome`: the worker answered a typed author error, with `reason`.
+pub const COMMITTED_ERROR: u32 = 2;
+
+/// What an `object.committed` observer is told of a committed PutObject: no body handle, no version reference yet.
+#[derive(Clone, Copy, Debug)]
+pub struct CommittedView<'a> {
+    /// The bucket name.
+    pub bucket: &'a [u8],
+    /// The object key.
+    pub key: &'a [u8],
+    /// The object's length in bytes.
+    pub size: u64,
+    /// The client's `Content-Type`; empty when none was sent.
+    pub content_type: &'a [u8],
+    /// `x-amz-meta-*` (name without the prefix, value), ascending by name.
+    pub user_metadata: &'a [(&'a [u8], &'a [u8])],
+}
+
+/// The `object.committed` `DISPATCH` body.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct CommittedRequest {
+    /// The bucket name.
+    #[prost(bytes = "vec", tag = "1")]
+    pub bucket: Vec<u8>,
+    /// The object key.
+    #[prost(bytes = "vec", tag = "2")]
+    pub key: Vec<u8>,
+    /// The object's length in bytes.
+    #[prost(uint64, tag = "3")]
+    pub size: u64,
+    /// The client's `Content-Type`; empty when none.
+    #[prost(bytes = "vec", tag = "4")]
+    pub content_type: Vec<u8>,
+    /// `x-amz-meta-*`, ascending by name.
+    #[prost(message, repeated, tag = "5")]
+    pub user_metadata: Vec<MetadataEntry>,
+}
+
+/// The `object.committed` `DISPATCH_RESULT` body.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct CommittedReply {
+    /// [`COMMITTED_ACK`] or [`COMMITTED_ERROR`]; anything else is a broken provider.
+    #[prost(uint32, tag = "1")]
+    pub outcome: u32,
+    /// The author error's reason, bounded by `MAX_REASON_BYTES`.
+    #[prost(string, tag = "2")]
+    pub reason: String,
+}
+
+/// Encodes the `object.committed` request body of `input`.
+pub fn encode_committed(input: CommittedView<'_>) -> Vec<u8> {
+    CommittedRequest {
+        bucket: input.bucket.to_vec(),
+        key: input.key.to_vec(),
+        size: input.size,
+        content_type: input.content_type.to_vec(),
+        user_metadata: input
+            .user_metadata
+            .iter()
+            .map(|(n, v)| MetadataEntry {
+                name: n.to_vec(),
+                value: v.to_vec(),
+            })
+            .collect(),
+    }
+    .encode_to_vec()
+}
+
+/// Decodes an `object.committed` request body.
+pub fn decode_committed(body: &[u8]) -> Result<CommittedRequest, ExtError> {
+    CommittedRequest::decode(body).map_err(|_| ExtError::ProviderUnavailable)
+}
+
+/// Encodes an `object.committed` reply: `Ok` is [`COMMITTED_ACK`], `Err(reason)` [`COMMITTED_ERROR`].
+pub fn encode_committed_reply(outcome: Result<(), &str>) -> Vec<u8> {
+    let (outcome, reason) = match outcome {
+        Ok(()) => (COMMITTED_ACK, String::new()),
+        Err(r) => (COMMITTED_ERROR, BoundedReason::new(r).as_str().to_owned()),
+    };
+    CommittedReply { outcome, reason }.encode_to_vec()
+}
+
+/// Decodes an `object.committed` reply: `Ok` only for [`COMMITTED_ACK`]. An author error is `HookError`; a malformed
+/// body or an unknown outcome is `ProviderUnavailable`.
+pub fn decode_committed_reply(body: &[u8]) -> Result<(), ExtError> {
+    let r = CommittedReply::decode(body).map_err(|_| ExtError::ProviderUnavailable)?;
+    match r.outcome {
+        COMMITTED_ACK => Ok(()),
+        COMMITTED_ERROR => Err(ExtError::HookError),
+        _ => Err(ExtError::ProviderUnavailable),
+    }
+}
 
 /// `GateReply.outcome`: continue (no additional veto).
 pub const OUTCOME_CONTINUE: u32 = 1;
@@ -150,6 +248,47 @@ mod tests {
         .encode_to_vec();
         assert_eq!(decode_reply(&unknown), Err(ExtError::ProviderUnavailable));
         assert_eq!(decode_reply(&[0xFF]), Err(ExtError::ProviderUnavailable));
+    }
+
+    #[test]
+    fn committed_round_trips_and_only_ack_is_ok() {
+        let md: [(&[u8], &[u8]); 1] = [(b"dataset-id", b"ds-7")];
+        let body = encode_committed(CommittedView {
+            bucket: b"b1",
+            key: b"k/1",
+            size: 65536,
+            content_type: b"text/csv",
+            user_metadata: &md,
+        });
+        let r = decode_committed(&body).unwrap();
+        assert_eq!(
+            (r.bucket.as_slice(), r.key.as_slice(), r.size),
+            (&b"b1"[..], &b"k/1"[..], 65536)
+        );
+        assert_eq!(r.user_metadata.len(), 1);
+        // ALLOW: an ack is Ok
+        assert_eq!(
+            decode_committed_reply(&encode_committed_reply(Ok(()))),
+            Ok(())
+        );
+        // DENY: an author error, an empty body (outcome 0) and an unknown outcome are never Ok
+        assert_eq!(
+            decode_committed_reply(&encode_committed_reply(Err("bad"))),
+            Err(ExtError::HookError)
+        );
+        assert_eq!(
+            decode_committed_reply(&[]),
+            Err(ExtError::ProviderUnavailable)
+        );
+        let unknown = CommittedReply {
+            outcome: 7,
+            reason: String::new(),
+        }
+        .encode_to_vec();
+        assert_eq!(
+            decode_committed_reply(&unknown),
+            Err(ExtError::ProviderUnavailable)
+        );
     }
 
     #[test]

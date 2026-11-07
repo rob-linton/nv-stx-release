@@ -6,6 +6,9 @@
 //! outcome. nv-stx-storage links this crate only under its bed feature `dev-gate`, which check-layers keeps out of the
 //! default, generic and every release graph; a default storage build keeps the zero-plugin host.
 //!
+//! WP-D1-07 task 5 slice 1: [`DevGate::committed`] delivers `object.committed` the same way (family minor 1), which
+//! storage calls only after the PUT is acknowledged, off the request thread (INV-EXT-24).
+//!
 //! Fail closed (SEAM-16 INV-EXT-18, INV-EXT-39): an absent socket is `ProviderMissing`; a refused connection, a
 //! `HELLO` that does not pin the configured release digest or account, a timeout, a broken session, a provider
 //! status or a reply this release does not know is `ProviderUnavailable`. None of them ever lets a PUT through, and a
@@ -109,9 +112,44 @@ impl DevGate {
         input: MetadataView<'_>,
         deadline: Duration,
     ) -> Result<GateOutcome, ExtError> {
+        let reply = self.call(
+            operation_id,
+            hook,
+            &dev_gate::encode_request(input),
+            deadline,
+        )?;
+        dev_gate::decode_reply(&reply)
+    }
+
+    /// Delivers one `object.committed` event (family minor 1), keyed by the PUT's operation ID. The caller sends it
+    /// after the PUT is acknowledged (SEAM-16 INV-EXT-24), so every outcome is only reported: `Ok` is the worker's
+    /// ack, `HookError` its typed author error, and a missing or failed provider is as for [`DevGate::gate`].
+    pub fn committed(
+        &self,
+        operation_id: u128,
+        hook: HookId,
+        input: dev_gate::CommittedView<'_>,
+        deadline: Duration,
+    ) -> Result<(), ExtError> {
+        let reply = self.call(
+            operation_id,
+            hook,
+            &dev_gate::encode_committed(input),
+            deadline,
+        )?;
+        dev_gate::decode_committed_reply(&reply)
+    }
+
+    /// One `DISPATCH` of `hook` with `body`; the reply body when the provider answered without a status.
+    fn call(
+        &self,
+        operation_id: u128,
+        hook: HookId,
+        body: &[u8],
+        deadline: Duration,
+    ) -> Result<Vec<u8>, ExtError> {
         let ids = DispatchIds::new(ReconcileRef::Operation { operation_id }, [0; 32])
             .map_err(|e| gate_error(&e))?;
-        let body = dev_gate::encode_request(input);
         let mut held = self
             .session
             .lock()
@@ -125,8 +163,8 @@ impl DevGate {
             return Err(ExtError::ProviderUnavailable);
         };
         // the provider offers exactly one family, so the negotiated family is index 0
-        match session.dispatch(0, hook.code(), &body, deadline, &ids) {
-            Ok(reply) if reply.status_code().is_none() => dev_gate::decode_reply(&reply.body),
+        match session.dispatch(0, hook.code(), body, deadline, &ids) {
+            Ok(reply) if reply.status_code().is_none() => Ok(reply.body),
             // SEAM-16 INV-EXT-18: a provider status (its worker failed, timed out or died) is a gate failure
             Ok(_) => Err(ExtError::ProviderUnavailable),
             Err(e) => {

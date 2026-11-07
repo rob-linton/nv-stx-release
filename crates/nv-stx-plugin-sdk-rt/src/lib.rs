@@ -27,6 +27,18 @@ use std::process::ExitCode;
 /// A metadata gate on the wire: request metadata in, decision out. `#[hook]` generates one per handler.
 pub type WireHookFn = fn(&proto::MetadataInput) -> proto::Decision;
 
+/// An `object.committed` observer on the wire: the committed object in, `Ok` (an `Ack`) or a typed error out.
+pub type WireEventFn = fn(&proto::CommittedInput) -> Result<(), proto::WorkerError>;
+
+/// The generated adapter around the author's handler, by hook kind.
+#[derive(Clone, Copy, Debug)]
+pub enum Handler {
+    /// A synchronous metadata gate (`put.admit`, …).
+    Gate(WireHookFn),
+    /// An asynchronous observer (`object.committed`).
+    Event(WireEventFn),
+}
+
 /// One registered hook, emitted by `#[hook("…")]`.
 #[derive(Clone, Copy, Debug)]
 pub struct HookEntry {
@@ -35,7 +47,7 @@ pub struct HookEntry {
     /// Catalogued hook code (SEAM-16 §3.9).
     pub code: u16,
     /// The generated adapter around the author's handler.
-    pub handler: WireHookFn,
+    pub handler: Handler,
 }
 
 /// Runs the worker: installs the aborting panic hook, adopts fd 3 and serves one session. A clean end (`GOAWAY`, or

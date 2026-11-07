@@ -148,16 +148,34 @@ fn ct_ext_21_message_golden_fixtures() {
                         ctx.binding_set_generation,
                         ctx.deadline_ms
                     ),
-                    (vec![0xDE, 0xAD, 0xBE, 0xEF], 1, 7, 50)
+                    (vec![0xDE, 0xAD, 0xBE, 0xEF], ctx.hook, 7, 50)
                 );
-                let Some(proto::hook_input::Input::Metadata(md)) = m.input.unwrap().input else {
-                    panic!("{}: no metadata input", f.name)
-                };
-                assert_eq!(
-                    md.user_metadata.get("dataset-id").map(String::as_str),
-                    Some("ds-42")
-                );
-                assert_eq!(md.content_type, "text/csv");
+                match (f.name.as_str(), m.input.unwrap().input) {
+                    ("invoke-put-admit.hex", Some(proto::hook_input::Input::Metadata(md))) => {
+                        assert_eq!(ctx.hook, 0x0001);
+                        assert_eq!(
+                            md.user_metadata.get("dataset-id").map(String::as_str),
+                            Some("ds-42")
+                        );
+                        assert_eq!(md.content_type, "text/csv");
+                    }
+                    (
+                        "invoke-object-committed.hex",
+                        Some(proto::hook_input::Input::Committed(ev)),
+                    ) => {
+                        assert_eq!(ctx.hook, 0x0008);
+                        assert_eq!(
+                            (ev.bucket.as_str(), ev.key.as_str(), ev.size),
+                            ("b1", "k/1", 65_536)
+                        );
+                        assert_eq!(
+                            ev.user_metadata.get("dataset-id").map(String::as_str),
+                            Some("ds-42")
+                        );
+                        assert_eq!(ev.content_type, "text/csv");
+                    }
+                    (n, other) => panic!("{n}: unexpected input {other:?}"),
+                }
                 (s, c)
             }
             "InvokeResult" => {
@@ -171,6 +189,7 @@ fn ct_ext_21_message_golden_fixtures() {
                         assert_eq!(d.reason, "dataset-id metadata is required");
                     }
                     ("invoke-result-error.hex", Some(R::Error(e))) => assert_eq!(e.detail, "boom"),
+                    ("invoke-result-ack.hex", Some(R::Ack(_))) => {}
                     // the undefined field is skipped: no result at all, which the broker reads as Indeterminate
                     ("invoke-result-wrong-field.hex", None) => {}
                     (n, other) => panic!("{n}: unexpected result {other:?}"),
@@ -266,7 +285,7 @@ fn ct_ext_84_the_broker_reader_agrees_with_the_fixtures() {
                             f.name
                         );
                     }
-                    (None, None) => {}
+                    (Some(R::Ack(_)), Some(recv::ResultView::Ack)) | (None, None) => {}
                     (p, r) => panic!("{}: prost {p:?}, reader {r:?}", f.name),
                 }
                 read += 1;

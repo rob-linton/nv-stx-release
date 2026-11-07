@@ -19,14 +19,19 @@ use proc_macro::{Delimiter, TokenStream, TokenTree};
 const SEAM_VERSION: &str = "1.0";
 
 /// The synchronous metadata gates the worker runtime serves, with their SEAM-16 §3.9 codes.
-const SUPPORTED: [(&str, u16); 6] = [
+const SUPPORTED: [(&str, u16); 7] = [
     ("put.admit", 0x0001),
+    ("object.committed", 0x0008),
     ("get.admit", 0x0009),
     ("get.prepare", 0x000A),
     ("mutation.admit", 0x0012),
     ("head.admit", 0x0018),
     ("list.admit", 0x0019),
 ];
+
+/// The supported hooks whose handler is an observer (`fn(&CommittedEvent) -> Result<(), Reason>`); every other
+/// supported hook is a metadata gate (`fn(&MetadataContext) -> Decision`).
+const OBSERVERS: [&str; 1] = ["object.committed"];
 
 /// Every catalogued hook name (SEAM-16 §3.9), for a precise diagnostic.
 const CATALOGUED: [&str; 27] = [
@@ -78,7 +83,8 @@ fn validate(name: &str) -> Result<u16, String> {
     if CATALOGUED.contains(&name) {
         Err(format!(
             "#[hook(\"{name}\")]: catalogued, but this SDK runtime serves only the synchronous metadata gates \
-             (put.admit, get.admit, get.prepare, mutation.admit, head.admit, list.admit)"
+             (put.admit, get.admit, get.prepare, mutation.admit, head.admit, list.admit) and the observer \
+             object.committed"
         ))
     } else {
         Err(format!("#[hook(\"{name}\")]: not a SEAM-16 §3.9 hook name"))
@@ -109,14 +115,27 @@ fn expand(attr: TokenStream, item: TokenStream) -> Result<TokenStream, String> {
     };
     let code = validate(&name)?;
     let fn_name = fn_name(&item)?;
-    let entry = format!(
-        "#[doc(hidden)] #[allow(non_snake_case)] pub(crate) mod {fn_name} {{ \
-         fn adapter(input: &::nv_stx_plugin_sdk::__private::MetadataInput) \
-             -> ::nv_stx_plugin_sdk::__private::WireDecision {{ \
-             ::nv_stx_plugin_sdk::__private::dispatch({name:?}, input, super::{fn_name}) }} \
-         pub const ENTRY: ::nv_stx_plugin_sdk::HookEntry = ::nv_stx_plugin_sdk::HookEntry {{ \
-         hook: {name:?}, code: {code:#06x}, handler: adapter }}; }}"
-    );
+    let entry = if OBSERVERS.contains(&name.as_str()) {
+        format!(
+            "#[doc(hidden)] #[allow(non_snake_case)] pub(crate) mod {fn_name} {{ \
+             fn adapter(input: &::nv_stx_plugin_sdk::__private::CommittedInput) \
+                 -> ::core::result::Result<(), ::nv_stx_plugin_sdk::__private::WorkerError> {{ \
+                 ::nv_stx_plugin_sdk::__private::dispatch_event(input, super::{fn_name}) }} \
+             pub const ENTRY: ::nv_stx_plugin_sdk::HookEntry = ::nv_stx_plugin_sdk::HookEntry {{ \
+             hook: {name:?}, code: {code:#06x}, \
+             handler: ::nv_stx_plugin_sdk::__private::Handler::Event(adapter) }}; }}"
+        )
+    } else {
+        format!(
+            "#[doc(hidden)] #[allow(non_snake_case)] pub(crate) mod {fn_name} {{ \
+             fn adapter(input: &::nv_stx_plugin_sdk::__private::MetadataInput) \
+                 -> ::nv_stx_plugin_sdk::__private::WireDecision {{ \
+                 ::nv_stx_plugin_sdk::__private::dispatch({name:?}, input, super::{fn_name}) }} \
+             pub const ENTRY: ::nv_stx_plugin_sdk::HookEntry = ::nv_stx_plugin_sdk::HookEntry {{ \
+             hook: {name:?}, code: {code:#06x}, \
+             handler: ::nv_stx_plugin_sdk::__private::Handler::Gate(adapter) }}; }}"
+        )
+    };
     let entry: TokenStream = entry
         .parse()
         .map_err(|_| "#[hook]: internal expansion error".to_owned())?;

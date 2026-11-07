@@ -1,0 +1,5 @@
+# INVOKE_RESULT body: an observer's Ack (object.committed), an empty message in the oneof
+# message: InvokeResult
+# expect: ok
+0A 02                    # field 1 outcome (HookResult), length 2
+2A 00                    #   field 5 ack (Ack), length 0

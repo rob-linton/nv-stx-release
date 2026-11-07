@@ -530,10 +530,15 @@ async fn start_and_serve(
             )
             .with_whole_digest_on(cfg.get_whole_digest_on.clone())
             .with_inline_max(cfg.inline_max);
-            // WP-D1-07 slice 2 (bed `dev-gate` builds): put.admit through `nv-stx-plugin dev --serve`
+            // WP-D1-07 slice 2 (bed `dev-gate` builds): put.admit through `nv-stx-plugin dev --serve`, and (task 5
+            // slice 1) object.committed after each acknowledged PUT. One DevGate, so one session: `dev --serve`
+            // answers one session at a time.
             #[cfg(feature = "dev-gate")]
             let host = match &cfg.dev_gate {
-                Some(g) => host.with_gate(Arc::new(nv_stx_dev_gate::DevGate::new(g.clone()))),
+                Some(g) => {
+                    let dg = Arc::new(nv_stx_dev_gate::DevGate::new(g.clone()));
+                    host.with_gate(dg.clone()).with_committed(dg)
+                }
                 None => host,
             };
             Some(Arc::new(host))
