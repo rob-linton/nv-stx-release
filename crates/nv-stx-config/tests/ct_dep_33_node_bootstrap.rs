@@ -84,7 +84,7 @@ fn ct_dep_33_document_example_parses_as_written() {
     );
     assert_eq!(b.management.interface, "oob_net0");
     assert!(b.management.local_socket);
-    assert_eq!(b.resources.preset.to_string(), "empty-core@1");
+    assert_eq!(b.resources.preset.to_string(), "empty-core@2");
     assert_eq!(b.resources.state_budget_bytes.get(), 16_777_216);
     assert_eq!(b.resources.staging_budget_bytes.get(), 2_147_483_648);
     assert!(!b.development.dedicated_card);
