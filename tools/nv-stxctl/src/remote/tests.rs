@@ -673,6 +673,7 @@ fn cli_calls_resolve_to_their_operations() {
         ),
         ("system health show", get(Command::SystemHealthShow)),
         ("trust show", get(Command::TrustShow)),
+        ("trust update", client.trust_update_head(7, key, 2).unwrap()),
         ("operations list", get(Command::OperationsList)),
         (
             "operations show",
@@ -688,6 +689,151 @@ fn cli_calls_resolve_to_their_operations() {
         listed.entry(cmd).or_default().insert(op);
     }
     assert_eq!(built, listed);
+}
+
+/// `trust update` (S1.6 S6-R26). ALLOW: the verb parses; it sends `PUT /v1/system/trust` with `If-Match: "<gen>"`,
+/// the Idempotency-Key, the JSON Content-Type and the session token, then the policy file's exact bytes; `--output
+/// json` prints the answer byte-equal. DENY: a non-decimal or out-of-range `--if-match`, an invalid key, a missing
+/// option, an extra word or the options on another verb are usage errors, and an unreadable file exits 2 before any
+/// connection.
+#[test]
+fn the_trust_update_verb() {
+    let g = ["--endpoint", "https://h:1", "--ca-file", "/c"];
+    let parse = |words: &[&str]| parse_argv(&[&g[..], words].concat()).map(|r| r.command);
+    let key = "trust-update-key-0000001";
+    let (f, m, k) = ("--file", "--if-match", "--idempotency-key");
+    assert_eq!(
+        parse(&["trust", "update", f, "/p.json", m, "7", k, key]),
+        Ok(Command::TrustUpdate {
+            file: PathBuf::from("/p.json"),
+            if_match: 7,
+            key: key.to_owned()
+        })
+    );
+    assert!(USAGE.contains(
+        "trust update --file <policy.json> --if-match <generation> --idempotency-key <key>"
+    ));
+    for bad in [
+        &["trust", "update", f, "/p.json", m, "\"7\"", k, key][..],
+        &["trust", "update", f, "/p.json", m, "+7", k, key],
+        &["trust", "update", f, "/p.json", m, "-1", k, key],
+        &[
+            "trust",
+            "update",
+            f,
+            "/p.json",
+            m,
+            "18446744073709551616",
+            k,
+            key,
+        ],
+        &["trust", "update", f, "/p.json", m, "7", k, "short"],
+        &[
+            "trust",
+            "update",
+            f,
+            "/p.json",
+            m,
+            "7",
+            k,
+            "trust-update-key/0000001",
+        ],
+        &["trust", "update", f, "/p.json", m, "7"],
+        &["trust", "update", m, "7", k, key],
+        &["trust", "update", f, "/p.json", m, "7", k, key, "x"],
+        &["trust", "show", f, "/p.json"],
+        &["operations", "list", k, key],
+    ] {
+        assert!(parse(bad).is_err(), "{bad:?}");
+    }
+    let d = tmp("trustupdate");
+    std::fs::create_dir_all(&d).unwrap();
+    let (cfg, ca) = card(&d);
+    // bytes a re-encoding would change: spacing, member order, an escaped slash and no trailing newline
+    let policy = br#"{ "generation" :8,"policy_class":"pre-release","p":"\/x"}"#.to_vec();
+    let file = d.join("policy.json");
+    std::fs::write(&file, &policy).unwrap();
+    let answer = r#"{ "source" :"journal","generation":"8"}"#.to_owned();
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let reply = answer.clone();
+    std::thread::spawn(move || {
+        let Ok((tcp, _)) = l.accept() else { return };
+        let mut tls = StreamOwned::new(ServerConnection::new(cfg).unwrap(), tcp);
+        let mut req = Vec::new();
+        let mut b = [0u8; 1];
+        // the head, then exactly Content-Length body bytes
+        while tls.read(&mut b).unwrap_or(0) != 0 {
+            req.push(b[0]);
+            if let Some(at) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                let head = String::from_utf8_lossy(req.get(..at).unwrap()).to_ascii_lowercase();
+                let len: usize = head
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length: "))
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0);
+                if req.len() >= at.saturating_add(4).saturating_add(len) {
+                    break;
+                }
+            }
+        }
+        let _ = tx.send(req);
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\netag: \"8\"\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}",
+            reply.len()
+        );
+        let _ = tls.write_all(resp.as_bytes());
+        tls.conn.send_close_notify();
+        let _ = tls.flush();
+    });
+    let mut r = remote(port, ca);
+    r.token_file = Some(token_file(&d, "tok", "nvx1a_secretvalue\n", 0o600));
+    r.command = Command::TrustUpdate {
+        file: file.clone(),
+        if_match: 7,
+        key: key.to_owned(),
+    };
+    r.output = Output::Json;
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    assert_eq!(
+        run(&r, &mut out, &mut err),
+        0,
+        "{}",
+        String::from_utf8_lossy(&err)
+    );
+    assert_eq!(out, answer.as_bytes(), "json is the body unchanged");
+    let req = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let at = req.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+    let head = std::str::from_utf8(req.get(..at.saturating_add(4)).unwrap()).unwrap();
+    assert!(
+        head.starts_with("PUT /v1/system/trust HTTP/1.1\r\n"),
+        "{head}"
+    );
+    for line in [
+        "If-Match: \"7\"".to_owned(),
+        format!("Idempotency-Key: {key}"),
+        "Content-Type: application/json".to_owned(),
+        format!("Content-Length: {}", policy.len()),
+        "Authorization: Bearer nvx1a_secretvalue".to_owned(),
+    ] {
+        assert!(head.contains(&format!("\r\n{line}\r\n")), "{line}: {head}");
+    }
+    assert_eq!(
+        req.get(at.saturating_add(4)..).unwrap(),
+        &policy[..],
+        "the file's exact bytes"
+    );
+    // DENY: an unreadable file is a usage error, nothing sent
+    r.command = Command::TrustUpdate {
+        file: d.join("absent.json"),
+        if_match: 7,
+        key: key.to_owned(),
+    };
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    assert_eq!(run(&r, &mut out, &mut err), 2);
+    assert!(out.is_empty());
+    let _ = std::fs::remove_dir_all(d);
 }
 
 const ND: &str = "nd_00000000000000000000000001";

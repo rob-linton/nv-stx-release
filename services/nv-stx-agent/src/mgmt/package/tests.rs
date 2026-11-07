@@ -435,6 +435,48 @@ fn trust_put(
     ask(h, request("PUT", TRUST_PATH, token, &extra, body))
 }
 
+/// S6i C5. DENY: with an empty journal and neither the operator file nor the built-in anchors there is no current
+/// policy, so the PUT is 412 `ERR_REVISION_CONFLICT` whose params name `reason` `no_current_policy` and `recovery`
+/// `nv-stxctl trust reprovision`, and nothing is journalled. PRESERVE: a stale If-Match under a current policy is
+/// still a plain 412 without those params.
+#[test]
+fn the_trust_put_without_a_policy_names_the_reason_and_the_recovery() {
+    let d = tmp("trust-put-none");
+    let (h, operator, _) = trust_host(&d.0);
+    let (_, admin) = tokens(&h);
+    let before = journal_frames(&h).len();
+    let (status, _, body) = trust_put(
+        &h,
+        Some(&admin),
+        Some("\"1\""),
+        Some(TRUST_KEY),
+        &admissible_policy_json(2),
+    );
+    assert_eq!(status, 412, "{body}");
+    let v = json(&body);
+    assert_eq!(
+        (&v["params"]["reason"], &v["params"]["recovery"]),
+        (
+            &serde_json::json!("no_current_policy"),
+            &serde_json::json!("nv-stxctl trust reprovision")
+        ),
+        "{body}"
+    );
+    assert_eq!(journal_frames(&h).len(), before, "nothing journalled");
+    // PRESERVE: an operator policy at gen 3 is current; a stale If-Match is 412 without the no-policy params
+    fs::write(&operator, admissible_policy_json(3)).unwrap();
+    let (status, _, body) = trust_put(
+        &h,
+        Some(&admin),
+        Some("\"1\""),
+        Some("trust-put-key-0000000002"),
+        &admissible_policy_json(4),
+    );
+    assert_eq!(status, 412, "{body}");
+    assert!(json(&body)["params"]["reason"].is_null(), "{body}");
+    assert_eq!(journal_frames(&h).len(), before, "nothing journalled");
+}
+
 /// Every frame of `h`'s host journal.
 fn journal_frames(h: &Arc<ClaimHost>) -> Vec<nv_stx_journal::frame::Frame> {
     h.packages

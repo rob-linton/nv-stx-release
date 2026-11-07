@@ -809,8 +809,17 @@ impl PackageHost {
         }
         let (_, current) = self.effective_trust();
         // Per SEAM-19 §3.15, with no current policy every If-Match is stale (the first comes from operator provisioning)
+        // S6i C5: the 412 names why and the recovery verb, so an operator is not left guessing
         let Some(current) = current else {
-            return refuse(err::ERR_REVISION_CONFLICT);
+            use nv_stx_errors::map::problem::ParamValue;
+            let params = [
+                ("reason", "no_current_policy"),
+                ("recovery", "nv-stxctl trust reprovision"),
+            ]
+            .into_iter()
+            .map(|(k, v)| (k.to_owned(), ParamValue::Text(v.to_owned())))
+            .collect();
+            return Answer::RefusedWith(err::ERR_REVISION_CONFLICT, params);
         };
         if if_match != format!("\"{}\"", current.generation) {
             return refuse(err::ERR_REVISION_CONFLICT);

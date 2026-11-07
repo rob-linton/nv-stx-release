@@ -212,6 +212,11 @@ pub(crate) enum Answer {
     ReplayedTagged(u16, Vec<u8>, String),
     NoContent,
     Refused(Refusal),
+    /// A problem of `code` with SEAM-20 §3.21 `params` (S6i C5: the trust PUT's `reason` and `recovery`).
+    RefusedWith(
+        ErrorCode,
+        std::collections::BTreeMap<String, nv_stx_errors::map::problem::ParamValue>,
+    ),
     /// `AUZ_RATE_LIMITED` with its `Retry-After`.
     Throttled(u32),
     /// The §3.8 401 with `www-authenticate: Bearer`.
@@ -282,6 +287,10 @@ pub(crate) async fn respond<S: AsyncRead + AsyncWrite + Unpin>(
             field,
         }) => problem_body(code, status, field, &rq, None)
             .map(|(st, b)| response(st, reason(st), "application/problem+json", &b)),
+        Answer::RefusedWith(code, params) => {
+            super::local::problem_body_with(code, None, None, &rq, None, Some(params))
+                .map(|(st, b)| response(st, reason(st), "application/problem+json", &b))
+        }
         Answer::Throttled(after_s) => problem_body(
             auz::AUZ_RATE_LIMITED,
             None,

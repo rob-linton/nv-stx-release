@@ -76,6 +76,7 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl --endpoint https://<host>[:<por
      node services [<node_id>]\n          \
      system health show\n          \
      trust show\n          \
+     trust update --file <policy.json> --if-match <generation> --idempotency-key <key>\n          \
      operations list\n          \
      operations show <op_id>\n          \
      plugins upload <file.nvx> [--resume <upload_id>]\n          \
@@ -108,6 +109,7 @@ pub(crate) const CLI_CALLS: &[(&str, &str)] = &[
     ("node services", "system.nodes.services.list"),
     ("system health show", "discovery.system_health.get"),
     ("trust show", "system.trust.get"),
+    ("trust update", "system.trust.update"),
     ("operations list", "operations.list"),
     ("operations show", "operations.get"),
     ("plugins upload", "system.plugin_packages.uploads.create"),
@@ -173,6 +175,13 @@ pub(crate) enum Command {
     SystemHealthShow,
     /// `trust show` (S6-R21): `GET /v1/system/trust`.
     TrustShow,
+    /// `trust update --file <policy.json> --if-match <generation> --idempotency-key <key>` (S6-R26): `PUT
+    /// /v1/system/trust` of the file's exact bytes under `If-Match: "<generation>"`.
+    TrustUpdate {
+        file: PathBuf,
+        if_match: u64,
+        key: String,
+    },
     /// `operations list` (S6-R17): `GET /v1/operations`.
     OperationsList,
     /// `operations show <op_id>` (S6-R17): `GET /v1/operations/{op_id}`.
@@ -260,7 +269,8 @@ pub(crate) fn get_target(c: &Command) -> Option<String> {
         | Command::NodeServices(None)
         | Command::Upload { .. }
         | Command::UploadShow(_)
-        | Command::UploadDelete(_) => None,
+        | Command::UploadDelete(_)
+        | Command::TrustUpdate { .. } => None,
     }
 }
 
@@ -339,6 +349,8 @@ fn upload_id(s: &str) -> Result<String, String> {
 pub(crate) fn parse_argv(argv: &[&str]) -> Result<Remote, String> {
     let (mut endpoint, mut ca_file, mut token_file, mut resume) = (None, None, None, None);
     let mut output_flag = None;
+    // S6-R26: `trust update`'s own options
+    let (mut file, mut if_match, mut key) = (None, None, None);
     let mut it = argv.iter();
     let mut words = Vec::new();
     while let Some(&a) = it.next() {
@@ -348,6 +360,9 @@ pub(crate) fn parse_argv(argv: &[&str]) -> Result<Remote, String> {
             "--token-file" => &mut token_file,
             "--resume" => &mut resume,
             "--output" => &mut output_flag,
+            "--file" => &mut file,
+            "--if-match" => &mut if_match,
+            "--idempotency-key" => &mut key,
             _ if a.starts_with("--") => return Err(format!("unknown option {a}")),
             _ => {
                 words.push(a);
@@ -362,7 +377,35 @@ pub(crate) fn parse_argv(argv: &[&str]) -> Result<Remote, String> {
             return Err(format!("{a} given twice"));
         }
     }
+    let update = (file, if_match, key);
+    if !matches!(words.as_slice(), ["trust", "update"]) && update != (None, None, None) {
+        return Err(
+            "--file, --if-match and --idempotency-key belong to `trust update` only".to_owned(),
+        );
+    }
     let command = match (words.as_slice(), resume) {
+        (["trust", "update"], None) => {
+            let (Some(file), Some(g), Some(key)) = update else {
+                return Err(
+                    "trust update needs --file, --if-match and --idempotency-key".to_owned(),
+                );
+            };
+            // S6-R26: the If-Match generation is a decimal u64; the key passes the SEAM-20 §3.14 validator
+            let if_match = g
+                .parse::<u64>()
+                .ok()
+                .filter(|_| g.bytes().all(|b| b.is_ascii_digit()))
+                .ok_or_else(|| format!("--if-match {g} is not a decimal generation"))?;
+            nv_stx_mgmt_api::package::idempotency(key).map_err(|_| {
+                "--idempotency-key is not a valid Idempotency-Key (16-128 of [A-Za-z0-9._~-])"
+                    .to_owned()
+            })?;
+            Command::TrustUpdate {
+                file: PathBuf::from(file),
+                if_match,
+                key: key.to_owned(),
+            }
+        }
         (["health", "show"], None) => Command::HealthShow,
         (["node", "footprint"], None) => Command::NodeFootprint,
         (["node", "show"], None) => Command::NodeShow(None),
@@ -665,7 +708,26 @@ pub(crate) fn run(r: &Remote, out: &mut impl Write, err: &mut impl Write) -> u8 
         }
         c => c.clone(),
     };
+    // S6-R26: the body sent after the head; the policy file's exact bytes for `trust update`, else nothing
+    let mut payload = Vec::new();
     let (built, mutation) = match &command {
+        Command::TrustUpdate {
+            file,
+            if_match,
+            key,
+        } => {
+            payload = match std::fs::read(file) {
+                Ok(b) => b,
+                Err(e) => {
+                    let _ = writeln!(err, "nv-stxctl: cannot read {}: {e}", file.display());
+                    return EXIT_USAGE;
+                }
+            };
+            (
+                client.trust_update_head(*if_match, key, payload.len()),
+                true,
+            )
+        }
         Command::UploadShow(id) => (client.session(id), false),
         Command::UploadDelete(id) => (client.delete(id), true),
         Command::Upload { file, resume } => {
@@ -686,7 +748,7 @@ pub(crate) fn run(r: &Remote, out: &mut impl Write, err: &mut impl Write) -> u8 
             return EXIT_USAGE;
         }
     };
-    match exchange(r, pin, &[req.as_bytes()]) {
+    match exchange(r, pin, &[req.as_bytes(), &payload]) {
         Ok((status, body)) => {
             print_identity(r, pin, err);
             print_body(r, &body, out);
