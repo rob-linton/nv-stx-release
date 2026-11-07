@@ -48,6 +48,10 @@
 //!   [`HostLease::spare`] + [`HostLease::commit`], which raise `len` with `set_written` (SEAM-09 0.9 rule (g)). A
 //!   release zeroes every byte this owner could have written (`[0, hwm)`, which covers a provider's spill past the
 //!   committed length), then `Release` → `Clearing` → `Zeroed` → `Cleared`: the kernel's INV-TR-05 clear duty.
+//!   A [`Reuse::SameNamespace`] pool (the storage GET pool only; the operator's q46 ruling) skips that zeroing for a
+//!   verified release and keeps the bytes for the next owner of the same tenant and namespace; a grant to any other
+//!   owner zeroes them first, and a release that never verified zeroes as above. Every grant still relabels the slot
+//!   (a new `owner_gen` and `OwnerScope`, INV-TR-31), and a reader sees only its own `len` bytes.
 //! - **Exhaustion** refuses with `TR_BACKPRESSURE` and allocates nothing (SEAM-09 §6 L1152).
 //!
 //! Host leases carry no `owner_tag` (that is `RegisteredBufferLease`'s, §3.6). Registered (DMA) memory and
@@ -67,6 +71,40 @@ use nv_stx_transport::verify::seal_record;
 pub use nv_stx_transport::verify::{CheckRange, RecordCheck, RecordFacts, RecordRepr, VerifyError};
 use nv_stx_types::context::RequestContext;
 use nv_stx_types::generation::{ExecutionGeneration, OwnershipGeneration};
+use nv_stx_types::id::{NamespaceId, TenantId};
+
+/// What a pool does with a released slot's bytes (SEAM-09 INV-TR-05; the operator's q46 ruling "Allow
+/// same-namespace", 8 November 2026).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reuse {
+    /// Every release zeroes every byte its owner could have written. Every pool but the storage GET pool.
+    WipeOnRelease,
+    /// A release of a verified lease keeps its bytes for a next owner in the same tenant and namespace. Every other
+    /// hand-over is zeroed before the next owner gets the slot: a grant to another namespace, and the release of a
+    /// lease that never verified (a failed or short read, a cancel, an uncertain state). A reader still sees only the
+    /// bytes its own owner wrote (`view` is bounded by `len`).
+    SameNamespace,
+}
+
+/// The bytes a [`Reuse::SameNamespace`] release left in a free slot, and whose they are.
+#[derive(Clone, Copy, Debug)]
+struct Kept {
+    tenant: TenantId,
+    namespace: NamespaceId,
+    /// Every kept byte ends below `dirty` (the released lease's high-water mark).
+    dirty: u64,
+}
+
+/// Zeroes `[0, hwm)` of the `slot`-byte window at `offset` in `mem` (never past the window).
+fn zero_window(mem: &mut [u8], offset: usize, slot: usize, hwm: u64) {
+    let hwm = usize::try_from(hwm).unwrap_or(usize::MAX).min(slot);
+    if let Some(written) = offset
+        .checked_add(hwm)
+        .and_then(|end| mem.get_mut(offset..end))
+    {
+        written.fill(0);
+    }
+}
 
 /// Why a pool configuration was refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -155,6 +193,8 @@ struct Entry {
     mem: Option<Box<[u8]>>,
     /// The window's first byte inside `mem`, computed once at construction (the heap block never moves).
     offset: usize,
+    /// The bytes a [`Reuse::SameNamespace`] release kept, if any; `None` means the window is zero.
+    kept: Option<Kept>,
 }
 
 /// The offset of the first `align`-aligned byte at or after address `addr`, if a `slot`-byte window starting there
@@ -174,6 +214,7 @@ impl std::fmt::Debug for Entry {
             .field("machine", &self.machine)
             .field("mem_bytes", &self.mem.as_ref().map(|m| m.len()))
             .field("offset", &self.offset)
+            .field("kept_bytes", &self.kept.map(|k| k.dirty))
             .finish()
     }
 }
@@ -188,6 +229,7 @@ struct Ledger {
 #[derive(Debug)]
 struct Inner {
     cfg: PoolConfig,
+    reuse: Reuse,
     ledger: Mutex<Ledger>,
     in_use: AtomicU64,
     grants: AtomicU64,
@@ -212,11 +254,19 @@ pub struct HostPool {
 }
 
 impl HostPool {
-    /// Builds the pool and allocates all of its memory, once.
+    /// Builds the pool and allocates all of its memory, once. Every release zeroes ([`Reuse::WipeOnRelease`]).
     ///
     /// # Errors
     /// [`PoolConfigError`] when the configuration is refused.
     pub fn new(cfg: PoolConfig) -> Result<Self, PoolConfigError> {
+        Self::with_reuse(cfg, Reuse::WipeOnRelease)
+    }
+
+    /// Builds the pool with the release rule `reuse`, and allocates all of its memory, once.
+    ///
+    /// # Errors
+    /// [`PoolConfigError`] when the configuration is refused.
+    pub fn with_reuse(cfg: PoolConfig, reuse: Reuse) -> Result<Self, PoolConfigError> {
         let raw = cfg.check()?;
         let n = usize::try_from(cfg.slots).map_err(|_| PoolConfigError::TooManySlots)?;
         let mut entries = Vec::with_capacity(n);
@@ -234,11 +284,13 @@ impl HostPool {
                 machine: Slot::new(),
                 mem: Some(mem),
                 offset,
+                kept: None,
             });
         }
         Ok(Self {
             inner: Arc::new(Inner {
                 cfg,
+                reuse,
                 ledger: Mutex::new(Ledger { entries, free }),
                 in_use: AtomicU64::new(0),
                 grants: AtomicU64::new(0),
@@ -329,10 +381,24 @@ impl HostPool {
             Ok(buf) => {
                 let mem = ledger.entries[i].mem.take();
                 let offset = ledger.entries[i].offset;
+                let kept = ledger.entries[i].kept.take();
                 drop(ledger);
-                let Some(mem) = mem else {
+                let Some(mut mem) = mem else {
                     // a Cleared slot always holds its memory; refuse rather than hand out a slot without it
                     return Err(TransportError::Backpressure);
+                };
+                let (tenant, namespace) = (buf.scope().tenant, buf.scope().namespace);
+                // SEAM-09 INV-TR-05: kept bytes pass on only within their own tenant and namespace (q46); any other
+                // owner gets them zeroed here, before the lease exists. The next owner inherits the kept bound as its
+                // own high-water mark, so a release it does not verify zeroes them too
+                let inherited = match kept {
+                    Some(k) if k.tenant == tenant && k.namespace == namespace => k.dirty,
+                    Some(k) => {
+                        let slot = usize::try_from(self.inner.cfg.slot_bytes).unwrap_or(0);
+                        zero_window(&mut mem, offset, slot, k.dirty);
+                        0
+                    }
+                    None => 0,
                 };
                 self.inner.grants.fetch_add(1, Ordering::Relaxed);
                 self.inner.in_use.fetch_add(1, Ordering::Relaxed);
@@ -343,7 +409,10 @@ impl HostPool {
                         owner_gen: buf.slot().owner_gen().get(),
                         mem: Some(mem),
                         offset,
-                        hwm: 0,
+                        hwm: inherited,
+                        tenant,
+                        namespace,
+                        verified: false,
                     },
                     buf,
                     pending: 0,
@@ -374,8 +443,14 @@ struct LeaseCore {
     owner_gen: u64,
     mem: Option<Box<[u8]>>,
     offset: usize,
-    /// Every byte this owner could have written ends below `hwm` (`write` and `spare` raise it).
+    /// Every byte this owner could have written, or inherited from a same-namespace owner, ends below `hwm` (`write`
+    /// and `spare` raise it).
     hwm: u64,
+    /// The owner's tenant and namespace, for a [`Reuse::SameNamespace`] release.
+    tenant: TenantId,
+    namespace: NamespaceId,
+    /// Set once the sealed verifier accepted the slot's bytes; only such a release may keep them.
+    verified: bool,
 }
 
 /// One leased host slot, owned by one request scope. Dropping it releases the slot (zeroed, then cleared).
@@ -401,7 +476,8 @@ impl std::fmt::Debug for HostLease {
 /// A host slot whose bytes the sealed record verifier has checked (SEAM-09 §3.4 "Record verifier", 0.12): its buffer
 /// is `TypedBuf<Raw, Verified>`, and nothing can write to it any more. It holds the slot until it is dropped, so a
 /// narrowed buffer's bytes stay in place, unzeroed and unrelabelled, for as long as its holder (the egress) keeps it
-/// (INV-TR-13). Dropping it releases the slot exactly as a [`HostLease`] does.
+/// (INV-TR-13). Dropping it releases the slot as a [`HostLease`] does, except that a [`Reuse::SameNamespace`] pool keeps
+/// its bytes for the next owner of the same namespace.
 pub struct VerifiedLease {
     core: LeaseCore,
     buf: TypedBuf<Raw, Verified>,
@@ -526,10 +602,17 @@ impl HostLease {
         header: &RecordFacts,
         check: &RecordCheck<'_>,
     ) -> Result<VerifiedLease, (HostLease, VerifyError)> {
-        let HostLease { core, buf, pending } = self;
+        let HostLease {
+            mut core,
+            buf,
+            pending,
+        } = self;
         // SEAM-09 INV-TR-45: the kernel lease verifies its own slot bytes through the sealed verifier
         match seal_record(&issue(), buf, core.window(), header, check) {
-            Ok(buf) => Ok(VerifiedLease { core, buf }),
+            Ok(buf) => {
+                core.verified = true;
+                Ok(VerifiedLease { core, buf })
+            }
             Err((buf, e)) => Err((HostLease { core, buf, pending }, e)),
         }
     }
@@ -595,32 +678,44 @@ impl HostLease {
 
 impl Drop for LeaseCore {
     fn drop(&mut self) {
-        // SEAM-09 INV-TR-05: clear before the slot can be relabelled: zero every byte this owner could have written
-        let hwm = usize::try_from(self.hwm).unwrap_or(usize::MAX);
-        let window = self.window_mut();
-        let zero_to = hwm.min(window.len());
-        if let Some(written) = window.get_mut(..zero_to) {
-            written.fill(0);
+        // SEAM-09 INV-TR-05 (q46, "Allow same-namespace"): a verified release from a SameNamespace pool keeps its bytes
+        // for the next owner of the same tenant and namespace; the grant zeroes them for any other owner. Every other
+        // release (any WipeOnRelease pool, a lease that never verified: a failed or short read, a cancel, an uncertain
+        // state) zeroes every byte this owner could have written or inherited before the slot can be relabelled
+        let keep = self.pool.reuse == Reuse::SameNamespace && self.verified;
+        let slot = usize::try_from(self.pool.cfg.slot_bytes).unwrap_or(0);
+        let (offset, hwm) = (self.offset, self.hwm);
+        let mut mem = self.mem.take();
+        if !keep && let Some(m) = mem.as_deref_mut() {
+            zero_window(m, offset, slot, hwm);
         }
-        let mem = self.mem.take();
+        let kept = keep.then_some(Kept {
+            tenant: self.tenant,
+            namespace: self.namespace,
+            dirty: hwm,
+        });
         let mut ledger = self.pool.ledger();
         let i = self.index as usize;
-        let Some(entry) = ledger.entries.get_mut(i) else {
-            return;
-        };
         // SEAM-09 INV-TR-31: only the current owner releases; a lease whose generation is no longer the slot's would
         // be stale, and is dropped, never applied (it cannot happen while leases are move-only and pool-minted)
-        if entry.machine.owner_gen() != self.owner_gen {
-            return;
+        if let Some(entry) = ledger.entries.get_mut(i)
+            && entry.machine.owner_gen() == self.owner_gen
+        {
+            let cleared = entry.machine.apply(Event::Release).is_ok()
+                && entry.machine.apply(Event::Zeroed).is_ok();
+            if cleared && mem.is_some() {
+                entry.mem = mem.take();
+                entry.kept = kept;
+                ledger.free.push(self.index);
+                self.pool.in_use.fetch_sub(1, Ordering::Relaxed);
+            }
+            // otherwise the slot stays out of the free list: never re-granted unzeroed or in an unknown state
         }
-        let cleared = entry.machine.apply(Event::Release).is_ok()
-            && entry.machine.apply(Event::Zeroed).is_ok();
-        if cleared && mem.is_some() {
-            entry.mem = mem;
-            ledger.free.push(self.index);
-            self.pool.in_use.fetch_sub(1, Ordering::Relaxed);
+        drop(ledger);
+        // kept bytes whose slot did not go back to the free list are zeroed before the memory is freed
+        if let Some(m) = mem.as_deref_mut() {
+            zero_window(m, offset, slot, hwm);
         }
-        // otherwise the slot stays out of the free list: never re-granted unzeroed or in an unknown state
     }
 }
 
