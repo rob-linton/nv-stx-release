@@ -38,6 +38,8 @@ use aws_lc_rs::digest::{SHA256, digest};
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use aws_lc_rs::signature::{ECDSA_P256_SHA256_ASN1, UnparsedPublicKey};
 use nv_stx_auth::session::VerifiedSession;
+use nv_stx_console_proto::action_groups::ActionGroup;
+use nv_stx_console_proto::envelope::DELEGATION_TTL_MS;
 use nv_stx_errors::{ErrorCode, auz, con, err, id};
 // the §3.4.4 redeem digest is identity's: the one implementation the card signs over
 use nv_stx_identity::cert::{
@@ -48,11 +50,11 @@ use nv_stx_mgmt_api::meta::Rfc3339Millis;
 use nv_stx_types::id::{DeviceAuthorizationId, DeviceGroupId, NodeId};
 use serde::{Deserialize, Serialize};
 
-use super::channel::{ChannelView, Channels};
+use super::channel::{ChannelView, Channels, Settled};
 use super::{Answer, Console, channel, entropy, grants};
 use crate::store::{
-    AuditRecord, AuthState, DeviceAuthorization, Enrollment, EnrollmentGrant, GrantState, Rec,
-    RegisteredDevice, TxnError, role_name,
+    AuditRecord, AuthState, DeviceAuthorization, Enrollment, EnrollmentGrant, GrantState,
+    PendingDelegation, Rec, RegisteredDevice, TxnError, role_name,
 };
 
 /// The ceremony's collection.
@@ -415,6 +417,9 @@ struct DeviceView {
     labels: BTreeMap<String, String>,
     groups: Vec<String>,
     revision: u64,
+    /// A delegation change sent to the card or waiting for it, whose answer is not stored (R-C3-2).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pending_delegation: Option<PendingDelegation>,
 }
 
 #[derive(Debug, Serialize)]
@@ -450,6 +455,7 @@ fn device_view(d: &RegisteredDevice, channels: &Channels) -> DeviceView {
         labels: d.labels.clone(),
         groups: d.groups.clone(),
         revision: d.revision(),
+        pending_delegation: d.pending_delegation.clone(),
     }
 }
 
@@ -1112,6 +1118,7 @@ pub(crate) async fn redeem(dz: &str, body: &[u8], console: &Arc<Console>) -> Ans
                         groups: previous.map(|p| p.groups.clone()).unwrap_or_default(),
                         revision: previous.map_or(0, |p| p.revision().saturating_add(1)),
                         revoked_credential_floor: 0,
+                        pending_delegation: None,
                     };
                     let redeemed = DeviceAuthorization {
                         state: AuthState::Redeemed,
@@ -1217,7 +1224,7 @@ fn label_value_ok(v: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
-/// The §11 PATCH body of this slice: each field present replaces that set whole. `delegated_actions` is not taken yet.
+/// The §11 PATCH body: each field present replaces that set whole.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DevicePatch {
@@ -1225,12 +1232,36 @@ struct DevicePatch {
     labels: Option<BTreeMap<String, String>>,
     #[serde(default)]
     groups: Option<Vec<String>>,
+    #[serde(default)]
+    delegated_actions: Option<Vec<String>>,
 }
 
-/// `PATCH /v1/system/registered-devices/{device_id}` (§11 `console:devices.admin`; labels and groups): `If-Match:
-/// "r<revision>"` is required (missing: 428 `ERR_PRECONDITION_REQUIRED`; another revision or form: 412
-/// `ERR_REVISION_CONFLICT`, nothing written). The session must be unrestricted and not under `must_change`. Answers
-/// the device's view at the next revision.
+/// A `delegated_actions` value: 1..=8 known action-group names, as names in `ActionGroup` order without repeats.
+fn approval(names: &[String]) -> Option<Vec<String>> {
+    if names.is_empty() || names.len() > ActionGroup::ALL.len() {
+        return None;
+    }
+    let mut groups = names
+        .iter()
+        .map(|n| ActionGroup::from_name(n))
+        .collect::<Option<Vec<_>>>()?;
+    groups.sort();
+    groups.dedup();
+    Some(groups.iter().map(|g| g.name().to_owned()).collect())
+}
+
+/// `PATCH /v1/system/registered-devices/{device_id}` (§11 `console:devices.admin`; labels, groups and
+/// `delegated_actions`): `If-Match: "r<revision>"` is required (missing: 428 `ERR_PRECONDITION_REQUIRED`; another
+/// revision or form: 412 `ERR_REVISION_CONFLICT`, nothing written). The session must be unrestricted and not under
+/// `must_change`. Answers the device's view at the next revision.
+///
+/// `delegated_actions` (WP-D1-01 T5b; owner rulings R-C3-2..R-C3-4) is first stored as the device's pending change at
+/// the stored delegation revision + 1, which narrows the console's own use at once; a second change while one is
+/// pending is `CON_CHANNEL_BUSY`, and a revoked or removed device 409 `CON_CREDENTIAL_REVOKED`. With a live session
+/// the change goes to the card as `con.delegation.update`: its 200 answers 200 with the card's effective set and the
+/// new revision, its refusal is relayed with the pending change cleared, and no answer (a timeout or a disconnect)
+/// answers 202 with the change still pending. Without one, a narrowing answers 202 pending, sent after the card's next
+/// HELLO; a widening is `CON_CHANNEL_DISCONNECTED` (each at its own status) with nothing written.
 pub(crate) async fn patch_device(
     node_id: &str,
     if_match: Option<&str>,
@@ -1247,9 +1278,16 @@ pub(crate) async fn patch_device(
     let Some(req) = parse::<DevicePatch>(body) else {
         return Answer::Problem(err::ERR_MALFORMED_MESSAGE, None);
     };
-    if req.labels.is_none() && req.groups.is_none() {
+    if req.labels.is_none() && req.groups.is_none() && req.delegated_actions.is_none() {
         return Answer::Problem(err::ERR_MALFORMED_MESSAGE, None);
     }
+    let delegated = match req.delegated_actions.as_deref() {
+        None => None,
+        Some(names) => match approval(names) {
+            Some(a) => Some(a),
+            None => return Answer::Problem(err::ERR_MALFORMED_MESSAGE, None),
+        },
+    };
     if req.labels.as_ref().is_some_and(|l| {
         l.len() > MAX_SELECTORS || !l.iter().all(|(k, v)| label_key_ok(k) && label_value_ok(v))
     }) {
@@ -1267,6 +1305,7 @@ pub(crate) async fn patch_device(
             Some(g)
         }
     };
+    let sent = delegated.is_some();
     let (c, node_id, if_match) = (Arc::clone(console), node_id.to_owned(), if_match.to_owned());
     let done = tokio::task::spawn_blocking(move || {
         c.store.transact(|e: &Enrollment| {
@@ -1276,10 +1315,32 @@ pub(crate) async fn patch_device(
             if if_match != format!("\"r{}\"", d.revision()) {
                 return Err(err::ERR_REVISION_CONFLICT);
             }
+            let pending_delegation = match delegated {
+                None => d.pending_delegation.clone(),
+                Some(approval) => {
+                    if !channel::not_revoked(d, d.credential_generation) {
+                        return Err(con::CON_CREDENTIAL_REVOKED);
+                    }
+                    if d.pending_delegation.is_some() {
+                        return Err(con::CON_CHANNEL_BUSY);
+                    }
+                    // R-C3-3: a widening needs the card now; a narrowing may wait for it
+                    let narrowing = approval.iter().all(|a| d.delegated_actions.contains(a));
+                    if !narrowing && !c.channels.is_live(&node_id) {
+                        return Err(con::CON_CHANNEL_DISCONNECTED);
+                    }
+                    let proposed = d
+                        .delegation_revision
+                        .checked_add(1)
+                        .ok_or(con::CON_BINDING_STALE)?;
+                    Some(PendingDelegation { approval, proposed })
+                }
+            };
             let next = RegisteredDevice {
                 labels: req.labels.unwrap_or_else(|| d.labels.clone()),
                 groups: groups.unwrap_or_else(|| d.groups.clone()),
                 revision: d.revision().saturating_add(1),
+                pending_delegation,
                 ..d.clone()
             };
             Ok((vec![Rec::Device(next.clone())], next))
@@ -1292,11 +1353,47 @@ pub(crate) async fn patch_device(
                 f.node_id = %d.node_id,
                 f.principal_id = %session.principal_id.to_text(),
                 f.revision = d.revision,
-                "console: registered device labels or groups changed"
+                "console: registered device changed"
             );
-            json(200, &device_view(&d, &console.channels))
+            let Some(pending) = sent.then(|| d.pending_delegation.clone()).flatten() else {
+                return json(200, &device_view(&d, &console.channels));
+            };
+            delegate(&d.node_id, pending, console).await
         }
         Ok(Err(e)) => store_answer(e, |code: ErrorCode| Answer::Problem(code, None)),
+        Err(_) => Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None),
+    }
+}
+
+/// Sends the stored pending change to the device's live session and answers its outcome (R-C3-2): 200 applied, the
+/// card's refusal, or 202 while it stays pending (no session, a timeout or a disconnect).
+async fn delegate(node_id: &str, pending: PendingDelegation, console: &Arc<Console>) -> Answer {
+    let settled = match console.channels.send_delegation(node_id, pending) {
+        // the session bounds the wait by the update's ttl; this bound only guards a lost session task
+        Ok(rx) => tokio::time::timeout(
+            std::time::Duration::from_millis(DELEGATION_TTL_MS.saturating_mul(2)),
+            rx,
+        )
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or(Settled::Unknown),
+        Err(_) => Settled::Unknown,
+    };
+    if let Settled::Refused(code) = settled {
+        return Answer::Problem(code, None);
+    }
+    let status = if settled == Settled::Applied {
+        200
+    } else {
+        202
+    };
+    match console
+        .store
+        .read(|e| e.device(node_id).map(|d| device_view(d, &console.channels)))
+    {
+        Ok(Some(v)) => json(status, &v),
+        Ok(None) => Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None),
         Err(_) => Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None),
     }
 }
