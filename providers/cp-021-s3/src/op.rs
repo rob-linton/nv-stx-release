@@ -36,6 +36,8 @@ pub enum Op {
     CopyObject,
     GetObject,
     HeadObject,
+    /// (S4.6, pilot) `GET /{bucket}/{key}?tagging`: the current version's tag set. A `versionId` with it is not served.
+    GetObjectTagging,
     DeleteObject,
     CreateMultipartUpload,
     UploadPart,
@@ -211,6 +213,9 @@ pub fn classify<'a>(
                 }
             }
             b"GET" if names_within(&ps, none) => Op::GetObject,
+            // S4.6: exactly `tagging`, with no value or an empty one (botocore sends `?tagging`); with `versionId` it is
+            // not served, never answered for the current version instead
+            b"GET" if only_flag(&ps, b"tagging") => Op::GetObjectTagging,
             b"GET" if has(&ps, b"uploadId") && names_within(&ps, LIST_PARTS_PARAMS) => {
                 Op::ListParts
             }
@@ -266,6 +271,14 @@ mod tests {
             ),
             ("POST", "/b", Some("delete"), false, Op::DeleteObjects),
             ("POST", "/b/", Some("delete="), false, Op::DeleteObjects),
+            ("GET", "/b/k", Some("tagging"), false, Op::GetObjectTagging),
+            (
+                "GET",
+                "/b/k/x",
+                Some("tagging=&x-id=GetObjectTagging"),
+                false,
+                Op::GetObjectTagging,
+            ),
             (
                 "GET",
                 "/b",
@@ -438,11 +451,15 @@ mod tests {
             ("HEAD", "/b", Some("location"), false),
             ("GET", "/b/k", Some("location"), false),
             ("PUT", "/b", Some("versioning"), false),
-            ("GET", "/b/k", Some("tagging"), false),
+            ("GET", "/b/k", Some("tagging=x"), false), // GetObjectTagging takes no value
+            ("GET", "/b/k", Some("tagging&versionId=1abc"), false), // nor a version (not served yet)
+            ("GET", "/b", Some("tagging"), false), // nor a bucket (GetBucketTagging)
+            ("PUT", "/b/k", Some("tagging"), false), // PutObjectTagging
+            ("DELETE", "/b/k", Some("tagging"), false), // DeleteObjectTagging
             ("GET", "/b/k", Some("versionId=1abc"), false), // versions (DEV-1)
             ("GET", "/b/k", Some("response-content-type=x"), false), // response overrides
             ("PUT", "/b/k", Some("partNumber=1&uploadId=u"), true), // UploadPartCopy (DEV-1)
-            ("PUT", "/b/k", Some("partNumber=1"), false),   // half a multipart pair
+            ("PUT", "/b/k", Some("partNumber=1"), false), // half a multipart pair
             ("PATCH", "/b/k", None, false),
             ("GET", "//k", None, false),
             ("GET", "/", Some("max-buckets=5"), false),

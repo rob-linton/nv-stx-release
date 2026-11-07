@@ -107,9 +107,12 @@ pub(crate) use endpoint::EndpointDirectory;
 /// dispatched as a `Principal` target, the namespace owner's alone.
 /// ListObjectVersions likewise (WP-D3-02 task 7): its oracle is CP-021's `versions_args`, and it is answered over the
 /// C2 `ListObjects` head scan (`list`), never relayed.
-pub(crate) const SERVED: [S3OperationId; 23] = [
+/// GetObjectTagging likewise (S4.6, pilot): its oracle is CP-021's `get_object_tagging_args`, and it is answered from the
+/// resolved current version like a HEAD (`relay::tagging`), never relayed; its tag set is empty, as no version stores tags.
+pub(crate) const SERVED: [S3OperationId; 24] = [
     S3OperationId::GetObject,
     S3OperationId::HeadObject,
+    S3OperationId::GetObjectTagging,
     S3OperationId::PutObject,
     S3OperationId::DeleteObject,
     S3OperationId::ListObjectsV2,
@@ -508,6 +511,12 @@ impl<C: MonotonicClock> Pipeline<C> {
             p.op(),
             S3OperationId::HeadBucket | S3OperationId::GetBucketLocation
         ) && let Err(e) = nv_stx_cp_021_s3::adapter::head_bucket_args(&p)
+        {
+            return fail(e, Stage::Parse);
+        }
+        // S4.6: GetObjectTagging's bucket, key, body and refused headers, before any lookup
+        if p.op() == S3OperationId::GetObjectTagging
+            && let Err(e) = nv_stx_cp_021_s3::adapter::get_object_tagging_args(&p)
         {
             return fail(e, Stage::Parse);
         }
@@ -1064,6 +1073,9 @@ impl<C: MonotonicClock> Pipeline<C> {
                 // 8b. A HEAD is answered from metadata alone (no EXEC session needed)
                 let answered = if p.op() == S3OperationId::HeadObject {
                     self.head(r).await.map(relay::Relayed::Response)
+                } else if p.op() == S3OperationId::GetObjectTagging {
+                    // S4.6: answered from metadata alone too, never relayed
+                    self.tagging(r).await.map(relay::Relayed::Response)
                 } else {
                     // 8. The relay (pilot goal 1)
                     let Some(pool) = self.exec.as_ref() else {

@@ -287,6 +287,13 @@ pub enum SuccessOutcome<'a> {
         /// The object's logical length in bytes.
         content_length: u64,
     },
+    /// `GetObjectTagging` (S4.6, pilot): `200` with a `Tagging` document whose `TagSet` is empty. No version holds tags
+    /// yet: a PUT or COPY that would store any (`x-amz-tagging`, a `REPLACE` tagging directive) is refused 501, and
+    /// PutObjectTagging is not served, so every version's tag set is empty.
+    GetObjectTagging {
+        /// The public version ID; `None` for an unversioned bucket.
+        version_id: Option<&'a [u8]>,
+    },
     /// `CreateMultipartUpload`: `200` with the `InitiateMultipartUploadResult` document (§3.15).
     CreateMultipartUpload {
         /// The bucket name as the request named it.

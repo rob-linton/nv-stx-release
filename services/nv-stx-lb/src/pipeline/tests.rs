@@ -605,15 +605,95 @@ fn ct_s3_50_no_qualified_time_is_503_and_the_bed_clock_authorizes() {
 
 #[test]
 fn ct_s3_50_an_unserved_operation_is_501_before_any_lookup() {
-    // GetObjectTagging (a GET with `tagging`) is not GetObject and is not served (with CopyObject served, every
-    // operation CP-021 classifies is in SERVED, so the unserved one is refused at parse, still before any lookup)
-    let tagging = signed_query_at("GET", NAME, "/own/k", "tagging", &[], OWNER_KEY, SECRET, 0);
-    let (a, d) = one("p-del", world(), tagging);
-    assert_refused(&a, 501, "NotImplemented", "GetObjectTagging");
-    assert_eq!(a.stage, Stage::Parse);
-    assert!(d.seen.lock().unwrap().is_empty(), "no META call");
+    // PutObjectTagging (a PUT with `tagging`) is not PutObject and is not served, nor is a GetObjectTagging of a
+    // version (with CopyObject served, every operation CP-021 classifies is in SERVED, so an unserved one is refused at
+    // parse, still before any lookup)
+    let cl: &[(&str, &str)] = &[("content-length", "0")];
+    for (method, query, what) in [
+        ("PUT", "tagging", "PutObjectTagging"),
+        (
+            "GET",
+            "tagging&versionId=1abc",
+            "a version's GetObjectTagging",
+        ),
+    ] {
+        let head = signed_query_at(method, NAME, "/own/k", query, cl, OWNER_KEY, SECRET, 0);
+        let (a, d) = one("p-del", world(), head);
+        assert_refused(&a, 501, "NotImplemented", what);
+        assert_eq!(a.stage, Stage::Parse, "{what}");
+        assert!(d.seen.lock().unwrap().is_empty(), "{what}: no META call");
+    }
     let (a, _) = one("p-del-ok", world(), get_own());
     assert_authorized(&a, "GetObject");
+}
+
+/// GetObjectTagging (S4.6, pilot) is decided as `s3:GetObjectTagging` on the object and answered from the resolved
+/// current version, like a HEAD, with no EXEC client. PRESERVE: the owner gets `200` and an empty `TagSet` (no version
+/// stores tags yet). DENY: a non-owner is `403` with no ResolveRead; the owner's key of namespace B and namespace B's
+/// bucket are never `200` and never see a `TagSet`.
+#[test]
+fn ct_s3_50_get_object_tagging_a_non_owner_is_denied_and_the_owner_gets_an_empty_tag_set() {
+    let tagging = |path: &str, akid: &str, secret: &str| {
+        signed_query_at("GET", NAME, path, "tagging", &[], akid, secret, 0)
+    };
+    let (a, d, p) = answers_probed(
+        "p-tagging-other",
+        world(),
+        directory(NAME),
+        true,
+        vec![(NAME, tagging("/own/k", OTHER_KEY, OTHER_SECRET))],
+    );
+    assert_refused(
+        &a[0],
+        403,
+        "AccessDenied",
+        "DENY a non-owner's GetObjectTagging",
+    );
+    assert_eq!(a[0].op, Some(S3OperationId::GetObjectTagging));
+    assert_eq!((p.authorities, d.calls(double::RESOLVE_READ)), (0, 0));
+    let (a, _) = answers(
+        "p-tagging-foreign",
+        world().serving_plan(),
+        directory(NAME),
+        true,
+        vec![
+            (NAME, tagging("/own/k", FOREIGN_KEY, SECRET)),
+            (NAME, tagging("/b/k", OWNER_KEY, SECRET)),
+        ],
+    );
+    for (i, what) in [
+        (0, "the owner's key of namespace B"),
+        (1, "namespace B's bucket"),
+    ] {
+        assert_ne!(a[i].response.status, 200, "DENY {what}");
+        let body = String::from_utf8_lossy(&a[i].response.body);
+        assert!(!body.contains("<TagSet>"), "DENY {what}: {body}");
+    }
+    let (a, d) = one(
+        "p-tagging-owner",
+        world().serving_plan(),
+        tagging("/own/k", OWNER_KEY, SECRET),
+    );
+    assert_eq!(
+        (a.response.status, a.stage, a.code.error(), a.head_only),
+        (200, Stage::Served, None, false),
+        "PRESERVE the owner's GetObjectTagging, got {:?}",
+        a.code.name()
+    );
+    assert_eq!(a.op, Some(S3OperationId::GetObjectTagging));
+    assert_eq!(a.response.header("content-type"), Some("application/xml"));
+    let body = String::from_utf8(a.response.body.clone()).unwrap();
+    assert!(
+        body.ends_with(
+            "<Tagging xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><TagSet></TagSet></Tagging>"
+        ),
+        "{body}"
+    );
+    assert_eq!(d.calls(double::RESOLVE_READ), 1, "one ResolveRead");
+    assert_eq!(
+        authz::action_of(S3OperationId::GetObjectTagging),
+        Some("s3:GetObjectTagging")
+    );
 }
 
 /// Pilot multipart (row L): each step is authorized on the object, Create, UploadPart and Complete as `s3:PutObject`
@@ -3735,7 +3815,7 @@ fn the_op_gate_serves_exactly_what_cp021_normalizes() {
         ("content-md5", "1B2M2Y8AsgTpgAmY7PhCfg=="),
     ];
     const POLICY: Headers = &[("content-length", "64")];
-    let cases: [Case; 23] = [
+    let cases: [Case; 24] = [
         (O::ListObjectVersions, "GET", "/own", "versions", &[]),
         (
             O::CreateTenantPrincipal,
@@ -3758,6 +3838,7 @@ fn the_op_gate_serves_exactly_what_cp021_normalizes() {
         (O::CopyObject, "PUT", "/own/k", "", COPY),
         (O::GetObject, "GET", "/own/k", "", &[]),
         (O::HeadObject, "HEAD", "/own/k", "", &[]),
+        (O::GetObjectTagging, "GET", "/own/k", "tagging", &[]),
         (O::DeleteObject, "DELETE", "/own/k", "", &[]),
         (O::CreateMultipartUpload, "POST", "/own/k", "uploads", &[]),
         (
@@ -3830,6 +3911,9 @@ fn the_op_gate_serves_exactly_what_cp021_normalizes() {
                 nv_stx_cp_021_s3::bucket::put_bucket_policy_args(p).map(|_| ())
             } else if matches!(p.op(), O::GetBucketPolicy | O::DeleteBucketPolicy) {
                 nv_stx_cp_021_s3::bucket::bucket_policy_args(p)
+            } else if p.op() == O::GetObjectTagging {
+                // S4.6: answered from the resolved version, never normalized: CP-021's GetObjectTagging checks
+                nv_stx_cp_021_s3::adapter::get_object_tagging_args(p)
             } else if p.op() == O::CopyObject {
                 // relayed as a GET of the source and a PUT of the destination, never normalized: CP-021's copy checks
                 nv_stx_cp_021_s3::adapter::copy_object_args(p).map(|_| ())
