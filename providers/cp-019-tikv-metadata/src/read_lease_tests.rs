@@ -559,3 +559,108 @@ fn b1_entries_expire_and_only_used_entries_are_renewed() {
     a.renewed(&due, &[], Instant::now());
     assert!(a.lookup(&e).is_some());
 }
+
+/// ALLOW (nv-stx7, booking #28): a row every GET reads and no writer touches (NsPolicy stripe 0) listed one holder per
+/// exited storage process; at [`MAX_HOLDERS`] no populate could use it again, so nothing over it was ever cached. One
+/// compaction (revoke, wait, remove) clears them and the row caches again.
+#[test]
+fn b1_allow_a_row_full_of_exited_holders_caches_again_after_one_compaction() {
+    let c = ReadLeases::with_node(C, TTL);
+    let row = lease_key(&stripe0()).expect("leased");
+    let mut hs: Vec<Holder> = (1..=16u64)
+        .map(|t| live(if t % 2 == 0 { A } else { B }, t))
+        .collect();
+    assert!(row_full(&hs, C, None), "full: a populate refuses the row");
+    c.note_full(&row);
+    assert_eq!(c.take_full(COMPACT_PER_TICK), vec![row.clone()]);
+    let w = compact_holders(&mut hs, C, None);
+    assert_eq!(w.len(), 16, "every exited holder is waited out");
+    let stored = encode_row(&row, &hs).expect("encodes");
+    let back = decode_row(&row, &stored).expect("decodes");
+    assert!(
+        back.iter().all(|h| h.revoked),
+        "the stored row lists them revoked"
+    );
+    assert!(
+        row_full(&back, C, None),
+        "still listed through the wait, so a writer meanwhile still waits for them"
+    );
+    let t0 = Instant::now();
+    c.waiting_out(t0 + WAIT, vec![(row.clone(), w)]);
+    c.note_full(&row);
+    assert!(
+        c.take_full(COMPACT_PER_TICK).is_empty(),
+        "a row waiting out its compaction is not compacted again"
+    );
+    assert!(
+        c.take_due(t0).is_empty(),
+        "nothing is removed before the wait"
+    );
+    let due = c.take_due(t0 + WAIT);
+    assert_eq!(due.len(), 1);
+    let mut after = back;
+    drop_waited(&mut after, &due[0].1);
+    assert!(
+        after.is_empty(),
+        "exactly the waited-out holders are removed"
+    );
+    assert!(
+        !row_full(&after, C, None),
+        "a populate can use the row again"
+    );
+    let e = cached(&c, b"s", 9, Instant::now());
+    assert!(c.lookup(&e).is_some(), "and an entry over it is served");
+}
+
+/// DENY: A holds an entry over a row another process compacts. Once the compaction committed, A never serves the entry
+/// again: its renewal finds its token revoked (the entry goes at once), and without a renewal its lease runs out
+/// before the compaction's wait does. PRESERVE: a compaction never revokes the compacting process's own live token.
+#[test]
+fn b1_deny_a_peers_entry_over_a_compacted_row_is_never_served_after_the_revoke() {
+    let row = lease_key(&stripe0()).expect("leased");
+    let a = ReadLeases::with_node(A, TTL);
+    let e = cached(&a, b"s", 5, Instant::now());
+    assert!(a.lookup(&e).is_some(), "served while held");
+    let mut hs = vec![live(A, 5)];
+    hs.extend((1..=15u64).map(|t| live(B, t)));
+    assert!(row_full(&hs, C, None));
+    let w = compact_holders(&mut hs, C, None);
+    assert!(
+        w.iter().any(|h| h.is(A, 5)),
+        "A's live token is revoked too"
+    );
+    let after = encode_row(&row, &hs).expect("encodes");
+    assert!(
+        !holds(&row, Some(&after), A, 5),
+        "no renewal accepts A's revoked token"
+    );
+    a.renewed(
+        std::slice::from_ref(&e),
+        &[(row.clone(), 5)],
+        Instant::now(),
+    );
+    assert!(
+        a.lookup(&e).is_none(),
+        "a renewal that found the token revoked drops the entry"
+    );
+    let a2 = ReadLeases::with_node(A, TTL);
+    let e2 = cached(&a2, b"t", 6, Instant::now());
+    std::thread::sleep(WAIT);
+    assert!(
+        a2.lookup(&e2).is_none(),
+        "without a renewal the lease ran out before the compaction's wait did"
+    );
+    // PRESERVE: the compacting process's own listed token is kept, and a row listing it is not full to it
+    let mut mine = vec![live(C, 3)];
+    mine.extend((1..=15u64).map(|t| live(B, t)));
+    assert!(
+        !row_full(&mine, C, Some(3)),
+        "a row listing this process's token is never compacted by it"
+    );
+    let w = compact_holders(&mut mine, C, Some(3));
+    assert_eq!(w.len(), 15);
+    assert!(
+        mine.iter().any(|h| h.is(C, 3) && !h.revoked),
+        "its own token stays live"
+    );
+}

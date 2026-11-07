@@ -79,6 +79,10 @@ const POPULATE_BUDGET: Duration = Duration::from_millis(250);
 /// The entries one populate transaction caches (one TSO, one batch read, one commit for all of them): one transaction
 /// per entry warmed only about 20 entries a second at 64 KiB GET c32 (booking #18 counters).
 const POPULATE_BATCH: usize = 64;
+/// The full rows one keeper tick compacts, in one transaction (one write per row, far under INV-MD-08's 256).
+const COMPACT_PER_TICK: usize = 64;
+/// The full rows waiting for a compaction, at most (more are found again by a later populate).
+const COMPACT_QUEUE_MAX: usize = 1_024;
 const ROW_VERSION: u8 = 1;
 const HOLDER_LEN: usize = 25;
 
@@ -266,6 +270,41 @@ pub(crate) fn revoke_row(row_key: &[u8], value: Option<&[u8]>, me: Option<[u8; 1
     }
 }
 
+/// Whether a populate must refuse a row listing `holders`: full ([`MAX_HOLDERS`]) without this process's token `mine`
+/// listed unrevoked (with it, the populate reads that token and adds no holder).
+pub(crate) fn row_full(holders: &[Holder], me: [u8; 16], mine: Option<u64>) -> bool {
+    let mine_listed = mine.is_some_and(|t| holders.iter().any(|h| h.is(me, t) && !h.revoked));
+    !mine_listed && holders.len() >= MAX_HOLDERS
+}
+
+/// A keeper's compaction of a full row, the way a writer revokes (`revoke_row`): every holder except this process's
+/// token `keep` is marked revoked, so no renewal accepts it and its process's entries lapse within their TTL; it stays
+/// listed until the compaction's [`WRITER_WAIT`] has passed, so a writer meanwhile still waits for it. Without this,
+/// the holders of exited processes on a row no writer touches (a policy stripe every GET reads) were never removed, and
+/// after [`MAX_HOLDERS`] process lifetimes no entry over that row could be cached again (nv-stx7, booking #28). Returns
+/// the holders to remove once the wait has passed.
+pub(crate) fn compact_holders(
+    holders: &mut [Holder],
+    me: [u8; 16],
+    keep: Option<u64>,
+) -> Vec<Holder> {
+    let mut waited = Vec::new();
+    for h in holders.iter_mut() {
+        if keep.is_some_and(|t| h.is(me, t)) {
+            continue;
+        }
+        h.revoked = true;
+        waited.push(*h);
+    }
+    waited
+}
+
+/// Removes exactly the `waited` holders still listed revoked: after a writer's or a compaction's wait their leases
+/// ran out, and no renewal accepts a revoked holder.
+pub(crate) fn drop_waited(holders: &mut Vec<Holder>, waited: &[Holder]) {
+    holders.retain(|h| !(h.revoked && waited.iter().any(|x| h.is(x.node, x.token))));
+}
+
 /// Whether the row at `row_key` (`None` = no row) lists `node`'s `token` unrevoked.
 pub(crate) fn holds(row_key: &[u8], value: Option<&[u8]>, node: [u8; 16], token: u64) -> bool {
     value
@@ -423,6 +462,13 @@ struct Queue {
     pending: Vec<Pending>,
 }
 
+/// Full rows a populate refused, and the holders a compaction revoked, each waiting out its due time.
+#[derive(Debug, Default)]
+struct Compact {
+    full: std::collections::BTreeSet<Vec<u8>>,
+    waiting: Vec<(Instant, Vec<u8>, Vec<Holder>)>,
+}
+
 /// Where GETs and populates went (diagnostics: the keeper logs them while they move).
 #[derive(Clone, Copy)]
 pub(crate) enum Stat {
@@ -445,6 +491,10 @@ pub(crate) enum Stat {
     RefusedHolders,
     RefusedInsert,
     Failed,
+    /// a full row's holders revoked by a compaction
+    Compacted,
+    /// a compacted row's waited-out holders removed
+    CompactRemoved,
     CommitFailed,
 }
 
@@ -468,6 +518,8 @@ const STAT_NAMES: [&str; N_STATS] = [
     "refused_holders",
     "refused_insert",
     "failed",
+    "compacted",
+    "compact_removed",
     "commit_failed",
 ];
 
@@ -484,6 +536,7 @@ pub struct ReadLeases {
     ttl: Duration,
     cache: Mutex<Cache>,
     queue: Mutex<Queue>,
+    compact: Mutex<Compact>,
     stats: Stats,
 }
 
@@ -535,12 +588,60 @@ impl ReadLeases {
             ttl,
             cache: Mutex::new(Cache::default()),
             queue: Mutex::new(Queue::default()),
+            compact: Mutex::new(Compact::default()),
             stats: Stats::default(),
         }
     }
 
+    /// Queues `row`, which a populate refused full, for a compaction (unless it is already waiting one out).
+    pub(crate) fn note_full(&self, row: &[u8]) {
+        if let Ok(mut c) = self.compact.lock()
+            && c.full.len() < COMPACT_QUEUE_MAX
+            && !c.waiting.iter().any(|(_, r, _)| r == row)
+        {
+            c.full.insert(row.to_vec());
+        }
+    }
+
+    /// Up to `max` full rows to compact now.
+    pub(crate) fn take_full(&self, max: usize) -> Vec<Vec<u8>> {
+        let Ok(mut c) = self.compact.lock() else {
+            return Vec::new();
+        };
+        let rows: Vec<Vec<u8>> = c.full.iter().take(max).cloned().collect();
+        for r in &rows {
+            c.full.remove(r);
+        }
+        rows
+    }
+
+    /// Records the holders a compaction revoked, to be removed at `due` (its commit's return plus the wait).
+    pub(crate) fn waiting_out(&self, due: Instant, revoked: Vec<(Vec<u8>, Vec<Holder>)>) {
+        if let Ok(mut c) = self.compact.lock() {
+            c.waiting
+                .extend(revoked.into_iter().map(|(r, hs)| (due, r, hs)));
+        }
+    }
+
+    /// The revoked holders whose wait has passed at `now`.
+    pub(crate) fn take_due(&self, now: Instant) -> Vec<(Vec<u8>, Vec<Holder>)> {
+        let Ok(mut c) = self.compact.lock() else {
+            return Vec::new();
+        };
+        let (due, later): (Vec<_>, Vec<_>) = core::mem::take(&mut c.waiting)
+            .into_iter()
+            .partition(|(at, _, _)| *at <= now);
+        c.waiting = later;
+        due.into_iter().map(|(_, r, hs)| (r, hs)).collect()
+    }
+
     pub(crate) fn note(&self, s: Stat) {
-        self.stats.n[s as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.note_n(s, 1);
+    }
+
+    pub(crate) fn note_n(&self, s: Stat, n: usize) {
+        let n = u64::try_from(n).unwrap_or(u64::MAX);
+        self.stats.n[s as usize].fetch_add(n, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Every 5 s while they move: the counters since the last line (and resets them).
@@ -1019,6 +1120,7 @@ impl TikvAuthority {
                 tracing::debug!(code = %e.code(), "cp-019: a read-lease release failed (retried)");
             }
         }
+        self.compact_full_rows(leases).await;
     }
 
     /// Removes, after a writer's wait, the other processes' holders it waited out (exactly those, and only while still
@@ -1030,10 +1132,66 @@ impl TikvAuthority {
         let rows: Vec<Vec<u8>> = waited.iter().map(|(r, _)| r.clone()).collect();
         edit_rows(self, rows, |row, hs| {
             if let Some((_, w)) = waited.iter().find(|(r, _)| r == row) {
-                hs.retain(|h| !(h.revoked && w.iter().any(|x| h.is(x.node, x.token))));
+                drop_waited(hs, w);
             }
         })
         .await
+    }
+
+    /// One keeper tick's compactions: first removes the holders whose wait has passed, then revokes every holder but
+    /// this process's own on up to [`COMPACT_PER_TICK`] rows a populate found full, in one transaction, and starts their
+    /// wait ([`compact_holders`]). A row that is no longer full under the transaction is left alone. Failures only
+    /// delay: the rows are queued again.
+    async fn compact_full_rows(&self, leases: &ReadLeases) {
+        let due = leases.take_due(Instant::now());
+        if !due.is_empty() {
+            let n = due.iter().map(|(_, hs)| hs.len()).sum::<usize>();
+            match self.remove_waited(due.clone()).await {
+                Ok(()) => leases.note_n(Stat::CompactRemoved, n),
+                Err(e) => {
+                    leases.waiting_out(Instant::now(), due);
+                    tracing::debug!(code = %e.code(), "cp-019: a compacted row's holders not removed (retried)");
+                }
+            }
+        }
+        let rows = leases.take_full(COMPACT_PER_TICK);
+        if rows.is_empty() {
+            return;
+        }
+        let me = leases.node();
+        let mine = leases.tokens(&rows);
+        let revoked: Mutex<Vec<(Vec<u8>, Vec<Holder>)>> = Mutex::new(Vec::new());
+        let r = edit_rows(self, rows.clone(), |row, hs| {
+            let keep = mine.get(row).copied();
+            if !row_full(hs, me, keep) {
+                return;
+            }
+            let w = compact_holders(hs, me, keep);
+            if let Ok(mut v) = revoked.lock() {
+                v.push((row.to_vec(), w));
+            }
+        })
+        .await;
+        match r {
+            Ok(()) => {
+                let revoked = revoked.into_inner().unwrap_or_default();
+                leases.note_n(
+                    Stat::Compacted,
+                    revoked.iter().map(|(_, hs)| hs.len()).sum(),
+                );
+                // the wait is measured after the commit returned, like a writer's (module doc, XO ruling (1)); with
+                // no representable due time the holders stay listed revoked (never removed early), for a writer to clear
+                if let Some(due) = Instant::now().checked_add(self.lease_wait()) {
+                    leases.waiting_out(due, revoked);
+                }
+            }
+            Err(e) => {
+                for row in &rows {
+                    leases.note_full(row);
+                }
+                tracing::debug!(code = %e.code(), "cp-019: a full-row compaction failed (retried)");
+            }
+        }
     }
 
     /// Populates `batch` (served GETs, at most [`POPULATE_BATCH`]) in one optimistic transaction: one TSO, one batch
@@ -1101,11 +1259,10 @@ impl TikvAuthority {
                     continue;
                 }
             };
-            let mine_listed = mine
-                .get(row)
-                .is_some_and(|t| holders.iter().any(|h| h.is(me, *t) && !h.revoked));
-            if !mine_listed && holders.len() >= MAX_HOLDERS {
+            if row_full(&holders, me, mine.get(row).copied()) {
                 leases.note(Stat::RefusedHolders);
+                // a later keeper tick compacts it (its exited processes' holders are otherwise never removed)
+                leases.note_full(row);
                 unusable.insert(row.clone());
                 continue;
             }
