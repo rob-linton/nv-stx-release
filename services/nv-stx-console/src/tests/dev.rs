@@ -77,7 +77,7 @@ fn a_console_session_creates_a_dev_session_for_a_dev_card_and_a_node_token_or_an
     let session_id = rt.block_on(async {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr: SocketAddr = listener.local_addr().unwrap();
-        let (console, cfg) = prepare(&d, addr, PasswordPolicy::FLOOR).unwrap();
+        let (console, cfg) = prepare(&d, addr, None, PasswordPolicy::FLOOR).unwrap();
         let server = tokio::spawn(crate::api::serve(
             listener,
             tokio_rustls::TlsAcceptor::from(cfg),
