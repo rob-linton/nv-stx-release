@@ -694,8 +694,8 @@ pub fn validate_envelope(e: &proto::Envelope, negotiated: FeatureSet) -> Result<
                     rule: "a CRC-32C permit digest requires permit.crc32c",
                 });
             }
-            // SEAM-08 INV-RPC-05, INV-RPC-09 (OD-RPC-15 (b)): an inline reservation requires bit 12, so a worker that
-            // only redeems explicit grants refuses the dispatch and never starts work without a reservation
+            // SEAM-08 INV-RPC-09 OD-RPC-15: an inline reservation requires bit 12 (INV-RPC-05), so a worker that only
+            // redeems explicit grants refuses the dispatch and never starts work without a reservation
             if matches!(
                 d.credit.as_ref().and_then(|c| c.kind.as_ref()),
                 Some(px::credit_ref::Kind::ReserveInline(_))

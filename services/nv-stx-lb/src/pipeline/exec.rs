@@ -233,8 +233,8 @@ fn required_features(body: &proto::envelope::Body) -> FeatureSet {
     {
         required = required.with(Feature::PERMIT_CRC32C);
     }
-    // SEAM-08 INV-RPC-05, INV-RPC-09: an inline reservation requires bit 12, so a worker that only redeems explicit
-    // grants refuses the Dispatch instead of running it unreserved
+    // SEAM-08 INV-RPC-09 OD-RPC-15: an inline reservation requires bit 12 (INV-RPC-05), so a worker that only redeems
+    // explicit grants refuses the Dispatch instead of running it unreserved
     if matches!(body, proto::envelope::Body::Dispatch(d)
         if matches!(d.credit.as_ref().and_then(|c| c.kind.as_ref()),
             Some(px::credit_ref::Kind::ReserveInline(_))))
