@@ -97,6 +97,7 @@ use super::listener::OsEntropy;
 use super::local::{ClaimHost, MAX_BODY_BYTES, Refusal, valid_idempotency_key};
 use super::operations::{self as ops, OperationStore};
 use super::session::{Answer, Head, read_body};
+use super::trust_record::{JournalTrust, fold_trust};
 
 /// The production packages directory (SEAM-19 §3.9; `nvstx-agent` 0750, created by the core `tmpfiles.d`).
 pub(crate) const PRODUCTION_PACKAGES_DIR: &str = "/var/lib/nv-stx/packages";
@@ -187,7 +188,24 @@ pub(crate) struct PackageHost {
     /// The node's development-mode state (S1.8 task 3): the verification policy's mode, and the stale-epoch check
     /// before a verified outcome is journalled. `None` verifies under the production policy.
     devmode: Option<Arc<crate::devmode::DevMode>>,
+    /// The latest `0x8011` record the journal holds (S6-R23), folded at start and replaced only after a durable
+    /// append ([`PackageHost::set_journal_trust`]).
+    journal_trust: Mutex<JournalTrust>,
+    /// The trust PUT's answers by (principal, Idempotency-Key), newest last, at most [`TRUST_REPLAYS`]; held across a
+    /// whole PUT, so two PUTs never both pass the If-Match check (a restart forgets them).
+    trust_updates: Mutex<Vec<TrustReplay>>,
     inner: Mutex<Inner>,
+}
+
+/// The trust PUT answers kept for replay (SEAM-17 INV-MGT-10); the oldest is forgotten first.
+const TRUST_REPLAYS: usize = 64;
+
+/// One accepted trust PUT: its key, the body's SHA-256 and its `200` answer (body and entity tag).
+struct TrustReplay {
+    key: (String, String),
+    digest: [u8; 32],
+    body: Vec<u8>,
+    tag: String,
 }
 
 impl std::fmt::Debug for PackageHost {
@@ -286,24 +304,39 @@ fn interim_node_ceilings() -> Option<&'static Ceilings> {
 /// The trust policy a verification runs under (SEAM-19 §3.15; WP-D0-02 task 4). The operator-provisioned policy at
 /// `operator` wins whenever it exists; one that cannot be read or parsed, or is not admissible, gives no policy, and
 /// never falls back, so a damaged operator policy fails closed. Only when `operator` does not exist are the installed
-/// core's built-in anchors (`builtin`) read, under the same admissibility rule.
+/// core's built-in anchors (`builtin`) read, under the same admissibility rule. This is the chain of a journal with no
+/// `0x8011` record; the verifier and the view run [`load_trust_with_source`] with the journal's latest record first.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn load_trust(operator: &Path, builtin: Option<&Path>) -> Option<TrustPolicy> {
-    load_trust_with_source(operator, builtin).1
+    load_trust_with_source(&JournalTrust::Absent, operator, builtin).1
 }
 
-/// Where [`load_trust`]'s policy came from (S1.6 S6-R20).
+/// Where [`load_trust_with_source`]'s policy came from (S1.6 S6-R20, S6-R23).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TrustSource {
+    Journal,
     Operator,
     Builtin,
     None,
 }
 
-/// [`load_trust`] with the policy's source; `TrustSource::None` exactly when the policy is `None`.
+/// The effective trust policy and its source (S6-R23); `TrustSource::None` exactly when the policy is `None`. If the
+/// journal holds any `0x8011` record, its latest one alone decides: its policy when it decodes and is admissible,
+/// otherwise no policy, never an older record, the operator file or the built-in anchors. With no `0x8011` record,
+/// the operator file, else the built-in anchors ([`load_trust`]).
 pub(crate) fn load_trust_with_source(
+    journal: &JournalTrust,
     operator: &Path,
     builtin: Option<&Path>,
 ) -> (TrustSource, Option<TrustPolicy>) {
+    match journal {
+        JournalTrust::Policy { policy, .. } if admissible_policy(policy) => {
+            return (TrustSource::Journal, Some(policy.clone()));
+        }
+        // SEAM-19 INV-DEP-52: a corrupt or inadmissible latest 0x8011 record fails closed (S6-R23)
+        JournalTrust::Policy { .. } | JournalTrust::Corrupt => return (TrustSource::None, None),
+        JournalTrust::Absent => {}
+    }
     let parse = |b: Vec<u8>| TrustPolicy::from_json(&b).ok().filter(admissible_policy);
     let (source, policy) = match fs::read(operator) {
         Ok(b) => (TrustSource::Operator, parse(b)),
@@ -329,16 +362,15 @@ fn key_view(k: &nv_stx_package::trust::TrustKeyRef) -> nv_stx_mgmt_api::trust::K
     }
 }
 
-/// `TrustView` of the policy [`load_trust`] gives (S1.6 S6-R20), with the policy's generation for the ETag; `None`
-/// when a freshness time has no RFC 3339 form.
+/// `TrustView` of the effective policy [`load_trust_with_source`] gives (S1.6 S6-R20, S6-R23), with the policy's
+/// generation for the ETag; `None` when a freshness time has no RFC 3339 form.
 pub(crate) fn trust_view(
-    operator: &Path,
-    builtin: Option<&Path>,
+    effective: (TrustSource, Option<TrustPolicy>),
 ) -> Option<(nv_stx_mgmt_api::trust::TrustView, Option<u64>)> {
     use nv_stx_mgmt_api::trust::{
         BuilderView, FreshnessView, PublisherView, TrustSourceWire, TrustView,
     };
-    let (source, policy) = load_trust_with_source(operator, builtin);
+    let (source, policy) = effective;
     let Some(p) = policy else {
         return Some((TrustView::unavailable(), None));
     };
@@ -360,6 +392,7 @@ pub(crate) fn trust_view(
     let view = TrustView {
         authority_scope: nv_stx_mgmt_api::meta::AuthorityScopeWire::Node,
         source: match source {
+            TrustSource::Journal => TrustSourceWire::Journal,
             TrustSource::Operator => TrustSourceWire::Operator,
             TrustSource::Builtin => TrustSourceWire::Builtin,
             TrustSource::None => TrustSourceWire::None,
@@ -423,7 +456,7 @@ pub(crate) fn trust_route(v: &VerifiedSession, host: &ClaimHost) -> Answer {
         return Answer::Refused(r);
     }
     let view = match host.packages.as_deref() {
-        Some(p) => trust_view(&p.trust_path, p.builtin_trust.as_deref()),
+        Some(p) => trust_view(p.effective_trust()),
         None => Some((nv_stx_mgmt_api::trust::TrustView::unavailable(), None)),
     };
     let Some((view, generation)) = view else {
@@ -433,6 +466,41 @@ pub(crate) fn trust_route(v: &VerifiedSession, host: &ClaimHost) -> Answer {
         (Ok(b), Some(g)) => Answer::Tagged(200, b, format!("\"{g}\"")),
         (Ok(b), None) => Answer::Json(200, b),
         (Err(_), _) => Answer::Refused(Refusal::problem(err::ERR_INTERNAL)),
+    }
+}
+
+/// `PUT /v1/system/trust` (`system.trust.update`, S1.6 S6-R24), in the ruling's order: node.admin (the session is
+/// verified by the caller: 401 before this), Idempotency-Key, If-Match present (428), the body within
+/// [`MAX_BODY_BYTES`] (413), then [`PackageHost::update_trust`]. Every refusal journals nothing.
+pub(crate) async fn trust_update_route<S: AsyncRead + Unpin>(
+    s: &mut S,
+    head: Head,
+    v: &VerifiedSession,
+    host: &ClaimHost,
+) -> Answer {
+    let refuse = |r: Refusal| Answer::Refused(r);
+    // SEAM-14 INV-AUZ-13: node configuration is node.admin's, never the claim's restricted session
+    if let Err(r) = host.require_node_admin(v) {
+        return refuse(r);
+    }
+    let key = match idempotency_key(&head) {
+        Ok(k) => k,
+        Err(r) => return refuse(r),
+    };
+    // SEAM-17 INV-MGT-11: a revision-guarded mutation without If-Match is 428, never applied blind
+    let if_match = match head.headers.all("if-match").as_slice() {
+        [] => return refuse(Refusal::problem(err::ERR_PRECONDITION_REQUIRED)),
+        [one] => (*one).to_owned(),
+        _ => return refuse(Refusal::problem(err::ERR_REVISION_CONFLICT)),
+    };
+    let body = match read_body(s, &head, MAX_BODY_BYTES).await {
+        Ok(b) => b,
+        Err(r) => return refuse(r),
+    };
+    match host.packages.as_deref() {
+        Some(p) => p.update_trust(v.principal_id, &key, &if_match, &body),
+        // SEAM-17 INV-MGT-34: no packages store, no verifier policy to replace
+        None => refuse(Refusal::problem(err::ERR_DEPENDENCY_UNAVAILABLE)),
     }
 }
 
@@ -488,6 +556,11 @@ impl PackageHost {
         let (uploads, staged) = (root.join("uploads"), root.join("staged"));
         ensure_dir(&uploads)?;
         ensure_dir(&staged)?;
+        // S6-R23: the latest 0x8011 record, folded once; an unreadable journal is no policy (fail closed)
+        let journal_trust = match journal.lock() {
+            Ok(j) => fold_trust(j.frames()),
+            Err(_) => JournalTrust::Corrupt,
+        };
         let host = Self {
             uploads,
             staged,
@@ -500,6 +573,8 @@ impl PackageHost {
             journal,
             progress_stride: PROGRESS_STRIDE,
             devmode: None,
+            journal_trust: Mutex::new(journal_trust),
+            trust_updates: Mutex::new(Vec::new()),
             inner: Mutex::new(Inner::default()),
         };
         let staged = host.load_staged()?;
@@ -686,6 +761,143 @@ impl PackageHost {
 
     /// The installed core's built-in trust anchors (WP-D0-02 task 4; SEAM-19 §3.15), used only while no operator
     /// policy exists at the trust path.
+    /// The effective trust policy and its source (S6-R23): the one source of the verifier and `GET /v1/system/trust`.
+    pub(crate) fn effective_trust(&self) -> (TrustSource, Option<TrustPolicy>) {
+        match self.journal_trust.lock() {
+            Ok(j) => load_trust_with_source(&j, &self.trust_path, self.builtin_trust.as_deref()),
+            // a poisoned holder is no policy, never the file (fail closed)
+            Err(_) => (TrustSource::None, None),
+        }
+    }
+
+    /// Replaces the journal-held latest `0x8011` record with `policy` (exact JSON bytes `json`). The caller calls it
+    /// only after the batch holding that record is durable (S6-R23; the PUT route, S6h-2).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn set_journal_trust(&self, json: Vec<u8>, policy: TrustPolicy) {
+        let next = JournalTrust::Policy { json, policy };
+        match self.journal_trust.lock() {
+            Ok(mut j) => *j = next,
+            Err(p) => *p.into_inner() = next,
+        }
+    }
+
+    /// The trust PUT after its head checks (S1.6 S6-R24): replay or conflict on the key, If-Match against the current
+    /// effective policy's ETag (stale when there is none), the body parses, is admissible and keeps the current
+    /// `policy_class`, its generation is strictly greater; then ONE batch of the `0x8011` record and its
+    /// `mgt.trust.updated` audit record, and only once it is durable the new policy takes effect.
+    pub(crate) fn update_trust(
+        &self,
+        principal: PrincipalId,
+        key: &str,
+        if_match: &str,
+        body: &[u8],
+    ) -> Answer {
+        let refuse = |c: ErrorCode| Answer::Refused(Refusal::problem(c));
+        let digest = sha256(body);
+        let idem = (principal.to_text(), key.to_owned());
+        // held to the end: the If-Match check and the append are one step for every PUT
+        let mut replays = match self.trust_updates.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        // SEAM-17 INV-MGT-10: the same key and body replay the first answer; another body is a conflict
+        if let Some(r) = replays.iter().find(|r| r.key == idem) {
+            if r.digest != digest {
+                return refuse(err::ERR_IDEMPOTENCY_KEY_REUSED);
+            }
+            return Answer::ReplayedTagged(200, r.body.clone(), r.tag.clone());
+        }
+        let (_, current) = self.effective_trust();
+        // Per SEAM-19 §3.15, with no current policy every If-Match is stale (the first comes from operator provisioning)
+        let Some(current) = current else {
+            return refuse(err::ERR_REVISION_CONFLICT);
+        };
+        if if_match != format!("\"{}\"", current.generation) {
+            return refuse(err::ERR_REVISION_CONFLICT);
+        }
+        let Ok(next) = TrustPolicy::from_json(body) else {
+            return Answer::Refused(Refusal::field("policy"));
+        };
+        // SEAM-19 INV-DEP-52: a policy this build may not verify under is never recorded
+        if !admissible_policy(&next) {
+            return Answer::Refused(Refusal::field("policy_class"));
+        }
+        // S6-R24: no class change through this route
+        if next.policy_class != current.policy_class {
+            return Answer::Refused(Refusal::field("policy_class"));
+        }
+        // Per SEAM-19 §3.15, the trust generation never goes back or repeats
+        if next.generation <= current.generation {
+            return refuse(dep::DEP_ROLLBACK_REFUSED);
+        }
+        let payload = match super::trust_record::encode_trust_record(body, &next) {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::warn!(error = %e, "trust update: no 0x8011 record");
+                return refuse(err::ERR_LIMIT_EXCEEDED);
+            }
+        };
+        let Some(at) =
+            super::claim_audit::unix_ns(self.wall_origin_ms.saturating_add(self.now_ms()))
+        else {
+            return refuse(err::ERR_INTERNAL);
+        };
+        {
+            let Ok(mut journal) = self.journal.lock() else {
+                return refuse(mgt::MGT_LOCAL_PERSIST_FAILED);
+            };
+            let Some(node) = journal.node_id() else {
+                return refuse(err::ERR_INTERNAL);
+            };
+            let audit = match super::trust_record::update_audit_record(
+                node,
+                at,
+                *principal.as_bytes(),
+                current.generation,
+                &next,
+                body,
+            ) {
+                Ok(r) => r,
+                Err(e) => {
+                    tracing::warn!(error = %e, "trust update: no audit record");
+                    return refuse(err::ERR_INTERNAL);
+                }
+            };
+            let batch = vec![
+                (
+                    super::trust_record::RECORD_TYPE,
+                    super::trust_record::PAYLOAD_VERSION,
+                    payload,
+                ),
+                audit,
+            ];
+            // SEAM-19 INV-DEP-09: one change is one batch, in force only after its fdatasync
+            if let Err(e) = journal.append_batch(&batch) {
+                tracing::warn!(error = %e, "trust update: the 0x8011 batch was not journalled");
+                return refuse(e.code(PersistPhase::Append));
+            }
+        }
+        let generation = next.generation;
+        self.set_journal_trust(body.to_vec(), next.clone());
+        let tag = format!("\"{generation}\"");
+        let view = trust_view((TrustSource::Journal, Some(next)))
+            .and_then(|(v, _)| serde_json::to_vec(&v).ok());
+        let Some(b) = view else {
+            // in force and journalled; only the view failed to render
+            return refuse(err::ERR_INTERNAL);
+        };
+        if replays.len() >= TRUST_REPLAYS {
+            replays.remove(0);
+        }
+        replays.push(TrustReplay {
+            key: idem,
+            digest,
+            body: b.clone(),
+            tag: tag.clone(),
+        });
+        Answer::Tagged(200, b, tag)
+    }
+
     pub(crate) fn with_builtin_trust(mut self, path: PathBuf) -> Self {
         self.builtin_trust = Some(path);
         self
@@ -1799,7 +2011,7 @@ impl PackageHost {
             detail: detail.to_owned(),
         };
         // a missing or unreadable trust policy verifies with none: production then refuses DEP_SIGNATURE_REQUIRED
-        let trust = load_trust(&self.trust_path, self.builtin_trust.as_deref());
+        let trust = self.effective_trust().1;
         let artifact = File::open(self.dir_of(id).join(ARTIFACT_FILE))
             .map_err(|_| internal("the uploaded artifact could not be read"))?;
         let tmp = self.staged.join(format!(".tmp-{id}"));

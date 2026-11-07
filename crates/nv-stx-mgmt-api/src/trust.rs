@@ -20,6 +20,8 @@ pub const NO_ADMISSIBLE_POLICY: &str = "no_admissible_policy";
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TrustSourceWire {
+    /// The latest host-journal `0x8011` record (S6-R23); when one exists, it alone decides.
+    Journal,
     /// The operator-provisioned policy file.
     Operator,
     /// The installed core's built-in anchors (read only while no operator file exists).

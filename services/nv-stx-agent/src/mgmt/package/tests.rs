@@ -416,6 +416,367 @@ fn the_trust_view_fails_closed_without_an_admissible_policy() {
     none(&head, &body);
 }
 
+/// `PUT /v1/system/trust` with `token`, `if_match` and `key` (`None`: the header is absent) and `body`.
+fn trust_put(
+    h: &Arc<ClaimHost>,
+    token: Option<&str>,
+    if_match: Option<&str>,
+    key: Option<&str>,
+    body: &[u8],
+) -> (u16, String, String) {
+    use nv_stx_mgmt_api::trust::TRUST_PATH;
+    let mut extra = String::new();
+    if let Some(k) = key {
+        extra.push_str(&format!("idempotency-key: {k}\r\n"));
+    }
+    if let Some(m) = if_match {
+        extra.push_str(&format!("if-match: {m}\r\n"));
+    }
+    ask(h, request("PUT", TRUST_PATH, token, &extra, body))
+}
+
+/// Every frame of `h`'s host journal.
+fn journal_frames(h: &Arc<ClaimHost>) -> Vec<nv_stx_journal::frame::Frame> {
+    h.packages
+        .as_ref()
+        .unwrap()
+        .journal
+        .lock()
+        .unwrap()
+        .frames()
+        .to_vec()
+}
+
+/// The generation in force: `GET /v1/system/trust` (body and ETag) and the verifier's own `effective_trust()` agree
+/// on it, and it comes from the journal.
+fn trust_in_force(h: &Arc<ClaimHost>, admin: &str) -> u64 {
+    let (status, head, body) = trust_get(h, Some(admin));
+    assert_eq!(status, 200, "{body}");
+    let v = json(&body);
+    assert_eq!(v["source"], serde_json::json!("journal"), "{body}");
+    let g: u64 = v["generation"].as_str().unwrap().parse().unwrap();
+    assert!(head.contains(&format!("etag: \"{g}\"\r\n")), "{head}");
+    let (source, policy) = h.packages.as_ref().unwrap().effective_trust();
+    assert_eq!(
+        (source, policy.map(|p| p.generation)),
+        (TrustSource::Journal, Some(g))
+    );
+    g
+}
+
+const TRUST_KEY: &str = "trust-put-key-0000000001";
+
+/// S1.6 S6-R24 DENY, from a journalled gen 5 admissible policy: no session 401; the restricted claim session 403
+/// `AUZ_DENIED` (with the right If-Match); no Idempotency-Key; no If-Match 428; a stale `If-Match: "4"` 412; a body at
+/// gen 5 (equal) and gen 4 `DEP_ROLLBACK_REFUSED`; a fixture-class policy (inadmissible in a default build), a class
+/// change and unparseable JSON refused. After each: the journal is unchanged, GET shows gen 5 and the verifier's
+/// `effective_trust()` is gen 5.
+#[test]
+fn the_trust_put_refusals_journal_nothing_and_keep_the_old_policy() {
+    let d = tmp("trust-put-deny");
+    let (h, _, _) = trust_host_seeded(&d.0, &[trust_record_at(5)]);
+    let (restricted, admin) = tokens(&h);
+    assert_eq!(trust_in_force(&h, &admin), 5);
+    let before = journal_frames(&h).len();
+    let gen6 = admissible_policy_json(6);
+    let unchanged = |what: &str| {
+        assert_eq!(journal_frames(&h).len(), before, "{what}: journalled");
+        assert_eq!(trust_in_force(&h, &admin), 5, "{what}: not gen 5");
+    };
+    let refused = |r: (u16, String, String)| (r.0, detail(&r.2));
+    // DENY: no session
+    let r = trust_put(&h, None, Some("\"5\""), Some(TRUST_KEY), &gen6);
+    assert_eq!(refused(r), (401, "AUZ_TOKEN_INVALID".to_owned()));
+    unchanged("no session");
+    // DENY: the restricted claim session, with the right If-Match
+    let r = trust_put(&h, Some(&restricted), Some("\"5\""), Some(TRUST_KEY), &gen6);
+    assert_eq!(refused(r), (403, "AUZ_DENIED".to_owned()));
+    unchanged("restricted");
+    // DENY: no Idempotency-Key
+    let r = trust_put(&h, Some(&admin), Some("\"5\""), None, &gen6);
+    assert_eq!(refused(r).1, "ERR_IDEMPOTENCY_KEY_REQUIRED");
+    unchanged("no key");
+    // DENY: no If-Match
+    let r = trust_put(&h, Some(&admin), None, Some(TRUST_KEY), &gen6);
+    assert_eq!(refused(r), (428, "ERR_PRECONDITION_REQUIRED".to_owned()));
+    unchanged("no If-Match");
+    // DENY: a stale If-Match
+    let r = trust_put(&h, Some(&admin), Some("\"4\""), Some(TRUST_KEY), &gen6);
+    assert_eq!(refused(r), (412, "ERR_REVISION_CONFLICT".to_owned()));
+    unchanged("stale If-Match");
+    // DENY: rollback, an equal and a lower generation
+    for (i, g) in [5u64, 4].into_iter().enumerate() {
+        let key = format!("trust-put-rollback-{i:06}");
+        let r = trust_put(
+            &h,
+            Some(&admin),
+            Some("\"5\""),
+            Some(&key),
+            &admissible_policy_json(g),
+        );
+        assert_eq!(refused(r).1, "DEP_ROLLBACK_REFUSED", "gen {g}");
+        unchanged("rollback");
+    }
+    // DENY: a fixture-class policy (inadmissible in a default build; a class change in any build)
+    let mut fx = json(&String::from_utf8(fixture("policy-fixture.json")).unwrap());
+    fx["generation"] = serde_json::json!(6);
+    let fx = serde_json::to_vec(&fx).unwrap();
+    let parsed = TrustPolicy::from_json(&fx).unwrap();
+    assert_eq!(parsed.policy_class, nv_stx_package::PolicyClass::Fixture);
+    #[cfg(not(feature = "bed-probe-root"))]
+    assert!(!admissible_policy(&parsed));
+    let r = trust_put(
+        &h,
+        Some(&admin),
+        Some("\"5\""),
+        Some("trust-put-fixture-0001"),
+        &fx,
+    );
+    let (status, code) = refused(r);
+    assert!((400..500).contains(&status), "{status}");
+    assert_eq!(code, "MGT_FIELD_INVALID");
+    unchanged("fixture class");
+    // DENY: a class change (pre-release to production), an otherwise admissible policy
+    let mut prod = json(&String::from_utf8(gen6.clone()).unwrap());
+    prod["policy_class"] = serde_json::json!("production");
+    let prod = serde_json::to_vec(&prod).unwrap();
+    let parsed = TrustPolicy::from_json(&prod).unwrap();
+    assert_eq!(parsed.policy_class, nv_stx_package::PolicyClass::Production);
+    assert!(admissible_policy(&parsed));
+    let r = trust_put(
+        &h,
+        Some(&admin),
+        Some("\"5\""),
+        Some("trust-put-class-00001"),
+        &prod,
+    );
+    assert_eq!(refused(r).1, "MGT_FIELD_INVALID");
+    unchanged("class change");
+    // DENY: unparseable JSON
+    let r = trust_put(
+        &h,
+        Some(&admin),
+        Some("\"5\""),
+        Some("trust-put-junk-000001"),
+        b"{not json",
+    );
+    assert_eq!(refused(r).1, "MGT_FIELD_INVALID");
+    unchanged("unparseable");
+}
+
+/// S1.6 S6-R24/R25 ALLOW: node.admin with `If-Match: "5"` and a gen 6 body gets 200 with ETag "6"; the journal gained
+/// exactly one `0x8011` record and one `mgt.trust.updated` audit record, in ONE batch; GET and the verifier then use
+/// gen 6. The same key and body replay with `Idempotent-Replayed`; the same key with another body is
+/// `ERR_IDEMPOTENCY_KEY_REUSED` (DENY, nothing journalled); the old If-Match is now stale. After a restart over the same
+/// state, gen 6 is still in force.
+#[test]
+fn the_trust_put_journals_one_batch_and_takes_effect() {
+    use nv_stx_journal::frame::{FLAG_BATCH_END, FLAG_BATCH_START};
+    let d = tmp("trust-put-allow");
+    let (h, _, _) = trust_host_seeded(&d.0, &[trust_record_at(5)]);
+    let (_, admin) = tokens(&h);
+    let before = journal_frames(&h).len();
+    let gen6 = admissible_policy_json(6);
+    let (status, head, body) = trust_put(&h, Some(&admin), Some("\"5\""), Some(TRUST_KEY), &gen6);
+    assert_eq!(status, 200, "{body}");
+    assert!(head.contains("etag: \"6\"\r\n"), "{head}");
+    assert!(!head.contains("idempotent-replayed"), "{head}");
+    let v = json(&body);
+    assert_eq!(
+        (&v["source"], &v["generation"]),
+        (&serde_json::json!("journal"), &serde_json::json!("6"))
+    );
+    // exactly one batch: the 0x8011 record, then its audit record
+    let frames = journal_frames(&h);
+    let new = &frames[before..];
+    assert_eq!(new.len(), 2);
+    assert_eq!(
+        (new[0].record_type, new[1].record_type),
+        (
+            crate::mgmt::trust_record::RECORD_TYPE,
+            crate::journal::store::AUDIT_RECORD
+        )
+    );
+    assert!(new[0].flags & FLAG_BATCH_START != 0 && new[0].flags & FLAG_BATCH_END == 0);
+    assert!(new[1].flags & FLAG_BATCH_START == 0 && new[1].flags & FLAG_BATCH_END != 0);
+    let (json6, _) =
+        crate::mgmt::trust_record::decode_trust_record(&new[0].payload, new[0].payload_version)
+            .unwrap();
+    assert_eq!(json6, gen6, "the exact bytes the PUT sent");
+    let ev = nv_stx_telemetry::audit::decode(&new[1].payload).unwrap();
+    let ev = ev.event();
+    assert_eq!(
+        ev.kind_code,
+        nv_stx_telemetry::audit::kinds::MGT_TRUST_UPDATED
+    );
+    match ev.details.as_ref().and_then(|d| d.details.as_ref()) {
+        Some(nv_stx_telemetry::audit::proto::audit_details::Details::MgtTrustUpdated(m)) => {
+            assert_eq!((m.from_generation, m.to_generation), (5, 6));
+            assert_eq!(
+                m.policy_sha256,
+                nv_stx_package::digest::hex(&nv_stx_package::sha256(&gen6))
+            );
+            assert_eq!(m.policy_class, "pre-release");
+        }
+        other => panic!("details {other:?}"),
+    }
+    // GET and the verifier use gen 6
+    assert_eq!(trust_in_force(&h, &admin), 6);
+    // the same key and body replay the first answer, journalling nothing
+    let (status, head2, body2) = trust_put(&h, Some(&admin), Some("\"5\""), Some(TRUST_KEY), &gen6);
+    assert_eq!(status, 200, "{body2}");
+    assert!(
+        head2.contains("idempotent-replayed: true\r\n") && head2.contains("etag: \"6\"\r\n"),
+        "{head2}"
+    );
+    assert_eq!(body2, body);
+    assert_eq!(journal_frames(&h).len(), frames.len());
+    // DENY: the same key with another body
+    let (status, _, b) = trust_put(
+        &h,
+        Some(&admin),
+        Some("\"6\""),
+        Some(TRUST_KEY),
+        &admissible_policy_json(7),
+    );
+    assert_eq!(detail(&b), "ERR_IDEMPOTENCY_KEY_REUSED", "{status}");
+    assert_eq!(journal_frames(&h).len(), frames.len());
+    // DENY: the old revision is stale now
+    let (status, _, b) = trust_put(
+        &h,
+        Some(&admin),
+        Some("\"5\""),
+        Some("trust-put-key-0000000002"),
+        &admissible_policy_json(7),
+    );
+    assert_eq!(
+        (status, detail(&b)),
+        (412, "ERR_REVISION_CONFLICT".to_owned())
+    );
+    assert_eq!(journal_frames(&h).len(), frames.len());
+    assert_eq!(trust_in_force(&h, &admin), 6);
+    // a restart over the same state: gen 6 from the journal
+    drop(h);
+    let (h, _, _) = trust_host(&d.0);
+    let (source, policy) = h.packages.as_ref().unwrap().effective_trust();
+    assert_eq!(
+        (source, policy.map(|p| p.generation)),
+        (TrustSource::Journal, Some(6))
+    );
+}
+
+/// A `0x8011` payload of [`admissible_policy_json`] at `generation`.
+fn trust_record_at(generation: u64) -> Vec<u8> {
+    let json = admissible_policy_json(generation);
+    let policy = TrustPolicy::from_json(&json).unwrap();
+    crate::mgmt::trust_record::encode_trust_record(&json, &policy).unwrap()
+}
+
+/// [`trust_host`] over a journal seeded first with `records`, one `0x8011` batch each, so the packages host folds
+/// them at start.
+fn trust_host_seeded(d: &Path, records: &[Vec<u8>]) -> (Arc<ClaimHost>, PathBuf, PathBuf) {
+    use crate::mgmt::trust_record::{PAYLOAD_VERSION, RECORD_TYPE};
+    {
+        let mut s =
+            Store::open_settled_with(&d.join("journal"), *node().as_bytes(), BUDGETS).unwrap();
+        let j: &mut dyn Journal = &mut s;
+        for r in records {
+            j.append_batch(&[(RECORD_TYPE, PAYLOAD_VERSION, r.clone())])
+                .unwrap();
+        }
+    }
+    trust_host(d)
+}
+
+/// S6-R23 ALLOW: with two `0x8011` records (gen 5, then gen 6) the latest is the effective policy, `source` journal,
+/// for both the view and the verifier; the operator file (gen 7) and the built-in anchors (gen 3) on disk are ignored.
+/// A durable append's `set_journal_trust` replaces it (gen 8).
+#[test]
+fn the_latest_journal_trust_record_is_the_policy_and_the_file_is_ignored() {
+    let d = tmp("trust-journal");
+    let (h, operator, builtin) = trust_host_seeded(&d.0, &[trust_record_at(5), trust_record_at(6)]);
+    fs::write(&operator, admissible_policy_json(7)).unwrap();
+    fs::write(&builtin, admissible_policy_json(3)).unwrap();
+    let (_, admin) = tokens(&h);
+    let (status, head, body) = trust_get(&h, Some(&admin));
+    assert_eq!(status, 200, "{body}");
+    let v = json(&body);
+    assert_eq!(
+        (&v["source"], &v["generation"], &v["revision"]),
+        (
+            &serde_json::json!("journal"),
+            &serde_json::json!("6"),
+            &serde_json::json!("6")
+        ),
+        "{body}"
+    );
+    assert!(head.contains("etag: \"6\"\r\n"), "{head}");
+    // the verifier's own source is the same record
+    let p = h.packages.as_ref().unwrap();
+    let (source, policy) = p.effective_trust();
+    assert_eq!(
+        (source, policy.map(|p| p.generation)),
+        (TrustSource::Journal, Some(6))
+    );
+    // the file chain alone would have given the operator file
+    assert_eq!(
+        load_trust(&operator, Some(&builtin)).map(|p| p.generation),
+        Some(7)
+    );
+    // S6h-2's hook: after a durable append the held record is replaced
+    let json8 = admissible_policy_json(8);
+    p.set_journal_trust(json8.clone(), TrustPolicy::from_json(&json8).unwrap());
+    let (_, head, body) = trust_get(&h, Some(&admin));
+    assert_eq!(json(&body)["generation"], serde_json::json!("8"), "{body}");
+    assert!(head.contains("etag: \"8\"\r\n"), "{head}");
+}
+
+/// S6-R23 DENY (fail closed): the latest `0x8011` record is corrupt (key 3 is not the SHA-256 of key 1). Neither the
+/// earlier valid gen 5 record nor the valid operator file (gen 7) nor the built-in anchors (gen 3) comes back: the
+/// view is `source` none with no generation and no ETag, and the verifier has no policy.
+#[test]
+fn a_corrupt_latest_journal_trust_record_is_no_policy_never_a_fallback() {
+    let d = tmp("trust-journal-corrupt");
+    let mut bad = trust_record_at(6);
+    *bad.last_mut().unwrap() ^= 0x01;
+    assert_eq!(
+        crate::mgmt::trust_record::decode_trust_record(&bad, 1)
+            .unwrap_err()
+            .class(),
+        "Digest"
+    );
+    let (h, operator, builtin) = trust_host_seeded(&d.0, &[trust_record_at(5), bad]);
+    fs::write(&operator, admissible_policy_json(7)).unwrap();
+    fs::write(&builtin, admissible_policy_json(3)).unwrap();
+    // PRESERVE: the file and the older record are each a valid policy on their own
+    assert_eq!(
+        load_trust(&operator, Some(&builtin)).map(|p| p.generation),
+        Some(7)
+    );
+    let (_, admin) = tokens(&h);
+    let (status, head, body) = trust_get(&h, Some(&admin));
+    assert_eq!(status, 200, "{body}");
+    let v = json(&body);
+    assert_eq!(v["source"], serde_json::json!("none"), "{body}");
+    assert_eq!(
+        v["unavailable_reason"],
+        serde_json::json!("no_admissible_policy")
+    );
+    assert!(
+        v["generation"].is_null() && v["revision"].is_null(),
+        "{body}"
+    );
+    for g in ["\"5\"", "\"7\"", "\"3\""] {
+        assert!(!body.contains(g) && !head.contains(g), "{g}: {head}{body}");
+    }
+    assert!(!head.contains("etag"), "{head}");
+    // the verifier side: no policy
+    let p = h.packages.as_ref().unwrap();
+    let (source, policy) = p.effective_trust();
+    assert_eq!(source, TrustSource::None);
+    assert!(policy.is_none());
+}
+
 fn reservation(kind: &str, version: &str, digest: &str, size: usize) -> Vec<u8> {
     serde_json::to_vec(&serde_json::json!({
         "artifact_kind": kind,

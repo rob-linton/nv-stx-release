@@ -603,9 +603,13 @@
         "required": ["authority_scope", "node_id", "as_of", "status", "components", "dependencies"],
         "type": "object"
       },
+      "TrustPolicyDocument": {
+        "description": "A trust-policy.v1 document (schemas/formats/trust-policy.v1.schema.json; SEAM-19 §3.15), sent as its exact JSON bytes, which the node journals unchanged in record 0x8011. Permissive here: the agent parses it with TrustPolicy::from_json and refuses an unparseable, inadmissible or class-changing policy (S1.6 S6-R24)",
+        "type": "object"
+      },
       "TrustView": {
         "additionalProperties": false,
-        "description": "GET /v1/system/trust at node authority (SEAM-19 §3.15; S1.6 S6-R20 trimmed v1): nv-stx-mgmt-api `trust::TrustView`, the policy the package verifier runs under, read through the verifier's own load_trust. Keys are KeyView (key_id, alg, fingerprint), never the public key bytes. Source none (no admissible policy, or an operator file that is unreadable, unparseable or inadmissible) has every policy field null or empty and unavailable_reason no_admissible_policy. No secret",
+        "description": "GET /v1/system/trust at node authority (SEAM-19 §3.15; S1.6 S6-R20 trimmed v1): nv-stx-mgmt-api `trust::TrustView`, the policy the package verifier runs under, read through the verifier's own load_trust_with_source. Source journal (S6-R23) is the latest host-journal 0x8011 record, which then alone decides. Keys are KeyView (key_id, alg, fingerprint), never the public key bytes. Source none (no admissible policy, a corrupt or inadmissible latest 0x8011 record, or an operator file that is unreadable, unparseable or inadmissible) has every policy field null or empty and unavailable_reason no_admissible_policy. No secret",
         "properties": {
           "anti_rollback": {
             "additionalProperties": { "minimum": 0, "type": "integer" },
@@ -673,7 +677,7 @@
           },
           "revision": { "pattern": "^[0-9]+$", "type": ["string", "null"] },
           "roots": { "items": { "$ref": "#/components/schemas/KeyView" }, "type": "array" },
-          "source": { "enum": ["operator", "builtin", "none"], "type": "string" },
+          "source": { "enum": ["journal", "operator", "builtin", "none"], "type": "string" },
           "unavailable_reason": { "enum": ["no_admissible_policy"], "type": "string" }
         },
         "required": [
@@ -1554,7 +1558,13 @@
             "content": {
               "application/json": { "schema": { "$ref": "#/components/schemas/TrustView" } }
             },
-            "description": "The trust policy view"
+            "description": "The trust policy view",
+            "headers": {
+              "ETag": {
+                "description": "the quoted decimal generation of the policy, `\"<generation>\"`, the If-Match anchor of `PUT /v1/system/trust`; absent when no policy is present",
+                "schema": { "type": "string" }
+              }
+            }
           },
           "401": { "$ref": "#/components/responses/Problem" },
           "403": { "$ref": "#/components/responses/Problem" },
@@ -1568,6 +1578,62 @@
         "x-nv-stx-dev-only": false,
         "x-nv-stx-feature": "API-B29",
         "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-route-class": "Builtin"
+      },
+      "put": {
+        "operationId": "system.trust.update",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": { "type": "string" }
+          },
+          {
+            "in": "header",
+            "name": "If-Match",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": { "schema": { "$ref": "#/components/schemas/TrustPolicyDocument" } }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/TrustView" } }
+            },
+            "description": "The new trust policy view (or the replay of the same key and body, with Idempotent-Replayed: true)",
+            "headers": {
+              "ETag": {
+                "description": "the quoted decimal generation of the new policy, `\"<generation>\"`",
+                "schema": { "type": "string" }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "409": { "$ref": "#/components/responses/Problem" },
+          "412": { "$ref": "#/components/responses/Problem" },
+          "413": { "$ref": "#/components/responses/Problem" },
+          "428": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "Replace the package trust policy this node verifies under (SEAM-19 §3.15; S1.6 S6-R24): If-Match must be the current policy's ETag (with no current policy every If-Match is stale: the first policy comes only from operator provisioning); the body must parse, be admissible on this build, keep the current policy_class and carry a strictly greater generation. One journal batch holds the 0x8011 record and its mgt.trust.updated audit record, and the policy takes effect only after it is durable. Needs an unrestricted node.admin session; never channel-delegable",
+        "x-nv-stx-action": "mgmt:system.trust.update",
+        "x-nv-stx-authority": ["node"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B29",
+        "x-nv-stx-idempotency": "required",
         "x-nv-stx-listener": "agent.mgmt",
         "x-nv-stx-route-class": "Builtin"
       }
