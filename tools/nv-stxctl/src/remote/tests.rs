@@ -127,6 +127,7 @@ fn remote(port: u16, ca: PathBuf) -> Remote {
         ca_file: ca,
         token_file: None,
         command: Command::HealthShow,
+        output: Output::Table,
     }
 }
 
@@ -212,8 +213,10 @@ fn argv_and_endpoints() {
             "https://h:1",
             "--ca-file",
             "/c",
+            // `node show` alone is S6-R8's verb now; an argument that is no node ID stays a usage error
             "node",
             "show",
+            "nd_bad",
         ],
         &[
             "--endpoint",
@@ -648,6 +651,12 @@ fn cli_calls_resolve_to_their_operations() {
             "console bindings show",
             get(Command::BindingShow(CB.to_owned())),
         ),
+        // `node show` without an ID: readiness_node's request, then the item; with an ID only the item
+        (
+            "node show",
+            get_request(READINESS_PATH, "h:1", None, "t").unwrap(),
+        ),
+        ("node show", get(Command::NodeShow(Some(ND.to_owned())))),
     ];
     let mut built: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
     for (cmd, req) in &sent {
@@ -658,4 +667,216 @@ fn cli_calls_resolve_to_their_operations() {
         listed.entry(cmd).or_default().insert(op);
     }
     assert_eq!(built, listed);
+}
+
+const ND: &str = "nd_00000000000000000000000001";
+
+/// Serves one connection per answer, in order: each keeps the request head and answers `(status, body)`.
+fn serve_seq(
+    cfg: Arc<ServerConfig>,
+    answers: Vec<(u16, String)>,
+) -> (u16, std::sync::mpsc::Receiver<String>) {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for (status, body) in answers {
+            let Ok((tcp, _)) = l.accept() else { return };
+            let mut tls = StreamOwned::new(ServerConnection::new(Arc::clone(&cfg)).unwrap(), tcp);
+            let mut head = Vec::new();
+            let mut b = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") {
+                if tls.read(&mut b).unwrap_or(0) == 0 {
+                    return;
+                }
+                head.push(b[0]);
+            }
+            let _ = tx.send(String::from_utf8(head).unwrap());
+            let kind = if status < 300 {
+                "application/json"
+            } else {
+                "application/problem+json"
+            };
+            let resp = format!(
+                "HTTP/1.1 {status} X\r\ncontent-type: {kind}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = tls.write_all(resp.as_bytes());
+            tls.conn.send_close_notify();
+            let _ = tls.flush();
+        }
+    });
+    (port, rx)
+}
+
+/// The request lines a run sent, in order, and the run's exit and stdout.
+fn run_seq(
+    command: Command,
+    output: Output,
+    answers: Vec<(u16, String)>,
+    tag: &str,
+) -> (u8, Vec<u8>, Vec<String>) {
+    let d = tmp(tag);
+    std::fs::create_dir_all(&d).unwrap();
+    let (cfg, ca) = card(&d);
+    let n = answers.len();
+    let (port, heads) = serve_seq(cfg, answers);
+    let mut r = remote(port, ca);
+    r.token_file = Some(token_file(&d, "tok", "nvx1a_secretvalue\n", 0o600));
+    r.command = command;
+    r.output = output;
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let code = run(&r, &mut out, &mut err);
+    let mut lines = Vec::new();
+    while lines.len() < n {
+        let Ok(h) = heads.recv_timeout(Duration::from_millis(200)) else {
+            break;
+        };
+        assert!(
+            h.contains("\r\nAuthorization: Bearer nvx1a_secretvalue\r\n"),
+            "same session: {h}"
+        );
+        lines.push(h.lines().next().unwrap_or_default().to_owned());
+    }
+    let _ = std::fs::remove_dir_all(d);
+    (code, out, lines)
+}
+
+/// `node show [<node_id>]` (S6-R8). ALLOW: without an ID the run sends `GET /v1/readiness`, then the node item under
+/// the readiness answer's `node_id`, with the same token, and prints the node body; with an ID it sends exactly the
+/// item. DENY: a malformed ID or an extra word is a usage error with no connection; a readiness answer without a valid
+/// `nd_` ID stops after that one request (exit 1), and a refused readiness exits by its problem (3) without a second
+/// request.
+#[test]
+fn node_show_reads_readiness_then_the_node() {
+    let g = ["--endpoint", "https://h:1", "--ca-file", "/c"];
+    let parse = |words: &[&str]| parse_argv(&[&g[..], words].concat()).map(|r| r.command);
+    assert_eq!(parse(&["node", "show"]), Ok(Command::NodeShow(None)));
+    assert_eq!(
+        parse(&["node", "show", ND]),
+        Ok(Command::NodeShow(Some(ND.to_owned())))
+    );
+    for bad in [
+        &["node", "show", "cb_00000000000000000000000001"][..],
+        &["node", "show", "../footprint"],
+        &["node", "show", ND, "x"],
+        &["node", "show", "--resume", PU],
+    ] {
+        assert!(parse(bad).is_err(), "{bad:?}");
+    }
+    assert!(USAGE.contains("node show [<node_id>]"));
+
+    let ready = format!(r#"{{"authority_scope":"node","node_id":"{ND}"}}"#);
+    let view = format!(r#"{{"node_id":"{ND}","installed_count":0}}"#);
+    let item = format!("GET /v1/system/nodes/{ND} HTTP/1.1");
+    let (code, out, lines) = run_seq(
+        Command::NodeShow(None),
+        Output::Table,
+        vec![(200, ready.clone()), (200, view.clone())],
+        "nodeshow",
+    );
+    assert_eq!(code, 0);
+    assert_eq!(
+        lines,
+        vec!["GET /v1/readiness HTTP/1.1".to_owned(), item.clone()]
+    );
+    assert_eq!(out, format!("{view}\n").into_bytes(), "only the node body");
+
+    let (code, out, lines) = run_seq(
+        Command::NodeShow(Some(ND.to_owned())),
+        Output::Table,
+        vec![(200, view.clone())],
+        "nodeshow-id",
+    );
+    assert_eq!((code, lines), (0, vec![item]));
+    assert_eq!(out, format!("{view}\n").into_bytes());
+
+    // DENY: a readiness answer that names no valid node ID sends nothing more
+    let (code, out, lines) = run_seq(
+        Command::NodeShow(None),
+        Output::Table,
+        vec![
+            (
+                200,
+                r#"{"node_id":"cb_00000000000000000000000001"}"#.to_owned(),
+            ),
+            (200, view.clone()),
+        ],
+        "nodeshow-bad",
+    );
+    assert_eq!((code, lines.len()), (1, 1), "{lines:?}");
+    assert!(out.is_empty());
+    // DENY: a refused readiness exits by its problem, with no second request
+    let (code, out, lines) = run_seq(
+        Command::NodeShow(None),
+        Output::Json,
+        vec![(401, PROBLEM.to_owned()), (200, view)],
+        "nodeshow-401",
+    );
+    assert_eq!((code, lines.len()), (3, 1), "{lines:?}");
+    assert_eq!(out, PROBLEM.as_bytes());
+}
+
+/// `--output table|json` (S6-R9), for every remote verb. ALLOW: `json` prints the response body bytes unchanged
+/// (byte-equal, no added newline) for `health show`, `readiness show` and `node show`, while `table`, the default, is
+/// the body and a newline. DENY: `yaml`, an unknown value, a missing value and a repeated flag are usage errors.
+#[test]
+fn the_output_flag_is_table_or_json() {
+    let g = ["--endpoint", "https://h:1", "--ca-file", "/c"];
+    let parse = |extra: &[&str]| parse_argv(&[&g[..], extra, &["health", "show"]].concat());
+    assert_eq!(parse(&[]).map(|r| r.output), Ok(Output::Table));
+    assert_eq!(
+        parse(&["--output", "table"]).map(|r| r.output),
+        Ok(Output::Table)
+    );
+    assert_eq!(
+        parse(&["--output", "json"]).map(|r| r.output),
+        Ok(Output::Json)
+    );
+    // the flag is global: it may follow the command words
+    assert_eq!(
+        parse_argv(&[&g[..], &["readiness", "show", "--output", "json"]].concat())
+            .map(|r| r.output),
+        Ok(Output::Json)
+    );
+    for bad in [
+        &["--output", "yaml"][..],
+        &["--output", "JSON"],
+        &["--output", ""],
+        &["--output"],
+        &["--output", "json", "--output", "json"],
+    ] {
+        assert!(parse(bad).is_err(), "{bad:?}");
+    }
+    assert!(
+        parse(&["--output", "yaml"])
+            .unwrap_err()
+            .contains("not supported")
+    );
+    assert!(USAGE.contains("[--output table|json]"));
+
+    // bytes a re-encoding would change: member order, spacing, an exact number token and an escaped slash
+    let body = r#"{ "z":1, "status" :"pass","n":12345678901234567890.000,"p":"\/v1"}"#.to_owned();
+    for (command, answers) in [
+        (Command::HealthShow, vec![(200, body.clone())]),
+        (Command::ReadinessShow, vec![(200, body.clone())]),
+        (
+            Command::NodeShow(None),
+            vec![
+                (200, format!(r#"{{"node_id":"{ND}"}}"#)),
+                (200, body.clone()),
+            ],
+        ),
+    ] {
+        let (code, out, _) = run_seq(command.clone(), Output::Json, answers.clone(), "outjson");
+        assert_eq!(code, 0, "{command:?}");
+        assert_eq!(
+            out,
+            body.as_bytes(),
+            "{command:?}: json is the body unchanged"
+        );
+        let (code, out, _) = run_seq(command.clone(), Output::Table, answers, "outtable");
+        assert_eq!(code, 0, "{command:?}");
+        assert_eq!(out, format!("{body}\n").into_bytes(), "{command:?}");
+    }
 }

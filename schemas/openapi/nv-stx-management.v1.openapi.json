@@ -199,6 +199,85 @@
         "required": ["principal_id", "login", "audience", "roles", "session"],
         "type": "object"
       },
+      "NodeView": {
+        "additionalProperties": false,
+        "description": "GET /v1/system/nodes/{node_id} (SEAM-17 §3.12 node routes, self only), trimmed v1 (S1.6 S6-R7): nv-stx-mgmt-api `node::NodeView`. `platform` is null, with `platform_unavailable_reason`, when the agent holds no platform facts",
+        "properties": {
+          "authority_scope": { "enum": ["node"], "type": "string" },
+          "core": {
+            "additionalProperties": false,
+            "properties": {
+              "build_profile": { "type": "string" },
+              "source_revision": { "type": "string" },
+              "version": { "type": "string" }
+            },
+            "required": ["version", "source_revision", "build_profile"],
+            "type": "object"
+          },
+          "development": {
+            "additionalProperties": false,
+            "properties": {
+              "development_epoch": { "pattern": "^[1-9][0-9]*$", "type": "string" },
+              "mode": { "type": "string" }
+            },
+            "required": ["mode", "development_epoch"],
+            "type": "object"
+          },
+          "installed_count": { "minimum": 0, "type": "integer" },
+          "links": {
+            "additionalProperties": false,
+            "properties": { "footprint": { "type": "string" } },
+            "required": ["footprint"],
+            "type": "object"
+          },
+          "node_id": { "pattern": "^nd_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "platform": {
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "bsp": { "type": "string" },
+                  "card": { "type": "string" },
+                  "deployment_profile": { "enum": ["bluefield", "generic-host"], "type": "string" },
+                  "doca": { "type": "string" },
+                  "glibc": { "type": "string" },
+                  "host_class": { "type": "string" },
+                  "kernel": { "type": "string" },
+                  "os": { "type": "string" },
+                  "triple": { "type": "string" }
+                },
+                "required": ["deployment_profile", "triple", "os", "kernel", "glibc"],
+                "type": "object"
+              },
+              { "type": "null" }
+            ]
+          },
+          "platform_unavailable_reason": { "type": "string" },
+          "roles": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "assigned": { "type": "boolean" },
+                "role": { "enum": ["lb", "storage", "kms"], "type": "string" }
+              },
+              "required": ["role", "assigned"],
+              "type": "object"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "node_id",
+          "authority_scope",
+          "core",
+          "platform",
+          "development",
+          "roles",
+          "installed_count",
+          "links"
+        ],
+        "type": "object"
+      },
       "PrincipalRef": {
         "additionalProperties": false,
         "properties": { "login": { "type": "string" }, "principal_id": { "type": "string" } },
@@ -820,6 +899,41 @@
         "x-nv-stx-listener": "agent.mgmt",
         "x-nv-stx-route-class": "Builtin"
       }
+    },
+    "/v1/system/nodes/{node_id}": {
+      "get": {
+        "operationId": "system.nodes.get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/NodeView" } }
+            },
+            "description": "The node"
+          },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "This node's view (SEAM-17 §3.12 node routes, self only; S1.6 S6-R7 trimmed v1): core build, platform facts, development mode, roles and links. Needs an unrestricted node.admin session; a node_id other than this node's is the concealed 404, as for an unknown route",
+        "x-nv-stx-action": "mgmt:system.nodes.get",
+        "x-nv-stx-authority": ["node"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B01",
+        "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-route-class": "Builtin"
+      },
+      "parameters": [
+        {
+          "in": "path",
+          "name": "node_id",
+          "required": true,
+          "schema": { "pattern": "^nd_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ]
     },
     "/v1/system/plugin-packages/uploads": {
       "post": {

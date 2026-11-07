@@ -380,6 +380,12 @@ impl PackageHost {
         AbiBasis::PlatformRelease(&self.release_abis)
     }
 
+    /// The platform facts the lifecycle preflight admitted (`lifecycle::facts::admit`), which this store verifies
+    /// against; the node view (`GET /v1/system/nodes/{node_id}`, S6-R7) reports them from here.
+    pub(crate) fn platform(&self) -> &PlatformFacts {
+        &self.platform
+    }
+
     /// The store verifying under the node's development-mode state (S1.8 task 3).
     pub(crate) fn with_devmode(mut self, devmode: Option<Arc<crate::devmode::DevMode>>) -> Self {
         self.devmode = devmode;

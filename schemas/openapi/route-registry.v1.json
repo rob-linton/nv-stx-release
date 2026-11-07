@@ -3,9 +3,10 @@
   "x-nv-stx-seam-version": "1.0",
   "schema": "nv-stx.route-registry.v1",
   "registry_version": 1,
-  "description": "The compiled management route registry (SEAM-17 §3.2). One row per route: the 13 nv-stx-agent serves today (12 on agent.mgmt, local.node.claim on agent.mgmt.local), the three discovery routes and two Reserved rows. Each row's fields are §3.2's RouteSpec fields; request_schema and response_schema name components.schemas entries of schemas/openapi/components.v1.json; audit_code is §3.2's; the openapi object holds documentation only (summary, success response, problem statuses, extra headers) and never reaches ROUTES. path_params gives the schema of every template parameter. `cargo xtask codegen` (generator route-registry) generates crates/nv-stx-mgmt-api/src/generated/routes.rs and schemas/openapi/nv-stx-management.v1.openapi.json from this file; adding a row is a seam change (§13).",
+  "description": "The compiled management route registry (SEAM-17 §3.2). One row per route: the 14 nv-stx-agent serves today (13 on agent.mgmt, local.node.claim on agent.mgmt.local), the three discovery routes and two Reserved rows. Each row's fields are §3.2's RouteSpec fields; request_schema and response_schema name components.schemas entries of schemas/openapi/components.v1.json; audit_code is §3.2's; the openapi object holds documentation only (summary, success response, problem statuses, extra headers) and never reaches ROUTES. path_params gives the schema of every template parameter. `cargo xtask codegen` (generator route-registry) generates crates/nv-stx-mgmt-api/src/generated/routes.rs and schemas/openapi/nv-stx-management.v1.openapi.json from this file; adding a row is a seam change (§13).",
   "path_params": {
     "binding_id": { "type": "string", "pattern": "^cb_[0-9a-hjkmnp-tv-z]{26}$" },
+    "node_id": { "type": "string", "pattern": "^nd_[0-9a-hjkmnp-tv-z]{26}$" },
     "upload_id": { "type": "string" },
     "offset": { "type": "string", "pattern": "^(0|[1-9][0-9]*)$" }
   },
@@ -197,6 +198,30 @@
         "summary": "The node's core footprint report on demand, from the agent's start to the request (SEAM-17 §3.11.1; SEAM-19 §3.23 FootprintReport, EX-D0-11); needs an unrestricted node.admin session",
         "success": { "status": 200, "description": "footprint-report.v1" },
         "problems": [401, 403, 503]
+      }
+    },
+    {
+      "operation": "system.nodes.get",
+      "method": "GET",
+      "path_template": "/v1/system/nodes/{node_id}",
+      "authorities": ["node"],
+      "class": { "kind": "builtin" },
+      "action": { "fixed": "mgmt:system.nodes.get" },
+      "body": { "kind": "none" },
+      "idempotency": "not_applicable",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-B01",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": null,
+      "response_schema": "NodeView",
+      "openapi": {
+        "summary": "This node's view (SEAM-17 §3.12 node routes, self only; S1.6 S6-R7 trimmed v1): core build, platform facts, development mode, roles and links. Needs an unrestricted node.admin session; a node_id other than this node's is the concealed 404, as for an unknown route",
+        "success": { "status": 200, "description": "The node" },
+        "problems": [401, 403, 404, 500]
       }
     },
     {

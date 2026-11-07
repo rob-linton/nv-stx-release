@@ -317,8 +317,10 @@ mod tests {
         let state = |id: &str| f.iter().find(|x| x.feature_id == id).map(|x| x.state);
         assert_eq!(state("API-B24"), Some(FeatureState::ImplementedUnqualified));
         assert_eq!(state("API-B28"), Some(FeatureState::Planned));
+        // S6-R7: API-B01's node view row is served
+        assert_eq!(state("API-B01"), Some(FeatureState::ImplementedUnqualified));
         // a manifest feature with no registry row is not reported
-        assert_eq!(state("API-B01"), None);
+        assert_eq!(state("API-B02"), None);
         // every reported feature has a row, and every row's feature is reported
         for r in ROUTES {
             assert!(f.iter().any(|x| x.feature_id == r.feature), "{}", r.feature);
