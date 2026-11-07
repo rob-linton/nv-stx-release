@@ -1,10 +1,10 @@
 //! Test tooling (SEAM-01 INV-WS-50; never packed; feature `client`): the client half of the R2 provider run, on the
 //! fsp01 host (`host-attached-unqualified-client`). Registers a `--size`-byte region filled with 0xA5 behind a DCT
-//! keyed with cuObject's default DC key, prints `descriptor <P-5 text>`, then waits for one stdin line
-//! `verify <len> <seed>` (sent after the card's writer reported success) and checks the first `len` bytes against the
+//! keyed with cuObject's default DC key, prints `descriptor <P-5 text>`, then waits for one line `verify <len> <seed>`
+//! (on stdin, or in the file `--control FILE` once it exists; sent after the card's writer reported its result) and checks the first `len` bytes against the
 //! pattern and the rest still 0xA5. Prints `verify ok` or `verify FAILED ...`; exit 0 only on ok.
 //!
-//! `cuobject-host-client --device mlx5_0 --port 1 --gid-index 3 --size 16777216`
+//! `cuobject-host-client --device mlx5_0 --port 1 --gid-index 3 --size 16777216 [--control FILE]`
 //!
 //! A user-level tool (XO ruling (1), 7 November 2026): no sudo, run from a lane scratch directory, deleted after the
 //! run. The descriptor it prints names only this process's own test region.
@@ -21,6 +21,20 @@ fn pattern(seed: u64, i: u64) -> u8 {
 }
 
 const FILL: u8 = 0xa5;
+/// How long `--control FILE` waits for the file (the card step runs in between, under card-guard).
+const CONTROL_WAIT: std::time::Duration = std::time::Duration::from_secs(1800);
+
+/// Waits for `path` to exist (the driver renames it into place whole) and returns its first line.
+fn wait_for(path: &str) -> Option<String> {
+    let t0 = std::time::Instant::now();
+    while t0.elapsed() < CONTROL_WAIT {
+        if let Ok(text) = std::fs::read_to_string(path) {
+            return text.lines().next().map(str::to_owned);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    None
+}
 
 fn arg<T: std::str::FromStr>(args: &[String], name: &str) -> Option<T> {
     args.iter()
@@ -48,11 +62,23 @@ fn main() -> std::process::ExitCode {
         }
     };
     println!("descriptor {}", region.descriptor());
-    let mut line = String::new();
-    if std::io::stdin().lock().read_line(&mut line).is_err() {
-        println!("error stdin");
-        return std::process::ExitCode::from(2);
-    }
+    let line = match arg::<String>(&args, "--control") {
+        Some(path) => match wait_for(&path) {
+            Some(l) => l,
+            None => {
+                println!("error no control file within {} s", CONTROL_WAIT.as_secs());
+                return std::process::ExitCode::from(2);
+            }
+        },
+        None => {
+            let mut l = String::new();
+            if std::io::stdin().lock().read_line(&mut l).is_err() {
+                println!("error stdin");
+                return std::process::ExitCode::from(2);
+            }
+            l
+        }
+    };
     let mut it = line.split_whitespace();
     let (Some("verify"), Some(len), Some(seed)) = (
         it.next(),
