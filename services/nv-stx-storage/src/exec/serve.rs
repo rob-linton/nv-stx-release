@@ -289,6 +289,7 @@ impl ExecHost {
         ));
         spawn_sealer(sealer.clone(), meta.clone(), rt.clone());
         spawn_lease_keeper(meta.clone(), rt.clone());
+        spawn_gc(meta.clone(), rt.clone());
         let warm = super::warm::WarmWorker::from_env(&rt, super::warm::SPIN_TAIL);
         Self {
             reads: ExecReads::new(meta.clone(), source.clone()),
@@ -472,6 +473,60 @@ fn spawn_lease_keeper(meta: SharedAuthority, rt: Handle) {
         });
     if spawned.is_err() {
         tracing::error!("exec: the read-lease keeper thread did not start; GETs read TiKV");
+    }
+}
+
+/// SEAM-03 §3.14 (WP-D3-02 task 3): two threads for the life of the process. One renews this broker instance's MVCC
+/// lease every `broker_renew_every`; a renewal that fails leaves the lease to lapse at its own bound, after which
+/// the authority refuses new transactions (fail closed). The other ticks the GC coordinator every
+/// `coordinator_renew_every`; at most one instance of the deployment holds the coordinator epoch, and it advances the
+/// safe point once per `cycle`.
+fn spawn_gc(meta: SharedAuthority, rt: Handle) {
+    use nv_stx_cp_019_tikv_metadata::gc_safepoint::{GcConfig, GcCoordinator, Tick};
+    let Some(lease) = meta.authority().gc_lease().cloned() else {
+        return;
+    };
+    let cfg = GcConfig::default();
+    let keeper_meta = meta.clone();
+    let keeper_rt = rt.clone();
+    let keeper = std::thread::Builder::new()
+        .name("nvstx-mvcc-lease".into())
+        .spawn(move || {
+            loop {
+                std::thread::sleep(cfg.broker_renew_every);
+                if let Some(Err(e)) = keeper_rt.block_on(keeper_meta.authority().renew_gc_lease()) {
+                    tracing::warn!(code = %e.code(), "storage: MVCC broker lease renewal failed");
+                }
+            }
+        });
+    if keeper.is_err() {
+        tracing::error!(
+            "exec: the MVCC lease thread did not start; metadata requests stop when the lease lapses"
+        );
+    }
+    let coordinator = GcCoordinator::new(lease.instance(), cfg);
+    let spawned = std::thread::Builder::new()
+        .name("nvstx-mvcc-gc".into())
+        .spawn(move || {
+            let mut last = None;
+            loop {
+                std::thread::sleep(cfg.coordinator_renew_every);
+                let t = rt.block_on(meta.authority().gc_tick(&coordinator));
+                // a role change is worth one line; a steady state is not
+                let role = std::mem::discriminant(&t);
+                if last != Some(role) {
+                    tracing::info!(tick = ?t, "storage: MVCC GC coordinator");
+                    last = Some(role);
+                }
+                if let Tick::Advanced { .. } = t {
+                    tracing::debug!(tick = ?t, "storage: MVCC GC cycle");
+                }
+            }
+        });
+    if spawned.is_err() {
+        tracing::error!(
+            "exec: the MVCC GC coordinator thread did not start; this instance never advances the safe point"
+        );
     }
 }
 

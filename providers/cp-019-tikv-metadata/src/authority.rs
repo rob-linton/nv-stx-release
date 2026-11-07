@@ -897,6 +897,8 @@ fn in_key_order(keys: &[Vec<u8>], pairs: Vec<(Vec<u8>, Vec<u8>)>) -> Vec<Option<
 /// another timestamp: SEAM-03 INV-MD-62).
 pub struct TikvPolicySnapshot {
     src: SnapSrc,
+    /// SEAM-03 §3.14: the snapshot's entry in the broker lease's active set (none for a leased entry: no TiKV read).
+    _active: Option<crate::gc_safepoint::ActiveGuard>,
 }
 
 enum SnapSrc {
@@ -924,6 +926,7 @@ impl TikvPolicySnapshot {
                 leases,
                 entry,
             },
+            _active: None,
         }
     }
 }
@@ -1048,21 +1051,66 @@ impl TikvAuthority {
         at: Option<u64>,
     ) -> Result<(u64, TikvPolicySnapshot), MdError> {
         // SEAM-03 INV-MD-62: exactly one timestamp per snapshot: the caller's, or one TSO taken here
-        let ts = match at {
-            Some(v) => tikv_client::Timestamp::from_version(v),
-            None => self
-                .client
-                .current_timestamp()
-                .await
-                .map_err(|e| map_client_error(&e, None))?,
+        let (ts, active) = match at {
+            Some(v) => {
+                let active = self.gc_enter()?;
+                if let (Some(lease), Some(a)) = (&self.gc, &active) {
+                    // SEAM-03 OD-MD-35: a pinned read at or below the SafePoint is refused, never served
+                    lease.check_read_ts(v)?;
+                    a.started(v);
+                }
+                (tikv_client::Timestamp::from_version(v), active)
+            }
+            None => {
+                let (ts, active) = self.gc_tso().await?;
+                (ts, active)
+            }
         };
         let version = ts.version();
         Ok((
             version,
             TikvPolicySnapshot {
                 src: SnapSrc::Tikv(Box::new(self.client.snapshot(ts, Self::snapshot_options()))),
+                _active: active,
             },
         ))
+    }
+
+    /// SEAM-03 §3.14: this broker's entry for one transaction or snapshot, registered before its timestamp is
+    /// requested (`None` for an authority without a broker lease: tests and bed tools).
+    ///
+    /// # Errors
+    /// The broker lease's refusal (`MD_AUTHORITY_UNAVAILABLE`, `MD_LEASE_FENCED`).
+    pub(crate) fn gc_enter(&self) -> Result<Option<crate::gc_safepoint::ActiveGuard>, MdError> {
+        self.gc
+            .as_ref()
+            .map(crate::gc_safepoint::BrokerLease::enter)
+            .transpose()
+    }
+
+    /// One fresh TSO taken inside this broker's active set: the timestamp and the entry that protects it.
+    ///
+    /// # Errors
+    /// The broker lease's refusal, or the client's failure class.
+    pub(crate) async fn gc_tso(
+        &self,
+    ) -> Result<
+        (
+            tikv_client::Timestamp,
+            Option<crate::gc_safepoint::ActiveGuard>,
+        ),
+        MdError,
+    > {
+        let active = self.gc_enter()?;
+        let ts = self
+            .client
+            .current_timestamp()
+            .await
+            .map_err(|e| map_client_error(&e, None))?;
+        if let Some(a) = &active {
+            a.started(ts.version());
+        }
+        Ok((ts, active))
     }
 
     fn snapshot_options() -> TransactionOptions {
@@ -1089,6 +1137,9 @@ pub struct TikvAuthority {
     leases: Option<std::sync::Arc<crate::read_lease::ReadLeases>>,
     /// S6 B1: how long a write that revoked another process's lease waits after its commit returned.
     lease_wait: Duration,
+    /// SEAM-03 §3.14: this broker instance's MVCC lease (storage's build); `None` for tests and bed tools, whose
+    /// transactions live far below `min_mvcc_history`.
+    gc: Option<std::sync::Arc<crate::gc_safepoint::BrokerLease>>,
 }
 
 /// How long after TiKV declined a one-phase commit new transactions commit in two phases (D37; XO, 7 November 2026,
@@ -1136,7 +1187,64 @@ impl TikvAuthority {
             one_pc: OnePcGate::default(),
             leases: None,
             lease_wait: crate::read_lease::WRITER_WAIT,
+            gc: None,
         }
+    }
+
+    /// SEAM-03 §3.14: every transaction and snapshot of this authority runs inside `lease`'s active set, and none
+    /// starts while the lease is not current. The caller renews it ([`TikvAuthority::renew_gc_lease`]).
+    #[must_use]
+    pub fn with_gc_lease(
+        mut self,
+        lease: std::sync::Arc<crate::gc_safepoint::BrokerLease>,
+    ) -> Self {
+        self.gc = Some(lease);
+        self
+    }
+
+    /// This broker's MVCC lease, when it holds one.
+    pub fn gc_lease(&self) -> Option<&std::sync::Arc<crate::gc_safepoint::BrokerLease>> {
+        self.gc.as_ref()
+    }
+
+    /// One renewal of this broker's MVCC lease (the first registers it); `None` without one.
+    ///
+    /// # Errors
+    /// As `BrokerLease::renew`.
+    pub async fn renew_gc_lease(&self) -> Option<Result<crate::gc_safepoint::Renewed, MdError>> {
+        match &self.gc {
+            Some(l) => Some(l.renew(&self.client).await),
+            None => None,
+        }
+    }
+
+    /// Real-TiKV scenarios only: a raw pessimistic transaction started inside this broker's active set, as every
+    /// product transaction is (the in-flight DENY of SEAM-03 §3.14: its locks survive the GC call).
+    ///
+    /// # Errors
+    /// The broker lease's refusal, or the client's failure class.
+    #[cfg(any(test, feature = "test-doubles"))]
+    pub async fn begin_raw_in_lease_for_test(
+        &self,
+    ) -> Result<(Transaction, Option<crate::gc_safepoint::ActiveGuard>), MdError> {
+        let active = self.gc_enter()?;
+        let txn = self
+            .client
+            .begin_with_options(TransactionOptions::new_pessimistic().drop_check(CheckLevel::Warn))
+            .await
+            .map_err(|e| map_client_error(&e, None))?;
+        if let Some(a) = &active {
+            a.started(txn.start_timestamp().version());
+        }
+        Ok((txn, active))
+    }
+
+    /// One tick of `coordinator` over this authority's client.
+    pub async fn gc_tick(
+        &self,
+        coordinator: &crate::gc_safepoint::GcCoordinator,
+    ) -> crate::gc_safepoint::Tick {
+        coordinator.tick(&self.client).await
     }
 
     /// S6 B1: this authority's writes evict `leases`' entries in process (and wait only for other processes' leases).
@@ -1234,6 +1342,8 @@ pub struct TikvTxn<'a> {
     revoke: Option<crate::read_lease::Revoke>,
     /// S6 B1: the authority (its read leases, the writer's wait, and the post-wait removal of waited-out holders).
     owner: &'a TikvAuthority,
+    /// SEAM-03 §3.14: this transaction's entry in the broker lease's active set (held until the transaction drops).
+    _active: Option<crate::gc_safepoint::ActiveGuard>,
     _p: PhantomData<&'a ()>,
 }
 
@@ -1341,11 +1451,16 @@ impl MetadataAuthority for TikvAuthority {
             return Err(NvStxError::builder(md::MD_DEADLINE).build());
         }
         let t = Instant::now();
+        // SEAM-03 INV-MD-21: in the broker lease's active set before the start timestamp is requested
+        let active = self.gc_enter()?;
         let txn = self
             .client
             .begin_with_options(Self::txn_options(self.one_pc.allows()))
             .await
             .map_err(|e| map_client_error(&e, None))?;
+        if let Some(a) = &active {
+            a.started(txn.start_timestamp().version());
+        }
         Ok(TikvTxn {
             txn,
             scope: scope.clone(),
@@ -1360,6 +1475,7 @@ impl MetadataAuthority for TikvAuthority {
             lease_rows: Vec::new(),
             revoke: None,
             owner: self,
+            _active: active,
             _p: PhantomData,
         })
     }
@@ -1370,11 +1486,7 @@ impl MetadataAuthority for TikvAuthority {
         sel: &ObjectSelector,
     ) -> Result<VersionRecordView, MdError> {
         let (t, n) = owner(scope)?;
-        let ts = self
-            .client
-            .current_timestamp()
-            .await
-            .map_err(|e| map_client_error(&e, None))?;
+        let (ts, _active) = self.gc_tso().await?;
         let mut snap = self.client.snapshot(ts, Self::txn_options(true));
         let head_key = ObjectHeadKey {
             bucket: sel.bucket,

@@ -1,0 +1,120 @@
+// x-nv-stx-seam: SEAM-03
+// x-nv-stx-seam-version: 1.0
+//
+// SEAM-03 §3.6.9 Deployment records of the MVCC GC coordination (§3.14), body v1.
+//
+// Keys (SEAM-03 §3.4.7, Deployment domain 0x40, built only by nv-stx-metadata::records::deployment_gc):
+//   SafePoint               01 40 02
+//   RegistrationEpoch       01 40 03
+//   GcCoordinatorLease      01 40 04
+//   ProtectedTimestampLease 01 40 05 lease_id[16]
+// Every value carries the §3.5 header (domain 0x40, owner all-zero, value_protection 0x01 none).
+//
+// Pilot status: the §3.6.11 table rows (R-rules), the key-layout.v1.toml `schemas` entries and golden fixtures come with
+// the seam text in the daily docs PR; until then this file and records/deployment_gc.rs are the definition of the bytes.
+// No map fields (deterministic encoding); field numbers are never reused (OD-MD-03).
+
+syntax = "proto3";
+
+package nvstx.md.deployment.v1;
+
+// schema_id 0x0314. The highest recorded MVCC safe point and the coordinator epoch that recorded it.
+message SafePoint {
+  // TiKV timestamp (PD TSO: physical ms << 18 | logical). Never decreases. > 0.
+  uint64 safe_point_ts = 1;
+  // The GcCoordinatorLease epoch of the advancement that wrote it. >= 1.
+  uint64 coordinator_epoch = 2;
+  // The advancing transaction's PD physical time in nanoseconds since the Unix epoch (display only; nothing is
+  // ordered by it, and no host clock is read).
+  int64 advanced_at_ns = 3;
+  // The outcome of the pinned client's GC call for the previous recorded safe point. Listed, never 0.
+  GcCallOutcome last_gc_call_outcome = 4;
+}
+
+enum GcCallOutcome {
+  GC_CALL_OUTCOME_UNSPECIFIED = 0;
+  // No GC call has run yet (the first advancement).
+  GC_CALL_OUTCOME_NONE_YET = 1;
+  // Locks below the safe point cleaned up and PD's GC safe point updated.
+  GC_CALL_OUTCOME_OK = 2;
+  // Locks cleaned up; PD already held a newer GC safe point.
+  GC_CALL_OUTCOME_PD_NEWER = 3;
+  // The call failed; the next advancement calls again.
+  GC_CALL_OUTCOME_FAILED = 4;
+}
+
+// schema_id 0x0315. The conflict key lease registration and safe-point advancement both write. >= 1.
+message RegistrationEpoch {
+  uint64 counter = 1;
+}
+
+// SEAM-02 §3.7 InstanceRef: the hosting nv-stx-storage process instance.
+message InstanceRef {
+  // InstanceId (SEAM-02 kind 0x002B): 16 bytes, not all zero.
+  bytes instance_id = 1;
+  // InstanceGeneration. >= 1.
+  uint64 generation = 2;
+}
+
+// schema_id 0x0316. The one fenced GC coordinator of the deployment.
+message GcCoordinatorLease {
+  InstanceRef holder_instance = 1;
+  // Raised by 1 on every successful campaign. >= 1.
+  uint64 epoch = 2;
+  // PD physical milliseconds (TSO >> 18) after which another instance may campaign. > 0.
+  uint64 expires_at_tso_ms = 3;
+}
+
+enum OwnerScopeKind {
+  OWNER_SCOPE_KIND_UNSPECIFIED = 0;
+  OWNER_SCOPE_KIND_NAMESPACE = 1;
+  OWNER_SCOPE_KIND_INFRASTRUCTURE = 2;
+  OWNER_SCOPE_KIND_ADMINISTRATIVE = 3;
+  OWNER_SCOPE_KIND_DEPLOYMENT = 4;
+}
+
+enum LeaseKind {
+  LEASE_KIND_UNSPECIFIED = 0;
+  LEASE_KIND_BROKER_INSTANCE = 1;
+  LEASE_KIND_SNAPSHOT_INVENTORY = 2;
+  LEASE_KIND_BACKUP_READER = 3;
+  LEASE_KIND_INDEX_BUILD = 4;
+  LEASE_KIND_GC_SNAPSHOT = 5;
+  LEASE_KIND_CHANGEFEED = 6;
+  LEASE_KIND_EXPORT = 7;
+  LEASE_KIND_RESTORE = 8;
+}
+
+enum LeaseState {
+  LEASE_STATE_UNSPECIFIED = 0;
+  LEASE_STATE_ACTIVE = 1;
+  LEASE_STATE_EXPIRED = 2;
+  LEASE_STATE_FENCED = 3;
+  LEASE_STATE_RELEASED = 4;
+}
+
+// schema_id 0x0317. One protected-timestamp lease (§3.14: broker instance or snapshot lease).
+message ProtectedTimestampLease {
+  // MvccLeaseId (SEAM-02 kind 0x0021): 16 bytes, not all zero, equal to the key's lease_id.
+  bytes lease_id = 1;
+  OwnerScopeKind owner_scope = 2;
+  // 16 bytes exactly for NAMESPACE, and for a tenant-scope ADMINISTRATIVE owner; empty otherwise.
+  bytes owner_tenant = 3;
+  // 16 bytes exactly for NAMESPACE; empty otherwise.
+  bytes owner_namespace = 4;
+  LeaseKind kind = 5;
+  // The TiKV timestamp the lease protects: no safe point reaches it. > 0.
+  uint64 protected_ts = 6;
+  // The TiKV timestamp of the registration. > 0.
+  uint64 registered_ts = 7;
+  // PD physical milliseconds after which the coordinator may treat the lease as expired. > 0.
+  uint64 expires_at_tso_ms = 8;
+  // PD physical milliseconds the lease may never be renewed past; 0 only for LEASE_KIND_BROKER_INSTANCE (a broker
+  // instance's lease lives as long as the instance renews it), otherwise >= expires_at_tso_ms.
+  uint64 max_until_tso_ms = 9;
+  InstanceRef holder_instance = 10;
+  uint64 holder_epoch = 11;
+  LeaseState state = 12;
+  // JobId: empty, or 16 bytes not all zero.
+  bytes job_id = 13;
+}
