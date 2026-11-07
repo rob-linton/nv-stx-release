@@ -2315,6 +2315,7 @@ dependencies = [
  "libc",
  "nv-stx-transport",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

@@ -50,6 +50,14 @@ fn arg<T: std::str::FromStr>(args: &[String], name: &str) -> Option<T> {
 }
 
 fn main() -> std::process::ExitCode {
+    // the provider's diagnostics (status, vendor_err, errno) on stderr; RUST_LOG overrides `info`
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .init();
     let args: Vec<String> = std::env::args().collect();
     let (Some(device), Some(port), Some(gid_index), Some(len), Some(window), Some(seed)) = (
         arg::<String>(&args, "--device"),

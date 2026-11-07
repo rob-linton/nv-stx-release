@@ -862,6 +862,15 @@ impl DciEngine {
             );
             return Err(DirectError::Unavailable);
         }
+        // the address handle's shape only, never the descriptor's GID, rkey or address
+        tracing::info!(
+            is_global = attr.is_global,
+            sgid_index = attr.grh.sgid_index,
+            hop_limit = attr.grh.hop_limit,
+            port = attr.port_num,
+            dlid = attr.dlid,
+            "cuobject-rdma: address handle created"
+        );
         self.ahs.push((key, ah));
         Ok(ah)
     }
@@ -898,7 +907,12 @@ impl DciEngine {
         // SAFETY: ownership: our live QP; bounds: none; aliasing: none; lifetime: the QP's.
         let rc = unsafe { (self.wr_complete)(q) };
         if rc != 0 {
-            tracing::warn!(rc, "cuobject-rdma: ibv_wr_complete refused the write");
+            tracing::warn!(
+                rc,
+                errno = errno(),
+                len,
+                "cuobject-rdma: ibv_wr_complete refused the write"
+            );
             return Err(DirectError::Failed);
         }
         Ok(id)
@@ -915,7 +929,8 @@ impl DciEngine {
     /// Waits for the completion of write `id`: the fence. Returns only once the HCA reported it (success or error),
     /// or once the QP and the bounce region are gone ([`Self::quiesce`]), so no byte of it can land afterwards.
     fn reap(&mut self, id: u64) -> Result<(), DirectError> {
-        let mut deadline = Instant::now() + COMPLETION_DEADLINE;
+        let started = Instant::now();
+        let mut deadline = started + COMPLETION_DEADLINE;
         let mut flushing = false;
         let mut spins: u32 = 0;
         loop {
@@ -929,6 +944,12 @@ impl DciEngine {
                 tracing::warn!(
                     status = wc.status,
                     vendor_err = wc.vendor_err,
+                    opcode = wc.opcode,
+                    byte_len = wc.byte_len,
+                    qp_num = wc.qp_num,
+                    wc_flags = wc.wc_flags,
+                    flushing,
+                    elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
                     "cuobject-rdma: the write completed in error"
                 );
                 self.recover();

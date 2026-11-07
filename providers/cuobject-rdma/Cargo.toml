@@ -16,6 +16,9 @@ nv-stx-transport = { workspace = true }   # cuobject::{Descriptor, DirectClientW
 libc             = { workspace = true }   # dlopen/dlsym of libibverbs.so.1 and libmlx5.so.1; pthread types of the mirrors
 tracing          = { workspace = true }   # open and recovery diagnostics (never the descriptor or rkey)
 
+[dev-dependencies]
+tracing-subscriber = { workspace = true }   # the examples' stderr log of the provider's diagnostics
+
 [[example]]
 name = "cuobject-card-write"
 
