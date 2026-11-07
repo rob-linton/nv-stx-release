@@ -34,9 +34,13 @@ impl<'a, R> Counted<'a, R> {
     }
 
     /// The body bytes consumed so far.
-    #[cfg(test)]
     pub(crate) fn consumed(&self) -> u64 {
         self.consumed
+    }
+
+    /// The body's framed length, once known (`None`: not parsed yet, or chunked).
+    pub(crate) fn expected(&self) -> Option<u64> {
+        self.expect
     }
 
     /// The stream is at the next head: a framed length is known and exactly that many bytes were consumed.
