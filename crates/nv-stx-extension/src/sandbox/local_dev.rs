@@ -50,6 +50,8 @@ pub enum LaunchError {
     Spawn(SpawnError),
     /// The worker did not complete `HELLO` (it was killed and reaped).
     Hello(StartFailure),
+    /// (WP-D1-07 task 7) The executable's bytes are not the pinned release: nothing was executed.
+    DigestMismatch,
 }
 
 impl fmt::Display for LaunchError {
@@ -62,6 +64,10 @@ impl fmt::Display for LaunchError {
             LaunchError::Entropy => write!(f, "the system random source failed"),
             LaunchError::Spawn(e) => write!(f, "spawn: {e:?}"),
             LaunchError::Hello(e) => write!(f, "the worker did not complete HELLO: {e:?}"),
+            LaunchError::DigestMismatch => write!(
+                f,
+                "the executable is not the pinned release; nothing was executed"
+            ),
         }
     }
 }
@@ -111,6 +117,17 @@ pub fn host_library_dirs() -> io::Result<Vec<PathBuf>> {
 /// bytes read from the descriptor that is executed. Call from the thread that will also call `finish`: the worker's
 /// parent-death signal follows the spawning thread.
 pub fn launch(exe: &Path, scratch: &Path) -> Result<LocalDevWorker, LaunchError> {
+    launch_pinned(exe, scratch, None)
+}
+
+/// [`launch`], refusing an executable whose bytes are not `pinned` (WP-D1-07 task 7; SEAM-16 INV-EXT-29, INV-EXT-59):
+/// the digest is taken from the descriptor that would be executed, and compared before anything is spawned, so a
+/// binary swapped or rewritten on disk since the pin never runs, not even its start-up. `None` pins nothing.
+pub fn launch_pinned(
+    exe: &Path,
+    scratch: &Path,
+    pinned: Option<[u8; 32]>,
+) -> Result<LocalDevWorker, LaunchError> {
     let package = exe
         .parent()
         .ok_or_else(|| {
@@ -134,6 +151,11 @@ pub fn launch(exe: &Path, scratch: &Path) -> Result<LocalDevWorker, LaunchError>
         .map_err(LaunchError::Executable)?;
     let digest = sha256(&bytes);
     drop(bytes);
+    // SEAM-16 INV-EXT-29: a relaunch runs only the pinned release; checked before the spawn, on the bytes of the
+    // descriptor `spawn` executes
+    if pinned.is_some_and(|p| p != digest) {
+        return Err(LaunchError::DigestMismatch);
+    }
     let mut nonce = [0u8; 32];
     aws_lc_rs::rand::fill(&mut nonce).map_err(|_| LaunchError::Entropy)?;
     let offer = BrokerOffer {
@@ -181,6 +203,16 @@ pub fn launch(exe: &Path, scratch: &Path) -> Result<LocalDevWorker, LaunchError>
 }
 
 impl LocalDevWorker {
+    /// Kills and reaps the worker now (WP-D1-07 task 7: a failed worker is never asked again, and a spinning one stops
+    /// burning its core at once, not when it is replaced). Idempotent.
+    pub fn stop(&mut self) {
+        if !self.reaped {
+            let _ = self.worker.kill();
+            let _ = self.worker.wait();
+            self.reaped = true;
+        }
+    }
+
     /// The worker's pid (diagnostics only: signals and waits go through the pidfd).
     pub fn pid(&self) -> i32 {
         self.worker.pid()
@@ -273,15 +305,17 @@ pub fn serve_uid() -> u32 {
 /// Serves one `nvpv/1` host session of `nv-stx.dev-gate.v1` on `stream` (a bed's nv-stx-storage built with its
 /// `dev-gate` feature): each `DISPATCH` names a metadata hook by its §3.9 code, and its answer is `worker`'s outcome.
 /// The `HELLO` offers only that family, with the worker's executed digest as the release digest the host pins. The
-/// host must run as this process's own user (`SO_PEERCRED`). Any failure to answer (an unknown hook, metadata that is
-/// not UTF-8, a worker that errs, times out or died) is the registered `EXT_PROVIDER_UNAVAILABLE`, so the host's gate
-/// fails closed, never open (SEAM-16 INV-EXT-18).
+/// host must run as this process's own user (`SO_PEERCRED`). Any failure to answer is a registered error status, so
+/// the host's gate fails closed, never open (SEAM-16 INV-EXT-18): an unknown hook or metadata that is not UTF-8 is
+/// `EXT_PROVIDER_UNAVAILABLE`, and a worker failure is typed as below.
 ///
-/// WP-D1-07 task 7: a worker that failed (it crashed, timed out, or broke its session) is never asked again. Before
-/// the session's next `DISPATCH` it is replaced by a fresh process from `relaunch` (INV-EXT-29, INV-EXT-59), whose
-/// digest must be the one this session's `HELLO` pinned; a relaunch that fails, or runs other bytes, answers
-/// `EXT_PROVIDER_UNAVAILABLE` and is tried again at the next `DISPATCH`. A typed author error (`HookError`) leaves the
-/// worker in place.
+/// WP-D1-07 task 7: a worker that failed (it crashed, timed out, or broke its session) is stopped at once and never
+/// asked again; that `DISPATCH` answers the typed `EXT_HOOK_TIMEOUT` or `EXT_WORKER_CRASHED` (registered, so the host
+/// sees the cause; still a failure, never a pass). Before the session's next `DISPATCH` the worker is replaced by a
+/// fresh process from `relaunch` (INV-EXT-29, INV-EXT-59), which must run the release this session's `HELLO` pinned
+/// (pass `launch_pinned` with it, so other bytes never execute; the digest is checked again here). A relaunch that
+/// fails answers `EXT_PROVIDER_UNAVAILABLE`, and the next attempt waits [`RELAUNCH_BACKOFF_MIN`], doubling to
+/// [`RELAUNCH_BACKOFF_MAX`]. A typed author error (`HookError`) leaves the worker in place.
 #[cfg(feature = "local-launch")]
 pub fn serve_dev_gate(
     stream: &mut std::os::unix::net::UnixStream,
@@ -292,6 +326,8 @@ pub fn serve_dev_gate(
     const UNAVAILABLE: &str = "EXT_PROVIDER_UNAVAILABLE";
     let pinned = worker.digest;
     let mut failed = false;
+    let mut backoff = RELAUNCH_BACKOFF_MIN;
+    let mut retry_at: Option<std::time::Instant> = None;
     let hello = nv_stx_provider_sdk::nvpv::ProviderHello {
         release_digest: worker.digest,
         families: vec![(
@@ -303,14 +339,26 @@ pub fn serve_dev_gate(
     };
     let me = serve_uid();
     nv_stx_provider_sdk::nvpv::serve(stream, &hello, Some(me), |_family, method, body| {
-        // SEAM-16 INV-EXT-29: a failed worker is replaced by a fresh process, never asked again
+        // SEAM-16 INV-EXT-29: a failed worker is replaced by a fresh process of the pinned release, never asked again
         if failed {
-            let fresh = relaunch().map_err(|_| UNAVAILABLE)?;
-            if fresh.digest != pinned {
+            let now = std::time::Instant::now();
+            if retry_at.is_some_and(|t| now < t) {
                 return Err(UNAVAILABLE);
             }
-            *worker = fresh;
-            failed = false;
+            match relaunch() {
+                Ok(fresh) if fresh.digest == pinned => {
+                    *worker = fresh;
+                    failed = false;
+                    retry_at = None;
+                    backoff = RELAUNCH_BACKOFF_MIN;
+                }
+                // a refused or failed relaunch (a fresh process of other bytes is dropped, so killed) waits its backoff
+                _ => {
+                    retry_at = Some(now + backoff);
+                    backoff = (backoff * 2).min(RELAUNCH_BACKOFF_MAX);
+                    return Err(UNAVAILABLE);
+                }
+            }
         }
         let hook = HookId::from_code(method).ok_or(UNAVAILABLE)?;
         let answered = if hook.name() == "object.committed" {
@@ -318,19 +366,41 @@ pub fn serve_dev_gate(
         } else {
             serve_gate(worker, hook, body)
         };
-        answered.map_err(|f| {
-            failed |= f == Served::WorkerFailed;
-            UNAVAILABLE
+        answered.map_err(|f| match f {
+            Served::BadRequest => UNAVAILABLE,
+            Served::WorkerFailed(code) => {
+                worker.stop();
+                failed = true;
+                code
+            }
         })
     })
 }
 
-/// Why a served `DISPATCH` was not answered: the request itself, or the worker (which is then replaced).
+/// The first wait before a failed relaunch is tried again.
+#[cfg(feature = "local-launch")]
+pub const RELAUNCH_BACKOFF_MIN: Duration = Duration::from_millis(100);
+/// The longest wait between relaunch attempts.
+#[cfg(feature = "local-launch")]
+pub const RELAUNCH_BACKOFF_MAX: Duration = Duration::from_secs(5);
+
+/// Why a served `DISPATCH` was not answered: the request itself, or the worker (stopped, then replaced), with the
+/// registered code that names how it failed.
 #[cfg(feature = "local-launch")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Served {
     BadRequest,
-    WorkerFailed,
+    WorkerFailed(&'static str),
+}
+
+/// The registered code of a worker failure: a missed deadline is `EXT_HOOK_TIMEOUT`, every other failure of the worker
+/// or its session `EXT_WORKER_CRASHED` (SEAM-16 §6.1, kind `gate_indeterminate`).
+#[cfg(feature = "local-launch")]
+fn worker_failed(e: &ExtError) -> Served {
+    match e {
+        ExtError::HookTimeout => Served::WorkerFailed("EXT_HOOK_TIMEOUT"),
+        _ => Served::WorkerFailed("EXT_WORKER_CRASHED"),
+    }
 }
 
 /// One served metadata gate: the worker's outcome, or why there is none.
@@ -350,7 +420,7 @@ fn serve_gate(worker: &mut LocalDevWorker, hook: HookId, body: &[u8]) -> Result<
             if e == ExtError::HookError {
                 Served::BadRequest
             } else {
-                Served::WorkerFailed
+                worker_failed(&e)
             }
         })?;
     dev_gate::encode_reply(&outcome).map_err(|_| Served::BadRequest)
@@ -384,7 +454,7 @@ fn serve_committed(
         Err(ExtError::HookError) => Ok(dev_gate::encode_committed_reply(Err(
             "the observer answered an error",
         ))),
-        Err(_) => Err(Served::WorkerFailed),
+        Err(e) => Err(worker_failed(&e)),
     }
 }
 
@@ -393,4 +463,40 @@ fn sha256(bytes: &[u8]) -> [u8; 32] {
     let mut out = [0u8; 32];
     out.copy_from_slice(d.as_ref());
     out
+}
+
+#[cfg(test)]
+mod pin_tests {
+    #![allow(clippy::unwrap_used, clippy::panic)] // a test module; SEAM-01 §3.11 allows these in tests
+    use super::*;
+
+    /// WP-D1-07 task 7 (the XO's L2): a pinned launch compares the digest before anything is spawned. The file is
+    /// not a worker, so a launch that got as far as the spawn fails there (never `DigestMismatch`); only the pin
+    /// check answers `DigestMismatch`.
+    #[test]
+    fn a_pinned_launch_refuses_other_bytes_before_the_spawn_and_runs_its_own() {
+        let dir = std::env::temp_dir().join(format!("nvstx-pin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("scratch")).unwrap();
+        let exe = dir.join("worker");
+        let bytes = b"not the pinned release\n";
+        std::fs::write(&exe, bytes).unwrap();
+        let mine = sha256(bytes);
+        let mut other = mine;
+        other[0] ^= 1;
+        // DENY: other bytes than the pin are refused, nothing executed
+        match launch_pinned(&exe, &dir.join("scratch"), Some(other)) {
+            Err(LaunchError::DigestMismatch) => {}
+            Err(e) => panic!("a mismatched pin must refuse before the spawn, got {e}"),
+            Ok(_) => panic!("a mismatched pin launched a worker"),
+        }
+        // ALLOW twin: the pinned bytes pass the check and reach the spawn (which these bytes then fail)
+        let pinned = launch_pinned(&exe, &dir.join("scratch"), Some(mine));
+        assert!(
+            !matches!(pinned, Err(LaunchError::DigestMismatch)),
+            "the pinned bytes were refused"
+        );
+        drop(pinned);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

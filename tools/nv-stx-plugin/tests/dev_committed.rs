@@ -4,6 +4,8 @@
 //! acknowledged PUT (`nv_stx_dev_gate::DevGate::committed`, `nv-stx.dev-gate.v1` minor 1). The observer acknowledges
 //! an object that carries `dataset-id` and answers an author error otherwise, so each half has an ALLOW and a DENY.
 //! Slice 2: a wedged observer on its own session never delays the gate's `put.admit` ALLOW or DENY.
+//! Task 7: a failed worker is replaced by a fresh process of the pinned release (typed `EXT_HOOK_TIMEOUT` /
+//! `EXT_WORKER_CRASHED` for the failed dispatch), and an executable swapped on disk is never relaunched.
 //! Local development, never isolation evidence.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // an integration-test file; SEAM-01 §3.11 allows these in tests
 
@@ -107,6 +109,15 @@ fn invoke(project: &Path, extra: &[&str]) -> (i32, Value, String) {
     )
 }
 
+/// Replaces `exe` with `bytes` the way a rebuild does: a new file renamed over the old name (mode 0755).
+fn replace(exe: &Path, bytes: &[u8]) {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = exe.with_extension("swap");
+    std::fs::write(&tmp, bytes).unwrap();
+    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::rename(&tmp, exe).unwrap();
+}
+
 /// Kills `dev --serve` when the test ends, pass or fail.
 struct Serving(Child);
 
@@ -132,15 +143,19 @@ fn an_object_committed_observer_acks_with_dataset_id_and_errs_without() {
     assert_ne!(code, 0, "an author error is no ack: {j}");
     assert!(err.contains("EXT_HOOK_ERROR"), "{err}");
 
-    // dev --serve: the client storage runs after an acknowledged PUT
+    // dev --serve: the client storage runs after an acknowledged PUT. It serves a copy of the worker the runs above
+    // built, in a directory of this test's own, so the swap below touches no other test's build
+    let wdir = parent.join("w");
+    std::fs::create_dir_all(&wdir).unwrap();
+    let exe = wdir.join("demo-committed");
+    std::fs::copy(shared_target().join("debug/demo-committed"), &exe).unwrap();
     let sock = parent.join("gate.sock");
     let mut child = Command::new(BIN)
         .arg("dev")
-        .arg("--dir")
-        .arg(&p)
+        .arg("--worker")
+        .arg(&exe)
         .arg("--serve")
         .arg(&sock)
-        .env("CARGO_TARGET_DIR", shared_target())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
         .spawn()
@@ -261,7 +276,8 @@ fn an_object_committed_observer_acks_with_dataset_id_and_errs_without() {
         gates_done < observer_done,
         "the gates finished after the observer gave up"
     );
-    assert!(observed.is_err(), "a wedged observer acked: {observed:?}");
+    // slice 2: typed, so the host sees why (still a failure, never an ack)
+    assert_eq!(observed, Err(ExtError::HookTimeout), "a wedged observer");
 
     // WP-D1-07 task 7: the wedged worker is never asked again. On the same host session, the next event is
     // acknowledged by a fresh worker process (before this, the session stayed broken until `dev --serve` restarted)
@@ -279,7 +295,7 @@ fn an_object_committed_observer_acks_with_dataset_id_and_errs_without() {
         user_metadata: &[],
     };
     let crashed = observer.committed(8, committed, boom, DEADLINE);
-    assert!(crashed.is_err(), "a crashed observer acked: {crashed:?}");
+    assert_eq!(crashed, Err(ExtError::WorkerCrashed), "a crashed observer");
     assert_eq!(
         observer.committed(9, committed, event(&with), DEADLINE),
         Ok(())
@@ -296,6 +312,57 @@ fn an_object_committed_observer_acks_with_dataset_id_and_errs_without() {
             DEADLINE
         ),
         Ok(GateOutcome::Continue)
+    );
+
+    // WP-D1-07 task 7 slice 2 (the XO's M1): the executable is replaced on disk between the session's HELLO and its
+    // relaunch, by other bytes that are themselves a working worker (the release plus one byte). DENY: the relaunch
+    // is refused, so the swapped bytes never answer, and the gate stays closed
+    let original = std::fs::read(&exe).unwrap();
+    let mut swapped = original.clone();
+    swapped.push(0);
+    replace(&exe, &swapped);
+    assert_eq!(
+        observer.committed(11, committed, boom, DEADLINE),
+        Err(ExtError::WorkerCrashed)
+    );
+    for id in [12, 13] {
+        assert_eq!(
+            observer.committed(id, committed, event(&with), DEADLINE),
+            Err(ExtError::ProviderUnavailable),
+            "dispatch {id}: a relaunch of other bytes answered"
+        );
+    }
+    // the gate's own session, whose worker never failed, still answers
+    assert_eq!(
+        gate.gate(
+            14,
+            put_admit,
+            MetadataView {
+                content_type: b"text/csv",
+                user_metadata: &with,
+            },
+            DEADLINE
+        ),
+        Ok(GateOutcome::Continue)
+    );
+    // ALLOW twin: the pinned release back in place relaunches and acknowledges, within the relaunch backoff
+    replace(&exe, &original);
+    let restored = std::time::Instant::now();
+    let mut id = 15;
+    let acked = loop {
+        let r = observer.committed(id, committed, event(&with), DEADLINE);
+        if r.is_ok() || restored.elapsed() > Duration::from_secs(12) {
+            break r;
+        }
+        assert_eq!(r, Err(ExtError::ProviderUnavailable), "dispatch {id}");
+        id += 1;
+        std::thread::sleep(Duration::from_millis(150));
+    };
+    assert_eq!(
+        acked,
+        Ok(()),
+        "the pinned release never relaunched ({:?})",
+        restored.elapsed()
     );
 
     drop(gate);

@@ -166,3 +166,51 @@ fn a_provider_with_another_digest_or_a_failed_answer_is_unavailable_never_a_pass
     p3.join().unwrap();
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn a_worker_timeout_or_crash_status_keeps_its_cause_and_never_passes() {
+    // WP-D1-07 task 7: the served worker's failure reaches storage typed, and still fails the gate closed
+    let dir = scratch("typed");
+    let with: [(&[u8], &[u8]); 1] = [(b"dataset-id", b"ds-1")];
+    let view = MetadataView {
+        content_type: b"",
+        user_metadata: &with,
+    };
+    for (i, (status, want)) in [
+        ("EXT_HOOK_TIMEOUT", ExtError::HookTimeout),
+        ("EXT_WORKER_CRASHED", ExtError::WorkerCrashed),
+        // a name the registry does not know stays unavailable: the provider broke its contract
+        ("EXT_NOT_A_CODE", ExtError::ProviderUnavailable),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let sock = dir.join(format!("typed{i}.sock"));
+        let p = provider(&sock, DIGEST, move |_| Err(status));
+        let g = gate(&sock);
+        assert_eq!(
+            g.gate(1, put_admit(), view, DEADLINE),
+            Err(want),
+            "{status}"
+        );
+        // the provider answered, so the session stays usable: the next gate needs no new connection
+        assert_eq!(
+            g.gate(2, put_admit(), view, DEADLINE),
+            Err(want),
+            "{status}"
+        );
+        drop(g);
+        p.join().unwrap();
+    }
+    // PRESERVE: the same request through a provider whose worker answers is let through
+    let sock = dir.join("typed-ok.sock");
+    let p = provider(&sock, DIGEST, dataset_rule);
+    let g = gate(&sock);
+    assert_eq!(
+        g.gate(1, put_admit(), view, DEADLINE),
+        Ok(GateOutcome::Continue)
+    );
+    drop(g);
+    p.join().unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}
