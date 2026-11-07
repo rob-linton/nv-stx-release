@@ -44,9 +44,11 @@ The positives built from the same fixture artifact are `valid-signed-fixture` (p
   the declared value. Checking the symbol needs a verifier change (SEAM-19
   §3.15 step 5) before a golden can test it.
 - **`dev0-noop`.** `nv-stx-plugin new` + `pack --dir` builds a plugin, but the self-verify stops at step 8 with
-  `EXT_CHECKS_NOT_IMPLEMENTED` (SEAM-16 V8/V9/V11), so `pack` writes nothing. SEAM-19 names the development
-  publisher `dev-local`, not the plan's `local`.
-- **Signed minimal test package with a static configuration descriptor.** A plugin's `config.descriptor_path` names a
+  `EXT_CHECKS_NOT_IMPLEMENTED` (SEAM-16 V8/V9/V11), so `pack` writes nothing. The XO routed those checks to the
+  SEAM-16 owner. The publisher is `dev-local`, as SEAM-19 says; the plan's `local` is corrected in the daily docs PR.
+- **Signed minimal test package with a static configuration descriptor: owed, open in S1.2 (XO ruling, 7 November
+  2026).** It depends on (1) SEAM-16 V9, the `ReleaseDescriptor` check, and (2) the agent's install, configure and
+  remove routes. A plugin's `config.descriptor_path` names a
   SEAM-17 §3.16.2 `ReleaseDescriptor` checked by V9, which is not implemented. Every existing golden is configless. The
   agent also has no install, configure or remove route yet (`services/nv-stx-agent/src/mgmt/package.rs`: upload, verify
   and inert staging only), so the CPD §6 install/configure/remove test has nothing to run against.
