@@ -265,23 +265,54 @@ mod tests {
         assert!(p(&REORDERED).is_ok());
         // a missing flag, a repeated flag, an unknown flag and a flag without a value are usage errors
         let usage = |a: &[&str]| matches!(p(a), Err(Refused::Usage));
-        assert!(usage(&["--lb-config", "a", "--storage-config", "b", "--opt-in", "single-process"]));
-        assert!(usage(&with(&["--lb-config", "a", "--opt-in", "single-process"])));
+        assert!(usage(&[
+            "--lb-config",
+            "a",
+            "--storage-config",
+            "b",
+            "--opt-in",
+            "single-process"
+        ]));
+        assert!(usage(&with(&[
+            "--lb-config",
+            "a",
+            "--opt-in",
+            "single-process"
+        ])));
         assert!(usage(&with(&["--config", "a"])));
         assert!(usage(&with(&["--opt-in"])));
-        assert!(usage(&with(&["--opt-in", "single-process", "--opt-in", "single-process"])));
+        assert!(usage(&with(&[
+            "--opt-in",
+            "single-process",
+            "--opt-in",
+            "single-process"
+        ])));
     }
 
     #[test]
     fn the_profile_does_not_start_without_the_explicit_opt_in() {
         // DENY: the three configuration flags alone, or an opt-in naming anything else, never select the profile
         assert!(matches!(p(&FLAGS), Err(Refused::NoOptIn)));
-        for other in ["", "yes", "true", "1", "Single-Process", "single-process ", "split"] {
-            assert!(matches!(p(&with(&["--opt-in", other])), Err(Refused::NoOptIn)), "{other:?}");
+        for other in [
+            "",
+            "yes",
+            "true",
+            "1",
+            "Single-Process",
+            "single-process ",
+            "split",
+        ] {
+            assert!(
+                matches!(p(&with(&["--opt-in", other])), Err(Refused::NoOptIn)),
+                "{other:?}"
+            );
         }
         // ALLOW: the exact opt-in
         let a = p(&with(&["--opt-in", "single-process"])).unwrap();
-        assert_eq!((a.lb_config, a.storage_config, a.run_dir), ("a".into(), "b".into(), PathBuf::from("c")));
+        assert_eq!(
+            (a.lb_config, a.storage_config, a.run_dir),
+            ("a".into(), "b".into(), PathBuf::from("c"))
+        );
     }
 
     #[test]

@@ -6,7 +6,11 @@
 use std::process::Command;
 
 fn run_dir() -> std::path::PathBuf {
-    let d = std::env::temp_dir().join(format!("nvstx-node-opt-in-{}-{}", std::process::id(), line!()));
+    let d = std::env::temp_dir().join(format!(
+        "nvstx-node-opt-in-{}-{}",
+        std::process::id(),
+        line!()
+    ));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
     d
@@ -18,7 +22,12 @@ fn the_node_refuses_to_start_without_the_opt_in() {
     // configs that do not exist: a start would fail later, but the refusal must come first and touch nothing
     for extra in [&[][..], &["--opt-in", "yes"][..]] {
         let out = Command::new(env!("CARGO_BIN_EXE_nv-stx-node"))
-            .args(["--lb-config", "/nonexistent/lb.json", "--storage-config", "/nonexistent/storage.json"])
+            .args([
+                "--lb-config",
+                "/nonexistent/lb.json",
+                "--storage-config",
+                "/nonexistent/storage.json",
+            ])
             .arg("--run-dir")
             .arg(&d)
             .args(extra)
@@ -26,7 +35,11 @@ fn the_node_refuses_to_start_without_the_opt_in() {
             .output()
             .unwrap();
         assert_eq!(out.status.code(), Some(64), "{extra:?}: {out:?}");
-        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 0, "{extra:?}: the refused node created files");
+        assert_eq!(
+            std::fs::read_dir(&d).unwrap().count(),
+            0,
+            "{extra:?}: the refused node created files"
+        );
     }
     std::fs::remove_dir_all(&d).unwrap();
 }
@@ -37,7 +50,12 @@ fn the_opt_in_passes_the_gate() {
     // config), so the exit is the software status, not usage
     let d = run_dir();
     let out = Command::new(env!("CARGO_BIN_EXE_nv-stx-node"))
-        .args(["--lb-config", "/nonexistent/lb.json", "--storage-config", "/nonexistent/storage.json"])
+        .args([
+            "--lb-config",
+            "/nonexistent/lb.json",
+            "--storage-config",
+            "/nonexistent/storage.json",
+        ])
         .arg("--run-dir")
         .arg(&d)
         .args(["--opt-in", "single-process"])
