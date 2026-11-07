@@ -2142,13 +2142,16 @@ import os, re, socket, ssl, subprocess, threading
 import t1_bed, t1_bed_run
 D = {d:?}
 WARPOUT = False  # True only in the 'figures' case: the stub prints warp's report
+MOUNT = ''  # findmnt's answer for drives[0] on the storage host ('' = not mounted)
 class T:
     def __init__(self): self.calls = []
     def run(self, h, argv, timeout=0, env=None):
         a = [str(x) for x in argv]; self.calls.append(a)
         if a[:2] == ['sh', '-c'] and 'MemTotal' in a[2]: return 0, 'MemTotal: 1048576 kB', ''
-        if a[:2] == ['sudo', '-n'] and 'nv-stx-d35' in ' '.join(a):  # the D35 idle hold: HOLD_RC is this case's
-            return HOLD_RC, '', 'sudo: a password is required' if HOLD_RC else ''
+        if a[:2] == ['sh', '-c'] and 'nv-stx-d35' in a[2]:  # the D35 idle hold check: HOLD_RC is this case's
+            return HOLD_RC, '', ''
+        if a[:1] == ['findmnt']:  # the data drive's mount: MOUNT is this case's findmnt answer
+            return (0, MOUNT + '\n', '') if MOUNT else (1, '', '')
         if a[:1] == ['cat'] and a[1].endswith('minio.pid'): return 0, '4242\n', ''
         if a[:2] == ['getent', 'hosts']:  # the client's view of the name: GETENT is this case's answer(s), or none
             if GETENT == 'RC255':  # the client was not reached (ssh)
@@ -2266,7 +2269,8 @@ c['hosts'] = {{'storage': {{'alias': 's', 'addr': '192.0.2.10'}}, 'client': {{'a
 t = T(); t.puts = []; s = t1_bed.Session('bed', c, transport=t); r = t1_bed_run.Run(s)
 ok = r.preflight()
 pki = os.path.join(c['run_dir'], 'pki')
-hold = [a for a in t.calls if a[:2] == ['sudo', '-n'] and 'nv-stx-d35' in ' '.join(a)]
+hold = [a for a in t.calls if a[:2] == ['sh', '-c'] and 'nv-stx-d35' in a[2]]
+sudo = [a for a in t.calls if 'sudo' in a]
 t.calls = []
 r.stage_c()
 start = [a[2] for a in t.calls if a[:2] == ['sh', '-c'] and 's3-sink' in a[2]]
@@ -2282,6 +2286,7 @@ pj = os.path.join(D, 'push.json')
 out['sink']['push'] = json.load(open(pj)) if os.path.exists(pj) else None
 out['sink']['push_left'] = os.path.exists(os.path.join(c['run_dir'], 'ssm-push'))
 out['sink']['hold'] = hold
+out['sink']['sudo'] = sudo
 # the D35 idle hold DENY (T1-37 r2, 6 November 2026: the storage host powered itself off mid-PUT): a hold that cannot
 # be written stops a paid preflight at rc 3, before any tool or binary is copied to a host
 HOLD_RC = 1
@@ -2294,6 +2299,27 @@ ok = r.preflight()
 pre = [e for e in s.ledger if e['step'] == 'preflight'][0]
 out['nohold'] = {{'ok': ok, 'rc': pre.get('rc'), 'note': pre.get('note'), 'puts': len(t.puts)}}
 HOLD_RC = 0
+# the data drive (XO ruling, 7 November 2026): cloud-init mounts it, preflight only checks. DENY: not mounted, or mounted
+# from another device or filesystem, stops a paid preflight at rc 3 before anything is copied; PRESERVE: `<dev> xfs`
+# passes on to the copies
+for case, mount in (('nomount', ''), ('wrongfs', '/dev/nvme1n1 ext4'), ('mounted', '/dev/nvme1n1 xfs')):
+    MOUNT = mount
+    c = cfg(case, ssm_tool=ok_stub, minio_creds_ssm_name=f'/nottracked/t1-test/{{case}}/minio-session', profile='bed',
+            sg_rule_5201={{'group_id': 'sg-0123456789abcdef0', 'rule_id': 'sgr-0123456789abcdef0',
+                           'region': 'ap-southeast-2'}}, aws_action_log=os.path.join(D, case + '-aws.log'),
+            data_devices=['/dev/nvme1n1'])
+    c['hosts'] = {{'storage': {{'alias': 's', 'addr': '192.0.2.10'}}, 'client': {{'alias': 'c'}}}}
+    t = T(); t.puts = []; s = t1_bed.Session('bed', c, transport=t); r = t1_bed_run.Run(s)
+    ok = r.preflight()
+    pre = [e for e in s.ledger if e['step'] == 'preflight'][0]
+    out[case] = {{'rc': pre.get('rc'), 'note': pre.get('note') or '', 'puts': len(t.puts),
+                  'logs': sorted(a[3] for a in t.calls if a[:1] == ['cp'] and 'cloud-init' in a[2] + a[3]
+                                 or a[:1] == ['cp'] and 't1-bed-prep' in a[2])}}
+MOUNT = ''
+# no session runs sudo: no code line of the driver names it, and the README gives no sudo step
+src = open(t1_bed_run.__file__).read().splitlines()
+out['sudo_lines'] = [l for l in src if 'sudo' in l.split('#')[0]]
+out['readme_sudo'] = 'sudo -n' in open(os.path.join(os.path.dirname(t1_bed_run.__file__), 'README.md')).read()
 # the session id reaches minio-baseline.sh --session unchanged: its rule, and the precheck row (T1-37 r2's `_`)
 out['sid'] = {{n: t1_bed.session_id_ok(n) for n in (
     't1', 't1-37-x86-64-20261106-r3', 't1-37-x86_64-20261106-r2', 'T1', '-t1', 'a' * 64, 'a' * 65, '')}}
@@ -2514,13 +2540,50 @@ print(json.dumps(out))
     );
     // the D35 idle hold (T1-37 r2's storage host powered itself off mid-PUT): written on both hosts by a bed
     // preflight, and a hold that cannot be written stops a paid preflight before anything is copied to a host
-    let hold = "mkdir -p /run/nv-stx-d35 && touch /run/nv-stx-d35/hold";
+    // the hold is cloud-init's (XO ruling, 7 November 2026: no session runs sudo): preflight checks it on both hosts
+    let hold = "test -f /run/nv-stx-d35/hold && test -O /run/nv-stx-d35";
     assert_eq!(
         sink["hold"],
-        json!([
-            ["sudo", "-n", "sh", "-c", hold],
-            ["sudo", "-n", "sh", "-c", hold]
-        ]),
+        json!([["sh", "-c", hold], ["sh", "-c", hold]]),
+        "{r}"
+    );
+    assert_eq!(sink["sudo"], json!([]), "no sudo call: {r}");
+    assert_eq!(
+        r["sudo_lines"],
+        json!([]),
+        "no sudo in the driver's code: {r}"
+    );
+    assert_eq!(r["readme_sudo"], false, "no sudo step in the README");
+    for case in ["nomount", "wrongfs"] {
+        let m = &r[case];
+        assert!(
+            m["rc"] == 3
+                && m["puts"] == 0
+                && m["note"].as_str().unwrap().contains("the data drive"),
+            "{case}: {r}"
+        );
+    }
+    let ok = &r["mounted"];
+    assert!(
+        !ok["note"].as_str().unwrap().contains("the data drive")
+            && ok["puts"].as_u64().unwrap() > 0,
+        "a mounted drive passes on to the copies: {r}"
+    );
+    // cloud-init's logs from both hosts into the outbox
+    let logs: Vec<String> = ok["logs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().rsplit('/').next().unwrap().to_owned())
+        .collect();
+    assert_eq!(
+        logs,
+        [
+            "cloud-init-output-client.log",
+            "cloud-init-output-storage.log",
+            "t1-bed-prep-client.log",
+            "t1-bed-prep-storage.log"
+        ],
         "{r}"
     );
     let nh = &r["nohold"];
