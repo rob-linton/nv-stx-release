@@ -34,7 +34,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use nv_stx_errors::err;
-use nv_stx_metadata::authority::MdError;
+use nv_stx_metadata::authority::{MAX_MUTATIONS, MdError};
 use nv_stx_metadata::error::MdCodecError;
 use nv_stx_metadata::key::{DomainClass, KEY_FORMAT_V1, read_header};
 use nv_stx_metadata::value::{ValueHeader, ValueProtection, decode_value, encode_value};
@@ -806,6 +806,30 @@ impl ReadLeases {
         ready
     }
 
+    /// The next populate batch from the front of `ready`: at most [`POPULATE_BATCH`] entries, with no more distinct lease
+    /// rows this node holds no token on (each one a put) than SEAM-03 INV-MD-08's `MAX_MUTATIONS`, so a cold batch is
+    /// split; always at least one entry (a GET reads at most `HINT_MAX_KEYS` keys).
+    fn next_batch(&self, ready: &mut Vec<Pending>) -> Vec<Pending> {
+        let mut n = 0;
+        if let Ok(c) = self.cache.lock() {
+            let mut writes: HashSet<Vec<u8>> = HashSet::new();
+            for p in ready.iter().take(POPULATE_BATCH) {
+                let new: Vec<Vec<u8>> = p
+                    .reads
+                    .iter()
+                    .filter_map(|(k, _)| lease_key(k))
+                    .filter(|r| !c.rows.contains_key(r) && !writes.contains(r))
+                    .collect();
+                if n > 0 && writes.len() + new.len() > usize::from(MAX_MUTATIONS) {
+                    break;
+                }
+                writes.extend(new);
+                n += 1;
+            }
+        }
+        ready.drain(..n.max(1).min(ready.len())).collect()
+    }
+
     /// Confirmed populates a tick had no time for: they run first next tick (their values are re-read and compared then).
     fn defer(&self, rest: Vec<Pending>) {
         if rest.is_empty() {
@@ -933,7 +957,7 @@ impl TikvAuthority {
         let (mut cached, mut failed) = (0usize, 0usize);
         let mut rest = Vec::new();
         while !ready.is_empty() {
-            let batch: Vec<Pending> = ready.drain(..ready.len().min(POPULATE_BATCH)).collect();
+            let batch = leases.next_batch(&mut ready);
             if start.elapsed() >= POPULATE_BUDGET {
                 rest.extend(batch);
                 continue;
@@ -1088,6 +1112,12 @@ impl TikvAuthority {
                 && holders.iter().any(|h| h.is(me, *t) && !h.revoked)
             {
                 token_of.insert(row.clone(), (*t, false));
+                continue;
+            }
+            // SEAM-03 INV-MD-08: never more puts than the transaction bound (a token found revoked needs a put
+            // `next_batch` could not plan for); the entries needing more rows wait for a later batch
+            if fresh_all.len() >= usize::from(MAX_MUTATIONS) {
+                unusable.insert(row.clone());
                 continue;
             }
             let t = match token() {

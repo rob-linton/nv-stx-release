@@ -95,6 +95,61 @@ fn cached(l: &ReadLeases, shape: &[u8], tok: u64, t0: Instant) -> Vec<u8> {
 }
 
 #[test]
+fn b1c_a_cold_batch_splits_under_the_transaction_mutation_bound() {
+    // SEAM-03 INV-MD-08: a cold 64-entry batch whose GETs each read five records of their own (five lease rows with no
+    // token of this node, five puts each) plus one shared stripe is split so no transaction writes more than
+    // MAX_MUTATIONS rows; every entry is still taken, in order
+    let a = ReadLeases::with_node(A, TTL);
+    let mut ready: Vec<Pending> = (0..64u8)
+        .map(|i| {
+            let mut reads: Vec<LoggedRead> = [0x10, 0x11, 0x20, 0x22, 0x81]
+                .into_iter()
+                .map(|f| (key(f, &[b'o', i]), Some(vec![i])))
+                .collect();
+            reads.push((stripe0(), Some(b"gen-7".to_vec())));
+            Pending {
+                entry: vec![i],
+                reads,
+                epoch: 0,
+                served: served(),
+                at: Instant::now(),
+            }
+        })
+        .collect();
+    let mut taken = Vec::new();
+    while !ready.is_empty() {
+        let batch = a.next_batch(&mut ready);
+        assert!(!batch.is_empty());
+        let rows: HashSet<Vec<u8>> = batch
+            .iter()
+            .flat_map(|p| p.reads.iter().filter_map(|(k, _)| lease_key(k)))
+            .collect();
+        assert!(
+            rows.len() <= usize::from(MAX_MUTATIONS),
+            "{} rows",
+            rows.len()
+        );
+        taken.extend(batch.into_iter().map(|p| p.entry));
+    }
+    assert_eq!(taken, (0..64u8).map(|i| vec![i]).collect::<Vec<_>>());
+    // allow: a warm batch (every row already holds this node's token) is not split below POPULATE_BATCH
+    let e = cached(&a, b"w", 9, Instant::now());
+    let warm = |i: u8| Pending {
+        entry: vec![b'w', i],
+        reads: vec![
+            (head(), Some(b"head-v1".to_vec())),
+            (stripe0(), Some(b"gen-7".to_vec())),
+        ],
+        epoch: 0,
+        served: served(),
+        at: Instant::now(),
+    };
+    let mut ready: Vec<Pending> = (0..64u8).map(warm).collect();
+    assert_eq!(a.next_batch(&mut ready).len(), POPULATE_BATCH);
+    assert!(a.lookup(&e).is_some());
+}
+
+#[test]
 fn b1_deny_an_entry_is_never_held_under_a_token_its_own_insert_released() {
     // pilot review of B1c, MED 1: re-caching an entry under its own key, as the only holder of its rows, used to drop
     // the old entry's last references first, releasing the rows (dead queue, deleted from TiKV) while the new entry
