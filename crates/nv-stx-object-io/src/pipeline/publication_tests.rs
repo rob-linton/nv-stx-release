@@ -803,7 +803,7 @@ pub(crate) fn handoffs(
 
 /// WP-D1-07 task 5 slice 2: every `object.committed` event in the outbox, as (partition, commit order, payload), read
 /// back through SEAM-03's outbox codec and the payload's own decoder; other classes are skipped.
-fn committed_events(
+pub(crate) fn committed_events(
     md: &Mem,
     ctx: &RequestContext,
 ) -> Vec<(u16, u64, crate::pipeline::committed_event::Committed)> {

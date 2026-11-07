@@ -1578,6 +1578,14 @@ impl SessionExec {
             })
             .collect();
         let committed_at_ns = i64::try_from(unix_ns()).unwrap_or(i64::MAX);
+        // WP-D1-07 task 5: with an object.committed feed, the assembled version's event commits with it, as a PUT's
+        let committed_event_id = match self.host.committed.as_deref() {
+            Some(feed) => match feed.event_id() {
+                Some(id) => Some(id),
+                None => return code(RpcStatus::Internal, err::ERR_INTERNAL),
+            },
+            None => None,
+        };
         let req = CompleteRequest {
             ctx: &a.ctx,
             bucket,
@@ -1590,6 +1598,7 @@ impl SessionExec {
             committed_at_ns,
             placement_generation: a.placement,
             handoff_event_id,
+            committed_event_id,
         };
         // one transaction whose time grows with the part count (3.7 ms a part measured on b1, 7 November 2026): it runs
         // off the session thread, which keeps answering PING meanwhile, so the lb's liveness never ends the session
@@ -1606,6 +1615,18 @@ impl SessionExec {
                 if done.is_ok() {
                     let cap = *a.capability.header().capability_id.as_bytes();
                     self.host.reclaim.note(&a.ctx, cap);
+                }
+                // WP-D1-07 task 5: the event's partition is queued for delivery, as after a PUT (a failure that names a
+                // reconcile may have committed: its namespace is queued)
+                if let Some(feed) = self.host.committed.as_deref() {
+                    match &done {
+                        Ok(_) => feed.committed(
+                            &a.ctx,
+                            bucket,
+                            nv_stx_object_io::pipeline::committed_event::partition_of(bucket, &key),
+                        ),
+                        Err(e) => feed.publish_failed(&a.ctx, bucket, e),
+                    }
                 }
                 complete_answer(done)
             }
