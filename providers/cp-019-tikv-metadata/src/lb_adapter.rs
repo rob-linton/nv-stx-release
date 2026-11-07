@@ -1420,17 +1420,17 @@ pub(crate) type ReadSink = Box<dyn FnOnce(Option<Vec<Vec<u8>>>) + Send>;
 struct ReadLog {
     keys: Vec<Vec<u8>>,
     max: usize,
-    overflow: bool,
+    past_bound: bool,
     sink: Option<ReadSink>,
 }
 
 impl ReadLog {
     fn note(&mut self, key: &[u8]) {
-        if self.overflow || self.keys.iter().any(|k| k.as_slice() == key) {
+        if self.past_bound || self.keys.iter().any(|k| k.as_slice() == key) {
             return;
         }
         if self.keys.len() >= self.max {
-            self.overflow = true;
+            self.past_bound = true;
             self.keys.clear();
             return;
         }
@@ -1443,7 +1443,7 @@ impl<S> Drop for Prefetch<S> {
         if let Some(mut log) = self.reads.take()
             && let Some(sink) = log.sink.take()
         {
-            sink((!log.overflow).then_some(log.keys));
+            sink((!log.past_bound).then_some(log.keys));
         }
     }
 }
@@ -1464,7 +1464,7 @@ impl<S: PolicySnapshot> Prefetch<S> {
         self.reads = Some(ReadLog {
             keys: Vec::new(),
             max,
-            overflow: false,
+            past_bound: false,
             sink: Some(sink),
         });
     }
