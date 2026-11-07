@@ -59,8 +59,9 @@ pub struct Target {
     pub health_probe: HealthProbe,
     /// The cuObject mode's regions (RDMA R4), or `None` for bodies on the connection.
     pub direct: Option<DirectRegions>,
-    /// Called once for each PUT body staged before the op's clock starts (see [`run`]), after the staging: a test
-    /// stands slow staging work in with it. `None` in every run of the `s3-load` binary.
+    /// Called once for each PUT body staged before the op's clock starts (see [`run`]), after a successful staging and
+    /// on the same blocking-pool thread: a test stands slow staging work in with it. `None` in every run of the
+    /// `s3-load` binary.
     pub stage_hook: Option<StageHook>,
 }
 
@@ -650,17 +651,42 @@ pub async fn run(t: Target, cfg: Config) -> Result<Report, String> {
                 } else {
                     k
                 };
-                // the body, staged before the clock (above): never timed in either arm
-                let staged = match (cfg.mode, region.as_deref_mut(), stage_buf.as_deref_mut()) {
-                    (Mode::Put | Mode::Populate, Some(r), _) => {
-                        Some(stage_region(r, cfg.content, cfg.seed, i, cfg.size))
+                // the body, staged before the clock (above): never timed in either arm, and on the blocking pool,
+                // never a runtime thread, so one worker's staging cannot stall another worker's timed op (#1145 M2)
+                let (content, seed, size, hook) =
+                    (cfg.content, cfg.seed, cfg.size, t.stage_hook.clone());
+                let staged = match (cfg.mode, region.take(), stage_buf.take()) {
+                    (Mode::Put | Mode::Populate, Some(mut r), b) => {
+                        let (r, s) = tokio::task::spawn_blocking(move || {
+                            let s = stage_region(r.as_mut(), content, seed, i, size);
+                            if let Some(h) = hook.filter(|_| s.is_ok()) {
+                                h();
+                            }
+                            (r, s)
+                        })
+                        .await
+                        .map_err(|_| "staging panicked")?;
+                        (region, stage_buf) = (Some(r), b);
+                        Some(s)
                     }
-                    (Mode::Put, None, Some(b)) => Some(Ok(stage_body(cfg.content, cfg.seed, i, b))),
-                    _ => None,
+                    (Mode::Put, None, Some(mut b)) => {
+                        let (b, want) = tokio::task::spawn_blocking(move || {
+                            let want = stage_body(content, seed, i, &mut b);
+                            if let Some(h) = hook {
+                                h();
+                            }
+                            (b, want)
+                        })
+                        .await
+                        .map_err(|_| "staging panicked")?;
+                        stage_buf = Some(b);
+                        Some(Ok(want))
+                    }
+                    (_, r, b) => {
+                        (region, stage_buf) = (r, b);
+                        None
+                    }
                 };
-                if let (Some(_), Some(h)) = (&staged, &t.stage_hook) {
-                    h();
-                }
                 let start = Instant::now();
                 let mut keep = false;
                 let outcome = match staged {

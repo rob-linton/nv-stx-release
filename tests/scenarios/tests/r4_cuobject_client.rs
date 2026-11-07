@@ -398,3 +398,37 @@ fn both_arms_stage_a_timed_put_body_before_the_clock() {
         );
     }
 }
+
+/// The XO's M2 ruling on #1145: staging off the clock is not enough if it holds a runtime thread, because then one
+/// worker's staging stalls another worker's timed op (and the stand-in lb on the same runtime). With 8 workers on the
+/// bed's 4 runtime threads and `SLOW` of blocking staging work per body, every timed PUT still answers in under a
+/// third of `SLOW`, in both arms: the staging runs on the blocking pool, never on a runtime thread.
+#[test]
+fn staging_never_holds_a_runtime_thread_at_concurrency_above_the_thread_count() {
+    const SLOW: Duration = Duration::from_millis(300);
+    const WORKERS: usize = 8; // the bed's runtime has 4 worker threads
+    for direct in [true, false] {
+        let mut b = bed(Faults::default());
+        if !direct {
+            b.target.direct = None;
+        }
+        b.target.stage_hook = Some(Arc::new(|| std::thread::sleep(SLOW)));
+        let r =
+            b.rt.block_on(driver::run(
+                b.target.clone(),
+                cfg(Mode::Put, 16, Some(16), WORKERS),
+            ))
+            .unwrap();
+        assert_eq!(
+            (r.total.credited_objects, r.readback_failed),
+            (16, 0),
+            "direct {direct}: {:?}",
+            r.total
+        );
+        let p99 = r.windows[0].p99_ms;
+        assert!(
+            p99 < SLOW.as_secs_f64() * 1e3 / 3.0,
+            "direct {direct}: a timed PUT took {p99} ms at {WORKERS} workers on 4 threads: staging held a runtime thread"
+        );
+    }
+}
