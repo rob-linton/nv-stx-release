@@ -423,6 +423,45 @@ fn nonzero(v: u64, field: &'static str) -> Result<u64> {
     }
 }
 
+/// The largest `PutTarget.content_type`: SEAM-03's stored `ObjectVersion.content_type` bound (field 10, 1 KiB).
+pub const MAX_PUT_CONTENT_TYPE: usize = 1_024;
+/// The largest `PutTarget.user_metadata`, names plus values: SEAM-03's `user_metadata_rule` (2 KiB, SEAM-07
+/// INV-S3-36's 2,048 bytes).
+pub const MAX_PUT_USER_METADATA: usize = 2_048;
+
+/// A PUT's carried metadata is what storage may store and the read path will accept back: a content type of at most
+/// 1 KiB, and names of 1..=2,048 bytes in strictly ascending order (so one encoding, no duplicate) whose names plus
+/// values total at most 2,048 bytes. The lb refuses over-bound metadata before any dispatch; this is the structural
+/// re-check, so a faulty lb cannot make storage store what a GET would refuse.
+fn put_metadata(p: &px::PutTarget) -> Result<()> {
+    bounded(
+        &p.content_type,
+        0,
+        MAX_PUT_CONTENT_TYPE,
+        "target.content_type",
+    )?;
+    let mut total = 0usize;
+    let mut last: Option<&[u8]> = None;
+    for e in &p.user_metadata {
+        bounded(&e.name, 1, MAX_PUT_USER_METADATA, "target.user_metadata")?;
+        if last.is_some_and(|l| l >= e.name.as_slice()) {
+            return Err(ExecError::Malformed {
+                field: "target.user_metadata",
+            });
+        }
+        last = Some(&e.name);
+        total = total
+            .saturating_add(e.name.len())
+            .saturating_add(e.value.len());
+    }
+    if total > MAX_PUT_USER_METADATA {
+        return Err(ExecError::Length {
+            field: "target.user_metadata",
+        });
+    }
+    Ok(())
+}
+
 fn bounded(b: &[u8], min: usize, max: usize, field: &'static str) -> Result<()> {
     if b.len() < min || b.len() > max {
         Err(ExecError::Length { field })
@@ -1067,6 +1106,7 @@ fn validate_target(t: &px::TargetIdentity) -> Result<TargetKind> {
             // SEAM-08 INV-RPC-37: a PUT carries the lb-minted, token-bound generation (16 bytes, not all zeros);
             // absent reads as empty in proto3, so absence is the same refusal and no PUT executes without one
             id(&p.generation, "target.generation")?;
+            put_metadata(p)?;
             Ok(TargetKind::Put)
         }
         Some(px::target_identity::Kind::Delete(t)) => {

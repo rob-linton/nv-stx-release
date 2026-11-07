@@ -3998,6 +3998,9 @@ fn a_put_whose_bucket_hint_no_longer_holds_takes_one_full_attempt() {
 struct PutSeen {
     reads: usize,
     guards: Vec<u8>,
+    /// `PutTarget` fields 5 and 6 as storage received them: the content type, and (name, value) in wire order.
+    content_type: Vec<u8>,
+    user_metadata: Vec<(Vec<u8>, Vec<u8>)>,
 }
 
 /// [`script`], also answering the EXEC service as storage answers a PutObject refused at step 6 (`nv-stx-storage`
@@ -4045,9 +4048,20 @@ fn put_script(
                 {
                     let mut seen = seen.lock().unwrap();
                     let n = seen.len();
+                    let Some(px::target_identity::Kind::Put(t)) =
+                        x.target.as_ref().and_then(|t| t.kind.as_ref())
+                    else {
+                        unreachable!("matched a Put target above")
+                    };
                     seen.push(PutSeen {
                         reads: d.calls(double::READ_POLICY_STATE),
                         guards: x.policy_guards.clone(),
+                        content_type: t.content_type.clone(),
+                        user_metadata: t
+                            .user_metadata
+                            .iter()
+                            .map(|e| (e.name.clone(), e.value.clone()))
+                            .collect(),
                     });
                     let (status, code) = refusals
                         .get(n)
@@ -4258,6 +4272,60 @@ fn a_revoked_credential_is_refused_on_the_next_cached_put_as_an_uncached_lb_refu
         "the cached lb refuses as the uncached lb does"
     );
     assert!(written.is_empty(), "no 100 Continue");
+}
+
+/// `PutTarget` fields 5 and 6 (XO GO, 7 November 2026: the carriage storage's put.admit gate and nv-stx8's store half
+/// read). ALLOW: a PutObject with a Content-Type and two x-amz-meta-* headers (sent out of order, one in mixed case)
+/// reaches storage with the content type and both pairs, prefix stripped, lower case and sorted by name. PRESERVE: a
+/// PUT without them carries neither field. DENY: user metadata over SEAM-07's 2,048 bytes is 400 MetadataTooLarge at
+/// the lb, and storage receives no Dispatch for it.
+#[test]
+fn a_put_carries_its_content_type_and_user_metadata_and_over_bound_metadata_is_never_dispatched() {
+    let with = signed(
+        "PUT",
+        "/own/m",
+        &[
+            ("content-length", "5"),
+            ("expect", "100-continue"),
+            ("content-type", "text/csv"),
+            ("x-amz-meta-zeta", "last"),
+            ("x-amz-meta-Dataset-Id", "ds-1"),
+        ],
+    );
+    let big = "v".repeat(2_048);
+    let over = signed(
+        "PUT",
+        "/own/o",
+        &[
+            ("content-length", "5"),
+            ("expect", "100-continue"),
+            ("x-amz-meta-a", &big),
+        ],
+    );
+    let (a, seen, _, _) = put_through_storage(
+        "p-put-metadata",
+        world(),
+        vec![ENDED, ENDED],
+        1,
+        vec![(0, with), (0, expect_put("plain")), (0, over)],
+    );
+    assert_eq!(a[0].code, err::ERR_UNSUPPORTED, "ALLOW: dispatched");
+    assert_eq!(a[1].code, err::ERR_UNSUPPORTED, "PRESERVE: dispatched");
+    assert_eq!(
+        seen.len(),
+        2,
+        "DENY: the over-bound PUT was never dispatched"
+    );
+    assert_eq!(seen[0].content_type, b"text/csv");
+    assert_eq!(
+        seen[0].user_metadata,
+        vec![
+            (b"dataset-id".to_vec(), b"ds-1".to_vec()),
+            (b"zeta".to_vec(), b"last".to_vec()),
+        ]
+    );
+    assert!(seen[1].content_type.is_empty() && seen[1].user_metadata.is_empty());
+    assert_refused(&a[2], 400, "MetadataTooLarge", "DENY: over 2,048 bytes");
 }
 
 /// D37 item C (b) step 2, bounded and fail-closed re-decision:

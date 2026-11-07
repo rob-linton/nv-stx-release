@@ -116,6 +116,7 @@ fn dispatch(read: bool) -> Dispatch {
             key: b"photos/a b.jpg".to_vec(),
             declared_len: Some(5),
             generation: vec![0x5A; 16],
+            ..PutTarget::default()
         })
     };
     Dispatch {
@@ -532,6 +533,112 @@ fn put_target_generation() {
         );
         assert_eq!(r.status(), RpcStatus::ProtocolViolation, "{what}");
     }
+}
+
+/// `PutTarget` fields 5 and 6, the client's Content-Type and x-amz-meta-* (XO GO, 7 November 2026). PRESERVE: none
+/// carried, a 1,024-byte content type, and ascending names totalling exactly 2,048 bytes all pass; with neither field
+/// set the encoding is byte-identical to a target built without them (zero wire bytes on the bench path). DENY: a
+/// 1,025-byte content type and 2,049 bytes of metadata are `Length`, an empty name `Length`, and unsorted or repeated
+/// names `Malformed`, each `PROTOCOL_VIOLATION`.
+#[test]
+fn put_target_metadata_bounds() {
+    use prost::Message as _;
+    fn put_with(content_type: Vec<u8>, md: &[(&[u8], &[u8])]) -> Envelope {
+        let mut e = put();
+        match dmut(&mut e).target.as_mut().and_then(|t| t.kind.as_mut()) {
+            Some(target_identity::Kind::Put(p)) => {
+                p.content_type = content_type;
+                p.user_metadata = md
+                    .iter()
+                    .map(|(n, v)| UserMetadataEntry {
+                        name: n.to_vec(),
+                        value: v.to_vec(),
+                    })
+                    .collect();
+            }
+            _ => panic!("the test dispatch carries a Put target"),
+        }
+        e
+    }
+    let big = vec![b'v'; 2_048 - 2];
+    for (what, e) in [
+        ("none", put_with(vec![], &[])),
+        ("1,024-byte content type", put_with(vec![b'a'; 1_024], &[])),
+        (
+            "two ascending names",
+            put_with(b"text/csv".to_vec(), &[(b"a", b"1"), (b"b", b"")]),
+        ),
+        ("2,048 bytes in all", put_with(vec![], &[(b"aa", &big)])),
+    ] {
+        assert!(
+            matches!(
+                validate_envelope(&e, negotiated()),
+                Ok(ExecRequest::Dispatch(_, TargetKind::Put))
+            ),
+            "{what}"
+        );
+    }
+    let over = vec![b'v'; 2_048 - 1];
+    for (what, e, want) in [
+        (
+            "1,025-byte content type",
+            put_with(vec![b'a'; 1_025], &[]),
+            ExecError::Length {
+                field: "target.content_type",
+            },
+        ),
+        (
+            "2,049 bytes in all",
+            put_with(vec![], &[(b"aa", &over)]),
+            ExecError::Length {
+                field: "target.user_metadata",
+            },
+        ),
+        (
+            "empty name",
+            put_with(vec![], &[(b"", b"x")]),
+            ExecError::Length {
+                field: "target.user_metadata",
+            },
+        ),
+        (
+            "descending names",
+            put_with(vec![], &[(b"b", b"1"), (b"a", b"2")]),
+            ExecError::Malformed {
+                field: "target.user_metadata",
+            },
+        ),
+        (
+            "a repeated name",
+            put_with(vec![], &[(b"a", b"1"), (b"a", b"2")]),
+            ExecError::Malformed {
+                field: "target.user_metadata",
+            },
+        ),
+    ] {
+        let r = validate_envelope(&e, negotiated()).expect_err(what);
+        assert_eq!(r, want, "{what}");
+        assert_eq!(r.status(), RpcStatus::ProtocolViolation, "{what}");
+    }
+    // the bench path: a PUT that carries neither field encodes exactly as one built before fields 5 and 6 existed
+    let without = PutTarget {
+        bucket: vec![0x66; 16],
+        key: b"k".to_vec(),
+        declared_len: Some(65_536),
+        generation: vec![0x5A; 16],
+        ..PutTarget::default()
+    };
+    let mut expected = Vec::new();
+    for (tag, bytes) in [(0x0A, &without.bucket), (0x12, &without.key)] {
+        expected.push(tag);
+        expected.push(u8::try_from(bytes.len()).unwrap());
+        expected.extend_from_slice(bytes);
+    }
+    expected.extend_from_slice(&[0x18, 0x80, 0x80, 0x04]); // field 3, varint 65,536
+    expected.push(0x22);
+    expected.push(16);
+    expected.extend_from_slice(&without.generation);
+    assert_eq!(without.encode_to_vec(), expected);
 }
 
 /// PILOT (XO ruling R2, 6 November 2026): the unary key DELETE is `TargetIdentity` field 3. PRESERVE: a resolved

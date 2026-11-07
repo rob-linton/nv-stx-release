@@ -143,6 +143,39 @@ impl ExecSlot {
     }
 }
 
+/// A PUT's `Content-Type` and `x-amz-meta-*`, carried in `PutTarget` fields 5 and 6 so storage can gate and store
+/// them. Empty fields cost zero wire bytes, so a PUT without metadata dispatches exactly as before.
+#[derive(Default)]
+pub(crate) struct PutMetadata {
+    content_type: Vec<u8>,
+    user_metadata: Vec<px::UserMetadataEntry>,
+}
+
+impl PutMetadata {
+    /// From CP-021's parse (SEAM-07 `PutArgs`). CP-021 has already bounded both and refused over-bound metadata
+    /// (`S3_METADATA_TOO_LARGE`) and a repeated name before any dispatch; the entries are sorted by name bytes here, so
+    /// the wire has one encoding and storage stores them in a deterministic order.
+    pub(crate) fn from_args(p: &nv_stx_s3::op::PutArgs) -> PutMetadata {
+        let mut user_metadata: Vec<px::UserMetadataEntry> = p
+            .user_metadata
+            .iter()
+            .map(|(n, v)| px::UserMetadataEntry {
+                name: n.as_bytes().to_vec(),
+                value: v.as_bytes().to_vec(),
+            })
+            .collect();
+        user_metadata.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+        PutMetadata {
+            content_type: p
+                .content_type
+                .as_ref()
+                .map(|c| c.as_bytes().to_vec())
+                .unwrap_or_default(),
+            user_metadata,
+        }
+    }
+}
+
 /// A session's exec slot, held by one operation until it drops. Each step the operation makes, and its release, is
 /// progress for the relays waiting behind it ([`ExecSlot::take`]).
 pub(crate) struct Slot {
@@ -894,6 +927,8 @@ impl ExecClient {
 
     /// Starts a single-shot PUT of `declared_len` bytes at the lb-minted `generation`: reserve, dispatch, `Accepted`.
     /// The returned [`PutStream`] takes the body.
+    // each argument is one PutTarget field or one stream input; a builder would only rename them
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn begin_put(
         &self,
         h: &MetaHeader,
@@ -902,6 +937,7 @@ impl ExecClient {
         key: Vec<u8>,
         declared_len: u64,
         generation: [u8; 16],
+        metadata: PutMetadata,
     ) -> Result<PutStream, ExecFail> {
         let target = px::target_identity::Kind::Put(px::PutTarget {
             bucket,
@@ -909,6 +945,8 @@ impl ExecClient {
             declared_len: Some(declared_len),
             // SEAM-08 INV-RPC-37: the lb-minted write generation the capability binds
             generation: generation.to_vec(),
+            content_type: metadata.content_type,
+            user_metadata: metadata.user_metadata,
         });
         self.begin_stream(
             h,
