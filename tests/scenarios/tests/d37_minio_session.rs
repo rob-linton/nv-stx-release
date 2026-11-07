@@ -2911,6 +2911,22 @@ fn credit_bytes_takes_the_prorated_figure_and_checks_the_counters_against_every_
             assert!(rows.is_empty(), "{s}");
         }
     }
+    // DENY: the prorated figure is checked too (the XO, 8 November 2026): 6 ops verified at c1 leave at most one op's
+    // bytes outside the window, so 2 ops prorated (4 outside) or 7 (more inside than verified) is no result
+    for prorated in [2, 7] {
+        let b = Bed::new(
+            &format!("credit-proration-{prorated}"),
+            json!({"s3load": true, "config": {"tiers": tier(Some("bytes"))},
+                   "modes": {"s3load_bytes": true, "s3load_prorated": prorated}}),
+        );
+        let o = b.run();
+        assert_eq!(o.status.code(), Some(0), "{prorated}: {}", text(&o));
+        let w = steps(&b.ledger(), "window");
+        assert_eq!(w.len(), 2, "{prorated}: {w:?}");
+        for x in &w {
+            assert_eq!(x["verdict"], "nodata-proration", "{prorated}: {x}");
+        }
+    }
     // DENY: crediting by bytes is s3-load's, and `credit` takes two values only
     let warp = json!({"client": "warp"});
     for (tag, credit, extra, key) in [
