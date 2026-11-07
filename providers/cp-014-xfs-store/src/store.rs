@@ -111,6 +111,11 @@ pub const FANOUT_MAX_PAYLOAD: usize = 1 << 20;
 /// The most lanes per key [`XfsStore::with_small_record_lanes`] takes.
 pub const MAX_SMALL_RECORD_LANES: u8 = 8;
 
+/// D36 (XO ruling, 7 Nov 2026; booking #46: +7 % obj/s and −33 % p99 over 2 lanes at 64 KiB PUT c32 on EC2 gp3): the
+/// lanes per key a pool opened by [`crate::lifecycle::XfsLifecycle`] fans small-record batches over, unless configured.
+/// `XfsStore::new` alone keeps 1.
+pub const DEFAULT_SMALL_RECORD_LANES: u8 = 4;
+
 /// (0.14) A segment this store opened for a stream: the only segments `release_stream` may reclaim.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct StreamSegment {
