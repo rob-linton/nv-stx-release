@@ -21,6 +21,13 @@ rustix = { workspace = true, features = ["net"] }
 # replaces the former Cargo feature `mint`, which feature unification gave to every crate in a graph with the kernel.
 nv-stx-buffer-seal = { workspace = true }
 
+# Operator q44 R-E (7 Nov 2026; SEAM-09 TL-01 local): `local_ipc::relay`, the lb-owned GET relay pool, and its shared
+# mapping in `buffer::raw` (rustix `mm`: mmap and munmap, the module's only unsafe; `fs` is on through the workspace
+# pin: memfd_create, ftruncate, seals, fstat). Off by default; nv-stx-lb and nv-stx-storage enable it, and a session
+# binds a pool only when both sides negotiated SEAM-08 feature bit 19 `transport.local-relay`.
+[features]
+ipc-relay = ["rustix/mm"]
+
 # WP-M0-13 (design note D3, D5): test-only. crc32c is the independent reference CRC-32C the tests check the product
 # `Crc32c` (nv-stx-format, SEAM-04 OD-PF-02) against (crc32c stays test-only in dependency-policy.toml), and rustix `net` for
 # the probe's SOCK_SEQPACKET/SOCK_STREAM sockets and SO_PEERCRED (safe wrappers; the library's one socket module is

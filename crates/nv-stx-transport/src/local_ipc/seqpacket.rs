@@ -7,14 +7,16 @@
 //! A packet that does not fit the caller's buffer is refused (`SeqpacketError::Truncated`), never cut short: the
 //! kernel would otherwise drop the rest of the packet silently.
 
-use std::io::IoSlice;
+use std::io::{IoSlice, IoSliceMut};
+use std::mem::MaybeUninit;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
 use rustix::net::{
-    AddressFamily, RecvFlags, SendAncillaryBuffer, SendFlags, SocketAddrUnix, SocketFlags,
-    SocketType, accept_with, bind, connect as connect_fd, listen, recv, send, sendmsg, socket_with,
+    AddressFamily, RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags,
+    SendAncillaryBuffer, SendAncillaryMessage, SendFlags, SocketAddrUnix, SocketFlags, SocketType,
+    accept_with, bind, connect as connect_fd, listen, recv, recvmsg, send, sendmsg, socket_with,
     sockopt,
 };
 
@@ -112,7 +114,7 @@ impl SeqpacketSocket {
     /// packet, so a caller sends a frame whose payload stays in its own buffer, with no userspace copy into a packet
     /// buffer. The packet is all of `parts` in order, or nothing; an empty total is refused as by [`Self::send`].
     pub fn send_vectored(&self, parts: &[IoSlice<'_>]) -> Result<(), SeqpacketError> {
-        match self.sendmsg_whole(parts, SendFlags::NOSIGNAL)? {
+        match self.sendmsg_whole(parts, None, SendFlags::NOSIGNAL)? {
             true => Ok(()),
             // without MSG_DONTWAIT a full socket blocks (or times out as an `Io` error), so this is not reached
             false => Err(SeqpacketError::Io(std::io::ErrorKind::WouldBlock.into())),
@@ -122,13 +124,37 @@ impl SeqpacketSocket {
     /// [`Self::try_send`] of one packet gathered from `parts`: `Ok(true)` when it was sent whole, `Ok(false)` when the
     /// socket has no room for it now and nothing was sent.
     pub fn try_send_vectored(&self, parts: &[IoSlice<'_>]) -> Result<bool, SeqpacketError> {
-        self.sendmsg_whole(parts, SendFlags::NOSIGNAL | SendFlags::DONTWAIT)
+        self.sendmsg_whole(parts, None, SendFlags::NOSIGNAL | SendFlags::DONTWAIT)
     }
 
-    /// One `sendmsg` of `parts` as one packet: `Ok(false)` on `EAGAIN`, an error for an empty total or a short send.
+    /// [`Self::send_vectored`] with `fd` passed alongside the packet (`SCM_RIGHTS`; SEAM-09 §3.13 "Loans"): the
+    /// receiver gets its own descriptor for the same file with this packet and no other ([`Self::recv_with_fd`]).
+    pub fn send_vectored_with_fd(
+        &self,
+        parts: &[IoSlice<'_>],
+        fd: BorrowedFd<'_>,
+    ) -> Result<(), SeqpacketError> {
+        match self.sendmsg_whole(parts, Some(fd), SendFlags::NOSIGNAL)? {
+            true => Ok(()),
+            false => Err(SeqpacketError::Io(std::io::ErrorKind::WouldBlock.into())),
+        }
+    }
+
+    /// [`Self::try_send_vectored`] with `fd` passed alongside the packet, as [`Self::send_vectored_with_fd`].
+    pub fn try_send_vectored_with_fd(
+        &self,
+        parts: &[IoSlice<'_>],
+        fd: BorrowedFd<'_>,
+    ) -> Result<bool, SeqpacketError> {
+        self.sendmsg_whole(parts, Some(fd), SendFlags::NOSIGNAL | SendFlags::DONTWAIT)
+    }
+
+    /// One `sendmsg` of `parts` as one packet, with `fd` as its `SCM_RIGHTS` when given: `Ok(false)` on `EAGAIN`, an
+    /// error for an empty total or a short send.
     fn sendmsg_whole(
         &self,
         parts: &[IoSlice<'_>],
+        fd: Option<BorrowedFd<'_>>,
         flags: SendFlags,
     ) -> Result<bool, SeqpacketError> {
         let total = parts
@@ -146,7 +172,17 @@ impl SeqpacketSocket {
                 "seqpacket: an empty packet reads as a close",
             )));
         }
-        match sendmsg(&self.0, parts, &mut SendAncillaryBuffer::default(), flags) {
+        let fds = fd.map(|f| [f]);
+        let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+        let mut control = SendAncillaryBuffer::new(&mut space);
+        if let Some(fds) = &fds
+            && !control.push(SendAncillaryMessage::ScmRights(fds))
+        {
+            return Err(SeqpacketError::Io(std::io::Error::other(
+                "seqpacket: no room for the descriptor",
+            )));
+        }
+        match sendmsg(&self.0, parts, &mut control, flags) {
             Ok(n) if n == total => Ok(true),
             Ok(_) => Err(SeqpacketError::Io(std::io::Error::new(
                 std::io::ErrorKind::WriteZero,
@@ -174,6 +210,51 @@ impl SeqpacketSocket {
             return Err(SeqpacketError::Closed);
         }
         Ok(got)
+    }
+
+    /// [`Self::recv`] that also takes the descriptor passed with the packet, if any (`SCM_RIGHTS`, received
+    /// close-on-exec; SEAM-09 §3.13 "Loans"). A packet that carried more than one descriptor (`MSG_CTRUNC`: they did not
+    /// fit) is refused as `InvalidData` after the ones received are closed, as is a non-descriptor control message.
+    pub fn recv_with_fd(&self, buf: &mut [u8]) -> Result<(usize, Option<OwnedFd>), SeqpacketError> {
+        let cap = buf.len();
+        let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+        let mut control = RecvAncillaryBuffer::new(&mut space);
+        let got = recvmsg(
+            &self.0,
+            &mut [IoSliceMut::new(buf)],
+            &mut control,
+            RecvFlags::TRUNC | RecvFlags::CMSG_CLOEXEC,
+        )?;
+        let mut fd = None;
+        let mut extra = false;
+        for m in control.drain() {
+            match m {
+                RecvAncillaryMessage::ScmRights(fds) => {
+                    for f in fds {
+                        if fd.is_none() {
+                            fd = Some(f);
+                        } else {
+                            // dropped, so closed
+                            extra = true;
+                        }
+                    }
+                }
+                _ => extra = true,
+            }
+        }
+        if extra || got.flags.contains(ReturnFlags::CTRUNC) {
+            return Err(SeqpacketError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "seqpacket: a packet's control data is not one descriptor",
+            )));
+        }
+        if got.bytes > cap {
+            return Err(SeqpacketError::Truncated { len: got.bytes });
+        }
+        if got.bytes == 0 {
+            return Err(SeqpacketError::Closed);
+        }
+        Ok((got.bytes, fd))
     }
 
     /// The kernel's `SO_PEERCRED` view of the peer (SEAM-08 §3.7, SEAM-09 OD-TR-05).
