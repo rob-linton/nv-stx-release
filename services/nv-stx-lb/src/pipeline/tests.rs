@@ -5164,6 +5164,192 @@ fn delete_objects_body_refusals_come_before_any_decision() {
     );
 }
 
+/// [`script`], also answering the EXEC service as storage answers a key DELETE (`nv-stx-storage` `exec/serve.rs`):
+/// `ReserveCredits` gets SEAM-08's golden `response-credit-grant`, and a `Dispatch` whose target is a `DeleteTarget`
+/// gets, after `delay` (slept on the acceptor's thread, as a worker's commit takes time), an OK `Completed` holding
+/// `Committed` for the dispatched generation (no public version, no ETag, storage's own commit) with `AuditEvidence {
+/// required: false }`. Each deleted key is recorded in `deleted`; any other EXEC request is refused `ERR_UNSUPPORTED`.
+/// META requests go to the double.
+fn delete_script(
+    s: &StorageId,
+    d: &Arc<Double>,
+    delay: Duration,
+    deleted: Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
+) -> Script {
+    use nv_stx_rpc::proto::{self, exec as px};
+    use prost::Message as _;
+    let d = Arc::clone(d);
+    let mut sc = Script::meta(s, Vec::new());
+    sc.policy_state = true;
+    sc.responder = Some(Arc::new(
+        move |m: &crate::session::tests::acceptor::MetaSeen, _| {
+            let e = proto::Envelope::decode(m.envelope.as_slice()).expect("harness: an Envelope");
+            if e.service != nv_stx_rpc::exec::service::EXEC {
+                d.record_envelope(&m.request_id, &m.trace);
+                return d.respond(m.method, &m.namespace, &m.body);
+            }
+            let target = match &e.body {
+                Some(proto::envelope::Body::Dispatch(x)) => {
+                    x.target.as_ref().and_then(|t| t.kind.clone())
+                }
+                _ => None,
+            };
+            match (&e.body, target) {
+                (Some(proto::envelope::Body::ReserveCredits(_)), _) => {
+                    crate::session::tests::acceptor::golden_exec("response-credit-grant")
+                }
+                (_, Some(px::target_identity::Kind::Delete(t))) => {
+                    std::thread::sleep(delay);
+                    deleted.lock().unwrap().push(t.key.clone());
+                    proto::ResponseEnvelope {
+                        status: nv_stx_rpc::status::RpcStatus::Ok.to_wire(),
+                        error: None,
+                        required: None,
+                        body: Some(proto::response_envelope::Body::Completed(px::Completed {
+                            outcome: Some(px::Outcome {
+                                kind: Some(px::outcome::Kind::Committed(px::CommittedOutcome {
+                                    internal_generation: t.generation,
+                                    public_version_id: Vec::new(),
+                                    etag: Vec::new(),
+                                    commit_id: vec![0x7D; 16],
+                                })),
+                            }),
+                            audit: Some(px::AuditEvidence {
+                                required: false,
+                                persisted: Vec::new(),
+                            }),
+                        })),
+                    }
+                    .encode_to_vec()
+                }
+                _ => proto::ResponseEnvelope {
+                    status: nv_stx_rpc::status::RpcStatus::Failed.to_wire(),
+                    error: Some(
+                        NvStxError::builder(err::ERR_UNSUPPORTED)
+                            .build()
+                            .to_status()
+                            .into(),
+                    ),
+                    required: None,
+                    body: None,
+                }
+                .encode_to_vec(),
+            }
+        },
+    ));
+    sc
+}
+
+/// The defect (warp's 1,000-key cleanup on the card, 7 November 2026): DeleteObjects ran every entry under the
+/// request's one deadline, so a large batch spent it part way through and its tail keys failed
+/// (`ERR_DEADLINE_TOO_SHORT`, `ERR_DEADLINE_EXCEEDED`), leaving those objects behind. Each entry has its own budget:
+/// the budget the request had left when the batch started, counted from the entry's start, as if each key were its
+/// own `DELETE`.
+/// The owner's 1,000-key DeleteObjects runs through the pipeline over a real session with an EXEC pool. Every key
+/// resolves to a released version, and storage answers each key's `Dispatch` after 3 ms, so the batch takes at least
+/// 3 s against a 1 s request deadline.
+/// ALLOW: `200`, a `DeleteResult` of 1,000 `<Deleted>` entries in document order and no `<Error>`, and storage
+/// received exactly one delete `Dispatch` per key, each key once.
+#[test]
+fn delete_objects_of_1000_keys_deletes_every_key_each_under_its_own_budget() {
+    const KEYS: usize = 1000;
+    const DELAY: Duration = Duration::from_millis(3);
+    const DEADLINE: Duration = Duration::from_millis(1000);
+    // Python: base64.b64encode(hashlib.md5(body).digest()) over the body built here
+    const MD5: &str = "TqEveoONs5Lcx1Oir9s+nw==";
+    let keys: Vec<String> = (0..KEYS).map(|i| format!("k{i:04}")).collect();
+    let mut body = b"<Delete>".to_vec();
+    for k in &keys {
+        body.extend_from_slice(format!("<Object><Key>{k}</Key></Object>").as_bytes());
+    }
+    body.extend_from_slice(b"</Delete>");
+    assert_eq!(
+        body.len(),
+        33_017,
+        "harness: the body the MD5 was computed over"
+    );
+    assert!(
+        DELAY * u32::try_from(KEYS).unwrap() >= DEADLINE * 5 / 2,
+        "harness: the batch outlasts one request deadline"
+    );
+    let head = delete_objects("own", OWNER_KEY, SECRET, &body, MD5);
+    let d = Arc::new(world().serving_plan());
+    let deleted: Arc<std::sync::Mutex<Vec<Vec<u8>>>> = Arc::default();
+    let (c, storage) = case("p-dobj-1000");
+    let sc = delete_script(&storage, &d, DELAY, Arc::clone(&deleted));
+    let started = Instant::now();
+    let (a, held, _) =
+        crate::session::tests::with_exec_streams(&c, storage, sc, async move |client, peer| {
+            let mut p = pipeline(directory(NAME), true, client.clone());
+            p.exec = super::exec::ExecPool::new(vec![super::exec::ExecClient::new(client, peer)]);
+            assert!(p.exec.is_some(), "harness: an EXEC pool");
+            let mut conn = tokio::io::join(&body[..], Vec::new());
+            let deadline = Deadline::after(Instant::now(), DEADLINE);
+            Box::pin(p.answer(&facts(NAME), &head, mint(), deadline, false, &mut conn)).await
+        });
+    let took = started.elapsed();
+    assert_eq!(held, crate::session::Held::Stopped, "the session stayed up");
+    assert_eq!(
+        (a.response.status, a.stage, a.op),
+        (200, Stage::Served, Some(S3OperationId::DeleteObjects)),
+        "the owner's DeleteObjects: got {:?} {}",
+        a.code.name(),
+        s3_code(&a)
+    );
+    let doc = String::from_utf8(a.response.body.clone()).unwrap();
+    let errors: Vec<&str> = doc.split("<Error>").skip(1).collect();
+    // each refusal's (S3 code, message): the message is the nv-stx code's registered text, so it names the cause
+    let mut codes: Vec<((String, String), usize)> = Vec::new();
+    for e in &errors {
+        let field = |tag: &str| {
+            e.split_once(&format!("<{tag}>"))
+                .and_then(|(_, r)| r.split_once(&format!("</{tag}>")))
+                .map(|(c, _)| c.to_owned())
+                .unwrap_or_default()
+        };
+        let code = (field("Code"), field("Message"));
+        match codes.iter_mut().find(|(c, _)| *c == code) {
+            Some((_, n)) => *n += 1,
+            None => codes.push((code, 1)),
+        }
+    }
+    assert!(
+        errors.is_empty(),
+        "every key deleted: {} of {KEYS} entries are <Error> (codes {codes:?}; first {:?})",
+        errors.len(),
+        errors
+            .first()
+            .map(|e| e.split_once("</Key>").map_or(*e, |(k, _)| k))
+    );
+    let listed: Vec<&str> = doc
+        .split("<Deleted><Key>")
+        .skip(1)
+        .filter_map(|r| r.split_once("</Key></Deleted>").map(|(k, _)| k))
+        .collect();
+    assert_eq!(
+        listed,
+        keys.iter().map(String::as_str).collect::<Vec<_>>(),
+        "1,000 <Deleted> entries, in document order"
+    );
+    let deleted = deleted.lock().unwrap();
+    assert_eq!(deleted.len(), KEYS, "one delete Dispatch per key");
+    let mut distinct = deleted.clone();
+    distinct.sort();
+    distinct.dedup();
+    assert_eq!(
+        distinct,
+        keys.iter()
+            .map(|k| k.as_bytes().to_vec())
+            .collect::<Vec<_>>(),
+        "each key dispatched once"
+    );
+    // checked last, so a run of the shared-deadline defect reports its failed keys first
+    assert!(
+        took >= DEADLINE * 5 / 2,
+        "harness: the batch outlasts the request's deadline, took {took:?}"
+    );
+}
+
 fn resolve_calls(d: &Double) -> usize {
     d.seen
         .lock()

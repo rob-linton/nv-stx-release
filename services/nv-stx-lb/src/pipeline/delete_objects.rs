@@ -14,8 +14,16 @@
 //!    NoSuchBucket`, as for any request on that bucket, never a `200` listing a refusal per key. After that, a key's
 //!    refusal is its `<Error>` entry; the request is not atomic (§3.14).
 //! 4. CP-021 renders `200` with the `DeleteResult` document, `Quiet` honoured.
+//!
+//! Each entry has its own deadline: the budget the request had left when its first entry started, counted again from
+//! the entry's start, as if each key were its own `DELETE` request. One shared deadline ran out part way through a
+//! large batch: on the card, a 1,000-key cleanup by warp answered its tail keys `ERR_DEADLINE_TOO_SHORT` and left those
+//! objects behind (nv-stx2's t5-put run, 7 November 2026).
 
 use nv_stx_cp_021_s3::delete::{self, DeleteArgs, KeyOutcome};
+use std::time::{Duration, Instant};
+
+use nv_stx_errors::Deadline;
 use nv_stx_errors::{ErrorCode, dep, err};
 use nv_stx_kernel::authority::AuthenticatedNamespaceAuthority;
 use nv_stx_locks::time::MonotonicClock;
@@ -96,8 +104,17 @@ impl<C: MonotonicClock> Pipeline<C> {
         let exec = picked.as_deref();
         let mut gated = false;
         let mut errors: Vec<Option<S3Error>> = Vec::with_capacity(doc.keys.len());
+        // SEAM-20 INV-ERR-19: each entry forwards its own budget, never the batch's remainder
+        let entry_budget = b
+            .header
+            .deadline
+            .remaining(Instant::now())
+            .unwrap_or(Duration::ZERO);
         for key in &doc.keys {
-            match self.delete_entry(&b, bucket, key, exec, body).await {
+            match self
+                .delete_entry(&b, bucket, key, exec, entry_budget, body)
+                .await
+            {
                 Ok(()) => {
                     gated = true;
                     errors.push(None);
@@ -145,6 +162,7 @@ impl<C: MonotonicClock> Pipeline<C> {
         bucket: &[u8],
         key: &[u8],
         exec: Option<&ExecClient>,
+        budget: Duration,
         body: &mut R,
     ) -> Result<(), Failed> {
         // SEAM-02 INV-DM-24: kernel-minted and random; an entropy failure is an error, never a substitute
@@ -153,6 +171,7 @@ impl<C: MonotonicClock> Pipeline<C> {
                 .map_err(|_| Failed::Decision(internal("an entry's request id")))?;
         let header = MetaHeader {
             request_id,
+            deadline: Deadline::after(Instant::now(), budget),
             ..b.header.clone()
         };
         tracing::debug!(entry = %request_id.to_text(), "s3: a DeleteObjects entry");
