@@ -2148,8 +2148,11 @@ class T:
     def run(self, h, argv, timeout=0, env=None):
         a = [str(x) for x in argv]; self.calls.append(a)
         if a[:2] == ['sh', '-c'] and 'MemTotal' in a[2]: return 0, 'MemTotal: 1048576 kB', ''
-        if a[:2] == ['sh', '-c'] and 'nv-stx-d35' in a[2]:  # the D35 idle hold check: HOLD_RC is this case's
-            return HOLD_RC, '', ''
+        if a[:2] == ['sh', '-c'] and 'nv-stx-d35' in a[2]:  # the D35 idle hold: HOLD_RC != 0 = the dir is not ours
+            if HOLD_RC: return HOLD_RC, '', ''
+            if 'touch' in a[2]: self.held = True  # written again in the bed user's directory
+            return (0 if getattr(self, 'held', True) else 1), '', ''  # cloud-init wrote it at boot
+        if a == ['rm', '-f', t1_bed_run.D35_HOLD]: self.held = False; return 0, '', ''  # closing removes it
         if a[:1] == ['findmnt']:  # the data drive's mount: MOUNT is this case's findmnt answer
             return (0, MOUNT + '\n', '') if MOUNT else (1, '', '')
         if a[:1] == ['cat'] and a[1].endswith('minio.pid'): return 0, '4242\n', ''
@@ -2315,6 +2318,17 @@ for case, mount in (('nomount', ''), ('wrongfs', '/dev/nvme1n1 ext4'), ('mounted
     out[case] = {{'rc': pre.get('rc'), 'note': pre.get('note') or '', 'puts': len(t.puts),
                   'logs': sorted(a[3] for a in t.calls if a[:1] == ['cp'] and 'cloud-init' in a[2] + a[3]
                                  or a[:1] == ['cp'] and 't1-bed-prep' in a[2])}}
+    if case == 'mounted':  # a second try on the same instances: closing removed the hold, the next preflight passes
+        for h in ('s', 'c'):
+            t.run(h, ['rm', '-f', t1_bed_run.D35_HOLD])
+        c2 = cfg('retry', ssm_tool=ok_stub, minio_creds_ssm_name='/nottracked/t1-test/retry/minio-session',
+                 profile='bed', sg_rule_5201=c['sg_rule_5201'], aws_action_log=os.path.join(D, 'retry-aws.log'),
+                 data_devices=['/dev/nvme1n1'])
+        c2['hosts'] = c['hosts']
+        t.puts = []; s2 = t1_bed.Session('bed', c2, transport=t); r2 = t1_bed_run.Run(s2)
+        r2.preflight()
+        pre2 = [e for e in s2.ledger if e['step'] == 'preflight'][0]
+        out['retry'] = {{'note': pre2.get('note') or '', 'puts': len(t.puts), 'held': t.held}}
 MOUNT = ''
 # no session runs sudo: no code line of the driver names it, and the README gives no sudo step
 src = open(t1_bed_run.__file__).read().splitlines()
@@ -2540,8 +2554,10 @@ print(json.dumps(out))
     );
     // the D35 idle hold (T1-37 r2's storage host powered itself off mid-PUT): written on both hosts by a bed
     // preflight, and a hold that cannot be written stops a paid preflight before anything is copied to a host
-    // the hold is cloud-init's (XO ruling, 7 November 2026: no session runs sudo): preflight checks it on both hosts
-    let hold = "test -f /run/nv-stx-d35/hold && test -O /run/nv-stx-d35";
+    // the hold directory is cloud-init's (XO ruling, 7 November 2026: no session runs sudo): preflight writes the
+    // hold in it on both hosts, without sudo
+    let hold =
+        "test -O /run/nv-stx-d35 && touch /run/nv-stx-d35/hold && test -f /run/nv-stx-d35/hold";
     assert_eq!(
         sink["hold"],
         json!([["sh", "-c", hold], ["sh", "-c", hold]]),
@@ -2568,6 +2584,15 @@ print(json.dumps(out))
         !ok["note"].as_str().unwrap().contains("the data drive")
             && ok["puts"].as_u64().unwrap() > 0,
         "a mounted drive passes on to the copies: {r}"
+    );
+    // a second try on the same instances (pilot review HIGH): closing removed the hold, the next preflight writes it
+    // again and passes on to the copies
+    let retry = &r["retry"];
+    assert!(
+        !retry["note"].as_str().unwrap().contains("D35 idle hold")
+            && retry["puts"].as_u64().unwrap() > 0
+            && retry["held"] == true,
+        "a second preflight after closing passes: {r}"
     );
     // cloud-init's logs from both hosts into the outbox
     let logs: Vec<String> = ok["logs"]
