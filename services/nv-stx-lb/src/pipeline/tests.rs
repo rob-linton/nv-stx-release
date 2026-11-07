@@ -327,6 +327,81 @@ fn answers_probed(
     (out, d, probed)
 }
 
+/// One answer to `head` on a connection whose read side is `rd` (the body the client sends), with how long it took and
+/// how many body bytes the pipeline read.
+fn answer_reading<R: tokio::io::AsyncBufRead + Unpin + Send + 'static>(
+    tag: &str,
+    head: Vec<u8>,
+    rd: R,
+) -> (Answer, Duration, u64) {
+    let d = Arc::new(world());
+    let (c, storage) = case(tag);
+    let sc = script(&storage, &d);
+    let (out, _, _) = with_streams(&c, storage, sc, async move |client| {
+        let p = pipeline(directory(NAME), true, client);
+        let mut conn = tokio::io::join(rd, Vec::new());
+        let deadline = Deadline::after(Instant::now(), Duration::from_secs(5));
+        let t = Instant::now();
+        let a = Box::pin(p.answer(&facts(NAME), &head, mint(), deadline, false, &mut conn)).await;
+        let took = t.elapsed();
+        let (rd, _) = conn.into_inner();
+        (a, took, rd)
+    });
+    let (a, took, mut rd) = out;
+    // what is left on the read side was not read by the pipeline
+    let left = {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            use tokio::io::AsyncReadExt as _;
+            let mut rest = Vec::new();
+            let _ =
+                tokio::time::timeout(Duration::from_millis(50), rd.read_to_end(&mut rest)).await;
+            rest.len() as u64
+        })
+    };
+    (a, took, left)
+}
+
+/// T1-37 r5: 8 of a 64 MiB PUT c32 run's requests ended at the client with "Broken pipe (os error 32)": the lb answered
+/// a PUT before reading its body and closed over the unread bytes (its close drains only 256 KiB), so the kernel reset
+/// the client mid-send and the answer was lost. PRESERVE: a PUT answered before its body (authorized, never accepted:
+/// the not-ready 503) whose client sends the whole 1 MiB body has it read and discarded before the answer, and keeps
+/// the connection. DENY: a client that sends nothing (waiting for a 100 that never comes) is not waited for past the
+/// idle bound, and its connection closes.
+#[test]
+fn a_put_answered_before_its_body_drains_it_and_keeps_the_connection() {
+    const BODY: usize = 1 << 20;
+    let head = signed("PUT", "/own/k", &[("content-length", "1048576")]);
+    let (a, _, left) = answer_reading(
+        "p-drain-sent",
+        head.clone(),
+        std::io::Cursor::new(vec![0x5Au8; BODY]),
+    );
+    assert_eq!(a.stage, Stage::Authorized, "authorized");
+    assert_eq!(a.response.status, 503, "and never accepted");
+    assert_eq!(
+        left, 0,
+        "PRESERVE: the whole body was read before the answer"
+    );
+    assert!(
+        a.keep_alive,
+        "PRESERVE: a body read to its end keeps the connection"
+    );
+    // a client that never sends its body: a duplex whose write half is held open and never written
+    let (rd, held) = tokio::io::duplex(64);
+    let (a, took, _) = answer_reading("p-drain-silent", head, tokio::io::BufReader::new(rd));
+    drop(held);
+    assert_eq!(a.response.status, 503);
+    assert!(!a.keep_alive, "DENY: an unsent body closes the connection");
+    assert!(
+        took < Duration::from_secs(2),
+        "DENY: a silent client is not waited for past the idle bound: {took:?}"
+    );
+}
+
 /// [`one`], with what the pipeline's probe saw.
 fn one_probed(tag: &str, d: Double, head: Vec<u8>) -> (Answer, Arc<Double>, Probed) {
     let (mut a, d, p) = answers_probed(tag, d, directory(NAME), true, vec![(NAME, head)]);

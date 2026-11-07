@@ -151,6 +151,35 @@ pub(crate) const SERVED: [S3OperationId; 27] = [
 
 /// The document a bucket with no policy record answers GetBucketPolicy with: CP-019's owner-only document (its
 /// `bucket_admin::OWNER_ONLY_POLICY`, which every created bucket gets), never an invented one.
+/// An answered request's unread body is read and discarded while bytes keep arriving: at most this long between two
+/// reads ...
+const UNREAD_BODY_IDLE: core::time::Duration = core::time::Duration::from_millis(200);
+/// ... and at most this long in all (the response write's own bound, `serve::gate::Limits::respond`).
+const UNREAD_BODY_TOTAL: core::time::Duration = core::time::Duration::from_secs(10);
+
+/// Reads and discards up to `left` body bytes before the answer goes out, within [`UNREAD_BODY_IDLE`] and
+/// [`UNREAD_BODY_TOTAL`]; stops at the client's end, an error or either bound (the connection then closes as before).
+async fn discard_unread<R: tokio::io::AsyncRead + Unpin>(body: &mut R, mut left: u64) {
+    use tokio::io::AsyncReadExt as _;
+    if left == 0 {
+        return;
+    }
+    let mut sink = vec![0u8; 64 * 1024];
+    let _ = tokio::time::timeout(UNREAD_BODY_TOTAL, async {
+        while left > 0 {
+            let want = usize::try_from(left).map_or(sink.len(), |l| l.min(sink.len()));
+            let into = sink.get_mut(..want).unwrap_or_default();
+            let got = tokio::time::timeout(UNREAD_BODY_IDLE, body.read(into)).await;
+            let Ok(Ok(n)) = got else { break };
+            if n == 0 {
+                break;
+            }
+            left = left.saturating_sub(u64::try_from(n).unwrap_or(u64::MAX));
+        }
+    })
+    .await;
+}
+
 const OWNER_ONLY_POLICY: &[u8] = br#"{"version":"nv-stx-bucket-policy/1","statements":[]}"#;
 
 /// The S3 front end, shared by the connections of one `lb.s3` listener.
@@ -390,11 +419,21 @@ impl<C: MonotonicClock> Pipeline<C> {
         let mut answer =
             Box::pin(self.answer_counted(conn, head, request_id, deadline, last, &mut counted))
                 .await;
-        answer.keep_alive = answer.keep_alive && counted.complete();
         // T1-37 r5: 8 of a 64 MiB PUT c32 run's requests ended `transport` at the client with nothing in the lb's log.
         // A body left unread (the client still sending when the lb answers and closes) or a 5xx is logged with how far
         // the body got, so the next run shows which (SEAM-18 fields; never the peer, the SNI or a request byte)
         let unread = counted.expected().is_some_and(|n| counted.consumed() < n);
+        let read_before = counted.consumed();
+        // ... and every one was "Broken pipe" at the client: the lb answered before the body, closed over the unread
+        // bytes (its close drains 256 KiB, `serve::gate::Limits::drain_bytes`) and the kernel reset the client mid-send,
+        // so the answer was lost. The rest of a framed body is read and discarded first, while the client keeps sending
+        // (SEAM-07 §3.2 "graceful HTTP drain"): the client gets the answer, and a body read to its end keeps the
+        // connection (plan D2.5). A client that sends nothing (waiting for a 100 that never came) is waited for at most
+        // UNREAD_BODY_IDLE.
+        if let Some(n) = counted.expected() {
+            discard_unread(&mut counted, n.saturating_sub(read_before)).await;
+        }
+        answer.keep_alive = answer.keep_alive && counted.complete();
         if unread || answer.response.status >= 500 {
             tracing::warn!(
                 listener = crate::serve::LB_S3_NAME,
@@ -404,7 +443,8 @@ impl<C: MonotonicClock> Pipeline<C> {
                 status = answer.response.status,
                 err.code = answer.code.name(),
                 body_declared = counted.expected(),
-                body_read = counted.consumed(),
+                body_read = read_before,
+                body_drained = counted.consumed().saturating_sub(read_before),
                 keep_alive = answer.keep_alive,
                 "lb.s3 request answered with its body unread or a server error"
             );
