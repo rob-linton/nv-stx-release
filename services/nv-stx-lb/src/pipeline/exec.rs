@@ -1615,7 +1615,10 @@ impl PutStream {
         validated: u32,
     ) -> Result<px::outcome::Kind, ExecFail> {
         // SEAM-09 INV-TR-12: the permit covers what was posted, so the last window is confirmed sent before it
-        self.settle().await?;
+        let timer = crate::bed_spans::Timer::start();
+        let settled = self.settle().await;
+        timer.end("exec.settle", settled.is_ok());
+        settled?;
         let key = peer
             .permit_key
             .as_ref()
@@ -1685,6 +1688,14 @@ impl PutStream {
         for (i, e) in events.into_iter().enumerate() {
             send(&self.stream, e, i == last, idle()).await?;
         }
+        let timer = crate::bed_spans::Timer::start();
+        let completed = self.await_completed().await;
+        timer.end("exec.completed", completed.is_ok());
+        completed
+    }
+
+    /// After the permit: each frame up to storage's `Completed` (its write tail and publication), the outcome it names.
+    async fn await_completed(&mut self) -> Result<px::outcome::Kind, ExecFail> {
         loop {
             let frame = recv_until(&mut self.stream, idle()).await?;
             self.held.slot.step();

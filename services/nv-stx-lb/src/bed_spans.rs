@@ -30,6 +30,9 @@
 //!   `exec.dispatch` (the Dispatch sent), `exec.accepted` (storage's `Accepted`): SEAM-08 §3.14's stream start;
 //! - `lb.body`: the body's intake, read from the client, validated and posted to storage;
 //! - `exec.finish`: the permit and `StreamEnd` to storage's `Completed`, which holds storage's write and publication.
+//!   Inside it (D36, the XO's order of 7 November 2026: split the PUT's tail before cutting it), `exec.settle` (the
+//!   last window confirmed sent, before the permit) and `exec.completed` (the permit sent to storage's `Completed`);
+//!   the permit's signing and sends are `exec.finish` less the two.
 //!
 //! Placement (`ExecPool::pick`, one atomic step) is not timed. Classes overlap where named above, so the lb's own
 //! share is the root less the storage half, never a sum of its children. The collector is per request task and open
