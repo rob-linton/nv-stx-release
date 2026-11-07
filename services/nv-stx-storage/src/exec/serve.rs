@@ -254,6 +254,9 @@ pub(crate) struct ExecHost {
     /// WP-D1-07 slice 2: the `put.admit` gate every PutObject runs before `Accepted`; the zero-plugin host unless a
     /// `dev-gate` bed configured the development gate ([`ExecHost::with_gate`]).
     gate: Arc<dyn nv_stx_extension_api::dispatch::HookDispatcher>,
+    /// WP-D1-07 task 6: the release digest of the package answering `put.admit` (the one its `HELLO` must pin), for
+    /// the `ext.hook` span. `None` for the zero-plugin host: no hook runs, so no span is written (INV-EXT-38).
+    gate_package: Option<[u8; 32]>,
     /// WP-D1-07 task 5 slice 2: the `object.committed` outbox consumer ([`ExecHost::with_committed`]). `None` (every
     /// build without a configured observer): no PUT writes the event, and nothing is delivered.
     committed: Option<Arc<CommittedFeed>>,
@@ -315,6 +318,7 @@ impl ExecHost {
             limits: nv_stx_object_io::pipeline::engine::EngineLimits::DEFAULT,
             warm,
             gate: super::put_admit::zero_plugin_gate(),
+            gate_package: None,
             committed: None,
         }
     }
@@ -333,17 +337,20 @@ impl ExecHost {
         self
     }
 
-    /// WP-D1-07 slice 2 (bed `dev-gate` builds only): `gate` answers `put.admit` in place of the zero-plugin host.
+    /// WP-D1-07 slice 2 (bed `dev-gate` builds only): `gate` answers `put.admit` in place of the zero-plugin host;
+    /// `package` is the release digest its `HELLO` must pin, named on each `ext.hook` span (task 6).
     #[cfg(feature = "dev-gate")]
     pub(crate) fn with_gate(
         mut self,
         gate: Arc<dyn nv_stx_extension_api::dispatch::HookDispatcher>,
+        package: [u8; 32],
     ) -> Self {
         tracing::warn!(
             "exec: put.admit runs through the development gate (nv-stx-plugin dev --serve; local development, never \
              isolation evidence)"
         );
         self.gate = gate;
+        self.gate_package = Some(package);
         self
     }
 
@@ -1933,8 +1940,12 @@ impl SessionExec {
             }
             (Some(px::target_identity::Kind::Put(t)), AdmittedTarget::Put { .. }) => {
                 // SEAM-16 INV-EXT-22: storage enforces the gate, after admission and before Accepted
-                if let Err((status, c)) = super::put_admit::run(&*self.host.gate, &admitted.ctx, t)
-                {
+                if let Err((status, c)) = super::put_admit::run(
+                    &*self.host.gate,
+                    self.host.gate_package,
+                    &admitted.ctx,
+                    t,
+                ) {
                     tracing::info!(code = %c, "exec: PUT refused by put.admit");
                     return code(status, c);
                 }

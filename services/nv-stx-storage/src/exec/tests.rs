@@ -3494,11 +3494,79 @@ fn allow_2_a_burst_at_twice_the_c32_rate_never_exhausts_the_default_table() {
 #[cfg(feature = "bed-config-source")]
 mod put_admit_gate {
     use super::*;
-    use crate::exec::put_admit::{run, zero_plugin_gate};
+    use crate::exec::put_admit::{run as run_with, zero_plugin_gate};
+    use crate::exec::spans;
     use nv_stx_extension_api::dispatch::{HookDispatcher, MetadataView};
     use nv_stx_extension_api::errors::ExtError;
     use nv_stx_extension_api::hooks::{BoundedReason, GateOutcome, HookId};
     use nv_stx_extension_api::plan::{PlanOperation, PlanRef};
+
+    /// `put.admit` with no package named (the span is tested on its own below).
+    fn run(
+        g: &dyn HookDispatcher,
+        ctx: &RequestContext,
+        t: &px::PutTarget,
+    ) -> Result<(), (RpcStatus, nv_stx_errors::ErrorCode)> {
+        run_with(g, None, ctx, t)
+    }
+
+    /// WP-D1-07 task 6 (SEAM-18 §3.14): a provider's `put.admit` is the Dispatch's one `ext.hook` line, naming the
+    /// package, the mode and the outcome; a refusal names its code and counts as failed. PRESERVE: the zero-plugin host
+    /// runs no hook and writes no line (INV-EXT-38), and neither does a call outside an open Dispatch.
+    #[test]
+    fn a_provider_s_put_admit_is_one_ext_hook_span_and_the_zero_plugin_host_writes_none() {
+        const PKG: [u8; 32] = [0x5a; 32];
+        let ctx = put_ctx();
+        spans::open();
+        assert_eq!(
+            run_with(&*zero_plugin_gate(), None, &ctx, &target(true)),
+            Ok(())
+        );
+        assert!(spans::close().is_empty(), "the zero-plugin host ran a hook");
+        for (answer, outcome, failed) in [
+            (Ok(GateOutcome::Continue), "continue", 0),
+            (
+                Ok(GateOutcome::Deny {
+                    reason: BoundedReason::new("dataset-id metadata is required"),
+                }),
+                "EXT_HOOK_DENIED",
+                1,
+            ),
+            (Err(ExtError::HookTimeout), "EXT_HOOK_TIMEOUT", 1),
+            (Err(ExtError::WorkerCrashed), "EXT_WORKER_CRASHED", 1),
+        ] {
+            spans::open();
+            let _ = run_with(&fixed(answer), Some(PKG), &ctx, &target(true));
+            let lines = spans::close();
+            assert_eq!(lines.len(), 1, "{outcome}: {lines:?}");
+            let c = &lines[0];
+            assert_eq!(
+                (c.op, c.calls, c.failed),
+                (spans::EXT_HOOK, 1, failed),
+                "{outcome}"
+            );
+            assert_eq!(
+                c.ext,
+                Some(spans::HookSpan {
+                    hook: "put.admit",
+                    package: PKG,
+                    mode: "sync",
+                    outcome,
+                })
+            );
+        }
+        // no Dispatch open: the provider still answers, and nothing is recorded
+        assert_eq!(
+            run_with(
+                &fixed(Ok(GateOutcome::Continue)),
+                Some(PKG),
+                &ctx,
+                &target(true)
+            ),
+            Ok(())
+        );
+        assert!(spans::close().is_empty());
+    }
 
     fn put_ctx() -> Arc<RequestContext> {
         let parts = RequestParts {

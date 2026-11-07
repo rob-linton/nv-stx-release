@@ -32,7 +32,10 @@
 //! provider, not the wall extent), so a 138-window GET writes one `cp014.read` line, never 138. At most
 //! [`CHILD_OPS`] classes per Dispatch. The collector is per thread and open only while one Dispatch is served, on the
 //! thread serving it; outside a Dispatch a timer records nothing. No child carries a field the Dispatch line lacks
-//! beyond the class, the counts and the timing.
+//! beyond the class, the counts and the timing, except one: `ext.hook` (WP-D1-07 task 6, SEAM-18 §3.14), the PUT's
+//! `put.admit` answered by a provider, adds an `ext` object of [`HookSpan`]'s catalogue names, the package's release
+//! digest and the outcome's code name, never a value taken from the request. The zero-plugin host runs no hook and
+//! writes no `ext.hook` line.
 
 use std::cell::RefCell;
 use std::io::Write;
@@ -127,7 +130,24 @@ pub(crate) struct Child {
     pub(crate) duration_ns: u64,
     pub(crate) calls: u32,
     pub(crate) failed: u32,
+    /// The `ext.hook` attributes (SEAM-18 §3.14), only on that class's line.
+    pub(crate) ext: Option<HookSpan>,
 }
+
+/// What an `ext.hook` line names besides its timing (WP-D1-07 task 6; SEAM-18 §3.14): the hook, the release digest of
+/// the package that answered it, the mode and the outcome (`continue`, or the registered code it refused with). Never
+/// the request's metadata, key or bucket (INV-TEL-09, INV-TEL-10). `binding_generation` is written `null`: the
+/// development gate is not a binding, and no binding can exist yet (INV-EXT-79).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct HookSpan {
+    pub(crate) hook: &'static str,
+    pub(crate) package: [u8; 32],
+    pub(crate) mode: &'static str,
+    pub(crate) outcome: &'static str,
+}
+
+/// The class of a hook call's line.
+pub(crate) const EXT_HOOK: &str = "ext.hook";
 
 thread_local! {
     /// The open Dispatch's provider calls on this thread; `None` outside a Dispatch.
@@ -177,6 +197,15 @@ impl Timer {
         c.add(self, ok);
         merge(c);
     }
+
+    /// Records one hook call as the Dispatch's `ext.hook` line; a refusal counts as `failed` (the gate did not let the
+    /// request through), with the cause in the outcome.
+    pub(crate) fn end_hook(self, hook: HookSpan) {
+        let mut c = Child::new(EXT_HOOK);
+        c.add(self, hook.outcome == "continue");
+        c.ext = Some(hook);
+        merge(c);
+    }
 }
 
 impl Child {
@@ -189,6 +218,7 @@ impl Child {
             duration_ns: 0,
             calls: 0,
             failed: 0,
+            ext: None,
         }
     }
 
@@ -234,10 +264,21 @@ pub(crate) fn span_id() -> Option<[u8; 8]> {
 /// One child line (no newline): the provider class `c` of the Dispatch on `env` whose span is `parent`.
 pub(crate) fn child_line(env: &proto::Envelope, parent: [u8; 8], c: &Child) -> String {
     let (request, trace, _) = ids(env);
+    // every ext value is a catalogue name, a registered code name or hex, so none needs JSON escaping
+    let ext = c.ext.map_or(String::new(), |h| {
+        format!(
+            ",\"ext\":{{\"hook\":\"{}\",\"package_digest\":\"{}\",\"binding_generation\":null,\"mode\":\"{}\",\
+             \"outcome\":\"{}\"}}",
+            h.hook,
+            hex(&h.package),
+            h.mode,
+            h.outcome
+        )
+    });
     format!(
         "{{\"schema\":\"{SCHEMA}\",\"svc\":\"storage\",\"request_id\":\"{request}\",\"trace_id\":\"{trace}\",\
          \"parent_span_id\":\"{}\",\"op\":\"{}\",\"start_unix_ns\":{},\"duration_ns\":{},\"calls\":{},\
-         \"failed\":{},\"status\":\"{}\"}}",
+         \"failed\":{},\"status\":\"{}\"{ext}}}",
         hex(&parent),
         c.op,
         c.start_unix_ns,
@@ -342,6 +383,37 @@ mod tests {
 
     fn rid() -> RequestId {
         RequestId::from_bytes([7; 16]).unwrap()
+    }
+
+    /// WP-D1-07 task 6 (SEAM-18 §3.14): the `ext.hook` line is valid JSON naming the hook, the package's release digest,
+    /// a null binding generation, the mode and the outcome, under the Dispatch's span; every other class's line has no
+    /// `ext` object.
+    #[test]
+    fn an_ext_hook_line_names_hook_package_mode_and_outcome_and_other_lines_do_not() {
+        let env = envelope(*rid().as_bytes());
+        let mut c = Child::new(EXT_HOOK);
+        c.add(Timer::start(), false);
+        c.ext = Some(HookSpan {
+            hook: "put.admit",
+            package: [0xc3; 32],
+            mode: "sync",
+            outcome: "EXT_HOOK_DENIED",
+        });
+        let l = child_line(&env, [0x34; 8], &c);
+        let v: serde_json::Value = serde_json::from_str(&l).unwrap_or_else(|e| panic!("{e}: {l}"));
+        assert_eq!(v["op"], "ext.hook");
+        assert_eq!(v["status"], "FAILED");
+        assert_eq!(v["parent_span_id"], "34".repeat(8));
+        assert_eq!(v["ext"]["hook"], "put.admit");
+        assert_eq!(v["ext"]["package_digest"], "c3".repeat(32));
+        assert!(v["ext"]["binding_generation"].is_null(), "{l}");
+        assert_eq!(v["ext"]["mode"], "sync");
+        assert_eq!(v["ext"]["outcome"], "EXT_HOOK_DENIED");
+        let mut plain = Child::new("cp019.view");
+        plain.add(Timer::start(), true);
+        let l = child_line(&env, [0x34; 8], &plain);
+        let v: serde_json::Value = serde_json::from_str(&l).unwrap_or_else(|e| panic!("{e}: {l}"));
+        assert!(v.get("ext").is_none(), "{l}");
     }
 
     /// A Dispatch's span names its request by the canonical `rq_` text the client's `x-amz-request-id` shows, with the
