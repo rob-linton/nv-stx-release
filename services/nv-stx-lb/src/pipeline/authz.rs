@@ -161,7 +161,8 @@ pub(crate) fn stripe_of(bucket: &BucketId, key: &[u8]) -> u16 {
     stripe_from_digest(&out)
 }
 
-/// The `ReadPolicyState` calls one request may make (plan revision 4 G3 condition 5): at most 4, 2 on the happy path.
+/// The `ReadPolicyState` calls one request may make (plan revision 4 G3 condition 5): at most 4, 2 on the happy path
+/// (1 for a PutObject whose bucket hint holds, [`read_policy_state_hinted`]).
 pub(crate) const POLICY_READS: usize = 4;
 /// The reads of one attempt: discovery, then decision.
 const READS_PER_ATTEMPT: usize = 2;
