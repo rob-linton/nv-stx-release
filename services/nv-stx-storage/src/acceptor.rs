@@ -3347,6 +3347,7 @@ mod tests {
             buf: Zeroizing::new(Vec::new()),
             reading_since: std::cell::Cell::new(None),
             send_buf: std::cell::RefCell::new(Zeroizing::new(Vec::new())),
+            send_cap: usize::MAX,
         };
         conn.size_buffer();
         let stop = AtomicBool::new(false);
@@ -3400,7 +3401,7 @@ mod tests {
                 );
                 frames += 1;
                 events += proto::Credit::decode(body).expect("credit").events;
-                assert!(lb.on_frame(h, &body.to_vec(), 1).is_empty());
+                assert!(lb.on_frame(h, body, 1).is_empty());
             }
             (frames, events)
         };
