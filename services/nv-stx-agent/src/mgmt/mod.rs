@@ -16,6 +16,7 @@ pub(crate) mod core_audit;
 pub(crate) mod identity;
 pub(crate) mod listener;
 pub(crate) mod local;
+pub(crate) mod operations;
 pub(crate) mod package;
 pub(crate) mod package_audit;
 pub(crate) mod session;

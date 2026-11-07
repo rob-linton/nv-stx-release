@@ -71,6 +71,7 @@ use nv_stx_config::upload_progress::{self as progress, ProgressState, UploadProg
 use nv_stx_errors::{ErrorCode, auz, dep, err, mgt, registry};
 use nv_stx_journal::frame::Frame;
 use nv_stx_mgmt_api::meta::Rfc3339Millis;
+use nv_stx_mgmt_api::operation::{OperationRecord, OperationState};
 use nv_stx_mgmt_api::package::{
     ByteRange, CHUNK_SHA256_HEADER, DEFAULT_EXPIRES_IN_S, MAX_EXPIRES_IN_S, MAX_TOTAL_SIZE,
     ReleaseIdentity, UPLOADS_PATH, UploadFailure, UploadReservation, UploadSession, UploadState,
@@ -81,7 +82,7 @@ use nv_stx_package::verify::{
     verify_stream,
 };
 use nv_stx_package::{Ceilings, InstallAuthority, TrustPolicy, VerifyError, sha256};
-use nv_stx_types::id::{PackageUploadId, PrincipalId};
+use nv_stx_types::id::{OperationId, PackageUploadId, PrincipalId};
 use nv_stx_types::{ArtifactDigest, ArtifactKind};
 use tokio::io::AsyncRead;
 
@@ -94,6 +95,7 @@ use crate::mgmt::package_audit::Terminal;
 
 use super::listener::OsEntropy;
 use super::local::{ClaimHost, MAX_BODY_BYTES, Refusal, valid_idempotency_key};
+use super::operations::{self as ops, OperationStore};
 use super::session::{Answer, Head, read_body};
 
 /// The production packages directory (SEAM-19 §3.9; `nvstx-agent` 0750, created by the core `tmpfiles.d`).
@@ -203,6 +205,8 @@ struct Inner {
     keys: HashMap<(String, String), ([u8; 32], String)>,
     /// Artifact digest → its served `0x8030` record (the record and its `staged/<digest>` tree both exist).
     staged: HashMap<[u8; 32], StagedArtifactRecord>,
+    /// The `upload_complete` operations (S6-R15/R16), journalled in the same batches as their sessions' records.
+    ops: OperationStore,
 }
 
 /// A verified tree in `staged/<digest>/`; `created` when this verification put it there.
@@ -234,6 +238,9 @@ struct Upload {
     bound: Option<ModeState>,
     /// The mode and epoch of the served `0x8030` record of a verified session (ruling R2, its eligibility).
     staged_as: Option<(Mode, Option<u64>)>,
+    /// The session's `upload_complete` operation (S6-R16): minted by its first complete, recovered at start from the
+    /// `0x0040` record whose target names the session.
+    operation: Option<OperationId>,
 }
 
 /// Whether a staged record of `mode` at `epoch` is eligible under the node's `now` (S1.8 task 7, ruling R2): a
@@ -368,8 +375,118 @@ impl PackageHost {
             }
         }
         resumed.staged = staged;
+        host.recover_operations(&mut resumed);
         *host.lock() = resumed;
         Ok(host)
+    }
+
+    /// S6-R16 at start: the operation store the journal's `0x0040` records prove. A non-terminal operation takes its
+    /// upload session's replayed outcome when that is `verified` (succeeded) or `failed`; otherwise it becomes
+    /// `awaiting_reconciliation` (SEAM-17 §3.7). The new revs are one batch; a failed append leaves the store as
+    /// journalled. Each resumed session is linked to its operation by target.
+    fn recover_operations(&self, inner: &mut Inner) {
+        let Ok(mut journal) = self.journal.lock() else {
+            tracing::warn!("operations: the host journal is unavailable; no operation is served");
+            return;
+        };
+        let mut store = OperationStore::from_frames(journal.frames());
+        let outcomes: HashMap<[u8; 16], ProgressState> = fold_progress(journal.frames())
+            .into_iter()
+            .map(|r| (*r.upload_id.as_bytes(), r.state))
+            .collect();
+        let now = self.wall_now_ms();
+        let (mut batch, mut revs) = (Vec::new(), Vec::new());
+        for rec in store.newest() {
+            if rec.state.is_terminal() {
+                continue;
+            }
+            let outcome = ops::upload_of_target(&rec.target)
+                .and_then(|u| outcomes.get(u.as_bytes()).copied());
+            let (state, code) = match outcome {
+                Some(ProgressState::Verified) => (OperationState::Succeeded, None),
+                // the 0x0031 record keeps no failure code: the outcome is known, its detail is not
+                Some(ProgressState::Failed) => {
+                    (OperationState::Failed, Some(name(err::ERR_INTERNAL)))
+                }
+                _ if rec.state == OperationState::AwaitingReconciliation => continue,
+                _ => (OperationState::AwaitingReconciliation, None),
+            };
+            let n = ops::next(rec, state, code.as_deref(), now);
+            match ops::entry(&n) {
+                Ok(e) => {
+                    batch.push(e);
+                    revs.push(n);
+                }
+                Err(e) => {
+                    tracing::warn!(f.operation_id = %n.operation_id.to_text(), error = %e, "operations: no reconciled record");
+                }
+            }
+        }
+        if !batch.is_empty() {
+            // SEAM-19 INV-DEP-09: the reconciled revs are one batch, applied only once durable
+            match journal.append_batch(&batch) {
+                Ok(_) => {
+                    for n in revs {
+                        store.apply(n);
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "operations: the reconciled states were not journalled");
+                }
+            }
+        }
+        drop(journal);
+        for u in inner.sessions.values_mut() {
+            u.operation = store
+                .of_target(&ops::upload_target(&u.upload_id))
+                .map(|r| r.operation_id);
+        }
+        inner.ops = store;
+    }
+
+    /// The agent's wall clock, in Unix milliseconds.
+    fn wall_now_ms(&self) -> u64 {
+        self.wall_origin_ms.saturating_add(self.now_ms())
+    }
+
+    /// The next rev of `u`'s operation in `state`, when it has one that is not terminal.
+    fn op_next(
+        &self,
+        store: &OperationStore,
+        u: &Upload,
+        state: OperationState,
+        code: Option<&str>,
+    ) -> Option<OperationRecord> {
+        let prev = store.get(&u.operation?)?;
+        (!prev.state.is_terminal()).then(|| ops::next(prev, state, code, self.wall_now_ms()))
+    }
+
+    /// The operations `principal` may see (S6-R15): every one for `admin`, otherwise only those it initiated; newest
+    /// first, at most [`ops::MAX_LISTED`]. Each with whether `initiated_by` is shown.
+    pub(crate) fn operations(&self, principal: PrincipalId, admin: bool) -> Vec<OperationRecord> {
+        self.lock()
+            .ops
+            .newest()
+            .into_iter()
+            // SEAM-17 INV-MGT-09: another principal's operation is not listed
+            .filter(|r| admin || r.initiated_by == principal)
+            .take(ops::MAX_LISTED)
+            .cloned()
+            .collect()
+    }
+
+    /// The operation `id` if `principal` may see it (S6-R15); another's is `None`, as an unknown one.
+    pub(crate) fn operation(
+        &self,
+        principal: PrincipalId,
+        admin: bool,
+        id: &OperationId,
+    ) -> Option<OperationRecord> {
+        self.lock()
+            .ops
+            .get(id)
+            .filter(|r| admin || r.initiated_by == principal)
+            .cloned()
     }
 
     /// The ABI basis staging verifies against and its view names (nv-stx ruling R2; ADMIN §5.2 L196, L200): upload
@@ -635,12 +752,34 @@ impl PackageHost {
         received: &[ByteRange],
         audit: Option<Terminal<'_>>,
     ) -> Result<(), ErrorCode> {
+        self.persist_batch(u, state, received, audit, None)
+    }
+
+    /// [`Self::persist_with`] with `op`, a `0x0040` record of the session's operation (S6-R16), in the same batch: the
+    /// session's state and its operation's are durable together or not at all.
+    fn persist_batch(
+        &self,
+        u: &Upload,
+        state: ProgressState,
+        received: &[ByteRange],
+        audit: Option<Terminal<'_>>,
+        op: Option<&OperationRecord>,
+    ) -> Result<(), ErrorCode> {
         let payload = self.progress_payload(u, state, received)?;
+        let op = op
+            .map(|r| {
+                ops::entry(r).map_err(|e| {
+                    tracing::warn!(f.upload_id = %u.upload_id.to_text(), error = %e, "package upload: no 0x0040 record");
+                    err::ERR_INTERNAL
+                })
+            })
+            .transpose()?;
         let mut journal = self
             .journal
             .lock()
             .map_err(|_| mgt::MGT_LOCAL_PERSIST_FAILED)?;
         let mut batch = vec![(progress::RECORD_TYPE, progress::PAYLOAD_VERSION, payload)];
+        batch.extend(op);
         if let Some(t) = audit {
             batch.push(self.audit_record(&*journal, u, t)?);
         }
@@ -716,6 +855,7 @@ impl PackageHost {
         &self,
         u: &Upload,
         staged: &mut HashMap<[u8; 32], StagedArtifactRecord>,
+        store: &mut OperationStore,
         s: Staged,
     ) -> Result<VerificationResult, UploadFailure> {
         let digest = s.verified.artifact_digest;
@@ -755,13 +895,22 @@ impl PackageHost {
                 && current != s.verified.mode;
             if dev_stale || u.bound.is_none() || u.bound != now {
                 let code = name(dep::DEP_MODE_EPOCH_STALE);
-                if let Err(e) = self.persist_with(
+                let op = self.op_next(store, u, OperationState::Failed, Some(&code));
+                match self.persist_batch(
                     u,
                     ProgressState::Failed,
                     &u.received,
                     Some(Terminal::Rejected(&code)),
+                    op.as_ref(),
                 ) {
-                    tracing::warn!(f.upload_id = %u.upload_id.to_text(), f.code = ?e, "package upload: the stale outcome was not journalled");
+                    Ok(()) => {
+                        if let Some(n) = op {
+                            store.apply(n);
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!(f.upload_id = %u.upload_id.to_text(), f.code = ?e, "package upload: the stale outcome was not journalled");
+                    }
                 }
                 return Err(failed(
                     dep::DEP_MODE_EPOCH_STALE,
@@ -798,6 +947,15 @@ impl PackageHost {
             record = Some(rec);
         }
         batch.push((progress::RECORD_TYPE, progress::PAYLOAD_VERSION, verified));
+        // S6-R16: the operation's succeeded rev is in the batch that records the outcome
+        let op = self.op_next(store, u, OperationState::Succeeded, None);
+        if let Some(n) = &op {
+            let e = ops::entry(n).map_err(|e| {
+                tracing::warn!(f.upload_id = %u.upload_id.to_text(), error = %e, "package upload: no 0x0040 record");
+                failed(err::ERR_INTERNAL, not_journalled)
+            })?;
+            batch.push(e);
+        }
         // WP-D0-11: the ext.package.verified record closes the same batch
         let audit = self
             .audit_record(&*journal, u, Terminal::Verified)
@@ -816,6 +974,9 @@ impl PackageHost {
         drop(mode);
         if let Some(rec) = record {
             staged.insert(digest.0, rec);
+        }
+        if let Some(n) = op {
+            store.apply(n);
         }
         Ok(VerificationResult {
             artifact_digest: digest,
@@ -895,6 +1056,7 @@ impl PackageHost {
             )?,
             verification,
             failure,
+            operation_id: u.operation,
         })
     }
 
@@ -1038,6 +1200,7 @@ impl PackageHost {
             // ruling R3: the session is bound to the node's mode and epoch at reservation
             bound: self.mode_now(),
             staged_as: None,
+            operation: None,
         };
         // the session exists only once its open record is durable; otherwise its directory goes with it
         if let Err(code) = self.persist(&u, ProgressState::Open, &[]) {
@@ -1225,7 +1388,7 @@ impl PackageHost {
     }
 
     /// `POST .../uploads/{id}/complete`: 202, and the verification runs on its own thread.
-    fn complete(self: &Arc<Self>, owner: PrincipalId, id: &str) -> Answer {
+    fn complete(self: &Arc<Self>, owner: PrincipalId, id: &str, key: &str) -> Answer {
         let mut inner = self.lock();
         self.expire(&mut inner);
         // review H1: one verification stages at a time, so the staging budget is also the aggregate one
@@ -1233,15 +1396,23 @@ impl PackageHost {
             .sessions
             .iter()
             .any(|(k, u)| k != id && u.state == UploadState::Completing);
-        let u = match Self::owned(&mut inner, id, owner) {
-            Ok(u) => u,
-            Err(a) => return a,
+        let Inner {
+            sessions,
+            ops: store,
+            ..
+        } = &mut *inner;
+        let u = match sessions.get_mut(id) {
+            // SEAM-17 INV-MGT-09: a foreign session and an absent one are the same answer
+            Some(u) if u.owner == owner => u,
+            _ => {
+                return Answer::Refused(Refusal::problem(err::ERR_CONCEALED_NOT_FOUND));
+            }
         };
         match u.state {
             UploadState::Open => {}
-            // a repeated complete answers the session as it is
+            // a repeated complete answers the session as it is, with the same operation (S6-R16)
             UploadState::Completing | UploadState::Verified | UploadState::Failed => {
-                return self.answer(202, id, u);
+                return self.accepted(id, u);
             }
             UploadState::Expired | UploadState::Aborted => {
                 return Answer::Refused(Refusal::problem(mgt::MGT_UPLOAD_EXPIRED));
@@ -1252,13 +1423,19 @@ impl PackageHost {
         let now = self.mode_now();
         if u.bound.is_none() || u.bound != now {
             let code = name(dep::DEP_MODE_EPOCH_STALE);
-            if let Err(c) = self.persist_with(
+            // no operation is created; one left awaiting reconciliation by a restart settles failed with the session
+            let op = self.op_next(store, u, OperationState::Failed, Some(&code));
+            if let Err(c) = self.persist_batch(
                 u,
                 ProgressState::Failed,
                 &u.received,
                 Some(Terminal::Rejected(&code)),
+                op.as_ref(),
             ) {
                 return Answer::Refused(Refusal::problem(c));
+            }
+            if let Some(n) = op {
+                store.apply(n);
             }
             tracing::warn!(
                 f.upload_id = %id,
@@ -1290,11 +1467,36 @@ impl PackageHost {
         if u.received.as_slice() != [whole] {
             return Answer::Refused(Refusal::problem(mgt::MGT_UPLOAD_RANGE_CONFLICT));
         }
-        if let Err(code) = self.persist(u, ProgressState::Completing, &u.received) {
+        // S6-R16: the first complete mints the session's one operation; a session a restart reopened keeps the one it
+        // has (awaiting reconciliation), which runs again. Its record is in the 0x0031 completing batch, so the 202
+        // that names it follows its fdatasync; a failed batch creates no operation.
+        let op = match self.op_next(store, u, OperationState::Running, None) {
+            Some(n) => n,
+            None => {
+                let Some(epoch) = now.map(|s| s.epoch) else {
+                    return Answer::Refused(Refusal::problem(err::ERR_INTERNAL));
+                };
+                let Some(rec) = ops::mint(
+                    &u.upload_id,
+                    owner,
+                    Some(key.to_owned()),
+                    epoch,
+                    self.wall_now_ms(),
+                ) else {
+                    return Answer::Refused(Refusal::problem(err::ERR_INTERNAL));
+                };
+                rec
+            }
+        };
+        if let Err(code) =
+            self.persist_batch(u, ProgressState::Completing, &u.received, None, Some(&op))
+        {
             return Answer::Refused(Refusal::problem(code));
         }
+        u.operation = Some(op.operation_id);
+        store.apply(op);
         u.state = UploadState::Completing;
-        let answer = self.answer(202, id, u);
+        let answer = self.accepted(id, u);
         let (host, upload) = (Arc::clone(self), id.to_owned());
         let spawned = std::thread::Builder::new()
             .name("nvstx-pkg-verify".to_owned())
@@ -1302,12 +1504,20 @@ impl PackageHost {
         if spawned.is_err() {
             // unjournalled, a restart finds the session completing with its bytes intact and resumes it open
             let code = name(err::ERR_INTERNAL);
-            let _ = self.persist_with(
-                u,
-                ProgressState::Failed,
-                &u.received,
-                Some(Terminal::Rejected(&code)),
-            );
+            let op = self.op_next(store, u, OperationState::Failed, Some(&code));
+            if self
+                .persist_batch(
+                    u,
+                    ProgressState::Failed,
+                    &u.received,
+                    Some(Terminal::Rejected(&code)),
+                    op.as_ref(),
+                )
+                .is_ok()
+                && let Some(n) = op
+            {
+                store.apply(n);
+            }
             u.state = UploadState::Failed;
             u.failure = Some(UploadFailure {
                 code,
@@ -1316,6 +1526,18 @@ impl PackageHost {
             });
         }
         answer
+    }
+
+    /// The complete's 202 (S6-R16): the session, naming its operation, with `Location: /v1/operations/<id>`.
+    fn accepted(&self, id: &str, u: &Upload) -> Answer {
+        match (self.answer(202, id, u), u.operation) {
+            (Answer::Json(status, body), Some(op)) => Answer::Located(
+                status,
+                body,
+                format!("{}/{}", ops::OPERATIONS_PATH, op.to_text()),
+            ),
+            (a, _) => a,
+        }
     }
 
     /// Verifies the complete upload `id` and settles its session.
@@ -1327,7 +1549,10 @@ impl PackageHost {
         let _ = fs::remove_dir_all(self.dir_of(id));
         let mut inner = self.lock();
         let Inner {
-            sessions, staged, ..
+            sessions,
+            staged,
+            ops: store,
+            ..
         } = &mut *inner;
         let Some(u) = sessions.get_mut(id) else {
             return;
@@ -1335,14 +1560,23 @@ impl PackageHost {
         // the upload's bytes are gone, so an unjournalled outcome leaves nothing a restart could resume; a verified
         // outcome that is not durable is never shown as verified
         let outcome = match outcome {
-            Ok(s) => self.journal_verified(u, staged, s),
+            Ok(s) => self.journal_verified(u, staged, store, s),
             Err(f) => {
-                let _ = self.persist_with(
-                    u,
-                    ProgressState::Failed,
-                    &u.received,
-                    Some(Terminal::Rejected(&f.code)),
-                );
+                // S6-R16: the operation's failed rev, with the outcome's detail code, in the outcome's batch
+                let op = self.op_next(store, u, OperationState::Failed, Some(&f.code));
+                if self
+                    .persist_batch(
+                        u,
+                        ProgressState::Failed,
+                        &u.received,
+                        Some(Terminal::Rejected(&f.code)),
+                        op.as_ref(),
+                    )
+                    .is_ok()
+                    && let Some(n) = op
+                {
+                    store.apply(n);
+                }
                 Err(f)
             }
         };
@@ -1634,6 +1868,8 @@ fn upload_of(rec: &UploadProgressRecord, expires_ms: u64) -> Upload {
         // resume binds it from the journal (reservation_modes); unbound, it can never complete
         bound: None,
         staged_as: None,
+        // open links it from the operation store (by target)
+        operation: None,
     }
 }
 
@@ -1997,7 +2233,7 @@ pub(crate) async fn route<S: AsyncRead + Unpin>(
                 ("GET", ["", id]) => p.inspect(owner, id),
                 ("DELETE", ["", id]) => p.abort(owner, id),
                 ("POST", ["", id, "complete"]) => match idempotency_key(&head) {
-                    Ok(_) => p.complete(owner, id),
+                    Ok(k) => p.complete(owner, id, &k),
                     Err(r) => refuse(r),
                 },
                 // SEAM-20 INV-ERR-06: an unknown route is the concealed not_found

@@ -4,6 +4,46 @@
 ; MGT's host-journal payloads (SEAM-17 §3.13.1, SEAM-19 §3.20). Each payload is one nvstx-dcbor-v1 item (SEAM-02
 ; §3.16b), framed by the journal with its record_type and payload_version. Codec: nv_stx_auth::node::journal (0x8023).
 ; Golden vectors: crates/nv-stx-auth/tests/vectors/host-journal-auz-v1.txt, from tools/fixture-ref/auz_host_journal_ref.py.
+; Codec: nv_stx_mgmt_api::operation (0x0040). Golden vectors: crates/nv-stx-mgmt-api/tests/vectors/
+; host-journal-mgt-operation-v1.txt, from tools/fixture-ref/mgt_operation_ref.py.
+
+; record_type 0x0040 OperationRecord, payload_version 1 (SEAM-17 operations, §3.7; S1.6 task 3, ruling S6-R13). One
+; record per state change of one asynchronous operation. Unknown keys are refused; a new field is payload_version 2.
+; Cross-field rules that CDDL cannot state are listed after the rule.
+operation-record-v1 = {
+  1 => bstr .size 16,             ; operation_id: SEAM-02 OperationId (0x0017) raw bytes, never all-zero (INV-DM-24)
+  2 => operation-kind,            ; kind
+  3 => operation-state,           ; state
+  4 => tstr .size (1..512),       ; target: the resource path the operation acts on (1..512 bytes)
+  5 => tstr,                      ; initiated_by: the initiator's SEAM-02 PrincipalId canonical text (pr_...)
+  6 => operation-origin,          ; origin: how the request arrived
+  ? 7 => tstr .size (16..128),    ; idempotency_key: the request's Idempotency-Key, when it carried one
+  8 => uint .ge 1,                ; development_epoch: the SEAM-19 DevelopmentEpoch at acceptance
+  9 => uint,                      ; accepted_unix_ms: acceptance time, Unix milliseconds
+  ? 10 => uint,                   ; finished_unix_ms: terminal time, Unix milliseconds
+  ? 11 => tstr,                   ; error_detail_code: a registered SEAM-20 detail code name
+  12 => uint .ge 1,               ; rev: the record revision, 1 at acceptance and + 1 per state change
+}
+
+; Rules beyond the CDDL:
+; - finished_unix_ms (key 10) is present exactly when state is terminal (5, 6 or 7);
+; - error_detail_code (key 11) is present exactly when state is 6 (failed), and names an entry of the SEAM-20
+;   registry (nv_stx_errors::registry, schemas/errors/*.v1.toml);
+; - initiated_by is the canonical PrincipalId text: "pr_" and 26 lowercase Crockford base32 digits, the first 0-7,
+;   never the all-zero value;
+; - a reader folding the records of one operation_id refuses a first record whose rev is not 1, a rev that is not the
+;   previous rev + 1, a change of kind, target, initiated_by, origin, idempotency_key, development_epoch or
+;   accepted_unix_ms, and any record after a terminal state (corruption, never "latest wins"; ADMIN §1.1 L36).
+
+; Kind table (append-only, never 0): 1 upload_complete
+operation-kind = 1
+
+; State table: 1 queued, 2 running, 3 cancelling, 4 awaiting_reconciliation, 5 succeeded, 6 failed, 7 cancelled.
+; 5, 6 and 7 are terminal.
+operation-state = 1..7
+
+; Origin table: 1 http_node, 2 http_cluster, 3 local_socket, 4 console_channel, 5 recovery
+operation-origin = 1..5
 
 ; record_type 0x8023 EnrollmentClaim, payload_version 1 (SEAM-17 §3.13.1, 0.15). Unknown keys are refused; a new
 ; field is payload_version 2. Cross-field rules that CDDL cannot state are listed after the rule.

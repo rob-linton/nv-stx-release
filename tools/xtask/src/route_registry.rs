@@ -933,7 +933,7 @@ mod tests {
         assert!(rows.len() >= 19, "the registry lost rows: {}", rows.len());
         assert_eq!(ops.len(), rows.len(), "{ops:?}");
         assert_eq!(
-            doc["paths"]["/v1/operations"]["get"]["x-nv-stx-stage"], "M1",
+            doc["paths"]["/v1/system/upgrades"]["get"]["x-nv-stx-stage"], "M1",
             "a Reserved row keeps its stage"
         );
     }

@@ -158,6 +158,36 @@ fn login(h: &Arc<ClaimHost>, user: &str) -> String {
 }
 
 /// The problem body without its per-request ID.
+/// Reserves (`reserve(n)`), sends and completes a one-byte upload as `bearer`: the operation ID the 202 names.
+fn complete_one_byte(
+    h: &Arc<ClaimHost>,
+    bearer: &str,
+    reserve: &dyn Fn(u32) -> Vec<u8>,
+    n: u32,
+) -> String {
+    let (s, _, b) = ask(h, &reserve(n));
+    assert_eq!(s, 201, "{b}");
+    let id = json(&b)["upload_id"].as_str().unwrap().to_owned();
+    let digest: String = nv_stx_package::sha256(b"x")
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let put = format!(
+        "PUT {UPLOADS_PATH}/{id}/chunks/0 HTTP/1.1\r\nhost: node\r\nauthorization: {bearer}\r\n\
+         idempotency-key: ik_ct35pt{n:018}\r\n{}: {digest}\r\ncontent-length: 1\r\n\r\nx",
+        nv_stx_mgmt_api::package::CHUNK_SHA256_HEADER
+    );
+    let (s, _, b) = ask(h, put.as_bytes());
+    assert_eq!(s, 200, "{b}");
+    let complete = format!(
+        "POST {UPLOADS_PATH}/{id}/complete HTTP/1.1\r\nhost: node\r\nauthorization: {bearer}\r\n\
+         idempotency-key: ik_ct35op{n:018}\r\ncontent-length: 0\r\n\r\n"
+    );
+    let (s, _, b) = ask(h, complete.as_bytes());
+    assert_eq!(s, 202, "{b}");
+    json(&b)["operation_id"].as_str().unwrap().to_owned()
+}
+
 fn without_request_id(body: &str) -> serde_json::Value {
     let mut v = json(body);
     v.as_object_mut().unwrap().remove("request_id");
@@ -580,8 +610,8 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
             ops.push((method.to_owned(), path.to_owned()));
         }
     }
-    assert_eq!(ops.len(), 20, "the routes this host serves: {ops:?}");
-    assert_eq!(reserved.len(), 2, "the Reserved rows: {reserved:?}");
+    assert_eq!(ops.len(), 22, "the routes this host serves: {ops:?}");
+    assert_eq!(reserved.len(), 1, "the Reserved rows: {reserved:?}");
     // logout revokes the bearer, so it runs last
     ops.sort_by_key(|(m, p)| (m.as_str(), p.as_str()) == ("DELETE", CURRENT_SESSION_PATH));
     let mut uploads = 0u32;
@@ -677,6 +707,13 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
                 "{target}?x=1"
             );
             answer
+        } else if path.contains("{operation_id}") {
+            // a completed one-byte upload mints an operation this caller initiated (an unknown ID is the concealed 404)
+            let op = complete_one_byte(&h, &bearer, &reserve, 900);
+            ask(
+                &h,
+                &with_auth(method, &path.replace("{operation_id}", &op), Some(&bearer)),
+            )
         } else if path.contains("{node_id}") {
             // the node view is self only: this host's own ID answers (another node's is the concealed 404)
             let target = path.replace("{node_id}", &node(11).to_text());
@@ -1398,20 +1435,21 @@ fn openapi_json_serves_only_the_non_planned_operations() {
     }
 }
 
-/// A Reserved row (`GET /v1/operations`, INV-MGT-34). DENY: without a session it is the 401, before the planned
-/// answer. ALLOW: with one it is 501 `ERR_FEATURE_PLANNED`, never the concealed 404.
+/// A Reserved row (`GET /v1/system/upgrades`, INV-MGT-34; `GET /v1/operations` is served since S6e-2). DENY: without a
+/// session it is the 401, before the planned answer. ALLOW: with one it is 501 `ERR_FEATURE_PLANNED`, never the
+/// concealed 404.
 #[test]
 fn a_reserved_row_answers_planned_only_to_a_session() {
     let d = tmp("reserved");
     let h = host(&d.0, 21);
     claim(&h, "admin");
     let bearer = format!("Bearer {}", login(&h, "admin"));
-    let (status, _, body) = ask(&h, &with_auth("GET", "/v1/operations", None));
+    let (status, _, body) = ask(&h, &with_auth("GET", "/v1/system/upgrades", None));
     assert_eq!(
         (status, detail(&body)),
         (401, "AUZ_TOKEN_INVALID".to_owned())
     );
-    let (status, _, body) = ask(&h, &with_auth("GET", "/v1/operations", Some(&bearer)));
+    let (status, _, body) = ask(&h, &with_auth("GET", "/v1/system/upgrades", Some(&bearer)));
     assert_eq!(
         (status, detail(&body)),
         (501, "ERR_FEATURE_PLANNED".to_owned()),
