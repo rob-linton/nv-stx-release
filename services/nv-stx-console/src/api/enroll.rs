@@ -48,9 +48,10 @@ use nv_stx_types::id::{DeviceAuthorizationId, NodeId};
 use serde::{Deserialize, Serialize};
 
 use super::channel::{ChannelView, Channels};
-use super::{Answer, Console, entropy};
+use super::{Answer, Console, entropy, grants};
 use crate::store::{
-    AuthState, DeviceAuthorization, Enrollment, Rec, RegisteredDevice, TxnError, role_name,
+    AuthState, DeviceAuthorization, Enrollment, EnrollmentGrant, GrantState, Rec, RegisteredDevice,
+    TxnError, role_name,
 };
 
 /// The ceremony's collection.
@@ -153,7 +154,7 @@ pub(crate) fn unb64(s: &str, url: bool) -> Option<Vec<u8>> {
     (bits < 6 && acc & ((1 << bits) - 1) == 0 && b64(&out, url) == s).then_some(out)
 }
 
-fn sha256(parts: &[&[u8]]) -> [u8; 32] {
+pub(super) fn sha256(parts: &[&[u8]]) -> [u8; 32] {
     let mut m = Vec::new();
     for p in parts {
         m.extend_from_slice(p);
@@ -268,6 +269,10 @@ pub(crate) struct CreateRequest {
     /// Display only (§3.4.2); bounded here, not yet stored or shown.
     #[serde(default)]
     pub(crate) agent: Option<AgentHint>,
+    /// §3.4.2/§3.4.5: an unattended enrollment grant, the COSE_Sign1 bytes in standard base64 (at most 4 KiB). Used
+    /// only to find the grant by digest; never stored or logged.
+    #[serde(default)]
+    pub(crate) enrollment_grant: Option<String>,
 }
 
 /// §3.4.2 `device_hint`: `{psid, model, serial?}`, each at most 64 bytes.
@@ -519,6 +524,15 @@ pub(crate) async fn create(body: &[u8], console: &Arc<Console>) -> Answer {
         return malformed();
     }
     let _ = (req.key_epoch, &req.claim_ref);
+    // §3.4.5: the grant is found by the digest of the bytes this console signed, so a match is a grant it minted
+    let grant_digest = match req.enrollment_grant.as_deref() {
+        None => None,
+        Some(g) if g.len() > grants::MAX_GRANT_B64 => return malformed(),
+        Some(g) => match unb64(g, false) {
+            Some(bytes) if !bytes.is_empty() => Some(hex(&sha256(&[&bytes]))),
+            _ => return malformed(),
+        },
+    };
     // ID_KEY_POSSESSION_FAILED (§3.4.2; SEAM-13 §3.6 `csr` row): the PKCS#10 is signed by the key it carries, its SAN
     // is this node, and its digest extension covers the nonce and the floor. That key is MK only through the
     // fingerprint below, which the administrator compares out of band at approve.
@@ -609,7 +623,10 @@ pub(crate) async fn create(body: &[u8], console: &Arc<Console>) -> Answer {
             if other_keys >= PENDING_PER_NODE {
                 return Err(con::CON_ENROLLMENT_BUDGET_EXHAUSTED);
             }
-            recs.push(Rec::Authorization(rec));
+            match grant_digest.as_deref() {
+                None => recs.push(Rec::Authorization(rec)),
+                Some(digest) => recs.extend(apply_grant(e, digest, rec, now)),
+            }
             Ok((recs, ()))
         })
     })
@@ -642,6 +659,67 @@ pub(crate) async fn create(body: &[u8], console: &Arc<Console>) -> Answer {
             binding_generation: g,
         },
     )
+}
+
+/// §3.4.5: the records a create carrying the grant of digest `digest` adds for `rec`. A usable grant (active, before
+/// `not_after`, naming `rec`'s fingerprint, sharing at least one action with the request, and no registration of the
+/// node under another MK) approves `rec` with the grant's actions ∩ the requested ones (in request order) and is
+/// consumed by it, in this batch. Anything else leaves `rec` pending for a human. Either way one audit record names
+/// what happened; none carries the grant bytes.
+fn apply_grant(e: &Enrollment, digest: &str, rec: DeviceAuthorization, now: u64) -> Vec<Rec> {
+    let at = Some((rec.id.clone(), rec.node_id.clone()));
+    let Some(g) = e.grant_by_digest(digest) else {
+        let a = grants::audit(grants::AUDIT_MISMATCH, now, None, None, at, "unknown_grant");
+        return vec![Rec::Authorization(rec), a];
+    };
+    let delegated: Vec<String> = rec
+        .requested_actions
+        .iter()
+        .filter(|r| g.delegated_actions.contains(r))
+        .cloned()
+        .collect();
+    let refusal = match g.state {
+        GrantState::Consumed => Some("consumed"),
+        GrantState::Revoked => Some("revoked"),
+        GrantState::Active if now >= g.not_after_unix_ms => Some("expired"),
+        GrantState::Active if !g.allowed_fingerprints.contains(&rec.fingerprint) => {
+            Some("fingerprint_not_allowed")
+        }
+        GrantState::Active if delegated.is_empty() => Some("no_common_action"),
+        GrantState::Active if registered_under_another_mk(e, &rec) => Some("recovery_required"),
+        GrantState::Active => None,
+    };
+    if let Some(why) = refusal {
+        let a = grants::audit(
+            grants::AUDIT_MISMATCH,
+            now,
+            None,
+            Some(g.id.clone()),
+            at,
+            why,
+        );
+        return vec![Rec::Authorization(rec), a];
+    }
+    let consumed = EnrollmentGrant {
+        state: GrantState::Consumed,
+        consumed_by: Some(rec.id.clone()),
+        ..g.clone()
+    };
+    let a = grants::audit(
+        grants::AUDIT_CONSUMED,
+        now,
+        Some(g.issued_by.clone()),
+        Some(g.id.clone()),
+        at,
+        "approved",
+    );
+    let approved = DeviceAuthorization {
+        state: AuthState::Approved,
+        delegated_actions: delegated,
+        approved_by: Some(g.issued_by.clone()),
+        ..rec
+    };
+    vec![Rec::Authorization(approved), Rec::Grant(consumed), a]
 }
 
 /// `GET /v1/system/device-authorizations` with exactly one filter (SEAM-23 §11 `S/device-authorizations`, "GET list

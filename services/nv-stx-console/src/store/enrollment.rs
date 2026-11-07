@@ -7,8 +7,9 @@
 use serde::{Deserialize, Serialize};
 
 use super::{
-    REC_CORE_BOOTSTRAP, REC_DEV_ARTIFACT, REC_DEV_BUILD, REC_DEV_BUNDLE, REC_DEV_SESSION,
-    REC_DEVICE_AUTHORIZATION, REC_OS_ACTION, REC_REGISTERED_DEVICE,
+    REC_AUDIT, REC_CORE_BOOTSTRAP, REC_DEV_ARTIFACT, REC_DEV_BUILD, REC_DEV_BUNDLE,
+    REC_DEV_SESSION, REC_DEVICE_AUTHORIZATION, REC_ENROLLMENT_GRANT, REC_OS_ACTION,
+    REC_REGISTERED_DEVICE,
 };
 
 /// §3.4.7's states.
@@ -338,6 +339,63 @@ pub(crate) struct CoreBootstrap {
     pub(crate) installed_unix_ms: u64,
 }
 
+/// An enrollment grant's states: usable once while `active`, then `consumed` by the create it approved, or
+/// `revoked` by an administrator. Expiry is read from `not_after_unix_ms`, never written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum GrantState {
+    Active,
+    Consumed,
+    Revoked,
+}
+
+/// One unattended enrollment grant this console minted (SEAM-23 §3.4.5; content SEAM-13 §3.6 rule 7), keyed by `eg`.
+/// It keeps what the grant says and the SHA-256 of the signed COSE_Sign1 bytes the administrator received once; the
+/// bytes themselves are never stored, so the journal holds no usable grant.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct EnrollmentGrant {
+    /// `eg_…`.
+    pub(crate) id: String,
+    /// The `NodeFingerprint` display forms it allows (never empty).
+    pub(crate) allowed_fingerprints: Vec<String>,
+    /// The action groups it approves, by name.
+    pub(crate) delegated_actions: Vec<String>,
+    /// The administrator who minted it, `pr_…`.
+    pub(crate) issued_by: String,
+    pub(crate) issued_unix_ms: u64,
+    pub(crate) not_after_unix_ms: u64,
+    pub(crate) state: GrantState,
+    /// SHA-256 of the signed bytes, lowercase hex: how a create's grant is found.
+    pub(crate) grant_sha256_hex: String,
+    /// The device authorization it approved, `dz_…`.
+    pub(crate) consumed_by: Option<String>,
+    /// The administrator who revoked it, `pr_…`.
+    pub(crate) revoked_by: Option<String>,
+}
+
+/// One interim `con.*` audit record (WP-D1-01 task 4), written in the same store batch as the change it records until
+/// the console's SEAM-18 path C1 exists. It names IDs and outcomes only: never grant bytes, a device code or a
+/// credential.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AuditRecord {
+    /// The kind, `con.…`.
+    pub(crate) kind: String,
+    /// Unix milliseconds (the console's system clock).
+    pub(crate) at_unix_ms: u64,
+    /// The administrator who acted, `pr_…`, when one did.
+    pub(crate) principal: Option<String>,
+    /// The grant, `eg_…`.
+    pub(crate) grant: Option<String>,
+    /// The device authorization, `dz_…`.
+    pub(crate) device_authorization: Option<String>,
+    /// The card, `nd_…`.
+    pub(crate) node_id: Option<String>,
+    /// A short outcome word (`approved`, `pending`, a reason).
+    pub(crate) outcome: String,
+}
+
 /// A record of an enrollment batch.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Rec {
@@ -349,6 +407,8 @@ pub(crate) enum Rec {
     Artifact(DevArtifact),
     Bundle(DevBundle),
     CoreBootstrap(CoreBootstrap),
+    Grant(EnrollmentGrant),
+    Audit(AuditRecord),
 }
 
 impl Rec {
@@ -362,6 +422,8 @@ impl Rec {
             Self::Artifact(x) => Some((REC_DEV_ARTIFACT, serde_json::to_vec(x).ok()?)),
             Self::Bundle(x) => Some((REC_DEV_BUNDLE, serde_json::to_vec(x).ok()?)),
             Self::CoreBootstrap(x) => Some((REC_CORE_BOOTSTRAP, serde_json::to_vec(x).ok()?)),
+            Self::Grant(x) => Some((REC_ENROLLMENT_GRANT, serde_json::to_vec(x).ok()?)),
+            Self::Audit(x) => Some((REC_AUDIT, serde_json::to_vec(x).ok()?)),
         }
     }
 
@@ -379,6 +441,8 @@ impl Rec {
             REC_CORE_BOOTSTRAP => serde_json::from_slice(payload)
                 .ok()
                 .map(Self::CoreBootstrap),
+            REC_ENROLLMENT_GRANT => serde_json::from_slice(payload).ok().map(Self::Grant),
+            REC_AUDIT => serde_json::from_slice(payload).ok().map(Self::Audit),
             _ => None,
         }
     }
@@ -395,6 +459,8 @@ pub(crate) struct Enrollment {
     pub(crate) artifacts: Vec<DevArtifact>,
     pub(crate) bundles: Vec<DevBundle>,
     pub(crate) core_bootstraps: Vec<CoreBootstrap>,
+    pub(crate) grants: Vec<EnrollmentGrant>,
+    pub(crate) audit: Vec<AuditRecord>,
 }
 
 impl Enrollment {
@@ -466,6 +532,14 @@ impl Enrollment {
                     self.bundles.push(x);
                 }
             }
+            Rec::Grant(x) => {
+                if let Some(slot) = self.grants.iter_mut().find(|y| y.id == x.id) {
+                    *slot = x;
+                } else {
+                    self.grants.push(x);
+                }
+            }
+            Rec::Audit(x) => self.audit.push(x),
             // insert only: a record, once written, is never replaced
             Rec::CoreBootstrap(x) => {
                 if !self
@@ -490,6 +564,18 @@ impl Enrollment {
     }
 
     /// The registered device `node_id`.
+    /// The enrollment grant `eg_…`.
+    pub(crate) fn grant(&self, id: &str) -> Option<&EnrollmentGrant> {
+        self.grants.iter().find(|g| g.id == id)
+    }
+
+    /// The enrollment grant whose signed bytes have this SHA-256 (lowercase hex).
+    pub(crate) fn grant_by_digest(&self, sha256_hex: &str) -> Option<&EnrollmentGrant> {
+        self.grants
+            .iter()
+            .find(|g| g.grant_sha256_hex == sha256_hex)
+    }
+
     pub(crate) fn device(&self, node_id: &str) -> Option<&RegisteredDevice> {
         self.devices.iter().find(|d| d.node_id == node_id)
     }

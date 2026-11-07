@@ -18,6 +18,11 @@
 //!   record (SEAM-17 §3.18.5-§3.18.6), JSON.
 //! - `0xC00A` `core_bootstrap` (insert by (`ds`, `seq`); WP-D1-01 T1, PDK role only): an `nv-stx-plugin core
 //!   bootstrap` record (SEAM-23 §3.20 "Bootstrap record"): never a binding, never an SSH credential, JSON.
+//! - `0xC00B` `enrollment_grant` (upsert by `eg`; WP-D1-01 task 4): an unattended enrollment grant's metadata and
+//!   consumption state (SEAM-23 §3.4.5, content SEAM-13 §3.6 rule 7), with the SHA-256 of its signed bytes; the signed
+//!   bytes themselves are never stored, JSON.
+//! - `0xC00C` `audit` (append; WP-D1-01 task 4, interim): a `con.*` audit record written in the same batch as the
+//!   change it records, until the console's SEAM-18 path C1 exists. No secret, grant bytes or credential, JSON.
 //!
 //! Interim: the payloads are a fixed binary layout (below) or JSON, not the deterministic CBOR §3.24 proposes; a
 //! batch is applied only once its `BATCH_END` frame is read; there are no snapshots or compaction; any torn, damaged, unknown or out-of-order frame fails
@@ -45,9 +50,10 @@ use nv_stx_types::principal::AuthorityScope;
 
 mod enrollment;
 pub(crate) use enrollment::{
-    AuthState, BootstrapVerification, BuildProfile, BuildState, BundleState, CoreBootstrap,
-    DevArtifact, DevBuild, DevBundle, DevSession, DevSessionState, DeviceAuthorization, Enrollment,
-    OsAction, OsActionKind, Rec, RegisteredDevice, TxnError,
+    AuditRecord, AuthState, BootstrapVerification, BuildProfile, BuildState, BundleState,
+    CoreBootstrap, DevArtifact, DevBuild, DevBundle, DevSession, DevSessionState,
+    DeviceAuthorization, Enrollment, EnrollmentGrant, GrantState, OsAction, OsActionKind, Rec,
+    RegisteredDevice, TxnError,
 };
 
 /// The journal's file name in the state directory.
@@ -73,6 +79,10 @@ pub(crate) const REC_DEV_BUNDLE: u16 = 0xC009;
 /// An `nv-stx-plugin core bootstrap` record of a PDK session (SEAM-23 §3.20 "Bootstrap record"; JSON payload,
 /// WP-D1-01 T1).
 pub(crate) const REC_CORE_BOOTSTRAP: u16 = 0xC00A;
+/// An unattended enrollment grant's record (SEAM-23 §3.4.5; JSON payload, WP-D1-01 task 4).
+pub(crate) const REC_ENROLLMENT_GRANT: u16 = 0xC00B;
+/// An interim `con.*` audit record (JSON payload, WP-D1-01 task 4; SEAM-18 path C1 is owed).
+pub(crate) const REC_AUDIT: u16 = 0xC00C;
 /// The only payload version slice 1 writes or reads.
 const PAYLOAD_V1: u16 = 1;
 /// The role byte of a PDK console (SEAM-23 console role).
@@ -395,7 +405,9 @@ impl ConsoleStore {
                             | REC_DEV_BUILD
                             | REC_DEV_ARTIFACT
                             | REC_DEV_BUNDLE
-                            | REC_CORE_BOOTSTRAP,
+                            | REC_CORE_BOOTSTRAP
+                            | REC_ENROLLMENT_GRANT
+                            | REC_AUDIT,
                             true,
                         ) => enrollment.apply(
                             Rec::decode(f.record_type, &f.payload)
@@ -514,6 +526,48 @@ impl ConsoleStore {
             .iter()
             .find(|a| a.principal_id == principal && a.state == CredentialState::Active)
             .map(|a| (a.login.clone(), a.generation)))
+    }
+
+    /// Whether the active administrator `principal` must change its password first (`None`: no such administrator).
+    ///
+    /// # Errors
+    /// [`StoreError::Unavailable`] if the store's lock is poisoned.
+    pub(crate) fn admin_must_change(
+        &self,
+        principal: PrincipalId,
+    ) -> Result<Option<bool>, StoreError> {
+        let s = self.state.lock().map_err(|_| StoreError::Unavailable)?;
+        Ok(s.admins
+            .iter()
+            .find(|a| a.principal_id == principal && a.state == CredentialState::Active)
+            .map(|a| a.must_change))
+    }
+
+    /// Sets the administrator `principal`'s `must_change` flag durably, its generation unchanged (tests: a session
+    /// issued before stays valid, so the routes' own refusal is what a test sees).
+    #[cfg(test)]
+    pub(crate) fn set_must_change(
+        &self,
+        principal: PrincipalId,
+        must_change: bool,
+    ) -> Result<(), StoreError> {
+        let mut s = self.state.lock().map_err(|_| StoreError::Unavailable)?;
+        let current = s
+            .admins
+            .iter()
+            .find(|a| a.principal_id == principal)
+            .cloned()
+            .ok_or(StoreError::Unavailable)?;
+        let updated = Admin {
+            must_change,
+            ..current
+        };
+        let payload = encode_admin(&updated).map_err(|_| StoreError::Unavailable)?;
+        let seq = s.next_seq;
+        append(&mut s.file, seq, REC_ADMIN, payload).map_err(|_| StoreError::OutcomeUnknown)?;
+        s.next_seq = seq.saturating_add(1);
+        apply_admin(&mut s.admins, updated);
+        Ok(())
     }
 }
 

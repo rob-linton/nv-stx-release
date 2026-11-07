@@ -38,19 +38,24 @@ use crate::store::tests::scratch;
 use crate::{KEYS_DIR, TLS_CERT_FILE, TLS_KEY, init, prepare};
 
 /// The card: its node, `MK` (in a role key store, as on the card) and request nonce.
-struct Card {
-    node: NodeId,
+pub(super) struct Card {
+    pub(super) node: NodeId,
     keys: FileKeyStore,
     spki: Vec<u8>,
     nonce: [u8; 32],
 }
 
 impl Card {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
+        Self::with_node(0x21)
+    }
+
+    /// A card whose node ID is 16 bytes of `b`.
+    pub(super) fn with_node(b: u8) -> Self {
         let keys = FileKeyStore::create(scratch("card-mk").join("keys")).unwrap();
         let spki = keys.generate(MK_KEY_NAME).unwrap();
         Self {
-            node: NodeId::from_bytes([0x21; 16]).unwrap(),
+            node: NodeId::from_bytes([b; 16]).unwrap(),
             keys,
             spki,
             nonce: [7; 32],
@@ -68,7 +73,7 @@ impl Card {
         b64(&der, false)
     }
 
-    fn fingerprint(&self) -> String {
+    pub(super) fn fingerprint(&self) -> String {
         NodeFingerprint::compute(self.node.as_bytes(), &self.spki)
             .unwrap()
             .display()
@@ -79,7 +84,7 @@ impl Card {
         self.create_at(console_identity, csr, 0)
     }
 
-    fn create_at(
+    pub(super) fn create_at(
         &self,
         console_identity: &str,
         csr: Option<String>,
@@ -102,7 +107,7 @@ impl Card {
         })
     }
 
-    fn redeem(&self, dz: &str, device_code: &str, poll_seq: u64) -> serde_json::Value {
+    pub(super) fn redeem(&self, dz: &str, device_code: &str, poll_seq: u64) -> serde_json::Value {
         let dz_bytes = nv_stx_types::id::DeviceAuthorizationId::parse_text(dz).unwrap();
         serde_json::json!({
             "device_code": device_code,
@@ -112,7 +117,7 @@ impl Card {
     }
 }
 
-fn post(path: &str, auth: Option<&str>, body: &serde_json::Value) -> String {
+pub(super) fn post(path: &str, auth: Option<&str>, body: &serde_json::Value) -> String {
     let body = body.to_string();
     let auth = auth.map_or_else(String::new, |a| format!("authorization: Bearer {a}\r\n"));
     format!(
@@ -121,21 +126,21 @@ fn post(path: &str, auth: Option<&str>, body: &serde_json::Value) -> String {
     )
 }
 
-fn get(path: &str, auth: Option<&str>) -> String {
+pub(super) fn get(path: &str, auth: Option<&str>) -> String {
     let auth = auth.map_or_else(String::new, |a| format!("authorization: Bearer {a}\r\n"));
     format!("GET {path} HTTP/1.1\r\nhost: localhost\r\n{auth}\r\n")
 }
 
-fn val(body: &str) -> serde_json::Value {
+pub(super) fn val(body: &str) -> serde_json::Value {
     serde_json::from_str(body).unwrap()
 }
 
-fn contains(hay: &[u8], needle: &[u8]) -> bool {
+pub(super) fn contains(hay: &[u8], needle: &[u8]) -> bool {
     hay.windows(needle.len()).any(|w| w == needle)
 }
 
 /// The console's key store under `state_dir`.
-fn console_keys(state_dir: &std::path::Path) -> FileKeyStore {
+pub(super) fn console_keys(state_dir: &std::path::Path) -> FileKeyStore {
     FileKeyStore::open(state_dir.join(KEYS_DIR)).unwrap()
 }
 

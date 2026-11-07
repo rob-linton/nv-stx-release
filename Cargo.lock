@@ -2119,6 +2119,7 @@ dependencies = [
  "nv-stx-auth",
  "nv-stx-config",
  "nv-stx-console-proto",
+ "nv-stx-dcbor",
  "nv-stx-errors",
  "nv-stx-identity",
  "nv-stx-journal",

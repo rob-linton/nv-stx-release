@@ -13,6 +13,7 @@ generic = []
 [dependencies]
 nv-stx-runtime = { workspace = true }
 nv-stx-console-proto = { workspace = true }
+nv-stx-dcbor = { workspace = true }
 nv-stx-package = { workspace = true }
 nv-stx-mgmt-api = { workspace = true, features = ["dev"] }
 nv-stx-auth = { workspace = true }

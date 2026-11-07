@@ -9,6 +9,8 @@
 //! - `serve` issues the CA certificate over the CA key ([`nv_stx_identity::cert::issue_device_mgmt_ca`]); the first
 //!   consuming redeem issues the card's credential under it ([`Issuer::issue`]), and the console stores the chain in
 //!   the `RegisteredDevice` so a re-delivery is byte-identical (INV-CON-06).
+//! - The CA key also signs the unattended enrollment grants (SEAM-13 §3.6 rule 7: COSE_Sign1, ES256, over
+//!   deterministic CBOR; [`Issuer::sign_grant`]). The store's DER signature is converted to COSE's fixed `r || s`.
 //! - The desired-state key signs nothing yet (receipts and transfer authorizations are later slices); its SPKI is
 //!   delivered for the card to pin (`desired_state_key_spki_b64`).
 //!
@@ -16,6 +18,8 @@
 
 use std::sync::Arc;
 
+use nv_stx_dcbor::DValue;
+use nv_stx_dcbor::cose::{CoseAlg, Sign1Error, Sign1Header, sign1};
 use nv_stx_identity::cert::{
     CertError, CertificateDer, CredentialRequest, IssueTime, MgmtCredential, issue_device_mgmt_ca,
     issue_mgmt_credential,
@@ -119,6 +123,17 @@ impl Issuer {
         &self.desired_state_spki
     }
 
+    /// An unattended enrollment grant's COSE_Sign1 over `payload` (deterministic CBOR, no external AAD), signed with
+    /// the device-management CA key (SEAM-13 §3.6 rule 7; SEAM-23 §3.4.5).
+    pub(crate) fn sign_grant(&self, payload: &DValue) -> Result<Vec<u8>, Sign1Error> {
+        sign1(&Sign1Header::new(CoseAlg::Es256), payload, &[], |tbs| {
+            self.keys
+                .sign(DEVICE_CA_KEY, tbs)
+                .ok()
+                .and_then(|der| der_to_fixed(&der))
+        })
+    }
+
     /// The card's management credential, `[leaf, CA]`, over `mk_spki` for (`console_identity`, `node_id`,
     /// `binding_generation`), issued at `now_s`.
     pub(crate) fn issue(
@@ -142,5 +157,63 @@ impl Issuer {
             },
             IssueTime(now_s),
         )
+    }
+}
+
+/// An ECDSA P-256 signature from ASN.1 DER (`SEQUENCE { INTEGER r, INTEGER s }`, short-form lengths: at most 72
+/// bytes) to COSE's fixed 64-byte `r || s` (RFC 9053 §2.1). `None` for anything else.
+fn der_to_fixed(der: &[u8]) -> Option<Vec<u8>> {
+    let rest = der.strip_prefix(&[0x30])?;
+    let (&len, rest) = rest.split_first()?;
+    if usize::from(len) != rest.len() {
+        return None;
+    }
+    let (r, rest) = der_uint(rest)?;
+    let (s, rest) = der_uint(rest)?;
+    if !rest.is_empty() {
+        return None;
+    }
+    let mut out = vec![0u8; 64];
+    out.get_mut(32usize.checked_sub(r.len())?..32)?
+        .copy_from_slice(r);
+    out.get_mut(64usize.checked_sub(s.len())?..64)?
+        .copy_from_slice(s);
+    Some(out)
+}
+
+/// One DER INTEGER of at most 32 value bytes (its sign byte dropped), and the bytes after it.
+fn der_uint(b: &[u8]) -> Option<(&[u8], &[u8])> {
+    let rest = b.strip_prefix(&[0x02])?;
+    let (&len, rest) = rest.split_first()?;
+    let (v, rest) = rest.split_at_checked(usize::from(len))?;
+    let v = match v {
+        [0, tail @ ..] if tail.first().is_some_and(|x| x & 0x80 != 0) => tail,
+        _ => v,
+    };
+    (!v.is_empty() && v.len() <= 32).then_some((v, rest))
+}
+
+#[cfg(test)]
+mod der_tests {
+    use super::der_to_fixed;
+
+    #[test]
+    fn der_signatures_become_fixed_r_s_and_anything_else_is_refused() {
+        // r with a sign byte, s short (31 bytes): both left-padded into 32
+        let mut der = vec![0x30, 2 + 33 + 2 + 31, 0x02, 33, 0x00];
+        der.extend([0x80; 32]);
+        der.extend([0x02, 31]);
+        der.extend([0x11; 31]);
+        let f = der_to_fixed(&der).unwrap();
+        assert_eq!(&f[..32], &[0x80; 32]);
+        assert_eq!(f[32], 0);
+        assert_eq!(&f[33..], &[0x11; 31]);
+        for bad in [&der[..der.len() - 1], &[0x31, 0][..], &[][..]] {
+            assert_eq!(der_to_fixed(bad), None);
+        }
+        let mut long = vec![0x30, 2 + 33 + 2 + 1, 0x02, 33, 0x01];
+        long.extend([0x80; 32]);
+        long.extend([0x02, 1, 1]);
+        assert_eq!(der_to_fixed(&long), None, "a 33-byte r without a sign byte");
     }
 }

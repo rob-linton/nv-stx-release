@@ -8,6 +8,8 @@
 //!   INV-AUZ-49). A node's token, another console's, or any other scheme is the §3.8 401 `AUZ_TOKEN_INVALID`.
 //! - The device-authorization ceremony and the registry ([`enroll`], slice 2): create and redeem without a session,
 //!   lookup, item, approve, deny and the registry with this console's session.
+//! - The unattended enrollment grants ([`grants`], WP-D1-01 task 4): create, list, item and revoke with this console's
+//!   session, unrestricted and not under `must_change`.
 //! - Every other route needs the same session; a verified caller on an unknown route gets the concealed 404.
 //! - Framing: one HTTP/1.1 request per connection (ALPN `http/1.1`), the head and the body at most 16 KiB each,
 //!   `Content-Length` only; a request or handshake over [`REQUEST_DEADLINE`] is closed. At most [`MAX_CONNECTIONS`]
@@ -51,6 +53,7 @@ use crate::store::{Accounts, CONSOLE_ADMIN_ROLE, ConsoleStore};
 pub(crate) mod channel;
 pub(crate) mod dev;
 pub(crate) mod enroll;
+pub(crate) mod grants;
 pub(crate) mod issuer;
 
 /// The head and the body bound.
@@ -514,6 +517,14 @@ async fn route<S: AsyncRead + Unpin>(
     let dev_artifact = dev::artifact_path(&head.target);
     let dev_bundle = dev::bundle_path(&head.target);
     let dev_core_bootstrap = dev::core_bootstrap_path(&head.target);
+    let grant_rest = head
+        .target
+        .strip_prefix(grants::ENROLLMENT_GRANTS_PATH)
+        .and_then(|r| r.strip_prefix('/'));
+    let grant_item = grant_rest.filter(|g| !g.is_empty() && !g.contains('/'));
+    let grant_revoke = grant_rest
+        .and_then(|r| r.strip_suffix("/revoke"))
+        .filter(|g| !g.is_empty() && !g.contains('/'));
     let item = authorization
         .as_deref()
         .and_then(|r| r.strip_prefix('/'))
@@ -561,6 +572,15 @@ async fn route<S: AsyncRead + Unpin>(
             enroll::deny(dz, &body, &session, console).await
         }
         ("GET", enroll::REGISTERED_DEVICES_PATH) => enroll::devices(console),
+        // the §3.4.5 unattended enrollment grants (console:devices.approve)
+        ("POST", grants::ENROLLMENT_GRANTS_PATH) => grants::create(&body, &session, console).await,
+        ("GET", grants::ENROLLMENT_GRANTS_PATH) => grants::list(&session, console),
+        ("GET", _) if grant_item.is_some() => {
+            grants::get(grant_item.unwrap_or_default(), &session, console)
+        }
+        ("POST", _) if grant_revoke.is_some() => {
+            grants::revoke(grant_revoke.unwrap_or_default(), &body, &session, console).await
+        }
         ("GET", _) if device.is_some() => enroll::device(device.unwrap_or_default(), console),
         // the PDK role's /dev/v1 sessions (SEAM-17 §3.18.5), console session only
         ("POST", dev::DEV_SESSIONS_PATH) => dev::create(&body, &session, console).await,
