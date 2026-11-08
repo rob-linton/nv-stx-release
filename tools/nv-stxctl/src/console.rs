@@ -108,6 +108,8 @@ pub(crate) enum ConsoleCommand {
         /// The approval's reason.
         reason: String,
     },
+    /// `console groups …` (WP-D3-29 task 5; [`groups`]).
+    Groups(groups::GroupsCommand),
 }
 
 impl ConsoleCommand {
@@ -209,6 +211,7 @@ pub(crate) fn parse_argv_with(
     let (mut endpoint, mut pin, mut token_file, mut output_flag) = (None, None, None, None);
     // slice 2: the authorization verbs' own options
     let (mut code_flag, mut fingerprint, mut actions_flag, mut reason) = (None, None, None, None);
+    let mut if_match = None;
     let mut it = argv.iter();
     let mut words = Vec::new();
     while let Some(&a) = it.next() {
@@ -221,6 +224,7 @@ pub(crate) fn parse_argv_with(
             "--fingerprint" => &mut fingerprint,
             "--actions" => &mut actions_flag,
             "--reason" => &mut reason,
+            "--if-match" => &mut if_match,
             "--ca-file" => {
                 return Err(
                     "--ca-file pins a node's MK: the console is pinned by --pin sha256:<anchor>"
@@ -250,6 +254,9 @@ pub(crate) fn parse_argv_with(
                 .map(|_| (*id).to_owned())
                 .map_err(|_| format!("{id} is not a node ID (nd_…)"))?,
         ),
+        ["console", "groups", rest @ ..] => {
+            ConsoleCommand::Groups(groups::parse(rest, if_match.take())?)
+        }
         ["console", "authorizations", "list"] => ConsoleCommand::AuthorizationsList {
             user_code: code_flag.map(user_code).transpose()?,
         },
@@ -291,6 +298,9 @@ pub(crate) fn parse_argv_with(
         }
     };
     let approve = matches!(command, ConsoleCommand::AuthorizationsApprove { .. });
+    if if_match.is_some() {
+        return Err("--if-match belongs to `console groups rename|delete` only".to_owned());
+    }
     if code_flag.is_some() && !matches!(command, ConsoleCommand::AuthorizationsList { .. }) {
         return Err("--user-code belongs to `console authorizations list` only".to_owned());
     }
@@ -494,6 +504,7 @@ pub(crate) fn run(
             format!("{DEVICE_AUTHORIZATIONS_PATH}?user_code={user_code}"),
             Some(Decision::Deny { reason }),
         ),
+        ConsoleCommand::Groups(g) => return groups::run(c, g, &host, token.as_deref(), out, err),
     };
     let Ok(req) = get(&target) else {
         let _ = writeln!(err, "nv-stxctl: {host}: not a valid request");
@@ -580,6 +591,8 @@ pub(crate) fn run(
         Err(f) => failed(&host, &f, c.command.mutation(), err),
     }
 }
+
+mod groups;
 
 #[cfg(test)]
 mod tests;

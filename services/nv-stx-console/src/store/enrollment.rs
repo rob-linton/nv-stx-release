@@ -8,10 +8,11 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use super::groups::{self, DeviceGroup};
 use super::{
     REC_AUDIT, REC_CORE_BOOTSTRAP, REC_DEV_ARTIFACT, REC_DEV_BUILD, REC_DEV_BUNDLE,
-    REC_DEV_SESSION, REC_DEVICE_AUTHORIZATION, REC_ENROLLMENT_GRANT, REC_OS_ACTION,
-    REC_REGISTERED_DEVICE,
+    REC_DEV_SESSION, REC_DEVICE_AUTHORIZATION, REC_DEVICE_GROUP, REC_ENROLLMENT_GRANT,
+    REC_OS_ACTION, REC_REGISTERED_DEVICE,
 };
 
 /// §3.4.7's states.
@@ -467,6 +468,8 @@ pub(crate) enum Rec {
     CoreBootstrap(CoreBootstrap),
     Grant(EnrollmentGrant),
     Audit(AuditRecord),
+    /// A device group (`0xC011`, [`groups`]).
+    Group(DeviceGroup),
 }
 
 impl Rec {
@@ -482,6 +485,7 @@ impl Rec {
             Self::CoreBootstrap(x) => Some((REC_CORE_BOOTSTRAP, serde_json::to_vec(x).ok()?)),
             Self::Grant(x) => Some((REC_ENROLLMENT_GRANT, serde_json::to_vec(x).ok()?)),
             Self::Audit(x) => Some((REC_AUDIT, serde_json::to_vec(x).ok()?)),
+            Self::Group(x) => Some((REC_DEVICE_GROUP, serde_json::to_vec(x).ok()?)),
         }
     }
 
@@ -501,6 +505,7 @@ impl Rec {
                 .map(Self::CoreBootstrap),
             REC_ENROLLMENT_GRANT => serde_json::from_slice(payload).ok().map(Self::Grant),
             REC_AUDIT => serde_json::from_slice(payload).ok().map(Self::Audit),
+            REC_DEVICE_GROUP => serde_json::from_slice(payload).ok().map(Self::Group),
             _ => None,
         }
     }
@@ -519,6 +524,8 @@ pub(crate) struct Enrollment {
     pub(crate) core_bootstraps: Vec<CoreBootstrap>,
     pub(crate) grants: Vec<EnrollmentGrant>,
     pub(crate) audit: Vec<AuditRecord>,
+    /// The device groups, tombstones included ([`groups`]).
+    pub(crate) device_groups: Vec<DeviceGroup>,
 }
 
 impl Enrollment {
@@ -598,6 +605,7 @@ impl Enrollment {
                 }
             }
             Rec::Audit(x) => self.audit.push(x),
+            Rec::Group(x) => groups::apply(&mut self.device_groups, x),
             // insert only: a record, once written, is never replaced
             Rec::CoreBootstrap(x) => {
                 if !self

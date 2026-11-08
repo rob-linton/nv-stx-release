@@ -56,6 +56,7 @@ pub(crate) mod channel;
 pub(crate) mod dev;
 pub(crate) mod enroll;
 pub(crate) mod grants;
+pub(crate) mod groups;
 pub(crate) mod issuer;
 
 /// The head and the body bound.
@@ -648,6 +649,32 @@ async fn route<S: AsyncRead + Unpin>(
         ("PATCH", _) if device.is_some() => {
             enroll::patch_device(
                 device.unwrap_or_default(),
+                if_match,
+                &body,
+                &session,
+                console,
+            )
+            .await
+        }
+        // WP-D3-29 task 5: the device groups (reads console:devices.read, writes console:devices.admin)
+        ("POST", groups::DEVICE_GROUPS_PATH) => groups::create(&body, &session, console).await,
+        ("GET", groups::DEVICE_GROUPS_PATH) => groups::list(console),
+        ("GET", t) if groups::item(t).is_some() => {
+            groups::get(groups::item(t).unwrap_or_default(), console)
+        }
+        ("PATCH", t) if groups::item(t).is_some() => {
+            groups::rename(
+                groups::item(t).unwrap_or_default(),
+                if_match,
+                &body,
+                &session,
+                console,
+            )
+            .await
+        }
+        ("DELETE", t) if groups::item(t).is_some() => {
+            groups::delete(
+                groups::item(t).unwrap_or_default(),
                 if_match,
                 &body,
                 &session,
