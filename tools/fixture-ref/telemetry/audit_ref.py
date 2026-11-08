@@ -655,6 +655,9 @@ UPLOAD = bytes.fromhex("7075000000000000000000000000000f")
 K_DEV_ENABLE, K_DEV_DISABLE, K_DEV_REFUSED = 0x000A0002, 0x000A0003, 0x000A0004
 K_DEV_INELIGIBLE = 0x000A0005  # S1.8 task 7 (R6): the disable sequence's end, action 6
 LOCAL_DEVELOPMENT_ENABLE, LOCAL_DEVELOPMENT_DISABLE = 5, 6
+# WP-D1-05 task 5: dev.grant.create (provisional code; 0x000A0006/7 are reserved for dep.helper.*), action 1 unrouted
+K_DEV_GRANT_CREATE, ACTION_UNROUTED = 0x000A0008, 1
+DEBUG_GRANT = bytes.fromhex("64620000000000000000000000000012")
 # SEAM-23 console registration (ruling R3): con.binding.requested; action 10 = system.console_bindings.create
 K_CON_REQUESTED = 0x000B0001
 CONSOLE_BINDINGS_CREATE = 10
@@ -924,6 +927,14 @@ def goldens():
         "binding_id": CON_BINDING, "binding_generation": 2, "from_revision": 1, "to_revision": 2,
         "approval_groups": bytes([1, 7]), "effective_groups": bytes([1])}}
     g["kind-con-delegation-updated"] = ev
+    # WP-D1-05 task 5 (XO ruling (A), nv-stx-59's amendment): POST /local/v1/development/grants by node-root, in the
+    # grant's LocalOnly batch beside its 0x0051 record; the grant as the target, stamped development at its epoch with
+    # the signature policy bypassed, action 1 `unrouted` (the route has no SEAM-17 audit_code yet), no details
+    ev = base(47, K_DEV_GRANT_CREATE)
+    ev.update(source=agent, actor={"node_root": {"gid": 0, "pid": 4242}}, action=ACTION_UNROUTED, request_id=b"",
+              claim_class=3, mode={"development": {"epoch": 3, "signature_policy": 2}},
+              target={"scope": dict(NODE_SCOPE), "resource_kind": "debug_grant", "resource_id": DEBUG_GRANT})
+    g["kind-dev-grant-create"] = ev
     # every outcome (succeeded and denied above)
     ev = base(5)
     ev["outcome"] = {"failed": {"error_code": "MGT_LOCAL_PERSIST_FAILED"}}

@@ -18,10 +18,17 @@
 //!   `identity_floors::follows`: the epoch rises, or a `Disabling` is completed by `ProductionIneligible` at the same
 //!   epoch). An undecodable or out-of-order record refuses; it is never read as `Production` or as any mode.
 //!
+//! - the grants are the `0x0051 DevelopmentGrant` records ([`grants_of`]; SEAM-17 §3.18.4, the agent's root-only
+//!   `development grant create`): every one must decode through `nv_stx_config::dev_grant_record`, or the whole read
+//!   refuses (fail closed, as for `0x8050`). A grant is active only on the boot it names, while CLOCK_BOOTTIME is below
+//!   its expiry; its remaining lifetime comes from that clock alone, never from wall time. The current boot_id and
+//!   CLOCK_BOOTTIME are read beneath the root ([`current_boot_id`], [`boottime_ms`]: `/proc/sys/kernel/random/boot_id`
+//!   and `/proc/uptime`, whose first field is CLOCK_BOOTTIME, the same source the agent's writer reads).
+//!
 //! A read is a snapshot of the committed state at that instant: a frame the agent commits after it is simply not seen,
-//! exactly as if the read had run a moment earlier. The `0x0051` grants have no codec or writer yet, so they are not
-//! read here (the debugger port keeps failing closed for them).
+//! exactly as if the read had run a moment earlier.
 
+use nv_stx_config::dev_grant_record as grant_rec;
 use nv_stx_config::devmode::{NEVER_ENTERED, NodeMode};
 use nv_stx_config::devmode_record as mode_rec;
 use nv_stx_journal::frame::Frame;
@@ -30,6 +37,7 @@ use nv_stx_types::generation::DevelopmentEpoch;
 use rustix::fs::Dir;
 use rustix::io::Errno;
 
+use crate::debugger::Grant;
 use crate::fsview::{self, Kind, Meta};
 use crate::queue::{Refusal, errno};
 use crate::unit_control::Host;
@@ -205,6 +213,78 @@ pub(crate) fn mode_of(frames: &[Frame]) -> Result<(NodeMode, DevelopmentEpoch), 
 /// The persisted `(mode, epoch)` of the host journal beneath `h`'s root.
 pub(crate) fn persisted_mode(h: &Host) -> Result<(NodeMode, DevelopmentEpoch), Refusal> {
     mode_of(&committed_frames(h)?)
+}
+
+/// The kernel's boot_id, relative to `/`.
+pub(crate) const BOOT_ID_REL: &str = "proc/sys/kernel/random/boot_id";
+
+/// The kernel's uptime, relative to `/`: its first field is CLOCK_BOOTTIME.
+pub(crate) const UPTIME_REL: &str = "proc/uptime";
+
+/// The most bytes read from one of those files.
+const MAX_PROC_TEXT: u64 = 256;
+
+/// One kernel text file beneath `h`'s root: a regular file of the root's uid, at most [`MAX_PROC_TEXT`] bytes.
+fn kernel_text(h: &Host, rel: &str) -> Result<String, Refusal> {
+    let fd = fsview::open_file(&h.root, rel).map_err(|e| errno(rel, e))?;
+    let m = fsview::meta(&fd).map_err(|e| errno(rel, e))?;
+    if m.kind != Kind::Regular || m.uid != h.root_uid {
+        return Err(Refusal::refused(format!(
+            "/{rel} is not a regular file of the root's uid"
+        )));
+    }
+    let b = fsview::read_bounded(fd, MAX_PROC_TEXT).map_err(|e| errno(rel, e))?;
+    if u64::try_from(b.len()).unwrap_or(u64::MAX) > MAX_PROC_TEXT {
+        return Err(Refusal::refused(format!("/{rel} is longer than expected")));
+    }
+    String::from_utf8(b).map_err(|_| Refusal::refused(format!("/{rel} is not UTF-8")))
+}
+
+/// The current boot_id (`/proc/sys/kernel/random/boot_id` beneath the root); unreadable or malformed refuses.
+pub(crate) fn current_boot_id(h: &Host) -> Result<[u8; 16], Refusal> {
+    grant_rec::parse_boot_id(&kernel_text(h, BOOT_ID_REL)?)
+        .ok_or_else(|| Refusal::refused(format!("/{BOOT_ID_REL} is not a boot_id")))
+}
+
+/// CLOCK_BOOTTIME in ms (`/proc/uptime` beneath the root); unreadable or malformed refuses.
+pub(crate) fn boottime_ms(h: &Host) -> Result<u64, Refusal> {
+    grant_rec::boottime_ms_from_uptime(&kernel_text(h, UPTIME_REL)?)
+        .ok_or_else(|| Refusal::refused(format!("/{UPTIME_REL} is not an uptime")))
+}
+
+/// The `0x0051` grants of committed frames, in seq order, as the debugger's [`Grant`]s (module doc): `active` when the
+/// record's boot_id is `boot_id` and `now_boottime_ms` is below its expiry; `remaining_ms` the checked
+/// `issued + ttl - now`, or 0 when inactive. One record that does not decode refuses every grant.
+pub(crate) fn grants_of(
+    frames: &[Frame],
+    boot_id: &[u8; 16],
+    now_boottime_ms: u64,
+) -> Result<Vec<Grant>, Refusal> {
+    frames
+        .iter()
+        .filter(|f| f.record_type == grant_rec::RECORD_TYPE)
+        .map(|f| {
+            // per SEAM-17 §3.18.4, an unreadable grant is never read as any grant: the whole read fails closed
+            let r = grant_rec::decode(&f.payload, f.payload_version).map_err(|e| {
+                Refusal::refused(format!(
+                    "the 0x0051 record at seq {} does not decode ({e})",
+                    f.seq
+                ))
+            })?;
+            // INV-DEP-50 helper: a grant lives on its own boot and by CLOCK_BOOTTIME only
+            let remaining = r.remaining_ms(boot_id, now_boottime_ms);
+            Ok(Grant {
+                grant_id: r.grant_id,
+                epoch: r.development_epoch,
+                active: remaining.is_some(),
+                capabilities: r.capabilities.iter().map(|c| c.code()).collect(),
+                build_digest: r.build_digest,
+                pid: r.pid,
+                start_time_ticks: r.start_time_ticks,
+                remaining_ms: remaining.unwrap_or(0),
+            })
+        })
+        .collect()
 }
 
 #[cfg(test)]

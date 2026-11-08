@@ -367,6 +367,21 @@ details_schema = "none"
 owner_seam     = "SEAM-19"
 arch_source    = "ADMIN §9.5 L336, L344 (disable sequence, production-ineligible until requalification); PDE §8 L168 (interrupted restoration stays fail-closed); MVP §16 L1087 (security audit)"
 
+# `dev.grant.create` (WP-D1-05 task 5, XO ruling (A) and nv-stx-59's amendment, 8 November 2026; provisional code,
+# 0x000A0006 and 0x000A0007 being reserved for dep.helper.completed/refused): the J1 record of `POST
+# /local/v1/development/grants` on agent.admin.local, written in the grant's one LocalOnly batch beside its 0x0051
+# DevelopmentGrant record, so a grant is never durable without its audit. Actor node-root (uid 0); target the grant
+# (`debug_grant`, resource_id the grant ID's 16 bytes); mode stamp development at the grant's epoch, signature policy
+# bypassed; no details. `action` is 1 `unrouted` until SEAM-17 registers the route's audit_code (owed).
+[[kind]]
+code           = 0x000A0008
+name           = "dev.grant.create"
+stream         = "node"
+requirement    = "A1"
+details_schema = "none"
+owner_seam     = "SEAM-17"
+arch_source    = "ADMIN §9.5 L338 (attaching, pausing or changing a process requires its specific grant); SEAM-17 §3.18.4 (DebugGrant, journal record 0x0051)"
+
 # MASTER_PLAN §9.4.19 task 1, slice 1 (nv-stx3's ruling R3, 7 November 2026): the card-side record of `POST
 # /v1/system/console-bindings`, written by the agent in the register batch beside the pending 0x8021 binding and its
 # 0x8023 console_pairing claim. The first CON row; `action` 10 = system.console_bindings.create (SEAM-17 MGT

@@ -32,9 +32,9 @@
 //!   unit is stopped by its unit name, so systemd signals only the unit's own processes and no bare PID is signalled.
 //!
 //! The own table ([`OWN_TABLE`], beside the done ring, root 0600, at most [`MAX_DEBUGGERS`] entries) is written
-//! atomically. The host-journal facts come through a port: its production implementation reads the mode and epoch
-//! read-only from the host journal (`journal_read`) and fails closed for the `0x0051` grants, whose record has no
-//! codec or writer yet (so `LaunchDebugger` cannot pass on a card until it does); the verified manifest of a staged
+//! atomically. The host-journal facts come through a port: its production implementation reads the mode, the epoch and
+//! the `0x0051` grants read-only from the host journal (`journal_read`; the agent's root-only `development grant
+//! create` writes them), each grant judged on the current boot and CLOCK_BOOTTIME; the verified manifest of a staged
 //! artifact comes through a port whose production implementation reads the staged `.manifest.json` (it fails closed
 //! until the agent writes that file, nv-stx-59's follow-up).
 
@@ -173,13 +173,9 @@ pub(crate) trait DevState {
 }
 
 /// The production development facts, from the host journal beneath the host's root. The mode and epoch are the
-/// `0x8050` floor reading of [`journal_read`]. The `0x0051` `DevelopmentGrant` record has no codec and no writer yet
-/// (SEAM-17 §3.18.4), so the grants fail closed: `InstallDebugTool` and `StopDebugger` can pass on a card, and
-/// `LaunchDebugger` cannot until that record exists.
+/// `0x8050` floor reading of [`journal_read`]; the grants are its `0x0051 DevelopmentGrant` records
+/// ([`journal_read::grants_of`]), judged against the current boot_id and CLOCK_BOOTTIME, both read beneath the root.
 pub(crate) struct JournalDevState<'a>(pub(crate) &'a Host);
-
-/// Why the production grants refuse.
-pub(crate) const GRANTS_OWED: &str = "the 0x0051 DevelopmentGrant record has no codec or writer yet, so no grant can be read (grant reader owed)";
 
 impl DevState for JournalDevState<'_> {
     fn mode(&mut self) -> Result<(NodeMode, DevelopmentEpoch), Refusal> {
@@ -187,7 +183,11 @@ impl DevState for JournalDevState<'_> {
     }
 
     fn grants(&mut self) -> Result<Vec<Grant>, Refusal> {
-        Err(Refusal::refused(GRANTS_OWED))
+        let frames = journal_read::committed_frames(self.0)?;
+        let boot_id = journal_read::current_boot_id(self.0)?;
+        // the clock is read after the frames, so a grant is never judged at an earlier instant than the read
+        let now = journal_read::boottime_ms(self.0)?;
+        journal_read::grants_of(&frames, &boot_id, now)
     }
 }
 
@@ -355,10 +355,10 @@ fn read_proc(path: &str) -> Result<Option<Vec<u8>>, Refusal> {
 
 /// `/proc/<pid>/stat` field 22 (`starttime`), parsed after the last `)` so a `comm` holding spaces or `)` cannot
 /// shift the fields.
+/// The one parser, shared with the agent's grant writer (`nv_stx_config::dev_grant_record`), so the start time a grant
+/// records and the one this compares are read alike.
 pub(crate) fn parse_stat_start(text: &str) -> Option<u64> {
-    let (_, rest) = text.rsplit_once(')')?;
-    // the first field after `)` is field 3 (state), so field 22 is the 20th
-    rest.split_whitespace().nth(19)?.parse().ok()
+    nv_stx_config::dev_grant_record::stat_start_time_ticks(text)
 }
 
 /// `/proc/<pid>/status` `Uid:`, `Gid:` and `TracerPid:`.

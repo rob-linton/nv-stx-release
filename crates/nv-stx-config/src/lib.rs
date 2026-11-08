@@ -16,6 +16,7 @@ pub const SEAM_VERSION: &str = "1.0";
 pub mod bom;
 pub mod bootstrap;
 pub mod core_layout;
+pub mod dev_grant_record;
 pub mod devmode;
 pub mod devmode_record;
 pub mod effective;

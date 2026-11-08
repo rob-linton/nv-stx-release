@@ -25,7 +25,7 @@ use nv_stx_journal::frame::Frame;
 use nv_stx_package::verify::AdmissionMode;
 use nv_stx_telemetry::audit::DecodedAuditEvent;
 use nv_stx_telemetry::audit::kinds::{
-    DEV_MODE_DISABLE, DEV_MODE_ENABLE, DEV_MODE_INELIGIBLE, DEV_MODE_REFUSED,
+    DEV_GRANT_CREATE, DEV_MODE_DISABLE, DEV_MODE_ENABLE, DEV_MODE_INELIGIBLE, DEV_MODE_REFUSED,
 };
 use nv_stx_types::generation::DevelopmentEpoch;
 
@@ -893,4 +893,195 @@ fn a_root_that_cannot_be_created_is_a_fault_and_disable_fails_closed() {
     fs::remove_file(dev_identity(&d.0)).unwrap();
     let c = dev_card(&d.0, true);
     assert_eq!(c.dev.state(), state(NodeMode::ProductionIneligible, 3));
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Grants (WP-D1-05 task 5; XO ruling (A), nv-stx-59's amendment)
+// ---------------------------------------------------------------------------------------------------------------
+
+/// A host whose answers the test chooses.
+struct FakeHost {
+    start: Result<u64, PidFault>,
+    boot: Option<[u8; 16]>,
+    now: Option<u64>,
+}
+
+impl GrantHost for FakeHost {
+    fn start_time_ticks(&self, _pid: u32) -> Result<u64, PidFault> {
+        self.start
+    }
+    fn boot_id(&self) -> Option<[u8; 16]> {
+        self.boot
+    }
+    fn boottime_ms(&self) -> Option<u64> {
+        self.now
+    }
+}
+
+const LIVE: FakeHost = FakeHost {
+    start: Ok(777),
+    boot: Some([0xb0; 16]),
+    now: Some(1_000_000),
+};
+
+fn grant_req() -> GrantRequest {
+    GrantRequest {
+        target_build: ArtifactDigest([0x5e; 32]),
+        pid: 4242,
+        capabilities: vec![DebugCapability::Attach],
+        ttl_ms: 60_000,
+        target_kind: TargetKind::Provider,
+    }
+}
+
+fn grant_frames(c: &DevCard) -> Vec<Frame> {
+    c.frames()
+        .into_iter()
+        .filter(|f| f.record_type == grant_rec::RECORD_TYPE)
+        .collect()
+}
+
+/// ALLOW: in development the grant binds the epoch the check read, the host's start time, boot and clock, and the
+/// grant and its `dev.grant.create` record are one batch; the mode, the floors and the `0x8050` history are untouched.
+#[test]
+fn a_grant_in_development_binds_the_current_epoch_and_is_one_batch_with_its_audit() {
+    let d = tmp("grant-allow");
+    let c = dev_card(&d.0, true);
+    c.dev.enable(ROOT, &request(Some("nvme1n1p1"))).unwrap();
+    let floors = c.floors.load().unwrap();
+    let floors = (floors.mode, floors.development_epoch);
+    let before = c.frames().len();
+    let view = c.dev.create_grant_on(ROOT, &grant_req(), &LIVE).unwrap();
+    let frames = c.frames();
+    let new: Vec<u16> = frames[before..].iter().map(|f| f.record_type).collect();
+    assert_eq!(new, vec![grant_rec::RECORD_TYPE, AUDIT_RECORD]);
+    let rec = grant_rec::decode(&frames[before].payload, frames[before].payload_version).unwrap();
+    assert_eq!(rec.development_epoch, epoch(2));
+    assert_eq!(
+        (rec.start_time_ticks, rec.boot_id, rec.issued_boottime_ms),
+        (777, [0xb0; 16], 1_000_000)
+    );
+    assert_eq!(rec.grant_id.to_text(), view.grant_id);
+    assert_eq!(view.development_epoch, "2");
+    assert_eq!(view.capabilities, vec!["attach"]);
+    assert_eq!(rec.remaining_ms(&[0xb0; 16], 1_000_000), Some(60_000));
+    assert_eq!(c.audit_kinds().last(), Some(&DEV_GRANT_CREATE));
+    assert_eq!(c.dev.state(), state(NodeMode::Development, 2));
+    let after = c.floors.load().unwrap();
+    assert_eq!((after.mode, after.development_epoch), floors);
+    assert_eq!(c.mode_frames(), 1);
+}
+
+/// DENY: outside development (production, and after a disable) no grant is written, only the refusal record; a
+/// grant of the earlier epoch is never re-bound.
+#[test]
+fn a_grant_outside_development_is_refused_and_writes_only_its_refusal() {
+    let d = tmp("grant-prod");
+    let c = dev_card(&d.0, true);
+    assert_eq!(
+        c.dev.create_grant_on(ROOT, &grant_req(), &LIVE),
+        Err(Refused::NotInDevelopment)
+    );
+    c.dev.enable(ROOT, &request(Some("nvme1n1p1"))).unwrap();
+    c.dev.create_grant_on(ROOT, &grant_req(), &LIVE).unwrap();
+    c.dev.disable(ROOT, "done").unwrap();
+    assert_eq!(
+        c.dev.create_grant_on(ROOT, &grant_req(), &LIVE),
+        Err(Refused::NotInDevelopment)
+    );
+    assert_eq!(
+        grant_frames(&c).len(),
+        1,
+        "only the grant made in development"
+    );
+    let refusals = c
+        .audit_kinds()
+        .into_iter()
+        .filter(|k| *k == DEV_MODE_REFUSED)
+        .count();
+    assert_eq!(refusals, 2);
+}
+
+/// DENY (nv-stx-59's condition 3): a pid whose stat is missing, unreadable or unparsable, an unreadable boot_id and an
+/// unreadable clock each refuse before any write: no `0x0051`, only the refusal record.
+#[test]
+fn a_grant_whose_host_facts_cannot_be_read_is_refused_before_any_write() {
+    let d = tmp("grant-faults");
+    let c = dev_card(&d.0, true);
+    c.dev.enable(ROOT, &request(Some("nvme1n1p1"))).unwrap();
+    for (fault, reason) in [
+        (PidFault::NotRunning, "the pid is not running"),
+        (PidFault::Unreadable, "the pid's /proc stat cannot be read"),
+        (
+            PidFault::Unparsable,
+            "the pid's /proc stat start time does not parse",
+        ),
+    ] {
+        let host = FakeHost {
+            start: Err(fault),
+            ..LIVE
+        };
+        assert_eq!(
+            c.dev.create_grant_on(ROOT, &grant_req(), &host),
+            Err(Refused::Field {
+                code: mgt::MGT_FIELD_INVALID,
+                field: "pid",
+                reason,
+            })
+        );
+    }
+    for host in [
+        FakeHost { boot: None, ..LIVE },
+        FakeHost { now: None, ..LIVE },
+    ] {
+        assert_eq!(
+            c.dev.create_grant_on(ROOT, &grant_req(), &host),
+            Err(Refused::Code(err::ERR_INTERNAL))
+        );
+    }
+    assert!(grant_frames(&c).is_empty());
+    let refusals = c
+        .audit_kinds()
+        .into_iter()
+        .filter(|k| *k == DEV_MODE_REFUSED)
+        .count();
+    assert_eq!(refusals, 5);
+    // the production host on a pid that cannot exist: the same refusal
+    assert_eq!(
+        c.dev.create_grant(
+            ROOT,
+            &GrantRequest {
+                pid: u32::MAX,
+                ..grant_req()
+            }
+        ),
+        Err(Refused::Field {
+            code: mgt::MGT_FIELD_INVALID,
+            field: "pid",
+            reason: "the pid is not running",
+        })
+    );
+    assert!(grant_frames(&c).is_empty());
+}
+
+/// DENY: a batch the journal fails answers the persistence code (an I/O failure is ERR_OUTCOME_UNKNOWN, as for an
+/// enable) and leaves no grant; a full audit reserve is TEL_AUDIT_RESERVE_FULL.
+#[test]
+fn a_grant_whose_batch_fails_answers_the_persistence_code() {
+    let d = tmp("grant-persist");
+    let c = dev_card(&d.0, true);
+    c.dev.enable(ROOT, &request(Some("nvme1n1p1"))).unwrap();
+    c.journal.lock().unwrap().fail_next = true;
+    assert_eq!(
+        c.dev.create_grant_on(ROOT, &grant_req(), &LIVE),
+        Err(Refused::Code(err::ERR_OUTCOME_UNKNOWN))
+    );
+    c.journal.lock().unwrap().audit_full = true;
+    assert_eq!(
+        c.dev.create_grant_on(ROOT, &grant_req(), &LIVE),
+        Err(Refused::Code(tel::TEL_AUDIT_RESERVE_FULL))
+    );
+    c.journal.lock().unwrap().audit_full = false;
+    assert!(grant_frames(&c).is_empty());
+    assert_eq!(c.dev.state(), state(NodeMode::Development, 2));
 }

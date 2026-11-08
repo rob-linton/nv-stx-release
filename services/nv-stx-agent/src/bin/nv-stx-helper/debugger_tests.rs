@@ -20,6 +20,9 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
+use nv_stx_config::dev_grant_record::{DebugCapability, DevelopmentGrantRecord};
+
+use crate::journal_read::tests as jr;
 use crate::unit_control::{
     Call, Done, EpochSource, JournalEpoch, Systemctl, drain_queue, drain_queue_ports,
 };
@@ -712,7 +715,8 @@ fn ct_dep_59_production_dev_state_refuses_every_debugger_verb_with_zero_spawns()
 
 /// The production mode port over a journal in development at the request's epoch: `InstallDebugTool` passes (the mode
 /// is read from the journal, the rest of its checks as before), `StopDebugger` reaches its own-table check, and
-/// `LaunchDebugger` stops at the grants, which have no reader, with nothing spawned. A stale epoch still refuses.
+/// `LaunchDebugger` with no `0x0051` record stops at the grant (and, without the kernel's boot_id, at reading it), with
+/// nothing spawned. A stale epoch still refuses.
 #[test]
 fn ct_dep_59_the_journal_mode_admits_install_and_stop_and_launch_stops_at_the_grants() {
     let b = bed();
@@ -727,8 +731,13 @@ fn ct_dep_59_the_journal_mode_admits_install_and_stop_and_launch_stops_at_the_gr
         std::fs::read(tool_dir(&b).join("bin/gdbserver")).unwrap(),
         GDBSERVER
     );
+    // DENY: the boot_id cannot be read beneath the root, so no grant is judged
+    let e = drain_journal(&b, &mut f, &with_id(launch_req(&b), 31)).unwrap_err();
+    assert!(e.detail.contains("boot_id"), "{}", e.detail);
+    // DENY: the kernel facts readable, no grant written
+    crate::journal_read::tests::write_kernel(&b.dir, jr::BOOT_TEXT, "1000.00 1.00\n");
     let e = drain_journal(&b, &mut f, &launch_req(&b)).unwrap_err();
-    assert!(e.detail.contains("grant reader owed"), "{}", e.detail);
+    assert!(e.detail.contains("does not exist"), "{}", e.detail);
     let e = drain_journal(&b, &mut f, &stop_req(&[77])).unwrap_err();
     assert!(
         e.detail.contains("is not a debugger this helper launched"),
@@ -747,6 +756,159 @@ fn ct_dep_59_the_journal_mode_admits_install_and_stop_and_launch_stops_at_the_gr
         e.detail
     );
     nothing_installed(&b);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// LaunchDebugger over the production grants: a real host journal written with the 0x0051 codec
+// ---------------------------------------------------------------------------------------------------------------
+
+/// CLOCK_BOOTTIME of the beds' `proc/uptime`: 1000.00 s.
+const NOW_MS: u64 = 1_000_000;
+const NOW_UPTIME: &str = "1000.00 5.00\n";
+
+/// The matching grant as the agent writes it: epoch 3, this target (pid 4242, start 777, build `0x5e…`), Attach,
+/// issued at 880_000 for 240_500 ms, so 120_500 ms remain at [`NOW_MS`] (the fake ALLOW's `remaining_ms`).
+fn journal_grant() -> DevelopmentGrantRecord {
+    let mut g = jr::grant_record(EPOCH, 880_000, 240_500);
+    g.grant_id = GRANT.parse().unwrap();
+    g.build_digest = build();
+    g.pid = TARGET;
+    g.start_time_ticks = TARGET_START;
+    g
+}
+
+/// A request at `epoch` instead of [`EPOCH`].
+fn at_epoch(mut v: serde_json::Value, epoch: u64) -> serde_json::Value {
+    v["expected_development_epoch"] = serde_json::json!(epoch);
+    v
+}
+
+/// A bed whose host journal is in development at `epoch` with `grants`, the kernel at `boot`/`uptime`, the debug tool
+/// installed through the production port; the other ports fake (procs, launcher, manifests).
+fn journal_bed(
+    epoch: u64,
+    grants: &[DevelopmentGrantRecord],
+    boot: &str,
+    uptime: &str,
+) -> (Bed, Fakes) {
+    let b = bed();
+    let mut f = fakes(&b);
+    // the fake's grants are never read here: the production DevState reads the journal
+    f.w.borrow_mut().grants.clear();
+    jr::write_journal_with_grants(&b.dir, &[(NodeMode::Development, epoch)], grants);
+    jr::write_kernel(&b.dir, boot, uptime);
+    assert_eq!(
+        drain_journal(&b, &mut f, &at_epoch(install_req(&b), epoch)),
+        Ok(Done::Executed)
+    );
+    assert!(f.calls().is_empty());
+    (b, f)
+}
+
+/// The launch over the production grants refuses naming `cause`, with zero launcher calls and no own-table entry.
+fn journal_denied(
+    epoch: u64,
+    grants: &[DevelopmentGrantRecord],
+    boot: &str,
+    uptime: &str,
+    cause: &str,
+) {
+    let (b, mut f) = journal_bed(epoch, grants, boot, uptime);
+    let v = at_epoch(launch_req(&b), epoch);
+    let e = drain_journal(&b, &mut f, &v).unwrap_err();
+    assert_eq!(e.code, "DEP_HELPER_REFUSED");
+    assert!(
+        e.detail.contains(cause),
+        "{:?} does not name {cause:?}",
+        e.detail
+    );
+    assert_eq!(result(&b, OP_LAUNCH)["outcome"], "refused");
+    assert!(f.calls().is_empty(), "spawned: {:?}", f.calls());
+    assert_eq!(table_text(&b), "", "the own table changed");
+}
+
+/// DENY (XO's list): with the production `JournalDevState` over a real journal, each grant that does not match refuses
+/// `LaunchDebugger` through the queue with zero launcher calls: no grant, the wrong build, the wrong pid, the wrong
+/// start time, a stale epoch (a grant of epoch 3 while the journal is at 4), an expired grant, another boot_id, and a
+/// grant without Attach.
+#[test]
+fn ct_dep_59_journal_grants_refuse_every_mismatch_with_zero_launches() {
+    let boot = jr::BOOT_TEXT;
+    journal_denied(EPOCH, &[], boot, NOW_UPTIME, "does not exist");
+    let edit = |f: &dyn Fn(&mut DevelopmentGrantRecord)| {
+        let mut g = journal_grant();
+        f(&mut g);
+        vec![g]
+    };
+    journal_denied(
+        EPOCH,
+        &edit(&|g| g.build_digest = ArtifactDigest([0xab; 32])),
+        boot,
+        NOW_UPTIME,
+        "names another build",
+    );
+    journal_denied(
+        EPOCH,
+        &edit(&|g| g.pid = TARGET + 1),
+        boot,
+        NOW_UPTIME,
+        "names another pid",
+    );
+    journal_denied(
+        EPOCH,
+        &edit(&|g| g.start_time_ticks = TARGET_START + 1),
+        boot,
+        NOW_UPTIME,
+        "names another start time",
+    );
+    journal_denied(
+        EPOCH + 1,
+        &[journal_grant()],
+        boot,
+        NOW_UPTIME,
+        "is of epoch 3, not the persisted epoch 4",
+    );
+    // expired: 880_000 + 240_500 = 1_120_500, and the clock reads 1_120.50 s
+    journal_denied(
+        EPOCH,
+        &[journal_grant()],
+        boot,
+        "1120.50 5.00\n",
+        "is not active",
+    );
+    journal_denied(
+        EPOCH,
+        &[journal_grant()],
+        "b0b0b0b0-b0b0-b0b0-b0b0-b0b0b0b0b0b1\n",
+        NOW_UPTIME,
+        "is not active",
+    );
+    journal_denied(
+        EPOCH,
+        &edit(&|g| g.capabilities = vec![DebugCapability::Breakpoints, DebugCapability::Step]),
+        boot,
+        NOW_UPTIME,
+        "does not carry Attach",
+    );
+}
+
+/// ALLOW: the matching grant in the journal admits the launch, which reaches the launcher with exactly the systemd-run
+/// argv the fake ALLOW asserts (`RuntimeMaxSec=121` from the 120_500 ms the journal grant has left at the bed's clock),
+/// and the own table records it.
+#[test]
+fn ct_dep_59_a_journal_grant_allows_the_launch_with_the_exact_argv() {
+    let (b, mut f) = journal_bed(EPOCH, &[journal_grant()], jr::BOOT_TEXT, NOW_UPTIME);
+    assert_eq!(NOW_MS, 1_000_000);
+    assert_eq!(
+        drain_journal(&b, &mut f, &launch_req(&b)),
+        Ok(Done::Executed)
+    );
+    let res = result(&b, OP_LAUNCH);
+    assert_eq!(res["outcome"], "executed", "{res}");
+    let calls = f.calls();
+    assert_eq!(calls[0], LCall::Start(expected_argv(&b)));
+    assert!(calls.len() >= 2);
+    assert_eq!(table_text(&b), format!("4321 9001 4242 777 {IO} {GRANT}\n"));
 }
 
 // ---------------------------------------------------------------------------------------------------------------
