@@ -238,6 +238,9 @@ pub const BUCKET_OP_DELETE: u32 = 2;
 pub const BUCKET_OP_PUT_POLICY: u32 = 3;
 /// `BucketTarget.op`: DeleteBucketPolicy (WP-D0-17 PR-2): the bucket's document becomes the owner-only one.
 pub const BUCKET_OP_DELETE_POLICY: u32 = 4;
+/// `BucketTarget.op`: PutBucketVersioning (S4.6 slice 1): the bucket and a one-byte `document`, the requested state's
+/// `BucketRecord` code (2 Enabled, 3 Suspended).
+pub const BUCKET_OP_PUT_VERSIONING: u32 = 5;
 
 /// A multipart UploadPart target (pilot; the XO's approved multipart plan, 6 November 2026).
 #[derive(Clone, PartialEq, Eq, ::prost::Message)]

@@ -114,13 +114,17 @@ pub(crate) use endpoint::EndpointDirectory;
 /// GetObjectTagging likewise (S4.6, pilot): its oracle is CP-021's `get_object_tagging_args`, and it is answered from the
 /// resolved current version like a HEAD (`relay::tagging`), never relayed; its tag set is empty, as no version stores tags.
 /// GetBucketVersioning likewise (WP-D3-02): HeadBucket's checks and authorization (`s3:GetBucketVersioning`), then
-/// answered unversioned, as every bucket is with no versioning provider (operator directive, 3 November 2026);
-/// PutBucketVersioning stays 501 (`versioning_is_answered_unversioned_only_while_put_bucket_versioning_is_unserved`).
+/// answered unversioned, as every bucket is with no versioning provider (operator directive, 3 November 2026).
+/// PutBucketVersioning likewise (S4.6 slice 1): its oracles are CP-021's `put_bucket_versioning_args` and
+/// `parse_versioning`, authorized as `s3:PutBucketVersioning` on the bucket target, and dispatched as a `Bucket` target
+/// whose node version-lifecycle provider decides. No build installs one, so storage answers it 501 and no bucket is
+/// ever versioned: the unversioned answers above hold while storage's `versioning::installed()` is `None` (the
+/// tripwire `the_default_build_answers_501_not_installed`).
 /// UploadPartCopy likewise (S4.6, pilot): its oracle is CP-021's `upload_part_copy_args`, and it is relayed as a GET of
 /// the source's range and an UploadPart of the bytes (`copy::part_copy`), never normalized as one operation.
 /// ListObjects v1 likewise (WP-D3-02): its oracle is CP-021's `list_v1_args`, and it is answered over the same head scan
 /// as ListObjectVersions (`list_versions`), never relayed.
-pub(crate) const SERVED: [S3OperationId; 27] = [
+pub(crate) const SERVED: [S3OperationId; 28] = [
     S3OperationId::GetObject,
     S3OperationId::HeadObject,
     S3OperationId::GetObjectTagging,
@@ -131,6 +135,7 @@ pub(crate) const SERVED: [S3OperationId; 27] = [
     S3OperationId::HeadBucket,
     S3OperationId::GetBucketLocation,
     S3OperationId::GetBucketVersioning,
+    S3OperationId::PutBucketVersioning,
     S3OperationId::ListBuckets,
     S3OperationId::CreateBucket,
     S3OperationId::DeleteBucket,
@@ -677,6 +682,10 @@ impl<C: MonotonicClock> Pipeline<C> {
             S3OperationId::PutBucketPolicy => {
                 nv_stx_cp_021_s3::bucket::put_bucket_policy_args(&p).map(|_| ())
             }
+            // S4.6 slice 1: PutBucketVersioning's name, refused headers (x-amz-mfa) and body (1..=1 KiB)
+            S3OperationId::PutBucketVersioning => {
+                nv_stx_cp_021_s3::bucket::put_bucket_versioning_args(&p).map(|_| ())
+            }
             S3OperationId::GetBucketPolicy | S3OperationId::DeleteBucketPolicy => {
                 nv_stx_cp_021_s3::bucket::bucket_policy_args(&p)
             }
@@ -1117,7 +1126,7 @@ impl<C: MonotonicClock> Pipeline<C> {
                         Some(SuccessOutcome::GetBucketLocation { region: &ep.region })
                     }
                     // GetBucketVersioning likewise: with no versioning provider the bucket is unversioned (SERVED's
-                    // note; the bucket record never says otherwise while PutBucketVersioning is 501)
+                    // note; the bucket record never says otherwise while storage installs no provider)
                     S3OperationId::GetBucketVersioning => {
                         Some(SuccessOutcome::GetBucketVersioningUnversioned)
                     }
@@ -1170,9 +1179,23 @@ impl<C: MonotonicClock> Pipeline<C> {
                         streamed: None,
                     };
                 }
-                if authz::policy_op(p.op()) {
+                if authz::policy_op(p.op()) || p.op() == S3OperationId::PutBucketVersioning {
                     // the document is read and checked first, so a malformed one is 400 whatever storage's state
-                    let write = if p.op() == S3OperationId::PutBucketPolicy {
+                    let write = if p.op() == S3OperationId::PutBucketVersioning {
+                        let Some(key) = body_key.as_ref() else {
+                            tracing::error!(
+                                "a PutBucketVersioning reached its body without a re-fetched grant"
+                            );
+                            return fail(
+                                S3Error::code(nv_stx_errors::err::ERR_INTERNAL),
+                                Stage::Relay,
+                            );
+                        };
+                        match Box::pin(self.versioning_body(&p, ev, &header, key, body)).await {
+                            Ok(status) => create_bucket::BucketWrite::PutVersioning(status),
+                            Err(e) => return fail(e, Stage::Relay),
+                        }
+                    } else if p.op() == S3OperationId::PutBucketPolicy {
                         let Some(key) = body_key.as_ref() else {
                             tracing::error!(
                                 "a PutBucketPolicy reached its body without a re-fetched grant"

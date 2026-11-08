@@ -350,6 +350,7 @@ fn action_for(operation: OperationCode) -> ActionId {
         op::DELETE_BUCKET => "s3:DeleteBucket",
         op::PUT_BUCKET_POLICY => "s3:PutBucketPolicy",
         op::DELETE_BUCKET_POLICY => "s3:DeleteBucketPolicy",
+        op::PUT_BUCKET_VERSIONING => "s3:PutBucketVersioning",
         // ListObjectsV2, the one other operation these tests name
         _ => "s3:ListBucket",
     };
@@ -2417,6 +2418,8 @@ fn ct_auz_68_a_bucket_acceptance_issues_only_for_its_own_action() {
         (op::DELETE_BUCKET, "s3:DeleteBucket"),
         (op::PUT_BUCKET_POLICY, "s3:PutBucketPolicy"),
         (op::DELETE_BUCKET_POLICY, "s3:DeleteBucketPolicy"),
+        // S4.6 slice 1: the versioning write acts on the bucket too
+        (op::PUT_BUCKET_VERSIONING, "s3:PutBucketVersioning"),
     ];
     for (operation, own) in ops {
         let ctx = create_ctx(NS, operation, AccessClass::Admin, true);

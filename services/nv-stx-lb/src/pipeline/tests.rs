@@ -2565,28 +2565,89 @@ fn get_bucket_versioning_is_unversioned_for_the_owner_and_never_reaches_another_
         d.namespaces().iter().all(|n| n.as_slice() == A),
         "every envelope carries the endpoint's namespace"
     );
-    // PutBucketVersioning (the owner's own bucket) is refused before any lookup
+    // PutBucketVersioning without its configuration body is refused before any lookup
     let (x, d) = one(
         "p-ver-put",
         world(),
         ver("PUT", OWNER_KEY, SECRET, "own", "versioning"),
     );
-    assert_refused(&x, 501, "NotImplemented", "PutBucketVersioning");
+    assert_refused(
+        &x,
+        400,
+        "MissingRequestBodyError",
+        "PutBucketVersioning, no body",
+    );
     assert!(d.seen.lock().unwrap().is_empty(), "no META call");
 }
 
-/// The tripwire for the unversioned answers (#1043's review): GetBucketVersioning answers unversioned and
-/// ListObjectVersions lists each key's one head as its null, latest version only because no bucket can be versioned.
-/// Serving PutBucketVersioning breaks that, so this fails until both answers read the bucket's versioning state.
+/// The unversioned answers (#1043's review): GetBucketVersioning answers unversioned and ListObjectVersions lists each
+/// key's one head as its null, latest version only because no bucket can be versioned. S4.6 slice 1 serves
+/// PutBucketVersioning through storage, whose version-lifecycle provider decides, so the condition moved there: no
+/// build installs a provider, the tripwire `exec::versioning::tests::the_default_build_answers_501_not_installed` fails
+/// once one does, and both answers must then read the bucket's versioning state first.
 #[test]
-fn versioning_is_answered_unversioned_only_while_put_bucket_versioning_is_unserved() {
+fn versioning_is_answered_unversioned_only_while_storage_installs_no_versioning_provider() {
     assert!(SERVED.contains(&S3OperationId::GetBucketVersioning));
     assert!(SERVED.contains(&S3OperationId::ListObjectVersions));
-    assert!(
-        !SERVED.contains(&S3OperationId::PutBucketVersioning),
-        "PutBucketVersioning is served: GetBucketVersioning (mod.rs, GetBucketVersioningUnversioned) and \
-         ListObjectVersions (list_versions) must read the bucket's versioning state first"
+    assert!(SERVED.contains(&S3OperationId::PutBucketVersioning));
+}
+
+/// S4.6 slice 1: PutBucketVersioning (`PUT /<bucket>?versioning`, SEAM-07 §3.8 row 7) is checked by CP-021, authorized as
+/// `s3:PutBucketVersioning` on the bucket target (the owner only), and only then dispatched to storage.
+/// PRESERVE: the owner's `Enabled` and `Suspended` documents pass authorization (this world has no EXEC client: the
+/// authorized stage's 503 `DEP_NOT_READY`, never a success).
+/// DENY: a member who does not own the bucket is 403 at authorization; a malformed document is 400 `MalformedXML`;
+/// `MfaDelete` `Enabled` and an `x-amz-mfa` header are 501 (refused, never ignored); the header before any lookup.
+#[test]
+fn put_bucket_versioning_is_the_owners_and_reaches_storage_only_when_well_formed() {
+    let doc = |status: &str| {
+        format!(
+            "<VersioningConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Status>{status}</Status></VersioningConfiguration>"
+        )
+        .into_bytes()
+    };
+    let put = |akid: &str, secret: &str, body: &[u8], extra: &[(&str, &str)]| {
+        let len = body.len().to_string();
+        let mut h: Vec<(&str, &str)> = vec![("content-length", len.as_str())];
+        h.extend_from_slice(extra);
+        signed_query_at("PUT", NAME, "/own", "versioning", &h, akid, secret, 0)
+    };
+    let enabled = doc("Enabled");
+    let suspended = doc("Suspended");
+    let bad = doc("On");
+    let mfa = b"<VersioningConfiguration><Status>Enabled</Status><MfaDelete>Enabled</MfaDelete></VersioningConfiguration>".to_vec();
+    let (a, _, _) = answers_with_bodies(
+        "p-ver-put-body",
+        world(),
+        vec![
+            (put(OWNER_KEY, SECRET, &enabled, &[]), enabled.clone()),
+            (put(OWNER_KEY, SECRET, &suspended, &[]), suspended.clone()),
+            (put(OTHER_KEY, OTHER_SECRET, &enabled, &[]), enabled.clone()),
+            (put(OWNER_KEY, SECRET, &bad, &[]), bad.clone()),
+            (put(OWNER_KEY, SECRET, &mfa, &[]), mfa.clone()),
+        ],
     );
+    for x in &a {
+        assert_eq!(x.op, Some(S3OperationId::PutBucketVersioning));
+    }
+    assert_authorized(&a[0], "the owner's Enabled");
+    assert_authorized(&a[1], "the owner's Suspended");
+    assert_refused(
+        &a[2],
+        403,
+        "AccessDenied",
+        "a member who does not own the bucket",
+    );
+    assert_eq!(a[2].stage, Stage::Authz);
+    assert_refused(&a[3], 400, "MalformedXML", "a Status that is not a state");
+    assert_refused(&a[4], 501, "NotImplemented", "MfaDelete Enabled");
+    let (x, d) = one(
+        "p-ver-put-mfa",
+        world(),
+        put(OWNER_KEY, SECRET, &enabled, &[("x-amz-mfa", "1234 567890")]),
+    );
+    assert_refused(&x, 501, "NotImplemented", "an x-amz-mfa header");
+    assert!(d.seen.lock().unwrap().is_empty(), "no META call");
 }
 
 /// Storage's refusal of a non-empty bucket's delete renders 409 `BucketNotEmpty` (SEAM-07 §3.23).
@@ -5148,8 +5209,9 @@ fn the_op_gate_serves_exactly_what_cp021_normalizes() {
         ("content-md5", "1B2M2Y8AsgTpgAmY7PhCfg=="),
     ];
     const POLICY: Headers = &[("content-length", "64")];
-    let cases: [Case; 27] = [
+    let cases: [Case; 28] = [
         (O::GetBucketVersioning, "GET", "/own", "versioning", &[]),
+        (O::PutBucketVersioning, "PUT", "/own", "versioning", POLICY),
         (O::ListObjects, "GET", "/own", "marker=a&max-keys=5", &[]),
         (O::ListObjectVersions, "GET", "/own", "versions", &[]),
         (
@@ -5257,6 +5319,9 @@ fn the_op_gate_serves_exactly_what_cp021_normalizes() {
             } else if p.op() == O::PutBucketPolicy {
                 // WP-D0-17 PR-2: a Bucket target, never normalized: CP-021's PutBucketPolicy checks
                 nv_stx_cp_021_s3::bucket::put_bucket_policy_args(p).map(|_| ())
+            } else if p.op() == O::PutBucketVersioning {
+                // S4.6 slice 1: a Bucket target, never normalized: CP-021's PutBucketVersioning checks
+                nv_stx_cp_021_s3::bucket::put_bucket_versioning_args(p).map(|_| ())
             } else if matches!(p.op(), O::GetBucketPolicy | O::DeleteBucketPolicy) {
                 nv_stx_cp_021_s3::bucket::bucket_policy_args(p)
             } else if p.op() == O::GetObjectTagging {
@@ -5645,6 +5710,7 @@ fn multipart_bodies_get_a_grant_fetched_again_never_the_stale_cache() {
         with_body,
         vec![
             S3OperationId::PutObject,
+            S3OperationId::PutBucketVersioning,
             S3OperationId::UploadPart,
             S3OperationId::CompleteMultipartUpload,
             S3OperationId::PutBucketPolicy

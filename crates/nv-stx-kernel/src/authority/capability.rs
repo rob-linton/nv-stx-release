@@ -554,6 +554,7 @@ fn check_bucket(req: &BucketIssueRequest<'_>) -> Result<(u32, BucketAdminTarget)
         op::DELETE_BUCKET => (true, "s3:DeleteBucket"),
         op::PUT_BUCKET_POLICY => (true, "s3:PutBucketPolicy"),
         op::DELETE_BUCKET_POLICY => (true, "s3:DeleteBucketPolicy"),
+        op::PUT_BUCKET_VERSIONING => (true, "s3:PutBucketVersioning"),
         _ => {
             return Err(refused(
                 "K2",

@@ -256,6 +256,9 @@ pub enum SuccessOutcome<'a> {
     },
     /// `PutBucketPolicy` (WP-D0-17 PR-2): `204` with no body.
     PutBucketPolicy,
+    /// `PutBucketVersioning` (S4.6 slice 1): `200` with no body, as S3 answers. Only after the version-lifecycle
+    /// provider admitted the change and storage committed it.
+    PutBucketVersioning,
     /// `GetBucketPolicy` (WP-D0-17 PR-2): `200` with the stored SEAM-14 §3.13 document, `application/json`.
     GetBucketPolicy {
         /// The stored document, rendered verbatim.

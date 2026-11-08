@@ -270,6 +270,9 @@ pub const OP_DELETE_BUCKET: OperationCode = OperationCode(3);
 pub const OP_PUT_BUCKET_POLICY: OperationCode = OperationCode(8);
 /// SEAM-07 §3.9 `DeleteBucketPolicy` (WP-D0-17 PR-2).
 pub const OP_DELETE_BUCKET_POLICY: OperationCode = OperationCode(13);
+/// SEAM-07 §3.9 `PutBucketVersioning` (S4.6 slice 1): the operation a `BucketAdmin` scope carries for a versioning
+/// write, which the versioning provider admits.
+pub const OP_PUT_BUCKET_VERSIONING: OperationCode = OperationCode(7);
 
 /// §3.3 `AuthorityKind`. The subset builds only `Kernel` scopes; the other kinds arrive with their purposes.
 #[non_exhaustive]
@@ -362,12 +365,14 @@ impl MetadataScope {
     pub fn for_bucket_admin(ctx: &RequestContext) -> Result<Self, MdError> {
         let op = ctx.operation();
         // SEAM-03 INV-MD-02: a BucketAdmin scope exists only for the bucket-admin operations of a kernel-minted
-        // context (create, delete, and the two policy writes); any other operation's context never opens one
+        // context (create, delete, the two policy writes and the versioning write); any other operation's context
+        // never opens one
         if ![
             OP_CREATE_BUCKET,
             OP_DELETE_BUCKET,
             OP_PUT_BUCKET_POLICY,
             OP_DELETE_BUCKET_POLICY,
+            OP_PUT_BUCKET_VERSIONING,
         ]
         .contains(&op)
         {
