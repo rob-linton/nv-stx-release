@@ -328,11 +328,12 @@ fn s42d_no_content_type_a_gone_version_and_a_bad_payload_advance_with_no_entry()
     assert_eq!(watermark(&mem, &c, P), Some(3));
 }
 
-/// More events than a page: the partition drains page by page in one run, each page its own commit.
+/// More events than a page ([`CONSUMER_PAGE`]): the partition drains page by page in one run, each page its own
+/// commit.
 #[test]
 fn s42d_a_partition_longer_than_a_page_drains_in_one_run() {
     let (mem, c) = (Mem::default(), ctx());
-    let n = u64::from(PAGE) + 50;
+    let n = u64::from(CONSUMER_PAGE) + 25;
     for order in 1..=n {
         emitted(
             &mem,
@@ -864,4 +865,216 @@ fn s42h_a_size_index_enabled_later_is_backfilled_alone() {
             .unwrap(),
         IndexState::Ready
     );
+}
+
+/// A PUT of `k` at generation `g` (`content_type`, `len` bytes): its version, its head and its `object.committed`
+/// event at `order` of partition [`P`].
+fn put_with_event(
+    mem: &Mem,
+    c: &RequestContext,
+    order: u64,
+    k: &[u8],
+    g: u8,
+    content_type: &[u8],
+    len: u64,
+) {
+    version_sized(mem, c, k, g, content_type, len);
+    head(mem, c, k, g, EntryKind::Object);
+    emitted(mem, P, order, EventClass::ObjectCommitted, committed(k, g));
+}
+
+/// Which of k1..k3 (at generations 0x21..0x23, sizes 5..7) have their size-index entry, as (key, size) in key order:
+/// the rows an indexed size search reads once the definition is `Ready` (the search itself is CP-019's, over its own
+/// store double).
+fn size_hits(mem: &Mem, c: &RequestContext) -> Vec<(Vec<u8>, u64)> {
+    let objects: [(&[u8], u8, u64); 3] = [(b"k1", 0x21, 5), (b"k2", 0x22, 6), (b"k3", 0x23, 7)];
+    objects
+        .into_iter()
+        .filter(|&(k, g, len)| {
+            mem.get::<IndexEntry>(&scope(c), &size_entry(len, k, g))
+                .is_some()
+        })
+        .map(|(k, _, len)| (k.to_vec(), len))
+        .collect()
+}
+
+/// S4.2 (h) review M1 (INV-MD-28): both fields share one cursor. Both switches on: Building, backfill, Ready. The
+/// size switch off (a process with the content-type index alone) while k2 and k3 are published: the page that
+/// acknowledges their events writes no size entry and moves the `Ready` size definition back to `Building`
+/// (generation + 1, position cleared, watermark kept behind) in the same commit, so a search through it is refused
+/// (`MD_INDEX_NOT_READY`) rather than answer without k2 and k3; the content-type definition stays `Ready` and indexes
+/// them. The switch on again (a fresh process with both): the namespace's first drain picks the `Building` size
+/// definition up, the backfill indexes k2 and k3 from their heads, and only then is it `Ready`, with k1..k3 all found.
+#[test]
+fn s42h_m1_a_switched_off_field_goes_back_to_building_and_is_backfilled_when_on_again() {
+    let (mem, c) = (Mem::default(), ctx());
+    // both on: k1's PUT, Building, then the backfill readies both
+    put_with_event(&mem, &c, 1, b"k1", 0x21, b"text/plain", 5);
+    let on = IndexFeed::new(BOTH);
+    on.committed(&c, bucket(), P);
+    block_on(on.run_once(&mem));
+    let run = block_on(on.backfill_once(&mem));
+    assert_eq!((run.readied, run.failed), (2, 0));
+    let ready_size = definition_of(&mem, &c, FIELD_SIZE).unwrap();
+    assert_eq!(ready_size.index_state().unwrap(), IndexState::Ready);
+    assert_eq!(size_hits(&mem, &c), vec![(b"k1".to_vec(), 5)]);
+
+    // the size switch off: k2 and k3 published, their events acknowledged by the content-type consumer
+    put_with_event(&mem, &c, 2, b"k2", 0x22, b"image/png", 6);
+    put_with_event(&mem, &c, 3, b"k3", 0x23, b"text/csv", 7);
+    let off = IndexFeed::new(IndexFields::CONTENT_TYPE);
+    off.committed(&c, bucket(), P);
+    let _ = mem.counts();
+    let run = block_on(off.run_once(&mem));
+    assert_eq!((run.indexed, run.pages, run.failed), (2, 1, 0));
+    assert_eq!(
+        mem.counts().1,
+        1,
+        "the move and the acknowledgement: one commit"
+    );
+    assert_eq!(acked(&mem, &c), 3);
+    let moved = definition_of(&mem, &c, FIELD_SIZE).unwrap();
+    assert_eq!(
+        moved.index_state().unwrap(),
+        IndexState::Building,
+        "never Ready past events it does not reflect"
+    );
+    assert_eq!(
+        moved.definition_generation,
+        ready_size.definition_generation + 1
+    );
+    assert!(moved.backfill_after.is_empty());
+    assert_eq!(moved.watermark, ready_size.watermark, "kept, behind");
+    assert_eq!(
+        size_hits(&mem, &c),
+        vec![(b"k1".to_vec(), 5)],
+        "no size entry while off"
+    );
+    // the content-type definition stays Ready and reflects k2 and k3
+    let ct = definition_of(&mem, &c, FIELD_CONTENT_TYPE).unwrap();
+    assert_eq!(ct.index_state().unwrap(), IndexState::Ready);
+    assert_eq!(ct.watermark.unwrap().frontier[usize::from(P)], 3);
+    assert!(
+        mem.get::<IndexEntry>(&scope(&c), &entry_key("image/png", b"k2", 0x22))
+            .is_some()
+    );
+    // a process with the size index off never backfills it
+    assert_eq!(block_on(off.backfill_once(&mem)), IndexRun::default());
+
+    // the switch on again: picked up Building, backfilled from the heads, then Ready
+    let again = IndexFeed::new(BOTH);
+    again.committed(&c, bucket(), P);
+    let drained = block_on(again.run_once(&mem));
+    assert_eq!((drained.pages, drained.failed), (0, 0), "no new event");
+    assert_eq!(
+        definition_of(&mem, &c, FIELD_SIZE)
+            .unwrap()
+            .index_state()
+            .unwrap(),
+        IndexState::Building
+    );
+    let run = block_on(again.backfill_once(&mem));
+    assert_eq!(
+        (run.readied, run.failed),
+        (1, 0),
+        "the size definition alone"
+    );
+    let size = definition_of(&mem, &c, FIELD_SIZE).unwrap();
+    assert_eq!(size.index_state().unwrap(), IndexState::Ready);
+    assert_eq!(size.definition_generation, moved.definition_generation + 1);
+    assert_eq!(
+        size_hits(&mem, &c),
+        vec![
+            (b"k1".to_vec(), 5),
+            (b"k2".to_vec(), 6),
+            (b"k3".to_vec(), 7)
+        ],
+        "the objects published while off are found"
+    );
+    assert_eq!(
+        definition_of(&mem, &c, FIELD_CONTENT_TYPE)
+            .unwrap()
+            .index_state()
+            .unwrap(),
+        IndexState::Ready
+    );
+}
+
+/// The removal payload of `k` at generation `g` (`content_type`, `len` bytes), as a DELETE (or, S4.6, a delete
+/// marker) commits it.
+fn removal(k: &[u8], g: u8, content_type: &[u8], len: u64) -> Vec<u8> {
+    Removed {
+        bucket: bucket(),
+        key: key(k),
+        generation: generation(g),
+        length: len,
+        content_type: content_type.to_vec(),
+    }
+    .encode()
+    .unwrap()
+}
+
+/// Removes the stored ObjectVersion of `k` at generation `g` (what the DELETE's transaction does).
+fn drop_version(mem: &Mem, c: &RequestContext, k: &[u8], g: u8) {
+    let vk = ObjectVersionKey {
+        bucket: bucket(),
+        key: key(k),
+        generation: generation(g),
+    };
+    mem.rows
+        .lock()
+        .unwrap()
+        .remove(&vk.encode(&scope(c)).unwrap());
+}
+
+/// S4.2 (h) follow-up: a DELETE's `object.version-deleted` event removes the deleted version's entries of both
+/// built-in fields, and an `object.delete-marker` event (S4.6, same payload) removes the hidden version's; a sibling
+/// key's entries stay. The removal runs whichever switch is on: a content-type-only consumer also deletes the size
+/// entry an earlier process wrote. The watermark and the cursor move past the removal events.
+#[test]
+fn s42h_a_deleted_or_marked_heads_entries_are_removed_and_a_siblings_stay() {
+    let (mem, c) = (Mem::default(), ctx());
+    put_with_event(&mem, &c, 1, b"gone", 0x21, b"text/plain", 5);
+    put_with_event(&mem, &c, 2, b"sibling", 0x22, b"text/plain", 5);
+    put_with_event(&mem, &c, 3, b"marked", 0x23, b"image/png", 9);
+    let f = IndexFeed::new(BOTH);
+    f.committed(&c, bucket(), P);
+    assert_eq!(block_on(f.run_once(&mem)).indexed, 6);
+    let sibling = [
+        entry_key("text/plain", b"sibling", 0x22),
+        size_entry(5, b"sibling", 0x22),
+    ];
+    // a DELETE of `gone` (its version row removed, its event committed with it) and a marker over `marked`
+    drop_version(&mem, &c, b"gone", 0x21);
+    emitted(
+        &mem,
+        P,
+        4,
+        EventClass::ObjectVersionDeleted,
+        removal(b"gone", 0x21, b"text/plain", 5),
+    );
+    emitted(
+        &mem,
+        P,
+        5,
+        EventClass::ObjectDeleteMarker,
+        removal(b"marked", 0x23, b"image/png", 9),
+    );
+    // the content-type switch alone: the size entries are removed too
+    let ct_only = IndexFeed::new(IndexFields::CONTENT_TYPE);
+    ct_only.committed(&c, bucket(), P);
+    let run = block_on(ct_only.run_once(&mem));
+    assert_eq!((run.indexed, run.pages, run.failed), (0, 1, 0));
+    assert_eq!(
+        entry_rows(&mem),
+        encoded(&c, &sibling),
+        "only the sibling's entries are left"
+    );
+    assert_eq!(acked(&mem, &c), 5);
+    assert_eq!(watermark(&mem, &c, P), Some(5));
+    // a repeated page (a crash before the reply) changes nothing
+    let rows = mem.rows.lock().unwrap().clone();
+    ct_only.committed(&c, bucket(), P);
+    assert_eq!(block_on(ct_only.run_once(&mem)), IndexRun::default());
+    assert_eq!(*mem.rows.lock().unwrap(), rows);
 }
