@@ -56,6 +56,7 @@ pub(crate) mod dev;
 pub(crate) mod enroll;
 pub(crate) mod grants;
 pub(crate) mod issuer;
+pub(crate) mod packages;
 
 /// The head and the body bound.
 pub(crate) const MAX_HEAD_BYTES: usize = 16 * 1024;
@@ -96,6 +97,8 @@ pub(crate) struct Console {
     issuer: issuer::Issuer,
     /// The channel's in-memory session table and heartbeat (S1.9 C1b-1; [`channel`]).
     pub(crate) channels: channel::Channels,
+    /// The package uploads and cache (WP-D1-14 slice 7; [`packages`]).
+    packages: packages::Packages,
 }
 
 /// The console's public name and origin: `identity` is the host (a DNS name or an IP address), `origin` is
@@ -129,6 +132,7 @@ impl Console {
         wall_origin_ms: u64,
         name: PublicName,
         issuer: issuer::Issuer,
+        packages: packages::Packages,
     ) -> Option<Self> {
         // SEAM-14 OD-AUZ-05: interim for consoles (see nv-stx-auth::session), a per-process boot ID, so a restart ends
         // every session
@@ -150,6 +154,7 @@ impl Console {
             name,
             issuer,
             channels: channel::Channels::new(),
+            packages,
         })
     }
 
@@ -428,7 +433,9 @@ async fn read_head<S: AsyncRead + Unpin>(s: &mut S) -> Result<Head, Answer> {
 }
 
 async fn read_body<S: AsyncRead + Unpin>(s: &mut S, head: &Head) -> Result<Vec<u8>, Answer> {
-    if head.declared > MAX_BODY_BYTES {
+    // a package chunk has its own bound (packages::MAX_CHUNK_BYTES); every other body the router's
+    let cap = packages::body_cap(&head.method, &head.target).unwrap_or(MAX_BODY_BYTES);
+    if head.declared > cap {
         return Err(Answer::Problem(err::ERR_LIMIT_EXCEEDED, Some(413)));
     }
     let mut body = head.prefix.clone();
@@ -507,6 +514,16 @@ async fn route<S: AsyncRead + Unpin>(
             Ok(_) => return Answer::Problem(auz::AUZ_DENIED, None),
             Err(_) => return Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None),
         }
+    }
+    // WP-D1-14 slice 7: the package uploads and cache
+    if head
+        .target
+        .starts_with(nv_stx_mgmt_api::package::UPLOADS_PATH)
+        || head.target == packages::PACKAGE_CACHE_PATH
+    {
+        return packages::route(&head, body, session.principal_id.to_text(), console)
+            .await
+            .unwrap_or(Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None));
     }
     let device = head
         .target

@@ -61,8 +61,10 @@ use nv_stx_errors::{Effect, ErrorKind};
 use nv_stx_identity::node::NodeFingerprint;
 use nv_stx_identity::tls::console::{ConsolePin, console_client_config};
 use nv_stx_mgmt_api::health::get_request;
+use nv_stx_mgmt_api::package::UploadClient;
 use nv_stx_types::id::DeviceAuthorizationId;
 
+use crate::remote::upload::{Link, run_over};
 use crate::remote::{
     EXIT_INTERNAL, EXIT_USAGE, Failure, Output, OwnerCheck, exchange_over, load_token, output,
     parse_endpoint, problem_exit, transport_exit,
@@ -93,6 +95,8 @@ const MAX_DESIRED_BYTES: u64 = 1 << 20;
 const DEFAULT_REVOKE_REASON: &str = "revoked with nv-stxctl";
 /// The deny `reason` when `--reason` is absent.
 const DEFAULT_DENY_REASON: &str = "denied with nv-stxctl";
+/// The console's package cache (SEAM-23 §3.16.4, §3.22).
+const PACKAGE_CACHE_PATH: &str = "/v1/system/package-cache";
 /// The `User-Agent`.
 const USER_AGENT: &str = concat!("nv-stxctl/", env!("CARGO_PKG_VERSION"));
 
@@ -136,6 +140,16 @@ pub(crate) enum ConsoleCommand {
         /// The denial's reason.
         reason: String,
     },
+    /// `console packages upload <file.nvx> [--resume <upload_id>]`: the SEAM-17 §3.14.2 upload contract against the
+    /// console's `S/plugin-packages/uploads` (SEAM-23 §3.22), the same flow as a node's `plugins upload`.
+    PackagesUpload {
+        /// The `.nvx` artifact.
+        file: PathBuf,
+        /// A session to resume (`pu_…`).
+        resume: Option<String>,
+    },
+    /// `console packages cache`: `GET /v1/system/package-cache`.
+    PackagesCache,
     AuthorizationsApprove {
         /// The user code the card displays.
         user_code: String,
@@ -158,6 +172,7 @@ impl ConsoleCommand {
                 | Self::DevicesRevoke { .. }
                 | Self::DevicesRemove(_)
                 | Self::DesiredSet { .. }
+                | Self::PackagesUpload { .. }
         )
     }
 }
@@ -260,6 +275,8 @@ pub(crate) fn parse_argv_with(
     let (mut code_flag, mut fingerprint, mut actions_flag, mut reason) = (None, None, None, None);
     // slice 6: `desired-state set`'s own options
     let (mut file, mut if_match) = (None, None);
+    // slice 7: `packages upload`'s own option
+    let mut resume = None;
     let mut it = argv.iter();
     let mut words = Vec::new();
     while let Some(&a) = it.next() {
@@ -274,6 +291,7 @@ pub(crate) fn parse_argv_with(
             "--reason" => &mut reason,
             "--file" => &mut file,
             "--if-match" => &mut if_match,
+            "--resume" => &mut resume,
             "--ca-file" => {
                 return Err(
                     "--ca-file pins a node's MK: the console is pinned by --pin sha256:<anchor>"
@@ -330,6 +348,11 @@ pub(crate) fn parse_argv_with(
                     .ok_or_else(|| format!("--if-match {g} is not a decimal revision"))?,
             }
         }
+        ["console", "packages", "upload", f] => ConsoleCommand::PackagesUpload {
+            file: PathBuf::from(f),
+            resume: resume.map(str::to_owned),
+        },
+        ["console", "packages", "cache"] => ConsoleCommand::PackagesCache,
         ["console", "authorizations", "list"] => ConsoleCommand::AuthorizationsList {
             user_code: code_flag.map(user_code).transpose()?,
         },
@@ -364,7 +387,8 @@ pub(crate) fn parse_argv_with(
             return Err(
                 "console authority serves `console devices list|show|remove <node_id>`, `console devices revoke \
                  <node_id> [--reason <text>]`, `console devices desired-state show <node_id>`, `console devices \
-                 desired-state set <node_id> --file <json> --if-match <revision>`, `console authorizations list \
+                 desired-state set <node_id> --file <json> --if-match <revision>`, `console packages upload <file.nvx> \
+                 [--resume <upload_id>]`, `console packages cache`, `console authorizations list \
                  [--user-code <code>]`, `console authorizations approve <user_code> --fingerprint nvfp1:… \
                  [--actions <a,b>] [--reason <text>]` and `console authorizations deny <user_code> [--reason \
                  <text>]`; node verbs need node authority"
@@ -390,6 +414,9 @@ pub(crate) fn parse_argv_with(
         return Err(
             "--file and --if-match belong to `console devices desired-state set` only".to_owned(),
         );
+    }
+    if resume.is_some() && !matches!(command, ConsoleCommand::PackagesUpload { .. }) {
+        return Err("--resume belongs to `console packages upload` only".to_owned());
     }
     if !approve && !deny && !revoke && reason.is_some() {
         return Err(
@@ -490,6 +517,42 @@ fn answer(
     }
 }
 
+/// The console as an upload's [`Link`]: each request on its own connection verified by the pinned anchor.
+struct ConsoleLink<'a> {
+    c: &'a ConsoleRemote,
+    host: &'a str,
+}
+
+impl Link for ConsoleLink<'_> {
+    fn send(&self, parts: &[&[u8]]) -> Result<(u16, Vec<u8>), Failure> {
+        send(self.c, parts)
+    }
+    fn failed(&self, f: &Failure, err: &mut dyn Write) {
+        let what = if f.sent {
+            "no response"
+        } else {
+            "no verified connection"
+        };
+        let _ = writeln!(err, "nv-stxctl: {}: {what}: {}", self.host, f.msg);
+    }
+    fn identify(&self, err: &mut dyn Write) {
+        let _ = writeln!(
+            err,
+            "console {} (verified: console-tls-v1, anchor {})",
+            self.host,
+            pin_text(&self.c.anchor)
+        );
+    }
+    fn body(&self, body: &[u8], out: &mut dyn Write) {
+        if !body.is_empty() {
+            let _ = out.write_all(body);
+            if self.c.output == Output::Table {
+                let _ = writeln!(out);
+            }
+        }
+    }
+}
+
 /// Reports a request that got no answer; `mutation` when it could have changed the console.
 fn failed(host: &str, f: &Failure, mutation: bool, err: &mut impl Write) -> u8 {
     let what = if f.sent {
@@ -571,6 +634,16 @@ pub(crate) fn run(
     } else {
         format!("{}:{}", c.host, c.port)
     };
+    // slice 7: an upload is the node's flow (reserve, chunks, complete, poll) over this console's verified connections
+    if let ConsoleCommand::PackagesUpload { file, resume } = &c.command {
+        let client = UploadClient {
+            host_header: &host,
+            bearer: token.as_deref(),
+            user_agent: USER_AGENT,
+        };
+        let link = ConsoleLink { c, host: &host };
+        return run_over(&link, &client, file, resume.as_deref(), out, err);
+    }
     // slice 5: the device mutations are one request each
     let mutation = match &c.command {
         ConsoleCommand::DevicesRevoke { node_id, reason } => Some((
@@ -642,10 +715,12 @@ pub(crate) fn run(
             format!("{REGISTERED_DEVICES_PATH}/{id}{DESIRED_STATE_SUFFIX}"),
             None,
         ),
+        ConsoleCommand::PackagesCache => (PACKAGE_CACHE_PATH.to_owned(), None),
         // answered above
         ConsoleCommand::DevicesRevoke { .. }
         | ConsoleCommand::DevicesRemove(_)
-        | ConsoleCommand::DesiredSet { .. } => {
+        | ConsoleCommand::DesiredSet { .. }
+        | ConsoleCommand::PackagesUpload { .. } => {
             return EXIT_INTERNAL;
         }
         ConsoleCommand::AuthorizationsList { user_code: None } => {

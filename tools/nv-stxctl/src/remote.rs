@@ -43,7 +43,7 @@
 //!   request was sent and whose answer never came is 12 (`outcome_unknown`); usage and an unreadable CA file are 2; an
 //!   unrecognisable response is 1.
 
-mod upload;
+pub(crate) mod upload;
 
 use std::io::{self, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
