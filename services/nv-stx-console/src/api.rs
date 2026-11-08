@@ -102,6 +102,9 @@ pub(crate) struct Console {
     pub(crate) channels: channel::Channels,
     /// The password policy new administrators' passwords are hashed under (WP-D1-01 T3; [`admins`]).
     policy: PasswordPolicy,
+    /// The four console keys' P-256 points, taken once at `serve`, which no trust policy may list (SEAM-23
+    /// INV-CON-48; [`crate::release_keys`]).
+    release_points: crate::release_keys::ConsolePoints,
 }
 
 /// The console's public name and origin: `identity` is the host (a DNS name or an IP address), `origin` is
@@ -127,14 +130,15 @@ impl Console {
         &self.store
     }
 
-    /// The console over `store`, verifying passwords under `policy`; `None` if the CSPRNG, the dummy verifier or the
-    /// throttle key cannot be made.
+    /// The console over `store`, verifying passwords under `policy`, refusing trust policies that list one of
+    /// `release_points`; `None` if the CSPRNG, the dummy verifier or the throttle key cannot be made.
     pub(crate) fn new(
         store: Arc<ConsoleStore>,
         policy: PasswordPolicy,
         wall_origin_ms: u64,
         name: PublicName,
         issuer: issuer::Issuer,
+        release_points: crate::release_keys::ConsolePoints,
     ) -> Option<Self> {
         // SEAM-14 OD-AUZ-05: interim for consoles (see nv-stx-auth::session), a per-process boot ID, so a restart ends
         // every session
@@ -157,6 +161,7 @@ impl Console {
             name,
             issuer,
             channels: channel::Channels::new(),
+            release_points,
         })
     }
 

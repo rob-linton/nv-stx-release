@@ -293,6 +293,7 @@ mod grants;
 mod groups;
 mod keys;
 mod registry;
+mod release_keys;
 mod restart;
 mod role;
 mod roles;
