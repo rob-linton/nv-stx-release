@@ -461,7 +461,7 @@
               "additionalProperties": false,
               "properties": {
                 "service": { "type": "string" },
-                "state": { "enum": ["running", "not_installed"], "type": "string" },
+                "state": { "enum": ["running", "not_installed", "unavailable"], "type": "string" },
                 "unit": { "type": "string" }
               },
               "required": ["service", "unit", "state"],

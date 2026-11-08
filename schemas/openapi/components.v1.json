@@ -344,7 +344,7 @@
               "properties": {
                 "service": { "type": "string" },
                 "unit": { "type": "string" },
-                "state": { "type": "string", "enum": ["running", "not_installed"] }
+                "state": { "type": "string", "enum": ["running", "not_installed", "unavailable"] }
               }
             }
           }

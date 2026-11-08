@@ -1919,9 +1919,76 @@ fn the_node_roles_and_services_are_self_only_and_need_node_admin() {
             ("nv-stx-agent", "nv-stx-agent.service", "running"),
             ("nv-stx-lb", "nv-stx-lb.service", "not_installed"),
             ("nv-stx-storage", "nv-stx-storage.service", "not_installed"),
-            ("nv-stx-kms", "nv-stx-kms.service", "not_installed")
+            ("nv-stx-kms", "nv-stx-kms.service", "not_installed"),
+            // S1.18 slice 1: nothing hosted on this host, so the provider process is not installed
+            (
+                "nv-stx-provider@cp-023",
+                "nv-stx-provider@cp-023.service",
+                "not_installed"
+            )
         ]
     );
+}
+
+/// S1.18 slice 1 (R4): the CP-023 entry of `/services` and `/v1/system/health` follows the supervisor's state, from
+/// the one list both routes use. ALLOW: a session up is `running` and the health component passes. DENY: hosted
+/// without a session is `unavailable`, never `running`, and its health component fails; the built-in routes keep
+/// answering 200 during the outage (INV-MGT-06).
+#[test]
+fn the_cp023_service_entry_follows_the_supervisor_and_builtins_answer_in_an_outage() {
+    use crate::mgmt::providers::{ProviderState, ProviderStatus};
+    use nv_stx_mgmt_api::discovery::{READINESS_PATH, SYSTEM_HEALTH_PATH};
+    use nv_stx_mgmt_api::health::{HEALTH_PATH, get_request};
+    use nv_stx_mgmt_api::node::{NodeServices, services_path};
+    let ctl = |target: &str, t: Option<&str>| {
+        get_request(target, "node:7443", t, "nv-stxctl/test").unwrap()
+    };
+    for (state, word, component) in [
+        (ProviderState::Running, "running", "pass"),
+        (ProviderState::Unavailable, "unavailable", "fail"),
+    ] {
+        let d = tmp("cp023svc");
+        let j: Arc<Mutex<dyn Journal>> = Arc::new(Mutex::new(
+            Store::open_settled(&d.0, *node(43).as_bytes()).unwrap(),
+        ));
+        let h = Arc::new(
+            ClaimHost::open(j, node(43), 1_762_400_000_000)
+                .unwrap()
+                .0
+                .with_provider(ProviderStatus::fixed(state)),
+        );
+        let _restricted = claim(&h, "admin");
+        let token = login(&h, "admin");
+        let own = node(43).to_text();
+        let (status, _, body) = ask(&h, ctl(&services_path(&own), Some(&token)).as_bytes());
+        assert_eq!(status, 200, "{body}");
+        let services: NodeServices = serde_json::from_str(&body).unwrap();
+        let cp023: Vec<_> = services
+            .services
+            .iter()
+            .filter(|s| s.service == "nv-stx-provider@cp-023")
+            .map(|s| (s.unit.as_str(), s.state.as_str()))
+            .collect();
+        assert_eq!(cp023, [("nv-stx-provider@cp-023.service", word)]);
+        // the health components derive from the same list; the built-in route answers 200 either way
+        let (status, _, body) = ask(&h, ctl(SYSTEM_HEALTH_PATH, Some(&token)).as_bytes());
+        assert_eq!(status, 200, "{body}");
+        let health = json(&body);
+        let comp: Vec<_> = health["components"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|c| c["name"] == "nv-stx-provider@cp-023")
+            .map(|c| (c["kind"].clone(), c["status"].clone()))
+            .collect();
+        assert_eq!(comp, [("service".into(), component.into())], "{body}");
+        assert_eq!(health["status"], component, "{body}");
+        // INV-MGT-06: a provider outage fails only the provider's own entry; /v1/health and readiness still answer
+        let (status, _, body) = ask(&h, ctl(HEALTH_PATH, Some(&token)).as_bytes());
+        assert_eq!(status, 200, "{body}");
+        let (status, _, body) = ask(&h, ctl(READINESS_PATH, Some(&token)).as_bytes());
+        assert_eq!(status, 200, "{body}");
+    }
 }
 
 /// `GET /v1/system/health` (S1.6 S6-R10), as `nv-stxctl system health show` sends it. DENY: no session and a token

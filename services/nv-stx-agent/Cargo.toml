@@ -86,6 +86,9 @@ http = { workspace = true }
 bytes = { workspace = true }
 
 [dev-dependencies]
+# S1.18 slice 1: the supervisor's tests drive CP-023's own nvpv/1 serve loop on a thread as the provider. A dev edge
+# only: check-layers counts no dev edge (INV-WS-07/-09 walk normal edges), and no agent artifact links a provider
+nv-stx-cp-023-admin = { workspace = true }
 
 [lints]
 workspace = true

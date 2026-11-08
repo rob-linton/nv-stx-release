@@ -79,6 +79,12 @@ mod lifecycle;
 // WP-D0-11 task 1: the agent's nvstx.log.v1 subscriber and its bounded log file
 mod log_sink;
 
+// S1.18 slice 1: the helper's `/etc/passwd` parse, the one parser (no copy), for the CP-023 supervisor's provider
+// account. The agent uses only `parse_passwd`; the rest serves the helper bin, so its unused items are allowed here.
+#[allow(dead_code, unreachable_pub)]
+#[path = "bin/nv-stx-helper/accounts.rs"]
+mod accounts;
+
 mod mgmt;
 
 mod build_info {

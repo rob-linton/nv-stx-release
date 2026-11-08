@@ -123,6 +123,9 @@ pub(crate) struct ClaimHost {
     /// `GET /v1/system/nodes/{node_id}/resource-policy` (SEAM-19 §3.10); `None` until attached, and the route answers
     /// 503, never invented values.
     pub(crate) resource_policy: Option<nv_stx_config::bootstrap::Resources>,
+    /// The CP-023 provider process's state behind the services list and health (S1.18 slice 1): `not_installed` until
+    /// a supervisor is attached.
+    pub(crate) provider: super::providers::ProviderStatus,
     /// The development-mode state machine behind `GET /local/v1/development`; `None` when it could not be opened.
     pub(crate) devmode: Option<Arc<crate::devmode::DevMode>>,
     /// The console-binding store behind `POST /v1/system/console-bindings`; `None` when it could not be opened.
@@ -238,6 +241,7 @@ impl ClaimHost {
                 ownership: None,
                 topology: None,
                 resource_policy: None,
+                provider: super::providers::ProviderStatus::not_installed(),
                 devmode: None,
                 console: None,
                 origin: Instant::now(),
@@ -317,6 +321,12 @@ impl ClaimHost {
         resources: Option<nv_stx_config::bootstrap::Resources>,
     ) -> Self {
         self.resource_policy = resources;
+        self
+    }
+
+    /// The host reporting the CP-023 supervisor's state (S1.18 slice 1).
+    pub(crate) fn with_provider(mut self, provider: super::providers::ProviderStatus) -> Self {
+        self.provider = provider;
         self
     }
 
