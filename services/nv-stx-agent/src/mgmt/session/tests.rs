@@ -2143,6 +2143,12 @@ fn the_node_roles_and_services_are_self_only_and_need_node_admin() {
                 "nv-stx-provider@cp-023",
                 "nv-stx-provider@cp-023.service",
                 "not_installed"
+            ),
+            // WP-D3-21 slice 3: nor is CP-020's management session
+            (
+                "nv-stx-provider@cp-020",
+                "nv-stx-provider@cp-020.service",
+                "not_installed"
             )
         ]
     );
@@ -2206,6 +2212,127 @@ fn the_cp023_service_entry_follows_the_supervisor_and_builtins_answer_in_an_outa
         assert_eq!(status, 200, "{body}");
         let (status, _, body) = ask(&h, ctl(READINESS_PATH, Some(&token)).as_bytes());
         assert_eq!(status, 200, "{body}");
+    }
+}
+
+/// WP-D3-21 slice 3: the two provider entries of `/services` and `/v1/system/health` follow their own supervisors.
+/// Over every pair of states: each entry carries its own state; a hosted entry's health component passes only when
+/// `running` (an `unavailable` one fails only its own component, INV-MGT-06); a not-installed entry has no component;
+/// the overall status fails only when a hosted entry is down. With CP-020 not hosted, the CP-023 entry, the health
+/// components and status are exactly those of a host where CP-020's status was never attached (cp-023 unchanged).
+#[test]
+fn each_provider_entry_follows_its_own_supervisor() {
+    use crate::mgmt::providers::{ProviderState, ProviderStatus};
+    use nv_stx_mgmt_api::discovery::SYSTEM_HEALTH_PATH;
+    use nv_stx_mgmt_api::health::get_request;
+    use nv_stx_mgmt_api::node::{NodeServices, services_path};
+    const STATES: [ProviderState; 3] = [
+        ProviderState::NotInstalled,
+        ProviderState::Unavailable,
+        ProviderState::Running,
+    ];
+    let ctl = |target: &str, t: Option<&str>| {
+        get_request(target, "node:7443", t, "nv-stxctl/test").unwrap()
+    };
+    // (services, health components, health status) of a host with these statuses (None: CP-020 never attached)
+    let observe = |s23: ProviderState, s20: Option<ProviderState>| {
+        let d = tmp("twoproviders");
+        let j: Arc<Mutex<dyn Journal>> = Arc::new(Mutex::new(
+            Store::open_settled(&d.0, *node(44).as_bytes()).unwrap(),
+        ));
+        let mut h = ClaimHost::open(j, node(44), 1_762_400_000_000)
+            .unwrap()
+            .0
+            .with_provider(ProviderStatus::fixed(s23));
+        if let Some(s20) = s20 {
+            h = h.with_cp020_provider(ProviderStatus::fixed(s20));
+        }
+        let h = Arc::new(h);
+        let _restricted = claim(&h, "admin");
+        let token = login(&h, "admin");
+        let own = node(44).to_text();
+        let (status, _, body) = ask(&h, ctl(&services_path(&own), Some(&token)).as_bytes());
+        assert_eq!(status, 200, "{body}");
+        let services: NodeServices = serde_json::from_str(&body).unwrap();
+        let (status, _, body) = ask(&h, ctl(SYSTEM_HEALTH_PATH, Some(&token)).as_bytes());
+        assert_eq!(status, 200, "{body}");
+        let health = json(&body);
+        (
+            services.services,
+            health["components"].clone(),
+            health["status"].clone(),
+        )
+    };
+    let entry = |services: &[nv_stx_mgmt_api::node::NodeService], name: &str| {
+        services
+            .iter()
+            .filter(|s| s.service == name)
+            .map(|s| (s.unit.clone(), s.state.clone()))
+            .collect::<Vec<_>>()
+    };
+    let component = |components: &serde_json::Value, name: &str| {
+        components
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|c| c["name"] == name)
+            .map(|c| c["status"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    let want_component = |s: ProviderState| match s {
+        ProviderState::NotInstalled => vec![],
+        ProviderState::Unavailable => vec!["fail".to_owned()],
+        ProviderState::Running => vec!["pass".to_owned()],
+    };
+    for s23 in STATES {
+        let (base_services, base_components, base_status) = observe(s23, None);
+        for s20 in STATES {
+            let (services, components, status) = observe(s23, Some(s20));
+            assert_eq!(
+                entry(&services, "nv-stx-provider@cp-023"),
+                [(
+                    "nv-stx-provider@cp-023.service".to_owned(),
+                    s23.as_str().to_owned()
+                )],
+                "{s23:?}/{s20:?}"
+            );
+            assert_eq!(
+                entry(&services, "nv-stx-provider@cp-020"),
+                [(
+                    "nv-stx-provider@cp-020.service".to_owned(),
+                    s20.as_str().to_owned()
+                )],
+                "{s23:?}/{s20:?}"
+            );
+            assert_eq!(
+                component(&components, "nv-stx-provider@cp-023"),
+                want_component(s23)
+            );
+            assert_eq!(
+                component(&components, "nv-stx-provider@cp-020"),
+                want_component(s20)
+            );
+            let down = [s23, s20].contains(&ProviderState::Unavailable);
+            assert_eq!(
+                status,
+                if down { "fail" } else { "pass" },
+                "{s23:?}/{s20:?}"
+            );
+            // every other entry is the base host's
+            let others = |v: &[nv_stx_mgmt_api::node::NodeService]| {
+                v.iter()
+                    .filter(|s| s.service != "nv-stx-provider@cp-020")
+                    .cloned()
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(others(&services), others(&base_services), "{s23:?}/{s20:?}");
+            if s20 == ProviderState::NotInstalled {
+                // cp-023 unchanged: CP-020 not hosted is the host without CP-020's status at all
+                assert_eq!(services, base_services);
+                assert_eq!(components, base_components);
+                assert_eq!(status, base_status);
+            }
+        }
     }
 }
 
@@ -2593,6 +2720,48 @@ fn api_b04_follows_the_cp023_provider_state() {
             .unwrap();
         assert_eq!(b04, want, "{state:?}");
     }
+}
+
+/// WP-D3-21 slice 3 (H5'): CP-020 feeds no discovery fact. For each CP-023 state, every CP-020 state leaves the whole
+/// `/v1/capabilities` body byte-equal to the host's without CP-020's status, so API-B04 still follows CP-023 alone.
+#[test]
+fn the_cp020_state_never_changes_capabilities() {
+    use crate::mgmt::providers::{ProviderState, ProviderStatus};
+    const STATES: [ProviderState; 3] = [
+        ProviderState::NotInstalled,
+        ProviderState::Unavailable,
+        ProviderState::Running,
+    ];
+    let body_of = |s23: ProviderState, s20: Option<ProviderState>| {
+        let d = tmp("caps-cp020");
+        let j: Arc<Mutex<dyn Journal>> = Arc::new(Mutex::new(
+            Store::open_settled(&d.0, *node(70).as_bytes()).unwrap(),
+        ));
+        let mut h = ClaimHost::open(j, node(70), 1_762_400_000_000)
+            .unwrap()
+            .0
+            .with_provider(ProviderStatus::fixed(s23));
+        if let Some(s20) = s20 {
+            h = h.with_cp020_provider(ProviderStatus::fixed(s20));
+        }
+        let h = Arc::new(h);
+        claim(&h, "admin");
+        let bearer = format!("Bearer {}", login(&h, "admin"));
+        let (status, _, body) = ask(&h, &with_auth("GET", CAPABILITIES_PATH, Some(&bearer)));
+        assert_eq!(status, 200, "{body}");
+        body
+    };
+    for s23 in STATES {
+        let base = body_of(s23, None);
+        for s20 in STATES {
+            assert_eq!(body_of(s23, Some(s20)), base, "{s23:?}/{s20:?}");
+        }
+    }
+    // not vacuous: the same body does change with the CP-023 state
+    assert_ne!(
+        body_of(ProviderState::NotInstalled, None),
+        body_of(ProviderState::Running, None)
+    );
 }
 
 /// The independent oracle of S4-R4: with no packages store, every operation `discovery::row_dependency` names answers

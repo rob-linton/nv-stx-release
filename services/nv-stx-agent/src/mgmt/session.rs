@@ -707,7 +707,7 @@ fn node_roles(params: &[(&str, &str)], v: &VerifiedSession, host: &ClaimHost) ->
 }
 
 /// `GET /v1/system/nodes/{node_id}/services` (S1.6 S6-R11): the agent running, the role services not installed, and
-/// the CP-023 provider process in the state its supervisor reports (S1.18 slice 1).
+/// the CP-023 and CP-020 provider processes in the states their supervisors report (S1.18 slice 1; WP-D3-21 slice 3).
 fn node_services(params: &[(&str, &str)], v: &VerifiedSession, host: &ClaimHost) -> Answer {
     match own_node_admin(params, v, host) {
         Ok(own) => json_200(&node::NodeServices {
@@ -718,16 +718,20 @@ fn node_services(params: &[(&str, &str)], v: &VerifiedSession, host: &ClaimHost)
     }
 }
 
-/// The one services list `/services` and the health components derive from: the empty host's, with the CP-023
-/// entry's state taken from the supervisor (`not_installed` when node.toml hosts nothing).
+/// The one services list `/services` and the health components derive from: the empty host's, with each provider
+/// entry's state taken from its own supervisor (CP-023's session, CP-020's management session; `not_installed` when
+/// node.toml does not host it).
 fn host_services(host: &ClaimHost) -> Vec<node::NodeService> {
     let mut services = node::empty_host_services();
-    let state = host.provider.get().as_str();
-    for s in services
-        .iter_mut()
-        .filter(|s| s.service == node::CP023_PROVIDER_SERVICE)
-    {
-        state.clone_into(&mut s.state);
+    // SEAM-17 INV-MGT-06: one provider down fails only its entry; each entry reads only its own supervisor
+    for (service, status) in [
+        (node::CP023_PROVIDER_SERVICE, &host.provider),
+        (node::CP020_PROVIDER_SERVICE, &host.cp020),
+    ] {
+        let state = status.get().as_str();
+        for s in services.iter_mut().filter(|s| s.service == service) {
+            state.clone_into(&mut s.state);
+        }
     }
     services
 }

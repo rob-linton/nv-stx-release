@@ -3,6 +3,12 @@
 //! goes away is `unavailable`, and `running` again within the backoff once it is back. DENY: nothing hosted never
 //! dials (a counting listener sees no connection); a HELLO digest other than the measured executable's, another
 //! provider account, and a missing executable are each `unavailable`, never `running`.
+//!
+//! WP-D3-21 slice 3: the same for CP-020's management session, with CP-020's own management session function
+//! (`nv_stx_cp_020_rack_telemetry::provider::serve_mgmt_one`, which its main's loop runs for every session on
+//! `mgmt.sock`) as the provider and the independent oracle of the family and the account. The agent dials only `provider-mgmt/cp-020/mgmt.sock`
+//! (a counting listener on `providers/cp-020/nvpv.sock` sees nothing); a provider of another family there, or one
+//! whose HELLO adds another family, is never `running`; the two instances are independent.
 
 use super::*;
 
@@ -11,10 +17,17 @@ use std::os::unix::net::UnixListener;
 use std::sync::atomic::{AtomicBool, AtomicU32};
 use std::time::Instant;
 
+use nv_stx_cp_020_rack_telemetry::provider as cp020;
 use nv_stx_cp_023_admin::provider::{self as cp023, ProviderConfig};
 
 /// The test executable's bytes; its digest is computed here, over these bytes, not through `measure`.
 const EXE: &[u8] = b"\x7fELF cp-023 test executable, release one";
+
+/// The CP-020 test executable's bytes (another release, so another digest).
+const EXE020: &[u8] = b"\x7fELF cp-020 test executable, release two";
+
+/// CP-020's nvpv socket below the run directory: the agent must never dial it.
+const CP020_NVPV: &str = "providers/cp-020/nvpv.sock";
 
 static SEQ: AtomicU32 = AtomicU32::new(0);
 
@@ -40,6 +53,18 @@ fn bed(tag: &str) -> Bed {
     std::fs::create_dir_all(d.join("installations/cp-023")).unwrap();
     std::os::unix::fs::symlink("../../releases/r1", d.join("installations/cp-023/active")).unwrap();
     std::fs::create_dir_all(d.join("run/providers/cp-023")).unwrap();
+    // WP-D3-21 slice 3: `releases/r2/bin/nv-stx-cp-020-rack-telemetry`, `installations/cp-020/active ->
+    // ../../releases/r2`, and both of CP-020's socket directories
+    std::fs::create_dir_all(d.join("releases/r2/bin")).unwrap();
+    std::fs::write(
+        d.join("releases/r2/bin/nv-stx-cp-020-rack-telemetry"),
+        EXE020,
+    )
+    .unwrap();
+    std::fs::create_dir_all(d.join("installations/cp-020")).unwrap();
+    std::os::unix::fs::symlink("../../releases/r2", d.join("installations/cp-020/active")).unwrap();
+    std::fs::create_dir_all(d.join("run/providers/cp-020")).unwrap();
+    std::fs::create_dir_all(d.join("run/provider-mgmt/cp-020")).unwrap();
     Bed(d)
 }
 
@@ -55,13 +80,24 @@ fn exe_digest() -> [u8; 32] {
         .unwrap()
 }
 
+fn exe020_digest() -> [u8; 32] {
+    aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, EXE020)
+        .as_ref()
+        .try_into()
+        .unwrap()
+}
+
 fn fast(b: &Bed, uid: u32) -> SupervisorConfig {
+    fast_for(b, uid, &CP023)
+}
+
+fn fast_for(b: &Bed, uid: u32, spec: &'static ProviderSpec) -> SupervisorConfig {
     SupervisorConfig {
         backoff: Backoff {
             initial: Duration::from_millis(50),
             cap: Duration::from_millis(400),
         },
-        ..SupervisorConfig::bed(&b.0, uid)
+        ..SupervisorConfig::bed(&b.0, uid, spec)
     }
 }
 
@@ -149,14 +185,33 @@ fn the_provider_account_comes_from_passwd() {
         "root:x:0:0:root:/root:/bin/bash\nnvstx-cp023:x:991:990::/nonexistent:/usr/sbin/nologin\n",
     )
     .unwrap();
-    assert_eq!(provider_uid(&ProviderUid::Account(p.clone())), Ok(991));
-    assert_eq!(provider_uid(&ProviderUid::Fixed(7)), Ok(7));
+    assert_eq!(
+        provider_uid(&ProviderUid::Account(p.clone()), CP023.account),
+        Ok(991)
+    );
+    assert_eq!(provider_uid(&ProviderUid::Fixed(7), CP023.account), Ok(7));
+    // WP-D3-21 slice 3: CP-020's account is its own; a passwd with only nvstx-cp023 does not resolve it
+    assert!(provider_uid(&ProviderUid::Account(p.clone()), CP020.account).is_err());
+    std::fs::write(
+        &p,
+        "root:x:0:0:root:/root:/bin/bash\nnvstx-cp023:x:991:990::/nonexistent:/usr/sbin/nologin\n\
+         nvstx-cp020:x:992:990::/nonexistent:/usr/sbin/nologin\n",
+    )
+    .unwrap();
+    assert_eq!(
+        provider_uid(&ProviderUid::Account(p.clone()), CP023.account),
+        Ok(991)
+    );
+    assert_eq!(
+        provider_uid(&ProviderUid::Account(p.clone()), CP020.account),
+        Ok(992)
+    );
     // DENY: no such account, a malformed file and no file are unresolvable (unavailable)
     std::fs::write(&p, "root:x:0:0:root:/root:/bin/bash\n").unwrap();
-    assert!(provider_uid(&ProviderUid::Account(p.clone())).is_err());
+    assert!(provider_uid(&ProviderUid::Account(p.clone()), CP023.account).is_err());
     std::fs::write(&p, "nvstx-cp023:x:notanumber:0::/:/bin/false\n").unwrap();
-    assert!(provider_uid(&ProviderUid::Account(p.clone())).is_err());
-    assert!(provider_uid(&ProviderUid::Account(b.0.join("absent"))).is_err());
+    assert!(provider_uid(&ProviderUid::Account(p.clone()), CP023.account).is_err());
+    assert!(provider_uid(&ProviderUid::Account(b.0.join("absent")), CP023.account).is_err());
 }
 
 #[test]
@@ -320,4 +375,416 @@ fn a_dispatch_is_answered_feature_planned_and_a_second_session_is_served() {
         drop(s);
     }
     assert_eq!(p.finish(), 2);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// WP-D3-21 slice 3: CP-020's management session
+// ---------------------------------------------------------------------------------------------------------------
+
+/// A provider's sessions on a thread at `path`, each served by a provider's own per-session function, while the test
+/// keeps a clone of the live stream so [`Killable::finish`] can kill a live session, as a provider crash would: the
+/// providers' own loops block in an open session until the host ends it.
+struct Killable {
+    path: PathBuf,
+    stop: Arc<AtomicBool>,
+    live: Arc<Mutex<Option<UnixStream>>>,
+    thread: Option<std::thread::JoinHandle<u64>>,
+}
+
+/// CP-020's management sessions at the bed's `mgmt.sock`, each through `cp020::serve_mgmt_one`, the per-session
+/// function of CP-020's own management loop (`serve_mgmt_listener`). `agent_uid` is the account it serves; the nvpv
+/// host (nv-stx-lb) is another account.
+struct Cp020;
+
+impl Cp020 {
+    fn start(b: &Bed, digest: [u8; 32], agent_uid: u32) -> Killable {
+        let cfg = cp020::ProviderConfig {
+            release_digest: digest,
+            host_uid: agent_uid.wrapping_add(1),
+            agent_uid,
+        };
+        Killable::start(b.0.join("run").join(CP020.socket), move |c| {
+            cp020::serve_mgmt_one(c, &cfg);
+        })
+    }
+}
+
+/// CP-023's sessions at the bed's `nvpv.sock`, each through `cp023::serve_one`.
+fn cp023_killable(b: &Bed, digest: [u8; 32], host_uid: u32) -> Killable {
+    let cfg = ProviderConfig {
+        release_digest: digest,
+        host_uid,
+    };
+    Killable::start(b.0.join("run").join(SOCKET), move |c| {
+        cp023::serve_one(c, &cfg);
+    })
+}
+
+impl Killable {
+    fn start(path: PathBuf, mut serve: impl FnMut(&mut UnixStream) + Send + 'static) -> Self {
+        let _ = std::fs::remove_file(&path);
+        let listener = UnixListener::bind(&path).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let live = Arc::new(Mutex::new(None));
+        let (s, l) = (Arc::clone(&stop), Arc::clone(&live));
+        let thread = std::thread::spawn(move || {
+            let mut sessions = 0u64;
+            while !s.load(std::sync::atomic::Ordering::SeqCst) {
+                let Ok((mut c, _)) = listener.accept() else {
+                    continue;
+                };
+                if s.load(std::sync::atomic::Ordering::SeqCst) {
+                    break;
+                }
+                sessions += 1;
+                *l.lock().unwrap() = c.try_clone().ok();
+                serve(&mut c);
+                *l.lock().unwrap() = None;
+            }
+            sessions
+            // the listener goes with the thread: the provider is down
+        });
+        Self {
+            path,
+            stop,
+            live,
+            thread: Some(thread),
+        }
+    }
+
+    /// Kills a live session, stops the loop, removes its socket and returns how many sessions it ran.
+    fn finish(mut self) -> u64 {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(c) = self.live.lock().unwrap().as_ref() {
+            let _ = c.shutdown(Shutdown::Both);
+        }
+        let _ = UnixStream::connect(&self.path);
+        let n = self.thread.take().unwrap().join().unwrap();
+        let _ = std::fs::remove_file(&self.path);
+        n
+    }
+}
+
+/// A counting listener at CP-020's `nvpv.sock`: any dial by the agent would be an accept.
+fn nvpv_counter(b: &Bed) -> UnixListener {
+    let l = UnixListener::bind(b.0.join("run").join(CP020_NVPV)).unwrap();
+    l.set_nonblocking(true).unwrap();
+    l
+}
+
+/// The table: CP-020's session is the management socket, never `nvpv.sock`; its account, family and executable are
+/// its own; and the supervisable instances are exactly node.toml's closed list, in its order (an independent source:
+/// `nv_stx_config::bootstrap::HOSTABLE_PROVIDERS`).
+#[test]
+fn the_cp020_entry_dials_only_its_management_socket() {
+    assert_eq!(CP020.instance, "cp-020");
+    assert_eq!(CP020.account, "nvstx-cp020");
+    assert_eq!(CP020.family, ("nv-stx.mgmt-handler.v1", 1));
+    // a mgmt.sock HELLO may list only the mgmt family
+    assert_eq!(
+        (CP020.socket, CP020.exclusive),
+        ("provider-mgmt/cp-020/mgmt.sock", true)
+    );
+    assert!(!CP020.socket.contains("nvpv"));
+    assert_eq!(
+        CP020.executable,
+        "installations/cp-020/active/bin/nv-stx-cp-020-rack-telemetry"
+    );
+    let prod = SupervisorConfig::production(Path::new("/run/nv-stx"), &CP020);
+    assert_eq!(
+        prod.socket,
+        Path::new("/run/nv-stx/provider-mgmt/cp-020/mgmt.sock")
+    );
+    assert_eq!(
+        prod.executable,
+        Path::new("/var/lib/nv-stx/installations/cp-020/active/bin/nv-stx-cp-020-rack-telemetry")
+    );
+    // CP-023 is unchanged
+    assert_eq!(
+        (CP023.instance, CP023.account, CP023.socket, CP023.exclusive),
+        ("cp-023", "nvstx-cp023", "providers/cp-023/nvpv.sock", false)
+    );
+    assert_eq!(
+        SupervisorConfig::production(Path::new("/run/nv-stx"), &CP023).socket,
+        Path::new("/run/nv-stx/providers/cp-023/nvpv.sock")
+    );
+    assert_eq!(
+        HOSTED.map(|s| s.instance),
+        nv_stx_config::bootstrap::HOSTABLE_PROVIDERS
+    );
+}
+
+/// ALLOW: hosted, with CP-020's own management loop up, is `running`; the provider gone is `unavailable`; back, it is
+/// `running` again. Throughout, the agent never dials CP-020's `nvpv.sock` (zero accepts on a counting listener; the
+/// paired positive shows the listener does count a dial).
+#[test]
+fn cp020_hosted_with_its_mgmt_loop_is_running_and_nvpv_is_never_dialled() {
+    let b = bed("c20allow");
+    let uid = own_uid(&b);
+    let counter = nvpv_counter(&b);
+    let p = Cp020::start(&b, exe020_digest(), uid);
+    let (status, sup) = Supervisor::start(true, fast_for(&b, uid, &CP020));
+    assert!(
+        wait_for(&status, ProviderState::Running, Duration::from_secs(5)),
+        "ALLOW: hosted and up is running"
+    );
+    assert!(p.finish() >= 1);
+    assert!(
+        wait_for(&status, ProviderState::Unavailable, Duration::from_secs(5)),
+        "the provider gone is unavailable"
+    );
+    assert!(never_running(&status, Duration::from_millis(300)));
+    let p = Cp020::start(&b, exe020_digest(), uid);
+    assert!(
+        wait_for(&status, ProviderState::Running, Duration::from_secs(5)),
+        "back, it is running again"
+    );
+    sup.unwrap().stop();
+    assert!(p.finish() >= 1);
+    // DENY: the agent never touched nvpv.sock
+    assert!(counter.accept().is_err(), "CP-020's nvpv.sock was dialled");
+    let _c = UnixStream::connect(b.0.join("run").join(CP020_NVPV)).unwrap();
+    assert!(
+        counter.accept().is_ok(),
+        "harness: the counter counts a dial"
+    );
+}
+
+/// Not hosted: `not_installed`, no thread, and neither of CP-020's sockets is dialled.
+#[test]
+fn cp020_not_hosted_is_not_installed_and_dials_nothing() {
+    let b = bed("c20off");
+    let nvpv = nvpv_counter(&b);
+    let mgmt = UnixListener::bind(b.0.join("run").join(CP020.socket)).unwrap();
+    mgmt.set_nonblocking(true).unwrap();
+    let (status, sup) = Supervisor::start(false, fast_for(&b, own_uid(&b), &CP020));
+    assert!(sup.is_none());
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(status.get().as_str(), "not_installed");
+    assert!(mgmt.accept().is_err() && nvpv.accept().is_err());
+}
+
+/// DENY: a provider of another family on CP-020's `mgmt.sock`, here CP-020's own nvpv loop (`nv-stx.telemetry.v1`
+/// only) with the right digest and serving this test's account, is never `running`, and the provider was reached
+/// (not vacuous). The paired ALLOW is `cp020_hosted_with_its_mgmt_loop_is_running_and_nvpv_is_never_dialled`.
+#[test]
+fn cp020_mgmt_sock_with_another_family_is_never_running() {
+    let b = bed("c20fam");
+    let uid = own_uid(&b);
+    let path = b.0.join("run").join(CP020.socket);
+    let listener = UnixListener::bind(&path).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let s = Arc::clone(&stop);
+    let cfg = cp020::ProviderConfig {
+        release_digest: exe020_digest(),
+        host_uid: uid,
+        agent_uid: uid.wrapping_add(1),
+    };
+    let t = std::thread::spawn(move || {
+        let mut st = cp020::ProviderState::start(Default::default()).unwrap();
+        cp020::serve_listener(&listener, &cfg, &mut st, &s)
+    });
+    let (status, sup) = Supervisor::start(true, fast_for(&b, uid, &CP020));
+    assert!(never_running(&status, Duration::from_millis(1500)));
+    assert_eq!(status.get(), ProviderState::Unavailable);
+    sup.unwrap().stop();
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    let _ = UnixStream::connect(&path);
+    assert!(t.join().unwrap() >= 1, "the provider was reached");
+}
+
+/// A raw provider on CP-020's `mgmt.sock`: each session sends a `HELLO` with CP-020's digest offering `families`,
+/// records the type of the agent's answer, and holds the session open until the end. The `HELLO` body is encoded
+/// here by hand from `schemas/rpc/ext-provider/v1/channel.proto` (fields 1, 2, 4, 5), not through prost.
+struct RawMgmt {
+    path: PathBuf,
+    stop: Arc<AtomicBool>,
+    answers: Arc<Mutex<Vec<u8>>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+fn hello_body(digest: &[u8; 32], families: &[(&str, u8)]) -> Vec<u8> {
+    let mut b = vec![0x0A, 32];
+    b.extend_from_slice(digest);
+    for (id, major) in families {
+        let mut f = vec![0x0A, u8::try_from(id.len()).unwrap()];
+        f.extend_from_slice(id.as_bytes());
+        f.extend_from_slice(&[0x10, *major, 0x18, 0]);
+        b.extend_from_slice(&[0x12, u8::try_from(f.len()).unwrap()]);
+        b.extend_from_slice(&f);
+    }
+    b.extend_from_slice(&[0x20, 1, 0x28, 1]);
+    b
+}
+
+impl RawMgmt {
+    fn start(b: &Bed, families: &'static [(&'static str, u8)]) -> Self {
+        use nv_stx_extension_api::provider_channel::frame::{FrameType, HELLO_MAX};
+        use nv_stx_extension_api::provider_channel::{read_frame, write_frame};
+        let path = b.0.join("run").join(CP020.socket);
+        let listener = UnixListener::bind(&path).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let answers = Arc::new(Mutex::new(Vec::new()));
+        let (s, a) = (Arc::clone(&stop), Arc::clone(&answers));
+        let body = hello_body(&exe020_digest(), families);
+        let thread = std::thread::spawn(move || {
+            let mut held = Vec::new();
+            while !s.load(std::sync::atomic::Ordering::SeqCst) {
+                let Ok((mut c, _)) = listener.accept() else {
+                    continue;
+                };
+                if s.load(std::sync::atomic::Ordering::SeqCst) {
+                    break;
+                }
+                write_frame(&mut c, FrameType::Hello, 0, 0, &body).unwrap();
+                c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                if let Ok((h, _)) = read_frame(&mut c, HELLO_MAX) {
+                    a.lock().unwrap().push(h.frame_type as u8);
+                }
+                held.push(c);
+            }
+        });
+        Self {
+            path,
+            stop,
+            answers,
+            thread: Some(thread),
+        }
+    }
+
+    fn finish(mut self) -> Vec<u8> {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        let _ = UnixStream::connect(&self.path);
+        self.thread.take().unwrap().join().unwrap();
+        let _ = std::fs::remove_file(&self.path);
+        self.answers.lock().unwrap().clone()
+    }
+}
+
+/// CT-EXT-80's protocol half at the agent: on CP-020's `mgmt.sock` a `HELLO` that lists `nv-stx.mgmt-handler.v1`
+/// AND another family gets `SESSION_ERROR` (0x05) and is never `running`, whichever order the families come in.
+/// ALLOW (paired, the same hand-encoded HELLO with only the mgmt family): `HELLO_ACK` (0x02) and `running`.
+#[test]
+fn cp020_a_mgmt_hello_with_an_extra_family_is_refused() {
+    use nv_stx_extension_api::provider_channel::frame::FrameType;
+    const MIXED: [&[(&str, u8)]; 2] = [
+        &[("nv-stx.mgmt-handler.v1", 1), ("nv-stx.telemetry.v1", 1)],
+        &[("nv-stx.telemetry.v1", 1), ("nv-stx.mgmt-handler.v1", 1)],
+    ];
+    let b = bed("c20mixed");
+    let uid = own_uid(&b);
+    for offer in MIXED {
+        let p = RawMgmt::start(&b, offer);
+        let (status, sup) = Supervisor::start(true, fast_for(&b, uid, &CP020));
+        assert!(
+            never_running(&status, Duration::from_millis(1000)),
+            "{offer:?}"
+        );
+        sup.unwrap().stop();
+        let answers = p.finish();
+        assert!(!answers.is_empty(), "{offer:?}: the provider was reached");
+        assert!(
+            answers.iter().all(|t| *t == FrameType::SessionError as u8),
+            "{offer:?}: {answers:?}"
+        );
+    }
+    let p = RawMgmt::start(&b, &[("nv-stx.mgmt-handler.v1", 1)]);
+    let (status, sup) = Supervisor::start(true, fast_for(&b, uid, &CP020));
+    assert!(
+        wait_for(&status, ProviderState::Running, Duration::from_secs(5)),
+        "harness: the hand-encoded mgmt-only HELLO is admitted"
+    );
+    sup.unwrap().stop();
+    assert_eq!(p.finish().first(), Some(&(FrameType::HelloAck as u8)));
+}
+
+/// DENY: a HELLO digest other than the measured CP-020 executable's, and another provider account, are never
+/// `running` on `mgmt.sock`; the provider was reached each time.
+#[test]
+fn cp020_another_digest_or_account_is_never_running() {
+    let b = bed("c20deny");
+    let uid = own_uid(&b);
+    let mut other = exe020_digest();
+    other[0] ^= 0xFF;
+    let p = Cp020::start(&b, other, uid);
+    let (status, sup) = Supervisor::start(true, fast_for(&b, uid, &CP020));
+    assert!(never_running(&status, Duration::from_millis(1200)));
+    sup.unwrap().stop();
+    assert!(p.finish() >= 1);
+    // CP-023's digest is not CP-020's release either
+    let p = Cp020::start(&b, exe_digest(), uid);
+    let (status, sup) = Supervisor::start(true, fast_for(&b, uid, &CP020));
+    assert!(never_running(&status, Duration::from_millis(1200)));
+    sup.unwrap().stop();
+    assert!(p.finish() >= 1);
+    let p = Cp020::start(&b, exe020_digest(), uid);
+    let (status, sup) = Supervisor::start(true, fast_for(&b, uid.wrapping_add(1), &CP020));
+    assert!(never_running(&status, Duration::from_millis(1200)));
+    sup.unwrap().stop();
+    assert!(p.finish() >= 1);
+}
+
+/// Both hosted (`start_hosted`, the call the service main makes): two supervisors, each `running` against its own
+/// provider. Stopping CP-020 leaves CP-023 `running`, and stopping CP-023 leaves CP-020 `running`.
+#[test]
+fn both_hosted_are_independent_both_ways() {
+    let b = bed("both");
+    let uid = own_uid(&b);
+    let p23 = cp023_killable(&b, exe_digest(), uid);
+    let p20 = Cp020::start(&b, exe020_digest(), uid);
+    let ([s23, s20], sups) = start_hosted(
+        |i| i == "cp-023" || i == "cp-020",
+        |spec| fast_for(&b, uid, spec),
+    );
+    assert_eq!(sups.len(), 2);
+    assert!(wait_for(
+        &s23,
+        ProviderState::Running,
+        Duration::from_secs(5)
+    ));
+    assert!(wait_for(
+        &s20,
+        ProviderState::Running,
+        Duration::from_secs(5)
+    ));
+    // CP-020 down: only its entry changes
+    assert!(p20.finish() >= 1);
+    assert!(wait_for(
+        &s20,
+        ProviderState::Unavailable,
+        Duration::from_secs(5)
+    ));
+    assert_eq!(s23.get(), ProviderState::Running);
+    let p20 = Cp020::start(&b, exe020_digest(), uid);
+    assert!(wait_for(
+        &s20,
+        ProviderState::Running,
+        Duration::from_secs(5)
+    ));
+    // CP-023 down: only its entry changes
+    assert!(p23.finish() >= 1);
+    assert!(wait_for(
+        &s23,
+        ProviderState::Unavailable,
+        Duration::from_secs(5)
+    ));
+    assert_eq!(s20.get(), ProviderState::Running);
+    for s in sups {
+        s.stop();
+    }
+    assert!(p20.finish() >= 1);
+    // only CP-023 hosted: CP-020 not installed, one supervisor
+    let p23 = Provider::start(&b, exe_digest(), uid);
+    let ([s23, s20], sups) = start_hosted(|i| i == "cp-023", |spec| fast_for(&b, uid, spec));
+    assert_eq!(sups.len(), 1);
+    assert!(wait_for(
+        &s23,
+        ProviderState::Running,
+        Duration::from_secs(5)
+    ));
+    assert_eq!(s20.get(), ProviderState::NotInstalled);
+    for s in sups {
+        s.stop();
+    }
+    assert!(p23.finish() >= 1);
 }

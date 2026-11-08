@@ -130,6 +130,10 @@ pub(crate) struct ClaimHost {
     /// The CP-023 provider process's state behind the services list and health (S1.18 slice 1): `not_installed` until
     /// a supervisor is attached.
     pub(crate) provider: super::providers::ProviderStatus,
+    /// The state of the agent's management session with the CP-020 provider process, behind its services-list entry
+    /// and health component only (WP-D3-21 slice 3): `not_installed` until a supervisor is attached. It feeds no
+    /// discovery fact.
+    pub(crate) cp020: super::providers::ProviderStatus,
     /// The development-mode state machine behind `GET /local/v1/development`; `None` when it could not be opened.
     pub(crate) devmode: Option<Arc<crate::devmode::DevMode>>,
     /// The console-binding store behind `POST /v1/system/console-bindings`; `None` when it could not be opened.
@@ -251,6 +255,7 @@ impl ClaimHost {
                 topology: None,
                 resource_policy: None,
                 provider: super::providers::ProviderStatus::not_installed(),
+                cp020: super::providers::ProviderStatus::not_installed(),
                 devmode: None,
                 console: None,
                 broker: None,
@@ -338,6 +343,12 @@ impl ClaimHost {
     /// The host reporting the CP-023 supervisor's state (S1.18 slice 1).
     pub(crate) fn with_provider(mut self, provider: super::providers::ProviderStatus) -> Self {
         self.provider = provider;
+        self
+    }
+
+    /// The host reporting the CP-020 management-session supervisor's state (WP-D3-21 slice 3).
+    pub(crate) fn with_cp020_provider(mut self, cp020: super::providers::ProviderStatus) -> Self {
+        self.cp020 = cp020;
         self
     }
 

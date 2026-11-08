@@ -1,10 +1,18 @@
-//! The agent's supervisor of the CP-023 provider process (S1.18 slice 1). When node.toml's interim `[providers]`
-//! hosts `cp-023`, a dedicated thread measures the provider's executable, connects to its `nvpv/1` socket (SEAM-19
-//! §3.9), runs the host handshake against that digest, the family and the provider account (SEAM-16 §3.19.5), and
-//! keeps the state the services list and health report (SEAM-17 node `/services`). Nothing hosted: no thread, the
-//! socket path is never touched, and the state is `not_installed`.
+//! The agent's supervisor of hosted provider processes (S1.18 slice 1; WP-D3-21 slice 3), one small table entry per
+//! instance ([`ProviderSpec`], [`HOSTED`]). When node.toml's interim `[providers]` names an instance, a dedicated
+//! thread measures the provider's executable, connects to the instance's socket (SEAM-19 §3.9), runs the host
+//! handshake against that digest, the family and the provider account (SEAM-16 §3.19.5), and keeps the state the
+//! services list and health report (SEAM-17 node `/services`). Nothing hosted: no thread, the socket path is never
+//! touched, and the state is `not_installed`.
 //!
-//! The supervisor dispatches nothing yet (slice 3), and never runs on the async runtime.
+//! - [`CP023`]: the agent is CP-023's host, on `providers/cp-023/nvpv.sock`.
+//! - [`CP020`]: nv-stx-lb is CP-020's data host (SEAM-19 §3.2), and the agent is refused on its `nvpv.sock`
+//!   (SEAM-16 CT-EXT-80). The agent holds only CP-020's management session, on `provider-mgmt/cp-020/mgmt.sock`
+//!   (SEAM-12 0x0063), where the provider's `HELLO` may list only `nv-stx.mgmt-handler.v1`
+//!   ([`HostSession::handshake_exclusive`]). "Hosted" in `[providers]` means, for CP-020, that the agent supervises
+//!   that session. CP-020 feeds no discovery fact (`session::host_facts` reads only CP-023's status).
+//!
+//! The supervisor dispatches nothing yet, and never runs on the async runtime.
 
 use std::fmt::Write as _;
 use std::fs::File;
@@ -21,25 +29,69 @@ use nv_stx_extension_api::provider_channel::host::{
     FamilyRef, HostSession, ProviderExpectation, Timeouts,
 };
 
-/// The provider instance this slice supervises.
-pub(crate) const INSTANCE: &str = "cp-023";
+/// One hosted provider instance: everything the supervisor dials, measures and expects of it.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct ProviderSpec {
+    /// The instance name, as `[providers] hosted` names it and the log field carries it.
+    pub(crate) instance: &'static str,
+    /// Its account (SEAM-19 §3.2: one `nvstx-<instance without dashes>` account per provider).
+    pub(crate) account: &'static str,
+    /// The one family the agent expects of it: `(id, major)`.
+    pub(crate) family: (&'static str, u32),
+    /// The provider's executable below the state root (`/var/lib/nv-stx`, or a bed's state root). Interim: the
+    /// instance stands in for the installation ID until installation records exist; the path is still owed by the
+    /// SEAM-19 owner (nv-stx-59's ruling). It is measured through the resolved target of `active`, never the link.
+    pub(crate) executable: &'static str,
+    /// The socket the agent connects to, below the runtime directory (`/run/nv-stx`, or `<bed state>/run`).
+    pub(crate) socket: &'static str,
+    /// Whether the provider's `HELLO` may list only [`ProviderSpec::family`]: true on a data-service-hosted
+    /// provider's `mgmt.sock` (SEAM-16 §3.19.5), where any other family is a `protocol_violation`.
+    pub(crate) exclusive: bool,
+    /// The supervisor thread's name.
+    pub(crate) thread: &'static str,
+}
 
-/// Its account (SEAM-19 §3.2: one `nvstx-<instance without dashes>` account per provider).
-pub(crate) const ACCOUNT: &str = "nvstx-cp023";
+/// CP-023, hosted by the agent itself on its `nvpv/1` socket (S1.18 slice 1; nv-stx6's ruling 1 for the family).
+pub(crate) const CP023: ProviderSpec = ProviderSpec {
+    instance: "cp-023",
+    account: "nvstx-cp023",
+    family: ("nv-stx.mgmt-handler.v1", 1),
+    executable: "installations/cp-023/active/bin/nv-stx-cp-023-admin",
+    socket: "providers/cp-023/nvpv.sock",
+    exclusive: false,
+    thread: "nvstx-cp023-supervisor",
+};
 
-/// The one family the agent expects of it (nv-stx6's ruling 1).
-pub(crate) const FAMILY: (&str, u32) = ("nv-stx.mgmt-handler.v1", 1);
+/// CP-020's management session (WP-D3-21 slice 3): nv-stx-lb is its data host; the agent connects only to
+/// `provider-mgmt/cp-020/mgmt.sock` (SEAM-12 0x0063, SEAM-19 §3.9) and never to `providers/cp-020/nvpv.sock`.
+// SEAM-19 INV-DEP-06: the agent measures and handshakes only; no cp-020 code runs in it
+pub(crate) const CP020: ProviderSpec = ProviderSpec {
+    instance: "cp-020",
+    account: "nvstx-cp020",
+    family: ("nv-stx.mgmt-handler.v1", 1),
+    executable: "installations/cp-020/active/bin/nv-stx-cp-020-rack-telemetry",
+    socket: "provider-mgmt/cp-020/mgmt.sock",
+    exclusive: true,
+    thread: "nvstx-cp020-supervisor",
+};
 
-/// The provider's executable below the state root (`/var/lib/nv-stx`, or a bed's state root). Interim: cp-023 stands
-/// in for the installation ID until installation records exist; the path is still owed by the SEAM-19 owner
-/// (nv-stx-59's ruling). It is measured through the resolved target of `active`, never the link itself.
-pub(crate) const CP023_EXECUTABLE: &str = "installations/cp-023/active/bin/nv-stx-cp-023-admin";
+/// Every instance the agent can supervise, in `[providers]`'s closed-list order (SEAM-19 `HOSTABLE_PROVIDERS`).
+pub(crate) const HOSTED: [&ProviderSpec; 2] = [&CP023, &CP020];
+
+/// CP-023's family (the slice 1 name, kept for its tests).
+#[cfg(test)]
+pub(crate) const FAMILY: (&str, u32) = CP023.family;
+
+/// CP-023's executable below the state root (the slice 1 name, kept for its tests).
+#[cfg(test)]
+pub(crate) const CP023_EXECUTABLE: &str = CP023.executable;
 
 /// The production state root.
 pub(crate) const PRODUCTION_STATE_ROOT: &str = "/var/lib/nv-stx";
 
-/// The provider's `nvpv/1` socket below the runtime directory (`/run/nv-stx`, or `<bed state>/run`).
-pub(crate) const SOCKET: &str = "providers/cp-023/nvpv.sock";
+/// CP-023's `nvpv/1` socket below the runtime directory (the slice 1 name, kept for its tests).
+#[cfg(test)]
+pub(crate) const SOCKET: &str = CP023.socket;
 
 /// Where the provider account is looked up in production.
 pub(crate) const PASSWD: &str = "/etc/passwd";
@@ -50,7 +102,7 @@ const MAX_PASSWD_BYTES: u64 = 4 << 20;
 /// The provider process's state, as the services list reports it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ProviderState {
-    /// node.toml hosts no CP-023.
+    /// node.toml does not host this instance.
     NotInstalled,
     /// Hosted, with no `nvpv/1` session (including before the first connect).
     Unavailable,
@@ -114,7 +166,7 @@ impl ProviderStatus {
 /// Where the provider account's uid comes from.
 #[derive(Clone, Debug)]
 pub(crate) enum ProviderUid {
-    /// [`ACCOUNT`] in this passwd file (production: [`PASSWD`]).
+    /// The instance's [`ProviderSpec::account`] in this passwd file (production: [`PASSWD`]).
     Account(PathBuf),
     /// A bed's injected value (the test-only `bed-probe-root` build and unit tests; never a production source).
     #[cfg(any(test, feature = "bed-probe-root"))]
@@ -143,6 +195,7 @@ impl Backoff {
 /// What the supervisor dials, measures and expects.
 #[derive(Clone, Debug)]
 pub(crate) struct SupervisorConfig {
+    pub(crate) spec: &'static ProviderSpec,
     pub(crate) socket: PathBuf,
     pub(crate) executable: PathBuf,
     pub(crate) uid: ProviderUid,
@@ -150,23 +203,26 @@ pub(crate) struct SupervisorConfig {
 }
 
 impl SupervisorConfig {
-    /// A card: `/run/nv-stx/providers/cp-023/nvpv.sock`, the executable below `/var/lib/nv-stx`, and the
-    /// `nvstx-cp023` account from `/etc/passwd`.
-    pub(crate) fn production(runtime_dir: &Path) -> Self {
+    /// A card: the instance's socket below `/run/nv-stx` (CP-023 `providers/cp-023/nvpv.sock`, CP-020
+    /// `provider-mgmt/cp-020/mgmt.sock`), the executable below `/var/lib/nv-stx`, and the instance's account from
+    /// `/etc/passwd`.
+    pub(crate) fn production(runtime_dir: &Path, spec: &'static ProviderSpec) -> Self {
         Self {
-            socket: runtime_dir.join(SOCKET),
-            executable: Path::new(PRODUCTION_STATE_ROOT).join(CP023_EXECUTABLE),
+            spec,
+            socket: runtime_dir.join(spec.socket),
+            executable: Path::new(PRODUCTION_STATE_ROOT).join(spec.executable),
             uid: ProviderUid::Account(PathBuf::from(PASSWD)),
             backoff: Backoff::PRODUCTION,
         }
     }
 
-    /// A bed: `<state>/run/providers/cp-023/nvpv.sock`, `<state>/installations/…`, and an injected uid.
+    /// A bed: the instance's socket below `<state>/run`, `<state>/installations/…`, and an injected uid.
     #[cfg(any(test, feature = "bed-probe-root"))]
-    pub(crate) fn bed(state_root: &Path, uid: u32) -> Self {
+    pub(crate) fn bed(state_root: &Path, uid: u32, spec: &'static ProviderSpec) -> Self {
         Self {
-            socket: state_root.join("run").join(SOCKET),
-            executable: state_root.join(CP023_EXECUTABLE),
+            spec,
+            socket: state_root.join("run").join(spec.socket),
+            executable: state_root.join(spec.executable),
             uid: ProviderUid::Fixed(uid),
             backoff: Backoff::PRODUCTION,
         }
@@ -215,7 +271,7 @@ impl Control {
     }
 }
 
-/// The running supervisor of a hosted CP-023.
+/// The running supervisor of one hosted provider instance.
 pub(crate) struct Supervisor {
     control: Arc<Control>,
     thread: Option<JoinHandle<()>>,
@@ -223,8 +279,10 @@ pub(crate) struct Supervisor {
 
 impl Supervisor {
     /// The state for `hosted`, and the supervisor when hosted. Nothing hosted starts no thread and never touches the
-    /// socket path. A thread that cannot be spawned leaves the provider `unavailable`.
+    /// socket path. A thread that cannot be spawned leaves the provider `unavailable`. Each hosted instance has its
+    /// own supervisor, thread and status, so one provider down never changes another's state.
     pub(crate) fn start(hosted: bool, cfg: SupervisorConfig) -> (ProviderStatus, Option<Self>) {
+        // SEAM-19 INV-DEP-07: nothing hosted starts no thread and dials nothing
         if !hosted {
             return (ProviderStatus::not_installed(), None);
         }
@@ -232,8 +290,9 @@ impl Supervisor {
         status.set(ProviderState::Unavailable);
         let control = Arc::new(Control::default());
         let (s, c) = (status.clone(), Arc::clone(&control));
+        let instance = cfg.spec.instance;
         match std::thread::Builder::new()
-            .name("nvstx-cp023-supervisor".to_owned())
+            .name(cfg.spec.thread.to_owned())
             .spawn(move || run(&cfg, &s, &c))
         {
             Ok(thread) => (
@@ -244,7 +303,7 @@ impl Supervisor {
                 }),
             ),
             Err(e) => {
-                tracing::warn!(provider = INSTANCE, error = %e, "provider supervisor: the thread did not start");
+                tracing::warn!(provider = instance, error = %e, "provider supervisor: the thread did not start");
                 (status, None)
             }
         }
@@ -260,6 +319,21 @@ impl Supervisor {
     }
 }
 
+/// Starts one [`Supervisor`] per entry of [`HOSTED`] that `hosts` names, each with the configuration `cfg` gives
+/// for its spec. Returns every instance's status, in [`HOSTED`] order (CP-023, CP-020), and the running supervisors.
+pub(crate) fn start_hosted(
+    hosts: impl Fn(&str) -> bool,
+    cfg: impl Fn(&'static ProviderSpec) -> SupervisorConfig,
+) -> ([ProviderStatus; 2], Vec<Supervisor>) {
+    let started = HOSTED.map(|spec| Supervisor::start(hosts(spec.instance), cfg(spec)));
+    let mut supervisors = Vec::new();
+    let statuses = started.map(|(status, sup)| {
+        supervisors.extend(sup);
+        status
+    });
+    (statuses, supervisors)
+}
+
 impl Drop for Supervisor {
     fn drop(&mut self) {
         // a supervisor dropped without stop() still ends its thread (unjoined)
@@ -269,6 +343,7 @@ impl Drop for Supervisor {
 
 /// The supervision loop (R3).
 fn run(cfg: &SupervisorConfig, status: &ProviderStatus, control: &Control) {
+    let instance = cfg.spec.instance;
     let mut delay = cfg.backoff.initial;
     while !control.stopped() {
         match open(cfg) {
@@ -280,7 +355,7 @@ fn run(cfg: &SupervisorConfig, status: &ProviderStatus, control: &Control) {
                 }
                 status.set(ProviderState::Running);
                 delay = cfg.backoff.initial;
-                tracing::info!(provider = INSTANCE, admitted_digest = %hex(&digest), "nvpv/1 session up");
+                tracing::info!(provider = instance, admitted_digest = %hex(&digest), "nvpv/1 session up");
                 let why = liveness(watch);
                 status.set(ProviderState::Unavailable);
                 control.set_live(None);
@@ -289,11 +364,11 @@ fn run(cfg: &SupervisorConfig, status: &ProviderStatus, control: &Control) {
                     let _ = session.shutdown(Duration::from_secs(1));
                     break;
                 }
-                tracing::warn!(provider = INSTANCE, reason = %why, "nvpv/1 session lost; reconnecting");
+                tracing::warn!(provider = instance, reason = %why, "nvpv/1 session lost; reconnecting");
             }
             Err(why) => {
                 status.set(ProviderState::Unavailable);
-                tracing::warn!(provider = INSTANCE, reason = %why, "provider unavailable");
+                tracing::warn!(provider = instance, reason = %why, "provider unavailable");
             }
         }
         if control.wait(delay) {
@@ -306,8 +381,9 @@ fn run(cfg: &SupervisorConfig, status: &ProviderStatus, control: &Control) {
 /// Measure, resolve the account, connect and run the handshake. Nothing is dialled unless the executable measures
 /// and the account resolves.
 fn open(cfg: &SupervisorConfig) -> Result<(HostSession, UnixStream, [u8; 32]), String> {
+    let spec = cfg.spec;
     let digest = measure(&cfg.executable)?;
-    let uid = provider_uid(&cfg.uid)?;
+    let uid = provider_uid(&cfg.uid, spec.account)?;
     // SEAM-16 INV-EXT-80: dialled with SO_PASSCRED, so the handshake reads the account from the HELLO's credentials
     let stream = HostSession::dial(&cfg.socket).map_err(|e| format!("{e:?}"))?;
     let watch = stream
@@ -317,18 +393,23 @@ fn open(cfg: &SupervisorConfig) -> Result<(HostSession, UnixStream, [u8; 32]), S
     let expect = ProviderExpectation {
         admitted_digest: digest,
         families: vec![FamilyRef {
-            id: FAMILY.0.to_owned(),
-            major: FAMILY.1,
+            id: spec.family.0.to_owned(),
+            major: spec.family.1,
         }],
         peer_uid: Some(uid),
     };
-    let session =
-        HostSession::handshake_dialled(stream, &expect, Timeouts::default()).map_err(|e| {
-            format!(
-                "handshake refused ({e:?}); admitted digest {}",
-                hex(&digest)
-            )
-        })?;
+    // SEAM-16 INV-EXT-80: on a mgmt.sock session the HELLO may list only the mgmt family (SEAM-16 §3.19.5)
+    let handshake = if spec.exclusive {
+        HostSession::handshake_exclusive_dialled
+    } else {
+        HostSession::handshake_dialled
+    };
+    let session = handshake(stream, &expect, Timeouts::default()).map_err(|e| {
+        format!(
+            "handshake refused ({e:?}); admitted digest {}",
+            hex(&digest)
+        )
+    })?;
     // the handshake's deadline left a receive timeout on the socket; the liveness read waits without one
     watch
         .set_read_timeout(None)
@@ -393,8 +474,8 @@ pub(crate) fn measure(executable: &Path) -> Result<[u8; 32], String> {
     Ok(digest)
 }
 
-/// The provider account's uid.
-pub(crate) fn provider_uid(src: &ProviderUid) -> Result<u32, String> {
+/// The uid of the provider account `account` (the instance's [`ProviderSpec::account`]).
+pub(crate) fn provider_uid(src: &ProviderUid, account: &str) -> Result<u32, String> {
     match src {
         #[cfg(any(test, feature = "bed-probe-root"))]
         ProviderUid::Fixed(uid) => Ok(*uid),
@@ -407,9 +488,9 @@ pub(crate) fn provider_uid(src: &ProviderUid) -> Result<u32, String> {
                 .map_err(|e| format!("{}: {}", passwd.display(), e.rule))?;
             entries
                 .iter()
-                .find(|e| e.name == ACCOUNT)
+                .find(|e| e.name == account)
                 .map(|e| e.uid)
-                .ok_or_else(|| format!("account {ACCOUNT} is not in {}", passwd.display()))
+                .ok_or_else(|| format!("account {account} is not in {}", passwd.display()))
         }
     }
 }

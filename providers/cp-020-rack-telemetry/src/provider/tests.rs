@@ -1,4 +1,5 @@
-//! WP-D3-21 slice 1, the provider half.
+//! WP-D3-21 slice 1, the provider half; slice 3 adds the management socket (the agent only, the mgmt family only)
+//! and the agent's refusal on `nvpv.sock`.
 //!
 //! - The environment parse (each refusal is exit 78 naming its variable) and real sessions on a temporary Unix socket
 //!   (HELLO carries `nv-stx.telemetry.v1` and the digest; another host account is refused while the loop goes on),
@@ -18,6 +19,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU32;
 
+use nv_stx_extension_api::provider_channel::host::{
+    FamilyRef, HostSession, ProviderExpectation, ReconcileRef, Timeouts,
+};
 use nv_stx_telemetry::live::frames::{
     ClockState, Coverage, Entry, EntryKind, NVTC_FLAG_LAST_SUBSET, NvtbFrame, NvtcFrame,
     ProducerBlock, Section, Unit,
@@ -45,15 +49,41 @@ fn the_environment_gives_the_digest_and_the_host_uid() {
     let cfg = ProviderConfig::from_env(env(&[
         (ENV_RELEASE_DIGEST, DIGEST_HEX),
         (ENV_HOST_UID, "1001"),
+        (ENV_AGENT_UID, "1002"),
     ]))
     .unwrap();
     assert_eq!(cfg.host_uid, 1001);
+    assert_eq!(cfg.agent_uid, 1002);
     assert_eq!(cfg.release_digest[0], 0x01);
     assert_eq!(cfg.release_digest[31], 0xef);
     let hello = cfg.hello();
     assert_eq!(hello.families, [("nv-stx.telemetry.v1".to_owned(), 1, 0)]);
     assert_eq!(hello.release_digest, cfg.release_digest);
     assert_eq!(hello.service_identity_ref, "");
+    // the management socket's HELLO lists only nv-stx.mgmt-handler.v1 (SEAM-16 §3.19.5)
+    let mgmt = cfg.mgmt_hello();
+    assert_eq!(mgmt.families, [("nv-stx.mgmt-handler.v1".to_owned(), 1, 0)]);
+    assert_eq!(mgmt.release_digest, cfg.release_digest);
+    assert_eq!(mgmt.service_identity_ref, "");
+}
+
+/// WP-D3-21 slice 3: `NVSTX_PROVIDER_AGENT_UID` is required, a decimal `u32`, and never the host's uid (the agent is
+/// refused on `nvpv.sock`, CT-EXT-80); each refusal is exit 78 naming the variable, never the value.
+#[test]
+fn a_bad_or_shared_agent_uid_is_exit_78_naming_the_variable() {
+    let base = [(ENV_RELEASE_DIGEST, DIGEST_HEX), (ENV_HOST_UID, "1001")];
+    for bad in ["", "-1", "+5", " 5", "abc", "4294967296", "1.0"] {
+        let e = cfg_err(&[base[0], base[1], (ENV_AGENT_UID, bad)]);
+        assert_eq!((e.variable, e.exit_code()), (ENV_AGENT_UID, 78), "{bad:?}");
+    }
+    assert_eq!(cfg_err(&base).variable, ENV_AGENT_UID);
+    // DENY: one account as both the nvpv host and the agent
+    let e = cfg_err(&[base[0], base[1], (ENV_AGENT_UID, "1001")]);
+    assert_eq!((e.variable, e.exit_code()), (ENV_AGENT_UID, 78));
+    assert!(!e.to_string().contains("1001"), "{e}");
+    // ALLOW (paired): any other decimal u32
+    let ok = ProviderConfig::from_env(env(&[base[0], base[1], (ENV_AGENT_UID, "4294967295")]));
+    assert_eq!(ok.map(|c| (c.host_uid, c.agent_uid)), Ok((1001, u32::MAX)));
 }
 
 #[test]
@@ -99,6 +129,7 @@ fn a_bad_host_uid_is_exit_78_naming_the_variable() {
     let ok = ProviderConfig::from_env(env(&[
         (ENV_RELEASE_DIGEST, DIGEST_HEX),
         (ENV_HOST_UID, "4294967295"),
+        (ENV_AGENT_UID, "0"),
     ]));
     assert_eq!(ok.map(|c| c.host_uid), Ok(u32::MAX));
 }
@@ -518,6 +549,21 @@ impl Running {
         }
     }
 
+    /// The management loop ([`serve_mgmt_listener`]) on its own `mgmt.sock`.
+    fn start_mgmt(tag: &str, cfg: ProviderConfig) -> Self {
+        let d = tmp(tag);
+        let path = d.join("mgmt.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let s = Arc::clone(&stop);
+        let thread = std::thread::spawn(move || serve_mgmt_listener(&listener, &cfg, &s));
+        Self {
+            path,
+            stop,
+            thread: Some(thread),
+        }
+    }
+
     /// Stops the loop (flag, then one wake-up connection) and returns its session count.
     fn finish(mut self) -> u64 {
         self.stop.store(true, Ordering::SeqCst);
@@ -531,14 +577,101 @@ fn own_uid() -> u32 {
     std::fs::metadata(tmp("uid")).unwrap().uid()
 }
 
+/// The nvpv host is `host_uid`; the agent is another account.
 fn test_cfg(host_uid: u32) -> ProviderConfig {
+    roles_cfg(host_uid, host_uid.wrapping_add(1))
+}
+
+/// The nvpv host is `host_uid` and the agent `agent_uid`.
+fn roles_cfg(host_uid: u32, agent_uid: u32) -> ProviderConfig {
     let mut cfg = ProviderConfig::from_env(env(&[
         (ENV_RELEASE_DIGEST, DIGEST_HEX),
         (ENV_HOST_UID, "0"),
+        (ENV_AGENT_UID, "1"),
     ]))
     .unwrap();
     cfg.host_uid = host_uid;
+    cfg.agent_uid = agent_uid;
     cfg
+}
+
+fn mgmt_expectation(cfg: &ProviderConfig, peer: u32) -> ProviderExpectation {
+    ProviderExpectation {
+        admitted_digest: cfg.release_digest,
+        families: vec![FamilyRef {
+            id: MGMT_FAMILY.0.to_owned(),
+            major: MGMT_FAMILY.1,
+        }],
+        peer_uid: Some(peer),
+    }
+}
+
+/// WP-D3-21 slice 3 (CT-EXT-80, the provider half). DENY: with this test's account as the agent and another as the
+/// nvpv host, a session on `nvpv.sock` from the agent's account gets no byte. ALLOW (paired, same configuration): the
+/// agent's account on `mgmt.sock` completes the exclusive management handshake (the HELLO lists only
+/// `nv-stx.mgmt-handler.v1`, never the telemetry family), and every management DISPATCH is `ERR_FEATURE_PLANNED`.
+#[test]
+fn the_agent_is_refused_on_nvpv_and_served_only_the_mgmt_family_on_mgmt() {
+    use nv_stx_extension_api::provider_channel::host::DispatchIds;
+    let me = own_uid();
+    let cfg = roles_cfg(me.wrapping_add(1), me);
+    let nvpv = Running::start("agent-nvpv", cfg.clone());
+    for _ in 0..2 {
+        let mut agent = UnixStream::connect(&nvpv.path).unwrap();
+        assert!(closed(&mut agent), "the agent on nvpv.sock gets no bytes");
+    }
+    assert_eq!(
+        nvpv.finish(),
+        2,
+        "not vacuous: both sessions reached the loop"
+    );
+    let mgmt = Running::start_mgmt("agent-mgmt", cfg.clone());
+    // the raw HELLO: the mgmt family and the digest, and no telemetry family
+    let mut raw = UnixStream::connect(&mgmt.path).unwrap();
+    let hello = drain(&mut raw, Duration::from_millis(500));
+    assert!(contains(&hello, &cfg.release_digest));
+    assert!(contains(&hello, b"nv-stx.mgmt-handler.v1"));
+    assert!(!contains(&hello, b"nv-stx.telemetry.v1"));
+    drop(raw);
+    let expect = mgmt_expectation(&cfg, me);
+    let stream = UnixStream::connect(&mgmt.path).unwrap();
+    let mut s = HostSession::handshake_exclusive(stream, &expect, Timeouts::default()).unwrap();
+    assert!(s.accepts(0));
+    let ids = DispatchIds::new(ReconcileRef::Operation { operation_id: 9 }, [0x3C; 32]).unwrap();
+    for method in [1, 2, 0x7FFF] {
+        let reply = s
+            .dispatch(0, method, b"{}", Duration::from_secs(5), &ids)
+            .unwrap();
+        assert_eq!(reply.status, NO_METHOD_STATUS, "method {method}");
+        assert!(reply.body.is_empty());
+    }
+    s.shutdown(Duration::from_secs(5)).unwrap();
+    assert_eq!(mgmt.finish(), 2);
+}
+
+/// WP-D3-21 slice 3 (CT-EXT-80: "nv-stx-lb is refused on `mgmt.sock`"). DENY: with this test's account as the nvpv
+/// host (lb) and another as the agent, a session on `mgmt.sock` gets no byte, and the loop goes on. ALLOW (paired,
+/// same configuration): the host's account on `nvpv.sock` gets the telemetry HELLO.
+#[test]
+fn a_non_agent_account_is_refused_on_mgmt_and_the_loop_goes_on() {
+    let me = own_uid();
+    let cfg = roles_cfg(me, me.wrapping_add(1));
+    let mgmt = Running::start_mgmt("host-mgmt", cfg.clone());
+    for _ in 0..2 {
+        let mut host = UnixStream::connect(&mgmt.path).unwrap();
+        assert!(
+            closed(&mut host),
+            "a non-agent account on mgmt.sock gets no bytes"
+        );
+    }
+    assert_eq!(mgmt.finish(), 2);
+    let nvpv = Running::start("host-nvpv", cfg);
+    let mut host = UnixStream::connect(&nvpv.path).unwrap();
+    let hello = drain(&mut host, Duration::from_millis(500));
+    assert!(contains(&hello, b"nv-stx.telemetry.v1"));
+    assert!(!contains(&hello, b"nv-stx.mgmt-handler.v1"));
+    drop(host);
+    assert_eq!(nvpv.finish(), 1);
 }
 
 #[test]

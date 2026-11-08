@@ -12,6 +12,12 @@
 //! The descriptor is adopted at most once: `listenfd` removes `LISTEN_PID` and `LISTEN_FDS` when it reads them, so a
 //! second call finds no activation, and the adopted descriptor is made close-on-exec. Every refusal is `EXT_PROVIDER_UNAVAILABLE` for the host (fail closed,
 //! INV-EXT-39): the provider serves nothing.
+//!
+//! A provider hosted by nv-stx-lb or nv-stx-storage that declares `nv-stx.mgmt-handler.v1` has a second socket unit,
+//! `nv-stx-provider-mgmt@<cp>.socket` on `provider-mgmt/<cp>/mgmt.sock` (SEAM-16 §3.19.5, OD-EXT-27 (a); SEAM-19
+//! §3.5), so its service is passed two descriptors. [`listeners`] adopts every requested name at once under the same
+//! rules, with rule 2 read as: `LISTEN_FDS` is exactly the number of requested names and `LISTEN_FDNAMES` holds each
+//! requested name exactly once, in any order (systemd orders the descriptors by socket unit, not by name).
 use std::os::fd::AsFd;
 use std::os::unix::net::UnixListener;
 
@@ -85,6 +91,84 @@ pub fn listener(name: &str) -> Result<UnixListener, ActivationError> {
     // systemd passes the descriptor inheritable; nothing this process spawns may hold the provider's listener
     rustix::io::fcntl_setfd(&l, FdFlags::CLOEXEC).map_err(|_| ActivationError::Io("F_SETFD"))?;
     Ok(l)
+}
+
+/// Adopts the socket units' listeners named `names`, all of them or none (module doc, the two-socket form). The
+/// listeners come back in the order of `names`, whatever order the descriptors were passed in. Call it once, first
+/// thing in `main`, before any other thread is started, as [`listener`].
+///
+/// # Errors
+/// [`ActivationError`]; nothing is adopted when a variable is wrong, and a provider exits on any error.
+pub fn listeners(names: &[&str]) -> Result<Vec<UnixListener>, ActivationError> {
+    let var = |k: &str| std::env::var(k).ok();
+    let order = check_env_names(
+        var("LISTEN_PID").as_deref(),
+        var("LISTEN_FDS").as_deref(),
+        var("LISTEN_FDNAMES").as_deref(),
+        std::process::id(),
+        names,
+    )?;
+    let mut fds = listenfd::ListenFd::from_env();
+    let mut out = Vec::with_capacity(order.len());
+    for idx in order {
+        let l = fds
+            .take_unix_listener(idx)
+            .map_err(|_| ActivationError::NotAListener("not a unix stream listener"))?
+            .ok_or(ActivationError::NotActivated)?;
+        check_listener(&l)?;
+        // systemd passes the descriptors inheritable; nothing this process spawns may hold a provider's listener
+        rustix::io::fcntl_setfd(&l, FdFlags::CLOEXEC)
+            .map_err(|_| ActivationError::Io("F_SETFD"))?;
+        out.push(l);
+    }
+    Ok(out)
+}
+
+/// Rules 1 and 2 of the module doc's two-socket form over the three variables as read. Returns, for each of `names`
+/// in order, the index of its descriptor in the passed set.
+///
+/// # Errors
+/// The first rule broken. `names` empty, holding an empty name, a name with `:`, or a name twice is [`Name`].
+///
+/// [`Name`]: ActivationError::Name
+pub fn check_env_names(
+    pid: Option<&str>,
+    fds: Option<&str>,
+    passed: Option<&str>,
+    own_pid: u32,
+    names: &[&str],
+) -> Result<Vec<usize>, ActivationError> {
+    let (Some(pid), Some(fds)) = (pid, fds) else {
+        return Err(ActivationError::NotActivated);
+    };
+    // rule 1: variables inherited by a child are not the child's descriptors
+    if pid.parse::<u32>().ok() != Some(own_pid) {
+        return Err(ActivationError::OtherProcess);
+    }
+    if fds != names.len().to_string() || names.is_empty() {
+        return Err(ActivationError::FdCount);
+    }
+    let bad_request = names.iter().enumerate().any(|(i, n)| {
+        n.is_empty() || n.contains(':') || names.get(..i).is_some_and(|seen| seen.contains(n))
+    });
+    if bad_request {
+        return Err(ActivationError::Name);
+    }
+    let passed: Vec<&str> = passed.ok_or(ActivationError::Name)?.split(':').collect();
+    // SEAM-16 INV-EXT-39: one descriptor per requested name and nothing else; a set that differs adopts nothing
+    if passed.len() != names.len() {
+        return Err(ActivationError::Name);
+    }
+    names
+        .iter()
+        .map(|n| {
+            let mut at = passed.iter().enumerate().filter(|(_, p)| *p == n);
+            match (at.next(), at.next()) {
+                (Some((i, _)), None) => Ok(i),
+                _ => Err(ActivationError::Name),
+            }
+        })
+        .collect()
 }
 
 /// Rules 1 and 2 of the module doc over the three variables as read.
@@ -178,6 +262,55 @@ mod tests {
             ActivationError::OtherProcess.code_name(),
             "EXT_PROVIDER_UNAVAILABLE"
         );
+    }
+
+    /// The two-socket form (a data-service-hosted `nv-stx.mgmt-handler.v1` provider). ALLOW: both names, in either
+    /// passed order, map to their own descriptor index. DENY: a missing, extra, repeated or foreign name, a count
+    /// other than the requested one, and a malformed request each adopt nothing.
+    #[test]
+    fn ct_ext_87_two_named_listeners_are_matched_by_name() {
+        let two = ["nvpv", "mgmt"];
+        let env2 = |fds: &str, names: Option<&str>| {
+            check_env_names(Some("4242"), Some(fds), names, PID, &two)
+        };
+        assert_eq!(env2("2", Some("nvpv:mgmt")), Ok(vec![0, 1]));
+        assert_eq!(env2("2", Some("mgmt:nvpv")), Ok(vec![1, 0]));
+        // the one-name request is the single-socket rule
+        assert_eq!(
+            check_env_names(Some("4242"), Some("1"), Some("nvpv"), PID, &["nvpv"]),
+            Ok(vec![0])
+        );
+        assert_eq!(env2("1", Some("nvpv")), Err(ActivationError::FdCount));
+        assert_eq!(
+            env2("3", Some("nvpv:mgmt:x")),
+            Err(ActivationError::FdCount)
+        );
+        assert_eq!(env2("2", Some("nvpv")), Err(ActivationError::Name));
+        assert_eq!(env2("2", Some("nvpv:nvpv")), Err(ActivationError::Name));
+        assert_eq!(env2("2", Some("nvpv:other")), Err(ActivationError::Name));
+        assert_eq!(env2("2", Some("nvpv:mgmt:x")), Err(ActivationError::Name));
+        assert_eq!(env2("2", None), Err(ActivationError::Name));
+        assert_eq!(
+            check_env_names(Some("4243"), Some("2"), Some("nvpv:mgmt"), PID, &two),
+            Err(ActivationError::OtherProcess)
+        );
+        assert_eq!(
+            check_env_names(None, Some("2"), Some("nvpv:mgmt"), PID, &two),
+            Err(ActivationError::NotActivated)
+        );
+        for bad in [&["nvpv", "nvpv"][..], &["nvpv", ""], &["a:b", "mgmt"]] {
+            assert_eq!(
+                check_env_names(Some("4242"), Some("2"), Some("nvpv:mgmt"), PID, bad),
+                Err(ActivationError::Name),
+                "{bad:?}"
+            );
+        }
+        assert_eq!(
+            check_env_names(Some("4242"), Some("0"), Some(""), PID, &[]),
+            Err(ActivationError::FdCount)
+        );
+        // the harness is never socket-activated: nothing is adopted
+        assert_eq!(listeners(&two).unwrap_err(), ActivationError::NotActivated);
     }
 
     #[test]

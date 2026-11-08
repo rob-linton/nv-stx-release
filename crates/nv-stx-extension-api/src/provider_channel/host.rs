@@ -527,7 +527,20 @@ impl HostSession {
         expect: &ProviderExpectation,
         timeouts: Timeouts,
     ) -> Result<HostSession, ChannelError> {
-        Self::establish(dialled.stream, expect, timeouts)
+        Self::establish(dialled.stream, expect, timeouts, false)
+    }
+
+    /// [`HostSession::handshake_dialled`] for a session on which the provider may offer only the expected families:
+    /// nv-stx-agent on a data-service-hosted provider's `provider-mgmt/<cp>/mgmt.sock`, where the `HELLO` lists only
+    /// `nv-stx.mgmt-handler.v1` (SEAM-16 §3.19.5; SEAM-12 0x0063). A `HELLO` that also lists any other family is
+    /// answered with `SESSION_ERROR` (`protocol_violation`) and the session closes, before any `HELLO_ACK`; every other
+    /// check is [`HostSession::handshake_dialled`]'s.
+    pub fn handshake_exclusive_dialled(
+        dialled: Dialled,
+        expect: &ProviderExpectation,
+        timeouts: Timeouts,
+    ) -> Result<HostSession, ChannelError> {
+        Self::establish(dialled.stream, expect, timeouts, true)
     }
 
     /// Runs the handshake on an already connected stream (a test socket pair, or an inherited descriptor) whose
@@ -546,13 +559,31 @@ impl HostSession {
                 "an account check needs a stream from HostSession::dial (SO_PASSCRED before connect)",
             ));
         }
-        Self::establish(stream, expect, timeouts)
+        Self::establish(stream, expect, timeouts, false)
+    }
+
+    /// [`HostSession::handshake`] for an exclusive session (see [`HostSession::handshake_exclusive_dialled`]) on an
+    /// already connected stream whose expectation names no account (a test socket pair).
+    pub fn handshake_exclusive(
+        stream: UnixStream,
+        expect: &ProviderExpectation,
+        timeouts: Timeouts,
+    ) -> Result<HostSession, ChannelError> {
+        no_admitted_release(expect)?;
+        // SEAM-16 INV-EXT-85: as `handshake`, an account check needs a dialled stream
+        if expect.peer_uid.is_some() {
+            return Err(unavailable(
+                "an account check needs a stream from HostSession::dial (SO_PASSCRED before connect)",
+            ));
+        }
+        Self::establish(stream, expect, timeouts, true)
     }
 
     fn establish(
         mut stream: UnixStream,
         expect: &ProviderExpectation,
         timeouts: Timeouts,
+        exclusive: bool,
     ) -> Result<HostSession, ChannelError> {
         no_admitted_release(expect)?;
         // one deadline for the whole HELLO, the credential peek included
@@ -600,6 +631,26 @@ impl HostSession {
         }
         let hello =
             Hello::decode(body.as_slice()).map_err(|e| unavailable(format!("HELLO body: {e}")))?;
+        // SEAM-16 INV-EXT-80: on an exclusive session (mgmt.sock) a HELLO listing a family the host does not expect is
+        // a protocol violation, refused before HELLO_ACK, never narrowed to the intersection
+        let foreign = hello.families.iter().find(|f| {
+            !expect
+                .families
+                .iter()
+                .any(|e| e.id == f.id && e.major == f.major)
+        });
+        if let (true, Some(f)) = (exclusive, foreign) {
+            send_session_error(
+                &mut stream,
+                "protocol_violation",
+                "HELLO lists a family this session does not carry",
+            );
+            return Err(unavailable(format!(
+                "HELLO lists the family {} v{}, which this session does not carry",
+                sanitize(&f.id, 64),
+                f.major
+            )));
+        }
         // SEAM-16 INV-EXT-80: no DISPATCH until every HELLO check passes; a failure closes the session
         let accepted = match Self::check_hello(&hello, expect) {
             Ok(a) => a,
@@ -1053,6 +1104,85 @@ mod tests {
                 "{bad:?}"
             );
         }
+    }
+
+    /// A raw provider on one end of a socket pair: sends a `HELLO` offering `families` with digest `[5; 32]`, then
+    /// returns the first frame the host answers with (type and body).
+    fn raw_provider(
+        families: &[(&str, u32)],
+    ) -> (UnixStream, std::thread::JoinHandle<(FrameType, Vec<u8>)>) {
+        let (host, mut prov) = UnixStream::pair().unwrap();
+        let hello = Hello {
+            release_digest: vec![5; 32],
+            families: families
+                .iter()
+                .map(|(id, major)| proto::FamilyOffer {
+                    id: (*id).to_owned(),
+                    major: *major,
+                    minor: 0,
+                })
+                .collect(),
+            service_identity_ref: String::new(),
+            abi_min: 1,
+            abi_max: 1,
+            features_required: 0,
+            features_optional: 0,
+            extensions: Default::default(),
+        };
+        let t = std::thread::spawn(move || {
+            write_frame(&mut prov, FrameType::Hello, 0, 0, &hello.encode_to_vec()).unwrap();
+            let (h, body) = read_frame(&mut prov, frame::HELLO_MAX).unwrap();
+            (h.frame_type, body)
+        });
+        (host, t)
+    }
+
+    /// SEAM-16 §3.19.5 (CT-EXT-80, the protocol half): on an exclusive session a `HELLO` listing any family other
+    /// than the expected one gets `SESSION_ERROR` `protocol_violation` and no session. ALLOW (paired): the same
+    /// offer is accepted, narrowed, by the ordinary handshake, and an offer of only the expected family is accepted by
+    /// the exclusive one.
+    #[test]
+    fn ct_ext_80_an_exclusive_session_refuses_a_hello_with_another_family() {
+        const MGMT: (&str, u32) = ("nv-stx.mgmt-handler.v1", 1);
+        let expect = ProviderExpectation {
+            admitted_digest: [5; 32],
+            families: vec![FamilyRef {
+                id: MGMT.0.to_owned(),
+                major: MGMT.1,
+            }],
+            peer_uid: None,
+        };
+        for offer in [
+            &[MGMT, ("nv-stx.telemetry.v1", 1)][..],
+            &[("nv-stx.telemetry.v1", 1), MGMT],
+            &[("nv-stx.mgmt-handler.v1", 2), MGMT],
+            &[("nv-stx.telemetry.v1", 1)],
+        ] {
+            let (host, t) = raw_provider(offer);
+            let e =
+                HostSession::handshake_exclusive(host, &expect, Timeouts::default()).unwrap_err();
+            assert!(
+                matches!(e, ChannelError::Unavailable(_)),
+                "{offer:?}: {e:?}"
+            );
+            let (ty, body) = t.join().unwrap();
+            assert_eq!(ty, FrameType::SessionError, "{offer:?}");
+            assert_eq!(
+                SessionError::decode(body.as_slice()).unwrap().status,
+                "protocol_violation",
+                "{offer:?}"
+            );
+        }
+        // the ordinary handshake narrows the same mixed offer to the intersection
+        let (host, t) = raw_provider(&[MGMT, ("nv-stx.telemetry.v1", 1)]);
+        let s = HostSession::handshake(host, &expect, Timeouts::default()).unwrap();
+        assert!(s.accepts(0) && !s.accepts(1));
+        assert_eq!(t.join().unwrap().0, FrameType::HelloAck);
+        // ALLOW: only the expected family
+        let (host, t) = raw_provider(&[MGMT]);
+        let s = HostSession::handshake_exclusive(host, &expect, Timeouts::default()).unwrap();
+        assert!(s.accepts(0));
+        assert_eq!(t.join().unwrap().0, FrameType::HelloAck);
     }
 
     /// Provider text in a message is bounded and has no control or bidirectional-format characters.

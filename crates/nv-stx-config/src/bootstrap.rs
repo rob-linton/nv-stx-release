@@ -71,8 +71,10 @@ pub const DECLARED_KEYS: &[(&str, &[&str])] = &[
 ];
 
 /// The provider instances `[providers] hosted` may name: a closed list (interim, S1.18 slice 1; replaced by the
-/// system installation record).
-pub const HOSTABLE_PROVIDERS: &[&str] = &["cp-023"];
+/// system installation record). `cp-023` is hosted by the agent itself; for `cp-020` (WP-D3-21 slice 3) "hosted"
+/// means the agent supervises its management session on `provider-mgmt/cp-020/mgmt.sock`, while nv-stx-lb remains
+/// its data host (§3.2). `schemas/config/node-bootstrap.v1.schema.json` lists the same names in the same order.
+pub const HOSTABLE_PROVIDERS: &[&str] = &["cp-023", "cp-020"];
 
 /// A parsed, validated `node.toml`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -102,7 +104,7 @@ pub struct Providers {
 }
 
 impl Providers {
-    /// Whether `instance` (for example `cp-023`) is hosted.
+    /// Whether `instance` (for example `cp-023` or `cp-020`) is hosted.
     #[must_use]
     pub fn hosts(&self, instance: &str) -> bool {
         self.hosted.iter().any(|h| h == instance)
