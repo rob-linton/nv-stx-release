@@ -5,7 +5,9 @@
 //! before.
 //!
 //! One read transaction per PUT: the head row by key, then the bucket's bindings after it (R23: readers never scan the
-//! head row), one page of at most [`MAX_SCAN_READ`]. Then, for each binding subscribed to `put.admit` (SEAM-16 §3.7.3):
+//! head row), one page of at most [`MAX_SCAN_READ`]. With no head row, one more read of at most one binding: a binding
+//! without its head row is `MD_VALUE_MALFORMED` (R23), never "no records". Then, for each binding subscribed to
+//! `put.admit` (SEAM-16 §3.7.3):
 //! - `Enabled` and `Active`: the gate runs, through this process's provider when the binding pins its release digest;
 //!   a binding pinned to any other release refuses the PUT as `EXT_PROVIDER_MISSING` (the selected handler is not here,
 //!   never a pass: INV-EXT-39, ADMIN §9.2 L283);
@@ -20,7 +22,7 @@
 //! `[dev_gate]` provider takes this path. Limit (INV-EXT-79 on the bed): with no `[dev_gate]` the PUT arm keeps the
 //! zero-plugin host and reads no record, so a benchmark bed's PUT path is unchanged; a binding seeded on such a bed is
 //! not enforced, so bindings are seeded only on a dev-gate bed. No product build can create a binding yet.
-use nv_stx_errors::{ErrorCode, ext};
+use nv_stx_errors::{ErrorCode, NvStxError, ext};
 use nv_stx_metadata::authority::{
     GuardedTxn, MAX_SCAN_READ, MdError, MetadataAuthority, MetadataScope, PluginBindingKey,
     ScopedRange, TxnOptions,
@@ -76,8 +78,15 @@ async fn read_bindings<T: GuardedTxn>(
     bucket: BucketId,
 ) -> Result<Option<(Vec<PluginBinding>, bool)>, MdError> {
     let head = PluginBindingKey::head(bucket);
-    // SEAM-03 INV-MD-38: R23, a missing head row is generation 0, no binding exists
     if t.get::<BindingSetHead>(&head).await?.is_none() {
+        // SEAM-03 INV-MD-38: R23, a missing head row is generation 0, and a binding found without one is malformed,
+        // never read as unbound (SEAM-16 INV-EXT-18)
+        let stray = t
+            .scan(&ScopedRange::<PluginBinding>::lead(&bucket), 1)
+            .await?;
+        if !stray.is_empty() {
+            return Err(NvStxError::builder(nv_stx_errors::md::MD_VALUE_MALFORMED).build());
+        }
         return Ok(None);
     }
     let rows = t
@@ -285,5 +294,24 @@ mod tests {
         // another bucket's records are not this bucket's
         let other = BucketId::from_bytes([0x44; 16]).unwrap();
         assert_eq!(plan(other, OTHER), Plan::NoRecords);
+    }
+
+    #[test]
+    fn a_binding_without_its_head_row_is_malformed_never_no_records() {
+        let (mem, c) = (Mem::default(), ctx());
+        let s = scope(&c);
+        // DENY (R23): an active required gate stored with no head row is refused, never read as unbound
+        let id = BindingId::from_bytes([1; 16]).unwrap();
+        let k = PluginBindingKey::binding(bucket(), id, 1).unwrap();
+        store(&mem, &s, &k, &gate(1, DEV, true));
+        let e = block_on(put_admit_plan(&mem, &s, bucket(), Some(DEV))).unwrap_err();
+        assert_eq!(e.code(), nv_stx_errors::md::MD_VALUE_MALFORMED);
+        // ALLOW: the same binding with its head row
+        let head = BindingSetHead {
+            binding_set_generation: 1,
+        };
+        store(&mem, &s, &PluginBindingKey::head(bucket()), &head);
+        let p = block_on(put_admit_plan(&mem, &s, bucket(), Some(DEV))).unwrap();
+        assert_eq!(p, Plan::Run);
     }
 }
