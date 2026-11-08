@@ -10,15 +10,19 @@
 //! |---|---|---|
 //! | `--version` | the build report `xtask dist` relies on | 0 |
 //! | `prepare` | SEAM-19 §3.6 "`prepare` rules" | 0, 70 (transient) or 78 (refused) |
-//! | `drain-queue --queue <p>`, `core-update --queue <p>` | not implemented yet | 69 |
-//! | anything else, including no argument or `prepare <anything>` | usage | 64 |
+//! | `drain-queue --queue /run/nv-stx/helper/queue` | SEAM-19 §3.6 queue protocol, verb `unit_control` (`unit_control.rs`) | 0, 70 (transient) or 78 (refused) |
+//! | `core-update --queue <p>` | not implemented on this branch | 69 |
+//! | anything else, including no argument, `prepare <anything>` or another queue path | usage | 64 |
 #![forbid(unsafe_code)]
 
 mod accounts;
 mod fsview;
 mod prepare;
+mod queue;
+mod release;
 #[cfg(test)]
 mod tests;
+mod unit_control;
 
 use std::ffi::{OsStr, OsString};
 use std::process::ExitCode;
@@ -40,6 +44,7 @@ pub(crate) const EX_CONFIG: u8 = 78;
 pub(crate) enum Verb {
     Version,
     Prepare,
+    DrainQueue,
     Unavailable,
     Usage,
 }
@@ -52,9 +57,15 @@ pub(crate) fn parse_argv(args: &[OsString]) -> Verb {
         [v] if is(v, "--version") => Verb::Version,
         // INV-DEP-66 prepare: prepare takes no argument, so no path or root can be handed to a root process
         [v] if is(v, "prepare") => Verb::Prepare,
-        [v, q, _] if (is(v, "drain-queue") || is(v, "core-update")) && is(q, "--queue") => {
-            Verb::Unavailable
+        // the queue is fixed: no path can be handed to a root process (§3.6 helper rules)
+        [v, q, p]
+            if is(v, "drain-queue")
+                && is(q, "--queue")
+                && is(p, nv_stx_config::helper::HELPER_QUEUE_DIR) =>
+        {
+            Verb::DrainQueue
         }
+        [v, q, _] if is(v, "core-update") && is(q, "--queue") => Verb::Unavailable,
         _ => Verb::Usage,
     }
 }
@@ -76,17 +87,25 @@ fn print_version() {
     reason = "the usage line; nothing else is read or run"
 )]
 fn print_usage() {
-    eprintln!("usage: nv-stx-helper --version | prepare");
+    eprintln!(
+        "usage: nv-stx-helper --version | prepare | drain-queue --queue /run/nv-stx/helper/queue"
+    );
 }
 
-/// Runs the verb; `prepare` is the action for `Verb::Prepare` (the real one in production, a counter in tests).
-pub(crate) fn dispatch(args: &[OsString], prepare: impl FnOnce() -> u8) -> u8 {
+/// Runs the verb; `prepare` and `drain` are the actions for `Verb::Prepare` and `Verb::DrainQueue` (the real ones in
+/// production, counters in tests).
+pub(crate) fn dispatch(
+    args: &[OsString],
+    prepare: impl FnOnce() -> u8,
+    drain: impl FnOnce() -> u8,
+) -> u8 {
     match parse_argv(args) {
         Verb::Version => {
             print_version();
             0
         }
         Verb::Prepare => prepare(),
+        Verb::DrainQueue => drain(),
         Verb::Unavailable => EX_UNAVAILABLE,
         Verb::Usage => {
             print_usage();
@@ -97,5 +116,9 @@ pub(crate) fn dispatch(args: &[OsString], prepare: impl FnOnce() -> u8) -> u8 {
 
 fn main() -> ExitCode {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
-    ExitCode::from(dispatch(&args, prepare::run_system))
+    ExitCode::from(dispatch(
+        &args,
+        prepare::run_system,
+        unit_control::run_system,
+    ))
 }
