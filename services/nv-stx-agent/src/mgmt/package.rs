@@ -1179,13 +1179,21 @@ impl PackageHost {
         drop(journal);
         for e in fs::read_dir(&self.staged)?.flatten() {
             let name = e.file_name().to_string_lossy().into_owned();
-            let recorded = ArtifactDigest::from_str(&name).is_ok_and(|d| known.contains(&d.0));
+            // a tree `<digest>`, or its kept manifest `<digest>.manifest.json` (staged_manifest)
+            let recorded = ArtifactDigest::from_str(&name)
+                .ok()
+                .or_else(|| staged_manifest::digest_of_name(&name))
+                .is_some_and(|d| known.contains(&d.0));
             if !recorded {
                 if !name.starts_with(".tmp-") {
-                    tracing::warn!(f.path = %e.path().display(), "package staging: a staged tree no 0x8030 record names is removed");
+                    tracing::warn!(f.path = %e.path().display(), "package staging: a staged entry no 0x8030 record names is removed");
                 }
                 // SEAM-19 INV-DEP-13: a tree the journal does not prove verified is never kept staged
-                let _ = fs::remove_dir_all(e.path());
+                if e.file_type().is_ok_and(|t| t.is_dir()) {
+                    let _ = fs::remove_dir_all(e.path());
+                } else {
+                    let _ = fs::remove_file(e.path());
+                }
             }
         }
         served.retain(|digest, _| {
@@ -1528,6 +1536,7 @@ impl PackageHost {
             if s.created && !recorded {
                 // SEAM-19 INV-DEP-13: a tree the journal does not prove verified is never left staged
                 let _ = fs::remove_dir_all(self.staged.join(digest.to_string()));
+                staged_manifest::remove(&self.staged, &digest);
             }
             UploadFailure {
                 code: name(code),
@@ -2393,6 +2402,15 @@ impl PackageHost {
         } else {
             true
         };
+        // SEAM-19 owner ruling Q1 (8 November 2026): the verified manifest bytes beside the tree, for the core updater
+        // and the debug-tool installer to re-check against the digest
+        if staged_manifest::write(&self.staged, &v.artifact_digest, &v.manifest_bytes, id).is_err()
+        {
+            if created {
+                let _ = fs::remove_dir_all(&dest);
+            }
+            return Err(internal("the staged manifest could not be written"));
+        }
         if let Ok(d) = File::open(&self.staged) {
             let _ = d.sync_all();
         }
@@ -2943,6 +2961,8 @@ pub(crate) fn idempotency_key(head: &Head) -> Result<String, Refusal> {
         _ => Err(Refusal::problem(err::ERR_IDEMPOTENCY_KEY_INVALID)),
     }
 }
+
+pub(crate) mod staged_manifest;
 
 #[cfg(test)]
 mod tests;
