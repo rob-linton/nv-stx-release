@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Independent reference for SEAM-03 §3.6.5 / §3.11 typed indexes (S4.2 slice (d)): the IndexDefinition `0x51` body v1
-(`schema_id` 0x031B), the IndexEntry `0x50` body v1 (0x031C, empty) and the two key layouts.
+(`schema_id` 0x031C), the IndexEntry `0x50` body v1 (0x031D, empty) and the two key layouts.
 
 Lays the protobuf wire bytes and the §3.4 key bytes by hand (varints, length-delimited and packed fields, proto3
 defaults omitted, fields in tag order; big-endian integers, `esc`, the §3.4.2 typed-value encoding), with no protobuf

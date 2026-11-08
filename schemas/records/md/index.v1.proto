@@ -2,9 +2,9 @@
 // x-nv-stx-seam-version: 1.0
 //
 // SEAM-03 §3.6.5 / §3.11 (S4.2 slice (d)): the value bodies v1 of the typed-index families, IndexDefinition `0x51`
-// (`schema_id` 0x031B, `schema_version` 1), keyed by `bucket_id:id128, field_id:u32`, and IndexEntry `0x50`
-// (`schema_id` 0x031C, `schema_version` 1), keyed by `bucket_id:id128, field_id:u32, typed_value, key:esc,
-// generation:id128`. (0x0318/0x0319 are PluginBinding's, 0x031A is DeploymentDescriptor's.) Decode rules R1, R2 and
+// (`schema_id` 0x031C, `schema_version` 1), keyed by `bucket_id:id128, field_id:u32`, and IndexEntry `0x50`
+// (`schema_id` 0x031D, `schema_version` 1), keyed by `bucket_id:id128, field_id:u32, typed_value, key:esc,
+// generation:id128`. (0x0318/0x0319 are PluginBinding's, 0x031A is DeploymentDescriptor's, 0x031B RecordOwner's.) Decode rules R1, R2 and
 // R4 (§3.6.11); every refusal is MD_VALUE_MALFORMED. Ownership is in the §3.5 value header, never in a body
 // (INV-MD-05). Field numbers are never reused.
 //
@@ -16,7 +16,7 @@ syntax = "proto3";
 
 package nvstx.md.v1;
 
-// 0x031B, family 0x51.
+// 0x031C, family 0x51.
 message IndexDefinition {
   bytes bucket_id = 1;               // BucketId, 16 B, never all-zero; equal to the key's bucket_id
   uint32 field_id = 2;               // >= 1; equal to the key's field_id
@@ -39,7 +39,7 @@ message IndexWatermark {
   repeated uint64 frontier = 2;      // the last outbox commit_order applied per partition; 1..=256 entries (P)
 }
 
-// 0x031C, family 0x50: header only in v1 (the key is the whole entry); the projection of up to 8 small fields
+// 0x031D, family 0x50: header only in v1 (the key is the whole entry); the projection of up to 8 small fields
 // (§3.6.5) arrives as an append-only addition.
 message IndexEntry {
 }

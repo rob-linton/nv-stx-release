@@ -1,5 +1,5 @@
-//! CT-MD-04 body half, SEAM-03 §3.6.5 / §3.11 (S4.2 slice (d)): IndexDefinition `0x51` (`0x031B`), IndexEntry `0x50`
-//! (`0x031C`) and their keys.
+//! CT-MD-04 body half, SEAM-03 §3.6.5 / §3.11 (S4.2 slice (d)): IndexDefinition `0x51` (`0x031C`), IndexEntry `0x50`
+//! (`0x031D`) and their keys.
 //!
 //! - **Golden.** `schemas/records/md/fixtures/index-bodies/v1/cases.hex` is laid by
 //!   `tools/fixture-ref/md_index_bodies.py`, which writes the protobuf wire format and the §3.4 key bytes itself.
@@ -224,7 +224,7 @@ fn ct_md_04_index_record_constants() {
     assert_eq!(<IndexEntry as Record>::SCHEMA_ID, INDEX_ENTRY_SCHEMA_ID);
     assert_eq!(
         (INDEX_DEFINITION_SCHEMA_ID, INDEX_ENTRY_SCHEMA_ID),
-        (0x031B, 0x031C)
+        (0x031C, 0x031D)
     );
     // R9's rule: a definition names the (bucket, field) it is stored under
     let d = IndexDefinition::builtin_content_type([0x33; 16], IndexState::Ready, Some(wm()));

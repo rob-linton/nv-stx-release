@@ -1,5 +1,5 @@
 //! SEAM-03 §3.6.5 / §3.11 typed indexes: the value bodies v1 of IndexDefinition `0x51` ([`IndexDefinition`],
-//! `schema_id` 0x031B) and IndexEntry `0x50` ([`IndexEntry`], 0x031C), mirroring `schemas/records/md/index.v1.proto`.
+//! `schema_id` 0x031C) and IndexEntry `0x50` ([`IndexEntry`], 0x031D), mirroring `schemas/records/md/index.v1.proto`.
 //! Decoding goes through [`super::publication::decode_body`]: wire decode, the canonical re-encode check (R4), then
 //! [`Body::check`] (the rules in the `.proto`). Every refusal is `MD_VALUE_MALFORMED`.
 //!
@@ -17,10 +17,10 @@ use crate::outbox::MAX_PARTITIONS;
 
 /// `schema_version` of [`IndexDefinition`] and [`IndexEntry`].
 pub const INDEX_SCHEMA_VERSION: u16 = 1;
-/// `schema_id` of [`IndexDefinition`] (family `0x51`).
-pub const INDEX_DEFINITION_SCHEMA_ID: u16 = 0x031B;
+/// `schema_id` of [`IndexDefinition`] (family `0x51`; 0x031B is RecordOwner's, #1402).
+pub const INDEX_DEFINITION_SCHEMA_ID: u16 = 0x031C;
 /// `schema_id` of [`IndexEntry`] (family `0x50`).
-pub const INDEX_ENTRY_SCHEMA_ID: u16 = 0x031C;
+pub const INDEX_ENTRY_SCHEMA_ID: u16 = 0x031D;
 /// The built-in content-type index's `field_id`.
 pub const FIELD_CONTENT_TYPE: u32 = 1;
 /// SystemField code of `content_type` (ObjectVersion field `content_type`).
