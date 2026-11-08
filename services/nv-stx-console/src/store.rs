@@ -24,6 +24,10 @@
 //! - `0xC00C` `audit` (append; WP-D1-01 task 4, interim): a `con.*` audit record written in the same batch as the
 //!   change it records, until the console's SEAM-18 path C1 exists. No secret, grant bytes or credential, JSON.
 //! - `0xC011` `device_group` (upsert by `gp`, tombstone on delete; WP-D3-29 task 5): a device group, JSON ([`groups`]).
+//! - `0xC017` `dev_run` (upsert by (`ds`, `seq`); WP-D1-09, PDK role only): a `D/runs` record (SEAM-17 §3.18.5): the
+//!   scenario, seed, cards, heartbeat and run cap a run was submitted with, its state and, once it has one, its
+//!   `RunOutcome`, JSON. The code is coordinated with nv-stx3: `0xC00D`-`0xC015` are held by families on open
+//!   branches and `0xC016` is left for nv-stx3's import-cache work.
 //!
 //! Interim: the payloads are a fixed binary layout (below) or JSON, not the deterministic CBOR §3.24 proposes; a
 //! batch is applied only once its `BATCH_END` frame is read; there are no snapshots or compaction; any torn, damaged, unknown or out-of-order frame fails
@@ -53,9 +57,10 @@ mod enrollment;
 pub(crate) mod groups;
 pub(crate) use enrollment::{
     AuditRecord, AuthState, BootstrapVerification, BuildProfile, BuildState, BundleState,
-    CoreBootstrap, DevArtifact, DevBuild, DevBundle, DevSession, DevSessionState,
-    DeviceAuthorization, Enrollment, EnrollmentGrant, GrantState, OsAction, OsActionKind,
-    PendingDelegation, Rec, RegisteredDevice, TxnError,
+    CoreBootstrap, DevArtifact, DevBuild, DevBundle, DevRun, DevSession, DevSessionState,
+    DeviceAuthorization, Enrollment, EnrollmentGrant, GrantState, HeartbeatSource, OsAction,
+    OsActionKind, PendingDelegation, Rec, RegisteredDevice, RunHeartbeat, RunOutcome, RunState,
+    TxnError,
 };
 
 /// The journal's file name in the state directory.
@@ -87,6 +92,8 @@ pub(crate) const REC_ENROLLMENT_GRANT: u16 = 0xC00B;
 pub(crate) const REC_AUDIT: u16 = 0xC00C;
 /// A device group (SEAM-23 §3.24 `device_group`, upsert by `gp`; JSON payload, WP-D3-29 task 5).
 pub(crate) const REC_DEVICE_GROUP: u16 = 0xC011;
+/// A `D/runs` record of a PDK session (SEAM-17 §3.18.5; JSON payload, WP-D1-09).
+pub(crate) const REC_DEV_RUN: u16 = 0xC017;
 /// The only payload version slice 1 writes or reads.
 const PAYLOAD_V1: u16 = 1;
 /// The role byte of a PDK console (SEAM-23 console role).
@@ -468,7 +475,8 @@ impl ConsoleStore {
                             | REC_CORE_BOOTSTRAP
                             | REC_ENROLLMENT_GRANT
                             | REC_AUDIT
-                            | REC_DEVICE_GROUP,
+                            | REC_DEVICE_GROUP
+                            | REC_DEV_RUN,
                             true,
                         ) => enrollment.apply(
                             Rec::decode(f.record_type, &f.payload)

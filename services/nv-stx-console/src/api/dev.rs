@@ -34,9 +34,19 @@
 //!   enrollment, and it never holds an SSH credential (the request takes only these fields, so a key, password or
 //!   token field is refused before anything is written). Needs the session's `core_bootstraps` operation. The
 //!   readiness projection's "core installed" state is a later slice.
+//! - `POST /dev/v1/sessions/{ds}/runs`, `GET …/runs`, `GET …/runs/{seq}`, `POST …/runs/{seq}/cancel` (console
+//!   session): SEAM-17 §3.18.5's `D/runs` submit/list/detail/cancel (WP-D1-09). A run is keyed by (`ds`, `seq`) as a
+//!   build is. The submit records a `requested` run of one `<code>/<scenario>` with its seed, its cards (a subset of
+//!   the session's, default all; another card is `CON_TARGET_MISMATCH`), its heartbeat source and timeout (WP-D1-09
+//!   task 8; default 15 s, at most 1800 s) and its run cap (default 600 s, at most 1800 s: D2, no run over 30 minutes
+//!   on fsp01), durable before the 201 and with no outcome. Nothing runs here: the runner (`nv-stx-scenarios`) is a
+//!   later slice, and no route sets an outcome. Cancel turns `requested` or `running` into `cancelled` (a repeat
+//!   answers the same record); a finished run is `ERR_OPERATION_NOT_CANCELLABLE`. Needs the session's `runs`
+//!   operation.
 //!
-//! Operations (SEAM-17 §3.18.5 "permitted_operations"): creating a build needs `builds` and recording an artifact
-//! needs `artifacts` in the session's list (else `CON_ACTION_NOT_DELEGATED`); every write needs a live session.
+//! Operations (SEAM-17 §3.18.5 "permitted_operations"): creating a build needs `builds`, recording an artifact needs
+//! `artifacts` and submitting a run needs `runs` in the session's list (else `CON_ACTION_NOT_DELEGATED`); every write
+//! needs a live session.
 //!
 //! Only the `pdk` role serves `/dev/v1` (SEAM-23 role table; OD-CON-25 (a)); any other role answers the concealed
 //! 404. Interim (PR body): no `start`/`stop`/`reset`/`reseed` yet: `start` pins each card's `development_epoch` from
@@ -57,8 +67,8 @@ use super::enroll::{Items, json, now_ms, parse, store_answer, valid_action};
 use super::{Answer, Console, entropy};
 use crate::store::{
     BootstrapVerification, BuildProfile, BuildState, BundleState, CoreBootstrap, DevArtifact,
-    DevBuild, DevBundle, DevSession, DevSessionState, Enrollment, OsAction, OsActionKind, ROLE_PDK,
-    Rec,
+    DevBuild, DevBundle, DevRun, DevSession, DevSessionState, Enrollment, HeartbeatSource,
+    OsAction, OsActionKind, ROLE_PDK, Rec, RunHeartbeat, RunOutcome, RunState,
 };
 
 /// The session collection.
@@ -86,6 +96,16 @@ const OP_BUILDS: &str = "builds";
 const OP_ARTIFACTS: &str = "artifacts";
 const OP_BUNDLES: &str = "bundles";
 const OP_CORE_BOOTSTRAPS: &str = "core_bootstraps";
+const OP_RUNS: &str = "runs";
+/// Runs per session.
+const MAX_RUNS: usize = 256;
+/// A run's heartbeat timeout (WP-D1-09 task 8: M0's 15 s default) and run cap (D2: a 10-minute default), and the
+/// bound both share (D2: no run over 30 minutes on fsp01), in seconds.
+const DEFAULT_HEARTBEAT_TIMEOUT_S: u32 = 15;
+const DEFAULT_RUN_CAP_S: u32 = 600;
+const RUN_SECONDS: std::ops::RangeInclusive<u32> = 1..=1800;
+/// A scenario path's length.
+const MAX_SCENARIO_LEN: usize = 128;
 /// Core bootstrap records per session, and trust anchors per record.
 const MAX_CORE_BOOTSTRAPS: usize = 256;
 const MAX_TRUST_ANCHORS: usize = 8;
@@ -328,8 +348,8 @@ pub(crate) fn get(ds: &str, console: &Console) -> Answer {
 pub(crate) const STOP_SUFFIX: &str = "/stop";
 
 /// `POST /dev/v1/sessions/{ds}/stop` (WP-D1-04 task 2; SEAM-17 §3.18.5 session lifecycle): the session's creator ends
-/// it. `created`, `active` or `stopping` becomes `stopped`, and the session's `requested` or `running` builds are
-/// cancelled in the same store batch; a stopped or invalidated session is answered unchanged with nothing written.
+/// it. `created`, `active` or `stopping` becomes `stopped`, and the session's `requested` or `running` builds and runs
+/// are cancelled in the same store batch; a stopped or invalidated session is answered unchanged with nothing written.
 /// Another principal's session, or none, is the concealed 404 (the owner rule of `D/start`, nv-stx3's T6b ruling). A
 /// stopped session takes no new work: every `D/…` write already requires a live session.
 pub(crate) async fn stop(ds: &str, session: &VerifiedSession, console: &Arc<Console>) -> Answer {
@@ -345,7 +365,7 @@ pub(crate) async fn stop(ds: &str, session: &VerifiedSession, console: &Arc<Cons
             };
             match x.state {
                 DevSessionState::Stopped | DevSessionState::Invalidated => {
-                    Ok((Vec::new(), (view(x), 0)))
+                    Ok((Vec::new(), (view(x), 0, 0)))
                 }
                 DevSessionState::Created | DevSessionState::Active | DevSessionState::Stopping => {
                     let stopped = DevSession {
@@ -368,7 +388,24 @@ pub(crate) async fn stop(ds: &str, session: &VerifiedSession, console: &Arc<Cons
                         })
                         .collect();
                     let cancelled = recs.len();
-                    let answer = (view(&stopped), cancelled);
+                    // WP-D1-09: its pending runs end with it, in the same batch
+                    recs.extend(
+                        e.runs
+                            .iter()
+                            .filter(|r| {
+                                r.session == ds
+                                    && matches!(r.state, RunState::Requested | RunState::Running)
+                            })
+                            .map(|r| {
+                                Rec::Run(DevRun {
+                                    state: RunState::Cancelled,
+                                    finished_unix_ms: Some(now),
+                                    ..r.clone()
+                                })
+                            }),
+                    );
+                    let cancelled_runs = recs.len() - cancelled;
+                    let answer = (view(&stopped), cancelled, cancelled_runs);
                     recs.insert(0, Rec::Session(stopped));
                     Ok((recs, answer))
                 }
@@ -377,10 +414,11 @@ pub(crate) async fn stop(ds: &str, session: &VerifiedSession, console: &Arc<Cons
     })
     .await;
     match done {
-        Ok(Ok((v, cancelled))) => {
+        Ok(Ok((v, cancelled, cancelled_runs))) => {
             tracing::info!(
                 f.dev_session_id = %v.session_id,
                 f.cancelled_builds = cancelled,
+                f.cancelled_runs = cancelled_runs,
                 f.principal_id = %session.principal_id.to_text(),
                 "console: development session stopped"
             );
@@ -741,6 +779,307 @@ pub(crate) async fn cancel_build(
                 f.seq = v.seq,
                 f.principal_id = %session.principal_id.to_text(),
                 "console: development build cancelled"
+            );
+            json(200, &v)
+        }
+        Ok(Err(e)) => store_answer(e, |code| Answer::Problem(code, None)),
+        Err(_) => Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None),
+    }
+}
+
+/// A `D/runs` path under `/dev/v1/sessions/{ds}`.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum RunPath<'a> {
+    /// `…/runs`.
+    Collection(&'a str),
+    /// `…/runs/{seq}`.
+    Item(&'a str, u32),
+    /// `…/runs/{seq}/cancel`.
+    Cancel(&'a str, u32),
+}
+
+/// Parses a `D/runs` target, or `None`.
+pub(crate) fn run_path(target: &str) -> Option<RunPath<'_>> {
+    let rest = target.strip_prefix(DEV_SESSIONS_PATH)?.strip_prefix('/')?;
+    let (ds, rest) = rest.split_once("/runs")?;
+    if ds.is_empty() || ds.contains('/') {
+        return None;
+    }
+    match rest {
+        "" => Some(RunPath::Collection(ds)),
+        r => {
+            let r = r.strip_prefix('/')?;
+            match r.split_once('/') {
+                None => seq(r).map(|n| RunPath::Item(ds, n)),
+                Some((n, "cancel")) => seq(n).map(|n| RunPath::Cancel(ds, n)),
+                Some(_) => None,
+            }
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HeartbeatRequest {
+    source: HeartbeatSource,
+    #[serde(default)]
+    timeout_s: Option<u32>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RunRequest {
+    scenario: String,
+    seed: u64,
+    #[serde(default)]
+    cards: Option<Vec<String>>,
+    heartbeat: HeartbeatRequest,
+    #[serde(default)]
+    run_cap_s: Option<u32>,
+}
+
+#[derive(Debug, Serialize)]
+struct RunView {
+    session_id: String,
+    seq: u32,
+    scenario: String,
+    seed: u64,
+    cards: Vec<String>,
+    heartbeat: RunHeartbeat,
+    run_cap_s: u32,
+    state: RunState,
+    /// Absent until the runner reports one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    outcome: Option<RunOutcome>,
+    submitted_at: Option<Rfc3339Millis>,
+    finished_at: Option<Rfc3339Millis>,
+}
+
+fn run_view(x: &DevRun) -> RunView {
+    RunView {
+        session_id: x.session.clone(),
+        seq: x.seq,
+        scenario: x.scenario.clone(),
+        seed: x.seed,
+        cards: x.cards.clone(),
+        heartbeat: x.heartbeat,
+        run_cap_s: x.run_cap_s,
+        state: x.state,
+        outcome: x.outcome,
+        submitted_at: Rfc3339Millis::from_unix_millis(x.submitted_unix_ms),
+        finished_at: x.finished_unix_ms.and_then(Rfc3339Millis::from_unix_millis),
+    }
+}
+
+/// A scenario path, `<code>/<scenario>`: 1-128 bytes of `[a-z0-9._/-]` with exactly one `/`, and neither part empty
+/// nor starting with `-` or `.` (so the whole path never starts with `-`, `.` or `/`, and no part is `.` or `..`).
+pub(crate) fn valid_scenario(s: &str) -> bool {
+    let part = |p: &str| {
+        p.bytes().next().is_some_and(|b| !matches!(b, b'-' | b'.'))
+            && p.bytes().all(|b| {
+                b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
+            })
+    };
+    (1..=MAX_SCENARIO_LEN).contains(&s.len())
+        && s.split_once('/')
+            .is_some_and(|(code, name)| part(code) && part(name))
+}
+
+impl RunRequest {
+    /// The run definition this request names, the defaults filled, or `None` for a value out of its bounds. The
+    /// cards are checked against the session in the store transaction.
+    fn definition(&self) -> Option<(RunHeartbeat, u32, Option<Vec<String>>)> {
+        let timeout_s = self
+            .heartbeat
+            .timeout_s
+            .unwrap_or(DEFAULT_HEARTBEAT_TIMEOUT_S);
+        let run_cap_s = self.run_cap_s.unwrap_or(DEFAULT_RUN_CAP_S);
+        if !valid_scenario(&self.scenario)
+            || !RUN_SECONDS.contains(&timeout_s)
+            || !RUN_SECONDS.contains(&run_cap_s)
+        {
+            return None;
+        }
+        let cards = match &self.cards {
+            None => None,
+            Some(cs) => {
+                if cs.is_empty() || cs.len() > MAX_CARDS {
+                    return None;
+                }
+                let mut out: Vec<String> = Vec::with_capacity(cs.len());
+                for c in cs {
+                    let n = NodeId::parse_text(c).ok()?.to_text();
+                    if out.contains(&n) {
+                        return None;
+                    }
+                    out.push(n);
+                }
+                Some(out)
+            }
+        };
+        Some((
+            RunHeartbeat {
+                source: self.heartbeat.source,
+                timeout_s,
+            },
+            run_cap_s,
+            cards,
+        ))
+    }
+}
+
+/// `POST /dev/v1/sessions/{ds}/runs`: records a `requested` run; nothing runs here.
+pub(crate) async fn submit_run(
+    ds: &str,
+    body: &[u8],
+    session: &VerifiedSession,
+    console: &Arc<Console>,
+) -> Answer {
+    if !pdk(console) {
+        return Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None);
+    }
+    let Some(req) = parse::<RunRequest>(body) else {
+        return Answer::Problem(err::ERR_MALFORMED_MESSAGE, None);
+    };
+    let Some((heartbeat, run_cap_s, cards)) = req.definition() else {
+        return Answer::Problem(err::ERR_MALFORMED_MESSAGE, None);
+    };
+    let (c, ds, by, now) = (
+        Arc::clone(console),
+        ds.to_owned(),
+        session.principal_id.to_text(),
+        now_ms(),
+    );
+    let done = tokio::task::spawn_blocking(move || {
+        c.store.transact(|e: &Enrollment| {
+            let Some(x) = e.session(&ds).filter(|x| live(x, now)) else {
+                return Err(err::ERR_CONCEALED_NOT_FOUND);
+            };
+            if !permits(x, OP_RUNS) {
+                return Err(con::CON_ACTION_NOT_DELEGATED);
+            }
+            let cards = cards.unwrap_or_else(|| x.cards.clone());
+            // target confinement: only the session's cards
+            if !cards.iter().all(|n| x.cards.contains(n)) {
+                return Err(con::CON_TARGET_MISMATCH);
+            }
+            let n = e.runs.iter().filter(|r| r.session == ds).count();
+            if n >= MAX_RUNS {
+                return Err(err::ERR_LIMIT_EXCEEDED);
+            }
+            let rec = DevRun {
+                session: ds.clone(),
+                seq: u32::try_from(n + 1).map_err(|_| err::ERR_LIMIT_EXCEEDED)?,
+                scenario: req.scenario,
+                seed: req.seed,
+                cards,
+                heartbeat,
+                run_cap_s,
+                state: RunState::Requested,
+                outcome: None,
+                requested_by: by,
+                submitted_unix_ms: now,
+                finished_unix_ms: None,
+            };
+            let answer = run_view(&rec);
+            Ok((vec![Rec::Run(rec)], answer))
+        })
+    })
+    .await;
+    match done {
+        Ok(Ok(v)) => {
+            tracing::info!(
+                f.dev_session_id = %v.session_id,
+                f.seq = v.seq,
+                f.principal_id = %session.principal_id.to_text(),
+                "console: development run requested"
+            );
+            json(201, &v)
+        }
+        Ok(Err(e)) => store_answer(e, |code| Answer::Problem(code, None)),
+        Err(_) => Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None),
+    }
+}
+
+/// `GET /dev/v1/sessions/{ds}/runs`.
+pub(crate) fn runs(ds: &str, console: &Console) -> Answer {
+    if !pdk(console) {
+        return Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None);
+    }
+    match console.store.read(|e| {
+        e.session(ds).map(|_| {
+            e.runs
+                .iter()
+                .filter(|r| r.session == ds)
+                .map(run_view)
+                .collect::<Vec<_>>()
+        })
+    }) {
+        Ok(Some(items)) => json(200, &Items { items }),
+        Ok(None) => Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None),
+        Err(_) => Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None),
+    }
+}
+
+/// `GET /dev/v1/sessions/{ds}/runs/{seq}`.
+pub(crate) fn run(ds: &str, n: u32, console: &Console) -> Answer {
+    if !pdk(console) {
+        return Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None);
+    }
+    match console.store.read(|e| {
+        e.runs
+            .iter()
+            .find(|r| r.session == ds && r.seq == n)
+            .map(run_view)
+    }) {
+        Ok(Some(v)) => json(200, &v),
+        Ok(None) => Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None),
+        Err(_) => Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None),
+    }
+}
+
+/// `POST /dev/v1/sessions/{ds}/runs/{seq}/cancel`.
+pub(crate) async fn cancel_run(
+    ds: &str,
+    n: u32,
+    session: &VerifiedSession,
+    console: &Arc<Console>,
+) -> Answer {
+    if !pdk(console) {
+        return Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None);
+    }
+    let (c, ds, now) = (Arc::clone(console), ds.to_owned(), now_ms());
+    let done = tokio::task::spawn_blocking(move || {
+        c.store.transact(|e: &Enrollment| {
+            if e.session(&ds).filter(|x| live(x, now)).is_none() {
+                return Err(err::ERR_CONCEALED_NOT_FOUND);
+            }
+            let Some(r) = e.runs.iter().find(|r| r.session == ds && r.seq == n) else {
+                return Err(err::ERR_CONCEALED_NOT_FOUND);
+            };
+            match r.state {
+                RunState::Cancelled => Ok((Vec::new(), run_view(r))),
+                RunState::Finished => Err(err::ERR_OPERATION_NOT_CANCELLABLE),
+                RunState::Requested | RunState::Running => {
+                    let rec = DevRun {
+                        state: RunState::Cancelled,
+                        finished_unix_ms: Some(now),
+                        ..r.clone()
+                    };
+                    let answer = run_view(&rec);
+                    Ok((vec![Rec::Run(rec)], answer))
+                }
+            }
+        })
+    })
+    .await;
+    match done {
+        Ok(Ok(v)) => {
+            tracing::info!(
+                f.dev_session_id = %v.session_id,
+                f.seq = v.seq,
+                f.principal_id = %session.principal_id.to_text(),
+                "console: development run cancelled"
             );
             json(200, &v)
         }

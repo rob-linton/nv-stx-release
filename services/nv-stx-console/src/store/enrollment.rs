@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use super::groups::{self, DeviceGroup};
 use super::{
-    REC_AUDIT, REC_CORE_BOOTSTRAP, REC_DEV_ARTIFACT, REC_DEV_BUILD, REC_DEV_BUNDLE,
+    REC_AUDIT, REC_CORE_BOOTSTRAP, REC_DEV_ARTIFACT, REC_DEV_BUILD, REC_DEV_BUNDLE, REC_DEV_RUN,
     REC_DEV_SESSION, REC_DEVICE_AUTHORIZATION, REC_DEVICE_GROUP, REC_ENROLLMENT_GRANT,
     REC_OS_ACTION, REC_REGISTERED_DEVICE,
 };
@@ -291,6 +291,76 @@ pub(crate) struct DevBuild {
     pub(crate) finished_unix_ms: Option<u64>,
 }
 
+/// A run's states. WP-D1-09's console slice writes `requested` and `cancelled`; the runner (`nv-stx-scenarios`, a
+/// later slice) moves the others, and only it sets an outcome.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum RunState {
+    Requested,
+    Running,
+    Finished,
+    Cancelled,
+}
+
+/// SEAM-17 §3.18.5's `RunOutcome`, the five classes of SEAM-01 §3.20, in the run record's wire form
+/// (`schemas/evidence/run-record.v1.schema.json`: `Pass`, `ProductFailure`, …).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum RunOutcome {
+    Pass,
+    ProductFailure,
+    HarnessFailure,
+    Unsupported,
+    NoData,
+}
+
+/// Who keeps a run alive (WP-D1-09 task 8): the `nv-stx-scenarios` driver on the fsp01 host, or the liveness of the
+/// PDK session that owns the run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum HeartbeatSource {
+    Driver,
+    Session,
+}
+
+/// A run's heartbeat: its source and the timeout after which `card-guard` kills the workload (the run is then
+/// `NoData`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RunHeartbeat {
+    pub(crate) source: HeartbeatSource,
+    /// Seconds, 1-1800.
+    pub(crate) timeout_s: u32,
+}
+
+/// One `D/runs` record (SEAM-17 §3.18.5), keyed by (`session`, `seq`) as builds are: the run definition it was
+/// submitted with, its state and, once the runner sets it, its outcome.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DevRun {
+    /// `ds_…`.
+    pub(crate) session: String,
+    /// 1, 2, … within the session.
+    pub(crate) seq: u32,
+    /// `<code>/<scenario>`.
+    pub(crate) scenario: String,
+    pub(crate) seed: u64,
+    /// `nd_…`, a subset of the session's cards (all of them when the submit named none).
+    pub(crate) cards: Vec<String>,
+    pub(crate) heartbeat: RunHeartbeat,
+    /// The run cap, seconds, 1-1800.
+    pub(crate) run_cap_s: u32,
+    pub(crate) state: RunState,
+    /// Absent until the runner reports one.
+    #[serde(default)]
+    pub(crate) outcome: Option<RunOutcome>,
+    /// The administrator who submitted it, `pr_…`.
+    pub(crate) requested_by: String,
+    /// Unix milliseconds (the console's system clock).
+    pub(crate) submitted_unix_ms: u64,
+    /// When it reached a terminal state.
+    pub(crate) finished_unix_ms: Option<u64>,
+}
+
 /// One `D/artifacts` record (SEAM-17 §3.18.5; WP-D1-05 task 4's inspection fields), keyed by (`session`,
 /// `artifact_digest`): the package digest (SEAM-19 `ArtifactDigest`, hex), the source, target, ABI and symbol
 /// identities. A development artifact is never signed or provenance-checked here (SEAM-23 §3.20.1 "Unsigned
@@ -470,6 +540,8 @@ pub(crate) enum Rec {
     Audit(AuditRecord),
     /// A device group (`0xC011`, [`groups`]).
     Group(DeviceGroup),
+    /// A `D/runs` record (`0xC017`).
+    Run(DevRun),
 }
 
 impl Rec {
@@ -486,6 +558,7 @@ impl Rec {
             Self::Grant(x) => Some((REC_ENROLLMENT_GRANT, serde_json::to_vec(x).ok()?)),
             Self::Audit(x) => Some((REC_AUDIT, serde_json::to_vec(x).ok()?)),
             Self::Group(x) => Some((REC_DEVICE_GROUP, serde_json::to_vec(x).ok()?)),
+            Self::Run(x) => Some((REC_DEV_RUN, serde_json::to_vec(x).ok()?)),
         }
     }
 
@@ -506,6 +579,7 @@ impl Rec {
             REC_ENROLLMENT_GRANT => serde_json::from_slice(payload).ok().map(Self::Grant),
             REC_AUDIT => serde_json::from_slice(payload).ok().map(Self::Audit),
             REC_DEVICE_GROUP => serde_json::from_slice(payload).ok().map(Self::Group),
+            REC_DEV_RUN => serde_json::from_slice(payload).ok().map(Self::Run),
             _ => None,
         }
     }
@@ -526,10 +600,11 @@ pub(crate) struct Enrollment {
     pub(crate) audit: Vec<AuditRecord>,
     /// The device groups, tombstones included ([`groups`]).
     pub(crate) device_groups: Vec<DeviceGroup>,
+    pub(crate) runs: Vec<DevRun>,
 }
 
 impl Enrollment {
-    /// Upserts `r` (authorizations and sessions by `id`, devices by `node_id`, OS actions, builds and bundles by (`session`, `seq`), artifacts by (`session`, `artifact_digest`); core bootstraps are inserted by (`session`, `seq`) and never replaced).
+    /// Upserts `r` (authorizations and sessions by `id`, devices by `node_id`, OS actions, builds, runs and bundles by (`session`, `seq`), artifacts by (`session`, `artifact_digest`); core bootstraps are inserted by (`session`, `seq`) and never replaced).
     pub(crate) fn apply(&mut self, r: Rec) {
         match r {
             Rec::Authorization(a) => {
@@ -573,6 +648,17 @@ impl Enrollment {
                     *slot = x;
                 } else {
                     self.builds.push(x);
+                }
+            }
+            Rec::Run(x) => {
+                if let Some(slot) = self
+                    .runs
+                    .iter_mut()
+                    .find(|y| y.session == x.session && y.seq == x.seq)
+                {
+                    *slot = x;
+                } else {
+                    self.runs.push(x);
                 }
             }
             Rec::Artifact(x) => {
