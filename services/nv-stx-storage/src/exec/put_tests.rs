@@ -4140,3 +4140,47 @@ mod part_ready_gate {
         assert!(gate.1.lock().unwrap().is_empty());
     }
 }
+
+/// WP-D2-03 task 6 (SEAM-16 INV-EXT-22, SEAM-08 INV-RPC-03): with gates bound, a Dispatch whose pinned binding
+/// generation is not the one storage's gates run under is refused at admission (row c2), before any gate runs or any
+/// byte is staged, so nothing is committed (DENY). The current pin admits, and the PUT commits through storage's own
+/// gates (ALLOW). With no gate bound no binding pin is checked (PRESERVE, the zero-plugin host).
+#[test]
+fn a_stale_binding_pin_is_refused_while_gates_are_bound() {
+    use nv_stx_errors::dm;
+    let put_env = |fx: &mut Fx| {
+        let g = reserve_write(fx, A, 1);
+        let mut env = put_with(A, &lb_put_claim(A), v("token-put-stage-a"), GEN, Some(3), g);
+        set_attempt(&mut env, 1);
+        env
+    };
+    // DENY: the fixtures pin binding 1; storage's gates run under generation 2
+    let mut fx = Fx::std();
+    fx.s.set_bindings(Some(2));
+    let env = put_env(&mut fx);
+    deny(
+        fx.admit(&env, fx.at(1)),
+        AdmitCheck::Binding,
+        RpcStatus::StaleGeneration,
+        dm::DM_STALE_GENERATION,
+    );
+    assert_eq!(
+        fx.s.dedupe_len(),
+        0,
+        "nothing admitted, so nothing can be staged or committed"
+    );
+    // ALLOW: the current pin admits, and the PUT commits
+    let mut fx = Fx::std();
+    fx.s.set_bindings(Some(1));
+    let store = MemStore::default();
+    let mut put = open(&mut fx, &store, 3);
+    send(&fx, &mut put, b"abc");
+    let publisher = Pub::new(Then::Commit);
+    completed(run(&fx, &mut put, &permit_abc(), &publisher));
+    assert_eq!(publisher.count(), 1);
+    // PRESERVE: no gate bound, no binding pin checked
+    let mut fx = Fx::std();
+    fx.s.set_bindings(None);
+    let env = put_env(&mut fx);
+    admitted(fx.admit(&env, fx.at(1)));
+}

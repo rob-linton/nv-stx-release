@@ -138,6 +138,10 @@ struct DevGateValues {
     /// gate is required (`deny`), as before.
     #[serde(default)]
     optional: Vec<String>,
+    /// WP-D2-03 task 6: the binding generation the bed's gates run under, at least 1; every gated Dispatch's pinned
+    /// `binding` must equal it (a stale pin is refused). Absent: 1, as the bed's lb pins.
+    #[serde(default)]
+    binding_generation: Option<u64>,
 }
 
 /// The gates `[dev_gate] optional` may name: the bed's gates of class `gate` (SEAM-16 §3.9.1).
@@ -525,6 +529,9 @@ pub(crate) struct StorageConfig {
     /// WP-D2-03 task 5: `[dev_gate] optional`, the gates whose failures are skipped (`skip-on-timeout`).
     #[cfg(feature = "dev-gate")]
     pub(crate) dev_gate_optional: Vec<&'static str>,
+    /// WP-D2-03 task 6: `[dev_gate] binding_generation` (default 1), the generation a gated Dispatch must pin.
+    #[cfg(feature = "dev-gate")]
+    pub(crate) dev_gate_binding_generation: u64,
     /// The effective-config generation.
     pub(crate) generation: u64,
 }
@@ -920,6 +927,12 @@ fn parse_inner(
         dev_gate_part_ready: v.dev_gate.as_ref().is_some_and(|g| g.part_ready),
         #[cfg(feature = "dev-gate")]
         dev_gate_optional: optional_gates(v.dev_gate.as_ref())?,
+        #[cfg(feature = "dev-gate")]
+        dev_gate_binding_generation: match v.dev_gate.as_ref().and_then(|g| g.binding_generation) {
+            None => 1,
+            Some(0) => return Err(field(DEV_GATE_KEY, "binding_generation must be at least 1")),
+            Some(g) => g,
+        },
         generation: eff.generation,
     })
 }

@@ -435,6 +435,9 @@ pub(crate) struct ExecHost {
     /// WP-D2-03 task 5: the bed declares `put.admit` optional (`skip-on-timeout`, [`ExecHost::with_optional`]);
     /// `false` (every build by default) keeps it required (`deny`).
     gate_optional: bool,
+    /// WP-D2-03 task 6: the binding generation the bound gates run under ([`ExecHost::with_binding_generation`]); 1, as
+    /// the bed's lb pins, until bindings are read from SEAM-03's R23 head row.
+    binding_generation: u64,
     /// WP-D1-07 task 5 slice 2: the `object.committed` outbox consumer ([`ExecHost::with_committed`]). `None` (every
     /// build without a configured observer): no PUT writes the event, and nothing is delivered.
     committed: Option<Arc<CommittedFeed>>,
@@ -531,6 +534,7 @@ impl ExecHost {
             gate: super::put_admit::zero_plugin_gate(),
             gate_package: None,
             gate_optional: false,
+            binding_generation: 1,
             committed: None,
             index: None,
             #[cfg(feature = "bed-config-source")]
@@ -845,6 +849,25 @@ impl ExecHost {
             );
         }
         Ok(scopes)
+    }
+
+    /// WP-D2-03 task 6 (bed `dev-gate` builds only; SEAM-16 INV-EXT-22): `generation` is the binding generation the
+    /// bed's gates run under (`[dev_gate] binding_generation`), which every admission's pinned `binding` must equal.
+    #[cfg(feature = "dev-gate")]
+    pub(crate) fn with_binding_generation(mut self, generation: u64) -> Self {
+        self.binding_generation = generation;
+        self
+    }
+
+    /// The binding generation every admission's pin must equal while a gate is bound; `None` with no gate bound (the
+    /// zero-plugin host checks no binding pin).
+    fn bindings(&self) -> Option<u64> {
+        let bound = self.gate_package.is_some()
+            || self.pre_publish.is_some()
+            || self.get_admit.is_some()
+            || self.put_inspect.is_some()
+            || self.part_ready.is_some();
+        bound.then_some(self.binding_generation)
     }
 
     /// WP-D2-03 task 5 (bed `dev-gate` builds only; SEAM-16 §3.10.4): the gates named in `hooks` (validated
@@ -1602,7 +1625,7 @@ impl ExecServe for ExecHost {
             service: self.service,
             device_context_digest: self.device_context_digest,
         };
-        let session = ExecSession::new(SessionParts {
+        let mut session = ExecSession::new(SessionParts {
             peer,
             cap_key,
             permit_key,
@@ -1612,6 +1635,7 @@ impl ExecServe for ExecHost {
             epoch: Instant::now(),
             limits: ExecLimits::default(),
         });
+        session.set_bindings(self.bindings());
         Some(Box::new(SessionExec {
             host: self,
             session,
