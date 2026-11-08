@@ -57,6 +57,12 @@
 //!   definitions moves 300 `Ready` rows back to `Building` across three transactions (ALLOW), rewrites nothing on a
 //!   second call, refuses a foreign-stamped row with nothing rewritten (DENY), and never answers `Ok` for a partial
 //!   pass while another transaction holds a lock in its second batch.
+//! - S34 (S4.2 (h); test-doubles builds): the built-in `size` index served through the broker search's serve path
+//!   (`LbAdapter::serve_broker`: admission, the indexed range query, the per-hit `s3:GetObject` recheck) over objects
+//!   published and deleted through `TikvAuthority`, with the definition and entries written by storage's index steps
+//!   with the same builders: `MD_INDEX_NOT_READY` until `Ready`; inclusive bounds in (size, key) order; paging inside
+//!   one size; DENY + ALLOW of hits, count and facet; an overwritten version's old size and a deleted object's stored
+//!   entry are never hits; the consumer's removal deletes the entry.
 //! - S24 (SEAM-03 §3.14, the MVCC GC coordination; test-doubles builds; last, because its GC call cleans up locks
 //!   keyspace-wide): an in-flight leased transaction holds the safe point back and its lock survives the GC call
 //!   (DENY); an idle deployment advances to `ts(now - min_mvcc_history)` (ALLOW); a read pinned below the safe point
@@ -2746,6 +2752,12 @@ pub(crate) async fn run(
         "s33_bed_rewrite_index_definitions",
         s33_bed_rewrite_index_definitions(auth, raw).await,
     ));
+    // S34 (S4.2 (h)): the built-in size index served through the broker search on real TiKV
+    #[cfg(feature = "test-doubles")]
+    out.push((
+        "s34_size_index_search",
+        Box::pin(s34_size_index_search(auth, raw)).await,
+    ));
     #[cfg(feature = "test-doubles")]
     out.push((
         "s23_fenced_read_with_locks",
@@ -3179,6 +3191,7 @@ pub(crate) fn not_built() -> &'static [&'static str] {
             "s12_bed_seed_bucket_policy_state",
             "s13_exec_reads",
             "s33_bed_rewrite_index_definitions",
+            "s34_size_index_search",
             "s23_fenced_read_with_locks",
             "s27_async_commit",
             "s24_mvcc_safe_point",
@@ -3189,6 +3202,7 @@ pub(crate) fn not_built() -> &'static [&'static str] {
         &[
             "s9_read_policy_state",
             "s11_resolve_read",
+            "s34_size_index_search",
             "s23_fenced_read_with_locks",
             "s27_async_commit",
             "s24_mvcc_safe_point",
@@ -5391,6 +5405,1275 @@ async fn s33_bed_rewrite_index_definitions(
             "(C) after the release {bad} of {total} not moved back exactly once"
         ));
     }
+    Ok(())
+}
+
+// --- S34 (S4.2 (h)): the built-in size index served through the broker search on real TiKV ----------------------------
+
+/// S34's bucket owner: an Active member of S34's namespace.
+#[cfg(feature = "test-doubles")]
+const S34_OWNER: u8 = 0x5A;
+/// An Active member of S34's namespace whom the bucket policy lets list and read, except under `secret/`.
+#[cfg(feature = "test-doubles")]
+const S34_READER: u8 = 0x5D;
+/// S34's bucket policy, as [`S34Evaluator`] reads it from the snapshot (the (f) recheck test's policy): members may list
+/// the bucket and read its objects; `s3:GetObject` under `secret/` is denied to anyone but the owner.
+#[cfg(feature = "test-doubles")]
+const S34_POLICY: &[u8] = b"members-read;deny-get:secret/";
+#[cfg(feature = "test-doubles")]
+const MIB: u64 = 1 << 20;
+/// The range of checks 1-5: 1 MiB ..= 64 MiB, inclusive at both ends.
+#[cfg(feature = "test-doubles")]
+const S34_RANGE: (u64, u64) = (MIB, 64 * MIB);
+/// The content type only the `secret/` objects in the range carry.
+#[cfg(feature = "test-doubles")]
+const S34_SECRET_TYPE: &str = "application/x-secret";
+/// S34's objects, published for real: (key, logical size, content type). Five share 1 MiB (four readable, one secret);
+/// `c/below` and `c/above` sit one byte outside each bound; `d/overwrite` is overwritten with another size (check 4)
+/// and `d/delete` deleted (check 5).
+#[cfg(feature = "test-doubles")]
+const S34_OBJECTS: &[(&str, u64, &str)] = &[
+    ("a/zero", 0, "text/plain"),
+    ("a/one", 1, "text/plain"),
+    ("b/k1", MIB, "application/octet-stream"),
+    ("b/k2", MIB, "application/octet-stream"),
+    ("b/k3", MIB, "application/octet-stream"),
+    ("b/k4", MIB, "application/octet-stream"),
+    ("c/below", MIB - 1, "application/octet-stream"),
+    ("c/mid", 4 * MIB, "application/octet-stream"),
+    ("c/max", 64 * MIB, "video/mp4"),
+    ("c/above", 64 * MIB + 1, "video/mp4"),
+    ("d/delete", 3 * MIB, "application/pdf"),
+    ("d/overwrite", 2_048, "text/plain"),
+    ("secret/1", MIB, S34_SECRET_TYPE),
+    ("secret/2", 2 * MIB, S34_SECRET_TYPE),
+    ("secret/3", 64 * MIB, "video/mp4"),
+];
+/// The commit time S34's publications carry (a hit's `last_modified_ms` is derived from it).
+#[cfg(feature = "test-doubles")]
+const S34_TIME_NS: i64 = 1_762_000_000_123_456_789;
+/// The standalone marker key of an index commit, as storage's index consumer writes it.
+#[cfg(feature = "test-doubles")]
+const S34_INDEX_MARKER_KEY: &[u8] = b"content-type-index-feed";
+
+/// A stand-in for the namespace's selected authorization provider (no CP-018 instance can be admitted in a CP-019
+/// test target), reading [`S34_POLICY`] from the snapshot's bucket policy document exactly as the (f) recheck unit test's
+/// evaluator does. Everything else is the owner-only decision.
+#[cfg(feature = "test-doubles")]
+struct S34Evaluator;
+
+#[cfg(feature = "test-doubles")]
+impl nv_stx_auth::decision::AuthorizationEvaluator for S34Evaluator {
+    fn identity(&self) -> nv_stx_auth::decision::EvaluatorIdentity {
+        nv_stx_auth::decision::EvaluatorIdentity {
+            name: "tikv-pd-fit.s34.bucket-policy".into(),
+            generation: 1,
+        }
+    }
+
+    fn evaluate(
+        &self,
+        r: &nv_stx_auth::decision::AuthzRequest,
+        s: &nv_stx_auth::decision::PolicySnapshot,
+    ) -> Result<nv_stx_auth::decision::AuthzDecision, nv_stx_auth::decision::AuthzError> {
+        use nv_stx_auth::decision::{AuthzTarget, DecisionEffect, DenyReason, OwnerOnlyEvaluator};
+        let mut d = OwnerOnlyEvaluator.evaluate(r, s)?;
+        let doc = s
+            .bucket_policy
+            .as_ref()
+            .map_or(&[][..], |(_, d)| d.as_slice());
+        if d.effect != DecisionEffect::Deny(DenyReason::NotOwner)
+            || !doc.starts_with(b"members-read;")
+        {
+            return Ok(d);
+        }
+        let denied = doc
+            .split(|b| *b == b';')
+            .find_map(|part| part.strip_prefix(b"deny-get:"));
+        d.effect = match (&r.target, r.action.as_str()) {
+            (AuthzTarget::Bucket(_), "s3:ListBucket") => DecisionEffect::Allow,
+            (AuthzTarget::Object(_, k), "s3:GetObject")
+                if denied.is_some_and(|p| k.as_bytes().starts_with(p)) =>
+            {
+                DecisionEffect::Deny(DenyReason::NotOwner)
+            }
+            (AuthzTarget::Object(_, _), "s3:GetObject") => DecisionEffect::Allow,
+            _ => d.effect,
+        };
+        Ok(d)
+    }
+}
+
+/// S34's guard stand-ins (OD-MD-29): [`S34_OWNER`] and [`S34_READER`] are Active local users homed in the namespace's
+/// tenant (mirror generation 3), the tenant mirror is at 2, and the namespace's authority view (S9's, so stripe 0 is
+/// the only stored input) selects a provider, which the adapter resolves to [`S34Evaluator`].
+#[cfg(feature = "test-doubles")]
+struct S34StandIns {
+    ns: NamespaceScope,
+}
+
+#[cfg(feature = "test-doubles")]
+impl S34StandIns {
+    fn member(&self, s: &NamespaceScope, p: &PrincipalId) -> bool {
+        *s == self.ns && (p.as_bytes() == &[S34_OWNER; 16] || p.as_bytes() == &[S34_READER; 16])
+    }
+}
+
+// the one out-of-crate implementer, through the test-doubles door (SEAM-03 INV-MD-61 OD-MD-29)
+#[cfg(feature = "test-doubles")]
+impl GuardStandInsSeal for S34StandIns {}
+
+#[cfg(feature = "test-doubles")]
+impl GuardStandIns for S34StandIns {
+    fn principal_mirror(&self, s: &NamespaceScope, p: &PrincipalId) -> Option<NonZeroU64> {
+        self.member(s, p)
+            .then_some(NonZeroU64::MIN.saturating_add(2))
+    }
+    fn principal_facts(&self, s: &NamespaceScope, p: &PrincipalId) -> Option<FencedFacts> {
+        self.member(s, p).then_some(FencedFacts {
+            facts: PrincipalFacts {
+                kind: PrincipalKind::LocalUser,
+                home: PrincipalHome::Tenant(self.ns.tenant),
+                membership: MembershipFact::Active,
+            },
+            mirror_generation: NonZeroU64::MIN.saturating_add(2),
+        })
+    }
+    fn tenant_mirror(&self, s: &NamespaceScope) -> Option<NonZeroU64> {
+        (*s == self.ns).then_some(NonZeroU64::MIN.saturating_add(1))
+    }
+    fn namespace_owner(&self, _: &NamespaceScope) -> Option<PrincipalId> {
+        None
+    }
+    fn namespace_authority(&self, s: &NamespaceScope) -> Option<NamespaceAuthorityStandIn> {
+        if *s != self.ns {
+            return None;
+        }
+        let mut v = s9_stand_in(s)?;
+        v.authz_selection = Selection::Selected(nv_stx_types::ProviderRef {
+            package: nv_stx_types::id::PackageId::from_bytes([0x21; 16]).ok()?,
+            release: nv_stx_types::id::ReleaseId::from_bytes([0x22; 16]).ok()?,
+            release_digest: nv_stx_types::ArtifactDigest::from_cbe([0x23; 32]),
+        });
+        Some(v)
+    }
+}
+
+/// S34's token ring: one Active key, so the search seals and opens its kind-6 cursors.
+#[cfg(feature = "test-doubles")]
+struct S34Ring(zeroize::Zeroizing<[u8; 32]>);
+
+#[cfg(feature = "test-doubles")]
+impl nv_stx_cp_019_tikv_metadata::token_seal::TokenRootRing for S34Ring {
+    fn key(&self, id: u32) -> Option<nv_stx_cp_019_tikv_metadata::token_seal::RingKey<'_>> {
+        (id == 1).then_some(nv_stx_cp_019_tikv_metadata::token_seal::RingKey {
+            secret: &self.0,
+            state: nv_stx_cp_019_tikv_metadata::token_seal::RingKeyState::Active,
+            not_after_ms: u64::MAX,
+        })
+    }
+    fn active(&self) -> Option<u32> {
+        Some(1)
+    }
+}
+
+/// S34's trusted time (a cursor's expiry is on it).
+#[cfg(feature = "test-doubles")]
+struct S34Clock;
+
+#[cfg(feature = "test-doubles")]
+impl nv_stx_auth::s3cred::Clock for S34Clock {
+    fn now_ms(&self) -> Option<u64> {
+        Some(1_800_000_000_000)
+    }
+}
+
+/// The adapter S34 drives: the run's `TikvAuthority` as the store, S34's stand-ins, ring and clock.
+#[cfg(feature = "test-doubles")]
+type S34Adapter<'a> =
+    LbAdapter<S9Endpoints, S9Assigned, S9Store<'a>, S34StandIns, (), S34Clock, S34Ring, ()>;
+
+/// One page as `(size, key)` pairs, in the order answered.
+#[cfg(feature = "test-doubles")]
+type S34Hits = Vec<(u64, String)>;
+
+/// One size-range search through the broker's serve path, built the way nv-stx-agent's `POST /v1/search` builds it
+/// (`nv_stx_metadata::broker::BrokerRequest`, empty prefix): principal `who`, `range` inclusive, `page` hits, from
+/// `cursor`; `want` adds the count and the `content_type` facet. The answer bytes are decoded as the agent decodes them:
+/// a page, or the refusal code.
+#[cfg(feature = "test-doubles")]
+#[allow(clippy::too_many_arguments)]
+async fn s34_ask(
+    ad: &S34Adapter<'_>,
+    ns: NamespaceScope,
+    who: u8,
+    bucket: &str,
+    range: (Option<u64>, Option<u64>),
+    page: u16,
+    cursor: Option<Vec<u8>>,
+    want: bool,
+) -> Result<Result<nv_stx_metadata::broker::SearchPage, ErrorCode>, String> {
+    use nv_stx_metadata::broker::{
+        self, BrokerAnswer, BrokerOp, BrokerRequest, SearchKeyPrefix, SizeRange,
+    };
+    let req = BrokerRequest {
+        principal: ids(PrincipalId::from_bytes([who; 16]), "principal")?,
+        scope: ns,
+        trace: None,
+        op: BrokerOp::Search(SearchKeyPrefix {
+            bucket: ids(nv_stx_types::name::BucketName::new(bucket), "bucket name")?,
+            key_prefix: Vec::new(),
+            page_size: NonZeroU16::new(page).ok_or("page size")?,
+            cursor,
+            content_type: None,
+            want_count: want,
+            facets: if want {
+                vec!["content_type".to_owned()]
+            } else {
+                Vec::new()
+            },
+            size_range: Some(SizeRange {
+                min: range.0,
+                max: range.1,
+            }),
+        }),
+    };
+    let body = broker::encode_request(&req).map_err(|e| format!("request: {e:?}"))?;
+    let answer = ad.serve_broker(ServiceRole::Agent, &body).await;
+    match broker::decode_answer(&answer).map_err(|e| format!("answer: {e:?}"))? {
+        BrokerAnswer::Page(p) => Ok(Ok(p)),
+        BrokerAnswer::Refused(c) => Ok(Err(c)),
+    }
+}
+
+/// [`s34_ask`] that must answer a page.
+#[cfg(feature = "test-doubles")]
+#[allow(clippy::too_many_arguments)]
+async fn s34_page(
+    ad: &S34Adapter<'_>,
+    ns: NamespaceScope,
+    who: u8,
+    bucket: &str,
+    range: (Option<u64>, Option<u64>),
+    page: u16,
+    cursor: Option<Vec<u8>>,
+    want: bool,
+    step: &str,
+) -> Result<nv_stx_metadata::broker::SearchPage, String> {
+    let p = s34_ask(ad, ns, who, bucket, range, page, cursor, want)
+        .await?
+        .map_err(|c| format!("{step}: refused {c:?}"))?;
+    if p.watermark.is_none() {
+        return Err(format!("{step}: a size page without its index watermark"));
+    }
+    Ok(p)
+}
+
+#[cfg(feature = "test-doubles")]
+fn s34_hits(p: &nv_stx_metadata::broker::SearchPage) -> S34Hits {
+    p.hits
+        .iter()
+        .map(|h| {
+            (
+                h.logical_length,
+                String::from_utf8_lossy(&h.key).into_owned(),
+            )
+        })
+        .collect()
+}
+
+/// What one page counted past its hits: the count `(value, exact)`, the `content_type` facet as `(value, count)`
+/// sorted by value, and the facet's `exact`.
+#[cfg(feature = "test-doubles")]
+struct S34Window {
+    count: (u64, bool),
+    facet: Vec<(String, u64)>,
+    facet_exact: bool,
+}
+
+#[cfg(feature = "test-doubles")]
+fn s34_window(p: &nv_stx_metadata::broker::SearchPage) -> Result<S34Window, String> {
+    let c = p.count.ok_or("no count")?;
+    let f = p.facets.first().ok_or("no facet")?;
+    let mut facet: Vec<(String, u64)> = f
+        .values
+        .iter()
+        .map(|x| (String::from_utf8_lossy(&x.value).into_owned(), x.count))
+        .collect();
+    facet.sort();
+    Ok(S34Window {
+        count: (c.value, c.exact),
+        facet,
+        facet_exact: f.exact,
+    })
+}
+
+/// Every page of one size-range search, first to last, following `next`.
+#[cfg(feature = "test-doubles")]
+async fn s34_walk(
+    ad: &S34Adapter<'_>,
+    ns: NamespaceScope,
+    who: u8,
+    bucket: &str,
+    range: (u64, u64),
+    page: u16,
+) -> Result<Vec<S34Hits>, String> {
+    let mut pages = Vec::new();
+    let mut cursor = None;
+    loop {
+        let p = s34_page(
+            ad,
+            ns,
+            who,
+            bucket,
+            (Some(range.0), Some(range.1)),
+            page,
+            cursor,
+            false,
+            &format!("walk page {}", pages.len() + 1),
+        )
+        .await?;
+        pages.push(s34_hits(&p));
+        match p.next {
+            Some(n) => cursor = Some(n),
+            None => return Ok(pages),
+        }
+        if pages.len() > 64 {
+            return Err("the walk did not end".into());
+        }
+    }
+}
+
+/// Check 2's verdict on one walk: the pages' union is `want` exactly (so in order, no duplicate and no gap), every
+/// page but the last holds `page` hits, and at least one page boundary falls inside one size. Answers the page sizes.
+#[cfg(feature = "test-doubles")]
+fn s34_check_walk(
+    pages: &[S34Hits],
+    want: &[(u64, String)],
+    page: usize,
+    who: &str,
+) -> Result<Vec<usize>, String> {
+    let sizes: Vec<usize> = pages.iter().map(Vec::len).collect();
+    let union: S34Hits = pages.iter().flatten().cloned().collect();
+    if union != want {
+        return Err(format!(
+            "(2) {who}: the pages' union {union:?} is not {want:?}"
+        ));
+    }
+    if let Some((_, full)) = sizes.split_last()
+        && full.iter().any(|n| *n != page)
+    {
+        return Err(format!(
+            "(2) {who}: page sizes {sizes:?} at page size {page}"
+        ));
+    }
+    let inside = pages.windows(2).any(|w| match (w[0].last(), w[1].first()) {
+        (Some(a), Some(b)) => a.0 == b.0,
+        _ => false,
+    });
+    if !inside {
+        return Err(format!(
+            "(2) {who}: no page boundary fell inside one size (page sizes {sizes:?})"
+        ));
+    }
+    Ok(sizes)
+}
+
+/// The expected hits of `objects` in `[min, max]`, ascending by (size, key); `reader` leaves out `secret/`.
+#[cfg(feature = "test-doubles")]
+fn s34_expected(objects: &[(String, u64, String)], range: (u64, u64), reader: bool) -> S34Hits {
+    let mut v: S34Hits = objects
+        .iter()
+        .filter(|(k, s, _)| *s >= range.0 && *s <= range.1 && !(reader && k.starts_with("secret/")))
+        .map(|(k, s, _)| (*s, k.clone()))
+        .collect();
+    v.sort();
+    v
+}
+
+/// The expected `content_type` facet of [`s34_expected`]'s hits, sorted by value.
+#[cfg(feature = "test-doubles")]
+fn s34_expected_facet(
+    objects: &[(String, u64, String)],
+    range: (u64, u64),
+    reader: bool,
+) -> Vec<(String, u64)> {
+    let mut m = std::collections::BTreeMap::<String, u64>::new();
+    for (k, s, ct) in objects {
+        if *s >= range.0 && *s <= range.1 && !(reader && k.starts_with("secret/")) {
+            *m.entry(ct.clone()).or_default() += 1;
+        }
+    }
+    m.into_iter().collect()
+}
+
+/// The standalone marker of one index commit (an index commit publishes no object), as storage's consumer writes it.
+#[cfg(feature = "test-doubles")]
+fn s34_index_marker(bucket: BucketId) -> Result<MarkerPut, String> {
+    MarkerPut::standalone(PublicationMarker {
+        commit_id: run_bytes(0x5E)?.to_vec(),
+        outcome: MarkerOutcome::Committed as i32,
+        bucket_id: bucket.as_bytes().to_vec(),
+        key: S34_INDEX_MARKER_KEY.to_vec(),
+        generation: run_bytes(0x5F)?.to_vec(),
+        expires_after_ns: 0,
+    })
+    .map_err(|e| format!("index marker: {:?}", e.code()))
+}
+
+/// One real publication of `k` at `size` through `TikvAuthority`, a storage PUT's metadata write set: the head locked,
+/// then the version (with its size and content type), its order row, its release row and the head at the next
+/// revision naming it, committed with the object's marker. No payload: sizes are metadata only.
+#[cfg(feature = "test-doubles")]
+#[allow(clippy::too_many_arguments)]
+async fn s34_publish(
+    auth: &TikvAuthority,
+    s: &MetadataScope,
+    bucket: BucketId,
+    k: &str,
+    size: u64,
+    content_type: &str,
+    g: &InternalGenerationId,
+) -> Result<(), String> {
+    use nv_stx_metadata::authority::{ObjectVersionOrderKey, VersionReleaseRowKey};
+    use nv_stx_metadata::records::publication::{ObjectVersionOrder, VersionReleaseRow};
+    let commit = run_bytes(0xC4)?;
+    let mut t = auth
+        .begin(s, TxnOptions::publication(s.deadline()))
+        .await
+        .map_err(|e| format!("{k}: begin: {:?}", e.code()))?;
+    let staged = async {
+        let ok = || key(k).map_err(|_| md_malformed());
+        let hk = ObjectHeadKey { bucket, key: ok()? };
+        let cur = t.get_for_update::<ObjectHead>(&hk).await?;
+        let seq = cur.as_ref().map_or(1, |h| h.record.last_version_seq + 1);
+        let base = cur.as_ref().map(|h| h.revision);
+        let mut v = version(g, seq, &commit);
+        v.logical_length = size;
+        v.content_type = content_type.as_bytes().to_vec();
+        v.committed_at_ns = S34_TIME_NS;
+        v.etag = b"\"s34\"".to_vec();
+        let mut h = head(g, seq, base.map_or(1, |r| r + 1), &commit);
+        h.summary = Some(HeadSummary {
+            logical_length: size,
+            etag: b"\"s34\"".to_vec(),
+            last_modified_ns: S34_TIME_NS,
+            storage_class: 0,
+        });
+        t.put(
+            &ObjectVersionKey {
+                bucket,
+                key: ok()?,
+                generation: *g,
+            },
+            &v,
+        )?;
+        t.put(
+            &ObjectVersionOrderKey {
+                bucket,
+                key: ok()?,
+                version_seq: seq,
+            },
+            &ObjectVersionOrder {
+                generation: g.as_bytes().to_vec(),
+                kind: EntryKind::Object as i32,
+            },
+        )?;
+        t.put(
+            &VersionReleaseRowKey {
+                bucket,
+                key: ok()?,
+                generation: *g,
+            },
+            &VersionReleaseRow {
+                release_state: 1,
+                required_receipts: vec![],
+                binding_set_generation: 1,
+                changed_at_ns: 1,
+            },
+        )?;
+        t.put_if_revision(&hk, &h, base)
+    }
+    .await;
+    if let Err(e) = staged {
+        let _ = t.rollback().await;
+        return Err(format!("{k}: stage: {:?}", e.code()));
+    }
+    step_ok(
+        t.commit(Some(marker_s(&commit, bucket, k, g)?)).await,
+        &format!("{k}: commit"),
+    )
+}
+
+/// One real DELETE of `k`'s current version `g` through `TikvAuthority`, the write set of nv-stx-object-io's
+/// `pipeline::delete::delete_current` (which needs a kernel-minted `RequestContext`, so it cannot run here): the head
+/// locked and checked to name `g`, the version locked, the head rewritten with no current version at the next revision,
+/// the version, its order row and its release row deleted, committed with the DELETE's object marker. Answers the
+/// removed version (its size and content type, which the `object.version-deleted` event carries).
+#[cfg(feature = "test-doubles")]
+async fn s34_delete(
+    auth: &TikvAuthority,
+    s: &MetadataScope,
+    bucket: BucketId,
+    k: &str,
+    g: &InternalGenerationId,
+) -> Result<ObjectVersion, String> {
+    use nv_stx_metadata::authority::{ObjectVersionOrderKey, VersionReleaseRowKey};
+    use nv_stx_metadata::records::publication::{ObjectVersionOrder, VersionReleaseRow};
+    let commit = ids(CommitId::from_bytes(run_bytes(0xD4)?), "commit")?;
+    let mut t = auth
+        .begin(s, TxnOptions::publication(s.deadline()))
+        .await
+        .map_err(|e| format!("{k}: begin: {:?}", e.code()))?;
+    let staged = async {
+        let ok = || key(k).map_err(|_| md_malformed());
+        let hk = ObjectHeadKey { bucket, key: ok()? };
+        let h = t
+            .get_for_update::<ObjectHead>(&hk)
+            .await?
+            .ok_or_else(md_malformed)?;
+        if h.record.current != g.as_bytes().as_slice() {
+            return Err(md_malformed());
+        }
+        let vk = ObjectVersionKey {
+            bucket,
+            key: ok()?,
+            generation: *g,
+        };
+        let v = t
+            .get_for_update::<ObjectVersion>(&vk)
+            .await?
+            .ok_or_else(md_malformed)?;
+        let emptied = ObjectHead {
+            current: Vec::new(),
+            current_kind: 0,
+            last_version_seq: h.record.last_version_seq,
+            null_version: Vec::new(),
+            manifest_root: None,
+            summary: None,
+            head_revision: h.revision + 1,
+            last_commit_id: commit.as_bytes().to_vec(),
+            payload_inline: false,
+        };
+        t.put_if_revision(&hk, &emptied, Some(h.revision))?;
+        t.delete::<ObjectVersion>(&vk)?;
+        t.delete::<ObjectVersionOrder>(&ObjectVersionOrderKey {
+            bucket,
+            key: ok()?,
+            version_seq: v.record.version_seq,
+        })?;
+        t.delete::<VersionReleaseRow>(&VersionReleaseRowKey {
+            bucket,
+            key: ok()?,
+            generation: *g,
+        })?;
+        Ok(v.record)
+    }
+    .await;
+    let removed = match staged {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = t.rollback().await;
+            return Err(format!("{k}: delete stage: {:?}", e.code()));
+        }
+    };
+    let marker = MarkerPut::object_of(
+        bucket,
+        key(k)?,
+        commit,
+        PublicationMarker {
+            commit_id: Vec::new(),
+            outcome: MarkerOutcome::Committed as i32,
+            bucket_id: Vec::new(),
+            key: Vec::new(),
+            generation: g.as_bytes().to_vec(),
+            expires_after_ns: 0,
+        },
+    );
+    step_ok(t.commit(Some(marker)).await, &format!("{k}: delete commit"))?;
+    Ok(removed)
+}
+
+/// Storage's index consumer's first sight of the bucket (`index_feed::write_page`): the built-in `size` definition
+/// locked and, absent, put `Building` (`IndexDefinition::builtin`) with the page's watermark, committed with the
+/// standalone index marker.
+#[cfg(feature = "test-doubles")]
+async fn s34_define_building(
+    auth: &TikvAuthority,
+    s: &MetadataScope,
+    bucket: BucketId,
+) -> Result<(), String> {
+    use nv_stx_metadata::authority::{IndexDefinitionKey, OUTBOX_PARTITIONS};
+    use nv_stx_metadata::records::index::{
+        FIELD_SIZE, IndexDefinition, IndexState, IndexWatermark,
+    };
+    let mut t = auth
+        .begin(s, TxnOptions::publication(s.deadline()))
+        .await
+        .map_err(|e| format!("define: begin: {:?}", e.code()))?;
+    let staged = async {
+        let dk = IndexDefinitionKey {
+            bucket,
+            field_id: FIELD_SIZE,
+        };
+        let cur = t.get_for_update::<IndexDefinition>(&dk).await?;
+        let def = IndexDefinition {
+            watermark: Some(IndexWatermark {
+                snapshot_ts: t.start_ts(),
+                frontier: vec![0; usize::from(OUTBOX_PARTITIONS)],
+            }),
+            ..IndexDefinition::builtin(FIELD_SIZE, *bucket.as_bytes(), IndexState::Building, None)
+                .ok_or_else(md_malformed)?
+        };
+        t.put_if_revision(&dk, &def, cur.map(|c| c.revision))
+    }
+    .await;
+    if let Err(e) = staged {
+        let _ = t.rollback().await;
+        return Err(format!("define: stage: {:?}", e.code()));
+    }
+    step_ok(
+        t.commit(Some(s34_index_marker(bucket)?)).await,
+        "define: commit",
+    )
+}
+
+/// Storage's backfill (`index_feed::backfill_page`, one page: the bucket holds fewer heads than its page) of the size
+/// field, through the same `GuardedTxn` calls: a read transaction (rolled back) reads the `Building` definition, the
+/// bucket's heads (`heads_after`) and each listable head's current ObjectVersion, whose logical length gives its
+/// IndexEntry key (`entries_of`'s size rule); a write transaction re-reads the definition locked, checks it did not
+/// move, puts it `Ready` (`definition_generation` + 1, position cleared, watermark kept) with the entries, and commits
+/// with the standalone index marker. Answers the number of entries put.
+#[cfg(feature = "test-doubles")]
+async fn s34_backfill(
+    auth: &TikvAuthority,
+    s: &MetadataScope,
+    bucket: BucketId,
+) -> Result<usize, String> {
+    use nv_stx_metadata::authority::{IndexDefinitionKey, IndexEntryKey};
+    use nv_stx_metadata::key::IndexValue;
+    use nv_stx_metadata::records::index::{FIELD_SIZE, IndexDefinition, IndexEntry, IndexState};
+    let dk = IndexDefinitionKey {
+        bucket,
+        field_id: FIELD_SIZE,
+    };
+    let mut t = auth
+        .begin(s, TxnOptions::publication(s.deadline()))
+        .await
+        .map_err(|e| format!("backfill read: begin: {:?}", e.code()))?;
+    let read = async {
+        let d = t
+            .get::<IndexDefinition>(&dk)
+            .await?
+            .filter(|d| d.record.state == IndexState::Building as u32)
+            .ok_or_else(md_malformed)?;
+        let heads = t.heads_after(bucket, None, 100).await?;
+        let mut entries = Vec::new();
+        for (hk, head) in &heads {
+            if head.current_kind != EntryKind::Object as i32 {
+                continue;
+            }
+            let g = <[u8; 16]>::try_from(head.current.as_slice())
+                .ok()
+                .and_then(|g| InternalGenerationId::from_bytes(g).ok())
+                .ok_or_else(md_malformed)?;
+            let Some(v) = t
+                .get::<ObjectVersion>(&ObjectVersionKey {
+                    bucket,
+                    key: hk.key.clone(),
+                    generation: g,
+                })
+                .await?
+            else {
+                continue;
+            };
+            entries.push(IndexEntryKey {
+                bucket,
+                field_id: FIELD_SIZE,
+                value: IndexValue::U64(v.record.logical_length),
+                key: hk.key.clone(),
+                generation: g,
+            });
+        }
+        Ok::<_, MdError>((d.record, entries, heads.len()))
+    }
+    .await;
+    let _ = t.rollback().await;
+    let (seen, entries, heads) = read.map_err(|e| format!("backfill read: {:?}", e.code()))?;
+    if heads >= 100 {
+        return Err(format!("backfill: {heads} heads, more than one page"));
+    }
+    let mut t = auth
+        .begin(s, TxnOptions::publication(s.deadline()))
+        .await
+        .map_err(|e| format!("backfill write: begin: {:?}", e.code()))?;
+    let written = async {
+        let d = t
+            .get_for_update::<IndexDefinition>(&dk)
+            .await?
+            .ok_or_else(md_malformed)?;
+        if d.record.state != IndexState::Building as u32
+            || d.record.definition_generation != seen.definition_generation
+            || d.record.watermark.is_none()
+        {
+            return Err(md_malformed());
+        }
+        let ready = IndexDefinition {
+            state: IndexState::Ready as u32,
+            definition_generation: d.record.definition_generation + 1,
+            backfill_after: Vec::new(),
+            ..d.record
+        };
+        t.put_if_revision(&dk, &ready, Some(d.revision))?;
+        for e in &entries {
+            t.put(e, &IndexEntry {})?;
+        }
+        Ok::<_, MdError>(())
+    }
+    .await;
+    if let Err(e) = written {
+        let _ = t.rollback().await;
+        return Err(format!("backfill write: stage: {:?}", e.code()));
+    }
+    step_ok(
+        t.commit(Some(s34_index_marker(bucket)?)).await,
+        "backfill write: commit",
+    )?;
+    Ok(entries.len())
+}
+
+/// One page of storage's index consumer (`index_feed::write_page`) for this bucket's size field: the definition locked
+/// and its watermark moved to this transaction's start timestamp, `puts` put (an `object.committed` version's entries)
+/// and `deletes` deleted (an `object.version-deleted` version's entries of both built-in fields, `entry_keys` over
+/// `IndexFields::ALL`; an absent one is a no-op), committed with the standalone index marker.
+#[cfg(feature = "test-doubles")]
+async fn s34_consume(
+    auth: &TikvAuthority,
+    s: &MetadataScope,
+    bucket: BucketId,
+    puts: &[nv_stx_metadata::authority::IndexEntryKey],
+    deletes: &[nv_stx_metadata::authority::IndexEntryKey],
+) -> Result<(), String> {
+    use nv_stx_metadata::authority::IndexDefinitionKey;
+    use nv_stx_metadata::records::index::{FIELD_SIZE, IndexDefinition, IndexEntry};
+    let mut t = auth
+        .begin(s, TxnOptions::publication(s.deadline()))
+        .await
+        .map_err(|e| format!("consume: begin: {:?}", e.code()))?;
+    let staged = async {
+        let dk = IndexDefinitionKey {
+            bucket,
+            field_id: FIELD_SIZE,
+        };
+        let d = t
+            .get_for_update::<IndexDefinition>(&dk)
+            .await?
+            .ok_or_else(md_malformed)?;
+        let mut def = d.record;
+        if let Some(w) = def.watermark.as_mut() {
+            w.snapshot_ts = t.start_ts();
+        }
+        t.put_if_revision(&dk, &def, Some(d.revision))?;
+        for k in puts {
+            t.put(k, &IndexEntry {})?;
+        }
+        for k in deletes {
+            t.delete::<IndexEntry>(k)?;
+        }
+        Ok::<_, MdError>(())
+    }
+    .await;
+    if let Err(e) = staged {
+        let _ = t.rollback().await;
+        return Err(format!("consume: stage: {:?}", e.code()));
+    }
+    step_ok(
+        t.commit(Some(s34_index_marker(bucket)?)).await,
+        "consume: commit",
+    )
+}
+
+/// Whether the store holds `k`, read raw at one fresh timestamp (independent of the adapter under test).
+#[cfg(feature = "test-doubles")]
+async fn s34_raw_has(raw: &TransactionClient, k: Vec<u8>) -> Result<bool, String> {
+    let ts = raw.current_timestamp().await.map_err(|e| e.to_string())?;
+    let mut snap = raw.snapshot(ts, TransactionOptions::new_optimistic().read_only());
+    snap.get(k)
+        .await
+        .map(|v| v.is_some())
+        .map_err(|e| format!("raw get: {e}"))
+}
+
+/// S34 (S4.2 (h); XO, 9 November 2026): the built-in `size` index served on real TiKV through the broker search's own
+/// serve path (`LbAdapter::serve_broker`, broker op `0x0026`: admission, the indexed query and the per-hit
+/// `s3:GetObject` recheck), with the request built as nv-stx-agent's `POST /v1/search` builds it. Its own namespace
+/// (`0x37`) and a bucket drawn for the run. Objects are published and one deleted through `TikvAuthority` for real; the
+/// size definition and its IndexEntry rows are written through `TikvAuthority` transactions by storage's index
+/// consumer and backfill steps, with the same nv-stx-metadata builders (storage's `index_feed` cannot be linked here).
+/// 1. Mixed sizes (0 B, 1 B, 1 MiB - 1, five at 1 MiB, ..., 64 MiB, 64 MiB + 1): no definition and a `Building` one
+///    both answer `MD_INDEX_NOT_READY`; once `Ready`, `[1 MiB, 64 MiB]` answers exactly the expected (size, key) set in
+///    ascending (size, key) order, both bounds inclusive and the objects one byte outside each absent; `[0, 1]` answers
+///    the 0-byte and the 1-byte object.
+/// 2. Paging: the owner at page size 2 and the reader at 3 (both below the 1 MiB group): following `next` to the end,
+///    the union is the full expected list, no duplicate, no gap, in order, and a page boundary falls inside one size.
+/// 3. Authz DENY + ALLOW: the reader, denied `s3:GetObject` under `secret/` by the bucket policy, gets no `secret/`
+///    hit, count or facet contribution (the value only secrets carry is absent); the owner gets them all.
+/// 4. Overwrite: `d/overwrite` republished at another size with its old entry left in place: the old size is never a
+///    hit; the new size is a hit only once the consumer has put its entry.
+/// 5. DELETE: `d/delete` deleted for real: (a) with its entry still stored, the search does not return it; (b) the
+///    consumer's removal deletes the entry, gone in a raw read.
+#[cfg(feature = "test-doubles")]
+async fn s34_size_index_search(
+    auth: &TikvAuthority,
+    raw: &TransactionClient,
+) -> Result<(), String> {
+    use nv_stx_metadata::authority::IndexEntryKey;
+    use nv_stx_metadata::key::IndexValue;
+    use nv_stx_metadata::records::index::{FIELD_CONTENT_TYPE, FIELD_SIZE};
+    let ns = ns_scope(1, 0x37)?;
+    let ms = || scope(1, 0x37);
+    let bucket = ids(BucketId::from_bytes(run_bytes(0x37)?), "bucket")?;
+    let name = format!("s34-{}", hex(&bucket.as_bytes()[2..8]));
+    let owner = vec![S34_OWNER; 16];
+    let md = |e: MdError| format!("key: {:?}", e.code());
+
+    // the namespace and bucket policy state, raw (as S9): NsPolicy stripes at 4, the bucket's catalog entry, its
+    // unversioned Active record and stripes at 7, and the policy document
+    for stripe in 0..16 {
+        put_owned(
+            raw,
+            &ns,
+            PolicyStripeKey {
+                scope: StripeScope::Namespace,
+                stripe,
+            }
+            .encode_in(&ns)
+            .map_err(md)?,
+            &PolicyStripe {
+                policy_generation: 4,
+            },
+        )
+        .await?;
+        put_owned(
+            raw,
+            &ns,
+            PolicyStripeKey {
+                scope: StripeScope::Bucket(bucket),
+                stripe,
+            }
+            .encode_in(&ns)
+            .map_err(md)?,
+            &PolicyStripe {
+                policy_generation: 7,
+            },
+        )
+        .await?;
+    }
+    put_owned(
+        raw,
+        &ns,
+        BucketNameKey {
+            name: name.as_bytes().to_vec(),
+        }
+        .encode_in(&ns)
+        .map_err(md)?,
+        &BucketNameEntry {
+            bucket_id: bucket.as_bytes().to_vec(),
+            owner_principal: owner.clone(),
+            generation: 5,
+            encryption_profile: vec![0x0E; 16],
+        },
+    )
+    .await?;
+    let ctx = BucketContext {
+        bucket,
+        bucket_generation: BucketGeneration::new(5).ok_or("bucket generation")?,
+        pipeline_generation: PipelineGeneration::new(2).ok_or("pipeline generation")?,
+        deduplication: Selection::None,
+        compression: Selection::None,
+        encryption: BucketEncryptionSummary {
+            id: ids(BucketEncryptionProfileId::from_bytes([0x0E; 16]), "profile")?,
+            mode: EncryptionSummary::None,
+            security_domain: ids(SecurityDomainId::from_bytes([0x0C; 16]), "domain")?,
+        },
+    };
+    put_owned(
+        raw,
+        &ns,
+        BucketRecordKey { bucket }.encode_in(&ns).map_err(md)?,
+        &BucketRecord {
+            bucket_id: bucket.as_bytes().to_vec(),
+            name: name.as_bytes().to_vec(),
+            owner_principal: owner,
+            created_at_ns: 1,
+            versioning: Versioning::Unversioned as i32,
+            encryption_profile: vec![0x0E; 16],
+            pipeline_generation: 2,
+            bucket_policy_generation: 7,
+            state: BucketState::Active as i32,
+            context: ctx.to_cbe_vec(),
+        },
+    )
+    .await?;
+    put_owned(
+        raw,
+        &ns,
+        BucketPolicyDocumentKey { bucket }
+            .encode_in(&ns)
+            .map_err(md)?,
+        &PolicyDocument {
+            document: S34_POLICY.to_vec(),
+        },
+    )
+    .await?;
+
+    let adapter: S34Adapter<'_> = LbAdapter::new(AdapterPorts {
+        endpoints: S9Endpoints {
+            a: ns,
+            b: ns,
+            c: None,
+        },
+        assignments: S9Assigned,
+        store: S9Store(auth),
+        guards: S34StandIns { ns },
+        opener: (),
+        clock: S34Clock,
+        ring: S34Ring(zeroize::Zeroizing::new([0x34; 32])),
+        holders: (),
+        cluster: ids(ClusterId::from_bytes([0xC1; 16]), "cluster")?,
+    })
+    .with_authz_providers(std::sync::Arc::new(|_| {
+        Some(std::sync::Arc::new(S34Evaluator)
+            as std::sync::Arc<
+                dyn nv_stx_auth::decision::AuthorizationEvaluator,
+            >)
+    }));
+    let ad = &adapter;
+    let range = (Some(S34_RANGE.0), Some(S34_RANGE.1));
+
+    // the objects, published for real
+    let mut objects: Vec<(String, u64, String)> = Vec::new();
+    let mut gens = std::collections::BTreeMap::new();
+    for (k, size, ct) in S34_OBJECTS {
+        let g = generation(0x34)?;
+        s34_publish(auth, &ms()?, bucket, k, *size, ct, &g).await?;
+        gens.insert(*k, g);
+        objects.push(((*k).to_owned(), *size, (*ct).to_owned()));
+    }
+    let g_of = |k: &str| gens.get(k).copied().ok_or(format!("no generation for {k}"));
+    let size_entry = |size: u64, k: &str, g: InternalGenerationId| {
+        Ok::<_, String>(IndexEntryKey {
+            bucket,
+            field_id: FIELD_SIZE,
+            value: IndexValue::U64(size),
+            key: key(k)?,
+            generation: g,
+        })
+    };
+
+    // (1) no definition, then a Building one: MD_INDEX_NOT_READY, never a page
+    for step in ["no definition", "Building"] {
+        if step == "Building" {
+            s34_define_building(auth, &ms()?, bucket).await?;
+        }
+        match s34_ask(ad, ns, S34_OWNER, &name, range, 1000, None, true).await? {
+            Err(c) if c == md::MD_INDEX_NOT_READY => {}
+            Err(c) => return Err(format!("(1) {step}: refused {c:?}, not MD_INDEX_NOT_READY")),
+            Ok(p) => {
+                return Err(format!(
+                    "(1) {step}: answered a page of {} hits",
+                    p.hits.len()
+                ));
+            }
+        }
+    }
+    let indexed = s34_backfill(auth, &ms()?, bucket).await?;
+    if indexed != S34_OBJECTS.len() {
+        return Err(format!(
+            "(1) the backfill put {indexed} entries for {} objects",
+            S34_OBJECTS.len()
+        ));
+    }
+    // (1) Ready: exactly the expected set, ascending (size, key), both bounds inclusive
+    let want = s34_expected(&objects, S34_RANGE, false);
+    let full = s34_page(ad, ns, S34_OWNER, &name, range, 1000, None, true, "(1)").await?;
+    let got = s34_hits(&full);
+    if got != want || full.next.is_some() {
+        return Err(format!(
+            "(1) [1 MiB, 64 MiB] answered {got:?} (next {}), want {want:?}",
+            full.next.is_some()
+        ));
+    }
+    for (outside, size) in [("c/below", MIB - 1), ("c/above", 64 * MIB + 1)] {
+        if got.iter().any(|(_, k)| k == outside) {
+            return Err(format!("(1) {outside} ({size} B) is a hit"));
+        }
+    }
+    if !(got.first().is_some_and(|h| h.0 == S34_RANGE.0)
+        && got.last().is_some_and(|h| h.0 == S34_RANGE.1))
+    {
+        return Err("(1) a bound's own size is not a hit (not inclusive)".into());
+    }
+    let small = s34_page(
+        ad,
+        ns,
+        S34_OWNER,
+        &name,
+        (Some(0), Some(1)),
+        1000,
+        None,
+        false,
+        "(1) [0, 1]",
+    )
+    .await?;
+    let small_want = vec![(0, "a/zero".to_owned()), (1, "a/one".to_owned())];
+    if s34_hits(&small) != small_want {
+        return Err(format!("(1) [0, 1] answered {:?}", s34_hits(&small)));
+    }
+    eprintln!(
+        "tikv-pd-fit: s34 (1) {} objects published, {indexed} entries backfilled; NOT_READY with no definition and \
+         Building; Ready [1 MiB, 64 MiB]: {} hits in (size, key) order {got:?}; c/below and c/above absent; [0, 1]: {:?}",
+        S34_OBJECTS.len(),
+        got.len(),
+        s34_hits(&small)
+    );
+
+    // (2) paging with the page boundary inside the 1 MiB group (five objects, four the reader may read)
+    let owner_pages = s34_walk(ad, ns, S34_OWNER, &name, S34_RANGE, 2).await?;
+    let owner_sizes = s34_check_walk(&owner_pages, &want, 2, "owner")?;
+    let reader_want = s34_expected(&objects, S34_RANGE, true);
+    let reader_pages = s34_walk(ad, ns, S34_READER, &name, S34_RANGE, 3).await?;
+    let reader_sizes = s34_check_walk(&reader_pages, &reader_want, 3, "reader")?;
+    eprintln!(
+        "tikv-pd-fit: s34 (2) owner page size 2: pages {owner_sizes:?} = {} hits, first boundary {:?} | {:?}; reader \
+         page size 3: pages {reader_sizes:?} = {} hits, first boundary {:?} | {:?}",
+        want.len(),
+        owner_pages.first().and_then(|p| p.last()),
+        owner_pages.get(1).and_then(|p| p.first()),
+        reader_want.len(),
+        reader_pages.first().and_then(|p| p.last()),
+        reader_pages.get(1).and_then(|p| p.first()),
+    );
+
+    // (3) DENY + ALLOW: hits, count and facet over the authorized hits only
+    let S34Window {
+        count: owner_count,
+        facet: owner_facet,
+        facet_exact: owner_fx,
+    } = s34_window(&full)?;
+    let reader_page = s34_page(
+        ad,
+        ns,
+        S34_READER,
+        &name,
+        range,
+        1000,
+        None,
+        true,
+        "(3) reader",
+    )
+    .await?;
+    let S34Window {
+        count: reader_count,
+        facet: reader_facet,
+        facet_exact: reader_fx,
+    } = s34_window(&reader_page)?;
+    let reader_got = s34_hits(&reader_page);
+    if reader_got != reader_want || reader_got.iter().any(|(_, k)| k.starts_with("secret/")) {
+        return Err(format!(
+            "(3) DENY: the reader got {reader_got:?}, want {reader_want:?}"
+        ));
+    }
+    if reader_count != (reader_want.len() as u64, true) || !reader_fx {
+        return Err(format!(
+            "(3) DENY: the reader's count {reader_count:?} (facet exact {reader_fx})"
+        ));
+    }
+    if reader_facet != s34_expected_facet(&objects, S34_RANGE, true)
+        || reader_facet.iter().any(|(v, _)| v == S34_SECRET_TYPE)
+    {
+        return Err(format!("(3) DENY: the reader's facet {reader_facet:?}"));
+    }
+    let secrets = want
+        .iter()
+        .filter(|(_, k)| k.starts_with("secret/"))
+        .count();
+    if owner_count != (want.len() as u64, true)
+        || !owner_fx
+        || owner_facet != s34_expected_facet(&objects, S34_RANGE, false)
+        || secrets == 0
+        || !owner_facet
+            .iter()
+            .any(|(v, n)| v == S34_SECRET_TYPE && *n == 2)
+    {
+        return Err(format!(
+            "(3) ALLOW: the owner's count {owner_count:?}, facet {owner_facet:?} (exact {owner_fx})"
+        ));
+    }
+    eprintln!(
+        "tikv-pd-fit: s34 (3) DENY reader: {} hits, count {reader_count:?}, facet {reader_facet:?}; ALLOW owner: {} hits \
+         ({secrets} under secret/), count {owner_count:?}, facet {owner_facet:?}",
+        reader_got.len(),
+        got.len()
+    );
+
+    // (4) overwrite with another size; the old entry stays, as the consumer leaves it until it catches up
+    let (ow, old_size, new_size) = ("d/overwrite", 2_048u64, 8 * MIB);
+    let g_old = g_of(ow)?;
+    let g_new = generation(0x35)?;
+    s34_publish(auth, &ms()?, bucket, ow, new_size, "image/png", &g_new).await?;
+    if let Some(o) = objects.iter_mut().find(|o| o.0 == ow) {
+        o.1 = new_size;
+        o.2 = "image/png".to_owned();
+    }
+    let old_key = size_entry(old_size, ow, g_old)?
+        .encode_in(&ns)
+        .map_err(md)?;
+    if !s34_raw_has(raw, old_key.clone()).await? {
+        return Err("(4) the old-size entry is not stored".into());
+    }
+    let only = |p: &nv_stx_metadata::broker::SearchPage| s34_hits(p);
+    let at = |size: u64| (Some(size), Some(size));
+    let old_hits = only(
+        &s34_page(
+            ad,
+            ns,
+            S34_OWNER,
+            &name,
+            at(old_size),
+            1000,
+            None,
+            false,
+            "(4) old",
+        )
+        .await?,
+    );
+    if !old_hits.is_empty() {
+        return Err(format!("(4) the old size answered {old_hits:?}"));
+    }
+    let before = only(
+        &s34_page(
+            ad,
+            ns,
+            S34_OWNER,
+            &name,
+            at(new_size),
+            1000,
+            None,
+            false,
+            "(4) new, before",
+        )
+        .await?,
+    );
+    if !before.is_empty() {
+        return Err(format!(
+            "(4) the new size answered {before:?} before its entry"
+        ));
+    }
+    s34_consume(
+        auth,
+        &ms()?,
+        bucket,
+        &[size_entry(new_size, ow, g_new)?],
+        &[],
+    )
+    .await?;
+    let after = only(
+        &s34_page(
+            ad,
+            ns,
+            S34_OWNER,
+            &name,
+            at(new_size),
+            1000,
+            None,
+            false,
+            "(4) new, after",
+        )
+        .await?,
+    );
+    let old_after = only(
+        &s34_page(
+            ad,
+            ns,
+            S34_OWNER,
+            &name,
+            at(old_size),
+            1000,
+            None,
+            false,
+            "(4) old, after",
+        )
+        .await?,
+    );
+    if after != vec![(new_size, ow.to_owned())] || !old_after.is_empty() {
+        return Err(format!(
+            "(4) after the new entry: new size {after:?}, old size {old_after:?}"
+        ));
+    }
+    if !s34_raw_has(raw, old_key).await? {
+        return Err(
+            "(4) the old-size entry was removed (the recheck was not what dropped it)".into(),
+        );
+    }
+    eprintln!(
+        "tikv-pd-fit: s34 (4) {ow} {old_size} B -> {new_size} B, old entry still stored: old size {} hits; new size \
+         {} hits before its entry, {after:?} after",
+        old_after.len(),
+        before.len()
+    );
+
+    // (5) DELETE for real; (a) its entry still stored is never a hit; (b) the consumer's removal deletes it
+    let del = "d/delete";
+    let g_del = g_of(del)?;
+    let removed = s34_delete(auth, &ms()?, bucket, del, &g_del).await?;
+    objects.retain(|o| o.0 != del);
+    let del_key = size_entry(removed.logical_length, del, g_del)?
+        .encode_in(&ns)
+        .map_err(md)?;
+    if !s34_raw_has(raw, del_key.clone()).await? {
+        return Err("(5a) the deleted version's entry is not stored".into());
+    }
+    let want_now = s34_expected(&objects, S34_RANGE, false);
+    let a_pages = s34_walk(ad, ns, S34_OWNER, &name, S34_RANGE, 1000).await?;
+    let a_hits: S34Hits = a_pages.into_iter().flatten().collect();
+    if a_hits.iter().any(|(_, k)| k == del) || a_hits != want_now {
+        return Err(format!(
+            "(5a) with the entry stored: {a_hits:?}, want {want_now:?}"
+        ));
+    }
+    // the removal event names both built-in fields' entries (`entry_keys` over `IndexFields::ALL`)
+    let mut removals = vec![size_entry(removed.logical_length, del, g_del)?];
+    if let Ok(ct) = String::from_utf8(removed.content_type.clone())
+        && !ct.is_empty()
+    {
+        removals.push(IndexEntryKey {
+            bucket,
+            field_id: FIELD_CONTENT_TYPE,
+            value: IndexValue::Str(ct),
+            key: key(del)?,
+            generation: g_del,
+        });
+    }
+    s34_consume(auth, &ms()?, bucket, &[], &removals).await?;
+    if s34_raw_has(raw, del_key).await? {
+        return Err("(5b) the deleted version's entry is still stored after the removal".into());
+    }
+    let b_pages = s34_walk(ad, ns, S34_OWNER, &name, S34_RANGE, 4).await?;
+    let b_hits: S34Hits = b_pages.iter().flatten().cloned().collect();
+    if b_hits != want_now {
+        return Err(format!(
+            "(5b) after the removal: {b_hits:?}, want {want_now:?}"
+        ));
+    }
+    eprintln!(
+        "tikv-pd-fit: s34 (5) {del} ({} B) deleted: (a) entry still stored, {} hits without it; (b) entry gone in a raw \
+         read, page size 4 walk {:?} = {} hits",
+        removed.logical_length,
+        a_hits.len(),
+        b_pages.iter().map(Vec::len).collect::<Vec<_>>(),
+        b_hits.len()
+    );
     Ok(())
 }
 
