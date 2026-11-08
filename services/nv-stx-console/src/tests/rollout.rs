@@ -76,6 +76,8 @@ struct CardState {
     fault: Option<(HttpMethod, usize, Fault)>,
     /// What verification ends in.
     verdict: &'static str,
+    /// An `upload_id` the card answers every reserve with instead of a real one.
+    bad_upload_id: Option<String>,
 }
 
 /// A card whose channel is live and whose upload routes are scripted.
@@ -158,11 +160,20 @@ impl CardState {
         match (op.method, parts.as_slice()) {
             (HttpMethod::Post, [""]) => {
                 let key = op.operation_key.clone().unwrap();
-                let n = self.keys.len();
+                if let Some(bad) = &self.bad_upload_id {
+                    return answer(
+                        201,
+                        &serde_json::json!({"upload_id": bad, "state": "open", "received": []}),
+                    );
+                }
                 let id = self
                     .keys
                     .entry(key)
-                    .or_insert_with(|| format!("up_{n:026}"))
+                    .or_insert_with(|| {
+                        nv_stx_types::id::PackageUploadId::generate(&mut crate::api::entropy())
+                            .unwrap()
+                            .to_text()
+                    })
                     .clone();
                 let res: serde_json::Value = serde_json::from_slice(&op.body).unwrap();
                 let s = self.sessions.entry(id.clone()).or_insert_with(|| Session {
@@ -635,6 +646,30 @@ fn an_expired_card_session_fails_the_rollout_instead_of_leaving_it_verifying() {
         b.moves().iter().map(|m| (m.1, m.2)).collect::<Vec<_>>(),
         vec![(D, DL), (DL, V), (V, F)]
     );
+}
+
+/// Review M1: an `upload_id` that is not a PackageUploadId's canonical text never reaches a request path or the record:
+/// the card is failed ERR_MALFORMED_MESSAGE after its reserve, with no further call.
+#[test]
+fn a_card_answering_a_malformed_upload_id_is_failed_and_the_id_is_never_used() {
+    let a = node(0x61);
+    let b = bed("rollout-bad-id", 10 * 1024, std::slice::from_ref(&a));
+    let card = Card::new();
+    card.st.lock().unwrap().bad_upload_id = Some("../../v1/system/trust?x=1".to_owned());
+    b.step(&card);
+    let r = b.rollout(&a);
+    assert_eq!(
+        (
+            r.state.as_str(),
+            r.error_code.as_deref(),
+            r.upload_id.as_deref()
+        ),
+        ("failed", Some("ERR_MALFORMED_MESSAGE"), None),
+        "{r:?}"
+    );
+    let calls = card.calls();
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert!(calls.iter().all(|(_, p)| !p.contains("..")), "{calls:?}");
 }
 
 /// A channel that is not up: a desired card waits channel_unavailable, nothing sent; `con.job.created`'s waiting

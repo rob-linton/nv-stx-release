@@ -29,7 +29,7 @@ use nv_stx_mgmt_api::package::UPLOADS_PATH;
 use nv_stx_telemetry::audit::kinds::CON_ROLLOUT_STATE_CHANGED;
 use nv_stx_telemetry::audit::proto::ConRolloutStateChanged;
 use nv_stx_telemetry::audit::proto::audit_details::Details;
-use nv_stx_types::id::{DeploymentJobId, NodeId};
+use nv_stx_types::id::{DeploymentJobId, NodeId, PackageUploadId};
 use tokio::sync::oneshot;
 
 use super::channel::{Channels, HTTP_TTL_MS, HttpOp};
@@ -626,7 +626,13 @@ async fn download(c: &Console, link: &dyn CardLink, s: &Snapshot, node: &str) {
         Call::Ok(r) => r,
         other => return settle(c, link, s, node, None, other).await,
     };
-    let Some(id) = view(&r)["upload_id"].as_str().map(str::to_owned) else {
+    // the card's answer is untrusted: only the canonical text of a PackageUploadId reaches a request path or the
+    // rollout record (review M1)
+    let Some(id) = view(&r)["upload_id"]
+        .as_str()
+        .and_then(|i| PackageUploadId::parse_text(i).ok())
+        .map(|i| i.to_text())
+    else {
         return settle(
             c,
             link,
