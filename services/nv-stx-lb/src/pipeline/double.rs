@@ -164,6 +164,9 @@ pub(crate) struct Double {
     pub(crate) resolved_versions: Mutex<Vec<nv_stx_types::PublicVersionSelector>>,
     /// (S4.6 slice 3b) Whether each `ListObjects` asked for the versions page, in order.
     pub(crate) list_versions_mode: Mutex<Vec<bool>>,
+    /// (S4.6 slice 3b review H2) The storage serving this double offers no bit 20 `meta.list-versions` (a storage
+    /// before slice 3b, which would answer a versions request with a head page).
+    pub(crate) no_list_versions: bool,
 }
 
 /// How one `ReadPolicyState` answer differs from the double's state.
@@ -439,6 +442,7 @@ impl Double {
             versioning: None,
             resolved_versions: Mutex::new(Vec::new()),
             list_versions_mode: Mutex::new(Vec::new()),
+            no_list_versions: false,
         }
     }
 

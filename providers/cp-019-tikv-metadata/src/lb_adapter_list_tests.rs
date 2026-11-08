@@ -654,6 +654,35 @@ fn versions_pages_resume_mid_key_and_after_a_version_marker() {
     );
 }
 
+/// S4.6 slice 3b review H1 (XO: the prefix is an authz boundary under a prefix-conditioned list policy). DENY: a
+/// key-marker (with or without a version-id-marker) outside the request's prefix never lists that key's versions:
+/// after the prefix it is an empty page, before it the page is the prefix's own versions. ALLOW: the same marker
+/// inside the prefix resumes after that version.
+#[test]
+fn versions_mode_never_lists_a_marker_key_outside_the_prefix() {
+    let fx = fixture();
+    let ad = adapter(&fx, versioned_store());
+    let gens = |prefix: &str, k: &str, m: Option<VersionMarker>| -> Vec<(String, u8)> {
+        let r = ListObjects {
+            start_after: k.as_bytes().to_vec(),
+            versions: Some(VersionListing { after: m }),
+            ..req(prefix, "", 1_000)
+        };
+        listed_versions_of(&ask(&ad, &lb(), &r).unwrap())
+            .into_iter()
+            .map(|v| (v.0, v.1))
+            .collect()
+    };
+    let k62 = Some(VersionMarker::Generation(generation(0x62)));
+    // DENY: k sorts before prefix "n" and after prefix "a": none of k's versions, either side
+    assert_eq!(gens("n", "k", k62), [("n".to_owned(), 0x65)]);
+    assert!(gens("a", "k", k62).is_empty());
+    assert!(gens("a", "k", Some(VersionMarker::Null)).is_empty());
+    assert!(gens("a", "k", None).is_empty());
+    // ALLOW: inside the prefix the marker resumes after k's 0x62
+    assert_eq!(gens("k", "k", k62), [("k".to_owned(), 0x61)]);
+}
+
 #[test]
 fn serve_meta_method_10_is_list_objects() {
     let fx = fixture();

@@ -280,6 +280,9 @@ pub(crate) struct Script {
     pub(crate) exec_offer: bool,
     /// Storage offers feature bit 12 `exec.reserve-inline` (OD-RPC-15 (b)), as the real storage does.
     pub(crate) reserve_inline: bool,
+    /// (S4.6 slice 3b) With [`Script::policy_state`], storage also offers bit 20 `meta.list-versions`, as a META host
+    /// does; off, it is an older storage that would answer a versions request with a head page.
+    pub(crate) list_versions: bool,
 }
 
 impl Script {
@@ -317,6 +320,7 @@ impl Script {
             responder: None,
             exec_offer: false,
             reserve_inline: false,
+            list_versions: true,
         }
     }
 
@@ -384,6 +388,9 @@ fn storage_hello(s: &Script) -> LocalHello {
         .with(Feature::PERMIT_SHA256);
     if s.policy_state {
         supported = supported.with(Feature::META_POLICY_STATE);
+    }
+    if s.policy_state && s.list_versions {
+        supported = supported.with(Feature::META_LIST_VERSIONS);
     }
     if s.exec_offer {
         supported = supported.with(Feature::EXEC_COMPLETE_CONTINUATION);
