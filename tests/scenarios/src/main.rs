@@ -644,11 +644,26 @@ fn main() -> ExitCode {
              nv-stx-scenarios run-host --plan <plan.json> --ssh-config <cfg> --host-alias <alias> [--out <dir>] [--publish]\n       \
              nv-stx-scenarios publish-bundle --name <bundle> <local-path>=<published-name> ...\n       \
              nv-stx-scenarios stage --ssh-config <cfg> --data-mount <m> --dir <m/.../nv-stx-stage-x> <local>=<name> ...\n       \
-             nv-stx-scenarios unstage --ssh-config <cfg> --data-mount <m> --dir <m/.../nv-stx-stage-x>"
+             nv-stx-scenarios unstage --ssh-config <cfg> --data-mount <m> --dir <m/.../nv-stx-stage-x>\n       \
+             nv-stx-scenarios identities plan|create|teardown ... (identities with no arguments for its usage)\n       \
+             nv-stx-scenarios probes run --config <file.toml>"
         );
         ExitCode::from(2)
     };
     let sub = args.get(1).map(String::as_str);
+    // WP-D1-09 tasks 2 and 3: library verbs, their output on stdout and stderr; the token is read from its 0600 file
+    if sub == Some("identities") || sub == Some("probes") {
+        let rest = args.get(2..).unwrap_or_default();
+        let (mut out, mut err) = (std::io::stdout().lock(), std::io::stderr().lock());
+        let code = if sub == Some("probes") {
+            nv_stx_scenarios::probes::cli(rest, &mut out, &mut err)
+        } else {
+            nv_stx_scenarios::identity::cli(rest, &mut out, &mut err, |endpoint, ca, token| {
+                nv_stx_scenarios::mgmt::HttpsClient::from_ca_file(endpoint.clone(), ca, token)
+            })
+        };
+        return ExitCode::from(code);
+    }
     if sub == Some("stage") || sub == Some("unstage") {
         let (Some(cfg), Some(mount), Some(dir)) = (
             arg(&args, "--ssh-config"),
