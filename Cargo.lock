@@ -2542,6 +2542,7 @@ dependencies = [
  "nv-stx-kms-proto",
  "nv-stx-locks",
  "nv-stx-net",
+ "nv-stx-telemetry",
  "nv-stx-types",
  "openraft",
  "redb",
@@ -2625,6 +2626,7 @@ version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
  "nv-stx-errors",
+ "nv-stx-telemetry",
  "nv-stx-types",
  "prost 0.14.4",
  "toml",
@@ -2637,6 +2639,7 @@ version = "0.1.0"
 dependencies = [
  "nv-stx-dcbor",
  "nv-stx-errors",
+ "nv-stx-telemetry",
  "nv-stx-types",
  "serde",
  "serde_json",
@@ -2936,6 +2939,7 @@ dependencies = [
  "crc32c",
  "nv-stx-buffer-seal",
  "nv-stx-format",
+ "nv-stx-telemetry",
  "nv-stx-types",
  "rustix",
 ]

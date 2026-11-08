@@ -130,6 +130,9 @@ impl fmt::Debug for Share {
     }
 }
 
+// SEAM-18 INV-TEL-07: an officer share has no telemetry form
+impl nv_stx_telemetry::scope::NeverEmit for Share {}
+
 /// Errors. None carries share or secret bytes; attributions carry only public x values.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -275,6 +278,9 @@ impl fmt::Debug for Combined {
             .finish()
     }
 }
+
+// SEAM-18 INV-TEL-07: the recombined secret has no telemetry form
+impl nv_stx_telemetry::scope::NeverEmit for Combined {}
 
 /// Every k-subset of `0..m` as index vectors (m ≤ 16, so at most C(16, 8) = 12870 subsets).
 fn subsets(m: usize, k: usize) -> Vec<Vec<usize>> {

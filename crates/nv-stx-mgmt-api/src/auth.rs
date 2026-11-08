@@ -80,6 +80,9 @@ impl fmt::Debug for Secret {
     }
 }
 
+// SEAM-18 INV-TEL-07: a management secret has no telemetry form
+impl nv_stx_telemetry::scope::NeverEmit for Secret {}
+
 /// `POST /local/v1/node/claim` request: exactly `admin` and `password` (SEAM-17 §3.10.5). A server must also refuse
 /// the JSON array form, which serde accepts for a struct: the contract takes one JSON object only.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

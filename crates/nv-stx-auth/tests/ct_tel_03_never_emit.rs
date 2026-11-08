@@ -5,6 +5,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)] // test code; clippy.toml's allow-in-tests covers only #[test] bodies
 
 use nv_stx_auth::capability::{CapKeyShare, SessionCapKey};
+use nv_stx_auth::local::SecretBytes;
+use nv_stx_auth::local::password::PhcString;
 use nv_stx_auth::node::bootstrap::IssuedClaimSecret;
 use nv_stx_auth::s3cred::{DerivedSigningKey, SECRET_LEN, SealedSecret};
 use nv_stx_auth::token::{IssuedToken, TokenKind, issue};
@@ -24,6 +26,8 @@ fn the_auth_secret_types_are_never_emit() {
     never_emit::<IssuedClaimSecret>();
     never_emit::<CapKeyShare>();
     never_emit::<SessionCapKey>();
+    never_emit::<SecretBytes>();
+    never_emit::<PhcString>();
 }
 
 /// DENY by construction: the secret bytes of each value never appear in its `Debug`. ALLOW: the non-secret parts the
@@ -76,4 +80,18 @@ fn no_secret_byte_reaches_a_debug_rendering() {
     let cap = SessionCapKey::new(77, k);
     assert!(debug_names_none_of(&cap, &k));
     assert!(format!("{cap:?}").contains("77"));
+
+    let pw = b"correct horse battery staple 42";
+    let secret = SecretBytes::new_password(pw).unwrap();
+    assert!(debug_names_none_of(&secret, pw));
+
+    // a stored Argon2id verifier: its Debug keeps the algorithm and parameters, never the salt or the hash
+    let (salt, hash) = (
+        "c2FsdHNhbHRzYWx0c2FsdA",
+        "aGFzaGhhc2hoYXNoaGFzaGhhc2hoYXNoaGFzaGhhc2g",
+    );
+    let phc = PhcString::from_stored(format!("$argon2id$v=19$m=65536,t=3,p=1${salt}${hash}"));
+    assert!(debug_names_none_of(&phc, salt.as_bytes()));
+    assert!(debug_names_none_of(&phc, hash.as_bytes()));
+    assert!(format!("{phc:?}").contains("argon2id"));
 }

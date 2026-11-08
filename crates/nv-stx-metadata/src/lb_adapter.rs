@@ -265,6 +265,9 @@ impl core::fmt::Debug for SigningKey {
     }
 }
 
+// SEAM-18 INV-TEL-07: kSigning is key material; it has no telemetry form
+impl nv_stx_telemetry::scope::NeverEmit for SigningKey {}
+
 /// The principal's membership state in the endpoint's namespace (SEAM-03 0.32 §3.16, `CredentialAnswer` wire field 9):
 /// the input of SEAM-14 §3.8 check 4. There is deliberately no `Default` and no "unspecified" variant: wire 0 (an
 /// absent field) is refused, never read as `Active`.
