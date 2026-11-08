@@ -715,7 +715,9 @@ pub fn m0_baseline() -> Vec<ResourceOwnershipRecord> {
                     rights: DelegatedRights::Observe,
                     active: true,
                 }],
-                qualification_eligible: true,
+                // §3.28: fsp01's clock has no time sync (LK `Unqualified`), and nothing on fsp01 is production
+                // qualification evidence; it agrees with tests/benchmarks/m0/platform/fsp01-registry.v0.json (CT-NVP-42)
+                qualification_eligible: false,
             }]
         })
         .unwrap_or_default()

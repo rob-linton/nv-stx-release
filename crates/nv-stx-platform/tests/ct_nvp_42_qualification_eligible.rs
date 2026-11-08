@@ -4,14 +4,62 @@
 //!
 //! Oracles: the committed fsp01 row `schemas/records/nvp/fixtures/platform-matrix-row/v1/dev-bf3-b3220-doca3.5.json`
 //! (written by `tools/fixture-ref/nvp_matrix_row.py`, not by this crate), and the §3.28 table's NVMe-oF row
-//! (external owner `0x8000`, `Use` to nv-stx, `qualification_eligible = false`), hand-copied below.
-#![allow(clippy::unwrap_used, clippy::expect_used)]
+//! (external owner `0x8000`, `Use` to nv-stx, `qualification_eligible = false`), hand-copied below; for the baseline,
+//! the committed fsp01 registry `tests/benchmarks/m0/platform/fsp01-registry.v0.json` (WP-M0-04 task 1).
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use nv_stx_platform::matrix::{ApprovalRecord, PlatformMatrixRow, QualificationClass, RowStatus};
 use nv_stx_platform::ownership::{
     DelegatedRights, Delegation, OwnerId, OwnershipState, PlatformResourceKind, Registry,
-    ResourceId, ResourceOwnershipRecord,
+    ResourceId, ResourceOwnershipRecord, m0_baseline,
 };
+
+/// Every record of `m0_baseline()` has exactly one counterpart in the committed fsp01 registry (same kind, and the
+/// selector's resource part after the kind prefix equals the record's resource), and the two agree on
+/// `qualification_eligible`.
+#[test]
+fn ct_nvp_42_the_m0_baseline_agrees_with_the_fsp01_registry() {
+    let p = format!(
+        "{}/../../tests/benchmarks/m0/platform/fsp01-registry.v0.json",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let oracle: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap();
+    let oracle = oracle["records"].as_array().unwrap();
+    let baseline = m0_baseline();
+    assert!(
+        !baseline.is_empty(),
+        "the baseline holds records to compare"
+    );
+    for r in &baseline {
+        let kind = format!("{:?}", r.kind);
+        let matches: Vec<&serde_json::Value> = oracle
+            .iter()
+            .filter(|o| {
+                o["kind"].as_str() == Some(kind.as_str())
+                    && o["selector"]
+                        .as_str()
+                        .and_then(|s| s.split_once('/'))
+                        .is_some_and(|(_, res)| res == r.resource.as_str())
+            })
+            .collect();
+        assert_eq!(
+            matches.len(),
+            1,
+            "{kind} {}: one fsp01 registry record",
+            r.resource.as_str()
+        );
+        let want = matches[0]["qualification_eligible"]
+            .as_bool()
+            .unwrap_or_else(|| panic!("{kind}: qualification_eligible is a bool in the oracle"));
+        assert_eq!(
+            r.qualification_eligible,
+            want,
+            "{kind} {}: qualification_eligible",
+            r.resource.as_str()
+        );
+    }
+}
 
 const DISK: PlatformResourceKind = PlatformResourceKind::WritableDisk;
 
