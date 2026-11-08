@@ -1280,6 +1280,13 @@ agent unit's service state, read over its existing operator session, and on a co
 }
 ```
 
+[PROPOSED] (#1387, lane nv-stx3) API-B04's member of `features` follows the hosted CP-023 provider (role
+`product_admin`; `host_facts` from the supervisor's `ProviderState`). When CP-023 is not hosted the member is
+`unavailable` with `feature_not_installed`. When it is hosted but down, the member is `unavailable` with
+`provider_unavailable`, `missing` names `product_admin`, and it is never reported as served or not installed. When
+it is running, the member has the row's own state, `planned` (API-B04 has no rows yet), with no `code` and no
+`missing`.
+
 [PROPOSED] When a single-card development profile is active, `profile.single_node_development` lists the
 limitations from MVP §3 L232 as stable codes: `no_node_failure_tolerance`, `no_independent_successor`,
 `single_publisher`, `no_production_durability`, `direct_ingress_without_haproxy`; and, on fsp01,
@@ -1605,7 +1612,7 @@ pub struct UploadSession {
 
 | Step | Request | Rule [PROPOSED unless tagged] |
 |---|---|---|
-| Reserve | `POST .../uploads` + `Idempotency-Key`; body `UploadReservation` | The permission action and channel group depend on `artifact_kind` (table below); `total_size` ≤ 2 GiB (§3.27); reserved bytes count against the staging budget at reservation time |
+| Reserve | `POST .../uploads` + `Idempotency-Key`; body `UploadReservation` | The permission action and channel group depend on `artifact_kind` (table below); `total_size` ≤ 2 GiB (§3.27); reserved bytes count against the staging budget at reservation time. Refusals as built (#1405): a single `total_size` above the whole effective staging budget can never fit and is 413 `ERR_LIMIT_EXCEEDED`. An aggregate refusal is the transient `ERR_RESERVE_EXHAUSTED` (kind `resource_exhausted`, retry `after_change`) at its registry status. It covers the sum of open and completing reservations plus this one exceeding the budget, and the host already holding 32 sessions. Either refusal journals and creates nothing. Reconciling this with SEAM-19 §6 `DEP_STAGING_BUDGET_EXHAUSTED` is owed until SEAM-19 classifies that code |
 | Chunk | `PUT .../uploads/{upload_id}/chunks/{offset}`; headers `Content-Length`, `nv-stx-chunk-sha256: <hex>` | `offset + len ≤ total_size`; `len ≤ max_chunk_bytes`; digest checked before the range is recorded; identical overlapping bytes → 200 (idempotent); different bytes → 409 kind `state_conflict` (`MGT_UPLOAD_RANGE_CONFLICT`); at most 4 concurrent chunk writes per session |
 | Inspect | `GET .../uploads/{upload_id}` | Returns `received` ranges so a client resumes by digest and offset [ARCH] (MVP §15 L1033) |
 | Complete | `POST .../uploads/{upload_id}/complete` + `Idempotency-Key` | 202 + operation; requires full coverage; verifies whole-artifact digest, then layout/extraction safety, target/ABI, signatures/provenance under the current mode policy [ARCH] (DIST §4 L117-L121); result is a `StagedArtifact` record, nothing is installed |

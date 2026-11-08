@@ -2239,6 +2239,16 @@ the independent encoder `tools/fixture-ref/nvpv_ref.py` (CT-EXT-89). Until a fam
   (a data-service-hosted handler's `nvpv` and `mgmt`, OD-EXT-27) is refused today; adopting a named one of several is
   a later SDK function. Tests: CT-EXT-99. [PROPOSED] (1.0; XO ruling (i) of 8 November 2026; #1364)
 
+  The CP-023 provider's `main` (#1387) runs in a fixed order:
+  1. It adopts the `nvpv` listener first. A refusal exits 69 with `EXT_PROVIDER_UNAVAILABLE` on stderr.
+  2. It reads its environment (`ProviderConfig::from_env`). A bad value exits 78, naming the variable and never the
+     value.
+  3. It serves `nvpv/1` on the listener.
+
+  Exit 69 here means that activation was refused (`EXT_PROVIDER_UNAVAILABLE`), not SEAM-19 §3.5's "platform
+  unsupported". The provider takes only that status's never-restarted class from SEAM-19 INV-DEP-30
+  (`nv_stx_runtime::exit::UNAVAILABLE`, in `NEVER_RESTARTED`).
+
 A provider process reaches other services only with its own admitted service identity through their
 existing APIs (for example the CP-019 broker endpoint of SEAM-03); it never receives TiKV credentials,
 root keys or the management host's credentials [ARCH] (MVP §6 L387; CPD §1 L53).
