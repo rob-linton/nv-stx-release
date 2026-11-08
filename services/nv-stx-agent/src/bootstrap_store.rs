@@ -148,10 +148,21 @@ pub(crate) struct AuditRecords {
     pub(crate) files_opened: usize,
 }
 
-/// A test-only hook run between the lock release and the archive read of [`JournalBootstrapStore::audit_records`],
-/// with the attempt number (0, then 1 on the retry).
+/// A test-only hook of [`JournalBootstrapStore::audit_records`], run with the attempt number (0, then 1 on the retry)
+/// at each [`AuditReadPoint`] of an attempt.
 #[cfg(test)]
-pub(crate) type AuditReadHook = Box<dyn FnMut(u8) + Send>;
+pub(crate) type AuditReadHook = Box<dyn FnMut(u8, AuditReadPoint) + Send>;
+
+/// Where an attempt of [`JournalBootstrapStore::audit_records`] runs its test hook.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AuditReadPoint {
+    /// After the first lock window is released, before any `audit-` file is opened.
+    BeforeRead,
+    /// Inside the archive read, right after its first archived frame: a parked hook here holds the read mid-file, so
+    /// a writer that completes meanwhile proves the read holds no store lock while it reads the history.
+    MidRead,
+}
 
 /// A journal refusal as this store answers it.
 fn persist_error(e: &PersistError) -> StoreError {
@@ -350,12 +361,21 @@ impl JournalBootstrapStore {
         })
     }
 
-    /// Installs (or with `None` removes) the hook [`Self::audit_records`] runs between its lock release and its archive
-    /// read.
+    /// Installs (or with `None` removes) the hook [`Self::audit_records`] runs at each [`AuditReadPoint`] of an attempt.
     #[cfg(test)]
     pub(crate) fn set_audit_read_hook(&self, hook: Option<AuditReadHook>) {
         if let Ok(mut h) = self.audit_read_hook.lock() {
             *h = hook;
+        }
+    }
+
+    /// Runs the installed hook, if any, for `attempt` at `point`. Only the hook's own mutex is held, never a store lock.
+    #[cfg(test)]
+    fn run_audit_read_hook(&self, attempt: u8, point: AuditReadPoint) {
+        if let Ok(mut h) = self.audit_read_hook.lock()
+            && let Some(f) = h.as_mut()
+        {
+            f(attempt, point);
         }
     }
 
@@ -420,14 +440,12 @@ impl JournalBootstrapStore {
                 Ok((live, j.audit_window(after)))
             })?;
             #[cfg(test)]
-            if let Ok(mut h) = self.audit_read_hook.lock()
-                && let Some(f) = h.as_mut()
-            {
-                f(attempt);
-            }
+            self.run_audit_read_hook(attempt, AuditReadPoint::BeforeRead);
             // outside the locks: only the listed files, in seq order, until `limit` archived records are collected
             let mut frames = window.frames();
             let mut archived = Vec::new();
+            #[cfg(test)]
+            let mut mid_read_hooked = false;
             let read = loop {
                 if archived.len() >= limit {
                     break Ok(());
@@ -435,6 +453,11 @@ impl JournalBootstrapStore {
                 match frames.next() {
                     None => break Ok(()),
                     Some(Ok(f)) => {
+                        #[cfg(test)]
+                        if !mid_read_hooked {
+                            mid_read_hooked = true;
+                            self.run_audit_read_hook(attempt, AuditReadPoint::MidRead);
+                        }
                         if f.record_type == AUDIT_RECORD && above(f.seq) {
                             archived.push((f.seq, f.payload));
                         }
@@ -1103,9 +1126,11 @@ mod tests {
         }
     }
 
-    /// #1310 MED-1 (a): a list parked between its lock release and its archive read blocks no writer: an audit append
-    /// through the same store completes while it is parked, and a compaction meanwhile changes the `audit-` list, so
-    /// the list reads again once and its page equals a fresh read's.
+    /// #1310 MED-1 (a): a list parked IN THE MIDDLE of its archive read (after its first archived frame, an `audit-`
+    /// file open) blocks no writer: an audit append through the same store completes while it is parked, and a
+    /// compaction meanwhile changes the `audit-` list, so the list reads again once and its page equals a fresh read's.
+    /// A read that held the state or journal lock across the archive read would hold it here, and the append would
+    /// time out (the review's mutant of #1310's follow-up: the read loop moved into `with()`).
     #[test]
     fn a_writer_is_not_blocked_by_a_parked_audit_list() {
         use std::sync::mpsc;
@@ -1116,11 +1141,14 @@ mod tests {
         let (go_tx, go_rx) = mpsc::channel::<()>();
         let attempts = Arc::new(Mutex::new(Vec::new()));
         let seen = Arc::clone(&attempts);
-        h.set_audit_read_hook(Some(Box::new(move |a| {
-            seen.lock().unwrap().push(a);
-            if a == 0 {
-                parked_tx.send(()).unwrap();
-                go_rx.recv().unwrap();
+        h.set_audit_read_hook(Some(Box::new(move |a, point| match point {
+            AuditReadPoint::BeforeRead => seen.lock().unwrap().push(a),
+            AuditReadPoint::MidRead => {
+                if a == 0 {
+                    parked_tx.send(()).unwrap();
+                    // a dropped sender (the test failed) releases the park
+                    let _ = go_rx.recv();
+                }
             }
         })));
         let lister = {
@@ -1165,7 +1193,10 @@ mod tests {
         let moved = last.with_extension("moved");
         let seen = Arc::new(Mutex::new(Vec::new()));
         let (s, a, b) = (Arc::clone(&seen), last.clone(), moved.clone());
-        h.set_audit_read_hook(Some(Box::new(move |n| {
+        h.set_audit_read_hook(Some(Box::new(move |n, point| {
+            if point != AuditReadPoint::BeforeRead {
+                return;
+            }
             s.lock().unwrap().push(n);
             if n == 0 {
                 fs::rename(&a, &b).unwrap();
@@ -1176,8 +1207,8 @@ mod tests {
         assert_eq!(h.audit_records(None, 100), Ok(all.clone()));
         assert_eq!(*seen.lock().unwrap(), vec![0, 1]);
         let (a, b) = (last.clone(), moved.clone());
-        h.set_audit_read_hook(Some(Box::new(move |n| {
-            if n == 0 {
+        h.set_audit_read_hook(Some(Box::new(move |n, point| {
+            if n == 0 && point == AuditReadPoint::BeforeRead {
                 fs::rename(&a, &b).unwrap();
             }
         })));
