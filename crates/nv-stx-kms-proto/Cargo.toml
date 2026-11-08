@@ -13,6 +13,8 @@ nv-stx-types = { workspace = true }
 nv-stx-errors = { workspace = true }
 # nvkms/1 protobuf bodies (schemas/rpc/kms/v1/*.proto, SEAM-15 §3.12.3): prost derive only, no build script
 prost = { workspace = true }
+# decode source whose owner is wiped on drop, so prost's `copy_to_bytes` makes no unwiped copy of a key (INV-KEY-12)
+bytes = { workspace = true }
 # SECRET_BODY frames and lease material are wiped on drop (SEAM-15 §3.12.3, INV-KEY-12)
 zeroize = { workspace = true }
 

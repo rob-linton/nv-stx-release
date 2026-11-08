@@ -192,7 +192,7 @@ pub trait Body: prost::Message + Default {
     fn decode_body(body: &[u8]) -> Result<Self, FrameError> {
         scan(body, Self::REPEATED)?;
         Self::scan_nested(body)?;
-        let msg = Self::decode(body).map_err(|_| FrameError::Undecodable)?;
+        let msg = Self::decode(wiped_source(body)).map_err(|_| FrameError::Undecodable)?;
         // SEAM-15 INV-KEY-25: a body that does not re-encode to the same bytes (an unknown field, a repeated
         // singular field, an explicit default) is refused, never silently normalised.
         if encode_wiped(&msg)?.as_slice() != body {
@@ -201,6 +201,26 @@ pub trait Body: prost::Message + Default {
         msg.check()?;
         Ok(msg)
     }
+}
+
+/// The owner of a decode source: wiped when the last `Bytes` view of it is dropped.
+struct WipedOwner(Zeroizing<Vec<u8>>);
+
+impl AsRef<[u8]> for WipedOwner {
+    fn as_ref(&self) -> &[u8] {
+        self.0.as_slice()
+    }
+}
+
+/// The decode source for a body. prost decodes a `bytes` field through `Buf::copy_to_bytes`, which for a plain
+/// `&[u8]` copies into a temporary buffer that is freed unwiped. On a `Bytes` it is a zero-copy view, so the only
+/// copies of a working key are this owner (wiped when the decode's views drop) and the field's own `Vec`, which
+/// `material::Kind` wipes on drop.
+fn wiped_source(body: &[u8]) -> bytes::Bytes {
+    // SEAM-15 INV-KEY-12: no intermediate decode buffer of a secret body is released unwiped (§3.12.3).
+    let mut owned = Zeroizing::new(Vec::with_capacity(body.len()));
+    owned.extend_from_slice(body);
+    bytes::Bytes::from_owner(WipedOwner(owned))
 }
 
 /// Encodes into a buffer sized up front (so it never reallocates and leaves no unwiped copy) and wiped on drop.
