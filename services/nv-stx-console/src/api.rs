@@ -508,6 +508,15 @@ async fn route<S: AsyncRead + Unpin>(
             Err(_) => return Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None),
         }
     }
+    // WP-D1-04: every D/… route answers only its session's creator; anyone else, and an unknown session, is the
+    // concealed 404 before any handler runs (nothing read, nothing written)
+    if let Some(ds) = dev::session_of(&head.target) {
+        match dev::owned_by(console, ds, &session) {
+            Ok(true) => {}
+            Ok(false) => return Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None),
+            Err(_) => return Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None),
+        }
+    }
     let device = head
         .target
         .strip_prefix(enroll::REGISTERED_DEVICES_PATH)
@@ -649,7 +658,7 @@ async fn route<S: AsyncRead + Unpin>(
         ("GET", _) if device.is_some() => enroll::device(device.unwrap_or_default(), console),
         // the PDK role's /dev/v1 sessions (SEAM-17 §3.18.5), console session only
         ("POST", dev::DEV_SESSIONS_PATH) => dev::create(&body, &session, console).await,
-        ("GET", dev::DEV_SESSIONS_PATH) => dev::list(console),
+        ("GET", dev::DEV_SESSIONS_PATH) => dev::list(&session, console),
         ("GET", _) if dev_session.is_some() => dev::get(dev_session.unwrap_or_default(), console),
         // WP-D1-04: D/stop, the session's creator only
         ("POST", _) if dev_stop.is_some() => {

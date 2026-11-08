@@ -270,15 +270,43 @@ pub(crate) async fn create(
     }
 }
 
-/// `GET /dev/v1/sessions`.
-pub(crate) fn list(console: &Console) -> Answer {
+/// The session a `/dev/v1/sessions/{ds}…` target names (the segment after the collection, up to the next `/` or
+/// `?`), or `None` for the collection itself and anything else.
+pub(crate) fn session_of(target: &str) -> Option<&str> {
+    let rest = target.strip_prefix(DEV_SESSIONS_PATH)?.strip_prefix('/')?;
+    rest.get(..rest.find(['/', '?']).unwrap_or(rest.len()))
+}
+
+/// The owner rule of every `D/…` route (WP-D1-04; XO, 8 November 2026; nv-stx3's T6b ruling for `D/start`): whether
+/// the session `ds` exists and `caller` created it. The router answers anything else with the concealed 404 before
+/// any handler runs, so another principal's session is indistinguishable from none and nothing is written.
+///
+/// # Errors
+/// The store's lock is poisoned.
+pub(crate) fn owned_by(
+    console: &Console,
+    ds: &str,
+    caller: &VerifiedSession,
+) -> Result<bool, nv_stx_auth::local::StoreError> {
+    let caller = caller.principal_id.to_text();
+    console
+        .store
+        .read(|e| e.session(ds).is_some_and(|x| x.created_by == caller))
+}
+
+/// `GET /dev/v1/sessions`: the caller's own sessions only.
+pub(crate) fn list(session: &VerifiedSession, console: &Console) -> Answer {
     if !pdk(console) {
         return Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None);
     }
-    match console
-        .store
-        .read(|e| e.sessions.iter().map(view).collect::<Vec<_>>())
-    {
+    let caller = session.principal_id.to_text();
+    match console.store.read(|e| {
+        e.sessions
+            .iter()
+            .filter(|x| x.created_by == caller)
+            .map(view)
+            .collect::<Vec<_>>()
+    }) {
         Ok(items) => json(200, &Items { items }),
         Err(_) => Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None),
     }
