@@ -104,6 +104,8 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      console devices show <node_id>   (--authority console)\n          \
      console devices revoke <node_id> [--reason <text>]   (--authority console)\n          \
      console devices remove <node_id>   (--authority console)\n          \
+     console devices desired-state show <node_id>   (--authority console)\n          \
+     console devices desired-state set <node_id> --file <json> --if-match <revision>   (--authority console)\n          \
      console authorizations list [--user-code <code>]   (--authority console)\n          \
      console authorizations approve <user_code> --fingerprint nvfp1:... [--actions <a,b>] [--reason <text>]   (--authority console)\n          \
      console authorizations deny <user_code> [--reason <text>]   (--authority console)\n          \
