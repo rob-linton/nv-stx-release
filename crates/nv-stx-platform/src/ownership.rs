@@ -4,7 +4,10 @@
 //! - the generic kinds only (`WritableDisk`, `StorageController`, `ClockServo`, SEAM-26's generic-host table);
 //! - [`Registry`], a pure state machine over [`ResourceOwnershipRecord`]s: assignment (a second owner of an assigned
 //!   resource is a conflict, §3.9 row 1), delegation by the owner only (nv-stx never self-delegates), and a record
-//!   generation that moves on every change;
+//!   generation that moves on every change; and the §3.5/§3.7 transitions: revocation (`Active` → `Revoking`, then
+//!   `Revoked` only on the delegate's release with DMA fenced), release (`Assigned` → `Releasing` → `Unassigned`),
+//!   transfer (`Releasing` → `Assigned` to a new owner, one generation step, only once every delegation is released)
+//!   and dispute (`Disputed`, cleared only by an administrator who names the owner and records the competitor fenced);
 //! - [`OwnershipGuard`] and [`RegistryGuard`]: `check` gives an [`OwnershipProof`] only when the record is
 //!   `Assigned` and the actor is its owner or holds an active delegation whose rights cover the action (§3.8);
 //!   `revalidate` refuses a proof whose record moved since (`Stale`). No nv-stx actor may `Configure` a clock servo
@@ -96,12 +99,25 @@ pub enum DelegatedRights {
     Own,
 }
 
-/// One delegation of a record's owner to another owner (§3.5); only `active` ones count.
+/// One delegation of a record's owner to another owner (§3.5); only `active` ones count. The §3.5 delegation states
+/// map onto it: `Active` is `active`, `Revoking` is a listed delegation with `active == false` (revoked by the owner,
+/// the delegate still draining), and `Revoked` is terminal: the delegation leaves the record when the delegate reports
+/// its release ([`Registry::release_delegation`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Delegation {
     pub delegate: OwnerId,
     pub rights: DelegatedRights,
     pub active: bool,
+}
+
+/// What lets a transfer take the resource from its old owner (§3.7, INV-NVP-01): the old owner confirmed its release,
+/// or an administrator recorded the old owner removed and fenced. A transfer names one; there is no other way.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransferBasis {
+    /// The old owner confirmed the release.
+    ReleaseConfirmed,
+    /// An administrator recorded the old owner removed and fenced.
+    OldOwnerFenced,
 }
 
 /// One resource's ownership (the §3.5 record's generic subset).
@@ -164,8 +180,11 @@ pub enum NvpError {
     /// The record moved since the proof (`NVP_OWNERSHIP_STALE`).
     Stale,
     /// A second owner for an assigned resource, or a delegation by someone other than the owner
-    /// (`NVP_OWNERSHIP_CONFLICT`).
+    /// (`NVP_OWNERSHIP_CONFLICT`). Also: a transition the record's state does not allow (a transfer outside
+    /// `Releasing`, a release with a delegation outstanding), and a delegate's release without DMA fencing (INV-NVP-45).
     Conflict,
+    /// The record is `Disputed`: only an administrator's resolution moves it (`NVP_OWNERSHIP_DISPUTED`, §3.9).
+    Disputed,
     /// A malformed resource identifier.
     InvalidResource,
 }
@@ -260,6 +279,8 @@ impl Registry {
                 r.generation = r.generation.saturating_add(1);
                 true
             }
+            Some(r) if r.state == OwnershipState::Disputed => return Err(NvpError::Disputed),
+            // SEAM-26 INV-NVP-01: one owner per resource; a second assignment changes nothing (§3.9 row 1)
             Some(_) => return Err(NvpError::Conflict),
             None => {
                 self.records.insert(
@@ -287,7 +308,7 @@ impl Registry {
     ///
     /// # Errors
     /// [`NvpError::NotDelegated`] with no assigned record; [`NvpError::Conflict`] when `granted_by` is not the owner
-    /// (nv-stx never self-delegates) or delegates to itself.
+    /// (nv-stx never self-delegates) or delegates to itself, or while `delegate`'s earlier delegation is `Revoking`.
     pub fn delegate(
         &mut self,
         kind: PlatformResourceKind,
@@ -304,6 +325,13 @@ impl Registry {
         if r.owner != granted_by || delegate == granted_by || delegate == OwnerId::NONE {
             return Err(NvpError::Conflict);
         }
+        // SEAM-26 INV-NVP-45: a Revoking delegation leaves only on its fenced release, never by being replaced
+        if r.delegations
+            .iter()
+            .any(|d| d.delegate == delegate && !d.active)
+        {
+            return Err(NvpError::Conflict);
+        }
         r.delegations.retain(|d| d.delegate != delegate);
         r.delegations.push(Delegation {
             delegate,
@@ -312,6 +340,215 @@ impl Registry {
         });
         r.generation = r.generation.saturating_add(1);
         self.generation = self.generation.saturating_add(1);
+        Ok(())
+    }
+
+    /// The record of `(kind, resource)` for a transition.
+    fn record_mut(
+        &mut self,
+        kind: PlatformResourceKind,
+        resource: &ResourceId,
+    ) -> Result<&mut ResourceOwnershipRecord, NvpError> {
+        self.records
+            .get_mut(&(kind, resource.clone()))
+            .ok_or(NvpError::NotDelegated)
+    }
+
+    /// One successful transition: the record's generation and the registry's move together.
+    fn bump(&mut self, kind: PlatformResourceKind, resource: &ResourceId) {
+        if let Some(r) = self.records.get_mut(&(kind, resource.clone())) {
+            r.generation = r.generation.saturating_add(1);
+        }
+        self.generation = self.generation.saturating_add(1);
+    }
+
+    /// The owner `granted_by` revokes its delegation to `delegate` on `(kind, resource)`: the delegation goes
+    /// `Revoking`, so it no longer counts for the guard, and stays listed until the delegate reports its release
+    /// ([`Self::release_delegation`]).
+    ///
+    /// # Errors
+    /// [`NvpError::NotDelegated`] with no record or no active delegation to `delegate`; [`NvpError::Conflict`] when
+    /// `granted_by` is not the record's owner.
+    pub fn revoke(
+        &mut self,
+        kind: PlatformResourceKind,
+        resource: &ResourceId,
+        granted_by: OwnerId,
+        delegate: OwnerId,
+    ) -> Result<(), NvpError> {
+        let r = self.record_mut(kind, resource)?;
+        // only the record's owner grants or revokes a delegation (SEAM-26 §3.7)
+        if r.owner != granted_by || granted_by == OwnerId::NONE {
+            return Err(NvpError::Conflict);
+        }
+        let d = r
+            .delegations
+            .iter_mut()
+            .find(|d| d.active && d.delegate == delegate)
+            .ok_or(NvpError::NotDelegated)?;
+        d.active = false;
+        self.bump(kind, resource);
+        Ok(())
+    }
+
+    /// The delegate reports the release of its `Revoking` delegation (SEAM-26 `OwnershipRelease`): its use ended, its
+    /// handles are closed and the physical DMA fence passed. The delegation becomes `Revoked` and leaves the record.
+    ///
+    /// # Errors
+    /// [`NvpError::Conflict`] when `dma_fenced` is false; [`NvpError::NotDelegated`] with no record or no `Revoking`
+    /// delegation to `delegate`.
+    pub fn release_delegation(
+        &mut self,
+        kind: PlatformResourceKind,
+        resource: &ResourceId,
+        delegate: OwnerId,
+        dma_fenced: bool,
+    ) -> Result<(), NvpError> {
+        // SEAM-26 INV-NVP-45: a delegation is Revoked only on a release with dma_fenced; a stopped process is not one
+        if !dma_fenced {
+            return Err(NvpError::Conflict);
+        }
+        let r = self.record_mut(kind, resource)?;
+        let i = r
+            .delegations
+            .iter()
+            .position(|d| !d.active && d.delegate == delegate)
+            .ok_or(NvpError::NotDelegated)?;
+        r.delegations.remove(i);
+        self.bump(kind, resource);
+        Ok(())
+    }
+
+    /// An administrator of the owner `by` requests the release or transfer of `(kind, resource)`: `Assigned` →
+    /// `Releasing`. Nothing new is granted while the record is `Releasing` (§3.5).
+    ///
+    /// # Errors
+    /// [`NvpError::NotDelegated`] with no record; [`NvpError::Disputed`] for a disputed record;
+    /// [`NvpError::Conflict`] when the record is not `Assigned` or `by` is not its owner.
+    pub fn begin_release(
+        &mut self,
+        kind: PlatformResourceKind,
+        resource: &ResourceId,
+        by: OwnerId,
+    ) -> Result<(), NvpError> {
+        let r = self.record_mut(kind, resource)?;
+        if r.state == OwnershipState::Disputed {
+            return Err(NvpError::Disputed);
+        }
+        if r.state != OwnershipState::Assigned || r.owner != by {
+            return Err(NvpError::Conflict);
+        }
+        r.state = OwnershipState::Releasing;
+        self.bump(kind, resource);
+        Ok(())
+    }
+
+    /// The owner `by` confirms its release once every delegation is `Revoked`: `Releasing` → `Unassigned`, with no
+    /// owner.
+    ///
+    /// # Errors
+    /// [`NvpError::NotDelegated`] with no record; [`NvpError::Conflict`] when the record is not `Releasing`, `by` is
+    /// not its owner, or a delegation is still listed.
+    pub fn finish_release(
+        &mut self,
+        kind: PlatformResourceKind,
+        resource: &ResourceId,
+        by: OwnerId,
+    ) -> Result<(), NvpError> {
+        let r = self.record_mut(kind, resource)?;
+        if r.state != OwnershipState::Releasing || r.owner != by || !r.delegations.is_empty() {
+            return Err(NvpError::Conflict);
+        }
+        r.state = OwnershipState::Unassigned;
+        r.owner = OwnerId::NONE;
+        self.bump(kind, resource);
+        Ok(())
+    }
+
+    /// Transfers `(kind, resource)` from its `Releasing` owner to `to` in one generation step (§3.5 `Releasing` →
+    /// `Assigned`), once every delegation is `Revoked`, on the stated `basis`.
+    ///
+    /// # Errors
+    /// [`NvpError::NotDelegated`] with no record; [`NvpError::Disputed`] for a disputed record;
+    /// [`NvpError::Conflict`] when the record is not `Releasing`, a delegation is still listed, or `to` is
+    /// [`OwnerId::NONE`] or the old owner.
+    pub fn transfer(
+        &mut self,
+        kind: PlatformResourceKind,
+        resource: &ResourceId,
+        to: OwnerId,
+        basis: TransferBasis,
+    ) -> Result<(), NvpError> {
+        // SEAM-26 INV-NVP-01: a transfer follows the old owner's confirmed release or its recorded fencing, and the
+        // caller must say which; the record's state and its empty delegation set are what this function checks
+        match basis {
+            TransferBasis::ReleaseConfirmed | TransferBasis::OldOwnerFenced => {}
+        }
+        let r = self.record_mut(kind, resource)?;
+        if r.state == OwnershipState::Disputed {
+            return Err(NvpError::Disputed);
+        }
+        if r.state != OwnershipState::Releasing
+            || !r.delegations.is_empty()
+            || to == OwnerId::NONE
+            || to == r.owner
+        {
+            return Err(NvpError::Conflict);
+        }
+        r.owner = to;
+        r.state = OwnershipState::Assigned;
+        self.bump(kind, resource);
+        Ok(())
+    }
+
+    /// Marks an `Assigned` record `Disputed` (§3.9 rows 4 and 5: a foreign controller task, or a change no tracked
+    /// owner explains). Its owner and delegations stay recorded, and the guard grants nothing on it until an
+    /// administrator resolves it. Disputing a disputed record changes nothing.
+    ///
+    /// # Errors
+    /// [`NvpError::NotDelegated`] with no record; [`NvpError::Conflict`] for any state but `Assigned` and `Disputed`.
+    pub fn dispute(
+        &mut self,
+        kind: PlatformResourceKind,
+        resource: &ResourceId,
+    ) -> Result<(), NvpError> {
+        let r = self.record_mut(kind, resource)?;
+        match r.state {
+            OwnershipState::Disputed => return Ok(()),
+            OwnershipState::Assigned => r.state = OwnershipState::Disputed,
+            _ => return Err(NvpError::Conflict),
+        }
+        self.bump(kind, resource);
+        Ok(())
+    }
+
+    /// An administrator resolves a dispute: names the owner and records the competitor removed or fenced (§3.9). The
+    /// record goes `Assigned` to `owner`. Naming a different owner is a transfer, so every delegation must be released
+    /// first.
+    ///
+    /// # Errors
+    /// [`NvpError::NotDelegated`] with no record; [`NvpError::Conflict`] when the record is not `Disputed`, the
+    /// competitor is not recorded fenced, `owner` is [`OwnerId::NONE`], or a new owner is named while a delegation is
+    /// still listed.
+    pub fn resolve_dispute(
+        &mut self,
+        kind: PlatformResourceKind,
+        resource: &ResourceId,
+        owner: OwnerId,
+        competitor_fenced: bool,
+    ) -> Result<(), NvpError> {
+        let r = self.record_mut(kind, resource)?;
+        // SEAM-26 INV-NVP-04: only an administrator clears Disputed, with the competitor removed or fenced
+        if r.state != OwnershipState::Disputed
+            || !competitor_fenced
+            || owner == OwnerId::NONE
+            || (owner != r.owner && !r.delegations.is_empty())
+        {
+            return Err(NvpError::Conflict);
+        }
+        r.owner = owner;
+        r.state = OwnershipState::Assigned;
+        self.bump(kind, resource);
         Ok(())
     }
 }
