@@ -1,0 +1,128 @@
+//! DOCA known-answer probe (WP-M0-09 task 2, MASTER_PLAN S0.9; SEAM-10 §9 M0): test tooling, not a product binary.
+//!
+//! Usage: doca-kat SHIM.so VENDOR_PINS.toml --device NAME --delegation FILE [--ec CP012.txt] [--lz4 CP010.txt]
+//!                [--rounds N]
+//!
+//! Prints one JSON line per KAT outcome (`kat::Outcome`) and a final `{"kind":"summary",...}` line on stdout. The
+//! delegation gate (`kat::Delegation::admits`) runs before the shim is loaded: without a delegation naming `--device`
+//! nothing is opened (exit 3). The null backend (`nvstx_null0`) is the off-card positive control and is labelled
+//! `simulated: true`; on fsp01 the labels are "BF3 development", a runtime observation (SEAM-10 INV-FFI-28).
+//! Exit 0 when every EC case encodes and recovers to its known answer and every accepted, non-negative LZ4 vector
+//! matches; exit 1 otherwise. A refused LZ4 form is recorded, not a failure (OD-FFI-15 is the question); a negative
+//! that decodes to the plaintext is a failure.
+
+mod kat;
+
+use std::error::Error;
+use std::io::Write as _;
+
+use nv_stx_nvidia::{
+    AdmittedArtifact, ContextConfig, NativeContext, NodeMode, ShimLibrary, SignatureState,
+};
+
+fn sha256(bytes: &[u8]) -> [u8; 32] {
+    let d = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, bytes);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(d.as_ref());
+    out
+}
+
+fn opt<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
+    args.iter()
+        .position(|a| a == name)
+        .and_then(|i| args.get(i + 1))
+        .map(String::as_str)
+}
+
+fn main() -> Result<std::process::ExitCode, Box<dyn Error>> {
+    let args: Vec<String> = std::env::args().collect();
+    let usage = "usage: doca-kat SHIM.so VENDOR_PINS.toml --device NAME --delegation FILE [--ec FILE] [--lz4 FILE] [--rounds N]";
+    if args.len() < 3 {
+        return Err(usage.into());
+    }
+    let device = opt(&args, "--device").ok_or(usage)?;
+    let delegation: kat::Delegation =
+        serde_json::from_slice(&std::fs::read(opt(&args, "--delegation").ok_or(usage)?)?)?;
+    if let Err(why) = delegation.admits(device) {
+        tracing::warn!(device, reason = %why, "doca-kat: NOT_AVAILABLE, no engine opened");
+        return Ok(std::process::ExitCode::from(3));
+    }
+    let rounds: u32 = opt(&args, "--rounds").map_or(Ok(5000), str::parse)?;
+    let ec = match opt(&args, "--ec") {
+        Some(p) => Some(kat::ec_cases(&std::fs::read_to_string(p)?)?),
+        None => None,
+    };
+    let lz4 = match opt(&args, "--lz4") {
+        Some(p) => Some(kat::lz4_vectors(&std::fs::read_to_string(p)?)?),
+        None => None,
+    };
+
+    let shim = std::path::PathBuf::from(&args[1]);
+    let artifact = AdmittedArtifact {
+        sha256: sha256(&std::fs::read(&shim)?),
+        path: shim,
+        signature: SignatureState::UnsignedDevelopment,
+        vendor_pins_digest: sha256(&std::fs::read(&args[2])?),
+    };
+    let lib =
+        ShimLibrary::load(&artifact, NodeMode::Development).map_err(|e| format!("load: {e:?}"))?;
+    let ctx = NativeContext::create(
+        lib,
+        ContextConfig {
+            development_mode: true,
+            ..ContextConfig::default()
+        },
+    )
+    .map_err(|e| format!("ctx_create: {e:?}"))?;
+    // discovery opens and closes the device itself, so it runs before `open_device`
+    let granularity = kat::ec_granularity(&ctx, device)?;
+    let dev = ctx
+        .open_device(device)
+        .map_err(|e| format!("open_device {device}: {e:?}"))?;
+
+    let mut all = Vec::new();
+    let mut skipped = Vec::new();
+    if let Some((cases, skip)) = &ec {
+        all.extend(kat::run_ec(&dev, cases, granularity, rounds)?);
+        skipped.clone_from(skip);
+    }
+    if let Some(v) = &lz4 {
+        all.extend(kat::run_lz4(&dev, v, rounds)?);
+    }
+    let out = std::io::stdout();
+    let mut out = out.lock();
+    for o in &all {
+        writeln!(out, "{}", serde_json::to_string(o)?)?;
+    }
+    let negative = |o: &kat::Outcome| o.case.ends_with("/truncated-end-mark");
+    let ec_bad = all
+        .iter()
+        .filter(|o| o.kind != "lz4" && !(o.accepted && o.matches))
+        .count();
+    let lz4_bad = all
+        .iter()
+        .filter(|o| o.kind == "lz4" && o.accepted && (o.matches == negative(o)))
+        .count();
+    let accepted_forms: std::collections::BTreeSet<&str> = all
+        .iter()
+        .filter(|o| o.kind == "lz4" && o.accepted && o.matches && !negative(o))
+        .filter_map(|o| o.case.split('/').next())
+        .collect();
+    let summary = serde_json::json!({
+        "kind": "summary",
+        "device": device,
+        "simulated": device.starts_with("nvstx_null"),
+        "delegation_record": delegation.record,
+        "ec_outcomes": all.iter().filter(|o| o.kind != "lz4").count(),
+        "ec_failed": ec_bad,
+        "ec_block_size_multiple": granularity,
+        "ec_skipped": skipped.iter().map(|(n, w)| format!("{n}: {w}")).collect::<Vec<_>>(),
+        "lz4_outcomes": all.iter().filter(|o| o.kind == "lz4").count(),
+        "lz4_wrong_output": lz4_bad,
+        "lz4_forms_accepted": accepted_forms,
+        "quarantined_bytes": ctx.quarantined_bytes(),
+    });
+    writeln!(out, "{summary}")?;
+    let ok = ec_bad == 0 && lz4_bad == 0 && ctx.quarantined_bytes() == 0;
+    Ok(std::process::ExitCode::from(if ok { 0 } else { 1 }))
+}
