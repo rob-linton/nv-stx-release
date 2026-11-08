@@ -1,4 +1,4 @@
-//! The content-type index consumer's run loop over the audit sealer's in-memory metadata double (test-only, never
+//! The built-in index consumer's run loop (content type and, S4.2 (h), size) over the audit sealer's in-memory metadata double (test-only, never
 //! integration evidence; the real-TiKV half is the bed). T-b of the XO's ruling: before the consumer runs, the bucket's
 //! definition is absent or its watermark is behind the partition head; after `run_once` the IndexEntry exists with the
 //! right key and generation and the watermark equals the partition's last commit order; a second run writes nothing.
@@ -12,6 +12,7 @@
 use nv_stx_metadata::authority::ObjectHeadKey;
 use nv_stx_metadata::authority::{FAMILY_INDEX_ENTRY, OutboxEventKey, Record, ambiguous_commit};
 use nv_stx_metadata::key::read_header;
+use nv_stx_metadata::records::index::{SYSTEM_FIELD_SIZE, VALUE_TYPE_U64};
 use nv_stx_metadata::records::outbox::OutboxEvent;
 use nv_stx_metadata::records::publication::{
     HeadSummary, ManifestRootRef, ObjectHead, Representation,
@@ -72,6 +73,11 @@ fn committed(k: &[u8], g: u8) -> Vec<u8> {
 
 /// Stores the ObjectVersion of `k` at generation `g` with `content_type`, as its publication committed it.
 fn version(mem: &Mem, c: &RequestContext, k: &[u8], g: u8, content_type: &[u8]) {
+    version_sized(mem, c, k, g, content_type, 5);
+}
+
+/// [`version`] with a logical length of `len` bytes (the size index's value).
+fn version_sized(mem: &Mem, c: &RequestContext, k: &[u8], g: u8, content_type: &[u8], len: u64) {
     let v = ObjectVersion {
         generation: generation(g).as_bytes().to_vec(),
         version_seq: 1,
@@ -79,7 +85,7 @@ fn version(mem: &Mem, c: &RequestContext, k: &[u8], g: u8, content_type: &[u8]) 
         kind: EntryKind::Object as i32,
         commit_id: vec![g.wrapping_add(1); 16],
         committed_at_ns: 1,
-        logical_length: 5,
+        logical_length: len,
         etag: b"\"e\"".to_vec(),
         checksums: vec![],
         content_type: content_type.to_vec(),
@@ -164,12 +170,28 @@ fn entry_key(content_type: &str, k: &[u8], g: u8) -> IndexEntryKey {
     }
 }
 
+/// The size index's entry of `k` at generation `g` with logical length `len`.
+fn size_entry(len: u64, k: &[u8], g: u8) -> IndexEntryKey {
+    IndexEntryKey {
+        bucket: bucket(),
+        field_id: FIELD_SIZE,
+        value: IndexValue::U64(len),
+        key: key(k),
+        generation: generation(g),
+    }
+}
+
 fn definition(mem: &Mem, c: &RequestContext) -> Option<IndexDefinition> {
+    definition_of(mem, c, FIELD_CONTENT_TYPE)
+}
+
+/// The bucket's built-in definition of field `field_id`.
+fn definition_of(mem: &Mem, c: &RequestContext, field_id: u32) -> Option<IndexDefinition> {
     mem.get::<IndexDefinition>(
         &scope(c),
         &IndexDefinitionKey {
             bucket: bucket(),
-            field_id: FIELD_CONTENT_TYPE,
+            field_id,
         },
     )
 }
@@ -466,11 +488,11 @@ fn s42d_the_backfill_indexes_objects_without_events_then_marks_the_definition_re
     assert_eq!(block_on(f.backfill_once(&mem)), IndexRun::default());
 }
 
-/// Stores `d` as the bucket's built-in definition (a state an earlier process committed).
+/// Stores `d` as the bucket's built-in definition of its field (a state an earlier process committed).
 fn store_definition(mem: &Mem, c: &RequestContext, d: &IndexDefinition) {
     let dk = IndexDefinitionKey {
         bucket: bucket(),
-        field_id: FIELD_CONTENT_TYPE,
+        field_id: d.field_id,
     };
     let mut body = Vec::new();
     d.encode_body(&mut body).unwrap();
@@ -518,7 +540,13 @@ fn s42d_an_interrupted_backfill_resumes_from_its_stored_position_in_a_fresh_feed
     let objects = objects_without_events(&mem, &c, 150);
     store_definition(&mem, &c, &building_at(b""));
     // the first process: one backfill page, then it dies
-    let first = block_on(backfill_page(&mem, &scope(&c), bucket())).unwrap();
+    let first = block_on(backfill_page(
+        &mem,
+        &scope(&c),
+        bucket(),
+        IndexFields::CONTENT_TYPE,
+    ))
+    .unwrap();
     assert!(matches!(first, Backfilled::More { indexed: 100 }));
     let d = definition(&mem, &c).unwrap();
     assert_eq!(d.state, IndexState::Building as u32);
@@ -588,12 +616,18 @@ fn s42d_ready_clears_the_stored_backfill_position() {
     let (mem, c) = (Mem::default(), ctx());
     let objects = objects_without_events(&mem, &c, 2);
     store_definition(&mem, &c, &building_at(&objects[1]));
-    let done = block_on(backfill_page(&mem, &scope(&c), bucket())).unwrap();
+    let done = block_on(backfill_page(
+        &mem,
+        &scope(&c),
+        bucket(),
+        IndexFields::CONTENT_TYPE,
+    ))
+    .unwrap();
     assert!(matches!(
         done,
         Backfilled::Done {
             indexed: 0,
-            readied: true
+            readied: 1
         }
     ));
     assert!(entry_rows(&mem).is_empty());
@@ -607,13 +641,227 @@ fn s42d_ready_clears_the_stored_backfill_position() {
     assert!(stale.encode_body(&mut Vec::new()).is_err());
     // a Ready definition is not backfilled again
     let _ = mem.counts();
-    let again = block_on(backfill_page(&mem, &scope(&c), bucket())).unwrap();
+    let again = block_on(backfill_page(
+        &mem,
+        &scope(&c),
+        bucket(),
+        IndexFields::CONTENT_TYPE,
+    ))
+    .unwrap();
     assert!(matches!(
         again,
         Backfilled::Done {
             indexed: 0,
-            readied: false
+            readied: 0
         }
     ));
     assert_eq!(mem.counts().1, 0, "no commit");
+}
+
+const BOTH: IndexFields = IndexFields {
+    content_type: true,
+    size: true,
+};
+const SIZE_ONLY: IndexFields = IndexFields {
+    content_type: false,
+    size: true,
+};
+
+/// The encoded keys of `entries`, sorted as the store holds them.
+fn encoded(c: &RequestContext, entries: &[IndexEntryKey]) -> Vec<Vec<u8>> {
+    let mut out: Vec<_> = entries
+        .iter()
+        .map(|k| k.encode(&scope(c)).unwrap())
+        .collect();
+    out.sort();
+    out
+}
+
+/// S4.2 (h): with both built-in indexes on, one `object.committed` event gives the content-type entry and the size
+/// entry (the version's logical length) from its one version read, in one commit; each field gets its own `Building`
+/// definition with the same watermark. A version with no content type still gets its size entry.
+#[test]
+fn s42h_one_event_writes_the_content_type_and_size_entries_from_one_version() {
+    let (mem, c) = (Mem::default(), ctx());
+    version_sized(&mem, &c, b"k1", 0x21, b"text/plain", 1_048_576);
+    version_sized(&mem, &c, b"untyped", 0x22, b"", 0);
+    emitted(
+        &mem,
+        P,
+        1,
+        EventClass::ObjectCommitted,
+        committed(b"k1", 0x21),
+    );
+    emitted(
+        &mem,
+        P,
+        2,
+        EventClass::ObjectCommitted,
+        committed(b"untyped", 0x22),
+    );
+    let f = IndexFeed::new(BOTH);
+    f.committed(&c, bucket(), P);
+    let _ = mem.counts();
+    let run = block_on(f.run_once(&mem));
+    assert_eq!((run.indexed, run.pages, run.failed), (3, 1, 0));
+    assert_eq!(mem.counts().1, 1, "one commit");
+    assert_eq!(
+        entry_rows(&mem),
+        encoded(
+            &c,
+            &[
+                entry_key("text/plain", b"k1", 0x21),
+                size_entry(1_048_576, b"k1", 0x21),
+                size_entry(0, b"untyped", 0x22),
+            ]
+        )
+    );
+    let ct = definition_of(&mem, &c, FIELD_CONTENT_TYPE).unwrap();
+    let size = definition_of(&mem, &c, FIELD_SIZE).unwrap();
+    assert_eq!(size.index_state().unwrap(), IndexState::Building);
+    assert_eq!(ct.index_state().unwrap(), IndexState::Building);
+    assert_eq!(
+        (size.system_field, size.value_type),
+        (SYSTEM_FIELD_SIZE, VALUE_TYPE_U64)
+    );
+    assert_eq!(size.watermark, ct.watermark);
+    assert_eq!(size.watermark.unwrap().frontier[usize::from(P)], 2);
+    assert_eq!(acked(&mem, &c), 2);
+}
+
+/// S4.2 (h): the size index alone writes size entries and its own definition only (no content-type definition or
+/// entry); the content-type index alone writes no size entry (the (d) consumer unchanged).
+#[test]
+fn s42h_each_switch_writes_only_its_own_field() {
+    let (mem, c) = (Mem::default(), ctx());
+    version_sized(&mem, &c, b"k1", 0x21, b"text/plain", 7);
+    emitted(
+        &mem,
+        P,
+        1,
+        EventClass::ObjectCommitted,
+        committed(b"k1", 0x21),
+    );
+    let f = IndexFeed::new(SIZE_ONLY);
+    f.committed(&c, bucket(), P);
+    assert_eq!(block_on(f.run_once(&mem)).indexed, 1);
+    assert_eq!(entry_rows(&mem), encoded(&c, &[size_entry(7, b"k1", 0x21)]));
+    assert!(definition_of(&mem, &c, FIELD_CONTENT_TYPE).is_none());
+    assert!(definition_of(&mem, &c, FIELD_SIZE).is_some());
+
+    let (mem, c) = (Mem::default(), ctx());
+    version_sized(&mem, &c, b"k1", 0x21, b"text/plain", 7);
+    emitted(
+        &mem,
+        P,
+        1,
+        EventClass::ObjectCommitted,
+        committed(b"k1", 0x21),
+    );
+    let f = IndexFeed::default();
+    f.committed(&c, bucket(), P);
+    assert_eq!(block_on(f.run_once(&mem)).indexed, 1);
+    assert_eq!(
+        entry_rows(&mem),
+        encoded(&c, &[entry_key("text/plain", b"k1", 0x21)])
+    );
+    assert!(definition_of(&mem, &c, FIELD_SIZE).is_none());
+}
+
+/// S4.2 (h) backfill: with both definitions `Building`, one walk of the heads writes both fields' entries from one
+/// version read per head and readies both definitions; a delete marker and an overwritten version get no entry.
+#[test]
+fn s42h_the_backfill_writes_both_fields_and_readies_both_definitions() {
+    let (mem, c) = (Mem::default(), ctx());
+    version_sized(&mem, &c, b"a", 0x31, b"image/png", 300);
+    head(&mem, &c, b"a", 0x31, EntryKind::Object);
+    version_sized(&mem, &c, b"b", 0x32, b"text/plain", 10);
+    version_sized(&mem, &c, b"b", 0x33, b"text/csv", 20);
+    head(&mem, &c, b"b", 0x33, EntryKind::Object);
+    head(&mem, &c, b"gone", 0x34, EntryKind::DeleteMarker);
+    let ct = building_at(b"");
+    store_definition(&mem, &c, &ct);
+    store_definition(
+        &mem,
+        &c,
+        &IndexDefinition::builtin_size(*bucket().as_bytes(), IndexState::Building, ct.watermark),
+    );
+    let f = IndexFeed::new(BOTH);
+    f.committed(&c, bucket(), P);
+    block_on(f.run_once(&mem));
+    let run = block_on(f.backfill_once(&mem));
+    assert_eq!((run.backfilled, run.readied, run.failed), (4, 2, 0));
+    assert_eq!(
+        entry_rows(&mem),
+        encoded(
+            &c,
+            &[
+                entry_key("image/png", b"a", 0x31),
+                size_entry(300, b"a", 0x31),
+                entry_key("text/csv", b"b", 0x33),
+                size_entry(20, b"b", 0x33),
+            ]
+        )
+    );
+    for field in [FIELD_CONTENT_TYPE, FIELD_SIZE] {
+        let d = definition_of(&mem, &c, field).unwrap();
+        assert_eq!(d.index_state().unwrap(), IndexState::Ready, "field {field}");
+        assert!(d.backfill_after.is_empty());
+    }
+    assert_eq!(block_on(f.backfill_once(&mem)), IndexRun::default());
+}
+
+/// S4.2 (h) backfill when the size index is enabled after the content-type index went `Ready`: only the size
+/// definition is walked (its own position), the `Ready` content-type definition and its entries are left as they are,
+/// and a page holds [`PAGE`] heads for the one walked field.
+#[test]
+fn s42h_a_size_index_enabled_later_is_backfilled_alone() {
+    let (mem, c) = (Mem::default(), ctx());
+    let objects = objects_without_events(&mem, &c, 120);
+    let ready_ct = IndexDefinition::builtin_content_type(
+        *bucket().as_bytes(),
+        IndexState::Ready,
+        building_at(b"").watermark,
+    );
+    store_definition(&mem, &c, &ready_ct);
+    store_definition(
+        &mem,
+        &c,
+        &IndexDefinition::builtin_size(
+            *bucket().as_bytes(),
+            IndexState::Building,
+            ready_ct.watermark.clone(),
+        ),
+    );
+    let first = block_on(backfill_page(&mem, &scope(&c), bucket(), BOTH)).unwrap();
+    assert!(matches!(first, Backfilled::More { indexed: 100 }));
+    assert_eq!(
+        definition_of(&mem, &c, FIELD_SIZE).unwrap().backfill_after,
+        objects[99]
+    );
+    let rest = block_on(backfill_page(&mem, &scope(&c), bucket(), BOTH)).unwrap();
+    assert!(matches!(
+        rest,
+        Backfilled::Done {
+            indexed: 20,
+            readied: 1
+        }
+    ));
+    let want: Vec<_> = objects
+        .iter()
+        .zip(1u8..)
+        .map(|(k, g)| size_entry(5, k, g))
+        .collect();
+    assert_eq!(entry_rows(&mem), encoded(&c, &want), "size entries only");
+    assert_eq!(
+        definition_of(&mem, &c, FIELD_CONTENT_TYPE).unwrap(),
+        ready_ct
+    );
+    assert_eq!(
+        definition_of(&mem, &c, FIELD_SIZE)
+            .unwrap()
+            .index_state()
+            .unwrap(),
+        IndexState::Ready
+    );
 }

@@ -7,6 +7,8 @@
 //! - **Count and facets** (S4.2 slice f). `want_count` and `facets` pass through; the broker rechecks `s3:GetObject`
 //!   on every hit, so the hits, the count and the facets cover only what the caller may read. An answer that does not
 //!   fit the request (a count not asked for, another facet) is a broker fault: 503, never forwarded.
+//! - **Size range** (S4.2 slice h). `size {min, max}` becomes the broker's `size_range`; a bound that is not canonical
+//!   decimal, a filter with neither bound, or min above max is a 400 before any call.
 //! - **Order.** The session (the caller, 401); the claim's restricted host-maintenance session is 403 before the body
 //!   is parsed; the body (400 on any shape error); no broker attached, or none reachable, is 503; then the broker's
 //!   answer: a page (200), or its refusal code rendered as a problem.
@@ -22,11 +24,12 @@ use nv_stx_auth::session::{Restriction, VerifiedSession};
 use nv_stx_errors::{auz, err};
 use nv_stx_metadata::broker::{
     self, ANSWER_MAX, BrokerAnswer, BrokerOp, BrokerRequest, CONTENT_TYPE_MAX, FRAME_HEADER_LEN,
-    REQUEST_MAX, SearchKeyPrefix,
+    REQUEST_MAX, SearchKeyPrefix, SizeRange,
 };
 use nv_stx_mgmt_api::search::{
     PAGE_SIZE_DEFAULT, PAGE_SIZE_MAX, SearchCountView, SearchFacetValueView, SearchFacetView,
     SearchHitView, SearchPageView, SearchRequest, SearchWatermarkView, cursor_bytes, cursor_text,
+    size_bound,
 };
 use nv_stx_types::NamespaceScope;
 use nv_stx_types::id::{NamespaceId, TenantId};
@@ -123,6 +126,20 @@ fn request_of(body: &[u8], v: &VerifiedSession) -> Result<BrokerRequest, Answer>
         Some(c) if !c.is_empty() && c.len() <= CONTENT_TYPE_MAX => Some(c),
         Some(_) => return Err(malformed()),
     };
+    // S4.2 (h): each bound canonical decimal; "neither bound" and min above max are the broker codec's refusals (400)
+    let size_range = match &r.size {
+        None => None,
+        Some(s) => {
+            let bound = |b: &Option<String>| match b {
+                None => Ok(None),
+                Some(t) => size_bound(t).map(Some).ok_or_else(malformed),
+            };
+            Some(SizeRange {
+                min: bound(&s.min)?,
+                max: bound(&s.max)?,
+            })
+        }
+    };
     Ok(BrokerRequest {
         // SEAM-03 INV-MD-02: the verified session's principal, never a body field
         principal: v.principal_id,
@@ -136,6 +153,7 @@ fn request_of(body: &[u8], v: &VerifiedSession) -> Result<BrokerRequest, Answer>
             content_type,
             want_count: r.want_count,
             facets: r.facets,
+            size_range,
         }),
     })
 }

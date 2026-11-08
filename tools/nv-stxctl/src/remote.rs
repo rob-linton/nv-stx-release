@@ -95,7 +95,7 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      system health show\n          \
      system audit list [--page-size <n>] [--cursor <cursor>]\n          \
      config show\n          \
-     search --tenant <tenant_id> --namespace <namespace_id> --bucket <name> [--prefix <p>] [--content-type <t>] [--page-size <n>] [--cursor <cursor>] [--count] [--facet <field>]...\n          \
+     search --tenant <tenant_id> --namespace <namespace_id> --bucket <name> [--prefix <p>] [--content-type <t> | [--size-min <bytes>] [--size-max <bytes>]] [--page-size <n>] [--cursor <cursor>] [--count] [--facet <field>]...\n          \
      trust show\n          \
      trust update --file <policy.json> --if-match <generation> --idempotency-key <key>\n          \
      trust reprovision --file <policy.json> [--over-unreadable <n>]   (local: sudo, agent.admin.local; no --endpoint)\n          \
@@ -238,7 +238,8 @@ pub(crate) enum Command {
     ConfigShow,
     /// `search --tenant <id> --namespace <id> --bucket <name> [--prefix <p>] [--content-type <t>] [--page-size <n>]
     /// [--cursor <cursor>] [--count] [--facet <field>]...` (S4.2 c, f; `--content-type` S4.2 (d), through the
-    /// bucket's Ready content-type index): `POST /v1/search` with this JSON body. The table is KEY SIZE ETAG
+    /// bucket's Ready content-type index; `--size-min`/`--size-max` S4.2 (h), inclusive byte bounds through the Ready
+    /// size index, hits in (size, key) order, never with `--content-type`): `POST /v1/search` with this JSON body. The table is KEY SIZE ETAG
     /// LAST-MODIFIED-MS, then the count and each facet's VALUE COUNT rows when asked; the next cursor goes to stderr.
     Search(nv_stx_mgmt_api::search::SearchRequest),
     /// `trust show` (S6-R21): `GET /v1/system/trust`.
@@ -781,6 +782,8 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
     // S4.2 c: `search`'s own options (with --page-size and --cursor)
     let (mut tenant, mut namespace, mut bucket, mut prefix) = (None, None, None, None);
     let mut content_type = None;
+    // S4.2 h: `search`'s size range
+    let (mut size_min, mut size_max) = (None, None);
     // S4.2 f: `search`'s --count (a flag) and --facet (repeatable)
     let (mut count, mut facets) = (false, Vec::new());
     let mut it = argv.iter();
@@ -818,6 +821,8 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
             "--bucket" => &mut bucket,
             "--prefix" => &mut prefix,
             "--content-type" => &mut content_type,
+            "--size-min" => &mut size_min,
+            "--size-max" => &mut size_max,
             _ if a.starts_with("--") => return Err(format!("unknown option {a}")),
             _ => {
                 words.push(a);
@@ -912,6 +917,21 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                         .ok_or_else(|| format!("--page-size {p} is not a decimal"))
                 })
                 .transpose()?;
+            // S4.2 h: each bound a canonical decimal u64 (the server refuses min above max)
+            let bound = |flag: &str, v: Option<&str>| {
+                v.map(|t| {
+                    nv_stx_mgmt_api::search::size_bound(t)
+                        .map(|_| t.to_owned())
+                        .ok_or_else(|| format!("{flag} {t} is not a decimal byte count"))
+                })
+                .transpose()
+            };
+            let (min, max) = (
+                bound("--size-min", size_min)?,
+                bound("--size-max", size_max)?,
+            );
+            let size = (min.is_some() || max.is_some())
+                .then_some(nv_stx_mgmt_api::search::SizeFilter { min, max });
             Command::Search(nv_stx_mgmt_api::search::SearchRequest {
                 tenant_id: t.to_owned(),
                 namespace_id: n.to_owned(),
@@ -922,6 +942,7 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                 content_type: content_type.map(str::to_owned),
                 want_count: count,
                 facets: facets.clone(),
+                size,
             })
         }
         (["trust", "show"], None) => Command::TrustShow,
@@ -945,7 +966,7 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                  `node footprint`, `node show|roles|services [<node_id>]`, `node ownership list [--node <node_id>]`, \
                  `node topology show [--node <node_id>]`, `node resource-policy get [--node <node_id>]`, \
                  `system health show`, `system audit list [--page-size <n>] [--cursor <cursor>]`, `config show`, \
-                 `search --tenant <id> --namespace <id> --bucket <name> [--prefix <p>] [--count] [--facet <field>]`, `trust show`, `operations list`, `operations show <op_id>`, \
+                 `search --tenant <id> --namespace <id> --bucket <name> [--prefix <p>] [--size-min <bytes>] [--size-max <bytes>] [--count] [--facet <field>]`, `trust show`, `operations list`, `operations show <op_id>`, \
                  `plugins upload <file.nvx> [--resume <upload_id>]`, \
                  `plugins uploads show|delete <upload_id>` and `console bindings show <binding_id>`"
                     .to_owned(),
@@ -967,12 +988,14 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
         || bucket.is_some()
         || prefix.is_some()
         || content_type.is_some()
+        || size_min.is_some()
+        || size_max.is_some()
         || count
         || !facets.is_empty())
         && !matches!(command, Command::Search(_))
     {
         return Err(
-            "--tenant, --namespace, --bucket, --prefix, --content-type, --count and --facet belong to `search` only"
+            "--tenant, --namespace, --bucket, --prefix, --content-type, --size-min, --size-max, --count and --facet belong to `search` only"
                 .to_owned(),
         );
     }

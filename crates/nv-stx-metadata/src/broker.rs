@@ -11,7 +11,9 @@
 //!   search. A request never carries a role: the broker takes the peer's role from the socket (`SO_PEERCRED`).
 //! - **Answer:** one page, or one registered refusal code. A page carries a count exactly when the request set
 //!   `want_count`, and one facet per requested field in the request's order ([`check_answer_for`]); both are over the
-//!   hits the caller may read (S4.2 slice f, SEAM-03 INV-MD-29).
+//!   hits the caller may read (S4.2 slice f, SEAM-03 INV-MD-29). A search with an index filter (S4.2 (d)
+//!   `content_type`, S4.2 (h) `size_range`, never both) is answered through that built-in index, and its page carries
+//!   the index watermark.
 //!
 //! Decode is strict (exact ID lengths, no zero ID, presence explicit, bounds checked) and encode runs the same checks,
 //! so a writer cannot send what a reader refuses. Every failure is a [`BrokerReject`] (`ERR_MALFORMED_MESSAGE`). The
@@ -151,6 +153,27 @@ pub struct SearchKeyPrefix {
     pub want_count: bool,
     /// The facet fields, by name (0..=4, each 1..=64 bytes, distinct). v1 serves `content_type` only.
     pub facets: Vec<String>,
+    /// S4.2 (h): only objects whose size is in this inclusive range, answered through the bucket's built-in `size`
+    /// index when it is `Ready` (otherwise `MD_INDEX_NOT_READY`), in (size, key) order. Never together with
+    /// `content_type` (one index per query: `ERR_FEATURE_DISABLED`, refused by the broker before any read).
+    pub size_range: Option<SizeRange>,
+}
+
+/// An inclusive object-size range (S4.2 (h)): at least one bound, and `min <= max` when both are set.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SizeRange {
+    /// The smallest size, inclusive; `None` is 0.
+    pub min: Option<u64>,
+    /// The largest size, inclusive; `None` is `u64::MAX`.
+    pub max: Option<u64>,
+}
+
+impl SizeRange {
+    /// The bounds with an absent one filled (`0`, `u64::MAX`).
+    #[must_use]
+    pub fn bounds(&self) -> (u64, u64) {
+        (self.min.unwrap_or(0), self.max.unwrap_or(u64::MAX))
+    }
 }
 
 impl core::fmt::Debug for SearchKeyPrefix {
@@ -167,6 +190,7 @@ impl core::fmt::Debug for SearchKeyPrefix {
             )
             .field("want_count", &self.want_count)
             .field("facets", &self.facets)
+            .field("size_range", &self.size_range)
             .finish()
     }
 }
@@ -306,6 +330,17 @@ pub mod pb {
         pub want_count: bool,
         #[prost(string, repeated, tag = "7")]
         pub facets: Vec<String>,
+        #[prost(message, optional, tag = "8")]
+        pub size_range: Option<SizeRange>,
+    }
+
+    /// `SizeRange`.
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    pub struct SizeRange {
+        #[prost(uint64, optional, tag = "1")]
+        pub min: Option<u64>,
+        #[prost(uint64, optional, tag = "2")]
+        pub max: Option<u64>,
     }
 
     /// `BrokerAnswer`.
@@ -411,6 +446,13 @@ fn check_search(s: &SearchKeyPrefix) -> Result<(), BrokerReject> {
     {
         return Err(reject("content_type is not 1..=1,024 bytes"));
     }
+    if let Some(r) = &s.size_range {
+        match (r.min, r.max) {
+            (None, None) => return Err(reject("size_range names no bound")),
+            (Some(lo), Some(hi)) if lo > hi => return Err(reject("size_range min is above max")),
+            _ => {}
+        }
+    }
     check_facet_names(s.facets.iter().map(String::as_str))
 }
 
@@ -484,7 +526,7 @@ fn check_page(p: &SearchPage) -> Result<(), BrokerReject> {
 }
 
 /// Whether answer `a` fits the search `s` it answers: an index watermark exactly when `s` names an index filter (a
-/// `content_type`), a count exactly when `s.want_count`, and one facet per requested field, in the request's order. A
+/// `content_type` or a `size_range`), a count exactly when `s.want_count`, and one facet per requested field, in the request's order. A
 /// refusal always fits.
 ///
 /// # Errors
@@ -494,7 +536,7 @@ pub fn check_answer_for(s: &SearchKeyPrefix, a: &BrokerAnswer) -> Result<(), Bro
         return Ok(());
     };
     // SEAM-03 INV-MD-28: an indexed page always says what it reflects; a prefix page never claims an index
-    if p.watermark.is_some() != s.content_type.is_some() {
+    if p.watermark.is_some() != (s.content_type.is_some() || s.size_range.is_some()) {
         return Err(reject(
             "watermark present without an index filter, or absent with one",
         ));
@@ -544,6 +586,10 @@ pub fn encode_request(r: &BrokerRequest) -> Result<Vec<u8>, BrokerReject> {
                 .unwrap_or_default(),
             want_count: s.want_count,
             facets: s.facets.clone(),
+            size_range: s.size_range.map(|r| pb::SizeRange {
+                min: r.min,
+                max: r.max,
+            }),
         }),
     };
     let bytes = w.encode_to_vec();
@@ -615,6 +661,10 @@ pub fn decode_request(bytes: &[u8]) -> Result<BrokerRequest, BrokerReject> {
         },
         want_count: s.want_count,
         facets: s.facets,
+        size_range: s.size_range.map(|r| SizeRange {
+            min: r.min,
+            max: r.max,
+        }),
     };
     check_search(&search)?;
     Ok(BrokerRequest {

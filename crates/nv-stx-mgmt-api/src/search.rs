@@ -9,6 +9,9 @@
 //! broker rechecks `s3:GetObject` on every hit, and a hit the caller may not read is never returned, counted or
 //! faceted (SEAM-03 INV-MD-29).
 //!
+//! S4.2 slice h: `size` asks for the objects whose size is in an inclusive range, through the built-in `size` index,
+//! in (size, key) order; its bounds are decimal strings like every other u64 on this API.
+//!
 //! The request refuses unknown members. The page is a response view and tolerates them when read, so a newer agent's
 //! additions never break an older `nv-stxctl`. A cursor travels as lowercase hex of the sealed token's bytes.
 
@@ -55,6 +58,36 @@ pub struct SearchRequest {
     /// `ERR_FEATURE_DISABLED` problem).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub facets: Vec<String>,
+    /// S4.2 (h): only objects whose size is in this inclusive range, through the bucket's built-in `size` index, in
+    /// (size, key) order; answered only when that index is `Ready` (otherwise 503 `MD_INDEX_NOT_READY`). Never
+    /// together with `content_type` (`ERR_FEATURE_DISABLED`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<SizeFilter>,
+}
+
+/// The `size` filter of a [`SearchRequest`]: inclusive bounds in bytes, as canonical decimal strings (no sign, no
+/// leading zero, at most `u64::MAX`). At least one bound; `min` ≤ `max` when both are given.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SizeFilter {
+    /// The smallest size, inclusive; absent is 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min: Option<String>,
+    /// The largest size, inclusive; absent is unbounded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max: Option<String>,
+}
+
+/// A size bound in [`SizeFilter`] form as a `u64`, or `None` when it is not canonical decimal (a sign, a leading
+/// zero, an empty string, anything past `u64::MAX`).
+#[must_use]
+pub fn size_bound(s: &str) -> Option<u64> {
+    let canonical =
+        matches!(s.as_bytes(), [b'0'] | [b'1'..=b'9', ..]) && s.bytes().all(|c| c.is_ascii_digit());
+    if !canonical {
+        return None;
+    }
+    s.parse().ok()
 }
 
 /// One hit: an object whose key starts with the prefix (delete markers are not hits).
@@ -99,14 +132,14 @@ pub struct SearchFacetView {
     pub exact: bool,
 }
 
-/// One page, in key order. A hit the caller may not read is never a hit, and never counted or faceted.
+/// One page, in key order ((size, key) order for a `size` search). A hit the caller may not read is never a hit, and never counted or faceted.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SearchPageView {
     /// The hits.
     pub hits: Vec<SearchHitView>,
     /// The cursor for the next page, or `null` on the last one.
     pub next_cursor: Option<String>,
-    /// An indexed (`content_type`) search's index watermark: what the hits reflect. Absent otherwise.
+    /// An indexed (`content_type` or `size`) search's index watermark: what the hits reflect. Absent otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub watermark: Option<SearchWatermarkView>,
     /// The count, present exactly when the request set `want_count`.
@@ -195,6 +228,50 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn the_size_filter_round_trips_and_its_bounds_are_canonical_decimal() {
+        let r: SearchRequest = serde_json::from_str(
+            r#"{"tenant_id":"t","namespace_id":"n","bucket":"photos","size":{"min":"1048576","max":"67108864"}}"#,
+        )
+        .unwrap();
+        let s = r.size.clone().unwrap();
+        assert_eq!(
+            (s.min.as_deref(), s.max.as_deref()),
+            (Some("1048576"), Some("67108864"))
+        );
+        assert_eq!(
+            serde_json::from_str::<SearchRequest>(&serde_json::to_string(&r).unwrap()).unwrap(),
+            r
+        );
+        let only_max: SearchRequest = serde_json::from_str(
+            r#"{"tenant_id":"t","namespace_id":"n","bucket":"b","size":{"max":"0"}}"#,
+        )
+        .unwrap();
+        assert_eq!(only_max.size.unwrap().min, None);
+        // the filter refuses unknown members and numbers (bounds are strings)
+        for bad in [
+            r#"{"tenant_id":"t","namespace_id":"n","bucket":"b","size":{"lo":"1"}}"#,
+            r#"{"tenant_id":"t","namespace_id":"n","bucket":"b","size":{"min":1}}"#,
+        ] {
+            assert!(serde_json::from_str::<SearchRequest>(bad).is_err(), "{bad}");
+        }
+        assert_eq!(size_bound("0"), Some(0));
+        assert_eq!(size_bound("18446744073709551615"), Some(u64::MAX));
+        for bad in [
+            "",
+            "01",
+            "+1",
+            "-1",
+            " 1",
+            "1 ",
+            "1e3",
+            "0x10",
+            "18446744073709551616",
+        ] {
+            assert_eq!(size_bound(bad), None, "{bad:?}");
+        }
     }
 
     #[test]
