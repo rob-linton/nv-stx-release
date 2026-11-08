@@ -192,7 +192,7 @@ pub fn bump(c: Change) -> Bump {
         tombstone,
     };
     match c {
-        // SEAM-12 INV-NET-16: an alias change never recycles the generation it leaves
+        // an alias change never recycles the generation it leaves: it is tombstoned (§3.8.3, ADMIN §9.2 L282)
         Change::Aliases => b(true, false, true),
         Change::Styles | Change::Certificate => b(true, false, false),
         Change::Exposure => b(false, true, false),
