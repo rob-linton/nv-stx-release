@@ -874,9 +874,10 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
     }
     // 30 = S4.2 c's POST /v1/search beside S5c's GET /v1/system/config (29), S6m's GET /v1/system/audit (28), S6l's
     // resource-policy (27), S6k's topology (26), S6j's resource-ownership (25) and S6h's PUT /v1/system/trust (24)
-    assert_eq!(ops.len(), 30, "the routes this host serves: {ops:?}");
+    // 32 and 3 LocalOnly = WP-D1-18 slice 1a's POST and GET /local/v1/recovery/policy beside local.node.claim
+    assert_eq!(ops.len(), 32, "the routes this host serves: {ops:?}");
     assert_eq!(reserved.len(), 1, "the Reserved rows: {reserved:?}");
-    assert_eq!(local_only.len(), 1, "the LocalOnly rows: {local_only:?}");
+    assert_eq!(local_only.len(), 3, "the LocalOnly rows: {local_only:?}");
     // logout revokes the bearer, so it runs last
     ops.sort_by_key(|(m, p)| (m.as_str(), p.as_str()) == ("DELETE", CURRENT_SESSION_PATH));
     let mut uploads = 0u32;

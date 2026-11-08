@@ -509,6 +509,12 @@ def validate_member(name, m):
         need(m.get("policy_class", "") in ("production", "pre-release", "fixture"), "details.policy_class")
     elif name == "tel_audit_refusal_ceiling_reached":
         need(m.get("ceiling", 0) >= 1, "details.ceiling")
+    elif name == "mgt_recovery_policy_set":
+        # WP-D1-18 D118a-R5: generation +1 (from 0 = none); 1..8 packed 32-byte SHA-256 key IDs, never key bytes
+        common_ok(m.get("common"))
+        need(m.get("to_generation", 0) == m.get("from_generation", 0) + 1, "details.to_generation")
+        k = m.get("key_ids", b"")
+        need(len(k) in range(32, 257, 32), "details.key_ids")
     elif name == "tel_audit_reserve_tier_changed":
         f, t = m.get("from_tier", 0), m.get("to_tier", 0)
         need(f in (1, 2, 3, 4) and t in (1, 2, 3, 4) and f != t, "details.tier")
@@ -681,6 +687,7 @@ K_LOGIN_FAILED, K_LOGIN_THROTTLED = 0x00070006, 0x00070007  # WP-D0-11: refused 
 # S1.6 S6-R25: PUT /v1/system/trust's J1 record, action 11 = system.trust.update (SEAM-17 MGT audit_code)
 K_TRUST_UPDATED, SYSTEM_TRUST_UPDATE = 0x00070008, 11
 K_TRUST_REPROVISIONED, LOCAL_TRUST_REPROVISION = 0x00070009, 12  # S1.6 S6-R27: agent.admin.local
+K_RECOVERY_POLICY_SET, LOCAL_RECOVERY_POLICY_UPDATE = 0x0007000C, 38  # WP-D1-18 slice 1a: agent.mgmt.local
 SOURCE_V4 = bytes([4, 192, 0, 2, 7])  # the throttle's interim SourceKey of 192.0.2.7
 K_PKG_VERIFIED = 0x00080001
 K_PKG_REJECTED = 0x00080002
@@ -981,6 +988,16 @@ def goldens():
         "common": common("local.trust.reprovision", origin=3), "from_generation": 5, "to_generation": 7,
         "policy_sha256": "0123456789abcdef" * 4, "policy_class": "pre-release", "unreadable_skipped": 1}}
     g["kind-mgt-trust-reprovisioned"] = ev
+    # WP-D1-18 slice 1a (D118a-R5): node-root replaces recovery policy generation 1 with 2 over agent.mgmt.local
+    # (action 38 = local.recovery.policy.update, origin local socket), in the 0x8012 batch; two keys named by their
+    # SHA-256 digests only (here fixed stand-in digests), never key bytes
+    ev = base(48, K_RECOVERY_POLICY_SET)
+    ev.update(source=agent, actor={"node_root": {}}, action=LOCAL_RECOVERY_POLICY_UPDATE, request_id=REQ,
+              claim_class=3, target={"scope": dict(NODE_SCOPE), "resource_kind": "recovery_policy"})
+    ev["details"] = {"mgt_recovery_policy_set": {
+        "common": common("local.recovery.policy.update", origin=3), "from_generation": 1, "to_generation": 2,
+        "key_ids": bytes([0xA1] * 32) + bytes([0xB2] * 32)}}
+    g["kind-mgt-recovery-policy-set"] = ev
     # WP-D1-01 C3 (R-C3-8): the card applied a console's con.delegation.update (the system agent, action 10, the binding
     # as the target); the approval {observe, dev} meets a ceiling without dev, so the effective set is {observe}
     ev = base(46, K_CON_DELEGATION_UPDATED)

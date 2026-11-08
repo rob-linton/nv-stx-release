@@ -307,6 +307,7 @@ const DETAILS: Shape = Shape {
         (kinds::MGT_SESSION_LOGIN_THROTTLED, &MGT_MEMBER),
         (kinds::MGT_TRUST_UPDATED, &MGT_MEMBER),
         (kinds::MGT_TRUST_REPROVISIONED, &MGT_MEMBER),
+        (kinds::MGT_RECOVERY_POLICY_SET, &MGT_MEMBER),
         (kinds::CON_BINDING_REQUESTED, &LEAF),
         (kinds::CON_BINDING_ACTIVATED, &LEAF),
         (kinds::CON_BINDING_REMOVED, &LEAF),
@@ -376,6 +377,7 @@ fn member_number(d: &Details) -> u32 {
         Details::MgtSessionLoginThrottled(_) => kinds::MGT_SESSION_LOGIN_THROTTLED,
         Details::MgtTrustUpdated(_) => kinds::MGT_TRUST_UPDATED,
         Details::MgtTrustReprovisioned(_) => kinds::MGT_TRUST_REPROVISIONED,
+        Details::MgtRecoveryPolicySet(_) => kinds::MGT_RECOVERY_POLICY_SET,
         Details::ConBindingRequested(_) => kinds::CON_BINDING_REQUESTED,
         Details::ConBindingActivated(_) => kinds::CON_BINDING_ACTIVATED,
         Details::ConBindingRemoved(_) => kinds::CON_BINDING_REMOVED,
@@ -781,6 +783,20 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
             ensure(
                 ["production", "pre-release", "fixture"].contains(&m.policy_class.as_str()),
                 "details.policy_class",
+            )
+        }
+        Details::MgtRecoveryPolicySet(m) => {
+            common_ok(m.common.as_ref())?;
+            ensure(
+                m.from_generation.checked_add(1) == Some(m.to_generation),
+                "details.to_generation",
+            )?;
+            // SEAM-18 INV-TEL-07: digests only, 32 bytes each, at most the policy's 8 keys
+            ensure(
+                !m.key_ids.is_empty()
+                    && m.key_ids.len().is_multiple_of(32)
+                    && m.key_ids.len() <= 256,
+                "details.key_ids",
             )
         }
         Details::MgtSessionLoginFailed(m) | Details::MgtSessionLoginThrottled(m) => {

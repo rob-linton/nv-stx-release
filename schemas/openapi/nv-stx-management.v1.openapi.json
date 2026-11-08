@@ -740,6 +740,58 @@
         "required": ["type", "title", "status", "code"],
         "type": "object"
       },
+      "RecoveryPolicyRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "keys": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "alg": { "enum": ["ed25519"], "type": "string" },
+                "public_key": {
+                  "description": "unpadded base64url of the raw 32-byte public key",
+                  "pattern": "^[A-Za-z0-9_-]{43}$",
+                  "type": "string"
+                }
+              },
+              "required": ["alg", "public_key"],
+              "type": "object"
+            },
+            "maxItems": 8,
+            "minItems": 1,
+            "type": "array"
+          }
+        },
+        "required": ["keys"],
+        "type": "object"
+      },
+      "RecoveryPolicyView": {
+        "additionalProperties": false,
+        "properties": {
+          "generation": {
+            "description": "decimal; \"0\" when no policy is set",
+            "pattern": "^(0|[1-9][0-9]*)$",
+            "type": "string"
+          },
+          "keys": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "alg": { "enum": ["ed25519"], "type": "string" },
+                "key_generation": { "pattern": "^[1-9][0-9]*$", "type": "string" },
+                "key_id": { "pattern": "^sha256:[0-9a-f]{64}$", "type": "string" },
+                "public_key": { "pattern": "^[A-Za-z0-9_-]{43}$", "type": "string" }
+              },
+              "required": ["key_id", "alg", "public_key", "key_generation"],
+              "type": "object"
+            },
+            "maxItems": 8,
+            "type": "array"
+          }
+        },
+        "required": ["generation", "keys"],
+        "type": "object"
+      },
       "RegisterConsoleAccepted": {
         "additionalProperties": false,
         "description": "The reserved binding and the display fields of the console's checked 201; never the device_code (SEAM-23 INV-CON-05)",

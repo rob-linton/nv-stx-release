@@ -494,6 +494,15 @@ impl Flat {
                     let p = f.m("details.tel_audit_refusal_ceiling_reached");
                     f.u(&format!("{p}ceiling"), x.ceiling);
                 }
+                Some(Details::MgtRecoveryPolicySet(x)) => {
+                    let p = f.m("details.mgt_recovery_policy_set");
+                    if let Some(c) = &x.common {
+                        f.common(&format!("{p}common"), c);
+                    }
+                    f.u(&format!("{p}from_generation"), x.from_generation);
+                    f.u(&format!("{p}to_generation"), x.to_generation);
+                    f.b(&format!("{p}key_ids"), &x.key_ids);
+                }
                 Some(Details::TelAuditReserveTierChanged(x)) => {
                     let p = f.m("details.tel_audit_reserve_tier_changed");
                     f.e(&format!("{p}from_tier"), x.from_tier);

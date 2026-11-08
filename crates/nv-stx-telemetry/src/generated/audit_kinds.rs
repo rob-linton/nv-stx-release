@@ -55,6 +55,9 @@ pub const MGT_SESSION_EXPIRED: u32 = 0x0007_000A;
 /// `mgt.credential.rotated` (owner SEAM-14).
 pub const MGT_CREDENTIAL_ROTATED: u32 = 0x0007_000B;
 
+/// `mgt.recovery.policy_set` (owner SEAM-17).
+pub const MGT_RECOVERY_POLICY_SET: u32 = 0x0007_000C;
+
 /// `ext.package.verified` (owner SEAM-16).
 pub const EXT_PACKAGE_VERIFIED: u32 = 0x0008_0001;
 
@@ -303,6 +306,15 @@ pub const KINDS: &[KindRow] = &[
         details_schema: "none",
         action_zero_pre_parse_denial: false,
         owner_seam: "SEAM-14",
+    },
+    KindRow {
+        code: MGT_RECOVERY_POLICY_SET,
+        name: "mgt.recovery.policy_set",
+        streams: &[Stream::Node],
+        requirement: Requirement::A1,
+        details_schema: "audit-event.v1.proto#MgtRecoveryPolicySet",
+        action_zero_pre_parse_denial: false,
+        owner_seam: "SEAM-17",
     },
     KindRow {
         code: EXT_PACKAGE_VERIFIED,
