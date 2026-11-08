@@ -95,6 +95,9 @@ pub(crate) mod put;
 // WP-D0-13 task 6 (basic CP-017): the bed's reclaimer, fed by the PUT and DELETE arms after their commits
 #[cfg(feature = "bed-config-source")]
 pub(crate) mod put_admit;
+// WP-D2-02 slice 2: object.pre-publish at W5 and the kernel recheck of its proposal (bed only)
+#[cfg(feature = "bed-config-source")]
+pub(crate) mod pre_publish;
 #[cfg(feature = "bed-config-source")]
 pub(crate) mod reclaim;
 #[cfg(feature = "bed-config-source")]

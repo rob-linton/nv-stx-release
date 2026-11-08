@@ -3678,6 +3678,15 @@ mod put_admit_gate {
             ));
             self.0.clone()
         }
+        fn pre_publish(
+            &self,
+            _: &RequestContext,
+            _: HookId,
+            _: nv_stx_extension_api::dispatch::CandidateView<'_>,
+            _: Duration,
+        ) -> Result<nv_stx_extension_api::dispatch::PrePublishOutcome, ExtError> {
+            Err(ExtError::HookError)
+        }
     }
 
     fn fixed(r: Result<GateOutcome, ExtError>) -> Fixed {

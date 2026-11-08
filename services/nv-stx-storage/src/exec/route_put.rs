@@ -339,6 +339,8 @@ pub(crate) struct PutArgs<'a, St, S, G, Pb> {
     /// The engine's record and inline sizes (`EngineLimits::DEFAULT` in the server; B4's `inline_max` 0 writes every
     /// body as records).
     pub(crate) limits: EngineLimits,
+    /// WP-D2-02 slice 2: the bed's `object.pre-publish` gate, run at W5 on a whole PUT; `None` runs none.
+    pub(crate) pre_publish: Option<super::pre_publish::PrePublishGate>,
 }
 
 fn event(e: Event) -> px::StreamEvent {
@@ -400,6 +402,7 @@ where
         entropy,
         Instant::now(),
     )?;
+    put.set_pre_publish(a.pre_publish);
     // SEAM-05 INV-IO-23: held before the first record is written (accept writes none) and released only when this
     // request returns, committed (its rows exist) or failed (its records are orphans CP-017 may take after the grace)
     let _live = a.live.map(|l| l.hold(put.staging_lease()));
