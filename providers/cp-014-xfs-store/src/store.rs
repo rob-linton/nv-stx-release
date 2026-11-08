@@ -870,8 +870,10 @@ impl XfsStore {
 
     /// BENCH ARM ONLY (cargo feature `bench-object-meta`; small-put-parity.md option (A) = F2): every committed
     /// object of the scope's allocation, read from the blocks alone: the OBJECT_META of each record that carries one,
-    /// segment by segment in file order, each with the record that carries it (its ID and locator: the whole object
-    /// in the 1-sync form). What a crash replay publishes into the index (`small-put-parity-replay.md` §5).
+    /// segment by segment in file order, each with the receipt of the record that carries it (the whole object in the
+    /// 1-sync form), rebuilt from the record's verified prefix and trailer exactly as the write issued it, except
+    /// `sync_seq` (a lane counter, never on disk: 0). What a crash replay publishes into the index
+    /// (`small-put-parity-replay.md` §5). A carrier whose trailer does not verify was never answered and lists nothing.
     ///
     /// # Errors
     /// [`Self::scan_blocking`]'s, and unlike it a segment that cannot be read is an error (a recovery that skipped it
@@ -880,14 +882,9 @@ impl XfsStore {
     pub fn scan_object_meta_blocking(
         &self,
         scope: &StoreScope,
-    ) -> Result<
-        Vec<(
-            nv_stx_format::object_meta::ObjectMetaV1,
-            nv_stx_format::object_meta::MetaRecordRef,
-        )>,
-        PfError,
-    > {
-        use nv_stx_format::object_meta::{MetaRecordRef, ObjectMetaV1};
+    ) -> Result<Vec<(nv_stx_format::object_meta::ObjectMetaV1, DurabilityReceipt)>, PfError> {
+        use nv_stx_format::object_meta::ObjectMetaV1;
+        use nv_stx_types::id::SecurityDomainId;
         // SEAM-04 INV-PF-09: the scope grants READ and names the allocation its descriptor names
         scope.ops.check(StoreOps::READ)?;
         self.check_allocation(scope)?;
@@ -920,13 +917,38 @@ impl XfsStore {
                     return Err(NvStxError::builder(pf::PF_FORMAT_UNSUPPORTED).build());
                 }
                 for r in &scan.records {
-                    if let Some(v) = &r.object_meta {
-                        let carrier = MetaRecordRef {
-                            record_id: r.record_id,
-                            locator: r.locator,
-                        };
-                        out.push((ObjectMetaV1::decode(v)?, carrier));
-                    }
+                    let (Some(v), Some(c)) = (&r.object_meta, r.carrier) else {
+                        continue;
+                    };
+                    let malformed = || NvStxError::builder(pf::PF_FORMAT_UNSUPPORTED).build();
+                    // SEAM-04 INV-PF-11: the record verified complete; these are the values its receipt carried
+                    let receipt = DurabilityReceipt {
+                        receipt_version: RECEIPT_VERSION,
+                        record_id: RecordId::from_bytes(r.record_id).map_err(|_| malformed())?,
+                        tenant: scope.tenant,
+                        namespace: scope.namespace,
+                        security_domain: SecurityDomainId::from_bytes(
+                            scan.header.security_domain_id,
+                        )
+                        .map_err(|_| malformed())?,
+                        node: self.cfg.node,
+                        locator: r.locator,
+                        allocation_generation: scope.allocation_generation,
+                        logical_length: c.logical_length,
+                        stored_length: c.stored_length,
+                        prefix_crc32c: r.locator.prefix_crc,
+                        payload_crc32c: c.payload_crc32c,
+                        representation: c.representation,
+                        flush_profile: self.cfg.flush_profile,
+                        qualification: self.cfg.qualification,
+                        sync_seq: 0,
+                        writer_epoch: scan.header.writer_epoch,
+                        staging_lease_id: StagingLeaseId::from_bytes(r.staging_lease_id)
+                            .map_err(|_| malformed())?,
+                        provider_digest: self.cfg.provider_digest,
+                        scope_capability: scope.capability,
+                    };
+                    out.push((ObjectMetaV1::decode(v)?, receipt));
                 }
             }
         }

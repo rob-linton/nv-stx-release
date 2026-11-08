@@ -1406,15 +1406,29 @@ fn the_blocks_list_each_committed_object_and_nothing_uncommitted() {
         drop(st);
         let reopened = store(&pool);
         let found = reopened.scan_object_meta_blocking(&sc).unwrap();
-        // each meta comes with the record carrying it, as the write receipted it (replay's 1-sync manifest source)
-        let commit_ref = MetaRecordRef {
-            record_id: *commit[0].record_id.as_bytes(),
-            locator: commit[0].locator,
+        // each meta comes with its carrier's receipt, rebuilt from the blocks: the write's own receipt in every field
+        // but the lane's sync counter (replay's 1-sync publication input)
+        let rebuilt = |r: &nv_stx_encoded_store::receipt::DurabilityReceipt| {
+            nv_stx_encoded_store::receipt::DurabilityReceipt {
+                sync_seq: 0,
+                ..r.clone()
+            }
         };
-        let carried_ref = MetaRecordRef {
-            record_id: *carried[0].record_id.as_bytes(),
-            locator: carried[0].locator,
-        };
-        assert_eq!(found, vec![(meta, commit_ref), (one, carried_ref)]);
+        assert_eq!(
+            found,
+            vec![
+                (meta.clone(), rebuilt(&commit[0])),
+                (one, rebuilt(&carried[0]))
+            ]
+        );
+        // DENY: the 1-sync carrier's trailer broken (an incomplete write, never answered): its mark is not listed
+        drop(reopened);
+        let r = &carried[0];
+        let in_payload = u64::from(r.locator.span_len)
+            - nv_stx_format::record::TRAILER_LEN as u64
+            - prefix_len_on_disk(&pool, r);
+        flip_payload(&pool, r, in_payload);
+        let after = store(&pool).scan_object_meta_blocking(&sc).unwrap();
+        assert_eq!(after, vec![(meta, rebuilt(&commit[0]))]);
     }
 }

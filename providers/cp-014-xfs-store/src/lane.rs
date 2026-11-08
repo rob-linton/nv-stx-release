@@ -836,6 +836,21 @@ pub struct ScannedSpan {
     /// names for a 1-sync carrier).
     #[cfg(feature = "bench-object-meta")]
     pub locator: RecordLocatorV1,
+    /// BENCH ARM ONLY: what a receipt of an OBJECT_META carrier repeats from its verified prefix and trailer; `Some`
+    /// exactly when `object_meta` is.
+    #[cfg(feature = "bench-object-meta")]
+    pub carrier: Option<CarrierFacts>,
+}
+
+/// BENCH ARM ONLY: the facts of a record carrying an OBJECT_META that its receipt repeats, read back from its
+/// CRC-verified prefix and its verified trailer (crash replay rebuilds the receipt from them).
+#[cfg(feature = "bench-object-meta")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CarrierFacts {
+    pub logical_length: u64,
+    pub stored_length: u64,
+    pub payload_crc32c: u32,
+    pub representation: nv_stx_encoded_store::store::Representation,
 }
 
 /// (WP-D0-13 task 6) What [`scan_segment`] read of one segment.
@@ -945,15 +960,42 @@ pub fn scan_segment(
             clean = false;
             break;
         };
+        #[cfg(feature = "bench-object-meta")]
+        let (object_meta, carrier) = match h
+            .tlvs
+            .iter()
+            .find(|t| t.typ == nv_stx_format::object_meta::TLV_OBJECT_META)
+        {
+            None => (None, None),
+            Some(t) => {
+                // SEAM-04 INV-PF-13: a mark counts only on a complete record; an answered PUT's whole span was
+                // synced before its answer, so its trailer verifies. One that does not was never answered: no mark
+                let mut tr = [0u8; TRAILER_LEN];
+                let trailer_off = end
+                    .checked_sub(u64::try_from(TRAILER_LEN).map_err(|_| overflow())?)
+                    .ok_or_else(overflow)?;
+                read_exact_at(seg.as_fd(), &mut tr, trailer_off)?;
+                match verify_trailer(h, d.prefix_crc, &tr) {
+                    Ok(v) => (
+                        Some(t.value.clone()),
+                        Some(CarrierFacts {
+                            logical_length: h.logical_length,
+                            stored_length: h.stored_length,
+                            payload_crc32c: v.payload_crc,
+                            representation: nv_stx_encoded_store::store::Representation::of(h),
+                        }),
+                    ),
+                    Err(_) => (None, None),
+                }
+            }
+        };
         records.push(ScannedSpan {
             record_id: h.record_id,
             staging_lease_id: h.staging_lease_id,
             #[cfg(feature = "bench-object-meta")]
-            object_meta: h
-                .tlvs
-                .iter()
-                .find(|t| t.typ == nv_stx_format::object_meta::TLV_OBJECT_META)
-                .map(|t| t.value.clone()),
+            object_meta,
+            #[cfg(feature = "bench-object-meta")]
+            carrier,
             #[cfg(feature = "bench-object-meta")]
             locator: RecordLocatorV1 {
                 span_len: span_u32,
@@ -1439,6 +1481,8 @@ mod tests {
                     // the scan's locator is the one the append receipted
                     #[cfg(feature = "bench-object-meta")]
                     locator: receipted,
+                    #[cfg(feature = "bench-object-meta")]
+                    carrier: None,
                 }]
             );
         }
