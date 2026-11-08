@@ -1228,6 +1228,20 @@ pub struct CustodyCapabilities {
 }
 ```
 
+[PROPOSED] (1.0, lane nv-stx7, #1563, WP-D3-14 task 4 slice 1) **As implemented in `nv-stx-kms-core::custody`, the
+code differs from the sketch above:**
+1. `CustodyProvider` is synchronous, because kms-core has no async runtime; the service runs the calls on a blocking
+   thread.
+2. `execute` is `NamespaceSession::execute` in kms-core, not a provider method. It does the before-and-after re-check
+   of the rule below, and providers implement `ProviderSession::perform`.
+3. `open_namespace` returns `Box<dyn ProviderSession>`; `NamespaceSession::open(provider, scope, creds)` binds the
+   session's scope itself, and a session cannot be cloned or shared.
+4. `Wrap` and `Unwrap` take the typed `WorkingKeyWrapContext` (`NXK1` 0x0302), not `ContextBytes`; `Wrap.secret` is
+   `&SecretSlot`, and `ProviderResult::Unwrapped` is a locked `SecretSlot`; `GenerateKek` has no `parent` yet.
+5. `CustodyCapabilities` so far has `wrap_algs`, `sig_algs` and `non_exportable_roots`; `ProviderClass`,
+   `ProviderCredentialRef::None` and `KMS_KWP_CTX_V1 = 0x0101` are named in `custody`.
+6. `CustodyError` maps to SEAM-15 `KeyStatus` until the §6 `KMS_*` codes are registered.
+
 | Provider class | Crate/module | Status | Rules |
 |---|---|---|---|
 | `local-software` | `cp-022-kms-adapters::software` (`aws-lc-rs`) | default, M1 | Roots in locked, non-dumpable memory; encrypted private persistence [ARCH] (MVP §10 L671) |
