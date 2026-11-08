@@ -67,6 +67,7 @@
 //!   `retry.after_ms` and capped at 30 s; one stderr line announces it. The last attempt prints and exits as without
 //!   `--retry`, and when the attempts ran out the key line ends with " after 3 attempts".
 
+mod import_dir;
 pub(crate) mod idem;
 pub(crate) mod upload;
 
@@ -134,6 +135,7 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      operations list\n          \
      operations show <op_id> [--wait[=<seconds>]]   (poll until terminal; default 300 s, 1..=3600; a timeout exits 17)\n          \
      plugins upload <file.nvx> [--resume <upload_id>]\n          \
+     plugins import-dir <dir>   (stages a profile bundle: its pinned *.nvx, then the profile; installs nothing)\n          \
      plugins uploads show <upload_id>\n          \
      plugins uploads delete <upload_id>\n          \
      console bindings show <binding_id>\n          \
@@ -200,6 +202,19 @@ pub(crate) const CLI_CALLS: &[(&str, &str)] = &[
     ),
     ("plugins upload", "system.plugin_packages.uploads.complete"),
     ("plugins upload", "system.plugin_packages.uploads.get"),
+    (
+        "plugins import-dir",
+        "system.plugin_packages.uploads.create",
+    ),
+    (
+        "plugins import-dir",
+        "system.plugin_packages.uploads.chunks.update",
+    ),
+    (
+        "plugins import-dir",
+        "system.plugin_packages.uploads.complete",
+    ),
+    ("plugins import-dir", "system.plugin_packages.uploads.get"),
     ("plugins uploads show", "system.plugin_packages.uploads.get"),
     (
         "plugins uploads delete",
@@ -235,6 +250,9 @@ pub(crate) enum Command {
         file: PathBuf,
         resume: Option<String>,
     },
+    /// `plugins import-dir <dir>` (WP-D3-29 task 3, [`import_dir`]): the bundle's pinned artifacts, then its profile,
+    /// each uploaded as `plugins upload` does; nothing installed.
+    ImportDir { dir: PathBuf },
     /// `plugins uploads show <upload_id>`.
     UploadShow(String),
     /// `plugins uploads delete <upload_id>`.
@@ -709,6 +727,7 @@ pub(crate) fn get_target(c: &Command) -> Option<String> {
         | Command::NodeResourcePolicy(None)
         | Command::FamilyStatus(_)
         | Command::Upload { .. }
+        | Command::ImportDir { .. }
         | Command::UploadShow(_)
         | Command::UploadDelete(_)
         | Command::Search(_)
@@ -1056,6 +1075,9 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
             file: PathBuf::from(file),
             resume: resume.map(upload_id).transpose()?,
         },
+        (["plugins", "import-dir", dir], None) => Command::ImportDir {
+            dir: PathBuf::from(dir),
+        },
         (["plugins", "uploads", "show", id], None) => Command::UploadShow(upload_id(id)?),
         (["plugins", "uploads", "delete", id], None) => Command::UploadDelete(upload_id(id)?),
         (["console", "bindings", "show", id], None) => Command::BindingShow(binding_id(id)?),
@@ -1088,7 +1110,7 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                  `node topology show [--node <node_id>]`, `node resource-policy get [--node <node_id>]`, \
                  `system health show`, `system audit list [--page-size <n>] [--cursor <cursor>]`, `config show`, `me show`, \
                  `search --tenant <id> --namespace <id> --bucket <name> [--prefix <p>]`, `trust show`, `operations list`, `operations show <op_id>`, \
-                 `plugins upload <file.nvx> [--resume <upload_id>]`, \
+                 `plugins upload <file.nvx> [--resume <upload_id>]`, `plugins import-dir <dir>`, \
                  `plugins uploads show|delete <upload_id>` and `console bindings show <binding_id>`"
                     .to_owned(),
             );
@@ -1740,6 +1762,10 @@ pub(crate) fn run_paced(
         }
         Command::FamilyStatus(f) => {
             return family::run(r, pin, &host, token.as_deref(), f, out, err);
+        }
+        // `--resume` never reaches here (parse refuses it): a rerun resumes through the digest-derived keys
+        Command::ImportDir { dir } => {
+            return import_dir::run(r, pin, &client, dir, out, err);
         }
         c => match get_target(c) {
             Some(target) => (
