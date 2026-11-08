@@ -130,6 +130,102 @@ impl CandidateContext {
     }
 }
 
+/// What a `put.inspect` gate sees (SEAM-16 §3.9 0x0002, WP-D2-03 task 3): the PUT's identity, declared length and
+/// request metadata, and one window of its body with its place in the object.
+///
+/// [DESIGN] interim (M1 bounded inspection): the gate is shown the first window only, so a `Decision::Continue` is no
+/// verdict over the bytes after it ([`WindowContext::eos`] says whether the window ends the object; §3.9 "no final
+/// clean verdict without coverage"). Full streaming inspection with checkpoints is M2.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WindowContext<'a> {
+    bucket: String,
+    key: String,
+    size: u64,
+    user_metadata: BTreeMap<String, String>,
+    content_type: String,
+    offset: u64,
+    eos: bool,
+    bytes: &'a [u8],
+}
+
+impl<'a> WindowContext<'a> {
+    /// Builds a context (the runtime builds it from `INVOKE` and the window; tests build it directly).
+    pub fn new(
+        candidate: &CandidateContext,
+        offset: u64,
+        eos: bool,
+        bytes: &'a [u8],
+    ) -> WindowContext<'a> {
+        WindowContext {
+            bucket: candidate.bucket.clone(),
+            key: candidate.key.clone(),
+            size: candidate.size,
+            user_metadata: candidate.user_metadata.clone(),
+            content_type: candidate.content_type.clone(),
+            offset,
+            eos,
+            bytes,
+        }
+    }
+
+    pub(crate) fn from_input(
+        input: &proto::InspectInput,
+        window: &proto::StreamWindow,
+        bytes: &'a [u8],
+    ) -> WindowContext<'a> {
+        WindowContext {
+            bucket: input.bucket.clone(),
+            key: input.key.clone(),
+            size: input.size,
+            user_metadata: input.user_metadata.clone(),
+            content_type: input.content_type.clone(),
+            offset: window.offset,
+            eos: window.eos,
+            bytes,
+        }
+    }
+
+    /// The bucket name.
+    pub fn bucket(&self) -> &str {
+        &self.bucket
+    }
+
+    /// The object key.
+    pub fn key(&self) -> &str {
+        &self.key
+    }
+
+    /// The object's declared length in bytes (the window may cover less).
+    pub fn size(&self) -> u64 {
+        self.size
+    }
+
+    /// One user metadata value.
+    pub fn user_metadata(&self, key: &str) -> Option<&str> {
+        self.user_metadata.get(key).map(String::as_str)
+    }
+
+    /// The content type.
+    pub fn content_type(&self) -> &str {
+        &self.content_type
+    }
+
+    /// The window's logical byte offset in the object.
+    pub fn offset(&self) -> u64 {
+        self.offset
+    }
+
+    /// Whether this window ends the object (the gate has then seen every byte from `offset`).
+    pub fn eos(&self) -> bool {
+        self.eos
+    }
+
+    /// The window's bytes.
+    pub fn bytes(&self) -> &'a [u8] {
+        self.bytes
+    }
+}
+
 /// What an `object.committed` observer sees of a committed PutObject (SEAM-16 §3.9 0x0008): the object's bucket,
 /// key and length, and the request's content type and user metadata. It runs after the PUT is acknowledged, so its
 /// answer never changes that PUT (INV-EXT-24), and it holds no handle to object bytes.

@@ -597,6 +597,15 @@ async fn start_and_serve(
                     } else {
                         host
                     };
+                    // WP-D2-03 task 3: put.inspect on a whole PUT's first window, on its own session, when asked
+                    let host = if cfg.dev_gate_put_inspect {
+                        host.with_put_inspect(
+                            Arc::new(nv_stx_dev_gate::DevGate::new(g.clone())),
+                            g.release_digest,
+                        )
+                    } else {
+                        host
+                    };
                     match crate::exec::committed_feed::GateDeliver::new(g.clone()) {
                         Some(d) => host.with_committed(Box::new(d)),
                         None => host,

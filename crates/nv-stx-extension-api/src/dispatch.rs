@@ -92,4 +92,43 @@ pub trait HookDispatcher: Send + Sync {
         input: CandidateView<'_>,
         deadline: Duration,
     ) -> Result<PrePublishOutcome, ExtError>;
+
+    /// Runs the `put.inspect` gate `hook` on one window of the PUT's body (WP-D2-03 task 3, M1 bounded inspection:
+    /// the first granted window, at W2 before it is staged), within `deadline`. `Continue` is no veto over the bytes
+    /// shown, never a verdict over bytes the gate was not shown (§3.9 0x0002) and never a grant (INV-EXT-16); every
+    /// `Err` is a gate failure the caller refuses the PUT on (INV-EXT-18). The default carries no bytes anywhere and
+    /// fails closed: only a dispatcher that implements it can be bound to `put.inspect`.
+    fn inspect_window(
+        &self,
+        _ctx: &RequestContext,
+        _hook: HookId,
+        _input: WindowView<'_>,
+        _deadline: Duration,
+    ) -> Result<GateOutcome, ExtError> {
+        Err(ExtError::ProviderUnavailable)
+    }
+}
+
+/// What a `put.inspect` gate is shown (SEAM-16 §3.9 0x0002, §3.11 stream envelope): the PUT's identity, declared
+/// length and request metadata, and one window of its body with its place, length and SHA-256.
+#[derive(Clone, Copy, Debug)]
+pub struct WindowView<'a> {
+    /// The bucket: its canonical ID text until the bucket name is carried to W2.
+    pub bucket: &'a [u8],
+    /// The object key.
+    pub key: &'a [u8],
+    /// The object's declared length in bytes.
+    pub size: u64,
+    /// The client's `Content-Type`; empty when none was sent.
+    pub content_type: &'a [u8],
+    /// `x-amz-meta-*` (name without the prefix, value), ascending by name.
+    pub user_metadata: &'a [(&'a [u8], &'a [u8])],
+    /// The window's logical byte offset.
+    pub offset: u64,
+    /// Whether the window ends the object.
+    pub eos: bool,
+    /// The window's bytes.
+    pub bytes: &'a [u8],
+    /// SHA-256 of `bytes`, checked by the receiver before the gate sees them.
+    pub sha256: [u8; 32],
 }

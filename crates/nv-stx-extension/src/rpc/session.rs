@@ -23,7 +23,8 @@ use nv_stx_extension_api::hooks::{BoundedReason, GateOutcome, HookId};
 use prost::Message;
 
 use super::frame::{
-    FrameError, FrameHeader, FrameType, HARD_MAX_BODY, HEADER_LEN, decode_header, encode_header,
+    END_STREAM, FrameError, FrameHeader, FrameType, HARD_MAX_BODY, HEADER_LEN, decode_header,
+    encode_header,
 };
 use super::hello::{Agreed, BrokerOffer, HelloOffer, HelloRefusal, negotiate};
 use super::proto;
@@ -215,7 +216,7 @@ impl<T: Transport> BrokerSession<T> {
         deadline: Duration,
     ) -> Result<GateOutcome, ExtError> {
         let input = proto::hook_input::Input::Metadata(input);
-        self.exchange(hook, context, input, deadline, gate_outcome)
+        self.exchange(hook, context, input, None, deadline, gate_outcome)
     }
 
     /// Runs one `object.pre-publish` gate on the candidate with `deadline` (WP-D2-02 slice 2). `Ok` is the worker's
@@ -230,7 +231,34 @@ impl<T: Transport> BrokerSession<T> {
         deadline: Duration,
     ) -> Result<PrePublishOutcome, ExtError> {
         let input = proto::hook_input::Input::Candidate(input);
-        self.exchange(hook, context, input, deadline, prepublish_outcome)
+        self.exchange(hook, context, input, None, deadline, prepublish_outcome)
+    }
+
+    /// Runs one `put.inspect` gate on one window with `deadline` (WP-D2-03 task 3, M1 bounded inspection): `INVOKE`,
+    /// then on its stream one `INVOKE_EVENT` carrying the window's place and `DATA` frames of at most the control-body
+    /// bound carrying its bytes, `END_STREAM` on the last (SEAM-16 §3.12). The answer maps as a metadata gate's; a
+    /// window whose length is not `window.len` is refused before anything is sent.
+    pub fn inspect(
+        &mut self,
+        hook: HookId,
+        context: proto::InvocationContext,
+        input: proto::InspectInput,
+        window: proto::StreamWindow,
+        bytes: &[u8],
+        deadline: Duration,
+    ) -> Result<GateOutcome, ExtError> {
+        if u32::try_from(bytes.len()).ok() != Some(window.len) {
+            return Err(ExtError::HookError);
+        }
+        let input = proto::hook_input::Input::Inspect(input);
+        self.exchange(
+            hook,
+            context,
+            input,
+            Some((window, bytes)),
+            deadline,
+            gate_outcome,
+        )
     }
 
     /// Delivers one `object.committed` event with `deadline` (WP-D1-07 task 5). `Ok` is the worker's `Ack`; a typed
@@ -244,15 +272,17 @@ impl<T: Transport> BrokerSession<T> {
         deadline: Duration,
     ) -> Result<(), ExtError> {
         let input = proto::hook_input::Input::Committed(input);
-        self.exchange(hook, context, input, deadline, event_outcome)
+        self.exchange(hook, context, input, None, deadline, event_outcome)
     }
 
-    /// One `INVOKE` on a new odd stream and its `INVOKE_RESULT`, mapped by `map`.
+    /// One `INVOKE` on a new odd stream (followed by `window`'s `INVOKE_EVENT` and `DATA` frames, for an inspector)
+    /// and its `INVOKE_RESULT`, mapped by `map`.
     fn exchange<O>(
         &mut self,
         hook: HookId,
         mut context: proto::InvocationContext,
         input: proto::hook_input::Input,
+        window: Option<(proto::StreamWindow, &[u8])>,
         deadline: Duration,
         map: fn(&recv::InvokeResultView<'_>) -> Result<O, ExtError>,
     ) -> Result<O, ExtError> {
@@ -271,6 +301,7 @@ impl<T: Transport> BrokerSession<T> {
         if self
             .send(FrameType::Invoke, stream, &inv.encode_to_vec())
             .is_err()
+            || window.is_some_and(|(w, bytes)| self.send_window(stream, &w, bytes).is_err())
         {
             self.closed = true;
             return Err(ExtError::WorkerCrashed);
@@ -443,7 +474,42 @@ impl<T: Transport> BrokerSession<T> {
         Ok(Recv::Frame(h, n))
     }
 
+    /// A `put.inspect` window on `stream`: its `INVOKE_EVENT`, then its bytes in `DATA` frames of at most the
+    /// control-body bound the worker was granted, `END_STREAM` on the last (one empty frame for an empty window).
+    fn send_window(
+        &self,
+        stream: u64,
+        w: &proto::StreamWindow,
+        bytes: &[u8],
+    ) -> Result<(), io::ErrorKind> {
+        self.send(FrameType::InvokeEvent, stream, &w.encode_to_vec())?;
+        let chunk = usize::try_from(self.max_body.max(1)).unwrap_or(usize::MAX);
+        let mut parts = bytes.chunks(chunk).peekable();
+        if parts.peek().is_none() {
+            return self.send_flagged(FrameType::Data, END_STREAM, stream, &[]);
+        }
+        while let Some(part) = parts.next() {
+            let flags = if parts.peek().is_none() {
+                END_STREAM
+            } else {
+                0
+            };
+            self.send_flagged(FrameType::Data, flags, stream, part)?;
+        }
+        Ok(())
+    }
+
     fn send(&self, t: FrameType, stream: u64, body: &[u8]) -> Result<(), io::ErrorKind> {
+        self.send_flagged(t, 0, stream, body)
+    }
+
+    fn send_flagged(
+        &self,
+        t: FrameType,
+        flags: u16,
+        stream: u64,
+        body: &[u8],
+    ) -> Result<(), io::ErrorKind> {
         let body_len = u32::try_from(body.len())
             .ok()
             .filter(|l| *l <= HARD_MAX_BODY)
@@ -451,7 +517,7 @@ impl<T: Transport> BrokerSession<T> {
         let mut msg = Vec::with_capacity(HEADER_LEN + body.len());
         msg.extend_from_slice(&encode_header(&FrameHeader {
             frame_type: t,
-            flags: 0,
+            flags,
             stream_id: stream,
             body_len,
         }));

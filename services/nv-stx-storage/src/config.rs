@@ -124,6 +124,10 @@ struct DevGateValues {
     /// Absent or `false`: no get.admit gate runs, as before.
     #[serde(default)]
     get_admit: bool,
+    /// WP-D2-03 task 3: also run `put.inspect` through the gate on every whole PUT's first window, before it is staged.
+    /// Absent or `false`: no put.inspect gate runs, as before.
+    #[serde(default)]
+    put_inspect: bool,
 }
 
 /// The key path of the development gate's table.
@@ -473,6 +477,9 @@ pub(crate) struct StorageConfig {
     /// WP-D2-03 task 8: `[dev_gate] get_admit = true`, the gate also answers `get.admit` on every GET.
     #[cfg(feature = "dev-gate")]
     pub(crate) dev_gate_get_admit: bool,
+    /// WP-D2-03 task 3: `[dev_gate] put_inspect = true`, the gate also answers `put.inspect` on a PUT's first window.
+    #[cfg(feature = "dev-gate")]
+    pub(crate) dev_gate_put_inspect: bool,
     /// The effective-config generation.
     pub(crate) generation: u64,
 }
@@ -862,6 +869,8 @@ fn parse_inner(
         dev_gate_pre_publish: v.dev_gate.as_ref().is_some_and(|g| g.pre_publish),
         #[cfg(feature = "dev-gate")]
         dev_gate_get_admit: v.dev_gate.as_ref().is_some_and(|g| g.get_admit),
+        #[cfg(feature = "dev-gate")]
+        dev_gate_put_inspect: v.dev_gate.as_ref().is_some_and(|g| g.put_inspect),
         generation: eff.generation,
     })
 }

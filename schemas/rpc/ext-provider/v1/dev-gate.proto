@@ -66,3 +66,23 @@ message PrePublishReply {
   string reason = 2;                          // at most 256 bytes
   repeated MetadataEntry metadata = 3;        // outcome 1 only, in the worker's order
 }
+
+// Minor 3 (WP-D2-03 task 3): DISPATCH body of put.inspect (method 0x0002), M1 bounded inspection, answered by a
+// GateReply. SEAM-16 §3.19.5's one named exception to "bulk object bytes never in nvpv/1 bodies" (XO ruling (A),
+// owner nv-stx6, 9 November 2026): this family only, exactly one window (a whole PUT's first, at offset 0), at most
+// 65 536 bytes and never above the granted max_body, with its length and SHA-256; both sides refuse a window over the
+// bound (never truncate it), a `len` that is not the window's or a digest that does not match. Every other method of
+// the family refuses a body with a field it does not define. Local development, never isolation or performance
+// evidence. The worker leg stays nvwk/1 INVOKE + StreamWindow + DATA (§3.12).
+message InspectRequest {
+  bytes bucket = 1;                           // the bucket's canonical ID text
+  bytes key = 2;
+  uint64 size = 3;                            // the object's declared length in bytes
+  bytes content_type = 4;                     // empty = none sent
+  repeated MetadataEntry user_metadata = 5;   // ascending by name
+  uint64 offset = 6;                          // the window's logical byte offset (0 in M1)
+  uint32 len = 7;                             // the window's length; equals len(window)
+  bool eos = 8;                               // the window ends the object
+  bytes window_sha256 = 9;                    // SHA-256 of window, 32 bytes
+  bytes window = 10;                          // the window's bytes
+}

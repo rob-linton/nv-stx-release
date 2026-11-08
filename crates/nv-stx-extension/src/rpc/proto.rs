@@ -172,11 +172,49 @@ pub struct CandidateInput {
     pub user_metadata: BTreeMap<String, String>,
 }
 
+/// What a `put.inspect` gate sees of the PUT besides its window bytes (WP-D2-03 task 3, M1 bounded inspection).
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct InspectInput {
+    /// Bucket name.
+    #[prost(string, tag = "1")]
+    pub bucket: String,
+    /// Object key.
+    #[prost(string, tag = "2")]
+    pub key: String,
+    /// The object's declared length in bytes; the inspected window may cover less.
+    #[prost(uint64, tag = "3")]
+    pub size: u64,
+    /// Content type.
+    #[prost(string, tag = "4")]
+    pub content_type: String,
+    /// User metadata.
+    #[prost(btree_map = "string, string", tag = "5")]
+    pub user_metadata: BTreeMap<String, String>,
+}
+
+/// `INVOKE_EVENT` body for `put.inspect`: one window's place in the stream (SEAM-16 §3.11 stream envelope). Its bytes
+/// follow on the same stream in `DATA` frames, the last with `END_STREAM`.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct StreamWindow {
+    /// Logical byte offset of the window.
+    #[prost(uint64, tag = "1")]
+    pub offset: u64,
+    /// Window length in bytes.
+    #[prost(uint32, tag = "2")]
+    pub len: u32,
+    /// Whether the window ends the object.
+    #[prost(bool, tag = "3")]
+    pub eos: bool,
+    /// Extensions.
+    #[prost(btree_map = "string, message", tag = "100")]
+    pub extensions: BTreeMap<String, Extension>,
+}
+
 /// Hook input.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct HookInput {
     /// The input.
-    #[prost(oneof = "hook_input::Input", tags = "1, 2, 3")]
+    #[prost(oneof = "hook_input::Input", tags = "1, 2, 3, 4")]
     pub input: Option<hook_input::Input>,
 }
 
@@ -194,6 +232,9 @@ pub mod hook_input {
         /// `object.pre-publish` gates.
         #[prost(message, tag = "3")]
         Candidate(super::CandidateInput),
+        /// `put.inspect` gates; the window follows in `INVOKE_EVENT` and `DATA` frames.
+        #[prost(message, tag = "4")]
+        Inspect(super::InspectInput),
     }
 }
 

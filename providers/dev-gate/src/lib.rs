@@ -24,7 +24,7 @@ use std::time::Duration;
 
 use nv_stx_errors::ReconcileRef;
 use nv_stx_extension_api::dispatch::{
-    CandidateView, HookDispatcher, MetadataView, PrePublishOutcome,
+    CandidateView, HookDispatcher, MetadataView, PrePublishOutcome, WindowView,
 };
 use nv_stx_extension_api::errors::ExtError;
 use nv_stx_extension_api::hooks::{GateOutcome, HookId};
@@ -127,6 +127,21 @@ impl HookDispatcher for DevGate {
             deadline,
         )
     }
+
+    fn inspect_window(
+        &self,
+        ctx: &RequestContext,
+        hook: HookId,
+        input: WindowView<'_>,
+        deadline: Duration,
+    ) -> Result<GateOutcome, ExtError> {
+        self.inspect(
+            u128::from_be_bytes(*ctx.request_id().as_bytes()),
+            hook,
+            input,
+            deadline,
+        )
+    }
 }
 
 impl DevGate {
@@ -185,6 +200,23 @@ impl DevGate {
             deadline,
         )?;
         dev_gate::decode_prepublish_reply(&reply)
+    }
+
+    /// Runs one `put.inspect` gate (family minor 3) on one window, keyed by the request's operation ID
+    /// ([`HookDispatcher::inspect_window`] passes it). The window is SEAM-16 §3.19.5's one named exception to "no
+    /// object bytes in `nvpv/1` bodies": this family only, one window of at most `dev_gate::INSPECT_WINDOW_MAX`
+    /// bytes with its SHA-256; a longer window is refused here (`HookError`), never truncated. The answer is a
+    /// metadata gate's. Public for a caller with no kernel-minted `RequestContext`: a test or a bed tool.
+    pub fn inspect(
+        &self,
+        operation_id: u128,
+        hook: HookId,
+        input: WindowView<'_>,
+        deadline: Duration,
+    ) -> Result<GateOutcome, ExtError> {
+        let body = dev_gate::encode_inspect(input)?;
+        let reply = self.call(operation_id, hook, &body, deadline)?;
+        dev_gate::decode_reply(&reply)
     }
 
     /// One `DISPATCH` of `hook` with `body`; the reply body when the provider answered without a status.

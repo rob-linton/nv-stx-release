@@ -455,6 +455,9 @@ pub(crate) struct ExecHost {
     /// WP-D2-03 task 8: the `get.admit` gate every GET runs on its resolved version before `Accepted`
     /// ([`ExecHost::with_get_admit`]). `None` (every build and bed without `[dev_gate] get_admit = true`): no hook runs.
     get_admit: Option<super::pre_publish::PrePublishGate>,
+    /// WP-D2-03 task 3: the `put.inspect` gate every whole PutObject runs on its first window at W2
+    /// ([`ExecHost::with_put_inspect`]). `None` (every build and bed without `[dev_gate] put_inspect = true`): no hook runs.
+    put_inspect: Option<super::pre_publish::PrePublishGate>,
 }
 
 impl ExecHost {
@@ -529,6 +532,7 @@ impl ExecHost {
             replayed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             pre_publish: None,
             get_admit: None,
+            put_inspect: None,
         }
     }
 
@@ -577,6 +581,24 @@ impl ExecHost {
              isolation evidence)"
         );
         self.get_admit = Some(super::pre_publish::PrePublishGate { gate, package });
+        self
+    }
+
+    /// WP-D2-03 task 3 (bed `dev-gate` builds only): `gate` answers `put.inspect` (SEAM-16 §3.9 0x0002, M1 bounded
+    /// inspection) on every whole PutObject's first window at W2, before it is staged; a required gate under the `deny`
+    /// policy. The window crosses `nvpv/1` only as the dev-gate family's §3.19.5 exception. `package` is the release
+    /// digest its `HELLO` must pin, named on each `ext.hook` span.
+    #[cfg(feature = "dev-gate")]
+    pub(crate) fn with_put_inspect(
+        mut self,
+        gate: Arc<dyn nv_stx_extension_api::dispatch::HookDispatcher>,
+        package: [u8; 32],
+    ) -> Self {
+        tracing::warn!(
+            "exec: put.inspect runs through the development gate (nv-stx-plugin dev --serve; local development, never \
+             isolation or performance evidence)"
+        );
+        self.put_inspect = Some(super::pre_publish::PrePublishGate { gate, package });
         self
     }
 
@@ -2188,6 +2210,7 @@ impl SessionExec {
                 }),
             early_windows,
             pre_publish: self.host.pre_publish.clone(),
+            put_inspect: self.host.put_inspect.clone(),
         };
         match route_put(args, io) {
             Ok(c) => {

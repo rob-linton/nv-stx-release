@@ -267,6 +267,28 @@ impl LocalDevWorker {
         self.session.pre_publish(hook, context, input, deadline)
     }
 
+    /// Runs one `put.inspect` gate on one window within `deadline` (WP-D2-03 task 3): the window goes to the worker
+    /// as `INVOKE_EVENT` and `DATA` frames (SEAM-16 §3.12). The answer maps as a metadata gate's.
+    pub fn inspect(
+        &mut self,
+        hook: HookId,
+        input: proto::InspectInput,
+        window: proto::StreamWindow,
+        bytes: &[u8],
+        deadline: Duration,
+    ) -> Result<GateOutcome, ExtError> {
+        let n = self.next_invocation;
+        self.next_invocation = n.saturating_add(1);
+        let context = proto::InvocationContext {
+            invocation_id: n.to_be_bytes().to_vec(),
+            hook: 0,
+            binding_set_generation: 0,
+            deadline_ms: 0,
+        };
+        self.session
+            .inspect(hook, context, input, window, bytes, deadline)
+    }
+
     /// Delivers one `object.committed` event within `deadline`. `Ok` is the worker's `Ack`; an `Err` (a typed
     /// author error, a timeout or a crash) never changes the PUT the event describes (SEAM-16 INV-EXT-24).
     pub fn notify(
@@ -384,6 +406,7 @@ pub fn serve_dev_gate(
         let answered = match hook.name() {
             "object.committed" => serve_committed(worker, hook, body),
             "object.pre-publish" => serve_pre_publish(worker, hook, body),
+            "put.inspect" => serve_inspect(worker, hook, body),
             _ => serve_gate(worker, hook, body),
         };
         answered.map_err(|f| match f {
@@ -509,6 +532,51 @@ fn serve_pre_publish(
         ))),
         Err(e) => Err(worker_failed(&e)),
     }
+}
+
+/// One served `put.inspect` gate (family minor 3, WP-D2-03 task 3): the window is checked against its bound, length
+/// and SHA-256 before the worker sees a byte, then sent as `INVOKE` + `INVOKE_EVENT` + `DATA`; the worker's decision
+/// is the reply. A body that fails any check, or text that is not UTF-8, is `EXT_PROVIDER_UNAVAILABLE`; a missed
+/// deadline or a dead worker is its typed status, as for a metadata gate.
+#[cfg(feature = "local-launch")]
+fn serve_inspect(
+    worker: &mut LocalDevWorker,
+    hook: HookId,
+    body: &[u8],
+) -> Result<Vec<u8>, Served> {
+    use nv_stx_extension_api::provider_channel::dev_gate;
+    let utf8 = |b: Vec<u8>| String::from_utf8(b).map_err(|_| Served::BadRequest);
+    let req = dev_gate::decode_inspect(body).map_err(|_| Served::BadRequest)?;
+    if sha256(&req.window).as_slice() != req.window_sha256.as_slice() {
+        return Err(Served::BadRequest);
+    }
+    let mut user_metadata = BTreeMap::new();
+    for e in req.user_metadata {
+        user_metadata.insert(utf8(e.name)?, utf8(e.value)?);
+    }
+    let input = proto::InspectInput {
+        bucket: utf8(req.bucket)?,
+        key: utf8(req.key)?,
+        size: req.size,
+        content_type: utf8(req.content_type)?,
+        user_metadata,
+    };
+    let window = proto::StreamWindow {
+        offset: req.offset,
+        len: req.len,
+        eos: req.eos,
+        extensions: Default::default(),
+    };
+    let outcome = worker
+        .inspect(hook, input, window, &req.window, SERVE_INVOKE_DEADLINE)
+        .map_err(|e| {
+            if e == ExtError::HookError {
+                Served::BadRequest
+            } else {
+                worker_failed(&e)
+            }
+        })?;
+    dev_gate::encode_reply(&outcome).map_err(|_| Served::BadRequest)
 }
 
 fn sha256(bytes: &[u8]) -> [u8; 32] {

@@ -2059,6 +2059,7 @@ mod bed_rerun {
                     bench: None,
                     early_windows: script.early,
                     pre_publish,
+                    put_inspect: None,
                 },
                 script,
                 Seq(0xC1),
@@ -3623,5 +3624,215 @@ fn a_client_put_into_the_plugin_metadata_namespace_is_refused_without_a_gate() {
         b"x-nvstx-pluginx",
     ] {
         assert!(with_metadata(ordinary).0.is_ok(), "{ordinary:?}");
+    }
+}
+
+// =====================================================================================================================
+// WP-D2-03 task 3: put.inspect at W2 on a whole PUT's first window (SEAM-16 §3.9 0x0002, M1 bounded inspection)
+// =====================================================================================================================
+
+#[cfg(feature = "bed-config-source")]
+mod put_inspect_w2 {
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use nv_stx_errors::ext;
+    use nv_stx_extension_api::dispatch::{HookDispatcher, MetadataView, WindowView};
+    use nv_stx_extension_api::errors::ExtError;
+    use nv_stx_extension_api::hooks::{BoundedReason, GateOutcome, HookId};
+    use nv_stx_extension_api::plan::{PlanOperation, PlanRef};
+    use nv_stx_types::context::RequestContext;
+
+    use super::*;
+    use crate::exec::pre_publish::PrePublishGate;
+
+    /// What the gate saw of one window: hook code, size, offset, eos, bytes, digest.
+    type Seen = (u16, u64, u64, bool, Vec<u8>, [u8; 32]);
+
+    /// A put.inspect gate that answers with one result and records each window it was shown.
+    struct Inspector(Result<GateOutcome, ExtError>, Mutex<Vec<Seen>>);
+
+    impl HookDispatcher for Inspector {
+        fn plan(&self, _: &RequestContext, _: PlanOperation) -> Result<PlanRef, ExtError> {
+            Ok(PlanRef::Empty)
+        }
+        fn metadata_gate(
+            &self,
+            _: &RequestContext,
+            _: HookId,
+            _: MetadataView<'_>,
+            _: Duration,
+        ) -> Result<GateOutcome, ExtError> {
+            panic!("W2 never asks put.admit")
+        }
+        fn pre_publish(
+            &self,
+            _: &RequestContext,
+            _: HookId,
+            _: nv_stx_extension_api::dispatch::CandidateView<'_>,
+            _: Duration,
+        ) -> Result<nv_stx_extension_api::dispatch::PrePublishOutcome, ExtError> {
+            panic!("W2 never asks object.pre-publish")
+        }
+        fn inspect_window(
+            &self,
+            _: &RequestContext,
+            hook: HookId,
+            w: WindowView<'_>,
+            _: Duration,
+        ) -> Result<GateOutcome, ExtError> {
+            self.1.lock().unwrap().push((
+                hook.code(),
+                w.size,
+                w.offset,
+                w.eos,
+                w.bytes.to_vec(),
+                w.sha256,
+            ));
+            self.0.clone()
+        }
+    }
+
+    /// One PUT of "abc" with `answer` as its put.inspect gate: the window's result, the PUT and what the gate saw.
+    fn window_through(
+        answer: Result<GateOutcome, ExtError>,
+    ) -> (Result<(), PutRefused>, PutState, Vec<Seen>) {
+        let mut fx = Fx::std();
+        let store = MemStore::default();
+        let mut put = open(&mut fx, &store, 3);
+        let gate = Arc::new(Inspector(answer, Mutex::new(Vec::new())));
+        put.set_put_inspect(Some(PrePublishGate {
+            gate: gate.clone(),
+            package: [0x5A; 32],
+        }));
+        let w = px::WindowPosted {
+            seq: 0,
+            logical_offset: 0,
+            len: 3,
+            ..px::WindowPosted::default()
+        };
+        let r = block_on(put.window(&fx.s, &w, b"abc", fx.at(2)));
+        let seen = gate.1.lock().unwrap().clone();
+        (r, put.state(), seen)
+    }
+
+    /// ALLOW: the gate is shown the whole first window once (offset 0, end of stream, its bytes and SHA-256), and the
+    /// PUT goes on to commit.
+    #[test]
+    fn a_continue_lets_the_window_stage_and_the_put_commit() {
+        let mut fx = Fx::std();
+        let store = MemStore::default();
+        let mut put = open(&mut fx, &store, 3);
+        let gate = Arc::new(Inspector(Ok(GateOutcome::Continue), Mutex::new(Vec::new())));
+        put.set_put_inspect(Some(PrePublishGate {
+            gate: gate.clone(),
+            package: [0x5A; 32],
+        }));
+        send(&fx, &mut put, b"abc");
+        let publisher = Pub::new(Then::Commit);
+        completed(run(&fx, &mut put, &permit_abc(), &publisher));
+        assert_eq!(publisher.count(), 1);
+        let seen = gate.1.lock().unwrap().clone();
+        assert_eq!(seen.len(), 1, "one put.inspect call per PUT");
+        let (hook, size, offset, eos, bytes, sha) = &seen[0];
+        assert_eq!((*hook, *size, *offset, *eos), (0x0002, 3, 0, true));
+        assert_eq!(bytes.as_slice(), b"abc");
+        let want = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, b"abc");
+        assert_eq!(sha.as_slice(), want.as_ref());
+    }
+
+    /// DENY and every failure: the window is refused under SEAM-16 §6.1's code and the PUT is abandoned before it is
+    /// staged (policy `deny`, INV-EXT-18).
+    #[test]
+    fn a_veto_or_a_failed_gate_abandons_the_put_at_w2() {
+        let r = || BoundedReason::new("virus");
+        let cases = [
+            (Ok(GateOutcome::Deny { reason: r() }), ext::EXT_HOOK_DENIED),
+            // as for put.admit (`put_admit::gate_failure`): a hook error, an oversize window included, is unavailable
+            (Err(ExtError::HookError), ext::EXT_PROVIDER_UNAVAILABLE),
+            (Err(ExtError::HookTimeout), ext::EXT_HOOK_TIMEOUT),
+            (Err(ExtError::ProviderMissing), ext::EXT_PROVIDER_MISSING),
+            (
+                Err(ExtError::ProviderUnavailable),
+                ext::EXT_PROVIDER_UNAVAILABLE,
+            ),
+        ];
+        for (answer, want) in cases {
+            let (r, state, seen) = window_through(answer.clone());
+            let Err(r) = r else {
+                panic!("{answer:?} let the window through")
+            };
+            assert_eq!(
+                (r.check, r.status, r.error.code()),
+                (PutCheck::PutInspect, RpcStatus::Failed, want),
+                "{answer:?}"
+            );
+            assert_eq!(state, PutState::Abandoned, "{answer:?}");
+            assert_eq!(seen.len(), 1, "{answer:?}");
+        }
+    }
+
+    /// DENY (nv-stx6's condition 1): a dispatcher that does not implement put.inspect (any provider but the dev-gate
+    /// family) refuses the window by the trait's default, so the PUT is abandoned and no byte is forwarded.
+    #[test]
+    fn a_dispatcher_without_inspection_refuses_the_window() {
+        struct Plain;
+        impl HookDispatcher for Plain {
+            fn plan(&self, _: &RequestContext, _: PlanOperation) -> Result<PlanRef, ExtError> {
+                Ok(PlanRef::Empty)
+            }
+            fn metadata_gate(
+                &self,
+                _: &RequestContext,
+                _: HookId,
+                _: MetadataView<'_>,
+                _: Duration,
+            ) -> Result<GateOutcome, ExtError> {
+                panic!("W2 never asks put.admit")
+            }
+            fn pre_publish(
+                &self,
+                _: &RequestContext,
+                _: HookId,
+                _: nv_stx_extension_api::dispatch::CandidateView<'_>,
+                _: Duration,
+            ) -> Result<nv_stx_extension_api::dispatch::PrePublishOutcome, ExtError> {
+                panic!("W2 never asks object.pre-publish")
+            }
+        }
+        let mut fx = Fx::std();
+        let store = MemStore::default();
+        let mut put = open(&mut fx, &store, 3);
+        put.set_put_inspect(Some(PrePublishGate {
+            gate: Arc::new(Plain),
+            package: [0x5A; 32],
+        }));
+        let w = px::WindowPosted {
+            seq: 0,
+            logical_offset: 0,
+            len: 3,
+            ..px::WindowPosted::default()
+        };
+        let Err(r) = block_on(put.window(&fx.s, &w, b"abc", fx.at(2))) else {
+            panic!("the default inspect_window let a window through")
+        };
+        assert_eq!(
+            (r.check, r.error.code()),
+            (PutCheck::PutInspect, ext::EXT_PROVIDER_UNAVAILABLE)
+        );
+        assert_eq!(put.state(), PutState::Abandoned);
+    }
+
+    /// PRESERVE: without a bound gate no put.inspect runs.
+    #[test]
+    fn no_gate_runs_no_inspection() {
+        let mut fx = Fx::std();
+        let store = MemStore::default();
+        let mut put = open(&mut fx, &store, 3);
+        put.set_put_inspect(None);
+        send(&fx, &mut put, b"abc");
+        let publisher = Pub::new(Then::Commit);
+        completed(run(&fx, &mut put, &permit_abc(), &publisher));
+        assert_eq!(publisher.count(), 1);
     }
 }

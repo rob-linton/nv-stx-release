@@ -11,7 +11,7 @@
 
 use prost::Message as _;
 
-use crate::dispatch::{CandidateView, MetadataView, PrePublishOutcome};
+use crate::dispatch::{CandidateView, MetadataView, PrePublishOutcome, WindowView};
 use crate::errors::ExtError;
 use crate::hooks::{BoundedReason, GateOutcome};
 
@@ -19,8 +19,9 @@ use crate::hooks::{BoundedReason, GateOutcome};
 pub const FAMILY: &str = "nv-stx.dev-gate.v1";
 /// Its major version.
 pub const MAJOR: u32 = 1;
-/// Its minor version (1: the `object.committed` method; 2: the `object.pre-publish` method).
-pub const MINOR: u32 = 2;
+/// Its minor version (1: the `object.committed` method; 2: the `object.pre-publish` method; 3: the `put.inspect`
+/// method, one bounded window, [`InspectRequest`]).
+pub const MINOR: u32 = 3;
 
 /// `PrePublishReply.outcome`: publish, with the worker's proposal.
 pub const PREPUBLISH_PUBLISH: u32 = 1;
@@ -80,7 +81,44 @@ pub fn encode_candidate(input: CandidateView<'_>) -> Vec<u8> {
 
 /// Decodes an `object.pre-publish` request body.
 pub fn decode_candidate(body: &[u8]) -> Result<CandidateRequest, ExtError> {
+    fields_at_most(body, 5)?;
     CandidateRequest::decode(body).map_err(|_| ExtError::ProviderUnavailable)
+}
+
+/// Refuses a body with a top-level field numbered above `max`, the method's last field, instead of skipping it: only
+/// `put.inspect` (minor 3) carries a window (SEAM-16 §3.19.5's one named exception), and every other method refuses a
+/// body that carries one (`ProviderUnavailable`), so no window bytes ride another method unseen.
+fn fields_at_most(body: &[u8], max: u64) -> Result<(), ExtError> {
+    fn varint(b: &mut &[u8]) -> Option<u64> {
+        let mut v = 0u64;
+        for shift in (0..64).step_by(7) {
+            let (&byte, rest) = b.split_first()?;
+            *b = rest;
+            v |= u64::from(byte & 0x7F) << shift;
+            if byte & 0x80 == 0 {
+                return Some(v);
+            }
+        }
+        None
+    }
+    let mut b = body;
+    while !b.is_empty() {
+        let key = varint(&mut b).ok_or(ExtError::ProviderUnavailable)?;
+        if key >> 3 > max {
+            return Err(ExtError::ProviderUnavailable);
+        }
+        let skip = match key & 7 {
+            0 => varint(&mut b).map(|_| 0),
+            1 => Some(8),
+            2 => varint(&mut b).and_then(|n| usize::try_from(n).ok()),
+            5 => Some(4),
+            _ => None,
+        };
+        b = skip
+            .and_then(|n| b.get(n..))
+            .ok_or(ExtError::ProviderUnavailable)?;
+    }
+    Ok(())
 }
 
 /// Encodes an `object.pre-publish` reply: the worker's answer, or `Err(reason)` for its typed author error.
@@ -136,6 +174,85 @@ pub fn decode_prepublish_reply(body: &[u8]) -> Result<PrePublishOutcome, ExtErro
         PREPUBLISH_INDETERMINATE => Ok(PrePublishOutcome::Indeterminate { reason }),
         PREPUBLISH_ERROR => Err(ExtError::HookError),
         _ => Err(ExtError::ProviderUnavailable),
+    }
+}
+
+/// The largest window a `put.inspect` `DISPATCH` carries (minor 3): the `nvwk/1` control-body bound, so the worker leg
+/// is one `DATA` frame; below `nvpv/1`'s granted `max_body` with room for the request's other fields.
+pub const INSPECT_WINDOW_MAX: usize = 64 * 1024;
+
+/// The `put.inspect` `DISPATCH` body (minor 3, WP-D2-03 task 3). SEAM-16 §3.19.5's one named exception to "bulk object
+/// bytes never in `nvpv/1` bodies" (owner nv-stx6, XO ruling (A), 9 November 2026): this family only, exactly one
+/// window (the PUT's first granted window), at most [`INSPECT_WINDOW_MAX`] bytes, with its length and SHA-256. Local
+/// development, never isolation or performance evidence.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct InspectRequest {
+    /// The bucket's canonical ID text.
+    #[prost(bytes = "vec", tag = "1")]
+    pub bucket: Vec<u8>,
+    /// The object key.
+    #[prost(bytes = "vec", tag = "2")]
+    pub key: Vec<u8>,
+    /// The object's declared length in bytes.
+    #[prost(uint64, tag = "3")]
+    pub size: u64,
+    /// The client's `Content-Type`; empty when none.
+    #[prost(bytes = "vec", tag = "4")]
+    pub content_type: Vec<u8>,
+    /// `x-amz-meta-*`, ascending by name.
+    #[prost(message, repeated, tag = "5")]
+    pub user_metadata: Vec<MetadataEntry>,
+    /// The window's logical byte offset.
+    #[prost(uint64, tag = "6")]
+    pub offset: u64,
+    /// The window's length in bytes; equals `window`'s.
+    #[prost(uint32, tag = "7")]
+    pub len: u32,
+    /// Whether the window ends the object.
+    #[prost(bool, tag = "8")]
+    pub eos: bool,
+    /// SHA-256 of `window`.
+    #[prost(bytes = "vec", tag = "9")]
+    pub window_sha256: Vec<u8>,
+    /// The window's bytes.
+    #[prost(bytes = "vec", tag = "10")]
+    pub window: Vec<u8>,
+}
+
+/// Encodes the `put.inspect` request body of `input`; a window above [`INSPECT_WINDOW_MAX`] is refused
+/// (`HookError`), never truncated.
+pub fn encode_inspect(input: WindowView<'_>) -> Result<Vec<u8>, ExtError> {
+    let len = u32::try_from(input.bytes.len())
+        .ok()
+        .filter(|_| input.bytes.len() <= INSPECT_WINDOW_MAX)
+        .ok_or(ExtError::HookError)?;
+    Ok(InspectRequest {
+        bucket: input.bucket.to_vec(),
+        key: input.key.to_vec(),
+        size: input.size,
+        content_type: input.content_type.to_vec(),
+        user_metadata: entries(input.user_metadata),
+        offset: input.offset,
+        len,
+        eos: input.eos,
+        window_sha256: input.sha256.to_vec(),
+        window: input.bytes.to_vec(),
+    }
+    .encode_to_vec())
+}
+
+/// Decodes a `put.inspect` request body and checks its window's bounds: a body that does not decode, a window above
+/// [`INSPECT_WINDOW_MAX`], a length that is not the window's or a digest that is not 32 bytes is refused
+/// (`ProviderUnavailable`). The receiver still checks the digest against the bytes before the gate sees them.
+pub fn decode_inspect(body: &[u8]) -> Result<InspectRequest, ExtError> {
+    let r = InspectRequest::decode(body).map_err(|_| ExtError::ProviderUnavailable)?;
+    let fits = r.window.len() <= INSPECT_WINDOW_MAX
+        && u32::try_from(r.window.len()).ok() == Some(r.len)
+        && r.window_sha256.len() == 32;
+    if fits {
+        Ok(r)
+    } else {
+        Err(ExtError::ProviderUnavailable)
     }
 }
 
@@ -220,6 +337,7 @@ pub fn encode_committed(input: CommittedView<'_>) -> Vec<u8> {
 
 /// Decodes an `object.committed` request body.
 pub fn decode_committed(body: &[u8]) -> Result<CommittedRequest, ExtError> {
+    fields_at_most(body, 5)?;
     CommittedRequest::decode(body).map_err(|_| ExtError::ProviderUnavailable)
 }
 
@@ -301,6 +419,7 @@ pub fn encode_request(input: MetadataView<'_>) -> Vec<u8> {
 
 /// Decodes a request body.
 pub fn decode_request(body: &[u8]) -> Result<GateRequest, ExtError> {
+    fields_at_most(body, 2)?;
     GateRequest::decode(body).map_err(|_| ExtError::ProviderUnavailable)
 }
 
@@ -503,5 +622,91 @@ mod tests {
             .map(|e| (e.name.as_slice(), e.value.as_slice()))
             .collect();
         assert_eq!(got, md.to_vec());
+    }
+
+    fn window(bytes: &[u8]) -> WindowView<'_> {
+        WindowView {
+            bucket: b"bk_x",
+            key: b"k/1",
+            size: 1 << 20,
+            content_type: b"text/csv",
+            user_metadata: &[],
+            offset: 0,
+            eos: false,
+            bytes,
+            sha256: [0x11; 32],
+        }
+    }
+
+    /// ALLOW: one window at the bound round-trips with its length, digest and place (SEAM-16 §3.19.5, minor 3).
+    #[test]
+    fn an_inspect_window_round_trips_up_to_the_bound() {
+        let bytes = vec![0xAB; INSPECT_WINDOW_MAX];
+        let r = decode_inspect(&encode_inspect(window(&bytes)).unwrap()).unwrap();
+        assert_eq!((r.offset, r.eos, r.size), (0, false, 1 << 20));
+        assert_eq!(r.len as usize, INSPECT_WINDOW_MAX);
+        assert_eq!(r.window, bytes);
+        assert_eq!(r.window_sha256, vec![0x11; 32]);
+    }
+
+    /// DENY (nv-stx6's conditions 1 and 2): a window over the bound is refused on both sides, never truncated; a length
+    /// or digest that is not the window's is refused; and every other method of the family refuses a body that carries
+    /// a window, so window bytes ride only `put.inspect`.
+    #[test]
+    fn an_oversize_or_inconsistent_window_and_a_window_on_another_method_are_refused() {
+        let over = vec![0; INSPECT_WINDOW_MAX + 1];
+        assert_eq!(encode_inspect(window(&over)), Err(ExtError::HookError));
+        let forged = InspectRequest {
+            len: over.len() as u32,
+            window_sha256: vec![0; 32],
+            window: over,
+            ..InspectRequest::default()
+        };
+        assert_eq!(
+            decode_inspect(&forged.encode_to_vec()),
+            Err(ExtError::ProviderUnavailable)
+        );
+        let good = InspectRequest {
+            len: 3,
+            window_sha256: vec![0; 32],
+            window: b"abc".to_vec(),
+            ..InspectRequest::default()
+        };
+        assert!(decode_inspect(&good.encode_to_vec()).is_ok());
+        for bad in [
+            InspectRequest {
+                len: 4,
+                ..good.clone()
+            },
+            InspectRequest {
+                window_sha256: vec![0; 31],
+                ..good.clone()
+            },
+        ] {
+            assert_eq!(
+                decode_inspect(&bad.encode_to_vec()),
+                Err(ExtError::ProviderUnavailable)
+            );
+        }
+        // a window on put.admit, object.pre-publish or object.committed is refused, never skipped
+        let body = encode_inspect(window(b"abc")).unwrap();
+        assert_eq!(decode_request(&body), Err(ExtError::ProviderUnavailable));
+        assert_eq!(decode_candidate(&body), Err(ExtError::ProviderUnavailable));
+        assert_eq!(decode_committed(&body), Err(ExtError::ProviderUnavailable));
+        // PRESERVE: their own bodies still decode, and a truncated body is refused
+        let md: [(&[u8], &[u8]); 1] = [(b"a", b"1")];
+        let own = encode_candidate(CandidateView {
+            bucket: b"bk_x",
+            key: b"k",
+            size: 3,
+            content_type: b"",
+            user_metadata: &md,
+        });
+        assert!(decode_candidate(&own).is_ok());
+        assert!(decode_committed(&own).is_ok());
+        assert_eq!(
+            decode_candidate(&own[..own.len() - 1]),
+            Err(ExtError::ProviderUnavailable)
+        );
     }
 }

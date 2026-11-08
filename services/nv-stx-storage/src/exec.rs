@@ -114,6 +114,9 @@ pub(crate) mod put_admit;
 // WP-D2-02 slice 2: object.pre-publish at W5 and the kernel recheck of its proposal (bed only)
 #[cfg(feature = "bed-config-source")]
 pub(crate) mod pre_publish;
+// WP-D2-03 task 3: put.inspect at W2 on a whole PUT's first window (bed only)
+#[cfg(feature = "bed-config-source")]
+pub(crate) mod put_inspect;
 #[cfg(feature = "bed-config-source")]
 pub(crate) mod reclaim;
 #[cfg(feature = "bed-config-source")]

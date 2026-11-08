@@ -171,6 +171,8 @@ pub(crate) enum PutCheck {
     PrePublish,
     /// The client's metadata names a binding's `x-nvstx-plugin-*` namespace.
     ReservedMetadata,
+    /// `put.inspect` (W2, the first window) denied or failed.
+    PutInspect,
 }
 
 /// SEAM-16 §3.10 (merge rule): the `x-nvstx-plugin-<binding>-*` metadata names only a binding's gate may write.
@@ -446,6 +448,9 @@ pub(crate) struct PutExec<'s, St: EncodedStore, E: IdEntropy> {
     /// WP-D2-02 slice 2: the bed's `object.pre-publish` gate, run at W5 on a whole PUT (never a part).
     #[cfg(feature = "bed-config-source")]
     pre_publish: Option<super::pre_publish::PrePublishGate>,
+    /// WP-D2-03 task 3: the bed's `put.inspect` gate, run at W2 on a whole PUT's first window (never a part's).
+    #[cfg(feature = "bed-config-source")]
+    put_inspect: Option<super::pre_publish::PrePublishGate>,
 }
 
 impl<St: EncodedStore, E: IdEntropy> core::fmt::Debug for PutExec<'_, St, E> {
@@ -625,6 +630,8 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
             deferred: None,
             #[cfg(feature = "bed-config-source")]
             pre_publish: None,
+            #[cfg(feature = "bed-config-source")]
+            put_inspect: None,
         })
     }
 
@@ -632,6 +639,12 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
     #[cfg(feature = "bed-config-source")]
     pub(crate) fn set_pre_publish(&mut self, gate: Option<super::pre_publish::PrePublishGate>) {
         self.pre_publish = gate;
+    }
+
+    /// WP-D2-03 task 3: runs `gate` as this PUT's `put.inspect` on its first window at W2 (SEAM-16 §3.9 0x0002).
+    #[cfg(feature = "bed-config-source")]
+    pub(crate) fn set_put_inspect(&mut self, gate: Option<super::pre_publish::PrePublishGate>) {
+        self.put_inspect = gate;
     }
 
     /// The `Accepted` body (D9-4 adds `windows` and `payload_bind`).
@@ -714,6 +727,16 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
         // duplicated or reordered window changes it (SEAM-08 bit 18)
         self.received_crc32c =
             crc32c_combine(self.received_crc32c, posted.crc32c, u64::from(posted.len));
+        // WP-D2-03 task 3, W2 (SEAM-16 §3.9 0x0002, M1 bounded inspection): a whole PUT's first window goes to the bed's
+        // put.inspect gate before it is staged; a veto or a failure abandons the PUT with nothing published
+        #[cfg(feature = "bed-config-source")]
+        if let (0, None, Some(g)) = (posted.logical_offset, &self.part, self.put_inspect.as_ref()) {
+            let eos = u64::from(posted.len) == self.req.len;
+            if let Err((status, c)) = super::put_inspect::run(g, &self.ctx, &self.req, bytes, eos) {
+                let r = refusal(PutCheck::PutInspect, status, code(c), false);
+                return Err(self.abandon(r));
+            }
+        }
         let Some(ingest) = self.ingest.as_mut() else {
             let r = internal(PutCheck::Order);
             return Err(self.abandon(r));
