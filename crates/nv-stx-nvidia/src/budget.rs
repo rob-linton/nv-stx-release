@@ -139,7 +139,7 @@ fn page_size(auxv: &[u8]) -> Result<u64, String> {
 }
 
 #[cfg(test)]
-#[allow(clippy::expect_used)] // SEAM-01 §3.11 allows these in tests
+#[allow(clippy::expect_used)] // unit tests; SEAM-01 §3.11 allows these in tests
 mod tests {
     use super::*;
 
