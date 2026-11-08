@@ -1204,7 +1204,7 @@ impl SessionExec {
         if matches!(req.version, VersionSelector::Current) {
             served.store(true, std::sync::atomic::Ordering::Release);
         }
-        tracing::info!(bytes = sent, windows = seq, payload_check = ?get.payload_check(), "exec: GET served (pilot)");
+        tracing::debug!(bytes = sent, windows = seq, payload_check = ?get.payload_check(), "exec: GET served (pilot)");
         ok_with(proto::response_envelope::Body::Completed(read_done(
             sent,
             get.payload_check() == PayloadCheck::DigestVerified,
@@ -1957,6 +1957,10 @@ impl ExecConn for SessionExec {
         let answer = self.dispatch_traced(env, d, kind, io);
         let children = super::spans::close();
         let op = super::spans::op_of(d.target.as_ref().and_then(|t| t.kind.as_ref()));
+        // D36 / SEAM-18 §3.14: nothing is formatted for a span that is not recorded
+        if !self.host.spans.attached() || !super::spans::keep(env, &answer) {
+            return answer;
+        }
         let took = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
         let span = super::spans::span_id();
         self.host.spans.record(&super::spans::dispatch_lines(
