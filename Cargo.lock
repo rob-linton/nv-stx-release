@@ -2623,6 +2623,7 @@ name = "nv-stx-metadata"
 version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
+ "crc-fast",
  "nv-stx-errors",
  "nv-stx-types",
  "prost 0.14.4",

@@ -27,6 +27,9 @@ nv-stx-types  = { workspace = true }
 # SEAM-03 §3.5/§3.6.11: record bodies are proto3 via prost (pure serialization, INV-MD-59); policy class [product], as
 # for nv-stx-extension's nvwk/1 bodies.
 prost         = { workspace = true }
+# SEAM-03 OD-MD-17: the §3.5 value CRC32C, a pure hash crate (INV-MD-59); policy class [library], the workspace pin
+# (`std` only: no `ffi`, no `panic-handler`), as for nv-stx-format (D36 WP-D0-15). Run-time CPU detection.
+crc-fast      = { workspace = true }
 # Zeroises the §3.16 `CredentialAnswer` signing key on drop ("zeroised by both ends after use"); policy class [library].
 zeroize       = { workspace = true }
 
