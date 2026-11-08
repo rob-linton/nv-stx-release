@@ -157,7 +157,12 @@ pub(crate) enum PutCheck {
     Cancelled,
     /// `object.pre-publish` (W5) denied, failed or proposed what the recheck refuses.
     PrePublish,
+    /// The client's metadata names a binding's `x-nvstx-plugin-*` namespace.
+    ReservedMetadata,
 }
+
+/// SEAM-16 §3.10 (merge rule): the `x-nvstx-plugin-<binding>-*` metadata names only a binding's gate may write.
+pub(crate) const PLUGIN_METADATA_PREFIX: &[u8] = b"x-nvstx-plugin-";
 
 /// A refused PUT step: the response status and its SEAM-20 error. Only these two are rendered.
 #[derive(Debug)]
@@ -476,6 +481,21 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
             ),
             _ => return Err(internal(PutCheck::Engine)),
         };
+        // WP-D2-02 slice 2 (SEAM-16 §3.10 merge rule): a client never writes a binding's namespace, on every PUT, with
+        // or without a bound gate: otherwise a client could forge what reads as a gate's annotation. Refused before any
+        // byte is staged, as an invalid name (S3 InvalidArgument)
+        if metadata
+            .user_metadata
+            .iter()
+            .any(|(n, _)| n.starts_with(PLUGIN_METADATA_PREFIX))
+        {
+            return Err(refusal(
+                PutCheck::ReservedMetadata,
+                RpcStatus::Failed,
+                code(dm::DM_INVALID_NAME),
+                false,
+            ));
+        }
         let pass = admitted
             .stage_pass
             .ok_or_else(|| internal(PutCheck::Engine))?;

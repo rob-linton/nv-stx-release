@@ -2920,3 +2920,67 @@ mod pre_publish_w5 {
         assert_eq!(publisher.count(), 1);
     }
 }
+
+/// WP-D2-02 slice 2 (the XO's HIGH on L4): a client PUT whose `x-amz-meta-*` names a binding's `x-nvstx-plugin-*`
+/// namespace is refused at accept, before any byte, with no gate bound (DENY); a PUT with ordinary metadata, including
+/// a name that only contains the text, is accepted (ALLOW).
+#[test]
+fn a_client_put_into_the_plugin_metadata_namespace_is_refused_without_a_gate() {
+    let with_metadata = |name: &[u8]| {
+        let mut fx = Fx::std();
+        let g = reserve_write(&mut fx, A, 1);
+        let mut env = put_with(A, &lb_put_claim(A), v("token-put-stage-a"), GEN, Some(3), g);
+        set_attempt(&mut env, 1);
+        let Some(proto::envelope::Body::Dispatch(d)) = env.body.as_mut() else {
+            unreachable!("put_with builds a Dispatch")
+        };
+        let Some(px::target_identity::Kind::Put(t)) =
+            d.target.as_mut().and_then(|t| t.kind.as_mut())
+        else {
+            unreachable!("put_with targets a PUT")
+        };
+        t.user_metadata = vec![px::UserMetadataEntry {
+            name: name.to_vec(),
+            value: b"yes".to_vec(),
+        }];
+        let a = admitted(fx.admit(&env, fx.at(1)));
+        let store = MemStore::default();
+        let r = PutExec::accept(
+            &fx.s,
+            a,
+            &store,
+            store_scope(),
+            lb_peer(),
+            Timeouts::default(),
+            &RECORD_PATH,
+            Seq(0xC1),
+            fx.at(1),
+        )
+        .map(|_| ());
+        (r, store.written.lock().unwrap().len())
+    };
+    for forged in [
+        &b"x-nvstx-plugin-dev-checked"[..],
+        b"x-nvstx-plugin-other-binding-k",
+        b"x-nvstx-plugin-",
+    ] {
+        let (r, written) = with_metadata(forged);
+        let e = r.expect_err("a forged plugin annotation is refused");
+        assert_eq!(
+            (e.check, e.status, e.error.code()),
+            (
+                PutCheck::ReservedMetadata,
+                RpcStatus::Failed,
+                nv_stx_errors::dm::DM_INVALID_NAME
+            )
+        );
+        assert_eq!(written, 0, "nothing staged");
+    }
+    for ordinary in [
+        &b"checked"[..],
+        b"my-x-nvstx-plugin-note",
+        b"x-nvstx-pluginx",
+    ] {
+        assert!(with_metadata(ordinary).0.is_ok(), "{ordinary:?}");
+    }
+}
