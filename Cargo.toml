@@ -214,6 +214,10 @@ url                 = { version = "=2.5.8", default-features = false, features =
 # probe and the WP-M0-11 fit harness, both test tooling (dev-dependencies); CP-014 itself will need the same calls.
 # 1.1.5 (2026-09-16).
 rustix        = { version = "=1.1.5", default-features = false, features = ["std", "fs"] }
+# SEAM-16 OD-EXT-36 (a) (the XO's ruling (i), 8 November 2026): a provider process adopts its systemd socket-unit
+# listener (LISTEN_PID/LISTEN_FDS) through this crate, so nv-stx-provider-sdk stays forbid(unsafe_code). 1.0.2
+# (Apache-2.0); confined to nv-stx-provider-sdk ([first-party.confined]); its winapi side is cfg(windows), never built
+listenfd      = { version = "=1.0.2", default-features = false }
 # Concurrency model checker for the SEAM-10 registered-memory lifecycle (WP-M0-09 task 1 part B3b): a
 # dev-dependency of nv-stx-nvidia only, never in a release graph. The loom chain was already in Cargo.lock and
 # dependency-policy.toml [library] (WP-M0-14, cfg(loom) entries) at these versions.
