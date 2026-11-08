@@ -45,7 +45,6 @@ use nv_stx_mgmt_api::auth::{LoginRequest, MeView, SESSIONS_PATH};
 use nv_stx_mgmt_api::console::CONSOLE_BINDINGS_PATH;
 use nv_stx_mgmt_api::discovery;
 use nv_stx_mgmt_api::health::{HealthStatus, HealthView};
-use nv_stx_mgmt_api::meta::AuthorityScopeWire;
 use nv_stx_mgmt_api::node;
 use nv_stx_mgmt_api::operation::{Operation, OperationList, OperationRecord};
 use nv_stx_mgmt_api::package::UPLOADS_PATH;
@@ -524,9 +523,18 @@ async fn route<S: AsyncRead + Unpin>(
     }
 }
 
-/// The compiled discovery features, computed once from the coverage manifest and `ROUTES` (`None`: a build defect).
-static FEATURES: LazyLock<Option<Vec<discovery::FeatureStatus>>> =
-    LazyLock::new(|| discovery::features().ok());
+/// This host's discovery facts (S1.6 task 4, S4-R2..R4): the zero-plugin host installs no provider role, so every
+/// role-owned feature is `feature_not_installed`; without a packages store the routes that need it
+/// (`discovery::row_dependency`) make their features `dependency_unavailable`.
+pub(crate) fn host_facts(host: &ClaimHost) -> discovery::HostFacts {
+    let mut facts = discovery::HostFacts::default();
+    if host.packages.is_none() {
+        facts
+            .unavailable_dependencies
+            .insert(discovery::HostDependency::PackagesStore);
+    }
+    facts
+}
 
 /// The served OpenAPI document, built once (`None`: a build defect).
 static OPENAPI: LazyLock<Option<Vec<u8>>> = LazyLock::new(|| {
@@ -535,20 +543,13 @@ static OPENAPI: LazyLock<Option<Vec<u8>>> = LazyLock::new(|| {
         .and_then(|v| serde_json::to_vec(&v).ok())
 });
 
-/// `GET /v1/capabilities` (SEAM-17 §3.11, S6-R4): node authority, this node, the compiled features. Not permission to
-/// invoke anything (ADMIN §3 L95).
+/// `GET /v1/capabilities` (SEAM-17 §3.11, S6-R4): node authority, this node, the compiled features in this host's
+/// states (S1.6 task 4). Not permission to invoke anything (ADMIN §3 L95).
 fn capabilities(host: &ClaimHost) -> Answer {
     let internal = || Answer::Refused(Refusal::problem(err::ERR_INTERNAL));
     // never an empty feature list for a manifest that did not parse (SEAM-20 INV-ERR-09)
-    let Some(features) = FEATURES.as_ref() else {
+    let Ok(body) = discovery::node_capabilities(host.node.to_text(), &host_facts(host)) else {
         return internal();
-    };
-    let body = discovery::Capabilities {
-        authority_scope: AuthorityScopeWire::Node,
-        authority_id: host.node.to_text(),
-        api_versions: vec!["v1".to_owned()],
-        registry_version: nv_stx_mgmt_api::REGISTRY_VERSION,
-        features: features.clone(),
     };
     serde_json::to_vec(&body).map_or_else(|_| internal(), |b| Answer::Json(200, b))
 }

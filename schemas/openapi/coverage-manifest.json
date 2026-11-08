@@ -55,7 +55,12 @@
       "state": "planned",
       "operations": [],
       "tests": [],
-      "requirement_refs": ["COV API-B04"]
+      "owner": {
+        "seam": "SEAM-17",
+        "provider": "product_admin"
+      },
+      "requirement_refs": ["COV API-B04"],
+      "notes": "S1.6 task 4 (S4-R2): the owner's provider role is product_admin (CP-023, SEAM-17 §3.11's example). On a host where that role is not installed (the zero-plugin host installs none), /v1/capabilities lists API-B04 as unavailable / feature_not_installed / missing [{provider_role: product_admin}], never omitted. Its routes come with ProductDispatch (S1.18); until then requests to them stay unrouted (404)."
     },
     {
       "feature_id": "API-B05",

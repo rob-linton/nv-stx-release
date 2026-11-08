@@ -604,6 +604,81 @@ fn the_discovery_verbs_and_api_get() {
     let _ = std::fs::remove_dir_all(d);
 }
 
+/// A capabilities body with an available, a not-installed and a dependency-unavailable feature (S1.6 task 4).
+const CAPS: &str = r#"{"authority_scope":"node","authority_id":"nd_00000000000000000000000001","api_versions":["v1"],"registry_version":1,"features":[{"feature_id":"API-B24","state":"implemented-unqualified","stage":"M0"},{"feature_id":"API-B04","state":"unavailable","stage":"M1","code":"feature_not_installed","missing":[{"provider_role":"product_admin"}]},{"feature_id":"API-B29","state":"unavailable","stage":"M0","code":"dependency_unavailable","missing":[{"provider_role":"product_admin"},{"dependency":"packages_store"}]}]}"#;
+
+/// `capabilities show` (S4-R7): the table is FEATURE STATE STAGE CODE MISSING, `-` for an empty cell, MISSING
+/// comma-joined; `--output json` prints the body unchanged, and that body decodes with the new members. DENY: an
+/// inconsistent feature status is no table (the raw body prints).
+#[test]
+fn capabilities_show_renders_feature_states() {
+    let t = capabilities_table(CAPS.as_bytes()).unwrap();
+    let rows: Vec<Vec<&str>> = t.lines().map(|l| l.split_whitespace().collect()).collect();
+    assert_eq!(
+        rows,
+        vec![
+            vec!["FEATURE", "STATE", "STAGE", "CODE", "MISSING"],
+            vec!["API-B24", "implemented-unqualified", "M0", "-", "-"],
+            vec![
+                "API-B04",
+                "unavailable",
+                "M1",
+                "feature_not_installed",
+                "provider_role=product_admin"
+            ],
+            vec![
+                "API-B29",
+                "unavailable",
+                "M0",
+                "dependency_unavailable",
+                "provider_role=product_admin,dependency=packages_store"
+            ],
+        ]
+    );
+    let lines: Vec<&str> = t.lines().collect();
+    assert_eq!(
+        lines[0].find("MISSING"),
+        lines[2].find("provider_role="),
+        "{t}"
+    );
+    let (code, out, lines) = run_seq(
+        Command::CapabilitiesShow,
+        Output::Table,
+        vec![(200, CAPS.to_owned())],
+        "caps-table",
+    );
+    assert_eq!(
+        (code, lines),
+        (0, vec!["GET /v1/capabilities HTTP/1.1".to_owned()])
+    );
+    assert_eq!(String::from_utf8(out).unwrap(), t);
+    let (code, out, _) = run_seq(
+        Command::CapabilitiesShow,
+        Output::Json,
+        vec![(200, CAPS.to_owned())],
+        "caps-json",
+    );
+    assert_eq!(code, 0);
+    assert_eq!(out, CAPS.as_bytes(), "json is the body unchanged");
+    let c: Capabilities = serde_json::from_slice(&out).unwrap();
+    assert_eq!(
+        c.features[2].missing,
+        vec![
+            nv_stx_mgmt_api::discovery::MissingDependency::ProviderRole(
+                nv_stx_mgmt_api::discovery::ProviderRole::ProductAdmin
+            ),
+            nv_stx_mgmt_api::discovery::MissingDependency::Dependency(
+                nv_stx_mgmt_api::discovery::HostDependency::PackagesStore
+            ),
+        ]
+    );
+    // DENY: unavailable with no code is not a capabilities body, so no table
+    let odd = CAPS.replacen(r#","code":"feature_not_installed""#, "", 1);
+    assert_ne!(odd, CAPS);
+    assert_eq!(capabilities_table(odd.as_bytes()), None);
+    assert_eq!(capabilities_table(br#"{"x":1}"#), None);
+}
+
 /// The operation of one built request: its request line resolved against the compiled route registry.
 fn operation_of(request: &str) -> &'static str {
     let line = request.lines().next().unwrap();
