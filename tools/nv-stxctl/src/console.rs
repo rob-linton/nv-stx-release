@@ -2,9 +2,19 @@
 //! 8 November 2026; SEAM-23 §3.23 and OD-CON-12 (a)): the workstation CLI against the console API.
 //!
 //! `nv-stxctl [--profile <name>] [--authority console] [--endpoint https://<host>[:<port>]] [--pin sha256:<hex>]
-//! [--token-file <path>] [--output table|json] console devices list`
+//! [--token-file <path>] [--output table|json] <command>`
 //!
 //! - `console devices list`: `GET /v1/system/registered-devices`, the console's registry.
+//! - `console authorizations list [--user-code <code>]` (WP-D1-14 slice 2; SEAM-23 §3.4.3, §3.23):
+//!   `GET /v1/system/device-authorizations?state=pending`, the cards waiting for approval, or `?user_code=<code>`, the
+//!   one pending authorization a card displays.
+//! - `console authorizations approve <user_code> --fingerprint nvfp1:… [--actions <a,b,…>] [--reason <text>]`
+//!   (SEAM-23 §3.23): finds the one pending authorization under the user code, then
+//!   `POST /v1/system/device-authorizations/{dz}/approve` `{expected_fingerprint, delegated_actions, reason}`. The
+//!   console approves only when the fingerprint is the card's (§3.4.3), so a user code alone claims nothing
+//!   (INV-CON-04). No pending authorization under the code is exit 5 (`not_found`) with nothing sent; a refusal (a
+//!   read-only administrator's `AUZ_DENIED`, a wrong fingerprint) exits by its problem; a lost answer to the approve
+//!   is 12 (`outcome_unknown`).
 //! - `--pin` (or a console profile's `pin`) is `sha256:` and 64 lowercase hex digits: the SHA-256 of the console's
 //!   TLS anchor certificate DER, the `ca_sha256` that `nv-stx-console pin` prints and a card registers (SEAM-23
 //!   §3.4.1), never an SPKI hash. The connection is verified only by SEAM-13's `console_client_config`: TLS 1.3, the
@@ -22,24 +32,79 @@
 use std::io::Write;
 use std::path::PathBuf;
 
+use nv_stx_errors::map::cli::exit_code;
+use nv_stx_errors::{Effect, ErrorKind};
+use nv_stx_identity::node::NodeFingerprint;
 use nv_stx_identity::tls::console::{ConsolePin, console_client_config};
 use nv_stx_mgmt_api::health::get_request;
+use nv_stx_types::id::DeviceAuthorizationId;
 
 use crate::remote::{
-    EXIT_INTERNAL, EXIT_USAGE, Output, OwnerCheck, exchange_over, load_token, output,
+    EXIT_INTERNAL, EXIT_USAGE, Failure, Output, OwnerCheck, exchange_over, load_token, output,
     parse_endpoint, problem_exit, transport_exit,
 };
 
 /// The console registry (SEAM-23 §3.13).
 const REGISTERED_DEVICES_PATH: &str = "/v1/system/registered-devices";
+/// The device authorizations (SEAM-23 §3.4.3).
+const DEVICE_AUTHORIZATIONS_PATH: &str = "/v1/system/device-authorizations";
+/// The approve `reason` when `--reason` is absent.
+const DEFAULT_REASON: &str = "approved with nv-stxctl";
 /// The `User-Agent`.
 const USER_AGENT: &str = concat!("nv-stxctl/", env!("CARGO_PKG_VERSION"));
 
 /// A console-authority command.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ConsoleCommand {
     /// `console devices list`: `GET /v1/system/registered-devices`.
     DevicesList,
+    /// `console authorizations list [--user-code <code>]`.
+    AuthorizationsList {
+        /// The user code a card displays; `None` lists every pending authorization.
+        user_code: Option<String>,
+    },
+    /// `console authorizations approve <user_code> --fingerprint nvfp1:… [--actions …] [--reason …]`.
+    AuthorizationsApprove {
+        /// The user code the card displays.
+        user_code: String,
+        /// The card's fingerprint in its canonical display form.
+        fingerprint: String,
+        /// The delegated actions, in the order given.
+        actions: Vec<String>,
+        /// The approval's reason.
+        reason: String,
+    },
+}
+
+impl ConsoleCommand {
+    /// Whether the command changes the console (a lost answer is then `outcome_unknown`, never "nothing done").
+    fn mutation(&self) -> bool {
+        matches!(self, Self::AuthorizationsApprove { .. })
+    }
+}
+
+/// A user code: 1-16 of `[A-Za-z0-9-]` (the console normalises case and `-`, SEAM-23 §3.4.3), so it can never reshape
+/// the query.
+fn user_code(s: &str) -> Result<String, String> {
+    ((1..=16).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+        .then(|| s.to_owned())
+        .ok_or_else(|| "the user code is 1-16 letters, digits and `-`".to_owned())
+}
+
+/// `--actions a,b,…`: each 1-64 of `[a-z0-9._-]`, the console's own rule (SEAM-23 §3.5.3 action names).
+fn actions(s: &str) -> Result<Vec<String>, String> {
+    s.split(',')
+        .map(|a| {
+            ((1..=64).contains(&a.len())
+                && a.bytes().all(|b| {
+                    b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
+                }))
+            .then(|| a.to_owned())
+            .ok_or_else(|| {
+                "--actions is a comma-separated list of action names ([a-z0-9._-])".to_owned()
+            })
+        })
+        .collect()
 }
 
 /// One console-authority invocation.
@@ -105,6 +170,8 @@ pub(crate) fn parse_argv_with(
     fb: &ConsoleFallback,
 ) -> Result<ConsoleRemote, String> {
     let (mut endpoint, mut pin, mut token_file, mut output_flag) = (None, None, None, None);
+    // slice 2: the authorization verbs' own options
+    let (mut code_flag, mut fingerprint, mut actions_flag, mut reason) = (None, None, None, None);
     let mut it = argv.iter();
     let mut words = Vec::new();
     while let Some(&a) = it.next() {
@@ -113,6 +180,10 @@ pub(crate) fn parse_argv_with(
             "--pin" => &mut pin,
             "--token-file" => &mut token_file,
             "--output" => &mut output_flag,
+            "--user-code" => &mut code_flag,
+            "--fingerprint" => &mut fingerprint,
+            "--actions" => &mut actions_flag,
+            "--reason" => &mut reason,
             "--ca-file" => {
                 return Err(
                     "--ca-file pins a node's MK: the console is pinned by --pin sha256:<anchor>"
@@ -137,13 +208,45 @@ pub(crate) fn parse_argv_with(
     }
     let command = match words.as_slice() {
         ["console", "devices", "list"] => ConsoleCommand::DevicesList,
+        ["console", "authorizations", "list"] => ConsoleCommand::AuthorizationsList {
+            user_code: code_flag.map(user_code).transpose()?,
+        },
+        ["console", "authorizations", "approve", code] => {
+            let fp = fingerprint.ok_or("authorizations approve needs --fingerprint nvfp1:…")?;
+            // the canonical display form, so the console compares like with like
+            let fingerprint = NodeFingerprint::parse_display(fp)
+                .map_err(|_| "--fingerprint is not a card fingerprint (nvfp1:…)".to_owned())?
+                .display();
+            let reason = reason.unwrap_or(DEFAULT_REASON);
+            if reason.len() > 256 {
+                return Err("--reason is at most 256 bytes".to_owned());
+            }
+            ConsoleCommand::AuthorizationsApprove {
+                user_code: user_code(code)?,
+                fingerprint,
+                actions: actions_flag.map(actions).transpose()?.unwrap_or_default(),
+                reason: reason.to_owned(),
+            }
+        }
         _ => {
             return Err(
-                "console authority serves `console devices list` only; node verbs need node authority"
+                "console authority serves `console devices list`, `console authorizations list \
+                 [--user-code <code>]` and `console authorizations approve <user_code> --fingerprint nvfp1:… \
+                 [--actions <a,b>] [--reason <text>]`; node verbs need node authority"
                     .to_owned(),
             );
         }
     };
+    let approve = matches!(command, ConsoleCommand::AuthorizationsApprove { .. });
+    if code_flag.is_some() && !matches!(command, ConsoleCommand::AuthorizationsList { .. }) {
+        return Err("--user-code belongs to `console authorizations list` only".to_owned());
+    }
+    if !approve && (fingerprint.is_some() || actions_flag.is_some() || reason.is_some()) {
+        return Err(
+            "--fingerprint, --actions and --reason belong to `console authorizations approve` only"
+                .to_owned(),
+        );
+    }
     let endpoint = endpoint
         .or(fb.endpoint.as_deref())
         .ok_or("--endpoint is required")?;
@@ -172,6 +275,87 @@ pub(crate) fn parse_argv_with(
     })
 }
 
+/// The `POST` head for `path` with a JSON body of `len` bytes: [`get_request`]'s head (its host and token checks, its
+/// header order) with the method and the body headers. `None` if that head is not the shape this expects.
+fn post_head(path: &str, host: &str, token: Option<&str>, len: usize) -> Option<String> {
+    let head = get_request(path, host, token, USER_AGENT).ok()?;
+    let rest = head.strip_prefix("GET ")?;
+    let rest = rest.strip_suffix("Connection: close\r\n\r\n")?;
+    Some(format!(
+        "POST {rest}Content-Type: application/json\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n"
+    ))
+}
+
+/// One request to the console over a new connection verified by the pinned anchor (SEAM-23 INV-CON-13): the console is
+/// authenticated only by `anchor` and the endpoint's name, and the handshake completes before any request byte.
+fn send(c: &ConsoleRemote, parts: &[&[u8]]) -> Result<(u16, Vec<u8>), Failure> {
+    let pin = ConsolePin {
+        anchor_sha256: c.anchor,
+        spki_sha256: None,
+        identity: c.host.clone(),
+    };
+    let cfg = console_client_config(pin).map_err(|e| Failure {
+        msg: e.to_string(),
+        sent: false,
+    })?;
+    exchange_over(&c.host, c.port, cfg, parts)
+}
+
+/// Prints a response (the verified identity on stderr, the body on stdout) and returns its exit code.
+fn answer(
+    c: &ConsoleRemote,
+    host: &str,
+    status: u16,
+    body: &[u8],
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> u8 {
+    let _ = writeln!(
+        err,
+        "console {host} (verified: console-tls-v1, anchor {})",
+        pin_text(&c.anchor)
+    );
+    if !body.is_empty() {
+        let _ = out.write_all(body);
+        if c.output == Output::Table {
+            let _ = writeln!(out);
+        }
+    }
+    if (200..300).contains(&status) {
+        0
+    } else {
+        let _ = writeln!(err, "HTTP {status}");
+        problem_exit(body)
+    }
+}
+
+/// Reports a request that got no answer; `mutation` when it could have changed the console.
+fn failed(host: &str, f: &Failure, mutation: bool, err: &mut impl Write) -> u8 {
+    let what = if f.sent {
+        "no response"
+    } else {
+        "no verified connection"
+    };
+    let _ = writeln!(err, "nv-stxctl: {host}: {what}: {}", f.msg);
+    transport_exit(f, mutation)
+}
+
+/// The `device_authorization_id` of the single pending authorization a `?user_code=` answer lists: `Ok(None)` for none,
+/// `Err` for a body that is not the list or lists more than one.
+fn single_pending(body: &[u8]) -> Result<Option<String>, ()> {
+    let v: serde_json::Value = serde_json::from_slice(body).map_err(|_| ())?;
+    match v.get("items").and_then(|i| i.as_array()).map(Vec::as_slice) {
+        Some([]) => Ok(None),
+        Some([one]) => one
+            .get("device_authorization_id")
+            .and_then(|d| d.as_str())
+            .filter(|d| DeviceAuthorizationId::parse_text(d).is_ok())
+            .map(|d| Some(d.to_owned()))
+            .ok_or(()),
+        _ => Err(()),
+    }
+}
+
 /// Runs `c`, the token file's owner checked by `owned`.
 pub(crate) fn run(
     c: &ConsoleRemote,
@@ -196,56 +380,71 @@ pub(crate) fn run(
     } else {
         format!("{}:{}", c.host, c.port)
     };
-    let target = match c.command {
-        ConsoleCommand::DevicesList => REGISTERED_DEVICES_PATH,
+    let get = |target: &str| get_request(target, &host, token.as_deref(), USER_AGENT);
+    let (target, approve) = match &c.command {
+        ConsoleCommand::DevicesList => (REGISTERED_DEVICES_PATH.to_owned(), None),
+        ConsoleCommand::AuthorizationsList { user_code: None } => {
+            (format!("{DEVICE_AUTHORIZATIONS_PATH}?state=pending"), None)
+        }
+        ConsoleCommand::AuthorizationsList { user_code: Some(u) } => {
+            (format!("{DEVICE_AUTHORIZATIONS_PATH}?user_code={u}"), None)
+        }
+        ConsoleCommand::AuthorizationsApprove {
+            user_code,
+            fingerprint,
+            actions,
+            reason,
+        } => (
+            format!("{DEVICE_AUTHORIZATIONS_PATH}?user_code={user_code}"),
+            Some(serde_json::json!({
+                "expected_fingerprint": fingerprint,
+                "delegated_actions": actions,
+                "reason": reason,
+            })),
+        ),
     };
-    let Ok(req) = get_request(target, &host, token.as_deref(), USER_AGENT) else {
+    let Ok(req) = get(&target) else {
         let _ = writeln!(err, "nv-stxctl: {host}: not a valid request");
         return EXIT_USAGE;
     };
-    // SEAM-23 INV-CON-13: the console is authenticated only by the pinned anchor and the endpoint's name
-    let pin = ConsolePin {
-        anchor_sha256: c.anchor,
-        spki_sha256: None,
-        identity: c.host.clone(),
+    let (status, body) = match send(c, &[req.as_bytes()]) {
+        Ok(r) => r,
+        // a read: nothing changed whether or not it arrived
+        Err(f) => return failed(&host, &f, false, err),
     };
-    let cfg = match console_client_config(pin) {
-        Ok(cfg) => cfg,
-        Err(e) => {
-            let _ = writeln!(err, "nv-stxctl: {e}");
+    let Some(approval) = approve else {
+        return answer(c, &host, status, &body, out, err);
+    };
+    // approve: the lookup's refusal is the answer; a lookup that names no single pending authorization sends nothing
+    if !(200..300).contains(&status) {
+        return answer(c, &host, status, &body, out, err);
+    }
+    let dz = match single_pending(&body) {
+        Ok(Some(dz)) => dz,
+        Ok(None) => {
+            let _ = writeln!(
+                err,
+                "nv-stxctl: no pending authorization under that user code (expired, used or never created); nothing approved"
+            );
+            return exit_code(ErrorKind::NotFound, Effect::None).unwrap_or(EXIT_INTERNAL);
+        }
+        Err(()) => {
+            let _ = writeln!(
+                err,
+                "nv-stxctl: HTTP {status}: the lookup answer is not one pending authorization"
+            );
             return EXIT_INTERNAL;
         }
     };
-    match exchange_over(&c.host, c.port, cfg, &[req.as_bytes()]) {
-        Ok((status, body)) => {
-            let _ = writeln!(
-                err,
-                "console {host} (verified: console-tls-v1, anchor {})",
-                pin_text(&c.anchor)
-            );
-            if !body.is_empty() {
-                let _ = out.write_all(&body);
-                if c.output == Output::Table {
-                    let _ = writeln!(out);
-                }
-            }
-            if (200..300).contains(&status) {
-                0
-            } else {
-                let _ = writeln!(err, "HTTP {status}");
-                problem_exit(&body)
-            }
-        }
-        Err(f) => {
-            let what = if f.sent {
-                "no response"
-            } else {
-                "no verified connection"
-            };
-            let _ = writeln!(err, "nv-stxctl: {host}: {what}: {}", f.msg);
-            // a read: nothing changes whether or not it arrived
-            transport_exit(&f, false)
-        }
+    let payload = approval.to_string();
+    let path = format!("{DEVICE_AUTHORIZATIONS_PATH}/{dz}/approve");
+    let Some(head) = post_head(&path, &host, token.as_deref(), payload.len()) else {
+        let _ = writeln!(err, "nv-stxctl: {host}: not a valid request");
+        return EXIT_USAGE;
+    };
+    match send(c, &[head.as_bytes(), payload.as_bytes()]) {
+        Ok((status, body)) => answer(c, &host, status, &body, out, err),
+        Err(f) => failed(&host, &f, c.command.mutation(), err),
     }
 }
 

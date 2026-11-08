@@ -421,3 +421,276 @@ fn the_profile_file_pins_a_console_by_its_anchor_only() {
     .unwrap();
     assert_eq!(ok.profiles["x"].pin, Some([7; 32]));
 }
+
+/// Serves `answers.len()` connections on `l` in turn: each sends back every plaintext byte the client wrote (head and
+/// `Content-Length` body; empty when the handshake failed) and answers `(status, body)`.
+fn serve_script(
+    l: &TcpListener,
+    cfg: &Arc<ServerConfig>,
+    answers: Vec<(u16, &'static str)>,
+) -> Receiver<Vec<u8>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let l = l.try_clone().unwrap();
+    let cfg = Arc::clone(cfg);
+    std::thread::spawn(move || {
+        for (status, body) in answers {
+            let (tcp, _) = l.accept().unwrap();
+            let mut tls = StreamOwned::new(ServerConnection::new(Arc::clone(&cfg)).unwrap(), tcp);
+            let mut got = Vec::new();
+            let mut b = [0u8; 1];
+            while !got.ends_with(b"\r\n\r\n") {
+                match tls.read(&mut b) {
+                    Ok(1) => got.push(b[0]),
+                    _ => break,
+                }
+            }
+            let head = String::from_utf8_lossy(&got).to_ascii_lowercase();
+            let len = head
+                .split("\r\n")
+                .find_map(|h| h.strip_prefix("content-length: "))
+                .and_then(|n| n.parse::<usize>().ok())
+                .unwrap_or(0);
+            let mut rest = vec![0u8; len];
+            if len > 0 && tls.read_exact(&mut rest).is_ok() {
+                got.extend_from_slice(&rest);
+            }
+            if got.ends_with(b"\r\n\r\n") || len > 0 {
+                let resp = format!(
+                    "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = tls.write_all(resp.as_bytes());
+                tls.conn.send_close_notify();
+                let _ = tls.flush();
+            }
+            let _ = tx.send(got);
+        }
+    });
+    rx
+}
+
+const DZ: &str = "dz_00000000000000000000000001";
+const ONE_PENDING: &str =
+    r#"{"items":[{"device_authorization_id":"dz_00000000000000000000000001","state":"pending"}]}"#;
+const APPROVED: &str =
+    r#"{"device_authorization_id":"dz_00000000000000000000000001","state":"approved"}"#;
+const DENIED: &str = "{\"type\":\"urn:nv-stx:problem:permission_denied\",\"title\":\"Permission denied\",\"status\":403,\
+\"code\":\"permission_denied\",\"detail_code\":\"AUZ_DENIED\",\"detail\":\"Not permitted.\",\
+\"request_id\":\"rq_00000000000000000000000000\",\"retry\":{\"class\":\"no\"},\"effect\":\"none\"}";
+
+fn fingerprint() -> String {
+    format!("nvfp1:{}", ["0000"; 13].join("-"))
+}
+
+/// The authorization verbs over flags: a console, a token and a pin, and `run` over `verb`.
+struct Fixture {
+    d: PathBuf,
+    cfg: Arc<ServerConfig>,
+    pin: [u8; 32],
+    l: TcpListener,
+    ep: String,
+    tok: String,
+}
+
+impl Fixture {
+    fn new(tag: &str) -> Self {
+        let d = tmp(tag);
+        let (cfg, pin) = console_tls(&d);
+        let tok = write_token(&d, "admin").to_str().unwrap().to_owned();
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let ep = format!("https://127.0.0.1:{}", l.local_addr().unwrap().port());
+        Self {
+            d,
+            cfg,
+            pin,
+            l,
+            ep,
+            tok,
+        }
+    }
+
+    fn call(&self, pin: &[u8; 32], verb: &[&str]) -> (u8, String, String) {
+        let p = pin_text(pin);
+        let mut a = vec![
+            "--authority",
+            "console",
+            "--endpoint",
+            &self.ep,
+            "--pin",
+            &p,
+        ];
+        a.extend(["--token-file", &self.tok]);
+        a.extend(verb);
+        cli(&a, &xdg(&self.d))
+    }
+}
+
+/// ALLOW: `authorizations list` reads the pending ones, or the one under a user code, with the bearer.
+#[test]
+fn authorizations_list_reads_the_pending_ones_or_one_user_code() {
+    let f = Fixture::new("alist");
+    for (verb, line) in [
+        (
+            &["console", "authorizations", "list"][..],
+            "GET /v1/system/device-authorizations?state=pending HTTP/1.1\r\n",
+        ),
+        (
+            &[
+                "console",
+                "authorizations",
+                "list",
+                "--user-code",
+                "abcd-efgh",
+            ],
+            "GET /v1/system/device-authorizations?user_code=abcd-efgh HTTP/1.1\r\n",
+        ),
+    ] {
+        let got = serve_script(&f.l, &f.cfg, vec![(200, ONE_PENDING)]);
+        let (code, out, err) = f.call(&f.pin, verb);
+        assert_eq!(code, 0, "{err}");
+        let got = String::from_utf8(got.recv().unwrap()).unwrap();
+        assert!(got.starts_with(line), "{got}");
+        assert!(
+            got.contains("\r\nAuthorization: Bearer nvx1a_adminsecret\r\n"),
+            "{got}"
+        );
+        assert_eq!(out, format!("{ONE_PENDING}\n"));
+    }
+    let _ = std::fs::remove_dir_all(&f.d);
+}
+
+/// ALLOW: `approve <user_code>` looks the code up, then approves exactly that authorization with the canonical
+/// fingerprint, the actions and the reason. DENY: a read-only administrator's `AUZ_DENIED` is exit 4 (never 0); a code
+/// with no pending authorization is 5 with no approve sent; a wrong pin is 13 with no request byte and no approve.
+#[test]
+fn approve_looks_up_the_user_code_then_approves_that_authorization() {
+    let f = Fixture::new("approve");
+    let fp = fingerprint();
+    let verb = [
+        "console",
+        "authorizations",
+        "approve",
+        "ABCD-EFGH",
+        "--fingerprint",
+        &fp,
+        "--actions",
+        "dev.capabilities.get,builds",
+        "--reason",
+        "lab card",
+    ];
+
+    let got = serve_script(&f.l, &f.cfg, vec![(200, ONE_PENDING), (200, APPROVED)]);
+    let (code, out, err) = f.call(&f.pin, &verb);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(out, format!("{APPROVED}\n"));
+    let lookup = String::from_utf8(got.recv().unwrap()).unwrap();
+    assert!(
+        lookup.starts_with("GET /v1/system/device-authorizations?user_code=ABCD-EFGH HTTP/1.1\r\n"),
+        "{lookup}"
+    );
+    let approve = String::from_utf8(got.recv().unwrap()).unwrap();
+    assert!(
+        approve.starts_with(&format!(
+            "POST /v1/system/device-authorizations/{DZ}/approve HTTP/1.1\r\n"
+        )),
+        "{approve}"
+    );
+    assert!(
+        approve.contains("\r\nAuthorization: Bearer nvx1a_adminsecret\r\n"),
+        "{approve}"
+    );
+    let (_, body) = approve.split_once("\r\n\r\n").unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(body).unwrap(),
+        serde_json::json!({
+            "expected_fingerprint": fp,
+            "delegated_actions": ["dev.capabilities.get", "builds"],
+            "reason": "lab card",
+        })
+    );
+
+    // DENY: the console refuses a read-only administrator; the CLI reports it and never exits 0
+    let got = serve_script(&f.l, &f.cfg, vec![(200, ONE_PENDING), (403, DENIED)]);
+    let (code, out, err) = f.call(&f.pin, &verb);
+    assert_eq!(code, 4, "{err}");
+    assert!(err.contains("HTTP 403"), "{err}");
+    assert!(out.contains("AUZ_DENIED"), "{out}");
+    let _ = (got.recv().unwrap(), got.recv().unwrap());
+
+    // DENY: no pending authorization under the code: nothing approved, no second request
+    let got = serve_script(&f.l, &f.cfg, vec![(200, r#"{"items":[]}"#)]);
+    let (code, _, err) = f.call(&f.pin, &verb);
+    assert_eq!(code, 5, "{err}");
+    assert!(err.contains("nothing approved"), "{err}");
+    let _ = got.recv().unwrap();
+    assert!(no_connection(&f.l), "an approve was sent");
+
+    // DENY: a wrong pin: the lookup's handshake fails with no request byte, and no approve follows
+    let mut other = f.pin;
+    other[31] ^= 1;
+    let got = serve_script(&f.l, &f.cfg, vec![(200, ONE_PENDING)]);
+    let (code, out, err) = f.call(&other, &verb);
+    assert_eq!(code, 13, "{err}");
+    assert!(out.is_empty());
+    assert!(
+        got.recv().unwrap().is_empty(),
+        "a wrong pin must send no request byte"
+    );
+    assert!(no_connection(&f.l), "an approve was sent");
+    let _ = std::fs::remove_dir_all(&f.d);
+}
+
+/// The authorization verbs' options are checked before any connection.
+#[test]
+fn authorization_options_are_checked_before_any_connection() {
+    let f = Fixture::new("aopts");
+    let fp = fingerprint();
+    let bad: [Vec<&str>; 7] = [
+        vec!["console", "authorizations", "approve", "ABCD-EFGH"],
+        vec![
+            "console",
+            "authorizations",
+            "approve",
+            "ABCD-EFGH",
+            "--fingerprint",
+            "nvfp1:nope",
+        ],
+        vec![
+            "console",
+            "authorizations",
+            "approve",
+            "AB&state=x",
+            "--fingerprint",
+            &fp,
+        ],
+        vec![
+            "console",
+            "authorizations",
+            "approve",
+            "ABCD-EFGH",
+            "--fingerprint",
+            &fp,
+            "--actions",
+            "Bad,x",
+        ],
+        vec![
+            "console",
+            "authorizations",
+            "approve",
+            "ABCD-EFGH",
+            "--fingerprint",
+            &fp,
+            "--user-code",
+            "X",
+        ],
+        vec!["console", "authorizations", "list", "--fingerprint", &fp],
+        vec!["console", "authorizations", "list", "--user-code", "a b"],
+    ];
+    for verb in bad {
+        let (code, out, err) = f.call(&f.pin, &verb);
+        assert_eq!(code, EXIT_USAGE, "{verb:?}: {err}");
+        assert!(out.is_empty(), "{verb:?}");
+        assert!(no_connection(&f.l), "{verb:?} connected");
+    }
+    let _ = std::fs::remove_dir_all(&f.d);
+}
