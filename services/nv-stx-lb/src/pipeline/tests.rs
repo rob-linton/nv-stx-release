@@ -7429,3 +7429,200 @@ fn a_cuobject_get_needs_a_provider_a_signed_token_and_a_well_formed_descriptor()
     let a = one_direct("rdma-ok", w.clone(), signed("GET", "/own/k", &token));
     assert_authorized(&a, "a signed, well-formed token with a provider");
 }
+
+/// The object a served GET reads: the plan-serving [`Double`]'s released 5-byte version.
+const SERVED_BYTES: &[u8; 5] = b"hello";
+
+/// The EXEC half of a storage that serves one GET: for a read `Dispatch`, `Accepted` (the head names the generation the
+/// target names, or a fixed one for an unresolved read, the plan's length and ETag), one inline window of
+/// [`SERVED_BYTES`] and `StreamEnd`; the RESPONSE is `Completed(ReadDone)`. Everything else goes to `d`.
+fn get_serving_script(s: &StorageId, d: &Arc<Double>) -> Script {
+    use nv_stx_rpc::proto::{self, exec as px};
+    use nv_stx_transport::local_ipc::channel::{Crc32c, WindowCrc as _};
+    use prost::Message as _;
+    let d = Arc::clone(d);
+    let mut sc = Script::meta(s, Vec::new());
+    sc.policy_state = true;
+    sc.reserve_inline = true;
+    let read_of = |m: &crate::session::tests::acceptor::MetaSeen| {
+        let e = proto::Envelope::decode(m.envelope.as_slice()).expect("harness: an Envelope");
+        let target = match &e.body {
+            Some(proto::envelope::Body::Dispatch(x)) => x.target.clone(),
+            _ => None,
+        };
+        let read = match target.and_then(|t| t.kind) {
+            Some(px::target_identity::Kind::Read(r)) => Some(r),
+            _ => None,
+        };
+        (e, read)
+    };
+    sc.events = Some(Arc::new(move |m| {
+        let (e, Some(read)) = read_of(m) else {
+            return Vec::new();
+        };
+        let generation = if read.generation.is_empty() {
+            vec![0x5A; 16]
+        } else {
+            read.generation.clone()
+        };
+        let namespace = e.scope.map(|s| s.namespace).unwrap_or_default();
+        let ev = |event| px::StreamEvent { event: Some(event) }.encode_to_vec();
+        let len = SERVED_BYTES.len() as u64;
+        vec![
+            ev(px::stream_event::Event::Accepted(px::Accepted {
+                exec: Some(px::ExecutionRef {
+                    worker: vec![0x99; 16],
+                    instance_generation: 3,
+                    execution_generation: 41,
+                }),
+                head: Some(px::HeadConfirm {
+                    internal_generation: generation,
+                    length: len,
+                    etag: crate::pipeline::double::PLAN_ETAG.as_bytes().to_vec(),
+                    last_modified_ms: 1_700_000_000_000,
+                    ..px::HeadConfirm::default()
+                }),
+                payload_bind: Some(px::PayloadChannelToken {
+                    namespace,
+                    token: vec![0xAB; 32],
+                    ttl_ms: 10_000,
+                }),
+                ..px::Accepted::default()
+            })),
+            ev(px::stream_event::Event::WindowPosted(px::WindowPosted {
+                seq: 0,
+                logical_offset: 0,
+                len: SERVED_BYTES.len() as u32,
+                window: SERVED_BYTES.to_vec(),
+                crc32c: Crc32c.crc32c(SERVED_BYTES),
+            })),
+            ev(px::stream_event::Event::StreamEnd(px::StreamEnd {
+                total_len: len,
+            })),
+        ]
+    }));
+    sc.responder = Some(Arc::new(
+        move |m: &crate::session::tests::acceptor::MetaSeen, _| {
+            let (e, read) = read_of(m);
+            if e.service != nv_stx_rpc::exec::service::EXEC {
+                d.record_envelope(&m.request_id, &m.trace);
+                return d.respond(m.method, &m.namespace, &m.body);
+            }
+            assert!(read.is_some(), "harness: only a read Dispatch is served");
+            proto::ResponseEnvelope {
+                status: nv_stx_rpc::status::RpcStatus::Ok.to_wire(),
+                error: None,
+                required: None,
+                body: Some(proto::response_envelope::Body::Completed(px::Completed {
+                    outcome: Some(px::Outcome {
+                        kind: Some(px::outcome::Kind::ReadDone(px::ReadDone {
+                            bytes_sent: SERVED_BYTES.len() as u64,
+                            checksum_verified: true,
+                        })),
+                    }),
+                    audit: Some(px::AuditEvidence {
+                        required: false,
+                        persisted: vec![],
+                    }),
+                })),
+            }
+            .encode_to_vec()
+        },
+    ));
+    sc
+}
+
+/// One GET `head` on a pipeline whose storage serves it end to end ([`get_serving_script`]), holding the direct writer
+/// `w` and a CP-021 that admits a signed cuObject GET: the answer, the double, and the bytes written on the connection.
+fn one_served_get(
+    tag: &str,
+    w: Arc<DirectRecorder>,
+    head: Vec<u8>,
+) -> (Answer, Arc<Double>, Vec<u8>) {
+    let d = Arc::new(world().serving_plan());
+    let (c, storage) = case(tag);
+    let sc = get_serving_script(&storage, &d);
+    let ((a, written), _, _) =
+        crate::session::tests::with_exec_streams(&c, storage, sc, async move |client, peer| {
+            let mut p = pipeline(directory(NAME), true, client.clone());
+            p.exec = super::exec::ExecPool::new(vec![super::exec::ExecClient::new(client, peer)]);
+            assert!(p.exec.is_some(), "harness: an EXEC pool");
+            p.adapter = p.adapter.with_cuobject_get();
+            p.direct = Some(w);
+            let mut conn = tokio::io::join(tokio::io::empty(), Vec::new());
+            let deadline = Deadline::after(Instant::now(), Duration::from_secs(5));
+            let a = Box::pin(p.answer(
+                &facts(NAME),
+                &head,
+                Root::unsampled(mint()),
+                deadline,
+                false,
+                &mut conn,
+            ))
+            .await;
+            (a, conn.into_inner().1)
+        });
+    (a, d, written)
+}
+
+#[test]
+fn a_signed_cuobject_get_is_written_by_rdma_and_a_plain_get_streams_inline() {
+    // WP RDMA R1 after B3 (main, 8 November 2026): the unresolved-GET branch ran before the cuObject check, so a signed
+    // cuObject GET was served inline over the connection, a transport its client did not ask for (SEAM-07 §3.20)
+    const TOKEN: &str =
+        "00007f0000001000:00100000:0000abcd:0000:00012a:1:00000000000000000000ffffc0a86201";
+    // ALLOW: the signed cuObject GET resolves (one C2 ResolveRead), its bytes go into the client's region through the
+    // provider, and the reply is the head with `x-amz-rdma-reply` and no body on the connection
+    let w = Arc::new(DirectRecorder(std::sync::Mutex::new(Vec::new())));
+    let (a, d, written) = one_served_get(
+        "rdma-served",
+        w.clone(),
+        signed("GET", "/own/k", &[("x-amz-rdma-token", TOKEN)]),
+    );
+    assert_eq!(a.response.status, 200, "{:?}", a.code.name());
+    let writes = w.0.lock().unwrap().clone();
+    assert_eq!(
+        writes.iter().map(|(_, n)| n).sum::<usize>(),
+        SERVED_BYTES.len(),
+        "every byte by RDMA: {writes:?}"
+    );
+    assert_eq!(writes.first().map(|(at, _)| *at), Some(0));
+    assert!(
+        a.response
+            .headers
+            .iter()
+            .any(|(n, _)| n.eq_ignore_ascii_case("x-amz-rdma-reply")),
+        "{:?}",
+        a.response.headers
+    );
+    assert!(
+        a.response
+            .headers
+            .iter()
+            .any(|(n, v)| n.eq_ignore_ascii_case("Content-Length") && v == "0")
+    );
+    assert!(
+        !written
+            .windows(SERVED_BYTES.len())
+            .any(|x| x == SERVED_BYTES),
+        "no object byte on the connection"
+    );
+    assert_eq!(d.calls(crate::pipeline::double::RESOLVE_READ), 1);
+    // PRESERVE: a GET with no token takes the unresolved read (no ResolveRead), no RDMA write, its body inline
+    let w = Arc::new(DirectRecorder(std::sync::Mutex::new(Vec::new())));
+    let (a, d, written) = one_served_get("rdma-plain", w.clone(), get_own());
+    assert_eq!(a.response.status, 200, "{:?}", a.code.name());
+    assert!(w.0.lock().unwrap().is_empty(), "no RDMA write");
+    assert!(
+        !a.response
+            .headers
+            .iter()
+            .any(|(n, _)| n.eq_ignore_ascii_case("x-amz-rdma-reply"))
+    );
+    assert!(
+        written.ends_with(SERVED_BYTES),
+        "the body inline: {:?}",
+        String::from_utf8_lossy(&written)
+    );
+    assert_eq!(d.calls(crate::pipeline::double::RESOLVE_READ), 0);
+}
