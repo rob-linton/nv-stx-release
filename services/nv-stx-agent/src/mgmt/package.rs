@@ -1796,9 +1796,10 @@ impl PackageHost {
             .filter(|u| matches!(u.state, UploadState::Open | UploadState::Completing))
             .map(|u| u.reservation.total_size)
             .sum();
-        // transient: the open sessions hold the room now and free it when they complete, abort or expire, so the
-        // refusal is the `after_change` ERR_RESERVE_EXHAUSTED; a reservation larger than the whole budget (above) can
-        // never fit and stays ERR_LIMIT_EXCEEDED (SEAM-17 owner ruling, nv-stx3, 8 Nov 2026, for the E2 executor)
+        // `after_change`, not `no`: the refusal clears after a change. The byte sum frees when an open session
+        // completes, aborts or expires. The session count frees only on DELETE of a settled session, or at restart for
+        // a failed or expired one. So the answer is ERR_RESERVE_EXHAUSTED. A reservation larger than the whole budget
+        // (above) can never fit and stays ERR_LIMIT_EXCEEDED (SEAM-17 owner ruling, nv-stx3, 8 Nov 2026)
         if inner.sessions.len() >= MAX_SESSIONS
             || reserved.saturating_add(r.total_size) > self.staging_budget.get()
         {

@@ -2178,8 +2178,8 @@ fn a_signed_artifact_stages_under_a_lowered_staging_budget() {
 
 /// The reservation SUM under a lowered staging budget (1 MiB), both halves. ALLOW: two open sessions of 512 KiB each
 /// bring the reserved bytes EXACTLY to the budget and both are created (201). DENY: a third create of one byte would
-/// take the sum past the budget and is refused `ERR_LIMIT_EXCEEDED` (400, the aggregate bound's status), journalling
-/// and creating nothing.
+/// take the sum past the budget and is refused with the transient `ERR_RESERVE_EXHAUSTED`, journalling and creating
+/// nothing.
 #[test]
 fn the_reservation_sum_may_reach_the_staging_budget_exactly() {
     let d = tmp("budget-sum");
