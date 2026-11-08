@@ -324,6 +324,10 @@ impl StateView for DevView<'_> {
     fn authority_id(&self) -> KeyAuthorityId {
         self.state.authority
     }
+    /// The stand-in reads only the files it validated at load into memory, so no read here can fault.
+    fn read_fault(&self) -> bool {
+        false
+    }
     fn applying(&self) -> (AuthorityStamp, AuditIndex) {
         // the entry this decision would commit: one past the grants recorded so far
         let index = u64::try_from(self.leases.len())
