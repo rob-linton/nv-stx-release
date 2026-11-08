@@ -16,8 +16,8 @@
 //!   `EgressPolicy` (production in `main`, always); TLS is `nv_stx_net::tls::client_config(tls.external, ca)`.
 //! - [`http`] sends one `GET` and streams exactly `Content-Length` bytes into `<state>/sources/staging/<random>.part`
 //!   (0600 in a 0700 directory) while hashing them. Then the artifact digest is computed from the staged container's
-//!   `manifest.json` entry with `nv_stx_package::artifact_digest` and compared; a match is renamed to `<hex>.nvx` and the
-//!   directory fsynced. Any failure removes the part file, and console start removes leftover `*.part` files.
+//!   `manifest.json` entry with `nv_stx_package::artifact_digest` and compared; a match stays under its own random
+//!   name (one import's file is never another's) and the directory is fsynced. Any failure removes the part file, and console start removes leftover `*.part` files.
 //! - Refusal codes (existing only): egress, host, redirect, size, budget and source or trust policy
 //!   `CON_IMPORT_SOURCE_POLICY`; a network, TLS transport or HTTP failure `CON_IMPORT_UNAVAILABLE`; a manifest digest
 //!   that is not the expected one `DEP_ARTIFACT_DIGEST_MISMATCH`, a container whose first two entries are malformed
@@ -446,8 +446,9 @@ async fn fetch(p: &Planned, console: &Console, op: &str) -> Result<Imported, Err
     if digest != p.expected {
         return Err(dep::DEP_ARTIFACT_DIGEST_MISMATCH);
     }
-    let staged = dir.join(format!("{}.nvx", hex(&digest.0)));
-    std::fs::rename(&part.path, &staged).map_err(|_| err::ERR_INTERNAL)?;
+    // The staged file keeps this import's own random name: two imports of one digest never share a path, so the
+    // bytes the precheck reads are the bytes the cache step renames (a leftover is a `*.part`, swept at start).
+    let staged = part.path.clone();
     part.kept = true;
     std::fs::File::open(&dir)
         .and_then(|d| d.sync_all())
