@@ -2144,6 +2144,7 @@ dependencies = [
  "nv-stx-runtime",
  "nv-stx-telemetry",
  "nv-stx-types",
+ "rustix",
  "rustls",
  "serde",
  "serde_json",
