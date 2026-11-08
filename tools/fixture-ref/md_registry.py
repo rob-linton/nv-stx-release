@@ -9,6 +9,8 @@
 #
 #   python3 -I tools/fixture-ref/md_registry.py --write   regenerate all three outputs
 #   python3 -I tools/fixture-ref/md_registry.py --check   fail if any committed output differs from the document
+#   python3 -I tools/fixture-ref/md_registry.py --check-lead [--doc PATH]   the order-free check the tests run: the
+#       document may lead (extra rows, a new Version), the committed registry may not disagree with it
 #
 # Irregular rows get a named shape (reviewed by hand, listed in SHAPE below); every other tuple is normalised from
 # the table cell: parenthetical SEAM type notes dropped, bare ID names become id128, `inv_u64(x)` becomes x:inv_u64.
@@ -25,11 +27,18 @@ SHAPE = {("namespace", 0x05): "policy-stripe", ("namespace", 0x07): "identity-ma
          ("namespace", 0x60): "quota-scope", ("namespace", 0x61): "quota-scope", ("namespace", 0x63): "quota-scope",
          ("namespace", 0x80): "plugin-binding", ("namespace", 0x81): "processing-state",
          ("namespace", 0xB0): "backup-record", ("infrastructure", 0x0A): "budget-grant",
-         ("administrative", 0x0C): "account-mapping", ("namespace", 0xE7): "object-group"}
+         ("administrative", 0x0C): "account-mapping", ("namespace", 0xE7): "object-group",
+         ("namespace", 0x1A): "read-lease"}
 # Rows the code carries ahead of the document (order-free, CLAUDE.md "contracts follow code"): each is used only while
 # the document has no row for its (domain, tag); the daily docs PR adds the row and this entry then stops applying.
 PENDING = [dict(domain="namespace", tag=0xE7, name="ObjectGroup",
                 tuple=["bucket_id:id128", "key:esc", "family:u8"], alt=[], shape="object-group", optional=False)]
+# Rows whose §3.4.4 cell describes the tuple in prose (no backticked components): the tuple, reviewed by hand. The
+# ReadLease row (#1140) is the leased record's family byte followed by that record's own key remainder, which the
+# read-lease shape validates as that family's key.
+PROSE_TUPLE = {("namespace", 0x1A): ["family:u8"]}
+# The leased families the ReadLease cell lists (§3.4.4 0x1A); the read-lease shape refuses any other inner family.
+READ_LEASED = (0x03, 0x05, 0x06, 0x08, 0x10, 0x11, 0x20, 0x22, 0x45, 0x81)
 TYPES = ("id128", "u8", "u16", "u32", "u64", "inv_u64", "esc", "digest", "typed_value")
 RUST_TY = {"id128": "Id", "u8": "U8", "u16": "U16", "u32": "U32", "u64": "U64", "inv_u64": "InvU64", "esc": "Esc",
            "digest": "Digest", "typed_value": "Typed"}
@@ -72,7 +81,7 @@ def components(cell):
     return comps
 
 
-def rows():
+def rows(exact=True):
     text = open(DOC, encoding="utf-8").read()
     out = []
     for sec, dom, col, _ in DOMAINS:
@@ -81,15 +90,28 @@ def rows():
             c = [x.strip() for x in re.split(r"(?<!\\)\|", line)]
             if len(c) > col and re.fullmatch(r"`?0x[0-9A-Fa-f]{2}`?", c[1]):
                 name = re.sub(r"\s*\(.*\)\s*$", "", c[2]).strip()
-                shape = SHAPE.get((dom, int(c[1].strip("`"), 16)), "plain")
+                tag = int(c[1].strip("`"), 16)
+                shape = SHAPE.get((dom, tag), "plain")
                 comps = components(c[col])
+                if (dom, tag) in PROSE_TUPLE:
+                    # the cell must still be prose: a backticked tuple there replaces this override
+                    assert comps == [], f"{dom} 0x{tag:02X}: the document now spells the tuple; drop PROSE_TUPLE"
+                    comps = PROSE_TUPLE[(dom, tag)]
+                if shape == "read-lease":
+                    m = re.search(r"Leased families: ([^.]*)\.", c[col + 2])
+                    assert m, "ReadLease row lists no leased families"
+                    leased = [int(x, 16) for x in re.findall(r"`0x([0-9A-Fa-f]{2})`", m.group(1))]
+                    assert tuple(leased) == READ_LEASED, f"ReadLease leased families {leased} != READ_LEASED"
                 tup, alt = (comps[:2], comps[2:]) if shape == "identity-mapping" else (comps, [])
-                out.append(dict(domain=dom, tag=int(c[1].strip("`"), 16), name=name, tuple=tup, alt=alt,
+                out.append(dict(domain=dom, tag=tag, name=name, tuple=tup, alt=alt,
                                 shape=shape, optional="optional" in c[2]))
     have = {(r["domain"], r["tag"]) for r in out}
     out += [r for r in PENDING if (r["domain"], r["tag"]) not in have]
-    # 132 at SEAM-03 v0.1; 133 since 0.16 (namespace 0x45 S3CredentialById); more as rows land (never fewer)
-    assert len(out) >= 133, f"expected at least 133 families, found {len(out)}"
+    # 132 at SEAM-03 v0.1; 133 since 0.16 (namespace 0x45 S3CredentialById); 134 with namespace 0x1A ReadLease (#1140);
+    # 135 with the pending ObjectGroup 0xE7 (D37 K-6). --check-lead lets the document lead: more rows there than in the
+    # code is not an error.
+    if exact:
+        assert len(out) == 135, f"expected 135 families, found {len(out)}"
     return out
 
 
@@ -101,18 +123,25 @@ def doc_version():
 
 
 def body_schemas(fams):
-    """§3.6.11 (0.9): `family -> [(schema_id, schema_version, message)]`, namespace domain. Refuses a duplicate
-    schema_id, a high byte other than SEAM-03's 0x03 (SEAM-04's 0x04 and SEAM-18's 0x12 only for their verbatim bodies),
-    and an unregistered family."""
+    """§3.6.11 (0.9): `(domain, family) -> [(schema_id, schema_version, message)]`. A row is in the namespace domain
+    unless its family cell names another (`Deployment domain `0x40``, #1284). Refuses a duplicate schema_id, a high
+    byte other than SEAM-03's 0x03 (SEAM-04's 0x04 and SEAM-18's 0x12 only for their verbatim bodies), and a family
+    not registered in its domain."""
     text = open(DOC, encoding="utf-8").read()
     s = text.split("#### 3.6.11 ", 1)[1].split("\n#### ", 1)[0].split("\n### ", 1)[0]
-    tags = {f["tag"] for f in fams if f["domain"] == "namespace"}
+    codes = {f"0x{code:02X}": dom for _, dom, _, code in DOMAINS}
+    tags = {(f["domain"], f["tag"]) for f in fams}
     out, seen = {}, set()
     for line in s.split("\n"):
         c = [x.strip() for x in re.split(r"(?<!\\)\|", line)]
         if len(c) > 5 and re.fullmatch(r"`0x[0-9A-Fa-f]{2}`", c[1]) and re.fullmatch(r"`0x[0-9A-Fa-f]{4}`", c[3]):
             tag, sid, ver, msg = int(c[1].strip("`"), 16), int(c[3].strip("`"), 16), int(c[4]), c[5].strip("`")
-            assert tag in tags, f"§3.6.11 body for unregistered family 0x{tag:02X}"
+            m = re.search(r"\b([A-Z][a-z]+) domain `(0x[0-9A-F]{2})`", c[2])
+            dom = "namespace"
+            if m:
+                dom = codes.get(m.group(2))
+                assert dom == m.group(1).lower(), f"§3.6.11 0x{tag:02X}: domain {m.group(1)} {m.group(2)} unknown"
+            assert (dom, tag) in tags, f"§3.6.11 body for unregistered {dom} family 0x{tag:02X}"
             # §3.5: an MD body's high byte is 0x03; the two verbatim SEAM-04 bodies (ManifestPage 0x20,
             # StripeDescriptor 0x25) carry SEAM-04's 0x04 (0.13), and nothing else may
             if sid >> 8 == 0x04:
@@ -130,7 +159,7 @@ def body_schemas(fams):
             assert sid not in seen, f"duplicate schema_id 0x{sid:04X}"
             assert 1 <= ver <= 0xFFFF, f"schema_version {ver} out of range"
             seen.add(sid)
-            out.setdefault(tag, []).append((sid, ver, msg, src))
+            out.setdefault((dom, tag), []).append((sid, ver, msg, src))
     assert out, "§3.6.11 lists no body schema"
     return out
 
@@ -160,7 +189,7 @@ def render_toml(fams):
         alt = f", alt_tuple = {q(f['alt'])}" if f["alt"] else ""
         lines.append(f'  {{ domain = "{f["domain"]}", tag = 0x{f["tag"]:02X}, name = "{f["name"]}", '
                      f'tuple = {q(f["tuple"])}{alt}, shape = "{f["shape"]}", optional = {str(f["optional"]).lower()}, '
-                     f'schemas = {render_schemas(bodies.get(f["tag"], []) if f["domain"] == "namespace" else [])} }},')
+                     f'schemas = {render_schemas(bodies.get((f["domain"], f["tag"]), []))} }},')
     lines.append("]")
     return "\n".join(lines) + "\n"
 
@@ -236,6 +265,8 @@ def valid_key(f):
             part = b"\x02"  # kind 0x02: every scope ID present
         if f["shape"] == "backup-record" and c.startswith("kind"):
             part = b"\x01"  # a kind without the sub:u64 suffix
+        if f["shape"] == "read-lease" and c.startswith("family"):
+            part = b"\x10" + bytes([0x5A] * 16) + esc(b"a/b\x00c")  # the lease row of an ObjectHead
         k += part
     return k
 
@@ -259,6 +290,10 @@ def fixtures(fams):
         "neg-sid-too-long.hex": ("IdentityMapping SID row with a 69-byte SID", ns + b"\x07\xff" + esc(bytes([0x01] * 69))),
         "neg-object-group-head.hex": ("ObjectGroup carrying ObjectHead 0x10, which is never grouped",
                                       ns + b"\xe7" + bytes([0x5A] * 16) + esc(b"k") + b"\x10"),
+        "neg-read-lease-unleased-family.hex": ("ReadLease row of ObjectVersionOrder 0x19, not a leased family",
+                                               ns + b"\x1a\x19" + bytes([0x5A] * 16) + esc(b"k") + (~5 & (2**64 - 1)).to_bytes(8, "big")),
+        "neg-read-lease-bad-remainder.hex": ("ReadLease row of an ObjectHead with an all-zero bucket_id",
+                                             ns + b"\x1a\x10" + bytes(16) + esc(b"k")),
     }
     for name, (desc, key) in neg.items():
         out[name] = ([desc, "expect: MD_KEY_MALFORMED"], key)
@@ -273,6 +308,9 @@ def fixtures(fams):
                                              + bytes(8) + bytes([0x5A] * 16)),
         "pos-staging-object-head.hex": ("ObjectHead in the NamespaceStaging domain 0x31",
                                         bytes([0x01, 0x31]) + T + N + R + b"\x10" + bytes([0x5A] * 16) + esc(b"k")),
+        "pos-read-lease-release-row.hex": ("ReadLease row of the version release row (0x81, zero binding)",
+                                           ns + b"\x1a\x81" + bytes(16) + bytes(8) + bytes([0x5A] * 16) + esc(b"k")
+                                           + bytes([0x5B] * 16)),
     }
     for name, (desc, key) in pos.items():
         out[name] = ([desc, "expect: ok"], key)
@@ -284,7 +322,67 @@ def render_fixture(meta, key):
     return "\n".join(lines) + "\n"
 
 
+FAMILY_LINE = re.compile(r'^  \{ domain = "([a-z]+)", tag = 0x([0-9A-F]{2}), ')
+SCHEMA_ITEM = re.compile(r"\{ id = 0x[0-9A-F]{4}[^}]*\}")
+
+
+def family_lines(text):
+    """`(domain, tag) -> line` for the TOML's family rows, and the other lines (the header without its version
+    stamp, the reserved block)."""
+    rows_, rest = {}, []
+    for line in text.split("\n"):
+        m = FAMILY_LINE.match(line)
+        if m:
+            rows_[(m.group(1), int(m.group(2), 16))] = line
+        elif not line.startswith("# x-nv-stx-seam-version: "):
+            rest.append(line)
+    return rows_, rest
+
+
+def split_schemas(line):
+    head, _, tail = line.partition(", schemas = ")
+    return head, SCHEMA_ITEM.findall(tail)
+
+
+def check_lead(fams):
+    """The order-free check (the document may lead the code; the daily docs PR lands seam text before or after the
+    code). Red only when the committed registry disagrees with a row the document has, or has a row the document
+    lacks: a family row must equal the render apart from its schemas, whose entries must all be in the document's
+    list; a family fixture of a committed row must equal the render, every negative and positive fixture too; no
+    other fixture may exist. Ignored: the Version stamp, document families with no committed row, document schemas
+    with no committed entry. `tests/ct_md_registry.rs` checks the Rust table against the TOML."""
+    want_rows, want_rest = family_lines(render_toml(fams))
+    have_rows, have_rest = family_lines(open(TOML, encoding="utf-8").read())
+    bad = []
+    if have_rest != want_rest:
+        bad.append("key-layout.v1.toml: header or reserved block")
+    for k, line in have_rows.items():
+        if k not in want_rows:
+            bad.append(f"key-layout.v1.toml: {k[0]} 0x{k[1]:02X} is not in the document")
+            continue
+        (h1, s1), (h2, s2) = split_schemas(line), split_schemas(want_rows[k])
+        if h1 != h2 or any(s not in s2 for s in s1):
+            bad.append(f"key-layout.v1.toml: {k[0]} 0x{k[1]:02X} differs from the document")
+    owner = {f"{f['domain']}-{f['tag']:02x}-{f['name']}.hex": (f["domain"], f["tag"]) for f in fams}
+    want = {}
+    for name, (meta, key) in fixtures(fams).items():
+        if name in owner and owner[name] not in have_rows:
+            continue  # a document family with no code yet
+        want[name] = render_fixture(meta, key)
+    have = set(os.listdir(FIX)) if os.path.isdir(FIX) else set()
+    for name, text in want.items():
+        if name not in have or open(os.path.join(FIX, name), encoding="utf-8").read() != text:
+            bad.append(f"fixture {name} differs from the document")
+    bad += [f"fixture {n} is not rendered from the document" for n in sorted(have - set(want))]
+    for b in bad:
+        print("DIFFERS:", b)
+    print("check-lead:", "FAIL" if bad else f"ok ({len(have_rows)} families and {len(want)} fixtures agree with the document)")
+    return 1 if bad else 0
+
+
 def main(mode):
+    if mode == "--check-lead":
+        return check_lead(rows(exact=False))
     fams = rows()
     want = {TOML: render_toml(fams), RUST: render_rust(fams)}
     for name, (meta, key) in fixtures(fams).items():
@@ -306,4 +404,10 @@ def main(mode):
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1] if len(sys.argv) > 1 else "--check"))
+    args = sys.argv[1:]
+    if "--doc" in args:
+        # a document other than the seam's (the check-lead tests' mutated copies)
+        i = args.index("--doc")
+        DOC = os.path.abspath(args[i + 1])
+        del args[i:i + 2]
+    sys.exit(main(args[0] if args else "--check"))
