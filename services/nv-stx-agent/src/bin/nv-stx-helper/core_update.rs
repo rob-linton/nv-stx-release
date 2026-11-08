@@ -4,9 +4,16 @@
 //!
 //! One run takes one request and, in this order:
 //! 1. reads `<request_id>.json` from the queue: a regular file owned by `nvstx-agent`, mode 0600, in a directory
-//!    root:`nvstx-agent` 0770, opened beneath `/` with no symlink in any component and `O_NONBLOCK`, bounded;
-//! 2. parses it ([`CoreUpdateRequest`]) and binds its manifest to its artifact digest ([`PinnedCoreManifest`]): the
-//!    agent verified the artifact, and the manifest bytes must hash to that digest;
+//!    root:`nvstx-agent` 0770, opened beneath `/` with no symlink in any component and `O_NONBLOCK`, bounded; then
+//!    **consumes the queue before acting on anything**: every entry but a `*.json.tmp` the agent is still writing is
+//!    removed beneath the queue's descriptor and the directory is `fsync`ed, also when the directory or the accounts
+//!    fail their checks. A request that could not be removed is not acted on. So every run leaves no `*.json` behind
+//!    and `nv-stx-updater.path` (`PathExistsGlob=…/*.json`) cannot loop, whatever the run then does (a refusal, a
+//!    panic, a kill at the unit's timeout);
+//! 2. parses it ([`CoreUpdateRequest`]), refuses an `upgrade_id` the updater journal already holds a step for (one
+//!    run per upgrade: the stand-in for the owed done ring, so a re-delivered request never reinstalls), and binds its
+//!    manifest to its artifact digest ([`PinnedCoreManifest`]): the agent verified the artifact, and the manifest bytes
+//!    must hash to that digest;
 //! 3. reads the `.deb` once, bounded by the manifest's size, from the agent's staged tree
 //!    `/var/lib/nv-stx/packages/staged/<artifact>/<payload path>`, under the same open rules;
 //! 4. checks those bytes ([`PinnedCoreManifest::check`], SEAM-19 §3.16) and records `accepted` (`0x8042`);
@@ -19,7 +26,7 @@
 //!
 //! Every refusal before step 6 leaves the installed core untouched: `dpkg` is not run. A refusal after the request
 //! parsed is recorded as `failed` with its `DEP_*` code, and the exit status is typed: 78 refused (never restarted), 70
-//! transient. The request file is removed at the end of every run, refused or done, so the path unit does not loop.
+//! transient.
 //! There is no flag: the argv is exactly `core-update --queue /run/nv-stx/updater/queue` (`main.rs`).
 //!
 //! Owed (not in this step): the §3.6 results file and done ring, and the re-check that `journal_seq` names a `0x8041`
@@ -33,11 +40,12 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use nv_stx_config::core_update::{CoreUpdateRequest, MAX_REQUEST_BYTES};
-use nv_stx_config::updater_journal::{JOURNAL_DIR, Step, UpdaterStepRecord};
-use nv_stx_journal::updater::{ReadError, append_step};
+use nv_stx_config::updater_journal::{JOURNAL_DIR, Step, UpdaterProgress, UpdaterStepRecord};
+use nv_stx_journal::updater::{ReadError, append_step, read_progress};
 use nv_stx_package::core_deb::{CheckedCoreDeb, PinnedCoreManifest};
 use nv_stx_package::digest::hex;
 use nv_stx_package::{ArtifactDigest, Rejection, sha256};
+use nv_stx_types::id::OperationId;
 use rustix::fs::{AtFlags, Dir, Mode, OFlags, fchmod, mkdirat, openat, unlinkat};
 use rustix::io::Errno;
 
@@ -123,11 +131,12 @@ pub(crate) struct InstallFile {
 
 /// Everything the updater acts through. Production is [`SystemPorts`]; tests fake it.
 pub(crate) trait Ports {
-    /// The next request in the queue, `None` when it holds none. An untrusted queue directory is an error; a request
-    /// file that breaks a rule is a [`Taken`] whose bytes are the refusal, so it is removed like any other.
+    /// Takes the next request and consumes the queue (module doc, step 1): `None` when it held none. An untrusted
+    /// queue directory, untrusted accounts or a request that could not be removed is an error; a request file that
+    /// broke a rule is a [`Taken`] whose bytes are the refusal. Either way the queue was drained first.
     fn take_request(&mut self) -> Result<Option<Taken>, Refusal>;
-    /// Removes the request file `name`.
-    fn remove_request(&mut self, name: &str) -> Result<(), Refusal>;
+    /// The updater journal's progress of `upgrade_id`.
+    fn progress(&mut self, upgrade_id: OperationId) -> Result<UpdaterProgress, Refusal>;
     /// Reads the staged file `rel` of `artifact`, at most `size` bytes, under the open rules.
     fn read_staged(
         &mut self,
@@ -163,19 +172,14 @@ pub(crate) enum Done {
     Installed,
 }
 
-/// One run: take a request, act on it, remove it.
+/// One run: take a request (the queue is consumed first), then act on it.
 pub(crate) fn core_update(p: &mut dyn Ports) -> Result<Done, Refusal> {
     let Some(Taken { name, bytes }) = p.take_request()? else {
         return Ok(Done::Idle);
     };
-    let result = bytes.and_then(|raw| handle(p, &name, &raw));
-    // Per SEAM-19 §3.6 step 2, the request is removed whatever the outcome, or the path unit fires again on it
-    if let Err(e) = p.remove_request(&name) {
-        tracing::error!(svc = "agent", instance = "nv-stx-helper", origin = "core", f.code = e.code,
-            f.detail = %e.detail, "core-update: the request file could not be removed");
-        return Err(result.err().unwrap_or(e));
-    }
-    result.map(|()| Done::Installed)
+    bytes
+        .and_then(|raw| handle(p, &name, &raw))
+        .map(|()| Done::Installed)
 }
 
 fn handle(p: &mut dyn Ports, name: &str, raw: &[u8]) -> Result<(), Refusal> {
@@ -185,6 +189,19 @@ fn handle(p: &mut dyn Ports, name: &str, raw: &[u8]) -> Result<(), Refusal> {
         return Err(Refusal::refused(
             HELPER_REFUSED,
             "the request file is not named <request_id>.json",
+        ));
+    }
+    // one run per upgrade: any recorded step means this upgrade already ran (and a step after `failed` would be
+    // refused by the fold anyway), so a re-delivered request never runs dpkg again; nothing is recorded for it
+    let progress = p.progress(req.upgrade_id)?;
+    if let Some(step) = progress.last_step {
+        return Err(Refusal::refused(
+            HELPER_REFUSED,
+            format!(
+                "upgrade {} already ran in the updater (last step {})",
+                req.upgrade_id,
+                step.name()
+            ),
         ));
     }
     let node = *req.node_id.as_bytes();
@@ -259,7 +276,8 @@ fn plain_relative(rel: &str) -> bool {
             .all(|c| !c.is_empty() && c != "." && c != "..")
 }
 
-/// The on-disk owners the rules name.
+/// The on-disk owners the rules name (tests: this process's uid and gid stand for root and the agent).
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Owners {
     pub(crate) root_uid: u32,
@@ -271,8 +289,10 @@ pub(crate) struct Owners {
 pub(crate) struct SystemPorts {
     root: OwnedFd,
     root_path: PathBuf,
-    owners: Owners,
-    queue: Option<OwnedFd>,
+    root_uid: u32,
+    root_gid: u32,
+    /// The agent's account, or why it could not be trusted: the queue is drained either way.
+    agent: Result<AgentIds, Refusal>,
     install_dir: Option<OwnedFd>,
     /// Whether the journal, `dpkg` and `systemctl` are the real ones (off in the filesystem tests).
     live: bool,
@@ -287,16 +307,13 @@ impl SystemPorts {
             Mode::empty(),
         )
         .map_err(|e| errno(HELPER_REFUSED, "open /", e))?;
-        let agent = agent_ids(&root, 0)?;
+        let agent = agent_ids(&root, 0);
         Ok(Self {
             root,
             root_path: PathBuf::from("/"),
-            owners: Owners {
-                root_uid: 0,
-                root_gid: 0,
-                agent,
-            },
-            queue: None,
+            root_uid: 0,
+            root_gid: 0,
+            agent,
             install_dir: None,
             live: true,
         })
@@ -308,11 +325,42 @@ impl SystemPorts {
         Self {
             root,
             root_path,
-            owners,
-            queue: None,
+            root_uid: owners.root_uid,
+            root_gid: owners.root_gid,
+            agent: Ok(owners.agent),
             install_dir: None,
             live: false,
         }
+    }
+}
+
+/// Removes one queue entry beneath the queue's descriptor: a file or symlink itself (never its target), an empty
+/// directory; a non-empty directory is refused and left.
+fn remove_entry(dir: &OwnedFd, name: &str) -> Result<(), Refusal> {
+    match unlinkat(dir, name, AtFlags::empty()) {
+        Ok(()) | Err(Errno::NOENT) => Ok(()),
+        Err(Errno::ISDIR | Errno::PERM) => match unlinkat(dir, name, AtFlags::REMOVEDIR) {
+            Ok(()) | Err(Errno::NOENT) => Ok(()),
+            Err(e) => Err(errno(HELPER_REFUSED, "a queue directory entry", e)),
+        },
+        Err(e) => Err(errno(HELPER_REFUSED, "a queue entry", e)),
+    }
+}
+
+/// [`remove_entry`] for a name that is not UTF-8; failures are logged.
+fn drain_raw(dir: &OwnedFd, name: &std::ffi::CStr) {
+    let r = unlinkat(dir, name, AtFlags::empty()).or_else(|e| {
+        if e == Errno::ISDIR || e == Errno::PERM {
+            unlinkat(dir, name, AtFlags::REMOVEDIR)
+        } else {
+            Err(e)
+        }
+    });
+    if let Err(e) = r
+        && e != Errno::NOENT
+    {
+        tracing::error!(svc = "agent", instance = "nv-stx-helper", origin = "core", f.errno = %e,
+            "core-update: a queue entry could not be removed");
     }
 }
 
@@ -387,49 +435,84 @@ fn child(
 
 impl Ports for SystemPorts {
     fn take_request(&mut self) -> Result<Option<Taken>, Refusal> {
-        let refused = |d: String| Refusal::refused(HELPER_REFUSED, d);
-        let dir = fsview::open_dir(&self.root, QUEUE_REL)
-            .map_err(|e| errno(HELPER_REFUSED, "the queue directory", e))?;
-        let m = fsview::meta(&dir).map_err(|e| errno(HELPER_REFUSED, "the queue directory", e))?;
-        if m.kind != Kind::Directory
-            || m.uid != self.owners.root_uid
-            || m.gid != self.owners.agent.gid
-            || m.perm != 0o770
-        {
-            return Err(refused(format!(
-                "the queue directory is not root:nvstx-agent 0770 (uid {}, gid {}, mode {:o})",
-                m.uid, m.gid, m.perm
-            )));
-        }
+        let what = "the queue directory";
+        let dir =
+            fsview::open_dir(&self.root, QUEUE_REL).map_err(|e| errno(HELPER_REFUSED, what, e))?;
+        let m = fsview::meta(&dir).map_err(|e| errno(HELPER_REFUSED, what, e))?;
+        let trust = self.agent.clone().and_then(|agent| {
+            if m.kind == Kind::Directory && m.uid == self.root_uid && m.gid == agent.gid && m.perm == 0o770 {
+                Ok(agent)
+            } else {
+                Err(Refusal::refused(
+                    HELPER_REFUSED,
+                    format!(
+                        "the queue directory is not root:nvstx-agent 0770 (uid {}, gid {}, mode {:o})",
+                        m.uid, m.gid, m.perm
+                    ),
+                ))
+            }
+        });
         let mut names: Vec<String> = Vec::new();
-        let listing =
-            Dir::read_from(&dir).map_err(|e| errno(HELPER_REFUSED, "the queue directory", e))?;
-        for entry in listing {
-            let entry = entry.map_err(|e| errno(HELPER_REFUSED, "the queue directory", e))?;
-            // a `.json.tmp` is a request still being written (§3.6 step 1); anything else is not a request
-            if let Ok(n) = entry.file_name().to_str()
-                && n.ends_with(".json")
-            {
+        for entry in Dir::read_from(&dir).map_err(|e| errno(HELPER_REFUSED, what, e))? {
+            let entry = entry.map_err(|e| errno(HELPER_REFUSED, what, e))?;
+            let Ok(n) = entry.file_name().to_str() else {
+                // not UTF-8: no request, and removed by its raw name below
+                drain_raw(&dir, entry.file_name());
+                continue;
+            };
+            // a `.json.tmp` is a request the agent is still writing (§3.6 step 1): not a trigger, never removed here
+            if n != "." && n != ".." && !n.ends_with(".json.tmp") {
                 names.push(n.to_owned());
             }
         }
         names.sort();
-        let Some(name) = names.into_iter().next() else {
+        let chosen = names.iter().find(|n| n.ends_with(".json")).cloned();
+        // read before the drain; nothing read is acted on until the drain has removed it
+        let bytes = match (&trust, &chosen) {
+            (Ok(agent), Some(name)) => Some(read_request(&dir, name, agent.uid)),
+            _ => None,
+        };
+        // consume first: every entry goes, also from an untrusted directory (an unlink beneath its descriptor touches
+        // nothing else), so the path unit has nothing left to fire on whatever happens next
+        let mut kept: Option<Refusal> = None;
+        for n in &names {
+            if let Err(e) = remove_entry(&dir, n) {
+                tracing::error!(svc = "agent", instance = "nv-stx-helper", origin = "core", f.code = e.code,
+                    f.detail = %e.detail, "core-update: a queue entry could not be removed");
+                if chosen.as_deref() == Some(n.as_str()) {
+                    kept = Some(e);
+                }
+            }
+        }
+        if let Err(e) = rustix::fs::fsync(&dir) {
+            kept.get_or_insert(errno(HELPER_REFUSED, what, e));
+        }
+        trust?;
+        let Some(name) = chosen else {
             return Ok(None);
         };
-        let bytes = read_request(&dir, &name, self.owners.agent.uid);
-        self.queue = Some(dir);
-        Ok(Some(Taken { name, bytes }))
+        if let Some(e) = kept {
+            // a request that is still there is never acted on
+            return Err(e);
+        }
+        Ok(Some(Taken {
+            name,
+            bytes: bytes.unwrap_or_else(|| {
+                Err(Refusal::refused(HELPER_REFUSED, "the request was not read"))
+            }),
+        }))
     }
 
-    fn remove_request(&mut self, name: &str) -> Result<(), Refusal> {
-        let Some(dir) = self.queue.as_ref() else {
-            return Ok(());
-        };
-        match unlinkat(dir, name, AtFlags::empty()) {
-            Ok(()) | Err(Errno::NOENT) => Ok(()),
-            Err(e) => Err(errno(HELPER_REFUSED, "remove the request", e)),
+    fn progress(&mut self, upgrade_id: OperationId) -> Result<UpdaterProgress, Refusal> {
+        if !self.live {
+            return Ok(UpdaterProgress::default());
         }
+        read_progress(JOURNAL_DIR, upgrade_id).map_err(|e| match e {
+            ReadError::Corrupt(c) => {
+                Refusal::refused(HELPER_REFUSED, format!("updater journal: {}", c.0))
+            }
+            ReadError::Io(e) => errno(HELPER_REFUSED, "updater journal", e),
+        })
     }
 
     fn read_staged(
@@ -490,7 +573,7 @@ impl Ports for SystemPorts {
             .map_err(|e| errno(HELPER_REFUSED, what, e))?;
         let pm = fsview::meta(&parent).map_err(|e| errno(HELPER_REFUSED, what, e))?;
         if pm.kind != Kind::Directory
-            || pm.uid != self.owners.root_uid
+            || pm.uid != self.root_uid
             || pm.group_writable()
             || pm.other_writable()
         {
@@ -516,8 +599,8 @@ impl Ports for SystemPorts {
         let m = fsview::meta(&dir).map_err(|e| errno(HELPER_REFUSED, what, e))?;
         // XO ruling (ii) condition 2: a root-only directory, so no other process can replace the file dpkg reads
         if m.kind != Kind::Directory
-            || m.uid != self.owners.root_uid
-            || m.gid != self.owners.root_gid
+            || m.uid != self.root_uid
+            || m.gid != self.root_gid
             || m.perm != 0o700
         {
             return Err(Refusal::refused(

@@ -11,11 +11,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use nv_stx_build::deb::{self, Control, DebSpec, EXEC_MODE, Entry, FILE_MODE};
 use nv_stx_config::core_update::REQUEST_SCHEMA;
-use nv_stx_config::updater_journal::{Step, UpdaterStepRecord};
+use nv_stx_config::updater_journal::{Step, UpdaterProgress, UpdaterStepRecord};
 use nv_stx_package::core_deb::{CORE_BIN_DIR, CheckedCoreDeb};
 use nv_stx_package::digest::hex;
 use nv_stx_package::json::jcs;
 use nv_stx_package::{ArtifactDigest, artifact_digest, sha256};
+use nv_stx_types::id::OperationId;
 use rustix::fs::{Mode, OFlags};
 use serde_json::json;
 
@@ -158,12 +159,18 @@ impl Fake {
 
 impl Ports for Fake {
     fn take_request(&mut self) -> Result<Option<Taken>, Refusal> {
-        Ok(self.queue.take().map(|(name, bytes)| Taken { name, bytes }))
+        // consume first, as the real queue does
+        Ok(self.queue.take().map(|(name, bytes)| {
+            self.removed_requests.push(name.clone());
+            Taken { name, bytes }
+        }))
     }
 
-    fn remove_request(&mut self, name: &str) -> Result<(), Refusal> {
-        self.removed_requests.push(name.to_owned());
-        Ok(())
+    fn progress(&mut self, _: OperationId) -> Result<UpdaterProgress, Refusal> {
+        Ok(UpdaterProgress {
+            last_step: self.steps.last().map(|(s, _)| *s),
+            ..UpdaterProgress::default()
+        })
     }
 
     fn read_staged(
@@ -254,6 +261,23 @@ fn a_matching_core_installs_and_the_agent_restarts() {
     );
     assert_eq!(f.install_files_left, 0, "the install file is removed");
     assert_eq!(f.removed_requests, [request_name()]);
+}
+
+/// HIGH-1 of the #1323 review: a request delivered again after its upgrade ran (a lost remove, a re-sent file) never
+/// runs dpkg or restarts the agent again, and records nothing.
+#[test]
+fn a_second_run_of_an_upgrade_does_not_reinstall() {
+    let deb = core_deb("v1");
+    let m = manifest(&deb, "v1");
+    let pin = artifact_digest(&m);
+    let mut f = Fake::with(&deb, &m, &pin);
+    assert_eq!(core_update(&mut f), Ok(Done::Installed));
+    let steps = f.steps.clone();
+    f.queue = Some((request_name(), Ok(request(&m, &pin))));
+    let r = core_update(&mut f).unwrap_err();
+    assert_eq!(r.code, "DEP_HELPER_REFUSED", "{}", r.detail);
+    assert_eq!((f.dpkg_runs.len(), f.restarts), (1, 1));
+    assert_eq!(f.steps, steps, "nothing more is recorded");
 }
 
 /// DENY (condition 2): the staged `.deb` swapped after the agent verified the artifact is refused before dpkg.
@@ -552,38 +576,71 @@ fn a_symlinked_or_fifo_staged_deb_is_refused() {
     assert!(s.queue_is_empty());
 }
 
-/// The queue rules on the real filesystem: a request that is not 0600 is refused and removed (the path unit must not
-/// loop on it); a queue directory that is not 0770 is refused and nothing is taken.
+/// No `*.json` is ever left in the queue (`PathExistsGlob=…/*.json` cannot loop).
+fn no_request_left(s: &Scratch) -> bool {
+    std::fs::read_dir(s.0.join("run/nv-stx/updater/queue"))
+        .unwrap()
+        .all(|e| !e.unwrap().file_name().to_string_lossy().ends_with(".json"))
+}
+
+/// HIGH-1 of the #1323 review, on the real filesystem: every run consumes the queue before acting, whatever it then
+/// does: a request that is not 0600, an untrusted queue directory, untrusted accounts, a `.json` that is a directory,
+/// and stray entries. A request still being written (`.json.tmp`) is neither taken nor removed.
 #[test]
-fn the_queue_rules_refuse_and_still_consume_the_request() {
+fn every_run_leaves_no_request_in_the_queue() {
     let deb = core_deb("v1");
     let m = manifest(&deb, "v1");
+    let q = |s: &Scratch| s.0.join("run/nv-stx/updater/queue");
+
     let (s, mut p) = Scratch::world("mode", &deb, &m);
-    let req = s.0.join("run/nv-stx/updater/queue").join(request_name());
-    std::fs::set_permissions(&req, std::fs::Permissions::from_mode(0o644)).unwrap();
+    std::fs::set_permissions(
+        q(&s).join(request_name()),
+        std::fs::Permissions::from_mode(0o644),
+    )
+    .unwrap();
     let r = core_update(&mut p).unwrap_err();
     assert_eq!(r.code, "DEP_HELPER_REFUSED", "{}", r.detail);
     assert!(s.queue_is_empty());
 
     let (s, mut p) = Scratch::world("dir", &deb, &m);
-    std::fs::set_permissions(
-        s.0.join("run/nv-stx/updater/queue"),
-        std::fs::Permissions::from_mode(0o777),
-    )
-    .unwrap();
-    assert!(core_update(&mut p).is_err());
+    std::fs::set_permissions(q(&s), std::fs::Permissions::from_mode(0o777)).unwrap();
     assert!(
-        !s.queue_is_empty(),
-        "nothing is taken from an untrusted queue"
+        core_update(&mut p).is_err(),
+        "an untrusted queue is refused"
     );
+    assert!(s.queue_is_empty(), "and still drained");
 
-    // a request still being written (.json.tmp) is not taken
+    let (s, mut p) = Scratch::world("accounts", &deb, &m);
+    p.agent = Err(Refusal::refused(
+        "DEP_HELPER_REFUSED",
+        "/etc/passwd is not trusted",
+    ));
+    assert!(core_update(&mut p).is_err());
+    assert!(s.queue_is_empty());
+
+    let (s, mut p) = Scratch::world("dirjson", &deb, &m);
+    std::fs::remove_file(q(&s).join(request_name())).unwrap();
+    std::fs::create_dir(q(&s).join("a.json")).unwrap();
+    s.file("run/nv-stx/updater/queue/stray", b"x", 0o600);
+    assert!(core_update(&mut p).is_err(), "a directory is no request");
+    assert!(s.queue_is_empty());
+
     let (s, mut p) = Scratch::world("tmp", &deb, &m);
-    let q = s.0.join("run/nv-stx/updater/queue");
     std::fs::rename(
-        q.join(request_name()),
-        q.join(format!("{}.tmp", request_name())),
+        q(&s).join(request_name()),
+        q(&s).join(format!("{}.tmp", request_name())),
     )
     .unwrap();
     assert_eq!(core_update(&mut p), Ok(Done::Idle));
+    assert!(no_request_left(&s));
+    assert!(
+        q(&s).join(format!("{}.tmp", request_name())).exists(),
+        "an unfinished request is left to its writer"
+    );
+
+    // a second request in the same run is consumed too (one run, one request), and the first is the one acted on
+    let (s, mut p) = Scratch::world("two", &deb, &m);
+    s.file("run/nv-stx/updater/queue/op_zzz.json", b"{}", 0o600);
+    assert_eq!(core_update(&mut p), Ok(Done::Installed));
+    assert!(s.queue_is_empty());
 }
