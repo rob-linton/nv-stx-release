@@ -703,12 +703,25 @@ impl DataSink for ExecHost {
         // path serves anything (small-put-parity-replay.md §5, R4); a failed replay serves nothing (fail closed)
         #[cfg(feature = "bench-object-meta")]
         if self.bench.as_ref().is_some_and(|b| b.object_meta()) {
+            // both run on their own thread: this one is inside the runtime, where `block_on` panics
             let replayed = std::thread::scope(|s| {
-                s.spawn(|| self.bench_replay(pool.store(), &allocations))
-                    .join()
-                    .unwrap_or_else(|_| Err(NvStxError::builder(err::ERR_INTERNAL).build()))
+                s.spawn(|| {
+                    let scopes = self.bench_replay(pool.store(), &allocations)?;
+                    // the lock sweep's bound, taken before anything is served: it only ever sees locks of
+                    // transactions begun before this start (a crashed process's), never this process's own
+                    let upto = self
+                        .rt
+                        .block_on(self.meta.authority().bed_timestamp())
+                        .map_err(|e| {
+                            tracing::warn!(code = %e.code(), "BENCH REPLAY: no lock sweep (no timestamp)");
+                        })
+                        .ok();
+                    Ok::<_, NvStxError>((scopes, upto))
+                })
+                .join()
+                .unwrap_or_else(|_| Err(NvStxError::builder(err::ERR_INTERNAL).build()))
             });
-            let scopes = match replayed {
+            let (scopes, upto) = match replayed {
                 Ok(s) => s,
                 Err(e) => {
                     tracing::error!(
@@ -718,15 +731,6 @@ impl DataSink for ExecHost {
                     return;
                 }
             };
-            // the lock sweep's bound, taken before anything is served: it only ever sees locks of transactions
-            // begun before this start (a crashed process's), never this process's own
-            let upto = self
-                .rt
-                .block_on(self.meta.authority().bed_timestamp())
-                .map_err(|e| {
-                    tracing::warn!(code = %e.code(), "BENCH REPLAY: no lock sweep (no timestamp)");
-                })
-                .ok();
             // R4: only now do META reads (LIST, ResolveRead) stop refusing
             if let Some(b) = self.bench.as_ref() {
                 b.mark_replayed();
