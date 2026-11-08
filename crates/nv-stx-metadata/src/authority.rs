@@ -1642,14 +1642,45 @@ impl ScanKey for ObjectHeadKey {
 pub trait LeadKeyed: Record {
     /// The typed lead component.
     type Lead;
-    /// The lead's key bytes.
-    fn lead_id(lead: &Self::Lead) -> [u8; 16];
+    /// The lead's key bytes. `None` is the all-zero lead, only for a family whose §3.4.2 row marks its first component
+    /// zero-when-absent (PluginBinding `0x80`'s namespace-level `scope_id`); a `Some` that is all-zero is refused.
+    fn lead_id(lead: &Self::Lead) -> Option<[u8; 16]>;
 }
 
 impl LeadKeyed for ObjectHead {
     type Lead = BucketId;
-    fn lead_id(lead: &BucketId) -> [u8; 16] {
-        *lead.as_bytes()
+    fn lead_id(lead: &BucketId) -> Option<[u8; 16]> {
+        Some(*lead.as_bytes())
+    }
+}
+
+impl ScanKey for VersionReleaseRowKey {
+    const FAMILY: u8 = FAMILY_PROCESSING_STATE;
+    fn decode_tail(r: &mut crate::key::KeyReader<'_>) -> Result<Self, MdError> {
+        // §3.6.7: the version release row is the ProcessingState row of the all-zero binding at stage 0
+        if r.id_or_zero()?.is_some() || r.u64()? != 0 {
+            return Err(MdCodecError::KeyMalformed("not a version release row").into());
+        }
+        let bucket = BucketId::from_bytes(r.id()?)
+            .map_err(|_| MdCodecError::KeyMalformed("bucket_id is not a BucketId"))?;
+        let key = ObjectKey::from_wire_bytes(&r.esc()?)
+            .map_err(|_| MdCodecError::KeyMalformed("object key is not an ObjectKey"))?;
+        let generation = InternalGenerationId::from_bytes(r.id()?)
+            .map_err(|_| MdCodecError::KeyMalformed("generation is not an InternalGenerationId"))?;
+        Ok(Self {
+            bucket,
+            key,
+            generation,
+        })
+    }
+}
+
+/// The version release rows lead with the zero-when-absent binding (§3.4.2): their lead is that all-zero binding,
+/// so a scan of it reads the namespace's release rows and never a bound plugin's ProcessingState rows.
+impl LeadKeyed for VersionReleaseRow {
+    type Lead = ();
+    fn lead_id((): &()) -> Option<[u8; 16]> {
+        None
     }
 }
 
@@ -1658,7 +1689,8 @@ impl LeadKeyed for ObjectHead {
 /// scope [`GuardedTxn::scan`] runs in ([`Self::bounds`]), so a range can never name another namespace (INV-MD-02,
 /// INV-MD-07).
 pub struct ScopedRange<R: Record> {
-    lead: Option<[u8; 16]>,
+    /// `Some(None)`: the zero-when-absent lead ([`LeadKeyed::lead_id`]).
+    lead: Option<Option<[u8; 16]>>,
     after: Option<R::Key>,
     _record: core::marker::PhantomData<fn() -> R>,
 }
@@ -1697,7 +1729,7 @@ impl<R: Record> ScopedRange<R> {
     /// is named.
     ///
     /// # Errors
-    /// `MD_SCOPE_VIOLATION` for a family outside the namespace domain; `MD_KEY_MALFORMED` for an all-zero lead or a
+    /// `MD_SCOPE_VIOLATION` for a family outside the namespace domain; `MD_KEY_MALFORMED` for an all-zero `Some` lead or a
     /// resume key outside the range (INV-MD-07: refused, never clamped).
     pub fn bounds(&self, scope: &MetadataScope) -> Result<crate::key::KeyRange, MdError> {
         // SEAM-03 INV-MD-07: both bounds lie inside the scope's family header (and the lead when named)
@@ -1706,7 +1738,8 @@ impl<R: Record> ScopedRange<R> {
         }
         let mut p = scope.key(R::FAMILY)?;
         if let Some(lead) = &self.lead {
-            p.id(lead)?;
+            // a named lead is never all-zero; the zero lead only as its family's zero-when-absent value (§3.4.2)
+            p.id_or_zero(lead.as_ref())?;
         }
         let prefix = p.as_bytes().to_vec();
         let end = crate::key::strinc(&prefix)?;

@@ -36,7 +36,9 @@
 //!   cursor `0x72` and batches `0x90`; B sees none of A's, and B's batch planted at A's key is `MD_OWNERSHIP_MISMATCH`.
 //! - S31 (§3.7 `GuardedTxn::scan`): a `ScopedRange` under one bucket answers only A's rows of that bucket, in key
 //!   order and paged by `after` (ALLOW); B under the same bucket sees only its own row, and a resume key outside the
-//!   range or a limit outside 1..=256 is `MD_KEY_MALFORMED` (DENY).
+//!   range or a limit outside 1..=256 is `MD_KEY_MALFORMED` (DENY). The zero-when-absent lead (the version release rows,
+//!   ProcessingState `0x81`'s all-zero binding) answers A's rows across both run buckets (ALLOW) and B only its own
+//!   (DENY).
 //! - S16 (multipart IO_PUBLISH_CONFLICT): eight transactions lock one shared record, the first holding it while the
 //!   others wait, and each writes only its own object; all eight commit (a waiter's PessimisticRetry is locked again).
 //! - S20 (D37 cut 3, unlocked inserts): two publications carrying one CommitId race to insert its marker, which neither
@@ -400,7 +402,8 @@ async fn s31_scoped_scan(
     a: &MetadataScope,
     b: &MetadataScope,
 ) -> Result<(), String> {
-    use nv_stx_metadata::authority::{MAX_SCAN_READ, ScopedRange};
+    use nv_stx_metadata::authority::{MAX_SCAN_READ, ScopedRange, VersionReleaseRowKey};
+    use nv_stx_metadata::records::publication::VersionReleaseRow;
     let one = ids(BucketId::from_bytes(run_bytes(0xD1)?), "bucket")?;
     let two = ids(BucketId::from_bytes(run_bytes(0xD2)?), "bucket")?;
     let hk = |bucket: BucketId, k: &str| -> Result<ObjectHeadKey, String> {
@@ -427,9 +430,25 @@ async fn s31_scoped_scan(
             },
             hk(bucket, k)?,
         );
+        let rk = VersionReleaseRowKey {
+            bucket,
+            key: key(k)?,
+            generation: g,
+        };
         let staged = t
             .put(&vk, &version(&g, 1, &commit))
-            .and_then(|()| t.put_if_revision(&h, &head(&g, 1, 1, &commit), None));
+            .and_then(|()| t.put_if_revision(&h, &head(&g, 1, 1, &commit), None))
+            .and_then(|()| {
+                t.put(
+                    &rk,
+                    &VersionReleaseRow {
+                        release_state: 1,
+                        required_receipts: vec![],
+                        binding_set_generation: 1,
+                        changed_at_ns: 1,
+                    },
+                )
+            });
         if let Err(e) = staged {
             let _ = t.rollback().await;
             return Err(format!("{k} stage: {:?}", e.code()));
@@ -500,6 +519,67 @@ async fn s31_scoped_scan(
         if got != Err(md::MD_KEY_MALFORMED) {
             return Err(format!("refusal (limit {limit}): {got:?}"));
         }
+    }
+    // the zero-when-absent lead: the version release rows (ProcessingState 0x81, all-zero binding) of the whole
+    // namespace, paged to the end; the namespace may hold other scenarios' rows, so only this run's buckets count
+    let releases = |s: MetadataScope| async move {
+        let mut t = auth
+            .begin(&s, TxnOptions::publication(s.deadline()))
+            .await
+            .map_err(|e| format!("begin: {:?}", e.code()))?;
+        let mut all = Vec::new();
+        let mut r = ScopedRange::<VersionReleaseRow>::lead(&());
+        let got = loop {
+            match t.scan(&r, MAX_SCAN_READ).await {
+                Err(e) => break Err(format!("release scan: {:?}", e.code())),
+                Ok(page) => {
+                    let full = page.len() == MAX_SCAN_READ as usize;
+                    let last = page.last().map(|(k, _)| k.clone());
+                    all.extend(page.into_iter().map(|(k, v)| (k, v.record.release_state)));
+                    match last {
+                        Some(k) if full => r = ScopedRange::lead(&()).after(k),
+                        _ => break Ok(()),
+                    }
+                }
+            }
+        };
+        let _ = t.rollback().await;
+        got.map(|()| {
+            let mut mine: Vec<([u8; 16], String, i32)> = all
+                .into_iter()
+                .filter(|(k, _)| k.bucket == one || k.bucket == two)
+                .map(|(k, st)| {
+                    let name = String::from_utf8_lossy(k.key.as_bytes()).into_owned();
+                    (*k.bucket.as_bytes(), name, st)
+                })
+                .collect();
+            mine.sort();
+            mine
+        })
+    };
+    let rows = |pairs: &[(BucketId, &str)]| -> Vec<([u8; 16], String, i32)> {
+        let mut v: Vec<_> = pairs
+            .iter()
+            .map(|(b, k)| (*b.as_bytes(), (*k).to_owned(), 1))
+            .collect();
+        v.sort();
+        v
+    };
+    // ALLOW: A's namespace-level scan answers its four release rows across both buckets
+    let got = releases(a.clone()).await?;
+    let want_a = rows(&[
+        (one, "s31-a"),
+        (one, "s31-b"),
+        (one, "s31-c"),
+        (two, "s31-x"),
+    ]);
+    if got != want_a {
+        return Err(format!("A zero-lead scan: {got:?}"));
+    }
+    // DENY (tenancy): B's namespace-level scan answers only its own row, none of A's
+    let got = releases(b.clone()).await?;
+    if got != rows(&[(one, "s31-z")]) {
+        return Err(format!("B zero-lead scan: {got:?}"));
     }
     Ok(())
 }
