@@ -125,6 +125,15 @@ def netdev_add(rx=0, tx=0):
         f.write("\n".join(out) + "\n")
 
 
+def rdma_add(rx=0, tx=0):
+    """The card SF's vport_rdma (rx, tx) byte counters `ethtool -S` prints: the stub fio adds the NVMe-oF bytes."""
+    p = os.path.join(shared(), "rdma.txt")
+    r, t = (int(x) for x in open(p).read().split()) if os.path.exists(p) else (1000, 2000)
+    with open(p, "w") as f:
+        f.write(f"{r + int(rx)} {t + int(tx)}\n")
+    return r + int(rx), t + int(tx)
+
+
 def disk_add(read_b=0, write_b=0):
     """The card data device's sysfs `stat` head (fields 3 and 7, sectors): the stub clients add what the disk moved."""
     p = os.path.join(shared(), "..", "card", "root", "sys", "block", "nvme1n1", "stat")
@@ -171,7 +180,7 @@ def build(d, opts):
     if o.get("snapshot_dirty_end"):
         write(os.path.join(sh, "snapshot-dirty-end"), "1\n")
     for host, tools in (("card", ["nproc", "systemctl", "findmnt", "ntpq", "pgrep", "ss", "sudo", "nvme", "rdma",
-                                  "ovs-vsctl", "journalctl", "ssh-keygen", "curl", "iperf3", "ip"]),
+                                  "ovs-vsctl", "journalctl", "ssh-keygen", "curl", "iperf3", "ip", "ethtool"]),
                         ("fsp01", ["ss", "curl", "iperf3", "ip", "sleep", "sudo", "getent"])):
         for t in tools:
             exe(os.path.join(stub, host, "bin", t), f"#!/bin/sh\nexec python3 -I '{HERE}' tool {host} {t} \"$@\"\n")
@@ -491,6 +500,10 @@ def tool(host, name, argv):
         print(json.dumps({"critical_warning": int(m.get("critical_warning", 0))}))
     elif name == "rdma":
         print("0: mlx5_0: pd 4 cq 8 qp 2 cm_id 0 mr 0 ctx 0 srq 2")
+    elif name == "ethtool":
+        r, t = rdma_add()
+        print(f"NIC statistics:\n     rx_vport_rdma_unicast_packets: 7\n     rx_vport_rdma_unicast_bytes: {r}\n"
+              f"     tx_vport_rdma_unicast_packets: 9\n     tx_vport_rdma_unicast_bytes: {t}")
     elif name == "ovs-vsctl":
         print("Bridge ovsbr1\n    Port p0")
     elif name == "journalctl":
@@ -588,6 +601,12 @@ def fio(argv, m):
         print("fio: error: no JSON for this pass")
         return 0
     bw = 0 if m.get("fio_zero_bw") == rw else (1.8e9 if rw == "write" else 2.4e9)
+    # the NVMe-oF bytes (8 Nov 2026): 8 GiB on the data device, and on the SF's vport_rdma counter at k (read 1.04,
+    # write 1.05) in the pass's direction plus a little the other way (commands, completions); `rdma_flat` = none
+    gib8 = 8 << 30
+    disk_add(**({"read_b": gib8} if rw == "read" else {"write_b": gib8}))
+    if not m.get("rdma_flat"):
+        rdma_add(**({"rx": gib8 * 1.04, "tx": 4096} if rw == "read" else {"tx": gib8 * 1.05, "rx": 4096}))
     own, other = (8192, 2) if rw == "write" else (8192, 3)
     if m.get("fio_zero_ios") == rw:
         own = 0
