@@ -2810,6 +2810,27 @@ pub trait ReadSnapshot: Send {
         k: &R::Key,
     ) -> impl Future<Output = Result<Option<Versioned<R>>, MdError>> + Send;
 
+    /// The records at every key of `ks` as of [`ReadSnapshot::read_ts`], one answer per key in `ks` order (`None` for
+    /// a key with no record, a key asked twice answered twice). Each answer is exactly what [`ReadSnapshot::get`] of
+    /// that key would answer, with the same checks; only the round trips differ. An implementor with a batch read
+    /// overrides it (D36: a 64 MiB GET's plan read its 16 RecordDirectory entries one round trip each). The default
+    /// reads one key at a time, in `ks` order.
+    ///
+    /// # Errors
+    /// As [`ReadSnapshot::get`]; the first failure ends the read, never a short answer in place of it (INV-MD-19).
+    fn get_many<R: SnapshotRecord>(
+        &mut self,
+        ks: &[R::Key],
+    ) -> impl Future<Output = Result<Vec<Option<Versioned<R>>>, MdError>> + Send {
+        async move {
+            let mut out = Vec::with_capacity(ks.len());
+            for k in ks {
+                out.push(self.get::<R>(k).await?);
+            }
+            Ok(out)
+        }
+    }
+
     /// Resolves `sel` at [`ReadSnapshot::read_ts`]: the head, then the version, so the release row, the manifest and
     /// the directory entries the caller reads next come from the same timestamp (SEAM-05 R1). `Current` and `Null`
     /// only; `Id(VersionToken)` is `ERR_FEATURE_DISABLED` (§3.7a) before any read.

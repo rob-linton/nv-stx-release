@@ -1648,44 +1648,61 @@ impl<M: SnapshotSource> GetEngine<M> {
         generation: &InternalGenerationId,
         reads: &mut Vec<PlannedRead>,
     ) -> Result<(), GetError> {
+        // the leaves `range` touches, with their pieces `[a, b)` and record IDs, in object order
+        let mut touched = Vec::new();
         for leaf in leaves {
             let at_leaf = |e| reported(e, generation, Some(&leaf.record_id));
             let Some((a, b)) = overlap(leaf, range).map_err(at_leaf)? else {
                 continue;
             };
-            self.plan_record(snap, req, leaf, a, b, reads)
-                .await
+            let record = RecordId::from_bytes(leaf.record_id)
+                .map_err(|_| at_leaf(GetError::Integrity(Integrity::DirectoryMismatch)))?;
+            touched.push((leaf, a, b, record));
+        }
+        // SEAM-05 INV-IO-14: the directory is read under the request's own scope; another namespace's record is absent.
+        // D36: every touched record's entry in one batch read of this GET's snapshot (SEAM-05 INV-IO-28: the same
+        // timestamp), not one round trip per record (a 64 MiB GET's 16 entries took 13.4 ms read one by one)
+        let keys: Vec<RecordDirectoryKey> = touched
+            .iter()
+            .map(|&(_, _, _, record)| RecordDirectoryKey {
+                bucket: req.bucket,
+                key: req.key.clone(),
+                record,
+            })
+            .collect();
+        let entries = snap
+            .get_many::<RecordDirectoryEntry>(&keys)
+            .await
+            .map_err(md)?;
+        if entries.len() != touched.len() {
+            return Err(GetError::Internal);
+        }
+        for ((leaf, a, b, record), entry) in touched.into_iter().zip(entries) {
+            let at_leaf = |e| reported(e, generation, Some(&leaf.record_id));
+            let entry = entry
+                .ok_or(GetError::Integrity(Integrity::DirectoryMissing))
+                .map_err(at_leaf)?
+                .record;
+            self.plan_record(leaf, record, &entry, a, b, reads)
                 .map_err(at_leaf)?;
         }
         Ok(())
     }
 
-    /// One leaf's record reads, appended to `reads`: its directory entry (from the GET's snapshot), the checks against
-    /// the leaf, and the part of the record `[a, b)` (object offsets) covers. The whole record is one whole read; part
-    /// of it is one range read per read-window piece (SEAM-04 0.12 §3.17).
-    async fn plan_record<Sn: ReadSnapshot>(
+    /// One leaf's record reads, appended to `reads`: the checks of its directory entry (read in the GET's snapshot)
+    /// against the leaf, and the part of the record `[a, b)` (object offsets) covers. The whole record is one whole
+    /// read; part of it is one range read per read-window piece (SEAM-04 0.12 §3.17).
+    fn plan_record(
         &self,
-        snap: &mut Sn,
-        req: &GetRequest,
         leaf: &LeafEntry,
+        record: RecordId,
+        entry: &RecordDirectoryEntry,
         a: u64,
         b: u64,
         reads: &mut Vec<PlannedRead>,
     ) -> Result<(), GetError> {
         let dir = || GetError::Integrity(Integrity::DirectoryMismatch);
-        let record = RecordId::from_bytes(leaf.record_id).map_err(|_| dir())?;
-        // SEAM-05 INV-IO-14: the directory is read under the request's own scope; another namespace's record is absent
-        let entry = snap
-            .get::<RecordDirectoryEntry>(&RecordDirectoryKey {
-                bucket: req.bucket,
-                key: req.key.clone(),
-                record,
-            })
-            .await
-            .map_err(md)?
-            .ok_or(GetError::Integrity(Integrity::DirectoryMissing))?
-            .record;
-        let expected = expected_from_directory(&entry)?;
+        let expected = expected_from_directory(entry)?;
         // plan M1: the leaf and the directory agree on the record; for all-none, logical bytes are stored bytes
         if expected.facts.record_id != leaf.record_id
             || leaf.record_logical_length != entry.logical_length
