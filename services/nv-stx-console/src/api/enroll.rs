@@ -39,7 +39,6 @@ use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use aws_lc_rs::signature::{ECDSA_P256_SHA256_ASN1, UnparsedPublicKey};
 use nv_stx_auth::session::VerifiedSession;
 use nv_stx_console_proto::action_groups::ActionGroup;
-use nv_stx_console_proto::envelope::DELEGATION_TTL_MS;
 use nv_stx_errors::{ErrorCode, auz, con, err, id};
 // the §3.4.4 redeem digest is identity's: the one implementation the card signs over
 use nv_stx_identity::cert::{
@@ -1365,19 +1364,22 @@ pub(crate) async fn patch_device(
     }
 }
 
+/// How long the PATCH waits for the card's answer: half the HTTP request deadline, so the admin always gets 202 with the
+/// change pending rather than a dropped connection (#1244 review M1). The session keeps waiting for the answer up to
+/// the update's own ttl (`DELEGATION_TTL_MS`) and stores a late one.
+const DELEGATION_REPLY_WAIT: std::time::Duration =
+    std::time::Duration::from_secs(super::REQUEST_DEADLINE.as_secs() / 2);
+
 /// Sends the stored pending change to the device's live session and answers its outcome (R-C3-2): 200 applied, the
-/// card's refusal, or 202 while it stays pending (no session, a timeout or a disconnect).
+/// card's refusal, or 202 while it stays pending (no session, no answer within [`DELEGATION_REPLY_WAIT`], or a
+/// disconnect).
 async fn delegate(node_id: &str, pending: PendingDelegation, console: &Arc<Console>) -> Answer {
     let settled = match console.channels.send_delegation(node_id, pending) {
-        // the session bounds the wait by the update's ttl; this bound only guards a lost session task
-        Ok(rx) => tokio::time::timeout(
-            std::time::Duration::from_millis(DELEGATION_TTL_MS.saturating_mul(2)),
-            rx,
-        )
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .unwrap_or(Settled::Unknown),
+        Ok(rx) => tokio::time::timeout(DELEGATION_REPLY_WAIT, rx)
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or(Settled::Unknown),
         Err(_) => Settled::Unknown,
     };
     if let Settled::Refused(code) = settled {
