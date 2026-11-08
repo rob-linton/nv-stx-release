@@ -138,6 +138,9 @@ pub struct PublishRequest<'a> {
     /// The D36 permit-view fold: the caller's pre-write check, run inside every attempt over that attempt's own reads
     /// ([`PublishGate`]); `None` runs none and reads nothing more (every caller but the bed's PUT permit).
     pub gate: Option<&'a dyn PublishGate>,
+    /// D37 K2: the proof that every record of [`PublishRequest::receipts`] has its committed RecordOwner intent
+    /// ([`super::intent::write_intents`]); required when there are receipts (`ERR_INTERNAL` before any transaction).
+    pub intents: Option<&'a super::intent::IntentsWritten>,
 }
 
 /// What a publication attempt read at its start timestamp that a [`PublishGate`] decides on: the bucket's BucketRecord
@@ -472,6 +475,37 @@ pub(crate) fn precheck<'c>(req: &PublishRequest<'c>) -> Result<&'c BucketContext
     Ok(bucket)
 }
 
+/// D37 K2: a candidate with records writes their RecordDirectory entries only with the proof that every record's
+/// RecordOwner intent is committed ([`super::intent`]: no `0x22` entry without its `0x2B` intent). An inline body
+/// writes no entry and needs none.
+///
+/// # Errors
+/// `ERR_INTERNAL` when records have no proof, or one for another object, generation or record set.
+pub(crate) fn require_intents(req: &PublishRequest<'_>) -> Result<(), NvStxError> {
+    if req.receipts.is_empty() {
+        return Ok(());
+    }
+    let covered = req.intents.is_some_and(|w| {
+        w.cover(
+            req.put.bucket,
+            &req.put.key,
+            req.put.generation,
+            req.receipts.iter().map(|r| r.record_id),
+        )
+    });
+    if covered {
+        Ok(())
+    } else {
+        tracing::error!(
+            records = req.receipts.len(),
+            proof = req.intents.is_some(),
+            origin = ORIGIN,
+            "io.publish: records without their committed RecordOwner intents; nothing is written"
+        );
+        Err(refuse(err::ERR_INTERNAL))
+    }
+}
+
 /// Builds the record set of one publication over `current`, the head read for update (pure).
 ///
 /// # Errors
@@ -664,7 +698,10 @@ fn leaf_manifest(
         .iter()
         .map(|r| {
             Ok((
+                // D37 K2: the entry sits in its object's group; `precheck` held `put.bucket` to the context's
                 RecordDirectoryKey {
+                    bucket: req.put.bucket,
+                    key: req.put.key.clone(),
                     record: r.record_id,
                 },
                 directory_entry(r, req.placement_generation)?,
@@ -833,6 +870,8 @@ async fn stage_chunks<Md: MetadataAuthority>(
             .begin(scope, TxnOptions::publication(req.ctx.deadline()))
             .await?;
         let page_key = ManifestPageKey {
+            bucket,
+            key: req.put.key.clone(),
             manifest: c.ids.manifest_id,
             page: 0,
         };
@@ -979,6 +1018,8 @@ pub(crate) fn version_rows(
             ..Default::default()
         },
         page_key: ManifestPageKey {
+            bucket: bucket.bucket,
+            key: key.clone(),
             manifest: f.manifest_id,
             page: 0,
         },
@@ -1128,6 +1169,8 @@ async fn attempt<T: GuardedTxn + Send>(
         generation: version_key.generation,
     };
     let page_key = ManifestPageKey {
+        bucket: head_key.bucket,
+        key: head_key.key.clone(),
         manifest: req.manifest_id,
         page: 0,
     };
@@ -1440,6 +1483,7 @@ async fn publish_metered_paced<Md: MetadataAuthority, P: Pacer>(
         return Err(refuse(err::ERR_INTERNAL));
     }
     let bucket = precheck(req)?.bucket;
+    require_intents(req)?;
     // SEAM-03 INV-MD-02: the scope comes from the kernel-minted context only
     let scope = MetadataScope::from_verified(req.ctx, ScopePurpose::ObjectIo)?;
     let deadline = req.ctx.deadline();

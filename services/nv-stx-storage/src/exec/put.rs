@@ -40,7 +40,9 @@ use nv_stx_encoded_store::store::{EncodedStore, SegmentRef, StoreScope};
 use nv_stx_errors::{Effect, ErrorCode, ErrorKind, NvStxError, ReconcileRef, auz, dm, err, io, md};
 use nv_stx_format::crc32c::crc32c_combine;
 use nv_stx_kernel::ids::{self, Storage};
+use nv_stx_metadata::authority::{MetadataScope, ScopePurpose};
 use nv_stx_object_io::pipeline::engine::{EngineLimits, PutCondition, PutMetadata, PutRequest};
+use nv_stx_object_io::pipeline::intent::{IntentArgs, IntentsWritten, intent_txns};
 use nv_stx_object_io::pipeline::multipart::{PartCommitRequest, PartOutcome};
 use nv_stx_object_io::pipeline::publication::{
     ChunkIds, GateFacts, PublishGate, PublishOutcome, PublishRequest, chunk_count,
@@ -97,6 +99,36 @@ pub(crate) trait Publish {
         put: &PutRequest,
         commit_id: CommitId,
     ) -> Result<Reconciled, NvStxError>;
+    /// D37 K2: commits the RecordOwner intents of `args` (`nv_stx_object_io::pipeline::intent::write_intents`), the
+    /// proof object-io's publication requires of a candidate with records. A port that writes no metadata (a test
+    /// double) answers `Ok(None)`.
+    async fn write_intents(
+        &self,
+        scope: &MetadataScope,
+        args: &IntentArgs,
+    ) -> Result<Option<IntentsWritten>, NvStxError> {
+        let _ = (scope, args);
+        Ok(None)
+    }
+    /// D37 K2: the port's intent writer that runs on another thread (route_put runs it during the permit wait);
+    /// `None`: the publication writes the intents itself, serially.
+    fn intent_runner(&self) -> Option<&(dyn IntentRunner + Sync)> {
+        None
+    }
+}
+
+/// D37 K2: writes a request's RecordOwner intents from a thread of its own, blocking on `rt`.
+pub(crate) trait IntentRunner {
+    /// [`Publish::write_intents`], blocking.
+    ///
+    /// # Errors
+    /// [`Publish::write_intents`]'s.
+    fn write_intents_on(
+        &self,
+        rt: &tokio::runtime::Handle,
+        scope: &MetadataScope,
+        args: &IntentArgs,
+    ) -> Result<Option<IntentsWritten>, NvStxError>;
 }
 
 /// What a marker reconcile read (§7.2 step 5a).
@@ -415,6 +447,19 @@ pub(crate) struct PutExec<'s, St: EncodedStore, E: IdEntropy> {
     publish_began: bool,
     /// The staging lease every record of this request carries (WP-D0-13 task 6 PR-2: held live while it runs).
     lease: StagingLeaseId,
+    /// D37 K2: the records' RecordOwner intents ([`nv_stx_object_io::pipeline::intent`]).
+    intents: Intents,
+}
+
+/// D37 K2: where a request's RecordOwner intents are. route_put writes them during the permit wait; a publication
+/// that finds them not run writes them first.
+#[derive(Debug)]
+enum Intents {
+    NotRun,
+    /// Written (`Some`), or nothing to write (an inline body; a port that keeps no intents answers `None` too).
+    Done(Option<IntentsWritten>),
+    /// The write failed: the request is refused, nothing is published.
+    Failed(NvStxError),
 }
 
 impl<St: EncodedStore, E: IdEntropy> core::fmt::Debug for PutExec<'_, St, E> {
@@ -567,6 +612,7 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
             written: Vec::new(),
             publish_began: false,
             lease,
+            intents: Intents::NotRun,
             ingest: Some(ingest),
             ready: None,
             entropy,
@@ -754,6 +800,61 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
     /// The scope a permit's view is read for: the PUT's own namespace and bucket, from its admitted context.
     pub(crate) fn read_scope(&self) -> (NamespaceScope, BucketId) {
         (*self.ctx.scope(), self.req.bucket)
+    }
+
+    /// D37 K2: the RecordOwner intent write this request owes, once every record is durable (after `StreamEnd`) and
+    /// before anything references them: the scope, the records and one kernel-minted `CommitId` per intent
+    /// transaction. `None` when there is nothing to write now (written or failed already, an inline body, or the body
+    /// not yet complete); an intent-less request then publishes nothing that needs one.
+    ///
+    /// # Errors
+    /// An entropy or scope failure ([`PutRefused`]); the caller abandons the request.
+    pub(crate) fn intent_job(&mut self) -> Result<Option<(MetadataScope, IntentArgs)>, PutRefused> {
+        if !matches!(self.intents, Intents::NotRun) {
+            return Ok(None);
+        }
+        let Some(ready) = self.ready.as_ref() else {
+            return Ok(None);
+        };
+        let records: Vec<(RecordId, StagingLeaseId)> = ready
+            .receipts()
+            .iter()
+            .map(|r| (r.record_id, r.staging_lease_id))
+            .collect();
+        if records.is_empty() {
+            self.intents = Intents::Done(None);
+            return Ok(None);
+        }
+        let mut commit_ids = Vec::with_capacity(intent_txns(records.len()));
+        for _ in 0..intent_txns(records.len()) {
+            let id = ids::mint::<Storage, CommitKind>(&mut self.entropy)
+                .map_err(|_| internal(PutCheck::Engine))?;
+            commit_ids.push(id);
+        }
+        // SEAM-03 INV-MD-02: the scope comes from the kernel-minted context only
+        let scope = MetadataScope::from_verified(&self.ctx, ScopePurpose::ObjectIo)
+            .map_err(|_| internal(PutCheck::Engine))?;
+        Ok(Some((
+            scope,
+            IntentArgs {
+                bucket: self.req.bucket,
+                key: self.req.key.clone(),
+                generation: self.req.generation,
+                records,
+                commit_ids,
+            },
+        )))
+    }
+
+    /// D37 K2: the outcome of the [`Self::intent_job`] write.
+    pub(crate) fn intents_written(&mut self, r: Result<Option<IntentsWritten>, NvStxError>) {
+        self.intents = match r {
+            Ok(w) => Intents::Done(w),
+            Err(e) => {
+                tracing::warn!(err.code = %e.code(), "exec: the RecordOwner intents were not written; the PUT publishes nothing");
+                Intents::Failed(e)
+            }
+        };
     }
 
     /// [`Self::permit`] over the bed's CP-019 reads (D9 E3), for the session's peer and its HELLO-verified
@@ -1221,6 +1322,38 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
             let r = internal(PutCheck::Engine);
             return PutAnswer::Refused(self.abandon(r));
         };
+        // D37 K2: the records' intents commit before anything references them. route_put wrote them during the permit
+        // wait; any other caller (or a route that did not) writes them here, serially
+        match self.intent_job() {
+            Ok(Some((scope, args))) => {
+                let t = super::spans::Timer::start();
+                let r = publisher.write_intents(&scope, &args).await;
+                t.end("exec.intents", r.is_ok());
+                self.intents_written(r);
+            }
+            Ok(None) => {}
+            Err(r) => return PutAnswer::Refused(self.abandon(r)),
+        }
+        if !matches!(self.intents, Intents::Done(_)) {
+            let r = match core::mem::replace(&mut self.intents, Intents::NotRun) {
+                Intents::Failed(e) => {
+                    // nothing was published: a definite refusal, never an unknown outcome, whatever the intent commit
+                    // said
+                    let (status, error) = if e.effect() == Effect::Unknown {
+                        (RpcStatus::Internal, code(err::ERR_INTERNAL))
+                    } else {
+                        (engine_status(&e), e)
+                    };
+                    refusal(PutCheck::Engine, status, error, false)
+                }
+                _ => internal(PutCheck::Order),
+            };
+            return PutAnswer::Refused(self.abandon(r));
+        }
+        let intents = match &self.intents {
+            Intents::Done(w) => w.as_ref(),
+            _ => None,
+        };
         let Some(ready) = self.ready.as_ref() else {
             let r = internal(PutCheck::Order);
             return PutAnswer::Refused(self.abandon(r));
@@ -1247,6 +1380,7 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
                 committed_event_id: None,
                 // a part's re-run ran in `prepare` (the fold is a PUT's only)
                 gate: None,
+                intents,
             };
             let req = PartCommitRequest {
                 staged: &staged,
@@ -1310,6 +1444,7 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
             // WP-D1-07 task 5 slice 2: the publisher with an object.committed feed names it (`MdPublisher`)
             committed_event_id: None,
             gate: gate.as_ref().map(|g| g as &dyn PublishGate),
+            intents,
         };
         // §21.3 F2: from here until the outcome is known, only committed() or fenced() reaches WorkerPut
         self.outcome = Outcome::Publishing;

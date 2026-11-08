@@ -1384,7 +1384,12 @@ impl<M: SnapshotSource> GetEngine<M> {
             .try_into()
             .map_err(|_| bad(Integrity::ManifestDigest))?;
         let page = snap
-            .get::<ManifestPageBody>(&ManifestPageKey { manifest, page: 0 })
+            .get::<ManifestPageBody>(&ManifestPageKey {
+                bucket: req.bucket,
+                key: req.key.clone(),
+                manifest,
+                page: 0,
+            })
             .await
             .map_err(md)?
             .ok_or_else(|| bad(Integrity::ManifestMissing))?
@@ -1421,7 +1426,7 @@ impl<M: SnapshotSource> GetEngine<M> {
         let mut reads = Vec::new();
         loop {
             if let Some(p) = walk.take_level0() {
-                self.plan_level0(&mut snap, &p, &range, &generation, &mut reads)
+                self.plan_level0(&mut snap, req, &p, &range, &generation, &mut reads)
                     .await?;
             }
             match walk.next().map_err(walk_err)? {
@@ -1429,6 +1434,8 @@ impl<M: SnapshotSource> GetEngine<M> {
                 Next::Fetch(child) => {
                     let bytes = snap
                         .get::<ManifestPageBody>(&ManifestPageKey {
+                            bucket: req.bucket,
+                            key: req.key.clone(),
                             manifest,
                             page: child,
                         })
@@ -1469,6 +1476,7 @@ impl<M: SnapshotSource> GetEngine<M> {
     async fn plan_level0<Sn: ReadSnapshot>(
         &self,
         snap: &mut Sn,
+        req: &GetRequest,
         page: &ManifestPageV1,
         range: &ByteRange,
         generation: &InternalGenerationId,
@@ -1477,7 +1485,7 @@ impl<M: SnapshotSource> GetEngine<M> {
         let bad = |k: Integrity| reported(GetError::Integrity(k), generation, None);
         match (&page.entries, page.assembly) {
             (Entries::Leaf(leaves), false) => {
-                self.plan_leaves(snap, leaves, range, generation, reads)
+                self.plan_leaves(snap, req, leaves, range, generation, reads)
                     .await?;
             }
             (Entries::Part(parts), true) => {
@@ -1493,6 +1501,9 @@ impl<M: SnapshotSource> GetEngine<M> {
                         .map_err(|_| bad(Integrity::ManifestMismatch))?;
                     let bytes = snap
                         .get::<ManifestPageBody>(&ManifestPageKey {
+                            // D37 K2: a part's pages sit in the upload's object group, the object Complete published
+                            bucket: req.bucket,
+                            key: req.key.clone(),
                             manifest: part_manifest,
                             page: 0,
                         })
@@ -1517,7 +1528,7 @@ impl<M: SnapshotSource> GetEngine<M> {
                     // pinned version, never another generation's
                     let rel = |x: u64| x.checked_sub(lo).ok_or(GetError::Internal);
                     let in_part = ByteRange::new(rel(a)?, rel(b)?).ok_or(GetError::Internal)?;
-                    self.plan_leaves(snap, leaves, &in_part, generation, reads)
+                    self.plan_leaves(snap, req, leaves, &in_part, generation, reads)
                         .await?;
                 }
             }
@@ -1534,6 +1545,7 @@ impl<M: SnapshotSource> GetEngine<M> {
     async fn plan_leaves<Sn: ReadSnapshot>(
         &self,
         snap: &mut Sn,
+        req: &GetRequest,
         leaves: &[LeafEntry],
         range: &ByteRange,
         generation: &InternalGenerationId,
@@ -1544,7 +1556,7 @@ impl<M: SnapshotSource> GetEngine<M> {
             let Some((a, b)) = overlap(leaf, range).map_err(at_leaf)? else {
                 continue;
             };
-            self.plan_record(snap, leaf, a, b, reads)
+            self.plan_record(snap, req, leaf, a, b, reads)
                 .await
                 .map_err(at_leaf)?;
         }
@@ -1557,6 +1569,7 @@ impl<M: SnapshotSource> GetEngine<M> {
     async fn plan_record<Sn: ReadSnapshot>(
         &self,
         snap: &mut Sn,
+        req: &GetRequest,
         leaf: &LeafEntry,
         a: u64,
         b: u64,
@@ -1566,7 +1579,11 @@ impl<M: SnapshotSource> GetEngine<M> {
         let record = RecordId::from_bytes(leaf.record_id).map_err(|_| dir())?;
         // SEAM-05 INV-IO-14: the directory is read under the request's own scope; another namespace's record is absent
         let entry = snap
-            .get::<RecordDirectoryEntry>(&RecordDirectoryKey { record })
+            .get::<RecordDirectoryEntry>(&RecordDirectoryKey {
+                bucket: req.bucket,
+                key: req.key.clone(),
+                record,
+            })
             .await
             .map_err(md)?
             .ok_or(GetError::Integrity(Integrity::DirectoryMissing))?

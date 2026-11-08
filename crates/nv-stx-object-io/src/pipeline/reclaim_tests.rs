@@ -69,9 +69,47 @@ fn maintenance(ctx: &RequestContext) -> MetadataScope {
     )
 }
 
+/// Publishes a 5-byte case of generation `g`, its record's RecordOwner intent written into `md` first, as storage does
+/// (D37 K2: the sweep finds the record's directory entry through it).
 fn put(md: &Mem, ctx: &RequestContext, g: u8) -> crate::pipeline::publication::PublishOutcome {
     let case = Case::new(g, g.wrapping_add(0x40), &[5]);
+    case.intents_in(md, ctx);
     block_on(publish(md, &case.req(ctx))).unwrap()
+}
+
+/// D37 K2: `r`'s directory entry in the group of the tests' object (`KEY` in the test bucket), where `publish` writes
+/// it and the sweep finds it through `r`'s intent.
+fn dir_key(r: RecordId) -> RecordDirectoryKey {
+    RecordDirectoryKey {
+        bucket: bucket_ctx().bucket,
+        key: ObjectKey::from_wire_bytes(KEY).unwrap(),
+        record: r,
+    }
+}
+
+/// D37 K2: page `page` of `manifest` in the tests' object group, where `retire` reads a version's (and its parts')
+/// pages.
+fn page_key(manifest: ManifestId, page: u32) -> ManifestPageKey {
+    ManifestPageKey {
+        bucket: bucket_ctx().bucket,
+        key: ObjectKey::from_wire_bytes(KEY).unwrap(),
+        manifest,
+        page,
+    }
+}
+
+/// D37 K2: `r`'s RecordOwner intent, if any.
+fn intent(
+    md: &Mem,
+    ctx: &RequestContext,
+    r: RecordId,
+) -> Option<nv_stx_metadata::records::record_directory::RecordOwner> {
+    read::<nv_stx_metadata::records::record_directory::RecordOwner>(
+        md,
+        ctx,
+        &nv_stx_metadata::authority::RecordOwnerKey { record: r },
+    )
+    .map(|v| v.record)
 }
 
 fn superseded(g: u8, root: Option<ManifestRootRef>) -> Superseded {
@@ -95,7 +133,7 @@ fn mint() -> impl FnMut() -> Result<CommitId, NvStxError> {
 }
 
 fn row(md: &Mem, ctx: &RequestContext, r: RecordId) -> RecordDirectoryEntry {
-    read::<RecordDirectoryEntry>(md, ctx, &RecordDirectoryKey { record: r })
+    read::<RecordDirectoryEntry>(md, ctx, &dir_key(r))
         .unwrap()
         .record
 }
@@ -394,11 +432,7 @@ fn a_row_back_to_protected_or_a_store_refusal_keeps_the_segment() {
     let plan = block_on(plan_sweep(&md, &store, &scope, &read, due, DELAY, None)).unwrap();
     assert_eq!(plan.len(), 1);
     // between the plan and the apply, the row returns to Protected
-    let key = RecordDirectoryKey {
-        record: record_of(0x41),
-    }
-    .encode(&object_io(&ctx))
-    .unwrap();
+    let key = dir_key(record_of(0x41)).encode(&object_io(&ctx)).unwrap();
     let back = RecordDirectoryEntry {
         protection_state: ProtectionState::Protected as i32,
         retiring_since_ts: None,
@@ -439,6 +473,272 @@ fn a_row_back_to_protected_or_a_store_refusal_keeps_the_segment() {
 
 const GRACE: u64 = 700;
 
+// ---- D37 K2: the sweep finds a record's grouped entry through its RecordOwner intent -----------------------------
+
+/// D37 K2 DENY: the current version's record is `Protected` in its object's group with its intent; the sweep, its
+/// orphan arm on (no live lease, past the grace), never proposes its segment, and a forged proposal of it is refused at
+/// the unlink. Falsifier: were the entry not found through the intent, the record would be a row-less orphan on a
+/// dead lease and would be proposed at `first + GRACE`.
+#[test]
+fn k2_a_live_grouped_entry_with_its_intent_is_kept() {
+    let ctx = context();
+    let md = Mem::default();
+    three_versions(&md, &ctx);
+    let live_record = record_of(0x43);
+    assert!(intent(&md, &ctx, live_record).is_some());
+    assert_eq!(state(&md, &ctx, live_record), ProtectionState::Protected);
+    let store = FakeStore {
+        segments: vec![segment(9, &[live_record], true)],
+        ..FakeStore::default()
+    };
+    let (live, clock) = (LiveLeases::default(), OrphanClock::default());
+    let o = Orphans {
+        live: &live,
+        clock: &clock,
+        grace_ms: GRACE,
+    };
+    let (scope, read, rc) = (
+        maintenance(&ctx),
+        store_scope(StoreOps::READ),
+        store_scope(StoreOps::RECLAIM),
+    );
+    let first = RETIRED_AT + DELAY;
+    for t in [first, first + GRACE, first + 100 * GRACE] {
+        assert!(
+            block_on(plan_sweep(&md, &store, &scope, &read, t, DELAY, Some(o)))
+                .unwrap()
+                .is_empty(),
+            "a live record is kept at {t}"
+        );
+    }
+    let forged = DeadSegment {
+        segment: SegmentRef {
+            segment_id: [9; 16],
+            segment_generation: 1,
+        },
+        records: vec![live_record],
+        leases: vec![lease(0x41)],
+    };
+    let t = first + 100 * GRACE;
+    assert!(
+        !block_on(apply_sweep(
+            &md,
+            &store,
+            &scope,
+            &rc,
+            &forged,
+            t,
+            DELAY,
+            Some(o)
+        ))
+        .unwrap()
+    );
+    assert!(store.reclaimed.lock().unwrap().is_empty());
+
+    // the falsifier fires: with the intent gone, the same record is an orphan proposed after its grace
+    let owner_key = nv_stx_metadata::authority::RecordOwnerKey {
+        record: live_record,
+    }
+    .encode(&object_io(&ctx))
+    .unwrap();
+    assert!(md.0.lock().unwrap().rows.remove(&owner_key).is_some());
+    let fresh = OrphanClock::default();
+    let o = Orphans {
+        live: &live,
+        clock: &fresh,
+        grace_ms: GRACE,
+    };
+    assert!(
+        block_on(plan_sweep(
+            &md,
+            &store,
+            &scope,
+            &read,
+            first,
+            DELAY,
+            Some(o)
+        ))
+        .unwrap()
+        .is_empty()
+    );
+    assert_eq!(
+        block_on(plan_sweep(
+            &md,
+            &store,
+            &scope,
+            &read,
+            first + GRACE,
+            DELAY,
+            Some(o)
+        ))
+        .unwrap()
+        .len(),
+        1,
+        "without its intent the Protected entry is an orphan"
+    );
+}
+
+/// D37 K2 DENY: a `Retiring` entry inside the reclamation delay is kept, and retire's flip left its record's intent in
+/// place (an intent outlives every entry of its record). Falsifier: had the flip deleted the intent, the record would be
+/// a row-less orphan on a dead lease, proposed at `600 + GRACE` (before the delay ends at `RETIRED_AT + DELAY`).
+#[test]
+fn k2_a_retiring_entry_inside_the_delay_is_kept_and_keeps_its_intent() {
+    let ctx = context();
+    let md = Mem::default();
+    three_versions(&md, &ctx);
+    let r = record_of(0x41);
+    assert_eq!(state(&md, &ctx, r), ProtectionState::Retiring);
+    let owner = intent(&md, &ctx, r).expect("retire and flip never delete the intent");
+    assert_eq!(
+        (owner.bucket_id, owner.key, owner.generation),
+        (
+            bucket_ctx().bucket.as_bytes().to_vec(),
+            KEY.to_vec(),
+            generation(0x41).as_bytes().to_vec()
+        )
+    );
+    let store = FakeStore {
+        segments: vec![segment(10, &[r], true)],
+        ..FakeStore::default()
+    };
+    let (live, clock) = (LiveLeases::default(), OrphanClock::default());
+    let o = Orphans {
+        live: &live,
+        clock: &clock,
+        grace_ms: GRACE,
+    };
+    let (scope, read, rc) = (
+        maintenance(&ctx),
+        store_scope(StoreOps::READ),
+        store_scope(StoreOps::RECLAIM),
+    );
+    let (sighted, due) = (600, 600 + GRACE);
+    assert!(
+        due < RETIRED_AT + DELAY,
+        "the orphan grace ends inside the delay"
+    );
+    for t in [sighted, due] {
+        assert!(
+            block_on(plan_sweep(&md, &store, &scope, &read, t, DELAY, Some(o)))
+                .unwrap()
+                .is_empty(),
+            "inside the delay at {t}"
+        );
+    }
+    let forged = DeadSegment {
+        segment: SegmentRef {
+            segment_id: [10; 16],
+            segment_generation: 1,
+        },
+        records: vec![r],
+        leases: vec![lease(0x41)],
+    };
+    assert!(
+        !block_on(apply_sweep(
+            &md,
+            &store,
+            &scope,
+            &rc,
+            &forged,
+            due,
+            DELAY,
+            Some(o)
+        ))
+        .unwrap()
+    );
+    assert!(store.reclaimed.lock().unwrap().is_empty());
+    assert!(intent(&md, &ctx, r).is_some(), "the sweep writes nothing");
+
+    // the falsifier fires: with the intent gone (a flip that deleted it), the same sightings propose the segment
+    let owner_key = nv_stx_metadata::authority::RecordOwnerKey { record: r }
+        .encode(&object_io(&ctx))
+        .unwrap();
+    assert!(md.0.lock().unwrap().rows.remove(&owner_key).is_some());
+    let fresh = OrphanClock::default();
+    let o = Orphans {
+        live: &live,
+        clock: &fresh,
+        grace_ms: GRACE,
+    };
+    assert!(
+        block_on(plan_sweep(
+            &md,
+            &store,
+            &scope,
+            &read,
+            sighted,
+            DELAY,
+            Some(o)
+        ))
+        .unwrap()
+        .is_empty()
+    );
+    assert_eq!(
+        block_on(plan_sweep(&md, &store, &scope, &read, due, DELAY, Some(o)))
+            .unwrap()
+            .len(),
+        1,
+        "without its intent the Retiring entry is an orphan"
+    );
+}
+
+/// D37 K2 ALLOW: a `Retiring` entry past the delay, found through its intent (the orphan arm off, so a record whose
+/// entry were not found would be kept), is proposed and `apply_sweep` unlinks its segment; the intent stays (the
+/// accepted residual: `apply_sweep` writes nothing).
+#[test]
+fn k2_a_retiring_entry_past_the_delay_is_found_through_its_intent_and_unlinked() {
+    let ctx = context();
+    let md = Mem::default();
+    three_versions(&md, &ctx);
+    let r = record_of(0x42);
+    assert!(intent(&md, &ctx, r).is_some());
+    let store = FakeStore {
+        segments: vec![segment(11, &[r], true)],
+        ..FakeStore::default()
+    };
+    let (scope, read, rc) = (
+        maintenance(&ctx),
+        store_scope(StoreOps::READ),
+        store_scope(StoreOps::RECLAIM),
+    );
+    let due = RETIRED_AT + DELAY;
+    let plan = block_on(plan_sweep(&md, &store, &scope, &read, due, DELAY, None)).unwrap();
+    assert_eq!(
+        plan,
+        vec![DeadSegment {
+            segment: SegmentRef {
+                segment_id: [11; 16],
+                segment_generation: 1
+            },
+            records: vec![r],
+            leases: vec![lease(0x41)],
+        }]
+    );
+    assert!(
+        block_on(apply_sweep(
+            &md, &store, &scope, &rc, &plan[0], due, DELAY, None
+        ))
+        .unwrap()
+    );
+    assert_eq!(
+        *store.reclaimed.lock().unwrap(),
+        vec![(plan[0].segment, vec![r])]
+    );
+    assert!(intent(&md, &ctx, r).is_some());
+    assert_eq!(state(&md, &ctx, r), ProtectionState::Retiring);
+
+    // the falsifier fires: without its intent the same entry is not found, so the orphan arm off keeps the segment
+    let owner_key = nv_stx_metadata::authority::RecordOwnerKey { record: r }
+        .encode(&object_io(&ctx))
+        .unwrap();
+    assert!(md.0.lock().unwrap().rows.remove(&owner_key).is_some());
+    assert!(
+        block_on(plan_sweep(&md, &store, &scope, &read, due, DELAY, None))
+            .unwrap()
+            .is_empty()
+    );
+}
+
 fn with_leases(n: u8, records: &[(RecordId, StagingLeaseId)]) -> ScannedSegment {
     ScannedSegment {
         segment: SegmentRef {
@@ -462,12 +762,15 @@ fn orphan(n: u8) -> RecordId {
 
 /// ALLOW: a row-less record on a lease no live request holds is taken once it has been seen absent for the grace,
 /// counted from the sweep's own first sighting (never before it); in a segment with a dead `Retiring` record too, the
-/// segment goes, naming every record and lease.
+/// segment goes, naming every record and lease. D37 K2: the orphan has no RecordOwner intent (so no entry); the
+/// `Retiring` record beside it is found through its own.
 #[test]
 fn an_orphan_on_no_live_lease_is_reclaimed_after_its_grace() {
     let ctx = context();
     let md = Mem::default();
     three_versions(&md, &ctx);
+    assert!(intent(&md, &ctx, orphan(0x07)).is_none());
+    assert!(intent(&md, &ctx, record_of(0x41)).is_some());
     let store = FakeStore {
         segments: vec![with_leases(
             5,
@@ -963,7 +1266,7 @@ fn make_paged(
                 records.push(r);
                 let mut e = template.clone();
                 e.record_id = r.as_bytes().to_vec();
-                raw_put(md, ctx, &RecordDirectoryKey { record: r }, &e);
+                raw_put(md, ctx, &dir_key(r), &e);
                 LeafEntry {
                     logical_offset: u64::from(k) * 5,
                     logical_length: 5,
@@ -995,10 +1298,7 @@ fn make_paged(
         raw_put(
             md,
             ctx,
-            &ManifestPageKey {
-                manifest: ManifestId::from_bytes(pm).unwrap(),
-                page: 0,
-            },
+            &page_key(ManifestId::from_bytes(pm).unwrap(), 0),
             &ManifestPageBody::new(page.clone()).unwrap(),
         );
         let at = u64::from(p) * 10;
@@ -1017,10 +1317,7 @@ fn make_paged(
         raw_put(
             md,
             ctx,
-            &ManifestPageKey {
-                manifest: ManifestId::from_bytes(manifest).unwrap(),
-                page: *number,
-            },
+            &page_key(ManifestId::from_bytes(manifest).unwrap(), *number),
             &ManifestPageBody::new(bytes.clone()).unwrap(),
         );
     }
@@ -1167,7 +1464,7 @@ fn a_level_2_root_retires_every_record_and_a_damaged_page_retires_none() {
     raw_put(
         &md,
         &ctx,
-        &ManifestPageKey { manifest, page: 17 },
+        &page_key(manifest, 17),
         &ManifestPageBody::new(built.level0[15].clone()).unwrap(),
     );
     put(&md, &ctx, 0x59);

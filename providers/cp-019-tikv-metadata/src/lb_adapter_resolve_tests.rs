@@ -434,6 +434,8 @@ fn store_with(objs: &[Obj]) -> MemPolicyStore {
                 &mut m,
                 &s,
                 ManifestPageKey {
+                    bucket: o.bucket,
+                    key: key.clone(),
                     manifest: ManifestId::from_bytes(MANIFEST).unwrap(),
                     page: 0,
                 }
@@ -448,6 +450,8 @@ fn store_with(objs: &[Obj]) -> MemPolicyStore {
                 &mut m,
                 &s,
                 RecordDirectoryKey {
+                    bucket: o.bucket,
+                    key: key.clone(),
                     record: RecordId::from_bytes(id).unwrap(),
                 }
                 .encode_in(&s)
@@ -1363,14 +1367,21 @@ fn assembled(
 
 /// The store holding `o` and the part pages `parts` under namespace A.
 fn store_with_parts(o: Obj, parts: Vec<(ManifestId, Vec<u8>)>) -> MemPolicyStore {
+    // D37 K2: the part pages sit in the assembled object's group
+    let bucket = o.bucket;
     let mut m = store_with(&[o]);
     for (manifest, bytes) in parts {
         put(
             &mut m,
             &a(),
-            ManifestPageKey { manifest, page: 0 }
-                .encode_in(&a())
-                .unwrap(),
+            ManifestPageKey {
+                bucket,
+                key: ObjectKey::from_wire_bytes(KEY).unwrap(),
+                manifest,
+                page: 0,
+            }
+            .encode_in(&a())
+            .unwrap(),
             &ManifestPageBody::new(bytes).unwrap(),
         );
     }

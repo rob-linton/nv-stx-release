@@ -29,11 +29,29 @@ use nv_stx_types::name::ObjectKey;
 use nv_stx_types::profile::{CodecSelection, DedupSelection, ProviderRef};
 
 use crate::pipeline::engine::{PutCondition, PutMetadata, PutRequest};
+use crate::pipeline::intent::IntentsWritten;
 use crate::pipeline::publication::tests::{
-    Mem, block_on, bucket_ctx, context, context_at, context_with, head_key, hex, read,
+    Mem, block_on, bucket_ctx, context, context_at, context_with, head_key, hex, intents_for, read,
     resolve_current,
 };
 use crate::pipeline::publication::{ChunkIds, PublishRequest, chunk_count, publish};
+
+/// D37 K2: the RecordOwner intent proof `publish` and `commit_part` require for `put`'s `receipts` (`None` without
+/// records: an inline or empty body needs none), written by `write_intents` into a scratch authority. These tests'
+/// publications never read the intent rows (only the segment sweep does, in `reclaim_tests`), and so the double's
+/// commit-numbered faults and its marker and row counts stay the publication's own. Leaked, so a `PublishRequest` a
+/// helper builds can borrow it.
+fn intents(
+    ctx: &RequestContext,
+    put: &PutRequest,
+    receipts: &[DurabilityReceipt],
+) -> Option<&'static IntentsWritten> {
+    if receipts.is_empty() {
+        return None;
+    }
+    let w = intents_for(&Mem::default(), ctx, put, receipts, 0x6F).unwrap();
+    Some(Box::leak(Box::new(w)))
+}
 
 #[derive(Default)]
 struct Written {
@@ -537,6 +555,7 @@ fn publish_req<'a>(
         staged_event_id: Some(nv_stx_types::id::OutboxEventId::from_bytes([0x24; 16]).unwrap()),
         committed_event_id: None,
         gate: None,
+        intents: intents(ctx, put, r.receipts()),
     }
 }
 
@@ -1040,6 +1059,8 @@ async fn preserve_inline_put_then_get_round_trip() {
         &md,
         &ctx,
         &ManifestPageKey {
+            bucket: put.bucket,
+            key: put.key.clone(),
             manifest: ManifestId::from_bytes([0x71; 16]).unwrap(),
             page: 0,
         },
@@ -1243,6 +1264,7 @@ async fn preserve_complete_then_get_round_trip() {
             staged_event_id: Some(nv_stx_types::id::OutboxEventId::from_bytes([0x24; 16]).unwrap()),
             committed_event_id: None,
             gate: None,
+            intents: intents(&ctx, &put, ready.receipts()),
         };
         commit_part(
             &md,
@@ -1469,6 +1491,7 @@ async fn preserve_chunked_put_round_trip_one_gib() {
             staged_event_id: Some(nv_stx_types::id::OutboxEventId::from_bytes([0x24; 16]).unwrap()),
             committed_event_id: None,
             gate: None,
+            intents: intents(&ctx, &put, ready.receipts()),
         },
     )
     .await
@@ -1489,6 +1512,8 @@ async fn preserve_chunked_put_round_trip_one_gib() {
         &md,
         &ctx,
         &ManifestPageKey {
+            bucket: put.bucket,
+            key: put.key.clone(),
             manifest: manifest_id,
             page: 0,
         },
@@ -1614,6 +1639,7 @@ fn deny_crash_after_a_chunk_leaves_only_unreferenced_staging() {
         .unwrap();
     let chunks = chunk_ids(chunk_count(ready.receipts().len()));
     assert_eq!(chunks.len(), 2);
+    let proof = intents(&ctx, &put, ready.receipts());
     let req = || PublishRequest {
         ctx: &ctx,
         put: &put,
@@ -1632,12 +1658,16 @@ fn deny_crash_after_a_chunk_leaves_only_unreferenced_staging() {
         staged_event_id: Some(nv_stx_types::id::OutboxEventId::from_bytes([0x24; 16]).unwrap()),
         committed_event_id: None,
         gate: None,
+        intents: proof,
     };
+    // D37 K2: a chunk's page and its records' directory entries sit in the PUT's object group
     let page = |md: &Mem, c: &ChunkIds| {
         read::<ManifestPageBody>(
             md,
             &ctx,
             &ManifestPageKey {
+                bucket: put.bucket,
+                key: put.key.clone(),
                 manifest: c.manifest_id,
                 page: 0,
             },
@@ -1649,6 +1679,8 @@ fn deny_crash_after_a_chunk_leaves_only_unreferenced_staging() {
             md,
             &ctx,
             &RecordDirectoryKey {
+                bucket: put.bucket,
+                key: put.key.clone(),
                 record: ready.receipts()[i].record_id,
             },
         )
@@ -1745,6 +1777,7 @@ fn deny_crash_after_a_chunk_leaves_only_unreferenced_staging() {
             staged_event_id: Some(nv_stx_types::id::OutboxEventId::from_bytes([0x24; 16]).unwrap()),
             committed_event_id: None,
             gate: None,
+            intents: intents(&ctx, &put, again.receipts()),
         },
     ))
     .unwrap();
@@ -1852,6 +1885,7 @@ async fn preserve_a_new_put_after_a_failed_chunked_put_publishes_and_reads_back(
             staged_event_id: Some(nv_stx_types::id::OutboxEventId::from_bytes([0x24; 16]).unwrap()),
             committed_event_id: None,
             gate: None,
+            intents: intents(&ctx, &put2, ready2.receipts()),
         },
     )
     .await
@@ -2070,6 +2104,7 @@ fn staged_rows_of_a_chunked_put_that_never_published_retire_through_the_outbox_c
         .verdict(commit(), [0x5A; 16], b.len() as u64, ready.sha256())
         .unwrap();
     let chunks = chunk_ids(chunk_count(ready.receipts().len()));
+    let proof = intents(&ctx, &put, ready.receipts());
     let req = || PublishRequest {
         ctx: &ctx,
         put: &put,
@@ -2088,12 +2123,16 @@ fn staged_rows_of_a_chunked_put_that_never_published_retire_through_the_outbox_c
         staged_event_id: Some(nv_stx_types::id::OutboxEventId::from_bytes([0x24; 16]).unwrap()),
         committed_event_id: None,
         gate: None,
+        intents: proof,
     };
+    // D37 K2: the staged chunks' directory entries sit in the PUT's object group
     let state = |md: &Mem, i: usize| {
         read::<RecordDirectoryEntry>(
             md,
             &ctx,
             &RecordDirectoryKey {
+                bucket: put.bucket,
+                key: put.key.clone(),
                 record: ready.receipts()[i].record_id,
             },
         )

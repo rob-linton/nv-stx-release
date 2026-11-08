@@ -16,6 +16,7 @@ use super::*;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
+use crate::pipeline::intent::{IntentArgs, IntentsWritten, intent_txns, write_intents};
 use nv_stx_encoded_store::store::Representation as StoreRepresentation;
 use nv_stx_errors::{Deadline, Effect, ReconcileRef};
 use nv_stx_format::desc::{FlushProfile, Qualification};
@@ -24,12 +25,14 @@ use nv_stx_format::manifest::{decode_manifest_page, verify_root};
 use nv_stx_kernel::authority::{
     AuthenticatedNamespaceAuthority, LocalService, OwnedBucket, RequestParts, mint_request_context,
 };
+use nv_stx_metadata::authority::RecordOwnerKey;
 use nv_stx_metadata::authority::{
     Guard, HeadCondition, NamespaceFenceKey, ObjectSelector, ReadSnapshot, ReadTs, Record,
     RecordKey, SnapshotRecord, VersionRecordView, WriterLockKey, snapshot_key, snapshot_scope,
 };
 use nv_stx_metadata::records::namespace_fence::{FenceState, NamespaceFence};
 use nv_stx_metadata::records::publication::decode_object_head;
+use nv_stx_metadata::records::record_directory::RecordOwner;
 use nv_stx_types::ArtifactDigest;
 use nv_stx_types::context::{
     AccessClass, AdmissionRef, BucketEncryptionSummary, EncryptionSummary, EndpointBinding,
@@ -675,6 +678,59 @@ pub(crate) struct Case {
     pub(crate) commit: CommitId,
     pub(crate) manifest: ManifestId,
     pub(crate) placement_generation: u64,
+    /// D37 K2: the proof of this case's RecordOwner intents, written once: by [`Case::intents_in`] into the
+    /// authority under test, or else on the first [`Case::req`] into a scratch authority of its own (the publication
+    /// never reads the intent rows, and the double's exact begin/commit/marker/row counts and commit-numbered faults
+    /// stay the publication's own).
+    pub(crate) intents: std::sync::OnceLock<IntentsWritten>,
+}
+
+/// Runs a future that never waits (the [`Mem`] double's) to completion on the calling thread, inside or outside a
+/// runtime.
+pub(crate) fn ready<F: std::future::Future>(f: F) -> F::Output {
+    let mut f = std::pin::pin!(f);
+    match f
+        .as_mut()
+        .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+    {
+        std::task::Poll::Ready(v) => v,
+        std::task::Poll::Pending => panic!("the Mem double never waits"),
+    }
+}
+
+/// The intent commit of a case: distinct from every case's publication commit (`[commit; 16]`) and from every other
+/// case's intent commit.
+fn intent_commit(generation: u8, commit: u8) -> CommitId {
+    let mut b = [0x1C; 16];
+    b[1] = generation;
+    b[2] = commit;
+    CommitId::from_bytes(b).unwrap()
+}
+
+/// D37 K2: writes the RecordOwner intents of `receipts` for (`put`'s object and generation) into `md` through
+/// [`write_intents`], one CommitId per intent transaction minted as the tests mint others.
+pub(crate) fn intents_for(
+    md: &Mem,
+    ctx: &RequestContext,
+    put: &PutRequest,
+    receipts: &[DurabilityReceipt],
+    commit: u8,
+) -> Result<IntentsWritten, NvStxError> {
+    let g = put.generation.as_bytes()[0];
+    let commit_ids = (0..intent_txns(receipts.len()))
+        .map(|n| intent_commit(g, commit.wrapping_add(u8::try_from(n).unwrap())))
+        .collect();
+    let args = IntentArgs {
+        bucket: put.bucket,
+        key: put.key.clone(),
+        generation: put.generation,
+        records: receipts
+            .iter()
+            .map(|r| (r.record_id, r.staging_lease_id))
+            .collect(),
+        commit_ids,
+    };
+    ready(write_intents(md, &scope(ctx), &args))
 }
 
 /// The first record byte of a case of `generation`: `0x80 + 8 × (generation mod 16)`, eight records per case.
@@ -707,6 +763,53 @@ impl Case {
             commit,
             manifest: ManifestId::from_bytes([generation.wrapping_add(0x60); 16]).unwrap(),
             placement_generation: PLACEMENT_GENERATION,
+            intents: std::sync::OnceLock::new(),
+        }
+    }
+    /// D37 K2: writes this case's intents into `md`, the authority under test (a reader of the intents, the sweep,
+    /// finds them there), and keeps the proof for [`Case::req`]. Before the first `req`; once per case.
+    pub(crate) fn intents_in(&self, md: &Mem, ctx: &RequestContext) {
+        let w = intents_for(md, ctx, &self.put, &self.receipts, self.commit_byte()).unwrap();
+        assert!(
+            self.intents.set(w).is_ok(),
+            "the case's intents are written once, before its first req"
+        );
+    }
+    /// The proof [`Case::req`] passes: [`Case::intents_in`]'s, or one written into a scratch authority. `None` for a
+    /// case without records (an empty or inline body needs none).
+    pub(crate) fn proof(&self, ctx: &RequestContext) -> Option<&IntentsWritten> {
+        if self.receipts.is_empty() {
+            return None;
+        }
+        Some(self.intents.get_or_init(|| {
+            intents_for(
+                &Mem::default(),
+                ctx,
+                &self.put,
+                &self.receipts,
+                self.commit_byte(),
+            )
+            .unwrap()
+        }))
+    }
+    fn commit_byte(&self) -> u8 {
+        self.commit.as_bytes()[0]
+    }
+    /// D37 K2: page `page` of this case's manifest, in its object's group (where `publish` writes it).
+    pub(crate) fn page_key(&self, page: u32) -> ManifestPageKey {
+        ManifestPageKey {
+            bucket: self.put.bucket,
+            key: self.put.key.clone(),
+            manifest: self.manifest,
+            page,
+        }
+    }
+    /// D37 K2: `record`'s directory entry in this case's object group (where `publish` writes it).
+    pub(crate) fn dir_key(&self, record: RecordId) -> RecordDirectoryKey {
+        RecordDirectoryKey {
+            bucket: self.put.bucket,
+            key: self.put.key.clone(),
+            record,
         }
     }
     pub(crate) fn with(mut self, cond: PutCondition) -> Self {
@@ -736,6 +839,7 @@ impl Case {
             staged_event_id: Some(nv_stx_types::id::OutboxEventId::from_bytes([0x24; 16]).unwrap()),
             committed_event_id: None,
             gate: None,
+            intents: self.proof(ctx),
         }
     }
 }
@@ -1097,16 +1201,9 @@ fn preserve_first_put_writes_the_record_set() {
     let root = v.manifest_root.as_ref().unwrap();
     assert_eq!((root.page_count, root.page_format_version), (1, 1));
     assert_eq!(root.manifest_id, vec![0x71; 16]);
-    let page = read::<ManifestPageBody>(
-        &md,
-        &ctx,
-        &ManifestPageKey {
-            manifest: c.manifest,
-            page: 0,
-        },
-    )
-    .unwrap()
-    .record;
+    let page = read::<ManifestPageBody>(&md, &ctx, &c.page_key(0))
+        .unwrap()
+        .record;
     let digest: [u8; 32] = root.root_digest.as_slice().try_into().unwrap();
     let p = verify_root(page.as_bytes(), &digest, AuthTagPolicy::Absent, &sha).unwrap();
     assert_eq!(sha(page.as_bytes()), digest);
@@ -1126,9 +1223,7 @@ fn preserve_first_put_writes_the_record_set() {
         let e = read::<RecordDirectoryEntry>(
             &md,
             &ctx,
-            &RecordDirectoryKey {
-                record: RecordId::from_bytes(leaf.record_id).unwrap(),
-            },
+            &c.dir_key(RecordId::from_bytes(leaf.record_id).unwrap()),
         )
         .unwrap()
         .record;
@@ -1184,16 +1279,9 @@ fn preserve_empty_object_publishes() {
     assert_eq!(out.version_seq, 1);
     // head, version, order, release, page, the marker, and (E11) the outbox event with its partition head
     assert_eq!(counts(&md), (1, 1, 1, 8));
-    let page = read::<ManifestPageBody>(
-        &md,
-        &ctx,
-        &ManifestPageKey {
-            manifest: c.manifest,
-            page: 0,
-        },
-    )
-    .unwrap()
-    .record;
+    let page = read::<ManifestPageBody>(&md, &ctx, &c.page_key(0))
+        .unwrap()
+        .record;
     let p = decode_manifest_page(page.as_bytes(), AuthTagPolicy::Absent).unwrap();
     assert_eq!(p.object_logical_length, 0);
     assert!(matches!(p.entries, Entries::Leaf(ref l) if l.is_empty()));
@@ -1861,4 +1949,268 @@ fn deny_a_gate_on_a_chunked_put_is_refused_before_any_transaction() {
     assert_eq!(e.code(), err::ERR_INTERNAL);
     assert!(gate.runs().is_empty());
     assert_eq!(counts(&md), (0, 0, 0, 1));
+}
+
+// ---------------------------------------------------------------- D37 K2: the RecordOwner intents
+
+/// Asserts that `c` left no publication row in `md`: no head, version, page or directory entry.
+fn nothing_of(md: &Mem, ctx: &RequestContext, c: &Case) {
+    assert!(
+        read::<ObjectHead>(md, ctx, &head_key()).is_none(),
+        "no head"
+    );
+    let g = c.put.generation.as_bytes()[0];
+    assert!(
+        read::<ObjectVersion>(md, ctx, &version_key(g)).is_none(),
+        "no version"
+    );
+    assert!(
+        read::<ManifestPageBody>(md, ctx, &c.page_key(0)).is_none(),
+        "no page"
+    );
+    for r in &c.receipts {
+        assert!(
+            read::<RecordDirectoryEntry>(md, ctx, &c.dir_key(r.record_id)).is_none(),
+            "no directory entry"
+        );
+    }
+}
+
+/// D37 K2 DENY: a publication with records and no intent proof is refused `ERR_INTERNAL` before any transaction: no
+/// begin, and no head, version, page or directory row. ALLOW: the same case with its intents written into the
+/// authority publishes, and every record's intent and directory entry are there.
+#[test]
+fn deny_records_without_intents_publish_nothing() {
+    let ctx = context();
+    let md = Mem::default();
+    let c = Case::new(0x11, 0x61, &[10, 20]);
+    let mut req = c.req(&ctx);
+    req.intents = None;
+    let e = block_on(publish_paced(&md, &req, &TestPacer::new())).unwrap_err();
+    assert_eq!(e.code(), err::ERR_INTERNAL);
+    assert_eq!(counts(&md), (0, 0, 0, 0));
+    nothing_of(&md, &ctx, &c);
+
+    let md = Mem::default();
+    let c = Case::new(0x11, 0x61, &[10, 20]);
+    c.intents_in(&md, &ctx);
+    let out = run(&md, &ctx, &c).unwrap();
+    assert_eq!(out.version_seq, 1);
+    assert!(read::<ObjectHead>(&md, &ctx, &head_key()).is_some());
+    for r in &c.receipts {
+        let owner = read::<RecordOwner>(
+            &md,
+            &ctx,
+            &RecordOwnerKey {
+                record: r.record_id,
+            },
+        )
+        .unwrap()
+        .record;
+        assert_eq!(owner.generation, c.put.generation.as_bytes().to_vec());
+        assert!(read::<RecordDirectoryEntry>(&md, &ctx, &c.dir_key(r.record_id)).is_some());
+    }
+}
+
+/// D37 K2 DENY: a proof for another generation, another key, another bucket, or one missing a record of the case, is
+/// refused as no proof: `ERR_INTERNAL`, no begin, nothing written. PRESERVE: the case's own proof publishes.
+#[test]
+fn deny_intents_for_another_object_generation_or_record_set_publish_nothing() {
+    let ctx = context();
+    let c = Case::new(0x11, 0x61, &[10, 20]);
+    // each proof from an authority of its own: the same records' intents are written once per authority
+    let with = |f: fn(&mut PutRequest)| {
+        let mut put = c.put.clone();
+        f(&mut put);
+        put
+    };
+    let other_gen = with(|p| p.generation = InternalGenerationId::from_bytes([0x12; 16]).unwrap());
+    let other_key = with(|p| p.key = ObjectKey::from_wire_bytes(b"photos/b.jpg").unwrap());
+    let other_bucket = with(|p| p.bucket = BucketId::from_bytes([4; 16]).unwrap());
+    let proofs = [
+        (
+            "generation",
+            intents_for(&Mem::default(), &ctx, &other_gen, &c.receipts, 0x71).unwrap(),
+        ),
+        (
+            "key",
+            intents_for(&Mem::default(), &ctx, &other_key, &c.receipts, 0x72).unwrap(),
+        ),
+        (
+            "bucket",
+            intents_for(&Mem::default(), &ctx, &other_bucket, &c.receipts, 0x73).unwrap(),
+        ),
+        (
+            "a record missing",
+            intents_for(&Mem::default(), &ctx, &c.put, &c.receipts[..1], 0x74).unwrap(),
+        ),
+    ];
+    for (name, proof) in &proofs {
+        let md = Mem::default();
+        let mut req = c.req(&ctx);
+        req.intents = Some(proof);
+        let e = block_on(publish_paced(&md, &req, &TestPacer::new())).unwrap_err();
+        assert_eq!(e.code(), err::ERR_INTERNAL, "{name}");
+        assert_eq!(counts(&md), (0, 0, 0, 0), "{name}");
+        nothing_of(&md, &ctx, &c);
+    }
+    let md = Mem::default();
+    assert_eq!(run(&md, &ctx, &c).unwrap().version_seq, 1);
+}
+
+/// D37 K2 PRESERVE: an empty object has no record, so it needs no proof and publishes without one.
+#[test]
+fn an_object_without_records_publishes_without_intents() {
+    let ctx = context();
+    let md = Mem::default();
+    let c = Case::new(0x11, 0x61, &[]);
+    let req = c.req(&ctx);
+    assert!(req.intents.is_none());
+    assert_eq!(
+        block_on(publish_paced(&md, &req, &TestPacer::new()))
+            .unwrap()
+            .version_seq,
+        1
+    );
+}
+
+fn rid(n: u16) -> RecordId {
+    let [hi, lo] = n.to_be_bytes();
+    RecordId::from_bytes([0x5A, hi, lo, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1]).unwrap()
+}
+
+fn lease(n: u8) -> StagingLeaseId {
+    StagingLeaseId::from_bytes([n; 16]).unwrap()
+}
+
+fn cid(n: u8) -> CommitId {
+    CommitId::from_bytes([0x3C, n, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2]).unwrap()
+}
+
+fn intent_args(records: u16, commits: u8) -> IntentArgs {
+    IntentArgs {
+        bucket: head_key().bucket,
+        key: head_key().key,
+        generation: InternalGenerationId::from_bytes([0x11; 16]).unwrap(),
+        records: (0..records).map(|n| (rid(n), lease(0x41))).collect(),
+        commit_ids: (0..commits).map(cid).collect(),
+    }
+}
+
+/// D37 K2 ALLOW: `write_intents` writes one RecordOwner per record naming the candidate's object, generation and
+/// staging lease, read back through SEAM-03's decoder, and one standalone Committed marker per transaction under its
+/// CommitId: two records in one transaction; 201 records in two (200 per transaction).
+#[test]
+fn write_intents_writes_one_owner_per_record_and_a_marker_per_transaction() {
+    let ctx = context();
+    for (records, txns) in [(2u16, 1u8), (201, 2)] {
+        assert_eq!(intent_txns(usize::from(records)), usize::from(txns));
+        let md = Mem::default();
+        let args = intent_args(records, txns);
+        let w = ready(write_intents(&md, &scope(&ctx), &args)).unwrap();
+        assert!(w.cover(
+            args.bucket,
+            &args.key,
+            args.generation,
+            args.records.iter().map(|(r, _)| *r)
+        ));
+        for (r, l) in &args.records {
+            let o = read::<RecordOwner>(&md, &ctx, &RecordOwnerKey { record: *r })
+                .unwrap()
+                .record;
+            assert_eq!(o.record_id, r.as_bytes().to_vec());
+            assert_eq!(o.bucket_id, vec![3; 16]);
+            assert_eq!(o.key, KEY.to_vec());
+            assert_eq!(o.generation, vec![0x11; 16]);
+            assert_eq!(o.staging_lease, l.as_bytes().to_vec());
+        }
+        let s = md.0.lock().unwrap();
+        assert_eq!(
+            (s.begins, s.commits),
+            (usize::from(txns), usize::from(txns))
+        );
+        // the intents and one marker row per transaction, nothing else
+        assert_eq!(s.rows.len(), usize::from(records) + usize::from(txns));
+        let markers: Vec<_> = s.markers.iter().map(|m| m.commit_id.clone()).collect();
+        let want: Vec<_> = (0..txns).map(|n| cid(n).as_bytes().to_vec()).collect();
+        assert_eq!(markers, want);
+        for m in &s.markers {
+            assert_eq!(m.outcome, MarkerOutcome::Committed as i32);
+            assert_eq!(
+                (
+                    m.bucket_id.as_slice(),
+                    m.key.as_slice(),
+                    m.generation.as_slice()
+                ),
+                (&[3u8; 16][..], KEY, &[0x11u8; 16][..])
+            );
+        }
+    }
+}
+
+/// D37 K2 DENY: a second intent for a record that has one (a reused record ID) is refused, expected absent, and the
+/// first intent stays as written; no second marker. PRESERVE: another record under a new commit is written.
+#[test]
+fn write_intents_refuses_a_second_intent_of_a_record() {
+    let ctx = context();
+    let md = Mem::default();
+    ready(write_intents(&md, &scope(&ctx), &intent_args(1, 1))).unwrap();
+    let mut again = intent_args(1, 0);
+    again.generation = InternalGenerationId::from_bytes([0x12; 16]).unwrap();
+    again.records = vec![(rid(0), lease(0x42))];
+    again.commit_ids = vec![cid(9)];
+    let e = ready(write_intents(&md, &scope(&ctx), &again)).unwrap_err();
+    assert_eq!(e.code(), md::MD_CONFLICT);
+    let o = read::<RecordOwner>(&md, &ctx, &RecordOwnerKey { record: rid(0) })
+        .unwrap()
+        .record;
+    assert_eq!(
+        (o.generation, o.staging_lease),
+        (vec![0x11; 16], vec![0x41; 16])
+    );
+    assert_eq!(md.0.lock().unwrap().markers.len(), 1);
+
+    again.records = vec![(rid(1), lease(0x42))];
+    ready(write_intents(&md, &scope(&ctx), &again)).unwrap();
+    assert_eq!(md.0.lock().unwrap().markers.len(), 2);
+}
+
+/// D37 K2 DENY: no record, or a CommitId count other than one per transaction, is a wiring fault: `ERR_INTERNAL`
+/// before any transaction. PRESERVE: the right count writes.
+#[test]
+fn write_intents_refuses_no_record_or_a_wrong_commit_count() {
+    let ctx = context();
+    for (records, commits) in [(0u16, 0u8), (0, 1), (1, 0), (1, 2), (201, 1), (201, 3)] {
+        let md = Mem::default();
+        let e = ready(write_intents(
+            &md,
+            &scope(&ctx),
+            &intent_args(records, commits),
+        ))
+        .unwrap_err();
+        assert_eq!(e.code(), err::ERR_INTERNAL, "{records} records, {commits}");
+        assert_eq!(counts(&md), (0, 0, 0, 0), "{records} records, {commits}");
+    }
+    let md = Mem::default();
+    ready(write_intents(&md, &scope(&ctx), &intent_args(201, 2))).unwrap();
+}
+
+/// D37 K2: a proof covers exactly its object and generation and any subset of its records; another bucket, key,
+/// generation or record is not covered.
+#[test]
+fn intents_cover_only_their_object_generation_and_records() {
+    let ctx = context();
+    let args = intent_args(2, 1);
+    let w = ready(write_intents(&Mem::default(), &scope(&ctx), &args)).unwrap();
+    let (b, k, g) = (args.bucket, args.key.clone(), args.generation);
+    assert!(w.cover(b, &k, g, [rid(0), rid(1)]));
+    assert!(w.cover(b, &k, g, [rid(1)]));
+    let other_b = BucketId::from_bytes([4; 16]).unwrap();
+    let other_k = ObjectKey::from_wire_bytes(b"photos/b.jpg").unwrap();
+    let other_g = InternalGenerationId::from_bytes([0x12; 16]).unwrap();
+    assert!(!w.cover(other_b, &k, g, [rid(0)]), "bucket");
+    assert!(!w.cover(b, &other_k, g, [rid(0)]), "key");
+    assert!(!w.cover(b, &k, other_g, [rid(0)]), "generation");
+    assert!(!w.cover(b, &k, g, [rid(2)]), "record");
+    assert!(!w.cover(b, &k, g, [rid(0), rid(2)]), "one record outside");
 }

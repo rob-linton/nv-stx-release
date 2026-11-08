@@ -2338,7 +2338,7 @@ pub(crate) async fn run(
         Err(e) => return vec![("setup", Err(e))],
     };
 
-    // S0 (D37 key layout K-1): as at storage's start, the empty store records layout 2 before anything is written,
+    // S0 (D37 key layout K-1): as at storage's start, the empty store records the served layout before anything is written,
     // and the next check reads it back (ALLOW); S30 holds the refusals
     out.push(("s0_metadata_layout", s0_metadata_layout(auth).await));
 
@@ -2495,8 +2495,19 @@ pub(crate) async fn run(
         let page =
             ManifestPageBody::new(page_bytes(&manifest)).map_err(|e| format!("page: {e}"))?;
         let entry = directory_entry(&record);
-        let pk = ManifestPageKey { manifest, page: 0 };
-        let rk = RecordDirectoryKey { record };
+        // D37 K2: both sit in the s7 object's group
+        let obj = key("s7").map_err(|_| "key".to_string())?;
+        let pk = ManifestPageKey {
+            bucket,
+            key: obj.clone(),
+            manifest,
+            page: 0,
+        };
+        let rk = RecordDirectoryKey {
+            bucket,
+            key: obj.clone(),
+            record,
+        };
         let commit = run_bytes(0xC7)?;
         let g = generation(0x67)?;
         let mut t = auth
@@ -2555,6 +2566,8 @@ pub(crate) async fn run(
         }
         // DENY (R9): the entry under another record's key is refused before anything is written
         let other = RecordDirectoryKey {
+            bucket,
+            key: obj.clone(),
             record: ids(RecordId::from_bytes(run_bytes(0x5F)?), "record")?,
         };
         let mut w = auth
@@ -2748,7 +2761,7 @@ pub(crate) async fn run(
             Err(e) => Err(e),
         },
     ));
-    // S30 last: it removes and rewrites the DeploymentDescriptor, restoring layout 2 before it returns
+    // S30 last: it removes and rewrites the DeploymentDescriptor, restoring the served layout before it returns
     out.push((
         "s30_metadata_layout_refusals",
         s30_metadata_layout_refusals(auth, raw).await,
@@ -2756,12 +2769,12 @@ pub(crate) async fn run(
     out
 }
 
-/// S0 (D37 key layout K-1, ALLOW): the first check on an empty store records layout 2 (`Recorded2Now`); the next
-/// finds it (`Recorded`).
+/// S0 (D37 key layout K-1, ALLOW): the first check on an empty store records the served layout (`RecordedNow`); the
+/// next finds it (`Recorded`).
 async fn s0_metadata_layout(auth: &TikvAuthority) -> Result<(), String> {
     use nv_stx_cp_019_tikv_metadata::layout::LayoutGate;
     match auth.check_metadata_layout().await {
-        Ok(LayoutGate::Recorded2Now) => {}
+        Ok(LayoutGate::RecordedNow) => {}
         r => return Err(format!("first check on the empty store: {r:?}")),
     }
     match auth.check_metadata_layout().await {
@@ -2772,7 +2785,7 @@ async fn s0_metadata_layout(auth: &TikvAuthority) -> Result<(), String> {
 
 /// S30 (D37 key layout K-1, DENY): a store holding namespace records (every earlier scenario's) is refused when no
 /// layout is recorded (a store written before K1), and nothing is written by the refusal; a store recording layout 1
-/// is refused; with layout 2 restored it serves again (ALLOW).
+/// is refused, and so is K1's layout 2 (D37 K2); with the served layout restored it serves again (ALLOW).
 async fn s30_metadata_layout_refusals(
     auth: &TikvAuthority,
     raw: &TransactionClient,
@@ -2821,10 +2834,16 @@ async fn s30_metadata_layout_refusals(
         Err(LayoutRefusal::Layout(1)) => {}
         r => return Err(format!("layout 1: {r:?}")),
     }
+    // D37 K2: a store a K1 broker wrote (layout 2: plain page and directory rows, no RecordOwner intents) is refused
+    set(Some(2)).await?;
+    match auth.check_metadata_layout().await {
+        Err(LayoutRefusal::Layout(2)) => {}
+        r => return Err(format!("K1 layout 2: {r:?}")),
+    }
     set(Some(METADATA_LAYOUT_GROUPED)).await?;
     match auth.check_metadata_layout().await {
         Ok(LayoutGate::Recorded) => Ok(()),
-        r => Err(format!("layout 2 restored: {r:?}")),
+        r => Err(format!("served layout restored: {r:?}")),
     }
 }
 
@@ -3318,6 +3337,8 @@ async fn s11_resolve_read(
         .and_then(|()| {
             t.put_if_revision(
                 &ManifestPageKey {
+                    bucket,
+                    key: key("s11").map_err(|_| md_malformed())?,
                     manifest: mid,
                     page: 0,
                 },
@@ -3327,7 +3348,11 @@ async fn s11_resolve_read(
         })
         .and_then(|()| {
             t.put_if_revision(
-                &RecordDirectoryKey { record: rid },
+                &RecordDirectoryKey {
+                    bucket,
+                    key: key("s11").map_err(|_| md_malformed())?,
+                    record: rid,
+                },
                 &directory_entry(&rid),
                 None,
             )

@@ -940,9 +940,10 @@ impl Record for RecordDirectoryEntry {
         // the entry's object, which the body does not name, so R9 checks the key's tail: the logical family 0x22
         // followed by exactly the body's record_id
         let b = *record_id_of(&self.record_id)?.as_bytes();
-        Ok(key.len() > b.len()
-            && key.ends_with(&b)
-            && key[key.len() - b.len() - 1] == FAMILY_RECORD_DIRECTORY)
+        Ok(key
+            .strip_suffix(&b)
+            .and_then(<[u8]>::last)
+            .is_some_and(|f| *f == FAMILY_RECORD_DIRECTORY))
     }
 }
 

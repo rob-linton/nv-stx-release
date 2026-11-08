@@ -463,6 +463,8 @@ pub async fn commit_part<Md: MetadataAuthority>(
     // SEAM-05 INV-IO-19: the part is committed only for the verdict matched to this commit and length (G12), with the
     // publication's namespace, security-domain and record checks
     let bucket = precheck(staged)?.bucket;
+    // D37 K2: the part's directory entries are written only over its records' committed intents
+    super::publication::require_intents(staged)?;
     // B4: a part is always written as records (its page is referenced by the assembly); never an inline body
     if staged.inline.is_some() {
         return Err(refuse(err::ERR_INTERNAL));
@@ -488,7 +490,10 @@ pub async fn commit_part<Md: MetadataAuthority>(
         upload: req.upload_id,
         part: req.part_number,
     };
+    // D37 K2: a part's pages and directory entries sit in the upload's object group, where Complete publishes it
     let page_key = ManifestPageKey {
+        bucket,
+        key: staged.put.key.clone(),
         manifest: staged.manifest_id,
         page: 0,
     };
@@ -885,7 +890,12 @@ async fn assemble<T: GuardedTxn>(
         let manifest =
             ManifestId::from_bytes(id).map_err(|_| integrity(ctx, "staged_manifest_id"))?;
         ids.push(id);
-        page_keys.push(ManifestPageKey { manifest, page: 0 });
+        page_keys.push(ManifestPageKey {
+            bucket: req.bucket,
+            key: req.key.clone(),
+            manifest,
+            page: 0,
+        });
     }
     // one batched read of every part's page 0, not one round trip per part
     let pages = txn.get_many::<ManifestPageBody>(&page_keys, false).await?;
@@ -1070,6 +1080,8 @@ pub async fn complete_upload<Md: MetadataAuthority>(
         for (number, bytes) in children {
             let body = ManifestPageBody::new(bytes).map_err(|_| refuse(err::ERR_INTERNAL))?;
             let key = ManifestPageKey {
+                bucket: req.bucket,
+                key: req.key.clone(),
                 manifest: req.manifest_id,
                 page: number,
             };

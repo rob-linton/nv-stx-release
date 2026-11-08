@@ -387,7 +387,7 @@ where
                     };
                     (vec![summary], 0, 1)
                 } else {
-                    self.one_page(snap, scope, &req.ctx.endpoint, &version)
+                    self.one_page(snap, scope, &req.ctx.endpoint, (req.bucket, &key), &version)
                         .await?
                 };
                 let plan = self.seal_plan(scope, req, generation, page_count, now)?;
@@ -415,14 +415,17 @@ where
 
     /// (vi) the object's root manifest page, verified against the version's root digest (SEAM-04 `verify_root`, R12),
     /// and its holders. Returns the `PageSummary` list, the plan's confidence and the manifest's page count. A
-    /// multi-page manifest answers page 0 with no candidates (OD-MD-29). `endpoint` is for the log only.
+    /// multi-page manifest answers page 0 with no candidates (OD-MD-29). `endpoint` is for the log only. `obj` is the
+    /// version's bucket and key, whose object group holds its pages and directory entries (D37 K2).
     async fn one_page<Q: PolicySnapshot>(
         &self,
         snap: &mut Q,
         scope: &NamespaceScope,
         endpoint: &EndpointId,
+        obj: (BucketId, &ObjectKey),
         version: &ObjectVersion,
     ) -> Result<(Vec<PageSummary>, u8, u32), MdError> {
+        let (bucket, key) = obj;
         let root = version.manifest_root.as_ref().ok_or_else(malformed)?;
         if root.page_count == 0 {
             return Err(malformed());
@@ -436,6 +439,8 @@ where
         let page = read_record::<ManifestPageBody, _>(
             snap,
             ManifestPageKey {
+                bucket,
+                key: key.clone(),
                 manifest: ManifestId::from_bytes(manifest_id).map_err(|_| malformed())?,
                 page: 0,
             }
@@ -487,6 +492,9 @@ where
                     .iter()
                     .map(|part| {
                         ManifestPageKey {
+                            // D37 K2: a part's pages sit in the upload's object group, the object assembled
+                            bucket,
+                            key: key.clone(),
                             manifest: ManifestId::from_bytes(part.part_manifest_id)
                                 .map_err(|_| malformed())?,
                             page: 0,
@@ -526,6 +534,8 @@ where
             .iter()
             .map(|e| {
                 RecordDirectoryKey {
+                    bucket,
+                    key: key.clone(),
                     record: RecordId::from_bytes(e.record_id).map_err(|_| malformed())?,
                 }
                 .encode_in(scope)

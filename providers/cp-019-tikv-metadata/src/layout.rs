@@ -3,9 +3,11 @@
 //! there is no converter and no legacy reader ([ARCH] MVP §20 L1458). The deployment's layout is recorded once, in
 //! the DeploymentDescriptor `0x01` body, and checked before anything is served:
 //!
-//! - layout 2 recorded: serve;
-//! - any other layout recorded: refuse to start;
-//! - nothing recorded and the namespace domain (`0x30`, and restore staging `0x31`) empty: record layout 2, serve;
+//! - the served layout ([`METADATA_LAYOUT_GROUPED`], 3 since D37 K2) recorded: serve;
+//! - any other layout recorded (K1's 2 among them: plain page and directory rows, no RecordOwner intents): refuse to
+//!   start;
+//! - nothing recorded and the namespace domain (`0x30`, and restore staging `0x31`) empty: record the served layout,
+//!   serve;
 //! - nothing recorded and any namespace-domain key present (a store written before K1): refuse to start.
 //!
 //! The same check runs inside the bed seed tools' transactions, which write namespace keys before storage first
@@ -27,10 +29,10 @@ const NAMESPACE_DOMAINS: ([u8; 2], [u8; 2]) = ([0x01, 0x30], [0x01, 0x32]);
 /// What the check found on a store it lets serve.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LayoutGate {
-    /// Layout 2 was already recorded.
+    /// The served layout was already recorded.
     Recorded,
-    /// The store had no namespace-domain key; this transaction recorded layout 2.
-    Recorded2Now,
+    /// The store had no namespace-domain key; this transaction recorded the served layout.
+    RecordedNow,
 }
 
 /// Why a store is refused. A refused store never serves.
@@ -115,7 +117,7 @@ impl LayoutStore for tikv_client::Transaction {
 }
 
 /// The K-1 check inside the caller's transaction (the caller commits). A store that may serve gets
-/// `Ok`; with [`LayoutGate::Recorded2Now`] the caller's commit records layout 2.
+/// `Ok`; with [`LayoutGate::RecordedNow`] the caller's commit records the served layout.
 ///
 /// # Errors
 /// The [`LayoutRefusal`]: the caller refuses to start (storage) or to seed (the bed tools).
@@ -140,7 +142,7 @@ pub async fn check_in<S: LayoutStore>(s: &mut S) -> Result<LayoutGate, LayoutRef
     };
     let v = dg::encode_record(&key, &d, 1).map_err(|e| LayoutRefusal::Store(e.into()))?;
     s.insert(key, v).await.map_err(LayoutRefusal::Store)?;
-    Ok(LayoutGate::Recorded2Now)
+    Ok(LayoutGate::RecordedNow)
 }
 
 impl TikvAuthority {

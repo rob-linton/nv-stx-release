@@ -25,6 +25,17 @@ fn key(k: &[u8]) -> ObjectKey {
     ObjectKey::from_wire_bytes(k).unwrap()
 }
 
+/// D37 K2: page `page` of `manifest` in object `k`'s group of the test bucket: a part's pages sit in its upload's
+/// object, as Complete's assembly pages do.
+pub(crate) fn page_key_in(k: &[u8], manifest: ManifestId, page: u32) -> ManifestPageKey {
+    ManifestPageKey {
+        bucket: bucket_ctx().bucket,
+        key: key(k),
+        manifest,
+        page,
+    }
+}
+
 fn scope(ctx: &RequestContext) -> MetadataScope {
     MetadataScope::from_verified(ctx, ScopePurpose::ObjectIo).unwrap()
 }
@@ -322,12 +333,11 @@ fn part_allow_commits_generation_one_with_its_staged_manifest() {
     assert_eq!(p.staged_manifest_id, case.manifest.as_bytes().to_vec());
     assert_eq!(p.etag, b"\"0123456789abcdef0123456789abcdef\"".to_vec());
     assert!(p.checksum.is_none());
-    let page = ManifestPageKey {
-        manifest: case.manifest,
-        page: 0,
-    };
+    let page = page_key_in(KEY, case.manifest, 0);
     assert!(read::<ManifestPageBody>(&md, &ctx, &page).is_some());
     let rec = RecordDirectoryKey {
+        bucket: bucket_ctx().bucket,
+        key: key(KEY),
         record: case.receipts[0].record_id,
     };
     assert!(read::<RecordDirectoryEntry>(&md, &ctx, &rec).is_some());
@@ -446,6 +456,91 @@ fn part_deny_number_out_of_range() {
         );
     }
     assert_eq!(md.0.lock().unwrap().begins, begins);
+}
+
+/// D37 K2 DENY: a part whose records have no intent proof, or a proof for another generation or missing a record, is
+/// refused `ERR_INTERNAL` before any transaction: no begin, no part, page or directory row. ALLOW: the same part with
+/// its intents written into the authority commits, its directory entry beside its intent.
+#[test]
+fn part_deny_records_without_their_intents() {
+    use crate::pipeline::publication::tests::intents_for;
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    create(&md, &ctx, KEY).unwrap();
+    let case = Case::new(0x21, 0x31, &[5, 6]);
+    let mut other_gen = case.put.clone();
+    other_gen.generation = InternalGenerationId::from_bytes([0x22; 16]).unwrap();
+    let wrong_gen = intents_for(&Mem::default(), &ctx, &other_gen, &case.receipts, 0x71).unwrap();
+    let one_record =
+        intents_for(&Mem::default(), &ctx, &case.put, &case.receipts[..1], 0x72).unwrap();
+    let dir = |r: nv_stx_types::id::RecordId| RecordDirectoryKey {
+        bucket: bucket_ctx().bucket,
+        key: key(KEY),
+        record: r,
+    };
+    for (name, proof) in [
+        ("none", None),
+        ("another generation", Some(&wrong_gen)),
+        ("a record missing", Some(&one_record)),
+    ] {
+        let begins = md.0.lock().unwrap().begins;
+        let before = rows(&md);
+        let mut staged = case.req(&ctx);
+        staged.intents = proof;
+        let e = block_on(commit_part(
+            &md,
+            &PartCommitRequest {
+                staged: &staged,
+                upload_id: upload_id(),
+                part_number: 1,
+                checksum_alg: 0,
+                checksum: None,
+            },
+        ))
+        .unwrap_err();
+        assert_eq!(e.code(), err::ERR_INTERNAL, "{name}");
+        assert_eq!(
+            md.0.lock().unwrap().begins,
+            begins,
+            "{name}: no transaction"
+        );
+        assert_eq!(rows(&md), before, "{name}: nothing written");
+        assert!(read::<MultipartPart>(&md, &ctx, &part_key(1)).is_none());
+        assert!(read::<ManifestPageBody>(&md, &ctx, &page_key_in(KEY, case.manifest, 0)).is_none());
+        for r in &case.receipts {
+            assert!(read::<RecordDirectoryEntry>(&md, &ctx, &dir(r.record_id)).is_none());
+        }
+    }
+
+    let case = Case::new(0x21, 0x31, &[5, 6]);
+    case.intents_in(&md, &ctx);
+    let staged = case.req(&ctx);
+    let o = block_on(commit_part(
+        &md,
+        &PartCommitRequest {
+            staged: &staged,
+            upload_id: upload_id(),
+            part_number: 1,
+            checksum_alg: 0,
+            checksum: None,
+        },
+    ))
+    .unwrap();
+    assert_eq!(o.part_generation, 1);
+    for r in &case.receipts {
+        assert!(read::<RecordDirectoryEntry>(&md, &ctx, &dir(r.record_id)).is_some());
+        assert!(
+            read::<nv_stx_metadata::records::record_directory::RecordOwner>(
+                &md,
+                &ctx,
+                &nv_stx_metadata::authority::RecordOwnerKey {
+                    record: r.record_id
+                },
+            )
+            .is_some()
+        );
+    }
 }
 
 // ---------------------------------------------------------------- CompleteMultipartUpload (S2)
@@ -583,7 +678,7 @@ fn put_row<R: Record>(md: &Mem, ctx: &RequestContext, k: &R::Key, rec: &R) {
 
 fn page_of(md: &Mem, ctx: &RequestContext, m: u8) -> ManifestPageBody {
     let manifest = ManifestId::from_bytes([m; 16]).unwrap();
-    read::<ManifestPageBody>(md, ctx, &ManifestPageKey { manifest, page: 0 })
+    read::<ManifestPageBody>(md, ctx, &page_key_in(KEY, manifest, 0))
         .unwrap()
         .record
 }
@@ -1260,7 +1355,7 @@ fn many_parts(md: &Mem, ctx: &RequestContext, n: u16) {
         put_row(
             md,
             ctx,
-            &ManifestPageKey { manifest, page: 0 },
+            &page_key_in(KEY, manifest, 0),
             &ManifestPageBody::new(page).unwrap(),
         );
         put_row(
@@ -1285,7 +1380,7 @@ fn many_parts(md: &Mem, ctx: &RequestContext, n: u16) {
 /// The assembly's page `page`, as stored.
 fn assembly_page(md: &Mem, ctx: &RequestContext, page: u32) -> ManifestPageBody {
     let manifest = ManifestId::from_bytes([COMPLETE_MANIFEST; 16]).unwrap();
-    read::<ManifestPageBody>(md, ctx, &ManifestPageKey { manifest, page })
+    read::<ManifestPageBody>(md, ctx, &page_key_in(KEY, manifest, page))
         .unwrap()
         .record
 }
@@ -1379,7 +1474,7 @@ fn complete_allow_pages_an_assembly_above_509_parts() {
                 (start, start + MIN_PART_SIZE)
             );
             let manifest = ManifestId::from_bytes(part_manifest(p)).unwrap();
-            let leaf = read::<ManifestPageBody>(&md, &ctx, &ManifestPageKey { manifest, page: 0 })
+            let leaf = read::<ManifestPageBody>(&md, &ctx, &page_key_in(KEY, manifest, 0))
                 .unwrap()
                 .record;
             assert_eq!(e.part_root_sha256, digest(leaf.as_bytes()));
@@ -1401,7 +1496,7 @@ fn complete_deny_a_swapped_child_page_of_a_paged_assembly() {
     put_row(
         &md,
         &ctx,
-        &ManifestPageKey { manifest, page: 2 },
+        &page_key_in(KEY, manifest, 2),
         &assembly_page(&md, &ctx, 1),
     );
     assert!(matches!(

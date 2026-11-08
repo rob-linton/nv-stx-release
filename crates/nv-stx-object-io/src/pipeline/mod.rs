@@ -35,6 +35,7 @@ pub mod failstop;
 pub mod gc_handoff;
 pub mod get;
 pub mod health;
+pub mod intent;
 pub(crate) mod manifest_walk;
 pub mod multipart;
 #[cfg(test)]
