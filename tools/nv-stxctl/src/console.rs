@@ -49,6 +49,8 @@
 //!   `/dev/v1/sessions/{ds}/bundles` reproduction-bundle records.
 //! - `console dev core-bootstraps record|list|show <ds> …` (WP-D1-04, [`dev_core_bootstraps`]): the PDK console's
 //!   `/dev/v1/sessions/{ds}/core-bootstraps` records of `nv-stx-plugin core bootstrap`.
+//! - `console dev builds request|list|show|cancel <ds> …` (WP-D1-04, [`dev_builds`]): the PDK console's
+//!   `/dev/v1/sessions/{ds}/builds` records, which the off-card runner moves on.
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -125,6 +127,8 @@ pub(crate) enum ConsoleCommand {
     DevBundles(dev_bundles::DevBundlesCommand),
     /// `console dev core-bootstraps …` (WP-D1-04; [`dev_core_bootstraps`]).
     DevCoreBootstraps(dev_core_bootstraps::DevCoreBootstrapsCommand),
+    /// `console dev builds …` (WP-D1-04; [`dev_builds`]).
+    DevBuilds(dev_builds::DevBuildsCommand),
     /// `console groups …` (WP-D3-29 task 5; [`groups`]).
     Groups(groups::GroupsCommand),
     /// `console dev sessions …` (WP-D1-04; [`dev_sessions`]).
@@ -256,7 +260,8 @@ pub(crate) fn parse_argv_with(
                 || dev_os_actions::FLAGS.contains(&a)
                 || dev_artifacts::FLAGS.contains(&a)
                 || dev_bundles::FLAGS.contains(&a)
-                || dev_core_bootstraps::FLAGS.contains(&a) =>
+                || dev_core_bootstraps::FLAGS.contains(&a)
+                || dev_builds::FLAGS.contains(&a) =>
             {
                 let v = it.next().filter(|v| !v.is_empty());
                 dev_flags.push((a, *v.ok_or_else(|| format!("{a} needs a value"))?));
@@ -296,6 +301,9 @@ pub(crate) fn parse_argv_with(
         }
         ["console", "dev", "core-bootstraps", rest @ ..] => {
             ConsoleCommand::DevCoreBootstraps(dev_core_bootstraps::parse(rest, &dev_flags)?)
+        }
+        ["console", "dev", "builds", rest @ ..] => {
+            ConsoleCommand::DevBuilds(dev_builds::parse(rest, &dev_flags)?)
         }
         ["console", "groups", rest @ ..] => {
             ConsoleCommand::Groups(groups::parse(rest, if_match.take())?)
@@ -340,8 +348,8 @@ pub(crate) fn parse_argv_with(
                  [--actions <a,b>] [--reason <text>]` and `console authorizations deny <user_code> [--reason \
                  <text>]`, `console groups …`, `console dev sessions create|list|show|stop` and `console dev \
                  os-actions report|list`, `console dev artifacts record|list|show`, `console dev bundles \
-                 create|list|show` and `console dev core-bootstraps record|list|show`; node verbs need node \
-                 authority"
+                 create|list|show`, `console dev core-bootstraps record|list|show` and `console dev builds \
+                 request|list|show|cancel`; node verbs need node authority"
                     .to_owned(),
             );
         }
@@ -356,11 +364,13 @@ pub(crate) fn parse_argv_with(
                 | ConsoleCommand::DevArtifacts(_)
                 | ConsoleCommand::DevBundles(_)
                 | ConsoleCommand::DevCoreBootstraps(_)
+                | ConsoleCommand::DevBuilds(_)
         ),
     ) {
         return Err(format!(
             "{f} belongs to `console dev sessions create`, `console dev os-actions report`, `console dev \
-             artifacts record`, `console dev bundles create` or `console dev core-bootstraps record` only"
+             artifacts record`, `console dev bundles create`, `console dev core-bootstraps record` or `console dev \
+             builds request` only"
         ));
     }
     if if_match.is_some() {
@@ -581,6 +591,9 @@ pub(crate) fn run(
         ConsoleCommand::DevCoreBootstraps(d) => {
             return dev_core_bootstraps::run(c, d, &host, token.as_deref(), out, err);
         }
+        ConsoleCommand::DevBuilds(d) => {
+            return dev_builds::run(c, d, &host, token.as_deref(), out, err);
+        }
         ConsoleCommand::Groups(g) => return groups::run(c, g, &host, token.as_deref(), out, err),
         ConsoleCommand::DevSessions(d) => {
             return dev_sessions::run(c, d, &host, token.as_deref(), out, err);
@@ -673,6 +686,7 @@ pub(crate) fn run(
 }
 
 mod dev_artifacts;
+mod dev_builds;
 mod dev_bundles;
 mod dev_core_bootstraps;
 mod dev_os_actions;

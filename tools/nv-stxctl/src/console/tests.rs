@@ -866,6 +866,7 @@ fn deny_looks_up_the_user_code_then_denies_that_authorization() {
 }
 
 mod dev_artifacts;
+mod dev_builds;
 mod dev_bundles;
 mod dev_core_bootstraps;
 mod dev_os_actions;
