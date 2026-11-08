@@ -337,6 +337,55 @@
         "required": ["principal_id", "login", "audience", "roles", "session"],
         "type": "object"
       },
+      "NodeConfigView": {
+        "additionalProperties": false,
+        "description": "GET /v1/system/config (SEAM-17 §3.22; S5c view v1): nv-stx-mgmt-api `config::NodeConfigView`. generation is the applied desired document's ConfigGeneration as a canonical decimal string, \"0\" while none has been applied; desired is always present and null in v1 (no document applied; the typed document arrives with apply); development is the projection /v1/readiness carries; verification_policy is the policy the package verifier runs under (SEAM-17 §3.11); footprint is exactly the body GET /v1/system/footprint answers. sections[] and provider_view[] are not sent in v1",
+        "properties": {
+          "authority_scope": { "enum": ["node"], "type": "string" },
+          "desired": { "type": "null" },
+          "development": {
+            "additionalProperties": false,
+            "properties": {
+              "development_epoch": { "pattern": "^[1-9][0-9]*$", "type": "string" },
+              "mode": { "type": "string" }
+            },
+            "required": ["mode", "development_epoch"],
+            "type": "object"
+          },
+          "footprint": { "$ref": "#/components/schemas/FootprintReport" },
+          "generation": { "pattern": "^(0|[1-9][0-9]{0,19})$", "type": "string" },
+          "node_id": { "pattern": "^nd_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "verification_policy": {
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "properties": { "mode": { "enum": ["production_signed"], "type": "string" } },
+                "required": ["mode"],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "development_epoch": { "pattern": "^[1-9][0-9]*$", "type": "string" },
+                  "mode": { "enum": ["development_unsigned_allowed"], "type": "string" }
+                },
+                "required": ["mode", "development_epoch"],
+                "type": "object"
+              }
+            ]
+          }
+        },
+        "required": [
+          "node_id",
+          "authority_scope",
+          "generation",
+          "desired",
+          "development",
+          "verification_policy",
+          "footprint"
+        ],
+        "type": "object"
+      },
       "NodeResourceOwnership": {
         "additionalProperties": false,
         "description": "GET /v1/system/nodes/{node_id}/resource-ownership (SEAM-17 §3.12 node routes, self only; SEAM-26 §3.26 view v1): nv-stx-mgmt-api `ownership::NodeOwnershipView`. Every u64 is a decimal string; records are sorted by kind then resource as byte strings; owners are every id a record's owner or a delegation's delegate names, ascending by number, never 0; the 200's ETag is the quoted registry_generation",
@@ -1356,6 +1405,32 @@
         "x-nv-stx-channel-delegable": false,
         "x-nv-stx-dev-only": false,
         "x-nv-stx-feature": "API-B26",
+        "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-route-class": "Builtin"
+      }
+    },
+    "/v1/system/config": {
+      "get": {
+        "operationId": "system.config.get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/NodeConfigView" } }
+            },
+            "description": "NodeConfigView v1"
+          },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "This node's configuration state (SEAM-17 §3.22; S5c view v1): generation \"0\" and desired null while no desired document has been applied, the development-mode projection /v1/readiness carries, the verification policy the package verifier runs under and the footprint report GET /v1/system/footprint answers; sections[] and provider_view[] are not sent in v1. Needs an unrestricted node.admin session; a footprint that cannot be built is 503, never a fabricated 0",
+        "x-nv-stx-action": "mgmt:system.config.get",
+        "x-nv-stx-authority": ["node"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B24",
         "x-nv-stx-idempotency": "not_applicable",
         "x-nv-stx-listener": "agent.mgmt",
         "x-nv-stx-route-class": "Builtin"

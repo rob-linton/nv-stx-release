@@ -491,6 +491,8 @@ async fn route<S: AsyncRead + Unpin>(
         "discovery.openapi.get" => openapi(),
         // EX-D0-11: node inventory, for node.admin only
         "system.footprint.get" => footprint(&session, host).await,
+        // S5c: the node's configuration state (SEAM-17 §3.22), for node.admin only
+        "system.config.get" => system_config(&session, host).await,
         // S1.6 S6-R7: this node's view, self only, for node.admin only
         "system.nodes.get" => node_view(&params, &session, host),
         // S1.6 S6-R20: the trust policy the package verifier runs under, for node.admin only
@@ -1135,16 +1137,70 @@ async fn footprint(v: &VerifiedSession, host: &ClaimHost) -> Answer {
     if let Err(r) = host.require_node_admin(v) {
         return Answer::Refused(r);
     }
-    let Some(f) = host.footprint.as_ref() else {
-        return Answer::Refused(Refusal::problem(err::ERR_DEPENDENCY_UNAVAILABLE));
-    };
-    match f.report_json().await {
+    match footprint_body(host).await {
         Ok(body) => Answer::Json(200, body),
-        Err(e) => {
-            tracing::warn!(error = %e, "footprint report not served");
-            Answer::Refused(Refusal::problem(err::ERR_DEPENDENCY_UNAVAILABLE))
-        }
+        Err(r) => Answer::Refused(r),
     }
+}
+
+/// The footprint report body: the one builder of `GET /v1/system/footprint` and of `footprint` in
+/// `GET /v1/system/config`, so the two never disagree. No footprint host, or a report that cannot be built, is
+/// dependency_unavailable, never an empty report (SEAM-17 INV-MGT-34, INV-MGT-44).
+async fn footprint_body(host: &ClaimHost) -> Result<Vec<u8>, Refusal> {
+    let Some(f) = host.footprint.as_ref() else {
+        return Err(Refusal::problem(err::ERR_DEPENDENCY_UNAVAILABLE));
+    };
+    f.report_json().await.map_err(|e| {
+        tracing::warn!(error = %e, "footprint report not served");
+        Refusal::problem(err::ERR_DEPENDENCY_UNAVAILABLE)
+    })
+}
+
+/// `GET /v1/system/config` (S5c, view v1; SEAM-17 §3.22): the node's configuration state for an unrestricted
+/// `node.admin` session. No desired document can have been applied before the apply slice, so `generation` is
+/// `NO_DESIRED_GENERATION` and `desired` is `null`; development is readiness's projection, the verification policy
+/// the package verifier's own admission mode, and the footprint the footprint route's body.
+async fn system_config(v: &VerifiedSession, host: &ClaimHost) -> Answer {
+    use nv_stx_mgmt_api::config::{
+        EpochText, NO_DESIRED_GENERATION, NoDesiredDocument, NodeConfigView, VerificationPolicyView,
+    };
+    use nv_stx_package::verify::AdmissionMode;
+    // SEAM-14 INV-AUZ-13: the node's configuration is node.admin's, never the claim's restricted session
+    if let Err(r) = host.require_node_admin(v) {
+        return Answer::Refused(r);
+    }
+    let body = match footprint_body(host).await {
+        Ok(b) => b,
+        Err(r) => return Answer::Refused(r),
+    };
+    let Ok(footprint) = serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(&body)
+    else {
+        return Answer::Refused(Refusal::problem(err::ERR_INTERNAL));
+    };
+    // the decision staging verifies under (PackageHost::admission_mode); without a package store, the same function
+    // over the agent's development-mode state machine
+    let mode = host.packages.as_ref().map_or_else(
+        || package::admission_mode(host.devmode.as_deref()),
+        |p| p.admission_mode(),
+    );
+    let verification_policy = match mode {
+        AdmissionMode::Production => VerificationPolicyView::ProductionSigned {},
+        AdmissionMode::Development { epoch } => {
+            VerificationPolicyView::DevelopmentUnsignedAllowed {
+                development_epoch: EpochText::new(epoch),
+            }
+        }
+    };
+    json_200(&NodeConfigView {
+        node_id: host.node.to_text(),
+        authority_scope: AuthorityScopeWire::Node,
+        // SEAM-17 INV-MGT-04: a constant only while nothing can be applied; with apply, an unreadable journal is 503
+        generation: NO_DESIRED_GENERATION,
+        desired: NoDesiredDocument::NONE,
+        development: development_summary(host),
+        verification_policy,
+        footprint,
+    })
 }
 
 /// `DELETE /v1/auth/sessions/current`: revokes the presented session.

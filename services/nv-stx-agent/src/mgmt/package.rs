@@ -303,6 +303,13 @@ pub(crate) enum StagedRefusal {
 /// The ceilings node-scope staging verifies against (SEAM-16 §3.6 V11, OD-EXT-34 interim (a)): the interim node
 /// ceilings, the capability registry and SEAM-16 §3.30's sandbox maxima, standing in for SEAM-21's resource ceilings.
 /// Built once; a registry that cannot load is logged once and gives `None`, which step 8 refuses (fail closed).
+/// The package verifier's admission mode for a development-mode state machine (SEAM-19 INV-DEP-14): the persisted
+/// node mode decides, never a request; `Development { epoch }` only in `Development`, and without a state machine
+/// `Production`. [`PackageHost::admission_mode`] and `GET /v1/system/config` both read it from here.
+pub(crate) fn admission_mode(devmode: Option<&crate::devmode::DevMode>) -> AdmissionMode {
+    devmode.map_or(AdmissionMode::Production, |d| d.state().admission())
+}
+
 fn interim_node_ceilings() -> Option<&'static Ceilings> {
     static CEILINGS: OnceLock<Option<Ceilings>> = OnceLock::new();
     CEILINGS
@@ -837,6 +844,12 @@ impl PackageHost {
     pub(crate) fn with_devmode(mut self, devmode: Option<Arc<crate::devmode::DevMode>>) -> Self {
         self.devmode = devmode;
         self
+    }
+
+    /// The admission mode this store verifies uploads under: the one source of staging's `VerificationPolicy.mode`
+    /// and of `verification_policy` in `GET /v1/system/config` (S5c-R3), so the two cannot disagree.
+    pub(crate) fn admission_mode(&self) -> AdmissionMode {
+        admission_mode(self.devmode.as_deref())
     }
 
     /// The installed core's built-in trust anchors (WP-D0-02 task 4; SEAM-19 §3.15), used only while no operator
@@ -2277,10 +2290,7 @@ impl PackageHost {
         let mut sink = DirSink::new(tmp.clone(), self.staging_budget.get(), STAGING_FREE_FLOOR);
         // SEAM-19 INV-DEP-14: the mode comes only from the persisted node mode (Development { epoch } only in
         // Development), never from the request; journal_verified re-checks the epoch before the outcome is durable
-        let mode = self
-            .devmode
-            .as_ref()
-            .map_or(AdmissionMode::Production, |d| d.state().admission());
+        let mode = self.admission_mode();
         let policy = VerificationPolicy {
             mode,
             trust: trust.as_ref(),

@@ -202,6 +202,30 @@
       }
     },
     {
+      "operation": "system.config.get",
+      "method": "GET",
+      "path_template": "/v1/system/config",
+      "authorities": ["node"],
+      "class": { "kind": "builtin" },
+      "action": { "fixed": "mgmt:system.config.get" },
+      "body": { "kind": "none" },
+      "idempotency": "not_applicable",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-B24",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": null,
+      "response_schema": "NodeConfigView",
+      "openapi": {
+        "summary": "This node's configuration state (SEAM-17 §3.22; S5c view v1): generation \"0\" and desired null while no desired document has been applied, the development-mode projection /v1/readiness carries, the verification policy the package verifier runs under and the footprint report GET /v1/system/footprint answers; sections[] and provider_view[] are not sent in v1. Needs an unrestricted node.admin session; a footprint that cannot be built is 503, never a fabricated 0",
+        "success": { "status": 200, "description": "NodeConfigView v1" },
+        "problems": [401, 403, 503]
+      }
+    },
+    {
       "operation": "system.nodes.get",
       "method": "GET",
       "path_template": "/v1/system/nodes/{node_id}",

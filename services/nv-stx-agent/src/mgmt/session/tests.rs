@@ -654,9 +654,9 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
             ops.push((method.to_owned(), path.to_owned()));
         }
     }
-    // 28 = S6m's GET /v1/system/audit beside S6l's resource-policy (27), S6k's topology (26), S6j's
-    // resource-ownership (25) and S6h's PUT /v1/system/trust (24)
-    assert_eq!(ops.len(), 28, "the routes this host serves: {ops:?}");
+    // 29 = S5c's GET /v1/system/config beside S6m's GET /v1/system/audit (28), S6l's resource-policy (27), S6k's
+    // topology (26), S6j's resource-ownership (25) and S6h's PUT /v1/system/trust (24)
+    assert_eq!(ops.len(), 29, "the routes this host serves: {ops:?}");
     assert_eq!(reserved.len(), 1, "the Reserved rows: {reserved:?}");
     assert_eq!(local_only.len(), 1, "the LocalOnly rows: {local_only:?}");
     // logout revokes the bearer, so it runs last
@@ -2330,6 +2330,190 @@ fn every_store_backed_row_answers_dependency_unavailable_without_the_store() {
         );
         assert_eq!(status, 200, "{}: {body}", r.operation.0);
     }
+}
+
+/// A host with a footprint host over [`NoHostSources`] and, when given, a development-mode state machine (S5c).
+fn config_host(d: &Path, last: u8, dev: Option<Arc<crate::devmode::DevMode>>) -> Arc<ClaimHost> {
+    let facts = nv_stx_package::PlatformFacts {
+        deployment_profile: nv_stx_package::DeploymentProfile::GenericHost,
+        host_class: Some("generic-x86_64-nvme".to_owned()),
+        triple: "x86_64-unknown-linux-gnu".to_owned(),
+        cpu_features: Vec::new(),
+        glibc: "2.35".to_owned(),
+        kernel: "6.8".to_owned(),
+        os: "ubuntu-22.04".to_owned(),
+        bsp: String::new(),
+        doca: None,
+        card: String::new(),
+        installed_abis: std::collections::BTreeMap::new(),
+        installed_dependencies: Vec::new(),
+    };
+    let fp = crate::footprint::FootprintHost::start(Arc::new(NoHostSources), facts);
+    let j: Arc<Mutex<dyn Journal>> = Arc::new(Mutex::new(
+        Store::open_settled(d, *node(last).as_bytes()).unwrap(),
+    ));
+    Arc::new(
+        ClaimHost::open(j, node(last), 1_762_400_000_000)
+            .unwrap()
+            .0
+            .with_footprint(Some(Arc::new(fp)))
+            .with_devmode(dev),
+    )
+}
+
+/// A footprint body with every measured value masked (`value`, `interval_s`, `as_of`), so two reports taken one
+/// after the other compare on everything that is not time-varying.
+fn mask_measured(v: &mut serde_json::Value) {
+    match v {
+        serde_json::Value::Object(m) => {
+            if m.get("status").and_then(|s| s.as_str()) == Some("measured") {
+                for k in ["value", "interval_s", "as_of"] {
+                    if let Some(x) = m.get_mut(k) {
+                        *x = serde_json::Value::Null;
+                    }
+                }
+            }
+            m.values_mut().for_each(mask_measured);
+        }
+        serde_json::Value::Array(a) => a.iter_mut().for_each(mask_measured),
+        _ => {}
+    }
+}
+
+/// `GET /v1/system/config` (S5c; SEAM-17 §3.22). DENY: no session is 401; the claim's restricted session gets the
+/// very refusal `GET /v1/system/footprint` gives it (403 `AUZ_DENIED`) with no view; a host without a footprint host
+/// answers as the footprint route does (503), never a view with a fabricated footprint. ALLOW: node.admin gets 200
+/// with the pinned body: generation `"0"`, desired `null`, readiness's development, `production_signed`, and a
+/// footprint equal to a `GET /v1/system/footprint` taken in the same test (measured values masked).
+#[test]
+fn the_system_config_needs_node_admin_and_serves_the_view() {
+    use nv_stx_mgmt_api::config::{CONFIG_PATH, NodeConfigView};
+    use nv_stx_mgmt_api::footprint::FOOTPRINT_PATH;
+    let d = tmp("cfg");
+    let h = config_host(&d.0.join("a"), 23, None);
+    let restricted = claim(&h, "admin");
+    let admin = login(&h, "admin");
+    let get = |path: &str, t: Option<&str>| {
+        ask(
+            &h,
+            &with_auth("GET", path, t.map(|t| format!("Bearer {t}")).as_deref()),
+        )
+    };
+
+    // DENY: no session
+    let (status, _, body) = get(CONFIG_PATH, None);
+    assert_eq!(
+        (status, detail(&body)),
+        (401, "AUZ_TOKEN_INVALID".to_owned())
+    );
+    // DENY: the restricted claim session, refused exactly as the footprint route refuses it
+    let (status, _, body) = get(CONFIG_PATH, Some(&restricted));
+    assert_eq!(
+        (status, detail(&body)),
+        (403, "AUZ_DENIED".to_owned()),
+        "{body}"
+    );
+    assert!(!body.contains("verification_policy"), "no view: {body}");
+    let (fs, _, fbody) = get(FOOTPRINT_PATH, Some(&restricted));
+    assert_eq!((status, detail(&body)), (fs, detail(&fbody)));
+
+    // ALLOW: node.admin
+    let (status, _, body) = get(CONFIG_PATH, Some(&admin));
+    assert_eq!(status, 200, "{body}");
+    let typed: NodeConfigView = serde_json::from_str(&body).expect("the strict decode");
+    assert_eq!(typed.generation.get(), 0);
+    let mut v = json(&body);
+    let mut footprint = v
+        .as_object_mut()
+        .unwrap()
+        .remove("footprint")
+        .expect("footprint is present");
+    assert_eq!(
+        v,
+        serde_json::json!({
+            "node_id": node(23).to_text(),
+            "authority_scope": "node",
+            "generation": "0",
+            "desired": null,
+            "development": {"mode": "production", "development_epoch": "1"},
+            "verification_policy": {"mode": "production_signed"},
+        })
+    );
+    assert!(
+        body.contains(r#""desired":null"#),
+        "desired is sent: {body}"
+    );
+    // development is readiness's
+    let (status, _, ready) = get(READINESS_PATH, Some(&admin));
+    assert_eq!(status, 200, "{ready}");
+    assert_eq!(v["development"], json(&ready)["development"]);
+    // footprint is the footprint route's body
+    let (status, _, fbody) = get(FOOTPRINT_PATH, Some(&admin));
+    assert_eq!(status, 200, "{fbody}");
+    let mut want = json(&fbody);
+    mask_measured(&mut footprint);
+    mask_measured(&mut want);
+    assert_eq!(footprint, want);
+
+    // a host without a footprint host: the config route answers as the footprint route does, never a view
+    let plain = host(&d.0.join("b"), 24);
+    claim(&plain, "admin");
+    let bearer = format!("Bearer {}", login(&plain, "admin"));
+    let (cs, _, cbody) = ask(&plain, &with_auth("GET", CONFIG_PATH, Some(&bearer)));
+    let (fs, _, fbody) = ask(&plain, &with_auth("GET", FOOTPRINT_PATH, Some(&bearer)));
+    assert_eq!(cs, 503, "{cbody}");
+    assert_eq!((cs, detail(&cbody)), (fs, detail(&fbody)));
+    assert!(!cbody.contains("verification_policy"), "{cbody}");
+}
+
+/// `GET /v1/system/config` on a development bed (S5c-R3): `verification_policy` is the package verifier's own
+/// admission mode. Before the enable `production_signed`; after it `development_unsigned_allowed` with the state
+/// machine's epoch, and `development` still equals readiness's.
+#[test]
+fn the_system_config_reports_the_development_policy() {
+    use nv_stx_mgmt_api::config::CONFIG_PATH;
+    use nv_stx_package::verify::AdmissionMode;
+    let d = tmp("cfg-dev");
+    let card = crate::devmode::tests::dev_card(&d.0.join("dev"), true);
+    let h = config_host(&d.0.join("a"), 25, Some(Arc::clone(&card.dev)));
+    claim(&h, "admin");
+    let bearer = format!("Bearer {}", login(&h, "admin"));
+    let get = |path: &str| ask(&h, &with_auth("GET", path, Some(&bearer)));
+
+    let (status, _, body) = get(CONFIG_PATH);
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        json(&body)["verification_policy"],
+        serde_json::json!({"mode": "production_signed"})
+    );
+
+    card.dev
+        .enable(
+            crate::devmode::tests::ROOT,
+            &crate::devmode::tests::request(Some("area")),
+        )
+        .unwrap();
+    let s = card.dev.state();
+    let AdmissionMode::Development { epoch } = super::package::admission_mode(Some(&*card.dev))
+    else {
+        panic!("the enabled card admits unsigned code");
+    };
+    assert_eq!(epoch.get(), s.epoch.get());
+    let (status, _, body) = get(CONFIG_PATH);
+    assert_eq!(status, 200, "{body}");
+    let v = json(&body);
+    assert_eq!(
+        v["verification_policy"],
+        serde_json::json!({
+            "mode": "development_unsigned_allowed",
+            "development_epoch": s.epoch.get().to_string(),
+        })
+    );
+    assert_eq!(v["development"]["mode"], "development");
+    let (_, _, ready) = get(READINESS_PATH);
+    assert_eq!(v["development"], json(&ready)["development"]);
+    assert_eq!(v["generation"], "0");
+    assert!(v["desired"].is_null());
 }
 
 /// `GET /v1/readiness` (S6-R4; INV-MGT-02): management ready, data not ready and unconfigured, the three roles
