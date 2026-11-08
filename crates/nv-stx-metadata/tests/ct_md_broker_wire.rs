@@ -19,8 +19,9 @@ use std::path::PathBuf;
 
 use nv_stx_errors::{err, md};
 use nv_stx_metadata::broker::{
-    BrokerAnswer, BrokerOp, BrokerRequest, SearchHit, SearchKeyPrefix, SearchPage, Watermark,
-    decode_answer, decode_request, encode_answer, encode_request,
+    BrokerAnswer, BrokerOp, BrokerRequest, CountResult, FacetResult, FacetValue, SearchHit,
+    SearchKeyPrefix, SearchPage, Watermark, decode_answer, decode_answer_for, decode_request,
+    encode_answer, encode_request,
 };
 use nv_stx_types::NamespaceScope;
 use nv_stx_types::id::{NamespaceId, PrincipalId, TenantId};
@@ -84,6 +85,8 @@ fn request(
             page_size: NonZeroU16::new(page).unwrap(),
             cursor,
             content_type: None,
+            want_count: false,
+            facets: vec![],
         }),
     }
 }
@@ -99,34 +102,99 @@ fn expected_request(name: &str) -> BrokerRequest {
             s.content_type = Some("text/plain".into());
             r
         }
+        "request-count-facets" => {
+            let mut r = request(None, b"a/", 1000, None);
+            let BrokerOp::Search(s) = &mut r.op;
+            s.want_count = true;
+            s.facets = vec!["content_type".to_owned()];
+            r
+        }
+        "request-content-type-count-facets" => {
+            let mut r = request(None, b"a/", 10, None);
+            let BrokerOp::Search(s) = &mut r.op;
+            s.content_type = Some("text/plain".into());
+            s.want_count = true;
+            s.facets = vec!["content_type".to_owned()];
+            r
+        }
         other => panic!("no expected value for {other}"),
+    }
+}
+
+fn hit() -> SearchHit {
+    SearchHit {
+        key: b"a/1".to_vec(),
+        logical_length: 7,
+        etag: b"\"abc\"".to_vec(),
+        last_modified_ms: 1_700_000_000_000,
+    }
+}
+
+fn watermark() -> Watermark {
+    Watermark {
+        snapshot_ts: 7,
+        frontier: vec![3, 0, 9],
+    }
+}
+
+fn content_type_facet() -> FacetResult {
+    FacetResult {
+        field: "content_type".to_owned(),
+        values: vec![
+            FacetValue {
+                value: b"image/jpeg".to_vec(),
+                count: 2,
+            },
+            FacetValue {
+                value: b"text/plain".to_vec(),
+                count: 1,
+            },
+        ],
+        exact: true,
     }
 }
 
 fn expected_answer(name: &str) -> BrokerAnswer {
     match name {
         "answer-page" => BrokerAnswer::Page(SearchPage {
-            hits: vec![SearchHit {
-                key: b"a/1".to_vec(),
-                logical_length: 7,
-                etag: b"\"abc\"".to_vec(),
-                last_modified_ms: 1_700_000_000_000,
-            }],
+            hits: vec![hit()],
             next: Some(vec![3; 20]),
-            watermark: None,
+            ..SearchPage::default()
         }),
         "answer-indexed-page" => BrokerAnswer::Page(SearchPage {
-            hits: vec![SearchHit {
-                key: b"a/1".to_vec(),
-                logical_length: 7,
-                etag: b"\"abc\"".to_vec(),
-                last_modified_ms: 1_700_000_000_000,
-            }],
+            hits: vec![hit()],
             next: None,
-            watermark: Some(Watermark {
-                snapshot_ts: 7,
-                frontier: vec![3, 0, 9],
+            watermark: Some(watermark()),
+            ..SearchPage::default()
+        }),
+        "answer-count-facets" | "answer-fits-count-facets" => BrokerAnswer::Page(SearchPage {
+            hits: vec![hit()],
+            next: None,
+            count: Some(CountResult {
+                value: 3,
+                exact: true,
             }),
+            facets: vec![content_type_facet()],
+            ..SearchPage::default()
+        }),
+        "answer-indexed-count-facets" | "answer-fits-content-type-count-facets" => {
+            BrokerAnswer::Page(SearchPage {
+                hits: vec![hit()],
+                next: None,
+                watermark: Some(watermark()),
+                count: Some(CountResult {
+                    value: 3,
+                    exact: true,
+                }),
+                facets: vec![content_type_facet()],
+            })
+        }
+        "answer-count-inexact" => BrokerAnswer::Page(SearchPage {
+            count: Some(CountResult {
+                value: 0,
+                exact: false,
+            }),
+            ..SearchPage::default()
         }),
         "answer-empty-page" => BrokerAnswer::Page(SearchPage::default()),
         "answer-refused" => BrokerAnswer::Refused(err::ERR_CONCEALED_NOT_FOUND),
@@ -138,18 +206,39 @@ fn expected_answer(name: &str) -> BrokerAnswer {
 #[test]
 fn md_broker_wire_golden() {
     let all = cases();
-    let count = |op: &str, ok: bool| all.iter().filter(|c| c.op == op && c.ok == ok).count();
+    let count = |op: &str, ok: bool| {
+        all.iter()
+            .filter(|c| c.op.starts_with(op) && c.ok == ok)
+            .count()
+    };
     assert_eq!(
         (
             count("request", true),
             count("request", false),
             count("answer", true),
-            count("answer", false)
+            count("answer", false),
+            count("answer-to:", true),
+            count("answer-to:", false),
         ),
-        (4, 12, 5, 9),
+        (6, 16, 10, 17, 2, 5),
         "the fixture's case counts"
     );
     for c in &all {
+        if let Some(to) = c.op.strip_prefix("answer-to:") {
+            let r = expected_request(to);
+            let BrokerOp::Search(s) = &r.op;
+            // the bytes alone decode; only the request they answer refuses a reject case
+            let alone = decode_answer(&c.bytes).unwrap_or_else(|e| panic!("{}: {e}", c.name));
+            match decode_answer_for(&c.bytes, s) {
+                Ok(got) => {
+                    assert!(c.ok, "{} decoded for {to}", c.name);
+                    assert_eq!(got, alone, "{}", c.name);
+                    assert_eq!(got, expected_answer(&c.name), "{}", c.name);
+                }
+                Err(e) => assert!(!c.ok, "{}: {e}", c.name),
+            }
+            continue;
+        }
         match (c.op.as_str(), c.ok) {
             ("request", true) => {
                 let got = decode_request(&c.bytes).unwrap_or_else(|e| panic!("{}: {e}", c.name));

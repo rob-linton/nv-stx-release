@@ -2081,6 +2081,8 @@ fn the_search_verb_parses_and_renders_its_table() {
             page_size: Some(5),
             cursor: Some("ab01".to_owned()),
             content_type: None,
+            want_count: false,
+            facets: vec![],
         }))
     );
     // S4.2 (d): --content-type rides in the body
@@ -2094,6 +2096,29 @@ fn the_search_verb_parses_and_renders_its_table() {
             page_size: None,
             cursor: None,
             content_type: Some("text/plain".to_owned()),
+            want_count: false,
+            facets: vec![],
+        }))
+    );
+    // S4.2 f: --count and a repeatable --facet ride in the same body
+    assert_eq!(
+        parse(
+            &[
+                &base[..],
+                &["--count", "--facet", "content_type", "--facet", "size"]
+            ]
+            .concat()
+        ),
+        Ok(Command::Search(nv_stx_mgmt_api::search::SearchRequest {
+            tenant_id: "tn_x".to_owned(),
+            namespace_id: "ns_y".to_owned(),
+            bucket: "photos".to_owned(),
+            key_prefix: String::new(),
+            page_size: None,
+            cursor: None,
+            content_type: None,
+            want_count: true,
+            facets: vec!["content_type".to_owned(), "size".to_owned()],
         }))
     );
     assert!(
@@ -2105,6 +2130,10 @@ fn the_search_verb_parses_and_renders_its_table() {
         &["trust", "show", "--bucket", "photos"],
         &["health", "show", "--prefix", "a"],
         &["trust", "show", "--content-type", "text/plain"],
+        &["health", "show", "--count"],
+        &["config", "show", "--facet", "content_type"],
+        &[&base[..], &["--count", "--count"]].concat(),
+        &[&base[..], &["--facet"]].concat(),
     ] {
         assert!(parse(bad).is_err(), "{bad:?}");
     }
@@ -2114,4 +2143,10 @@ fn the_search_verb_parses_and_renders_its_table() {
         "KEY  SIZE  ETAG  LAST-MODIFIED-MS\na/1  4000  \"e1\"  5\n"
     );
     assert!(search_table(b"{}").is_none());
+    let counted = br#"{"hits":[],"next_cursor":null,"count":{"value":3,"exact":false},"facets":[{"field":"content_type","values":[{"value":"image/jpeg","count":2},{"value":"text/plain","count":1}],"exact":true}]}"#;
+    assert_eq!(
+        search_table(counted).unwrap(),
+        "KEY  SIZE  ETAG  LAST-MODIFIED-MS\nCOUNT 3 (at least: the search budget ended early)\nFACET content_type\n\
+         VALUE       COUNT\nimage/jpeg  2\ntext/plain  1\n"
+    );
 }
