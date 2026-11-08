@@ -15,13 +15,16 @@
 //!   console's key store with its `console.api` TLS key, and the console store ([`store`]) with a new `ConsoleId`,
 //!   the console realm and the first administrator, whose password (SEAM-14 §3.4 policy, never on argv) is read from
 //!   stdin and kept only as its Argon2id verifier. An existing store is never overwritten.
-//! - `serve`: opens the store and serves `console.api` over TLS 1.3 ([`api`]) with the interim self-signed
-//!   certificate over the stored key (SEAM-13 `console-tls-v1`), kept as DER in `<state-dir>/console-tls.der` for
-//!   clients to pin. A stored certificate is served again while it is valid for [`REUSE_MARGIN_S`] more, names every
-//!   SAN and is the stored key's ([`nv_stx_identity::tls::console::console_leaf_reusable`]), so a card's pin survives
-//!   a restart (nv-stx3's SEAM-23 ruling on #1131); otherwise `serve` issues a new one
-//!   ([`nv_stx_identity::cert::issue_console_tls_cert`]), replaces the file and logs that pinned cards must re-pin.
-//! - `pin`: prints `ca_sha256 <hex>`, the SHA-256 of that file, which a card registers as `expected_trust.ca_sha256`.
+//! - `serve`: opens the store and serves `console.api` over TLS 1.3 ([`api`]) with `[leaf, anchor]` (SEAM-13
+//!   `console-tls-v1`; nv-stx3's SEAM-23 ruling of 8 November 2026). The anchor is a 10-year CA over its own stored key
+//!   ([`ANCHOR_KEY`], created once), kept as DER in `<state-dir>/console-tls.der` for cards to pin and presented again
+//!   while it is that key's. The leaf is a 30-day certificate over the `console.api` key, signed by the anchor
+//!   ([`nv_stx_identity::cert::issue_console_tls_leaf`]) and kept in `console-tls-leaf.der`: served again at start
+//!   while valid for [`REUSE_MARGIN_S`] more and naming every SAN, and renewed in process under the same anchor once
+//!   less than [`RENEW_MARGIN_S`] is left ([`ConsoleLeaf`]), so the pin never changes on a renewal, a restart or a new
+//!   `--name`. A console that served the earlier self-signed leaf issues its anchor once on upgrade and logs that
+//!   pinned cards must register again.
+//! - `pin`: prints `ca_sha256 <hex>`, the SHA-256 of the anchor, which a card registers as `expected_trust.ca_sha256`.
 //!
 //! Exit codes (sysexits): 0 done, 64 usage, 65 the password refused by policy, 70 internal, 73 the store exists,
 //! 74 I/O, 78 the store or key store is missing or damaged.
@@ -35,17 +38,21 @@ use std::net::SocketAddr;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use nv_stx_auth::local::{CredentialState, LoginName, PasswordPolicy, SecretBytes};
-use nv_stx_identity::cert::{IssueTime, MgmtSan, issue_console_tls_cert};
+use nv_stx_identity::cert::{
+    IssueTime, MGMT_LEAF_LIFETIME_S, MgmtSan, issue_console_tls_anchor, issue_console_tls_leaf,
+};
 use nv_stx_identity::keystore::{FileKeyStore, KeyStoreError, ServiceKeyStore};
-use nv_stx_identity::tls::console::console_leaf_reusable;
+use nv_stx_identity::peer_binding::leaf_spki_sha256;
+use nv_stx_identity::tls::console::console_chain_reusable;
 use nv_stx_identity::tls::mgmt::KeyStoreTlsKey;
 use nv_stx_net::tls::{NodeCertSource, ServerIdentity, console_server_config};
 use nv_stx_types::generation::CredentialGeneration;
 use nv_stx_types::id::{ConsoleId, CredentialId, PrincipalId, RealmId};
+use rustls::pki_types::CertificateDer;
 use rustls::sign::CertifiedKey;
 
 use crate::store::{Admin, ConsoleStore, ConsoleStoreError, Identity, ROLE_PDK};
@@ -61,11 +68,21 @@ const EX_CONFIG: u8 = 78;
 const KEYS_DIR: &str = "keys";
 /// The `console.api` TLS key's name in the key store.
 const TLS_KEY: &str = "console-tls";
-/// The DER certificate `serve` writes for clients to pin.
+/// The console TLS anchor's key name (nv-stx3's SEAM-23 ruling of 8 November 2026): created once, a 0600 file beside
+/// [`TLS_KEY`]. It only signs leaves.
+pub(crate) const ANCHOR_KEY: &str = "console-tls-anchor";
+/// The anchor certificate (DER) `serve` writes for clients to pin: `pin` prints its SHA-256, and `serve` presents it
+/// after every leaf.
 pub(crate) const TLS_CERT_FILE: &str = "console-tls.der";
-/// How long a stored leaf must still be valid for `serve` to present it again (one day), so a restart never starts
-/// serving a leaf that expires under it.
+/// The served `console.api` leaf (DER), signed by the anchor over [`TLS_KEY`].
+pub(crate) const LEAF_CERT_FILE: &str = "console-tls-leaf.der";
+/// How long a stored leaf must still be valid for `serve` to present it again at start (one day).
 pub(crate) const REUSE_MARGIN_S: u64 = 86_400;
+/// The leaf is renewed in process, at start and while serving, once less than a third of its 30-day lifetime is left
+/// (10 days), so a long-running console never serves an expired leaf (nv-stx3's ruling).
+pub(crate) const RENEW_MARGIN_S: u64 = MGMT_LEAF_LIFETIME_S / 3;
+/// How often `serve` checks whether the leaf is due for renewal.
+const RENEW_CHECK_S: u64 = 3_600;
 
 const USAGE: &str = "usage: nv-stx-console init --state-dir <dir> --admin <login>  (password on stdin)\n       \
                      nv-stx-console serve --state-dir <dir> --listen <addr:port> [--name <host>]\n       \
@@ -224,13 +241,134 @@ pub(crate) fn init(
     Ok((console_id, principal_id))
 }
 
-#[derive(Debug)]
-struct Fixed(Arc<CertifiedKey>);
+/// What a `console.api` leaf is issued from: the key store, the leaf key, the console, the SANs and the anchor.
+struct LeafSpec {
+    keys: Arc<dyn ServiceKeyStore + Send + Sync>,
+    key: Arc<dyn rustls::sign::SigningKey>,
+    console_id: ConsoleId,
+    sans: Vec<MgmtSan>,
+    anchor: CertificateDer<'static>,
+    leaf_file: PathBuf,
+}
 
-impl NodeCertSource for Fixed {
-    fn current(&self) -> Option<Arc<CertifiedKey>> {
-        Some(Arc::clone(&self.0))
+impl LeafSpec {
+    /// `[leaf, anchor]` over the leaf key, when `leaf` is that key's.
+    fn certified(&self, leaf: &[u8]) -> Option<Arc<CertifiedKey>> {
+        let ck = CertifiedKey::new(
+            vec![leaf.to_vec().into(), self.anchor.clone()],
+            Arc::clone(&self.key),
+        );
+        ck.keys_match().ok().map(|()| Arc::new(ck))
     }
+
+    /// A new leaf at `now_s` under the anchor, written to the leaf file, and its `[leaf, anchor]`.
+    fn issue(&self, now_s: u64) -> Result<(Vec<u8>, Arc<CertifiedKey>), Failure> {
+        let tls_err = |what: &str| Failure(EX_SOFTWARE, format!("console.api TLS: {what}"));
+        let c = issue_console_tls_leaf(
+            self.keys.as_ref(),
+            ANCHOR_KEY,
+            TLS_KEY,
+            &self.console_id,
+            &self.sans,
+            IssueTime(now_s),
+        )
+        .map_err(|_| tls_err("the leaf could not be issued"))?;
+        let der = c.cert.as_ref().to_vec();
+        if !console_chain_reusable(&der, &self.anchor, &self.sans, now_s, 0) {
+            return Err(tls_err("the new leaf does not verify to the anchor"));
+        }
+        let ck = self
+            .certified(&der)
+            .ok_or_else(|| tls_err("the leaf is not the stored key's"))?;
+        write_atomic(&self.leaf_file, &der)?;
+        tracing::info!(
+            f.not_after = c.not_after,
+            "console.api issued a new leaf under its anchor (the pin is unchanged)"
+        );
+        Ok((der, ck))
+    }
+}
+
+/// The `console.api` certificate `serve` presents: `[leaf, anchor]`, renewed in process under the anchor
+/// ([`ConsoleLeaf::renew_if_due`]) and picked up by the next handshake through the cert resolver, with no restart.
+pub(crate) struct ConsoleLeaf {
+    spec: LeafSpec,
+    current: RwLock<(Vec<u8>, Arc<CertifiedKey>)>,
+}
+
+impl std::fmt::Debug for ConsoleLeaf {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConsoleLeaf").finish_non_exhaustive()
+    }
+}
+
+impl NodeCertSource for ConsoleLeaf {
+    fn current(&self) -> Option<Arc<CertifiedKey>> {
+        self.current.read().ok().map(|c| Arc::clone(&c.1))
+    }
+}
+
+impl ConsoleLeaf {
+    /// Serves the stored leaf `stored` again when it verifies to the anchor, names every SAN, is valid for
+    /// [`REUSE_MARGIN_S`] more and is the leaf key's; otherwise issues one. Then renews it if it is already due.
+    fn start(spec: LeafSpec, stored: Option<Vec<u8>>, now_s: u64) -> Result<Self, Failure> {
+        let reused = stored.and_then(|der| {
+            console_chain_reusable(&der, &spec.anchor, &spec.sans, now_s, REUSE_MARGIN_S)
+                .then(|| spec.certified(&der).map(|ck| (der, ck)))
+                .flatten()
+        });
+        let current = match reused {
+            Some(c) => c,
+            None => spec.issue(now_s)?,
+        };
+        let leaf = Self {
+            spec,
+            current: RwLock::new(current),
+        };
+        leaf.renew_if_due(now_s)?;
+        Ok(leaf)
+    }
+
+    /// Renews the leaf when, at `now_s`, it has less than [`RENEW_MARGIN_S`] left (or no longer verifies to the
+    /// anchor for every SAN): a new leaf under the same anchor and key, swapped in for the next handshake. Whether it
+    /// renewed.
+    pub(crate) fn renew_if_due(&self, now_s: u64) -> Result<bool, Failure> {
+        let poisoned = || Failure(EX_SOFTWARE, "the console.api leaf lock is poisoned".into());
+        let due = {
+            let cur = self.current.read().map_err(|_| poisoned())?;
+            !console_chain_reusable(
+                &cur.0,
+                &self.spec.anchor,
+                &self.spec.sans,
+                now_s,
+                RENEW_MARGIN_S,
+            )
+        };
+        if !due {
+            return Ok(false);
+        }
+        let next = self.spec.issue(now_s)?;
+        *self.current.write().map_err(|_| poisoned())? = next;
+        Ok(true)
+    }
+}
+
+/// Writes `bytes` to `path` through a temporary file and a rename: replaced atomically, never half-written.
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), Failure> {
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    std::fs::write(&tmp, bytes)
+        .and_then(|()| std::fs::rename(&tmp, path))
+        .map_err(|e| Failure(EX_IOERR, format!("certificate file: {}", e.kind())))
+}
+
+/// Whether `der` is a certificate over the anchor key's public key `anchor_spki`: the stored anchor `serve` presents
+/// again. An earlier console's self-signed leaf (over [`TLS_KEY`]) is not, so it is replaced once (the migration:
+/// cards pinned to it register again).
+fn is_anchor(der: &[u8], anchor_spki: &[u8]) -> bool {
+    let want = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, anchor_spki);
+    leaf_spki_sha256(der).is_some_and(|got| got.as_slice() == want.as_ref())
 }
 
 /// The system clock as (seconds, milliseconds): the leaf's validity and the sessions' displayed times only. The console
@@ -281,13 +419,32 @@ pub(crate) fn public_name(name: &str, port: u16) -> Option<(MgmtSan, api::Public
     Some((san, api::PublicName { identity, origin }))
 }
 
-/// Everything `serve` needs before it binds: the console and the TLS configuration. Writes the certificate to pin.
+/// Everything `serve` needs before it binds: the console and the TLS configuration. Writes the anchor to pin. The
+/// tests' entry; `serve` uses [`prepare_serving`], which also returns the leaf it renews.
+#[cfg(test)]
 pub(crate) fn prepare(
     state_dir: &Path,
     listen: SocketAddr,
     name: Option<&str>,
     policy: PasswordPolicy,
 ) -> Result<(Arc<api::Console>, Arc<rustls::ServerConfig>), Failure> {
+    prepare_serving(state_dir, listen, name, policy).map(|(console, cfg, _)| (console, cfg))
+}
+
+/// What `serve` runs: the console, the TLS configuration and the leaf it renews.
+pub(crate) type Serving = (
+    Arc<api::Console>,
+    Arc<rustls::ServerConfig>,
+    Arc<ConsoleLeaf>,
+);
+
+/// [`prepare`], and the served leaf, which `serve` renews in process ([`ConsoleLeaf::renew_if_due`]).
+pub(crate) fn prepare_serving(
+    state_dir: &Path,
+    listen: SocketAddr,
+    name: Option<&str>,
+    policy: PasswordPolicy,
+) -> Result<Serving, Failure> {
     let (name_san, public) = public_name(name.unwrap_or("localhost"), listen.port())
         .ok_or_else(|| Failure(EX_USAGE, "--name is not a DNS name or an IP address".into()))?;
     let store = ConsoleStore::open(state_dir).map_err(|e| store_failure(&e))?;
@@ -304,41 +461,44 @@ pub(crate) fn prepare(
     let tls_err = |what: &str| Failure(EX_SOFTWARE, format!("console.api TLS: {what}"));
     let key = KeyStoreTlsKey::new(Arc::clone(&keys), TLS_KEY).map_err(|e| key_failure(&e))?;
     let key: Arc<dyn rustls::sign::SigningKey> = Arc::new(key);
-    // nv-stx3's SEAM-23 ruling on #1131: the leaf a card pinned is served again while it is valid, names every SAN
-    // and is the stored key's, so the card's whole-certificate pin survives a restart; otherwise a new one is issued
-    let cert_file = state_dir.join(TLS_CERT_FILE);
-    let stored = match std::fs::read(&cert_file) {
-        Ok(der) => Some(der),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => return Err(Failure(EX_IOERR, format!("certificate file: {}", e.kind()))),
+    let console_id = store.identity().console_id;
+    // nv-stx3's SEAM-23 ruling of 8 November 2026: cards pin the anchor, a CA over its own key created once; the
+    // stored anchor is presented again while it is that key's, so leaf renewals never change the pin
+    let anchor_spki = match keys.public_key_spki(ANCHOR_KEY) {
+        Ok(spki) => spki,
+        Err(KeyStoreError::NotFound) => keys.generate(ANCHOR_KEY).map_err(|e| key_failure(&e))?,
+        Err(e) => return Err(key_failure(&e)),
     };
-    let reused = stored.and_then(|der| reusable_leaf(der, &key, &sans, now_s));
-    let ck = if let Some(ck) = reused {
-        tracing::info!("console.api serving its stored certificate (the pin is unchanged)");
-        ck
-    } else {
-        let cert = issue_console_tls_cert(
-            keys.as_ref(),
-            TLS_KEY,
-            &store.identity().console_id,
-            &sans,
-            IssueTime(now_s),
-        )
-        .map_err(|_| tls_err("the certificate could not be issued"))?;
-        // the pin a client trusts: replaced atomically, never half-written
-        let tmp = state_dir.join(format!("{TLS_CERT_FILE}.tmp"));
-        std::fs::write(&tmp, cert.cert.as_ref())
-            .and_then(|()| std::fs::rename(&tmp, &cert_file))
-            .map_err(|e| Failure(EX_IOERR, format!("certificate file: {}", e.kind())))?;
-        tracing::warn!(
-            f.not_after = cert.not_after,
-            "console.api issued a new certificate: cards pinned to an earlier one must re-pin (nv-stx-console pin)"
-        );
-        let ck = CertifiedKey::new(vec![cert.cert], key);
-        ck.keys_match()
-            .map_err(|_| tls_err("the certificate is not the stored key's"))?;
-        ck
+    let anchor_file = state_dir.join(TLS_CERT_FILE);
+    let anchor = match read_optional(&anchor_file)? {
+        Some(der) if is_anchor(&der, &anchor_spki) => der,
+        _ => {
+            let a =
+                issue_console_tls_anchor(keys.as_ref(), ANCHOR_KEY, &console_id, IssueTime(now_s))
+                    .map_err(|_| tls_err("the anchor could not be issued"))?;
+            write_atomic(&anchor_file, a.cert.as_ref())?;
+            tracing::warn!(
+                f.not_after = a.not_after,
+                "console.api issued a new TLS anchor: cards pinned to an earlier certificate must register again \
+                 with the new pin (nv-stx-console pin)"
+            );
+            a.cert.as_ref().to_vec()
+        }
     };
+    let leaf_file = state_dir.join(LEAF_CERT_FILE);
+    let stored_leaf = read_optional(&leaf_file)?;
+    let leaf = Arc::new(ConsoleLeaf::start(
+        LeafSpec {
+            keys: Arc::clone(&keys),
+            key,
+            console_id,
+            sans,
+            anchor: anchor.into(),
+            leaf_file,
+        },
+        stored_leaf,
+        now_s,
+    )?);
     // WP-D0-09 PR 3a: the device-management CA certificate over its stored key. A missing key is created only while
     // no registered device holds a credential chain; with one, serve refuses (exit 78) and never re-creates it
     let bound = store
@@ -377,7 +537,8 @@ pub(crate) fn prepare(
     // S1.9 C1b-1 (SEAM-23 §3.8, owner ruling R-C4): ALPN h2 (the card channel) and http/1.1 (everything else), and an
     // OPTIONAL client certificate verified under the device-management CA's subject and key
     let clients = api::channel::client_verifier(issuer.ca_cert()).map_err(|why| tls_err(&why))?;
-    let cfg = console_server_config(ServerIdentity::Node(Arc::new(Fixed(Arc::new(ck)))), clients)
+    let source: Arc<dyn NodeCertSource> = leaf.clone();
+    let cfg = console_server_config(ServerIdentity::Node(source), clients)
         .map_err(|_| tls_err("the tls.console configuration was refused"))?;
     let console = api::Console::new(store, policy, now_ms, public, issuer).ok_or_else(|| {
         Failure(
@@ -385,16 +546,25 @@ pub(crate) fn prepare(
             "the CSPRNG or the login verifier failed".into(),
         )
     })?;
-    Ok((Arc::new(console), Arc::new(cfg)))
+    Ok((Arc::new(console), Arc::new(cfg), leaf))
+}
+
+/// The bytes of `path`, or `None` when it does not exist.
+fn read_optional(path: &Path) -> Result<Option<Vec<u8>>, Failure> {
+    match std::fs::read(path) {
+        Ok(der) => Ok(Some(der)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(Failure(EX_IOERR, format!("certificate file: {}", e.kind()))),
+    }
 }
 
 /// `pin`: the `ca_sha256` a card registers with (`expected_trust.ca_sha256`, SEAM-23 §3.4.1): the SHA-256 of the
-/// `console.api` leaf `serve` wrote to `<state-dir>/console-tls.der`, as 64 lowercase hex characters.
+/// console's TLS anchor `serve` wrote to `<state-dir>/console-tls.der`, as 64 lowercase hex characters. Leaf renewals
+/// and `--name` or `--listen` changes keep it (nv-stx3's SEAM-23 ruling of 8 November 2026).
 ///
-/// Also whether the next `serve` presents that leaf again: `false` when it expires within [`REUSE_MARGIN_S`], is not
-/// valid now or is not the stored key's, so `serve` would issue a new one and the pin would change (main warns on
-/// stderr). A `serve` with a `--name` or `--listen` address the leaf does not name also issues a new one; `pin` does
-/// not know those.
+/// Also whether the next `serve` presents that anchor again: `false` when the file is not a certificate over the
+/// anchor key (an earlier console's self-signed leaf, or no anchor key yet), so `serve` would issue a new anchor and
+/// the pin would change (main warns on stderr).
 pub(crate) fn pin(state_dir: &Path) -> Result<(String, bool), Failure> {
     let der = std::fs::read(state_dir.join(TLS_CERT_FILE)).map_err(|e| match e.kind() {
         std::io::ErrorKind::NotFound => Failure(
@@ -403,33 +573,21 @@ pub(crate) fn pin(state_dir: &Path) -> Result<(String, bool), Failure> {
         ),
         k => Failure(EX_IOERR, format!("certificate file: {k}")),
     })?;
-    let keys: Arc<dyn ServiceKeyStore + Send + Sync> =
-        Arc::new(FileKeyStore::open(state_dir.join(KEYS_DIR)).map_err(|e| key_failure(&e))?);
-    let key = KeyStoreTlsKey::new(keys, TLS_KEY).map_err(|e| key_failure(&e))?;
-    let key: Arc<dyn rustls::sign::SigningKey> = Arc::new(key);
+    let keys = FileKeyStore::open(state_dir.join(KEYS_DIR)).map_err(|e| key_failure(&e))?;
+    let reused = match keys.public_key_spki(ANCHOR_KEY) {
+        Ok(spki) => is_anchor(&der, &spki),
+        Err(KeyStoreError::NotFound) => false,
+        Err(e) => return Err(key_failure(&e)),
+    };
     let d = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &der);
-    let reused = reusable_leaf(der, &key, &[], now_unix().0).is_some();
     Ok((
         d.as_ref().iter().map(|b| format!("{b:02x}")).collect(),
         reused,
     ))
 }
 
-/// The stored leaf `der` as the served certificate, when `serve` may present it again (nv-stx3's SEAM-23 ruling on
-/// #1131): [`console_leaf_reusable`] for `sans` at `now_s` with [`REUSE_MARGIN_S`], and the stored key's.
-fn reusable_leaf(
-    der: Vec<u8>,
-    key: &Arc<dyn rustls::sign::SigningKey>,
-    sans: &[MgmtSan],
-    now_s: u64,
-) -> Option<CertifiedKey> {
-    console_leaf_reusable(&der, sans, now_s, REUSE_MARGIN_S)
-        .then(|| CertifiedKey::new(vec![der.into()], Arc::clone(key)))
-        .filter(|ck| ck.keys_match().is_ok())
-}
-
 fn serve(state_dir: &Path, listen: SocketAddr, name: Option<&str>) -> Result<(), Failure> {
-    let (console, cfg) = prepare(state_dir, listen, name, PasswordPolicy::DEFAULT)?;
+    let (console, cfg, leaf) = prepare_serving(state_dir, listen, name, PasswordPolicy::DEFAULT)?;
     let rt = nv_stx_runtime::service::build_runtime(&nv_stx_runtime::service::RuntimeSpec::new(
         "nv-stx-console",
     ))
@@ -439,6 +597,16 @@ fn serve(state_dir: &Path, listen: SocketAddr, name: Option<&str>) -> Result<(),
             .await
             .map_err(|e| Failure(EX_IOERR, format!("console.api bind {listen}: {}", e.kind())))?;
         tracing::info!(f.listen = %listen, "console.api serving (tls.console)");
+        // nv-stx3's ruling: the leaf renews in process before a third of its lifetime is left
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(RENEW_CHECK_S));
+            loop {
+                tick.tick().await;
+                if let Err(Failure(_, why)) = leaf.renew_if_due(now_unix().0) {
+                    tracing::error!(f.reason = %why, "console.api leaf renewal failed; retrying at the next check");
+                }
+            }
+        });
         api::serve(listener, tokio_rustls::TlsAcceptor::from(cfg), console).await;
         Ok(())
     })
