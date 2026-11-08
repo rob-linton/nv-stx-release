@@ -8,10 +8,12 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use super::desired::{self, DesiredState};
 use super::groups::{self, DeviceGroup};
 use super::{
     REC_AUDIT, REC_CORE_BOOTSTRAP, REC_DEV_ARTIFACT, REC_DEV_BUILD, REC_DEV_BUNDLE,
-    REC_DEV_SESSION, REC_DEVICE_AUTHORIZATION, REC_DEVICE_GROUP, REC_ENROLLMENT_GRANT,
+    REC_DEV_SESSION, REC_DEVICE_AUTHORIZATION, REC_DEVICE_DESIRED_STATE, REC_DEVICE_GROUP,
+    REC_ENROLLMENT_GRANT,
     REC_OS_ACTION, REC_REGISTERED_DEVICE,
 };
 
@@ -470,6 +472,8 @@ pub(crate) enum Rec {
     Audit(AuditRecord),
     /// A device group (`0xC011`, [`groups`]).
     Group(DeviceGroup),
+    /// A device's desired state (`0xC013`, [`desired`]).
+    Desired(DesiredState),
 }
 
 impl Rec {
@@ -486,6 +490,7 @@ impl Rec {
             Self::Grant(x) => Some((REC_ENROLLMENT_GRANT, serde_json::to_vec(x).ok()?)),
             Self::Audit(x) => Some((REC_AUDIT, serde_json::to_vec(x).ok()?)),
             Self::Group(x) => Some((REC_DEVICE_GROUP, serde_json::to_vec(x).ok()?)),
+            Self::Desired(x) => Some((REC_DEVICE_DESIRED_STATE, serde_json::to_vec(x).ok()?)),
         }
     }
 
@@ -506,6 +511,7 @@ impl Rec {
             REC_ENROLLMENT_GRANT => serde_json::from_slice(payload).ok().map(Self::Grant),
             REC_AUDIT => serde_json::from_slice(payload).ok().map(Self::Audit),
             REC_DEVICE_GROUP => serde_json::from_slice(payload).ok().map(Self::Group),
+            REC_DEVICE_DESIRED_STATE => serde_json::from_slice(payload).ok().map(Self::Desired),
             _ => None,
         }
     }
@@ -526,6 +532,8 @@ pub(crate) struct Enrollment {
     pub(crate) audit: Vec<AuditRecord>,
     /// The device groups, tombstones included ([`groups`]).
     pub(crate) device_groups: Vec<DeviceGroup>,
+    /// The devices' desired states, one per `node_id` ([`desired`]).
+    pub(crate) desired_states: Vec<DesiredState>,
 }
 
 impl Enrollment {
@@ -606,6 +614,7 @@ impl Enrollment {
             }
             Rec::Audit(x) => self.audit.push(x),
             Rec::Group(x) => groups::apply(&mut self.device_groups, x),
+            Rec::Desired(x) => desired::apply(&mut self.desired_states, x),
             // insert only: a record, once written, is never replaced
             Rec::CoreBootstrap(x) => {
                 if !self

@@ -110,6 +110,8 @@ pub(crate) enum ConsoleCommand {
     },
     /// `console groups …` (WP-D3-29 task 5; [`groups`]).
     Groups(groups::GroupsCommand),
+    /// `console devices desired-state <node_id> [--file <json> --if-match <rev>]` (WP-D3-29; [`desired`]).
+    Desired(desired::DesiredCommand),
 }
 
 impl ConsoleCommand {
@@ -211,7 +213,7 @@ pub(crate) fn parse_argv_with(
     let (mut endpoint, mut pin, mut token_file, mut output_flag) = (None, None, None, None);
     // slice 2: the authorization verbs' own options
     let (mut code_flag, mut fingerprint, mut actions_flag, mut reason) = (None, None, None, None);
-    let mut if_match = None;
+    let (mut if_match, mut doc_file) = (None, None);
     let mut it = argv.iter();
     let mut words = Vec::new();
     while let Some(&a) = it.next() {
@@ -225,6 +227,7 @@ pub(crate) fn parse_argv_with(
             "--actions" => &mut actions_flag,
             "--reason" => &mut reason,
             "--if-match" => &mut if_match,
+            "--file" => &mut doc_file,
             "--ca-file" => {
                 return Err(
                     "--ca-file pins a node's MK: the console is pinned by --pin sha256:<anchor>"
@@ -256,6 +259,9 @@ pub(crate) fn parse_argv_with(
         ),
         ["console", "groups", rest @ ..] => {
             ConsoleCommand::Groups(groups::parse(rest, if_match.take())?)
+        }
+        ["console", "devices", "desired-state", id] => {
+            ConsoleCommand::Desired(desired::parse(id, if_match.take(), doc_file.take())?)
         }
         ["console", "authorizations", "list"] => ConsoleCommand::AuthorizationsList {
             user_code: code_flag.map(user_code).transpose()?,
@@ -289,7 +295,8 @@ pub(crate) fn parse_argv_with(
         }
         _ => {
             return Err(
-                "console authority serves `console devices list|show <node_id>`, `console authorizations list \
+                "console authority serves `console devices list|show <node_id>`, `console devices desired-state \
+                 <node_id> [--file <json> --if-match <rev>]`, `console authorizations list \
                  [--user-code <code>]`, `console authorizations approve <user_code> --fingerprint nvfp1:… \
                  [--actions <a,b>] [--reason <text>]` and `console authorizations deny <user_code> [--reason \
                  <text>]`; node verbs need node authority"
@@ -298,8 +305,10 @@ pub(crate) fn parse_argv_with(
         }
     };
     let approve = matches!(command, ConsoleCommand::AuthorizationsApprove { .. });
-    if if_match.is_some() {
-        return Err("--if-match belongs to `console groups rename|delete` only".to_owned());
+    if if_match.is_some() || doc_file.is_some() {
+        return Err("--if-match belongs to `console groups rename|delete` and `console devices \
+             desired-state`, --file to `console devices desired-state` only"
+            .to_owned());
     }
     if code_flag.is_some() && !matches!(command, ConsoleCommand::AuthorizationsList { .. }) {
         return Err("--user-code belongs to `console authorizations list` only".to_owned());
@@ -505,6 +514,7 @@ pub(crate) fn run(
             Some(Decision::Deny { reason }),
         ),
         ConsoleCommand::Groups(g) => return groups::run(c, g, &host, token.as_deref(), out, err),
+        ConsoleCommand::Desired(s) => return desired::run(c, s, &host, token.as_deref(), out, err),
     };
     let Ok(req) = get(&target) else {
         let _ = writeln!(err, "nv-stxctl: {host}: not a valid request");
@@ -592,6 +602,7 @@ pub(crate) fn run(
     }
 }
 
+mod desired;
 mod groups;
 
 #[cfg(test)]

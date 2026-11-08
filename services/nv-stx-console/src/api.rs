@@ -53,6 +53,7 @@ use crate::store::{Accounts, ConsoleStore};
 pub(crate) mod actions;
 pub(crate) mod admins;
 pub(crate) mod channel;
+pub(crate) mod desired;
 pub(crate) mod dev;
 pub(crate) mod enroll;
 pub(crate) mod grants;
@@ -675,6 +676,20 @@ async fn route<S: AsyncRead + Unpin>(
         ("DELETE", t) if groups::item(t).is_some() => {
             groups::delete(
                 groups::item(t).unwrap_or_default(),
+                if_match,
+                &body,
+                &session,
+                console,
+            )
+            .await
+        }
+        // WP-D3-29: a device's desired state (console:devices.admin), PUT under If-Match
+        ("GET", t) if desired::item(t).is_some() => {
+            desired::get(desired::item(t).unwrap_or_default(), console)
+        }
+        ("PUT", t) if desired::item(t).is_some() => {
+            desired::put(
+                desired::item(t).unwrap_or_default(),
                 if_match,
                 &body,
                 &session,

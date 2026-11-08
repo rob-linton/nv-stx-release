@@ -24,6 +24,8 @@
 //! - `0xC00C` `audit` (append; WP-D1-01 task 4, interim): a `con.*` audit record written in the same batch as the
 //!   change it records, until the console's SEAM-18 path C1 exists. No secret, grant bytes or credential, JSON.
 //! - `0xC011` `device_group` (upsert by `gp`, tombstone on delete; WP-D3-29 task 5): a device group, JSON ([`groups`]).
+//! - `0xC013` `device_desired_state` (upsert by `node_id`; WP-D3-29 desired state): a registered device's desired
+//!   state (SEAM-23 §3.15.2), JSON ([`desired`]).
 //!
 //! Interim: the payloads are a fixed binary layout (below) or JSON, not the deterministic CBOR §3.24 proposes; a
 //! batch is applied only once its `BATCH_END` frame is read; there are no snapshots or compaction; any torn, damaged, unknown or out-of-order frame fails
@@ -49,6 +51,7 @@ use nv_stx_types::generation::CredentialGeneration;
 use nv_stx_types::id::{ConsoleId, CredentialId, PrincipalId, RealmId};
 use nv_stx_types::principal::AuthorityScope;
 
+pub(crate) mod desired;
 mod enrollment;
 pub(crate) mod groups;
 pub(crate) use enrollment::{
@@ -87,6 +90,8 @@ pub(crate) const REC_ENROLLMENT_GRANT: u16 = 0xC00B;
 pub(crate) const REC_AUDIT: u16 = 0xC00C;
 /// A device group (SEAM-23 §3.24 `device_group`, upsert by `gp`; JSON payload, WP-D3-29 task 5).
 pub(crate) const REC_DEVICE_GROUP: u16 = 0xC011;
+/// A registered device's desired state (SEAM-23 §3.15.2, upsert by `node_id`; JSON payload, WP-D3-29).
+pub(crate) const REC_DEVICE_DESIRED_STATE: u16 = 0xC013;
 /// The only payload version slice 1 writes or reads.
 const PAYLOAD_V1: u16 = 1;
 /// The role byte of a PDK console (SEAM-23 console role).
@@ -468,7 +473,8 @@ impl ConsoleStore {
                             | REC_CORE_BOOTSTRAP
                             | REC_ENROLLMENT_GRANT
                             | REC_AUDIT
-                            | REC_DEVICE_GROUP,
+                            | REC_DEVICE_GROUP
+                            | REC_DEVICE_DESIRED_STATE,
                             true,
                         ) => enrollment.apply(
                             Rec::decode(f.record_type, &f.payload)

@@ -333,6 +333,18 @@ mod tests {
             false,
         ),
         (
+            "GET",
+            "/v1/system/registered-devices/nd_x/desired-state",
+            DEVICES_ADMIN,
+            false,
+        ),
+        (
+            "PUT",
+            "/v1/system/registered-devices/nd_x/desired-state",
+            DEVICES_ADMIN,
+            false,
+        ),
+        (
             "POST",
             "/v1/system/console-administrators",
             ADMINISTRATORS_ADMIN,
