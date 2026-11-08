@@ -580,6 +580,11 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
         self.lease
     }
 
+    /// S6.18: the records the engine writes per `fdatasync` for this PUT (`PutSession::batch`); 1 before `accept`.
+    pub(crate) fn ingest_batch(&self) -> usize {
+        self.ingest.as_ref().map_or(1, PutSession::batch)
+    }
+
     pub(crate) fn accepted(&self) -> px::Accepted {
         px::Accepted {
             exec: Some(self.exec.clone()),

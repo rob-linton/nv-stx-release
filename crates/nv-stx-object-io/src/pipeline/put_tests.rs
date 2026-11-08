@@ -457,6 +457,23 @@ fn preserve_records_are_written_in_batches_with_the_last_inside_the_final_write(
     );
 }
 
+/// S6.18: `batch` reports the records per `write_records` call, the number storage sizes its window queue by:
+/// `BATCH_RECORDS` with a gather hold, 1 without one.
+#[test]
+fn the_session_reports_its_batch() {
+    static BUDGET: GatherBudget = GatherBudget::new(1 << 20);
+    static EMPTY: GatherBudget = GatherBudget::new(0);
+    let ctx = context();
+    let st = MemStore::default();
+    let b = body(9 * 4096 + 7);
+    let req = put_req(b.len() as u64);
+    let held =
+        PutSession::begin_with(&ctx, &st, scope(2), &req, &LIMITS, lease(), &BUDGET).unwrap();
+    assert_eq!(held.batch(), BATCH_RECORDS);
+    let none = PutSession::begin_with(&ctx, &st, scope(2), &req, &LIMITS, lease(), &EMPTY).unwrap();
+    assert_eq!(none.batch(), 1);
+}
+
 /// PRESERVE: with the gather budget used up, a PUT still completes, writing record by record as before.
 #[test]
 fn preserve_a_put_without_gather_budget_writes_record_by_record() {
