@@ -26,13 +26,21 @@ nv-stx-kernel = { workspace = true }
 nv-stx-types = { workspace = true }
 nv-stx-errors = { workspace = true }
 nv-stx-cp-022-kms-adapters = { workspace = true, optional = true }
+# WP-D3-14 PR-B (`serve`): decide_lease's time types (QualifiedNow, UnixMillis; SEAM-06), named by kms-core's API
+nv-stx-locks = { workspace = true }
+# `serve`: the kms.local TLS session (rustls on nv-stx-identity's kms_server_config; PEM inputs through pki-types),
+# SHA-256 body digests and random lease IDs (aws-lc-rs), wiped key-file buffers (zeroize), service events (tracing)
+rustls = { workspace = true }
+aws-lc-rs = { workspace = true }
+zeroize = { workspace = true }
+tracing = { workspace = true }
 
 [lints]
 workspace = true
 
 [package.metadata.nv-stx]
 seams-owned    = []
-seams-consumed = ["SEAM-12", "SEAM-13", "SEAM-15", "SEAM-19", "SEAM-20", "SEAM-22"]
+seams-consumed = ["SEAM-06", "SEAM-12", "SEAM-13", "SEAM-15", "SEAM-19", "SEAM-20", "SEAM-22"]
 layer          = "service"
 role           = "service"
 unsafe-policy  = "forbid"
