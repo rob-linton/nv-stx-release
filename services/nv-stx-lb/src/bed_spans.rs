@@ -291,6 +291,13 @@ impl SpanSink {
             w.sync();
         }
     }
+
+    /// Waits at most `within` until the queued spans are written (`main`'s last act; a static is never dropped).
+    pub(crate) fn flush(&self, within: std::time::Duration) {
+        if let Some(w) = self.writer.get() {
+            w.flush(within);
+        }
+    }
 }
 
 /// The process's span sink.

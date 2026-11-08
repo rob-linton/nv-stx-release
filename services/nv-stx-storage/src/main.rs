@@ -63,7 +63,12 @@ fn main() -> ExitCode {
     if install_providers().is_err() {
         return ExitCode::from(EXIT_INTERNAL);
     }
-    ExitCode::from(run(std::env::args_os().skip(1)))
+    let code = run(std::env::args_os().skip(1));
+    // the spool log writer lingers between batches and its static is never dropped, so the last lines (the exit's own
+    // reason among them) are flushed here, bounded; the span writer flushes when the engine drops it
+    #[cfg(feature = "bed-config-source")]
+    pools::spool::LOG.flush(pools::spool::EXIT_FLUSH);
+    ExitCode::from(code)
 }
 
 /// The bed's log, bed builds only (WP-D0-11 PR-3, replacing the stderr fmt subscriber of the XO ruling of 6 November

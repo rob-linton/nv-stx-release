@@ -96,8 +96,11 @@ const BATCH_BYTES: usize = 64 << 10;
 /// the queue instead of each waking a parked writer, so a GET's span line costs the serving thread a `try_send` and no
 /// futex wake, and the writer makes at most about 100 writes a second instead of one per request (x86 64 KiB GET c1
 /// profile, 8 November 2026: the span writer thread was 6.6 % of lb cycles). A line reaches the file at most this much
-/// later. The queue holds [`QUEUE_LINES`], far more than 10 ms of lines at 58,000 GETs a second.
+/// later, except at exit: [`LineWriter::flush`] cuts the wait short.
+/// The queue holds [`QUEUE_LINES`], far more than 10 ms of lines at 58,000 GETs a second.
 const LINGER: std::time::Duration = std::time::Duration::from_millis(10);
+/// How long an exit (a dropped writer, or `main`'s last flush) waits for the lines queued before it to be written.
+pub(crate) const EXIT_FLUSH: std::time::Duration = std::time::Duration::from_millis(200);
 
 /// What a spool writer carries, for its loss report (SEAM-18 §3.4 and §3.14).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -140,6 +143,8 @@ pub(crate) enum Sent {
 
 enum Msg {
     Line(Vec<u8>),
+    /// Write everything queued before it, then answer (an exit's flush).
+    Flush(SyncSender<()>),
     #[cfg(test)]
     Sync(SyncSender<()>),
 }
@@ -158,6 +163,18 @@ impl std::fmt::Debug for Msg {
 pub(crate) struct LineWriter {
     tx: SyncSender<Msg>,
     dropped: Arc<AtomicU64>,
+    /// The writer thread, unparked only by a flush (a sent line never wakes it).
+    thread: std::thread::Thread,
+}
+
+/// Queues a flush on `tx`, wakes the writer `thread` out of its linger, and waits at most `within` for the lines queued
+/// before it to be written. A full queue or a stopped writer returns at once. Never on a request path (exit only).
+fn flush_via(tx: &SyncSender<Msg>, thread: &std::thread::Thread, within: std::time::Duration) {
+    let (done, wait) = mpsc::sync_channel(1);
+    if tx.try_send(Msg::Flush(done)).is_ok() {
+        thread.unpark();
+        let _ = wait.recv_timeout(within);
+    }
 }
 
 impl LineWriter {
@@ -174,7 +191,7 @@ impl LineWriter {
         let (tx, rx) = mpsc::sync_channel(queue);
         let dropped = Arc::new(AtomicU64::new(0));
         let counter = Arc::clone(&dropped);
-        std::thread::Builder::new()
+        let handle = std::thread::Builder::new()
             .name(name.to_owned())
             .spawn(move || {
                 if let Err(e) = drain(&rx, sink, &counter, lines) {
@@ -183,7 +200,17 @@ impl LineWriter {
                     tracing::warn!(error = %e, ?lines, "lb: a spool write failed; this spool file is off");
                 }
             })?;
-        Ok(Self { tx, dropped })
+        Ok(Self {
+            tx,
+            dropped,
+            thread: handle.thread().clone(),
+        })
+    }
+
+    /// Waits at most `within` until every line queued before it is written (exit only: the lines of the last linger
+    /// would otherwise die with the process).
+    pub(crate) fn flush(&self, within: std::time::Duration) {
+        flush_via(&self.tx, &self.thread, within);
     }
 
     /// Queues one whole line (with its newline) without waiting.
@@ -202,6 +229,13 @@ impl LineWriter {
     #[cfg(test)]
     pub(crate) fn sync(&self) {
         sync_via(&self.tx);
+    }
+}
+
+impl Drop for LineWriter {
+    /// A writer dropped with the process (its owner's teardown) writes what it holds first, bounded by [`EXIT_FLUSH`].
+    fn drop(&mut self) {
+        self.flush(EXIT_FLUSH);
     }
 }
 
@@ -225,10 +259,12 @@ fn drain<W: Write>(
     while let Ok(first) = rx.recv() {
         #[cfg(test)]
         let mut synced = Vec::new();
+        let mut flushed = Vec::new();
         let mut next = Some(first);
         while let Some(m) = next {
             match m {
                 Msg::Line(l) => buf.extend_from_slice(&l),
+                Msg::Flush(s) => flushed.push(s),
                 #[cfg(test)]
                 Msg::Sync(s) => synced.push(s),
             }
@@ -244,6 +280,9 @@ fn drain<W: Write>(
             sink.write_all(&buf)?;
             buf.clear();
         }
+        for s in flushed {
+            let _ = s.send(());
+        }
         #[cfg(test)]
         for s in synced {
             let _ = s.send(());
@@ -254,7 +293,8 @@ fn drain<W: Write>(
             reported = total;
         }
         if !full {
-            std::thread::sleep(LINGER);
+            // only a flush unparks it early; a spurious wake just drains sooner
+            std::thread::park_timeout(LINGER);
         }
     }
     Ok(())
@@ -291,6 +331,21 @@ impl LogSink {
         let w = LineWriter::start("nvstx-lb-log", f, QUEUE_LINES, Lines::Log)?;
         *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(w);
         Ok(())
+    }
+
+    /// Waits at most `within` until the queued lines are written: `main`'s last act, so the lines of the last linger
+    /// (an exit's own reason among them) reach the file. The lock is not held while waiting, since the writer thread
+    /// may log through this sink.
+    pub(crate) fn flush(&self, within: std::time::Duration) {
+        let w = self
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .map(|w| (w.tx.clone(), w.thread.clone()));
+        if let Some((tx, thread)) = w {
+            flush_via(&tx, &thread, within);
+        }
     }
 
     /// Waits until the queued lines are written (tests only; the lock is not held while waiting, since the writer
@@ -434,5 +489,34 @@ mod tests {
             "every byte arrives"
         );
         assert!(t.elapsed() < LINGER * 5, "{:?}", t.elapsed());
+    }
+
+    /// A line queued while the writer lingers (an exit's own reason, say) is written before its writer is gone: a
+    /// dropped writer, and a sink's exit flush, wait for it (bounded) instead of letting it die with the process.
+    #[test]
+    fn an_exit_flush_writes_the_lines_of_the_last_linger() {
+        let calls = Calls::default();
+        let w = LineWriter::start("nvstx-lb-test", calls.clone(), QUEUE_LINES, Lines::Log).unwrap();
+        assert_eq!(w.send(b"first\n".to_vec()), Sent::Queued);
+        // written; the writer now lingers
+        w.sync();
+        assert_eq!(w.send(b"exit reason\n".to_vec()), Sent::Queued);
+        drop(w);
+        let sum: usize = calls.0.lock().unwrap().iter().sum();
+        assert_eq!(
+            sum, 18,
+            "the lingering line is written before the writer goes"
+        );
+        // the process sink's flush (main's last act) does the same
+        let dir = temp("flush");
+        let sink: &'static LogSink = Box::leak(Box::new(LogSink::new()));
+        sink.attach(&dir).unwrap();
+        sink.write_line(b"one\n");
+        sink.sync();
+        sink.write_line(b"two\n");
+        sink.flush(EXIT_FLUSH);
+        let text = fs::read_to_string(dir.join(LOG_FILE)).unwrap();
+        assert_eq!(text, "one\ntwo\n");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

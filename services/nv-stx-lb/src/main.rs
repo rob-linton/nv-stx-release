@@ -106,7 +106,15 @@ fn places(i: usize, n_exec: usize, meta_only: bool) -> (Option<usize>, Option<us
 fn main() -> std::process::ExitCode {
     #[cfg(feature = "bed-file-identity")]
     install_bed_log();
-    std::process::ExitCode::from(run(std::env::args_os().skip(1)))
+    let code = run(std::env::args_os().skip(1));
+    // the spool writers linger between batches; their statics are never dropped, so the last lines (the exit's own
+    // reason among them) are flushed here, bounded
+    #[cfg(feature = "bed-file-identity")]
+    {
+        bed_spans::SPANS.flush(bed_log::EXIT_FLUSH);
+        bed_log::LOG.flush(bed_log::EXIT_FLUSH);
+    }
+    std::process::ExitCode::from(code)
 }
 
 /// The bed's log, bed builds only (WP-D0-11 PR-3, replacing the stderr fmt subscriber of the XO ruling of 6 November
