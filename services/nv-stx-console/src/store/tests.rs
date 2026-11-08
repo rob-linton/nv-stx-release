@@ -8,7 +8,10 @@ use nv_stx_auth::local::{
 use nv_stx_types::generation::CredentialGeneration;
 use nv_stx_types::id::{ConsoleId, CredentialId, PrincipalId, RealmId};
 
-use super::{Accounts, Admin, ConsoleStore, ConsoleStoreError, Identity, JOURNAL_FILE, ROLE_PDK};
+use super::{
+    Accounts, Admin, ConsoleRole, ConsoleStore, ConsoleStoreError, Identity, JOURNAL_FILE,
+    ROLE_PDK, decode_admin, encode_admin,
+};
 
 /// A fresh private directory under the system temp dir.
 pub(crate) fn scratch(tag: &str) -> PathBuf {
@@ -47,6 +50,7 @@ fn admin() -> Admin {
         generation: CredentialGeneration::FIRST,
         must_change: false,
         state: CredentialState::Active,
+        role: ConsoleRole::Admin,
     }
 }
 
@@ -156,5 +160,48 @@ fn a_torn_or_damaged_journal_fails_the_open() {
     // PRESERVE: the intact journal opens
     std::fs::write(&path, &good).unwrap();
     assert!(ConsoleStore::open(&d).is_ok());
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// WP-D1-01 T3 (nv-stx7's condition 1): every admin record carries its role byte; only a legacy record without one is
+/// `console.admin`; an unknown code is kept as unknown (no console action), never read as admin; more is damage.
+#[test]
+fn the_admin_role_round_trips_and_only_a_legacy_record_without_it_is_admin() {
+    let a = admin();
+    let bytes = encode_admin(&a).unwrap();
+    assert_eq!(
+        bytes.last(),
+        Some(&1),
+        "console.admin is written explicitly"
+    );
+    assert_eq!(decode_admin(&bytes), Some(a.clone()));
+    // a record written before T3: the same bytes without the role byte
+    let legacy = &bytes[..bytes.len() - 1];
+    assert_eq!(decode_admin(legacy).unwrap().role, ConsoleRole::Admin);
+    for role in [
+        ConsoleRole::ReadOnly,
+        ConsoleRole::Unknown(0),
+        ConsoleRole::Unknown(9),
+    ] {
+        let r = Admin { role, ..a.clone() };
+        let b = encode_admin(&r).unwrap();
+        assert_eq!(decode_admin(&b).unwrap().role, role);
+    }
+    assert_eq!(ConsoleRole::from_code(9), ConsoleRole::Unknown(9));
+    assert_eq!(ConsoleRole::Unknown(9).name(), "unknown");
+    // a second trailing byte is no record this build wrote
+    let mut extra = bytes.clone();
+    extra.push(1);
+    assert_eq!(decode_admin(&extra), None);
+    // and the role survives a reopen
+    let d = scratch("role");
+    let s = ConsoleStore::create(&d, identity(), a.clone()).unwrap();
+    s.set_role(a.principal_id, ConsoleRole::ReadOnly).unwrap();
+    drop(s);
+    let s = ConsoleStore::open(&d).unwrap();
+    assert_eq!(
+        s.admin_role(a.principal_id).unwrap(),
+        Some(ConsoleRole::ReadOnly)
+    );
     let _ = std::fs::remove_dir_all(&d);
 }

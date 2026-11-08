@@ -329,6 +329,7 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
             instance_label,
             topology_tags,
             resources,
+            providers,
         },
         platform,
     ) = match preflight(&a) {
@@ -522,6 +523,25 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
     );
     #[cfg(not(feature = "bed-probe-root"))]
     let runtime_dir = PathBuf::from(mgmt::local::PRODUCTION_RUNTIME_DIR);
+    // S1.18 slice 1: the CP-023 provider supervisor, on its own thread, only when node.toml's interim [providers]
+    // hosts cp-023; nothing hosted never touches the provider socket path. A bed's provider account is the owner of
+    // its state root (the test-only bed-probe-root build)
+    #[cfg(feature = "bed-probe-root")]
+    let provider_cfg = a.state_root.as_ref().map_or_else(
+        || mgmt::providers::SupervisorConfig::production(&runtime_dir),
+        |s| {
+            let uid =
+                std::fs::metadata(s).map_or(u32::MAX, |m| std::os::unix::fs::MetadataExt::uid(&m));
+            mgmt::providers::SupervisorConfig::bed(s, uid)
+        },
+    );
+    #[cfg(not(feature = "bed-probe-root"))]
+    let provider_cfg = mgmt::providers::SupervisorConfig::production(&runtime_dir);
+    let (provider_status, mut provider_supervisor) = mgmt::providers::Supervisor::start(
+        providers.hosts(mgmt::providers::INSTANCE),
+        provider_cfg,
+    );
+    let claim_host = claim_host.with_provider(provider_status);
     let (local, local_path) = match mgmt::local::bind(&runtime_dir) {
         Ok(l) => l,
         Err(e) => {
@@ -680,6 +700,10 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
                         );
                     }
                 }
+                // S1.18 slice 1: the provider supervisor ends off the runtime, sending SHUTDOWN on an open session
+                if let Some(sup) = provider_supervisor.take() {
+                    let _ = tokio::task::spawn_blocking(move || sup.stop()).await;
+                }
                 return stop(event, &notifier, watchdog);
             }
         }
@@ -765,6 +789,7 @@ pub(crate) fn preflight(
             instance_label: loaded.config.instance_id,
             topology_tags: loaded.config.topology,
             resources: loaded.config.resources,
+            providers: loaded.config.providers,
         },
         platform,
     ))
@@ -784,6 +809,8 @@ pub(crate) struct Binds {
     pub(crate) topology_tags: nv_stx_config::bootstrap::Topology,
     /// node.toml's `[resources]`, its absent keys at the parser's L0 defaults (SEAM-19 §3.10).
     pub(crate) resources: nv_stx_config::bootstrap::Resources,
+    /// node.toml's interim `[providers]` (S1.18 slice 1): which provider processes the agent supervises.
+    pub(crate) providers: nv_stx_config::bootstrap::Providers,
 }
 
 /// The watchdog's liveness probe: a no-op task spawned onto the runtime must report back within a quarter of the

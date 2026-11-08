@@ -36,7 +36,7 @@ use std::time::{Duration, Instant};
 use nv_stx_errors::err;
 use nv_stx_metadata::authority::{MAX_MUTATIONS, MdError};
 use nv_stx_metadata::error::MdCodecError;
-use nv_stx_metadata::key::{DomainClass, KEY_FORMAT_V1, read_header};
+use nv_stx_metadata::key::{DomainClass, FAMILY_OBJECT_GROUP, KEY_FORMAT_V1, read_header};
 use nv_stx_metadata::value::{ValueHeader, ValueProtection, decode_value, encode_value};
 use tikv_client::{CheckLevel, TimestampExt, TransactionOptions};
 
@@ -74,6 +74,10 @@ const NS_HEADER: usize = 34;
 /// The families a GET reads and a writer revokes: BucketRecord, PolicyStripe (stripes and mirrors), PolicyDocument,
 /// S3Credential, ObjectHead, ObjectVersion, ManifestPage, RecordDirectory, S3CredentialById, ProcessingState.
 const LEASED: [u8; 10] = [0x03, 0x05, 0x06, 0x08, 0x10, 0x11, 0x20, 0x22, 0x45, 0x81];
+/// D37 K1: the leased families that live inside an object's group (ObjectGroup `0xE7`): ObjectVersion, ManifestPage,
+/// RecordDirectory, ProcessingState. Their lease row is the group prefix `G` ‖ `0x1A` ‖ the logical family and its
+/// remainder, so it stays inside the object's group (and its shard).
+const LEASED_GROUPED: [u8; 4] = [0x11, 0x20, 0x22, 0x81];
 const PENDING_MAX: usize = 1_024;
 const DEAD_MAX: usize = 4_096;
 /// A GET's read log waits this long for that GET to be served, then is dropped.
@@ -91,21 +95,38 @@ const COMPACT_QUEUE_MAX: usize = 1_024;
 const ROW_VERSION: u8 = 1;
 const HOLDER_LEN: usize = 25;
 
-/// The lease row of `key`, or `None` when `key` is not a namespace key of a leased family.
+/// The lease row of `key`, or `None` when `key` is not a namespace key of a leased family. A grouped key's row is
+/// `G ‖ 0x1A ‖ remainder` ([`LEASED_GROUPED`]); any other key's is `header ‖ 0x1A ‖ family ‖ remainder`.
 #[must_use]
 pub fn lease_key(key: &[u8]) -> Option<Vec<u8>> {
-    if key.len() <= NS_HEADER
-        || key[0] != KEY_FORMAT_V1
-        || key[1] != DomainClass::Namespace.byte()
-        || !LEASED.contains(&key[NS_HEADER])
+    if key.len() <= NS_HEADER || key[0] != KEY_FORMAT_V1 || key[1] != DomainClass::Namespace.byte()
     {
         return None;
     }
+    let at = if key[NS_HEADER] == FAMILY_OBJECT_GROUP {
+        group_prefix_len(key, &LEASED_GROUPED)?
+    } else if LEASED.contains(&key[NS_HEADER]) {
+        NS_HEADER
+    } else {
+        return None;
+    };
     let mut k = Vec::with_capacity(key.len() + 1);
-    k.extend_from_slice(&key[..NS_HEADER]);
+    k.extend_from_slice(&key[..at]);
     k.push(FAMILY_READ_LEASE);
-    k.extend_from_slice(&key[NS_HEADER..]);
+    k.extend_from_slice(&key[at..]);
     Some(k)
+}
+
+/// The length of a grouped key's prefix `G` (header, `0xE7`, `bucket_id`, `esc(key)`) when its logical family is one
+/// of `families`; `None` for anything else, a malformed key included. The codec parses the key (SEAM-03 INV-MD-06).
+fn group_prefix_len(key: &[u8], families: &[u8]) -> Option<usize> {
+    let (h, mut r) = read_header(key).ok()?;
+    if h.family != FAMILY_OBJECT_GROUP || !families.contains(&h.record_family) {
+        return None;
+    }
+    r.id().ok()?;
+    r.esc().ok()?;
+    key.len().checked_sub(r.remaining().len())
 }
 
 /// One holder of a lease row: a storage process's token for the row, and whether a writer revoked it.
@@ -145,7 +166,8 @@ pub fn bed_is_lease_row(key: &[u8]) -> bool {
     key.len() > NS_HEADER + 1
         && key[0] == KEY_FORMAT_V1
         && key[1] == DomainClass::Namespace.byte()
-        && key[NS_HEADER] == FAMILY_READ_LEASE
+        && (key[NS_HEADER] == FAMILY_READ_LEASE
+            || group_prefix_len(key, &[FAMILY_READ_LEASE]).is_some())
 }
 
 /// Bed tooling only (`examples/bed-lease-dump`): the holders `(node, token, revoked)` of a stored lease row, through
@@ -174,7 +196,8 @@ pub(crate) fn encode_row(row_key: &[u8], holders: &[Holder]) -> Result<Vec<u8>, 
     };
     let header = ValueHeader {
         domain: kh.domain,
-        family: kh.family,
+        // a grouped row's value carries the logical family 0x1A, not the group's 0xE7 (K-6, INV-MD-38)
+        family: kh.record_family,
         protection: ValueProtection::None,
         schema_id: READ_LEASE_SCHEMA_ID,
         schema_version: 1,

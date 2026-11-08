@@ -1307,6 +1307,60 @@ fn an_abandoned_stream_runs_on_end_at_storages_terminal_frame_and_drops_it_if_no
     );
 }
 
+/// #42 fix (c) (XO ruling, 8 November 2026): a declined relay GET ends the lb's half at `Accepted` (an EVENT with
+/// END_STREAM, queued) while storage's half is still open, and keeps its slots to storage's terminal frame:
+/// - ALLOW: storage receives that end of the lb's half, and a GET aborted after it still takes MED-1's path: the drain
+///   runs `on_end` (the slots back to the pool) at storage's terminal RESPONSE.
+/// - DENY: `on_end` has not run while storage's half is open, though the lb's half has ended (the script holds its
+///   answer until the test has looked).
+#[test]
+fn an_early_end_of_the_lbs_half_still_returns_the_slots_only_at_storages_terminal_frame() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let ran = Arc::new(AtomicBool::new(false));
+    let (c, storage) = case("early-end");
+    let (release, held_answer) = std::sync::mpsc::channel();
+    let mut script = Script::meta(
+        &storage,
+        vec![Answer::Golden("meta-response-credential-answer")],
+    );
+    script.release = Some(held_answer);
+    let ((before, after), _, r) =
+        with_streams(&c, storage, script, async |client: streams::Client| {
+            let mut s = client.open(lookup_envelope(1), false).await.expect("open");
+            // the declined GET's end of the lb's half, as `read_stream` queues it at `Accepted`
+            let sent = s
+                .queue_event(Zeroizing::new(vec![0xD0, 0x01]), true)
+                .await
+                .expect("queued");
+            sent.sent().await.expect("sent");
+            let r = Arc::clone(&ran);
+            s.abandon_then(Zeroizing::new(vec![0x08, 0x01]), move || {
+                r.store(true, Ordering::SeqCst)
+            });
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let before = ran.load(Ordering::SeqCst);
+            release.send(()).expect("release the answer");
+            for _ in 0..400 {
+                if ran.load(Ordering::SeqCst) {
+                    return (before, true);
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            (before, false)
+        });
+    assert!(
+        !before,
+        "DENY: the slots stay the stream's while storage's half is open"
+    );
+    assert!(after, "ALLOW: on_end ran at storage's terminal RESPONSE");
+    assert_eq!(
+        r.lb_events,
+        vec![(vec![0xD0, 0x01], true)],
+        "storage received the lb's early end of its half"
+    );
+}
+
 /// (SEAM-08 0.14 revision 2, §3.28 "Frame budget") A structurally valid PUT `Dispatch` envelope: SEAM-08's golden
 /// `dispatch-guards-32-max-bytes` case (`tools/fixture-ref/nvrpc_exec.py`, an oracle the lb's code did not write),
 /// decoded and re-encoded with nv-stx-rpc's prost mirror, with `op` at its 16,384-byte SEAM-07 carriage bound (the
@@ -1673,9 +1727,10 @@ fn a_stream_frame_is_wiped_once_dropped_unless_its_consumer_took_it_as_payload()
         .expect("the buffer went back");
     assert_eq!(
         (back.as_ptr(), back.len()),
-        (at, 0),
-        "its own buffer, empty"
+        (at, secret.len()),
+        "its own buffer, holding its frame's length of zeroes until `take` empties it"
     );
+    assert!(back.iter().all(|&b| b == 0));
     let mut body = streams::Body::pooled(pooled(&secret), HEADER_LEN, std::sync::Arc::clone(&pool));
     body.payload();
     drop(body);
@@ -1781,4 +1836,73 @@ fn a_pooled_payload_frame_is_wiped_before_another_stream_can_reuse_its_buffer() 
     let q = recv_frame(&lb, &pool, b.len(), POOL_BUF).expect("recv");
     assert_eq!(q.as_ptr(), at, "B is handed A's buffer");
     assert_eq!(&q[..], &b[..], "B reads exactly its own bytes");
+}
+
+#[test]
+fn a_fill_refused_part_way_leaves_no_byte_of_any_earlier_stream_in_the_pooled_buffer() {
+    // Rule (SEAM-09 INV-TR-05; the XO's order of 8 November 2026 for the 1 MiB win-back): a fill that does not complete
+    // (here a packet over the session's bound, which the kernel still copies into the buffer as far as it fits) leaves
+    // no byte of the stream that used the buffer before, and none of its own, for the next one. DENY: after A's payload
+    // frame and C's refused fill, the buffer the pool keeps is all zero over every byte C wrote (`GIVEN`, the real
+    // `give`'s copy), and A's bytes beyond C's are zero too. ALLOW: B, shorter than both, then reads exactly its bytes
+    let (lb, st) = pair("poolabort");
+    let pool = Arc::new(RecvPool::new());
+    let a = vec![0xA1u8; 20_000];
+    st.send(&a).expect("send");
+    let mut p = recv_frame(&lb, &pool, a.len(), POOL_BUF).expect("recv");
+    let at = p.as_ptr();
+    let mut body = streams::Body::pooled(std::mem::take(&mut *p), HEADER_LEN, Arc::clone(&pool));
+    body.payload();
+    drop(body);
+    let kept = GIVEN
+        .with(|g| g.borrow_mut().take())
+        .expect("A's buffer kept");
+    assert!(kept.iter().all(|&x| x == 0), "A's payload kept for reuse");
+    // C: a 30,000-byte packet over a 4 KiB bound, received into A's buffer and refused part-way
+    let c = vec![0xC3u8; 30_000];
+    st.send(&c).expect("send");
+    assert!(matches!(
+        recv_frame(&lb, &pool, POOL_MIN, POOL_MIN),
+        Err(SeqpacketError::Truncated { len }) if len == c.len()
+    ));
+    let kept = GIVEN
+        .with(|g| g.borrow_mut().take())
+        .expect("C's buffer kept");
+    assert_eq!(kept.len(), c.len(), "the bytes C's fill wrote");
+    assert!(
+        kept.iter().all(|&x| x == 0),
+        "a refused fill's bytes are kept for the next stream"
+    );
+    let b = vec![0x5Bu8; POOL_MIN];
+    st.send(&b).expect("send");
+    let q = recv_frame(&lb, &pool, b.len(), POOL_BUF).expect("recv");
+    assert_eq!(q.as_ptr(), at, "B is handed the same buffer");
+    assert_eq!(&q[..], &b[..], "B reads exactly its own bytes");
+}
+
+#[test]
+fn a_released_buffer_reads_all_zero_through_the_pool_before_reuse() {
+    // Rule (SEAM-09 INV-TR-05; the XO's order of 8 November 2026): the clear must not be optimised away. `GIVEN` is a
+    // copy `give` takes after the clear, so it would show zeroes even if the compiler dropped stores it could prove the
+    // pool never reads back; this reads the pool's own kept buffer in place instead, and `cargo test --release` runs
+    // it with the optimiser on. DENY: every byte the stream wrote reads zero in the memory the pool hands out next.
+    // ALLOW: the pool keeps that very buffer, and `take` hands it out empty with its capacity
+    let pool = RecvPool::new();
+    let mut v = Vec::with_capacity(POOL_BUF);
+    v.extend(std::iter::repeat_n(0xE7u8, POOL_BUF));
+    let at = v.as_ptr();
+    pool.give(v);
+    let kept = pool.kept().expect("the pool keeps the buffer");
+    assert_eq!(kept.len(), POOL_BUF, "every byte the stream wrote");
+    assert!(
+        kept.iter().all(|&x| x == 0),
+        "the pool's own memory is zero before the buffer is reused"
+    );
+    let again = pool.take(POOL_MIN);
+    assert_eq!(
+        (again.as_ptr(), again.len()),
+        (at, 0),
+        "the same buffer, handed out empty"
+    );
+    assert!(again.capacity() >= POOL_BUF);
 }

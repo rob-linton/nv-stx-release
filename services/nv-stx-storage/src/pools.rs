@@ -32,7 +32,7 @@ use nv_stx_encoded_store::pool::{
 use nv_stx_encoded_store::store::{EncodedStore, PfError};
 use nv_stx_errors::{ErrorCode, NvStxError};
 use nv_stx_kernel::ids::{self, Storage};
-use nv_stx_kernel::resources::buffers::{HostPool, PoolConfig};
+use nv_stx_kernel::resources::buffers::{HostPool, PoolConfig, Reuse};
 use nv_stx_object_io::pipeline::engine::EngineLimits;
 use nv_stx_object_io::pipeline::get::{GetEngine, SnapshotSource};
 use nv_stx_object_io::pipeline::read::ReadConfig;
@@ -661,7 +661,9 @@ impl<M: SnapshotSource + Send + Sync + 'static, P: EncodedStore + Send + Sync + 
         let (Some(meta), Some(store)) = (self.meta.take(), pools.pop()) else {
             return keep_pools(pools);
         };
-        let slots = match HostPool::new(self.slots) {
+        // SEAM-09 INV-TR-05: the GET pool alone skips the release wipe for a verified lease and keeps its bytes for the
+        // same tenant and namespace (the operator's q46 ruling "Allow same-namespace"); every other hand-over is zeroed
+        let slots = match HostPool::with_reuse(self.slots, Reuse::SameNamespace) {
             Ok(p) => p,
             Err(e) => {
                 tracing::error!(err.code = "ERR_INTERNAL", error = ?e, "storage: the GET lease pool cannot be allocated; the role reads engine_stage_no_worker");

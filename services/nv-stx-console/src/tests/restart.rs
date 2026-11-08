@@ -27,8 +27,8 @@ use super::{PASSWORD, login};
 use crate::store::ConsoleStore;
 use crate::store::tests::scratch;
 use crate::{
-    LEAF_CERT_FILE, RENEW_MARGIN_S, REUSE_MARGIN_S, TLS_CERT_FILE, init, pin, prepare,
-    prepare_serving,
+    ANCHOR_META_FILE, LEAF_CERT_FILE, RENEW_MARGIN_S, REUSE_MARGIN_S, TLS_CERT_FILE, init, pin,
+    prepare, prepare_serving,
 };
 
 /// The name the card reaches the console by (`serve --name`), as in the real-console e2e test.
@@ -221,6 +221,32 @@ fn pin_warns_exactly_when_the_next_serve_changes_the_pin() {
         (kept.clone(), true),
         "the next serve kept it"
     );
+
+    // DENY (nv-stx7): the record of the anchor's notAfter, from its issuer, says it ends within a leaf lifetime; and a
+    // record naming another certificate's hash is no record. Each warns, and the next serve issues a new anchor
+    let anchor = std::fs::read(d.join(TLS_CERT_FILE)).unwrap();
+    let meta = std::fs::read_to_string(d.join(ANCHOR_META_FILE)).unwrap();
+    let (n, h) = meta.trim_end().split_once(' ').unwrap();
+    assert_eq!(h, hex(&sha256(&anchor)), "the record names the anchor");
+    assert!(n.parse::<u64>().unwrap() > crate::now_unix().0 + 3_000 * 86_400);
+    let ending = crate::now_unix().0 + MGMT_LEAF_LIFETIME_S - 60;
+    for record in [
+        format!("{ending} {h}\n"),
+        format!("{n} {}\n", hex(&[0u8; 32])),
+    ] {
+        std::fs::write(d.join(ANCHOR_META_FILE), record).unwrap();
+        let (warned, reused) = pin(&d).unwrap();
+        assert_eq!(warned, kept);
+        assert!(!reused, "an ending or unrecorded anchor warns");
+        serve_once(&d);
+        let (now_pin, reused) = pin(&d).unwrap();
+        assert_ne!(now_pin, kept, "the warned pin did change");
+        assert!(reused);
+        // put the original anchor back for the next case
+        std::fs::write(d.join(TLS_CERT_FILE), &anchor).unwrap();
+        std::fs::write(d.join(ANCHOR_META_FILE), &meta).unwrap();
+        assert_eq!(pin(&d).unwrap(), (kept.clone(), true));
+    }
 
     // DENY (the migration): an earlier console's self-signed leaf over its `console.api` key, in the pinned file, is
     // not the anchor: `pin` warns and the next serve issues the anchor once

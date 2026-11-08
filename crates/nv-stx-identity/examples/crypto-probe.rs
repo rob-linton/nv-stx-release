@@ -838,12 +838,17 @@ mod task3 {
 
     /// T3.5: a test client with early data and resumption on gets a ticket from the non-KMS ticket server, then
     /// reaches the KMS server under the same name, offering 0-RTT with that ticket. The KMS server must accept no
-    /// early data and must not resume; the full handshake still passes.
+    /// early data and must not resume; the full handshake still passes. A run that never offered 0-RTT proves nothing
+    /// about refusing it, so it fails (XO, 8 Nov 2026: #994's early-data half was missed that way).
     pub(crate) fn early_data_foreign(port: u16, ticket: u16) -> R<(Vec<String>, bool)> {
         let cfg = Arc::new(client_config(&test_pki(PKI_LABEL)?, Mode::EarlyData)?);
         let (a, _) = connect_once(ticket, &cfg, false)?;
         let (b, early) = connect_once(port, &cfg, true)?;
-        let ok = pass(&a) && pass(&b) && !early && b.contains("\"resumed\":false");
+        let ok = pass(&a)
+            && pass(&b)
+            && b.contains("\"early_data_offered\":true")
+            && !early
+            && b.contains("\"resumed\":false");
         Ok((vec![a, b], ok))
     }
 
@@ -1288,6 +1293,29 @@ mod task3_tests {
         assert!(
             accepted && control.contains("\"resumed\":true"),
             "{control}"
+        );
+    }
+
+    /// T3.5's verdict fails when 0-RTT was never offered: with the KMS server in the ticket server's place the client
+    /// holds no ticket, offers nothing, and every handshake passes, yet the expectation is not met.
+    #[test]
+    fn task3_early_data_never_offered_is_not_a_pass() {
+        let (tp, th) = server(1);
+        let (port, h) = server(1);
+        let (lines, ok) = early_data_foreign(port, tp).expect("run");
+        th.join().expect("join");
+        h.join().expect("join");
+        assert!(
+            lines.iter().all(|l| l.contains("\"outcome\":\"pass\"")),
+            "{lines:?}"
+        );
+        assert!(
+            lines[1].contains("\"early_data_offered\":false"),
+            "{lines:?}"
+        );
+        assert!(
+            !ok,
+            "a run that never offered 0-RTT must not pass: {lines:?}"
         );
     }
 

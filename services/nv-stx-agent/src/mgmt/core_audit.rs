@@ -6,7 +6,7 @@
 //!
 //! - Stream and target: `Node(<this node>)`, J1 (SEAM-18 §3.7); source: the agent on this node.
 //! - Actor: System `nv-stxctl core enable` (the operator's command, a direct systemd start, SEAM-19 §3.5); claim class
-//!   RuntimeObserved; action 1 = `core.enable` (the kind's owner seam, SEAM-19).
+//!   RuntimeObserved; action 22 = `core.enable` ([`ACTION_CORE_ENABLE`]).
 //! - The event ID is drawn from the OS CSPRNG (`[mint.kinds]` grants the agent 0x00A3); a failed draw writes nothing.
 
 use std::fmt;
@@ -23,8 +23,9 @@ use nv_stx_types::id::AuditEventId;
 use crate::journal::store::AUDIT_RECORD;
 use crate::mgmt::listener::OsEntropy;
 
-/// `action` of a `dep.core.enabled` event: `core.enable` (SEAM-19).
-pub(crate) const ACTION_CORE_ENABLE: u32 = 1;
+/// `action` of a `dep.core.enabled` event: `core.enable`, MGT audit_code 22 (nv-stx3 ruling, 8 November 2026; it was
+/// 1, which is MGT's `unrouted`).
+pub(crate) const ACTION_CORE_ENABLE: u32 = 22;
 /// The System actor's `service`.
 pub(crate) const ACTOR: &str = "nv-stxctl core enable";
 /// The source's `service`, the agent's `svc`.
@@ -114,4 +115,63 @@ pub(crate) fn record(
     let version = u16::try_from(SCHEMA_VERSION)
         .map_err(|_| CoreAuditError::Codec(AuditCodecError::Invalid("schema_version")))?;
     Ok((AUDIT_RECORD, version, bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ACTION_CORE_ENABLE;
+
+    /// `core.enable` is MGT audit_code 22 (nv-stx3 ruling, 8 November 2026): it was 1, MGT's `unrouted`. No other
+    /// `ACTION_*` the agent defines (session, claim, console, package, admin/devmode, trust) may share 22, and the
+    /// collected set has no duplicate, so a later const that reuses a code fails here.
+    #[test]
+    fn the_core_enable_action_is_22_and_no_other_agent_action_is() {
+        assert_eq!(ACTION_CORE_ENABLE, 22);
+        let others: [(&str, u32); 11] = [
+            (
+                "session.create",
+                crate::mgmt::session_audit::ACTION_SESSION_CREATE,
+            ),
+            (
+                "session.delete_current",
+                crate::mgmt::session_audit::ACTION_SESSION_DELETE_CURRENT,
+            ),
+            (
+                "local.node.claim",
+                crate::mgmt::claim_audit::ACTION_LOCAL_NODE_CLAIM,
+            ),
+            (
+                "local.node.claim.info",
+                crate::mgmt::claim_audit::ACTION_LOCAL_NODE_CLAIM_INFO,
+            ),
+            (
+                "console.bindings.create",
+                crate::mgmt::console_audit::ACTION_CONSOLE_BINDINGS_CREATE,
+            ),
+            (
+                "package.upload",
+                crate::mgmt::package_audit::ACTION_PACKAGE_UPLOAD,
+            ),
+            ("unrouted", crate::devmode::audit::ACTION_UNROUTED),
+            ("development.enable", crate::devmode::audit::ACTION_ENABLE),
+            ("development.disable", crate::devmode::audit::ACTION_DISABLE),
+            (
+                "trust.update",
+                crate::mgmt::trust_record::ACTION_TRUST_UPDATE,
+            ),
+            (
+                "trust.reprovision",
+                crate::mgmt::trust_record::ACTION_TRUST_REPROVISION,
+            ),
+        ];
+        for (name, code) in others {
+            assert_ne!(code, ACTION_CORE_ENABLE, "{name} collides with core.enable");
+        }
+        let mut codes: Vec<u32> = others.iter().map(|(_, c)| *c).collect();
+        codes.push(ACTION_CORE_ENABLE);
+        codes.sort_unstable();
+        let n = codes.len();
+        codes.dedup();
+        assert_eq!(codes.len(), n, "two agent actions share a code: {others:?}");
+    }
 }

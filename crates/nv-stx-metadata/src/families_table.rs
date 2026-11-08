@@ -29,6 +29,7 @@ pub(crate) static FAMILIES: &[Family] = &[
     f!(Domain::Namespace, 0x17, "DerivedArtifact", Plain, false, [("bucket_id", Id), ("key", Esc), ("generation", Id), ("artifact_id", Id)]),
     f!(Domain::Namespace, 0x18, "WriterLockStateIndex", Plain, false, [("state", U8), ("bucket_id", Id), ("key", Esc)]),
     f!(Domain::Namespace, 0x19, "ObjectVersionOrder", Plain, false, [("bucket_id", Id), ("key", Esc), ("version_seq", InvU64)]),
+    f!(Domain::Namespace, 0x1A, "ReadLease", ReadLease, false, [("family", U8)]),
     f!(Domain::Namespace, 0x20, "ManifestPage", Plain, false, [("manifest_id", Id), ("page", U32)]),
     f!(Domain::Namespace, 0x21, "FingerprintIndex", Plain, true, [("security_domain", Id), ("digest", Digest), ("encoding_version", U16)]),
     f!(Domain::Namespace, 0x22, "RecordDirectory", Plain, false, [("record_id", Id)]),

@@ -127,6 +127,11 @@ crates = [
   "webpki-root-certs", "jni", "jni-macros", "jni-sys", "jni-sys-macros", "simd_cesu8", "simdutf8", "combine",
   "rustc_version", "walkdir", "same-file", "core-foundation", "security-framework", "security-framework-sys",
   "schannel", "winapi-util",
+  # SEAM-16 OD-EXT-36 (a) (the XO's ruling (i), 8 November 2026): listenfd 1.0.2, the systemd socket-activation
+  # adoption of nv-stx-provider-sdk's `activation::listener` (its own `unsafe` from_raw_fd; the SDK stays
+  # forbid(unsafe_code)); confined below. Its cfg(windows) side, winapi 0.3.9 with winapi-{i686,x86_64}-pc-windows-gnu
+  # (and uuid, already [tool]), is lockfile-only: built for no nv-stx target, linked into no artifact
+  "listenfd", "winapi", "winapi-i686-pc-windows-gnu", "winapi-x86_64-pc-windows-gnu",
   # tracing and loom entries pulled in by the stack's optional/cfg(loom) dependencies (lockfile resolution);
   # since WP-M0-09 task 1 part B3b loom 0.7.2 is also a dev-dependency of nv-stx-nvidia (SEAM-10 lifecycle models),
   # never a normal dependency. tracing-subscriber 0.3.23 is also a direct, optional dependency of nv-stx-lb and
@@ -221,6 +226,9 @@ crates = [
 crates = ["anyhow", "aws-lc-rs", "aws-lc-sys", "getrandom", "libc", "proc-macro2", "quote", "rustix", "serde",
           "serde_core", "serde_json", "zmij",
           # WP-M0-10 task 1 (rustls, thiserror: rustc cfg probes; the rest lockfile-only or test-only, see above)
+          # SEAM-16 OD-EXT-36 (a): winapi and its two import-library crates (cfg(windows) only, lockfile-only on our
+          # targets; their build.rs emits link-search paths for the Windows GNU targets only)
+          "winapi", "winapi-i686-pc-windows-gnu", "winapi-x86_64-pc-windows-gnu",
           "rustls", "thiserror", "num-traits", "oid-registry", "ring", "windows_aarch64_gnullvm", "windows_aarch64_msvc",
           "windows_i686_gnu", "windows_i686_gnullvm", "windows_i686_msvc", "windows_x86_64_gnu",
           "windows_x86_64_gnullvm", "windows_x86_64_msvc",
@@ -350,6 +358,9 @@ nv-stx-peer-seal = ["nv-stx-net"]
 # WP-M0-18 task 7 (SEAM-25 §3.5): arbitrary precision is rating-only; nv-stx-billing, which every data-path binary
 # links, never names it. SEAM-17's ExactDecimal (OD-MGT-25) adds nv-stx-mgmt-api here in its own change.
 num-bigint    = ["nv-stx-cp-023-admin"]
+# SEAM-16 OD-EXT-36 (a): systemd socket activation is adopted in one place, the provider SDK's `activation` module,
+# behind its own safe checks (LISTEN_PID, one fd named by LISTEN_FDNAMES, a listening AF_UNIX SOCK_STREAM)
+listenfd      = ["nv-stx-provider-sdk"]
 rcgen         = { normal = ["nv-stx-identity"], dev = ["nv-stx-cp-019-tikv-metadata", "nv-stx-cp-020-rack-telemetry", "nv-stx-scenarios"] }
 # The bed's stderr log (XO ruling, 6 November 2026): only the two service binaries install a subscriber, in bed builds
 # only (lb `bed-file-identity`, storage `bed-config-source`); libraries never do (SEAM-18 §3.3). loom still brings it

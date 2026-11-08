@@ -300,3 +300,169 @@ fn ct_tr_57_a_narrowed_lease_holds_its_slot_until_dropped() {
     assert!(free_window(&p, i).iter().all(|b| *b == 0));
     assert!(grant(&p, 2, 2).is_ok());
 }
+
+// ---- q46 "Allow same-namespace" (operator, 8 Nov 2026): Reuse::SameNamespace, the storage GET pool's rule ----
+
+fn reuse_pool(slots: u32, slot_bytes: u64) -> HostPool {
+    HostPool::with_reuse(
+        PoolConfig {
+            slots,
+            slot_bytes,
+            align: 64,
+        },
+        Reuse::SameNamespace,
+    )
+    .unwrap()
+}
+
+/// A verified lease of namespace `n` holding `rec`, as a GET read leaves it.
+fn verified(p: &HostPool, n: u8, r: u8, rec: &[u8]) -> VerifiedLease {
+    let mut l = grant(p, n, r).unwrap();
+    l.write(rec).unwrap();
+    l.into_verified(&facts(rec.len() as u64), &whole(rec))
+        .unwrap()
+}
+
+/// q46 ALLOW, INV-TR-05. A verified release keeps its bytes (no wipe), the same namespace's next grant is relabelled
+/// (a higher owner_gen) and starts with an empty view, and it reads back exactly its own record.
+#[test]
+fn q46_same_namespace_reuse_skips_the_wipe_and_reads_back_its_own_bytes() {
+    let p = reuse_pool(1, 8192);
+    let first = record(5000);
+    let v = verified(&p, 1, 1, &first);
+    let (i, gen1) = (v.index(), v.buf().slot().owner_gen().get());
+    drop(v);
+    assert_eq!(
+        &free_window(&p, i)[..5000],
+        &first[..],
+        "a verified release in a SameNamespace pool is not wiped"
+    );
+    let mut l = grant(&p, 1, 2).unwrap();
+    assert_eq!(l.index(), i);
+    assert!(l.buf().slot().owner_gen().get() > gen1, "still relabelled");
+    assert_eq!(l.view(), &[] as &[u8], "a fresh grant shows nothing");
+    let second: Vec<u8> = (0..5000).map(|i| (i * 7 + 3) as u8).collect();
+    l.write(&second).unwrap();
+    let v = l.into_verified(&facts(5000), &whole(&second)).unwrap();
+    assert_eq!(v.view(), &second[..]);
+}
+
+/// q46 DENY 1 (cross-namespace hand-over), INV-TR-05. Namespace A's kept bytes are zeroed when the slot is granted to
+/// namespace B: B's whole window is zero before it writes, and after a shorter write B's slot holds no A byte. The same
+/// holds for another tenant with the same namespace bytes.
+#[test]
+fn q46_deny_a_cross_namespace_grant_zeroes_the_kept_bytes() {
+    let p = reuse_pool(1, 8192);
+    let a = record(5000);
+    drop(verified(&p, 1, 1, &a));
+    let mut b = grant(&p, 2, 2).unwrap();
+    assert!(
+        b.core.window().iter().all(|x| *x == 0),
+        "an A byte reached namespace B's grant"
+    );
+    b.write(b"namespace-B").unwrap();
+    assert_eq!(b.view(), b"namespace-B");
+    let i = b.index();
+    b.release();
+    assert!(
+        free_window(&p, i).iter().all(|x| *x == 0),
+        "B never verified: wiped"
+    );
+
+    // another tenant, same namespace bytes: also a different owner
+    drop(verified(&p, 1, 1, &a));
+    let other_tenant = p
+        .grant_scope(
+            |g| OwnerScope {
+                tenant: TenantId::from_bytes([9; 16]).unwrap(),
+                ..scope(1, 3, g)
+            },
+            None,
+        )
+        .unwrap();
+    assert!(
+        other_tenant.core.window().iter().all(|x| *x == 0),
+        "an A byte reached another tenant"
+    );
+}
+
+/// q46 DENY 2 (a read never sees another owner's bytes; a short read), INV-TR-05. A same-namespace owner that inherits
+/// a longer record and reads short sees only its own `len` bytes, and the verifier refuses it; its release (it never
+/// verified) zeroes the inherited bytes too, so the next same-namespace grant inherits nothing.
+#[test]
+fn q46_deny_a_short_same_namespace_read_sees_only_its_bytes_and_is_wiped() {
+    let p = reuse_pool(1, 8192);
+    let first = record(6000);
+    drop(verified(&p, 1, 1, &first));
+    let mut l = grant(&p, 1, 2).unwrap();
+    // a provider reads into 6000 bytes of spare but only 100 arrive (a short pread)
+    let region = l.spare(6000).unwrap();
+    region[..100].fill(0x5A);
+    l.commit(100).unwrap();
+    assert_eq!(
+        l.view(),
+        &[0x5A; 100][..],
+        "the view is exactly the owner's bytes"
+    );
+    let (back, e) = l.into_verified(&facts(6000), &whole(&first)).err().unwrap();
+    assert!(matches!(e, VerifyError::Length { .. }), "{e:?}");
+    let i = back.index();
+    back.release();
+    assert!(
+        free_window(&p, i).iter().all(|x| *x == 0),
+        "a refused lease's inherited bytes survived its release"
+    );
+    let next = grant(&p, 1, 3).unwrap();
+    assert!(next.core.window().iter().all(|x| *x == 0));
+}
+
+/// q46 DENY 3 (failed, uncertain or quarantined state), INV-TR-05. Within one namespace: a lease that fails
+/// verification, and a lease dropped before it ever verified (a cancel, an error mid-read: an uncertain state), both
+/// zero every byte they wrote or inherited before the slot's next grant.
+#[test]
+fn q46_deny_failed_and_uncertain_releases_wipe_even_within_a_namespace() {
+    let p = reuse_pool(1, 8192);
+    let rec = record(5000);
+    // a failed verify (one flipped byte)
+    drop(verified(&p, 1, 1, &rec));
+    let mut bad = rec.clone();
+    bad[100] ^= 1;
+    let mut l = grant(&p, 1, 2).unwrap();
+    l.write(&bad).unwrap();
+    let (back, e) = l.into_verified(&facts(5000), &whole(&rec)).err().unwrap();
+    assert!(matches!(e, VerifyError::Crc { .. }), "{e:?}");
+    let i = back.index();
+    back.release();
+    assert!(
+        free_window(&p, i).iter().all(|x| *x == 0),
+        "failed verify: wiped"
+    );
+
+    // a lease that verified but whose record then failed a further check: discarded, so wiped
+    let v = verified(&p, 1, 5, &rec);
+    v.discard();
+    assert!(
+        free_window(&p, i).iter().all(|x| *x == 0),
+        "a discarded verified lease kept its bytes"
+    );
+
+    // an uncertain release: written (even shorter than the kept record), never verified, dropped
+    drop(verified(&p, 1, 3, &rec));
+    let mut l = grant(&p, 1, 4).unwrap();
+    l.write(&[1; 10]).unwrap();
+    drop(l);
+    assert!(
+        free_window(&p, i).iter().all(|x| *x == 0),
+        "an uncertain release left kept bytes behind"
+    );
+}
+
+/// PRESERVE: a default pool (every pool but the storage GET pool) still wipes a verified release.
+#[test]
+fn q46_a_wipe_on_release_pool_still_wipes_a_verified_release() {
+    let p = pool(1, 8192);
+    let v = verified(&p, 1, 1, &record(5000));
+    let i = v.index();
+    drop(v);
+    assert!(free_window(&p, i).iter().all(|x| *x == 0));
+}

@@ -212,9 +212,13 @@ impl IdEntropy for OsEntropy {
 /// A fresh `rq_` request ID (SEAM-02 0x0016, the kind `[mint.kernel-kinds]` grants the agent), or `None` if the
 /// CSPRNG fails, in which case nothing is rendered.
 pub(crate) fn request_id() -> Option<String> {
-    ids::mint::<Agent, RequestKind>(&mut OsEntropy(SystemRandom::new()))
-        .ok()
-        .map(|id| id.to_text())
+    mint_request_id().map(|id| id.to_text())
+}
+
+/// [`request_id`] as the typed ID, for a route that also writes it into its batch's audit record (field 12), so the
+/// answer and the record carry the same 16 bytes.
+pub(crate) fn mint_request_id() -> Option<nv_stx_types::id::RequestId> {
+    ids::mint::<Agent, RequestKind>(&mut OsEntropy(SystemRandom::new())).ok()
 }
 
 #[cfg(test)]

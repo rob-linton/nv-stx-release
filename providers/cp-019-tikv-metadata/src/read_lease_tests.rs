@@ -189,6 +189,71 @@ fn b1_lease_keys_cover_only_leased_namespace_families() {
     assert!(lease_key(&admin).is_none());
 }
 
+/// A grouped key (D37 K1, ObjectGroup `0xE7`) of `family` for object `b"a\x00/b"` (an escaped byte inside), with
+/// `rest` after the logical family byte.
+fn grouped(family: u8, rest: &[u8]) -> Vec<u8> {
+    let mut k = nv_stx_metadata::key::KeyBuf::object_group(
+        &[0x11; 16],
+        &[0x22; 16],
+        &[0x5A; 16],
+        b"a\x00/b",
+        family,
+    )
+    .expect("grouped key")
+    .finish()
+    .expect("bounded");
+    k.extend_from_slice(rest);
+    k
+}
+
+#[test]
+fn k1_grouped_lease_rows_stay_in_the_group_and_decode_as_rows() {
+    // ALLOW: a grouped version is leased, its row is G ‖ 0x1A ‖ 0x11 ‖ generation, inside the object's group
+    let v = grouped(0x11, &[0x5B; 16]);
+    let g = v.len() - 17; // the prefix G: header, 0xE7, bucket_id, esc(key)
+    let row = lease_key(&v).expect("a grouped version is leased");
+    assert_eq!(&row[..g], &v[..g]);
+    assert_eq!(row[g], FAMILY_READ_LEASE);
+    assert_eq!(&row[g + 1..], &v[g..]);
+    // the other grouped families a GET reads are leased too: page, directory, release row
+    for f in [0x20, 0x22, 0x81] {
+        assert!(lease_key(&grouped(f, &[0x5C; 16])).is_some(), "0x{f:02X}");
+    }
+    // DENY: grouped families no GET reads take no lease (writer lock, publication marker, version order), a grouped
+    // lease row never takes a lease of its own, and a malformed group (an unterminated esc) takes none
+    for f in [0x12, 0x16, 0x19] {
+        assert!(lease_key(&grouped(f, &[0x5C; 8])).is_none(), "0x{f:02X}");
+    }
+    assert!(lease_key(&row).is_none());
+    assert!(lease_key(&v[..NS_HEADER + 18]).is_none());
+    // the bed dump tool reads grouped rows as lease rows, and nothing else in the group
+    #[cfg(feature = "bed-config-source")]
+    {
+        assert!(bed_is_lease_row(&row) && bed_is_lease_row(&lrow()));
+        assert!(!bed_is_lease_row(&v));
+    }
+    // the row's value carries the §3.5 header with the logical family 0x1A and decodes as a row; bound to its key
+    let value = encode_row(&row, &[live(A, 3)]).expect("encodes");
+    let (kh, _) = read_header(&row).expect("key");
+    assert_eq!((kh.family, kh.record_family), (0xE7, FAMILY_READ_LEASE));
+    assert_eq!(
+        decode_value(&kh, &value, &[]).expect("§3.5").header.family,
+        FAMILY_READ_LEASE
+    );
+    assert_eq!(decode_row(&row, &value), Some(vec![live(A, 3)]));
+    // the value is bound to its namespace (as an ungrouped row's is): under another namespace's row it does not decode
+    let mut other = row.clone();
+    other[18] ^= 0xFF;
+    assert!(decode_row(&other, &value).is_none());
+    // DENY (paired with b1_deny_a_malformed_row_waits): a malformed grouped row makes its writer wait
+    let rr = revoke_row(&row, Some(&b"\x09garbage"[..]), Some(A));
+    assert!(rr.wait && rr.value.is_none());
+    // a revoke rewrites the grouped row, still decodable, with the foreign holder kept and revoked
+    let rr = revoke_row(&row, Some(&value), Some(B));
+    assert!(rr.wait);
+    assert!(!holds(&row, rr.value.as_deref(), A, 3));
+}
+
 #[test]
 fn b1_lease_rows_carry_the_md_value_header() {
     // nv-stx5 (SEAM-03 §3.5, INV-MD-38): the standard header, so a family walk never meets headerless bytes

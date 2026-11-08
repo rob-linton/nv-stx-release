@@ -596,9 +596,53 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
     let bearer = format!("Bearer {}", login(&h, "admin"));
     let mut ops: Vec<(String, String)> = Vec::new();
     let mut reserved: Vec<(String, String)> = Vec::new();
+    // a LocalOnly row is served on agent.mgmt.local only: the network document has no path for it, so its statuses
+    // come from the route registry's row (its `openapi.success` and `openapi.problems`)
+    let registry: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../../schemas/openapi/route-registry.v1.json"
+    ))
+    .unwrap();
+    let mut local_only: std::collections::BTreeMap<(String, String), Vec<u16>> =
+        std::collections::BTreeMap::new();
+    let documented_ops: Vec<&str> = doc["paths"]
+        .as_object()
+        .unwrap()
+        .values()
+        .flat_map(|item| item.as_object().unwrap().values())
+        .filter_map(|op| op["operationId"].as_str())
+        .collect();
     for r in nv_stx_mgmt_api::ROUTES {
         let (method, path) = (r.method.as_str(), r.path_template);
-        // the generated document carries every row under its operation name
+        if matches!(r.class, nv_stx_mgmt_api::route::RouteClass::LocalOnly) {
+            // ABSENT from the network document, under its path and under its operation name
+            assert!(doc["paths"].get(path).is_none(), "{method} {path}");
+            assert!(
+                !documented_ops.contains(&r.operation.0),
+                "{}",
+                r.operation.0
+            );
+            let row = registry["routes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["operation"] == r.operation.0)
+                .unwrap_or_else(|| panic!("{} has no registry row", r.operation.0));
+            assert_eq!(
+                (row["method"].as_str(), row["path_template"].as_str()),
+                (Some(method), Some(path))
+            );
+            assert_eq!(row["class"]["kind"], "local_only");
+            let mut statuses: Vec<u16> =
+                vec![u16::try_from(row["openapi"]["success"]["status"].as_u64().unwrap()).unwrap()];
+            for p in row["openapi"]["problems"].as_array().unwrap() {
+                let s = p.as_u64().or_else(|| p["status"].as_u64()).unwrap();
+                statuses.push(u16::try_from(s).unwrap());
+            }
+            local_only.insert((method.to_owned(), path.to_owned()), statuses);
+            ops.push((method.to_owned(), path.to_owned()));
+            continue;
+        }
+        // the generated document carries every other row under its operation name
         assert_eq!(
             doc["paths"][path][method.to_lowercase()]["operationId"],
             r.operation.0,
@@ -610,10 +654,11 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
             ops.push((method.to_owned(), path.to_owned()));
         }
     }
-    // 28 = S6m's GET /v1/system/audit beside S6l's resource-policy (27), S6k's topology (26), S6j's
-    // resource-ownership (25) and S6h's PUT /v1/system/trust (24)
-    assert_eq!(ops.len(), 28, "the routes this host serves: {ops:?}");
+    // 29 = S5c's GET /v1/system/config beside S6m's GET /v1/system/audit (28), S6l's resource-policy (27), S6k's
+    // topology (26), S6j's resource-ownership (25) and S6h's PUT /v1/system/trust (24)
+    assert_eq!(ops.len(), 29, "the routes this host serves: {ops:?}");
     assert_eq!(reserved.len(), 1, "the Reserved rows: {reserved:?}");
+    assert_eq!(local_only.len(), 1, "the LocalOnly rows: {local_only:?}");
     // logout revokes the bearer, so it runs last
     ops.sort_by_key(|(m, p)| (m.as_str(), p.as_str()) == ("DELETE", CURRENT_SESSION_PATH));
     let mut uploads = 0u32;
@@ -743,6 +788,13 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
             status != 0 && !unrouted,
             "{method} {path} is documented but not routed: {status} {body}"
         );
+        if let Some(statuses) = local_only.get(&(method.clone(), path.clone())) {
+            assert!(
+                statuses.contains(&status),
+                "{method} {path} answered {status}, which its registry row does not list ({statuses:?}): {body}"
+            );
+            continue;
+        }
         let documented = &doc["paths"][path.as_str()][method.to_lowercase()]["responses"];
         assert!(
             documented.get(status.to_string()).is_some(),
@@ -1219,6 +1271,77 @@ fn the_ownership_view_words_and_order_are_pinned() {
     );
 }
 
+/// The member names of the JSON object `v`, sorted, and `members` sorted: a set-equality pair.
+fn member_sets(v: &serde_json::Value, members: &[&str]) -> (Vec<String>, Vec<String>) {
+    let mut got: Vec<String> = v
+        .as_object()
+        .unwrap_or_else(|| panic!("not an object: {v}"))
+        .keys()
+        .cloned()
+        .collect();
+    got.sort_unstable();
+    let mut want: Vec<String> = members.iter().map(|m| (*m).to_owned()).collect();
+    want.sort_unstable();
+    (got, want)
+}
+
+/// The ownership view the agent emits has exactly the v1 members of `nv_stx_mgmt_api::ownership`, at every level
+/// (top, every owner, every record, every delegation): nothing extra, nothing missing.
+#[test]
+fn the_ownership_view_emits_exactly_its_members() {
+    use nv_stx_mgmt_api::ownership::{DELEGATION_MEMBERS, MEMBERS, OWNER_MEMBERS, RECORD_MEMBERS};
+    use nv_stx_platform::ownership::{
+        DelegatedRights as R, Delegation, OwnerId, OwnershipState as S, PlatformResourceKind as K,
+        RegistrySnapshot, ResourceId, ResourceOwnershipRecord,
+    };
+    let snap = RegistrySnapshot {
+        registry_generation: 5,
+        records: vec![
+            ResourceOwnershipRecord {
+                kind: K::StorageController,
+                resource: ResourceId::new("nvme0").unwrap(),
+                generation: 3,
+                state: S::Assigned,
+                owner: OwnerId(9),
+                delegations: vec![Delegation {
+                    delegate: OwnerId::NVSTX,
+                    rights: R::Observe,
+                    active: true,
+                }],
+            },
+            ResourceOwnershipRecord {
+                kind: K::WritableDisk,
+                resource: ResourceId::new("nvme0n1").unwrap(),
+                generation: 1,
+                state: S::Unassigned,
+                owner: OwnerId::NONE,
+                delegations: vec![],
+            },
+        ],
+    };
+    let v = serde_json::to_value(super::ownership_view("nd_x".to_owned(), &snap)).unwrap();
+    let (got, want) = member_sets(&v, &MEMBERS);
+    assert_eq!(got, want, "exactly the v1 members");
+    let owners = v["owners"].as_array().unwrap();
+    let records = v["records"].as_array().unwrap();
+    assert!(!owners.is_empty() && records.len() == 2, "{v}");
+    for o in owners {
+        let (got, want) = member_sets(o, &OWNER_MEMBERS);
+        assert_eq!(got, want, "exactly the owner members");
+    }
+    let mut delegations = 0;
+    for r in records {
+        let (got, want) = member_sets(r, &RECORD_MEMBERS);
+        assert_eq!(got, want, "exactly the record members");
+        for d in r["delegations"].as_array().unwrap() {
+            delegations += 1;
+            let (got, want) = member_sets(d, &DELEGATION_MEMBERS);
+            assert_eq!(got, want, "exactly the delegation members");
+        }
+    }
+    assert_eq!(delegations, 1, "{v}");
+}
+
 /// node.toml's `[topology]` with the given tags set (melbourne-dc1, rack-07, storage-server-012, feed-a-b).
 fn topology_source(site: bool, rack: bool, server: bool, power: bool) -> local::NodeTopologySource {
     let s = |on: bool, v: &str| on.then(|| v.to_owned());
@@ -1408,6 +1531,36 @@ fn the_topology_words_and_field_order_are_pinned() {
     for word in RESERVED_STATE_WORDS.iter().chain(&RESERVED_SOURCE_WORDS) {
         assert!(!v.to_string().contains(&format!("\"{word}\"")), "{word}");
         assert!(!none.to_string().contains(&format!("\"{word}\"")), "{word}");
+    }
+}
+
+/// The topology view the agent emits has exactly the v1 members of `nv_stx_mgmt_api::topology`, at every level: the
+/// top, `tags` (every tag present, null when unset) and `tag_status` (`fields` only when tags are missing).
+#[test]
+fn the_topology_view_emits_exactly_its_members() {
+    use nv_stx_mgmt_api::topology::{MEMBERS, TAG_STATUS_MEMBERS, TAGS_MEMBERS};
+    let view = |s| serde_json::to_value(super::topology_view("nd_x".to_owned(), &s)).unwrap();
+    for (src, status_members) in [
+        (
+            topology_source(true, true, true, true),
+            &TAG_STATUS_MEMBERS[..1],
+        ),
+        (
+            topology_source(false, false, false, false),
+            &TAG_STATUS_MEMBERS[..],
+        ),
+        (
+            topology_source(true, false, true, false),
+            &TAG_STATUS_MEMBERS[..],
+        ),
+    ] {
+        let v = view(src);
+        let (got, want) = member_sets(&v, &MEMBERS);
+        assert_eq!(got, want, "exactly the v1 members: {v}");
+        let (got, want) = member_sets(&v["tags"], &TAGS_MEMBERS);
+        assert_eq!(got, want, "exactly the tags members: {v}");
+        let (got, want) = member_sets(&v["tag_status"], status_members);
+        assert_eq!(got, want, "exactly the tag_status members: {v}");
     }
 }
 
@@ -1766,9 +1919,76 @@ fn the_node_roles_and_services_are_self_only_and_need_node_admin() {
             ("nv-stx-agent", "nv-stx-agent.service", "running"),
             ("nv-stx-lb", "nv-stx-lb.service", "not_installed"),
             ("nv-stx-storage", "nv-stx-storage.service", "not_installed"),
-            ("nv-stx-kms", "nv-stx-kms.service", "not_installed")
+            ("nv-stx-kms", "nv-stx-kms.service", "not_installed"),
+            // S1.18 slice 1: nothing hosted on this host, so the provider process is not installed
+            (
+                "nv-stx-provider@cp-023",
+                "nv-stx-provider@cp-023.service",
+                "not_installed"
+            )
         ]
     );
+}
+
+/// S1.18 slice 1 (R4): the CP-023 entry of `/services` and `/v1/system/health` follows the supervisor's state, from
+/// the one list both routes use. ALLOW: a session up is `running` and the health component passes. DENY: hosted
+/// without a session is `unavailable`, never `running`, and its health component fails; the built-in routes keep
+/// answering 200 during the outage (INV-MGT-06).
+#[test]
+fn the_cp023_service_entry_follows_the_supervisor_and_builtins_answer_in_an_outage() {
+    use crate::mgmt::providers::{ProviderState, ProviderStatus};
+    use nv_stx_mgmt_api::discovery::{READINESS_PATH, SYSTEM_HEALTH_PATH};
+    use nv_stx_mgmt_api::health::{HEALTH_PATH, get_request};
+    use nv_stx_mgmt_api::node::{NodeServices, services_path};
+    let ctl = |target: &str, t: Option<&str>| {
+        get_request(target, "node:7443", t, "nv-stxctl/test").unwrap()
+    };
+    for (state, word, component) in [
+        (ProviderState::Running, "running", "pass"),
+        (ProviderState::Unavailable, "unavailable", "fail"),
+    ] {
+        let d = tmp("cp023svc");
+        let j: Arc<Mutex<dyn Journal>> = Arc::new(Mutex::new(
+            Store::open_settled(&d.0, *node(43).as_bytes()).unwrap(),
+        ));
+        let h = Arc::new(
+            ClaimHost::open(j, node(43), 1_762_400_000_000)
+                .unwrap()
+                .0
+                .with_provider(ProviderStatus::fixed(state)),
+        );
+        let _restricted = claim(&h, "admin");
+        let token = login(&h, "admin");
+        let own = node(43).to_text();
+        let (status, _, body) = ask(&h, ctl(&services_path(&own), Some(&token)).as_bytes());
+        assert_eq!(status, 200, "{body}");
+        let services: NodeServices = serde_json::from_str(&body).unwrap();
+        let cp023: Vec<_> = services
+            .services
+            .iter()
+            .filter(|s| s.service == "nv-stx-provider@cp-023")
+            .map(|s| (s.unit.as_str(), s.state.as_str()))
+            .collect();
+        assert_eq!(cp023, [("nv-stx-provider@cp-023.service", word)]);
+        // the health components derive from the same list; the built-in route answers 200 either way
+        let (status, _, body) = ask(&h, ctl(SYSTEM_HEALTH_PATH, Some(&token)).as_bytes());
+        assert_eq!(status, 200, "{body}");
+        let health = json(&body);
+        let comp: Vec<_> = health["components"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|c| c["name"] == "nv-stx-provider@cp-023")
+            .map(|c| (c["kind"].clone(), c["status"].clone()))
+            .collect();
+        assert_eq!(comp, [("service".into(), component.into())], "{body}");
+        assert_eq!(health["status"], component, "{body}");
+        // INV-MGT-06: a provider outage fails only the provider's own entry; /v1/health and readiness still answer
+        let (status, _, body) = ask(&h, ctl(HEALTH_PATH, Some(&token)).as_bytes());
+        assert_eq!(status, 200, "{body}");
+        let (status, _, body) = ask(&h, ctl(READINESS_PATH, Some(&token)).as_bytes());
+        assert_eq!(status, 200, "{body}");
+    }
 }
 
 /// `GET /v1/system/health` (S1.6 S6-R10), as `nv-stxctl system health show` sends it. DENY: no session and a token
@@ -2003,6 +2223,366 @@ fn capabilities_reports_the_compiled_features() {
     assert_eq!(json(&body)["authority_scope"], "node");
 }
 
+/// A host for node `last` under `d` with a packages store (S1.7 PR-1), journalled in its own journal.
+fn host_with_packages(d: &Path, last: u8) -> Arc<ClaimHost> {
+    let packages = d.join("packages");
+    std::fs::create_dir_all(&packages).unwrap();
+    let facts = nv_stx_package::PlatformFacts {
+        deployment_profile: nv_stx_package::DeploymentProfile::GenericHost,
+        host_class: Some("generic-x86_64-nvme".to_owned()),
+        triple: "x86_64-unknown-linux-gnu".to_owned(),
+        cpu_features: Vec::new(),
+        glibc: "2.35".to_owned(),
+        kernel: "6.8".to_owned(),
+        os: "ubuntu-22.04".to_owned(),
+        bsp: String::new(),
+        doca: None,
+        card: String::new(),
+        installed_abis: std::collections::BTreeMap::new(),
+        installed_dependencies: Vec::new(),
+    };
+    let j: Arc<Mutex<dyn Journal>> = Arc::new(Mutex::new(
+        Store::open_settled(&d.join("journal"), *node(last).as_bytes()).unwrap(),
+    ));
+    let store = super::super::package::PackageHost::open(
+        &packages,
+        d.join("no-trust-policy.json"),
+        facts,
+        1_762_400_000_000,
+        Arc::clone(&j),
+    )
+    .unwrap();
+    Arc::new(
+        ClaimHost::open(j, node(last), 1_762_400_000_000)
+            .unwrap()
+            .0
+            .with_packages(Some(Arc::new(store))),
+    )
+}
+
+/// S1.6 task 4 (S4-R2, S4-R4): without a packages store the features of the store-backed rows
+/// (`discovery::row_dependency`) are `unavailable` / `dependency_unavailable` / `missing [{dependency: packages_store}]`;
+/// with one they are `implemented-unqualified`. API-B04 (owner product_admin) is `feature_not_installed` on both: the
+/// zero-plugin host installs no provider. The body decodes strictly (`FeatureStatus::check`).
+#[test]
+fn capabilities_report_unavailable_features_by_cause() {
+    use nv_stx_mgmt_api::discovery::{FeatureStatus, row_dependency};
+    let d = tmp("caps-states");
+    let bare = host(&d.0.join("bare"), 21);
+    let with_store = host_with_packages(&d.0.join("store"), 22);
+    let affected: std::collections::BTreeSet<&str> = nv_stx_mgmt_api::ROUTES
+        .iter()
+        .filter(|r| row_dependency(r.operation.0).is_some())
+        .map(|r| r.feature)
+        .collect();
+    assert_eq!(affected, std::collections::BTreeSet::from(["API-B29"]));
+    for (h, store) in [(&bare, false), (&with_store, true)] {
+        claim(h, "admin");
+        let bearer = format!("Bearer {}", login(h, "admin"));
+        let (status, _, body) = ask(h, &with_auth("GET", CAPABILITIES_PATH, Some(&bearer)));
+        assert_eq!(status, 200, "{body}");
+        let c: Capabilities = serde_json::from_str(&body).unwrap();
+        let find = |id: &str| -> FeatureStatus {
+            c.features
+                .iter()
+                .find(|f| f.feature_id == id)
+                .cloned()
+                .unwrap()
+        };
+        let v = json(&body);
+        let wire = |id: &str| {
+            v["features"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|f| f["feature_id"] == id)
+                .cloned()
+                .unwrap()
+        };
+        for id in affected.iter().copied() {
+            if store {
+                assert_eq!(find(id).state, FeatureState::ImplementedUnqualified, "{id}");
+                // no code and no missing member on the wire
+                assert_eq!(
+                    wire(id),
+                    serde_json::json!({"feature_id": id, "state": "implemented-unqualified", "stage": "M0"})
+                );
+            } else {
+                assert_eq!(
+                    wire(id),
+                    serde_json::json!({"feature_id": id, "state": "unavailable", "stage": "M0",
+                        "code": "dependency_unavailable", "missing": [{"dependency": "packages_store"}]})
+                );
+            }
+        }
+        assert_eq!(
+            wire("API-B04"),
+            serde_json::json!({"feature_id": "API-B04", "state": "unavailable", "stage": "M1",
+                "code": "feature_not_installed", "missing": [{"provider_role": "product_admin"}]})
+        );
+        // a feature with no store-backed row keeps its row state either way
+        assert_eq!(find("API-B24").state, FeatureState::ImplementedUnqualified);
+        assert!(find("API-B24").missing.is_empty());
+    }
+}
+
+/// The independent oracle of S4-R4: with no packages store, every operation `discovery::row_dependency` names answers
+/// 503 `dependency_unavailable` through the real router (a table entry whose handler does not need the store fails
+/// here); and a served operation of the same feature that is not in the table (`system.trust.get`) does not.
+#[test]
+fn every_store_backed_row_answers_dependency_unavailable_without_the_store() {
+    use nv_stx_mgmt_api::discovery::row_dependency;
+    let d = tmp("dep-oracle");
+    let h = host(&d.0, 23);
+    claim(&h, "admin");
+    let token = login(&h, "admin");
+    let concrete = |template: &str| {
+        template
+            .split('/')
+            .map(|s| match s {
+                "{offset}" => "0".to_owned(),
+                s if s.starts_with('{') => "pu_00000000000000000000000001".to_owned(),
+                s => s.to_owned(),
+            })
+            .collect::<Vec<_>>()
+            .join("/")
+    };
+    let request = |method: &str, target: &str| {
+        let body = if method == "PUT" && target.contains("/chunks/") {
+            "x"
+        } else {
+            "{}"
+        };
+        format!(
+            "{method} {target} HTTP/1.1\r\nhost: node\r\nauthorization: Bearer {token}\r\n\
+             idempotency-key: ik_0123456789ABCDEFGHJKMNPQRS\r\nif-match: \"1\"\r\n\
+             content-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .into_bytes()
+    };
+    let mut table = Vec::new();
+    let mut others = Vec::new();
+    for r in nv_stx_mgmt_api::ROUTES {
+        if matches!(r.class, nv_stx_mgmt_api::route::RouteClass::Reserved { .. }) {
+            continue;
+        }
+        if row_dependency(r.operation.0).is_some() {
+            table.push(r);
+        } else if r.feature == "API-B29" {
+            others.push(r);
+        }
+    }
+    assert_eq!(table.len(), 6);
+    for r in table {
+        let (status, _, body) = ask(&h, &request(r.method.as_str(), &concrete(r.path_template)));
+        assert_eq!(status, 503, "{}: {body}", r.operation.0);
+        assert_eq!(
+            json(&body)["code"],
+            "dependency_unavailable",
+            "{}",
+            r.operation.0
+        );
+    }
+    // the feature's served row outside the table answers, never the 503
+    assert_eq!(
+        others.iter().map(|r| r.operation.0).collect::<Vec<_>>(),
+        ["system.trust.get"]
+    );
+    let bearer = format!("Bearer {token}");
+    for r in others {
+        let (status, _, body) = ask(
+            &h,
+            &with_auth(r.method.as_str(), &concrete(r.path_template), Some(&bearer)),
+        );
+        assert_eq!(status, 200, "{}: {body}", r.operation.0);
+    }
+}
+
+/// A host with a footprint host over [`NoHostSources`] and, when given, a development-mode state machine (S5c).
+fn config_host(d: &Path, last: u8, dev: Option<Arc<crate::devmode::DevMode>>) -> Arc<ClaimHost> {
+    let facts = nv_stx_package::PlatformFacts {
+        deployment_profile: nv_stx_package::DeploymentProfile::GenericHost,
+        host_class: Some("generic-x86_64-nvme".to_owned()),
+        triple: "x86_64-unknown-linux-gnu".to_owned(),
+        cpu_features: Vec::new(),
+        glibc: "2.35".to_owned(),
+        kernel: "6.8".to_owned(),
+        os: "ubuntu-22.04".to_owned(),
+        bsp: String::new(),
+        doca: None,
+        card: String::new(),
+        installed_abis: std::collections::BTreeMap::new(),
+        installed_dependencies: Vec::new(),
+    };
+    let fp = crate::footprint::FootprintHost::start(Arc::new(NoHostSources), facts);
+    let j: Arc<Mutex<dyn Journal>> = Arc::new(Mutex::new(
+        Store::open_settled(d, *node(last).as_bytes()).unwrap(),
+    ));
+    Arc::new(
+        ClaimHost::open(j, node(last), 1_762_400_000_000)
+            .unwrap()
+            .0
+            .with_footprint(Some(Arc::new(fp)))
+            .with_devmode(dev),
+    )
+}
+
+/// A footprint body with every measured value masked (`value`, `interval_s`, `as_of`), so two reports taken one
+/// after the other compare on everything that is not time-varying.
+fn mask_measured(v: &mut serde_json::Value) {
+    match v {
+        serde_json::Value::Object(m) => {
+            if m.get("status").and_then(|s| s.as_str()) == Some("measured") {
+                for k in ["value", "interval_s", "as_of"] {
+                    if let Some(x) = m.get_mut(k) {
+                        *x = serde_json::Value::Null;
+                    }
+                }
+            }
+            m.values_mut().for_each(mask_measured);
+        }
+        serde_json::Value::Array(a) => a.iter_mut().for_each(mask_measured),
+        _ => {}
+    }
+}
+
+/// `GET /v1/system/config` (S5c; SEAM-17 §3.22). DENY: no session is 401; the claim's restricted session gets the
+/// very refusal `GET /v1/system/footprint` gives it (403 `AUZ_DENIED`) with no view; a host without a footprint host
+/// answers as the footprint route does (503), never a view with a fabricated footprint. ALLOW: node.admin gets 200
+/// with the pinned body: generation `"0"`, desired `null`, readiness's development, `production_signed`, and a
+/// footprint equal to a `GET /v1/system/footprint` taken in the same test (measured values masked).
+#[test]
+fn the_system_config_needs_node_admin_and_serves_the_view() {
+    use nv_stx_mgmt_api::config::{CONFIG_PATH, NodeConfigView};
+    use nv_stx_mgmt_api::footprint::FOOTPRINT_PATH;
+    let d = tmp("cfg");
+    let h = config_host(&d.0.join("a"), 23, None);
+    let restricted = claim(&h, "admin");
+    let admin = login(&h, "admin");
+    let get = |path: &str, t: Option<&str>| {
+        ask(
+            &h,
+            &with_auth("GET", path, t.map(|t| format!("Bearer {t}")).as_deref()),
+        )
+    };
+
+    // DENY: no session
+    let (status, _, body) = get(CONFIG_PATH, None);
+    assert_eq!(
+        (status, detail(&body)),
+        (401, "AUZ_TOKEN_INVALID".to_owned())
+    );
+    // DENY: the restricted claim session, refused exactly as the footprint route refuses it
+    let (status, _, body) = get(CONFIG_PATH, Some(&restricted));
+    assert_eq!(
+        (status, detail(&body)),
+        (403, "AUZ_DENIED".to_owned()),
+        "{body}"
+    );
+    assert!(!body.contains("verification_policy"), "no view: {body}");
+    let (fs, _, fbody) = get(FOOTPRINT_PATH, Some(&restricted));
+    assert_eq!((status, detail(&body)), (fs, detail(&fbody)));
+
+    // ALLOW: node.admin
+    let (status, _, body) = get(CONFIG_PATH, Some(&admin));
+    assert_eq!(status, 200, "{body}");
+    let typed: NodeConfigView = serde_json::from_str(&body).expect("the strict decode");
+    assert_eq!(typed.generation.get(), 0);
+    let mut v = json(&body);
+    let mut footprint = v
+        .as_object_mut()
+        .unwrap()
+        .remove("footprint")
+        .expect("footprint is present");
+    assert_eq!(
+        v,
+        serde_json::json!({
+            "node_id": node(23).to_text(),
+            "authority_scope": "node",
+            "generation": "0",
+            "desired": null,
+            "development": {"mode": "production", "development_epoch": "1"},
+            "verification_policy": {"mode": "production_signed"},
+        })
+    );
+    assert!(
+        body.contains(r#""desired":null"#),
+        "desired is sent: {body}"
+    );
+    // development is readiness's
+    let (status, _, ready) = get(READINESS_PATH, Some(&admin));
+    assert_eq!(status, 200, "{ready}");
+    assert_eq!(v["development"], json(&ready)["development"]);
+    // footprint is the footprint route's body
+    let (status, _, fbody) = get(FOOTPRINT_PATH, Some(&admin));
+    assert_eq!(status, 200, "{fbody}");
+    let mut want = json(&fbody);
+    mask_measured(&mut footprint);
+    mask_measured(&mut want);
+    assert_eq!(footprint, want);
+
+    // a host without a footprint host: the config route answers as the footprint route does, never a view
+    let plain = host(&d.0.join("b"), 24);
+    claim(&plain, "admin");
+    let bearer = format!("Bearer {}", login(&plain, "admin"));
+    let (cs, _, cbody) = ask(&plain, &with_auth("GET", CONFIG_PATH, Some(&bearer)));
+    let (fs, _, fbody) = ask(&plain, &with_auth("GET", FOOTPRINT_PATH, Some(&bearer)));
+    assert_eq!(cs, 503, "{cbody}");
+    assert_eq!((cs, detail(&cbody)), (fs, detail(&fbody)));
+    assert!(!cbody.contains("verification_policy"), "{cbody}");
+}
+
+/// `GET /v1/system/config` on a development bed (S5c-R3): `verification_policy` is the package verifier's own
+/// admission mode. Before the enable `production_signed`; after it `development_unsigned_allowed` with the state
+/// machine's epoch, and `development` still equals readiness's.
+#[test]
+fn the_system_config_reports_the_development_policy() {
+    use nv_stx_mgmt_api::config::CONFIG_PATH;
+    use nv_stx_package::verify::AdmissionMode;
+    let d = tmp("cfg-dev");
+    let card = crate::devmode::tests::dev_card(&d.0.join("dev"), true);
+    let h = config_host(&d.0.join("a"), 25, Some(Arc::clone(&card.dev)));
+    claim(&h, "admin");
+    let bearer = format!("Bearer {}", login(&h, "admin"));
+    let get = |path: &str| ask(&h, &with_auth("GET", path, Some(&bearer)));
+
+    let (status, _, body) = get(CONFIG_PATH);
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        json(&body)["verification_policy"],
+        serde_json::json!({"mode": "production_signed"})
+    );
+
+    card.dev
+        .enable(
+            crate::devmode::tests::ROOT,
+            &crate::devmode::tests::request(Some("area")),
+        )
+        .unwrap();
+    let s = card.dev.state();
+    let AdmissionMode::Development { epoch } = super::package::admission_mode(Some(&*card.dev))
+    else {
+        panic!("the enabled card admits unsigned code");
+    };
+    assert_eq!(epoch.get(), s.epoch.get());
+    let (status, _, body) = get(CONFIG_PATH);
+    assert_eq!(status, 200, "{body}");
+    let v = json(&body);
+    assert_eq!(
+        v["verification_policy"],
+        serde_json::json!({
+            "mode": "development_unsigned_allowed",
+            "development_epoch": s.epoch.get().to_string(),
+        })
+    );
+    assert_eq!(v["development"]["mode"], "development");
+    let (_, _, ready) = get(READINESS_PATH);
+    assert_eq!(v["development"], json(&ready)["development"]);
+    assert_eq!(v["generation"], "0");
+    assert!(v["desired"].is_null());
+}
+
 /// `GET /v1/readiness` (S6-R4; INV-MGT-02): management ready, data not ready and unconfigured, the three roles
 /// unassigned, nothing installed. Without a development state machine the mode reads `production`/`1`; with one it
 /// is that machine's mode and epoch, and `agent.admin.local` is listed.
@@ -2062,8 +2642,9 @@ fn readiness_is_the_empty_host_with_the_development_mode() {
     }
 }
 
-/// `GET /v1/openapi.json` (§3.25 "Served document"): every served registry row's operation is in it, and no
-/// Reserved row's operation is (nor a path left with none).
+/// `GET /v1/openapi.json` (§3.25 "Served document"): every served network registry row's operation is in it, and no
+/// Reserved row's operation is (nor a path left with none). A LocalOnly row is served on `agent.mgmt.local` only, so
+/// neither its operation nor any `/local/v1` path is in the network document.
 #[test]
 fn openapi_json_serves_only_the_non_planned_operations() {
     let d = tmp("oas");
@@ -2073,15 +2654,30 @@ fn openapi_json_serves_only_the_non_planned_operations() {
     let (status, _, body) = ask(&h, &with_auth("GET", OPENAPI_PATH, Some(&bearer)));
     assert_eq!(status, 200, "{body}");
     let doc = json(&body);
+    let mut local_only = 0;
     for r in nv_stx_mgmt_api::ROUTES {
         let op = &doc["paths"][r.path_template][r.method.as_str().to_lowercase()];
         if matches!(r.class, RouteClass::Reserved { .. }) {
             assert!(op.is_null(), "{} is Reserved but served", r.operation.0);
             assert!(!body.contains(r.operation.0), "{}", r.operation.0);
+        } else if matches!(r.class, RouteClass::LocalOnly) {
+            local_only += 1;
+            assert!(
+                doc["paths"].get(r.path_template).is_none(),
+                "{} is LocalOnly but in the network document",
+                r.operation.0
+            );
+            assert!(!body.contains(r.operation.0), "{}", r.operation.0);
         } else {
             assert_eq!(op["operationId"], r.operation.0);
         }
     }
+    assert!(local_only >= 1, "the registry has a LocalOnly row");
+    let paths = doc["paths"].as_object().unwrap();
+    assert!(!paths.is_empty());
+    let local: Vec<&String> = paths.keys().filter(|p| p.starts_with("/local/")).collect();
+    assert!(local.is_empty(), "{local:?}");
+    assert!(!body.contains("/local/v1"), "{body}");
 }
 
 /// A Reserved row (`GET /v1/system/upgrades`, INV-MGT-34; `GET /v1/operations` is served since S6e-2). DENY: without a
@@ -2411,6 +3007,65 @@ fn inject_session_event(
     j.lock().unwrap().append_audit_event(&decoded).unwrap()
 }
 
+/// The refused-login item `GET /v1/system/audit` serves for the event of
+/// [`a_refused_login_lists_through_the_route_without_its_source_key`], byte for byte (nv-stxctl's fixture holds the
+/// same text).
+const REFUSED_ITEM: &str = r#"{"position":"8","event_id":"au_2tb9d5mpjtb9d5mpjtb9d5mpjt","kind":"mgt.session.login_failed","kind_code":458758,"occurred_at":"2025-11-06T03:33:20.123Z","action":8,"outcome":{"result":"denied","code":"AUZ_LOGIN_FAILED"},"actor":{"form":"anonymous"},"target":{"kind":"node","id":null},"source":{"service":"agent","node_id":"nd_2000000000000000000000001q"},"request_id":null,"operation_id":null,"reason":null,"mode":{"mode":"production","development_epoch":null},"claim_class":"runtime_observed","sealed":false,"verified":false,"details_omitted":true}"#;
+
+/// #1310 MED-3: a refused login (`session_audit::refused_event` with a known source key) listed through
+/// `GET /v1/system/audit` is exactly [`REFUSED_ITEM`]: an anonymous actor, the node target (LOW-1: never an empty kind),
+/// the AUZ code, details omitted. DENY: no form of the source key (its bytes, its hex, its address text) appears
+/// anywhere in the body. PRESERVE: the item is served, in place.
+#[test]
+fn a_refused_login_lists_through_the_route_without_its_source_key() {
+    use super::super::session_audit::{LoginRefusal, refused_event};
+    let d = tmp("audit-refused");
+    let (j, h) = audit_host(&d.0, 55);
+    let _ = claim(&h, "admin");
+    let t = login(&h, "admin");
+    let peer: std::net::SocketAddr = "203.0.113.7:40000".parse().unwrap();
+    let key = super::source_key(peer);
+    assert_eq!(key, [4, 203, 0, 113, 7]);
+    let ev = refused_event(
+        [0x5a; 16],
+        *node(55).as_bytes(),
+        1_762_400_000_123_000_000,
+        LoginRefusal::Failed,
+        &key,
+        2,
+    );
+    let bytes = nv_stx_telemetry::audit::encode(&ev).unwrap();
+    assert!(
+        bytes.windows(key.len()).any(|w| w == key.as_slice()),
+        "the record carries the key, so its absence below is the view's doing"
+    );
+    let decoded = nv_stx_telemetry::audit::decode(&bytes).unwrap();
+    let seq = j.lock().unwrap().append_audit_event(&decoded).unwrap();
+    let (status, _, body) = audit_get(&h, "", Some(&t));
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains(REFUSED_ITEM), "{body}");
+    assert!(
+        REFUSED_ITEM.starts_with(&format!(r#"{{"position":"{seq}","#)),
+        "{seq}"
+    );
+    for form in [
+        "04cb007107",
+        "cb007107",
+        "CB007107",
+        "203.0.113.7",
+        "203.0.113",
+    ] {
+        assert!(!body.contains(form), "{form}: {body}");
+    }
+    assert!(
+        !body
+            .as_bytes()
+            .windows(key.len())
+            .any(|w| w == key.as_slice()),
+        "{body}"
+    );
+}
+
 fn positions(v: &serde_json::Value) -> Vec<u64> {
     v["items"]
         .as_array()
@@ -2664,4 +3319,54 @@ fn the_system_audit_reports_unreadable_records_and_reads_compacted_files() {
         "the same records, each once"
     );
     assert_eq!(now["items"], before["items"]);
+}
+
+/// SEAM-20 owner ruling of 8 November 2026, condition 3: the audit read waits for a settled journal. DENY: after an
+/// injected unknown outcome (a login whose J1 record landed but whose append reported `Io`), `GET /v1/system/audit`
+/// answers 503 with no list, for every query. PRESERVE: before the fault it serves the list, and after a restart the
+/// journal is settled and the list serves the landed record.
+#[test]
+fn ct_err_13_the_audit_read_is_503_after_an_unknown_outcome_until_a_restart() {
+    let d = tmp("audit-unknown");
+    let j = Arc::new(Mutex::new(local::tests::LandThenFail::new(
+        Store::open_settled(&d.0, *node(52).as_bytes()).unwrap(),
+    )));
+    let dj: Arc<Mutex<dyn Journal>> = j.clone();
+    let h = Arc::new(ClaimHost::open(dj, node(52), 1_762_400_000_000).unwrap().0);
+    let _ = claim(&h, "admin");
+    let token = login(&h, "admin");
+    let (status, _, body) = audit_get(&h, "", Some(&token));
+    assert_eq!(status, 200, "PRESERVE: served before the fault: {body}");
+
+    j.lock().unwrap().land_then_fail = true;
+    let (status, _, body) = ask(&h, &login_request("local", "admin", PW));
+    assert_eq!(
+        (status, detail(&body)),
+        (503, "AUZ_DEPENDENCY_UNAVAILABLE".to_owned())
+    );
+    for q in ["", "?page_size=1", "?page_size=500"] {
+        let (status, _, body) = audit_get(&h, q, Some(&token));
+        assert_eq!(status, 503, "{q}: {body}");
+        assert!(
+            !body.contains("items") && !body.contains("mgt.session"),
+            "{q}: {body}"
+        );
+    }
+    drop((h, j));
+
+    // PRESERVE: the restart settles the journal; the landed login's record is served
+    let (_s, h) = audit_host(&d.0, 52);
+    let token = login(&h, "admin");
+    let (status, _, body) = audit_get(&h, "?page_size=500", Some(&token));
+    assert_eq!(status, 200, "{body}");
+    let created = json(&body)["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|i| i["kind"] == "mgt.session.created")
+        .count();
+    assert_eq!(
+        created, 4,
+        "the claim's session, the first login, the landed login and this one: {body}"
+    );
 }

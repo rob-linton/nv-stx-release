@@ -68,11 +68,12 @@ use std::time::{Duration, Instant};
 use nv_stx_cp_019_tikv_metadata::authority::TikvAuthority;
 use nv_stx_errors::{Deadline, ErrorCode, err, md};
 use nv_stx_metadata::authority::{
-    CommitOutcome, Guard, GuardedTxn, ManifestPageKey, MdError, MetadataAuthority, MetadataScope,
-    ObjectHeadKey, ObjectSelector, ObjectVersionKey, PublicationMarkerKey, Record,
+    CommitOutcome, Guard, GuardedTxn, ManifestPageKey, MarkerPut, MdError, MetadataAuthority,
+    MetadataScope, ObjectHeadKey, ObjectSelector, ObjectVersionKey, PublicationMarkerKey, Record,
     RecordDirectoryKey, RecordKey, TestScopeParts, TxnOptions, Versioned, WriterLockKey,
 };
 use nv_stx_metadata::families::validate_key;
+use nv_stx_metadata::key::KeyBuf;
 use nv_stx_metadata::records::publication::{
     EntryKind, HeadSummary, ManifestRootRef, MarkerOutcome, ObjectHead, ObjectVersion,
     PublicationMarker,
@@ -254,7 +255,7 @@ fn head(g: &InternalGenerationId, seq: u64, revision: u64, commit: &[u8; 16]) ->
     }
 }
 
-fn marker(
+fn marker_body(
     commit: &[u8; 16],
     bucket: BucketId,
     k: &str,
@@ -268,6 +269,39 @@ fn marker(
         generation: g.as_bytes().to_vec(),
         expires_after_ns: 1,
     }
+}
+
+/// The `Committed` marker of an object publication, placed in its object's group (D37 K1).
+fn marker(
+    commit: &[u8; 16],
+    bucket: BucketId,
+    k: &str,
+    g: &InternalGenerationId,
+) -> Result<MarkerPut, MdError> {
+    MarkerPut::object(marker_body(commit, bucket, k, g))
+}
+
+/// [`marker`] for a scenario step (its error as the step's text).
+fn marker_s(
+    commit: &[u8; 16],
+    bucket: BucketId,
+    k: &str,
+    g: &InternalGenerationId,
+) -> Result<MarkerPut, String> {
+    marker(commit, bucket, k, g).map_err(|e| format!("marker: {:?}", e.code()))
+}
+
+/// The object marker key of `commit` for `k` (D37 K1: in the object's group).
+fn marker_key(
+    bucket: BucketId,
+    k: &str,
+    commit: &[u8; 16],
+) -> Result<PublicationMarkerKey, String> {
+    Ok(PublicationMarkerKey::Object {
+        bucket,
+        key: key(k)?,
+        commit: ids(CommitId::from_bytes(*commit), "commit")?,
+    })
 }
 
 /// Polls every future until all are ready, so their transactions run concurrently on one task (no `futures` crate and
@@ -372,7 +406,7 @@ async fn s16_shared_lock_waiters(
             let _ = t.rollback().await;
             return Err(format!("{k} stage: {:?}", e.code()));
         }
-        t.commit(Some(marker(&commit, bucket, &k, &g)))
+        t.commit(Some(marker_s(&commit, bucket, &k, &g)?))
             .await
             .map(|_| g)
             .map_err(|e| format!("{k} commit: {:?}", e.code()))
@@ -461,7 +495,14 @@ async fn s31_scoped_scan(
             let _ = t.rollback().await;
             return Err(format!("{k} stage: {:?}", e.code()));
         }
-        t.commit(Some(marker(&commit, bucket, k, &g)))
+        let m = match marker(&commit, bucket, k, &g) {
+            Ok(m) => m,
+            Err(e) => {
+                let _ = t.rollback().await;
+                return Err(format!("{k} marker: {:?}", e.code()));
+            }
+        };
+        t.commit(Some(m))
             .await
             .map(|_| ())
             .map_err(|e| format!("{k} commit: {:?}", e.code()))
@@ -576,7 +617,7 @@ async fn s15_audit_sealer_reads(
             let _ = t.rollback().await;
             return Err(format!("emit {tag:#x}: {:?}", e.code()));
         }
-        t.commit(Some(marker(&run_bytes(tag)?, bucket, "s15-outbox", g)))
+        t.commit(Some(marker_s(&run_bytes(tag)?, bucket, "s15-outbox", g)?))
             .await
             .map_err(|e| format!("commit {tag:#x}: {:?}", e.code()))?;
     }
@@ -648,7 +689,7 @@ async fn s15_audit_sealer_reads(
         let _ = t.rollback().await;
         return Err(format!("queue: {:?}", e.code()));
     }
-    t.commit(Some(marker(&run_bytes(0x94)?, bucket, "s15-seal", g)))
+    t.commit(Some(marker_s(&run_bytes(0x94)?, bucket, "s15-seal", g)?))
         .await
         .map_err(|e| format!("seal commit: {:?}", e.code()))?;
     let mut t = begin(a).await?;
@@ -767,7 +808,7 @@ async fn publish(
         let _ = t.rollback().await;
         return Err(e);
     }
-    t.commit(Some(marker(commit, bucket, k, g))).await
+    t.commit(Some(marker(commit, bucket, k, g)?)).await
 }
 
 fn md_malformed() -> MdError {
@@ -984,7 +1025,7 @@ async fn publish_locked(
     }
     if matches!(locks, Locks::Head) {
         let t = stage(auth, s, bucket, k, g, commit).await?;
-        return t.commit(Some(marker(commit, bucket, k, g))).await;
+        return t.commit(Some(marker(commit, bucket, k, g)?)).await;
     }
     let mut t = auth.begin(s, TxnOptions::publication(s.deadline())).await?;
     let ok = || key(k).map_err(|_| md_malformed());
@@ -1013,7 +1054,7 @@ async fn publish_locked(
         let _ = t.rollback().await;
         return Err(e);
     }
-    t.commit(Some(marker(commit, bucket, k, g))).await
+    t.commit(Some(marker(commit, bucket, k, g)?)).await
 }
 
 /// The kernel's publication order (D37 cut 4): `Guard::NoWriterLock` on the object, then one `lock_ahead` of the head
@@ -1050,7 +1091,7 @@ async fn publish_guarded(
         let _ = t.rollback().await;
         return Err(e);
     }
-    t.commit(Some(marker(commit, bucket, k, g))).await
+    t.commit(Some(marker(commit, bucket, k, g)?)).await
 }
 
 /// S22 (D37 cut 4, the writer-lock guard locked ahead). DENY: two publications of one object that both expected it
@@ -1166,7 +1207,7 @@ async fn publish_fenced(
         let _ = t.rollback().await;
         return Err(e);
     }
-    t.commit(Some(marker(commit, bucket, k, g))).await
+    t.commit(Some(marker(commit, bucket, k, g)?)).await
 }
 
 /// S23 (D37 cut 5a, the fenced read beside the lock request), in the run's own namespace `0x23` with its NamespaceFence
@@ -1460,7 +1501,7 @@ async fn s27_async_commit(
         &gf,
         "fallback ts resolve",
     )?;
-    committed_marker(auth, s, &cf, "forced fallback").await?;
+    committed_marker(auth, s, (bucket, "s27-fallback-ts"), &cf, "forced fallback").await?;
     report.push(
         "forced fallback: 2 TSO (2PC), commit ts above the start, resolves, marker Committed"
             .to_owned(),
@@ -1511,7 +1552,14 @@ async fn s27_async_commit(
     if res2 == res1 {
         return Err("allow half: resolved without the async-commit resolver".into());
     }
-    committed_marker(auth, s, &cd, "the dead client's publication").await?;
+    committed_marker(
+        auth,
+        s,
+        (bucket, "s27-died"),
+        &cd,
+        "the dead client's publication",
+    )
+    .await?;
     report.push(format!(
         "allow (patch 0006 resolver): the same key resolves in {:.2} s, committed, marker Committed",
         held.as_secs_f64()
@@ -1555,10 +1603,18 @@ async fn s27_async_commit(
     let ((ra, ha, _), (rb, hb, _)) = (a?, b?);
     same(ra, &g2, "the second dead client's key")?;
     same(rb, &g3, "the lost answer's key")?;
-    committed_marker(auth, s, &c2, "the second dead client's publication").await?;
     committed_marker(
         auth,
         s,
+        (bucket, "s27-died-2"),
+        &c2,
+        "the second dead client's publication",
+    )
+    .await?;
+    committed_marker(
+        auth,
+        s,
+        (bucket, "s27-lost"),
         &c3,
         "the lost answer's publication, by its CommitId",
     )
@@ -1613,8 +1669,11 @@ async fn s27_async_commit(
             }
         }
     }
-    for (c, what) in [(&cm, "missing secondary"), (&cx, "mixed accept/fallback")] {
-        if let Some(m) = stored_marker(auth, s, c).await?
+    for (k, c, what) in [
+        ("s27-missing", &cm, "missing secondary"),
+        ("s27-mixed", &cx, "mixed accept/fallback"),
+    ] {
+        if let Some(m) = stored_marker(auth, s, bucket, k, c).await?
             && m.outcome == MarkerOutcome::Committed as i32
         {
             return Err(format!("{what}: marker Committed after a rollback"));
@@ -1658,15 +1717,16 @@ async fn s27_async_commit(
     Ok(())
 }
 
-/// The marker of `commit` is stored and `Committed`.
+/// The marker of `commit` of object `k` is stored and `Committed`.
 #[cfg(feature = "test-doubles")]
 async fn committed_marker(
     auth: &TikvAuthority,
     s: &MetadataScope,
+    (bucket, k): (BucketId, &str),
     commit: &[u8; 16],
     what: &str,
 ) -> Result<(), String> {
-    match stored_marker(auth, s, commit).await? {
+    match stored_marker(auth, s, bucket, k, commit).await? {
         Some(m) if m.outcome == MarkerOutcome::Committed as i32 => Ok(()),
         other => Err(format!("{what}: marker {other:?}, want Committed")),
     }
@@ -1730,7 +1790,10 @@ async fn s26_first_lock_meets_a_newer_write(
             ));
         }
     }
-    step_ok(t.commit(Some(marker(&c2, bucket, k, &g2))).await, "commit")?;
+    step_ok(
+        t.commit(Some(marker_s(&c2, bucket, k, &g2)?)).await,
+        "commit",
+    )?;
     same(resolve(auth, s, bucket, k).await?, &g2, "s26 resolve")?;
     match head_revision(auth, s, bucket, k).await? {
         Some(2) => Ok(()),
@@ -1924,42 +1987,42 @@ async fn unresolved(
     }
 }
 
-/// The marker stored for `commit` (a read-only transaction, rolled back).
+/// The marker stored for `commit` of object `k` (a read-only transaction, rolled back).
 async fn stored_marker(
     auth: &TikvAuthority,
     s: &MetadataScope,
+    bucket: BucketId,
+    k: &str,
     commit: &[u8; 16],
 ) -> Result<Option<PublicationMarker>, String> {
-    let id = ids(CommitId::from_bytes(*commit), "commit")?;
+    let mk = marker_key(bucket, k, commit)?;
     let mut t = auth
         .begin(s, TxnOptions::publication(s.deadline()))
         .await
         .map_err(|e| format!("begin: {:?}", e.code()))?;
-    let got: Result<Option<Versioned<PublicationMarker>>, MdError> =
-        t.get(&PublicationMarkerKey { commit: id }).await;
+    let got: Result<Option<Versioned<PublicationMarker>>, MdError> = t.get(&mk).await;
     let _ = t.rollback().await;
     Ok(got
         .map_err(|e| format!("marker get: {:?}", e.code()))?
         .map(|m| m.record))
 }
 
-type Staged<'a> = (
-    <TikvAuthority as MetadataAuthority>::Txn<'a>,
-    PublicationMarker,
-);
+type Staged<'a> = (<TikvAuthority as MetadataAuthority>::Txn<'a>, MarkerPut);
 
 /// Concurrent commits of staged publications (one task, interleaved), each with its own marker.
 async fn commit_all(staged: Vec<Staged<'_>>) -> Vec<Result<CommitOutcome, MdError>> {
     join_all(staged.into_iter().map(|(t, m)| t.commit(Some(m))).collect()).await
 }
 
-/// S20 (D37 cut 3, DENY then ALLOW). Publications `s20-a` and `s20-b` carry ONE CommitId, so both insert the same
-/// expected-absent marker key, and neither holds a lock on it (each holds only its own head). Committed concurrently,
-/// exactly one commits; the other is `MD_CONFLICT` from TiKV's prewrite constraint check, and nothing of it resolves.
-/// The stored marker names the winner. The loser's retry is a new transaction that reads and locks its head again, so
-/// every guard is evaluated again: under the same CommitId it is `MD_CONFLICT` again (the exclusion is the stored
-/// marker, not the race), under a fresh CommitId it commits and resolves. ALLOW: `s20-c` and `s20-d` with distinct
-/// CommitIds, committed concurrently, both commit and resolve.
+/// S20 (D37 cut 3, DENY then ALLOW; D37 K1). The marker is in its object's group, so the exclusion of one CommitId is
+/// per object: two writers of one object's marker each hold that object's head, and the unlocked-insert race on one
+/// marker key is S21's (abandon against publication). DENY: `s20-a` commits under CommitId `shared`; a retry of the
+/// same object under `shared` is a new transaction that reads and locks its head again, so every guard is evaluated
+/// again, and it is `MD_CONFLICT` (the stored marker excludes it) with the object still at its first generation;
+/// under a fresh CommitId it commits and resolves. A second object `s20-b` under `shared` commits: its marker key is
+/// its own (the uniqueness of a CommitId across objects is its mint's, SEAM-05 INV-IO-03), and each stored marker
+/// names its own object. ALLOW: `s20-c` and `s20-d` with distinct CommitIds, committed concurrently, both commit and
+/// resolve.
 async fn s20_insert_race(
     auth: &TikvAuthority,
     s: &MetadataScope,
@@ -1969,53 +2032,60 @@ async fn s20_insert_race(
         r.map_err(|e| format!("stage: {:?}", e.code()))
     }
     let shared = run_bytes(0xB0)?;
-    let (ga, gb) = (generation(0xB1)?, generation(0xB2)?);
-    let ta = staged(stage(auth, s, bucket, "s20-a", &ga, &shared).await)?;
-    let tb = staged(stage(auth, s, bucket, "s20-b", &gb, &shared).await)?;
-    let mut got = commit_all(vec![
-        (ta, marker(&shared, bucket, "s20-a", &ga)),
-        (tb, marker(&shared, bucket, "s20-b", &gb)),
-    ])
-    .await
-    .into_iter();
-    let (won, wg, lost, lg, lr) = match (got.next(), got.next()) {
-        (Some(Ok(_)), Some(r)) => ("s20-a", ga, "s20-b", gb, r),
-        (Some(r), Some(Ok(_))) => ("s20-b", gb, "s20-a", ga, r),
-        (a, b) => {
-            return Err(format!(
-                "neither committed: {:?} {:?}",
-                a.map(|r| r.map_err(|e| e.code())),
-                b.map(|r| r.map_err(|e| e.code()))
-            ));
-        }
-    };
-    conflicted(lr, "the second insert of one marker")?;
-    same(resolve(auth, s, bucket, won).await?, &wg, "winner resolve")?;
-    unresolved(auth, s, bucket, lost).await?;
-    match stored_marker(auth, s, &shared).await? {
-        Some(m) if m.key == won.as_bytes() && m.outcome == MarkerOutcome::Committed as i32 => {}
-        other => return Err(format!("the marker does not name the winner: {other:?}")),
-    }
-    // the retry under the same CommitId: a new transaction, the head read and locked again, and refused again
+    let (ga, gb, ga2) = (generation(0xB1)?, generation(0xB2)?, generation(0xB8)?);
+    step_ok(
+        publish_locked(auth, s, bucket, "s20-a", &ga, &shared, Locks::Head).await,
+        "the first commit under shared",
+    )?;
+    same(
+        resolve(auth, s, bucket, "s20-a").await?,
+        &ga,
+        "s20-a resolve",
+    )?;
+    // the retry under the same CommitId: a new transaction, the head read and locked again, and refused
     conflicted(
-        publish_locked(auth, s, bucket, lost, &lg, &shared, Locks::Head).await,
+        publish_locked(auth, s, bucket, "s20-a", &ga2, &shared, Locks::Head).await,
         "the retry under the taken CommitId",
     )?;
-    unresolved(auth, s, bucket, lost).await?;
+    same(
+        resolve(auth, s, bucket, "s20-a").await?,
+        &ga,
+        "s20-a after the refused retry",
+    )?;
     let fresh = run_bytes(0xB3)?;
     step_ok(
-        publish_locked(auth, s, bucket, lost, &lg, &fresh, Locks::Head).await,
+        publish_locked(auth, s, bucket, "s20-a", &ga2, &fresh, Locks::Head).await,
         "the retry under a fresh CommitId",
     )?;
-    same(resolve(auth, s, bucket, lost).await?, &lg, "retry resolve")?;
+    same(
+        resolve(auth, s, bucket, "s20-a").await?,
+        &ga2,
+        "retry resolve",
+    )?;
+    // another object under the same CommitId: its own marker key
+    step_ok(
+        publish_locked(auth, s, bucket, "s20-b", &gb, &shared, Locks::Head).await,
+        "another object under shared",
+    )?;
+    same(
+        resolve(auth, s, bucket, "s20-b").await?,
+        &gb,
+        "s20-b resolve",
+    )?;
+    for k in ["s20-a", "s20-b"] {
+        match stored_marker(auth, s, bucket, k, &shared).await? {
+            Some(m) if m.key == k.as_bytes() && m.outcome == MarkerOutcome::Committed as i32 => {}
+            other => return Err(format!("{k}: the marker does not name it: {other:?}")),
+        }
+    }
     // ALLOW: distinct CommitIds race and both commit
     let (gc, gd) = (generation(0xB4)?, generation(0xB5)?);
     let (cc, cd) = (run_bytes(0xB6)?, run_bytes(0xB7)?);
     let tc = staged(stage(auth, s, bucket, "s20-c", &gc, &cc).await)?;
     let td = staged(stage(auth, s, bucket, "s20-d", &gd, &cd).await)?;
     let both = commit_all(vec![
-        (tc, marker(&cc, bucket, "s20-c", &gc)),
-        (td, marker(&cd, bucket, "s20-d", &gd)),
+        (tc, marker_s(&cc, bucket, "s20-c", &gc)?),
+        (td, marker_s(&cd, bucket, "s20-d", &gd)?),
     ])
     .await;
     for (i, r) in both.into_iter().enumerate() {
@@ -2038,15 +2108,15 @@ async fn s20_insert_race(
 async fn abandon_begin<'a>(
     auth: &'a TikvAuthority,
     s: &MetadataScope,
+    (bucket, k): (BucketId, &str),
     commit: &[u8; 16],
 ) -> Result<<TikvAuthority as MetadataAuthority>::Txn<'a>, String> {
-    let id = ids(CommitId::from_bytes(*commit), "commit")?;
+    let mk = marker_key(bucket, k, commit)?;
     let mut t = auth
         .begin(s, TxnOptions::publication(s.deadline()))
         .await
         .map_err(|e| format!("abandon begin: {:?}", e.code()))?;
-    let got: Result<Option<Versioned<PublicationMarker>>, MdError> =
-        t.get(&PublicationMarkerKey { commit: id }).await;
+    let got: Result<Option<Versioned<PublicationMarker>>, MdError> = t.get(&mk).await;
     match got {
         Ok(None) => Ok(t),
         other => {
@@ -2064,11 +2134,12 @@ fn abandoned(
     bucket: BucketId,
     k: &str,
     g: &InternalGenerationId,
-) -> PublicationMarker {
-    PublicationMarker {
+) -> Result<MarkerPut, String> {
+    MarkerPut::object(PublicationMarker {
         outcome: MarkerOutcome::Abandoned as i32,
-        ..marker(commit, bucket, k, g)
-    }
+        ..marker_body(commit, bucket, k, g)
+    })
+    .map_err(|e| format!("abandoned marker: {:?}", e.code()))
 }
 
 /// S21 (D37 cut 3, the abandon race). The abandon holds no lock, so CP-019 locks its marker (an unlocked insert needs
@@ -2086,33 +2157,33 @@ async fn s21_abandon_race(
     let p = stage(auth, s, bucket, "s21-a", &ga, &ca)
         .await
         .map_err(|e| format!("(a) stage: {:?}", e.code()))?;
-    let a = abandon_begin(auth, s, &ca).await?;
+    let a = abandon_begin(auth, s, (bucket, "s21-a"), &ca).await?;
     step_ok(
-        a.commit(Some(abandoned(&ca, bucket, "s21-a", &ga))).await,
+        a.commit(Some(abandoned(&ca, bucket, "s21-a", &ga)?)).await,
         "(a) abandon",
     )?;
     conflicted(
-        p.commit(Some(marker(&ca, bucket, "s21-a", &ga))).await,
+        p.commit(Some(marker_s(&ca, bucket, "s21-a", &ga)?)).await,
         "(a) the publication after its abandon",
     )?;
     unresolved(auth, s, bucket, "s21-a").await?;
-    match stored_marker(auth, s, &ca).await? {
+    match stored_marker(auth, s, bucket, "s21-a", &ca).await? {
         Some(m) if m.outcome == MarkerOutcome::Abandoned as i32 => {}
         other => return Err(format!("(a) marker: {other:?}")),
     }
     // (b) publication first, the abandon having read the marker before it
     let (gb, cb) = (generation(0xC3)?, run_bytes(0xC4)?);
-    let a = abandon_begin(auth, s, &cb).await?;
+    let a = abandon_begin(auth, s, (bucket, "s21-b"), &cb).await?;
     step_ok(
         publish_locked(auth, s, bucket, "s21-b", &gb, &cb, Locks::Head).await,
         "(b) publication",
     )?;
     conflicted(
-        a.commit(Some(abandoned(&cb, bucket, "s21-b", &gb))).await,
+        a.commit(Some(abandoned(&cb, bucket, "s21-b", &gb)?)).await,
         "(b) the abandon after the publication",
     )?;
     same(resolve(auth, s, bucket, "s21-b").await?, &gb, "(b) resolve")?;
-    match stored_marker(auth, s, &cb).await? {
+    match stored_marker(auth, s, bucket, "s21-b", &cb).await? {
         Some(m) if m.outcome == MarkerOutcome::Committed as i32 => Ok(()),
         other => Err(format!("(b) marker: {other:?}")),
     }
@@ -2290,6 +2361,103 @@ pub(crate) fn connect_and_run(
     })
 }
 
+/// Every key of the namespace `(tenant, namespace)`, read raw at one fresh timestamp (at most 10,000).
+async fn namespace_keys(
+    raw: &TransactionClient,
+    tenant: [u8; 16],
+    namespace: [u8; 16],
+) -> Result<Vec<Vec<u8>>, String> {
+    let mut lo = vec![0x01, 0x30];
+    lo.extend_from_slice(&tenant);
+    lo.extend_from_slice(&namespace);
+    let hi = nv_stx_metadata::key::strinc(&lo).map_err(|e| e.to_string())?;
+    let ts = raw.current_timestamp().await.map_err(|e| e.to_string())?;
+    let mut snap = raw.snapshot(ts, TransactionOptions::new_optimistic().read_only());
+    Ok(snap
+        .scan_keys(lo..hi, 10_000)
+        .await
+        .map_err(|e| e.to_string())?
+        .map(Vec::<u8>::from)
+        .collect())
+}
+
+/// S29 (D37 K1, plan §5; real TiKV, the raw-key oracle of the grouped layout). Objects `s29/o` and `s29/o/x` (one key a
+/// prefix of the other) are published and resolve. Read raw, each object's version and object marker lie in its own
+/// group `G = ns ‖ 0xE7 ‖ bucket ‖ esc(key)` (`G ‖ 0x11 ‖ generation`, `G ‖ 0x16 ‖ commit_id`), the head stays in
+/// `0x10` (LIST's index), and neither the ungrouped version key nor the ungrouped marker exists (DENY: no second copy,
+/// no legacy layout). The two groups do not interleave: every key under `s29/o`'s `G` belongs to that object (the esc
+/// terminator), and each group holds exactly its one version. The stored marker is read back (reconcile's read).
+async fn s29_grouped_publication(
+    auth: &TikvAuthority,
+    raw: &TransactionClient,
+    s: &MetadataScope,
+    bucket: BucketId,
+) -> Result<(), String> {
+    // scope(1, 2): tenant [1; 16], namespace [2; 16]
+    let (t, n, b) = ([1u8; 16], [2u8; 16], *bucket.as_bytes());
+    let objects = [
+        ("s29/o", generation(0x29)?, run_bytes(0xC9)?),
+        ("s29/o/x", generation(0x2A)?, run_bytes(0xCA)?),
+    ];
+    for (k, g, c) in &objects {
+        step_ok(publish(auth, s, bucket, k, g, c, None).await, "publish")?;
+        same(resolve(auth, s, bucket, k).await?, g, "resolve")?;
+    }
+    let keys = namespace_keys(raw, t, n).await?;
+    let has = |k: &[u8]| keys.iter().any(|x| x.as_slice() == k);
+    let fail = |e: nv_stx_metadata::error::MdCodecError| e.to_string();
+    for (k, g, c) in &objects {
+        let mut group = KeyBuf::object_group(&t, &n, &b, k.as_bytes(), 0x11)
+            .map_err(fail)?
+            .finish()
+            .map_err(fail)?;
+        group.pop(); // G: the logical family byte comes next
+        let grouped = |family: u8, tail: &[u8]| [group.as_slice(), &[family], tail].concat();
+        if !has(&grouped(0x11, g.as_bytes())) || !has(&grouped(0x16, c)) {
+            return Err(format!(
+                "{k}: the version or the object marker is not in its group"
+            ));
+        }
+        let mut head = KeyBuf::namespace(&t, &n, 0x10).map_err(fail)?;
+        head.id(&b).map_err(fail)?.esc(k.as_bytes());
+        if !has(&head.finish().map_err(fail)?) {
+            return Err(format!("{k}: no ObjectHead 0x10 (LIST's index)"));
+        }
+        let mut flat = KeyBuf::namespace(&t, &n, 0x11).map_err(fail)?;
+        flat.id(&b)
+            .map_err(fail)?
+            .esc(k.as_bytes())
+            .id(g.as_bytes())
+            .map_err(fail)?;
+        let mut flat_marker = KeyBuf::namespace(&t, &n, 0x16).map_err(fail)?;
+        flat_marker.id(c).map_err(fail)?;
+        if has(&flat.finish().map_err(fail)?) || has(&flat_marker.finish().map_err(fail)?) {
+            return Err(format!(
+                "{k}: an ungrouped version or marker exists (a legacy-layout write)"
+            ));
+        }
+        let mine: Vec<&Vec<u8>> = keys.iter().filter(|x| x.starts_with(&group)).collect();
+        let versions = mine
+            .iter()
+            .filter(|x| x.get(group.len()) == Some(&0x11))
+            .count();
+        if versions != 1
+            || mine
+                .iter()
+                .any(|x| validate_key(x).is_err() && x.get(group.len()) != Some(&0x1A))
+        {
+            return Err(format!(
+                "{k}: its group holds {versions} versions or a key that is not its own"
+            ));
+        }
+        match stored_marker(auth, s, bucket, k, c).await? {
+            Some(m) if m.outcome == MarkerOutcome::Committed as i32 => {}
+            m => return Err(format!("{k}: stored marker {m:?}, want Committed")),
+        }
+    }
+    Ok(())
+}
+
 /// Runs S1-S6 in order and returns each result. `raw` is a second client on the same deployment, used only by S6 to
 /// plant a record outside the authority.
 pub(crate) async fn run(
@@ -2312,6 +2480,10 @@ pub(crate) async fn run(
         Ok(s) => s,
         Err(e) => return vec![("setup", Err(e))],
     };
+
+    // S0 (D37 key layout K-1): as at storage's start, the empty store records layout 2 before anything is written,
+    // and the next check reads it back (ALLOW); S30 holds the refusals
+    out.push(("s0_metadata_layout", s0_metadata_layout(auth).await));
 
     // S1: publication, then resolve
     let s1 = async {
@@ -2493,7 +2665,7 @@ pub(crate) async fn run(
             return Err(format!("stage: {:?}", e.code()));
         }
         step_ok(
-            t.commit(Some(marker(&commit, bucket, "s7", &g))).await,
+            t.commit(Some(marker_s(&commit, bucket, "s7", &g)?)).await,
             "commit",
         )?;
         // PRESERVE: A reads both back exactly
@@ -2582,7 +2754,7 @@ pub(crate) async fn run(
                 }
             };
             if commit {
-                t.commit(Some(marker(&run_bytes(0x7F)?, bucket, "s14-outbox", sg)))
+                t.commit(Some(marker_s(&run_bytes(0x7F)?, bucket, "s14-outbox", sg)?))
                     .await
                     .map_err(|e| format!("commit: {:?}", e.code()))?;
             } else {
@@ -2652,6 +2824,10 @@ pub(crate) async fn run(
         "s26_first_lock_meets_a_newer_write",
         s26_first_lock_meets_a_newer_write(auth, &a, bucket).await,
     ));
+    out.push((
+        "s29_grouped_publication",
+        s29_grouped_publication(auth, raw, &a, bucket).await,
+    ));
     // S17-S18 need the servers' own counters; a run without the probe lists them as not run (the writer's job)
     if let Some(p) = probe {
         out.push((
@@ -2716,7 +2892,84 @@ pub(crate) async fn run(
             Err(e) => Err(e),
         },
     ));
+    // S30 last: it removes and rewrites the DeploymentDescriptor, restoring layout 2 before it returns
+    out.push((
+        "s30_metadata_layout_refusals",
+        s30_metadata_layout_refusals(auth, raw).await,
+    ));
     out
+}
+
+/// S0 (D37 key layout K-1, ALLOW): the first check on an empty store records layout 2 (`Recorded2Now`); the next
+/// finds it (`Recorded`).
+async fn s0_metadata_layout(auth: &TikvAuthority) -> Result<(), String> {
+    use nv_stx_cp_019_tikv_metadata::layout::LayoutGate;
+    match auth.check_metadata_layout().await {
+        Ok(LayoutGate::Recorded2Now) => {}
+        r => return Err(format!("first check on the empty store: {r:?}")),
+    }
+    match auth.check_metadata_layout().await {
+        Ok(LayoutGate::Recorded) => Ok(()),
+        r => Err(format!("second check: {r:?}")),
+    }
+}
+
+/// S30 (D37 key layout K-1, DENY): a store holding namespace records (every earlier scenario's) is refused when no
+/// layout is recorded (a store written before K1), and nothing is written by the refusal; a store recording layout 1
+/// is refused; with layout 2 restored it serves again (ALLOW).
+async fn s30_metadata_layout_refusals(
+    auth: &TikvAuthority,
+    raw: &TransactionClient,
+) -> Result<(), String> {
+    use nv_stx_cp_019_tikv_metadata::layout::{LayoutGate, LayoutRefusal};
+    use nv_stx_metadata::records::deployment_gc::{
+        self as dg, DeploymentDescriptor, METADATA_LAYOUT_GROUPED,
+    };
+    let key = dg::deployment_descriptor_key().map_err(|e| format!("{e:?}"))?;
+    let set = |layout: Option<u32>| {
+        let key = key.clone();
+        async move {
+            let value = match layout {
+                None => None,
+                Some(l) => Some(
+                    dg::encode_record(&key, &DeploymentDescriptor { metadata_layout: l }, 1)
+                        .map_err(|e| format!("{e:?}"))?,
+                ),
+            };
+            let mut t = raw.begin_optimistic().await.map_err(|e| e.to_string())?;
+            match value {
+                None => t.delete(key).await,
+                Some(v) => t.put(key, v).await,
+            }
+            .map_err(|e| e.to_string())?;
+            t.commit().await.map(|_| ()).map_err(|e| e.to_string())
+        }
+    };
+    let stored = || async {
+        let ts = raw.current_timestamp().await.map_err(|e| e.to_string())?;
+        raw.snapshot(ts, TransactionOptions::new_optimistic().read_only())
+            .get(key.clone())
+            .await
+            .map_err(|e| e.to_string())
+    };
+    set(None).await?;
+    match auth.check_metadata_layout().await {
+        Err(LayoutRefusal::PreK1Store) => {}
+        r => return Err(format!("namespace records, no layout: {r:?}")),
+    }
+    if stored().await?.is_some() {
+        return Err("the refused check wrote a layout".into());
+    }
+    set(Some(1)).await?;
+    match auth.check_metadata_layout().await {
+        Err(LayoutRefusal::Layout(1)) => {}
+        r => return Err(format!("layout 1: {r:?}")),
+    }
+    set(Some(METADATA_LAYOUT_GROUPED)).await?;
+    match auth.check_metadata_layout().await {
+        Ok(LayoutGate::Recorded) => Ok(()),
+        r => Err(format!("layout 2 restored: {r:?}")),
+    }
 }
 
 /// S24 (SEAM-03 §3.14, WP-D3-02 task 3; XO GO of 8 November 2026): the broker instance lease and the GC coordinator on
@@ -2728,6 +2981,12 @@ pub(crate) async fn run(
 ///   GC call answers OK or PD-newer, and the recorded SafePoint is that value.
 /// - DENY/ALLOW (reads, OD-MD-35): a snapshot pinned at a timestamp the safe point passed is `MD_SNAPSHOT_TOO_OLD`; a
 ///   fresh one reads.
+/// - CT-MD-66 real-TiKV half (records, never decides): a raw read below PD's GC safe point after TiKV's eager GC
+///   collected the history there (this test's TiKV runs `gc.enable-compaction-filter = false`), polled for at most
+///   40 s and printed as `s24 below-gc`. Pinned TiKV v8.5.8, first run 8 November 2026: absent with no error, 4.0 s
+///   after the GC call. TiKV is not a second guard: CP-019's `check_read_ts` and the hold bound below
+///   `min_mvcc_history` are the only ones. Harness health: before any GC the probe reads v1 at its timestamp and v2
+///   now; a later version at the old timestamp fails the scenario.
 /// - DENY (lost epoch): a second instance takes the coordinator lease after the first one's lapses; the first one's
 ///   advancement at its old epoch writes nothing (the SafePoint revision is unchanged).
 /// - DENY (expiry): the first broker's lease, left unrenewed past expiry + grace, is fenced by the new coordinator; its
@@ -2771,6 +3030,25 @@ async fn s24_mvcc_safe_point(raw: &TransactionClient, a: &MetadataScope) -> Resu
                 r.map(|x| x.map_err(|e| e.code()))
             ));
         }
+    }
+    // CT-MD-66 real-TiKV half: `v1` is visible only at `below_ts`, which the coming safe point passes (`v2` follows)
+    let below_key = b"\xFEnvstx-s24/below-gc".to_vec();
+    let raw_get = |ts: tikv_client::Timestamp| {
+        let k = below_key.clone();
+        async move {
+            raw.snapshot(ts, TransactionOptions::new_optimistic().read_only())
+                .get(k)
+                .await
+        }
+    };
+    raw_write(raw, below_key.clone(), Some(b"v1".to_vec())).await?;
+    let below_ts = raw.current_timestamp().await.map_err(|e| e.to_string())?;
+    raw_write(raw, below_key.clone(), Some(b"v2".to_vec())).await?;
+    // harness health: before any GC the probe reads v1 at below_ts and v2 now (else the probe proves nothing)
+    let now = raw.current_timestamp().await.map_err(|e| e.to_string())?;
+    match (raw_get(below_ts.clone()).await, raw_get(now).await) {
+        (Ok(Some(a)), Ok(Some(b))) if a == b"v1" && b == b"v2" => {}
+        r => return Err(format!("below-gc probe before GC: {r:?}")),
     }
     // the pinned timestamp the later read DENY uses (its snapshot dropped at once)
     let pinned = {
@@ -2864,6 +3142,48 @@ async fn s24_mvcc_safe_point(raw: &TransactionClient, a: &MetadataScope) -> Resu
         .await
         .map(|_| ())
         .map_err(code)?;
+    // CT-MD-66 real-TiKV half (SEAM-03 §3.7b "qualify in M0"): what TiKV itself answers for a read below its GC safe
+    // point once the history there is gone. PD's GC safe point is now sp2 > below_ts; the eager GC worker (the test's
+    // TiKV runs `gc.enable-compaction-filter = false`) polls PD and deletes v1. Poll the raw read at below_ts until it
+    // stops answering v1, at most 40 s, and record exactly what it answers. CP-019 itself refused that timestamp above
+    // (`MD_SNAPSHOT_TOO_OLD`, before any read): this records whether TiKV is a second guard or not.
+    if below_ts.version() >= sp2 {
+        return Err(format!(
+            "below_ts {} not below the safe point {sp2}",
+            below_ts.version()
+        ));
+    }
+    let probe_start = Instant::now();
+    let seen = loop {
+        match raw_get(below_ts.clone()).await {
+            Ok(Some(v)) if v == b"v1" && probe_start.elapsed() < Duration::from_secs(40) => {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            Ok(Some(v)) if v == b"v1" => {
+                break "v1 (history not yet collected after 40 s)".to_owned();
+            }
+            Ok(Some(v)) => {
+                // a later version at an older timestamp is wrong data, not an observation
+                return Err(format!(
+                    "below-gc probe: a read at below_ts answered another version {:?}",
+                    String::from_utf8_lossy(&v)
+                ));
+            }
+            Ok(None) => break "absent, no error (an empty answer)".to_owned(),
+            Err(e) => break format!("error: {e}"),
+        }
+    };
+    eprintln!(
+        "tikv-pd-fit: s24 below-gc: raw read at {} (safe point {sp2}) after {:.1} s answered {seen}",
+        below_ts.version(),
+        probe_start.elapsed().as_secs_f64()
+    );
+    // the fresh read still answers the current value
+    let now = raw.current_timestamp().await.map_err(|e| e.to_string())?;
+    match raw_get(now).await {
+        Ok(Some(v)) if v == b"v2" => {}
+        r => return Err(format!("below-gc probe, current value: {r:?}")),
+    }
     // DENY (lost epoch): let both leases lapse, a second instance takes the coordinator lease
     // TTL 6 s + grace 2 s past the last renewal and hold, with 1.5 s of margin
     tokio::time::sleep(Duration::from_millis(9_500)).await;
@@ -3161,7 +3481,7 @@ async fn s11_resolve_read(
         return Err(format!("stage: {:?}", e.code()));
     }
     step_ok(
-        t.commit(Some(marker(&commit, bucket, "s11", &g))).await,
+        t.commit(Some(marker_s(&commit, bucket, "s11", &g)?)).await,
         "commit",
     )?;
     // every namespace stripe of both namespaces, raw: A at policy generation 4, B at 6. S11 writes B's own stripes, so

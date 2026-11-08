@@ -1,0 +1,6 @@
+# ReadLease (namespace 0x1A), tuple family:u8
+# expect: ok
+01 30 11 11 11 11 11 11 11 11 11 11 11 11 11 11
+11 11 22 22 22 22 22 22 22 22 22 22 22 22 22 22
+22 22 1A 10 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A 5A
+5A 5A 5A 5A 61 2F 62 00 FF 63 00 01

@@ -1387,6 +1387,7 @@ ARCH (ADMIN §2 L80-L83; MVP §15 L1041-L1043)]:
 | `data.reader` / `data.writer` / `data.full` | Namespace, Bucket or Prefix | read+list / write+delete+tag / both + multipart | yes; never retention bypass, legal hold or `WRITE_DAC` |
 | `automation.*` | any | narrow sets for service accounts | as bound |
 | `node.admin`, `node.operator`, `node.read-only`, `node.recovery`, `node.console-delegate`, `node.kms-officer`, `dev.session` | Node | §3.19 | none |
+| `console.admin`, `console.read-only` (#1330, lands with it) | Console | §3.19 "Console administrator roles" | none |
 
 [PROPOSED] A user who creates a bucket receives an explicit, audited, revocable `data.full` binding on that bucket
 in the same transaction, unless the namespace profile disables it (OD-AUZ-26). Ownership never implies data rights
@@ -2683,6 +2684,27 @@ L338), and full source/core debugging uses scoped grants (COV §5 L136).
 | First cluster super administrator | single-use operation while the system realm has no `system.super-admin` binding; requires a `node.admin` session on an admitted cluster member plus the cluster bootstrap secret created at cluster formation and shown once locally; creates a platform principal with an operator-chosen credential; then closed for the cluster lifetime [PROPOSED] |
 | Console channel | the card authorizes each request against the binding's delegated action set and binding generation; the console administrator's identity is recorded as `on_behalf_of` for audit only [PROPOSED] (DIST §4 L115) |
 
+[PROPOSED] (#1330, lane nv-stx4, lands with it; WP-D1-01 T3, the XO's narrowed shape and the SEAM-14 (nv-stx7) and
+SEAM-23 (nv-stx3) owners' conditions of 8 November 2026) **Console administrator roles.** The console's own broker
+(§2) gives each console administrator one role, and one action gate in nv-stx-console's router decides every route
+before any handler, from SEAM-23 §11's action per route:
+
+| Role | Holds |
+|---|---|
+| `console.admin` | every console action |
+| `console.read-only` | only the routes whose row is marked `read` |
+
+| Condition | Rule |
+|---|---|
+| 1. The role on every write | the role is a code byte on the console store's `0xC002` admin record, written on every write of that record (the first administrator `init` creates is `console.admin`). Only a legacy record without the byte reads as `console.admin`, so an upgrade locks nobody out; an unknown code decodes as unknown and holds no console action (never admin), with a deny test |
+| 2. Explicit read flags | `ROUTE_ACTIONS` has one row per served console route, with its action and an explicit `read` flag, never derived from the HTTP method. Reads: the pending-authorizations list, the registered-devices list, the `/dev/v1` sessions, os-actions, builds and artifacts listings. Not reads: the `user_code` lookup (a live-code oracle), one authorization, the grants, one device, artifact items, bundles, core-bootstraps and every write. An unlisted route needs `console.admin` (deny by default); `/v1/me` and `/v1/auth/` act on the caller's own account |
+| 3. The live role | the gate reads the role from the store on every request, so a demotion applies to the caller's next request with no session change; a refusal is `AUZ_DENIED` (403). `GET /v1/me` reports the stored role. The test demotes and re-promotes one live session |
+| 4. Lockout and audit, owed | no route changes a role yet. The route that adds it also adds the last-`console.admin` lockout check and a `con.*` audit kind for the change (SEAM-23/SEAM-18, for example `con.admin.role_changed`); until then neither is owed |
+
+Rollback: an older nv-stx-console cannot open a store whose `0xC002` record carries the role byte. It reads the record
+as damaged and fails closed, never as admin. Going back past #1330 therefore needs the store
+from before the upgrade, or the newer binary.
+
 [PROPOSED] Node-scope persistence. The node realm lives in the SEAM-19 §3.20 host installation journal (bounded,
 crash-safe, holding trust and node credentials and consumed claims [ARCH] (ADMIN §1.1 L36)); SEAM-19 owns the file
 layout, frame and record-type registry and AUZ is the payload owner of these records, matching SEAM-17 §3.13.1:
@@ -3818,4 +3840,7 @@ follow the same append-only rule.
 | 1.0 | 7 November 2026 | §3.11 adds the read decision cache: nv-stx-lb may decide GetObject and HeadObject from a cached ReadPolicyState answer (TTL 2 s, at most 1,024 slots, one answer per policy stripe), sound because ResolveRead rechecks the policy generation and every guard pair; a refusal from a cached answer is retried once uncached, and no other operation reads the cache (INV-AUZ-29), as #1032 built it (lane nv-stx7, D37 GET); [PROPOSED]; clarified in place at 1.0 |
 | 1.0 | 7 November 2026 | §3.12: a PutObject whose bucket ID nv-stx-lb already holds (a hint per endpoint, credential and bucket name, each with its generation, from an earlier `ReadPolicyState` #1) issues #2 alone; #2's answer decides only when it names the hinted bucket (so it is #2 of an attempt whose #1 answered the hint, at one read timestamp, INV-AUZ-29), and any other outcome drops the hint and runs #1 and #2 once as the request's one retry, at most three reads (INV-AUZ-62); other operations keep two requests (lane nv-stx2, D37 item C fix (a): the two round trips were 5.7 of the lb's 6.9 ms at 1 MiB PUT c1); [PROPOSED]; clarified in place at 1.0 |
 | 1.0 | 7 November 2026 | §3.11's read decision cache extends to PutObject (D37 item C (b) step 2, lane nv-stx2; XO design ruling of 7 November 2026): sound because storage step 6 rereads a PUT `Dispatch`'s carried guard pairs and policy generation in its own snapshot (§3.15 holder step 6 items 2-4, #1159) and refuses a moved one `AUZ_STALE_GENERATION` before `Accepted`; the lb then drops the bucket's slots and decides once more, uncached, relaying again only if that fresh decision allows (one re-decision; a second stale refusal, or one after `Accepted`, is the answer); two lbs and a restarted lb need nothing more, since freshness is storage's per PUT; a revoke landing mid-body stays G2's (SEAM-05, owed) (INV-AUZ-29); [PROPOSED]; clarified in place at 1.0 |
+| 1.0 | 8 November 2026 | #1105 (lane nv-stx5): §3.15 point 3 states the first-seen table's bound (16,384 entries per session, reclaimed only when full, a full table of live entries refuses and evicts nothing) and the lb's 5 s object-token `ttl_ms`; CT-AUZ-62 gains the prune-only-when-full DENY and the 3,200/s PRESERVE. No new INV, OD or error code; clarified in place at 1.0 |
+| 1.0 | 8 November 2026 | #1099 (B3, lane nv-stx7, owner text): §3.15 after the holder verification table, step 6 for an unresolved `Current` GET (storage re-reads every carried `policy_guards` pair in the held snapshot it resolves in, `HeldSnapshot::guards_current`, `check_context`'s rules; a moved or unknown guard is `AUZ_STALE_GENERATION` and the lb evicts its cached decision; a failed read `AUZ_DEPENDENCY_UNAVAILABLE`; the resolved paths unchanged); Issuer K1 "An unresolved `Current` read" (`ObjectRead` with no `read_generation`, step 5 compares the generation only when bound, the holder pins its step-6 resolve, single use, the token binds [0, u64::MAX) and never `range_spec` (served range in `HeadConfirm.served`), K8 applies, a cached decision is redone uncached on `STALE_GENERATION`). Clarified in place at 1.0. [PROPOSED] |
+| 1.0 | 8 November 2026 | #1140 (q40 B, lane nv-stx7): INV-AUZ-29 gains the operator's lease rule as an [ARCH] amendment citing q40 B (7 November 2026, 17:56 AEDT), in q40 B's words only ("a storage-local version-head cache with lease invalidation; writers revoke in-commit; a cached guard decision never outlives a revocation"), plus a [PROPOSED] sentence pointing to SEAM-03 INV-MD-62's #1140 clauses (i)-(iv). Clarified in place at 1.0. |
 <!-- nv-stx:seam-changelog end -->

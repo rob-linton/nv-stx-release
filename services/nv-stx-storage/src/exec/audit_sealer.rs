@@ -34,8 +34,8 @@ use nv_stx_errors::{Deadline, NvStxError, err};
 use nv_stx_identity::keystore::{Pkcs8KeyStore, ServiceKeyStore};
 use nv_stx_kernel::ids::{self, Storage};
 use nv_stx_metadata::authority::{
-    AuditBatchKey, GuardedTxn, MAX_OUTBOX_READ, MetadataAuthority, MetadataScope, OutboxClassPage,
-    OutboxConsumerKey, TxnOptions,
+    AuditBatchKey, GuardedTxn, MAX_OUTBOX_READ, MarkerPut, MetadataAuthority, MetadataScope,
+    OutboxClassPage, OutboxConsumerKey, TxnOptions, commit_placed,
 };
 use nv_stx_metadata::outbox::EventClass;
 use nv_stx_metadata::records::audit_batch::{AuditBatchBody, MAX_AUDIT_BATCH_BODY};
@@ -566,7 +566,8 @@ impl AuditSealer {
                     generation: mint_bytes::<InternalGenerationKind>()?.to_vec(),
                     expires_after_ns: 0,
                 };
-                t.commit(Some(marker)).await?;
+                // D37 K1: a seal publishes no object; its marker stays at `0x16 commit_id`
+                commit_placed(t, MarkerPut::standalone, marker).await?;
                 if let Some(fp) = self.failpoint {
                     fp.hit(SealFailpoint::AfterCommit);
                 }

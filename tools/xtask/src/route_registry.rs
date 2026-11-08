@@ -36,6 +36,9 @@ pub const OPENAPI: &str = "schemas/openapi/nv-stx-management.v1.openapi.json";
 /// Outputs outside [`OUT_DIR`] that `--check` compares too.
 pub const EXTRA_OUTPUTS: &[&str] = &[OPENAPI];
 
+/// The `page_size` default of SEAM-17 §3.5 (a row's `page_bounds` override the bounds; the default is moved inside them).
+const PAGE_SIZE_DEFAULT: u32 = 100;
+
 /// The one route served without a session (SEAM-17 OD-MGT-27): its OpenAPI `security` is empty.
 const AUTH_ENTRY: (&str, &str) = ("POST", "/v1/auth/sessions");
 /// SEAM-17 §3.25 `x-nv-stx-channel-group` names, in code order 1..=8.
@@ -583,6 +586,23 @@ fn openapi_operation(row: &Row) -> Value {
             json!({ "name": h.name, "in": "header", "required": h.required, "schema": h.schema }),
         );
     }
+    // a paged row's query words (SEAM-17 §3.5): `page_size` with the row's bounds and the §3.5 default moved inside
+    // them, and the opaque `cursor`
+    if let Some(b) = &row.page_bounds {
+        let default = if PAGE_SIZE_DEFAULT < b.min {
+            b.min
+        } else if PAGE_SIZE_DEFAULT > b.max {
+            b.max
+        } else {
+            PAGE_SIZE_DEFAULT
+        };
+        params.push(
+            json!({ "name": "page_size", "in": "query", "required": false, "schema": {
+            "type": "integer", "minimum": b.min, "maximum": b.max, "default": default } }),
+        );
+        params.push(json!({ "name": "cursor", "in": "query", "required": false,
+            "schema": { "type": "string" } }));
+    }
     if !params.is_empty() {
         op.insert("parameters".into(), Value::Array(params));
     }
@@ -638,9 +658,11 @@ fn openapi_operation(row: &Row) -> Value {
     Value::Object(op)
 }
 
+/// The network management document `agent.mgmt` serves at `/v1/openapi.json`. A `local_only` row is served only on
+/// `agent.mgmt.local`, so it has no path here; the route registry and the coverage manifest keep it.
 fn render_openapi(r: &Registry, frame: &Frame) -> Result<String> {
     let mut paths: BTreeMap<String, Map<String, Value>> = BTreeMap::new();
-    for row in &r.routes {
+    for row in r.routes.iter().filter(|row| row.class.kind != "local_only") {
         let item = paths.entry(row.path_template.clone()).or_default();
         if !item.contains_key("parameters") {
             let names = template_params(&row.path_template).map_err(anyhow::Error::msg)?;
@@ -890,6 +912,46 @@ mod tests {
         );
     }
 
+    /// #1310 MED-2: a row with `page_bounds` declares its query words, `page_size` (an integer with the row's bounds
+    /// and SEAM-17 §3.5's default of 100, moved inside them) and `cursor` (a string), both optional, after the header
+    /// parameters; a row without bounds declares no query parameter.
+    #[test]
+    fn page_bounds_rows_declare_their_query_parameters() {
+        let paged = |min: u32, max: u32| {
+            row("me.get", "GET", "/v1/me").replace(
+                r#""page_bounds":null"#,
+                &format!(r#""page_bounds":{{"min":{min},"max":{max}}}"#),
+            )
+        };
+        let query = |doc: &Value, path: &str| -> Vec<Value> {
+            doc["paths"][path]["get"]["parameters"]
+                .as_array()
+                .map(|ps| ps.iter().filter(|p| p["in"] == "query").cloned().collect())
+                .unwrap_or_default()
+        };
+        for ((min, max), default) in [((1, 500), 100), ((2, 50), 50), ((200, 1000), 200)] {
+            let with = paged(min, max);
+            assert_ne!(with, row("me.get", "GET", "/v1/me"), "the fixture moved");
+            let out = generate_from(
+                &reg(&[with, row("things.get", "GET", "/v1/things/{item_id}")]),
+                FRAME,
+            )
+            .unwrap();
+            let doc: Value = serde_json::from_str(&out[1].1).unwrap();
+            assert_eq!(
+                query(&doc, "/v1/me"),
+                vec![
+                    json!({ "name": "page_size", "in": "query", "required": false, "schema": {
+                        "type": "integer", "minimum": min, "maximum": max, "default": default } }),
+                    json!({ "name": "cursor", "in": "query", "required": false,
+                        "schema": { "type": "string" } }),
+                ],
+                "{min}..={max}"
+            );
+            assert!(query(&doc, "/v1/things/{item_id}").is_empty());
+        }
+    }
+
     /// DENY: a duplicate operation, and a duplicate (method, path) even under another parameter name.
     #[test]
     fn duplicates_are_refused() {
@@ -967,6 +1029,64 @@ mod tests {
         );
     }
 
+    /// A `local_only` row is served only on `agent.mgmt.local`: the network document has no path for it, while a
+    /// builtin row beside it keeps its path. The Rust registry still compiles the local row.
+    #[test]
+    fn a_local_only_row_has_no_path_in_the_network_document() {
+        let builtin = row("me.get", "GET", "/v1/me");
+        let local = row("local.node.claim", "POST", "/local/v1/node/claim").replacen(
+            r#""class":{"kind":"builtin"}"#,
+            r#""class":{"kind":"local_only"}"#,
+            1,
+        );
+        assert!(local.contains(r#""kind":"local_only""#), "{local}");
+        // the test registry declares path parameter item_id, which some row must use
+        let item = row("things.get", "GET", "/v1/things/{item_id}");
+        let out = generate_from(&reg(&[builtin, item, local]), FRAME).unwrap();
+        let doc: Value = serde_json::from_str(&out[1].1).unwrap();
+        let paths = doc["paths"].as_object().unwrap();
+        assert_eq!(doc["paths"]["/v1/me"]["get"]["operationId"], "me.get");
+        assert_eq!(
+            doc["paths"]["/v1/things/{item_id}"]["get"]["operationId"],
+            "things.get"
+        );
+        assert!(
+            paths.get("/local/v1/node/claim").is_none(),
+            "{:?}",
+            paths.keys()
+        );
+        assert!(!out[1].1.contains("local.node.claim"), "{}", out[1].1);
+        assert_eq!(paths.len(), 2, "{:?}", paths.keys());
+        assert!(
+            out[0]
+                .1
+                .contains("operation: crate::route::OperationName(\"local.node.claim\"),")
+        );
+        assert!(out[0].1.contains("RouteClass::LocalOnly,"));
+    }
+
+    /// The committed network document has no `/local/v1` path (LocalOnly rows live on `agent.mgmt.local` only), and
+    /// what codegen renders from the committed registry agrees.
+    #[test]
+    fn the_committed_network_document_has_no_local_path() {
+        let committed: Value =
+            serde_json::from_str(&std::fs::read_to_string(crate::root().join(OPENAPI)).unwrap())
+                .unwrap();
+        let rendered: Value =
+            serde_json::from_str(&generate(&crate::root()).unwrap()[1].1).unwrap();
+        for doc in [&committed, &rendered] {
+            let paths = doc["paths"].as_object().unwrap();
+            assert!(!paths.is_empty());
+            let local: Vec<&String> = paths.keys().filter(|p| p.starts_with("/local/")).collect();
+            assert!(local.is_empty(), "{local:?}");
+            assert!(
+                paths.keys().all(|p| p.starts_with("/v1/")),
+                "{:?}",
+                paths.keys()
+            );
+        }
+    }
+
     /// The committed registry validates and renders (the drift itself is `codegen --check`'s).
     #[test]
     fn committed_registry_generates() {
@@ -982,7 +1102,13 @@ mod tests {
         .unwrap();
         let rows = registry["routes"].as_array().unwrap();
         assert!(rows.len() >= 19, "the registry lost rows: {}", rows.len());
-        assert_eq!(ops.len(), rows.len(), "{ops:?}");
+        // a LocalOnly row is served on agent.mgmt.local only and has no operation in the network document
+        let network = rows
+            .iter()
+            .filter(|r| r["class"]["kind"] != "local_only")
+            .count();
+        assert!(network < rows.len(), "the registry has a LocalOnly row");
+        assert_eq!(ops.len(), network, "{ops:?}");
         assert_eq!(
             doc["paths"]["/v1/system/upgrades"]["get"]["x-nv-stx-stage"], "M1",
             "a Reserved row keeps its stage"

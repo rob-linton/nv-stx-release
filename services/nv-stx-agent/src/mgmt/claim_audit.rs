@@ -244,11 +244,39 @@ pub(crate) fn record(
 ) -> Result<(u16, u16, Vec<u8>), CoreAuditError> {
     let id = AuditEventId::generate(&mut OsEntropy(SystemRandom::new()))
         .map_err(|_| CoreAuditError::Entropy)?;
-    let bytes =
-        encode(&event(*id.as_bytes(), node, occurred_unix_ns, e)).map_err(CoreAuditError::Codec)?;
+    let mut ev = event(*id.as_bytes(), node, occurred_unix_ns, e);
+    stamp_request(&mut ev);
+    let bytes = encode(&ev).map_err(CoreAuditError::Codec)?;
     let version = u16::try_from(SCHEMA_VERSION)
         .map_err(|_| CoreAuditError::Codec(AuditCodecError::Invalid("schema_version")))?;
     Ok((AUDIT_RECORD, version, bytes))
+}
+
+thread_local! {
+    /// The request whose handler is running on this thread inside [`in_request`].
+    static REQUEST: std::cell::Cell<Option<[u8; 16]>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f` with `rq` as the request every [`record`] built on this thread carries (`request_id`, SEAM-18 field 12).
+/// The bootstrap store builds the claim's batch records synchronously on the caller's thread, inside
+/// `nv_stx_auth`'s `Bootstrap`, whose API carries no request; the scope ends with `f`, also when it unwinds.
+pub(crate) fn in_request<T>(rq: &nv_stx_types::id::RequestId, f: impl FnOnce() -> T) -> T {
+    struct Restore(Option<[u8; 16]>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            REQUEST.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = Restore(REQUEST.with(|c| c.replace(Some(*rq.as_bytes()))));
+    f()
+}
+
+/// Sets `ev.request_id` (field 12) to the request of the enclosing [`in_request`] scope, if any.
+pub(crate) fn stamp_request(ev: &mut AuditEvent) {
+    // SEAM-20 INV-ERR-13: the request this batch answers, so an unknown outcome reconciles by request ID
+    if let Some(rq) = REQUEST.with(std::cell::Cell::get) {
+        ev.request_id = rq.to_vec();
+    }
 }
 
 /// `unix_ms` as Unix nanoseconds, `None` past `i64`.

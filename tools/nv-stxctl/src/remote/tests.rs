@@ -60,8 +60,8 @@ fn pem(der: &[u8]) -> String {
     )
 }
 
-/// A card: its server config and its MK certificate written to `<dir>/mgmt-ca.pem`.
-fn card(dir: &Path) -> (Arc<ServerConfig>, PathBuf) {
+/// A card: its server config and its MK certificate written to `<dir>/mgmt-ca.pem` (also the profile tests' card).
+pub(crate) fn card(dir: &Path) -> (Arc<ServerConfig>, PathBuf) {
     let store = Arc::new(FileKeyStore::create(dir.join("keys")).unwrap());
     let id = activate(store.as_ref()).unwrap();
     let node = nv_stx_types::id::NodeId::from_bytes(id.node_id).unwrap();
@@ -604,6 +604,81 @@ fn the_discovery_verbs_and_api_get() {
     let _ = std::fs::remove_dir_all(d);
 }
 
+/// A capabilities body with an available, a not-installed and a dependency-unavailable feature (S1.6 task 4).
+const CAPS: &str = r#"{"authority_scope":"node","authority_id":"nd_00000000000000000000000001","api_versions":["v1"],"registry_version":1,"features":[{"feature_id":"API-B24","state":"implemented-unqualified","stage":"M0"},{"feature_id":"API-B04","state":"unavailable","stage":"M1","code":"feature_not_installed","missing":[{"provider_role":"product_admin"}]},{"feature_id":"API-B29","state":"unavailable","stage":"M0","code":"dependency_unavailable","missing":[{"provider_role":"product_admin"},{"dependency":"packages_store"}]}]}"#;
+
+/// `capabilities show` (S4-R7): the table is FEATURE STATE STAGE CODE MISSING, `-` for an empty cell, MISSING
+/// comma-joined; `--output json` prints the body unchanged, and that body decodes with the new members. DENY: an
+/// inconsistent feature status is no table (the raw body prints).
+#[test]
+fn capabilities_show_renders_feature_states() {
+    let t = capabilities_table(CAPS.as_bytes()).unwrap();
+    let rows: Vec<Vec<&str>> = t.lines().map(|l| l.split_whitespace().collect()).collect();
+    assert_eq!(
+        rows,
+        vec![
+            vec!["FEATURE", "STATE", "STAGE", "CODE", "MISSING"],
+            vec!["API-B24", "implemented-unqualified", "M0", "-", "-"],
+            vec![
+                "API-B04",
+                "unavailable",
+                "M1",
+                "feature_not_installed",
+                "provider_role=product_admin"
+            ],
+            vec![
+                "API-B29",
+                "unavailable",
+                "M0",
+                "dependency_unavailable",
+                "provider_role=product_admin,dependency=packages_store"
+            ],
+        ]
+    );
+    let lines: Vec<&str> = t.lines().collect();
+    assert_eq!(
+        lines[0].find("MISSING"),
+        lines[2].find("provider_role="),
+        "{t}"
+    );
+    let (code, out, lines) = run_seq(
+        Command::CapabilitiesShow,
+        Output::Table,
+        vec![(200, CAPS.to_owned())],
+        "caps-table",
+    );
+    assert_eq!(
+        (code, lines),
+        (0, vec!["GET /v1/capabilities HTTP/1.1".to_owned()])
+    );
+    assert_eq!(String::from_utf8(out).unwrap(), t);
+    let (code, out, _) = run_seq(
+        Command::CapabilitiesShow,
+        Output::Json,
+        vec![(200, CAPS.to_owned())],
+        "caps-json",
+    );
+    assert_eq!(code, 0);
+    assert_eq!(out, CAPS.as_bytes(), "json is the body unchanged");
+    let c: Capabilities = serde_json::from_slice(&out).unwrap();
+    assert_eq!(
+        c.features[2].missing,
+        vec![
+            nv_stx_mgmt_api::discovery::MissingDependency::ProviderRole(
+                nv_stx_mgmt_api::discovery::ProviderRole::ProductAdmin
+            ),
+            nv_stx_mgmt_api::discovery::MissingDependency::Dependency(
+                nv_stx_mgmt_api::discovery::HostDependency::PackagesStore
+            ),
+        ]
+    );
+    // DENY: unavailable with no code is not a capabilities body, so no table
+    let odd = CAPS.replacen(r#","code":"feature_not_installed""#, "", 1);
+    assert_ne!(odd, CAPS);
+    assert_eq!(capabilities_table(odd.as_bytes()), None);
+    assert_eq!(capabilities_table(br#"{"x":1}"#), None);
+}
+
 /// The operation of one built request: its request line resolved against the compiled route registry.
 fn operation_of(request: &str) -> &'static str {
     let line = request.lines().next().unwrap();
@@ -706,6 +781,7 @@ fn cli_calls_resolve_to_their_operations() {
             }),
         ),
         ("system health show", get(Command::SystemHealthShow)),
+        ("config show", get(Command::ConfigShow)),
         ("trust show", get(Command::TrustShow)),
         ("trust update", client.trust_update_head(7, key, 2).unwrap()),
         ("operations list", get(Command::OperationsList)),
@@ -1067,8 +1143,94 @@ fn node_topology_show_runs_readiness_then_the_item() {
     assert_eq!(out, format!("{PROBLEM}\n").into_bytes());
 }
 
-/// An audit list view v1 body: one event and one unreadable record, and a next cursor.
-const AUDIT: &str = r#"{"node_id":"nd_00000000000000000000000001","authority_scope":"node","items":[{"position":"7","event_id":"au_00000000000000000000000001","kind":"mgt.session.created","kind_code":458756,"occurred_at":"2025-11-06T03:33:20.123Z","action":8,"outcome":{"result":"succeeded","code":null},"actor":{"form":"principal","principal_id":"pr_00000000000000000000000002","session_id":"cr_00000000000000000000000003"},"target":{"kind":"node_session","id":"cr_00000000000000000000000003"},"source":{"service":"agent","node_id":"nd_00000000000000000000000001"},"request_id":null,"operation_id":null,"reason":null,"mode":{"mode":"production","development_epoch":null},"claim_class":"runtime_observed","sealed":false,"verified":false,"details_omitted":false},{"position":"9","unreadable":true},{"position":"12","event_id":"au_00000000000000000000000004","kind":null,"kind_code":2147418113,"occurred_at":null,"action":0,"outcome":{"result":"denied","code":"AUZ_LOGIN_FAILED"},"actor":{"form":"anonymous"},"target":{"kind":"node","id":null},"source":{"service":null,"node_id":null},"request_id":null,"operation_id":null,"reason":null,"mode":{"mode":"unspecified","development_epoch":null},"claim_class":"unspecified","sealed":false,"verified":false,"details_omitted":true}],"next_cursor":"0100000000000000","truncated_before":null,"independent_copy":"none"}"#;
+/// An audit list view v1 body: a session event; a refused login (position 8), byte for byte the item nv-stx-agent
+/// serves for it (`REFUSED_ITEM` in its `mgmt/session/tests.rs`, #1310 MED-3); an unreadable record; an event of an
+/// unregistered kind with no representable time; and a next cursor.
+const AUDIT: &str = r#"{"node_id":"nd_00000000000000000000000001","authority_scope":"node","items":[{"position":"7","event_id":"au_00000000000000000000000001","kind":"mgt.session.created","kind_code":458756,"occurred_at":"2025-11-06T03:33:20.123Z","action":8,"outcome":{"result":"succeeded","code":null},"actor":{"form":"principal","principal_id":"pr_00000000000000000000000002","session_id":"cr_00000000000000000000000003"},"target":{"kind":"node_session","id":"cr_00000000000000000000000003"},"source":{"service":"agent","node_id":"nd_00000000000000000000000001"},"request_id":null,"operation_id":null,"reason":null,"mode":{"mode":"production","development_epoch":null},"claim_class":"runtime_observed","sealed":false,"verified":false,"details_omitted":false},{"position":"8","event_id":"au_2tb9d5mpjtb9d5mpjtb9d5mpjt","kind":"mgt.session.login_failed","kind_code":458758,"occurred_at":"2025-11-06T03:33:20.123Z","action":8,"outcome":{"result":"denied","code":"AUZ_LOGIN_FAILED"},"actor":{"form":"anonymous"},"target":{"kind":"node","id":null},"source":{"service":"agent","node_id":"nd_2000000000000000000000001q"},"request_id":null,"operation_id":null,"reason":null,"mode":{"mode":"production","development_epoch":null},"claim_class":"runtime_observed","sealed":false,"verified":false,"details_omitted":true},{"position":"9","unreadable":true},{"position":"12","event_id":"au_00000000000000000000000004","kind":null,"kind_code":2147418113,"occurred_at":null,"action":0,"outcome":{"result":"denied","code":"AUZ_LOGIN_FAILED"},"actor":{"form":"anonymous"},"target":{"kind":"node","id":null},"source":{"service":null,"node_id":null},"request_id":null,"operation_id":null,"reason":null,"mode":{"mode":"unspecified","development_epoch":null},"claim_class":"unspecified","sealed":false,"verified":false,"details_omitted":true}],"next_cursor":"0100000000000000","truncated_before":null,"independent_copy":"none"}"#;
+
+/// `config show` (S5c-R5) parses with no operand or option, targets `GET /v1/system/config`, and renders the pinned
+/// key/value table followed by the footprint; the view is decoded strictly, so a body that is not exactly view v1 is
+/// no table (the raw body is printed instead).
+#[test]
+fn the_config_verb_parses_and_renders_its_table() {
+    let g = ["--endpoint", "https://h:1", "--ca-file", "/c"];
+    let parse = |words: &[&str]| parse_argv(&[&g[..], words].concat()).map(|r| r.command);
+    assert_eq!(parse(&["config", "show"]), Ok(Command::ConfigShow));
+    assert!(parse(&["config", "show", "x"]).is_err());
+    assert!(parse(&["config", "show", "--page-size", "1"]).is_err());
+    assert_eq!(
+        get_target(&Command::ConfigShow).as_deref(),
+        Some("/v1/system/config")
+    );
+    assert_eq!(
+        config_table(CONFIG.as_bytes()).unwrap(),
+        "NODE          nd_0000000000000000000000000r\n\
+         GENERATION    0\n\
+         DESIRED       none\n\
+         DEVELOPMENT   production (epoch 1)\n\
+         VERIFICATION  production_signed\n\
+         {\"schema\":\"footprint-report.v1\"}\n"
+    );
+    let dev = CONFIG.replacen(
+        r#"{"mode":"production_signed"}"#,
+        r#"{"mode":"development_unsigned_allowed","development_epoch":"4"}"#,
+        1,
+    );
+    assert_ne!(dev, CONFIG);
+    let t = config_table(dev.as_bytes()).unwrap();
+    assert!(
+        t.contains("VERIFICATION  development_unsigned_allowed\n"),
+        "{t}"
+    );
+    // strict: an unknown member, a non-null desired or a non-canonical generation is not the view
+    for bad in [
+        CONFIG.replacen(r#""generation""#, r#""x":1,"generation""#, 1),
+        CONFIG.replacen(r#""desired":null"#, r#""desired":{}"#, 1),
+        CONFIG.replacen(r#""generation":"0""#, r#""generation":"00""#, 1),
+    ] {
+        assert_ne!(bad, CONFIG);
+        assert_eq!(config_table(bad.as_bytes()), None, "{bad}");
+    }
+}
+
+/// The v1 `GET /v1/system/config` body the double serves (S5c).
+const CONFIG: &str = r#"{"node_id":"nd_0000000000000000000000000r","authority_scope":"node","generation":"0","desired":null,"development":{"mode":"production","development_epoch":"1"},"verification_policy":{"mode":"production_signed"},"footprint":{"schema":"footprint-report.v1"}}"#;
+
+/// `config show` end to end against the serving double: one `GET /v1/system/config`; the table is the pinned
+/// rendering, `--output json` prints the body byte-equal, and a 401 prints the raw problem and exits 3.
+#[test]
+fn config_show_runs_against_the_double() {
+    let (code, out, lines) = run_seq(
+        Command::ConfigShow,
+        Output::Table,
+        vec![(200, CONFIG.to_owned())],
+        "config-table",
+    );
+    assert_eq!(code, 0);
+    assert_eq!(lines, vec!["GET /v1/system/config HTTP/1.1".to_owned()]);
+    assert_eq!(
+        String::from_utf8(out).unwrap(),
+        config_table(CONFIG.as_bytes()).unwrap()
+    );
+
+    let (code, out, lines) = run_seq(
+        Command::ConfigShow,
+        Output::Json,
+        vec![(200, CONFIG.to_owned())],
+        "config-json",
+    );
+    assert_eq!((code, lines.len()), (0, 1));
+    assert_eq!(out, CONFIG.as_bytes(), "json is the body unchanged");
+
+    let (code, out, lines) = run_seq(
+        Command::ConfigShow,
+        Output::Table,
+        vec![(401, PROBLEM.to_owned())],
+        "config-401",
+    );
+    assert_eq!((code, lines.len()), (3, 1));
+    assert_eq!(out, format!("{PROBLEM}\n").into_bytes());
+}
 
 /// `system audit list [--page-size <n>] [--cursor <cursor>]` (S6m-R8) parses, its options belong to it only, values
 /// that could reshape the query are usage errors, and the table is POSITION OCCURRED KIND ACTION OUTCOME ACTOR with
@@ -1131,6 +1293,14 @@ fn the_audit_verb_parses_and_renders_its_table() {
                 "8",
                 "succeeded",
                 "principal:pr_00000000000000000000000002"
+            ],
+            vec![
+                "8",
+                "2025-11-06T03:33:20.123Z",
+                "mgt.session.login_failed",
+                "8",
+                "denied:AUZ_LOGIN_FAILED",
+                "anonymous"
             ],
             vec!["9", "-", "UNREADABLE", "-", "-", "-"],
             vec!["12", "-", "-", "0", "denied:AUZ_LOGIN_FAILED", "anonymous"],
@@ -1802,4 +1972,78 @@ fn the_operations_verbs() {
         assert_eq!(code, 0);
         assert_eq!(out, format!("{body}\n").into_bytes());
     }
+}
+
+/// An ownership view v1 body with an owner, a record and a delegation.
+const OWN: &str = r#"{"node_id":"nd_00000000000000000000000001","registry_generation":"1","owners":[{"owner_id":"1","name":"nv-stx"},{"owner_id":"2","name":"platform-os"}],"records":[{"kind":"clock-servo","resource":"system","generation":"1","state":"assigned","owner_id":"2","delegations":[{"delegate_id":"1","rights":"observe","active":true}]}]}"#;
+
+/// A trust view v1 body with a root, a publisher, a builder and the freshness.
+const TRUST: &str = r#"{"authority_scope":"node","source":"operator","revision":"7","policy_class":"pre-release","generation":"7","roots":[{"key_id":"r1","alg":"ed25519","fingerprint":"ab"}],"publishers":[{"publisher_id":"p1","keys":[{"key_id":"k1","alg":"ed25519","fingerprint":"cd"}],"allowed_kinds":["core"],"allowed_classes":["core"]}],"builders":[{"builder_id":"b1","keys":[],"allowed_source_repos":["nv-stx"]}],"freshness":{"sequence":1,"issued_at":"2026-11-08T00:00:00.000Z","expires_at":"2026-11-09T00:00:00.000Z","revoked_digests":[],"revoked_keys":[],"min_security_version":{}},"freshness_max_age_s":86400,"anti_rollback":{}}"#;
+
+/// A response view tolerates unknown members (XO ruling, 8 November 2026). `node ownership list`, `node topology
+/// show` and `trust show`, given a body with an extra member at the top level and inside a nested object, still print
+/// the table they print for the plain body (ownership and topology: the same rendered table; trust show: the body
+/// unchanged), end to end against the serving double, and exit 0.
+#[test]
+fn the_ownership_topology_and_trust_tables_tolerate_extra_members() {
+    let x = r#""future_member":{"a":[1]},"#;
+    // ownership: top level, an owner, a record and a delegation
+    let own_extra = OWN
+        .replacen(
+            r#""registry_generation""#,
+            &format!(r#"{x}"registry_generation""#),
+            1,
+        )
+        .replacen(r#""name":"nv-stx""#, &format!(r#"{x}"name":"nv-stx""#), 1)
+        .replacen(r#""kind""#, &format!(r#"{x}"kind""#), 1)
+        .replacen(r#""rights""#, &format!(r#"{x}"rights""#), 1);
+    // topology: top level, tags and tag_status
+    let topo_extra = TOPO_FULL
+        .replacen(r#""instance_label""#, &format!(r#"{x}"instance_label""#), 1)
+        .replacen(r#""rack""#, &format!(r#"{x}"rack""#), 1)
+        .replacen(r#""state""#, &format!(r#"{x}"state""#), 1);
+    assert_eq!(own_extra.matches("future_member").count(), 4);
+    assert_eq!(topo_extra.matches("future_member").count(), 3);
+    let own_t = ownership_table(OWN.as_bytes()).unwrap();
+    let topo_t = topology_table(TOPO_FULL.as_bytes()).unwrap();
+    assert_eq!(ownership_table(own_extra.as_bytes()), Some(own_t.clone()));
+    assert_eq!(topology_table(topo_extra.as_bytes()), Some(topo_t.clone()));
+    for (command, body, table, tag) in [
+        (
+            Command::NodeOwnership(Some(ND.to_owned())),
+            own_extra,
+            own_t,
+            "own-extra",
+        ),
+        (
+            Command::NodeTopology(Some(ND.to_owned())),
+            topo_extra,
+            topo_t,
+            "topo-extra",
+        ),
+    ] {
+        let (code, out, _) = run_seq(command, Output::Table, vec![(200, body)], tag);
+        assert_eq!(code, 0);
+        assert_eq!(String::from_utf8(out).unwrap(), table);
+    }
+    // trust: the view parses with its extras (top level, a root key, a publisher, the freshness) and prints unchanged
+    let trust_extra = TRUST
+        .replacen(r#""source""#, &format!(r#"{x}"source""#), 1)
+        .replacen(r#""key_id":"r1""#, &format!(r#"{x}"key_id":"r1""#), 1)
+        .replacen(r#""publisher_id""#, &format!(r#"{x}"publisher_id""#), 1)
+        .replacen(r#""sequence""#, &format!(r#"{x}"sequence""#), 1);
+    assert_eq!(trust_extra.matches("future_member").count(), 4);
+    assert_eq!(
+        serde_json::from_str::<nv_stx_mgmt_api::trust::TrustView>(&trust_extra).unwrap(),
+        serde_json::from_str::<nv_stx_mgmt_api::trust::TrustView>(TRUST).unwrap()
+    );
+    let (code, out, lines) = run_seq(
+        Command::TrustShow,
+        Output::Table,
+        vec![(200, trust_extra.clone())],
+        "trust-extra",
+    );
+    assert_eq!(code, 0);
+    assert_eq!(lines, vec!["GET /v1/system/trust HTTP/1.1".to_owned()]);
+    assert_eq!(out, format!("{trust_extra}\n").into_bytes());
 }

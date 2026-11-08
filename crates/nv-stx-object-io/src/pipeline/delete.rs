@@ -15,8 +15,8 @@
 
 use nv_stx_errors::{NvStxError, err, io, md};
 use nv_stx_metadata::authority::{
-    CommitOutcome, GuardedTxn, MetadataAuthority, MetadataScope, ObjectHeadKey, ObjectVersionKey,
-    ObjectVersionOrderKey, ScopePurpose, TxnOptions, VersionReleaseRowKey,
+    CommitOutcome, GuardedTxn, MarkerPut, MetadataAuthority, MetadataScope, ObjectHeadKey,
+    ObjectVersionKey, ObjectVersionOrderKey, ScopePurpose, TxnOptions, VersionReleaseRowKey,
 };
 use nv_stx_metadata::records::policy_state::Versioning;
 use nv_stx_metadata::records::publication::{
@@ -192,14 +192,20 @@ pub async fn delete_current<Md: MetadataAuthority>(
         key: req.key.clone(),
         generation: req.generation,
     };
-    let marker = PublicationMarker {
-        commit_id: req.commit_id.as_bytes().to_vec(),
-        outcome: MarkerOutcome::Committed as i32,
-        bucket_id: req.bucket.as_bytes().to_vec(),
-        key: req.key.as_bytes().to_vec(),
-        generation: req.generation.as_bytes().to_vec(),
-        expires_after_ns: 0,
-    };
+    // D37 K1: the delete's marker is grouped under its object
+    let marker = MarkerPut::object_of(
+        req.bucket,
+        req.key.clone(),
+        req.commit_id,
+        PublicationMarker {
+            commit_id: Vec::new(),
+            outcome: MarkerOutcome::Committed as i32,
+            bucket_id: Vec::new(),
+            key: Vec::new(),
+            generation: req.generation.as_bytes().to_vec(),
+            expires_after_ns: 0,
+        },
+    );
     let mut retries = 0u32;
     let started = std::time::Instant::now();
     loop {

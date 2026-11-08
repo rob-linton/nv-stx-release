@@ -36,10 +36,10 @@ use core::future::Future;
 use nv_stx_errors::{NvStxError, dm, err, md};
 use nv_stx_metadata::MdCodecError;
 use nv_stx_metadata::authority::{
-    BucketNameKey, BucketPolicyDocumentKey, BucketRecordKey, CommitOutcome, GuardedTxn, MdError,
-    MetadataAuthority, MetadataScope, OP_CREATE_BUCKET, OP_DELETE_BUCKET, OP_DELETE_BUCKET_POLICY,
-    OP_PUT_BUCKET_POLICY, PolicyStripeKey, STRIPES, ScopePurpose, StripeScope, TxnOptions,
-    bucket_content_ranges,
+    BucketNameKey, BucketPolicyDocumentKey, BucketRecordKey, CommitOutcome, GuardedTxn, MarkerPut,
+    MdError, MetadataAuthority, MetadataScope, OP_CREATE_BUCKET, OP_DELETE_BUCKET,
+    OP_DELETE_BUCKET_POLICY, OP_PUT_BUCKET_POLICY, PolicyStripeKey, STRIPES, ScopePurpose,
+    StripeScope, TxnOptions, bucket_content_ranges, commit_placed,
 };
 use nv_stx_metadata::key::KeyRange;
 use nv_stx_metadata::records::policy_state::{
@@ -549,7 +549,8 @@ where
         .begin(req.scope, TxnOptions::publication(req.scope.deadline()))
         .await?;
     match stage_put_policy(&mut txn, req).await {
-        Ok(m) => txn.commit(Some(m)).await,
+        // D37 K1: a bucket operation publishes no object; its marker stays at `0x16 commit_id`
+        Ok(m) => commit_placed(txn, MarkerPut::standalone, m).await,
         Err(e) => {
             let _ = txn.rollback().await;
             Err(e)
@@ -582,7 +583,8 @@ where
         .begin(req.scope, TxnOptions::publication(req.scope.deadline()))
         .await?;
     match stage_create(&mut txn, req).await {
-        Ok(m) => txn.commit(Some(m)).await,
+        // D37 K1: a bucket operation publishes no object; its marker stays at `0x16 commit_id`
+        Ok(m) => commit_placed(txn, MarkerPut::standalone, m).await,
         Err(e) => {
             // the stage's refusal wins; a failed rollback leaves locks to their TTL
             let _ = txn.rollback().await;
@@ -612,7 +614,8 @@ where
         .begin(req.scope, TxnOptions::publication(req.scope.deadline()))
         .await?;
     match stage_delete(&mut txn, req).await {
-        Ok(m) => txn.commit(Some(m)).await,
+        // D37 K1: a bucket operation publishes no object; its marker stays at `0x16 commit_id`
+        Ok(m) => commit_placed(txn, MarkerPut::standalone, m).await,
         Err(e) => {
             let _ = txn.rollback().await;
             Err(e)

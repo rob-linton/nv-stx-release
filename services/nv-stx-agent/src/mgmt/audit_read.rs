@@ -28,7 +28,7 @@ use nv_stx_mgmt_api::audit::{
 };
 use nv_stx_mgmt_api::meta::{AuthorityScopeWire, Rfc3339Millis};
 use nv_stx_telemetry::audit::proto::{
-    AuditEvent, ClaimClass, actor::Actor as ActorForm, audit_outcome::Outcome,
+    AuditEvent, ClaimClass, ScopeKind, actor::Actor as ActorForm, audit_outcome::Outcome,
     audit_source::Source, mode_stamp::Mode,
 };
 use nv_stx_telemetry::audit::{decode, kinds};
@@ -151,18 +151,30 @@ pub(crate) fn parse_query(
     })
 }
 
-/// One page of `records` (ascending seq) after `q.after`: the items, the position the next cursor carries when more
-/// records follow, and `truncated_before` when `retained_from` (the first retained position, records below it
-/// removed) lies beyond the page's start.
+/// [`page_on`] for a node that no test event names (so an empty target kind renders [`UNSPECIFIED`]).
+#[cfg(test)]
 pub(crate) fn page(
     records: &[(u64, Vec<u8>)],
     q: Query,
     retained_from: Option<u64>,
 ) -> (Vec<AuditItemView>, Option<u64>, Option<u64>) {
+    page_on(records, q, retained_from, &[0; 16])
+}
+
+/// One page of `records` (ascending seq) after `q.after` on `node`: the items, the position the next cursor carries
+/// when more records follow, and `truncated_before` when `retained_from` (the first retained position, records below
+/// it removed) lies beyond the page's start. `records` may be the store's window (`page_size + 1` records after
+/// `q.after`) or more; the page is the same.
+pub(crate) fn page_on(
+    records: &[(u64, Vec<u8>)],
+    q: Query,
+    retained_from: Option<u64>,
+    node: &[u8; 16],
+) -> (Vec<AuditItemView>, Option<u64>, Option<u64>) {
     let start = records.partition_point(|(s, _)| q.after.is_some_and(|a| *s <= a));
     let rest = records.get(start..).unwrap_or_default();
     let taken = rest.get(..q.page_size.min(rest.len())).unwrap_or_default();
-    let items = taken.iter().map(|(s, p)| item(*s, p)).collect();
+    let items = taken.iter().map(|(s, p)| item_on(*s, p, node)).collect();
     let next = if rest.len() > taken.len() {
         taken.last().map(|(s, _)| *s)
     } else {
@@ -181,7 +193,7 @@ pub(crate) fn list_view(
     principal: &[u8; 16],
     node: &NodeId,
 ) -> AuditListView {
-    let (items, next, truncated) = page(records, q, None);
+    let (items, next, truncated) = page_on(records, q, None, node.as_bytes());
     AuditListView {
         node_id: node.to_text(),
         authority_scope: AuthorityScopeWire::Node,
@@ -192,13 +204,23 @@ pub(crate) fn list_view(
     }
 }
 
-/// The item of the record at `position`: its view, or unreadable when it does not decode (S6m-R5).
+/// [`item_on`] for a node that no test event names.
+#[cfg(test)]
 pub(crate) fn item(position: u64, payload: &[u8]) -> AuditItemView {
+    item_on(position, payload, &[0; 16])
+}
+
+/// The item of the record at `position` on `node`: its view, or unreadable when it does not decode (S6m-R5).
+pub(crate) fn item_on(position: u64, payload: &[u8], node: &[u8; 16]) -> AuditItemView {
     match decode(payload) {
-        Ok(ev) => AuditItemView::Event(Box::new(event_view(position, ev.event()))),
+        Ok(ev) => AuditItemView::Event(Box::new(event_view_on(position, ev.event(), node))),
         Err(_) => AuditItemView::Unreadable(UnreadableItemView::at(position)),
     }
 }
+
+/// The target kind word for a target that names none: [`TARGET_KIND_NODE`] when its scope is this node, otherwise
+/// [`UNSPECIFIED`]; never an empty word (#1310 LOW-1).
+const TARGET_KIND_NODE: &str = "node";
 
 fn id16(b: &[u8]) -> Option<[u8; 16]> {
     <[u8; 16]>::try_from(b).ok()
@@ -224,9 +246,15 @@ fn non_empty(s: &str) -> Option<String> {
     (!s.is_empty()).then(|| s.to_owned())
 }
 
-/// The view v1 of event `e` at `position` (S6m-R6). The actor carries only its form and IDs: never a realm, issuer,
-/// login name or source key; `details` are not rendered, only flagged.
+/// [`event_view_on`] for a node that no test event names.
+#[cfg(test)]
 pub(crate) fn event_view(position: u64, e: &AuditEvent) -> AuditEventView {
+    event_view_on(position, e, &[0; 16])
+}
+
+/// The view v1 of event `e` at `position`, read on `node` (S6m-R6). The actor carries only its form and IDs: never a
+/// realm, issuer, login name or source key; `details` are not rendered, only flagged.
+pub(crate) fn event_view_on(position: u64, e: &AuditEvent, node: &[u8; 16]) -> AuditEventView {
     let (result, code) = match e.outcome.as_ref().and_then(|o| o.outcome.as_ref()) {
         Some(Outcome::Succeeded(_)) => (RESULT_SUCCEEDED, None),
         Some(Outcome::Denied(d)) => (RESULT_DENIED, non_empty(&d.reason)),
@@ -259,14 +287,29 @@ pub(crate) fn event_view(position: u64, e: &AuditEvent) -> AuditEventView {
             kind: UNSPECIFIED.to_owned(),
             id: None,
         },
-        |t| AuditTargetView {
-            kind: t.resource_kind.clone(),
-            id: match t.resource_kind.as_str() {
-                "node_session" => id_text!(CredentialId, &t.resource_id),
-                "node" => id_text!(NodeId, &t.resource_id),
-                "console_binding" => id_text!(ConsoleBindingId, &t.resource_id),
-                _ => (!t.resource_id.is_empty()).then(|| hex(&t.resource_id)),
-            },
+        |t| {
+            let kind = if t.resource_kind.is_empty() {
+                let this_node = t.scope.as_ref().is_some_and(|s| {
+                    s.kind == ScopeKind::Node as i32 && s.node_id.as_slice() == node.as_slice()
+                });
+                if this_node {
+                    TARGET_KIND_NODE
+                } else {
+                    UNSPECIFIED
+                }
+                .to_owned()
+            } else {
+                t.resource_kind.clone()
+            };
+            AuditTargetView {
+                id: match kind.as_str() {
+                    "node_session" => id_text!(CredentialId, &t.resource_id),
+                    TARGET_KIND_NODE => id_text!(NodeId, &t.resource_id),
+                    "console_binding" => id_text!(ConsoleBindingId, &t.resource_id),
+                    _ => (!t.resource_id.is_empty()).then(|| hex(&t.resource_id)),
+                },
+                kind,
+            }
         },
     );
     let live = match e.source.as_ref().and_then(|s| s.source.as_ref()) {
@@ -484,5 +527,31 @@ mod tests {
             serde_json::to_value(item(4, &[0xde, 0xad])).unwrap(),
             serde_json::json!({"position": "4", "unreadable": true})
         );
+    }
+
+    /// #1310 LOW-1: a target that names no kind renders `node` when its scope is the reading node, `unspecified`
+    /// otherwise (another node's scope, no scope), never an empty word; a named kind is kept as written.
+    #[test]
+    fn an_empty_target_kind_renders_node_or_unspecified_never_empty() {
+        use crate::mgmt::session_audit::{LoginRefusal, refused_event};
+        let ev = refused_event([0x44; 16], N, 1, LoginRefusal::Failed, &[4, 1, 2, 3, 4], 0);
+        assert_eq!(ev.target.as_ref().unwrap().resource_kind, "");
+        let target = |e: &AuditEvent, node: &[u8; 16]| {
+            serde_json::to_value(event_view_on(1, e, node)).unwrap()["target"].clone()
+        };
+        assert_eq!(
+            target(&ev, &N),
+            serde_json::json!({"kind": "node", "id": null})
+        );
+        assert_eq!(
+            target(&ev, &[0x41; 16]),
+            serde_json::json!({"kind": "unspecified", "id": null})
+        );
+        let mut unscoped = ev.clone();
+        unscoped.target.as_mut().unwrap().scope = None;
+        assert_eq!(target(&unscoped, &N)["kind"], "unspecified");
+        let mut named = ev.clone();
+        named.target.as_mut().unwrap().resource_kind = "console_binding".into();
+        assert_eq!(target(&named, &N)["kind"], "console_binding");
     }
 }

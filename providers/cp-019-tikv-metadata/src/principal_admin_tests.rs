@@ -167,7 +167,7 @@ fn create_principal_writes_the_mirror_and_the_credential() {
     assert!(
         mem.get::<PublicationMarker>(
             &s,
-            &PublicationMarkerKey {
+            &PublicationMarkerKey::Standalone {
                 commit: commit(0x81)
             }
         )

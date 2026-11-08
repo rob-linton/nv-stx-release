@@ -410,7 +410,7 @@ impl GuardedTxn for MemTxn<'_> {
     }
     fn commit(
         self,
-        marker: Option<PublicationMarker>,
+        marker: Option<MarkerPut>,
     ) -> impl Future<Output = Result<CommitOutcome, MdError>> + Send {
         let r = (|| {
             let mut rows = self.mem.rows.lock().unwrap();

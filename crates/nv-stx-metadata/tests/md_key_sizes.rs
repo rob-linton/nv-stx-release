@@ -16,7 +16,9 @@
     clippy::arithmetic_side_effects
 )]
 
-use nv_stx_metadata::families::{Comp, Domain, Family, Shape, all, lookup, validate_key};
+use nv_stx_metadata::families::{
+    Comp, Domain, Family, READ_LEASED, Shape, all, lookup, validate_key,
+};
 use nv_stx_metadata::key::{AdminScope, KeyBuf, MAX_KEY_LEN, TypedValue};
 use std::fmt::Write as _;
 use std::path::PathBuf;
@@ -66,9 +68,29 @@ fn esc_worst(field: &str, object_key_fields: usize) -> Option<usize> {
     }
 }
 
+/// The family whose key a row of `f` carries: for a ReadLease row, the leased family with the longest worst-case key
+/// (its lease row is that key with `0x1A` inserted before the family byte); otherwise `f` itself.
+fn subject(f: &'static Family) -> &'static Family {
+    if f.shape != Shape::ReadLease {
+        return f;
+    }
+    READ_LEASED
+        .iter()
+        .map(|t| lookup(Domain::Namespace, *t).unwrap())
+        .max_by_key(|g| (build(g, 0, 0x00, true).len(), std::cmp::Reverse(g.tag)))
+        .unwrap()
+}
+
 /// Builds one valid key of `f`. `fill` is the byte esc content is made of ('k' typical, 0x00 the escaping worst case);
 /// `worst` uses the bounded maximum length where one exists.
-fn build(f: &Family, l: usize, fill: u8, worst: bool) -> Vec<u8> {
+fn build(f: &'static Family, l: usize, fill: u8, worst: bool) -> Vec<u8> {
+    if f.shape == Shape::ReadLease {
+        let inner = build(subject(f), l, fill, worst);
+        let mut k = inner[..34].to_vec();
+        k.push(f.tag);
+        k.extend_from_slice(&inner[34..]);
+        return k;
+    }
     let t = [TENANT; 16];
     let n = [NAMESPACE; 16];
     let mut k = match f.domain {
@@ -140,7 +162,8 @@ fn measured_ids(key: &[u8]) -> usize {
 }
 
 /// What the registry says the ID count is: header IDs plus the tuple's Id components.
-fn registry_ids(f: &Family) -> usize {
+fn registry_ids(f: &'static Family) -> usize {
+    let f = subject(f);
     let header = match f.domain {
         Domain::Namespace => 2,
         Domain::Administrative => 1, // tenant-scope form
@@ -186,7 +209,11 @@ fn measure() -> Vec<Row> {
             Row {
                 f,
                 ids,
-                esc: f.tuple.iter().filter(|(_, c)| *c == Comp::Esc).count(),
+                esc: subject(f)
+                    .tuple
+                    .iter()
+                    .filter(|(_, c)| *c == Comp::Esc)
+                    .count(),
                 fixed: empty.len(),
                 typical64: typical.len(),
                 worst: worst.len(),
@@ -341,8 +368,8 @@ fn every_family_builds_validates_and_counts_its_ids() {
     let rows = measure();
     assert_eq!(
         rows.len(),
-        134,
-        "registry size (SEAM-03 v0.16, + D37 K-6 ObjectGroup)"
+        135,
+        "registry size (SEAM-03 v0.16, + D37 K-6 ObjectGroup, ReadLease 0x1A)"
     );
     for r in &rows {
         assert!(

@@ -360,6 +360,20 @@ fn send_session_error(stream: &mut UnixStream, status: &str, detail: &str) {
     let _ = write_frame(stream, FrameType::SessionError, 0, 0, &body);
 }
 
+/// Refuses an expectation with no admitted release: an all-zero digest names no release, so no `HELLO` can be checked
+/// against it, and a provider echoing zeros would otherwise pass. It is `EXT_PROVIDER_MISSING` (no admitted provider),
+/// raised before any connection or read; on a bed with no admitted release the host pins the digest it measured of
+/// the executable it started (the SEAM-16 owner's ruling for CP-023, 8 November 2026).
+fn no_admitted_release(expect: &ProviderExpectation) -> Result<(), ChannelError> {
+    // SEAM-16 INV-EXT-42: the session belongs to an admitted release, and an all-zero digest is none
+    if expect.admitted_digest == [0u8; 32] {
+        return Err(ChannelError::Missing(
+            "no admitted release: the expected release digest is all zero".into(),
+        ));
+    }
+    Ok(())
+}
+
 impl HostSession {
     /// Connects to the provider's socket and runs the handshake.
     pub fn connect(
@@ -367,6 +381,7 @@ impl HostSession {
         expect: &ProviderExpectation,
         timeouts: Timeouts,
     ) -> Result<HostSession, ChannelError> {
+        no_admitted_release(expect)?;
         // SEAM-16 INV-EXT-39: a selected provider that is absent or failed is an explicit error, never a fallback
         let stream = UnixStream::connect(path).map_err(|e| match e.kind() {
             io::ErrorKind::NotFound => {
@@ -383,6 +398,7 @@ impl HostSession {
         expect: &ProviderExpectation,
         timeouts: Timeouts,
     ) -> Result<HostSession, ChannelError> {
+        no_admitted_release(expect)?;
         if let Some(uid) = expect.peer_uid {
             let cred = rustix::net::sockopt::socket_peercred(&stream)
                 .map_err(|e| unavailable(format!("peer credentials: {e}")))?;

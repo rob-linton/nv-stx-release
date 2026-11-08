@@ -665,11 +665,18 @@ fn schema_ids_match_the_generated_registry() {
         }
     }
     let ns = |tag: u8, id: u16, m: &str| ("namespace".to_string(), tag, id, 1u16, m.to_string());
+    let dep = |tag: u8, id: u16, m: &str| ("deployment".to_string(), tag, id, 1u16, m.to_string());
     let want = vec![
         // 0.16: the ReadPolicyState read set (policy-state.v1.proto, R13-R16)
         ns(0x02, 0x0308, "BucketNameEntry"),
         ns(0x03, 0x0309, "BucketRecord"),
         ns(0x05, PolicyStripe::SCHEMA_ID, "PolicyStripe"),
+        // S1.14 task 3 (#993): the principal mirror row's body
+        ns(
+            0x05,
+            nv_stx_metadata::records::principal_mirror::PRINCIPAL_MIRROR_SCHEMA_ID,
+            "PrincipalMirror",
+        ),
         ns(0x06, 0x030A, "PolicyDocument"),
         // 0.21: the S3Credential body (s3-credential.v1.proto, R17)
         ns(0x08, 0x030C, "S3CredentialBody"),
@@ -699,6 +706,11 @@ fn schema_ids_match_the_generated_registry() {
         ns(0x72, 0x0311, "OutboxConsumer"),
         ns(0x81, VersionReleaseRow::SCHEMA_ID, "VersionReleaseRow"),
         ns(0x90, 0x1201, "AuditBatch"),
+        // #1284: the deployment-domain GC coordination bodies (deployment-gc.v1.proto)
+        dep(0x02, 0x0314, "SafePoint"),
+        dep(0x03, 0x0315, "RegistrationEpoch"),
+        dep(0x04, 0x0316, "GcCoordinatorLease"),
+        dep(0x05, 0x0317, "ProtectedTimestampLease"),
     ];
     assert_eq!(listed, want);
     let mut ids: Vec<u16> = listed.iter().map(|r| r.2).collect();

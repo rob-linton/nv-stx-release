@@ -196,6 +196,41 @@ fn hook_overhead_m3c_smoke_run_reports_every_arm_and_no_data_in_debug() {
 }
 
 #[test]
+fn hook_overhead_m3c_card_context_relabels_the_report_only() {
+    // the card window states its context; the builder label must not appear in a card run's report
+    let out = Command::new(example())
+        .args([
+            "m3c",
+            "--batches",
+            "20",
+            "--batch-size",
+            "100",
+            "--max-threads",
+            "1",
+            "--context",
+            "card",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.contains("\"label\":\"card run: under card-guard"),
+        "{text}"
+    );
+    assert!(
+        text.contains("\"evidence\":\"card evidence only with a real-card run record\""),
+        "{text}"
+    );
+    assert!(!text.contains("not card evidence"), "{text}");
+    assert!(text.contains("{\"threads\":1,"), "{text}");
+}
+
+#[test]
 fn hook_overhead_rejects_bad_usage() {
     // paired negative: a bad subcommand or option is refused with exit 2, not run with defaults
     for args in [
@@ -204,6 +239,7 @@ fn hook_overhead_rejects_bad_usage() {
         vec!["m3", "--bogus", "1"],
         vec!["m3c", "--max-threads", "0"],
         vec!["m3c", "--batches", "5"],
+        vec!["m3c", "--context", "lab"],
     ] {
         let out = Command::new(example()).args(&args).output().unwrap();
         assert_eq!(out.status.code(), Some(2), "{args:?}");

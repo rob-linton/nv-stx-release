@@ -5,9 +5,10 @@
 //!
 //! - `hook_overhead m3 [--batches N] [--batch-size K] [--out FILE]`: a JSON summary on stdout; raw per-batch
 //!   per-call nanoseconds, one `arm,ns` line each, to `FILE`.
-//! - `hook_overhead m3c [--batches N] [--batch-size K] [--max-threads T]`: M3 under concurrency (design note OP-5):
-//!   the empty-plan lookup through today's shared cache, an `Arc` clone and a borrow, on 1, 2, 4, ... threads; a JSON
-//!   summary on stdout (module `m3c`).
+//! - `hook_overhead m3c [--batches N] [--batch-size K] [--max-threads T] [--context builder|card]`: M3 under
+//!   concurrency (design note OP-5): the empty-plan lookup through today's shared cache, an `Arc` clone and a borrow,
+//!   on 1, 2, 4, ... threads; a JSON summary on stdout (module `m3c`). `--context card` (the card window) changes
+//!   only the report's label and evidence strings.
 //! - `hook_overhead selftest`: checks the statistics functions against known values; non-zero exit on a mismatch.
 //!
 //! Method (§5.2, §5.3): batches of K calls timed with `Instant` (per call = batch time / K, the clock-pair overhead
@@ -74,7 +75,7 @@ fn main() -> ExitCode {
 fn usage(e: &str) -> ExitCode {
     eprintln!(
         "hook_overhead: {e}\nusage: hook_overhead m3 [--batches N] [--batch-size K] [--out FILE] \
-         | m3c [--batches N] [--batch-size K] [--max-threads T] | selftest"
+         | m3c [--batches N] [--batch-size K] [--max-threads T] [--context builder|card] | selftest"
     );
     ExitCode::from(2)
 }
@@ -84,6 +85,9 @@ struct M3cOptions {
     batches: usize,
     batch_size: usize,
     max_threads: usize,
+    /// `--context card`: the caller runs this on the card under card-guard, pinned with `taskset`, so the report's
+    /// label says so; the default `builder` keeps the builder label. The run record's level stays the authority.
+    card: bool,
 }
 
 impl M3cOptions {
@@ -92,10 +96,19 @@ impl M3cOptions {
             batches: 200,
             batch_size: 1_000,
             max_threads: usize::MAX,
+            card: false,
         };
         let mut it = a.iter();
         while let Some(flag) = it.next() {
             let v = it.next().ok_or(format!("{flag} needs a value"))?;
+            if flag == "--context" {
+                o.card = match v.as_str() {
+                    "card" => true,
+                    "builder" => false,
+                    _ => return Err("--context is builder or card".to_owned()),
+                };
+                continue;
+            }
             let n: usize = v.parse().map_err(|_| format!("bad {flag}"))?;
             match flag.as_str() {
                 "--batches" => o.batches = n,
@@ -548,15 +561,27 @@ mod m3c {
         } else {
             "fail"
         };
+        // the caller states the context (`--context`); the run record's level decides the evidence class
+        let (label, evidence) = if o.card {
+            (
+                "card run: under card-guard, pinned by the caller with taskset; the run record's level governs",
+                "card evidence only with a real-card run record",
+            )
+        } else {
+            (
+                "not card evidence: builder or workstation, unpinned, possibly shared",
+                "builder evidence, not card evidence",
+            )
+        };
         println!(
             "{{\"schema\":\"nv-stx.wp-m0-15.hook-overhead.m3c.v0\",\"quantity\":\"M3c\",\"build\":\"{}\",\
              \"host\":{{\"available_parallelism\":{parallelism},\"target\":\"{}-{}\"}},\
-             \"label\":\"not card evidence: builder or workstation, unpinned, possibly shared\",\
+             \"label\":\"{label}\",\
              \"batches\":{},\"batch_size\":{},\"clock_pair_ns\":{clock:.1},\
              \"self_test\":{{\"pre\":{pre_ok},\"post\":{post_ok}}},\"loadavg\":{{\"pre\":{load_pre},\"post\":{load_post}}},\
              \"rows\":[{rows}],\"arc_clone_cost_rises_with_threads\":{arc_scales},\
              \"ct_ext_43_concurrency\":{{\"arm\":\"plan_cache\",\"threads\":[{ct_threads}],\"within_at_16\":{ct_16},\
-             \"verdict\":\"{ct_verdict}\",\"evidence\":\"builder evidence, not card evidence\"}},\
+             \"verdict\":\"{ct_verdict}\",\"evidence\":\"{evidence}\"}},\
              \"target_p99_added_ns\":{TARGET_P99_ADDED_NS:.0},\"performance_outcome\":\"{outcome}\"}}",
             if debug { "debug" } else { "release" },
             std::env::consts::ARCH,

@@ -33,9 +33,10 @@ use nv_stx_format::manifest::{
     AuthTagPolicy, Entries, ManifestPageV1, decode_manifest_page, verify_part, verify_root,
 };
 use nv_stx_metadata::authority::{
-    BucketRecordKey, GuardedTxn, MAX_OUTBOX_READ, ManifestPageKey, MetadataAuthority,
+    BucketRecordKey, GuardedTxn, MAX_OUTBOX_READ, ManifestPageKey, MarkerPut, MetadataAuthority,
     MetadataScope, MultipartPartKey, MultipartUploadKey, ObjectHeadKey, ObjectVersionKey,
     ObjectVersionOrderKey, OutboxConsumerKey, RecordDirectoryKey, TxnOptions, VersionReleaseRowKey,
+    commit_placed,
 };
 use nv_stx_metadata::outbox::EventClass;
 use nv_stx_metadata::records::multipart::{MultipartPart, MultipartUpload, UploadState};
@@ -311,7 +312,8 @@ async fn drop_inline<M: MetadataAuthority>(
             return Err(e);
         }
     };
-    txn.commit(Some(marker(s, id))).await?;
+    // D37 K1: the retire of a superseded version is grouped under its object
+    commit_placed(txn, MarkerPut::object, marker(s, id)).await?;
     Ok(Some(3))
 }
 
@@ -615,7 +617,8 @@ async fn flip<M: MetadataAuthority>(
                 return Err(e);
             }
         };
-        txn.commit(Some(check.marker(id))).await?;
+        // D37 K1: a retire settles its object (version, upload or staged chunks): the marker is in that object's group
+        commit_placed(txn, MarkerPut::object, check.marker(id)).await?;
         flipped += n;
     }
     Ok(flipped)
@@ -1284,7 +1287,8 @@ pub async fn consume_handoffs<M: MetadataAuthority>(
         generation: mint()?.as_bytes().to_vec(),
         expires_after_ns: 0,
     };
-    txn.commit(Some(marker)).await?;
+    // D37 K1: the cursor advance publishes no object; its marker stays at `0x16 commit_id`
+    commit_placed(txn, MarkerPut::standalone, marker).await?;
     Ok(done)
 }
 

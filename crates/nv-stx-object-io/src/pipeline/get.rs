@@ -717,23 +717,31 @@ fn verify_now(f: Fetched) -> Result<Served, GetError> {
     // INV-PF-13); the piece that completes the record also checks the pieces' combined table CRC against the
     // directory's payload_crc32c, the whole read's check, before it (and so the record's last piece) is released
     if let (Some((pieces, i)), Some(b)) = (win.whole.as_ref(), blocks.as_ref()) {
-        let crc = crc32c_of_blocks(b.crcs(), u64::from(check_block_size), extent.len)
-            .ok_or_else(|| report(Integrity::WindowMismatch))?;
-        if let Some(whole) = pieces.record(*i, crc) {
-            let actual = whole.ok_or_else(|| report(Integrity::WindowMismatch))?;
-            if actual != win.expected.payload_crc32c {
-                return Err(report(Integrity::Record(VerifyError::Crc {
-                    block: None,
-                    expected: win.expected.payload_crc32c,
-                    actual,
-                })));
-            }
+        let failed = match crc32c_of_blocks(b.crcs(), u64::from(check_block_size), extent.len) {
+            None => Some(report(Integrity::WindowMismatch)),
+            Some(crc) => match pieces.record(*i, crc) {
+                Some(None) => Some(report(Integrity::WindowMismatch)),
+                Some(Some(actual)) if actual != win.expected.payload_crc32c => {
+                    Some(report(Integrity::Record(VerifyError::Crc {
+                        block: None,
+                        expected: win.expected.payload_crc32c,
+                        actual,
+                    })))
+                }
+                _ => None,
+            },
+        };
+        if let Some(e) = failed {
+            // SEAM-09 INV-TR-05: the record failed its whole check after this piece verified: a failed state, so the
+            // slot is zeroed even in a same-namespace pool (q46)
+            verified.discard();
+            return Err(e);
         }
     }
-    let offset = win
-        .start
-        .checked_sub(extent.start)
-        .ok_or(GetError::Internal)?;
+    let Some(offset) = win.start.checked_sub(extent.start) else {
+        verified.discard();
+        return Err(GetError::Internal);
+    };
     // S6.9: the table CRCs go on with the lease only for a raw record, whose served bytes are its stored bytes
     let wire = match blocks {
         Some(b) if win.expected.facts.repr == RecordRepr::NONE => Some(WireCrcs {
@@ -744,9 +752,10 @@ fn verify_now(f: Fetched) -> Result<Served, GetError> {
         }),
         _ => None,
     };
-    let lease = verified
-        .narrow(offset, win.len)
-        .map_err(|(_lease, _)| GetError::Internal)?;
+    let lease = verified.narrow(offset, win.len).map_err(|(lease, _)| {
+        lease.discard();
+        GetError::Internal
+    })?;
     Ok(Served { lease, wire })
 }
 

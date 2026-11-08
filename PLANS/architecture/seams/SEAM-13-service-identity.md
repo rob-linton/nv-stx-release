@@ -1825,6 +1825,19 @@ Rules [PROPOSED]:
 
 [PROPOSED] (#1171, lane nv-stx3) **SEAM-13 §3.13.1:** `console_channel_client_config` and `CONSOLE_CHANNEL_ALPN`.
 
+[PROPOSED] (#1325, lane nv-stx4; nv-stx3's SEAM-23 ruling and nv-stx7's conditions, 8 November 2026) **The console
+TLS anchor.** Until an enterprise or public CA identity is configured, the console's TLS identity is a two-certificate
+chain under a console-held anchor, so a leaf renewal never changes what a card pins:
+
+| Item | Rule |
+|---|---|
+| Anchor | `cert::issue_console_tls_anchor`: self-signed CA, `pathLen` 0, key usage `keyCertSign` only, 10 years; its key `console-tls-anchor` is created once in the console's key store; `console-tls.der` holds the anchor, and the card pins it (SEAM-23 `console_pin`; `pin` prints the anchor's SHA-256) |
+| Leaf | `cert::issue_console_tls_leaf`: the `console-tls-v1` server leaf, signed by the anchor, the `mgmt` leaf lifetime (30 days), stored as `console-tls-leaf.der`; the anchor key as the leaf key is refused (`CertError::SameKey`) |
+| Served chain | `[leaf, anchor]` through a renewing `NodeCertSource`: the stored leaf is reused at start while it stays valid for `REUSE_MARGIN_S` (1 day) more, and renewed at start and on an hourly check once less than a third of its lifetime (10 days) is left; the next handshake serves the new leaf, with no restart |
+| Reuse check | `tls::console::console_chain_reusable(leaf, anchor, ...)` checks the leaf against the separate anchor; `console_leaf_reusable` is the self-signed case (anchor = the leaf) |
+| Anchor expiry | (#1326, lands with it) webpki never checks a trust anchor's validity, so the anchor's `notAfter` comes from the issuer (`ConsoleTlsCert::not_after`), never from parsing DER: `console_chain_reusable` takes `anchor_not_after_s` and is false when the anchor ends before now + margin (`console_leaf_reusable` passes `u64::MAX`). The console keeps it in `console-tls-anchor.meta` (one line, `<not_after_s> <SHA-256 of the anchor DER>`, written after the certificate); an anchor with no record naming its hash, or with less than one leaf lifetime left, is re-issued at start (a pin change; `pin` warns first), and in-process renewal refuses with a logged error rather than issue a leaf under an anchor that ends within the renewal margin |
+| Migration | a console that served the old self-signed leaf issues its anchor once and warns; each card re-registers once. The card's verifier and the rest of this seam are unchanged |
+
 ### 3.14 Local peer proof and HELLO channel binding
 
 [ARCH] Same-DPU control uses an authenticated local transport that authenticates the endpoint and peer service
@@ -3751,4 +3764,6 @@ A change to this seam updates, in the same change set:
 | 1.0 | 7 November 2026 | WP-M0-10 card evidence (lane nv-stx7; #982, #989, #994): OD-ID-02 closed at M0 at its default (ECDSA P-256 leaves, P-384 CAs, ES256 decisions; rustls/webpki card-to-workstation and TiKV/PD off card, the CT-ID-24 card half open), and OD-ID-24's interim records the CT-ID-53 card half and the HPKE timings, its closure redirected to WP-M0-19 with OD-ID-21; clarified in place at 1.0 |
 | 1.0 | 7 November 2026 | The development-mode audit kinds are named as #1027 registered them, `dev.mode.enable` / `dev.mode.disable` (SEAM-18 0x000A0002/3), not `dev.mode.enabled` / `dev.mode.disabled` (lane nv-stx3); clarified in place at 1.0 |
 | 1.0 | 7 November 2026 | OD-ID-17 closed at (c) as built: dev root, raw-key nonce-bound PoP, `dev-*` leaf SAN, `require_domain`, `RootFault` (#1060); Q1 store path, removal sequence and start-time sweep (lane nv-stx7's conditions, #1070); clarified in place at 1.0 |
+| 1.0 | 8 November 2026 | #1135 (lane nv-stx5): INV-ID-61, the loopback-plaintext exception to the `meta` plane's mutual TLS (operator ruling q40): only with every PD endpoint on loopback and PD/TiKV on this host, refused at config parse, by CP-019's `link_config` and by the pinned client's dial gate (vendor patch 0002); single-host bed profile only; clarified in place at 1.0 |
+| 1.0 | 8 November 2026 | Lane nv-stx3's pilot rows of merged #1122, #1142, #1153, #1170, #1171, #1183 and #1187: §3.6 (OID root, verifier side, DER encoder, implemented profile, card check, wall-clock checks, leaf validity accessors), §3.12 (enrollment CSR profile), §3.13.1 (ID_ROLE_MISMATCH reuse, console channel client config) and §10 (CSR golden). Clarified in place at 1.0. [PROPOSED] |
 <!-- nv-stx:seam-changelog end -->

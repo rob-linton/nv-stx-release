@@ -16,8 +16,8 @@ use std::time::Duration;
 
 use nv_stx_errors::{ErrorKind, NvStxError, io, md};
 use nv_stx_metadata::authority::{
-    GuardedTxn, MetadataAuthority, MetadataScope, ObjectVersionKey, PublicationMarkerKey,
-    ScopePurpose, TxnOptions,
+    GuardedTxn, MarkerPut, MetadataAuthority, MetadataScope, ObjectVersionKey,
+    PublicationMarkerKey, ScopePurpose, TxnOptions,
 };
 use nv_stx_metadata::records::publication::{MarkerOutcome, ObjectVersion, PublicationMarker};
 use nv_stx_types::context::RequestContext;
@@ -147,7 +147,12 @@ async fn attempt<Md: MetadataAuthority>(
         .begin(scope, TxnOptions::publication(ctx.deadline()))
         .await?;
     let marker = match txn
-        .get::<PublicationMarker>(&PublicationMarkerKey { commit: commit_id })
+        // D37 K1: an object publication's marker is in its object's group, which the reconcile target names
+        .get::<PublicationMarker>(&PublicationMarkerKey::Object {
+            bucket: target.bucket,
+            key: target.key.clone(),
+            commit: commit_id,
+        })
         .await
     {
         Ok(m) => m,
@@ -206,14 +211,20 @@ async fn attempt<Md: MetadataAuthority>(
         None => {
             // SEAM-05 INV-IO-44: abandonment writes the exclusion key by CAS on absence (CP-019 queues every
             // marker expected absent), so a commit that lands first makes this a conflict, never a second outcome
-            let abandon = PublicationMarker {
-                commit_id: commit_id.as_bytes().to_vec(),
-                outcome: MarkerOutcome::Abandoned as i32,
-                bucket_id: target.bucket.as_bytes().to_vec(),
-                key: target.key.as_bytes().to_vec(),
-                generation: target.generation.as_bytes().to_vec(),
-                expires_after_ns: 0,
-            };
+            // D37 K1: at the same grouped key the publication's own marker would take
+            let abandon = MarkerPut::object_of(
+                target.bucket,
+                target.key.clone(),
+                commit_id,
+                PublicationMarker {
+                    commit_id: Vec::new(),
+                    outcome: MarkerOutcome::Abandoned as i32,
+                    bucket_id: Vec::new(),
+                    key: Vec::new(),
+                    generation: target.generation.as_bytes().to_vec(),
+                    expires_after_ns: 0,
+                },
+            );
             *cas_sent = true;
             match txn.commit(Some(abandon)).await {
                 Ok(_) => Ok(Step::Done(Resolution::Withdrawn)),

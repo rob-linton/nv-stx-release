@@ -4,6 +4,7 @@
 // SEAM-03 §3.6.9 Deployment records of the MVCC GC coordination (§3.14), body v1.
 //
 // Keys (SEAM-03 §3.4.7, Deployment domain 0x40, built only by nv-stx-metadata::records::deployment_gc):
+//   DeploymentDescriptor    01 40 01   (D37 key layout K-1: the metadata layout)
 //   SafePoint               01 40 02
 //   RegistrationEpoch       01 40 03
 //   GcCoordinatorLease      01 40 04
@@ -41,6 +42,13 @@ enum GcCallOutcome {
   GC_CALL_OUTCOME_PD_NEWER = 3;
   // The call failed; the next advancement calls again.
   GC_CALL_OUTCOME_FAILED = 4;
+}
+
+// schema_id 0x031A (D37 key layout K-1). The deployment's metadata layout: 1 = per-family keys (before K1),
+// 2 = ObjectGroup 0xE7. 0 is refused. Written once on an empty store; a broker serves only layout 2. The other
+// §3.4.7 descriptor fields take later field numbers.
+message DeploymentDescriptor {
+  uint32 metadata_layout = 1;
 }
 
 // schema_id 0x0315. The conflict key lease registration and safe-point advancement both write. >= 1.

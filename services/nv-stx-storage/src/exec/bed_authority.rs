@@ -17,7 +17,7 @@
 //! `bed-config-source` build only.
 
 use nv_stx_cp_019_tikv_metadata::lb_adapter::exec_reads::{
-    ExecFacts, GetHints, ObjectPrime, read_exec_facts, read_exec_facts_held,
+    ExecFacts, GetHints, ObjectPrime, exec_facts_of, read_exec_facts, read_exec_facts_held,
 };
 use nv_stx_cp_019_tikv_metadata::lb_adapter::{GuardStandIns, PolicyStateStore};
 use nv_stx_errors::md;
@@ -33,7 +33,10 @@ use nv_stx_types::scope::NamespaceScope;
 use nv_stx_types::topology::ServiceInstanceRef;
 use std::sync::Arc;
 
-use super::{ExecAuthority, ReadFailed};
+use nv_stx_object_io::pipeline::publication::GateFacts;
+
+use super::put::{AttemptAuthority, PutRefused};
+use super::{AuthoritySource, ExecAuthority, ReadFailed};
 
 /// The exec reads over one CP-019 store and the sealed stand-ins.
 pub(crate) struct ExecReads<S, G> {
@@ -394,5 +397,80 @@ impl ExecAuthority for PilotView<'_> {
     ) -> Result<Option<CommitId>, ReadFailed> {
         // PILOT: no W1 point read yet; the lb's generation is fresh per PUT
         Ok(None)
+    }
+}
+
+/// The D36 permit-view fold (SEAM-05 owner ruling (b), SEAM-14 owner ruling (i), 7 November 2026): a PUT's re-run
+/// authority, built from what one publication attempt read at its start timestamp (NsPolicy stripe 0 and the
+/// BucketRecord, [`GateFacts`]) by exactly [`ExecReads::view`]'s rules (`exec_facts_of`, CP-019's `facts_in` rules), in
+/// place of the permit's own snapshot: no TSO and no read of its own. Step 6 is [`PilotView`]'s over the admitted guard
+/// digest.
+pub(crate) struct FoldedView<'a, S, G> {
+    reads: &'a ExecReads<S, G>,
+    peer: &'a AuthenticatedPeer,
+    peer_admission: AdmissionRef,
+    scope: NamespaceScope,
+    bucket: BucketId,
+    guard_digest: [u8; 16],
+}
+
+impl<'a, S, G> FoldedView<'a, S, G> {
+    /// The fold's view of `scope` and `bucket` for `peer`, whose admission the session verified at HELLO.
+    pub(crate) fn new(
+        reads: &'a ExecReads<S, G>,
+        peer: &'a AuthenticatedPeer,
+        peer_admission: AdmissionRef,
+        scope: NamespaceScope,
+        bucket: BucketId,
+        guard_digest: [u8; 16],
+    ) -> Self {
+        Self {
+            reads,
+            peer,
+            peer_admission,
+            scope,
+            bucket,
+            guard_digest,
+        }
+    }
+}
+
+impl<S: Sync, G: GuardStandIns + Sync> AttemptAuthority for FoldedView<'_, S, G> {
+    fn with(
+        &self,
+        facts: &GateFacts<'_>,
+        f: &mut dyn FnMut(AuthoritySource<'_>) -> Result<(), PutRefused>,
+    ) -> Result<(), PutRefused> {
+        // SEAM-08 INV-RPC-01: nothing about a namespace the peer is not authorized for is used (the re-run then refuses
+        // it concealed, as `ExecReads::view`'s empty view makes it refuse)
+        let view = if self.peer.authorizes(&self.scope.namespace) {
+            match exec_facts_of(
+                &self.reads.stand_ins,
+                &self.scope,
+                self.bucket,
+                facts.policy_stripe0,
+                facts.bucket,
+            ) {
+                Ok(facts) => Some(ExecView::from_facts(
+                    self.scope,
+                    Some(self.bucket),
+                    self.peer,
+                    self.peer_admission,
+                    facts,
+                )),
+                // malformed stored state: logged as a failed view read is, and refused 12 (never "not yours")
+                Err(e) => {
+                    read_failed(&e, &self.scope);
+                    None
+                }
+            }
+        } else {
+            Some(ExecView::empty(self.scope, self.peer, self.peer_admission))
+        };
+        // PILOT (D9-4): step 6 over the admitted guard digest, as `permit_over_reads` before the fold
+        let pilot = view
+            .as_ref()
+            .map(|v| PilotView::new(v, Some(self.guard_digest)));
+        f(pilot.as_ref().map(|v| v as &dyn ExecAuthority))
     }
 }

@@ -46,7 +46,8 @@ use nv_stx_auth::session::{
     Sessions, VerifiedSession,
 };
 use nv_stx_errors::map::problem::{
-    CONCEALED_CODES, FieldError, Problem, ProblemRetry, http_status_for,
+    CONCEALED_CODES, FieldError, Problem, ProblemReconcile, ProblemReconcileKind, ProblemRetry,
+    http_status_for,
 };
 use nv_stx_errors::{ErrorCode, auz, err, mgt, registry};
 use nv_stx_mgmt_api::auth::{
@@ -55,11 +56,11 @@ use nv_stx_mgmt_api::auth::{
 };
 use nv_stx_mgmt_api::meta::Rfc3339Millis;
 use nv_stx_types::generation::CredentialGeneration;
-use nv_stx_types::id::{CredentialId, EnrollmentClaimId, NodeId, PrincipalId, RealmId};
+use nv_stx_types::id::{CredentialId, EnrollmentClaimId, NodeId, PrincipalId, RealmId, RequestId};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::UnixListener;
 
-use super::listener::{OsEntropy, request_id, request_line};
+use super::listener::{OsEntropy, mint_request_id, request_line};
 use crate::bootstrap_store::JournalBootstrapStore;
 
 /// Connections at once (SEAM-17 §3.10.5).
@@ -122,6 +123,9 @@ pub(crate) struct ClaimHost {
     /// `GET /v1/system/nodes/{node_id}/resource-policy` (SEAM-19 §3.10); `None` until attached, and the route answers
     /// 503, never invented values.
     pub(crate) resource_policy: Option<nv_stx_config::bootstrap::Resources>,
+    /// The CP-023 provider process's state behind the services list and health (S1.18 slice 1): `not_installed` until
+    /// a supervisor is attached.
+    pub(crate) provider: super::providers::ProviderStatus,
     /// The development-mode state machine behind `GET /local/v1/development`; `None` when it could not be opened.
     pub(crate) devmode: Option<Arc<crate::devmode::DevMode>>,
     /// The console-binding store behind `POST /v1/system/console-bindings`; `None` when it could not be opened.
@@ -237,6 +241,7 @@ impl ClaimHost {
                 ownership: None,
                 topology: None,
                 resource_policy: None,
+                provider: super::providers::ProviderStatus::not_installed(),
                 devmode: None,
                 console: None,
                 origin: Instant::now(),
@@ -316,6 +321,12 @@ impl ClaimHost {
         resources: Option<nv_stx_config::bootstrap::Resources>,
     ) -> Self {
         self.resource_policy = resources;
+        self
+    }
+
+    /// The host reporting the CP-023 supervisor's state (S1.18 slice 1).
+    pub(crate) fn with_provider(mut self, provider: super::providers::ProviderStatus) -> Self {
+        self.provider = provider;
         self
     }
 
@@ -509,20 +520,21 @@ impl ClaimHost {
     /// Renews the claim secret (SEAM-17 §3.10.5 `claim-info`): the batch writes the claim at the next
     /// `secret_generation` with its J1 `mgt.claim.renewed` record, and the new secret is returned once. It is never
     /// logged; only its hash is stored (SEAM-14 INV-AUZ-42).
-    fn renew(&self) -> Result<ClaimInfoResponse, Refusal> {
+    fn renew(&self, rq: &RequestId) -> Result<ClaimInfoResponse, Refusal> {
         // checked before anything is renewed, so a host without it never burns a secret it cannot pair with its pin
         let spki = self
             .mgmt_spki_sha256
             .ok_or(Refusal::problem(auz::AUZ_DEPENDENCY_UNAVAILABLE))?;
         // Per SEAM-14 §3.19 S4-1, the proof is LocalRoot, which only the uid-0 path of `respond` reaches
-        let (issued, event) = self
-            .bootstrap
-            .renew(ClaimProof::LocalRoot)
-            .map_err(|e| match e {
-                AuthError::BootstrapClosed => Refusal::problem(auz::AUZ_BOOTSTRAP_CLOSED),
-                AuthError::OutcomeUnknown => Refusal::problem(err::ERR_OUTCOME_UNKNOWN),
-                _ => Refusal::problem(auz::AUZ_DEPENDENCY_UNAVAILABLE),
-            })?;
+        let (issued, event) =
+            super::claim_audit::in_request(rq, || self.bootstrap.renew(ClaimProof::LocalRoot))
+                .map_err(|e| match e {
+                    AuthError::BootstrapClosed => Refusal::problem(auz::AUZ_BOOTSTRAP_CLOSED),
+                    // SEAM-20 INV-ERR-13: the renewal batch carries its mgt.claim.renewed record with `rq` (built under
+                    // `in_request` above), so that record's presence is the batch's durability: reconcile by request
+                    AuthError::OutcomeUnknown => Refusal::outcome_unknown(request_reconcile(rq)),
+                    _ => Refusal::problem(auz::AUZ_DEPENDENCY_UNAVAILABLE),
+                })?;
         let BootstrapEvent::ClaimRenewed {
             claim_id,
             secret_generation,
@@ -551,7 +563,12 @@ impl ClaimHost {
 
     /// Consumes the claim for `admin` (SEAM-17 §3.10.5) and issues the restricted session. The hash runs here, on the
     /// caller's blocking thread.
-    fn consume(&self, admin: &LoginName, password: &SecretBytes) -> Result<ClaimResponse, Refusal> {
+    fn consume(
+        &self,
+        admin: &LoginName,
+        password: &SecretBytes,
+        rq: &RequestId,
+    ) -> Result<ClaimResponse, Refusal> {
         let claim_id = match self.store.claim() {
             Ok(Some(c)) => c.claim_id,
             // SEAM-14 INV-AUZ-41: no claim is the one closed answer
@@ -566,9 +583,8 @@ impl ClaimHost {
             return Err(Refusal::problem(auz::AUZ_DEPENDENCY_UNAVAILABLE));
         };
         // Per SEAM-14 §3.19 S4-1, the proof is LocalRoot, which only the uid-0 path of `respond` reaches
-        let (first, event) = self
-            .bootstrap
-            .consume(
+        let (first, event) = super::claim_audit::in_request(rq, || {
+            self.bootstrap.consume(
                 claim_id,
                 ClaimProof::LocalRoot,
                 admin,
@@ -577,12 +593,15 @@ impl ClaimHost {
                 credential,
                 &self.policy,
             )
-            .map_err(|e| match e {
-                AuthError::BootstrapClosed => Refusal::problem(auz::AUZ_BOOTSTRAP_CLOSED),
-                AuthError::OutcomeUnknown => Refusal::problem(err::ERR_OUTCOME_UNKNOWN),
-                AuthError::InvalidInput => Refusal::field("admin"),
-                _ => Refusal::problem(auz::AUZ_DEPENDENCY_UNAVAILABLE),
-            })?;
+        })
+        .map_err(|e| match e {
+            AuthError::BootstrapClosed => Refusal::problem(auz::AUZ_BOOTSTRAP_CLOSED),
+            // SEAM-20 INV-ERR-13: the consume batch carries its mgt.session.bootstrap_consumed record with `rq`
+            // (built under `in_request` above), so that record's presence is the batch's durability
+            AuthError::OutcomeUnknown => Refusal::outcome_unknown(request_reconcile(rq)),
+            AuthError::InvalidInput => Refusal::field("admin"),
+            _ => Refusal::problem(auz::AUZ_DEPENDENCY_UNAVAILABLE),
+        })?;
         if let BootstrapEvent::ClaimConsumed {
             claim_id,
             principal_id,
@@ -774,6 +793,9 @@ pub(crate) enum Refusal {
         code: ErrorCode,
         status: Option<u16>,
         field: Option<&'static str>,
+        /// The identity to reconcile by, chosen by the call site that knows the batch; `None` for every code whose
+        /// effect is not `unknown`.
+        reconcile: Option<ProblemReconcile>,
     },
     /// Close the connection; render nothing.
     Close,
@@ -785,6 +807,7 @@ impl Refusal {
             code,
             status: None,
             field: None,
+            reconcile: None,
         }
     }
     pub(crate) fn status(code: ErrorCode, status: u16) -> Self {
@@ -792,6 +815,7 @@ impl Refusal {
             code,
             status: Some(status),
             field: None,
+            reconcile: None,
         }
     }
     pub(crate) fn field(name: &'static str) -> Self {
@@ -799,7 +823,27 @@ impl Refusal {
             code: mgt::MGT_FIELD_INVALID,
             status: None,
             field: Some(name),
+            reconcile: None,
         }
+    }
+    /// `ERR_OUTCOME_UNKNOWN` with the identity to reconcile by (SEAM-20 INV-ERR-13): the batch may be durable.
+    pub(crate) fn outcome_unknown(reconcile: ProblemReconcile) -> Self {
+        Self::Problem {
+            code: err::ERR_OUTCOME_UNKNOWN,
+            status: None,
+            field: None,
+            reconcile: Some(reconcile),
+        }
+    }
+}
+
+/// The `request` reconcile reference of request `rq` (SEAM-20 owner ruling, 8 November 2026). Only a call site whose
+/// batch carries an audit record holding `rq` (proto field 12, built under [`super::claim_audit::in_request`]) may
+/// use it.
+pub(crate) fn request_reconcile(rq: &RequestId) -> ProblemReconcile {
+    ProblemReconcile {
+        kind: ProblemReconcileKind::Request,
+        id: rq.to_text(),
     }
 }
 
@@ -925,6 +969,12 @@ pub(crate) async fn respond<S: AsyncRead + AsyncWrite + Unpin>(
     uid: u32,
     host: &Arc<ClaimHost>,
 ) {
+    // minted before the handler, so a batch's audit record and the answer's problem carry the one request ID; no ID
+    // from the CSPRNG: closed, nothing run or rendered
+    let Some(rq) = mint_request_id() else {
+        let _ = s.shutdown().await;
+        return;
+    };
     let mut route = None;
     let outcome =
         match tokio::time::timeout(REQUEST_DEADLINE, read_request(s, uid, &mut route)).await {
@@ -933,9 +983,9 @@ pub(crate) async fn respond<S: AsyncRead + AsyncWrite + Unpin>(
                 let host = Arc::clone(host);
                 match tokio::task::spawn_blocking(move || match input {
                     Input::Claim(req) => host
-                        .consume(&req.admin, &req.password)
+                        .consume(&req.admin, &req.password, &rq)
                         .map(|r| Done::Claimed(Box::new(r))),
-                    Input::ClaimInfo => host.renew().map(Done::Renewed),
+                    Input::ClaimInfo => host.renew(&rq).map(Done::Renewed),
                     Input::DevelopmentStatus => development_status(&host).map(Done::View),
                 })
                 .await
@@ -968,7 +1018,8 @@ pub(crate) async fn respond<S: AsyncRead + AsyncWrite + Unpin>(
             code,
             status,
             field,
-        }) => request_id().and_then(|rq| problem(code, status, field, &rq)),
+            reconcile,
+        }) => problem(code, status, field, &rq.to_text(), reconcile),
     };
     if let Some(b) = bytes {
         let _ = s.write_all(&b).await;
@@ -1224,8 +1275,10 @@ fn problem(
     status: Option<u16>,
     field: Option<&'static str>,
     request_id: &str,
+    reconcile: Option<ProblemReconcile>,
 ) -> Option<Vec<u8>> {
-    let (status, body) = problem_body(code, status, field, request_id, None)?;
+    let (status, body) =
+        problem_body_reconciled(code, status, field, request_id, None, None, reconcile)?;
     Some(response(
         status,
         reason(status),
@@ -1254,6 +1307,20 @@ pub(crate) fn problem_body_with(
     after_ms: Option<u64>,
     params: Option<std::collections::BTreeMap<String, nv_stx_errors::map::problem::ParamValue>>,
 ) -> Option<(u16, Vec<u8>)> {
+    problem_body_reconciled(code, status, field, request_id, after_ms, params, None)
+}
+
+/// [`problem_body_with`] with the `reconcile` reference the call site chose (SEAM-20 INV-ERR-13). A code whose effect is
+/// `unknown` renders only with one; without it the document fails `Problem::check` and nothing is rendered.
+pub(crate) fn problem_body_reconciled(
+    code: ErrorCode,
+    status: Option<u16>,
+    field: Option<&'static str>,
+    request_id: &str,
+    after_ms: Option<u64>,
+    params: Option<std::collections::BTreeMap<String, nv_stx_errors::map::problem::ParamValue>>,
+    reconcile: Option<ProblemReconcile>,
+) -> Option<(u16, Vec<u8>)> {
     let entry = registry::lookup(code)?;
     let kind = entry.kind().public_code();
     let status = status.unwrap_or_else(|| http_status_for(entry));
@@ -1271,7 +1338,7 @@ pub(crate) fn problem_body_with(
             after_ms,
         },
         effect: entry.effect(),
-        reconcile: None,
+        reconcile,
         operation_id: None,
         // Per SEAM-17 §3.10.5, the field is named, its value never echoed
         field_errors: field
@@ -1322,4 +1389,4 @@ pub(crate) fn problem_body_with(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

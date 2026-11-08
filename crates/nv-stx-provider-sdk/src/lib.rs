@@ -7,4 +7,5 @@
 /// Version of the seam document this crate implements (`PLANS/architecture/seams/SEAM-16-plugin-extension.md`).
 pub const SEAM_VERSION: &str = "1.0";
 
+pub mod activation;
 pub mod nvpv;

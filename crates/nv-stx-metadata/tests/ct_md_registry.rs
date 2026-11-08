@@ -71,14 +71,14 @@ fn code_row(f: &Family) -> (String, u8, String, Vec<String>, String, bool) {
 fn code_table_equals_toml_registry() {
     let toml = toml_rows();
     let code: Vec<_> = all().iter().map(code_row).collect();
-    assert_eq!(toml.len(), 134);
+    assert_eq!(toml.len(), 135);
     assert_eq!(code, toml);
     // falsification: one perturbed entry is detected by the same comparison
     let mut perturbed = toml.clone();
     perturbed[10].1 ^= 0x01;
     assert_ne!(code, perturbed);
     // domains present in the expected proportions (SEAM-03 v0.1; 0.16 adds namespace 0x45 S3CredentialById; D37
-    // K-6 adds namespace 0xE7 ObjectGroup)
+    // K-6 adds namespace 0xE7 ObjectGroup; #1140 namespace 0x1A ReadLease)
     let count = |d: Domain| all().iter().filter(|f| f.domain == d).count();
     assert_eq!(
         (
@@ -87,8 +87,91 @@ fn code_table_equals_toml_registry() {
             count(Domain::Administrative),
             count(Domain::Deployment)
         ),
-        (68, 32, 26, 8)
+        (69, 32, 26, 8)
     );
+}
+
+/// `md_registry.py --check-lead` against `doc` (the seam document when `None`): `(passed, output)`.
+fn check_lead(doc: Option<&std::path::Path>) -> (bool, String) {
+    let mut cmd = std::process::Command::new("python3");
+    cmd.arg("-I")
+        .arg(root().join("tools/fixture-ref/md_registry.py"))
+        .arg("--check-lead");
+    if let Some(d) = doc {
+        cmd.arg("--doc").arg(d);
+    }
+    let out = cmd.output().expect("python3 runs");
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    (
+        out.status.success() && text.contains("check-lead: ok"),
+        text,
+    )
+}
+
+/// The seam document with `edit` applied, in a file of its own.
+fn doc_with(name: &str, edit: impl Fn(String) -> String) -> PathBuf {
+    let doc =
+        std::fs::read_to_string(root().join("PLANS/architecture/seams/SEAM-03-metadata-store.md"))
+            .unwrap();
+    let p = std::env::temp_dir().join(format!("ct-md-registry-{}-{name}.md", std::process::id()));
+    std::fs::write(&p, edit(doc)).unwrap();
+    p
+}
+
+/// The committed TOML and fixtures agree with every row the seam document has (`md_registry.py --check-lead`), and
+/// the check is order-free: the document may lead the code, never disagree with it.
+#[test]
+fn the_generated_registry_agrees_with_the_seam_document() {
+    let (ok, out) = check_lead(None);
+    assert!(ok, "md_registry.py --check-lead: {out}");
+    // ALLOW: a docs PR that lands first, with a new §3.4.4 family and a new Version, stays green
+    let lead = doc_with("lead", |d| {
+        let mut out = String::new();
+        let (mut version, mut row) = (false, false);
+        for line in d.lines() {
+            if !version && line.starts_with("| Version | ") {
+                out.push_str("| Version | 9.99 (a docs PR ahead of the code) |\n");
+                version = true;
+                continue;
+            }
+            out.push_str(line);
+            out.push('\n');
+            if !row && line.starts_with("| `0x10` | ObjectHead |") {
+                out.push_str("| `0xE9` | LeadTest | `bucket_id`, `key:esc` | MD | a row with no code yet |\n");
+                row = true;
+            }
+        }
+        assert!(version && row, "the document's anchors moved");
+        out
+    });
+    let (ok, out) = check_lead(Some(&lead));
+    assert!(ok, "a document ahead of the code: {out}");
+    // DENY: the document and the committed registry disagree on an existing row
+    let renamed = doc_with("renamed", |d| {
+        assert!(d.contains("| `0x10` | ObjectHead |"));
+        d.replacen("| `0x10` | ObjectHead |", "| `0x10` | ObjectHeadX |", 1)
+    });
+    let (ok, out) = check_lead(Some(&renamed));
+    assert!(!ok && out.contains("namespace 0x10 differs"), "{out}");
+    // DENY: the committed registry has a row the document lacks
+    let dropped = doc_with("dropped", |d| {
+        d.lines()
+            .filter(|l| !l.starts_with("| `0x1A` | ReadLease |"))
+            .map(|l| format!("{l}\n"))
+            .collect()
+    });
+    let (ok, out) = check_lead(Some(&dropped));
+    assert!(
+        !ok && out.contains("namespace 0x1A is not in the document"),
+        "{out}"
+    );
+    for p in [lead, renamed, dropped] {
+        let _ = std::fs::remove_file(p);
+    }
 }
 
 #[test]
@@ -123,11 +206,12 @@ fn ct_md_04_every_family_key_fixture() {
         seen += 1;
     }
     // 143 / 132 at SEAM-03 v0.1; 0.16 adds namespace 0x45 S3CredentialById and its key fixture; D37 K-6 adds
-    // namespace 0xE7 ObjectGroup with its key fixture, one negative and one positive case
-    assert_eq!(seen, 147, "fixture set changed or missing");
+    // namespace 0xE7 ObjectGroup with its key fixture, one negative and one positive case; ReadLease 0x1A adds its
+    // family fixture, one more positive and two negatives
+    assert_eq!(seen, 151, "fixture set changed or missing");
     assert_eq!(
         families_ok.len(),
-        134,
+        135,
         "every registered family has a validating key fixture"
     );
 }

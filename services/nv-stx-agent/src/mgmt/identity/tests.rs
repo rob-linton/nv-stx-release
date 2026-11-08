@@ -219,7 +219,8 @@ fn first_enable_writes_its_core_enabled_record_in_the_floors_batch() {
                 service: "nv-stxctl core enable".into()
             }))
         );
-        assert_eq!(ev.action, 1);
+        // core.enable is MGT audit_code 22, never 1 (`unrouted`)
+        assert_eq!(ev.action, 22);
         assert_eq!(ev.claim_class, proto::ClaimClass::RuntimeObserved as i32);
         assert!(ev.occurred_unix_ns > 0 && ev.details.is_none());
     }

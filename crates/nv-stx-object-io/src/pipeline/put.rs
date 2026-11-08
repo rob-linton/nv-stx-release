@@ -515,6 +515,13 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
         self.stream
     }
 
+    /// The records this session writes per `write_records` call, so per `fdatasync`: [`BATCH_RECORDS`] (at most its
+    /// planned count) with a gather hold, else 1. S6.18: storage sizes the PUT's window queue by it, so the lb keeps
+    /// streaming while a batch syncs.
+    pub fn batch(&self) -> usize {
+        self.batch
+    }
+
     /// The receipts of the records written so far, in object order.
     pub fn receipts(&self) -> &[DurabilityReceipt] {
         &self.receipts

@@ -316,10 +316,12 @@ fn each_delivery_through_a_provider_is_one_ext_hook_line_and_a_port_without_one_
     s.answers.lock().unwrap().extend([RETRY, TAKEN]);
     let sink = Arc::new(ExecSpans::default());
     sink.attach(&mount);
-    let f = CommittedFeed::new(Box::new(Port(s.clone())), sink);
+    let f = CommittedFeed::new(Box::new(Port(s.clone())), sink.clone());
     f.committed(&c, bucket(), P);
     assert_eq!(block_on(f.run_once(&mem)).retried, 1);
     assert_eq!(block_on(f.run_once(&mem)).delivered, 1);
+    // the spool's writer thread writes queued lines; wait for it before reading the file
+    sink.sync();
     let text = std::fs::read_to_string(&file).unwrap();
     assert!(
         !text.contains("secret-key") && !text.contains(&hex_str(b"secret-key")),
@@ -355,9 +357,10 @@ fn each_delivery_through_a_provider_is_one_ext_hook_line_and_a_port_without_one_
     );
     let sink = Arc::new(ExecSpans::default());
     sink.attach(&mount);
-    let bare = CommittedFeed::new(Box::new(Port(Arc::new(Script::default()))), sink);
+    let bare = CommittedFeed::new(Box::new(Port(Arc::new(Script::default()))), sink.clone());
     bare.committed(&c, bucket(), P);
     assert_eq!(block_on(bare.run_once(&mem)).delivered, 1);
+    sink.sync();
     assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
     let _ = std::fs::remove_dir_all(&mount);
 }
@@ -407,6 +410,7 @@ fn only_a_listed_bucket_s_events_reach_the_provider() {
     assert_eq!(block_on(f.run_once(&mem)).delivered, 2);
     assert!(port.seen.lock().unwrap().is_empty());
     assert_eq!(acked(&mem, &c), 2);
+    sink.sync();
     assert!(
         std::fs::read_to_string(&file)
             .unwrap_or_default()
@@ -425,6 +429,7 @@ fn only_a_listed_bucket_s_events_reach_the_provider() {
     assert_eq!(block_on(f.run_once(&mem)).delivered, 1);
     assert_eq!(keys(&port), vec![b"k3".to_vec()]);
     assert_eq!(port.seen.lock().unwrap()[0].bucket, name.as_bytes());
+    sink.sync();
     assert_eq!(std::fs::read_to_string(&file).unwrap().lines().count(), 1);
     let _ = std::fs::remove_dir_all(&mount);
 }

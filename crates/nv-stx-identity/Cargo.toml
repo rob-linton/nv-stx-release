@@ -42,6 +42,8 @@ zeroize = { workspace = true }
 # cert: the SEAM-13 0.21 `mgmt` profile (MK certificate and MTK leaf), signed through a SigningKey adapter over
 # ServiceKeyStore::sign; aws_lc_rs only (SEAM-01 0.29 `[library]`, confined normal = ["nv-stx-identity"])
 rcgen = { workspace = true }
+# verifier_rpc: the nvid/1 bodies (SEAM-13 §3.17, schemas/rpc/id/v1/verifier.proto), derive only, as nv-stx-rpc
+prost = { workspace = true }
 
 [dev-dependencies]
 # This crate's own tests sign fixture decisions with the raw `decision::sign_decision`, which exists only under

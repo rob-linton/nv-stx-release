@@ -852,6 +852,17 @@ batches verbatim with their digests so a recipient can verify them. [ARCH] Every
 query or export has bounded filters and cardinality, retention and redaction, and reports stream gaps and
 unavailable sources in its response rather than returning a silently shorter result (ADMIN §9.3 L303).
 
+[PROPOSED] The node route as served (#1310, `GET /v1/system/audit`, SEAM-17 §3.12; rulings S6m-R1..R8):
+- **Order and item view:** ascending journal position (authoritative). The item view v1 is the first members of the
+  `nvstx.audit.v1` JSON mapping, append-only: `position`, `event_id`, `kind` (the registry name, or null),
+  `kind_code`, `occurred_at`, `action`, `outcome{result,code}`, `actor{form,principal_id?,session_id?}`,
+  `target{kind,id}`, `source{service,node_id}`, `request_id`, `operation_id`, `reason`, `mode{mode,development_epoch}`,
+  `claim_class`, `sealed`, `verified` and `details_omitted` (details are not rendered in v1). Every u64 is a decimal
+  string.
+- **Sealing:** `sealed`/`verified` are false until host batches are sealed, and `independent_copy` is "none".
+- **Gaps:** an undecodable payload is an `unreadable` item (`{position, unreadable: true}`, never skipped);
+  `truncated_before` reports a retention gap and is null while the host journal keeps every record.
+
 ### 3.11 Metrics: naming, instruments, units, labels and cardinality
 
 [ARCH] Metrics and traces stream through standard OpenTelemetry/Prometheus-compatible interfaces, with
@@ -2704,4 +2715,5 @@ feed.
 | 1.0 | 7 November 2026 | Domain 0x000A gains the development-mode kinds `dev.mode.enable` (0x000A0002), `dev.mode.disable` (0x000A0003) and `dev.mode.refused` (0x000A0004; one record per refusal, written before the answer, none on a persistence failure), all A1, and the class row names them, as #1027 registered them (lane nv-stx3, S1.7/S1.8); [PROPOSED]; clarified in place at 1.0 |
 | 1.0 | 7 November 2026 | §3.6 adds `mgt.session.login_failed` (0x00070006) and `mgt.session.login_throttled` (0x00070007), node (J1), A1, owner SEAM-14, details `MgtLoginRefused`, with §3.7's fold (one record per kind and source key per 60 s window, at most 1,024 keys plus one overflow key, written after the answer), and `mgt.session.created` gains the node claim's restricted session as a second producer, as #1033 built it (lane nv-stx4, S1.11 items 4/5); `mgt.claim.renewed` (0x00070002) gets its producer in the renewed claim's `0x8023` batch, as #1038 built it (lane nv-stx4); [PROPOSED]; clarified in place at 1.0 |
 | 1.0 | 7 November 2026 | Audit kind `dev.mode.ineligible` 0x000A0005 (node stream, A1, owner SEAM-19, no details; `action` 6 with the production mode stamp) (#1056); clarified in place at 1.0 |
+| 1.0 | 8 November 2026 | Lane nv-stx3's pilot rows of merged #1103, #1153, #1156 and #1183: §3.5 (the envelope of con.binding.requested) and §3.6 (the con.binding.requested kind row and details message, con.binding.activated and con.binding.removed, the alg members of ConBindingActivated, the owed con.binding.renewed kind). Clarified in place at 1.0. [PROPOSED] |
 <!-- nv-stx:seam-changelog end -->

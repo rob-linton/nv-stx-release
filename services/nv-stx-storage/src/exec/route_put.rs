@@ -568,7 +568,19 @@ where
 /// [`MAX_WINDOW`]). While it syncs a record, the session keeps taking the lb's windows into this queue instead of
 /// stalling the stream; a full queue holds the window's release back, so the lb waits (bounded memory, never a whole
 /// object).
+///
+/// S6.18 (x86 64 MiB PUT c1 tail): the queue is this many windows per record the engine syncs at once
+/// ([`ingest_depth`]). A PUT with a gather hold syncs four records (16 MiB) per `fdatasync`; a one-record queue let
+/// the lb run ahead by 4 MiB only, so it stalled for the rest of each batch's sync and the disk idled while the next
+/// batch filled. The deeper queue exists only for a PUT that holds a share of the engine's gather budget, so the
+/// budget bounds it: the smallest hold is one 4 MiB record (a two-record PUT, batch 2), so at most 96 such PUTs
+/// (384 MiB / 4 MiB) hold one at once, each queueing up to two records' windows: about 768 MiB worst case.
 const INGEST_DEPTH: usize = 72;
+
+/// S6.18: the ingest queue of a PUT whose engine writes `batch` records per `fdatasync`.
+fn ingest_depth(batch: usize) -> usize {
+    INGEST_DEPTH.saturating_mul(batch.max(1))
+}
 
 /// The pilot's inline window: its own length bound and checksum, before a byte reaches the engine.
 fn window_ok(w: &px::WindowPosted) -> bool {
@@ -618,8 +630,10 @@ fn ingest_body<St: EncodedStore, E: IdEntropy + Send>(
 ) -> Result<(px::StreamEvent, u64), PutFailure> {
     // the ingest thread's pool writes, folded there and merged into the Dispatch's spans after the join
     let writes = Mutex::new(super::spans::Child::new("cp014.write"));
+    // S6.18: deep enough for the windows of one whole `fdatasync` batch, so the lb streams on while it syncs
+    let depth = ingest_depth(put.ingest_batch());
     let (stop, written) = std::thread::scope(|sc| {
-        let (tx, rx) = std::sync::mpsc::sync_channel::<px::WindowPosted>(INGEST_DEPTH);
+        let (tx, rx) = std::sync::mpsc::sync_channel::<px::WindowPosted>(depth);
         let ingest = &mut *put;
         let writes = &writes;
         let worker = std::thread::Builder::new()
@@ -698,4 +712,21 @@ fn ingest_body<St: EncodedStore, E: IdEntropy + Send>(
 fn committed_at_ns() -> i64 {
     let (unix_ms, _) = crate::acceptor::bed_system_clock();
     i64::try_from(unix_ms).map_or(i64::MAX, |ms| ms.saturating_mul(1_000_000))
+}
+
+#[cfg(test)]
+mod depth_tests {
+    use super::{INGEST_DEPTH, ingest_depth};
+
+    /// S6.18: one record's windows per record the engine syncs at once; a PUT without a gather hold (batch 1) keeps the
+    /// one-record queue it had.
+    #[test]
+    fn the_ingest_queue_covers_one_sync_batch() {
+        assert_eq!(ingest_depth(1), INGEST_DEPTH);
+        assert_eq!(ingest_depth(0), INGEST_DEPTH);
+        assert_eq!(
+            ingest_depth(nv_stx_object_io::pipeline::put::BATCH_RECORDS),
+            4 * INGEST_DEPTH
+        );
+    }
 }

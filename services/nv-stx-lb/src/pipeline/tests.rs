@@ -314,7 +314,15 @@ fn answers_probed(
         for (sni, head) in reqs {
             let deadline = Deadline::after(Instant::now(), Duration::from_secs(5));
             out.push(
-                Box::pin(p.answer(&facts(sni), &head, mint(), deadline, false, &mut conn)).await,
+                Box::pin(p.answer(
+                    &facts(sni),
+                    &head,
+                    Root::unsampled(mint()),
+                    deadline,
+                    false,
+                    &mut conn,
+                ))
+                .await,
             );
         }
         let probed = Probed {
@@ -343,7 +351,15 @@ fn answer_reading<R: tokio::io::AsyncBufRead + Unpin + Send + 'static>(
         let mut conn = tokio::io::join(rd, Vec::new());
         let deadline = Deadline::after(Instant::now(), Duration::from_secs(5));
         let t = Instant::now();
-        let a = Box::pin(p.answer(&facts(NAME), &head, mint(), deadline, false, &mut conn)).await;
+        let a = Box::pin(p.answer(
+            &facts(NAME),
+            &head,
+            Root::unsampled(mint()),
+            deadline,
+            false,
+            &mut conn,
+        ))
+        .await;
         let took = t.elapsed();
         let (rd, _) = conn.into_inner();
         (a, took, rd)
@@ -1656,8 +1672,15 @@ fn answers_logged(
             for head in heads {
                 let deadline = Deadline::after(Instant::now(), Duration::from_secs(5));
                 out.push(
-                    Box::pin(p.answer(&facts(NAME), &head, mint(), deadline, false, &mut conn))
-                        .await,
+                    Box::pin(p.answer(
+                        &facts(NAME),
+                        &head,
+                        Root::unsampled(mint()),
+                        deadline,
+                        false,
+                        &mut conn,
+                    ))
+                    .await,
                 );
             }
             out
@@ -2088,8 +2111,15 @@ fn principal_create(inline: bool) {
                 for (rid, head) in reqs {
                     let deadline = Deadline::after(Instant::now(), Duration::from_secs(5));
                     out.push(
-                        Box::pin(p.answer(&facts(NAME), &head, rid, deadline, false, &mut conn))
-                            .await,
+                        Box::pin(p.answer(
+                            &facts(NAME),
+                            &head,
+                            Root::unsampled(rid),
+                            deadline,
+                            false,
+                            &mut conn,
+                        ))
+                        .await,
                     );
                 }
                 // the owner's Dispatch capability, verified as storage's kernel would (SEAM-14 §3.15 steps 1-7)
@@ -3666,6 +3696,25 @@ fn the_authority_and_acceptance_refusals_map_to_their_codes() {
 /// by the lb's encoder; then through `TraceContext::decode`, the decoder storage's span line uses, whose parent must be
 /// the `span_id` of the lb's own span line (bed builds), so storage's span names the lb's span as its parent.
 #[test]
+fn root_trace_carries_the_roots_sampling_flags() {
+    let rid = RequestId::from_bytes([0x42; 16]).unwrap();
+    let sampled = TraceFlags {
+        sampled: true,
+        ..TraceFlags::default()
+    };
+    let forced = TraceFlags {
+        dev_forced: true,
+        ..TraceFlags::default()
+    };
+    assert_eq!(root_trace(&rid, TraceFlags::default())[1], 0);
+    assert_eq!(root_trace(&rid, sampled)[1], 1, "bit 0: sampled");
+    assert_eq!(root_trace(&rid, forced)[1], 2, "bit 1: dev_forced");
+    let decoded = TraceContext::decode(&root_trace(&rid, forced)).unwrap();
+    assert_eq!(decoded.flags, forced);
+    assert_eq!(&decoded.trace_id, rid.as_bytes());
+}
+
+#[test]
 fn root_trace_is_the_request_id_with_namespace_scope_the_lb_span_as_parent_no_flags() {
     let (a, d) = one("p-trace", world(), get_own());
     assert_authorized(&a, "the owner GET");
@@ -3811,7 +3860,7 @@ fn a_put_records_its_authn_authz_and_c2_steps_and_nothing_past_its_refusal() {
             let answered = crate::bed_spans::collect_open(Box::pin(p.answer(
                 &facts(NAME),
                 &head,
-                mint(),
+                Root::unsampled(mint()),
                 deadline,
                 false,
                 &mut conn,
@@ -4165,7 +4214,7 @@ fn put_through_storage(
                     Box::pin(ps[lb].answer(
                         &facts(NAME),
                         &head,
-                        mint(),
+                        Root::unsampled(mint()),
                         deadline,
                         false,
                         &mut conn,
@@ -6199,7 +6248,15 @@ fn answers_with_bodies(
             let mut conn = tokio::io::join(&body[..], Vec::new());
             let deadline = Deadline::after(Instant::now(), Duration::from_secs(5));
             out.push(
-                Box::pin(p.answer(&facts(NAME), &head, mint(), deadline, false, &mut conn)).await,
+                Box::pin(p.answer(
+                    &facts(NAME),
+                    &head,
+                    Root::unsampled(mint()),
+                    deadline,
+                    false,
+                    &mut conn,
+                ))
+                .await,
             );
         }
         let accepted = p.probe.accepted.lock().unwrap().clone();
@@ -6470,7 +6527,15 @@ fn delete_objects_of_1000_keys_deletes_every_key_each_under_its_own_budget() {
             assert!(p.exec.is_some(), "harness: an EXEC pool");
             let mut conn = tokio::io::join(&body[..], Vec::new());
             let deadline = Deadline::after(Instant::now(), DEADLINE);
-            Box::pin(p.answer(&facts(NAME), &head, mint(), deadline, false, &mut conn)).await
+            Box::pin(p.answer(
+                &facts(NAME),
+                &head,
+                Root::unsampled(mint()),
+                deadline,
+                false,
+                &mut conn,
+            ))
+            .await
         });
     let took = started.elapsed();
     assert_eq!(held, crate::session::Held::Stopped, "the session stayed up");
@@ -6982,7 +7047,15 @@ fn one_direct(tag: &str, w: Arc<DirectRecorder>, head: Vec<u8>) -> Answer {
         p.direct = Some(w);
         let mut conn = tokio::io::join(tokio::io::empty(), Vec::new());
         let deadline = Deadline::after(Instant::now(), Duration::from_secs(5));
-        Box::pin(p.answer(&facts(NAME), &head, mint(), deadline, false, &mut conn)).await
+        Box::pin(p.answer(
+            &facts(NAME),
+            &head,
+            Root::unsampled(mint()),
+            deadline,
+            false,
+            &mut conn,
+        ))
+        .await
     });
     a
 }
@@ -7016,7 +7089,15 @@ fn one_direct_put(tag: &str, rd: Arc<ReadRecorder>, head: Vec<u8>) -> Answer {
         p.direct_read = Some(rd);
         let mut conn = tokio::io::join(tokio::io::empty(), Vec::new());
         let deadline = Deadline::after(Instant::now(), Duration::from_secs(5));
-        Box::pin(p.answer(&facts(NAME), &head, mint(), deadline, false, &mut conn)).await
+        Box::pin(p.answer(
+            &facts(NAME),
+            &head,
+            Root::unsampled(mint()),
+            deadline,
+            false,
+            &mut conn,
+        ))
+        .await
     });
     a
 }

@@ -82,7 +82,7 @@ use nv_stx_package::verify::{
     verify_stream,
 };
 use nv_stx_package::{Ceilings, InstallAuthority, TrustPolicy, VerifyError, sha256};
-use nv_stx_types::id::{OperationId, PackageUploadId, PrincipalId};
+use nv_stx_types::id::{OperationId, PackageUploadId, PrincipalId, RequestId};
 use nv_stx_types::{ArtifactDigest, ArtifactKind};
 use tokio::io::AsyncRead;
 
@@ -303,6 +303,13 @@ pub(crate) enum StagedRefusal {
 /// The ceilings node-scope staging verifies against (SEAM-16 §3.6 V11, OD-EXT-34 interim (a)): the interim node
 /// ceilings, the capability registry and SEAM-16 §3.30's sandbox maxima, standing in for SEAM-21's resource ceilings.
 /// Built once; a registry that cannot load is logged once and gives `None`, which step 8 refuses (fail closed).
+/// The package verifier's admission mode for a development-mode state machine (SEAM-19 INV-DEP-14): the persisted
+/// node mode decides, never a request; `Development { epoch }` only in `Development`, and without a state machine
+/// `Production`. [`PackageHost::admission_mode`] and `GET /v1/system/config` both read it from here.
+pub(crate) fn admission_mode(devmode: Option<&crate::devmode::DevMode>) -> AdmissionMode {
+    devmode.map_or(AdmissionMode::Production, |d| d.state().admission())
+}
+
 fn interim_node_ceilings() -> Option<&'static Ceilings> {
     static CEILINGS: OnceLock<Option<Ceilings>> = OnceLock::new();
     CEILINGS
@@ -512,6 +519,7 @@ pub(crate) async fn trust_update_route<S: AsyncRead + Unpin>(
     head: Head,
     v: &VerifiedSession,
     host: &ClaimHost,
+    request: &RequestId,
 ) -> Answer {
     let refuse = |r: Refusal| Answer::Refused(r);
     // SEAM-14 INV-AUZ-13: node configuration is node.admin's, never the claim's restricted session
@@ -533,7 +541,7 @@ pub(crate) async fn trust_update_route<S: AsyncRead + Unpin>(
         Err(r) => return refuse(r),
     };
     match host.packages.as_deref() {
-        Some(p) => p.update_trust(v.principal_id, &key, &if_match, &body),
+        Some(p) => p.update_trust(v.principal_id, &key, &if_match, &body, request),
         // SEAM-17 INV-MGT-34: no packages store, no verifier policy to replace
         None => refuse(Refusal::problem(err::ERR_DEPENDENCY_UNAVAILABLE)),
     }
@@ -838,6 +846,12 @@ impl PackageHost {
         self
     }
 
+    /// The admission mode this store verifies uploads under: the one source of staging's `VerificationPolicy.mode`
+    /// and of `verification_policy` in `GET /v1/system/config` (S5c-R3), so the two cannot disagree.
+    pub(crate) fn admission_mode(&self) -> AdmissionMode {
+        admission_mode(self.devmode.as_deref())
+    }
+
     /// The installed core's built-in trust anchors (WP-D0-02 task 4; SEAM-19 §3.15), used only while no operator
     /// policy exists at the trust path.
     /// The effective trust policy and its source (S6-R23): the one source of the verifier and `GET /v1/system/trust`.
@@ -883,6 +897,7 @@ impl PackageHost {
         key: &str,
         if_match: &str,
         body: &[u8],
+        request: &RequestId,
     ) -> Answer {
         let refuse = |c: ErrorCode| Answer::Refused(Refusal::problem(c));
         let digest = sha256(body);
@@ -950,14 +965,17 @@ impl PackageHost {
             let Some(node) = journal.node_id() else {
                 return refuse(err::ERR_INTERNAL);
             };
-            let audit = match super::trust_record::update_audit_record(
-                node,
-                at,
-                *principal.as_bytes(),
-                current.generation,
-                &next,
-                body,
-            ) {
+            // the batch's audit record carries this request's ID (field 12), so an unknown outcome reconciles by it
+            let audit = match super::claim_audit::in_request(request, || {
+                super::trust_record::update_audit_record(
+                    node,
+                    at,
+                    *principal.as_bytes(),
+                    current.generation,
+                    &next,
+                    body,
+                )
+            }) {
                 Ok(r) => r,
                 Err(e) => {
                     tracing::warn!(error = %e, "trust update: no audit record");
@@ -975,7 +993,15 @@ impl PackageHost {
             // SEAM-19 INV-DEP-09: one change is one batch, in force only after its fdatasync
             if let Err(e) = journal.append_batch(&batch) {
                 tracing::warn!(error = %e, "trust update: the 0x8011 batch was not journalled");
-                return refuse(e.code(PersistPhase::Append));
+                let code = e.code(PersistPhase::Append);
+                // SEAM-20 INV-ERR-13: the batch may be durable; its trust audit record holds `request`
+                // (built under `in_request` above), so that record's presence is the batch's durability
+                if code == err::ERR_OUTCOME_UNKNOWN {
+                    return Answer::Refused(Refusal::outcome_unknown(
+                        super::local::request_reconcile(request),
+                    ));
+                }
+                return refuse(code);
             }
         }
         let generation = next.generation;
@@ -2264,10 +2290,7 @@ impl PackageHost {
         let mut sink = DirSink::new(tmp.clone(), self.staging_budget.get(), STAGING_FREE_FLOOR);
         // SEAM-19 INV-DEP-14: the mode comes only from the persisted node mode (Development { epoch } only in
         // Development), never from the request; journal_verified re-checks the epoch before the outcome is durable
-        let mode = self
-            .devmode
-            .as_ref()
-            .map_or(AdmissionMode::Production, |d| d.state().admission());
+        let mode = self.admission_mode();
         let policy = VerificationPolicy {
             mode,
             trust: trust.as_ref(),

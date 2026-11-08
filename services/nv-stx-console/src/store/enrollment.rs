@@ -446,6 +446,12 @@ pub(crate) struct AuditRecord {
     pub(crate) node_id: Option<String>,
     /// A short outcome word (`approved`, `pending`, a reason).
     pub(crate) outcome: String,
+    /// The administrator acted on, `pr_…` (WP-D1-01 T3, `con.admin.role_changed`); absent from earlier records.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) target_principal: Option<String>,
+    /// The shared audit action code (25 for `con.admin.role_changed`); absent from earlier records.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) action: Option<u16>,
 }
 
 /// A record of an enrollment batch.

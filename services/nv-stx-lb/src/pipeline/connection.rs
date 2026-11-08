@@ -288,10 +288,16 @@ async fn serve_conn<E: IdEntropy, C: MonotonicClock>(
         let last = answered.saturating_add(1) >= limits.requests_per_connection;
         // boxed: one request's future is large, and the connection future must not carry it inline. D37 item C: its
         // steps are timed into a per-request collector while spans are attached (bed_spans, child spans)
+        // SEAM-18 INV-TEL-45: the root's trace ID is its RequestId; the root also decides the trace's sampling once
+        // (§3.14), and storage honours that from the envelopes
+        let root = super::Root {
+            id: request_id,
+            flags: crate::bed_spans::SPANS.root(&request_id),
+        };
         let (answer, children) = crate::bed_spans::collect(Box::pin(pipeline.answer(
             &facts,
             buf.get(..len).unwrap_or_default(),
-            request_id,
+            root,
             deadline,
             last,
             &mut tls,
@@ -313,7 +319,7 @@ async fn serve_conn<E: IdEntropy, C: MonotonicClock>(
         );
         // WP-D0-11 PR-4b: the request's span (bed spool only; nothing when no spool is attached)
         crate::bed_spans::SPANS.record_answer(
-            &request_id,
+            &root,
             answer.op,
             started.elapsed(),
             answer.response.status,

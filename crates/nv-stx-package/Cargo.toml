@@ -21,8 +21,9 @@ serde_json = { workspace = true }
 ruzstd     = { workspace = true }
 
 [dev-dependencies]
-# SEAM-01 CT-WS-53 only: the producer's build-record type, round-tripped against this crate's own independent step-4
-# mirror. Never a normal dependency: the verifier shares no code with the producer.
+# Tests only: SEAM-01 CT-WS-53 round-trips the producer's build-record type against this crate's own independent
+# step-4 mirror, and `tests/core_deb_identity.rs` builds its .deb inputs with the producer's `deb` writer. Never a
+# normal dependency: the verifier shares no code with the producer.
 nv-stx-build = { workspace = true }
 
 [lints]

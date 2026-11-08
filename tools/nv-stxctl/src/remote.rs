@@ -12,6 +12,8 @@
 //! - `node roles [<node_id>]` and `node services [<node_id>]` (S1.6 S6-R12): `GET /v1/system/nodes/{node_id}/roles`
 //!   and `.../services`, the ID taken from readiness as for `node show`;
 //! - `system health show` (S6-R12): the node-authority health inventory, `GET /v1/system/health`;
+//! - `config show` (S5c-R5): the node's configuration state, `GET /v1/system/config` (node administrators only); the
+//!   table is NODE, GENERATION, DESIRED, DEVELOPMENT and VERIFICATION, then the footprint as `node footprint` prints it;
 //! - `trust show` (S1.6 S6-R21): the package trust policy the node verifies under, `GET /v1/system/trust`
 //!   (node administrators only; key IDs, algorithms and fingerprints, never the public key bytes);
 //! - `operations list` and `operations show <op_id>` (S1.6 S6-R17): `GET /v1/operations` and
@@ -22,9 +24,12 @@
 //! - `console bindings show <binding_id>` (S1.9 slice 3): the card's console binding,
 //!   `GET /v1/system/console-bindings/{binding_id}` (SEAM-17 §3.17.2's interim view; node administrators only).
 //!
+//! - A profile (S1.6 task 7, [`crate::profile`]) supplies `--endpoint`, `--ca-file`, `--output` and the token file;
+//!   each explicit flag overrides the profile's value ([`parse_argv_with`]'s [`Fallback`]).
 //! - `--token-file` holds a session's access token (`nvx1a_...`), the one line a login printed. A token is a secret,
-//!   so it is read only from a file of mode 0600 (SEAM-17 §3.24.1, INV-MGT-37), and never from argv. Without it the
-//!   request carries no `Authorization` and gets the §3.8 401 (`GET /v1/health` needs a session, OD-MGT-27 (b)).
+//!   so it is read only from a regular file of mode 0600 or stricter that the caller owns (SEAM-17 §3.24.1,
+//!   INV-MGT-37; S7-R3), and never from argv. Without it, and without a profile, the request carries no
+//!   `Authorization` and gets the §3.8 401 (`GET /v1/health` needs a session, OD-MGT-27 (b)).
 //!
 //! - `--ca-file` is the node's `MK` certificate, the file the agent writes as `mgmt-ca.pem`. It names the
 //!   `(NodeId, fingerprint)` pin (`MgmtPin::from_mk_certificate`), and the connection is verified only by SEAM-13's
@@ -56,8 +61,11 @@ use nv_stx_identity::tls::mgmt::{MgmtPin, mgmt_client_config};
 use nv_stx_mgmt_api::audit::{
     AUDIT_PATH, AuditItemView, AuditListView, PARAM_CURSOR, PARAM_PAGE_SIZE,
 };
+use nv_stx_mgmt_api::config::{CONFIG_PATH, NodeConfigView, VerificationPolicyView};
 use nv_stx_mgmt_api::console::CONSOLE_BINDINGS_PATH;
-use nv_stx_mgmt_api::discovery::{CAPABILITIES_PATH, READINESS_PATH, SYSTEM_HEALTH_PATH};
+use nv_stx_mgmt_api::discovery::{
+    CAPABILITIES_PATH, Capabilities, READINESS_PATH, SYSTEM_HEALTH_PATH,
+};
 use nv_stx_mgmt_api::footprint::FOOTPRINT_PATH;
 use nv_stx_mgmt_api::health::{HEALTH_PATH, RequestError, get_request};
 use nv_stx_mgmt_api::node::{NODES_PATH, roles_path, services_path};
@@ -71,7 +79,8 @@ use rustls::pki_types::ServerName;
 use rustls::{ClientConnection, StreamOwned};
 
 /// The usage line.
-pub(crate) const USAGE: &str = "usage: nv-stxctl --endpoint https://<host>[:<port>] --ca-file <path> [--token-file <path>] [--output table|json] <command>\n\
+pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority node|console|cluster] --endpoint https://<host>[:<port>] --ca-file <path> [--token-file <path>] [--output table|json] <command>\n       \
+     (a profile in $XDG_CONFIG_HOME/nv-stxctl/config.toml supplies --endpoint, --ca-file, --output and the token file; a flag overrides it)\n\
      commands: health show\n          \
      capabilities show\n          \
      readiness show\n          \
@@ -85,6 +94,7 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl --endpoint https://<host>[:<por
      node resource-policy get [--node <node_id>]\n          \
      system health show\n          \
      system audit list [--page-size <n>] [--cursor <cursor>]\n          \
+     config show\n          \
      trust show\n          \
      trust update --file <policy.json> --if-match <generation> --idempotency-key <key>\n          \
      trust reprovision --file <policy.json> [--over-unreadable <n>]   (local: sudo, agent.admin.local; no --endpoint)\n          \
@@ -93,7 +103,13 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl --endpoint https://<host>[:<por
      plugins upload <file.nvx> [--resume <upload_id>]\n          \
      plugins uploads show <upload_id>\n          \
      plugins uploads delete <upload_id>\n          \
-     console bindings show <binding_id>";
+     console bindings show <binding_id>\n          \
+     console devices list   (--authority console, pinned by --pin sha256:<console ca_sha256>, not --ca-file)\n          \
+     console devices show <node_id>   (--authority console)\n          \
+     console authorizations list [--user-code <code>]   (--authority console)\n          \
+     console authorizations approve <user_code> --fingerprint nvfp1:... [--actions <a,b>] [--reason <text>]   (--authority console)\n          \
+     profile list\n          \
+     profile show [<name>]";
 /// The operations collection (SEAM-17 §3.4; S6-R17).
 const OPERATIONS_PATH: &str = "/v1/operations";
 /// The longest `api get` path, query included (S6-R5).
@@ -129,6 +145,7 @@ pub(crate) const CLI_CALLS: &[(&str, &str)] = &[
     ),
     ("system health show", "discovery.system_health.get"),
     ("system audit list", "system.audit.list"),
+    ("config show", "system.config.get"),
     ("trust show", "system.trust.get"),
     ("trust update", "system.trust.update"),
     ("operations list", "operations.list"),
@@ -151,7 +168,7 @@ pub(crate) const CLI_CALLS: &[(&str, &str)] = &[
 /// Exit 2: usage or request invalid.
 pub(crate) const EXIT_USAGE: u8 = 2;
 /// Exit 1: internal or unexpected.
-const EXIT_INTERNAL: u8 = 1;
+pub(crate) const EXIT_INTERNAL: u8 = 1;
 /// Exit 13: transport failure with nothing done.
 const EXIT_TRANSPORT: u8 = 13;
 /// Connect, read and write deadline.
@@ -213,6 +230,9 @@ pub(crate) enum Command {
         /// `cursor`, the opaque `next_cursor` of an earlier page.
         cursor: Option<String>,
     },
+    /// `config show` (S5c-R5): `GET /v1/system/config`. The table is key/value rows NODE, GENERATION, DESIRED,
+    /// DEVELOPMENT and VERIFICATION, then the footprint.
+    ConfigShow,
     /// `trust show` (S6-R21): `GET /v1/system/trust`.
     TrustShow,
     /// `trust update --file <policy.json> --if-match <generation> --idempotency-key <key>` (S6-R26): `PUT
@@ -254,7 +274,7 @@ pub(crate) enum Output {
 }
 
 /// An `--output` value: `table` or `json`; `yaml` is refused until a slice needs it (S6-R9).
-fn output(s: &str) -> Result<Output, String> {
+pub(crate) fn output(s: &str) -> Result<Output, String> {
     match s {
         "table" => Ok(Output::Table),
         "json" => Ok(Output::Json),
@@ -272,6 +292,44 @@ pub(crate) fn print_body(r: &Remote, body: &[u8], out: &mut impl Write) {
     if r.output == Output::Table {
         let _ = writeln!(out);
     }
+}
+
+/// The `capabilities show` table (SEAM-17 §3.11; S1.6 task 4, S4-R7): FEATURE, STATE, STAGE, CODE and MISSING
+/// (`provider_role=<role>` or `dependency=<dependency>`, comma-joined), `-` for an empty cell; `None` when the body
+/// does not decode as `Capabilities` (strictly, so an inconsistent feature status is refused), and the raw body is
+/// printed instead.
+pub(crate) fn capabilities_table(body: &[u8]) -> Option<String> {
+    let c: Capabilities = serde_json::from_slice(body).ok()?;
+    let dash = |s: String| if s.is_empty() { "-".to_owned() } else { s };
+    let mut rows = vec![["FEATURE", "STATE", "STAGE", "CODE", "MISSING"].map(str::to_owned)];
+    for f in &c.features {
+        let missing: Vec<String> = f.missing.iter().map(|m| m.text()).collect();
+        rows.push([
+            f.feature_id.clone(),
+            f.state.as_str().to_owned(),
+            dash(f.stage.clone()),
+            f.code
+                .map_or_else(|| "-".to_owned(), |k| k.as_str().to_owned()),
+            dash(missing.join(",")),
+        ]);
+    }
+    let mut widths = [0_usize; 5];
+    for row in &rows {
+        for (w, c) in widths.iter_mut().zip(row) {
+            *w = (*w).max(c.len());
+        }
+    }
+    let mut s = String::new();
+    for row in &rows {
+        let cells: Vec<String> = row
+            .iter()
+            .zip(widths)
+            .map(|(c, w)| format!("{c:<w$}"))
+            .collect();
+        s.push_str(cells.join("  ").trim_end());
+        s.push('\n');
+    }
+    Some(s)
 }
 
 /// The `node ownership list` table (SEAM-26 §3.26 view v1): KIND, RESOURCE, STATE, OWNER (its name, else its id),
@@ -449,6 +507,46 @@ pub(crate) fn resource_policy_table(body: &[u8]) -> Option<String> {
     Some(s)
 }
 
+/// The `config show` table (S5c-R5, view v1): key/value rows NODE, GENERATION, DESIRED (`none`: v1 has no applied
+/// document), DEVELOPMENT (`<mode> (epoch <n>)`) and VERIFICATION (the policy's mode), then the footprint as
+/// `node footprint` prints it (the JSON object and a newline). The view is decoded strictly: `None` when the body is
+/// not exactly the v1 view, and the raw body is printed instead.
+pub(crate) fn config_table(body: &[u8]) -> Option<String> {
+    let v: NodeConfigView = serde_json::from_slice(body).ok()?;
+    let footprint = serde_json::to_string(&v.footprint).ok()?;
+    let rows = [
+        ("NODE", v.node_id),
+        ("GENERATION", String::from(v.generation)),
+        ("DESIRED", "none".to_owned()),
+        (
+            "DEVELOPMENT",
+            format!(
+                "{} (epoch {})",
+                v.development.mode, v.development.development_epoch
+            ),
+        ),
+        (
+            "VERIFICATION",
+            match v.verification_policy {
+                VerificationPolicyView::ProductionSigned {} => "production_signed",
+                VerificationPolicyView::DevelopmentUnsignedAllowed { .. } => {
+                    "development_unsigned_allowed"
+                }
+            }
+            .to_owned(),
+        ),
+    ];
+    let w = rows.iter().map(|(k, _)| k.len()).max().unwrap_or(0);
+    let mut s = String::new();
+    for (k, val) in rows {
+        s.push_str(format!("{k:<w$}  {val}").trim_end());
+        s.push('\n');
+    }
+    s.push_str(&footprint);
+    s.push('\n');
+    Some(s)
+}
+
 /// An `api get` path (S6-R5): it starts with `/v1/`, has no `..` segment and no fragment, is at most 2048 bytes with
 /// its query, and is visible ASCII only, so it can neither leave `/v1` nor reshape the request line.
 fn api_path(s: &str) -> Result<String, String> {
@@ -494,6 +592,7 @@ pub(crate) fn get_target(c: &Command) -> Option<String> {
             })
         }
         Command::TrustShow => Some(TRUST_PATH.to_owned()),
+        Command::ConfigShow => Some(CONFIG_PATH.to_owned()),
         Command::OperationsList => Some(OPERATIONS_PATH.to_owned()),
         Command::OperationShow(id) => Some(format!("{OPERATIONS_PATH}/{id}")),
         Command::NodeShow(None)
@@ -577,11 +676,34 @@ fn upload_id(s: &str) -> Result<String, String> {
         .map_err(|_| format!("{s} is not an upload ID (pu_…)"))
 }
 
-/// Parses argv (without the program name).
+/// What a selected profile supplies (S7-R2): each value is used only when its flag is absent.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Fallback {
+    /// The profile's `endpoint`.
+    pub(crate) endpoint: Option<String>,
+    /// The profile's `ca_file`.
+    pub(crate) ca_file: Option<PathBuf>,
+    /// The profile's token file in the state directory (S7-R3).
+    pub(crate) token_file: Option<PathBuf>,
+    /// The profile's `output`.
+    pub(crate) output: Option<Output>,
+}
+
+/// Parses argv (without the program name) with no profile: explicit flags only.
 ///
 /// # Errors
 /// A usage message.
+#[cfg(test)]
 pub(crate) fn parse_argv(argv: &[&str]) -> Result<Remote, String> {
+    parse_argv_with(argv, &Fallback::default())
+}
+
+/// Parses argv (without the program name, `--profile` and `--authority`), taking each value a flag does not give from
+/// `fb`.
+///
+/// # Errors
+/// A usage message.
+pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, String> {
     let (mut endpoint, mut ca_file, mut token_file, mut resume) = (None, None, None, None);
     let mut output_flag = None;
     // S6-R26: `trust update`'s own options
@@ -686,6 +808,7 @@ pub(crate) fn parse_argv(argv: &[&str]) -> Result<Remote, String> {
                 .transpose()?,
         },
         (["trust", "show"], None) => Command::TrustShow,
+        (["config", "show"], None) => Command::ConfigShow,
         (["operations", "list"], None) => Command::OperationsList,
         (["operations", "show", id], None) => Command::OperationShow(op_id(id)?),
         (["plugins", "upload", file], resume) => Command::Upload {
@@ -704,7 +827,7 @@ pub(crate) fn parse_argv(argv: &[&str]) -> Result<Remote, String> {
                 "the commands are `health show`, `capabilities show`, `readiness show`, `api get <path>`, \
                  `node footprint`, `node show|roles|services [<node_id>]`, `node ownership list [--node <node_id>]`, \
                  `node topology show [--node <node_id>]`, `node resource-policy get [--node <node_id>]`, \
-                 `system health show`, `system audit list [--page-size <n>] [--cursor <cursor>]`, `trust show`, `operations list`, `operations show <op_id>`, \
+                 `system health show`, `system audit list [--page-size <n>] [--cursor <cursor>]`, `config show`, `trust show`, `operations list`, `operations show <op_id>`, \
                  `plugins upload <file.nvx> [--resume <upload_id>]`, \
                  `plugins uploads show|delete <upload_id>` and `console bindings show <binding_id>`"
                     .to_owned(),
@@ -728,16 +851,27 @@ pub(crate) fn parse_argv(argv: &[&str]) -> Result<Remote, String> {
                 .to_owned(),
         );
     }
-    let output = output_flag.map(output).transpose()?.unwrap_or_default();
-    let endpoint = endpoint.ok_or("--endpoint is required")?;
+    // S7-R2: an explicit flag overrides the profile's value, one by one
+    let output = match output_flag.map(output).transpose()? {
+        Some(o) => o,
+        None => fb.output.unwrap_or_default(),
+    };
+    let endpoint = endpoint
+        .or(fb.endpoint.as_deref())
+        .ok_or("--endpoint is required")?;
     let (host, port) = parse_endpoint(endpoint)
         .ok_or_else(|| format!("--endpoint {endpoint} is not https://host[:port]"))?;
-    let ca_file = PathBuf::from(ca_file.ok_or("--ca-file is required")?);
+    let ca_file = ca_file
+        .map(PathBuf::from)
+        .or_else(|| fb.ca_file.clone())
+        .ok_or("--ca-file is required")?;
     Ok(Remote {
         host,
         port,
         ca_file,
-        token_file: token_file.map(PathBuf::from),
+        token_file: token_file
+            .map(PathBuf::from)
+            .or_else(|| fb.token_file.clone()),
         command,
         output,
     })
@@ -761,15 +895,34 @@ pub(crate) fn load_pin(r: &Remote) -> Result<MgmtPin, String> {
         .map_err(|_| format!("{shown} is not a node MK certificate (CN mk.<node_id>)"))
 }
 
-/// The access token in `path`: the file must be a regular file of mode 0600 or stricter, holding one token line.
+/// Whether a file's owner is the caller (S7-R3): injected so tests can stand in another owner.
+pub(crate) type OwnerCheck = dyn Fn(&std::fs::Metadata) -> bool;
+
+/// Whether this process owns the file `meta` describes, by SEAM-13's one fail-closed rule (INV-ID-58): the effective
+/// uid, refused when it cannot be read or is the overflow uid of an unmapped namespace.
+pub(crate) fn process_owns(meta: &std::fs::Metadata) -> bool {
+    nv_stx_identity::keystore::check_owned_by_process(meta).is_ok()
+}
+
+/// The access token in `path`: the file must be a regular file (never a link) of mode 0600 or stricter that `owned`
+/// accepts, holding one token line.
 ///
 /// # Errors
 /// A message naming the file, never its content.
-pub(crate) fn load_token(path: &Path) -> Result<String, String> {
-    use std::os::unix::fs::PermissionsExt;
+pub(crate) fn load_token(path: &Path, owned: &OwnerCheck) -> Result<String, String> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
     let shown = path.display();
-    let meta = std::fs::symlink_metadata(path).map_err(|e| format!("cannot read {shown}: {e}"))?;
-    if !meta.is_file() {
+    let named = std::fs::symlink_metadata(path).map_err(|e| format!("cannot read {shown}: {e}"))?;
+    if !named.is_file() {
+        return Err(format!("{shown} is not a regular file"));
+    }
+    // std only, no per-architecture O_NOFOLLOW (as core.rs's lock): the opened file must be the very file the path
+    // named, so a link swapped in after the check above is refused
+    let mut file = std::fs::File::open(path).map_err(|e| format!("cannot read {shown}: {e}"))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("cannot read {shown}: {e}"))?;
+    if !meta.is_file() || meta.dev() != named.dev() || meta.ino() != named.ino() {
         return Err(format!("{shown} is not a regular file"));
     }
     // SEAM-17 INV-MGT-37: a secret comes from a TTY, a descriptor or a 0600 file, never one others can read
@@ -778,7 +931,13 @@ pub(crate) fn load_token(path: &Path) -> Result<String, String> {
             "{shown} must have mode 0600 (no group or other access)"
         ));
     }
-    let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read {shown}: {e}"))?;
+    // SEAM-17 INV-MGT-37: the caller's own file only (S7-R3), never one another user could have placed
+    if !owned(&meta) {
+        return Err(format!("{shown} is not owned by the caller"));
+    }
+    let mut text = String::new();
+    file.read_to_string(&mut text)
+        .map_err(|e| format!("cannot read {shown}: {e}"))?;
     let token = text.strip_suffix('\n').unwrap_or(&text);
     // one line of visible ASCII: nothing in it can end the Authorization header
     if token.is_empty() || !token.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
@@ -809,13 +968,13 @@ fn request_error(e: RequestError, host_header: &str) -> String {
 /// A request that got no answer; `sent` once a request byte may have reached the node (after the verified handshake).
 #[derive(Debug)]
 pub(crate) struct Failure {
-    msg: String,
-    sent: bool,
+    pub(crate) msg: String,
+    pub(crate) sent: bool,
 }
 
 /// The exit of `f`: a mutation that may have reached the node is `outcome_unknown` (12), everything else is
 /// `transport_failure` with nothing done (13).
-fn transport_exit(f: &Failure, mutation: bool) -> u8 {
+pub(crate) fn transport_exit(f: &Failure, mutation: bool) -> u8 {
     // SEAM-20 INV-ERR-14: a missing response to a mutation is never success and never "nothing done"
     if mutation && f.sent {
         exit_code(ErrorKind::OutcomeUnknown, Effect::Unknown).unwrap_or(EXIT_INTERNAL)
@@ -847,24 +1006,38 @@ fn print_identity(r: &Remote, pin: MgmtPin, err: &mut impl Write) {
 
 /// Sends the request `parts` (written in order) over a new pinned connection; returns the status and body.
 fn exchange(r: &Remote, pin: MgmtPin, parts: &[&[u8]]) -> Result<(u16, Vec<u8>), Failure> {
-    let unsent = |msg: String| Failure { msg, sent: false };
-    let lost = |msg: String| Failure { msg, sent: true };
-    let mut cfg = mgmt_client_config(pin).map_err(|e| unsent(e.to_string()))?;
+    let mut cfg = mgmt_client_config(pin).map_err(|e| Failure {
+        msg: e.to_string(),
+        sent: false,
+    })?;
     // the agent serves HTTP/1.1 only so far
     cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
-    let addr = (r.host.as_str(), r.port)
+    exchange_over(&r.host, r.port, cfg, parts)
+}
+
+/// [`exchange`] over any verified client configuration `cfg` (the node's `mgmt-tls-v1` pin, or the console's
+/// `console-tls-v1` anchor pin, [`crate::console`]): one connection to `host:port`, the handshake completed before any
+/// request byte is written.
+pub(crate) fn exchange_over(
+    host: &str,
+    port: u16,
+    cfg: rustls::ClientConfig,
+    parts: &[&[u8]],
+) -> Result<(u16, Vec<u8>), Failure> {
+    let unsent = |msg: String| Failure { msg, sent: false };
+    let lost = |msg: String| Failure { msg, sent: true };
+    let addr = (host, port)
         .to_socket_addrs()
-        .map_err(|e| unsent(format!("{}: {e}", r.host)))?
+        .map_err(|e| unsent(format!("{host}: {e}")))?
         .next()
-        .ok_or_else(|| unsent(format!("{}: no address", r.host)))?;
+        .ok_or_else(|| unsent(format!("{host}: no address")))?;
     let tcp = TcpStream::connect_timeout(&addr, IO_TIMEOUT)
         .map_err(|e| unsent(format!("{addr}: {e}")))?;
     tcp.set_read_timeout(Some(IO_TIMEOUT))
         .map_err(|e| unsent(e.to_string()))?;
     tcp.set_write_timeout(Some(IO_TIMEOUT))
         .map_err(|e| unsent(e.to_string()))?;
-    let name =
-        ServerName::try_from(r.host.clone()).map_err(|e| unsent(format!("{}: {e}", r.host)))?;
+    let name = ServerName::try_from(host.to_owned()).map_err(|e| unsent(format!("{host}: {e}")))?;
     let conn = ClientConnection::new(Arc::new(cfg), name).map_err(|e| unsent(e.to_string()))?;
     let mut tls = StreamOwned::new(conn, tcp);
     // the handshake first, so a refused pin is told apart from a request that may have reached the node
@@ -962,8 +1135,19 @@ fn readiness_node(
         })
 }
 
-/// Runs `r`.
+/// Runs `r`, the token file's owner checked by [`process_owns`].
+#[cfg(test)]
 pub(crate) fn run(r: &Remote, out: &mut impl Write, err: &mut impl Write) -> u8 {
+    run_with(r, &process_owns, out, err)
+}
+
+/// Runs `r`, the token file's owner checked by `owned`.
+pub(crate) fn run_with(
+    r: &Remote,
+    owned: &OwnerCheck,
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> u8 {
     let pin = match load_pin(r) {
         Ok(p) => p,
         Err(e) => {
@@ -971,7 +1155,12 @@ pub(crate) fn run(r: &Remote, out: &mut impl Write, err: &mut impl Write) -> u8 
             return EXIT_USAGE;
         }
     };
-    let token = match r.token_file.as_deref().map(load_token).transpose() {
+    let token = match r
+        .token_file
+        .as_deref()
+        .map(|p| load_token(p, owned))
+        .transpose()
+    {
         Ok(t) => t,
         Err(e) => {
             let _ = writeln!(err, "nv-stxctl: {e}");
@@ -1047,10 +1236,12 @@ pub(crate) fn run(r: &Remote, out: &mut impl Write, err: &mut impl Write) -> u8 
             print_identity(r, pin, err);
             let table = (r.output == Output::Table && (200..300).contains(&status))
                 .then(|| match command {
+                    Command::CapabilitiesShow => capabilities_table(&body),
                     Command::NodeOwnership(_) => ownership_table(&body),
                     Command::NodeTopology(_) => topology_table(&body),
                     Command::NodeResourcePolicy(_) => resource_policy_table(&body),
                     Command::SystemAuditList { .. } => audit_table(&body),
+                    Command::ConfigShow => config_table(&body),
                     _ => None,
                 })
                 .flatten();
@@ -1084,4 +1275,4 @@ pub(crate) fn run(r: &Remote, out: &mut impl Write, err: &mut impl Write) -> u8 
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

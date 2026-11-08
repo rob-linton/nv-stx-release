@@ -3039,7 +3039,7 @@ cfg = {{'hosts': {{'storage': {{'alias': 'l'}}, 'client': {{'alias': 'l'}}}}, 'o
 s = t1_bed.Session('rehearsal', cfg)\nr = t1_bed_run.Run(s); r.bg = []\n\
 for mix in ('put', 'get'):\n    f = f'minio-t1-{{mix}}-64m-c32.jsonl'\n    with open(os.path.join(rem, 'out', f), 'w') as o:\n        for i in range(10):\n            o.write(json.dumps({{'kind': 's3load.window', 'index': i, 'gb_per_s': 4.0 + 0.001 * (i % 2), 't_start_unix': i, 't_end_unix': i + 1, 'credited_bytes': 4000000000}}) + '\\n')\n            r.bg.append({{'arm': 'minio', 'file': f, 'index': i, 'steal_pct': 0.0, 'other_cpu': 0.0, 'nic_err_delta': 0, 'kit_cpu': 0.0}})\n        o.write(json.dumps({{'kind': 's3load.summary', 'refused': {{}}, 'product_failure': False, 'content': 'random'}}) + '\\n')\n    disk = f'disk-minio-{{mix}}.jsonl'\n    with open(os.path.join(rem, 'out', disk), 'w') as o:\n        for t, sec in ((-0.5, 0), (10.5, 781250)):\n            o.write(json.dumps({{'t_unix': t, 'disk': {{'nvme1n1': [0, 0, sec, 0, 0, 0, 0, 0, 0, 0, 0]}}}}) + '\\n')\n    s.session['configs'].append({{'arm': 'minio', 'mix': mix, 'size': 64 << 20, 'concurrency': 32, 'tier': 1, 'file': f, 'disk_samples': disk}})\n\
 s.session.update(health_pre=True, health_post=True, falsification_ok=True, L_pre_gbit=36.0, L_post_gbit=36.0, \
-stage_c_gb_per_s=6.0, minio={{'release': 'fixture', 'parity': 0}}, stage_a={{'write_gb_per_s': 9.0, 'read_gb_per_s': 9.0, 'drives': ['nvme1n1']}}, \
+stage_c_gb_per_s=6.0, stage_c_detail={{'put': [6.0, 6.0, 6.0], 'get': [6.0, 6.0, 6.0]}}, minio={{'release': 'fixture', 'parity': 0}}, stage_a={{'write_gb_per_s': 9.0, 'read_gb_per_s': 9.0, 'drives': ['nvme1n1']}}, \
 instance_restarted=False)\n\
 s.session['tiers'].append({{'tier': 1, 'L_before_gbit': 36.0, 'L_after_gbit': 36.0}})\n\
 s.session['drift_probes'].append({{'tier': 1, 'minio_gb_per_s': 5.0, 'nvstx_gb_per_s': None}})\n\
@@ -3871,18 +3871,35 @@ class T:
         if argv[0] == 'ethtool':
             self.n += 1
             return 0, f'     bw_out_allowance_exceeded: {self.n * 10}\n', ''
-        if argv[0] == 'iperf3':
-            return 0, json.dumps({'end': {'sum_received': {'bits_per_second': 35e9}}}), ''
+        if argv[0] == 'sh' and 'iperf3 -c' in argv[2]:
+            self.calls.append(argv[2])
+            # Addendum 13 (B1): eight client documents, one per port, 35/8 Gbit/s each (the -R run: 40/8)
+            g = 5e9 if ' -R ' in argv[2] else 4.375e9
+            return 0, '\n'.join(json.dumps({'end': {'sum_received': {'bits_per_second': g},
+                                                    'cpu_utilization_percent': {'host_total': 51.0, 'remote_total': 62.0}}},
+                                           indent=1) for _ in range(8)) + '\n', ''
+        if argv[0] == 'sh' and 'iperf3 -s' in argv[2]:
+            self.calls.append(argv[2])
         return 0, '', ''
     def put(self, *a): pass
     def get(self, *a): pass
 cfg = {'hosts': {'storage': {'alias': 'st'}, 'client': {'alias': 'cl'}}, 'outbox': d + '/ob', 'run_dir': d,
        'remote_dir': d, 'bindir': d, 'profile': 'bed', 'arms': ['nvstx'], 'cap_min': 180, 'nvstx_launcher': '/bin/true'}
-s = t1_bed.Session('bed', cfg, transport=T(), clock=lambda: 0.0)
+tr = T(); tr.calls = []
+s = t1_bed.Session('bed', cfg, transport=tr, clock=lambda: 0.0)
 r = t1_bed_run.Run(s)
 r.iface = {'st': 'ens5', 'cl': 'ens5'}
 out['L'] = [r.line_rate('pre')] + r.line_rate_repeats('pre')
 out['L_runs'] = s.session['L_runs']
+out['L_reverse_runs'] = s.session.get('L_reverse_runs')
+out['calls'] = tr.calls
+# DENY (B1): a fan-out with a missing, failed or rate-less process is no L, never a partial sum
+doc = lambda g: json.dumps({'end': {'sum_received': {'bits_per_second': g}}})
+ports = list(range(5201, 5209))
+out['sum_ok'] = t1_bed_run.iperf_sum(''.join(doc(1e9) for _ in ports), ports)[0]
+out['sum_short'] = t1_bed_run.iperf_sum(''.join(doc(1e9) for _ in ports[:7]), ports)[0]
+out['sum_err'] = t1_bed_run.iperf_sum(''.join(doc(1e9) for _ in ports[:7]) + json.dumps({'error': 'unable to connect'}), ports)
+out['sum_junk'] = t1_bed_run.iperf_sum('iperf3: error - unable to connect to server\n', ports)[0]
 print(json.dumps(out))
 "#);
     let top = r["unlisted"]["other_top"].as_array().unwrap();
@@ -3914,8 +3931,48 @@ print(json.dumps(out))
         "{r}"
     );
     assert_eq!(r["L"], json!([35.0, 35.0, 35.0]));
+    // Addendum 13 (B1): eight servers on 5201-5208, eight clients of four flows, summed; the reverse direction once,
+    // beside L(pre) only, record-only
+    let calls: Vec<&str> = r["calls"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c.as_str().unwrap())
+        .collect();
+    assert_eq!(
+        calls.len(),
+        8,
+        "3 L runs + 1 reverse, each a server and a client call: {r}"
+    );
+    for p in 5201..=5208 {
+        assert!(calls[0].contains(&format!("iperf3 -s -1 -p {p} ")), "{r}");
+        assert!(
+            calls[1].contains(&format!("-p {p} -t 30 -P 4 --json")),
+            "{r}"
+        );
+    }
+    assert!(
+        !calls[1].contains("-p 5209") && !calls[1].contains(" -R "),
+        "{r}"
+    );
+    assert!(calls[3].contains(" -R --json"), "the reverse run: {r}");
+    let rev = r["L_reverse_runs"].as_array().unwrap();
+    assert_eq!(rev.len(), 1, "{r}");
+    assert_eq!(rev[0]["label"], "pre");
+    assert!((rev[0]["gbit"].as_f64().unwrap() - 40.0).abs() < 1e-9);
+    assert_eq!(r["sum_ok"], json!(8.0));
+    assert!(r["sum_short"].is_null(), "seven of eight is no L: {r}");
+    assert!(r["sum_err"][0].is_null(), "{r}");
+    assert_eq!(r["sum_err"][1][7]["error"], "unable to connect");
+    assert!(r["sum_junk"].is_null(), "{r}");
     let runs = r["L_runs"].as_array().unwrap();
     assert_eq!(runs.len(), 3, "{r}");
+    let procs = runs[0]["procs"].as_array().unwrap();
+    assert_eq!(procs.len(), 8, "{r}");
+    assert_eq!(procs[0]["port"], 5201);
+    assert_eq!(procs[7]["port"], 5208);
+    assert_eq!(procs[0]["cpu_client_pct"], 51.0);
+    assert_eq!(procs[0]["cpu_server_pct"], 62.0);
     assert_eq!(runs[0]["label"], "pre");
     assert_eq!(runs[2]["label"], "pre repeat 2");
     // two ethtool reads per host before the run and two after: each host's counter moved by 20
