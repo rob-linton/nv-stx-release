@@ -196,6 +196,13 @@ impl RecoveryHost {
         }
         let req: RecoveryPolicyRequest = serde_json::from_value(value).map_err(|_| malformed())?;
         let keys = req.public_keys().ok_or_else(|| Refusal::field("keys"))?;
+        // SEAM-14 INV-AUZ-48: a small-order or non-canonical key would let anyone sign a recovery login; refused here
+        if !keys
+            .iter()
+            .all(nv_stx_auth::ed25519::ed25519_point_acceptable)
+        {
+            return Err(Refusal::field("keys"));
+        }
         let at = now_unix_ns.ok_or_else(|| Refusal::problem(mgt::MGT_LOCAL_PERSIST_FAILED))?;
         let set_unix_ms = u64::try_from(at / 1_000_000).unwrap_or(0);
         let next = rp::next_policy(current.as_ref(), &keys, set_unix_ms)
