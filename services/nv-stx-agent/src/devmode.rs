@@ -694,6 +694,50 @@ impl DevMode {
         self.audit_refusal(peer, action, mgt::MGT_LOCAL_ONLY_OPERATION, *state);
     }
 
+    /// The refusal of a development route (`action` 5 or 6) asked for on `agent.mgmt` by the verified session
+    /// `session_id` of `principal` (WP-D1-04 task 6): the routes are `LocalOnly`, so the caller gets the concealed
+    /// not_found, and the attempt is audited `dev.mode.refused` (`Denied`, `MGT_LOCAL_ONLY_OPERATION`, actor the
+    /// principal, stamped with the mode in force) through the audit-only door. Returns whether the record was written;
+    /// one that was not is logged, and the refusal stands. Blocking: one `fdatasync`.
+    pub(crate) fn refuse_session(
+        &self,
+        principal: [u8; 16],
+        session_id: [u8; 16],
+        action: u32,
+    ) -> bool {
+        let state = *self.read();
+        let development = (state.mode == NodeMode::Development).then_some(state.epoch);
+        let name =
+            nv_stx_errors::registry::lookup(mgt::MGT_LOCAL_ONLY_OPERATION).map_or("", |e| e.name());
+        let written = audit::decoded_by_session(
+            self.node,
+            self.now_ns(),
+            principal,
+            session_id,
+            DevEvent::Refused {
+                action,
+                reason: name,
+                development,
+            },
+        )
+        .map_err(|e| e.to_string())
+        .and_then(|ev| match self.journal.lock() {
+            Ok(mut j) => j
+                .append_audit_event(&ev)
+                .map(|_| ())
+                .map_err(|e| e.to_string()),
+            Err(_) => Err(crate::journal::store::PersistError::Locked.to_string()),
+        });
+        if let Err(e) = &written {
+            tracing::warn!(
+                f.action = action,
+                error = %e,
+                "agent.mgmt: the dev.mode.refused record of a development route was not written; the refusal stands"
+            );
+        }
+        written.is_ok()
+    }
+
     fn refuse(&self, peer: Peer, action: u32, state: ModeState, why: Refused) -> Refused {
         let code = match &why {
             Refused::Entry { .. } => mgt::MGT_MODE_ENTRY_REJECTED,
