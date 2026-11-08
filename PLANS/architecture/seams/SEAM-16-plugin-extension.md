@@ -847,6 +847,24 @@ Value fields [PROPOSED unless tagged; field lists ARCH as cited]:
 | `processing_revision` | u64 | §3.3 |
 | `revocation_floor` | u64 | Copied from parent at each generation |
 
+[PROPOSED] (WP-D1-07 task 3) Bytes v1: SEAM-03 §3.6.11 R22 (`schemas/records/md/plugin-binding.v1.proto`, `schema_id`
+`0x0318`).
+- **Fields in v1.** v1 carries `binding_id`, `generation`, the bucket of `scope`, the installation pin, both digests,
+  the three state fields with `disable_mode`, `subscriptions[]` as `{hook, mode, required, deadline_ms}`, and `order`.
+- **Fields still to come.** Every other row above has a reserved field number and arrives append-only.
+- **What a v1 binding cannot carry.** It cannot carry `selectors`, an `output`, `limits` or a `replay_policy`. The
+  resolver therefore reads a v1 binding as no selectors (every object of the scope), no derived output,
+  platform-default limits and `future-events-only`.
+- **Codes.** The `effective_state` codes are this section's §3.7.3 states in diagram order: `Pending`, `Active`,
+  `Draining`, `Cancelling`, `Suspended`, `Disabled`. The binding `StateReason` codes are `ParentRevoked`,
+  `ProfileUnavailable`, `RuntimeUnavailable`, `FeedGap` and `Restored` (INV-EXT-52's `Suspended(restored)`), a reason
+  being present exactly when the state is `Suspended`. The mode codes are §3.9.1's modes in table order: `sync`,
+  `streaming`, `async`, `job`, `best-effort`.
+- **The bucket's `BindingSetGeneration`** (OD-EXT-18) is the R23 head row of its scope. That row is PluginBinding with
+  an all-zero `binding_id` and generation 0. Every binding change of the scope advances it in the same transaction.
+  The plan cache keys on it, and a scope with bindings but no head row fails closed (INV-EXT-18). OD-EXT-35's
+  `BindingSetPin` in `BucketContext` carries the same value once it exists.
+
 `TenantInstallation` (MKT §4 L136; ADMIN §5 L165; MKT §9 L350-L358): `install_id`, `generation`,
 `release_digest`, `allowed_hooks[]`, `capability_ceiling[]`, `allowed_execution_profiles[]`,
 `allowed_destination_profiles[]`, `resource_ceiling`, `egress_ceiling`, `namespace_coverage[]`,
