@@ -290,6 +290,7 @@ mod channel;
 mod dev;
 mod enroll;
 mod grants;
+mod groups;
 mod keys;
 mod registry;
 mod restart;

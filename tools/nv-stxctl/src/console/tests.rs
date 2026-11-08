@@ -864,3 +864,5 @@ fn deny_looks_up_the_user_code_then_denies_that_authorization() {
     }
     let _ = std::fs::remove_dir_all(&f.d);
 }
+
+mod groups;

@@ -1314,6 +1314,7 @@ pub(crate) async fn patch_device(
             if if_match != format!("\"r{}\"", d.revision()) {
                 return Err(err::ERR_REVISION_CONFLICT);
             }
+            super::groups::all_exist(e, groups.as_deref())?;
             let pending_delegation = match delegated {
                 None => d.pending_delegation.clone(),
                 Some(approval) => {

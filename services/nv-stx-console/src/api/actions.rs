@@ -127,6 +127,11 @@ pub(crate) const ROUTE_ACTIONS: &[RouteAction] = &[
         DEVICES_ADMIN,
         false,
     ),
+    // WP-D3-29 task 5: the device groups; list and get are reads, the GET rows before the `*` rows
+    row("GET", "/v1/system/device-groups", DEVICES_READ, true),
+    row("GET", "/v1/system/device-groups/*", DEVICES_READ, true),
+    row("*", "/v1/system/device-groups", DEVICES_ADMIN, false),
+    row("*", "/v1/system/device-groups/*", DEVICES_ADMIN, false),
     // WP-D1-01 T3: the console's own administrators (console.admin only)
     row(
         "POST",
@@ -309,6 +314,21 @@ mod tests {
         (
             "POST",
             "/v1/system/registered-devices/nd_x/credentials/revoke",
+            DEVICES_ADMIN,
+            false,
+        ),
+        ("GET", "/v1/system/device-groups", DEVICES_READ, true),
+        ("GET", "/v1/system/device-groups/gp_x", DEVICES_READ, true),
+        ("POST", "/v1/system/device-groups", DEVICES_ADMIN, false),
+        (
+            "PATCH",
+            "/v1/system/device-groups/gp_x",
+            DEVICES_ADMIN,
+            false,
+        ),
+        (
+            "DELETE",
+            "/v1/system/device-groups/gp_x",
             DEVICES_ADMIN,
             false,
         ),
