@@ -53,7 +53,7 @@ nv_stx_plugin_sdk::plugin!("demo-pre-publish", check);
 
 /// A fresh project from the template, locked against this checkout, with [`WORKER`] as its source. Harness health:
 /// `cargo` answers and `new` succeeds; otherwise the test is the harness's failure, not the tool's.
-fn project(parent: &Path) -> PathBuf {
+fn project(parent: &Path, name: &str) -> PathBuf {
     let ok = Command::new("cargo")
         .arg("--version")
         .output()
@@ -62,7 +62,7 @@ fn project(parent: &Path) -> PathBuf {
     let _ = std::fs::remove_dir_all(parent);
     std::fs::create_dir_all(parent).unwrap();
     let out = Command::new(BIN)
-        .args(["new", "demo-pre-publish", "--dir"])
+        .args(["new", name, "--dir"])
         .arg(parent)
         .arg("--sdk-path")
         .arg(SDK)
@@ -73,8 +73,10 @@ fn project(parent: &Path) -> PathBuf {
         "harness: new failed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-    let p = parent.join("demo-pre-publish");
-    std::fs::write(p.join("src/main.rs"), WORKER).unwrap();
+    let p = parent.join(name);
+    // each test its own project name, so parallel builds into the shared target never overwrite each other's worker
+    let src = WORKER.replace("\"demo-pre-publish\"", &format!("\"{name}\""));
+    std::fs::write(p.join("src/main.rs"), src).unwrap();
     p
 }
 
@@ -125,7 +127,7 @@ fn dev_invoke_shows_a_pre_publish_gates_answer() {
         "nvstx-dev-invoke-pre-publish-{}",
         std::process::id()
     ));
-    let p = project(&parent);
+    let p = project(&parent, "demo-pre-publish-invoke");
     let (code, j, err) = invoke(&p, "k/1", "3", &["--meta", "dataset-id=ds-7"]);
     assert_eq!(code, 0, "{err}");
     assert_eq!(j["hook"], "object.pre-publish");
@@ -159,7 +161,7 @@ fn dev_invoke_shows_a_pre_publish_gates_answer() {
 #[test]
 fn a_served_pre_publish_gate_annotates_denies_and_fails_closed() {
     let parent = std::env::temp_dir().join(format!("nvstx-dev-pre-publish-{}", std::process::id()));
-    let p = project(&parent);
+    let p = project(&parent, "demo-pre-publish");
     let sock = parent.join("gate.sock");
     let mut child = Command::new(BIN)
         .arg("dev")
