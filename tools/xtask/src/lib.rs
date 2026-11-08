@@ -25,6 +25,7 @@ mod gate_patterns;
 pub mod identifiers;
 pub mod layers;
 pub mod net_registry;
+pub mod package_console;
 pub mod package_core;
 pub mod route_registry;
 pub mod schemas;
@@ -86,6 +87,9 @@ const USAGE: &str = "usage: cargo xtask <command>
         --license SPDX]
                                     core-only .deb from three dist outputs, installed-bytes budget (SEAM-19 §3.16);
                                     --nvx also the unsigned core .nvx and its signing-request.json (WP-D0-02)
+  package-console --console DIR --out DIR --source-date-epoch N [--version V]
+                                    the console management-service .deb from one generic-host x86_64 dist output,
+                                    installed-bytes budget; no .nvx (SEAM-19; WP-D3-29)
   ci [--base REF] [-j N] [--only STEP]... | [--preflight] | [--all] [--full] [--parallel] [--nextest]
                                     the pilot gates (builds, tests, check-secrets, dependency guards); --all every
                                     gate; --only runs the named steps (repeatable, one exact name each),
@@ -262,6 +266,30 @@ pub fn run(args: &[String]) -> Result<bool> {
                     version: flag(args, "--version"),
                     source_date_epoch,
                     nvx,
+                },
+            )
+        }
+        Some("package-console") => {
+            let dir = |n: &str| flag(args, n).map(PathBuf::from);
+            let (Some(dist), Some(out)) = (dir("--console"), dir("--out")) else {
+                bail!("package-console needs --console and --out\n{USAGE}")
+            };
+            // SOURCE_DATE_EPOCH: the flag, else the environment; never the clock (a reproducible package)
+            let Some(epoch) = flag(args, "--source-date-epoch")
+                .or_else(|| std::env::var("SOURCE_DATE_EPOCH").ok())
+            else {
+                bail!("package-console needs --source-date-epoch N (or SOURCE_DATE_EPOCH)")
+            };
+            let source_date_epoch = epoch.parse().map_err(|_| {
+                anyhow::anyhow!("--source-date-epoch {epoch:?} is not a whole number of seconds")
+            })?;
+            package_console::run(
+                &root,
+                &package_console::Opts {
+                    dist,
+                    out,
+                    version: flag(args, "--version"),
+                    source_date_epoch,
                 },
             )
         }

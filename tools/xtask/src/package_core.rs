@@ -207,6 +207,20 @@ pub fn check_dists(d: &[DistOutput; 3]) -> Findings {
     f
 }
 
+/// Reads `packaging/rel`, which must be a regular file: a symlink under packaging/ would pull bytes from outside the
+/// reviewed tree (#437 review N5).
+pub(crate) fn read_regular(packaging: &Path, rel: &str) -> Result<Vec<u8>> {
+    let p = packaging.join(rel);
+    let m = std::fs::symlink_metadata(&p).with_context(|| format!("reading {}", p.display()))?;
+    if !m.file_type().is_file() {
+        bail!(
+            "{} is not a regular file; packaging/ holds no symlink or special file",
+            p.display()
+        );
+    }
+    std::fs::read(&p).with_context(|| format!("reading {}", p.display()))
+}
+
 fn is_unit(name: &str) -> bool {
     [".service", ".path", ".slice"]
         .iter()
@@ -238,19 +252,7 @@ pub fn layout(packaging: &Path, d: &[DistOutput; 3]) -> Result<Vec<Entry>> {
         path: "/usr/bin/nv-stxctl".into(),
         target: format!("{BIN_DIR}/nv-stxctl"),
     });
-    // a symlink under packaging/ would pull bytes from outside the reviewed tree (#437 review N5)
-    let read = |rel: &str| -> Result<Vec<u8>> {
-        let p = packaging.join(rel);
-        let m =
-            std::fs::symlink_metadata(&p).with_context(|| format!("reading {}", p.display()))?;
-        if !m.file_type().is_file() {
-            bail!(
-                "{} is not a regular file; packaging/ holds no symlink or special file",
-                p.display()
-            );
-        }
-        std::fs::read(&p).with_context(|| format!("reading {}", p.display()))
-    };
+    let read = |rel: &str| read_regular(packaging, rel);
     let preset = read("system-preset/90-nv-stx.preset")?;
     // SEAM-19 INV-DEP-01: the preset only ever disables
     if String::from_utf8_lossy(&preset)
@@ -350,8 +352,8 @@ pub fn layout(packaging: &Path, d: &[DistOutput; 3]) -> Result<Vec<Entry>> {
 }
 
 /// SEAM-19 §3.16 (#437 review B1): the packaging tree and the mtime must be the records' revision. `head` is
-/// `git rev-parse HEAD`, `porcelain` is `git status --porcelain -- packaging/core` (`None` when git failed, which counts
-/// as dirty), and `commit_ts` is `git log -1 --format=%ct <rev>` (`None` when git failed).
+/// `git rev-parse HEAD`, `porcelain` is `git status --porcelain -- <the packaging paths>` (`None` when git failed,
+/// which counts as dirty), and `commit_ts` is `git log -1 --format=%ct <rev>` (`None` when git failed).
 pub fn check_tree_binding(
     rev: &str,
     head: Option<&str>,
@@ -363,17 +365,17 @@ pub fn check_tree_binding(
     match head.map(str::trim) {
         Some(h) if h == rev => {}
         Some(h) => f.err(format!(
-            "HEAD {h} is not the records' source revision {rev}: packaging/core would come from another tree"
+            "HEAD {h} is not the records' source revision {rev}: the packaging tree would come from another tree"
         )),
         None => f.err("`git rev-parse HEAD` failed, so the packaging tree cannot be bound to the revision"),
     }
     match porcelain {
         Some(s) if s.trim().is_empty() => {}
         Some(s) => f.err(format!(
-            "packaging/core differs from {rev}: {}",
+            "the packaging tree differs from {rev}: {}",
             s.lines().next().unwrap_or_default()
         )),
-        None => f.err("`git status` failed for packaging/core, so it counts as dirty"),
+        None => f.err("`git status` failed for the packaging tree, so it counts as dirty"),
     }
     match commit_ts {
         Some(t) if t == epoch => {}
@@ -385,8 +387,18 @@ pub fn check_tree_binding(
     f
 }
 
-/// Runs the three git queries of [`check_tree_binding`] in `root`. A failed git command is `None` (refused).
+/// The paths the core package reads, bound to the records' revision: packaging/core, and packaging/trust for the
+/// built-in trust anchors (WP-D0-02 task 4).
+const CORE_TREE_PATHS: [&str; 2] = ["packaging/core", "packaging/trust"];
+
+/// Runs the three git queries of [`check_tree_binding`] in `root` for the core package's paths.
 fn tree_binding(root: &Path, rev: &str, epoch: u64) -> Findings {
+    tree_binding_paths(root, rev, epoch, &CORE_TREE_PATHS)
+}
+
+/// Runs the three git queries of [`check_tree_binding`] in `root`, with `git status` limited to `paths`. A failed git
+/// command is `None` (refused).
+pub(crate) fn tree_binding_paths(root: &Path, rev: &str, epoch: u64, paths: &[&str]) -> Findings {
     let git = |args: &[&str]| -> Option<String> {
         let out = std::process::Command::new("git")
             .current_dir(root)
@@ -398,15 +410,9 @@ fn tree_binding(root: &Path, rev: &str, epoch: u64) -> Findings {
             .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
     };
     let head = git(&["rev-parse", "HEAD"]);
-    let porcelain = git(&[
-        "status",
-        "--porcelain",
-        "--untracked-files=all",
-        "--",
-        "packaging/core",
-        // the built-in trust anchors come from packaging/trust (WP-D0-02 task 4)
-        "packaging/trust",
-    ]);
+    let mut status = vec!["status", "--porcelain", "--untracked-files=all", "--"];
+    status.extend_from_slice(paths);
+    let porcelain = git(&status);
     let ts = git(&["log", "-1", "--format=%ct", rev]).and_then(|s| s.trim().parse().ok());
     check_tree_binding(rev, head.as_deref(), porcelain.as_deref(), ts, epoch)
 }

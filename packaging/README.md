@@ -69,3 +69,62 @@ base release declares none of them.
 - No unseal secret is ever kept beside the store, so the unit never passes shares itself (SEAM-22).
 
 Created by WP-M0-02; `core/` added by WP-D0-02; `kms/` added by WP-D3-14.
+
+## console/: the console management-service package (WP-D3-29 task 8 slice 1)
+
+The production `nv-stx-console` runs off card on the x86_64 Linux `mgmt-host` (SEAM-19 §3.2, OD-DEP-16, operator
+decision D29 (4)). The mgmt-host runs no agent, so the package has no dependency on the core package and nothing on the
+host renders drop-ins for it.
+
+| File | Installed as | Notes |
+|---|---|---|
+| `systemd/nv-stx-console.service` | `/usr/lib/systemd/system/` | `Type=simple` as `nvstx-console` in `nvstx-mgmt.slice`; `CAP_NET_BIND_SERVICE` only; the agent unit's hardening; `LimitCORE=0` (the key store holds the device-management CA key) |
+| `sysusers.d/nv-stx-console.conf` | `/usr/lib/nv-stx/console/share/sysusers.d/` | the `nvstx-console` account (SEAM-19 §3.4), home `/var/lib/nv-stx/console` |
+| `tmpfiles.d/nv-stx-console.conf` | `/usr/lib/nv-stx/console/share/tmpfiles.d/` | `/var/lib/nv-stx/console`, 0700 `nvstx-console`, the unit's `StateDirectory` |
+| `system-preset/90-nv-stx-console.preset` | `/usr/lib/systemd/system-preset/` | `disable nv-stx-console.service` only (INV-DEP-01) |
+| `../core/systemd/nvstx.slice`, `../core/systemd/nvstx-mgmt.slice` | `/usr/lib/systemd/system/` | read byte for byte from `core/`, never copied here, so the slices exist with `IPAccounting=yes` on a host without the core; installing both packages on one host is refused by dpkg (the same files), which fails closed |
+
+The binary is installed as `/usr/lib/nv-stx/console/bin/nv-stx-console` (0555), with its build record and SBOM under
+`/usr/lib/nv-stx/console/share/`; there is no `/usr/bin` link. Build the package from one dist output of a clean
+revision, a `card` artifact for the `generic-host` profile on x86_64 (aarch64, `bluefield` and the `ws` PDK build are
+refused):
+
+```sh
+cargo xtask dist -p nv-stx-console --target x86_64-unknown-linux-gnu --profile release --builder-kind x86_64-native \
+  --artifact-class card --deployment-profile generic-host
+cargo xtask package-console --console target/dist/x86_64-unknown-linux-gnu/nv-stx-console \
+  --out target/package-console --source-date-epoch "$(git log -1 --format=%ct)"
+```
+
+It refuses a record that does not bind its bytes, a packaging tree (`console/` and the two core slices) that differs
+from the record's revision, and a budget row over its limit (binary 16 MiB, share 2 MiB, total 22 MiB), before writing
+anything. It writes `nv-stx-console_<version>_amd64.deb` (the `nv_stx_build::deb` dialect) and `package-console.json`.
+It builds no `.nvx` yet and never signs: no SEAM-19 verifier accepts a management-service artifact for the mgmt-host
+today.
+
+The package has no maintainer scripts and puts nothing in a boot-scanned directory, so the operator installs it in
+these steps (`init` reads the first administrator's password from stdin, so one manual step is unavoidable):
+
+```sh
+sudo dpkg -i nv-stx-console_<version>_amd64.deb
+sudo systemd-sysusers /usr/lib/nv-stx/console/share/sysusers.d/nv-stx-console.conf
+sudo systemd-tmpfiles --create /usr/lib/nv-stx/console/share/tmpfiles.d/nv-stx-console.conf
+sudo -u nvstx-console /usr/lib/nv-stx/console/bin/nv-stx-console init --state-dir /var/lib/nv-stx/console --admin <login>
+sudo systemctl edit nv-stx-console.service
+sudo systemctl enable --now nv-stx-console.service
+```
+
+The shipped `ExecStart` serves `console.api` on `127.0.0.1:443` with the default `--name`. The console has no
+configuration file, so the `systemctl edit` drop-in (`/etc/systemd/system/nv-stx-console.service.d/`) sets the real
+address and name by clearing and replacing `ExecStart`:
+
+```ini
+[Service]
+ExecStart=
+ExecStart=/usr/lib/nv-stx/console/bin/nv-stx-console serve --state-dir /var/lib/nv-stx/console --listen <addr>:443 --name <host>
+```
+
+After the first start, `sudo -u nvstx-console /usr/lib/nv-stx/console/bin/nv-stx-console pin --state-dir
+/var/lib/nv-stx/console` prints the `ca_sha256` cards register.
+
+Created by WP-M0-02; `core/` added by WP-D0-02; `kms/` added by WP-D3-14; `console/` added by WP-D3-29.
