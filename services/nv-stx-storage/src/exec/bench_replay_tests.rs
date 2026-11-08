@@ -43,7 +43,8 @@ use nv_stx_object_io::pipeline::reconcile::MarkerState;
 
 use super::bench_ack::Job;
 use super::bench_replay::{
-    Decision, EventIds, Head, RecoveryLive, ReplayPort, Replayed, decide, replay_namespace,
+    Decision, EventIds, Head, LOCK_SETTLE_PASSES, LOCK_SETTLE_PAUSE, RecoveryLive, ReplayPort,
+    Replayed, Settled, decide, replay_namespace, settle_until_clear,
 };
 
 fn tid<K: IdKind>(n: u8) -> TypedId<K> {
@@ -208,15 +209,33 @@ struct Md {
     batched: Cell<Option<bool>>,
     /// The per-object head reads the replay made.
     head_reads: Cell<u32>,
+    /// Every lock settle, batched read and per-object head read, in call order.
+    events: RefCell<Vec<&'static str>>,
+    /// The lock settle fails.
+    settle_fails: Cell<bool>,
 }
 
 impl ReplayPort for Md {
+    fn settle_locks(&self, scope: &NamespaceScope) -> Result<Settled, NvStxError> {
+        assert_eq!(*scope, ns(NS));
+        self.events.borrow_mut().push("settle");
+        if self.settle_fails.get() {
+            return Err(NvStxError::builder(md::MD_AUTHORITY_UNAVAILABLE).build());
+        }
+        Ok(Settled {
+            passes: 1,
+            before: 0,
+            left: 0,
+        })
+    }
+
     fn current_generations(
         &self,
         scope: &NamespaceScope,
         keys: &[(BucketId, ObjectKey)],
     ) -> Result<Vec<Option<[u8; 16]>>, NvStxError> {
         assert_eq!(*scope, ns(NS));
+        self.events.borrow_mut().push("batch");
         let mut out: Vec<Option<[u8; 16]>> = keys
             .iter()
             .map(|(b, k)| {
@@ -243,6 +262,7 @@ impl ReplayPort for Md {
         key: &ObjectKey,
     ) -> Result<Option<Head>, NvStxError> {
         self.head_reads.set(self.head_reads.get() + 1);
+        self.events.borrow_mut().push("head");
         Ok(self
             .heads
             .borrow()
@@ -804,4 +824,71 @@ impl super::put::Publish for Guarded {
     ) -> Result<MarkerState, NvStxError> {
         Ok(MarkerState::Absent)
     }
+}
+
+/// #94 lockwait run (XO, 9 November 2026): the crashed process's locks are settled once, before anything is read or
+/// classified; a failed settle changes nothing else (the replay goes on, fail closed as before).
+#[test]
+fn the_locks_are_settled_once_before_the_first_read_and_a_failed_settle_changes_no_outcome() {
+    let (md, metas) = fast_case();
+    md.batched.set(Some(true));
+    let n = run(&md, metas).unwrap();
+    let events = md.events.borrow().clone();
+    assert_eq!(events.first(), Some(&"settle"));
+    assert_eq!(events.iter().filter(|e| **e == "settle").count(), 1);
+    assert!(events.len() > 1, "{events:?}");
+
+    let (failing, metas) = fast_case();
+    failing.batched.set(Some(true));
+    failing.settle_fails.set(true);
+    assert_eq!(run(&failing, metas).unwrap(), n);
+    assert_eq!(failing.events.borrow().first(), Some(&"settle"));
+}
+
+/// The settle loop sweeps until no lock is left, pausing between two sweeps, and reports the first sweep's count.
+#[test]
+fn the_settle_loop_sweeps_until_no_lock_is_left() {
+    let mut answers = vec![(3usize, 3usize), (3, 1), (1, 0)].into_iter();
+    let mut paused = Vec::new();
+    let s =
+        settle_until_clear(&mut || Ok(answers.next().unwrap()), &mut |d| paused.push(d)).unwrap();
+    assert_eq!(
+        s,
+        Settled {
+            passes: 3,
+            before: 3,
+            left: 0
+        }
+    );
+    assert_eq!(paused, vec![LOCK_SETTLE_PAUSE; 2]);
+}
+
+/// A lock that never goes (a live transaction's) ends the loop at its bound, past the longest lock TTL; a failed sweep
+/// ends it with that sweep's error.
+#[test]
+fn the_settle_loop_is_bounded_and_a_failed_sweep_ends_it() {
+    let mut pauses = 0u32;
+    let s = settle_until_clear(&mut || Ok((1, 1)), &mut |_| pauses += 1).unwrap();
+    assert_eq!((s.passes, s.left), (LOCK_SETTLE_PASSES, 1));
+    assert_eq!(pauses, LOCK_SETTLE_PASSES - 1);
+    assert!(
+        LOCK_SETTLE_PAUSE * LOCK_SETTLE_PASSES > Duration::from_secs(20),
+        "the bound must outlast TiKV's longest lock TTL"
+    );
+
+    let mut calls = 0u32;
+    let e = settle_until_clear(
+        &mut || {
+            calls += 1;
+            if calls == 2 {
+                Err(NvStxError::builder(md::MD_AUTHORITY_UNAVAILABLE).build())
+            } else {
+                Ok((2, 2))
+            }
+        },
+        &mut |_| {},
+    )
+    .unwrap_err();
+    assert_eq!(e.code(), md::MD_AUTHORITY_UNAVAILABLE);
+    assert_eq!(calls, 2);
 }

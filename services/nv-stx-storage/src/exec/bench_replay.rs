@@ -135,6 +135,54 @@ pub(crate) trait ReplayPort {
     ) -> Result<Vec<Option<[u8; 16]>>, NvStxError> {
         Err(NvStxError::builder(err::ERR_NOT_AVAILABLE).build())
     }
+    /// Settles `scope`'s leftover locks of transactions begun before this start (a crashed process's) BEFORE anything
+    /// is classified ([`settle_until_clear`]): the reader resolution only, never a rollback of an unexpired lock. A port
+    /// without one answers an error, and the replay goes on as before (the per-object step waits out what it meets).
+    ///
+    /// # Errors
+    /// A failed sweep.
+    fn settle_locks(&self, _scope: &NamespaceScope) -> Result<Settled, NvStxError> {
+        Err(NvStxError::builder(err::ERR_NOT_AVAILABLE).build())
+    }
+}
+
+/// What [`settle_until_clear`] did: its sweeps, the locks the first one found and the locks the last one left.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Settled {
+    pub(crate) passes: u32,
+    pub(crate) before: usize,
+    pub(crate) left: usize,
+}
+
+/// The pause between two lock sweeps of [`settle_until_clear`].
+pub(crate) const LOCK_SETTLE_PAUSE: std::time::Duration = std::time::Duration::from_millis(250);
+/// The most sweeps [`settle_until_clear`] runs: 120 x 250 ms = 30 s, past TiKV's longest lock TTL (20 s, the client's
+/// `MAX_TTL`), so every lock of a crashed transaction has expired, and been rolled back, before the last one.
+pub(crate) const LOCK_SETTLE_PASSES: u32 = 120;
+
+/// Sweeps until no lock is left (`sweep` answers the locks it found and the locks it left) or [`LOCK_SETTLE_PASSES`]
+/// sweeps ran, pausing [`LOCK_SETTLE_PAUSE`] between two (#94 lockwait run, 9 November 2026: a publication meeting a
+/// crashed transaction's expired pessimistic locks waited TiKV's 1 s lock wait once per key, 9 s per publication).
+///
+/// # Errors
+/// The first failed sweep's.
+pub(crate) fn settle_until_clear(
+    sweep: &mut dyn FnMut() -> Result<(usize, usize), NvStxError>,
+    sleep: &mut dyn FnMut(std::time::Duration),
+) -> Result<Settled, NvStxError> {
+    let mut out = Settled::default();
+    loop {
+        let (before, left) = sweep()?;
+        if out.passes == 0 {
+            out.before = before;
+        }
+        out.passes = out.passes.saturating_add(1);
+        out.left = left;
+        if left == 0 || out.passes >= LOCK_SETTLE_PASSES {
+            return Ok(out);
+        }
+        sleep(LOCK_SETTLE_PAUSE);
+    }
 }
 
 /// One namespace's replay counts.
@@ -199,6 +247,24 @@ pub(crate) fn replay_namespace(
         (a.bucket, &a.key, a.committed_at_ns).cmp(&(b.bucket, &b.key, b.committed_at_ns))
     });
     let mut out = Replayed::default();
+    // the crashed process's locks are settled first (XO, 9 November 2026, after the #94 lockwait run): a read or a
+    // publication that meets one afterwards still waits it out or takes the per-object step (fail closed unchanged)
+    let settle_started = std::time::Instant::now();
+    match port.settle_locks(&live.scope) {
+        Ok(s) => tracing::warn!(
+            namespace = %live.scope.namespace,
+            passes = s.passes,
+            before = s.before,
+            left = s.left,
+            settle_ms = settle_started.elapsed().as_millis(),
+            "BENCH REPLAY: locks settled before the classification"
+        ),
+        Err(e) => tracing::warn!(
+            namespace = %live.scope.namespace,
+            code = %e.code(),
+            "BENCH REPLAY: no lock settle before the classification"
+        ),
+    }
     let classify_started = std::time::Instant::now();
     let fast = classify(port, live, &metas);
     let classify_ms = classify_started.elapsed().as_millis();
@@ -448,10 +514,26 @@ pub(crate) struct MdReplay {
     pub(crate) meta: crate::meta_host::SharedAuthority,
     pub(crate) publisher: super::route_put::MdBackground,
     pub(crate) rt: tokio::runtime::Handle,
+    /// The lock sweeps' bound, taken before anything is served (`None`: no settle).
+    pub(crate) upto: Option<u64>,
 }
 
 #[cfg(feature = "bed-config-source")]
 impl ReplayPort for MdReplay {
+    fn settle_locks(&self, scope: &NamespaceScope) -> Result<Settled, NvStxError> {
+        let Some(upto) = self.upto else {
+            return Err(NvStxError::builder(err::ERR_NOT_AVAILABLE).build());
+        };
+        settle_until_clear(
+            &mut || {
+                self.rt
+                    .block_on(self.meta.authority().bed_sweep_locks(scope, Some(upto)))
+                    .map(|s| (s.before.len(), s.left.len()))
+            },
+            &mut std::thread::sleep,
+        )
+    }
+
     fn head(
         &self,
         ctx: &RequestContext,

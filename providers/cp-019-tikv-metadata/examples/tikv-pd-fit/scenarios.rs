@@ -2884,6 +2884,22 @@ async fn s32_bed_replay_reads(
         .map_err(|e| format!("dead lock: {e}"))?;
     // the crash: the transaction is gone, its lock stays until its TTL (20 s) runs out
     drop(dead);
+    // (C) a crashed publication's pessimistic locks on four keys (#94 lockwait run, 9 November 2026: a publication
+    // meeting them waited TiKV's 1 s lock wait once per key)
+    let publication: Vec<Vec<u8>> = (0u8..4).map(|i| at(&[b's', b'3', b'2', b'p', i])).collect();
+    let mut dead_pub = raw
+        .begin_with_options(
+            TransactionOptions::new_pessimistic()
+                .heartbeat_option(tikv_client::transaction::HeartbeatOption::NoHeartbeat)
+                .drop_check(CheckLevel::None),
+        )
+        .await
+        .map_err(|e| format!("dead publication begin: {e}"))?;
+    dead_pub
+        .lock_keys(publication.clone())
+        .await
+        .map_err(|e| format!("dead publication lock: {e}"))?;
+    drop(dead_pub);
     let mut live = raw
         .begin_pessimistic()
         .await
@@ -2898,7 +2914,7 @@ async fn s32_bed_replay_reads(
             .map_err(|e| format!("sweep: {:?}", e.code()))
     };
     let first = sweep(None).await?;
-    if first.before.len() != 2 || first.left.len() != 2 {
+    if first.before.len() != 6 || first.left.len() != 6 {
         let _ = live.rollback().await;
         return Err(format!(
             "unexpired: before {} left {} (an unexpired lock was rolled back, or a lock is missing)",
@@ -2913,6 +2929,25 @@ async fn s32_bed_replay_reads(
         let _ = live.rollback().await;
         return Err(format!(
             "after the TTL: left {left:?}, want only the live transaction's {live_ts}"
+        ));
+    }
+    // (C) the swept keys take a new publication's pessimistic locks at once: no TiKV lock wait (1 s per key unswept)
+    let mut next = raw
+        .begin_pessimistic()
+        .await
+        .map_err(|e| format!("publication begin: {e}"))?;
+    let asked = std::time::Instant::now();
+    let locked = next.lock_keys(publication).await;
+    let took = asked.elapsed();
+    let _ = next.rollback().await;
+    if let Err(e) = locked {
+        let _ = live.rollback().await;
+        return Err(format!("publication lock after the sweep: {e}"));
+    }
+    if took >= Duration::from_millis(800) {
+        let _ = live.rollback().await;
+        return Err(format!(
+            "publication lock after the sweep took {took:?}: a swept lock was still waited out"
         ));
     }
     live.rollback()

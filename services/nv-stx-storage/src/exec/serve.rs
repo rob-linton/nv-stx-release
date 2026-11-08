@@ -527,6 +527,7 @@ impl ExecHost {
         &self,
         store: &nv_stx_cp_014_xfs_store::store::XfsStore,
         allocations: &[Allocation],
+        upto: Option<u64>,
     ) -> Result<Vec<NamespaceScope>, NvStxError> {
         use super::bench_replay::{MdReplay, deadline, replay_namespace};
         use nv_stx_encoded_store::store::{StoreOps, StoreScope};
@@ -584,6 +585,7 @@ impl ExecHost {
                     feed: self.committed.clone(),
                 },
                 rt: self.rt.clone(),
+                upto,
             };
             let found = metas.len();
             let replay_started = std::time::Instant::now();
@@ -706,9 +708,9 @@ impl DataSink for ExecHost {
             // both run on their own thread: this one is inside the runtime, where `block_on` panics
             let replayed = std::thread::scope(|s| {
                 s.spawn(|| {
-                    let scopes = self.bench_replay(pool.store(), &allocations)?;
-                    // the lock sweep's bound, taken before anything is served: it only ever sees locks of
-                    // transactions begun before this start (a crashed process's), never this process's own
+                    // the lock sweeps' bound, taken before the replay and before anything is served: they only ever
+                    // see locks of transactions begun before this start (a crashed process's); the replay settles
+                    // them first (#94 lockwait run), the sweep thread below reports what is left
                     let upto = self
                         .rt
                         .block_on(self.meta.authority().bed_timestamp())
@@ -716,6 +718,7 @@ impl DataSink for ExecHost {
                             tracing::warn!(code = %e.code(), "BENCH REPLAY: no lock sweep (no timestamp)");
                         })
                         .ok();
+                    let scopes = self.bench_replay(pool.store(), &allocations, upto)?;
                     Ok::<_, NvStxError>((scopes, upto))
                 })
                 .join()
