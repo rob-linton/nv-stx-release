@@ -97,6 +97,9 @@ pub struct Dispatch {
     /// (0.14) The decision's `PolicyGuardSet` DM-CBE (SEAM-02 §3.13b), the bytes the token's `guard_digest` hashes.
     #[prost(bytes = "vec", tag = "13")]
     pub policy_guards: Vec<u8>,
+    /// (D36 (c), feature bit 20) The windows (seq 0..k) a single-shot PutObject posts before `Accepted`; 0 = none.
+    #[prost(uint32, tag = "14")]
+    pub early_windows: u32,
 }
 
 /// The original request, byte-exact (§3.10).
@@ -903,6 +906,10 @@ pub struct Accepted {
     /// [`crate::exec::RELAY_BAND`].
     #[prost(bool, tag = "6")]
     pub served_inline: bool,
+    /// (D36 (c), feature bit 20) A PUT dispatched with `early_windows` k: k, the first sequence `windows` grants (the
+    /// lb held 0..k); 0 on every other `Accepted`.
+    #[prost(uint32, tag = "7")]
+    pub first_granted_seq: u32,
 }
 
 /// The GET head.

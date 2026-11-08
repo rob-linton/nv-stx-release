@@ -163,6 +163,7 @@ fn dispatch(read: bool) -> Dispatch {
             fallback: 0,
         }),
         policy_guards: guard_set(owner_pairs()),
+        early_windows: 0,
     }
 }
 
@@ -1951,6 +1952,7 @@ fn accepted(kind: TargetKind) -> Accepted {
             ttl_ms: 10_000,
         }),
         served_inline: false,
+        first_granted_seq: 0,
     }
 }
 
@@ -2755,4 +2757,81 @@ fn relay_events_name_a_12_byte_slot_and_never_carry_bytes() {
     assert_eq!(validate_relay_event(&posted(mib, &[1; 12]), mib), Ok(()));
     assert!(validate_relay_event(&posted(mib + 1, &[1; 12]), mib).is_err());
     assert!(validate_relay_event(&posted(12, &[1; 12]), 512 * 1024).is_err());
+}
+
+/// D36 (c), feature bit 20. PRESERVE: a local_ipc PutObject Dispatch with `early_windows` 1..=initial_window_credits
+/// and bit 20 required passes; `early_windows` 0 is unchanged. DENY (PROTOCOL_VIOLATION): bit 20 not required; bit 20
+/// required but not negotiated; a GET or a part with early windows; k above the plan's credits or MAX_EARLY_WINDOWS;
+/// an `Accepted` of a GET naming `first_granted_seq`.
+#[test]
+fn early_windows_need_bit_20_a_local_ipc_put_and_k_within_the_credits() {
+    let with_20 = negotiated().with(Feature::EXEC_EARLY_WINDOWS);
+    let early = |mut e: Envelope, k: u32| {
+        e.required = Some(with_20.into());
+        dmut(&mut e).early_windows = k;
+        e
+    };
+    let name =
+        |e: &Envelope, n: FeatureSet| validate_envelope(e, n).map(|_| ()).map_err(|x| x.name());
+    let credits = plan(false).initial_window_credits;
+    assert_eq!(name(&early(put(), 1), with_20), Ok(()));
+    assert_eq!(name(&early(put(), credits), with_20), Ok(()));
+    assert_eq!(name(&put(), negotiated()), Ok(()), "bitless unchanged");
+    let mut unrequired = early(put(), 1);
+    unrequired.required = Some(negotiated().into());
+    assert_eq!(name(&unrequired, with_20), Err("Inconsistent"));
+    assert_eq!(
+        name(&early(put(), 1), negotiated()),
+        Err("RequiredFeatureUnknown")
+    );
+    assert_eq!(name(&early(read(), 1), with_20), Err("Inconsistent"));
+    let part = with_target(target_identity::Kind::Part(PartTarget {
+        bucket: vec![0x66; 16],
+        key: b"photos/a b.jpg".to_vec(),
+        upload_id: vec![0x99; 16],
+        part_number: 1,
+        declared_len: Some(5),
+        generation: vec![0x77; 16],
+        checksum_alg: 0,
+    }));
+    assert_eq!(
+        name(&part, negotiated()),
+        Ok(()),
+        "the part itself is valid"
+    );
+    assert_eq!(name(&early(part, 1), with_20), Err("Inconsistent"));
+    assert_eq!(
+        name(&early(put(), credits + 1), with_20),
+        Err("Inconsistent")
+    );
+    let mut wide = early(put(), crate::hello::MAX_EARLY_WINDOWS + 1);
+    if let Some(p) = dmut(&mut wide).transport.as_mut() {
+        p.initial_window_credits = 64;
+    }
+    assert_eq!(name(&wide, with_20), Err("Inconsistent"));
+    let r = validate_envelope(&unrequired, with_20).expect_err("refused");
+    assert_eq!(r.status(), RpcStatus::ProtocolViolation);
+    // the wire form: Dispatch field 14, Accepted field 7, Hello field 22 (varints)
+    use prost::Message as _;
+    let d = Dispatch {
+        early_windows: 3,
+        ..Dispatch::default()
+    };
+    assert_eq!(d.encode_to_vec(), vec![0x70, 0x03]);
+    let a = Accepted {
+        first_granted_seq: 3,
+        ..Accepted::default()
+    };
+    assert_eq!(a.encode_to_vec(), vec![0x38, 0x03]);
+    let h = crate::proto::Hello {
+        max_early_windows: 4,
+        ..crate::proto::Hello::default()
+    };
+    assert_eq!(h.encode_to_vec(), vec![0xB0, 0x01, 0x04]);
+    // a GET's Accepted never names early windows
+    let s = scope();
+    let mut get = accepted(TargetKind::Read);
+    assert!(validate_accepted(&get, TargetKind::Read, &s).is_ok());
+    get.first_granted_seq = 1;
+    assert!(validate_accepted(&get, TargetKind::Read, &s).is_err());
 }

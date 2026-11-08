@@ -73,6 +73,9 @@ message Dispatch {
   RouteDecisionRecord route = 10;             // required
   reserved 11;                                // hooks: HookCorrelation (SEAM-16 wire form)
   reserved 12;                                // direct: DirectClientTransfer (M2, feature bit 8)
+  uint32 early_windows = 14;                  // D36 (c), feature bit 20: windows seq 0..k posted before Accepted; a
+                                              // single-shot PutObject on the local_ipc plan only, k <= the plan's
+                                              // initial_window_credits and the storage HELLO's max_early_windows
 }
 
 // The original request (§3.10, INV-RPC-19/-20): byte-exact, never normalized; no Authorization header value and no
@@ -424,6 +427,9 @@ message Accepted {
   // this GET's windows inline instead (its served length is outside RELAY_BAND). Announced here, before any window, so
   // the choice is never silent (INV-RPC-04). False on every other Accepted.
   bool served_inline = 6;
+  // D36 (c), feature bit 20: a PUT dispatched with early_windows k carries k, the first sequence `windows` grants (the
+  // lb held 0..k); any other value is a PROTOCOL_VIOLATION at the lb. 0 on every other Accepted.
+  uint32 first_granted_seq = 7;
 }
 
 // GET: the version the worker will serve; the LB sends HTTP headers only when it matches the resolved head (§3.13).

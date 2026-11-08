@@ -185,6 +185,10 @@ pub struct Operation {
     inline: bool,
     bytes: u64,
     accepted: Option<(px::ExecutionRef, Vec<u8>)>,
+    /// (D36 (c), feature bit 20) The windows this PUT's `Dispatch` declared it posts before `Accepted` (k), and how
+    /// many it has posted so far.
+    early: u32,
+    early_posted: u32,
 }
 
 impl Operation {
@@ -297,7 +301,39 @@ impl Operation {
             inline: false,
             bytes: 0,
             accepted: None,
+            early: 0,
+            early_posted: 0,
         }
+    }
+
+    /// (D36 (c), feature bit 20) A single-shot PUT's `Dispatch` declares `early_windows` k: the service may post windows
+    /// 0..k before `Accepted`, and `Accepted` must then carry `first_granted_seq` k. Before the `Dispatch` is sent
+    /// (`Selecting` or `Reserving`, or `Dispatched` with nothing posted); k = 0 turns it off.
+    pub fn early_windows(&mut self, k: u32) -> Result<(), OrderError> {
+        self.expect(
+            "early_windows",
+            &[State::Selecting, State::Reserving, State::Dispatched],
+        )?;
+        if k != 0 && (self.target() != TargetKind::Put || k > crate::hello::MAX_EARLY_WINDOWS) {
+            return Err(OrderError::NotNow {
+                input: "early_windows (not a single-shot PUT, or above MAX_EARLY_WINDOWS)",
+                state: self.state,
+            });
+        }
+        if self.early_posted != 0 {
+            return Err(OrderError::NotNow {
+                input: "early_windows after an early window",
+                state: self.state,
+            });
+        }
+        self.early = k;
+        Ok(())
+    }
+
+    /// Early windows already posted to this attempt's worker: they are never resent (D36 (c), nv-stx8 C4), so a
+    /// rejection before `Accepted` ends the operation instead of reselecting.
+    fn early_sent(&self) -> bool {
+        self.early_posted != 0
     }
 
     /// The current state.
@@ -412,6 +448,10 @@ impl Operation {
                 input: "rejected_before_accepted(OK)",
                 state: self.state,
             }),
+            // D36 (c): the body's first windows went to this worker and are not resent: no alternate
+            other if self.early_sent() => {
+                Ok(self.finish(State::Failed, Step::Fail(Failure::Status(other))))
+            }
             // Rejected before execution: reselect with a new route_attempt, using the single alternate.
             RpcStatus::StaleGeneration | RpcStatus::Draining | RpcStatus::DeclinedIneligible => {
                 Ok(self.alternate())
@@ -427,13 +467,26 @@ impl Operation {
     /// abandoned at its staging-lease expiry.
     pub fn dispatch_timeout(&mut self) -> Result<(px::Cancel, Step), OrderError> {
         self.expect("dispatch_timeout", &[State::Dispatched])?;
-        Ok((cancel(CANCEL_DEADLINE), self.alternate()))
+        // D36 (c): early windows are never resent, so no alternate after them
+        let step = if self.early_sent() {
+            self.finish(State::Failed, Step::Fail(Failure::Deadline))
+        } else {
+            self.alternate()
+        };
+        Ok((cancel(CANCEL_DEADLINE), step))
     }
 
     /// `Accepted` arrived (§3.9). For a GET the `HeadConfirm` must be the resolved head (§3.13); a mismatch cancels.
     pub fn on_accepted(&mut self, a: &px::Accepted) -> Result<Step, OrderError> {
         self.expect("on_accepted", &[State::Dispatched])?;
         exec::validate_accepted(a, self.target(), &self.scope).map_err(OrderError::Invalid)?;
+        // D36 (c): the worker names the k early windows it holds, and grants only after them (nv-stx's item 4)
+        if a.first_granted_seq != self.early || a.windows.iter().any(|w| w.window_seq < self.early)
+        {
+            return Err(OrderError::Invalid(ExecError::Inconsistent {
+                rule: "Accepted.first_granted_seq is the Dispatch's early_windows, and no grant is below it",
+            }));
+        }
         let exec_ref = a
             .exec
             .clone()
@@ -554,6 +607,17 @@ impl Operation {
 
     /// PUT: the lb posted a window of `len` bytes at `offset` (its own `WindowPosted`, before `StreamEnd`).
     pub fn window_posted(&mut self, offset: u64, len: u32) -> Result<Step, OrderError> {
+        // D36 (c): before Accepted, only the Dispatch's k early windows
+        if self.state == State::Dispatched && self.early_posted < self.early {
+            if len == 0 {
+                return Err(OrderError::Bytes {
+                    rule: "a window is never empty",
+                });
+            }
+            self.advance(offset, len, None)?;
+            self.early_posted += 1;
+            return Ok(Step::Continue);
+        }
         self.expect("window_posted", &[State::Streaming])?;
         if !matches!(
             self.kind,
