@@ -19,6 +19,9 @@
 //! - WP-D1-04 `console dev builds`: DENY `request`, `list`, `show` and `cancel` on a session the console does not
 //!   hold are its concealed 404 (5), each equal to the console's own answer to the same request. No real ALLOW, for
 //!   the same reason.
+//! - WP-D1-04 `console dev runs`: DENY `submit`, `list`, `show` and `cancel` on a session the console does not hold
+//!   are its concealed 404 (5), each equal to the console's own answer to the same request. No real ALLOW and no real
+//!   unpinned-card refusal, for the same reason.
 //!
 //! The console binary: both packages are binary-only, so the test builds it with the cargo that runs the tests
 //! (`$CARGO`, same target directory) and takes the executable from cargo's own `compiler-artifact` message, as the
@@ -820,6 +823,76 @@ fn console_devices_list_reaches_the_real_console_pinned_by_its_anchor() {
         (
             &cancel[..],
             post(&format!("/dev/v1/sessions/{ds}/builds/1/cancel"), "{}"),
+        ),
+    ] {
+        let o = auth(verb);
+        let stderr = String::from_utf8_lossy(&o.stderr);
+        assert_eq!(o.status.code(), Some(5), "{verb:?}: {stderr}");
+        assert!(stderr.contains("HTTP 404"), "{verb:?}: {stderr}");
+        assert!(!stderr.contains("may have"), "{verb:?}: {stderr}");
+        let ours: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+        assert_eq!(ours["code"], "not_found", "{ours}");
+        assert!(ours.get("detail_code").is_none(), "concealed: {ours}");
+        let (st, oracle) = console.ask(&oracle_req);
+        assert_eq!(st, 404, "{oracle}");
+        let theirs: serde_json::Value = serde_json::from_str(&oracle).unwrap();
+        assert_eq!(
+            (&ours["code"], &ours["status"], &ours["detail"]),
+            (&theirs["code"], &theirs["status"], &theirs["detail"])
+        );
+    }
+    assert_eq!(get("/dev/v1/sessions"), sessions_before, "nothing created");
+
+    // WP-D1-04 `console dev runs`, DENY: submit (every option given, a card included), list, show and cancel on a
+    // session the console does not hold (another administrator's is answered alike) are its concealed 404, exit 5,
+    // and nothing is submitted or cancelled. The router's owner rule answers before the handler reads the body, so this
+    // proves the refusal, not the body's shape (the double tests pin that byte for byte). Each verb's answer equals the
+    // console's own answer to the same request over this test's client. No ALLOW, and no real `CON_TARGET_MISMATCH`
+    // for an unpinned card: both need a live session, so a registered card whose binding delegates `dev`, which this
+    // test cannot enroll without a card (the double tests pin the 403's exit, 4)
+    let ds = "ds_00000000000000000000000006";
+    let nd = "nd_00000000000000000000000001";
+    let run_body = format!(
+        r#"{{"scenario":"mgt/login","seed":7,"cards":["{nd}"],"heartbeat":{{"source":"session","timeout_s":15}},"run_cap_s":600}}"#
+    );
+    let runs_submit = [
+        "console",
+        "dev",
+        "runs",
+        "submit",
+        ds,
+        "--scenario",
+        "mgt/login",
+        "--seed",
+        "7",
+        "--run-card",
+        nd,
+        "--heartbeat",
+        "session",
+        "--heartbeat-timeout",
+        "15",
+        "--run-cap",
+        "600",
+    ];
+    let runs_list = ["console", "dev", "runs", "list", ds];
+    let runs_show = ["console", "dev", "runs", "show", ds, "1"];
+    let runs_cancel = ["console", "dev", "runs", "cancel", ds, "1"];
+    for (verb, oracle_req) in [
+        (
+            &runs_submit[..],
+            post(&format!("/dev/v1/sessions/{ds}/runs"), &run_body),
+        ),
+        (
+            &runs_list[..],
+            get_req(&format!("/dev/v1/sessions/{ds}/runs")),
+        ),
+        (
+            &runs_show[..],
+            get_req(&format!("/dev/v1/sessions/{ds}/runs/1")),
+        ),
+        (
+            &runs_cancel[..],
+            post(&format!("/dev/v1/sessions/{ds}/runs/1/cancel"), "{}"),
         ),
     ] {
         let o = auth(verb);

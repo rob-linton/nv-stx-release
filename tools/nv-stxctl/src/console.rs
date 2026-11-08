@@ -51,6 +51,8 @@
 //!   `/dev/v1/sessions/{ds}/core-bootstraps` records of `nv-stx-plugin core bootstrap`.
 //! - `console dev builds request|list|show|cancel <ds> …` (WP-D1-04, [`dev_builds`]): the PDK console's
 //!   `/dev/v1/sessions/{ds}/builds` records, which the off-card runner moves on.
+//! - `console dev runs submit|list|show|cancel <ds> …` (WP-D1-04, [`dev_runs`]): the PDK console's
+//!   `/dev/v1/sessions/{ds}/runs` scenario-run records, which the runner moves on.
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -129,6 +131,8 @@ pub(crate) enum ConsoleCommand {
     DevCoreBootstraps(dev_core_bootstraps::DevCoreBootstrapsCommand),
     /// `console dev builds …` (WP-D1-04; [`dev_builds`]).
     DevBuilds(dev_builds::DevBuildsCommand),
+    /// `console dev runs …` (WP-D1-04; [`dev_runs`]).
+    DevRuns(dev_runs::DevRunsCommand),
     /// `console groups …` (WP-D3-29 task 5; [`groups`]).
     Groups(groups::GroupsCommand),
     /// `console dev sessions …` (WP-D1-04; [`dev_sessions`]).
@@ -261,7 +265,8 @@ pub(crate) fn parse_argv_with(
                 || dev_artifacts::FLAGS.contains(&a)
                 || dev_bundles::FLAGS.contains(&a)
                 || dev_core_bootstraps::FLAGS.contains(&a)
-                || dev_builds::FLAGS.contains(&a) =>
+                || dev_builds::FLAGS.contains(&a)
+                || dev_runs::FLAGS.contains(&a) =>
             {
                 let v = it.next().filter(|v| !v.is_empty());
                 dev_flags.push((a, *v.ok_or_else(|| format!("{a} needs a value"))?));
@@ -304,6 +309,9 @@ pub(crate) fn parse_argv_with(
         }
         ["console", "dev", "builds", rest @ ..] => {
             ConsoleCommand::DevBuilds(dev_builds::parse(rest, &dev_flags)?)
+        }
+        ["console", "dev", "runs", rest @ ..] => {
+            ConsoleCommand::DevRuns(dev_runs::parse(rest, &dev_flags)?)
         }
         ["console", "groups", rest @ ..] => {
             ConsoleCommand::Groups(groups::parse(rest, if_match.take())?)
@@ -348,8 +356,9 @@ pub(crate) fn parse_argv_with(
                  [--actions <a,b>] [--reason <text>]` and `console authorizations deny <user_code> [--reason \
                  <text>]`, `console groups …`, `console dev sessions create|list|show|stop` and `console dev \
                  os-actions report|list`, `console dev artifacts record|list|show`, `console dev bundles \
-                 create|list|show`, `console dev core-bootstraps record|list|show` and `console dev builds \
-                 request|list|show|cancel`; node verbs need node authority"
+                 create|list|show`, `console dev core-bootstraps record|list|show`, `console dev builds \
+                 request|list|show|cancel` and `console dev runs submit|list|show|cancel`; node verbs need node \
+                 authority"
                     .to_owned(),
             );
         }
@@ -365,12 +374,13 @@ pub(crate) fn parse_argv_with(
                 | ConsoleCommand::DevBundles(_)
                 | ConsoleCommand::DevCoreBootstraps(_)
                 | ConsoleCommand::DevBuilds(_)
+                | ConsoleCommand::DevRuns(_)
         ),
     ) {
         return Err(format!(
             "{f} belongs to `console dev sessions create`, `console dev os-actions report`, `console dev \
-             artifacts record`, `console dev bundles create`, `console dev core-bootstraps record` or `console dev \
-             builds request` only"
+             artifacts record`, `console dev bundles create`, `console dev core-bootstraps record`, `console dev \
+             builds request` or `console dev runs submit` only"
         ));
     }
     if if_match.is_some() {
@@ -594,6 +604,9 @@ pub(crate) fn run(
         ConsoleCommand::DevBuilds(d) => {
             return dev_builds::run(c, d, &host, token.as_deref(), out, err);
         }
+        ConsoleCommand::DevRuns(d) => {
+            return dev_runs::run(c, d, &host, token.as_deref(), out, err);
+        }
         ConsoleCommand::Groups(g) => return groups::run(c, g, &host, token.as_deref(), out, err),
         ConsoleCommand::DevSessions(d) => {
             return dev_sessions::run(c, d, &host, token.as_deref(), out, err);
@@ -690,6 +703,7 @@ mod dev_builds;
 mod dev_bundles;
 mod dev_core_bootstraps;
 mod dev_os_actions;
+mod dev_runs;
 mod dev_sessions;
 mod groups;
 
