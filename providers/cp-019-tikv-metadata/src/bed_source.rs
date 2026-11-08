@@ -1659,6 +1659,14 @@ impl BedConfigSource {
             .collect()
     }
 
+    /// Every namespace the file lists (`namespaces[]`), in file order, whatever `assignments[]` says. A start-time
+    /// check that must cover every namespace this storage node can hold records for (the bed is single-node, and a
+    /// bed's assignment rows may name only the lb's node) takes this superset; serving decisions keep
+    /// [`Self::assigned_namespaces`].
+    pub fn namespaces(&self) -> Vec<NamespaceScope> {
+        self.namespaces.iter().map(|n| n.scope).collect()
+    }
+
     /// The namespace's default bucket profile, or `None` for a namespace the file does not list (OD-MD-29 stand-in;
     /// read by CreateBucket once that path exists).
     pub fn default_bucket_profile(&self, scope: &NamespaceScope) -> Option<DefaultBucketProfile> {

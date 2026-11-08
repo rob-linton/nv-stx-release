@@ -520,10 +520,10 @@ pub(crate) async fn build(
     if cfg.object_meta_one_sync {
         let key = crate::config::OBJECT_META_ONE_SYNC_KEY;
         let mut states = Vec::new();
-        let namespaces = source
-            .pool_node()
-            .map(|n| source.assigned_namespaces(&n))
-            .unwrap_or_default();
+        // every namespace the bed source lists, not the pool node's assignment rows: a bed's rows may name only the
+        // lb's node, and the size-index bed run (hbed, 9 November 2026) showed that list empty, which would pass this
+        // gate with no bucket read
+        let namespaces = source.namespaces();
         for ns in &namespaces {
             match tokio::time::timeout(PD_CONNECT_TIMEOUT, store.bed_bucket_versioning(ns)).await {
                 Ok(Ok(v)) => states.extend(v),
