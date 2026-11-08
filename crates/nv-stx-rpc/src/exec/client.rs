@@ -810,11 +810,35 @@ impl Operation {
                     rule: "a DELETE's Completed names the generation it was dispatched for",
                 }));
             }
-            if !o.public_version_id.is_empty() {
-                return Err(OrderError::Invalid(ExecError::Inconsistent {
-                    rule: "an unversioned DELETE's Completed names no public version",
-                }));
+            // S4.6 slice 2: a DELETE that wrote a delete marker names the marker's version, which must be SEAM-02 text
+            // (`null` or `1` plus 26 digits), never rendered raw; one that removed a version names none
+            let marker_version = core::str::from_utf8(&o.public_version_id)
+                .ok()
+                .and_then(|s| s.parse::<nv_stx_types::version::PublicVersionId>().ok());
+            match (o.delete_marker, marker_version) {
+                (false, _) if !o.public_version_id.is_empty() => {
+                    return Err(OrderError::Invalid(ExecError::Inconsistent {
+                        rule: "an unversioned DELETE's Completed names no public version",
+                    }));
+                }
+                (true, None) => {
+                    return Err(OrderError::Invalid(ExecError::Inconsistent {
+                        rule: "a delete marker's Completed names its version in SEAM-02 text",
+                    }));
+                }
+                _ => {}
             }
+        }
+        // S4.6 slice 2: only a DELETE writes a delete marker
+        if let Some(px::Outcome {
+            kind: Some(px::outcome::Kind::Committed(o)),
+        }) = &c.outcome
+            && o.delete_marker
+            && !matches!(self.kind, Kind::Delete { .. })
+        {
+            return Err(OrderError::Invalid(ExecError::Inconsistent {
+                rule: "only a DELETE's Completed names a delete marker",
+            }));
         }
         if let (
             Kind::Read { .. },

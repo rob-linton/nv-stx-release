@@ -755,6 +755,7 @@ fn delete_target_both_halves() {
                 public_version_id: Vec::new(),
                 etag,
                 commit_id: vec![0xD1; 16],
+                delete_marker: false,
             })),
         }),
         audit: Some(AuditEvidence {
@@ -1030,6 +1031,7 @@ fn part_target_both_halves() {
                 public_version_id: Vec::new(),
                 etag: etag.clone(),
                 commit_id: COMMIT.to_vec(),
+                delete_marker: false,
             })),
         }),
         audit: audit_none(),
@@ -1151,6 +1153,7 @@ fn complete_target_both_halves() {
                 public_version_id: Vec::new(),
                 etag: etag.to_vec(),
                 commit_id: vec![0xD2; 16],
+                delete_marker: false,
             })),
         }),
         audit: audit_none(),
@@ -2420,6 +2423,7 @@ fn completed_and_reconcile() {
         public_version_id: b"null".to_vec(),
         etag: b"\"e\"".to_vec(),
         commit_id: COMMIT.to_vec(),
+        delete_marker: false,
     };
     let done = |kind: outcome::Kind, required: bool, persisted: Vec<u8>| Completed {
         outcome: Some(Outcome { kind: Some(kind) }),
@@ -2520,6 +2524,7 @@ fn audit_persisted_bound_both_halves() {
         public_version_id: b"null".to_vec(),
         etag: b"\"e\"".to_vec(),
         commit_id: COMMIT.to_vec(),
+        delete_marker: false,
     };
     let done = |persisted: Vec<u8>| Completed {
         outcome: Some(Outcome {

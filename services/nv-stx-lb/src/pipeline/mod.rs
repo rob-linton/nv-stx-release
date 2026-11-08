@@ -38,9 +38,10 @@ use core::num::NonZeroU64;
 use std::time::Instant;
 
 use nv_stx_cp_021_s3::adapter::Cp021Adapter;
-use nv_stx_errors::{Deadline, ErrorCode, auz, dep, dm, net as net_codes, s3 as s3_codes};
+use nv_stx_errors::{Deadline, ErrorCode, auz, dep, dm, err, net as net_codes, s3 as s3_codes};
 use nv_stx_kernel::authority::AuthenticatedNamespaceAuthority;
 use nv_stx_locks::time::MonotonicClock;
+use nv_stx_metadata::records::policy_state::Versioning;
 use nv_stx_s3::adapter::{
     ConnectionContext, ErrorTarget, Framing, S3Error, S3ProtocolAdapter as _, S3Response,
     SuccessOutcome,
@@ -609,7 +610,14 @@ impl<C: MonotonicClock> Pipeline<C> {
         let keep_alive = p.keep_alive() && framed.is_some();
         let fail = |e: S3Error, stage: Stage| {
             let e = with_outage_hint(e, self.storage_outage());
-            let response = self.adapter.render_error(&e, target, &request_id);
+            let mut response = self.adapter.render_error(&e, target, &request_id);
+            // S4.6 slice 2 (XO): a GET or HEAD whose key's current version is a delete marker is 404 with
+            // `x-amz-delete-marker: true` (relay's `resolve_current` marks that refusal by its origin)
+            if e.error().origin() == Some(relay::DELETE_MARKER_ORIGIN) {
+                response
+                    .headers
+                    .push(("x-amz-delete-marker", "true".to_owned()));
+            }
             Answer {
                 response,
                 head_only: target.head_only,
@@ -1206,11 +1214,23 @@ impl<C: MonotonicClock> Pipeline<C> {
                     S3OperationId::GetBucketLocation => {
                         Some(SuccessOutcome::GetBucketLocation { region: &ep.region })
                     }
-                    // GetBucketVersioning likewise: with no versioning provider the bucket is unversioned (SERVED's
-                    // note; the bucket record never says otherwise while storage installs no provider)
-                    S3OperationId::GetBucketVersioning => {
-                        Some(SuccessOutcome::GetBucketVersioningUnversioned)
-                    }
+                    // GetBucketVersioning likewise, from the bucket record's state in the same read (S4.6 slice 2,
+                    // SEAM-03 PolicyStateAnswer field 7, which the decoder requires with every answered bucket)
+                    S3OperationId::GetBucketVersioning => match decided.bucket_versioning {
+                        Some(Versioning::Unversioned) => {
+                            Some(SuccessOutcome::GetBucketVersioningUnversioned)
+                        }
+                        Some(Versioning::Enabled) => {
+                            Some(SuccessOutcome::GetBucketVersioningStatus { enabled: true })
+                        }
+                        Some(Versioning::Suspended) => {
+                            Some(SuccessOutcome::GetBucketVersioningStatus { enabled: false })
+                        }
+                        // never a default state: an answer the decoder should have refused
+                        Some(Versioning::Unspecified) | None => {
+                            return fail(S3Error::code(err::ERR_INTERNAL), Stage::Authz);
+                        }
+                    },
                     _ => None,
                 };
                 if let Some(outcome) = located {

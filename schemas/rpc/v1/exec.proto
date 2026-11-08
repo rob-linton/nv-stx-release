@@ -410,6 +410,9 @@ message CommittedOutcome {
   bytes public_version_id = 2;                // SEAM-02 text form ("null" or 27 characters); empty = none
   bytes etag = 3;                             // SEAM-02 ETag bytes, 1..=64
   bytes commit_id = 4;                        // 16-byte CommitId
+  bool delete_marker = 5;                     // S4.6 slice 2: a key DELETE wrote a delete marker; field 2 is then the
+                                              // marker's version ("null" or 27 characters), field 1 stays the
+                                              // generation dispatched; false on every other outcome
 }
 
 message ReadDone {

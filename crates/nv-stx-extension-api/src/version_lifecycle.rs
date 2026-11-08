@@ -28,7 +28,50 @@ pub enum VersioningState {
     Suspended,
 }
 
+/// The public version a publication or a delete marker takes (the SEAM-02 `PublicVersionId` variant).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PublicVersion {
+    /// `null`: the key's one null version, which the next null publication replaces.
+    Null,
+    /// A version ID of its own, kept as a noncurrent version when superseded.
+    Versioned,
+}
+
+/// What a superseded version becomes when a new one is published (S4.6 slice 2, SEAM-05 `destructive_gate`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Supersede {
+    /// The previous current version is handed to reclamation (an unversioned overwrite).
+    Previous,
+    /// Only the key's previous null version is handed to reclamation; a Versioned one stays noncurrent.
+    NullOnly,
+    /// Nothing is reclaimed: every previous version stays noncurrent.
+    Nothing,
+}
+
+/// The provider's decision for one publication in a bucket of a given state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PublishDisposition {
+    /// The new version's public version.
+    pub version: PublicVersion,
+    /// What happens to what it supersedes.
+    pub supersede: Supersede,
+}
+
+/// The provider's decision for one key DELETE (no `versionId`) in a bucket of a given state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeleteDisposition {
+    /// The current version is removed (an unversioned bucket).
+    RemoveCurrent,
+    /// A delete marker of this public version becomes current; a `Null` marker replaces the null version.
+    Marker(PublicVersion),
+}
+
 /// A version-lifecycle provider: the authority on a bucket's versioning changes.
+///
+/// Every method is a pure, synchronous decision over its arguments: no I/O, no clock, no lock, no allocation that can
+/// block. The kernel calls `admit_change`, `on_publish` and `on_delete` inside the metadata transaction (SEAM-16
+/// INV-EXT-17 forbids plugin, worker and remote calls there; a statically linked provider's pure call is neither, XO
+/// ruling Q1 of 9 November 2026), so a method that did I/O would hold the transaction open on it.
 pub trait VersionLifecycleProvider: Send + Sync {
     /// Whether the provider can decide now. `false` makes the caller answer `ERR_PROVIDER_UNAVAILABLE`, never a
     /// default decision.
@@ -41,4 +84,45 @@ pub trait VersionLifecycleProvider: Send + Sync {
     /// # Errors
     /// The provider's refusal (for example a state its policy does not allow).
     fn admit_change(&self, from: VersioningState, to: VersioningState) -> Result<(), NvStxError>;
+
+    /// The publication coupling (SEAM-05 `destructive_gate`, S4.6 slice 2): how a publication in a bucket of `state`
+    /// is versioned and what it supersedes.
+    fn on_publish(&self, state: VersioningState) -> PublishDisposition;
+
+    /// How a key DELETE in a bucket of `state` is carried out.
+    fn on_delete(&self, state: VersioningState) -> DeleteDisposition;
+
+    /// Whether this provider writes a SEAM-02 `ProviderAttachment` (ObjectVersion field 64) on each version. The
+    /// kernel enforces both directions at publication: a provider that declares one gets exactly one written, and
+    /// field 64 is absent otherwise (SEAM-03 R5, nv-stx5's ruling of 9 November 2026). A versioning-only provider
+    /// has nothing per version to carry and declares none.
+    fn writes_attachment(&self) -> bool;
+}
+
+#[cfg(test)]
+mod tests {
+    /// XO ruling Q1: the trait has no async or I/O surface. The oracle is this file's own text, outside the tests:
+    /// no `async`, no `Future`, and no I/O, clock, thread or sync module (the methods are plain `fn`s by their
+    /// signatures, which the compiler checks).
+    #[test]
+    fn the_trait_has_no_async_or_io_surface() {
+        let src = include_str!("version_lifecycle.rs");
+        let code = src.split("#[cfg(test)]").next().unwrap_or(src);
+        for banned in [
+            "async",
+            "Future",
+            "std::io",
+            "std::fs",
+            "std::net",
+            "std::time",
+            "std::thread",
+            "std::sync",
+            "tokio",
+        ] {
+            assert!(
+                !code.contains(banned),
+                "the trait's surface names `{banned}`"
+            );
+        }
+    }
 }

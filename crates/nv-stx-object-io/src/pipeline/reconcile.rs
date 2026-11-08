@@ -53,6 +53,9 @@ pub enum Resolution {
     Committed {
         /// The version's own `commit_id` and `version_seq`, read in the same snapshot as the marker.
         version: Option<(CommitId, u64)>,
+        /// S4.6 slice 2: that version has a version ID of its own (`PublicVersionKind::Versioned`), so the answer
+        /// names it, never `null`; `false` when it is `null` or gone.
+        versioned: bool,
     },
     /// An `Abandoned` marker was already there: the commit never happened and never will.
     Abandoned,
@@ -248,7 +251,12 @@ async fn attempt<Md: MetadataAuthority>(
                 })
                 .await;
             let _ = txn.rollback().await;
-            let version = match version? {
+            let version = version?;
+            let versioned = version.as_ref().is_some_and(|v| {
+                v.record.public_version
+                    == nv_stx_metadata::records::publication::PublicVersionKind::Versioned as i32
+            });
+            let version = match version {
                 None => None,
                 Some(v) => {
                     let id: [u8; 16] = v
@@ -263,7 +271,7 @@ async fn attempt<Md: MetadataAuthority>(
                     ))
                 }
             };
-            Ok(Step::Done(Resolution::Committed { version }))
+            Ok(Step::Done(Resolution::Committed { version, versioned }))
         }
         None => {
             // SEAM-05 INV-IO-44: abandonment writes the exclusion key by CAS on absence (CP-019 queues every

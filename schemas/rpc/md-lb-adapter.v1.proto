@@ -87,6 +87,8 @@ message PolicyStateAnswer {
   optional bytes bucket_owner = 4;      // 0.18: PrincipalId, the answered bucket's owner; present exactly when bucket_context is
   optional bytes namespace_owner = 5;   // 0.18: PrincipalId, the namespace's tenant root principal; absent: not held (deny)
   NamespaceAuthorityView namespace_authority = 6; // 0.25: REQUIRED in every answer; absent: the answer is refused
+  optional uint32 bucket_versioning = 7; // S4.6 slice 2: the BucketRecord's Versioning, 1 Unversioned, 2 Enabled,
+                                         // 3 Suspended; present exactly when bucket_context is; 0 and others refused
 }
 
 // 0.25 (OD-MD-36): the endpoint namespace's authority facts, which nv-stx-lb copies into every SEAM-08 EnvelopeScope

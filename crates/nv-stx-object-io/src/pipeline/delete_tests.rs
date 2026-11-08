@@ -7,11 +7,14 @@ use nv_stx_metadata::authority::{BucketRecordKey, Record, RecordKey};
 use nv_stx_metadata::records::policy_state::{BucketRecord, BucketState};
 use nv_stx_types::Cbe;
 
-use crate::pipeline::publication::publish;
+use crate::pipeline::publication::tests::handoffs;
 use crate::pipeline::publication::tests::{
     Case, KEY, Mem, block_on, bucket_ctx, context, head_key, read, seed_fence,
 };
+use crate::pipeline::publication::{PublishRequest, publish};
+use crate::pipeline::versioning::tests::Aws;
 use nv_stx_metadata::records::namespace_fence::{FenceState, NamespaceFence};
+use nv_stx_metadata::records::policy_state::Versioning;
 
 const GEN_A: u8 = 0x31;
 const GEN_B: u8 = 0x32;
@@ -49,6 +52,16 @@ fn put(md: &Mem, ctx: &RequestContext, g: u8, c: u8) {
 }
 
 fn delete(md: &Mem, ctx: &RequestContext, g: u8) -> Result<DeleteOutcome, NvStxError> {
+    delete_with(md, ctx, g, None, None)
+}
+
+fn delete_with(
+    md: &Mem,
+    ctx: &RequestContext,
+    g: u8,
+    versioning: Option<&dyn VersionPolicy>,
+    marker: Option<u8>,
+) -> Result<DeleteOutcome, NvStxError> {
     let key = ObjectKey::from_wire_bytes(KEY).unwrap();
     block_on(delete_current(
         md,
@@ -60,8 +73,42 @@ fn delete(md: &Mem, ctx: &RequestContext, g: u8) -> Result<DeleteOutcome, NvStxE
             commit_id: CommitId::from_bytes([0xD0; 16]).unwrap(),
             handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x26; 16]).unwrap(),
             now_ns: 1_762_000_000_000_000_000,
+            versioning,
+            marker_generation: marker.map(generation),
         },
     ))
+}
+
+/// Publishes a 5-byte PUT at generation `g` (commit `c`) with `p` bound.
+fn put_with(md: &Mem, ctx: &RequestContext, g: u8, c: u8, p: &dyn VersionPolicy) {
+    let case = Case::new(g, c, &[5]);
+    let req = PublishRequest {
+        versioning: Some(p),
+        ..case.req(ctx)
+    };
+    block_on(publish(md, &req)).unwrap();
+}
+
+/// Writes the bucket's 16 PolicyStripe rows at `generation`, as a policy or versioning commit does.
+fn seed_stripes(md: &Mem, ctx: &RequestContext, generation: u64) {
+    use nv_stx_metadata::authority::{PolicyStripeKey, STRIPES, StripeScope};
+    use nv_stx_metadata::records::publication::PolicyStripe;
+    let scope = MetadataScope::from_verified(ctx, ScopePurpose::ObjectIo).unwrap();
+    for stripe in 0..STRIPES {
+        let key = PolicyStripeKey {
+            scope: StripeScope::Bucket(bucket_ctx().bucket),
+            stripe,
+        }
+        .encode(&scope)
+        .unwrap();
+        let mut body = Vec::new();
+        PolicyStripe {
+            policy_generation: generation,
+        }
+        .encode_body(&mut body)
+        .unwrap();
+        md.0.lock().unwrap().rows.insert(key, (body, 1));
+    }
 }
 
 fn version_key(g: u8) -> ObjectVersionKey {
@@ -188,7 +235,7 @@ fn r2_put_then_delete_commits_while_another_keys_delete_holds_the_bucket() {
     // one transaction, one commit: no conflict retry
     assert_eq!(md.0.lock().unwrap().commits, 2);
 
-    // the same held locks on a versioned bucket: still refused, removing nothing
+    // the same held locks on a versioned bucket with no provider: still refused, removing nothing
     let ctx = context();
     let md2 = Mem::default();
     seed_bucket(&md2, &ctx, Versioning::Enabled);
@@ -199,7 +246,7 @@ fn r2_put_then_delete_commits_while_another_keys_delete_holds_the_bucket() {
         .insert(BucketRecordKey { bucket }.encode(&scope).unwrap());
     assert_eq!(
         delete(&md2, &ctx, GEN_A).unwrap_err().code(),
-        err::ERR_UNSUPPORTED
+        err::ERR_FEATURE_NOT_INSTALLED
     );
 }
 
@@ -222,20 +269,147 @@ fn r2_a_put_after_overwrite_and_delete_publishes() {
     assert!(read::<ObjectVersion>(&md, &ctx, &version_key(GEN_C)).is_some());
 }
 
-/// DENY (R2): a DELETE on a versioning-enabled bucket is refused `ERR_UNSUPPORTED` and removes nothing, so no token
-/// ever creates a delete marker.
+/// DENY (S4.6 slice 2, fail closed): with no provider, a DELETE on an Enabled or Suspended bucket is refused
+/// `ERR_FEATURE_NOT_INSTALLED` (S3 501) and removes nothing, so no default ever decides a versioned DELETE.
 #[test]
-fn r2_deny_versioned_bucket_is_unsupported_and_removes_nothing() {
+fn with_no_provider_a_versioned_bucket_answers_501_and_removes_nothing() {
     for v in [Versioning::Enabled, Versioning::Suspended] {
         let ctx = context();
         let md = Mem::default();
-        seed_bucket(&md, &ctx, v);
+        seed_bucket(&md, &ctx, Versioning::Unversioned);
         put(&md, &ctx, GEN_A, 0x41);
+        seed_bucket(&md, &ctx, v);
         let e = delete(&md, &ctx, GEN_A).unwrap_err();
-        assert_eq!(e.code(), err::ERR_UNSUPPORTED, "{v:?}");
+        assert_eq!(e.code(), err::ERR_FEATURE_NOT_INSTALLED, "{v:?}");
         assert!(read::<ObjectHead>(&md, &ctx, &head_key()).is_some());
         assert!(read::<ObjectVersion>(&md, &ctx, &version_key(GEN_A)).is_some());
     }
+}
+
+const MARKER: u8 = 0x51;
+
+/// ALLOW (S4.6 slice 2): with the provider bound, an Enabled bucket's DELETE removes nothing. A versioned delete
+/// marker becomes current (version, order row of kind DeleteMarker and release row), the previous version stays
+/// noncurrent with its null version unchanged, and nothing goes to reclamation.
+#[test]
+fn an_enabled_delete_writes_a_versioned_marker_and_removes_nothing() {
+    let p = Aws { attachment: false };
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    put(&md, &ctx, GEN_A, 0x41);
+    seed_bucket(&md, &ctx, Versioning::Enabled);
+    let o = delete_with(&md, &ctx, GEN_A, Some(&p), Some(MARKER)).unwrap();
+    assert_eq!(
+        o.marker,
+        Some(WrittenMarker {
+            generation: generation(MARKER),
+            version: PublicVersion::Versioned,
+        })
+    );
+    assert!(o.manifest_root.is_none());
+    let head = read::<ObjectHead>(&md, &ctx, &head_key()).unwrap().record;
+    assert_eq!(head.current, vec![MARKER; 16]);
+    assert_eq!(head.current_kind, EntryKind::DeleteMarker as i32);
+    assert_eq!(head.null_version, vec![GEN_A; 16]);
+    assert_eq!(head.last_version_seq, 2);
+    let m = read::<ObjectVersion>(&md, &ctx, &version_key(MARKER))
+        .unwrap()
+        .record;
+    assert_eq!(m.kind, EntryKind::DeleteMarker as i32);
+    assert_eq!(m.public_version, PublicVersionKind::Versioned as i32);
+    assert!(m.manifest_root.is_none() && m.provider_attachment.is_empty());
+    let order = ObjectVersionOrderKey {
+        bucket: bucket_ctx().bucket,
+        key: ObjectKey::from_wire_bytes(KEY).unwrap(),
+        version_seq: 2,
+    };
+    assert_eq!(
+        read::<ObjectVersionOrder>(&md, &ctx, &order)
+            .unwrap()
+            .record
+            .kind,
+        EntryKind::DeleteMarker as i32
+    );
+    assert!(read::<ObjectVersion>(&md, &ctx, &version_key(GEN_A)).is_some());
+    assert!(handoffs(&md, &ctx).is_empty());
+}
+
+/// ALLOW (nv-stx5's ruling): a Suspended bucket's DELETE writes a `null` marker that replaces the key's null version,
+/// and hands over ONLY that old null version; a Versioned noncurrent version stays.
+#[test]
+fn a_suspended_delete_writes_a_null_marker_and_hands_over_only_the_old_null() {
+    let p = Aws { attachment: false };
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    put(&md, &ctx, GEN_A, 0x41);
+    seed_bucket(&md, &ctx, Versioning::Enabled);
+    put_with(&md, &ctx, GEN_B, 0x42, &p);
+    seed_bucket(&md, &ctx, Versioning::Suspended);
+    let before = handoffs(&md, &ctx).len();
+    let o = delete_with(&md, &ctx, GEN_B, Some(&p), Some(MARKER)).unwrap();
+    assert_eq!(o.marker.unwrap().version, PublicVersion::Null);
+    let head = read::<ObjectHead>(&md, &ctx, &head_key()).unwrap().record;
+    assert_eq!(head.current, vec![MARKER; 16]);
+    assert_eq!(head.null_version, vec![MARKER; 16]);
+    let after = handoffs(&md, &ctx);
+    assert_eq!(after.len(), before + 1);
+    assert!(matches!(
+        &after.last().unwrap().2,
+        Handoff::Superseded { generation: g, .. } if *g == generation(GEN_A)
+    ));
+    assert!(read::<ObjectVersion>(&md, &ctx, &version_key(GEN_B)).is_some());
+    assert!(read::<ObjectVersion>(&md, &ctx, &version_key(GEN_A)).is_some());
+}
+
+/// DENY (the F5 race): a versioning change that committed after the DELETE's snapshot (its stripes newer than the
+/// BucketRecord the DELETE decided on) conflicts every attempt, and the DELETE never removes a version. PRESERVE: the
+/// same DELETE with the stripes at the record's generation removes the current version of the unversioned bucket.
+#[test]
+fn a_delete_racing_a_versioning_change_conflicts_and_removes_nothing() {
+    let p = Aws { attachment: false };
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    put(&md, &ctx, GEN_A, 0x41);
+    seed_stripes(&md, &ctx, 2);
+    let e = delete_with(&md, &ctx, GEN_A, Some(&p), Some(MARKER)).unwrap_err();
+    assert_eq!(e.code(), io::IO_PUBLISH_CONFLICT);
+    assert_eq!(
+        read::<ObjectHead>(&md, &ctx, &head_key())
+            .unwrap()
+            .record
+            .current,
+        vec![GEN_A; 16]
+    );
+    assert!(read::<ObjectVersion>(&md, &ctx, &version_key(GEN_A)).is_some());
+    assert!(read::<ObjectVersion>(&md, &ctx, &version_key(MARKER)).is_none());
+
+    seed_stripes(&md, &ctx, 1);
+    let o = delete_with(&md, &ctx, GEN_A, Some(&p), Some(MARKER)).unwrap();
+    assert!(o.marker.is_none());
+    assert!(read::<ObjectVersion>(&md, &ctx, &version_key(GEN_A)).is_none());
+}
+
+/// DENY: a marker disposition without a kernel-minted marker generation is a wiring fault, and writes nothing.
+#[test]
+fn a_marker_without_its_generation_is_internal() {
+    let p = Aws { attachment: false };
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    put(&md, &ctx, GEN_A, 0x41);
+    seed_bucket(&md, &ctx, Versioning::Enabled);
+    let e = delete_with(&md, &ctx, GEN_A, Some(&p), None).unwrap_err();
+    assert_eq!(e.code(), err::ERR_INTERNAL);
+    assert_eq!(
+        read::<ObjectHead>(&md, &ctx, &head_key())
+            .unwrap()
+            .record
+            .current,
+        vec![GEN_A; 16]
+    );
 }
 
 /// DENY (R2): once a later PUT made another generation current, a DELETE bound to the old one is refused

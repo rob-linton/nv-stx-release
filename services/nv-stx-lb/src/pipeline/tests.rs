@@ -2853,11 +2853,10 @@ fn get_bucket_versioning_is_unversioned_for_the_owner_and_never_reaches_another_
     assert!(d.seen.lock().unwrap().is_empty(), "no META call");
 }
 
-/// The unversioned answers (#1043's review): GetBucketVersioning answers unversioned and ListObjectVersions lists each
-/// key's one head as its null, latest version only because no bucket can be versioned. S4.6 slice 1 serves
-/// PutBucketVersioning through storage, whose version-lifecycle provider decides, so the condition moved there: no
-/// build installs a provider, the tripwire `exec::versioning::tests::the_default_build_answers_501_not_installed` fails
-/// once one does, and both answers must then read the bucket's versioning state first.
+/// The versioning answers (#1043's review): all three operations are served. Since S4.6 slice 2 both reads take the
+/// bucket's versioning state from the policy answer (field 7) and no longer assume Unversioned: GetBucketVersioning
+/// renders it, and ListObjectVersions lists heads only for an Unversioned bucket and is 501 otherwise
+/// (`get_bucket_versioning_reads_the_state_and_list_versions_fails_closed_on_a_versioned_bucket`) until slice 3.
 #[test]
 fn versioning_is_answered_unversioned_only_while_storage_installs_no_versioning_provider() {
     assert!(SERVED.contains(&S3OperationId::GetBucketVersioning));
@@ -7393,12 +7392,14 @@ fn delete_objects_body_refusals_come_before_any_decision() {
 /// gets, after `delay` (slept on the acceptor's thread, as a worker's commit takes time), an OK `Completed` holding
 /// `Committed` for the dispatched generation (no public version, no ETag, storage's own commit) with `AuditEvidence {
 /// required: false }`. Each deleted key is recorded in `deleted`; any other EXEC request is refused `ERR_UNSUPPORTED`.
-/// META requests go to the double.
+/// META requests go to the double. With `marker` (S4.6 slice 2), the `Committed` is a delete marker's: `delete_marker`
+/// set and the marker's public version as `public_version_id`, as storage answers on an Enabled or Suspended bucket.
 fn delete_script(
     s: &StorageId,
     d: &Arc<Double>,
     delay: Duration,
     deleted: Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
+    marker: Option<Vec<u8>>,
 ) -> Script {
     use nv_stx_rpc::proto::{self, exec as px};
     use prost::Message as _;
@@ -7433,9 +7434,10 @@ fn delete_script(
                             outcome: Some(px::Outcome {
                                 kind: Some(px::outcome::Kind::Committed(px::CommittedOutcome {
                                     internal_generation: t.generation,
-                                    public_version_id: Vec::new(),
+                                    public_version_id: marker.clone().unwrap_or_default(),
                                     etag: Vec::new(),
                                     commit_id: vec![0x7D; 16],
+                                    delete_marker: marker.is_some(),
                                 })),
                             }),
                             audit: Some(px::AuditEvidence {
@@ -7462,6 +7464,177 @@ fn delete_script(
         },
     ));
     sc
+}
+
+/// `heads` through one pipeline with an EXEC pool whose storage answers as [`delete_script`] (with `marker`).
+fn exec_answers(tag: &str, d: Double, marker: Option<Vec<u8>>, heads: Vec<Vec<u8>>) -> Vec<Answer> {
+    let d = Arc::new(d);
+    let (c, storage) = case(tag);
+    let sc = delete_script(&storage, &d, Duration::ZERO, Arc::default(), marker);
+    let (a, held, _) =
+        crate::session::tests::with_exec_streams(&c, storage, sc, async move |client, peer| {
+            let mut p = pipeline(directory(NAME), true, client.clone());
+            p.exec = super::exec::ExecPool::new(vec![super::exec::ExecClient::new(client, peer)]);
+            assert!(p.exec.is_some(), "harness: an EXEC pool");
+            let mut out = Vec::new();
+            for head in heads {
+                let mut conn = tokio::io::join(tokio::io::empty(), Vec::new());
+                let deadline = Deadline::after(Instant::now(), Duration::from_secs(5));
+                out.push(
+                    Box::pin(p.answer(
+                        &facts(NAME),
+                        &head,
+                        Root::unsampled(mint()),
+                        deadline,
+                        false,
+                        &mut conn,
+                    ))
+                    .await,
+                );
+            }
+            out
+        });
+    assert_eq!(held, crate::session::Held::Stopped, "the session stayed up");
+    a
+}
+
+/// S4.6 slice 2, the XO's fail-closed rows on the lb: a DELETE storage answers with a delete marker is `204` with
+/// `x-amz-delete-marker: true` and the marker's version; a GET or HEAD whose current version is a marker is `404
+/// NoSuchKey` with `x-amz-delete-marker: true` and no body bytes.
+/// PRESERVE: an unversioned DELETE is `204` with neither header; an Enabled bucket's live version is still served (HEAD).
+/// DENY: the marker's GET is refused at the lb's own `ResolveRead` (storage would answer it as an absent key, without the
+/// header), so it never reaches a read dispatch.
+#[test]
+fn a_delete_marker_is_named_on_its_delete_and_its_get_and_head_are_404_marked() {
+    use nv_stx_metadata::records::policy_state::Versioning;
+    use nv_stx_types::version::{PublicVersionId, VersionToken};
+    let g = nv_stx_types::id::InternalGenerationId::from_bytes([0x42; 16]).unwrap();
+    let version = PublicVersionId::Versioned(VersionToken::of(g)).to_string();
+    let versioned = |v| {
+        let mut d = world().serving_plan();
+        d.versioning = Some(v);
+        d
+    };
+    let a = exec_answers(
+        "p-marker-delete",
+        versioned(Versioning::Enabled),
+        Some(version.clone().into_bytes()),
+        vec![signed("DELETE", "/own/k", &[])],
+    );
+    assert_eq!(
+        (a[0].response.status, a[0].stage, a[0].op),
+        (204, Stage::Served, Some(S3OperationId::DeleteObject)),
+        "the marker's DELETE: got {:?} {}",
+        a[0].code.name(),
+        s3_code(&a[0])
+    );
+    assert_eq!(a[0].response.header("x-amz-delete-marker"), Some("true"));
+    assert_eq!(
+        a[0].response.header("x-amz-version-id"),
+        Some(version.as_str())
+    );
+    let a = exec_answers(
+        "p-marker-delete-unv",
+        world().serving_plan(),
+        None,
+        vec![signed("DELETE", "/own/k", &[])],
+    );
+    assert_eq!(
+        (a[0].response.status, a[0].stage),
+        (204, Stage::Served),
+        "PRESERVE an unversioned DELETE"
+    );
+    assert_eq!(a[0].response.header("x-amz-delete-marker"), None);
+    assert_eq!(a[0].response.header("x-amz-version-id"), None);
+
+    let mut marked = world().serving_delete_marker();
+    marked.versioning = Some(Versioning::Enabled);
+    let a = exec_answers(
+        "p-marker-get",
+        marked,
+        None,
+        vec![signed("GET", "/own/k", &[])],
+    );
+    assert_refused(&a[0], 404, "NoSuchKey", "the GET of a current marker");
+    assert_eq!(a[0].response.header("x-amz-delete-marker"), Some("true"));
+    for v in [Versioning::Enabled, Versioning::Suspended] {
+        let mut marked = world().serving_delete_marker();
+        marked.versioning = Some(v);
+        let (x, d) = one("p-marker-head", marked, signed("HEAD", "/own/k", &[]));
+        assert_eq!(
+            (x.response.status, x.head_only),
+            (404, true),
+            "the HEAD of a current marker ({v:?})"
+        );
+        assert_eq!(x.response.header("x-amz-delete-marker"), Some("true"));
+        assert!(x.response.body.is_empty() || x.head_only);
+        assert_eq!(d.calls(double::RESOLVE_READ), 1);
+    }
+    let (x, _) = one(
+        "p-marker-head-live",
+        versioned(Versioning::Enabled),
+        signed("HEAD", "/own/k", &[]),
+    );
+    assert_head_served(&x, "PRESERVE an Enabled bucket's live version");
+    assert_eq!(x.response.header("x-amz-delete-marker"), None);
+}
+
+/// S4.6 slice 2 (XO Q6): GetBucketVersioning renders the bucket's real state from the policy answer (field 7), and
+/// ListObjectVersions on a bucket that is not Unversioned is 501 until the provider lists versions (slice 3), never a
+/// listing of heads that hides noncurrent versions and markers.
+/// PRESERVE: `Enabled` and `Suspended` render their `Status`; an Unversioned bucket keeps the empty configuration and
+/// lists.
+/// DENY: ListObjectVersions of an Enabled or Suspended bucket is `501 NotImplemented` with no `ListObjects` call.
+#[test]
+fn get_bucket_versioning_reads_the_state_and_list_versions_fails_closed_on_a_versioned_bucket() {
+    use nv_stx_metadata::records::policy_state::Versioning;
+    let q = |query| {
+        signed_query_at(
+            "GET",
+            NAME,
+            "/own",
+            query,
+            &[("content-length", "0")],
+            OWNER_KEY,
+            SECRET,
+            0,
+        )
+    };
+    for (v, status) in [
+        (Versioning::Enabled, "Enabled"),
+        (Versioning::Suspended, "Suspended"),
+    ] {
+        let mut d = world();
+        d.versioning = Some(v);
+        let (x, _) = one("p-ver-state", d, q("versioning"));
+        assert_eq!((x.response.status, x.stage), (200, Stage::Served), "{v:?}");
+        let body = String::from_utf8(x.response.body.clone()).unwrap();
+        assert!(
+            body.contains(&format!("<Status>{status}</Status>")),
+            "{v:?}: {body}"
+        );
+        let mut d = world();
+        d.versioning = Some(v);
+        let (x, d) = one("p-ver-list", d, q("versions"));
+        assert_eq!(x.op, Some(S3OperationId::ListObjectVersions));
+        assert_refused(
+            &x,
+            501,
+            "NotImplemented",
+            "ListObjectVersions of a versioned bucket",
+        );
+        assert_eq!(d.calls(double::LIST_OBJECTS), 0, "{v:?}: no head scan");
+    }
+    let mut d = world();
+    d.versioning = Some(Versioning::Unversioned);
+    let (x, _) = one("p-ver-unv", d, q("versioning"));
+    assert_eq!(x.response.status, 200);
+    assert!(
+        !String::from_utf8(x.response.body.clone())
+            .unwrap()
+            .contains("<Status>"),
+        "PRESERVE Unversioned renders no Status"
+    );
 }
 
 /// The defect (warp's 1,000-key cleanup on the card, 7 November 2026): DeleteObjects ran every entry under the
@@ -7500,7 +7673,7 @@ fn delete_objects_of_1000_keys_deletes_every_key_each_under_its_own_budget() {
     let d = Arc::new(world().serving_plan());
     let deleted: Arc<std::sync::Mutex<Vec<Vec<u8>>>> = Arc::default();
     let (c, storage) = case("p-dobj-1000");
-    let sc = delete_script(&storage, &d, DELAY, Arc::clone(&deleted));
+    let sc = delete_script(&storage, &d, DELAY, Arc::clone(&deleted), None);
     let started = Instant::now();
     let (a, held, _) =
         crate::session::tests::with_exec_streams(&c, storage, sc, async move |client, peer| {

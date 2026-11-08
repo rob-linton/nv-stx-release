@@ -49,7 +49,7 @@ use nv_stx_metadata::records::credential::{
     CredentialKind as StoredKind, CredentialState as StoredState, S3CredentialBody,
 };
 use nv_stx_metadata::records::policy_state::{
-    AssembledBucket, BucketNameEntry, BucketRecord, PolicyDocument, S3CredentialById,
+    AssembledBucket, BucketNameEntry, BucketRecord, PolicyDocument, S3CredentialById, Versioning,
     assemble_bucket,
 };
 use nv_stx_metadata::records::principal_mirror::PrincipalMirror;
@@ -1378,13 +1378,16 @@ where
                 let read = read_guard(&mut snap, &scope, &k, stand_ins, stripe0).await?;
                 guards.push((k, read));
             }
-            let (bucket, bucket_policy, bucket_owner) = match (&req.bucket, name_key) {
-                (Some(name), Some(key)) => match read_bucket(&mut snap, &scope, name, key).await? {
-                    Some((a, p)) => (Some(a.context), Some(p), Some(a.owner)),
-                    None => (None, None, None),
-                },
-                _ => (None, None, None),
-            };
+            let (bucket, bucket_policy, bucket_owner, bucket_versioning) =
+                match (&req.bucket, name_key) {
+                    (Some(name), Some(key)) => {
+                        match read_bucket(&mut snap, &scope, name, key).await? {
+                            Some((a, p, v)) => (Some(a.context), Some(p), Some(a.owner), Some(v)),
+                            None => (None, None, None, None),
+                        }
+                    }
+                    _ => (None, None, None, None),
+                };
             let answer = PolicyStateAnswer {
                 guards,
                 bucket,
@@ -1396,6 +1399,7 @@ where
                 // the one view field read at the snapshot; the other eight are the stand-in's (OD-MD-36)
                 namespace_authority: authority
                     .view(PolicyGeneration::new(stripe0.get()).ok_or_else(malformed)?),
+                bucket_versioning,
             };
             // SEAM-03 INV-MD-34: the adapter checks its own answer; a refusal here is malformed stored state, for
             // example a guard record of a kind that exists by construction found absent
@@ -1910,7 +1914,7 @@ async fn read_bucket<P: PolicySnapshot>(
     scope: &NamespaceScope,
     name: &[u8],
     name_key: Vec<u8>,
-) -> Result<Option<(AssembledBucket, BucketPolicyState)>, MdError> {
+) -> Result<Option<(AssembledBucket, BucketPolicyState, Versioning)>, MdError> {
     // SEAM-03 INV-MD-05: a name of another namespace is simply not under this namespace's key; the same answer as none
     let Some(catalog) = read_record::<BucketNameEntry, _>(snap, name_key).await? else {
         return Ok(None);
@@ -1926,6 +1930,12 @@ async fn read_bucket<P: PolicySnapshot>(
         .await?
         .ok_or_else(malformed)?;
     let assembled = assemble_bucket(name, &catalog, &record)?;
+    // SEAM-03 INV-MD-38: (S4.6 slice 2, field 7) the record's stored versioning, from this same read; 0 or an unknown
+    // value is malformed state, never a default
+    let versioning = match Versioning::try_from(record.versioning) {
+        Ok(v @ (Versioning::Unversioned | Versioning::Enabled | Versioning::Suspended)) => v,
+        _ => return Err(malformed()),
+    };
     let stripe = read_record::<PolicyStripe, _>(
         snap,
         PolicyStripeKey {
@@ -1953,6 +1963,7 @@ async fn read_bucket<P: PolicySnapshot>(
             generation,
             document,
         },
+        versioning,
     )))
 }
 

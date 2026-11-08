@@ -931,6 +931,11 @@ pub struct CommittedOutcome {
     /// 16-byte `CommitId`.
     #[prost(bytes = "vec", tag = "4")]
     pub commit_id: Vec<u8>,
+    /// S4.6 slice 2: a key DELETE wrote a delete marker (S3 `x-amz-delete-marker: true`); `public_version_id` is
+    /// then the marker's own version (`null` or its ID), and `internal_generation` stays the generation the DELETE was
+    /// dispatched for. `false` otherwise, and on every other outcome.
+    #[prost(bool, tag = "5")]
+    pub delete_marker: bool,
 }
 
 /// A completed read.

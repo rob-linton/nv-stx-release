@@ -1,21 +1,92 @@
-//! S4.6 slice 1: which version-lifecycle provider (SEAM-16 `nv-stx.version-lifecycle.v1`) decides a PutBucketVersioning,
-//! and the mapping between its states and the `BucketRecord` field core stores.
+//! S4.6: which version-lifecycle provider (SEAM-16 `nv-stx.version-lifecycle.v1`) decides a bucket's versioning, the
+//! mapping between its states and the `BucketRecord` field core stores, and (slice 2) the adapter through which
+//! object-io's publication and DELETE ask it.
 //!
 //! Operator directive, 3 November 2026: S3-visible versioning is a SEAM-16 provider, never core. With no provider
-//! installed the write is `ERR_FEATURE_NOT_INSTALLED` (S3 501 NotImplemented); with one installed but unable to decide,
+//! installed a PutBucketVersioning is `ERR_FEATURE_NOT_INSTALLED` (S3 501 NotImplemented), and so is a PUT or DELETE
+//! in a bucket whose record holds Enabled or Suspended; with one installed but unable to decide,
 //! `ERR_PROVIDER_UNAVAILABLE` (503); never a successful configuration that does nothing.
 //!
-//! No build installs a provider until slice 2's publication coupling (SEAM-05 `destructive_gate`) lands: an Enabled
-//! bucket without it would refuse DELETE and multipart (object-io serves Unversioned buckets only). So
-//! [`installed`] is `None` in every build, and every PutBucketVersioning answers 501.
+//! The provider is static, in this process (SEAM-16 INV-EXT-17, XO ruling Q1): at most one per node, chosen at build
+//! time. Only the `provider-version-lifecycle` feature installs one (the reference provider), and no default, generic
+//! or dist build enables it.
 
 use nv_stx_errors::{NvStxError, err};
-use nv_stx_extension_api::version_lifecycle::{VersionLifecycleProvider, VersioningState};
+use nv_stx_extension_api::version_lifecycle::{
+    self as ext, VersionLifecycleProvider, VersioningState,
+};
 use nv_stx_metadata::records::policy_state::Versioning;
+use nv_stx_object_io::pipeline::versioning::{
+    DeleteDisposition, PublicVersion, PublishDisposition, Supersede, VersionPolicy,
+};
 
-/// The node's installed version-lifecycle provider: none in this slice (see the module note).
+/// object-io's view of the installed SEAM-16 provider: the same decisions, in object-io's own types (object-io keeps no
+/// edge to `nv-stx-extension-api`).
+pub(crate) struct Adapter(pub(crate) &'static dyn VersionLifecycleProvider);
+
+impl core::fmt::Debug for Adapter {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("versioning::Adapter")
+    }
+}
+
+fn version(v: ext::PublicVersion) -> PublicVersion {
+    match v {
+        ext::PublicVersion::Null => PublicVersion::Null,
+        ext::PublicVersion::Versioned => PublicVersion::Versioned,
+    }
+}
+
+impl VersionPolicy for Adapter {
+    fn on_publish(&self, state: Versioning) -> PublishDisposition {
+        let d = self.0.on_publish(state_of(state));
+        PublishDisposition {
+            version: version(d.version),
+            supersede: match d.supersede {
+                ext::Supersede::Previous => Supersede::Previous,
+                ext::Supersede::NullOnly => Supersede::NullOnly,
+                ext::Supersede::Nothing => Supersede::Nothing,
+            },
+        }
+    }
+    fn on_delete(&self, state: Versioning) -> DeleteDisposition {
+        match self.0.on_delete(state_of(state)) {
+            ext::DeleteDisposition::RemoveCurrent => DeleteDisposition::RemoveCurrent,
+            ext::DeleteDisposition::Marker(v) => DeleteDisposition::Marker(version(v)),
+        }
+    }
+    fn writes_attachment(&self) -> bool {
+        self.0.writes_attachment()
+    }
+    fn available(&self) -> bool {
+        self.0.available()
+    }
+}
+
+#[cfg(feature = "provider-version-lifecycle")]
+static INSTALLED: Adapter = Adapter(&nv_stx_version_lifecycle_reference::PROVIDER);
+
+/// The node's installed version-lifecycle provider: the reference provider under `provider-version-lifecycle`, none
+/// otherwise.
 pub(crate) fn installed() -> Option<&'static dyn VersionLifecycleProvider> {
-    None
+    policy().map(|a| a.0)
+}
+
+/// The installed provider as object-io asks it (`PublishRequest.versioning`, `DeleteRequest.versioning`).
+pub(crate) fn policy() -> Option<&'static Adapter> {
+    #[cfg(feature = "provider-version-lifecycle")]
+    {
+        Some(&INSTALLED)
+    }
+    #[cfg(not(feature = "provider-version-lifecycle"))]
+    {
+        None
+    }
+}
+
+/// [`policy`] as the trait object a request carries.
+pub(crate) fn object_policy() -> Option<&'static dyn VersionPolicy> {
+    policy().map(|a| a as &dyn VersionPolicy)
 }
 
 /// The provider that decides, or the refusal the client sees: none installed is `ERR_FEATURE_NOT_INSTALLED`, an
@@ -44,7 +115,8 @@ pub(crate) fn requested(document: &[u8]) -> Option<Versioning> {
     }
 }
 
-/// The provider's view of a stored state; `Unspecified` never reaches it (CP-019 refuses an unknown record state).
+/// The provider's view of a stored state; `Unspecified` never reaches it (CP-019 and object-io refuse an unknown
+/// record state first).
 pub(crate) fn state_of(v: Versioning) -> VersioningState {
     match v {
         Versioning::Enabled => VersioningState::Enabled,
@@ -69,15 +141,43 @@ mod tests {
         fn admit_change(&self, _: VersioningState, _: VersioningState) -> Result<(), NvStxError> {
             Ok(())
         }
+        fn on_publish(&self, _: VersioningState) -> ext::PublishDisposition {
+            ext::PublishDisposition {
+                version: ext::PublicVersion::Versioned,
+                supersede: ext::Supersede::NullOnly,
+            }
+        }
+        fn on_delete(&self, _: VersioningState) -> ext::DeleteDisposition {
+            ext::DeleteDisposition::Marker(ext::PublicVersion::Null)
+        }
+        fn writes_attachment(&self) -> bool {
+            false
+        }
     }
 
-    /// The default build (every build in slice 1) has no provider, and a versioning write is 501 NotImplemented.
+    /// A default build has no provider: a versioning write is 501 NotImplemented, and object-io is given none (so a
+    /// versioned record's PUT or DELETE is 501 there too).
+    #[cfg(not(feature = "provider-version-lifecycle"))]
     #[test]
     fn the_default_build_answers_501_not_installed() {
         assert!(installed().is_none());
+        assert!(object_policy().is_none());
         let e = decider(installed()).err().unwrap();
         assert_eq!(e.code(), err::ERR_FEATURE_NOT_INSTALLED);
         assert_eq!(to_s3(&e, S3Resource::Bucket).http, 501);
+    }
+
+    /// The feature build installs the reference provider, for the versioning write and for object-io alike.
+    #[cfg(feature = "provider-version-lifecycle")]
+    #[test]
+    fn the_feature_build_installs_the_reference_provider() {
+        assert!(decider(installed()).is_ok());
+        let p = object_policy().unwrap();
+        assert!(p.available() && !p.writes_attachment());
+        assert_eq!(
+            p.on_delete(Versioning::Enabled),
+            DeleteDisposition::Marker(PublicVersion::Versioned)
+        );
     }
 
     /// An installed provider that cannot decide is 503, never a default decision; an available one decides.
@@ -89,6 +189,27 @@ mod tests {
         assert_eq!(to_s3(&e, S3Resource::Bucket).http, 503);
         let up = Double { up: true };
         assert!(decider(Some(&up)).is_ok());
+    }
+
+    /// The adapter hands object-io the provider's decisions unchanged, availability included.
+    #[test]
+    fn the_adapter_maps_every_decision() {
+        static UP: Double = Double { up: true };
+        static DOWN: Double = Double { up: false };
+        let a = Adapter(&UP);
+        assert_eq!(
+            a.on_publish(Versioning::Enabled),
+            PublishDisposition {
+                version: PublicVersion::Versioned,
+                supersede: Supersede::NullOnly,
+            }
+        );
+        assert_eq!(
+            a.on_delete(Versioning::Suspended),
+            DeleteDisposition::Marker(PublicVersion::Null)
+        );
+        assert!(a.available() && !a.writes_attachment());
+        assert!(!Adapter(&DOWN).available());
     }
 
     #[test]

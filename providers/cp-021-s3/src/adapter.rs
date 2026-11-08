@@ -2263,6 +2263,22 @@ impl S3ProtocolAdapter for Cp021Adapter {
                     body: body.into_bytes(),
                 }
             }
+            // S4.6 slice 2: a versioned bucket's state, as the provider set it and the lb's policy read answered it
+            SuccessOutcome::GetBucketVersioningStatus { enabled } => {
+                let mut body = String::from(XML_DECL);
+                body.push_str("<VersioningConfiguration xmlns=\"");
+                body.push_str(S3_XMLNS);
+                body.push_str("\"><Status>");
+                body.push_str(if enabled { "Enabled" } else { "Suspended" });
+                body.push_str("</Status></VersioningConfiguration>");
+                headers.push(("Content-Type", "application/xml".to_owned()));
+                S3Response {
+                    status: 200,
+                    headers,
+                    meta_headers: Vec::new(),
+                    body: body.into_bytes(),
+                }
+            }
             // Per SEAM-07 §3.19, a key DELETE answers 204 with only the request id, whether or not the key existed
             SuccessOutcome::DeleteObject => S3Response {
                 status: 204,
@@ -2270,6 +2286,31 @@ impl S3ProtocolAdapter for Cp021Adapter {
                 meta_headers: Vec::new(),
                 body: Vec::new(),
             },
+            // S4.6 slice 2: a DELETE that wrote a delete marker names it; a value that cannot be a header is a fault, 500
+            // before any byte, never an empty or altered field
+            SuccessOutcome::DeleteMarker { version_id } => {
+                match header_value(version_id).filter(|v| !v.is_empty()) {
+                    Some(v) => {
+                        headers.push(("x-amz-delete-marker", "true".to_owned()));
+                        headers.push(("x-amz-version-id", v));
+                        S3Response {
+                            status: 204,
+                            headers,
+                            meta_headers: Vec::new(),
+                            body: Vec::new(),
+                        }
+                    }
+                    None => self.render_error(
+                        &S3Error::code(err::ERR_INTERNAL),
+                        ErrorTarget {
+                            head_only: false,
+                            op: Some(S3OperationId::DeleteObject),
+                            version_selected: false,
+                        },
+                        request_id,
+                    ),
+                }
+            }
             // Per SEAM-07 §3.16, the destination's ETag and time; a value that cannot be rendered is a fault, 500 before
             // any byte, never an empty or altered field
             SuccessOutcome::CopyObject {

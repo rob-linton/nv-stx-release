@@ -763,6 +763,7 @@ impl Case {
             staged_event_id: Some(nv_stx_types::id::OutboxEventId::from_bytes([0x24; 16]).unwrap()),
             committed_event_id: None,
             gate: None,
+            versioning: None,
         }
     }
 }

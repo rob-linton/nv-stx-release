@@ -1507,6 +1507,9 @@ pub struct PolicyStateAnswer {
     pub namespace_owner: Option<PrincipalId>,
     /// The endpoint namespace's authority view (0.25), required in every answer (wire field 6).
     pub namespace_authority: NamespaceAuthorityView,
+    /// `Some` exactly when `bucket` is (S4.6 slice 2, wire field 7, nv-stx5's approval): the answered bucket's stored
+    /// versioning state from the BucketRecord the read already holds, Unversioned, Enabled or Suspended only.
+    pub bucket_versioning: Option<crate::records::policy_state::Versioning>,
 }
 
 impl PolicyStateAnswer {
@@ -1591,6 +1594,21 @@ impl PolicyStateAnswer {
                 OP,
                 "bucket_owner is not present exactly with the bucket",
             ));
+        }
+        // SEAM-03 INV-MD-34: (S4.6 slice 2) the versioning state travels exactly with an answered bucket, and is a
+        // state a record may hold, never Unspecified
+        match (&self.bucket, self.bucket_versioning) {
+            (None, None) => {}
+            (Some(_), Some(v)) if v != crate::records::policy_state::Versioning::Unspecified => {}
+            (Some(_), Some(_)) => {
+                return Err(ShapeReject::shape(OP, "bucket_versioning is unspecified"));
+            }
+            _ => {
+                return Err(ShapeReject::shape(
+                    OP,
+                    "bucket_versioning is not present exactly with the bucket",
+                ));
+            }
         }
         let (bucket, policy) = match (&self.bucket, &self.bucket_policy) {
             (None, None) => return Ok(()),
