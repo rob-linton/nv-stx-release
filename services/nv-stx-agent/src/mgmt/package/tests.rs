@@ -4286,3 +4286,145 @@ fn an_upload_verifies_under_the_builtin_anchors() {
     assert_eq!(v["state"], "verified", "{v}");
     assert_eq!(v["verification"]["signature_status"], "verified");
 }
+
+/// WP-D1-03 (#1466 review M1; XO ruling (a), 8 November 2026): `start_core_update` gates on the staged record's
+/// eligibility and kind, journals the plan's `0x8041` record, and queues the updater's request only for an all-pass
+/// plan, naming that record's seq. DENY: an unserved digest, a non-core artifact, a development-verified core outside
+/// its epoch and the product's sourceless plan each queue nothing (the plan's refusal is journalled); a second start
+/// while one is in flight is refused. ALLOW: an eligible core with every check passing (a test double) is queued.
+#[test]
+fn a_core_update_queues_only_an_eligible_core_with_an_all_pass_plan() {
+    use crate::upgrade::start::tests::AllPass;
+    use crate::upgrade::start::{BOOTSTRAP_FROM_DIGEST, NoSources};
+    use nv_stx_config::core_update::CoreUpdateRequest;
+    use nv_stx_config::upgrade_record as urec;
+    const CORE_MANIFEST: &[u8] = br#"{"artifact_kind":"core","name":"nv-stx-core"}"#;
+    const PLUGIN_MANIFEST: &[u8] = br#"{"artifact_kind":"plugin","name":"p"}"#;
+    const DEV_MANIFEST: &[u8] = br#"{"artifact_kind":"core","name":"nv-stx-core-dev"}"#;
+    let core = ArtifactDigest(sha256(CORE_MANIFEST));
+    let plugin = ArtifactDigest(sha256(PLUGIN_MANIFEST));
+    let dev_core = ArtifactDigest(sha256(DEV_MANIFEST));
+    let d = tmp("core-update");
+    {
+        let h = host(&d.0, card_facts());
+        let p = h.packages.as_ref().unwrap();
+        let mut journal = p.journal.lock().unwrap();
+        for (digest, kind, mode, epoch) in [
+            (core, ArtifactKind::Core, Mode::Production, None),
+            (plugin, ArtifactKind::Plugin, Mode::Production, None),
+            (dev_core, ArtifactKind::Core, Mode::Development, Some(1)),
+        ] {
+            let rec = StagedArtifactRecord {
+                artifact: digest.0,
+                kind,
+                name: "nv-stx-fixture".to_owned(),
+                version: "0.3.0".to_owned(),
+                mode,
+                development_epoch: epoch,
+                signature_status: SignatureCode::Verified,
+                provenance_status: ProvenanceCode::Verified,
+                signers: Vec::new(),
+                builder: None,
+                trust_generation: 1,
+                trust_timestamp_sequence: None,
+                platform_match: vec![PlatformFact::Triple],
+                verified_at_journal_seq: 1,
+                verifier_version: VERIFIER_VERSION.to_owned(),
+                staged_state: StagedState::Staged,
+                upload_id: PackageUploadId::from_bytes([1; 16]).unwrap(),
+                owner: PrincipalId::from_bytes([2; 16]).unwrap(),
+                release_id: "fixture-0.3.0".to_owned(),
+            };
+            journal
+                .append_batch(&[(
+                    staged_rec::RECORD_TYPE,
+                    staged_rec::PAYLOAD_VERSION,
+                    staged_rec::encode(&rec).unwrap(),
+                )])
+                .unwrap();
+        }
+        drop(journal);
+        for (digest, m) in [
+            (core, CORE_MANIFEST),
+            (plugin, PLUGIN_MANIFEST),
+            (dev_core, DEV_MANIFEST),
+        ] {
+            let staged_dir = d.0.join("packages/staged");
+            fs::create_dir_all(staged_dir.join(digest.to_string()).join("bin")).unwrap();
+            staged_manifest::write(&staged_dir, &digest, m, "t").unwrap();
+        }
+    }
+    let h = host(&d.0, card_facts());
+    let p = h.packages.as_ref().unwrap();
+    let queue = d.0.join("queue");
+    fs::create_dir_all(&queue).unwrap();
+    let queued = || fs::read_dir(&queue).unwrap().count();
+    let upgrades = |p: &PackageHost| -> Vec<urec::CoreUpgradeRecord> {
+        p.journal
+            .lock()
+            .unwrap()
+            .frames()
+            .iter()
+            .filter(|f| f.record_type == urec::RECORD_TYPE)
+            .map(|f| urec::decode(&f.payload, f.payload_version).unwrap())
+            .collect()
+    };
+    // DENY: nothing journalled or queued before a plan exists
+    let unknown = ArtifactDigest([0xdd; 32]);
+    assert_eq!(
+        p.start_core_update(&unknown, &queue, &AllPass).unwrap_err(),
+        CoreUpdateRefusal::Code(err::ERR_CONCEALED_NOT_FOUND)
+    );
+    assert_eq!(
+        p.start_core_update(&plugin, &queue, &AllPass).unwrap_err(),
+        CoreUpdateRefusal::Code(err::ERR_FAILED_PREREQUISITE)
+    );
+    assert_eq!(
+        p.start_core_update(&dev_core, &queue, &AllPass)
+            .unwrap_err(),
+        CoreUpdateRefusal::Code(dep::DEP_DEV_ONLY_ARTIFACT)
+    );
+    assert!(upgrades(p).is_empty());
+    assert_eq!(queued(), 0);
+    // DENY: the product's sources fail the plan closed; the refusal is journalled, nothing is queued
+    let Err(CoreUpdateRefusal::Plan { code, upgrade_id }) =
+        p.start_core_update(&core, &queue, &NoSources)
+    else {
+        panic!("a sourceless plan must be refused");
+    };
+    assert_eq!(code, dep::DEP_NOT_READY);
+    let recs = upgrades(p);
+    assert_eq!(recs.len(), 1);
+    assert_eq!(recs[0].upgrade_id, upgrade_id);
+    assert_eq!(recs[0].state, urec::StateCode::FailedBeforeBoundary);
+    assert_eq!(recs[0].from_digest, BOOTSTRAP_FROM_DIGEST);
+    assert_eq!(queued(), 0);
+    // ALLOW: an eligible core with an all-pass plan is queued, naming its started record's seq and manifest
+    let s = p.start_core_update(&core, &queue, &AllPass).unwrap();
+    let recs = upgrades(p);
+    assert_eq!(recs.len(), 2);
+    assert_eq!(recs[1].state, urec::StateCode::Started);
+    assert_eq!(recs[1].upgrade_id, s.upgrade_id);
+    assert_eq!(queued(), 1);
+    let req = CoreUpdateRequest::parse(&fs::read(&s.request).unwrap()).unwrap();
+    assert_eq!(req.journal_seq, s.journal_seq);
+    assert_eq!(req.upgrade_id, s.upgrade_id);
+    assert_eq!(req.artifact, core);
+    assert_eq!(req.manifest, CORE_MANIFEST);
+    let started_seq = p
+        .journal
+        .lock()
+        .unwrap()
+        .frames()
+        .iter()
+        .rfind(|f| f.record_type == urec::RECORD_TYPE)
+        .unwrap()
+        .seq;
+    assert_eq!(started_seq, s.journal_seq);
+    // DENY: one upgrade at a time
+    assert_eq!(
+        p.start_core_update(&core, &queue, &AllPass).unwrap_err(),
+        CoreUpdateRefusal::Code(err::ERR_FAILED_PREREQUISITE)
+    );
+    assert_eq!(queued(), 1);
+}
