@@ -79,11 +79,18 @@ pub(crate) struct Values {
     #[serde(default)]
     bench_ack_before_publish: bool,
     /// Option (A) 1-sync ([`OBJECT_META_ONE_SYNC_KEY`]; XO, 9 November 2026): only a data-path build
-    /// (`bed-config-source`) accepts it (every other build: unknown key, exit 78); off by default. The start refuses it
-    /// on a multi-node bed (`exec::bench_ack::single_node_gate`).
+    /// (`bed-config-source`) accepts it (every other build: unknown key, exit 78); ON when absent (operator ruling q76,
+    /// 9 November 2026: default ON, single storage node only). The start still refuses it on a multi-node bed
+    /// (`exec::bench_ack::single_node_gate`), so a multi-node bed sets it to `false`.
     #[cfg(feature = "bed-config-source")]
-    #[serde(default)]
+    #[serde(default = "object_meta_one_sync_default")]
     object_meta_one_sync: bool,
+}
+
+/// Operator ruling q76 (9 November 2026): option (A)'s 1-sync form is on unless the values say `false`.
+#[cfg(feature = "bed-config-source")]
+fn object_meta_one_sync_default() -> bool {
+    true
 }
 
 /// The key of the bench ceiling switch (XO GO 8 November 2026).
@@ -449,7 +456,7 @@ pub(crate) struct StorageConfig {
     /// The bench ceiling switch ([`BENCH_ACK_KEY`]); the start refuses it without the environment marker.
     #[cfg(feature = "bench-ack-before-publish")]
     pub(crate) bench_ack_before_publish: bool,
-    /// Option (A)'s 1-sync form ([`OBJECT_META_ONE_SYNC_KEY`]); off by default.
+    /// Option (A)'s 1-sync form ([`OBJECT_META_ONE_SYNC_KEY`]); on by default (q76).
     #[cfg(feature = "bed-config-source")]
     pub(crate) object_meta_one_sync: bool,
     /// The effective-config generation.

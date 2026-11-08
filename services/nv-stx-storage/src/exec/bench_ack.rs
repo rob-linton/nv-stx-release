@@ -154,8 +154,9 @@ pub(crate) fn object_meta_gate(
 pub(crate) fn single_node_gate(one_sync: bool, holders: usize) -> Result<(), String> {
     if one_sync && holders > 1 {
         return Err(format!(
-            "`{}` is set but the bed source names {holders} storage nodes (holders[]): option (A)'s read barrier is \
-             per process, so it is refused on more than one storage node",
+            "`{}` is on (the default since q76) but the bed source names {holders} storage nodes (holders[]): option \
+             (A)'s read barrier is per process, so it is refused on more than one storage node; set `{}` to false",
+            crate::config::OBJECT_META_ONE_SYNC_KEY,
             crate::config::OBJECT_META_ONE_SYNC_KEY
         ));
     }

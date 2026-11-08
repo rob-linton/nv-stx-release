@@ -975,16 +975,33 @@ fn the_old_bench_object_meta_keys_are_unknown_keys_in_every_build() {
     assert!(parse_t(&file(values("no-ometa-ok"), ROLE)).is_ok());
 }
 
-/// Option (A): a data-path build takes `object_meta_one_sync` with no bench feature and no marker; absent is off.
+/// Option (A): a data-path build takes `object_meta_one_sync` with no bench feature and no marker. Operator ruling q76
+/// (9 November 2026): absent is ON; only an explicit `false` turns it off.
 #[cfg(feature = "bed-config-source")]
 #[test]
 fn the_data_path_build_takes_the_object_meta_one_sync_key() {
     let mut v = values("ometa");
     v[OBJECT_META_ONE_SYNC_KEY] = json!(true);
     assert!(parse_t(&file(v, ROLE)).expect("valid").object_meta_one_sync);
+    let mut off = values("ometa-off");
+    off[OBJECT_META_ONE_SYNC_KEY] = json!(false);
     assert!(
-        !parse_t(&file(values("ometa-absent"), ROLE))
+        !parse_t(&file(off, ROLE))
             .expect("valid")
             .object_meta_one_sync
     );
+}
+
+/// q76 default ON: values with no `object_meta_one_sync` key turn option (A) on, and that default is still refused on a
+/// multi-node bed (the single-node rule is kept), while a single node starts with it.
+#[cfg(feature = "bed-config-source")]
+#[test]
+fn q76_absent_key_is_on_and_a_multi_node_bed_still_refuses_it() {
+    let on = parse_t(&file(values("ometa-absent"), ROLE))
+        .expect("valid")
+        .object_meta_one_sync;
+    assert!(on, "q76: absent is on");
+    let e = crate::exec::bench_ack::single_node_gate(on, 2).expect_err("multi-node refused");
+    assert!(e.contains("set `object_meta_one_sync` to false"), "{e}");
+    assert!(crate::exec::bench_ack::single_node_gate(on, 1).is_ok());
 }
