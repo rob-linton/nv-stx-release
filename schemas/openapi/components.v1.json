@@ -118,6 +118,47 @@
         "type": "object",
         "description": "SEAM-19 §3.23 FootprintReport v1; the record's schema is schemas/telemetry/footprint-report.v1.schema.json (each measured field SEAM-17 §3.11.1 Measured<T>, never 0 for a failed read)"
       },
+      "NodeConfigView": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "GET /v1/system/config (SEAM-17 §3.22; S5c view v1): nv-stx-mgmt-api `config::NodeConfigView`. generation is the applied desired document's ConfigGeneration as a canonical decimal string, \"0\" while none has been applied; desired is always present and null in v1 (no document applied; the typed document arrives with apply); development is the projection /v1/readiness carries; verification_policy is the policy the package verifier runs under (SEAM-17 §3.11); footprint is exactly the body GET /v1/system/footprint answers. sections[] and provider_view[] are not sent in v1",
+        "required": ["node_id", "authority_scope", "generation", "desired", "development", "verification_policy", "footprint"],
+        "properties": {
+          "node_id": { "type": "string", "pattern": "^nd_[0-9a-hjkmnp-tv-z]{26}$" },
+          "authority_scope": { "type": "string", "enum": ["node"] },
+          "generation": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" },
+          "desired": { "type": "null" },
+          "development": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["mode", "development_epoch"],
+            "properties": {
+              "mode": { "type": "string" },
+              "development_epoch": { "type": "string", "pattern": "^[1-9][0-9]*$" }
+            }
+          },
+          "verification_policy": {
+            "oneOf": [
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["mode"],
+                "properties": { "mode": { "type": "string", "enum": ["production_signed"] } }
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["mode", "development_epoch"],
+                "properties": {
+                  "mode": { "type": "string", "enum": ["development_unsigned_allowed"] },
+                  "development_epoch": { "type": "string", "pattern": "^[1-9][0-9]*$" }
+                }
+              }
+            ]
+          },
+          "footprint": { "$ref": "#/components/schemas/FootprintReport" }
+        }
+      },
       "NodeView": {
         "type": "object",
         "additionalProperties": false,

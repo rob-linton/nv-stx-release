@@ -781,6 +781,7 @@ fn cli_calls_resolve_to_their_operations() {
             }),
         ),
         ("system health show", get(Command::SystemHealthShow)),
+        ("config show", get(Command::ConfigShow)),
         ("trust show", get(Command::TrustShow)),
         ("trust update", client.trust_update_head(7, key, 2).unwrap()),
         ("operations list", get(Command::OperationsList)),
@@ -1146,6 +1147,90 @@ fn node_topology_show_runs_readiness_then_the_item() {
 /// serves for it (`REFUSED_ITEM` in its `mgmt/session/tests.rs`, #1310 MED-3); an unreadable record; an event of an
 /// unregistered kind with no representable time; and a next cursor.
 const AUDIT: &str = r#"{"node_id":"nd_00000000000000000000000001","authority_scope":"node","items":[{"position":"7","event_id":"au_00000000000000000000000001","kind":"mgt.session.created","kind_code":458756,"occurred_at":"2025-11-06T03:33:20.123Z","action":8,"outcome":{"result":"succeeded","code":null},"actor":{"form":"principal","principal_id":"pr_00000000000000000000000002","session_id":"cr_00000000000000000000000003"},"target":{"kind":"node_session","id":"cr_00000000000000000000000003"},"source":{"service":"agent","node_id":"nd_00000000000000000000000001"},"request_id":null,"operation_id":null,"reason":null,"mode":{"mode":"production","development_epoch":null},"claim_class":"runtime_observed","sealed":false,"verified":false,"details_omitted":false},{"position":"8","event_id":"au_2tb9d5mpjtb9d5mpjtb9d5mpjt","kind":"mgt.session.login_failed","kind_code":458758,"occurred_at":"2025-11-06T03:33:20.123Z","action":8,"outcome":{"result":"denied","code":"AUZ_LOGIN_FAILED"},"actor":{"form":"anonymous"},"target":{"kind":"node","id":null},"source":{"service":"agent","node_id":"nd_2000000000000000000000001q"},"request_id":null,"operation_id":null,"reason":null,"mode":{"mode":"production","development_epoch":null},"claim_class":"runtime_observed","sealed":false,"verified":false,"details_omitted":true},{"position":"9","unreadable":true},{"position":"12","event_id":"au_00000000000000000000000004","kind":null,"kind_code":2147418113,"occurred_at":null,"action":0,"outcome":{"result":"denied","code":"AUZ_LOGIN_FAILED"},"actor":{"form":"anonymous"},"target":{"kind":"node","id":null},"source":{"service":null,"node_id":null},"request_id":null,"operation_id":null,"reason":null,"mode":{"mode":"unspecified","development_epoch":null},"claim_class":"unspecified","sealed":false,"verified":false,"details_omitted":true}],"next_cursor":"0100000000000000","truncated_before":null,"independent_copy":"none"}"#;
+
+/// `config show` (S5c-R5) parses with no operand or option, targets `GET /v1/system/config`, and renders the pinned
+/// key/value table followed by the footprint; the view is decoded strictly, so a body that is not exactly view v1 is
+/// no table (the raw body is printed instead).
+#[test]
+fn the_config_verb_parses_and_renders_its_table() {
+    let g = ["--endpoint", "https://h:1", "--ca-file", "/c"];
+    let parse = |words: &[&str]| parse_argv(&[&g[..], words].concat()).map(|r| r.command);
+    assert_eq!(parse(&["config", "show"]), Ok(Command::ConfigShow));
+    assert!(parse(&["config", "show", "x"]).is_err());
+    assert!(parse(&["config", "show", "--page-size", "1"]).is_err());
+    assert_eq!(
+        get_target(&Command::ConfigShow).as_deref(),
+        Some("/v1/system/config")
+    );
+    assert_eq!(
+        config_table(CONFIG.as_bytes()).unwrap(),
+        "NODE          nd_0000000000000000000000000r\n\
+         GENERATION    0\n\
+         DESIRED       none\n\
+         DEVELOPMENT   production (epoch 1)\n\
+         VERIFICATION  production_signed\n\
+         {\"schema\":\"footprint-report.v1\"}\n"
+    );
+    let dev = CONFIG.replacen(
+        r#"{"mode":"production_signed"}"#,
+        r#"{"mode":"development_unsigned_allowed","development_epoch":"4"}"#,
+        1,
+    );
+    assert_ne!(dev, CONFIG);
+    let t = config_table(dev.as_bytes()).unwrap();
+    assert!(
+        t.contains("VERIFICATION  development_unsigned_allowed\n"),
+        "{t}"
+    );
+    // strict: an unknown member, a non-null desired or a non-canonical generation is not the view
+    for bad in [
+        CONFIG.replacen(r#""generation""#, r#""x":1,"generation""#, 1),
+        CONFIG.replacen(r#""desired":null"#, r#""desired":{}"#, 1),
+        CONFIG.replacen(r#""generation":"0""#, r#""generation":"00""#, 1),
+    ] {
+        assert_ne!(bad, CONFIG);
+        assert_eq!(config_table(bad.as_bytes()), None, "{bad}");
+    }
+}
+
+/// The v1 `GET /v1/system/config` body the double serves (S5c).
+const CONFIG: &str = r#"{"node_id":"nd_0000000000000000000000000r","authority_scope":"node","generation":"0","desired":null,"development":{"mode":"production","development_epoch":"1"},"verification_policy":{"mode":"production_signed"},"footprint":{"schema":"footprint-report.v1"}}"#;
+
+/// `config show` end to end against the serving double: one `GET /v1/system/config`; the table is the pinned
+/// rendering, `--output json` prints the body byte-equal, and a 401 prints the raw problem and exits 3.
+#[test]
+fn config_show_runs_against_the_double() {
+    let (code, out, lines) = run_seq(
+        Command::ConfigShow,
+        Output::Table,
+        vec![(200, CONFIG.to_owned())],
+        "config-table",
+    );
+    assert_eq!(code, 0);
+    assert_eq!(lines, vec!["GET /v1/system/config HTTP/1.1".to_owned()]);
+    assert_eq!(
+        String::from_utf8(out).unwrap(),
+        config_table(CONFIG.as_bytes()).unwrap()
+    );
+
+    let (code, out, lines) = run_seq(
+        Command::ConfigShow,
+        Output::Json,
+        vec![(200, CONFIG.to_owned())],
+        "config-json",
+    );
+    assert_eq!((code, lines.len()), (0, 1));
+    assert_eq!(out, CONFIG.as_bytes(), "json is the body unchanged");
+
+    let (code, out, lines) = run_seq(
+        Command::ConfigShow,
+        Output::Table,
+        vec![(401, PROBLEM.to_owned())],
+        "config-401",
+    );
+    assert_eq!((code, lines.len()), (3, 1));
+    assert_eq!(out, format!("{PROBLEM}\n").into_bytes());
+}
 
 /// `system audit list [--page-size <n>] [--cursor <cursor>]` (S6m-R8) parses, its options belong to it only, values
 /// that could reshape the query are usage errors, and the table is POSITION OCCURRED KIND ACTION OUTCOME ACTOR with

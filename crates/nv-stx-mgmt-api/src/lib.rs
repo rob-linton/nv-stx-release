@@ -13,6 +13,8 @@
 /// The node's audit events (SEAM-17 §3.12 Evidence row; SEAM-18 §3.10): `GET /v1/system/audit`.
 pub mod audit;
 pub mod auth;
+/// The node's configuration state (SEAM-17 §3.22): `GET /v1/system/config`.
+pub mod config;
 pub mod console;
 #[cfg(feature = "dev")]
 pub mod dev;
