@@ -10,12 +10,13 @@
 //! |---|---|---|
 //! | `--version` | the build report `xtask dist` relies on | 0 |
 //! | `prepare` | SEAM-19 §3.6 "`prepare` rules" | 0, 70 (transient) or 78 (refused) |
-//! | `drain-queue --queue /run/nv-stx/helper/queue` | SEAM-19 §3.6 queue protocol, verb `unit_control` (`unit_control.rs`) | 0, 70 (transient) or 78 (refused) |
+//! | `drain-queue --queue /run/nv-stx/helper/queue` | SEAM-19 §3.6 queue protocol, verb `unit_control` (`unit_control.rs`) and the development-only debugger verbs (`debugger.rs`) | 0, 70 (transient) or 78 (refused) |
 //! | `core-update --queue <p>` | not implemented on this branch | 69 |
 //! | anything else, including no argument, `prepare <anything>` or another queue path | usage | 64 |
 #![forbid(unsafe_code)]
 
 mod accounts;
+mod debugger;
 mod fsview;
 mod prepare;
 mod queue;
