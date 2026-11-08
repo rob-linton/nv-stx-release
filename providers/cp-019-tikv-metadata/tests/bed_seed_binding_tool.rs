@@ -23,13 +23,18 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use nv_stx_cp_019_tikv_metadata::bed_source::{
-    BindingChange, BindingChangeOutcome, BindingSeed, BindingSeedOutcome, BucketSeed,
+    BindingChange, BindingChangeOutcome, BindingEvent, BindingSeed, BindingSeedOutcome, BucketSeed,
     BucketSeedOutcome, NamespaceStripes, PolicyStripes, change_binding_in, seed_binding_in,
     seed_bucket_in, seed_credential_in,
 };
-use nv_stx_metadata::authority::{NamespaceKey, PluginBindingKey};
+use nv_stx_metadata::authority::{
+    NamespaceKey, OutboxEventKey, OutboxPartitionHeadKey, PluginBindingKey,
+};
+use nv_stx_metadata::outbox::EventClass;
+use nv_stx_metadata::records::outbox::{OutboxEvent, OutboxPartitionHead, event_type};
 use nv_stx_metadata::records::plugin_binding::{
-    BindingSetHead, DesiredState, DisableMode, EffectiveState, HookMode, PluginBinding,
+    BindingChanged, BindingSetHead, DesiredState, DisableMode, EffectiveState, HookMode,
+    PluginBinding,
 };
 use nv_stx_types::NamespaceScope;
 use nv_stx_types::id::{
@@ -86,6 +91,8 @@ fn seed_bucket(store: &mut Stored) {
 struct Recording {
     calls: AtomicUsize,
     seeds: Mutex<Vec<BindingSeed>>,
+    /// The events of the committed writes, in commit order.
+    events: Mutex<Vec<BindingEvent>>,
     store: Mutex<Stored>,
 }
 
@@ -104,15 +111,21 @@ impl Recording {
 }
 
 impl seed::BindingWriter for Recording {
-    fn create(&self, _a: &seed::Args, s: &BindingSeed) -> Result<BindingSeedOutcome, String> {
+    fn create(
+        &self,
+        _a: &seed::Args,
+        s: &BindingSeed,
+        event: BindingEvent,
+    ) -> Result<BindingSeedOutcome, String> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         self.seeds.lock().unwrap().push(s.clone());
         let mut store = self.store.lock().unwrap();
         let mut t = MemTxn::new(&mut store);
-        let out = block_on(seed_binding_in(&mut t, s))
+        let out = block_on(seed_binding_in(&mut t, s, event))
             .map_err(|e| format!("the store refused: {:?}", e.code()))?;
         if out == BindingSeedOutcome::Written {
             t.commit();
+            self.events.lock().unwrap().push(event);
         }
         Ok(out)
     }
@@ -121,19 +134,58 @@ impl seed::BindingWriter for Recording {
         a: &seed::Args,
         binding: BindingId,
         change: BindingChange,
+        event: BindingEvent,
     ) -> Result<BindingChangeOutcome, String> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         let mut store = self.store.lock().unwrap();
         let mut t = MemTxn::new(&mut store);
         let out = block_on(change_binding_in(
-            &mut t, &a.scope, a.bucket, binding, change,
+            &mut t, &a.scope, a.bucket, binding, change, event,
         ))
         .map_err(|e| format!("the store refused: {:?}", e.code()))?;
         if matches!(out, BindingChangeOutcome::Changed { .. }) {
             t.commit();
+            self.events.lock().unwrap().push(event);
         }
         Ok(out)
     }
+}
+
+/// The committed `binding.changed` events of partition 0, in commit order, each read at the key its recorded event ID
+/// and order name: `(event row, its payload)`. Also checks the partition head names the last one.
+fn binding_events(rec: &Recording) -> Vec<(OutboxEvent, BindingChanged)> {
+    let store = rec.snapshot();
+    let events = rec.events.lock().unwrap().clone();
+    let out: Vec<_> = events
+        .iter()
+        .enumerate()
+        .map(|(i, e)| {
+            let k = OutboxEventKey {
+                partition: 0,
+                commit_order: i as u64 + 1,
+                event: e.id,
+            }
+            .encode_in(&scope())
+            .unwrap();
+            let row: OutboxEvent = decode(&k, &store[&k]);
+            assert_eq!(row.id, e.id.as_bytes().to_vec());
+            assert_eq!(row.time_ns, e.time_ns);
+            let data = BindingChanged::decode(&row.data).unwrap();
+            (row, data)
+        })
+        .collect();
+    let hk = OutboxPartitionHeadKey { partition: 0 }
+        .encode_in(&scope())
+        .unwrap();
+    if let Some(last) = events.last() {
+        let head: OutboxPartitionHead = decode(&hk, &store[&hk]);
+        assert_eq!(head.next_order, events.len() as u64 + 1);
+        assert_eq!(head.last_event_id, last.id.as_bytes().to_vec());
+        assert_eq!(revision_at(&store, &hk), events.len() as u64);
+    } else {
+        assert!(!store.contains_key(&hk), "an event head with no event");
+    }
+    out
 }
 
 struct Inputs {
@@ -290,8 +342,14 @@ fn a_seeded_bucket_gets_its_first_binding_and_a_second_run_writes_nothing() {
         serde_json::json!(["put.admit", "object.committed"])
     );
     let store = rec.snapshot();
-    // exactly the binding and its head row
-    assert_eq!(store.len(), before + 2);
+    // exactly the binding, its head row, its binding.changed event and the outbox partition head
+    assert_eq!(store.len(), before + 4);
+    let events = binding_events(&rec);
+    assert_eq!(events.len(), 1);
+    assert_eq!(
+        r["event"],
+        rec.events.lock().unwrap()[0].id.to_text().as_str()
+    );
     let (b, h) = stored(&store, r["binding"].as_str().unwrap());
     assert_eq!(h.binding_set_generation, 1);
     assert_eq!(b.generation, 1);
@@ -368,16 +426,21 @@ fn head_generation(store: &Stored) -> u64 {
     decode::<BindingSetHead>(&k, &store[&k]).binding_set_generation
 }
 
-/// The head row's stored §3.5 `record_revision`.
+/// The stored §3.5 `record_revision` of the value at `k`.
+fn revision_at(store: &Stored, k: &[u8]) -> u64 {
+    let (kh, _) = nv_stx_metadata::families::validate_key(k).unwrap();
+    nv_stx_metadata::value::decode_value(&kh, &store[k], &[])
+        .unwrap()
+        .header
+        .record_revision
+}
+
+/// The binding-set head row's stored §3.5 `record_revision`.
 fn head_revision(store: &Stored) -> u64 {
     let k = PluginBindingKey::head(bucket())
         .encode_in(&scope())
         .unwrap();
-    let (kh, _) = nv_stx_metadata::families::validate_key(&k).unwrap();
-    nv_stx_metadata::value::decode_value(&kh, &store[&k], &[])
-        .unwrap()
-        .header
-        .record_revision
+    revision_at(store, &k)
 }
 
 /// `verb` with the common flags of a valid run (no `--release-digest`) and `extra`.
@@ -409,7 +472,15 @@ fn disable_and_enable_replace_the_binding_s_row_and_advance_the_head() {
     assert_eq!(r["binding_generation"], 2);
     assert_eq!(r["binding_set_generation"], 2);
     let s = rec.snapshot();
-    assert_eq!(s.len(), created.len(), "one live row per binding");
+    assert_eq!(
+        s.len(),
+        created.len() + 1,
+        "one live row per binding, plus the change's event"
+    );
+    assert_eq!(
+        r["event"],
+        rec.events.lock().unwrap()[1].id.to_text().as_str()
+    );
     assert!(
         row_at(&s, &id, 1).is_none(),
         "the old generation is still stored"
@@ -429,6 +500,7 @@ fn disable_and_enable_replace_the_binding_s_row_and_advance_the_head() {
     let (code, out, err) = change("disable", &[("--disable-mode", "drain")]);
     assert_eq!(code, seed::EXIT_WRITTEN, "{err}");
     assert_eq!(report(&out)["changed"], false);
+    assert!(report(&out)["event"].is_null());
     assert_eq!(rec.snapshot(), s, "an unchanged run wrote");
     // another disable mode is a change
     let (code, _, err) = change("disable", &[("--disable-mode", "cancel")]);
@@ -447,7 +519,35 @@ fn disable_and_enable_replace_the_binding_s_row_and_advance_the_head() {
     assert!(b.subscription(1).unwrap().required);
     assert_eq!(head_generation(&s), 4);
     assert_eq!(head_revision(&s), 4);
-    assert_eq!(s.len(), created.len());
+    assert_eq!(s.len(), created.len() + 3);
+    // every write emitted one binding.changed event, in order, naming the state it wrote
+    let id: BindingId = id.parse().unwrap();
+    let want = [
+        (1, DesiredState::Enabled, DisableMode::Unspecified),
+        (2, DesiredState::Disabled, DisableMode::Drain),
+        (3, DesiredState::Disabled, DisableMode::Cancel),
+        (4, DesiredState::Enabled, DisableMode::Unspecified),
+    ];
+    let events = binding_events(&rec);
+    assert_eq!(events.len(), want.len());
+    for ((row, data), (generation, desired, disable_mode)) in events.iter().zip(want) {
+        assert_eq!(row.r#type, event_type(EventClass::BindingChanged));
+        assert_eq!(row.partition, 0);
+        assert!(row.commit_id.is_empty());
+        // the namespace's policy generation (the credential seed's stripes, generation 1)
+        assert_eq!(row.policy_generation, 1);
+        assert_eq!(
+            *data,
+            BindingChanged {
+                bucket: bucket(),
+                binding: id,
+                binding_generation: generation,
+                binding_set_generation: generation,
+                desired,
+                disable_mode,
+            }
+        );
+    }
 }
 
 #[test]

@@ -36,8 +36,8 @@ use std::time::Duration;
 
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use nv_stx_cp_019_tikv_metadata::bed_source::{
-    BindingChange, BindingChangeOutcome, BindingSeed, BindingSeedOutcome, DevTrustDomain,
-    change_binding, read_private_file, seed_binding,
+    BindingChange, BindingChangeOutcome, BindingEvent, BindingSeed, BindingSeedOutcome,
+    DevTrustDomain, change_binding, read_private_file, seed_binding,
 };
 use nv_stx_cp_019_tikv_metadata::client::{
     MetaCaBundle, MetaLink, MetaTls, install_crypto_provider, link_config,
@@ -47,7 +47,7 @@ use nv_stx_metadata::records::plugin_binding::{
     DisableMode, HookMode, MAX_DEADLINE_MS, Subscription,
 };
 use nv_stx_types::NamespaceScope;
-use nv_stx_types::id::{BindingId, BucketId, InstallationId, NamespaceId, TenantId};
+use nv_stx_types::id::{BindingId, BucketId, InstallationId, NamespaceId, OutboxEventId, TenantId};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, UnixTime};
 
@@ -340,6 +340,21 @@ fn mint16(rng: &SystemRandom) -> Result<[u8; 16], String> {
     }
 }
 
+/// The `binding.changed` event this run's write emits: a drawn ID and the wall time.
+fn draw_event(rng: &SystemRandom) -> Result<BindingEvent, String> {
+    // the event's advisory time (ordering uses commit_order): the host clock, bed-only, as bed-seed-bucket's stamp
+    #[allow(clippy::disallowed_methods)]
+    let time_ns = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_nanos()).ok())
+        .ok_or("the host clock is before 1970 or past 2262")?;
+    Ok(BindingEvent {
+        id: OutboxEventId::from_bytes(mint16(rng)?).map_err(|_| "event ID")?,
+        time_ns,
+    })
+}
+
 fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
@@ -351,7 +366,12 @@ pub(crate) trait BindingWriter {
     ///
     /// # Errors
     /// A message naming the class of the store's refusal, never a value.
-    fn create(&self, a: &Args, seed: &BindingSeed) -> Result<BindingSeedOutcome, String>;
+    fn create(
+        &self,
+        a: &Args,
+        seed: &BindingSeed,
+        event: BindingEvent,
+    ) -> Result<BindingSeedOutcome, String>;
     /// Runs `bed_source::change_binding`'s transaction; only a `Changed` outcome writes anything.
     ///
     /// # Errors
@@ -361,6 +381,7 @@ pub(crate) trait BindingWriter {
         a: &Args,
         binding: BindingId,
         change: BindingChange,
+        event: BindingEvent,
     ) -> Result<BindingChangeOutcome, String>;
 }
 
@@ -415,17 +436,23 @@ impl TikvWriter {
 }
 
 impl BindingWriter for TikvWriter {
-    fn create(&self, a: &Args, seed: &BindingSeed) -> Result<BindingSeedOutcome, String> {
-        Self::with_client(a, async |c| seed_binding(c, seed).await)
+    fn create(
+        &self,
+        a: &Args,
+        seed: &BindingSeed,
+        event: BindingEvent,
+    ) -> Result<BindingSeedOutcome, String> {
+        Self::with_client(a, async |c| seed_binding(c, seed, event).await)
     }
     fn change(
         &self,
         a: &Args,
         binding: BindingId,
         change: BindingChange,
+        event: BindingEvent,
     ) -> Result<BindingChangeOutcome, String> {
         Self::with_client(a, async |c| {
-            change_binding(c, &a.scope, a.bucket, binding, change).await
+            change_binding(c, &a.scope, a.bucket, binding, change, event).await
         })
     }
 }
@@ -495,7 +522,8 @@ fn seed(a: &Args, writer: &dyn BindingWriter) -> Result<String, String> {
             subscriptions,
         ),
         Op::Change { binding, change } => {
-            let out = writer.change(a, *binding, *change)?;
+            let event = draw_event(&SystemRandom::new())?;
+            let out = writer.change(a, *binding, *change, event)?;
             let (generation, set_generation, changed) = match out {
                 BindingChangeOutcome::Changed {
                     generation,
@@ -518,6 +546,8 @@ fn seed(a: &Args, writer: &dyn BindingWriter) -> Result<String, String> {
                 "changed": changed,
                 "binding_generation": generation,
                 "binding_set_generation": set_generation,
+                // the binding.changed event written with the change; none when nothing changed
+                "event": changed.then(|| event.id.to_text()),
                 "trust_domain": domain.as_str(),
             })
             .to_string())
@@ -544,8 +574,9 @@ fn create(
         schema_digest,
         subscriptions: subscriptions.to_vec(),
     };
+    let event = draw_event(&rng)?;
     // 5. TiKV
-    match writer.create(a, &s)? {
+    match writer.create(a, &s, event)? {
         BindingSeedOutcome::Written => {}
         BindingSeedOutcome::AlreadyBound => {
             return Err(
@@ -580,6 +611,7 @@ fn create(
         "installation": s.installation.to_text(),
         "binding_generation": 1,
         "binding_set_generation": 1,
+        "event": event.id.to_text(),
         "release_digest": hex(&release_digest),
         "hooks": hooks,
         "trust_domain": domain,
