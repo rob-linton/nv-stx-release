@@ -1307,6 +1307,60 @@ fn an_abandoned_stream_runs_on_end_at_storages_terminal_frame_and_drops_it_if_no
     );
 }
 
+/// #42 fix (c) (XO ruling, 8 November 2026): a declined relay GET ends the lb's half at `Accepted` (an EVENT with
+/// END_STREAM, queued) while storage's half is still open, and keeps its slots to storage's terminal frame:
+/// - ALLOW: storage receives that end of the lb's half, and a GET aborted after it still takes MED-1's path: the drain
+///   runs `on_end` (the slots back to the pool) at storage's terminal RESPONSE.
+/// - DENY: `on_end` has not run while storage's half is open, though the lb's half has ended (the script holds its
+///   answer until the test has looked).
+#[test]
+fn an_early_end_of_the_lbs_half_still_returns_the_slots_only_at_storages_terminal_frame() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let ran = Arc::new(AtomicBool::new(false));
+    let (c, storage) = case("early-end");
+    let (release, held_answer) = std::sync::mpsc::channel();
+    let mut script = Script::meta(
+        &storage,
+        vec![Answer::Golden("meta-response-credential-answer")],
+    );
+    script.release = Some(held_answer);
+    let ((before, after), _, r) =
+        with_streams(&c, storage, script, async |client: streams::Client| {
+            let mut s = client.open(lookup_envelope(1), false).await.expect("open");
+            // the declined GET's end of the lb's half, as `read_stream` queues it at `Accepted`
+            let sent = s
+                .queue_event(Zeroizing::new(vec![0xD0, 0x01]), true)
+                .await
+                .expect("queued");
+            sent.sent().await.expect("sent");
+            let r = Arc::clone(&ran);
+            s.abandon_then(Zeroizing::new(vec![0x08, 0x01]), move || {
+                r.store(true, Ordering::SeqCst)
+            });
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let before = ran.load(Ordering::SeqCst);
+            release.send(()).expect("release the answer");
+            for _ in 0..400 {
+                if ran.load(Ordering::SeqCst) {
+                    return (before, true);
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            (before, false)
+        });
+    assert!(
+        !before,
+        "DENY: the slots stay the stream's while storage's half is open"
+    );
+    assert!(after, "ALLOW: on_end ran at storage's terminal RESPONSE");
+    assert_eq!(
+        r.lb_events,
+        vec![(vec![0xD0, 0x01], true)],
+        "storage received the lb's early end of its half"
+    );
+}
+
 /// (SEAM-08 0.14 revision 2, §3.28 "Frame budget") A structurally valid PUT `Dispatch` envelope: SEAM-08's golden
 /// `dispatch-guards-32-max-bytes` case (`tools/fixture-ref/nvrpc_exec.py`, an oracle the lb's code did not write),
 /// decoded and re-encoded with nv-stx-rpc's prost mirror, with `op` at its 16,384-byte SEAM-07 carriage bound (the
