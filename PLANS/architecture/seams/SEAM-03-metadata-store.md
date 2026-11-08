@@ -1135,10 +1135,15 @@ is the §3.5 header's owner stamp, never a body field (INV-MD-05).
 - **R22** (WP-D1-07 task 3; lane nv-stx6's text, SEAM-16 owner; [PROPOSED]) PluginBinding `0x80` body v1, `PluginBinding`
   (`0x0318`, `plugin-binding.v1.proto`; semantics SEAM-16 §3.8 and §3.7.3). It is one binding generation. Every
   failure below is `MD_VALUE_MALFORMED`, never a default.
-  - **Identity.** `binding_id` (R1) and `generation` (≥ 1) equal the key's. `bucket_id` equals the key's `scope_id`,
-    and is absent exactly when the key's `scope_id` is all-zero, a namespace-level binding (§3.4.2). The check runs on
-    write and read through `Record::self_key`, as R9. A key with an all-zero `binding_id` is the R23 head row, never a
-    binding.
+  - **Identity.** `binding_id` (R1) and `generation` (≥ 1) equal the key's. `bucket_id` (R1) equals the key's
+    `scope_id`. The check runs on write and read through `Record::self_key`, as R9. A key with an all-zero
+    `binding_id` is the R23 head row, never a binding.
+  - **Bucket scope only in v1** (pilot review MED-4; XO ruling of 8 November 2026). `bucket_id` is required. A
+    namespace-level binding, or a namespace head row (an all-zero `scope_id`), is refused on write and read with
+    `MD_VALUE_MALFORMED`. The reason is that a bucket's plan cache key, W1 pin, G5 guard and recorded
+    `binding_set_generation` each carry one value, the bucket's, so a namespace-level binding could change a bucket's
+    plan without moving them. It stays refused until the namespace scope's generation is defined. The §3.4.2
+    zero-when-absent `scope_id` row is kept for that version.
   - **Pins.** `installation_id` (R1, `InstallationId` `0x0042`) and `installation_generation` (≥ 1); `release_digest`
     and `schema_digest` exactly 32 bytes each.
   - **States.** `desired_state` 1 `Enabled`, 2 `Disabled`. `disable_mode` 1 `Drain`, 2 `Cancel`, present exactly with
@@ -1155,9 +1160,9 @@ is the §3.5 header's owner stamp, never a body field (INV-MD-05).
   - **Order.** `order` ≥ 1.
   - **Reserved.** Fields 14 (the SEAM-16 INV-EXT-75 extensions) and 15-31 (the other §3.8 fields) are reserved and
     refused in v1 (R4). Each arrives as an append-only field with its own rule here.
-- **R23** (WP-D1-07 task 3; [PROPOSED]) The binding-set head row. For each scope (a bucket, or the namespace through
-  an all-zero `scope_id`) the PluginBinding key `(scope_id, all-zero binding_id, inv_u64(0))` holds `BindingSetHead`
-  (`0x0319`): `binding_set_generation` ≥ 1, SEAM-16's `BindingSetGeneration` for that scope (OD-EXT-18).
+- **R23** (WP-D1-07 task 3; [PROPOSED]) The binding-set head row. For each bound bucket (v1 has bucket scopes only,
+  R22) the PluginBinding key `(bucket_id, all-zero binding_id, inv_u64(0))` holds `BindingSetHead` (`0x0319`):
+  `binding_set_generation` ≥ 1, SEAM-16's `BindingSetGeneration` for that bucket (OD-EXT-18).
   - **Generation.** A scope with no head row has `BindingSetGeneration` 0, which means never bound. The head row
     exists only once the scope has had a binding.
   - **Coupling.** Every write set that puts or deletes a PluginBinding of a scope also puts that scope's head row.
@@ -1172,8 +1177,16 @@ is the §3.5 header's owner stamp, never a body field (INV-MD-05).
     - A head row with generation 0 is `MD_VALUE_MALFORMED`. So is any binding found under a scope with no head row.
       Neither is ever read as unbound (fail closed, SEAM-16 INV-EXT-18).
     - A scope with neither a head row nor bindings has no bindings, which is the empty plan (SEAM-16 INV-EXT-38).
-  - **Later.** The pin in `BucketContext` (SEAM-16 OD-EXT-35 (a′), text pending) carries a bucket's head-row
-    generation once it exists. Until then the head row is the one source.
+  - **The publication-side guard** (pilot review MED-3; XO ruling (b) of 8 November 2026). A PUT never puts the head
+    row in its write set, because that would serialise a bucket's PUTs on one key. Instead:
+    - The bucket's `BindingSetPin` (SEAM-16 OD-EXT-35 (a′)) inside BucketRecord `0x03`'s `context` carries the head
+      row's generation. Every PUT already guards `0x03`.
+    - Once the pin's DM-CBE field is defined (SEAM-02, OD-EXT-35 text pending), every write set that advances a
+      bucket's head row also rewrites its `0x03` with the pin equal to the new generation. From then on CP-019
+      refuses a write set that puts a head row without that `0x03` put, in the same `check_bucket_context_coupling`
+      pass.
+    - Until then, SEAM-16's G5 keeps refusing every non-empty plan (INV-EXT-78), so no publication depends on a
+      binding yet. The head row is the reader's source, and the pin will be the PUT's guard.
 
 Ownership is not in the bodies: it stays in the §3.5 header (INV-MD-05). Timestamps are `i64` nanoseconds since the Unix epoch (`*_ns`), as elsewhere in §3.6.
 
