@@ -7,7 +7,8 @@
 //! - the directory is `/var/lib/nv-stx/agent/journal/`, opened beneath the root with no link followed, a directory of
 //!   the agent's uid that neither group nor others can write; each segment is a regular file of the agent's uid, not
 //!   group- or other-writable, read once with a bound;
-//! - only `log-<16 hex>.nvj` segments are read, oldest first; a `*.nvj.tmp` is a segment the agent is still creating
+//! - only `log-<16 hex>.nvj` segments are read, oldest first; the agent's `journal.lock` is skipped by exact name
+//!   (never opened or locked); a `*.nvj.tmp` is a segment the agent is still creating
 //!   and is skipped. No product code compacts yet (WP-D0-05 S4c-2d), so a `snapshot-`, a `.tmp-marker-` or any other
 //!   name refuses: the helper does not reproduce the agent's compacted-open rules, and never guesses past them;
 //! - the frames are [`recover::scan`]'s committed frames: an open batch at the tail (the agent mid-append) is not
@@ -39,6 +40,10 @@ pub(crate) const JOURNAL_REL: &str = "var/lib/nv-stx/agent/journal";
 /// The most bytes the helper reads from one journal: the journal, audit and reserve shares together (SEAM-19 §3.20
 /// budgets, 4 + 6 + 1 MiB; the agent refuses a batch past its share before its first write).
 pub(crate) const MAX_JOURNAL_BYTES: u64 = 11 << 20;
+
+/// The agent's appender lock file inside the journal directory, held by the running agent (`journal/store.rs`,
+/// `Store::open`). The helper skips it by exact name: it never opens it, and never takes the lock.
+pub(crate) const AGENT_LOCK: &str = "journal.lock";
 
 /// The most `log-` segments read (1 MiB rolls over [`MAX_JOURNAL_BYTES`], with room for short segments).
 pub(crate) const MAX_SEGMENTS: usize = 64;
@@ -101,6 +106,8 @@ pub(crate) fn committed_frames(h: &Host) -> Result<Vec<Frame>, Refusal> {
             segments.push((seq, name.to_owned()));
         } else if name.ends_with(".nvj.tmp") {
             // a segment the agent is still creating (§3.20): not part of the journal yet
+        } else if name == AGENT_LOCK {
+            // the agent's single-appender lock (journal::store, open): never opened or locked here
         } else if name.starts_with("snapshot-") || name.starts_with(".tmp-marker-") {
             return Err(Refusal::refused(
                 "the host journal is compacted; the helper reads log- segments only (compacted read owed)",
