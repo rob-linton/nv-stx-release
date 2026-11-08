@@ -56,8 +56,11 @@ on a card that runs the verifier. The verifier never decides admission for the c
 **State today.**
 - `ExecStart` runs today's `serve` flags: `--dir` is `signer/`, which holds the development root. `--associations` is
   `/var/lib/nv-stx/services/verifier/associations`, and the node and listen address come from
-  `/var/lib/nv-stx/services/verifier/serve.env` (`NVSTX_NODE`, `NVSTX_VERIFIER_LISTEN`). This is interim until the
-  verifier role has an effective config.
+  `/etc/nv-stx/verifier/serve.env` (`NVSTX_NODE`, `NVSTX_VERIFIER_LISTEN`). This is interim until the verifier role
+  has an effective config.
+- The helper (root) writes `serve.env` as `root:root 0644`. It is never in a directory the agent or the role can
+  write: an environment file controls code loading (`LD_PRELOAD`), so whoever can write it runs code as
+  `nvstx-verifier`.
 - `serve` sends no READY=1, so the unit is `Type=simple`.
 - `serve` binds no supervisor socket yet. Its directory is created now, so the unit does not change when it does.
 - The keyless worker child runs under the signer's uid. That is a key-separation gap: a compromised worker shares the

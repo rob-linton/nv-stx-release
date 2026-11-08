@@ -189,6 +189,63 @@ fn ct_dep_verifier_role_unit_is_hardened_and_carries_no_budget() {
     );
 }
 
+/// An environment file controls code loading (`LD_PRELOAD`), so no non-root account may be able to write it: it lives
+/// in root's `/etc/nv-stx/`, never under a write path of the unit, a directory the release creates for a non-root
+/// owner or group, a sysusers home, or the agent's `/var/lib/nv-stx/services/` (SEAM-19 §3.9: `nvstx-agent`-owned).
+#[test]
+fn ct_dep_verifier_role_unit_environment_files_are_root_only() {
+    let unit = unit_lines(&read("systemd/nv-stx-verifier.service"));
+    let env_files: Vec<String> = unit
+        .iter()
+        .filter(|(s, k, _)| s == "Service" && k == "EnvironmentFile")
+        .map(|(_, _, v)| v.trim_start_matches('-').to_owned())
+        .collect();
+    assert!(
+        !env_files.is_empty(),
+        "the unit reads its node and listen address from an environment file"
+    );
+    let under =
+        |p: &str, dir: &str| p == dir || p.starts_with(&format!("{}/", dir.trim_end_matches('/')));
+    let writable_dirs: Vec<String> = {
+        let mut v = read_write_paths(&unit);
+        for r in fragment_rows(&read("tmpfiles.d/nv-stx-verifier.conf")) {
+            // a directory a non-root account owns, or whose non-root group may write it
+            let group_writes =
+                r[2].len() == 4 && matches!(r[2].as_bytes()[2], b'2' | b'3' | b'6' | b'7');
+            if r[3] != "root" || (r[4] != "root" && group_writes) {
+                v.push(r[1].clone());
+            }
+        }
+        for r in fragment_rows(&read("sysusers.d/nv-stx-verifier.conf")) {
+            if r[0] == "u" && r.get(4).is_some_and(|h| h != "-") {
+                v.push(r[4].clone());
+            }
+        }
+        v.push("/var/lib/nv-stx/services".to_owned());
+        v
+    };
+    for f in &env_files {
+        // ALLOW: root's configuration tree
+        assert!(
+            f.starts_with("/etc/nv-stx/"),
+            "{f}: an environment file lives in root's /etc/nv-stx/"
+        );
+        // DENY: under any directory a non-root account can write
+        for d in &writable_dirs {
+            assert!(
+                !under(f, d),
+                "{f} is under {d}, which a non-root account can write"
+            );
+        }
+    }
+    // the check refuses the path this unit used before (the oracle is not vacuous)
+    assert!(
+        writable_dirs
+            .iter()
+            .any(|d| under("/var/lib/nv-stx/services/verifier/serve.env", d))
+    );
+}
+
 /// Every write path of the unit is created by the release's tmpfiles fragment with the §3.9 owner and mode, under a
 /// root-owned parent, and the supervisor directory is the agent's to connect to (§3.7).
 #[test]

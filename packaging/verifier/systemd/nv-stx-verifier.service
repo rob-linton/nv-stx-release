@@ -19,10 +19,12 @@ Type=simple
 User=nvstx-verifier
 Group=nvstx-verifier
 Slice=nvstx-mgmt.slice
-# NVSTX_NODE (this card's NodeId) and NVSTX_VERIFIER_LISTEN (the verifier.api address, IP[:PORT]); the helper writes it
-# at assignment. A missing file fails the start (the start limit bounds the retries); a missing variable expands empty
-# and serve exits 64 (usage), which stops at once.
-EnvironmentFile=/var/lib/nv-stx/services/verifier/serve.env
+# NVSTX_NODE (this card's NodeId) and NVSTX_VERIFIER_LISTEN (the verifier.api address, IP[:PORT]); the helper (root)
+# writes it at assignment, root:root 0644. Never in an agent-writable directory: an environment file controls code
+# loading (LD_PRELOAD), so whoever can write it runs code as nvstx-verifier and reads the signer's keys. A missing file
+# fails the start (the start limit bounds the retries); a missing variable expands empty and serve exits 64 (usage),
+# which stops at once.
+EnvironmentFile=/etc/nv-stx/verifier/serve.env
 ExecStart=/var/lib/nv-stx/roles/verifier/active/bin/nv-stx-verifier serve --dir /var/lib/nv-stx/verifier/signer --node ${NVSTX_NODE} --listen ${NVSTX_VERIFIER_LISTEN} --associations /var/lib/nv-stx/services/verifier/associations
 Restart=on-failure
 RestartSec=5s
