@@ -15,6 +15,8 @@
 //! timed-out task is counted in `late_completions`, never credited to the next.
 
 mod kat;
+// `--pool-bytes TOTAL[:REGION]`: the registered-pool probe against the memlock budget (pool.rs).
+mod pool;
 
 use std::error::Error;
 use std::io::Write as _;
@@ -59,6 +61,9 @@ fn main() -> Result<std::process::ExitCode, Box<dyn Error>> {
         return not_available(device, &why);
     }
     let rounds: u32 = opt(&args, "--rounds").map_or(Ok(5000), str::parse)?;
+    let pool_spec = opt(&args, "--pool-bytes")
+        .map(pool::parse_spec)
+        .transpose()?;
     let ec = match opt(&args, "--ec") {
         Some(p) => Some(kat::ec_cases(&std::fs::read_to_string(p)?)?),
         None => None,
@@ -97,6 +102,17 @@ fn main() -> Result<std::process::ExitCode, Box<dyn Error>> {
     let mut all = Vec::new();
     let mut skipped = Vec::new();
     let mut late = 0u32;
+    let pool_out = pool_spec.map(|(total, region)| {
+        pool::run_pool(
+            &dev,
+            total,
+            region,
+            &nv_stx_nvidia::RegistrationBudget::read,
+        )
+    });
+    if let Some(p) = &pool_out {
+        writeln!(std::io::stdout().lock(), "{}", serde_json::to_string(p)?)?;
+    }
     if let Some((cases, skip)) = &ec {
         all.extend(kat::run_ec(
             &dev,
@@ -139,5 +155,11 @@ fn main() -> Result<std::process::ExitCode, Box<dyn Error>> {
         "quarantined_bytes": ctx.quarantined_bytes(),
     });
     writeln!(out, "{summary}")?;
-    Ok(std::process::ExitCode::from(score.exit))
+    // the pool line: a registration refused after the budget admitted it is a failure; an unreadable budget NO DATA
+    let exit = match &pool_out {
+        Some(p) if p.failed => 1,
+        Some(p) if p.no_data && score.exit == 0 => 2,
+        _ => score.exit,
+    };
+    Ok(std::process::ExitCode::from(exit))
 }

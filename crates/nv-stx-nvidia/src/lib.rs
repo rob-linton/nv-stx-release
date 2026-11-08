@@ -17,6 +17,8 @@ pub const SEAM_VERSION: &str = "1.0";
 mod ffi;
 
 mod admit;
+// WP-M0-09 task 2 (S0.9): the registration budget against RLIMIT_MEMLOCK, read from /proc (no unsafe).
+pub mod budget;
 mod context;
 mod device;
 mod engine;
@@ -27,6 +29,7 @@ pub mod report;
 mod status;
 
 // Part B3b (SEAM-10 §3.14): devices, regions, engines and tasks over the shim.
+pub use budget::{PoolUnfit, RegistrationBudget};
 pub use device::Device;
 pub use engine::{
     Codec, Completion, EC_MATRIX_CAUCHY_GF256, Engine, EngineConfig, EngineKind, FenceMode,
