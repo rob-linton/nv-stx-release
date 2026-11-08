@@ -12,13 +12,24 @@
 //! the generations: every grant of a slot carries a generation strictly above the slot's last one, so a post naming an
 //! older one is stale (SEAM-09 INV-TR-31). Dropping a [`RelayPool`] unmaps and closes it; a pool is never re-mapped
 //! after its session closed (INV-TR-04: a closed session's pool is fenced by being discarded).
+//!
+//! Read into the slot (R-E K1, the SEAM-09 owner's ruling of 8 November 2026): storage's kernel buffer ledger can use
+//! the slots themselves as its memory, through [`RelayPool::slot_memory`]. A [`SlotMemory`] is the session's slots
+//! (it holds the pool); only a crate that holds the `BufferSeal` (the kernel's buffer broker) can lend a slot from it
+//! or bind a ledger to it, so the mmap and its `unsafe` stay here and the broker sees only one slot's `&mut [u8]` at a
+//! time. One pool backs at most one ledger, which tracks each slot's state, namespace and hand-off.
 
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
+use nv_stx_buffer_seal::BufferSeal;
 use rustix::fs::{
     MemfdFlags, SealFlags, fcntl_add_seals, fcntl_get_seals, ftruncate, memfd_create,
 };
 
+/// One whole slot lent to the kernel's buffer ledger ([`SlotMemory::lend`]).
+pub use crate::buffer::raw::SlotLend;
 /// A slot read in place ([`RelayPool::read`]).
 pub use crate::buffer::raw::SlotRead;
 use crate::buffer::raw::{POOL_SEALS, PoolMap};
@@ -98,12 +109,14 @@ impl LocalSlotRef {
     }
 }
 
-/// A relay pool, mapped shared and read-write; unmapped and closed on drop.
+/// A relay pool, mapped shared and read-write; unmapped and closed on drop (the mapping once no [`SlotLend`] holds it).
 #[derive(Debug)]
 pub struct RelayPool {
-    // field order is drop order: the mapping is unmapped before the descriptor closes
-    map: PoolMap,
+    // field order is drop order: the mapping is released before the descriptor closes
+    map: Arc<PoolMap>,
     fd: OwnedFd,
+    /// Set once a kernel buffer ledger took these slots as its memory ([`SlotMemory::claim`]); never cleared.
+    ledger_bound: AtomicBool,
 }
 
 impl RelayPool {
@@ -129,7 +142,15 @@ impl RelayPool {
         // SEAM-09 INV-TR-30: sealed before it is passed, so storage cannot shrink it under the lb's mapping
         fcntl_add_seals(&fd, POOL_SEALS)?;
         let map = PoolMap::map(fd.as_fd(), slot_size, MAX_SLOTS, true).map_err(RelayError::Io)?;
-        Ok(RelayPool { map, fd })
+        Ok(RelayPool::new(map, fd))
+    }
+
+    fn new(map: PoolMap, fd: OwnedFd) -> RelayPool {
+        RelayPool {
+            map: Arc::new(map),
+            fd,
+            ledger_bound: AtomicBool::new(false),
+        }
     }
 
     /// Storage's side: takes `fd` as a pool of exactly `slots` slots of `slot_size` bytes (one of [`SLOT_SIZES`], the
@@ -165,7 +186,15 @@ impl RelayPool {
         if map.slots() != slots {
             return Err(RelayError::NotAPool);
         }
-        Ok(RelayPool { map, fd })
+        Ok(RelayPool::new(map, fd))
+    }
+
+    /// The session's slots as the memory of a kernel buffer ledger (R-E read-into-slot): the broker's
+    /// `HostPool::over_slots` takes it. It holds this pool, so the mapping lives as long as the ledger.
+    pub fn slot_memory(self: &Arc<Self>) -> SlotMemory {
+        SlotMemory {
+            pool: Arc::clone(self),
+        }
     }
 
     /// The pool's descriptor, to pass by `SCM_RIGHTS`.
@@ -191,15 +220,64 @@ impl RelayPool {
     }
 
     /// Writes `bytes` to the start of `slot` (storage, under a grant); `false` for a slot that does not exist, bytes
-    /// over the slot, or a slot this process holds a [`SlotRead`] of.
+    /// over the slot, a slot this process holds a [`SlotRead`] or a [`SlotLend`] of, or one it handed off.
     pub fn write(&self, slot: u32, bytes: &[u8]) -> bool {
         self.map.write(slot, bytes)
     }
 
     /// Zeroes `slot` (the lb, before the slot is granted to another namespace); `false` for a slot that does not exist
-    /// or one this process holds a [`SlotRead`] of.
+    /// or one this process holds a [`SlotRead`] or a [`SlotLend`] of, or handed off.
     pub fn clear(&self, slot: u32) -> bool {
         self.map.clear(slot)
+    }
+}
+
+/// A session's relay slots as a kernel buffer ledger's memory (R-E K1; SEAM-09 owner's ruling of 8 November 2026). Made
+/// only by [`RelayPool::slot_memory`]; it holds the pool. Its bytes are reached only through the sealed
+/// [`SlotMemory::lend`], one whole slot at a time, so they stay bound to this session; the ledger that claimed it binds
+/// each lent slot to its owner's namespace.
+#[derive(Clone)]
+pub struct SlotMemory {
+    pool: Arc<RelayPool>,
+}
+
+impl core::fmt::Debug for SlotMemory {
+    // the geometry only, never a slot's bytes
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("SlotMemory")
+            .field("slots", &self.slots())
+            .field("slot_size", &self.slot_size())
+            .finish()
+    }
+}
+
+impl SlotMemory {
+    /// The slot count.
+    pub fn slots(&self) -> usize {
+        self.pool.slots()
+    }
+
+    /// The slot size (one of [`SLOT_SIZES`]).
+    pub fn slot_size(&self) -> usize {
+        self.pool.slot_size()
+    }
+
+    /// Binds one kernel buffer ledger to these slots: `true` the first time, `false` ever after (two ledgers over one
+    /// pool could each grant the same slot to a different namespace). `_seal` is the proof that the caller is the
+    /// kernel's buffer broker (SEAM-09 INV-TR-45).
+    pub fn claim(&self, _seal: &BufferSeal) -> bool {
+        self.pool
+            .ledger_bound
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    /// Lends all of `slot` to the ledger, read and write, for as long as the [`SlotLend`] lives: a free slot, or one
+    /// the ledger handed off and now takes back on the peer's regrant. `None` for a slot that does not exist or that
+    /// this process is reading, writing or lending right now. `_seal`: as [`SlotMemory::claim`]. The ledger decides
+    /// whether the slot may be lent (its state, owner and namespace); this only keeps this process's accesses apart.
+    pub fn lend(&self, _seal: &BufferSeal, slot: u32) -> Option<SlotLend> {
+        self.pool.map.lend(slot)
     }
 }
 
@@ -335,6 +413,65 @@ mod tests {
         // ALLOW: the agreed pool is taken
         let ok = rustix::io::fcntl_dupfd_cloexec(lb.fd(), 0).unwrap();
         assert_eq!(RelayPool::adopt(ok, 2, SLOT_SIZE).unwrap().slots(), 2);
+    }
+
+    // R-E K1: a lend is the slot, read and write, exclusively in this process: what the ledger writes through it is
+    // what the lb reads from its own mapping. DENY: while it lives this process can neither read, write, clear nor lend
+    // the slot again; after a hand-off it still cannot (the peer owns the slot), and the hand-off zeroes nothing.
+    // ALLOW: a dropped lend frees the slot; a handed-off slot is lent again (the regrant); the neighbours never wait.
+    #[test]
+    fn a_lent_slot_is_this_process_s_only_access_and_a_hand_off_keeps_it_the_peer_s() {
+        let lb = RelayPool::create(2, SLOT_SIZE).unwrap();
+        let fd = rustix::io::fcntl_dupfd_cloexec(lb.fd(), 0).unwrap();
+        let storage = Arc::new(RelayPool::adopt(fd, 2, SLOT_SIZE).unwrap());
+        let mem = storage.slot_memory();
+        assert_eq!((mem.slots(), mem.slot_size()), (2, SLOT_SIZE));
+        assert!(
+            mem.lend(&nv_stx_buffer_seal::issue(), 2).is_none(),
+            "past the pool"
+        );
+        let mut lend = mem.lend(&nv_stx_buffer_seal::issue(), 1).unwrap();
+        assert_eq!((lend.index(), lend.len()), (1, SLOT_SIZE));
+        lend[..5].copy_from_slice(b"slot!");
+        assert!(
+            mem.lend(&nv_stx_buffer_seal::issue(), 1).is_none(),
+            "lent twice"
+        );
+        assert!(!storage.write(1, b"x") && !storage.clear(1) && storage.read(1, 1).is_none());
+        assert!(storage.write(0, b"slot 0 is free"), "another slot");
+        assert_eq!(&*lb.read(1, 5).unwrap(), b"slot!");
+        drop(lend);
+        assert!(storage.write(1, b"freed"));
+
+        let mut lend = mem.lend(&nv_stx_buffer_seal::issue(), 1).unwrap();
+        lend[..6].copy_from_slice(b"handed");
+        lend.hand_off();
+        assert!(!storage.write(1, b"x"), "a write after the hand-off");
+        assert!(!storage.clear(1), "a clear after the hand-off");
+        assert!(storage.read(1, 6).is_none());
+        assert_eq!(&*lb.read(1, 6).unwrap(), b"handed", "never zeroed");
+        // the ledger's regrant takes it back; once that lend drops the slot is free again
+        let back = mem.lend(&nv_stx_buffer_seal::issue(), 1).unwrap();
+        assert_eq!(&back[..6], b"handed");
+        drop(back);
+        assert!(storage.write(1, b"x"));
+        // one ledger per pool, also through a clone
+        assert!(mem.claim(&nv_stx_buffer_seal::issue()));
+        assert!(!mem.clone().claim(&nv_stx_buffer_seal::issue()));
+        // the lend keeps the mapping alive past the pool's last handle
+        let lend = mem.lend(&nv_stx_buffer_seal::issue(), 0).unwrap();
+        drop((mem, storage));
+        assert_eq!(&lend[..14], b"slot 0 is free");
+    }
+
+    /// CT-TR-56's signature pin, for the slot memory's two sealed entry points (INV-TR-45): each takes a `&BufferSeal`
+    /// right after the receiver, so dropping the seal parameter fails to compile here.
+    #[test]
+    fn the_slot_memory_s_lend_and_claim_take_a_buffer_seal() {
+        type LendFn = fn(&SlotMemory, &BufferSeal, u32) -> Option<SlotLend>;
+        type ClaimFn = fn(&SlotMemory, &BufferSeal) -> bool;
+        let _lend: LendFn = SlotMemory::lend;
+        let _claim: ClaimFn = SlotMemory::claim;
     }
 
     #[test]

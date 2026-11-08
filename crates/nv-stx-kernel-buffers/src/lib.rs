@@ -53,6 +53,29 @@
 //!   owner zeroes them first, and a release that never verified zeroes as above. Every grant still relabels the slot
 //!   (a new `owner_gen` and `OwnerScope`, INV-TR-31), and a reader sees only its own `len` bytes.
 //! - **Exhaustion** refuses with `TR_BACKPRESSURE` and allocates nothing (SEAM-09 §6 L1152).
+//! - **Read into the relay slot** (R-E K1, feature `relay-slots`; the SEAM-09 owner's ruling of 8 November 2026).
+//!   [`HostPool::over_slots`] builds a pool whose memory is a session's relay slots (a sealed `SlotMemory`: the mapping
+//!   and its `unsafe` stay in the transport, and this crate sees one slot's `&mut [u8]` at a time). The lb names the
+//!   slot: [`HostPool::grant_slot`] leases it (the generation is still the ledger's), the read lands in it, the sealed
+//!   verifier checks it there, and [`VerifiedLease::hand_off`] gives it to the lb unzeroed: the slot becomes
+//!   `HandedOff`, which this pool never writes, clears or grants until the lb's next grant of it. That grant gives it
+//!   back to the same namespace with its bytes, or to another owner only after `Clearing` -> `Zeroed` (INV-TR-05). A
+//!   lease dropped or discarded before its hand-off zeroes as above. `grant_slot` and `hand_off` work on a heap pool too.
+//!
+//! A hand-off cannot be followed by a write: it consumes the lease.
+//! ```compile_fail,E0382
+//! fn after(v: nv_stx_kernel_buffers::VerifiedLease) {
+//!     let _slot = v.hand_off();
+//!     let _ = v.view();
+//! }
+//! ```
+//!
+//! The paired positive: the hand-off alone compiles.
+//! ```
+//! fn once(v: nv_stx_kernel_buffers::VerifiedLease) -> u32 {
+//!     v.hand_off()
+//! }
+//! ```
 //!
 //! Host leases carry no `owner_tag` (that is `RegisteredBufferLease`'s, §3.6). Registered (DMA) memory and
 //! `TransferBroker::submit`/`poll` are CP-015's, later.
@@ -65,8 +88,10 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use nv_stx_buffer_seal::issue;
 use nv_stx_transport::class::{NarrowError, OwnerScope, Raw, TypedBuf, Unverified, Verified};
 use nv_stx_transport::error::TransportError;
+#[cfg(feature = "relay-slots")]
+use nv_stx_transport::local_ipc::relay::{SlotLend, SlotMemory};
 use nv_stx_transport::mint::{MintError, mint};
-use nv_stx_transport::state::{Event, Slot};
+use nv_stx_transport::state::{Event, Slot, SlotState};
 use nv_stx_transport::verify::seal_record;
 pub use nv_stx_transport::verify::{CheckRange, RecordCheck, RecordFacts, RecordRepr, VerifyError};
 use nv_stx_types::context::RequestContext;
@@ -120,6 +145,82 @@ pub enum PoolConfigError {
     /// An allocated block holds no `align`-aligned `slot_bytes` window (cannot happen for a block of
     /// `slot_bytes + align - 1` bytes; refused rather than assumed).
     NoAlignedWindow,
+    /// ([`HostPool::over_slots`]) The relay slots already back a pool: two ledgers over one session's slots could each
+    /// grant the same slot to a different namespace.
+    SlotsBound,
+    /// ([`HostPool::over_slots`]) A relay slot is being read, written or lent in this process, so it cannot be zeroed
+    /// before the pool takes it.
+    SlotInUse,
+}
+
+/// The alignment a pool over relay slots reports: every slot starts at a multiple of its size (256 KiB or 1 MiB) from
+/// a page-aligned mapping.
+#[cfg(feature = "relay-slots")]
+const RELAY_SLOT_ALIGN: usize = 4096;
+
+/// Where a pool's slot memory lives.
+#[derive(Debug)]
+enum Backing {
+    /// One heap block per slot, held in its ledger entry while the slot is free.
+    Heap,
+    /// A session's relay slots (R-E K1), each lent to its lease for the lease's life.
+    #[cfg(feature = "relay-slots")]
+    Relay(SlotMemory),
+}
+
+impl Backing {
+    fn is_relay(&self) -> bool {
+        match self {
+            Self::Heap => false,
+            #[cfg(feature = "relay-slots")]
+            Self::Relay(_) => true,
+        }
+    }
+}
+
+/// A leased slot's memory: its heap block, or its relay slot's lend.
+enum SlotMem {
+    Heap(Box<[u8]>),
+    #[cfg(feature = "relay-slots")]
+    Relay(SlotLend),
+}
+
+impl SlotMem {
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Heap(b) => b,
+            #[cfg(feature = "relay-slots")]
+            Self::Relay(l) => l,
+        }
+    }
+
+    fn bytes_mut(&mut self) -> &mut [u8] {
+        match self {
+            Self::Heap(b) => b,
+            #[cfg(feature = "relay-slots")]
+            Self::Relay(l) => l,
+        }
+    }
+
+    /// Gives the memory back to a free (or handed-off) slot's entry: the heap block is kept there; a relay lend ends,
+    /// so the slot's turn is free (or the peer's, after [`SlotMem::hand_off`]).
+    fn put_back(self, entry: &mut Entry) {
+        match self {
+            Self::Heap(b) => entry.mem = Some(b),
+            #[cfg(feature = "relay-slots")]
+            Self::Relay(l) => drop(l),
+        }
+    }
+
+    /// As [`SlotMem::put_back`], for a slot handed off to the peer: a relay lend ends as the peer's (this process can
+    /// no longer read, write or clear the slot through the pool), never zeroed.
+    fn hand_off(self, entry: &mut Entry) {
+        match self {
+            Self::Heap(b) => entry.mem = Some(b),
+            #[cfg(feature = "relay-slots")]
+            Self::Relay(l) => l.hand_off(),
+        }
+    }
 }
 
 /// A pool's shape: `slots` slots of `slot_bytes` bytes, each starting at an `align`-aligned address.
@@ -190,10 +291,12 @@ pub struct PoolStats {
 /// One slot of the ledger: its state machine, its memory while no lease holds it, and where its aligned window starts.
 struct Entry {
     machine: Slot,
+    /// A heap pool's block while no lease holds it (always `None` in a pool over relay slots).
     mem: Option<Box<[u8]>>,
     /// The window's first byte inside `mem`, computed once at construction (the heap block never moves).
     offset: usize,
-    /// The bytes a [`Reuse::SameNamespace`] release kept, if any; `None` means the window is zero.
+    /// The bytes a [`Reuse::SameNamespace`] release kept, or a `HandedOff` slot holds, if any; `None` means the
+    /// window is zero.
     kept: Option<Kept>,
 }
 
@@ -230,6 +333,7 @@ struct Ledger {
 struct Inner {
     cfg: PoolConfig,
     reuse: Reuse,
+    backing: Backing,
     ledger: Mutex<Ledger>,
     in_use: AtomicU64,
     grants: AtomicU64,
@@ -244,6 +348,21 @@ impl Inner {
         self.ledger
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Slot `index`'s memory for a new lease: a heap pool's block, taken out of its entry; a relay slot, lent (under the
+    /// ledger lock, which the caller holds). `None` when it is not there (a heap block always is for a grantable slot;
+    /// a relay slot is not while this process reads or writes it outside the ledger).
+    #[cfg_attr(
+        not(feature = "relay-slots"),
+        expect(unused_variables, reason = "only a relay slot is lent by index")
+    )]
+    fn take_mem(&self, entry: &mut Entry, index: u32) -> Option<SlotMem> {
+        match &self.backing {
+            Backing::Heap => entry.mem.take().map(SlotMem::Heap),
+            #[cfg(feature = "relay-slots")]
+            Backing::Relay(slots) => slots.lend(&issue(), index).map(SlotMem::Relay),
+        }
     }
 }
 
@@ -291,6 +410,61 @@ impl HostPool {
             inner: Arc::new(Inner {
                 cfg,
                 reuse,
+                backing: Backing::Heap,
+                ledger: Mutex::new(Ledger { entries, free }),
+                in_use: AtomicU64::new(0),
+                grants: AtomicU64::new(0),
+                refusals: AtomicU64::new(0),
+                stale_refused: AtomicU64::new(0),
+            }),
+        })
+    }
+
+    /// A pool whose memory is a session's relay slots (R-E K1, read into the slot; the SEAM-09 owner's ruling of 8
+    /// November 2026): one ledger entry per slot, the slot count and size taken from `mem`. Its leases hold their relay
+    /// slot itself, so a read lands in the slot and the sealed verifier checks the slot's bytes; a verified lease is
+    /// then handed to the lb with [`VerifiedLease::hand_off`]. The lb picks the slots: leases come only from
+    /// [`HostPool::grant_slot`], and [`HostPool::grant`] is refused. Every slot is zeroed once here, so no grant sees
+    /// bytes written before the pool existed. One pool per session's slots.
+    ///
+    /// # Errors
+    /// [`PoolConfigError::SlotsBound`] when the slots already back a pool; [`PoolConfigError::SlotInUse`] when a slot
+    /// is being read or written in this process; the shape's own refusals.
+    #[cfg(feature = "relay-slots")]
+    pub fn over_slots(mem: SlotMemory, reuse: Reuse) -> Result<HostPool, PoolConfigError> {
+        let cfg = PoolConfig {
+            slots: u32::try_from(mem.slots()).map_err(|_| PoolConfigError::TooManySlots)?,
+            slot_bytes: u64::try_from(mem.slot_size()).map_err(|_| PoolConfigError::Overflow)?,
+            align: RELAY_SLOT_ALIGN,
+        };
+        cfg.check()?;
+        // SEAM-09 INV-TR-05: one ledger per session's slots, so no slot is ever granted by two ledgers to two owners
+        if !mem.claim(&issue()) {
+            return Err(PoolConfigError::SlotsBound);
+        }
+        let n = usize::try_from(cfg.slots).map_err(|_| PoolConfigError::TooManySlots)?;
+        let mut entries = Vec::with_capacity(n);
+        let mut free = Vec::with_capacity(n);
+        for i in 0..cfg.slots {
+            // SEAM-09 INV-TR-05: a slot the ledger has no owner record of (Entry::kept None) must read zero
+            let mut lend = mem.lend(&issue(), i).ok_or(PoolConfigError::SlotInUse)?;
+            lend.fill(0);
+            drop(lend);
+            entries.push(Entry {
+                machine: Slot::new(),
+                mem: None,
+                offset: 0,
+                kept: None,
+            });
+        }
+        for i in (0..cfg.slots).rev() {
+            free.push(i);
+        }
+        Ok(Self {
+            inner: Arc::new(Inner {
+                cfg,
+                reuse,
+                backing: Backing::Relay(mem),
                 ledger: Mutex::new(Ledger { entries, free }),
                 in_use: AtomicU64::new(0),
                 grants: AtomicU64::new(0),
@@ -325,7 +499,8 @@ impl HostPool {
     /// request come from the kernel-minted context; the ownership generation is the slot's next.
     ///
     /// # Errors
-    /// `TR_BACKPRESSURE` when every slot is leased (nothing is allocated to escape).
+    /// `TR_BACKPRESSURE` when every slot is leased (nothing is allocated to escape); `TR_DESCRIPTOR_INVALID` in a pool
+    /// over relay slots, whose slots only the lb's grant names ([`HostPool::grant_slot`]).
     pub fn grant(
         &self,
         ctx: &RequestContext,
@@ -346,6 +521,38 @@ impl HostPool {
         )
     }
 
+    /// Leases slot `index`, the slot the lb's window grant names, to the request `ctx` names, for execution generation
+    /// `execution_gen` (R-E K1; the SEAM-09 owner's ruling of 8 November 2026). The index is only a request: the scope
+    /// comes from the kernel-minted context and the ownership generation is the slot's next, as for
+    /// [`HostPool::grant`]. The slot must be free, or handed off ([`VerifiedLease::hand_off`]) and now granted again by
+    /// the lb: to the namespace that handed it off it comes back with its bytes (in a [`Reuse::SameNamespace`] pool;
+    /// a reader still sees only its own `len`), and to any other owner only after it is zeroed (`Clearing`, `Zeroed`).
+    ///
+    /// # Errors
+    /// `TR_DESCRIPTOR_INVALID` for an index outside the pool; `TR_STALE_GENERATION` for a slot that is neither free nor
+    /// handed off (a live lease holds it: the grant is out of turn) or that was retired; `TR_BACKPRESSURE` when its
+    /// memory is busy in this process or its generations are exhausted.
+    pub fn grant_slot(
+        &self,
+        index: u32,
+        ctx: &RequestContext,
+        execution_gen: ExecutionGeneration,
+    ) -> Result<HostLease, TransportError> {
+        // SEAM-09 INV-TR-01: the owner scope is taken whole from the kernel-minted context, as in `grant`
+        let scope = ctx.scope();
+        self.grant_slot_scope(
+            index,
+            |owner_gen| OwnerScope {
+                tenant: scope.tenant,
+                namespace: scope.namespace,
+                request: ctx.request_id(),
+                execution_gen,
+                owner_gen,
+            },
+            None,
+        )
+    }
+
     /// The grant path. `presented` is `None` for every real grant (the pool picks the next generation); only this
     /// module's tests present a generation, to prove a stale or skipped one is refused with the slot unchanged.
     fn grant_scope(
@@ -353,13 +560,61 @@ impl HostPool {
         scope_for: impl FnOnce(OwnershipGeneration) -> OwnerScope,
         presented: Option<u64>,
     ) -> Result<HostLease, TransportError> {
+        if self.inner.backing.is_relay() {
+            // the lb picks a relay slot (its window grant); storage never takes one it was not granted
+            return Err(TransportError::DescriptorInvalid);
+        }
         let mut ledger = self.inner.ledger();
         let Some(index) = ledger.free.pop() else {
             // SEAM-09 INV-TR-27: a full pool refuses the new stream; it never allocates or registers to escape
             self.inner.refusals.fetch_add(1, Ordering::Relaxed);
             return Err(TransportError::Backpressure);
         };
+        self.lease(ledger, index, scope_for, presented)
+    }
+
+    /// [`HostPool::grant_slot`]'s path, with `presented` as in [`HostPool::grant_scope`].
+    fn grant_slot_scope(
+        &self,
+        index: u32,
+        scope_for: impl FnOnce(OwnershipGeneration) -> OwnerScope,
+        presented: Option<u64>,
+    ) -> Result<HostLease, TransportError> {
+        let mut ledger = self.inner.ledger();
+        let Some(entry) = usize::try_from(index)
+            .ok()
+            .and_then(|i| ledger.entries.get(i))
+        else {
+            return Err(TransportError::DescriptorInvalid);
+        };
+        let state = entry.machine.state();
+        let free_at = ledger.free.iter().position(|f| *f == index);
+        match (state, free_at) {
+            (SlotState::Cleared, Some(at)) => {
+                ledger.free.remove(at);
+            }
+            (SlotState::HandedOff, _) => {}
+            _ => {
+                // SEAM-09 INV-TR-31: a grant of a slot a live owner still holds (or a retired one) is out of turn: it
+                // never takes the slot from its owner
+                self.inner.stale_refused.fetch_add(1, Ordering::Relaxed);
+                return Err(TransportError::StaleGeneration);
+            }
+        }
+        self.lease(ledger, index, scope_for, presented)
+    }
+
+    /// Mints slot `index` (taken off the free list, or `HandedOff`) for the scope `scope_for` builds, under `ledger`.
+    /// A refusal leaves a free slot free and a handed-off slot handed off, except where noted.
+    fn lease(
+        &self,
+        mut ledger: MutexGuard<'_, Ledger>,
+        index: u32,
+        scope_for: impl FnOnce(OwnershipGeneration) -> OwnerScope,
+        presented: Option<u64>,
+    ) -> Result<HostLease, TransportError> {
         let i = index as usize;
+        let handed_off = ledger.entries[i].machine.state() == SlotState::HandedOff;
         let next = ledger.entries[i].machine.owner_gen().checked_add(1);
         let generation = presented.or(next).and_then(OwnershipGeneration::new);
         let Some(owner_gen) = generation else {
@@ -368,8 +623,40 @@ impl HostPool {
         };
         let scope = scope_for(owner_gen);
         let capacity = self.inner.cfg.slot_bytes;
+        let slot = usize::try_from(capacity).unwrap_or(0);
+        let Some(mut mem) = self.inner.take_mem(&mut ledger.entries[i], index) else {
+            // a heap slot always holds its block; a relay slot is busy in this process outside the ledger: refuse
+            // rather than hand out a slot without its memory
+            if !handed_off {
+                ledger.free.push(index);
+            }
+            self.inner.refusals.fetch_add(1, Ordering::Relaxed);
+            return Err(TransportError::Backpressure);
+        };
+        if handed_off {
+            let entry = &mut ledger.entries[i];
+            let same = self.inner.reuse == Reuse::SameNamespace
+                && entry
+                    .kept
+                    .is_some_and(|k| k.tenant == scope.tenant && k.namespace == scope.namespace);
+            // SEAM-09 INV-TR-05: the lb's regrant brings a handed-off slot back unzeroed only to the namespace that
+            // handed it off; for any other owner it passes Clearing -> Zeroed here, before the Allocate below
+            let back = if same {
+                entry.machine.apply(Event::HandBack).is_ok()
+            } else {
+                let dirty = entry.kept.take().map_or(capacity, |k| k.dirty);
+                let reclaimed = entry.machine.apply(Event::Reclaim).is_ok();
+                zero_window(mem.bytes_mut(), entry.offset, slot, dirty);
+                reclaimed && entry.machine.apply(Event::Zeroed).is_ok()
+            };
+            if !back {
+                // cannot happen (the state was HandedOff, then Clearing); the slot stays out of every grant
+                mem.put_back(entry);
+                return Err(TransportError::StaleGeneration);
+            }
+        }
         // SEAM-09 INV-TR-05: only a Cleared slot is minted, and mint applies Allocate itself, so a reused slot has been
-        // released and zeroed before this owner gets it
+        // released and zeroed (or handed back to its own namespace) before this owner gets it
         match mint::<Raw>(
             &issue(),
             &mut ledger.entries[i].machine,
@@ -379,14 +666,9 @@ impl HostPool {
             0,
         ) {
             Ok(buf) => {
-                let mem = ledger.entries[i].mem.take();
                 let offset = ledger.entries[i].offset;
                 let kept = ledger.entries[i].kept.take();
                 drop(ledger);
-                let Some(mut mem) = mem else {
-                    // a Cleared slot always holds its memory; refuse rather than hand out a slot without it
-                    return Err(TransportError::Backpressure);
-                };
                 let (tenant, namespace) = (buf.scope().tenant, buf.scope().namespace);
                 // SEAM-09 INV-TR-05: kept bytes pass on only within their own tenant and namespace (q46); any other
                 // owner gets them zeroed here, before the lease exists. The next owner inherits the kept bound as its
@@ -394,8 +676,7 @@ impl HostPool {
                 let inherited = match kept {
                     Some(k) if k.tenant == tenant && k.namespace == namespace => k.dirty,
                     Some(k) => {
-                        let slot = usize::try_from(self.inner.cfg.slot_bytes).unwrap_or(0);
-                        zero_window(&mut mem, offset, slot, k.dirty);
+                        zero_window(mem.bytes_mut(), offset, slot, k.dirty);
                         0
                     }
                     None => 0,
@@ -413,13 +694,16 @@ impl HostPool {
                         tenant,
                         namespace,
                         verified: false,
+                        handed_off: false,
                     },
                     buf,
                     pending: 0,
                 })
             }
             Err(e) => {
-                // a refusal changes nothing: the slot stays Cleared and goes back on the free list
+                // a refusal changes nothing more: the slot is Cleared (a handed-off one was handed back or zeroed
+                // above) and goes back on the free list, with its memory
+                mem.put_back(&mut ledger.entries[i]);
                 ledger.free.push(index);
                 match e {
                     // SEAM-09 INV-TR-31: a stale or skipped generation is refused and counted, never applied
@@ -441,7 +725,7 @@ struct LeaseCore {
     index: u32,
     /// The ownership generation the slot was minted with; only this owner releases it.
     owner_gen: u64,
-    mem: Option<Box<[u8]>>,
+    mem: Option<SlotMem>,
     offset: usize,
     /// Every byte this owner could have written, or inherited from a same-namespace owner, ends below `hwm` (`write`
     /// and `spare` raise it).
@@ -451,6 +735,8 @@ struct LeaseCore {
     namespace: NamespaceId,
     /// Set once the sealed verifier accepted the slot's bytes; only such a release may keep them.
     verified: bool,
+    /// Set by [`VerifiedLease::hand_off`]: the drop hands the slot to the peer (`HandedOff`) instead of releasing it.
+    handed_off: bool,
 }
 
 /// One leased host slot, owned by one request scope. Dropping it releases the slot (zeroed, then cleared).
@@ -536,11 +822,27 @@ impl VerifiedLease {
     pub fn discard(mut self) {
         self.core.verified = false;
     }
+
+    /// Hands the slot, with its verified bytes, to the peer that reads it (R-E K1: storage to the lb, whose window post
+    /// names this slot) and returns the slot index. The lease is consumed, so no reference to the slot outlives it.
+    /// The bytes are never zeroed here; the slot becomes `HandedOff`, the lb's: this pool neither writes, clears nor
+    /// grants it until the lb grants it again ([`HostPool::grant_slot`]). In a pool over relay slots this process can
+    /// no longer write or clear the slot through the relay pool either.
+    pub fn hand_off(self) -> u32 {
+        // the verified buffer goes with the lease: nothing that names the slot outlives the hand-off
+        let Self { mut core, buf: _ } = self;
+        // SEAM-09 INV-TR-05: :345 ownership handoff (XO ruling 8 Nov): the drop below hands the slot off instead of
+        // releasing (and zeroing) it
+        core.handed_off = true;
+        let index = core.index;
+        drop(core);
+        index
+    }
 }
 
 impl LeaseCore {
     fn window(&self) -> &[u8] {
-        let mem = self.mem.as_deref().unwrap_or(&[]);
+        let mem = self.mem.as_ref().map_or(&[][..], SlotMem::bytes);
         let len = usize::try_from(self.pool.cfg.slot_bytes).unwrap_or(0);
         self.offset
             .checked_add(len)
@@ -551,7 +853,7 @@ impl LeaseCore {
     fn window_mut(&mut self) -> &mut [u8] {
         let len = usize::try_from(self.pool.cfg.slot_bytes).unwrap_or(0);
         let offset = self.offset;
-        let Some(mem) = self.mem.as_deref_mut() else {
+        let Some(mem) = self.mem.as_mut().map(SlotMem::bytes_mut) else {
             return &mut [];
         };
         match offset.checked_add(len) {
@@ -682,8 +984,42 @@ impl HostLease {
     pub fn release(self) {}
 }
 
+impl LeaseCore {
+    /// The hand-off half of the drop ([`VerifiedLease::hand_off`]): the current owner's slot goes `Owned` ->
+    /// `HandedOff`, keeps its bytes (recorded as this owner's, up to `hwm`, for the regrant to judge) and leaves the free
+    /// list. `false`, with `mem` untouched, when the ledger refuses it (then the drop releases the slot as usual).
+    fn hand_off_slot(&self, mem: &mut Option<SlotMem>) -> bool {
+        let mut ledger = self.pool.ledger();
+        let Some(entry) = ledger.entries.get_mut(self.index as usize) else {
+            return false;
+        };
+        // SEAM-09 INV-TR-05: :345 ownership handoff (XO ruling 8 Nov): only the current, verified owner hands its
+        // slot off, and the hand-off never zeroes
+        if !self.verified
+            || entry.machine.owner_gen() != self.owner_gen
+            || entry.machine.apply(Event::HandOff).is_err()
+        {
+            return false;
+        }
+        entry.kept = Some(Kept {
+            tenant: self.tenant,
+            namespace: self.namespace,
+            dirty: self.hwm,
+        });
+        if let Some(m) = mem.take() {
+            m.hand_off(entry);
+        }
+        self.pool.in_use.fetch_sub(1, Ordering::Relaxed);
+        true
+    }
+}
+
 impl Drop for LeaseCore {
     fn drop(&mut self) {
+        let mut mem = self.mem.take();
+        if self.handed_off && self.hand_off_slot(&mut mem) {
+            return;
+        }
         // SEAM-09 INV-TR-05: (q46, "Allow same-namespace") a verified release from a SameNamespace pool keeps its bytes
         // for the next owner of the same tenant and namespace; the grant zeroes them for any other owner. Every other
         // release (any WipeOnRelease pool, a lease that never verified: a failed or short read, a cancel, an uncertain
@@ -691,9 +1027,8 @@ impl Drop for LeaseCore {
         let keep = self.pool.reuse == Reuse::SameNamespace && self.verified;
         let slot = usize::try_from(self.pool.cfg.slot_bytes).unwrap_or(0);
         let (offset, hwm) = (self.offset, self.hwm);
-        let mut mem = self.mem.take();
-        if !keep && let Some(m) = mem.as_deref_mut() {
-            zero_window(m, offset, slot, hwm);
+        if !keep && let Some(m) = mem.as_mut() {
+            zero_window(m.bytes_mut(), offset, slot, hwm);
         }
         let kept = keep.then_some(Kept {
             tenant: self.tenant,
@@ -709,8 +1044,9 @@ impl Drop for LeaseCore {
         {
             let cleared = entry.machine.apply(Event::Release).is_ok()
                 && entry.machine.apply(Event::Zeroed).is_ok();
-            if cleared && mem.is_some() {
-                entry.mem = mem.take();
+            if cleared && let Some(m) = mem.take() {
+                // a relay lend ends here, under the ledger lock, so the slot is lendable again before it is free
+                m.put_back(entry);
                 entry.kept = kept;
                 ledger.free.push(self.index);
                 self.pool.in_use.fetch_sub(1, Ordering::Relaxed);
@@ -718,9 +1054,10 @@ impl Drop for LeaseCore {
             // otherwise the slot stays out of the free list: never re-granted unzeroed or in an unknown state
         }
         drop(ledger);
-        // kept bytes whose slot did not go back to the free list are zeroed before the memory is freed
-        if let Some(m) = mem.as_deref_mut() {
-            zero_window(m, offset, slot, hwm);
+        // kept bytes whose slot did not go back to the free list are zeroed before the memory is freed (or, for a relay
+        // slot, before the lend ends)
+        if let Some(m) = mem.as_mut() {
+            zero_window(m.bytes_mut(), offset, slot, hwm);
         }
     }
 }
