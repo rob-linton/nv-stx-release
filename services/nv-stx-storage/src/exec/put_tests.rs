@@ -3823,6 +3823,80 @@ mod put_inspect_w2 {
         assert_eq!(put.state(), PutState::Abandoned);
     }
 
+    /// A 0-byte PUT with `answer` as its put.inspect gate: its `StreamEnd`'s result, the publisher's count after a
+    /// permit when the stream ended, the PUT's state and what the gate saw.
+    fn empty_through(
+        answer: Result<GateOutcome, ExtError>,
+    ) -> (Result<(), PutRefused>, usize, PutState, Vec<Seen>) {
+        let mut fx = Fx::std();
+        let store = MemStore::default();
+        let mut put = open(&mut fx, &store, 0);
+        let gate = Arc::new(Inspector(answer, Mutex::new(Vec::new())));
+        put.set_put_inspect(Some(PrePublishGate {
+            gate: gate.clone(),
+            package: [0x5A; 32],
+        }));
+        let end = put.stream_end(&fx.s, &px::StreamEnd { total_len: 0 }, fx.at(2));
+        let publisher = Pub::new(Then::Commit);
+        if end.is_ok() {
+            let p = permit(
+                0,
+                unhex(SHA256_EMPTY),
+                unhex(MD5_EMPTY),
+                pv("permit-empty-tag"),
+            );
+            completed(run(&fx, &mut put, &p, &publisher));
+        }
+        let seen = gate.1.lock().unwrap().clone();
+        (end, publisher.count(), put.state(), seen)
+    }
+
+    /// DENY (the XO's HIGH on M1, fail closed): a 0-byte PUT posts no window, yet the gate is shown one empty window,
+    /// and a missing provider, a failure or a veto abandons the PUT with nothing published.
+    #[test]
+    fn a_zero_byte_put_with_its_provider_down_or_a_veto_publishes_nothing() {
+        let cases = [
+            (Err(ExtError::ProviderMissing), ext::EXT_PROVIDER_MISSING),
+            (
+                Err(ExtError::ProviderUnavailable),
+                ext::EXT_PROVIDER_UNAVAILABLE,
+            ),
+            (
+                Ok(GateOutcome::Deny {
+                    reason: BoundedReason::new("empty objects refused"),
+                }),
+                ext::EXT_HOOK_DENIED,
+            ),
+        ];
+        for (answer, want) in cases {
+            let (end, published, state, seen) = empty_through(answer.clone());
+            let Err(r) = end else {
+                panic!("{answer:?} let a 0-byte PUT through")
+            };
+            assert_eq!(
+                (r.check, r.error.code()),
+                (PutCheck::PutInspect, want),
+                "{answer:?}"
+            );
+            assert_eq!((published, state), (0, PutState::Abandoned), "{answer:?}");
+            assert_eq!(seen.len(), 1, "{answer:?}");
+        }
+    }
+
+    /// ALLOW: a 0-byte PUT the gate continues is shown one empty, final window with the SHA-256 of nothing, and
+    /// publishes once.
+    #[test]
+    fn a_zero_byte_put_the_gate_continues_is_shown_an_empty_window_and_publishes() {
+        let (end, published, state, seen) = empty_through(Ok(GateOutcome::Continue));
+        assert!(end.is_ok());
+        assert_eq!((published, state), (1, PutState::Committed));
+        assert_eq!(seen.len(), 1);
+        let (hook, size, offset, eos, bytes, sha) = &seen[0];
+        assert_eq!((*hook, *size, *offset, *eos), (0x0002, 0, 0, true));
+        assert!(bytes.is_empty());
+        assert_eq!(sha.to_vec(), unhex(SHA256_EMPTY));
+    }
+
     /// PRESERVE: without a bound gate no put.inspect runs.
     #[test]
     fn no_gate_runs_no_inspection() {

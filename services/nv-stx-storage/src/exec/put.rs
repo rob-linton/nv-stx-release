@@ -789,6 +789,16 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
         if let PutStep::Abandon(reason) = self.worker.on_stream_end(e, ms(session, at)) {
             return Err(self.abandoned_by_worker(reason));
         }
+        // WP-D2-03 task 3 (XO HIGH, fail closed): a 0-byte whole PUT posts no window, so the gate is shown one empty
+        // window here (len 0, the SHA-256 of nothing, end of stream); a veto, a failure or a missing provider abandons
+        // it exactly as a non-empty PUT's first window does (INV-EXT-18), never a publish the gate did not see
+        #[cfg(feature = "bed-config-source")]
+        if let (0, None, Some(g)) = (self.req.len, &self.part, self.put_inspect.as_ref())
+            && let Err((status, c)) = super::put_inspect::run(g, &self.ctx, &self.req, &[], true)
+        {
+            let r = refusal(PutCheck::PutInspect, status, code(c), false);
+            return Err(self.abandon(r));
+        }
         let Some(ingest) = self.ingest.take() else {
             let r = internal(PutCheck::Order);
             return Err(self.abandon(r));

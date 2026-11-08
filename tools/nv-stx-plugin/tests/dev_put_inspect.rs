@@ -152,6 +152,11 @@ fn a_served_put_inspect_gate_sees_the_window_and_refuses_a_forged_or_oversize_on
         ask(view(big, 1 << 30, false, sha256(big))),
         Ok(GateOutcome::Continue)
     );
+    // ALLOW: a 0-byte PUT's one empty window (storage sends it at StreamEnd) reaches the worker and is answered
+    assert_eq!(
+        ask(view(b"", 0, true, sha256(b""))),
+        Ok(GateOutcome::Continue)
+    );
     // DENY: the gate answers on the bytes it was shown
     let bad: &'static [u8] = b"xx VIRUS! xx";
     assert!(
