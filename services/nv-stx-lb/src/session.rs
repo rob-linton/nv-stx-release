@@ -406,7 +406,18 @@ struct Sock {
     send_idle: Duration,
     /// The received frames' buffers, reused ([`RecvPool`]).
     pool: Arc<RecvPool>,
+    /// The clock [`poll_until`](Self::poll_until) counts from.
+    epoch: Instant,
+    /// Until when (ns after [`epoch`](Self::epoch)) a receive polls instead of parking: [`POLL_WINDOW`] after the
+    /// last frame the lb sent, when storage's answer is due.
+    poll_until: AtomicU64,
 }
+
+/// How long after the lb sends a frame a receive keeps polling the socket, yielding to the runtime between tries,
+/// instead of parking its worker (x86 64 KiB GET c1 attribution, XO 8 November 2026). Storage's first answer to a
+/// `Dispatch` comes about 300 µs after it (p50); a worker parked that long sleeps its core into C6, and the wake-up
+/// cost about 88 µs of every GET. The window is bounded, so an idle session parks as before.
+const POLL_WINDOW: Duration = Duration::from_micros(500);
 
 /// One non-blocking receive attempt.
 enum Take {
@@ -553,6 +564,8 @@ impl Sock {
             progress: AtomicU64::new(0),
             send_idle: SEND_IDLE,
             pool: Arc::new(RecvPool::new()),
+            epoch: Instant::now(),
+            poll_until: AtomicU64::new(0),
         })
     }
 
@@ -568,8 +581,10 @@ impl Sock {
     }
 
     /// The next event: what a waiting send held first, then the socket; after `Closed` or `Failed`, `Failed`.
-    /// Cancel-safe: the only await is the readiness wait, and a packet received is returned with no await after it,
-    /// so a dropped `recv` has consumed nothing.
+    /// Within [`POLL_WINDOW`] of the lb's last send it polls the socket, yielding to the runtime between tries (other
+    /// tasks run; with none, the worker stays awake instead of parking), and only then waits for readiness.
+    /// Cancel-safe: the awaits are the yield and the readiness wait, and a packet received is returned with no await
+    /// after it, so a dropped `recv` has consumed nothing.
     async fn recv(&mut self) -> Rx {
         if let Some(ev) = self.held.lock().ok().and_then(|mut h| h.pop_front()) {
             return ev;
@@ -577,6 +592,14 @@ impl Sock {
         loop {
             if self.done.load(Ordering::Relaxed) {
                 return Rx::Failed;
+            }
+            if self.polling() {
+                match self.try_take() {
+                    Take::Got(ev) => return ev,
+                    Take::Empty => tokio::task::yield_now().await,
+                    Take::Retry => {}
+                }
+                continue;
             }
             let Ok(mut ready) = self.fd.readable().await else {
                 self.done.store(true, Ordering::Relaxed);
@@ -641,6 +664,21 @@ impl Sock {
         }
     }
 
+    /// Whether a receive polls now: within [`POLL_WINDOW`] of the lb's last send.
+    fn polling(&self) -> bool {
+        self.since_epoch() < self.poll_until.load(Ordering::Relaxed)
+    }
+
+    /// Opens the poll window: storage's answer to what was just sent is due.
+    fn arm_poll(&self) {
+        let until = self.since_epoch().saturating_add(nanos(POLL_WINDOW));
+        self.poll_until.store(until, Ordering::Relaxed);
+    }
+
+    fn since_epoch(&self) -> u64 {
+        nanos(self.epoch.elapsed())
+    }
+
     /// Whether a waiting send may receive another packet for the session.
     fn can_hold(&self) -> bool {
         !self.done.load(Ordering::Relaxed)
@@ -666,6 +704,7 @@ impl Sock {
     async fn send(&self, packet: impl Into<Outgoing>) -> Result<(), SeqpacketError> {
         let packet = packet.into();
         if self.sock.try_send(packet.as_slice())? {
+            self.arm_poll();
             return Ok(());
         }
         let packet = Arc::new(packet);
@@ -706,10 +745,20 @@ impl Sock {
                         return Err(SeqpacketError::Io(e));
                     }
                 }
-                other => return other,
+                other => {
+                    if other.is_ok() {
+                        self.arm_poll();
+                    }
+                    return other;
+                }
             }
         }
     }
+}
+
+/// `d` in nanoseconds, saturating.
+fn nanos(d: Duration) -> u64 {
+    u64::try_from(d.as_nanos()).unwrap_or(u64::MAX)
 }
 
 impl Drop for Sock {

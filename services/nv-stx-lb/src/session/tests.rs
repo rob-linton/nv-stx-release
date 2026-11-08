@@ -1685,6 +1685,59 @@ fn the_receive_maps_reset_truncated_and_eof() {
     });
 }
 
+/// The calling thread's time on CPU so far (`/proc/thread-self/schedstat`, first field, ns).
+fn thread_cpu_ns() -> u64 {
+    std::fs::read_to_string("/proc/thread-self/schedstat")
+        .ok()
+        .and_then(|s| s.split_whitespace().next()?.parse().ok())
+        .expect("harness: schedstat")
+}
+
+#[test]
+fn a_receive_polls_only_within_the_window_after_a_send_and_loses_nothing() {
+    // The x86 64 KiB GET c1 attribution (XO, 8 November 2026): after the lb sends, a receive polls for storage's answer
+    // instead of parking its worker. PRESERVE: every answer arrives, in order, and a receive dropped while it polls has
+    // consumed nothing. DENY: the window is bounded: it opens only with a send and closes after POLL_WINDOW, and an
+    // idle session's receive parks (the test thread, the runtime's only one, stays almost off the CPU while it waits)
+    let (lb, st) = pair("pollwin");
+    rt().block_on(async move {
+        let mut sock = Sock::new(lb, buffer_len(DecodeLimits::PRE_HELLO)).expect("sock");
+        assert!(!sock.polling(), "no window before the lb sends");
+        let mut buf = [0u8; 64];
+        for i in 0..100u32 {
+            sock.send(Zeroizing::new(i.to_be_bytes().to_vec()))
+                .await
+                .expect("send");
+            assert!(sock.polling(), "the window opens with the send");
+            // storage has not answered yet: this receive polls, and is dropped
+            assert!(
+                tokio::time::timeout(Duration::from_micros(50), sock.recv())
+                    .await
+                    .is_err()
+            );
+            assert_eq!(st.recv(&mut buf).expect("storage reads"), 4);
+            st.send(&buf[..4]).expect("storage answers");
+            assert_eq!(packet(sock.recv().await), i.to_be_bytes());
+        }
+        tokio::time::sleep(POLL_WINDOW * 4).await;
+        assert!(!sock.polling(), "the window closes");
+        let cpu = thread_cpu_ns();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), sock.recv())
+                .await
+                .is_err()
+        );
+        let spent = Duration::from_nanos(thread_cpu_ns() - cpu);
+        assert!(
+            spent < Duration::from_millis(50),
+            "an idle receive parks: {spent:?} on CPU in 200 ms"
+        );
+        // and a later packet still arrives through the readiness wait
+        st.send(b"later").expect("storage sends");
+        assert_eq!(packet(sock.recv().await), b"later");
+    });
+}
+
 #[test]
 fn the_drain_after_the_session_drops_is_bounded_and_ends() {
     // Conn::drop shuts the lb's write side (storage reads EOF), and a short drain thread keeps the socket open while it
