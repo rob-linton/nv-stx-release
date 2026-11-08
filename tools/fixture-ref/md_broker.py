@@ -9,7 +9,8 @@ blocks separated by a blank line.
     python3 -I tools/fixture-ref/md_broker.py --write   regenerate the fixture file
     python3 -I tools/fixture-ref/md_broker.py --check   fail if the committed file differs
 
-Each block names its decoder (`op`: `request` or `answer`). `expect: ok` cases must decode in the Rust mirror
+Each block names its decoder (`op`: `request`, `answer`, or `answer-to:<request case>`, an answer decoded for the
+search of that request case, which it must fit: a count exactly when asked, the requested facets in order). `expect: ok` cases must decode in the Rust mirror
 (`nv_stx_metadata::broker`) to the values the test builds and re-encode byte for byte. `expect: reject` cases break one
 rule each (`why` names it) and must be refused by the decoder.
 """
@@ -55,13 +56,19 @@ def f_bytes(field, b):
     return b"" if len(b) == 0 else key(field, 2) + varint(len(b)) + b
 
 
+def f_str(field, b):
+    """A repeated `string` element: always written, even when empty."""
+    return key(field, 2) + varint(len(b)) + b
+
+
 def f_msg(field, b):
     """A message field: written whenever present, even when empty."""
     return key(field, 2) + varint(len(b)) + b
 
 
-def search(bucket=b"photos", prefix=b"a/", page=1000, cursor=b""):
-    return f_bytes(1, bucket) + f_bytes(2, prefix) + f_varint(3, page) + f_bytes(4, cursor)
+def search(bucket=b"photos", prefix=b"a/", page=1000, cursor=b"", want_count=False, facets=()):
+    return (f_bytes(1, bucket) + f_bytes(2, prefix) + f_varint(3, page) + f_bytes(4, cursor)
+            + f_varint(6, 1 if want_count else 0) + b"".join(f_str(7, f) for f in facets))
 
 
 def request(principal=PRINCIPAL, tenant=TENANT, namespace=NAMESPACE, trace=b"", op=None, with_op=True):
@@ -75,9 +82,25 @@ def hit(k=b"a/1", length=7, etag=b'"abc"', lm=1_700_000_000_000):
     return f_bytes(1, k) + f_varint(2, length) + f_bytes(3, etag) + f_varint(4, lm)
 
 
-def page(hits=None, nxt=b""):
+def count(value=0, exact=False):
+    return f_varint(1, value) + f_varint(2, 1 if exact else 0)
+
+
+def facet_value(value=b"image/jpeg", n=2):
+    return f_bytes(1, value) + f_varint(2, n)
+
+
+def facet(field=b"content_type", values=None, exact=False):
+    values = [facet_value()] if values is None else values
+    return f_bytes(1, field) + b"".join(f_msg(2, v) for v in values) + f_varint(3, 1 if exact else 0)
+
+
+def page(hits=None, nxt=b"", cnt=None, facets=()):
     hits = [hit()] if hits is None else hits
-    return b"".join(f_msg(1, h) for h in hits) + f_bytes(2, nxt)
+    body = b"".join(f_msg(1, h) for h in hits) + f_bytes(2, nxt)
+    if cnt is not None:
+        body += f_msg(4, cnt)
+    return body + b"".join(f_msg(5, f) for f in facets)
 
 
 def answer(pg=None, refused=0, with_page=True):
@@ -104,6 +127,15 @@ CASES = [
     ("request-long-prefix", "request", "reject", "key_prefix 1,025 bytes",
      request(op=search(prefix=b"k" * 1025))),
     ("request-long-cursor", "request", "reject", "cursor 4,097 bytes", request(op=search(cursor=bytes(4097)))),
+    # S4.2 slice f: want_count (6) and facets (7)
+    ("request-count-facets", "request", "ok", "want_count and the content_type facet",
+     request(op=search(want_count=True, facets=[b"content_type"]))),
+    ("request-five-facets", "request", "reject", "five facet names",
+     request(op=search(facets=[b"a", b"b", b"c", b"d", b"e"]))),
+    ("request-long-facet", "request", "reject", "a facet name of 65 bytes", request(op=search(facets=[b"f" * 65]))),
+    ("request-empty-facet", "request", "reject", "an empty facet name", request(op=search(facets=[b""]))),
+    ("request-twice-facet", "request", "reject", "a facet name twice",
+     request(op=search(facets=[b"content_type", b"content_type"]))),
     ("answer-page", "answer", "ok", "one hit and a 20-byte next", answer(pg=page(nxt=bytes([3] * 20)))),
     ("answer-empty-page", "answer", "ok", "an empty last page: page present, no hits, no next", answer(pg=b"")),
     ("answer-refused", "answer", "ok", "ERR_CONCEALED_NOT_FOUND", answer(refused=ERR_CONCEALED_NOT_FOUND, with_page=False)),
@@ -114,6 +146,29 @@ CASES = [
     ("answer-empty-key", "answer", "reject", "a hit with an empty key", answer(pg=page(hits=[hit(k=b"")]))),
     ("answer-long-etag", "answer", "reject", "a hit etag of 65 bytes", answer(pg=page(hits=[hit(etag=b"e" * 65)]))),
     ("answer-long-next", "answer", "reject", "next 4,097 bytes", answer(pg=page(nxt=bytes(4097)))),
+    # S4.2 slice f: count (4) and facets (5)
+    ("answer-count-facets", "answer", "ok", "a count of 3 (exact) and one facet of two values",
+     answer(pg=page(cnt=count(3, True),
+                    facets=[facet(values=[facet_value(b"image/jpeg", 2), facet_value(b"text/plain", 1)], exact=True)]))),
+    ("answer-count-inexact", "answer", "ok", "a count of 0, not exact: the message present with no field set",
+     answer(pg=page(hits=[], cnt=count()))),
+    ("answer-101-values", "answer", "reject", "a facet of 101 values",
+     answer(pg=page(facets=[facet(values=[facet_value(b"v", 1)] * 101)]))),
+    ("answer-long-value", "answer", "reject", "a facet value of 1,025 bytes",
+     answer(pg=page(facets=[facet(values=[facet_value(b"v" * 1025, 1)])]))),
+    ("answer-five-facets", "answer", "reject", "five facets",
+     answer(pg=page(facets=[facet(field=n) for n in [b"a", b"b", b"c", b"d", b"e"]]))),
+    # answer-to: decoded for the search of the named request case (`to`), which it must fit
+    ("answer-fits-count-facets", "answer-to:request-count-facets", "ok",
+     "the count and the content_type facet the request asked for",
+     answer(pg=page(cnt=count(3, True),
+                    facets=[facet(values=[facet_value(b"image/jpeg", 2), facet_value(b"text/plain", 1)], exact=True)]))),
+    ("answer-count-unasked", "answer-to:request-first-page", "reject", "a count the request did not ask for",
+     answer(pg=page(cnt=count(3, True)))),
+    ("answer-facet-unasked", "answer-to:request-first-page", "reject", "a facet the request did not ask for",
+     answer(pg=page(facets=[facet()]))),
+    ("answer-count-missing", "answer-to:request-count-facets", "reject", "no count though the request asked for it",
+     answer(pg=page(facets=[facet()]))),
 ]
 
 

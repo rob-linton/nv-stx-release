@@ -250,10 +250,14 @@ type Fx<'a> = LbAdapter<
 >;
 
 fn adapter(fx: &LbAdapterFixture) -> Fx<'_> {
+    adapter_over(fx, store())
+}
+
+fn adapter_over(fx: &LbAdapterFixture, store: MemPolicyStore) -> Fx<'_> {
     LbAdapter::new(AdapterPorts {
         endpoints: fx,
         assignments: fx,
-        store: store(),
+        store,
         guards: fx,
         opener: fx,
         clock: fx,
@@ -271,6 +275,20 @@ fn request(
     page: u16,
     cursor: Option<Vec<u8>>,
 ) -> Vec<u8> {
+    search_request(who, scope, bucket, prefix, page, cursor, false, &[])
+}
+
+#[allow(clippy::too_many_arguments)]
+fn search_request(
+    who: u8,
+    scope: NamespaceScope,
+    bucket: &str,
+    prefix: &str,
+    page: u16,
+    cursor: Option<Vec<u8>>,
+    want_count: bool,
+    facets: &[&str],
+) -> Vec<u8> {
     broker::encode_request(&BrokerRequest {
         principal: p(who),
         scope,
@@ -280,6 +298,8 @@ fn request(
             key_prefix: prefix.as_bytes().to_vec(),
             page_size: NonZeroU16::new(page).unwrap(),
             cursor,
+            want_count,
+            facets: facets.iter().map(|f| (*f).to_owned()).collect(),
         }),
     })
     .unwrap()
@@ -320,6 +340,8 @@ fn the_owner_finds_its_own_objects_by_prefix_and_pages_through_them() {
     let all = page(&f, &request(OWNER, a(), "photos", "", 1000, None));
     assert_eq!(keys(&all), ["a.txt", "photos/1.jpg", "photos/2.jpg", "zz"]);
     assert!(all.next.is_none());
+    // neither asked for: no count, no facets
+    assert!(all.count.is_none() && all.facets.is_empty());
     assert_eq!(all.hits[0].logical_length, 4_000);
     assert_eq!(all.hits[0].last_modified_ms, 1_762_000_000_123);
     let pre = page(&f, &request(OWNER, a(), "photos", "photos/", 1000, None));
@@ -432,6 +454,430 @@ fn a_selected_provider_without_an_admitted_instance_fails_closed() {
     let f = adapter(&fx);
     let (_, c) = refused(&f, &request(OWNER, a(), "photos", "", 10, None));
     assert_eq!(c, auz::AUZ_EVALUATOR_UNAVAILABLE);
+}
+
+// --- S4.2 slice f: per-hit authorization, counts and facets (SEAM-03 INV-MD-29, CT-MD-21) ---------------------------
+
+/// An Active member of A whom `photos`' bucket policy lets list and read, except under `secret/`.
+const READER: u8 = 0x53;
+
+/// `photos`' bucket policy, as the evaluator below reads it from the snapshot: members may list the bucket and read
+/// its objects; `s3:GetObject` under `secret/` is denied to anyone but the owner.
+const POLICY: &[u8] = b"members-read;deny-get:secret/";
+
+/// A stand-in for the namespace's selected authorization provider, reading [`POLICY`] from the snapshot's bucket
+/// policy document. Everything else is the owner-only decision, binding included.
+struct PolicyEvaluator;
+
+impl nv_stx_auth::decision::AuthorizationEvaluator for PolicyEvaluator {
+    fn identity(&self) -> nv_stx_auth::decision::EvaluatorIdentity {
+        nv_stx_auth::decision::EvaluatorIdentity {
+            name: "test.bucket-policy".into(),
+            generation: 1,
+        }
+    }
+
+    fn evaluate(
+        &self,
+        r: &AuthzRequest,
+        s: &AuthzSnapshot,
+    ) -> Result<nv_stx_auth::decision::AuthzDecision, nv_stx_auth::decision::AuthzError> {
+        use nv_stx_auth::decision::DenyReason;
+        let mut d = nv_stx_auth::decision::OwnerOnlyEvaluator.evaluate(r, s)?;
+        let doc = s
+            .bucket_policy
+            .as_ref()
+            .map_or(&[][..], |(_, d)| d.as_slice());
+        if d.effect != DecisionEffect::Deny(DenyReason::NotOwner)
+            || !doc.starts_with(b"members-read;")
+        {
+            return Ok(d);
+        }
+        let denied = doc
+            .split(|b| *b == b';')
+            .find_map(|part| part.strip_prefix(b"deny-get:"));
+        d.effect = match (&r.target, r.action.as_str()) {
+            (AuthzTarget::Bucket(_), "s3:ListBucket") => DecisionEffect::Allow,
+            (AuthzTarget::Object(_, k), "s3:GetObject")
+                if denied.is_some_and(|p| k.as_bytes().starts_with(p)) =>
+            {
+                DecisionEffect::Deny(DenyReason::NotOwner)
+            }
+            (AuthzTarget::Object(_, _), "s3:GetObject") => DecisionEffect::Allow,
+            _ => d.effect,
+        };
+        Ok(d)
+    }
+}
+
+/// The object `k` of A's `photos` (0x42) with its current version, whose `content_type` is `ct`.
+fn object_typed(m: &mut MemPolicyStore, k: &str, ct: &str) {
+    object(m, &a(), 0x42, k, EntryKind::Object);
+    let key = ObjectVersionKey {
+        bucket: BucketId::from_bytes([0x42; 16]).unwrap(),
+        key: ObjectKey::from_wire_bytes(k.as_bytes()).unwrap(),
+        generation: InternalGenerationId::from_bytes([0x77; 16]).unwrap(),
+    }
+    .encode_in(&a())
+    .unwrap();
+    put(
+        m,
+        &a(),
+        key,
+        &ObjectVersion {
+            generation: vec![0x77; 16],
+            version_seq: 1,
+            public_version: nv_stx_metadata::records::publication::PublicVersionKind::Versioned
+                as i32,
+            kind: EntryKind::Object as i32,
+            commit_id: vec![0x99; 16],
+            committed_at_ns: 1_762_000_000_123_456_789,
+            logical_length: 4_000,
+            etag: b"\"e1\"".to_vec(),
+            content_type: ct.as_bytes().to_vec(),
+            manifest_root: Some(ManifestRootRef {
+                manifest_id: vec![0x34; 16],
+                page_count: 1,
+                root_digest: vec![0xAB; 32],
+                page_format_version: 1,
+            }),
+            representation: Some(nv_stx_metadata::records::publication::Representation {
+                encryption_profile: vec![0x36; 16],
+                pipeline_digest_alg: 1,
+                pipeline_digest: vec![0x37; 32],
+                record_format_version: 1,
+            }),
+            policy_generation: 4,
+            placement_generation: 9,
+            owner_principal: vec![OWNER; 16],
+            ..Default::default()
+        },
+    );
+}
+
+/// [`store`]'s namespaces and buckets, with A's `photos` under [`POLICY`] holding `a.txt` and `zz` (text/plain),
+/// `photos/1.jpg` and `photos/2.jpg` (image/jpeg) and, when `secrets`, `secret/1` and `secret/2`
+/// (`application/x-secret`, a value only they carry) and `secret/3` (image/jpeg). The secrets sort between
+/// `photos/2.jpg` and `zz`, so a page's look-ahead has to pass them.
+fn policy_store(secrets: bool) -> MemPolicyStore {
+    let mut m = MemPolicyStore::default();
+    for s in [a(), b()] {
+        for stripe in 0..STRIPES {
+            let k = PolicyStripeKey {
+                scope: StripeScope::Namespace,
+                stripe,
+            }
+            .encode_in(&s)
+            .unwrap();
+            put(
+                &mut m,
+                &s,
+                k,
+                &PolicyStripe {
+                    policy_generation: 4,
+                },
+            );
+        }
+    }
+    seed_bucket(&mut m, &a(), "photos", 0x42, OWNER);
+    let bucket = BucketId::from_bytes([0x42; 16]).unwrap();
+    put(
+        &mut m,
+        &a(),
+        nv_stx_metadata::authority::BucketPolicyDocumentKey { bucket }
+            .encode_in(&a())
+            .unwrap(),
+        &nv_stx_metadata::records::policy_state::PolicyDocument {
+            document: POLICY.to_vec(),
+        },
+    );
+    for (k, ct) in [
+        ("a.txt", "text/plain"),
+        ("photos/1.jpg", "image/jpeg"),
+        ("photos/2.jpg", "image/jpeg"),
+        ("zz", "text/plain"),
+    ] {
+        object_typed(&mut m, k, ct);
+    }
+    if secrets {
+        for (k, ct) in [
+            ("secret/1", "application/x-secret"),
+            ("secret/2", "application/x-secret"),
+            ("secret/3", "image/jpeg"),
+        ] {
+            object_typed(&mut m, k, ct);
+        }
+    }
+    m
+}
+
+/// [`fixture_parts`] with A selecting a provider (admitted below as [`PolicyEvaluator`]) and [`READER`] a member.
+fn policy_fixture() -> LbAdapterFixture {
+    let mut si = stand_in();
+    si.authz_selection = Selection::Selected(nv_stx_types::ProviderRef {
+        package: nv_stx_types::id::PackageId::from_bytes([0x21; 16]).unwrap(),
+        release: nv_stx_types::id::ReleaseId::from_bytes([0x22; 16]).unwrap(),
+        release_digest: nv_stx_types::ArtifactDigest::from_cbe([0x23; 32]),
+    });
+    let mut parts = fixture_parts();
+    parts.namespace_authorities = vec![(a(), si)];
+    parts.principal_mirrors.push((a(), p(READER), 4));
+    parts.principal_facts.push((a(), p(READER), member(0x11)));
+    LbAdapterFixture::for_test(parts).unwrap()
+}
+
+fn policy_adapter(fx: &LbAdapterFixture, secrets: bool) -> Fx<'_> {
+    adapter_over(fx, policy_store(secrets)).with_authz_providers(std::sync::Arc::new(|_| {
+        Some(std::sync::Arc::new(PolicyEvaluator)
+            as std::sync::Arc<
+                dyn nv_stx_auth::decision::AuthorizationEvaluator,
+            >)
+    }))
+}
+
+fn count_of(p: &SearchPage) -> (u64, bool) {
+    let c = p.count.unwrap();
+    (c.value, c.exact)
+}
+
+/// The facet's values as text, and its `exact`.
+fn facet_of(p: &SearchPage) -> (Vec<(String, u64)>, bool) {
+    let f = &p.facets[0];
+    assert_eq!(f.field, "content_type");
+    (
+        f.values
+            .iter()
+            .map(|v| (String::from_utf8(v.value.clone()).unwrap(), v.count))
+            .collect(),
+        f.exact,
+    )
+}
+
+fn pairs(v: &[(&str, u64)]) -> Vec<(String, u64)> {
+    v.iter().map(|(s, n)| ((*s).to_owned(), *n)).collect()
+}
+
+#[test]
+fn authz_deny_and_allow_hits_counts_and_facets_are_over_the_hits_the_caller_may_read() {
+    let fx = policy_fixture();
+    let f = policy_adapter(&fx, true);
+    let all = |who| {
+        page(
+            &f,
+            &search_request(who, a(), "photos", "", 1000, None, true, &["content_type"]),
+        )
+    };
+    // DENY: the reader passes s3:ListBucket, but no `secret/` hit is returned, counted or faceted; the value only
+    // the secrets carry does not appear at all
+    let r = all(READER);
+    assert_eq!(keys(&r), ["a.txt", "photos/1.jpg", "photos/2.jpg", "zz"]);
+    assert!(r.next.is_none());
+    assert_eq!(count_of(&r), (4, true));
+    assert_eq!(
+        facet_of(&r),
+        (pairs(&[("image/jpeg", 2), ("text/plain", 2)]), true)
+    );
+    // DENY: a prefix that holds only denied objects answers as an empty range
+    let only = page(
+        &f,
+        &search_request(
+            READER,
+            a(),
+            "photos",
+            "secret/",
+            10,
+            None,
+            true,
+            &["content_type"],
+        ),
+    );
+    assert!(only.hits.is_empty() && only.next.is_none());
+    assert_eq!(count_of(&only), (0, true));
+    assert_eq!(facet_of(&only), (vec![], true));
+    // ALLOW: the owner, over the same objects, gets every hit, the full count and the secrets' value
+    let o = all(OWNER);
+    assert_eq!(
+        keys(&o),
+        [
+            "a.txt",
+            "photos/1.jpg",
+            "photos/2.jpg",
+            "secret/1",
+            "secret/2",
+            "secret/3",
+            "zz"
+        ]
+    );
+    assert_eq!(count_of(&o), (7, true));
+    // most frequent first, ties by value
+    assert_eq!(
+        facet_of(&o),
+        (
+            pairs(&[
+                ("image/jpeg", 3),
+                ("application/x-secret", 2),
+                ("text/plain", 2)
+            ]),
+            true
+        )
+    );
+    // ALLOW: the reader's own secret-free prefix is unaffected
+    assert_eq!(
+        keys(&page(
+            &f,
+            &request(READER, a(), "photos", "photos/", 10, None)
+        )),
+        ["photos/1.jpg", "photos/2.jpg"]
+    );
+}
+
+/// What a caller sees of one page: the hits, whether `next` was set, the count and the facets.
+type Seen = (Vec<SearchHit>, bool, Option<CountResult>, Vec<FacetResult>);
+
+/// Every page of one search, first to last.
+fn walk(f: &Fx<'_>, who: u8, page_size: u16, want_count: bool, facets: &[&str]) -> Vec<Seen> {
+    let mut out = Vec::new();
+    let mut cursor = None;
+    loop {
+        let p = page(
+            f,
+            &search_request(
+                who,
+                a(),
+                "photos",
+                "",
+                page_size,
+                cursor,
+                want_count,
+                facets,
+            ),
+        );
+        out.push((p.hits, p.next.is_some(), p.count, p.facets));
+        match p.next {
+            Some(n) => cursor = Some(n),
+            None => return out,
+        }
+        assert!(out.len() < 100, "the walk did not end");
+    }
+}
+
+#[test]
+fn a_denied_hit_changes_nothing_the_caller_sees() {
+    // XO (9 November 2026): the deny caller's search, with and without the `secret/` objects present, must give the
+    // same visible pages, `next` presence, following pages, count, facets and `exact`
+    let fx = policy_fixture();
+    let with = policy_adapter(&fx, true);
+    let without = policy_adapter(&fx, false);
+    let mut compared = 0;
+    for page_size in [1, 2, 3, 4, 5, 1000] {
+        for (want_count, facets) in [
+            (false, &[][..]),
+            (true, &[][..]),
+            (false, &["content_type"][..]),
+            (true, &["content_type"][..]),
+        ] {
+            let a_ = walk(&with, READER, page_size, want_count, facets);
+            let b_ = walk(&without, READER, page_size, want_count, facets);
+            assert_eq!(
+                a_, b_,
+                "page_size {page_size}, want_count {want_count}, facets {facets:?}"
+            );
+            compared += a_.len();
+            // the pages hold the four readable objects once each, and the last page has no `next`
+            let seen: Vec<_> = a_.iter().flat_map(|p| p.0.iter()).collect();
+            assert_eq!(seen.len(), 4);
+            assert!(!a_.last().unwrap().1);
+            if want_count {
+                assert!(a_.iter().all(|p| p.2.unwrap().exact));
+            }
+        }
+    }
+    // 4 option sets per size; pages per walk: 4, 2, 2, 1, 1, 1
+    assert_eq!(compared, 4 * (4 + 2 + 2 + 1 + 1 + 1));
+    // the owner's walk differs, so the comparison is not vacuous
+    assert_ne!(
+        walk(&with, OWNER, 3, true, &["content_type"]),
+        walk(&without, OWNER, 3, true, &["content_type"])
+    );
+}
+
+#[test]
+fn the_budget_ends_the_count_and_the_facets_inexact() {
+    let fx = fixture();
+    // A's photos: a.txt, gone (a delete marker), photos/1.jpg, photos/2.jpg, zz
+    let full = page(
+        &adapter(&fx),
+        &search_request(OWNER, a(), "photos", "", 1000, None, true, &[]),
+    );
+    assert_eq!(count_of(&full), (4, true));
+    // two heads: the page stops on the budget, truncated, with a position to resume from
+    let f = adapter(&fx).with_search_scan_budget(2);
+    let p = page(
+        &f,
+        &search_request(OWNER, a(), "photos", "", 1000, None, true, &[]),
+    );
+    assert_eq!(keys(&p), ["a.txt"]);
+    assert_eq!(count_of(&p), (1, false));
+    let q = page(
+        &f,
+        &search_request(OWNER, a(), "photos", "", 1000, p.next.clone(), true, &[]),
+    );
+    assert_eq!(keys(&q), ["photos/1.jpg", "photos/2.jpg"]);
+    // three heads with a full page of one: the page ends at photos/1.jpg, the count stops there, not exact
+    let f = adapter(&fx).with_search_scan_budget(3);
+    let p = page(
+        &f,
+        &search_request(OWNER, a(), "photos", "", 1, None, true, &[]),
+    );
+    assert_eq!(keys(&p), ["a.txt"]);
+    assert!(p.next.is_some());
+    assert_eq!(count_of(&p), (2, false));
+}
+
+#[test]
+fn the_named_residual_denied_heads_spend_the_budget() {
+    // documented in the module docs: the budget counts examined heads, denied ones too. With a budget of five heads
+    // the reader's scan stops inside the secrets when they are present (not exact) and reaches the end without them
+    let fx = policy_fixture();
+    let req = search_request(READER, a(), "photos", "", 1000, None, true, &[]);
+    let with = page(&policy_adapter(&fx, true).with_search_scan_budget(5), &req);
+    let without = page(&policy_adapter(&fx, false).with_search_scan_budget(5), &req);
+    assert_eq!(count_of(&with), (3, false));
+    assert!(with.next.is_some());
+    assert_eq!(count_of(&without), (4, true));
+    assert!(without.next.is_none());
+    // still never a denied key, and the next page goes on to the readable rest
+    let rest = page(
+        &policy_adapter(&fx, true).with_search_scan_budget(5),
+        &search_request(READER, a(), "photos", "", 1000, with.next, true, &[]),
+    );
+    assert_eq!(keys(&rest), ["zz"]);
+}
+
+#[test]
+fn an_unknown_facet_field_is_refused_before_any_read() {
+    let fx = fixture();
+    let f = adapter(&fx);
+    let (owner, c) = refused(
+        &f,
+        &search_request(OWNER, a(), "photos", "", 10, None, false, &["size"]),
+    );
+    assert_eq!(c, err::ERR_FEATURE_DISABLED);
+    // the same bytes for a stranger and a bucket that does not exist: the request alone decides
+    let (stranger, _) = refused(
+        &f,
+        &search_request(
+            STRANGER,
+            a(),
+            "nothing-here",
+            "",
+            10,
+            None,
+            false,
+            &["content_type", "size"],
+        ),
+    );
+    assert_eq!(stranger, owner);
 }
 
 fn fixture_parts() -> FixtureParts {

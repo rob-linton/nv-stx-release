@@ -95,7 +95,7 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      system health show\n          \
      system audit list [--page-size <n>] [--cursor <cursor>]\n          \
      config show\n          \
-     search --tenant <tenant_id> --namespace <namespace_id> --bucket <name> [--prefix <p>] [--page-size <n>] [--cursor <cursor>]\n          \
+     search --tenant <tenant_id> --namespace <namespace_id> --bucket <name> [--prefix <p>] [--page-size <n>] [--cursor <cursor>] [--count] [--facet <field>]...\n          \
      trust show\n          \
      trust update --file <policy.json> --if-match <generation> --idempotency-key <key>\n          \
      trust reprovision --file <policy.json> [--over-unreadable <n>]   (local: sudo, agent.admin.local; no --endpoint)\n          \
@@ -236,9 +236,9 @@ pub(crate) enum Command {
     /// `config show` (S5c-R5): `GET /v1/system/config`. The table is key/value rows NODE, GENERATION, DESIRED,
     /// DEVELOPMENT and VERIFICATION, then the footprint.
     ConfigShow,
-    /// `search --tenant <id> --namespace <id> --bucket <name> [--prefix <p>] [--page-size <n>] [--cursor <cursor>]`
-    /// (S4.2 c): `POST /v1/search` with this JSON body. The table is KEY SIZE ETAG LAST-MODIFIED-MS; the next cursor
-    /// goes to stderr.
+    /// `search --tenant <id> --namespace <id> --bucket <name> [--prefix <p>] [--page-size <n>] [--cursor <cursor>]
+    /// [--count] [--facet <field>]...` (S4.2 c, f): `POST /v1/search` with this JSON body. The table is KEY SIZE ETAG
+    /// LAST-MODIFIED-MS, then the count and each facet's VALUE COUNT rows when asked; the next cursor goes to stderr.
     Search(nv_stx_mgmt_api::search::SearchRequest),
     /// `trust show` (S6-R21): `GET /v1/system/trust`.
     TrustShow,
@@ -616,20 +616,50 @@ pub(crate) fn get_target(c: &Command) -> Option<String> {
     }
 }
 
-/// The `search` table: KEY SIZE ETAG LAST-MODIFIED-MS, one row per hit in key order; `None` when the body is not a
-/// page, and the raw body is printed instead.
+/// The `search` table: KEY SIZE ETAG LAST-MODIFIED-MS, one row per hit in key order; then, when the page carries
+/// them (S4.2 f), a `COUNT` line and, per facet, a `FACET <field>` line with its VALUE COUNT rows. An inexact count
+/// or facet says `(at least: the search budget ended early)` or `(top 100)`. `None` when the body is not a page, and
+/// the raw body is printed instead.
 pub(crate) fn search_table(body: &[u8]) -> Option<String> {
     let v: nv_stx_mgmt_api::search::SearchPageView = serde_json::from_slice(body).ok()?;
-    let mut rows = vec![[
-        "KEY".to_owned(),
-        "SIZE".to_owned(),
-        "ETAG".to_owned(),
-        "LAST-MODIFIED-MS".to_owned(),
-    ]];
-    for h in v.hits {
-        rows.push([h.key, h.size_bytes, h.etag, h.last_modified_ms.to_string()]);
+    let mut s = columns(
+        [
+            "KEY".to_owned(),
+            "SIZE".to_owned(),
+            "ETAG".to_owned(),
+            "LAST-MODIFIED-MS".to_owned(),
+        ],
+        v.hits
+            .into_iter()
+            .map(|h| [h.key, h.size_bytes, h.etag, h.last_modified_ms.to_string()]),
+    );
+    if let Some(c) = v.count {
+        let note = if c.exact {
+            ""
+        } else {
+            " (at least: the search budget ended early)"
+        };
+        s.push_str(&format!("COUNT {}{note}\n", c.value));
     }
-    let mut w = [0usize; 4];
+    for f in v.facets {
+        let note = if f.exact {
+            ""
+        } else {
+            " (inexact: the budget ended early or top 100 shown)"
+        };
+        s.push_str(&format!("FACET {}{note}\n", f.field));
+        s.push_str(&columns(
+            ["VALUE".to_owned(), "COUNT".to_owned()],
+            f.values.into_iter().map(|x| [x.value, x.count.to_string()]),
+        ));
+    }
+    Some(s)
+}
+
+/// Rows under a header, each column as wide as its widest cell, two spaces apart.
+fn columns<const N: usize>(header: [String; N], rows: impl Iterator<Item = [String; N]>) -> String {
+    let rows: Vec<[String; N]> = core::iter::once(header).chain(rows).collect();
+    let mut w = [0usize; N];
     for r in &rows {
         for (wi, c) in w.iter_mut().zip(r) {
             *wi = (*wi).max(c.chars().count());
@@ -641,7 +671,7 @@ pub(crate) fn search_table(body: &[u8]) -> Option<String> {
         s.push_str(line.join("  ").trim_end());
         s.push('\n');
     }
-    Some(s)
+    s
 }
 
 /// One remote command.
@@ -749,9 +779,26 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
     let (mut page_size, mut cursor) = (None, None);
     // S4.2 c: `search`'s own options (with --page-size and --cursor)
     let (mut tenant, mut namespace, mut bucket, mut prefix) = (None, None, None, None);
+    // S4.2 f: `search`'s --count (a flag) and --facet (repeatable)
+    let (mut count, mut facets) = (false, Vec::new());
     let mut it = argv.iter();
     let mut words = Vec::new();
     while let Some(&a) = it.next() {
+        if a == "--count" {
+            if count {
+                return Err("--count given twice".to_owned());
+            }
+            count = true;
+            continue;
+        }
+        if a == "--facet" {
+            let v = it
+                .next()
+                .filter(|v| !v.is_empty())
+                .ok_or_else(|| "--facet needs a value".to_owned())?;
+            facets.push((*v).to_owned());
+            continue;
+        }
         let slot = match a {
             "--endpoint" => &mut endpoint,
             "--ca-file" => &mut ca_file,
@@ -869,6 +916,8 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                 key_prefix: prefix.unwrap_or_default().to_owned(),
                 page_size,
                 cursor: cursor.map(str::to_owned),
+                want_count: count,
+                facets: facets.clone(),
             })
         }
         (["trust", "show"], None) => Command::TrustShow,
@@ -892,7 +941,7 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                  `node footprint`, `node show|roles|services [<node_id>]`, `node ownership list [--node <node_id>]`, \
                  `node topology show [--node <node_id>]`, `node resource-policy get [--node <node_id>]`, \
                  `system health show`, `system audit list [--page-size <n>] [--cursor <cursor>]`, `config show`, \
-                 `search --tenant <id> --namespace <id> --bucket <name> [--prefix <p>]`, `trust show`, `operations list`, `operations show <op_id>`, \
+                 `search --tenant <id> --namespace <id> --bucket <name> [--prefix <p>] [--count] [--facet <field>]`, `trust show`, `operations list`, `operations show <op_id>`, \
                  `plugins upload <file.nvx> [--resume <upload_id>]`, \
                  `plugins uploads show|delete <upload_id>` and `console bindings show <binding_id>`"
                     .to_owned(),
@@ -909,11 +958,17 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
             "--page-size and --cursor belong to `system audit list` and `search` only".to_owned(),
         );
     }
-    if (tenant.is_some() || namespace.is_some() || bucket.is_some() || prefix.is_some())
+    if (tenant.is_some()
+        || namespace.is_some()
+        || bucket.is_some()
+        || prefix.is_some()
+        || count
+        || !facets.is_empty())
         && !matches!(command, Command::Search(_))
     {
         return Err(
-            "--tenant, --namespace, --bucket and --prefix belong to `search` only".to_owned(),
+            "--tenant, --namespace, --bucket, --prefix, --count and --facet belong to `search` only"
+                .to_owned(),
         );
     }
     if node_flag.is_some()

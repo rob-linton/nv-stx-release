@@ -25,8 +25,112 @@ fn search(prefix: &[u8], page: u16, cursor: Option<Vec<u8>>) -> BrokerRequest {
             key_prefix: prefix.to_vec(),
             page_size: NonZeroU16::new(page).unwrap(),
             cursor,
+            want_count: false,
+            facets: vec![],
         }),
     }
+}
+
+fn with_facets(mut r: BrokerRequest, want_count: bool, facets: &[&str]) -> BrokerRequest {
+    let BrokerOp::Search(s) = &mut r.op;
+    s.want_count = want_count;
+    s.facets = facets.iter().map(|f| (*f).to_owned()).collect();
+    r
+}
+
+fn counted_page(count: Option<CountResult>, facets: &[&str]) -> BrokerAnswer {
+    BrokerAnswer::Page(SearchPage {
+        count,
+        facets: facets
+            .iter()
+            .map(|f| FacetResult {
+                field: (*f).to_owned(),
+                values: vec![FacetValue {
+                    value: b"image/jpeg".to_vec(),
+                    count: 2,
+                }],
+                exact: true,
+            })
+            .collect(),
+        ..SearchPage::default()
+    })
+}
+
+#[test]
+fn want_count_and_facets_round_trip_and_their_bounds_hold() {
+    let r = with_facets(search(b"", 10, None), true, &["content_type"]);
+    assert_eq!(decode_request(&encode_request(&r).unwrap()).unwrap(), r);
+    let four = with_facets(search(b"", 10, None), false, &["a", "b", "c", "d"]);
+    assert_eq!(
+        decode_request(&encode_request(&four).unwrap()).unwrap(),
+        four
+    );
+    // DENY: five names, a 65-byte name, an empty name, a name twice; refused on encode as on decode
+    let long = "n".repeat(FACET_NAME_MAX + 1);
+    for bad in [
+        vec!["a", "b", "c", "d", "e"],
+        vec![long.as_str()],
+        vec![""],
+        vec!["content_type", "content_type"],
+    ] {
+        let r = with_facets(search(b"", 10, None), false, &bad);
+        assert!(encode_request(&r).is_err(), "{bad:?}");
+        let mut w =
+            pb::BrokerRequest::decode(encode_request(&search(b"", 10, None)).unwrap().as_slice())
+                .unwrap();
+        w.search.as_mut().unwrap().facets = bad.iter().map(|s| (*s).to_owned()).collect();
+        assert!(decode_request(&w.encode_to_vec()).is_err(), "{bad:?}");
+    }
+}
+
+#[test]
+fn a_page_carries_a_count_and_facets_only_when_asked() {
+    let asked = with_facets(search(b"", 10, None), true, &["content_type"]);
+    let BrokerOp::Search(asked) = &asked.op;
+    let plain = search(b"", 10, None);
+    let BrokerOp::Search(plain) = &plain.op;
+    let page = counted_page(
+        Some(CountResult {
+            value: 3,
+            exact: true,
+        }),
+        &["content_type"],
+    );
+    let bytes = encode_answer(&page).unwrap();
+    assert_eq!(decode_answer_for(&bytes, asked).unwrap(), page);
+    // DENY: the same page answering a request that asked for neither; a count missing; another field
+    assert!(decode_answer_for(&bytes, plain).is_err());
+    let no_count = encode_answer(&counted_page(None, &["content_type"])).unwrap();
+    assert!(decode_answer_for(&no_count, asked).is_err());
+    let other = encode_answer(&counted_page(
+        Some(CountResult {
+            value: 0,
+            exact: false,
+        }),
+        &["size"],
+    ))
+    .unwrap();
+    assert!(decode_answer_for(&other, asked).is_err());
+    // a refusal fits any request
+    let refused = encode_answer(&BrokerAnswer::Refused(err::ERR_FEATURE_DISABLED)).unwrap();
+    assert!(decode_answer_for(&refused, asked).is_ok());
+    // DENY: 101 values, a 1,025-byte value, five facets
+    let mut w = pb::BrokerAnswer::decode(bytes.as_slice()).unwrap();
+    w.page.as_mut().unwrap().facets[0].values = vec![
+        pb::FacetValue {
+            value: b"v".to_vec(),
+            count: 1
+        };
+        FACET_VALUES_MAX + 1
+    ];
+    assert!(decode_answer(&w.encode_to_vec()).is_err());
+    w.page.as_mut().unwrap().facets[0].values = vec![pb::FacetValue {
+        value: vec![b'v'; FACET_VALUE_MAX + 1],
+        count: 1,
+    }];
+    assert!(decode_answer(&w.encode_to_vec()).is_err());
+    let five = counted_page(None, &["a", "b", "c", "d", "e"]);
+    assert!(encode_answer(&five).is_err());
 }
 
 #[test]
@@ -79,6 +183,7 @@ fn an_answer_is_exactly_one_of_a_page_and_a_registered_refusal() {
             last_modified_ms: 1_700_000_000_000,
         }],
         next: Some(vec![3; 20]),
+        ..SearchPage::default()
     });
     assert_eq!(decode_answer(&encode_answer(&page).unwrap()).unwrap(), page);
     let empty = BrokerAnswer::Page(SearchPage::default());

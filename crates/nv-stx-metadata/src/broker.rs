@@ -9,7 +9,9 @@
 //! - **Request:** the session-verified principal, the namespace the caller selected (a selection, never authority:
 //!   CP-019 admits it only through that principal's `Active` membership, INV-MD-02), an optional 32-byte trace and the
 //!   search. A request never carries a role: the broker takes the peer's role from the socket (`SO_PEERCRED`).
-//! - **Answer:** one page, or one registered refusal code.
+//! - **Answer:** one page, or one registered refusal code. A page carries a count exactly when the request set
+//!   `want_count`, and one facet per requested field in the request's order ([`check_answer_for`]); both are over the
+//!   hits the caller may read (S4.2 slice f, SEAM-03 INV-MD-29).
 //!
 //! Decode is strict (exact ID lengths, no zero ID, presence explicit, bounds checked) and encode runs the same checks,
 //! so a writer cannot send what a reader refuses. Every failure is a [`BrokerReject`] (`ERR_MALFORMED_MESSAGE`). The
@@ -41,6 +43,14 @@ pub const KEY_PREFIX_MAX: usize = 1024;
 pub const CURSOR_MAX: usize = 4096;
 /// The longest stored ETag (§3.6.11 R3).
 pub const ETAG_MAX: usize = 64;
+/// The most facet fields one search may ask for, and one page may answer (SEAM-03 §3.11: at most 4).
+pub const FACETS_MAX: usize = 4;
+/// The longest facet field name.
+pub const FACET_NAME_MAX: usize = 64;
+/// The most values one facet answers (SEAM-03 §3.11: at most 100 buckets).
+pub const FACET_VALUES_MAX: usize = 100;
+/// The longest facet value: a stored `content_type` is at most 1 KiB (§3.6.11).
+pub const FACET_VALUE_MAX: usize = 1024;
 
 /// A refused broker message: malformed, out of bounds or of an unknown shape. Rendered as `ERR_MALFORMED_MESSAGE`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -134,6 +144,10 @@ pub struct SearchKeyPrefix {
     pub page_size: NonZeroU16,
     /// The previous page's continuation token (kind 6), opaque.
     pub cursor: Option<Vec<u8>>,
+    /// Whether the page carries the count of the hits the caller may read (§3.11 `want_count`).
+    pub want_count: bool,
+    /// The facet fields, by name (0..=4, each 1..=64 bytes, distinct). v1 serves `content_type` only.
+    pub facets: Vec<String>,
 }
 
 impl core::fmt::Debug for SearchKeyPrefix {
@@ -144,8 +158,49 @@ impl core::fmt::Debug for SearchKeyPrefix {
             .field("key_prefix_len", &self.key_prefix.len())
             .field("page_size", &self.page_size)
             .field("cursor", &self.cursor.is_some())
+            .field("want_count", &self.want_count)
+            .field("facets", &self.facets)
             .finish()
     }
+}
+
+/// The count of the hits the caller may read, from this page's start (SEAM-03 §3.11 `CountResult`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CountResult {
+    /// The authorized hits counted.
+    pub value: u64,
+    /// True only when the scan reached the end of the range inside the §3.11 budget.
+    pub exact: bool,
+}
+
+/// One facet value and the authorized hits that carry it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct FacetValue {
+    /// The value's bytes (0..=1,024).
+    pub value: Vec<u8>,
+    /// The authorized hits with this value.
+    pub count: u64,
+}
+
+impl core::fmt::Debug for FacetValue {
+    // object metadata is never rendered; only its length
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("FacetValue")
+            .field("value_len", &self.value.len())
+            .field("count", &self.count)
+            .finish()
+    }
+}
+
+/// One facet over the authorized hits (SEAM-03 §3.11 `FacetResult`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FacetResult {
+    /// The field, as the request named it.
+    pub field: String,
+    /// At most 100 values, most frequent first, ties by value.
+    pub values: Vec<FacetValue>,
+    /// False when the budget ended the scan early or more than 100 values were seen.
+    pub exact: bool,
 }
 
 /// One search hit: a current, visible object version.
@@ -178,6 +233,10 @@ pub struct SearchPage {
     pub hits: Vec<SearchHit>,
     /// The continuation token of the next page, when there is one (more hits, or the budget ended the page).
     pub next: Option<Vec<u8>>,
+    /// The count, present exactly when the request asked for it.
+    pub count: Option<CountResult>,
+    /// One result per requested facet field, in the request's order.
+    pub facets: Vec<FacetResult>,
 }
 
 /// One broker answer.
@@ -217,6 +276,10 @@ pub mod pb {
         pub page_size: u32,
         #[prost(bytes = "vec", tag = "4")]
         pub cursor: Vec<u8>,
+        #[prost(bool, tag = "6")]
+        pub want_count: bool,
+        #[prost(string, repeated, tag = "7")]
+        pub facets: Vec<String>,
     }
 
     /// `BrokerAnswer`.
@@ -235,6 +298,39 @@ pub mod pb {
         pub hits: Vec<SearchHit>,
         #[prost(bytes = "vec", tag = "2")]
         pub next: Vec<u8>,
+        #[prost(message, optional, tag = "4")]
+        pub count: Option<CountResult>,
+        #[prost(message, repeated, tag = "5")]
+        pub facets: Vec<FacetResult>,
+    }
+
+    /// `CountResult`.
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    pub struct CountResult {
+        #[prost(uint64, tag = "1")]
+        pub value: u64,
+        #[prost(bool, tag = "2")]
+        pub exact: bool,
+    }
+
+    /// `FacetResult`.
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    pub struct FacetResult {
+        #[prost(string, tag = "1")]
+        pub field: String,
+        #[prost(message, repeated, tag = "2")]
+        pub values: Vec<FacetValue>,
+        #[prost(bool, tag = "3")]
+        pub exact: bool,
+    }
+
+    /// `FacetValue`.
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    pub struct FacetValue {
+        #[prost(bytes = "vec", tag = "1")]
+        pub value: Vec<u8>,
+        #[prost(uint64, tag = "2")]
+        pub count: u64,
     }
 
     /// `SearchHit`.
@@ -273,6 +369,26 @@ fn check_search(s: &SearchKeyPrefix) -> Result<(), BrokerReject> {
     {
         return Err(reject("cursor is empty or over its bound"));
     }
+    check_facet_names(s.facets.iter().map(String::as_str))
+}
+
+/// At most 4 facet field names, each 1..=64 bytes, no name twice.
+fn check_facet_names<'a>(
+    names: impl ExactSizeIterator<Item = &'a str>,
+) -> Result<(), BrokerReject> {
+    if names.len() > FACETS_MAX {
+        return Err(reject("more than 4 facets"));
+    }
+    let mut seen: Vec<&str> = Vec::with_capacity(FACETS_MAX);
+    for n in names {
+        if n.is_empty() || n.len() > FACET_NAME_MAX {
+            return Err(reject("facet name is not 1..=64 bytes"));
+        }
+        if seen.contains(&n) {
+            return Err(reject("facet name named twice"));
+        }
+        seen.push(n);
+    }
     Ok(())
 }
 
@@ -284,6 +400,62 @@ fn check_hit(h: &SearchHit) -> Result<(), BrokerReject> {
         return Err(reject("hit etag is over 64 bytes"));
     }
     Ok(())
+}
+
+/// A page's own bounds: hits, `next`, and the facets (names as a request's, at most 100 values of at most 1,024
+/// bytes each).
+fn check_page(p: &SearchPage) -> Result<(), BrokerReject> {
+    if p.hits.len() > usize::from(SEARCH_PAGE_MAX) {
+        return Err(reject("more than 1,000 hits"));
+    }
+    for h in &p.hits {
+        check_hit(h)?;
+    }
+    if let Some(n) = &p.next
+        && (n.is_empty() || n.len() > CURSOR_MAX)
+    {
+        return Err(reject("next is empty or over its bound"));
+    }
+    check_facet_names(p.facets.iter().map(|f| f.field.as_str()))?;
+    for f in &p.facets {
+        if f.values.len() > FACET_VALUES_MAX {
+            return Err(reject("a facet has more than 100 values"));
+        }
+        if f.values.iter().any(|v| v.value.len() > FACET_VALUE_MAX) {
+            return Err(reject("a facet value is over 1,024 bytes"));
+        }
+    }
+    Ok(())
+}
+
+/// Whether answer `a` fits the search `s` it answers: a count exactly when `s.want_count`, and one facet per requested
+/// field, in the request's order. A refusal always fits.
+///
+/// # Errors
+/// A [`BrokerReject`] for a page that does not fit the request.
+pub fn check_answer_for(s: &SearchKeyPrefix, a: &BrokerAnswer) -> Result<(), BrokerReject> {
+    let BrokerAnswer::Page(p) = a else {
+        return Ok(());
+    };
+    if p.count.is_some() != s.want_count {
+        return Err(reject(
+            "count present without want_count, or absent with it",
+        ));
+    }
+    if !p.facets.iter().map(|f| &f.field).eq(s.facets.iter()) {
+        return Err(reject("facets are not the requested fields"));
+    }
+    Ok(())
+}
+
+/// [`decode_answer`], then [`check_answer_for`] the search it answers.
+///
+/// # Errors
+/// A [`BrokerReject`] for anything but one well-formed answer to `s`.
+pub fn decode_answer_for(bytes: &[u8], s: &SearchKeyPrefix) -> Result<BrokerAnswer, BrokerReject> {
+    let a = decode_answer(bytes)?;
+    check_answer_for(s, &a)?;
+    Ok(a)
 }
 
 /// Encodes a request after its shape check.
@@ -303,6 +475,8 @@ pub fn encode_request(r: &BrokerRequest) -> Result<Vec<u8>, BrokerReject> {
             key_prefix: s.key_prefix.clone(),
             page_size: u32::from(s.page_size.get()),
             cursor: s.cursor.clone().unwrap_or_default(),
+            want_count: s.want_count,
+            facets: s.facets.clone(),
         }),
     };
     let bytes = w.encode_to_vec();
@@ -364,6 +538,8 @@ pub fn decode_request(bytes: &[u8]) -> Result<BrokerRequest, BrokerReject> {
         } else {
             Some(s.cursor)
         },
+        want_count: s.want_count,
+        facets: s.facets,
     };
     check_search(&search)?;
     Ok(BrokerRequest {
@@ -381,17 +557,7 @@ pub fn decode_request(bytes: &[u8]) -> Result<BrokerRequest, BrokerReject> {
 pub fn encode_answer(a: &BrokerAnswer) -> Result<Vec<u8>, BrokerReject> {
     let w = match a {
         BrokerAnswer::Page(p) => {
-            for h in &p.hits {
-                check_hit(h)?;
-            }
-            if p.hits.len() > usize::from(SEARCH_PAGE_MAX) {
-                return Err(reject("more than 1,000 hits"));
-            }
-            if let Some(n) = &p.next
-                && (n.is_empty() || n.len() > CURSOR_MAX)
-            {
-                return Err(reject("next is empty or over its bound"));
-            }
+            check_page(p)?;
             pb::BrokerAnswer {
                 page: Some(pb::SearchPage {
                     hits: p
@@ -405,6 +571,26 @@ pub fn encode_answer(a: &BrokerAnswer) -> Result<Vec<u8>, BrokerReject> {
                         })
                         .collect(),
                     next: p.next.clone().unwrap_or_default(),
+                    count: p.count.map(|c| pb::CountResult {
+                        value: c.value,
+                        exact: c.exact,
+                    }),
+                    facets: p
+                        .facets
+                        .iter()
+                        .map(|f| pb::FacetResult {
+                            field: f.field.clone(),
+                            values: f
+                                .values
+                                .iter()
+                                .map(|v| pb::FacetValue {
+                                    value: v.value.clone(),
+                                    count: v.count,
+                                })
+                                .collect(),
+                            exact: f.exact,
+                        })
+                        .collect(),
                 }),
                 refused: 0,
             }
@@ -432,30 +618,41 @@ pub fn decode_answer(bytes: &[u8]) -> Result<BrokerAnswer, BrokerReject> {
     let w = pb::BrokerAnswer::decode(bytes).map_err(|_| reject("not a valid protobuf message"))?;
     match (w.page, w.refused) {
         (Some(p), 0) => {
-            if p.hits.len() > usize::from(SEARCH_PAGE_MAX) {
-                return Err(reject("more than 1,000 hits"));
-            }
-            let hits = p
-                .hits
-                .into_iter()
-                .map(|h| {
-                    let hit = SearchHit {
+            let page = SearchPage {
+                hits: p
+                    .hits
+                    .into_iter()
+                    .map(|h| SearchHit {
                         key: h.key,
                         logical_length: h.logical_length,
                         etag: h.etag,
                         last_modified_ms: h.last_modified_ms,
-                    };
-                    check_hit(&hit).map(|()| hit)
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            let next = if p.next.is_empty() {
-                None
-            } else if p.next.len() > CURSOR_MAX {
-                return Err(reject("next is over its bound"));
-            } else {
-                Some(p.next)
+                    })
+                    .collect(),
+                next: (!p.next.is_empty()).then_some(p.next),
+                count: p.count.map(|c| CountResult {
+                    value: c.value,
+                    exact: c.exact,
+                }),
+                facets: p
+                    .facets
+                    .into_iter()
+                    .map(|f| FacetResult {
+                        field: f.field,
+                        values: f
+                            .values
+                            .into_iter()
+                            .map(|v| FacetValue {
+                                value: v.value,
+                                count: v.count,
+                            })
+                            .collect(),
+                        exact: f.exact,
+                    })
+                    .collect(),
             };
-            Ok(BrokerAnswer::Page(SearchPage { hits, next }))
+            check_page(&page)?;
+            Ok(BrokerAnswer::Page(page))
         }
         (None, c) if c != 0 => ErrorCode::from_wire(c)
             .map(BrokerAnswer::Refused)
