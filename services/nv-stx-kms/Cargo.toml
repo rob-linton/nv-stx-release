@@ -39,6 +39,9 @@ tracing = { workspace = true }
 # tests/client_e2e.rs: the real lease client (SEAM-15) against the real `serve` binary; a test edge only, so the
 # SEAM-15 rule "the KMS links the proto, not the client" holds for every artifact (check-layers ignores dev edges)
 nv-stx-kms-client = { workspace = true }
+# src/tests.rs only: empties a genesis-created state store in place (every table dropped), the refusal serve's startup
+# must report as KMS_STATE_CORRUPT; the store's own format stays kms-core's
+redb = { workspace = true }
 
 [lints]
 workspace = true

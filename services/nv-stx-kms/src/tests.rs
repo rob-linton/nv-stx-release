@@ -1,9 +1,12 @@
-//! `serve` end to end over a real `kms.local` socket (WP-D3-14 slice 1 PR-B): the uid allow-list refuses before any
-//! byte is read (deny), an admitted `kms_client_config` client gets a `LeaseGrant` decided from the persisted state
-//! (allow), and a revoked version is `KEY_REVOKED` while the active one in the same session is granted (deny from
-//! state, paired). The state is built with kms-core's public APIs (the manifest codec, Shamir, the escrow
-//! constructions) the way the #1429 genesis does; the PKI is run-scoped and in memory (nv-stx-identity's public mgmt
-//! issuers, server SAN `kms.local`), written to PEM files for `serve`'s inputs.
+//! `serve` end to end over a real `kms.local` socket, over the SEAM-22 state store (WP-D3-14): startup refuses an
+//! absent, emptied or deleted store (`KMS_STATE_CORRUPT`, nothing created), fewer than k shares and a foreign AuSK key
+//! (deny), and opens a genesis-created store with k shares (allow); the uid allow-list refuses before any byte is read
+//! (deny); an admitted `kms_client_config` client gets a `LeaseGrant` decided over the store and recorded in it
+//! (allow); a revoked version is `KEY_REVOKED` while the active one in the same session is granted, and a revocation
+//! committed while serving refuses the next request (deny from state, paired); entry indices continue across a
+//! restart. The state is built with kms-core's public APIs the way `kms-feasibility genesis` does (the manifest codec,
+//! Shamir, the escrow constructions, `Store::genesis` and its write API); the PKI is run-scoped and in memory
+//! (nv-stx-identity's public mgmt issuers, server SAN `kms.local`), written to PEM files for `serve`'s inputs.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::cell::RefCell;
@@ -13,8 +16,8 @@ use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use aws_lc_rs::encoding::AsDer;
@@ -27,6 +30,10 @@ use nv_stx_identity::cert::{
 };
 use nv_stx_identity::keystore::{KeyStoreError, ServiceKeyStore};
 use nv_stx_identity::tls::{TlsProfile, kms_client_config, verify_negotiated};
+use nv_stx_kms_core::policy::KeyVersionState;
+use nv_stx_kms_core::seal::shamir::Share;
+use nv_stx_kms_core::state::records::RevocationReason;
+use nv_stx_kms_core::state::store::STORE_FILE;
 use nv_stx_kms_proto::frame::{
     DEFAULT_MAX_BODY, Flags, FrameHeader, HEADER_LEN, decode_body, encode_frame,
 };
@@ -42,10 +49,12 @@ use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 use zeroize::Zeroizing;
 
-use crate::serve::{self, Served, Service};
+use crate::serve::{self, Served, Service, store_dir};
 use crate::session::{Authority, Ended, wall_clock_ms};
-// the scratch directories, the genesis and PEM writing, shared with tests/client_e2e.rs
-use crate::test_fixtures::{Fixture, Scratch, genesis, pem, random16, write_file};
+// the scratch directories, the store genesis and PEM writing, shared with tests/client_e2e.rs
+use crate::test_fixtures::{
+    DEV, Fixture, Genesis, Scratch, genesis, pem, random16, test_now, write_file,
+};
 
 // ---- the run-scoped PKI
 
@@ -175,22 +184,57 @@ fn own_gid(dir: &Path) -> u32 {
 
 struct Bed {
     _scratch: Scratch,
+    state_dir: PathBuf,
     fixture: Fixture,
     pki: Pki,
     socket: PathBuf,
     listener: nv_stx_net::bind::UnixListenerHandle,
-    svc: Arc<Service>,
+    client_uids: Vec<u32>,
+    /// `None` only while a test restarts the service.
+    svc: Option<Arc<Service>>,
 }
 
-fn bed(tag: &str, versions: &[&str], client_uids: Vec<u32>) -> Bed {
+impl Bed {
+    fn svc(&self) -> &Arc<Service> {
+        self.svc.as_ref().unwrap()
+    }
+    fn authority(&self) -> &Authority {
+        &self.svc().authority
+    }
+    /// A new service over the same state (a restart): the old one releases the store first.
+    fn restart(&mut self) {
+        self.svc = None;
+        self.svc = Some(service(
+            &self.state_dir,
+            &self.fixture,
+            &self.pki,
+            self.client_uids.clone(),
+        ));
+    }
+}
+
+fn service(state_dir: &Path, f: &Fixture, pki: &Pki, client_uids: Vec<u32>) -> Arc<Service> {
+    let authority =
+        serve::open_authority(state_dir, &f.ausk_public, &f.all_shares(), Separation::Dpu).unwrap();
+    let tls = serve::load_tls(&pki.cert_chain, &pki.key_file, &pki.client_ca).unwrap();
+    Arc::new(Service {
+        tls: Arc::new(tls),
+        authority,
+        client_uids,
+        ids: proc_ids::current().unwrap(),
+        active: AtomicUsize::new(0),
+    })
+}
+
+fn bed(tag: &str, g: Genesis, client_uids: Vec<u32>) -> Bed {
     let scratch = Scratch::new(tag);
-    let state_dir = scratch.0.join("state");
+    let state_dir = scratch.0.join("state-dir");
     fs::DirBuilder::new()
         .mode(0o700)
         .create(&state_dir)
         .unwrap();
-    let fixture = genesis(&state_dir, versions, 1);
-    let pki = pki(&scratch.0, &NodeId::from_bytes(fixture.node()).unwrap());
+    let fixture = genesis(&state_dir, g);
+    let pki = pki(&scratch.0, &NodeId::from_bytes(fixture.node).unwrap());
     let runtime = scratch.0.join("run");
     fs::DirBuilder::new().mode(0o700).create(&runtime).unwrap();
     fs::set_permissions(
@@ -207,26 +251,16 @@ fn bed(tag: &str, versions: &[&str], client_uids: Vec<u32>) -> Bed {
     assert_eq!((d.mode() & 0o7777, d.gid()), (0o750, gid));
     let s = fs::symlink_metadata(&socket).unwrap();
     assert_eq!((s.mode() & 0o7777, s.gid()), (0o660, gid));
-    let tls = serve::load_tls(&pki.cert_chain, &pki.key_file, &pki.client_ca).unwrap();
-    let svc = Arc::new(Service {
-        tls: Arc::new(tls),
-        authority: Authority {
-            state_dir,
-            ausk_public: fixture.ausk_public.clone(),
-            separation: Separation::Dpu,
-            leases: Mutex::new(Vec::new()),
-        },
-        client_uids,
-        ids,
-        active: AtomicUsize::new(0),
-    });
+    let svc = service(&state_dir, &fixture, &pki, client_uids.clone());
     Bed {
         _scratch: scratch,
+        state_dir,
         fixture,
         pki,
         socket,
         listener,
-        svc,
+        client_uids,
+        svc: Some(svc),
     }
 }
 
@@ -235,7 +269,7 @@ fn one_session<T: Send>(b: &Bed, client: impl FnOnce() -> T + Send) -> (Served, 
     std::thread::scope(|s| {
         let server = s.spawn(|| {
             let (sock, cred) = b.listener.accept().unwrap();
-            serve::serve_connection(&b.svc, sock, &cred)
+            serve::serve_connection(b.svc(), sock, &cred)
         });
         let got = client();
         (server.join().unwrap(), got)
@@ -280,15 +314,15 @@ fn recv(tls: &mut Tls) -> (FrameHeader, Message) {
     (h, m)
 }
 
-fn hello(f: &Fixture, node_mode: u32) -> Message {
+fn hello_from(f: &Fixture, node: [u8; 16], node_mode: u32, last_revocation_seq: u64) -> Message {
     Message::Hello(wire::Hello {
         version: Some(ProtocolVersion::CURRENT),
         required_features: 0,
         optional_features: 0,
-        scope: Some(wire::SessionScope::namespace(&f.scope())),
+        scope: Some(wire::SessionScope::namespace(&f.scope)),
         role: 1,
-        node_id: f.node().to_vec(),
-        instance_id: f.instance().to_vec(),
+        node_id: node.to_vec(),
+        instance_id: f.instance.to_vec(),
         instance_generation: 1,
         admission_result: b"development-admission".to_vec(),
         transport_profile: Some(wire::ProfileRef {
@@ -304,8 +338,12 @@ fn hello(f: &Fixture, node_mode: u32) -> Message {
         max_body: DEFAULT_MAX_BODY,
         software_digest: vec![7u8; 32],
         purposes: vec![u32::from(KeyPurpose::ObjectRecord.code())],
-        last_revocation_seq: 1,
+        last_revocation_seq,
     })
+}
+
+fn hello(f: &Fixture, node_mode: u32) -> Message {
+    hello_from(f, f.node, node_mode, 0)
 }
 
 fn acquire(f: &Fixture, selector: KeySelector, mode: ReleaseMode) -> Message {
@@ -314,9 +352,9 @@ fn acquire(f: &Fixture, selector: KeySelector, mode: ReleaseMode) -> Message {
         request_id: random16().to_vec(),
         deadline_ms: 5_000,
         trace_context: vec![1u8; 32],
-        scope: Some(wire::SessionScope::namespace(&f.scope())),
+        scope: Some(wire::SessionScope::namespace(&f.scope)),
         body: Some(wire::request::Body::AcquireLease(wire::AcquireLease::new(
-            &f.domain(),
+            &f.domain,
             &selector,
             KeyOps::WRAP.union(KeyOps::UNWRAP),
             mode,
@@ -328,7 +366,7 @@ fn acquire(f: &Fixture, selector: KeySelector, mode: ReleaseMode) -> Message {
 
 fn exact(f: &Fixture, v: u64) -> KeySelector {
     KeySelector::Exact {
-        key_id: f.key_id(),
+        key_id: f.key_id,
         version: KeyVersion::new(v).unwrap(),
     }
 }
@@ -340,7 +378,141 @@ fn response(m: Message) -> wire::Response {
     }
 }
 
-// ---- the tests
+fn hello_ack(tls: &mut Tls) -> wire::HelloAck {
+    match recv(tls).1 {
+        Message::HelloAck(a) => a,
+        other => panic!("expected HELLO_ACK, got {other:?}"),
+    }
+}
+
+fn close(tls: &mut Tls) {
+    tls.conn.send_close_notify();
+    let _ = tls.flush();
+}
+
+/// A state directory of its own (no service, no socket).
+fn state_only(tag: &str, g: Genesis) -> (Scratch, PathBuf, Fixture) {
+    let scratch = Scratch::new(tag);
+    let state_dir = scratch.0.join("state-dir");
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&state_dir)
+        .unwrap();
+    let f = genesis(&state_dir, g);
+    (scratch, state_dir, f)
+}
+
+#[track_caller]
+fn refused(state_dir: &Path, f: &Fixture, shares: &[Share]) -> String {
+    match serve::open_authority(state_dir, &f.ausk_public, shares, Separation::Dpu) {
+        Ok(_) => panic!("serve's startup accepted the state"),
+        Err(e) => e,
+    }
+}
+
+// ---- startup over the store
+
+/// DENY: a state directory with a valid manifest and no store, and one whose store directory is empty, are refused
+/// with `KMS_STATE_CORRUPT`, and no store file is created; PRESERVE: a genesis-created store opens with the same
+/// manifest and share.
+#[test]
+fn startup_refuses_a_missing_store_and_creates_none() {
+    let (_s, state_dir, f) = state_only(
+        "nostore",
+        Genesis {
+            store: false,
+            ..DEV
+        },
+    );
+    let e = refused(&state_dir, &f, &f.all_shares());
+    assert!(e.contains("KMS_STATE_CORRUPT"), "{e}");
+    assert!(!store_dir(&state_dir).exists(), "nothing was created");
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(store_dir(&state_dir))
+        .unwrap();
+    let e = refused(&state_dir, &f, &f.all_shares());
+    assert!(e.contains("KMS_STATE_CORRUPT"), "{e}");
+    assert!(
+        !store_dir(&state_dir).join(STORE_FILE).exists(),
+        "no store file appeared"
+    );
+    let (_s2, ok_dir, ok) = state_only("store", DEV);
+    let a =
+        serve::open_authority(&ok_dir, &ok.ausk_public, &ok.all_shares(), Separation::Dpu).unwrap();
+    assert_eq!(a.authority_id().as_bytes(), &ok.authority);
+    assert_eq!(*a.applied.lock().unwrap(), 8, "genesis wrote eight entries");
+    assert_eq!(a.store.lease_count().unwrap(), 0);
+}
+
+/// DENY: a store emptied in place (every table dropped, Meta included) and a deleted store file are refused with
+/// `KMS_STATE_CORRUPT`; the emptied store stays empty and the deleted one is not re-created.
+#[test]
+fn startup_refuses_an_emptied_or_deleted_store() {
+    let (_s, state_dir, f) = state_only("emptied", DEV);
+    let file = store_dir(&state_dir).join(STORE_FILE);
+    {
+        use redb::TableHandle;
+        let db = redb::Database::open(&file).unwrap();
+        let txn = db.begin_write().unwrap();
+        let names: Vec<String> = txn
+            .list_tables()
+            .unwrap()
+            .map(|h| h.name().to_string())
+            .collect();
+        assert!(!names.is_empty());
+        for n in &names {
+            let def: redb::TableDefinition<'_, &[u8], &[u8]> = redb::TableDefinition::new(n);
+            assert!(txn.delete_table(def).unwrap());
+        }
+        txn.commit().unwrap();
+    }
+    let e = refused(&state_dir, &f, &f.all_shares());
+    assert!(e.contains("KMS_STATE_CORRUPT"), "{e}");
+    {
+        use redb::ReadableDatabase;
+        let db = redb::Database::open(&file).unwrap();
+        let txn = db.begin_read().unwrap();
+        assert_eq!(txn.list_tables().unwrap().count(), 0, "still empty");
+    }
+    fs::remove_file(&file).unwrap();
+    let e = refused(&state_dir, &f, &f.all_shares());
+    assert!(e.contains("KMS_STATE_CORRUPT"), "{e}");
+    assert!(!file.exists(), "the deleted store is not re-created");
+}
+
+/// DENY: fewer than k shares (here 1 of a 2-of-3 authority), a share of another authority, and another authority's
+/// AuSK public key refuse startup; PRESERVE: any k shares start it.
+#[test]
+fn startup_needs_k_shares_and_the_pinned_ausk() {
+    let g = Genesis { k: 2, n: 3, ..DEV };
+    let (_s, state_dir, f) = state_only("kofn", g);
+    let e = refused(&state_dir, &f, &f.shares(&[0]));
+    assert!(e.contains("shares refused"), "{e}");
+    let e = refused(&state_dir, &f, &[]);
+    assert!(e.contains("shares refused"), "{e}");
+    let (_s2, _other_dir, other) = state_only("kofn-b", g);
+    let mut mixed = f.shares(&[0]);
+    mixed.extend(other.shares(&[1]));
+    assert!(refused(&state_dir, &f, &mixed).contains("shares refused"));
+    let foreign = Fixture {
+        ausk_public: other.ausk_public.clone(),
+        ..f.clone()
+    };
+    let e = refused(&state_dir, &foreign, &f.shares(&[0, 1]));
+    assert!(e.contains("KMS_STATE_CORRUPT"), "{e}");
+    for pair in [[0, 1], [1, 2], [0, 2]] {
+        serve::open_authority(
+            &state_dir,
+            &f.ausk_public,
+            &f.shares(&pair),
+            Separation::Host,
+        )
+        .unwrap();
+    }
+}
+
+// ---- sessions
 
 /// DENY: a peer whose uid is not on `--client-uid` is refused before the server reads any of its bytes, end to end
 /// over the socket: the server never runs TLS (a server that parsed the garbage would answer a TLS alert), and the
@@ -348,7 +520,7 @@ fn response(m: Message) -> wire::Response {
 #[test]
 fn peer_uid_off_the_list_is_refused_before_any_byte() {
     let own = proc_ids::current().unwrap().euid;
-    let b = bed("deny-uid", &["active"], vec![own.wrapping_add(1).max(1)]);
+    let b = bed("deny-uid", DEV, vec![own.wrapping_add(1).max(1)]);
     let (served, got) = one_session(&b, || {
         let mut sock = UnixStream::connect(&b.socket).unwrap();
         sock.set_read_timeout(Some(Duration::from_secs(10)))
@@ -363,21 +535,19 @@ fn peer_uid_off_the_list_is_refused_before_any_byte() {
 }
 
 /// ALLOW: an admitted peer (its uid listed) sends HELLO and AcquireLease with a `kms_client_config` client and gets a
-/// LeaseGrant decided from the persisted state: the manifest's authority and epoch, the key state's version, pool
-/// mode with no material and no SECRET_BODY. In the same session a `leased-working-key` request is refused at row 8,
-/// since this slice releases no key.
+/// LeaseGrant decided over the genesis-created store: its authority and term, version 1, pool mode with no material
+/// and no SECRET_BODY, at the entry after genesis's eight; the lease is recorded in the store before the answer. In
+/// the same session a `leased-working-key` request is refused at row 8 and records nothing.
 #[test]
-fn admitted_peer_gets_a_lease_grant_from_the_persisted_state() {
+fn admitted_peer_gets_a_lease_grant_recorded_in_the_store() {
     let own = proc_ids::current().unwrap().euid;
-    let b = bed("allow", &["active"], vec![own]);
+    let b = bed("allow", DEV, vec![own]);
     let f = &b.fixture;
+    assert_eq!(b.authority().store.lease_count().unwrap(), 0);
     let (served, (ack, grant_frame, lwk)) = one_session(&b, || {
         let mut tls = connect(&b);
         send(&mut tls, 0, &hello(f, NODE_MODE_DEVELOPMENT));
-        let ack = match recv(&mut tls).1 {
-            Message::HelloAck(a) => a,
-            other => panic!("expected HELLO_ACK, got {other:?}"),
-        };
+        let ack = hello_ack(&mut tls);
         send(
             &mut tls,
             1,
@@ -394,19 +564,19 @@ fn admitted_peer_gets_a_lease_grant_from_the_persisted_state() {
             ),
         );
         let lwk = response(recv(&mut tls).1);
-        tls.conn.send_close_notify();
-        let _ = tls.flush();
+        close(&mut tls);
         (ack, grant_frame, lwk)
     });
     assert_eq!(served, Served::Session(Ended::Closed { requests: 2 }));
     // HELLO_ACK: this authority, the observed hybrid transport, colocated custody, the operator's separation
-    assert_eq!(ack.authority_id, f.ids[0].to_vec());
+    assert_eq!(ack.authority_id, f.authority.to_vec());
     let report = ack.transport_report().unwrap();
     assert_eq!(report.kx_class(), KxClass::HybridPq);
     assert!(report.development_boundary());
     assert_eq!(report.separation(), Some(Separation::Dpu));
     assert_eq!(report.custody().id.as_str(), "kms-custody-colocated-dev");
-    assert!(!ack.resync, "the client's sequence equals the state's");
+    assert_eq!(ack.revocation_seq, 0);
+    assert!(!ack.resync, "the client's sequence equals the store's");
     // the grant
     let (h, m) = grant_frame;
     assert_eq!(h.stream_id, 1);
@@ -419,30 +589,44 @@ fn admitted_peer_gets_a_lease_grant_from_the_persisted_state() {
     let g = r.lease_grant().expect("a LeaseGrant");
     assert!(g.material.is_none());
     let key = g.key_ref().unwrap();
-    assert_eq!(key.authority().as_bytes(), &f.ids[0]);
-    assert_eq!(key.key_id().as_bytes(), &f.ids[8]);
+    assert_eq!(key.authority().as_bytes(), &f.authority);
+    assert_eq!(*key.key_id(), f.key_id);
     assert_eq!(key.version().get(), 1);
-    assert_eq!(g.stamp().unwrap().term(), 1, "the manifest's epoch");
+    let stamp = g.stamp().unwrap();
+    assert_eq!(
+        (stamp.term(), stamp.commit_index()),
+        (1, 9),
+        "the entry after genesis"
+    );
     assert_eq!(g.ttl_ms, 600_000);
-    assert_eq!(g.revocation_seq, 1);
+    assert_eq!(g.revocation_seq, 0);
     assert_eq!(g.mode, u32::from(ReleaseMode::PrewrappedPool.code()));
-    assert_eq!(b.svc.authority.leases.lock().unwrap().len(), 1);
+    // SEAM-22 INV-KMS-05: the grant is a committed lease record, and the refusal wrote none
+    assert_eq!(b.authority().store.lease_count().unwrap(), 1);
+    assert_eq!(*b.authority().applied.lock().unwrap(), 9);
     // row 8: a working key would leave custody, which this slice never does
     assert_eq!(lwk.status, u32::from(KeyStatus::ModeNotPermitted.code()));
     assert!(lwk.error.as_ref().is_some_and(|e| e.code != 0));
 }
 
-/// DENY from state, paired: a revoked version (from the persisted key state) is `KEY_REVOKED`, with an `ErrorStatus`
-/// the codec accepts; the active version in the same session is granted.
+/// DENY from state, paired: a version revoked in the store is `KEY_REVOKED`, with an `ErrorStatus` the codec accepts,
+/// and records nothing; the active version in the same session is granted and recorded.
 #[test]
 fn revoked_version_is_key_revoked_and_the_active_one_is_granted() {
     let own = proc_ids::current().unwrap().euid;
-    let b = bed("revoked", &["revoked", "active"], vec![own]);
+    let b = bed(
+        "revoked",
+        Genesis {
+            revoke_v1: true,
+            ..DEV
+        },
+        vec![own],
+    );
     let f = &b.fixture;
-    let (served, (revoked, active)) = one_session(&b, || {
+    let (served, (ack, revoked, active)) = one_session(&b, || {
         let mut tls = connect(&b);
         send(&mut tls, 0, &hello(f, NODE_MODE_DEVELOPMENT));
-        assert!(matches!(recv(&mut tls).1, Message::HelloAck(_)));
+        let ack = hello_ack(&mut tls);
         send(
             &mut tls,
             1,
@@ -455,11 +639,12 @@ fn revoked_version_is_key_revoked_and_the_active_one_is_granted() {
             &acquire(f, exact(f, 2), ReleaseMode::PrewrappedPool),
         );
         let active = response(recv(&mut tls).1);
-        tls.conn.send_close_notify();
-        let _ = tls.flush();
-        (revoked, active)
+        close(&mut tls);
+        (ack, revoked, active)
     });
     assert_eq!(served, Served::Session(Ended::Closed { requests: 2 }));
+    assert_eq!(ack.revocation_seq, 1, "the store's revocation sequence");
+    assert!(ack.resync, "the client is behind the store's sequence");
     assert_eq!(revoked.status, u32::from(KeyStatus::KeyRevoked.code()));
     assert!(revoked.body.is_none());
     // the KEY domain is not registered yet: the refusal carries ERR_UNKNOWN_CODE (fail closed, no retry)
@@ -468,16 +653,119 @@ fn revoked_version_is_key_revoked_and_the_active_one_is_granted() {
         Some(err::ERR_UNKNOWN_CODE.get())
     );
     assert_eq!(active.status, u32::from(KeyStatus::Ok.code()));
+    let g = active.lease_grant().unwrap();
+    assert_eq!(g.key_ref().unwrap().version().get(), 2);
+    assert_eq!(g.revocation_seq, 1);
+    assert_eq!(b.authority().store.lease_count().unwrap(), 1);
+}
+
+/// DENY from state, paired (SEAM-22 INV-KMS-06): version 1 is granted, then revoked in the store while the session
+/// is open; the next request for it in the same session is `KEY_REVOKED`, and the next `current` request finds no
+/// active version.
+#[test]
+fn revocation_committed_while_serving_refuses_the_next_request() {
+    let own = proc_ids::current().unwrap().euid;
+    let b = bed("live-revoke", DEV, vec![own]);
+    let f = &b.fixture;
+    let (served, (before, after, current)) = one_session(&b, || {
+        let mut tls = connect(&b);
+        send(&mut tls, 0, &hello(f, NODE_MODE_DEVELOPMENT));
+        let _ = hello_ack(&mut tls);
+        send(
+            &mut tls,
+            1,
+            &acquire(f, exact(f, 1), ReleaseMode::PrewrappedPool),
+        );
+        let before = response(recv(&mut tls).1);
+        {
+            let auth = b.authority();
+            let mut applied = auth.applied.lock().unwrap();
+            let e = auth.entry(*applied + 1, test_now());
+            auth.store
+                .transition_version(
+                    &e,
+                    &f.scope,
+                    &f.key_id,
+                    KeyVersion::new(1).unwrap(),
+                    KeyVersionState::Revoked,
+                    Some(RevocationReason::KeyCompromised),
+                )
+                .unwrap();
+            *applied += 1;
+        }
+        send(
+            &mut tls,
+            3,
+            &acquire(f, exact(f, 1), ReleaseMode::PrewrappedPool),
+        );
+        let after = response(recv(&mut tls).1);
+        send(
+            &mut tls,
+            5,
+            &acquire(f, KeySelector::CurrentForWrite, ReleaseMode::PrewrappedPool),
+        );
+        let current = response(recv(&mut tls).1);
+        close(&mut tls);
+        (before, after, current)
+    });
+    assert_eq!(served, Served::Session(Ended::Closed { requests: 3 }));
+    assert_eq!(before.status, u32::from(KeyStatus::Ok.code()));
+    assert_eq!(after.status, u32::from(KeyStatus::KeyRevoked.code()));
+    assert_ne!(current.status, u32::from(KeyStatus::Ok.code()));
+    assert_eq!(b.authority().store.lease_count().unwrap(), 1);
+}
+
+/// DENY: a node the store does not assign to the namespace is refused at HELLO (`DENIED_ADMISSION`); the assigned
+/// node of the same bed is admitted (the allow test above).
+#[test]
+fn unassigned_node_is_refused_at_hello() {
+    let own = proc_ids::current().unwrap().euid;
+    let b = bed("unassigned", DEV, vec![own]);
+    let f = &b.fixture;
+    let (served, got) = one_session(&b, || {
+        let mut tls = connect(&b);
+        send(
+            &mut tls,
+            0,
+            &hello_from(f, random16(), NODE_MODE_DEVELOPMENT, 0),
+        );
+        recv(&mut tls).1
+    });
     assert_eq!(
-        active
-            .lease_grant()
-            .unwrap()
-            .key_ref()
-            .unwrap()
-            .version()
-            .get(),
-        2
+        served,
+        Served::Session(Ended::SessionError(Some(KeyStatus::DeniedAdmission)))
     );
+    assert!(matches!(got, Message::SessionError(_)));
+}
+
+/// Entry indices continue across a restart (the store refuses a stale entry): a grant at entry 9, a restart that
+/// reopens the store with the same share, and the next grant at entry 10, both recorded.
+#[test]
+fn entries_continue_across_a_restart() {
+    let own = proc_ids::current().unwrap().euid;
+    let mut b = bed("restart", DEV, vec![own]);
+    let grant_index = |b: &Bed| {
+        let f = &b.fixture;
+        let (_, r) = one_session(b, || {
+            let mut tls = connect(b);
+            send(&mut tls, 0, &hello(f, NODE_MODE_DEVELOPMENT));
+            let _ = hello_ack(&mut tls);
+            send(
+                &mut tls,
+                1,
+                &acquire(f, KeySelector::CurrentForWrite, ReleaseMode::PrewrappedPool),
+            );
+            let r = response(recv(&mut tls).1);
+            close(&mut tls);
+            r
+        });
+        r.lease_grant().unwrap().stamp().unwrap().commit_index()
+    };
+    assert_eq!(grant_index(&b), 9);
+    b.restart();
+    assert_eq!(*b.authority().applied.lock().unwrap(), 9);
+    assert_eq!(grant_index(&b), 10);
+    assert_eq!(b.authority().store.lease_count().unwrap(), 2);
 }
 
 /// DENY: the colocated development KMS refuses a production node at HELLO (SESSION_ERROR
@@ -485,7 +773,7 @@ fn revoked_version_is_key_revoked_and_the_active_one_is_granted() {
 #[test]
 fn production_hello_is_a_session_error() {
     let own = proc_ids::current().unwrap().euid;
-    let b = bed("prod", &["active"], vec![own]);
+    let b = bed("prod", DEV, vec![own]);
     let f = &b.fixture;
     let (served, got) = one_session(&b, || {
         let mut tls = connect(&b);
@@ -509,22 +797,22 @@ fn production_hello_is_a_session_error() {
     }
 }
 
-/// A poisoned lease log never stamps HELLO_ACK with a guessed applied index: the development HELLO that
+/// A poisoned entry lock never stamps HELLO_ACK with a guessed applied index: the development HELLO that
 /// `admitted_peer_gets_a_lease_grant_from_the_persisted_state` admits is refused with KEY_UNAVAILABLE.
 #[test]
 fn poisoned_lease_lock_refuses_hello() {
     let own = proc_ids::current().unwrap().euid;
-    let b = bed("poison", &["active"], vec![own]);
+    let b = bed("poison", DEV, vec![own]);
     let f = &b.fixture;
-    let leases = &b.svc.authority.leases;
+    let applied = &b.svc.authority.applied;
     let poisoned = std::thread::scope(|s| {
         s.spawn(|| {
-            let _held = leases.lock().unwrap();
-            panic!("poison the lease log lock");
+            let _held = applied.lock().unwrap();
+            panic!("poison the entry lock");
         })
         .join()
     });
-    assert!(poisoned.is_err() && leases.is_poisoned());
+    assert!(poisoned.is_err() && applied.is_poisoned());
     let (served, got) = one_session(&b, || {
         let mut tls = connect(&b);
         send(&mut tls, 0, &hello(f, NODE_MODE_DEVELOPMENT));
@@ -557,7 +845,26 @@ fn key_file_must_be_private() {
     assert!(e.contains("group or other"), "{e}");
 }
 
-/// `serve`'s arguments: every required input, `--client-uid` repeatable, root and junk refused.
+/// A share is read from a descriptor: exactly 33 bytes decode; a short one is refused.
+#[test]
+fn share_is_read_from_a_descriptor() {
+    use std::os::fd::AsRawFd;
+    let (_s, state_dir, f) = state_only("sharefd", DEV);
+    let p = state_dir.join("share");
+    write_file(&p, &f.shares[0], 0o600);
+    let file = fs::File::open(&p).unwrap();
+    let fd = u32::try_from(file.as_raw_fd()).unwrap();
+    let share = serve::read_share(fd).unwrap();
+    serve::open_authority(&state_dir, &f.ausk_public, &[share], Separation::Dpu).unwrap();
+    let short = state_dir.join("short");
+    write_file(&short, &f.shares[0][..32], 0o600);
+    let file = fs::File::open(&short).unwrap();
+    let e = serve::read_share(u32::try_from(file.as_raw_fd()).unwrap()).unwrap_err();
+    assert!(e.contains("33 bytes"), "{e}");
+}
+
+/// `serve`'s arguments: every required input, `--client-uid` and `--share-fd` repeatable, root, standard streams,
+/// duplicates and junk refused.
 #[test]
 fn serve_arguments() {
     let base = [
@@ -577,18 +884,44 @@ fn serve_arguments() {
     let args = |extra: &[&str]| -> Vec<String> {
         base.iter().chain(extra).map(|s| (*s).to_owned()).collect()
     };
-    let a = serve::parse_args(&args(&["--client-uid", "1001", "--client-uid", "1002"])).unwrap();
+    let a = serve::parse_args(&args(&[
+        "--client-uid",
+        "1001",
+        "--client-uid",
+        "1002",
+        "--share-fd",
+        "3",
+        "--share-fd",
+        "4",
+    ]))
+    .unwrap();
     assert_eq!(a.client_uids, vec![1001, 1002]);
+    assert_eq!(a.share_fds, vec![3, 4]);
     assert_eq!(a.socket, PathBuf::from("/run/nv-stx/kms/local.sock"));
     assert_eq!(a.client_group, "nvstx-kmsclient");
     assert_eq!(a.separation, Separation::Host);
     for bad in [
         &[][..],
-        &["--client-uid", "0"][..],
-        &["--client-uid", "01001"][..],
-        &["--client-uid", "x"][..],
-        &["--client-uid", "1001", "--socket", "/a", "--socket", "/b"][..],
-        &["--client-uid", "1001", "--bogus", "1"][..],
+        &["--share-fd", "3"][..],
+        &["--client-uid", "1001"][..],
+        &["--client-uid", "0", "--share-fd", "3"][..],
+        &["--client-uid", "01001", "--share-fd", "3"][..],
+        &["--client-uid", "x", "--share-fd", "3"][..],
+        &["--client-uid", "1001", "--share-fd", "0"][..],
+        &["--client-uid", "1001", "--share-fd", "2"][..],
+        &["--client-uid", "1001", "--share-fd", "3", "--share-fd", "3"][..],
+        &["--client-uid", "1001", "--share-fd", "03"][..],
+        &[
+            "--client-uid",
+            "1001",
+            "--share-fd",
+            "3",
+            "--socket",
+            "/a",
+            "--socket",
+            "/b",
+        ][..],
+        &["--client-uid", "1001", "--share-fd", "3", "--bogus", "1"][..],
     ] {
         assert!(serve::parse_args(&args(bad)).is_err(), "{bad:?}");
     }

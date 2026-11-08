@@ -38,7 +38,12 @@
 //!
 //! - `lease --state-dir D --ausk-public P --separation dpu|host [--socket S] [--version current|N]` (task 3 (a)):
 //!   one `decide_lease` answered on the colocated `kms.local` socket (section "lease" below). `key-revoke --state-dir D
-//!   --version N` revokes a key version in the persisted key state, so the next `lease` for it is `KEY_REVOKED`.
+//!   --version N --ausk-public P --share-fd F...` revokes a key version in the state store (after unseal with k
+//!   shares, `nv_stx_kms_core::seal::unseal`) and then in the persisted key state, so the next `nv-stx-kms serve`
+//!   decision and the next `lease` for it are `KEY_REVOKED`. A store held open by a running serve refuses the write.
+//! - `genesis` also creates the SEAM-22 state store `nv-stx-kms serve` reads, under `<state-dir>/state` (0700), with
+//!   `Store::genesis` (the only creator) while the SEK and the AuSK are in memory, and writes the development facts
+//!   into it (`genesis_store`). It refuses, before writing anything, when that directory already exists.
 //!
 //! - `export --state-dir D --ausk-public P --share-fd F... --out B` and `verify-bundle --in B --ausk-public P`
 //!   (task 3 (b)): a `KmsBackupBundle v1` (`schemas/records/kms/backup-bundle.v1.md`) of the persisted state, written
@@ -114,7 +119,18 @@ use nv_stx_kms_core::seal::manifest::{
     UnsealManifest, WRAPPED_LEN,
 };
 use nv_stx_kms_core::seal::shamir::{self, SECRET_LEN, ShamirError, ShamirParams, Share};
+use nv_stx_kms_core::seal::unseal::{SekKeys, UnsealedStore, open_store, unseal_sek};
 use nv_stx_kms_core::secret_memory::{SecretArena, SecretSlot};
+use nv_stx_kms_core::state::ausk::AUSK_SLOT_LEN;
+use nv_stx_kms_core::state::records::{
+    AdmissionFeedRecord, AssignmentRecord, AuthorityRecord, KeyClass, KeyMaterialRef,
+    KeyPolicyRecord, NamespaceKeyDomainRecord, OfficerPolicy, PolicyPool, PolicyRate,
+    RevocationClass, RevocationReason, TrustDomain, WRAP_ALG_KMS_KWP_CTX_V1,
+};
+use nv_stx_kms_core::state::{
+    AuskSigner, AuthoritySigner, EntryContext, LineageCreate, OpenOptions as StoreOpenOptions,
+    Store, StoreError, VersionCreate,
+};
 use nv_stx_kms_proto::keyref::{KeyDomain, KeyRef, KeyVersion};
 use nv_stx_kms_proto::lease_types::{
     AuthClass, AuthorityStamp, KeySelector, KeyTransportReport, KeyTransportReportParts, KxClass,
@@ -132,8 +148,9 @@ use nv_stx_net::registry::{
 use nv_stx_types::canon::{Cbe, Reader, Writer};
 use nv_stx_types::generation::{InstanceGeneration, KeyPolicyGeneration, TimePolicyGeneration};
 use nv_stx_types::id::{
-    AdmissionId, BucketEncryptionProfileId, ConsoleId, InstanceId, KeyAuthorityId, KeyId,
-    KeyRequestId, KmsMemberId, LeaseId, NamespaceId, NodeId, SecurityDomainId, TenantId,
+    AdmissionId, BucketEncryptionProfileId, ConsoleId, CustodyProviderId, InstanceId,
+    KeyAuthorityId, KeyHierarchyId, KeyId, KeyRequestId, KmsApprovalId, KmsMemberId, LeaseId,
+    NamespaceId, NodeId, SecurityDomainId, TenantId,
 };
 use nv_stx_types::profile::ProfileRef;
 use nv_stx_types::scope::NamespaceScope;
@@ -206,7 +223,7 @@ fn main() -> ExitCode {
                  kms-feasibility restore --state-dir D --from M --ausk-public P\n       \
                  kms-feasibility lease --state-dir D --ausk-public P --separation dpu|host [--socket S] \
                  [--version current|N]\n       \
-                 kms-feasibility key-revoke --state-dir D --version N\n       \
+                 kms-feasibility key-revoke --state-dir D --version N --ausk-public P --share-fd F...\n       \
                  kms-feasibility export --state-dir D --ausk-public P --share-fd F... --out B\n       \
                  kms-feasibility verify-bundle --in B --ausk-public P\n       \
                  kms-feasibility canary-hold --arena-canary-fd A --heap-canary-fd H"
@@ -1144,6 +1161,293 @@ fn manifest_path(state_dir: &Path) -> PathBuf {
     state_dir.join("unseal").join("manifest.v1")
 }
 
+/// The state store's directory (`nv-stx-kms serve` reads the same path).
+fn store_dir(state_dir: &Path) -> PathBuf {
+    state_dir.join("state")
+}
+
+/// The artifact the state store's release floor names: the store is `nv-stx-kms`'s, which this tool writes at genesis
+/// and revocation as its development stand-in.
+const STORE_ARTIFACT: &str = "nv-stx-kms";
+/// How long the genesis admission-feed record stays fresh: the colocated development KMS has no verifier feed, so
+/// genesis stands in for one fixed horizon (one year), after which serve refuses every grant (row 2a).
+const DEV_FEED_HORIZON_MS: u64 = 365 * 86_400_000;
+/// The material reference of the development key version: a decision-only slice generates no key, so the version
+/// names a provider handle and holds no key byte.
+const DEV_MATERIAL_HANDLE: &[u8] = b"nv-stx-dev:decision-only";
+
+/// The store options of `authority`'s store at this tool's release.
+fn store_options(authority: Id16, security_version: u32) -> Result<StoreOpenOptions, String> {
+    Ok(StoreOpenOptions::new(
+        KeyAuthorityId::from_bytes(authority.0).map_err(id_err("authority"))?,
+        ReleaseFloor {
+            artifact_name: STORE_ARTIFACT.to_owned(),
+            security_version,
+        },
+    ))
+}
+
+/// The pinned AuSK: the manifest's ECDSA P-384 signer key ID with the operator's public key.
+fn pinned_ausk<'a>(m: &UnsealManifest, ausk_public: &'a [u8]) -> Result<PinnedKey<'a>, String> {
+    let signer = m
+        .signatures
+        .iter()
+        .find(|s| s.sig_alg == SigAlg::EcdsaP384Sha384)
+        .map(|s| s.signer_key_id)
+        .ok_or("manifest has no ecdsa-p384-sha384 signature")?;
+    Ok(PinnedKey {
+        sig_alg: SigAlg::EcdsaP384Sha384,
+        signer_key_id: signer,
+        public_key: ausk_public,
+    })
+}
+
+/// Entry `index` of the development authority (term 1, the genesis member), at the wall clock.
+fn dev_entry(applied: &AuthorityStamp, index: u64, node: NodeId) -> Result<EntryContext, String> {
+    Ok(EntryContext {
+        stamp: AuthorityStamp::new(applied.term(), index, applied.member_id()),
+        audit: AuditIndex(index),
+        now: qualified_now(node)?,
+    })
+}
+
+/// Creates the state store under `<state-dir>/state` (0700) with `Store::genesis`, the only creator, and writes the
+/// development facts `nv-stx-kms serve` decides over: the authority and its sealed AuSK, one `Active` key domain
+/// (`hybrid-kms@1`, colocated development custody), its policy (role `Storage` with every operation,
+/// `prewrapped-pool` only, at most 900 s, generation 1, export permitted), the development recipient's assignment as
+/// storage, a fresh admission feed with no floor, and one KEK lineage of purpose `object-record` with version 1
+/// `Active`. `ids` are in `KEY_STATE_IDS` order (the same IDs the key state carries).
+fn genesis_store(
+    state_dir: &Path,
+    ids: &[Id16; KEY_STATE_IDS.len()],
+    params: ShamirParams,
+    security_version: u32,
+    sek: SekKeys,
+    signer: AuskSigner,
+    ausk_spki: Vec<u8>,
+) -> Result<(), String> {
+    let store_err = |what: &'static str| {
+        move |e: StoreError| format!("{what}: {} ({e})", e.code().unwrap_or("no SEAM-22 code"))
+    };
+    let dir = store_dir(state_dir);
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&dir)
+        .map_err(|e| format!("{}: {e}", dir.display()))?;
+    let [
+        authority,
+        member,
+        node,
+        instance,
+        _admission,
+        tenant,
+        namespace,
+        sd,
+        key,
+    ] = *ids;
+    let authority_id = KeyAuthorityId::from_bytes(authority.0).map_err(id_err("authority"))?;
+    let member = KmsMemberId::from_bytes(member.0).map_err(id_err("member"))?;
+    let node = NodeId::from_bytes(node.0).map_err(id_err("node"))?;
+    let instance = InstanceId::from_bytes(instance.0).map_err(id_err("instance"))?;
+    let scope = NamespaceScope {
+        tenant: TenantId::from_bytes(tenant.0).map_err(id_err("tenant"))?,
+        namespace: NamespaceId::from_bytes(namespace.0).map_err(id_err("namespace"))?,
+    };
+    let sd = SecurityDomainId::from_bytes(sd.0).map_err(id_err("security domain"))?;
+    let key_id = KeyId::from_bytes(key.0).map_err(id_err("key"))?;
+    let domain = KeyDomain::new(scope, Some(sd), KeyPurpose::ObjectRecord)
+        .map_err(|e| format!("key domain: {e:?}"))?;
+    let rng = SystemRandom::new();
+    let fresh = |what: &'static str| -> Result<[u8; 16], String> {
+        random_id(&rng)
+            .map(|i| i.0)
+            .map_err(|e| format!("{what}: {e}"))
+    };
+    let provider = CustodyProviderId::from_bytes(fresh("provider")?).map_err(id_err("provider"))?;
+    let v1 = KeyVersion::new(1).map_err(|e| format!("key version: {e:?}"))?;
+    let reference = |what: &'static str| -> Result<KeyRef, String> {
+        let k = KeyId::from_bytes(fresh(what)?).map_err(id_err(what))?;
+        Ok(KeyRef::new(authority_id, domain, k, v1))
+    };
+    let signer = Arc::new(signer);
+    let pinned = [PinnedKey {
+        sig_alg: SigAlg::EcdsaP384Sha384,
+        signer_key_id: signer.key_id(),
+        public_key: signer.public_key(),
+    }];
+    let opts = store_options(authority, security_version)?;
+    let store = Store::genesis(&dir, &opts, &pinned, Arc::new(sek), signer.clone())
+        .map_err(store_err("store genesis"))?;
+    let genesis = AuthorityStamp::new(1, 0, member);
+    let e = |index: u64| dev_entry(&genesis, index, node);
+    let hybrid = profile_ref("hybrid-kms")?;
+    let custody = profile_ref(CUSTODY_DEV)?;
+    let one = nv_stx_types::generation::RecoveryGeneration::new(1).ok_or("recovery generation")?;
+    let mut trust = [0u8; 8];
+    rng.fill(&mut trust)
+        .map_err(|_| "system random failed".to_owned())?;
+    let trust_domain: String = std::iter::once("dev-".to_owned())
+        .chain(trust.iter().map(|b| format!("{b:02x}")))
+        .collect();
+    store
+        .init_authority(
+            &e(1)?,
+            &AuthorityRecord {
+                authority_id,
+                epoch: 1,
+                trust_domain: TrustDomain::new(&trust_domain)
+                    .map_err(|e| format!("trust domain: {e:?}"))?,
+                custody: custody.clone(),
+                admitted_transport: [hybrid.clone()].into_iter().collect(),
+                officers: OfficerPolicy {
+                    share_count: params.n(),
+                    threshold: params.k(),
+                    recovery_generation: one,
+                },
+                sek_generation: 1,
+                min_software: opts.software.clone(),
+                ausk_public: vec![ausk_spki],
+                genesis_approval: KmsApprovalId::from_bytes(fresh("approval")?)
+                    .map_err(id_err("approval"))?,
+            },
+        )
+        .map_err(store_err("authority"))?;
+    // SEAM-22 INV-KMS-03: the AuSK private key is stored only sealed under the SEK
+    store.put_ausk(&e(2)?, &signer).map_err(store_err("AuSK"))?;
+    let e3 = e(3)?;
+    store
+        .ensure_domain(
+            &e3,
+            &NamespaceKeyDomainRecord {
+                scope,
+                hierarchy_id: KeyHierarchyId::from_bytes(fresh("hierarchy")?)
+                    .map_err(id_err("hierarchy"))?,
+                state: DomainState::Active,
+                custody,
+                required_transport: hybrid.clone(),
+                revocation_class: RevocationClass::Standard,
+                recovery_generation: one,
+                // references only: this slice generates no namespace hierarchy material
+                nrk: reference("nrk")?,
+                nrsk: reference("nrsk")?,
+                security_domains: [sd].into_iter().collect(),
+                provider,
+                restore: None,
+                created: e3.audit,
+                state_stamp: e3.stamp,
+            },
+        )
+        .map_err(store_err("key domain"))?;
+    let e4 = e(4)?;
+    store
+        .put_policy(
+            &e4,
+            &KeyPolicyRecord {
+                domain,
+                policy_generation: KeyPolicyGeneration::new(1).ok_or("policy generation")?,
+                allowed_roles: vec![(KmsClientRole::Storage, KeyOps::ALL)],
+                // decision only: a grant of this slice carries no material, which only the pool mode allows
+                modes: vec![ReleaseMode::PrewrappedPool],
+                export_permitted: true,
+                all_secrets_in_hsm: false,
+                max_ttl_ms: DEV_MAX_TTL_MS,
+                revocation_class: RevocationClass::Standard,
+                confirm_within_ms: 0,
+                rate: PolicyRate {
+                    leases_per_s: 200,
+                    unwraps_per_s: 2000,
+                    burst: 800,
+                },
+                pool: PolicyPool {
+                    target: 64,
+                    refill_at: 16,
+                    max_batch: 256,
+                },
+                required_transport: hybrid,
+                wrap_algs: [WRAP_ALG_KMS_KWP_CTX_V1].into_iter().collect(),
+                destroy_approvals: 2,
+                not_before: e4.now.lower(),
+                not_after: e4
+                    .now
+                    .upper()
+                    .checked_add_ms(DEV_FEED_HORIZON_MS)
+                    .ok_or("policy horizon")?,
+                signatures: Vec::new(),
+            },
+        )
+        .map_err(store_err("policy"))?;
+    store
+        .put_assignment(
+            &e(5)?,
+            &scope,
+            &node,
+            &instance,
+            &AssignmentRecord {
+                admitted_role: ServiceRole::Storage,
+                lb_purposes: BTreeSet::new(),
+            },
+        )
+        .map_err(store_err("assignment"))?;
+    let e6 = e(6)?;
+    store
+        .ingest_admission_feed(
+            &e6,
+            &AdmissionFeedRecord {
+                feed_generation: 1,
+                valid_until: e6
+                    .now
+                    .upper()
+                    .checked_add_ms(DEV_FEED_HORIZON_MS)
+                    .ok_or("feed horizon")?,
+            },
+            &[],
+        )
+        .map_err(store_err("admission feed"))?;
+    store
+        .create_lineage(
+            &e(7)?,
+            &LineageCreate {
+                key_id,
+                domain,
+                class: KeyClass::Kek,
+                parent: None,
+                provider,
+                rotation: None,
+            },
+        )
+        .map_err(store_err("lineage"))?;
+    store
+        .add_version(
+            &e(8)?,
+            &scope,
+            &key_id,
+            &VersionCreate {
+                material: KeyMaterialRef::Provider {
+                    provider,
+                    handle: DEV_MATERIAL_HANDLE.to_vec(),
+                },
+                wrap_alg: WRAP_ALG_KMS_KWP_CTX_V1,
+                wrapped_under: None,
+                export_permitted: true,
+            },
+        )
+        .map_err(store_err("key version"))?;
+    Ok(())
+}
+
+/// Opens the state store under `state_dir` after unseal (`nv_stx_kms_core::seal::unseal::open_store`), for this
+/// tool's writes. The manifest's release floor has been checked by the caller.
+fn open_dev_store(
+    state_dir: &Path,
+    m: &UnsealManifest,
+    ausk_public: &[u8],
+    shares: &[Share],
+) -> Result<UnsealedStore, String> {
+    let pinned = [pinned_ausk(m, ausk_public)?];
+    let opts = store_options(m.authority_id, TOOL_SECURITY_VERSION)?;
+    open_store(&store_dir(state_dir), &opts, &pinned, m, shares).map_err(|e| e.to_string())
+}
+
 /// Genesis proper (argv-free, so the tests drive it with plain files).
 fn genesis_core(
     state_dir: &Path,
@@ -1176,6 +1480,14 @@ fn genesis_core(
         return Err(format!(
             "{} exists (key state of an earlier authority?); genesis writes nothing",
             key_dir.display()
+        ));
+    }
+    // SEAM-22 INV-KMS-06: a leftover state store (with its revocations) is never re-initialised or taken over
+    let store = store_dir(state_dir);
+    if fs::symlink_metadata(&store).is_ok() {
+        return Err(format!(
+            "{} exists (state store of an earlier authority?); genesis writes nothing",
+            store.display()
         ));
     }
     let unseal_dir = state_dir.join("unseal");
@@ -1273,8 +1585,11 @@ fn genesis_core(
         store_format: 1,
         signatures: Vec::new(),
     };
-    // SEAM-15 OD-KEY-23: the AuSK key state lives in aws-lc's heap; it is dropped at the end of genesis.
-    let ausk = EcdsaKeyPair::generate(&ECDSA_P384_SHA384_ASN1_SIGNING)
+    // SEAM-15 OD-KEY-23: the AuSK key state lives in aws-lc's heap while it signs the manifest; its PKCS#8 is held in a
+    // zeroizing document, then in a locked arena slot for the store's signer, and both are dropped at the end of genesis.
+    let ausk_pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P384_SHA384_ASN1_SIGNING, &rng)
+        .map_err(|_| "AuSK generation failed")?;
+    let ausk = EcdsaKeyPair::from_pkcs8(&ECDSA_P384_SHA384_ASN1_SIGNING, ausk_pkcs8.as_ref())
         .map_err(|_| "AuSK generation failed")?;
     let ausk_key_id = random_id(&rng)?;
     manifest
@@ -1292,19 +1607,6 @@ fn genesis_core(
             kwp_ctx_v1_wrap(&sek, &ctx, pkcs8.as_ref()).map_err(|e| format!("AuSK seal: {e:?}"))?;
         encode_sealed_ausk(ausk_key_id, sek_generation, &wrapped)
     };
-    // Shares and the trust anchor first; the manifest is the commit point, written last.
-    publish_no_clobber(ausk_public_out, ausk.public_key().as_ref(), 0o644)?;
-    for (s, sink) in shares.iter().zip(sinks.iter_mut()) {
-        sink.write_all(s.encode().as_slice())
-            .and_then(|()| sink.flush())
-            .map_err(|e| format!("share sink: {e}"))?;
-    }
-    publish_no_clobber(&manifest_file, &bytes, 0o600)?;
-    // "Seal": every secret (slots, copies, shares, AuSK) is dropped here; the process then exits. The AuSK survives
-    // only as `sealed_ausk`, which opens under the SEK, which opens only under ARR from k shares.
-    drop((arr, sek, canary, slots, shares, ausk));
-    // The `lease` key state (no secret), after the commit point: a genesis cut short here leaves a manifest without
-    // key state, which `lease` refuses, and never a key state a rerun would collide with.
     let mut ids = [Id16::default(); KEY_STATE_IDS.len()];
     for (i, id) in ids.iter_mut().enumerate() {
         *id = if i == 0 {
@@ -1313,6 +1615,42 @@ fn genesis_core(
             random_id(&rng)?
         };
     }
+    // The state store `nv-stx-kms serve` reads, while the SEK and the AuSK are in memory (the only point that can
+    // sign it): written before anything leaves the process, so a failed store write hands out no share. A genesis
+    // cut short here leaves a store without a manifest, which serve refuses, and which a rerun refuses to reuse.
+    let ausk_arena =
+        SecretArena::new(rustix::param::page_size(), AUSK_SLOT_LEN).map_err(|e| e.to_string())?;
+    let signer = AuskSigner::from_pkcs8(&ausk_arena, ausk_key_id, ausk_pkcs8.as_ref())
+        .map_err(|e| e.to_string())?;
+    let ausk_spki = ausk
+        .public_key()
+        .as_der()
+        .map_err(|_| "AuSK public key encoding failed")?
+        .as_ref()
+        .to_vec();
+    genesis_store(
+        state_dir,
+        &ids,
+        params,
+        security_version,
+        SekKeys::single(sek_generation, sek.clone()),
+        signer,
+        ausk_spki,
+    )?;
+    // Shares and the trust anchor next; the manifest is the commit point, written last.
+    publish_no_clobber(ausk_public_out, ausk.public_key().as_ref(), 0o644)?;
+    for (s, sink) in shares.iter().zip(sinks.iter_mut()) {
+        sink.write_all(s.encode().as_slice())
+            .and_then(|()| sink.flush())
+            .map_err(|e| format!("share sink: {e}"))?;
+    }
+    publish_no_clobber(&manifest_file, &bytes, 0o600)?;
+    // "Seal": every secret (slots, copies, shares, AuSK) is dropped here; the process then exits. The AuSK survives
+    // only as `sealed_ausk` and in the store, each of which opens under the SEK, which opens only under ARR from k
+    // shares.
+    drop((arr, sek, canary, slots, shares, ausk, ausk_pkcs8));
+    // The `lease` key state (no secret), after the commit point: a genesis cut short here leaves a manifest without
+    // key state, which `lease` refuses, and never a key state a rerun would collide with.
     write_key_state(
         state_dir,
         &KeyState {
@@ -3160,10 +3498,66 @@ fn cmd_lease(args: &[String]) -> u8 {
     }
 }
 
+/// Revokes key version `version` in the state store, then in the key state (`revoke_version`), so `nv-stx-kms serve`
+/// and this tool's `lease` both refuse it. The store write needs the unsealed SEK and AuSK: the manifest is verified
+/// and its release floor checked, then the store is opened with k shares (`open_dev_store`). The store is written
+/// first: it is what serve decides over, so a revocation that fails there is reported and never half-applied to the
+/// key state only. A store held open by a running serve (redb's exclusive lock) refuses the write; the revocation is
+/// then reported as refused, and lands once serve is stopped. Returns the key state and the store's revocation
+/// sequence.
+fn revoke_core(
+    state_dir: &Path,
+    ausk_public: &[u8],
+    shares: &[Share],
+    version: u64,
+) -> Result<(KeyState, RevocationSeq), String> {
+    let m = signed_manifest(state_dir, ausk_public)?;
+    let [authority, _, node, _, _, tenant, namespace, _, key] = read_key_state(state_dir)?.ids;
+    // SEAM-22 INV-KMS-29: state that is not this authority's is refused, never merged
+    if authority != m.authority_id {
+        return Err("the key state belongs to another authority than the manifest".to_owned());
+    }
+    let opened = open_dev_store(state_dir, &m, ausk_public, shares)?;
+    let scope = NamespaceScope {
+        tenant: TenantId::from_bytes(tenant.0).map_err(id_err("tenant"))?,
+        namespace: NamespaceId::from_bytes(namespace.0).map_err(id_err("namespace"))?,
+    };
+    let key_id = KeyId::from_bytes(key.0).map_err(id_err("key"))?;
+    let node = NodeId::from_bytes(node.0).map_err(id_err("node"))?;
+    let index = opened
+        .applied
+        .commit_index()
+        .checked_add(1)
+        .ok_or("entry index overflow")?;
+    let e = dev_entry(&opened.applied, index, node)?;
+    // SEAM-22 INV-KMS-06: the revocation commits (version state and RevocationSeq + 1 in one transaction) before it
+    // is reported, and every later decision over the store reads it
+    let seq = opened
+        .store
+        .transition_version(
+            &e,
+            &scope,
+            &key_id,
+            KeyVersion::new(version).map_err(|e| format!("key version: {e:?}"))?,
+            KeyVersionState::Revoked,
+            Some(RevocationReason::OperatorRequest),
+        )
+        .map_err(|e| {
+            format!(
+                "store revocation refused: {} ({e})",
+                e.code().unwrap_or("no SEAM-22 code")
+            )
+        })?
+        .ok_or("the store reported no revocation sequence")?;
+    drop(opened);
+    let ks = revoke_version(state_dir, version)?;
+    Ok((ks, seq))
+}
+
 fn cmd_key_revoke(args: &[String]) -> u8 {
     let run = || -> Result<u8, String> {
         let (opts, pos) = parse(args)?;
-        known(&opts, &["state-dir", "version"])?;
+        known(&opts, &["state-dir", "version", "ausk-public", "share-fd"])?;
         if !pos.is_empty() {
             return Err("key-revoke takes no positional arguments".to_owned());
         }
@@ -3172,10 +3566,20 @@ fn cmd_key_revoke(args: &[String]) -> u8 {
             .and_then(decimal_u64)
             .filter(|&n| n > 0)
             .ok_or("--version N is required")?;
-        let ks = revoke_version(&state_dir, version)?;
+        let public = fs::read(one(&opts, "ausk-public")?.ok_or("--ausk-public is required")?)
+            .map_err(|e| format!("--ausk-public: {e}"))?;
+        let mut shares = Vec::new();
+        for (_, fd) in opts.iter().filter(|(o, _)| o == "share-fd") {
+            let raw = read_fd_secret(fd, shamir::SHARE_LEN, shamir::SHARE_LEN)?;
+            shares.push(
+                Share::decode(raw.as_slice())
+                    .map_err(|e| format!("share on descriptor {fd}: {e:?}"))?,
+            );
+        }
+        let (ks, seq) = revoke_core(&state_dir, &public, &shares, version)?;
         println!(
-            "key-revoke version={version} revocation_seq={} verdict=REVOKED",
-            ks.revocation_seq
+            "key-revoke version={version} revocation_seq={} store_revocation_seq={} verdict=REVOKED",
+            ks.revocation_seq, seq.0
         );
         Ok(EXIT_OK)
     };
@@ -4223,13 +4627,59 @@ mod tests {
                 .get(),
             1
         );
-        let ks = revoke_version(&a.state.0, 1).unwrap();
+        // DENY: fewer than k shares open no store, so nothing is revoked; and a store held open (a running serve)
+        // refuses the write, which is reported, never applied to the key state alone
+        let e = revoke_core(&a.state.0, &a.public, &[], 1).unwrap_err();
+        assert!(e.contains("shares refused"), "{e}");
+        {
+            let held = open_dev_store(
+                &a.state.0,
+                &read_manifest(&a.state.0).unwrap(),
+                &a.public,
+                &shares_of(&a, &[0]),
+            )
+            .unwrap();
+            assert!(revoke_core(&a.state.0, &a.public, &shares_of(&a, &[0]), 1).is_err());
+            drop(held);
+        }
+        assert_eq!(
+            read_key_state(&a.state.0).unwrap().versions,
+            vec![KeyVersionState::Active],
+            "a refused revocation changes nothing"
+        );
+        let (ks, seq) = revoke_core(&a.state.0, &a.public, &shares_of(&a, &[0]), 1).unwrap();
         assert_eq!(ks.revocation_seq, 1);
+        assert_eq!(seq, RevocationSeq(1));
         assert_eq!(
             read_key_state(&a.state.0).unwrap(),
             ks,
             "the revocation is persisted"
         );
+        // the store, which `nv-stx-kms serve` decides over, holds the revocation too
+        {
+            let s = open_dev_store(
+                &a.state.0,
+                &read_manifest(&a.state.0).unwrap(),
+                &a.public,
+                &shares_of(&a, &[0]),
+            )
+            .unwrap();
+            let view = s.store.view(store_view_ctx(&s)).unwrap();
+            let scope = NamespaceScope {
+                tenant: TenantId::from_bytes(ks.ids[5].0).unwrap(),
+                namespace: NamespaceId::from_bytes(ks.ids[6].0).unwrap(),
+            };
+            let key_id = KeyId::from_bytes(ks.ids[8].0).unwrap();
+            assert_eq!(
+                view.version(&scope, key_id, KeyVersion::new(1).unwrap())
+                    .unwrap()
+                    .state,
+                KeyVersionState::Revoked
+            );
+            assert_eq!(view.revocation_seq(), RevocationSeq(1));
+        }
+        // DENY: a second revocation of the same version is refused by the store
+        assert!(revoke_core(&a.state.0, &a.public, &shares_of(&a, &[0]), 1).is_err());
         let denied = |v| match lease(&a, v, me()).unwrap().answer {
             LeaseAnswer::Denied { status, row } => (status, row),
             other => panic!("expected a refusal, got {other:?}"),
@@ -4376,6 +4826,123 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    /// DENY: a leftover state-store directory makes genesis refuse before any share, trust anchor, manifest or key
+    /// state is written, and the directory's content is untouched; PRESERVE: once it is gone, genesis completes.
+    #[test]
+    fn genesis_refuses_a_leftover_state_store_before_writing_anything() {
+        let state = TempDir::new("gstore");
+        let dir = store_dir(&state.0);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("marker"), b"earlier authority").unwrap();
+        let (sp, sink) = share_file(&state, "share-0");
+        let public = state.0.join("ausk.pub");
+        let e = genesis_core(
+            &state.0,
+            ShamirParams::development(),
+            vec![sink],
+            &public,
+            TOOL_SECURITY_VERSION,
+        )
+        .unwrap_err();
+        assert!(e.contains("writes nothing"), "{e}");
+        assert!(fs::read(&sp).unwrap().is_empty(), "no share was written");
+        assert!(!public.exists() && !manifest_path(&state.0).exists());
+        assert!(!key_state_path(&state.0).exists());
+        assert!(!dir.join(nv_stx_kms_core::state::store::STORE_FILE).exists());
+        assert_eq!(fs::read(dir.join("marker")).unwrap(), b"earlier authority");
+        fs::remove_dir_all(&dir).unwrap();
+        let (_, sink) = share_file(&state, "share-1");
+        assert!(
+            genesis_core(
+                &state.0,
+                ShamirParams::development(),
+                vec![sink],
+                &public,
+                TOOL_SECURITY_VERSION,
+            )
+            .is_ok()
+        );
+    }
+
+    /// ALLOW: genesis creates the state store (0700 directory) that opens with k shares and holds the development
+    /// facts serve decides over: this authority, its key domain `Active`, the pool-only policy, the recipient's
+    /// assignment, a fresh feed and version 1 `Active` (serve's grant over it is `nv-stx-kms`'s end-to-end test).
+    /// DENY: fewer than k shares, or another authority's AuSK key, open nothing.
+    #[test]
+    fn genesis_creates_the_state_store_serve_reads() {
+        let a = make_authority("gstate", 2, 3, TOOL_SECURITY_VERSION);
+        let dir = fs::symlink_metadata(store_dir(&a.state.0)).unwrap();
+        assert!(dir.is_dir());
+        assert_eq!(dir.permissions().mode() & 0o7777, 0o700);
+        let m = read_manifest(&a.state.0).unwrap();
+        let e = open_dev_store(&a.state.0, &m, &a.public, &shares_of(&a, &[0])).unwrap_err();
+        assert!(e.contains("shares refused"), "{e}");
+        let b = make_authority("gstate-b", 2, 3, TOOL_SECURITY_VERSION);
+        assert!(open_dev_store(&a.state.0, &m, &b.public, &shares_of(&a, &[0, 1])).is_err());
+        let s = open_dev_store(&a.state.0, &m, &a.public, &shares_of(&a, &[1, 2])).unwrap();
+        assert_eq!(s.applied.commit_index(), 8, "genesis wrote eight entries");
+        let ks = read_key_state(&a.state.0).unwrap();
+        let [
+            authority,
+            member,
+            node,
+            instance,
+            admission,
+            tenant,
+            namespace,
+            sd,
+            key,
+        ] = ks.ids;
+        assert_eq!(s.applied.member_id().as_bytes(), &member.0);
+        let view = s.store.view(store_view_ctx(&s)).unwrap();
+        let rec = view.authority_record().unwrap().unwrap();
+        assert_eq!(rec.authority_id.as_bytes(), &authority.0);
+        assert_eq!((rec.officers.threshold, rec.officers.share_count), (2, 3));
+        let scope = NamespaceScope {
+            tenant: TenantId::from_bytes(tenant.0).unwrap(),
+            namespace: NamespaceId::from_bytes(namespace.0).unwrap(),
+        };
+        let domain = KeyDomain::new(
+            scope,
+            Some(SecurityDomainId::from_bytes(sd.0).unwrap()),
+            KeyPurpose::ObjectRecord,
+        )
+        .unwrap();
+        assert_eq!(view.domain(&scope).unwrap().state, DomainState::Active);
+        let policy = view.policy(&domain).unwrap();
+        assert_eq!(policy.modes, vec![ReleaseMode::PrewrappedPool]);
+        assert_eq!(policy.max_ttl_ms, DEV_MAX_TTL_MS);
+        let current = view.current_version(&domain).unwrap();
+        assert_eq!(current.key.key_id().as_bytes(), &key.0);
+        assert_eq!(current.key.version().get(), 1);
+        assert_eq!(current.state, KeyVersionState::Active);
+        let recipient = Recipient {
+            node_id: NodeId::from_bytes(node.0).unwrap(),
+            admitted_role: ServiceRole::Storage,
+            role: KmsClientRole::Storage,
+            instance_id: InstanceId::from_bytes(instance.0).unwrap(),
+            instance_generation: InstanceGeneration::new(1).unwrap(),
+            admission_id: AdmissionId::from_bytes(admission.0).unwrap(),
+            client_spki_sha256: [5; 32],
+        };
+        assert!(view.instance_assigned(&scope, &recipient));
+        assert!(!view.admission_floored(recipient.admission_id));
+        assert!(view.fault().is_none());
+        assert_eq!(s.store.lease_count().unwrap(), 0);
+    }
+
+    fn store_view_ctx(s: &UnsealedStore) -> nv_stx_kms_core::state::ViewContext {
+        nv_stx_kms_core::state::ViewContext {
+            entry: dev_entry(
+                &s.applied,
+                s.applied.commit_index() + 1,
+                NodeId::from_bytes([1; 16]).unwrap(),
+            )
+            .unwrap(),
+            audit_tier: AuditReserveTier::Normal,
+        }
     }
 
     /// The key state codec: round trip; DENY a wrong header, versions out of order, an unknown state, no version and
