@@ -51,6 +51,7 @@ pub const DECLARED_KEYS: &[(&str, &[&str])] = &[
             "resources",
             "development",
             "time",
+            "providers",
         ],
     ),
     // `power-domain` is the MVP §11 example key kept verbatim, the one exception to snake_case (SEAM-19 §3.10)
@@ -65,7 +66,13 @@ pub const DECLARED_KEYS: &[(&str, &[&str])] = &[
     ),
     ("development", &["dedicated_card"]),
     ("time", &["servo_owner"]),
+    // interim (S1.18, nv-stx-59's ruling Q2): replaced by the system installation record
+    ("providers", &["hosted"]),
 ];
+
+/// The provider instances `[providers] hosted` may name: a closed list (interim, S1.18 slice 1; replaced by the
+/// system installation record).
+pub const HOSTABLE_PROVIDERS: &[&str] = &["cp-023"];
 
 /// A parsed, validated `node.toml`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -82,6 +89,24 @@ pub struct NodeBootstrap {
     pub development: Development,
     /// Who owns the clock servo (§3.25).
     pub time: TimeOwnership,
+    /// The provider processes the agent hosts (interim; replaced by the system installation record).
+    pub providers: Providers,
+}
+
+/// `[providers]` (interim, S1.18 slice 1, nv-stx-59's ruling Q2; replaced by the system installation record). An
+/// absent table or key, or an empty list, hosts nothing, so the empty core is unchanged.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Providers {
+    /// `hosted`: distinct members of [`HOSTABLE_PROVIDERS`], in file order.
+    pub hosted: Vec<String>,
+}
+
+impl Providers {
+    /// Whether `instance` (for example `cp-023`) is hosted.
+    #[must_use]
+    pub fn hosts(&self, instance: &str) -> bool {
+        self.hosted.iter().any(|h| h == instance)
+    }
 }
 
 /// `[topology]`.
@@ -323,6 +348,17 @@ impl NodeBootstrap {
             },
         };
 
+        let providers = Providers {
+            hosted: match table(&root, "", "providers")?
+                .map(|t| opt(t, "providers", "hosted"))
+                .transpose()?
+                .flatten()
+            {
+                None => Vec::new(),
+                Some(v) => hosted(v)?,
+            },
+        };
+
         Ok(Self {
             instance_id,
             topology,
@@ -330,6 +366,7 @@ impl NodeBootstrap {
             resources,
             development,
             time,
+            providers,
         })
     }
 
@@ -398,8 +435,42 @@ impl NodeBootstrap {
             ConfigValue::Bool(self.development.dedicated_card),
         );
         put("time.servo_owner", s(&self.time.servo_owner));
+        if !self.providers.hosted.is_empty() {
+            put(
+                "providers.hosted",
+                ConfigValue::StringList(self.providers.hosted.clone()),
+            );
+        }
         out
     }
+}
+
+/// `providers.hosted`: an array of distinct [`HOSTABLE_PROVIDERS`] members (empty hosts nothing).
+fn hosted((v, path): (&Value, String)) -> Result<Vec<String>, BootstrapError> {
+    let Value::Array(items) = v else {
+        return Err(invalid(
+            &path,
+            "must be an array of provider instance names",
+        ));
+    };
+    let mut out: Vec<String> = Vec::with_capacity(items.len());
+    for item in items {
+        let Value::String(s) = item else {
+            return Err(invalid(
+                &path,
+                "must be an array of provider instance names",
+            ));
+        };
+        // SEAM-19 INV-DEP-41: a closed list; an instance this build cannot host is refused, never ignored
+        if !HOSTABLE_PROVIDERS.contains(&s.as_str()) {
+            return Err(invalid(&path, "names a provider this node cannot host"));
+        }
+        if out.contains(s) {
+            return Err(invalid(&path, "must not repeat a provider"));
+        }
+        out.push(s.clone());
+    }
+    Ok(out)
 }
 
 /// 1-based (line, column) of a byte offset; an offset past the text or inside a character clamps to the end.

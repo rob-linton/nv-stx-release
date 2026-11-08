@@ -639,12 +639,30 @@ fn node_roles(params: &[(&str, &str)], v: &VerifiedSession, host: &ClaimHost) ->
     }
 }
 
-/// `GET /v1/system/nodes/{node_id}/services` (S1.6 S6-R11): the agent running, the role services not installed.
+/// `GET /v1/system/nodes/{node_id}/services` (S1.6 S6-R11): the agent running, the role services not installed, and
+/// the CP-023 provider process in the state its supervisor reports (S1.18 slice 1).
 fn node_services(params: &[(&str, &str)], v: &VerifiedSession, host: &ClaimHost) -> Answer {
     match own_node_admin(params, v, host) {
-        Ok(own) => json_200(&node::NodeServices::empty_host(own)),
+        Ok(own) => json_200(&node::NodeServices {
+            node_id: own,
+            services: host_services(host),
+        }),
         Err(a) => a,
     }
+}
+
+/// The one services list `/services` and the health components derive from: the empty host's, with the CP-023
+/// entry's state taken from the supervisor (`not_installed` when node.toml hosts nothing).
+fn host_services(host: &ClaimHost) -> Vec<node::NodeService> {
+    let mut services = node::empty_host_services();
+    let state = host.provider.get().as_str();
+    for s in services
+        .iter_mut()
+        .filter(|s| s.service == node::CP023_PROVIDER_SERVICE)
+    {
+        state.clone_into(&mut s.state);
+    }
+    services
 }
 
 /// `GET /v1/system/nodes/{node_id}/resource-policy` (SEAM-17 §3.12; SEAM-19 §3.10 `[resources]`, view v1): the preset
@@ -924,9 +942,11 @@ fn system_health(host: &ClaimHost) -> Answer {
     let Ok(as_of) = host.wall(host.now_ms()) else {
         return Answer::Refused(Refusal::problem(err::ERR_INTERNAL));
     };
-    json_200(&discovery::SystemHealth::empty_host(
+    json_200(&discovery::SystemHealth::of(
         host.node.to_text(),
         as_of,
+        &host_services(host),
+        &node::empty_host_roles(),
     ))
 }
 

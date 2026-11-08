@@ -67,6 +67,14 @@
       "properties": {
         "servo_owner": { "$ref": "#/$defs/tag", "default": "platform" }
       }
+    },
+    "providers": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Interim (S1.18 slice 1): the provider processes the agent hosts, replaced by the system installation record. Absent, or an empty list, hosts nothing. The parser also refuses a repeated entry.",
+      "properties": {
+        "hosted": { "type": "array", "items": { "enum": ["cp-023"] }, "uniqueItems": true, "default": [] }
+      }
     }
   },
   "$defs": {

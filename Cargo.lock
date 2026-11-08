@@ -2000,6 +2000,7 @@ dependencies = [
  "nv-stx-auth",
  "nv-stx-config",
  "nv-stx-console-proto",
+ "nv-stx-cp-023-admin",
  "nv-stx-errors",
  "nv-stx-extension-api",
  "nv-stx-identity",
@@ -2318,6 +2319,7 @@ dependencies = [
  "nv-stx-provider-sdk",
  "nv-stx-runtime",
  "nv-stx-types",
+ "tracing",
 ]
 
 [[package]]

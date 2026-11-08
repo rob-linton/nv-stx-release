@@ -142,6 +142,58 @@ fn ct_dep_33_unknown_keys_are_refused_with_their_path() {
     );
 }
 
+/// S1.18 slice 1 (interim `[providers]`, nv-stx-59's ruling Q2). ALLOW: `hosted = ["cp-023"]`, and an absent table,
+/// absent key or empty list hosting nothing. DENY: an instance outside the closed list, a repeated one, a non-string
+/// entry, a non-array value and an unknown key in `[providers]`, each refused at load with its path.
+#[test]
+fn ct_dep_33_providers_hosted_is_a_closed_strict_list() {
+    let b = NodeBootstrap::parse(&with("providers", "hosted = [\"cp-023\"]")).unwrap();
+    assert_eq!(b.providers.hosted, ["cp-023"]);
+    assert!(b.providers.hosts("cp-023"));
+    assert_eq!(
+        b.layer_values()
+            .get(&nv_stx_config::layering::KeyPath::new("providers.hosted").unwrap()),
+        Some(&nv_stx_config::layering::ConfigValue::StringList(vec![
+            "cp-023".to_owned()
+        ]))
+    );
+    // absent table, absent key, empty list: nothing hosted, the empty core unchanged
+    for text in [
+        MINIMAL.to_owned(),
+        with("providers", ""),
+        with("providers", "hosted = []"),
+    ] {
+        let b = NodeBootstrap::parse(&text).unwrap();
+        assert!(b.providers.hosted.is_empty(), "{text}");
+        assert!(!b.providers.hosts("cp-023"));
+        assert!(
+            !b.layer_values()
+                .keys()
+                .any(|k| k.to_string().starts_with("providers")),
+            "{text}"
+        );
+    }
+    for bad in [
+        "hosted = [\"cp-099\"]",
+        "hosted = [\"cp-023\", \"cp-023\"]",
+        "hosted = [\"CP-023\"]",
+        "hosted = [23]",
+        "hosted = \"cp-023\"",
+    ] {
+        assert_eq!(
+            invalid(&with("providers", bad)),
+            "providers.hosted",
+            "{bad}"
+        );
+    }
+    assert_eq!(
+        unknown(&with("providers", "enabled = true")),
+        "providers.enabled"
+    );
+    let e = err(&with("providers", "hosted = [\"cp-099\"]"));
+    assert!(!e.to_string().contains("cp-099"), "{e}");
+}
+
 #[test]
 fn ct_dep_33_mode_and_epoch_are_never_keys() {
     // SEAM-19 INV-DEP-14: no configuration key can set the mode or the epoch
