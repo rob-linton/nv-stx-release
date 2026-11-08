@@ -8,6 +8,8 @@
 //!   process's readable writable or anonymous memory (`/proc/self/maps`, read through `/proc/self/mem`) holds the SEK
 //!   exactly once, in its slot of the SEK arena; a planted heap copy is found (the scan's falsification).
 //! - ZEROIZE: after `SekKeys` drops, its slots read zero and the SEK is nowhere in this process.
+//! - HMAC-KEY NO-COPY: while the SEK, the canary or ARR keys its commitment HMAC (genesis and unseal), the HMAC adds
+//!   no copy of it; the SEK and the canary are only in their locked slots.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -160,6 +162,11 @@ impl Genesis {
 /// Genesis as `kms-feasibility genesis` runs it: the SEK drawn into its arena, escrowed under ARR (1-of-1), the store
 /// created with the authority and the AuSK sealed under the SEK (entries 1 and 2); every arena is dropped on return.
 fn genesis(tag: &str) -> Genesis {
+    genesis_with(tag, ShamirParams::development())
+}
+
+/// [`genesis`] with ARR split under `params`.
+fn genesis_with(tag: &str, params: ShamirParams) -> Genesis {
     let rng = SystemRandom::new();
     // ARR and the canary are the test's own (the scans look for the SEK only)
     let mut arr = Zeroizing::new([0u8; KEY_LEN]);
@@ -183,7 +190,6 @@ fn genesis(tag: &str) -> Genesis {
     };
     let (sek_wrapped, sek_commitment) =
         with_current_sek(&sek, |_, k| (wrap(&sek_ctx, k), commitment(k, &sek_ctx))).unwrap();
-    let params = ShamirParams::development();
     let shares = shamir::split(&arr, params, &rng).unwrap();
     let mut manifest = UnsealManifest {
         authority_id,
@@ -447,8 +453,15 @@ struct Scan {
     unreadable: u64,
 }
 
+/// Serialises the scans of concurrent tests: a scan's buffer holds a copy of whatever it read (another test's secret
+/// included) until it is wiped at the end of that scan, so two scans at once can each find the other's copy.
+static SCAN_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn scan(inv: &[u8], skip: &[(usize, usize)]) -> Scan {
     const CHUNK: usize = 1 << 20;
+    let _one_scan_at_a_time = SCAN_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let n = inv.len();
     let mut buf = vec![0u8; CHUNK + n];
     let own = (buf.as_ptr() as usize, buf.as_ptr() as usize + buf.len());
@@ -502,8 +515,12 @@ fn scan(inv: &[u8], skip: &[(usize, usize)]) -> Scan {
                 match mem.read_at(&mut buf[..len], pos as u64) {
                     Ok(got) => {
                         out.scanned += got as u64;
+                        // first-byte prefilter: the unoptimised test build is otherwise slow over tens of MiB
+                        let first = !inv[0];
                         for i in 0..got.saturating_sub(n - 1) {
-                            if buf[i..i + n].iter().zip(inv).all(|(m, v)| *m == !*v) {
+                            if buf[i] == first
+                                && buf[i..i + n].iter().zip(inv).all(|(m, v)| *m == !*v)
+                            {
                                 out.hits.insert(pos + i);
                             }
                         }
@@ -667,6 +684,263 @@ fn sek_is_not_copied_while_a_derivation_is_in_flight() {
         );
     }
     drop((signer, arena, keys, g));
+}
+
+/// The mapping of `addr` in `/proc/self/smaps`: `locked` (its `Locked:` is non-zero), `[heap]`, `thread-stack` (the
+/// mapping holds `stack_local`, an address on this thread's stack), else its path or `anon`; with its range.
+fn mapping_of(addr: usize, stack_local: usize) -> String {
+    let smaps = std::fs::read_to_string("/proc/self/smaps").unwrap();
+    let mut current: Option<(usize, usize, String)> = None;
+    let mut found: Option<(usize, usize, String, u64)> = None;
+    for line in smaps.lines() {
+        let f: Vec<&str> = line.split_whitespace().collect();
+        if let Some((a, b)) = f.first().and_then(|r| r.split_once('-'))
+            && let (Ok(a), Ok(b)) = (usize::from_str_radix(a, 16), usize::from_str_radix(b, 16))
+            && f.len() >= 5
+        {
+            current = Some((a, b, f.get(5).copied().unwrap_or("").to_owned()));
+            continue;
+        }
+        if let (Some(&"Locked:"), Some((a, b, path))) = (f.first(), &current)
+            && (*a..*b).contains(&addr)
+        {
+            found = Some((*a, *b, path.clone(), f[1].parse().unwrap()));
+        }
+    }
+    let (a, b, path, locked) = found.expect("HARNESS: the address is mapped");
+    let kind = if locked > 0 {
+        "locked".to_owned()
+    } else if path == "[heap]" {
+        path
+    } else if (a..b).contains(&stack_local) {
+        "thread-stack".to_owned()
+    } else if path.is_empty() {
+        "anon".to_owned()
+    } else {
+        path
+    };
+    format!("{kind} {a:#x}-{b:#x}")
+}
+
+/// The bitwise complement of the `KEY_LEN` bytes at `addr`, read through `/proc/self/mem` into a stack buffer that is
+/// complemented in place (the test keeps only the complement).
+fn complement_at(addr: usize) -> Vec<u8> {
+    let mut b = [0u8; KEY_LEN];
+    File::open("/proc/self/mem")
+        .unwrap()
+        .read_exact_at(&mut b, addr as u64)
+        .unwrap();
+    for x in &mut b {
+        *x = !*x;
+    }
+    b.to_vec()
+}
+
+/// One commitment probe: function, phase, the secret's address and mapping, and every hit with its mapping.
+#[derive(Debug)]
+struct CommitSeen {
+    site: &'static str,
+    phase: &'static str,
+    at: usize,
+    at_map: String,
+    hits: Vec<(usize, String)>,
+    scanned: u64,
+}
+
+/// Installs a commitment probe that scans, at every phase of every call, for the secret keying that call (its
+/// complement read at `enter`); returns the record and the complements in call order.
+#[allow(clippy::type_complexity)]
+fn install_commit_probe() -> (
+    std::rc::Rc<std::cell::RefCell<Vec<CommitSeen>>>,
+    std::rc::Rc<std::cell::RefCell<Vec<Vec<u8>>>>,
+) {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    let seen: Rc<RefCell<Vec<CommitSeen>>> = Rc::default();
+    let invs: Rc<RefCell<Vec<Vec<u8>>>> = Rc::default();
+    let (record, keep) = (Rc::clone(&seen), Rc::clone(&invs));
+    let previous = crate::hierarchy::commit_probe::set(Some(Box::new(move |site, phase, at| {
+        if phase == "enter" {
+            keep.borrow_mut().push(complement_at(at));
+        }
+        let inv = keep.borrow().last().cloned().unwrap();
+        let local = 0u8;
+        let stack_local = core::ptr::addr_of!(local) as usize;
+        let s = scan(&inv, &[]);
+        record.borrow_mut().push(CommitSeen {
+            site,
+            phase,
+            at,
+            at_map: mapping_of(at, stack_local),
+            hits: s
+                .hits
+                .iter()
+                .map(|&h| (h, mapping_of(h, stack_local)))
+                .collect(),
+            scanned: s.scanned,
+        });
+    })));
+    assert!(
+        previous.is_none(),
+        "HARNESS: no commitment probe was installed"
+    );
+    (seen, invs)
+}
+
+/// Checks the three probes of one commitment call (`enter`, `keyed`, `dropped`, one site, one secret address): the
+/// scan sees the secret where the caller holds it (the positive control) and over 1 MiB, and keying, using and
+/// dropping the `hmac::Key` adds no copy (every `keyed` and `dropped` hit was already there at `enter`). With
+/// `strict`, the secret's address is its only place in this process at every phase.
+fn check_commit_call(label: &str, call: &[CommitSeen], strict: bool) {
+    let [enter, keyed, dropped] = call else {
+        panic!("{label}: three probes per call: {call:?}")
+    };
+    let addrs = |e: &CommitSeen| e.hits.iter().map(|(h, _)| *h).collect::<BTreeSet<_>>();
+    let before = addrs(enter);
+    for (e, phase) in [(enter, "enter"), (keyed, "keyed"), (dropped, "dropped")] {
+        assert_eq!(
+            (e.phase, e.site, e.at),
+            (phase, enter.site, enter.at),
+            "{label}: probe order"
+        );
+        assert!(
+            addrs(e).contains(&e.at),
+            "{label} {phase}: the scan sees the secret at {:#x} [{}]: {:?}",
+            e.at,
+            e.at_map,
+            e.hits
+        );
+        assert!(
+            e.scanned > 1 << 20,
+            "HARNESS: {label} {phase}: scanned only {} bytes",
+            e.scanned
+        );
+        let new: Vec<_> = e.hits.iter().filter(|(h, _)| !before.contains(h)).collect();
+        assert!(
+            new.is_empty(),
+            "{label} {phase}: the HMAC key left copies: {new:x?}"
+        );
+        if strict {
+            assert_eq!(
+                addrs(e).into_iter().collect::<Vec<_>>(),
+                vec![e.at],
+                "{label} {phase}: copies besides the secret's own place: {:x?}",
+                e.hits
+            );
+        }
+    }
+}
+
+/// HMAC-KEY NO-COPY (SEAM-22 INV-KMS-31; #1479 follow-up to the HKDF fix): `commitment` and `verify_commitment` key
+/// HMAC-SHA-256 with the secret itself. Their probe (`enter` before the `hmac::Key`, `keyed` while it lives, in
+/// `commitment` beside its `hmac::Context`, `dropped` after) scans this process for the keying secret, whose complement
+/// the probe reads at `enter` from the secret's own address:
+///
+/// - genesis (2-of-3), `commitment` of the SEK (its locked arena slot), ARR and the canary (the fixture's own
+///   zeroizing stack values): at every phase the secret is only where the caller holds it, and after genesis returns
+///   none of the three is anywhere in this process;
+/// - unseal at the threshold, `verify_commitment` of the ARR candidate, the SEK (its slot of the SEK arena) and the
+///   canary (its locked slot beside ARR): SEK and canary are only in their slots at every phase; the HMAC adds no copy
+///   of ARR; after unseal returns ARR and the canary are gone and the SEK is only in its slot.
+///
+/// aws-lc-rs 1.18.2 keeps the `HMAC_CTX` inline in the `hmac::Key`, and `HMAC_Init_ex` cleanses its stack key block
+/// before it returns, so the key bytes are never copied. Not asserted here, measured on 9 November 2026: the ARR
+/// candidate `verify_commitment` checks is the reconstruction's `Zeroizing` value on the thread stack, outside the
+/// locked arena, and the stack holds 3 to 4 more ARR copies already at `enter` (left by the reconstruction, not the
+/// HMAC); they were gone by the time `unseal_sek` returned. The `HMAC_CTX` (the SHA-256 states after `K ^ ipad` and
+/// `K ^ opad`, key-equivalent for this HMAC, not the key bytes) is outside the arena while it lives.
+#[test]
+fn commitment_hmac_keys_are_not_copied() {
+    // ---- genesis: commitment(SEK), commitment(ARR) (arr_commitment), commitment(canary), in that order
+    let (seen, invs) = install_commit_probe();
+    let g = genesis_with(
+        "commit",
+        ShamirParams::production(2, 3).expect("HARNESS: 2-of-3"),
+    );
+    drop(crate::hierarchy::commit_probe::set(None));
+    let genesis_seen = seen.take();
+    let genesis_invs = invs.take();
+    assert_eq!(
+        genesis_seen.len(),
+        9,
+        "HARNESS: three commitments at genesis"
+    );
+    for (i, (label, call)) in ["SEK", "ARR", "canary"]
+        .into_iter()
+        .zip(genesis_seen.chunks(3))
+        .enumerate()
+    {
+        assert!(call.iter().all(|e| e.site == "commitment"), "{call:?}");
+        check_commit_call(&format!("genesis commitment({label})"), call, true);
+        if i == 0 {
+            assert!(
+                call[0].at_map.starts_with("locked"),
+                "the SEK keys its commitment from its locked slot: {}",
+                call[0].at_map
+            );
+        }
+    }
+    for (label, inv) in ["SEK", "ARR", "canary"].into_iter().zip(&genesis_invs) {
+        let s = scan(inv, &[]);
+        assert!(
+            s.hits.is_empty(),
+            "{label} outlived genesis at {:x?}",
+            s.hits
+        );
+    }
+
+    // ---- unseal at the threshold: verify(ARR candidate), verify(SEK), verify(canary), in that order
+    let (seen, invs) = install_commit_probe();
+    let unsealed = unseal_sek(&g.manifest, &g.shares[..2]).unwrap();
+    drop(crate::hierarchy::commit_probe::set(None));
+    let unseal_seen = seen.take();
+    let unseal_invs = invs.take();
+    assert_eq!(
+        unseal_seen.len(),
+        9,
+        "HARNESS: three verifications at unseal"
+    );
+    // the labels are right: unseal checked the same three secrets genesis committed to
+    assert_eq!(unseal_invs[0], genesis_invs[1], "HARNESS: ARR first");
+    assert_eq!(unseal_invs[1], genesis_invs[0], "HARNESS: then the SEK");
+    assert_eq!(unseal_invs[2], genesis_invs[2], "HARNESS: then the canary");
+    let (start, _) = unsealed.sek.arena().range();
+    let [slot] = unsealed.sek.slot_indices()[..] else {
+        panic!("one SEK generation")
+    };
+    let sek_at = start + slot * KEY_LEN;
+    for (label, call) in ["ARR", "SEK", "canary"]
+        .into_iter()
+        .zip(unseal_seen.chunks(3))
+    {
+        assert!(
+            call.iter().all(|e| e.site == "verify_commitment"),
+            "{call:?}"
+        );
+        check_commit_call(
+            &format!("unseal verify_commitment({label})"),
+            call,
+            label != "ARR",
+        );
+    }
+    assert_eq!(unseal_seen[3].at, sek_at, "the SEK is checked in its slot");
+    assert!(
+        unseal_seen[6].at_map.starts_with("locked"),
+        "the canary is checked in its locked slot: {}",
+        unseal_seen[6].at_map
+    );
+    for (label, inv, expected) in [
+        ("ARR", &unseal_invs[0], vec![]),
+        ("SEK", &unseal_invs[1], vec![sek_at]),
+        ("canary", &unseal_invs[2], vec![]),
+    ] {
+        assert_eq!(
+            scan(inv, &[]).hits.into_iter().collect::<Vec<_>>(),
+            expected,
+            "{label} after unseal returned"
+        );
+    }
+    drop((unsealed, g));
 }
 
 /// The SekSource contract on `SekKeys`: a held generation is lent once, an unknown one is not lent.

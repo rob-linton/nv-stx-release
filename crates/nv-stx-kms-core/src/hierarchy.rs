@@ -768,15 +768,57 @@ pub fn kwp_ctx_v1_unwrap_into<C: NxkContext>(
         .map_err(|_| HierarchyError::UnwrapFailed)
 }
 
+/// Test-only probe fired in [`commitment`] and [`verify_commitment`], whose HMAC key is the secret itself (SEK,
+/// canary or ARR): `enter` before the `hmac::Key` exists, `keyed` while it lives (in [`commitment`] beside its
+/// `hmac::Context`), `dropped` after both are dropped; with the secret's address, so a test can look at this process's
+/// memory while the secret keys an HMAC (SEAM-22 INV-KMS-31 scan).
+#[cfg(test)]
+pub(crate) mod commit_probe {
+    use core::cell::RefCell;
+
+    /// The probe: called with the function's name, the phase and the secret's address.
+    pub(crate) type Probe = Box<dyn FnMut(&'static str, &'static str, usize)>;
+
+    std::thread_local! {
+        static PROBE: RefCell<Option<Probe>> = const { RefCell::new(None) };
+    }
+
+    /// Installs (or with `None` removes) this thread's probe; returns the previous one.
+    pub(crate) fn set(probe: Option<Probe>) -> Option<Probe> {
+        PROBE.with(|p| p.replace(probe))
+    }
+
+    pub(super) fn fire(site: &'static str, phase: &'static str, secret: &[u8]) {
+        PROBE.with(|p| {
+            if let Some(f) = p.borrow_mut().as_mut() {
+                f(site, phase, secret.as_ptr() as usize);
+            }
+        });
+    }
+}
+
 fn commitment_raw(secret: &[u8], context: &[u8]) -> [u8; 32] {
-    // SEAM-15 OD-KEY-23: the HMAC key (the secret itself) is copied into aws-lc's heap, outside the locked arena.
-    let key = hmac::Key::new(hmac::HMAC_SHA256, secret);
-    let mut c = hmac::Context::with_key(&key);
-    c.update(COMMIT_V1_PREFIX);
-    c.update(context);
-    let tag = c.sign();
+    #[cfg(test)]
+    commit_probe::fire("commitment", "enter", secret);
     let mut out = [0u8; 32];
-    out.copy_from_slice(tag.as_ref());
+    {
+        // SEAM-22 INV-KMS-31: the HMAC key (the secret itself) is read in place and not copied: aws-lc-rs holds the
+        // `HMAC_CTX` inline in the `hmac::Key` and `HMAC_Init_ex` cleanses its stack key block before returning
+        // (scan: `commitment_hmac_keys_are_not_copied`).
+        // SEAM-15 OD-KEY-23: residual. The `HMAC_CTX` in the `Key` and its clone in the `Context` (the SHA-256 states
+        // after `K ^ ipad` and `K ^ opad`, key-equivalent for this HMAC) sit on this stack outside the locked arena
+        // until they drop (cleansed by `HMAC_CTX_cleanup`; a by-value move inside aws-lc-rs may leave a stack copy).
+        let key = hmac::Key::new(hmac::HMAC_SHA256, secret);
+        let mut c = hmac::Context::with_key(&key);
+        c.update(COMMIT_V1_PREFIX);
+        c.update(context);
+        #[cfg(test)]
+        commit_probe::fire("commitment", "keyed", secret);
+        let tag = c.sign();
+        out.copy_from_slice(tag.as_ref());
+    }
+    #[cfg(test)]
+    commit_probe::fire("commitment", "dropped", secret);
     out
 }
 
@@ -788,12 +830,22 @@ pub fn commitment<C: NxkContext>(secret: &[u8], ctx: &C) -> [u8; 32] {
 
 /// Constant-time check of a commitment.
 pub fn verify_commitment<C: NxkContext>(secret: &[u8], ctx: &C, expected: &[u8; 32]) -> bool {
-    // SEAM-15 OD-KEY-23: the HMAC key (the secret itself) is copied into aws-lc's heap, outside the locked arena.
-    let key = hmac::Key::new(hmac::HMAC_SHA256, secret);
+    #[cfg(test)]
+    commit_probe::fire("verify_commitment", "enter", secret);
     let mut msg = Vec::with_capacity(COMMIT_V1_PREFIX.len().saturating_add(C::LEN));
     msg.extend_from_slice(COMMIT_V1_PREFIX);
     msg.extend_from_slice(&ctx.encode());
-    hmac::verify(&key, &msg, expected).is_ok()
+    let ok = {
+        // SEAM-22 INV-KMS-31: the HMAC key is read in place and not copied, as in `commitment_raw`.
+        // SEAM-15 OD-KEY-23: residual, the key-equivalent `HMAC_CTX` states on this stack, as in `commitment_raw`.
+        let key = hmac::Key::new(hmac::HMAC_SHA256, secret);
+        #[cfg(test)]
+        commit_probe::fire("verify_commitment", "keyed", secret);
+        hmac::verify(&key, &msg, expected).is_ok()
+    };
+    #[cfg(test)]
+    commit_probe::fire("verify_commitment", "dropped", secret);
+    ok
 }
 
 #[cfg(test)]
