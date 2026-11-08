@@ -2550,7 +2550,10 @@ dependencies = [
 name = "nv-stx-kms-proto"
 version = "0.1.0"
 dependencies = [
+ "nv-stx-errors",
  "nv-stx-types",
+ "prost 0.14.4",
+ "zeroize",
 ]
 
 [[package]]
