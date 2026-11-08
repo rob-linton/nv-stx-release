@@ -2341,6 +2341,15 @@ pub(crate) async fn run(
     // S0 (D37 key layout K-1): as at storage's start, the empty store records the served layout before anything is written,
     // and the next check reads it back (ALLOW); S30 holds the refusals
     out.push(("s0_metadata_layout", s0_metadata_layout(auth).await));
+    // S31 (patch 0007): `NV_STX_FIT_ONLY=s31` runs it alone after S0; the full run also runs it, before S30
+    #[cfg(feature = "test-doubles")]
+    if std::env::var("NV_STX_FIT_ONLY").as_deref() == Ok("s31") {
+        out.push((
+            "s31_crashed_publication_locks",
+            s31_crashed_publication_locks(auth, raw, bucket).await,
+        ));
+        return out;
+    }
 
     // S1: publication, then resolve
     let s1 = async {
@@ -2761,12 +2770,479 @@ pub(crate) async fn run(
             Err(e) => Err(e),
         },
     ));
+    // S31 (patch 0007): crashed-publication locks, resolved as client-go resolves them
+    #[cfg(feature = "test-doubles")]
+    out.push((
+        "s31_crashed_publication_locks",
+        s31_crashed_publication_locks(auth, raw, bucket).await,
+    ));
     // S30 last: it removes and rewrites the DeploymentDescriptor, restoring the served layout before it returns
     out.push((
         "s30_metadata_layout_refusals",
         s30_metadata_layout_refusals(auth, raw).await,
     ));
     out
+}
+
+/// The namespace-domain class of a key: `ns.fam=0xNN` (the family byte after the 34-byte header) for scope(1, 2)'s
+/// keys, else `other(<first 2 bytes>)`. Never more key bytes than the header (no object key bytes).
+#[cfg(feature = "test-doubles")]
+fn key_class(k: &[u8], header: &[u8]) -> String {
+    match (k.starts_with(header), k.get(header.len())) {
+        (true, Some(f)) => format!("ns.fam=0x{f:02x}"),
+        (true, None) => "ns.header".to_owned(),
+        (false, _) => format!("other({})", hex(&k[..k.len().min(2)])),
+    }
+}
+
+/// Every lock of scope(1, 2)'s key range at a fresh timestamp, one line each (#1521 kind-2 repro).
+#[cfg(feature = "test-doubles")]
+async fn lock_census(raw: &TransactionClient, header: &[u8], at: &str) -> Result<String, String> {
+    let hi = nv_stx_metadata::key::strinc(header).map_err(|e| e.to_string())?;
+    let ts = raw.current_timestamp().await.map_err(|e| e.to_string())?;
+    let locks = raw
+        .scan_locks(&ts, header.to_vec()..hi, 1024)
+        .await
+        .map_err(|e| format!("scan_locks: {e}"))?;
+    let mut out = format!("  census[{at}] {} lock(s)", locks.len());
+    for l in &locks {
+        out.push_str(&format!(
+            "\n    key={} primary={} primary_in_range={} type={} start_ts={} for_update_ts={} min_commit_ts={} ttl={} async={} secondaries={}",
+            key_class(&l.key, header),
+            key_class(&l.primary_lock, header),
+            l.primary_lock.starts_with(header),
+            l.lock_type,
+            l.lock_version,
+            l.lock_for_update_ts,
+            l.min_commit_ts,
+            l.lock_ttl,
+            l.use_async_commit,
+            l.secondaries.len()
+        ));
+    }
+    Ok(out)
+}
+
+/// The vendored client's CheckTxnStatus/ResolveLock lines since the last call (test hooks), distinct in order.
+#[cfg(feature = "test-doubles")]
+fn take_resolve_log() -> String {
+    let mut g = tikv_client::nvstx_hooks::switches::RESOLVE_LOG
+        .lock()
+        .map(|mut g| std::mem::take(&mut *g))
+        .unwrap_or_default();
+    let n = g.len();
+    g.dedup();
+    let mut out = format!("  resolve-log {n} line(s), distinct in order:");
+    for l in g.iter().take(12) {
+        out.push_str(&format!("\n    {l}"));
+    }
+    out
+}
+
+/// One S31 object of scope(1, 2): the publication's head key (its primary), version key, generation and commit.
+#[cfg(feature = "test-doubles")]
+struct S31Obj {
+    k: String,
+    head: Vec<u8>,
+    ver: Vec<u8>,
+    g: InternalGenerationId,
+    c: [u8; 16],
+}
+
+#[cfg(feature = "test-doubles")]
+fn s31_obj(bucket: BucketId, k: &str, tag: u8) -> Result<S31Obj, String> {
+    let (t, n, b) = ([1u8; 16], [2u8; 16], *bucket.as_bytes());
+    let fail = |e: nv_stx_metadata::error::MdCodecError| e.to_string();
+    let g = generation(tag)?;
+    let mut hk = KeyBuf::namespace(&t, &n, 0x10).map_err(fail)?;
+    hk.id(&b).map_err(fail)?.esc(k.as_bytes());
+    let head = hk.finish().map_err(fail)?;
+    let mut group = KeyBuf::object_group(&t, &n, &b, k.as_bytes(), 0x11)
+        .map_err(fail)?
+        .finish()
+        .map_err(fail)?;
+    group.pop();
+    let ver = [group.as_slice(), &[0x11], g.as_bytes()].concat();
+    Ok(S31Obj {
+        k: k.to_owned(),
+        head,
+        ver,
+        g,
+        c: run_bytes(tag)?,
+    })
+}
+
+/// Begins shape `shape`'s publication of `o` on `raw` and stops it where a kill -9 can: A locks the head (primary) and
+/// the version; B locks only the version, naming the head as primary (the primary's shard never landed); C as B, then
+/// the version's async-commit prewrite lands. A crashed one (`live` false) sends no heartbeat, so each lock keeps its
+/// own TTL (pessimistic 20 s); a live one (the deny arm's owner) heartbeats every 2 s, extending its TTL as a running
+/// client does. Returns the transaction (dropped by the caller with no commit and no rollback, or kept by the deny
+/// arm) and its start_ts.
+#[cfg(feature = "test-doubles")]
+async fn s31_crash(
+    raw: &TransactionClient,
+    o: &S31Obj,
+    shape: char,
+    live: bool,
+) -> Result<(tikv_client::Transaction, u64), String> {
+    use std::sync::atomic::Ordering::Relaxed;
+    use tikv_client::TimestampExt;
+    use tikv_client::nvstx_hooks::switches as h;
+    use tikv_client::transaction::HeartbeatOption;
+    let beat = if live {
+        HeartbeatOption::FixedTime(Duration::from_secs(2))
+    } else {
+        HeartbeatOption::NoHeartbeat
+    };
+    let mut t = raw
+        .begin_with_options(
+            TransactionOptions::new_pessimistic()
+                .use_async_commit()
+                .heartbeat_option(beat)
+                .drop_check(CheckLevel::None),
+        )
+        .await
+        .map_err(|e| format!("begin: {e}"))?;
+    let start = t.start_timestamp().version();
+    let r = if shape == 'A' {
+        t.lock_keys(vec![o.head.clone(), o.ver.clone()]).await
+    } else {
+        if let Ok(mut p) = h::PRIMARY_OVERRIDE.lock() {
+            *p = Some(o.head.clone());
+        }
+        let mut r = t.lock_keys(vec![o.ver.clone()]).await;
+        if shape == 'C' && r.is_ok() {
+            h::STOP_AFTER_PREWRITE.store(true, Relaxed);
+            r = match t.put(o.ver.clone(), b"s31-garbage".to_vec()).await {
+                Ok(()) => t.commit().await.map(|_| ()),
+                Err(e) => Err(e),
+            };
+            h::STOP_AFTER_PREWRITE.store(false, Relaxed);
+        }
+        if let Ok(mut p) = h::PRIMARY_OVERRIDE.lock() {
+            *p = None;
+        }
+        r
+    };
+    r.map_err(|e| format!("shape {shape} crash step: {e}"))?;
+    Ok((t, start))
+}
+
+/// The locks of `header`'s range at or before `ts` (a fresh timestamp when `None`).
+#[cfg(feature = "test-doubles")]
+async fn s31_locks(
+    raw: &TransactionClient,
+    header: &[u8],
+    ts: Option<&tikv_client::Timestamp>,
+) -> Result<Vec<tikv_client::ProtoLockInfo>, String> {
+    let hi = nv_stx_metadata::key::strinc(header).map_err(|e| e.to_string())?;
+    let now = match ts {
+        Some(t) => t.clone(),
+        None => raw.current_timestamp().await.map_err(|e| e.to_string())?,
+    };
+    raw.scan_locks(&now, header.to_vec()..hi, 4096)
+        .await
+        .map_err(|e| format!("scan_locks: {e}"))
+}
+
+/// PD's physical clock now, in milliseconds (the clock lock TTLs are measured against).
+#[cfg(feature = "test-doubles")]
+async fn s31_now_ms(raw: &TransactionClient) -> Result<i64, String> {
+    raw.current_timestamp()
+        .await
+        .map(|t| t.physical)
+        .map_err(|e| e.to_string())
+}
+
+/// When the earliest of `start`'s locks expires (its start_ts's physical ms plus its own TTL), in PD milliseconds.
+#[cfg(feature = "test-doubles")]
+async fn s31_expiry(raw: &TransactionClient, header: &[u8], start: u64) -> Result<i64, String> {
+    s31_locks(raw, header, None)
+        .await?
+        .iter()
+        .filter(|l| l.lock_version == start)
+        .map(|l| {
+            i64::try_from(l.lock_version >> 18)
+                .unwrap_or(i64::MAX)
+                .saturating_add(i64::try_from(l.lock_ttl).unwrap_or(i64::MAX))
+        })
+        .min()
+        .ok_or_else(|| format!("S31: no lock of start_ts {start}"))
+}
+
+/// S31 (#1521 kind 2, real TiKV; vendored-client patch 0007): the lock shapes a kill -9 of a CP-019 publication can
+/// leave (`s31_crash`: A, B, C), and how each is resolved, as client-go resolves them (lock_resolver.go @ a0d0bf6):
+/// - reader path (a CP-019 publication of the same object, the replay's), no cleanup: inside the lock's TTL the lock
+///   may be a live owner's, so it is waited on, never removed (the publication fails); past the TTL the dead
+///   transaction is rolled back (`rollback_if_not_exist`, `PessimisticRollback` for a pessimistic lock) and the
+///   publication succeeds, its census empty;
+/// - cleanup path (the client's `cleanup_locks` over the namespace range, GC semantics): fresh crashes are removed at
+///   once, whatever their TTL, `resolved_locks` = the locks actually removed, and each object then publishes;
+/// - deny arm: a LIVE owner holding a shape-B lock (its primary not yet locked) inside its TTL is waited on, not rolled
+///   back, by the reader path, and the owner then locks its primary, writes and commits.
+///
+/// Before patch 0007 the reader path failed with `txn_not_found` forever and `cleanup_locks` counted pessimistic
+/// locks it left in place (#1521 bed, `resolved=80` on every pass).
+#[cfg(feature = "test-doubles")]
+async fn s31_crashed_publication_locks(
+    auth: &TikvAuthority,
+    raw: &TransactionClient,
+    bucket: BucketId,
+) -> Result<(), String> {
+    let header = [&[0x01u8, 0x30][..], &[1u8; 16], &[2u8; 16]].concat();
+    let s = scope(1, 2)?;
+    let mut report = vec!["S31".to_owned()];
+    macro_rules! check {
+        ($cond:expr, $($why:tt)*) => {
+            if !$cond {
+                report.push(take_resolve_log());
+                return Err(format!("{}\n{}", format!($($why)*), report.join("\n")));
+            }
+        };
+    }
+    let mine = |locks: &[tikv_client::ProtoLockInfo], start: u64| {
+        locks.iter().filter(|l| l.lock_version == start).count()
+    };
+    let _ = take_resolve_log();
+
+    // reader path: crash A, B, C, then publish each inside the TTL (refused, locks kept), then past it (published)
+    let mut dead = Vec::new();
+    for (shape, tag) in [('A', 0x31u8), ('B', 0x32), ('C', 0x33)] {
+        let o = s31_obj(bucket, &format!("s31/r{shape}"), tag)?;
+        let (t, start) = s31_crash(raw, &o, shape, false).await?;
+        drop(t);
+        let n = mine(&s31_locks(raw, &header, None).await?, start);
+        report.push(format!(
+            "reader {shape}: crashed start_ts={start}, {n} lock(s)"
+        ));
+        check!(n > 0, "S31 reader {shape}: the crash left no lock");
+        dead.push((shape, o, start));
+    }
+    report.push(lock_census(raw, &header, "reader, after the crashes").await?);
+    // the shapes whose first publication already landed (it outlasted the lock's TTL)
+    let mut published = Vec::new();
+    for (shape, o, start) in &dead {
+        let expires = s31_expiry(raw, &header, *start).await?;
+        let p = publish(auth, &s, bucket, &o.k, &o.g, &o.c, None).await;
+        let end = s31_now_ms(raw).await?;
+        let left = mine(&s31_locks(raw, &header, None).await?, *start);
+        let inside = end < expires;
+        if p.is_ok() {
+            published.push(*shape);
+        }
+        report.push(format!(
+            "reader {shape}: publish -> {:?}, its locks left {left}, ended {} ms {} the lock's expiry",
+            p.as_ref().map(|_| ()).map_err(|e| e.code()),
+            (expires - end).abs(),
+            if inside { "before" } else { "after" }
+        ));
+        // only a publication that ended inside the lock's TTL proves the wait; one that outlasted it may roll back
+        if inside {
+            check!(
+                p.is_err(),
+                "S31 reader {shape}: published over a lock inside its TTL"
+            );
+            check!(
+                left > 0,
+                "S31 reader {shape}: a lock inside its TTL was removed"
+            );
+        }
+    }
+    report.push(take_resolve_log());
+    // past every lock's TTL (20 s from its start_ts)
+    tokio::time::sleep(Duration::from_secs(22)).await;
+    for (shape, o, start) in &dead {
+        if published.contains(shape) {
+            // its first publication landed; publishing the same generation again would be refused by design
+            let left = mine(&s31_locks(raw, &header, None).await?, *start);
+            report.push(format!(
+                "reader {shape}: published by its first try, its locks left {left}"
+            ));
+            check!(
+                left == 0,
+                "S31 reader {shape}: locks left after the publication"
+            );
+            continue;
+        }
+        // the kernel's retry of MD_CONFLICT, bounded: a try may only fail on TiKV's one-phase-commit decline (a
+        // publication that waited past the 2 s async-commit window commits too late for 1PC; CP-019 rolls it back,
+        // turns 1PC off and answers MD_CONFLICT, so the retry commits in two phases), never on a lock
+        let mut p = publish(auth, &s, bucket, &o.k, &o.g, &o.c, None).await;
+        let mut tries = 1;
+        while p.is_err() && tries < 3 {
+            let log = take_resolve_log();
+            let declined = log.contains("-> Err(OnePcFailure)");
+            report.push(format!(
+                "reader {shape}: publish past the TTL try {tries} -> {:?} (1PC declined: {declined})\n{log}",
+                p.as_ref().map(|_| ()).map_err(|e| e.code())
+            ));
+            check!(
+                declined,
+                "S31 reader {shape}: a publication past the TTL failed other than by a 1PC decline (kind 2)"
+            );
+            p = publish(auth, &s, bucket, &o.k, &o.g, &o.c, None).await;
+            tries += 1;
+        }
+        let left = mine(&s31_locks(raw, &header, None).await?, *start);
+        report.push(format!(
+            "reader {shape}: publish past the TTL -> {:?} after {tries} tr(ies), its locks left {left}",
+            p.as_ref().map(|_| ()).map_err(|e| e.code())
+        ));
+        check!(
+            p.is_ok(),
+            "S31 reader {shape}: no publication past the TTL (kind 2)"
+        );
+        check!(
+            left == 0,
+            "S31 reader {shape}: locks left after the publication"
+        );
+    }
+    report.push(take_resolve_log());
+
+    // cleanup path: fresh crashes A, B, C (inside their TTL), cleanup_locks over the namespace range at a fresh ts
+    let mut dead = Vec::new();
+    for (shape, tag) in [('A', 0x34u8), ('B', 0x35), ('C', 0x36)] {
+        let o = s31_obj(bucket, &format!("s31/c{shape}"), tag)?;
+        let (t, start) = s31_crash(raw, &o, shape, false).await?;
+        drop(t);
+        dead.push((shape, o, start));
+    }
+    let ts = raw.current_timestamp().await.map_err(|e| e.to_string())?;
+    let before = s31_locks(raw, &header, Some(&ts)).await?;
+    for (shape, _, start) in &dead {
+        report.push(format!(
+            "cleanup {shape}: start_ts={start}, {} lock(s)",
+            mine(&before, *start)
+        ));
+    }
+    report.push(lock_census(raw, &header, "cleanup, before").await?);
+    let hi = nv_stx_metadata::key::strinc(&header).map_err(|e| e.to_string())?;
+    let r = raw
+        .cleanup_locks(
+            header.clone()..hi,
+            &ts,
+            tikv_client::transaction::ResolveLocksOptions::default(),
+        )
+        .await
+        .map_err(|e| format!("cleanup_locks: {e}"))?;
+    let after = s31_locks(raw, &header, Some(&ts)).await?;
+    let removed = before.len().saturating_sub(after.len());
+    report.push(format!(
+        "cleanup: resolved_locks={} removed={removed} (before {}, after {}) key_error={} region_error={}",
+        r.resolved_locks,
+        before.len(),
+        after.len(),
+        r.key_error.is_some(),
+        r.region_error.is_some()
+    ));
+    report.push(take_resolve_log());
+    check!(
+        r.key_error.is_none() && r.region_error.is_none(),
+        "S31 cleanup: an error"
+    );
+    check!(
+        r.resolved_locks == removed,
+        "S31 cleanup: resolved_locks {} is not the {removed} locks removed",
+        r.resolved_locks
+    );
+    for (shape, o, start) in &dead {
+        let left = mine(&after, *start);
+        check!(left == 0, "S31 cleanup {shape}: {left} lock(s) left");
+        let p = publish(auth, &s, bucket, &o.k, &o.g, &o.c, None).await;
+        report.push(format!(
+            "cleanup {shape}: publish -> {:?}",
+            p.as_ref().map(|_| ()).map_err(|e| e.code())
+        ));
+        check!(
+            p.is_ok(),
+            "S31 cleanup {shape}: no publication after the cleanup"
+        );
+    }
+
+    // deny arm: a LIVE owner's shape-B lock inside its TTL is waited on, not rolled back, and its commit succeeds
+    let o = s31_obj(bucket, "s31/live", 0x37)?;
+    let (mut owner, start) = s31_crash(raw, &o, 'B', true).await?;
+    let _ = take_resolve_log();
+    let expires = s31_expiry(raw, &header, start).await?;
+    let t0 = s31_now_ms(raw).await?;
+    let p = publish(auth, &s, bucket, &o.k, &o.g, &o.c, None).await;
+    let t1 = s31_now_ms(raw).await?;
+    let locks = s31_locks(raw, &header, None).await?;
+    let left = mine(&locks, start);
+    let ttl = locks
+        .iter()
+        .filter(|l| l.lock_version == start)
+        .map(|l| l.lock_ttl)
+        .max();
+    let inside = t1 < expires;
+    report.push(format!(
+        "deny: publish over a live owner's lock -> {:?} after {} ms, ended {} ms {} the lock's expiry, its locks \
+         left {left} (ttl now {ttl:?})",
+        p.as_ref().map(|_| ()).map_err(|e| e.code()),
+        t1 - t0,
+        (expires - t1).abs(),
+        if inside { "before" } else { "after" }
+    ));
+    report.push(take_resolve_log());
+    if inside {
+        // conclusive: the reader gave up while the owner's lock was live, so it must have waited, not rolled back
+        if p.is_ok() || left == 0 {
+            let _ = owner.rollback().await;
+        }
+        check!(p.is_err(), "S31 deny: published over a live owner's lock");
+        check!(left > 0, "S31 deny: a live owner's lock was rolled back");
+    }
+    let committed = async {
+        owner.lock_keys(vec![o.head.clone()]).await?;
+        owner.put(o.ver.clone(), b"s31-live".to_vec()).await?;
+        owner.commit().await
+    }
+    .await;
+    report.push(format!(
+        "deny: the owner locks its primary, writes, commits -> {:?}",
+        committed.as_ref().map(|_| ()).map_err(|e| e.to_string())
+    ));
+    let at = raw.current_timestamp().await.map_err(|e| e.to_string())?;
+    let got = raw
+        .snapshot(at, TransactionOptions::new_optimistic().read_only())
+        .get(o.ver.clone())
+        .await
+        .map_err(|e| format!("deny read: {e}"))?;
+    if inside {
+        check!(
+            committed.is_ok(),
+            "S31 deny: the live owner's commit failed"
+        );
+    } else {
+        // the reader outlived the owner's TTL, so it may have rolled the lock back: the outcome must still be clean
+        // (no silent loss): a reported commit is readable, a refused one left neither the owner's value nor a lock
+        report.push(
+            "deny: INCONCLUSIVE wait (the reader outlived the TTL); outcome checked only"
+                .to_owned(),
+        );
+        if committed.is_err() {
+            let _ = owner.rollback().await;
+            check!(
+                got.as_deref() != Some(&b"s31-live"[..]),
+                "S31 deny: a refused commit's value is readable"
+            );
+            check!(
+                mine(&s31_locks(raw, &header, None).await?, start) == 0,
+                "S31 deny: a refused owner left locks"
+            );
+        }
+    }
+    if committed.is_ok() {
+        check!(
+            got.as_deref() == Some(&b"s31-live"[..]),
+            "S31 deny: the owner's committed write is not readable (silent loss)"
+        );
+        // the owner's test value is not a CP-019 record: remove it
+        raw_write(raw, o.ver.clone(), None).await?;
+    }
+    report.push(lock_census(raw, &header, "end").await?);
+    eprintln!("{}", report.join("\n"));
+    Ok(())
 }
 
 /// S0 (D37 key layout K-1, ALLOW): the first check on an empty store records the served layout (`RecordedNow`); the

@@ -107,15 +107,17 @@ pub async fn resolve_locks(
     // This matches the client-go `LockResolver.ResolveLocksWithOpts` flow: query txn status for
     // each encountered lock, then resolve immediately when the status is final.
     for lock in locks {
+        let pessimistic = lock.lock_type == kvrpcpb::Op::PessimisticLock as i32;
         let region_ver_id = pd_client
             .region_for_key(&lock.key.clone().into())
             .await?
             .ver_id();
-        // skip if the region is cleaned
-        if clean_regions
-            .get(&lock.lock_version)
-            .map(|regions| regions.contains(&region_ver_id))
-            .unwrap_or(false)
+        // skip if the region is cleaned (nv-stx patch 0007: never a pessimistic lock, which ResolveLock leaves)
+        if !pessimistic
+            && clean_regions
+                .get(&lock.lock_version)
+                .map(|regions| regions.contains(&region_ver_id))
+                .unwrap_or(false)
         {
             continue;
         }
@@ -216,7 +218,11 @@ pub async fn resolve_locks(
             }
         };
 
-        if let Some(commit_version) = commit_version {
+        if commit_version.is_some() && pessimistic {
+            // nv-stx patch 0007 (client-go resolveLocks): the transaction's status is final, and its pessimistic lock
+            // on this key is rolled back whether it committed (this key was not in its commit) or not
+            pessimistic_rollback_lock(&lock, pd_client.clone(), keyspace).await?;
+        } else if let Some(commit_version) = commit_version {
             let cleaned_region = resolve_lock_with_retry(
                 &lock.key,
                 lock.lock_version,
@@ -252,6 +258,12 @@ async fn resolve_lock_with_retry(
         debug!("resolving locks: attempt {}", attempt);
         let store = pd_client.clone().store_for_key(key.into()).await?;
         let ver_id = store.region_with_leader.ver_id();
+        crate::nvstx_hooks::resolve_log(|| {
+            format!(
+                "resolve_lock region={} txn={start_version} commit={commit_version} attempt={attempt}",
+                ver_id.id
+            )
+        });
         let request =
             requests::new_resolve_lock_request(start_version, commit_version, is_txn_file);
         let plan_builder =
@@ -383,30 +395,45 @@ impl LockResolver {
         Self { ctx }
     }
 
-    /// _Cleanup_ the given locks. Returns whether all the given locks are resolved.
+    /// _Cleanup_ the given locks. Returns how many of them this call removed (nv-stx patch 0007; before, the number
+    /// scanned was counted, including pessimistic locks ResolveLock had left in place).
     ///
     /// Note: Will rollback RUNNING transactions. ONLY use in GC.
+    ///
+    /// nv-stx patch 0007: this path forces resolution whatever a lock's TTL (`CheckTxnStatus` with `current_ts` =
+    /// max and `rollback_if_not_exist`, then `PessimisticRollback` for every pessimistic lock, as client-go's
+    /// `BatchResolveLocks`). That is GC semantics: safe only for locks below a GC safepoint, or for locks whose owner
+    /// is provably dead (the bench-only feature). Never call it for live traffic.
     pub async fn cleanup_locks(
         &mut self,
         store: RegionStore,
         locks: Vec<kvrpcpb::LockInfo>,
         pd_client: Arc<impl PdClient>, // TODO: make pd_client a member of LockResolver
         keyspace: Keyspace,
-    ) -> Result<()> {
+    ) -> Result<usize> {
         // Defense in depth: CleanupLocks::execute refuses these before its filters,
         // but this entry point is public within the crate.
         reject_shared_locks(&locks)?;
         if locks.is_empty() {
-            return Ok(());
+            return Ok(0);
         }
 
-        fail_point!("before-cleanup-locks", |_| { Ok(()) });
+        fail_point!("before-cleanup-locks", |_| { Ok(0) });
 
         let region = store.region_with_leader.ver_id();
 
         let mut txn_infos = HashMap::new();
+        // nv-stx patch 0007: ResolveLock never removes a pessimistic lock, so those are rolled back one by one once
+        // their transaction's status is final, and only the locks this call removed are counted
+        let mut pessimistic_locks = Vec::new();
+        let mut plain_by_txn: HashMap<u64, usize> = HashMap::new();
         for l in locks {
             let txn_id = l.lock_version;
+            if l.lock_type == kvrpcpb::Op::PessimisticLock as i32 {
+                pessimistic_locks.push(l.clone());
+            } else {
+                *plain_by_txn.entry(txn_id).or_default() += 1;
+            }
             if txn_infos.contains_key(&txn_id) || self.ctx.is_region_cleaned(txn_id, &region).await
             {
                 continue;
@@ -502,6 +529,12 @@ impl LockResolver {
             store.region_with_leader.ver_id(),
             txn_infos
         );
+        // nv-stx patch 0007: the plain locks the batch ResolveLock below removes (every lock of a decided transaction)
+        let mut removed: usize = plain_by_txn
+            .iter()
+            .filter(|(t, _)| txn_infos.contains_key(*t))
+            .map(|(_, n)| *n)
+            .sum();
         let mut txn_ids = Vec::with_capacity(txn_infos.len());
         let mut txn_info_vec = Vec::with_capacity(txn_infos.len());
         for (txn_id, (commit_ts, is_txn_file)) in txn_infos.into_iter() {
@@ -515,13 +548,41 @@ impl LockResolver {
         let cleaned_region = self
             .batch_resolve_locks(pd_client.clone(), keyspace, store.clone(), txn_info_vec)
             .await?;
+        let decided: HashSet<u64> = txn_ids.iter().copied().collect();
         for txn_id in txn_ids {
             self.ctx
                 .save_cleaned_region(txn_id, cleaned_region.clone())
                 .await;
         }
 
-        Ok(())
+        // nv-stx patch 0007 (client-go resolvePessimisticLock): each pessimistic lock of a transaction whose status is
+        // final is rolled back; one whose transaction this batch did not decide (its region cleaned by an earlier
+        // batch) has its status checked the same way first, and a still-locked one is left
+        for l in pessimistic_locks {
+            let is_final = decided.contains(&l.lock_version) || {
+                let st = self
+                    .check_txn_status(
+                        pd_client.clone(),
+                        keyspace,
+                        l.lock_version,
+                        l.primary_lock.clone(),
+                        0,
+                        u64::MAX,
+                        true,
+                        false,
+                        true,
+                        l.is_txn_file,
+                    )
+                    .await?;
+                !matches!(st.kind, TransactionStatusKind::Locked(..))
+            };
+            if is_final {
+                pessimistic_rollback_lock(&l, pd_client.clone(), keyspace).await?;
+                removed += 1;
+            }
+        }
+
+        Ok(removed)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -566,8 +627,30 @@ impl LockResolver {
             .extract_error()
             .post_process_default()
             .plan();
-        let mut status: TransactionStatus = match plan.execute().await {
+        let answer = plan.execute().await;
+        crate::nvstx_hooks::resolve_log(|| {
+            format!(
+                "check_txn_status txn={txn_id} current_max={} rollback_if_not_exist={rollback_if_not_exist} force_sync={force_sync_commit} resolving_pessimistic={resolving_pessimistic_lock} -> {}",
+                current_ts == u64::MAX,
+                match &answer {
+                    Ok(st) => format!("Ok(action={:?}, kind={})", st.action, match &st.kind {
+                        TransactionStatusKind::Committed(_) => "Committed".to_owned(),
+                        TransactionStatusKind::RolledBack => "RolledBack".to_owned(),
+                        TransactionStatusKind::Locked(ttl, l) => format!("Locked(ttl={ttl}, type={}, async={})", l.lock_type, l.use_async_commit),
+                    }),
+                    Err(e) => format!("Err({})", crate::nvstx_hooks::error_label(e)),
+                }
+            )
+        });
+        let mut status: TransactionStatus = match answer {
             Ok(status) => status,
+            // nv-stx patch 0007 (client-go getTxnStatus): TiKV's "the primary has no lock and no record" reaches here as
+            // `MultipleKeyErrors` (or a bare `KeyError`), not only `ExtractedErrors`; every shape is `TxnNotFound`, so
+            // the caller waits out the lock's TTL and then rolls back with `rollback_if_not_exist` (a crashed
+            // transaction whose primary was never written otherwise blocked its keys until GC)
+            Err(e) if txn_not_found_in(&e).is_some() => {
+                return Err(Error::TxnNotFound(txn_not_found_in(&e).unwrap_or_default()));
+            }
             Err(Error::ExtractedErrors(mut errors)) => match errors.pop() {
                 Some(Error::KeyError(key_err)) => {
                     if let Some(txn_not_found) = key_err.txn_not_found {
@@ -615,6 +698,16 @@ impl LockResolver {
         txn_infos: Vec<TxnInfo>,
     ) -> Result<RegionVerId> {
         let ver_id = store.region_with_leader.ver_id();
+        crate::nvstx_hooks::resolve_log(|| {
+            format!(
+                "batch_resolve_locks region={} txns={:?}",
+                store.region_with_leader.ver_id().id,
+                txn_infos
+                    .iter()
+                    .map(|t| (t.txn, t.status))
+                    .collect::<Vec<_>>()
+            )
+        });
         let request = requests::new_batch_resolve_lock_request(txn_infos.clone());
         let plan = crate::request::PlanBuilder::new(pd_client.clone(), keyspace, request)
             .single_region_with_store(store.clone())
@@ -698,6 +791,71 @@ pub trait HasLocks {
     fn take_locks(&mut self) -> Vec<kvrpcpb::LockInfo> {
         Vec::new()
     }
+}
+
+// nv-stx patch 0007 (#1521 kind 2, reproduced on real TiKV by tikv-pd-fit S31): match client-go's lock resolution,
+// tikv/client-go txnkv/txnlock/lock_resolver.go @ a0d0bf6b591f6feb3104b1ee7f48e943b6f8ec34:
+// - getTxnStatusFromLock: on txnNotFound, a lock whose TTL has expired (UntilExpired(lock_version, ttl) <= 0) is checked
+//   again with rollbackIfNotExist; an unexpired pessimistic lock returns its own TTL (alive: the caller waits; a
+//   LockNotExistDoNothing can be a live transaction that has not locked its primary yet, so it is never rolled back);
+//   an unexpired other lock backs off and retries. Upstream reached that branch only from `ExtractedErrors`, but
+//   TiKV's answer arrives as `MultipleKeyErrors`: `check_txn_status` now maps every shape (`txn_not_found_in`).
+// - the resolve closure of resolveLocks: a status with ttl != 0 that is not an expired async-commit lock is a wait; an
+//   expired async-commit lock takes the async path (patch 0006); a pessimistic lock is resolved by resolvePessimisticLock
+//   (never ResolveLock, which leaves pessimistic locks in place); every other lock by ResolveLock.
+// - resolvePessimisticLock: skip when key == primary (CheckTxnStatus settled it); else PessimisticRollback
+//   {StartVersion: lock_version, ForUpdateTs: lock_for_update_ts or u64::MAX if 0, Keys: [key]}.
+// - BatchResolveLocks (GC; here `LockResolver::cleanup_locks`): status with current_ts max and rollbackIfNotExist,
+//   then PessimisticRollback for every pessimistic lock whatever its expiry; only the locks removed are counted.
+// Not taken: client-go's primaryMismatch handling for pessimistic locks.
+
+/// nv-stx patch 0007: the `txn_not_found` a TiKV answer carries, in any of the shapes the request plan returns it
+/// (a bare `KeyError`, `MultipleKeyErrors`, `ExtractedErrors`, nested).
+fn txn_not_found_in(e: &Error) -> Option<kvrpcpb::TxnNotFound> {
+    match e {
+        Error::KeyError(k) => k.txn_not_found.clone(),
+        Error::TxnNotFound(t) => Some(t.clone()),
+        Error::MultipleKeyErrors(v) | Error::ExtractedErrors(v) => {
+            v.iter().find_map(txn_not_found_in)
+        }
+        _ => None,
+    }
+}
+
+/// nv-stx patch 0007 (client-go `resolvePessimisticLock`): a pessimistic lock of a transaction whose status is final
+/// (rolled back, `LockNotExistDoNothing`, or committed without this key) is removed by `PessimisticRollback`;
+/// `ResolveLock` leaves pessimistic locks in place.
+async fn pessimistic_rollback_lock(
+    lock: &kvrpcpb::LockInfo,
+    pd_client: Arc<impl PdClient>,
+    keyspace: Keyspace,
+) -> Result<()> {
+    // client-go resolvePessimisticLock: the primary's lock was settled by CheckTxnStatus itself
+    if lock.key == lock.primary_lock {
+        return Ok(());
+    }
+    let for_update_ts = if lock.lock_for_update_ts == 0 {
+        u64::MAX
+    } else {
+        lock.lock_for_update_ts
+    };
+    crate::nvstx_hooks::resolve_log(|| {
+        format!(
+            "pessimistic_rollback txn={} for_update_ts={for_update_ts}",
+            lock.lock_version
+        )
+    });
+    let req = requests::new_pessimistic_rollback_request(
+        vec![lock.key.clone()],
+        lock.lock_version,
+        for_update_ts,
+    );
+    let plan = crate::request::PlanBuilder::new(pd_client, keyspace, req)
+        .retry_multi_region(DEFAULT_REGION_BACKOFF)
+        .extract_error()
+        .plan();
+    plan.execute().await?;
+    Ok(())
 }
 
 // Return duration in milliseconds until lock expired.
@@ -854,5 +1012,47 @@ mod tests {
             format_key_for_log(&key),
             "len=20, prefix=000102030405060708090A0B0C0D0E0F"
         );
+    }
+
+    /// nv-stx patch 0007 (a): `txn_not_found` is found in every error shape TiKV's answer arrives in, nested too
+    /// (TiKV v8.5.8 answers CheckTxnStatus with `MultipleKeyErrors`, which upstream did not map), and nowhere else.
+    #[test]
+    fn txn_not_found_is_found_in_every_error_shape() {
+        let nf = kvrpcpb::TxnNotFound {
+            start_ts: 7,
+            ..Default::default()
+        };
+        let key_err = |nf: Option<kvrpcpb::TxnNotFound>| kvrpcpb::KeyError {
+            txn_not_found: nf,
+            ..Default::default()
+        };
+        let found = |e: Error| txn_not_found_in(&e).map(|t| t.start_ts);
+        assert_eq!(
+            found(Error::KeyError(Box::new(key_err(Some(nf.clone()))))),
+            Some(7)
+        );
+        assert_eq!(found(Error::TxnNotFound(nf.clone())), Some(7));
+        assert_eq!(
+            found(Error::MultipleKeyErrors(vec![Error::KeyError(Box::new(
+                key_err(Some(nf.clone()))
+            ))])),
+            Some(7)
+        );
+        assert_eq!(
+            found(Error::ExtractedErrors(vec![
+                Error::KeyError(Box::new(key_err(None))),
+                Error::MultipleKeyErrors(vec![Error::KeyError(Box::new(key_err(Some(nf))))]),
+            ])),
+            Some(7)
+        );
+        // DENY: a key error without it, and another error, are not "not found"
+        assert_eq!(found(Error::KeyError(Box::new(key_err(None)))), None);
+        assert_eq!(
+            found(Error::MultipleKeyErrors(vec![Error::KeyError(Box::new(
+                key_err(None)
+            ))])),
+            None
+        );
+        assert_eq!(found(Error::OnePcFailure), None);
     }
 }

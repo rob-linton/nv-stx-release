@@ -30,6 +30,11 @@ pub mod switches {
     pub static ASYNC_LOCKS_MET: AtomicU64 = AtomicU64::new(0);
     /// How many of those it resolved through the secondaries.
     pub static ASYNC_LOCKS_RESOLVED: AtomicU64 = AtomicU64::new(0);
+    /// #1521 kind-2 repro: when set, a pessimistic lock request names this key as its primary (and the transaction
+    /// takes it as its primary) without locking it, as if the client died before the primary's shard landed.
+    pub static PRIMARY_OVERRIDE: std::sync::Mutex<Option<Vec<u8>>> = std::sync::Mutex::new(None);
+    /// #1521 kind-2 repro: one line per CheckTxnStatus / ResolveLock the client sent, with TiKV's answer.
+    pub static RESOLVE_LOG: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 }
 
 #[cfg(feature = "nvstx-test-hooks")]
@@ -87,4 +92,91 @@ pub(crate) fn count_async_lock_met() {
 pub(crate) fn count_async_lock_resolved() {
     #[cfg(feature = "nvstx-test-hooks")]
     switches::ASYNC_LOCKS_RESOLVED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// #1521 kind-2 repro: the primary a pessimistic lock request names instead of its first key (test hooks only).
+pub(crate) fn primary_override() -> Option<Vec<u8>> {
+    #[cfg(feature = "nvstx-test-hooks")]
+    return switches::PRIMARY_OVERRIDE
+        .lock()
+        .ok()
+        .and_then(|g| g.clone());
+    #[cfg(not(feature = "nvstx-test-hooks"))]
+    None
+}
+
+/// The shape of a client error for the resolve log: variants and which key-error fields are set, never key bytes.
+pub(crate) fn error_label(e: &crate::Error) -> String {
+    use crate::Error as E;
+    match e {
+        E::KeyError(k) => {
+            let mut f = Vec::new();
+            if k.locked.is_some() {
+                f.push("locked");
+            }
+            if k.conflict.is_some() {
+                f.push("conflict");
+            }
+            if k.txn_not_found.is_some() {
+                f.push("txn_not_found");
+            }
+            if !k.retryable.is_empty() {
+                f.push("retryable");
+            }
+            if !k.abort.is_empty() {
+                f.push("abort");
+            }
+            if k.already_exist.is_some() {
+                f.push("already_exist");
+            }
+            if k.deadlock.is_some() {
+                f.push("deadlock");
+            }
+            if k.commit_ts_expired.is_some() {
+                f.push("commit_ts_expired");
+            }
+            if k.txn_lock_not_found.is_some() {
+                f.push("txn_lock_not_found");
+            }
+            if k.primary_mismatch.is_some() {
+                f.push("primary_mismatch");
+            }
+            if k.assertion_failed.is_some() {
+                f.push("assertion_failed");
+            }
+            format!("KeyError{f:?}")
+        }
+        E::PessimisticLockError {
+            inner,
+            success_keys,
+        } => format!(
+            "PessimisticLockError(success_keys={}, {})",
+            success_keys.len(),
+            error_label(inner)
+        ),
+        E::MultipleKeyErrors(v) => format!(
+            "MultipleKeyErrors[{}]",
+            v.iter().map(error_label).collect::<Vec<_>>().join(", ")
+        ),
+        E::ExtractedErrors(v) => format!(
+            "ExtractedErrors[{}]",
+            v.iter().map(error_label).collect::<Vec<_>>().join(", ")
+        ),
+        E::ResolveLockError(v) => format!("ResolveLockError({} live)", v.len()),
+        E::TxnNotFound(_) => "TxnNotFound".to_owned(),
+        other => format!("{other:?}")
+            .split(['(', ' ', '{'])
+            .next()
+            .unwrap_or("?")
+            .to_owned(),
+    }
+}
+
+/// #1521 kind-2 repro: records one resolution step (test hooks only).
+#[allow(unused_variables)]
+pub(crate) fn resolve_log(line: impl FnOnce() -> String) {
+    #[cfg(feature = "nvstx-test-hooks")]
+    if let Ok(mut g) = switches::RESOLVE_LOG.lock() {
+        g.push(line());
+    }
 }
