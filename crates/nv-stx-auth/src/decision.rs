@@ -734,6 +734,34 @@ mod ct_auz_64 {
         );
     }
 
+    /// CT-AUZ-18 (SEAM-14 §10, runtime ownership half): the evaluator never decides on a snapshot read for another
+    /// namespace: not another namespace of the same tenant, and not the same namespace ID under another tenant. The
+    /// snapshot read for the request's own scope still allows the owner. The compile-time scope-type half has no
+    /// code on main yet (WP-M0-07 open item).
+    #[test]
+    fn ct_auz_18_a_snapshot_read_for_another_namespace_is_refused() {
+        let own = || req(OWNER, "s3:GetObject", obj());
+        // DENY: another namespace of the same tenant.
+        let mut s = snap(Some(OWNER));
+        s.scope = scope(NS + 1);
+        assert_eq!(
+            effect(&own(), &s),
+            DecisionEffect::Deny(DenyReason::SnapshotMismatch)
+        );
+        // DENY: the same namespace ID under another tenant.
+        let mut s = snap(Some(OWNER));
+        s.scope = NamespaceScope {
+            tenant: TenantId::from_bytes(id16(2)).unwrap(),
+            namespace: NamespaceId::from_bytes(id16(NS)).unwrap(),
+        };
+        assert_eq!(
+            effect(&own(), &s),
+            DecisionEffect::Deny(DenyReason::SnapshotMismatch)
+        );
+        // ALLOW: the snapshot read for the request's own scope.
+        assert_eq!(effect(&own(), &snap(Some(OWNER))), DecisionEffect::Allow);
+    }
+
     #[test]
     fn deny_namespace_actions_except_owner_create_and_other_actions() {
         let mut s = snap(None);
