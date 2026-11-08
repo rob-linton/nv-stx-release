@@ -205,6 +205,10 @@ pub enum StoreError {
     Crypto,
     /// A value breaks a record rule at encode time.
     Record(crate::state::codec::RecordError),
+    /// [`Store::open`] found no store in the directory, or an empty one (`KMS_STATE_CORRUPT`; quarantine): a member's
+    /// state is created only by [`Store::genesis`], so a deleted or emptied store never re-initialises with its
+    /// revocations, leases and floor gone.
+    Uninitialized,
     /// A required record is missing.
     NotFound(&'static str),
     /// The record already exists with other content.
@@ -236,7 +240,9 @@ impl StoreError {
     pub fn code(&self) -> Option<&'static str> {
         match self {
             StoreError::Quarantine(r) => Some(r.code()),
-            StoreError::Corrupt { .. } | StoreError::MetaSignature(_) => Some("KMS_STATE_CORRUPT"),
+            StoreError::Corrupt { .. }
+            | StoreError::MetaSignature(_)
+            | StoreError::Uninitialized => Some("KMS_STATE_CORRUPT"),
             StoreError::IllegalTransition { .. } => Some("KMS_STATE_CONFLICT"),
             StoreError::StaleEntry => Some("KMS_ROLLBACK_DETECTED"),
             _ => None,
@@ -353,6 +359,26 @@ fn is_pinned(pinned: &[PinnedKey<'_>], key_id: Id16, public_key: &[u8]) -> bool 
             && p.signer_key_id == key_id
             && p.public_key == public_key
     })
+}
+
+/// The argument checks [`Store::open`] and [`Store::genesis`] share, before any file is touched.
+fn check_open_args(
+    opts: &OpenOptions,
+    pinned: &[PinnedKey<'_>],
+    signer: &dyn AuthoritySigner,
+) -> Result<(), StoreError> {
+    if opts.max_live_leases == 0 || opts.max_live_leases > MAX_LIVE_LEASES {
+        return Err(StoreError::Invalid("max_live_leases"));
+    }
+    // SEAM-22 INV-KMS-29: an empty pinned set authenticates no Meta, so nothing opens.
+    if pinned.is_empty() {
+        return Err(StoreError::MetaSignature(MetaSigFault::NotPinned));
+    }
+    // A signer outside the pinned set would write Meta that the next open refuses.
+    if !is_pinned(pinned, signer.key_id(), signer.public_key()) {
+        return Err(StoreError::Invalid("signer"));
+    }
+    Ok(())
 }
 
 /// Reads a Meta value of the open table or transaction.
@@ -508,14 +534,15 @@ fn lease_remove_at(l: &LeaseRecord) -> UnixMillis {
 }
 
 impl Store {
-    /// Opens the store in `dir` (which must exist), creating it if the directory holds none, then runs the format
-    /// guard. The Meta signature is verified against `pinned` first, without the SEK (`keys` is used only by later
-    /// reads and writes); a new store's Meta is signed by `signer`, as is every later write.
+    /// Opens the existing store in `dir`, then runs the format guard. The Meta signature is verified against `pinned`
+    /// first, without the SEK (`keys` is used only by later reads and writes); every write is signed by `signer`.
+    /// It never creates a store: that is [`Store::genesis`] alone.
     ///
     /// # Errors
-    /// [`StoreError::MetaSignature`] when `pinned` is empty or Meta's AuSK signature is missing, malformed, from an
-    /// unpinned key or invalid; [`StoreError::Quarantine`] when the guard refuses; `Invalid("signer")` when `signer`
-    /// is not a pinned ECDSA P-384 key; `Io` when redb fails; `Invalid` for a lease cap outside `1..=MAX_LIVE_LEASES`.
+    /// [`StoreError::Uninitialized`] when `dir` holds no store or an empty one; [`StoreError::MetaSignature`] when
+    /// `pinned` is empty or Meta's AuSK signature is missing, malformed, from an unpinned key or invalid;
+    /// [`StoreError::Quarantine`] when the guard refuses; `Invalid("signer")` when `signer` is not a pinned ECDSA
+    /// P-384 key; `Io` when redb fails; `Invalid` for a lease cap outside `1..=MAX_LIVE_LEASES`.
     pub fn open(
         dir: &Path,
         opts: &OpenOptions,
@@ -523,19 +550,64 @@ impl Store {
         keys: Arc<dyn SekSource>,
         signer: Arc<dyn AuthoritySigner>,
     ) -> Result<Store, StoreError> {
-        if opts.max_live_leases == 0 || opts.max_live_leases > MAX_LIVE_LEASES {
-            return Err(StoreError::Invalid("max_live_leases"));
+        check_open_args(opts, pinned, signer.as_ref())?;
+        let path = dir.join(STORE_FILE);
+        // SEAM-22 INV-KMS-06: a deleted store is refused, never re-created; a new store would hold no revocation.
+        if !path.exists() {
+            return Err(StoreError::Uninitialized);
         }
-        // SEAM-22 INV-KMS-29: an empty pinned set authenticates no Meta, so nothing opens.
-        if pinned.is_empty() {
-            return Err(StoreError::MetaSignature(MetaSigFault::NotPinned));
+        let db = Database::open(path).map_err(io)?;
+        let store = Store::with_db(db, opts, pinned, keys, signer);
+        let rtx = store.db.begin_read().map_err(io)?;
+        // SEAM-22 INV-KMS-06: an emptied store is refused like a deleted one; it would hold no revocation either.
+        if guard_meta(&rtx, opts, &store.pinned_keys())?.is_none() {
+            return Err(StoreError::Uninitialized);
         }
-        // A signer outside the pinned set would write Meta that the next open refuses.
-        if !is_pinned(pinned, signer.key_id(), signer.public_key()) {
-            return Err(StoreError::Invalid("signer"));
-        }
-        let db = Database::create(dir.join(STORE_FILE)).map_err(io)?;
-        let store = Store {
+        drop(rtx);
+        Ok(store)
+    }
+
+    /// Creates a new store in `dir` (which must exist and hold no store file) and opens it: the explicit genesis of a
+    /// member's state. Meta is signed by `signer`.
+    ///
+    /// # Errors
+    /// `AlreadyExists("store")` when `dir` already holds a store file, empty or not (leftover state is never
+    /// re-initialised); otherwise as [`Store::open`].
+    pub fn genesis(
+        dir: &Path,
+        opts: &OpenOptions,
+        pinned: &[PinnedKey<'_>],
+        keys: Arc<dyn SekSource>,
+        signer: Arc<dyn AuthoritySigner>,
+    ) -> Result<Store, StoreError> {
+        check_open_args(opts, pinned, signer.as_ref())?;
+        // `create_new` refuses an existing file atomically, so a store appearing beside this call is never reused.
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(dir.join(STORE_FILE))
+            .map_err(|e| match e.kind() {
+                std::io::ErrorKind::AlreadyExists => StoreError::AlreadyExists("store"),
+                _ => io(e),
+            })?;
+        let db = Database::builder().create_file(file).map_err(io)?;
+        let store = Store::with_db(db, opts, pinned, keys, signer);
+        store.initialize(opts)?;
+        let rtx = store.db.begin_read().map_err(io)?;
+        guard_meta(&rtx, opts, &store.pinned_keys())?.ok_or(StoreError::Uninitialized)?;
+        drop(rtx);
+        Ok(store)
+    }
+
+    fn with_db(
+        db: Database,
+        opts: &OpenOptions,
+        pinned: &[PinnedKey<'_>],
+        keys: Arc<dyn SekSource>,
+        signer: Arc<dyn AuthoritySigner>,
+    ) -> Store {
+        Store {
             db,
             authority: opts.authority_id,
             keys,
@@ -543,9 +615,7 @@ impl Store {
             pinned: own_pinned(pinned),
             max_live_leases: opts.max_live_leases,
             rng: SystemRandom::new(),
-        };
-        store.guard(opts)?;
-        Ok(store)
+        }
     }
 
     /// The pre-unseal format guard of an existing store (SEAM-22 INV-KMS-29): verifies Meta's AuSK signature against
@@ -632,18 +702,6 @@ impl Store {
     /// The authority this store belongs to.
     pub fn authority(&self) -> KeyAuthorityId {
         self.authority
-    }
-
-    // SEAM-22 INV-KMS-29: unknown store format, a binary below `min_software` or a store older than committed peer
-    // state ⇒ refuse and quarantine.
-    fn guard(&self, opts: &OpenOptions) -> Result<(), StoreError> {
-        let rtx = self.db.begin_read().map_err(io)?;
-        let pinned = self.pinned_keys();
-        if guard_meta(&rtx, opts, &pinned)?.is_none() {
-            drop(rtx);
-            return self.initialize(opts);
-        }
-        Ok(())
     }
 
     /// The pinned keys as the verifier takes them.

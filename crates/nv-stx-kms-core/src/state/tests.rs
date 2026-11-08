@@ -252,8 +252,13 @@ fn pin(t: &TestAusk) -> PinnedKey<'_> {
 fn signer_of(t: &TestAusk) -> Arc<dyn AuthoritySigner> {
     t.signer.clone()
 }
+/// Opens the test store under A; a directory with no store file yet gets the explicit genesis first (fixture setup).
 fn open(dir: &TempDir, o: &OpenOptions) -> Result<Store, StoreError> {
-    Store::open(dir.path(), o, &[pin(ausk_a())], sek(), signer_of(ausk_a()))
+    if dir.path().join(STORE_FILE).exists() {
+        Store::open(dir.path(), o, &[pin(ausk_a())], sek(), signer_of(ausk_a()))
+    } else {
+        Store::genesis(dir.path(), o, &[pin(ausk_a())], sek(), signer_of(ausk_a()))
+    }
 }
 
 /// Writes one raw value into a table of a closed store (the tests' way to plant a bumped format or a tampered value).
@@ -1678,7 +1683,7 @@ fn meta_signed_by_an_unpinned_ausk_is_refused() {
     // A store of another authority's AuSK B: B pinned, B signing.
     let dir = TempDir::new("sig-unpinned");
     {
-        let store = Store::open(
+        let store = Store::genesis(
             dir.path(),
             &opts(5),
             &[pin(ausk_b())],
@@ -1749,7 +1754,7 @@ fn empty_pinned_set_is_refused() {
     // DENY: a new store is not created under an empty pinned set.
     let fresh = TempDir::new("sig-empty-new");
     assert_eq!(
-        Store::open(fresh.path(), &opts(5), &[], sek(), signer_of(ausk_a())).unwrap_err(),
+        Store::genesis(fresh.path(), &opts(5), &[], sek(), signer_of(ausk_a())).unwrap_err(),
         none
     );
     assert!(!fresh.path().join(STORE_FILE).exists());
@@ -1763,7 +1768,7 @@ fn sealed_ausk_record_holds_no_plaintext_key_and_unseals() {
     let pinned = [pin(&ausk)];
     let dir = TempDir::new("ausk");
     {
-        let store = Store::open(dir.path(), &opts(5), &pinned, sek(), signer_of(&ausk)).unwrap();
+        let store = Store::genesis(dir.path(), &opts(5), &pinned, sek(), signer_of(&ausk)).unwrap();
         populate(&store);
         assert!(store.put_ausk(&entry(9, T0), &ausk.signer).unwrap());
         // Idempotent for the same key.
@@ -1865,4 +1870,93 @@ fn ausk_record_codec() {
     );
     refused_at::<AuskRecord>(&bytes, 22, &[0; 4], RecordError::Invalid("sek_generation"));
     refused_at::<AuskRecord>(&bytes, 28, &[0x02], RecordError::Invalid("public_key"));
+}
+
+/// Opens `dir`'s store under A with `Store::open` (never genesis).
+fn open_only(dir: &TempDir) -> Result<Store, StoreError> {
+    Store::open(
+        dir.path(),
+        &opts(5),
+        &[pin(ausk_a())],
+        sek(),
+        signer_of(ausk_a()),
+    )
+}
+fn genesis_a(dir: &TempDir) -> Result<Store, StoreError> {
+    Store::genesis(
+        dir.path(),
+        &opts(5),
+        &[pin(ausk_a())],
+        sek(),
+        signer_of(ausk_a()),
+    )
+}
+
+#[test]
+fn deleted_or_emptied_store_is_refused_and_only_genesis_creates() {
+    // DENY: `open` on a directory with no store is refused with KMS_STATE_CORRUPT and creates nothing.
+    let none = TempDir::new("gen-none");
+    let err = open_only(&none).unwrap_err();
+    assert_eq!(err, StoreError::Uninitialized);
+    assert_eq!(err.code(), Some("KMS_STATE_CORRUPT"));
+    assert!(!none.path().join(STORE_FILE).exists());
+
+    // ALLOW: explicit genesis creates a store, which then opens with its state.
+    let dir = TempDir::new("gen-allow");
+    {
+        let store = genesis_a(&dir).unwrap();
+        populate(&store);
+    }
+    {
+        let store = open_only(&dir).unwrap();
+        let view = store.view(view_ctx(entry(20, T0))).unwrap();
+        assert_eq!(view.authority_record().unwrap().unwrap(), authority_rec());
+        drop(view);
+        assert!(store.verify_records().unwrap() > 0);
+    }
+
+    // DENY: genesis never re-initialises an existing store.
+    assert_eq!(
+        genesis_a(&dir).unwrap_err(),
+        StoreError::AlreadyExists("store")
+    );
+    drop(open_only(&dir).unwrap());
+
+    // DENY: the store emptied in place (every table dropped, Meta included) is refused, and stays empty.
+    {
+        use redb::TableHandle;
+        let db = redb::Database::open(dir.path().join(STORE_FILE)).unwrap();
+        let txn = db.begin_write().unwrap();
+        let names: Vec<String> = txn
+            .list_tables()
+            .unwrap()
+            .map(|h| h.name().to_string())
+            .collect();
+        assert!(!names.is_empty());
+        for n in &names {
+            let def: redb::TableDefinition<'_, &[u8], &[u8]> = redb::TableDefinition::new(n);
+            assert!(txn.delete_table(def).unwrap());
+        }
+        txn.commit().unwrap();
+    }
+    let err = open_only(&dir).unwrap_err();
+    assert_eq!(err, StoreError::Uninitialized);
+    assert_eq!(err.code(), Some("KMS_STATE_CORRUPT"));
+    assert_eq!(
+        verify_sealed(&dir, &opts(5)).unwrap_err(),
+        StoreError::NotFound("store")
+    );
+    // DENY: genesis does not take over the emptied file either (leftover state).
+    assert_eq!(
+        genesis_a(&dir).unwrap_err(),
+        StoreError::AlreadyExists("store")
+    );
+
+    // DENY: a deleted store file is refused, not re-created.
+    std::fs::remove_file(dir.path().join(STORE_FILE)).unwrap();
+    assert_eq!(open_only(&dir).unwrap_err(), StoreError::Uninitialized);
+    assert!(!dir.path().join(STORE_FILE).exists());
+    // ALLOW: only an explicit genesis starts it again.
+    drop(genesis_a(&dir).unwrap());
+    drop(open_only(&dir).unwrap());
 }
