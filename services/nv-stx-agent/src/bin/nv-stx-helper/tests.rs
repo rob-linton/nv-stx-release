@@ -1244,7 +1244,11 @@ fn ct_dep_80_u14_argv_other_than_prepare_exits_64_before_any_read() {
         Verb::CoreUpdate
     );
     assert_eq!(
-        parse_argv(&argv(&["drain-queue", "--queue", "/run/nv-stx/helper/queue"])),
+        parse_argv(&argv(&[
+            "drain-queue",
+            "--queue",
+            "/run/nv-stx/helper/queue"
+        ])),
         Verb::DrainQueue
     );
 }
