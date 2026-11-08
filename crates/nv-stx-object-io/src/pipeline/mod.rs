@@ -45,5 +45,6 @@ pub mod put;
 pub mod read;
 pub mod reclaim;
 pub mod reconcile;
+pub mod removed_event;
 pub mod stage;
 pub mod write;

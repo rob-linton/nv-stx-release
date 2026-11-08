@@ -16,9 +16,24 @@
 //!
 //! Entries, watermarks and the cursor commit together, so a crash repeats the page with the same keys and values
 //! (idempotent). Gone versions, delete markers, versions without a content type and undecodable payloads advance the
-//! cursor with no entry. A page holds at most [`PAGE`] events, so its write set stays inside SEAM-03's bounds: at most
-//! [`PAGE`] entries, [`PAGE`] definitions, the cursor and the marker (≤ 202 of 256 mutations; an entry key is at most
-//! ~4 KiB, so ≤ ~410 KiB of 1 MiB).
+//! cursor with no entry. A page holds at most [`PAGE`] / [`BUILTIN_FIELDS`] events, so its write set stays inside
+//! SEAM-03's bounds: at most two entry puts or deletes and two definitions per event, the cursor and the marker (≤ 202
+//! of 256 mutations; an entry key is at most ~4 KiB, so ≤ ~410 KiB of 1 MiB).
+//!
+//! Removals (S4.2 (h) follow-up): a DELETE run with a built-in index commits an `object.version-deleted` event
+//! naming the removed version's generation, content type and length ([`Removed`]; its version row is gone afterwards),
+//! and the page deletes that version's IndexEntry rows of both built-in fields (whichever switch is on: an entry an
+//! earlier process wrote is stale either way). An `object.delete-marker` event with the same payload (S4.6, the version
+//! a marker hides; no emitter yet) is handled the same way. A sibling key's entries are never touched: the deleted keys
+//! are exact (bucket, field, value, key, generation).
+//!
+//! A switch that is off (S4.2 (h) review M1, INV-MD-28): both fields share one cursor, so a page acknowledges events
+//! for a field whose switch is off without writing that field's entries. The same page therefore moves that field's
+//! existing definition of every bucket it names back to `Building` (its position cleared, `definition_generation` + 1,
+//! its watermark kept), in the commit that acknowledges the events: no event is acknowledged past a `Ready` definition
+//! that does not reflect it. When the switch is turned back on, the definition is `Building`, so search refuses it
+//! (`MD_INDEX_NOT_READY`) and the backfill walks every head again before it is `Ready`. A backfill page refuses a
+//! definition whose generation moved since it read the heads, so a concurrent backfill cannot ready a demoted one.
 //!
 //! A definition is created `Building` when this consumer first sees its bucket, and a page that leaves a definition
 //! `Building` queues its bucket's backfill ([`backfill_page`]): it indexes the objects published before the index was
@@ -38,11 +53,15 @@
 //! what came before.
 //!
 //! Residuals: the watermark of a bucket advances only on a page that names that bucket, so another bucket's watermark
-//! can lag the partition (behind, never ahead: a search reports less than complete, never false-complete); the consumer
-//! never changes a stored state; an entry whose version is later deleted or overwritten is not removed (the query must
-//! resolve each hit's generation). As the feed's: a namespace is drained (and its `Building` definitions picked up)
-//! only after a PUT notes it in this process (the first note queues all its partitions), so after a restart an
-//! interrupted backfill waits for one PUT into its namespace.
+//! can lag the partition (behind, never ahead: a search reports less than complete, never false-complete); the only
+//! stored-state change the consumer makes is the move back to `Building` of a switched-off field; an entry whose
+//! version is overwritten (an unversioned overwrite's `gc.handoff` `Superseded`) is not removed, and neither is one of
+//! a DELETE run on a node without a built-in index (no event), so the query resolves each hit's generation. With
+//! both switches off no consumer runs and a PUT writes no `object.committed` event, so nothing moves a `Ready`
+//! definition back for that period (open: objects published then are missed by a later `Ready` search). As the
+//! feed's: a namespace is drained (and
+//! its `Building` definitions picked up) only after a PUT notes it in this process (the first note queues all its
+//! partitions), so after a restart an interrupted backfill waits for one PUT into its namespace.
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -63,6 +82,7 @@ use nv_stx_metadata::records::publication::{
     EntryKind, MarkerOutcome, ObjectVersion, PublicationMarker,
 };
 use nv_stx_object_io::pipeline::committed_event::Committed;
+use nv_stx_object_io::pipeline::removed_event::Removed;
 use nv_stx_types::context::RequestContext;
 use nv_stx_types::id::{
     BucketId, CommitKind, InternalGenerationId, InternalGenerationKind, OutboxEventId,
@@ -76,8 +96,12 @@ use super::entropy::OsEntropy;
 pub(crate) const INDEX_TICK: Duration = Duration::from_millis(200);
 /// The consumer ID of the index's cursor rows (SEAM-03 §3.12; 1..=64 printable ASCII).
 pub(crate) const CONSUMER: &str = "md.index.content-type";
-/// The most outbox events one page reads (module doc: keeps the write set inside SEAM-03's bounds).
+/// The page budget: a consumer page reads [`PAGE`] / [`BUILTIN_FIELDS`] events, a backfill page [`PAGE`] heads
+/// divided by the definitions it walks (module doc: keeps the write set inside SEAM-03's bounds).
 pub(crate) const PAGE: u32 = 100;
+/// The built-in fields (content type, size). Every consumer page may write a definition of each for every bucket it
+/// names, the enabled ones' watermarks and the disabled ones' move back to `Building`.
+pub(crate) const BUILTIN_FIELDS: u32 = 2;
 /// One step's metadata deadline.
 const STEP_DEADLINE: Duration = Duration::from_secs(10);
 /// The most namespaces the consumer tracks.
@@ -145,6 +169,12 @@ impl IndexFields {
         self.content_type || self.size
     }
 
+    /// Every built-in field, whatever the switches (a removal deletes both fields' entries).
+    const ALL: Self = Self {
+        content_type: true,
+        size: true,
+    };
+
     /// The enabled fields' IDs, content type first.
     fn ids(self) -> impl Iterator<Item = u32> {
         [
@@ -158,14 +188,15 @@ impl IndexFields {
     fn has(self, field_id: u32) -> bool {
         self.ids().any(|f| f == field_id)
     }
-
-    /// The events (or heads) one page takes: [`PAGE`] divided by the number of enabled fields, so a page's write set
-    /// (one entry and one definition per field per event, plus the cursor and the marker) stays inside SEAM-03's 256.
-    fn page(self) -> u32 {
-        let n = u32::try_from(self.ids().count()).unwrap_or(1).max(1);
-        PAGE.checked_div(n).unwrap_or(PAGE).max(1)
-    }
 }
+
+/// The events one consumer page takes: [`PAGE`] / [`BUILTIN_FIELDS`] whatever the switches, so a page's write set (per
+/// event at most two entry puts or deletes and, per bucket, one definition of each built-in field: an enabled field's
+/// watermark, a disabled field's move back to `Building`; plus the cursor and the marker) stays inside SEAM-03's 256.
+pub(crate) const CONSUMER_PAGE: u32 = match PAGE.checked_div(BUILTIN_FIELDS) {
+    Some(n) => n,
+    None => PAGE,
+};
 
 /// The built-in index consumer (content type and, S4.2 (h), size): the namespaces and partitions queued for indexing,
 /// the buckets whose definitions are being backfilled, and the namespaces whose `Building` definitions were picked up
@@ -458,15 +489,23 @@ impl IndexFeed {
     }
 }
 
-/// One page read in step 1: the cursor, the page's last commit order (`acked` when it is empty), the entries to put,
-/// the buckets its `object.committed` events name, and whether the page was full.
+/// One page read in step 1: the cursor, the page's last commit order (`acked` when it is empty), the entries to put
+/// and to delete, the buckets its `object.committed` and removal events name, and whether the page was full.
 struct Page {
     acked: u64,
     last: u64,
     entries: Vec<IndexEntryKey>,
+    removed: Vec<IndexEntryKey>,
     buckets: BTreeSet<BucketId>,
     full: bool,
 }
+
+/// The outbox classes whose [`Removed`] payload names a version that left its key's head: a DELETE's
+/// `object.version-deleted` and (S4.6, no emitter yet) a delete marker's `object.delete-marker`.
+const REMOVAL_CLASSES: [EventClass; 2] = [
+    EventClass::ObjectVersionDeleted,
+    EventClass::ObjectDeleteMarker,
+];
 
 async fn read_page<T: GuardedTxn + Send>(
     t: &mut T,
@@ -479,14 +518,42 @@ async fn read_page<T: GuardedTxn + Send>(
         .get::<OutboxConsumer>(ck)
         .await?
         .map_or(0, |c| c.record.acked_order);
-    let limit = fields.page();
+    let limit = CONSUMER_PAGE;
     let rows = t.outbox_after(partition, acked, limit).await?;
     let full = rows.len() >= limit as usize;
     let last = rows.last().map_or(acked, |(k, _)| k.commit_order);
     let wanted = event_type(EventClass::ObjectCommitted);
+    let removal = REMOVAL_CLASSES.map(event_type);
     let mut entries = Vec::new();
+    let mut removed = Vec::new();
     let mut buckets = BTreeSet::new();
     for (k, ev) in rows {
+        if removal.contains(&ev.r#type) {
+            let Some(r) = Removed::decode(&ev.data) else {
+                tracing::warn!(
+                    partition,
+                    order = k.commit_order,
+                    "content-type index: a removal payload does not decode; skipped"
+                );
+                continue;
+            };
+            buckets.insert(r.bucket);
+            // both built-in fields, whichever switch is on: an entry an earlier process wrote is stale either way; a
+            // key the codec refuses was never written
+            removed.extend(
+                entry_keys(
+                    IndexFields::ALL,
+                    r.bucket,
+                    &r.key,
+                    r.generation,
+                    &r.content_type,
+                    r.length,
+                )
+                .into_iter()
+                .filter(|e| e.encode(scope).is_ok()),
+            );
+            continue;
+        }
         if ev.r#type != wanted {
             continue;
         }
@@ -524,10 +591,13 @@ async fn read_page<T: GuardedTxn + Send>(
             entries.push(entry);
         }
     }
+    // a version removed later in this page is read gone above, so it has no entry to put; never put what is deleted
+    entries.retain(|e| !removed.contains(e));
     Ok(Page {
         acked,
         last,
         entries,
+        removed,
         buckets,
         full,
     })
@@ -545,6 +615,26 @@ fn entries_of(
     if v.kind == EntryKind::DeleteMarker as i32 {
         return Vec::new();
     }
+    entry_keys(
+        fields,
+        bucket,
+        key,
+        generation,
+        &v.content_type,
+        v.logical_length,
+    )
+}
+
+/// The IndexEntry keys of an object version with `content_type` and logical length `length` in each built-in index of
+/// `fields` ([`entries_of`]'s rule).
+fn entry_keys(
+    fields: IndexFields,
+    bucket: BucketId,
+    key: &ObjectKey,
+    generation: InternalGenerationId,
+    content_type: &[u8],
+    length: u64,
+) -> Vec<IndexEntryKey> {
     let entry = |field_id, value| IndexEntryKey {
         bucket,
         field_id,
@@ -553,14 +643,14 @@ fn entries_of(
         generation,
     };
     let mut out = Vec::new();
-    if fields.content_type && !v.content_type.is_empty() {
-        match String::from_utf8(v.content_type.clone()) {
+    if fields.content_type && !content_type.is_empty() {
+        match String::from_utf8(content_type.to_vec()) {
             Ok(ct) => out.push(entry(FIELD_CONTENT_TYPE, IndexValue::Str(ct))),
             Err(_) => tracing::warn!("content-type index: a content type is not utf8; no entry"),
         }
     }
     if fields.size {
-        out.push(entry(FIELD_SIZE, IndexValue::U64(v.logical_length)));
+        out.push(entry(FIELD_SIZE, IndexValue::U64(length)));
     }
     out
 }
@@ -594,17 +684,27 @@ async fn write_page<M: MetadataAuthority>(
             return Err(internal("the cursor moved while its page was indexed"));
         }
         let snapshot_ts = t.start_ts();
-        // S4.2 (h): one definition and one watermark per bucket per enabled field
+        // S4.2 (h): one definition and one watermark per bucket per enabled field; (h) review M1: a disabled field's
+        // existing definition of each bucket goes back to Building in this commit, which acknowledges events that
+        // field's entries do not reflect
         let defs = page
             .buckets
             .iter()
-            .flat_map(|b| fields.ids().map(move |f| (*b, f)));
+            .flat_map(|b| IndexFields::ALL.ids().map(move |f| (*b, f)));
         for (b, field_id) in defs {
             let b = &b;
             let dk = IndexDefinitionKey {
                 bucket: *b,
                 field_id,
             };
+            if !fields.has(field_id) {
+                // SEAM-03 INV-MD-16: locked before it is written
+                if let Some(d) = t.get_for_update::<IndexDefinition>(&dk).await? {
+                    let def = switched_off(d.record);
+                    t.put_if_revision(&dk, &def, Some(d.revision))?;
+                }
+                continue;
+            }
             // SEAM-03 INV-MD-16: the definition is locked before its watermark is written
             let (def, rev) = match t.get_for_update::<IndexDefinition>(&dk).await? {
                 Some(v) => (v.record, Some(v.revision)),
@@ -644,6 +744,10 @@ async fn write_page<M: MetadataAuthority>(
         for k in &page.entries {
             t.put(k, &IndexEntry {})?;
         }
+        // the removed versions' entries (absent ones are no-ops)
+        for k in &page.removed {
+            t.delete::<IndexEntry>(k)?;
+        }
         let now_ns = i64::try_from(crate::acceptor::bed_system_clock().0)
             .unwrap_or(i64::MAX)
             .saturating_mul(1_000_000);
@@ -652,7 +756,7 @@ async fn write_page<M: MetadataAuthority>(
             &OutboxConsumer {
                 consumer_id: CONSUMER.into(),
                 mandatory: false,
-                class_filter: vec![EventClass::ObjectCommitted.as_str().into()],
+                class_filter: class_filter(),
                 max_evidence_version: 0,
                 acked_order: page.last,
                 consumer_fence: fence,
@@ -669,6 +773,35 @@ async fn write_page<M: MetadataAuthority>(
     }
     commit_index(t, bucket).await?;
     Ok(building)
+}
+
+/// The consumer row's `class_filter`: the classes it acts on, sorted without duplicates (the record's rule).
+fn class_filter() -> Vec<String> {
+    let mut out: Vec<String> = [EventClass::ObjectCommitted]
+        .iter()
+        .chain(REMOVAL_CLASSES.iter())
+        .map(|c| c.as_str().into())
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// A stored definition of a field whose switch is off, as the page that acknowledges events past it leaves it (module
+/// doc; S4.2 (h) review M1): `Building`, its backfill position cleared (objects before any stored position may have
+/// been published while the field was off), `definition_generation` + 1 (so a backfill page that read the heads before
+/// this move refuses), the watermark kept (behind, never ahead). A `Failed` or `Dropping` definition is kept as it is
+/// (search refuses it already).
+fn switched_off(d: IndexDefinition) -> IndexDefinition {
+    if d.state != IndexState::Ready as u32 && d.state != IndexState::Building as u32 {
+        return d;
+    }
+    IndexDefinition {
+        state: IndexState::Building as u32,
+        backfill_after: Vec::new(),
+        definition_generation: d.definition_generation.saturating_add(1),
+        ..d
+    }
 }
 
 /// Commits an index transaction with its standalone PublicationMarker.
@@ -696,10 +829,11 @@ enum Backfilled {
     Done { indexed: usize, readied: usize },
 }
 
-/// One `Building` definition a backfill page walks: its field and the position step 1 read.
+/// One `Building` definition a backfill page walks: its field, the position and the generation step 1 read.
 struct Walked {
     field_id: u32,
     stored: Vec<u8>,
+    generation: u64,
 }
 
 impl Walked {
@@ -749,6 +883,7 @@ async fn backfill_page<M: MetadataAuthority>(
                 walked.push(Walked {
                     field_id,
                     stored: d.record.backfill_after,
+                    generation: d.record.definition_generation,
                 });
             }
         }
@@ -831,7 +966,10 @@ async fn backfill_page<M: MetadataAuthority>(
             if d.record.state != IndexState::Building as u32 {
                 continue;
             }
-            if d.record.backfill_after != w.stored {
+            // (h) review M1: a definition a switched-off consumer moved back to Building since step 1 (its generation
+            // bumped, its position cleared) is not readied from heads read before that move
+            if d.record.backfill_after != w.stored || d.record.definition_generation != w.generation
+            {
                 return Err(internal(
                     "the backfill position moved while its page was read",
                 ));
