@@ -2540,6 +2540,8 @@ dependencies = [
  "redb",
  "rustix",
  "rustls",
+ "serde",
+ "serde_json",
  "tracing",
  "zeroize",
 ]

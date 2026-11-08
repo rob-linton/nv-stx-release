@@ -2,10 +2,25 @@
 //! (SEAM-12 0x0032).
 //!
 //! ```text
-//! nv-stx-kms serve --state-dir D --ausk-public P --share-fd F [--share-fd F ...] --separation dpu|host
+//! nv-stx-kms serve --config FILE
+//! nv-stx-kms serve --state-dir D --ausk-public P [--share-fd F ...] --separation dpu|host
 //!                  --cert-chain F --key-file F --client-ca F
 //!                  --client-uid U [--client-uid U ...] [--client-group G] [--socket S]
+//!                  [--agent-uid U [--agent-group G] [--supervisor-socket S]]
 //! ```
+//!
+//! - **`--config`** (the unit's form, SEAM-19 §3.5/§3.10) is exclusive with every other option: the role's effective
+//!   config ([`crate::config`]) holds the same non-secret settings and never a share. A `--config` start is always
+//!   sealed. The flag form starts unsealed with k `--share-fd` descriptors, or sealed without any, which needs
+//!   `--agent-uid`.
+//! - **Sealed start** (no shares at start): the same pre-unseal checks run before anything listens (the manifest's
+//!   release floor and AuSK signature, its authority, and `Store::verify_sealed`: Meta authenticated by the pinned
+//!   AuSK, format and floor, an applied entry), then `kms.local` and the supervisor socket are bound and `READY=1` is
+//!   sent. **`READY=1` never means unsealed**: it means bound and checked; the `STATUS=` line says `sealed` until the
+//!   officer ceremony ([`crate::ceremony`], over [`crate::supervisor`]) has unsealed the member. While sealed every
+//!   key operation on `kms.local` (`HELLO`, `AcquireLease`) is refused with `KEY_UNAVAILABLE` and a log line that says
+//!   sealed ([`crate::session::run_sealed`]); the switch to unsealed is one `OnceLock` store after the store opened.
+//!   With `--share-fd` and `--agent-uid` both, the member starts unsealed and the supervisor socket answers its state.
 //!
 //! - **The state** (SEAM-22 §3.12, §3.14): the SEAM-22 state store under `<state-dir>/state`, which only
 //!   `kms-feasibility genesis` creates (`Store::genesis`), and the unseal manifest `<state-dir>/unseal/manifest.v1`.
@@ -36,9 +51,11 @@
 //!   DNS name `kms.local`.
 //! - **The session** is [`crate::session`]: decisions over the store's view, grants recorded in the store.
 //!
-//! Exits (`nv_stx_runtime::exit`): 64 usage, 78 an input, the state store (unseal included, an unlockable secret
-//! arena among them) or the bind refused (the log names the SEAM-22 code or the arena error), 70 a local failure, 0 after a stop signal (SIGTERM/SIGINT). `READY=1` follows the bind;
-//! `STOPPING=1` the stop signal.
+//! Exits (`nv_stx_runtime::exit`): 64 usage (`--config` beside another option among them), 78 an invalid
+//! configuration, an input, the state store (unseal included, an unlockable secret arena among them) or a bind
+//! refused (the log names the SEAM-22 code or the arena error), 70 a local failure, 0 after a stop signal
+//! (SIGTERM/SIGINT). `READY=1` follows the binds (sealed or not; never read it as unsealed); `STOPPING=1` the stop
+//! signal.
 
 use std::fs::{self, File};
 use std::io::{self, Read};
@@ -46,8 +63,8 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use nv_stx_identity::cert;
@@ -55,8 +72,8 @@ use nv_stx_identity::keystore;
 use nv_stx_identity::tls::kms_server_config;
 use nv_stx_kms_core::seal::manifest::{PinnedKey, ReleaseFloor, UnsealManifest};
 use nv_stx_kms_core::seal::shamir::{SHARE_LEN, Share};
-use nv_stx_kms_core::seal::unseal::open_store;
-use nv_stx_kms_core::state::OpenOptions;
+use nv_stx_kms_core::seal::unseal::{UnsealError, open_store};
+use nv_stx_kms_core::state::{OpenOptions, Store, StoreError};
 use nv_stx_kms_proto::lease_types::Separation;
 use nv_stx_kms_proto::registry::SigAlg;
 use nv_stx_net::bind::{BindPlan, PeerCred, UnixListenerHandle, bind_unix, read_group_gid};
@@ -66,14 +83,19 @@ use nv_stx_net::registry::{
     EnableCondition, ListenerId, ListenerSpec, ListenerTransport, PreAuthClass, ServiceKind,
 };
 use nv_stx_runtime::exit;
+use nv_stx_runtime::notify::Notifier;
 use nv_stx_types::id::KeyAuthorityId;
 use rustls::pki_types::PrivateKeyDer;
 use rustls::pki_types::pem::PemObject;
 use rustls::{RootCertStore, ServerConfig};
 use zeroize::Zeroizing;
 
+use crate::ceremony::{self, Ceremony, Unsealer};
 use crate::refusal_line;
 use crate::session::{self, Authority, CUSTODY_DEV, Ended};
+use crate::supervisor::{
+    self, AGENT_GROUP_DEFAULT, SUPERVISOR_DEFAULT, SupervisorListener, bind_supervisor,
+};
 
 /// Who a startup refusal line names ([`refusal_line`]).
 const WHO: &str = "nv-stx-kms serve";
@@ -83,9 +105,9 @@ const KMS_LOCAL_FILE: &str = "local.sock";
 const KMS_LOCAL_DIR: &str = "kms";
 const KMS_LOCAL_REL: &str = "kms/local.sock";
 /// The default `--socket` (SEAM-19 §3.9).
-const KMS_LOCAL_DEFAULT: &str = "/run/nv-stx/kms/local.sock";
+pub(crate) const KMS_LOCAL_DEFAULT: &str = "/run/nv-stx/kms/local.sock";
 /// The default `--client-group` (SEAM-19 §3.3, §3.9).
-const CLIENT_GROUP_DEFAULT: &str = "nvstx-kmsclient";
+pub(crate) const CLIENT_GROUP_DEFAULT: &str = "nvstx-kmsclient";
 /// The socket directory's mode (SEAM-19 §3.9 `nvstx-kms:nvstx-kmsclient 0750`).
 const DIR_MODE: u32 = 0o750;
 /// The socket's mode: owner and the client group read and write (SEAM-12 §3.3.1 has no 0x0032 row yet).
@@ -154,10 +176,52 @@ pub(crate) struct ServeArgs {
     pub(crate) cert_chain: PathBuf,
     pub(crate) key_file: PathBuf,
     pub(crate) client_ca: PathBuf,
+    /// The role's supervisor socket (SEAM-19 §3.7), bound only with `agent_uid`.
+    pub(crate) supervisor_socket: PathBuf,
+    /// The agent account the supervisor socket admits; `None` binds no supervisor socket (an unsealed flag start).
+    pub(crate) agent_uid: Option<u32>,
+    /// The supervisor socket's group (SEAM-19 §3.7 `nvstx-agent`).
+    pub(crate) agent_group: String,
 }
 
-/// Parses `serve`'s arguments: `--name value` pairs, `--client-uid` repeatable and at least once, every other option
-/// at most once.
+/// What `serve`'s command line asks for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Command {
+    /// `--config FILE` alone.
+    Config(PathBuf),
+    /// The flag form.
+    Flags(Box<ServeArgs>),
+}
+
+/// Parses `serve`'s command line: exactly `--config FILE`, or the flag form ([`parse_args`]). `--config` beside any
+/// other option is a usage error (exit 64).
+pub(crate) fn parse_command(args: &[String]) -> Result<Command, String> {
+    if !args.iter().any(|a| a == "--config") {
+        return parse_args(args).map(|a| Command::Flags(Box::new(a)));
+    }
+    match args {
+        [flag, path] if flag == "--config" && !path.starts_with("--") => {
+            Ok(Command::Config(PathBuf::from(path)))
+        }
+        _ => Err("--config takes one file and no other option".to_owned()),
+    }
+}
+
+/// The account rules both forms share: no client uid and no agent uid is root.
+pub(crate) fn check_uids(client_uids: &[u32], agent_uid: Option<u32>) -> Result<(), String> {
+    // root is never an admitted lb or storage account (SEAM-19 §3.3)
+    if client_uids.contains(&0) {
+        return Err("client uid 0 is refused: root is not a key client account".to_owned());
+    }
+    // the agent runs as nvstx-agent, never root (SEAM-19 §3.3, §3.7)
+    if agent_uid == Some(0) {
+        return Err("agent uid 0 is refused: the agent runs as nvstx-agent".to_owned());
+    }
+    Ok(())
+}
+
+/// Parses `serve`'s arguments: `--name value` pairs, `--client-uid` repeatable and at least once, `--share-fd`
+/// repeatable (none: a sealed start, which needs `--agent-uid`), every other option at most once.
 pub(crate) fn parse_args(args: &[String]) -> Result<ServeArgs, String> {
     let mut opts: Vec<(&str, &str)> = Vec::new();
     let mut it = args.iter();
@@ -168,7 +232,7 @@ pub(crate) fn parse_args(args: &[String]) -> Result<ServeArgs, String> {
         let value = it.next().ok_or_else(|| format!("--{name} needs a value"))?;
         opts.push((name, value));
     }
-    const KNOWN: [&str; 10] = [
+    const KNOWN: [&str; 13] = [
         "state-dir",
         "ausk-public",
         "share-fd",
@@ -179,6 +243,9 @@ pub(crate) fn parse_args(args: &[String]) -> Result<ServeArgs, String> {
         "cert-chain",
         "key-file",
         "client-ca",
+        "agent-uid",
+        "agent-group",
+        "supervisor-socket",
     ];
     for (n, _) in &opts {
         if !KNOWN.contains(n) {
@@ -218,8 +285,20 @@ pub(crate) fn parse_args(args: &[String]) -> Result<ServeArgs, String> {
         }
         share_fds.push(fd);
     }
-    if share_fds.is_empty() {
-        return Err("--share-fd is required (one per officer share, k in all)".to_owned());
+    let agent_uid = match one("agent-uid")? {
+        None => None,
+        Some(v) => Some(decimal(v).ok_or_else(|| format!("--agent-uid {v}: not a decimal uid"))?),
+    };
+    if agent_uid.is_none() && (one("agent-group")?.is_some() || one("supervisor-socket")?.is_some())
+    {
+        return Err("--agent-group and --supervisor-socket need --agent-uid".to_owned());
+    }
+    // SEAM-22 INV-KMS-13: without shares at start the member starts sealed, and only the agent's supervisor socket
+    // can bring the ceremony's shares (SEAM-22 §3.14), never an argument
+    if share_fds.is_empty() && agent_uid.is_none() {
+        return Err(
+            "--share-fd (one per officer share, k in all) or --agent-uid (a sealed start) is required".to_owned(),
+        );
     }
     let mut client_uids = Vec::new();
     for (_, v) in opts.iter().filter(|(n, _)| *n == "client-uid") {
@@ -241,6 +320,7 @@ pub(crate) fn parse_args(args: &[String]) -> Result<ServeArgs, String> {
         "host" => Separation::Host,
         other => return Err(format!("--separation {other}: expected dpu or host")),
     };
+    check_uids(&client_uids, agent_uid)?;
     Ok(ServeArgs {
         state_dir: need("state-dir")?,
         ausk_public: need("ausk-public")?,
@@ -254,13 +334,22 @@ pub(crate) fn parse_args(args: &[String]) -> Result<ServeArgs, String> {
         cert_chain: need("cert-chain")?,
         key_file: need("key-file")?,
         client_ca: need("client-ca")?,
+        supervisor_socket: PathBuf::from(one("supervisor-socket")?.unwrap_or(SUPERVISOR_DEFAULT)),
+        agent_uid,
+        agent_group: one("agent-group")?
+            .unwrap_or(AGENT_GROUP_DEFAULT)
+            .to_owned(),
     })
 }
 
 /// Reads at most `max` bytes of `path`, refusing anything but a regular file reached without a symlink. With
 /// `private`, the file must also be owned by this process (SEAM-13's one owner rule, through the key store's name)
 /// and carry no group or other permission bits.
-fn read_input(path: &Path, max: u64, private: bool) -> Result<Zeroizing<Vec<u8>>, String> {
+pub(crate) fn read_input(
+    path: &Path,
+    max: u64,
+    private: bool,
+) -> Result<Zeroizing<Vec<u8>>, String> {
     let shown = path.display();
     let l = fs::symlink_metadata(path).map_err(|e| format!("{shown}: {e}"))?;
     if !l.file_type().is_file() {
@@ -335,15 +424,72 @@ pub(crate) fn read_share(fd: u32) -> Result<Share, String> {
     Share::decode(&buf).map_err(|e| format!("share on descriptor {fd}: {e:?}"))
 }
 
-/// Opens the authority's state (module docs "The state"): the manifest's release floor, then
-/// `nv_stx_kms_core::seal::unseal::open_store` over `<state-dir>/state` with `shares`. `Err` is a refusal; it names the
-/// SEAM-22 code where one applies.
-pub(crate) fn open_authority(
-    state_dir: &Path,
-    ausk_public: &[u8],
-    shares: &[Share],
-    separation: Separation,
-) -> Result<Authority, String> {
+/// What a sealed member knows of its manifest after the pre-unseal checks ([`check_sealed`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SealedFacts {
+    /// The threshold k.
+    pub(crate) k: u8,
+    /// Every officer's share `x`.
+    pub(crate) officers: Vec<u8>,
+}
+
+/// The pre-unseal checks of a sealed start, with no share and no secret (module docs "Sealed start"): the manifest
+/// decodes, its release floor admits this binary, its AuSK signature verifies against the pinned key, it names the
+/// store's authority, and `Store::verify_sealed` authenticates Meta (format, floor) and finds an applied entry. `Err`
+/// is a refusal (exit 78); it names the SEAM-22 code where one applies.
+pub(crate) fn check_sealed(state_dir: &Path, ausk_public: &[u8]) -> Result<SealedFacts, String> {
+    let m = load_manifest(state_dir)?;
+    let signer = manifest_signer(&m)?;
+    let pinned = [PinnedKey {
+        sig_alg: SigAlg::EcdsaP384Sha384,
+        signer_key_id: signer,
+        public_key: ausk_public,
+    }];
+    let opts = open_options(&m)?;
+    // SEAM-22 INV-KMS-29: Meta is authenticated by the pinned AuSK and its floor checked before anything listens
+    let meta = Store::verify_sealed(&store_dir(state_dir), &opts, &pinned).map_err(|e| {
+        let e = match e {
+            // SEAM-22 INV-KMS-06: an absent or emptied store is refused, never created
+            StoreError::NotFound("store") => StoreError::Uninitialized,
+            e => e,
+        };
+        format!("state store refused: {}", UnsealError::Store(e))
+    })?;
+    if meta.applied.is_none() {
+        return Err(format!(
+            "state store refused: {}",
+            UnsealError::Store(StoreError::Uninitialized)
+        ));
+    }
+    // SEAM-22 INV-KMS-29: a manifest whose signature does not verify against the pinned AuSK is never used
+    m.verify_signatures(&pinned)
+        .map_err(|e| format!("manifest refused: {}", UnsealError::Manifest(e)))?;
+    Ok(SealedFacts {
+        k: m.threshold,
+        officers: m.officers.iter().map(|o| o.share_x).collect(),
+    })
+}
+
+/// Why opening the state with shares was refused: the shares themselves (they reconstruct no committed ARR), or
+/// anything else. Neither carries a secret byte.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum OpenRefusal {
+    /// `UnsealError::Shares`: fewer than k, conflicting, or a set that fails `arr_commitment`.
+    Shares(String),
+    /// Every other refusal (inputs, manifest, store, escrow, arena).
+    Other(String),
+}
+
+impl OpenRefusal {
+    fn into_text(self) -> String {
+        match self {
+            OpenRefusal::Shares(t) | OpenRefusal::Other(t) => t,
+        }
+    }
+}
+
+/// The unseal manifest, decoded, with its release floor checked against this binary.
+fn load_manifest(state_dir: &Path) -> Result<UnsealManifest, String> {
     let raw = read_input(&manifest_path(state_dir), MANIFEST_MAX, false)?;
     // SEAM-22 INV-KMS-29: an unknown struct code, schema version or malformed manifest is refused
     let m = UnsealManifest::from_cbe_bytes(&raw).map_err(|e| format!("manifest refused: {e}"))?;
@@ -356,30 +502,66 @@ pub(crate) fn open_authority(
             m.min_software.artifact_name, m.min_software.security_version
         ));
     }
-    let signer = m
-        .signatures
+    Ok(m)
+}
+
+fn manifest_signer(m: &UnsealManifest) -> Result<nv_stx_kms_core::hierarchy::Id16, String> {
+    m.signatures
         .iter()
         .find(|s| s.sig_alg == SigAlg::EcdsaP384Sha384)
         .map(|s| s.signer_key_id)
-        .ok_or("manifest has no ecdsa-p384-sha384 signature")?;
-    let pinned = [PinnedKey {
-        sig_alg: SigAlg::EcdsaP384Sha384,
-        signer_key_id: signer,
-        public_key: ausk_public,
-    }];
+        .ok_or_else(|| "manifest has no ecdsa-p384-sha384 signature".to_owned())
+}
+
+fn open_options(m: &UnsealManifest) -> Result<OpenOptions, String> {
     let authority = KeyAuthorityId::from_bytes(m.authority_id.0)
         .map_err(|e| format!("manifest authority: {e:?}"))?;
-    let opts = OpenOptions::new(
+    Ok(OpenOptions::new(
         authority,
         ReleaseFloor {
             artifact_name: ARTIFACT.to_owned(),
             security_version: SECURITY_VERSION,
         },
-    );
+    ))
+}
+
+/// Opens the authority's state (module docs "The state"): the manifest's release floor, then
+/// `nv_stx_kms_core::seal::unseal::open_store` over `<state-dir>/state` with `shares`. `Err` is a refusal; it names the
+/// SEAM-22 code where one applies.
+pub(crate) fn open_authority(
+    state_dir: &Path,
+    ausk_public: &[u8],
+    shares: &[Share],
+    separation: Separation,
+) -> Result<Authority, String> {
+    open_authority_classified(state_dir, ausk_public, shares, separation)
+        .map_err(OpenRefusal::into_text)
+}
+
+/// [`open_authority`], telling a share refusal from the others (the ceremony reports which).
+pub(crate) fn open_authority_classified(
+    state_dir: &Path,
+    ausk_public: &[u8],
+    shares: &[Share],
+    separation: Separation,
+) -> Result<Authority, OpenRefusal> {
+    let m = load_manifest(state_dir).map_err(OpenRefusal::Other)?;
+    let signer = manifest_signer(&m).map_err(OpenRefusal::Other)?;
+    let pinned = [PinnedKey {
+        sig_alg: SigAlg::EcdsaP384Sha384,
+        signer_key_id: signer,
+        public_key: ausk_public,
+    }];
+    let opts = open_options(&m).map_err(OpenRefusal::Other)?;
     // SEAM-22 INV-KMS-06: serve opens only a store genesis created; an absent or empty one is refused, never created
     // SEAM-22 INV-KMS-31: an arena that cannot be locked refuses unseal here (exit 78), never a pageable fallback
-    let opened = open_store(&store_dir(state_dir), &opts, &pinned, &m, shares)
-        .map_err(|e| format!("state store refused: {e}"))?;
+    let opened = open_store(&store_dir(state_dir), &opts, &pinned, &m, shares).map_err(|e| {
+        let text = format!("state store refused: {e}");
+        match e {
+            UnsealError::Shares(_) => OpenRefusal::Shares(text),
+            _ => OpenRefusal::Other(text),
+        }
+    })?;
     if !opened.rejected.is_empty() {
         tracing::warn!(rejected_x = ?opened.rejected, "unseal: shares that took part in no passing subset");
     }
@@ -469,10 +651,60 @@ pub(crate) fn bind_listener(
 /// Everything a connection needs.
 pub(crate) struct Service {
     pub(crate) tls: Arc<ServerConfig>,
-    pub(crate) authority: Authority,
+    /// The unsealed authority. Empty while sealed: set exactly once, after the store opened and verified (at start
+    /// with `--share-fd`, or by the ceremony), which is the switch from SEALED to UNSEALED.
+    pub(crate) authority: OnceLock<Authority>,
     pub(crate) client_uids: Vec<u32>,
     pub(crate) ids: ProcessIds,
     pub(crate) active: AtomicUsize,
+    /// The officer ceremony ([`crate::ceremony`]).
+    pub(crate) ceremony: Mutex<Ceremony>,
+    /// The agent account the supervisor socket admits.
+    pub(crate) agent_uid: Option<u32>,
+    /// Where `READY=1` and `STATUS=` go.
+    pub(crate) notifier: Notifier,
+}
+
+impl Service {
+    /// A service unsealed at start (`--share-fd`): `k` is the manifest's threshold.
+    pub(crate) fn unsealed(
+        tls: Arc<ServerConfig>,
+        authority: Authority,
+        k: u8,
+        client_uids: Vec<u32>,
+        ids: ProcessIds,
+    ) -> Service {
+        Service {
+            tls,
+            authority: OnceLock::from(authority),
+            client_uids,
+            ids,
+            active: AtomicUsize::new(0),
+            ceremony: Mutex::new(Ceremony::unsealed(k)),
+            agent_uid: None,
+            notifier: Notifier::NotSupervised,
+        }
+    }
+
+    /// A sealed service (module docs "Sealed start"): no authority until the ceremony opens it.
+    pub(crate) fn sealed(
+        tls: Arc<ServerConfig>,
+        ceremony: Ceremony,
+        client_uids: Vec<u32>,
+        agent_uid: u32,
+        ids: ProcessIds,
+    ) -> Service {
+        Service {
+            tls,
+            authority: OnceLock::new(),
+            client_uids,
+            ids,
+            active: AtomicUsize::new(0),
+            ceremony: Mutex::new(ceremony),
+            agent_uid: Some(agent_uid),
+            notifier: Notifier::NotSupervised,
+        }
+    }
 }
 
 /// How one connection ended.
@@ -495,7 +727,13 @@ pub(crate) fn serve_connection(svc: &Service, sock: UnixStream, cred: &PeerCred)
         tracing::warn!(peer_uid = cred.uid(), refusal = %why, "kms.local peer refused");
         return Served::PeerRefused(why);
     }
-    match session::run(&svc.authority, Arc::clone(&svc.tls), sock) {
+    // SEAM-22 INV-KMS-14: while sealed (no authority published) every key operation is refused; the authority is
+    // read once per connection, so a session runs wholly sealed or wholly over the opened store
+    let ran = match svc.authority.get() {
+        Some(authority) => session::run(authority, Arc::clone(&svc.tls), sock),
+        None => session::run_sealed(Arc::clone(&svc.tls), sock),
+    };
+    match ran {
         Ok(e) => Served::Session(e),
         Err(e) => Served::Failed(e),
     }
@@ -538,8 +776,50 @@ pub(crate) fn accept_loop(listener: &UnixListenerHandle, svc: &Arc<Service>) {
     }
 }
 
-/// Loads every input and binds the listener; `Err` is a refusal (exit 78).
-fn start(args: &ServeArgs, ids: ProcessIds) -> Result<(Arc<Service>, UnixListenerHandle), String> {
+/// A started service: its state checked (and opened, with shares), its sockets bound.
+pub(crate) struct Started {
+    pub(crate) svc: Arc<Service>,
+    pub(crate) listener: UnixListenerHandle,
+    pub(crate) supervisor: Option<Arc<SupervisorListener>>,
+}
+
+/// The `STATUS=` line sent with `READY=1`: it says sealed or unsealed, so `READY=1` is never read as unsealed.
+pub(crate) fn status_line(svc: &Service) -> &'static str {
+    if svc.authority.get().is_some() {
+        ceremony::UNSEALED_STATUS
+    } else {
+        "sealed: READY=1 means bound and checked, not unsealed; key operations are refused until k officer shares arrive on the supervisor socket"
+    }
+}
+
+/// Sends `READY=1`, then the `STATUS=` line ([`status_line`]).
+///
+/// # Errors
+/// A notification that could not be sent.
+pub(crate) fn notify_ready(svc: &Service) -> Result<(), String> {
+    svc.notifier.ready().map_err(|e| format!("READY=1: {e}"))?;
+    svc.notifier
+        .status(status_line(svc))
+        .map_err(|e| format!("STATUS: {e}"))?;
+    Ok(())
+}
+
+/// Resolves a SEAM-19 group name to its gid (the product reads `/etc/group`; a test injects its own group).
+pub(crate) type GidOf<'a> = &'a dyn Fn(&str) -> Result<u32, String>;
+
+/// `/etc/group` through `nv_stx_net::bind::read_group_gid`.
+fn etc_group_gid(name: &str) -> Result<u32, String> {
+    read_group_gid(name).map_err(|e| format!("group {name}: {e:?}"))
+}
+
+/// Loads every input and binds the sockets; `Err` is a refusal (exit 78). With shares the store is unsealed and opened
+/// before anything listens; without, the pre-unseal checks run ([`check_sealed`]) and the member starts sealed.
+pub(crate) fn start(
+    args: &ServeArgs,
+    ids: ProcessIds,
+    gid_of: GidOf<'_>,
+    notifier: Notifier,
+) -> Result<Started, String> {
     // SEAM-19 INV-DEP-35: the development KMS state never lives on the shared data disk
     if args.state_dir.starts_with(FORBIDDEN_STATE_ROOT) {
         return Err(format!(
@@ -547,41 +827,107 @@ fn start(args: &ServeArgs, ids: ProcessIds) -> Result<(Arc<Service>, UnixListene
         ));
     }
     let ausk_public = read_input(&args.ausk_public, AUSK_PUBLIC_MAX, false)?.to_vec();
-    let shares = args
-        .share_fds
-        .iter()
-        .map(|&fd| read_share(fd))
-        .collect::<Result<Vec<_>, _>>()?;
-    // the store must unseal, open and verify before anything listens
-    let authority = open_authority(&args.state_dir, &ausk_public, &shares, args.separation)?;
-    drop(shares);
-    let tls = load_tls(&args.cert_chain, &args.key_file, &args.client_ca)?;
-    let gid = read_group_gid(&args.client_group)
-        .map_err(|e| format!("--client-group {}: {e:?}", args.client_group))?;
+    // the store must verify (and, with shares, unseal and open) before anything listens
+    let facts = check_sealed(&args.state_dir, &ausk_public)?;
+    let authority = if args.share_fds.is_empty() {
+        None
+    } else {
+        let shares = args
+            .share_fds
+            .iter()
+            .map(|&fd| read_share(fd))
+            .collect::<Result<Vec<_>, _>>()?;
+        let a = open_authority(&args.state_dir, &ausk_public, &shares, args.separation)?;
+        drop(shares);
+        Some(a)
+    };
+    let tls = Arc::new(load_tls(&args.cert_chain, &args.key_file, &args.client_ca)?);
+    let svc = match (authority, args.agent_uid) {
+        (Some(a), agent_uid) => {
+            let mut s = Service::unsealed(tls, a, facts.k, args.client_uids.clone(), ids);
+            s.agent_uid = agent_uid;
+            s
+        }
+        (None, Some(agent_uid)) => {
+            let ceremony = Ceremony::sealed(
+                facts.k,
+                Unsealer {
+                    state_dir: args.state_dir.clone(),
+                    ausk_public,
+                    separation: args.separation,
+                    officers: facts.officers.clone(),
+                },
+            )?;
+            Service::sealed(tls, ceremony, args.client_uids.clone(), agent_uid, ids)
+        }
+        (None, None) => {
+            return Err("a sealed start needs the supervisor socket's agent uid".to_owned());
+        }
+    };
+    let gid = gid_of(&args.client_group)?;
     let listener = bind_listener(&args.socket, gid, ids)?;
-    let applied = authority.applied.lock().map_or(0, |a| *a);
-    tracing::info!(
-        authority = %authority.authority_id(),
-        epoch = authority.term,
-        applied,
-        socket = %listener.path().display(),
-        client_uids = ?args.client_uids,
-        "kms.local bound (colocated development KMS over the state store, decision only)"
-    );
-    let svc = Arc::new(Service {
-        tls: Arc::new(tls),
-        authority,
-        client_uids: args.client_uids.clone(),
-        ids,
-        active: AtomicUsize::new(0),
-    });
-    Ok((svc, listener))
+    let supervisor = match svc.agent_uid {
+        Some(_) => {
+            let agent_gid = gid_of(&args.agent_group)?;
+            match bind_supervisor(&args.supervisor_socket, agent_gid, ids) {
+                Ok(s) => Some(Arc::new(s)),
+                Err(e) => {
+                    let _ = fs::remove_file(listener.path());
+                    return Err(e);
+                }
+            }
+        }
+        None => None,
+    };
+    let svc = Arc::new(Service { notifier, ..svc });
+    match svc.authority.get() {
+        Some(authority) => {
+            let applied = authority.applied.lock().map_or(0, |a| *a);
+            tracing::info!(
+                authority = %authority.authority_id(),
+                epoch = authority.term,
+                applied,
+                socket = %listener.path().display(),
+                client_uids = ?args.client_uids,
+                "kms.local bound, unsealed (colocated development KMS over the state store, decision only)"
+            );
+        }
+        None => tracing::info!(
+            socket = %listener.path().display(),
+            supervisor = ?supervisor.as_ref().map(|s| s.path().display().to_string()),
+            k = facts.k,
+            n = facts.officers.len(),
+            client_uids = ?args.client_uids,
+            "kms.local bound, sealed: key operations are refused until the officer ceremony unseals the store"
+        ),
+    }
+    Ok(Started {
+        svc,
+        listener,
+        supervisor,
+    })
 }
+
+/// How often the expiry thread checks the ceremony window.
+const EXPIRY_TICK: Duration = Duration::from_secs(10);
 
 /// `serve` (module docs).
 pub(crate) fn serve_main(raw: &[String]) -> ExitCode {
-    let args = match parse_args(raw) {
-        Ok(a) => a,
+    let args = match parse_command(raw) {
+        Ok(Command::Flags(a)) => *a,
+        Ok(Command::Config(path)) => match crate::config::load(&path) {
+            Ok(a) => a,
+            Err(e) => {
+                tracing::error!(rule = "DEP_CONFIG_INVALID", reason = %e, "nv-stx-kms serve: the configuration is refused");
+                // the reason names a key, never a value (crate::config module docs)
+                refusal_line(
+                    WHO,
+                    "config",
+                    &format!("the configuration is refused: {e}"),
+                );
+                return ExitCode::from(exit::CONFIG);
+            }
+        },
         Err(e) => {
             tracing::error!(reason = %e, "nv-stx-kms serve: usage");
             refusal_line(WHO, "usage", &e);
@@ -635,7 +981,11 @@ pub(crate) fn serve_main(raw: &[String]) -> ExitCode {
                 return ExitCode::from(exit::INTERNAL);
             }
         };
-        let (svc, listener) = match start(&args, ids) {
+        let Started {
+            svc,
+            listener,
+            supervisor,
+        } = match start(&args, ids, &etc_group_gid, notifier.clone()) {
             Ok(s) => s,
             Err(e) => {
                 tracing::error!(reason = %e, "nv-stx-kms serve refused to start");
@@ -644,9 +994,17 @@ pub(crate) fn serve_main(raw: &[String]) -> ExitCode {
             }
         };
         let path = listener.path().to_path_buf();
+        let supervisor_path = supervisor.as_ref().map(|s| s.path().to_path_buf());
+        let remove_sockets = || {
+            let _ = fs::remove_file(&path);
+            if let Some(p) = &supervisor_path {
+                let _ = fs::remove_file(p);
+            }
+        };
+        let kms_svc = Arc::clone(&svc);
         let acceptor = std::thread::Builder::new()
             .name("kms-accept".to_owned())
-            .spawn(move || accept_loop(&listener, &svc));
+            .spawn(move || accept_loop(&listener, &kms_svc));
         if let Err(e) = acceptor {
             tracing::error!(error = %e, "the accept thread could not start");
             refusal_line(
@@ -654,10 +1012,49 @@ pub(crate) fn serve_main(raw: &[String]) -> ExitCode {
                 "internal",
                 &format!("the accept thread could not start: {e}"),
             );
-            let _ = fs::remove_file(&path);
+            remove_sockets();
             return ExitCode::from(exit::INTERNAL);
         }
-        if let Err(e) = notifier.ready() {
+        if let Some(sup) = supervisor {
+            let sup_svc = Arc::clone(&svc);
+            let spawned = std::thread::Builder::new()
+                .name("kms-supervisor-accept".to_owned())
+                .spawn(move || supervisor::accept_loop(&sup, &sup_svc));
+            if let Err(e) = spawned {
+                tracing::error!(error = %e, "the supervisor accept thread could not start");
+                refusal_line(
+                    WHO,
+                    "internal",
+                    &format!("the supervisor accept thread could not start: {e}"),
+                );
+                remove_sockets();
+                return ExitCode::from(exit::INTERNAL);
+            }
+        }
+        if svc.authority.get().is_none() {
+            // SEAM-22 INV-KMS-13: held shares expire with the ceremony window even when no request arrives
+            let exp_svc = Arc::clone(&svc);
+            let spawned = std::thread::Builder::new()
+                .name("kms-ceremony-expiry".to_owned())
+                .spawn(move || {
+                    while exp_svc.authority.get().is_none() {
+                        std::thread::sleep(EXPIRY_TICK);
+                        ceremony::expire(&exp_svc);
+                    }
+                });
+            if let Err(e) = spawned {
+                tracing::error!(error = %e, "the ceremony expiry thread could not start");
+                refusal_line(
+                    WHO,
+                    "internal",
+                    &format!("the ceremony expiry thread could not start: {e}"),
+                );
+                remove_sockets();
+                return ExitCode::from(exit::INTERNAL);
+            }
+        }
+        // READY=1 means bound and checked, never unsealed: the STATUS= line says which
+        if let Err(e) = notify_ready(&svc) {
             tracing::warn!(error = %e, "READY=1 cannot be sent");
         }
         loop {
@@ -669,8 +1066,10 @@ pub(crate) fn serve_main(raw: &[String]) -> ExitCode {
         if let Err(e) = notifier.stopping() {
             tracing::warn!(error = %e, "STOPPING=1 cannot be sent");
         }
-        // the socket goes first, so no new client connects while the process exits
-        let _ = fs::remove_file(&path);
+        // the sockets go first, so no new client connects while the process exits
+        remove_sockets();
+        // SEAM-22 INV-KMS-13: held shares are zeroized on process exit
+        ceremony::zeroize_held(&svc);
         tracing::info!("nv-stx-kms serve stopped");
         ExitCode::from(exit::OK)
     })
