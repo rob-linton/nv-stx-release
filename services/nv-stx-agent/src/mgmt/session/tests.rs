@@ -3705,7 +3705,7 @@ fn search_forwards_the_session_principal_and_renders_the_page() {
                 last_modified_ms: 1_762_000_000_123,
             }],
             next: Some(vec![0xab, 0x01]),
-            watermark: None,
+            ..SearchPage::default()
         }),
     );
     claim(&h, "admin");
@@ -3751,6 +3751,7 @@ fn search_forwards_the_content_type_and_renders_the_index_watermark() {
                 snapshot_ts: 42,
                 frontier: vec![3, 0],
             }),
+            ..SearchPage::default()
         }),
     );
     claim(&h, "admin");
@@ -3778,6 +3779,61 @@ fn search_forwards_the_content_type_and_renders_the_index_watermark() {
     let (status, _, _) = ask(&h, &search_request(Some(&token), &empty));
     assert_eq!(status, 400);
     assert_eq!(seen.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn search_forwards_want_count_and_facets_and_renders_them() {
+    use nv_stx_metadata::broker::{
+        BrokerAnswer, BrokerOp, CountResult, FacetResult, FacetValue, SearchPage,
+    };
+    let counted = BrokerAnswer::Page(SearchPage {
+        count: Some(CountResult {
+            value: 3,
+            exact: true,
+        }),
+        facets: vec![FacetResult {
+            field: "content_type".into(),
+            values: vec![FacetValue {
+                value: b"image/jpeg".to_vec(),
+                count: 3,
+            }],
+            exact: true,
+        }],
+        ..SearchPage::default()
+    });
+    let d = tmp("search-count");
+    let (h, seen) = search_host(&d.0, counted.clone());
+    claim(&h, "admin");
+    let token = login(&h, "admin");
+    let asking = search_body().replace(
+        r#""page_size":2"#,
+        r#""page_size":2,"want_count":true,"facets":["content_type"]"#,
+    );
+    let (status, _, body) = ask(&h, &search_request(Some(&token), &asking));
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        body,
+        r#"{"hits":[],"next_cursor":null,"count":{"value":3,"exact":true},"facets":[{"field":"content_type","values":[{"value":"image/jpeg","count":3}],"exact":true}]}"#
+    );
+    {
+        let seen = seen.lock().unwrap();
+        let BrokerOp::Search(s) = &seen[0].op;
+        assert!(s.want_count);
+        assert_eq!(s.facets, ["content_type"]);
+    }
+    // DENY: the same answer to a request that asked for neither is a broker fault (503), never forwarded
+    let (status, _, body) = ask(&h, &search_request(Some(&token), &search_body()));
+    assert_eq!(status, 503, "{body}");
+    // DENY: five facets, a facet named twice: 400 before the broker
+    for bad in [
+        r#""facets":["a","b","c","d","e"]"#,
+        r#""facets":["content_type","content_type"]"#,
+    ] {
+        let b = search_body().replace(r#""page_size":2"#, &format!(r#""page_size":2,{bad}"#));
+        let (status, _, body) = ask(&h, &search_request(Some(&token), &b));
+        assert_eq!(status, 400, "{bad}: {body}");
+    }
+    assert_eq!(seen.lock().unwrap().len(), 2);
 }
 
 #[test]

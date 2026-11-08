@@ -16,10 +16,16 @@
 // - The request never carries a role or an authority: the broker takes the peer's role from the socket (SO_PEERCRED).
 //   `tenant`/`namespace` are the caller's selection, admitted only through the principal's Active membership.
 // - `bucket_name` is a SEAM-02 BucketName in UTF-8; `key_prefix` is 0..=1,024 bytes (empty = every key);
-//   `page_size` is 1..=1000; `cursor` is empty (first page) or 1..=4,096 bytes of a kind-6 sealed token.
+//   `page_size` is 1..=1000; `cursor` is empty (first page) or 1..=4,096 bytes of a kind-6 sealed token;
+//   `facets` holds 0..=4 distinct field names of 1..=64 bytes each (v1 serves `content_type` only; any other name is
+//   refused ERR_FEATURE_DISABLED from the request alone, before any read).
 // - An answer is exactly one of `page` (present, `refused` 0) and `refused` (a registered SEAM-20 code, `page` unset).
 //   A page holds at most 1,000 hits; a hit `key` is 1..=1,024 bytes and `etag` 0..=64 bytes; `next` is empty (last
-//   page) or 1..=4,096 bytes. A `watermark` has `snapshot_ts` >= 1 and 1..=256 `frontier` entries.
+//   page) or 1..=4,096 bytes. A `watermark` has `snapshot_ts` >= 1 and 1..=256 `frontier` entries. `count` is
+//   present exactly when the request set `want_count`; `facets` holds one result per requested field, in the
+//   request's order, each with at most 100 values of at most 1,024 bytes. The count and the facets cover only the
+//   hits the caller may read (SEAM-03 INV-MD-29), from this page's start; `exact` is false when the §3.11 budget
+//   ended the scan early (and, for a facet, when more than 100 values were seen).
 // - Unknown fields are ignored (proto3) and never echoed.
 //
 // The Rust mirror is `nv-stx-metadata::broker::pb`, hand-written from this file and held to it by the golden fixtures
@@ -46,6 +52,8 @@ message SearchKeyPrefix {
   // bucket's built-in content_type index only when it is Ready (Building, Failed or absent: MD_INDEX_NOT_READY,
   // INV-MD-28). The cursor binds it.
   bytes content_type = 5;
+  bool want_count = 6;
+  repeated string facets = 7;
 }
 
 message BrokerAnswer {
@@ -58,6 +66,8 @@ message SearchPage {
   bytes next = 2;
   // Present exactly when the search went through an index (a content_type filter): what the hits reflect.
   IndexWatermark watermark = 3;
+  CountResult count = 4;
+  repeated FacetResult facets = 5;
 }
 
 // SEAM-03 §3.11 IndexWatermark: every outbox event of the namespace at or below `frontier` (the last commit_order per
@@ -65,6 +75,22 @@ message SearchPage {
 message IndexWatermark {
   uint64 snapshot_ts = 1;
   repeated uint64 frontier = 2;
+}
+
+message CountResult {
+  uint64 value = 1;
+  bool exact = 2;
+}
+
+message FacetResult {
+  string field = 1;
+  repeated FacetValue values = 2;
+  bool exact = 3;
+}
+
+message FacetValue {
+  bytes value = 1;
+  uint64 count = 2;
 }
 
 message SearchHit {
