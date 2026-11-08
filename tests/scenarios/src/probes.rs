@@ -16,7 +16,7 @@
 
 use crate::mgmt::{Endpoint, HttpsClient, Response, read_secret_file};
 use nv_stx_testkit::evidence::{HealthProbe, Outcome, ProbeRecord, ProbeResult};
-use nv_stx_testkit::runner::{CLOCK_BOUND_S, Clock, ScriptOutput, SystemClock};
+use nv_stx_testkit::runner::{CLOCK_BOUND_S, Clock, ScriptOutput, SystemClock, clock_verdict};
 use serde_json::Value;
 use std::future::Future;
 use std::io::{Read, Write};
@@ -569,24 +569,15 @@ impl<R: CommandRunner> HealthProbe for ThermalGuard<R> {
     }
 }
 
-/// The clock check: `card` is the card's `date +%s.%N`, read between the driver clock readings `t0` and `t1`; the
-/// offset is `card - (t0 + t1) / 2`. Healthy within `bound_s`.
+/// The clock check: `card` is the card's `date +%s.%N`, read between the driver clock readings `t0` and `t1`. The
+/// verdict is the runner's [`clock_verdict`] (Healthy only if both `|card - t0|` and `|card - t1|` are within
+/// `bound_s`; a round trip over the bound is NoData); the recorded offset is `card - (t0 + t1) / 2`.
 pub fn check_clock(card: &[u8], t0: f64, t1: f64, bound_s: f64) -> (ProbeResult, Option<f64>) {
     let parsed = String::from_utf8_lossy(card).trim().parse::<f64>().ok();
     let Some(c) = parsed.filter(|c| c.is_finite()) else {
         return (unhealthy("the card date is unreadable"), None);
     };
-    let o = c - (t0 + t1) / 2.0;
-    if o.abs() <= bound_s {
-        (healthy(), Some(o))
-    } else {
-        (
-            unhealthy(format!(
-                "card offset {o:.3} s exceeds the {bound_s} s bound"
-            )),
-            Some(o),
-        )
-    }
+    (clock_verdict(c, t0, t1, bound_s), Some(c - (t0 + t1) / 2.0))
 }
 
 /// The clock offset: the caller's `date +%s.%N` command on the card against the driver clock (recorded, because the
@@ -1413,6 +1404,24 @@ mod tests {
         assert!(is_unreachable(
             &rt.block_on(p(Err("no ssh".into())).probe())
         ));
+    }
+
+    // XO-raised HIGH on #1567: the midpoint hid an offset as large as the round trip. A 4 s round trip with the card
+    // 3.5 s off t0 read Healthy (midpoint offset 1.5 s); it is NoData now, and an offset outside the bound at
+    // either end is Unhealthy even when the midpoint is inside it.
+    #[test]
+    fn a_long_round_trip_never_hides_a_clock_offset() {
+        let (r, o) = check_clock(b"1003.5\n", 1000.0, 1004.0, CLOCK_BOUND_S);
+        assert!(!is_healthy(&r) && is_unreachable(&r), "{r:?}");
+        assert!((o.unwrap() - 1.5).abs() < 1e-9);
+        let (r, _) = check_clock(b"1005.5\n", 1000.0, 1004.0, CLOCK_BOUND_S);
+        assert!(!is_healthy(&r), "{r:?}");
+        // a 1.5 s round trip, card 2.4 s past t0: the midpoint offset is 1.65 s, but t0's is over the bound
+        let (r, _) = check_clock(b"1002.4\n", 1000.0, 1001.5, CLOCK_BOUND_S);
+        assert!(is_unhealthy(&r), "{r:?}");
+        // within the bound at both ends
+        let (r, _) = check_clock(b"1001.0\n", 1000.0, 1001.5, CLOCK_BOUND_S);
+        assert!(is_healthy(&r), "{r:?}");
     }
 
     // Per SEAM-01 §3.20 an unreachable source is NoData, never Pass: the gate refuses any record that is not healthy.
