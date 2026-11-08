@@ -4,7 +4,7 @@
   "x-nv-stx-seam": "SEAM-19",
   "x-nv-stx-seam-version": "1.0",
   "title": "nv-stx privileged helper request /run/nv-stx/helper/queue/<request_id>.json (SEAM-19 §3.6)",
-  "description": "One envelope and one schema string for every helper verb. action is internally tagged by verb; every object is closed (unknown members are refused). This revision carries the unit_control verb (S1.18 slice 2a); core-update's fields join as another member of action.oneOf. Rules a schema cannot express are enforced by nv_stx_config::helper::HelperRequest::parse (no duplicate key at any depth, canonical ID text) and by nv-stx-helper's authority (the interim UnitControl rule: unit nv-stx-provider@cp-023.socket, op start or stop, expected_release equal to the admitted release, expected_development_epoch equal to the persisted epoch).",
+  "description": "One envelope and one schema string for every helper verb. action is internally tagged by verb; every object is closed (unknown members are refused). This revision carries the unit_control verb (S1.18 slice 2a) and the development-only install_debug_tool, launch_debugger and stop_debugger verbs (WP-D1-05 task 5); core-update's fields join as another member of action.oneOf. Rules a schema cannot express are enforced by nv_stx_config::helper::HelperRequest::parse (no duplicate key at any depth, canonical ID text) and by nv-stx-helper's authority (the interim UnitControl rule: unit nv-stx-provider@cp-023.socket, op start or stop, expected_release equal to the admitted release, expected_development_epoch equal to the persisted epoch).",
   "type": "object",
   "additionalProperties": false,
   "required": ["schema", "request_id", "node_id", "journal_seq", "expected_development_epoch", "action"],
@@ -16,7 +16,10 @@
     "expected_development_epoch": { "description": "OD-DEP-12; refused unless equal to the persisted epoch.", "type": "integer", "minimum": 1 },
     "action": {
       "oneOf": [
-        { "$ref": "#/$defs/unit_control" }
+        { "$ref": "#/$defs/unit_control" },
+        { "$ref": "#/$defs/install_debug_tool" },
+        { "$ref": "#/$defs/launch_debugger" },
+        { "$ref": "#/$defs/stop_debugger" }
       ]
     }
   },
@@ -32,6 +35,41 @@
         "op": { "enum": ["start", "stop", "restart", "reload", "reload_dropins"] },
         "expected_release": { "$ref": "#/$defs/digest" },
         "instance_token": { "type": "string", "minLength": 1, "maxLength": 256 }
+      }
+    },
+    "install_debug_tool": {
+      "description": "Development only (WP-D1-05 task 5): copy the staged, verified debug-tool artifact into /var/lib/nv-stx/dev/tools/<digest>/ as root:root read-only. staged_dir must name the artifact's own staged tree.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["verb", "artifact", "staged_dir"],
+      "properties": {
+        "verb": { "const": "install_debug_tool" },
+        "artifact": { "$ref": "#/$defs/digest" },
+        "staged_dir": { "$ref": "#/$defs/digest" }
+      }
+    },
+    "launch_debugger": {
+      "description": "Development only (SEAM-19 §3.6): start the installed debug-tool attached to target_pid, stdio on the FIFO pair /run/nv-stx/agent/dev/debug/<io>/{in,out}, never a socket.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["verb", "debug_tool", "target_pid", "target_build", "grant_id", "io"],
+      "properties": {
+        "verb": { "const": "launch_debugger" },
+        "debug_tool": { "$ref": "#/$defs/digest" },
+        "target_pid": { "type": "integer", "minimum": 2, "maximum": 4294967295 },
+        "target_build": { "$ref": "#/$defs/digest" },
+        "grant_id": { "description": "SEAM-02 DebugGrantId text (0x001E).", "type": "string", "pattern": "^db_[0-9a-z]{26}$" },
+        "io": { "type": "string", "pattern": "^[a-z0-9]{1,32}$" }
+      }
+    },
+    "stop_debugger": {
+      "description": "Development only (SEAM-19 §3.6): stop debuggers this helper launched; any other PID refuses the request.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["verb", "pids"],
+      "properties": {
+        "verb": { "const": "stop_debugger" },
+        "pids": { "type": "array", "minItems": 1, "maxItems": 16, "uniqueItems": true, "items": { "type": "integer", "minimum": 2, "maximum": 4294967295 } }
       }
     }
   }
