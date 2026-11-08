@@ -1101,7 +1101,8 @@ pub struct Consumed {
 /// (PR-2) CP-017's durable consumer of `partition` (WP-D0-13 task 6; the XO's ruling of 7 November 2026): reads the
 /// `gc.handoff` events after its persisted cursor (at most `MAX_OUTBOX_READ` read, SEAM-03 `outbox_class_after`: the
 /// broker answers only that class and how far it read, so every other class is passed unseen), acts on each in order
-/// through the rechecked retire paths ([`retire`], [`retire_aborted_upload`], [`retire_staged_chunks`]), and stops at the first handoff that is not due or fails. The cursor then advances past what was done, in its own
+/// through the rechecked retire paths ([`retire`], [`retire_aborted_upload`], [`retire_staged_chunks`]), and stops
+/// at the first handoff that is not due or fails. The cursor then advances past what was done, in its own
 /// transaction at the revision it was read at (a concurrent consumer's advance wins and this one's work, idempotent,
 /// is simply repeated by nobody). A crash between a retire and the advance repeats the retire, which finds the rows
 /// already `Retiring`. Every retire rechecks the object's current state, so nothing here depends on the order of one
