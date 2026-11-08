@@ -87,14 +87,12 @@ fn open_err(e: Errno) -> NvStxError {
     }
 }
 
-/// Lowercase hex digits, for [`push_hex`].
-const HEX: &[u8; 16] = b"0123456789abcdef";
-
 /// Appends `bytes` as lowercase hex, two digits each: what `format!("{b:02x}")` writes per byte, without the formatter
-/// (it runs on every segment open of every GET; x86 64 KiB GET c1 profile, 8 November 2026).
+/// (it runs on every segment open of every GET; x86 64 KiB GET c1 profile, 8 November 2026). No digit-table literal:
+/// the CP-014 fixture guard (`test_redact.py`) reads a 16-character hex run as an identifier.
 fn push_hex(s: &mut String, bytes: &[u8]) {
-    // a nibble always indexes the 16-digit table; the fallback is unreachable
-    let digit = |n: u8| HEX.get(usize::from(n)).copied().map_or('0', char::from);
+    // a nibble is always a base-16 digit (lowercase); the fallback is unreachable
+    let digit = |n: u8| char::from_digit(u32::from(n), 16).unwrap_or('0');
     for &b in bytes {
         s.push(digit(b >> 4));
         s.push(digit(b & 0x0f));
