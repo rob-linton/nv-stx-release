@@ -6,3 +6,7 @@
 
 /// Version of the seam document this crate implements (`PLANS/architecture/seams/SEAM-21-admission-quotas.md`).
 pub const SEAM_VERSION: &str = "1.0";
+
+pub mod limits;
+
+pub use limits::{LimitValue, LimitValueError};
