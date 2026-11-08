@@ -129,6 +129,60 @@ fn ct_dep_43_r4_adds_pins_and_debugger_without_changing_the_preflight_facts() {
     ));
 }
 
+/// `bom-digest.py --check` on the committed r5 record (the independent oracle; run 8 November 2026, `bom_digest ok
+/// d83bac53…4ef3`).
+const R5_DIGEST: &str = "d83bac53429a92800672d02a9adf1da296d51eb1ba6e3d38fa655de96df74ef3";
+
+/// r5 (WP-M0-05 task 2) is r4 with the DTS and DMS pins added to `third_party`; nothing else changes. It loads bound to
+/// its own digest with exactly r4's preflight facts, and the two never stand in for each other.
+#[test]
+fn ct_dep_43_r5_adds_the_dts_dms_pins_without_changing_the_preflight_facts() {
+    let read = |rev: &str| {
+        std::fs::read_to_string(format!(
+            "{}/../../evidence/bom/bf3-b3220-fsp01-dev-{rev}/bom.json.raw",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .unwrap_or_else(|e| {
+            panic!("harness: the committed fsp01 BOM {rev} is unreadable (NO DATA): {e}")
+        })
+    };
+    let (t4, t5) = (read("r4"), read("r5"));
+    let (v4, v5): (Value, Value) = (
+        serde_json::from_str(&t4).unwrap(),
+        serde_json::from_str(&t5).unwrap(),
+    );
+    assert_eq!(digest_of(&v5).unwrap(), R5_DIGEST);
+    assert_eq!(v5["bom_digest"], json!(R5_DIGEST));
+    let names: Vec<&str> = v5["third_party"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names.len(), 13);
+    assert!(names.contains(&"doca-dms") && names.contains(&"doca-telemetry"));
+    // every other field is r4's
+    let (o4, o5) = (v4.as_object().unwrap(), v5.as_object().unwrap());
+    assert_eq!(o4.keys().collect::<Vec<_>>(), o5.keys().collect::<Vec<_>>());
+    for (k, val) in o4 {
+        if k != "third_party" && k != "bom_digest" {
+            assert_eq!(val, &o5[k], "{k}");
+        }
+    }
+    assert_eq!(
+        load_bound(&t5, R5_DIGEST).unwrap(),
+        load_bound(&t4, R4_DIGEST).unwrap()
+    );
+    assert!(matches!(
+        load_bound(&t5, R4_DIGEST),
+        Err(BoundBomError::ReferenceMismatch { .. })
+    ));
+    assert!(matches!(
+        load_bound(&t4, R5_DIGEST),
+        Err(BoundBomError::ReferenceMismatch { .. })
+    ));
+}
+
 #[test]
 fn ct_dep_43_bound_bom_refusals() {
     let text = r2_text();
