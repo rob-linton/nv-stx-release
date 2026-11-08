@@ -2799,6 +2799,7 @@ version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
  "nv-stx-errors",
+ "nv-stx-telemetry",
  "nv-stx-types",
  "prost 0.14.4",
  "zeroize",
@@ -2819,6 +2820,7 @@ dependencies = [
  "nv-stx-dcbor",
  "nv-stx-errors",
  "nv-stx-locks",
+ "nv-stx-telemetry",
  "nv-stx-types",
  "zeroize",
 ]
