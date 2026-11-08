@@ -69,7 +69,7 @@ pub(crate) fn header_frame(seq: u64) -> Vec<u8> {
 }
 
 /// Writes `/var/lib/nv-stx/agent/journal/log-<seq 1>.nvj` beneath `root`: a header, then one `0x8050` batch per
-/// `(mode, epoch)`; the directory 0700 and the file 0640, as the agent leaves them.
+/// `(mode, epoch)`, beside the agent's `journal.lock`; the directory 0700 and the files as the agent leaves them.
 pub(crate) fn write_journal(root: &Path, modes: &[(NodeMode, u64)]) -> PathBuf {
     let dir = root.join(JOURNAL_REL);
     std::fs::create_dir_all(&dir).unwrap();
@@ -78,6 +78,10 @@ pub(crate) fn write_journal(root: &Path, modes: &[(NodeMode, u64)]) -> PathBuf {
     for (i, (m, e)) in modes.iter().enumerate() {
         b.extend(mode_frame(2 + u64::try_from(i).unwrap(), *m, *e));
     }
+    // the running agent's appender lock, as `Store::open` leaves it (0600 under its UMask=0077)
+    let lock = dir.join(AGENT_LOCK);
+    std::fs::write(&lock, b"").unwrap();
+    std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o600)).unwrap();
     let seg = dir.join(format!("log-{:016x}.nvj", 1));
     std::fs::write(&seg, b).unwrap();
     std::fs::set_permissions(&seg, std::fs::Permissions::from_mode(0o640)).unwrap();
