@@ -440,6 +440,15 @@ impl Flat {
                     f.b(&format!("{p}approval_groups"), &x.approval_groups);
                     f.b(&format!("{p}effective_groups"), &x.effective_groups);
                 }
+                Some(Details::ConDesiredStateAccepted(x)) => {
+                    let p = f.m("details.con_desired_state_accepted");
+                    f.b(&format!("{p}binding_id"), &x.binding_id);
+                    f.u(&format!("{p}binding_generation"), x.binding_generation);
+                    f.u(&format!("{p}from_revision"), x.from_revision);
+                    f.u(&format!("{p}to_revision"), x.to_revision);
+                    f.b(&format!("{p}digest"), &x.digest);
+                    f.i(&format!("{p}alg"), i64::from(x.alg));
+                }
                 Some(Details::ConBindingRemoved(x)) => {
                     let p = f.m("details.con_binding_removed");
                     f.b(&format!("{p}binding_id"), &x.binding_id);

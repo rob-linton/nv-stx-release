@@ -532,12 +532,12 @@ pub(crate) const REGISTERED_DEVICES_PATH: &str = "/v1/system/registered-devices"
 const MAX_ALG_NAME: usize = 64;
 /// DER prefix of an ECDSA P-256 SubjectPublicKeyInfo (`id-ecPublicKey`, `prime256v1`, the BIT STRING header of a 65-byte
 /// uncompressed point): the only desired-state key form the card accepts.
-const P256_SPKI_PREFIX: [u8; 26] = [
+pub(crate) const P256_SPKI_PREFIX: [u8; 26] = [
     0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08, 0x2a,
     0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00,
 ];
 /// A P-256 SPKI's length: the prefix and the 65-byte point.
-const P256_SPKI_LEN: usize = 91;
+pub(crate) const P256_SPKI_LEN: usize = 91;
 
 /// The redeem route of `dz`.
 pub(crate) fn redeem_path(dz: &DeviceAuthorizationId) -> String {

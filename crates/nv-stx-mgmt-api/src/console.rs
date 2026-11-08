@@ -240,6 +240,10 @@ pub struct ConsoleBindingView {
     /// Decimal string.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delegation_revision: Option<String>,
+    /// The last accepted desired-state revision (SEAM-23 §3.15.3, `0x8021` key 19), a decimal string; absent while
+    /// the card has accepted no receipt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desired_state_revision: Option<String>,
     /// The credential leaf's `notAfter` (the console's clock).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential_not_after: Option<crate::meta::Rfc3339Millis>,
@@ -451,6 +455,7 @@ mod tests {
             console_role: None,
             credential_generation: None,
             delegation_revision: None,
+            desired_state_revision: None,
             credential_not_after: None,
             delegated_actions: Vec::new(),
             card_ceiling: vec!["observe".to_owned()],
@@ -468,6 +473,7 @@ mod tests {
             "console_role",
             "credential_generation",
             "delegation_revision",
+            "desired_state_revision",
             "credential_not_after",
         ] {
             assert!(!o.contains_key(absent), "{absent}");
@@ -479,6 +485,7 @@ mod tests {
             console_role: Some("pdk".to_owned()),
             credential_generation: Some("1".to_owned()),
             delegation_revision: Some("1".to_owned()),
+            desired_state_revision: Some("3".to_owned()),
             credential_not_after: crate::meta::Rfc3339Millis::from_unix_millis(1_762_604_800_000),
             delegated_actions: vec!["observe".to_owned()],
             ..pending
@@ -486,6 +493,8 @@ mod tests {
         let v = serde_json::to_value(&active).unwrap();
         let o = v.as_object().unwrap();
         assert_eq!(o["credential_generation"], "1");
+        // the accepted desired-state revision (§3.15.3) is a decimal string
+        assert_eq!(o["desired_state_revision"], "3");
         assert_eq!(o["credential_not_after"], "2025-11-08T12:26:40.000Z");
         assert!(o["console_id"].as_str().unwrap().starts_with("cs_"));
         for k in o.keys() {

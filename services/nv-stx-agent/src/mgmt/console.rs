@@ -287,6 +287,7 @@ fn channel_target(
         delegation_revision: e.delegation_revision,
         delegated_actions: e.delegated_actions.clone(),
         revoked_credential_floor: b.revoked_credential_floor,
+        desired_state_revision: b.last_desired_revision,
         key_epoch: e.key_epoch,
         chain,
         journal_high_seq,
@@ -1439,6 +1440,8 @@ impl ConsoleHost {
             console_role: e.map(|e| e.console_role.name().to_owned()),
             credential_generation: e.map(|e| e.credential_generation.to_string()),
             delegation_revision: e.map(|e| e.delegation_revision.to_string()),
+            // §3.15.3 (ruling D7): key 19, present exactly when a receipt was accepted
+            desired_state_revision: b.last_desired_revision.map(|r| r.to_string()),
             credential_not_after: e
                 .and_then(|e| e.credential_not_after.checked_mul(1000))
                 .and_then(Rfc3339Millis::from_unix_millis),
@@ -1507,6 +1510,7 @@ pub(crate) async fn route<S: AsyncRead + Unpin>(
 
 pub(crate) mod delegation;
 pub(crate) mod dispatch;
+pub(crate) mod receipt;
 pub(crate) mod renew;
 
 #[cfg(test)]

@@ -553,7 +553,7 @@ pub struct AuditDetails {
     /// The member.
     #[prost(
         oneof = "audit_details::Details",
-        tags = "131073, 458754, 458755, 458758, 458759, 458760, 458761, 720897, 720898, 720899, 720900, 786433, 983041"
+        tags = "131073, 458754, 458755, 458758, 458759, 458760, 458761, 720897, 720898, 720899, 720900, 720915, 786433, 983041"
     )]
     pub details: Option<audit_details::Details>,
 }
@@ -597,6 +597,9 @@ pub mod audit_details {
         /// 0x000B0004 `con.delegation.updated` (SEAM-23; WP-D1-01 C3).
         #[prost(message, tag = "720900")]
         ConDelegationUpdated(super::ConDelegationUpdated),
+        /// 0x000B0013 `con.desired_state.accepted` (SEAM-23 §3.15.3; CT-CON-51).
+        #[prost(message, tag = "720915")]
+        ConDesiredStateAccepted(super::ConDesiredStateAccepted),
         /// 0x000C0001 `tel.audit.reserve_tier_changed` (SEAM-18).
         #[prost(message, tag = "786433")]
         TelAuditReserveTierChanged(super::TelAuditReserveTierChanged),
@@ -877,6 +880,29 @@ pub struct ConDelegationUpdated {
     /// At most 8 bytes, approval ∩ the key-12 ceiling, strictly ascending (key 11).
     #[prost(bytes = "vec", tag = "6")]
     pub effective_groups: Vec<u8>,
+}
+
+/// `ConDesiredStateAccepted` (SEAM-23 §3.15.3, INV-CON-51; nv-stx3's ruling D5): never key material.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ConDesiredStateAccepted {
+    /// 16 bytes, the `0x8021` `binding_id`.
+    #[prost(bytes = "vec", tag = "1")]
+    pub binding_id: Vec<u8>,
+    /// At least 1 (`0x8021` key 6).
+    #[prost(uint64, tag = "2")]
+    pub binding_generation: u64,
+    /// Key 19 before; 0 = none.
+    #[prost(uint64, tag = "3")]
+    pub from_revision: u64,
+    /// Above `from_revision`: key 19 after.
+    #[prost(uint64, tag = "4")]
+    pub to_revision: u64,
+    /// 32 bytes, SHA-256 of the `DeviceDesiredState` the receipt names.
+    #[prost(bytes = "vec", tag = "5")]
+    pub digest: Vec<u8>,
+    /// The receipt's COSE alg, -7 (ES256) (SEAM-23 INV-CON-48).
+    #[prost(int32, tag = "6")]
+    pub alg: i32,
 }
 
 /// `ConBindingRemoved` (SEAM-23 §3.5.1).

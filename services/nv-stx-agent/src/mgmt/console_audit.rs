@@ -15,11 +15,12 @@
 use aws_lc_rs::rand::SystemRandom;
 use nv_stx_telemetry::audit::kinds::{
     CON_BINDING_ACTIVATED, CON_BINDING_REMOVED, CON_BINDING_REQUESTED, CON_DELEGATION_UPDATED,
+    CON_DESIRED_STATE_ACCEPTED,
 };
 use nv_stx_telemetry::audit::proto::{
     self, AuditEvent, ConBindingActivated, ConBindingRemoved, ConBindingRequested,
-    ConDelegationUpdated, TelemetryScope, actor::Actor as ActorForm, audit_details::Details,
-    audit_outcome::Outcome, audit_source::Source, mode_stamp::Mode,
+    ConDelegationUpdated, ConDesiredStateAccepted, TelemetryScope, actor::Actor as ActorForm,
+    audit_details::Details, audit_outcome::Outcome, audit_source::Source, mode_stamp::Mode,
 };
 use nv_stx_telemetry::audit::{AuditCodecError, SCHEMA_VERSION, encode};
 use nv_stx_types::id::AuditEventId;
@@ -190,6 +191,22 @@ pub(crate) struct DelegationUpdated {
     pub(crate) effective: Vec<u8>,
 }
 
+/// What `con.desired_state.accepted` (0x000B0013) records of one accepted desired-state receipt (SEAM-23 §3.15.3;
+/// nv-stx3's ruling D5): the digest and alg (INV-CON-48), never key material or the state document.
+#[derive(Debug, Clone)]
+pub(crate) struct DesiredStateAccepted {
+    pub(crate) binding_id: [u8; 16],
+    pub(crate) binding_generation: u64,
+    /// Key 19 before; 0 = none.
+    pub(crate) from_revision: u64,
+    /// Key 19 after.
+    pub(crate) to_revision: u64,
+    /// SHA-256 of the `DeviceDesiredState` the receipt names.
+    pub(crate) digest: [u8; 32],
+    /// The receipt's COSE alg.
+    pub(crate) alg: i32,
+}
+
 /// A node-stream J1 event of the poller: the system agent as the actor (no session), action 10, the binding as the
 /// target, no request ID or idempotency digest.
 fn system_event(
@@ -341,6 +358,43 @@ pub(crate) fn delegation_updated_record(
     d: &DelegationUpdated,
 ) -> Result<(u16, u16, Vec<u8>), CoreAuditError> {
     to_record(|id| delegation_updated_event(id, node, occurred_unix_ns, d))
+}
+
+/// The `con.desired_state.accepted` event of `d`, unencoded (the system agent as the actor, action 10, the binding as
+/// the target, like `con.delegation.updated`).
+pub(crate) fn desired_state_accepted_event(
+    event_id: [u8; 16],
+    node: [u8; 16],
+    occurred_unix_ns: i64,
+    d: &DesiredStateAccepted,
+) -> AuditEvent {
+    system_event(
+        event_id,
+        node,
+        occurred_unix_ns,
+        CON_DESIRED_STATE_ACCEPTED,
+        d.binding_id,
+        Details::ConDesiredStateAccepted(ConDesiredStateAccepted {
+            binding_id: d.binding_id.to_vec(),
+            binding_generation: d.binding_generation,
+            from_revision: d.from_revision,
+            to_revision: d.to_revision,
+            digest: d.digest.to_vec(),
+            alg: d.alg,
+        }),
+    )
+}
+
+/// The journal record of `d`, under a fresh event ID.
+///
+/// # Errors
+/// [`CoreAuditError`].
+pub(crate) fn desired_state_accepted_record(
+    node: [u8; 16],
+    occurred_unix_ns: i64,
+    d: &DesiredStateAccepted,
+) -> Result<(u16, u16, Vec<u8>), CoreAuditError> {
+    to_record(|id| desired_state_accepted_event(id, node, occurred_unix_ns, d))
 }
 
 /// The journal record of `a`, under a fresh event ID.
@@ -507,6 +561,62 @@ mod tests {
         assert_eq!(
             encode(&removed_event(eid(43), node, T0 + 43, &removed())).unwrap(),
             vector("kind-con-binding-removed")
+        );
+    }
+
+    fn accepted() -> DesiredStateAccepted {
+        let mut digest = [0u8; 32];
+        for (i, b) in digest.iter_mut().enumerate() {
+            *b = u8::try_from(i).unwrap();
+        }
+        DesiredStateAccepted {
+            binding_id: id(*b"cb", 0x10),
+            binding_generation: 2,
+            from_revision: 0,
+            to_revision: 3,
+            digest,
+            alg: -7,
+        }
+    }
+
+    /// SEAM-23 §3.15.3 (ruling D5): the accepted-receipt event is byte-identical to the reference golden; DENY: the
+    /// codec refuses a revision that does not move up and an alg other than ES256; PRESERVE: the valid record decodes.
+    #[test]
+    fn the_desired_state_accepted_event_matches_the_reference_golden() {
+        const T0: i64 = 1_793_000_000_123_456_789;
+        let node = id(*b"nd", 1);
+        assert_eq!(
+            encode(&desired_state_accepted_event(
+                eid(48),
+                node,
+                T0 + 48,
+                &accepted()
+            ))
+            .unwrap(),
+            vector("kind-con-desired-state-accepted")
+        );
+        for bad in [
+            DesiredStateAccepted {
+                from_revision: 3,
+                ..accepted()
+            },
+            DesiredStateAccepted {
+                alg: -35,
+                ..accepted()
+            },
+        ] {
+            assert!(matches!(
+                desired_state_accepted_record(node, 5, &bad),
+                Err(CoreAuditError::Codec(_))
+            ));
+        }
+        assert!(
+            decode(
+                &desired_state_accepted_record(node, 5, &accepted())
+                    .unwrap()
+                    .2
+            )
+            .is_ok()
         );
     }
 

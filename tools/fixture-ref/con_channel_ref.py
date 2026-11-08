@@ -66,7 +66,12 @@ Lines:
 The §3.11 envelope and §3.6.1 renew vectors (S1.9 C2a) go to two sibling files, channel-envelope-con-v1.txt here and
 crates/nv-stx-identity/tests/vectors/con-renew-v1.txt; their rules are in the comment block above render_envelope.
 
-Run: python3 -I tools/fixture-ref/con_channel_ref.py [--print | --print-envelope | --print-renew | --check]
+The §3.15.3 desired-state receipt vectors (CT-CON-51, card half) go to desired-state-receipt-con-v1.txt here; their
+rules are in the comment block above render_receipt. Only that block imports `cryptography` (RFC 6979 deterministic
+ES256 with published test-only scalars, as dcbor_ref.py), so the other outputs stay standard library only.
+
+Run: python3 -I tools/fixture-ref/con_channel_ref.py [--print | --print-envelope | --print-renew | --print-receipt |
+     --check]
 """
 
 import hashlib
@@ -962,6 +967,158 @@ def render_renew() -> str:
     return "\n".join(lines) + "\n"
 
 
+# ---- the §3.15.3 desired-state receipt (CT-CON-51, card half; nv-stx3's rulings D1-D4, 9 November 2026)
+#
+# con.desired_state.put body (D1): {1: bstr COSE_Sign1 receipt, 2: bstr DeviceDesiredState}, the §3.9.3 body rules (key
+# 0 critical-checked, unlisted unknown keys ignored); both keys required. Key 2 is hashed only, never decoded.
+# Receipt payload (D2), strict: every key required, no other key (key 0 included) and nothing else is accepted:
+# {1 console_id bstr 16, 2 node_id bstr 16 (never all-zero), 3 binding_generation >= 1, 4 revision >= 1, 5 issued_at_ms
+# uint (informational, never checked), 6 digest bstr 32 = SHA-256(put key 2), 7 alg int (a COSE alg)}.
+# COSE (D3): the SEAM-02 §3.16b COSE_Sign1 profile, external_aad "nv-stx/con/desired-state/v1"; the protected alg must
+# be ES256 (-7), and so must payload key 7.
+# Classes: Malformed (not the profile: shape, tag, header label, unprotected entry, a DER or wrong-length signature, or a
+# payload that is not a strict receipt; the card answers ERR_MALFORMED_MESSAGE) and Signature (the signature under the
+# pinned key, the protected alg, the AAD, or payload key 7 != -7; the card answers ID_KEY_POSSESSION_FAILED). The
+# digest compare needs SHA-256, which the codec crate does not hold, so the `state` line pins the hash for the card.
+#
+# Lines (receipt file):
+#   key <spki hex>                                    the receipt key's P-256 SubjectPublicKeyInfo (published test scalar)
+#   state <state hex> <sha256 hex>
+#   accept <label> <expect> <payload hex> <sig_structure hex> <sig hex> <cose hex>
+#   refuse <label> <class> <ok tbs hex|-> <ok sig hex|-> <cose hex>
+#       ok tbs / ok sig: the one Sig_structure and r || s the receipt key signed while building the object ("-" when it
+#       signed none); a verifier that accepts exactly that pair stands in for the pinned key.
+#   put-accept <label> <receipt hex> <state hex> <crit> <body hex>
+#   put-ignore <label> <canonical hex> <hex>
+#   put-refuse <label> <class> <hex>                  class as the envelope file's (Malformed, UnknownCriticalKey, Rule)
+
+RECEIPT_OUT = os.path.join(ROOT, "crates", "nv-stx-console-proto", "tests", "vectors",
+                           "desired-state-receipt-con-v1.txt")
+RECEIPT_AAD = b"nv-stx/con/desired-state/v1"
+RECEIPT_SCALAR = 0x0DE51DED5747E0001        # published test-only scalars; never a real key
+STRANGER_SCALAR = 0x57A4E6E4000000002
+P384_SCALAR = 0x384000000000000003
+DS_STATE = enc({1: "nv-stx.device-desired-state.v1", 2: [{1: "pkg_a", 2: bytes(range(32))}], 3: 7})
+DS_DIGEST = hashlib.sha256(DS_STATE).digest()
+ES256, ES384 = -7, -35
+
+
+def receipt(over=None) -> dict:
+    return apply({1: CONSOLE, 2: NODE, 3: 3, 4: 7, 5: 1_793_000_000_123, 6: DS_DIGEST, 7: ES256}, over)
+
+
+def receipt_sign1(payload, scalar=RECEIPT_SCALAR, p384=False, prot=None, aad=RECEIPT_AAD, tamper=None):
+    """(cose bytes, (tbs, r || s) the receipt key signed or None). `payload` is a value, or Raw for verbatim bytes."""
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
+    curve, h, n = (ec.SECP384R1(), hashes.SHA384(), 48) if p384 else (ec.SECP256R1(), hashes.SHA256(), 32)
+    k = ec.derive_private_key(scalar, curve)
+    prot_b = enc(prot if prot is not None else {1: ES256})
+    payload_b = payload.b if isinstance(payload, Raw) else enc(payload)
+    tbs = enc(["Signature1", prot_b, aad, payload_b])
+    der = k.sign(tbs, ec.ECDSA(h, deterministic_signing=True))
+    r, s = decode_dss_signature(der)
+    raw = r.to_bytes(n, "big") + s.to_bytes(n, "big")
+    sig = {"der": der, "flip": raw[:-1] + bytes([raw[-1] ^ 1])}.get(tamper, raw)
+    unprotected = {4: b"kid"} if tamper == "unprotected" else {}
+    cose = enc([prot_b, unprotected, payload_b, sig])
+    if tamper == "tagged":
+        cose = bytes([0xD2]) + cose
+    if tamper == "trailing":
+        cose = cose + bytes(1)
+    honest = scalar == RECEIPT_SCALAR and not p384
+    return cose, ((tbs, raw) if honest else None)
+
+
+def receipt_spki() -> bytes:
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    pub = ec.derive_private_key(RECEIPT_SCALAR, ec.SECP256R1()).public_key()
+    return pub.public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+
+
+def receipt_expect(m: dict) -> str:
+    return (f"console={m[1].hex()};node={m[2].hex()};bg={m[3]};rev={m[4]};issued={m[5]};digest={m[6].hex()};"
+            f"alg={m[7]}")
+
+
+RECEIPT_ACCEPT = [
+    ("rev-7", receipt()),
+    ("rev-1-issued-0", receipt({4: 1, 5: 0})),
+    ("largest-values", receipt({3: U64_MAX, 4: U64_MAX, 5: U64_MAX})),
+]
+
+# (label, class, sign1 keyword arguments); payload defaults to receipt()
+RECEIPT_REFUSE = [
+    ("flipped-signature", "Signature", {"tamper": "flip"}),
+    ("stranger-key", "Signature", {"scalar": STRANGER_SCALAR}),
+    ("es384-header", "Signature", {"p384": True, "scalar": P384_SCALAR, "prot": {1: ES384}}),
+    ("payload-alg-es384", "Signature", {"payload": receipt({7: ES384})}),
+    ("payload-alg-plus-7", "Signature", {"payload": receipt({7: 7})}),
+    ("wrong-aad", "Signature", {"aad": b"nv-stx/con/redeem/v1"}),
+    ("empty-aad", "Signature", {"aad": b""}),
+    ("der-signature", "Malformed", {"tamper": "der"}),
+    ("tagged", "Malformed", {"tamper": "tagged"}),
+    ("trailing-byte", "Malformed", {"tamper": "trailing"}),
+    ("unprotected-entry", "Malformed", {"tamper": "unprotected"}),
+    ("protected-kid", "Malformed", {"prot": {1: ES256, 4: b"kid"}}),
+    ("protected-no-alg", "Malformed", {"prot": {3: "application/cbor"}}),
+    ("payload-unknown-key-8", "Malformed", {"payload": receipt({8: 1})}),
+    ("payload-key-0", "Malformed", {"payload": receipt({0: [1]})}),
+    ("payload-missing-6", "Malformed", {"payload": receipt({6: None})}),
+    ("payload-missing-7", "Malformed", {"payload": receipt({7: None})}),
+    ("payload-digest-31", "Malformed", {"payload": receipt({6: DS_DIGEST[:31]})}),
+    ("payload-revision-0", "Malformed", {"payload": receipt({4: 0})}),
+    ("payload-bg-0", "Malformed", {"payload": receipt({3: 0})}),
+    ("payload-console-zero", "Malformed", {"payload": receipt({1: bytes(16)})}),
+    ("payload-node-15-bytes", "Malformed", {"payload": receipt({2: NODE[:15]})}),
+    ("payload-issued-negative", "Malformed", {"payload": receipt({5: -1})}),
+    ("payload-alg-text", "Malformed", {"payload": receipt({7: "ES256"})}),
+    ("payload-not-a-map", "Malformed", {"payload": [1, 2]}),
+    ("payload-not-dcbor", "Malformed", {"payload": Raw(bytes([0xA1, 0x18, 0x01, 0x01]))}),
+]
+
+
+def put(over=None) -> dict:
+    return apply({1: receipt_sign1(receipt())[0], 2: DS_STATE}, over)
+
+
+def render_receipt() -> str:
+    lines = ["# SEAM-23 §3.15.3 con.desired_state.put body and desired-state receipt (CT-CON-51, card half; nv-stx3's "
+             "rulings D1-D4): generated by tools/fixture-ref/con_channel_ref.py --print-receipt (hand encoder; Python "
+             "cryptography, RFC 6979 deterministic ES256; published test-only scalars)"]
+    lines.append(f"key {receipt_spki().hex()}")
+    lines.append(f"state {DS_STATE.hex()} {DS_DIGEST.hex()}")
+    for label, m in RECEIPT_ACCEPT:
+        cose, honest = receipt_sign1(m)
+        assert honest is not None
+        tbs, sig = honest
+        lines.append(f"accept {label} {receipt_expect(m)} {enc(m).hex()} {tbs.hex()} {sig.hex()} {cose.hex()}")
+    for label, cls, kw in RECEIPT_REFUSE:
+        kw = dict(kw)
+        cose, honest = receipt_sign1(kw.pop("payload", receipt()), **kw)
+        ok_tbs, ok_sig = (hx(honest[0]), hx(honest[1])) if honest else ("-", "-")
+        lines.append(f"refuse {label} {cls} {ok_tbs} {ok_sig} {cose.hex()}")
+    for label, m in [("receipt-and-state", put()), ("critical-known-keys", put({0: [1, 2]})),
+                     ("empty-state", put({2: b""}))]:
+        lines.append(f"put-accept {label} {m[1].hex()} {hx(m[2])} {crit(m)} {enc(m).hex()}")
+    lines.append(f"put-ignore unknown-key-3 {enc(put()).hex()} {enc(put({3: 1})).hex()}")
+    for label, cls, raw in [
+        ("critical-unknown-3", "UnknownCriticalKey", enc(put({0: [3]}))),
+        ("missing-receipt", "Rule", enc(put({1: None}))),
+        ("missing-state", "Rule", enc(put({2: None}))),
+        ("receipt-not-bstr", "Rule", enc(put({1: "cose"}))),
+        ("state-not-bstr", "Rule", enc(put({2: [1]}))),
+        ("not-a-map", "Rule", enc([1, 2])),
+        ("trailing-byte", "Malformed", enc(put()) + bytes(1)),
+    ]:
+        lines.append(f"put-refuse {label} {cls} {raw.hex()}")
+    keys = [tuple(ln.split(" ")[:2]) for ln in lines[1:]]
+    assert len(set(keys)) == len(keys), "duplicate receipt vector label"
+    return "\n".join(lines) + "\n"
+
+
 def render() -> str:
     lines = ["# SEAM-23 §3.9 nvcc/1 frame header, stream placement, §3.10.3 feature sets and the §3.10.1 HELLO / "
              "§3.10.2 HELLO_ACK bodies: generated by tools/fixture-ref/con_channel_ref.py"]
@@ -1022,7 +1179,11 @@ def check_tomls() -> list:
 def main() -> int:
     text = render()
     outputs = [(OUT, text, "con channel vectors"), (ENVELOPE_OUT, render_envelope(), "con envelope vectors"),
-               (RENEW_OUT, render_renew(), "con renew vectors")]
+               (RENEW_OUT, render_renew(), "con renew vectors"),
+               (RECEIPT_OUT, render_receipt(), "con desired-state receipt vectors")]
+    if "--print-receipt" in sys.argv:
+        sys.stdout.write(outputs[3][1])
+        return 0
     if "--print-envelope" in sys.argv:
         sys.stdout.write(outputs[1][1])
         return 0

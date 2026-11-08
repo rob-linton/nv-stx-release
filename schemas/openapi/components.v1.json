@@ -805,6 +805,7 @@
           "console_role": { "type": "string", "enum": ["production", "pdk"] },
           "credential_generation": { "type": "string", "pattern": "^[1-9][0-9]*$" },
           "delegation_revision": { "type": "string", "pattern": "^[1-9][0-9]*$" },
+          "desired_state_revision": { "type": "string", "pattern": "^[1-9][0-9]*$", "description": "The last desired-state revision the card accepted (SEAM-23 §3.15.3, 0x8021 key 19); absent while it has accepted no receipt" },
           "credential_not_after": { "type": "string", "format": "date-time", "description": "The credential leaf's notAfter (the console's clock)" },
           "delegated_actions": {
             "type": "array",

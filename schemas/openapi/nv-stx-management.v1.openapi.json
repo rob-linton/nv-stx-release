@@ -226,6 +226,11 @@
             "type": "array"
           },
           "delegation_revision": { "pattern": "^[1-9][0-9]*$", "type": "string" },
+          "desired_state_revision": {
+            "description": "The last desired-state revision the card accepted (SEAM-23 §3.15.3, 0x8021 key 19); absent while it has accepted no receipt",
+            "pattern": "^[1-9][0-9]*$",
+            "type": "string"
+          },
           "enrollment": { "$ref": "#/components/schemas/EnrollmentView" },
           "state": {
             "enum": ["pending", "active", "transferring", "revoked", "removed"],

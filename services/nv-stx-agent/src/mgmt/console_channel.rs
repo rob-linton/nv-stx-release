@@ -82,6 +82,7 @@ use tokio_rustls::TlsConnector;
 
 use super::console::delegation::{ConsoleOp, SessionAuth, answered, refusal, update_delegation};
 use super::console::dispatch;
+use super::console::receipt::{accept_receipt, accepted as receipt_accepted};
 use super::console::renew::RenewStore;
 use super::console_contact::{self, CONNECT_TIMEOUT, Origin, REGISTERED_DEVICES_PATH};
 use super::listener::OsEntropy;
@@ -98,8 +99,11 @@ pub(crate) const OUTGOING_LIMIT: usize = 16 * 1024;
 const HEARTBEAT_MS: (u64, u64) = (10, 600_000);
 /// How long a closing session's last frame may take to leave.
 const FLUSH: Duration = Duration::from_secs(1);
-/// R-C3: the only feature the card implements in C1b.
-const SUPPORTED: FeatureSet = FeatureSet::EMPTY.with(feature::CHANNEL_CORE);
+/// R-C3: the features the card implements: `channel.core`, and since §3.15.3 (ruling D6) bit 5
+/// `channel.desired-state-receipt` (a bit is offered only once its handler exists; a later-stage bit is never a no-op).
+const SUPPORTED: FeatureSet = FeatureSet::EMPTY
+    .with(feature::CHANNEL_CORE)
+    .with(feature::CHANNEL_DESIRED_STATE_RECEIPT);
 
 /// The reconnect backoff (R-C7); tests inject short ones.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -425,6 +429,8 @@ pub(crate) struct ChannelTarget {
     pub(crate) delegated_actions: Vec<ActionGroup>,
     /// Key 21 (§3.12 check 3).
     pub(crate) revoked_credential_floor: Option<u64>,
+    /// Key 19: the last accepted desired-state revision, sent as HELLO key 24 (§3.15.3; ruling D6).
+    pub(crate) desired_state_revision: Option<u64>,
     /// Key 8.
     pub(crate) key_epoch: u64,
     /// Key 9: `[leaf, CA]` DER.
@@ -516,8 +522,9 @@ pub(crate) fn check_ack(ack: &HelloAck, t: &ChannelTarget) -> Result<(), ErrorCo
 }
 
 /// The card's HELLO (§3.10.1). Keys 12-20 report what C1b knows: production mode, development epoch 1, no loaded-core
-/// digest or capabilities digest yet (the slices that report them fill them).
-fn hello(t: &ChannelTarget) -> Hello {
+/// digest or capabilities digest yet (the slices that report them fill them). Key 24 is the binding's key 19, the last
+/// accepted desired-state revision (§3.15.3; ruling D6), absent while none was accepted.
+pub(crate) fn hello(t: &ChannelTarget) -> Hello {
     Hello {
         proto_minor: PROTO_MINOR,
         features_required: FeatureSet::EMPTY,
@@ -548,7 +555,7 @@ fn hello(t: &ChannelTarget) -> Hello {
         pending_operations: Vec::new(),
         resume: None,
         limits_offer: ChannelLimits::DEFAULT,
-        desired_state_revision_seen: None,
+        desired_state_revision_seen: t.desired_state_revision,
         critical_keys: Vec::new(),
     }
 }
@@ -1089,6 +1096,16 @@ impl Session {
                                         }
                                         Err(code) => refusal(req.request_id, code),
                                     },
+                                    Ok(ConsoleOp::DesiredStatePut(body)) => {
+                                        match accept_receipt(&renewal.store, tt.binding_id, &body) {
+                                            Ok(rev) => {
+                                                // ruling D6: durable now; the next HELLO reports it in key 24
+                                                tt.desired_state_revision = Some(rev);
+                                                receipt_accepted(req.request_id)
+                                            }
+                                            Err(code) => refusal(req.request_id, code),
+                                        }
+                                    }
                                     Ok(ConsoleOp::Unimplemented) => refusal(req.request_id, err::ERR_UNSUPPORTED),
                                     // WP-D1-02 E1: §3.12 step 10, the node route as the binding's console delegate
                                     Ok(ConsoleOp::Http(call)) => {
@@ -1177,6 +1194,7 @@ mod tests {
             delegation_revision: 1,
             delegated_actions: vec![ActionGroup::Observe],
             revoked_credential_floor: None,
+            desired_state_revision: None,
             key_epoch: 3,
             chain: Vec::new(),
             journal_high_seq: 9,
@@ -1322,13 +1340,24 @@ mod tests {
         assert_eq!(check_ack(&a, &t), Err(err::ERR_UNKNOWN_REQUIRED_CAPABILITY));
     }
 
-    /// The HELLO offers `channel.core` only, requires nothing, and carries the binding's identity and generations; it
-    /// encodes and decodes to itself.
+    /// The HELLO offers `channel.core` and `channel.desired-state-receipt` (bit 5, ruling D6) and no other bit, requires
+    /// nothing, carries the binding's identity and generations, and reports key 19 in key 24 (absent while none was
+    /// accepted); it encodes and decodes to itself.
     #[test]
     fn hello_offers_channel_core_and_carries_the_binding() {
         let t = target();
         let h = hello(&t);
         assert_eq!(h.features_supported, SUPPORTED);
+        assert_eq!(
+            h.features_supported,
+            FeatureSet::EMPTY
+                .with(feature::CHANNEL_CORE)
+                .with(feature::CHANNEL_DESIRED_STATE_RECEIPT)
+        );
+        assert_eq!(h.desired_state_revision_seen, None);
+        let mut seen = target();
+        seen.desired_state_revision = Some(3);
+        assert_eq!(hello(&seen).desired_state_revision_seen, Some(3));
         assert!(h.features_required.is_empty());
         assert_eq!(
             (h.node_id, h.binding_id, h.console_id),

@@ -25,17 +25,22 @@
 //!   encoding. Fields 8-12 (params, partial, origin, message ID, vendor) never cross the channel: the encoder refuses
 //!   a status carrying them and the decoder ignores those keys (R-C1). A status rides only with `http_status` ≥ 400.
 //! - `pop_sig` is 1-72 bytes (the longest DER ECDSA P-256 signature); the chain holds at least one non-empty bstr.
+//!
+//! The §3.15.3 desired-state receipt (CT-CON-51; nv-stx3's rulings D1-D4, 9 November 2026): the
+//! `con.desired_state.put` body [`DesiredStatePut`], the strict receipt payload [`DesiredStateReceipt`], and
+//! [`sign_receipt`] / [`verify_receipt`] over the SEAM-02 §3.16b COSE_Sign1 profile with [`DESIRED_STATE_AAD`]. The
+//! caller supplies the signature closures; this crate holds no key and does no hashing.
 
 use std::num::NonZeroU64;
 
 use nv_stx_dcbor::DValue;
 use nv_stx_errors::map::rpc::{ErrorStatus, WireReconcile};
-use nv_stx_types::id::{NodeId, OperationId, RequestId};
+use nv_stx_types::id::{ConsoleId, NodeId, OperationId, RequestId};
 
 use crate::action_groups::ActionGroup;
 use crate::cbor::{
-    BodyError, Res, array, body, bytes, decode_value, encode_body, field, fixed, id16, need,
-    nested_map, text, u, uint,
+    BodyError, MAX_BODY_CBOR, Res, array, body, bytes, decode_value, encode_body, field, fixed,
+    id16, need, nested_map, text, u, uint,
 };
 use crate::hello::{MAX_IDEMPOTENCY_KEY, MIN_IDEMPOTENCY_KEY};
 
@@ -1047,6 +1052,256 @@ impl DelegationAnswer {
             critical_keys: b.critical.clone(),
         })
     }
+}
+
+// ---- the desired-state receipt (§3.15.3, CT-CON-51; nv-stx3's rulings D1-D4, 9 November 2026)
+
+/// The `con.desired_state.put` body's highest key (ruling D1).
+const DESIRED_STATE_PUT_LAST: u64 = 2;
+/// The receipt payload's highest key (ruling D2).
+const RECEIPT_LAST: u64 = 7;
+/// Ruling D3: the receipt's COSE_Sign1 `external_aad`. It separates a receipt from a §3.7.2 transfer authorization
+/// signed by the same desired-state key, as `nv-stx/con/redeem/v1` separates the redeem proof.
+pub const DESIRED_STATE_AAD: &[u8] = b"nv-stx/con/desired-state/v1";
+/// Ruling D3: the one COSE `alg` of a receipt, ES256 (the pinned desired-state key is always P-256).
+pub const RECEIPT_ALG_ES256: i64 = -7;
+
+/// The `con.desired_state.put` request body (ruling D1): `{1: bstr COSE_Sign1 receipt, 2: bstr DeviceDesiredState}`.
+/// Key 2 is hashed by the card and never decoded or executed (INV-CON-51; OD-CON-10 (a)).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DesiredStatePut {
+    /// Key 1: the COSE_Sign1 receipt.
+    pub receipt: Vec<u8>,
+    /// Key 2: the desired-state document, opaque to the card.
+    pub state: Vec<u8>,
+    /// Key 0.
+    pub critical_keys: Vec<u64>,
+}
+
+/// A desired-state receipt's payload (ruling D2), `nvstx-dcbor-v1` and strict: every key required, no other key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DesiredStateReceipt {
+    /// Key 1: the console the receipt is for (the binding's key 5).
+    pub console_id: ConsoleId,
+    /// Key 2: the card the receipt is for.
+    pub node_id: NodeId,
+    /// Key 3: the binding generation (key 6).
+    pub binding_generation: NonZeroU64,
+    /// Key 4: strictly above the card's last accepted revision (key 19).
+    pub revision: NonZeroU64,
+    /// Key 5: the console's clock; informational, never checked (INV-CON-42).
+    pub issued_at_ms: u64,
+    /// Key 6: SHA-256 of the put body's key 2.
+    pub digest: [u8; 32],
+    /// Key 7: the COSE `alg` the console signed with; must be [`RECEIPT_ALG_ES256`].
+    pub alg: i64,
+}
+
+/// Why a receipt is refused. The card maps [`ReceiptError::Malformed`] to `ERR_MALFORMED_MESSAGE` and
+/// [`ReceiptError::Signature`] to `ID_KEY_POSSESSION_FAILED` (ruling D4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReceiptError {
+    /// Not the SEAM-02 §3.16b COSE_Sign1 profile (shape, tag, header label, unprotected entry, a DER or wrong-length
+    /// signature), or a payload that is not a strict receipt; the text names the rule.
+    Malformed(&'static str),
+    /// The signature under the pinned key, the protected `alg`, the AAD, or payload key 7: one uniform refusal.
+    Signature(&'static str),
+}
+
+impl ReceiptError {
+    /// The class name the golden vectors use.
+    pub fn class(&self) -> &'static str {
+        match self {
+            ReceiptError::Malformed(_) => "Malformed",
+            ReceiptError::Signature(_) => "Signature",
+        }
+    }
+}
+
+impl std::fmt::Display for ReceiptError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ReceiptError::Malformed(r) => write!(f, "desired-state receipt malformed: {r}"),
+            ReceiptError::Signature(r) => write!(f, "desired-state receipt refused: {r}"),
+        }
+    }
+}
+
+impl std::error::Error for ReceiptError {}
+
+impl DesiredStatePut {
+    /// Encode the body.
+    ///
+    /// # Errors
+    /// `UnknownCriticalKey`; `Malformed` above the 64 KiB body cap.
+    pub fn encode(&self) -> Result<Vec<u8>, BodyError> {
+        encode_body(
+            vec![(u(1), bytes(&self.receipt)), (u(2), bytes(&self.state))],
+            &self.critical_keys,
+            DESIRED_STATE_PUT_LAST,
+        )
+    }
+
+    /// Decode a `con.desired_state.put` body (§3.9.3 rules: key 0 checked, unlisted unknown keys ignored).
+    ///
+    /// # Errors
+    /// `Malformed`, `UnknownCriticalKey`, `Rule` (a missing key, a key that is not a bstr).
+    pub fn decode(bytes_in: &[u8]) -> Result<DesiredStatePut, BodyError> {
+        let v = decode_value(bytes_in)?;
+        // SEAM-23 INV-CON-41: a critical key the put body does not define is refused, never stripped
+        let b = body(
+            &v,
+            DESIRED_STATE_PUT_LAST,
+            "the desired-state put is not a map",
+        )?;
+        let bstr = |k: u64, missing: &'static str, wrong: &'static str| -> Res<Vec<u8>> {
+            match b.need(k, missing)? {
+                DValue::Bytes(x) => Ok(x.clone()),
+                _ => Err(BodyError::Rule(wrong)),
+            }
+        };
+        Ok(DesiredStatePut {
+            receipt: bstr(1, "key 1 receipt is missing", "key 1 receipt is not a bstr")?,
+            state: bstr(2, "key 2 state is missing", "key 2 state is not a bstr")?,
+            critical_keys: b.critical.clone(),
+        })
+    }
+}
+
+impl DesiredStateReceipt {
+    fn value(&self) -> DValue {
+        let alg = if self.alg < 0 {
+            DValue::Nint(self.alg.unsigned_abs().saturating_sub(1))
+        } else {
+            DValue::Uint(self.alg.unsigned_abs())
+        };
+        DValue::Map(vec![
+            (u(1), bytes(self.console_id.as_bytes())),
+            (u(2), bytes(self.node_id.as_bytes())),
+            (u(3), u(self.binding_generation.get())),
+            (u(4), u(self.revision.get())),
+            (u(5), u(self.issued_at_ms)),
+            (u(6), bytes(&self.digest)),
+            (u(7), alg),
+        ])
+    }
+
+    /// The payload's canonical `nvstx-dcbor-v1` bytes.
+    ///
+    /// # Errors
+    /// `Malformed` if the encoder refuses (it never does for a receipt).
+    pub fn encode(&self) -> Result<Vec<u8>, BodyError> {
+        nv_stx_dcbor::encode(&self.value()).map_err(BodyError::Malformed)
+    }
+
+    /// Read a decoded payload (ruling D2): exactly keys 1-7, each of its type; anything else is refused.
+    fn from_value(v: &DValue) -> Result<DesiredStateReceipt, ReceiptError> {
+        let m = ReceiptError::Malformed;
+        let DValue::Map(entries) = v else {
+            return Err(m("the payload is not a map"));
+        };
+        // SEAM-23 INV-CON-51: strict, so a receipt has one meaning; an unknown key (key 0 included) is refused
+        if entries.len() != usize::try_from(RECEIPT_LAST).unwrap_or(usize::MAX)
+            || entries
+                .iter()
+                .any(|(k, _)| !matches!(k, DValue::Uint(n) if (1..=RECEIPT_LAST).contains(n)))
+        {
+            return Err(m("the payload is not exactly keys 1-7"));
+        }
+        let get = |k: u64| field(entries, k).ok_or(m("a payload key is missing"));
+        let id = |k: u64, what: &'static str| id16(get(k)?, what).map_err(|_| m(what));
+        let nz = |k: u64, what: &'static str| -> Result<NonZeroU64, ReceiptError> {
+            nonzero(get(k)?, what).map_err(|_| m(what))
+        };
+        let console = id(1, "key 1 console_id is not a 16-byte ID")?;
+        let node = id(2, "key 2 node_id is not a 16-byte ID")?;
+        let alg = match get(7)? {
+            DValue::Uint(n) => i64::try_from(*n).ok(),
+            DValue::Nint(n) => i64::try_from(*n)
+                .ok()
+                .and_then(|n| n.checked_neg())
+                .and_then(|n| n.checked_sub(1)),
+            _ => None,
+        }
+        .ok_or(m("key 7 alg is not an int"))?;
+        Ok(DesiredStateReceipt {
+            console_id: ConsoleId::from_bytes(console).map_err(|_| m("key 1 console_id"))?,
+            node_id: NodeId::from_bytes(node).map_err(|_| m("key 2 node_id"))?,
+            binding_generation: nz(3, "key 3 binding_generation is not a uint >= 1")?,
+            revision: nz(4, "key 4 revision is not a uint >= 1")?,
+            issued_at_ms: uint(get(5)?, "").map_err(|_| m("key 5 issued_at_ms is not a uint"))?,
+            digest: fixed::<32>(get(6)?, "")
+                .map_err(|_| m("key 6 digest is not a 32-byte bstr"))?,
+            alg,
+        })
+    }
+
+    /// Decode a payload's bytes strictly (the console's own check, and the tests'; the card reads a payload only
+    /// through [`verify_receipt`], after its signature).
+    ///
+    /// # Errors
+    /// [`ReceiptError::Malformed`].
+    pub fn decode(bytes_in: &[u8]) -> Result<DesiredStateReceipt, ReceiptError> {
+        let v =
+            decode_value(bytes_in).map_err(|_| ReceiptError::Malformed("not nvstx-dcbor-v1"))?;
+        DesiredStateReceipt::from_value(&v)
+    }
+}
+
+/// Sign `r` as an untagged ES256 COSE_Sign1 with the [`DESIRED_STATE_AAD`] (the console's side; the card's tests forge
+/// receipts with it). `sign` receives the Sig_structure and returns the 64-byte `r || s`; this crate holds no key.
+///
+/// # Errors
+/// [`ReceiptError::Signature`] for a payload `alg` other than ES256 or a failed or wrong-length signer;
+/// [`ReceiptError::Malformed`] if the structure cannot be built.
+pub fn sign_receipt(
+    r: &DesiredStateReceipt,
+    sign: impl FnOnce(&[u8]) -> Option<Vec<u8>>,
+) -> Result<Vec<u8>, ReceiptError> {
+    use nv_stx_dcbor::cose::{CoseAlg, Sign1Error, Sign1Header, sign1};
+    if r.alg != RECEIPT_ALG_ES256 {
+        return Err(ReceiptError::Signature("payload alg is not ES256"));
+    }
+    sign1(
+        &Sign1Header::new(CoseAlg::Es256),
+        &r.value(),
+        DESIRED_STATE_AAD,
+        sign,
+    )
+    .map_err(|e| match e {
+        Sign1Error::SignerFailed | Sign1Error::SignatureLength => {
+            ReceiptError::Signature("the signer failed")
+        }
+        _ => ReceiptError::Malformed("the COSE_Sign1 cannot be built"),
+    })
+}
+
+/// Verify a receipt (rulings D2-D4): the SEAM-02 §3.16b profile under [`DESIRED_STATE_AAD`], protected `alg` ES256,
+/// `verify(sig_structure, r_s)` under the caller's pinned key, then the strict payload with key 7 = ES256. The digest
+/// and the binding checks are the caller's (this crate does no hashing).
+///
+/// # Errors
+/// [`ReceiptError`], the first failure in that order.
+pub fn verify_receipt(
+    cose: &[u8],
+    verify: impl FnOnce(&[u8], &[u8]) -> bool,
+) -> Result<DesiredStateReceipt, ReceiptError> {
+    use nv_stx_dcbor::cose::{CoseAlg, Sign1Error, verify1};
+    // SEAM-23 INV-CON-51: only the pinned desired-state key's ES256 signature over this domain is a receipt
+    let v = verify1(cose, MAX_BODY_CBOR, DESIRED_STATE_AAD, |h, tbs, sig| {
+        h.alg == CoseAlg::Es256 && verify(tbs, sig)
+    })
+    .map_err(|e| match e {
+        Sign1Error::BadSignature => ReceiptError::Signature("the signature does not verify"),
+        Sign1Error::Payload(_) => ReceiptError::Malformed("the payload is not nvstx-dcbor-v1"),
+        _ => ReceiptError::Malformed("not a profile COSE_Sign1"),
+    })?;
+    let r = DesiredStateReceipt::from_value(&v.payload)?;
+    // SEAM-23 INV-CON-48: the alg the console names is the one that verified
+    if r.alg != RECEIPT_ALG_ES256 {
+        return Err(ReceiptError::Signature("payload alg is not ES256"));
+    }
+    Ok(r)
 }
 
 // ---- renew bodies (RN-3)

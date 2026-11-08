@@ -311,6 +311,7 @@ const DETAILS: Shape = Shape {
         (kinds::CON_BINDING_ACTIVATED, &LEAF),
         (kinds::CON_BINDING_REMOVED, &LEAF),
         (kinds::CON_DELEGATION_UPDATED, &LEAF),
+        (kinds::CON_DESIRED_STATE_ACCEPTED, &LEAF),
         (kinds::TEL_AUDIT_RESERVE_TIER_CHANGED, &LEAF),
         (kinds::RPC_REQUEST_REJECTED, &LEAF),
     ],
@@ -376,6 +377,7 @@ fn member_number(d: &Details) -> u32 {
         Details::ConBindingActivated(_) => kinds::CON_BINDING_ACTIVATED,
         Details::ConBindingRemoved(_) => kinds::CON_BINDING_REMOVED,
         Details::ConDelegationUpdated(_) => kinds::CON_DELEGATION_UPDATED,
+        Details::ConDesiredStateAccepted(_) => kinds::CON_DESIRED_STATE_ACCEPTED,
         Details::TelAuditReserveTierChanged(_) => kinds::TEL_AUDIT_RESERVE_TIER_CHANGED,
         Details::RpcRequestRejected(_) => kinds::RPC_REQUEST_REJECTED,
     }
@@ -833,6 +835,14 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
                 "details.approval_groups",
             )?;
             ensure(groups(&c.effective_groups), "details.effective_groups")
+        }
+        Details::ConDesiredStateAccepted(c) => {
+            ensure(id16(&c.binding_id), "details.binding_id")?;
+            ensure(c.binding_generation >= 1, "details.binding_generation")?;
+            ensure(c.to_revision > c.from_revision, "details.to_revision")?;
+            ensure(c.digest.len() == 32, "details.digest")?;
+            // SEAM-23 INV-CON-48: the recorded alg is the one a receipt may carry, ES256
+            ensure(c.alg == -7, "details.alg")
         }
         Details::TelAuditReserveTierChanged(t) => {
             let tier = |v: i32| {

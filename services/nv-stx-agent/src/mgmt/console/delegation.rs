@@ -25,8 +25,8 @@
 //!
 //!   A node route that passes is dispatched by [`super::dispatch`] (step 10) as the binding's console delegate.
 //!
-//!   Check 8 (group `dev`) has no op here. `con.desired_state.put` and `con.transfer.offer` pass the checks and are
-//!   answered `ERR_UNSUPPORTED`: their handlers are later work.
+//!   Check 8 (group `dev`) has no op here. `con.desired_state.put` passes the checks with its inline body to
+//!   [`super::receipt`] (§3.15.3); `con.transfer.offer` passes them and is answered `ERR_UNSUPPORTED` (later work).
 //! - **`con.delegation.update`** ([`update_delegation`], under the journal lock, the binding re-read): `proposed` =
 //!   current + 1 journals the `0x8021` update (key 11 = approval ∩ the key-12 ceiling, key 13 = proposed, every other
 //!   key kept) and the `con.delegation.updated` audit record in ONE batch (R-C3-8; no audit record, nothing journalled);
@@ -46,7 +46,8 @@ use nv_stx_console_proto::binding::{
 };
 use nv_stx_console_proto::envelope::{
     AllowedHeader, BodyDescriptor, ChannelOp, ChannelRequest, ChannelResponse,
-    DELEGATION_UPDATE_OP, DelegationAnswer, DelegationUpdate, HttpMethod, console_op_group,
+    DELEGATION_UPDATE_OP, DESIRED_STATE_PUT_OP, DelegationAnswer, DelegationUpdate, HttpMethod,
+    console_op_group,
 };
 use nv_stx_errors::map::problem::http_status_for;
 use nv_stx_errors::map::rpc::ErrorStatus;
@@ -70,6 +71,8 @@ pub(crate) const SEEN_REQUEST_IDS: usize = 4096;
 pub(crate) enum ConsoleOp {
     /// `con.delegation.update` with its decoded body.
     DelegationUpdate(DelegationUpdate),
+    /// `con.desired_state.put` with its inline body, verified by [`super::receipt::accept_receipt`] (§3.15.3).
+    DesiredStatePut(Vec<u8>),
     /// A §3.13 operation this card has no handler for yet (`ERR_UNSUPPORTED`).
     Unimplemented,
     /// A channel-delegable node route (WP-D1-02 E1), dispatched by [`super::dispatch::http`].
@@ -269,12 +272,15 @@ impl SessionAuth {
         if req.operation_key.is_none() {
             return Err(err::ERR_IDEMPOTENCY_KEY_REQUIRED);
         }
-        if name != DELEGATION_UPDATE_OP {
+        if name != DELEGATION_UPDATE_OP && name != DESIRED_STATE_PUT_OP {
             return Ok(ConsoleOp::Unimplemented);
         }
         let BodyDescriptor::Inline(body) = &req.body else {
             return Err(err::ERR_MALFORMED_MESSAGE);
         };
+        if name == DESIRED_STATE_PUT_OP {
+            return Ok(ConsoleOp::DesiredStatePut(body.clone()));
+        }
         DelegationUpdate::decode(body)
             .map(ConsoleOp::DelegationUpdate)
             .map_err(|_| err::ERR_MALFORMED_MESSAGE)

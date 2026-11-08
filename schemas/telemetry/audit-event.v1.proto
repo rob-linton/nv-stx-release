@@ -297,6 +297,7 @@ message AuditDetails {
     ConBindingActivated con_binding_activated = 720898;               // 0x000B0002, SEAM-23
     ConBindingRemoved con_binding_removed = 720899;                   // 0x000B0003, SEAM-23
     ConDelegationUpdated con_delegation_updated = 720900;             // 0x000B0004, SEAM-23
+    ConDesiredStateAccepted con_desired_state_accepted = 720915;      // 0x000B0013, SEAM-23
     TelAuditReserveTierChanged tel_audit_reserve_tier_changed = 786433; // 0x000C0001, SEAM-18
     RpcRequestRejected rpc_request_rejected = 983041;                 // 0x000F0001, SEAM-08 (0.15)
   }
@@ -430,6 +431,18 @@ message ConDelegationUpdated {
   bytes approval_groups = 5;                    // 1-8 B, the console's approval set, one byte per SEAM-23 §3.5.3 code,
                                                 // strictly ascending
   bytes effective_groups = 6;                   // 0-8 B, approval ∩ the key-12 ceiling, strictly ascending (key 11)
+}
+
+// con.desired_state.accepted: the card accepted a console's signed desired-state receipt, journalling 0x8021 key 19 in
+// the same batch (SEAM-23 §3.15.3, INV-CON-51; nv-stx3's ruling D5). The digest lives here because 0x8021 has no key
+// for it; the alg is the COSE alg that verified (INV-CON-48). Never key material.
+message ConDesiredStateAccepted {
+  bytes binding_id = 1;                         // 16 B, the 0x8021 binding_id (cb)
+  uint64 binding_generation = 2;                // >= 1 (0x8021 key 6)
+  uint64 from_revision = 3;                     // key 19 before; 0 = none
+  uint64 to_revision = 4;                       // > from_revision, key 19 after
+  bytes digest = 5;                             // 32 B, SHA-256 of the DeviceDesiredState the receipt names
+  int32 alg = 6;                                // -7 (ES256), the receipt's COSE alg
 }
 
 // --- SEAM-18 members ---

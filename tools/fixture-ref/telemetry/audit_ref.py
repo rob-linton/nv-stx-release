@@ -250,6 +250,10 @@ def decode(msg, b):
                 val = val != 0
             elif ftype == "int64" and val >= 1 << 63:
                 val -= 1 << 64
+            elif ftype == "int32":
+                val &= 0xFFFFFFFF  # prost truncates the varint to 32 bits; a negative int32 is written in 10 bytes
+                if val >= 1 << 31:
+                    val -= 1 << 32
             elif ftype in ("uint32",) or fk == "enum":
                 val &= 0xFFFFFFFF
                 if fk == "enum" and val >= 1 << 31:
@@ -537,6 +541,12 @@ def validate_member(name, m):
         appr = m.get("approval_groups", b"")
         need(len(appr) >= 1 and grp(appr), "details.approval_groups")
         need(grp(m.get("effective_groups", b"")), "details.effective_groups")
+    elif name == "con_desired_state_accepted":
+        need(id16(m.get("binding_id", b"")), "details.binding_id")
+        need(m.get("binding_generation", 0) >= 1, "details.binding_generation")
+        need(m.get("to_revision", 0) > m.get("from_revision", 0), "details.to_revision")
+        need(len(m.get("digest", b"")) == 32, "details.digest")
+        need(m.get("alg", 0) == -7, "details.alg")
     elif name == "rpc_request_rejected":
         need(m.get("reason", 0) in range(1, 6), "details.reason")
         peer = m.get("peer_node_id", b"")
@@ -664,6 +674,8 @@ CON_CLAIM = bytes.fromhex("6e630000000000000000000000000011")
 K_CON_ACTIVATED, K_CON_REMOVED = 0x000B0002, 0x000B0003
 # WP-D1-01 C3: the card's con.delegation.update record
 K_CON_DELEGATION_UPDATED = 0x000B0004
+# SEAM-23 §3.15.3: the card's accepted desired-state receipt record (owner addendum: 0x000B0013)
+K_CON_DESIRED_STATE_ACCEPTED = 0x000B0013
 CON_CONSOLE = bytes.fromhex("400000000000000000000000000000c0")
 # WP-M0-10 / CT-KMS-15: kms.downgrade.rejected, the first kms row (SEAM-22 §3.16 post-handshake check); action 1 = the
 # transport handshake (provisional: SEAM-22 has no action-code table yet)
@@ -928,6 +940,16 @@ def goldens():
         "binding_id": CON_BINDING, "binding_generation": 2, "from_revision": 1, "to_revision": 2,
         "approval_groups": bytes([1, 7]), "effective_groups": bytes([1])}}
     g["kind-con-delegation-updated"] = ev
+    # SEAM-23 §3.15.3 (ruling D5; owner addendum: 0x000B0013): the card accepted a signed desired-state receipt (the
+    # system agent, action 10, the binding as the target); key 19 moves from none (0) to 3, with the digest and alg
+    ev = base(48, K_CON_DESIRED_STATE_ACCEPTED)
+    ev.update(source=agent, actor={"system": {"service": "agent"}}, action=CONSOLE_BINDINGS_CREATE, request_id=b"",
+              claim_class=3,
+              target={"scope": dict(NODE_SCOPE), "resource_kind": "console_binding", "resource_id": CON_BINDING})
+    ev["details"] = {"con_desired_state_accepted": {
+        "binding_id": CON_BINDING, "binding_generation": 2, "from_revision": 0, "to_revision": 3,
+        "digest": bytes(range(32)), "alg": -7}}
+    g["kind-con-desired-state-accepted"] = ev
     # WP-M0-10 / CT-KMS-15: the KMS server refused a handshake below its profile (an X25519-only client, a TLS 1.2
     # ClientHello, or a post-handshake ID_PROFILE_DOWNGRADE). The K1 stream at system scope (no namespace is known
     # before HELLO), the KMS service as a system actor and as the live source, action 1 = the transport handshake, no
@@ -1173,6 +1195,16 @@ def refusals(g):
            lambda e: e["details"]["io_object_published"].update(public_version_id="v" * 28))
     mutate("refuse-published-no-details", "kind-io-object-published", "Missing(details)",
            lambda e: e.pop("details"))
+    # SEAM-23 §3.15.3 (ruling D5): an accepted receipt moves key 19 up, names a 32-byte digest and the ES256 alg
+    dsa = "kind-con-desired-state-accepted"
+    mutate("refuse-desired-state-same-revision", dsa, "Invalid(details.to_revision)",
+           lambda e: e["details"]["con_desired_state_accepted"].update(from_revision=3, to_revision=3))
+    mutate("refuse-desired-state-digest-short", dsa, "Invalid(details.digest)",
+           lambda e: e["details"]["con_desired_state_accepted"].update(digest=bytes(range(31))))
+    mutate("refuse-desired-state-alg-es384", dsa, "Invalid(details.alg)",
+           lambda e: e["details"]["con_desired_state_accepted"].update(alg=-35))
+    mutate("refuse-desired-state-generation-zero", dsa, "Invalid(details.binding_generation)",
+           lambda e: e["details"]["con_desired_state_accepted"].update(binding_generation=0))
     good = encode("AuditEvent", g["kind-claim-renewed"])
     out.append(("refuse-malformed-truncated", "kind-claim-renewed", "Malformed", good[:-1]))
     # an undefined field whose key is above u32::MAX (number 2**29, wire 0), and one whose varint value overflows 64
