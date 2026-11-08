@@ -1560,6 +1560,143 @@ fn the_named_residual_denied_heads_spend_the_budget() {
     assert_eq!(keys(&rest), ["zz"]);
 }
 
+/// Every page of `pages` answers the same count, `exact` and facets as its first page, and the pages hold `hits` hits
+/// in all.
+fn same_count_and_facets_on_every_page(pages: &[Seen], hits: usize, what: &str) {
+    assert!(pages.len() >= 3, "{what}: a walk of at least three pages");
+    assert_eq!(
+        pages.iter().map(|p| p.0.len()).sum::<usize>(),
+        hits,
+        "{what}"
+    );
+    let (_, _, count, facets) = &pages[0];
+    assert!(
+        count.is_some() && !facets.is_empty(),
+        "{what}: count and facets asked for"
+    );
+    for (n, p) in pages.iter().enumerate() {
+        assert_eq!((&p.2, &p.3), (count, facets), "{what}: page {}", n + 1);
+    }
+}
+
+/// The bed run's bug (XO ruling, 9 November 2026): a later page's count and facets covered only the hits from its
+/// cursor on (9, then 6, then 3). They cover the whole query on every page, the cursor moving only the hits: for the
+/// prefix search, the content-type index and the size range, for the owner (ALLOW, every object) and the reader (DENY
+/// under `secret/`: the whole query's readable hits only, on every page).
+#[test]
+fn count_and_facets_cover_the_whole_query_on_every_page() {
+    let fx = policy_fixture();
+    let f = policy_adapter(&fx, true);
+    let ct = &["content_type"][..];
+    // (i) the prefix search: the owner's 7 objects in pages of 2, the reader's 4 in pages of 1
+    let owner = walk(&f, OWNER, 2, true, ct);
+    same_count_and_facets_on_every_page(&owner, 7, "prefix, owner");
+    // the oracle: one page holding the whole query
+    let whole = page(
+        &f,
+        &search_request(OWNER, a(), "photos", "", 1000, None, true, ct),
+    );
+    assert!(whole.next.is_none());
+    assert_eq!(count_of(&whole), (7, true));
+    assert_eq!(
+        facet_of(&whole),
+        (
+            pairs(&[
+                ("image/jpeg", 3),
+                ("application/x-secret", 2),
+                ("text/plain", 2)
+            ]),
+            true
+        )
+    );
+    assert_eq!((&owner[0].2, &owner[0].3), (&whole.count, &whole.facets));
+    let reader = walk(&f, READER, 1, true, ct);
+    same_count_and_facets_on_every_page(&reader, 4, "prefix, reader");
+    assert_eq!(
+        reader[0].2,
+        Some(CountResult {
+            value: 4,
+            exact: true
+        })
+    );
+    // the count alone and the facet alone follow the same rule
+    for (want_count, facets) in [(true, &[][..]), (false, ct)] {
+        let pages = walk(&f, OWNER, 3, want_count, facets);
+        assert_eq!(pages.len(), 3);
+        for p in &pages {
+            assert_eq!((&p.2, &p.3), (&pages[0].2, &pages[0].3));
+        }
+    }
+    // (ii) the content-type index: the owner's 3 image/jpeg entries in pages of 1
+    let fi = policy_indexed_adapter(&fx, true);
+    let jpeg = walk_indexed(&fi, OWNER, "image/jpeg", 1, true, ct);
+    same_count_and_facets_on_every_page(&jpeg, 3, "content_type, owner");
+    assert_eq!(
+        jpeg[0].2,
+        Some(CountResult {
+            value: 3,
+            exact: true
+        })
+    );
+    // (ii) the size range 50..=1000: the owner's 6 entries in pages of 2, the reader's 3 in pages of 1
+    let fs = size_adapter(&fx, true);
+    let sized = walk_size(&fs, OWNER, (50, 1_000), 2, ct);
+    same_count_and_facets_on_every_page(&sized, 6, "size, owner");
+    assert_eq!(
+        sized[0].2,
+        Some(CountResult {
+            value: 6,
+            exact: true
+        })
+    );
+    let sized_reader = walk_size(&fs, READER, (50, 1_000), 1, ct);
+    same_count_and_facets_on_every_page(&sized_reader, 3, "size, reader");
+    assert_eq!(
+        sized_reader[0].2,
+        Some(CountResult {
+            value: 3,
+            exact: true
+        })
+    );
+}
+
+/// The budget covers the range before the cursor too: with three examined heads for four objects, no page of the walk
+/// answers an exact count or facet, the last page included (it used to count its one hit from the cursor, exact); the
+/// walk still returns every hit once, each page making progress.
+#[test]
+fn a_later_page_whose_count_runs_out_of_budget_is_not_exact() {
+    let fx = policy_fixture();
+    let ct = &["content_type"][..];
+    let f = policy_adapter(&fx, false).with_search_scan_budget(3);
+    let pages = walk(&f, OWNER, 1, true, ct);
+    assert_eq!(pages.len(), 4);
+    assert_eq!(pages.iter().map(|p| p.0.len()).sum::<usize>(), 4);
+    for (n, p) in pages.iter().enumerate() {
+        let c = p.2.unwrap();
+        assert!(!c.exact, "page {}: {c:?}", n + 1);
+        assert!(!p.3[0].exact, "page {}", n + 1);
+    }
+    // the same index scan rule: a size range of four entries under a budget of three
+    let fs = policy_adapter_over(&fx, size_store(false, Some(IndexState::Ready)))
+        .with_search_scan_budget(3);
+    let sized = walk_size(&fs, OWNER, (0, u64::MAX), 1, ct);
+    assert_eq!(sized.iter().map(|p| p.0.len()).sum::<usize>(), 4);
+    assert!(sized.len() >= 3);
+    for (n, p) in sized.iter().enumerate() {
+        assert!(!p.2.unwrap().exact, "size page {}", n + 1);
+        assert!(!p.3[0].exact, "size page {}", n + 1);
+    }
+    // ALLOW control: inside the budget every page of the same walk is exact
+    let roomy = policy_adapter(&fx, false);
+    let exact = CountResult {
+        value: 4,
+        exact: true,
+    };
+    let pages = walk(&roomy, OWNER, 1, true, ct);
+    assert_eq!(pages.len(), 4);
+    assert!(pages.iter().all(|p| p.2 == Some(exact) && p.3[0].exact));
+}
+
 #[test]
 fn an_unknown_facet_field_is_refused_before_any_read() {
     let fx = fixture();
