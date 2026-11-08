@@ -10,8 +10,8 @@
 //!   (SEAM-17 INV-MGT-37). It travels only in the request body.
 //! - One `Idempotency-Key` per invocation: `ik_` + 26 Crockford base32 characters of 16 random bytes (SEAM-20 §3.16).
 //! - The agent decides who may claim from the socket's peer uid; the CLI asserts nothing about itself.
-//! - The response's tokens are not stored or printed: the token store arrives with `login` (S1.5 PR-3). The CLI prints
-//!   the administrator's account ID and the restricted session's ID and expiry.
+//! - The response's tokens are not stored or printed: `nv-stxctl login` (WP-D1-14 task 2) stores a session's token.
+//!   The CLI prints the administrator's account ID and the restricted session's ID and expiry.
 //! - Exit codes (SEAM-20 §3.26): 0 for 201; a problem exits by its kind and effect; no connection is 13; usage and an
 //!   unreadable password are 2.
 

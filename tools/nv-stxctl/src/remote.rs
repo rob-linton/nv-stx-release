@@ -22,7 +22,10 @@
 //!   complete, then wait for the verification;
 //! - `plugins uploads show <upload_id>` and `plugins uploads delete <upload_id>`;
 //! - `console bindings show <binding_id>` (S1.9 slice 3): the card's console binding,
-//!   `GET /v1/system/console-bindings/{binding_id}` (SEAM-17 §3.17.2's interim view; node administrators only).
+//!   `GET /v1/system/console-bindings/{binding_id}` (SEAM-17 §3.17.2's interim view; node administrators only);
+//! - `login --username <name> --password-file <path>` and `logout` (WP-D1-14 task 2, [`login`]): `POST
+//!   /v1/auth/sessions` writes the access token to the token file (0600, atomic), and `DELETE
+//!   /v1/auth/sessions/current` ends the session, after which the token file is removed whatever the answer.
 //!
 //! - A profile (S1.6 task 7, [`crate::profile`]) supplies `--endpoint`, `--ca-file`, `--output` and the token file;
 //!   each explicit flag overrides the profile's value ([`parse_argv_with`]'s [`Fallback`]).
@@ -46,6 +49,8 @@
 //!   unrecognisable response is 1.
 
 mod upload;
+
+mod login;
 
 use std::io::{self, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
@@ -110,6 +115,8 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      console authorizations list [--user-code <code>]   (--authority console)\n          \
      console authorizations approve <user_code> --fingerprint nvfp1:... [--actions <a,b>] [--reason <text>]   (--authority console)\n          \
      console authorizations deny <user_code> [--reason <text>]   (--authority console)\n          \
+     login --username <name> --password-file <path>   (a 0600 file you own; no --password, no prompt yet)\n          \
+     logout\n          \
      profile list\n          \
      profile show [<name>]";
 /// The operations collection (SEAM-17 §3.4; S6-R17).
@@ -166,6 +173,8 @@ pub(crate) const CLI_CALLS: &[(&str, &str)] = &[
         "system.plugin_packages.uploads.delete",
     ),
     ("console bindings show", "system.console_bindings.get"),
+    ("login", "auth.sessions.create"),
+    ("logout", "auth.sessions.delete_current"),
 ];
 // coverage:cli-calls:end
 /// Exit 2: usage or request invalid.
@@ -253,6 +262,14 @@ pub(crate) enum Command {
     OperationsList,
     /// `operations show <op_id>` (S6-R17): `GET /v1/operations/{op_id}`.
     OperationShow(String),
+    /// `login --username <name> --password-file <path>` (WP-D1-14 task 2, [`login`]): `POST /v1/auth/sessions`; the
+    /// access token goes to the token file.
+    Login {
+        username: String,
+        password_file: PathBuf,
+    },
+    /// `logout` (WP-D1-14 task 2, [`login`]): `DELETE /v1/auth/sessions/current`, then the token file is removed.
+    Logout,
 }
 
 impl Command {
@@ -612,6 +629,8 @@ pub(crate) fn get_target(c: &Command) -> Option<String> {
         | Command::UploadShow(_)
         | Command::UploadDelete(_)
         | Command::Search(_)
+        | Command::Login { .. }
+        | Command::Logout
         | Command::TrustUpdate { .. } => None,
     }
 }
@@ -741,6 +760,8 @@ pub(crate) fn parse_argv(argv: &[&str]) -> Result<Remote, String> {
 /// A usage message.
 pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, String> {
     let (mut endpoint, mut ca_file, mut token_file, mut resume) = (None, None, None, None);
+    // WP-D1-14 task 2: `login`'s own options
+    let (mut username, mut password_file) = (None, None);
     let mut output_flag = None;
     // S6-R26: `trust update`'s own options
     let (mut file, mut if_match, mut key) = (None, None, None);
@@ -757,6 +778,19 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
             "--ca-file" => &mut ca_file,
             "--token-file" => &mut token_file,
             "--resume" => &mut resume,
+            "--username" => &mut username,
+            "--password-file" => &mut password_file,
+            // SEAM-17 INV-MGT-37: no flag carries a secret, and a refused option never echoes its value
+            "--password" => return Err(login::PASSWORD_ARGUMENT.to_owned()),
+            _ if a.starts_with("--password=") || a.starts_with("--password-file=") => {
+                return Err(login::PASSWORD_ARGUMENT.to_owned());
+            }
+            _ if a.starts_with("--") && a.contains('=') => {
+                return Err(format!(
+                    "{}=…: an option and its value are two arguments (the value is not shown)",
+                    a.split('=').next().unwrap_or("--")
+                ));
+            }
             "--output" => &mut output_flag,
             "--file" => &mut file,
             "--if-match" => &mut if_match,
@@ -882,6 +916,23 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
         (["plugins", "uploads", "show", id], None) => Command::UploadShow(upload_id(id)?),
         (["plugins", "uploads", "delete", id], None) => Command::UploadDelete(upload_id(id)?),
         (["console", "bindings", "show", id], None) => Command::BindingShow(binding_id(id)?),
+        // per SEAM-17 §3.24.1, a token-shaped argument is refused and never echoed
+        (["login" | "logout"], None) if argv.iter().any(|a| login::looks_secret(a)) => {
+            return Err("an argument looks like a token: a secret is never an argument".to_owned());
+        }
+        (["login"], None) => {
+            let (Some(u), Some(p)) = (username, password_file) else {
+                return Err(format!(
+                    "login needs --username <name> and --password-file <path>; {}",
+                    login::PASSWORD_ARGUMENT
+                ));
+            };
+            Command::Login {
+                username: login::username(u)?,
+                password_file: PathBuf::from(p),
+            }
+        }
+        (["logout"], None) => Command::Logout,
         (["capabilities", "show"], None) => Command::CapabilitiesShow,
         (["readiness", "show"], None) => Command::ReadinessShow,
         (["api", "get", path], None) => Command::ApiGet(api_path(path)?),
@@ -915,6 +966,10 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
         return Err(
             "--tenant, --namespace, --bucket and --prefix belong to `search` only".to_owned(),
         );
+    }
+    if (username.is_some() || password_file.is_some()) && !matches!(command, Command::Login { .. })
+    {
+        return Err("--username and --password-file belong to `login` only".to_owned());
     }
     if node_flag.is_some()
         && !matches!(
@@ -1232,6 +1287,15 @@ pub(crate) fn run_with(
             return EXIT_USAGE;
         }
     };
+    // WP-D1-14 task 2: login writes the token file and logout removes it, so neither reads it as a bearer here
+    match &r.command {
+        Command::Login {
+            username,
+            password_file,
+        } => return login::run_login(r, pin, username, password_file, owned, out, err),
+        Command::Logout => return login::run_logout(r, pin, owned, out, err),
+        _ => {}
+    }
     let token = match r
         .token_file
         .as_deref()

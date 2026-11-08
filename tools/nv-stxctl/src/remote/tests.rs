@@ -726,6 +726,12 @@ fn cli_calls_resolve_to_their_operations() {
             "console bindings show",
             get(Command::BindingShow(CB.to_owned())),
         ),
+        // WP-D1-14 task 2: the heads login and logout send
+        ("login", login::login_head("h:1", 2).unwrap()),
+        (
+            "logout",
+            login::logout_head("h:1", "nvx1a_secretvalue").unwrap(),
+        ),
         // `node show` without an ID: readiness_node's request, then the item; with an ID only the item
         (
             "node show",
