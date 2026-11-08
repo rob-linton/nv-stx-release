@@ -907,7 +907,7 @@ fn poisoned_lease_lock_refuses_hello() {
     let own = proc_ids::current().unwrap().euid;
     let b = bed("poison", DEV, vec![own]);
     let f = &b.fixture;
-    let applied = &b.svc.authority.applied;
+    let applied = &b.svc().authority.applied;
     let poisoned = std::thread::scope(|s| {
         s.spawn(|| {
             let _held = applied.lock().unwrap();
