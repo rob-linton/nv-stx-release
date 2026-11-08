@@ -41,6 +41,8 @@
 //!   so the profile's token is not sent unless `--token-file` names one. A token is never on argv and never printed.
 //! - Output and exit codes are the node grammar's (SEAM-20 §3.26): 0 for a 2xx, a problem by its kind and effect, 13
 //!   when no verified connection was made, 2 for usage.
+//! - `console dev os-actions report|list <ds>` (WP-D1-04, [`dev_os_actions`]): the PDK console's
+//!   `/dev/v1/sessions/{ds}/os-actions` records.
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -109,6 +111,8 @@ pub(crate) enum ConsoleCommand {
         /// The approval's reason.
         reason: String,
     },
+    /// `console dev os-actions …` (WP-D1-04; [`dev_os_actions`]).
+    DevOsActions(dev_os_actions::DevOsActionsCommand),
     /// `console groups …` (WP-D3-29 task 5; [`groups`]).
     Groups(groups::GroupsCommand),
     /// `console dev sessions …` (WP-D1-04; [`dev_sessions`]).
@@ -234,8 +238,9 @@ pub(crate) fn parse_argv_with(
                         .to_owned(),
                 );
             }
-            // `console dev sessions create`'s options; `--card` and `--endpoint-allow` repeat
-            _ if dev_sessions::FLAGS.contains(&a) => {
+            // the `console dev` verbs' options, in the order given, in ONE list (`--card` belongs to both
+            // `dev sessions create` and `dev os-actions report`): each verb's parser takes its own and refuses the rest
+            _ if dev_sessions::FLAGS.contains(&a) || dev_os_actions::FLAGS.contains(&a) => {
                 let v = it.next().filter(|v| !v.is_empty());
                 dev_flags.push((a, *v.ok_or_else(|| format!("{a} needs a value"))?));
                 continue;
@@ -263,6 +268,9 @@ pub(crate) fn parse_argv_with(
                 .map(|_| (*id).to_owned())
                 .map_err(|_| format!("{id} is not a node ID (nd_…)"))?,
         ),
+        ["console", "dev", "os-actions", rest @ ..] => {
+            ConsoleCommand::DevOsActions(dev_os_actions::parse(rest, &dev_flags)?)
+        }
         ["console", "groups", rest @ ..] => {
             ConsoleCommand::Groups(groups::parse(rest, if_match.take())?)
         }
@@ -304,7 +312,8 @@ pub(crate) fn parse_argv_with(
                 "console authority serves `console devices list|show <node_id>`, `console authorizations list \
                  [--user-code <code>]`, `console authorizations approve <user_code> --fingerprint nvfp1:… \
                  [--actions <a,b>] [--reason <text>]` and `console authorizations deny <user_code> [--reason \
-                 <text>]`, `console groups …` and `console dev sessions create|list|show|stop`; node verbs need node \
+                 <text>]`, `console groups …`, `console dev sessions create|list|show|stop` and `console dev \
+                 os-actions report|list`; node verbs need node \
                  authority"
                     .to_owned(),
             );
@@ -313,9 +322,14 @@ pub(crate) fn parse_argv_with(
     let approve = matches!(command, ConsoleCommand::AuthorizationsApprove { .. });
     if let (Some((f, _)), false) = (
         dev_flags.first(),
-        matches!(command, ConsoleCommand::DevSessions(_)),
+        matches!(
+            command,
+            ConsoleCommand::DevSessions(_) | ConsoleCommand::DevOsActions(_)
+        ),
     ) {
-        return Err(format!("{f} belongs to `console dev sessions create` only"));
+        return Err(format!(
+            "{f} belongs to `console dev sessions create` or `console dev os-actions report` only"
+        ));
     }
     if if_match.is_some() {
         return Err("--if-match belongs to `console groups rename|delete` only".to_owned());
@@ -523,6 +537,9 @@ pub(crate) fn run(
             format!("{DEVICE_AUTHORIZATIONS_PATH}?user_code={user_code}"),
             Some(Decision::Deny { reason }),
         ),
+        ConsoleCommand::DevOsActions(d) => {
+            return dev_os_actions::run(c, d, &host, token.as_deref(), out, err);
+        }
         ConsoleCommand::Groups(g) => return groups::run(c, g, &host, token.as_deref(), out, err),
         ConsoleCommand::DevSessions(d) => {
             return dev_sessions::run(c, d, &host, token.as_deref(), out, err);
@@ -614,6 +631,7 @@ pub(crate) fn run(
     }
 }
 
+mod dev_os_actions;
 mod dev_sessions;
 mod groups;
 

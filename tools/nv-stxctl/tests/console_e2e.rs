@@ -7,6 +7,8 @@
 //! - DENY: another anchor pin refuses the handshake (13, nothing on stdout); no token is the console's 401 (3).
 //! - WP-D1-04 `console dev sessions`: ALLOW `list` equals the console's own answer; DENY `create` on a card the
 //!   console never registered, and `show`/`stop` of a session the caller does not own, are its concealed 404 (5).
+//! - WP-D1-04 `console dev os-actions`: DENY `report` and `list` on a session the console does not hold are its
+//!   concealed 404 (5). There is no real ALLOW: a live session needs an enrolled card that delegates `dev`.
 //!
 //! The console binary: both packages are binary-only, so the test builds it with the cargo that runs the tests
 //! (`$CARGO`, same target directory) and takes the executable from cargo's own `compiler-artifact` message, as the
@@ -471,4 +473,63 @@ fn console_devices_list_reaches_the_real_console_pinned_by_its_anchor() {
         assert_eq!(o.status.code(), Some(5), "{verb}: {stderr}");
         assert!(stderr.contains("HTTP 404"), "{verb}: {stderr}");
     }
+
+    // WP-D1-04 `console dev os-actions`, DENY: report and list on a session the console does not hold (another
+    // administrator's is answered alike by the router's owner rule) are its concealed 404, exit 5, and nothing is
+    // recorded. No ALLOW here: a live session needs a registered card whose binding delegates `dev`, which this test
+    // cannot enroll without a card
+    let ds = "ds_00000000000000000000000001";
+    let sessions_before = console.ask(&format!(
+        "GET /dev/v1/sessions HTTP/1.1\r\nhost: {NAME}:{}\r\nauthorization: Bearer {}\r\n\
+         connection: close\r\n\r\n",
+        console.port,
+        token.trim_end()
+    ));
+    assert_eq!(sessions_before.0, 200, "{}", sessions_before.1);
+    for verb in [
+        &[
+            "console",
+            "dev",
+            "os-actions",
+            "report",
+            ds,
+            "--card",
+            "nd_00000000000000000000000001",
+            "--action",
+            "restart",
+            "--unit",
+            "nv-stx-agent.service",
+        ][..],
+        &["console", "dev", "os-actions", "list", ds][..],
+    ] {
+        let o = auth(verb);
+        let stderr = String::from_utf8_lossy(&o.stderr);
+        assert_eq!(o.status.code(), Some(5), "{verb:?}: {stderr}");
+        assert!(stderr.contains("HTTP 404"), "{verb:?}: {stderr}");
+        let problem: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+        assert_eq!(problem["code"], "not_found", "{problem}");
+        assert!(problem.get("detail_code").is_none(), "concealed: {problem}");
+    }
+    // the console's own answer for the same list, over this test's client, is the same concealed 404
+    let (st, oracle) = console.ask(&format!(
+        "GET /dev/v1/sessions/{ds}/os-actions HTTP/1.1\r\nhost: {NAME}:{}\r\nauthorization: Bearer {}\r\n\
+         connection: close\r\n\r\n",
+        console.port,
+        token.trim_end()
+    ));
+    assert_eq!(st, 404, "{oracle}");
+    let o = auth(&["console", "dev", "os-actions", "list", ds]);
+    let ours: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    let theirs: serde_json::Value = serde_json::from_str(&oracle).unwrap();
+    assert_eq!(
+        (&ours["code"], &ours["status"], &ours["detail"]),
+        (&theirs["code"], &theirs["status"], &theirs["detail"])
+    );
+    let sessions_after = console.ask(&format!(
+        "GET /dev/v1/sessions HTTP/1.1\r\nhost: {NAME}:{}\r\nauthorization: Bearer {}\r\n\
+         connection: close\r\n\r\n",
+        console.port,
+        token.trim_end()
+    ));
+    assert_eq!(sessions_after, sessions_before, "nothing created");
 }
