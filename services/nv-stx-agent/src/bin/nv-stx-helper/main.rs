@@ -11,12 +11,13 @@
 //! | `--version` | the build report `xtask dist` relies on | 0 |
 //! | `prepare` | SEAM-19 §3.6 "`prepare` rules" | 0, 70 (transient) or 78 (refused) |
 //! | `core-update --queue /run/nv-stx/updater/queue` | the core updater's install step ([`core_update`]); that queue only | 0, 70 (transient) or 78 (refused) |
-//! | `drain-queue --queue /run/nv-stx/helper/queue` | SEAM-19 §3.6 queue protocol, verb `unit_control` (`unit_control.rs`) | 0, 70 (transient) or 78 (refused) |
+//! | `drain-queue --queue /run/nv-stx/helper/queue` | SEAM-19 §3.6 queue protocol, verb `unit_control` (`unit_control.rs`) and the development-only debugger verbs (`debugger.rs`) | 0, 70 (transient) or 78 (refused) |
 //! | anything else, including no argument, `prepare <anything>`, either verb with another queue path or any extra word | usage | 64 |
 #![forbid(unsafe_code)]
 
 mod accounts;
 mod core_update;
+mod debugger;
 mod fsview;
 mod prepare;
 mod queue;

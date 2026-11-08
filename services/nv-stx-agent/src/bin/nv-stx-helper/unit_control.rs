@@ -16,6 +16,9 @@
 //! 6. writes `results/<request_id>.json` and records the request in the done ring (refusals too, so a re-delivered
 //!    request returns the same refusal).
 //!
+//! Steps 4 and 5 are `UnitControl`'s; the development-only debugger verbs (`install_debug_tool`, `launch_debugger`,
+//! `stop_debugger`) take steps 1-3 and 6 from here and are authorized and run by `debugger.rs`.
+//!
 //! systemctl is `/usr/bin/systemctl` with a fixed argv, a cleared environment, stdin `/dev/null` and no shell, behind
 //! the [`Systemctl`] port. Nothing in a drop-in comes from the request.
 
@@ -35,6 +38,7 @@ use rustix::fs::{Mode, OFlags};
 use rustix::io::Errno;
 
 use crate::accounts::{self, AgentIds};
+use crate::debugger;
 use crate::fsview::{self, Kind};
 use crate::prepare::{ChildStatus, MAX_ACCOUNT_FILE_BYTES, run_bounded};
 use crate::queue::{self, HELPER_REL, Refusal, Taken, errno};
@@ -274,7 +278,13 @@ pub(crate) fn authorize(
         op,
         expected_release,
         instance_token,
-    } = &req.action;
+    } = &req.action
+    else {
+        return Err(Refusal::refused(format!(
+            "{} is not unit_control",
+            req.action.verb()
+        )));
+    };
     // INV-DEP-34 helper (interim): exactly one unit, Start or Stop only, no instance token
     if unit.as_str() != INTERIM_UNIT_CONTROL_UNIT {
         return Err(Refusal::refused(format!(
@@ -421,11 +431,23 @@ fn execute(h: &Host, plan: &Plan, sys: &mut dyn Systemctl) -> Result<String, Ref
     }
 }
 
-/// One run (module doc).
+/// One run (module doc), with the production debugger ports (`debugger::SystemPorts`, which fail closed until the
+/// helper can read the host journal).
 pub(crate) fn drain_queue(
     h: &Host,
     sys: &mut dyn Systemctl,
     epoch: &mut dyn EpochSource,
+) -> Result<Done, Refusal> {
+    drain_queue_ports(h, sys, epoch, &mut debugger::SystemPorts::new().ports())
+}
+
+/// One run (module doc): `unit_control` goes to [`authorize`] and [`execute`], the debugger verbs to `debugger.rs`;
+/// the queue, the done ring, the result and the refusal mapping are shared.
+pub(crate) fn drain_queue_ports(
+    h: &Host,
+    sys: &mut dyn Systemctl,
+    epoch: &mut dyn EpochSource,
+    dbg: &mut debugger::Ports<'_>,
 ) -> Result<Done, Refusal> {
     let helper = fsview::open_dir(&h.root, HELPER_REL).map_err(|e| errno(HELPER_REL, e))?;
     let Some(Taken { name, bytes }) = queue::take(&helper, h.root_uid, &h.agent)? else {
@@ -446,7 +468,14 @@ pub(crate) fn drain_queue(
         queue::write_result_bytes(&helper, h.root_uid, &agent, &id, &recorded)?;
         return Ok(Done::Duplicate);
     }
-    let outcome = authorize(h, &agent, &req, epoch).and_then(|plan| execute(h, &plan, sys));
+    let outcome = match &req.action {
+        HelperAction::UnitControl { .. } => {
+            authorize(h, &agent, &req, epoch).and_then(|plan| execute(h, &plan, sys))
+        }
+        HelperAction::InstallDebugTool { .. }
+        | HelperAction::LaunchDebugger { .. }
+        | HelperAction::StopDebugger { .. } => debugger::run(h, &agent, &req, dbg),
+    };
     let result = match &outcome {
         Ok(detail) => HelperResult {
             request_id: req.request_id,
