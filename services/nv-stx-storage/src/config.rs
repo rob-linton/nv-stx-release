@@ -85,6 +85,52 @@ pub(crate) struct Values {
     #[cfg(feature = "bed-config-source")]
     #[serde(default = "object_meta_one_sync_default")]
     object_meta_one_sync: bool,
+    /// S4.2 (bed only, with CP-018 linked): which namespace authorization selection the broker's linked CP-018 answers
+    /// to ([`CP018_PROVIDER_KEY`]). Absent: no provider is admitted, and a search in a namespace that selects one is
+    /// 503 (SEAM-14 INV-AUZ-62).
+    #[cfg(all(feature = "bed-config-source", feature = "provider-cp-018"))]
+    #[serde(default)]
+    authz: Option<AuthzValues>,
+}
+
+/// S4.2: `authz.cp018_provider`, the SEAM-02 `ProviderRef` (DM-CBE, 64 bytes as 128 lowercase hex digits, as the bed
+/// source spells a namespace's `authz_selection`) that a namespace must select for CP-018 to decide its broker search.
+/// The lb's key of the same name and form (`services/nv-stx-lb/src/config.rs`); a stand-in for SEAM-16 package
+/// admission, which replaces both.
+#[cfg(all(feature = "bed-config-source", feature = "provider-cp-018"))]
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AuthzValues {
+    cp018_provider: String,
+}
+
+/// The key path of the CP-018 release the broker admits.
+#[cfg(all(feature = "bed-config-source", feature = "provider-cp-018"))]
+pub(crate) const CP018_PROVIDER_KEY: &str = "authz.cp018_provider";
+
+/// The `ProviderRef` spelled by `s`: 128 lowercase hex digits that decode as exactly one DM-CBE `ProviderRef` (whose
+/// decoder refuses an all-zero ID). Anything else is `None`.
+#[cfg(all(feature = "bed-config-source", feature = "provider-cp-018"))]
+fn provider_ref(s: &str) -> Option<nv_stx_types::profile::ProviderRef> {
+    use nv_stx_types::canon::{Cbe as _, Reader};
+    let b = s.as_bytes();
+    if b.len() != 128 {
+        return None;
+    }
+    let nibble = |c: u8| match c {
+        b'0'..=b'9' => Some(c - b'0'),
+        b'a'..=b'f' => Some(c - b'a' + 10),
+        _ => None,
+    };
+    let (pairs, _) = b.as_chunks::<2>();
+    let bytes = pairs
+        .iter()
+        .map(|[h, l]| Some((nibble(*h)? << 4) | nibble(*l)?))
+        .collect::<Option<Vec<u8>>>()?;
+    let mut r = Reader::new(&bytes);
+    let p = nv_stx_types::profile::ProviderRef::decode(&mut r).ok()?;
+    r.finish().ok()?;
+    Some(p)
 }
 
 /// Operator ruling q76 (9 November 2026): option (A)'s 1-sync form is on unless the values say `false`.
@@ -459,6 +505,10 @@ pub(crate) struct StorageConfig {
     /// Option (A)'s 1-sync form ([`OBJECT_META_ONE_SYNC_KEY`]); on by default (q76).
     #[cfg(feature = "bed-config-source")]
     pub(crate) object_meta_one_sync: bool,
+    /// S4.2: the provider release the broker's linked CP-018 answers to ([`CP018_PROVIDER_KEY`]); `None` admits no
+    /// provider.
+    #[cfg(all(feature = "bed-config-source", feature = "provider-cp-018"))]
+    pub(crate) cp018_provider: Option<nv_stx_types::profile::ProviderRef>,
     /// The effective-config generation.
     pub(crate) generation: u64,
 }
@@ -814,6 +864,15 @@ fn parse_inner(
         Some(n) if (1..=nv_stx_cp_014_xfs_store::store::MAX_SMALL_RECORD_LANES).contains(&n) => n,
         Some(_) => return Err(field(SMALL_RECORD_LANES_KEY, "1 to 8")),
     };
+    // S4.2: refused at start when it does not spell one ProviderRef, never read as "no provider"
+    #[cfg(all(feature = "bed-config-source", feature = "provider-cp-018"))]
+    let cp018_provider = match &v.authz {
+        None => None,
+        Some(a) => Some(provider_ref(&a.cp018_provider).ok_or(field(
+            CP018_PROVIDER_KEY,
+            "must be a ProviderRef: 128 lowercase hex digits, no all-zero ID",
+        ))?),
+    };
     Ok(StorageConfig {
         pools,
         pd_endpoints,
@@ -844,6 +903,8 @@ fn parse_inner(
         bench_ack_before_publish: v.bench_ack_before_publish,
         #[cfg(feature = "bed-config-source")]
         object_meta_one_sync: v.object_meta_one_sync,
+        #[cfg(all(feature = "bed-config-source", feature = "provider-cp-018"))]
+        cp018_provider,
         generation: eff.generation,
     })
 }

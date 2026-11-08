@@ -877,6 +877,67 @@ fn the_bed_config_source_build_takes_the_bed_source_path() {
     }
 }
 
+/// S4.2, ALLOW and PRESERVE: a `bed-config-source` build with CP-018 linked takes `authz.cp018_provider`, the lb's
+/// form; the oracle is the bed tool's `BED_CP018` text and SEAM-02's `ProviderRef` layout (package 16, release 16,
+/// digest 32 bytes, no header). Absent admits no provider (`None`). DENY: a short value, uppercase hex, an all-zero
+/// package ID and an unknown key in the table are refused (exit 78), never read as "no provider".
+#[cfg(all(feature = "bed-config-source", feature = "provider-cp-018"))]
+#[test]
+fn s42_the_bed_build_takes_the_cp018_provider_release() {
+    let bed = format!("{}{}{}", "18".repeat(16), "19".repeat(16), "1a".repeat(32));
+    let mut v = values("cp018");
+    v["authz"] = json!({ "cp018_provider": bed });
+    let want = nv_stx_types::profile::ProviderRef {
+        package: nv_stx_types::id::PackageId::from_bytes([0x18; 16]).expect("an ID"),
+        release: nv_stx_types::id::ReleaseId::from_bytes([0x19; 16]).expect("an ID"),
+        release_digest: nv_stx_types::ArtifactDigest::from_cbe([0x1a; 32]),
+    };
+    assert_eq!(
+        parse_t(&file(v, ROLE)).expect("valid").cp018_provider,
+        Some(want)
+    );
+    assert_eq!(
+        parse_t(&file(values("cp018-absent"), ROLE))
+            .expect("valid")
+            .cp018_provider,
+        None,
+        "absent: no provider admitted"
+    );
+    for bad in [
+        bed[..126].to_owned(),
+        format!("{}{}{}", "18".repeat(16), "19".repeat(16), "1A".repeat(32)),
+        format!("{}{}{}", "00".repeat(16), "19".repeat(16), "1a".repeat(32)),
+        format!("{bed}00"),
+    ] {
+        let mut v = values("cp018-bad");
+        v["authz"] = json!({ "cp018_provider": bad });
+        assert!(
+            matches!(
+                refused(v),
+                StorageConfigError::Field {
+                    key: CP018_PROVIDER_KEY,
+                    ..
+                }
+            ),
+            "{bad}"
+        );
+    }
+    let mut v = values("cp018-unknown");
+    v["authz"] = json!({ "cp018_provider": bed, "default": "allow" });
+    assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY");
+}
+
+/// S4.2, DENY at the parser: a build without `bed-config-source` (no broker) refuses `[authz]` as an unknown key (exit
+/// 78). PRESERVE: the same values without it load.
+#[cfg(not(feature = "bed-config-source"))]
+#[test]
+fn s42_authz_is_refused_outside_a_bed_config_source_build() {
+    let mut v = values("no-authz");
+    v["authz"] = json!({ "cp018_provider": "18".repeat(64) });
+    assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY");
+    assert!(parse_t(&file(values("no-authz-ok"), ROLE)).is_ok());
+}
+
 /// Q8, condition (2): `identity.files.metadata_trust_bundle` is required with `metadata_cert_chain` in a
 /// `bed-file-identity` build. DENY: the chain present and the bundle absent, and a relative bundle path. PRESERVE: both
 /// present. (Its symlink and FIFO refusals are on the file as read at start: `acceptor::tests` and

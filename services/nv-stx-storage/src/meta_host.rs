@@ -158,11 +158,42 @@ impl<E, S, P, G, O, K, R, H> MetaHost<E, S, P, G, O, K, R, H> {
         let _ = self.replayed.set(replayed);
     }
 
+    /// S4.2: the same host whose broker search admits the linked CP-018 for namespaces that select exactly `release`
+    /// (`authz.cp018_provider`). `None` admits nothing, so a namespace that selects a provider stays 503
+    /// `AUZ_EVALUATOR_UNAVAILABLE` in CP-019, as before.
+    #[cfg(feature = "provider-cp-018")]
+    #[must_use]
+    pub(crate) fn with_cp018(
+        mut self,
+        release: Option<nv_stx_types::profile::ProviderRef>,
+    ) -> Self {
+        if let Some(release) = release {
+            self.adapter = self.adapter.with_authz_providers(cp018_providers(release));
+        }
+        self
+    }
+
     /// The adapter (its ports, for tests).
     #[cfg(test)]
     pub(crate) fn adapter(&self) -> &LbAdapter<E, S, P, G, O, K, R, H> {
         &self.adapter
     }
+}
+
+/// S4.2: the broker's admitted authorization providers: CP-018's product evaluator exactly when the namespace's
+/// selected `ProviderRef` is `release`, and nothing for any other selection (the lb's admission rule,
+/// `pipeline::authz::admitted`). A stand-in for SEAM-16 package admission.
+#[cfg(feature = "provider-cp-018")]
+pub(crate) fn cp018_providers(
+    release: nv_stx_types::profile::ProviderRef,
+) -> nv_stx_cp_019_tikv_metadata::lb_adapter::AuthzProviders {
+    Arc::new(move |selected: &nv_stx_types::profile::ProviderRef| {
+        // SEAM-14 INV-AUZ-62: only the exact release this storage admitted decides; never a default evaluator
+        (*selected == release).then(|| {
+            Arc::new(nv_stx_cp_018_authz::bucket_policy::ProductPolicyEvaluator)
+                as Arc<dyn nv_stx_auth::decision::AuthorizationEvaluator>
+        })
+    })
 }
 
 impl<E, S, P, G, O, K, R, H> MetaServe for MetaHost<E, S, P, G, O, K, R, H>
@@ -604,7 +635,7 @@ pub(crate) async fn build(
         trust_domain = domain.as_str(),
         "C2 META host built from the bed metadata source (bed build only)"
     );
-    let host = Arc::new(MetaHost::new(
+    let host = MetaHost::new(
         AdapterPorts {
             endpoints: shared.clone(),
             assignments: shared.clone(),
@@ -617,7 +648,19 @@ pub(crate) async fn build(
             cluster,
         },
         tokio::runtime::Handle::current(),
-    ));
+    );
+    // S4.2: the broker's search decides a CP-018 namespace through the linked evaluator, for the configured release only
+    #[cfg(feature = "provider-cp-018")]
+    let host = {
+        if let Some(release) = cfg.cp018_provider {
+            tracing::info!(
+                release = %release.release.to_text(),
+                "broker search: CP-018 admitted for namespaces selecting this release"
+            );
+        }
+        host.with_cp018(cfg.cp018_provider)
+    };
+    let host = Arc::new(host);
     Ok(Some(BedMeta {
         host,
         meta,
@@ -629,3 +672,7 @@ pub(crate) async fn build(
 
 #[cfg(test)]
 mod tests;
+
+// S4.2: the broker search in a CP-018 namespace through `with_cp018` (the file gates itself on `provider-cp-018`)
+#[cfg(test)]
+mod search_cp018_tests;

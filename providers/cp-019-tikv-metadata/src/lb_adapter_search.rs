@@ -508,7 +508,8 @@ where
         let choice = choose_evaluator(Some(&authority.authz_selection.to_cbe_vec()))
             .map_err(|_| error(md::MD_VALUE_MALFORMED))?;
         // SEAM-14 INV-AUZ-62: a selected provider with no admitted instance on this host denies (503), never owner-only;
-        // the host attaches its admitted providers with `with_authz_providers` (none until the broker's CP-018 port)
+        // the host attaches its admitted providers with `with_authz_providers` (storage's bed host: the linked CP-018,
+        // for its configured `authz.cp018_provider` release only)
         let evaluator = resolve_evaluator(&choice, |p| {
             self.authz_providers
                 .as_ref()
