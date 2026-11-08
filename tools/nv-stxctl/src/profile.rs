@@ -363,6 +363,7 @@ pub(crate) fn profile_on_local(argv: &[&str]) -> bool {
         || crate::development::is_development(&rest)
         || crate::reprovision::is_reprovision(&rest)
         || crate::local::is_local(&rest)
+        || crate::recovery::is_recovery(&rest)
 }
 
 /// Parses an invocation outside the local verbs: the profile verbs, or a remote command with its profile applied.

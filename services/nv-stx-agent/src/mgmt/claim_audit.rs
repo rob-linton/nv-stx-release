@@ -44,6 +44,9 @@ use crate::mgmt::listener::OsEntropy;
 pub(crate) const ACTION_LOCAL_NODE_CLAIM: u32 = 2;
 /// `action`: the SEAM-17 MGT operation code of `local.node.claim_info`.
 pub(crate) const ACTION_LOCAL_NODE_CLAIM_INFO: u32 = 3;
+/// `action`: the SEAM-17 MGT operation code of `local.recovery.policy.update` (WP-D1-18 slice 1a: the register's next
+/// free code above main's 29 and the 34 and 37 of nv-stx3's open slice 3a).
+pub(crate) const ACTION_LOCAL_RECOVERY_POLICY_UPDATE: u32 = 38;
 
 /// A route of `agent.mgmt.local`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,6 +55,8 @@ pub(crate) enum LocalRoute {
     Claim,
     /// `POST /local/v1/node/claim-info`.
     ClaimInfo,
+    /// `POST /local/v1/recovery/policy` (any method but the unaudited `GET`).
+    RecoveryPolicy,
 }
 
 impl LocalRoute {
@@ -60,6 +65,7 @@ impl LocalRoute {
         match self {
             Self::Claim => ACTION_LOCAL_NODE_CLAIM,
             Self::ClaimInfo => ACTION_LOCAL_NODE_CLAIM_INFO,
+            Self::RecoveryPolicy => ACTION_LOCAL_RECOVERY_POLICY_UPDATE,
         }
     }
     /// Its SEAM-17 MGT operation name.
@@ -67,6 +73,7 @@ impl LocalRoute {
         match self {
             Self::Claim => "local.node.claim",
             Self::ClaimInfo => "local.node.claim_info",
+            Self::RecoveryPolicy => "local.recovery.policy.update",
         }
     }
     /// Its route template.
@@ -74,6 +81,7 @@ impl LocalRoute {
         match self {
             Self::Claim => LOCAL_CLAIM_PATH,
             Self::ClaimInfo => LOCAL_CLAIM_INFO_PATH,
+            Self::RecoveryPolicy => nv_stx_mgmt_api::recovery::LOCAL_RECOVERY_POLICY_PATH,
         }
     }
 }

@@ -664,6 +664,50 @@
           }
         }
       },
+      "RecoveryPolicyRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["keys"],
+        "properties": {
+          "keys": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 8,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["alg", "public_key"],
+              "properties": {
+                "alg": { "type": "string", "enum": ["ed25519"] },
+                "public_key": { "type": "string", "pattern": "^[A-Za-z0-9_-]{43}$", "description": "unpadded base64url of the raw 32-byte public key" }
+              }
+            }
+          }
+        }
+      },
+      "RecoveryPolicyView": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["generation", "keys"],
+        "properties": {
+          "generation": { "type": "string", "pattern": "^(0|[1-9][0-9]*)$", "description": "decimal; \"0\" when no policy is set" },
+          "keys": {
+            "type": "array",
+            "maxItems": 8,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["key_id", "alg", "public_key", "key_generation"],
+              "properties": {
+                "key_id": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+                "alg": { "type": "string", "enum": ["ed25519"] },
+                "public_key": { "type": "string", "pattern": "^[A-Za-z0-9_-]{43}$" },
+                "key_generation": { "type": "string", "pattern": "^[1-9][0-9]*$" }
+              }
+            }
+          }
+        }
+      },
       "ClaimRequest": {
         "type": "object",
         "additionalProperties": false,

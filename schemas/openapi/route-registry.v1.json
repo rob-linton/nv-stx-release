@@ -510,6 +510,54 @@
       }
     },
     {
+      "operation": "local.recovery.policy.update",
+      "method": "POST",
+      "path_template": "/local/v1/recovery/policy",
+      "authorities": ["node"],
+      "class": { "kind": "local_only" },
+      "action": { "fixed": "mgmt:local.recovery.policy.update" },
+      "body": { "kind": "json", "max_bytes": 16384 },
+      "idempotency": "required",
+      "revision": "if_match_required",
+      "async_kind": null,
+      "feature": "API-B24",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": 38,
+      "request_schema": "RecoveryPolicyRequest",
+      "response_schema": "RecoveryPolicyView",
+      "openapi": {
+        "summary": "Set the node's recovery public keys, node-root on agent.mgmt.local only (SEAM-17 §3.19; If-Match once a policy exists)",
+        "success": { "status": 200, "description": "The new policy; ETag is its generation" },
+        "problems": [400, 403, 412, 413, 422, 428, 500, 503]
+      }
+    },
+    {
+      "operation": "local.recovery.policy.get",
+      "method": "GET",
+      "path_template": "/local/v1/recovery/policy",
+      "authorities": ["node"],
+      "class": { "kind": "local_only" },
+      "action": { "fixed": "mgmt:local.recovery.policy.get" },
+      "body": { "kind": "none" },
+      "idempotency": "not_applicable",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-B24",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "response_schema": "RecoveryPolicyView",
+      "openapi": {
+        "summary": "Read the node's recovery public keys, node-root on agent.mgmt.local only (SEAM-17 §3.19; generation \"0\" when none is set)",
+        "success": { "status": 200, "description": "The policy; ETag is its generation once one is set" },
+        "problems": [400, 403, 503]
+      }
+    },
+    {
       "operation": "system.console_bindings.create",
       "method": "POST",
       "path_template": "/v1/system/console-bindings",

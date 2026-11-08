@@ -1,0 +1,872 @@
+//! The node's recovery policy (SEAM-17 §3.19; WP-D1-18 slice 1a, owner rulings D118a-R1..R8 of 8 November 2026, with
+//! nv-stx7's SEAM-14 amendment of the same day for map key 2.3): the host-journal record `0x8012` `RecoveryPolicy`
+//! payload v1, its fold, and the wire types of `POST|GET /local/v1/recovery/policy` on `agent.mgmt.local`.
+//!
+//! Pure: no I/O. The payload is one `nvstx-dcbor-v1` map (SEAM-02 §3.16b) whose rule is `recovery-policy-v1` in
+//! `schemas/records/mgmt/host-journal-mgt.v1.cddl`. SEAM-19's `0x8012` row names MGT (with AUZ) as the payload owner.
+//! Golden vectors come from the independent reference `tools/fixture-ref/recovery_policy_ref.py` (written from the CDDL,
+//! never from this codec) and live in `tests/vectors/host-journal-mgt-recovery-policy-v1.txt`.
+//!
+//! - **Map:** 1 `policy_generation` (uint >= 1); 2 `keys`, 1..=8 entries of `{1 alg (1 = ed25519), 2 public_key (bstr
+//!   32), ? 3 principal_id (bstr 16, a non-zero SEAM-02 `PrincipalId`), 4 key_generation (uint >= 1, at most
+//!   policy_generation)}`, sorted bytewise by public key with no duplicates; 4 `set_unix_ms` (uint, display only).
+//!   Key 3 is reserved and refused; any other key, at either level, is refused; a new field is payload_version 2.
+//! - **alg:** 1 = ed25519 is the only code v1 accepts. 0 is invalid; 2 (ML-DSA-65) is reserved and refused in v1.
+//! - **principal_id:** optional in v1. The 1a writer never sets it (no ID is minted here); slice 1b will.
+//! - **Fold:** every frame is kept. Generations run 1, 2, 3, ... (+1 each). A key carried from one generation to the next
+//!   keeps its `key_generation`, and its `principal_id` when it has one; a new key's `key_generation` is the new
+//!   generation; a `principal_id` never moves to another key. Anything else is a damaged history.
+//! - **key_id:** `"sha256:" + hex(SHA-256(public_key))`, derived and never stored; not a TypedId.
+
+use core::fmt;
+
+use nv_stx_dcbor::{DValue, DcborError, MAX_CAP};
+use nv_stx_types::id::PrincipalId;
+use serde::{Deserialize, Serialize};
+
+/// The policy route on `agent.mgmt.local` (SEAM-17 §3.10.4, §3.19).
+pub const LOCAL_RECOVERY_POLICY_PATH: &str = "/local/v1/recovery/policy";
+/// The host-journal record type (SEAM-19 §3.20 registry).
+pub const RECORD_TYPE: u16 = 0x8012;
+/// The only payload version this codec reads or writes.
+pub const PAYLOAD_VERSION: u16 = 1;
+/// The most keys a policy holds.
+pub const MAX_KEYS: usize = 8;
+/// The length of an Ed25519 public key.
+pub const ED25519_KEY_LEN: usize = 32;
+/// The one algorithm name the wire accepts.
+pub const ALG_ED25519: &str = "ed25519";
+
+/// A recovery-key algorithm. Append-only code table; 0 is never valid.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyAlg {
+    /// Pure Ed25519 over a raw 32-byte public key (code 1).
+    Ed25519,
+}
+
+impl KeyAlg {
+    /// The payload code.
+    #[must_use]
+    pub const fn code(self) -> u64 {
+        match self {
+            KeyAlg::Ed25519 => 1,
+        }
+    }
+    /// The algorithm of `code`; `None` for 0, for the reserved 2 (ML-DSA-65, not accepted in v1) and for any other.
+    #[must_use]
+    pub const fn from_code(code: u64) -> Option<Self> {
+        match code {
+            1 => Some(KeyAlg::Ed25519),
+            _ => None,
+        }
+    }
+    /// The wire name.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            KeyAlg::Ed25519 => ALG_ED25519,
+        }
+    }
+}
+
+/// One recovery key of a policy.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecoveryKey {
+    pub alg: KeyAlg,
+    pub public_key: [u8; ED25519_KEY_LEN],
+    /// The key's recovery principal (map key 2.3), absent in every record the 1a agent writes.
+    pub principal_id: Option<PrincipalId>,
+    /// The policy generation that added the key.
+    pub key_generation: u64,
+}
+
+/// A decoded `0x8012` payload.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecoveryPolicy {
+    pub policy_generation: u64,
+    /// Sorted bytewise by public key, no duplicates, 1..=8.
+    pub keys: Vec<RecoveryKey>,
+    /// Wall clock at the write, Unix milliseconds; display only (no trusted time).
+    pub set_unix_ms: u64,
+}
+
+/// Why a payload is refused. No variant carries payload bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecoveryCodecError {
+    /// The bytes are not one `nvstx-dcbor-v1` item.
+    Malformed(DcborError),
+    /// A map key outside the v1 set (the reserved key 3 included), at the top level or in a key entry.
+    UnknownKey,
+    /// A `payload_version` other than [`PAYLOAD_VERSION`].
+    UnknownPayloadVersion(u16),
+    /// An `alg` code other than 1 (0 and the reserved 2 included).
+    UnknownAlg,
+    /// A payload rule is broken; the text names it.
+    Rule(&'static str),
+}
+
+impl RecoveryCodecError {
+    /// The class name the golden vectors use.
+    #[must_use]
+    pub fn class(&self) -> &'static str {
+        match self {
+            RecoveryCodecError::Malformed(_) => "Malformed",
+            RecoveryCodecError::UnknownKey => "UnknownKey",
+            RecoveryCodecError::UnknownPayloadVersion(_) => "UnknownPayloadVersion",
+            RecoveryCodecError::UnknownAlg => "UnknownAlg",
+            RecoveryCodecError::Rule(_) => "Rule",
+        }
+    }
+}
+
+impl fmt::Display for RecoveryCodecError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            RecoveryCodecError::Malformed(e) => write!(f, "0x8012 payload: {e}"),
+            RecoveryCodecError::UnknownKey => write!(f, "0x8012 payload: unknown or reserved key"),
+            RecoveryCodecError::UnknownPayloadVersion(v) => {
+                write!(f, "0x8012 payload: unknown payload_version {v}")
+            }
+            RecoveryCodecError::UnknownAlg => write!(f, "0x8012 payload: unknown alg"),
+            RecoveryCodecError::Rule(r) => write!(f, "0x8012 payload: {r}"),
+        }
+    }
+}
+
+impl std::error::Error for RecoveryCodecError {}
+
+type Res<T> = Result<T, RecoveryCodecError>;
+
+const K_GENERATION: u64 = 1;
+const K_KEYS: u64 = 2;
+const K_SET_UNIX_MS: u64 = 4;
+const K_ALG: u64 = 1;
+const K_PUBLIC_KEY: u64 = 2;
+const K_PRINCIPAL_ID: u64 = 3;
+const K_KEY_GENERATION: u64 = 4;
+
+fn field(entries: &[(DValue, DValue)], key: u64) -> Option<&DValue> {
+    entries
+        .iter()
+        .find(|(k, _)| *k == DValue::Uint(key))
+        .map(|(_, v)| v)
+}
+
+fn uint(v: Option<&DValue>, what: &'static str) -> Res<u64> {
+    match v {
+        Some(DValue::Uint(n)) => Ok(*n),
+        _ => Err(RecoveryCodecError::Rule(what)),
+    }
+}
+
+/// The rules every policy obeys, checked by the decoder after parsing and by the encoder before writing, so the encoder
+/// never writes what the decoder refuses.
+fn check(p: &RecoveryPolicy) -> Res<()> {
+    if p.policy_generation == 0 {
+        return Err(RecoveryCodecError::Rule(
+            "policy_generation is not a uint >= 1",
+        ));
+    }
+    if p.keys.is_empty() || p.keys.len() > MAX_KEYS {
+        return Err(RecoveryCodecError::Rule("keys is not 1..=8 entries"));
+    }
+    if p.keys
+        .windows(2)
+        .any(|w| matches!(w, [a, b] if a.public_key >= b.public_key))
+    {
+        return Err(RecoveryCodecError::Rule(
+            "keys are not sorted by public_key, or one repeats",
+        ));
+    }
+    for k in &p.keys {
+        if k.key_generation == 0 || k.key_generation > p.policy_generation {
+            return Err(RecoveryCodecError::Rule(
+                "key_generation is not 1..=policy_generation",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn decode_key(v: &DValue) -> Res<RecoveryKey> {
+    let DValue::Map(m) = v else {
+        return Err(RecoveryCodecError::Rule("a key entry is not a map"));
+    };
+    // SEAM-17 INV-MGT-32: an unknown key is refused, never skipped (a new field is payload_version 2)
+    if m.iter().any(|(k, _)| {
+        !matches!(k, DValue::Uint(n) if [K_ALG, K_PUBLIC_KEY, K_PRINCIPAL_ID, K_KEY_GENERATION].contains(n))
+    }) {
+        return Err(RecoveryCodecError::UnknownKey);
+    }
+    let alg = KeyAlg::from_code(uint(field(m, K_ALG), "alg is missing or not a uint")?)
+        .ok_or(RecoveryCodecError::UnknownAlg)?;
+    let public_key = match field(m, K_PUBLIC_KEY) {
+        Some(DValue::Bytes(b)) => <[u8; ED25519_KEY_LEN]>::try_from(b.as_slice())
+            .map_err(|_| RecoveryCodecError::Rule("public_key is not a 32-byte bstr"))?,
+        _ => return Err(RecoveryCodecError::Rule("public_key is not a 32-byte bstr")),
+    };
+    let principal_id = match field(m, K_PRINCIPAL_ID) {
+        None => None,
+        Some(DValue::Bytes(b)) => {
+            let raw = <[u8; 16]>::try_from(b.as_slice())
+                .map_err(|_| RecoveryCodecError::Rule("principal_id is not a 16-byte bstr"))?;
+            // SEAM-02 INV-DM-24: an all-zero ID is refused by its constructor
+            Some(
+                PrincipalId::from_bytes(raw)
+                    .map_err(|_| RecoveryCodecError::Rule("principal_id is all-zero"))?,
+            )
+        }
+        Some(_) => {
+            return Err(RecoveryCodecError::Rule(
+                "principal_id is not a 16-byte bstr",
+            ));
+        }
+    };
+    let key_generation = uint(
+        field(m, K_KEY_GENERATION),
+        "key_generation is missing or not a uint",
+    )?;
+    Ok(RecoveryKey {
+        alg,
+        public_key,
+        principal_id,
+        key_generation,
+    })
+}
+
+/// Decodes a `0x8012` payload of the given `payload_version`.
+///
+/// # Errors
+/// [`RecoveryCodecError::UnknownPayloadVersion`] before any byte is read; [`RecoveryCodecError::Malformed`] when the
+/// bytes are not `nvstx-dcbor-v1`; [`RecoveryCodecError::UnknownKey`] for a key outside the v1 set (3 included);
+/// [`RecoveryCodecError::UnknownAlg`] for an alg other than 1; otherwise [`RecoveryCodecError::Rule`].
+pub fn decode_recovery_policy(bytes: &[u8], payload_version: u16) -> Res<RecoveryPolicy> {
+    if payload_version != PAYLOAD_VERSION {
+        return Err(RecoveryCodecError::UnknownPayloadVersion(payload_version));
+    }
+    let value = nv_stx_dcbor::decode(bytes, MAX_CAP).map_err(RecoveryCodecError::Malformed)?;
+    let DValue::Map(m) = &value else {
+        return Err(RecoveryCodecError::Rule("the 0x8012 payload is not a map"));
+    };
+    // SEAM-17 INV-MGT-32: key 3 is reserved and refused like any unknown key
+    if m.iter().any(
+        |(k, _)| !matches!(k, DValue::Uint(n) if [K_GENERATION, K_KEYS, K_SET_UNIX_MS].contains(n)),
+    ) {
+        return Err(RecoveryCodecError::UnknownKey);
+    }
+    let policy_generation = uint(
+        field(m, K_GENERATION),
+        "policy_generation is missing or not a uint",
+    )?;
+    let keys = match field(m, K_KEYS) {
+        Some(DValue::Array(a)) => a.iter().map(decode_key).collect::<Res<Vec<_>>>()?,
+        _ => return Err(RecoveryCodecError::Rule("keys is missing or not an array")),
+    };
+    let set_unix_ms = uint(
+        field(m, K_SET_UNIX_MS),
+        "set_unix_ms is missing or not a uint",
+    )?;
+    let p = RecoveryPolicy {
+        policy_generation,
+        keys,
+        set_unix_ms,
+    };
+    check(&p)?;
+    Ok(p)
+}
+
+/// Encodes a policy as its `0x8012` `payload_version` 1 bytes.
+///
+/// # Errors
+/// [`RecoveryCodecError::Rule`] for every policy the decoder refuses.
+pub fn encode_recovery_policy(p: &RecoveryPolicy) -> Res<Vec<u8>> {
+    check(p)?;
+    let keys = p
+        .keys
+        .iter()
+        .map(|k| {
+            let mut e = vec![
+                (DValue::Uint(K_ALG), DValue::Uint(k.alg.code())),
+                (
+                    DValue::Uint(K_PUBLIC_KEY),
+                    DValue::Bytes(k.public_key.to_vec()),
+                ),
+                (
+                    DValue::Uint(K_KEY_GENERATION),
+                    DValue::Uint(k.key_generation),
+                ),
+            ];
+            if let Some(pid) = &k.principal_id {
+                e.push((
+                    DValue::Uint(K_PRINCIPAL_ID),
+                    DValue::Bytes(pid.as_bytes().to_vec()),
+                ));
+            }
+            DValue::Map(e)
+        })
+        .collect();
+    let map = vec![
+        (
+            DValue::Uint(K_GENERATION),
+            DValue::Uint(p.policy_generation),
+        ),
+        (DValue::Uint(K_KEYS), DValue::Array(keys)),
+        (DValue::Uint(K_SET_UNIX_MS), DValue::Uint(p.set_unix_ms)),
+    ];
+    let bytes = nv_stx_dcbor::encode(&DValue::Map(map)).map_err(RecoveryCodecError::Malformed)?;
+    if bytes.len() > MAX_CAP {
+        return Err(RecoveryCodecError::Malformed(DcborError::TooLarge));
+    }
+    Ok(bytes)
+}
+
+/// Why a history of `0x8012` records is damaged. Each one leaves the policy unusable, never "latest wins".
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PolicyFoldError {
+    /// Record `index` (0-based among the `0x8012` frames) does not decode.
+    Undecodable { index: usize },
+    /// Record `index` is not generation `expected` (the first is 1, then +1 each).
+    GenerationGap {
+        index: usize,
+        expected: u64,
+        found: u64,
+    },
+    /// Record `index` changed the `key_generation` of a key it carried.
+    KeyGenerationChanged { index: usize },
+    /// Record `index` added a key whose `key_generation` is not its own generation.
+    NewKeyGeneration { index: usize },
+    /// Record `index` changed or dropped the `principal_id` of a key it carried.
+    PrincipalChanged { index: usize },
+    /// Record `index` put a `principal_id` on a key other than the one that first held it.
+    PrincipalMoved { index: usize },
+}
+
+impl fmt::Display for PolicyFoldError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            PolicyFoldError::Undecodable { index } => {
+                write!(f, "0x8012 record {index} does not decode")
+            }
+            PolicyFoldError::GenerationGap {
+                index,
+                expected,
+                found,
+            } => write!(
+                f,
+                "0x8012 record {index} is generation {found}, expected {expected}"
+            ),
+            PolicyFoldError::KeyGenerationChanged { index } => {
+                write!(
+                    f,
+                    "0x8012 record {index} changed a carried key's key_generation"
+                )
+            }
+            PolicyFoldError::NewKeyGeneration { index } => write!(
+                f,
+                "0x8012 record {index} added a key whose key_generation is not the record's"
+            ),
+            PolicyFoldError::PrincipalChanged { index } => {
+                write!(
+                    f,
+                    "0x8012 record {index} changed a carried key's principal_id"
+                )
+            }
+            PolicyFoldError::PrincipalMoved { index } => {
+                write!(
+                    f,
+                    "0x8012 record {index} moved a principal_id to another key"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for PolicyFoldError {}
+
+/// Checks that `next` may follow `prev` (`None`: no policy yet) at record `index`; `owners` is every `principal_id`
+/// the history has bound so far, with its public key.
+fn step(
+    prev: Option<&RecoveryPolicy>,
+    next: &RecoveryPolicy,
+    index: usize,
+    owners: &mut Vec<(PrincipalId, [u8; ED25519_KEY_LEN])>,
+) -> Result<(), PolicyFoldError> {
+    let expected = prev.map_or(Some(1), |p| p.policy_generation.checked_add(1));
+    if expected != Some(next.policy_generation) {
+        return Err(PolicyFoldError::GenerationGap {
+            index,
+            expected: expected.unwrap_or(u64::MAX),
+            found: next.policy_generation,
+        });
+    }
+    for k in &next.keys {
+        match prev.and_then(|p| p.keys.iter().find(|o| o.public_key == k.public_key)) {
+            Some(old) => {
+                if old.key_generation != k.key_generation {
+                    return Err(PolicyFoldError::KeyGenerationChanged { index });
+                }
+                // a carried key keeps the principal it has; one without may gain one (slice 1b sets it)
+                if old.principal_id.is_some() && old.principal_id != k.principal_id {
+                    return Err(PolicyFoldError::PrincipalChanged { index });
+                }
+            }
+            None => {
+                if k.key_generation != next.policy_generation {
+                    return Err(PolicyFoldError::NewKeyGeneration { index });
+                }
+            }
+        }
+        if let Some(pid) = k.principal_id {
+            match owners.iter().find(|(p, _)| *p == pid) {
+                Some((_, pk)) if *pk != k.public_key => {
+                    return Err(PolicyFoldError::PrincipalMoved { index });
+                }
+                Some(_) => {}
+                None => owners.push((pid, k.public_key)),
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Folds the `0x8012` records of a journal, in seq order, as `(payload_version, payload)`: the current policy, or
+/// `None` when there is none.
+///
+/// # Errors
+/// [`PolicyFoldError`]: the history is damaged.
+pub fn fold<'a>(
+    records: impl IntoIterator<Item = (u16, &'a [u8])>,
+) -> Result<Option<RecoveryPolicy>, PolicyFoldError> {
+    let mut current: Option<RecoveryPolicy> = None;
+    let mut owners = Vec::new();
+    for (index, (version, bytes)) in records.into_iter().enumerate() {
+        let next = decode_recovery_policy(bytes, version)
+            .map_err(|_| PolicyFoldError::Undecodable { index })?;
+        step(current.as_ref(), &next, index, &mut owners)?;
+        current = Some(next);
+    }
+    Ok(current)
+}
+
+/// The policy that replaces `prev` with `public_keys` (sorted, unique, 1..=8): generation +1; a key carried from
+/// `prev` keeps its `key_generation` and `principal_id`; a new key gets the new generation and no principal.
+///
+/// # Errors
+/// [`RecoveryCodecError::Rule`] when the generation would overflow or the keys break a payload rule.
+pub fn next_policy(
+    prev: Option<&RecoveryPolicy>,
+    public_keys: &[[u8; ED25519_KEY_LEN]],
+    set_unix_ms: u64,
+) -> Res<RecoveryPolicy> {
+    let policy_generation = prev
+        .map_or(Some(1), |p| p.policy_generation.checked_add(1))
+        .ok_or(RecoveryCodecError::Rule("policy_generation overflows"))?;
+    let mut keys: Vec<RecoveryKey> = public_keys
+        .iter()
+        .map(
+            |pk| match prev.and_then(|p| p.keys.iter().find(|k| k.public_key == *pk)) {
+                Some(old) => old.clone(),
+                None => RecoveryKey {
+                    alg: KeyAlg::Ed25519,
+                    public_key: *pk,
+                    principal_id: None,
+                    key_generation: policy_generation,
+                },
+            },
+        )
+        .collect();
+    keys.sort_by_key(|k| k.public_key);
+    let p = RecoveryPolicy {
+        policy_generation,
+        keys,
+        set_unix_ms,
+    };
+    check(&p)?;
+    Ok(p)
+}
+
+/// The `key_id` of a public key whose SHA-256 is `digest`: `"sha256:"` and 64 lowercase hex characters.
+#[must_use]
+pub fn key_id(digest: &[u8; 32]) -> String {
+    let mut s = String::with_capacity(71);
+    s.push_str("sha256:");
+    for b in digest {
+        for nibble in [b >> 4, b & 0x0f] {
+            s.push(HEX.get(usize::from(nibble)).map_or('0', |h| char::from(*h)));
+        }
+    }
+    s
+}
+
+const HEX: &[u8; 16] = b"0123456789abcdef";
+const B64URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+const B64STD: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+/// Unpadded base64url (RFC 4648 §5) of `bytes`.
+#[must_use]
+pub fn b64url_encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len().div_ceil(3).saturating_mul(4));
+    for chunk in bytes.chunks(3) {
+        let b = [
+            chunk.first().copied().unwrap_or(0),
+            chunk.get(1).copied().unwrap_or(0),
+            chunk.get(2).copied().unwrap_or(0),
+        ];
+        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        let digits = chunk.len().saturating_add(1);
+        for i in 0..digits {
+            let shift = 18u32.saturating_sub(u32::try_from(i).unwrap_or(0).saturating_mul(6));
+            let idx = usize::try_from((n >> shift) & 63).unwrap_or(0);
+            out.push(B64URL.get(idx).map_or('A', |c| char::from(*c)));
+        }
+    }
+    out
+}
+
+fn b64_decode(text: &str, alphabet: &[u8; 64], padded: bool) -> Option<Vec<u8>> {
+    let body = if padded {
+        if !text.len().is_multiple_of(4) {
+            return None;
+        }
+        text.trim_end_matches('=')
+    } else {
+        text
+    };
+    if padded && text.len().saturating_sub(body.len()) > 2 {
+        return None;
+    }
+    let digits: Vec<u32> = body
+        .bytes()
+        .map(|c| {
+            alphabet
+                .iter()
+                .position(|a| *a == c)
+                .and_then(|p| u32::try_from(p).ok())
+        })
+        .collect::<Option<_>>()?;
+    if digits.len() % 4 == 1 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(digits.len().saturating_mul(3) / 4);
+    for chunk in digits.chunks(4) {
+        let mut n = 0u32;
+        for (i, d) in chunk.iter().enumerate() {
+            n |= d << (18u32.saturating_sub(u32::try_from(i).unwrap_or(0).saturating_mul(6)));
+        }
+        let [_, b0, b1, b2] = n.to_be_bytes();
+        let bytes = [b0, b1, b2];
+        let take = chunk.len().saturating_sub(1);
+        // canonical: the bits after the last whole byte are zero
+        let unused = match take {
+            1 => n & 0xFFFF,
+            2 => n & 0xFF,
+            _ => 0,
+        };
+        if unused != 0 {
+            return None;
+        }
+        out.extend_from_slice(bytes.get(..take)?);
+    }
+    Some(out)
+}
+
+/// Decodes canonical unpadded base64url; `None` for any other text.
+#[must_use]
+pub fn b64url_decode(text: &str) -> Option<Vec<u8>> {
+    b64_decode(text, B64URL, false)
+}
+
+/// Decodes canonical padded standard base64 (RFC 4648 §4, as PEM carries it); `None` for any other text.
+#[must_use]
+pub fn b64_std_decode(text: &str) -> Option<Vec<u8>> {
+    b64_decode(text, B64STD, true)
+}
+
+/// One key of [`RecoveryPolicyRequest`]. `alg` is the algorithm's name; a number or any name other than `ed25519` is a
+/// field error, never a 400.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecoveryKeyInput {
+    pub alg: AlgInput,
+    /// Unpadded base64url of the raw 32-byte public key.
+    pub public_key: String,
+}
+
+/// The `alg` member as sent: a name, or a number (never accepted, so the field error names it).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum AlgInput {
+    Name(String),
+    Code(u64),
+}
+
+/// The body of `POST /local/v1/recovery/policy`: the whole new key set.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecoveryPolicyRequest {
+    pub keys: Vec<RecoveryKeyInput>,
+}
+
+impl RecoveryPolicyRequest {
+    /// The request's public keys, sorted and checked: 1..=8 keys, each `ed25519` with a 32-byte base64url key, none
+    /// twice. `None` for anything else (the route's 422 `MGT_FIELD_INVALID`, field `keys`).
+    #[must_use]
+    pub fn public_keys(&self) -> Option<Vec<[u8; ED25519_KEY_LEN]>> {
+        if self.keys.is_empty() || self.keys.len() > MAX_KEYS {
+            return None;
+        }
+        let mut out = Vec::with_capacity(self.keys.len());
+        for k in &self.keys {
+            if k.alg != AlgInput::Name(ALG_ED25519.to_owned()) {
+                return None;
+            }
+            let raw = b64url_decode(&k.public_key)?;
+            out.push(<[u8; ED25519_KEY_LEN]>::try_from(raw.as_slice()).ok()?);
+        }
+        out.sort_unstable();
+        if out.windows(2).any(|w| matches!(w, [a, b] if a == b)) {
+            return None;
+        }
+        Some(out)
+    }
+}
+
+/// One key of [`RecoveryPolicyView`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecoveryKeyView {
+    /// `sha256:` and the hex SHA-256 of the public key.
+    pub key_id: String,
+    pub alg: String,
+    /// Unpadded base64url of the raw public key (not a secret).
+    pub public_key: String,
+    /// The policy generation that added the key, as a decimal string (SEAM-02 §3.8).
+    pub key_generation: String,
+}
+
+/// The answer of both policy routes. `generation` is a decimal string: `"0"` with no keys when no policy is set.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecoveryPolicyView {
+    pub generation: String,
+    pub keys: Vec<RecoveryKeyView>,
+}
+
+impl RecoveryPolicyView {
+    /// The view of `p` (`None`: no policy), with `sha256` the caller's SHA-256 (this crate has no digest).
+    #[must_use]
+    pub fn of(p: Option<&RecoveryPolicy>, sha256: impl Fn(&[u8]) -> [u8; 32]) -> Self {
+        match p {
+            None => RecoveryPolicyView {
+                generation: "0".to_owned(),
+                keys: Vec::new(),
+            },
+            Some(p) => RecoveryPolicyView {
+                generation: p.policy_generation.to_string(),
+                keys: p
+                    .keys
+                    .iter()
+                    .map(|k| RecoveryKeyView {
+                        key_id: key_id(&sha256(&k.public_key)),
+                        alg: k.alg.name().to_owned(),
+                        public_key: b64url_encode(&k.public_key),
+                        key_generation: k.key_generation.to_string(),
+                    })
+                    .collect(),
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::indexing_slicing, clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    fn key(b: u8, generation: u64) -> RecoveryKey {
+        RecoveryKey {
+            alg: KeyAlg::Ed25519,
+            public_key: [b; 32],
+            principal_id: None,
+            key_generation: generation,
+        }
+    }
+
+    #[test]
+    fn base64_round_trips_and_refuses_non_canonical_text() {
+        for n in 0..40usize {
+            let b: Vec<u8> = (0..n).map(|i| u8::try_from(i * 7 % 256).unwrap()).collect();
+            assert_eq!(b64url_decode(&b64url_encode(&b)).unwrap(), b, "{n}");
+        }
+        assert_eq!(b64url_encode(b"\xfb\xff"), "-_8");
+        assert_eq!(b64url_decode("-_8").unwrap(), b"\xfb\xff");
+        // non-canonical trailing bits, padding, a lone digit and a foreign character are refused
+        assert!(b64url_decode("-_9").is_none());
+        assert!(b64url_decode("-_8=").is_none());
+        assert!(b64url_decode("A").is_none());
+        assert!(b64url_decode("+/8").is_none());
+        assert_eq!(b64_std_decode("+/8=").unwrap(), b"\xfb\xff");
+        assert!(b64_std_decode("+/8").is_none());
+        assert!(b64_std_decode("+/9=").is_none());
+    }
+
+    #[test]
+    fn alg_codes_other_than_1_are_refused() {
+        assert_eq!(KeyAlg::from_code(1), Some(KeyAlg::Ed25519));
+        for c in [0, 2, 3, u64::MAX] {
+            assert_eq!(KeyAlg::from_code(c), None, "{c}");
+        }
+    }
+
+    #[test]
+    fn the_request_keys_are_checked_sorted_and_unique() {
+        let k = |alg: AlgInput, pk: &[u8]| RecoveryKeyInput {
+            alg,
+            public_key: b64url_encode(pk),
+        };
+        let ed = || AlgInput::Name("ed25519".into());
+        let r = RecoveryPolicyRequest {
+            keys: vec![k(ed(), &[2; 32]), k(ed(), &[1; 32])],
+        };
+        assert_eq!(r.public_keys().unwrap(), vec![[1; 32], [2; 32]]);
+        for bad in [
+            vec![],
+            (0..9u8).map(|i| k(ed(), &[i; 32])).collect(),
+            vec![k(ed(), &[1; 32]), k(ed(), &[1; 32])],
+            vec![k(ed(), &[1; 31])],
+            vec![k(ed(), &[1; 33])],
+            vec![k(AlgInput::Name("ml-dsa-65".into()), &[1; 32])],
+            vec![k(AlgInput::Name("ED25519".into()), &[1; 32])],
+            vec![k(AlgInput::Code(0), &[1; 32])],
+            vec![k(AlgInput::Code(1), &[1; 32])],
+            vec![k(AlgInput::Code(2), &[1; 32])],
+        ] {
+            assert!(
+                RecoveryPolicyRequest { keys: bad.clone() }
+                    .public_keys()
+                    .is_none(),
+                "{bad:?}"
+            );
+        }
+        // a member the body does not define is refused by the parser
+        assert!(serde_json::from_str::<RecoveryPolicyRequest>(r#"{"keys":[],"x":1}"#).is_err());
+        assert!(
+            serde_json::from_str::<RecoveryPolicyRequest>(
+                r#"{"keys":[{"alg":"ed25519","public_key":"AA","principal_id":"x"}]}"#
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn next_policy_carries_key_generations_and_principals() {
+        let pid = PrincipalId::from_bytes([7; 16]).unwrap();
+        let mut g1 = next_policy(None, &[[1; 32], [2; 32]], 5).unwrap();
+        assert_eq!(g1.policy_generation, 1);
+        g1.keys[0].principal_id = Some(pid);
+        let g2 = next_policy(Some(&g1), &[[3; 32], [1; 32]], 6).unwrap();
+        assert_eq!(g2.policy_generation, 2);
+        assert_eq!(
+            g2.keys[0],
+            RecoveryKey {
+                principal_id: Some(pid),
+                ..key(1, 1)
+            }
+        );
+        assert_eq!(g2.keys[1], key(3, 2));
+        let a = encode_recovery_policy(&g1).unwrap();
+        let b = encode_recovery_policy(&g2).unwrap();
+        assert_eq!(
+            fold([(1, a.as_slice()), (1, b.as_slice())]).unwrap(),
+            Some(g2)
+        );
+        assert_eq!(fold(std::iter::empty()).unwrap(), None);
+    }
+
+    #[test]
+    fn a_damaged_history_is_refused_by_the_fold() {
+        let enc = |p: &RecoveryPolicy| encode_recovery_policy(p).unwrap();
+        let g1 = next_policy(None, &[[1; 32]], 0).unwrap();
+        let g2 = next_policy(Some(&g1), &[[1; 32], [2; 32]], 0).unwrap();
+        let mut g3 = next_policy(Some(&g2), &[[1; 32], [2; 32]], 0).unwrap();
+        let (e1, e2) = (enc(&g1), enc(&g2));
+        // a gap: generation 1 then 3
+        assert!(matches!(
+            fold([(1, e1.as_slice()), (1, enc(&g3).as_slice())]),
+            Err(PolicyFoldError::GenerationGap {
+                index: 1,
+                expected: 2,
+                found: 3
+            })
+        ));
+        // a first record that is not generation 1
+        assert!(matches!(
+            fold([(1, e2.as_slice())]),
+            Err(PolicyFoldError::GenerationGap { index: 0, .. })
+        ));
+        // a carried key whose key_generation changed
+        let mut bad = g2.clone();
+        bad.keys[0].key_generation = 2;
+        assert!(matches!(
+            fold([(1, e1.as_slice()), (1, enc(&bad).as_slice())]),
+            Err(PolicyFoldError::KeyGenerationChanged { index: 1 })
+        ));
+        // a new key whose key_generation is not the record's
+        let mut bad = g2.clone();
+        bad.keys[1].key_generation = 1;
+        assert!(matches!(
+            fold([(1, e1.as_slice()), (1, enc(&bad).as_slice())]),
+            Err(PolicyFoldError::NewKeyGeneration { index: 1 })
+        ));
+        // principal_id: a carried key's changes (or is dropped), or one moves to another key
+        let (p, q) = (
+            PrincipalId::from_bytes([7; 16]).unwrap(),
+            PrincipalId::from_bytes([8; 16]).unwrap(),
+        );
+        let mut g2p = g2.clone();
+        g2p.keys[0].principal_id = Some(p);
+        let e2p = enc(&g2p);
+        for (k0, k1, want) in [
+            (
+                Some(q),
+                None,
+                PolicyFoldError::PrincipalChanged { index: 2 },
+            ),
+            (None, None, PolicyFoldError::PrincipalChanged { index: 2 }),
+            (
+                Some(p),
+                Some(p),
+                PolicyFoldError::PrincipalMoved { index: 2 },
+            ),
+        ] {
+            g3.keys[0].principal_id = k0;
+            g3.keys[1].principal_id = k1;
+            assert_eq!(
+                fold([
+                    (1, e1.as_slice()),
+                    (1, e2p.as_slice()),
+                    (1, enc(&g3).as_slice())
+                ]),
+                Err(want),
+                "{k0:?} {k1:?}"
+            );
+        }
+        // PRESERVE: the carried key keeps p, and the other key gains a principal of its own
+        g3.keys[0].principal_id = Some(p);
+        g3.keys[1].principal_id = Some(q);
+        assert_eq!(
+            fold([
+                (1, e1.as_slice()),
+                (1, e2p.as_slice()),
+                (1, enc(&g3).as_slice())
+            ])
+            .unwrap(),
+            Some(g3.clone())
+        );
+        // an undecodable record
+        assert!(matches!(
+            fold([(1, e1.as_slice()), (2, e2.as_slice())]),
+            Err(PolicyFoldError::Undecodable { index: 1 })
+        ));
+    }
+}
