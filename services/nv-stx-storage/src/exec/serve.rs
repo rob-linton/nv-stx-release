@@ -2899,14 +2899,6 @@ pub(crate) fn serving<T: Send>(io: &mut dyn StreamIo, op: impl FnOnce() -> T + S
     })
 }
 
-/// The answer to a CompleteMultipartUpload: `Completed { Committed { internal_generation, public_version_id empty (an
-/// unversioned bucket names no version), etag, commit_id } }` with no audit required, or the refusal mapped as the
-/// DELETE maps its own: `ERR_UNSUPPORTED` is METHOD_UNSUPPORTED (8: a versioned bucket, a pipeline that moved, a
-/// zero-length part); everything else by `engine_status`: `ERR_CONCEALED_NOT_FOUND` (no such upload),
-/// `S3_PART_INVALID`, `S3_PART_ORDER_INVALID`, `S3_PART_TOO_SMALL`, `S3_ENTITY_TOO_LARGE` and `IO_PUBLISH_CONFLICT`
-/// are FAILED (23) carrying their code; `IO_INTEGRITY_FAILURE`, `IO_GENERATION_EXISTS` and `ERR_INTERNAL` are
-/// INTERNAL; `IO_COMMIT_AMBIGUOUS` (effect unknown) is OUTCOME_UNKNOWN; a store deadline or authority loss keeps its
-/// own status.
 /// WP-D2-02 (SEAM-16 §3.9 0x0006, §3.10.4 `deny` policy): a CompleteMultipartUpload with a bound `object.pre-publish`
 /// gate. object-io reads the assembly without locks and asks the gate before the commit transaction opens
 /// (INV-EXT-17); every answer but an accepted proposal refuses with nothing published, and the commit publishes only
@@ -2935,6 +2927,14 @@ fn gated_complete(
         .block_on(complete_upload_gated(host.meta.authority(), req, gate))
 }
 
+/// The answer to a CompleteMultipartUpload: `Completed { Committed { internal_generation, public_version_id empty (an
+/// unversioned bucket names no version), etag, commit_id } }` with no audit required, or the refusal mapped as the
+/// DELETE maps its own: `ERR_UNSUPPORTED` is METHOD_UNSUPPORTED (8: a versioned bucket, a pipeline that moved, a
+/// zero-length part); everything else by `engine_status`: `ERR_CONCEALED_NOT_FOUND` (no such upload),
+/// `S3_PART_INVALID`, `S3_PART_ORDER_INVALID`, `S3_PART_TOO_SMALL`, `S3_ENTITY_TOO_LARGE` and `IO_PUBLISH_CONFLICT`
+/// are FAILED (23) carrying their code; `IO_INTEGRITY_FAILURE`, `IO_GENERATION_EXISTS` and `ERR_INTERNAL` are
+/// INTERNAL; `IO_COMMIT_AMBIGUOUS` (effect unknown) is OUTCOME_UNKNOWN; a store deadline or authority loss keeps its
+/// own status.
 fn complete_answer(done: Result<CompleteOutcome, NvStxError>) -> proto::ResponseEnvelope {
     match done {
         Ok(o) => {
