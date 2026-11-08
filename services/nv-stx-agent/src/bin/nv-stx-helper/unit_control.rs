@@ -40,6 +40,7 @@ use rustix::io::Errno;
 use crate::accounts::{self, AgentIds};
 use crate::debugger;
 use crate::fsview::{self, Kind};
+use crate::journal_read;
 use crate::prepare::{ChildStatus, MAX_ACCOUNT_FILE_BYTES, run_bounded};
 use crate::queue::{self, HELPER_REL, Refusal, Taken, errno};
 use crate::release::{self, CARD_STATE, CP023, ReleaseRoot};
@@ -104,16 +105,13 @@ impl Systemctl for SystemSystemctl {
     }
 }
 
-/// The production epoch source. The persisted epoch lives in the host journal's `0x8050` records, and the helper has
-/// no read-only host-journal reader yet (the agent's reader is its journal module, which the helper does not link):
-/// until one exists it fails closed, so no `UnitControl` passes the epoch check on a card.
-pub(crate) struct JournalEpoch;
+/// The production epoch source: the persisted epoch of the host journal's `0x8050` records beneath the host's root,
+/// read read-only by [`journal_read`] (which refuses a journal it cannot read whole, never guesses an epoch).
+pub(crate) struct JournalEpoch<'a>(pub(crate) &'a Host);
 
-impl EpochSource for JournalEpoch {
+impl EpochSource for JournalEpoch<'_> {
     fn persisted(&mut self) -> Result<DevelopmentEpoch, Refusal> {
-        Err(Refusal::refused(
-            "the persisted development epoch cannot be read by the helper yet (host-journal reader owed)",
-        ))
+        journal_read::persisted_mode(self.0).map(|(_, epoch)| epoch)
     }
 }
 
@@ -431,14 +429,14 @@ fn execute(h: &Host, plan: &Plan, sys: &mut dyn Systemctl) -> Result<String, Ref
     }
 }
 
-/// One run (module doc), with the production debugger ports (`debugger::SystemPorts`, which fail closed until the
-/// helper can read the host journal).
+/// One run (module doc), with the production debugger ports (`debugger::SystemPorts`: the mode from the host journal,
+/// the grants failing closed until their record has a codec).
 pub(crate) fn drain_queue(
     h: &Host,
     sys: &mut dyn Systemctl,
     epoch: &mut dyn EpochSource,
 ) -> Result<Done, Refusal> {
-    drain_queue_ports(h, sys, epoch, &mut debugger::SystemPorts::new().ports())
+    drain_queue_ports(h, sys, epoch, &mut debugger::SystemPorts::new(h).ports())
 }
 
 /// One run (module doc): `unit_control` goes to [`authorize`] and [`execute`], the debugger verbs to `debugger.rs`;
@@ -498,7 +496,7 @@ pub(crate) fn drain_queue_ports(
 /// The production run: report and map to the exit status.
 pub(crate) fn run_system() -> u8 {
     let result =
-        Host::system().and_then(|h| drain_queue(&h, &mut SystemSystemctl, &mut JournalEpoch));
+        Host::system().and_then(|h| drain_queue(&h, &mut SystemSystemctl, &mut JournalEpoch(&h)));
     match result {
         Ok(d) => {
             tracing::info!(svc = "agent", instance = "nv-stx-helper", origin = "core", f.done = ?d,

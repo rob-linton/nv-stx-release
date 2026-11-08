@@ -19,6 +19,7 @@ mod accounts;
 mod core_update;
 mod debugger;
 mod fsview;
+mod journal_read;
 mod prepare;
 mod queue;
 mod release;

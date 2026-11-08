@@ -649,8 +649,25 @@ fn ct_dep_59_install_is_idempotent_for_the_same_artifact() {
 // The production ports, through the queue
 // ---------------------------------------------------------------------------------------------------------------
 
+/// Drains `v` with the production development facts (the host journal beneath the bed's root) and the other ports
+/// fake.
+fn drain_journal(b: &Bed, f: &mut Fakes, v: &serde_json::Value) -> Result<Done, Refusal> {
+    put(b, v);
+    let mut journal = JournalDevState(&b.host);
+    let mut ports = Ports {
+        dev: &mut journal,
+        procs: &mut f.procs,
+        launcher: &mut f.launcher,
+        manifests: &mut f.man,
+        poll: Duration::from_millis(1),
+        attach_deadline: Duration::from_millis(40),
+    };
+    drain_queue_ports(&b.host, &mut NoSystemctl, &mut Epoch3, &mut ports)
+}
+
 #[test]
 fn ct_dep_59_production_dev_state_refuses_every_debugger_verb_with_zero_spawns() {
+    // no host journal: every verb refuses, nothing is spawned or installed
     let b = bed();
     let mut f = fakes(&b);
     for (i, v) in [install_req(&b), launch_req(&b), stop_req(&[DEBUGGER])]
@@ -658,18 +675,12 @@ fn ct_dep_59_production_dev_state_refuses_every_debugger_verb_with_zero_spawns()
         .enumerate()
     {
         let v = with_id(v, 20 + u32::try_from(i).unwrap());
-        put(&b, &v);
-        let mut journal = JournalDevState;
-        let mut ports = Ports {
-            dev: &mut journal,
-            procs: &mut f.procs,
-            launcher: &mut f.launcher,
-            manifests: &mut f.man,
-            poll: Duration::from_millis(1),
-            attach_deadline: Duration::from_millis(40),
-        };
-        let e = drain_queue_ports(&b.host, &mut NoSystemctl, &mut Epoch3, &mut ports).unwrap_err();
-        assert!(e.detail.contains("reader owed"), "{}", e.detail);
+        let e = drain_journal(&b, &mut f, &v).unwrap_err();
+        assert!(
+            e.detail.contains("host journal does not exist"),
+            "{}",
+            e.detail
+        );
         assert_eq!(
             result(&b, v["request_id"].as_str().unwrap())["outcome"],
             "refused"
@@ -677,10 +688,18 @@ fn ct_dep_59_production_dev_state_refuses_every_debugger_verb_with_zero_spawns()
     }
     assert!(f.calls().is_empty());
     assert!(!tools(&b).exists());
+    // a journal in production: refused by the mode, still nothing spawned
+    let b = bed();
+    let mut f = fakes(&b);
+    crate::journal_read::tests::write_journal(&b.dir, &[]);
+    let e = drain_journal(&b, &mut f, &install_req(&b)).unwrap_err();
+    assert!(e.detail.contains("node mode is production"), "{}", e.detail);
+    assert!(f.calls().is_empty());
+    assert!(!tools(&b).exists());
     // the production entry point itself (every port the real one) refuses too
     put(&b, &with_id(launch_req(&b), 29));
-    let e = drain_queue(&b.host, &mut NoSystemctl, &mut JournalEpoch).unwrap_err();
-    assert!(e.detail.contains("reader owed"));
+    let e = drain_queue(&b.host, &mut NoSystemctl, &mut JournalEpoch(&b.host)).unwrap_err();
+    assert!(e.detail.contains("node mode is production"), "{}", e.detail);
     // and the production manifest source refuses while the agent has staged no manifest beside the tree
     let mut m = StagedManifests;
     assert!(
@@ -689,6 +708,45 @@ fn ct_dep_59_production_dev_state_refuses_every_debugger_verb_with_zero_spawns()
             .detail
             .contains("is not staged beside its tree")
     );
+}
+
+/// The production mode port over a journal in development at the request's epoch: `InstallDebugTool` passes (the mode
+/// is read from the journal, the rest of its checks as before), `StopDebugger` reaches its own-table check, and
+/// `LaunchDebugger` stops at the grants, which have no reader, with nothing spawned. A stale epoch still refuses.
+#[test]
+fn ct_dep_59_the_journal_mode_admits_install_and_stop_and_launch_stops_at_the_grants() {
+    let b = bed();
+    let mut f = fakes(&b);
+    crate::journal_read::tests::write_journal(&b.dir, &[(NodeMode::Development, EPOCH)]);
+    assert_eq!(
+        drain_journal(&b, &mut f, &install_req(&b)),
+        Ok(Done::Executed)
+    );
+    assert_eq!(result(&b, OP_INSTALL)["outcome"], "executed");
+    assert_eq!(
+        std::fs::read(tool_dir(&b).join("bin/gdbserver")).unwrap(),
+        GDBSERVER
+    );
+    let e = drain_journal(&b, &mut f, &launch_req(&b)).unwrap_err();
+    assert!(e.detail.contains("grant reader owed"), "{}", e.detail);
+    let e = drain_journal(&b, &mut f, &stop_req(&[77])).unwrap_err();
+    assert!(
+        e.detail.contains("is not a debugger this helper launched"),
+        "{}",
+        e.detail
+    );
+    assert!(f.calls().is_empty(), "{:?}", f.calls());
+    // the journal one epoch ahead of the request: refused by the epoch
+    let b = bed();
+    let mut f = fakes(&b);
+    crate::journal_read::tests::write_journal(&b.dir, &[(NodeMode::Development, EPOCH + 1)]);
+    let e = drain_journal(&b, &mut f, &install_req(&b)).unwrap_err();
+    assert!(
+        e.detail.contains("is not the persisted epoch 4"),
+        "{}",
+        e.detail
+    );
+    nothing_installed(&b);
 }
 
 // ---------------------------------------------------------------------------------------------------------------
