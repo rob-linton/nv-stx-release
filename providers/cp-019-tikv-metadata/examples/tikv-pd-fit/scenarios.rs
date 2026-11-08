@@ -2970,6 +2970,190 @@ async fn s31_expiry(raw: &TransactionClient, header: &[u8], start: u64) -> Resul
         .ok_or_else(|| format!("S31: no lock of start_ts {start}"))
 }
 
+/// S31 mixed (patch 0007 review M1): ONE transaction's expired shape-B pessimistic lock `s1` (its primary, the head,
+/// never locked) and its prewrite (Put) lock `s2`, met by a reader in ONE resolve batch, the pessimistic lock first.
+/// The owner is alive but slow: its 2PC prewrite lands one key per wave (test hook `PREWRITE_WAVES`): `s2`'s Put;
+/// then, after the reader saw both locks, `s1`'s Lock; then, after the reader resolved, its primary (an unlocked
+/// Insert, `DoConstraintCheck`), and it commits. `s1`'s CheckTxnStatus answers LockNotExistDoNothing, a status that
+/// is not final (client-go's StatusCacheable/IsRolledBack exclude it): reused for `s2`, it rolls `s2` back with no
+/// rollback record on the primary, so the owner's primary commits and `s2` is lost. Pass: never lost (the head and
+/// `s2` both committed with the owner's commit reported, or neither with its commit refused).
+#[cfg(feature = "test-doubles")]
+async fn s31_mixed(
+    raw: &TransactionClient,
+    bucket: BucketId,
+    header: &[u8],
+) -> Result<Vec<String>, String> {
+    use std::sync::atomic::Ordering::Relaxed;
+    use tikv_client::TimestampExt;
+    use tikv_client::nvstx_hooks::switches as h;
+    use tikv_client::transaction::HeartbeatOption;
+    struct Waves;
+    impl Drop for Waves {
+        fn drop(&mut self) {
+            if let Ok(mut w) = h::PREWRITE_WAVES.lock() {
+                w.clear();
+            }
+            h::PREWRITE_GATE.store(0, Relaxed);
+            h::PREWRITE_WAVES_SENT.store(0, Relaxed);
+        }
+    }
+    let o = s31_obj(bucket, "s31/mixed", 0x38)?;
+    let (head, s1) = (o.head.clone(), o.ver.clone());
+    let s2 = s31_obj(bucket, "s31/mixed", 0x39)?.ver;
+    let mut lines = Vec::new();
+    let mut owner = raw
+        .begin_with_options(
+            TransactionOptions::new_pessimistic()
+                .heartbeat_option(HeartbeatOption::NoHeartbeat)
+                .drop_check(CheckLevel::None),
+        )
+        .await
+        .map_err(|e| format!("mixed begin: {e}"))?;
+    let start = owner.start_timestamp().version();
+    if let Ok(mut p) = h::PRIMARY_OVERRIDE.lock() {
+        *p = Some(head.clone());
+    }
+    let locked = owner.lock_keys(vec![s1.clone()]).await;
+    if let Ok(mut p) = h::PRIMARY_OVERRIDE.lock() {
+        *p = None;
+    }
+    locked.map_err(|e| format!("mixed lock s1: {e}"))?;
+    owner
+        .put(s2.clone(), b"s31-mixed-s2".to_vec())
+        .await
+        .map_err(|e| format!("mixed put s2: {e}"))?;
+    owner
+        .insert_unlocked(head.clone(), b"s31-mixed-head".to_vec())
+        .await
+        .map_err(|e| format!("mixed insert head: {e}"))?;
+    let _waves = Waves;
+    if let Ok(mut w) = h::PREWRITE_WAVES.lock() {
+        *w = vec![s2.clone(), s1.clone(), head.clone()];
+    }
+    h::PREWRITE_GATE.store(0, Relaxed);
+    h::PREWRITE_WAVES_SENT.store(0, Relaxed);
+    let sent = |n: u64| async move {
+        for _ in 0..1200 {
+            if h::PREWRITE_WAVES_SENT.load(Relaxed) >= n {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        Err(format!("mixed: prewrite wave {n} never landed"))
+    };
+    let drive = async {
+        sent(1).await?;
+        // past both locks' TTL (each its start_ts's physical ms plus its own TTL)
+        let mut batch = Vec::new();
+        for _ in 0..60 {
+            let locks: Vec<_> = s31_locks(raw, header, None)
+                .await?
+                .into_iter()
+                .filter(|l| l.lock_version == start)
+                .collect();
+            let expiry = locks
+                .iter()
+                .map(|l| {
+                    i64::try_from(l.lock_version >> 18)
+                        .unwrap_or(i64::MAX)
+                        .saturating_add(i64::try_from(l.lock_ttl).unwrap_or(i64::MAX))
+                })
+                .max()
+                .ok_or("mixed: no lock of the owner")?;
+            if s31_now_ms(raw).await? > expiry + 500 {
+                batch = locks;
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        let pick = |k: &[u8]| batch.iter().find(|l| l.key == k).cloned();
+        let (l1, l2) = match (pick(&s1), pick(&s2)) {
+            (Some(a), Some(b)) => (a, b),
+            _ => {
+                return Err(format!(
+                    "mixed: {} lock(s) past the TTL, want s1 and s2",
+                    batch.len()
+                ));
+            }
+        };
+        let types = format!(
+            "s1 type={} s2 type={}, head locked={}",
+            l1.lock_type,
+            l2.lock_type,
+            pick(&head).is_some()
+        );
+        if l1.lock_type != 5 || l2.lock_type != 0 || pick(&head).is_some() {
+            return Err(format!(
+                "mixed: wrong shape past the TTL: {types} (want 5, 0, false)"
+            ));
+        }
+        // the owner's s1 prewrite lands between the reader's look and its resolution
+        h::PREWRITE_GATE.store(1, Relaxed);
+        sent(2).await?;
+        let ts = raw.current_timestamp().await.map_err(|e| e.to_string())?;
+        let live = raw
+            .resolve_locks(vec![l1, l2], ts, tikv_client::Backoff::no_backoff())
+            .await;
+        let r = format!(
+            "mixed: one batch [s1 pessimistic, s2 put] past the TTL ({types}) -> {:?}",
+            live.as_ref().map(|l| l.len()).map_err(|e| e.to_string())
+        );
+        // the owner's primary lands, then it commits
+        h::PREWRITE_GATE.store(2, Relaxed);
+        Ok::<_, String>(r)
+    };
+    let (committed, driven) = tokio::join!(owner.commit(), async {
+        let d = drive.await;
+        if d.is_err() {
+            // release the owner's waves so its commit returns
+            h::PREWRITE_GATE.store(u64::MAX, Relaxed);
+        }
+        d
+    });
+    lines.push(driven?);
+    lines.push(take_resolve_log());
+    if committed.is_err() {
+        let _ = owner.rollback().await;
+    }
+    let at = raw.current_timestamp().await.map_err(|e| e.to_string())?;
+    let mut snap = raw.snapshot(at, TransactionOptions::new_optimistic().read_only());
+    let got_head = snap
+        .get(head.clone())
+        .await
+        .map_err(|e| format!("mixed read head: {e}"))?;
+    let got_s2 = snap
+        .get(s2.clone())
+        .await
+        .map_err(|e| format!("mixed read s2: {e}"))?;
+    let left = s31_locks(raw, header, None)
+        .await?
+        .iter()
+        .filter(|l| l.lock_version == start)
+        .count();
+    lines.push(format!(
+        "mixed: the owner's commit -> {}; head committed {}, s2 committed {}, its locks left {left}",
+        // the error's shape is in the resolve log (labels only: the error's text carries key bytes)
+        if committed.is_ok() { "Ok" } else { "refused" },
+        got_head.is_some(),
+        got_s2.is_some()
+    ));
+    // the owner's test values are not CP-019 records: remove them
+    raw_write(raw, head.clone(), None).await?;
+    raw_write(raw, s2.clone(), None).await?;
+    let fail = |why: &str| Err(format!("S31 mixed: {why}\n{}", lines.join("\n")));
+    if got_head.is_some() && got_s2.is_none() {
+        return fail("the owner's primary committed but its secondary s2 was rolled back (LOST)");
+    }
+    if got_head.is_some() != got_s2.is_some() || committed.is_ok() != got_head.is_some() {
+        return fail("the outcome is not all-or-nothing as the owner's commit reported");
+    }
+    if left > 0 {
+        return fail("the owner's locks are left");
+    }
+    Ok(lines)
+}
+
 /// S31 (#1521 kind 2, real TiKV; vendored-client patch 0007): the lock shapes a kill -9 of a CP-019 publication can
 /// leave (`s31_crash`: A, B, C), and how each is resolved, as client-go resolves them (lock_resolver.go @ a0d0bf6):
 /// - reader path (a CP-019 publication of the same object, the replay's), no cleanup: inside the lock's TTL the lock
@@ -2979,7 +3163,12 @@ async fn s31_expiry(raw: &TransactionClient, header: &[u8], start: u64) -> Resul
 /// - cleanup path (the client's `cleanup_locks` over the namespace range, GC semantics): fresh crashes are removed at
 ///   once, whatever their TTL, `resolved_locks` = the locks actually removed, and each object then publishes;
 /// - deny arm: a LIVE owner holding a shape-B lock (its primary not yet locked) inside its TTL is waited on, not rolled
-///   back, by the reader path, and the owner then locks its primary, writes and commits.
+///   back, by the reader path, and the owner then locks its primary, writes and commits;
+/// - mixed (`s31_mixed`, review M1): a pessimistic lock's non-final status is never reused for its transaction's
+///   prewrite lock in the same batch.
+///
+/// Each reader-path shape crashes just before its own publication, and the deny arm's owner just before the reader's,
+/// so the wait inside the TTL is asserted; a publication that outlasts the TTL proves nothing and fails the scenario.
 ///
 /// Before patch 0007 the reader path failed with `txn_not_found` forever and `cleanup_locks` counted pessimistic
 /// locks it left in place (#1521 bed, `resolved=80` on every pass).
@@ -2990,7 +3179,7 @@ async fn s31_crashed_publication_locks(
     bucket: BucketId,
 ) -> Result<(), String> {
     let header = [&[0x01u8, 0x30][..], &[1u8; 16], &[2u8; 16]].concat();
-    let s = scope(1, 2)?;
+    // each publication takes a fresh scope (its deadline is 60 s; the scenario runs longer)
     let mut report = vec!["S31".to_owned()];
     macro_rules! check {
         ($cond:expr, $($why:tt)*) => {
@@ -3005,8 +3194,14 @@ async fn s31_crashed_publication_locks(
     };
     let _ = take_resolve_log();
 
-    // reader path: crash A, B, C, then publish each inside the TTL (refused, locks kept), then past it (published)
+    // mixed: one batch of a pessimistic lock with a non-final status and a prewrite lock of the same transaction
+    report.extend(Box::pin(s31_mixed(raw, bucket, &header)).await?);
+
+    // reader path: each shape crashes just before its own publication, which must end inside the lock's TTL and be
+    // refused with the locks kept (a publication that outlasts the TTL proves no wait: a failure, never a pass); then,
+    // past every TTL, each publishes
     let mut dead = Vec::new();
+    let mut last_expiry = 0i64;
     for (shape, tag) in [('A', 0x31u8), ('B', 0x32), ('C', 0x33)] {
         let o = s31_obj(bucket, &format!("s31/r{shape}"), tag)?;
         let (t, start) = s31_crash(raw, &o, shape, false).await?;
@@ -3016,58 +3211,42 @@ async fn s31_crashed_publication_locks(
             "reader {shape}: crashed start_ts={start}, {n} lock(s)"
         ));
         check!(n > 0, "S31 reader {shape}: the crash left no lock");
-        dead.push((shape, o, start));
-    }
-    report.push(lock_census(raw, &header, "reader, after the crashes").await?);
-    // the shapes whose first publication already landed (it outlasted the lock's TTL)
-    let mut published = Vec::new();
-    for (shape, o, start) in &dead {
-        let expires = s31_expiry(raw, &header, *start).await?;
-        let p = publish(auth, &s, bucket, &o.k, &o.g, &o.c, None).await;
+        report.push(lock_census(raw, &header, &format!("reader {shape}, after its crash")).await?);
+        let expires = s31_expiry(raw, &header, start).await?;
+        last_expiry = last_expiry.max(expires);
+        let p = publish(auth, &scope(1, 2)?, bucket, &o.k, &o.g, &o.c, None).await;
         let end = s31_now_ms(raw).await?;
-        let left = mine(&s31_locks(raw, &header, None).await?, *start);
+        let left = mine(&s31_locks(raw, &header, None).await?, start);
         let inside = end < expires;
-        if p.is_ok() {
-            published.push(*shape);
-        }
         report.push(format!(
             "reader {shape}: publish -> {:?}, its locks left {left}, ended {} ms {} the lock's expiry",
             p.as_ref().map(|_| ()).map_err(|e| e.code()),
             (expires - end).abs(),
             if inside { "before" } else { "after" }
         ));
-        // only a publication that ended inside the lock's TTL proves the wait; one that outlasted it may roll back
-        if inside {
-            check!(
-                p.is_err(),
-                "S31 reader {shape}: published over a lock inside its TTL"
-            );
-            check!(
-                left > 0,
-                "S31 reader {shape}: a lock inside its TTL was removed"
-            );
-        }
+        check!(
+            inside,
+            "S31 reader {shape}: INCONCLUSIVE: the publication outlasted the lock's TTL, so its wait is unproven"
+        );
+        check!(
+            p.is_err(),
+            "S31 reader {shape}: published over a lock inside its TTL"
+        );
+        check!(
+            left > 0,
+            "S31 reader {shape}: a lock inside its TTL was removed"
+        );
+        dead.push((shape, o, start));
     }
     report.push(take_resolve_log());
-    // past every lock's TTL (20 s from its start_ts)
-    tokio::time::sleep(Duration::from_secs(22)).await;
+    // past every lock's TTL (each its start_ts's physical ms plus its own TTL)
+    let wait = last_expiry.saturating_sub(s31_now_ms(raw).await?) + 2_000;
+    tokio::time::sleep(Duration::from_millis(u64::try_from(wait).unwrap_or(0))).await;
     for (shape, o, start) in &dead {
-        if published.contains(shape) {
-            // its first publication landed; publishing the same generation again would be refused by design
-            let left = mine(&s31_locks(raw, &header, None).await?, *start);
-            report.push(format!(
-                "reader {shape}: published by its first try, its locks left {left}"
-            ));
-            check!(
-                left == 0,
-                "S31 reader {shape}: locks left after the publication"
-            );
-            continue;
-        }
         // the kernel's retry of MD_CONFLICT, bounded: a try may only fail on TiKV's one-phase-commit decline (a
         // publication that waited past the 2 s async-commit window commits too late for 1PC; CP-019 rolls it back,
         // turns 1PC off and answers MD_CONFLICT, so the retry commits in two phases), never on a lock
-        let mut p = publish(auth, &s, bucket, &o.k, &o.g, &o.c, None).await;
+        let mut p = publish(auth, &scope(1, 2)?, bucket, &o.k, &o.g, &o.c, None).await;
         let mut tries = 1;
         while p.is_err() && tries < 3 {
             let log = take_resolve_log();
@@ -3080,7 +3259,7 @@ async fn s31_crashed_publication_locks(
                 declined,
                 "S31 reader {shape}: a publication past the TTL failed other than by a 1PC decline (kind 2)"
             );
-            p = publish(auth, &s, bucket, &o.k, &o.g, &o.c, None).await;
+            p = publish(auth, &scope(1, 2)?, bucket, &o.k, &o.g, &o.c, None).await;
             tries += 1;
         }
         let left = mine(&s31_locks(raw, &header, None).await?, *start);
@@ -3148,7 +3327,7 @@ async fn s31_crashed_publication_locks(
     for (shape, o, start) in &dead {
         let left = mine(&after, *start);
         check!(left == 0, "S31 cleanup {shape}: {left} lock(s) left");
-        let p = publish(auth, &s, bucket, &o.k, &o.g, &o.c, None).await;
+        let p = publish(auth, &scope(1, 2)?, bucket, &o.k, &o.g, &o.c, None).await;
         report.push(format!(
             "cleanup {shape}: publish -> {:?}",
             p.as_ref().map(|_| ()).map_err(|e| e.code())
@@ -3165,7 +3344,7 @@ async fn s31_crashed_publication_locks(
     let _ = take_resolve_log();
     let expires = s31_expiry(raw, &header, start).await?;
     let t0 = s31_now_ms(raw).await?;
-    let p = publish(auth, &s, bucket, &o.k, &o.g, &o.c, None).await;
+    let p = publish(auth, &scope(1, 2)?, bucket, &o.k, &o.g, &o.c, None).await;
     let t1 = s31_now_ms(raw).await?;
     let locks = s31_locks(raw, &header, None).await?;
     let left = mine(&locks, start);
@@ -3184,14 +3363,17 @@ async fn s31_crashed_publication_locks(
         if inside { "before" } else { "after" }
     ));
     report.push(take_resolve_log());
-    if inside {
-        // conclusive: the reader gave up while the owner's lock was live, so it must have waited, not rolled back
-        if p.is_ok() || left == 0 {
-            let _ = owner.rollback().await;
-        }
-        check!(p.is_err(), "S31 deny: published over a live owner's lock");
-        check!(left > 0, "S31 deny: a live owner's lock was rolled back");
+    // the reader must give up while the owner's lock is live, so it must have waited, not rolled back; a reader that
+    // outlived the TTL proves nothing: a failure, never a pass
+    if !inside || p.is_ok() || left == 0 {
+        let _ = owner.rollback().await;
     }
+    check!(
+        inside,
+        "S31 deny: INCONCLUSIVE: the reader outlived the owner's TTL, so its wait is unproven"
+    );
+    check!(p.is_err(), "S31 deny: published over a live owner's lock");
+    check!(left > 0, "S31 deny: a live owner's lock was rolled back");
     let committed = async {
         owner.lock_keys(vec![o.head.clone()]).await?;
         owner.put(o.ver.clone(), b"s31-live".to_vec()).await?;
@@ -3208,38 +3390,19 @@ async fn s31_crashed_publication_locks(
         .get(o.ver.clone())
         .await
         .map_err(|e| format!("deny read: {e}"))?;
-    if inside {
-        check!(
-            committed.is_ok(),
-            "S31 deny: the live owner's commit failed"
-        );
-    } else {
-        // the reader outlived the owner's TTL, so it may have rolled the lock back: the outcome must still be clean
-        // (no silent loss): a reported commit is readable, a refused one left neither the owner's value nor a lock
-        report.push(
-            "deny: INCONCLUSIVE wait (the reader outlived the TTL); outcome checked only"
-                .to_owned(),
-        );
-        if committed.is_err() {
-            let _ = owner.rollback().await;
-            check!(
-                got.as_deref() != Some(&b"s31-live"[..]),
-                "S31 deny: a refused commit's value is readable"
-            );
-            check!(
-                mine(&s31_locks(raw, &header, None).await?, start) == 0,
-                "S31 deny: a refused owner left locks"
-            );
-        }
+    if committed.is_err() {
+        let _ = owner.rollback().await;
     }
-    if committed.is_ok() {
-        check!(
-            got.as_deref() == Some(&b"s31-live"[..]),
-            "S31 deny: the owner's committed write is not readable (silent loss)"
-        );
-        // the owner's test value is not a CP-019 record: remove it
-        raw_write(raw, o.ver.clone(), None).await?;
-    }
+    check!(
+        committed.is_ok(),
+        "S31 deny: the live owner's commit failed"
+    );
+    check!(
+        got.as_deref() == Some(&b"s31-live"[..]),
+        "S31 deny: the owner's committed write is not readable (silent loss)"
+    );
+    // the owner's test value is not a CP-019 record: remove it
+    raw_write(raw, o.ver.clone(), None).await?;
     report.push(lock_census(raw, &header, "end").await?);
     eprintln!("{}", report.join("\n"));
     Ok(())

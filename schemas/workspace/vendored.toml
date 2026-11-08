@@ -46,14 +46,16 @@
 # check_txn_status maps txn_not_found from every error shape (TiKV answers MultipleKeyErrors), so an expired lock of a
 # transaction whose primary was never locked is rolled back and an unexpired pessimistic one is waited on; pessimistic
 # locks are removed with PessimisticRollback (never ResolveLock) on the read path and in cleanup_locks (GC semantics);
-# cleanup_locks counts only the locks it removed. tree-sha256 is the tree with all seven patches applied.
+# cleanup_locks counts only the locks it removed; a status is cached or reused for the transaction's other locks only
+# when final (client-go StatusCacheable/IsRolledBack: never a pessimistic lock's LockNotExistDoNothing or
+# TtlExpirePessimisticRollback). tree-sha256 is the tree with all seven patches applied.
 [[tree]]
 path        = "vendor/rust/client-rust-547a216"
 upstream    = "https://github.com/tikv/client-rust"
 commit      = "547a216fa1a4c2cca5dce5443b04d59e97014774"
 commit-date = "2026-10-13"
 license     = "Apache-2.0"
-tree-sha256 = "3cab1ea8265c54b5bb873890bec5d69e77ffecdeaefb72bcf25b89b84d0daa83"
+tree-sha256 = "45c3b15b1dd055a3a3a7eb9fac8527a8549c845c07bbdf295b28807dda0340eb"
 crates      = ["tikv-client"]
 consumers   = ["nv-stx-cp-019-tikv-metadata"]
 native      = false

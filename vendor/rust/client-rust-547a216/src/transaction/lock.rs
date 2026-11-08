@@ -144,7 +144,13 @@ pub async fn resolve_locks(
                         Some(commit_version)
                     }
                     TransactionStatusKind::RolledBack => {
-                        commit_versions.insert(lock.lock_version, 0);
+                        // nv-stx patch 0007 (review M1; client-go IsRolledBack): only a final rollback decides the
+                        // transaction for its other locks; a pessimistic lock's LockNotExistDoNothing or
+                        // TtlExpirePessimisticRollback settles that lock alone, so each other lock of the transaction
+                        // gets its own CheckTxnStatus
+                        if status.is_rolled_back() {
+                            commit_versions.insert(lock.lock_version, 0);
+                        }
                         Some(0)
                     }
                     TransactionStatusKind::Locked(_, lock_info) => {
@@ -520,7 +526,13 @@ impl LockResolver {
                 TransactionStatusKind::Committed(ts) => {
                     txn_infos.insert(txn_id, (ts.version(), l.is_txn_file))
                 }
-                TransactionStatusKind::RolledBack => txn_infos.insert(txn_id, (0, l.is_txn_file)),
+                TransactionStatusKind::RolledBack if status.is_rolled_back() => {
+                    txn_infos.insert(txn_id, (0, l.is_txn_file))
+                }
+                // nv-stx patch 0007 (review M1; client-go IsRolledBack): a pessimistic lock's non-final rollback
+                // decides nothing for the batch; the lock is re-checked and rolled back below, and the transaction's
+                // other locks get their own CheckTxnStatus
+                TransactionStatusKind::RolledBack => None,
             };
         }
 
@@ -807,6 +819,13 @@ pub trait HasLocks {
 //   {StartVersion: lock_version, ForUpdateTs: lock_for_update_ts or u64::MAX if 0, Keys: [key]}.
 // - BatchResolveLocks (GC; here `LockResolver::cleanup_locks`): status with current_ts max and rollbackIfNotExist,
 //   then PessimisticRollback for every pessimistic lock whatever its expiry; only the locks removed are counted.
+// - TxnStatus.IsRolledBack (ttl 0, commit_ts 0, action NoAction, LockNotExistRollback or TTLExpireRollback) and
+//   StatusCacheable (= IsStatusDetermined = IsCommitted || IsRolledBack): a pessimistic lock's LockNotExistDoNothing
+//   or TtlExpirePessimisticRollback writes no rollback record on the primary, so it is never cached (`is_cacheable`)
+//   and never reused for the transaction's other locks (`resolve_locks`' commit_versions, `cleanup_locks`'
+//   txn_infos): each of those gets its own CheckTxnStatus, whose rollbackIfNotExist writes the record before any
+//   ResolveLock(0). Reusing it rolled back a prewrite lock while the owner could still commit its primary (review M1,
+//   tikv-pd-fit S31 "mixed": the secondary of a committed transaction lost on real TiKV).
 // Not taken: client-go's primaryMismatch handling for pessimistic locks.
 
 /// nv-stx patch 0007: the `txn_not_found` a TiKV answer carries, in any of the shapes the request plan returns it

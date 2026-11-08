@@ -35,6 +35,14 @@ pub mod switches {
     pub static PRIMARY_OVERRIDE: std::sync::Mutex<Option<Vec<u8>>> = std::sync::Mutex::new(None);
     /// #1521 kind-2 repro: one line per CheckTxnStatus / ResolveLock the client sent, with TiKV's answer.
     pub static RESOLVE_LOG: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    /// Patch 0007 review M1 repro: when not empty, a 2PC prewrite lands one listed key per wave, in this order
+    /// (mutations not listed ride with the last wave), as if each key's region answered late; wave `i` is sent once
+    /// `PREWRITE_GATE` reaches `i`, and `PREWRITE_WAVES_SENT` counts the waves TiKV accepted.
+    pub static PREWRITE_WAVES: std::sync::Mutex<Vec<Vec<u8>>> = std::sync::Mutex::new(Vec::new());
+    /// The highest prewrite wave that may be sent.
+    pub static PREWRITE_GATE: AtomicU64 = AtomicU64::new(0);
+    /// How many prewrite waves TiKV accepted.
+    pub static PREWRITE_WAVES_SENT: AtomicU64 = AtomicU64::new(0);
 }
 
 #[cfg(feature = "nvstx-test-hooks")]
@@ -103,6 +111,39 @@ pub(crate) fn primary_override() -> Option<Vec<u8>> {
         .and_then(|g| g.clone());
     #[cfg(not(feature = "nvstx-test-hooks"))]
     None
+}
+
+/// Patch 0007 review M1 repro: the keys a 2PC prewrite lands one per wave (empty: one prewrite, as upstream).
+pub(crate) fn prewrite_waves() -> Vec<Vec<u8>> {
+    #[cfg(feature = "nvstx-test-hooks")]
+    return switches::PREWRITE_WAVES
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    #[cfg(not(feature = "nvstx-test-hooks"))]
+    Vec::new()
+}
+
+/// Waits (bounded, 5 min) until prewrite wave `i` may be sent; false when the gate never opened.
+#[allow(unused_variables)]
+pub(crate) async fn prewrite_wave_gate(i: u64) -> bool {
+    #[cfg(feature = "nvstx-test-hooks")]
+    for _ in 0..6000 {
+        if switches::PREWRITE_GATE.load(std::sync::atomic::Ordering::Relaxed) >= i {
+            return true;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    #[cfg(feature = "nvstx-test-hooks")]
+    return false;
+    #[cfg(not(feature = "nvstx-test-hooks"))]
+    true
+}
+
+/// Counts one prewrite wave TiKV accepted.
+pub(crate) fn prewrite_wave_sent() {
+    #[cfg(feature = "nvstx-test-hooks")]
+    switches::PREWRITE_WAVES_SENT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// The shape of a client error for the resolve log: variants and which key-error fields are set, never key bytes.

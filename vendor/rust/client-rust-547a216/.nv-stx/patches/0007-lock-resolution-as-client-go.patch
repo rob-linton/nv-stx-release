@@ -9,16 +9,23 @@ PessimisticRollback {lock_version, lock_for_update_ts or u64::MAX if 0, [key]}, 
 (resolvePessimisticLock), never ResolveLock (which leaves it), on the read path (resolve_locks) and in cleanup_locks
 (BatchResolveLocks: current_ts max, rollback_if_not_exist, whatever the expiry; GC semantics, safe only below a GC
 safepoint or for a provably dead owner). (c) cleanup_locks returns, and CleanupLocks counts in resolved_locks, only
-the locks it removed. Feature `nvstx-test-hooks` (CP-019 test-doubles only) adds PRIMARY_OVERRIDE (a lock request
-naming a primary it does not lock) and RESOLVE_LOG (one line per resolution step and per lock/prewrite/commit error,
-labels only, never key bytes). Real-TiKV proof: tikv-pd-fit S31. Not taken: client-go's primaryMismatch handling.
+the locks it removed. (d) review M1 (HIGH): a status is cached, and reused for the transaction's other locks
+(resolve_locks' commit_versions, cleanup_locks' txn_infos), only when it is final, as client-go's StatusCacheable =
+IsStatusDetermined = IsCommitted || IsRolledBack (IsRolledBack: ttl 0, commit_ts 0, action NoAction,
+LockNotExistRollback or TTLExpireRollback); a pessimistic lock's LockNotExistDoNothing or
+TtlExpirePessimisticRollback writes no rollback record on the primary and settles that lock alone, so each other lock
+gets its own CheckTxnStatus (reusing it lost a committed transaction's secondary: S31 "mixed"). Feature
+`nvstx-test-hooks` (CP-019 test-doubles only) adds PRIMARY_OVERRIDE (a lock request naming a primary it does not
+lock), RESOLVE_LOG (one line per resolution step and per lock/prewrite/commit error, labels only, never key bytes)
+and PREWRITE_WAVES/PREWRITE_GATE/PREWRITE_WAVES_SENT (a 2PC prewrite landing one key per test-gated wave).
+Real-TiKV proof: tikv-pd-fit S31. Not taken: client-go's primaryMismatch handling.
 Apply from the tree root with `patch -p1`.
 
 diff --git a/src/nvstx_hooks.rs b/src/nvstx_hooks.rs
-index c7c8428ff..0af593613 100644
+index c7c8428ff..03331882d 100644
 --- a/src/nvstx_hooks.rs
 +++ b/src/nvstx_hooks.rs
-@@ -30,6 +30,11 @@ pub mod switches {
+@@ -30,6 +30,19 @@ pub mod switches {
      pub static ASYNC_LOCKS_MET: AtomicU64 = AtomicU64::new(0);
      /// How many of those it resolved through the secondaries.
      pub static ASYNC_LOCKS_RESOLVED: AtomicU64 = AtomicU64::new(0);
@@ -27,10 +34,18 @@ index c7c8428ff..0af593613 100644
 +    pub static PRIMARY_OVERRIDE: std::sync::Mutex<Option<Vec<u8>>> = std::sync::Mutex::new(None);
 +    /// #1521 kind-2 repro: one line per CheckTxnStatus / ResolveLock the client sent, with TiKV's answer.
 +    pub static RESOLVE_LOG: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
++    /// Patch 0007 review M1 repro: when not empty, a 2PC prewrite lands one listed key per wave, in this order
++    /// (mutations not listed ride with the last wave), as if each key's region answered late; wave `i` is sent once
++    /// `PREWRITE_GATE` reaches `i`, and `PREWRITE_WAVES_SENT` counts the waves TiKV accepted.
++    pub static PREWRITE_WAVES: std::sync::Mutex<Vec<Vec<u8>>> = std::sync::Mutex::new(Vec::new());
++    /// The highest prewrite wave that may be sent.
++    pub static PREWRITE_GATE: AtomicU64 = AtomicU64::new(0);
++    /// How many prewrite waves TiKV accepted.
++    pub static PREWRITE_WAVES_SENT: AtomicU64 = AtomicU64::new(0);
  }
  
  #[cfg(feature = "nvstx-test-hooks")]
-@@ -88,3 +93,90 @@ pub(crate) fn count_async_lock_resolved() {
+@@ -88,3 +101,123 @@ pub(crate) fn count_async_lock_resolved() {
      #[cfg(feature = "nvstx-test-hooks")]
      switches::ASYNC_LOCKS_RESOLVED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
  }
@@ -44,6 +59,39 @@ index c7c8428ff..0af593613 100644
 +        .and_then(|g| g.clone());
 +    #[cfg(not(feature = "nvstx-test-hooks"))]
 +    None
++}
++
++/// Patch 0007 review M1 repro: the keys a 2PC prewrite lands one per wave (empty: one prewrite, as upstream).
++pub(crate) fn prewrite_waves() -> Vec<Vec<u8>> {
++    #[cfg(feature = "nvstx-test-hooks")]
++    return switches::PREWRITE_WAVES
++        .lock()
++        .map(|g| g.clone())
++        .unwrap_or_default();
++    #[cfg(not(feature = "nvstx-test-hooks"))]
++    Vec::new()
++}
++
++/// Waits (bounded, 5 min) until prewrite wave `i` may be sent; false when the gate never opened.
++#[allow(unused_variables)]
++pub(crate) async fn prewrite_wave_gate(i: u64) -> bool {
++    #[cfg(feature = "nvstx-test-hooks")]
++    for _ in 0..6000 {
++        if switches::PREWRITE_GATE.load(std::sync::atomic::Ordering::Relaxed) >= i {
++            return true;
++        }
++        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
++    }
++    #[cfg(feature = "nvstx-test-hooks")]
++    return false;
++    #[cfg(not(feature = "nvstx-test-hooks"))]
++    true
++}
++
++/// Counts one prewrite wave TiKV accepted.
++pub(crate) fn prewrite_wave_sent() {
++    #[cfg(feature = "nvstx-test-hooks")]
++    switches::PREWRITE_WAVES_SENT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 +}
 +
 +/// The shape of a client error for the resolve log: variants and which key-error fields are set, never key bytes.
@@ -163,7 +211,7 @@ index 62f248593..ffd27d01f 100644
          &self,
          range: impl Into<BoundRange>,
 diff --git a/src/transaction/lock.rs b/src/transaction/lock.rs
-index fdd233ed7..d2a7228e4 100644
+index fdd233ed7..5b4c47001 100644
 --- a/src/transaction/lock.rs
 +++ b/src/transaction/lock.rs
 @@ -107,15 +107,17 @@ pub async fn resolve_locks(
@@ -189,7 +237,22 @@ index fdd233ed7..d2a7228e4 100644
          {
              continue;
          }
-@@ -216,7 +218,11 @@ pub async fn resolve_locks(
+@@ -142,7 +144,13 @@ pub async fn resolve_locks(
+                         Some(commit_version)
+                     }
+                     TransactionStatusKind::RolledBack => {
+-                        commit_versions.insert(lock.lock_version, 0);
++                        // nv-stx patch 0007 (review M1; client-go IsRolledBack): only a final rollback decides the
++                        // transaction for its other locks; a pessimistic lock's LockNotExistDoNothing or
++                        // TtlExpirePessimisticRollback settles that lock alone, so each other lock of the transaction
++                        // gets its own CheckTxnStatus
++                        if status.is_rolled_back() {
++                            commit_versions.insert(lock.lock_version, 0);
++                        }
+                         Some(0)
+                     }
+                     TransactionStatusKind::Locked(_, lock_info) => {
+@@ -216,7 +224,11 @@ pub async fn resolve_locks(
              }
          };
  
@@ -202,7 +265,7 @@ index fdd233ed7..d2a7228e4 100644
              let cleaned_region = resolve_lock_with_retry(
                  &lock.key,
                  lock.lock_version,
-@@ -252,6 +258,12 @@ async fn resolve_lock_with_retry(
+@@ -252,6 +264,12 @@ async fn resolve_lock_with_retry(
          debug!("resolving locks: attempt {}", attempt);
          let store = pd_client.clone().store_for_key(key.into()).await?;
          let ver_id = store.region_with_leader.ver_id();
@@ -215,7 +278,7 @@ index fdd233ed7..d2a7228e4 100644
          let request =
              requests::new_resolve_lock_request(start_version, commit_version, is_txn_file);
          let plan_builder =
-@@ -383,30 +395,45 @@ impl LockResolver {
+@@ -383,30 +401,45 @@ impl LockResolver {
          Self { ctx }
      }
  
@@ -265,7 +328,22 @@ index fdd233ed7..d2a7228e4 100644
              if txn_infos.contains_key(&txn_id) || self.ctx.is_region_cleaned(txn_id, &region).await
              {
                  continue;
-@@ -502,6 +529,12 @@ impl LockResolver {
+@@ -493,7 +526,13 @@ impl LockResolver {
+                 TransactionStatusKind::Committed(ts) => {
+                     txn_infos.insert(txn_id, (ts.version(), l.is_txn_file))
+                 }
+-                TransactionStatusKind::RolledBack => txn_infos.insert(txn_id, (0, l.is_txn_file)),
++                TransactionStatusKind::RolledBack if status.is_rolled_back() => {
++                    txn_infos.insert(txn_id, (0, l.is_txn_file))
++                }
++                // nv-stx patch 0007 (review M1; client-go IsRolledBack): a pessimistic lock's non-final rollback
++                // decides nothing for the batch; the lock is re-checked and rolled back below, and the transaction's
++                // other locks get their own CheckTxnStatus
++                TransactionStatusKind::RolledBack => None,
+             };
+         }
+ 
+@@ -502,6 +541,12 @@ impl LockResolver {
              store.region_with_leader.ver_id(),
              txn_infos
          );
@@ -278,7 +356,7 @@ index fdd233ed7..d2a7228e4 100644
          let mut txn_ids = Vec::with_capacity(txn_infos.len());
          let mut txn_info_vec = Vec::with_capacity(txn_infos.len());
          for (txn_id, (commit_ts, is_txn_file)) in txn_infos.into_iter() {
-@@ -515,13 +548,41 @@ impl LockResolver {
+@@ -515,13 +560,41 @@ impl LockResolver {
          let cleaned_region = self
              .batch_resolve_locks(pd_client.clone(), keyspace, store.clone(), txn_info_vec)
              .await?;
@@ -321,7 +399,7 @@ index fdd233ed7..d2a7228e4 100644
      }
  
      #[allow(clippy::too_many_arguments)]
-@@ -566,8 +627,30 @@ impl LockResolver {
+@@ -566,8 +639,30 @@ impl LockResolver {
              .extract_error()
              .post_process_default()
              .plan();
@@ -353,7 +431,7 @@ index fdd233ed7..d2a7228e4 100644
              Err(Error::ExtractedErrors(mut errors)) => match errors.pop() {
                  Some(Error::KeyError(key_err)) => {
                      if let Some(txn_not_found) = key_err.txn_not_found {
-@@ -615,6 +698,16 @@ impl LockResolver {
+@@ -615,6 +710,16 @@ impl LockResolver {
          txn_infos: Vec<TxnInfo>,
      ) -> Result<RegionVerId> {
          let ver_id = store.region_with_leader.ver_id();
@@ -370,7 +448,7 @@ index fdd233ed7..d2a7228e4 100644
          let request = requests::new_batch_resolve_lock_request(txn_infos.clone());
          let plan = crate::request::PlanBuilder::new(pd_client.clone(), keyspace, request)
              .single_region_with_store(store.clone())
-@@ -700,6 +793,71 @@ pub trait HasLocks {
+@@ -700,6 +805,78 @@ pub trait HasLocks {
      }
  }
  
@@ -388,6 +466,13 @@ index fdd233ed7..d2a7228e4 100644
 +//   {StartVersion: lock_version, ForUpdateTs: lock_for_update_ts or u64::MAX if 0, Keys: [key]}.
 +// - BatchResolveLocks (GC; here `LockResolver::cleanup_locks`): status with current_ts max and rollbackIfNotExist,
 +//   then PessimisticRollback for every pessimistic lock whatever its expiry; only the locks removed are counted.
++// - TxnStatus.IsRolledBack (ttl 0, commit_ts 0, action NoAction, LockNotExistRollback or TTLExpireRollback) and
++//   StatusCacheable (= IsStatusDetermined = IsCommitted || IsRolledBack): a pessimistic lock's LockNotExistDoNothing
++//   or TtlExpirePessimisticRollback writes no rollback record on the primary, so it is never cached (`is_cacheable`)
++//   and never reused for the transaction's other locks (`resolve_locks`' commit_versions, `cleanup_locks`'
++//   txn_infos): each of those gets its own CheckTxnStatus, whose rollbackIfNotExist writes the record before any
++//   ResolveLock(0). Reusing it rolled back a prewrite lock while the owner could still commit its primary (review M1,
++//   tikv-pd-fit S31 "mixed": the secondary of a committed transaction lost on real TiKV).
 +// Not taken: client-go's primaryMismatch handling for pessimistic locks.
 +
 +/// nv-stx patch 0007: the `txn_not_found` a TiKV answer carries, in any of the shapes the request plan returns it
@@ -442,7 +527,7 @@ index fdd233ed7..d2a7228e4 100644
  // Return duration in milliseconds until lock expired.
  // If the lock has expired, return a negative value.
  pub fn lock_until_expired_ms(lock_version: u64, ttl: u64, current: Timestamp) -> i64 {
-@@ -855,4 +1013,46 @@ mod tests {
+@@ -855,4 +1032,46 @@ mod tests {
              "len=20, prefix=000102030405060708090A0B0C0D0E0F"
          );
      }
@@ -489,8 +574,45 @@ index fdd233ed7..d2a7228e4 100644
 +        assert_eq!(found(Error::OnePcFailure), None);
 +    }
  }
+diff --git a/src/transaction/requests.rs b/src/transaction/requests.rs
+index 2b01128c8..3bfde9c08 100644
+--- a/src/transaction/requests.rs
++++ b/src/transaction/requests.rs
+@@ -763,17 +763,26 @@ impl TransactionStatus {
+     //   If l.lockType is prewrite lock type:
+     //       - always cache the check txn status result.
+     // For prewrite locks, their primary keys should ALWAYS be the correct one and will NOT change.
++    //
++    // nv-stx patch 0007 (review M1): client-go's StatusCacheable = IsStatusDetermined = IsCommitted || IsRolledBack
++    // (lock_resolver.go @ a0d0bf6), so a Locked status is never cached and a rollback only when it is final.
+     pub fn is_cacheable(&self) -> bool {
+-        match &self.kind {
+-            TransactionStatusKind::RolledBack | TransactionStatusKind::Committed(..) => true,
+-            TransactionStatusKind::Locked(..) if self.is_expired => matches!(
++        matches!(self.kind, TransactionStatusKind::Committed(..)) || self.is_rolled_back()
++    }
++
++    // nv-stx patch 0007 (review M1): client-go's IsRolledBack (lock_resolver.go @ a0d0bf6): ttl 0, commit_ts 0 and an
++    // action of NoAction, LockNotExistRollback or TtlExpireRollback. A pessimistic lock's check can also answer
++    // LockNotExistDoNothing (the primary has no lock and no record, and TiKV writes no rollback record) or
++    // TtlExpirePessimisticRollback (the primary's pessimistic lock is removed, again with no record): those settle only
++    // that pessimistic lock, never the transaction, whose primary can still be prewritten and committed.
++    pub fn is_rolled_back(&self) -> bool {
++        matches!(self.kind, TransactionStatusKind::RolledBack)
++            && matches!(
+                 self.action,
+                 kvrpcpb::Action::NoAction
+                     | kvrpcpb::Action::LockNotExistRollback
+                     | kvrpcpb::Action::TtlExpireRollback
+-            ),
+-            _ => false,
+-        }
++            )
+     }
+ }
+ 
 diff --git a/src/transaction/transaction.rs b/src/transaction/transaction.rs
-index 57e83d7d1..f3212385f 100644
+index 57e83d7d1..bebdcd3f4 100644
 --- a/src/transaction/transaction.rs
 +++ b/src/transaction/transaction.rs
 @@ -723,6 +723,15 @@ impl<PdC: PdClient> Transaction<PdC> {
@@ -542,7 +664,76 @@ index 57e83d7d1..f3212385f 100644
  
          if let Err(err) = pairs {
              match err {
-@@ -1600,7 +1628,17 @@ impl<PdC: PdClient> Committer<PdC> {
+@@ -1583,6 +1611,68 @@ impl<PdC: PdClient> Committer<PdC> {
+             }
+         }
+ 
++        let waves = crate::nvstx_hooks::prewrite_waves();
++        if !waves.is_empty() && !self.options.async_commit {
++            // test hook (patch 0007 review M1): the 2PC prewrite lands one listed key per wave, each when the test
++            // opens its gate, as if each key's region answered late; the commit follows only if every wave succeeded
++            request.try_one_pc = false;
++            self.options.try_one_pc = false;
++            let mut min_commit_ts = None;
++            for (i, key) in waves.iter().enumerate() {
++                if !crate::nvstx_hooks::prewrite_wave_gate(i as u64).await {
++                    return Err(Error::StringError(
++                        "test hook: prewrite wave gate never opened".to_owned(),
++                    ));
++                }
++                let last = i + 1 == waves.len();
++                let mut part = request.clone();
++                let keep: Vec<bool> = part
++                    .mutations
++                    .iter()
++                    .map(|m| &m.key == key || (last && !waves.contains(&m.key)))
++                    .collect();
++                let mut j = 0;
++                part.mutations.retain(|_| {
++                    j += 1;
++                    keep[j - 1]
++                });
++                if !part.pessimistic_actions.is_empty() {
++                    let mut j = 0;
++                    part.pessimistic_actions.retain(|_| {
++                        j += 1;
++                        keep[j - 1]
++                    });
++                }
++                let plan = PlanBuilder::new(self.rpc.clone(), self.keyspace, part)
++                    .resolve_lock(
++                        self.start_version.clone(),
++                        self.options.retry_options.lock_backoff.clone(),
++                        self.keyspace,
++                    )
++                    .retry_multi_region(self.options.retry_options.region_backoff.clone())
++                    .merge(CollectError)
++                    .extract_error()
++                    .plan();
++                let response = plan.execute().await;
++                if let Err(e) = &response {
++                    crate::nvstx_hooks::resolve_log(|| {
++                        format!(
++                            "prewrite wave {i} txn={} -> Err({})",
++                            self.start_version.version(),
++                            crate::nvstx_hooks::error_label(e)
++                        )
++                    });
++                }
++                min_commit_ts = response?
++                    .iter()
++                    .map(|r| r.min_commit_ts)
++                    .chain(min_commit_ts)
++                    .max();
++                crate::nvstx_hooks::prewrite_wave_sent();
++            }
++            return Ok(min_commit_ts.map(Timestamp::from_version));
++        }
++
+         let builder = PlanBuilder::new(self.rpc.clone(), self.keyspace, request).resolve_lock(
+             self.start_version.clone(),
+             self.options.retry_options.lock_backoff.clone(),
+@@ -1600,7 +1690,17 @@ impl<PdC: PdClient> Committer<PdC> {
              builder.retry_multi_region(self.options.retry_options.region_backoff.clone())
          };
          let plan = builder.merge(CollectError).extract_error().plan();

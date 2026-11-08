@@ -1611,6 +1611,68 @@ impl<PdC: PdClient> Committer<PdC> {
             }
         }
 
+        let waves = crate::nvstx_hooks::prewrite_waves();
+        if !waves.is_empty() && !self.options.async_commit {
+            // test hook (patch 0007 review M1): the 2PC prewrite lands one listed key per wave, each when the test
+            // opens its gate, as if each key's region answered late; the commit follows only if every wave succeeded
+            request.try_one_pc = false;
+            self.options.try_one_pc = false;
+            let mut min_commit_ts = None;
+            for (i, key) in waves.iter().enumerate() {
+                if !crate::nvstx_hooks::prewrite_wave_gate(i as u64).await {
+                    return Err(Error::StringError(
+                        "test hook: prewrite wave gate never opened".to_owned(),
+                    ));
+                }
+                let last = i + 1 == waves.len();
+                let mut part = request.clone();
+                let keep: Vec<bool> = part
+                    .mutations
+                    .iter()
+                    .map(|m| &m.key == key || (last && !waves.contains(&m.key)))
+                    .collect();
+                let mut j = 0;
+                part.mutations.retain(|_| {
+                    j += 1;
+                    keep[j - 1]
+                });
+                if !part.pessimistic_actions.is_empty() {
+                    let mut j = 0;
+                    part.pessimistic_actions.retain(|_| {
+                        j += 1;
+                        keep[j - 1]
+                    });
+                }
+                let plan = PlanBuilder::new(self.rpc.clone(), self.keyspace, part)
+                    .resolve_lock(
+                        self.start_version.clone(),
+                        self.options.retry_options.lock_backoff.clone(),
+                        self.keyspace,
+                    )
+                    .retry_multi_region(self.options.retry_options.region_backoff.clone())
+                    .merge(CollectError)
+                    .extract_error()
+                    .plan();
+                let response = plan.execute().await;
+                if let Err(e) = &response {
+                    crate::nvstx_hooks::resolve_log(|| {
+                        format!(
+                            "prewrite wave {i} txn={} -> Err({})",
+                            self.start_version.version(),
+                            crate::nvstx_hooks::error_label(e)
+                        )
+                    });
+                }
+                min_commit_ts = response?
+                    .iter()
+                    .map(|r| r.min_commit_ts)
+                    .chain(min_commit_ts)
+                    .max();
+                crate::nvstx_hooks::prewrite_wave_sent();
+            }
+            return Ok(min_commit_ts.map(Timestamp::from_version));
+        }
+
         let builder = PlanBuilder::new(self.rpc.clone(), self.keyspace, request).resolve_lock(
             self.start_version.clone(),
             self.options.retry_options.lock_backoff.clone(),
