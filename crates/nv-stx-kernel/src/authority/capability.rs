@@ -1018,12 +1018,23 @@ fn read_from_unresolved(
             "a resolved generation for a kind other than ObjectRead, ObjectDelete or ObjectMetadata",
         ));
     }
-    let ObjectTarget::Unresolved {
-        key,
-        selector: PublicVersionSelector::Current,
-    } = target
-    else {
-        return Err(refused("K1", "a read generation for a named version"));
+    // S4.6 slice 3a: a GET naming a version reads the generation C2 resolved for it under this exact key. A named
+    // `Id(t)` binds only `t`'s own generation (SEAM-02 INV-DM-06: never another the caller names); `Null` binds the
+    // generation C2 resolved as the key's null version; a named version is never deleted through this path
+    let key = match target {
+        ObjectTarget::Unresolved {
+            key,
+            selector: PublicVersionSelector::Current,
+        } => key,
+        ObjectTarget::Unresolved {
+            key,
+            selector: PublicVersionSelector::Id(t),
+        } if row.kind == CapKind::ObjectRead && t.generation() == generation => key,
+        ObjectTarget::Unresolved {
+            key,
+            selector: PublicVersionSelector::Null,
+        } if row.kind == CapKind::ObjectRead => key,
+        _ => return Err(refused("K1", "a read generation for a named version")),
     };
     let Some(bucket) = ctx.bucket() else {
         return Err(refused("K1", "the context names no bucket"));

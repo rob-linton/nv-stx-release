@@ -7694,6 +7694,32 @@ fn a_named_version_is_read_as_get_object_version_and_only_that_version() {
         "NoSuchVersion",
         "the GET of a version CP-019 does not find",
     );
+    // ALLOW (review H1): a GET of a version CP-019 finds gets its ObjectRead capability and is dispatched to storage.
+    // The stand-in answers every read `ERR_UNSUPPORTED`, so that code (never `AUZ_CAPABILITY_INVALID`, the kernel's
+    // refusal at issue) proves the capability for the named generation was issued and sent
+    for q in [id_q.as_str(), "versionId=null"] {
+        let a = exec_answers(
+            "p-ver-get",
+            world().serving_plan(),
+            None,
+            vec![signed_query_at(
+                "GET",
+                NAME,
+                "/own/k",
+                q,
+                &[],
+                OWNER_KEY,
+                SECRET,
+                0,
+            )],
+        );
+        assert!(
+            a[0].code == err::ERR_UNSUPPORTED,
+            "the GET {q} reached storage dispatch: stage {:?}, err {:?}",
+            a[0].stage,
+            a[0].code.name()
+        );
+    }
     assert_eq!(x.response.header("x-amz-delete-marker"), None);
     let (x, _) = one(
         "p-ver-marker",
