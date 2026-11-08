@@ -21,9 +21,11 @@
 //!
 //! Interim (nv-stx3's rulings R2 and R4 of 7 November 2026; seam rows in the docs PR):
 //! - `Idempotency-Key` is required and checked before the body is read. Replays are matched in process memory, keyed by
-//!   (principal, key), at most [`MAX_REPLAYS`] (the oldest is forgotten first): the same body gets the first answer
-//!   again (a `202` with `Idempotent-Replayed: true`, or the same refusal), a different body
-//!   `ERR_IDEMPOTENCY_KEY_REUSED`. A restart forgets them.
+//!   (principal, key), at most [`MAX_REPLAYS`] (the oldest is forgotten first): the same request gets the first answer
+//!   again (a `202` with `Idempotent-Replayed: true`, or the same refusal), a different one
+//!   `ERR_IDEMPOTENCY_KEY_REUSED`. "The same" is SEAM-20 §3.16's binding digest (CT-ERR-14): node authority, the
+//!   actor, the route's operationId and template, and the RFC 8785 canonical body, so whitespace and member order do
+//!   not matter and a body with no canonical form is malformed. A restart forgets them.
 //! - Trust is the pinned anchor only (ruling G2): a register without `expected_trust.ca_sha256` is refused before the
 //!   batch (nv-stx-mgmt-api).
 //! - Served only on `agent.mgmt` to an unrestricted `node.admin` session; the cluster listener refuses every
@@ -71,6 +73,7 @@ use nv_stx_console_proto::binding::{
     ClaimState, CodecError, ConsoleBinding, ConsoleClaim, ConsoleClaimKind, ConsolePin,
     ConsoleRole, ConsumedClaim, Established, IssuedFacts, PAYLOAD_VERSION, PendingTarget, TrustRef,
 };
+use nv_stx_errors::idempotency::{ActorScope, AuthorityScope, BindingTuple};
 use nv_stx_errors::{ErrorCode, con, dm, err, mgt};
 use nv_stx_identity::cert::{CREDENTIAL_SIG_ALG, enroll_request_digest, enrollment_csr};
 use nv_stx_identity::floors::FloorStore;
@@ -82,6 +85,7 @@ use nv_stx_kernel::ids::{self, Agent};
 use nv_stx_mgmt_api::console::{
     ConsoleBindingView, EnrollmentView, RegisterConsoleAccepted, RegisterConsoleRequest,
 };
+use nv_stx_mgmt_api::jcs;
 use nv_stx_mgmt_api::meta::Rfc3339Millis;
 use nv_stx_package::sha256;
 use nv_stx_types::id::{
@@ -119,9 +123,14 @@ enum Remembered {
 }
 
 /// One remembered register: who, under which key, with which body, and what it answered.
+/// The register route's operationId and template, the binding digest's `operation_id` and `target` (no path IDs).
+const REGISTER_OPERATION: &str = "system.console_bindings.create";
+const REGISTER_TARGET: &str = "/v1/system/console-bindings";
+
 struct Replay {
     principal: PrincipalId,
     key: String,
+    /// The SEAM-20 §3.16 binding digest ([`ConsoleHost::binding_digest`]), not a hash of the raw body.
     body_digest: [u8; 32],
     answer: Remembered,
 }
@@ -609,7 +618,10 @@ impl ConsoleHost {
                 groups
             }
         };
-        let body_digest = sha256(body);
+        let body_digest = match self.binding_digest(principal, body) {
+            Ok(d) => d,
+            Err(r) => return refuse(r),
+        };
         // one register at a time: a duplicate key waits for the first, then replays its answer
         let gate = Arc::clone(&self.gate).lock_owned().await;
         let reserved = match self.reserve(principal, key, body_digest, valid, ceiling) {
@@ -634,6 +646,47 @@ impl ConsoleHost {
             Remembered::Accepted(b) => Answer::Json(202, b),
             Remembered::Refused(r) => refuse(r),
         }
+    }
+
+    /// The record's SEAM-20 §3.16 binding digest: SHA-256 of the DM-CBE tuple (this node's authority, the system-scope
+    /// actor, the route's operationId and template, no `If-Match` or schema pin) over SHA-256 of the RFC 8785 body.
+    ///
+    /// # Errors
+    /// `ERR_MALFORMED_MESSAGE` for a body with no canonical form (not I-JSON: a duplicate member, say), and
+    /// `ERR_INTERNAL` without a node ID.
+    fn binding_digest(&self, principal: PrincipalId, body: &[u8]) -> Result<[u8; 32], Refusal> {
+        let node_id = self
+            .node_id()
+            .ok_or_else(|| Refusal::problem(err::ERR_INTERNAL))?;
+        // the register body holds no secret input (SEAM-17 §3.10.5 names only the claim routes)
+        let canonical = jcs::body_digest_input(body, true, &[])
+            .map_err(|_| Refusal::problem(err::ERR_MALFORMED_MESSAGE))?;
+        let tuple = BindingTuple {
+            authority_scope: AuthorityScope::Node,
+            authority_id: *node_id.as_bytes(),
+            // registration is node.admin only (require_node_admin): a node account, system scope
+            actor_scope: ActorScope::System,
+            actor: *principal.as_bytes(),
+            operation_id: REGISTER_OPERATION,
+            target: REGISTER_TARGET,
+            if_match: None,
+            schema_digest: None,
+            body_digest: sha256(&canonical),
+        };
+        // SEAM-20 INV-ERR-24: the record binds actor scope, target, operation and body
+        let input = tuple
+            .digest_input()
+            .map_err(|_| Refusal::problem(err::ERR_INTERNAL))?;
+        Ok(sha256(&input))
+    }
+
+    /// This card's node ID from the journal, once activated.
+    fn node_id(&self) -> Option<NodeId> {
+        self.journal
+            .lock()
+            .ok()
+            .and_then(|j| j.node_id())
+            .and_then(|n| NodeId::from_bytes(n).ok())
     }
 
     /// The replay check and batch 1: the pending binding, the pending claim and the audit record.
@@ -665,13 +718,7 @@ impl ConsoleHost {
                 Remembered::Refused(r) => refuse(r.clone()),
             });
         }
-        let node_id = self
-            .journal
-            .lock()
-            .ok()
-            .and_then(|j| j.node_id())
-            .and_then(|n| NodeId::from_bytes(n).ok());
-        let Some(node_id) = node_id else {
+        let Some(node_id) = self.node_id() else {
             return Err(refuse(Refusal::problem(err::ERR_INTERNAL)));
         };
         // The refusal order of SEAM-23 §3.4.1, the floor first. ID_REVOCATION_FEED_STALE cannot arise (this card has

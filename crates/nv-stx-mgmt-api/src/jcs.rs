@@ -1,4 +1,4 @@
-//! RFC 8785 JSON Canonicalization Scheme for the idempotency `body_digest` (SEAM-20 §3.18 "Binding digest").
+//! RFC 8785 JSON Canonicalization Scheme for the idempotency `body_digest` (SEAM-20 §3.16 "Binding digest").
 //!
 //! [`canonicalize`] parses a body as I-JSON (RFC 7493: UTF-8, no duplicate member names, no lone surrogate, numbers
 //! that fit an IEEE 754 double) and writes its RFC 8785 form: members sorted by their names' UTF-16 code units,
@@ -7,7 +7,7 @@
 //! double is the correctly rounded value of the token (`str::parse::<f64>`), never serde_json's best-effort float.
 //!
 //! [`body_digest_input`] is what the caller hashes for `body_digest`: the canonical JSON with the route's secret
-//! inputs removed first (SEAM-20 §3.18 "Secret inputs are never digested"), or the raw bytes of a non-JSON body.
+//! inputs removed first (SEAM-20 §3.16 "Secret inputs are never digested"), or the raw bytes of a non-JSON body.
 
 use core::fmt;
 
@@ -190,6 +190,8 @@ impl Parser<'_> {
         let h = self
             .b
             .get(self.i..self.i.saturating_add(4))
+            // four hex digits exactly: from_str_radix alone would take a sign ("\\u+041")
+            .filter(|s| s.iter().all(u8::is_ascii_hexdigit))
             .and_then(|s| core::str::from_utf8(s).ok())
             .and_then(|s| u32::from_str_radix(s, 16).ok())
             .ok_or_else(|| JcsError::Invalid(format!("bad \\u escape at byte {}", self.i)))?;
@@ -421,7 +423,7 @@ pub fn canonicalize(body: &[u8]) -> Result<Vec<u8>, JcsError> {
     Ok(out.into_bytes())
 }
 
-/// The bytes the caller hashes for `body_digest` (SEAM-20 §3.18): for a JSON body, its canonical form after the
+/// The bytes the caller hashes for `body_digest` (SEAM-20 §3.16): for a JSON body, its canonical form after the
 /// top-level members named in `secret_inputs` are removed; for a non-JSON body, the raw bytes.
 ///
 /// # Errors
@@ -439,7 +441,7 @@ pub fn body_digest_input(
         let Json::Obj(m) = &mut v else {
             return Err(JcsError::NotAnObject);
         };
-        // SEAM-20 INV-ERR-24: a secret input is never digested (§3.18, 0.26)
+        // SEAM-20 INV-ERR-24: a secret input is never digested (§3.16, 0.26)
         m.retain(|(k, _)| !secret_inputs.contains(&k.as_str()));
     }
     let mut out = String::new();

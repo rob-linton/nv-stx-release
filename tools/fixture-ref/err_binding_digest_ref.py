@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Independent reference for SEAM-20 §3.18 binding-digest vectors (CT-ERR-14).
+"""Independent reference for SEAM-20 §3.16 binding-digest vectors (CT-ERR-14).
 
 Written from the seam text, RFC 8785 and ECMA-262 §7.1.12.1 alone; shares no code with `nv-stx-errors::idempotency` or
 `nv-stx-mgmt-api::jcs` (M0 rule F24).
@@ -26,6 +26,8 @@ import hashlib
 import json
 import struct
 import sys
+
+sys.set_int_max_str_digits(0)       # an integer token of any length parses, so it is refused as out_of_range
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -42,13 +44,32 @@ class Refused(Exception):
 # ---- ECMA-262 §7.1.12.1 Number::toString (with Note 2), for RFC 8785 §3.2.2.3 ----
 
 def shortest_digits(x):
-    """(digits, n) with x = 0.d1..dk * 10^n, k minimal, the nearest such digits (correctly rounded formatting)."""
+    """(digits, n) with x = 0.d1..dk * 10^n: k minimal, then the k-digit string nearest x (Note 2), ties to even.
+
+    At each k, the candidates are x correctly rounded to k digits and its two neighbours in the last digit: below a
+    power of two the gap under x is half the gap above, so the rounded string can miss while a neighbour round-trips.
+    Nearness is decided in exact rational arithmetic (fractions.Fraction), never in floating point."""
+    from fractions import Fraction
+    fx = Fraction(x)
     for p in range(1, 18):
-        s = format(x, f".{p - 1}e")
-        if float(s) == x:
-            mant, exp = s.split("e")
-            digits = mant.replace(".", "").rstrip("0") or "0"
-            return digits, int(exp) + 1
+        mant, exp = format(x, f".{p - 1}e").split("e")
+        m, e = int(mant.replace(".", "")), int(exp) - (p - 1)          # x ~ m * 10^e, m has p digits
+        best = None
+        for c in (m - 1, m, m + 1):
+            if c <= 0:
+                continue
+            s = f"{c}e{e}"
+            if float(s) != x:
+                continue
+            d = abs(Fraction(c) * Fraction(10) ** e - fx)
+            if best is None or d < best[0] or (d == best[0] and c % 2 == 0):
+                best = (d, c)
+        if best is not None:
+            c = best[1]
+            digits = str(c)
+            n = len(digits) + e                                        # x = 0.digits * 10^n
+            stripped = digits.rstrip("0") or "0"
+            return stripped, n
     raise AssertionError(x)
 
 
@@ -279,6 +300,9 @@ JCS_CASES = [
     ("not-utf8-refused", b'["\xff"]'),
     ("bom-refused", b'\xef\xbb\xbf{"a":1}'),
     ("trailing-dot-refused", b'[1.]'),
+    ("signed-unicode-escape-refused", b'["\\u+041"]'),
+    ("power-of-two-2^-1017", b'[7.120236347223045e-307]'),
+    ("power-of-two-2^-1017-long-form-same", b'[7.1202363472230444e-307]'),
 ]
 
 BODY_CASES = [

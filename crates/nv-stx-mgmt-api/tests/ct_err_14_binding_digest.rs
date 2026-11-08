@@ -1,4 +1,4 @@
-//! CT-ERR-14: the management idempotency binding digest's input (SEAM-20 §3.18).
+//! CT-ERR-14: the management idempotency binding digest's input (SEAM-20 §3.16).
 //!
 //! Two independent oracles:
 //! - the golden vectors `tests/vectors/binding-digest-v1.json`, the output of the standard-library Python reference
@@ -137,7 +137,7 @@ fn ct_err_14_rfc8785_example_objects() {
 fn ct_err_14_jcs_matches_the_reference() {
     let v = vectors();
     let cases = v["jcs"].as_array().unwrap();
-    assert!(cases.len() >= 25);
+    assert!(cases.len() >= 30);
     for c in cases {
         let name = c["name"].as_str().unwrap();
         let got = jcs::canonicalize(&unhex(c["input_hex"].as_str().unwrap()));

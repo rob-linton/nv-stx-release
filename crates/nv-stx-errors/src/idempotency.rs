@@ -1,4 +1,4 @@
-//! The management idempotency binding digest's input (SEAM-20 §3.18 "Binding digest"; INV-ERR-24).
+//! The management idempotency binding digest's input (SEAM-20 §3.16 "Binding digest"; INV-ERR-24).
 //!
 //! ```text
 //! binding_digest = SHA-256( "nv-stx/idem/v1" 0x00 || DM-CBE/1 tuple )
@@ -49,7 +49,7 @@ pub enum ActorScope {
     Tenant([u8; 16]),
 }
 
-/// The tuple a management idempotency record binds (SEAM-20 §3.18).
+/// The tuple a management idempotency record binds (SEAM-20 §3.16).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BindingTuple<'a> {
     /// Node or cluster.

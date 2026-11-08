@@ -237,6 +237,23 @@
    "expect": "invalid",
    "input_hex": "5b312e5d",
    "name": "trailing-dot-refused"
+  },
+  {
+   "expect": "invalid",
+   "input_hex": "5b225c752b303431225d",
+   "name": "signed-unicode-escape-refused"
+  },
+  {
+   "canonical_hex": "5b372e313230323336333437323233303435652d3330375d",
+   "expect": "ok",
+   "input_hex": "5b372e313230323336333437323233303435652d3330375d",
+   "name": "power-of-two-2^-1017"
+  },
+  {
+   "canonical_hex": "5b372e313230323336333437323233303435652d3330375d",
+   "expect": "ok",
+   "input_hex": "5b372e31323032333633343732323330343434652d3330375d",
+   "name": "power-of-two-2^-1017-long-form-same"
   }
  ],
  "rfc8785_appendix_b": [
