@@ -22,9 +22,10 @@ use nv_stx_kernel::authority::{
     AuthenticatedNamespaceAuthority, LocalService, OwnedBucket, RequestParts, mint_request_context,
 };
 use nv_stx_metadata::authority::{
-    CommitOutcome, Guard, MdError, ObjectSelector, ReadSnapshot, ReadTs, Record, RecordKey,
-    SnapshotRecord, VersionRecordView, Versioned, ambiguous_commit, conflict,
+    CommitOutcome, Guard, MdError, ObjectSelector, OutboxEventKey, ReadSnapshot, ReadTs, Record,
+    RecordKey, SnapshotRecord, VersionRecordView, Versioned, ambiguous_commit, conflict,
 };
+use nv_stx_metadata::records::outbox::{OutboxEvent, event_type};
 use nv_stx_telemetry::audit::batch::source_range::Range;
 use nv_stx_types::context::{
     AccessClass, AdmissionRef, BucketContext, BucketEncryptionSummary, EncryptionSummary,

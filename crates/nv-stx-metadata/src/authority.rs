@@ -1550,6 +1550,42 @@ pub fn check_outbox_run(
     Ok(())
 }
 
+/// One [`GuardedTxn::outbox_class_after`] answer: the events of one class among those read, and how far the read went,
+/// so a consumer's cursor moves past the events of other classes it never sees.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OutboxClassPage {
+    /// The events of the asked class, in commit order.
+    pub events: Vec<(OutboxEventKey, outbox::OutboxEvent)>,
+    /// The last commit order the read covered (`after` when it read nothing). Every event up to it that is not in
+    /// `events` is of another class.
+    pub through: u64,
+    /// The read stopped at its limit: more events may follow `through`.
+    pub more: bool,
+}
+
+/// The class filter of [`GuardedTxn::outbox_class_after`] over one checked [`GuardedTxn::outbox_after`] answer `run`
+/// (gap-free from `after + 1`, [`check_outbox_run`]): only the events whose `type` names `class`; an unregistered type
+/// never matches.
+#[must_use]
+pub fn outbox_class_page(
+    run: Vec<(OutboxEventKey, outbox::OutboxEvent)>,
+    after: u64,
+    limit: u32,
+    class: EventClass,
+) -> OutboxClassPage {
+    let more = run.len() >= usize::try_from(limit).unwrap_or(usize::MAX);
+    let through = run.last().map_or(after, |(k, _)| k.commit_order);
+    let events = run
+        .into_iter()
+        .filter(|(_, e)| outbox::class_of(&e.r#type) == Some(class))
+        .collect();
+    OutboxClassPage {
+        events,
+        through,
+        more,
+    }
+}
+
 /// One event a mutation writes into its namespace's outbox, in its own transaction ([`GuardedTxn::emit`], §3.12). The
 /// event ID is kernel-minted (SEAM-02 0x0022: "Kernel, inserted by CP-019"): MD inserts it and draws none (INV-MD-59).
 #[derive(Clone)]
@@ -2084,8 +2120,9 @@ pub trait GuardedTxn: Send {
     /// §3.12 `read_outbox`, the bounded subset for the audit sealer (WP-D0-11 (e) slice 2c): at most `limit` (≤
     /// [`MAX_OUTBOX_READ`]) events of this namespace's `partition` with `commit_order > after`, in order, read (not
     /// locked) at the transaction's read timestamp, over [`outbox_after_range`] only. Every row passes the §3.5 owner
-    /// check and [`check_outbox_run`]. No class filter: the caller sees every class, and the caller is storage's own
-    /// sealer, never a facade (INV-MD-07). Implementors without a range read refuse with `ERR_FEATURE_DISABLED`.
+    /// check and [`check_outbox_run`]. No class filter: the caller sees every class (a consumer of one class reads
+    /// through [`outbox_class_after`](Self::outbox_class_after)), and the caller is storage's own code, never a facade
+    /// (INV-MD-07). Implementors without a range read refuse with `ERR_FEATURE_DISABLED`.
     ///
     /// # Errors
     /// `ERR_FEATURE_DISABLED` (the default); `MD_KEY_MALFORMED` for a partition outside `0..P` or a `limit` of 0 or
@@ -2100,6 +2137,25 @@ pub trait GuardedTxn: Send {
     {
         let _ = (partition, after, limit);
         async { Err(NvStxError::builder(nv_stx_errors::err::ERR_FEATURE_DISABLED).build()) }
+    }
+    /// §3.12 `read_outbox` with its class filter: the [`outbox_after`](Self::outbox_after) read of `partition` after
+    /// `after` (at most `limit` events), answered as only the events of `class`, plus how far the read went
+    /// ([`OutboxClassPage::through`]), so a consumer advances its cursor past the other classes without receiving them
+    /// (Frontier v1: class-filter skips are never gaps). The consumer passes the one class its OutboxConsumer `0x72`
+    /// `class_filter` registers. The read, the owner check and [`check_outbox_run`] are `outbox_after`'s; the filter
+    /// runs on the checked run, inside the implementor.
+    ///
+    /// # Errors
+    /// As [`outbox_after`](Self::outbox_after).
+    fn outbox_class_after(
+        &mut self,
+        partition: u16,
+        after: u64,
+        limit: u32,
+        class: EventClass,
+    ) -> impl Future<Output = Result<OutboxClassPage, MdError>> + Send {
+        let read = self.outbox_after(partition, after, limit);
+        async move { Ok(outbox_class_page(read.await?, after, limit, class)) }
     }
     /// The newest AuditBatch `0x90` of `(stream_kind, partition)` in this namespace (WP-D0-11 (e) slice 2c): one
     /// reverse read of limit 1 over [`audit_batch_range`], at the transaction's read timestamp, so the sealer learns the

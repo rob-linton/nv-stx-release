@@ -12,7 +12,7 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 use nv_stx_metadata::authority::{OutboxEventKey, ambiguous_commit, conflict};
-use nv_stx_metadata::records::outbox::OutboxEvent;
+use nv_stx_metadata::records::outbox::{OutboxEvent, event_type};
 use nv_stx_types::id::{CommitId, InternalGenerationId};
 use nv_stx_types::name::ObjectKey;
 
@@ -166,6 +166,80 @@ fn an_event_is_redelivered_until_taken_and_the_cursor_moves_only_past_delivered_
     let run = block_on(f.run_once(&mem));
     assert_eq!(run, FeedRun::default());
     assert_eq!(keys(&s).len(), 3);
+}
+
+/// The broker-side class filter through the feed: the read answers only `object.committed`, and the cursor still
+/// moves past every other class it skipped, before, between and after the delivered events.
+#[test]
+fn the_filtered_read_answers_only_object_committed_and_the_cursor_passes_what_it_skips() {
+    let (mem, c) = (Mem::default(), ctx());
+    let classes = [
+        EventClass::AuditRequired,
+        EventClass::ObjectCommitted,
+        EventClass::GcHandoff,
+        EventClass::AuditRequired,
+        EventClass::ObjectCommitted,
+        EventClass::ObjectCommitted,
+        EventClass::AuditRequired,
+        EventClass::GcHandoff,
+    ];
+    for (i, class) in classes.into_iter().enumerate() {
+        let order = u64::try_from(i).unwrap() + 1;
+        let data = if class == EventClass::ObjectCommitted {
+            let commit = 0x30 + u8::try_from(order).unwrap();
+            committed(format!("k{order}").as_bytes(), commit, order)
+                .encode()
+                .unwrap()
+        } else {
+            vec![0xAB; 4]
+        };
+        emitted(&mem, P, order, class, data);
+    }
+    let s0 = scope(&c);
+    let read = |after: u64| {
+        block_on(async {
+            let mut t = mem
+                .begin(&s0, TxnOptions::publication(s0.deadline()))
+                .await
+                .unwrap();
+            t.outbox_class_after(P, after, MAX_OUTBOX_READ, EventClass::ObjectCommitted)
+                .await
+                .unwrap()
+        })
+    };
+    // the read itself: only the committed events, and how far it went
+    let page = read(0);
+    let orders: Vec<u64> = page.events.iter().map(|(k, _)| k.commit_order).collect();
+    assert_eq!((orders, page.through, page.more), (vec![2, 5, 6], 8, false));
+    assert!(
+        page.events
+            .iter()
+            .all(|(_, e)| e.r#type == event_type(EventClass::ObjectCommitted))
+    );
+    // a read of other classes only still reports how far it went (7 and 8 read, none answered)
+    let other = read(6);
+    assert_eq!((other.events.len(), other.through), (0, 8));
+    // the feed: k5 is not taken, so the cursor stops right before it, past the skipped 3 and 4
+    let (f, s) = feed();
+    s.answers.lock().unwrap().extend([TAKEN, RETRY]);
+    f.committed(&c, bucket(), P);
+    let run = block_on(f.run_once(&mem));
+    assert_eq!((run.delivered, run.retried), (1, 1));
+    assert_eq!(keys(&s), vec![b"k2".to_vec(), b"k5".to_vec()]);
+    assert_eq!(acked(&mem, &c), 4);
+    // the next pass takes k5 and k6 and passes the trailing audit and gc.handoff events
+    let run = block_on(f.run_once(&mem));
+    assert_eq!(run.delivered, 2);
+    assert_eq!(
+        keys(&s),
+        vec![
+            b"k2".to_vec(),
+            b"k5".to_vec(),
+            b"k5".to_vec(),
+            b"k6".to_vec()
+        ]
+    );
+    assert_eq!(acked(&mem, &c), 8);
 }
 
 #[test]

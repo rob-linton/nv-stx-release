@@ -3,7 +3,8 @@
 //! the commit. Every [`SEAL_TICK`] a background thread ([`AuditSealer::run_once`]) seals each queued partition in one
 //! pessimistic metadata transaction:
 //! 1. the consumer row `audit-sealer` (OutboxConsumer `0x72`) is locked: one sealer per partition at a time;
-//! 2. the partition's outbox events after its `acked_order` are read (at most 256, SEAM-03 `outbox_after`) and the
+//! 2. the partition's `audit.required` events after its `acked_order` are read (at most 256 read, SEAM-03
+//!    `outbox_class_after`: the broker passes the other classes and says how far it read) and the
 //!    newest AuditBatch `0x90` (`last_audit_batch`) gives the chain's previous digest, `batch_seq` and `audit_seq`;
 //! 3. the batch is sealed over the `audit.required` events' bytes ([`plan`], `nv_stx_telemetry::audit::batch::seal`)
 //!    and signed with storage's own `svc` leaf (SEAM-13 §3.19.2 `audit-seal`, ECDSA P-256 over `seal_input`; the leaf
@@ -33,12 +34,12 @@ use nv_stx_errors::{Deadline, NvStxError, err};
 use nv_stx_identity::keystore::{Pkcs8KeyStore, ServiceKeyStore};
 use nv_stx_kernel::ids::{self, Storage};
 use nv_stx_metadata::authority::{
-    AuditBatchKey, GuardedTxn, MAX_OUTBOX_READ, MetadataAuthority, MetadataScope,
-    OutboxConsumerKey, OutboxEventKey, TxnOptions,
+    AuditBatchKey, GuardedTxn, MAX_OUTBOX_READ, MetadataAuthority, MetadataScope, OutboxClassPage,
+    OutboxConsumerKey, TxnOptions,
 };
 use nv_stx_metadata::outbox::EventClass;
 use nv_stx_metadata::records::audit_batch::{AuditBatchBody, MAX_AUDIT_BATCH_BODY};
-use nv_stx_metadata::records::outbox::{OutboxConsumer, OutboxEvent, event_type};
+use nv_stx_metadata::records::outbox::OutboxConsumer;
 use nv_stx_metadata::records::publication::{MarkerOutcome, PublicationMarker};
 use nv_stx_telemetry::audit::batch::{
     AuditBatch, MAX_BATCH_EVENTS, OutboxRange, ROLE_STORAGE, SealHeader, SealedBy, SourceRange,
@@ -193,16 +194,17 @@ pub(crate) struct Plan {
     pub(crate) events: Vec<Vec<u8>>,
 }
 
-/// The partition's next batch from its newest batch `prev`, its cursor `acked` and the events after it (gap-free from
-/// `acked + 1`, CP-019's `check_outbox_run`). `None` when the events hold no `audit.required` event. The cursor and the
-/// chain must agree (the newest batch ends at `acked`; no batch only with `acked` 0), else the seal is refused.
+/// The partition's next batch from its newest batch `prev`, its cursor `acked` and the `audit.required` events after
+/// it (`page`, the broker's class-filtered read: orders gap-free from `acked + 1`, CP-019's `check_outbox_run`, with
+/// every other class up to `page.through` passed). `None` when the page holds no event. The cursor and the chain must
+/// agree (the newest batch ends at `acked`; no batch only with `acked` 0), else the seal is refused.
 ///
 /// # Errors
 /// `ERR_INTERNAL` when the cursor and the newest batch disagree, or a counter would overflow.
 pub(crate) fn plan(
     prev: Option<&AuditBatch>,
     acked: u64,
-    events: &[(OutboxEventKey, OutboxEvent)],
+    page: &OutboxClassPage,
 ) -> Result<Option<Plan>, NvStxError> {
     let (batch_seq, first_audit_seq, prev_batch_digest) = match prev {
         None if acked == 0 => (1, 1, [0u8; 32]),
@@ -232,18 +234,17 @@ pub(crate) fn plan(
             )
         }
     };
-    let audit = event_type(EventClass::AuditRequired);
-    let (mut out, mut bytes, mut last_order) = (Vec::new(), 0usize, acked);
-    for (k, e) in events {
-        if e.r#type == audit {
-            let cost = e.data.len().saturating_add(4);
-            if out.len() >= MAX_BATCH_EVENTS || bytes.saturating_add(cost) > BATCH_BUDGET {
-                break;
-            }
-            bytes = bytes.saturating_add(cost);
-            out.push(e.data.clone());
+    // the batch's range runs to the read's end, or to just before the audit event that did not fit (the orders are
+    // gap-free, so the other classes before it are in the range and those after it are not)
+    let (mut out, mut bytes, mut last_order) = (Vec::new(), 0usize, page.through);
+    for (k, e) in &page.events {
+        let cost = e.data.len().saturating_add(4);
+        if out.len() >= MAX_BATCH_EVENTS || bytes.saturating_add(cost) > BATCH_BUDGET {
+            last_order = k.commit_order.saturating_sub(1);
+            break;
         }
-        last_order = k.commit_order;
+        bytes = bytes.saturating_add(cost);
+        out.push(e.data.clone());
     }
     if out.is_empty() {
         return Ok(None);
@@ -270,7 +271,7 @@ pub(crate) enum Scan {
 }
 
 /// The step after `skipped` pages were already read past in this transaction and `page` was read.
-pub(crate) fn scan_step(skipped: usize, page: &[(OutboxEventKey, OutboxEvent)]) -> Scan {
+pub(crate) fn scan_step(skipped: usize, page: &OutboxClassPage) -> Scan {
     match skip_past(page) {
         None => Scan::Plan,
         Some(order) if skipped + 1 >= MAX_SKIP_PAGES => Scan::Pause(order),
@@ -297,17 +298,11 @@ enum Sealed {
     Paused(u64, u64),
 }
 
-/// WP-D0-13 task 6: the order to read on from when `page` (one `outbox_after` read) is full and holds no audit event:
-/// nothing in it is sealed, so the sealer reads past it rather than stalling there. `None`: plan over this page.
-pub(crate) fn skip_past(page: &[(OutboxEventKey, OutboxEvent)]) -> Option<u64> {
-    let audit = event_type(EventClass::AuditRequired);
-    let full = page.len() == MAX_OUTBOX_READ as usize;
-    match page.last() {
-        Some((k, _)) if full && !page.iter().any(|(_, e)| e.r#type == audit) => {
-            Some(k.commit_order)
-        }
-        _ => None,
-    }
+/// WP-D0-13 task 6: the order to read on from when `page` (one class-filtered read) read its full limit and holds no
+/// audit event: nothing in it is sealed, so the sealer reads past it rather than stalling there. `None`: plan over
+/// this page.
+pub(crate) fn skip_past(page: &OutboxClassPage) -> Option<u64> {
+    (page.more && page.events.is_empty()).then_some(page.through)
 }
 
 /// Seals `p` for `scope`'s namespace and `partition`, at `sealed_unix_ns`, by `node`; signed when `signer` is present.
@@ -628,7 +623,10 @@ impl AuditSealer {
         let mut after = scan_from(acked, hint);
         let mut skipped = 0usize;
         let events = loop {
-            let page = t.outbox_after(partition, after, MAX_OUTBOX_READ).await?;
+            // SEAM-03 INV-MD-31: the broker answers only audit.required and how far it read
+            let page = t
+                .outbox_class_after(partition, after, MAX_OUTBOX_READ, EventClass::AuditRequired)
+                .await?;
             match scan_step(skipped, &page) {
                 Scan::Plan => break page,
                 Scan::Next(next) => {
@@ -638,7 +636,7 @@ impl AuditSealer {
                 Scan::Pause(to) => return Ok(Queued::Paused(acked, to)),
             }
         };
-        if events.is_empty() {
+        if events.events.is_empty() {
             return Ok(Queued::Nothing);
         }
         let prev = match t.last_audit_batch(STREAM_T1, partition).await? {

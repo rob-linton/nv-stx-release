@@ -1958,6 +1958,48 @@ fn t9_consumer_and_audit_batch_bodies() {
     );
 }
 
+/// The class filter keeps only its registered class (an unregistered or differently versioned type never matches)
+/// and reports how far the read went, `after` for an empty read, and whether it read its full limit.
+#[test]
+fn outbox_class_page_keeps_one_class_and_reports_how_far_it_read() {
+    let ev = |order: u64, ty: &str| {
+        let id = OutboxEventId::from_bytes([u8::try_from(order).unwrap(); 16]).unwrap();
+        (
+            OutboxEventKey {
+                partition: 3,
+                commit_order: order,
+                event: id,
+            },
+            outbox::OutboxEvent {
+                id: id.as_bytes().to_vec(),
+                r#type: ty.to_string(),
+                time_ns: 1,
+                partition: 3,
+                commit_order: order,
+                commit_id: Vec::new(),
+                policy_generation: 1,
+                trace_id: Vec::new(),
+                data: Vec::new(),
+            },
+        )
+    };
+    let handoff = outbox::event_type(EventClass::GcHandoff);
+    let run = vec![
+        ev(5, &handoff),
+        ev(6, &outbox::event_type(EventClass::AuditRequired)),
+        ev(7, "nvstx.gc.handoff.v2"),
+        ev(8, "gc.handoff"),
+        ev(9, &handoff),
+    ];
+    let p = outbox_class_page(run.clone(), 4, 5, EventClass::GcHandoff);
+    let orders: Vec<u64> = p.events.iter().map(|(k, _)| k.commit_order).collect();
+    assert_eq!((orders, p.through, p.more), (vec![5, 9], 9, true));
+    let p = outbox_class_page(run, 4, 6, EventClass::ObjectCommitted);
+    assert_eq!((p.events.len(), p.through, p.more), (0, 9, false));
+    let p = outbox_class_page(Vec::new(), 4, 6, EventClass::GcHandoff);
+    assert_eq!((p.events.len(), p.through, p.more), (0, 4, false));
+}
+
 /// Slice 2c: a `GuardedTxn` without a range read (this test double) refuses both reads with `ERR_FEATURE_DISABLED`,
 /// never an empty answer (INV-MD-19).
 #[test]
@@ -1971,6 +2013,15 @@ fn t10_range_reads_default_to_feature_disabled() {
             .unwrap();
         assert_eq!(
             code(&t.outbox_after(0, 0, 1).await.unwrap_err()),
+            nv_stx_errors::err::ERR_FEATURE_DISABLED
+        );
+        // the class-filtered read is the same read: refused the same way, never an empty page
+        assert_eq!(
+            code(
+                &t.outbox_class_after(0, 0, 1, EventClass::GcHandoff)
+                    .await
+                    .unwrap_err()
+            ),
             nv_stx_errors::err::ERR_FEATURE_DISABLED
         );
         assert_eq!(

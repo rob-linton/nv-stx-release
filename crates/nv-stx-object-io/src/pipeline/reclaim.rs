@@ -39,7 +39,7 @@ use nv_stx_metadata::authority::{
 };
 use nv_stx_metadata::outbox::EventClass;
 use nv_stx_metadata::records::multipart::{MultipartPart, MultipartUpload, UploadState};
-use nv_stx_metadata::records::outbox::{OutboxConsumer, class_of};
+use nv_stx_metadata::records::outbox::OutboxConsumer;
 use nv_stx_metadata::records::policy_state::{BucketRecord, Versioning};
 use nv_stx_metadata::records::publication::{
     ManifestRootRef, MarkerOutcome, ObjectHead, ObjectVersion, ObjectVersionOrder,
@@ -1099,9 +1099,9 @@ pub struct Consumed {
 }
 
 /// (PR-2) CP-017's durable consumer of `partition` (WP-D0-13 task 6; the XO's ruling of 7 November 2026): reads the
-/// events after its persisted cursor (at most `MAX_OUTBOX_READ`), acts on each `gc.handoff` in order through the
-/// rechecked retire paths ([`retire`], [`retire_aborted_upload`], [`retire_staged_chunks`]), skips every other class,
-/// and stops at the first handoff that is not due or fails. The cursor then advances past what was done, in its own
+/// `gc.handoff` events after its persisted cursor (at most `MAX_OUTBOX_READ` read, SEAM-03 `outbox_class_after`: the
+/// broker answers only that class and how far it read, so every other class is passed unseen), acts on each in order
+/// through the rechecked retire paths ([`retire`], [`retire_aborted_upload`], [`retire_staged_chunks`]), and stops at the first handoff that is not due or fails. The cursor then advances past what was done, in its own
 /// transaction at the revision it was read at (a concurrent consumer's advance wins and this one's work, idempotent,
 /// is simply repeated by nobody). A crash between a retire and the advance repeats the retire, which finds the rows
 /// already `Retiring`. Every retire rechecks the object's current state, so nothing here depends on the order of one
@@ -1130,7 +1130,10 @@ pub async fn consume_handoffs<M: MetadataAuthority>(
         let read = async {
             let cursor = txn.get::<OutboxConsumer>(&ck).await?;
             let acked = cursor.as_ref().map_or(0, |c| c.record.acked_order);
-            let page = txn.outbox_after(partition, acked, MAX_OUTBOX_READ).await?;
+            // SEAM-03 INV-MD-31: the broker answers only gc.handoff and how far it read; other classes are passed
+            let page = txn
+                .outbox_class_after(partition, acked, MAX_OUTBOX_READ, EventClass::GcHandoff)
+                .await?;
             Ok::<_, NvStxError>((cursor, page))
         }
         .await;
@@ -1139,99 +1142,98 @@ pub async fn consume_handoffs<M: MetadataAuthority>(
     };
     let acked = cursor.as_ref().map_or(0, |c| c.record.acked_order);
     let mut done = Consumed::default();
-    let mut reached = acked;
-    for (k, ev) in &page {
-        if class_of(&ev.r#type) == Some(EventClass::GcHandoff) {
-            let Some(h) = Handoff::decode(&ev.data) else {
-                // CP-019 checked the envelope; a payload this build cannot read is left behind, never guessed at
-                tracing::warn!(
-                    partition,
-                    order = k.commit_order,
-                    origin = ORIGIN,
-                    "io.reclaim: a gc.handoff payload does not decode; skipped"
-                );
-                reached = k.commit_order;
-                done.events += 1;
-                continue;
-            };
-            let r = match h {
-                Handoff::Superseded {
+    // the orders are gap-free (INV-MD-31): the read covered everything up to `through`, and a stop at a handoff
+    // consumes everything before it, other classes included
+    let mut reached = page.through;
+    for (k, ev) in &page.events {
+        let Some(h) = Handoff::decode(&ev.data) else {
+            // CP-019 checked the envelope; a payload this build cannot read is left behind, never guessed at
+            tracing::warn!(
+                partition,
+                order = k.commit_order,
+                origin = ORIGIN,
+                "io.reclaim: a gc.handoff payload does not decode; skipped"
+            );
+            continue;
+        };
+        let r = match h {
+            Handoff::Superseded {
+                bucket,
+                key,
+                generation,
+            } => {
+                let s = Superseded {
                     bucket,
                     key,
                     generation,
-                } => {
-                    let s = Superseded {
-                        bucket,
-                        key,
-                        generation,
-                        root: None,
-                    };
-                    retire(md, scope, &s, now_ms, &mut mint).await.map(Some)
-                }
-                Handoff::Deleted {
+                    root: None,
+                };
+                retire(md, scope, &s, now_ms, &mut mint).await.map(Some)
+            }
+            Handoff::Deleted {
+                bucket,
+                key,
+                generation,
+                root,
+            } => {
+                let s = Superseded {
                     bucket,
                     key,
                     generation,
-                    root,
-                } => {
-                    let s = Superseded {
-                        bucket,
-                        key,
-                        generation,
-                        root: Some(root),
-                    };
-                    retire(md, scope, &s, now_ms, &mut mint).await.map(Some)
-                }
-                Handoff::Aborted {
+                    root: Some(root),
+                };
+                retire(md, scope, &s, now_ms, &mut mint).await.map(Some)
+            }
+            Handoff::Aborted {
+                bucket,
+                key,
+                upload,
+                generation,
+            } => {
+                let u = AbortedUpload {
                     bucket,
                     key,
                     upload,
                     generation,
-                } => {
-                    let u = AbortedUpload {
-                        bucket,
-                        key,
-                        upload,
-                        generation,
-                    };
-                    retire_aborted_upload(md, scope, &u, now_ms, &mut mint)
-                        .await
-                        .map(Some)
-                }
-                Handoff::StagedChunks {
+                };
+                retire_aborted_upload(md, scope, &u, now_ms, &mut mint)
+                    .await
+                    .map(Some)
+            }
+            Handoff::StagedChunks {
+                bucket,
+                key,
+                generation,
+                lease,
+                chunks,
+            } => {
+                let c = StagedChunks {
                     bucket,
                     key,
                     generation,
                     lease,
                     chunks,
-                } => {
-                    let c = StagedChunks {
-                        bucket,
-                        key,
-                        generation,
-                        lease,
-                        chunks,
-                    };
-                    retire_staged_chunks(md, scope, &c, live, now_ms, &mut mint).await
-                }
-            };
-            match r {
-                Ok(Some(n)) => done.retired_rows += n,
-                Ok(None) => {
-                    done.stopped = true;
-                    break;
-                }
-                Err(e) => {
-                    tracing::warn!(partition, order = k.commit_order, code = %e.code(), origin = ORIGIN,
+                };
+                retire_staged_chunks(md, scope, &c, live, now_ms, &mut mint).await
+            }
+        };
+        match r {
+            Ok(Some(n)) => done.retired_rows += n,
+            Ok(None) => {
+                done.stopped = true;
+                reached = k.commit_order.saturating_sub(1);
+                break;
+            }
+            Err(e) => {
+                tracing::warn!(partition, order = k.commit_order, code = %e.code(), origin = ORIGIN,
                         "io.reclaim: a handoff was not retired; the cursor waits before it");
-                    done.stopped = true;
-                    break;
-                }
+                done.stopped = true;
+                reached = k.commit_order.saturating_sub(1);
+                break;
             }
         }
-        reached = k.commit_order;
-        done.events += 1;
     }
+    done.events = usize::try_from(reached.saturating_sub(acked)).unwrap_or(usize::MAX);
     if reached == acked {
         return Ok(done);
     }
