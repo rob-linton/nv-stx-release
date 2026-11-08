@@ -1803,3 +1803,77 @@ fn the_operations_verbs() {
         assert_eq!(out, format!("{body}\n").into_bytes());
     }
 }
+
+/// An ownership view v1 body with an owner, a record and a delegation.
+const OWN: &str = r#"{"node_id":"nd_00000000000000000000000001","registry_generation":"1","owners":[{"owner_id":"1","name":"nv-stx"},{"owner_id":"2","name":"platform-os"}],"records":[{"kind":"clock-servo","resource":"system","generation":"1","state":"assigned","owner_id":"2","delegations":[{"delegate_id":"1","rights":"observe","active":true}]}]}"#;
+
+/// A trust view v1 body with a root, a publisher, a builder and the freshness.
+const TRUST: &str = r#"{"authority_scope":"node","source":"operator","revision":"7","policy_class":"pre-release","generation":"7","roots":[{"key_id":"r1","alg":"ed25519","fingerprint":"ab"}],"publishers":[{"publisher_id":"p1","keys":[{"key_id":"k1","alg":"ed25519","fingerprint":"cd"}],"allowed_kinds":["core"],"allowed_classes":["core"]}],"builders":[{"builder_id":"b1","keys":[],"allowed_source_repos":["nv-stx"]}],"freshness":{"sequence":1,"issued_at":"2026-11-08T00:00:00.000Z","expires_at":"2026-11-09T00:00:00.000Z","revoked_digests":[],"revoked_keys":[],"min_security_version":{}},"freshness_max_age_s":86400,"anti_rollback":{}}"#;
+
+/// A response view tolerates unknown members (XO ruling, 8 November 2026). `node ownership list`, `node topology
+/// show` and `trust show`, given a body with an extra member at the top level and inside a nested object, still print
+/// the table they print for the plain body (ownership and topology: the same rendered table; trust show: the body
+/// unchanged), end to end against the serving double, and exit 0.
+#[test]
+fn the_ownership_topology_and_trust_tables_tolerate_extra_members() {
+    let x = r#""future_member":{"a":[1]},"#;
+    // ownership: top level, an owner, a record and a delegation
+    let own_extra = OWN
+        .replacen(
+            r#""registry_generation""#,
+            &format!(r#"{x}"registry_generation""#),
+            1,
+        )
+        .replacen(r#""name":"nv-stx""#, &format!(r#"{x}"name":"nv-stx""#), 1)
+        .replacen(r#""kind""#, &format!(r#"{x}"kind""#), 1)
+        .replacen(r#""rights""#, &format!(r#"{x}"rights""#), 1);
+    // topology: top level, tags and tag_status
+    let topo_extra = TOPO_FULL
+        .replacen(r#""instance_label""#, &format!(r#"{x}"instance_label""#), 1)
+        .replacen(r#""rack""#, &format!(r#"{x}"rack""#), 1)
+        .replacen(r#""state""#, &format!(r#"{x}"state""#), 1);
+    assert_eq!(own_extra.matches("future_member").count(), 4);
+    assert_eq!(topo_extra.matches("future_member").count(), 3);
+    let own_t = ownership_table(OWN.as_bytes()).unwrap();
+    let topo_t = topology_table(TOPO_FULL.as_bytes()).unwrap();
+    assert_eq!(ownership_table(own_extra.as_bytes()), Some(own_t.clone()));
+    assert_eq!(topology_table(topo_extra.as_bytes()), Some(topo_t.clone()));
+    for (command, body, table, tag) in [
+        (
+            Command::NodeOwnership(Some(ND.to_owned())),
+            own_extra,
+            own_t,
+            "own-extra",
+        ),
+        (
+            Command::NodeTopology(Some(ND.to_owned())),
+            topo_extra,
+            topo_t,
+            "topo-extra",
+        ),
+    ] {
+        let (code, out, _) = run_seq(command, Output::Table, vec![(200, body)], tag);
+        assert_eq!(code, 0);
+        assert_eq!(String::from_utf8(out).unwrap(), table);
+    }
+    // trust: the view parses with its extras (top level, a root key, a publisher, the freshness) and prints unchanged
+    let trust_extra = TRUST
+        .replacen(r#""source""#, &format!(r#"{x}"source""#), 1)
+        .replacen(r#""key_id":"r1""#, &format!(r#"{x}"key_id":"r1""#), 1)
+        .replacen(r#""publisher_id""#, &format!(r#"{x}"publisher_id""#), 1)
+        .replacen(r#""sequence""#, &format!(r#"{x}"sequence""#), 1);
+    assert_eq!(trust_extra.matches("future_member").count(), 4);
+    assert_eq!(
+        serde_json::from_str::<nv_stx_mgmt_api::trust::TrustView>(&trust_extra).unwrap(),
+        serde_json::from_str::<nv_stx_mgmt_api::trust::TrustView>(TRUST).unwrap()
+    );
+    let (code, out, lines) = run_seq(
+        Command::TrustShow,
+        Output::Table,
+        vec![(200, trust_extra.clone())],
+        "trust-extra",
+    );
+    assert_eq!(code, 0);
+    assert_eq!(lines, vec!["GET /v1/system/trust HTTP/1.1".to_owned()]);
+    assert_eq!(out, format!("{trust_extra}\n").into_bytes());
+}

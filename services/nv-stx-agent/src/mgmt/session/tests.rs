@@ -596,9 +596,53 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
     let bearer = format!("Bearer {}", login(&h, "admin"));
     let mut ops: Vec<(String, String)> = Vec::new();
     let mut reserved: Vec<(String, String)> = Vec::new();
+    // a LocalOnly row is served on agent.mgmt.local only: the network document has no path for it, so its statuses
+    // come from the route registry's row (its `openapi.success` and `openapi.problems`)
+    let registry: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../../schemas/openapi/route-registry.v1.json"
+    ))
+    .unwrap();
+    let mut local_only: std::collections::BTreeMap<(String, String), Vec<u16>> =
+        std::collections::BTreeMap::new();
+    let documented_ops: Vec<&str> = doc["paths"]
+        .as_object()
+        .unwrap()
+        .values()
+        .flat_map(|item| item.as_object().unwrap().values())
+        .filter_map(|op| op["operationId"].as_str())
+        .collect();
     for r in nv_stx_mgmt_api::ROUTES {
         let (method, path) = (r.method.as_str(), r.path_template);
-        // the generated document carries every row under its operation name
+        if matches!(r.class, nv_stx_mgmt_api::route::RouteClass::LocalOnly) {
+            // ABSENT from the network document, under its path and under its operation name
+            assert!(doc["paths"].get(path).is_none(), "{method} {path}");
+            assert!(
+                !documented_ops.contains(&r.operation.0),
+                "{}",
+                r.operation.0
+            );
+            let row = registry["routes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["operation"] == r.operation.0)
+                .unwrap_or_else(|| panic!("{} has no registry row", r.operation.0));
+            assert_eq!(
+                (row["method"].as_str(), row["path_template"].as_str()),
+                (Some(method), Some(path))
+            );
+            assert_eq!(row["class"]["kind"], "local_only");
+            let mut statuses: Vec<u16> =
+                vec![u16::try_from(row["openapi"]["success"]["status"].as_u64().unwrap()).unwrap()];
+            for p in row["openapi"]["problems"].as_array().unwrap() {
+                let s = p.as_u64().or_else(|| p["status"].as_u64()).unwrap();
+                statuses.push(u16::try_from(s).unwrap());
+            }
+            local_only.insert((method.to_owned(), path.to_owned()), statuses);
+            ops.push((method.to_owned(), path.to_owned()));
+            continue;
+        }
+        // the generated document carries every other row under its operation name
         assert_eq!(
             doc["paths"][path][method.to_lowercase()]["operationId"],
             r.operation.0,
@@ -614,6 +658,7 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
     // resource-ownership (25) and S6h's PUT /v1/system/trust (24)
     assert_eq!(ops.len(), 28, "the routes this host serves: {ops:?}");
     assert_eq!(reserved.len(), 1, "the Reserved rows: {reserved:?}");
+    assert_eq!(local_only.len(), 1, "the LocalOnly rows: {local_only:?}");
     // logout revokes the bearer, so it runs last
     ops.sort_by_key(|(m, p)| (m.as_str(), p.as_str()) == ("DELETE", CURRENT_SESSION_PATH));
     let mut uploads = 0u32;
@@ -743,6 +788,13 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
             status != 0 && !unrouted,
             "{method} {path} is documented but not routed: {status} {body}"
         );
+        if let Some(statuses) = local_only.get(&(method.clone(), path.clone())) {
+            assert!(
+                statuses.contains(&status),
+                "{method} {path} answered {status}, which its registry row does not list ({statuses:?}): {body}"
+            );
+            continue;
+        }
         let documented = &doc["paths"][path.as_str()][method.to_lowercase()]["responses"];
         assert!(
             documented.get(status.to_string()).is_some(),
@@ -1219,6 +1271,77 @@ fn the_ownership_view_words_and_order_are_pinned() {
     );
 }
 
+/// The member names of the JSON object `v`, sorted, and `members` sorted: a set-equality pair.
+fn member_sets(v: &serde_json::Value, members: &[&str]) -> (Vec<String>, Vec<String>) {
+    let mut got: Vec<String> = v
+        .as_object()
+        .unwrap_or_else(|| panic!("not an object: {v}"))
+        .keys()
+        .cloned()
+        .collect();
+    got.sort_unstable();
+    let mut want: Vec<String> = members.iter().map(|m| (*m).to_owned()).collect();
+    want.sort_unstable();
+    (got, want)
+}
+
+/// The ownership view the agent emits has exactly the v1 members of `nv_stx_mgmt_api::ownership`, at every level
+/// (top, every owner, every record, every delegation): nothing extra, nothing missing.
+#[test]
+fn the_ownership_view_emits_exactly_its_members() {
+    use nv_stx_mgmt_api::ownership::{DELEGATION_MEMBERS, MEMBERS, OWNER_MEMBERS, RECORD_MEMBERS};
+    use nv_stx_platform::ownership::{
+        DelegatedRights as R, Delegation, OwnerId, OwnershipState as S, PlatformResourceKind as K,
+        RegistrySnapshot, ResourceId, ResourceOwnershipRecord,
+    };
+    let snap = RegistrySnapshot {
+        registry_generation: 5,
+        records: vec![
+            ResourceOwnershipRecord {
+                kind: K::StorageController,
+                resource: ResourceId::new("nvme0").unwrap(),
+                generation: 3,
+                state: S::Assigned,
+                owner: OwnerId(9),
+                delegations: vec![Delegation {
+                    delegate: OwnerId::NVSTX,
+                    rights: R::Observe,
+                    active: true,
+                }],
+            },
+            ResourceOwnershipRecord {
+                kind: K::WritableDisk,
+                resource: ResourceId::new("nvme0n1").unwrap(),
+                generation: 1,
+                state: S::Unassigned,
+                owner: OwnerId::NONE,
+                delegations: vec![],
+            },
+        ],
+    };
+    let v = serde_json::to_value(super::ownership_view("nd_x".to_owned(), &snap)).unwrap();
+    let (got, want) = member_sets(&v, &MEMBERS);
+    assert_eq!(got, want, "exactly the v1 members");
+    let owners = v["owners"].as_array().unwrap();
+    let records = v["records"].as_array().unwrap();
+    assert!(!owners.is_empty() && records.len() == 2, "{v}");
+    for o in owners {
+        let (got, want) = member_sets(o, &OWNER_MEMBERS);
+        assert_eq!(got, want, "exactly the owner members");
+    }
+    let mut delegations = 0;
+    for r in records {
+        let (got, want) = member_sets(r, &RECORD_MEMBERS);
+        assert_eq!(got, want, "exactly the record members");
+        for d in r["delegations"].as_array().unwrap() {
+            delegations += 1;
+            let (got, want) = member_sets(d, &DELEGATION_MEMBERS);
+            assert_eq!(got, want, "exactly the delegation members");
+        }
+    }
+    assert_eq!(delegations, 1, "{v}");
+}
+
 /// node.toml's `[topology]` with the given tags set (melbourne-dc1, rack-07, storage-server-012, feed-a-b).
 fn topology_source(site: bool, rack: bool, server: bool, power: bool) -> local::NodeTopologySource {
     let s = |on: bool, v: &str| on.then(|| v.to_owned());
@@ -1408,6 +1531,36 @@ fn the_topology_words_and_field_order_are_pinned() {
     for word in RESERVED_STATE_WORDS.iter().chain(&RESERVED_SOURCE_WORDS) {
         assert!(!v.to_string().contains(&format!("\"{word}\"")), "{word}");
         assert!(!none.to_string().contains(&format!("\"{word}\"")), "{word}");
+    }
+}
+
+/// The topology view the agent emits has exactly the v1 members of `nv_stx_mgmt_api::topology`, at every level: the
+/// top, `tags` (every tag present, null when unset) and `tag_status` (`fields` only when tags are missing).
+#[test]
+fn the_topology_view_emits_exactly_its_members() {
+    use nv_stx_mgmt_api::topology::{MEMBERS, TAG_STATUS_MEMBERS, TAGS_MEMBERS};
+    let view = |s| serde_json::to_value(super::topology_view("nd_x".to_owned(), &s)).unwrap();
+    for (src, status_members) in [
+        (
+            topology_source(true, true, true, true),
+            &TAG_STATUS_MEMBERS[..1],
+        ),
+        (
+            topology_source(false, false, false, false),
+            &TAG_STATUS_MEMBERS[..],
+        ),
+        (
+            topology_source(true, false, true, false),
+            &TAG_STATUS_MEMBERS[..],
+        ),
+    ] {
+        let v = view(src);
+        let (got, want) = member_sets(&v, &MEMBERS);
+        assert_eq!(got, want, "exactly the v1 members: {v}");
+        let (got, want) = member_sets(&v["tags"], &TAGS_MEMBERS);
+        assert_eq!(got, want, "exactly the tags members: {v}");
+        let (got, want) = member_sets(&v["tag_status"], status_members);
+        assert_eq!(got, want, "exactly the tag_status members: {v}");
     }
 }
 
@@ -2062,8 +2215,9 @@ fn readiness_is_the_empty_host_with_the_development_mode() {
     }
 }
 
-/// `GET /v1/openapi.json` (§3.25 "Served document"): every served registry row's operation is in it, and no
-/// Reserved row's operation is (nor a path left with none).
+/// `GET /v1/openapi.json` (§3.25 "Served document"): every served network registry row's operation is in it, and no
+/// Reserved row's operation is (nor a path left with none). A LocalOnly row is served on `agent.mgmt.local` only, so
+/// neither its operation nor any `/local/v1` path is in the network document.
 #[test]
 fn openapi_json_serves_only_the_non_planned_operations() {
     let d = tmp("oas");
@@ -2073,15 +2227,30 @@ fn openapi_json_serves_only_the_non_planned_operations() {
     let (status, _, body) = ask(&h, &with_auth("GET", OPENAPI_PATH, Some(&bearer)));
     assert_eq!(status, 200, "{body}");
     let doc = json(&body);
+    let mut local_only = 0;
     for r in nv_stx_mgmt_api::ROUTES {
         let op = &doc["paths"][r.path_template][r.method.as_str().to_lowercase()];
         if matches!(r.class, RouteClass::Reserved { .. }) {
             assert!(op.is_null(), "{} is Reserved but served", r.operation.0);
             assert!(!body.contains(r.operation.0), "{}", r.operation.0);
+        } else if matches!(r.class, RouteClass::LocalOnly) {
+            local_only += 1;
+            assert!(
+                doc["paths"].get(r.path_template).is_none(),
+                "{} is LocalOnly but in the network document",
+                r.operation.0
+            );
+            assert!(!body.contains(r.operation.0), "{}", r.operation.0);
         } else {
             assert_eq!(op["operationId"], r.operation.0);
         }
     }
+    assert!(local_only >= 1, "the registry has a LocalOnly row");
+    let paths = doc["paths"].as_object().unwrap();
+    assert!(!paths.is_empty());
+    let local: Vec<&String> = paths.keys().filter(|p| p.starts_with("/local/")).collect();
+    assert!(local.is_empty(), "{local:?}");
+    assert!(!body.contains("/local/v1"), "{body}");
 }
 
 /// A Reserved row (`GET /v1/system/upgrades`, INV-MGT-34; `GET /v1/operations` is served since S6e-2). DENY: without a
@@ -2664,4 +2833,54 @@ fn the_system_audit_reports_unreadable_records_and_reads_compacted_files() {
         "the same records, each once"
     );
     assert_eq!(now["items"], before["items"]);
+}
+
+/// SEAM-20 owner ruling of 8 November 2026, condition 3: the audit read waits for a settled journal. DENY: after an
+/// injected unknown outcome (a login whose J1 record landed but whose append reported `Io`), `GET /v1/system/audit`
+/// answers 503 with no list, for every query. PRESERVE: before the fault it serves the list, and after a restart the
+/// journal is settled and the list serves the landed record.
+#[test]
+fn ct_err_13_the_audit_read_is_503_after_an_unknown_outcome_until_a_restart() {
+    let d = tmp("audit-unknown");
+    let j = Arc::new(Mutex::new(local::tests::LandThenFail::new(
+        Store::open_settled(&d.0, *node(52).as_bytes()).unwrap(),
+    )));
+    let dj: Arc<Mutex<dyn Journal>> = j.clone();
+    let h = Arc::new(ClaimHost::open(dj, node(52), 1_762_400_000_000).unwrap().0);
+    let _ = claim(&h, "admin");
+    let token = login(&h, "admin");
+    let (status, _, body) = audit_get(&h, "", Some(&token));
+    assert_eq!(status, 200, "PRESERVE: served before the fault: {body}");
+
+    j.lock().unwrap().land_then_fail = true;
+    let (status, _, body) = ask(&h, &login_request("local", "admin", PW));
+    assert_eq!(
+        (status, detail(&body)),
+        (503, "AUZ_DEPENDENCY_UNAVAILABLE".to_owned())
+    );
+    for q in ["", "?page_size=1", "?page_size=500"] {
+        let (status, _, body) = audit_get(&h, q, Some(&token));
+        assert_eq!(status, 503, "{q}: {body}");
+        assert!(
+            !body.contains("items") && !body.contains("mgt.session"),
+            "{q}: {body}"
+        );
+    }
+    drop((h, j));
+
+    // PRESERVE: the restart settles the journal; the landed login's record is served
+    let (_s, h) = audit_host(&d.0, 52);
+    let token = login(&h, "admin");
+    let (status, _, body) = audit_get(&h, "?page_size=500", Some(&token));
+    assert_eq!(status, 200, "{body}");
+    let created = json(&body)["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|i| i["kind"] == "mgt.session.created")
+        .count();
+    assert_eq!(
+        created, 4,
+        "the claim's session, the first login, the landed login and this one: {body}"
+    );
 }

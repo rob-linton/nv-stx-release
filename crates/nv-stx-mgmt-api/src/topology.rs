@@ -58,9 +58,25 @@ pub const FIELD_SERVER: &str = "server";
 /// `power_domain` never does.
 pub const REQUIRED_TAG_FIELDS: [&str; 3] = [FIELD_SITE, FIELD_RACK, FIELD_SERVER];
 
+/// The exact v1 members of [`NodeTopologyView`], in their wire order. A response view: a reader tolerates members it
+/// does not know (XO ruling, 8 November 2026), so the view and its parts do not deny unknown fields; these lists pin
+/// what v1 emits.
+pub const MEMBERS: [&str; 7] = [
+    "node_id",
+    "authority_scope",
+    "instance_label",
+    "deployment_profile",
+    "tags",
+    "tag_status",
+    "tag_source",
+];
+/// The exact members of `tags` ([`TopologyTagsView`]), in wire order: every one present, null when unset.
+pub const TAGS_MEMBERS: [&str; 4] = [FIELD_SITE, FIELD_RACK, FIELD_SERVER, "power_domain"];
+/// The members of `tag_status` ([`TagStatusView`]), in wire order; `fields` only with [`STATE_MISSING`].
+pub const TAG_STATUS_MEMBERS: [&str; 2] = ["state", "fields"];
+
 /// `GET /v1/system/nodes/{node_id}/topology`: the node's placement tags as its node.toml declares them.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct NodeTopologyView {
     /// This node's ID text.
     pub node_id: String,
@@ -81,7 +97,6 @@ pub struct NodeTopologyView {
 
 /// node.toml's `[topology]` tags (SEAM-11 owns their meaning).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct TopologyTagsView {
     /// `site`.
     pub site: Option<String>,
@@ -95,7 +110,6 @@ pub struct TopologyTagsView {
 
 /// `tag_status`: `{"state":"missing","fields":[..]}` or `{"state":"unvalidated"}`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct TagStatusView {
     /// One of [`EMITTED_STATE_WORDS`].
     pub state: String,
@@ -202,13 +216,26 @@ mod tests {
         );
     }
 
+    /// A response view tolerates unknown members (XO ruling, 8 November 2026): an extra member at each level still
+    /// deserialises, to the same view. An unknown authority word, a missing member or a wrong type is still refused.
     #[test]
-    fn unknown_fields_are_refused_at_every_level() {
-        for bad in [
+    fn extra_members_are_tolerated_at_every_level() {
+        for extra in [
             FULL.replacen(r#""node_id""#, r#""x":1,"node_id""#, 1),
-            FULL.replacen(r#""site""#, r#""x":1,"site""#, 1),
+            FULL.replacen(r#""site""#, r#""x":{"a":[1]},"site""#, 1),
             FULL.replacen(r#""state""#, r#""x":1,"state""#, 1),
+        ] {
+            assert_ne!(extra, FULL);
+            assert_eq!(
+                serde_json::from_str::<NodeTopologyView>(&extra).unwrap(),
+                full(),
+                "{extra}"
+            );
+        }
+        for bad in [
             FULL.replacen(r#""node","#, r#""cluster_x","#, 1),
+            FULL.replacen(r#""tag_source":"node_config""#, r#""tag_source":1"#, 1),
+            FULL.replacen(r#""instance_label":"bf-instance-017","#, "", 1),
         ] {
             assert_ne!(bad, FULL);
             assert!(
@@ -216,6 +243,48 @@ mod tests {
                 "{bad}"
             );
         }
+    }
+
+    /// The member lists are pinned (a rename fails here) and are exactly what the view emits, at every level;
+    /// `tag_status.fields` only when tags are missing.
+    #[test]
+    fn the_topology_members_are_pinned_and_exact() {
+        assert_eq!(
+            MEMBERS,
+            [
+                "node_id",
+                "authority_scope",
+                "instance_label",
+                "deployment_profile",
+                "tags",
+                "tag_status",
+                "tag_source"
+            ]
+        );
+        assert_eq!(TAGS_MEMBERS, ["site", "rack", "server", "power_domain"]);
+        assert_eq!(TAG_STATUS_MEMBERS, ["state", "fields"]);
+        let keys = |v: &serde_json::Value| {
+            let mut k: Vec<String> = v.as_object().unwrap().keys().cloned().collect();
+            k.sort_unstable();
+            k
+        };
+        let sorted = |m: &[&str]| {
+            let mut k: Vec<String> = m.iter().map(|s| (*s).to_owned()).collect();
+            k.sort_unstable();
+            k
+        };
+        let v = serde_json::to_value(full()).unwrap();
+        assert_eq!(keys(&v), sorted(&MEMBERS));
+        assert_eq!(keys(&v["tags"]), sorted(&TAGS_MEMBERS));
+        assert_eq!(keys(&v["tag_status"]), sorted(&TAG_STATUS_MEMBERS[..1]));
+        let missing = serde_json::to_value(NodeTopologyView::from_node_config(
+            "nd_x".to_owned(),
+            "l".to_owned(),
+            "bluefield".to_owned(),
+            tags(false, true, true, true),
+        ))
+        .unwrap();
+        assert_eq!(keys(&missing["tag_status"]), sorted(&TAG_STATUS_MEMBERS));
     }
 
     #[test]
