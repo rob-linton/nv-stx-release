@@ -27,6 +27,12 @@
 //!   `POST /v1/system/device-authorizations/{dz}/deny` `{reason}`; the card's redeem then fails
 //!   (`CON_AUTHORIZATION_DENIED`). The same exits as approve: no pending authorization is 5 with nothing sent, a lost
 //!   answer to the deny is 12.
+//! - `console groups …` (WP-D3-29 task 5): the console's device groups ([`groups`]).
+//! - `console administrators create <login> --role <role> --password-file <path>` and
+//!   `console administrators set-role <principal_id> <role>` (WP-D1-14, S2.14): the console's administrators
+//!   ([`admins`]). The password comes only from a 0600 file the caller owns, read like the token file; it is never on
+//!   argv and never printed. A role is `console.admin` or `console.read-only`, checked before any connection; a lost
+//!   answer to either write is 12.
 //! - `--pin` (or a console profile's `pin`) is `sha256:` and 64 lowercase hex digits: the SHA-256 of the console's
 //!   TLS anchor certificate DER, the `ca_sha256` that `nv-stx-console pin` prints and a card registers (SEAM-23
 //!   §3.4.1), never an SPKI hash. The connection is verified only by SEAM-13's `console_client_config`: TLS 1.3, the
@@ -110,6 +116,8 @@ pub(crate) enum ConsoleCommand {
     },
     /// `console groups …` (WP-D3-29 task 5; [`groups`]).
     Groups(groups::GroupsCommand),
+    /// `console administrators create|set-role …` (WP-D1-14; [`admins`]).
+    Administrators(admins::AdministratorsCommand),
 }
 
 impl ConsoleCommand {
@@ -212,6 +220,8 @@ pub(crate) fn parse_argv_with(
     // slice 2: the authorization verbs' own options
     let (mut code_flag, mut fingerprint, mut actions_flag, mut reason) = (None, None, None, None);
     let mut if_match = None;
+    // `administrators create`'s options; the password itself never comes from argv
+    let (mut role_flag, mut password_file) = (None, None);
     let mut it = argv.iter();
     let mut words = Vec::new();
     while let Some(&a) = it.next() {
@@ -225,6 +235,8 @@ pub(crate) fn parse_argv_with(
             "--actions" => &mut actions_flag,
             "--reason" => &mut reason,
             "--if-match" => &mut if_match,
+            "--role" => &mut role_flag,
+            "--password-file" => &mut password_file,
             "--ca-file" => {
                 return Err(
                     "--ca-file pins a node's MK: the console is pinned by --pin sha256:<anchor>"
@@ -257,6 +269,11 @@ pub(crate) fn parse_argv_with(
         ["console", "groups", rest @ ..] => {
             ConsoleCommand::Groups(groups::parse(rest, if_match.take())?)
         }
+        ["console", "administrators", rest @ ..] => ConsoleCommand::Administrators(admins::parse(
+            rest,
+            role_flag.take(),
+            password_file.take(),
+        )?),
         ["console", "authorizations", "list"] => ConsoleCommand::AuthorizationsList {
             user_code: code_flag.map(user_code).transpose()?,
         },
@@ -291,8 +308,9 @@ pub(crate) fn parse_argv_with(
             return Err(
                 "console authority serves `console devices list|show <node_id>`, `console authorizations list \
                  [--user-code <code>]`, `console authorizations approve <user_code> --fingerprint nvfp1:… \
-                 [--actions <a,b>] [--reason <text>]` and `console authorizations deny <user_code> [--reason \
-                 <text>]`; node verbs need node authority"
+                 [--actions <a,b>] [--reason <text>]`, `console authorizations deny <user_code> [--reason \
+                 <text>]`, `console groups …` and `console administrators create|set-role …`; node verbs need \
+                 node authority"
                     .to_owned(),
             );
         }
@@ -300,6 +318,11 @@ pub(crate) fn parse_argv_with(
     let approve = matches!(command, ConsoleCommand::AuthorizationsApprove { .. });
     if if_match.is_some() {
         return Err("--if-match belongs to `console groups rename|delete` only".to_owned());
+    }
+    if role_flag.is_some() || password_file.is_some() {
+        return Err(
+            "--role and --password-file belong to `console administrators create` only".to_owned(),
+        );
     }
     if code_flag.is_some() && !matches!(command, ConsoleCommand::AuthorizationsList { .. }) {
         return Err("--user-code belongs to `console authorizations list` only".to_owned());
@@ -505,6 +528,9 @@ pub(crate) fn run(
             Some(Decision::Deny { reason }),
         ),
         ConsoleCommand::Groups(g) => return groups::run(c, g, &host, token.as_deref(), out, err),
+        ConsoleCommand::Administrators(a) => {
+            return admins::run(c, a, &host, token.as_deref(), owned, out, err);
+        }
     };
     let Ok(req) = get(&target) else {
         let _ = writeln!(err, "nv-stxctl: {host}: not a valid request");
@@ -592,6 +618,7 @@ pub(crate) fn run(
     }
 }
 
+mod admins;
 mod groups;
 
 #[cfg(test)]

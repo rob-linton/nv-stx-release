@@ -103,8 +103,8 @@ pub(crate) fn parse(words: &[&str], if_match: Option<&str>) -> Result<GroupsComm
 }
 
 /// The request head: [`get_request`]'s (its host and token checks and header order) with `method`, an `If-Match` for
-/// `revision` and the JSON body headers for `len`.
-fn head(
+/// `revision` and the JSON body headers for `len` (also the administrators' writes).
+pub(super) fn head(
     method: &str,
     path: &str,
     host: &str,
