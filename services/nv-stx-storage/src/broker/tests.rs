@@ -62,7 +62,7 @@ fn the_agent_is_served_frame_by_frame_and_the_socket_goes_at_stop() {
     let rec = Arc::new(Recorder::default());
     let l = BrokerListener::start(&rt, Arc::clone(&rec) as Arc<dyn BrokerServe>).unwrap();
     let path = rt.join(STORAGE_BROKER_SOCKET);
-    // SEAM-19 §3.9: the socket 0660 in its own 0750 directory
+    // the socket 0660 in its own 0750 directory (SEAM-19 §3.9)
     let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode(&path), 0o660);
     assert_eq!(mode(path.parent().unwrap()), 0o750);
