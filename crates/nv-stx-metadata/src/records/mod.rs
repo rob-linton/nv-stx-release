@@ -26,3 +26,5 @@ pub mod deployment_gc;
 // The infrastructure family 0x10 bodies: PlatformResourceOwnership 0x1A01 and OwnerCatalogEntry 0x1A02 (SEAM-26 §3.6;
 // WP-M0-04 task 7, CT-NVP-01).
 pub mod platform;
+// The typed-index bodies: IndexEntry 0x50 and IndexDefinition 0x51 (SEAM-03 §3.6.5, §3.11; S4.2 slice (d)).
+pub mod index;
