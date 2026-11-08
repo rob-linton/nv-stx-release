@@ -135,6 +135,12 @@ impl Write for SpoolFile {
 pub(crate) const QUEUE_LINES: usize = 8192;
 /// At most this many bytes go into one `write(2)` of a batch (plus the line that crosses it).
 const BATCH_BYTES: usize = 64 << 10;
+/// After a batch that emptied the queue, the writer waits this long before it drains again. Lines then collect in
+/// the queue instead of each waking a parked writer, so a GET's span line costs the serving thread a `try_send` and no
+/// futex wake, and the writer makes at most about 100 writes a second instead of one per request (x86 64 KiB GET c1
+/// profile, 8 November 2026: the span writer thread was 7.7 % of storage cycles). A line reaches the file at most this
+/// much later. The queue holds [`QUEUE_LINES`], far more than 10 ms of lines at 58,000 GETs a second.
+const LINGER: Duration = Duration::from_millis(10);
 
 /// What a spool writer carries, for its loss report (SEAM-18 §3.4 and §3.14).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -280,6 +286,8 @@ fn drain<W: Write>(
                 None
             };
         }
+        // a full batch means more may be queued: write it and drain again at once; otherwise linger
+        let full = buf.len() >= BATCH_BYTES;
         if !buf.is_empty() {
             sink.write_all(&buf)?;
             buf.clear();
@@ -292,6 +300,9 @@ fn drain<W: Write>(
         if total > reported {
             lines.gap(total - reported, total);
             reported = total;
+        }
+        if !full {
+            std::thread::sleep(LINGER);
         }
     }
     Ok(())
@@ -559,6 +570,55 @@ mod tests {
         w.sync();
         let text = String::from_utf8(out.lock().unwrap().clone()).unwrap();
         assert_eq!(text, "held\nline-0\nline-1\n");
+    }
+
+    /// A sink that records the size of every `write` call.
+    #[derive(Clone, Default)]
+    struct Calls(Arc<Mutex<Vec<usize>>>);
+
+    impl Write for Calls {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(buf.len());
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Lines sent one every millisecond are written in a few lingered batches, not one write each, and every byte
+    /// arrives; a burst past one batch is written back to back without lingering between its batches.
+    #[test]
+    fn steady_lines_are_batched_and_none_is_lost() {
+        let calls = Calls::default();
+        let w = LineWriter::start("nvstx-spool-test", calls.clone(), QUEUE_LINES, Lines::Spans)
+            .unwrap();
+        for i in 0..40u8 {
+            assert_eq!(w.send(vec![b'a' + i % 26, b'\n']), Sent::Queued);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        w.sync();
+        let steady = calls.0.lock().unwrap().clone();
+        assert_eq!(steady.iter().sum::<usize>(), 80, "every byte arrives");
+        assert!(steady.len() <= 12, "{} writes for 40 lines", steady.len());
+        let mut line = vec![b'x'; 1023];
+        line.push(b'\n');
+        let n = 3 * BATCH_BYTES / line.len();
+        let t = Instant::now();
+        for _ in 0..n {
+            assert_eq!(w.send(line.clone()), Sent::Queued);
+        }
+        w.sync();
+        let all = calls.0.lock().unwrap().clone();
+        assert_eq!(
+            all.iter().sum::<usize>(),
+            80 + n * line.len(),
+            "every byte arrives"
+        );
+        assert!(t.elapsed() < LINGER * 5, "{:?}", t.elapsed());
     }
 
     /// A symlink at the spool directory or file is refused, never followed.
