@@ -25,3 +25,4 @@ pub mod policy;
 #[cfg(test)]
 mod registry_check;
 pub mod tls;
+pub mod verifier_rpc;

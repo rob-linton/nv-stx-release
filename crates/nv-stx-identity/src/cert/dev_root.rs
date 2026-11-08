@@ -69,12 +69,15 @@ pub const MAX_OUTSTANDING_NONCES: usize = 64;
 pub const P256_POINT_LEN: usize = 65;
 /// The random part of the trust domain, in lowercase hex digits (Q2).
 pub const DEV_ID_HEX_LEN: usize = 16;
-/// The roles the development root issues for (Q3).
-pub const DEV_ROOT_ROLES: [ServiceRole; 4] = [
+/// The roles the development root issues for (Q3). `Verifier` (S4.17, WP-D3-17 slice 1): the development verifier's
+/// `verifier.api` server leaf (SEAM-13 §3.13 "`svc` leaf `verifier`"), issued by this root, never by the verifier's
+/// own signer (INV-ID-41).
+pub const DEV_ROOT_ROLES: [ServiceRole; 5] = [
     ServiceRole::Lb,
     ServiceRole::Storage,
     ServiceRole::MetadataTikv,
     ServiceRole::MetadataPd,
+    ServiceRole::Verifier,
 ];
 
 /// The root key's name in its [`FileKeyStore`] (file `root.p8`).
@@ -581,7 +584,8 @@ impl DevRoot {
         nonce: &[u8; NONCE_LEN],
         now: IssueTime,
     ) -> Result<DevLeaf, DevRootError> {
-        // SEAM-13 OD-ID-17: the development root issues only the data-plane and metadata roles of a development card
+        // SEAM-13 OD-ID-17: the development root issues only the data-plane and metadata roles of a development card,
+        // and the development verifier's listener leaf
         if !DEV_ROOT_ROLES.contains(&role) {
             return Err(DevRootError::RoleNotAllowed(role));
         }

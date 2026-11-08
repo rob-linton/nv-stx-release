@@ -2462,6 +2462,7 @@ dependencies = [
  "nv-stx-identity",
  "nv-stx-net",
  "nv-stx-types",
+ "prost 0.14.4",
  "rcgen",
  "rustls",
  "rustls-webpki",
@@ -2937,6 +2938,7 @@ dependencies = [
 name = "nv-stx-verifier"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
  "nv-stx-attest-bf3",
  "nv-stx-attest-tpm",
  "nv-stx-config",
@@ -2947,6 +2949,11 @@ dependencies = [
  "nv-stx-runtime",
  "nv-stx-telemetry",
  "nv-stx-types",
+ "prost 0.14.4",
+ "rustls",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
 ]
 
 [[package]]

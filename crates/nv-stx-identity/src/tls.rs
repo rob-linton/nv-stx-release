@@ -26,6 +26,7 @@ use rustls::{
 
 pub mod console;
 pub mod mgmt;
+pub mod verifier_api;
 
 /// Certificate-signature verification algorithms of the KMS profile at M1: ECDSA P-256 leaves and
 /// P-384 CAs (SEAM-13 §3.13 "Certificate signatures"). Nothing else is accepted, in the chain or in
