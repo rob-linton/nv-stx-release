@@ -193,6 +193,10 @@ pub mod method {
 /// The relay pool's slot size (operator q44 R-E): the lb's 256 KiB GET plan window. Mirrors
 /// `nv_stx_transport::local_ipc::relay::SLOT_SIZE` (L2, which this L1 crate cannot name).
 pub const RELAY_SLOT_SIZE: u32 = 256 * 1024;
+/// (operator q44 R-E, the slot-size knob; XO, 8 November 2026) The slot sizes a relay pool may be bound with: the
+/// 256 KiB default and 1 MiB. A pool's size is fixed at its bind; a relay GET plan's window and every post on it are one
+/// slot of that size at most.
+pub const RELAY_SLOT_SIZES: [u32; 2] = [RELAY_SLOT_SIZE, 1024 * 1024];
 /// The most slots a relay pool may have. Mirrors `nv_stx_transport::local_ipc::relay::MAX_SLOTS`.
 pub const MAX_RELAY_SLOTS: u32 = 1024;
 /// A relay window reference's encoded length (`LocalSlotRef`: slot u32, owner_gen u64, little-endian).
@@ -794,7 +798,7 @@ pub fn validate_envelope(e: &proto::Envelope, negotiated: FeatureSet) -> Result<
 
 /// EXEC 5 `BindRelayPool` (operator q44 R-E): the session-level bind of the lb's GET relay pool. It requires feature bit
 /// 19 (within the negotiated set), carries no scope and no commit ID, and names a pool of 1..=[`MAX_RELAY_SLOTS`] slots
-/// of exactly [`RELAY_SLOT_SIZE`]; the other §3.4 header fields are checked as on every EXEC envelope.
+/// of one of [`RELAY_SLOT_SIZES`]; the other §3.4 header fields are checked as on every EXEC envelope.
 fn validate_bind_relay_pool(
     e: &proto::Envelope,
     negotiated: FeatureSet,
@@ -839,7 +843,7 @@ fn validate_bind_relay_pool(
             code: b.slots,
         });
     }
-    if b.slot_size != RELAY_SLOT_SIZE {
+    if !RELAY_SLOT_SIZES.contains(&b.slot_size) {
         return Err(ExecError::BadCode {
             field: "slot_size",
             code: b.slot_size,
@@ -1326,9 +1330,10 @@ pub fn validate_plan(p: &px::TransportPlan, kind: TargetKind) -> Result<()> {
     if p.kind != TRANSPORT_LOCAL_IPC && p.kind != TRANSPORT_LOCAL_RELAY {
         return Err(ExecError::TransportUnsupported { kind: p.kind });
     }
-    // operator q44 R-E: relay slots carry GET windows only, each exactly one slot wide
+    // operator q44 R-E: relay slots carry GET windows only, each one slot wide (the bound pool's size, which the worker
+    // checks against the pool it adopted)
     if p.kind == TRANSPORT_LOCAL_RELAY
-        && (kind != TargetKind::Read || p.window_size != RELAY_SLOT_SIZE)
+        && (kind != TargetKind::Read || !RELAY_SLOT_SIZES.contains(&p.window_size))
     {
         return Err(ExecError::Inconsistent {
             rule: "local_relay is a GET plan of one slot per window",
@@ -1548,9 +1553,15 @@ pub fn validate_event(e: &px::StreamEvent, window_size: u32) -> Result<()> {
 
 /// Checks a `StreamEvent` on a `LocalRelay` GET stream (operator q44 R-E): a window names its slot, never carries
 /// bytes. A `WindowGrant` (lb to storage) names one 12-byte slot reference per entry; a `WindowPosted` (storage to lb)
-/// echoes one and holds 1..=[`RELAY_SLOT_SIZE`] bytes. Which slot and generation a post may name is the lb's ledger.
-pub fn validate_relay_event(e: &px::StreamEvent) -> Result<()> {
+/// echoes one and holds 1..=`slot_size` bytes, the bound pool's slot size (one of [`RELAY_SLOT_SIZES`]). Which slot and
+/// generation a post may name is the lb's ledger.
+pub fn validate_relay_event(e: &px::StreamEvent, slot_size: u32) -> Result<()> {
     use px::stream_event::Event;
+    if !RELAY_SLOT_SIZES.contains(&slot_size) {
+        return Err(ExecError::Inconsistent {
+            rule: "a relay slot size the pool cannot have",
+        });
+    }
     match need(&e.event, "event")? {
         Event::WindowGrant(g) => {
             if g.grants.is_empty() || g.grants.len() > MAX_GRANTS {
@@ -1572,7 +1583,7 @@ pub fn validate_relay_event(e: &px::StreamEvent) -> Result<()> {
             Ok(())
         }
         Event::WindowPosted(w) => {
-            if w.len == 0 || w.len > RELAY_SLOT_SIZE {
+            if w.len == 0 || w.len > slot_size {
                 return Err(ExecError::Length { field: "len" });
             }
             if w.window.len() != RELAY_SLOT_REF_LEN {
@@ -1585,7 +1596,7 @@ pub fn validate_relay_event(e: &px::StreamEvent) -> Result<()> {
                     rule: "logical_offset + len fits u64",
                 })
         }
-        _ => validate_event(e, RELAY_SLOT_SIZE),
+        _ => validate_event(e, slot_size),
     }
 }
 

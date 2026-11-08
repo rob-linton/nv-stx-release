@@ -23,9 +23,12 @@ use rustix::fs::{
 pub use crate::buffer::raw::SlotRead;
 use crate::buffer::raw::{POOL_SEALS, PoolMap};
 
-/// One slot: the lb's GET plan window (256 KiB, #1137's `PLAN_WINDOW`).
+/// One slot by default: the lb's GET plan window (256 KiB, #1137's `PLAN_WINDOW`).
 pub const SLOT_SIZE: usize = 256 * 1024;
-/// The most slots a pool may have (256 MiB of relay memory per session at most).
+/// (operator q44 R-E, the slot-size knob; XO, 8 November 2026) The slot sizes a pool may have: [`SLOT_SIZE`] and 1 MiB.
+/// Mirrored by `nv_stx_rpc::exec::RELAY_SLOT_SIZES`, which the bind is checked against.
+pub const SLOT_SIZES: [usize; 2] = [SLOT_SIZE, 1024 * 1024];
+/// The most slots a pool may have (1 GiB of relay memory per session at most, at 1 MiB slots).
 pub const MAX_SLOTS: usize = 1024;
 /// The encoded length of a [`LocalSlotRef`].
 pub const SLOT_REF_LEN: usize = 12;
@@ -37,6 +40,8 @@ pub enum RelayError {
     Io(std::io::Error),
     /// A slot count outside 1..=[`MAX_SLOTS`].
     Slots,
+    /// A slot size outside [`SLOT_SIZES`].
+    SlotSize,
     /// The descriptor is not a regular file sealed against shrink, grow and seal changes and open to writes, or its
     /// size is not a whole number of slots within the bound.
     NotAPool,
@@ -47,6 +52,7 @@ impl core::fmt::Display for RelayError {
         match self {
             Self::Io(e) => write!(f, "relay pool: {e}"),
             Self::Slots => f.write_str("relay pool: a slot count outside the bound"),
+            Self::SlotSize => f.write_str("relay pool: a slot size outside the knob's sizes"),
             Self::NotAPool => {
                 f.write_str("relay pool: the descriptor is not a sealed pool within the bound")
             }
@@ -101,16 +107,20 @@ pub struct RelayPool {
 }
 
 impl RelayPool {
-    /// The lb's pool of `slots` slots: a fresh memfd, sized, sealed with shrink, grow and seal seals, and mapped with
-    /// every page faulted in once.
+    /// The lb's pool of `slots` slots of `slot_size` bytes (one of [`SLOT_SIZES`]): a fresh memfd, sized, sealed with
+    /// shrink, grow and seal seals, and mapped with every page faulted in once.
     ///
     /// # Errors
-    /// [`RelayError::Slots`] for a count outside 1..=[`MAX_SLOTS`]; the OS error of a failed step.
-    pub fn create(slots: usize) -> Result<RelayPool, RelayError> {
+    /// [`RelayError::Slots`] for a count outside 1..=[`MAX_SLOTS`]; [`RelayError::SlotSize`] for a size outside
+    /// [`SLOT_SIZES`]; the OS error of a failed step.
+    pub fn create(slots: usize, slot_size: usize) -> Result<RelayPool, RelayError> {
         if !(1..=MAX_SLOTS).contains(&slots) {
             return Err(RelayError::Slots);
         }
-        let len = slots.checked_mul(SLOT_SIZE).ok_or(RelayError::Slots)?;
+        if !SLOT_SIZES.contains(&slot_size) {
+            return Err(RelayError::SlotSize);
+        }
+        let len = slots.checked_mul(slot_size).ok_or(RelayError::Slots)?;
         let fd = memfd_create(
             c"nvstx-relay",
             MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING,
@@ -118,20 +128,24 @@ impl RelayPool {
         ftruncate(&fd, u64::try_from(len).map_err(|_| RelayError::Slots)?)?;
         // SEAM-09 INV-TR-30: sealed before it is passed, so storage cannot shrink it under the lb's mapping
         fcntl_add_seals(&fd, POOL_SEALS)?;
-        let map = PoolMap::map(fd.as_fd(), SLOT_SIZE, MAX_SLOTS, true).map_err(RelayError::Io)?;
+        let map = PoolMap::map(fd.as_fd(), slot_size, MAX_SLOTS, true).map_err(RelayError::Io)?;
         Ok(RelayPool { map, fd })
     }
 
-    /// Storage's side: takes `fd` as a pool of exactly `slots` slots of [`SLOT_SIZE`]. It must be a regular file whose
-    /// seals include shrink, grow and seal and exclude write, of exactly that size; then it is mapped shared and
-    /// read-write. `fd` is closed on any refusal.
+    /// Storage's side: takes `fd` as a pool of exactly `slots` slots of `slot_size` bytes (one of [`SLOT_SIZES`], the
+    /// bind's). It must be a regular file whose seals include shrink, grow and seal and exclude write, of exactly that
+    /// size; then it is mapped shared and read-write. `fd` is closed on any refusal.
     ///
     /// # Errors
-    /// [`RelayError::Slots`] for a count outside 1..=[`MAX_SLOTS`]; [`RelayError::NotAPool`] for a descriptor that
-    /// fails a check; the OS error of a failed check or map.
-    pub fn adopt(fd: OwnedFd, slots: usize) -> Result<RelayPool, RelayError> {
+    /// [`RelayError::Slots`] for a count outside 1..=[`MAX_SLOTS`]; [`RelayError::SlotSize`] for a size outside
+    /// [`SLOT_SIZES`]; [`RelayError::NotAPool`] for a descriptor that fails a check; the OS error of a failed check or
+    /// map.
+    pub fn adopt(fd: OwnedFd, slots: usize, slot_size: usize) -> Result<RelayPool, RelayError> {
         if !(1..=MAX_SLOTS).contains(&slots) {
             return Err(RelayError::Slots);
+        }
+        if !SLOT_SIZES.contains(&slot_size) {
+            return Err(RelayError::SlotSize);
         }
         // a write-sealed pool could not take storage's writes: refused here, before the map
         let seals = match fcntl_get_seals(&fd) {
@@ -141,7 +155,7 @@ impl RelayPool {
         if seals.contains(SealFlags::WRITE) || seals.contains(SealFlags::FUTURE_WRITE) {
             return Err(RelayError::NotAPool);
         }
-        let map = PoolMap::map(fd.as_fd(), SLOT_SIZE, MAX_SLOTS, false).map_err(|e| {
+        let map = PoolMap::map(fd.as_fd(), slot_size, MAX_SLOTS, false).map_err(|e| {
             if e.kind() == std::io::ErrorKind::InvalidData {
                 RelayError::NotAPool
             } else {
@@ -164,7 +178,7 @@ impl RelayPool {
         self.map.slots()
     }
 
-    /// The slot size ([`SLOT_SIZE`]).
+    /// The slot size (one of [`SLOT_SIZES`]).
     pub fn slot_size(&self) -> usize {
         self.map.slot_size()
     }
@@ -197,9 +211,9 @@ mod tests {
     // SEAM-09 INV-TR-30: what storage writes into a granted slot is what the lb reads from its own mapping
     #[test]
     fn a_slot_written_through_the_adopted_mapping_reads_back_in_the_creators() {
-        let lb = RelayPool::create(4).unwrap();
+        let lb = RelayPool::create(4, SLOT_SIZE).unwrap();
         let fd = rustix::io::fcntl_dupfd_cloexec(lb.fd(), 0).unwrap();
-        let storage = RelayPool::adopt(fd, 4).unwrap();
+        let storage = RelayPool::adopt(fd, 4, SLOT_SIZE).unwrap();
         let bytes: Vec<u8> = (0..SLOT_SIZE as u32).map(|i| (i % 251) as u8).collect();
         assert!(storage.write(3, &bytes));
         assert_eq!(&*lb.read(3, SLOT_SIZE).unwrap(), &bytes[..]);
@@ -216,7 +230,7 @@ mod tests {
     // DENY: a slot past the pool, or bytes over a slot, are refused (no access outside a slot's range)
     #[test]
     fn a_slot_or_length_out_of_bounds_is_refused() {
-        let p = RelayPool::create(2).unwrap();
+        let p = RelayPool::create(2, SLOT_SIZE).unwrap();
         assert!(p.read(2, 1).is_none());
         assert!(p.read(0, SLOT_SIZE + 1).is_none());
         assert!(!p.write(2, b"x"));
@@ -229,7 +243,7 @@ mod tests {
     // `&[u8]` it handed out is written through); ALLOW: once the read drops, both work, and other slots never wait
     #[test]
     fn a_held_read_keeps_this_process_from_writing_its_slot() {
-        let p = RelayPool::create(2).unwrap();
+        let p = RelayPool::create(2, SLOT_SIZE).unwrap();
         assert!(p.write(0, b"first"));
         let held = p.read(0, 5).unwrap();
         assert!(!p.write(0, b"other"), "a write under a live read");
@@ -243,9 +257,12 @@ mod tests {
         assert!(p.write(0, b"other"));
         assert_eq!(&*p.read(0, 5).unwrap(), b"other");
         assert!(p.clear(0));
-        assert!(matches!(RelayPool::create(0), Err(RelayError::Slots)));
         assert!(matches!(
-            RelayPool::create(MAX_SLOTS + 1),
+            RelayPool::create(0, SLOT_SIZE),
+            Err(RelayError::Slots)
+        ));
+        assert!(matches!(
+            RelayPool::create(MAX_SLOTS + 1, SLOT_SIZE),
             Err(RelayError::Slots)
         ));
     }
@@ -253,11 +270,38 @@ mod tests {
     // DENY: storage refuses a descriptor that is not a pool it can safely map and write: unsealed (it could shrink
     // under the mapping), write-sealed, of another size than agreed, not a whole number of slots, or not a file
     #[test]
+    fn a_pool_has_one_of_the_knob_sizes_and_storage_adopts_only_the_bound_one() {
+        let mib = 1024 * 1024;
+        // ALLOW: a 1 MiB pool, adopted at its bound size, writes a whole slot through
+        let lb = RelayPool::create(2, mib).unwrap();
+        let fd = lb.fd().try_clone_to_owned().unwrap();
+        let storage = RelayPool::adopt(fd, 2, mib).unwrap();
+        assert_eq!((storage.slots(), storage.slot_size()), (2, mib));
+        assert!(storage.write(1, &vec![7u8; mib]));
+        assert!(lb.read(1, mib).unwrap().iter().all(|b| *b == 7));
+        // DENY: a size outside the knob, and an adopt at another size than the pool's
+        assert!(matches!(
+            RelayPool::create(2, 512 * 1024),
+            Err(RelayError::SlotSize)
+        ));
+        let fd = lb.fd().try_clone_to_owned().unwrap();
+        assert!(matches!(
+            RelayPool::adopt(fd, 2, SLOT_SIZE),
+            Err(RelayError::NotAPool)
+        ));
+        let fd = lb.fd().try_clone_to_owned().unwrap();
+        assert!(matches!(
+            RelayPool::adopt(fd, 2, 3 * mib),
+            Err(RelayError::SlotSize)
+        ));
+    }
+
+    #[test]
     fn adopt_refuses_anything_but_the_agreed_sealed_pool() {
         let unsealed = memfd_create(c"t", MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING).unwrap();
         ftruncate(&unsealed, (2 * SLOT_SIZE) as u64).unwrap();
         assert!(matches!(
-            RelayPool::adopt(unsealed, 2),
+            RelayPool::adopt(unsealed, 2, SLOT_SIZE),
             Err(RelayError::NotAPool)
         ));
 
@@ -266,14 +310,14 @@ mod tests {
         ftruncate(&write_sealed, (2 * SLOT_SIZE) as u64).unwrap();
         fcntl_add_seals(&write_sealed, POOL_SEALS.union(SealFlags::WRITE)).unwrap();
         assert!(matches!(
-            RelayPool::adopt(write_sealed, 2),
+            RelayPool::adopt(write_sealed, 2, SLOT_SIZE),
             Err(RelayError::NotAPool)
         ));
 
-        let lb = RelayPool::create(2).unwrap();
+        let lb = RelayPool::create(2, SLOT_SIZE).unwrap();
         let other_size = rustix::io::fcntl_dupfd_cloexec(lb.fd(), 0).unwrap();
         assert!(matches!(
-            RelayPool::adopt(other_size, 3),
+            RelayPool::adopt(other_size, 3, SLOT_SIZE),
             Err(RelayError::NotAPool)
         ));
 
@@ -281,16 +325,16 @@ mod tests {
         ftruncate(&ragged, (SLOT_SIZE + 1) as u64).unwrap();
         fcntl_add_seals(&ragged, POOL_SEALS).unwrap();
         assert!(matches!(
-            RelayPool::adopt(ragged, 1),
+            RelayPool::adopt(ragged, 1, SLOT_SIZE),
             Err(RelayError::NotAPool)
         ));
 
         let (a, _b) = std::os::unix::net::UnixStream::pair().unwrap();
-        assert!(RelayPool::adopt(OwnedFd::from(a), 1).is_err());
+        assert!(RelayPool::adopt(OwnedFd::from(a), 1, SLOT_SIZE).is_err());
 
         // ALLOW: the agreed pool is taken
         let ok = rustix::io::fcntl_dupfd_cloexec(lb.fd(), 0).unwrap();
-        assert_eq!(RelayPool::adopt(ok, 2).unwrap().slots(), 2);
+        assert_eq!(RelayPool::adopt(ok, 2, SLOT_SIZE).unwrap().slots(), 2);
     }
 
     #[test]

@@ -2487,7 +2487,10 @@ impl Conn {
             return refused("no descriptor on the packet");
         };
         let slots = usize::try_from(b.slots).unwrap_or(usize::MAX);
-        match RelayPool::adopt(fd, slots) {
+        // the slot-size knob: the bind names the pool's slot size (validated against RELAY_SLOT_SIZES), and adopt checks
+        // the descriptor is exactly slots × that size
+        let slot_size = usize::try_from(b.slot_size).unwrap_or(usize::MAX);
+        match RelayPool::adopt(fd, slots, slot_size) {
             Ok(p) => {
                 tracing::info!(
                     slots = p.slots(),

@@ -134,9 +134,14 @@ fn relay_window(
     chunk: &[u8],
     crc32c: u32,
 ) -> Result<(), &'static str> {
+    // the slot-size knob: the session's pool bounds every window and post
+    let slot_size = io
+        .relay()
+        .and_then(|p| u32::try_from(p.slot_size()).ok())
+        .ok_or("no relay pool")?;
     while grants.is_empty() {
         let ev = io.recv_event().map_err(|_| "the stream ended")?;
-        nv_stx_rpc::exec::validate_relay_event(&ev)
+        nv_stx_rpc::exec::validate_relay_event(&ev, slot_size)
             .map_err(|_| "a relay event outside its shape")?;
         match ev.event {
             Some(px::stream_event::Event::WindowGrant(g)) => {
@@ -1113,7 +1118,11 @@ impl SessionExec {
         // served length in RELAY_BAND, where the relay wins; any other length is served inline, announced in
         // `Accepted.served_inline` before any window (INV-RPC-04)
         let (relay, window, served_inline) = match relay_band(relay, meta.range.len()) {
-            Egress::Relay => (true, nv_stx_transport::local_ipc::relay::SLOT_SIZE, false),
+            // one window per slot of the session's bound pool (the slot-size knob)
+            Egress::Relay => match io.relay().map(|p| p.slot_size()) {
+                Some(size) => (true, size, false),
+                None => (false, window, false),
+            },
             Egress::Inline { declined } => (false, window, declined),
         };
         let Some(token) = payload_token() else {
@@ -2589,10 +2598,12 @@ mod tests {
     #[test]
     fn a_relay_window_goes_into_its_granted_slot_and_posts_the_reference() {
         use nv_stx_transport::local_ipc::relay::{LocalSlotRef, RelayPool};
-        let pool = RelayPool::create(4).expect("pool");
+        let pool =
+            RelayPool::create(4, nv_stx_transport::local_ipc::relay::SLOT_SIZE).expect("pool");
         let mine = RelayPool::adopt(
             rustix::io::fcntl_dupfd_cloexec(pool.fd(), 0).expect("dup"),
             4,
+            nv_stx_transport::local_ipc::relay::SLOT_SIZE,
         )
         .expect("adopt");
         let mut io = RelayIo {
@@ -2655,7 +2666,8 @@ mod tests {
     fn a_relay_window_without_its_grant_writes_nothing() {
         use nv_stx_transport::local_ipc::relay::RelayPool;
         let run = |events: Vec<px::StreamEvent>| {
-            let pool = RelayPool::create(2).expect("pool");
+            let pool =
+                RelayPool::create(2, nv_stx_transport::local_ipc::relay::SLOT_SIZE).expect("pool");
             let mut io = RelayIo {
                 pool,
                 events: events.into(),

@@ -56,7 +56,7 @@ pub struct BindRelayPool {
     /// The slot count, 1..=[`crate::exec::MAX_RELAY_SLOTS`].
     #[prost(uint32, tag = "1")]
     pub slots: u32,
-    /// The slot size, exactly [`crate::exec::RELAY_SLOT_SIZE`].
+    /// The slot size, one of [`crate::exec::RELAY_SLOT_SIZES`].
     #[prost(uint32, tag = "2")]
     pub slot_size: u32,
 }
