@@ -17,6 +17,7 @@ mod deadline;
 mod effect;
 mod error;
 mod generated;
+pub mod idempotency;
 pub mod map;
 mod reconcile;
 pub mod registry;
