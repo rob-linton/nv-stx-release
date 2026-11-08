@@ -908,6 +908,10 @@ impl XfsStore {
                 {
                     continue;
                 }
+                // a scan that stopped early would drop the marks after it: an error, never a silent short list
+                if !scan.clean {
+                    return Err(NvStxError::builder(pf::PF_FORMAT_UNSUPPORTED).build());
+                }
                 for r in &scan.records {
                     if let Some(v) = &r.object_meta {
                         out.push(ObjectMetaV1::decode(v)?);

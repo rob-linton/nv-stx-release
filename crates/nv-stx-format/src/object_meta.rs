@@ -12,11 +12,12 @@
 //! | 8 | magic `NVXOMETA` |
 //! | 2 | `version` = 1 |
 //! | 1 | `state`: 1 = committed (the commit mark: written only after the PUT's verdict) |
-//! | 5 | reserved, zero |
+//! | 1 | `carrier`: 0 = a separate commit record (the 2-sync form: `records` lists every data record, ≥ 1); 1 = the record carrying this TLV is the whole object (the 1-sync form: the mark rides the data's own `fdatasync`; `records` is empty) |
+//! | 4 | reserved, zero |
 //! | 16 × 4 | `bucket`, `generation`, `commit_id`, `manifest_id` (SEAM-02 canonical bytes) |
 //! | 8 × 4 | `policy_generation`, `placement_generation`, `committed_at_ns` (i64), `logical_length` |
 //! | 32 | `sha256` of the payload |
-//! | 2 × 6 | `etag_len` (≤ 64), `key_len` (1..=1024), `content_type_len` (≤ 1024), `metadata_count`, `record_count` (≥ 1), reserved zero |
+//! | 2 × 6 | `etag_len` (≤ 64), `key_len` (1..=1024), `content_type_len` (≤ 1024), `metadata_count`, `record_count`, reserved zero |
 //! | … | `etag`, `key`, `content_type`, then per metadata entry `name_len u16, value_len u16, name, value`, then per record `record_id[16], locator[80]` |
 
 use crate::error::FormatError;
@@ -59,6 +60,8 @@ pub struct ObjectMetaV1 {
     pub content_type: Vec<u8>,
     pub user_metadata: Vec<(Vec<u8>, Vec<u8>)>,
     pub records: Vec<MetaRecordRef>,
+    /// The 1-sync form: the record carrying this TLV is the whole object (`records` empty).
+    pub carrier_is_object: bool,
 }
 
 impl core::fmt::Debug for ObjectMetaV1 {
@@ -89,7 +92,7 @@ impl ObjectMetaV1 {
             || self.key.is_empty()
             || self.key.len() > MAX_KEY
             || self.content_type.len() > MAX_CONTENT_TYPE
-            || self.records.is_empty()
+            || self.records.is_empty() != self.carrier_is_object
         {
             return Err(FormatError::LengthOverflow("OBJECT_META field bound"));
         }
@@ -97,7 +100,8 @@ impl ObjectMetaV1 {
         v.extend_from_slice(MAGIC);
         v.extend_from_slice(&VERSION.to_le_bytes());
         v.push(STATE_COMMITTED);
-        v.extend_from_slice(&[0; 5]);
+        v.push(u8::from(self.carrier_is_object));
+        v.extend_from_slice(&[0; 4]);
         for id in [
             &self.bucket,
             &self.generation,
@@ -151,7 +155,12 @@ impl ObjectMetaV1 {
         if r.take(8)? != MAGIC || r.u16()? != VERSION || r.take(1)? != [STATE_COMMITTED] {
             return Err(bad);
         }
-        if r.take(5)?.iter().any(|&x| x != 0) {
+        let carrier_is_object = match r.take(1)? {
+            [0] => false,
+            [1] => true,
+            _ => return Err(bad),
+        };
+        if r.take(4)?.iter().any(|&x| x != 0) {
             return Err(bad);
         }
         let bucket = r.id()?;
@@ -170,7 +179,7 @@ impl ObjectMetaV1 {
             || key_len == 0
             || usize::from(key_len) > MAX_KEY
             || usize::from(ct_len) > MAX_CONTENT_TYPE
-            || record_count == 0
+            || (record_count == 0) != carrier_is_object
         {
             return Err(bad);
         }
@@ -207,6 +216,7 @@ impl ObjectMetaV1 {
             content_type,
             user_metadata,
             records,
+            carrier_is_object,
         })
     }
 }
@@ -280,6 +290,7 @@ mod tests {
                 record_id: [9; 16],
                 locator: loc(),
             }],
+            carrier_is_object: false,
         }
     }
 
@@ -297,9 +308,31 @@ mod tests {
         let mut unmarked = v.clone();
         *unmarked.get_mut(10).expect("state byte") = 0;
         assert!(ObjectMetaV1::decode(&unmarked).is_err());
-        let mut reserved = v;
-        *reserved.get_mut(11).expect("reserved byte") = 1;
+        let mut reserved = v.clone();
+        *reserved.get_mut(12).expect("reserved byte") = 1;
         assert!(ObjectMetaV1::decode(&reserved).is_err());
+        // a carrier flag that disagrees with the record list (the 2-sync form lists its records)
+        let mut carrier = v;
+        *carrier.get_mut(11).expect("carrier byte") = 1;
+        assert!(ObjectMetaV1::decode(&carrier).is_err());
+    }
+
+    /// The 1-sync form: the carrier is the object, no record list; round-trips, and the carrier byte cleared (a
+    /// 2-sync value with no records) or out of range is refused.
+    #[test]
+    fn the_one_sync_form_names_its_carrier_and_lists_no_record() {
+        let mut m = meta();
+        m.records.clear();
+        m.carrier_is_object = true;
+        let v = m.encode().expect("encode");
+        assert_eq!(ObjectMetaV1::decode(&v).expect("decode"), m);
+        for bad in [0u8, 2] {
+            let mut w = v.clone();
+            *w.get_mut(11).expect("carrier byte") = bad;
+            assert!(ObjectMetaV1::decode(&w).is_err(), "carrier {bad}");
+        }
+        m.carrier_is_object = false;
+        assert!(m.encode().is_err(), "a 2-sync value must list its records");
     }
 
     #[test]

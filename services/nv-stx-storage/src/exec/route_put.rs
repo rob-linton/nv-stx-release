@@ -428,6 +428,12 @@ where
         entropy,
         Instant::now(),
     )?;
+    // BENCH ARM (A) 1-sync ONLY: a PUT certain to be eligible holds its one record until after its verdict, when it is
+    // written with its OBJECT_META under one fdatasync (before any window, so nothing is written yet)
+    #[cfg(feature = "bench-object-meta")]
+    if a.bench.as_ref().is_some_and(|b| b.ack.one_sync()) {
+        put.defer_for_bench();
+    }
     // SEAM-05 INV-IO-23: held before the first record is written (accept writes none) and released only when this
     // request returns, committed (its rows exist) or failed (its records are orphans CP-017 may take after the grace)
     let _live = a.live.map(|l| l.hold(put.staging_lease()));

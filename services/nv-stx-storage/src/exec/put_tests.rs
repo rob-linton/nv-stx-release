@@ -2441,6 +2441,7 @@ mod bed_rerun {
                     let ack = crate::exec::bench_ack::object_meta_gate(
                         Some(Arc::new(BenchAck::default())),
                         on,
+                        false,
                     )
                     .unwrap()
                     .unwrap();
@@ -2497,12 +2498,122 @@ mod bed_rerun {
             #[test]
             fn the_object_meta_key_needs_an_active_ceiling() {
                 use crate::exec::bench_ack::object_meta_gate;
-                assert!(object_meta_gate(None, true).is_err());
-                assert!(object_meta_gate(None, false).unwrap().is_none());
-                let on = object_meta_gate(Some(Arc::new(BenchAck::default())), true).unwrap();
-                assert!(on.is_some_and(|a| a.object_meta()));
-                let off = object_meta_gate(Some(Arc::new(BenchAck::default())), false).unwrap();
+                assert!(object_meta_gate(None, true, false).is_err());
+                assert!(object_meta_gate(None, false, false).unwrap().is_none());
+                let on =
+                    object_meta_gate(Some(Arc::new(BenchAck::default())), true, false).unwrap();
+                assert!(on.is_some_and(|a| a.object_meta() && !a.one_sync()));
+                let off =
+                    object_meta_gate(Some(Arc::new(BenchAck::default())), false, false).unwrap();
                 assert!(off.is_some_and(|a| !a.object_meta()));
+                // the 1-sync key needs the 2-sync key (DENY), and with it selects the 1-sync form (ALLOW)
+                assert!(
+                    object_meta_gate(Some(Arc::new(BenchAck::default())), false, true).is_err()
+                );
+                let one =
+                    object_meta_gate(Some(Arc::new(BenchAck::default())), true, true).unwrap();
+                assert!(one.is_some_and(|a| a.object_meta() && a.one_sync()));
+            }
+
+            /// BENCH ARM (A) 1-sync: an eligible one-record PUT writes nothing until its verdict, then exactly one
+            /// record, its data, whose header carries the OBJECT_META naming itself as the whole object (no record
+            /// list), before the answer; the publication (still held at the answer) gets that record's receipt.
+            #[cfg(feature = "bench-object-meta")]
+            #[test]
+            fn one_sync_the_data_record_carries_the_mark_under_one_write() {
+                use nv_stx_format::object_meta::ObjectMetaV1;
+                let rt = runtime();
+                let held = Arc::new(Held::default());
+                let ack = crate::exec::bench_ack::object_meta_gate(
+                    Some(Arc::new(BenchAck::default())),
+                    true,
+                    true,
+                )
+                .unwrap()
+                .unwrap();
+                let sync = Pub::new(Then::Commit);
+                let store = MemStore::default();
+                let mut s = Script::default();
+                three_byte_put(&mut s);
+                let c = serve_bench_on(
+                    &mut s,
+                    &sync,
+                    Some(bench(&ack, &held, None, &rt)),
+                    &rt,
+                    RECORD_PATH,
+                    &store,
+                )
+                .unwrap();
+                let answered = committed_put(&c).clone();
+                assert!(held.seen().is_empty(), "answered before the publication");
+                let written = store.written.lock().unwrap().clone();
+                let metas = store.metas.lock().unwrap().clone();
+                assert_eq!(written.len(), 1, "one record, one write: {written:?}");
+                assert_eq!(written[0].1, b"abc");
+                assert_eq!(metas.len(), 1);
+                assert_eq!(metas[0].0, written[0].0, "the data record carries the mark");
+                let m = ObjectMetaV1::decode(&metas[0].1).unwrap();
+                assert!(m.carrier_is_object && m.records.is_empty());
+                assert_eq!(
+                    m.generation.as_slice(),
+                    answered.internal_generation.as_slice()
+                );
+                assert_eq!(m.etag, answered.etag);
+                assert_eq!(m.logical_length, 3);
+                held.release();
+                let b: BucketId = tid(BUCKET);
+                assert!(ack.wait_bucket(b, READ_BARRIER));
+                assert_eq!(held.seen().len(), 1, "published in the background");
+                assert_eq!(sync.count(), 0);
+            }
+
+            /// BENCH ARM (A) 1-sync, the fallback: with every early place taken (the 256 pending), a held PUT takes
+            /// the synchronous path; its record is written first as a plain data record (no mark: nothing early was
+            /// answered), and the normal port publishes it with that record before the answer.
+            #[cfg(feature = "bench-object-meta")]
+            #[test]
+            fn one_sync_a_held_put_without_an_early_place_writes_a_plain_record_then_publishes() {
+                let rt = runtime();
+                let held = Arc::new(Held::default());
+                held.release();
+                let ack = crate::exec::bench_ack::object_meta_gate(
+                    Some(Arc::new(BenchAck::default())),
+                    true,
+                    true,
+                )
+                .unwrap()
+                .unwrap();
+                let b: BucketId = tid(BUCKET);
+                let full: Vec<_> = (0..crate::exec::bench_ack::MAX_PENDING)
+                    .map(|_| ack.admit(b, b"another-key").expect("harness: a place"))
+                    .collect();
+                assert!(ack.admit(b, b"another-key").is_none(), "harness: full");
+                let sync = Pub::new(Then::Commit);
+                let store = MemStore::default();
+                let mut s = Script::default();
+                three_byte_put(&mut s);
+                let c = serve_bench_on(
+                    &mut s,
+                    &sync,
+                    Some(bench(&ack, &held, None, &rt)),
+                    &rt,
+                    RECORD_PATH,
+                    &store,
+                )
+                .unwrap();
+                assert_eq!(committed_put(&c).etag, pv("etag-abc"));
+                let written = store.written.lock().unwrap().clone();
+                assert_eq!(written.len(), 1);
+                assert!(
+                    store.metas.lock().unwrap().is_empty(),
+                    "no mark on the fallback"
+                );
+                assert_eq!(sync.count(), 1, "published before its answer");
+                assert_eq!(sync.seen.borrow()[0].records, vec![written[0].0]);
+                assert!(held.seen().is_empty());
+                for t in &full {
+                    ack.finish(t);
+                }
             }
 
             /// DENY (never answered early): a PUT the ceiling does not cover takes the normal synchronous path under an

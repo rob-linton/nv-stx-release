@@ -103,22 +103,33 @@ pub(crate) struct BenchAck {
     cleared: tokio::sync::Notify,
     published: AtomicU64,
     lost: AtomicU64,
-    /// BENCH ARM (A) ONLY: an early-answered PUT first writes its OBJECT_META record ([`object_meta_gate`]).
+    /// BENCH ARM (A) ONLY ([`object_meta_gate`]): 0 off; 1 the 2-sync form (an early-answered PUT writes a separate
+    /// OBJECT_META record after its data); 2 the 1-sync form (an eligible one-record PUT holds its record and writes it
+    /// with its OBJECT_META after the verdict, one fdatasync).
     #[cfg(feature = "bench-object-meta")]
-    object_meta: std::sync::atomic::AtomicBool,
+    object_meta: std::sync::atomic::AtomicU8,
 }
 
 /// BENCH ARM (A) ONLY (small-put-parity.md option (A) = F2): the start's second gate. `object_meta` (the config key
-/// [`crate::config::BENCH_OBJECT_META_KEY`]) needs an active ceiling (`ack`, from [`gate`], so the marker too); with
-/// it, one WARN line, and every early-answered PUT writes its OBJECT_META record before its answer.
+/// [`crate::config::BENCH_OBJECT_META_KEY`]) needs an active ceiling (`ack`, from [`gate`], so the marker too), and
+/// `one_sync` ([`crate::config::BENCH_OBJECT_META_ONE_SYNC_KEY`]) needs `object_meta`; with them, one WARN line naming
+/// the form.
 ///
 /// # Errors
-/// The key without an active ceiling: the start is refused (exit 78).
+/// A key without what it needs: the start is refused (exit 78).
 #[cfg(feature = "bench-object-meta")]
 pub(crate) fn object_meta_gate(
     ack: Option<Arc<BenchAck>>,
     object_meta: bool,
+    one_sync: bool,
 ) -> Result<Option<Arc<BenchAck>>, String> {
+    if one_sync && !object_meta {
+        return Err(format!(
+            "`{}` is set without `{}`: refusing the start",
+            crate::config::BENCH_OBJECT_META_ONE_SYNC_KEY,
+            crate::config::BENCH_OBJECT_META_KEY
+        ));
+    }
     match (ack, object_meta) {
         (ack, false) => Ok(ack),
         (None, true) => Err(format!(
@@ -127,9 +138,11 @@ pub(crate) fn object_meta_gate(
             crate::config::BENCH_ACK_KEY
         )),
         (Some(ack), true) => {
-            ack.object_meta.store(true, Ordering::Relaxed);
+            ack.object_meta
+                .store(if one_sync { 2 } else { 1 }, Ordering::Relaxed);
             tracing::warn!(
-                "BENCH ARM (A): each early-answered PUT writes its OBJECT_META record (metadata + commit mark) \
+                form = if one_sync { "1-sync" } else { "2-sync" },
+                "BENCH ARM (A): each early-answered PUT makes its OBJECT_META (metadata + commit mark) durable \
                  before its answer; the index is published in the background; recovery replay is not built"
             );
             Ok(Some(ack))
@@ -227,7 +240,13 @@ impl BenchAck {
     /// BENCH ARM (A) ONLY: whether the start passed [`object_meta_gate`] with the key set.
     #[cfg(feature = "bench-object-meta")]
     pub(crate) fn object_meta(&self) -> bool {
-        self.object_meta.load(Ordering::Relaxed)
+        self.object_meta.load(Ordering::Relaxed) != 0
+    }
+
+    /// BENCH ARM (A) ONLY: whether the start chose the 1-sync form.
+    #[cfg(feature = "bench-object-meta")]
+    pub(crate) fn one_sync(&self) -> bool {
+        self.object_meta.load(Ordering::Relaxed) == 2
     }
 
     /// Blocks until `ready` holds over the state, at most `bound`; whether it held.
