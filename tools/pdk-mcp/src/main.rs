@@ -1,8 +1,9 @@
 //! `nv-stx-pdk-mcp`: thin MCP adapter for Claude Code over the same management API as `nv-stxctl` (WP-D1-15; PDE §4
 //! L72, L74; MVP §20 L1534).
 //!
-//! Slice 1 serves MCP over stdio (JSON-RPC 2.0, one message per line; logs to stderr only) with five read-only tools,
-//! each running one `nv-stxctl` verb as a child per call ([`child`]). That gives CLI/MCP parity by construction: the
+//! It serves MCP over stdio (JSON-RPC 2.0, one message per line; logs to stderr only) with nine tools, seven read-only
+//! and two that create and stop a PDK console development session ([`tools`]), each running one `nv-stxctl` verb as a
+//! child per call ([`child`]). That gives CLI/MCP parity by construction: the
 //! same verb, the same profile and token store, and the CLI's own exit code mapped through one table to the SEAM-20
 //! kinds it stands for (per SEAM-20 §3.26, [`exit`]). The adapter holds no password or token, and the child's output
 //! reaches the model only inside a fixed untrusted-data wrapper (per SEAM-18 INV-TEL-37, [`protocol`]).
