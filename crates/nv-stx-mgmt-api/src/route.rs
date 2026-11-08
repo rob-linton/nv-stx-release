@@ -69,6 +69,12 @@ pub enum RouteClass {
         /// The stage that ships it, e.g. `"M1"`.
         stage: &'static str,
     },
+    /// Served only on `agent.recovery.local` (§3.19), to a recovery session (the two login routes before one). Never
+    /// on `agent.mgmt` (421 there) and not in the network OpenAPI document.
+    Recovery {
+        /// `None`: served now; `Some(stage)`: reserved, `ERR_FEATURE_PLANNED` after authentication until it ships.
+        stage: Option<&'static str>,
+    },
 }
 
 /// The SEAM-14 permission action(s) a row requires (§3.2).

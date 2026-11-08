@@ -26,7 +26,7 @@ use nv_stx_telemetry::audit::proto::{
     self, actor::Actor as ActorForm, audit_details::Details, audit_outcome::Outcome,
     audit_source::Source, mode_stamp::Mode,
 };
-use nv_stx_types::id::{AuditEventId, NodeId, RequestId};
+use nv_stx_types::id::{AuditEventId, NodeId, PrincipalId, RequestId};
 use tokio::io::{AsyncRead, AsyncReadExt};
 
 use crate::bootstrap_store::Journal;
@@ -68,6 +68,8 @@ pub(crate) struct RecoveryHost {
     journal: Arc<Mutex<dyn Journal>>,
     node: NodeId,
     state: Mutex<State>,
+    /// The login state of `agent.recovery.local` (slice 1b): challenges, the throttle, the refusal folds.
+    pub(crate) login: crate::recovery::login::LoginState,
 }
 
 impl std::fmt::Debug for RecoveryHost {
@@ -128,6 +130,34 @@ impl RecoveryHost {
             journal,
             node,
             state: Mutex::new(state),
+            login: crate::recovery::login::LoginState::new(),
+        }
+    }
+
+    /// The current policy for the login and status paths: `Ok(None)` when none is set; `Err` for a damaged history (or
+    /// a poisoned lock), which those paths answer 503.
+    pub(crate) fn current(&self) -> Result<Option<RecoveryPolicy>, ()> {
+        match &*self.state.lock().map_err(|_| ())? {
+            State::Damaged => Err(()),
+            State::Absent => Ok(None),
+            State::Policy(p) => Ok(Some(p.clone())),
+        }
+    }
+
+    /// Whether the journal takes appends, and its audit share's tier (`None` when it cannot say), for the status route.
+    /// Reads only the journal's own state (SEAM-19 INV-DEP-44: no provider, broker or metadata call).
+    /// The host journal (tests read the records a live host wrote; the store's file lock forbids a second open).
+    #[cfg(test)]
+    pub(crate) fn journal(&self) -> &Arc<Mutex<dyn Journal>> {
+        &self.journal
+    }
+
+    pub(crate) fn journal_state(
+        &self,
+    ) -> (bool, Option<nv_stx_telemetry::audit::proto::ReserveTier>) {
+        match self.journal.lock() {
+            Ok(j) => (!j.read_only(), j.audit_tier()),
+            Err(_) => (false, None),
         }
     }
 
@@ -207,6 +237,12 @@ impl RecoveryHost {
         let set_unix_ms = u64::try_from(at / 1_000_000).unwrap_or(0);
         let next = rp::next_policy(current.as_ref(), &keys, set_unix_ms)
             .map_err(|_| Refusal::field("keys"))?;
+        // ruling D118b-R1: the writer sets principal_id, minted once per key from the CSPRNG (never derived from the
+        // key); a carried key keeps its own, and a re-added key is new to next_policy, so it never gets a removed one's
+        let next = rp::with_principals(next, || {
+            PrincipalId::generate(&mut OsEntropy(SystemRandom::new())).ok()
+        })
+        .ok_or_else(|| Refusal::problem(mgt::MGT_LOCAL_PERSIST_FAILED))?;
         let payload = rp::encode_recovery_policy(&next).map_err(|_| Refusal::field("keys"))?;
         let audit = audit_record(*self.node.as_bytes(), at, generation, &next, rq)
             .ok_or_else(|| Refusal::problem(mgt::MGT_LOCAL_PERSIST_FAILED))?;

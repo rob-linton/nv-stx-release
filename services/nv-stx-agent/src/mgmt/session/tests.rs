@@ -712,8 +712,20 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
         .flat_map(|item| item.as_object().unwrap().values())
         .filter_map(|op| op["operationId"].as_str())
         .collect();
+    let mut recovery: Vec<(String, String)> = Vec::new();
     for r in nv_stx_mgmt_api::ROUTES {
         let (method, path) = (r.method.as_str(), r.path_template);
+        if matches!(r.class, nv_stx_mgmt_api::route::RouteClass::Recovery { .. }) {
+            // agent.recovery.local's: ABSENT from the network document, under its path and its operation name
+            assert!(doc["paths"].get(path).is_none(), "{method} {path}");
+            assert!(
+                !documented_ops.contains(&r.operation.0),
+                "{}",
+                r.operation.0
+            );
+            recovery.push((method.to_owned(), path.to_owned()));
+            continue;
+        }
         if matches!(r.class, nv_stx_mgmt_api::route::RouteClass::LocalOnly) {
             // ABSENT from the network document, under its path and under its operation name
             assert!(doc["paths"].get(path).is_none(), "{method} {path}");
@@ -761,6 +773,21 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
     assert_eq!(ops.len(), 32, "the routes this host serves: {ops:?}");
     assert_eq!(reserved.len(), 1, "the Reserved rows: {reserved:?}");
     assert_eq!(local_only.len(), 3, "the LocalOnly rows: {local_only:?}");
+    // 9 Recovery = WP-D1-18 slice 1b's GET /v1/recovery, the two login POSTs and the six reserved §3.19 rows. Each is
+    // agent.recovery.local's, so a node session asking for it here gets 421 MGT_AUTHORITY_MISMATCH (SEAM-17 INV-MGT-03)
+    assert_eq!(recovery.len(), 9, "the Recovery rows: {recovery:?}");
+    for (method, path) in &recovery {
+        let req = format!(
+            "{method} {path} HTTP/1.1\r\nhost: node\r\nauthorization: {bearer}\r\ncontent-length: 0\r\n\r\n"
+        );
+        let (status, _, body) = ask(&h, req.as_bytes());
+        assert_eq!(status, 421, "{method} {path}: {body}");
+        assert_eq!(
+            json(&body)["detail_code"],
+            "MGT_AUTHORITY_MISMATCH",
+            "{body}"
+        );
+    }
     // logout revokes the bearer, so it runs last
     ops.sort_by_key(|(m, p)| (m.as_str(), p.as_str()) == ("DELETE", CURRENT_SESSION_PATH));
     let mut uploads = 0u32;
@@ -2813,11 +2840,11 @@ fn openapi_json_serves_only_the_non_planned_operations() {
         if matches!(r.class, RouteClass::Reserved { .. }) {
             assert!(op.is_null(), "{} is Reserved but served", r.operation.0);
             assert!(!body.contains(r.operation.0), "{}", r.operation.0);
-        } else if matches!(r.class, RouteClass::LocalOnly) {
+        } else if matches!(r.class, RouteClass::LocalOnly | RouteClass::Recovery { .. }) {
             local_only += 1;
             assert!(
                 doc["paths"].get(r.path_template).is_none(),
-                "{} is LocalOnly but in the network document",
+                "{} is LocalOnly or Recovery but in the network document",
                 r.operation.0
             );
             assert!(!body.contains(r.operation.0), "{}", r.operation.0);

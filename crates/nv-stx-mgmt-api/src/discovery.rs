@@ -967,11 +967,11 @@ mod tests {
             let op = &doc["paths"][r.path_template][r.method.as_str().to_lowercase()];
             if matches!(r.class, RouteClass::Reserved { .. }) {
                 assert!(op.is_null(), "{} is Reserved", r.operation.0);
-            } else if matches!(r.class, RouteClass::LocalOnly) {
-                // served on agent.mgmt.local only: the network document has no path for it
+            } else if matches!(r.class, RouteClass::LocalOnly | RouteClass::Recovery { .. }) {
+                // served on agent.mgmt.local or agent.recovery.local only: the network document has no path for it
                 assert!(
                     doc["paths"].get(r.path_template).is_none(),
-                    "{} is LocalOnly",
+                    "{} is LocalOnly or Recovery",
                     r.operation.0
                 );
             } else {
