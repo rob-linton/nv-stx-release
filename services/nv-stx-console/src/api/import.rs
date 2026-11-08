@@ -1,7 +1,7 @@
 //! `POST /v1/system/plugin-packages`, import by reference (WP-D3-29 task 2 slice 2; SEAM-23 §3.16.2 and the §11 row
 //! `S/plugin-packages` under `console:packages.import`; nv-stx3's owner rulings D329f-R1..R10 of 8 November 2026, R5
 //! the SEAM-12 owner's): the console fetches one `.nvx` from a registered `https_directory` source, checks its size and
-//! identity, and stages it. Nothing else reads a staged file yet; slice 3 moves it into the package cache.
+//! identity, and stages it. Slice 3b moves it into the package cache (below).
 //!
 //! - Body (`deny_unknown_fields`): `source_id` (`po_…`), `reference` (a file name, `^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`
 //!   without `..`), `expected_artifact_digest` (`sha256:` + 64 lowercase hex) and an optional `expected_size`. A
@@ -22,7 +22,7 @@
 //!   `CON_IMPORT_SOURCE_POLICY`; a network, TLS transport or HTTP failure `CON_IMPORT_UNAVAILABLE`; a manifest digest
 //!   that is not the expected one `DEP_ARTIFACT_DIGEST_MISMATCH`, a container whose first two entries are malformed
 //!   `DEP_ARTIFACT_LAYOUT_INVALID` (SEAM-19 §3.15 step 2 and step 4's codes).
-//! - One audit record per import that reached the dial step: `con.package.imported`, `staged:<digest>` or
+//! - One audit record per import that reached the dial step: `con.package.imported`, `cached:<digest>` or
 //!   `failed:<code>`. Never the credential, the URL path's secret or the CA contents.
 //!
 //! Slice 3a (nv-stx3's rulings D329g-R1..R8 of 8 November 2026) makes the import an operation (SEAM-23 §3.16.2):
@@ -36,6 +36,22 @@
 //! - An optional `Idempotency-Key` (16-128 visible ASCII bytes, kept only as its SHA-256): the same key from the same
 //!   principal with the same body answers the same operation and starts nothing; another body is
 //!   `ERR_IDEMPOTENCY_KEY_REUSED`. No key is a new operation every time.
+//!
+//! Slice 3b (nv-stx3's rulings D329h-R1..R8 of 8 November 2026) ends an import in the console cache (SEAM-23 §3.16.2
+//! Verifying → Cached | Failed):
+//! - The staged file is prechecked exactly as an upload ([`packages::verify`], SEAM-19 steps 2-14 through
+//!   `verify_target_independent`; `Development` on a PDK-role console, else `Production`; no trust policy yet), with
+//!   no release binding: an import names a digest only. A refusal fails the operation with the upload path's code
+//!   (`DEP_*`, `CON_UNSIGNED_REJECTED` in production for an unsigned or `development_only` artifact,
+//!   `DEP_ARTIFACT_LAYOUT_INVALID`); the staged file is removed and no entry is written.
+//! - A pass commits through [`packages::cache_with`], the upload path's own commit: the capacity check (entries plus
+//!   live reservations plus this size within OD-CON-17's 20 GiB, else `ERR_LIMIT_EXCEEDED`), then under `cache_lock`
+//!   the file fsynced, renamed to `packages/cache/<hex>.nvx` and the directory fsynced, then ONE batch: the `0xC00D`
+//!   entry (`source: "import"`, `uploaded_by` the owner), the terminal `cached` record and the `cached:<digest>` audit.
+//!   A digest already cached with its file keeps its entry and bytes; the batch then holds only the record and audit.
+//! - The operation's `result` adds the entry's `kind`, `package_id`, `release_id`, `version`, `signature_status` and
+//!   `provenance_status`.
+//! - A precheck is never authority: every card re-verifies under its own policy (SEAM-23 INV-CON-20).
 
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
@@ -62,12 +78,15 @@ use serde::{Deserialize, Serialize};
 use super::enroll::{json, now_ms, parse};
 use super::grants::admit;
 use super::operations::{clear_live, set_live, view};
+use super::packages::{self, Expected, NotCached};
 use super::sources::{SOURCES_DIR, base_url_host, open_credential, open_trust};
 use super::{Answer, Console, entropy};
 use crate::store::import_op::{self, Created, ImportOperation, ImportResult, ImportState};
 use crate::store::sources::{PackageSource, SourceKind, ca_file};
-use crate::store::{AuditRecord, Enrollment, Rec};
+use crate::store::{AuditRecord, CacheEntry, Enrollment, ROLE_PDK, Rec};
 
+#[cfg(test)]
+mod cache_tests;
 pub(crate) mod http;
 
 /// The collection (SEAM-23 §11 `S/plugin-packages`).
@@ -96,11 +115,21 @@ struct ImportRequest {
     expected_size: Option<u64>,
 }
 
-/// A staged import's outcome.
+/// A staged import: its digest, size and staged file.
 struct Imported {
-    artifact_digest: String,
+    digest: ArtifactDigest,
     size: u64,
-    stream_sha256: String,
+    staged: PathBuf,
+}
+
+/// How an import's cache step ended.
+enum Settled {
+    /// The entry, the `cached` record and the audit were committed in one batch (the record).
+    Cached(Box<ImportOperation>),
+    /// Refused before any record was written: the code to fail the operation with.
+    Refused(String),
+    /// The store did not take the batch; the record stays `pending` until the next open's sweep.
+    Unrecorded,
 }
 
 /// R2: a reference is one file name, never a path.
@@ -395,7 +424,8 @@ async fn fetch(p: &Planned, console: &Console, op: &str) -> Result<Imported, Err
         bytes_per_s: p.source.bandwidth_limit_bytes_per_s,
     };
     let got = http::get(tcp, Arc::new(tls), server_name, &req, &mut file).await;
-    let (size, stream_sha256) = match got {
+    // the stream's SHA-256 is computed again by the precheck, which reads the staged file
+    let (size, _) = match got {
         Ok(v) => v,
         Err(http::Failure::Redirect) => {
             // SEAM-12 INV-NET-28: redirects are Deny; a 3xx is refused, never followed
@@ -423,9 +453,9 @@ async fn fetch(p: &Planned, console: &Console, op: &str) -> Result<Imported, Err
         .and_then(|d| d.sync_all())
         .map_err(|_| err::ERR_INTERNAL)?;
     Ok(Imported {
-        artifact_digest: digest.to_string(),
+        digest,
         size,
-        stream_sha256,
+        staged,
     })
 }
 
@@ -553,75 +583,121 @@ async fn attempt(
     (result, true)
 }
 
-/// The detached task of operation `rec`: runs the import, then writes the terminal state with its audit record.
+/// `rec` ended `cached` as the cache entry `e` at `now` (D329h-R5).
+fn cached_record(rec: &ImportOperation, e: &CacheEntry, now: u64) -> ImportOperation {
+    ImportOperation {
+        state: ImportState::Cached,
+        updated_at_unix_ms: now,
+        result: Some(ImportResult {
+            artifact_digest: e.artifact.clone(),
+            size: e.size,
+            stream_sha256: e.stream_sha256.clone(),
+            kind: e.kind.clone(),
+            package_id: e.package_id.clone(),
+            release_id: e.release_id.clone(),
+            version: e.version.clone(),
+            signature_status: e.precheck.signature_status.clone(),
+            provenance_status: e.precheck.provenance_status.clone(),
+        }),
+        failure: None,
+        ..rec.clone()
+    }
+}
+
+/// Slice 3b's step after staging (D329h-R1..R4): the console precheck of the staged file, then the cache commit with
+/// the terminal `cached` record and its audit in the entry's batch. The staged file is gone afterwards in every case.
+/// `pdk` is the console's role (`Development` mode when set, as for uploads).
+fn cache_import(c: &Console, rec: &ImportOperation, i: &Imported, pdk: bool) -> Settled {
+    let x = Expected {
+        digest: i.digest,
+        total_size: i.size,
+        release: None,
+    };
+    // SEAM-23 INV-CON-20: the console precheck selects artifacts only; every card verifies again under its own policy
+    let entry = match packages::verify(c.wall_ms(), &i.staged, &x, pdk, "import", &rec.owner) {
+        Ok(e) => e,
+        Err(f) => {
+            let _ = std::fs::remove_file(&i.staged);
+            return Settled::Refused(f.code);
+        }
+    };
+    let now = now_ms();
+    // SEAM-17 INV-MGT-07: the entry, the terminal state and its audit record are one durable batch
+    let also = |e: &CacheEntry| {
+        vec![
+            Rec::ImportOp(cached_record(rec, e, now)),
+            audit(&rec.owner, format!("cached:{}", e.artifact), now),
+        ]
+    };
+    match packages::cache_with(c, &i.staged, entry, true, &also) {
+        Ok(e) => Settled::Cached(Box::new(cached_record(rec, &e, now))),
+        Err(NotCached::Refused(code)) => Settled::Refused(code.to_owned()),
+        Err(NotCached::Unavailable) => Settled::Unrecorded,
+    }
+}
+
+/// The detached task of operation `rec`: runs the import, then caches it or writes the `failed` state, each with its
+/// audit record.
 async fn run(rec: ImportOperation, req: ImportRequest, console: Arc<Console>) {
     set_live(&rec.op, ImportState::Downloading);
     let (result, dialled) = attempt(&rec.op, req, &console).await;
-    let now = now_ms();
-    let (done, outcome) = match &result {
-        Ok(i) => (
-            ImportOperation {
-                state: ImportState::Staged,
-                updated_at_unix_ms: now,
-                result: Some(ImportResult {
-                    artifact_digest: i.artifact_digest.clone(),
-                    size: i.size,
-                    stream_sha256: i.stream_sha256.clone(),
-                }),
-                failure: None,
-                ..rec.clone()
-            },
-            format!("staged:{}", i.artifact_digest),
-        ),
-        Err(code) => (
-            rec.failed(*code, now),
-            format!("failed:{}", code.name().unwrap_or("unknown")),
-        ),
+    let settled = match result {
+        Ok(i) => {
+            // R1: the staged file is verifying until it is cached or refused
+            set_live(&rec.op, ImportState::Verifying);
+            let (c2, r2) = (Arc::clone(&console), rec.clone());
+            let pdk = console.store.identity().role == ROLE_PDK;
+            // a task that did not finish may have committed: never written over, the sweep settles it
+            tokio::task::spawn_blocking(move || cache_import(&c2, &r2, &i, pdk))
+                .await
+                .unwrap_or(Settled::Unrecorded)
+        }
+        Err(code) => Settled::Refused(code.name().unwrap_or("ERR_INTERNAL").to_owned()),
     };
-    let audit = dialled.then(|| audit(&rec.owner, outcome, now));
-    let c2 = Arc::clone(&console);
-    let d2 = done.clone();
-    // SEAM-17 INV-MGT-07: the terminal state and its audit record are one durable batch
-    let written =
-        tokio::task::spawn_blocking(move || import_op::finish(&c2.store, &d2, audit)).await;
-    clear_live(&rec.op);
-    match (result, written) {
-        (Ok(i), Ok(Ok(()))) => tracing::info!(
-            f.operation_id = %rec.op,
-            f.package_source_id = %rec.source_id,
-            f.artifact_digest = %i.artifact_digest,
-            f.size = i.size,
-            "console: package staged"
-        ),
-        (Ok(i), _) => {
-            // staged but not recorded: the staged file goes, so nothing unaudited remains; the record stays pending
-            // until the next open's sweep fails it
-            let staged = console
-                .state_dir
-                .join(SOURCES_DIR)
-                .join(STAGING_DIR)
-                .join(format!(
-                    "{}.nvx",
-                    i.artifact_digest.trim_start_matches("sha256:")
-                ));
-            let _ = std::fs::remove_file(staged);
+    match settled {
+        Settled::Cached(done) => {
+            clear_live(&rec.op);
+            tracing::info!(
+                f.operation_id = %rec.op,
+                f.package_source_id = %rec.source_id,
+                f.artifact_digest = %done.result.as_ref().map_or("", |r| r.artifact_digest.as_str()),
+                f.size = done.result.as_ref().map_or(0, |r| r.size),
+                "console: package cached"
+            );
+        }
+        Settled::Refused(code) => {
+            let now = now_ms();
+            let done = rec.failed_with(&code, now);
+            let audit = dialled.then(|| audit(&rec.owner, format!("failed:{code}"), now));
+            let c2 = Arc::clone(&console);
+            // SEAM-17 INV-MGT-07: the terminal state and its audit record are one durable batch
+            let written =
+                tokio::task::spawn_blocking(move || import_op::finish(&c2.store, &done, audit))
+                    .await;
+            clear_live(&rec.op);
+            if matches!(written, Ok(Ok(()))) {
+                tracing::warn!(
+                    f.operation_id = %rec.op,
+                    f.package_source_id = %rec.source_id,
+                    f.code = %code,
+                    "console: package import refused"
+                );
+            } else {
+                tracing::error!(
+                    f.operation_id = %rec.op,
+                    f.code = %code,
+                    "console: package import's terminal state not recorded"
+                );
+            }
+        }
+        Settled::Unrecorded => {
+            clear_live(&rec.op);
             tracing::error!(
                 f.operation_id = %rec.op,
-                f.code = "AUZ_DEPENDENCY_UNAVAILABLE",
+                f.code = "ERR_DEPENDENCY_UNAVAILABLE",
                 "console: package import's terminal state not recorded"
             );
         }
-        (Err(code), Ok(Ok(()))) => tracing::warn!(
-            f.operation_id = %rec.op,
-            f.package_source_id = %rec.source_id,
-            f.code = code.name().unwrap_or("unknown"),
-            "console: package import refused"
-        ),
-        (Err(code), _) => tracing::error!(
-            f.operation_id = %rec.op,
-            f.code = code.name().unwrap_or("unknown"),
-            "console: package import's terminal state not recorded"
-        ),
     }
 }
 

@@ -9,7 +9,7 @@
 //!
 //! Slice 3a (D329g-R6): the POST carries a random `Idempotency-Key` (`ik_…`, [`crate::local::idempotency_key`]). The
 //! console answers 202 with an operation, which this polls every second through [`super::operations::poll`] until it
-//! is `staged` (exit 0) or `failed` (its `failure.code`'s exit), bounded by `--timeout <s>` (default 1800, 1..=86400,
+//! is `cached` (exit 0; slice 3b) or `failed` (its `failure.code`'s exit), printing the final operation view, bounded by `--timeout <s>` (default 1800, 1..=86400,
 //! checked before connecting); a timeout or a lost poll is 12 with the `operation_id` printed.
 
 use std::io::Write;
