@@ -183,8 +183,10 @@ pub(crate) fn versioning_gate(one_sync: bool, buckets: &[(Vec<u8>, i32)]) -> Res
         .count();
     if versioned > 0 {
         return Err(format!(
-            "`{}` is set but {versioned} bucket(s) of this node's namespaces are versioned (Enabled or Suspended): \
-             option (A)'s crash replay serves unversioned buckets only (versioning interplay follows S4.6)",
+            "`{}` is on (the default since q76) but {versioned} bucket(s) of this node's namespaces are versioned \
+             (Enabled or Suspended): option (A)'s crash replay serves unversioned buckets only (versioning interplay \
+             follows S4.6); set `{} = false` to serve versioned buckets",
+            crate::config::OBJECT_META_ONE_SYNC_KEY,
             crate::config::OBJECT_META_ONE_SYNC_KEY
         ));
     }

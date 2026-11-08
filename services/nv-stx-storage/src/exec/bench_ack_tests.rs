@@ -262,7 +262,9 @@ fn option_a_refuses_a_versioned_bucket_and_starts_on_unversioned_ones() {
         let states = [un.clone(), (vec![2u8; 16], v)];
         let e = versioning_gate(true, &states).expect_err("refused");
         assert!(
-            e.contains(crate::config::OBJECT_META_ONE_SYNC_KEY) && e.contains("1 bucket(s)"),
+            e.contains(crate::config::OBJECT_META_ONE_SYNC_KEY)
+                && e.contains("1 bucket(s)")
+                && e.contains("set `object_meta_one_sync = false`"),
             "{e}"
         );
         assert!(versioning_gate(false, &states).is_ok());
