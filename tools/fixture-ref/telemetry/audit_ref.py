@@ -284,8 +284,13 @@ def scope_ok(s, path):
     need(shape, path)
 
 
-def live_ok(l, path):
-    need(id16(l.get("node_id", b"")) and 1 <= len(l.get("service", "").encode()) <= 32, path)
+def live_ok(l, c1, path):
+    # exactly one producer identity, by the stream: a C1 event's is the console, every other stream's a node
+    if c1:
+        producer = id16(l.get("console_id", b"")) and not l.get("node_id", b"")
+    else:
+        producer = id16(l.get("node_id", b"")) and not l.get("console_id", b"")
+    need(producer and 1 <= len(l.get("service", "").encode()) <= 32, path)
 
 
 def utf8len(s):
@@ -320,17 +325,18 @@ def validate(ev):
     if not ck.get("state"):
         raise Reject("Missing(clock.state)")
     need(ck["state"] in ENUMS["ClockState"].values(), "clock.state")
+    c1 = st["stream_kind"] == 7
     src = ev.get("source")
     if src is None:
         raise Reject("Missing(source)")
     if "live" in src:
-        live_ok(src["live"], "source")
+        live_ok(src["live"], c1, "source")
     elif "reconciled" in src:
         r = src["reconciled"]
         need(r.get("original_source", 0) in (1, 2, 3), "source.original_source")
         if r.get("importer") is None:
             raise Reject("Missing(source.importer)")
-        live_ok(r["importer"], "source.importer")
+        live_ok(r["importer"], c1, "source.importer")
     else:
         raise Reject("Invalid(source)")
     ac = ev.get("actor")
@@ -355,6 +361,10 @@ def validate(ev):
         pass
     else:
         raise Reject("Invalid(actor)")
+    # §3.6: a registered kind is admitted only on a path of its stream classes (an unknown kind is kept, §5)
+    row = kind_rows().get(ev["kind_code"])
+    if row is not None:
+        need(admits(row, st["stream_kind"]), "stream.stream_kind")
     tg = ev.get("target")
     if tg is None:
         raise Reject("Missing(target)")
@@ -442,6 +452,16 @@ def kind_rows():
     return {k["code"]: k for k in registry().get("kind", [])}
 
 
+# The §3.7 paths a stream class admits: T1 1, T2 2, S1 3, J1 4, K1 5, V1 6, C1 7 (per-scope: any).
+CLASS_PATHS = {"namespace": {1, 3}, "infrastructure": {2, 3}, "administrative": {2}, "node": {4},
+               "kms": {5}, "verifier": {6}, "console": {7}, "per-scope": {1, 2, 3, 4, 5, 6, 7}}
+
+
+def admits(row, stream_kind):
+    classes = row["stream"] if isinstance(row["stream"], list) else [row["stream"]]
+    return any(stream_kind in CLASS_PATHS[c] for c in classes)
+
+
 def in_envelope(row):
     s = row["details_schema"]
     return s.startswith("audit-event.v1.proto#") and not s.endswith(" (owed)")
@@ -455,7 +475,7 @@ def details_members():
 def common_ok(c):
     if c is None:
         raise Reject("Missing(details.common)")
-    need(c.get("origin", 0) in range(1, 6), "details.common.origin")
+    need(c.get("origin", 0) in range(1, 7), "details.common.origin")
     need(1 <= utf8len(c.get("operation_name", "")) <= 64, "details.common.operation_name")
 
 
@@ -665,6 +685,18 @@ K_CON_ACTIVATED, K_CON_REMOVED = 0x000B0002, 0x000B0003
 # WP-D1-01 C3: the card's con.delegation.update record
 K_CON_DELEGATION_UPDATED = 0x000B0004
 CON_CONSOLE = bytes.fromhex("400000000000000000000000000000c0")
+# C1a (nv-stx3's rulings of 8 November 2026): SEAM-17 audit code 18 system.console_bindings.update_delegation, and the
+# console's own C1 records: the console (LiveSource.console_id) as the producer, system stream scope, no details
+CONSOLE_BINDINGS_UPDATE_DELEGATION = 18
+K_CON_REVOKED, K_CON_ADMIN_REMOVED = 0x000B0005, 0x000B0006
+K_GRANT_CREATED, K_GRANT_REVOKED, K_GRANT_CONSUMED, K_GRANT_MISMATCH = 0x000B0007, 0x000B0008, 0x000B0009, 0x000B000A
+BINDINGS_REVOKE, BINDINGS_DELETE = 13, 14
+GRANTS_CREATE, GRANTS_REVOKE, GRANTS_REDEEM = 15, 16, 17
+SYSTEM_SCOPE = {"kind": 1}
+CONSOLE_SOURCE = {"live": {"console_id": CON_CONSOLE, "service": "console"}}
+C1_STREAM = {"scope": dict(SYSTEM_SCOPE), "stream_kind": 7}
+GRANT = bytes.fromhex("65670000000000000000000000000012")
+CONSOLE_SESSION = bytes.fromhex("63720000000000000000000000000013")
 
 
 def eid(n):
@@ -917,13 +949,52 @@ def goldens():
     # WP-D1-01 C3 (R-C3-8): the card applied a console's con.delegation.update (the system agent, action 10, the binding
     # as the target); the approval {observe, dev} meets a ceiling without dev, so the effective set is {observe}
     ev = base(46, K_CON_DELEGATION_UPDATED)
-    ev.update(source=agent, actor={"system": {"service": "agent"}}, action=CONSOLE_BINDINGS_CREATE, request_id=b"",
+    ev.update(source=agent, actor={"system": {"service": "agent"}}, action=CONSOLE_BINDINGS_UPDATE_DELEGATION,
+              request_id=b"",
               claim_class=3,
               target={"scope": dict(NODE_SCOPE), "resource_kind": "console_binding", "resource_id": CON_BINDING})
     ev["details"] = {"con_delegation_updated": {
         "binding_id": CON_BINDING, "binding_generation": 2, "from_revision": 1, "to_revision": 2,
         "approval_groups": bytes([1, 7]), "effective_groups": bytes([1])}}
     g["kind-con-delegation-updated"] = ev
+    # C1a: the console realm's sessions on the console's C1 (the same kinds as the node's, their stream set): a login by
+    # the console administrator (its session as the target) ...
+    admin = {"principal": {"principal_id": PRINCIPAL, "realm": "console", "session_id": CONSOLE_SESSION}}
+    session_target = {"scope": dict(SYSTEM_SCOPE), "resource_kind": "console_session", "resource_id": CONSOLE_SESSION}
+    ev = base(47, K_SESSION_CREATED)
+    ev.update(stream=dict(C1_STREAM), source=_copy(CONSOLE_SOURCE), actor=admin, action=8, request_id=b"",
+              claim_class=3, target=session_target)
+    g["console-mgt-session-created"] = ev
+    # ... and a refused one, folded per source and realm, its origin the console's own console.api
+    ev = base(48, K_LOGIN_FAILED)
+    ev.update(stream=dict(C1_STREAM), source=_copy(CONSOLE_SOURCE), actor={"anonymous": {}}, action=8,
+              request_id=b"", claim_class=3, outcome={"denied": {"reason": "AUZ_LOGIN_FAILED"}},
+              target={"scope": dict(SYSTEM_SCOPE)},
+              details={"mgt_session_login_failed": {"common": common("auth.sessions.create", origin=6),
+                                                    "source_key": SOURCE_V4, "suppressed": 2}})
+    g["console-mgt-session-login-failed"] = ev
+    # the console's administrator actions on a card (the binding as the target, its node as the scope) ...
+    for n, kind, name, action in ((47, K_CON_REVOKED, "kind-con-binding-revoked", BINDINGS_REVOKE),
+                                  (48, K_CON_ADMIN_REMOVED, "kind-con-binding-admin-removed", BINDINGS_DELETE)):
+        ev = base(n, kind)
+        ev.update(stream=dict(C1_STREAM), source=_copy(CONSOLE_SOURCE), actor=_copy(admin), action=action,
+                  request_id=b"", claim_class=3,
+                  target={"scope": dict(NODE_SCOPE), "resource_kind": "registered_device", "resource_id": CON_BINDING})
+        g[name] = ev
+    # ... and on its enrollment grants: created and revoked by the administrator, consumed or refused at a card's
+    # redeem (anonymous: the card is not authenticated to the console there; never the presented user_code)
+    for n, kind, name, action, actor, outcome in (
+            (49, K_GRANT_CREATED, "kind-con-enrollment-grant-created", GRANTS_CREATE, admin, {"succeeded": {}}),
+            (50, K_GRANT_REVOKED, "kind-con-enrollment-grant-revoked", GRANTS_REVOKE, admin, {"succeeded": {}}),
+            (51, K_GRANT_CONSUMED, "kind-con-enrollment-grant-consumed", GRANTS_REDEEM, {"anonymous": {}},
+             {"succeeded": {}}),
+            (52, K_GRANT_MISMATCH, "kind-con-enrollment-grant-mismatch", GRANTS_REDEEM, {"anonymous": {}},
+             {"denied": {"reason": "CON_ENROLLMENT_GRANT_MISMATCH"}})):
+        ev = base(n, kind)
+        ev.update(stream=dict(C1_STREAM), source=_copy(CONSOLE_SOURCE), actor=_copy(actor), action=action,
+                  request_id=b"", claim_class=3, outcome=outcome,
+                  target={"scope": dict(SYSTEM_SCOPE), "resource_kind": "enrollment_grant", "resource_id": GRANT})
+        g[name] = ev
     # every outcome (succeeded and denied above)
     ev = base(5)
     ev["outcome"] = {"failed": {"error_code": "MGT_LOCAL_PERSIST_FAILED"}}
@@ -1037,6 +1108,19 @@ def refusals(g):
         mutate(f"refuse-missing-{f.replace('_', '-')}", "kind-claim-renewed", f"Missing({f})",
                lambda e, f=f: e.pop(f))
     mutate("refuse-missing-kind", "kind-claim-renewed", "Missing(kind_code)", lambda e: e.update(kind_code=0))
+    # C1a: a registered kind only on a path of its stream classes; a C1 event's producer is the console, every other
+    # stream's a node (exactly one of node_id and console_id)
+    mutate("refuse-kind-on-stream-outside-its-set", "kind-mgt-session-created", "Invalid(stream.stream_kind)",
+           lambda e: e["stream"].update(stream_kind=5))
+    mutate("refuse-console-kind-on-j1", "kind-con-binding-revoked", "Invalid(stream.stream_kind)",
+           lambda e: e.update(stream={"scope": dict(SYSTEM_SCOPE), "stream_kind": 4},
+                              source={"live": {"node_id": NODE, "service": "agent"}}))
+    mutate("refuse-c1-source-node-id", "console-mgt-session-created", "Invalid(source)",
+           lambda e: e["source"]["live"].update(node_id=NODE, console_id=b""))
+    mutate("refuse-c1-source-both-ids", "console-mgt-session-created", "Invalid(source)",
+           lambda e: e["source"]["live"].update(node_id=NODE))
+    mutate("refuse-j1-source-console-id", "kind-mgt-session-created", "Invalid(source)",
+           lambda e: e["source"]["live"].update(console_id=CON_CONSOLE))
     mutate("refuse-action-zero", "kind-claim-renewed", "Missing(action)", lambda e: e.update(action=0))
     mutate("refuse-action-zero-s3-allowed", "s3-access-allowed", "Missing(action)", lambda e: e.update(action=0))
     mutate("refuse-action-zero-not-denied", "s3-access-denied-pre-parse", "Missing(action)",
@@ -1206,6 +1290,9 @@ def lint():
             errs.append(f"{n}: bad name")
         elif parts[0] not in domains[c >> 16]:
             errs.append(f"{n}: name domain not in range {c >> 16:#06x}")
+        classes = k["stream"] if isinstance(k["stream"], list) else [k["stream"]]
+        if not classes or len(set(classes)) != len(classes) or not set(classes) <= set(CLASS_PATHS):
+            errs.append(f"{n}: stream must be one §3.6 class or a non-empty set of them without repeats")
         if "action_zero" in k and (k["action_zero"] != "pre-parse-denial" or not n.endswith(".denied")):
             errs.append(f"{n}: action_zero only as pre-parse-denial on a .denied kind")
         if in_envelope(k):

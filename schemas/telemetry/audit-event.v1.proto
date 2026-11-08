@@ -119,9 +119,10 @@ message AuditSource {
 }
 
 message LiveSource {
-  bytes node_id = 1;                            // 16 B NodeId
+  bytes node_id = 1;                            // 16 B NodeId; empty exactly when console_id is set
   string service = 2;                           // 1-32 B, the §3.4 `svc` value
   uint64 boot_epoch = 3;
+  bytes console_id = 4;                         // 16 B ConsoleId: a C1 (console store) event's producer, never a node
 }
 
 enum OriginalSource {
@@ -311,6 +312,7 @@ enum MgtOrigin {
   MGT_ORIGIN_LOCAL_SOCKET = 3;
   MGT_ORIGIN_CONSOLE_CHANNEL = 4;
   MGT_ORIGIN_RECOVERY = 5;
+  MGT_ORIGIN_HTTP_CONSOLE = 6;                  // the console's own console.api (C1)
 }
 
 // SEAM-17 §3.23's common management details, embedded in every mgt.* member.
