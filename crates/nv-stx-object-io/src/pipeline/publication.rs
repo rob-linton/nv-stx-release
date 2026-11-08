@@ -50,13 +50,14 @@ use nv_stx_kernel::resources::metering::{self, LifecycleDelta, Metering, PutFact
 use nv_stx_metadata::authority::{
     BucketRecordKey, CommitOutcome, Guard, GuardedTxn, ManifestPageKey, MetadataAuthority,
     MetadataScope, ObjectHeadKey, ObjectVersionKey, ObjectVersionOrderKey, OutboxPartitionHeadKey,
-    OutboxPosition, RecordDirectoryKey, ScopePurpose, TxnOptions, VersionReleaseRowKey, Versioned,
+    OutboxPosition, PolicyStripeKey, RecordDirectoryKey, ScopePurpose, StripeScope, TxnOptions,
+    VersionReleaseRowKey, Versioned,
 };
 use nv_stx_metadata::records::policy_state::{BucketRecord, BucketState, Versioning};
 use nv_stx_metadata::records::publication::{
     EntryKind, HeadSummary, ManifestRootRef, MarkerOutcome, MetadataEntry, ObjectHead,
-    ObjectVersion, ObjectVersionOrder, PublicVersionKind, PublicationMarker, ReleaseStateCode,
-    Representation, VersionReleaseRow,
+    ObjectVersion, ObjectVersionOrder, PolicyStripe, PublicVersionKind, PublicationMarker,
+    ReleaseStateCode, Representation, VersionReleaseRow,
 };
 use nv_stx_metadata::records::record_directory::{
     ManifestPageBody, Placement, ProtectionState, RecordDirectoryEntry, RecordRepresentation,
@@ -134,6 +135,36 @@ pub struct PublishRequest<'a> {
     /// ([`super::committed_event`]), kernel-minted by the caller; `None` writes none (a node with no `object.committed`
     /// consumer).
     pub committed_event_id: Option<OutboxEventId>,
+    /// The D36 permit-view fold: the caller's pre-write check, run inside every attempt over that attempt's own reads
+    /// ([`PublishGate`]); `None` runs none and reads nothing more (every caller but the bed's PUT permit).
+    pub gate: Option<&'a dyn PublishGate>,
+}
+
+/// What a publication attempt read at its start timestamp that a [`PublishGate`] decides on: the bucket's BucketRecord
+/// (read with the namespace fence, as every attempt reads it) and the namespace's NsPolicy stripe 0 (read in the same
+/// batch, only when a gate is set). Each was decoded through the SEAM-03 §3.5 owner check.
+#[derive(Clone, Copy, Debug)]
+pub struct GateFacts<'a> {
+    /// The bucket's record, `None` when absent.
+    pub bucket: Option<&'a BucketRecord>,
+    /// NsPolicy stripe 0 (`StripeScope::Namespace`), `None` when absent.
+    pub policy_stripe0: Option<&'a PolicyStripe>,
+}
+
+/// The D36 permit-view fold (SEAM-05 owner ruling (b), nv-stx, 7 November 2026; SEAM-14 owner ruling (i), nv-stx7): a
+/// check the publication runs inside each attempt after its first read round and before its first write, on that
+/// attempt's own reads at its start timestamp. The storage kernel's is the SEAM-14 `PUBLISH` re-run.
+///
+/// Kernel code under SEAM-05 INV-IO-05: an implementor reads nothing (no TSO, RPC or KMS call) and does bounded CPU work
+/// only. A refusal ends the publication with the refusal's error; the attempt is rolled back with nothing written, and
+/// it is never retried. A conflict on a later key retries the attempt and runs the gate again, at the retry's start
+/// timestamp. G1..G13 are unchanged.
+pub trait PublishGate: Send + Sync + core::fmt::Debug {
+    /// Admits this attempt, or refuses the publication.
+    ///
+    /// # Errors
+    /// The refusal; never `MD_CONFLICT` (a gate never asks for a retry).
+    fn admit(&self, facts: &GateFacts<'_>) -> Result<(), NvStxError>;
 }
 
 /// The kernel-minted identities of one chunk sub-manifest of a chunked PUT: its own staging commit (the marker its
@@ -1055,6 +1086,15 @@ pub(crate) async fn fenced_bucket<T: GuardedTxn>(
     Ok(record)
 }
 
+/// A [`PublishGate`]'s refusal as the publication's answer; a gate never asks for a retry, so a conflict code from one
+/// is a wiring fault, refused rather than retried.
+fn gate_refused(e: NvStxError) -> NvStxError {
+    if e.code() == md::MD_CONFLICT {
+        return refuse(err::ERR_INTERNAL);
+    }
+    e
+}
+
 /// One attempt's reads, checks and buffered writes. Lock order: the head, then the version key, on every path.
 async fn attempt<T: GuardedTxn + Send>(
     txn: &mut T,
@@ -1117,15 +1157,38 @@ async fn attempt<T: GuardedTxn + Send>(
     })
     .await?;
     // SEAM-06 INV-LK-04: the namespace epoch is rechecked inside the publication transaction
-    let bucket = txn
-        .get_fenced_lock_ahead::<BucketRecord>(
-            &BucketRecordKey {
-                bucket: head_key.bucket,
-            },
-            req.ctx.fencing().namespace_epoch,
-            &ahead,
-        )
-        .await?;
+    let bucket_key = BucketRecordKey {
+        bucket: head_key.bucket,
+    };
+    let epoch = req.ctx.fencing().namespace_epoch;
+    let bucket = match req.gate {
+        None => {
+            txn.get_fenced_lock_ahead::<BucketRecord>(&bucket_key, epoch, &ahead)
+                .await?
+        }
+        Some(gate) => {
+            // the D36 permit-view fold: NsPolicy stripe 0 joins the fenced read's batch, at this attempt's start
+            // timestamp; the gate runs on what this attempt read, before its first write (SEAM-05 INV-IO-05: kernel
+            // code, no read of its own), and again on every conflict retry
+            let (bucket, stripe0) = txn
+                .get_fenced_lock_ahead_also::<BucketRecord, PolicyStripe>(
+                    &bucket_key,
+                    epoch,
+                    &ahead,
+                    &PolicyStripeKey {
+                        scope: StripeScope::Namespace,
+                        stripe: 0,
+                    },
+                )
+                .await?;
+            gate.admit(&GateFacts {
+                bucket: bucket.as_ref().map(|b| &b.record),
+                policy_stripe0: stripe0.as_ref().map(|s| &s.record),
+            })
+            .map_err(gate_refused)?;
+            bucket
+        }
+    };
     bucket_accepts_writes(bucket.as_ref())?;
     let current = txn.get_for_update::<ObjectHead>(head_key).await?;
     let existing = txn.get_for_update::<ObjectVersion>(version_key).await?;
@@ -1371,6 +1434,11 @@ async fn publish_metered_paced<Md: MetadataAuthority, P: Pacer>(
     pacer: &P,
     metering: Metering,
 ) -> Result<(PublishOutcome, Option<LifecycleDelta>), NvStxError> {
+    // a gate refuses before any write, and a chunked PUT writes its chunks before the first attempt: the two together
+    // are a wiring fault, refused before any transaction (the caller runs a chunked PUT's check before publication)
+    if req.gate.is_some() && !req.chunks.is_empty() {
+        return Err(refuse(err::ERR_INTERNAL));
+    }
     let bucket = precheck(req)?.bucket;
     // SEAM-03 INV-MD-02: the scope comes from the kernel-minted context only
     let scope = MetadataScope::from_verified(req.ctx, ScopePurpose::ObjectIo)?;

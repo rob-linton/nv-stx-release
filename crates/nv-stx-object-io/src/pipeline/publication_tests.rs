@@ -735,6 +735,7 @@ impl Case {
             handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x23; 16]).unwrap(),
             staged_event_id: Some(nv_stx_types::id::OutboxEventId::from_bytes([0x24; 16]).unwrap()),
             committed_event_id: None,
+            gate: None,
         }
     }
 }
@@ -1715,4 +1716,149 @@ fn deny_foreign_bucket_publishes_nothing() {
     let e = run(&md, &ctx, &c).unwrap_err();
     assert_eq!(e.code(), err::ERR_CONCEALED_NOT_FOUND);
     assert_eq!(counts(&md), (0, 0, 0, 0));
+}
+
+// ---------------------------------------------------------------- the D36 permit-view fold (PublishGate)
+
+/// A scripted [`PublishGate`]: records the NsPolicy stripe 0 generation each attempt read, and refuses with `refusal`
+/// on run `refuse_on` (1-based; 0 never).
+#[derive(Debug)]
+struct ScriptGate {
+    runs: Mutex<Vec<Option<u64>>>,
+    refuse_on: usize,
+    refusal: nv_stx_errors::ErrorCode,
+}
+
+impl ScriptGate {
+    fn new(refuse_on: usize, refusal: nv_stx_errors::ErrorCode) -> Self {
+        Self {
+            runs: Mutex::new(Vec::new()),
+            refuse_on,
+            refusal,
+        }
+    }
+
+    fn runs(&self) -> Vec<Option<u64>> {
+        self.runs.lock().unwrap().clone()
+    }
+}
+
+impl PublishGate for ScriptGate {
+    fn admit(&self, facts: &GateFacts<'_>) -> Result<(), NvStxError> {
+        let mut runs = self.runs.lock().unwrap();
+        runs.push(facts.policy_stripe0.map(|s| s.policy_generation));
+        if runs.len() == self.refuse_on {
+            return Err(NvStxError::builder(self.refusal).build());
+        }
+        Ok(())
+    }
+}
+
+/// Writes `ctx`'s namespace NsPolicy stripe 0 at `generation`.
+fn seed_stripe0(md: &Mem, ctx: &RequestContext, generation: u64) {
+    let mut body = Vec::new();
+    PolicyStripe {
+        policy_generation: generation,
+    }
+    .encode_body(&mut body)
+    .unwrap();
+    let key = PolicyStripeKey {
+        scope: StripeScope::Namespace,
+        stripe: 0,
+    }
+    .encode(&scope(ctx))
+    .unwrap();
+    md.0.lock().unwrap().rows.insert(key, (body, 1));
+}
+
+fn run_gated(
+    md: &Mem,
+    ctx: &RequestContext,
+    c: &Case,
+    gate: &ScriptGate,
+) -> Result<PublishOutcome, NvStxError> {
+    let mut req = c.req(ctx);
+    req.gate = Some(gate);
+    block_on(publish_paced(md, &req, &TestPacer::new()))
+}
+
+/// ALLOW (SEAM-14 owner ruling (i); SEAM-05 owner ruling (b)): the gate runs in every attempt on that attempt's own
+/// NsPolicy stripe 0 read; the first commit conflicts, the retry runs the gate again and commits once.
+#[test]
+fn a_gate_runs_in_every_attempt_on_its_own_reads_and_a_plain_retry_commits() {
+    let ctx = context();
+    let md = Mem::default();
+    seed_stripe0(&md, &ctx, 4);
+    md.0.lock().unwrap().conflict_on.insert(1);
+    let gate = ScriptGate::new(0, nv_stx_errors::auz::AUZ_STALE_GENERATION);
+    let out = run_gated(&md, &ctx, &Case::new(0x11, 0x61, &[10]), &gate).unwrap();
+    assert_eq!(out.version_seq, 1);
+    assert_eq!(gate.runs(), vec![Some(4), Some(4)]);
+    let (begins, commits, markers, _) = counts(&md);
+    assert_eq!((begins, commits, markers), (2, 2, 1));
+}
+
+/// DENY (the XO's test): the first attempt passes the gate and conflicts; the retry's gate refuses. The refusal ends
+/// the publication with its own code, never retried and never a conflict: nothing is published (no marker, no row
+/// beyond the seeded stripe).
+#[test]
+fn deny_a_gate_refusal_on_the_retry_publishes_nothing() {
+    let ctx = context();
+    let md = Mem::default();
+    seed_stripe0(&md, &ctx, 4);
+    md.0.lock().unwrap().conflict_on.insert(1);
+    let gate = ScriptGate::new(2, nv_stx_errors::auz::AUZ_STALE_GENERATION);
+    let e = run_gated(&md, &ctx, &Case::new(0x11, 0x61, &[10]), &gate).unwrap_err();
+    assert_eq!(e.code(), nv_stx_errors::auz::AUZ_STALE_GENERATION);
+    assert_eq!(gate.runs().len(), 2);
+    assert_eq!(counts(&md), (2, 1, 0, 1));
+}
+
+/// DENY (SEAM-05 owner ruling (b) condition 3): a refusal in the first attempt rolls back before any write: one begin,
+/// no commit, no marker, no row written.
+#[test]
+fn deny_a_gate_refusal_rolls_back_before_any_write() {
+    let ctx = context();
+    let md = Mem::default();
+    seed_stripe0(&md, &ctx, 4);
+    let gate = ScriptGate::new(1, nv_stx_errors::auz::AUZ_CAPABILITY_INVALID);
+    let e = run_gated(&md, &ctx, &Case::new(0x11, 0x61, &[10]), &gate).unwrap_err();
+    assert_eq!(e.code(), nv_stx_errors::auz::AUZ_CAPABILITY_INVALID);
+    assert_eq!(counts(&md), (1, 0, 0, 1));
+}
+
+/// DENY: a gate never asks for a retry; a conflict code from one is a wiring fault, refused `ERR_INTERNAL` after one
+/// attempt.
+#[test]
+fn deny_a_gate_conflict_code_is_never_retried() {
+    let ctx = context();
+    let md = Mem::default();
+    seed_stripe0(&md, &ctx, 4);
+    let gate = ScriptGate::new(1, md::MD_CONFLICT);
+    let e = run_gated(&md, &ctx, &Case::new(0x11, 0x61, &[10]), &gate).unwrap_err();
+    assert_eq!(e.code(), err::ERR_INTERNAL);
+    assert_eq!(counts(&md), (1, 0, 0, 1));
+}
+
+/// DENY (pilot review HIGH, the D36 fold): a chunked PUT stages its chunks in transactions of their own before the
+/// first attempt, so a gate could only refuse after those writes. A gate with chunks is refused `ERR_INTERNAL` before
+/// any transaction: no begin, and the gate never runs.
+#[test]
+fn deny_a_gate_on_a_chunked_put_is_refused_before_any_transaction() {
+    let ctx = context();
+    let md = Mem::default();
+    seed_stripe0(&md, &ctx, 4);
+    let c = Case::new(0x11, 0x61, &[10]);
+    let chunks = [ChunkIds {
+        commit_id: CommitId::from_bytes([0xC1; 16]).unwrap(),
+        manifest_id: ManifestId::from_bytes([0xC2; 16]).unwrap(),
+    }];
+    let gate = ScriptGate::new(0, nv_stx_errors::auz::AUZ_STALE_GENERATION);
+    let mut req = c.req(&ctx);
+    req.chunks = &chunks;
+    req.gate = Some(&gate);
+    let e = block_on(publish_paced(&md, &req, &TestPacer::new())).unwrap_err();
+    assert_eq!(e.code(), err::ERR_INTERNAL);
+    assert!(gate.runs().is_empty());
+    assert_eq!(counts(&md), (0, 0, 0, 1));
 }

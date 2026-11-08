@@ -39,7 +39,7 @@ use nv_stx_format::desc::{FlushProfile, Qualification};
 use nv_stx_format::locator::RecordLocatorV1;
 use nv_stx_object_io::pipeline::engine::{EngineLimits, PutRequest};
 use nv_stx_object_io::pipeline::multipart::{PartCommitRequest, PartOutcome};
-use nv_stx_object_io::pipeline::publication::{PublishOutcome, PublishRequest};
+use nv_stx_object_io::pipeline::publication::{GateFacts, PublishOutcome, PublishRequest};
 use nv_stx_rpc::exec::server::{PutState, Timeouts};
 use nv_stx_rpc::exec::{CANCEL_CLIENT_ABORT, DIGEST_SHA256};
 use nv_stx_rpc::permit::{PERMIT_ALG_HMAC_SHA256, permit_mac_input, sign_permit};
@@ -232,6 +232,34 @@ struct Pub {
     /// (WP-D0-13 task 6 PR-2) When set, whether each publication's lease was held live while it ran.
     live: Option<std::rc::Rc<nv_stx_object_io::pipeline::reclaim::LiveLeases>>,
     live_at_publish: RefCell<Vec<bool>>,
+    /// The D36 fold: what each publication attempt read (the BucketRecord, NsPolicy stripe 0), in attempt order. A
+    /// request with a gate runs it once per entry, as the real attempt loop does: every entry but the last stands for
+    /// an attempt that then conflicted (rolled back, nothing written), and a refusal ends the publication there.
+    attempts: RefCell<Vec<Attempt>>,
+    /// Gate runs so far.
+    gate_runs: core::cell::Cell<usize>,
+}
+
+/// One publication attempt's reads, as `GateFacts` borrows them.
+type Attempt = (
+    Option<nv_stx_metadata::records::policy_state::BucketRecord>,
+    Option<nv_stx_metadata::records::publication::PolicyStripe>,
+);
+
+/// The attempt facts a `Pub` starts with: the bed fixture's records (bucket Active, stripe 0 at 4), one attempt.
+fn default_attempts() -> Vec<Attempt> {
+    #[cfg(feature = "bed-config-source")]
+    {
+        use crate::exec::tests::bed_view;
+        vec![(
+            Some(bed_view::bucket_record(
+                nv_stx_metadata::records::policy_state::BucketState::Active,
+            )),
+            Some(bed_view::stripe0(4)),
+        )]
+    }
+    #[cfg(not(feature = "bed-config-source"))]
+    Vec::new()
 }
 
 fn other_commit() -> CommitId {
@@ -258,7 +286,15 @@ impl Pub {
             committed: RefCell::new(Vec::new()),
             live: None,
             live_at_publish: RefCell::new(Vec::new()),
+            attempts: RefCell::new(default_attempts()),
+            gate_runs: core::cell::Cell::new(0),
         }
+    }
+
+    /// With the attempts' reads `attempts` (see [`Pub::attempts`]).
+    fn with_attempts(self, attempts: Vec<Attempt>) -> Self {
+        *self.attempts.borrow_mut() = attempts;
+        self
     }
 
     fn count(&self) -> usize {
@@ -272,6 +308,18 @@ impl Pub {
 
 impl Publish for Pub {
     async fn publish(&self, req: &PublishRequest<'_>) -> Result<PublishOutcome, NvStxError> {
+        // the D36 fold: the gate runs in each attempt before its first write; a refusal publishes nothing
+        if let Some(gate) = req.gate {
+            let attempts = self.attempts.borrow();
+            assert!(!attempts.is_empty(), "a gated publication needs attempts");
+            for (bucket, stripe0) in attempts.iter() {
+                self.gate_runs.set(self.gate_runs.get() + 1);
+                gate.admit(&GateFacts {
+                    bucket: bucket.as_ref(),
+                    policy_stripe0: stripe0.as_ref(),
+                })?;
+            }
+        }
         if let Some(live) = &self.live {
             self.live_at_publish.borrow_mut().extend(
                 req.receipts
@@ -1746,12 +1794,18 @@ mod bed_rerun {
         ))
     }
 
-    /// PRESERVE (D9-4 pilot, `PilotView`): the re-run reads exactly one fresh view of the PUT's own scope per permit
-    /// and, with step 6 over the admitted guard digest, no writer fence and no W1 read, publishes once. (Before the
-    /// pilot, E3's fail-closed `guard_digest` refused this with 12.) A failed view read still refuses 12
-    /// (`deny_a_failed_bed_view_read_at_the_permit_is_12`).
+    fn active(generation: u64) -> Attempt {
+        (
+            Some(bed_view::bucket_record(BucketState::Active)),
+            Some(bed_view::stripe0(generation)),
+        )
+    }
+
+    /// PRESERVE (the D36 permit-view fold; D9-4 pilot `PilotView`): a PUT's permit reads no view of its own (no
+    /// snapshot, so no TSO). The re-run runs once, inside the publication attempt, on that attempt's BucketRecord and
+    /// NsPolicy stripe 0, with step 6 over the admitted guard digest, and the PUT publishes once.
     #[test]
-    fn the_bed_rerun_reads_a_fresh_view_and_publishes_under_the_pilot_view() {
+    fn the_folded_rerun_reads_no_view_of_its_own_and_publishes() {
         let stand_ins = bed_view::fixture();
         let reads = ExecReads::new(bed_view::store(BucketState::Active), &stand_ins);
         let mut fx = Fx::std();
@@ -1759,29 +1813,30 @@ mod bed_rerun {
         let publisher = Pub::new(Then::Commit);
         let mut put = open(&mut fx, &store, 3);
         send(&fx, &mut put, b"abc");
-        assert_eq!(reads.store().snapshots(), 0);
         let c = completed(permit_over(&fx, &mut put, &reads, &publisher));
         assert_eq!(committed_put(&c).etag, pv("etag-abc"));
+        assert_eq!(reads.store().snapshots(), 0, "no permit snapshot");
         assert_eq!(
-            reads.store().snapshots(),
+            publisher.gate_runs.get(),
             1,
-            "one fresh snapshot per permit"
+            "the re-run ran in the attempt"
         );
         assert_eq!(publisher.count(), 1);
         assert_eq!(put.state(), PutState::Committed);
     }
 
-    /// DENY (E3: `ReadFailed` maps to 12): a store that is down fails the permit's view read; the re-run refuses with
-    /// 12 + `MD_AUTHORITY_UNAVAILABLE`, never "not yours", and publishes nothing.
+    /// DENY (E3: an attempt whose reads make no view is 12): NsPolicy stripe 0 absent at the attempt (a structural key,
+    /// so malformed state) refuses the re-run with 12 + `MD_AUTHORITY_UNAVAILABLE`, never "not yours", before any write.
     #[test]
-    fn deny_a_failed_bed_view_read_at_the_permit_is_12() {
+    fn deny_an_attempt_whose_reads_make_no_view_is_12() {
         let stand_ins = bed_view::fixture();
-        let mut m = bed_view::store(BucketState::Active);
-        m.set_down(true);
-        let reads = ExecReads::new(m, &stand_ins);
+        let reads = ExecReads::new(bed_view::store(BucketState::Active), &stand_ins);
         let mut fx = Fx::std();
         let store = MemStore::default();
-        let publisher = Pub::new(Then::Commit);
+        let publisher = Pub::new(Then::Commit).with_attempts(vec![(
+            Some(bed_view::bucket_record(BucketState::Active)),
+            None,
+        )]);
         let mut put = open(&mut fx, &store, 3);
         send(&fx, &mut put, b"abc");
         let r = refused(
@@ -1792,6 +1847,70 @@ mod bed_rerun {
         );
         assert_eq!(r.status.to_wire(), 12);
         nothing_published(&put, &publisher);
+    }
+
+    /// DENY (SEAM-05 owner ruling (b): the guard-digest/step-6 change after the permit, before publication): the
+    /// bucket is `Deleting` at the attempt, so step 6 has no bucket to bind the admitted guard digest to and refuses
+    /// as authority unavailable, before any write. Its PRESERVE twin is `the_folded_rerun_reads_no_view_of_its_own_
+    /// and_publishes` (the same records with the bucket Active).
+    #[test]
+    fn deny_a_bucket_deleted_before_the_attempt_is_refused_in_it() {
+        let stand_ins = bed_view::fixture();
+        let reads = ExecReads::new(bed_view::store(BucketState::Active), &stand_ins);
+        let mut fx = Fx::std();
+        let store = MemStore::default();
+        let publisher = Pub::new(Then::Commit).with_attempts(vec![(
+            Some(bed_view::bucket_record(BucketState::Deleting)),
+            Some(bed_view::stripe0(4)),
+        )]);
+        let mut put = open(&mut fx, &store, 3);
+        send(&fx, &mut put, b"abc");
+        refused(
+            permit_over(&fx, &mut put, &reads, &publisher),
+            PutCheck::Publication,
+            RpcStatus::AuthorityUnavailable,
+            auz::AUZ_DEPENDENCY_UNAVAILABLE,
+        );
+        nothing_published(&put, &publisher);
+    }
+
+    /// SEAM-14 owner ruling (i) and the XO's test (7 November 2026). DENY: the first attempt passes the re-run and then
+    /// conflicts; the policy changes before the retry (NsPolicy stripe 0 4 -> 5), and the retry's re-run, at its own
+    /// start timestamp, refuses `AUZ_STALE_GENERATION` before any write: nothing is published.
+    #[test]
+    fn deny_a_policy_change_between_conflict_attempts_is_refused_on_the_retry() {
+        let stand_ins = bed_view::fixture();
+        let reads = ExecReads::new(bed_view::store(BucketState::Active), &stand_ins);
+        let mut fx = Fx::std();
+        let store = MemStore::default();
+        let publisher = Pub::new(Then::Commit).with_attempts(vec![active(4), active(5)]);
+        let mut put = open(&mut fx, &store, 3);
+        send(&fx, &mut put, b"abc");
+        refused(
+            permit_over(&fx, &mut put, &reads, &publisher),
+            PutCheck::Publication,
+            RpcStatus::StaleGeneration,
+            auz::AUZ_STALE_GENERATION,
+        );
+        assert_eq!(publisher.gate_runs.get(), 2, "the retry re-ran");
+        nothing_published(&put, &publisher);
+    }
+
+    /// SEAM-14 owner ruling (i). ALLOW: a plain conflict retry re-runs with the same pass (a conflict never consumes
+    /// it, and the retry is no replay) and commits once.
+    #[test]
+    fn a_plain_conflict_retry_reruns_with_the_same_pass_and_commits() {
+        let stand_ins = bed_view::fixture();
+        let reads = ExecReads::new(bed_view::store(BucketState::Active), &stand_ins);
+        let mut fx = Fx::std();
+        let store = MemStore::default();
+        let publisher = Pub::new(Then::Commit).with_attempts(vec![active(4), active(4)]);
+        let mut put = open(&mut fx, &store, 3);
+        send(&fx, &mut put, b"abc");
+        completed(permit_over(&fx, &mut put, &reads, &publisher));
+        assert_eq!(publisher.gate_runs.get(), 2);
+        assert_eq!(publisher.count(), 1);
+        assert_eq!(put.state(), PutState::Committed);
     }
 
     /// The pilot's PUT arm (`route_put`) over a scripted Dispatch stream.

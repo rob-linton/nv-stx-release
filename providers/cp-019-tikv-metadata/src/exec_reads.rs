@@ -37,6 +37,7 @@ use nv_stx_metadata::authority::{
 use nv_stx_metadata::key::KeyBuf;
 use nv_stx_metadata::lb_adapter::NamespaceAuthorityView;
 use nv_stx_metadata::records::policy_state::{BucketRecord, BucketState};
+use nv_stx_metadata::records::publication::PolicyStripe;
 use nv_stx_types::NamespaceScope;
 use nv_stx_types::context::BucketContext;
 use nv_stx_types::generation::{EndpointGeneration, PolicyGeneration};
@@ -453,8 +454,7 @@ async fn facts_in<P: PolicySnapshot, G: GuardStandIns>(
     let namespace = match stand_in {
         None => None,
         Some(s) => {
-            // SEAM-03 INV-MD-16 OD-MD-36: NsPolicy stripe 0, read once in this snapshot, as ReadPolicyState reads it;
-            // a structural key, so absent is malformed state
+            // SEAM-03 INV-MD-16 OD-MD-36: NsPolicy stripe 0, read once in this snapshot, as ReadPolicyState reads it
             let stripe0 = stripe_generation(
                 &mut *snap,
                 scope,
@@ -463,18 +463,58 @@ async fn facts_in<P: PolicySnapshot, G: GuardStandIns>(
                     stripe: 0,
                 },
             )
-            .await?
-            .ok_or_else(malformed)?;
-            let view = s.view(PolicyGeneration::new(stripe0.get()).ok_or_else(malformed)?);
-            // SEAM-03 INV-MD-34 OD-MD-36: the same answer rule as ReadPolicyState, so a confidential stand-in is
-            // refused here as it is there, never answered
-            view.check_shape().map_err(|_| malformed())?;
-            Some(view)
+            .await?;
+            Some(namespace_view(&s, stripe0)?)
         }
     };
     let bucket = match bucket {
         None => None,
         Some(id) => read_active_bucket(snap, scope, id).await?,
+    };
+    Ok(ExecFacts {
+        namespace,
+        bucket,
+        endpoints: stand_ins.endpoints_of(scope),
+    })
+}
+
+/// The namespace's view at NsPolicy stripe 0's generation; a structural key, so an absent or 0 stripe is malformed.
+fn namespace_view(
+    stand_in: &crate::lb_adapter::NamespaceAuthorityStandIn,
+    stripe0: Option<NonZeroU64>,
+) -> Result<NamespaceAuthorityView, MdError> {
+    let stripe0 = stripe0.ok_or_else(malformed)?;
+    let view = stand_in.view(PolicyGeneration::new(stripe0.get()).ok_or_else(malformed)?);
+    // SEAM-03 INV-MD-34 OD-MD-36: the same answer rule as ReadPolicyState, so a confidential stand-in is refused here as
+    // it is there, never answered
+    view.check_shape().map_err(|_| malformed())?;
+    Ok(view)
+}
+
+/// The D36 permit-view fold: [`ExecFacts`] for `scope` and `bucket` from records a publication transaction already read
+/// at its start timestamp (NsPolicy stripe 0 and the BucketRecord, each decoded through the §3.5 owner check by the
+/// transaction), by exactly [`read_exec_facts`]'s rules. No I/O.
+///
+/// # Errors
+/// As [`read_exec_facts`]: `MD_VALUE_MALFORMED` for an absent or 0 stripe 0 of a namespace with a stand-in, or a
+/// BucketRecord naming another bucket ID.
+pub fn exec_facts_of<G: GuardStandIns>(
+    stand_ins: &G,
+    scope: &NamespaceScope,
+    bucket: BucketId,
+    stripe0: Option<&PolicyStripe>,
+    record: Option<&BucketRecord>,
+) -> Result<ExecFacts, MdError> {
+    let namespace = match stand_ins.namespace_authority(scope) {
+        None => None,
+        Some(s) => Some(namespace_view(
+            &s,
+            stripe0.and_then(|s| NonZeroU64::new(s.policy_generation)),
+        )?),
+    };
+    let bucket = match record {
+        None => None,
+        Some(r) => active_bucket(r, bucket)?,
     };
     Ok(ExecFacts {
         namespace,
@@ -494,6 +534,10 @@ async fn read_active_bucket<P: PolicySnapshot>(
     let Some(record) = read_record::<BucketRecord, _>(snap, key).await? else {
         return Ok(None);
     };
+    active_bucket(&record, id)
+}
+
+fn active_bucket(record: &BucketRecord, id: BucketId) -> Result<Option<BucketContext>, MdError> {
     // SEAM-03 INV-MD-05: validated before release: the record under a bucket's key names that bucket; anything else
     // is malformed state
     if record.bucket_id.as_slice() != id.as_bytes().as_slice() {

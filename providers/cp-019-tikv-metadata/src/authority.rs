@@ -1639,6 +1639,42 @@ impl TikvTxn<'_> {
         Ok((key, fence_key, read))
     }
 
+    /// `get_fenced_lock_ahead`'s round: the snapshot read of `read` and the lock request of `keys`, concurrently. The
+    /// read's failure is the error; the lock's outcome is returned for the caller to check after its fence check.
+    async fn fenced_read_and_lock(
+        &mut self,
+        read: Vec<Vec<u8>>,
+        keys: &[&dyn RecordKey],
+    ) -> Result<
+        (
+            std::collections::HashMap<Vec<u8>, Vec<u8>>,
+            Result<(), MdError>,
+        ),
+        MdError,
+    > {
+        let fresh = self.ahead_keys(keys)?;
+        // D37 cut 5a: the fenced read goes on a snapshot of its own at this transaction's start timestamp, the same
+        // view `get_fenced`'s transactional read has (SEAM-06 INV-LK-04 unchanged), concurrently with the lock
+        // request: one round trip instead of two. The snapshot is read-only and takes no lock
+        let snap = {
+            let (owner, ts) = (self.owner, self.txn.start_timestamp());
+            async move {
+                let t = Instant::now();
+                let mut s = owner.client.snapshot(ts, TikvAuthority::snapshot_options());
+                let got = s.batch_get(read).await.map(|pairs| {
+                    pairs
+                        .map(|tikv_client::KvPair(k, v)| (Vec::<u8>::from(k), v))
+                        .collect::<std::collections::HashMap<Vec<u8>, Vec<u8>>>()
+                });
+                (got, t)
+            }
+        };
+        let ((got, t), locked) = join2(snap, self.lock_batch(fresh)).await;
+        self.phases.note(false, t);
+        let got = got.map_err(|e| map_client_error(&e, None))?;
+        Ok((got, locked))
+    }
+
     /// `get_fenced`'s answer from one read of its keys: the fence admits `expected` (SEAM-06 INV-LK-04) or the read is
     /// refused with no record, then `k`'s record through the §3.5 owner check.
     fn fenced_answer<R: Record>(
@@ -1948,31 +1984,37 @@ impl GuardedTxn for TikvTxn<'_> {
         keys: &[&dyn RecordKey],
     ) -> Result<Option<Versioned<R>>, MdError> {
         let (key, fence_key, read) = self.fenced_keys::<R>(k)?;
-        let fresh = self.ahead_keys(keys)?;
-        // D37 cut 5a: the fenced read goes on a snapshot of its own at this transaction's start timestamp, the same
-        // view `get_fenced`'s transactional read has (SEAM-06 INV-LK-04 unchanged), concurrently with the lock
-        // request: one round trip instead of two. The snapshot is read-only and takes no lock
-        let snap = {
-            let (owner, ts) = (self.owner, self.txn.start_timestamp());
-            async move {
-                let t = Instant::now();
-                let mut s = owner.client.snapshot(ts, TikvAuthority::snapshot_options());
-                let got = s.batch_get(read).await.map(|pairs| {
-                    pairs
-                        .map(|tikv_client::KvPair(k, v)| (Vec::<u8>::from(k), v))
-                        .collect::<std::collections::HashMap<Vec<u8>, Vec<u8>>>()
-                });
-                (got, t)
-            }
-        };
-        let ((got, t), locked) = join2(snap, self.lock_batch(fresh)).await;
-        self.phases.note(false, t);
-        let got = got.map_err(|e| map_client_error(&e, None))?;
+        let (got, locked) = self.fenced_read_and_lock(read, keys).await?;
         // the fence and the record are checked exactly as `get_fenced` checks them, before the lock outcome: a
         // refused fence is the answer even when the locks were taken (the caller rolls back)
         let r = self.fenced_answer::<R>(&got, &key, &fence_key, expected)?;
         locked?;
         Ok(r)
+    }
+
+    async fn get_fenced_lock_ahead_also<R: Record, A: Record>(
+        &mut self,
+        k: &R::Key,
+        expected: NamespaceEpoch,
+        keys: &[&dyn RecordKey],
+        also: &A::Key,
+    ) -> Result<nv_stx_metadata::authority::FencedAlso<R, A>, MdError> {
+        let (key, fence_key, mut read) = self.fenced_keys::<R>(k)?;
+        // SEAM-03 INV-MD-02: built under this transaction's scope, never from a caller's bytes
+        let also_key = also.encode(&self.scope)?;
+        // the D36 permit-view fold: one more key in the fenced read's batch, at the same start timestamp (no round trip)
+        if !read.contains(&also_key) {
+            read.push(also_key.clone());
+        }
+        let (got, locked) = self.fenced_read_and_lock(read, keys).await?;
+        let r = self.fenced_answer::<R>(&got, &key, &fence_key, expected)?;
+        // SEAM-03 INV-MD-05: through the §3.5 owner check, as `get` decodes it
+        let a = got
+            .get(&also_key)
+            .map(|bytes| decode::<A>(&self.scope, &also_key, bytes))
+            .transpose()?;
+        locked?;
+        Ok((r, a))
     }
 
     fn put<R: Record>(&mut self, k: &R::Key, v: &R) -> Result<(), MdError> {

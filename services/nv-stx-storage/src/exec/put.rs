@@ -43,7 +43,7 @@ use nv_stx_kernel::ids::{self, Storage};
 use nv_stx_object_io::pipeline::engine::{EngineLimits, PutCondition, PutMetadata, PutRequest};
 use nv_stx_object_io::pipeline::multipart::{PartCommitRequest, PartOutcome};
 use nv_stx_object_io::pipeline::publication::{
-    ChunkIds, PublishOutcome, PublishRequest, chunk_count,
+    ChunkIds, GateFacts, PublishGate, PublishOutcome, PublishRequest, chunk_count,
 };
 use nv_stx_object_io::pipeline::put::{PermitVerdict, PutReady, PutSession, RecordIds};
 use nv_stx_rpc::exec::server::{
@@ -751,10 +751,15 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
         (*self.ctx.scope(), self.req.bucket)
     }
 
-    /// [`Self::permit`] over the bed's CP-019 reads (D9 E3): one fresh [`ExecReads::view`] of [`Self::read_scope`] per
-    /// permit, for the session's peer and its HELLO-verified `peer_admission`, never the admission's view. A failed
-    /// read is passed as `None` (12). The view's guard digest still fails closed, so every re-run here refuses 12
-    /// until E3's owed step 6 reads land.
+    /// [`Self::permit`] over the bed's CP-019 reads (D9 E3), for the session's peer and its HELLO-verified
+    /// `peer_admission`, never the admission's view.
+    ///
+    /// A PUT (the D36 permit-view fold; SEAM-05 owner ruling (b), SEAM-14 owner ruling (i), 7 November 2026): no view
+    /// is read before publication. The re-run (step 3) runs inside each publication attempt over the view that
+    /// attempt's own first read round makes ([`super::bed_authority::FoldedView`]: NsPolicy stripe 0 and the
+    /// BucketRecord at the attempt's start timestamp), before its first write, again on every conflict retry; the
+    /// pass is consumed only when the publication ends. An UploadPart reads one fresh [`ExecReads::view`] of
+    /// [`Self::read_scope`] and re-runs before publication, as before (a failed read is passed as `None`: 12).
     #[cfg(feature = "bed-config-source")]
     #[allow(clippy::too_many_arguments, reason = "the permit's inputs, one each")]
     pub(crate) async fn permit_over_reads<S, G>(
@@ -769,10 +774,36 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
         at: Instant,
     ) -> PutAnswer
     where
-        S: PolicyStateStore,
-        G: GuardStandIns,
+        S: PolicyStateStore + Sync,
+        G: GuardStandIns + Sync,
     {
         let (scope, bucket) = self.read_scope();
+        // a chunked PUT stages its chunks in transactions of their own before the version transaction's first attempt,
+        // so its re-run stays before publication (nothing written before a refusal; SEAM-05 owner ruling (b))
+        let records = self.ready.as_ref().map_or(0, |r| r.receipts().len());
+        if self.part.is_none() && chunk_count(records) == 0 {
+            let folded = super::bed_authority::FoldedView::new(
+                reads,
+                &session.peer,
+                peer_admission,
+                scope,
+                bucket,
+                self.guard_digest,
+            );
+            let fold = Fold {
+                session,
+                at,
+                authority: &folded,
+            };
+            return match self.prepare_steps(session, None, p, at) {
+                Ok(Some(prepared)) => {
+                    self.publish_folded(prepared, audit, committed_at_ns, publisher, Some(&fold))
+                        .await
+                }
+                Ok(None) => PutAnswer::Ignored,
+                Err(r) => PutAnswer::Refused(r),
+            };
+        }
         // the permit re-run's own view, its own span class (the c1 breakdown found it untimed: about 1.2 ms per PUT)
         let t = super::spans::Timer::start();
         let view = reads
@@ -808,6 +839,19 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
         &mut self,
         session: &ExecSession,
         authority: AuthoritySource<'_>,
+        p: &px::FinalValidationPermit,
+        at: Instant,
+    ) -> Result<Option<Prepared>, PutRefused> {
+        self.prepare_steps(session, Some(authority), p, at)
+    }
+
+    /// [`Self::prepare`]; with `step3` `None` (the D36 permit-view fold, a PUT only) the re-run is left to the
+    /// publication transaction ([`Self::publish_folded`]), and only the pass's presence is checked here, in step 3's
+    /// place.
+    fn prepare_steps(
+        &mut self,
+        session: &ExecSession,
+        step3: Option<AuthoritySource<'_>>,
         p: &px::FinalValidationPermit,
         at: Instant,
     ) -> Result<Option<Prepared>, PutRefused> {
@@ -878,8 +922,14 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
             );
             return Err(self.abandon(r));
         };
-        // 3. The SEAM-14 0.25 PUBLISH re-run over the admitted bytes, this execution's pass and live authority
-        if let Err(r) = self.rerun(session, authority, at) {
+        // 3. The SEAM-14 0.25 PUBLISH re-run over the admitted bytes, this execution's pass and live authority; folded,
+        // it runs in each publication attempt, and a PUT with no pass is refused here as the re-run would refuse it
+        let step3 = match step3 {
+            Some(authority) => self.rerun(session, authority, at),
+            None if self.pass.is_none() => Err(capability_invalid()),
+            None => Ok(()),
+        };
+        if let Err(r) = step3 {
             return Err(self.abandon(r));
         }
         // 4. SEAM-05 INV-IO-19: §3.12 walking skeleton, no StagingLease body; publish in-request
@@ -905,24 +955,62 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
         }))
     }
 
-    /// The SEAM-14 0.25 `PUBLISH` re-run (D9-3 plan §21.2): steps 1, 2, 3a, 3b, 5, 6 and 7, never step 4.
+    /// The SEAM-14 0.25 `PUBLISH` re-run (D9-3 plan §21.2): steps 1, 2, 3a, 3b, 5, 6 and 7, never step 4. It consumes
+    /// the pass: a refusal is final.
     fn rerun(
         &mut self,
         session: &ExecSession,
         authority: AuthoritySource<'_>,
         at: Instant,
     ) -> Result<(), PutRefused> {
-        let invalid = || {
-            refusal(
-                PutCheck::Publication,
-                RpcStatus::CapabilityInvalid,
-                code(auz::AUZ_CAPABILITY_INVALID),
-                false,
-            )
-        };
         let Some(pass) = self.pass.take() else {
-            return Err(invalid());
+            return Err(capability_invalid());
         };
+        self.rerun_of().attempt(&pass, session, authority, at)
+    }
+
+    /// What the re-run checks of this PUT, borrowed.
+    fn rerun_of(&self) -> Rerun<'_> {
+        Rerun {
+            token: &self.token,
+            execution: self.execution,
+            ctx: &self.ctx,
+            req: &self.req,
+        }
+    }
+}
+
+/// The `AUZ_CAPABILITY_INVALID` refusal of the re-run.
+fn capability_invalid() -> PutRefused {
+    refusal(
+        PutCheck::Publication,
+        RpcStatus::CapabilityInvalid,
+        code(auz::AUZ_CAPABILITY_INVALID),
+        false,
+    )
+}
+
+/// What the SEAM-14 `PUBLISH` re-run checks of one PUT: its admitted token bytes, its execution, its kernel-minted
+/// context and its admitted request.
+#[derive(Clone, Copy)]
+struct Rerun<'a> {
+    token: &'a [u8],
+    execution: ExecutionGeneration,
+    ctx: &'a RequestContext,
+    req: &'a PutRequest,
+}
+
+impl Rerun<'_> {
+    /// One run of the re-run with `pass` borrowed (SEAM-14 owner ruling (i): once before publication, or once per
+    /// publication attempt in the D36 fold; the caller decides when the pass is consumed).
+    fn attempt(
+        &self,
+        pass: &StagePass,
+        session: &ExecSession,
+        authority: AuthoritySource<'_>,
+        at: Instant,
+    ) -> Result<(), PutRefused> {
+        let invalid = capability_invalid;
         // a torn-down session has no key, so the re-run fails step 2 before it runs (§21.7 MED-B3)
         let Some(holder) = session.holder(at) else {
             return Err(invalid());
@@ -966,8 +1054,8 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
         // policy change or a revoke after admission is seen here, and a failed read refuses with 12
         let currency = session.currency(source);
         // SEAM-14 INV-AUZ-32: verified again at publication, with the head's pass for this execution
-        capability::reverify_publish(
-            &self.token,
+        capability::reverify_publish_attempt(
+            self.token,
             pass,
             self.execution,
             &holder,
@@ -977,7 +1065,71 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
         .map(|_verified| ())
         .map_err(rerun_refusal)
     }
+}
 
+/// Builds one publication attempt's live authority from what that attempt read ([`GateFacts`]) and runs `f` over it
+/// (`None` when the facts do not make a view: a refusal with 12, as a failed view read). The bed's is
+/// `bed_authority::FoldedView`.
+pub(crate) trait AttemptAuthority: Send + Sync {
+    /// Runs `f` over the authority `facts` make.
+    ///
+    /// # Errors
+    /// `f`'s.
+    fn with(
+        &self,
+        facts: &GateFacts<'_>,
+        f: &mut dyn FnMut(AuthoritySource<'_>) -> Result<(), PutRefused>,
+    ) -> Result<(), PutRefused>;
+}
+
+/// The D36 permit-view fold's inputs: the session, the permit's instant and the attempt authority.
+pub(crate) struct Fold<'a> {
+    pub(crate) session: &'a ExecSession,
+    pub(crate) at: Instant,
+    pub(crate) authority: &'a dyn AttemptAuthority,
+}
+
+/// The SEAM-14 `PUBLISH` re-run as the publication's [`PublishGate`] (the D36 permit-view fold; SEAM-05 owner ruling
+/// (b), SEAM-14 owner ruling (i)): it runs inside every publication attempt, on that attempt's own reads at its start
+/// timestamp, before its first write, with the head's pass borrowed (a conflict never consumes it). Its refusal is kept
+/// so the PUT answers it exactly as a step-3 refusal.
+struct RerunGate<'a> {
+    rerun: Rerun<'a>,
+    pass: &'a StagePass,
+    fold: &'a Fold<'a>,
+    refused: std::sync::Mutex<Option<PutRefused>>,
+}
+
+impl core::fmt::Debug for RerunGate<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        // SEAM-14 INV-AUZ-42: the token and the pass never appear here
+        f.debug_struct("RerunGate")
+            .field("execution", &self.rerun.execution)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PublishGate for RerunGate<'_> {
+    fn admit(&self, facts: &GateFacts<'_>) -> Result<(), NvStxError> {
+        let mut run = |authority: AuthoritySource<'_>| {
+            self.rerun
+                .attempt(self.pass, self.fold.session, authority, self.fold.at)
+        };
+        match self.fold.authority.with(facts, &mut run) {
+            Ok(()) => Ok(()),
+            Err(r) => {
+                // the publication's answer carries the refusal's code; the PUT answers the kept refusal itself
+                let e = code(r.error.code());
+                if let Ok(mut slot) = self.refused.lock() {
+                    *slot = Some(r);
+                }
+                Err(e)
+            }
+        }
+    }
+}
+
+impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
     /// Steps 5, 5a and 6 of §7.2: publish once, reconcile an ambiguous outcome by `CommitId`, build `Completed`.
     /// `committed_at_ns` is for `Last-Modified` only: informational, never a decision (SEAM-06 INV-LK-31).
     pub(crate) async fn publish_prepared(
@@ -987,8 +1139,29 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
         committed_at_ns: i64,
         publisher: &impl Publish,
     ) -> PutAnswer {
+        self.publish_folded(prepared, audit, committed_at_ns, publisher, None)
+            .await
+    }
+
+    /// [`Self::publish_prepared`], with the re-run (step 3) run inside the publication transaction when `fold` is set
+    /// (a PUT only; [`Self::prepare_steps`] skipped it). The pass is consumed when the publication ends (committed,
+    /// refused or ambiguous), never by a conflict.
+    async fn publish_folded(
+        &mut self,
+        prepared: Prepared,
+        audit: px::AuditEvidence,
+        committed_at_ns: i64,
+        publisher: &impl Publish,
+        fold: Option<&Fold<'_>>,
+    ) -> PutAnswer {
         if self.outcome != Outcome::Pending {
             return PutAnswer::Ignored;
+        }
+        // a part's re-run runs in `prepare` (a part commit has no publication attempt to fold it into): a folded part
+        // would commit without it, so it is a wiring fault, refused with nothing published
+        if fold.is_some() && self.part.is_some() {
+            let r = internal(PutCheck::Order);
+            return PutAnswer::Refused(self.abandon(r));
         }
         // D9: evidence that could never make a valid Completed is refused before anything is published
         let (kind, probe) = match &self.part {
@@ -1067,6 +1240,8 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
                 staged_event_id: None,
                 // a part is not a version: no object.committed
                 committed_event_id: None,
+                // a part's re-run ran in `prepare` (the fold is a PUT's only)
+                gate: None,
             };
             let req = PartCommitRequest {
                 staged: &staged,
@@ -1091,6 +1266,26 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
                 }
             }
         };
+        // the D36 permit-view fold: step 3 runs inside every publication attempt, with the head's pass borrowed
+        let gate = match fold {
+            None => None,
+            Some(fold) => {
+                let Some(pass) = self.pass.as_ref() else {
+                    return PutAnswer::Refused(self.abandon(capability_invalid()));
+                };
+                Some(RerunGate {
+                    rerun: Rerun {
+                        token: &self.token,
+                        execution: self.execution,
+                        ctx: &self.ctx,
+                        req: &self.req,
+                    },
+                    pass,
+                    fold,
+                    refused: std::sync::Mutex::new(None),
+                })
+            }
+        };
         let req = PublishRequest {
             ctx: &self.ctx,
             put: &self.req,
@@ -1109,12 +1304,20 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
             staged_event_id,
             // WP-D1-07 task 5 slice 2: the publisher with an object.committed feed names it (`MdPublisher`)
             committed_event_id: None,
+            gate: gate.as_ref().map(|g| g as &dyn PublishGate),
         };
         // §21.3 F2: from here until the outcome is known, only committed() or fenced() reaches WorkerPut
         self.outcome = Outcome::Publishing;
         // from here metadata may reference the records (chunk staging included): the stream's segments are kept
         self.publish_began = true;
         let published = publisher.publish(&req).await;
+        // the publication ended (committed, refused or ambiguous), so the pass is consumed (SEAM-14 owner ruling (i))
+        let gate_refused = gate.and_then(|g| g.refused.into_inner().ok().flatten());
+        self.pass = None;
+        // the re-run refused inside an attempt, before any write: answered exactly as a step-3 refusal
+        if let (Err(_), Some(r)) = (&published, gate_refused) {
+            return PutAnswer::Refused(self.abandon(r));
+        }
         match published {
             Ok(o) if o.commit_id == self.commit_id && o.generation == self.req.generation => {
                 // WP-D0-11 (e): the Completed names the publication's T1 audit record (MVP §12 L854)
