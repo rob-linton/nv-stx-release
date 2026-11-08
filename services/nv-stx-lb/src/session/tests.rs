@@ -1706,3 +1706,55 @@ fn a_pooled_payload_frame_is_wiped_before_another_stream_can_reuse_its_buffer() 
     assert_eq!(q.as_ptr(), at, "B is handed A's buffer");
     assert_eq!(&q[..], &b[..], "B reads exactly its own bytes");
 }
+
+/// S6.18 (XO, after review L1): the reader's gate in its c1 shape. The session has been idle, so the reader is parked
+/// in `poll`; a REQUEST goes out (`arm`: none to one in flight, which kicks the reader), and storage answers a few ms
+/// later. The first response frame is taken by the spin's probe, not by a wake from `poll`.
+#[test]
+fn after_an_idle_gap_the_first_response_frame_is_taken_by_the_probe() {
+    let (lb, st) = pair("spin-kick");
+    let (kick, kicked) = std::os::unix::net::UnixDatagram::pair().expect("kick pair");
+    kick.set_nonblocking(true).expect("nonblocking");
+    kicked.set_nonblocking(true).expect("nonblocking");
+    let open = Arc::new(AtomicUsize::new(0));
+    let (tx, _rx) = tokio::sync::mpsc::channel::<Rx>(1);
+    let o = Arc::clone(&open);
+    let reader = std::thread::spawn(move || {
+        spin_gate(&lb, &o, &kicked, &tx, std::time::Duration::from_millis(500))
+    });
+    std::thread::sleep(std::time::Duration::from_millis(50)); // the idle gap: the reader parks
+    arm(&open, Some(&kick), 1); // the REQUEST went out
+    std::thread::sleep(std::time::Duration::from_millis(5)); // storage works
+    st.send(b"response frame").expect("send");
+    assert_eq!(reader.join().expect("reader"), Gate::Probed);
+}
+
+/// S6.18 control: with nothing in flight (no kick), the same frame wakes the parked reader through `poll`; and a
+/// second `arm` while one is already in flight sends no further kick.
+#[test]
+fn with_nothing_in_flight_the_reader_waits_in_poll_and_is_not_kicked_twice() {
+    let (lb, st) = pair("spin-nokick");
+    let (kick, kicked) = std::os::unix::net::UnixDatagram::pair().expect("kick pair");
+    kick.set_nonblocking(true).expect("nonblocking");
+    kicked.set_nonblocking(true).expect("nonblocking");
+    let open = Arc::new(AtomicUsize::new(0));
+    let (tx, _rx) = tokio::sync::mpsc::channel::<Rx>(1);
+    let o = Arc::clone(&open);
+    let reader = std::thread::spawn(move || {
+        spin_gate(&lb, &o, &kicked, &tx, std::time::Duration::from_millis(500))
+    });
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    st.send(b"unsolicited frame").expect("send");
+    assert_eq!(reader.join().expect("reader"), Gate::Polled);
+    // none -> one kicks once; one -> two does not
+    let (k2, r2) = std::os::unix::net::UnixDatagram::pair().expect("kick pair");
+    r2.set_nonblocking(true).expect("nonblocking");
+    let open = AtomicUsize::new(0);
+    arm(&open, Some(&k2), 1);
+    arm(&open, Some(&k2), 2);
+    let mut b = [0u8; 4];
+    assert!(r2.recv(&mut b).is_ok(), "one kick");
+    assert!(r2.recv(&mut b).is_err(), "no second kick");
+    arm(&open, Some(&k2), 0);
+    assert_eq!(open.load(Ordering::Relaxed), 0);
+}

@@ -391,6 +391,8 @@ struct Sock {
     /// S6.18: the streams the session task has open, which it publishes after each step ([`Sock::set_open`]). The
     /// reader spins before a blocking receive only while it is non-zero, so an idle session's reader never spins.
     open: Arc<AtomicUsize>,
+    /// S6.18: the session's end of the reader's kick pair (`Some` only when `wait_spin_us` is set).
+    kick: Option<std::os::unix::net::UnixDatagram>,
 }
 
 /// The buffers the reader receives frames into, reused across frames (D36 GET CPU, XO 7 November 2026): a 64 MiB GET
@@ -487,6 +489,15 @@ impl Sock {
         let (tx, rx) = tokio::sync::mpsc::channel(RX_QUEUE);
         let pool = Arc::new(RecvPool::new());
         let open = Arc::new(AtomicUsize::new(0));
+        // S6.18: the kick pair exists only when the spin is on at the session's start; with 0 the reader is unchanged
+        let (kick, kicked) = if nv_stx_runtime::wait_spin::wait_spin().is_zero() {
+            (None, None)
+        } else {
+            let (a, b) = std::os::unix::net::UnixDatagram::pair()?;
+            a.set_nonblocking(true)?;
+            b.set_nonblocking(true)?;
+            (Some(a), Some(b))
+        };
         let (s2, w2, p2, pool2, o2) = (
             Arc::clone(&sock),
             Arc::clone(&want),
@@ -496,7 +507,7 @@ impl Sock {
         );
         std::thread::Builder::new()
             .name("lb-storage-rx".into())
-            .spawn(move || reader(&s2, &w2, &p2, &pool2, &o2, &tx))?;
+            .spawn(move || reader(&s2, &w2, &p2, &pool2, &o2, kicked.as_ref(), &tx))?;
         Ok(Sock {
             sock,
             rx,
@@ -505,12 +516,16 @@ impl Sock {
             send_idle: SEND_IDLE,
             pool,
             open,
+            kick,
         })
     }
 
-    /// S6.18: how many streams the session has open, for the reader's spin gate.
+    /// S6.18 (XO, after review L1): the session's operations in flight, for the reader's spin gate. The step that
+    /// sends a REQUEST opens its stream, so this arms the gate right after the REQUEST goes out, and it clears when
+    /// the last response stream ends (or `run` exits, which sets 0). Going from none to some also kicks the reader:
+    /// parked since the session was idle, it wakes now, while storage works, and spins for the first response frame.
     fn set_open(&self, n: usize) {
-        self.open.store(n, Ordering::Relaxed);
+        arm(&self.open, self.kick.as_ref(), n);
     }
 
     fn inner(&self) -> &SeqpacketSocket {
@@ -590,17 +605,19 @@ fn reader(
     progress: &AtomicU64,
     pool: &RecvPool,
     open: &AtomicUsize,
+    kicked: Option<&std::os::unix::net::UnixDatagram>,
     tx: &tokio::sync::mpsc::Sender<Rx>,
 ) {
     let mut discarded = 0usize;
     loop {
         let bound = want.load(Ordering::Relaxed).max(1);
-        // S6.18: with `wait_spin_us` set and a stream open, the next packet is probed for (MSG_DONTWAIT) for that long
-        // before the blocking receive below; it usually arrives within it (storage's next window). 0, the default,
-        // probes nothing. Whatever the probe finds, the receive below is the one that takes the packet.
-        let spin = nv_stx_runtime::wait_spin::wait_spin();
-        if !spin.is_zero() && open.load(Ordering::Relaxed) > 0 {
-            nv_stx_runtime::wait_spin::spin_until(spin, || packet_waiting(sock));
+        // S6.18: with `wait_spin_us` set, the reader spins for the next packet while an operation is in flight and
+        // otherwise parks where the session task's kick can wake it; 0, the default, has no kick pair and goes
+        // straight to the blocking receive below. Whatever the gate finds, that receive takes the packet.
+        if let Some(k) = kicked
+            && spin_gate(sock, open, k, tx, nv_stx_runtime::wait_spin::wait_spin()) == Gate::Stop
+        {
+            break;
         }
         // The packet's own length first (MSG_PEEK | MSG_TRUNC consumes nothing), so it is received into a buffer that
         // takes it, and that buffer is handed over whole: no copy of the frame, and none kept here (a HELLO_ACK
@@ -627,6 +644,82 @@ fn reader(
             }
         }
     }
+}
+
+/// What the reader does after the S6.18 gate.
+#[derive(Debug, PartialEq, Eq)]
+enum Gate {
+    /// Go to the blocking receive: the spin's probe found a packet (or EOF or an error) waiting.
+    Probed,
+    /// Go to the blocking receive: `poll` woke on the socket, or the wait failed.
+    Polled,
+    /// The session has gone while the reader was parked.
+    Stop,
+}
+
+/// S6.18 (XO, after review L1): spins for the next packet while an operation is in flight
+/// ([`Sock::set_open`]), and parks in `poll` on the socket and the kick otherwise. A kick (a REQUEST just went out)
+/// wakes the parked reader so that it spins for the first response frame instead of sleeping until it lands. A
+/// spin that runs out parks again, so a slow answer costs one window, never a busy loop.
+fn spin_gate(
+    sock: &SeqpacketSocket,
+    open: &AtomicUsize,
+    kick: &std::os::unix::net::UnixDatagram,
+    tx: &tokio::sync::mpsc::Sender<Rx>,
+    spin: std::time::Duration,
+) -> Gate {
+    use rustix::event::{PollFd, PollFlags, Timespec};
+    loop {
+        if open.load(Ordering::Acquire) > 0
+            && nv_stx_runtime::wait_spin::spin_until(spin, || packet_waiting(sock))
+        {
+            return Gate::Probed;
+        }
+        let t = Timespec {
+            tv_sec: i64::try_from(READ_SLICE.as_secs()).unwrap_or(1),
+            tv_nsec: 0,
+        };
+        let mut fds = [
+            PollFd::new(sock, PollFlags::IN),
+            PollFd::new(kick, PollFlags::IN),
+        ];
+        match rustix::event::poll(&mut fds, Some(&t)) {
+            Ok(0) | Err(rustix::io::Errno::INTR) => {
+                if tx.is_closed() {
+                    return Gate::Stop;
+                }
+            }
+            Ok(_) => {
+                let [s, k] = &fds;
+                let (packet, kicked) = (!s.revents().is_empty(), !k.revents().is_empty());
+                if kicked {
+                    drain_kick(kick);
+                }
+                if packet {
+                    return Gate::Polled;
+                }
+            }
+            Err(_) => return Gate::Polled,
+        }
+    }
+}
+
+/// S6.18: publishes the operations in flight and kicks a parked reader on none-to-some ([`Sock::set_open`]).
+fn arm(open: &AtomicUsize, kick: Option<&std::os::unix::net::UnixDatagram>, n: usize) {
+    let before = open.swap(n, Ordering::Release);
+    if before == 0
+        && n > 0
+        && let Some(k) = kick
+    {
+        // non-blocking; a full kick queue already holds a wake-up
+        let _ = k.send(&[1]);
+    }
+}
+
+/// Empties the kick queue (non-blocking).
+fn drain_kick(kick: &std::os::unix::net::UnixDatagram) {
+    let mut b = [0u8; 16];
+    while matches!(kick.recv(&mut b), Ok(n) if n > 0) {}
 }
 
 /// S6.18: whether the blocking receive would return at once: a packet, EOF or an error is waiting (`MSG_PEEK |

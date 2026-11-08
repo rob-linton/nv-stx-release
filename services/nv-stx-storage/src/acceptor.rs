@@ -1233,13 +1233,20 @@ impl Conn {
             // judges the peer silent: a PONG among them answers the outstanding PING (SEAM-08 §3.6 rule 10)
             let mut waiting = matches!(poll_in(self.sock.as_fd(), 0), Ok(true));
             if !waiting {
-                // S6.18: with `wait_spin_us` set, the socket is probed for that long before this thread blocks in
-                // poll (0, the default, probes nothing). Only the socket is probed: a wake that arrives meanwhile is
-                // seen at the next turn, at most one window late.
+                // S6.18: with `wait_spin_us` set, the socket and the wake are probed for that long before this thread
+                // blocks in poll (0, the default, probes nothing). The spin ends on either (review M1: a META answer
+                // that finishes meanwhile is sent at once), but `waiting` comes from the socket alone, so a wake by
+                // itself never leads into the blocking `recv`: the loop's next turn returns it.
                 let spin = nv_stx_runtime::wait_spin::wait_spin();
-                waiting = nv_stx_runtime::wait_spin::spin_until(spin, || {
+                if nv_stx_runtime::wait_spin::spin_until(spin, || {
                     matches!(poll_in(self.sock.as_fd(), 0), Ok(true))
-                });
+                        || wake.is_some_and(|w| matches!(poll_in(w, 0), Ok(true)))
+                }) {
+                    waiting = matches!(poll_in(self.sock.as_fd(), 0), Ok(true));
+                    if !waiting {
+                        continue;
+                    }
+                }
             }
             let since = self.reading_since.get().unwrap_or_else(Instant::now);
             self.reading_since.set(Some(since));

@@ -101,8 +101,8 @@ tracing = { workspace = true }
 rustls = { workspace = true, optional = true }
 # WP-D0-16 P5-3d-2: rustix `time` for the S3 front end's `BoottimeClock` (`clock_gettime(CLOCK_BOOTTIME)`, the clock
 # SEAM-06 `MonotonicClock` names); rustix is optional and only `bed-file-identity` enables it, so the feature is
-# bed-only too
-rustix = { workspace = true, optional = true, features = ["fs", "process", "net", "time"] }
+# bed-only too. S6.18: `event` for the storage reader's `poll` on its socket and kick (wait_spin_us set only)
+rustix = { workspace = true, optional = true, features = ["fs", "process", "net", "time", "event"] }
 # WP-D0-16 P5-3c-2, `bed-file-identity` only: the storage session (SEAM-08 §3.6 over SEAM-09's SEQPACKET helper). tokio
 # is the only async runtime (SEAM-01 §3.13; already in the graph through nv-stx-runtime): `rt` for the blocking pool
 # (connect, send), `sync` for the reader thread's channel, `time` for the start budget and the liveness tick, `macros`

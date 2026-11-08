@@ -639,6 +639,8 @@ async fn run(
                     let goaway = r.conn.session.start_drain(GoAwayReason::Drain, now);
                     let _ = r.conn.run_actions(goaway).await;
                 }
+                // S6.18: nothing is in flight once the task stops (review L2)
+                r.conn.sock.set_open(0);
                 return Held::Stopped;
             }
             Wake::Command(None) => {
@@ -670,6 +672,7 @@ async fn run(
         r.conn.sock.set_open(routes.len());
         if let Err(e) = step {
             // every route is dropped with the task: each open stream's caller sees Ending::Lost
+            r.conn.sock.set_open(0);
             return Held::Lost(e);
         }
     }
