@@ -23,12 +23,13 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use nv_stx_cp_019_tikv_metadata::bed_source::{
-    BindingSeed, BindingSeedOutcome, BucketSeed, BucketSeedOutcome, NamespaceStripes,
-    PolicyStripes, seed_binding_in, seed_bucket_in, seed_credential_in,
+    BindingChange, BindingChangeOutcome, BindingSeed, BindingSeedOutcome, BucketSeed,
+    BucketSeedOutcome, NamespaceStripes, PolicyStripes, change_binding_in, seed_binding_in,
+    seed_bucket_in, seed_credential_in,
 };
 use nv_stx_metadata::authority::{NamespaceKey, PluginBindingKey};
 use nv_stx_metadata::records::plugin_binding::{
-    BindingSetHead, DesiredState, EffectiveState, HookMode, PluginBinding,
+    BindingSetHead, DesiredState, DisableMode, EffectiveState, HookMode, PluginBinding,
 };
 use nv_stx_types::NamespaceScope;
 use nv_stx_types::id::{
@@ -103,7 +104,7 @@ impl Recording {
 }
 
 impl seed::BindingWriter for Recording {
-    fn write(&self, _a: &seed::Args, s: &BindingSeed) -> Result<BindingSeedOutcome, String> {
+    fn create(&self, _a: &seed::Args, s: &BindingSeed) -> Result<BindingSeedOutcome, String> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         self.seeds.lock().unwrap().push(s.clone());
         let mut store = self.store.lock().unwrap();
@@ -111,6 +112,24 @@ impl seed::BindingWriter for Recording {
         let out = block_on(seed_binding_in(&mut t, s))
             .map_err(|e| format!("the store refused: {:?}", e.code()))?;
         if out == BindingSeedOutcome::Written {
+            t.commit();
+        }
+        Ok(out)
+    }
+    fn change(
+        &self,
+        a: &seed::Args,
+        binding: BindingId,
+        change: BindingChange,
+    ) -> Result<BindingChangeOutcome, String> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let mut store = self.store.lock().unwrap();
+        let mut t = MemTxn::new(&mut store);
+        let out = block_on(change_binding_in(
+            &mut t, &a.scope, a.bucket, binding, change,
+        ))
+        .map_err(|e| format!("the store refused: {:?}", e.code()))?;
+        if matches!(out, BindingChangeOutcome::Changed { .. }) {
             t.commit();
         }
         Ok(out)
@@ -330,4 +349,157 @@ fn an_optional_put_admit_only_binding_is_written_as_asked() {
         rec.seeds.lock().unwrap()[0].binding.to_text(),
         r["binding"].as_str().unwrap()
     );
+}
+
+/// The stored row of `binding` at `generation`, `None` when absent.
+fn row_at(store: &Stored, binding: &str, generation: u64) -> Option<PluginBinding> {
+    let id: BindingId = binding.parse().unwrap();
+    let k = PluginBindingKey::binding(bucket(), id, generation)
+        .unwrap()
+        .encode_in(&scope())
+        .unwrap();
+    store.get(&k).map(|v| decode(&k, v))
+}
+
+fn head_generation(store: &Stored) -> u64 {
+    let k = PluginBindingKey::head(bucket())
+        .encode_in(&scope())
+        .unwrap();
+    decode::<BindingSetHead>(&k, &store[&k]).binding_set_generation
+}
+
+/// `verb` with the common flags of a valid run (no `--release-digest`) and `extra`.
+fn verb_args(i: &Inputs, verb: &str, extra: &[(&str, &str)]) -> Vec<OsString> {
+    let mut a = vec![OsString::from(verb)];
+    a.extend(argv(i, &[&[("--release-digest", "-")], extra].concat()));
+    a
+}
+
+#[test]
+fn disable_and_enable_replace_the_binding_s_row_and_advance_the_head() {
+    let rec = Recording::seeded();
+    let i = inputs("change", "dev-t1");
+    let (code, out, err) = run_with(argv(&i, &[]), &rec);
+    assert_eq!(code, seed::EXIT_WRITTEN, "{err}");
+    let id = report(&out)["binding"].as_str().unwrap().to_string();
+    let created = rec.snapshot();
+    let first = row_at(&created, &id, 1).unwrap();
+    let change = |verb: &str, extra: &[(&str, &str)]| {
+        let b = [("--binding", id.as_str())];
+        run_with(verb_args(&i, verb, &[&b[..], extra].concat()), &rec)
+    };
+    // disable (drain by default): generation 2 replaces generation 1, and the head moves to 2
+    let (code, out, err) = change("disable", &[]);
+    assert_eq!(code, seed::EXIT_WRITTEN, "{err}");
+    let r = report(&out);
+    assert_eq!(r["changed"], true);
+    assert_eq!(r["binding_generation"], 2);
+    assert_eq!(r["binding_set_generation"], 2);
+    let s = rec.snapshot();
+    assert_eq!(s.len(), created.len(), "one live row per binding");
+    assert!(
+        row_at(&s, &id, 1).is_none(),
+        "the old generation is still stored"
+    );
+    let b = row_at(&s, &id, 2).unwrap();
+    assert_eq!(b.desired_state, DesiredState::Disabled as i32);
+    assert_eq!(b.disable_mode, DisableMode::Drain as i32);
+    assert_eq!(b.effective().unwrap(), EffectiveState::Disabled);
+    // everything but the state and the generation is carried over
+    assert_eq!(b.subscriptions, first.subscriptions);
+    assert_eq!(b.release().unwrap(), first.release().unwrap());
+    assert_eq!(b.installation_id, first.installation_id);
+    assert_eq!(head_generation(&s), 2);
+    // the same disable again: unchanged, nothing written
+    let (code, out, err) = change("disable", &[("--disable-mode", "drain")]);
+    assert_eq!(code, seed::EXIT_WRITTEN, "{err}");
+    assert_eq!(report(&out)["changed"], false);
+    assert_eq!(rec.snapshot(), s, "an unchanged run wrote");
+    // another disable mode is a change
+    let (code, _, err) = change("disable", &[("--disable-mode", "cancel")]);
+    assert_eq!(code, seed::EXIT_WRITTEN, "{err}");
+    let b = row_at(&rec.snapshot(), &id, 3).unwrap();
+    assert_eq!(b.disable_mode, DisableMode::Cancel as i32);
+    // enable: generation 4, Active, no disable mode, head 4
+    let (code, out, err) = change("enable", &[]);
+    assert_eq!(code, seed::EXIT_WRITTEN, "{err}");
+    assert_eq!(report(&out)["binding_generation"], 4);
+    let s = rec.snapshot();
+    let b = row_at(&s, &id, 4).unwrap();
+    assert_eq!(b.desired_state, DesiredState::Enabled as i32);
+    assert_eq!(b.disable_mode, 0);
+    assert_eq!(b.effective().unwrap(), EffectiveState::Active);
+    assert!(b.subscription(1).unwrap().required);
+    assert_eq!(head_generation(&s), 4);
+    assert_eq!(s.len(), created.len());
+}
+
+#[test]
+fn a_change_of_an_unknown_binding_or_an_unbound_bucket_writes_nothing() {
+    let rec = Recording::seeded();
+    let i = inputs("unknown", "dev-t1");
+    let stranger = BindingId::from_bytes([0x9A; 16]).unwrap().to_text();
+    let b = [("--binding", stranger.as_str())];
+    // DENY: the bucket has never been bound
+    let before = rec.snapshot();
+    let (code, out, err) = run_with(verb_args(&i, "disable", &b), &rec);
+    assert_eq!(code, seed::EXIT_REFUSED, "{err}");
+    assert!(err.contains("no such binding"), "{err}");
+    assert!(out.is_empty());
+    assert_eq!(rec.snapshot(), before);
+    // DENY: a bound bucket, another binding
+    let (code, _, err) = run_with(argv(&i, &[]), &rec);
+    assert_eq!(code, seed::EXIT_WRITTEN, "{err}");
+    let bound = rec.snapshot();
+    let (code, _, err) = run_with(verb_args(&i, "enable", &b), &rec);
+    assert_eq!(code, seed::EXIT_REFUSED, "{err}");
+    assert!(err.contains("no such binding"), "{err}");
+    assert_eq!(rec.snapshot(), bound);
+}
+
+#[test]
+fn a_flag_of_another_verb_is_a_usage_error() {
+    let rec = Recording::seeded();
+    let i = inputs("verbs", "dev-t1");
+    let id = BindingId::from_bytes([0x9B; 16]).unwrap().to_text();
+    let id = id.as_str();
+    for (verb, extra) in [
+        // enable and disable need --binding and take no create flag
+        ("enable", vec![]),
+        ("disable", vec![("--binding", id), ("--hooks", "put.admit")]),
+        (
+            "enable",
+            vec![("--binding", id), ("--disable-mode", "drain")],
+        ),
+        (
+            "disable",
+            vec![("--binding", id), ("--disable-mode", "pause")],
+        ),
+    ] {
+        let (code, out, err) = run_with(verb_args(&i, verb, &extra), &rec);
+        assert_eq!(code, seed::EXIT_USAGE, "{verb} {extra:?}: {err}");
+        assert!(out.is_empty());
+    }
+    // create takes no --binding or --disable-mode, with or without the verb
+    let (code, _, err) = run_with(argv(&i, &[("--binding", id)]), &rec);
+    assert_eq!(code, seed::EXIT_USAGE, "{err}");
+    let mut a = vec![OsString::from("create")];
+    a.extend(argv(&i, &[("--disable-mode", "drain")]));
+    let (code, _, err) = run_with(a, &rec);
+    assert_eq!(code, seed::EXIT_USAGE, "{err}");
+    // enable with a create flag
+    let mut a = vec![OsString::from("enable")];
+    a.extend(argv(&i, &[("--binding", id)]));
+    let (code, _, err) = run_with(a, &rec);
+    assert_eq!(
+        code,
+        seed::EXIT_USAGE,
+        "--release-digest given to enable: {err}"
+    );
+    assert_eq!(rec.calls(), 0, "a usage error reached the writer");
+    // PRESERVE: the explicit create verb is the default's run
+    let mut a = vec![OsString::from("create")];
+    a.extend(argv(&i, &[]));
+    let (code, _, err) = run_with(a, &rec);
+    assert_eq!(code, seed::EXIT_WRITTEN, "{err}");
 }

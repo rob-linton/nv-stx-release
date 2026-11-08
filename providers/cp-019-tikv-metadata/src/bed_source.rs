@@ -1512,6 +1512,257 @@ pub async fn seed_binding(
     }
 }
 
+/// [`SeedTxn`] with the overwrite, delete and bounded range read a binding change needs (bed tooling only, like
+/// [`SeedTxn`]: TiKV's optimistic transaction, or the tests' in-memory double).
+pub trait BindingChangeTxn: SeedTxn {
+    /// Writes `value` at `key`, over any stored value.
+    ///
+    /// # Errors
+    /// The store's failure class.
+    fn put(&mut self, key: Vec<u8>, value: Vec<u8>) -> impl Future<Output = Result<(), MdError>>;
+    /// Deletes `key`.
+    ///
+    /// # Errors
+    /// The store's failure class.
+    fn delete(&mut self, key: Vec<u8>) -> impl Future<Output = Result<(), MdError>>;
+    /// At most `limit` rows of `[start, end)` in key order, read in this transaction.
+    ///
+    /// # Errors
+    /// The store's failure class (never a short answer).
+    fn scan(
+        &mut self,
+        start: Vec<u8>,
+        end: Vec<u8>,
+        limit: u32,
+    ) -> impl Future<Output = Result<Vec<Row>, MdError>>;
+}
+
+impl BindingChangeTxn for tikv_client::Transaction {
+    async fn put(&mut self, key: Vec<u8>, value: Vec<u8>) -> Result<(), MdError> {
+        tikv_client::Transaction::put(self, key, value)
+            .await
+            .map_err(|e| crate::authority::map_client_error(&e, None))
+    }
+    async fn delete(&mut self, key: Vec<u8>) -> Result<(), MdError> {
+        tikv_client::Transaction::delete(self, key)
+            .await
+            .map_err(|e| crate::authority::map_client_error(&e, None))
+    }
+    async fn scan(
+        &mut self,
+        start: Vec<u8>,
+        end: Vec<u8>,
+        limit: u32,
+    ) -> Result<Vec<Row>, MdError> {
+        let pairs = tikv_client::Transaction::scan(self, start..end, limit)
+            .await
+            .map_err(|e| crate::authority::map_client_error(&e, None))?;
+        Ok(pairs
+            .map(|p| {
+                let (k, v): (tikv_client::Key, tikv_client::Value) = p.into();
+                (Vec::<u8>::from(k), v)
+            })
+            .collect())
+    }
+}
+
+/// A change of one binding's desired state (SEAM-16 §3.7.3). On a bed nothing runs under a binding between two tool
+/// runs, so the effective state follows at once: `Enable` is `Active`, `Disable` is `Disabled` (a product writer moves
+/// through `Pending`, `Draining` or `Cancelling` instead).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BindingChange {
+    Enable,
+    /// With its SEAM-16 disable mode (`Drain` or `Cancel`).
+    Disable(nv_stx_metadata::records::plugin_binding::DisableMode),
+}
+
+/// What a binding change did. Only `Changed` wrote anything.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BindingChangeOutcome {
+    /// The binding's next generation replaced its current row, and the bucket's head row advanced.
+    Changed {
+        generation: u64,
+        binding_set_generation: u64,
+    },
+    /// The binding already had that desired state (and disable mode); nothing was written.
+    Unchanged { generation: u64 },
+    /// The bucket has no such binding (or has never been bound); nothing was written.
+    BindingAbsent,
+    /// The namespace has no such bucket; nothing was written.
+    BucketAbsent,
+}
+
+/// The next generation of `current` under `change`, or `None` when `current` already is that state.
+fn next_binding(
+    current: &nv_stx_metadata::records::plugin_binding::PluginBinding,
+    change: BindingChange,
+) -> Result<Option<nv_stx_metadata::records::plugin_binding::PluginBinding>, MdError> {
+    use nv_stx_metadata::records::plugin_binding::{DesiredState, EffectiveState};
+    let (desired, mode, effective) = match change {
+        BindingChange::Enable => (DesiredState::Enabled, 0, EffectiveState::Active),
+        BindingChange::Disable(m) => (DesiredState::Disabled, m as i32, EffectiveState::Disabled),
+    };
+    if current.desired_state == desired as i32 && current.disable_mode == mode {
+        return Ok(None);
+    }
+    let generation = current.generation.checked_add(1).ok_or_else(|| {
+        MdError::from(MdCodecError::ValueMalformed("binding generation overflows"))
+    })?;
+    Ok(Some(
+        nv_stx_metadata::records::plugin_binding::PluginBinding {
+            generation,
+            desired_state: desired as i32,
+            disable_mode: mode,
+            effective_state: effective as i32,
+            reason: 0,
+            ..current.clone()
+        },
+    ))
+}
+
+/// [`change_binding`]'s reads and writes in `txn`; the caller commits only a `Changed` outcome.
+///
+/// The change keeps one live row per binding: it inserts the next generation, deletes the current one and advances
+/// the bucket's head row (R23), all checked by CP-019's write-set rule first. A reader of the bucket therefore never
+/// sees two generations of one binding.
+///
+/// # Errors
+/// As [`change_binding`].
+pub async fn change_binding_in<T: BindingChangeTxn>(
+    txn: &mut T,
+    scope: &NamespaceScope,
+    bucket: BucketId,
+    binding: nv_stx_types::id::BindingId,
+    change: BindingChange,
+) -> Result<BindingChangeOutcome, MdError> {
+    use crate::authority::{BindingWrite, check_plugin_binding_coupling};
+    use nv_stx_metadata::authority::{PluginBindingKey, Record};
+    use nv_stx_metadata::records::plugin_binding::{BindingSetHead, DisableMode, PluginBinding};
+    if matches!(change, BindingChange::Disable(DisableMode::Unspecified)) {
+        return Err(MdCodecError::ValueMalformed("a disable names its mode").into());
+    }
+    let rk = BucketRecordKey { bucket }.encode_in(scope)?;
+    // SEAM-03 INV-MD-03: only a bucket of this namespace is changed; the record passes the §3.5 owner check
+    match txn.get(&rk).await? {
+        None => return Ok(BindingChangeOutcome::BucketAbsent),
+        Some(v) => {
+            crate::authority::decode_record::<BucketRecord>(&rk, &v)?;
+        }
+    }
+    // the binding's rows: generations sort newest first (inv_u64), the newest at the generation-u64::MAX key
+    let start = PluginBindingKey::binding(bucket, binding, u64::MAX)?.encode_in(scope)?;
+    let mut end = PluginBindingKey::binding(bucket, binding, 1)?.encode_in(scope)?;
+    end.push(0);
+    let rows = txn.scan(start, end, 2).await?;
+    let hk = PluginBindingKey::head(bucket).encode_in(scope)?;
+    let head = match txn.get(&hk).await? {
+        Some(v) => Some(crate::authority::decode_record::<BindingSetHead>(&hk, &v)?.record),
+        None => None,
+    };
+    let (ck, current) = match (rows.as_slice(), head.as_ref()) {
+        ([], _) => return Ok(BindingChangeOutcome::BindingAbsent),
+        // SEAM-03 INV-MD-38: R23, a binding under a bucket with no head row is malformed, never unbound
+        (_, None) => {
+            return Err(
+                MdCodecError::ValueMalformed("a binding under a bucket with no head row").into(),
+            );
+        }
+        ([(k, v)], Some(_)) => (
+            k.clone(),
+            crate::authority::decode_record::<PluginBinding>(k, v)?.record,
+        ),
+        // SEAM-03 INV-MD-38: this writer keeps one live row per binding; two are refused, never guessed between
+        _ => {
+            return Err(MdCodecError::ValueMalformed(
+                "a binding has more than one live generation",
+            )
+            .into());
+        }
+    };
+    let Some(next) = next_binding(&current, change)? else {
+        return Ok(BindingChangeOutcome::Unchanged {
+            generation: current.generation,
+        });
+    };
+    let set_generation = head
+        .map(|h| h.binding_set_generation)
+        .unwrap_or_default()
+        .checked_add(1)
+        .ok_or_else(|| {
+            MdError::from(MdCodecError::ValueMalformed(
+                "binding_set_generation overflows",
+            ))
+        })?;
+    let new_head = BindingSetHead {
+        binding_set_generation: set_generation,
+    };
+    let nk = PluginBindingKey::binding(bucket, binding, next.generation)?.encode_in(scope)?;
+    let (mut nb, mut hb) = (Vec::new(), Vec::new());
+    next.encode_body(&mut nb)?;
+    new_head.encode_body(&mut hb)?;
+    // SEAM-03 INV-MD-38: R22/R23, the binding change is written only with its bucket's head row
+    check_plugin_binding_coupling([
+        BindingWrite {
+            key: &nk,
+            put: Some((PluginBinding::SCHEMA_ID, PluginBinding::SCHEMA_VERSION, &nb)),
+        },
+        BindingWrite {
+            key: &ck,
+            put: None,
+        },
+        BindingWrite {
+            key: &hk,
+            put: Some((
+                BindingSetHead::SCHEMA_ID,
+                BindingSetHead::SCHEMA_VERSION,
+                &hb,
+            )),
+        },
+    ])?;
+    let nv = crate::record_value::encode_owned(scope, &nk, &next)?;
+    let hv = crate::record_value::encode_owned(scope, &hk, &new_head)?;
+    txn.insert(nk, nv).await?;
+    txn.delete(ck).await?;
+    txn.put(hk, hv).await?;
+    Ok(BindingChangeOutcome::Changed {
+        generation: next.generation,
+        binding_set_generation: set_generation,
+    })
+}
+
+/// Changes one binding's desired state in one TiKV transaction (bed tooling only, like [`seed_binding`]). Two
+/// concurrent changes of a bucket both write its head row, so one of them fails at commit and writes nothing.
+///
+/// # Errors
+/// The codecs' refusals, `MD_VALUE_MALFORMED` from the R22/R23 checks or for malformed stored state (a binding without
+/// a head row, two live generations of one binding), or the store's failure class; nothing is written.
+pub async fn change_binding(
+    client: &tikv_client::TransactionClient,
+    scope: &NamespaceScope,
+    bucket: BucketId,
+    binding: nv_stx_types::id::BindingId,
+    change: BindingChange,
+) -> Result<BindingChangeOutcome, MdError> {
+    use crate::authority::map_client_error;
+    let mut txn = client
+        .begin_optimistic()
+        .await
+        .map_err(|e| map_client_error(&e, None))?;
+    match change_binding_in(&mut txn, scope, bucket, binding, change).await {
+        Ok(out @ BindingChangeOutcome::Changed { .. }) => match txn.commit().await {
+            Ok(_) => Ok(out),
+            Err(e) => {
+                let _ = txn.rollback().await;
+                Err(map_client_error(&e, None))
+            }
+        },
+        other => {
+            let _ = txn.rollback().await;
+            other
+        }
+    }
+}
+
 fn ring_state(s: &str) -> Result<RingKeyState, BedSourceError> {
     match s {
         "active" => Ok(RingKeyState::Active),

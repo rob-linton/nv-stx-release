@@ -1,25 +1,33 @@
 //! The bed binding seed's logic (WP-D1-07 task 3 (2b); SEAM-03 §3.6.11 R22/R23, OD-MD-29). Bed tooling only: an
 //! example built with the `bed-config-source` feature, never packaged (SEAM-01 INV-WS-50).
 //!
+//! Three verbs, the first argument (`create` when absent):
+//! - `create` writes a bucket's first binding (generation 1, `Enabled`, `Active`) and the bucket's head row.
+//! - `enable` and `disable` change one binding's desired state (`--binding`; `disable` takes `--disable-mode drain`
+//!   (default) or `cancel`). The binding's next generation replaces its current row and the bucket's head row
+//!   advances (`bed_source::change_binding`); a binding already in that state is reported unchanged and nothing is
+//!   written. On a bed the effective state follows at once (`Active`, `Disabled`).
+//!
 //! In order, and stopping at the first refusal (the order of `bed-seed-bucket`):
 //! 1. **Arguments.** Every flag takes a value. `--tenant`, `--namespace` and `--bucket` are the text IDs of
-//!    `bed-seed-bucket`'s JSON line. `--release-digest` is the release the binding pins, written as the storage
-//!    `[dev_gate]` `release_digest` is (64 lower-case hex digits, not all zero), so a bed gate and its binding name one
-//!    release. `--hooks` lists the subscribed hooks, from `put.admit` (sync, `--deadline-ms`, required unless
-//!    `--gate optional`) and `object.committed` (async); default both. `--schema-digest` (64 hex) defaults to all
-//!    zero: a bed release has no settings schema.
+//!    `bed-seed-bucket`'s JSON line, `--binding` that of `create`'s. `create` only: `--release-digest` is the release
+//!    the binding pins, written as the storage `[dev_gate]` `release_digest` is (64 lower-case hex digits, not all
+//!    zero), so a bed gate and its binding name one release; `--hooks` lists the subscribed hooks, from `put.admit`
+//!    (sync, `--deadline-ms`, required unless `--gate optional`) and `object.committed` (async), default both;
+//!    `--schema-digest` (64 hex) defaults to all zero (a bed release has no settings schema). A flag of another verb
+//!    is a usage error.
 //! 2. **Trust-domain gate, before any connection.** The meta-plane client chain (`--cert`) must verify to `--ca`
 //!    (SEAM-13 `VerifiedLeaf`), and its SAN URI 1 must name a `dev-*` domain. `--trust-domain`, if given, must equal
 //!    the verified domain; it is a second check, never the gate.
 //! 3. **Private files.** `--key`, the meta-plane TLS key, must be 0600 or tighter, owned by this uid and not a symlink
 //!    (the same known limit as `bed-seed-bucket`: the TiKV client reopens the key by path).
-//! 4. **Records.** The tool draws the binding and installation IDs from the OS random source.
-//! 5. **TiKV.** One transaction (`bed_source::seed_binding`): the bucket must be a bucket of the namespace, and must
-//!    never have been bound (no head row); otherwise nothing is written. It inserts the binding at generation 1 and
-//!    the bucket's head row at binding-set generation 1, both checked by CP-019's R22/R23 write-set rule first.
-//! 6. **Report.** It prints one JSON line of IDs.
+//! 4. **Records.** `create` draws the binding and installation IDs from the OS random source.
+//! 5. **TiKV.** One transaction. The bucket must be a bucket of the namespace. `create` needs a never-bound bucket (no
+//!    head row); `enable`/`disable` need the binding. Otherwise nothing is written. Every write set passes CP-019's
+//!    R22/R23 write-set rule first.
+//! 6. **Report.** It prints one JSON line of IDs and generations.
 //!
-//! Exit codes: 0 written, 1 refused, 2 usage.
+//! Exit codes: 0 written (or unchanged), 1 refused, 2 usage.
 
 use std::ffi::OsString;
 use std::io::Write;
@@ -28,13 +36,16 @@ use std::time::Duration;
 
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use nv_stx_cp_019_tikv_metadata::bed_source::{
-    BindingSeed, BindingSeedOutcome, DevTrustDomain, read_private_file, seed_binding,
+    BindingChange, BindingChangeOutcome, BindingSeed, BindingSeedOutcome, DevTrustDomain,
+    change_binding, read_private_file, seed_binding,
 };
 use nv_stx_cp_019_tikv_metadata::client::{
     MetaCaBundle, MetaLink, MetaTls, install_crypto_provider, link_config,
 };
 use nv_stx_identity::names::{LeafUsage, VerifiedLeaf};
-use nv_stx_metadata::records::plugin_binding::{HookMode, MAX_DEADLINE_MS, Subscription};
+use nv_stx_metadata::records::plugin_binding::{
+    DisableMode, HookMode, MAX_DEADLINE_MS, Subscription,
+};
 use nv_stx_types::NamespaceScope;
 use nv_stx_types::id::{BindingId, BucketId, InstallationId, NamespaceId, TenantId};
 use rustls::pki_types::pem::PemObject;
@@ -54,13 +65,26 @@ pub(crate) const FLAGS: &[&str] = &[
     "--hooks",
     "--gate",
     "--deadline-ms",
+    "--binding",
+    "--disable-mode",
     "--trust-domain",
     "--meta-link",
 ];
 
-pub(crate) const USAGE: &str = "usage: bed-seed-binding --pd <host:port> --ca <pem> --cert <pem> --key <0600 pem> \
---tenant <tn_…> --namespace <ns_…> --bucket <bk_…> --release-digest <64 hex> [--schema-digest <64 hex>] \
-[--hooks put.admit,object.committed] [--gate required|optional] [--deadline-ms <1..=30000, default 5000>] \
+/// The flags only `create` takes.
+const CREATE_FLAGS: &[&str] = &[
+    "--release-digest",
+    "--schema-digest",
+    "--hooks",
+    "--gate",
+    "--deadline-ms",
+];
+
+pub(crate) const USAGE: &str = "usage: bed-seed-binding [create] <common> --release-digest <64 hex> \
+[--schema-digest <64 hex>] [--hooks put.admit,object.committed] [--gate required|optional] \
+[--deadline-ms <1..=30000, default 5000>]\n       bed-seed-binding enable <common> --binding <bd_…>\n       \
+bed-seed-binding disable <common> --binding <bd_…> [--disable-mode drain|cancel]\n  <common>: --pd <host:port> \
+--ca <pem> --cert <pem> --key <0600 pem> --tenant <tn_…> --namespace <ns_…> --bucket <bk_…> \
 [--trust-domain <dev-…>] [--meta-link mtls|loopback-plaintext]";
 
 pub(crate) const EXIT_WRITTEN: i32 = 0;
@@ -77,9 +101,25 @@ const OBJECT_COMMITTED: u32 = 8;
 /// The largest TLS key file read (a PEM private key is well under 1 KiB).
 const MAX_KEY_FILE: usize = 16 * 1024;
 
-/// How long the TiKV connection and write may take. A timeout during the commit can leave the binding stored; a
-/// re-run then reports the bucket as already bound.
+/// How long the TiKV connection and write may take. A timeout during the commit can leave the change stored; a re-run
+/// then reports the bucket as bound, or the binding as unchanged.
 const STORE_LIMIT: Duration = Duration::from_secs(30);
+
+/// What the run does.
+pub(crate) enum Op {
+    /// A bucket's first binding.
+    Create {
+        release_digest: [u8; 32],
+        schema_digest: [u8; 32],
+        /// In strictly increasing hook order (R22).
+        subscriptions: Vec<Subscription>,
+    },
+    /// One binding's desired state.
+    Change {
+        binding: BindingId,
+        change: BindingChange,
+    },
+}
 
 /// The parsed arguments.
 pub(crate) struct Args {
@@ -89,10 +129,7 @@ pub(crate) struct Args {
     pub(crate) key: PathBuf,
     pub(crate) scope: NamespaceScope,
     pub(crate) bucket: BucketId,
-    pub(crate) release_digest: [u8; 32],
-    pub(crate) schema_digest: [u8; 32],
-    /// In strictly increasing hook order (R22).
-    pub(crate) subscriptions: Vec<Subscription>,
+    pub(crate) op: Op,
     pub(crate) trust_domain: Option<String>,
     /// `--meta-link` (`mtls` when absent): how the write reaches PD/TiKV. The trust-domain gate runs either way.
     pub(crate) meta_link: Option<String>,
@@ -155,36 +192,14 @@ fn subscriptions(
     Ok(v)
 }
 
-/// Parses the command line (without the program name).
-///
-/// # Errors
-/// A usage message naming the flag, never a value.
-pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Args, String> {
-    let mut it = args.into_iter();
-    let mut seen: Vec<(&'static str, String)> = Vec::new();
-    while let Some(flag) = it.next() {
-        let flag = flag
-            .into_string()
-            .map_err(|_| "a flag is not UTF-8".to_string())?;
-        let known = FLAGS
-            .iter()
-            .find(|f| **f == flag)
-            .ok_or_else(|| format!("unknown flag {flag}"))?;
-        if seen.iter().any(|(f, _)| f == known) {
-            return Err(format!("{known} given twice"));
-        }
-        let value = it
-            .next()
-            .and_then(|v| v.into_string().ok())
-            .ok_or_else(|| format!("{known} needs a UTF-8 value"))?;
-        seen.push((known, value));
-    }
-    let opt = |f: &str| seen.iter().find(|(k, _)| *k == f).map(|(_, v)| v.clone());
-    let get = |f: &str| opt(f).ok_or_else(|| format!("{f} is required"));
-    let path = |f: &str| get(f).map(PathBuf::from);
-    let release_digest = digest(&get("--release-digest")?)
-        .filter(|d| *d != [0u8; 32])
-        .ok_or("--release-digest is not 64 lower-case hex digits naming a release")?;
+fn create_op(opt: &dyn Fn(&str) -> Option<String>) -> Result<Op, String> {
+    let release_digest = opt("--release-digest")
+        .ok_or("--release-digest is required")
+        .and_then(|s| {
+            digest(&s)
+                .filter(|d| *d != [0u8; 32])
+                .ok_or("--release-digest is not 64 lower-case hex digits naming a release")
+        })?;
     let schema_digest = match opt("--schema-digest") {
         None => [0u8; 32],
         Some(s) => digest(&s).ok_or("--schema-digest is not 64 lower-case hex digits")?,
@@ -203,6 +218,79 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Args, St
             .ok_or("--deadline-ms is not 1..=30000")?,
     };
     let hooks = opt("--hooks").unwrap_or_else(|| "put.admit,object.committed".into());
+    Ok(Op::Create {
+        release_digest,
+        schema_digest,
+        subscriptions: subscriptions(&hooks, required, deadline_ms)?,
+    })
+}
+
+/// Parses the command line (without the program name).
+///
+/// # Errors
+/// A usage message naming the flag, never a value.
+pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Args, String> {
+    let mut it = args.into_iter().peekable();
+    let verb = match it.peek().and_then(|v| v.to_str()) {
+        Some(v @ ("create" | "enable" | "disable")) => {
+            let v = v.to_string();
+            it.next();
+            v
+        }
+        _ => "create".to_string(),
+    };
+    let mut seen: Vec<(&'static str, String)> = Vec::new();
+    while let Some(flag) = it.next() {
+        let flag = flag
+            .into_string()
+            .map_err(|_| "a flag is not UTF-8".to_string())?;
+        let known = FLAGS
+            .iter()
+            .find(|f| **f == flag)
+            .ok_or_else(|| format!("unknown flag {flag}"))?;
+        if seen.iter().any(|(f, _)| f == known) {
+            return Err(format!("{known} given twice"));
+        }
+        let value = it
+            .next()
+            .and_then(|v| v.into_string().ok())
+            .ok_or_else(|| format!("{known} needs a UTF-8 value"))?;
+        seen.push((known, value));
+    }
+    // a flag of another verb is refused, never ignored
+    for (f, _) in &seen {
+        let ok = match verb.as_str() {
+            "create" => *f != "--binding" && *f != "--disable-mode",
+            "enable" => !CREATE_FLAGS.contains(f) && *f != "--disable-mode",
+            _ => !CREATE_FLAGS.contains(f),
+        };
+        if !ok {
+            return Err(format!("{f} is not a flag of {verb}"));
+        }
+    }
+    let opt = |f: &str| seen.iter().find(|(k, _)| *k == f).map(|(_, v)| v.clone());
+    let get = |f: &str| opt(f).ok_or_else(|| format!("{f} is required"));
+    let path = |f: &str| get(f).map(PathBuf::from);
+    let binding = || -> Result<BindingId, String> {
+        get("--binding")?
+            .parse::<BindingId>()
+            .map_err(|_| "--binding is not a binding ID".to_string())
+    };
+    let op = match verb.as_str() {
+        "create" => create_op(&opt)?,
+        "enable" => Op::Change {
+            binding: binding()?,
+            change: BindingChange::Enable,
+        },
+        _ => Op::Change {
+            binding: binding()?,
+            change: BindingChange::Disable(match opt("--disable-mode").as_deref() {
+                None | Some("drain") => DisableMode::Drain,
+                Some("cancel") => DisableMode::Cancel,
+                Some(_) => return Err("--disable-mode must be drain or cancel".into()),
+            }),
+        },
+    };
     Ok(Args {
         pd: get("--pd")?,
         ca: path("--ca")?,
@@ -219,9 +307,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Args, St
         bucket: get("--bucket")?.parse::<BucketId>().map_err(|_| {
             "--bucket is not a bucket ID (bed-seed-bucket's \"bucket\")".to_string()
         })?,
-        release_digest,
-        schema_digest,
-        subscriptions: subscriptions(&hooks, required, deadline_ms)?,
+        op,
         trust_domain: opt("--trust-domain"),
         meta_link: match opt("--meta-link") {
             None => None,
@@ -258,21 +344,37 @@ fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
-/// Where step 5 writes the binding. The tool uses [`TikvWriter`]; the tests run the same library transaction over an
-/// in-memory store instead.
+/// Where step 5 writes. The tool uses [`TikvWriter`]; the tests run the same library transactions over an in-memory
+/// store instead.
 pub(crate) trait BindingWriter {
     /// Runs `bed_source::seed_binding`'s transaction for `seed`; only a `Written` outcome writes anything.
     ///
     /// # Errors
     /// A message naming the class of the store's refusal, never a value.
-    fn write(&self, a: &Args, seed: &BindingSeed) -> Result<BindingSeedOutcome, String>;
+    fn create(&self, a: &Args, seed: &BindingSeed) -> Result<BindingSeedOutcome, String>;
+    /// Runs `bed_source::change_binding`'s transaction; only a `Changed` outcome writes anything.
+    ///
+    /// # Errors
+    /// As [`BindingWriter::create`].
+    fn change(
+        &self,
+        a: &Args,
+        binding: BindingId,
+        change: BindingChange,
+    ) -> Result<BindingChangeOutcome, String>;
 }
 
-/// The real write: `bed_source::seed_binding` over the meta-plane mTLS client of `--pd`, `--ca`, `--cert`, `--key`.
+/// The real write: the `bed_source` transactions over the meta-plane mTLS client of `--pd`, `--ca`, `--cert`, `--key`.
 pub(crate) struct TikvWriter;
 
-impl BindingWriter for TikvWriter {
-    fn write(&self, a: &Args, seed: &BindingSeed) -> Result<BindingSeedOutcome, String> {
+impl TikvWriter {
+    /// Runs `f` against a client of `a`'s metadata store, within [`STORE_LIMIT`].
+    fn with_client<T, F>(a: &Args, f: F) -> Result<T, String>
+    where
+        F: AsyncFnOnce(
+            &tikv_client::TransactionClient,
+        ) -> Result<T, nv_stx_metadata::authority::MdError>,
+    {
         install_crypto_provider()
             .map_err(|_| "the aws-lc-rs crypto provider cannot be installed")?;
         let tls = MetaTls {
@@ -294,7 +396,7 @@ impl BindingWriter for TikvWriter {
                 let client = tikv_client::TransactionClient::new_with_config(pd, cfg)
                     .await
                     .map_err(|_| "the metadata store cannot be reached".to_string())?;
-                seed_binding(&client, seed).await.map_err(|e| {
+                f(&client).await.map_err(|e| {
                     format!(
                         "the metadata store refused the binding: {}",
                         e.code().name().unwrap_or("an unregistered code")
@@ -304,10 +406,26 @@ impl BindingWriter for TikvWriter {
             tokio::time::timeout(STORE_LIMIT, write)
                 .await
                 .unwrap_or_else(|_| {
-                    Err("the metadata store did not answer in time (the binding may have been stored; a re-run \
-                         reports the bucket as bound)"
+                    Err("the metadata store did not answer in time (the change may have been stored; a re-run \
+                         reports it)"
                         .into())
                 })
+        })
+    }
+}
+
+impl BindingWriter for TikvWriter {
+    fn create(&self, a: &Args, seed: &BindingSeed) -> Result<BindingSeedOutcome, String> {
+        Self::with_client(a, async |c| seed_binding(c, seed).await)
+    }
+    fn change(
+        &self,
+        a: &Args,
+        binding: BindingId,
+        change: BindingChange,
+    ) -> Result<BindingChangeOutcome, String> {
+        Self::with_client(a, async |c| {
+            change_binding(c, &a.scope, a.bucket, binding, change).await
         })
     }
 }
@@ -363,6 +481,58 @@ fn seed(a: &Args, writer: &dyn BindingWriter) -> Result<String, String> {
     // 3. the private file, before any connection
     // SEAM-13 INV-ID-14: a key file another user could read or control is never used
     read_private_file(&a.key, MAX_KEY_FILE).map_err(|e| e.to_string())?;
+    match &a.op {
+        Op::Create {
+            release_digest,
+            schema_digest,
+            subscriptions,
+        } => create(
+            a,
+            writer,
+            domain.as_str(),
+            *release_digest,
+            *schema_digest,
+            subscriptions,
+        ),
+        Op::Change { binding, change } => {
+            let out = writer.change(a, *binding, *change)?;
+            let (generation, set_generation, changed) = match out {
+                BindingChangeOutcome::Changed {
+                    generation,
+                    binding_set_generation,
+                } => (generation, Some(binding_set_generation), true),
+                BindingChangeOutcome::Unchanged { generation } => (generation, None, false),
+                BindingChangeOutcome::BindingAbsent => {
+                    return Err("the bucket has no such binding; nothing written".into());
+                }
+                BindingChangeOutcome::BucketAbsent => {
+                    return Err("the namespace has no such bucket; nothing written".into());
+                }
+            };
+            Ok(serde_json::json!({
+                "tenant": a.scope.tenant.to_text(),
+                "namespace": a.scope.namespace.to_text(),
+                "bucket": a.bucket.to_text(),
+                "binding": binding.to_text(),
+                "desired": if *change == BindingChange::Enable { "enabled" } else { "disabled" },
+                "changed": changed,
+                "binding_generation": generation,
+                "binding_set_generation": set_generation,
+                "trust_domain": domain.as_str(),
+            })
+            .to_string())
+        }
+    }
+}
+
+fn create(
+    a: &Args,
+    writer: &dyn BindingWriter,
+    domain: &str,
+    release_digest: [u8; 32],
+    schema_digest: [u8; 32],
+    subscriptions: &[Subscription],
+) -> Result<String, String> {
     // 4. the records
     let rng = SystemRandom::new();
     let s = BindingSeed {
@@ -370,27 +540,29 @@ fn seed(a: &Args, writer: &dyn BindingWriter) -> Result<String, String> {
         bucket: a.bucket,
         binding: BindingId::from_bytes(mint16(&rng)?).map_err(|_| "binding ID")?,
         installation: InstallationId::from_bytes(mint16(&rng)?).map_err(|_| "installation ID")?,
-        release_digest: a.release_digest,
-        schema_digest: a.schema_digest,
-        subscriptions: a.subscriptions.clone(),
+        release_digest,
+        schema_digest,
+        subscriptions: subscriptions.to_vec(),
     };
     // 5. TiKV
-    match writer.write(a, &s)? {
+    match writer.create(a, &s)? {
         BindingSeedOutcome::Written => {}
         BindingSeedOutcome::AlreadyBound => {
             return Err(
-                "the bucket has been bound before (it has a binding-set head row); this tool writes a bucket's \
-                 first binding only; nothing written"
+                "the bucket has been bound before (it has a binding-set head row); create writes a bucket's \
+                 first binding only (use enable or disable); nothing written"
                     .into(),
             );
         }
         BindingSeedOutcome::BucketAbsent => {
-            return Err("the namespace has no such bucket: seed it with bed-seed-bucket first; nothing written".into());
+            return Err(
+                "the namespace has no such bucket: seed it with bed-seed-bucket first; nothing written"
+                    .into(),
+            );
         }
     }
     // 6. the report: IDs only
-    let hooks: Vec<&str> = a
-        .subscriptions
+    let hooks: Vec<&str> = subscriptions
         .iter()
         .map(|s| {
             if s.hook == PUT_ADMIT {
@@ -408,9 +580,9 @@ fn seed(a: &Args, writer: &dyn BindingWriter) -> Result<String, String> {
         "installation": s.installation.to_text(),
         "binding_generation": 1,
         "binding_set_generation": 1,
-        "release_digest": hex(&a.release_digest),
+        "release_digest": hex(&release_digest),
         "hooks": hooks,
-        "trust_domain": domain.as_str(),
+        "trust_domain": domain,
     })
     .to_string())
 }
