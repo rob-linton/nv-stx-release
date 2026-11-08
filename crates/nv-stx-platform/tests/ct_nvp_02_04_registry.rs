@@ -45,8 +45,9 @@ const OWNERS: [OwnerId; 5] = [
     OwnerId::NONE,
     OwnerId::NVSTX,
     OwnerId::PLATFORM_OS,
-    OwnerId(3),
-    OwnerId(4),
+    // cluster-allocated ids (SEAM-26 §3.4: 0x0004-0x7FFF), clear of the well-known 1-3 whatever their constants hold
+    OwnerId(0x10),
+    OwnerId(0x11),
 ];
 const RIGHTS: [DelegatedRights; 3] = [
     DelegatedRights::Observe,
@@ -226,7 +227,7 @@ fn ct_nvp_03_deny_second_assignment_and_unreleased_transfer() {
     );
     // a transfer straight from Assigned: no release was requested
     assert_eq!(
-        reg.transfer(DISK, &res, OwnerId(3), TransferBasis::ReleaseConfirmed),
+        reg.transfer(DISK, &res, OwnerId(0x10), TransferBasis::ReleaseConfirmed),
         Err(NvpError::Conflict)
     );
     reg.delegate(
@@ -247,11 +248,11 @@ fn ct_nvp_03_deny_second_assignment_and_unreleased_transfer() {
     );
     // Revoking: the delegate has not released yet
     assert_eq!(
-        reg.transfer(DISK, &res, OwnerId(3), TransferBasis::OldOwnerFenced),
+        reg.transfer(DISK, &res, OwnerId(0x10), TransferBasis::OldOwnerFenced),
         Err(NvpError::Conflict)
     );
     assert_eq!(
-        reg.transfer(DISK, &res, OwnerId(3), TransferBasis::ReleaseConfirmed),
+        reg.transfer(DISK, &res, OwnerId(0x10), TransferBasis::ReleaseConfirmed),
         Err(NvpError::Conflict)
     );
     // a release without the DMA fence is no release (INV-NVP-45)
@@ -272,7 +273,7 @@ fn ct_nvp_03_deny_second_assignment_and_unreleased_transfer() {
         "Releasing grants nothing new"
     );
     assert_eq!(
-        reg.transfer(DISK, &res, OwnerId(3), TransferBasis::ReleaseConfirmed),
+        reg.transfer(DISK, &res, OwnerId(0x10), TransferBasis::ReleaseConfirmed),
         Err(NvpError::Conflict)
     );
 }
@@ -296,12 +297,12 @@ fn ct_nvp_03_allow_transfer_after_release_or_fencing() {
     reg.release_delegation(DISK, &res, OwnerId::NVSTX, true)
         .unwrap();
     let g = reg.get(DISK, &res).unwrap().generation;
-    reg.transfer(DISK, &res, OwnerId(3), TransferBasis::ReleaseConfirmed)
+    reg.transfer(DISK, &res, OwnerId(0x10), TransferBasis::ReleaseConfirmed)
         .unwrap();
     let r = reg.get(DISK, &res).unwrap();
     assert_eq!(
         (r.state, r.owner, r.generation, r.delegations.len()),
-        (OwnershipState::Assigned, OwnerId(3), g + 1, 0)
+        (OwnershipState::Assigned, OwnerId(0x10), g + 1, 0)
     );
 
     let other = id("nvme2n1");
@@ -320,7 +321,7 @@ fn ct_nvp_03_allow_transfer_after_release_or_fencing() {
         (OwnershipState::Unassigned, OwnerId::NONE)
     );
     // and an unassigned resource can be assigned again
-    reg.assign(DISK, &other, OwnerId(4)).unwrap();
+    reg.assign(DISK, &other, OwnerId(0x11)).unwrap();
 }
 
 /// CT-NVP-04: an action without a delegation is refused; a proof goes stale when its delegation is revoked or its
@@ -405,7 +406,7 @@ fn ct_nvp_04_no_delegation_no_action_and_stale_proofs() {
         Err(NvpError::Disputed)
     );
     assert_eq!(
-        g.update(|r| r.assign(DISK, &res, OwnerId(3)).map(|_| ())),
+        g.update(|r| r.assign(DISK, &res, OwnerId(0x10)).map(|_| ())),
         Err(NvpError::Disputed)
     );
     // only an administrator's resolution with the competitor fenced clears it (INV-NVP-04)
