@@ -32,8 +32,8 @@ use std::time::{Duration, Instant};
 use nv_stx_errors::{Deadline, NvStxError, err};
 use nv_stx_kernel::ids::{self, Storage};
 use nv_stx_metadata::authority::{
-    BucketRecordKey, GuardedTxn, MAX_OUTBOX_READ, MetadataAuthority, MetadataScope,
-    ObjectVersionKey, OutboxConsumerKey, TxnOptions,
+    BucketRecordKey, GuardedTxn, MAX_OUTBOX_READ, MarkerPut, MetadataAuthority, MetadataScope,
+    ObjectVersionKey, OutboxConsumerKey, TxnOptions, commit_placed,
 };
 use nv_stx_metadata::outbox::EventClass;
 use nv_stx_metadata::records::outbox::{OutboxConsumer, event_type};
@@ -386,7 +386,8 @@ impl CommittedFeed {
             generation: mint_bytes::<InternalGenerationKind>()?.to_vec(),
             expires_after_ns: 0,
         };
-        t.commit(Some(marker)).await?;
+        // D37 K1: a cursor advance publishes no object; its marker stays at `0x16 commit_id`
+        commit_placed(t, MarkerPut::standalone, marker).await?;
         Ok(())
     }
 }

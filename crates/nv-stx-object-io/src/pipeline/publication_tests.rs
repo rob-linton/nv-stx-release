@@ -25,9 +25,8 @@ use nv_stx_kernel::authority::{
     AuthenticatedNamespaceAuthority, LocalService, OwnedBucket, RequestParts, mint_request_context,
 };
 use nv_stx_metadata::authority::{
-    Guard, HeadCondition, NamespaceFenceKey, ObjectSelector, PublicationMarkerKey, ReadSnapshot,
-    ReadTs, Record, RecordKey, SnapshotRecord, VersionRecordView, WriterLockKey, snapshot_key,
-    snapshot_scope,
+    Guard, HeadCondition, NamespaceFenceKey, ObjectSelector, ReadSnapshot, ReadTs, Record,
+    RecordKey, SnapshotRecord, VersionRecordView, WriterLockKey, snapshot_key, snapshot_scope,
 };
 use nv_stx_metadata::records::namespace_fence::{FenceState, NamespaceFence};
 use nv_stx_metadata::records::publication::decode_object_head;
@@ -398,7 +397,7 @@ impl GuardedTxn for MemTxn {
         }
         Ok(out)
     }
-    async fn commit(self, marker: Option<PublicationMarker>) -> Result<CommitOutcome, NvStxError> {
+    async fn commit(self, marker: Option<MarkerPut>) -> Result<CommitOutcome, NvStxError> {
         let mut s = self.store.lock().unwrap();
         s.commits += 1;
         let n = s.commits;
@@ -414,8 +413,7 @@ impl GuardedTxn for MemTxn {
         }
         if s.ambiguous_on.contains(&n) {
             // as CP-019 reports it: outcome unknown, reconciled by the CommitId (SEAM-20 INV-ERR-13)
-            let m = marker.as_ref().unwrap();
-            let commit = CommitId::from_bytes(m.commit_id.as_slice().try_into().unwrap()).unwrap();
+            let commit = marker.as_ref().unwrap().key().commit();
             return Err(nv_stx_metadata::authority::ambiguous_commit(&commit));
         }
         // every conditional write is checked first; any miss aborts the whole transaction
@@ -437,13 +435,12 @@ impl GuardedTxn for MemTxn {
         }
         let mut marker_row = None;
         if let Some(m) = &marker {
-            let commit = CommitId::from_bytes(m.commit_id.as_slice().try_into().unwrap()).unwrap();
-            let key = PublicationMarkerKey { commit }.encode(&self.scope)?;
+            let key = m.key().encode(&self.scope)?;
             if s.rows.contains_key(&key) {
                 return Err(nv_stx_metadata::authority::conflict());
             }
             let mut body = Vec::new();
-            m.encode_body(&mut body)?;
+            m.body().encode_body(&mut body)?;
             marker_row = Some((key, body));
         }
         for op in self.ops {
@@ -455,9 +452,9 @@ impl GuardedTxn for MemTxn {
             s.rows.insert(op.key, (op.body, rev));
         }
         if let (Some((k, b)), Some(m)) = (marker_row, marker) {
-            let commit = CommitId::from_bytes(m.commit_id.as_slice().try_into().unwrap()).unwrap();
+            let commit = m.key().commit();
             s.rows.insert(k, (b, 1));
-            s.markers.push(m);
+            s.markers.push(m.body().clone());
             if s.applied_ambiguous_on.contains(&n) {
                 // a store timeout after the write and before the ack: applied, outcome reported unknown
                 return Err(nv_stx_metadata::authority::ambiguous_commit(&commit));

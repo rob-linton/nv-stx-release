@@ -48,10 +48,10 @@ use nv_stx_format::manifest::{
 };
 use nv_stx_kernel::resources::metering::{self, LifecycleDelta, Metering, PutFacts};
 use nv_stx_metadata::authority::{
-    BucketRecordKey, CommitOutcome, Guard, GuardedTxn, ManifestPageKey, MetadataAuthority,
-    MetadataScope, ObjectHeadKey, ObjectVersionKey, ObjectVersionOrderKey, OutboxPartitionHeadKey,
-    OutboxPosition, PolicyStripeKey, RecordDirectoryKey, ScopePurpose, StripeScope, TxnOptions,
-    VersionReleaseRowKey, Versioned,
+    BucketRecordKey, CommitOutcome, Guard, GuardedTxn, ManifestPageKey, MarkerPut,
+    MetadataAuthority, MetadataScope, ObjectHeadKey, ObjectVersionKey, ObjectVersionOrderKey,
+    OutboxPartitionHeadKey, OutboxPosition, PolicyStripeKey, RecordDirectoryKey, ScopePurpose,
+    StripeScope, TxnOptions, VersionReleaseRowKey, Versioned, commit_placed,
 };
 use nv_stx_metadata::records::policy_state::{BucketRecord, BucketState, Versioning};
 use nv_stx_metadata::records::publication::{
@@ -1464,7 +1464,8 @@ async fn publish_metered_paced<Md: MetadataAuthority, P: Pacer>(
         let mut txn = md.begin(&scope, TxnOptions::publication(deadline)).await?;
         match attempt(&mut txn, req, &head_key, &version_key, &manifest, metering).await {
             Ok((set, evidence, superseded, audit)) => {
-                match txn.commit(Some(set.marker.clone())).await {
+                // D37 K1: the publication's marker is grouped under its object
+                match commit_placed(txn, MarkerPut::object, set.marker.clone()).await {
                     // SEAM-05 INV-IO-01: the outcome exists only after the commit (with its marker) returned
                     Ok(CommitOutcome::Committed { commit_ts }) => {
                         let outcome = PublishOutcome {

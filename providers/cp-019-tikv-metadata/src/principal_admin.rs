@@ -29,8 +29,9 @@ use nv_stx_auth::s3cred::{
 };
 use nv_stx_errors::{NvStxError, auz, err, md};
 use nv_stx_metadata::authority::{
-    CommitOutcome, GuardedTxn, MdError, MetadataAuthority, MetadataScope, OP_CREATE_PRINCIPAL,
-    PrincipalMirrorKey, S3CredentialByIdKey, S3CredentialKey, ScopePurpose, TxnOptions,
+    CommitOutcome, GuardedTxn, MarkerPut, MdError, MetadataAuthority, MetadataScope,
+    OP_CREATE_PRINCIPAL, PrincipalMirrorKey, S3CredentialByIdKey, S3CredentialKey, ScopePurpose,
+    TxnOptions, commit_placed,
 };
 use nv_stx_metadata::records::policy_state::S3CredentialById;
 use nv_stx_metadata::records::principal_mirror::PrincipalMirror;
@@ -198,7 +199,8 @@ where
         .await?;
     let staged = stage_create(&mut txn, req, &rec, ns);
     let outcome = match staged {
-        Ok(m) => txn.commit(Some(m)).await?,
+        // D37 K1: CreatePrincipal publishes no object; its marker stays at `0x16 commit_id`
+        Ok(m) => commit_placed(txn, MarkerPut::standalone, m).await?,
         Err(e) => {
             // the stage's refusal wins; a failed rollback leaves locks to their TTL
             let _ = txn.rollback().await;

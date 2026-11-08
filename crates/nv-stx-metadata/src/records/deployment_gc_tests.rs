@@ -146,3 +146,40 @@ fn a_record_under_another_key_is_refused() {
         .unwrap();
     assert!(encode_record(&ns, &SafePoint::default(), 1).is_err());
 }
+
+#[test]
+fn the_deployment_descriptor_carries_the_metadata_layout() {
+    let k = deployment_descriptor_key().unwrap();
+    assert_eq!(k, vec![0x01, 0x40, 0x01]);
+    // ALLOW: layout 2 (and 1, read so the gate can refuse it by name) round-trips
+    for layout in [METADATA_LAYOUT_GROUPED, 1] {
+        let d = DeploymentDescriptor {
+            metadata_layout: layout,
+        };
+        let v = encode_record(&k, &d, 1).unwrap();
+        assert_eq!(
+            decode_record::<DeploymentDescriptor>(&k, &v).unwrap(),
+            (d, 1)
+        );
+    }
+    // DENY: layout 0 is never a default, on write or on read; the body under another family's key
+    let zero = DeploymentDescriptor { metadata_layout: 0 };
+    assert!(encode_record(&k, &zero, 1).is_err());
+    let good = encode_record(
+        &k,
+        &DeploymentDescriptor {
+            metadata_layout: METADATA_LAYOUT_GROUPED,
+        },
+        1,
+    )
+    .unwrap();
+    assert!(decode_record::<SafePoint>(&safe_point_key().unwrap(), &good).is_err());
+    assert!(
+        encode_record(
+            &safe_point_key().unwrap(),
+            &DeploymentDescriptor { metadata_layout: 2 },
+            1
+        )
+        .is_err()
+    );
+}

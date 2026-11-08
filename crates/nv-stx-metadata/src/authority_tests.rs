@@ -368,10 +368,23 @@ fn t2_typed_keys_equal_the_s1a_codec() {
         assert_eq!(g, w);
         validate_key(g).unwrap();
     }
-    let m = PublicationMarkerKey { commit: id(0x33) }
+    // D37 K1: a standalone marker keeps `0x16 commit_id`; an object marker is in the object's group
+    let m = PublicationMarkerKey::Standalone { commit: id(0x33) }
         .encode(&s)
         .unwrap();
     assert_eq!(validate_key(&m).unwrap().1.name, "PublicationMarker");
+    let m = PublicationMarkerKey::Object {
+        bucket: id(0x30),
+        key: okey(b"k"),
+        commit: id(0x33),
+    }
+    .encode(&s)
+    .unwrap();
+    let (kh, f) = validate_key(&m).unwrap();
+    assert_eq!(
+        (f.name, kh.record_family),
+        ("ObjectGroup", FAMILY_PUBLICATION_MARKER)
+    );
     // a stripe outside 0..S is refused
     assert!(
         PolicyStripeKey {
@@ -727,7 +740,7 @@ impl GuardedTxn for MemTxn<'_> {
     }
     fn commit(
         self,
-        marker: Option<PublicationMarker>,
+        marker: Option<MarkerPut>,
     ) -> impl Future<Output = Result<CommitOutcome, MdError>> + Send {
         let r = (|| {
             let mut rows = self.mem.rows.lock().unwrap();
@@ -741,15 +754,9 @@ impl GuardedTxn for MemTxn<'_> {
             *ts += 1;
             let mut writes = self.writes;
             if let Some(m) = marker {
-                let commit =
-                    CommitId::from_bytes(<[u8; 16]>::try_from(m.commit_id.as_slice()).unwrap())
-                        .unwrap();
                 let mut body = Vec::new();
-                m.encode_body(&mut body)?;
-                writes.push((
-                    PublicationMarkerKey { commit }.encode(&self.scope)?,
-                    Some(body),
-                ));
+                m.body().encode_body(&mut body)?;
+                writes.push((m.key().encode(&self.scope)?, Some(body)));
             }
             for (k, v) in writes {
                 match v {
@@ -888,14 +895,17 @@ fn publish_with(
                 payload_inline: false,
             },
         )?;
-        t.commit(Some(PublicationMarker {
-            commit_id: vec![commit; 16],
-            outcome: 1,
-            bucket_id: bucket.as_bytes().to_vec(),
-            key: b"k".to_vec(),
-            generation: gen_.as_bytes().to_vec(),
-            expires_after_ns: 1,
-        }))
+        t.commit(Some(
+            MarkerPut::object(PublicationMarker {
+                commit_id: vec![commit; 16],
+                outcome: 1,
+                bucket_id: bucket.as_bytes().to_vec(),
+                key: b"k".to_vec(),
+                generation: gen_.as_bytes().to_vec(),
+                expires_after_ns: 1,
+            })
+            .unwrap(),
+        ))
         .await
     })
 }

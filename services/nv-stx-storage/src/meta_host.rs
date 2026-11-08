@@ -365,6 +365,18 @@ pub(crate) async fn build(
             )));
         }
     };
+    // D37 key layout K-1: never serve a store of another metadata layout (no converter, no legacy reader); an empty
+    // store records layout 2 here
+    match tokio::time::timeout(PD_CONNECT_TIMEOUT, store.check_metadata_layout()).await {
+        Ok(Ok(g)) => tracing::info!(?g, "storage: metadata layout 2"),
+        Ok(Err(r)) => return Err(HostRefused::Internal(r.to_string())),
+        Err(_) => {
+            return Err(HostRefused::Internal(format!(
+                "metadata layout: no answer within {} s",
+                PD_CONNECT_TIMEOUT.as_secs()
+            )));
+        }
+    }
     // SEAM-03 INV-MD-21: this broker instance's MVCC lease (§3.14, WP-D3-02 task 3), registered before any transaction; every
     // transaction and snapshot of the authority runs inside it, and `exec::serve` renews it and runs the coordinator
     let gc_lease = BrokerLease::new(GcConfig::default())

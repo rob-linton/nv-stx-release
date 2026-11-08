@@ -47,11 +47,11 @@ use crate::lb_adapter::{PolicySnapshot, PolicyStateStore};
 use nv_stx_errors::{NvStxError, err, lk, md};
 use nv_stx_metadata::authority::FAMILY_OBJECT_HEAD;
 use nv_stx_metadata::authority::{
-    AuditBatchKey, CommitOutcome, Guard, GuardedTxn, HeadCondition, MAX_OUTBOX_READ, MdError,
-    MetadataAuthority, MetadataScope, NamespaceFenceKey, ObjectHeadKey, ObjectSelector,
-    ObjectVersionKey, OutboxEventKey, PublicationMarkerKey, Record, RecordKey, TxnOptions,
-    VersionRecordView, Versioned, WriterLockKey, ambiguous_commit, audit_batch_range,
-    check_outbox_run, conflict, outbox_after_range,
+    AuditBatchKey, CommitOutcome, Guard, GuardedTxn, HeadCondition, MAX_OUTBOX_READ, MarkerPut,
+    MdError, MetadataAuthority, MetadataScope, NamespaceFenceKey, ObjectHeadKey, ObjectSelector,
+    ObjectVersionKey, OutboxEventKey, Record, RecordKey, TxnOptions, VersionRecordView, Versioned,
+    WriterLockKey, ambiguous_commit, audit_batch_range, check_outbox_run, conflict,
+    outbox_after_range,
 };
 use nv_stx_metadata::error::MdCodecError;
 use nv_stx_metadata::families::validate_key;
@@ -64,7 +64,7 @@ use nv_stx_metadata::records::policy_state::{
     BucketNameEntry, BucketRecord, BucketState, S3CredentialById,
 };
 use nv_stx_metadata::records::publication::{
-    EntryKind, ObjectHead, ObjectVersion, PublicVersionKind, PublicationMarker, decode_object_head,
+    EntryKind, ObjectHead, ObjectVersion, PublicVersionKind, decode_object_head,
 };
 use nv_stx_metadata::value::{
     FLAG_EXTERNAL_BODY, ValueHeader, ValueProtection, decode_value, encode_value,
@@ -2142,27 +2142,18 @@ impl GuardedTxn for TikvTxn<'_> {
         Ok(Some((key, body)))
     }
 
-    async fn commit(mut self, marker: Option<PublicationMarker>) -> Result<CommitOutcome, MdError> {
-        let commit_id = match &marker {
-            Some(m) => {
-                let id: [u8; 16] = m.commit_id.as_slice().try_into().map_err(|_| malformed())?;
-                Some(CommitId::from_bytes(id).map_err(|_| malformed())?)
-            }
-            None => None,
-        };
+    async fn commit(mut self, marker: Option<MarkerPut>) -> Result<CommitOutcome, MdError> {
+        let commit_id = marker.as_ref().map(|m| m.key().commit());
         if marker.is_none() && !self.buf.is_empty() {
             // SEAM-20 INV-ERR-13: a write commit needs a reconcile identity; in §3.7a only the publication marker
             // gives one (INV-MD-60). Non-publication write commits wait for SEAM-03 to define theirs
             let e = unsupported();
             return Err(self.abort(e).await);
         }
-        if let (Some(m), Some(id)) = (&marker, commit_id) {
-            // SEAM-03 INV-MD-60: the marker is written in the publication's own transaction, expected absent
-            if let Err(e) = self.queue(
-                &PublicationMarkerKey { commit: id },
-                Some(m),
-                Expect::Absent,
-            ) {
+        if let Some(m) = &marker {
+            // SEAM-03 INV-MD-60: the marker is written in the publication's own transaction, expected absent, at the
+            // caller's placement (D37 K1: an object publication's marker is in its object's group)
+            if let Err(e) = self.queue(m.key(), Some(m.body()), Expect::Absent) {
                 return Err(self.abort(e).await);
             }
         }

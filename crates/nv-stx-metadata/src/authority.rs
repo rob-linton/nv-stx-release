@@ -148,11 +148,12 @@ pub struct PublicationKeys {
     pub policy_stripe_bucket: Vec<u8>,
     /// ObjectHead `0x10` (bucket, key).
     pub head: Vec<u8>,
-    /// ObjectVersion `0x11` (bucket, key, generation).
+    /// ObjectVersion `0x11` in the object's group (D37 K1): `0xE7 ‖ bucket ‖ esc(key) ‖ 0x11 ‖ generation`.
     pub version: Vec<u8>,
-    /// ObjectVersionOrder `0x19` (bucket, key, inv_u64 version_seq).
+    /// ObjectVersionOrder `0x19` in the object's group: `… ‖ 0x19 ‖ inv_u64(version_seq)`.
     pub order: Vec<u8>,
-    /// The version release row: ProcessingState `0x81` with the all-zero binding (§3.6).
+    /// The version release row, ProcessingState `0x81` with the all-zero binding (§3.6), in the object's group:
+    /// `… ‖ 0x81 ‖ zero binding ‖ 0 ‖ generation`.
     pub release_row: Vec<u8>,
 }
 
@@ -192,17 +193,14 @@ pub fn publication_keys(
         .u16(stripe);
     let mut head = ns(FAMILY_OBJECT_HEAD)?;
     head.id(t.bucket)?.esc(t.key);
-    let mut version = ns(FAMILY_OBJECT_VERSION)?;
-    version.id(t.bucket)?.esc(t.key).id(t.generation)?;
-    let mut order = ns(FAMILY_OBJECT_VERSION_ORDER)?;
-    order.id(t.bucket)?.esc(t.key).inv_u64(t.version_seq);
-    let mut release_row = ns(FAMILY_PROCESSING_STATE)?;
-    release_row
-        .id_or_zero(None)?
-        .u64(0)
-        .id(t.bucket)?
-        .esc(t.key)
-        .id(t.generation)?;
+    // D37 K1 (K-6): the version, order and release row live in the object's group
+    let group = |family: u8| KeyBuf::object_group(t.tenant, t.namespace, t.bucket, t.key, family);
+    let mut version = group(FAMILY_OBJECT_VERSION)?;
+    version.id(t.generation)?;
+    let mut order = group(FAMILY_OBJECT_VERSION_ORDER)?;
+    order.inv_u64(t.version_seq);
+    let mut release_row = group(FAMILY_PROCESSING_STATE)?;
+    release_row.id_or_zero(None)?.u64(0).id(t.generation)?;
     Ok(PublicationKeys {
         policy_stripe_ns: policy_stripe_ns.finish()?,
         policy_stripe_bucket: policy_stripe_bucket.finish()?,
@@ -550,10 +548,137 @@ pub struct ObjectVersionOrderKey {
     pub version_seq: u64,
 }
 
-/// PublicationMarker `0x16` key.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PublicationMarkerKey {
-    pub commit: CommitId,
+/// PublicationMarker `0x16` key. Where it lives is the caller's typed choice (D37 K1, K-6), never derived from the
+/// marker body: an object publication's marker is grouped under its object (`0xE7 ‖ bucket ‖ esc(key) ‖ 0x16 ‖
+/// commit_id`); a commit of no object (bucket and principal admin, the audit sealer, the committed feed, the reclaim
+/// cursor) keeps `0x16 ‖ commit_id`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PublicationMarkerKey {
+    Object {
+        bucket: BucketId,
+        key: ObjectKey,
+        commit: CommitId,
+    },
+    Standalone {
+        commit: CommitId,
+    },
+}
+
+impl PublicationMarkerKey {
+    /// The commit the marker settles.
+    #[must_use]
+    pub fn commit(&self) -> CommitId {
+        match self {
+            Self::Object { commit, .. } | Self::Standalone { commit } => *commit,
+        }
+    }
+}
+
+/// The marker a writing commit puts (INV-MD-60), with the placement its caller chose (D37 K1, K-6):
+/// [`MarkerPut::object`] for an object publication, [`MarkerPut::standalone`] for a commit of no object. The key's
+/// commit is always the body's `commit_id`; an object marker's bucket and key are the body's own, checked here.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MarkerPut {
+    key: PublicationMarkerKey,
+    body: PublicationMarker,
+}
+
+impl MarkerPut {
+    /// An object publication's marker, grouped under the object the body names.
+    ///
+    /// # Errors
+    /// `MD_VALUE_MALFORMED` when the body's `commit_id`, `bucket_id` or `key` is not a valid ID or object key.
+    pub fn object(body: PublicationMarker) -> Result<Self, MdError> {
+        let commit = marker_commit(&body)?;
+        let bucket = <[u8; 16]>::try_from(body.bucket_id.as_slice())
+            .ok()
+            .and_then(|b| BucketId::from_bytes(b).ok())
+            .ok_or(MdCodecError::ValueMalformed(
+                "object marker names no bucket",
+            ))?;
+        let key = ObjectKey::from_wire_bytes(&body.key)
+            .map_err(|_| MdCodecError::ValueMalformed("object marker names no object key"))?;
+        Ok(Self {
+            key: PublicationMarkerKey::Object {
+                bucket,
+                key,
+                commit,
+            },
+            body,
+        })
+    }
+
+    /// [`Self::object`] from typed parts: the body's `commit_id`, `bucket_id` and `key` are set from them, so they
+    /// always agree with the key.
+    #[must_use]
+    pub fn object_of(
+        bucket: BucketId,
+        key: ObjectKey,
+        commit: CommitId,
+        mut body: PublicationMarker,
+    ) -> Self {
+        body.commit_id = commit.as_bytes().to_vec();
+        body.bucket_id = bucket.as_bytes().to_vec();
+        body.key = key.as_bytes().to_vec();
+        Self {
+            key: PublicationMarkerKey::Object {
+                bucket,
+                key,
+                commit,
+            },
+            body,
+        }
+    }
+
+    /// The marker of a commit that publishes no object (bucket and principal admin, the audit sealer, the committed
+    /// feed, the reclaim cursor): `0x16 ‖ commit_id`, whatever the body's bucket and key say.
+    ///
+    /// # Errors
+    /// `MD_VALUE_MALFORMED` when the body's `commit_id` is not a valid `CommitId`.
+    pub fn standalone(body: PublicationMarker) -> Result<Self, MdError> {
+        Ok(Self {
+            key: PublicationMarkerKey::Standalone {
+                commit: marker_commit(&body)?,
+            },
+            body,
+        })
+    }
+
+    #[must_use]
+    pub fn key(&self) -> &PublicationMarkerKey {
+        &self.key
+    }
+
+    #[must_use]
+    pub fn body(&self) -> &PublicationMarker {
+        &self.body
+    }
+}
+
+/// Commits `txn` with `marker` at the placement `place` gives ([`MarkerPut::object`] or [`MarkerPut::standalone`]),
+/// the caller's explicit choice; a marker that does not form rolls the transaction back and nothing commits.
+///
+/// # Errors
+/// `place`'s refusal (after the rollback) or [`GuardedTxn::commit`]'s.
+pub async fn commit_placed<T: GuardedTxn>(
+    txn: T,
+    place: fn(PublicationMarker) -> Result<MarkerPut, MdError>,
+    marker: PublicationMarker,
+) -> Result<CommitOutcome, MdError> {
+    match place(marker) {
+        Ok(m) => txn.commit(Some(m)).await,
+        Err(e) => {
+            let _ = txn.rollback().await;
+            Err(e)
+        }
+    }
+}
+
+fn marker_commit(body: &PublicationMarker) -> Result<CommitId, MdError> {
+    <[u8; 16]>::try_from(body.commit_id.as_slice())
+        .ok()
+        .and_then(|b| CommitId::from_bytes(b).ok())
+        .ok_or_else(|| MdCodecError::ValueMalformed("marker commit_id is not a CommitId").into())
 }
 
 /// The scope of a PolicyStripe `0x05` row (§3.4.4): the namespace (zero `scope_id`) or one bucket.
@@ -586,30 +711,75 @@ impl ReadSetKey for ObjectHeadKey {
     }
 }
 
+/// The ObjectGroup `0xE7` prefix of `(bucket, key)` followed by the logical `family` (D37 K1, K-6): the one builder of
+/// every grouped key, so an object's version, order, release row, lock and marker share one key range.
+fn group_start(
+    tenant: &[u8; 16],
+    namespace: &[u8; 16],
+    bucket: &BucketId,
+    key: &ObjectKey,
+    family: u8,
+) -> Result<KeyBuf, MdError> {
+    Ok(KeyBuf::object_group(
+        tenant,
+        namespace,
+        bucket.as_bytes(),
+        key.as_bytes(),
+        family,
+    )?)
+}
+
 impl ReadSetKey for ObjectVersionKey {
     const FAMILY: u8 = FAMILY_OBJECT_VERSION;
+    fn start(&self, tenant: &[u8; 16], namespace: &[u8; 16]) -> Result<KeyBuf, MdError> {
+        group_start(tenant, namespace, &self.bucket, &self.key, Self::FAMILY)
+    }
     fn tail(&self, k: &mut KeyBuf) -> Result<(), MdError> {
-        k.id(self.bucket.as_bytes())?
-            .esc(self.key.as_bytes())
-            .id(self.generation.as_bytes())?;
+        k.id(self.generation.as_bytes())?;
         Ok(())
     }
 }
 
 impl RecordKey for ObjectVersionOrderKey {
     fn encode(&self, scope: &MetadataScope) -> Result<Vec<u8>, MdError> {
-        let mut k = scope.key(FAMILY_OBJECT_VERSION_ORDER)?;
-        k.id(self.bucket.as_bytes())?
-            .esc(self.key.as_bytes())
-            .inv_u64(self.version_seq);
+        let mut k = group_start(
+            scope.tenant.as_bytes(),
+            scope.namespace.as_bytes(),
+            &self.bucket,
+            &self.key,
+            FAMILY_OBJECT_VERSION_ORDER,
+        )?;
+        k.inv_u64(self.version_seq);
         Ok(k.finish()?)
     }
 }
 
 impl RecordKey for PublicationMarkerKey {
     fn encode(&self, scope: &MetadataScope) -> Result<Vec<u8>, MdError> {
-        let mut k = scope.key(FAMILY_PUBLICATION_MARKER)?;
-        k.id(self.commit.as_bytes())?;
+        let k = match self {
+            // D37 K1 (K-6): an object publication's marker lives in its object's group, so it shares the publication's
+            // region; a marker of no object stays at `0x16 commit_id`
+            Self::Object {
+                bucket,
+                key,
+                commit,
+            } => {
+                let mut k = group_start(
+                    scope.tenant.as_bytes(),
+                    scope.namespace.as_bytes(),
+                    bucket,
+                    key,
+                    FAMILY_PUBLICATION_MARKER,
+                )?;
+                k.id(commit.as_bytes())?;
+                k
+            }
+            Self::Standalone { commit } => {
+                let mut k = scope.key(FAMILY_PUBLICATION_MARKER)?;
+                k.id(commit.as_bytes())?;
+                k
+            }
+        };
         Ok(k.finish()?)
     }
 }
@@ -634,6 +804,11 @@ impl ReadSetKey for PolicyStripeKey {
 /// bytes by construction.
 trait ReadSetKey {
     const FAMILY: u8;
+    /// The key up to the family's tuple: `header ‖ FAMILY`, or, for a family grouped under its object (D37 K1, K-6),
+    /// the ObjectGroup prefix `header ‖ 0xE7 ‖ bucket_id ‖ esc(key) ‖ FAMILY`.
+    fn start(&self, tenant: &[u8; 16], namespace: &[u8; 16]) -> Result<KeyBuf, MdError> {
+        Ok(KeyBuf::namespace(tenant, namespace, Self::FAMILY)?)
+    }
     fn tail(&self, k: &mut KeyBuf) -> Result<(), MdError>;
 }
 
@@ -652,7 +827,7 @@ macro_rules! read_set_key {
     ($($key:ty),* $(,)?) => {$(
         impl RecordKey for $key {
             fn encode(&self, scope: &MetadataScope) -> Result<Vec<u8>, MdError> {
-                let mut k = scope.key(<$key as ReadSetKey>::FAMILY)?;
+                let mut k = self.start(scope.tenant.as_bytes(), scope.namespace.as_bytes())?;
                 self.tail(&mut k)?;
                 Ok(k.finish()?)
             }
@@ -660,11 +835,7 @@ macro_rules! read_set_key {
         impl NamespaceKey for $key {
             fn encode_in(&self, ns: &NamespaceScope) -> Result<Vec<u8>, MdError> {
                 // SEAM-03 INV-MD-06 OD-MD-30: the same typed builder; the namespace comes from the caller's endpoint
-                let mut k = KeyBuf::namespace(
-                    ns.tenant.as_bytes(),
-                    ns.namespace.as_bytes(),
-                    <$key as ReadSetKey>::FAMILY,
-                )?;
+                let mut k = self.start(ns.tenant.as_bytes(), ns.namespace.as_bytes())?;
                 self.tail(&mut k)?;
                 Ok(k.finish()?)
             }
@@ -689,12 +860,12 @@ read_set_key!(
 
 impl ReadSetKey for VersionReleaseRowKey {
     const FAMILY: u8 = FAMILY_PROCESSING_STATE;
+    fn start(&self, tenant: &[u8; 16], namespace: &[u8; 16]) -> Result<KeyBuf, MdError> {
+        group_start(tenant, namespace, &self.bucket, &self.key, Self::FAMILY)
+    }
     fn tail(&self, k: &mut KeyBuf) -> Result<(), MdError> {
-        k.id_or_zero(None)?
-            .u64(0)
-            .id(self.bucket.as_bytes())?
-            .esc(self.key.as_bytes())
-            .id(self.generation.as_bytes())?;
+        // the zero binding at binding_gen 0, then the generation (the ProcessingState tuple without bucket and key)
+        k.id_or_zero(None)?.u64(0).id(self.generation.as_bytes())?;
         Ok(())
     }
 }
@@ -1613,8 +1784,11 @@ pub struct WriterLockKey {
 
 impl ReadSetKey for WriterLockKey {
     const FAMILY: u8 = FAMILY_WRITER_LOCK;
-    fn tail(&self, k: &mut KeyBuf) -> Result<(), MdError> {
-        k.id(self.bucket.as_bytes())?.esc(self.key.as_bytes());
+    fn start(&self, tenant: &[u8; 16], namespace: &[u8; 16]) -> Result<KeyBuf, MdError> {
+        group_start(tenant, namespace, &self.bucket, &self.key, Self::FAMILY)
+    }
+    fn tail(&self, _k: &mut KeyBuf) -> Result<(), MdError> {
+        // grouped (D37 K1): the group prefix carries the whole (bucket_id, key) tuple
         Ok(())
     }
 }
@@ -2144,10 +2318,11 @@ pub trait GuardedTxn: Send {
         let _ = (stream_kind, partition);
         async { Err(NvStxError::builder(nv_stx_errors::err::ERR_FEATURE_DISABLED).build()) }
     }
-    /// Commits, writing `marker` in the same transaction for a publication (INV-MD-60).
+    /// Commits, writing `marker` in the same transaction for a publication (INV-MD-60), at the placement the caller
+    /// chose ([`MarkerPut`]).
     fn commit(
         self,
-        marker: Option<PublicationMarker>,
+        marker: Option<MarkerPut>,
     ) -> impl Future<Output = Result<CommitOutcome, MdError>> + Send
     where
         Self: Sized;
@@ -2243,9 +2418,10 @@ pub fn snapshot_key<R: SnapshotRecord>(
     let key = k.encode(scope)?;
     let (h, _) = crate::key::read_header(&key)?;
     // SEAM-03 INV-MD-62: a snapshot reads only keys of its own scope and of the record's family, refused before a read
+    // (D37 K1: a grouped key's family is its logical family byte)
     let in_scope = R::DOMAIN == scope.domain
         && h.domain == scope.domain
-        && h.family == R::FAMILY
+        && h.record_family == R::FAMILY
         && h.tenant == Some(*scope.tenant.as_bytes())
         && h.namespace == Some(*scope.namespace.as_bytes());
     if !in_scope {
