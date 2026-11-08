@@ -1,0 +1,416 @@
+//! The bed binding seed's logic (WP-D1-07 task 3 (2b); SEAM-03 §3.6.11 R22/R23, OD-MD-29). Bed tooling only: an
+//! example built with the `bed-config-source` feature, never packaged (SEAM-01 INV-WS-50).
+//!
+//! In order, and stopping at the first refusal (the order of `bed-seed-bucket`):
+//! 1. **Arguments.** Every flag takes a value. `--tenant`, `--namespace` and `--bucket` are the text IDs of
+//!    `bed-seed-bucket`'s JSON line. `--release-digest` is the release the binding pins, written as the storage
+//!    `[dev_gate]` `release_digest` is (64 lower-case hex digits, not all zero), so a bed gate and its binding name one
+//!    release. `--hooks` lists the subscribed hooks, from `put.admit` (sync, `--deadline-ms`, required unless
+//!    `--gate optional`) and `object.committed` (async); default both. `--schema-digest` (64 hex) defaults to all
+//!    zero: a bed release has no settings schema.
+//! 2. **Trust-domain gate, before any connection.** The meta-plane client chain (`--cert`) must verify to `--ca`
+//!    (SEAM-13 `VerifiedLeaf`), and its SAN URI 1 must name a `dev-*` domain. `--trust-domain`, if given, must equal
+//!    the verified domain; it is a second check, never the gate.
+//! 3. **Private files.** `--key`, the meta-plane TLS key, must be 0600 or tighter, owned by this uid and not a symlink
+//!    (the same known limit as `bed-seed-bucket`: the TiKV client reopens the key by path).
+//! 4. **Records.** The tool draws the binding and installation IDs from the OS random source.
+//! 5. **TiKV.** One transaction (`bed_source::seed_binding`): the bucket must be a bucket of the namespace, and must
+//!    never have been bound (no head row); otherwise nothing is written. It inserts the binding at generation 1 and
+//!    the bucket's head row at binding-set generation 1, both checked by CP-019's R22/R23 write-set rule first.
+//! 6. **Report.** It prints one JSON line of IDs.
+//!
+//! Exit codes: 0 written, 1 refused, 2 usage.
+
+use std::ffi::OsString;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use aws_lc_rs::rand::{SecureRandom, SystemRandom};
+use nv_stx_cp_019_tikv_metadata::bed_source::{
+    BindingSeed, BindingSeedOutcome, DevTrustDomain, read_private_file, seed_binding,
+};
+use nv_stx_cp_019_tikv_metadata::client::{
+    MetaCaBundle, MetaLink, MetaTls, install_crypto_provider, link_config,
+};
+use nv_stx_identity::names::{LeafUsage, VerifiedLeaf};
+use nv_stx_metadata::records::plugin_binding::{HookMode, MAX_DEADLINE_MS, Subscription};
+use nv_stx_types::NamespaceScope;
+use nv_stx_types::id::{BindingId, BucketId, InstallationId, NamespaceId, TenantId};
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, UnixTime};
+
+/// Every flag the tool accepts, each with one value. None carries a secret: the TLS key is a file.
+pub(crate) const FLAGS: &[&str] = &[
+    "--pd",
+    "--ca",
+    "--cert",
+    "--key",
+    "--tenant",
+    "--namespace",
+    "--bucket",
+    "--release-digest",
+    "--schema-digest",
+    "--hooks",
+    "--gate",
+    "--deadline-ms",
+    "--trust-domain",
+    "--meta-link",
+];
+
+pub(crate) const USAGE: &str = "usage: bed-seed-binding --pd <host:port> --ca <pem> --cert <pem> --key <0600 pem> \
+--tenant <tn_…> --namespace <ns_…> --bucket <bk_…> --release-digest <64 hex> [--schema-digest <64 hex>] \
+[--hooks put.admit,object.committed] [--gate required|optional] [--deadline-ms <1..=30000, default 5000>] \
+[--trust-domain <dev-…>] [--meta-link mtls|loopback-plaintext]";
+
+pub(crate) const EXIT_WRITTEN: i32 = 0;
+pub(crate) const EXIT_REFUSED: i32 = 1;
+pub(crate) const EXIT_USAGE: i32 = 2;
+
+/// The `put.admit` deadline when `--deadline-ms` is absent.
+pub(crate) const DEFAULT_DEADLINE_MS: u32 = 5_000;
+
+/// SEAM-16 §3.9 hook codes of the two hooks the bed binds.
+const PUT_ADMIT: u32 = 1;
+const OBJECT_COMMITTED: u32 = 8;
+
+/// The largest TLS key file read (a PEM private key is well under 1 KiB).
+const MAX_KEY_FILE: usize = 16 * 1024;
+
+/// How long the TiKV connection and write may take. A timeout during the commit can leave the binding stored; a
+/// re-run then reports the bucket as already bound.
+const STORE_LIMIT: Duration = Duration::from_secs(30);
+
+/// The parsed arguments.
+pub(crate) struct Args {
+    pub(crate) pd: String,
+    pub(crate) ca: PathBuf,
+    pub(crate) cert: PathBuf,
+    pub(crate) key: PathBuf,
+    pub(crate) scope: NamespaceScope,
+    pub(crate) bucket: BucketId,
+    pub(crate) release_digest: [u8; 32],
+    pub(crate) schema_digest: [u8; 32],
+    /// In strictly increasing hook order (R22).
+    pub(crate) subscriptions: Vec<Subscription>,
+    pub(crate) trust_domain: Option<String>,
+    /// `--meta-link` (`mtls` when absent): how the write reaches PD/TiKV. The trust-domain gate runs either way.
+    pub(crate) meta_link: Option<String>,
+}
+
+/// 64 lower-case hex digits, the storage `[dev_gate]` form.
+pub(crate) fn digest(s: &str) -> Option<[u8; 32]> {
+    let b = s.as_bytes();
+    if b.len() != 64 {
+        return None;
+    }
+    let nib = |c: u8| match c {
+        b'0'..=b'9' => Some(c - b'0'),
+        b'a'..=b'f' => Some(c - b'a' + 10),
+        _ => None,
+    };
+    let mut out = [0u8; 32];
+    let (pairs, _) = b.as_chunks::<2>();
+    for (o, &[hi, lo]) in out.iter_mut().zip(pairs) {
+        *o = (nib(hi)? << 4) | nib(lo)?;
+    }
+    Some(out)
+}
+
+fn subscriptions(
+    hooks: &str,
+    required: bool,
+    deadline_ms: u32,
+) -> Result<Vec<Subscription>, String> {
+    let (mut admit, mut committed) = (false, false);
+    for h in hooks.split(',') {
+        let seen = match h {
+            "put.admit" => &mut admit,
+            "object.committed" => &mut committed,
+            _ => return Err("--hooks takes put.admit and object.committed only".into()),
+        };
+        if *seen {
+            return Err("--hooks names a hook twice".into());
+        }
+        *seen = true;
+    }
+    let mut v = Vec::new();
+    if admit {
+        v.push(Subscription {
+            hook: PUT_ADMIT,
+            mode: HookMode::Sync as i32,
+            // SEAM-16 INV-EXT-18: a required gate never fails open; optional only when asked for by name
+            required,
+            deadline_ms,
+        });
+    }
+    if committed {
+        v.push(Subscription {
+            hook: OBJECT_COMMITTED,
+            mode: HookMode::Async as i32,
+            required: false,
+            deadline_ms: 0,
+        });
+    }
+    Ok(v)
+}
+
+/// Parses the command line (without the program name).
+///
+/// # Errors
+/// A usage message naming the flag, never a value.
+pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Args, String> {
+    let mut it = args.into_iter();
+    let mut seen: Vec<(&'static str, String)> = Vec::new();
+    while let Some(flag) = it.next() {
+        let flag = flag
+            .into_string()
+            .map_err(|_| "a flag is not UTF-8".to_string())?;
+        let known = FLAGS
+            .iter()
+            .find(|f| **f == flag)
+            .ok_or_else(|| format!("unknown flag {flag}"))?;
+        if seen.iter().any(|(f, _)| f == known) {
+            return Err(format!("{known} given twice"));
+        }
+        let value = it
+            .next()
+            .and_then(|v| v.into_string().ok())
+            .ok_or_else(|| format!("{known} needs a UTF-8 value"))?;
+        seen.push((known, value));
+    }
+    let opt = |f: &str| seen.iter().find(|(k, _)| *k == f).map(|(_, v)| v.clone());
+    let get = |f: &str| opt(f).ok_or_else(|| format!("{f} is required"));
+    let path = |f: &str| get(f).map(PathBuf::from);
+    let release_digest = digest(&get("--release-digest")?)
+        .filter(|d| *d != [0u8; 32])
+        .ok_or("--release-digest is not 64 lower-case hex digits naming a release")?;
+    let schema_digest = match opt("--schema-digest") {
+        None => [0u8; 32],
+        Some(s) => digest(&s).ok_or("--schema-digest is not 64 lower-case hex digits")?,
+    };
+    let required = match opt("--gate").as_deref() {
+        None | Some("required") => true,
+        Some("optional") => false,
+        Some(_) => return Err("--gate must be required or optional".into()),
+    };
+    let deadline_ms = match opt("--deadline-ms") {
+        None => DEFAULT_DEADLINE_MS,
+        Some(s) => s
+            .parse::<u32>()
+            .ok()
+            .filter(|d| (1..=MAX_DEADLINE_MS).contains(d))
+            .ok_or("--deadline-ms is not 1..=30000")?,
+    };
+    let hooks = opt("--hooks").unwrap_or_else(|| "put.admit,object.committed".into());
+    Ok(Args {
+        pd: get("--pd")?,
+        ca: path("--ca")?,
+        cert: path("--cert")?,
+        key: path("--key")?,
+        scope: NamespaceScope {
+            tenant: get("--tenant")?
+                .parse::<TenantId>()
+                .map_err(|_| "--tenant is not a tenant ID".to_string())?,
+            namespace: get("--namespace")?
+                .parse::<NamespaceId>()
+                .map_err(|_| "--namespace is not a namespace ID".to_string())?,
+        },
+        bucket: get("--bucket")?.parse::<BucketId>().map_err(|_| {
+            "--bucket is not a bucket ID (bed-seed-bucket's \"bucket\")".to_string()
+        })?,
+        release_digest,
+        schema_digest,
+        subscriptions: subscriptions(&hooks, required, deadline_ms)?,
+        trust_domain: opt("--trust-domain"),
+        meta_link: match opt("--meta-link") {
+            None => None,
+            Some(v) if v == "mtls" || v == "loopback-plaintext" => Some(v),
+            Some(_) => return Err("--meta-link must be mtls or loopback-plaintext".into()),
+        },
+    })
+}
+
+fn certs(path: &Path) -> Result<Vec<CertificateDer<'static>>, String> {
+    let v = CertificateDer::pem_file_iter(path)
+        .map_err(|_| format!("{} is not readable PEM", path.display()))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| format!("{} is not readable PEM", path.display()))?;
+    if v.is_empty() {
+        return Err(format!("{} holds no certificate", path.display()));
+    }
+    Ok(v)
+}
+
+fn mint16(rng: &SystemRandom) -> Result<[u8; 16], String> {
+    loop {
+        let mut b = [0u8; 16];
+        rng.fill(&mut b)
+            .map_err(|_| "the OS random source failed".to_string())?;
+        // SEAM-02 INV-DM-24: an all-zero ID is invalid; draw again
+        if b != [0u8; 16] {
+            return Ok(b);
+        }
+    }
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// Where step 5 writes the binding. The tool uses [`TikvWriter`]; the tests run the same library transaction over an
+/// in-memory store instead.
+pub(crate) trait BindingWriter {
+    /// Runs `bed_source::seed_binding`'s transaction for `seed`; only a `Written` outcome writes anything.
+    ///
+    /// # Errors
+    /// A message naming the class of the store's refusal, never a value.
+    fn write(&self, a: &Args, seed: &BindingSeed) -> Result<BindingSeedOutcome, String>;
+}
+
+/// The real write: `bed_source::seed_binding` over the meta-plane mTLS client of `--pd`, `--ca`, `--cert`, `--key`.
+pub(crate) struct TikvWriter;
+
+impl BindingWriter for TikvWriter {
+    fn write(&self, a: &Args, seed: &BindingSeed) -> Result<BindingSeedOutcome, String> {
+        install_crypto_provider()
+            .map_err(|_| "the aws-lc-rs crypto provider cannot be installed")?;
+        let tls = MetaTls {
+            // the seed tool's --ca is the meta-plane CA it verifies PD/TiKV against
+            ca: MetaCaBundle::from_meta_plane_pem(a.ca.clone()),
+            cert: a.cert.clone(),
+            key: a.key.clone(),
+        };
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .map_err(|_| "no async runtime")?;
+        let link = MetaLink::named(a.meta_link.as_deref(), tls)?;
+        let pd = vec![a.pd.clone()];
+        let cfg = link_config(&link, &pd, Duration::from_secs(10))
+            .ok_or("--meta-link loopback-plaintext needs a loopback --pd")?;
+        rt.block_on(async {
+            let write = async {
+                let client = tikv_client::TransactionClient::new_with_config(pd, cfg)
+                    .await
+                    .map_err(|_| "the metadata store cannot be reached".to_string())?;
+                seed_binding(&client, seed).await.map_err(|e| {
+                    format!(
+                        "the metadata store refused the binding: {}",
+                        e.code().name().unwrap_or("an unregistered code")
+                    )
+                })
+            };
+            tokio::time::timeout(STORE_LIMIT, write)
+                .await
+                .unwrap_or_else(|_| {
+                    Err("the metadata store did not answer in time (the binding may have been stored; a re-run \
+                         reports the bucket as bound)"
+                        .into())
+                })
+        })
+    }
+}
+
+/// Runs the tool; returns its exit code. Messages go to `err`, the one result line to `out`.
+pub(crate) fn run(
+    args: impl IntoIterator<Item = OsString>,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
+    run_with(args, out, err, &TikvWriter)
+}
+
+/// [`run`] with the store write supplied. The key file is always judged by this process's own uid view.
+pub(crate) fn run_with(
+    args: impl IntoIterator<Item = OsString>,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+    writer: &dyn BindingWriter,
+) -> i32 {
+    let a = match parse(args) {
+        Ok(a) => a,
+        Err(m) => {
+            let _ = writeln!(err, "bed-seed-binding: {m}\n{USAGE}");
+            return EXIT_USAGE;
+        }
+    };
+    match seed(&a, writer) {
+        Ok(line) => {
+            let _ = writeln!(out, "{line}");
+            EXIT_WRITTEN
+        }
+        Err(m) => {
+            let _ = writeln!(err, "bed-seed-binding: refused: {m}");
+            EXIT_REFUSED
+        }
+    }
+}
+
+fn seed(a: &Args, writer: &dyn BindingWriter) -> Result<String, String> {
+    // 2. the gate, before any connection
+    let chain = certs(&a.cert)?;
+    let anchors = certs(&a.ca)?;
+    let leaf = VerifiedLeaf::verify(&chain, &anchors, UnixTime::now(), LeafUsage::ClientAuth)
+        .map_err(|c| format!("the meta-plane leaf does not verify: {}", c.as_str()))?;
+    // SEAM-13 INV-ID-17: a production identity never seeds a bed record; the domain comes from the verified leaf only
+    let domain = DevTrustDomain::from_verified(&leaf, None).map_err(|e| e.to_string())?;
+    if let Some(td) = &a.trust_domain
+        && td != domain.as_str()
+    {
+        return Err("--trust-domain differs from the verified leaf's trust domain".into());
+    }
+    // 3. the private file, before any connection
+    // SEAM-13 INV-ID-14: a key file another user could read or control is never used
+    read_private_file(&a.key, MAX_KEY_FILE).map_err(|e| e.to_string())?;
+    // 4. the records
+    let rng = SystemRandom::new();
+    let s = BindingSeed {
+        scope: a.scope,
+        bucket: a.bucket,
+        binding: BindingId::from_bytes(mint16(&rng)?).map_err(|_| "binding ID")?,
+        installation: InstallationId::from_bytes(mint16(&rng)?).map_err(|_| "installation ID")?,
+        release_digest: a.release_digest,
+        schema_digest: a.schema_digest,
+        subscriptions: a.subscriptions.clone(),
+    };
+    // 5. TiKV
+    match writer.write(a, &s)? {
+        BindingSeedOutcome::Written => {}
+        BindingSeedOutcome::AlreadyBound => {
+            return Err(
+                "the bucket has been bound before (it has a binding-set head row); this tool writes a bucket's \
+                 first binding only; nothing written"
+                    .into(),
+            );
+        }
+        BindingSeedOutcome::BucketAbsent => {
+            return Err("the namespace has no such bucket: seed it with bed-seed-bucket first; nothing written".into());
+        }
+    }
+    // 6. the report: IDs only
+    let hooks: Vec<&str> = a
+        .subscriptions
+        .iter()
+        .map(|s| {
+            if s.hook == PUT_ADMIT {
+                "put.admit"
+            } else {
+                "object.committed"
+            }
+        })
+        .collect();
+    Ok(serde_json::json!({
+        "tenant": a.scope.tenant.to_text(),
+        "namespace": a.scope.namespace.to_text(),
+        "bucket": a.bucket.to_text(),
+        "binding": s.binding.to_text(),
+        "installation": s.installation.to_text(),
+        "binding_generation": 1,
+        "binding_set_generation": 1,
+        "release_digest": hex(&a.release_digest),
+        "hooks": hooks,
+        "trust_domain": domain.as_str(),
+    })
+    .to_string())
+}
