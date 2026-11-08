@@ -1387,6 +1387,7 @@ ARCH (ADMIN §2 L80-L83; MVP §15 L1041-L1043)]:
 | `data.reader` / `data.writer` / `data.full` | Namespace, Bucket or Prefix | read+list / write+delete+tag / both + multipart | yes; never retention bypass, legal hold or `WRITE_DAC` |
 | `automation.*` | any | narrow sets for service accounts | as bound |
 | `node.admin`, `node.operator`, `node.read-only`, `node.recovery`, `node.console-delegate`, `node.kms-officer`, `dev.session` | Node | §3.19 | none |
+| `console.admin`, `console.read-only` (#1330, lands with it) | Console | §3.19 "Console administrator roles" | none |
 
 [PROPOSED] A user who creates a bucket receives an explicit, audited, revocable `data.full` binding on that bucket
 in the same transaction, unless the namespace profile disables it (OD-AUZ-26). Ownership never implies data rights
@@ -2682,6 +2683,27 @@ L338), and full source/core debugging uses scoped grants (COV §5 L136).
 | Break-glass on `nv-stxctl` | explicit node-realm selection with SEAM-17's `--local --authority node` (§3.24.1 there); same validation and audit; cannot bypass retention, admission or quorum [ARCH] (MVP §15 L1071, L1073) |
 | First cluster super administrator | single-use operation while the system realm has no `system.super-admin` binding; requires a `node.admin` session on an admitted cluster member plus the cluster bootstrap secret created at cluster formation and shown once locally; creates a platform principal with an operator-chosen credential; then closed for the cluster lifetime [PROPOSED] |
 | Console channel | the card authorizes each request against the binding's delegated action set and binding generation; the console administrator's identity is recorded as `on_behalf_of` for audit only [PROPOSED] (DIST §4 L115) |
+
+[PROPOSED] (#1330, lane nv-stx4, lands with it; WP-D1-01 T3, the XO's narrowed shape and the SEAM-14 (nv-stx7) and
+SEAM-23 (nv-stx3) owners' conditions of 8 November 2026) **Console administrator roles.** The console's own broker
+(§2) gives each console administrator one role, and one action gate in nv-stx-console's router decides every route
+before any handler, from SEAM-23 §11's action per route:
+
+| Role | Holds |
+|---|---|
+| `console.admin` | every console action |
+| `console.read-only` | only the routes whose row is marked `read` |
+
+| Condition | Rule |
+|---|---|
+| 1. The role on every write | the role is a code byte on the console store's `0xC002` admin record, written on every write of that record (the first administrator `init` creates is `console.admin`). Only a legacy record without the byte reads as `console.admin`, so an upgrade locks nobody out; an unknown code decodes as unknown and holds no console action (never admin), with a deny test |
+| 2. Explicit read flags | `ROUTE_ACTIONS` has one row per served console route, with its action and an explicit `read` flag, never derived from the HTTP method. Reads: the pending-authorizations list, the registered-devices list, the `/dev/v1` sessions, os-actions, builds and artifacts listings. Not reads: the `user_code` lookup (a live-code oracle), one authorization, the grants, one device, artifact items, bundles, core-bootstraps and every write. An unlisted route needs `console.admin` (deny by default); `/v1/me` and `/v1/auth/` act on the caller's own account |
+| 3. The live role | the gate reads the role from the store on every request, so a demotion applies to the caller's next request with no session change; a refusal is `AUZ_DENIED` (403). `GET /v1/me` reports the stored role. The test demotes and re-promotes one live session |
+| 4. Lockout and audit, owed | no route changes a role yet. The route that adds it also adds the last-`console.admin` lockout check and a `con.*` audit kind for the change (SEAM-23/SEAM-18, for example `con.admin.role_changed`); until then neither is owed |
+
+Rollback: an older nv-stx-console cannot open a store whose `0xC002` record carries the role byte. It reads the record
+as damaged and fails closed, never as admin. Going back past #1330 therefore needs the store
+from before the upgrade, or the newer binary.
 
 [PROPOSED] Node-scope persistence. The node realm lives in the SEAM-19 §3.20 host installation journal (bounded,
 crash-safe, holding trust and node credentials and consumed claims [ARCH] (ADMIN §1.1 L36)); SEAM-19 owns the file
