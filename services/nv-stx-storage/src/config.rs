@@ -72,7 +72,17 @@ pub(crate) struct Values {
     #[cfg(feature = "dev-gate")]
     #[serde(default)]
     dev_gate: Option<DevGateValues>,
+    /// BENCH CEILING ONLY, NOT CRASH-SAFE ([`BENCH_ACK_KEY`]): only a `bench-ack-before-publish` build accepts it; every
+    /// other build refuses it as an unknown key (exit 78). Even there it takes effect only with the environment marker
+    /// (`exec::bench_ack::gate`).
+    #[cfg(feature = "bench-ack-before-publish")]
+    #[serde(default)]
+    bench_ack_before_publish: bool,
 }
+
+/// The key of the bench ceiling switch (XO GO 8 November 2026).
+#[cfg(feature = "bench-ack-before-publish")]
+pub(crate) const BENCH_ACK_KEY: &str = "bench_ack_before_publish";
 
 /// `[dev_gate]` (bed only, `dev-gate` builds): where `nv-stx-plugin dev --serve` listens and what its `HELLO` must pin.
 /// Absent: the zero-plugin host answers put.admit. Present: every PutObject runs put.admit through it, and a missing or
@@ -324,6 +334,9 @@ pub(crate) struct StorageConfig {
     /// WP-D1-07 slice 2: the development gate ([`DEV_GATE_KEY`]); `None` keeps the zero-plugin host.
     #[cfg(feature = "dev-gate")]
     pub(crate) dev_gate: Option<nv_stx_dev_gate::DevGateConfig>,
+    /// The bench ceiling switch ([`BENCH_ACK_KEY`]); the start refuses it without the environment marker.
+    #[cfg(feature = "bench-ack-before-publish")]
+    pub(crate) bench_ack_before_publish: bool,
     /// The effective-config generation.
     pub(crate) generation: u64,
 }
@@ -699,6 +712,8 @@ fn parse_inner(
         inline_max,
         #[cfg(feature = "dev-gate")]
         dev_gate: dev_gate(v.dev_gate.as_ref())?,
+        #[cfg(feature = "bench-ack-before-publish")]
+        bench_ack_before_publish: v.bench_ack_before_publish,
         generation: eff.generation,
     })
 }

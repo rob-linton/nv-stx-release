@@ -895,3 +895,39 @@ fn a_production_build_refuses_the_metadata_trust_bundle() {
     v["identity"] = json!({ "files": { "metadata_trust_bundle": "/etc/nvstx-bed/meta-ca.pem" } });
     assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY");
 }
+
+/// BENCH CEILING, the hard gate's config half (a): every build without `bench-ack-before-publish` (default, generic,
+/// the bed builds) refuses `bench_ack_before_publish` as an unknown key (exit 78), true or false, so no product config
+/// can ask for an answer before publication. PRESERVE pair: the same values without the key load.
+#[cfg(not(feature = "bench-ack-before-publish"))]
+#[test]
+fn the_bench_ceiling_key_is_an_unknown_key_without_the_feature() {
+    for on in [true, false] {
+        let mut v = values("no-bench");
+        v["bench_ack_before_publish"] = json!(on);
+        assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY");
+    }
+    assert!(parse_t(&file(values("no-bench-ok"), ROLE)).is_ok());
+}
+
+/// BENCH CEILING: a `bench-ack-before-publish` build takes the key (the environment marker is checked at start,
+/// `exec::bench_ack::gate`); absent is off. DENY: a value that is not a boolean is refused.
+#[cfg(feature = "bench-ack-before-publish")]
+#[test]
+fn the_bench_build_takes_the_bench_ceiling_key() {
+    let mut v = values("bench");
+    v[BENCH_ACK_KEY] = json!(true);
+    assert!(
+        parse_t(&file(v, ROLE))
+            .expect("valid")
+            .bench_ack_before_publish
+    );
+    assert!(
+        !parse_t(&file(values("bench-absent"), ROLE))
+            .expect("valid")
+            .bench_ack_before_publish
+    );
+    let mut v = values("bench-bad");
+    v[BENCH_ACK_KEY] = json!("yes");
+    assert!(matches!(refused(v), StorageConfigError::Effective(_)));
+}

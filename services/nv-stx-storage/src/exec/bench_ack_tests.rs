@@ -1,0 +1,211 @@
+//! The bench ceiling's gate, order and read barrier (`exec::bench_ack`). Every DENY has its PRESERVE on the same state.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use nv_stx_rpc::proto::exec as px;
+use nv_stx_types::id::BucketId;
+
+use super::bench_ack::{
+    BenchAck, MARKER, MARKER_ENV, MAX_PENDING, READ_BARRIER, Ticket, gate, meta_bucket,
+    read_barrier,
+};
+
+fn bucket(b: u8) -> BucketId {
+    BucketId::from_bytes([b; 16]).unwrap()
+}
+
+/// How long a test lets a waiter run to show that it is still waiting.
+const STILL: Duration = Duration::from_millis(200);
+
+/// DENY: the config key without the marker, or with another value, refuses the start with a message naming the key and
+/// the marker. PRESERVE: the key with the marker starts it; no key is no ceiling, whatever the environment says.
+#[test]
+fn the_key_without_the_marker_refuses_the_start() {
+    for marker in [
+        None,
+        Some(""),
+        Some("ceiling"),
+        Some("CEILING-NOT-CRASH-SAFE"),
+    ] {
+        let e = gate(true, marker).expect_err("refused");
+        assert!(
+            e.contains(crate::config::BENCH_ACK_KEY)
+                && e.contains(MARKER_ENV)
+                && e.contains(MARKER),
+            "{e}"
+        );
+    }
+    assert!(gate(true, Some(MARKER)).unwrap().is_some());
+    assert!(gate(false, None).unwrap().is_none());
+    assert!(gate(false, Some(MARKER)).unwrap().is_none());
+}
+
+/// The read barrier waits for the bucket's pending publication and ends when it finishes; another bucket never waits;
+/// a bound that runs out answers `false` (refused as unavailable), and the count returns to 0 after the finish.
+#[test]
+fn the_read_barrier_waits_for_the_buckets_publication() {
+    let ack = BenchAck::default();
+    let t = ack.admit(bucket(1), b"k").unwrap();
+    assert_eq!(ack.pending(bucket(1)), 1);
+    // PRESERVE: another bucket does not wait
+    assert!(ack.wait_bucket(bucket(2), Duration::ZERO));
+    // DENY: the bound runs out while the publication is pending
+    assert!(!ack.wait_bucket(bucket(1), Duration::from_millis(20)));
+    let done = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        let waiter = s.spawn(|| {
+            let ok = ack.wait_bucket(bucket(1), READ_BARRIER);
+            done.store(true, Ordering::SeqCst);
+            ok
+        });
+        std::thread::sleep(STILL);
+        assert!(
+            !done.load(Ordering::SeqCst),
+            "the read went ahead of the publication"
+        );
+        ack.finish(&t);
+        assert!(waiter.join().unwrap(), "the read went on once it finished");
+    });
+    assert_eq!(ack.pending(bucket(1)), 0);
+    assert!(ack.wait_bucket(bucket(1), Duration::ZERO));
+}
+
+/// A key's publications take their turns in answer order: the second waits for the first; another key of the same
+/// bucket does not (keys publish concurrently); the normal path's key wait sees both.
+#[test]
+fn a_keys_publications_run_in_answer_order() {
+    let ack = BenchAck::default();
+    let first = ack.admit(bucket(1), b"k").unwrap();
+    let second = ack.admit(bucket(1), b"k").unwrap();
+    let other = ack.admit(bucket(1), b"other").unwrap();
+    // PRESERVE: the first and another key's go at once
+    ack.wait_turn(&first);
+    ack.wait_turn(&other);
+    assert!(!ack.wait_key(bucket(1), b"k", Duration::from_millis(20)));
+    let went = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        let h = s.spawn(|| {
+            ack.wait_turn(&second);
+            went.store(true, Ordering::SeqCst);
+        });
+        std::thread::sleep(STILL);
+        // DENY: the second does not overtake the first
+        assert!(!went.load(Ordering::SeqCst));
+        ack.finish(&first);
+        h.join().unwrap();
+    });
+    assert!(went.load(Ordering::SeqCst));
+    ack.finish(&second);
+    assert!(ack.wait_key(bucket(1), b"k", Duration::ZERO));
+    assert_eq!(
+        ack.pending(bucket(1)),
+        1,
+        "the other key's is still pending"
+    );
+    ack.finish(&other);
+    assert_eq!(ack.pending(bucket(1)), 0);
+}
+
+/// DENY: past `MAX_PENDING` no place is given (the PUT takes the normal path). PRESERVE: one finish frees one place.
+#[test]
+fn the_pending_publications_are_bounded() {
+    let ack = BenchAck::default();
+    let held: Vec<Ticket> = (0..MAX_PENDING)
+        .map(|i| ack.admit(bucket(1), &i.to_be_bytes()).unwrap())
+        .collect();
+    assert!(ack.admit(bucket(2), b"k").is_none());
+    ack.finish(&held[0]);
+    assert!(ack.admit(bucket(2), b"k").is_some());
+}
+
+/// The async barrier (the META host's) waits on a task without blocking the runtime, and ends at the finish; its bound
+/// running out answers `false`.
+#[test]
+fn the_async_barrier_waits_on_the_runtime() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let ack = Arc::new(BenchAck::default());
+    let t = ack.admit(bucket(1), b"k").unwrap();
+    assert!(!rt.block_on(ack.wait_bucket_async(bucket(1), Duration::from_millis(20))));
+    let a2 = Arc::clone(&ack);
+    let waiter = rt.spawn(async move { a2.wait_bucket_async(bucket(1), READ_BARRIER).await });
+    std::thread::sleep(STILL);
+    assert!(
+        !waiter.is_finished(),
+        "the META read went ahead of the publication"
+    );
+    ack.finish(&t);
+    assert!(rt.block_on(waiter).unwrap());
+    // PRESERVE: another bucket never waits
+    assert!(rt.block_on(ack.wait_bucket_async(bucket(2), Duration::ZERO)));
+}
+
+/// Whether `read_barrier` held a Dispatch of kind `k` back while its bucket had a pending publication (it is released
+/// after [`STILL`] either way, so a held one then goes on).
+fn held_back(k: &px::target_identity::Kind) -> bool {
+    let ack = BenchAck::default();
+    let t = ack.admit(bucket(9), b"k").unwrap();
+    std::thread::scope(|s| {
+        let h = s.spawn(|| read_barrier(&ack, Some(k), Some(bucket(9))));
+        std::thread::sleep(STILL);
+        let held = !h.is_finished();
+        ack.finish(&t);
+        assert!(
+            h.join().unwrap(),
+            "it goes on once the publication finished"
+        );
+        held
+    })
+}
+
+/// DENY: a GET, DELETE and Complete of a bucket with a pending publication wait for it (the exec read barrier).
+/// PRESERVE: a PUT, UploadPart and multipart Create or Abort do not, and neither does a Dispatch naming no bucket.
+#[test]
+fn the_exec_barrier_holds_reads_deletes_and_completes_only() {
+    use px::target_identity::Kind;
+    for k in [
+        Kind::Read(px::ReadTarget::default()),
+        Kind::Delete(px::DeleteTarget::default()),
+        Kind::Complete(px::CompleteTarget::default()),
+    ] {
+        assert!(held_back(&k), "{k:?} went ahead of the publication");
+    }
+    for k in [
+        Kind::Put(px::PutTarget::default()),
+        Kind::Part(px::PartTarget::default()),
+        Kind::Upload(px::UploadTarget::default()),
+    ] {
+        assert!(!held_back(&k), "{k:?} waited");
+    }
+    let ack = BenchAck::default();
+    let _t = ack.admit(bucket(1), b"k").unwrap();
+    assert!(read_barrier(
+        &ack,
+        Some(&Kind::Read(px::ReadTarget::default())),
+        None
+    ));
+}
+
+/// `meta_bucket` has no bucket for a method that reads no object of one (ListBuckets, LookupCredential) or for a body
+/// that does not decode: those never wait. Its positive half (a ResolveRead's bucket, and the META host waiting on it)
+/// is `meta_host::tests::bench::a_resolve_read_waits_for_the_buckets_background_publication`.
+#[test]
+fn the_meta_barrier_ignores_other_methods_and_garbage() {
+    use nv_stx_cp_019_tikv_metadata::lb_adapter::method as m;
+    for method in [
+        m::RESOLVE_READ,
+        m::LIST_OBJECTS,
+        m::LIST_UPLOADS,
+        m::LIST_PARTS,
+        m::LIST_BUCKETS,
+        m::LOOKUP_CREDENTIAL,
+    ] {
+        assert_eq!(meta_bucket(method, b"\xff\xff\xff"), None, "{method}");
+    }
+}

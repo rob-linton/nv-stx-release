@@ -1507,6 +1507,164 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
     }
 }
 
+/// BENCH CEILING ONLY, NOT CRASH-SAFE (`super::bench_ack`): what [`PutExec::permit_early`] answers.
+#[cfg(feature = "bench-ack-before-publish")]
+#[derive(Debug)]
+pub(crate) enum Early {
+    /// The terminal `Completed`, built before the publication, and the publication to run in the background.
+    Acked(Box<px::Completed>, Box<super::bench_ack::Job>),
+    /// What [`PutExec::permit`] would answer (a refusal or `Ignored`); nothing was published.
+    Answer(PutAnswer),
+}
+
+#[cfg(feature = "bench-ack-before-publish")]
+impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
+    /// The object key's wire bytes (the bench ceiling orders background publications per key).
+    pub(crate) fn key_bytes(&self) -> &[u8] {
+        self.req.key.as_bytes()
+    }
+
+    /// Whether this stream may be answered before its publication: a whole, unconditional PutObject (no `If-Match` /
+    /// `If-None-Match`, guard G3), written as records (not B4 inline), in one publication (no chunks), with no selected
+    /// transform, whose body is complete and whose outcome is still open. Everything else takes the normal path.
+    pub(crate) fn early_eligible(&self) -> bool {
+        let Some(ready) = self.ready.as_ref() else {
+            return false;
+        };
+        let raw = self.ctx.bucket().is_some_and(|b| {
+            matches!(b.deduplication, nv_stx_types::profile::Selection::None)
+                && matches!(b.compression, nv_stx_types::profile::Selection::None)
+                && matches!(
+                    b.encryption.mode,
+                    nv_stx_types::context::EncryptionSummary::None
+                )
+        });
+        self.outcome == Outcome::Pending
+            && self.part.is_none()
+            && matches!(self.req.conditional, PutCondition::None)
+            && ready.inline().is_none()
+            && chunk_count(ready.receipts().len()) == 0
+            && raw
+    }
+
+    /// The permit of an [`Self::early_eligible`] stream, answered before its publication. Steps 1-4 run exactly as
+    /// [`Self::permit`] runs them, the SEAM-14 `PUBLISH` re-run included, over the permit's own view read here (the
+    /// D36 fold is not used: it would move the re-run into the publication, after the answer). Then the `Completed`
+    /// is built from what the stream already holds (generation, ETag, commit, `null` version, the caller's audit
+    /// evidence: the T1 `AuditRef` exists only once the publication commits), and the publication is returned as a
+    /// [`super::bench_ack::Job`] holding the same request [`Self::publish_prepared`] would publish, less the gate.
+    #[cfg(feature = "bed-config-source")]
+    #[allow(clippy::too_many_arguments, reason = "the permit's inputs, one each")]
+    pub(crate) async fn permit_early<S, G>(
+        &mut self,
+        session: &ExecSession,
+        reads: &ExecReads<S, G>,
+        peer_admission: AdmissionRef,
+        p: &px::FinalValidationPermit,
+        audit: px::AuditEvidence,
+        committed_at_ns: i64,
+        at: Instant,
+    ) -> Early
+    where
+        S: PolicyStateStore + Sync,
+        G: GuardStandIns + Sync,
+    {
+        if !self.early_eligible() {
+            return Early::Answer(PutAnswer::Refused(internal(PutCheck::Order)));
+        }
+        let (scope, bucket) = self.read_scope();
+        let t = super::spans::Timer::start();
+        let view = reads
+            .view(&session.peer, peer_admission, scope, Some(bucket))
+            .await;
+        t.end("cp019.permit_view", view.is_ok());
+        let view = view.ok();
+        // PILOT (D9-4): step 6 over the admitted guard digest, as permit_over_reads' unfolded path
+        let pilot = view
+            .as_ref()
+            .map(|v| super::bed_authority::PilotView::new(v, Some(self.guard_digest)));
+        let authority = pilot.as_ref().map(|v| v as &dyn ExecAuthority);
+        let prepared = match self.prepare(session, authority, p, at) {
+            Ok(Some(prepared)) => prepared,
+            Ok(None) => return Early::Answer(PutAnswer::Ignored),
+            Err(r) => return Early::Answer(PutAnswer::Refused(r)),
+        };
+        self.early_answer(prepared, audit, committed_at_ns)
+    }
+
+    /// The `Completed` of a prepared stream and its background publication (see [`Self::permit_early`]).
+    fn early_answer(
+        &mut self,
+        prepared: Prepared,
+        audit: px::AuditEvidence,
+        committed_at_ns: i64,
+    ) -> Early {
+        // D9: evidence that could never make a valid Completed is refused before anything is answered or published
+        let probe = px::Completed {
+            outcome: Some(px::Outcome {
+                kind: Some(px::outcome::Kind::Committed(
+                    self.committed_outcome(self.req.generation, &prepared.etag),
+                )),
+            }),
+            audit: Some(audit.clone()),
+        };
+        if validate_completed(&probe, TargetKind::Put, self.commit_id.as_bytes()).is_err() {
+            let r = internal(PutCheck::Audit);
+            return Early::Answer(PutAnswer::Refused(self.abandon(r)));
+        }
+        // the IDs publish_folded draws, drawn here, before the answer
+        let (Ok(audit_event_id), Ok(outbox_event_id), Ok(handoff_event_id)) = (
+            ids::mint::<Storage, AuditEventKind>(&mut self.entropy),
+            ids::mint::<Storage, OutboxEventKind>(&mut self.entropy),
+            ids::mint::<Storage, OutboxEventKind>(&mut self.entropy),
+        ) else {
+            let r = internal(PutCheck::Engine);
+            return Early::Answer(PutAnswer::Refused(self.abandon(r)));
+        };
+        let Some(ready) = self.ready.take() else {
+            let r = internal(PutCheck::Order);
+            return Early::Answer(PutAnswer::Refused(self.abandon(r)));
+        };
+        // from here metadata may reference the records: the stream's segments are kept whatever the outcome
+        self.publish_began = true;
+        let outcome = self.committed_outcome(self.req.generation, &prepared.etag);
+        // SEAM-05 INV-IO-01: BENCH CEILING ONLY, deliberately broken: this success precedes Committed (not crash-safe)
+        match self.worker.committed(outcome, audit) {
+            Ok(c) => {
+                self.outcome = Outcome::Resolved;
+                Early::Acked(
+                    Box::new(c),
+                    Box::new(super::bench_ack::Job {
+                        ctx: Arc::clone(&self.ctx),
+                        put: self.req.clone(),
+                        verdict: prepared.verdict,
+                        ready,
+                        commit_id: self.commit_id,
+                        manifest_id: self.manifest_id,
+                        etag: prepared.etag,
+                        committed_at_ns,
+                        placement_generation: self.placement,
+                        audit_event_id,
+                        outbox_event_id,
+                        handoff_event_id,
+                    }),
+                )
+            }
+            // unreachable after the evidence check; nothing was answered and nothing is published
+            Err(_) => {
+                let r = internal(PutCheck::Audit);
+                Early::Answer(PutAnswer::Refused(self.abandon(r)))
+            }
+        }
+    }
+
+    /// Test only: this stream's precondition (admission carries none today; the lb refuses a conditional PUT).
+    #[cfg(test)]
+    pub(crate) fn with_condition(&mut self, c: PutCondition) {
+        self.req.conditional = c;
+    }
+}
+
 /// The SEAM-08 audit evidence of a publication whose T1 `io.object.published` record sits at `at` in the namespace
 /// outbox (WP-D0-11 (e)): `required`, with the SEAM-18 T1 `AuditRef` (namespace stream, the outbox partition twice,
 /// the event's ID). `None` when the reference cannot be encoded (never a fabricated one: the caller keeps its own).

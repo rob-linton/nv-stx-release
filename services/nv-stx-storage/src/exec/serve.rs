@@ -406,6 +406,10 @@ pub(crate) struct ExecHost {
     /// WP-D1-07 task 5 slice 2: the `object.committed` outbox consumer ([`ExecHost::with_committed`]). `None` (every
     /// build without a configured observer): no PUT writes the event, and nothing is delivered.
     committed: Option<Arc<CommittedFeed>>,
+    /// BENCH CEILING ONLY, NOT CRASH-SAFE: the background publications of an active bench start
+    /// ([`ExecHost::with_bench`]); `None` in every other start.
+    #[cfg(feature = "bench-ack-before-publish")]
+    bench: Option<Arc<super::bench_ack::BenchAck>>,
 }
 
 impl ExecHost {
@@ -467,6 +471,8 @@ impl ExecHost {
             gate: super::put_admit::zero_plugin_gate(),
             gate_package: None,
             committed: None,
+            #[cfg(feature = "bench-ack-before-publish")]
+            bench: None,
         }
     }
 
@@ -498,6 +504,14 @@ impl ExecHost {
         );
         self.gate = gate;
         self.gate_package = Some(package);
+        self
+    }
+
+    /// BENCH CEILING ONLY, NOT CRASH-SAFE: `bench` is the start's `bench_ack::gate` outcome; `Some` answers eligible PUTs
+    /// before their publication and puts the read barrier in front of this server's GET, DELETE and Complete.
+    #[cfg(feature = "bench-ack-before-publish")]
+    pub(crate) fn with_bench(mut self, bench: Option<Arc<super::bench_ack::BenchAck>>) -> Self {
+        self.bench = bench;
         self
     }
 
@@ -1467,6 +1481,24 @@ impl SessionExec {
             meters: &self.host.put_meters,
             live: Some(self.host.reclaim.live()),
             limits: self.host.limits,
+            // BENCH CEILING ONLY: an active bench start's background publication port (the same MdPublisher, owned)
+            #[cfg(feature = "bench-ack-before-publish")]
+            bench: self
+                .host
+                .bench
+                .as_ref()
+                .map(|ack| super::bench_ack::BenchPut {
+                    ack: Arc::clone(ack),
+                    publisher: Arc::new(super::route_put::MdBackground {
+                        meta: self.host.meta.clone(),
+                        reclaim: Arc::clone(&self.host.reclaim),
+                        cap,
+                        sealer: Arc::clone(&self.host.sealer),
+                        feed: self.host.committed.clone(),
+                    }),
+                    live: Some(Arc::clone(&self.host.reclaim)),
+                    rt: self.host.rt.clone(),
+                }),
         };
         match route_put(args, io) {
             Ok(c) => {
@@ -2219,6 +2251,20 @@ impl SessionExec {
         let bucket = <[u8; 16]>::try_from(bucket_wire.as_slice())
             .ok()
             .and_then(|b| BucketId::from_bytes(b).ok());
+        // BENCH CEILING ONLY: a GET, DELETE or Complete waits for the bucket's background publications before its view
+        // (and the snapshot it reads at) is taken; refused as unavailable (retryable) when they do not end in time
+        #[cfg(feature = "bench-ack-before-publish")]
+        if let Some(ack) = self.host.bench.as_deref()
+            && !super::bench_ack::read_barrier(ack, target, bucket)
+        {
+            tracing::warn!(
+                "BENCH CEILING: a read waited out the read barrier; refused as unavailable"
+            );
+            return code(
+                RpcStatus::AuthorityUnavailable,
+                md::MD_AUTHORITY_UNAVAILABLE,
+            );
+        }
         let carried = PolicyGuardSet::from_cbe_slice(&d.policy_guards);
         // D37 item 2: a GET's resolve reads at its view's timestamp (one TSO for both); other kinds hold nothing
         // S6 B1: this GET's own success flag; its read log carries it to the lease keeper
