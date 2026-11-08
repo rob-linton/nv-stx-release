@@ -637,5 +637,9 @@ pub(crate) fn run(
 mod devices_set;
 mod groups;
 
+/// The console options that take no value (`console devices set`'s switches), which [`crate::profile::parse`] must not
+/// pair with the next argument.
+pub(crate) use devices_set::SWITCHES as VALUELESS_SWITCHES;
+
 #[cfg(test)]
 mod tests;

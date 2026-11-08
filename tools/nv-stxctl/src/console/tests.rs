@@ -295,6 +295,61 @@ fn a_console_profiles_token_goes_only_to_its_own_endpoint_and_pin() {
     let _ = std::fs::remove_dir_all(d);
 }
 
+/// Review HIGH on `console devices set`: a value-less switch (`--no-labels`, `--no-groups`) must not swallow a following
+/// `--pin` or `--endpoint`, or the retarget rule misses it and the profile's token goes to the other target.
+/// DENY: `--no-labels --pin X` / `--no-groups --endpoint E` send no token. ALLOW: `--no-labels` alone sends the profile's.
+#[test]
+fn a_valueless_switch_never_hides_a_retarget_from_the_profile_token_rule() {
+    let d = tmp("switch-retarget");
+    let (cfg, pin) = console_tls(&d);
+    let env = xdg(&d);
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let ep = format!("https://127.0.0.1:{}", l.local_addr().unwrap().port());
+    let p = pin_text(&pin);
+    write_config(
+        &d,
+        &format!(
+            "version = 1\ndefault_profile = \"c\"\n\n[profiles.c]\nauthority = \"console\"\nendpoint = \"{ep}\"\npin = \"{p}\"\n"
+        ),
+    );
+    write_token(&d, "c");
+    let set = [
+        "console",
+        "devices",
+        "set",
+        "nd_00000000000000000000000001",
+        "--if-match",
+        "3",
+    ];
+    let cases: [(Vec<&str>, bool); 4] = [
+        (vec!["--no-labels", "--pin", &p], false),
+        (vec!["--no-groups", "--endpoint", &ep], false),
+        (vec!["--no-labels"], true),
+        (vec!["--no-labels", "--no-groups"], true),
+    ];
+    for (tail, token) in cases {
+        let mut argv = set.to_vec();
+        argv.extend(tail);
+        let head = serve_once(&l, &cfg);
+        let (_, _, err) = cli(&argv, &env);
+        let head = String::from_utf8(head.recv().unwrap()).unwrap();
+        assert!(
+            head.starts_with("PATCH /v1/system/registered-devices/nd_"),
+            "{argv:?}: {head} {err}"
+        );
+        let sent = head.contains("\r\nAuthorization: Bearer nvx1a_csecret\r\n");
+        assert_eq!(sent, token, "{argv:?}: {head}");
+        if !token {
+            assert!(
+                !head.to_ascii_lowercase().contains("authorization"),
+                "{head}"
+            );
+        }
+        assert!(!err.contains("secret"), "{err}");
+    }
+    let _ = std::fs::remove_dir_all(d);
+}
+
 /// S7-R8: the authority takes only its own verbs and pin, decided before any connection (exit 2, nothing accepted).
 #[test]
 fn verbs_and_pins_of_the_other_authority_are_refused_before_any_connection() {
