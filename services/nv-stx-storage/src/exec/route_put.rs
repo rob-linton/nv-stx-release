@@ -549,11 +549,16 @@ where
     // BENCH ARM (A) ONLY: the OBJECT_META record before the answer, when the start asked for it
     #[cfg(feature = "bench-object-meta")]
     put.set_object_meta(bench.ack.object_meta());
-    let slot = if put.early_eligible() {
+    let eligible = put.early_eligible();
+    let slot = if eligible {
         bench.start(bucket, put.key_bytes(), put.staging_lease())
     } else {
         None
     };
+    // review M1: an eligible PUT with no early place is counted (and logged every 100), never silent
+    if eligible && slot.is_none() {
+        bench.ack.fell_back();
+    }
     let Some(slot) = slot else {
         // a PUT on the normal path publishes after every earlier answered PUT of its key (answer order per key)
         if bench.ack.wait_key(bucket, put.key_bytes(), READ_BARRIER) {
