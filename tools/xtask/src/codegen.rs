@@ -67,6 +67,13 @@ pub const GENERATORS: &[Generator] = &[
         extra_outputs: crate::route_registry::EXTRA_OUTPUTS,
         generate: crate::route_registry::generate,
     },
+    Generator {
+        name: crate::net_registry::NAME,
+        version: crate::net_registry::VERSION,
+        out_dir: crate::net_registry::OUT_DIR,
+        extra_outputs: &[],
+        generate: crate::net_registry::generate,
+    },
 ];
 
 /// Compares freshly generated outputs with the files on disk (CT-WS-13; CT-ERR-02 for `errors-registry`).
