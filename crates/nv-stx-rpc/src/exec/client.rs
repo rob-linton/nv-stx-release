@@ -615,7 +615,8 @@ impl Operation {
                 });
             }
             self.advance(offset, len, None)?;
-            self.early_posted += 1;
+            // below `early`, a u32: never wraps
+            self.early_posted = self.early_posted.saturating_add(1);
             return Ok(Step::Continue);
         }
         self.expect("window_posted", &[State::Streaming])?;
