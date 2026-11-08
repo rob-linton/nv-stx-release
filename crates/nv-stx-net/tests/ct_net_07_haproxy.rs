@@ -229,6 +229,97 @@ fn render_refuses_invalid_models() {
     );
 }
 
+/// HAProxy's first-match rule over the `use_backend ... if { req.ssl_sni ... }` lines of `text`, in file order: the
+/// backend an SNI reaches (`-i X`: equal; `-m end -i .X`: ends with `.X`), else the `default_backend`.
+fn route(text: &str, sni: &str) -> String {
+    for l in text.lines().map(str::trim) {
+        let Some(rest) = l.strip_prefix("use_backend ") else {
+            if let Some(d) = l.strip_prefix("default_backend ") {
+                return d.to_owned();
+            }
+            continue;
+        };
+        let (be, cond) = rest.split_once(" if { req.ssl_sni ").expect("an SNI rule");
+        let cond = cond.trim_end_matches(" }");
+        let hit = if let Some(suffix) = cond.strip_prefix("-m end -i ") {
+            sni.ends_with(suffix)
+        } else {
+            sni == cond.strip_prefix("-i ").expect("-i form")
+        };
+        if hit {
+            return be.to_owned();
+        }
+    }
+    panic!("no default_backend")
+}
+
+/// Tenancy at the edge (the XO's HIGH on #1524's review M1): two endpoints, one alias nested under the other's
+/// virtual-hosted alias. Each SNI reaches its own endpoint's backend, whatever the model's route order. Two pairs:
+/// the nested alias sorting before its parent (`a.b.example` / `b.example`) and after it (`z.a.example` /
+/// `a.example`, the case a per-alias order gets wrong). The same rules in the parent-suffix-first order misroute the
+/// nested alias, so the order is what this test pins.
+#[test]
+fn a_nested_alias_routes_to_its_own_backend() {
+    nested_case("b.example", "a.b.example");
+    nested_case("a.example", "z.a.example");
+}
+
+fn nested_case(parent: &str, nested: &str) {
+    let (be_parent, be_nested) = ("be_aaaaaaaaaaaaaaaa", "be_bbbbbbbbbbbbbbbb");
+    let r = |alias: &str, be: &str| SniRoute {
+        alias: AliasName::new(alias).unwrap(),
+        virtual_hosted: true,
+        backend: BackendName::new(be).unwrap(),
+    };
+    let backend = |be: &str, s: &str, addr: &str| BackendModel {
+        name: BackendName::new(be).unwrap(),
+        servers: vec![server(s, addr)],
+    };
+    let mut m = model();
+    m.backends = vec![
+        backend(be_parent, "m_p1", "10.20.1.11:8443"),
+        backend(be_nested, "m_n1", "10.20.1.12:8443"),
+    ];
+    let mut texts = Vec::new();
+    for routes in [
+        vec![r(parent, be_parent), r(nested, be_nested)],
+        vec![r(nested, be_nested), r(parent, be_parent)],
+    ] {
+        m.listeners[0].routes = routes;
+        texts.push(render(&m).expect("renders").text);
+    }
+    assert_eq!(
+        texts[0], texts[1],
+        "the input order never changes the output"
+    );
+    let text = &texts[0];
+    for (sni, want) in [
+        (parent.to_owned(), be_parent),
+        (format!("bucket.{parent}"), be_parent),
+        (nested.to_owned(), be_nested),
+        (format!("bucket.{nested}"), be_nested),
+        ("other.example".to_owned(), "be_reject"),
+        (format!("x{parent}"), "be_reject"),
+    ] {
+        assert_eq!(route(text, &sni), want, "{parent}/{nested}: {sni}");
+    }
+    // the parent's suffix rule moved first captures the nested alias: the order is load-bearing
+    let parent_suffix =
+        format!("    use_backend {be_parent} if {{ req.ssl_sni -m end -i .{parent} }}\n");
+    assert!(text.contains(&parent_suffix));
+    let swapped = text.replacen(&parent_suffix, "", 1).replacen(
+        "    use_backend ",
+        &format!("{parent_suffix}    use_backend "),
+        1,
+    );
+    assert_eq!(
+        route(&swapped, nested),
+        be_parent,
+        "the swapped order misroutes"
+    );
+    assert_eq!(lint(text), Ok(()));
+}
+
 /// INV-NET-27: a backend name is `be_` and 16 hex digits, so no tenant or namespace ID or name fits in it.
 #[test]
 fn backend_names_are_opaque() {

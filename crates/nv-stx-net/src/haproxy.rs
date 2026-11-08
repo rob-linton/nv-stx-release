@@ -247,21 +247,33 @@ pub fn render(m: &FrontendModel) -> Result<RenderedConfig, RenderError> {
             &mut out,
             "    tcp-request content accept if { req.ssl_hello_type 1 }",
         );
-        for r in routes {
-            if !backends.iter().any(|b| b.name == r.backend) {
-                return Err(RenderError::UnknownBackend);
-            }
+        if routes
+            .iter()
+            .any(|r| !backends.iter().any(|b| b.name == r.backend))
+        {
+            return Err(RenderError::UnknownBackend);
+        }
+        // Tenancy at the edge: HAProxy takes the first matching rule, so the order is the lb's lookup order (SEAM-12
+        // §3.8.5): every exact alias first, then the virtual-hosted suffixes longest first. A nested alias
+        // (`a.b.example`) is then never captured by its parent's suffix rule (`.b.example`), whatever the input order.
+        for r in &routes {
             let (be, a) = (r.backend.as_str(), r.alias.as_str());
             w(
                 &mut out,
                 &format!("    use_backend {be} if {{ req.ssl_sni -i {a} }}"),
             );
-            if r.virtual_hosted {
-                w(
-                    &mut out,
-                    &format!("    use_backend {be} if {{ req.ssl_sni -m end -i .{a} }}"),
-                );
-            }
+        }
+        let mut suffixes: Vec<&&SniRoute> = routes.iter().filter(|r| r.virtual_hosted).collect();
+        suffixes.sort_by(|x, y| {
+            let (a, b) = (x.alias.as_str(), y.alias.as_str());
+            b.len().cmp(&a.len()).then_with(|| a.cmp(b))
+        });
+        for r in suffixes {
+            let (be, a) = (r.backend.as_str(), r.alias.as_str());
+            w(
+                &mut out,
+                &format!("    use_backend {be} if {{ req.ssl_sni -m end -i .{a} }}"),
+            );
         }
         // SEAM-12 INV-NET-25: unknown or missing SNI reaches no namespace
         w(&mut out, &format!("    default_backend {REJECT_BACKEND}"));
