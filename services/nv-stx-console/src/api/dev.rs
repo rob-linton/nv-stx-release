@@ -296,6 +296,73 @@ pub(crate) fn get(ds: &str, console: &Console) -> Answer {
     }
 }
 
+/// The `D/stop` suffix.
+pub(crate) const STOP_SUFFIX: &str = "/stop";
+
+/// `POST /dev/v1/sessions/{ds}/stop` (WP-D1-04 task 2; SEAM-17 §3.18.5 session lifecycle): the session's creator ends
+/// it. `created`, `active` or `stopping` becomes `stopped`, and the session's `requested` or `running` builds are
+/// cancelled in the same store batch; a stopped or invalidated session is answered unchanged with nothing written.
+/// Another principal's session, or none, is the concealed 404 (the owner rule of `D/start`, nv-stx3's T6b ruling). A
+/// stopped session takes no new work: every `D/…` write already requires a live session.
+pub(crate) async fn stop(ds: &str, session: &VerifiedSession, console: &Arc<Console>) -> Answer {
+    if !pdk(console) {
+        return Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None);
+    }
+    let (c, ds, now) = (Arc::clone(console), ds.to_owned(), now_ms());
+    let caller = session.principal_id.to_text();
+    let done = tokio::task::spawn_blocking(move || {
+        c.store.transact(|e: &Enrollment| {
+            let Some(x) = e.session(&ds).filter(|x| x.created_by == caller) else {
+                return Err(err::ERR_CONCEALED_NOT_FOUND);
+            };
+            match x.state {
+                DevSessionState::Stopped | DevSessionState::Invalidated => {
+                    Ok((Vec::new(), (view(x), 0)))
+                }
+                DevSessionState::Created | DevSessionState::Active | DevSessionState::Stopping => {
+                    let stopped = DevSession {
+                        state: DevSessionState::Stopped,
+                        ..x.clone()
+                    };
+                    let mut recs: Vec<Rec> = e
+                        .builds
+                        .iter()
+                        .filter(|b| {
+                            b.session == ds
+                                && matches!(b.state, BuildState::Requested | BuildState::Running)
+                        })
+                        .map(|b| {
+                            Rec::Build(DevBuild {
+                                state: BuildState::Cancelled,
+                                finished_unix_ms: Some(now),
+                                ..b.clone()
+                            })
+                        })
+                        .collect();
+                    let cancelled = recs.len();
+                    let answer = (view(&stopped), cancelled);
+                    recs.insert(0, Rec::Session(stopped));
+                    Ok((recs, answer))
+                }
+            }
+        })
+    })
+    .await;
+    match done {
+        Ok(Ok((v, cancelled))) => {
+            tracing::info!(
+                f.dev_session_id = %v.session_id,
+                f.cancelled_builds = cancelled,
+                f.principal_id = %session.principal_id.to_text(),
+                "console: development session stopped"
+            );
+            json(200, &v)
+        }
+        Ok(Err(e)) => store_answer(e, |code| Answer::Problem(code, None)),
+        Err(_) => Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None),
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct OsActionRequest {
