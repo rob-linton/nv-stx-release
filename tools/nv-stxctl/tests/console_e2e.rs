@@ -358,4 +358,38 @@ fn console_devices_list_reaches_the_real_console_pinned_by_its_anchor() {
     let stderr = String::from_utf8_lossy(&o.stderr);
     assert_eq!(o.status.code(), Some(3), "{stderr}");
     assert!(stderr.contains("HTTP 401"), "{stderr}");
+
+    // slice 2, ALLOW: `authorizations list` is the console's own pending list, byte for byte
+    let token = std::fs::read_to_string(&token_file).unwrap();
+    let auth = |verb: &[&str]| {
+        let mut a = vec!["--authority", "console", "--endpoint", &url, "--pin", &pin];
+        a.extend(["--token-file", tf, "--output", "json"]);
+        a.extend(verb);
+        ctl(&console.dir, &a)
+    };
+    let o = auth(&["console", "authorizations", "list"]);
+    let stderr = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(o.status.code(), Some(0), "{stderr}");
+    let (st, oracle) = console.ask(&format!(
+        "GET /v1/system/device-authorizations?state=pending HTTP/1.1\r\nhost: {NAME}:{}\r\n\
+         authorization: Bearer {}\r\nconnection: close\r\n\r\n",
+        console.port,
+        token.trim_end()
+    ));
+    assert_eq!(st, 200, "{oracle}");
+    assert_eq!(String::from_utf8(o.stdout).unwrap(), oracle);
+
+    // slice 2, DENY: approving a user code the console holds no pending authorization for approves nothing (5)
+    let fp = format!("nvfp1:{}", ["0000"; 13].join("-"));
+    let o = auth(&[
+        "console",
+        "authorizations",
+        "approve",
+        "ZZZZ-ZZZZ",
+        "--fingerprint",
+        &fp,
+    ]);
+    let stderr = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(o.status.code(), Some(5), "{stderr}");
+    assert!(stderr.contains("nothing approved"), "{stderr}");
 }
