@@ -60,8 +60,8 @@ fn pem(der: &[u8]) -> String {
     )
 }
 
-/// A card: its server config and its MK certificate written to `<dir>/mgmt-ca.pem`.
-fn card(dir: &Path) -> (Arc<ServerConfig>, PathBuf) {
+/// A card: its server config and its MK certificate written to `<dir>/mgmt-ca.pem` (also the profile tests' card).
+pub(crate) fn card(dir: &Path) -> (Arc<ServerConfig>, PathBuf) {
     let store = Arc::new(FileKeyStore::create(dir.join("keys")).unwrap());
     let id = activate(store.as_ref()).unwrap();
     let node = nv_stx_types::id::NodeId::from_bytes(id.node_id).unwrap();

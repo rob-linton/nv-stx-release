@@ -7,12 +7,15 @@
 //! WP-D0-07 S1.7 PR-3 adds the remote `plugins upload` and `plugins uploads show|delete` (SEAM-17 §3.14.2).
 //! S1.8 task 2 adds `development enable|disable` over `agent.admin.local` and `development status` over
 //! `agent.mgmt.local` (SEAM-17 §3.18.2).
+//! S1.6 task 7 adds profiles, `--authority` and `profile list|show` to the remote grammar (SEAM-17 §3.24.1,
+//! [`profile`]); local verbs ignore profiles.
 //! Every other command is a usage error until the generated client and the global grammar arrive with WP-D0-06.
 #![forbid(unsafe_code)]
 
 mod core;
 mod development;
 mod local;
+mod profile;
 mod remote;
 mod reprovision;
 mod sys;
@@ -26,6 +29,14 @@ fn main() -> ExitCode {
     let argv: Option<Vec<&str>> = args.iter().map(|a| a.to_str()).collect();
     let mut stdout = std::io::stdout().lock();
     let mut stderr = std::io::stderr().lock();
+    // S7-R5: local verbs ignore profiles, so naming one there is a usage error, not a silent no-op
+    if argv.as_deref().is_some_and(profile::profile_on_local) {
+        let _ = writeln!(
+            stderr,
+            "nv-stxctl: --profile does not apply to a local verb (core, development, trust reprovision, node claim)"
+        );
+        return ExitCode::from(remote::EXIT_USAGE);
+    }
     // WP-D0-04 task 4: exactly `core enable|disable` is the local path; everything else is the remote grammar
     if let Some(verb) = argv.as_deref().and_then(crate::core::parse_argv) {
         let root = sys::Root::system();
@@ -64,12 +75,19 @@ fn main() -> ExitCode {
             }
         };
     }
+    // S1.6 task 7: the profile verbs, or a remote command with its profile applied; the environment is read only here
+    let env = |k: &str| std::env::var_os(k);
     let parsed = argv
         .as_deref()
         .ok_or_else(|| "an argument is not UTF-8".to_owned())
-        .and_then(remote::parse_argv);
+        .and_then(|a| profile::parse(a, &env));
     match parsed {
-        Ok(cmd) => ExitCode::from(remote::run(&cmd, &mut stdout, &mut stderr)),
+        Ok(inv) => ExitCode::from(profile::run(
+            &inv,
+            &remote::process_owns,
+            &mut stdout,
+            &mut stderr,
+        )),
         Err(e) => {
             let _ = writeln!(
                 stderr,

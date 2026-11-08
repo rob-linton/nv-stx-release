@@ -2946,7 +2946,9 @@ dependencies = [
  "nv-stx-mgmt-api",
  "nv-stx-types",
  "rustls",
+ "serde",
  "serde_json",
+ "toml",
 ]
 
 [[package]]
