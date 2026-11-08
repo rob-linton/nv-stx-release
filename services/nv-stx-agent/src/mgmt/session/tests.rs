@@ -4284,3 +4284,113 @@ fn system_observability_validate_refuses_ill_formed_documents() {
     let (status, _, body) = validate_rq(&h, "", &valid, Some(&token));
     assert_eq!(status, 200, "{body}");
 }
+
+/// WP-D3-22 task 3 review HIGH, through `session::respond` as node.admin (SEAM-18 INV-TEL-06): a repeated object
+/// member is refused before any value is checked, because `serde_json::Value` keeps the last and another reader may
+/// keep the first, so a document naming an unqualified audit sink could otherwise answer 200.
+/// - DENY 422 `MGT_FIELD_INVALID`, one field error naming the repeated member's path and pointer, never a value: a
+///   repeated `planes` whose first value is audit on an OTLP sink (`sinks[0].planes`), whose last is (the same path),
+///   a repeated top-level `sinks` with that sink first or last (`sinks`), a repeated `schema` (`schema`), and a
+///   repeated `audit_ack` on a worm_s3 sink in the second position (`sinks[1].audit_ack`).
+/// - PRESERVE: the same documents without the repeat answer as before (the unqualified sink stays
+///   `TEL_AUDIT_SINK_UNQUALIFIED`, the metrics sink 200), and the existing valid documents are still 200.
+#[test]
+fn system_observability_validate_refuses_duplicate_members() {
+    let d = tmp("obs-dup");
+    let (h, token, _, _) = validate_host(&d.0, 73);
+    let audit_otlp = sink_json("otel", "otlp", SINK_URL, &["audit"], "none");
+    let metrics_otlp = sink_json("otel", "otlp", SINK_URL, &["metrics"], "none");
+    let worm = sink_json("worm-a", "worm_s3", SINK_URL, &["audit"], "durable");
+    let dup_planes = |first: &str, last: &str| {
+        format!(
+            r#"{{"name":"otel","kind":"otlp","endpoint":"{SINK_URL}","planes":["{first}"],"audit_ack":"none","planes":["{last}"]}}"#
+        )
+    };
+    for (case, doc, path) in [
+        (
+            "planes audit then metrics in an otlp sink",
+            sinks_doc(&[dup_planes("audit", "metrics")]),
+            "sinks[0].planes",
+        ),
+        (
+            "planes metrics then audit in an otlp sink",
+            sinks_doc(&[dup_planes("metrics", "audit")]),
+            "sinks[0].planes",
+        ),
+        (
+            "sinks with the otlp audit sink, then sinks empty",
+            format!(r#"{{"schema":"nv-stx.telemetry-sinks.v1","sinks":[{audit_otlp}],"sinks":[]}}"#),
+            "sinks",
+        ),
+        (
+            "sinks empty, then sinks with the otlp audit sink",
+            format!(r#"{{"schema":"nv-stx.telemetry-sinks.v1","sinks":[],"sinks":[{audit_otlp}]}}"#),
+            "sinks",
+        ),
+        (
+            "schema twice",
+            r#"{"schema":"nv-stx.telemetry-sinks.v1","schema":"nv-stx.telemetry-sinks.v1","sinks":[]}"#
+                .to_owned(),
+            "schema",
+        ),
+        (
+            "audit_ack none then durable in the second sink",
+            sinks_doc(&[
+                metrics_otlp.clone(),
+                worm.replacen(r#""audit_ack""#, r#""audit_ack":"none","audit_ack""#, 1),
+            ]),
+            "sinks[1].audit_ack",
+        ),
+    ] {
+        let (status, _, body) = validate_rq(&h, "", &doc, Some(&token));
+        assert_eq!(
+            (status, detail(&body)),
+            (422, "MGT_FIELD_INVALID".to_owned()),
+            "{case}: {body}"
+        );
+        let v = json(&body);
+        assert_eq!(v["code"], "validation_failed", "{case}");
+        let (code, id, pointer, _) = field_error(&body);
+        assert_eq!(
+            (code.as_str(), id.as_str()),
+            ("MGT_FIELD_INVALID", path),
+            "{case}"
+        );
+        let want_pointer = format!(
+            "/{}",
+            path.replace('[', "/").replace("].", "/").replace(']', "")
+        );
+        assert_eq!(pointer, want_pointer, "{case}");
+        no_sink_echo(&body);
+        assert!(!body.contains("otel"), "{case}: no sink name: {body}");
+    }
+
+    // PRESERVE: without the repeat, the unqualified sink is still the S2 refusal and the metrics sink is valid
+    let (status, _, body) = validate_rq(&h, "", &sinks_doc(&[audit_otlp]), Some(&token));
+    assert_eq!(
+        (status, detail(&body)),
+        (422, "TEL_AUDIT_SINK_UNQUALIFIED".to_owned()),
+        "{body}"
+    );
+    // PRESERVE: the existing valid documents are still 200, two sinks with equal member names included
+    for doc in [
+        sinks_doc(std::slice::from_ref(&metrics_otlp)),
+        sinks_doc(std::slice::from_ref(&worm)),
+        sinks_doc(&[metrics_otlp.clone(), worm.clone()]),
+        sinks_doc(&[
+            sink_json(
+                "otel",
+                "otlp",
+                SINK_URL,
+                &["logs", "metrics", "traces"],
+                "none",
+            ),
+            sink_json("peer", "nvstx_cluster", SINK_URL, &["audit"], "durable"),
+        ]),
+        sinks_doc(&[]),
+    ] {
+        let (status, _, body) = validate_rq(&h, "", &doc, Some(&token));
+        assert_eq!(status, 200, "{doc}: {body}");
+        assert!(!body.contains("secret-sink"), "{body}");
+    }
+}
