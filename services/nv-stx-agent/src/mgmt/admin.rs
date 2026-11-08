@@ -4,7 +4,7 @@
 //!
 //! - **Socket.** `<runtime_dir>/agent/admin.sock`, mode 0600, the agent's own group, bound through
 //!   `nv_stx_net::bind::bind_unix` (SEAM-12 §3.4 order; a live socket is never stolen). The spec is the registry row
-//!   0x0006 built by hand (no generated `LISTENERS` table exists yet).
+//!   0x0006 of nv-stx-net's generated `LISTENERS` table.
 //! - **Peer.** The uid is the sealed `PeerCred` `bind_unix`'s accept returns (SEAM-12 INV-NET-39), never a header or a
 //!   body field: only uid 0 reaches a transition (SEAM-19 INV-DEP-15).
 //! - **Order** (as CT-MGT-77 on `agent.mgmt.local`): head refusals for every peer (400); then a non-root peer gets 403
@@ -46,10 +46,7 @@ use nv_stx_errors::map::problem::ParamValue;
 use nv_stx_errors::{ErrorCode, err, mgt};
 use nv_stx_net::bind::{BindPlan, UnixListenerHandle, bind_unix};
 use nv_stx_net::error::NetError;
-use nv_stx_net::plane::NetworkPlane;
-use nv_stx_net::registry::{
-    EnableCondition, ListenerId, ListenerSpec, ListenerTransport, PreAuthClass, ServiceKind,
-};
+use nv_stx_net::registry::{ListenerId, ListenerSpec, ListenerTransport};
 use serde::Deserialize;
 
 use super::listener::{request_id, request_line};
@@ -61,8 +58,8 @@ use super::package::{PackageHost, Reprovision};
 use crate::devmode::audit::{ACTION_DISABLE, ACTION_ENABLE, ACTION_UNROUTED};
 use crate::devmode::{DevMode, EnableRequest, Peer, Refused, printable};
 
-/// The socket file under the runtime directory (SEAM-12 0x0006, SEAM-19 §3.9).
-pub(crate) const SOCKET: &str = "agent/admin.sock";
+/// SEAM-12 listener 0x0006 `agent.admin.local`; its socket path and mode are the generated registry row's.
+pub(crate) const ADMIN_LOCAL: ListenerId = ListenerId(0x0006);
 /// `development enable`.
 pub(crate) const ENABLE_PATH: &str = "/local/v1/development/enable";
 /// `development disable`.
@@ -100,31 +97,31 @@ pub(crate) struct TrustRoute<'a> {
     pub(crate) initial_pid_ns: bool,
 }
 
-/// SEAM-12 row 0x0006 `agent.admin.local`: `agent/admin.sock`, mode 0600, the binder's own group.
-pub(crate) fn spec() -> ListenerSpec {
-    ListenerSpec {
-        id: ListenerId(0x0006),
-        name: "agent.admin.local",
-        service: ServiceKind::Agent,
-        plane: NetworkPlane::Local,
-        transport: ListenerTransport::UnixStream,
-        default_port: None,
-        default_socket: Some(SOCKET),
-        socket_mode: Some(0o600),
-        tls_policy: None,
-        preauth: PreAuthClass::Local,
-        enabled_when: EnableCondition::HostEnabled,
-    }
+/// SEAM-12 row 0x0006 `agent.admin.local` (`agent/admin.sock`, mode 0600, the binder's own group), read from
+/// nv-stx-net's generated `LISTENERS` table (WP-D0-16 P4a-2); `None` only if the registry lost the row.
+pub(crate) fn spec() -> Option<&'static ListenerSpec> {
+    nv_stx_net::registry::listener(ADMIN_LOCAL)
 }
 
 /// Binds `<runtime_dir>/agent/admin.sock` (the `agent/` directory must exist, be this process's and be closed to
 /// group and other writes; `agent.mgmt.local`'s bind creates it first).
 ///
 /// # Errors
-/// `bind_unix`'s refusal.
+/// `bind_unix`'s refusal. A registry without the row, or a row that is no Unix stream socket with a path, is
+/// `SocketModeInvalid`: §3.3.1 is the one source of the mode, and a socket the registry does not state is never bound.
 pub(crate) fn bind(runtime_dir: &Path) -> Result<UnixListenerHandle, NetError> {
     // SEAM-12 INV-NET-05: the registry row's path and mode, through the binder
-    bind_unix(&spec(), &BindPlan::Unix { path: SOCKET }, runtime_dir, None)
+    let Some((spec, path)) = spec()
+        .filter(|s| s.transport == ListenerTransport::UnixStream)
+        .and_then(|s| Some((s, s.default_socket?)))
+    else {
+        tracing::error!(
+            listener = "agent.admin.local",
+            "the SEAM-12 listener registry has no Unix stream row 0x0006 with a socket path; not bound"
+        );
+        return Err(NetError::SocketModeInvalid);
+    };
+    bind_unix(spec, &BindPlan::Unix { path }, runtime_dir, None)
 }
 
 /// Serves the socket on the calling thread until the process ends.
