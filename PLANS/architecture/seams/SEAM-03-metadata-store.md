@@ -1158,15 +1158,20 @@ is the §3.5 header's owner stamp, never a body field (INV-MD-05).
 - **R23** (WP-D1-07 task 3; [PROPOSED]) The binding-set head row. For each scope (a bucket, or the namespace through
   an all-zero `scope_id`) the PluginBinding key `(scope_id, all-zero binding_id, inv_u64(0))` holds `BindingSetHead`
   (`0x0319`): `binding_set_generation` ≥ 1, SEAM-16's `BindingSetGeneration` for that scope (OD-EXT-18).
-  - **Coupling.** Every write set that puts or deletes a PluginBinding of a scope also puts that scope's head row
-    with `binding_set_generation` exactly one above the stored value, or 1 when no head row exists. A write set that
-    changes a binding without the head row, or writes the head row without a binding change, is refused before
-    commit (`MD_VALUE_MALFORMED`). This is the same coupling pattern as CP-019's `check_bucket_context_coupling`.
-    Because each scope's change writes the one head key, two concurrent binding changes of a scope conflict (§3.8).
-  - **Reading.** A scan under the scope's lead (§3.7 `ScopedRange::lead`) meets the head row first, because an
-    all-zero `binding_id` sorts first. A reader that finds bindings but no head row, or a head row whose generation is
-    0, treats the scope as `MD_VALUE_MALFORMED` and never as unbound (fail closed, SEAM-16 INV-EXT-18). A scope with
-    neither has no bindings, which is the empty plan (SEAM-16 INV-EXT-38).
+  - **Generation.** A scope with no head row has `BindingSetGeneration` 0, which means never bound. The head row
+    exists only once the scope has had a binding.
+  - **Coupling.** Every write set that puts or deletes a PluginBinding of a scope also puts that scope's head row.
+    The writer reads the head row in the same transaction with a locking read and writes the value it read plus 1,
+    or 1 when the row is absent. CP-019 refuses before commit (`MD_VALUE_MALFORMED`) any write set that changes a
+    binding of a scope without that scope's head put; this is a write-set check, in the pattern of
+    `check_bucket_context_coupling`. Each scope's change locks and writes the one head key, so two concurrent binding
+    changes of a scope conflict, and one of them retries over the other's committed value (§3.8).
+  - **Reading.** A reader gets the head row by its key. It then reads the scope's bindings with a range under the
+    scope's key prefix that starts just after the head key. The head key sorts first, because its `binding_id` is
+    all-zero, so a binding read never decodes the head body.
+    - A head row with generation 0 is `MD_VALUE_MALFORMED`. So is any binding found under a scope with no head row.
+      Neither is ever read as unbound (fail closed, SEAM-16 INV-EXT-18).
+    - A scope with neither a head row nor bindings has no bindings, which is the empty plan (SEAM-16 INV-EXT-38).
   - **Later.** The pin in `BucketContext` (SEAM-16 OD-EXT-35 (a′), text pending) carries a bucket's head-row
     generation once it exists. Until then the head row is the one source.
 

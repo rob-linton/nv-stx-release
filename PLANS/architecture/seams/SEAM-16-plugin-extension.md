@@ -861,8 +861,9 @@ Value fields [PROPOSED unless tagged; field lists ARCH as cited]:
   being present exactly when the state is `Suspended`. The mode codes are §3.9.1's modes in table order: `sync`,
   `streaming`, `async`, `job`, `best-effort`.
 - **The bucket's `BindingSetGeneration`** (OD-EXT-18) is the R23 head row of its scope. That row is PluginBinding with
-  an all-zero `binding_id` and generation 0. Every binding change of the scope advances it in the same transaction.
-  The plan cache keys on it, and a scope with bindings but no head row fails closed (INV-EXT-18). OD-EXT-35's
+  an all-zero `binding_id` and generation 0. A scope that has never been bound has no head row and generation 0. Every
+  binding change of the scope advances the row in the same transaction, from a locking read. The plan cache keys on
+  it, and a scope with bindings but no head row fails closed (INV-EXT-18). OD-EXT-35's
   `BindingSetPin` in `BucketContext` carries the same value once it exists.
 
 `TenantInstallation` (MKT §4 L136; ADMIN §5 L165; MKT §9 L350-L358): `install_id`, `generation`,
