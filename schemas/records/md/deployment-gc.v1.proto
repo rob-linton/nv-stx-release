@@ -44,7 +44,7 @@ enum GcCallOutcome {
   GC_CALL_OUTCOME_FAILED = 4;
 }
 
-// schema_id 0x0318 (D37 key layout K-1). The deployment's metadata layout: 1 = per-family keys (before K1),
+// schema_id 0x031A (D37 key layout K-1). The deployment's metadata layout: 1 = per-family keys (before K1),
 // 2 = ObjectGroup 0xE7. 0 is refused. Written once on an empty store; a broker serves only layout 2. The other
 // §3.4.7 descriptor fields take later field numbers.
 message DeploymentDescriptor {

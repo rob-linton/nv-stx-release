@@ -1,5 +1,5 @@
 //! SEAM-03 Deployment records: the DeploymentDescriptor `0x01` (its v1 body carries the metadata layout, D37 key
-//! layout K-1, `schema_id` 0x0318) and §3.6.9's MVCC GC coordination (§3.14): SafePoint `0x02`, RegistrationEpoch `0x03`,
+//! layout K-1, `schema_id` 0x031A) and §3.6.9's MVCC GC coordination (§3.14): SafePoint `0x02`, RegistrationEpoch `0x03`,
 //! GcCoordinatorLease `0x04` and ProtectedTimestampLease `0x05`, body v1 (`schemas/records/md/deployment-gc.v1.proto`,
 //! `schema_id` 0x0314-0x0317), their keys (Deployment domain `0x40`, §3.4.7) and their stored values (§3.5 header,
 //! owner all-zero, `value_protection` none). Decoding is wire decode, the canonical re-encode check (R4), then
@@ -133,8 +133,8 @@ impl Body for SafePoint {
 /// The metadata layout a deployment's records use (D37 key layout K-1): only [`METADATA_LAYOUT_GROUPED`] is served.
 pub const METADATA_LAYOUT_GROUPED: u32 = 2;
 
-/// DeploymentDescriptor `0x01` v1 (`schema_id` 0x0318, D37 K-1): the deployment's metadata layout, written once by the
-/// first broker start (or bed seed) on an empty store and checked at every broker start. 1 = the per-family layout
+/// DeploymentDescriptor `0x01` v1 (`schema_id` 0x031A, D37 K-1; 0x0318/0x0319 are PluginBinding's, #1347): the
+/// deployment's metadata layout, written once by the first broker start (or bed seed) on an empty store and checked at every broker start. 1 = the per-family layout
 /// before K1, 2 = ObjectGroup `0xE7`; 0 is refused (never read as a default). §3.4.7's other descriptor fields
 /// (deployment ID, schema write ceilings, required capabilities) take later field numbers.
 #[derive(Clone, PartialEq, Eq, ::prost::Message)]
@@ -144,7 +144,7 @@ pub struct DeploymentDescriptor {
 }
 
 impl Body for DeploymentDescriptor {
-    const SCHEMA_ID: u16 = 0x0318;
+    const SCHEMA_ID: u16 = 0x031A;
     fn check(&self) -> Result<(), MdCodecError> {
         if self.metadata_layout == 0 {
             return Err(bad("metadata_layout is 0"));
