@@ -1796,10 +1796,14 @@ impl PackageHost {
             .filter(|u| matches!(u.state, UploadState::Open | UploadState::Completing))
             .map(|u| u.reservation.total_size)
             .sum();
+        // `after_change`, not `no`: the refusal clears after a change. The byte sum frees when an open session
+        // completes, aborts or expires. The session count frees only on DELETE of a settled session, or at restart for
+        // a failed or expired one. So the answer is ERR_RESERVE_EXHAUSTED. A reservation larger than the whole budget
+        // (above) can never fit and stays ERR_LIMIT_EXCEEDED (SEAM-17 owner ruling, nv-stx3, 8 Nov 2026)
         if inner.sessions.len() >= MAX_SESSIONS
             || reserved.saturating_add(r.total_size) > self.staging_budget.get()
         {
-            return refuse(Refusal::problem(err::ERR_LIMIT_EXCEEDED));
+            return refuse(Refusal::problem(err::ERR_RESERVE_EXHAUSTED));
         }
         // a new session needs JOURNAL_FLOOR left in the journal's state share, so uploads never crowd out the node's
         // other writes; a journal that cannot report its share refuses too

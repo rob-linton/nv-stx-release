@@ -2132,11 +2132,11 @@ fn an_upload_over_a_lowered_staging_budget_is_refused() {
     let (s, b) = reserve(&h, &admin, "ik_at_0123456789abcd", &at);
     assert_eq!(s, 201, "{b}");
     assert_eq!(upload_dirs(&d.0).len(), 1);
-    // DENY: the open sessions' reserved bytes together stay within the same budget
+    // DENY: the open sessions' reserved bytes together stay within the same budget (transient: the room is held now)
     let frames = frame_count(&h);
     let more = reservation("core", "0.3.1", SIGNED_DIGEST, 1);
     let (s, b) = reserve(&h, &admin, "ik_more_0123456789ab", &more);
-    assert_eq!(detail(&b), "ERR_LIMIT_EXCEEDED", "{s} {b}");
+    assert_eq!(detail(&b), "ERR_RESERVE_EXHAUSTED", "{s} {b}");
     assert_eq!(frame_count(&h), frames);
     assert_eq!(upload_dirs(&d.0).len(), 1);
 
@@ -2178,8 +2178,8 @@ fn a_signed_artifact_stages_under_a_lowered_staging_budget() {
 
 /// The reservation SUM under a lowered staging budget (1 MiB), both halves. ALLOW: two open sessions of 512 KiB each
 /// bring the reserved bytes EXACTLY to the budget and both are created (201). DENY: a third create of one byte would
-/// take the sum past the budget and is refused `ERR_LIMIT_EXCEEDED` (400, the aggregate bound's status), journalling
-/// and creating nothing.
+/// take the sum past the budget and is refused with the transient `ERR_RESERVE_EXHAUSTED`, journalling and creating
+/// nothing.
 #[test]
 fn the_reservation_sum_may_reach_the_staging_budget_exactly() {
     let d = tmp("budget-sum");
@@ -2194,14 +2194,15 @@ fn the_reservation_sum_may_reach_the_staging_budget_exactly() {
     let (s, b) = reserve(&h, &admin, "ik_sum_b_0123456789a", &second);
     assert_eq!(s, 201, "the sum may reach the budget exactly: {b}");
     assert_eq!(upload_dirs(&d.0).len(), 2);
-    // DENY: one byte more over the full sum. The aggregate bound answers the registry status of ERR_LIMIT_EXCEEDED
-    // (400, `Refusal::problem`), not the 413 a single over-budget reservation gets. SEAM-17 owner ruling (nv-stx3,
-    // 8 Nov 2026): the sum refusal renders ERR_LIMIT_EXCEEDED at its registry status, 400; the single-reservation
-    // refusal stays 413
+    // DENY: one byte more over the full sum. The open sessions hold the room now, so the aggregate bound is the
+    // transient (`after_change`) ERR_RESERVE_EXHAUSTED at its registry status, never the permanent ERR_LIMIT_EXCEEDED
+    // a single over-budget reservation gets (413). SEAM-17 owner ruling (nv-stx3, 8 Nov 2026, revising the same day's
+    // 400 ERR_LIMIT_EXCEEDED): the E2 executor waits and retries on it instead of failing the device
     let frames = frame_count(&h);
     let more = reservation("core", "0.3.2", SIGNED_DIGEST, 1);
     let (s, b) = reserve(&h, &admin, "ik_sum_c_0123456789a", &more);
-    assert_eq!((s, detail(&b)), (400, "ERR_LIMIT_EXCEEDED".to_owned()));
+    assert_eq!(detail(&b), "ERR_RESERVE_EXHAUSTED", "{s} {b}");
+    assert!(!(200..300).contains(&s) && s != 413, "{s} {b}");
     assert_eq!(frame_count(&h), frames, "a refused create journals nothing");
     assert_eq!(upload_dirs(&d.0).len(), 2);
 }
