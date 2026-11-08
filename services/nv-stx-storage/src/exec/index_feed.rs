@@ -34,6 +34,9 @@
 //! that does not reflect it. When the switch is turned back on, the definition is `Building`, so search refuses it
 //! (`MD_INDEX_NOT_READY`) and the backfill walks every head again before it is `Ready`. A backfill page refuses a
 //! definition whose generation moved since it read the heads, so a concurrent backfill cannot ready a demoted one.
+//! With both switches off no consumer runs and no PUT writes an `object.committed` event, so a node also moves each
+//! switched-off field's definitions back once at its start, before it serves ([`demote_switched_off_at_start`],
+//! option (b) of the review; a failure refuses the start).
 //!
 //! A definition is created `Building` when this consumer first sees its bucket, and a page that leaves a definition
 //! `Building` queues its bucket's backfill ([`backfill_page`]): it indexes the objects published before the index was
@@ -56,10 +59,9 @@
 //! can lag the partition (behind, never ahead: a search reports less than complete, never false-complete); the only
 //! stored-state change the consumer makes is the move back to `Building` of a switched-off field; an entry whose
 //! version is overwritten (an unversioned overwrite's `gc.handoff` `Superseded`) is not removed, and neither is one of
-//! a DELETE run on a node without a built-in index (no event), so the query resolves each hit's generation. With
-//! both switches off no consumer runs and a PUT writes no `object.committed` event, so nothing moves a `Ready`
-//! definition back for that period (open: objects published then are missed by a later `Ready` search). As the
-//! feed's: a namespace is drained (and
+//! a DELETE run on a node without a built-in index (no event), so the query resolves each hit's generation. In a
+//! cluster whose nodes disagree on a switch, a node with it off publishes with no events while a node with it on
+//! answers `Ready`; this closes when the switch becomes cluster configuration. As the feed's: a namespace is drained (and
 //! its `Building` definitions picked up) only after a PUT notes it in this process (the first note queues all its
 //! partitions), so after a restart an interrupted backfill waits for one PUT into its namespace.
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -802,6 +804,82 @@ fn switched_off(d: IndexDefinition) -> IndexDefinition {
         definition_generation: d.definition_generation.saturating_add(1),
         ..d
     }
+}
+
+/// The most IndexDefinition rows the start-time pass reads in one namespace (two built-in fields per bucket, over the
+/// 4,096 buckets the bed's versioning gate also bounds): more is `MD_BOUND_EXCEEDED` and the node does not start.
+pub(crate) const START_DEFINITIONS_MAX: usize = 8_192;
+
+/// The store side of [`demote_switched_off_at_start`]: rewrites every IndexDefinition of one namespace for which
+/// `rule` answers a new body, each judged again on its locked value, at most `max` rows read (more is
+/// `MD_BOUND_EXCEEDED`, nothing written); returns how many it rewrote. The bed's is CP-019's
+/// `TikvAuthority::bed_rewrite_index_definitions` (no request context exists at start, so no `MetadataScope`).
+pub(crate) trait StartRewrite {
+    fn rewrite_definitions(
+        &self,
+        ns: &nv_stx_types::NamespaceScope,
+        max: usize,
+        rule: &(dyn Fn(&IndexDefinition) -> Option<IndexDefinition> + Sync),
+    ) -> impl core::future::Future<Output = Result<usize, NvStxError>> + Send;
+}
+
+#[cfg(feature = "bed-config-source")]
+impl StartRewrite for nv_stx_cp_019_tikv_metadata::authority::TikvAuthority {
+    fn rewrite_definitions(
+        &self,
+        ns: &nv_stx_types::NamespaceScope,
+        max: usize,
+        rule: &(dyn Fn(&IndexDefinition) -> Option<IndexDefinition> + Sync),
+    ) -> impl core::future::Future<Output = Result<usize, NvStxError>> + Send {
+        self.bed_rewrite_index_definitions(ns, max, rule)
+    }
+}
+
+/// The start-time rule (S4.2 (h) review M1 option (b)): a built-in definition of a field whose switch is off in
+/// `fields` is moved back to `Building` ([`switched_off`]) when it is `Ready`, or `Building` with a stored backfill
+/// position (objects before it may be published while off). One already `Building` with no position is left as it is
+/// (no rewrite, no generation bump), and so is every definition of a field whose switch is on.
+fn start_rule(fields: IndexFields) -> impl Fn(&IndexDefinition) -> Option<IndexDefinition> + Sync {
+    move |d: &IndexDefinition| {
+        let builtin =
+            d.source_kind == nv_stx_metadata::records::index::SourceKind::SystemField as u32;
+        let off = (d.field_id == FIELD_CONTENT_TYPE && !fields.content_type)
+            || (d.field_id == FIELD_SIZE && !fields.size);
+        if !builtin || !off {
+            return None;
+        }
+        let ready = d.state == IndexState::Ready as u32;
+        let positioned = d.state == IndexState::Building as u32 && !d.backfill_after.is_empty();
+        (ready || positioned).then(|| switched_off(d.clone()))
+    }
+}
+
+/// S4.2 (h) review M1 option (b) (XO GO, 9 November 2026), run once when the node starts, before it serves: with a
+/// built-in field's switch off, that field's definition in every bucket of every namespace in `namespaces` (the node's
+/// assigned ones) goes back to `Building` ([`start_rule`]). This node then publishes without that field's events, and
+/// no consumer acknowledges them, so nothing else would move a `Ready` definition back; when the switch is next on,
+/// the definition is `Building` and the backfill walks every head before it is `Ready` again. With both switches on it
+/// reads nothing. Returns how many definitions it rewrote.
+///
+/// # Errors
+/// The store's, unchanged (`MD_BOUND_EXCEEDED` past [`START_DEFINITIONS_MAX`]); the caller refuses the start.
+pub(crate) async fn demote_switched_off_at_start<S: StartRewrite>(
+    store: &S,
+    namespaces: &[nv_stx_types::NamespaceScope],
+    fields: IndexFields,
+) -> Result<usize, NvStxError> {
+    if fields.content_type && fields.size {
+        return Ok(0);
+    }
+    let rule = start_rule(fields);
+    let mut rewritten = 0usize;
+    for ns in namespaces {
+        let n = store
+            .rewrite_definitions(ns, START_DEFINITIONS_MAX, &rule)
+            .await?;
+        rewritten = rewritten.saturating_add(n);
+    }
+    Ok(rewritten)
 }
 
 /// Commits an index transaction with its standalone PublicationMarker.

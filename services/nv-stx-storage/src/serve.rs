@@ -67,6 +67,11 @@ impl core::fmt::Display for StartError {
     }
 }
 
+/// S4.2 (h) review M1 option (b): the start-time pass over the switched-off built-in index definitions is refused
+/// (the node does not start) past this long.
+#[cfg(feature = "bed-config-source")]
+const INDEX_START_TIMEOUT: Duration = Duration::from_secs(30);
+
 fn internal(what: &str, e: impl core::fmt::Display) -> StartError {
     StartError::Internal(format!("{what}: {e}"))
 }
@@ -536,6 +541,56 @@ async fn start_and_serve(
         }
         None => None,
     };
+    // S4.2 (h) review M1 option (b) (XO GO, 9 November 2026): the built-in index consumers' start. With a field's
+    // switch off, this node publishes without that field's events, so its definitions in every bucket of the
+    // namespaces this node serves go back to Building once, before anything is served; a failure, a timeout or more
+    // definitions than the bound refuses the start before any pool or socket file is written (fail closed)
+    #[cfg(feature = "bed-config-source")]
+    if let Some(b) = &bed {
+        let fields = crate::exec::index_feed::IndexFields {
+            content_type: cfg.content_type_index,
+            size: cfg.size_index,
+        };
+        let source = b.source.source();
+        let namespaces = source
+            .pool_node()
+            .map(|n| source.assigned_namespaces(&n))
+            .unwrap_or_default();
+        let pass = crate::exec::index_feed::demote_switched_off_at_start(
+            b.meta.authority(),
+            &namespaces,
+            fields,
+        );
+        match tokio::time::timeout(INDEX_START_TIMEOUT, pass).await {
+            Ok(Ok(rewritten)) => tracing::info!(
+                rewritten,
+                namespaces = namespaces.len(),
+                content_type = fields.content_type,
+                size = fields.size,
+                "storage: built-in index definitions of switched-off fields moved back to Building"
+            ),
+            Ok(Err(e)) => {
+                tracing::error!(
+                    code = %e.code(),
+                    "storage: the switched-off built-in index definitions could not be moved back to Building; not starting"
+                );
+                return Err(StartError::Internal(format!(
+                    "built-in indexes: the switched-off fields' definitions were not moved back ({})",
+                    e.code()
+                )));
+            }
+            Err(_) => {
+                tracing::error!(
+                    timeout_s = INDEX_START_TIMEOUT.as_secs(),
+                    "storage: the switched-off built-in index definitions were not moved back in time; not starting"
+                );
+                return Err(StartError::Internal(format!(
+                    "built-in indexes: the switched-off fields' definitions were not moved back within {} s",
+                    INDEX_START_TIMEOUT.as_secs()
+                )));
+            }
+        }
+    }
     // step 5
     prepare_pools(cfg)?;
     // step 6
