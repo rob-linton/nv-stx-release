@@ -412,9 +412,21 @@ struct Bed {
 }
 
 async fn bed(name: &str) -> Bed {
-    let d = scratch(name);
-    let (console_id, _) =
-        init(&d, "root-admin", PASSWORD.as_bytes(), PasswordPolicy::FLOOR).unwrap();
+    bed_at(&scratch(name), None).await
+}
+
+/// A console serving the state directory `d`: a new one (`init`) when `id` is `None`, else a restart of the console
+/// `id` already initialized there (the same store, keys and certificate).
+async fn bed_at(d: &std::path::Path, id: Option<ConsoleId>) -> Bed {
+    let console_id = match id {
+        Some(id) => id,
+        None => {
+            init(d, "root-admin", PASSWORD.as_bytes(), PasswordPolicy::FLOOR)
+                .unwrap()
+                .0
+        }
+    };
+    let d = d.to_path_buf();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (console, cfg) = prepare(&d, addr, None, PasswordPolicy::FLOOR).unwrap();
@@ -1789,5 +1801,191 @@ fn channel_a_slow_card_gets_the_admin_a_202_before_the_http_deadline() {
             ),
             (2, vec!["observe".to_owned(), "dev".to_owned()], None)
         );
+    });
+}
+
+/// WP-D1-01 plan PR 01a's crash property (SEAM-23 §3.21; owner ruling R-C3-2): a console killed between storing a
+/// `con.delegation.update` and the card's answer loses and duplicates nothing. The killed console is its runtime
+/// dropped (server, sessions and the administrator's PATCH with it); the restart is a second `prepare` of the same
+/// state directory.
+///
+/// - Killed after the store commit and before the send (the change was stored while the card was offline): the
+///   reopened store still holds the change, the card's next HELLO gets it exactly once (stream 1, `seq` 1, the one
+///   `operation_key` of that binding and revision), the card's answer settles it, and the HELLO after that gets no
+///   REQUEST.
+/// - Killed after the send and before the answer (the card applied the change): the change was in the store before it
+///   reached the card, the card's HELLO at the proposed revision is admitted, gets the replay with the same
+///   `operation_key` as the lost send (so the card applies it once), its answer settles it, and the next HELLO gets no
+///   REQUEST.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn channel_a_console_killed_before_the_answer_replays_its_stored_delegation_change_once() {
+    type Snap = (u64, Vec<String>, Option<crate::store::PendingDelegation>);
+    fn snap(c: &Console, node: &str) -> Snap {
+        let d = c
+            .store()
+            .read(|e| e.device(node).cloned())
+            .unwrap()
+            .unwrap();
+        (
+            d.delegation_revision,
+            d.delegated_actions.clone(),
+            d.pending_delegation.clone(),
+        )
+    }
+    let names = |x: &[&str]| x.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+    let pend = |x: &[&str], p: u64| {
+        Some(crate::store::PendingDelegation {
+            approval: x.iter().map(|s| (*s).to_owned()).collect(),
+            proposed: p,
+        })
+    };
+    let patch = |b: &Bed, node: &str, rev: u64, body: &str| {
+        let (http, addr) = (b.http.clone(), b.addr);
+        let req = format!(
+            "PATCH /v1/system/registered-devices/{node} HTTP/1.1\r\nhost: localhost\r\nauthorization: Bearer {}\r\nif-match: \"r{rev}\"\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+            b.token,
+            body.len()
+        );
+        async move { ask(&http, addr, req).await.unwrap() }
+    };
+    let seed = |b: &Bed, node: &str| {
+        b.console
+            .store()
+            .transact(|e| {
+                let mut d = e.device(node).unwrap().clone();
+                d.delegated_actions = vec!["observe".to_owned(), "dev".to_owned()];
+                Ok::<_, ()>((vec![crate::store::Rec::Device(d)], ()))
+            })
+            .unwrap();
+    };
+    // the one operation_key of binding generation 1's revision 2 (send_update's shape)
+    let key = || Some("con-delegation-g1-r2".to_owned());
+
+    // 1. killed after the store commit, before the send
+    let d = scratch("chan-crash-stored");
+    let r1 = rt();
+    let (card, console_id) = r1.block_on(async {
+        let b = bed_at(&d, None).await;
+        let a = Card::new(&b.console, 0x75, 1);
+        let node = a.node.to_text();
+        seed(&b, &node);
+        let (st, body) = patch(&b, &node, 1, r#"{"delegated_actions":["observe"]}"#).await;
+        assert_eq!(st, 202, "{body}");
+        assert_eq!(
+            snap(&b.console, &node),
+            (1, names(&["observe", "dev"]), pend(&["observe"], 2))
+        );
+        (a, b.console_id)
+    });
+    r1.shutdown_background();
+    let node = card.node.to_text();
+    rt().block_on(async {
+        let b = bed_at(&d, Some(console_id)).await;
+        assert_eq!(
+            snap(&b.console, &node),
+            (1, names(&["observe", "dev"]), pend(&["observe"], 2)),
+            "reopened"
+        );
+        let ca = h2_client(&b.server_cert, card.certified(card.chain.clone()));
+        let (_, s, _) = open(&ca, b.addr, &card.node, 1).await.unwrap();
+        let mut s = s.unwrap();
+        handshake(&mut s, &hello(&card, b.console_id, 1, BINDING)).await;
+        let (stream, req, u) = s.update_request().await;
+        assert_eq!(
+            (
+                stream,
+                req.seq.get(),
+                req.delegation_revision,
+                u.proposed_revision.get()
+            ),
+            (1, 1, 1, 2)
+        );
+        assert_eq!(u.approval, vec![ActionGroup::Observe]);
+        assert_eq!(req.operation_key, key());
+        s.answer(stream, &req, &[ActionGroup::Observe], 2);
+        // exactly once: the PONG is the console's next frame, not a second REQUEST
+        s.still_up().await;
+        assert_eq!(snap(&b.console, &node), (2, names(&["observe"]), None));
+        drop(s);
+        // a later HELLO at the settled revision gets no REQUEST
+        await_state(&b.http, b.addr, &b.token, &card.node, "disconnected").await;
+        let (_, s, _) = open(&ca, b.addr, &card.node, 1).await.unwrap();
+        let mut s = s.unwrap();
+        let mut h = hello(&card, b.console_id, 1, BINDING);
+        h.delegation_revision = 2;
+        handshake(&mut s, &h).await;
+        s.still_up().await;
+        assert_eq!(snap(&b.console, &node), (2, names(&["observe"]), None));
+    });
+
+    // 2. killed after the send, before the card's answer reached the store
+    let d = scratch("chan-crash-sent");
+    let r1 = rt();
+    let (card, console_id, s, first) = r1.block_on(async {
+        let b = bed_at(&d, None).await;
+        let a = Card::new(&b.console, 0x76, 1);
+        let node = a.node.to_text();
+        seed(&b, &node);
+        let ca = h2_client(&b.server_cert, a.certified(a.chain.clone()));
+        let (_, s, _) = open(&ca, b.addr, &a.node, 1).await.unwrap();
+        let mut s = s.unwrap();
+        handshake(&mut s, &hello(&a, b.console_id, 1, BINDING)).await;
+        let p = tokio::spawn(patch(&b, &node, 1, r#"{"delegated_actions":["observe"]}"#));
+        let (_, req, u) = s.update_request().await;
+        assert_eq!(u.proposed_revision.get(), 2);
+        // the store commit precedes the send: the card holds the REQUEST and the change is already stored
+        assert_eq!(
+            snap(&b.console, &node),
+            (1, names(&["observe", "dev"]), pend(&["observe"], 2))
+        );
+        assert!(!p.is_finished(), "the PATCH waits for the card's answer");
+        (a, b.console_id, s, req)
+    });
+    // the console dies with the card's session still open and the answer never sent
+    r1.shutdown_background();
+    drop(s);
+    let node = card.node.to_text();
+    assert_eq!(first.operation_key, key());
+    rt().block_on(async {
+        let b = bed_at(&d, Some(console_id)).await;
+        assert_eq!(
+            snap(&b.console, &node),
+            (1, names(&["observe", "dev"]), pend(&["observe"], 2)),
+            "reopened"
+        );
+        let ca = h2_client(&b.server_cert, card.certified(card.chain.clone()));
+        // the card applied it: its HELLO claims the proposed revision
+        let (_, s, _) = open(&ca, b.addr, &card.node, 1).await.unwrap();
+        let mut s = s.unwrap();
+        let mut h = hello(&card, b.console_id, 1, BINDING);
+        h.delegation_revision = 2;
+        handshake(&mut s, &h).await;
+        let (stream, req, u) = s.update_request().await;
+        assert_eq!(
+            (
+                stream,
+                req.seq.get(),
+                req.delegation_revision,
+                u.proposed_revision.get()
+            ),
+            (1, 1, 2, 2)
+        );
+        // the replay is the lost send's change under the lost send's key: the card's operation_key dedupe applies it once
+        assert_eq!(
+            (req.operation_key.clone(), u.approval.clone()),
+            (first.operation_key.clone(), vec![ActionGroup::Observe])
+        );
+        assert_ne!(req.request_id, first.request_id);
+        s.answer(stream, &req, &[ActionGroup::Observe], 2);
+        s.still_up().await;
+        assert_eq!(snap(&b.console, &node), (2, names(&["observe"]), None));
+        drop(s);
+        await_state(&b.http, b.addr, &b.token, &card.node, "disconnected").await;
+        let (_, s, _) = open(&ca, b.addr, &card.node, 1).await.unwrap();
+        let mut s = s.unwrap();
+        handshake(&mut s, &h).await;
+        s.still_up().await;
+        assert_eq!(snap(&b.console, &node), (2, names(&["observe"]), None));
     });
 }
