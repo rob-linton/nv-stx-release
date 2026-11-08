@@ -6,11 +6,14 @@
 //!   family, key, struct code and schema version (`StoreValueContext`), so the store file holds no plaintext record
 //!   and a value moved to another key does not open. Meta (`0x7F`) stays plaintext for the pre-unseal format guard;
 //!   the lease-expiry index holds empty values.
-//! - **Meta authentication**: every write of `Meta/store` also writes a SEK-sealed copy (`Meta/store_sealed`) in the
-//!   same transaction, and the store opens only when the copy opens and equals the plaintext record
-//!   ([`StoreError::MetaUnauthenticated`]), so a raised `applied` stamp or a lowered `min_software` written into the
-//!   file is refused. SEAM-22 §3.12 names an AuSK signature over Meta; that signature is still owed, and the sealed
-//!   copy is the interim the XO ordered (pilot review M1).
+//! - **Meta signature** (SEAM-22 §3.12 "plaintext, signed by AuSK"): every write of `Meta/store` signs
+//!   `"nvstx-kms-store-meta-v1" ‖ store_format ‖ Meta/store` with the injected [`AuthoritySigner`] and writes the
+//!   signature list (`Meta/store_sig`) in the same transaction. [`Store::open`] (and [`Store::verify_sealed`], which a
+//!   sealed member runs) verifies it against the pinned AuSK keys before reading anything else and without the SEK;
+//!   every write and [`Store::verify_records`] verify it again. A raised `applied` stamp or a lowered `min_software`
+//!   written into the file is refused ([`StoreError::MetaSignature`]).
+//! - **AuSK**: its private key is the SEK-sealed [`AuskRecord`] at `01 ‖ "ausk" ‖ key_id` ([`Store::put_ausk`]);
+//!   [`Store::unseal_ausk`] opens it into the locked arena after unseal.
 //! - **Format guard** (SEAM-22 INV-KMS-29): [`Store::open`] refuses an unknown or older store format, a binary below
 //!   the stored `min_software`, and a store older than the stamp committed peer state says this member persisted.
 //!   Each refusal is the verdict [`StoreError::Quarantine`]; nothing is moved or repaired.
@@ -31,6 +34,7 @@ use aws_lc_rs::digest;
 use aws_lc_rs::rand::SystemRandom;
 use nv_stx_kms_proto::keyref::{KeyDomain, KeyRef, KeyVersion};
 use nv_stx_kms_proto::lease_types::AuthorityStamp;
+use nv_stx_kms_proto::registry::SigAlg;
 use nv_stx_kms_proto::registry::{KeyPurpose, KeyStatus};
 use nv_stx_locks::{QualifiedNow, UnixMillis};
 use nv_stx_types::id::{
@@ -50,11 +54,16 @@ use crate::policy::{
     AuditIndex, AuditReserveTier, BepView, DomainView, KeyVersionState, LeaseRecord, PolicyView,
     Recipient, RevocationSeq, StateView, VersionView,
 };
-use crate::seal::manifest::ReleaseFloor;
+use crate::seal::manifest::{PinnedKey, ReleaseFloor};
+use crate::secret_memory::SecretArena;
+use crate::state::ausk::{
+    AuskRecord, AuskSigner, AuthoritySigner, MetaSigFault, SignerError, ausk_seal_context,
+    sign_meta, verify_meta,
+};
 use crate::state::codec::Record;
 use crate::state::families::{
-    Family, META_STORE, META_STORE_FORMAT, META_STORE_SEALED, admission_feed_key,
-    admission_floor_key, assignment_key, assignment_prefix, authority_key, bep_key, domain_key,
+    Family, META_STORE, META_STORE_FORMAT, META_STORE_SIG, admission_feed_key, admission_floor_key,
+    assignment_key, assignment_prefix, ausk_key, authority_key, bep_key, domain_key,
     i64_from_ordered, lease_expiry_key, lease_key, lineage_key, lineage_prefix, meta_key,
     policy_key, revocation_key, version_key,
 };
@@ -173,26 +182,18 @@ impl FormatRefusal {
     }
 }
 
-/// Why the SEK-sealed copy of `Meta/store` does not authenticate the plaintext record.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MetaSealFault {
-    /// No sealed copy beside the plaintext record.
-    Missing,
-    /// The sealed copy does not open under the SEK and its context.
-    Unopenable,
-    /// The sealed copy opens but differs from the plaintext record.
-    Mismatch,
-}
-
 /// Errors of the state store. They carry no key material and no record plaintext.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum StoreError {
     /// Verdict: refuse and quarantine this member's store (SEAM-22 INV-KMS-29).
     Quarantine(FormatRefusal),
-    /// The plaintext `Meta/store` is not authenticated by its SEK-sealed copy (`KMS_STATE_CORRUPT`; quarantine): the
-    /// file was written outside the store, for example a raised `applied` stamp or a lowered `min_software`.
-    MetaUnauthenticated(MetaSealFault),
+    /// Meta is not authenticated by an AuSK signature under a pinned key (`KMS_STATE_CORRUPT`; quarantine): the file
+    /// was written outside the store (a raised `applied` stamp, a lowered `min_software`), the signature is missing,
+    /// or its signer is not pinned.
+    MetaSignature(MetaSigFault),
+    /// The AuSK signer failed (no arena slot, a refused key, the library refused to sign).
+    Signer(SignerError),
     /// A value does not authenticate under the SEK and its context (`KMS_STATE_CORRUPT`; quarantine).
     Corrupt {
         /// The family.
@@ -235,9 +236,7 @@ impl StoreError {
     pub fn code(&self) -> Option<&'static str> {
         match self {
             StoreError::Quarantine(r) => Some(r.code()),
-            StoreError::Corrupt { .. } | StoreError::MetaUnauthenticated(_) => {
-                Some("KMS_STATE_CORRUPT")
-            }
+            StoreError::Corrupt { .. } | StoreError::MetaSignature(_) => Some("KMS_STATE_CORRUPT"),
             StoreError::IllegalTransition { .. } => Some("KMS_STATE_CONFLICT"),
             StoreError::StaleEntry => Some("KMS_ROLLBACK_DETECTED"),
             _ => None,
@@ -322,8 +321,159 @@ pub struct Store {
     db: Database,
     authority: KeyAuthorityId,
     keys: Arc<dyn SekSource>,
+    signer: Arc<dyn AuthoritySigner>,
+    pinned: Vec<OwnedPinnedKey>,
     max_live_leases: u64,
     rng: SystemRandom,
+}
+
+/// A pinned AuSK public key the store keeps for the lifetime of the open store.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct OwnedPinnedKey {
+    sig_alg: SigAlg,
+    signer_key_id: Id16,
+    public_key: Vec<u8>,
+}
+
+fn own_pinned(pinned: &[PinnedKey<'_>]) -> Vec<OwnedPinnedKey> {
+    pinned
+        .iter()
+        .map(|p| OwnedPinnedKey {
+            sig_alg: p.sig_alg,
+            signer_key_id: p.signer_key_id,
+            public_key: p.public_key.to_vec(),
+        })
+        .collect()
+}
+
+/// Whether `pinned` holds the ECDSA P-384 key `key_id` with exactly `public_key`.
+fn is_pinned(pinned: &[PinnedKey<'_>], key_id: Id16, public_key: &[u8]) -> bool {
+    pinned.iter().any(|p| {
+        p.sig_alg == SigAlg::EcdsaP384Sha384
+            && p.signer_key_id == key_id
+            && p.public_key == public_key
+    })
+}
+
+/// Reads a Meta value of the open table or transaction.
+type MetaGet<'g> = dyn Fn(&[u8]) -> Result<Option<Vec<u8>>, StoreError> + 'g;
+
+/// Reads `Meta` through `get` and authenticates it: the format (an unknown one is refused before anything else is
+/// read, since its Meta may have another layout), then the AuSK signature over format and record against `pinned`,
+/// then the record's decoding. Needs no SEK. `Ok(None)` when no `store_format` is stored.
+fn verified_meta(
+    get: &MetaGet<'_>,
+    pinned: &[PinnedKey<'_>],
+) -> Result<Option<StoreMetaRecord>, StoreError> {
+    let Some(format) = get(&meta_key(META_STORE_FORMAT))? else {
+        return Ok(None);
+    };
+    let found = <[u8; 2]>::try_from(format.as_slice())
+        .map(u16::from_be_bytes)
+        .map_err(|_| StoreError::Quarantine(FormatRefusal::FormatMissing))?;
+    if found != STORE_FORMAT {
+        let refusal = if found == 0 || found > STORE_FORMAT {
+            FormatRefusal::FormatUnknown { found }
+        } else {
+            FormatRefusal::FormatOlder { found }
+        };
+        return Err(StoreError::Quarantine(refusal));
+    }
+    let plain =
+        get(&meta_key(META_STORE))?.ok_or(StoreError::Quarantine(FormatRefusal::MetaInvalid))?;
+    let sig = get(&meta_key(META_STORE_SIG))?;
+    // SEAM-22 INV-KMS-29: the floor and stamp below are plaintext a file writer could raise or lower; they are read
+    // only once a pinned AuSK signature covers them, before unseal (no SEK is used here).
+    verify_meta(found, &plain, sig.as_deref(), pinned).map_err(StoreError::MetaSignature)?;
+    StoreMetaRecord::from_record_bytes(&plain)
+        .map(Some)
+        .map_err(|_| StoreError::Quarantine(FormatRefusal::MetaInvalid))
+}
+
+/// The format guard's checks on an authenticated Meta record (SEAM-22 INV-KMS-29).
+fn check_floor(meta: &StoreMetaRecord, opts: &OpenOptions) -> Result<(), StoreError> {
+    if meta.min_software.artifact_name != opts.software.artifact_name {
+        return Err(StoreError::Quarantine(FormatRefusal::ArtifactMismatch));
+    }
+    if opts.software.security_version < meta.min_software.security_version {
+        return Err(StoreError::Quarantine(FormatRefusal::BinaryBelowFloor {
+            floor: meta.min_software.security_version,
+            ours: opts.software.security_version,
+        }));
+    }
+    if let Some(floor) = opts.persisted_floor
+        && meta.applied.is_none_or(|a| a < floor)
+    {
+        return Err(StoreError::Quarantine(FormatRefusal::StoreBehindPeers));
+    }
+    Ok(())
+}
+
+/// The format guard over a read transaction: `Ok(None)` for an empty store (no format, no data).
+fn guard_meta(
+    rtx: &ReadTransaction,
+    opts: &OpenOptions,
+    pinned: &[PinnedKey<'_>],
+) -> Result<Option<StoreMetaRecord>, StoreError> {
+    let get = |k: &[u8]| read_raw(rtx, Family::Meta, k);
+    match verified_meta(&get, pinned)? {
+        Some(meta) => {
+            check_floor(&meta, opts)?;
+            Ok(Some(meta))
+        }
+        None => {
+            for f in Family::ALL {
+                match rtx.open_table(table(f)) {
+                    Ok(t) if t.len().map_err(io)? > 0 => {
+                        return Err(StoreError::Quarantine(FormatRefusal::FormatMissing));
+                    }
+                    Ok(_) | Err(redb::TableError::TableDoesNotExist(_)) => {}
+                    Err(e) => return Err(io(e)),
+                }
+            }
+            Ok(None)
+        }
+    }
+}
+
+/// The `StoreValueContext` of a value of `R` at `key` in `authority`'s store.
+fn value_context<R: Record>(authority: &KeyAuthorityId, key: &[u8]) -> StoreValueContext {
+    let mut storage_key_sha256 = [0u8; 32];
+    storage_key_sha256.copy_from_slice(digest::digest(&digest::SHA256, key).as_ref());
+    StoreValueContext {
+        authority_id: Id16(*authority.as_bytes()),
+        family: R::FAMILY.code(),
+        storage_key_sha256,
+        record_struct_code: R::STRUCT_CODE,
+        record_schema_version: R::SCHEMA_VERSION,
+    }
+}
+
+/// Opens and decodes one stored value of `R` at `key`.
+fn open_value_with<R: Record>(
+    authority: &KeyAuthorityId,
+    keys: &dyn SekSource,
+    key: &[u8],
+    value: &[u8],
+) -> Result<R, StoreError> {
+    let family = R::FAMILY.code();
+    let plain = if R::FAMILY.sealed() {
+        store_open(
+            |g| keys.by_generation(g),
+            &value_context::<R>(authority, key),
+            value,
+        )
+        .map_err(|e| match e {
+            StoreGcmError::UnknownVersion(_) => {
+                StoreError::Quarantine(FormatRefusal::RecordRefused { family })
+            }
+            _ => StoreError::Corrupt { family },
+        })?
+    } else {
+        Zeroizing::new(value.to_vec())
+    };
+    R::from_record_bytes(&plain)
+        .map_err(|_| StoreError::Quarantine(FormatRefusal::RecordRefused { family }))
 }
 
 impl fmt::Debug for Store {
@@ -359,30 +509,124 @@ fn lease_remove_at(l: &LeaseRecord) -> UnixMillis {
 
 impl Store {
     /// Opens the store in `dir` (which must exist), creating it if the directory holds none, then runs the format
-    /// guard.
+    /// guard. The Meta signature is verified against `pinned` first, without the SEK (`keys` is used only by later
+    /// reads and writes); a new store's Meta is signed by `signer`, as is every later write.
     ///
     /// # Errors
-    /// [`StoreError::Quarantine`] when the guard refuses; [`StoreError::MetaUnauthenticated`] when `Meta/store` is
-    /// not exactly its SEK-sealed copy (missing, unopenable or different); `Io` when redb fails; `Invalid` for a lease
-    /// cap outside `1..=MAX_LIVE_LEASES`.
+    /// [`StoreError::MetaSignature`] when `pinned` is empty or Meta's AuSK signature is missing, malformed, from an
+    /// unpinned key or invalid; [`StoreError::Quarantine`] when the guard refuses; `Invalid("signer")` when `signer`
+    /// is not a pinned ECDSA P-384 key; `Io` when redb fails; `Invalid` for a lease cap outside `1..=MAX_LIVE_LEASES`.
     pub fn open(
         dir: &Path,
         opts: &OpenOptions,
+        pinned: &[PinnedKey<'_>],
         keys: Arc<dyn SekSource>,
+        signer: Arc<dyn AuthoritySigner>,
     ) -> Result<Store, StoreError> {
         if opts.max_live_leases == 0 || opts.max_live_leases > MAX_LIVE_LEASES {
             return Err(StoreError::Invalid("max_live_leases"));
+        }
+        // SEAM-22 INV-KMS-29: an empty pinned set authenticates no Meta, so nothing opens.
+        if pinned.is_empty() {
+            return Err(StoreError::MetaSignature(MetaSigFault::NotPinned));
+        }
+        // A signer outside the pinned set would write Meta that the next open refuses.
+        if !is_pinned(pinned, signer.key_id(), signer.public_key()) {
+            return Err(StoreError::Invalid("signer"));
         }
         let db = Database::create(dir.join(STORE_FILE)).map_err(io)?;
         let store = Store {
             db,
             authority: opts.authority_id,
             keys,
+            signer,
+            pinned: own_pinned(pinned),
             max_live_leases: opts.max_live_leases,
             rng: SystemRandom::new(),
         };
         store.guard(opts)?;
         Ok(store)
+    }
+
+    /// The pre-unseal format guard of an existing store (SEAM-22 INV-KMS-29): verifies Meta's AuSK signature against
+    /// `pinned`, then the format, `min_software` and peer floor, with no SEK and no signer. Returns the authenticated
+    /// Meta record.
+    ///
+    /// # Errors
+    /// As [`Store::open`]; `NotFound("store")` when `dir` holds no store or an empty one.
+    pub fn verify_sealed(
+        dir: &Path,
+        opts: &OpenOptions,
+        pinned: &[PinnedKey<'_>],
+    ) -> Result<StoreMetaRecord, StoreError> {
+        if pinned.is_empty() {
+            return Err(StoreError::MetaSignature(MetaSigFault::NotPinned));
+        }
+        let path = dir.join(STORE_FILE);
+        if !path.exists() {
+            return Err(StoreError::NotFound("store"));
+        }
+        let db = Database::open(path).map_err(io)?;
+        let rtx = db.begin_read().map_err(io)?;
+        guard_meta(&rtx, opts, pinned)?.ok_or(StoreError::NotFound("store"))
+    }
+
+    /// Opens the sealed AuSK of a pinned ECDSA P-384 key from the store in `dir` into a slot of `arena`, after the
+    /// pre-unseal guard ([`Store::verify_sealed`]); the caller then injects it into [`Store::open`]. The first pinned
+    /// key with a stored record is used.
+    ///
+    /// # Errors
+    /// As [`Store::verify_sealed`]; `NotFound("ausk")` when no pinned key has a record; `Corrupt { family: 0x01 }` when
+    /// the record does not open under the SEK or holds another key than the pinned one; [`StoreError::Signer`] when
+    /// the arena has no slot.
+    pub fn unseal_ausk(
+        dir: &Path,
+        opts: &OpenOptions,
+        pinned: &[PinnedKey<'_>],
+        keys: &dyn SekSource,
+        arena: &SecretArena,
+    ) -> Result<AuskSigner, StoreError> {
+        if pinned.is_empty() {
+            return Err(StoreError::MetaSignature(MetaSigFault::NotPinned));
+        }
+        let path = dir.join(STORE_FILE);
+        if !path.exists() {
+            return Err(StoreError::NotFound("store"));
+        }
+        let db = Database::open(path).map_err(io)?;
+        let rtx = db.begin_read().map_err(io)?;
+        guard_meta(&rtx, opts, pinned)?.ok_or(StoreError::NotFound("store"))?;
+        let corrupt = StoreError::Corrupt {
+            family: Family::Authority.code(),
+        };
+        for p in pinned
+            .iter()
+            .filter(|p| p.sig_alg == SigAlg::EcdsaP384Sha384)
+        {
+            let key = ausk_key(&p.signer_key_id);
+            let Some(v) = read_raw(&rtx, Family::Authority, &key)? else {
+                continue;
+            };
+            let rec: AuskRecord = open_value_with(&opts.authority_id, keys, &key, &v)?;
+            if rec.key_id != p.signer_key_id
+                || rec.sig_alg != SigAlg::EcdsaP384Sha384
+                || rec.public_key != p.public_key
+            {
+                return Err(corrupt);
+            }
+            let sek = keys
+                .by_generation(rec.sek_generation)
+                .ok_or(corrupt.clone())?;
+            let ctx = ausk_seal_context(Id16(*opts.authority_id.as_bytes()), rec.key_id);
+            let signer = AuskSigner::unseal(arena, rec.key_id, sek, &ctx, &rec.wrapped)
+                .map_err(|e| e.map_or(corrupt.clone(), StoreError::Signer))?;
+            // The unwrapped key must be the pinned one, or its signatures would not verify.
+            if signer.public_key() != p.public_key {
+                return Err(corrupt);
+            }
+            return Ok(signer);
+        }
+        Err(StoreError::NotFound("ausk"))
     }
 
     /// The authority this store belongs to.
@@ -394,105 +638,54 @@ impl Store {
     // state ⇒ refuse and quarantine.
     fn guard(&self, opts: &OpenOptions) -> Result<(), StoreError> {
         let rtx = self.db.begin_read().map_err(io)?;
-        let Some(format) = read_raw(&rtx, Family::Meta, &meta_key(META_STORE_FORMAT))? else {
-            for f in Family::ALL {
-                match rtx.open_table(table(f)) {
-                    Ok(t) if t.len().map_err(io)? > 0 => {
-                        return Err(StoreError::Quarantine(FormatRefusal::FormatMissing));
-                    }
-                    Ok(_) | Err(redb::TableError::TableDoesNotExist(_)) => {}
-                    Err(e) => return Err(io(e)),
-                }
-            }
+        let pinned = self.pinned_keys();
+        if guard_meta(&rtx, opts, &pinned)?.is_none() {
             drop(rtx);
             return self.initialize(opts);
-        };
-        let found = <[u8; 2]>::try_from(format.as_slice())
-            .map(u16::from_be_bytes)
-            .map_err(|_| StoreError::Quarantine(FormatRefusal::FormatMissing))?;
-        if found != STORE_FORMAT {
-            let refusal = if found == 0 || found > STORE_FORMAT {
-                FormatRefusal::FormatUnknown { found }
-            } else {
-                FormatRefusal::FormatOlder { found }
-            };
-            return Err(StoreError::Quarantine(refusal));
         }
-        let meta = read_raw(&rtx, Family::Meta, &meta_key(META_STORE))?
-            .and_then(|b| StoreMetaRecord::from_record_bytes(&b).ok())
-            .ok_or(StoreError::Quarantine(FormatRefusal::MetaInvalid))?;
-        if meta.min_software.artifact_name != opts.software.artifact_name {
-            return Err(StoreError::Quarantine(FormatRefusal::ArtifactMismatch));
-        }
-        if opts.software.security_version < meta.min_software.security_version {
-            return Err(StoreError::Quarantine(FormatRefusal::BinaryBelowFloor {
-                floor: meta.min_software.security_version,
-                ours: opts.software.security_version,
-            }));
-        }
-        if let Some(floor) = opts.persisted_floor
-            && meta.applied.is_none_or(|a| a < floor)
-        {
-            return Err(StoreError::Quarantine(FormatRefusal::StoreBehindPeers));
-        }
-        // SEAM-22 INV-KMS-29: the checks above read plaintext a file writer could raise or lower; with the SEK at
-        // hand the record must equal its sealed copy, or the store is refused. (Interim for the §3.12 AuSK signature,
-        // which is still owed.)
-        let t = rtx.open_table(table(Family::Meta)).map_err(io)?;
-        self.authenticated_meta(&t)?;
         Ok(())
     }
 
-    /// Writes `Meta/store` and its SEK-sealed copy into the open Meta table (one transaction, so they never diverge).
+    /// The pinned keys as the verifier takes them.
+    fn pinned_keys(&self) -> Vec<PinnedKey<'_>> {
+        self.pinned
+            .iter()
+            .map(|p| PinnedKey {
+                sig_alg: p.sig_alg,
+                signer_key_id: p.signer_key_id,
+                public_key: &p.public_key,
+            })
+            .collect()
+    }
+
+    /// Writes `Meta/store` and its AuSK signature into the open Meta table (one transaction, so they never diverge).
     fn put_meta(
         &self,
         meta: &mut Table<'_, &'static [u8], &'static [u8]>,
         rec: &StoreMetaRecord,
     ) -> Result<(), StoreError> {
-        self.put_in(meta, &meta_key(META_STORE), rec)?;
-        let key = meta_key(META_STORE_SEALED);
-        let plain = Zeroizing::new(rec.to_record_bytes().map_err(StoreError::Record)?);
-        let (generation, sek) = self.keys.current();
-        let sealed = store_seal(
-            sek,
-            generation,
-            &self.context::<StoreMetaRecord>(&key),
-            &plain,
-            &self.rng,
-        )
-        .map_err(|_| StoreError::Crypto)?;
-        meta.insert(key.as_slice(), sealed.as_slice()).map_err(io)?;
+        let plain = rec.to_record_bytes().map_err(StoreError::Record)?;
+        // SEAM-22 INV-KMS-29: every Meta write is signed by the AuSK in its own transaction, so the next open can
+        // authenticate the floor and stamp before unseal.
+        let sig =
+            sign_meta(self.signer.as_ref(), STORE_FORMAT, &plain).map_err(StoreError::Signer)?;
+        meta.insert(meta_key(META_STORE).as_slice(), plain.as_slice())
+            .map_err(io)?;
+        meta.insert(meta_key(META_STORE_SIG).as_slice(), sig.as_slice())
+            .map_err(io)?;
         Ok(())
     }
 
-    /// Reads `Meta/store`, authenticated by its sealed copy: the copy must exist, open under the SEK and its context
-    /// (bound to the sealed key, family `0x7F` and struct 0x227F), and hold exactly the plaintext record's bytes.
+    /// Reads `Meta/store` from the open Meta table, authenticated by its AuSK signature under a pinned key.
     fn authenticated_meta(
         &self,
         meta: &impl ReadableTable<&'static [u8], &'static [u8]>,
     ) -> Result<StoreMetaRecord, StoreError> {
-        let plain = meta
-            .get(meta_key(META_STORE).as_slice())
-            .map_err(io)?
-            .map(|v| v.value().to_vec())
-            .ok_or(StoreError::Quarantine(FormatRefusal::MetaInvalid))?;
-        let key = meta_key(META_STORE_SEALED);
-        let sealed = meta
-            .get(key.as_slice())
-            .map_err(io)?
-            .map(|v| v.value().to_vec())
-            .ok_or(StoreError::MetaUnauthenticated(MetaSealFault::Missing))?;
-        let opened = store_open(
-            |g| self.keys.by_generation(g),
-            &self.context::<StoreMetaRecord>(&key),
-            &sealed,
-        )
-        .map_err(|_| StoreError::MetaUnauthenticated(MetaSealFault::Unopenable))?;
-        if opened.as_slice() != plain.as_slice() {
-            return Err(StoreError::MetaUnauthenticated(MetaSealFault::Mismatch));
-        }
-        StoreMetaRecord::from_record_bytes(&plain)
-            .map_err(|_| StoreError::Quarantine(FormatRefusal::MetaInvalid))
+        let get = |k: &[u8]| -> Result<Option<Vec<u8>>, StoreError> {
+            Ok(meta.get(k).map_err(io)?.map(|v| v.value().to_vec()))
+        };
+        verified_meta(&get, &self.pinned_keys())?
+            .ok_or(StoreError::Quarantine(FormatRefusal::FormatMissing))
     }
 
     /// A new store: every family table, `store_format` and `Meta/store`.
@@ -519,15 +712,7 @@ impl Store {
     // ---- value sealing ------------------------------------------------------------------------------------------
 
     fn context<R: Record>(&self, key: &[u8]) -> StoreValueContext {
-        let mut storage_key_sha256 = [0u8; 32];
-        storage_key_sha256.copy_from_slice(digest::digest(&digest::SHA256, key).as_ref());
-        StoreValueContext {
-            authority_id: Id16(*self.authority.as_bytes()),
-            family: R::FAMILY.code(),
-            storage_key_sha256,
-            record_struct_code: R::STRUCT_CODE,
-            record_schema_version: R::SCHEMA_VERSION,
-        }
+        value_context::<R>(&self.authority, key)
     }
 
     // State values are sealed under the SEK (SEAM-22 §3.12), so the store file holds no plaintext record.
@@ -542,24 +727,7 @@ impl Store {
     }
 
     fn open_value<R: Record>(&self, key: &[u8], value: &[u8]) -> Result<R, StoreError> {
-        let family = R::FAMILY.code();
-        let plain = if R::FAMILY.sealed() {
-            store_open(
-                |g| self.keys.by_generation(g),
-                &self.context::<R>(key),
-                value,
-            )
-            .map_err(|e| match e {
-                StoreGcmError::UnknownVersion(_) => {
-                    StoreError::Quarantine(FormatRefusal::RecordRefused { family })
-                }
-                _ => StoreError::Corrupt { family },
-            })?
-        } else {
-            Zeroizing::new(value.to_vec())
-        };
-        R::from_record_bytes(&plain)
-            .map_err(|_| StoreError::Quarantine(FormatRefusal::RecordRefused { family }))
+        open_value_with::<R>(&self.authority, self.keys.as_ref(), key, value)
     }
 
     fn get_in<R: Record>(
@@ -674,6 +842,44 @@ impl Store {
             }
             m.min_software = rec.min_software.clone();
             self.put_meta(&mut meta, &m)
+        })
+    }
+
+    /// Stores the AuSK's private key as the SEK-sealed [`AuskRecord`] at `01 ‖ "ausk" ‖ key_id` (genesis or a new
+    /// AuSK): `kms-kwp-ctx-v1` under the current SEK and [`ausk_seal_context`], inside a `kms-store-gcm-v1` value.
+    /// Idempotent: a record of the same key is `Ok(false)`.
+    ///
+    /// # Errors
+    /// `Invalid("ausk")` when the key is not pinned; `AlreadyExists("ausk")` for another key under that `key_id`;
+    /// `Crypto` when the wrap fails.
+    pub fn put_ausk(&self, e: &EntryContext, ausk: &AuskSigner) -> Result<bool, StoreError> {
+        let key_id = ausk.key_id();
+        if !is_pinned(&self.pinned_keys(), key_id, ausk.public_key()) {
+            return Err(StoreError::Invalid("ausk"));
+        }
+        self.write(e, |txn| {
+            let mut t = Self::open_table(txn, Family::Authority)?;
+            let key = ausk_key(&key_id);
+            if let Some(old) = self.get_in::<AuskRecord>(&t, &key)? {
+                return if old.public_key == ausk.public_key() {
+                    Ok(false)
+                } else {
+                    Err(StoreError::AlreadyExists("ausk"))
+                };
+            }
+            let (generation, sek) = self.keys.current();
+            let ctx = ausk_seal_context(Id16(*self.authority.as_bytes()), key_id);
+            // SEAM-22 INV-KMS-03: the AuSK private key is stored only sealed under the SEK, never in plaintext.
+            let wrapped = ausk.seal(sek, &ctx).map_err(|_| StoreError::Crypto)?;
+            let rec = AuskRecord {
+                key_id,
+                sig_alg: SigAlg::EcdsaP384Sha384,
+                sek_generation: generation,
+                public_key: ausk.public_key().to_vec(),
+                wrapped,
+            };
+            self.put_in(&mut t, &key, &rec)?;
+            Ok(true)
         })
     }
 
@@ -1180,7 +1386,22 @@ impl Store {
     pub fn verify_records(&self) -> Result<u64, StoreError> {
         let rtx = self.db.begin_read().map_err(io)?;
         let mut n = 0u64;
-        n = n.saturating_add(self.check_family::<AuthorityRecord>(&rtx, |_| true)?);
+        n = n.saturating_add(self.check_family::<AuthorityRecord>(&rtx, |k| k.len() == 1)?);
+        // Every other family-0x01 key is a sealed AuSK whose record names that key.
+        let authority = rtx.open_table(table(Family::Authority)).map_err(io)?;
+        for item in authority.iter().map_err(io)? {
+            let (k, v) = item.map_err(io)?;
+            if k.value().len() == 1 {
+                continue;
+            }
+            let rec: AuskRecord = self.open_value(k.value(), v.value())?;
+            if ausk_key(&rec.key_id).as_slice() != k.value() {
+                return Err(StoreError::Quarantine(FormatRefusal::RecordRefused {
+                    family: Family::Authority.code(),
+                }));
+            }
+            n = n.saturating_add(1);
+        }
         n = n.saturating_add(self.check_family::<NamespaceKeyDomainRecord>(&rtx, |_| true)?);
         n = n.saturating_add(self.check_family::<KeyPolicyRecord>(&rtx, |_| true)?);
         n = n.saturating_add(self.check_family::<KeyLineageRecord>(&rtx, |_| true)?);
@@ -1207,7 +1428,7 @@ impl Store {
             let (k, _) = item.map_err(io)?;
             let known = k.value() == meta_key(META_STORE_FORMAT).as_slice()
                 || k.value() == meta_key(META_STORE).as_slice()
-                || k.value() == meta_key(META_STORE_SEALED).as_slice();
+                || k.value() == meta_key(META_STORE_SIG).as_slice();
             if !known {
                 return Err(StoreError::Quarantine(FormatRefusal::RecordRefused {
                     family: Family::Meta.code(),

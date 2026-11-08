@@ -12,6 +12,7 @@ use std::collections::BTreeSet;
 use std::fmt::Debug;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use nv_stx_kms_proto::keyref::{KeyDomain, KeyRef, KeyVersion};
@@ -33,16 +34,26 @@ use nv_stx_types::profile::ProfileRef;
 use nv_stx_types::scope::NamespaceScope;
 use nv_stx_types::topology::ServiceRole;
 
-use crate::hierarchy::KEY_LEN;
+use aws_lc_rs::encoding::AsBigEndian;
+use aws_lc_rs::rand::SystemRandom;
+use aws_lc_rs::signature::{ECDSA_P384_SHA384_ASN1_SIGNING, EcdsaKeyPair};
+use nv_stx_kms_proto::registry::SigAlg;
+
+use crate::hierarchy::{Id16, KEY_LEN};
 use crate::policy::{
     AuditIndex, AuditReserveTier, DenyDetail, DenyRow, DomainState, KeyVersionState, LeaseDecision,
     LeaseKind, LeaseProposal, LeaseRecord, LeaseState, Recipient, RestorePhase, RevocationSeq,
     SessionFacts, StateView, decide_lease,
 };
-use crate::seal::manifest::ReleaseFloor;
+use crate::seal::manifest::{PinnedKey, RecordSignature, ReleaseFloor};
+use crate::secret_memory::SecretArena;
+use crate::state::ausk::{
+    AUSK_SLOT_LEN, AuskRecord, AuskSigner, AuthoritySigner, MetaSigFault, decode_meta_signatures,
+    encode_meta_signatures, meta_signing_input, verify_meta,
+};
 use crate::state::codec::{Record, RecordError};
 use crate::state::families::{
-    Family, META_STORE, META_STORE_FORMAT, META_STORE_SEALED, i64_from_ordered, meta_key,
+    Family, META_STORE, META_STORE_FORMAT, META_STORE_SIG, ausk_key, i64_from_ordered, meta_key,
     ordered_i64,
 };
 use crate::state::records::{
@@ -53,8 +64,8 @@ use crate::state::records::{
     WRAP_ALG_KMS_KWP_CTX_V1,
 };
 use crate::state::store::{
-    EntryContext, FormatRefusal, LEASE_RECORD_RETENTION_MS, LineageCreate, MetaSealFault,
-    OpenOptions, STORE_FILE, SekSource, Store, StoreError, VersionCreate, ViewContext,
+    EntryContext, FormatRefusal, LEASE_RECORD_RETENTION_MS, LineageCreate, OpenOptions, STORE_FILE,
+    STORE_FORMAT, SekSource, Store, StoreError, VersionCreate, ViewContext,
 };
 
 // ---- fixtures -----------------------------------------------------------------------------------------------
@@ -203,8 +214,46 @@ impl Drop for TempDir {
 fn opts(sv: u32) -> OpenOptions {
     OpenOptions::new(authority(), software(sv))
 }
+
+/// A test AuSK: its signer (PKCS#8 in a locked arena slot) and the test's own copy of the PKCS#8, to scan for.
+struct TestAusk {
+    pkcs8: Vec<u8>,
+    signer: Arc<AuskSigner>,
+}
+fn ausk_arena() -> SecretArena {
+    SecretArena::new(rustix::param::page_size(), AUSK_SLOT_LEN).unwrap()
+}
+fn make_ausk(id: u8) -> TestAusk {
+    let doc = EcdsaKeyPair::generate_pkcs8(&ECDSA_P384_SHA384_ASN1_SIGNING, &SystemRandom::new())
+        .unwrap();
+    let signer = AuskSigner::from_pkcs8(&ausk_arena(), Id16([id; 16]), doc.as_ref()).unwrap();
+    TestAusk {
+        pkcs8: doc.as_ref().to_vec(),
+        signer: Arc::new(signer),
+    }
+}
+/// The authority's AuSK every store of these tests is signed by (one per test process).
+fn ausk_a() -> &'static TestAusk {
+    static A: OnceLock<TestAusk> = OnceLock::new();
+    A.get_or_init(|| make_ausk(0xa5))
+}
+/// Another authority's AuSK, never pinned beside A.
+fn ausk_b() -> &'static TestAusk {
+    static B: OnceLock<TestAusk> = OnceLock::new();
+    B.get_or_init(|| make_ausk(0xb6))
+}
+fn pin(t: &TestAusk) -> PinnedKey<'_> {
+    PinnedKey {
+        sig_alg: SigAlg::EcdsaP384Sha384,
+        signer_key_id: t.signer.key_id(),
+        public_key: t.signer.public_key(),
+    }
+}
+fn signer_of(t: &TestAusk) -> Arc<dyn AuthoritySigner> {
+    t.signer.clone()
+}
 fn open(dir: &TempDir, o: &OpenOptions) -> Result<Store, StoreError> {
-    Store::open(dir.path(), o, sek())
+    Store::open(dir.path(), o, &[pin(ausk_a())], sek(), signer_of(ausk_a()))
 }
 
 /// Writes one raw value into a table of a closed store (the tests' way to plant a bumped format or a tampered value).
@@ -1438,32 +1487,103 @@ fn raw_get(dir: &TempDir, table_name: &str, key: &[u8]) -> Option<Vec<u8>> {
         .map(|v| v.value().to_vec())
 }
 
-#[test]
-fn tampered_plaintext_meta_is_refused_at_open() {
-    let dir = TempDir::new("meta");
+/// A SEK source that fails the test if it is used: a check that passes with it ran before unseal.
+struct NoSek;
+impl SekSource for NoSek {
+    fn current(&self) -> (u32, &[u8; KEY_LEN]) {
+        panic!("the SEK was used by a pre-unseal check")
+    }
+    fn by_generation(&self, _generation: u32) -> Option<&[u8; KEY_LEN]> {
+        panic!("the SEK was used by a pre-unseal check")
+    }
+}
+/// `Store::open` as a sealed member would run it: pinned A, signer A, and no SEK.
+fn open_without_sek(dir: &TempDir, o: &OpenOptions) -> Result<Store, StoreError> {
+    Store::open(
+        dir.path(),
+        o,
+        &[pin(ausk_a())],
+        Arc::new(NoSek),
+        signer_of(ausk_a()),
+    )
+}
+fn verify_sealed(dir: &TempDir, o: &OpenOptions) -> Result<StoreMetaRecord, StoreError> {
+    Store::verify_sealed(dir.path(), o, &[pin(ausk_a())])
+}
+/// A populated store signed by A, closed; returns its `Meta/store` and `Meta/store_sig` bytes.
+fn signed_store(tag: &str) -> (TempDir, Vec<u8>, Vec<u8>) {
+    let dir = TempDir::new(tag);
     {
         let store = open(&dir, &opts(5)).unwrap();
         populate(&store);
     }
-    let meta_store = meta_key(META_STORE);
-    let meta_sealed = meta_key(META_STORE_SEALED);
-    let original = raw_get(&dir, "kms.f7f", &meta_store).unwrap();
-    let sealed = raw_get(&dir, "kms.f7f", &meta_sealed).unwrap();
-    let rec = StoreMetaRecord::from_record_bytes(&original).unwrap();
-    assert_eq!(rec.applied, Some(stamp(8)));
-    assert_eq!(rec.min_software, software(5));
-    assert_ne!(sealed, original, "the copy is sealed, not plaintext");
+    let meta = raw_get(&dir, "kms.f7f", &meta_key(META_STORE)).unwrap();
+    let sig = raw_get(&dir, "kms.f7f", &meta_key(META_STORE_SIG)).unwrap();
+    (dir, meta, sig)
+}
 
-    // ALLOW: an untouched store opens, with peers' floor at its stamp, and its records verify.
+#[test]
+fn signed_meta_opens_before_unseal_and_writes_resign() {
+    let (dir, meta, sig) = signed_store("sig-allow");
+    let sigs = decode_meta_signatures(&sig).unwrap();
+    assert_eq!(sigs.len(), 1);
+    assert_eq!(sigs[0].sig_alg, SigAlg::EcdsaP384Sha384);
+    assert_eq!(sigs[0].signer_key_id, ausk_a().signer.key_id());
+    assert_eq!(encode_meta_signatures(&sigs).unwrap(), sig);
+    // The signing input is the prefix, the format and the record bytes; it verifies with A's pinned key.
+    let input = meta_signing_input(STORE_FORMAT, &meta);
+    assert!(input.starts_with(b"nvstx-kms-store-meta-v1\x00\x01"));
+    assert_eq!(
+        verify_meta(STORE_FORMAT, &meta, Some(&sig), &[pin(ausk_a())]),
+        Ok(())
+    );
+
+    // ALLOW before unseal: the guard authenticates Meta with no SEK at all, and Store::open never touches the SEK.
     let mut at_floor = opts(5);
     at_floor.persisted_floor = Some(stamp(8));
+    let m = verify_sealed(&dir, &at_floor).unwrap();
+    assert_eq!(m.applied, Some(stamp(8)));
+    assert_eq!(m.min_software, software(5));
+    drop(open_without_sek(&dir, &at_floor).unwrap());
+
+    // ALLOW: a write re-signs Meta in its own transaction; the new signature covers the new stamp, the old one does not.
     let store = open(&dir, &at_floor).unwrap();
+    store
+        .record_lease(&entry(9, T0), &lease_rec(0x22, T0, 600_000))
+        .unwrap();
     assert!(store.verify_records().is_ok());
     drop(store);
+    let meta2 = raw_get(&dir, "kms.f7f", &meta_key(META_STORE)).unwrap();
+    let sig2 = raw_get(&dir, "kms.f7f", &meta_key(META_STORE_SIG)).unwrap();
+    assert_ne!(meta2, meta);
+    assert_ne!(sig2, sig);
+    assert_eq!(
+        StoreMetaRecord::from_record_bytes(&meta2).unwrap().applied,
+        Some(stamp(9))
+    );
+    assert_eq!(
+        verify_meta(STORE_FORMAT, &meta2, Some(&sig2), &[pin(ausk_a())]),
+        Ok(())
+    );
+    assert_eq!(
+        verify_meta(STORE_FORMAT, &meta2, Some(&sig), &[pin(ausk_a())]),
+        Err(MetaSigFault::BadSignature)
+    );
+    let mut later = opts(5);
+    later.persisted_floor = Some(stamp(9));
+    verify_sealed(&dir, &later).unwrap();
+    drop(open_without_sek(&dir, &later).unwrap());
+}
 
-    let refused = StoreError::MetaUnauthenticated(MetaSealFault::Mismatch);
+#[test]
+fn tampered_meta_is_refused_before_unseal() {
+    let (dir, original, _) = signed_store("sig-tamper");
+    let meta_store = meta_key(META_STORE);
+    let rec = StoreMetaRecord::from_record_bytes(&original).unwrap();
+    assert_eq!(rec.applied, Some(stamp(8)));
+    let refused = StoreError::MetaSignature(MetaSigFault::BadSignature);
 
-    // DENY: a raised applied stamp (to pass a peer floor the store does not meet).
+    // DENY: a raised applied stamp (to pass a peer floor the store does not meet), refused before unseal.
     let mut raised = rec.clone();
     raised.applied = Some(stamp(1000));
     raw_put(
@@ -1474,12 +1594,13 @@ fn tampered_plaintext_meta_is_refused_at_open() {
     );
     let mut ahead = opts(5);
     ahead.persisted_floor = Some(stamp(1000));
-    let err = open(&dir, &ahead).unwrap_err();
+    let err = open_without_sek(&dir, &ahead).unwrap_err();
     assert_eq!(err, refused);
     assert_eq!(err.code(), Some("KMS_STATE_CORRUPT"));
+    assert_eq!(verify_sealed(&dir, &ahead).unwrap_err(), refused);
     assert_eq!(open(&dir, &opts(5)).unwrap_err(), refused);
 
-    // DENY: a lowered min_software (to let an older binary open the store), for that binary and for the current one.
+    // DENY: a lowered min_software (to let an older binary open the store), for that binary and the current one.
     let mut lowered = rec.clone();
     lowered.min_software = software(1);
     raw_put(
@@ -1488,33 +1609,260 @@ fn tampered_plaintext_meta_is_refused_at_open() {
         &meta_store,
         Some(&lowered.to_record_bytes().unwrap()),
     );
-    assert_eq!(open(&dir, &opts(3)).unwrap_err(), refused);
+    assert_eq!(open_without_sek(&dir, &opts(3)).unwrap_err(), refused);
+    assert_eq!(verify_sealed(&dir, &opts(3)).unwrap_err(), refused);
     assert_eq!(open(&dir, &opts(5)).unwrap_err(), refused);
 
-    // DENY: the sealed copy missing, or not opening under the SEK and its context.
+    // ALLOW again once Meta is the store's own.
     raw_put(&dir, "kms.f7f", &meta_store, Some(&original));
-    raw_put(&dir, "kms.f7f", &meta_sealed, None);
-    assert_eq!(
-        open(&dir, &opts(5)).unwrap_err(),
-        StoreError::MetaUnauthenticated(MetaSealFault::Missing)
+    drop(open(&dir, &opts(5)).unwrap());
+}
+
+#[test]
+fn missing_or_malformed_meta_signature_is_refused() {
+    let (dir, _, sig) = signed_store("sig-missing");
+    let sig_key = meta_key(META_STORE_SIG);
+
+    // DENY: no signature beside Meta.
+    raw_put(&dir, "kms.f7f", &sig_key, None);
+    let missing = StoreError::MetaSignature(MetaSigFault::Missing);
+    assert_eq!(open_without_sek(&dir, &opts(5)).unwrap_err(), missing);
+    assert_eq!(verify_sealed(&dir, &opts(5)).unwrap_err(), missing);
+
+    // DENY: an empty list, a truncated one, trailing bytes.
+    let malformed = StoreError::MetaSignature(MetaSigFault::Malformed);
+    for bad in [
+        vec![0u8; 4],
+        sig[..sig.len() - 1].to_vec(),
+        [sig.as_slice(), &[0]].concat(),
+    ] {
+        raw_put(&dir, "kms.f7f", &sig_key, Some(&bad));
+        assert_eq!(open_without_sek(&dir, &opts(5)).unwrap_err(), malformed);
+    }
+
+    // DENY (room for M2): an ml-dsa-65 entry beside the valid ECDSA one is refused as not implemented, even with a
+    // pinned ML-DSA key; without one it names no pinned key.
+    let mut both = decode_meta_signatures(&sig).unwrap();
+    both.push(RecordSignature {
+        sig_alg: SigAlg::MlDsa65,
+        signer_key_id: ausk_a().signer.key_id(),
+        signature: vec![0x5e; 64],
+    });
+    raw_put(
+        &dir,
+        "kms.f7f",
+        &sig_key,
+        Some(&encode_meta_signatures(&both).unwrap()),
     );
-    let mut flipped = sealed.clone();
-    let last = flipped.len() - 1;
-    flipped[last] ^= 0x01;
-    raw_put(&dir, "kms.f7f", &meta_sealed, Some(&flipped));
+    let ml_dsa_pin = PinnedKey {
+        sig_alg: SigAlg::MlDsa65,
+        signer_key_id: ausk_a().signer.key_id(),
+        public_key: &[0x01; 32],
+    };
     assert_eq!(
-        open(&dir, &opts(5)).unwrap_err(),
-        StoreError::MetaUnauthenticated(MetaSealFault::Unopenable)
+        Store::verify_sealed(dir.path(), &opts(5), &[pin(ausk_a()), ml_dsa_pin]).unwrap_err(),
+        StoreError::MetaSignature(MetaSigFault::Unsupported)
+    );
+    assert_eq!(
+        open_without_sek(&dir, &opts(5)).unwrap_err(),
+        StoreError::MetaSignature(MetaSigFault::NotPinned)
     );
 
-    // ALLOW again once both values are the store's own; a write keeps them in step.
-    raw_put(&dir, "kms.f7f", &meta_sealed, Some(&sealed));
-    let store = open(&dir, &at_floor).unwrap();
-    store
-        .record_lease(&entry(9, T0), &lease_rec(0x22, T0, 600_000))
+    // ALLOW again with the store's own signature.
+    raw_put(&dir, "kms.f7f", &sig_key, Some(&sig));
+    drop(open_without_sek(&dir, &opts(5)).unwrap());
+}
+
+#[test]
+fn meta_signed_by_an_unpinned_ausk_is_refused() {
+    // A store of another authority's AuSK B: B pinned, B signing.
+    let dir = TempDir::new("sig-unpinned");
+    {
+        let store = Store::open(
+            dir.path(),
+            &opts(5),
+            &[pin(ausk_b())],
+            sek(),
+            signer_of(ausk_b()),
+        )
         .unwrap();
-    drop(store);
+        populate(&store);
+    }
+    // ALLOW: it opens where B is pinned.
+    Store::verify_sealed(dir.path(), &opts(5), &[pin(ausk_b())]).unwrap();
+
+    // DENY: where only A is pinned, B's signature names no pinned key, before unseal and at open.
+    let not_pinned = StoreError::MetaSignature(MetaSigFault::NotPinned);
+    assert_eq!(verify_sealed(&dir, &opts(5)).unwrap_err(), not_pinned);
+    assert_eq!(open_without_sek(&dir, &opts(5)).unwrap_err(), not_pinned);
+    assert_eq!(open(&dir, &opts(5)).unwrap_err(), not_pinned);
+
+    // DENY: a different AuSK pinned under B's key_id (A's public key) does not verify B's signature.
+    let forged = PinnedKey {
+        sig_alg: SigAlg::EcdsaP384Sha384,
+        signer_key_id: ausk_b().signer.key_id(),
+        public_key: ausk_a().signer.public_key(),
+    };
+    assert_eq!(
+        Store::verify_sealed(dir.path(), &opts(5), &[forged]).unwrap_err(),
+        StoreError::MetaSignature(MetaSigFault::BadSignature)
+    );
+
+    // DENY: a signer outside the pinned set may not open a store (the next open would refuse what it writes).
+    assert_eq!(
+        Store::open(
+            dir.path(),
+            &opts(5),
+            &[pin(ausk_b())],
+            sek(),
+            signer_of(ausk_a())
+        )
+        .unwrap_err(),
+        StoreError::Invalid("signer")
+    );
+}
+
+#[test]
+fn empty_pinned_set_is_refused() {
+    let (dir, _, _) = signed_store("sig-empty");
+    let none = StoreError::MetaSignature(MetaSigFault::NotPinned);
+    // DENY: an existing store, before unseal and at open; and the AuSK is not unsealed either.
+    assert_eq!(
+        Store::open(
+            dir.path(),
+            &opts(5),
+            &[],
+            Arc::new(NoSek),
+            signer_of(ausk_a())
+        )
+        .unwrap_err(),
+        none
+    );
+    assert_eq!(
+        Store::verify_sealed(dir.path(), &opts(5), &[]).unwrap_err(),
+        none
+    );
+    assert_eq!(
+        Store::unseal_ausk(dir.path(), &opts(5), &[], &NoSek, &ausk_arena()).unwrap_err(),
+        none
+    );
+    // DENY: a new store is not created under an empty pinned set.
+    let fresh = TempDir::new("sig-empty-new");
+    assert_eq!(
+        Store::open(fresh.path(), &opts(5), &[], sek(), signer_of(ausk_a())).unwrap_err(),
+        none
+    );
+    assert!(!fresh.path().join(STORE_FILE).exists());
+    // ALLOW: the same store with A pinned.
+    drop(open(&dir, &opts(5)).unwrap());
+}
+
+#[test]
+fn sealed_ausk_record_holds_no_plaintext_key_and_unseals() {
+    let ausk = make_ausk(0xc7);
+    let pinned = [pin(&ausk)];
+    let dir = TempDir::new("ausk");
+    {
+        let store = Store::open(dir.path(), &opts(5), &pinned, sek(), signer_of(&ausk)).unwrap();
+        populate(&store);
+        assert!(store.put_ausk(&entry(9, T0), &ausk.signer).unwrap());
+        // Idempotent for the same key.
+        assert!(!store.put_ausk(&entry(10, T0), &ausk.signer).unwrap());
+        // DENY: an AuSK that is not pinned is not stored.
+        assert_eq!(
+            store.put_ausk(&entry(10, T0), &ausk_a().signer),
+            Err(StoreError::Invalid("ausk"))
+        );
+        // The record is a family-0x01 value beside the authority record, and it verifies.
+        let view = store.view(view_ctx(entry(11, T0))).unwrap();
+        assert_eq!(view.authority_record().unwrap().unwrap(), authority_rec());
+        drop(view);
+        assert!(store.verify_records().unwrap() >= 12);
+    }
+
+    // The store file holds neither the PKCS#8 nor the private scalar (nor its first half), anywhere.
+    let scalar = EcdsaKeyPair::from_pkcs8(&ECDSA_P384_SHA384_ASN1_SIGNING, &ausk.pkcs8)
+        .unwrap()
+        .private_key()
+        .as_be_bytes()
+        .unwrap()
+        .as_ref()
+        .to_vec();
+    assert_eq!(scalar.len(), 48);
+    let file = std::fs::read(dir.path().join(STORE_FILE)).unwrap();
+    for needle in [&ausk.pkcs8[..], &scalar[..], &scalar[..24]] {
+        assert!(
+            !file.windows(needle.len()).any(|w| w == needle),
+            "plaintext AuSK bytes in the store file"
+        );
+    }
+    // The raw value is a sealed AuskRecord, not its plaintext encoding.
+    let raw = raw_get(&dir, "kms.f01", &ausk_key(&ausk.signer.key_id())).unwrap();
+    assert!(AuskRecord::from_record_bytes(&raw).is_err());
+
+    // ALLOW: after unseal the record opens into the locked arena as the pinned key, which opens the store and signs.
+    let arena = ausk_arena();
+    let back = Store::unseal_ausk(dir.path(), &opts(5), &pinned, sek().as_ref(), &arena).unwrap();
+    assert_eq!(back.key_id(), ausk.signer.key_id());
+    assert_eq!(back.public_key(), ausk.signer.public_key());
+    {
+        let store = Store::open(dir.path(), &opts(5), &pinned, sek(), Arc::new(back)).unwrap();
+        store
+            .record_lease(&entry(12, T0), &lease_rec(0x22, T0, 600_000))
+            .unwrap();
+    }
     let mut later = opts(5);
-    later.persisted_floor = Some(stamp(9));
-    drop(open(&dir, &later).unwrap());
+    later.persisted_floor = Some(stamp(12));
+    Store::verify_sealed(dir.path(), &later, &pinned).unwrap();
+
+    // DENY: under another SEK the record does not open; with no record for the pinned key there is nothing to unseal.
+    assert_eq!(
+        Store::unseal_ausk(
+            dir.path(),
+            &opts(5),
+            &pinned,
+            &TestSek([0x99; KEY_LEN]),
+            &arena
+        )
+        .unwrap_err(),
+        StoreError::Corrupt { family: 0x01 }
+    );
+    let (bare, _, _) = signed_store("ausk-none");
+    assert_eq!(
+        Store::unseal_ausk(
+            bare.path(),
+            &opts(5),
+            &[pin(ausk_a())],
+            sek().as_ref(),
+            &arena
+        )
+        .unwrap_err(),
+        StoreError::NotFound("ausk")
+    );
+}
+
+#[test]
+fn ausk_record_codec() {
+    let rec = AuskRecord {
+        key_id: Id16([0xc7; 16]),
+        sig_alg: SigAlg::EcdsaP384Sha384,
+        sek_generation: 1,
+        public_key: [&[0x04u8][..], &[0x11; 96]].concat(),
+        wrapped: vec![0x22; 200],
+    };
+    let bytes = round_trip(&rec);
+    common_refusals::<AuskRecord>(&bytes);
+    // key_id zero, SigAlg 0, sek_generation zero, a public key that is not a SEC1 P-384 point.
+    refused_at::<AuskRecord>(&bytes, 4, &[0; 16], RecordError::Invalid("key_id"));
+    refused_at::<AuskRecord>(
+        &bytes,
+        20,
+        &[0, 0],
+        RecordError::UnknownVariant {
+            kind: "SigAlg",
+            code: 0,
+        },
+    );
+    refused_at::<AuskRecord>(&bytes, 22, &[0; 4], RecordError::Invalid("sek_generation"));
+    refused_at::<AuskRecord>(&bytes, 28, &[0x02], RecordError::Invalid("public_key"));
 }
