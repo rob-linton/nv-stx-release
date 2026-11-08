@@ -128,6 +128,10 @@ nv-stx-alloc-count = { workspace = true }
 # "nv-stx-cp-019-tikv-metadata/test-doubles" grants this crate's dev edge only (INV-WS-40), and `xtask dist` refuses the
 # feature in every artifact (INV-WS-15)
 nv-stx-cp-019-tikv-metadata = { workspace = true, features = ["test-doubles"] }
+# S4.17 (a1): tests/storage_revocation_feed.rs provisions the bed from a live `nv-stx-verifier serve` over verifier.api
+# (the MK and agent sessions, a blocking rustls client) before storage reads its feed; dev edge only, [library], the
+# TLS stack nv-stx-identity already carries
+rustls = { workspace = true }
 
 [lints]
 workspace = true

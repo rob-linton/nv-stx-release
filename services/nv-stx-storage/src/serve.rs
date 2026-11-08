@@ -459,8 +459,15 @@ async fn start_and_serve(
     // D9-1b plan §2 (bed build): storage's own identity is loaded and verified before any pool or socket file is
     // written, so a refusal (exit 78) leaves nothing behind and never reports READY
     #[cfg(feature = "bed-file-identity")]
-    let ident = crate::acceptor::BedIdentity::load(&cfg.identity)
+    let mut ident = crate::acceptor::BedIdentity::load(&cfg.identity)
         .map_err(|e| StartError::Config(format!("bed identity refused: {e}")))?;
+    // S4.17 (a1): with `[identity.feed]`, the HELLO gate reads the verifier's revocation feed
+    #[cfg(feature = "bed-file-identity")]
+    if let Some(feed) = &cfg.identity_feed {
+        ident
+            .start_feed(feed)
+            .map_err(|e| StartError::Config(format!("bed identity refused: {e}")))?;
+    }
     // Q8 (bed-config-source build): the C2 META host is built before any pool or socket file is written: its C2
     // trust-domain gate and the bed source refuse with 78, an unreachable PD with 70, and neither reports READY
     #[cfg(feature = "bed-config-source")]

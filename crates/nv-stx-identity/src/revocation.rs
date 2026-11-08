@@ -27,6 +27,8 @@ use crate::decision::{
 };
 use crate::evidence::IdCode;
 
+pub mod client;
+
 /// The protected-header content type of every v1 feed message (§3.16, 0.30 r11).
 pub const CONTENT_TYPE: &str = "application/nvstx-revocation-feed+cbor;v=1";
 /// The COSE `external_aad`: empty; the content type separates feeds from decisions.
@@ -312,6 +314,9 @@ pub enum FeedError {
     UnsupportedSubject(u64),
     /// The view would hold more than [`MAX_VIEW_ENTRIES`] entries.
     ViewFull,
+    /// (§3.16 rule 3, 0.30 r10) `issued_at_ms` is later than the consumer's time plus the allowed skew: refused and
+    /// not applied, so a future-dated message cannot keep the feed fresh.
+    FutureDated,
 }
 
 impl FeedError {
@@ -562,6 +567,8 @@ pub struct RevocationView {
     cluster_id: [u8; 16],
     generation: Option<u64>,
     entries: Vec<RevocationEntry>,
+    /// The `issued_at_ms` of the last message applied (§3.16 rule 3's age is measured from it, never from arrival).
+    last_issued_at_ms: Option<u64>,
 }
 
 impl RevocationView {
@@ -572,6 +579,7 @@ impl RevocationView {
             cluster_id,
             generation: None,
             entries: Vec::new(),
+            last_issued_at_ms: None,
         }
     }
 
@@ -592,7 +600,49 @@ impl RevocationView {
     /// # Errors
     /// Every [`FeedError`]; each is `ID_REVOCATION_FEED_STALE` to the consumer.
     pub fn apply(&mut self, bytes: &[u8], member_keys: &[MemberKey<'_>]) -> Result<u64, FeedError> {
+        self.apply_checked(bytes, member_keys, None)
+    }
+
+    /// [`RevocationView::apply`] at the consumer's time `now_ms` (§3.16 rule 3, 0.30 r10): a message whose
+    /// `issued_at_ms` is later than `now_ms + max_skew_ms` is refused ([`FeedError::FutureDated`]) and not applied, so
+    /// it cannot keep the feed fresh. `now_ms` is SEAM-06 `QualifiedNow.upper` in production; a development bed passes
+    /// its named stand-in for it.
+    ///
+    /// # Errors
+    /// As [`RevocationView::apply`], and [`FeedError::FutureDated`].
+    pub fn apply_at(
+        &mut self,
+        bytes: &[u8],
+        member_keys: &[MemberKey<'_>],
+        now_ms: u64,
+        max_skew_ms: u64,
+    ) -> Result<u64, FeedError> {
+        self.apply_checked(bytes, member_keys, Some(now_ms.saturating_add(max_skew_ms)))
+    }
+
+    /// The age of the feed at `now_ms` (§3.16 rule 3): `now_ms` minus the `issued_at_ms` of the last message applied;
+    /// `None` before the first.
+    pub fn age_ms(&self, now_ms: u64) -> Option<u64> {
+        self.last_issued_at_ms.map(|t| now_ms.saturating_sub(t))
+    }
+
+    /// Whether the feed is current at `now_ms` (§3.16 rule 3): a snapshot is held and the last applied message is at
+    /// most `max_staleness_ms` old. A consumer refuses new grants that need current revocation knowledge otherwise.
+    pub fn is_fresh(&self, now_ms: u64, max_staleness_ms: u64) -> bool {
+        self.generation.is_some() && self.age_ms(now_ms).is_some_and(|a| a <= max_staleness_ms)
+    }
+
+    fn apply_checked(
+        &mut self,
+        bytes: &[u8],
+        member_keys: &[MemberKey<'_>],
+        latest_ms: Option<u64>,
+    ) -> Result<u64, FeedError> {
         let (f, _) = verify_feed(bytes, member_keys)?;
+        // SEAM-13 INV-ID-10: §3.16 rule 3, a future-dated message is refused and never refreshes the feed
+        if latest_ms.is_some_and(|l| f.issued_at_ms > l) {
+            return Err(FeedError::FutureDated);
+        }
         if f.trust_domain != self.trust_domain || f.cluster_id != self.cluster_id {
             return Err(FeedError::TrustDomainMismatch);
         }
@@ -613,6 +663,11 @@ impl RevocationView {
         }
         self.entries.extend(new.into_iter().cloned());
         self.generation = Some(f.generation);
+        // never moves back: a delayed message does not make the feed look older than one already applied
+        self.last_issued_at_ms = Some(
+            self.last_issued_at_ms
+                .map_or(f.issued_at_ms, |t| t.max(f.issued_at_ms)),
+        );
         Ok(f.generation)
     }
 
@@ -838,5 +893,52 @@ mod tests {
                 .is_err(),
             "an entry effective after the message"
         );
+    }
+
+    #[test]
+    fn staleness_is_the_age_of_the_last_applied_message_and_a_future_dated_one_is_refused() {
+        let k = Key::new(1);
+        let mut v = RevocationView::new(TD, CL);
+        // no snapshot yet: never fresh
+        assert!(!v.is_fresh(2_000, 120_000));
+        // issued_at 2_000; at now 1_500 with 1_000 skew it is within the skew and applies
+        assert_eq!(
+            v.apply_at(
+                &k.sign(&feed(0, 10, vec![])).unwrap(),
+                &[k.member()],
+                1_500,
+                1_000
+            ),
+            Ok(10)
+        );
+        assert_eq!(v.age_ms(2_500), Some(500));
+        assert!(v.is_fresh(122_000, 120_000), "exactly max_staleness old");
+        assert!(!v.is_fresh(122_001, 120_000), "older than max_staleness");
+        // DENY: issued_at 2_000 at now 500 with 1_000 skew is future-dated: refused, nothing changes
+        let mut w = RevocationView::new(TD, CL);
+        assert_eq!(
+            w.apply_at(
+                &k.sign(&feed(0, 10, vec![])).unwrap(),
+                &[k.member()],
+                500,
+                1_000
+            ),
+            Err(FeedError::FutureDated)
+        );
+        assert_eq!((w.generation(), w.age_ms(500)), (None, None));
+        // a heartbeat issued later refreshes the age; an older one never moves it back
+        let mut later = feed(10, 10, vec![]);
+        later.issued_at_ms = 50_000;
+        v.apply_at(&k.sign(&later).unwrap(), &[k.member()], 50_000, 0)
+            .unwrap();
+        assert_eq!(v.age_ms(60_000), Some(10_000));
+        v.apply_at(
+            &k.sign(&feed(10, 10, vec![])).unwrap(),
+            &[k.member()],
+            60_000,
+            0,
+        )
+        .unwrap();
+        assert_eq!(v.age_ms(60_000), Some(10_000));
     }
 }

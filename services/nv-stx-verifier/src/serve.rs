@@ -76,7 +76,7 @@ use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer, UnixTime};
 use rustls::sign::CertifiedKey;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Notify, Semaphore};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 use tokio_rustls::TlsAcceptor;
 
 use crate::feed::FeedLog;
@@ -85,8 +85,17 @@ use crate::worker::{OP_EVIDENCE, OP_SERVICE_POP, WorkerRequest, call_worker};
 
 /// SEAM-12 0x0040 `verifier.api`'s port.
 pub(crate) const VERIFIER_API_PORT: u16 = 7470;
-/// Connections served at once; beyond it a new connection waits for a slot.
+/// Request connections served at once; beyond it a new connection waits for a slot.
 const MAX_CONNECTIONS: usize = 32;
+/// `WatchRevocations` streams held at once, in their own pool (S4.17 (a1), review MED-1): a session that becomes a
+/// watch gives its request slot back, so long-lived watches never starve the 32 request slots. A watch beyond this is
+/// refused with `ID_VERIFIER_OVERLOADED` and the consumer retries after its backoff.
+const MAX_WATCHES: usize = 64;
+/// The deadline for writing one frame (review MED-1): a consumer that stops reading loses its session, and its slot.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Service decisions remembered for `RequestServiceAdmission`'s idempotent retry (review MED-4), one per
+/// `(node, role)`; beyond it the oldest is forgotten (a retry of a forgotten one is a new admission).
+const MAX_ADMITTED: usize = 256;
 /// The TLS handshake deadline.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// The deadline for the next frame of an idle connection.
@@ -305,6 +314,21 @@ struct State {
     /// The feed's `cluster_id`: the development cluster of this verifier's node (each development card is its own
     /// cluster, OD-ID-17 Q4, so the trust domain's one feed names the verifier's).
     feed_cluster: [u8; 16],
+    /// The `WatchRevocations` slot pool ([`MAX_WATCHES`]).
+    watches: Arc<Semaphore>,
+    /// The current service decision per `(node, role)`, for the idempotent retry (review MED-4). Locked only while the
+    /// feed lock is held, so a retry and a re-admission are ordered with the feed.
+    admitted: Mutex<HashMap<([u8; 16], u16), Admitted>>,
+}
+
+/// A service decision as `RequestServiceAdmission` returned it, and what makes a retry the same request.
+struct Admitted {
+    service_key: Vec<u8>,
+    device_admission_id: [u8; 16],
+    config_generation: u64,
+    generation: u64,
+    not_after_ms: u64,
+    reply: ServiceAdmissionResponse,
 }
 
 /// The verifier's own `verifier` leaf from the development root, with its in-memory key.
@@ -418,6 +442,8 @@ pub(crate) async fn run(args: ServeArgs, worker_exe: PathBuf) -> Result<(), Stri
         feed_changed: Notify::new(),
         heartbeat: args.heartbeat,
         feed_cluster,
+        watches: Arc::new(Semaphore::new(MAX_WATCHES)),
+        admitted: Mutex::new(HashMap::new()),
     });
     // SEAM-12 INV-NET-05: interim, as the lb's lb.s3 until the Binder's IP half, a tokio listener on the one
     // configured address of the Management plane.
@@ -450,10 +476,10 @@ pub(crate) async fn run(args: ServeArgs, worker_exe: PathBuf) -> Result<(), Stri
         };
         let (acceptor, state) = (acceptor.clone(), Arc::clone(&state));
         tokio::spawn(async move {
-            if let Err(e) = connection(acceptor, state, tcp).await {
+            // the permit goes with the session: released at its end, or when it becomes a watch
+            if let Err(e) = connection(acceptor, state, tcp, permit).await {
                 tracing::warn!(peer = %peer, reason = e, "verifier.api connection closed");
             }
-            drop(permit);
         });
     }
 }
@@ -461,8 +487,17 @@ pub(crate) async fn run(args: ServeArgs, worker_exe: PathBuf) -> Result<(), Stri
 /// The caller a handshake authenticated.
 struct Caller {
     node: [u8; 16],
-    /// `Some` (the `MK` public point) for an `MK` session; `None` for an `agent` leaf session.
-    mk_point: Option<Vec<u8>>,
+    kind: CallerKind,
+}
+
+/// What the session may call (SEAM-13 INV-ID-44).
+enum CallerKind {
+    /// An `MK` session, with its public point: `OpenChallenge` and `SubmitEvidence`.
+    Mk(Vec<u8>),
+    /// The card's `agent` leaf: `RequestServiceAdmission` and the feed.
+    Agent,
+    /// An `lb` or `storage` leaf (S4.17 (a1)): the feed only.
+    FeedReader,
 }
 
 fn unix_now() -> UnixTime {
@@ -473,6 +508,7 @@ async fn connection(
     acceptor: TlsAcceptor,
     state: Arc<State>,
     tcp: TcpStream,
+    permit: OwnedSemaphorePermit,
 ) -> Result<(), &'static str> {
     let mut tls = tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(tcp))
         .await
@@ -491,12 +527,17 @@ async fn connection(
                 let point = spki.get(spki.len().saturating_sub(65)..).ok_or("MK key")?;
                 Caller {
                     node: *pin.node_id.as_bytes(),
-                    mk_point: Some(point.to_vec()),
+                    kind: CallerKind::Mk(point.to_vec()),
                 }
             }
             Some(VerifierCaller::Agent(node)) => Caller {
                 node: *node.as_bytes(),
-                mk_point: None,
+                kind: CallerKind::Agent,
+            },
+            // the handshake admits no other `svc` role (verifier_api::FEED_READER_ROLES)
+            Some(VerifierCaller::FeedReader(node, _)) => Caller {
+                node: *node.as_bytes(),
+                kind: CallerKind::FeedReader,
             },
             None => return Err("not an associated caller"),
         }
@@ -518,32 +559,51 @@ async fn connection(
             .await
             .map_err(|_| "body timeout")?
             .map_err(|_| "body read")?;
-        // SEAM-13 INV-ID-44: an MK session makes only OpenChallenge and SubmitEvidence; an agent-leaf session only
-        // RequestServiceAdmission (XO ruling (i)).
-        let reply = match (decode_body(&header, &body), &caller.mk_point) {
-            (Ok(Message::OpenChallenge(r)), Some(_)) => open_challenge(&state, &caller, &r),
-            (Ok(Message::SubmitEvidence(r)), Some(mk)) => {
+        // SEAM-13 INV-ID-44: an MK session makes only OpenChallenge and SubmitEvidence; an agent-leaf session
+        // RequestServiceAdmission (XO ruling (i)) and the feed; an lb or storage leaf only the feed (S4.17 (a1)). Every
+        // other pairing is ID_ROLE_MISMATCH.
+        let reply = match (decode_body(&header, &body), &caller.kind) {
+            (Ok(Message::OpenChallenge(r)), CallerKind::Mk(_)) => {
+                open_challenge(&state, &caller, &r)
+            }
+            (Ok(Message::SubmitEvidence(r)), CallerKind::Mk(mk)) => {
                 submit_evidence(Arc::clone(&state), &caller, mk.clone(), r).await
             }
-            (Ok(Message::ServiceAdmission(r)), None) => {
+            (Ok(Message::ServiceAdmission(r)), CallerKind::Agent) => {
                 request_service_admission(Arc::clone(&state), &caller, r).await
             }
-            // SEAM-13 INV-ID-44: §3.16/§3.17 task 2, the feed is served to `svc` identities only (an MK session keeps
-            // to its two methods); in this build that is the card's agent leaf.
-            (Ok(Message::GetRevocationSnapshot(_)), None) => revocation_snapshot(&state),
-            (Ok(Message::WatchRevocations(w)), None) => {
-                // the session becomes the watch stream until the consumer goes away
-                return watch_revocations(&state, &mut tls, header.request_id, w.from_generation)
-                    .await;
+            // §3.16/§3.17 task 2: the feed is served to `svc` identities only
+            (Ok(Message::GetRevocationSnapshot(_)), CallerKind::Agent | CallerKind::FeedReader) => {
+                revocation_snapshot(&state)
             }
-            (Ok(Message::OpenChallenge(_) | Message::SubmitEvidence(_)), None)
-            | (
+            (Ok(Message::WatchRevocations(w)), CallerKind::Agent | CallerKind::FeedReader) => {
+                // review MED-1: the session becomes the watch stream in the watch pool and gives its request slot
+                // back; with the watch pool full it is refused and stays a request session
+                match Arc::clone(&state.watches).try_acquire_owned() {
+                    Ok(watch) => {
+                        drop(permit);
+                        let r = watch_revocations(
+                            &state,
+                            &mut tls,
+                            header.request_id,
+                            w.from_generation,
+                        )
+                        .await;
+                        drop(watch);
+                        return r;
+                    }
+                    Err(_) => refusal(IdCode::VerifierOverloaded),
+                }
+            }
+            (
                 Ok(
-                    Message::ServiceAdmission(_)
+                    Message::OpenChallenge(_)
+                    | Message::SubmitEvidence(_)
+                    | Message::ServiceAdmission(_)
                     | Message::GetRevocationSnapshot(_)
                     | Message::WatchRevocations(_),
                 ),
-                Some(_),
+                _,
             ) => refusal(IdCode::RoleMismatch),
             (Ok(_) | Err(_), _) => {
                 return refuse_and_close(&mut tls, header.request_id, "frame body").await;
@@ -559,8 +619,13 @@ async fn write_frame(
     msg: &Message,
 ) -> Result<(), &'static str> {
     let f = encode_frame(request_id, msg).map_err(|_| "encode")?;
-    w.write_all(&f).await.map_err(|_| "write")?;
-    w.flush().await.map_err(|_| "write")
+    // review MED-1: a peer that stops reading cannot hold a session (and its slot) past the write deadline
+    tokio::time::timeout(WRITE_TIMEOUT, async {
+        w.write_all(&f).await.map_err(|_| "write")?;
+        w.flush().await.map_err(|_| "write")
+    })
+    .await
+    .map_err(|_| "write timeout")?
 }
 
 async fn refuse_and_close<S: AsyncRead + AsyncWrite + Unpin>(
@@ -918,6 +983,24 @@ async fn request_service_admission(
     if caller.node == state.host {
         return refusal(IdCode::SelfApprovalForbidden);
     }
+    // review MED-4: a retry of the request that made the current decision gets that decision again, with no new leaf
+    // and no new entry (checked again under the feed lock below, so two racing copies make one decision)
+    let slot = (caller.node, role.code());
+    let same = |a: &Admitted| {
+        a.service_key == r.service_key
+            && a.device_admission_id == device.common.admission_id
+            && a.config_generation == r.config_generation
+            && a.not_after_ms > now
+    };
+    if let Some(reply) = state.feed.lock().ok().and_then(|_feed| {
+        let admitted = state.admitted.lock().ok()?;
+        admitted
+            .get(&slot)
+            .filter(|a| same(a))
+            .map(|a| a.reply.clone())
+    }) {
+        return Message::ServiceDecision(reply);
+    }
     let (Ok(node), Ok(admission_id), Some(&key_epoch)) = (
         NodeId::from_bytes(caller.node),
         random16(&state.rng),
@@ -1003,10 +1086,17 @@ async fn request_service_admission(
     // §3.16 (SEAM-13 task 2, XO check 1): the new decision and the entry revoking every earlier `(node, role)` lineage
     // are one step under the feed lock. The generation is drawn, the entry's room checked, the decision signed, then
     // the entry appended; the decision bytes leave only after. A refusal in between leaves neither.
-    let decision = {
+    let reply = {
         let Ok(mut feed) = state.feed.lock() else {
             return refusal(IdCode::VerifierOverloaded);
         };
+        let Ok(mut admitted) = state.admitted.lock() else {
+            return refusal(IdCode::VerifierOverloaded);
+        };
+        // review MED-4: a racing copy of this request already made the decision
+        if let Some(a) = admitted.get(&slot).filter(|a| same(a)) {
+            return Message::ServiceDecision(a.reply.clone());
+        }
         let generation = feed.draw(now);
         d.common.generation = generation;
         let subject = Subject::Service {
@@ -1036,13 +1126,35 @@ async fn request_service_admission(
             effective_from_ms: now,
             issued_by: state.member_id,
         });
-        decision
+        let reply = ServiceAdmissionResponse {
+            decision,
+            chain: vec![leaf.cert_der.to_vec()],
+        };
+        // bounded (MAX_ADMITTED): a new (node, role) past the bound forgets the oldest decision remembered
+        if admitted.len() >= MAX_ADMITTED
+            && !admitted.contains_key(&slot)
+            && let Some(oldest) = admitted
+                .iter()
+                .min_by_key(|(_, a)| a.generation)
+                .map(|(k, _)| *k)
+        {
+            admitted.remove(&oldest);
+        }
+        admitted.insert(
+            slot,
+            Admitted {
+                service_key: r.service_key.clone(),
+                device_admission_id: device.common.admission_id,
+                config_generation: r.config_generation,
+                generation,
+                not_after_ms: not_after,
+                reply: reply.clone(),
+            },
+        );
+        reply
     };
     state.feed_changed.notify_waiters();
-    Message::ServiceDecision(ServiceAdmissionResponse {
-        decision,
-        chain: vec![leaf.cert_der.to_vec()],
-    })
+    Message::ServiceDecision(reply)
 }
 
 #[cfg(test)]

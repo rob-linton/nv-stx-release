@@ -631,6 +631,100 @@ fn verifier_serve_admits_an_associated_card_and_refuses_the_rest() {
         assert_eq!(refusal_code(&r), "ID_ROLE_MISMATCH");
         let r = call(&mut s, 10, &watch).await.unwrap();
         assert_eq!(refusal_code(&r), "ID_ROLE_MISMATCH");
+
+        // ---- S4.17 (a1), XO ruling (2): the lb's and storage's `svc` leaves read the feed, and only the feed.
+        for role in [ServiceRole::Lb, ServiceRole::Storage] {
+            let mut r = connect_as(&run, &root, role_leaf(&root, &card.node, role))
+                .await
+                .unwrap();
+            // ALLOW: the snapshot, verified as any consumer does.
+            let snap = feed_of(call(&mut r, 1, &snapshot).await.unwrap());
+            let mut rv = RevocationView::new(&run.trust_domain, run.feed_cluster);
+            assert_eq!(rv.apply(&snap, &members).unwrap(), g2, "{role:?}");
+            // DENY: a feed reader is not the agent: no service admission, no challenge.
+            let m = call(&mut r, 2, &ask(&ServiceKey::new(), kms, kms, &d.decision))
+                .await
+                .unwrap();
+            assert_eq!(refusal_code(&m), "ID_ROLE_MISMATCH", "{role:?}");
+            let m = call(&mut r, 3, &open(card.node_bytes())).await.unwrap();
+            assert_eq!(refusal_code(&m), "ID_ROLE_MISMATCH", "{role:?}");
+        }
+        // DENY: any other `svc` role of the associated card (here `kms`) is no feed reader: the handshake admits no
+        // such caller, so no feed message reaches it.
+        let refused =
+            match connect_as(&run, &root, role_leaf(&root, &card.node, ServiceRole::Kms)).await {
+                Err(_) => true,
+                Ok(mut x) => !matches!(
+                    call(&mut x, 1, &snapshot).await,
+                    Ok(Message::RevocationFeed(_))
+                ),
+            };
+        assert!(refused, "a kms leaf must not read the feed");
+
+        // ---- Review MED-4: a retry of RequestServiceAdmission (same node, role and service key) returns the stored
+        // decision and appends no entry; a new key is a new admission.
+        let k = ServiceKey::new();
+        let st = ServiceRole::Storage;
+        let first = call(&mut a, 40, &ask(&k, st, st, &d.decision))
+            .await
+            .unwrap();
+        let Message::ServiceDecision(first) = first else {
+            panic!("expected a service decision, got {first:?}");
+        };
+        let at = |m: Message| verify_feed(&feed_of(m), &members).unwrap().0.generation;
+        let g_first = at(call(&mut a, 41, &snapshot).await.unwrap());
+        let retry = call(&mut a, 42, &ask(&k, st, st, &d.decision))
+            .await
+            .unwrap();
+        let Message::ServiceDecision(retry) = retry else {
+            panic!("expected the stored decision, got {retry:?}");
+        };
+        assert_eq!(
+            (&retry.decision, &retry.chain),
+            (&first.decision, &first.chain),
+            "the retry returns the same decision and leaf"
+        );
+        assert_eq!(
+            at(call(&mut a, 43, &snapshot).await.unwrap()),
+            g_first,
+            "no new entry"
+        );
+        // PRESERVE: another key for the same (node, role) is a re-admission with its own entry.
+        let other = call(&mut a, 44, &ask(&ServiceKey::new(), st, st, &d.decision))
+            .await
+            .unwrap();
+        assert!(matches!(other, Message::ServiceDecision(ref o) if o.decision != first.decision));
+        assert!(at(call(&mut a, 45, &snapshot).await.unwrap()) > g_first);
+
+        // ---- Review MED-1: watches hold their own slots. More watches than the 32 request slots stay open, and a
+        // new request session is still served beside them.
+        let mut watches = Vec::new();
+        for i in 0..33u64 {
+            let mut x = connect_as(&run, &root, role_leaf(&root, &card.node, ServiceRole::Lb))
+                .await
+                .unwrap();
+            let wm = Message::WatchRevocations(WatchRevocationsRequest { from_generation: 0 });
+            x.write_all(&encode_frame(100 + i, &wm).unwrap())
+                .await
+                .unwrap();
+            x.flush().await.unwrap();
+            // its first message (the snapshot it needs) shows it became a watch
+            next_feed(&mut x, 100 + i).await;
+            watches.push(x);
+        }
+        let mut late = tokio::time::timeout(
+            Duration::from_secs(5),
+            connect_as(&run, &root, Arc::clone(&agent)),
+        )
+        .await
+        .expect("a request session is accepted beside 33 watches")
+        .unwrap();
+        let m = tokio::time::timeout(Duration::from_secs(5), call(&mut late, 1, &snapshot))
+            .await
+            .expect("and served")
+            .unwrap();
+        assert!(matches!(m, Message::RevocationFeed(_)), "{m:?}");
+        drop(watches);
     });
 }
 
