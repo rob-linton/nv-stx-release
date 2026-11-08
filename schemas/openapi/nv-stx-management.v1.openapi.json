@@ -294,6 +294,41 @@
         "required": ["status"],
         "type": "object"
       },
+      "IndexList": {
+        "description": "GET /v1/buckets/{bucket}/indexes (S4.2 slice g, API-B09): nv-stx-mgmt-api `indexes::IndexListView`, the bucket's typed indexes (SEAM-03 §3.11 state and watermark, INV-MD-28). Empty when the bucket has none. A response view: clients ignore members they do not know",
+        "properties": {
+          "indexes": {
+            "items": {
+              "properties": {
+                "definition_generation": { "pattern": "^[1-9][0-9]{0,19}$", "type": "string" },
+                "field": { "maxLength": 64, "minLength": 1, "type": "string" },
+                "required": { "type": "boolean" },
+                "state": { "enum": ["building", "ready", "failed", "dropping"], "type": "string" },
+                "watermark": {
+                  "description": "Where the index is complete up to: every committed change up to the outbox position frontier (the last commit order per partition), as of the metadata timestamp snapshot_ts. Never null when state is ready",
+                  "properties": {
+                    "frontier": {
+                      "items": { "pattern": "^(0|[1-9][0-9]{0,19})$", "type": "string" },
+                      "maxItems": 256,
+                      "minItems": 1,
+                      "type": "array"
+                    },
+                    "snapshot_ts": { "pattern": "^[1-9][0-9]{0,19}$", "type": "string" }
+                  },
+                  "required": ["snapshot_ts", "frontier"],
+                  "type": ["object", "null"]
+                }
+              },
+              "required": ["field", "state", "definition_generation", "required", "watermark"],
+              "type": "object"
+            },
+            "maxItems": 64,
+            "type": "array"
+          }
+        },
+        "required": ["indexes"],
+        "type": "object"
+      },
       "KeyView": {
         "additionalProperties": false,
         "description": "A package trust key without its public key bytes (S1.6 S6-R20): nv-stx-mgmt-api `trust::KeyView`",
@@ -1252,6 +1287,62 @@
         "x-nv-stx-listener": "agent.mgmt",
         "x-nv-stx-route-class": "Builtin"
       }
+    },
+    "/v1/buckets/{bucket}/indexes": {
+      "get": {
+        "operationId": "buckets.indexes.list",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "tenant_id",
+            "required": true,
+            "schema": { "pattern": "^tn_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+          },
+          {
+            "in": "query",
+            "name": "namespace_id",
+            "required": true,
+            "schema": { "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/IndexList" } }
+            },
+            "description": "The bucket's indexes"
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "The status of one bucket's typed indexes (S4.2 slice g; SEAM-03 §3.11 index state and watermark, INV-MD-28, through the CP-019 broker, OD-MD-09): each index's field, state (building, ready, failed, dropping), definition generation, required flag and watermark. v1 lists the built-in content_type index, or nothing when the namespace has it switched off. Admitted as POST /v1/search is: the session's principal must be an Active member of the namespace named by tenant_id and namespace_id and allowed s3:ListBucket on the bucket; any scope, bucket or authorization miss is the concealed 404. The restricted claim session is 403; a malformed query 400; no broker reachable is 503",
+        "x-nv-stx-action": "mgmt:buckets.indexes.list",
+        "x-nv-stx-authority": ["node"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B09",
+        "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-route-class": "Builtin"
+      },
+      "parameters": [
+        {
+          "in": "path",
+          "name": "bucket",
+          "required": true,
+          "schema": {
+            "description": "A SEAM-02 BucketName",
+            "maxLength": 63,
+            "minLength": 3,
+            "type": "string"
+          }
+        }
+      ]
     },
     "/v1/capabilities": {
       "get": {

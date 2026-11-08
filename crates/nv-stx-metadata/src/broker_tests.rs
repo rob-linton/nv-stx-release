@@ -98,11 +98,26 @@ fn an_answer_is_exactly_one_of_a_page_and_a_registered_refusal() {
     let both = pb::BrokerAnswer {
         page: Some(pb::SearchPage::default()),
         refused: err::ERR_INTERNAL.get(),
+        indexes: None,
     };
     assert!(decode_answer(&both.encode_to_vec()).is_err());
+    // a page and an index list together, and an index list beside a refusal
+    let page_and_list = pb::BrokerAnswer {
+        page: Some(pb::SearchPage::default()),
+        refused: 0,
+        indexes: Some(pb::IndexList::default()),
+    };
+    assert!(decode_answer(&page_and_list.encode_to_vec()).is_err());
+    let list_and_refusal = pb::BrokerAnswer {
+        page: None,
+        refused: err::ERR_INTERNAL.get(),
+        indexes: Some(pb::IndexList::default()),
+    };
+    assert!(decode_answer(&list_and_refusal.encode_to_vec()).is_err());
     let odd = pb::BrokerAnswer {
         page: None,
         refused: 0x8000_0001,
+        indexes: None,
     };
     assert!(decode_answer(&odd.encode_to_vec()).is_err());
     // a hit with an empty key or an over-long ETag
@@ -125,4 +140,112 @@ fn the_frame_header_is_bounded_before_the_body() {
     let mut other = h;
     other[0] = b'X';
     assert!(read_frame_header(&other, REQUEST_MAX).is_err());
+}
+
+fn list_request() -> BrokerRequest {
+    BrokerRequest {
+        op: BrokerOp::ListIndexes(ListIndexes {
+            bucket: BucketName::new("photos").unwrap(),
+        }),
+        ..search(b"", 1, None)
+    }
+}
+
+fn ready(field: &str) -> IndexStatus {
+    IndexStatus {
+        field: field.to_owned(),
+        state: crate::records::index::IndexState::Ready,
+        definition_generation: core::num::NonZeroU64::new(2).unwrap(),
+        required: false,
+        watermark: Some(Watermark {
+            snapshot_ts: 9,
+            frontier: vec![3; WATERMARK_PARTITIONS_MAX],
+        }),
+    }
+}
+
+#[test]
+fn a_list_of_indexes_round_trips_and_carries_exactly_one_operation() {
+    let r = list_request();
+    assert_eq!(decode_request(&encode_request(&r).unwrap()).unwrap(), r);
+    // DENY: both operations, a bucket name that is not one
+    let mut w = pb::BrokerRequest::decode(encode_request(&r).unwrap().as_slice()).unwrap();
+    let mut both = w.clone();
+    both.search =
+        pb::BrokerRequest::decode(encode_request(&search(b"a", 5, None)).unwrap().as_slice())
+            .unwrap()
+            .search;
+    assert_eq!(
+        decode_request(&both.encode_to_vec()).unwrap_err().why,
+        "more than one operation"
+    );
+    w.list_indexes.as_mut().unwrap().bucket_name = b"Not_A_Bucket".to_vec();
+    assert!(decode_request(&w.encode_to_vec()).is_err());
+}
+
+#[test]
+fn an_index_list_is_bounded_and_a_ready_index_names_its_watermark() {
+    let list = BrokerAnswer::Indexes(IndexList {
+        indexes: vec![ready(INDEX_FIELD_CONTENT_TYPE)],
+    });
+    assert_eq!(decode_answer(&encode_answer(&list).unwrap()).unwrap(), list);
+    // the most it holds: 64 indexes of 64-byte fields, each with a 256-partition watermark
+    let most = BrokerAnswer::Indexes(IndexList {
+        indexes: (0..INDEXES_MAX)
+            .map(|i| ready(&format!("{i:064}")))
+            .collect(),
+    });
+    let bytes = encode_answer(&most).unwrap();
+    assert!(bytes.len() < ANSWER_MAX as usize);
+    assert_eq!(decode_answer(&bytes).unwrap(), most);
+    // DENY on encode as on decode: 65 indexes, a field twice, a Ready index without a watermark, a 257-entry frontier
+    let refused = |l: IndexList| encode_answer(&BrokerAnswer::Indexes(l)).unwrap_err();
+    let mut over = IndexList {
+        indexes: (0..INDEXES_MAX).map(|i| ready(&format!("{i}"))).collect(),
+    };
+    over.indexes.push(ready("one-more"));
+    assert_eq!(refused(over).why, "more than 64 indexes");
+    assert_eq!(
+        refused(IndexList {
+            indexes: vec![ready("a"), ready("a")]
+        })
+        .why,
+        "index field named twice"
+    );
+    let mut bare = ready("a");
+    bare.watermark = None;
+    assert_eq!(
+        refused(IndexList {
+            indexes: vec![bare.clone()]
+        })
+        .why,
+        "a ready index without a watermark"
+    );
+    // ALLOW: the same index while it is still Building needs no watermark
+    bare.state = crate::records::index::IndexState::Building;
+    assert!(
+        encode_answer(&BrokerAnswer::Indexes(IndexList {
+            indexes: vec![bare]
+        }))
+        .is_ok()
+    );
+    let mut wide = ready("a");
+    wide.watermark.as_mut().unwrap().frontier = vec![1; WATERMARK_PARTITIONS_MAX + 1];
+    assert!(
+        encode_answer(&BrokerAnswer::Indexes(IndexList {
+            indexes: vec![wide]
+        }))
+        .is_err()
+    );
+    // the pairing refuses an index list for a search and a page for a list of indexes
+    let search_op = search(b"", 1, None).op;
+    assert!(check_answer_op(&search_op, &list).is_err());
+    assert!(
+        check_answer_op(
+            &list_request().op,
+            &BrokerAnswer::Page(SearchPage::default())
+        )
+        .is_err()
+    );
+    assert!(check_answer_op(&list_request().op, &list).is_ok());
 }

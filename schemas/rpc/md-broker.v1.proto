@@ -3,8 +3,9 @@
 //
 // SEAM-03 OD-MD-09: the broker protocol v1 on SEAM-12 `storage.broker.local` (listener 0x0026), the local channel by
 // which nv-stx-agent's management host reaches the CP-019 broker in nv-stx-storage. It is never `nvrpc/1` (SEAM-08
-// OD-RPC-18 (b)). v1 carries one read-only operation: the §3.11 search with a `KeyPrefix` filter over one bucket, behind
-// `POST /v1/search` (S4.2 slice c).
+// OD-RPC-18 (b)). v1 carries two read-only operations: the §3.11 search with a `KeyPrefix` filter over one bucket, behind
+// `POST /v1/search` (S4.2 slice c), and the status of one bucket's typed indexes, behind
+// `GET /v1/buckets/{bucket}/indexes` (S4.2 slice g).
 //
 // Frame: an 8-byte header, the ASCII magic "NVMB" and the body length as a big-endian u32, then one message of this
 // file. A request body is at most 65,536 bytes and an answer body at most 4,194,304 bytes; the reader checks the header
@@ -17,9 +18,15 @@
 //   `tenant`/`namespace` are the caller's selection, admitted only through the principal's Active membership.
 // - `bucket_name` is a SEAM-02 BucketName in UTF-8; `key_prefix` is 0..=1,024 bytes (empty = every key);
 //   `page_size` is 1..=1000; `cursor` is empty (first page) or 1..=4,096 bytes of a kind-6 sealed token.
-// - An answer is exactly one of `page` (present, `refused` 0) and `refused` (a registered SEAM-20 code, `page` unset).
+// - A request carries exactly one operation: `search` or `list_indexes`.
+// - An answer is exactly one of `page` (a search's), `indexes` (a list_indexes') and `refused` (a registered SEAM-20
+//   code, the other two unset); a page or an index list answering the other operation is refused by its caller.
 //   A page holds at most 1,000 hits; a hit `key` is 1..=1,024 bytes and `etag` 0..=64 bytes; `next` is empty (last
 //   page) or 1..=4,096 bytes. A `watermark` has `snapshot_ts` >= 1 and 1..=256 `frontier` entries.
+// - An index list holds at most 64 indexes, in field order, no `field` twice; `field` is 1..=64 bytes; `state` is
+//   1 Building, 2 Ready, 3 Failed or 4 Dropping (0 and any other code refused); `definition_generation` >= 1;
+//   `watermark` is present whenever `state` is Ready (SEAM-03 INV-MD-28), and a present one has `snapshot_ts` >= 1 and
+//   1..=256 `frontier` entries. An empty list (the bucket has no index definition) is an answer, never a refusal.
 // - Unknown fields are ignored (proto3) and never echoed.
 //
 // The Rust mirror is `nv-stx-metadata::broker::pb`, hand-written from this file and held to it by the golden fixtures
@@ -33,8 +40,15 @@ message BrokerRequest {
   bytes tenant = 2;
   bytes namespace = 3;
   bytes trace = 4;
-  // The one v1 operation. Tags 5-9 are reserved for request-wide fields; later operations take 11 and up.
+  // The operations, exactly one present. Tags 5-9 are reserved for request-wide fields; operations take 10 and up.
   SearchKeyPrefix search = 10;
+  ListIndexes list_indexes = 11;
+}
+
+// The typed indexes of one bucket, by name, resolved under the admitted namespace; admitted as a search is
+// (s3:ListBucket on the bucket), with the same concealed refusal.
+message ListIndexes {
+  bytes bucket_name = 1;
 }
 
 message SearchKeyPrefix {
@@ -51,6 +65,20 @@ message SearchKeyPrefix {
 message BrokerAnswer {
   SearchPage page = 1;
   uint32 refused = 2;
+  IndexList indexes = 3;
+}
+
+message IndexList {
+  repeated IndexStatus indexes = 1;
+}
+
+// One IndexDefinition 0x51's status, never its entries. The built-in index's `field` is "content_type".
+message IndexStatus {
+  string field = 1;
+  uint32 state = 2;
+  uint64 definition_generation = 3;
+  bool required = 4;
+  IndexWatermark watermark = 5;
 }
 
 message SearchPage {

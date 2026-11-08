@@ -23,6 +23,8 @@ pub mod discovery;
 pub mod footprint;
 pub mod generated;
 pub mod health;
+/// The status of one bucket's typed indexes (SEAM-17 API-B09; SEAM-03 §3.11): `GET /v1/buckets/{bucket}/indexes`.
+pub mod indexes;
 pub mod meta;
 /// The node view (SEAM-17 §3.12 node routes, self only): `GET /v1/system/nodes/{node_id}`.
 pub mod node;

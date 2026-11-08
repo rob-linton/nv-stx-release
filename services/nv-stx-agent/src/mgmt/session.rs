@@ -544,6 +544,15 @@ async fn route<S: AsyncRead + Unpin>(
         "discovery.system_health.get" => system_health(host),
         // S4.2 c: typed search through the CP-019 broker, for the session's own principal (SEAM-03 OD-MD-09)
         "search.query" => super::search::search(&rq.body, &session, host).await,
+        // S4.2 g: a bucket's typed indexes through the CP-019 broker, admitted as the search is (SEAM-03 INV-MD-28)
+        "buckets.indexes.list" => {
+            let bucket = params
+                .iter()
+                .find_map(|(k, v)| (*k == "bucket").then_some(*v))
+                .unwrap_or_default();
+            let query = rq.target.split_once('?').map(|(_, q)| q);
+            super::indexes::list(bucket, query, &session, host).await
+        }
         // S1.6 S6-R15: node.admin sees every operation, any other session only those it initiated
         "operations.list" => operations_list(&session, host),
         "operations.get" => operations_get(&params, &session, host),

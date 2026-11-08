@@ -157,7 +157,7 @@ pub(crate) async fn search(body: &[u8], v: &VerifiedSession, host: &ClaimHost) -
     let Ok(Ok(answer)) = called else {
         return unavailable();
     };
-    match broker::decode_answer(&answer) {
+    match broker::decode_answer_for(&answer, &request.op) {
         Ok(BrokerAnswer::Page(p)) => {
             let hits: Option<Vec<SearchHitView>> = p
                 .hits
@@ -189,7 +189,8 @@ pub(crate) async fn search(body: &[u8], v: &VerifiedSession, host: &ClaimHost) -
         }
         // SEAM-20 INV-ERR-06: the broker's code as it is; its concealed 404 stays the concealed 404
         Ok(BrokerAnswer::Refused(code)) => Answer::Refused(Refusal::problem(code)),
-        Err(_) => {
+        // an index list never answers a search (decode_answer_for refuses it)
+        Ok(BrokerAnswer::Indexes(_)) | Err(_) => {
             tracing::warn!(
                 listener = "storage.broker.local",
                 "the broker's answer did not decode"

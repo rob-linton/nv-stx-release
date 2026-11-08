@@ -60,7 +60,8 @@ pub enum IndexState {
 }
 
 impl IndexState {
-    fn from_code(v: u32) -> Option<Self> {
+    /// The state of a listed code (`None` for 0 or an unlisted one).
+    pub(crate) fn from_code(v: u32) -> Option<Self> {
         Some(match v {
             1 => Self::Building,
             2 => Self::Ready,

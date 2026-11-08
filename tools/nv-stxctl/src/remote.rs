@@ -77,7 +77,10 @@ use nv_stx_mgmt_api::package::UploadClient;
 use nv_stx_mgmt_api::resource_policy::{NodeResourcePolicyView, resource_policy_path};
 use nv_stx_mgmt_api::topology::{NodeTopologyView, topology_path};
 use nv_stx_mgmt_api::trust::TRUST_PATH;
-use nv_stx_types::id::{ConsoleBindingId, NodeId, OperationId, PackageUploadId};
+use nv_stx_types::id::{
+    ConsoleBindingId, NamespaceId, NodeId, OperationId, PackageUploadId, TenantId,
+};
+use nv_stx_types::name::BucketName;
 use rustls::pki_types::ServerName;
 use rustls::{ClientConnection, StreamOwned};
 
@@ -103,6 +106,7 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      config show\n          \
      me show\n          \
      search --tenant <tenant_id> --namespace <namespace_id> --bucket <name> [--prefix <p>] [--content-type <t>] [--page-size <n>] [--cursor <cursor>]\n          \
+     index list --tenant <tenant_id> --namespace <namespace_id> --bucket <name>\n          \
      trust show\n          \
      trust update --file <policy.json> --if-match <generation> --idempotency-key <key>\n          \
      trust reprovision --file <policy.json> [--over-unreadable <n>]   (local: sudo, agent.admin.local; no --endpoint)\n          \
@@ -160,6 +164,7 @@ pub(crate) const CLI_CALLS: &[(&str, &str)] = &[
     ("config show", "system.config.get"),
     ("me show", "me.get"),
     ("search", "search.query"),
+    ("index list", "buckets.indexes.list"),
     ("trust show", "system.trust.get"),
     ("trust update", "system.trust.update"),
     ("operations list", "operations.list"),
@@ -257,6 +262,14 @@ pub(crate) enum Command {
     /// /v1/search` with this JSON body. The table is KEY SIZE ETAG LAST-MODIFIED-MS; the next cursor
     /// goes to stderr.
     Search(nv_stx_mgmt_api::search::SearchRequest),
+    /// `index list --tenant <id> --namespace <id> --bucket <name>` (S4.2 g): `GET /v1/buckets/{bucket}/indexes` with
+    /// `tenant_id` and `namespace_id` in the query, each checked text (a SEAM-02 ID text, a bucket name), so no
+    /// argument can reshape the target. The table is FIELD STATE GENERATION REQUIRED WATERMARK-TS FRONTIER.
+    IndexList {
+        tenant: String,
+        namespace: String,
+        bucket: String,
+    },
     /// `trust show` (S6-R21): `GET /v1/system/trust`.
     TrustShow,
     /// `trust update --file <policy.json> --if-match <generation> --idempotency-key <key>` (S6-R26): `PUT
@@ -658,6 +671,13 @@ pub(crate) fn get_target(c: &Command) -> Option<String> {
         Command::MeShow => Some(ME_PATH.to_owned()),
         Command::OperationsList => Some(OPERATIONS_PATH.to_owned()),
         Command::OperationShow(id) => Some(format!("{OPERATIONS_PATH}/{id}")),
+        Command::IndexList {
+            tenant,
+            namespace,
+            bucket,
+        } => Some(nv_stx_mgmt_api::indexes::indexes_target(
+            bucket, tenant, namespace,
+        )),
         Command::NodeShow(None)
         | Command::NodeRoles(None)
         | Command::NodeServices(None)
@@ -687,6 +707,47 @@ pub(crate) fn search_table(body: &[u8]) -> Option<String> {
         rows.push([h.key, h.size_bytes, h.etag, h.last_modified_ms.to_string()]);
     }
     let mut w = [0usize; 4];
+    for r in &rows {
+        for (wi, c) in w.iter_mut().zip(r) {
+            *wi = (*wi).max(c.chars().count());
+        }
+    }
+    let mut s = String::new();
+    for r in rows {
+        let line: Vec<String> = r.iter().zip(w).map(|(c, wi)| format!("{c:<wi$}")).collect();
+        s.push_str(line.join("  ").trim_end());
+        s.push('\n');
+    }
+    Some(s)
+}
+
+/// The `index list` table: FIELD STATE GENERATION REQUIRED WATERMARK-TS FRONTIER, one row per index (`-` for no
+/// watermark); `None` when the body is not an index list, and the raw body is printed instead.
+pub(crate) fn index_table(body: &[u8]) -> Option<String> {
+    let v: nv_stx_mgmt_api::indexes::IndexListView = serde_json::from_slice(body).ok()?;
+    let mut rows = vec![[
+        "FIELD".to_owned(),
+        "STATE".to_owned(),
+        "GENERATION".to_owned(),
+        "REQUIRED".to_owned(),
+        "WATERMARK-TS".to_owned(),
+        "FRONTIER".to_owned(),
+    ]];
+    for i in v.indexes {
+        let (ts, frontier) = i.watermark.map_or_else(
+            || ("-".to_owned(), "-".to_owned()),
+            |w| (w.snapshot_ts, w.frontier.join(",")),
+        );
+        rows.push([
+            i.field,
+            i.state.as_str().to_owned(),
+            i.definition_generation,
+            i.required.to_string(),
+            ts,
+            frontier,
+        ]);
+    }
+    let mut w = [0usize; 6];
     for r in &rows {
         for (wi, c) in w.iter_mut().zip(r) {
             *wi = (*wi).max(c.chars().count());
@@ -931,6 +992,22 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                 content_type: content_type.map(str::to_owned),
             })
         }
+        (["index", "list"], None) => {
+            let (Some(t), Some(n), Some(b)) = (tenant, namespace, bucket) else {
+                return Err("index list needs --tenant, --namespace and --bucket".to_owned());
+            };
+            // each value goes into the request target: only checked text, never percent-encoded
+            TenantId::parse_text(t)
+                .map_err(|_| format!("--tenant {t} is not a tenant ID (tn_…)"))?;
+            NamespaceId::parse_text(n)
+                .map_err(|_| format!("--namespace {n} is not a namespace ID (ns_…)"))?;
+            BucketName::new(b).map_err(|_| format!("--bucket {b} is not a bucket name"))?;
+            Command::IndexList {
+                tenant: t.to_owned(),
+                namespace: n.to_owned(),
+                bucket: b.to_owned(),
+            }
+        }
         (["trust", "show"], None) => Command::TrustShow,
         (["config", "show"], None) => Command::ConfigShow,
         (["me", "show"], None) => Command::MeShow,
@@ -954,7 +1031,8 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                  `node footprint`, `node show|roles|services [<node_id>]`, `node ownership list [--node <node_id>]`, \
                  `node topology show [--node <node_id>]`, `node resource-policy get [--node <node_id>]`, \
                  `system health show`, `system audit list [--page-size <n>] [--cursor <cursor>]`, `config show`, `me show`, \
-                 `search --tenant <id> --namespace <id> --bucket <name> [--prefix <p>]`, `trust show`, `operations list`, `operations show <op_id>`, \
+                 `search --tenant <id> --namespace <id> --bucket <name> [--prefix <p>]`, \
+                 `index list --tenant <id> --namespace <id> --bucket <name>`, `trust show`, `operations list`, `operations show <op_id>`, \
                  `plugins upload <file.nvx> [--resume <upload_id>]`, \
                  `plugins uploads show|delete <upload_id>` and `console bindings show <binding_id>`"
                     .to_owned(),
@@ -971,15 +1049,14 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
             "--page-size and --cursor belong to `system audit list` and `search` only".to_owned(),
         );
     }
-    if (tenant.is_some()
-        || namespace.is_some()
-        || bucket.is_some()
-        || prefix.is_some()
-        || content_type.is_some())
-        && !matches!(command, Command::Search(_))
+    if (prefix.is_some() || content_type.is_some()) && !matches!(command, Command::Search(_)) {
+        return Err("--prefix and --content-type belong to `search` only".to_owned());
+    }
+    if (tenant.is_some() || namespace.is_some() || bucket.is_some())
+        && !matches!(command, Command::Search(_) | Command::IndexList { .. })
     {
         return Err(
-            "--tenant, --namespace, --bucket, --prefix and --content-type belong to `search` only"
+            "--tenant, --namespace and --bucket belong to `search` and `index list` only"
                 .to_owned(),
         );
     }
@@ -1399,6 +1476,7 @@ pub(crate) fn run_with(
                     Command::ConfigShow => config_table(&body),
                     Command::MeShow => me_table(&body),
                     Command::Search(_) => search_table(&body),
+                    Command::IndexList { .. } => index_table(&body),
                     _ => None,
                 })
                 .flatten();

@@ -72,6 +72,8 @@ use nv_stx_types::{
 
 #[path = "lb_adapter_buckets.rs"]
 mod buckets;
+#[path = "lb_adapter_indexes.rs"]
+mod indexes;
 #[path = "lb_adapter_list.rs"]
 mod listing;
 #[path = "lb_adapter_mpl.rs"]

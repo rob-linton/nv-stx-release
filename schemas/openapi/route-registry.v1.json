@@ -9,7 +9,8 @@
     "node_id": { "type": "string", "pattern": "^nd_[0-9a-hjkmnp-tv-z]{26}$" },
     "upload_id": { "type": "string" },
     "operation_id": { "type": "string", "pattern": "^op_[0-9a-hjkmnp-tv-z]{26}$" },
-    "offset": { "type": "string", "pattern": "^(0|[1-9][0-9]*)$" }
+    "offset": { "type": "string", "pattern": "^(0|[1-9][0-9]*)$" },
+    "bucket": { "type": "string", "minLength": 3, "maxLength": 63, "description": "A SEAM-02 BucketName" }
   },
   "routes": [
     {
@@ -782,6 +783,34 @@
         "summary": "Typed metadata search, v1: one bucket, a key-prefix filter, one page in key order (SEAM-03 §3.11 through the CP-019 broker, OD-MD-09). The session's principal must be an Active member of the named namespace and allowed s3:ListBucket on the bucket; any scope, bucket or authorization miss is the concealed 404. The restricted claim session is 403; no broker reachable is 503",
         "success": { "status": 200, "description": "One page of hits and the next cursor" },
         "problems": [400, 401, 403, 404, 500, 503]
+      }
+    },
+    {
+      "operation": "buckets.indexes.list",
+      "method": "GET",
+      "path_template": "/v1/buckets/{bucket}/indexes",
+      "authorities": ["node"],
+      "class": { "kind": "builtin" },
+      "action": { "fixed": "mgmt:buckets.indexes.list" },
+      "body": { "kind": "none" },
+      "idempotency": "not_applicable",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-B09",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": null,
+      "response_schema": "IndexList",
+      "openapi": {
+        "summary": "The status of one bucket's typed indexes (S4.2 slice g; SEAM-03 §3.11 index state and watermark, INV-MD-28, through the CP-019 broker, OD-MD-09): each index's field, state (building, ready, failed, dropping), definition generation, required flag and watermark. v1 lists the built-in content_type index, or nothing when the namespace has it switched off. Admitted as POST /v1/search is: the session's principal must be an Active member of the namespace named by tenant_id and namespace_id and allowed s3:ListBucket on the bucket; any scope, bucket or authorization miss is the concealed 404. The restricted claim session is 403; a malformed query 400; no broker reachable is 503",
+        "success": { "status": 200, "description": "The bucket's indexes" },
+        "problems": [400, 401, 403, 404, 500, 503],
+        "query": [
+          { "name": "tenant_id", "required": true, "schema": { "type": "string", "pattern": "^tn_[0-9a-hjkmnp-tv-z]{26}$" } },
+          { "name": "namespace_id", "required": true, "schema": { "type": "string", "pattern": "^ns_[0-9a-hjkmnp-tv-z]{26}$" } }
+        ]
       }
     }
   ]

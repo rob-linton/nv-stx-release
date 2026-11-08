@@ -130,6 +130,36 @@
           }
         }
       },
+      "IndexList": {
+        "type": "object",
+        "description": "GET /v1/buckets/{bucket}/indexes (S4.2 slice g, API-B09): nv-stx-mgmt-api `indexes::IndexListView`, the bucket's typed indexes (SEAM-03 §3.11 state and watermark, INV-MD-28). Empty when the bucket has none. A response view: clients ignore members they do not know",
+        "required": ["indexes"],
+        "properties": {
+          "indexes": {
+            "type": "array",
+            "maxItems": 64,
+            "items": {
+              "type": "object",
+              "required": ["field", "state", "definition_generation", "required", "watermark"],
+              "properties": {
+                "field": { "type": "string", "minLength": 1, "maxLength": 64 },
+                "state": { "type": "string", "enum": ["building", "ready", "failed", "dropping"] },
+                "definition_generation": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" },
+                "required": { "type": "boolean" },
+                "watermark": {
+                  "type": ["object", "null"],
+                  "description": "Where the index is complete up to: every committed change up to the outbox position frontier (the last commit order per partition), as of the metadata timestamp snapshot_ts. Never null when state is ready",
+                  "required": ["snapshot_ts", "frontier"],
+                  "properties": {
+                    "snapshot_ts": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" },
+                    "frontier": { "type": "array", "minItems": 1, "maxItems": 256, "items": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" } }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
       "LoginResponse": {
         "type": "object",
         "additionalProperties": false,

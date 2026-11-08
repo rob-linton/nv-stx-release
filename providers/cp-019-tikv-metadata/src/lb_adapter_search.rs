@@ -45,7 +45,7 @@ use nv_stx_metadata::records::index::{
 use nv_stx_metadata::records::publication::ObjectHead;
 use nv_stx_metadata::token::{self as md_token, ContinuationPayload, Expected, ResumeFlags};
 use nv_stx_types::id::{BucketId, PrincipalId};
-use nv_stx_types::name::ObjectKey;
+use nv_stx_types::name::{BucketName, ObjectKey};
 use nv_stx_types::principal::{AuthorityScope, PrincipalHome};
 use nv_stx_types::token::{TokenHeader, TokenKind};
 use nv_stx_types::topology::ServiceRole;
@@ -59,7 +59,7 @@ use super::{
 use crate::token_seal::{Expect, TokenRootRing};
 
 /// The one concealed refusal of step 4 and 5.
-fn concealed() -> NvStxError {
+pub(super) fn concealed() -> NvStxError {
     error(err::ERR_CONCEALED_NOT_FOUND)
 }
 
@@ -70,8 +70,8 @@ struct Binding {
 }
 
 /// The admitted search: the bucket and the namespace policy generation the cursor binds to.
-struct Admitted {
-    bucket: BucketId,
+pub(super) struct Admitted {
+    pub(super) bucket: BucketId,
     policy_generation: NonZeroU64,
 }
 
@@ -89,7 +89,7 @@ where
     /// answer bytes: a page or a registered refusal code. Never an error: every failure is the refusal it maps to.
     pub async fn serve_broker(&self, role: ServiceRole, body: &[u8]) -> Vec<u8> {
         let answer = match self.broker_answer(role, body).await {
-            Ok(page) => BrokerAnswer::Page(page),
+            Ok(a) => a,
             Err(e) => BrokerAnswer::Refused(e.code()),
         };
         broker::encode_answer(&answer).unwrap_or_else(|_| {
@@ -102,15 +102,17 @@ where
         &self,
         role: ServiceRole,
         body: &[u8],
-    ) -> Result<SearchPage, NvStxError> {
+    ) -> Result<BrokerAnswer, NvStxError> {
         // SEAM-03 INV-MD-02: the peer's role is the socket's, never the request's; only the agent's management host
         if role != ServiceRole::Agent {
             return Err(error(auz::AUZ_SERVICE_NOT_ASSIGNED));
         }
         // SEAM-03 INV-MD-34: the fixed shape is checked before any read
         let req = broker::decode_request(body).map_err(|_| error(err::ERR_MALFORMED_MESSAGE))?;
-        let BrokerOp::Search(search) = &req.op;
-        self.search(&req, search).await
+        match &req.op {
+            BrokerOp::Search(search) => self.search(&req, search).await.map(BrokerAnswer::Page),
+            BrokerOp::ListIndexes(l) => self.list_indexes(&req, l).await.map(BrokerAnswer::Indexes),
+        }
     }
 
     /// §3.11 search, `KeyPrefix` over one bucket (module docs).
@@ -145,7 +147,7 @@ where
         };
         let mut snap = self.ports.store.snapshot().await?;
         let admitted = self
-            .admit(&mut snap, &scope, &req.principal, s, name_key, &authority)
+            .admit(&mut snap, &scope, &req.principal, &s.bucket, name_key, &authority)
             .await
             .inspect_err(|e| {
                 if e.code() == md::MD_VALUE_MALFORMED || e.code() == md::MD_OWNERSHIP_MISMATCH {
@@ -343,13 +345,14 @@ where
     }
 
     /// Step 5's admission, in the search's own snapshot: stripe 0, the principal's membership, the bucket and the
-    /// `s3:ListBucket` decision. Every refusal is the one concealed answer.
-    async fn admit<Q: PolicySnapshot>(
+    /// `s3:ListBucket` decision. Every refusal is the one concealed answer. The list of a bucket's indexes is admitted
+    /// by the same function, so both answer a denied, foreign or absent bucket alike.
+    pub(super) async fn admit<Q: PolicySnapshot>(
         &self,
         snap: &mut Q,
         scope: &NamespaceScope,
         principal: &PrincipalId,
-        s: &SearchKeyPrefix,
+        bucket_name: &BucketName,
         name_key: Vec<u8>,
         authority: &super::NamespaceAuthorityStandIn,
     ) -> Result<Admitted, NvStxError> {
@@ -390,7 +393,7 @@ where
         };
         // SEAM-03 INV-MD-05: a name of another namespace is not under this namespace's key; the same answer as none
         let Some((bucket, policy)) =
-            read_bucket(snap, scope, s.bucket.as_str().as_bytes(), name_key).await?
+            read_bucket(snap, scope, bucket_name.as_str().as_bytes(), name_key).await?
         else {
             return Err(concealed());
         };

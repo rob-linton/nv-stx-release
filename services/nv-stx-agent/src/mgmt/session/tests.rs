@@ -872,9 +872,10 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
             ops.push((method.to_owned(), path.to_owned()));
         }
     }
-    // 30 = S4.2 c's POST /v1/search beside S5c's GET /v1/system/config (29), S6m's GET /v1/system/audit (28), S6l's
-    // resource-policy (27), S6k's topology (26), S6j's resource-ownership (25) and S6h's PUT /v1/system/trust (24)
-    assert_eq!(ops.len(), 30, "the routes this host serves: {ops:?}");
+    // 31 = S4.2 g's GET /v1/buckets/{bucket}/indexes beside S4.2 c's POST /v1/search (30), S5c's GET /v1/system/config
+    // (29), S6m's GET /v1/system/audit (28), S6l's resource-policy (27), S6k's topology (26), S6j's resource-ownership
+    // (25) and S6h's PUT /v1/system/trust (24)
+    assert_eq!(ops.len(), 31, "the routes this host serves: {ops:?}");
     assert_eq!(reserved.len(), 1, "the Reserved rows: {reserved:?}");
     assert_eq!(local_only.len(), 1, "the LocalOnly rows: {local_only:?}");
     // logout revokes the bearer, so it runs last
@@ -3730,7 +3731,9 @@ fn search_forwards_the_session_principal_and_renders_the_page() {
         json(&me)["principal_id"].as_str().unwrap()
     );
     assert_eq!(r.scope.namespace.as_bytes(), &[0x22; 16]);
-    let BrokerOp::Search(s) = &r.op;
+    let BrokerOp::Search(s) = &r.op else {
+        panic!("not a search: {r:?}")
+    };
     assert_eq!(
         (s.key_prefix.as_slice(), s.page_size.get()),
         (b"a/".as_slice(), 2)
@@ -3856,5 +3859,153 @@ fn search_without_a_reachable_broker_is_503() {
     claim(&h2, "admin");
     let token = login(&h2, "admin");
     let (status, _, body) = ask(&h2, &search_request(Some(&token), &search_body()));
+    assert_eq!(status, 503, "{body}");
+}
+
+/// `GET /v1/buckets/photos/indexes` for the tenant and namespace of [`search_body`].
+fn indexes_target() -> String {
+    let t = nv_stx_types::id::TenantId::from_bytes([0x11; 16])
+        .unwrap()
+        .to_text();
+    let n = nv_stx_types::id::NamespaceId::from_bytes([0x22; 16])
+        .unwrap()
+        .to_text();
+    nv_stx_mgmt_api::indexes::indexes_target("photos", &t, &n)
+}
+
+fn ready_list() -> nv_stx_metadata::broker::BrokerAnswer {
+    use nv_stx_metadata::broker::{BrokerAnswer, IndexList, IndexStatus, Watermark};
+    BrokerAnswer::Indexes(IndexList {
+        indexes: vec![IndexStatus {
+            field: "content_type".to_owned(),
+            state: nv_stx_metadata::records::index::IndexState::Ready,
+            definition_generation: core::num::NonZeroU64::new(2).unwrap(),
+            required: false,
+            watermark: Some(Watermark {
+                snapshot_ts: 77,
+                frontier: vec![5, 0],
+            }),
+        }],
+    })
+}
+
+#[test]
+fn index_list_forwards_the_session_principal_and_renders_the_list() {
+    use nv_stx_metadata::broker::BrokerOp;
+    let d = tmp("indexes-allow");
+    let (h, seen) = search_host(&d.0, ready_list());
+    claim(&h, "admin");
+    let token = login(&h, "admin");
+    let bearer = format!("Bearer {token}");
+    let (_, _, me) = ask(&h, &with_auth("GET", ME_PATH, Some(&bearer)));
+    // ALLOW: an unrestricted session; its principal, never a query word, goes to the broker
+    let (status, _, body) = ask(&h, &with_auth("GET", &indexes_target(), Some(&bearer)));
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        body,
+        r#"{"indexes":[{"field":"content_type","state":"ready","definition_generation":"2","required":false,"watermark":{"snapshot_ts":"77","frontier":["5","0"]}}]}"#
+    );
+    let seen = seen.lock().unwrap();
+    let [r] = seen.as_slice() else {
+        panic!("one broker call: {seen:?}")
+    };
+    assert_eq!(
+        r.principal.to_text(),
+        json(&me)["principal_id"].as_str().unwrap()
+    );
+    assert_eq!(
+        (r.scope.tenant.as_bytes(), r.scope.namespace.as_bytes()),
+        (&[0x11; 16], &[0x22; 16])
+    );
+    let BrokerOp::ListIndexes(l) = &r.op else {
+        panic!("not a list of indexes: {r:?}")
+    };
+    assert_eq!(l.bucket.as_str(), "photos");
+}
+
+#[test]
+fn index_list_refuses_before_the_broker_and_passes_its_concealed_404_through() {
+    use nv_stx_metadata::broker::BrokerAnswer;
+    let d = tmp("indexes-deny");
+    let (h, seen) = search_host(
+        &d.0,
+        BrokerAnswer::Refused(nv_stx_errors::err::ERR_CONCEALED_NOT_FOUND),
+    );
+    let restricted = claim(&h, "admin");
+    let token = login(&h, "admin");
+    let bearer = format!("Bearer {token}");
+    let target = indexes_target();
+    // DENY: no session 401; the restricted claim session 403; a malformed bucket or query 400; none reaches the broker
+    let (status, _, _) = ask(&h, &with_auth("GET", &target, None));
+    assert_eq!(status, 401);
+    let (status, _, body) = ask(
+        &h,
+        &with_auth("GET", &target, Some(&format!("Bearer {restricted}"))),
+    );
+    assert_eq!(
+        (status, detail(&body)),
+        (403, "AUZ_DENIED".to_owned()),
+        "{body}"
+    );
+    let (path, query) = target.split_once('?').unwrap();
+    let (tenant_word, namespace_word) = query.split_once('&').unwrap();
+    for bad in [
+        path.to_owned(),
+        format!("{path}?{tenant_word}"),
+        format!("{path}?{query}&{tenant_word}"),
+        format!("{path}?{query}&principal_id=x"),
+        format!("{path}?{namespace_word}&tenant_id=tn_nope"),
+        format!("{path}?{query}&"),
+        target.replace("/photos/", "/Not_A_Bucket/"),
+    ] {
+        let (status, _, body) = ask(&h, &with_auth("GET", &bad, Some(&bearer)));
+        assert_eq!(status, 400, "{bad}: {body}");
+    }
+    assert!(
+        seen.lock().unwrap().is_empty(),
+        "no broker call before the checks"
+    );
+    // ALLOW the order of the words: either order reaches the broker
+    let swapped = format!("{path}?{namespace_word}&{tenant_word}");
+    let (status, _, body) = ask(&h, &with_auth("GET", &swapped, Some(&bearer)));
+    // the broker's concealed refusal is the same 404 an unknown route gets
+    let (unknown, _, unknown_body) = ask(&h, &with_auth("GET", "/v1/no-such-route", Some(&bearer)));
+    assert_eq!((status, unknown), (404, 404), "{body}");
+    let strip = |b: &str| {
+        let mut v = json(b);
+        v.as_object_mut().unwrap().remove("request_id");
+        v.as_object_mut().unwrap().remove("instance");
+        v
+    };
+    assert_eq!(strip(&body), strip(&unknown_body));
+    assert_eq!(seen.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn index_list_answers_503_without_a_broker_or_for_an_answer_of_the_wrong_kind() {
+    use nv_stx_metadata::broker::{BrokerAnswer, SearchPage};
+    // a broker that answers a search page to a list of indexes: never shown, never an empty list
+    let d = tmp("indexes-kind");
+    let (h, seen) = search_host(&d.0, BrokerAnswer::Page(SearchPage::default()));
+    claim(&h, "admin");
+    let token = login(&h, "admin");
+    let (status, _, body) = ask(
+        &h,
+        &with_auth("GET", &indexes_target(), Some(&format!("Bearer {token}"))),
+    );
+    assert_eq!(status, 503, "{body}");
+    assert_eq!(seen.lock().unwrap().len(), 1);
+    // no broker attached
+    let d2 = tmp("indexes-none");
+    let j: Arc<Mutex<dyn Journal>> = Arc::new(Mutex::new(
+        Store::open_settled(&d2.0, *node(63).as_bytes()).unwrap(),
+    ));
+    let h2 = Arc::new(ClaimHost::open(j, node(63), 1_762_400_000_000).unwrap().0);
+    claim(&h2, "admin");
+    let token = login(&h2, "admin");
+    let (status, _, body) = ask(
+        &h2,
+        &with_auth("GET", &indexes_target(), Some(&format!("Bearer {token}"))),
+    );
     assert_eq!(status, 503, "{body}");
 }

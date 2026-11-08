@@ -684,7 +684,9 @@ fn operation_of(request: &str) -> &'static str {
     let line = request.lines().next().unwrap();
     let mut it = line.split(' ');
     let (method, target) = (it.next().unwrap(), it.next().unwrap());
-    nv_stx_mgmt_api::route::resolve(method, target)
+    // the router matches the path without its query, as the agent does
+    let path = target.split_once('?').map_or(target, |(p, _)| p);
+    nv_stx_mgmt_api::route::resolve(method, path)
         .unwrap_or_else(|| panic!("{line}: no registry row"))
         .0
         .operation
@@ -784,6 +786,7 @@ fn cli_calls_resolve_to_their_operations() {
         ("config show", get(Command::ConfigShow)),
         ("me show", get(Command::MeShow)),
         ("search", client.search_head(2).unwrap()),
+        ("index list", get(index_list_command())),
         ("trust show", get(Command::TrustShow)),
         ("trust update", client.trust_update_head(7, key, 2).unwrap()),
         ("operations list", get(Command::OperationsList)),
@@ -2157,4 +2160,127 @@ fn the_me_show_verb() {
     for bad in [extra.as_str(), r#"{"node_id":"nd_x"}"#, "not json"] {
         assert_eq!(me_table(bad.as_bytes()), None, "{bad}");
     }
+}
+
+fn tenant_text() -> String {
+    TenantId::from_bytes([0x11; 16]).unwrap().to_text()
+}
+
+fn namespace_text() -> String {
+    NamespaceId::from_bytes([0x22; 16]).unwrap().to_text()
+}
+
+fn index_list_command() -> Command {
+    Command::IndexList {
+        tenant: tenant_text(),
+        namespace: namespace_text(),
+        bucket: "photos".to_owned(),
+    }
+}
+
+/// `index list` (S4.2 g). ALLOW: the verb parses, sends `GET /v1/buckets/{bucket}/indexes` with `tenant_id` and
+/// `namespace_id` in the query, and the answer renders as FIELD STATE GENERATION REQUIRED WATERMARK-TS FRONTIER rows
+/// (`-` for no watermark). DENY: a missing scope option, a value that is no ID or no bucket name (it would reach the
+/// target) and `--prefix` on this verb are usage errors; the concealed 404 exits non-zero with the problem.
+#[test]
+fn the_index_list_verb_parses_sends_its_target_and_renders_its_table() {
+    let g = ["--endpoint", "https://h:1", "--ca-file", "/c"];
+    let parse = |words: &[&str]| parse_argv(&[&g[..], words].concat()).map(|r| r.command);
+    let (tn, ns) = (tenant_text(), namespace_text());
+    let (tn, ns) = (tn.as_str(), ns.as_str());
+    let base = [
+        "index",
+        "list",
+        "--tenant",
+        tn,
+        "--namespace",
+        ns,
+        "--bucket",
+        "photos",
+    ];
+    assert_eq!(parse(&base), Ok(index_list_command()));
+    assert!(
+        USAGE
+            .contains("index list --tenant <tenant_id> --namespace <namespace_id> --bucket <name>")
+    );
+    let other_tenant = format!("{tn}&namespace_id={ns}");
+    let other_tenant = other_tenant.as_str();
+    for bad in [
+        &base[..6],
+        &[
+            "index",
+            "list",
+            "--tenant",
+            "tn_x",
+            "--namespace",
+            ns,
+            "--bucket",
+            "photos",
+        ],
+        &[
+            "index",
+            "list",
+            "--tenant",
+            other_tenant,
+            "--namespace",
+            ns,
+            "--bucket",
+            "photos",
+        ],
+        &[
+            "index",
+            "list",
+            "--tenant",
+            tn,
+            "--namespace",
+            ns,
+            "--bucket",
+            "Not_A_Bucket",
+        ],
+        &[
+            "index",
+            "list",
+            "--tenant",
+            tn,
+            "--namespace",
+            ns,
+            "--bucket",
+            "a/../b",
+        ],
+        &[&base[..], &["--prefix", "a/"]].concat(),
+        &[&base[..], &["--page-size", "5"]].concat(),
+    ] {
+        assert!(parse(bad).is_err(), "{bad:?}");
+    }
+    let body = r#"{"indexes":[{"field":"content_type","state":"ready","definition_generation":"2","required":false,"watermark":{"snapshot_ts":"77","frontier":["5","0"]}},{"field":"size","state":"building","definition_generation":"1","required":false,"watermark":null}]}"#;
+    let table = "FIELD         STATE     GENERATION  REQUIRED  WATERMARK-TS  FRONTIER\n\
+                 content_type  ready     2           false     77            5,0\n\
+                 size          building  1           false     -             -\n";
+    assert_eq!(index_table(body.as_bytes()).unwrap(), table);
+    assert!(index_table(b"{}").is_none());
+    // the round trip: one GET of the documented target, the table on stdout
+    let (code, out, lines) = run_seq(
+        index_list_command(),
+        Output::Table,
+        vec![(200, body.to_owned())],
+        "index-list",
+    );
+    assert_eq!(code, 0);
+    assert_eq!(
+        lines,
+        vec![format!(
+            "GET /v1/buckets/photos/indexes?tenant_id={tn}&namespace_id={ns} HTTP/1.1"
+        )]
+    );
+    assert_eq!(String::from_utf8(out).unwrap(), table);
+    // DENY: the broker's concealed refusal is a 404 problem, never an empty table
+    let problem = r#"{"type":"about:blank","title":"Not Found","status":404,"code":"not_found","detail_code":"ERR_CONCEALED_NOT_FOUND"}"#;
+    let (code, out, _) = run_seq(
+        index_list_command(),
+        Output::Table,
+        vec![(404, problem.to_owned())],
+        "index-list-404",
+    );
+    assert_ne!(code, 0);
+    assert!(!String::from_utf8(out).unwrap().contains("FIELD"));
 }

@@ -17,11 +17,15 @@ use core::num::NonZeroU16;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+use core::num::NonZeroU64;
 use nv_stx_errors::{err, md};
+
 use nv_stx_metadata::broker::{
-    BrokerAnswer, BrokerOp, BrokerRequest, SearchHit, SearchKeyPrefix, SearchPage, Watermark,
-    decode_answer, decode_request, encode_answer, encode_request,
+    BrokerAnswer, BrokerOp, BrokerRequest, INDEX_FIELD_CONTENT_TYPE, IndexList, IndexStatus,
+    ListIndexes, SearchHit, SearchKeyPrefix, SearchPage, Watermark, decode_answer,
+    decode_answer_for, decode_request, encode_answer, encode_request,
 };
+use nv_stx_metadata::records::index::IndexState;
 use nv_stx_types::NamespaceScope;
 use nv_stx_types::id::{NamespaceId, PrincipalId, TenantId};
 use nv_stx_types::name::BucketName;
@@ -95,11 +99,33 @@ fn expected_request(name: &str) -> BrokerRequest {
         "request-empty-prefix" => request(None, b"", 1, None),
         "request-content-type" => {
             let mut r = request(None, b"a/", 10, None);
-            let BrokerOp::Search(s) = &mut r.op;
+            let BrokerOp::Search(s) = &mut r.op else {
+                panic!("request() builds a search")
+            };
             s.content_type = Some("text/plain".into());
             r
         }
+        "request-list-indexes" => BrokerRequest {
+            op: list_op(),
+            ..request(None, b"", 1, None)
+        },
         other => panic!("no expected value for {other}"),
+    }
+}
+
+fn list_op() -> BrokerOp {
+    BrokerOp::ListIndexes(ListIndexes {
+        bucket: BucketName::new("photos").unwrap(),
+    })
+}
+
+fn content_type(state: IndexState, generation: u64, watermark: Option<Watermark>) -> IndexStatus {
+    IndexStatus {
+        field: INDEX_FIELD_CONTENT_TYPE.to_owned(),
+        state,
+        definition_generation: NonZeroU64::new(generation).unwrap(),
+        required: false,
+        watermark,
     }
 }
 
@@ -131,6 +157,20 @@ fn expected_answer(name: &str) -> BrokerAnswer {
         "answer-empty-page" => BrokerAnswer::Page(SearchPage::default()),
         "answer-refused" => BrokerAnswer::Refused(err::ERR_CONCEALED_NOT_FOUND),
         "answer-refused-token" => BrokerAnswer::Refused(md::MD_TOKEN_INVALID),
+        "answer-indexes-building" => BrokerAnswer::Indexes(IndexList {
+            indexes: vec![content_type(IndexState::Building, 1, None)],
+        }),
+        "answer-indexes-ready" => BrokerAnswer::Indexes(IndexList {
+            indexes: vec![content_type(
+                IndexState::Ready,
+                2,
+                Some(Watermark {
+                    snapshot_ts: 9,
+                    frontier: vec![3, 0],
+                }),
+            )],
+        }),
+        "answer-indexes-empty" => BrokerAnswer::Indexes(IndexList::default()),
         other => panic!("no expected value for {other}"),
     }
 }
@@ -146,9 +186,19 @@ fn md_broker_wire_golden() {
             count("answer", true),
             count("answer", false)
         ),
-        (4, 12, 5, 9),
+        (5, 14, 8, 22),
         "the fixture's case counts"
     );
+    // the pairing: a page answers only a search, an index list only a list of indexes; a refusal either
+    let bytes_of = |name: &str| &all.iter().find(|c| c.name == name).unwrap().bytes;
+    let search_op = request(None, b"a/", 1000, None).op;
+    assert!(decode_answer_for(bytes_of("answer-page"), &search_op).is_ok());
+    assert!(decode_answer_for(bytes_of("answer-page"), &list_op()).is_err());
+    assert!(decode_answer_for(bytes_of("answer-indexes-ready"), &list_op()).is_ok());
+    assert!(decode_answer_for(bytes_of("answer-indexes-ready"), &search_op).is_err());
+    for op in [&search_op, &list_op()] {
+        assert!(decode_answer_for(bytes_of("answer-refused"), op).is_ok());
+    }
     for c in &all {
         match (c.op.as_str(), c.ok) {
             ("request", true) => {
