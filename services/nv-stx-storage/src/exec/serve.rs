@@ -1350,39 +1350,41 @@ impl SessionExec {
                 );
             }
         }
-        while !slot_mode {
-            let t = super::spans::Timer::start();
-            let next = rt.block_on(get.next());
-            if let Some(r) = &next {
-                t.end("cp014.read", r.is_ok());
-            }
-            let lease = match next {
-                None => break,
-                Some(Ok(l)) => l,
-                Some(Err(e)) => return failure(RpcStatus::Failed, &e.into_error()),
-            };
-            for (i, chunk) in lease.view().chunks(window).enumerate() {
-                let len = u32::try_from(chunk.len()).unwrap_or(u32::MAX);
-                // S6.9: an aligned window's CRC-32C comes from the record's table CRCs the lease was verified against,
-                // with no second pass over the bytes; any other window takes the hardware CRC32C (crc-fast) of its bytes
-                let crc32c = get
-                    .wire_crc32c(i.saturating_mul(window), chunk.len())
-                    .unwrap_or_else(|| nv_stx_format::crc32c::crc32c(chunk));
-                if relay {
-                    // operator q44 R-E: copied once, from the lease into the slot granted for this window
-                    if let Err(r) = relay_window(io, &mut grants, seq, offset, chunk, crc32c) {
-                        tracing::warn!(rule = r, seq, "exec: a LocalRelay GET window refused");
-                        return code(RpcStatus::ProtocolViolation, err::ERR_MALFORMED_MESSAGE);
-                    }
-                } else if !io.send_window(seq, offset, chunk, crc32c) {
-                    // sent from the lease's bytes, with no copy (StreamIo::send_window)
-                    return code(RpcStatus::Failed, err::ERR_TRANSPORT_LOST);
+        if !slot_mode {
+            loop {
+                let t = super::spans::Timer::start();
+                let next = rt.block_on(get.next());
+                if let Some(r) = &next {
+                    t.end("cp014.read", r.is_ok());
                 }
-                seq = seq.wrapping_add(1);
-                offset = offset.saturating_add(u64::from(len));
-                sent = sent.saturating_add(u64::from(len));
+                let lease = match next {
+                    None => break,
+                    Some(Ok(l)) => l,
+                    Some(Err(e)) => return failure(RpcStatus::Failed, &e.into_error()),
+                };
+                for (i, chunk) in lease.view().chunks(window).enumerate() {
+                    let len = u32::try_from(chunk.len()).unwrap_or(u32::MAX);
+                    // S6.9: an aligned window's CRC-32C comes from the record's table CRCs the lease was verified against,
+                    // with no second pass over the bytes; any other window takes the hardware CRC32C (crc-fast) of its bytes
+                    let crc32c = get
+                        .wire_crc32c(i.saturating_mul(window), chunk.len())
+                        .unwrap_or_else(|| nv_stx_format::crc32c::crc32c(chunk));
+                    if relay {
+                        // operator q44 R-E: copied once, from the lease into the slot granted for this window
+                        if let Err(r) = relay_window(io, &mut grants, seq, offset, chunk, crc32c) {
+                            tracing::warn!(rule = r, seq, "exec: a LocalRelay GET window refused");
+                            return code(RpcStatus::ProtocolViolation, err::ERR_MALFORMED_MESSAGE);
+                        }
+                    } else if !io.send_window(seq, offset, chunk, crc32c) {
+                        // sent from the lease's bytes, with no copy (StreamIo::send_window)
+                        return code(RpcStatus::Failed, err::ERR_TRANSPORT_LOST);
+                    }
+                    seq = seq.wrapping_add(1);
+                    offset = offset.saturating_add(u64::from(len));
+                    sent = sent.saturating_add(u64::from(len));
+                }
+                lease.release();
             }
-            lease.release();
         }
         if !io.send_event(event(px::stream_event::Event::StreamEnd(px::StreamEnd {
             total_len: sent,
