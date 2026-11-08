@@ -8,10 +8,19 @@
 //!   (SHA-256 equal to the manifest's entry);
 //! - the `.deb` is in the §3.16 dialect: an `ar` archive of exactly `debian-binary` (`2.0\n`), `control.tar` and
 //!   `data.tar`, both uncompressed;
-//! - `control.tar` holds only `./` and `./control`, so `dpkg` has no maintainer script to run as root;
-//! - every executable in `data.tar` (a regular file with an execute, setuid or setgid bit) is
-//!   `/usr/lib/nv-stx/core/bin/<name>` for an entrypoint `<name>`, and its SHA-256 equals that entrypoint's verified
-//!   file; each entrypoint appears exactly once; `data.tar` holds nothing but directories, regular files and symlinks.
+//! - `control.tar` holds only `./` (0755) and `./control` (0644), so `dpkg` has no maintainer script to run as root,
+//!   and `./control` has exactly the §3.16 fields (`Package: nv-stx-core`, the manifest's version and architecture;
+//!   no `Depends`, `Replaces`, `Conflicts` or any other relation field);
+//! - the manifest's entrypoints are exactly `nv-stx-agent`, `nv-stx-helper` and `nv-stxctl`;
+//! - every executable in `data.tar` (a regular file with an execute, setuid, setgid or sticky bit) is
+//!   `/usr/lib/nv-stx/core/bin/<name>` for an entrypoint `<name>`, mode exactly 0555, and its SHA-256 equals that
+//!   entrypoint's verified file; each entrypoint appears exactly once;
+//! - every other regular file is 0444 and is not code (no ELF image, no `#!` script), so nothing loadable bypasses the
+//!   identity rule; files lie only under `/usr/lib/nv-stx/core/`, directly in `/usr/lib/systemd/system/`, or at the
+//!   core's preset; directories are 0755 and only those paths or their parents; the one symlink is
+//!   `/usr/bin/nv-stxctl` to the core's `nv-stxctl`;
+//! - every entry is owned by root (uid and gid 0, names `root`), has a canonical path, and appears once;
+//!   `data.tar` holds nothing but directories, regular files and symlinks.
 //!
 //! The result is [`CheckedCoreDeb`], which only this function constructs. An installer takes the bytes to install from
 //! it, so there is no path from a `.deb` to `dpkg` that skips the check, and no flag or [`AdmissionMode`] changes it:
@@ -37,6 +46,103 @@ pub const MAX_CORE_DEB_BYTES: usize = 96 << 20;
 
 /// The most `data.tar` entries this check reads.
 pub const MAX_DATA_ENTRIES: usize = 4096;
+
+/// The core's three executables (SEAM-19 §3.16), sorted.
+pub const CORE_ENTRYPOINTS: [&str; 3] = ["nv-stx-agent", "nv-stx-helper", "nv-stxctl"];
+
+/// The one symlink a core package installs, and its target.
+const CTL_LINK: &str = "/usr/bin/nv-stxctl";
+const CTL_LINK_TARGET: &str = "/usr/lib/nv-stx/core/bin/nv-stxctl";
+/// The core's own tree; anything under it is the core's.
+const CORE_ROOT: &str = "/usr/lib/nv-stx/core/";
+/// Where the core's units go (files directly in it, no subdirectory).
+const UNIT_DIR: &str = "/usr/lib/systemd/system/";
+/// The core's systemd preset (`tools/xtask` `package_core::PRESET_PATH`).
+const PRESET_PATH: &str = "/usr/lib/systemd/system-preset/90-nv-stx.preset";
+/// The directories above those paths, which the `.deb` lists as parents.
+const PARENT_DIRS: [&str; 9] = [
+    "/",
+    "/usr/",
+    "/usr/bin/",
+    "/usr/lib/",
+    "/usr/lib/nv-stx/",
+    "/usr/lib/nv-stx/core/",
+    "/usr/lib/systemd/",
+    "/usr/lib/systemd/system/",
+    "/usr/lib/systemd/system-preset/",
+];
+/// §3.9 modes.
+const DIR_MODE: u32 = 0o755;
+const EXEC_MODE: u32 = 0o555;
+const FILE_MODE: u32 = 0o444;
+/// The `./control` fields §3.16 allows, each exactly once; `Depends`, `Pre-Depends`, `Replaces`, `Conflicts`,
+/// `Breaks`, `Provides` and every other field are refused.
+const CONTROL_FIELDS: [&str; 8] = [
+    "Package",
+    "Version",
+    "Architecture",
+    "Maintainer",
+    "Installed-Size",
+    "Section",
+    "Priority",
+    "Description",
+];
+
+fn dir_allowed(path: &str) -> bool {
+    PARENT_DIRS.contains(&path) || path.starts_with(CORE_ROOT)
+}
+
+fn file_allowed(path: &str) -> bool {
+    path.starts_with(CORE_ROOT)
+        || path == PRESET_PATH
+        || path
+            .strip_prefix(UNIT_DIR)
+            .is_some_and(|n| !n.is_empty() && !n.contains('/'))
+}
+
+/// `./control` (§3.16): one `Field: value` per line, exactly [`CONTROL_FIELDS`], `Package: nv-stx-core`, the
+/// manifest's version and the Debian architecture of its target triple.
+fn check_control(text: &[u8], m: &crate::ArtifactManifest) -> Result<(), Rejection> {
+    let bad = |d: String| {
+        Rejection::new(
+            DepCode::SourceArtifactRejected,
+            format!(".deb ./control: {d}"),
+        )
+    };
+    let text = std::str::from_utf8(text).map_err(|_| bad("not UTF-8".into()))?;
+    let mut fields: BTreeMap<&str, &str> = BTreeMap::new();
+    for line in text.lines() {
+        let (k, v) = line
+            .split_once(": ")
+            .filter(|(k, _)| !k.is_empty() && !k.starts_with([' ', '\t']))
+            .ok_or_else(|| bad(format!("{line:?} is not one `Field: value` line")))?;
+        if !CONTROL_FIELDS.contains(&k) {
+            return Err(bad(format!("field {k} is not allowed in a core package")));
+        }
+        if fields.insert(k, v).is_some() {
+            return Err(bad(format!("field {k} twice")));
+        }
+    }
+    if fields.len() != CONTROL_FIELDS.len() {
+        return Err(bad(format!("expected the fields {CONTROL_FIELDS:?}")));
+    }
+    let arch = match m.target.triple.as_str() {
+        "aarch64-unknown-linux-gnu" => "arm64",
+        "x86_64-unknown-linux-gnu" => "amd64",
+        t => return Err(bad(format!("no Debian architecture for target {t}"))),
+    };
+    let want = [
+        ("Package", "nv-stx-core"),
+        ("Version", m.version.as_str()),
+        ("Architecture", arch),
+    ];
+    for (k, v) in want {
+        if fields.get(k) != Some(&v) {
+            return Err(bad(format!("{k} must be {v:?}")));
+        }
+    }
+    Ok(())
+}
 
 const BLOCK: usize = 512;
 const AR_MAGIC: &[u8] = b"!<arch>\n";
@@ -123,6 +229,12 @@ pub fn check_core_deb(v: &Verified, deb: Vec<u8>) -> Result<CheckedCoreDeb, Reje
             return Err(layout(format!("entrypoint {} listed twice", e.name)));
         }
     }
+    // §3.16: the core's executables are exactly these three
+    if !want.keys().copied().eq(CORE_ENTRYPOINTS) {
+        return Err(layout(format!(
+            "a core artifact's entrypoints are exactly {CORE_ENTRYPOINTS:?}"
+        )));
+    }
     let members = ar_members(&deb)?;
     let [(n0, d0), (n1, control), (n2, data)] = members.as_slice() else {
         return Err(layout(format!(
@@ -137,7 +249,8 @@ pub fn check_core_deb(v: &Verified, deb: Vec<u8>) -> Result<CheckedCoreDeb, Reje
             ".deb: members must be debian-binary (2.0), control.tar, data.tar, uncompressed",
         ));
     }
-    for e in read_tar(control, 16)? {
+    let ctl = read_tar(control, 16)?;
+    for e in &ctl {
         if !matches!(e.name.as_str(), "./" | "./control") {
             return Err(Rejection::new(
                 DepCode::SourceArtifactRejected,
@@ -148,6 +261,20 @@ pub fn check_core_deb(v: &Verified, deb: Vec<u8>) -> Result<CheckedCoreDeb, Reje
             ));
         }
     }
+    // exactly the directory `./` (0755) and the regular file `./control` (0644), as the §3.16 writer makes them
+    let [dir, ctl_file] = ctl.as_slice() else {
+        return Err(layout(
+            ".deb control.tar must hold exactly ./ and ./control",
+        ));
+    };
+    if (dir.name.as_str(), dir.kind, dir.mode) != ("./", b'5', DIR_MODE)
+        || (ctl_file.name.as_str(), ctl_file.kind, ctl_file.mode) != ("./control", b'0', 0o644)
+    {
+        return Err(layout(
+            ".deb control.tar entries have the wrong type or mode",
+        ));
+    }
+    check_control(ctl_file.data, m)?;
     let mut seen: BTreeMap<&str, ()> = BTreeMap::new();
     let entries = read_tar(data, MAX_DATA_ENTRIES)?;
     // a later entry at the same path would replace a checked file when dpkg unpacks
@@ -160,8 +287,26 @@ pub fn check_core_deb(v: &Verified, deb: Vec<u8>) -> Result<CheckedCoreDeb, Reje
         return Err(layout(format!(".deb data.tar lists {dup} twice")));
     }
     for e in entries {
+        let path = e.name.strip_prefix('.').unwrap_or(&e.name);
         match e.kind {
-            b'5' | b'2' => continue,
+            b'5' => {
+                if e.mode != DIR_MODE || !dir_allowed(path) {
+                    return Err(layout(format!(
+                        ".deb directory {path}: mode {:o} or a path outside the core's directories",
+                        e.mode
+                    )));
+                }
+                continue;
+            }
+            b'2' => {
+                if (path, e.link.as_str(), e.mode) != (CTL_LINK, CTL_LINK_TARGET, 0o777) {
+                    return Err(layout(format!(
+                        ".deb symlink {path} -> {}: the one symlink is {CTL_LINK} -> {CTL_LINK_TARGET}",
+                        e.link
+                    )));
+                }
+                continue;
+            }
             b'0' => {}
             k => {
                 return Err(layout(format!(
@@ -170,10 +315,34 @@ pub fn check_core_deb(v: &Verified, deb: Vec<u8>) -> Result<CheckedCoreDeb, Reje
                 )));
             }
         }
-        if e.mode & 0o6111 == 0 {
+        if !file_allowed(path) {
+            return Err(layout(format!(
+                ".deb file {path} is outside the core's install paths"
+            )));
+        }
+        if e.mode & 0o7111 == 0 {
+            // a non-executable file: exactly 0444, and never code (the verifier's V8(d) rule classifies by content
+            // too): an ELF image or a script installed 0444 is still loadable or runnable by an interpreter
+            if e.mode != FILE_MODE {
+                return Err(layout(format!(
+                    ".deb file {path}: mode {:o}, not 0444",
+                    e.mode
+                )));
+            }
+            if e.data.starts_with(b"\x7fELF") || e.data.starts_with(b"#!") {
+                return Err(Rejection::new(
+                    DepCode::SourceArtifactRejected,
+                    format!(".deb file {path} is code (ELF or #!) but not a verified entrypoint"),
+                ));
+            }
             continue;
         }
-        let path = e.name.strip_prefix('.').unwrap_or(&e.name);
+        if e.mode != EXEC_MODE {
+            return Err(layout(format!(
+                ".deb executable {path}: mode {:o}, not 0555 (no setuid, setgid or write bit)",
+                e.mode
+            )));
+        }
         let name = path
             .strip_prefix(CORE_BIN_DIR)
             .and_then(|r| r.strip_prefix('/'))
@@ -256,7 +425,30 @@ struct TarEntry<'a> {
     name: String,
     kind: u8,
     mode: u32,
+    link: String,
     data: &'a [u8],
+}
+
+/// A canonical archive path: `./`, or `./` then non-empty components that are neither `.` nor `..`, ending in `/`
+/// exactly for a directory. `./x//y`, `./x/./y` and `./x/` for a file are refused, so the duplicate rule compares the
+/// paths `dpkg` installs.
+fn canonical(name: &str, dir: bool) -> bool {
+    if name == "./" {
+        return dir;
+    }
+    let Some(rest) = name.strip_prefix("./") else {
+        return false;
+    };
+    let rest = if dir {
+        match rest.strip_suffix('/') {
+            Some(r) => r,
+            None => return false,
+        }
+    } else {
+        rest
+    };
+    rest.split('/')
+        .all(|c| !c.is_empty() && c != "." && c != "..")
 }
 
 fn octal(f: &[u8]) -> Option<u64> {
@@ -324,10 +516,28 @@ fn read_tar(t: &[u8], max: usize) -> Result<Vec<TarEntry<'_>>, Rejection> {
         } else {
             format!("{prefix}/{base}")
         };
-        if !name.starts_with("./") || name.split('/').any(|c| c == "..") {
-            return Err(layout(format!(".deb: tar path {name:?} is not under ./")));
-        }
         let kind = h.get(156).copied().unwrap_or(0);
+        if !canonical(&name, kind == b'5') {
+            return Err(layout(format!(".deb: tar path {name:?} is not canonical")));
+        }
+        // owned by root: uid and gid 0, user and group names `root` (§3.16), so no other account owns an installed path
+        if octal(fld(h, 108, 116)) != Some(0)
+            || octal(fld(h, 116, 124)) != Some(0)
+            || cstr(fld(h, 265, 297)) != Some("root")
+            || cstr(fld(h, 297, 329)) != Some("root")
+        {
+            return Err(layout(format!(
+                ".deb: tar entry {name:?} is not owned by root"
+            )));
+        }
+        let link = cstr(fld(h, 157, 257))
+            .ok_or_else(|| layout(format!(".deb: tar entry {name:?} link is not UTF-8")))?
+            .to_owned();
+        if kind != b'2' && !link.is_empty() {
+            return Err(layout(format!(
+                ".deb: tar entry {name:?} carries a link name"
+            )));
+        }
         let mode = octal(fld(h, 100, 108))
             .and_then(|m| u32::try_from(m).ok())
             .ok_or_else(|| layout(format!(".deb: tar entry {name:?} has a bad mode")))?;
@@ -355,6 +565,7 @@ fn read_tar(t: &[u8], max: usize) -> Result<Vec<TarEntry<'_>>, Rejection> {
             name,
             kind,
             mode,
+            link,
             data,
         });
     }
