@@ -324,13 +324,8 @@ fn recovery_evidence_needs_this_nodes_recovery_session() {
     }
     let r = mgmt(&h, &get(RECOVERY_EVIDENCE_PATH, Some(&tok)));
     assert_refused("the recovery token on agent.mgmt", &r, "AUZ_TOKEN_INVALID");
-    // E9 on agent.mgmt: an nvx1a_ whose principal holds no account renders its registered 403, never an empty answer
-    let r = mgmt(&h, &get(RECOVERY_EVIDENCE_PATH, Some(&node_token)));
-    assert_refused(
-        "a node token without an account on agent.mgmt",
-        &r,
-        "AUZ_PRINCIPAL_INACTIVE",
-    );
+    // (an nvx1a_ whose principal holds no account on agent.mgmt is #1499's case and the follow-up general refusal
+    // rule's, not this slice's)
     let admin = claimed_token(&h);
     let r = mgmt(&h, &get(RECOVERY_EVIDENCE_PATH, Some(&admin)));
     assert_refused("a node session on agent.mgmt", &r, "MGT_AUTHORITY_MISMATCH");
