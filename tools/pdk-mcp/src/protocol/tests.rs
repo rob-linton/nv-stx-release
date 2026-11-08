@@ -670,6 +670,36 @@ fn the_timeout_is_a_bounded_error() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// XO-raised HIGH on #1587: a write killed at the adapter's own deadline may have written, so a timed-out
+/// `dev_sessions_create` is `outcome_unknown`, never the false-safe `deadline_exceeded`; a timed-out read stays
+/// `deadline_exceeded`.
+#[test]
+fn a_timed_out_write_is_outcome_unknown_and_a_timed_out_read_is_deadline_exceeded() {
+    let _g = SPAWN.lock().unwrap();
+    let d = scratch("timeout-write");
+    let p = fake(&d, "exec sleep 30");
+    let create = json!({
+        "cards": ["nd_00000000000000000000000001"],
+        "workspace": "ws1",
+        "operations": ["builds"],
+    });
+    for (tool, args, kind) in [
+        ("dev_sessions_create", create, "outcome_unknown"),
+        ("dev_sessions_list", json!({}), "deadline_exceeded"),
+    ] {
+        let r = drive(
+            &cfg(&p, Duration::from_millis(500)),
+            call_line(1, tool, args).as_bytes(),
+        );
+        let res = &r[0]["result"];
+        assert_eq!(res["isError"], json!(true), "{tool}: {res}");
+        let sc = &res["structuredContent"];
+        assert_eq!(sc["timed_out"], json!(true), "{tool}");
+        assert_eq!(sc["kind"], json!(kind), "{tool}: {sc}");
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// Output over the 64 KiB cap is cut to the cap and flagged, in both streams; no stdout_json is claimed.
 #[test]
 fn oversize_output_is_truncated_and_flagged() {

@@ -219,17 +219,19 @@ fn call(id: Value, params: Option<&Value>, cfg: &ChildConfig) -> Value {
         &argv,
         std::time::Duration::from_secs(wait.unwrap_or(0)),
     );
-    result(id, tool_result(&out))
+    result(id, tool_result(&out, tool.writes()))
 }
 
 /// The MCP tool result for one run: `isError` unless the child exited 0, the class `kind` and `kinds` from the one
-/// exit table, and the child's output only inside the untrusted wrapper.
-pub(crate) fn tool_result(out: &Outcome) -> Value {
+/// exit table, and the child's output only inside the untrusted wrapper. A write tool killed at the adapter's own
+/// deadline may already have written, so it is `outcome_unknown` (the CLI's exit 12), never `deadline_exceeded`.
+pub(crate) fn tool_result(out: &Outcome, writes: bool) -> Value {
     let (exit_code, kind, kinds, is_error): (Value, &str, &[&str], bool) = match &out.end {
         End::Code(c) => match exit::row(*c) {
             Some(r) => (json!(c), r.kind, r.kinds, *c != 0),
             None => (json!(c), exit::UNKNOWN_EXIT, &[], true),
         },
+        End::TimedOut if writes => (Value::Null, "outcome_unknown", &["outcome_unknown"], true),
         End::TimedOut => (
             Value::Null,
             "deadline_exceeded",
