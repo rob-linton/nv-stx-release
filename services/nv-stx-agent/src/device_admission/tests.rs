@@ -13,7 +13,8 @@
 //! B2 (`crate::service_admission`'s tests) reuses the bed and the double: [`Double::start_issuing`] also accepts the
 //! card's `agent` leaf and answers `RequestServiceAdmission` as `nv-stx-verifier serve` does (the device decision
 //! verified under the member key, the leaf issued by the card's development root through `issue_admitted`, which checks
-//! the proof again), with [`SvcMode`] tampering for the relay's answer checks. It records every relayed request.
+//! the proof again), with [`SvcMode`] tampering for the relay's answer checks and [`Double::pause_svc`] holding an
+//! answer while a test moves the agent's clock or replaces the held decision. It records every relayed request.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -79,7 +80,7 @@ pub(crate) fn rt() -> tokio::runtime::Runtime {
 
 /// What the double answers.
 #[derive(Clone, Copy)]
-enum Mode {
+pub(crate) enum Mode {
     /// As `nv-stx-verifier serve`.
     Honest,
     /// A refusal at SubmitEvidence.
@@ -124,6 +125,15 @@ pub(crate) struct DoubleState {
     svc: Mutex<SvcMode>,
     /// Every `RequestServiceAdmission` received, with whether its session was the card's `agent` leaf.
     pub(crate) relayed: Mutex<Vec<(bool, ServiceAdmissionRequest)>>,
+    /// B2: the next `RequestServiceAdmission` waits here before it is answered ([`Double::pause_svc`]).
+    svc_pause: Mutex<Option<SvcPause>>,
+}
+
+/// One paused `RequestServiceAdmission`: the double makes its answer (the leaf issued), signals `arrived`, then sends
+/// the answer only once `release` fires (or never, when its sender is dropped unfired).
+struct SvcPause {
+    arrived: tokio::sync::oneshot::Sender<()>,
+    release: tokio::sync::oneshot::Receiver<()>,
 }
 
 /// The in-process development verifier (module doc).
@@ -170,6 +180,7 @@ impl Double {
             callers: Arc::clone(&callers),
             svc: Mutex::new(SvcMode::Honest),
             relayed: Mutex::new(Vec::new()),
+            svc_pause: Mutex::new(None),
         });
         let leaf = Arc::new(verifier_leaf(root));
         let acceptor =
@@ -191,8 +202,23 @@ impl Double {
         Double { addr, state, task }
     }
 
-    fn set(&self, mode: Mode) {
+    pub(crate) fn set(&self, mode: Mode) {
         *self.state.mode.lock().unwrap() = mode;
+    }
+
+    /// Pauses the next `RequestServiceAdmission` (B2): the first receiver fires when the answer has been made (the
+    /// leaf issued), and the double sends it only after the returned sender fires. Dropping the sender unfired holds
+    /// the answer forever.
+    pub(crate) fn pause_svc(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (arrived, arrived_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release) = tokio::sync::oneshot::channel();
+        *self.state.svc_pause.lock().unwrap() = Some(SvcPause { arrived, release });
+        (arrived_rx, release_tx)
     }
 
     pub(crate) fn times(&self, issued_at: u64, not_after: u64) {
@@ -273,7 +299,19 @@ async fn serve(mut tls: tokio_rustls::server::TlsStream<TcpStream>, s: &DoubleSt
         let reply = match decode_body(&h, &body).unwrap() {
             Message::OpenChallenge(r) => open_challenge(s, &r),
             Message::SubmitEvidence(r) => submit(s, &mk_point, r),
-            Message::ServiceAdmission(r) => service(s, agent_session, r),
+            Message::ServiceAdmission(r) => {
+                // the answer (leaf issued) is made first; a pause holds it in flight
+                let reply = service(s, agent_session, r);
+                let pause = s.svc_pause.lock().unwrap().take();
+                if let Some(p) = pause {
+                    let _ = p.arrived.send(());
+                    if p.release.await.is_err() {
+                        // held forever: the agent's deadline is what ends this session
+                        std::future::pending::<()>().await;
+                    }
+                }
+                reply
+            }
             other => panic!("the agent sent {other:?}"),
         };
         tls.write_all(&encode_frame(h.request_id, &reply).unwrap())

@@ -22,9 +22,18 @@
 //!   connection closes.
 //! * **Order** (each a refusal, nothing relayed): the role, qualifier and device-decision fields; the node in
 //!   `Development` with its root and `agent` identity (INV-ID-17); a current device decision
-//!   ([`DeviceAdmission::current`] at the agent's clock, INV-ID-01); the key a P-256 point and the proof valid over the
-//!   message built from the unit's role (INV-ID-08; the issuer checks it again). Then one `verifier.api` session as the
-//!   card's `agent` leaf (`DevMode::agent_identity`, SEAM-12 E-02).
+//!   ([`DeviceAdmission::current`] at the agent's clock, INV-ID-01) with at least [`MIN_RELAY_WINDOW_MS`] of its usable
+//!   window left; the key a P-256 point and the proof valid over the message built from the unit's role (INV-ID-08; the
+//!   issuer checks it again). Then one `verifier.api` session as the card's `agent` leaf (`DevMode::agent_identity`,
+//!   SEAM-12 E-02).
+//! * **Relay window** (INV-ID-09, in the agent itself, never left to the verifier). The connect, the TLS handshake,
+//!   the request, the answer's read and the session's close run under one deadline, the smaller of
+//!   [`RELAY_DEADLINE`] and the decision's remaining usable time at the agent's clock when it was taken
+//!   ([`RELAY_DEADLINE_MS`], 20 s, is strictly below B1's [`SKEW_MARGIN_MS`], 30 s). Past it the relay is abandoned
+//!   and the service refused. When the answer is back, on the agent's clock: an answer at or after the relayed
+//!   decision's `usable_until` is dropped, and so is one whose decision [`DeviceAdmission::current`] no longer
+//!   returns, or returns under another `admission_id` (dropped or replaced during the relay). Each of these, and a
+//!   remainder below the minimum, is `ID_ADMISSION_MISSING`, and nothing of the answer reaches the service.
 //! * **The answer is returned only if** it verifies here: the service decision under SEAM-13 §3.10 rule 2 with the
 //!   configured member key, the root's trust domain, this node's development cluster, audience `peers`, kind service,
 //!   bound to exactly the requested key's SPKI; it names this node, this `MK` key epoch, `Development`, the unit's role,
@@ -72,7 +81,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Semaphore;
 
 use crate::accounts::PasswdEntry;
-use crate::device_admission::{CurrentDecision, DeviceAdmission, Failure, call, hex};
+use crate::device_admission::{
+    CurrentDecision, DeviceAdmission, Failure, SKEW_MARGIN_MS, call, hex,
+};
 
 #[cfg(test)]
 mod tests;
@@ -91,6 +102,21 @@ pub(crate) const MAX_REQUEST_BODY: u32 = 1024;
 pub(crate) const REQUEST_DEADLINE: Duration = Duration::from_secs(10);
 /// How long a refusal or an answer may take to write.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+/// The cap on one whole relay, in milliseconds: the TCP connect, the TLS handshake, the request, the verifier's answer
+/// and the session's close together (module doc, "Relay window"). Strictly below [`SKEW_MARGIN_MS`] (30 s): the device
+/// decision's usable end already lies [`SKEW_MARGIN_MS`] before its `not_after`, and a relay bounded by this cap and by
+/// that usable end presents the decision to the verifier, and has its answer back, before it.
+pub(crate) const RELAY_DEADLINE_MS: u64 = 20_000;
+/// [`RELAY_DEADLINE_MS`] as a duration.
+pub(crate) const RELAY_DEADLINE: Duration = Duration::from_millis(RELAY_DEADLINE_MS);
+/// The least usable time the held device decision must have left, at the agent's clock, for a relay to start; below
+/// it nothing is relayed (`ID_ADMISSION_MISSING`). 5 s: an honest relay on the development network takes well under a
+/// second, so a shorter remainder would mostly end in an answer dropped at the window's end; the service retries after
+/// the agent's refresh (at 2/3 of the window) has replaced the decision.
+pub(crate) const MIN_RELAY_WINDOW_MS: u64 = 5_000;
+// the cap is strictly below the margin, and the minimum fits under the cap
+const _: () =
+    assert!(RELAY_DEADLINE_MS < SKEW_MARGIN_MS && MIN_RELAY_WINDOW_MS < RELAY_DEADLINE_MS);
 /// Connections relayed at once; beyond it a supervised peer is refused `ID_VERIFIER_OVERLOADED` at accept.
 pub(crate) const MAX_IN_FLIGHT: usize = 4;
 /// A service decision's audience (SEAM-13 §3.10 key 19; the verifier's `SERVICE_AUDIENCE`).
@@ -202,6 +228,9 @@ pub(crate) enum Refusal {
     NotInDevelopment,
     /// The card holds no current device decision.
     NoDeviceDecision,
+    /// The relayed device decision's usable window is too short to start a relay, or it ended, or the decision was
+    /// dropped or replaced, before the answer was back (module doc, "Relay window"); the answer, if any, is dropped.
+    DecisionEnded(&'static str),
     /// The key is not an uncompressed P-256 point, or the proof does not verify.
     KeyPossession,
     /// The verifier was not reached, or answered outside the protocol.
@@ -222,7 +251,7 @@ impl Refusal {
             | Refusal::DeviceDecisionPresented => IdCode::RoleMismatch.as_str(),
             Refusal::Busy | Refusal::Unreachable(_) => IdCode::VerifierOverloaded.as_str(),
             Refusal::Malformed => IdCode::EvidenceMalformed.as_str(),
-            Refusal::NotInDevelopment | Refusal::NoDeviceDecision => {
+            Refusal::NotInDevelopment | Refusal::NoDeviceDecision | Refusal::DecisionEnded(_) => {
                 IdCode::AdmissionMissing.as_str()
             }
             Refusal::KeyPossession => IdCode::KeyPossessionFailed.as_str(),
@@ -251,6 +280,7 @@ impl fmt::Display for Refusal {
                 f.write_str("the node is not in development with its root and agent identity")
             }
             Refusal::NoDeviceDecision => f.write_str("no current device decision is held"),
+            Refusal::DecisionEnded(what) => write!(f, "device decision: {what}"),
             Refusal::KeyPossession => f.write_str("the key or its proof of possession is invalid"),
             Refusal::Unreachable(what) => write!(f, "verifier unreachable: {what}"),
             Refusal::Refused(code) => write!(f, "verifier refused: {code}"),
@@ -356,10 +386,20 @@ impl ServiceAdmissionRelay {
             .agent_identity()
             .map_err(|_| Refusal::NotInDevelopment)?;
         // SEAM-13 INV-ID-01: no service credential before a current device decision
+        let asked_ms = self.admission.now_ms();
         let device = self
             .admission
-            .current(self.admission.now_ms())
+            .current(asked_ms)
             .ok_or(Refusal::NoDeviceDecision)?;
+        // SEAM-13 INV-ID-09: the whole relay ends by the relayed decision's usable end and within RELAY_DEADLINE, and
+        // none starts with less than MIN_RELAY_WINDOW_MS of that window left; nothing extends the window
+        let remaining_ms = device.usable_until_ms.saturating_sub(asked_ms);
+        if remaining_ms < MIN_RELAY_WINDOW_MS {
+            return Err(Refusal::DecisionEnded(
+                "too little of its usable window is left to relay",
+            ));
+        }
+        let deadline = RELAY_DEADLINE.min(Duration::from_millis(remaining_ms));
         let node = self.admission.card().node;
         // SEAM-13 INV-ID-08: the key's holder signed this request for this node, the unit's role and the device
         // decision presented; the issuer checks the proof again
@@ -375,11 +415,6 @@ impl ServiceAdmissionRelay {
             .verify(&msg, &r.pop)
             .map_err(|_| Refusal::KeyPossession)?;
         let client = agent_client(&agent).ok_or(Refusal::NotInDevelopment)?;
-        let mut tls = self
-            .admission
-            .connect(&root, client)
-            .await
-            .map_err(unreachable)?;
         let ask = Message::ServiceAdmission(ServiceAdmissionRequest {
             service_key: r.service_key.clone(),
             pop: r.pop.clone(),
@@ -388,8 +423,48 @@ impl ServiceAdmissionRelay {
             device_decision: device.bytes.to_vec(),
             config_generation: r.config_generation,
         });
-        let answer = call(&mut tls, 1, &ask).await.map_err(unreachable)?;
-        let _ = tls.shutdown().await;
+        // one deadline over the connect, the handshake, the request and the answer (the inner 10 s and 30 s bounds
+        // stay, the earlier one wins)
+        let end = tokio::time::Instant::now() + deadline;
+        let exchange = async {
+            let mut tls = self
+                .admission
+                .connect(&root, client)
+                .await
+                .map_err(unreachable)?;
+            let answer = call(&mut tls, 1, &ask).await.map_err(unreachable)?;
+            Ok::<_, Refusal>((tls, answer))
+        };
+        let (mut tls, answer) = match tokio::time::timeout_at(end, exchange).await {
+            Ok(done) => done?,
+            // cut at the decision's usable end: the window ended during the relay
+            Err(_) if deadline < RELAY_DEADLINE => {
+                return Err(Refusal::DecisionEnded(
+                    "its usable window ended during the relay",
+                ));
+            }
+            Err(_) => return Err(Refusal::Unreachable("the relay deadline")),
+        };
+        // the close is bounded by the same deadline; how it ends never changes what the answer's checks decide
+        let _ = tokio::time::timeout_at(end, tls.shutdown()).await;
+        // SEAM-13 INV-ID-09: on the agent's own clock, never the verifier's, an answer that arrives at or after the
+        // relayed decision's usable end is dropped: nothing of it reaches the service
+        let answered_ms = self.admission.now_ms();
+        if answered_ms >= device.usable_until_ms {
+            return Err(Refusal::DecisionEnded(
+                "the answer arrived after the relayed decision's usable end",
+            ));
+        }
+        // SEAM-13 INV-ID-01: the decision relayed must still be the card's current one when the answer is back; dropped
+        // (expired, a disable, a root change) or replaced by another admission_id during the relay drops the answer
+        match self.admission.current(answered_ms) {
+            Some(now) if now.admission_id == device.admission_id => {}
+            _ => {
+                return Err(Refusal::DecisionEnded(
+                    "it was dropped or replaced during the relay",
+                ));
+            }
+        }
         let sd = match answer {
             Message::ServiceDecision(sd) => sd,
             Message::Refusal(x) => return Err(Refusal::Refused(x.code)),

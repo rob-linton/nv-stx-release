@@ -6,7 +6,9 @@
 //! role is always the unit's (a request naming another role is refused, and a uid whose unit is another role gets that
 //! role's leaf only); a bad proof of possession is refused by the agent itself (nothing relayed); no current device
 //! decision and outside `Development` are refused (nothing relayed); an answer that fails the agent's checks never
-//! reaches the service. ALLOW: a supervised uid gets its leaf over the socket.
+//! reaches the service; a device decision that ends, or is dropped or replaced, while the verifier is answering never
+//! lets the answer through (the double holds its answer while the test moves the agent's clock or the held decision).
+//! ALLOW: a supervised uid gets its leaf over the socket.
 //!
 //! The decisions are issued at the system clock (the bed's clock is set to it), because the leaves are.
 //! `real_verifier_e2e` runs the relay against the real `nv-stx-verifier` binary.
@@ -31,7 +33,7 @@ use nv_stx_identity::peer_binding::leaf_spki_sha256;
 use nv_stx_types::id::NodeId;
 
 use super::*;
-use crate::device_admission::tests::{Bed, Double, SvcMode, TTL, now_s, rt};
+use crate::device_admission::tests::{Bed, Double, Mode, SvcMode, TTL, now_s, rt};
 use crate::devmode::tests::{NODE, ROOT, TmpDir, tmp};
 
 mod real_verifier_e2e;
@@ -523,6 +525,187 @@ fn deny_no_device_decision_held() {
         s.bed.set_now(held.usable_until_ms);
         assert_eq!(relay.relay(KMS, &ok).await, Err(Refusal::NoDeviceDecision));
         assert_eq!(s.double.relayed_count(), 1);
+    });
+}
+
+/// The reason of a [`Refusal::DecisionEnded`] the relay gave, or a panic naming what it gave instead.
+fn ended(r: Result<ServiceAdmissionResponse, Refusal>, what: &str) -> &'static str {
+    match r {
+        Err(e @ Refusal::DecisionEnded(why)) => {
+            assert_eq!(e.code(), "ID_ADMISSION_MISSING", "{what}");
+            why
+        }
+        other => panic!("{what}: expected the decision to have ended, got {other:?}"),
+    }
+}
+
+const AFTER_END: &str = "the answer arrived after the relayed decision's usable end";
+const DROPPED_OR_REPLACED: &str = "it was dropped or replaced during the relay";
+
+/// DENY (INV-ID-09 in the agent itself, never left to the verifier), each against the double holding its answer: with
+/// less than `MIN_RELAY_WINDOW_MS` of the decision's usable window left nothing is relayed (the verifier is never
+/// contacted); a verifier that does not answer before the window's end is abandoned at it (the relay deadline is the
+/// window's remainder, here under `RELAY_DEADLINE`); a verifier that answers after the decision's usable end on the
+/// agent's clock gets its answer dropped, so the service on the real socket reads `ID_ADMISSION_MISSING` and no leaf,
+/// although the verifier issued one; and a refresh during the relay that holds a decision with the same `admission_id`
+/// but a later window does not rescue an answer that came back after the relayed decision's own end. PRESERVE: at
+/// exactly the minimum remainder, and after the refresh, the relay returns the leaf.
+#[test]
+fn deny_a_decision_that_expires_mid_relay() {
+    const { assert!(RELAY_DEADLINE_MS < SKEW_MARGIN_MS) };
+    let rt = rt();
+    let s = rt.block_on(setup("expire", true));
+    let kms = ServiceRole::Kms;
+    let held = s.admission.current(s.admission.now_ms()).unwrap();
+    let end = held.usable_until_ms;
+    let relay = Arc::new(s.relay(vec![(my_uid(), KMS)]));
+    let svc = Svc::new();
+    let req = svc.ask(&s.td, kms, kms, &held.admission_id);
+    rt.block_on(async {
+        // too little left: refused before the verifier is contacted
+        let before = connections(&s.double);
+        s.bed.set_now(end - MIN_RELAY_WINDOW_MS + 1);
+        assert_eq!(
+            ended(relay.relay(KMS, &req).await, "below the minimum"),
+            "too little of its usable window is left to relay"
+        );
+        assert_eq!(connections(&s.double), before, "never contacted");
+        assert_eq!(s.double.relayed_count(), 0);
+        // PRESERVE: exactly the minimum left, the verifier answers at once
+        s.bed.set_now(end - MIN_RELAY_WINDOW_MS);
+        let sd = relay.relay(KMS, &req).await.unwrap();
+        assert_admitted(&s, &sd, &svc.point(), kms);
+        assert_eq!(s.double.relayed_count(), 1);
+
+        // a verifier that never answers: the relay ends at the window's end (300 ms after the minimum), not at
+        // RELAY_DEADLINE or the inner 30 s call bound
+        s.bed.set_now(end - MIN_RELAY_WINDOW_MS - 300);
+        let (arrived, release) = s.double.pause_svc();
+        let started = std::time::Instant::now();
+        let ctl = async {
+            arrived.await.unwrap();
+            drop(release);
+        };
+        let (r, ()) = tokio::join!(relay.relay(KMS, &req), ctl);
+        assert_eq!(
+            ended(r, "a verifier held past the window"),
+            "its usable window ended during the relay"
+        );
+        let took = started.elapsed();
+        assert!(
+            took >= Duration::from_millis(MIN_RELAY_WINDOW_MS) && took < RELAY_DEADLINE,
+            "cut at the window's end: {took:?}"
+        );
+        assert_eq!(
+            s.double.relayed_count(),
+            2,
+            "the verifier issued a leaf whose answer never arrived"
+        );
+    });
+
+    // the verifier answers after the decision's usable end on the agent's clock: on the real socket, the service reads
+    // a refusal and no leaf, while the verifier did issue one
+    s.bed.set_now(end - 60_000);
+    let (_d, run, gid) = runtime_dir("expire");
+    let l = bind(&run, gid).unwrap();
+    let server = accept_one(l, Arc::clone(&relay), rt.handle().clone());
+    let path = run.join(SOCKET);
+    let wire = encode_frame(9, &Message::ServiceAdmission(req.clone())).unwrap();
+    let (arrived, release) = s.double.pause_svc();
+    let (id, m) = rt.block_on(async {
+        let client = tokio::task::spawn_blocking(move || {
+            let mut c = StdUnixStream::connect(path).unwrap();
+            c.write_all(&wire).unwrap();
+            read_frame(&mut c)
+        });
+        arrived.await.unwrap();
+        s.bed.set_now(end);
+        release.send(()).unwrap();
+        client.await.unwrap()
+    });
+    server.join().unwrap();
+    assert_eq!(id, 9);
+    assert_eq!(
+        m,
+        Message::refusal("ID_ADMISSION_MISSING"),
+        "no leaf reaches the service"
+    );
+    assert_eq!(s.double.relayed_count(), 3, "the verifier answered");
+
+    rt.block_on(async {
+        // a refresh during the relay holds a decision with the same admission_id and a later window; the answer came
+        // back after the relayed decision's own end, so it is still dropped
+        s.bed.set_now(end - 10_000);
+        let (arrived, release) = s.double.pause_svc();
+        let ctl = async {
+            arrived.await.unwrap();
+            s.double.times(end, end + TTL);
+            s.bed.set_now(end);
+            let renewed = s.admission.refresh().await.unwrap();
+            assert_eq!(renewed.admission_id, held.admission_id);
+            assert!(renewed.usable_until_ms > end);
+            release.send(()).unwrap();
+        };
+        let (r, ()) = tokio::join!(relay.relay(KMS, &req), ctl);
+        assert_eq!(ended(r, "answered after the relayed end"), AFTER_END);
+        assert_eq!(s.double.relayed_count(), 4);
+        // PRESERVE: the renewed decision is relayed
+        let sd = relay.relay(KMS, &req).await.unwrap();
+        assert_admitted(&s, &sd, &svc.point(), kms);
+    });
+}
+
+/// DENY (INV-ID-01: the decision relayed is still the card's current one when the answer is back), each against the
+/// double holding its answer: a refresh during the relay replaces the held decision with another `admission_id`, and
+/// a development disable during the relay drops it; in both the verifier issued a leaf and the relay returns
+/// `ID_ADMISSION_MISSING` without it. Without the re-check the first answer would pass every answer check (it is bound
+/// to the device decision the agent presented). PRESERVE: the replacement decision is relayed.
+#[test]
+fn deny_a_decision_replaced_or_dropped_mid_relay() {
+    rt().block_on(async {
+        let s = setup("replace", true).await;
+        let relay = s.relay(Vec::new());
+        let kms = ServiceRole::Kms;
+        let svc = Svc::new();
+        let first = svc.ask(&s.td, kms, kms, &s.device);
+        let (arrived, release) = s.double.pause_svc();
+        let ctl = async {
+            arrived.await.unwrap();
+            s.double
+                .set(Mode::Tamper(|d| d.common.admission_id = [0xA2; 16]));
+            let replaced = s.admission.refresh().await.unwrap();
+            assert_eq!(replaced.admission_id, [0xA2; 16]);
+            release.send(()).unwrap();
+        };
+        let (r, ()) = tokio::join!(relay.relay(KMS, &first), ctl);
+        assert_eq!(ended(r, "replaced mid-relay"), DROPPED_OR_REPLACED);
+        assert_eq!(s.double.relayed_count(), 1, "the verifier answered");
+        assert_eq!(
+            s.admission
+                .current(s.admission.now_ms())
+                .unwrap()
+                .admission_id,
+            [0xA2; 16],
+            "the replacement is held"
+        );
+
+        // PRESERVE: the replacement decision is relayed
+        s.double.set(Mode::Honest);
+        let second = svc.ask(&s.td, kms, kms, &[0xA2; 16]);
+        let sd = relay.relay(KMS, &second).await.unwrap();
+        assert_admitted(&s, &sd, &svc.point(), kms);
+
+        // a disable during the relay drops the held decision
+        let (arrived, release) = s.double.pause_svc();
+        let ctl = async {
+            arrived.await.unwrap();
+            s.bed.card.dev.disable(ROOT, "done").unwrap();
+            release.send(()).unwrap();
+        };
+        let (r, ()) = tokio::join!(relay.relay(KMS, &second), ctl);
+        assert_eq!(ended(r, "dropped mid-relay"), DROPPED_OR_REPLACED);
+        assert_eq!(s.double.relayed_count(), 3, "the verifier answered");
+        assert!(s.admission.current(s.admission.now_ms()).is_none());
     });
 }
 
