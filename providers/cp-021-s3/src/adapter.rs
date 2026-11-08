@@ -1540,13 +1540,20 @@ impl S3ProtocolAdapter for Cp021Adapter {
             _ => Conditions::default(),
         };
         let (bucket, key) = target(req)?;
+        // S4.6 slice 3a: a GET or HEAD may name one version (the classifier admits `versionId` on those two only)
+        let version = match &args {
+            OperationArgs::GetObject(_) | OperationArgs::HeadObject(_) => {
+                version_selector(req.raw_query())?
+            }
+            _ => PublicVersionSelector::Current,
+        };
         Ok(NormalizedOperation {
             op: req.op(),
             request_id: *req.request_id(),
             evidence: ev.clone(),
             bucket,
             key,
-            version: PublicVersionSelector::Current,
+            version,
             args,
             body,
             required_capabilities: Vec::new(),
@@ -2188,6 +2195,38 @@ impl S3ProtocolAdapter for Cp021Adapter {
 /// says nothing an unknown one would not.
 pub fn upload_id(req: &ParsedRequest<'_>) -> Result<UploadId, S3Error> {
     upload_id_in_query(req.raw_query())
+}
+
+/// (S4.6 slice 3a) The version a GetObject or HeadObject names: no `versionId` is the current version; `null` the null
+/// version; otherwise SEAM-02's canonical versioned text (§3.12). A `versionId` that is empty, repeated, not decodable or
+/// not canonical is `DM_INVALID_ID` (400 `InvalidArgument`, §3.12 "malformed"), never read as the current version.
+///
+/// # Errors
+/// `DM_INVALID_ID` as above.
+pub fn version_selector(raw_query: &[u8]) -> Result<PublicVersionSelector, S3Error> {
+    let bad = || S3Error::code(nv_stx_errors::dm::DM_INVALID_ID);
+    let mut found: Option<Vec<u8>> = None;
+    for p in raw_query.split(|b| *b == b'&') {
+        let (name, value) = match p.iter().position(|b| *b == b'=') {
+            Some(eq) => (
+                p.get(..eq).unwrap_or_default(),
+                p.get(eq.saturating_add(1)..).unwrap_or_default(),
+            ),
+            None => (p, &b""[..]),
+        };
+        if name != b"versionId" {
+            continue;
+        }
+        if found.is_some() {
+            return Err(bad());
+        }
+        found = Some(decode_once(value).map_err(|_| bad())?);
+    }
+    let Some(text) = found else {
+        return Ok(PublicVersionSelector::Current);
+    };
+    let text = core::str::from_utf8(&text).map_err(|_| bad())?;
+    PublicVersionSelector::from_version_id_param(Some(text)).map_err(|_| bad())
 }
 
 /// [`upload_id`] over the raw query.

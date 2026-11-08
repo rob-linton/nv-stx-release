@@ -73,6 +73,8 @@ const LIST_UPLOADS_PARAMS: &[&[u8]] = &[
 
 /// The query parameters ListParts accepts.
 const LIST_PARTS_PARAMS: &[&[u8]] = &[b"uploadId", b"max-parts", b"part-number-marker"];
+/// (S4.6 slice 3a) GetObject's and HeadObject's one query parameter: the version they read.
+const VERSION_PARAMS: &[&[u8]] = &[b"versionId"];
 
 /// The classification of one request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -168,7 +170,6 @@ pub fn classify<'a>(
         ),
         None => (rest, &b""[..]),
     };
-    let none: &[&[u8]] = &[];
     let op = match (bucket.is_empty(), key.is_empty()) {
         // The service.
         (true, true) => match method {
@@ -236,14 +237,15 @@ pub fn classify<'a>(
                     _ => return Classified::NotImplemented,
                 }
             }
-            b"GET" if names_within(&ps, none) => Op::GetObject,
+            // S4.6 slice 3a: `versionId` names one version (its text is checked by `adapter::version_selector`)
+            b"GET" if names_within(&ps, VERSION_PARAMS) => Op::GetObject,
             // S4.6: exactly `tagging`, with no value or an empty one (botocore sends `?tagging`); with `versionId` it is
             // not served, never answered for the current version instead
             b"GET" if only_flag(&ps, b"tagging") => Op::GetObjectTagging,
             b"GET" if has(&ps, b"uploadId") && names_within(&ps, LIST_PARTS_PARAMS) => {
                 Op::ListParts
             }
-            b"HEAD" if names_within(&ps, none) => Op::HeadObject,
+            b"HEAD" if names_within(&ps, VERSION_PARAMS) => Op::HeadObject,
             b"DELETE" if ps.is_empty() => Op::DeleteObject,
             b"DELETE" if names_within(&ps, &[b"uploadId"]) && has(&ps, b"uploadId") => {
                 Op::AbortMultipartUpload
@@ -356,6 +358,15 @@ mod tests {
             ("PUT", "/b/k", None, true, Op::CopyObject),
             ("GET", "/b/k", None, false, Op::GetObject),
             ("HEAD", "/b/k", None, false, Op::HeadObject),
+            // S4.6 slice 3a: one version (any value here; `adapter::version_selector` checks the text)
+            ("GET", "/b/k", Some("versionId=null"), false, Op::GetObject),
+            (
+                "HEAD",
+                "/b/k",
+                Some("versionId=1abc"),
+                false,
+                Op::HeadObject,
+            ),
             ("DELETE", "/b/k", None, false, Op::DeleteObject),
             (
                 "POST",
@@ -529,10 +540,12 @@ mod tests {
             ("GET", "/b", Some("tagging"), false), // nor a bucket (GetBucketTagging)
             ("PUT", "/b/k", Some("tagging"), false), // PutObjectTagging
             ("DELETE", "/b/k", Some("tagging"), false), // DeleteObjectTagging
-            ("GET", "/b/k", Some("versionId=1abc"), false), // versions (DEV-1)
+            ("GET", "/b/k", Some("versionId=null&acl"), false), // a version and anything else
+            ("HEAD", "/b/k", Some("versionId=null&partNumber=1"), false),
+            ("DELETE", "/b/k", Some("versionId=null"), false), // DELETE of a version (slice 3c)
             ("GET", "/b/k", Some("response-content-type=x"), false), // response overrides
-            ("PUT", "/b/k", Some("partNumber=1"), true), // half a part copy's pair
-            ("PUT", "/b/k", Some("partNumber=1"), false), // half a multipart pair
+            ("PUT", "/b/k", Some("partNumber=1"), true),       // half a part copy's pair
+            ("PUT", "/b/k", Some("partNumber=1"), false),      // half a multipart pair
             ("PATCH", "/b/k", None, false),
             ("GET", "//k", None, false),
             ("GET", "/", Some("max-buckets=5"), false),

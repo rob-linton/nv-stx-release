@@ -746,6 +746,20 @@ pub(crate) struct DecideParts<'a> {
     pub(crate) grant: GrantFacts,
     /// The verified grant's restriction.
     pub(crate) restriction: Option<&'a CredentialRestrictionView>,
+    /// (S4.6 slice 3a) The request names a version (`versionId`): a GET or HEAD of it is `s3:GetObjectVersion`.
+    pub(crate) version_selected: bool,
+}
+
+/// The SEAM-14 action of `parts`: [`action_of`] its operation, except that a GET or HEAD naming a version reads it as
+/// `s3:GetObjectVersion` (AWS; `OwnerOnlyEvaluator::OWNER_OBJECT_ACTIONS` holds it), never as the current version's
+/// `s3:GetObject`, so a policy or restriction granting only `s3:GetObject` does not reach older versions.
+pub(crate) fn action_for(parts: &DecideParts<'_>) -> Option<&'static str> {
+    match parts.op {
+        S3OperationId::GetObject | S3OperationId::HeadObject if parts.version_selected => {
+            Some("s3:GetObjectVersion")
+        }
+        op => action_of(op),
+    }
 }
 
 /// Steps 6-8 over read #2's `answer`.
@@ -767,7 +781,7 @@ pub(crate) fn decide(
         return Err(internal("bucket"));
     };
     check_fences(parts, answer)?;
-    let action_text = action_of(parts.op).ok_or_else(|| internal("action"))?;
+    let action_text = action_for(parts).ok_or_else(|| internal("action"))?;
     // SEAM-14 INV-AUZ-62: binding check 6 narrows owner-only: outside the credential's restriction is AUZ_DENIED,
     // rendered as the evaluator's deny, so a restricted key learns nothing a denied one does not
     if !within_restriction(parts.restriction, &[(Some(&bucket.bucket), action_text)]) {

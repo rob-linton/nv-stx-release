@@ -762,13 +762,8 @@ fn deny_the_acceptance_rule_and_bad_requests_before_any_read() {
     ] {
         assert_eq!(ask(&ad, peer, &r), Err(nsa), "{what}");
     }
-    // an Id selector, a Folder guard, an administrative kind and a stripe >= 16 are refused before any read
-    let id_sel = req_with(
-        ctx(vec![]),
-        KEY,
-        PublicVersionSelector::Id(VersionToken::of(gen_(0x77))),
-    );
-    assert_eq!(ask(&ad, &lb(), &id_sel), Err(err::ERR_FEATURE_DISABLED));
+    // a Folder guard, an administrative kind and a stripe >= 16 are refused before any read (an Id selector resolves
+    // since S4.6 slice 3a: `version_reads_resolve_under_the_exact_key_only`)
     let folder = req_with(
         ctx(vec![(
             PolicyGuardKey::Folder {
@@ -873,6 +868,50 @@ fn deny_another_namespaces_object_and_an_absent_key_answer_alike() {
     // PRESERVE pair: the same request against A's own object answers
     let ad = adapter(&fx, store_with(&[object(a())]));
     assert!(ask(&ad, &lb(), &req()).is_ok());
+}
+
+/// S4.6 slice 3a (SEAM-02 INV-DM-06): a named version resolves only under the request's own namespace, bucket and exact
+/// key. ALLOW: the stored generation 0x77, named, at its key answers its plan (that generation, its public version).
+/// DENY, each the concealed miss an absent key answers: the same token at another key, the same token at the same key
+/// in a store where only namespace B holds it, a token naming no stored version, and `null` on a key with no null
+/// version.
+#[test]
+fn version_reads_resolve_under_the_exact_key_only() {
+    let fx = fixture();
+    let named = |key: &[u8], g: u8| {
+        req_with(
+            ctx(vec![(PolicyGuardKey::NsPolicy { stripe: 3 }, 4)]),
+            key,
+            PublicVersionSelector::Id(VersionToken::of(gen_(g))),
+        )
+    };
+    let ad = adapter(&fx, store_with(&[object(a())]));
+    let plan = ask(&ad, &lb(), &named(KEY, 0x77)).unwrap();
+    assert_eq!(plan.generation, gen_(0x77));
+    assert_eq!(
+        plan.public_version,
+        Some(PublicVersionId::Versioned(VersionToken::of(gen_(0x77))))
+    );
+    let absent = ask(
+        &ad,
+        &lb(),
+        &req_with(
+            ctx(vec![(PolicyGuardKey::NsPolicy { stripe: 3 }, 4)]),
+            b"no/such/key",
+            PublicVersionSelector::Current,
+        ),
+    );
+    assert_eq!(absent, Err(err::ERR_CONCEALED_NOT_FOUND));
+    assert_eq!(ask(&ad, &lb(), &named(b"other/key", 0x77)), absent);
+    assert_eq!(ask(&ad, &lb(), &named(KEY, 0x78)), absent);
+    let null = req_with(
+        ctx(vec![(PolicyGuardKey::NsPolicy { stripe: 3 }, 4)]),
+        KEY,
+        PublicVersionSelector::Null,
+    );
+    assert_eq!(ask(&ad, &lb(), &null), absent);
+    let foreign = adapter(&fx, store_with(&[object(b())]));
+    assert_eq!(ask(&foreign, &lb(), &named(KEY, 0x77)), absent);
 }
 
 #[test]

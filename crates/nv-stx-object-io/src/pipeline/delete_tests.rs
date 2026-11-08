@@ -451,6 +451,35 @@ fn a_marker_with_an_index_commits_the_hidden_versions_delete_marker_event() {
     assert!(events_of(&md, &ctx, EventClass::ObjectDeleteMarker).is_empty());
 }
 
+/// S4.6 slice 3a (2a's M1): `If-None-Match: *` (G3) treats a key whose current version is a delete marker as absent,
+/// as S3 does. DENY: over a current object version it is `IO_PRECONDITION_FAILED`. ALLOW: once a DELETE made a marker
+/// current, the same conditional PUT publishes and becomes current.
+#[test]
+fn if_none_match_any_writes_over_a_current_delete_marker_only() {
+    use crate::pipeline::engine::PutCondition;
+    let p = Aws { attachment: false };
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    put(&md, &ctx, GEN_A, 0x41);
+    seed_bucket(&md, &ctx, Versioning::Enabled);
+    let conditional = |g: u8, c: u8| {
+        let case = Case::new(g, c, &[5]).with(PutCondition::IfNoneMatchAny);
+        let req = PublishRequest {
+            versioning: Some(&p),
+            ..case.req(&ctx)
+        };
+        block_on(publish(&md, &req))
+    };
+    let e = conditional(GEN_B, 0x42).unwrap_err();
+    assert_eq!(e.code(), io::IO_PRECONDITION_FAILED);
+    delete_with(&md, &ctx, GEN_A, Some(&p), Some(MARKER)).unwrap();
+    conditional(GEN_B, 0x43).unwrap();
+    let head = read::<ObjectHead>(&md, &ctx, &head_key()).unwrap().record;
+    assert_eq!(head.current, vec![GEN_B; 16]);
+    assert_eq!(head.current_kind, EntryKind::Object as i32);
+}
+
 /// DENY (the F5 race): a versioning change that committed after the DELETE's snapshot (its stripes newer than the
 /// BucketRecord the DELETE decided on) conflicts every attempt, and the DELETE never removes a version. PRESERVE: the
 /// same DELETE with the stripes at the record's generation removes the current version of the unversioned bucket.

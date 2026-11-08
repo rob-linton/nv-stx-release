@@ -386,6 +386,16 @@ pub(super) fn holder(peer: &ExecPeer) -> HolderFacts {
 impl<C: MonotonicClock> Pipeline<C> {
     /// The C2 `ResolveRead` of the key's current version, in the accepted decision's context.
     fn resolve_request(r: &Relay<'_, '_>, scope: NamespaceScope, key_bytes: &[u8]) -> ResolveRead {
+        Self::resolve_request_of(r, scope, key_bytes, PublicVersionSelector::Current)
+    }
+
+    /// [`Self::resolve_request`] of the version `version` selects (S4.6 slice 3a: a GET's or HEAD's `versionId`).
+    fn resolve_request_of(
+        r: &Relay<'_, '_>,
+        scope: NamespaceScope,
+        key_bytes: &[u8],
+        version: PublicVersionSelector,
+    ) -> ResolveRead {
         ResolveRead {
             ctx: LbVerifiedContext {
                 endpoint: r.ev.endpoint,
@@ -401,7 +411,7 @@ impl<C: MonotonicClock> Pipeline<C> {
             },
             bucket: r.decided.bucket.bucket,
             key: key_bytes.to_vec(),
-            version: PublicVersionSelector::Current,
+            version,
             range: None,
             window_pages: 1,
         }
@@ -416,7 +426,24 @@ impl<C: MonotonicClock> Pipeline<C> {
         scope: NamespaceScope,
         key_bytes: &[u8],
     ) -> Result<LbReadPlan, S3Error> {
-        let resolve = Self::resolve_request(r, scope, key_bytes);
+        self.resolve_version(r, eh, scope, key_bytes, PublicVersionSelector::Current)
+            .await
+    }
+
+    /// [`Self::resolve_current`] of the version `version` selects (S4.6 slice 3a). CP-019 looks a named version up under
+    /// this exact key, so a version ID copied from another key, bucket or namespace misses (SEAM-02 INV-DM-06). A miss
+    /// renders `404 NoSuchVersion` (the error target knows a version was named). A named delete marker is the same
+    /// refusal marked with `x-amz-delete-marker: true`: S3's `405 MethodNotAllowed` needs a §3.23 code that the docs PR
+    /// owes, so until then it fails closed as a version with nothing to read.
+    pub(super) async fn resolve_version(
+        &self,
+        r: &Relay<'_, '_>,
+        eh: &MetaHeader,
+        scope: NamespaceScope,
+        key_bytes: &[u8],
+        version: PublicVersionSelector,
+    ) -> Result<LbReadPlan, S3Error> {
+        let resolve = Self::resolve_request_of(r, scope, key_bytes, version);
         let plan = self.meta.resolve_read(eh, &resolve).await.map_err(|e| {
             tracing::debug!(class = e.class(), "ResolveRead refused");
             let c = e.resolve_code();
@@ -461,9 +488,11 @@ impl<C: MonotonicClock> Pipeline<C> {
             return Err(code(err::ERR_INTERNAL));
         };
         // SEAM-05 INV-IO-29: a HEAD discloses only what the resolved, released version's plan holds
-        let plan = self.resolve_current(&r, &eh, scope, key_bytes).await?;
+        let plan = self
+            .resolve_version(&r, &eh, scope, key_bytes, normalized.version)
+            .await?;
         precondition(&normalized.conditions, &plan)?;
-        let version = plan.public_version.map(|v| v.to_string());
+        let version = version_header(&plan, normalized.version);
         // LbReadPlan 15: the resolved version's stored user metadata
         let meta = pairs(plan.user_metadata.iter().map(|e| (&e.name, &e.value)));
         Ok(self.adapter.render_success(
@@ -611,7 +640,9 @@ impl<C: MonotonicClock> Pipeline<C> {
                 }),
                 object: Some(ObjectTarget::Unresolved {
                     key: key.clone(),
-                    selector: PublicVersionSelector::Current,
+                    // S4.6 slice 3a: the version the request names, so the kernel's resolution check (SEAM-02 0.33,
+                    // `with_resolved`) holds the bound generation to it
+                    selector: normalized.version,
                 }),
                 authorized_range: None,
                 writer: None,
@@ -717,8 +748,11 @@ impl<C: MonotonicClock> Pipeline<C> {
         }
         // B3: one metadata snapshot per GET. Unless If-Match lists more than one tag (or one too long for the wire), the
         // lb resolves nothing: the worker resolves the current version once, in the snapshot it admits from, checks
-        // the range and If-Match against it and confirms the head the response is rendered from
+        // the range and If-Match against it and confirms the head the response is rendered from. A named version (S4.6
+        // slice 3a) is never the unresolved current one: the lb resolves it under this key and pins its generation
+        let selected = normalized.version;
         let unresolved_if_match = match &conditions.if_match {
+            _ if selected != PublicVersionSelector::Current => None,
             None | Some(IfMatch::Any) => Some(Vec::new()),
             Some(IfMatch::Tags(t)) => match t.as_slice() {
                 [one] if one.len() <= nv_stx_rpc::exec::MAX_ETAG => Some(one.clone()),
@@ -875,7 +909,9 @@ impl<C: MonotonicClock> Pipeline<C> {
                     Some((w, d))
                 }
             };
-            let plan = self.resolve_current(&r, &eh, scope, key_bytes).await?;
+            let plan = self
+                .resolve_version(&r, &eh, scope, key_bytes, selected)
+                .await?;
             precondition(&conditions, &plan)?;
             let total = plan.logical_length;
             if let Some(answered) =
@@ -891,7 +927,7 @@ impl<C: MonotonicClock> Pipeline<C> {
                     .resolve(total)
                     .ok_or_else(|| code(dm::DM_RANGE_INVALID))?,
             };
-            let version = plan.public_version.map(|v| v.to_string());
+            let version = version_header(&plan, selected);
             let end = last.checked_add(1).ok_or_else(|| code(err::ERR_INTERNAL))?;
             let len = end.saturating_sub(first);
             // the bytes read must fit the client's region, else 416 before any transfer (the SEAM-07 §3.20 "Ranges" row)
@@ -1457,6 +1493,18 @@ pub(super) fn empty_object(
         },
         request_id,
     )))
+}
+
+/// The `x-amz-version-id` of a resolved read: the version's own ID, or (S4.6 slice 3a) `null` for a null version the
+/// request named, as S3 answers `versionId=null`. A current null version read without a `versionId` names none.
+fn version_header(plan: &LbReadPlan, selected: PublicVersionSelector) -> Option<String> {
+    match plan.public_version {
+        Some(v) => Some(v.to_string()),
+        None if selected != PublicVersionSelector::Current => {
+            Some(nv_stx_types::version::PublicVersionId::Null.to_string())
+        }
+        None => None,
+    }
 }
 
 /// Stored `(name, value)` pairs as the borrowed slices [`SuccessOutcome`]'s `user_metadata` takes.
