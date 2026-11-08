@@ -46,7 +46,8 @@ pub(crate) const MAX_PROPOSED_NAME_BYTES: usize = 64;
 /// A proposed value is at most this many bytes.
 pub(crate) const MAX_PROPOSED_VALUE_BYTES: usize = 256;
 
-/// The configured pre-publish gate: the dispatcher and the release digest its `HELLO` pins (for the `ext.hook` span).
+/// A configured gate (`object.pre-publish`, and `get.admit` since WP-D2-03): the dispatcher and the release digest its
+/// `HELLO` pins (for the `ext.hook` span).
 #[derive(Clone)]
 pub(crate) struct PrePublishGate {
     pub(crate) gate: Arc<dyn HookDispatcher>,

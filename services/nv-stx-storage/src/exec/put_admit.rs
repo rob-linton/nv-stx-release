@@ -36,36 +36,6 @@ pub(crate) fn run(
     ctx: &RequestContext,
     t: &px::PutTarget,
 ) -> Result<(), (RpcStatus, ErrorCode)> {
-    let Some(package) = package else {
-        return gate_answer(gate, ctx, t);
-    };
-    let timer = super::spans::Timer::start();
-    let answer = gate_answer(gate, ctx, t);
-    let outcome = match &answer {
-        Ok(()) => "continue",
-        Err((_, c)) => nv_stx_errors::registry::lookup(*c).map_or("ERR_INTERNAL", |e| e.name()),
-    };
-    timer.end_hook(
-        super::spans::HookSpan {
-            hook: "put.admit",
-            package,
-            mode: "sync",
-            outcome,
-        },
-        answer.is_ok(),
-    );
-    answer
-}
-
-/// The gate's answer for `t`, as [`run`] returns it.
-fn gate_answer(
-    gate: &dyn HookDispatcher,
-    ctx: &RequestContext,
-    t: &px::PutTarget,
-) -> Result<(), (RpcStatus, ErrorCode)> {
-    let Some(hook) = HookId::from_name("put.admit") else {
-        return Err((RpcStatus::Internal, nv_stx_errors::err::ERR_INTERNAL));
-    };
     // no allocation for a PUT without x-amz-meta-* (the common case)
     let md: Vec<(&[u8], &[u8])> = t
         .user_metadata
@@ -76,10 +46,53 @@ fn gate_answer(
         content_type: &t.content_type,
         user_metadata: &md,
     };
+    run_view(gate, package, ctx, "put.admit", view)
+}
+
+/// Runs the metadata gate `hook` (`put.admit`, or `get.admit` on a GET's resolved version, WP-D2-03 task 8) on `view`
+/// under `ctx`, as [`run`] describes; `Err` is the refusal's status and registered code.
+pub(crate) fn run_view(
+    gate: &dyn HookDispatcher,
+    package: Option<[u8; 32]>,
+    ctx: &RequestContext,
+    hook: &'static str,
+    view: MetadataView<'_>,
+) -> Result<(), (RpcStatus, ErrorCode)> {
+    let Some(package) = package else {
+        return gate_answer(gate, ctx, hook, view);
+    };
+    let timer = super::spans::Timer::start();
+    let answer = gate_answer(gate, ctx, hook, view);
+    let outcome = match &answer {
+        Ok(()) => "continue",
+        Err((_, c)) => nv_stx_errors::registry::lookup(*c).map_or("ERR_INTERNAL", |e| e.name()),
+    };
+    timer.end_hook(
+        super::spans::HookSpan {
+            hook,
+            package,
+            mode: "sync",
+            outcome,
+        },
+        answer.is_ok(),
+    );
+    answer
+}
+
+/// The gate's answer for `view`, as [`run_view`] returns it.
+fn gate_answer(
+    gate: &dyn HookDispatcher,
+    ctx: &RequestContext,
+    hook: &'static str,
+    view: MetadataView<'_>,
+) -> Result<(), (RpcStatus, ErrorCode)> {
+    let Some(hook) = HookId::from_name(hook) else {
+        return Err((RpcStatus::Internal, nv_stx_errors::err::ERR_INTERNAL));
+    };
     match gate.metadata_gate(ctx, hook, view, PUT_ADMIT_DEADLINE) {
         Ok(GateOutcome::Continue) => Ok(()),
-        // SEAM-16 INV-EXT-18: a veto refuses; so does an outcome a PUT cannot apply yet (a restriction or a required
-        // profile has no enforcement point here), never a pass
+        // SEAM-16 INV-EXT-18: a veto refuses; so does an outcome a PUT or GET cannot apply yet (a restriction or a
+        // required profile has no enforcement point here), never a pass
         Ok(_) => Err((RpcStatus::Failed, ext::EXT_HOOK_DENIED)),
         // SEAM-16 INV-EXT-39: a missing or failed provider is an explicit error, never a fallback to no gate
         Err(e) => Err((RpcStatus::Failed, gate_failure(e))),

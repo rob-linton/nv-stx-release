@@ -588,6 +588,15 @@ async fn start_and_serve(
                     } else {
                         host
                     };
+                    // WP-D2-03 task 8: get.admit on every GET, on its own session, when the bed asks for it
+                    let host = if cfg.dev_gate_get_admit {
+                        host.with_get_admit(
+                            Arc::new(nv_stx_dev_gate::DevGate::new(g.clone())),
+                            g.release_digest,
+                        )
+                    } else {
+                        host
+                    };
                     match crate::exec::committed_feed::GateDeliver::new(g.clone()) {
                         Some(d) => host.with_committed(Box::new(d)),
                         None => host,

@@ -3769,6 +3769,60 @@ mod put_admit_gate {
         assert!(spans::close().is_empty());
     }
 
+    /// WP-D2-03 task 8 (SEAM-16 §3.9 0x0009, INV-EXT-23): `get.admit` asks the gate with the resolved version's
+    /// Content-Type and metadata and records its own `ext.hook` line; `continue` serves, and a veto or a failed gate
+    /// refuses with its registered code (INV-EXT-18), never a pass.
+    #[test]
+    fn get_admit_asks_the_gate_with_the_version_s_metadata_and_refuses_on_a_veto_or_a_failure() {
+        const PKG: [u8; 32] = [0x5d; 32];
+        let ctx = put_ctx();
+        let md: [(&[u8], &[u8]); 2] = [
+            (b"x-nvstx-plugin-dev-schema-version", b"3"),
+            (b"owner", b"team-a"),
+        ];
+        let view = || MetadataView {
+            content_type: b"text/csv",
+            user_metadata: &md,
+        };
+        for (answer, want, outcome, failed) in [
+            (Ok(GateOutcome::Continue), Ok(()), "continue", 0),
+            (
+                Ok(GateOutcome::Deny {
+                    reason: BoundedReason::new("schema-version 3 only"),
+                }),
+                Err((RpcStatus::Failed, nv_stx_errors::ext::EXT_HOOK_DENIED)),
+                "EXT_HOOK_DENIED",
+                1,
+            ),
+            (
+                Err(ExtError::WorkerCrashed),
+                Err((RpcStatus::Failed, nv_stx_errors::ext::EXT_WORKER_CRASHED)),
+                "EXT_WORKER_CRASHED",
+                1,
+            ),
+        ] {
+            let g = fixed(answer);
+            spans::open();
+            let got = crate::exec::put_admit::run_view(&g, Some(PKG), &ctx, "get.admit", view());
+            let lines = spans::close();
+            assert_eq!(got, want, "{outcome}");
+            assert_eq!(
+                *g.1.lock().unwrap(),
+                [(0x0009, b"text/csv".to_vec(), 2)],
+                "{outcome}: the gate saw get.admit and the version's metadata"
+            );
+            let l: Vec<_> = lines
+                .iter()
+                .map(|l| (l.op, l.calls, l.failed, l.ext.map(|e| (e.hook, e.outcome))))
+                .collect();
+            assert_eq!(
+                l,
+                [(spans::EXT_HOOK, 1, failed, Some(("get.admit", outcome)))],
+                "{outcome}"
+            );
+        }
+    }
+
     /// A gate that continues every `put.admit` and answers `object.pre-publish` with one result.
     struct PrePublishes(Result<nv_stx_extension_api::dispatch::PrePublishOutcome, ExtError>);
 

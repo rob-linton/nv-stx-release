@@ -452,6 +452,9 @@ pub(crate) struct ExecHost {
     /// WP-D2-02 slice 2: the `object.pre-publish` gate every whole PutObject runs at W5 ([`ExecHost::with_pre_publish`]).
     /// `None` (every build and bed without `[dev_gate] pre_publish = true`): no pre-publish hook runs (INV-EXT-38).
     pre_publish: Option<super::pre_publish::PrePublishGate>,
+    /// WP-D2-03 task 8: the `get.admit` gate every GET runs on its resolved version before `Accepted`
+    /// ([`ExecHost::with_get_admit`]). `None` (every build and bed without `[dev_gate] get_admit = true`): no hook runs.
+    get_admit: Option<super::pre_publish::PrePublishGate>,
 }
 
 impl ExecHost {
@@ -525,6 +528,7 @@ impl ExecHost {
             bench_watch,
             replayed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             pre_publish: None,
+            get_admit: None,
         }
     }
 
@@ -555,6 +559,24 @@ impl ExecHost {
              development, never isolation evidence)"
         );
         self.pre_publish = Some(super::pre_publish::PrePublishGate { gate, package });
+        self
+    }
+
+    /// WP-D2-03 task 8 (bed `dev-gate` builds only): `gate` answers `get.admit` (SEAM-16 §3.9 0x0009) on every GET's
+    /// resolved version, after authentication, resolution, ACL and If-Match and before any transfer authority
+    /// (INV-EXT-23); storage always runs it (OD-EXT-11 default (a): the lb never pre-runs it yet). `package` is the
+    /// release digest its `HELLO` must pin, named on each `ext.hook` span.
+    #[cfg(feature = "dev-gate")]
+    pub(crate) fn with_get_admit(
+        mut self,
+        gate: Arc<dyn nv_stx_extension_api::dispatch::HookDispatcher>,
+        package: [u8; 32],
+    ) -> Self {
+        tracing::warn!(
+            "exec: get.admit runs through the development gate (nv-stx-plugin dev --serve; local development, never \
+             isolation evidence)"
+        );
+        self.get_admit = Some(super::pre_publish::PrePublishGate { gate, package });
         self
     }
 
@@ -1814,6 +1836,26 @@ impl SessionExec {
         // the same strong, byte-exact comparison as the lb's (`nv_stx_s3::op::IfMatch::matches`, one tag)
         if !if_match.is_empty() && !etag_matches(&head.etag, if_match) {
             return code(RpcStatus::Failed, io::IO_PRECONDITION_FAILED);
+        }
+        // WP-D2-03 task 8 (SEAM-16 §3.9 0x0009, INV-EXT-23, INV-EXT-22): get.admit sees the resolved version's
+        // Content-Type and x-amz-meta-* (no body, INV-EXT-32), after admission (authentication, ACL), resolution and
+        // If-Match; a veto or a failed gate refuses before Accepted, so no transfer authority and no byte is issued
+        if let Some(g) = self.host.get_admit.as_ref() {
+            let md: Vec<(&[u8], &[u8])> = head
+                .user_metadata
+                .iter()
+                .map(|(n, v)| (n.as_slice(), v.as_slice()))
+                .collect();
+            let view = nv_stx_extension_api::dispatch::MetadataView {
+                content_type: &head.content_type,
+                user_metadata: &md,
+            };
+            if let Err((status, c)) =
+                super::put_admit::run_view(&*g.gate, Some(g.package), &a.ctx, "get.admit", view)
+            {
+                tracing::info!(code = %c, "exec: GET refused by get.admit");
+                return code(status, c);
+            }
         }
         // the stored Content-Type passed R3's checks at write; bytes that are not UTF-8 are a damaged record here
         let Ok(content_type) = String::from_utf8(head.content_type.clone()) else {

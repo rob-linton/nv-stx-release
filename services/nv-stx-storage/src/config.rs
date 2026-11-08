@@ -120,6 +120,10 @@ struct DevGateValues {
     /// Absent or `false`: no pre-publish gate runs, as before.
     #[serde(default)]
     pre_publish: bool,
+    /// WP-D2-03 task 8: also run `get.admit` through the gate on every GET's resolved version, before any byte.
+    /// Absent or `false`: no get.admit gate runs, as before.
+    #[serde(default)]
+    get_admit: bool,
 }
 
 /// The key path of the development gate's table.
@@ -466,6 +470,9 @@ pub(crate) struct StorageConfig {
     /// WP-D2-02 slice 2: `[dev_gate] pre_publish = true`, the gate also answers `object.pre-publish` at W5.
     #[cfg(feature = "dev-gate")]
     pub(crate) dev_gate_pre_publish: bool,
+    /// WP-D2-03 task 8: `[dev_gate] get_admit = true`, the gate also answers `get.admit` on every GET.
+    #[cfg(feature = "dev-gate")]
+    pub(crate) dev_gate_get_admit: bool,
     /// The effective-config generation.
     pub(crate) generation: u64,
 }
@@ -853,6 +860,8 @@ fn parse_inner(
         object_meta_one_sync: v.object_meta_one_sync,
         #[cfg(feature = "dev-gate")]
         dev_gate_pre_publish: v.dev_gate.as_ref().is_some_and(|g| g.pre_publish),
+        #[cfg(feature = "dev-gate")]
+        dev_gate_get_admit: v.dev_gate.as_ref().is_some_and(|g| g.get_admit),
         generation: eff.generation,
     })
 }
