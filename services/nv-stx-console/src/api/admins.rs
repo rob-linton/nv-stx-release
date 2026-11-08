@@ -4,7 +4,8 @@
 //! - `POST` `{login, password, role}` → 201 `{principal_id, login, role, must_change}`. The new administrator must
 //!   change the password the creator chose (`must_change`). A login already held is `CON_LOGIN_TAKEN` (409).
 //! - `PATCH /{principal_id}` `{role}` → 200 `{principal_id, login, role}`; the same role again is 200 with nothing
-//!   written. Demoting the last active `console.admin` is `CON_LAST_ADMIN` (409), decided in the same store
+//!   written. Demoting the last active `console.admin` not under `must_change` (the last one who can administer) is
+//!   `CON_LAST_ADMIN` (409), decided in the same store
 //!   transaction as the write, so two concurrent demotions cannot both pass. An unknown administrator is the concealed
 //!   404. The change applies to the target's next request (the action gate reads the role at every request).
 //! - Both are `console:administrators.admin`, which only `console.admin` holds (the action gate), and need an
@@ -187,11 +188,13 @@ pub(crate) async fn patch(
             unchanged = Some(current.clone());
             return Ok(None);
         }
-        // the last-admin lockout, against the state this batch writes over
+        // the last-admin lockout, against the state this batch writes over: another administrator counts only if it
+        // can administer now, so an active console.admin still under must_change (refused by `admit`) does not
         let other_admin = admins.iter().any(|a| {
             a.principal_id != target
                 && a.state == CredentialState::Active
                 && a.role == ConsoleRole::Admin
+                && !a.must_change
         });
         if current.role == ConsoleRole::Admin && !other_admin {
             return Err(Refusal::LastAdmin);

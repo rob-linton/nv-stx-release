@@ -5,7 +5,8 @@
 //!   promotes and demotes; a promotion or demotion applies to the target's next request.
 //! - DENY:
 //!   - the last active `console.admin` cannot be demoted (`CON_LAST_ADMIN`, 409), with nothing written; on a two-admin
-//!     console the first demotion passes and the second is refused;
+//!     console the first demotion passes and the second is refused; a `console.admin` still under `must_change` does
+//!     not count as another administrator;
 //!   - a login already held is `CON_LOGIN_TAKEN` (409); a role outside the two presets is 400;
 //!   - a read-only administrator can neither create nor change roles (`AUZ_DENIED`, 403).
 //! - AUDIT: one `con.admin.role_changed` (action 25) per write, naming the actor and target only; refusals write none;
@@ -14,6 +15,7 @@
 use std::net::SocketAddr;
 
 use nv_stx_auth::local::PasswordPolicy;
+use nv_stx_types::id::PrincipalId;
 
 use super::enroll::{get, post, val};
 use super::{PASSWORD, ask, client, code, login};
@@ -183,7 +185,24 @@ fn administrators_are_created_and_changed_by_console_admin_only_and_the_last_adm
             .unwrap();
         assert_eq!((st, journal()), (200, before));
 
-        // ALLOW: with B an admin, A may demote itself; its next write is refused, its reads still pass
+        // DENY (review HIGH): B is console.admin but still under must_change, so it cannot administer and A stays the
+        // last one who can; nothing is written
+        let before = journal();
+        let (st, body) = ask(patch(&item(&a_id), &a_token, &role("console.read-only")))
+            .await
+            .unwrap();
+        assert_eq!(
+            (st, code(&body).as_str()),
+            (409, "CON_LAST_ADMIN"),
+            "{body}"
+        );
+        assert_eq!(journal(), before);
+        // B changes its password (no route on this branch; the store flag as that change would leave it)
+        held.store()
+            .set_must_change(PrincipalId::parse_text(&b_id).unwrap(), false)
+            .unwrap();
+
+        // ALLOW: with B an admin who can administer, A may demote itself; its next write is refused, its reads pass
         let (st, body) = ask(patch(&item(&a_id), &a_token, &role("console.read-only")))
             .await
             .unwrap();
