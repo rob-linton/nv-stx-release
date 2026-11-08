@@ -254,7 +254,7 @@ impl Launcher for FLauncher {
 }
 
 impl Manifests for FMan {
-    fn manifest(&mut self, artifact: &ArtifactDigest) -> Result<Vec<u8>, Refusal> {
+    fn manifest(&mut self, _: &OwnedFd, artifact: &ArtifactDigest) -> Result<Vec<u8>, Refusal> {
         self.0
             .borrow()
             .manifests
@@ -413,7 +413,7 @@ fn result(b: &Bed, id: &str) -> serde_json::Value {
 }
 
 fn tools(b: &Bed) -> PathBuf {
-    b.dir.join("var/lib/nv-stx/dev/tools")
+    b.dir.join("var/lib/nv-stx/dev-tools")
 }
 
 fn tool_dir(b: &Bed) -> PathBuf {
@@ -507,7 +507,7 @@ fn expected_argv(b: &Bed) -> Vec<String> {
     v.push("--property=StandardError=journal".to_owned());
     v.push("--".to_owned());
     v.push(format!(
-        "{}/var/lib/nv-stx/dev/tools/{hexd}/bin/gdbserver",
+        "{}/var/lib/nv-stx/dev-tools/{hexd}/bin/gdbserver",
         b.dir.display()
     ));
     for a in ["--once", "-", "--attach", "4242"] {
@@ -538,7 +538,7 @@ fn ct_dep_59_allow_install_then_launch_then_stop_through_the_queue() {
     let t = tool_dir(&b);
     let perm = |p: &Path| std::fs::symlink_metadata(p).unwrap().mode() & 0o7777;
     assert_eq!(std::fs::read(t.join("bin/gdbserver")).unwrap(), GDBSERVER);
-    assert_eq!(perm(&t.join("bin/gdbserver")), 0o555);
+    assert_eq!(perm(&t.join("bin/gdbserver")), 0o755);
     assert_eq!(perm(&t.join("share/debug-tool-recipe.json")), 0o444);
     for d in [t.clone(), t.join("bin"), t.join("share"), tools(&b)] {
         assert_eq!(perm(&d), 0o755, "{}", d.display());
@@ -681,13 +681,13 @@ fn ct_dep_59_production_dev_state_refuses_every_debugger_verb_with_zero_spawns()
     put(&b, &with_id(launch_req(&b), 29));
     let e = drain_queue(&b.host, &mut NoSystemctl, &mut JournalEpoch).unwrap_err();
     assert!(e.detail.contains("reader owed"));
-    // and the production manifest source fails closed, copying nothing
-    let mut m = NoManifestSource;
+    // and the production manifest source refuses while the agent has staged no manifest beside the tree
+    let mut m = StagedManifests;
     assert!(
-        m.manifest(&b.artifact)
+        m.manifest(&b.host.root, &b.artifact)
             .unwrap_err()
             .detail
-            .contains("manifest source owed")
+            .contains("is not staged beside its tree")
     );
 }
 
@@ -1238,6 +1238,132 @@ fn ct_dep_59_stop_of_an_exited_debugger_signals_nothing_and_clears_it() {
             .contains("1 already exited")
     );
     assert_eq!(table_text(&b), "");
+}
+
+/// nv-stx3's amendment (4): StopDebugger is allowed in Disabling, refused in Production and refused for a pid that is
+/// not in the own table; every other mode outside development refuses too, and Launch stays Development-only.
+#[test]
+fn ct_dep_59_stop_is_allowed_in_disabling_refused_in_production_and_for_a_pid_not_in_the_table() {
+    // ALLOW: disabling stops the recorded debugger by its unit and clears the table
+    let (b, mut f) = launched();
+    f.w.borrow_mut().mode = (NodeMode::Disabling, EPOCH);
+    let n = f.calls().len();
+    put(&b, &stop_req(&[DEBUGGER]));
+    assert_eq!(drain(&b, &mut f), Ok(Done::Executed));
+    assert_eq!(result(&b, OP_STOP)["outcome"], "executed");
+    assert_eq!(
+        f.calls()[n..],
+        [LCall::Stop("nvstx-debug-a1b2.service".to_owned())]
+    );
+    assert_eq!(table_text(&b), "");
+    // DENY: disabling, but a pid this helper did not launch: nothing stopped, the table kept
+    let (b, mut f) = launched();
+    f.w.borrow_mut().mode = (NodeMode::Disabling, EPOCH);
+    let before = table_text(&b);
+    denied(
+        &b,
+        &mut f,
+        &stop_req(&[77]),
+        "is not a debugger this helper launched",
+    );
+    no_stop(&f);
+    assert_eq!(table_text(&b), before);
+    // DENY: disabling under a stale epoch
+    let (b, mut f) = launched();
+    f.w.borrow_mut().mode = (NodeMode::Disabling, EPOCH + 1);
+    denied(
+        &b,
+        &mut f,
+        &stop_req(&[DEBUGGER]),
+        "is not the persisted epoch 4",
+    );
+    no_stop(&f);
+    // DENY: production (after the disable finished), and the other non-development modes
+    for (mode, cause) in [
+        (
+            NodeMode::Production,
+            "node mode is production, not development or disabling",
+        ),
+        (
+            NodeMode::EnteringDevelopment,
+            "not development or disabling",
+        ),
+        (
+            NodeMode::ProductionIneligible,
+            "not development or disabling",
+        ),
+    ] {
+        let (b, mut f) = launched();
+        f.w.borrow_mut().mode = (mode, EPOCH);
+        let before = table_text(&b);
+        denied(&b, &mut f, &stop_req(&[DEBUGGER]), cause);
+        no_stop(&f);
+        assert_eq!(table_text(&b), before);
+    }
+    // Launch is still refused in disabling (Development-only)
+    let b = bed();
+    let mut f = fakes(&b);
+    installed(&b, &mut f);
+    f.w.borrow_mut().mode = (NodeMode::Disabling, EPOCH);
+    denied(&b, &mut f, &launch_req(&b), "node mode is disabling");
+}
+
+/// nv-stx-59's ruling Q1: the production manifest source reads `packages/staged/<digest>.manifest.json` beside the
+/// tree. ALLOW: the agent's exact bytes install the tool. DENY: bytes that are not the artifact's, or a symlink in
+/// the file's place, refuse with nothing installed.
+#[test]
+fn ct_dep_59_install_reads_the_manifest_staged_beside_the_tree() {
+    let staged_manifest = |b: &Bed| {
+        b.dir.join(format!(
+            "var/lib/nv-stx/packages/staged/{}{MANIFEST_SUFFIX}",
+            b.artifact
+        ))
+    };
+    let run = |b: &Bed, f: &mut Fakes| {
+        put(b, &install_req(b));
+        let mut m = StagedManifests;
+        let mut ports = Ports {
+            dev: &mut f.dev,
+            procs: &mut f.procs,
+            launcher: &mut f.launcher,
+            manifests: &mut m,
+            poll: Duration::from_millis(1),
+            attach_deadline: Duration::from_millis(40),
+        };
+        drain_queue_ports(&b.host, &mut NoSystemctl, &mut Epoch3, &mut ports)
+    };
+    // ALLOW
+    let b = bed();
+    let mut f = fakes(&b);
+    std::fs::write(staged_manifest(&b), &b.manifest).unwrap();
+    mode(&staged_manifest(&b), 0o640);
+    assert_eq!(run(&b, &mut f), Ok(Done::Executed));
+    assert_eq!(result(&b, OP_INSTALL)["outcome"], "executed");
+    assert_eq!(
+        std::fs::read(tool_dir(&b).join("bin/gdbserver")).unwrap(),
+        GDBSERVER
+    );
+    // DENY: another manifest's bytes (a debug-tool manifest, but not this artifact's)
+    let b = bed();
+    let mut f = fakes(&b);
+    std::fs::write(
+        staged_manifest(&b),
+        manifest_with("debug-tool", true, b"another gdbserver"),
+    )
+    .unwrap();
+    let e = run(&b, &mut f).unwrap_err();
+    assert!(e.detail.contains("its SHA-256 differs"), "{}", e.detail);
+    nothing_installed(&b);
+    assert!(f.calls().is_empty());
+    // DENY: a symlink to the real manifest
+    let b = bed();
+    let mut f = fakes(&b);
+    let real = b.dir.join("real.manifest.json");
+    std::fs::write(&real, &b.manifest).unwrap();
+    std::os::unix::fs::symlink(&real, staged_manifest(&b)).unwrap();
+    let e = run(&b, &mut f).unwrap_err();
+    assert!(e.detail.contains("is a symlink"), "{}", e.detail);
+    nothing_installed(&b);
 }
 
 // ---------------------------------------------------------------------------------------------------------------
