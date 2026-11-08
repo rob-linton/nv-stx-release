@@ -306,6 +306,13 @@ fn check_tlvs(h: &RecordHeaderV1, encrypted: bool, opts: DecodeOptions) -> Resul
             TLV_DEDUP_FINGERPRINT => (false, false, (8..=72).contains(&t.value.len())),
             TLV_MANIFEST_BINDING => (true, true, t.value.len() == 32),
             TLV_WRAPPED_DEK => (true, false, t.value.len() >= 32),
+            // BENCH ARM ONLY (small-put-parity.md option (A)): without the feature this is an unknown critical TLV
+            #[cfg(feature = "bench-object-meta")]
+            crate::object_meta::TLV_OBJECT_META => (
+                true,
+                true,
+                (1..=crate::object_meta::MAX_OBJECT_META_LEN).contains(&t.value.len()),
+            ),
             0x8000..=0x8FFF if critical => {
                 // SEAM-04 INV-PF-26: confidential-layer context is never stripped or ignored by a baseline reader
                 return Err(FormatError::ProfileUnsupported(
@@ -335,6 +342,13 @@ fn check_tlvs(h: &RecordHeaderV1, encrypted: bool, opts: DecodeOptions) -> Resul
         {
             return Err(malformed("duplicate TLV"));
         }
+    }
+    // BENCH ARM ONLY: at most one OBJECT_META, and only on a data record
+    #[cfg(feature = "bench-object-meta")]
+    if first(h, crate::object_meta::TLV_OBJECT_META).is_some()
+        && (count(h, crate::object_meta::TLV_OBJECT_META) > 1 || h.kind != RecordKind::DataChunk)
+    {
+        return Err(malformed("OBJECT_META duplicated or on a non-data record"));
     }
     // PROFILE_CONTEXT: every record (OD-PF-11 default)
     let pc = first(h, TLV_PROFILE_CONTEXT).ok_or(malformed("PROFILE_CONTEXT missing"))?;

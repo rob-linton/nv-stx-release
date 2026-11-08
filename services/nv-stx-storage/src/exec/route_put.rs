@@ -540,6 +540,9 @@ where
     use super::bench_ack::READ_BARRIER;
     use super::put::Early;
     let (_, bucket) = put.read_scope();
+    // BENCH ARM (A) ONLY: the OBJECT_META record before the answer, when the start asked for it
+    #[cfg(feature = "bench-object-meta")]
+    put.set_object_meta(bench.ack.object_meta());
     let slot = if put.early_eligible() {
         bench.start(bucket, put.key_bytes(), put.staging_lease())
     } else {

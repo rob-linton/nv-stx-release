@@ -1297,3 +1297,99 @@ fn lane_fanout_at_the_default_four_lanes_turns_over_all_four_and_wraps() {
         assert_eq!(&read_all(&st, &sc, r), p);
     }
 }
+
+/// The critical OBJECT_META TLV (type 0x0008), `value` as given.
+fn object_meta_tlv(value: Vec<u8>) -> Tlv {
+    Tlv {
+        typ: 0x0008,
+        flags: nv_stx_format::record::TLV_CRITICAL | nv_stx_format::record::TLV_IN_AAD,
+        value,
+    }
+}
+
+/// BENCH ARM (option (A)), DENY half: a build without `bench-object-meta` refuses a record carrying the OBJECT_META
+/// TLV before any byte is written, as an unknown critical TLV (INV-PF-04), so no product writer or reader takes one.
+#[cfg(not(feature = "bench-object-meta"))]
+#[test]
+fn without_the_bench_feature_an_object_meta_record_is_refused_before_any_write() {
+    let pool = pool_with(AllocationState::Active);
+    let st = store(&pool);
+    let sc = scope(&OWNER, rw());
+    let tlvs = [profile_context(), object_meta_tlv(vec![1; 200])];
+    let recs = [record(0, OWNER.security_domain_id, &[], &tlvs)];
+    let e = block_on(st.write_records(&sc, batch(&recs))).unwrap_err();
+    assert_eq!(code(&e), pf::PF_FORMAT_UNSUPPORTED);
+    // the lane's segment may exist (created before the batch is encoded), but no record reached it
+    let scanned = st.scan_blocking(&sc).unwrap();
+    assert!(
+        scanned.iter().all(|s| s.records.is_empty()),
+        "no record was written: {scanned:?}"
+    );
+    // PRESERVE pair: the same record without the TLV is written
+    let plain = [profile_context()];
+    let ok = [record(1, OWNER.security_domain_id, &[], &plain)];
+    assert_eq!(
+        block_on(st.write_records(&sc, batch(&ok))).unwrap().len(),
+        1
+    );
+}
+
+/// BENCH ARM (option (A)): the blocks alone list the committed object. A data record, then its OBJECT_META record
+/// (empty payload, the commit mark), both durable; a fresh store over the same pool (as after a crash) scans the
+/// allocation and returns exactly that object's metadata, naming the data record by its ID and locator. The paired
+/// negative: a data record with no OBJECT_META record (a PUT whose verdict never passed) lists nothing.
+#[cfg(feature = "bench-object-meta")]
+#[test]
+fn the_blocks_list_each_committed_object_and_nothing_uncommitted() {
+    use nv_stx_format::object_meta::{MetaRecordRef, ObjectMetaV1};
+    let pool = pool_with(AllocationState::Active);
+    let sc = scope(&OWNER, rw());
+    let tlvs = [profile_context()];
+    let data = pattern(3, 65_536);
+    {
+        let st = store(&pool);
+        let first = block_on(st.write_records(
+            &sc,
+            batch(&[record(0, OWNER.security_domain_id, &data, &tlvs)]),
+        ))
+        .unwrap();
+        assert!(st.scan_object_meta_blocking(&sc).unwrap().is_empty());
+        let meta = ObjectMetaV1 {
+            bucket: [0x11; 16],
+            generation: [0x12; 16],
+            commit_id: [0x13; 16],
+            manifest_id: [0x14; 16],
+            policy_generation: 3,
+            placement_generation: 1,
+            committed_at_ns: 1_794_000_000_000_000_000,
+            logical_length: 65_536,
+            sha256: [0x15; 32],
+            etag: b"\"etag\"".to_vec(),
+            key: b"obj-1".to_vec(),
+            content_type: b"text/plain".to_vec(),
+            user_metadata: vec![(b"k".to_vec(), b"v".to_vec())],
+            records: vec![MetaRecordRef {
+                record_id: *first[0].record_id.as_bytes(),
+                locator: first[0].locator,
+            }],
+        };
+        let mtlvs = [profile_context(), object_meta_tlv(meta.encode().unwrap())];
+        let commit = block_on(st.write_records(
+            &sc,
+            batch(&[record(1, OWNER.security_domain_id, &[], &mtlvs)]),
+        ))
+        .unwrap();
+        // the commit record shares the data record's lane and segment
+        assert_eq!(commit[0].locator.segment_id, first[0].locator.segment_id);
+        // a second data record with no commit record: never listed
+        block_on(st.write_records(
+            &sc,
+            batch(&[record(2, OWNER.security_domain_id, &data, &tlvs)]),
+        ))
+        .unwrap();
+        drop(st);
+        let reopened = store(&pool);
+        let found = reopened.scan_object_meta_blocking(&sc).unwrap();
+        assert_eq!(found, vec![meta]);
+    }
+}

@@ -103,6 +103,38 @@ pub(crate) struct BenchAck {
     cleared: tokio::sync::Notify,
     published: AtomicU64,
     lost: AtomicU64,
+    /// BENCH ARM (A) ONLY: an early-answered PUT first writes its OBJECT_META record ([`object_meta_gate`]).
+    #[cfg(feature = "bench-object-meta")]
+    object_meta: std::sync::atomic::AtomicBool,
+}
+
+/// BENCH ARM (A) ONLY (small-put-parity.md option (A) = F2): the start's second gate. `object_meta` (the config key
+/// [`crate::config::BENCH_OBJECT_META_KEY`]) needs an active ceiling (`ack`, from [`gate`], so the marker too); with
+/// it, one WARN line, and every early-answered PUT writes its OBJECT_META record before its answer.
+///
+/// # Errors
+/// The key without an active ceiling: the start is refused (exit 78).
+#[cfg(feature = "bench-object-meta")]
+pub(crate) fn object_meta_gate(
+    ack: Option<Arc<BenchAck>>,
+    object_meta: bool,
+) -> Result<Option<Arc<BenchAck>>, String> {
+    match (ack, object_meta) {
+        (ack, false) => Ok(ack),
+        (None, true) => Err(format!(
+            "`{}` is set without `{}` and {MARKER_ENV}={MARKER}: refusing the start",
+            crate::config::BENCH_OBJECT_META_KEY,
+            crate::config::BENCH_ACK_KEY
+        )),
+        (Some(ack), true) => {
+            ack.object_meta.store(true, Ordering::Relaxed);
+            tracing::warn!(
+                "BENCH ARM (A): each early-answered PUT writes its OBJECT_META record (metadata + commit mark) \
+                 before its answer; the index is published in the background; recovery replay is not built"
+            );
+            Ok(Some(ack))
+        }
+    }
 }
 
 /// One background publication's place in its key's order.
@@ -190,6 +222,12 @@ impl BenchAck {
             self.published.load(Ordering::Relaxed),
             self.lost.load(Ordering::Relaxed),
         )
+    }
+
+    /// BENCH ARM (A) ONLY: whether the start passed [`object_meta_gate`] with the key set.
+    #[cfg(feature = "bench-object-meta")]
+    pub(crate) fn object_meta(&self) -> bool {
+        self.object_meta.load(Ordering::Relaxed)
     }
 
     /// Blocks until `ready` holds over the state, at most `bound`; whether it held.

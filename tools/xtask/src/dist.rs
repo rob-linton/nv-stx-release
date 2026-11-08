@@ -1739,6 +1739,49 @@ mod tests {
         assert!(f.ok(), "{f:?}");
     }
 
+    /// Option (A)'s bench arm (XO, 8 November 2026): `bench-object-meta` is declared on storage, object-io, the
+    /// format crate and CP-014; no dist build of storage reaches it from its roots, and the artifact audit refuses it
+    /// by name (DENY), while the same build without it passes (the PRESERVE half above).
+    #[test]
+    fn the_object_meta_arm_is_in_no_dist_build_and_refused_in_every_artifact() {
+        const ARM: &str = "bench-object-meta";
+        let ws = Workspace::load(&crate::root()).expect("workspace loads (harness)");
+        for p in [
+            "nv-stx-storage",
+            "nv-stx-object-io",
+            "nv-stx-format",
+            "nv-stx-cp-014-xfs-store",
+        ] {
+            let pkg = ws.pkgs.get(p).expect("a workspace package");
+            assert!(pkg.features.contains_key(ARM), "harness: {p} declares it");
+        }
+        let pkg = ws.pkgs.get("nv-stx-storage").expect("storage");
+        let builds = build_matrix(pkg);
+        assert!(!builds.is_empty(), "harness: dist builds storage");
+        for b in &builds {
+            let mut roots: Vec<&str> = b.features.iter().map(String::as_str).collect();
+            if !b.no_default_features {
+                roots.push("default");
+            }
+            for root in roots {
+                assert!(
+                    !crate::layers::feature_closure(pkg, root).contains(ARM),
+                    "`{root}` reaches {ARM}"
+                );
+            }
+        }
+        assert!(forbidden_feature(ARM));
+        let mut f = Findings::default();
+        audit_graph(
+            "nv-stx-storage",
+            "card",
+            &[n("nv-stx-storage", &["generic", "bed-config-source", ARM])],
+            &layers(),
+            &mut f,
+        );
+        assert!(f.has(&format!("nv-stx-storage/{ARM}")), "{f:?}");
+    }
+
     #[test]
     fn ct_ws_07_core_only_closure_and_positive_control() {
         let mut f = Findings::default();
