@@ -1677,6 +1677,31 @@ impl PackageHost {
         }
     }
 
+    /// Forgets the settled sessions a restart would not restore: failed, aborted and expired ones, and verified ones
+    /// past their expiry. Their idempotency keys and upload directories go with them, as `DELETE` does; a staged tree
+    /// stays, and nothing is journalled, because the start-up fold drops them already. Open, completing and live
+    /// verified sessions are never touched.
+    fn forget_settled(&self, inner: &mut Inner) {
+        let now = self.now_ms();
+        let gone: Vec<String> = inner
+            .sessions
+            .iter()
+            .filter(|(_, u)| match u.state {
+                UploadState::Failed | UploadState::Aborted | UploadState::Expired => true,
+                UploadState::Verified => now >= u.expires_ms,
+                UploadState::Open | UploadState::Completing => false,
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in gone {
+            if let Some(u) = inner.sessions.remove(&id) {
+                inner.keys.remove(&u.key);
+            }
+            let _ = fs::remove_dir_all(self.dir_of(&id));
+            tracing::info!(f.upload_id = %id, "settled package upload forgotten at the session bound");
+        }
+    }
+
     fn view(&self, id: &str, u: &Upload) -> Option<UploadSession> {
         // ruling R2: a verified session of a development-verified artifact outside its epoch is shown failed with
         // DEP_DEV_ONLY_ARTIFACT (derived at every read, never journalled)
@@ -1790,6 +1815,10 @@ impl PackageHost {
                 None => refuse(Refusal::problem(err::ERR_IDEMPOTENCY_KEY_REUSED)),
             };
         }
+        // at the session bound, first forget what a restart would forget, so settled sessions give their slots back
+        if inner.sessions.len() >= MAX_SESSIONS {
+            self.forget_settled(&mut inner);
+        }
         let reserved: u64 = inner
             .sessions
             .values()
@@ -1797,9 +1826,10 @@ impl PackageHost {
             .map(|u| u.reservation.total_size)
             .sum();
         // `after_change`, not `no`: the refusal clears after a change. The byte sum frees when an open session
-        // completes, aborts or expires. The session count frees only on DELETE of a settled session, or at restart for
-        // a failed or expired one. So the answer is ERR_RESERVE_EXHAUSTED. A reservation larger than the whole budget
-        // (above) can never fit and stays ERR_LIMIT_EXCEEDED (SEAM-17 owner ruling, nv-stx3, 8 Nov 2026)
+        // completes, aborts or expires. The session count frees when a session settles and is forgotten (above), and a
+        // live verified one frees at its expiry or DELETE. So the answer is ERR_RESERVE_EXHAUSTED. A reservation
+        // larger than the whole budget (above) can never fit and stays ERR_LIMIT_EXCEEDED (SEAM-17 owner ruling,
+        // nv-stx3, 8 Nov 2026)
         if inner.sessions.len() >= MAX_SESSIONS
             || reserved.saturating_add(r.total_size) > self.staging_budget.get()
         {
