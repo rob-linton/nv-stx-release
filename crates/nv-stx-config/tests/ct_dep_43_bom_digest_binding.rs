@@ -90,6 +90,45 @@ fn ct_dep_43_r3_is_bound_by_its_own_digest_with_the_dmi_part_number() {
     ));
 }
 
+/// `bom-digest.py --check` on the committed r4 record (the independent oracle; run 8 November 2026, `bom_digest ok
+/// e2ff7d9a…4969`).
+const R4_DIGEST: &str = "e2ff7d9ac9712565179b6fcb7c479a41576586932ac099974244200ba6b94969";
+
+/// r4 (WP-M0-05 tasks 2 and 3) is r3 with `third_party` (the pins row) and `debugger` filled. Neither field is a
+/// preflight dimension, so r4 loads bound to its own digest with exactly r3's facts; the two never stand in for each
+/// other (DENY: each loaded under the other's digest is a reference mismatch).
+#[test]
+fn ct_dep_43_r4_adds_pins_and_debugger_without_changing_the_preflight_facts() {
+    let read = |rev: &str| {
+        std::fs::read_to_string(format!(
+            "{}/../../evidence/bom/bf3-b3220-fsp01-dev-{rev}/bom.json.raw",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .unwrap_or_else(|e| {
+            panic!("harness: the committed fsp01 BOM {rev} is unreadable (NO DATA): {e}")
+        })
+    };
+    let (t3, t4) = (read("r3"), read("r4"));
+    let v: Value = serde_json::from_str(&t4).unwrap();
+    assert_eq!(digest_of(&v).unwrap(), R4_DIGEST);
+    assert_eq!(v["bom_digest"], json!(R4_DIGEST));
+    assert!(v["third_party"].as_array().is_some_and(|a| a.len() == 11));
+    assert_eq!(
+        v["debugger"]["build_id"],
+        json!("18bebb75e5c3c5c43d25615d2fbdfa1642fe2d00")
+    );
+    let r4 = load_bound(&t4, R4_DIGEST).unwrap();
+    assert_eq!(r4, load_bound(&t3, R3_DIGEST).unwrap());
+    assert!(matches!(
+        load_bound(&t4, R3_DIGEST),
+        Err(BoundBomError::ReferenceMismatch { .. })
+    ));
+    assert!(matches!(
+        load_bound(&t3, R4_DIGEST),
+        Err(BoundBomError::ReferenceMismatch { .. })
+    ));
+}
+
 #[test]
 fn ct_dep_43_bound_bom_refusals() {
     let text = r2_text();
