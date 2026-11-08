@@ -450,7 +450,8 @@ fn console_devices_list_reaches_the_real_console_pinned_by_its_anchor() {
     assert_eq!(e["size"], nvx.len());
     for s in e["steps"].as_array().unwrap() {
         let n = s["step"].as_u64().unwrap();
-        if (5..=8).contains(&n) {
+        // 5-8 need the card's facts; 12-13 a trust policy the PDK console does not hold: the card decides them
+        if (5..=8).contains(&n) || n == 12 || n == 13 {
             assert_eq!(
                 (&s["result"], &s["decided_on"]),
                 (&"not_evaluated".into(), &"card".into())

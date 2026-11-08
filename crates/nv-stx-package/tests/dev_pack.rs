@@ -418,7 +418,9 @@ fn the_precheck_leaves_steps_5_to_8_to_the_card_and_verify_stream_still_refuses(
     };
     let card = verify_slice(&nvx, &dev(&x86, digest)).unwrap_err();
     assert_eq!(code(card), DepCode::TargetMismatch);
-    // the console: no target facts, so the same artifact passes with 5-8 not evaluated (never a pass)
+    // the console: no target facts, so the same artifact passes with 5-8 not evaluated (never a pass); with no trust
+    // policy the revocation and anti-rollback checks (12, 13) never ran either, so they are not evaluated too (the XO's
+    // M2 of #1379: never a pass for an unrun step)
     let pc = verify_target_independent(
         nvx.as_slice(),
         &precheck(digest, development(), nvx.len()),
@@ -429,7 +431,7 @@ fn the_precheck_leaves_steps_5_to_8_to_the_card_and_verify_stream_still_refuses(
     assert_eq!(pc.signature_status, SignatureStatus::NotRequiredDevelopment);
     let want: Vec<(u8, StepResult)> = (2..=14)
         .map(|n| {
-            if (5..=8).contains(&n) {
+            if (5..=8).contains(&n) || n == 12 || n == 13 {
                 (n, StepResult::NotEvaluated)
             } else {
                 (n, StepResult::Pass)

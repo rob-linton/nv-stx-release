@@ -872,7 +872,8 @@ pub struct Precheck {
 
 /// Runs SEAM-19 §3.15 steps 2, 3, 4 and 9-14 (container, manifest, digest and build binding, source rules, signature,
 /// provenance, revocation, freshness, anti-rollback, development-only) over at most `policy.max_bytes` bytes, and
-/// records steps 5-8 as [`StepResult::NotEvaluated`]. The order and codes of the steps it runs are
+/// records steps 5-8 as [`StepResult::NotEvaluated`], and steps 12-13 too when `policy.trust` is `None` (their checks
+/// read the trust policy, so without one they never ran). The order and codes of the steps it runs are
 /// [`verify_stream`]'s, which is unchanged.
 ///
 /// # Errors
@@ -912,9 +913,15 @@ pub fn verify_target_independent<R: Read>(
         ceilings: None,
     };
     let v = evaluate(s, &p, false)?;
+    // with no trust policy the revocation, freshness (12) and anti-rollback (13) checks never ran: never a pass
+    let unrun: &[u8] = if policy.trust.is_none() {
+        &[12, 13]
+    } else {
+        &[]
+    };
     let steps = (2..=14)
         .map(|n| {
-            if TARGET_STEPS.contains(&n) {
+            if TARGET_STEPS.contains(&n) || unrun.contains(&n) {
                 (n, StepResult::NotEvaluated)
             } else {
                 (n, StepResult::Pass)
