@@ -103,6 +103,8 @@ pub(crate) struct BenchAck {
     cleared: tokio::sync::Notify,
     published: AtomicU64,
     lost: AtomicU64,
+    /// Eligible PUTs that found no early place and took the normal path (review M1).
+    fallbacks: AtomicU64,
     /// BENCH ARM (A) ONLY ([`object_meta_gate`]): 0 off; 1 the 2-sync form (an early-answered PUT writes a separate
     /// OBJECT_META record after its data); 2 the 1-sync form (an eligible one-record PUT holds its record and writes it
     /// with its OBJECT_META after the verdict, one fdatasync).
@@ -235,6 +237,27 @@ impl BenchAck {
             self.published.load(Ordering::Relaxed),
             self.lost.load(Ordering::Relaxed),
         )
+    }
+
+    /// Review M1: an eligible PUT found no early place ([`MAX_PENDING`] reached) and took the normal path.
+    pub(crate) fn fell_back(&self) {
+        let n = self
+            .fallbacks
+            .fetch_add(1, Ordering::Relaxed)
+            .saturating_add(1);
+        if n % 100 == 1 {
+            self.log_counts();
+        }
+    }
+
+    /// One INFO line with the cumulative counts (published early, lost, fallen back to the normal path).
+    pub(crate) fn log_counts(&self) {
+        tracing::info!(
+            published = self.published.load(Ordering::Relaxed),
+            lost = self.lost.load(Ordering::Relaxed),
+            fallbacks = self.fallbacks.load(Ordering::Relaxed),
+            "BENCH CEILING counts"
+        );
     }
 
     /// BENCH ARM (A) ONLY: whether the start passed [`object_meta_gate`] with the key set.
@@ -533,8 +556,17 @@ impl BenchPut {
                 pending.ack.wait_turn(&pending.ticket);
                 match publish_job(&*publisher, &rt, &job) {
                     Ok(()) => {
-                        pending.ack.published.fetch_add(1, Ordering::Relaxed);
+                        let n = pending
+                            .ack
+                            .published
+                            .fetch_add(1, Ordering::Relaxed)
+                            .saturating_add(1);
                         tracing::debug!("BENCH CEILING: a background publication committed");
+                        // review M1: the cumulative counts every 100 publications, so a run reads its early-acked
+                        // and fallen-back shares from the last line (a rotated log keeps its tail)
+                        if n.is_multiple_of(100) {
+                            pending.ack.log_counts();
+                        }
                     }
                     Err(e) => {
                         let lost = pending
