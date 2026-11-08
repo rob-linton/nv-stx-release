@@ -11,14 +11,16 @@
 //! RecordDirectory entries and the payload records stay for reclamation (CP-017, not yet built). The commit carries a
 //! `PublicationMarker` under the DELETE's own `CommitId`, the only reconcile identity a CP-019 write commit has
 //! (SEAM-03 §3.7a, INV-MD-60): `Committed` there means "this DELETE committed". The `object.version-deleted` outbox
-//! event is not written yet.
+//! event ([`super::removed_event`]) is written only when the caller names its ID (a node running a built-in index).
 //!
 //! S4.6 slice 2: the bucket's versioning is the bound version-lifecycle provider's to decide
 //! ([`super::versioning::delete_disposition`]). With none bound only an unversioned bucket is served (Enabled or
 //! Suspended: `ERR_FEATURE_NOT_INSTALLED`, S3 501). A provider's `Marker` disposition never removes a row: the DELETE
 //! writes a delete-marker version (ObjectVersion `0x11`, order `0x19` of kind DeleteMarker, release `0x81`) and makes it
 //! the head's current. With a provider bound the DELETE also locks the key's bucket PolicyStripe, so a versioning
-//! change that commits after this transaction's snapshot conflicts it and the loop decides again.
+//! change that commits after this transaction's snapshot conflicts it and the loop decides again. With a built-in
+//! index (the caller names `removed_event_id`) a marker commits an `object.delete-marker` event naming the version it
+//! hid, with [`super::removed_event::Removed`]'s payload, so the index consumer drops that version's entries.
 
 use nv_stx_errors::{NvStxError, err, io, md};
 use nv_stx_metadata::authority::{
@@ -39,6 +41,7 @@ use nv_stx_types::name::ObjectKey;
 use super::digest::{PIPELINE_DIGEST_ALG, pipeline_digest};
 use super::gc_handoff::{self, Handoff};
 use super::publication::{PUBLISH_CONFLICT_RETRIES, RECORD_FORMAT_VERSION, fenced_bucket, sha256};
+use super::removed_event;
 use super::versioning::{DeleteDisposition, PublicVersion, VersionPolicy, delete_disposition};
 
 const ORIGIN: &str = "nv-stx-object-io/pipeline.delete";
@@ -59,6 +62,10 @@ pub struct DeleteRequest<'a> {
     /// (WP-D0-13 task 6) The ID of the `gc.handoff` outbox event the DELETE commits with (SEAM-02 0x0022),
     /// kernel-minted by the caller.
     pub handoff_event_id: OutboxEventId,
+    /// (S4.2 (h) follow-up) The ID of the `object.version-deleted` outbox event the DELETE commits with
+    /// ([`super::removed_event`], for the built-in index consumer), kernel-minted by the caller; `None` (a node with no
+    /// built-in index) writes no such event.
+    pub removed_event_id: Option<OutboxEventId>,
     /// When the DELETE runs (the event's advisory time; informational, never a decision, SEAM-06 INV-LK-31).
     pub now_ns: i64,
     /// S4.6 slice 2: the bound version-lifecycle provider; `None` when none is bound (only an unversioned bucket is
@@ -191,6 +198,7 @@ async fn attempt<T: GuardedTxn + Send>(
     })?;
     // WP-D0-13 task 6 (XO ruling, 7 November 2026): the durable handoff of the removed version commits with the
     // DELETE, carrying its root (the version row is gone afterwards); its partition head is locked last (OD-MD-06)
+    let mut events = Vec::with_capacity(2);
     if let Some(root) = &version.record.manifest_root {
         let h = Handoff::Deleted {
             bucket: req.bucket,
@@ -200,7 +208,25 @@ async fn attempt<T: GuardedTxn + Send>(
         };
         let ev = gc_handoff::draft(req.ctx, req.handoff_event_id, req.commit_id, req.now_ns, &h)
             .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
-        txn.emit(ev).await?;
+        events.push(ev);
+    }
+    // S4.2 (h) follow-up: with a built-in index, the removed version's content type and length commit with the DELETE
+    // (the version row is gone afterwards), so the index consumer removes its entries; the same partition as the
+    // handoff, so one head read for both
+    if let Some(id) = req.removed_event_id {
+        let r = removed_event::Removed {
+            bucket: req.bucket,
+            key: req.key.clone(),
+            generation: req.generation,
+            length: version.record.logical_length,
+            content_type: version.record.content_type.clone(),
+        };
+        let ev = removed_event::draft(req.ctx, id, req.commit_id, req.now_ns, &r)
+            .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
+        events.push(ev);
+    }
+    if !events.is_empty() {
+        txn.emit_all(events).await?;
     }
     // the head was read for update, so a concurrent PUT conflicts this commit and the loop re-evaluates both checks
     Ok((version.record.manifest_root, None))
@@ -349,6 +375,7 @@ async fn write_marker<T: GuardedTxn + Send>(
         payload_inline: false,
     };
     txn.put_if_revision::<ObjectHead>(head_key, &next, Some(head.revision))?;
+    let mut events = Vec::with_capacity(2);
     // a null marker takes the key's null version out of the head: its durable handoff commits with the DELETE, and
     // CP-017 rechecks it against the head before removing anything (reclaim's `out_of_head`)
     let prior_null = &head.record.null_version;
@@ -364,7 +391,35 @@ async fn write_marker<T: GuardedTxn + Send>(
         };
         let ev = gc_handoff::draft(req.ctx, req.handoff_event_id, req.commit_id, req.now_ns, &h)
             .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
-        txn.emit(ev).await?;
+        events.push(ev);
+    }
+    // S4.6 slice 2 (XO, with nv-stx5's index consumer): with a built-in index, the version the marker hides (the
+    // head's current, checked to be the token's) leaves the head in this commit; its `object.delete-marker` event, in
+    // `object.version-deleted`'s payload, commits with the marker, so the key is no longer a search hit. Its content
+    // type is the version's own, read here only when an index runs (the head is locked, the version row immutable)
+    if let Some(id) = req.removed_event_id {
+        let hidden = txn
+            .get::<ObjectVersion>(&ObjectVersionKey {
+                bucket: req.bucket,
+                key: req.key.clone(),
+                generation: req.generation,
+            })
+            .await?
+            .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
+        let r = removed_event::Removed {
+            bucket: req.bucket,
+            key: req.key.clone(),
+            generation: req.generation,
+            length: hidden.record.logical_length,
+            content_type: hidden.record.content_type.clone(),
+        };
+        let mut ev = removed_event::draft(req.ctx, id, req.commit_id, req.now_ns, &r)
+            .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
+        ev.class = nv_stx_metadata::outbox::EventClass::ObjectDeleteMarker;
+        events.push(ev);
+    }
+    if !events.is_empty() {
+        txn.emit_all(events).await?;
     }
     Ok(WrittenMarker {
         generation,

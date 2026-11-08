@@ -55,12 +55,25 @@ fn delete(md: &Mem, ctx: &RequestContext, g: u8) -> Result<DeleteOutcome, NvStxE
     delete_with(md, ctx, g, None, None)
 }
 
+/// [`delete`] with `versioning` bound and `marker` as the marker generation's byte.
 fn delete_with(
     md: &Mem,
     ctx: &RequestContext,
     g: u8,
     versioning: Option<&dyn VersionPolicy>,
     marker: Option<u8>,
+) -> Result<DeleteOutcome, NvStxError> {
+    delete_full(md, ctx, g, versioning, marker, None)
+}
+
+/// [`delete_with`], also naming `removed` as its removal event's ID (a node with a built-in index).
+fn delete_full(
+    md: &Mem,
+    ctx: &RequestContext,
+    g: u8,
+    versioning: Option<&dyn VersionPolicy>,
+    marker: Option<u8>,
+    removed: Option<OutboxEventId>,
 ) -> Result<DeleteOutcome, NvStxError> {
     let key = ObjectKey::from_wire_bytes(KEY).unwrap();
     block_on(delete_current(
@@ -72,6 +85,7 @@ fn delete_with(
             generation: generation(g),
             commit_id: CommitId::from_bytes([0xD0; 16]).unwrap(),
             handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x26; 16]).unwrap(),
+            removed_event_id: removed,
             now_ns: 1_762_000_000_000_000_000,
             versioning,
             marker_generation: marker.map(generation),
@@ -109,6 +123,78 @@ fn seed_stripes(md: &Mem, ctx: &RequestContext, generation: u64) {
         .unwrap();
         md.0.lock().unwrap().rows.insert(key, (body, 1));
     }
+}
+
+/// Every outbox event of `class` as (partition, commit order, payload bytes), read back through SEAM-03's outbox
+/// codec.
+fn events_of(
+    md: &Mem,
+    ctx: &RequestContext,
+    class: nv_stx_metadata::outbox::EventClass,
+) -> Vec<(u16, u64, Vec<u8>)> {
+    use nv_stx_metadata::records::outbox::{OutboxEvent, event_type};
+    let scope = MetadataScope::from_verified(ctx, ScopePurpose::ObjectIo).unwrap();
+    let s = md.0.lock().unwrap();
+    let mut out = Vec::new();
+    for p in 0..nv_stx_metadata::authority::OUTBOX_PARTITIONS {
+        let r = nv_stx_metadata::authority::outbox_after_range(&scope, p, 0).unwrap();
+        for (k, (b, _)) in s.rows.range(r.start..r.end) {
+            let ev = OutboxEvent::decode_body(b, OutboxEvent::SCHEMA_VERSION).unwrap();
+            if ev.r#type == event_type(class) {
+                let order = u64::from_be_bytes(k[k.len() - 24..k.len() - 16].try_into().unwrap());
+                out.push((p, order, ev.data));
+            }
+        }
+    }
+    out
+}
+
+/// S4.2 (h) follow-up: a DELETE that names an `object.version-deleted` event ID commits that event with the DELETE,
+/// right after its `gc.handoff` in the object's partition, naming the removed version's generation, logical length and
+/// content type (its version row is gone afterwards). DENY half: a DELETE that names none writes no such event (a node
+/// without a built-in index pays nothing).
+#[test]
+fn s42h_a_delete_naming_the_event_commits_the_removed_versions_index_values() {
+    use crate::pipeline::removed_event::Removed;
+    use nv_stx_metadata::outbox::EventClass;
+    let ctx = context();
+    let key = ObjectKey::from_wire_bytes(KEY).unwrap();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    put(&md, &ctx, GEN_A, 0x41);
+    let v = read::<ObjectVersion>(&md, &ctx, &version_key(GEN_A))
+        .unwrap()
+        .record;
+    let id = OutboxEventId::from_bytes([0x27; 16]).unwrap();
+    delete_full(&md, &ctx, GEN_A, None, None, Some(id)).unwrap();
+    let handoff = events_of(&md, &ctx, EventClass::GcHandoff);
+    let removed = events_of(&md, &ctx, EventClass::ObjectVersionDeleted);
+    assert_eq!(handoff.len(), 1);
+    assert_eq!(removed.len(), 1);
+    let (p, order, data) = &removed[0];
+    assert_eq!(
+        (*p, *order),
+        (handoff[0].0, handoff[0].1 + 1),
+        "the handoff's partition, the next order"
+    );
+    assert_eq!(
+        Removed::decode(data).unwrap(),
+        Removed {
+            bucket: bucket_ctx().bucket,
+            key,
+            generation: generation(GEN_A),
+            length: v.logical_length,
+            content_type: v.content_type,
+        }
+    );
+
+    // DENY: no ID, no event (the handoff alone)
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    put(&md, &ctx, GEN_A, 0x41);
+    delete(&md, &ctx, GEN_A).unwrap();
+    assert_eq!(events_of(&md, &ctx, EventClass::GcHandoff).len(), 1);
+    assert!(events_of(&md, &ctx, EventClass::ObjectVersionDeleted).is_empty());
 }
 
 fn version_key(g: u8) -> ObjectVersionKey {
@@ -306,6 +392,63 @@ fn a_suspended_delete_writes_a_null_marker_and_hands_over_only_the_old_null() {
     ));
     assert!(read::<ObjectVersion>(&md, &ctx, &version_key(GEN_B)).is_some());
     assert!(read::<ObjectVersion>(&md, &ctx, &version_key(GEN_A)).is_some());
+}
+
+/// S4.6 slice 2 with a built-in index (XO, after nv-stx5's index consumer): a marker commits an `object.delete-marker`
+/// event naming the version it hid, in `object.version-deleted`'s payload (its generation, logical length and content
+/// type), in the same transaction, so the key stops being a search hit. Enabled: the event alone. Suspended: right after
+/// the old null's `gc.handoff`, in its partition. DENY half: a marker DELETE that names no event ID writes none, and
+/// no marker ever writes `object.version-deleted` (nothing was removed).
+#[test]
+fn a_marker_with_an_index_commits_the_hidden_versions_delete_marker_event() {
+    use crate::pipeline::removed_event::Removed;
+    use nv_stx_metadata::outbox::EventClass;
+    let p = Aws { attachment: false };
+    let ctx = context();
+    let key = ObjectKey::from_wire_bytes(KEY).unwrap();
+    let id = OutboxEventId::from_bytes([0x27; 16]).unwrap();
+    let hidden = |md: &Mem, g: u8| {
+        let v = read::<ObjectVersion>(md, &ctx, &version_key(g))
+            .unwrap()
+            .record;
+        Removed {
+            bucket: bucket_ctx().bucket,
+            key: key.clone(),
+            generation: generation(g),
+            length: v.logical_length,
+            content_type: v.content_type,
+        }
+    };
+    // Enabled
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    put(&md, &ctx, GEN_A, 0x41);
+    seed_bucket(&md, &ctx, Versioning::Enabled);
+    let want = hidden(&md, GEN_A);
+    delete_full(&md, &ctx, GEN_A, Some(&p), Some(MARKER), Some(id)).unwrap();
+    let ev = events_of(&md, &ctx, EventClass::ObjectDeleteMarker);
+    assert_eq!(ev.len(), 1);
+    assert_eq!(Removed::decode(&ev[0].2), Some(want));
+    assert!(events_of(&md, &ctx, EventClass::ObjectVersionDeleted).is_empty());
+    // Suspended: the old null's handoff, then the marker's event in the same partition
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    put(&md, &ctx, GEN_A, 0x41);
+    seed_bucket(&md, &ctx, Versioning::Suspended);
+    let want = hidden(&md, GEN_A);
+    delete_full(&md, &ctx, GEN_A, Some(&p), Some(MARKER), Some(id)).unwrap();
+    let handoff = events_of(&md, &ctx, EventClass::GcHandoff);
+    let ev = events_of(&md, &ctx, EventClass::ObjectDeleteMarker);
+    assert_eq!((handoff.len(), ev.len()), (1, 1));
+    assert_eq!((ev[0].0, ev[0].1), (handoff[0].0, handoff[0].1 + 1));
+    assert_eq!(Removed::decode(&ev[0].2), Some(want));
+    // DENY: no event ID, no event (a node without a built-in index)
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    put(&md, &ctx, GEN_A, 0x41);
+    seed_bucket(&md, &ctx, Versioning::Enabled);
+    delete_with(&md, &ctx, GEN_A, Some(&p), Some(MARKER)).unwrap();
+    assert!(events_of(&md, &ctx, EventClass::ObjectDeleteMarker).is_empty());
 }
 
 /// DENY (the F5 race): a versioning change that committed after the DELETE's snapshot (its stripes newer than the

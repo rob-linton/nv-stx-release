@@ -794,6 +794,51 @@ fn pilot_the_bed_build_takes_the_inline_threshold() {
     assert_eq!(refused(v).rule(), "DEP_CONFIG_INVALID");
 }
 
+/// S4.2 slice (d): a `bed-config-source` build takes `namespace_profiles.content_type_index`; absent is off (no path
+/// changes). DENY: a value that is not a boolean is refused (exit 78), never read as off.
+#[cfg(feature = "bed-config-source")]
+#[test]
+fn s42d_the_bed_build_takes_the_content_type_index_switch() {
+    assert!(
+        !parse_t(&file(values("ct-index-absent"), ROLE))
+            .expect("valid")
+            .content_type_index,
+        "absent: off"
+    );
+    for on in [true, false] {
+        let mut v = values("ct-index");
+        v["namespace_profiles"] = json!({ "content_type_index": on });
+        assert_eq!(
+            parse_t(&file(v, ROLE)).expect("valid").content_type_index,
+            on
+        );
+    }
+    let mut v = values("ct-index-bad");
+    v["namespace_profiles"] = json!({"content_type_index": "yes"});
+    assert!(parse_t(&file(v, ROLE)).is_err(), "a string is refused");
+}
+
+/// S4.2 (h): `namespace_profiles.size_index` beside `content_type_index`, each on its own; absent is off. DENY: a value
+/// that is not a boolean is refused (exit 78), never read as off.
+#[cfg(feature = "bed-config-source")]
+#[test]
+fn s42h_the_bed_build_takes_the_size_index_switch() {
+    let absent = parse_t(&file(values("size-index-absent"), ROLE)).expect("valid");
+    assert!(
+        !absent.size_index && !absent.content_type_index,
+        "absent: off"
+    );
+    for (ct, size) in [(false, true), (true, true), (true, false)] {
+        let mut v = values("size-index");
+        v["namespace_profiles"] = json!({ "content_type_index": ct, "size_index": size });
+        let got = parse_t(&file(v, ROLE)).expect("valid");
+        assert_eq!((got.content_type_index, got.size_index), (ct, size));
+    }
+    let mut v = values("size-index-bad");
+    v["namespace_profiles"] = json!({"size_index": 1});
+    assert!(parse_t(&file(v, ROLE)).is_err(), "a number is refused");
+}
+
 /// D36 lane fan-out (PILOT, XO 7 November 2026): a `bed-config-source` build takes
 /// `[metadata] bed_small_record_lanes`, 1 to 8; absent is CP-014's default, 4 (XO ruling, D36). DENY: 0 and 9 are
 /// refused (exit 78), never clamped.

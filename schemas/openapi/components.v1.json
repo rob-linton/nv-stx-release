@@ -95,12 +95,31 @@
           "bucket": { "type": "string", "minLength": 3, "maxLength": 63 },
           "key_prefix": { "type": "string", "maxLength": 1024 },
           "page_size": { "type": "integer", "minimum": 1, "maximum": 1000 },
-          "cursor": { "type": "string", "pattern": "^([0-9a-f]{2}){1,4096}$" }
+          "cursor": { "type": "string", "pattern": "^([0-9a-f]{2}){1,4096}$" },
+          "content_type": { "type": "string", "minLength": 1, "maxLength": 1024, "description": "S4.2 (d): only objects of exactly this content type, through the bucket's built-in content_type index; refused 503 MD_INDEX_NOT_READY unless that index is Ready" },
+          "want_count": { "type": "boolean", "description": "S4.2 f: the page carries the count of the hits the caller may read, from its start" },
+          "facets": {
+            "type": "array",
+            "description": "S4.2 f: facet fields, each named once; v1 serves content_type only (any other is ERR_FEATURE_DISABLED)",
+            "maxItems": 4,
+            "uniqueItems": true,
+            "items": { "type": "string", "minLength": 1, "maxLength": 64 }
+          },
+          "size": {
+            "type": "object",
+            "additionalProperties": false,
+            "minProperties": 1,
+            "description": "S4.2 (h): only objects whose size in bytes is in [min, max] (inclusive; min <= max), through the bucket's built-in size index, in (size, key) order; refused 503 MD_INDEX_NOT_READY unless that index is Ready; never together with content_type (ERR_FEATURE_DISABLED)",
+            "properties": {
+              "min": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$", "description": "The smallest size, inclusive; absent is 0" },
+              "max": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$", "description": "The largest size, inclusive; absent is unbounded" }
+            }
+          }
         }
       },
       "SearchPage": {
         "type": "object",
-        "description": "One page of POST /v1/search in key order: nv-stx-mgmt-api `search::SearchPageView`. A response view: clients ignore members they do not know",
+        "description": "One page of POST /v1/search in key order ((size, key) order for a size search): nv-stx-mgmt-api `search::SearchPageView`. A response view: clients ignore members they do not know",
         "required": ["hits", "next_cursor"],
         "properties": {
           "hits": {
@@ -117,7 +136,50 @@
               }
             }
           },
-          "next_cursor": { "type": ["string", "null"] }
+          "next_cursor": { "type": ["string", "null"] },
+          "watermark": {
+            "type": "object",
+            "description": "An indexed (content_type or size) page's SEAM-03 IndexWatermark: what the hits reflect",
+            "required": ["snapshot_ts", "frontier"],
+            "properties": {
+              "snapshot_ts": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" },
+              "frontier": { "type": "array", "minItems": 1, "maxItems": 256, "items": { "type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$" } }
+            }
+          },
+          "count": {
+            "type": "object",
+            "description": "S4.2 f: present exactly when the request set want_count; over the hits the caller may read (SEAM-03 INV-MD-29). exact is false when the search budget ended the scan early",
+            "required": ["value", "exact"],
+            "properties": {
+              "value": { "type": "integer", "minimum": 0 },
+              "exact": { "type": "boolean" }
+            }
+          },
+          "facets": {
+            "type": "array",
+            "description": "S4.2 f: one facet per requested field, in the request's order, over the hits the caller may read",
+            "maxItems": 4,
+            "items": {
+              "type": "object",
+              "required": ["field", "values", "exact"],
+              "properties": {
+                "field": { "type": "string" },
+                "values": {
+                  "type": "array",
+                  "maxItems": 100,
+                  "items": {
+                    "type": "object",
+                    "required": ["value", "count"],
+                    "properties": {
+                      "value": { "type": "string" },
+                      "count": { "type": "integer", "minimum": 0 }
+                    }
+                  }
+                },
+                "exact": { "type": "boolean" }
+              }
+            }
+          }
         }
       },
       "LoginResponse": {

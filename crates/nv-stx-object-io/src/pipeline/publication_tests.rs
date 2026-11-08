@@ -854,6 +854,23 @@ pub(crate) fn committed_events(
     out
 }
 
+/// S4.2 slice (d): the stored keys of family IndexEntry `0x50` (the logical family, through SEAM-03's key reader).
+pub(crate) fn index_entry_keys(md: &Mem) -> Vec<Vec<u8>> {
+    md.0.lock()
+        .unwrap()
+        .rows
+        .keys()
+        .filter(|k| {
+            nv_stx_metadata::key::read_header(k)
+                .unwrap()
+                .0
+                .record_family
+                == nv_stx_metadata::authority::FAMILY_INDEX_ENTRY
+        })
+        .cloned()
+        .collect()
+}
+
 /// WP-D1-07 task 5 slice 2 (SEAM-05 §3.28, W6): a publication that names an `object.committed` event ID writes the event
 /// in its own transaction, in the audit event's partition at the next commit order, decoding to this version; one
 /// that names none (every node without a consumer) writes none.
@@ -882,6 +899,10 @@ fn object_committed_commits_with_the_version_only_when_named() {
         committed_events(&md, &ctx),
         vec![(at.partition, at.commit_order + 1, want)]
     );
+    // S4.2 (d) T-a (the XO's async ruling): the publication writes no IndexEntry 0x50, with or without the event;
+    // the content-type index's consumer writes them after the commit
+    assert!(index_entry_keys(&none).is_empty());
+    assert!(index_entry_keys(&md).is_empty());
 }
 
 /// Resolves the current version of [`KEY`] as the X5-c3 GET does: one read snapshot, `ReadSnapshot::resolve`.

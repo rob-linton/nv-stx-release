@@ -71,6 +71,7 @@ use super::bed_authority::{ExecReads, ExecView, PilotView, carried_guard_digest}
 use super::committed_feed::{CommittedFeed, FEED_TICK};
 use super::entropy::OsEntropy;
 use super::failpoint::{self, Failpoints, W6};
+use super::index_feed::{INDEX_TICK, IndexFeed, IndexFields};
 use super::put::engine_status;
 use super::reclaim::Reclaimer;
 use super::route_put::{MdPublisher, PutArgs, PutMeters, StreamIo, route_put};
@@ -408,6 +409,9 @@ pub(crate) struct ExecHost {
     /// WP-D1-07 task 5 slice 2: the `object.committed` outbox consumer ([`ExecHost::with_committed`]). `None` (every
     /// build without a configured observer): no PUT writes the event, and nothing is delivered.
     committed: Option<Arc<CommittedFeed>>,
+    /// S4.2 slice (d), (h): the built-in indexes' outbox consumer ([`ExecHost::with_builtin_indexes`]). `None` (the
+    /// default, `namespace_profiles.content_type_index` and `size_index` off): it writes no event and no entry.
+    index: Option<Arc<IndexFeed>>,
 }
 
 impl ExecHost {
@@ -469,7 +473,26 @@ impl ExecHost {
             gate: super::put_admit::zero_plugin_gate(),
             gate_package: None,
             committed: None,
+            index: None,
         }
+    }
+
+    /// S4.2 slice (d), (h): with any built-in index of `fields` enabled, every PutObject and CompleteMultipartUpload
+    /// from here writes its `object.committed` event with its version, and a background thread writes the enabled
+    /// built-in indexes' IndexEntry rows and watermarks from it (content type, size), after the commit (the XO's async
+    /// ruling: never in the publication).
+    pub(crate) fn with_builtin_indexes(mut self, fields: IndexFields) -> Self {
+        if fields.any() {
+            let index = Arc::new(IndexFeed::new(fields));
+            spawn_index(index.clone(), self.meta.clone(), self.rt.clone());
+            self.index = Some(index);
+            tracing::info!(
+                content_type = fields.content_type,
+                size = fields.size,
+                "exec: the built-in index consumer runs"
+            );
+        }
+        self
     }
 
     /// WP-D1-07 task 5 slice 2: every PutObject from here writes its `object.committed` event with its version, and a
@@ -715,6 +738,24 @@ fn spawn_feed(feed: Arc<CommittedFeed>, meta: SharedAuthority, rt: Handle) {
         tracing::error!(
             "exec: the object.committed feed thread did not start; no event is delivered"
         );
+    }
+}
+
+/// S4.2 slice (d), (h): the built-in index consumer's thread, one pass every [`INDEX_TICK`] for the life of the
+/// process. It blocks this thread only, never a request.
+fn spawn_index(index: Arc<IndexFeed>, meta: SharedAuthority, rt: Handle) {
+    let spawned = std::thread::Builder::new()
+        .name("md-index-ct".into())
+        .spawn(move || {
+            loop {
+                std::thread::sleep(INDEX_TICK);
+                rt.block_on(index.run_once(meta.authority()));
+                // S4.2 (d): then the backfill of the buckets the consumer left Building (INV-MD-28)
+                rt.block_on(index.backfill_once(meta.authority()));
+            }
+        });
+    if spawned.is_err() {
+        tracing::error!("exec: the content_type index thread did not start; no entry is written");
     }
 }
 
@@ -1453,6 +1494,7 @@ impl SessionExec {
             Some(&self.host.failpoints),
             Some(&*self.host.sealer),
             self.host.committed.as_deref(),
+            self.host.index.as_deref(),
         );
         let args = PutArgs {
             session: &self.session,
@@ -1838,6 +1880,15 @@ impl SessionExec {
                 Err(_) => return code(RpcStatus::Internal, err::ERR_INTERNAL),
             },
         };
+        // S4.2 (h) follow-up: with a built-in index, the removed version's `object.version-deleted` event commits with
+        // the DELETE, so the index consumer removes its entries (no ID refuses the DELETE rather than leave them); a
+        // delete marker (S4.6 slice 2) writes `object.delete-marker` under the same ID for the version it hides
+        let index = self.host.index.clone();
+        let removed_event_id = match index.as_deref().map(IndexFeed::event_id) {
+            None => None,
+            Some(Some(id)) => Some(id),
+            Some(None) => return code(RpcStatus::Internal, err::ERR_INTERNAL),
+        };
         let req = DeleteRequest {
             ctx: &a.ctx,
             bucket,
@@ -1845,6 +1896,7 @@ impl SessionExec {
             generation,
             commit_id,
             handoff_event_id,
+            removed_event_id,
             now_ns: i64::try_from(unix_ns()).unwrap_or(i64::MAX),
             versioning,
             marker_generation,
@@ -1912,6 +1964,14 @@ impl SessionExec {
                 // namespace is noted so CP-017's consumer reads it
                 let cap = *a.capability.header().capability_id.as_bytes();
                 self.host.reclaim.note(&a.ctx, cap);
+                // S4.2 (h) follow-up: its object.version-deleted event committed with it, in the object's partition
+                if let Some(index) = index.as_deref() {
+                    index.committed(
+                        &a.ctx,
+                        bucket,
+                        nv_stx_object_io::pipeline::committed_event::partition_of(bucket, &key),
+                    );
+                }
                 ok_with(proto::response_envelope::Body::Completed(px::Completed {
                     outcome: Some(px::Outcome {
                         kind: Some(px::outcome::Kind::Committed(px::CommittedOutcome {
@@ -1941,6 +2001,10 @@ impl SessionExec {
                 } else {
                     engine_status(&e)
                 };
+                // an error that names a reconcile may have committed the event: the namespace is queued
+                if let Some(index) = index.as_deref() {
+                    index.publish_failed(&a.ctx, bucket, &e);
+                }
                 tracing::info!(status = status.name(), code = %e.code(), "exec: DELETE refused");
                 failure(status, &e)
             }
@@ -2046,11 +2110,16 @@ impl SessionExec {
             .collect();
         let committed_at_ns = i64::try_from(unix_ns()).unwrap_or(i64::MAX);
         // WP-D1-07 task 5: with an object.committed feed, the assembled version's event commits with it, as a PUT's
-        let committed_event_id = match self.host.committed.as_deref() {
-            Some(feed) => match feed.event_id() {
-                Some(id) => Some(id),
-                None => return code(RpcStatus::Internal, err::ERR_INTERNAL),
-            },
+        // (S4.2 (d): an enabled content-type index consumes the same event)
+        let minted = self
+            .host
+            .committed
+            .as_deref()
+            .map(CommittedFeed::event_id)
+            .or_else(|| self.host.index.as_deref().map(IndexFeed::event_id));
+        let committed_event_id = match minted {
+            Some(Some(id)) => Some(id),
+            Some(None) => return code(RpcStatus::Internal, err::ERR_INTERNAL),
             None => None,
         };
         let req = CompleteRequest {
@@ -2093,6 +2162,16 @@ impl SessionExec {
                             nv_stx_object_io::pipeline::committed_event::partition_of(bucket, &key),
                         ),
                         Err(e) => feed.publish_failed(&a.ctx, bucket, e),
+                    }
+                }
+                if let Some(index) = self.host.index.as_deref() {
+                    match &done {
+                        Ok(_) => index.committed(
+                            &a.ctx,
+                            bucket,
+                            nv_stx_object_io::pipeline::committed_event::partition_of(bucket, &key),
+                        ),
+                        Err(e) => index.publish_failed(&a.ctx, bucket, e),
                     }
                 }
                 complete_answer(done)

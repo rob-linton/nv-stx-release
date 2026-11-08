@@ -2080,8 +2080,87 @@ fn the_search_verb_parses_and_renders_its_table() {
             key_prefix: "a/".to_owned(),
             page_size: Some(5),
             cursor: Some("ab01".to_owned()),
+            content_type: None,
+            want_count: false,
+            facets: vec![],
+            size: None,
         }))
     );
+    // S4.2 (d): --content-type rides in the body
+    assert_eq!(
+        parse(&[&base[..], &["--content-type", "text/plain"]].concat()),
+        Ok(Command::Search(nv_stx_mgmt_api::search::SearchRequest {
+            tenant_id: "tn_x".to_owned(),
+            namespace_id: "ns_y".to_owned(),
+            bucket: "photos".to_owned(),
+            key_prefix: String::new(),
+            page_size: None,
+            cursor: None,
+            content_type: Some("text/plain".to_owned()),
+            want_count: false,
+            facets: vec![],
+            size: None,
+        }))
+    );
+    // S4.2 f: --count and a repeatable --facet ride in the same body
+    assert_eq!(
+        parse(
+            &[
+                &base[..],
+                &["--count", "--facet", "content_type", "--facet", "size"]
+            ]
+            .concat()
+        ),
+        Ok(Command::Search(nv_stx_mgmt_api::search::SearchRequest {
+            tenant_id: "tn_x".to_owned(),
+            namespace_id: "ns_y".to_owned(),
+            bucket: "photos".to_owned(),
+            key_prefix: String::new(),
+            page_size: None,
+            cursor: None,
+            content_type: None,
+            want_count: true,
+            facets: vec!["content_type".to_owned(), "size".to_owned()],
+            size: None,
+        }))
+    );
+    // S4.2 h: --size-min / --size-max ride in the body as the `size` filter, each bound alone or both
+    let sized = |min: Option<&str>, max: Option<&str>| {
+        Ok(Command::Search(nv_stx_mgmt_api::search::SearchRequest {
+            tenant_id: "tn_x".to_owned(),
+            namespace_id: "ns_y".to_owned(),
+            bucket: "photos".to_owned(),
+            key_prefix: String::new(),
+            page_size: None,
+            cursor: None,
+            content_type: None,
+            want_count: false,
+            facets: vec![],
+            size: Some(nv_stx_mgmt_api::search::SizeFilter {
+                min: min.map(str::to_owned),
+                max: max.map(str::to_owned),
+            }),
+        }))
+    };
+    assert_eq!(
+        parse(
+            &[
+                &base[..],
+                &["--size-min", "1048576", "--size-max", "67108864"]
+            ]
+            .concat()
+        ),
+        sized(Some("1048576"), Some("67108864"))
+    );
+    assert_eq!(
+        parse(&[&base[..], &["--size-min", "0"]].concat()),
+        sized(Some("0"), None)
+    );
+    assert_eq!(
+        parse(&[&base[..], &["--size-max", "18446744073709551615"]].concat()),
+        sized(None, Some("18446744073709551615"))
+    );
+    assert!(USAGE.contains("[--size-min <bytes>] [--size-max <bytes>]"));
     assert!(
         USAGE.contains("search --tenant <tenant_id> --namespace <namespace_id> --bucket <name>")
     );
@@ -2090,6 +2169,18 @@ fn the_search_verb_parses_and_renders_its_table() {
         &[&base[..], &["--page-size", "+5"]].concat(),
         &["trust", "show", "--bucket", "photos"],
         &["health", "show", "--prefix", "a"],
+        &["trust", "show", "--content-type", "text/plain"],
+        &["health", "show", "--count"],
+        &["config", "show", "--facet", "content_type"],
+        &[&base[..], &["--count", "--count"]].concat(),
+        &[&base[..], &["--facet"]].concat(),
+        &[&base[..], &["--size-min", "01"]].concat(),
+        &[&base[..], &["--size-max", "-1"]].concat(),
+        &[&base[..], &["--size-max", "18446744073709551616"]].concat(),
+        &[&base[..], &["--size-min", "1", "--size-min", "2"]].concat(),
+        &[&base[..], &["--size-max"]].concat(),
+        &["health", "show", "--size-min", "1"],
+        &["config", "show", "--size-max", "1"],
     ] {
         assert!(parse(bad).is_err(), "{bad:?}");
     }
@@ -2099,4 +2190,10 @@ fn the_search_verb_parses_and_renders_its_table() {
         "KEY  SIZE  ETAG  LAST-MODIFIED-MS\na/1  4000  \"e1\"  5\n"
     );
     assert!(search_table(b"{}").is_none());
+    let counted = br#"{"hits":[],"next_cursor":null,"count":{"value":3,"exact":false},"facets":[{"field":"content_type","values":[{"value":"image/jpeg","count":2},{"value":"text/plain","count":1}],"exact":true}]}"#;
+    assert_eq!(
+        search_table(counted).unwrap(),
+        "KEY  SIZE  ETAG  LAST-MODIFIED-MS\nCOUNT 3 (at least: the search budget ended early)\nFACET content_type\n\
+         VALUE       COUNT\nimage/jpeg  2\ntext/plain  1\n"
+    );
 }

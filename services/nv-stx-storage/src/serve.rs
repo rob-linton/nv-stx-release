@@ -529,7 +529,11 @@ async fn start_and_serve(
                 ident.audit_seal_key(),
             )
             .with_whole_digest_on(cfg.get_whole_digest_on.clone())
-            .with_inline_max(cfg.inline_max);
+            .with_inline_max(cfg.inline_max)
+            .with_builtin_indexes(crate::exec::index_feed::IndexFields {
+                content_type: cfg.content_type_index,
+                size: cfg.size_index,
+            });
             // WP-D1-07 slice 2 (bed `dev-gate` builds): put.admit through `nv-stx-plugin dev --serve`, and (task 5
             // slice 2) object.committed from the outbox, at least once. Two DevGates, so two sessions, each served on
             // its own worker: a slow or wedged observer never holds the gate's session (the XO's condition)

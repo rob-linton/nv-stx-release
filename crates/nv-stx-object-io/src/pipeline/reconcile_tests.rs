@@ -96,6 +96,7 @@ fn delete(md: &Mem, ctx: &RequestContext) -> Result<(), NvStxError> {
             generation: generation(GEN),
             commit_id: commit(DELETE_COMMIT),
             handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x26; 16]).unwrap(),
+            removed_event_id: None,
             now_ns: 1_762_000_000_000_000_000,
             versioning: None,
             marker_generation: None,
