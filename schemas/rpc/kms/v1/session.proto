@@ -1,0 +1,142 @@
+// x-nv-stx-seam: SEAM-15
+// x-nv-stx-seam-version: 1.0
+//
+// nvkms/1 session messages (SEAM-15 §3.12.4 Hello/HelloAck, §3.13 Request/Response, §3.12.3 SessionError). WP-D3-14
+// slice 1 (OD-KEY-06 / WP-M0-19 task 2 wire freeze). Field numbers are append-only and never reused; a retired number
+// goes into `reserved` (SEAM-15 §5). Response carries SEAM-20's ErrorStatus (schemas/errors/error-status.v1.proto;
+// import paths are relative to schemas/), which is authoritative over the KeyStatus code (OD-KEY-20 (a)).
+//
+// Framing (not protobuf; OD-KEY-06 (a), a separate codec from nvrpc/1): every message is one frame with a 24-byte
+// big-endian header, `magic` "NVKM", `frame_version` 1, `frame_type` u8, `flags` u16 (0x0001 END_STREAM,
+// 0x0002 SECRET_BODY; any other bit refused), `stream_id` u64, `body_len` u32, `reserved` u32 = 0, then `body_len`
+// bytes of one message below. Frame types: 0x01 Hello, 0x02 HelloAck, 0x10 Request, 0x11 Response, 0x41
+// SessionError (0x12 NOTICE, 0x13 NOTICE_ACK, 0x30/0x31 PING/PONG and 0x40 GOAWAY arrive with notice.proto).
+// Session frames use stream 0 and no flag; a Request and its Response share one odd stream and carry END_STREAM;
+// SECRET_BODY is set exactly on a Response whose LeaseGrant carries Material. `body_len` is checked from the header
+// against the negotiated max_body (64 KiB before negotiation, hard cap 256 KiB) before the body is read.
+//
+// Bodies are canonical: a body that does not re-encode to the same bytes (an unknown field, a repeated singular
+// field, fields out of order, an explicit default, a non-minimal varint) is refused. `nv-stx-kms-proto::frame` and
+// `::messages` mirror this file by hand until an `xtask codegen` generator exists; the golden frames in
+// fixtures/nvkm.v1/ (tools/fixture-ref/nvkm_ref.py) hold the two together.
+
+syntax = "proto3";
+
+package nvstx.kms.v1;
+
+import "errors/error-status.v1.proto";
+import "rpc/kms/v1/lease.proto";
+
+message ProtocolVersion {
+  uint32 major = 1;                       // 1
+  uint32 minor = 2;                       // 0
+}
+
+// SEAM-02 §3.12 profile: id [a-z0-9-]{1,63}, version 1..65535.
+message ProfileRef {
+  string id = 1;
+  uint32 version = 2;
+}
+
+// The one scope a session is bound to (§3.12.1, OD-KEY-06 (a)); every request carries it.
+message SessionScope {
+  oneof s {
+    Infrastructure infrastructure = 1;
+    NamespaceScope ns = 2;
+  }
+}
+
+message Infrastructure {}
+
+message NamespaceScope {
+  bytes tenant_id = 1;                    // 16-byte TenantId, non-zero
+  bytes namespace_id = 2;                 // 16-byte NamespaceId, non-zero
+}
+
+message Hello {
+  ProtocolVersion version = 1;
+  fixed64 required_features = 2;          // schemas/rpc/kms/features.toml; an unknown bit => REQUIRED_FEATURE_UNKNOWN
+  fixed64 optional_features = 3;          // unknown bits ignored
+  SessionScope scope = 4;                 // required
+  uint32 role = 5;                        // KmsClientRole (§3.4)
+  bytes node_id = 6;                      // 16 B
+  bytes instance_id = 7;                  // 16 B
+  uint64 instance_generation = 8;         // never 0
+  bytes admission_result = 9;             // SEAM-13 signed result, 1..4096 B
+  ProfileRef transport_profile = 10;      // what the client requires for this scope; a registered profile
+  uint32 node_mode = 11;                  // 1 production, 2 development
+  uint64 development_epoch = 12;          // 0 in production, non-zero in development
+  uint32 max_body = 13;                   // 65536..262144
+  bytes software_digest = 14;             // sha256 of the running release, 32 B; audit only
+  repeated uint32 purposes = 15;          // purposes this session will use, strictly ascending, each implemented
+  uint64 last_revocation_seq = 16;        // for catch-up after reconnect
+}
+
+// The server's view of the handshake: the canonical KeyTransportReport bytes (SEAM-15 §3.19, DM-CBE struct 0x1502,
+// schema version 2 for a new session), whose authority equals HelloAck.authority_id and whose custody equals
+// HelloAck.custody_profile.
+message TransportReport {
+  bytes report = 1;
+}
+
+message Limits {
+  uint32 max_inflight = 1;                // 1..256 (§3.24)
+  uint32 max_batch = 2;                   // IssueDekBatch count, 1..256
+  uint32 max_unwrap_batch = 3;            // UnwrapDeks/RewrapEnvelopes items, 1..64
+  uint32 max_ttl_ms = 4;                  // non-zero
+  uint32 max_body = 5;                    // 65536..262144; the session uses min(Hello.max_body, this)
+}
+
+// One revoked selection (§3.14 RevocationNotice items), also the HelloAck catch-up.
+message RevocationItem {
+  SessionScope scope = 1;                 // optional
+  repeated bytes lease_ids = 2;           // 16-byte LeaseIds, <= 1024
+  bytes key_id = 3;                       // 16-byte KeyId, or empty
+  uint64 key_version = 4;                 // 0 = every version; needs key_id
+  uint32 purpose = 5;                     // 0 = every purpose
+  bytes admission_id = 6;                 // 16-byte AdmissionId, or empty
+  uint32 reason = 7;                      // non-zero; the reason registry arrives with notice.proto
+  // At least one of scope, lease_ids, key_id, admission_id is present.
+}
+
+message HelloAck {
+  ProtocolVersion version = 1;
+  fixed64 accepted_features = 2;          // known bits only
+  bytes authority_id = 3;                 // 16-byte KeyAuthorityId
+  AuthorityStamp stamp = 4;               // required (lease.proto)
+  TransportReport transport = 5;          // required
+  ProfileRef custody_profile = 6;         // required
+  Limits limits = 7;                      // required
+  uint64 revocation_seq = 8;
+  repeated RevocationItem catch_up = 9;   // items since last_revocation_seq (<= 1024), or empty with resync = true
+  bool resync = 10;                       // client must withdraw and re-acquire everything for this scope
+  uint64 server_time_unix_ms = 11;        // informational; never used to extend a lease
+}
+
+// A unary call (§3.13). The body's field number is 16 + the method code.
+message Request {
+  uint32 method = 1;                      // §3.13 method code; slice 1 carries 0x0010 AcquireLease only
+  bytes request_id = 2;                   // 16-byte KeyRequestId; a retry repeats it
+  uint32 deadline_ms = 3;                 // relative budget, non-zero
+  bytes trace_context = 4;                // SEAM-18 §3.13 binary TraceContext v1, 32 bytes
+  SessionScope scope = 5;                 // the session's scope; a lease request names a key of this namespace
+  oneof body {
+    AcquireLease acquire_lease = 32;      // method 0x0010
+  }
+}
+
+// The answer on the request's stream, always END_STREAM. status OK => no error and the method's body; status not OK
+// => the ErrorStatus the client acts on and no body.
+message Response {
+  uint32 status = 1;                      // KeyStatus (§6)
+  nvstx.errors.v1.ErrorStatus error = 2;  // present iff status != OK, with a non-zero code
+  oneof body {
+    LeaseGrant lease_grant = 32;          // answer to 0x0010 (lease.proto)
+  }
+}
+
+// Sent before the sender closes the session (§3.12.3).
+message SessionError {
+  uint32 status = 1;                      // KeyStatus, not OK
+  string detail = 2;                      // <= 256 bytes, never secret
+}
