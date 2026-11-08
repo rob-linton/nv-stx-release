@@ -2003,6 +2003,182 @@ fn capabilities_reports_the_compiled_features() {
     assert_eq!(json(&body)["authority_scope"], "node");
 }
 
+/// A host for node `last` under `d` with a packages store (S1.7 PR-1), journalled in its own journal.
+fn host_with_packages(d: &Path, last: u8) -> Arc<ClaimHost> {
+    let packages = d.join("packages");
+    std::fs::create_dir_all(&packages).unwrap();
+    let facts = nv_stx_package::PlatformFacts {
+        deployment_profile: nv_stx_package::DeploymentProfile::GenericHost,
+        host_class: Some("generic-x86_64-nvme".to_owned()),
+        triple: "x86_64-unknown-linux-gnu".to_owned(),
+        cpu_features: Vec::new(),
+        glibc: "2.35".to_owned(),
+        kernel: "6.8".to_owned(),
+        os: "ubuntu-22.04".to_owned(),
+        bsp: String::new(),
+        doca: None,
+        card: String::new(),
+        installed_abis: std::collections::BTreeMap::new(),
+        installed_dependencies: Vec::new(),
+    };
+    let j: Arc<Mutex<dyn Journal>> = Arc::new(Mutex::new(
+        Store::open_settled(&d.join("journal"), *node(last).as_bytes()).unwrap(),
+    ));
+    let store = super::super::package::PackageHost::open(
+        &packages,
+        d.join("no-trust-policy.json"),
+        facts,
+        1_762_400_000_000,
+        Arc::clone(&j),
+    )
+    .unwrap();
+    Arc::new(
+        ClaimHost::open(j, node(last), 1_762_400_000_000)
+            .unwrap()
+            .0
+            .with_packages(Some(Arc::new(store))),
+    )
+}
+
+/// S1.6 task 4 (S4-R2, S4-R4): without a packages store the features of the store-backed rows
+/// (`discovery::row_dependency`) are `unavailable` / `dependency_unavailable` / `missing [{dependency: packages_store}]`;
+/// with one they are `implemented-unqualified`. API-B04 (owner product_admin) is `feature_not_installed` on both: the
+/// zero-plugin host installs no provider. The body decodes strictly (`FeatureStatus::check`).
+#[test]
+fn capabilities_report_unavailable_features_by_cause() {
+    use nv_stx_mgmt_api::discovery::{FeatureStatus, row_dependency};
+    let d = tmp("caps-states");
+    let bare = host(&d.0.join("bare"), 21);
+    let with_store = host_with_packages(&d.0.join("store"), 22);
+    let affected: std::collections::BTreeSet<&str> = nv_stx_mgmt_api::ROUTES
+        .iter()
+        .filter(|r| row_dependency(r.operation.0).is_some())
+        .map(|r| r.feature)
+        .collect();
+    assert_eq!(affected, std::collections::BTreeSet::from(["API-B29"]));
+    for (h, store) in [(&bare, false), (&with_store, true)] {
+        claim(h, "admin");
+        let bearer = format!("Bearer {}", login(h, "admin"));
+        let (status, _, body) = ask(h, &with_auth("GET", CAPABILITIES_PATH, Some(&bearer)));
+        assert_eq!(status, 200, "{body}");
+        let c: Capabilities = serde_json::from_str(&body).unwrap();
+        let find = |id: &str| -> FeatureStatus {
+            c.features
+                .iter()
+                .find(|f| f.feature_id == id)
+                .cloned()
+                .unwrap()
+        };
+        let v = json(&body);
+        let wire = |id: &str| {
+            v["features"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|f| f["feature_id"] == id)
+                .cloned()
+                .unwrap()
+        };
+        for id in affected.iter().copied() {
+            if store {
+                assert_eq!(find(id).state, FeatureState::ImplementedUnqualified, "{id}");
+                // no code and no missing member on the wire
+                assert_eq!(
+                    wire(id),
+                    serde_json::json!({"feature_id": id, "state": "implemented-unqualified", "stage": "M0"})
+                );
+            } else {
+                assert_eq!(
+                    wire(id),
+                    serde_json::json!({"feature_id": id, "state": "unavailable", "stage": "M0",
+                        "code": "dependency_unavailable", "missing": [{"dependency": "packages_store"}]})
+                );
+            }
+        }
+        assert_eq!(
+            wire("API-B04"),
+            serde_json::json!({"feature_id": "API-B04", "state": "unavailable", "stage": "M1",
+                "code": "feature_not_installed", "missing": [{"provider_role": "product_admin"}]})
+        );
+        // a feature with no store-backed row keeps its row state either way
+        assert_eq!(find("API-B24").state, FeatureState::ImplementedUnqualified);
+        assert!(find("API-B24").missing.is_empty());
+    }
+}
+
+/// The independent oracle of S4-R4: with no packages store, every operation `discovery::row_dependency` names answers
+/// 503 `dependency_unavailable` through the real router (a table entry whose handler does not need the store fails
+/// here); and a served operation of the same feature that is not in the table (`system.trust.get`) does not.
+#[test]
+fn every_store_backed_row_answers_dependency_unavailable_without_the_store() {
+    use nv_stx_mgmt_api::discovery::row_dependency;
+    let d = tmp("dep-oracle");
+    let h = host(&d.0, 23);
+    claim(&h, "admin");
+    let token = login(&h, "admin");
+    let concrete = |template: &str| {
+        template
+            .split('/')
+            .map(|s| match s {
+                "{offset}" => "0".to_owned(),
+                s if s.starts_with('{') => "pu_00000000000000000000000001".to_owned(),
+                s => s.to_owned(),
+            })
+            .collect::<Vec<_>>()
+            .join("/")
+    };
+    let request = |method: &str, target: &str| {
+        let body = if method == "PUT" && target.contains("/chunks/") {
+            "x"
+        } else {
+            "{}"
+        };
+        format!(
+            "{method} {target} HTTP/1.1\r\nhost: node\r\nauthorization: Bearer {token}\r\n\
+             idempotency-key: ik_0123456789ABCDEFGHJKMNPQRS\r\nif-match: \"1\"\r\n\
+             content-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .into_bytes()
+    };
+    let mut table = Vec::new();
+    let mut others = Vec::new();
+    for r in nv_stx_mgmt_api::ROUTES {
+        if matches!(r.class, nv_stx_mgmt_api::route::RouteClass::Reserved { .. }) {
+            continue;
+        }
+        if row_dependency(r.operation.0).is_some() {
+            table.push(r);
+        } else if r.feature == "API-B29" {
+            others.push(r);
+        }
+    }
+    assert_eq!(table.len(), 6);
+    for r in table {
+        let (status, _, body) = ask(&h, &request(r.method.as_str(), &concrete(r.path_template)));
+        assert_eq!(status, 503, "{}: {body}", r.operation.0);
+        assert_eq!(
+            json(&body)["code"],
+            "dependency_unavailable",
+            "{}",
+            r.operation.0
+        );
+    }
+    // the feature's served row outside the table answers, never the 503
+    assert_eq!(
+        others.iter().map(|r| r.operation.0).collect::<Vec<_>>(),
+        ["system.trust.get"]
+    );
+    let bearer = format!("Bearer {token}");
+    for r in others {
+        let (status, _, body) = ask(
+            &h,
+            &with_auth(r.method.as_str(), &concrete(r.path_template), Some(&bearer)),
+        );
+        assert_eq!(status, 200, "{}: {body}", r.operation.0);
+    }
+}
+
 /// `GET /v1/readiness` (S6-R4; INV-MGT-02): management ready, data not ready and unconfigured, the three roles
 /// unassigned, nothing installed. Without a development state machine the mode reads `production`/`1`; with one it
 /// is that machine's mode and epoch, and `agent.admin.local` is listed.

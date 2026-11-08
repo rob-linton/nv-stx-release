@@ -57,7 +57,9 @@ use nv_stx_mgmt_api::audit::{
     AUDIT_PATH, AuditItemView, AuditListView, PARAM_CURSOR, PARAM_PAGE_SIZE,
 };
 use nv_stx_mgmt_api::console::CONSOLE_BINDINGS_PATH;
-use nv_stx_mgmt_api::discovery::{CAPABILITIES_PATH, READINESS_PATH, SYSTEM_HEALTH_PATH};
+use nv_stx_mgmt_api::discovery::{
+    CAPABILITIES_PATH, Capabilities, READINESS_PATH, SYSTEM_HEALTH_PATH,
+};
 use nv_stx_mgmt_api::footprint::FOOTPRINT_PATH;
 use nv_stx_mgmt_api::health::{HEALTH_PATH, RequestError, get_request};
 use nv_stx_mgmt_api::node::{NODES_PATH, roles_path, services_path};
@@ -272,6 +274,44 @@ pub(crate) fn print_body(r: &Remote, body: &[u8], out: &mut impl Write) {
     if r.output == Output::Table {
         let _ = writeln!(out);
     }
+}
+
+/// The `capabilities show` table (SEAM-17 §3.11; S1.6 task 4, S4-R7): FEATURE, STATE, STAGE, CODE and MISSING
+/// (`provider_role=<role>` or `dependency=<dependency>`, comma-joined), `-` for an empty cell; `None` when the body
+/// does not decode as `Capabilities` (strictly, so an inconsistent feature status is refused), and the raw body is
+/// printed instead.
+pub(crate) fn capabilities_table(body: &[u8]) -> Option<String> {
+    let c: Capabilities = serde_json::from_slice(body).ok()?;
+    let dash = |s: String| if s.is_empty() { "-".to_owned() } else { s };
+    let mut rows = vec![["FEATURE", "STATE", "STAGE", "CODE", "MISSING"].map(str::to_owned)];
+    for f in &c.features {
+        let missing: Vec<String> = f.missing.iter().map(|m| m.text()).collect();
+        rows.push([
+            f.feature_id.clone(),
+            f.state.as_str().to_owned(),
+            dash(f.stage.clone()),
+            f.code
+                .map_or_else(|| "-".to_owned(), |k| k.as_str().to_owned()),
+            dash(missing.join(",")),
+        ]);
+    }
+    let mut widths = [0_usize; 5];
+    for row in &rows {
+        for (w, c) in widths.iter_mut().zip(row) {
+            *w = (*w).max(c.len());
+        }
+    }
+    let mut s = String::new();
+    for row in &rows {
+        let cells: Vec<String> = row
+            .iter()
+            .zip(widths)
+            .map(|(c, w)| format!("{c:<w$}"))
+            .collect();
+        s.push_str(cells.join("  ").trim_end());
+        s.push('\n');
+    }
+    Some(s)
 }
 
 /// The `node ownership list` table (SEAM-26 §3.26 view v1): KIND, RESOURCE, STATE, OWNER (its name, else its id),
@@ -1047,6 +1087,7 @@ pub(crate) fn run(r: &Remote, out: &mut impl Write, err: &mut impl Write) -> u8 
             print_identity(r, pin, err);
             let table = (r.output == Output::Table && (200..300).contains(&status))
                 .then(|| match command {
+                    Command::CapabilitiesShow => capabilities_table(&body),
                     Command::NodeOwnership(_) => ownership_table(&body),
                     Command::NodeTopology(_) => topology_table(&body),
                     Command::NodeResourcePolicy(_) => resource_policy_table(&body),
