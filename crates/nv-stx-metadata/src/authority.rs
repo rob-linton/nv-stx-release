@@ -61,6 +61,7 @@ pub const FAMILY_OBJECT_HEAD: u8 = 0x10;
 pub const FAMILY_OBJECT_VERSION: u8 = 0x11;
 pub const FAMILY_OBJECT_VERSION_ORDER: u8 = 0x19;
 pub const FAMILY_PROCESSING_STATE: u8 = 0x81;
+pub const FAMILY_PLUGIN_BINDING: u8 = 0x80;
 
 /// PolicyStripe `scope_kind` values (§3.4.4 `0x05`): `0x01` namespace (`scope_id` zero), `0x02` bucket.
 pub const STRIPE_SCOPE_NAMESPACE: u8 = 0x01;
@@ -1681,6 +1682,148 @@ impl LeadKeyed for VersionReleaseRow {
     type Lead = ();
     fn lead_id((): &()) -> Option<[u8; 16]> {
         None
+    }
+}
+
+/// A PluginBinding `0x80` key (§3.6.11 R22, R23): `(scope_id, binding_id, inv_u64(generation))`. A binding key names a
+/// bucket, a binding and a generation ≥ 1. The bucket's binding-set head row is the same family at the all-zero binding
+/// and generation 0 ([`Self::head`]), so it sorts first under the bucket. A reader gets it by key and reads the bindings
+/// with [`ScopedRange::after`] it. v1 has bucket scope only (R22), so the scope is never all-zero.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PluginBindingKey {
+    bucket: BucketId,
+    binding: Option<BindingId>,
+    generation: u64,
+}
+
+impl PluginBindingKey {
+    /// The key of `binding` at `generation` in `bucket`.
+    ///
+    /// # Errors
+    /// `MD_KEY_MALFORMED` for generation 0 (the head row's position).
+    pub fn binding(bucket: BucketId, binding: BindingId, generation: u64) -> Result<Self, MdError> {
+        if generation == 0 {
+            return Err(MdCodecError::KeyMalformed("a binding generation is >= 1").into());
+        }
+        Ok(Self {
+            bucket,
+            binding: Some(binding),
+            generation,
+        })
+    }
+
+    /// The key of `bucket`'s binding-set head row (R23).
+    #[must_use]
+    pub fn head(bucket: BucketId) -> Self {
+        Self {
+            bucket,
+            binding: None,
+            generation: 0,
+        }
+    }
+
+    /// The bucket.
+    #[must_use]
+    pub fn bucket(&self) -> BucketId {
+        self.bucket
+    }
+
+    /// The binding, or `None` for the head row.
+    #[must_use]
+    pub fn binding_id(&self) -> Option<BindingId> {
+        self.binding
+    }
+
+    /// The binding generation (0 for the head row).
+    #[must_use]
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Whether this is the head row's key.
+    #[must_use]
+    pub fn is_head(&self) -> bool {
+        self.binding.is_none()
+    }
+}
+
+impl ReadSetKey for PluginBindingKey {
+    const FAMILY: u8 = FAMILY_PLUGIN_BINDING;
+    fn tail(&self, k: &mut KeyBuf) -> Result<(), MdError> {
+        // SEAM-03 INV-MD-09: the head row is the zero-when-absent binding at generation 0 (§3.4.2)
+        k.id(self.bucket.as_bytes())?
+            .id_or_zero(self.binding.as_ref().map(BindingId::as_bytes))?
+            .inv_u64(self.generation);
+        Ok(())
+    }
+}
+
+read_set_key!(PluginBindingKey);
+
+impl ScanKey for PluginBindingKey {
+    const FAMILY: u8 = FAMILY_PLUGIN_BINDING;
+    fn decode_tail(r: &mut crate::key::KeyReader<'_>) -> Result<Self, MdError> {
+        // SEAM-03 INV-MD-07: v1 has bucket scope only (R22), and a scanned row is a binding, never the head row, which
+        // a reader gets by key and scans after
+        let bucket = BucketId::from_bytes(r.id()?)
+            .map_err(|_| MdCodecError::KeyMalformed("scope_id is not a BucketId"))?;
+        let binding = BindingId::from_bytes(r.id()?)
+            .map_err(|_| MdCodecError::KeyMalformed("binding_id is not a BindingId"))?;
+        Self::binding(bucket, binding, r.inv_u64()?)
+    }
+}
+
+/// A bucket's bindings are the rows under its `scope_id`.
+impl LeadKeyed for crate::records::plugin_binding::PluginBinding {
+    type Lead = BucketId;
+    fn lead_id(lead: &BucketId) -> Option<[u8; 16]> {
+        Some(*lead.as_bytes())
+    }
+}
+
+impl Record for crate::records::plugin_binding::PluginBinding {
+    const DOMAIN: DomainClass = DomainClass::Namespace;
+    const FAMILY: u8 = FAMILY_PLUGIN_BINDING;
+    const SCHEMA_ID: u16 = crate::records::plugin_binding::PLUGIN_BINDING_SCHEMA_ID;
+    const SCHEMA_VERSION: u16 = crate::records::plugin_binding::PLUGIN_BINDING_SCHEMA_VERSION;
+    type Key = PluginBindingKey;
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), MdError> {
+        out.extend_from_slice(&bodies::encode_body(self)?);
+        Ok(())
+    }
+    fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError> {
+        check_schema_version(
+            schema_version,
+            crate::records::plugin_binding::PLUGIN_BINDING_SCHEMA_VERSION,
+        )?;
+        Ok(bodies::decode_body(body)?)
+    }
+    fn self_key(&self) -> Result<Option<PluginBindingKey>, MdError> {
+        // SEAM-03 INV-MD-38: the body names the bucket, binding and generation it is stored under (R22, R9's rule)
+        Ok(Some(PluginBindingKey::binding(
+            self.bucket()?,
+            self.binding()?,
+            self.generation,
+        )?))
+    }
+}
+
+impl Record for crate::records::plugin_binding::BindingSetHead {
+    const DOMAIN: DomainClass = DomainClass::Namespace;
+    const FAMILY: u8 = FAMILY_PLUGIN_BINDING;
+    const SCHEMA_ID: u16 = crate::records::plugin_binding::BINDING_SET_HEAD_SCHEMA_ID;
+    const SCHEMA_VERSION: u16 = crate::records::plugin_binding::PLUGIN_BINDING_SCHEMA_VERSION;
+    type Key = PluginBindingKey;
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), MdError> {
+        out.extend_from_slice(&bodies::encode_body(self)?);
+        Ok(())
+    }
+    fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError> {
+        check_schema_version(
+            schema_version,
+            crate::records::plugin_binding::PLUGIN_BINDING_SCHEMA_VERSION,
+        )?;
+        Ok(bodies::decode_body(body)?)
     }
 }
 

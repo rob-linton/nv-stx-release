@@ -1354,6 +1354,156 @@ pub async fn seed_bucket(
     }
 }
 
+/// One bed binding to write (WP-D1-07 task 3): the bucket's first binding, generation 1, `Enabled` and `Active`, with
+/// the bucket's binding-set head row at generation 1 (SEAM-03 §3.6.11 R22, R23). Every ID is drawn by the caller.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BindingSeed {
+    /// The bucket's namespace.
+    pub scope: NamespaceScope,
+    /// The bucket, which must already exist in `scope` (`bed-seed-bucket`).
+    pub bucket: BucketId,
+    pub binding: nv_stx_types::id::BindingId,
+    pub installation: nv_stx_types::id::InstallationId,
+    /// The release the binding pins: the dev gate's `release_digest` on a bed.
+    pub release_digest: [u8; 32],
+    pub schema_digest: [u8; 32],
+    /// The hooks, in strictly increasing hook order (R22).
+    pub subscriptions: Vec<nv_stx_metadata::records::plugin_binding::Subscription>,
+}
+
+/// What the binding seed did. Only `Written` wrote anything.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BindingSeedOutcome {
+    /// The binding at generation 1 and the bucket's head row at generation 1.
+    Written,
+    /// The bucket already has a head row (it has been bound before); nothing was written. This seed writes a
+    /// bucket's first binding only.
+    AlreadyBound,
+    /// The namespace has no such bucket; nothing was written.
+    BucketAbsent,
+}
+
+/// The two rows of a bucket's first binding, `(key, value)`, owned by its namespace, checked by CP-019's own
+/// write-set rule ([`crate::authority::check_plugin_binding_coupling`]) before anything is written.
+///
+/// # Errors
+/// `MD_VALUE_MALFORMED` for a binding the R22 rules refuse (no subscription, an unoffered mode, ...); the codecs'
+/// refusals.
+pub fn binding_rows(seed: &BindingSeed) -> Result<Vec<Row>, MdError> {
+    use crate::authority::{BindingWrite, check_plugin_binding_coupling};
+    use nv_stx_metadata::authority::{PluginBindingKey, Record};
+    use nv_stx_metadata::records::plugin_binding::{
+        BindingSetHead, DesiredState, EffectiveState, PluginBinding,
+    };
+    let s = &seed.scope;
+    let binding = PluginBinding {
+        binding_id: seed.binding.as_bytes().to_vec(),
+        generation: 1,
+        bucket_id: seed.bucket.as_bytes().to_vec(),
+        installation_id: seed.installation.as_bytes().to_vec(),
+        installation_generation: 1,
+        release_digest: seed.release_digest.to_vec(),
+        schema_digest: seed.schema_digest.to_vec(),
+        desired_state: DesiredState::Enabled as i32,
+        disable_mode: 0,
+        effective_state: EffectiveState::Active as i32,
+        reason: 0,
+        subscriptions: seed.subscriptions.clone(),
+        order: 1,
+    };
+    let head = BindingSetHead {
+        binding_set_generation: 1,
+    };
+    let kb = PluginBindingKey::binding(seed.bucket, seed.binding, 1)?.encode_in(s)?;
+    let kh = PluginBindingKey::head(seed.bucket).encode_in(s)?;
+    let (mut bb, mut bh) = (Vec::new(), Vec::new());
+    binding.encode_body(&mut bb)?;
+    head.encode_body(&mut bh)?;
+    // SEAM-03 INV-MD-38: R22/R23, the binding is written only with its bucket's head row
+    check_plugin_binding_coupling([
+        BindingWrite {
+            key: &kb,
+            put: Some((PluginBinding::SCHEMA_ID, PluginBinding::SCHEMA_VERSION, &bb)),
+        },
+        BindingWrite {
+            key: &kh,
+            put: Some((
+                BindingSetHead::SCHEMA_ID,
+                BindingSetHead::SCHEMA_VERSION,
+                &bh,
+            )),
+        },
+    ])?;
+    let vb = crate::record_value::encode_owned(s, &kb, &binding)?;
+    let vh = crate::record_value::encode_owned(s, &kh, &head)?;
+    Ok(vec![(kb, vb), (kh, vh)])
+}
+
+/// [`seed_binding`]'s reads and writes in `txn`; the caller commits only a `Written` outcome.
+///
+/// # Errors
+/// As [`seed_binding`].
+pub async fn seed_binding_in<T: SeedTxn>(
+    txn: &mut T,
+    seed: &BindingSeed,
+) -> Result<BindingSeedOutcome, MdError> {
+    use nv_stx_metadata::authority::PluginBindingKey;
+    use nv_stx_metadata::records::plugin_binding::BindingSetHead;
+    // every row is built and checked before the store is touched
+    let rows = binding_rows(seed)?;
+    let rk = BucketRecordKey {
+        bucket: seed.bucket,
+    }
+    .encode_in(&seed.scope)?;
+    // SEAM-03 INV-MD-03: only a bucket of this namespace is bound; the record passes the §3.5 owner check
+    match txn.get(&rk).await? {
+        None => return Ok(BindingSeedOutcome::BucketAbsent),
+        Some(v) => {
+            crate::authority::decode_record::<BucketRecord>(&rk, &v)?;
+        }
+    }
+    let hk = PluginBindingKey::head(seed.bucket).encode_in(&seed.scope)?;
+    // SEAM-03 INV-MD-38: R23, a bound bucket's head row is advanced from its stored value by a writer that can
+    // overwrite; this seed inserts only, so it binds a never-bound bucket and reports any other
+    if let Some(v) = txn.get(&hk).await? {
+        crate::authority::decode_record::<BindingSetHead>(&hk, &v)?;
+        return Ok(BindingSeedOutcome::AlreadyBound);
+    }
+    for (k, v) in rows {
+        txn.insert(k, v).await?;
+    }
+    Ok(BindingSeedOutcome::Written)
+}
+
+/// Writes a bucket's first binding in one TiKV transaction (bed tooling only, like [`seed_bucket`]).
+///
+/// # Errors
+/// The codecs' refusals, `MD_VALUE_MALFORMED` from the R22/R23 checks or for malformed stored state, or the store's
+/// failure class; nothing is written.
+pub async fn seed_binding(
+    client: &tikv_client::TransactionClient,
+    seed: &BindingSeed,
+) -> Result<BindingSeedOutcome, MdError> {
+    use crate::authority::map_client_error;
+    let mut txn = client
+        .begin_optimistic()
+        .await
+        .map_err(|e| map_client_error(&e, None))?;
+    match seed_binding_in(&mut txn, seed).await {
+        Ok(BindingSeedOutcome::Written) => match txn.commit().await {
+            Ok(_) => Ok(BindingSeedOutcome::Written),
+            Err(e) => {
+                let _ = txn.rollback().await;
+                Err(map_client_error(&e, None))
+            }
+        },
+        other => {
+            let _ = txn.rollback().await;
+            other
+        }
+    }
+}
+
 fn ring_state(s: &str) -> Result<RingKeyState, BedSourceError> {
     match s {
         "active" => Ok(RingKeyState::Active),
