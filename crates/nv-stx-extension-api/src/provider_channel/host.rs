@@ -440,6 +440,22 @@ fn no_admitted_release(expect: &ProviderExpectation) -> Result<(), ChannelError>
     Ok(())
 }
 
+/// A stream made by [`HostSession::dial`], the only constructor: `SO_PASSCRED` was set before `connect`, so every
+/// message the provider sends carries kernel-stamped credentials. Only such a stream is read for the provider's
+/// account; a caller-supplied stream may have had `SO_PASSCRED` set after the provider wrote, and a message without
+/// credentials decodes as pid 0, which rustix's `UCred` cannot hold.
+#[derive(Debug)]
+pub struct Dialled {
+    stream: UnixStream,
+}
+
+impl Dialled {
+    /// A second handle on the same connection (a liveness watch).
+    pub fn try_clone_stream(&self) -> io::Result<UnixStream> {
+        self.stream.try_clone()
+    }
+}
+
 impl HostSession {
     /// Connects to the provider's socket and runs the handshake.
     pub fn connect(
@@ -448,12 +464,12 @@ impl HostSession {
         timeouts: Timeouts,
     ) -> Result<HostSession, ChannelError> {
         no_admitted_release(expect)?;
-        Self::handshake(Self::dial(path)?, expect, timeouts)
+        Self::handshake_dialled(Self::dial(path)?, expect, timeouts)
     }
 
     /// Connects to the provider's socket with `SO_PASSCRED` set before `connect`, for a caller that keeps a clone of
-    /// the stream (a liveness watch) and then runs [`HostSession::handshake`] on it.
-    pub fn dial(path: &Path) -> Result<UnixStream, ChannelError> {
+    /// the stream (a liveness watch) and then runs [`HostSession::handshake_dialled`] on it.
+    pub fn dial(path: &Path) -> Result<Dialled, ChannelError> {
         use rustix::net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
         let failed = |e: io::Error| unavailable(format!("{}: connect failed: {e}", path.display()));
         let sock = rustix::net::socket_with(
@@ -477,13 +493,41 @@ impl HostSession {
                 _ => failed(e),
             }
         })?;
-        Ok(UnixStream::from(sock))
+        Ok(Dialled {
+            stream: UnixStream::from(sock),
+        })
     }
 
-    /// Runs the handshake on an already connected stream (a test socket pair, or an inherited descriptor). When the
-    /// expectation names an account, the stream must have had `SO_PASSCRED` set before the provider could write
-    /// ([`HostSession::connect`] does this); a stream without it is refused.
+    /// Runs the handshake on a stream from [`HostSession::dial`], checking the provider's account when the
+    /// expectation names one.
+    pub fn handshake_dialled(
+        dialled: Dialled,
+        expect: &ProviderExpectation,
+        timeouts: Timeouts,
+    ) -> Result<HostSession, ChannelError> {
+        Self::establish(dialled.stream, expect, timeouts)
+    }
+
+    /// Runs the handshake on an already connected stream (a test socket pair, or an inherited descriptor) whose
+    /// expectation names no account. An expectation naming an account is refused before anything is read: only a
+    /// [`Dialled`] stream is read for credentials ([`HostSession::handshake_dialled`]).
     pub fn handshake(
+        stream: UnixStream,
+        expect: &ProviderExpectation,
+        timeouts: Timeouts,
+    ) -> Result<HostSession, ChannelError> {
+        no_admitted_release(expect)?;
+        // SEAM-16 INV-EXT-85: credentials are read only from a stream that had SO_PASSCRED before the provider could
+        // write; on any other a message without credentials decodes as pid 0 inside rustix's UCred
+        if expect.peer_uid.is_some() {
+            return Err(unavailable(
+                "an account check needs a stream from HostSession::dial (SO_PASSCRED before connect)",
+            ));
+        }
+        Self::establish(stream, expect, timeouts)
+    }
+
+    fn establish(
         mut stream: UnixStream,
         expect: &ProviderExpectation,
         timeouts: Timeouts,
@@ -758,6 +802,7 @@ impl HostSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
 
     const R: ReconcileRef = ReconcileRef::Operation { operation_id: 7 };
 
@@ -1015,12 +1060,13 @@ mod tests {
     /// refused before any byte is read or written (the ALLOW half, a connected session, is the CT-EXT-87 tests').
     #[test]
     fn an_account_check_needs_so_passcred_from_the_start() {
-        let (host, mut provider) = UnixStream::pair().unwrap();
         let expect = ProviderExpectation {
             admitted_digest: [7; 32],
             families: Vec::new(),
             peer_uid: Some(0),
         };
+        // without SO_PASSCRED at all
+        let (host, mut provider) = UnixStream::pair().unwrap();
         let e = HostSession::handshake(host, &expect, Timeouts::default()).unwrap_err();
         assert!(
             matches!(&e, ChannelError::Unavailable(d) if d.contains("SO_PASSCRED")),
@@ -1029,5 +1075,22 @@ mod tests {
         // nothing was read or written: the provider end sees end of file only
         let mut b = [0u8; 1];
         assert_eq!(provider.read(&mut b).unwrap(), 0);
+        // DENY: SO_PASSCRED set only after the provider wrote; its byte carries no credentials (pid 0 if read), so
+        // the stream is refused before any credential is read
+        let (host, mut provider) = UnixStream::pair().unwrap();
+        provider.write_all(b"N").unwrap();
+        rustix::net::sockopt::set_socket_passcred(&host, true).unwrap();
+        assert!(rustix::net::sockopt::socket_passcred(&host).unwrap());
+        let e = HostSession::handshake(host, &expect, Timeouts::default()).unwrap_err();
+        assert!(
+            matches!(&e, ChannelError::Unavailable(d) if d.contains("HostSession::dial")),
+            "{e:?}"
+        );
+        // the host closed with the provider's byte still unread, which the kernel reports to the provider as a reset:
+        // nothing was consumed (and nothing written back)
+        assert_eq!(
+            provider.read(&mut b).unwrap_err().kind(),
+            io::ErrorKind::ConnectionReset
+        );
     }
 }
