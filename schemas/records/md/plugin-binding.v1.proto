@@ -1,0 +1,51 @@
+// x-nv-stx-seam: SEAM-03
+// x-nv-stx-seam-version: 1.0
+//
+// The value bodies v1 of PluginBinding `0x80` (rules SEAM-03 §3.6.11 R22/R23; semantics SEAM-16 §3.8, §3.7.3): one binding
+// generation, `PluginBinding` (`schema_id` 0x0318), and the scope's binding-set head row, `BindingSetHead` (0x0319,
+// the `0x80` key with an all-zero `binding_id` and generation 0), each `schema_version` 1. Decode rules R1, R2 and R4
+// apply; every refusal is MD_VALUE_MALFORMED. Ownership (tenant, namespace) is in the §3.5 value header, never in a
+// body (INV-MD-05). v1 carries the fields the binding writer and the storage resolver need first; every other SEAM-16
+// §3.8 field has a reserved number below and arrives as an append-only addition. Field numbers are never reused.
+syntax = "proto3";
+
+package nvstx.md.v1;
+
+// One binding generation, keyed by (scope_id, binding_id, inv_u64(generation)) (R22).
+message PluginBinding {
+  bytes binding_id = 1;                // BindingId (0x0043), 16 non-zero bytes, equal to the key's
+  uint64 generation = 2;               // BindingGeneration, >= 1, equal to the key's
+  bytes bucket_id = 3;                 // BucketId, 16 non-zero bytes, equal to the key's scope_id; required in v1:
+                                       // a namespace-level binding (all-zero scope_id) is refused (R22)
+  bytes installation_id = 4;           // InstallationId (0x0042), 16 non-zero bytes: the pinned tenant installation
+  uint64 installation_generation = 5;  // >= 1
+  bytes release_digest = 6;            // exactly 32 bytes: the pinned release (SEAM-19 artifact digest)
+  bytes schema_digest = 7;             // exactly 32 bytes: the pinned configuration schema
+  uint32 desired_state = 8;            // 1 Enabled, 2 Disabled
+  uint32 disable_mode = 9;             // 1 Drain, 2 Cancel; present exactly when desired_state is Disabled
+  uint32 effective_state = 10;         // 1 Pending, 2 Active, 3 Draining, 4 Cancelling, 5 Suspended, 6 Disabled
+  uint32 reason = 11;                  // StateReason: 1 ParentRevoked, 2 ProfileUnavailable, 3 RuntimeUnavailable,
+                                       // 4 FeedGap, 5 Restored; present exactly when effective_state is Suspended
+  repeated Subscription subscriptions = 12; // 1..=26 entries, strictly increasing hook codes
+  uint32 order = 13;                   // >= 1: the position in the owner-selected order (SEAM-16 §3.8)
+  reserved 14;                         // INV-EXT-75 critical-flagged extensions; refused in v1 (R4)
+  reserved 15 to 31;                   // the remaining SEAM-16 §3.8 fields (selectors, input_policy, output,
+                                       // config_generation/config_ref, limits, replay_policy, capabilities_effective,
+                                       // processing_revision, revocation_floor), added append-only
+}
+
+// One hook subscription of a binding (SEAM-16 §3.8 `subscriptions[]`, §3.9.1 modes).
+message Subscription {
+  uint32 hook = 1;                     // a hook code ext-hook-catalogue.v1.json marks subscribable (never 0x0007)
+  uint32 mode = 2;                     // 1 sync, 2 streaming, 3 async, 4 job, 5 best-effort; one the hook offers
+  bool required = 3;                   // a required gate never fails open (INV-EXT-18)
+  uint32 deadline_ms = 4;              // 1..=30,000 for modes sync and streaming; absent for every other mode
+  reserved 5 to 7;                     // budget, failure_policy, feature, added append-only
+}
+
+// The scope's binding-set head row (R23): `0x80` key (scope_id, all-zero binding_id, inv_u64(0)), so a scan under the
+// scope's lead meets it first. Every write set that puts or deletes a binding of the scope also puts this row with
+// `binding_set_generation` one above the stored value (1 when absent).
+message BindingSetHead {
+  uint64 binding_set_generation = 1;   // BindingSetGeneration (SEAM-16 OD-EXT-18), >= 1
+}

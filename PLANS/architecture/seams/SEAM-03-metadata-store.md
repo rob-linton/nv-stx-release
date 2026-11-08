@@ -311,6 +311,7 @@ Zero-when-absent fields [PROPOSED]: the only `id128` fields in which an all-zero
 | Field | Zero means |
 |---|---|
 | PluginBinding `0x80` `scope_id` | Namespace-level binding (no bucket) |
+| PluginBinding `0x80` `binding_id` (with `generation = 0`) | The scope's binding-set head row (§3.6.11 R23) |
 | ProcessingState `0x81` `binding_id` (with `binding_gen = 0`) | The version-level release row (§3.6.7) |
 | BudgetGrant infrastructure `0x0A` `tenant_id` | Grant kind `0x00` `SystemGuaranteeLedger` only (SEAM-21 §3.8.1, OD-ADM-10) |
 | BudgetGrant `0x0A` `namespace_id` | Grant kinds `0x00`, `0x03` `TenantEnvelope`, `0x04` `PrincipalEnvelope` only (SEAM-21 OD-ADM-10) |
@@ -867,7 +868,7 @@ OutboxPartitionHead (`0x71`) [PROPOSED]: `next_order: u64`, `last_event_id: Outb
 
 | Family | Fields (from the architecture) | Source |
 |---|---|---|
-| PluginBinding `0x80` | tenant-approved package digest, selected hooks, per-hook modes/budgets, capabilities, destination grants, `desired_state`, `effective_state`, schema digest | [ARCH] (MVP §6 L483; MKT §4 L159; MKT §9 L316) |
+| PluginBinding `0x80` | tenant-approved package digest, selected hooks, per-hook modes/budgets, capabilities, destination grants, `desired_state`, `effective_state`, schema digest. Body v1 and the scope's binding-set head row: §3.6.11 R22, R23 (`plugin-binding.v1.proto`) | [ARCH] (MVP §6 L483; MKT §4 L159; MKT §9 L316); [PROPOSED] the v1 bytes and the head row |
 | ProcessingState `0x81` | private checkpoints, required-receipt set, coverage/result, release state, derived-output lineage; receipt fields per MKT §7 L263; evidence state ∈ `pending`, `clean`, `malicious`, `indeterminate`, `error`, `expired`, stored separately from the access/release decision; the release decision records the required-receipt set and pipeline generation | [ARCH] (MVP §6 L484; MKT §7 L259; MKT §6 L226) |
 | Job `0x82` | lease/fence, idempotency identity `(namespace, binding generation, source version, processing revision, output action)`, dependencies, progress, retry/dead-letter, cancellation; state ∈ queued, leased, running, staged-output, succeeded, retryable, indeterminate, dead-letter, cancelled | [ARCH] (MVP §6 L485; MKT §10 L499) |
 | Version release row (ProcessingState `0x81` with all-zero `binding_id`, `binding_gen = 0`) | The version-level SEAM-16 §3.16.3 `ReleaseState` (`Released`, `Pending`, `Denied`, `Indeterminate`, `Error`, `Expired`), the required-receipt set, the pipeline generation (`binding_set_generation`) and `changed_at`. Written in the publication transaction (W6) and in every kernel release transition; `ResolveRead` (§3.16) and `resolve` read it at the same snapshot timestamp as the version record (SEAM-05 R1). In the body `ReleaseState` is a proto3 enum: 0 `RELEASE_STATE_UNSPECIFIED` and any value above 6 are refused on decode with `MD_VALUE_MALFORMED`, never read as a default, and 1..6 are `Released`, `Pending`, `Denied`, `Indeterminate`, `Error`, `Expired` in SEAM-16 order (0.5; the Rust type is `nv_stx_types::processing::ReleaseState`, SEAM-16 OD-EXT-02 (a)) | [ARCH] processing release state is a processing-state record keyed by candidate/version identity (MVP §6 L484); the release decision records the required-receipt set and pipeline generation (MKT §6 L226); [PROPOSED] reserved row |
@@ -939,6 +940,8 @@ FolderSecurity (`0x40`) [ARCH] gives `a`, `a/` and `a/b` distinct folder records
 | `0x72` | OutboxConsumer (WP-D0-11 (e) slice 2, §3.6.5; `outbox.v1.proto`) | `0x0311` | 1 | `OutboxConsumer` |
 | `0x05` | PolicyStripe, the principal mirror row only (`scope_kind` `0x03`, OD-MD-24 (a); S1.14 task 3, #993; `principal-mirror.v1.proto` owed, bytes defined by `nv-stx-metadata` `records::principal_mirror`) | `0x0312` | 1 | `PrincipalMirror` |
 | `0x90` | AuditBatch (WP-D0-11 (e) slice 2; SEAM-18 §3.8 body, verbatim, `audit-batch.v1.proto`) | `0x1201` | 1 | `AuditBatch` |
+| `0x80` | PluginBinding, one binding generation (WP-D1-07 task 3; R22; `plugin-binding.v1.proto`; semantics SEAM-16 §3.8) | `0x0318` | 1 | `PluginBinding` |
+| `0x80` | PluginBinding, the scope's binding-set head row only (all-zero `binding_id`, `generation = 0`; R23; `plugin-binding.v1.proto`) | `0x0319` | 1 | `BindingSetHead` |
 | `0x02` | SafePoint, Deployment domain `0x40` (§3.6.9, §3.14; #1284; `deployment-gc.v1.proto`, package `nvstx.md.deployment.v1`, Rust `nv-stx-metadata::records::deployment_gc`) | `0x0314` | 1 | `SafePoint` |
 | `0x03` | RegistrationEpoch, Deployment domain `0x40` (#1284; `deployment-gc.v1.proto`) | `0x0315` | 1 | `RegistrationEpoch` |
 | `0x04` | GcCoordinatorLease, Deployment domain `0x40` (#1284; `deployment-gc.v1.proto`) | `0x0316` | 1 | `GcCoordinatorLease` |
@@ -1129,6 +1132,61 @@ is the §3.5 header's owner stamp, never a body field (INV-MD-05).
   - Keys: SafePoint, RegistrationEpoch and GcCoordinatorLease are singletons; ProtectedTimestampLease is keyed by its
     16-byte `lease_id`. The coordinator scans at most `MAX_LEASES` (65,536) lease rows and pauses advancement above it
     (fail closed).
+- **R22** (WP-D1-07 task 3; lane nv-stx6's text, SEAM-16 owner; [PROPOSED]) PluginBinding `0x80` body v1, `PluginBinding`
+  (`0x0318`, `plugin-binding.v1.proto`; semantics SEAM-16 §3.8 and §3.7.3). It is one binding generation. Every
+  failure below is `MD_VALUE_MALFORMED`, never a default.
+  - **Identity.** `binding_id` (R1) and `generation` (≥ 1) equal the key's. `bucket_id` (R1) equals the key's
+    `scope_id`. The check runs on write and read through `Record::self_key`, as R9. A key with an all-zero
+    `binding_id` is the R23 head row, never a binding.
+  - **Bucket scope only in v1** (pilot review MED-4; XO ruling of 8 November 2026). `bucket_id` is required. A
+    namespace-level binding, or a namespace head row (an all-zero `scope_id`), is refused on write and read with
+    `MD_VALUE_MALFORMED`. The reason is that a bucket's plan cache key, W1 pin, G5 guard and recorded
+    `binding_set_generation` each carry one value, the bucket's, so a namespace-level binding could change a bucket's
+    plan without moving them. It stays refused until the namespace scope's generation is defined. The §3.4.2
+    zero-when-absent `scope_id` row is kept for that version.
+  - **Pins.** `installation_id` (R1, `InstallationId` `0x0042`) and `installation_generation` (≥ 1); `release_digest`
+    and `schema_digest` exactly 32 bytes each.
+  - **States.** `desired_state` 1 `Enabled`, 2 `Disabled`. `disable_mode` 1 `Drain`, 2 `Cancel`, present exactly with
+    `Disabled`. `effective_state` 1 `Pending`, 2 `Active`, 3 `Draining`, 4 `Cancelling`, 5 `Suspended`, 6 `Disabled`
+    (the SEAM-16 §3.7.3 states). `reason` (SEAM-16 `StateReason`) 1 `ParentRevoked`, 2 `ProfileUnavailable`, 3
+    `RuntimeUnavailable`, 4 `FeedGap`, 5 `Restored`, present exactly with `Suspended`. Couplings: `Pending`,
+    `Active` and `Suspended` need `Enabled`; `Draining` needs `Disabled` with `Drain`, `Cancelling` `Disabled` with
+    `Cancel`, and `Disabled` needs `Disabled`. Code 0 and unlisted codes are refused (R2).
+  - **Subscriptions.** 1..=26 entries in strictly increasing `hook` order, so a hook appears once. Each `hook` is a
+    code that SEAM-16's `ext-hook-catalogue.v1.json` marks subscribable, and `mode` (1 `sync`, 2 `streaming`, 3
+    `async`, 4 `job`, 5 `best-effort`) is one that hook offers (SEAM-16 §3.9.1). `deadline_ms` is 1..=30,000 for
+    `sync` and `streaming` and absent for every other mode. MD reads the catalogue's codes as data; what a mode means
+    stays SEAM-16's.
+  - **Order.** `order` ≥ 1.
+  - **Reserved.** Fields 14 (the SEAM-16 INV-EXT-75 extensions) and 15-31 (the other §3.8 fields) are reserved and
+    refused in v1 (R4). Each arrives as an append-only field with its own rule here.
+- **R23** (WP-D1-07 task 3; [PROPOSED]) The binding-set head row. For each bound bucket (v1 has bucket scopes only,
+  R22) the PluginBinding key `(bucket_id, all-zero binding_id, inv_u64(0))` holds `BindingSetHead` (`0x0319`):
+  `binding_set_generation` ≥ 1, SEAM-16's `BindingSetGeneration` for that bucket (OD-EXT-18).
+  - **Generation.** A scope with no head row has `BindingSetGeneration` 0, which means never bound. The head row
+    exists only once the scope has had a binding.
+  - **Coupling.** Every write set that puts or deletes a PluginBinding of a scope also puts that scope's head row.
+    The writer reads the head row in the same transaction with a locking read and writes the value it read plus 1,
+    or 1 when the row is absent. CP-019 refuses before commit (`MD_VALUE_MALFORMED`) any write set that changes a
+    binding of a scope without that scope's head put; this is a write-set check, in the pattern of
+    `check_bucket_context_coupling`. Each scope's change locks and writes the one head key, so two concurrent binding
+    changes of a scope conflict, and one of them retries over the other's committed value (§3.8).
+  - **Reading.** A reader gets the head row by its key. It then reads the scope's bindings with a range under the
+    scope's key prefix that starts just after the head key. The head key sorts first, because its `binding_id` is
+    all-zero, so a binding read never decodes the head body.
+    - A head row with generation 0 is `MD_VALUE_MALFORMED`. So is any binding found under a scope with no head row.
+      Neither is ever read as unbound (fail closed, SEAM-16 INV-EXT-18).
+    - A scope with neither a head row nor bindings has no bindings, which is the empty plan (SEAM-16 INV-EXT-38).
+  - **The publication-side guard** (pilot review MED-3; XO ruling (b) of 8 November 2026). A PUT never puts the head
+    row in its write set, because that would serialise a bucket's PUTs on one key. Instead:
+    - The bucket's `BindingSetPin` (SEAM-16 OD-EXT-35 (a′)) inside BucketRecord `0x03`'s `context` carries the head
+      row's generation. Every PUT already guards `0x03`.
+    - Once the pin's DM-CBE field is defined (SEAM-02, OD-EXT-35 text pending), every write set that advances a
+      bucket's head row also rewrites its `0x03` with the pin equal to the new generation. From then on CP-019
+      refuses a write set that puts a head row without that `0x03` put, in the same `check_bucket_context_coupling`
+      pass.
+    - Until then, SEAM-16's G5 keeps refusing every non-empty plan (INV-EXT-78), so no publication depends on a
+      binding yet. The head row is the reader's source, and the pin will be the PUT's guard.
 
 Ownership is not in the bodies: it stays in the §3.5 header (INV-MD-05). Timestamps are `i64` nanoseconds since the Unix epoch (`*_ns`), as elsewhere in §3.6.
 
