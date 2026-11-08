@@ -27,7 +27,7 @@ use crate::prepare::{
     PREPARE_DEADLINE, ProcEntry, ProcScan, Refusal, Summary, Walk, errno_class, parse_status,
     prepare, run_bounded,
 };
-use crate::{EX_CONFIG, EX_SOFTWARE, EX_UNAVAILABLE, EX_USAGE, Verb, dispatch, parse_argv};
+use crate::{EX_CONFIG, EX_SOFTWARE, EX_USAGE, Verb, dispatch, parse_argv};
 
 use Principal::{Agent, Root};
 
@@ -65,12 +65,12 @@ const TABLE: [(&str, Principal, Principal, u32); 30] = [
     ("/run/nv-stx/updater/results", Root, Agent, 0o770),
 ];
 
-const BASE_PASSWD: &str =
+pub(crate) const BASE_PASSWD: &str =
     "root:x:0:0:root:/root:/bin/bash\ndaemon:x:1:1:daemon:/usr/sbin:/usr/sbin/nologin\n";
-const BASE_GROUP: &str = "root:x:0:\ndaemon:x:1:\n";
-const AGENT_PW: &str =
+pub(crate) const BASE_GROUP: &str = "root:x:0:\ndaemon:x:1:\n";
+pub(crate) const AGENT_PW: &str =
     "nvstx-agent:x:990:990:nv-stx node agent:/var/lib/nv-stx/agent:/usr/sbin/nologin";
-const AGENT_GR: [&str; 4] = [
+pub(crate) const AGENT_GR: [&str; 4] = [
     "nvstx-agent:x:990:",
     "nvstx-admin:x:991:nvstx-agent",
     "nvstx-recovery:x:992:nvstx-agent",
@@ -1165,6 +1165,11 @@ fn ct_dep_80_u14_argv_other_than_prepare_exits_64_before_any_read() {
         &["core-update", "--dev"],
         &["core-update", "--force"],
         &["core-update"],
+        // S1.18 slice 2a: drain-queue takes only the fixed queue path; any other is a usage error before any read
+        &["drain-queue", "--queue", "/q"],
+        &["drain-queue", "--queue", "/run/nv-stx/updater/queue"],
+        &["drain-queue", "--queue", "/run/nv-stx/helper/queue/"],
+        &["drain-queue", "--queue", "/run/nv-stx/helper/queue", "x"],
     ] {
         let calls = Cell::new(0);
         let code = dispatch(
@@ -1177,13 +1182,13 @@ fn ct_dep_80_u14_argv_other_than_prepare_exits_64_before_any_read() {
                 calls.set(calls.get() + 1);
                 0
             },
+            || {
+                calls.set(calls.get() + 1);
+                0
+            },
         );
         assert_eq!(code, EX_USAGE, "argv {words:?}");
-        assert_eq!(
-            calls.get(),
-            0,
-            "argv {words:?} reached prepare or core-update"
-        );
+        assert_eq!(calls.get(), 0, "argv {words:?} reached a verb");
         assert_eq!(parse_argv(&argv(words)), Verb::Usage);
     }
     // PRESERVE
@@ -1195,7 +1200,8 @@ fn ct_dep_80_u14_argv_other_than_prepare_exits_64_before_any_read() {
                 calls.set(calls.get() + 1);
                 0
             },
-            || panic!("core-update ran")
+            || panic!("core-update ran"),
+            || panic!("drain ran")
         ),
         0
     );
@@ -1204,23 +1210,27 @@ fn ct_dep_80_u14_argv_other_than_prepare_exits_64_before_any_read() {
         dispatch(
             &argv(&["--version"]),
             || panic!("prepare ran"),
-            || panic!("core-update ran")
+            || panic!("core-update ran"),
+            || panic!("drain ran")
         ),
         0
-    );
-    assert_eq!(
-        dispatch(
-            &argv(&["drain-queue", "--queue", "/q"]),
-            || panic!("prepare ran"),
-            || panic!("core-update ran")
-        ),
-        EX_UNAVAILABLE
     );
     // the one core-update argv reaches the action, and its status is the action's
     assert_eq!(
         dispatch(
             &argv(&["core-update", "--queue", "/run/nv-stx/updater/queue"]),
             || panic!("prepare ran"),
+            || 78,
+            || panic!("drain ran")
+        ),
+        78
+    );
+    // S1.18 slice 2a: drain-queue on the fixed queue runs the drain and returns its status
+    assert_eq!(
+        dispatch(
+            &argv(&["drain-queue", "--queue", "/run/nv-stx/helper/queue"]),
+            || panic!("prepare ran"),
+            || panic!("core-update ran"),
             || 78
         ),
         78
@@ -1232,6 +1242,10 @@ fn ct_dep_80_u14_argv_other_than_prepare_exits_64_before_any_read() {
             "/run/nv-stx/updater/queue"
         ])),
         Verb::CoreUpdate
+    );
+    assert_eq!(
+        parse_argv(&argv(&["drain-queue", "--queue", "/run/nv-stx/helper/queue"])),
+        Verb::DrainQueue
     );
 }
 
