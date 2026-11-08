@@ -16,7 +16,10 @@
 //!   checked first, as below), the shares combined into ARR, the SEK unwrapped from its escrow, the sealed AuSK
 //!   opened into a locked arena slot, then the store opened and every value checked. An absent or empty store is
 //!   refused (`KMS_STATE_CORRUPT`, exit 78) and never created; so are fewer than k shares, a foreign AuSK key, a
-//!   tampered Meta or manifest, and a floor above this binary.
+//!   tampered Meta or manifest, and a floor above this binary. ARR, the SEK and the AuSK live only in locked,
+//!   non-dumpable arena slots (SEAM-22 INV-KMS-31): when an arena cannot be created or locked (`RLIMIT_MEMLOCK` too
+//!   low for the unit, `ENOMEM`, `MADV_DONTDUMP` refused) unseal refuses with exit 78 and the arena error in the log,
+//!   and no secret is ever held in pageable memory instead.
 //! - **The socket** (SEAM-19 §3.9; SEAM-12 0x0032): `--socket` (default `/run/nv-stx/kms/local.sock`) must be
 //!   `<runtime>/kms/local.sock`. The runtime directory must be a real directory (`lstat`); `kms/` is created there with
 //!   mode 0750 and group `--client-group` (default `nvstx-kmsclient`, resolved from `/etc/group` by
@@ -33,8 +36,8 @@
 //!   DNS name `kms.local`.
 //! - **The session** is [`crate::session`]: decisions over the store's view, grants recorded in the store.
 //!
-//! Exits (`nv_stx_runtime::exit`): 64 usage, 78 an input, the state store or the bind refused (the log names the
-//! SEAM-22 code), 70 a local failure, 0 after a stop signal (SIGTERM/SIGINT). `READY=1` follows the bind;
+//! Exits (`nv_stx_runtime::exit`): 64 usage, 78 an input, the state store (unseal included, an unlockable secret
+//! arena among them) or the bind refused (the log names the SEAM-22 code or the arena error), 70 a local failure, 0 after a stop signal (SIGTERM/SIGINT). `READY=1` follows the bind;
 //! `STOPPING=1` the stop signal.
 
 use std::fs::{self, File};
@@ -374,6 +377,7 @@ pub(crate) fn open_authority(
         },
     );
     // SEAM-22 INV-KMS-06: serve opens only a store genesis created; an absent or empty one is refused, never created
+    // SEAM-22 INV-KMS-31: an arena that cannot be locked refuses unseal here (exit 78), never a pageable fallback
     let opened = open_store(&store_dir(state_dir), &opts, &pinned, &m, shares)
         .map_err(|e| format!("state store refused: {e}"))?;
     if !opened.rejected.is_empty() {

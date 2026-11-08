@@ -23,9 +23,9 @@
 //!    the bundle assembled, signed by the AuSK and checked with [`verify_bundle`] before it is returned.
 //!
 //! ARR, every `BK`, every share and the AuSK private key live only in [`SecretArena`] slots. The SEK generations sit
-//! in `Zeroizing` heap buffers, because [`SekSource`] hands out references (a reference-returning arena accessor is
-//! owed, SEAM-15 OD-KEY-23); a decoded [`Share`] and the Shamir result are `Zeroizing` and dropped at once. No
-//! refusal, `Debug` output or log line carries a secret byte.
+//! in `Zeroizing` heap buffers (this module predates [`SekSource`]'s closure-only access; moving them into a locked
+//! slot, as `seal::unseal::SekKeys` holds the serve path's SEK, is owed); a decoded [`Share`] and the Shamir result
+//! are `Zeroizing` and dropped at once. No refusal, `Debug` output or log line carries a secret byte.
 
 use std::fmt;
 use std::io::{ErrorKind, Read};
@@ -357,15 +357,22 @@ struct EscrowedSek {
 }
 
 impl SekSource for EscrowedSek {
-    fn current(&self) -> (u32, &[u8; KEY_LEN]) {
-        (self.newest.0, &**self.newest.1)
+    fn with_current(&self, f: &mut dyn FnMut(u32, &[u8; KEY_LEN])) -> bool {
+        f(self.newest.0, &**self.newest.1);
+        true
     }
 
-    fn by_generation(&self, generation: u32) -> Option<&[u8; KEY_LEN]> {
-        std::iter::once(&self.newest)
+    fn with_generation(&self, generation: u32, f: &mut dyn FnMut(&[u8; KEY_LEN])) -> bool {
+        match std::iter::once(&self.newest)
             .chain(&self.older)
             .find(|(g, _)| *g == generation)
-            .map(|(_, k)| &***k)
+        {
+            Some((_, k)) => {
+                f(&***k);
+                true
+            }
+            None => false,
+        }
     }
 }
 
@@ -724,7 +731,7 @@ pub fn export_bundle(
         .map_err(|e| store_refusal(&e))?;
 
     // SEAM-22 INV-KMS-29: state that is not the manifest's authority's, epoch's or officer set's is refused.
-    let (current_generation, _) = sek.current();
+    let current_generation = sek.newest.0;
     let a = &snap.authority;
     if a.authority_id != authority
         || a.epoch != m.epoch

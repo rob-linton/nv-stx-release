@@ -42,6 +42,9 @@ nv-stx-kms-client = { workspace = true }
 # src/tests.rs only: empties a genesis-created state store in place (every table dropped), the refusal serve's startup
 # must report as KMS_STATE_CORRUPT; the store's own format stays kms-core's
 redb = { workspace = true }
+# src/tests.rs only: lowers the soft RLIMIT_MEMLOCK in a child test process (and reads the page size), so startup's
+# fail-closed refusal of an unlockable SEK arena runs for real (SEAM-22 INV-KMS-31); safe syscall wrappers, no unsafe
+rustix = { workspace = true, features = ["process", "param"] }
 
 [lints]
 workspace = true

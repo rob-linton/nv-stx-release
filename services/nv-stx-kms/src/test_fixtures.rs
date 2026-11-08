@@ -37,7 +37,7 @@ use nv_stx_kms_core::state::records::{
 };
 use nv_stx_kms_core::state::{
     AuskSigner, AuthoritySigner, EntryContext, LineageCreate, OpenOptions as StoreOptions, Store,
-    VersionCreate,
+    VersionCreate, with_current_sek,
 };
 use nv_stx_kms_proto::keyref::{KeyDomain, KeyRef, KeyVersion};
 use nv_stx_kms_proto::lease_types::AuthorityStamp;
@@ -204,7 +204,9 @@ pub(crate) fn genesis(state_dir: &Path, g: Genesis) -> Fixture {
         rng.fill(k.as_mut_slice()).unwrap();
         k
     };
-    let (arr, sek, canary) = (key(), key(), key());
+    let (arr, canary) = (key(), key());
+    // SEAM-22 INV-KMS-31: the SEK is drawn into its locked arena slot, as kms-feasibility genesis does
+    let sek = SekKeys::generate(NonZeroU32::MIN, &rng).unwrap();
     let authority_id = Id16(random16());
     let (epoch, recovery_generation) = (1u32, 1u64);
     let ctx = |secret| EscrowContext {
@@ -226,6 +228,8 @@ pub(crate) fn genesis(state_dir: &Path, g: Genesis) -> Fixture {
     } else {
         ShamirParams::production(g.k, g.n).unwrap()
     };
+    let (sek_wrapped, sek_commitment) =
+        with_current_sek(&sek, |_, k| (wrap(&sek_ctx, k), commitment(k, &sek_ctx))).unwrap();
     let shares = shamir::split(&arr, params, &rng).unwrap();
     let officers = shares
         .iter()
@@ -255,8 +259,8 @@ pub(crate) fn genesis(state_dir: &Path, g: Genesis) -> Fixture {
             secret_kind: SecretKind::Sek,
             recovery_generation,
             secret_generation: Some(sek_generation),
-            wrapped: wrap(&sek_ctx, sek.as_slice()),
-            commitment: commitment(sek.as_slice(), &sek_ctx),
+            wrapped: sek_wrapped,
+            commitment: sek_commitment,
         }],
         canary_escrow: EscrowRecord {
             scope: EscrowScope::Authority,
@@ -314,7 +318,7 @@ pub(crate) fn genesis(state_dir: &Path, g: Genesis) -> Fixture {
             state_dir,
             &f,
             params,
-            SekKeys::single(sek_generation, sek.clone()),
+            sek,
             signer,
             ausk.public_key().as_der().unwrap().as_ref().to_vec(),
             g.revoke_v1,

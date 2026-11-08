@@ -30,6 +30,7 @@ use nv_stx_identity::cert::{
 };
 use nv_stx_identity::keystore::{KeyStoreError, ServiceKeyStore};
 use nv_stx_identity::tls::{TlsProfile, kms_client_config, verify_negotiated};
+use nv_stx_kms_core::hierarchy::KEY_LEN;
 use nv_stx_kms_core::policy::KeyVersionState;
 use nv_stx_kms_core::seal::shamir::Share;
 use nv_stx_kms_core::state::records::RevocationReason;
@@ -510,6 +511,108 @@ fn startup_needs_k_shares_and_the_pinned_ausk() {
         )
         .unwrap();
     }
+}
+
+const ARENA_CHILD_ENV: &str = "NVSTX_KMS_SERVE_ARENA_CHILD";
+
+/// Sets this process's soft `RLIMIT_MEMLOCK` (the hard limit stays; lowering needs no privilege).
+fn set_memlock(bytes: u64) {
+    use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+    let hard = getrlimit(Resource::Memlock).maximum;
+    setrlimit(
+        Resource::Memlock,
+        Rlimit {
+            current: Some(bytes),
+            maximum: hard,
+        },
+    )
+    .expect("HARNESS: a soft memlock limit at or below the hard one needs no privilege");
+}
+
+/// DENY (SEAM-22 INV-KMS-31, in a child process whose soft `RLIMIT_MEMLOCK` it lowers after genesis): with no
+/// lockable memory startup is refused naming the mlock refusal, and `serve` itself exits 78 (`exit::CONFIG`, "the
+/// state store ... refused") before any socket exists; with one page (ARR's arena locks, the SEK's does not) startup
+/// is still refused. ALLOW: with two pages (ARR and SEK, then SEK and AuSK) the same state starts.
+#[test]
+fn startup_refuses_when_the_sek_cannot_be_locked() {
+    if std::env::var_os(ARENA_CHILD_ENV).is_none() {
+        let test = "tests::startup_refuses_when_the_sek_cannot_be_locked";
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test, "--nocapture", "--test-threads", "1"])
+            .env(ARENA_CHILD_ENV, "1")
+            .env_remove("NOTIFY_SOCKET")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("1 passed"),
+            "child {test}: {}\n--- stdout\n{stdout}\n--- stderr\n{}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        return;
+    }
+    use std::os::fd::AsRawFd;
+    use std::process::ExitCode;
+    let (s, state_dir, f) = state_only("arena", DEV);
+    let p = pki(&s.0, &NodeId::from_bytes(f.node).unwrap());
+    let public = s.0.join("ausk.pub");
+    write_file(&public, &f.ausk_public, 0o644);
+    let share = s.0.join("share");
+    write_file(&share, &f.shares[0], 0o600);
+    let socket = s.0.join("run").join("kms").join("local.sock");
+    let page = rustix::param::page_size();
+
+    set_memlock(0);
+    let e = refused(&state_dir, &f, &f.all_shares());
+    assert!(e.contains("mlock failed"), "{e}");
+    let share_fd = fs::File::open(&share).unwrap();
+    let args: Vec<String> = [
+        "--state-dir",
+        &state_dir.display().to_string(),
+        "--ausk-public",
+        &public.display().to_string(),
+        "--share-fd",
+        &share_fd.as_raw_fd().to_string(),
+        "--separation",
+        "dpu",
+        "--cert-chain",
+        &p.cert_chain.display().to_string(),
+        "--key-file",
+        &p.key_file.display().to_string(),
+        "--client-ca",
+        &p.client_ca.display().to_string(),
+        "--client-uid",
+        "1001",
+        "--socket",
+        &socket.display().to_string(),
+    ]
+    .iter()
+    .map(|a| (*a).to_owned())
+    .collect();
+    let debug = |c: ExitCode| format!("{c:?}");
+    assert_ne!(
+        debug(ExitCode::from(nv_stx_runtime::exit::CONFIG)),
+        debug(ExitCode::from(nv_stx_runtime::exit::OK)),
+        "HARNESS: ExitCode's Debug shows the status"
+    );
+    assert_eq!(
+        debug(serve::serve_main(&args)),
+        debug(ExitCode::from(nv_stx_runtime::exit::CONFIG)),
+        "serve refuses to start with exit 78"
+    );
+    assert!(!socket.exists(), "nothing listens");
+
+    set_memlock(page as u64);
+    drop(
+        nv_stx_kms_core::secret_memory::SecretArena::new(page, KEY_LEN)
+            .expect("HARNESS: one page locks under a one-page limit (ARR's arena fits)"),
+    );
+    let e = refused(&state_dir, &f, &f.all_shares());
+    assert!(e.contains("mlock failed"), "the SEK arena is refused: {e}");
+
+    set_memlock(2 * page as u64);
+    serve::open_authority(&state_dir, &f.ausk_public, &f.all_shares(), Separation::Dpu).unwrap();
 }
 
 // ---- sessions

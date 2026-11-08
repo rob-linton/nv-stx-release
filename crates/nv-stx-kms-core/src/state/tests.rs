@@ -178,11 +178,16 @@ fn software(sv: u32) -> ReleaseFloor {
 
 struct TestSek([u8; KEY_LEN]);
 impl SekSource for TestSek {
-    fn current(&self) -> (u32, &[u8; KEY_LEN]) {
-        (1, &self.0)
+    fn with_current(&self, f: &mut dyn FnMut(u32, &[u8; KEY_LEN])) -> bool {
+        f(1, &self.0);
+        true
     }
-    fn by_generation(&self, generation: u32) -> Option<&[u8; KEY_LEN]> {
-        (generation == 1).then_some(&self.0)
+    fn with_generation(&self, generation: u32, f: &mut dyn FnMut(&[u8; KEY_LEN])) -> bool {
+        if generation != 1 {
+            return false;
+        }
+        f(&self.0);
+        true
     }
 }
 fn sek() -> Arc<dyn SekSource> {
@@ -1495,10 +1500,10 @@ fn raw_get(dir: &TempDir, table_name: &str, key: &[u8]) -> Option<Vec<u8>> {
 /// A SEK source that fails the test if it is used: a check that passes with it ran before unseal.
 struct NoSek;
 impl SekSource for NoSek {
-    fn current(&self) -> (u32, &[u8; KEY_LEN]) {
+    fn with_current(&self, _f: &mut dyn FnMut(u32, &[u8; KEY_LEN])) -> bool {
         panic!("the SEK was used by a pre-unseal check")
     }
-    fn by_generation(&self, _generation: u32) -> Option<&[u8; KEY_LEN]> {
+    fn with_generation(&self, _generation: u32, _f: &mut dyn FnMut(&[u8; KEY_LEN])) -> bool {
         panic!("the SEK was used by a pre-unseal check")
     }
 }

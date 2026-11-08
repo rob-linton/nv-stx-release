@@ -521,12 +521,12 @@ pub fn store_seal(
     store_seal_with(sek, sek_generation, &ctx.encode(), plaintext, salt, nonce)
 }
 
-fn store_open_raw<'a>(
-    sek_for: impl Fn(u32) -> Option<&'a [u8; KEY_LEN]>,
-    ctx: &[u8],
-    value: &[u8],
-) -> Result<Zeroizing<Vec<u8>>, StoreGcmError> {
-    use aws_lc_rs::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
+/// The SEK generation a `kms-store-gcm-v1` value names, after the same version and length checks [`store_open`]
+/// makes first (so a caller that looks the SEK up by closure refuses exactly as [`store_open`] does).
+///
+/// # Errors
+/// [`StoreGcmError::UnknownVersion`] or [`StoreGcmError::Truncated`].
+pub fn store_value_generation(value: &[u8]) -> Result<u32, StoreGcmError> {
     let (&version, rest) = value.split_first().ok_or(StoreGcmError::Truncated)?;
     // SEAM-22 INV-KMS-34: an unknown value version is rejected, never reinterpreted.
     if version != STORE_GCM_V1 {
@@ -535,12 +535,22 @@ fn store_open_raw<'a>(
     if value.len() < STORE_GCM_V1_OVERHEAD {
         return Err(StoreGcmError::Truncated);
     }
-    let (gen_bytes, rest) = rest.split_at(4);
+    let mut g = [0u8; 4];
+    g.copy_from_slice(rest.get(..4).ok_or(StoreGcmError::Truncated)?);
+    Ok(u32::from_be_bytes(g))
+}
+
+fn store_open_raw<'a>(
+    sek_for: impl Fn(u32) -> Option<&'a [u8; KEY_LEN]>,
+    ctx: &[u8],
+    value: &[u8],
+) -> Result<Zeroizing<Vec<u8>>, StoreGcmError> {
+    use aws_lc_rs::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
+    let generation = store_value_generation(value)?;
+    // version byte and generation, both checked above
+    let rest = value.get(5..).ok_or(StoreGcmError::Truncated)?;
     let (salt, rest) = rest.split_at(16);
     let (nonce, sealed) = rest.split_at(12);
-    let mut g = [0u8; 4];
-    g.copy_from_slice(gen_bytes);
-    let generation = u32::from_be_bytes(g);
     let sek = sek_for(generation).ok_or(StoreGcmError::UnknownSekGeneration(generation))?;
     let mut s = [0u8; 16];
     s.copy_from_slice(salt);
@@ -679,6 +689,25 @@ pub fn kwp_ctx_v1_unwrap<C: NxkContext>(
     wrapped: &[u8],
 ) -> Result<Zeroizing<Vec<u8>>, HierarchyError> {
     unwrap_raw(wrapping_key, &ctx.encode(), wrapped)
+}
+
+/// `kms-kwp-ctx-v1` unwrap straight into `out` (a locked arena slot), with no intermediate buffer of this crate's;
+/// returns the unwrapped length. `out` must hold at least `wrapped.len() - 8` bytes. On an error `out` may hold
+/// partial bytes: the caller wipes it (a slot zeroizes on drop).
+///
+/// # Errors
+/// [`HierarchyError::UnwrapFailed`] as [`kwp_ctx_v1_unwrap`], also when `out` is too short.
+pub fn kwp_ctx_v1_unwrap_into<C: NxkContext>(
+    wrapping_key: &[u8; KEY_LEN],
+    ctx: &C,
+    wrapped: &[u8],
+    out: &mut [u8],
+) -> Result<usize, HierarchyError> {
+    let k = derive_kwp_key(wrapping_key, &ctx.encode())?;
+    let kek = AesKek::new(&AES_256, k.as_slice()).map_err(|_| HierarchyError::Crypto)?;
+    kek.unwrap_with_padding(wrapped, out)
+        .map(|plain| plain.len())
+        .map_err(|_| HierarchyError::UnwrapFailed)
 }
 
 fn commitment_raw(secret: &[u8], context: &[u8]) -> [u8; 32] {

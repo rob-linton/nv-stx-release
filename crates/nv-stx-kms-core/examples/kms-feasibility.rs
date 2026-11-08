@@ -131,7 +131,7 @@ use nv_stx_kms_core::state::records::{
 };
 use nv_stx_kms_core::state::{
     AuskSigner, AuthoritySigner, EntryContext, LineageCreate, OpenOptions as StoreOpenOptions,
-    Store, StoreError, VersionCreate,
+    Store, StoreError, VersionCreate, with_current_sek,
 };
 use nv_stx_kms_proto::keyref::{KeyDomain, KeyRef, KeyVersion};
 use nv_stx_kms_proto::lease_types::{
@@ -1499,11 +1499,14 @@ fn genesis_core(
         .create(&unseal_dir)
         .map_err(|e| format!("{}: {e}", unseal_dir.display()))?;
     let rng = SystemRandom::new();
-    // SEAM-22 INV-KMS-31: ARR, SEK and the canary live in the locked, non-dumpable arena.
+    // SEAM-22 INV-KMS-31: ARR, SEK and the canary live in the locked, non-dumpable arena; the SEK in its own arena
+    // slot for its whole life here (SekKeys), lent only to the escrow wrap, its commitment and the store.
+    let sek_generation = NonZeroU32::MIN;
+    let sek = SekKeys::generate(sek_generation, &rng).map_err(|e| e.to_string())?;
     let arena =
         SecretArena::new(rustix::param::page_size(), SECRET_LEN).map_err(|e| e.to_string())?;
-    let mut slots = Vec::with_capacity(3);
-    for _ in 0..3 {
+    let mut slots = Vec::with_capacity(2);
+    for _ in 0..2 {
         let mut s = arena.alloc().map_err(|e| e.to_string())?;
         s.fill(|b| rng.fill(b))
             .ok_or("arena slot unavailable")?
@@ -1522,7 +1525,7 @@ fn genesis_core(
         .flatten()
         .ok_or_else(|| "arena slot unavailable or not 32 bytes".to_owned())
     };
-    let (arr, sek, canary) = (key_of(0)?, key_of(1)?, key_of(2)?);
+    let (arr, canary) = (key_of(0)?, key_of(1)?);
     let authority_id = random_id(&rng)?;
     let (epoch, recovery_generation) = (1u32, 1u64);
     let ctx = |secret| EscrowContext {
@@ -1531,7 +1534,6 @@ fn genesis_core(
         secret,
         recovery_generation,
     };
-    let sek_generation = NonZeroU32::MIN;
     let sek_ctx = ctx(EscrowSecret::Sek {
         generation: sek_generation,
     });
@@ -1542,6 +1544,10 @@ fn genesis_core(
             .try_into()
             .map_err(|_| "wrapped length is not 40".to_owned())
     };
+    let (sek_wrapped, sek_commitment) = with_current_sek(&sek, |_, k| {
+        wrap(&sek_ctx, k).map(|w| (w, commitment(k, &sek_ctx)))
+    })
+    .ok_or("SEK arena slot unavailable")??;
     let shares = shamir::split(&arr, params, &rng).map_err(|e| format!("split: {e:?}"))?;
     let mut officers = Vec::with_capacity(shares.len());
     for s in &shares {
@@ -1569,8 +1575,8 @@ fn genesis_core(
             secret_kind: SecretKind::Sek,
             recovery_generation,
             secret_generation: Some(sek_generation),
-            wrapped: wrap(&sek_ctx, sek.as_slice())?,
-            commitment: commitment(sek.as_slice(), &sek_ctx),
+            wrapped: sek_wrapped,
+            commitment: sek_commitment,
         }],
         canary_escrow: EscrowRecord {
             scope: EscrowScope::Authority,
@@ -1605,8 +1611,11 @@ fn genesis_core(
             .to_pkcs8v1()
             .map_err(|_| "AuSK encoding failed".to_owned())?;
         let ctx = ausk_seal_context(authority_id, ausk_key_id, recovery_generation);
-        let wrapped =
-            kwp_ctx_v1_wrap(&sek, &ctx, pkcs8.as_ref()).map_err(|e| format!("AuSK seal: {e:?}"))?;
+        // SEAM-22 INV-KMS-31: the SEK is lent from its arena slot to the wrap only, never copied out
+        let wrapped = with_current_sek(&sek, |_, k| {
+            kwp_ctx_v1_wrap(k, &ctx, pkcs8.as_ref()).map_err(|e| format!("AuSK seal: {e:?}"))
+        })
+        .ok_or("SEK arena slot unavailable")??;
         encode_sealed_ausk(ausk_key_id, sek_generation, &wrapped)
     };
     let mut ids = [Id16::default(); KEY_STATE_IDS.len()];
@@ -1635,7 +1644,7 @@ fn genesis_core(
         &ids,
         params,
         security_version,
-        SekKeys::single(sek_generation, sek.clone()),
+        sek,
         signer,
         ausk_spki,
     )?;
@@ -1647,10 +1656,10 @@ fn genesis_core(
             .map_err(|e| format!("share sink: {e}"))?;
     }
     publish_no_clobber(&manifest_file, &bytes, 0o600)?;
-    // "Seal": every secret (slots, copies, shares, AuSK) is dropped here; the process then exits. The AuSK survives
-    // only as `sealed_ausk` and in the store, each of which opens under the SEK, which opens only under ARR from k
-    // shares.
-    drop((arr, sek, canary, slots, shares, ausk, ausk_pkcs8));
+    // "Seal": every secret (slots, copies, shares, AuSK) is dropped here (the SEK went with the store genesis_store
+    // opened, its slot zeroized); the process then exits. The AuSK survives only as `sealed_ausk` and in the store,
+    // each of which opens under the SEK, which opens only under ARR from k shares.
+    drop((arr, canary, slots, shares, ausk, ausk_pkcs8));
     // The `lease` key state (no secret), after the commit point: a genesis cut short here leaves a manifest without
     // key state, which `lease` refuses, and never a key state a rerun would collide with.
     write_key_state(
@@ -1764,7 +1773,11 @@ fn unseal_to_arena(
         .ok_or("arena slot unavailable")?;
     let rejected = combined.rejected.clone();
     drop(combined);
-    let mut sek = arena.alloc().map_err(|e| e.to_string())?;
+    // SEAM-22 INV-KMS-31: the SEK lives in a locked arena of its own, as `SekKeys` holds it on the serve path; when that
+    // arena cannot be created or locked, unseal refuses (the slot keeps the mapping alive)
+    let mut sek = SecretArena::new(KEY_LEN, KEY_LEN)
+        .and_then(|a| a.alloc())
+        .map_err(|e| e.to_string())?;
     let (newest, older) = m
         .sek_escrows
         .split_last()
@@ -4270,6 +4283,98 @@ mod tests {
         idx.iter()
             .map(|&i| Share::decode(&a.shares[i]).unwrap())
             .collect()
+    }
+
+    const ARENA_CHILD_ENV: &str = "NVSTX_KMS_FEASIBILITY_ARENA_CHILD";
+
+    /// Sets this process's soft `RLIMIT_MEMLOCK` (the hard limit stays; lowering needs no privilege).
+    fn set_memlock(bytes: u64) {
+        use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+        let hard = getrlimit(Resource::Memlock).maximum;
+        setrlimit(
+            Resource::Memlock,
+            Rlimit {
+                current: Some(bytes),
+                maximum: hard,
+            },
+        )
+        .expect("HARNESS: a soft memlock limit at or below the hard one needs no privilege");
+    }
+
+    /// DENY (SEAM-22 INV-KMS-31, run in a child process whose soft `RLIMIT_MEMLOCK` it lowers): with no lockable
+    /// memory `genesis` refuses and writes no manifest, `unseal` and the store open refuse naming the mlock refusal,
+    /// and `key-revoke` exits `EXIT_REFUSED`; with one page (ARR's arena locks, the SEK's does not) `unseal` still
+    /// refuses. ALLOW: with two pages `unseal` and the store open succeed.
+    #[test]
+    fn inv_kms_31_unseal_paths_refuse_without_locked_memory() {
+        if std::env::var_os(ARENA_CHILD_ENV).is_none() {
+            let module = module_path!();
+            let test = format!(
+                "{}::inv_kms_31_unseal_paths_refuse_without_locked_memory",
+                module.split_once("::").map_or(module, |(_, rest)| rest)
+            );
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &test, "--nocapture", "--test-threads", "1"])
+                .env(ARENA_CHILD_ENV, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success() && stdout.contains("1 passed"),
+                "child {test}: {}\n--- stdout\n{stdout}\n--- stderr\n{}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return;
+        }
+        let a = make_authority("arena", 1, 1, TOOL_SECURITY_VERSION);
+        let inputs = TempDir::new("arena-in");
+        let public = inputs.file("ausk.pub", &a.public);
+        let share = inputs.file("share", &a.shares[0]);
+        let m = read_manifest(&a.state.0).unwrap();
+        let page = rustix::param::page_size();
+
+        set_memlock(0);
+        let fresh = TempDir::new("arena-genesis");
+        let (_p, sink) = share_file(&fresh, "share-0");
+        let e = genesis_core(
+            &fresh.0,
+            ShamirParams::development(),
+            vec![sink],
+            &fresh.0.join("ausk.pub"),
+            TOOL_SECURITY_VERSION,
+        )
+        .unwrap_err();
+        assert!(e.contains("mlock failed"), "{e}");
+        assert!(
+            !manifest_path(&fresh.0).exists(),
+            "a refused genesis writes no manifest"
+        );
+        let e = unseal_core(&a.state.0, &a.public, &shares_of(&a, &[0])).unwrap_err();
+        assert!(e.contains("mlock failed"), "{e}");
+        let e = open_dev_store(&a.state.0, &m, &a.public, &shares_of(&a, &[0])).unwrap_err();
+        assert!(e.contains("mlock failed"), "{e}");
+        let f = File::open(&share).unwrap();
+        let args: Vec<String> = vec![
+            "--state-dir".into(),
+            a.state.0.display().to_string(),
+            "--version".into(),
+            "1".into(),
+            "--ausk-public".into(),
+            public.display().to_string(),
+            "--share-fd".into(),
+            f.as_raw_fd().to_string(),
+        ];
+        assert_eq!(cmd_key_revoke(&args), EXIT_REFUSED);
+
+        set_memlock(page as u64);
+        drop(SecretArena::new(page, 32).expect("HARNESS: one page locks under a one-page limit"));
+        let e = unseal_core(&a.state.0, &a.public, &shares_of(&a, &[0])).unwrap_err();
+        assert!(e.contains("mlock failed"), "the SEK arena is refused: {e}");
+
+        set_memlock(2 * page as u64);
+        unseal_core(&a.state.0, &a.public, &shares_of(&a, &[0])).unwrap();
+        open_dev_store(&a.state.0, &m, &a.public, &shares_of(&a, &[0])).unwrap();
     }
 
     /// DENY: `key-revoke` while a running serve holds the store exits non-zero (`EXIT_REFUSED`, `NOT_REVOKED`) and the
