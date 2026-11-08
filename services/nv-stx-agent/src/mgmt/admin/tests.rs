@@ -6,12 +6,14 @@
     clippy::unwrap_used,
     clippy::expect_used,
     clippy::panic,
-    clippy::indexing_slicing
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects
 )] // test module; SEAM-01 §3.11
 
 use std::io::Cursor;
 use std::os::unix::fs::MetadataExt;
 
+use nv_stx_config::dev_grant_record as grant_rec;
 use nv_stx_config::devmode::NodeMode;
 use nv_stx_telemetry::audit::kinds::DEV_MODE_REFUSED;
 
@@ -310,4 +312,324 @@ fn the_real_socket_refuses_the_builders_non_root_uid() {
     assert_eq!(refused_actions(&c), vec![ACTION_ENABLE]);
     assert_eq!(c.mode_frames(), 0);
     assert_eq!(c.dev.state().mode, NodeMode::Production);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// POST /local/v1/development/grants (WP-D1-05 task 5; XO ruling (A), nv-stx-59's amendment)
+// ---------------------------------------------------------------------------------------------------------------
+
+const BUILD: &str = "sha256:5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e";
+
+/// A grant body for `pid`.
+fn grant_body(pid: u32) -> String {
+    format!(
+        r#"{{"target_build":"{BUILD}","pid":{pid},"capabilities":["step","attach"],"ttl_s":600,"target_kind":"provider"}}"#
+    )
+}
+
+/// The `0x0051` frames in the journal.
+fn grant_frames(c: &DevCard) -> Vec<nv_stx_journal::frame::Frame> {
+    c.frames()
+        .into_iter()
+        .filter(|f| f.record_type == grant_rec::RECORD_TYPE)
+        .collect()
+}
+
+/// This test process: a pid that is running, whose `/proc/<pid>/stat` the builder can read.
+fn own_pid() -> u32 {
+    std::process::id()
+}
+
+/// Field 22 of `/proc/<pid>/stat`, read by this test on its own: the fields after the last `)` counted from field 3.
+fn oracle_start_time(pid: u32) -> u64 {
+    let text = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+    let after = &text[text.rfind(')').unwrap() + 1..];
+    let fields: Vec<&str> = after.split(' ').filter(|s| !s.is_empty()).collect();
+    fields[22 - 3].trim().parse().unwrap()
+}
+
+/// CLOCK_BOOTTIME in ms from `/proc/uptime`, read by this test on its own.
+fn oracle_uptime_ms() -> u64 {
+    let text = std::fs::read_to_string("/proc/uptime").unwrap();
+    let first = text.split(' ').next().unwrap();
+    let (s, cs) = first.split_once('.').unwrap();
+    s.parse::<u64>().unwrap() * 1000 + cs.parse::<u64>().unwrap() * 10
+}
+
+/// The kernel's boot_id, read by this test on its own.
+fn oracle_boot_id() -> [u8; 16] {
+    let text = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap();
+    let hex: String = text.trim().chars().filter(|c| *c != '-').collect();
+    let mut out = [0u8; 16];
+    for (i, o) in out.iter_mut().enumerate() {
+        *o = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap();
+    }
+    out
+}
+
+/// DENY: a non-root peer is refused 403 `MGT_LOCAL_ONLY_OPERATION` before its body is read (the declared body never
+/// arrives), audited `dev.mode.refused` with audit_code 1 `unrouted`; no `0x0051` is written, in development too.
+#[test]
+fn the_grant_route_refuses_a_non_root_peer_before_its_body() {
+    let d = tmp("admin-grant-peer");
+    let c = dev_card(&d.0, true);
+    let (status, _) = ask(&c.dev, ROOT, &keyed(ENABLE_PATH, ENABLE_BODY));
+    assert_eq!(status, 202);
+    let head_only = String::from_utf8(request(
+        "POST",
+        GRANTS_PATH,
+        &format!("idempotency-key: {KEY}\r\n"),
+        "",
+    ))
+    .unwrap()
+    .replace("content-length: 0", "content-length: 64")
+    .into_bytes();
+    let (status, body) = ask(&c.dev, PEER, &head_only);
+    assert_eq!(status, 403);
+    assert_eq!(detail(&body), "MGT_LOCAL_ONLY_OPERATION");
+    let (status, _) = ask(&c.dev, PEER, &keyed(GRANTS_PATH, &grant_body(own_pid())));
+    assert_eq!(status, 403);
+    assert_eq!(refused_actions(&c), vec![ACTION_UNROUTED, ACTION_UNROUTED]);
+    assert!(grant_frames(&c).is_empty());
+}
+
+/// DENY (nv-stx-59's condition 3): outside the initial pid namespace the route refuses every peer, root included,
+/// before its body, audited; nothing is written.
+#[test]
+fn the_grant_route_refuses_outside_the_initial_pid_namespace() {
+    let d = tmp("admin-grant-ns");
+    let c = dev_card(&d.0, true);
+    let (status, _) = ask(&c.dev, ROOT, &keyed(ENABLE_PATH, ENABLE_BODY));
+    assert_eq!(status, 202);
+    let nested = TrustRoute {
+        packages: None,
+        initial_pid_ns: false,
+    };
+    for peer in [ROOT, PEER] {
+        let out = respond(
+            &mut Cursor::new(keyed(GRANTS_PATH, &grant_body(own_pid()))),
+            peer,
+            &c.dev,
+            &nested,
+        )
+        .unwrap();
+        let (status, body) = split(&out);
+        assert_eq!((status, detail(&body)), (403, "MGT_LOCAL_ONLY_OPERATION"));
+    }
+    assert_eq!(refused_actions(&c), vec![ACTION_UNROUTED, ACTION_UNROUTED]);
+    assert!(grant_frames(&c).is_empty());
+}
+
+/// DENY: root on a node in production is refused 409 `MGT_DEV_MODE_REQUIRED` and audited; no grant.
+#[test]
+fn the_grant_route_refuses_production_with_409() {
+    let d = tmp("admin-grant-prod");
+    let c = dev_card(&d.0, true);
+    let (status, body) = ask(&c.dev, ROOT, &keyed(GRANTS_PATH, &grant_body(own_pid())));
+    assert_eq!(
+        (status, detail(&body)),
+        (409, "MGT_DEV_MODE_REQUIRED"),
+        "{body}"
+    );
+    assert_eq!(refused_actions(&c), vec![ACTION_UNROUTED]);
+    assert!(grant_frames(&c).is_empty());
+    assert_eq!(c.dev.state().mode, NodeMode::Production);
+}
+
+/// DENY (nv-stx-59's condition 3): a pid that is not running (no `/proc/<pid>`; above every pid_max) is refused 422
+/// `MGT_FIELD_INVALID` naming `pid`, with the reason in `params`, audited; no grant.
+#[test]
+fn the_grant_route_refuses_an_unknown_pid() {
+    let d = tmp("admin-grant-pid");
+    let c = dev_card(&d.0, true);
+    let (status, _) = ask(&c.dev, ROOT, &keyed(ENABLE_PATH, ENABLE_BODY));
+    assert_eq!(status, 202);
+    let (status, body) = ask(&c.dev, ROOT, &keyed(GRANTS_PATH, &grant_body(u32::MAX)));
+    assert_eq!(
+        (status, detail(&body)),
+        (422, "MGT_FIELD_INVALID"),
+        "{body}"
+    );
+    assert_eq!(body["field_errors"][0]["field_id"], "pid");
+    assert_eq!(body["params"]["reason"], "the pid is not running");
+    assert_eq!(refused_actions(&c), vec![ACTION_UNROUTED]);
+    assert!(grant_frames(&c).is_empty());
+}
+
+/// DENY: a bad body (not an object, an unknown or a missing member) is 400; each member outside its rule is 422 naming
+/// it; a GET is the concealed 404; none of them writes anything.
+#[test]
+fn the_grant_route_refuses_a_bad_body_and_an_unknown_member() {
+    let d = tmp("admin-grant-body");
+    let c = dev_card(&d.0, true);
+    let (status, _) = ask(&c.dev, ROOT, &keyed(ENABLE_PATH, ENABLE_BODY));
+    assert_eq!(status, 202);
+    let before = c.frames().len();
+    let pid = own_pid();
+    let good = grant_body(pid);
+    let swap = |from: &str, to: &str| good.replace(from, to);
+    let cases: Vec<(String, u16, &str, Option<&str>)> = vec![
+        ("[]".into(), 400, "ERR_MALFORMED_MESSAGE", None),
+        (
+            good.replace("}", r#","mode":"development"}"#),
+            400,
+            "ERR_MALFORMED_MESSAGE",
+            None,
+        ),
+        (
+            swap(r#","target_kind":"provider""#, ""),
+            400,
+            "ERR_MALFORMED_MESSAGE",
+            None,
+        ),
+        (
+            swap(r#""ttl_s":600"#, r#""ttl_s":-1"#),
+            400,
+            "ERR_MALFORMED_MESSAGE",
+            None,
+        ),
+        (
+            swap("sha256:5e5e", "sha256:5E5e"),
+            422,
+            "MGT_FIELD_INVALID",
+            Some("target_build"),
+        ),
+        (
+            swap(&format!(r#""pid":{pid}"#), r#""pid":0"#),
+            422,
+            "MGT_FIELD_INVALID",
+            Some("pid"),
+        ),
+        (
+            swap(r#"["step","attach"]"#, "[]"),
+            422,
+            "MGT_FIELD_INVALID",
+            Some("capabilities"),
+        ),
+        (
+            swap(r#"["step","attach"]"#, r#"["attach","attach"]"#),
+            422,
+            "MGT_FIELD_INVALID",
+            Some("capabilities"),
+        ),
+        (
+            swap(r#"["step","attach"]"#, r#"["attach","core"]"#),
+            422,
+            "MGT_FIELD_INVALID",
+            Some("capabilities"),
+        ),
+        (
+            swap(r#""ttl_s":600"#, r#""ttl_s":0"#),
+            422,
+            "MGT_FIELD_INVALID",
+            Some("ttl_s"),
+        ),
+        (
+            swap(r#""ttl_s":600"#, r#""ttl_s":3601"#),
+            422,
+            "MGT_FIELD_INVALID",
+            Some("ttl_s"),
+        ),
+        (
+            swap(r#""provider""#, r#""core""#),
+            422,
+            "MGT_FIELD_INVALID",
+            Some("target_kind"),
+        ),
+    ];
+    for (body, want_status, want, field) in cases {
+        let (status, got) = ask(&c.dev, ROOT, &keyed(GRANTS_PATH, &body));
+        assert_eq!((status, detail(&got)), (want_status, want), "{body}");
+        if let Some(f) = field {
+            assert_eq!(got["field_errors"][0]["field_id"], f, "{body}");
+        }
+    }
+    let (status, _) = ask(
+        &c.dev,
+        ROOT,
+        &request(
+            "GET",
+            GRANTS_PATH,
+            &format!("idempotency-key: {KEY}\r\n"),
+            "",
+        ),
+    );
+    assert_eq!(status, 404);
+    assert_eq!(c.frames().len(), before);
+}
+
+/// ALLOW: root in development writes exactly ONE batch holding the `0x0051` record and its `dev.grant.create` audit
+/// record, and answers 201. The record decodes to the request: the current epoch, the build, the pid, the start time
+/// this test reads from `/proc` itself, the capabilities (in code order), the ttl, the kernel's boot_id and a
+/// CLOCK_BOOTTIME between this test's two readings; the helper's rule (`remaining_ms`, which its `grants_of` applies)
+/// reads it as live. A second grant is a second batch with a fresh ID.
+#[test]
+fn root_in_development_writes_one_grant_batch_that_decodes_to_the_request() {
+    use nv_stx_journal::frame::{FLAG_BATCH_END, FLAG_BATCH_START};
+    use nv_stx_telemetry::audit::kinds::DEV_GRANT_CREATE;
+    let d = tmp("admin-grant-allow");
+    let c = dev_card(&d.0, true);
+    let (status, _) = ask(&c.dev, ROOT, &keyed(ENABLE_PATH, ENABLE_BODY));
+    assert_eq!(status, 202);
+    let before = c.frames().len();
+    let pid = own_pid();
+    let t0 = oracle_uptime_ms();
+    let (status, view) = ask(&c.dev, ROOT, &keyed(GRANTS_PATH, &grant_body(pid)));
+    let t1 = oracle_uptime_ms();
+    assert_eq!(status, 201, "{view}");
+    let frames = c.frames();
+    let new = &frames[before..];
+    assert_eq!(new.len(), 2, "one batch of two frames: {new:?}");
+    assert_eq!(new[0].record_type, grant_rec::RECORD_TYPE);
+    assert_eq!(new[0].payload_version, grant_rec::PAYLOAD_VERSION);
+    assert_eq!(new[1].record_type, AUDIT_RECORD);
+    assert_eq!(new[1].seq, new[0].seq + 1);
+    assert_ne!(new[0].flags & FLAG_BATCH_START, 0);
+    assert_eq!(new[0].flags & FLAG_BATCH_END, 0);
+    assert_ne!(new[1].flags & FLAG_BATCH_END, 0);
+    let rec = grant_rec::decode(&new[0].payload, new[0].payload_version).unwrap();
+    assert_eq!(rec.development_epoch.get(), 2);
+    assert_eq!(rec.build_digest.to_string(), BUILD);
+    assert_eq!(rec.pid, pid);
+    assert_eq!(rec.start_time_ticks, oracle_start_time(pid));
+    assert_eq!(
+        rec.capabilities,
+        vec![
+            grant_rec::DebugCapability::Attach,
+            grant_rec::DebugCapability::Step
+        ]
+    );
+    assert_eq!(rec.ttl_ms, 600_000);
+    assert_eq!(rec.target_kind, grant_rec::TargetKind::Provider);
+    assert_eq!(rec.actor_uid, 0);
+    assert_eq!(rec.boot_id, oracle_boot_id());
+    assert!(
+        (t0..=t1).contains(&rec.issued_boottime_ms),
+        "{t0} <= {} <= {t1}",
+        rec.issued_boottime_ms
+    );
+    let live = rec.remaining_ms(&oracle_boot_id(), oracle_uptime_ms());
+    assert!(live.is_some_and(|ms| ms <= 600_000), "{live:?}");
+    // the audit record of the same batch names the grant
+    let ev = nv_stx_telemetry::audit::decode(&new[1].payload).unwrap();
+    assert_eq!(ev.event().kind_code, DEV_GRANT_CREATE);
+    assert_eq!(ev.event().action, ACTION_UNROUTED);
+    let target = ev.event().target.as_ref().unwrap();
+    assert_eq!(target.resource_kind, "debug_grant");
+    assert_eq!(target.resource_id, rec.grant_id.as_bytes().to_vec());
+    // the answer is the record
+    assert_eq!(view["grant_id"], rec.grant_id.to_text());
+    assert_eq!(view["development_epoch"], "2");
+    assert_eq!(view["target_build"], BUILD);
+    assert_eq!(view["pid"], pid);
+    assert_eq!(view["capabilities"], serde_json::json!(["attach", "step"]));
+    assert_eq!(view["ttl_ms"], 600_000);
+    assert!(refused_actions(&c).is_empty());
+    // the mode is untouched; a second grant is a second batch with its own ID
+    assert_eq!(c.dev.state().mode, NodeMode::Development);
+    assert_eq!(c.mode_frames(), 1);
+    let (status, view2) = ask(&c.dev, ROOT, &keyed(GRANTS_PATH, &grant_body(pid)));
+    assert_eq!(status, 201);
+    assert_ne!(view2["grant_id"], view["grant_id"]);
+    assert_eq!(grant_frames(&c).len(), 2);
 }

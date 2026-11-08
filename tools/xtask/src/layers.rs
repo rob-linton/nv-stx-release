@@ -7664,6 +7664,8 @@ mod tests {
             "ConsoleBindingId",
             // the operation ID (S1.6 task 3, nv-stx ruling (a) of 8 November 2026, code first)
             "OperationId",
+            // the debug grant ID (WP-D1-05 task 5, XO ruling (A) of 8 November 2026, code first)
+            "DebugGrantId",
         ] {
             for src in forms(k) {
                 let v = mint_call_violations("nv-stx-agent", &src, &l);
@@ -7671,14 +7673,13 @@ mod tests {
             }
         }
         // DENY: every other kind, refused as outside the grant (never for a missing kind code, which would pass
-        // vacuously). DebugGrantId is agent-issued in SEAM-02 §3.2 too, but deferred until a slice needs it, so it
-        // stays refused until its own grant.
+        // vacuously). DevSessionId is the console's (SEAM-02 §3.2), never the agent's.
         for k in [
             "TenantId",
             "BucketId",
             "AdmissionId",
             "RequestId",
-            "DebugGrantId",
+            "DevSessionId",
         ] {
             for src in forms(k) {
                 let v = mint_call_violations("nv-stx-agent", &src, &l);
@@ -7697,8 +7698,8 @@ mod tests {
             l.mint_kinds().get("nv-stx-agent").cloned(),
             Some(
                 [
-                    "0x000F", "0x0010", "0x0017", "0x0018", "0x001A", "0x001B", "0x004E", "0x00A3",
-                    "0x00D0"
+                    "0x000F", "0x0010", "0x0017", "0x0018", "0x001A", "0x001B", "0x001E", "0x004E",
+                    "0x00A3", "0x00D0"
                 ]
                 .map(String::from)
                 .to_vec()

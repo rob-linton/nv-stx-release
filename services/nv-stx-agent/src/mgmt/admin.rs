@@ -1,6 +1,7 @@
 //! `agent.admin.local` (SEAM-12 0x0006; SEAM-17 §3.18.2; SEAM-19 §3.21, OD-DEP-13): the root-only Unix socket and
-//! its two routes, `POST /local/v1/development/enable` and `POST /local/v1/development/disable`. Nothing else is
-//! served here, and neither route exists on `agent.mgmt`, `agent.mgmt.local`, the console channel, `/dev/v1` or MCP.
+//! its development routes, `POST /local/v1/development/enable`, `POST /local/v1/development/disable` and `POST
+//! /local/v1/development/grants`, plus the trust reprovision route below. Nothing else is served here, and none of
+//! them exists on `agent.mgmt`, `agent.mgmt.local`, the console channel, `/dev/v1` or MCP.
 //!
 //! - **Socket.** `<runtime_dir>/agent/admin.sock`, mode 0600, the agent's own group, bound through
 //!   `nv_stx_net::bind::bind_unix` (SEAM-12 §3.4 order; a live socket is never stolen). The spec is the registry row
@@ -16,6 +17,17 @@
 //!   durable. A refused entry is 409 `state_conflict` `MGT_MODE_ENTRY_REJECTED` with `params.reasons[]` (SEAM-17
 //!   §3.18.2's check names) and `params.mode`; a disable outside development is 409 `MGT_DEV_MODE_REQUIRED`; a
 //!   persistence failure is its code (`MGT_LOCAL_PERSIST_FAILED`, `TEL_AUDIT_RESERVE_FULL`, `ERR_OUTCOME_UNKNOWN`).
+//! - **Grants** (WP-D1-05 task 5, XO ruling (A); nv-stx-59's amendment): `POST /local/v1/development/grants` issues one
+//!   `0x0051 DevelopmentGrant` ([`DevMode::create_grant`]). It stays out of the route registry, as the other
+//!   development routes do, and the enable path never writes a grant. Order as enable's: the head refusals; then, when
+//!   the agent is not in the initial pid namespace, 403 `MGT_LOCAL_ONLY_OPERATION` for every peer (neither the uid
+//!   nor the body's pid would name this host's process); then a non-root peer's 403 before its body; both audited
+//!   `dev.mode.refused` audit_code 1 `unrouted` (the route has no SEAM-17 audit_code yet); for uid 0 the framing, the
+//!   `Idempotency-Key` and the body, one object with no unknown member: `{"target_build": "sha256:<64 hex>", "pid":
+//!   <u32 ≥ 1>, "capabilities": ["attach", …], "ttl_s": <1..=3600>, "target_kind": "provider"|"plugin"}`, each member
+//!   refused 422 `MGT_FIELD_INVALID` naming it. The answer is 201 with the [`crate::devmode::GrantView`]; a node not
+//!   in development is 409 `MGT_DEV_MODE_REQUIRED`; a pid whose start time cannot be read is 422
+//!   `MGT_FIELD_INVALID` `pid` with `params.reason`; a persistence failure is its code, as for enable.
 //! - **Connections.** One at a time on the accepting thread, each bounded by [`REQUEST_DEADLINE`]: the socket is 0600,
 //!   so only uid 0 and the agent's own uid can connect at all.
 //!
@@ -42,6 +54,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use nv_stx_config::dev_grant_record::{DebugCapability, TTL_MAX_MS, TTL_MIN_MS, TargetKind};
 use nv_stx_errors::map::problem::ParamValue;
 use nv_stx_errors::{ErrorCode, err, mgt};
 use nv_stx_net::bind::{BindPlan, UnixListenerHandle, bind_unix};
@@ -50,6 +63,7 @@ use nv_stx_net::plane::NetworkPlane;
 use nv_stx_net::registry::{
     EnableCondition, ListenerId, ListenerSpec, ListenerTransport, PreAuthClass, ServiceKind,
 };
+use nv_stx_types::artifact::ArtifactDigest;
 use serde::Deserialize;
 
 use super::listener::{request_id, request_line};
@@ -58,8 +72,8 @@ use super::local::{
     valid_idempotency_key,
 };
 use super::package::{PackageHost, Reprovision};
-use crate::devmode::audit::{ACTION_DISABLE, ACTION_ENABLE, ACTION_UNROUTED};
-use crate::devmode::{DevMode, EnableRequest, Peer, Refused, printable};
+use crate::devmode::audit::{ACTION_DISABLE, ACTION_ENABLE, ACTION_GRANT, ACTION_UNROUTED};
+use crate::devmode::{DevMode, EnableRequest, GrantRequest, Peer, Refused, printable};
 
 /// The socket file under the runtime directory (SEAM-12 0x0006, SEAM-19 §3.9).
 pub(crate) const SOCKET: &str = "agent/admin.sock";
@@ -67,9 +81,11 @@ pub(crate) const SOCKET: &str = "agent/admin.sock";
 pub(crate) const ENABLE_PATH: &str = "/local/v1/development/enable";
 /// `development disable`.
 pub(crate) const DISABLE_PATH: &str = "/local/v1/development/disable";
+/// `development grant create` (WP-D1-05 task 5, XO ruling (A)).
+pub(crate) const GRANTS_PATH: &str = "/local/v1/development/grants";
 /// `trust reprovision` (S1.6 S6-R27).
 pub(crate) const REPROVISION_PATH: &str = "/local/v1/trust/reprovision";
-/// The request-body cap (two short text members).
+/// The request-body cap (a few short members: the development and grant bodies).
 pub(crate) const MAX_BODY_BYTES: usize = 4 * 1024;
 /// The reprovision body cap (the XO's ruling replacing R27-b): the `0x8011` record's own key 1 bound, so every policy
 /// a record can hold can be reprovisioned; the one constant, never a second spelling.
@@ -205,10 +221,20 @@ enum Answer {
     Close,
 }
 
+/// The development routes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DevRoute {
+    Enable,
+    Disable,
+    Grant,
+}
+
 /// An answered request.
 enum Reply {
     /// A transition: 202 with the mode view.
     Accepted(Vec<u8>),
+    /// A grant: 201 with the grant view.
+    Created(Vec<u8>),
     /// A reprovision: 200 with the `TrustView` and its ETag.
     Tagged(Vec<u8>, String),
 }
@@ -239,6 +265,9 @@ pub(crate) fn respond(
     let answer = match handle(input, peer, dev, trust) {
         Ok(Reply::Accepted(body)) => {
             return Some(response(202, reason(202), "application/json", &body));
+        }
+        Ok(Reply::Created(body)) => {
+            return Some(response(201, reason(201), "application/json", &body));
         }
         Ok(Reply::Tagged(body, tag)) => {
             return Some(response_with(
@@ -319,20 +348,33 @@ fn handle(
         let rest = buf.get(head_end.saturating_add(4)..).unwrap_or_default();
         return reprovision(input, rest, method, query, &headers, peer, dev, trust);
     }
-    let action = match target {
-        ENABLE_PATH => ACTION_ENABLE,
-        DISABLE_PATH => ACTION_DISABLE,
-        _ => ACTION_UNROUTED,
+    let route = match target {
+        ENABLE_PATH => Some(DevRoute::Enable),
+        DISABLE_PATH => Some(DevRoute::Disable),
+        GRANTS_PATH => Some(DevRoute::Grant),
+        _ => None,
     };
+    let action = match route {
+        Some(DevRoute::Enable) => ACTION_ENABLE,
+        Some(DevRoute::Disable) => ACTION_DISABLE,
+        Some(DevRoute::Grant) => ACTION_GRANT,
+        None => ACTION_UNROUTED,
+    };
+    // 2a. the grant route, outside the initial pid namespace: neither the SO_PEERCRED uid nor the body's pid names this
+    // host's process, so refused for every peer before the body, audited (nv-stx-59's condition 3; R27-e's rule)
+    if route == Some(DevRoute::Grant) && !trust.initial_pid_ns {
+        dev.refuse_peer(peer, action);
+        return Err(Answer::Problem(mgt::MGT_LOCAL_ONLY_OPERATION, None));
+    }
     // 2. a non-root peer, before its body is read: refused and audited (SEAM-19 INV-DEP-15, SEAM-17 OD-MGT-13)
     if peer.uid != 0 {
         dev.refuse_peer(peer, action);
         return Err(Answer::Problem(mgt::MGT_LOCAL_ONLY_OPERATION, None));
     }
     // 3. uid 0 only from here
-    if action == ACTION_UNROUTED || method != "POST" {
+    let Some(route) = route.filter(|_| method == "POST") else {
         return Err(Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None));
-    }
+    };
     if headers.has("transfer-encoding") || headers.has("expect") {
         return Err(malformed());
     }
@@ -369,7 +411,16 @@ fn handle(
     if !value.is_object() {
         return Err(malformed());
     }
-    let outcome = if action == ACTION_ENABLE {
+    if route == DevRoute::Grant {
+        let req = grant_request(value)?;
+        return match dev.create_grant(peer, &req) {
+            Ok(view) => serde_json::to_vec(&view)
+                .map(Reply::Created)
+                .map_err(|_| Answer::Problem(err::ERR_INTERNAL, None)),
+            Err(r) => Err(refused(r)),
+        };
+    }
+    let outcome = if route == DevRoute::Enable {
         let b: EnableBody = serde_json::from_value(value).map_err(|_| malformed())?;
         if !printable(&b.reason) {
             return Err(Answer::Problem(mgt::MGT_FIELD_INVALID, Some("reason")));
@@ -396,10 +447,74 @@ fn handle(
                 .map(Reply::Accepted)
                 .map_err(|_| Answer::Problem(err::ERR_INTERNAL, None))
         }
-        Err(Refused::Entry { reasons, mode }) => Err(Answer::Entry(reasons, mode.as_str())),
-        Err(Refused::NotInDevelopment) => Err(Answer::Problem(mgt::MGT_DEV_MODE_REQUIRED, None)),
-        Err(Refused::Code(c)) => Err(Answer::Problem(c, None)),
+        Err(r) => Err(refused(r)),
     }
+}
+
+/// The answer of a refused transition or grant.
+fn refused(r: Refused) -> Answer {
+    match r {
+        Refused::Entry { reasons, mode } => Answer::Entry(reasons, mode.as_str()),
+        Refused::NotInDevelopment => Answer::Problem(mgt::MGT_DEV_MODE_REQUIRED, None),
+        Refused::Code(c) => Answer::Problem(c, None),
+        Refused::Field {
+            code,
+            field,
+            reason,
+        } => {
+            let mut p = BTreeMap::new();
+            p.insert("reason".to_owned(), ParamValue::Text(reason.to_owned()));
+            Answer::Params(code, Some(field), Some(p))
+        }
+    }
+}
+
+/// The grant body (WP-D1-05 task 5): one object, every member required, no other member.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GrantBody {
+    target_build: String,
+    pid: u32,
+    capabilities: Vec<String>,
+    ttl_s: u32,
+    target_kind: String,
+}
+
+/// The checked grant request of a body: each member's own rule, refused 422 `MGT_FIELD_INVALID` naming it. The
+/// capabilities are taken in any order and stored in code order; a repeated or unknown one is refused.
+fn grant_request(value: serde_json::Value) -> Result<GrantRequest, Answer> {
+    let b: GrantBody = serde_json::from_value(value)
+        .map_err(|_| Answer::Problem(err::ERR_MALFORMED_MESSAGE, None))?;
+    let field = |f: &'static str| Answer::Problem(mgt::MGT_FIELD_INVALID, Some(f));
+    let target_build: ArtifactDigest = b.target_build.parse().map_err(|_| field("target_build"))?;
+    if b.pid == 0 {
+        return Err(field("pid"));
+    }
+    let mut capabilities = b
+        .capabilities
+        .iter()
+        .map(|c| DebugCapability::from_name(c).ok_or_else(|| field("capabilities")))
+        .collect::<Result<Vec<_>, _>>()?;
+    capabilities.sort_unstable();
+    if capabilities.is_empty()
+        || capabilities
+            .windows(2)
+            .any(|w| matches!(w, [a, b] if a == b))
+    {
+        return Err(field("capabilities"));
+    }
+    let ttl_ms = u64::from(b.ttl_s).saturating_mul(1000);
+    if !(TTL_MIN_MS..=TTL_MAX_MS).contains(&ttl_ms) {
+        return Err(field("ttl_s"));
+    }
+    let target_kind = TargetKind::from_name(&b.target_kind).ok_or_else(|| field("target_kind"))?;
+    Ok(GrantRequest {
+        target_build,
+        pid: b.pid,
+        capabilities,
+        ttl_ms,
+        target_kind,
+    })
 }
 
 /// `POST /local/v1/trust/reprovision` after the head (S1.6 S6-R27, R27-a..e); `rest` is what arrived after the head.

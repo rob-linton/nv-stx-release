@@ -14,14 +14,22 @@
 //!   transition does not leave from), through the audit-only door (`Journal::append_audit_event`), before the
 //!   refusal is answered. Actor the peer (`local_peer` when not uid 0); stamped with the mode in force.
 //!
-//! All: stream and target scope `Node(<this node>)`, J1, target `node_mode`; source the agent; claim class
-//! RuntimeObserved; `action` the route's SEAM-17 MGT audit_code, 5 `local.development.enable`, 6
-//! `local.development.disable`, or 1 `unrouted` for a refused request that named neither route. The event ID is drawn
-//! from the OS CSPRNG (`[mint.kinds]` grants the agent 0x00A3); a failed draw writes nothing.
+//! - **`dev.grant.create`** (0x000A0008, provisional; owner SEAM-17; WP-D1-05 task 5, nv-stx-59's amendment): the
+//!   grant route's record, in the grant's one `LocalOnly` batch beside its `0x0051` record, so a grant is never durable
+//!   without it. Actor node-root; target `debug_grant` with the grant ID's 16 bytes; stamped `development` at the
+//!   grant's epoch with the signature policy bypassed; no details (the row's `details_schema` is `none`: the build and
+//!   the pid are in the `0x0051` record of the same batch, which the grant ID names). Its refusals are
+//!   `dev.mode.refused` records with `action` 1 `unrouted`.
+//!
+//! All: stream and target scope `Node(<this node>)`, J1, target `node_mode` (but `debug_grant` for a grant); source the
+//! agent; claim class RuntimeObserved; `action` the route's SEAM-17 MGT audit_code, 5 `local.development.enable`, 6
+//! `local.development.disable`, or 1 `unrouted` for a refused request that named neither route and for the grant
+//! route, which has no audit_code yet. The event ID is drawn from the OS CSPRNG (`[mint.kinds]` grants the agent
+//! 0x00A3); a failed draw writes nothing.
 
 use aws_lc_rs::rand::SystemRandom;
 use nv_stx_telemetry::audit::kinds::{
-    DEV_MODE_DISABLE, DEV_MODE_ENABLE, DEV_MODE_INELIGIBLE, DEV_MODE_REFUSED,
+    DEV_GRANT_CREATE, DEV_MODE_DISABLE, DEV_MODE_ENABLE, DEV_MODE_INELIGIBLE, DEV_MODE_REFUSED,
 };
 use nv_stx_telemetry::audit::proto::{
     self, AuditEvent, TelemetryScope, actor::Actor as ActorForm, audit_outcome::Outcome,
@@ -42,8 +50,13 @@ pub(crate) const ACTION_UNROUTED: u32 = 1;
 pub(crate) const ACTION_ENABLE: u32 = 5;
 /// SEAM-17 MGT audit_code 6, `local.development.disable` (`POST /local/v1/development/disable`).
 pub(crate) const ACTION_DISABLE: u32 = 6;
+/// The `action` of `POST /local/v1/development/grants` and of its refusals: 1 `unrouted`, an interim.
+// TODO(WP-D1-05): SEAM-17 owes the route's MGT audit_code (local.development.grants.create); replace this then
+pub(crate) const ACTION_GRANT: u32 = ACTION_UNROUTED;
 /// The target's `resource_kind`.
 const RESOURCE_KIND: &str = "node_mode";
+/// A grant's target `resource_kind`.
+const GRANT_RESOURCE_KIND: &str = "debug_grant";
 /// The source's `service`, the agent's `svc`.
 const SOURCE_SERVICE: &str = "agent";
 
@@ -84,6 +97,13 @@ pub(crate) enum DevEvent<'a> {
         reason: &'a str,
         /// `Some(epoch)` in `Development`.
         development: Option<DevelopmentEpoch>,
+    },
+    /// A `0x0051` grant issued in `Development` at `epoch`.
+    GrantCreated {
+        /// The grant ID's bytes, the record's target.
+        grant_id: [u8; 16],
+        /// The grant's epoch.
+        epoch: DevelopmentEpoch,
     },
 }
 
@@ -140,6 +160,24 @@ pub(crate) fn event(
             }),
             dev.map_or(Mode::Production(proto::Production {}), development),
         ),
+        DevEvent::GrantCreated { epoch, .. } => (
+            DEV_GRANT_CREATE,
+            ACTION_GRANT,
+            Outcome::Succeeded(proto::Succeeded {}),
+            development(epoch),
+        ),
+    };
+    let target = match e {
+        DevEvent::GrantCreated { grant_id, .. } => proto::AuditTarget {
+            scope: Some(scope.clone()),
+            resource_kind: GRANT_RESOURCE_KIND.into(),
+            resource_id: grant_id.to_vec(),
+        },
+        _ => proto::AuditTarget {
+            scope: Some(scope.clone()),
+            resource_kind: RESOURCE_KIND.into(),
+            resource_id: vec![],
+        },
     };
     // SEAM-17 OD-MGT-13: the actor is the kernel's peer; uid 0 is node-root, any other uid a refused local peer; a
     // disable the agent resumes at start has no peer, so its actor is the agent itself
@@ -185,11 +223,7 @@ pub(crate) fn event(
             })),
         }),
         actor: Some(proto::Actor { actor: Some(actor) }),
-        target: Some(proto::AuditTarget {
-            scope: Some(scope),
-            resource_kind: RESOURCE_KIND.into(),
-            resource_id: vec![],
-        }),
+        target: Some(target),
         action,
         outcome: Some(proto::AuditOutcome {
             outcome: Some(outcome),
@@ -368,6 +402,15 @@ mod tests {
                 root,
                 DevEvent::Ineligible { by_agent: true },
                 "dev-mode-ineligible-resumed",
+            ),
+            (
+                47,
+                root,
+                DevEvent::GrantCreated {
+                    grant_id: id(*b"db", 0x12),
+                    epoch: DevelopmentEpoch::new(3).unwrap(),
+                },
+                "kind-dev-grant-create",
             ),
         ] {
             let mut eid = [0u8; 16];

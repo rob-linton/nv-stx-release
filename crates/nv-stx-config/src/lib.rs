@@ -17,6 +17,7 @@ pub mod bom;
 pub mod bootstrap;
 pub mod core_layout;
 pub mod core_update;
+pub mod dev_grant_record;
 pub mod devmode;
 pub mod devmode_record;
 pub mod effective;

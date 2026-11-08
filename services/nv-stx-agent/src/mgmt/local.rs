@@ -1385,6 +1385,14 @@ pub(crate) fn problem_body_reconciled(
                         "reason" | "disposable_data_area" => {
                             "1-256 bytes of printable ASCII".to_owned()
                         }
+                        // the grant body (WP-D1-05 task 5, agent.admin.local)
+                        "target_build" => "sha256: and 64 lowercase hex characters".to_owned(),
+                        "pid" => "a running process id, 1 to 4294967295".to_owned(),
+                        "capabilities" => {
+                            "1-8 distinct SEAM-17 §3.18.4 capability names".to_owned()
+                        }
+                        "ttl_s" => "1 to 3600 seconds".to_owned(),
+                        "target_kind" => "\"provider\" or \"plugin\"".to_owned(),
                         _ => {
                             "1-64 bytes of [a-z0-9._-], starting with a letter or digit".to_owned()
                         }

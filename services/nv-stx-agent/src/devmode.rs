@@ -23,11 +23,16 @@
 //!   an interrupted disable never reports `Production`. `ProductionIneligible` is requalification pending: management
 //!   and recovery only, never production-eligible (DEV-4 requalifies).
 //! - **The steps today** (ruling R4): this build has no role service or supervisor channel (no `FenceEpoch` to send), no
-//!   debugger, `debug-tool` installation or test job, no development session, `DevBinding`, `DebugGrant` or console
-//!   channel, no transfer and no attached disposable data or key context, so each of those steps is a logged no-op
-//!   naming that build fact; "mark unsigned installations ineligible" is derived, never written (ruling R2,
+//!   debugger, `debug-tool` installation or test job, no development session, `DevBinding` or console channel, no
+//!   transfer and no attached disposable data or key context, so each of those steps is a logged no-op naming that
+//!   build fact; "mark unsigned installations ineligible" is derived, never written (ruling R2,
 //!   [`crate::mgmt::package`]). `revoke_development_capabilities` has one real effect, the destruction of the
-//!   development root (S1.8 task 5, below). No step claims a revocation that did not happen.
+//!   development root (S1.8 task 5, below). A `0x0051` grant ([`DevMode::create_grant`]) needs no revocation step: it
+//!   names its epoch, and the disable's epoch + 1 makes it stale for the helper. No step claims a revocation that did
+//!   not happen.
+//! - **Grants** (WP-D1-05 task 5, XO ruling (A); [`DevMode::create_grant`]): in `Development` only, one `0x0051` record
+//!   and its `dev.grant.create` audit record in one `LocalOnly` batch, under the state's write lock; never written by
+//!   the enable path, and never touching the mode, the floors or the development root.
 //! - **The development root** (SEAM-13 OD-ID-17 (c); S1.8 task 5, the SEAM-13 owner's rulings Q1-Q5). The card's
 //!   `dev-<id>` issuing CA ([`nv_stx_identity::cert::dev_root`]) lives in [`DEV_IDENTITY_DIR`] (0700, files 0600, owner
 //!   the agent's uid). It is created in the enable's effects only after the epoch + 1 `0x8050` batch is durable, held
@@ -67,6 +72,10 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::Instant;
 
+use aws_lc_rs::rand::SystemRandom;
+use nv_stx_config::dev_grant_record::{
+    self as grant_rec, DebugCapability, DevelopmentGrantRecord, TargetKind,
+};
 use nv_stx_config::devmode::NodeMode;
 use nv_stx_config::devmode_record::DevelopmentModeRecord;
 use nv_stx_errors::{ErrorCode, err, id, mgt};
@@ -74,15 +83,18 @@ use nv_stx_identity::cert::IssueTime;
 use nv_stx_identity::cert::dev_root::{AgentIdentity, DevRoot, DevRootError};
 use nv_stx_identity::floors::{FloorError, FloorStore};
 use nv_stx_package::verify::AdmissionMode;
+use nv_stx_types::artifact::ArtifactDigest;
 use nv_stx_types::generation::DevelopmentEpoch;
-use nv_stx_types::id::NodeId;
+use nv_stx_types::id::{DebugGrantId, NodeId};
 use serde::Serialize;
 
 use crate::bootstrap_store::Journal;
 use crate::identity_floors::{JournalFloorStore, ModeWriteError, mode_records, persisted_mode};
+use crate::journal::store::PersistPhase;
+use crate::mgmt::listener::OsEntropy;
 
 pub(crate) use audit::Peer;
-use audit::{ACTION_DISABLE, ACTION_ENABLE, DevEvent};
+use audit::{ACTION_DISABLE, ACTION_ENABLE, ACTION_GRANT, DevEvent};
 
 /// SEAM-17 §3.18.2's precondition names, in its table order.
 pub(crate) const CHECKS: [&str; 8] = [
@@ -116,7 +128,7 @@ pub(crate) const DISABLE_STEPS: [(&str, &str); 6] = [
     (
         "revoke_development_capabilities",
         "destroys the development root (SEAM-13 OD-ID-17: unlink its files, then fsync the directory); no development \
-         session, DevBinding, DebugGrant or console channel exists in this build",
+         session, DevBinding or console channel exists in this build, and a DebugGrant is stale at the new epoch",
     ),
     (
         "drain_transfers",
@@ -237,6 +249,120 @@ pub(crate) enum Refused {
     NotInDevelopment,
     /// Any other failure, rendered with this code (persistence, an unknown outcome, damage).
     Code(ErrorCode),
+    /// A refused request field, rendered with this code, the field and a reason (the grant's `pid`).
+    Field {
+        /// The code.
+        code: ErrorCode,
+        /// The request member.
+        field: &'static str,
+        /// Why, for `params.reason`.
+        reason: &'static str,
+    },
+}
+
+/// A grant request after its body was checked ([`crate::mgmt::admin`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct GrantRequest {
+    /// The target's build.
+    pub(crate) target_build: ArtifactDigest,
+    /// The target's pid, ≥ 1.
+    pub(crate) pid: u32,
+    /// Non-empty, strictly ascending.
+    pub(crate) capabilities: Vec<DebugCapability>,
+    /// Within the codec's ttl bound.
+    pub(crate) ttl_ms: u64,
+    /// Provider or plugin.
+    pub(crate) target_kind: TargetKind,
+}
+
+/// The 201 answer of a grant: what the `0x0051` record persisted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct GrantView {
+    /// `db_…`.
+    pub(crate) grant_id: String,
+    /// The epoch it binds, a decimal string (SEAM-02 §3.8).
+    pub(crate) development_epoch: String,
+    /// `sha256:<64 hex>`.
+    pub(crate) target_build: String,
+    /// The target's pid.
+    pub(crate) pid: u32,
+    /// The capability names, in code order.
+    pub(crate) capabilities: Vec<&'static str>,
+    /// The lifetime.
+    pub(crate) ttl_ms: u64,
+}
+
+/// Why the target's start time could not be read; each refuses the grant before any write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PidFault {
+    /// `/proc/<pid>` does not exist.
+    NotRunning,
+    /// `/proc/<pid>/stat` exists but cannot be read.
+    Unreadable,
+    /// It was read but field 22 does not parse.
+    Unparsable,
+}
+
+impl PidFault {
+    /// The `params.reason` text.
+    pub(crate) const fn reason(self) -> &'static str {
+        match self {
+            PidFault::NotRunning => "the pid is not running",
+            PidFault::Unreadable => "the pid's /proc stat cannot be read",
+            PidFault::Unparsable => "the pid's /proc stat start time does not parse",
+        }
+    }
+}
+
+/// What a grant reads from the host: the target's process instance, the boot and the monotonic clock. Production is
+/// [`ProcHost`]; a test injects faults.
+pub(crate) trait GrantHost {
+    /// The target's `/proc/<pid>/stat` field 22.
+    fn start_time_ticks(&self, pid: u32) -> Result<u64, PidFault>;
+    /// The kernel's boot_id.
+    fn boot_id(&self) -> Option<[u8; 16]>;
+    /// CLOCK_BOOTTIME in ms.
+    fn boottime_ms(&self) -> Option<u64>;
+}
+
+/// The host's `/proc`, read with a bound: `/proc/<pid>/stat`, `/proc/sys/kernel/random/boot_id` and `/proc/uptime`,
+/// whose first field is CLOCK_BOOTTIME (the agent's rustix has `fs` only, so `clock_gettime` is not linked; the
+/// helper reads the same file, so both ends use one clock).
+pub(crate) struct ProcHost;
+
+/// The most bytes read from one `/proc` text file.
+const MAX_PROC_TEXT: u64 = 64 << 10;
+
+/// Reads at most [`MAX_PROC_TEXT`] bytes of `path`.
+fn read_proc_text(path: &str) -> std::io::Result<String> {
+    use std::io::Read;
+    let mut s = String::new();
+    std::fs::File::open(path)?
+        .take(MAX_PROC_TEXT)
+        .read_to_string(&mut s)?;
+    Ok(s)
+}
+
+impl GrantHost for ProcHost {
+    fn start_time_ticks(&self, pid: u32) -> Result<u64, PidFault> {
+        let path = format!("/proc/{pid}/stat");
+        let text = read_proc_text(&path).map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => PidFault::NotRunning,
+            // ESRCH: the process exited while it was read
+            _ if e.raw_os_error() == Some(3) => PidFault::NotRunning,
+            std::io::ErrorKind::InvalidData => PidFault::Unparsable,
+            _ => PidFault::Unreadable,
+        })?;
+        grant_rec::stat_start_time_ticks(&text).ok_or(PidFault::Unparsable)
+    }
+
+    fn boot_id(&self) -> Option<[u8; 16]> {
+        grant_rec::parse_boot_id(&read_proc_text("/proc/sys/kernel/random/boot_id").ok()?)
+    }
+
+    fn boottime_ms(&self) -> Option<u64> {
+        grant_rec::boottime_ms_from_uptime(&read_proc_text("/proc/uptime").ok()?)
+    }
 }
 
 /// One `0x8050` record in the status view.
@@ -286,7 +412,7 @@ pub(crate) struct DevelopmentModeView {
     pub(crate) reentry_requirements: Vec<ReentryRequirement>,
     /// `production_signed` or `development_unsigned_allowed`.
     pub(crate) verification_policy: &'static str,
-    /// Debug grants (none exist in this build).
+    /// Debug grants: not counted yet, always 0 (the count over the `0x0051` records is owed).
     pub(crate) active_debug_grants: u32,
     /// The last `0x8050` records, oldest first.
     pub(crate) history: Vec<TransitionRecordView>,
@@ -812,7 +938,7 @@ impl DevMode {
         let code = match &why {
             Refused::Entry { .. } => mgt::MGT_MODE_ENTRY_REJECTED,
             Refused::NotInDevelopment => mgt::MGT_DEV_MODE_REQUIRED,
-            Refused::Code(c) => *c,
+            Refused::Code(c) | Refused::Field { code: c, .. } => *c,
         };
         self.audit_refusal(peer, action, code, state);
         why
@@ -982,6 +1108,149 @@ impl DevMode {
             "development mode: production_ineligible (requalification pending)"
         );
         Ok(after)
+    }
+
+    /// `development grant create` from `peer` (uid 0; the listener refused every other uid and every request outside the
+    /// initial pid namespace first): one `0x0051 DevelopmentGrant` naming the target's build, pid and current start
+    /// time, the capabilities and the lifetime, bound to the current epoch, the boot and CLOCK_BOOTTIME (per SEAM-17
+    /// §3.18.4, attaching, pausing or changing a process requires its specific grant; XO ruling (A)).
+    ///
+    /// Under the state's write lock, so the epoch the grant binds is the one the `Development` check read and no
+    /// transition lands in between (nv-stx-59's condition 2): refused outside `Development`; the target's start time,
+    /// the boot_id and the clock are read, and any that cannot be read refuses; a fresh `DebugGrantId` from the OS
+    /// CSPRNG; then ONE `LocalOnly` batch, the `0x0051` record and its `dev.grant.create` audit record, acknowledged
+    /// after its `fdatasync`. It never touches the mode, the floors or the development root. Every refusal before the
+    /// batch writes only its `dev.mode.refused` record (`action` 1 `unrouted`).
+    ///
+    /// # Errors
+    /// [`Refused::NotInDevelopment`]; [`Refused::Field`] `MGT_FIELD_INVALID` `pid` when its start time cannot be read;
+    /// [`Refused::Code`] `ERR_INTERNAL` for an unreadable boot_id or clock, a failed draw or record; the batch's
+    /// persistence code, as an enable's.
+    pub(crate) fn create_grant(
+        &self,
+        peer: Peer,
+        req: &GrantRequest,
+    ) -> Result<GrantView, Refused> {
+        self.create_grant_on(peer, req, &ProcHost)
+    }
+
+    /// [`DevMode::create_grant`] over `host`.
+    pub(crate) fn create_grant_on(
+        &self,
+        peer: Peer,
+        req: &GrantRequest,
+        host: &dyn GrantHost,
+    ) -> Result<GrantView, Refused> {
+        // nv-stx-59's condition 2: the Development check and the epoch bound into the grant come from one ModeState,
+        // read under the write lock held until the batch is durable
+        let cell = self.write();
+        let state = *cell;
+        if state.mode != NodeMode::Development {
+            return Err(self.refuse(peer, ACTION_GRANT, state, Refused::NotInDevelopment));
+        }
+        let internal = |why: &'static str| {
+            tracing::warn!(
+                f.uid = peer.uid,
+                f.pid = req.pid,
+                f.why = why,
+                "development grant: refused"
+            );
+            Refused::Code(err::ERR_INTERNAL)
+        };
+        // nv-stx-59's condition 3: a pid whose instance cannot be read is never trusted
+        let start_time_ticks = match host.start_time_ticks(req.pid) {
+            Ok(t) => t,
+            Err(f) => {
+                tracing::info!(
+                    f.uid = peer.uid,
+                    f.pid = req.pid,
+                    f.why = f.reason(),
+                    "development grant: refused"
+                );
+                let why = Refused::Field {
+                    code: mgt::MGT_FIELD_INVALID,
+                    field: "pid",
+                    reason: f.reason(),
+                };
+                return Err(self.refuse(peer, ACTION_GRANT, state, why));
+            }
+        };
+        let Some(boot_id) = host.boot_id() else {
+            let why = internal("the kernel's boot_id cannot be read");
+            return Err(self.refuse(peer, ACTION_GRANT, state, why));
+        };
+        let Some(issued_boottime_ms) = host.boottime_ms() else {
+            let why = internal("CLOCK_BOOTTIME cannot be read");
+            return Err(self.refuse(peer, ACTION_GRANT, state, why));
+        };
+        let Ok(grant_id) = DebugGrantId::generate(&mut OsEntropy(SystemRandom::new())) else {
+            let why = internal("no grant ID from the CSPRNG");
+            return Err(self.refuse(peer, ACTION_GRANT, state, why));
+        };
+        let rec = DevelopmentGrantRecord {
+            grant_id,
+            development_epoch: state.epoch,
+            target_kind: req.target_kind,
+            build_digest: req.target_build,
+            pid: req.pid,
+            start_time_ticks,
+            capabilities: req.capabilities.clone(),
+            boot_id,
+            issued_boottime_ms,
+            ttl_ms: req.ttl_ms,
+            actor_uid: peer.uid,
+        };
+        let Ok(payload) = grant_rec::encode(&rec) else {
+            let why = internal("the 0x0051 record does not encode");
+            return Err(self.refuse(peer, ACTION_GRANT, state, why));
+        };
+        let event = DevEvent::GrantCreated {
+            grant_id: *grant_id.as_bytes(),
+            epoch: state.epoch,
+        };
+        let Ok(audit) = audit::record(self.node, self.now_ns(), peer, event) else {
+            let why = internal("no dev.grant.create record");
+            return Err(self.refuse(peer, ACTION_GRANT, state, why));
+        };
+        // nv-stx-59's condition 1: the grant and its audit record are one batch, one fdatasync; never one without the
+        // other
+        let written = match self.journal.lock() {
+            Ok(mut j) => j
+                .append_local_only(&[
+                    (grant_rec::RECORD_TYPE, grant_rec::PAYLOAD_VERSION, payload),
+                    audit,
+                ])
+                .map_err(|e| e.code(PersistPhase::Append)),
+            Err(_) => Err(mgt::MGT_LOCAL_PERSIST_FAILED),
+        };
+        if let Err(code) = written {
+            tracing::warn!(
+                f.uid = peer.uid,
+                f.development_epoch = state.epoch.get(),
+                f.code = nv_stx_errors::registry::lookup(code).map_or("", |e| e.name()),
+                "development grant: the batch was not persisted"
+            );
+            return Err(Refused::Code(code));
+        }
+        drop(cell);
+        let view = GrantView {
+            grant_id: grant_id.to_text(),
+            development_epoch: state.epoch.get().to_string(),
+            target_build: req.target_build.to_string(),
+            pid: req.pid,
+            capabilities: req.capabilities.iter().map(|c| c.as_str()).collect(),
+            ttl_ms: req.ttl_ms,
+        };
+        tracing::info!(
+            f.grant_id = view.grant_id.as_str(),
+            f.development_epoch = state.epoch.get(),
+            f.target_build = view.target_build.as_str(),
+            f.pid = req.pid,
+            f.capabilities = ?view.capabilities,
+            f.ttl_ms = req.ttl_ms,
+            "development grant created (local root, agent.admin.local)"
+        );
+        Ok(view)
     }
 
     /// The status view (SEAM-17 §3.18.3 projection, preconditions and history).
