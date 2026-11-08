@@ -2461,6 +2461,8 @@ already lists keep their kinds.
 | 31 | `CON_SESSION_SUPERSEDED` | `transport_failure` | `client_restart` | A newer session for the device took over |
 | 32 | `CON_CACHE_EXHAUSTED` | `resource_exhausted` | `after_change` | Cache cannot admit without evicting pinned entries |
 | 33 | `CON_CLAMP_MAP_FULL` | `resource_exhausted` | `after_change` | (0.6, OD-CON-29) The `ConsoleBinding` clamp map a new-binding reservation must write would hold more than 64 entries after settled entries are pruned (§3.5.1; a map of exactly 64 that the reservation does not grow succeeds). The reservation is refused alone at the card, before any journal write, and nothing is sent; never retried automatically, it needs operator action (§3.5.1 relief) |
+| 34 | `CON_LAST_ADMIN` | `state_conflict` | `after_change` | (1.1) The last active `console.admin` cannot be demoted or removed; counted in the same console-store transaction as the write (nv-stx3 ruling, 8 Nov 2026) |
+| 35 | `CON_LOGIN_TAKEN` | `already_exists` | `no` | (1.1) A console administrator with this login already exists (logins compared after the login route's normalisation; reachable only by `console.admin`) |
 
 HTTP status: every CON code uses the SEAM-20 §3.21 per-kind status, except these per-code `http` overrides declared
 in `con.v1.toml` [PROPOSED] (SEAM-20 §3.21 allows per-code overrides; they need SEAM-20 §3.6 approval):
