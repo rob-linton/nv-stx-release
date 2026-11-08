@@ -40,7 +40,9 @@
 //!   one `decide_lease` answered on the colocated `kms.local` socket (section "lease" below). `key-revoke --state-dir D
 //!   --version N --ausk-public P --share-fd F...` revokes a key version in the state store (after unseal with k
 //!   shares, `nv_stx_kms_core::seal::unseal`) and then in the persisted key state, so the next `nv-stx-kms serve`
-//!   decision and the next `lease` for it are `KEY_REVOKED`. A store held open by a running serve refuses the write.
+//!   decision and the next `lease` for it are `KEY_REVOKED`. A store held open by a running serve refuses the write:
+//!   the key is then NOT revoked, `key-revoke` exits 2 with `verdict=NOT_REVOKED`, and nothing retries it (stop serve,
+//!   then run `key-revoke` again).
 //! - `genesis` also creates the SEAM-22 state store `nv-stx-kms serve` reads, under `<state-dir>/state` (0700), with
 //!   `Store::genesis` (the only creator) while the SEK and the AuSK are in memory, and writes the development facts
 //!   into it (`genesis_store`). It refuses, before writing anything, when that directory already exists.
@@ -3502,9 +3504,9 @@ fn cmd_lease(args: &[String]) -> u8 {
 /// and this tool's `lease` both refuse it. The store write needs the unsealed SEK and AuSK: the manifest is verified
 /// and its release floor checked, then the store is opened with k shares (`open_dev_store`). The store is written
 /// first: it is what serve decides over, so a revocation that fails there is reported and never half-applied to the
-/// key state only. A store held open by a running serve (redb's exclusive lock) refuses the write; the revocation is
-/// then reported as refused, and lands once serve is stopped. Returns the key state and the store's revocation
-/// sequence.
+/// key state only. A store held open by a running serve (redb's exclusive lock) refuses the write: nothing is revoked,
+/// in the store or the key state, the caller reports the key as NOT revoked, and nothing retries it. Returns the key
+/// state and the store's revocation sequence.
 fn revoke_core(
     state_dir: &Path,
     ausk_public: &[u8],
@@ -3583,8 +3585,13 @@ fn cmd_key_revoke(args: &[String]) -> u8 {
         );
         Ok(EXIT_OK)
     };
+    // SEAM-22 INV-KMS-06: a revocation is reported only once committed; any refusal says the key is NOT revoked, and
+    // nothing queues or retries it
     run().unwrap_or_else(|e| {
-        eprintln!("kms-feasibility key-revoke: {e}");
+        eprintln!(
+            "kms-feasibility key-revoke: verdict=NOT_REVOKED: the key is NOT revoked and nothing retries this \
+             (stop nv-stx-kms serve if it holds the store, then run key-revoke again): {e}"
+        );
         EXIT_REFUSED
     })
 }
@@ -4263,6 +4270,71 @@ mod tests {
         idx.iter()
             .map(|&i| Share::decode(&a.shares[i]).unwrap())
             .collect()
+    }
+
+    /// DENY: `key-revoke` while a running serve holds the store exits non-zero (`EXIT_REFUSED`, `NOT_REVOKED`) and the
+    /// version stays active in the store and the key state, with no later retry; ALLOW: the same command commits once
+    /// the store is free.
+    #[test]
+    fn ct_kms_06_refused_key_revoke_fails_and_revokes_nothing() {
+        let a = make_authority("krheld", 1, 1, TOOL_SECURITY_VERSION);
+        let inputs = TempDir::new("krheld-in");
+        let public = inputs.file("ausk.pub", &a.public);
+        let share = inputs.file("share", &a.shares[0]);
+        let run = || {
+            let f = File::open(&share).unwrap();
+            let args: Vec<String> = vec![
+                "--state-dir".into(),
+                a.state.0.display().to_string(),
+                "--version".into(),
+                "1".into(),
+                "--ausk-public".into(),
+                public.display().to_string(),
+                "--share-fd".into(),
+                f.as_raw_fd().to_string(),
+            ];
+            cmd_key_revoke(&args)
+        };
+        let version_state = |s: &UnsealedStore| {
+            let ks = read_key_state(&a.state.0).unwrap();
+            let scope = NamespaceScope {
+                tenant: TenantId::from_bytes(ks.ids[5].0).unwrap(),
+                namespace: NamespaceId::from_bytes(ks.ids[6].0).unwrap(),
+            };
+            let key_id = KeyId::from_bytes(ks.ids[8].0).unwrap();
+            let view = s.store.view(store_view_ctx(s)).unwrap();
+            view.version(&scope, key_id, KeyVersion::new(1).unwrap())
+                .unwrap()
+                .state
+        };
+        let open = || {
+            open_dev_store(
+                &a.state.0,
+                &read_manifest(&a.state.0).unwrap(),
+                &a.public,
+                &shares_of(&a, &[0]),
+            )
+            .unwrap()
+        };
+        {
+            // a running serve holds the store
+            let held = open();
+            assert_eq!(run(), EXIT_REFUSED);
+            assert_eq!(version_state(&held), KeyVersionState::Active);
+        }
+        // nothing landed later: the store and the key state still hold the version active
+        assert_eq!(version_state(&open()), KeyVersionState::Active);
+        assert_eq!(
+            read_key_state(&a.state.0).unwrap().versions,
+            vec![KeyVersionState::Active]
+        );
+        // ALLOW: with the store free the same command commits
+        assert_eq!(run(), EXIT_OK);
+        assert_eq!(version_state(&open()), KeyVersionState::Revoked);
+        assert_eq!(
+            read_key_state(&a.state.0).unwrap().versions,
+            vec![KeyVersionState::Revoked]
+        );
     }
 
     #[test]
