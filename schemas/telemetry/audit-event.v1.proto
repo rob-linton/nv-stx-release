@@ -292,6 +292,8 @@ message AuditDetails {
     MgtLoginRefused mgt_session_login_throttled = 458759;             // 0x00070007, SEAM-14 (held here)
     MgtTrustUpdated mgt_trust_updated = 458760;                       // 0x00070008, SEAM-17
     MgtTrustReprovisioned mgt_trust_reprovisioned = 458761;           // 0x00070009, SEAM-17
+    MgtAccountChanged mgt_account_created = 458765;                   // 0x0007000D, SEAM-17
+    MgtAccountChanged mgt_account_disabled = 458766;                  // 0x0007000E, SEAM-17
     IoObjectPublished io_object_published = 131073;                   // 0x00020001, SEAM-05 (0.15)
     ConBindingRequested con_binding_requested = 720897;               // 0x000B0001, SEAM-23
     ConBindingActivated con_binding_activated = 720898;               // 0x000B0002, SEAM-23
@@ -344,6 +346,13 @@ message MgtTrustReprovisioned {
   string policy_sha256 = 4;                     // 64 lowercase hex: SHA-256 of the new policy's exact JSON bytes
   string policy_class = 5;                      // "production", "pre-release" or "fixture"
   uint32 unreadable_skipped = 6;                // 0x8011 records whose generation could not be read
+}
+
+// mgt.account.created and mgt.account.disabled (S0.7 WP-M0-07 task 7): never the login, the password or its verifier.
+message MgtAccountChanged {
+  MgtCommon common = 1;                         // required
+  bytes principal_id = 2;                       // 16 bytes: the account's PrincipalId
+  uint32 role_set = 3;                          // 1-3: bit 0 node.operator, bit 1 node.read-only (no repeated field)
 }
 
 enum LocalOnlyTransport {

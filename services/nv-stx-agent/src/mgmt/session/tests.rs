@@ -771,7 +771,8 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
     }
     // 30 = S4.2 c's POST /v1/search beside S5c's GET /v1/system/config (29), S6m's GET /v1/system/audit (28), S6l's
     // resource-policy (27), S6k's topology (26), S6j's resource-ownership (25) and S6h's PUT /v1/system/trust (24)
-    assert_eq!(ops.len(), 30, "the routes this host serves: {ops:?}");
+    // 33 = S0.7 WP-M0-07 task 7's three account routes beside them
+    assert_eq!(ops.len(), 33, "the routes this host serves: {ops:?}");
     assert_eq!(reserved.len(), 1, "the Reserved rows: {reserved:?}");
     assert_eq!(local_only.len(), 1, "the LocalOnly rows: {local_only:?}");
     // logout revokes the bearer, so it runs last
@@ -943,6 +944,9 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
 /// host-maintenance session, or a row marked `[]` that the agent refuses it, fails here whatever the registry says.
 /// DENY: on every served `node.admin` row the restricted session gets 403 `AUZ_DENIED`. ALLOW: on every `[]` row it
 /// is neither refused for its role nor unauthenticated, and the admin's full session is never `AUZ_DENIED` anywhere.
+/// S0.7 WP-M0-07 task 7 adds a node.read-only and a node.operator account (created through `system.accounts.create`):
+/// DENY on every gated row that does not list its role, ALLOW (never `AUZ_DENIED`, never 401) on every row that does
+/// and on every `[]` row.
 /// A `[]` row whose own data rule refuses the restricted session (SEAM-14 INV-AUZ-13: it reaches no tenant data) is
 /// named in [`RESTRICTED_REFUSED_BY_RULE`] and must refuse it: it needs no node role, so `node.admin` would be wrong.
 #[test]
@@ -956,6 +960,9 @@ fn every_served_row_enforces_the_roles_it_declares() {
     let (_poll_rt, h, _journal) = served_host(&d.0);
     let restricted = format!("Bearer {}", claim(&h, "admin"));
     let admin = format!("Bearer {}", login(&h, "admin"));
+    // S0.7 WP-M0-07 task 7: one account per grantable role, created through the route
+    let (_, read_only) = new_account_session(&h, &admin, 900, "ro", r#"["node.read-only"]"#);
+    let (_, operator) = new_account_session(&h, &admin, 901, "op", r#"["node.operator"]"#);
     let mut rows: Vec<&nv_stx_mgmt_api::route::RouteSpec> = nv_stx_mgmt_api::ROUTES
         .iter()
         .filter(|r| {
@@ -970,9 +977,12 @@ fn every_served_row_enforces_the_roles_it_declares() {
     let mut gated = 0;
     for r in &rows {
         assert!(
-            r.roles
-                .iter()
-                .all(|role| *role == nv_stx_auth::node::journal::NODE_ADMIN_ROLE),
+            r.roles.iter().all(|role| [
+                nv_stx_auth::node::journal::NODE_ADMIN_ROLE,
+                "node.operator",
+                "node.read-only"
+            ]
+            .contains(role)),
             "{}: a role the agent has no gate for: {:?}",
             r.operation.0,
             r.roles
@@ -1007,7 +1017,17 @@ fn every_served_row_enforces_the_roles_it_declares() {
         )
         .into_bytes()
     };
-    for (who, bearer) in [("restricted", &restricted), ("admin", &admin)] {
+    // each session's node role (the restricted session's account holds node.admin, but its rule refuses every gated row)
+    for (who, bearer, role) in [
+        ("restricted", &restricted, None),
+        ("node.read-only", &read_only, Some("node.read-only")),
+        ("node.operator", &operator, Some("node.operator")),
+        (
+            "admin",
+            &admin,
+            Some(nv_stx_auth::node::journal::NODE_ADMIN_ROLE),
+        ),
+    ] {
         for (n, r) in rows.iter().enumerate() {
             let (status, _, body) = ask(&h, &request(r, bearer, n));
             let code = serde_json::from_str::<serde_json::Value>(&body)
@@ -1015,10 +1035,15 @@ fn every_served_row_enforces_the_roles_it_declares() {
                 .and_then(|v| v["detail_code"].as_str().map(str::to_owned));
             let denied = (status, code.as_deref()) == (403, Some("AUZ_DENIED"));
             let op = r.operation.0;
+            let holds = role.is_some_and(|role| r.roles.contains(&role));
             if who == "restricted"
                 && (!r.roles.is_empty() || RESTRICTED_REFUSED_BY_RULE.contains(&op))
             {
                 assert!(denied, "{op}: the restricted session got {status} {body}");
+            } else if !r.roles.is_empty() && !holds {
+                // DENY: a role the row does not list is refused (a read-only account on a write route, an operator
+                // on node configuration)
+                assert!(denied, "{op}: {who} was not refused: {status} {body}");
             } else {
                 assert!(!denied, "{op}: {who} refused for its role: {body}");
                 assert_ne!(status, 401, "{op}: {who} not authenticated: {body}");
@@ -3801,4 +3826,332 @@ fn search_without_a_reachable_broker_is_503() {
     let token = login(&h2, "admin");
     let (status, _, body) = ask(&h2, &search_request(Some(&token), &search_body()));
     assert_eq!(status, 503, "{body}");
+}
+
+/// `POST /v1/system/accounts` as `bearer` with `body` under idempotency key `n`.
+fn create_account(h: &Arc<ClaimHost>, bearer: &str, n: u32, body: &str) -> (u16, String, String) {
+    ask(
+        h,
+        format!(
+            "POST /v1/system/accounts HTTP/1.1\r\nhost: node\r\nauthorization: {bearer}\r\n\
+             idempotency-key: ik_accounts{n:018}\r\ncontent-length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .as_bytes(),
+    )
+}
+
+/// An account create body for `login` holding `roles` (a JSON array) with the shared password.
+fn account_body(login: &str, roles: &str) -> String {
+    format!(r#"{{"login":"{login}","password":"{PW}","roles":{roles}}}"#)
+}
+
+/// The new account `login` holding `roles`, created by `admin`: its principal and a session's bearer.
+fn new_account_session(
+    h: &Arc<ClaimHost>,
+    admin: &str,
+    n: u32,
+    login: &str,
+    roles: &str,
+) -> (String, String) {
+    let (status, _, body) = create_account(h, admin, n, &account_body(login, roles));
+    assert_eq!(status, 201, "{body}");
+    let principal = json(&body)["principal_id"].as_str().unwrap().to_owned();
+    (principal, format!("Bearer {}", self::login(h, login)))
+}
+
+/// `POST /v1/system/accounts/{principal}/disable` as `bearer`.
+fn disable_account(h: &Arc<ClaimHost>, bearer: &str, principal: &str) -> (u16, String, String) {
+    ask(
+        h,
+        format!(
+            "POST /v1/system/accounts/{principal}/disable HTTP/1.1\r\nhost: node\r\nauthorization: {bearer}\r\n\
+             idempotency-key: ik_disable00000000000000001\r\ncontent-length: 0\r\n\r\n"
+        )
+        .as_bytes(),
+    )
+}
+
+/// One account audit event: (kind, action, actor, account principal, role_set).
+type AccountEvent = (u32, u32, Vec<u8>, Vec<u8>, u32);
+
+/// The account records' audit events in `store`.
+fn account_events(store: &Arc<Mutex<Store>>) -> Vec<AccountEvent> {
+    use nv_stx_telemetry::audit::proto::actor::Actor as A;
+    use nv_stx_telemetry::audit::proto::audit_details::Details as D;
+    let s = store.lock().unwrap();
+    s.frames()
+        .iter()
+        .filter(|f| f.record_type == crate::journal::store::AUDIT_RECORD)
+        .map(|f| {
+            nv_stx_telemetry::audit::decode(&f.payload)
+                .unwrap()
+                .event()
+                .clone()
+        })
+        .filter_map(|ev| {
+            let Some(A::Principal(a)) = ev.actor.as_ref()?.actor.clone() else {
+                return None;
+            };
+            match ev.details.as_ref()?.details.as_ref()? {
+                D::MgtAccountCreated(m) | D::MgtAccountDisabled(m) => Some((
+                    ev.kind_code,
+                    ev.action,
+                    a.principal_id,
+                    m.principal_id.clone(),
+                    m.role_set,
+                )),
+                _ => None,
+            }
+        })
+        .collect()
+}
+
+/// S0.7 WP-M0-07 task 7: node.admin creates, lists and disables node.operator and node.read-only accounts, and only
+/// node.admin does.
+/// - ALLOW: the admin creates a read-only and an operator account (201, audited `mgt.account.created`, action 39), both
+///   log in, the read-only account reads its node view and the operator also reads the footprint (diagnostics), the
+///   admin lists all three and disables the read-only account (200, audited, action 40); the same key and body replay
+///   the first answer; the accounts survive a refold of the journal.
+/// - DENY: the claim's restricted session, the read-only account and the operator are refused the create before the
+///   body (403 `AUZ_DENIED`, so an operator asking for node.admin learns nothing of the body rules); the admin is
+///   refused node.admin, node.kms-officer, an unknown, a repeated or no role (422 `roles`), a short password (422
+///   `password`) and a taken login (422 `login`); the read-only account is refused the footprint, the config and the
+///   list; the disabled account's session is refused (403 `AUZ_PRINCIPAL_INACTIVE`) and a new login fails (401); an admin account cannot be disabled (403)
+///   and an unknown principal is the concealed 404; the same key with another body is refused.
+#[test]
+fn node_accounts_are_node_admins_and_grant_only_operator_and_read_only() {
+    let d = tmp("accounts");
+    let store = Arc::new(Mutex::new(
+        Store::open_settled(&d.0, *node(11).as_bytes()).unwrap(),
+    ));
+    let j: Arc<Mutex<dyn Journal>> = store.clone();
+    let h = Arc::new(
+        ClaimHost::open(j.clone(), node(11), 1_762_400_000_000)
+            .unwrap()
+            .0,
+    );
+    let restricted = format!("Bearer {}", claim(&h, "admin"));
+    let admin = format!("Bearer {}", login(&h, "admin"));
+    let denied = |r: &(u16, String, String)| r.0 == 403 && detail(&r.2) == "AUZ_DENIED";
+    let field = |r: &(u16, String, String)| {
+        assert_eq!(r.0, 422, "{}", r.2);
+        assert_eq!(detail(&r.2), "MGT_FIELD_INVALID");
+        json(&r.2)["field_errors"][0]["field_id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+
+    // DENY: the claim's restricted session holds node.admin but may not create accounts
+    let r = create_account(
+        &h,
+        &restricted,
+        1,
+        &account_body("ro", r#"["node.read-only"]"#),
+    );
+    assert!(denied(&r), "{r:?}");
+
+    // DENY: only node.operator and node.read-only are grantable; the rules run before the hash
+    let before = h.node_login.computed();
+    for (n, roles) in [
+        (2, r#"["node.admin"]"#),
+        (3, r#"["node.kms-officer"]"#),
+        (4, r#"["node.reader"]"#),
+        (5, r#"["node.operator","node.operator"]"#),
+        (6, "[]"),
+        (7, r#"["node.operator","node.admin"]"#),
+    ] {
+        assert_eq!(
+            field(&create_account(&h, &admin, n, &account_body("x1", roles))),
+            "roles",
+            "{roles}"
+        );
+    }
+    let short = r#"{"login":"x1","password":"short","roles":["node.operator"]}"#;
+    assert_eq!(field(&create_account(&h, &admin, 8, short)), "password");
+    assert_eq!(
+        field(&create_account(
+            &h,
+            &admin,
+            9,
+            &account_body("Bad Login", r#"["node.operator"]"#)
+        )),
+        "login"
+    );
+    assert_eq!(
+        h.node_login.computed(),
+        before,
+        "a refused create spends no hash"
+    );
+
+    // ALLOW: a read-only and an operator account, created and logged in
+    let first = account_body("ro", r#"["node.read-only"]"#);
+    let r = create_account(&h, &admin, 10, &first);
+    assert_eq!(r.0, 201, "{}", r.2);
+    let v = json(&r.2);
+    assert_eq!(v["roles"], serde_json::json!(["node.read-only"]));
+    assert_eq!(
+        (v["state"].as_str(), v["credential_generation"].as_str()),
+        (Some("active"), Some("1"))
+    );
+    assert!(
+        !r.2.contains("argon2") && !r.2.contains(PW),
+        "no verifier or password in the view"
+    );
+    let ro_principal = v["principal_id"].as_str().unwrap().to_owned();
+    // the same key and body replay the first answer; the same key with another body is refused
+    let again = create_account(&h, &admin, 10, &first);
+    assert_eq!((again.0, again.2.as_str()), (201, r.2.as_str()));
+    assert!(again.1.contains("idempotent-replayed: true"), "{}", again.1);
+    let other = create_account(
+        &h,
+        &admin,
+        10,
+        &account_body("ro2", r#"["node.read-only"]"#),
+    );
+    assert_eq!(detail(&other.2), "ERR_IDEMPOTENCY_KEY_REUSED", "{other:?}");
+    // a taken login, under a new key
+    assert_eq!(
+        field(&create_account(
+            &h,
+            &admin,
+            11,
+            &account_body("ro", r#"["node.operator"]"#)
+        )),
+        "login"
+    );
+    let ro = format!("Bearer {}", login(&h, "ro"));
+    let (op_principal, op) = new_account_session(&h, &admin, 12, "op", r#"["node.operator"]"#);
+
+    // DENY: neither can create an account, and an operator asking for node.admin is refused before the body
+    assert!(denied(&create_account(
+        &h,
+        &ro,
+        13,
+        &account_body("x2", r#"["node.read-only"]"#)
+    )));
+    assert!(denied(&create_account(
+        &h,
+        &op,
+        14,
+        &account_body("x3", r#"["node.admin"]"#)
+    )));
+    assert!(denied(&create_account(
+        &h,
+        &op,
+        15,
+        &account_body("x4", r#"["node.operator"]"#)
+    )));
+
+    // ALLOW and DENY by role: reads for both, diagnostics for the operator, node configuration for neither
+    let own = format!("/v1/system/nodes/{}", node(11).to_text());
+    let get = |b: &str, t: &str| ask(&h, &with_auth("GET", t, Some(b)));
+    for b in [&ro, &op] {
+        assert_eq!(get(b, &own).0, 200, "{b}");
+        assert!(denied(&get(b, "/v1/system/config")), "{b}");
+        assert!(denied(&get(b, "/v1/system/accounts")), "{b}");
+    }
+    assert!(denied(&get(&ro, "/v1/system/footprint")));
+    assert!(!denied(&get(&op, "/v1/system/footprint")));
+    assert!(denied(&disable_account(&h, &op, &ro_principal)));
+
+    // ALLOW: the admin lists all three, by login
+    let r = get(&admin, "/v1/system/accounts");
+    assert_eq!(r.0, 200, "{}", r.2);
+    let list = json(&r.2);
+    let logins: Vec<&str> = list["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a["login"].as_str().unwrap())
+        .collect();
+    assert_eq!(logins, ["admin", "op", "ro"]);
+    assert!(!r.2.contains("argon2"));
+
+    // DENY: an admin account is never disabled; an unknown or malformed principal is the concealed 404
+    let admin_principal = json(&get(&admin, "/v1/me").2)["principal_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let r = disable_account(&h, &admin, &admin_principal);
+    assert!(denied(&r), "{r:?}");
+    let unknown = PrincipalId::from_bytes([7; 16]).unwrap().to_text();
+    for p in [unknown.as_str(), "pr_x"] {
+        let r = disable_account(&h, &admin, p);
+        assert_eq!(
+            (r.0, detail(&r.2).as_str()),
+            (404, "not_found"),
+            "{p}: {r:?}"
+        );
+    }
+
+    // ALLOW: disabling the read-only account; DENY: its session and a new login no longer work
+    let r = disable_account(&h, &admin, &ro_principal);
+    assert_eq!(r.0, 200, "{}", r.2);
+    assert_eq!(
+        (
+            json(&r.2)["state"].as_str(),
+            json(&r.2)["credential_generation"].as_str()
+        ),
+        (Some("disabled"), Some("2"))
+    );
+    // the live session is refused with its own answer (it closed the connection unanswered before this slice)
+    let r = get(&ro, &own);
+    assert_eq!(
+        (r.0, detail(&r.2).as_str()),
+        (403, "AUZ_PRINCIPAL_INACTIVE"),
+        "{r:?}"
+    );
+    assert_eq!(ask(&h, &login_request("local", "ro", PW)).0, 401);
+    // a second disable writes nothing and answers the view; the operator still works
+    assert_eq!(
+        json(&disable_account(&h, &admin, &ro_principal).2)["state"],
+        "disabled"
+    );
+    assert_eq!(get(&op, &own).0, 200);
+
+    // each change is audited once with its account and role set, by the admin
+    let ev = account_events(&store);
+    let pr = |t: &str| PrincipalId::parse_text(t).unwrap().as_bytes().to_vec();
+    let a = pr(&admin_principal);
+    use nv_stx_telemetry::audit::kinds::{MGT_ACCOUNT_CREATED as C, MGT_ACCOUNT_DISABLED as X};
+    assert_eq!(
+        ev,
+        [
+            (C, 39, a.clone(), pr(&ro_principal), 2),
+            (C, 39, a.clone(), pr(&op_principal), 1),
+            (X, 40, a, pr(&ro_principal), 2),
+        ]
+    );
+
+    // the journal refolds to the same accounts
+    let again = ClaimHost::open(j, node(11), 1_762_400_000_000).unwrap().0;
+    let states: Vec<(
+        String,
+        CredentialGeneration,
+        nv_stx_auth::local::CredentialState,
+    )> = again
+        .store
+        .accounts()
+        .unwrap()
+        .into_iter()
+        .map(|a| {
+            (
+                a.login.as_str().to_owned(),
+                a.record.generation,
+                a.record.state,
+            )
+        })
+        .collect();
+    use nv_stx_auth::local::CredentialState::{Active, Disabled};
+    let g = |n| CredentialGeneration::new(n).unwrap();
+    assert_eq!(
+        states,
+        [
+            ("admin".to_owned(), g(1), Active),
+            ("op".to_owned(), g(1), Active),
+            ("ro".to_owned(), g(2), Disabled),
+        ]
+    );
 }

@@ -21,6 +21,9 @@
 //! - `plugins upload <file.nvx> [--resume <upload_id>]` (S1.7 PR-3, [`upload`]): reserve, send the missing chunks,
 //!   complete, then wait for the verification;
 //! - `plugins uploads show <upload_id>` and `plugins uploads delete <upload_id>`;
+//! - `accounts list`, `accounts create --login <l> --roles <r>[,<r>] --password-file <f> --idempotency-key <k>` and
+//!   `accounts disable <principal_id> --idempotency-key <k>` (S0.7 WP-M0-07 task 7): the node's local accounts
+//!   (node administrators only); the password is read only from a 0600 file the caller owns, never argv;
 //! - `console bindings show <binding_id>` (S1.9 slice 3): the card's console binding,
 //!   `GET /v1/system/console-bindings/{binding_id}` (SEAM-17 §3.17.2's interim view; node administrators only).
 //!
@@ -74,7 +77,7 @@ use nv_stx_mgmt_api::package::UploadClient;
 use nv_stx_mgmt_api::resource_policy::{NodeResourcePolicyView, resource_policy_path};
 use nv_stx_mgmt_api::topology::{NodeTopologyView, topology_path};
 use nv_stx_mgmt_api::trust::TRUST_PATH;
-use nv_stx_types::id::{ConsoleBindingId, NodeId, OperationId, PackageUploadId};
+use nv_stx_types::id::{ConsoleBindingId, NodeId, OperationId, PackageUploadId, PrincipalId};
 use rustls::pki_types::ServerName;
 use rustls::{ClientConnection, StreamOwned};
 
@@ -95,6 +98,9 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      system health show\n          \
      system audit list [--page-size <n>] [--cursor <cursor>]\n          \
      config show\n          \
+     accounts list\n          \
+     accounts create --login <login> --roles <role>[,<role>] --password-file <file> --idempotency-key <key>\n          \
+     accounts disable <principal_id> --idempotency-key <key>\n          \
      search --tenant <tenant_id> --namespace <namespace_id> --bucket <name> [--prefix <p>] [--page-size <n>] [--cursor <cursor>]\n          \
      trust show\n          \
      trust update --file <policy.json> --if-match <generation> --idempotency-key <key>\n          \
@@ -148,6 +154,9 @@ pub(crate) const CLI_CALLS: &[(&str, &str)] = &[
     ("system health show", "discovery.system_health.get"),
     ("system audit list", "system.audit.list"),
     ("config show", "system.config.get"),
+    ("accounts list", "system.accounts.list"),
+    ("accounts create", "system.accounts.create"),
+    ("accounts disable", "system.accounts.disable"),
     ("search", "search.query"),
     ("trust show", "system.trust.get"),
     ("trust update", "system.trust.update"),
@@ -236,6 +245,19 @@ pub(crate) enum Command {
     /// `config show` (S5c-R5): `GET /v1/system/config`. The table is key/value rows NODE, GENERATION, DESIRED,
     /// DEVELOPMENT and VERIFICATION, then the footprint.
     ConfigShow,
+    /// `accounts list` (S0.7 WP-M0-07 task 7): `GET /v1/system/accounts`; the table is LOGIN PRINCIPAL ROLES STATE
+    /// GENERATION.
+    AccountsList,
+    /// `accounts create` (S0.7 WP-M0-07 task 7): `POST /v1/system/accounts`, the password read from `password_file`
+    /// (mode 0600, the caller's) when the request is built, never from argv.
+    AccountCreate {
+        login: String,
+        roles: Vec<String>,
+        password_file: PathBuf,
+        key: String,
+    },
+    /// `accounts disable <principal_id>` (S0.7 WP-M0-07 task 7): `POST /v1/system/accounts/{principal_id}/disable`.
+    AccountDisable { principal: String, key: String },
     /// `search --tenant <id> --namespace <id> --bucket <name> [--prefix <p>] [--page-size <n>] [--cursor <cursor>]`
     /// (S4.2 c): `POST /v1/search` with this JSON body. The table is KEY SIZE ETAG LAST-MODIFIED-MS; the next cursor
     /// goes to stderr.
@@ -514,6 +536,45 @@ pub(crate) fn resource_policy_table(body: &[u8]) -> Option<String> {
     Some(s)
 }
 
+/// The `accounts list` table (S0.7 WP-M0-07 task 7): LOGIN, PRINCIPAL, ROLES (comma-joined, `-` for none), STATE and
+/// GENERATION, one row per account in the node's order (by login); `None` when the body is not an `AccountList`, and
+/// the raw body is printed instead.
+pub(crate) fn accounts_table(body: &[u8]) -> Option<String> {
+    let v: nv_stx_mgmt_api::accounts::AccountList = serde_json::from_slice(body).ok()?;
+    let mut rows = vec![["LOGIN", "PRINCIPAL", "ROLES", "STATE", "GENERATION"].map(str::to_owned)];
+    for a in v.accounts {
+        let roles = if a.roles.is_empty() {
+            "-".to_owned()
+        } else {
+            a.roles.join(",")
+        };
+        rows.push([
+            a.login,
+            a.principal_id,
+            roles,
+            a.state,
+            a.credential_generation,
+        ]);
+    }
+    let mut widths = [0_usize; 5];
+    for row in &rows {
+        for (w, c) in widths.iter_mut().zip(row) {
+            *w = (*w).max(c.chars().count());
+        }
+    }
+    let mut s = String::new();
+    for row in &rows {
+        let cells: Vec<String> = row
+            .iter()
+            .zip(widths)
+            .map(|(c, w)| format!("{c:<w$}"))
+            .collect();
+        s.push_str(cells.join("  ").trim_end());
+        s.push('\n');
+    }
+    Some(s)
+}
+
 /// The `config show` table (S5c-R5, view v1): key/value rows NODE, GENERATION, DESIRED (`none`: v1 has no applied
 /// document), DEVELOPMENT (`<mode> (epoch <n>)`) and VERIFICATION (the policy's mode), then the footprint as
 /// `node footprint` prints it (the JSON object and a newline). The view is decoded strictly: `None` when the body is
@@ -600,6 +661,7 @@ pub(crate) fn get_target(c: &Command) -> Option<String> {
         }
         Command::TrustShow => Some(TRUST_PATH.to_owned()),
         Command::ConfigShow => Some(CONFIG_PATH.to_owned()),
+        Command::AccountsList => Some(nv_stx_mgmt_api::accounts::ACCOUNTS_PATH.to_owned()),
         Command::OperationsList => Some(OPERATIONS_PATH.to_owned()),
         Command::OperationShow(id) => Some(format!("{OPERATIONS_PATH}/{id}")),
         Command::NodeShow(None)
@@ -612,7 +674,9 @@ pub(crate) fn get_target(c: &Command) -> Option<String> {
         | Command::UploadShow(_)
         | Command::UploadDelete(_)
         | Command::Search(_)
-        | Command::TrustUpdate { .. } => None,
+        | Command::TrustUpdate { .. }
+        | Command::AccountCreate { .. }
+        | Command::AccountDisable { .. } => None,
     }
 }
 
@@ -705,6 +769,13 @@ fn op_id(s: &str) -> Result<String, String> {
         .map_err(|_| format!("{s} is not an operation ID (op_…)"))
 }
 
+/// A principal ID argument: the canonical SEAM-02 `pr_…` text only, so it can never reshape the path.
+fn principal_id(s: &str) -> Result<String, String> {
+    PrincipalId::parse_text(s)
+        .map(|_| s.to_owned())
+        .map_err(|_| format!("{s} is not a principal ID (pr_…)"))
+}
+
 /// An upload ID argument: the canonical SEAM-02 `pu_…` text only.
 fn upload_id(s: &str) -> Result<String, String> {
     PackageUploadId::parse_text(s)
@@ -749,6 +820,8 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
     let (mut page_size, mut cursor) = (None, None);
     // S4.2 c: `search`'s own options (with --page-size and --cursor)
     let (mut tenant, mut namespace, mut bucket, mut prefix) = (None, None, None, None);
+    // S0.7 WP-M0-07 task 7: `accounts create`'s own options (with --idempotency-key)
+    let (mut login, mut roles, mut password_file) = (None, None, None);
     let mut it = argv.iter();
     let mut words = Vec::new();
     while let Some(&a) = it.next() {
@@ -768,6 +841,9 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
             "--namespace" => &mut namespace,
             "--bucket" => &mut bucket,
             "--prefix" => &mut prefix,
+            "--login" => &mut login,
+            "--roles" => &mut roles,
+            "--password-file" => &mut password_file,
             _ if a.starts_with("--") => return Err(format!("unknown option {a}")),
             _ => {
                 words.push(a);
@@ -783,11 +859,34 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
         }
     }
     let update = (file, if_match, key);
-    if !matches!(words.as_slice(), ["trust", "update"]) && update != (None, None, None) {
+    let account_verb = matches!(
+        words.as_slice(),
+        ["accounts", "create"] | ["accounts", "disable", _]
+    );
+    if !matches!(words.as_slice(), ["trust", "update"])
+        && (file.is_some() || if_match.is_some() || (key.is_some() && !account_verb))
+    {
         return Err(
-            "--file, --if-match and --idempotency-key belong to `trust update` only".to_owned(),
+            "--file, --if-match and --idempotency-key belong to `trust update` only (--idempotency-key also to \
+             `accounts create` and `accounts disable`)"
+                .to_owned(),
         );
     }
+    if !matches!(words.as_slice(), ["accounts", "create"])
+        && (login, roles, password_file) != (None, None, None)
+    {
+        return Err(
+            "--login, --roles and --password-file belong to `accounts create` only".to_owned(),
+        );
+    }
+    let valid_key = |k: &str| {
+        nv_stx_mgmt_api::package::idempotency(k)
+            .map(|_| k.to_owned())
+            .map_err(|_| {
+                "--idempotency-key is not a valid Idempotency-Key (16-128 of [A-Za-z0-9._~-])"
+                    .to_owned()
+            })
+    };
     let command = match (words.as_slice(), resume) {
         (["trust", "update"], None) => {
             let (Some(file), Some(g), Some(key)) = update else {
@@ -873,6 +972,35 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
         }
         (["trust", "show"], None) => Command::TrustShow,
         (["config", "show"], None) => Command::ConfigShow,
+        (["accounts", "list"], None) => Command::AccountsList,
+        (["accounts", "create"], None) => {
+            let (Some(l), Some(r), Some(f), Some(k)) = (login, roles, password_file, key) else {
+                return Err(
+                    "accounts create needs --login, --roles, --password-file and --idempotency-key"
+                        .to_owned(),
+                );
+            };
+            // the node decides which roles are grantable; the CLI only splits the list
+            let roles: Vec<String> = r.split(',').map(str::to_owned).collect();
+            if roles.iter().any(String::is_empty) {
+                return Err(format!("--roles {r} is not a comma-separated role list"));
+            }
+            Command::AccountCreate {
+                login: l.to_owned(),
+                roles,
+                password_file: PathBuf::from(f),
+                key: valid_key(k)?,
+            }
+        }
+        (["accounts", "disable", id], None) => {
+            let Some(k) = key else {
+                return Err("accounts disable needs --idempotency-key".to_owned());
+            };
+            Command::AccountDisable {
+                principal: principal_id(id)?,
+                key: valid_key(k)?,
+            }
+        }
         (["operations", "list"], None) => Command::OperationsList,
         (["operations", "show", id], None) => Command::OperationShow(op_id(id)?),
         (["plugins", "upload", file], resume) => Command::Upload {
@@ -891,7 +1019,7 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                 "the commands are `health show`, `capabilities show`, `readiness show`, `api get <path>`, \
                  `node footprint`, `node show|roles|services [<node_id>]`, `node ownership list [--node <node_id>]`, \
                  `node topology show [--node <node_id>]`, `node resource-policy get [--node <node_id>]`, \
-                 `system health show`, `system audit list [--page-size <n>] [--cursor <cursor>]`, `config show`, \
+                 `system health show`, `system audit list [--page-size <n>] [--cursor <cursor>]`, `config show`, `accounts list|create|disable`, \
                  `search --tenant <id> --namespace <id> --bucket <name> [--prefix <p>]`, `trust show`, `operations list`, `operations show <op_id>`, \
                  `plugins upload <file.nvx> [--resume <upload_id>]`, \
                  `plugins uploads show|delete <upload_id>` and `console bindings show <binding_id>`"
@@ -987,6 +1115,37 @@ pub(crate) fn process_owns(meta: &std::fs::Metadata) -> bool {
 /// # Errors
 /// A message naming the file, never its content.
 pub(crate) fn load_token(path: &Path, owned: &OwnerCheck) -> Result<String, String> {
+    let shown = path.display();
+    let text = read_private(path, owned)?;
+    let token = text.strip_suffix('\n').unwrap_or(&text);
+    // one line of visible ASCII: nothing in it can end the Authorization header
+    if token.is_empty() || !token.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
+        return Err(format!("{shown} must hold exactly one token line"));
+    }
+    Ok(token.to_owned())
+}
+
+/// A new account's password (S0.7 WP-M0-07 task 7) from `path`, under [`load_token`]'s file rules (a regular file of
+/// mode 0600 or stricter that `owned` accepts): one line, its trailing newline dropped. Spaces are kept (a passphrase);
+/// the node checks the password rule.
+///
+/// # Errors
+/// A message naming the file, never its content.
+pub(crate) fn load_password(path: &Path, owned: &OwnerCheck) -> Result<String, String> {
+    let shown = path.display();
+    let text = read_private(path, owned)?;
+    let password = text.strip_suffix('\n').unwrap_or(&text);
+    if password.is_empty() || password.contains(['\n', '\r']) {
+        return Err(format!("{shown} must hold exactly one password line"));
+    }
+    Ok(password.to_owned())
+}
+
+/// The text of `path`, a regular file of mode 0600 or stricter that `owned` accepts (SEAM-17 INV-MGT-37).
+///
+/// # Errors
+/// A message naming the file, never its content.
+fn read_private(path: &Path, owned: &OwnerCheck) -> Result<String, String> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     let shown = path.display();
     let named = std::fs::symlink_metadata(path).map_err(|e| format!("cannot read {shown}: {e}"))?;
@@ -1015,12 +1174,7 @@ pub(crate) fn load_token(path: &Path, owned: &OwnerCheck) -> Result<String, Stri
     let mut text = String::new();
     file.read_to_string(&mut text)
         .map_err(|e| format!("cannot read {shown}: {e}"))?;
-    let token = text.strip_suffix('\n').unwrap_or(&text);
-    // one line of visible ASCII: nothing in it can end the Authorization header
-    if token.is_empty() || !token.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
-        return Err(format!("{shown} must hold exactly one token line"));
-    }
-    Ok(token.to_owned())
+    Ok(text)
 }
 
 /// The `Host` header for the endpoint.
@@ -1288,6 +1442,33 @@ pub(crate) fn run_with(
                 true,
             )
         }
+        // S0.7 WP-M0-07 task 7: the password comes from its 0600 file, read here, and travels only in the body
+        Command::AccountCreate {
+            login,
+            roles,
+            password_file,
+            key,
+        } => {
+            let password = match load_password(password_file, owned) {
+                Ok(p) => p,
+                Err(e) => {
+                    let _ = writeln!(err, "nv-stxctl: {e}");
+                    return EXIT_USAGE;
+                }
+            };
+            payload = match serde_json::to_vec(&nv_stx_mgmt_api::accounts::AccountCreateRequest {
+                login: login.clone(),
+                password: nv_stx_mgmt_api::auth::Secret::new(password),
+                roles: roles.clone(),
+            }) {
+                Ok(b) => b,
+                Err(_) => return EXIT_INTERNAL,
+            };
+            (client.account_create_head(key, payload.len()), true)
+        }
+        Command::AccountDisable { principal, key } => {
+            (client.account_disable(principal, key), true)
+        }
         // S4.2 c: the search body is the request's JSON
         Command::Search(q) => {
             payload = match serde_json::to_vec(q) {
@@ -1327,6 +1508,7 @@ pub(crate) fn run_with(
                     Command::NodeResourcePolicy(_) => resource_policy_table(&body),
                     Command::SystemAuditList { .. } => audit_table(&body),
                     Command::ConfigShow => config_table(&body),
+                    Command::AccountsList => accounts_table(&body),
                     Command::Search(_) => search_table(&body),
                     _ => None,
                 })

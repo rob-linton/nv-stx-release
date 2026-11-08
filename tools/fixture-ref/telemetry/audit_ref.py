@@ -487,6 +487,10 @@ def validate_member(name, m):
         h = m.get("policy_sha256", "")
         need(len(h) == 64 and all(c in "0123456789abcdef" for c in h), "details.policy_sha256")
         need(m.get("policy_class", "") in ("production", "pre-release", "fixture"), "details.policy_class")
+    elif name in ("mgt_account_created", "mgt_account_disabled"):
+        common_ok(m.get("common"))
+        need(id16(m.get("principal_id", b"")), "details.principal_id")
+        need(m.get("role_set", 0) in (1, 2, 3), "details.role_set")
     elif name == "tel_audit_reserve_tier_changed":
         f, t = m.get("from_tier", 0), m.get("to_tier", 0)
         need(f in (1, 2, 3, 4) and t in (1, 2, 3, 4) and f != t, "details.tier")
@@ -645,6 +649,13 @@ K_LOGIN_FAILED, K_LOGIN_THROTTLED = 0x00070006, 0x00070007  # WP-D0-11: refused 
 # S1.6 S6-R25: PUT /v1/system/trust's J1 record, action 11 = system.trust.update (SEAM-17 MGT audit_code)
 K_TRUST_UPDATED, SYSTEM_TRUST_UPDATE = 0x00070008, 11
 K_TRUST_REPROVISIONED, LOCAL_TRUST_REPROVISION = 0x00070009, 12  # S1.6 S6-R27: agent.admin.local
+# S0.7 WP-M0-07 task 7: node-local accounts a node.admin creates and disables; actions 39 = system.accounts.create,
+# 40 = system.accounts.disable (SEAM-17 MGT audit_code); only these two roles are grantable (SEAM-14 §3.19)
+K_ACCOUNT_CREATED, K_ACCOUNT_DISABLED = 0x0007000D, 0x0007000E
+SYSTEM_ACCOUNTS_CREATE, SYSTEM_ACCOUNTS_DISABLE = 39, 40
+# role_set bit 0 = node.operator, bit 1 = node.read-only (SEAM-18 §3.5: no repeated field)
+ROLE_OPERATOR, ROLE_READ_ONLY = 1, 2
+ACCOUNT = bytes.fromhex("70720000000000000000000000000017")
 SOURCE_V4 = bytes([4, 192, 0, 2, 7])  # the throttle's interim SourceKey of 192.0.2.7
 K_PKG_VERIFIED = 0x00080001
 K_PKG_REJECTED = 0x00080002
@@ -918,6 +929,24 @@ def goldens():
         "common": common("local.trust.reprovision", origin=3), "from_generation": 5, "to_generation": 7,
         "policy_sha256": "0123456789abcdef" * 4, "policy_class": "pre-release", "unreadable_skipped": 1}}
     g["kind-mgt-trust-reprovisioned"] = ev
+    # S0.7 WP-M0-07 task 7: a node.admin session creates an operator and read-only account (POST /v1/system/accounts,
+    # in the 0x8060 batch), then disables another holding node.read-only; the node as the target, the account in the
+    # details, never its login, password or verifier
+    ev = base(48, K_ACCOUNT_CREATED)
+    ev.update(source=agent, actor={"principal": {"principal_id": PRINCIPAL, "realm": "local"}},
+              action=SYSTEM_ACCOUNTS_CREATE, request_id=b"", claim_class=3,
+              target={"scope": dict(NODE_SCOPE), "resource_kind": "node_account"})
+    ev["details"] = {"mgt_account_created": {
+        "common": common("system.accounts.create", origin=1), "principal_id": ACCOUNT,
+        "role_set": ROLE_OPERATOR | ROLE_READ_ONLY}}
+    g["kind-mgt-account-created"] = ev
+    ev = base(49, K_ACCOUNT_DISABLED)
+    ev.update(source=agent, actor={"principal": {"principal_id": PRINCIPAL, "realm": "local"}},
+              action=SYSTEM_ACCOUNTS_DISABLE, request_id=b"", claim_class=3,
+              target={"scope": dict(NODE_SCOPE), "resource_kind": "node_account"})
+    ev["details"] = {"mgt_account_disabled": {
+        "common": common("system.accounts.disable", origin=1), "principal_id": ACCOUNT, "role_set": ROLE_READ_ONLY}}
+    g["kind-mgt-account-disabled"] = ev
     # WP-D1-01 C3 (R-C3-8): the card applied a console's con.delegation.update (the system agent, action 10, the binding
     # as the target); the approval {observe, dev} meets a ceiling without dev, so the effective set is {observe}
     ev = base(46, K_CON_DELEGATION_UPDATED)
@@ -1048,6 +1077,9 @@ def refusals(g):
 
     mutate("refuse-schema-version-2", "kind-claim-renewed", "SchemaVersion",
            lambda e: e.update(schema_version=2))
+    # S0.7 WP-M0-07 task 7: an account event naming a role no node.admin can grant
+    mutate("refuse-account-role-set-4", "kind-mgt-account-created", "Invalid(details.role_set)",
+           lambda e: e["details"]["mgt_account_created"].update(role_set=4))
     for f in ("event_id", "stream", "clock", "source", "actor", "target", "outcome", "mode"):
         mutate(f"refuse-missing-{f.replace('_', '-')}", "kind-claim-renewed", f"Missing({f})",
                lambda e, f=f: e.pop(f))
