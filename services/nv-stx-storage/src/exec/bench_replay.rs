@@ -211,7 +211,8 @@ pub(crate) fn replay_namespace(
         match decide(
             m.generation,
             m.committed_at_ns,
-            port.head(&ctx, n.bucket, &n.key)?,
+            port.head(&ctx, n.bucket, &n.key)
+                .map_err(|e| step_failed("head", e))?,
         ) {
             Decision::Current => out.current = out.current.saturating_add(1),
             Decision::Superseded => out.superseded = out.superseded.saturating_add(1),
@@ -251,7 +252,7 @@ pub(crate) fn replay_namespace(
                     handoff_event_id,
                 };
                 // R3: the marker under this CommitId, read only, before any write
-                match port.marker(&job)? {
+                match port.marker(&job).map_err(|e| step_failed("marker", e))? {
                     // published, then removed since (a DELETE waited for it): settled, never published twice
                     MarkerState::Committed => out.settled = out.settled.saturating_add(1),
                     MarkerState::Abandoned => {
@@ -265,7 +266,7 @@ pub(crate) fn replay_namespace(
                     }
                     // a failure here leaves the marker absent: the start fails closed and the next one retries
                     MarkerState::Absent => {
-                        port.publish(&job)?;
+                        port.publish(&job).map_err(|e| step_failed("publish", e))?;
                         out.published = out.published.saturating_add(1);
                     }
                 }
@@ -273,6 +274,12 @@ pub(crate) fn replay_namespace(
         }
     }
     Ok(out)
+}
+
+/// The replay step an error left (instrumentation for the #1503 crash test's MD_CONFLICT, 8 November 2026).
+fn step_failed(step: &'static str, e: NvStxError) -> NvStxError {
+    tracing::warn!(step, code = %e.code(), "BENCH REPLAY: a replay step failed");
+    e
 }
 
 /// The deadline of one replayed publication (a PUT's own bound).

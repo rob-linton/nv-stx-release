@@ -544,8 +544,63 @@ fn conflict_kind(e: &tikv_client::Error) -> &'static str {
         "already-exists"
     } else if matches!(e, tikv_client::Error::DuplicateKeyInsertion) {
         "duplicate-key"
+    } else if matches!(e, tikv_client::Error::ResolveLockError(_)) {
+        // the client's lock backoff ended with locks still live (their TTL not expired)
+        "resolve-lock:live"
+    } else if ks.iter().any(|k| k.txn_not_found.is_some()) {
+        "txn-not-found"
+    } else if ks.iter().any(|k| k.txn_lock_not_found.is_some()) {
+        "txn-lock-not-found"
+    } else if ks.iter().any(|k| k.commit_ts_expired.is_some()) {
+        "commit-ts-expired"
+    } else if ks.iter().any(|k| k.commit_ts_too_large.is_some()) {
+        "commit-ts-too-large"
+    } else if ks.iter().any(|k| k.primary_mismatch.is_some()) {
+        "primary-mismatch"
+    } else if ks.iter().any(|k| k.assertion_failed.is_some()) {
+        "assertion-failed"
+    } else if ks.iter().any(|k| !k.abort.is_empty()) {
+        "abort"
+    } else if ks.iter().any(|k| !k.retryable.is_empty()) {
+        "retryable"
     } else {
         "other-key-error"
+    }
+}
+
+/// The locks a TiKV answer names (a live-lock resolve failure, or a key error's `locked`).
+fn answer_locks(e: &tikv_client::Error) -> Vec<&tikv_client::ProtoLockInfo> {
+    match e {
+        tikv_client::Error::ResolveLockError(v) => v.iter().collect(),
+        _ => key_errors(e)
+            .into_iter()
+            .filter_map(|k| k.locked.as_ref())
+            .collect(),
+    }
+}
+
+/// The facts of each lock behind an `MD_CONFLICT`, for the crash-replay finding of 8 November 2026 (#1503 c1 kill 2:
+/// "other-key-error"; instrument before a fix). Numbers and record-family bytes only, never key bytes (SEAM-18): the
+/// lock's TSO `lock_version` and its physical part (no wall clock is read here), `lock_ttl`, the lock type and
+/// the family of the locked key and of its primary.
+fn log_lock_facts(e: &tikv_client::Error) {
+    let fam = |k: &[u8]| read_header(k).map_or(-1, |(h, _)| i32::from(h.record_family));
+    for l in answer_locks(e).into_iter().take(4) {
+        tracing::warn!(
+            lock.version = l.lock_version,
+            // the TSO's physical part (unix ms): its age is the log line's own time minus this
+            lock.physical_ms = l.lock_version >> 18,
+            lock.ttl_ms = l.lock_ttl,
+            lock.since_update_ms = l.duration_to_last_update_ms,
+            lock.kind = l.lock_type,
+            lock.async_commit = l.use_async_commit,
+            lock.secondaries = l.secondaries.len(),
+            lock.for_update_ts = l.lock_for_update_ts,
+            lock.min_commit_ts = l.min_commit_ts,
+            lock.family = fam(&l.key),
+            lock.primary_family = fam(&l.primary_lock),
+            "cp-019: a lock behind MD_CONFLICT"
+        );
     }
 }
 
@@ -576,6 +631,7 @@ pub fn map_client_error(e: &tikv_client::Error, marker: Option<&CommitId>) -> Md
                 tikv.conflict = conflict_kind(e),
                 "cp-019: MD_CONFLICT from a TiKV key error"
             );
+            log_lock_facts(e);
             conflict()
         }
         E::RegionError(_)
