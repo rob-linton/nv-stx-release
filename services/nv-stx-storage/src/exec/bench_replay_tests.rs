@@ -266,7 +266,7 @@ fn run(md: &Md, metas: Vec<(ObjectMetaV1, DurabilityReceipt)>) -> Result<Replaye
             tid::<OutboxEventKind>(n + 100),
         ))
     };
-    replay_namespace(md, &live(), metas, &dl, &mut ids)
+    replay_namespace(md, &live(), metas, &dl, &mut ids, &mut |_| false)
 }
 
 fn gen_id(g: u8) -> [u8; 16] {
@@ -323,6 +323,134 @@ fn t1_an_unpublished_answered_put_is_published() {
         md.heads.borrow()[&(tid(BUCKET), b"k1".to_vec())].generation,
         gen_id(1)
     );
+}
+
+/// The lock a crashed publication left (#1503 crash test, 8 November 2026: TxnNotFound on the ObjectHead primary until
+/// it cleared): `step` answers `MD_CONFLICT` for the next `left` calls, then the store answers as `md`.
+struct OrphanLock<'a> {
+    md: &'a Md,
+    step: &'static str,
+    left: std::cell::Cell<u32>,
+}
+
+impl OrphanLock<'_> {
+    fn locked(&self, step: &'static str) -> Result<(), NvStxError> {
+        if step == self.step && self.left.get() > 0 {
+            self.left.set(self.left.get() - 1);
+            return Err(NvStxError::builder(nv_stx_errors::md::MD_CONFLICT).build());
+        }
+        Ok(())
+    }
+}
+
+impl ReplayPort for OrphanLock<'_> {
+    fn head(
+        &self,
+        ctx: &RequestContext,
+        bucket: BucketId,
+        key: &ObjectKey,
+    ) -> Result<Option<Head>, NvStxError> {
+        self.locked("head")?;
+        self.md.head(ctx, bucket, key)
+    }
+    fn publish(&self, job: &Job) -> Result<(), NvStxError> {
+        self.locked("publish")?;
+        self.md.publish(job)
+    }
+    fn marker(&self, job: &Job) -> Result<MarkerState, NvStxError> {
+        self.locked("marker")?;
+        self.md.marker(job)
+    }
+}
+
+fn run_waiting(
+    port: &dyn ReplayPort,
+    metas: Vec<(ObjectMetaV1, DurabilityReceipt)>,
+    wait: &mut dyn FnMut(u32) -> bool,
+) -> Result<Replayed, NvStxError> {
+    let dl = || Deadline::after(Instant::now(), Duration::from_secs(5));
+    let mut n = 0u8;
+    let mut ids = || -> Result<EventIds, NvStxError> {
+        n += 1;
+        Ok((
+            tid::<AuditEventKind>(n),
+            tid::<OutboxEventKind>(n),
+            tid::<OutboxEventKind>(n + 100),
+        ))
+    };
+    replay_namespace(port, &live(), metas, &dl, &mut ids, wait)
+}
+
+/// A crashed publication's orphan lock is waited out, at any step: the replay completes and publishes each answered
+/// PUT exactly once, after as many waits as the lock held.
+#[test]
+fn an_orphan_lock_of_a_crashed_publication_is_waited_out_and_the_replay_completes() {
+    for step in ["head", "marker", "publish"] {
+        let md = Md::default();
+        let lock = OrphanLock {
+            md: &md,
+            step,
+            left: std::cell::Cell::new(3),
+        };
+        let mut waits = Vec::new();
+        let n = run_waiting(
+            &lock,
+            vec![meta(BUCKET, b"k1", 1, 100), meta(BUCKET, b"k2", 2, 101)],
+            &mut |a| {
+                waits.push(a);
+                true
+            },
+        )
+        .unwrap();
+        assert_eq!(n.published, 2, "{step}");
+        assert_eq!(
+            waits,
+            vec![0, 1, 2],
+            "{step}: one wait per conflict, attempts counted"
+        );
+        assert_eq!(
+            md.published.borrow().len(),
+            2,
+            "{step}: never published twice"
+        );
+    }
+}
+
+/// A lock that never clears fails the start closed once the wait gives up (the next start tries again), and nothing
+/// is published past it; an error that is not a conflict is never waited on.
+#[test]
+fn a_lock_that_never_clears_fails_the_replay_closed_and_other_errors_are_never_waited() {
+    let md = Md::default();
+    let lock = OrphanLock {
+        md: &md,
+        step: "head",
+        left: std::cell::Cell::new(u32::MAX),
+    };
+    let mut waits = 0u32;
+    let e = run_waiting(&lock, vec![meta(BUCKET, b"k1", 1, 100)], &mut |_| {
+        waits += 1;
+        waits < 5
+    })
+    .unwrap_err();
+    assert_eq!(e.code(), nv_stx_errors::md::MD_CONFLICT);
+    assert_eq!(waits, 5);
+    assert!(md.published.borrow().is_empty());
+    // not a conflict: an unpublished 2-sync meta fails closed at once
+    let mut two = meta(BUCKET, b"k2", 2, 101);
+    two.0.carrier_is_object = false;
+    let mut waited = false;
+    let e = run_waiting(&md, vec![two], &mut |_| {
+        waited = true;
+        true
+    })
+    .unwrap_err();
+    assert_eq!(e.code(), io::IO_INTEGRITY_FAILURE);
+    assert!(!waited);
+    // the budget: a start past it never waits again
+    let past = Instant::now()
+        .checked_sub(super::bench_replay::CONFLICT_BUDGET)
+        .unwrap();
+    assert!(!super::bench_replay::conflict_wait(past)(0));
 }
 
 /// T2 (R3): a second replay over the same blocks publishes nothing (each version is current), and a meta whose
@@ -515,7 +643,15 @@ fn job_of(m: (ObjectMetaV1, DurabilityReceipt)) -> Job {
             tid::<OutboxEventKind>(2),
         ))
     };
-    replay_namespace(&Capture(&captured), &live(), vec![m], &dl, &mut ids).unwrap();
+    replay_namespace(
+        &Capture(&captured),
+        &live(),
+        vec![m],
+        &dl,
+        &mut ids,
+        &mut |_| false,
+    )
+    .unwrap();
     captured.take().unwrap()
 }
 

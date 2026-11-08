@@ -578,13 +578,21 @@ impl ExecHost {
                 rt: self.rt.clone(),
             };
             let found = metas.len();
-            let n = replay_namespace(&port, &live, metas, &deadline, &mut || {
-                Ok((
-                    ids::mint::<Storage, AuditEventKind>(&mut entropy).map_err(internal)?,
-                    ids::mint::<Storage, OutboxEventKind>(&mut entropy).map_err(internal)?,
-                    ids::mint::<Storage, OutboxEventKind>(&mut entropy).map_err(internal)?,
-                ))
-            })?;
+            let mut wait = super::bench_replay::conflict_wait(std::time::Instant::now());
+            let n = replay_namespace(
+                &port,
+                &live,
+                metas,
+                &deadline,
+                &mut || {
+                    Ok((
+                        ids::mint::<Storage, AuditEventKind>(&mut entropy).map_err(internal)?,
+                        ids::mint::<Storage, OutboxEventKind>(&mut entropy).map_err(internal)?,
+                        ids::mint::<Storage, OutboxEventKind>(&mut entropy).map_err(internal)?,
+                    ))
+                },
+                &mut wait,
+            )?;
             tracing::warn!(
                 namespace = %scope.namespace,
                 found,

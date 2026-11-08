@@ -21,7 +21,7 @@
 use std::collections::HashMap;
 
 use nv_stx_encoded_store::receipt::DurabilityReceipt;
-use nv_stx_errors::{Deadline, NvStxError, err, io};
+use nv_stx_errors::{Deadline, NvStxError, err, io, md};
 use nv_stx_format::object_meta::ObjectMetaV1;
 use nv_stx_kernel::authority::{LiveAuthority, LiveNamespace, LocalService, mint_recovery_context};
 use nv_stx_object_io::pipeline::engine::{PutCondition, PutMetadata, PutRequest};
@@ -170,13 +170,15 @@ fn named(m: &ObjectMetaV1) -> Result<Named, NvStxError> {
 ///
 /// # Errors
 /// `IO_INTEGRITY_FAILURE` for a meta that does not decode, or an unpublished 2-sync meta (not replayed); the
-/// metadata store's errors; a refused publication whose marker does not say it committed.
+/// metadata store's errors; a refused publication whose marker does not say it committed; a conflict that `wait` stops
+/// waiting out.
 pub(crate) fn replay_namespace(
     port: &dyn ReplayPort,
     live: &RecoveryLive,
     mut metas: Vec<(ObjectMetaV1, DurabilityReceipt)>,
     deadline: &dyn Fn() -> Deadline,
     ids: &mut dyn FnMut() -> Result<EventIds, NvStxError>,
+    wait: &mut dyn FnMut(u32) -> bool,
 ) -> Result<Replayed, NvStxError> {
     // R2: per key in answer order, so the newest answered write ends current whatever the scan order
     metas.sort_by(|(a, _), (b, _)| {
@@ -184,96 +186,158 @@ pub(crate) fn replay_namespace(
     });
     let mut out = Replayed::default();
     for (m, receipt) in metas {
-        let n = named(&m)?;
-        // SEAM-02 INV-DM-09: the context is the kernel's, from the live view; a bucket the namespace does not own
-        // is refused there (concealed) and the meta is never published
-        let ctx = match mint_recovery_context(
-            live,
-            &live.local,
-            live.scope,
-            n.bucket,
-            n.key.clone(),
-            n.principal,
-            RequestId::from_bytes(m.commit_id).map_err(|_| integrity())?,
-            deadline(),
-        ) {
-            Ok(c) => c,
-            Err(e) => {
-                tracing::error!(
-                    namespace = %live.scope.namespace,
-                    error = ?e,
-                    "BENCH REPLAY: a meta's context was refused (another namespace's bucket, or no live view); never published"
-                );
-                out.refused = out.refused.saturating_add(1);
-                continue;
-            }
-        };
-        match decide(
-            m.generation,
-            m.committed_at_ns,
-            port.head(&ctx, n.bucket, &n.key)
-                .map_err(|e| step_failed("head", e))?,
-        ) {
-            Decision::Current => out.current = out.current.saturating_add(1),
-            Decision::Superseded => out.superseded = out.superseded.saturating_add(1),
-            Decision::Publish => {
-                if !m.carrier_is_object {
-                    tracing::error!(
+        // a conflict (the lock of a publication the crash cut short, #1503 crash test of 8 November 2026) is waited
+        // out: the object's whole step is taken again (R3: idempotent), never skipped; every other error fails closed
+        let mut attempt = 0u32;
+        loop {
+            match replay_one(
+                port,
+                live,
+                m.clone(),
+                receipt.clone(),
+                deadline,
+                ids,
+                &mut out,
+            ) {
+                Ok(()) => break,
+                Err(e) if is_conflict(&e) && wait(attempt) => {
+                    attempt = attempt.saturating_add(1);
+                    tracing::warn!(
                         namespace = %live.scope.namespace,
-                        "BENCH REPLAY: an unpublished 2-sync meta (not replayed by this arm)"
+                        attempt,
+                        code = %e.code(),
+                        "BENCH REPLAY: a conflict (a crashed publication's lock); the object is taken again"
                     );
-                    return Err(integrity());
                 }
-                let (ready, verdict) =
-                    PutReady::recovered(n.commit_id, m.logical_length, m.sha256, receipt)?;
-                let (audit_event_id, outbox_event_id, handoff_event_id) = ids()?;
-                let job = Job {
-                    ctx,
-                    put: PutRequest {
-                        bucket: n.bucket,
-                        key: n.key,
-                        len: m.logical_length,
-                        conditional: PutCondition::None,
-                        generation: n.generation,
-                        metadata: PutMetadata {
-                            content_type: m.content_type,
-                            user_metadata: m.user_metadata,
-                        },
-                    },
-                    verdict,
-                    ready,
-                    commit_id: n.commit_id,
-                    manifest_id: n.manifest_id,
-                    etag: m.etag,
-                    committed_at_ns: m.committed_at_ns,
-                    placement_generation: m.placement_generation,
-                    audit_event_id,
-                    outbox_event_id,
-                    handoff_event_id,
-                };
-                // R3: the marker under this CommitId, read only, before any write
-                match port.marker(&job).map_err(|e| step_failed("marker", e))? {
-                    // published, then removed since (a DELETE waited for it): settled, never published twice
-                    MarkerState::Committed => out.settled = out.settled.saturating_add(1),
-                    MarkerState::Abandoned => {
-                        tracing::error!(
-                            namespace = %live.scope.namespace,
-                            bucket = ?n.bucket,
-                            generation = ?n.generation,
-                            "BENCH REPLAY: an answered PUT's commit was withdrawn earlier (its marker is Abandoned);                              it can never be published: a named loss"
-                        );
-                        out.withdrawn = out.withdrawn.saturating_add(1);
-                    }
-                    // a failure here leaves the marker absent: the start fails closed and the next one retries
-                    MarkerState::Absent => {
-                        port.publish(&job).map_err(|e| step_failed("publish", e))?;
-                        out.published = out.published.saturating_add(1);
-                    }
-                }
+                Err(e) => return Err(e),
             }
         }
     }
     Ok(out)
+}
+
+/// One meta's replay step: its context, the head, the marker and (when absent) the publication; counted in `out`.
+fn replay_one(
+    port: &dyn ReplayPort,
+    live: &RecoveryLive,
+    m: ObjectMetaV1,
+    receipt: DurabilityReceipt,
+    deadline: &dyn Fn() -> Deadline,
+    ids: &mut dyn FnMut() -> Result<EventIds, NvStxError>,
+    out: &mut Replayed,
+) -> Result<(), NvStxError> {
+    let n = named(&m)?;
+    // SEAM-02 INV-DM-09: the context is the kernel's, from the live view; a bucket the namespace does not own
+    // is refused there (concealed) and the meta is never published
+    let ctx = match mint_recovery_context(
+        live,
+        &live.local,
+        live.scope,
+        n.bucket,
+        n.key.clone(),
+        n.principal,
+        RequestId::from_bytes(m.commit_id).map_err(|_| integrity())?,
+        deadline(),
+    ) {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::error!(
+                namespace = %live.scope.namespace,
+                error = ?e,
+                "BENCH REPLAY: a meta's context was refused (another namespace's bucket, or no live view); never published"
+            );
+            out.refused = out.refused.saturating_add(1);
+            return Ok(());
+        }
+    };
+    match decide(
+        m.generation,
+        m.committed_at_ns,
+        port.head(&ctx, n.bucket, &n.key)
+            .map_err(|e| step_failed("head", e))?,
+    ) {
+        Decision::Current => out.current = out.current.saturating_add(1),
+        Decision::Superseded => out.superseded = out.superseded.saturating_add(1),
+        Decision::Publish => {
+            if !m.carrier_is_object {
+                tracing::error!(
+                    namespace = %live.scope.namespace,
+                    "BENCH REPLAY: an unpublished 2-sync meta (not replayed by this arm)"
+                );
+                return Err(integrity());
+            }
+            let (ready, verdict) =
+                PutReady::recovered(n.commit_id, m.logical_length, m.sha256, receipt)?;
+            let (audit_event_id, outbox_event_id, handoff_event_id) = ids()?;
+            let job = Job {
+                ctx,
+                put: PutRequest {
+                    bucket: n.bucket,
+                    key: n.key,
+                    len: m.logical_length,
+                    conditional: PutCondition::None,
+                    generation: n.generation,
+                    metadata: PutMetadata {
+                        content_type: m.content_type,
+                        user_metadata: m.user_metadata,
+                    },
+                },
+                verdict,
+                ready,
+                commit_id: n.commit_id,
+                manifest_id: n.manifest_id,
+                etag: m.etag,
+                committed_at_ns: m.committed_at_ns,
+                placement_generation: m.placement_generation,
+                audit_event_id,
+                outbox_event_id,
+                handoff_event_id,
+            };
+            // R3: the marker under this CommitId, read only, before any write
+            match port.marker(&job).map_err(|e| step_failed("marker", e))? {
+                // published, then removed since (a DELETE waited for it): settled, never published twice
+                MarkerState::Committed => out.settled = out.settled.saturating_add(1),
+                MarkerState::Abandoned => {
+                    tracing::error!(
+                        namespace = %live.scope.namespace,
+                        bucket = ?n.bucket,
+                        generation = ?n.generation,
+                        "BENCH REPLAY: an answered PUT's commit was withdrawn earlier (its marker is Abandoned);                              it can never be published: a named loss"
+                    );
+                    out.withdrawn = out.withdrawn.saturating_add(1);
+                }
+                // a failure here leaves the marker absent: the start fails closed and the next one retries
+                MarkerState::Absent => {
+                    port.publish(&job).map_err(|e| step_failed("publish", e))?;
+                    out.published = out.published.saturating_add(1);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The conflict classes a replay step waits out: the metadata store's (`MD_CONFLICT`) and the publication's own after
+/// its bounded retries (`IO_PUBLISH_CONFLICT`).
+pub(crate) fn is_conflict(e: &NvStxError) -> bool {
+    e.code() == md::MD_CONFLICT || e.code() == io::IO_PUBLISH_CONFLICT
+}
+
+/// How long a start waits out conflicts before it fails closed: the crash test saw a crashed publication's lock clear
+/// between 56 s and 2 min after the kill (#1503, 8 November 2026); a failed start is retried by the next one.
+pub(crate) const CONFLICT_BUDGET: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// The replay's wait after its `attempt`-th conflict (from 0): sleeps 200 ms doubling to 5 s, and answers `false`
+/// (fail closed) once `CONFLICT_BUDGET` has passed since `started`.
+pub(crate) fn conflict_wait(started: std::time::Instant) -> impl FnMut(u32) -> bool {
+    move |attempt| {
+        if started.elapsed() >= CONFLICT_BUDGET {
+            return false;
+        }
+        let ms = 200u64.saturating_mul(1u64 << attempt.min(5)).min(5_000);
+        std::thread::sleep(std::time::Duration::from_millis(ms));
+        true
+    }
 }
 
 /// The replay step an error left (instrumentation for the #1503 crash test's MD_CONFLICT, 8 November 2026).
