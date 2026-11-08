@@ -29,6 +29,7 @@ use nv_stx_rpc::status::RpcStatus;
 use nv_stx_types::context::RequestContext;
 use nv_stx_types::id::{BucketId, InternalGenerationId};
 use nv_stx_types::name::ObjectKey;
+use nv_stx_types::processing::ReleaseState;
 
 /// SEAM-16 §3.9's default `object.pre-publish` deadline.
 pub(crate) const PRE_PUBLISH_DEADLINE: Duration = Duration::from_secs(2);
@@ -109,8 +110,10 @@ pub(crate) fn run(
         }
         _ => None,
     };
+    // a reused receipt still passes the kernel's release decision, at this candidate and now (task 2)
     if let Some((book, f)) = &facts
         && let Some((receipt, md)) = book.reuse(f)
+        && book.release(f, Some(&receipt), true).state == ReleaseState::Released
     {
         timer.end_hook(
             super::spans::HookSpan {
@@ -122,14 +125,21 @@ pub(crate) fn run(
             true,
         );
         tracing::info!(
-            receipt = %receipt,
+            receipt = %receipt.receipt,
             "exec: object.pre-publish satisfied by a reused receipt; the gate was not asked"
         );
         return Ok(md);
     }
-    let out = answer(&*g.gate, ctx, c);
+    let mut out = answer(&*g.gate, ctx, c);
     if let Some((book, f)) = &facts {
-        book.record(f, &out.clone().map_err(|(_, code)| code));
+        let receipt = book.record(f, &out.clone().map_err(|(_, code)| code));
+        // WP-D2-03 task 2 (SEAM-16 INV-EXT-18, SEAM-20 INV-ERR-30): an accepted answer publishes only when the kernel
+        // releases the candidate on its receipt; a missing or not-clean required receipt refuses, never a pass
+        if out.is_ok()
+            && let Some(refusal) = unreleased(book.release(f, receipt.as_ref(), false).state)
+        {
+            out = Err(refusal);
+        }
     }
     let skipped = super::put_admit::skips(g.optional, &out);
     let outcome = match &out {
@@ -180,6 +190,21 @@ fn answer(
         gate.pre_publish(ctx, hook, view, PRE_PUBLISH_DEADLINE),
         c.metadata,
     )
+}
+
+/// The refusal for a release state other than `Released` (SEAM-16 §3.16.3). A denial or an indeterminate answer keeps
+/// its SEAM-16 §6.1 code. Every other state (a required receipt missing, expired, or recording an error) is an
+/// internal fault, never one of the codes an optional gate skips, so no release refusal is ever skipped (task 2 review
+/// M3, fail closed). SEAM-05's `IO_VALIDATION_*` stay held until the release row is persisted.
+pub(crate) fn unreleased(state: ReleaseState) -> Option<(RpcStatus, ErrorCode)> {
+    match state {
+        ReleaseState::Released => None,
+        ReleaseState::Denied => Some((RpcStatus::Failed, ext::EXT_HOOK_DENIED)),
+        ReleaseState::Indeterminate => Some((RpcStatus::Failed, ext::EXT_HOOK_INDETERMINATE)),
+        ReleaseState::Error | ReleaseState::Pending | ReleaseState::Expired => {
+            Some((RpcStatus::Internal, nv_stx_errors::err::ERR_INTERNAL))
+        }
+    }
 }
 
 /// The publication's metadata for a gate answer, or the refusal (SEAM-16 §3.10.4 `deny` policy; INV-EXT-18).

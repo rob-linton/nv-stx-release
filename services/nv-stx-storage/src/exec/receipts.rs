@@ -30,11 +30,14 @@ use nv_stx_extension::broker::receipts::{
 use nv_stx_extension_api::hooks::HookId;
 use nv_stx_extension_api::receipts::{Coverage, ProcessingReceipt, Verdict};
 use nv_stx_kernel::ids::{self, Storage};
+use nv_stx_kernel::publication::release::{
+    GateReceipt, ReleaseDecision, RequiredGate, RequiredReceiptSet, decide,
+};
 use nv_stx_object_io::pipeline::engine::PutMetadata;
 use nv_stx_types::artifact::ArtifactDigest;
 use nv_stx_types::context::RequestContext;
 use nv_stx_types::generation::{BindingGeneration, BindingSetGeneration};
-use nv_stx_types::id::{BindingId, InternalGenerationId, NodeId, ReceiptId, ReceiptKind};
+use nv_stx_types::id::{BindingId, InternalGenerationId, NodeId, ReceiptKind};
 use nv_stx_types::topology::{ServiceInstanceRef, ServiceRole};
 
 use super::pre_publish::Candidate;
@@ -162,7 +165,7 @@ impl ReceiptBook {
     }
 
     /// A kept receipt that satisfies `f` in full, and the metadata its candidate published; `None` with reuse off.
-    pub(crate) fn reuse(&self, f: &CandidateFacts) -> Option<(ReceiptId, PutMetadata)> {
+    pub(crate) fn reuse(&self, f: &CandidateFacts) -> Option<(ProcessingReceipt, PutMetadata)> {
         self.reuse_ms?;
         let coverage = Coverage {
             inspected_bytes: 0,
@@ -176,12 +179,53 @@ impl ReceiptBook {
         kept.iter()
             .rev()
             .find(|(r, _, until)| now < *until && r.reusable_for(&q).is_ok())
-            .map(|(r, md, _)| (r.receipt, md.clone()))
+            .map(|(r, md, _)| (r.clone(), md.clone()))
+    }
+
+    /// WP-D2-03 task 2: the kernel's release decision for `f` (SEAM-05 §3.13, `validate-before-publication`). The
+    /// required set is the bed binding's pre-publish gate at the book's binding-set generation, and `receipt` is the
+    /// receipt that answered it, if one was minted. A `reused` receipt counts for `f`'s candidate, because the whole
+    /// §3.16.1 predicate has just matched it to that candidate. Logged with one line.
+    pub(crate) fn release(
+        &self,
+        f: &CandidateFacts,
+        receipt: Option<&ProcessingReceipt>,
+        reused: bool,
+    ) -> ReleaseDecision {
+        let required = RequiredReceiptSet {
+            binding_set_generation: self.binding_set_generation,
+            gates: vec![RequiredGate {
+                binding: self.authorship.binding,
+                hook: f.hook.code(),
+            }],
+        };
+        let receipts: Vec<GateReceipt> = receipt
+            .map(|r| GateReceipt {
+                receipt: r.receipt,
+                binding: r.binding,
+                hook: r.hook.code(),
+                candidate: if reused { f.candidate } else { r.candidate },
+                binding_set_generation: r.binding_set_generation,
+                evidence: r.evidence,
+                expires_at_ms: r.expires_at_ms,
+            })
+            .into_iter()
+            .collect();
+        let d = decide(required, f.candidate, &receipts, (self.clock)());
+        tracing::info!(
+            candidate = %f.candidate,
+            state = ?d.state,
+            evidence = ?d.evidence,
+            receipts = d.receipts.len(),
+            reused,
+            "exec: release decision"
+        );
+        d
     }
 
     /// Mints the receipt for the gate's answer on `f` (`Ok` the published metadata, `Err` the refusal's code), logs it,
     /// and keeps it when it allows and reuse is on. `None` when the kernel could not draw an ID or the report does not
-    /// fit the candidate: the answer stands, and only reuse is lost.
+    /// fit the candidate; the release decision then finds the required receipt missing and refuses (task 2).
     pub(crate) fn record(
         &self,
         f: &CandidateFacts,
@@ -289,7 +333,7 @@ mod tests {
         assert_eq!(r.release_digest, ArtifactDigest([0x5A; 32]));
         assert_eq!(r.expires_at_ms, Some(1_500));
         let (got, md) = b.reuse(&f).unwrap();
-        assert_eq!((got, md), (r.receipt, published()));
+        assert_eq!((got.receipt, md), (r.receipt, published()));
         // a later candidate (a new generation) with the same bytes and metadata reuses it too
         assert!(
             b.reuse(&CandidateFacts {
@@ -354,6 +398,74 @@ mod tests {
         let r = off.record(&f, &Ok(published())).unwrap();
         assert_eq!(r.expires_at_ms, Some(now() + DEFAULT_RECEIPT_TTL_MS));
         assert!(off.reuse(&f).is_none());
+    }
+
+    // WP-D2-03 task 2, ALLOW and DENY: the release decision on the bed's one required gate
+    #[test]
+    fn the_release_decision_needs_the_gate_s_clean_receipt_for_this_candidate() {
+        use nv_stx_types::processing::ReleaseState;
+        let b = ReceiptBook::with_clock(id(1), [0x5A; 32], 1, Some(500), || 1_000).unwrap();
+        let f = facts(&b);
+        // DENY: no receipt (the kernel could not mint one) leaves the gate pending
+        assert_eq!(b.release(&f, None, false).state, ReleaseState::Pending);
+        // ALLOW: the gate's clean receipt for this candidate releases it
+        let clean = b.record(&f, &Ok(published())).unwrap();
+        let d = b.release(&f, Some(&clean), false);
+        assert_eq!(
+            (d.state, d.receipts.clone()),
+            (ReleaseState::Released, vec![clean.receipt])
+        );
+        // DENY: a receipt that is not clean refuses with its own state
+        let deny = b.record(&f, &Err(ext::EXT_HOOK_DENIED)).unwrap();
+        assert_eq!(
+            b.release(&f, Some(&deny), false).state,
+            ReleaseState::Denied
+        );
+        let error = b.record(&f, &Err(ext::EXT_HOOK_TIMEOUT)).unwrap();
+        assert_eq!(
+            b.release(&f, Some(&error), false).state,
+            ReleaseState::Error
+        );
+        // DENY: a fresh receipt for another candidate is missing for this one
+        let other = CandidateFacts {
+            candidate: id(0x44),
+            ..f
+        };
+        assert_eq!(
+            b.release(&other, Some(&clean), false).state,
+            ReleaseState::Pending
+        );
+        // ALLOW: a reused receipt counts for the candidate the predicate matched it to
+        assert_eq!(
+            b.release(&other, Some(&clean), true).state,
+            ReleaseState::Released
+        );
+        // DENY: a clean receipt past its expiry is expired
+        let late = ReceiptBook::with_clock(id(1), [0x5A; 32], 1, Some(500), || 1_500).unwrap();
+        assert_eq!(
+            late.release(&f, Some(&clean), false).state,
+            ReleaseState::Expired
+        );
+    }
+
+    #[test]
+    fn every_unreleased_state_refuses_and_is_never_skipped() {
+        use crate::exec::pre_publish::unreleased;
+        use nv_stx_types::processing::ReleaseState;
+        assert_eq!(unreleased(ReleaseState::Released), None);
+        for s in [
+            ReleaseState::Pending,
+            ReleaseState::Denied,
+            ReleaseState::Indeterminate,
+            ReleaseState::Error,
+            ReleaseState::Expired,
+        ] {
+            let refusal = unreleased(s);
+            assert!(refusal.is_some(), "{s:?}");
+            // fail closed: no release refusal is ever skipped, even for an optional gate
+            let out: Result<(), _> = Err(refusal.unwrap());
+            assert!(!crate::exec::put_admit::skips(true, &out), "{s:?}");
+        }
     }
 
     #[test]

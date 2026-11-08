@@ -3540,6 +3540,51 @@ mod pre_publish_w5 {
         }
     }
 
+    /// WP-D2-03 task 2 DENY: the gate allows, but its receipt has expired by the time the kernel decides (a clock that
+    /// jumps past the receipt's lifetime between mint and decision), so the candidate is not released: the PUT is
+    /// abandoned at W5 with nothing published, never published on the answer alone. The ALLOW half is the re-PUT test
+    /// above, whose every publication passes the release decision.
+    #[test]
+    fn an_allow_without_a_releasing_receipt_publishes_nothing() {
+        use crate::exec::receipts::ReceiptBook;
+        use nv_stx_types::id::NodeId;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static T: AtomicU64 = AtomicU64::new(1_000);
+        fn jumping() -> u64 {
+            T.fetch_add(10, Ordering::SeqCst)
+        }
+        let gate = Arc::new(Gate(publish(&[]), Mutex::new(Vec::new())));
+        let book = Arc::new(
+            ReceiptBook::with_clock(
+                NodeId::from_bytes([0x11; 16]).unwrap(),
+                [0x5A; 32],
+                1,
+                Some(1),
+                jumping,
+            )
+            .unwrap(),
+        );
+        let mut fx = Fx::std();
+        let store = MemStore::default();
+        let mut put = open(&mut fx, &store, 3);
+        put.set_pre_publish(Some(PrePublishGate {
+            gate: gate.clone(),
+            package: [0x5A; 32],
+            optional: true,
+            receipts: Some(book),
+        }));
+        send(&fx, &mut put, b"abc");
+        let publisher = Pub::new(Then::Commit);
+        let a = run(&fx, &mut put, &permit_abc(), &publisher);
+        assert!(matches!(a, PutAnswer::Refused(_)), "{a:?}");
+        nothing_published(&put, &publisher);
+        assert_eq!(
+            gate.1.lock().unwrap().len(),
+            1,
+            "the gate was asked and allowed"
+        );
+    }
+
     /// PRESERVE: an empty proposal publishes the request's metadata unchanged.
     #[test]
     fn an_empty_proposal_publishes_the_request_metadata_unchanged() {

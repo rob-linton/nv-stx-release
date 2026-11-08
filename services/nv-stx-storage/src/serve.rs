@@ -625,6 +625,13 @@ async fn start_and_serve(
                         .and_then(|b| nv_stx_types::id::NodeId::from_bytes(b.own_node).ok())
                     {
                         Some(node) => host.with_receipts(node, cfg.dev_gate_receipt_reuse_ms),
+                        // fail closed (task 2): a pre-publish gate always mints the receipts its release needs
+                        None if cfg.dev_gate_pre_publish => {
+                            return Err(StartError::Config(
+                                "dev_gate: pre_publish needs the bed's own node to mint receipts"
+                                    .into(),
+                            ));
+                        }
                         None => host,
                     };
                     match crate::exec::committed_feed::GateDeliver::new(g.clone()) {
