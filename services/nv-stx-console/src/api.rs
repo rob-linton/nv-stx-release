@@ -6,6 +6,8 @@
 //!   issues an unrestricted `ConsoleMgmt(<this console>)` session ([`Sessions::for_console`]).
 //! - `GET /v1/me`: needs `Authorization: Bearer nvx1a_…` verified for `ConsoleMgmt(<this console>)` (SEAM-14
 //!   INV-AUZ-49). A node's token, another console's, or any other scheme is the §3.8 401 `AUZ_TOKEN_INVALID`.
+//! - `DELETE /v1/auth/sessions/current` (SEAM-17 §3.10.1; WP-D1-14 task 2, `nv-stxctl logout --authority console`):
+//!   revokes the presented session and answers 204; the token is refused from then on.
 //! - The device-authorization ceremony and the registry ([`enroll`], slice 2): create and redeem without a session,
 //!   lookup, item, approve, deny and the registry with this console's session.
 //! - The unattended enrollment grants ([`grants`], WP-D1-01 task 4): create, list, item and revoke with this console's
@@ -17,7 +19,7 @@
 //!   ([`channel`], S1.9 C1b-1): until a channel stream is admitted it holds one of the connection permits and is
 //!   closed at the deadline or after a refusal; an admitted session returns its permit and outlives the deadline.
 //!
-//! Residuals of slice 1 (PR body): logout, refresh and session listing; login and session audit (SEAM-18 path C1, the
+//! Residuals of slice 1 (PR body): refresh and session listing; login and session audit (SEAM-18 path C1, the
 //! `con.*`/`mgt.session.*` kinds); `must_change` is not enforced; the throttle's source key is the interim peer-address
 //! encoding the agent uses; the sessions are in memory, so a console restart ends them.
 
@@ -33,12 +35,14 @@ use nv_stx_auth::local::{
 };
 use nv_stx_auth::realm::Audience;
 use nv_stx_auth::session::{
-    Assurance, MemSessionStore, NodeLifetimes, PrincipalStanding, Sessions, VerifiedSession,
+    Assurance, MemSessionStore, NodeLifetimes, PrincipalStanding, RevokeReason, Sessions,
+    VerifiedSession,
 };
 use nv_stx_errors::map::problem::{CONCEALED_CODES, Problem, ProblemRetry, http_status_for};
 use nv_stx_errors::{ErrorCode, auz, err, registry};
 use nv_stx_mgmt_api::auth::{
-    LoginRequest, LoginResponse, ME_PATH, MeView, PrincipalRef, SESSIONS_PATH, Secret, SessionView,
+    CURRENT_SESSION_PATH, LoginRequest, LoginResponse, ME_PATH, MeView, PrincipalRef,
+    SESSIONS_PATH, Secret, SessionView,
 };
 use nv_stx_mgmt_api::meta::Rfc3339Millis;
 use nv_stx_types::DomainError;
@@ -300,6 +304,8 @@ pub(crate) enum Answer {
     Problem(ErrorCode, Option<u16>),
     /// The §3.8 401 with `www-authenticate: Bearer`.
     Unauthenticated(ErrorCode),
+    /// `204 No Content`: no body and no `content-type` or `content-length`.
+    NoContent,
     /// Closed, nothing rendered.
     Close,
 }
@@ -583,6 +589,7 @@ async fn route<S: AsyncRead + Unpin>(
         .filter(|r| !r.is_empty());
     match (head.method.as_str(), head.target.as_str()) {
         ("GET", ME_PATH) => me(&session, console),
+        ("DELETE", CURRENT_SESSION_PATH) => logout(&session, console),
         // A console session (the SEAM-23 §3.4.3 and §3.15.1 routes), past the action gate above
         // the collection: `?user_code=…` or `?state=pending`; no query is a malformed list request
         ("GET", _)
@@ -830,6 +837,18 @@ async fn login(body: &[u8], source: Vec<u8>, console: &Arc<Console>) -> Answer {
     }
 }
 
+/// `DELETE /v1/auth/sessions/current`: revokes the presented session (SEAM-17 §3.10.1). A session already gone was
+/// refused by `bearer` before this runs. The logout's audit record waits for the console's C1 path, as the login's does.
+fn logout(v: &VerifiedSession, console: &Console) -> Answer {
+    match console.sessions.revoke(v.session_id, RevokeReason::Logout) {
+        Ok(_) => {
+            tracing::info!(f.session_id = %v.session_id.to_text(), "console logout on console.api");
+            Answer::NoContent
+        }
+        Err(_) => Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None),
+    }
+}
+
 /// `GET /v1/me`: the console administrator and its session.
 fn me(v: &VerifiedSession, console: &Console) -> Answer {
     let unavailable = || Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None);
@@ -937,6 +956,10 @@ fn render(a: Answer) -> Option<Vec<u8>> {
                 &b,
             )
         }),
+        Answer::NoContent => Some(
+            b"HTTP/1.1 204 No Content\r\ncache-control: no-store\r\nconnection: close\r\n\r\n"
+                .to_vec(),
+        ),
         Answer::Close => None,
     }
 }

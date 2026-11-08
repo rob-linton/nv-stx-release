@@ -50,7 +50,7 @@
 
 mod upload;
 
-mod login;
+pub(crate) mod login;
 
 use std::io::{self, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
@@ -115,8 +115,8 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      console authorizations list [--user-code <code>]   (--authority console)\n          \
      console authorizations approve <user_code> --fingerprint nvfp1:... [--actions <a,b>] [--reason <text>]   (--authority console)\n          \
      console authorizations deny <user_code> [--reason <text>]   (--authority console)\n          \
-     login --username <name> --password-file <path>   (a 0600 file you own; no --password, no prompt yet)\n          \
-     logout\n          \
+     login --username <name> --password-file <path>   (a 0600 file you own; no --password, no prompt yet; node or console authority)\n          \
+     logout   (node or console authority)\n          \
      profile list\n          \
      profile show [<name>]";
 /// The operations collection (SEAM-17 §3.4; S6-R17).
@@ -1292,8 +1292,11 @@ pub(crate) fn run_with(
         Command::Login {
             username,
             password_file,
-        } => return login::run_login(r, pin, username, password_file, owned, out, err),
-        Command::Logout => return login::run_logout(r, pin, owned, out, err),
+        } => {
+            let w = login::NodeWire { r, pin };
+            return login::run_login(&w, username, password_file, owned, out, err);
+        }
+        Command::Logout => return login::run_logout(&login::NodeWire { r, pin }, owned, out, err),
         _ => {}
     }
     let token = match r
