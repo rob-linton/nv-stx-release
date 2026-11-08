@@ -11,8 +11,9 @@
 //! - [`METHOD_CHECKPOINT`] (1): the body is one NVTC frame (layout SEAM-18 §3.20), taken through
 //!   [`Baseline::ingest`]. Accepted: status `""`, empty body. Bytes that are not NVTC (NVTB and NVTF included):
 //!   [`INVALID_STATUS`], no state change. This method is the host-local intake. Collectors' network intake is the
-//!   `cp020.telemetry.checkpoint` listener (SEAM-12 0x0004, mTLS ALPN `nvtel-ckpt/1`; SEAM-18 §3.20, §3.21), a later
-//!   slice; both feed the same baseline intake.
+//!   `cp020.telemetry.checkpoint` listener (SEAM-12 0x0004, mTLS ALPN `nvtel-ckpt/1`; SEAM-18 §3.20, §3.21), the
+//!   `intake` module under the `baseline` feature, which calls this method through [`SharedState`]; both feed the
+//!   same baseline intake.
 //! - [`METHOD_RESUME`] (2): the body is `{"tenant":"tn_…","namespace":"ns_…","cursor":"c1.…"|null}`, no other key.
 //!   The host supplies the scope from its caller's authorization; the cursor never does. The reply is a resumed or
 //!   reset outcome with status `""`; a body that does not parse is [`INVALID_STATUS`].
@@ -21,6 +22,7 @@
 use std::fmt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use nv_stx_provider_sdk::nvpv::{self, HandlerResult, ProviderHello, ServeEnd};
@@ -179,6 +181,10 @@ impl fmt::Display for StartError {
 }
 
 impl std::error::Error for StartError {}
+
+/// The process's one state shared between intakes: every checkpoint, from `nvpv/1` or from the
+/// `cp020.telemetry.checkpoint` listener, goes through [`ProviderState::handle`] under this one lock.
+pub type SharedState = Arc<Mutex<ProviderState>>;
 
 /// The process's state: one in-memory baseline (ruling R9).
 #[derive(Debug)]
