@@ -234,6 +234,46 @@ fn ct_ext_87_a_wrong_release_or_no_common_family_is_refused() {
     let _ = provider.join();
 }
 
+/// An all-zero admitted digest names no release (INV-EXT-42; the SEAM-16 owner's ruling of 8 November 2026): the host
+/// refuses it as `EXT_PROVIDER_MISSING` before connecting or reading a `HELLO`, even when the provider echoes zeros.
+#[test]
+fn ct_ext_87_an_all_zero_admitted_digest_is_refused_before_any_connection() {
+    let mut zero = expectation(&[ECHO]);
+    zero.admitted_digest = [0; 32];
+    // DENY: a listening socket the host never connects to
+    let path = socket_path();
+    let listener = UnixListener::bind(&path).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let e = HostSession::connect(&path, &zero, Timeouts::default()).unwrap_err();
+    assert!(
+        matches!(&e, ChannelError::Missing(d) if d.contains("all zero")),
+        "{e:?}"
+    );
+    assert_eq!(e.code_name(), "EXT_PROVIDER_MISSING");
+    assert!(listener.accept().is_err(), "no connection was made");
+    let _ = std::fs::remove_file(&path);
+    // DENY: a connected provider that would echo zeros; refused before its HELLO is read
+    let (host, mut provider) = UnixStream::pair().unwrap();
+    let mut echoing_zeros = provider_hello(&[ECHO]);
+    echoing_zeros.release_digest = [0; 32];
+    let p = thread::spawn(move || serve(&mut provider, &echoing_zeros, None, echo_handler));
+    let e = HostSession::handshake(host, &zero, Timeouts::default()).unwrap_err();
+    assert!(matches!(e, ChannelError::Missing(_)), "{e:?}");
+    // the host dropped the stream unread; the provider's session ends however its read of the close goes
+    let _ = p.join();
+    // ALLOW: the same provider and host with a real digest on both sides
+    let path = socket_path();
+    let provider = spawn_provider(path.clone(), provider_hello(&[ECHO]));
+    let mut s =
+        HostSession::connect(&path, &expectation(&[ECHO]), Timeouts::default()).expect("handshake");
+    let r = s
+        .dispatch(0, METHOD_ECHO, b"ok", Duration::from_secs(5), &ids())
+        .expect("dispatch");
+    assert_eq!(r.body, b"ok");
+    drop(s);
+    let _ = provider.join();
+}
+
 /// A provider written frame by frame, for the protocol violations `serve` never produces.
 fn raw_provider(
     path: PathBuf,

@@ -127,10 +127,11 @@ fn dev_serve_answers_storage_s_put_admit_continue_with_dataset_id_and_deny_witho
         }
         other => panic!("a PUT without dataset-id must be denied: {other:?}"),
     }
-    // DENY: a host that pins another release is refused at HELLO, never answered
+    // DENY: a host that pins another release is refused at HELLO, never answered (a real digest: all zeros names no
+    // release and is refused before any connection, as EXT_PROVIDER_MISSING)
     let other = DevGate::new(DevGateConfig {
         socket: sock.clone(),
-        release_digest: [0u8; 32],
+        release_digest: [0x01; 32],
         provider_uid,
     });
     drop(gate);
