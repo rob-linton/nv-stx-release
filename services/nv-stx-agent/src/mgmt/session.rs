@@ -564,9 +564,24 @@ async fn refuse_development(host: &Arc<ClaimHost>, session: &VerifiedSession, ac
 
 /// This host's discovery facts (S1.6 task 4, S4-R2..R4): the zero-plugin host installs no provider role, so every
 /// role-owned feature is `feature_not_installed`; without a packages store the routes that need it
-/// (`discovery::row_dependency`) make their features `dependency_unavailable`.
+/// (`discovery::row_dependency`) make their features `dependency_unavailable`. A hosted CP-023 installs
+/// `product_admin`, and while the supervisor has no session up the role is also unavailable, so its features are
+/// `provider_unavailable` rather than not installed (SEAM-17 §3.8; the state the services list reports).
 pub(crate) fn host_facts(host: &ClaimHost) -> discovery::HostFacts {
+    use super::providers::ProviderState;
     let mut facts = discovery::HostFacts::default();
+    let role = discovery::ProviderRole::ProductAdmin;
+    match host.provider.get() {
+        ProviderState::NotInstalled => {}
+        ProviderState::Running => {
+            facts.installed_roles.insert(role);
+        }
+        // SEAM-17 INV-MGT-06: a hosted provider that is down is reported unavailable, never as absent or served
+        ProviderState::Unavailable => {
+            facts.installed_roles.insert(role);
+            facts.unavailable_roles.insert(role);
+        }
+    }
     if host.packages.is_none() {
         facts
             .unavailable_dependencies

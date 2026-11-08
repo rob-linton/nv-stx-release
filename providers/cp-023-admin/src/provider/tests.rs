@@ -1,5 +1,6 @@
-//! S1.18 slice 1, the provider half: the environment and activation parse (each refusal is exit 78 naming its
-//! variable), and real sessions on a temporary Unix socket (HELLO contents, a host disconnect then a second session,
+//! S1.18 slice 1, the provider half: the environment parse (each refusal is exit 78 naming its variable; socket
+//! activation is `nv_stx_provider_sdk::activation`, CT-EXT-87, and the binary test `tests/main_activation.rs`), and
+//! real sessions on a temporary Unix socket (HELLO contents, a host disconnect then a second session,
 //! another host account refused while the loop keeps serving). The DISPATCH answer over a real host session is
 //! proven from the agent's side, which links the host end (`nv-stx-agent` `mgmt::providers` tests).
 
@@ -94,97 +95,6 @@ fn a_bad_host_uid_is_exit_78_naming_the_variable() {
         (ENV_HOST_UID, "4294967295"),
     ]));
     assert_eq!(ok.map(|c| c.host_uid), Ok(u32::MAX));
-}
-
-#[test]
-fn activation_names_the_nvpv_descriptor() {
-    // ALLOW: the nvpv name picks its descriptor, counted from 3
-    let one = env(&[
-        (ENV_LISTEN_PID, "4242"),
-        (ENV_LISTEN_FDS, "1"),
-        (ENV_LISTEN_FDNAMES, "nvpv"),
-    ]);
-    assert_eq!(activation_fd(one, 4242), Ok(3));
-    let two = env(&[
-        (ENV_LISTEN_PID, "4242"),
-        (ENV_LISTEN_FDS, "2"),
-        (ENV_LISTEN_FDNAMES, "other:nvpv"),
-    ]);
-    assert_eq!(activation_fd(two, 4242), Ok(4));
-}
-
-#[test]
-fn bad_activation_is_exit_78_naming_the_variable() {
-    let cases: [(&[(&str, &str)], &str); 9] = [
-        // another process's descriptors (LISTEN_PID is not ours)
-        (
-            &[
-                (ENV_LISTEN_PID, "4243"),
-                (ENV_LISTEN_FDS, "1"),
-                (ENV_LISTEN_FDNAMES, "nvpv"),
-            ],
-            ENV_LISTEN_PID,
-        ),
-        (
-            &[(ENV_LISTEN_FDS, "1"), (ENV_LISTEN_FDNAMES, "nvpv")],
-            ENV_LISTEN_PID,
-        ),
-        (
-            &[
-                (ENV_LISTEN_PID, "x"),
-                (ENV_LISTEN_FDS, "1"),
-                (ENV_LISTEN_FDNAMES, "nvpv"),
-            ],
-            ENV_LISTEN_PID,
-        ),
-        // no descriptor, or not a count
-        (
-            &[
-                (ENV_LISTEN_PID, "4242"),
-                (ENV_LISTEN_FDS, "0"),
-                (ENV_LISTEN_FDNAMES, ""),
-            ],
-            ENV_LISTEN_FDS,
-        ),
-        (
-            &[(ENV_LISTEN_PID, "4242"), (ENV_LISTEN_FDNAMES, "nvpv")],
-            ENV_LISTEN_FDS,
-        ),
-        (
-            &[
-                (ENV_LISTEN_PID, "4242"),
-                (ENV_LISTEN_FDS, "65"),
-                (ENV_LISTEN_FDNAMES, "nvpv"),
-            ],
-            ENV_LISTEN_FDS,
-        ),
-        // the nvpv name is missing
-        (
-            &[
-                (ENV_LISTEN_PID, "4242"),
-                (ENV_LISTEN_FDS, "1"),
-                (ENV_LISTEN_FDNAMES, "mgmt"),
-            ],
-            ENV_LISTEN_FDNAMES,
-        ),
-        (
-            &[(ENV_LISTEN_PID, "4242"), (ENV_LISTEN_FDS, "1")],
-            ENV_LISTEN_FDNAMES,
-        ),
-        // names and count disagree
-        (
-            &[
-                (ENV_LISTEN_PID, "4242"),
-                (ENV_LISTEN_FDS, "1"),
-                (ENV_LISTEN_FDNAMES, "a:nvpv"),
-            ],
-            ENV_LISTEN_FDNAMES,
-        ),
-    ];
-    for (pairs, variable) in cases {
-        let e = activation_fd(env(pairs), 4242).expect_err("must be refused");
-        assert_eq!((e.variable, e.exit_code()), (variable, 78), "{pairs:?}");
-    }
 }
 
 #[test]
