@@ -1031,7 +1031,7 @@ fn ct_auz_68_a_get_binds_the_read_generation_it_resolved() {
         "a read generation for a write kind",
     );
     // S4.6 slice 3a: a named version binds only its own generation. DENY: another generation than the token names (a
-    // named version for a delete is refused in the DELETE test). ALLOW: the token's own generation, and `null`'s
+    // named DELETE likewise, slice 3c's test). ALLOW: the token's own generation, and `null`'s
     // resolved generation (below)
     let named = Spec {
         selector: version_selector(),
@@ -1303,8 +1303,8 @@ fn ct_auz_68_a_delete_marker_is_refused_and_a_version_delete_verifies() {
 
 /// XO ruling R2 PRESERVE: a `Current` DELETE from an unresolved context, with the generation the lb resolved through C2
 /// `ResolveRead` (the same bytes as SEAM-08 `DeleteTarget.generation`), issues an `ObjectDelete` bound to the context's
-/// object at that generation, and the holder refuses another generation (step 5). DENY: the same generation on a
-/// version-naming DELETE (resolved by its own `versionId`, never by the caller); without a generation, above.
+/// object at that generation, and the holder refuses another generation (step 5). Without a generation, above. A
+/// version-naming DELETE (S4.6 slice 3c) is the next test.
 #[test]
 fn ct_auz_68_a_current_delete_binds_the_generation_it_resolved() {
     let g = guards();
@@ -1342,10 +1342,60 @@ fn ct_auz_68_a_current_delete_binds_the_generation_it_resolved() {
         AuthError::CapabilityInvalid,
         "another generation (step 5)"
     );
+}
+
+/// S4.6 slice 3c (SEAM-05 §3.19 "Permanent version deletion"), security-relevant. ALLOW: a DELETE naming `Id(t)` with
+/// `t`'s own generation, and one naming `null` with the generation C2 resolved for it, each issue an `ObjectDelete`
+/// bound to exactly that version, and the holder refuses another generation (step 5). DENY: a DELETE naming `Id(t)`
+/// with any other generation is refused at issue (SEAM-02 INV-DM-06: the caller never picks the version a token names).
+#[test]
+fn ct_auz_68_a_named_version_delete_binds_its_own_generation() {
+    let g = guards();
     let named = Spec::delete_version().unresolved();
+    let null = Spec::delete_null().unresolved();
+    let with = |ctx, generation| IssueRequest {
+        read_generation: Some(generation),
+        ..request(
+            ctx,
+            &g,
+            CapKind::ObjectDelete,
+            CapOps::DELETE,
+            range(0, 0),
+            None,
+        )
+    };
+    for (ctx, bound) in [(&named, generation()), (&null, tid(5))] {
+        let c = issued(&with(ctx, bound));
+        let at = |named: InternalGenerationId| {
+            at_holder(
+                c.token(),
+                &session_key(),
+                3,
+                &object(NS),
+                named,
+                range(0, 0),
+                op::DELETE_OBJECT,
+                CapOps::DELETE,
+            )
+        };
+        let v = at(bound).unwrap();
+        assert_eq!(v.header().kind, CapKind::ObjectDelete);
+        assert_eq!(v.body().binding.object, object(NS));
+        assert_eq!(v.body().binding.generation, bound.into());
+        let other = if bound == generation() {
+            tid(5)
+        } else {
+            generation()
+        };
+        assert_eq!(
+            at(other).unwrap_err().error,
+            AuthError::CapabilityInvalid,
+            "another generation (step 5)"
+        );
+    }
     refused(
-        &with_generation(&named),
-        "a resolved generation for a named version",
+        &with(&named, tid(5)),
+        "a read generation for a named version",
     );
 }
 

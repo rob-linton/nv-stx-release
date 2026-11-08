@@ -2167,8 +2167,13 @@ fn ct_s3_49_version_selected_picks_no_such_version() {
         render(S3OperationId::GetObject, true),
         (404, "NoSuchVersion".into())
     );
+    // S4.6 slice 3c: a DELETE may name a version too; without one it is still about the key
     assert_eq!(
         render(S3OperationId::DeleteObject, true),
+        (404, "NoSuchVersion".into())
+    );
+    assert_eq!(
+        render(S3OperationId::DeleteObject, false),
         (404, "NoSuchKey".into())
     );
     assert_eq!(

@@ -859,7 +859,9 @@ fn local_hello(meta_host: bool) -> Option<LocalHello> {
         // CRCs (exec::put `PutExec::window`)
         .with(Feature::PERMIT_CRC32C)
         // bit 12 (OD-RPC-15 (b)): a Dispatch may reserve its own credit at check e (exec `admit`, `GrantSlot::reserve_inline`)
-        .with(Feature::EXEC_RESERVE_INLINE);
+        .with(Feature::EXEC_RESERVE_INLINE)
+        // S4.6 slice 3c: a DELETE whose context names a version removes exactly it (object-io `delete_named`)
+        .with(Feature::EXEC_DELETE_VERSION);
     // SEAM-08 INV-RPC-05: bit 15 is offered only by a storage that serves method 8, and never made required
     if meta_host {
         // S4.6 slice 3b: bit 21 too, since this META host's CP-019 serves ListObjects' versions mode

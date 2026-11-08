@@ -144,6 +144,12 @@ first_stage = "DEV-0"
 meaning = "C2 ListObjects versions mode: ListObjectsRequest fields 9-10, ListEntry fields 5-8 (S4.6 slice 3b)"
 
 [[feature]]
+bit = 22
+name = "exec.delete-version"
+first_stage = "DEV-0"
+meaning = "EXEC DELETE whose context names a version removes exactly that version (S4.6 slice 3c)"
+
+[[feature]]
 bit = 64
 name = "conf.ext-context"
 first_stage = "C1 (reserved)"

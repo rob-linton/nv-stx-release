@@ -569,9 +569,14 @@ impl Double {
                     None if self.serves_marker => {
                         let req =
                             wire::decode_resolve_read(body).expect("harness: the lb's ResolveRead");
-                        let plan =
+                        let mut plan =
                             wire::decode_lb_read_plan(&md_golden("lb-read-plan-delete-marker"), 4)
                                 .expect("harness: the golden marker plan");
+                        // S4.6 slice 3c: a named marker resolves to the generation its token names, as CP-019's
+                        // `build_plan` selects it (`resolved_plan`'s rule)
+                        if let nv_stx_types::PublicVersionSelector::Id(t) = req.version {
+                            plan.generation = t.generation();
+                        }
                         let bytes = wire::encode_lb_read_plan(&plan, req.window_pages)
                             .expect("harness: a plan");
                         ok(proto::response_envelope::Body::LbReadPlan(bytes))

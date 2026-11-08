@@ -504,3 +504,262 @@ fn a_delete_is_refused_by_a_stale_or_inactive_fence() {
         assert_eq!(head.record.current, vec![GEN_A; 16], "the object stays");
     }
 }
+
+// ---------------------------------------------------------------- S4.6 slice 3c: DELETE naming a version
+
+const GEN_C: u8 = 0x33;
+
+/// The selector `versionId=<g's token>`.
+fn id_of(g: u8) -> PublicVersionSelector {
+    PublicVersionSelector::Id(nv_stx_types::version::VersionToken::of(generation(g)))
+}
+
+/// A DELETE whose context names `selector`, bound to generation `g`, under a commit ID of its own (`g ^ 0x80`), so
+/// several on one store never collide on their PublicationMarker.
+fn delete_named(
+    md: &Mem,
+    selector: PublicVersionSelector,
+    g: u8,
+    versioning: Option<&dyn VersionPolicy>,
+) -> Result<DeleteOutcome, NvStxError> {
+    let ctx = crate::pipeline::publication::tests::context_naming(selector);
+    let key = ObjectKey::from_wire_bytes(KEY).unwrap();
+    block_on(delete_current(
+        md,
+        &DeleteRequest {
+            ctx: &ctx,
+            bucket: bucket_ctx().bucket,
+            key: &key,
+            generation: generation(g),
+            commit_id: CommitId::from_bytes([g ^ 0x80; 16]).unwrap(),
+            handoff_event_id: OutboxEventId::from_bytes([g ^ 0x40; 16]).unwrap(),
+            removed_event_id: None,
+            now_ns: 1_762_000_000_000_000_000,
+            versioning,
+            marker_generation: Some(generation(MARKER)),
+        },
+    ))
+}
+
+/// An unversioned PUT of A (the null version), then Enabled and versioned PUTs of `more`, with the provider bound.
+fn versioned_key(md: &Mem, ctx: &RequestContext, p: &dyn VersionPolicy, more: &[(u8, u8)]) {
+    seed_bucket(md, ctx, Versioning::Unversioned);
+    put(md, ctx, GEN_A, 0x41);
+    seed_bucket(md, ctx, Versioning::Enabled);
+    for &(g, c) in more {
+        put_with(md, ctx, g, c, p);
+    }
+}
+
+/// Every row of `g`'s version is present (version, order and release) or every one is gone.
+fn version_rows(md: &Mem, ctx: &RequestContext, g: u8) -> (bool, bool, bool) {
+    let v = read::<ObjectVersion>(md, ctx, &version_key(g));
+    let seq = v.as_ref().map_or(0, |v| v.record.version_seq);
+    let order = read::<ObjectVersionOrder>(
+        md,
+        ctx,
+        &ObjectVersionOrderKey {
+            bucket: bucket_ctx().bucket,
+            key: ObjectKey::from_wire_bytes(KEY).unwrap(),
+            version_seq: seq,
+        },
+    );
+    let release = read::<VersionReleaseRow>(
+        md,
+        ctx,
+        &VersionReleaseRowKey {
+            bucket: bucket_ctx().bucket,
+            key: ObjectKey::from_wire_bytes(KEY).unwrap(),
+            generation: generation(g),
+        },
+    );
+    (v.is_some(), order.is_some(), release.is_some())
+}
+
+/// ALLOW: in an Enabled bucket, `versionId=null` removes the noncurrent null version A (its version, order and release
+/// rows, its manifest handed to reclamation) and nothing else: B stays current, the head names no null version and its
+/// revision moves. No marker is written, whatever the provider decides for a key DELETE.
+#[test]
+fn a_named_delete_of_a_noncurrent_version_removes_only_it() {
+    let p = Aws { attachment: false };
+    let ctx = context();
+    let md = Mem::default();
+    versioned_key(&md, &ctx, &p, &[(GEN_B, 0x42)]);
+    let before = read::<ObjectHead>(&md, &ctx, &head_key()).unwrap();
+    let handoffs_before = handoffs(&md, &ctx).len();
+    let o = delete_named(&md, PublicVersionSelector::Null, GEN_A, Some(&p)).unwrap();
+    assert_eq!(o.generation, generation(GEN_A));
+    assert!(o.marker.is_none() && o.manifest_root.is_some());
+    assert_eq!(version_rows(&md, &ctx, GEN_A), (false, false, false));
+    assert!(read::<ObjectVersion>(&md, &ctx, &version_key(MARKER)).is_none());
+    let head = read::<ObjectHead>(&md, &ctx, &head_key()).unwrap();
+    assert_eq!(head.record.current, vec![GEN_B; 16]);
+    assert!(head.record.null_version.is_empty());
+    assert_eq!(head.revision, before.revision + 1);
+    assert_eq!(head.record.summary, before.record.summary);
+    let h = handoffs(&md, &ctx);
+    assert_eq!(h.len(), handoffs_before + 1);
+    assert!(matches!(
+        &h.last().unwrap().2,
+        Handoff::Deleted { generation: g, .. } if *g == generation(GEN_A)
+    ));
+    assert_eq!(version_rows(&md, &ctx, GEN_B), (true, true, true));
+}
+
+/// ALLOW: removing the current version makes the newest live older one current, with its own kind, summary and
+/// manifest. C, then B, then A (the null version): each predecessor becomes current in turn, and the last removal
+/// leaves a head with no current version that keeps `last_version_seq`. A delete marker's removal re-exposes the
+/// version it hid.
+#[test]
+fn a_named_delete_of_the_current_version_makes_its_predecessor_current() {
+    let p = Aws { attachment: false };
+    let ctx = context();
+    let md = Mem::default();
+    versioned_key(&md, &ctx, &p, &[(GEN_B, 0x42), (GEN_C, 0x43)]);
+    let b = read::<ObjectVersion>(&md, &ctx, &version_key(GEN_B))
+        .unwrap()
+        .record;
+    delete_named(&md, id_of(GEN_C), GEN_C, Some(&p)).unwrap();
+    let head = read::<ObjectHead>(&md, &ctx, &head_key()).unwrap().record;
+    assert_eq!(head.current, vec![GEN_B; 16]);
+    assert_eq!(head.current_kind, EntryKind::Object as i32);
+    assert_eq!(head.manifest_root, b.manifest_root);
+    let s = head.summary.unwrap();
+    assert_eq!(
+        (s.logical_length, s.etag, s.last_modified_ns),
+        (b.logical_length, b.etag, b.committed_at_ns)
+    );
+    assert_eq!(head.null_version, vec![GEN_A; 16]);
+    assert_eq!(head.last_version_seq, 3);
+    delete_named(&md, id_of(GEN_B), GEN_B, Some(&p)).unwrap();
+    let head = read::<ObjectHead>(&md, &ctx, &head_key()).unwrap().record;
+    assert_eq!(head.current, vec![GEN_A; 16], "the null version is live");
+    delete_named(&md, PublicVersionSelector::Null, GEN_A, Some(&p)).unwrap();
+    let head = read::<ObjectHead>(&md, &ctx, &head_key()).unwrap().record;
+    assert!(head.current.is_empty() && head.null_version.is_empty() && head.summary.is_none());
+    assert_eq!(head.last_version_seq, 3);
+
+    // a marker hides A; removing the marker by its own ID makes A current again
+    let md = Mem::default();
+    versioned_key(&md, &ctx, &p, &[]);
+    delete_with(&md, &ctx, GEN_A, Some(&p), Some(MARKER)).unwrap();
+    let before = handoffs(&md, &ctx).len();
+    let o = delete_named(&md, id_of(MARKER), MARKER, Some(&p)).unwrap();
+    assert!(o.manifest_root.is_none() && o.marker.is_none());
+    let head = read::<ObjectHead>(&md, &ctx, &head_key()).unwrap().record;
+    assert_eq!(head.current, vec![GEN_A; 16]);
+    assert_eq!(head.current_kind, EntryKind::Object as i32);
+    assert_eq!(version_rows(&md, &ctx, MARKER), (false, false, false));
+    assert_eq!(
+        handoffs(&md, &ctx).len(),
+        before,
+        "a marker has no manifest"
+    );
+}
+
+/// DENY (fail closed): with no provider, an Enabled or Suspended bucket refuses a DELETE naming a version
+/// `ERR_FEATURE_NOT_INSTALLED`, and one whose provider cannot answer `ERR_PROVIDER_UNAVAILABLE`; nothing is removed.
+/// PRESERVE: an unversioned bucket's `versionId=null` removes its null version with no provider.
+#[test]
+fn a_named_delete_needs_the_provider_on_a_versioned_bucket() {
+    let p = Aws { attachment: false };
+    for v in [Versioning::Enabled, Versioning::Suspended] {
+        let ctx = context();
+        let md = Mem::default();
+        versioned_key(&md, &ctx, &p, &[(GEN_B, 0x42)]);
+        seed_bucket(&md, &ctx, v);
+        let e = delete_named(&md, id_of(GEN_B), GEN_B, None).unwrap_err();
+        assert_eq!(e.code(), err::ERR_FEATURE_NOT_INSTALLED, "{v:?}");
+        let down = crate::pipeline::versioning::tests::Down;
+        let e = delete_named(&md, id_of(GEN_B), GEN_B, Some(&down)).unwrap_err();
+        assert_eq!(e.code(), err::ERR_PROVIDER_UNAVAILABLE, "{v:?}");
+        assert_eq!(version_rows(&md, &ctx, GEN_B), (true, true, true));
+    }
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    put(&md, &ctx, GEN_A, 0x41);
+    delete_named(&md, PublicVersionSelector::Null, GEN_A, None).unwrap();
+    assert_eq!(version_rows(&md, &ctx, GEN_A), (false, false, false));
+}
+
+/// DENY: the version must be one the client can see, as the request named it. A token naming the null version's
+/// generation (`Id`, but the version is `null`), `null` bound to a generation that is not the head's null version, and
+/// an absent version are each `IO_NOT_FOUND`, removing nothing.
+#[test]
+fn a_named_delete_removes_only_the_version_the_selector_names() {
+    let p = Aws { attachment: false };
+    let ctx = context();
+    let md = Mem::default();
+    versioned_key(&md, &ctx, &p, &[(GEN_B, 0x42)]);
+    for (selector, g) in [
+        (id_of(GEN_A), GEN_A),
+        (PublicVersionSelector::Null, GEN_B),
+        (id_of(GEN_C), GEN_C),
+    ] {
+        let e = delete_named(&md, selector, g, Some(&p)).unwrap_err();
+        assert_eq!(e.code(), io::IO_NOT_FOUND, "{selector:?}");
+    }
+    assert_eq!(version_rows(&md, &ctx, GEN_A), (true, true, true));
+    assert_eq!(version_rows(&md, &ctx, GEN_B), (true, true, true));
+}
+
+/// The 3c lock condition, security-relevant. DENY: a version carrying a provider attachment (R5, where Object Lock and
+/// retention state live) is not removed with no provider bound, with one that declares no attachments, with one that
+/// cannot answer, or with a declaring one (core refuses every declaring provider until R5's provider path exists,
+/// `versioning::bound`). ALLOW: the same version without the attachment is removed.
+#[test]
+fn a_version_with_provider_state_is_removed_only_while_its_provider_answers() {
+    use nv_stx_types::id::{PackageId, ReleaseId};
+    use nv_stx_types::{ArtifactDigest, ProviderAttachment, ProviderRef};
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    put(&md, &ctx, GEN_A, 0x41);
+    // the version as a lock provider would have written it: field 64 holds its retention state
+    let provider = ProviderRef {
+        package: PackageId::from_bytes([1; 16]).unwrap(),
+        release: ReleaseId::from_bytes([2; 16]).unwrap(),
+        release_digest: ArtifactDigest::from_cbe([0x5A; 32]),
+    };
+    let mut v = read::<ObjectVersion>(&md, &ctx, &version_key(GEN_A))
+        .unwrap()
+        .record;
+    v.provider_attachment = ProviderAttachment::new(provider, 1, vec![0x42])
+        .unwrap()
+        .to_cbe_vec();
+    let scope = MetadataScope::from_verified(&ctx, ScopePurpose::ObjectIo).unwrap();
+    let write = |v: &ObjectVersion| {
+        let mut body = Vec::new();
+        v.encode_body(&mut body).unwrap();
+        md.0.lock()
+            .unwrap()
+            .rows
+            .insert(version_key(GEN_A).encode(&scope).unwrap(), (body, 1));
+    };
+    write(&v);
+    let plain = Aws { attachment: false };
+    let declaring = Aws { attachment: true };
+    let down = crate::pipeline::versioning::tests::Down;
+    for (versioning, want) in [
+        (Some(&declaring as &dyn VersionPolicy), err::ERR_INTERNAL),
+        (None, err::ERR_FEATURE_NOT_INSTALLED),
+        (
+            Some(&plain as &dyn VersionPolicy),
+            err::ERR_FEATURE_NOT_INSTALLED,
+        ),
+        (
+            Some(&down as &dyn VersionPolicy),
+            err::ERR_PROVIDER_UNAVAILABLE,
+        ),
+    ] {
+        let e = delete_named(&md, PublicVersionSelector::Null, GEN_A, versioning).unwrap_err();
+        assert_eq!(e.code(), want);
+        assert_eq!(version_rows(&md, &ctx, GEN_A), (true, true, true));
+    }
+    // ALLOW: without its provider state the version is removed, with or without the (non-declaring) provider
+    v.provider_attachment.clear();
+    write(&v);
+    delete_named(&md, PublicVersionSelector::Null, GEN_A, Some(&plain)).unwrap();
+    assert_eq!(version_rows(&md, &ctx, GEN_A), (false, false, false));
+}

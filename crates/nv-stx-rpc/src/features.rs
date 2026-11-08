@@ -57,11 +57,15 @@ impl Feature {
     /// storage without it would ignore field 9 and answer a head page, so the lb sends a versions request only when it
     /// is negotiated.
     pub const META_LIST_VERSIONS: Feature = Feature(21);
+    /// (S4.6 slice 3c) An EXEC DELETE whose context names a version (`versionId`) removes exactly that version. A
+    /// storage without it would run the DELETE as a key DELETE (a marker, or a conflict), so the lb sends one only when
+    /// it is negotiated.
+    pub const EXEC_DELETE_VERSION: Feature = Feature(22);
     /// Confidential extension context claims (C1, reserved).
     pub const CONF_EXT_CONTEXT: Feature = Feature(64);
 
     /// Every registered feature, in bit order.
-    pub const ALL: [Feature; 22] = [
+    pub const ALL: [Feature; 23] = [
         Feature::CORE_V1,
         Feature::TRANSPORT_LOCAL_OWNED,
         Feature::TRANSPORT_LOCAL_LOAN,
@@ -84,6 +88,7 @@ impl Feature {
         Feature::TRANSPORT_LOCAL_RELAY,
         Feature::EXEC_EARLY_WINDOWS,
         Feature::META_LIST_VERSIONS,
+        Feature::EXEC_DELETE_VERSION,
         Feature::CONF_EXT_CONTEXT,
     ];
 
@@ -122,6 +127,7 @@ impl Feature {
             19 => "transport.local-relay",
             20 => "exec.early-windows",
             21 => "meta.list-versions",
+            22 => "exec.delete-version",
             64 => "conf.ext-context",
             _ => "reserved",
         }
@@ -140,8 +146,8 @@ pub struct FeatureSet(u128);
 impl FeatureSet {
     /// No bit.
     pub const EMPTY: FeatureSet = FeatureSet(0);
-    /// Every registered bit (bits 0-21 and 64).
-    pub const REGISTERED: FeatureSet = FeatureSet(0x0000_0000_0000_0001_0000_0000_003F_FFFF);
+    /// Every registered bit (bits 0-22 and 64).
+    pub const REGISTERED: FeatureSet = FeatureSet(0x0000_0000_0000_0001_0000_0000_007F_FFFF);
 
     /// The raw 128-bit value.
     pub fn from_bits(bits: u128) -> FeatureSet {
@@ -305,13 +311,14 @@ mod tests {
         assert!(FeatureSet::EMPTY.is_empty() && !a.is_empty());
         let all = FeatureSet::from_bits(u128::MAX);
         assert_eq!(all.bits().count(), 128);
-        assert_eq!(all.unregistered().bits().count(), 128 - 22);
+        assert_eq!(all.unregistered().bits().count(), 128 - 23);
         assert!(!all.unregistered().bits().any(|b| b == 0
             || b == 16
             || b == 17
             || b == 18
             || b == 19
             || b == 21
+            || b == 22
             || b == 64));
         assert_eq!(
             FeatureSet::from_bits(1 << 30 | 1 << 127)

@@ -1016,6 +1016,10 @@ pub(crate) fn action_for(parts: &DecideParts<'_>) -> Option<&'static str> {
         S3OperationId::GetObject | S3OperationId::HeadObject if parts.version_selected => {
             Some("s3:GetObjectVersion")
         }
+        // S4.6 slice 3c: a DELETE naming a version removes it permanently, so it is `s3:DeleteObjectVersion` (AWS;
+        // `OWNER_OBJECT_ACTIONS` holds it), never the key DELETE's `s3:DeleteObject`, which only hides the current
+        // version behind a marker in a versioned bucket
+        S3OperationId::DeleteObject if parts.version_selected => Some("s3:DeleteObjectVersion"),
         op => action_of(op),
     }
 }

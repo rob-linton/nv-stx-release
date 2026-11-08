@@ -540,6 +540,14 @@ pub enum SuccessOutcome<'a> {
         /// The marker's public version ID (`null` or `1` plus 26 digits).
         version_id: &'a [u8],
     },
+    /// `DeleteObject` naming a version (S4.6 slice 3c, SEAM-07 §3.12): that version was removed. `204` with the removed
+    /// version's `x-amz-version-id`, and `x-amz-delete-marker: true` when it was a delete marker.
+    DeleteVersion {
+        /// The removed version's public version ID, exactly as the request named it (SEAM-02 text).
+        version_id: &'a [u8],
+        /// The removed version was a delete marker.
+        delete_marker: bool,
+    },
     /// `CopyObject` (§3.16, same namespace): `200` with the `CopyObjectResult` document (the destination's ETag and
     /// time), sent only once the destination is committed.
     CopyObject {
@@ -830,7 +838,11 @@ impl ErrorTarget {
             // WP-D2-05 task 2 PR-2: a revoke names a grant, so an absent one (or another bucket's, concealed alike) is
             // `NoSuchKey`, never a hint that the bucket exists
             S3OperationId::RevokeDestinationGrant => S3Resource::Object,
-            S3OperationId::GetObject | S3OperationId::HeadObject if self.version_selected => {
+            // S4.6 slice 3c: a DELETE naming a version is about that version too (SEAM-07 §3.12: an unknown versionId for
+            // an existing key is 404 NoSuchVersion)
+            S3OperationId::GetObject | S3OperationId::HeadObject | S3OperationId::DeleteObject
+                if self.version_selected =>
+            {
                 S3Resource::Version
             }
             S3OperationId::GetObject
