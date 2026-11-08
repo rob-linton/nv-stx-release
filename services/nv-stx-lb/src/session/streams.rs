@@ -25,7 +25,7 @@
 //!   ([`Ending::Lost`]) and the task returns [`Held::Lost`] (exit 75, P5-3c §0; P5-3d-4 replaces the exit with in-place
 //!   re-establishment).
 //!
-//! The task waits only on cancel-safe futures (the reader channel, the command queue, a tick interval and the stop
+//! The task waits only on cancel-safe futures (the storage socket's receive, the command queue, a tick interval and the stop
 //! future) and runs each step to completion, so no machine action is ever cut short. Frame bodies travel in
 //! [`Zeroizing`] buffers (a `CredentialAnswer` holds the scoped signing key, SEAM-08 INV-RPC-19); the session's own
 //! frame buffer is wiped after every frame. The one exception is a PUT window the lb posts ([`EventBody::payload`]):
@@ -664,7 +664,7 @@ async fn run(
             Wake::Frame(p) => frame(&mut r.conn, &mut routes, p).await,
             Wake::Tick => {
                 let now = r.conn.now();
-                // a packet the reader took from storage since the last tick is a frame received for liveness, even
+                // a packet received from storage since the last tick is a frame received for liveness, even
                 // if it still waits in the queue (this task was held in a send to a full socket, or the tick won the
                 // select): storage that is still sending is alive
                 let p = r.conn.sock.progress();
