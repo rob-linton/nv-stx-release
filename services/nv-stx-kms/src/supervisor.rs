@@ -5,8 +5,9 @@
 //! code first, with the SEAM-17/SEAM-19 documents owed.
 //!
 //! - **Socket**: `<runtime>/supervisor/kms/supervisor.sock` (default `/run/nv-stx/supervisor/kms/supervisor.sock`),
-//!   `AF_UNIX` `SOCK_SEQPACKET`; the role binds, the agent connects. `<runtime>` must be a real directory and
-//!   `supervisor/` a real directory writable by neither group nor others (created 0755 if absent); `kms/` is created
+//!   `AF_UNIX` `SOCK_SEQPACKET`; the role binds, the agent connects. `<runtime>` and `supervisor/` (created 0755
+//!   if absent) must each be a real directory (not a symlink), owned by this process or root and writable by neither
+//!   group nor others, as `bind_unix`'s step 2; anything else refuses the start; `kms/` is created
 //!   0750 with the agent group (`nvstx-agent` by default; the release's `tmpfiles.d` creates it in production) or must
 //!   already be exactly this process's, 0750, that group. The socket is 0660 with the agent group, checked by `lstat`
 //!   after `bind` and before `listen`. A socket left at the path is removed only when it is this process's and refuses
@@ -146,7 +147,24 @@ pub(crate) fn bind_supervisor(
             ))
         }
     };
-    real_dir(runtime)?;
+    // as bind_unix's step 2 (SEAM-12 §3.4, INV-NET-40): every directory above the socket's own is a real directory,
+    // owned by this process or root and closed to group and other writes, so nobody else can swap `supervisor/` or
+    // `kms/` for one of theirs and receive the officer shares (SEAM-22 INV-KMS-13); the unmapped view owns nothing
+    let above = |d: &Path| -> Result<(), String> {
+        let m = real_dir(d)?;
+        let rule = proc_ids::owner_rule(m.uid(), ids);
+        if rule == Err(proc_ids::OwnerRefusal::Unmapped)
+            || !(rule.is_ok() || m.uid() == 0)
+            || m.permissions().mode() & 0o022 != 0
+        {
+            return Err(format!(
+                "{}: must be owned by this process or root and not writable by group or others",
+                d.display()
+            ));
+        }
+        Ok(())
+    };
+    above(runtime)?;
     match fs::DirBuilder::new().mode(0o755).create(parent) {
         Ok(()) => {
             // whatever the umask: the agent traverses it
@@ -156,13 +174,7 @@ pub(crate) fn bind_supervisor(
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
         Err(e) => return Err(format!("{}: {e}", parent.display())),
     }
-    // as bind_unix's step u2 (SEAM-12 §3.4): a directory writable by group or others reopens the swap race
-    if real_dir(parent)?.permissions().mode() & 0o022 != 0 {
-        return Err(format!(
-            "{}: must not be writable by group or others",
-            parent.display()
-        ));
-    }
+    above(parent)?;
     match fs::DirBuilder::new().mode(0o700).create(role_dir) {
         Ok(()) => {
             // <role account>:<agent group> 0750: the group first, then the mode, on a directory only we can reach

@@ -53,7 +53,7 @@ use nv_stx_kms_proto::messages::{
     self as wire, Body, Message, NODE_MODE_DEVELOPMENT, NODE_MODE_PRODUCTION, ProtocolVersion,
 };
 use nv_stx_kms_proto::registry::{KeyOps, KeyPurpose, KeyStatus, ReleaseMode};
-use nv_stx_net::proc_ids::{self, PeerRefusal};
+use nv_stx_net::proc_ids::{self, PeerRefusal, ProcessIds};
 use nv_stx_types::id::{ConsoleId, NodeId};
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
@@ -1475,6 +1475,101 @@ fn supervisor_peer_off_the_agent_uid_is_refused_before_any_byte() {
     assert_eq!(got, None, "the refused peer received no byte");
     let p = crate::ceremony::handle(b.svc(), AdminRequest::Status);
     progress_is(&p, 0, SealState::Sealed, UnsealRefusal::None);
+}
+
+/// DENY: a supervisor directory someone else could swap (writable by group or others, a symlink, or owned by another
+/// account) refuses the bind before anything is created under it, so no other account can stand in for `supervisor/`
+/// or `kms/` and receive officer shares. ALLOW: the same tree, this process's and closed to others, binds the socket.
+#[test]
+fn supervisor_bind_refuses_a_swappable_directory_and_binds_a_closed_one() {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = |p: &Path, m: u32| fs::set_permissions(p, fs::Permissions::from_mode(m)).unwrap();
+    let scratch = Scratch::new("sup-bind-dirs");
+    let run = scratch.0.join("run");
+    fs::DirBuilder::new().mode(0o755).create(&run).unwrap();
+    mode(&run, 0o755);
+    let sup = run.join("supervisor");
+    let sock = sup.join("kms/supervisor.sock");
+    let ids = proc_ids::current().unwrap();
+    assert_ne!(
+        ids.euid, 0,
+        "harness: run as a non-root account (root may own every directory)"
+    );
+    let gid = fs::metadata(&run).unwrap().gid();
+    let bind = |ids| crate::supervisor::bind_supervisor(&sock, gid, ids).map(|_| ());
+
+    // DENY: <runtime> writable by its group
+    mode(&run, 0o775);
+    let e = bind(ids).unwrap_err();
+    assert!(
+        e.contains(&run.display().to_string()) && e.contains("not writable"),
+        "{e}"
+    );
+    assert!(!sup.exists(), "nothing is created under a refused runtime");
+    mode(&run, 0o755);
+
+    // DENY: supervisor/ writable by others
+    fs::DirBuilder::new().mode(0o755).create(&sup).unwrap();
+    mode(&sup, 0o757);
+    let e = bind(ids).unwrap_err();
+    assert!(
+        e.contains(&sup.display().to_string()) && e.contains("not writable"),
+        "{e}"
+    );
+    assert!(
+        !sup.join("kms").exists(),
+        "no kms/ under a refused supervisor/"
+    );
+    mode(&sup, 0o755);
+
+    // DENY: supervisor/ a symlink to a directory this process owns
+    let elsewhere = scratch.0.join("elsewhere");
+    fs::DirBuilder::new()
+        .mode(0o755)
+        .create(&elsewhere)
+        .unwrap();
+    fs::remove_dir(&sup).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &sup).unwrap();
+    let e = bind(ids).unwrap_err();
+    assert!(e.contains("not a symlink"), "{e}");
+    assert!(
+        !elsewhere.join("kms").exists(),
+        "nothing is created through the link"
+    );
+    fs::remove_file(&sup).unwrap();
+    fs::DirBuilder::new().mode(0o755).create(&sup).unwrap();
+    mode(&sup, 0o755);
+
+    // DENY: the same closed tree judged as another, non-root account: <runtime> is neither its nor root's
+    let other = ProcessIds {
+        euid: ids.euid.wrapping_add(1).max(1),
+        overflow: ids.overflow,
+    };
+    assert_ne!(
+        other.euid, ids.overflow,
+        "harness: the other euid is a mapped one"
+    );
+    let e = bind(other).unwrap_err();
+    assert!(
+        e.contains(&run.display().to_string()) && e.contains("owned by this process or root"),
+        "{e}"
+    );
+    assert!(!sup.join("kms").exists(), "no kms/ for a refused owner");
+
+    // ALLOW: this process's tree, closed to group and other writes, binds a 0660 socket in a 0750 kms/
+    let l = crate::supervisor::bind_supervisor(&sock, gid, ids).expect("a closed tree binds");
+    let s = fs::symlink_metadata(&sock).unwrap();
+    assert!(std::os::unix::fs::FileTypeExt::is_socket(&s.file_type()));
+    assert_eq!(s.permissions().mode() & 0o7777, 0o660);
+    assert_eq!(
+        fs::symlink_metadata(sup.join("kms"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777,
+        0o750
+    );
+    drop(l);
 }
 
 /// DENY: a set with one corrupted share fails the ARR commitment: the member stays sealed and refusing, the held shares
