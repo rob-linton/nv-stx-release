@@ -715,7 +715,11 @@ impl<C: MonotonicClock> Pipeline<C> {
             // SEAM-14 INV-AUZ-68: an ObjectRead GET of Current binds no generation and the whole range; storage pins
             // the generation it resolves and serves only bytes of it (XO GO, SEAM-02 row: conditions (1)-(4))
             let all = ByteRange::new(0, u64::MAX).ok_or_else(|| code(err::ERR_INTERNAL))?;
-            let token = issue_with(None, None, all, CapKind::ObjectRead)?;
+            // R4: the GET's capability is the child span `lb.capability`, as the PUT's (bed_spans)
+            let timer = crate::bed_spans::Timer::start();
+            let token = issue_with(None, None, all, CapKind::ObjectRead);
+            timer.end("lb.capability", token.is_ok());
+            let token = token?;
             parts.capability = Zeroizing::new(token.into_token());
             let target = px::ReadTarget {
                 bucket: bucket.bucket.as_bytes().to_vec(),
@@ -876,7 +880,10 @@ impl<C: MonotonicClock> Pipeline<C> {
             }
             // the capability and the target name exactly the bytes read (storage verifies the target inside the token)
             let range = ByteRange::new(first, end).ok_or_else(|| code(err::ERR_INTERNAL))?;
-            let token = issue_with(None, Some(plan.generation), range, CapKind::ObjectRead)?;
+            let timer = crate::bed_spans::Timer::start();
+            let token = issue_with(None, Some(plan.generation), range, CapKind::ObjectRead);
+            timer.end("lb.capability", token.is_ok());
+            let token = token?;
             parts.capability = Zeroizing::new(token.into_token());
             let target = px::ReadTarget {
                 bucket: bucket.bucket.as_bytes().to_vec(),
@@ -1378,10 +1385,11 @@ async fn direct_get<W: AsyncWrite + Unpin>(
         .headers
         .push(("x-amz-rdma-reply", super::direct::reply(sink.written())));
     let framed = super::render::frame(&rendered, true, close);
-    body.write_all(&framed)
-        .await
-        .and(body.flush().await)
-        .map_err(|_| code(err::ERR_TRANSPORT_LOST))?;
+    // R4: the reply after the last RDMA write is the child span `lb.reply_head` (bed_spans)
+    let timer = crate::bed_spans::Timer::start();
+    let replied = body.write_all(&framed).await.and(body.flush().await);
+    timer.end("lb.reply_head", replied.is_ok());
+    replied.map_err(|_| code(err::ERR_TRANSPORT_LOST))?;
     Ok(Relayed::Streamed {
         head: rendered,
         aborted: None,

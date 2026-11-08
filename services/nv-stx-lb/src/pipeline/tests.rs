@@ -4336,6 +4336,157 @@ fn a_put_records_its_authn_authz_and_c2_steps_and_nothing_past_its_refusal() {
     }
 }
 
+/// R4 instrumented cell (lane nv-stx4, XO ruling of 8 November 2026): a GET's span line carries its named child classes
+/// with their counts, inside the root line (bed_spans: one line per GET). Two owner GETs through the scripted storage,
+/// which refuses each Dispatch before `Accepted` (this harness cannot stream `Accepted`):
+/// - the first misses both caches: `lb.grant.fetched` holding the C2 `meta.lookup_credential`, `lb.policy.fetched`
+///   holding the two `meta.read_policy_state` calls of an uncached decision;
+/// - the second hits both: `lb.grant.cached` and `lb.policy.cached`, and no C2 call;
+/// - both mint the read capability and run the stream start (`exec.slot`, `exec.reserve`, `exec.dispatch`); storage's
+///   answer before `Accepted` is a failed `exec.accepted`, and nothing past it is recorded. No GET resolves at the lb
+///   (B3: the worker resolves it), so there is no `meta.resolve_read`.
+///
+/// Both are plain GETs with a direct writer configured: neither records an `rdma.write` nor writes to the provider.
+/// The direct path's count is `exec::get_out_tests::a_direct_get_counts_its_rdma_writes_and_an_inline_get_none`;
+/// which route a signed cuObject GET takes is nv-stx6's #1458 test, so this one does not depend on it.
+#[test]
+fn r4_a_get_span_line_carries_its_named_children_with_counts() {
+    let d = Arc::new(world());
+    let seen: Arc<std::sync::Mutex<Vec<PutSeen>>> = Arc::default();
+    let (c, storage) = case("p-r4-get-spans");
+    let sc = put_script(&storage, &d, Vec::new(), seen);
+    let w = Arc::new(DirectRecorder(std::sync::Mutex::new(Vec::new())));
+    let writer = Arc::clone(&w);
+    let reqs = vec![get_own(), get_own()];
+    let (got, held, _) =
+        crate::session::tests::with_exec_streams(&c, storage, sc, async move |client, peer| {
+            let mut p = pipeline(directory(NAME), true, client.clone());
+            p.exec = super::exec::ExecPool::new(vec![super::exec::ExecClient::new(client, peer)]);
+            assert!(p.exec.is_some(), "harness: an EXEC pool");
+            p.adapter = p.adapter.with_cuobject_get();
+            p.direct = Some(writer);
+            let mut got = Vec::new();
+            for head in reqs {
+                let mut conn = tokio::io::join(tokio::io::empty(), Vec::new());
+                let deadline = Deadline::after(Instant::now(), Duration::from_secs(5));
+                let id = mint();
+                let answered = crate::bed_spans::collect_open(Box::pin(p.answer(
+                    &facts(NAME),
+                    &head,
+                    Root::unsampled(id),
+                    deadline,
+                    false,
+                    &mut conn,
+                )))
+                .await;
+                got.push((id, answered));
+            }
+            got
+        });
+    assert_eq!(held, crate::session::Held::Stopped, "the session stayed up");
+    // each GET's line, as the connection writes it (a forced root: the bed's stage spool)
+    let dir = std::env::temp_dir().join(format!("nvstx-lb-r4-spans-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let sink = crate::bed_spans::SpanSink::new();
+    sink.attach(&dir).unwrap();
+    let forced = TraceFlags {
+        dev_forced: true,
+        ..TraceFlags::default()
+    };
+    for (id, (a, children)) in &got {
+        assert_eq!(a.op, Some(S3OperationId::GetObject), "{:?}", a.code.name());
+        assert_eq!(
+            a.code,
+            err::ERR_UNSUPPORTED,
+            "harness: storage refused the Dispatch"
+        );
+        let root = Root {
+            id: *id,
+            flags: forced,
+        };
+        sink.record_answer(
+            &root,
+            a.op,
+            Duration::from_millis(3),
+            a.response.status,
+            a.code.name(),
+            children,
+        );
+    }
+    sink.sync();
+    let text = std::fs::read_to_string(dir.join(crate::bed_spans::SPAN_FILE)).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    let lines: Vec<serde_json::Value> = text
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap_or_else(|e| panic!("{e}: {l}")))
+        .collect();
+    assert_eq!(lines.len(), 2, "one line per GET: {text}");
+    // (calls, failed) of a class on a line; None when the line has no such class
+    let class = |l: &serde_json::Value, op: &str| {
+        l["children"].get(op).map(|v| {
+            let a = v.as_array().unwrap();
+            (
+                a[0].as_u64().unwrap(),
+                a.get(2).and_then(serde_json::Value::as_u64).unwrap_or(0),
+            )
+        })
+    };
+    let both = [
+        ("lb.authn", (1, 0)),
+        ("lb.sigv4", (1, 0)),
+        ("lb.authz", (1, 0)),
+        ("lb.capability", (1, 0)),
+        ("exec.slot", (1, 0)),
+        ("exec.reserve", (1, 0)),
+        ("exec.dispatch", (1, 0)),
+        ("exec.accepted", (1, 1)),
+    ];
+    let first = &lines[0];
+    for (op, want) in both.iter().copied().chain([
+        ("lb.grant.fetched", (1, 0)),
+        ("meta.lookup_credential", (1, 0)),
+        ("lb.policy.fetched", (1, 0)),
+        ("meta.read_policy_state", (2, 0)),
+    ]) {
+        assert_eq!(class(first, op), Some(want), "{op}: {first}");
+    }
+    let second = &lines[1];
+    for (op, want) in both
+        .iter()
+        .copied()
+        .chain([("lb.grant.cached", (1, 0)), ("lb.policy.cached", (1, 0))])
+    {
+        assert_eq!(class(second, op), Some(want), "{op}: {second}");
+    }
+    for l in [first, second] {
+        for op in [
+            "meta.resolve_read",
+            "exec.stream",
+            "exec.tail",
+            "lb.reply_head",
+            "rdma.write",
+        ] {
+            assert_eq!(class(l, op), None, "{op}: {l}");
+        }
+    }
+    for op in [
+        "lb.grant.fetched",
+        "meta.lookup_credential",
+        "lb.policy.fetched",
+        "meta.read_policy_state",
+    ] {
+        assert_eq!(
+            class(second, op),
+            None,
+            "the second GET hit both caches: {op}: {second}"
+        );
+    }
+    assert!(
+        w.0.lock().unwrap().is_empty(),
+        "no plain GET wrote to the provider"
+    );
+}
+
 /// `n` object keys of bucket `own` (namespace `A`), each in its own namespace policy stripe, so none is decided from
 /// another's cached read #2 answer (authz::PolicyCache is per stripe): each PUT of them takes a fresh read.
 fn keys_in_distinct_stripes(n: usize) -> Vec<String> {
