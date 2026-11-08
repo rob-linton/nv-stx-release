@@ -2839,6 +2839,7 @@ dependencies = [
  "nv-stx-testkit",
  "rcgen",
  "rustls",
+ "serde",
  "serde_json",
  "tokio",
  "tokio-rustls",
