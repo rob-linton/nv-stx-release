@@ -665,6 +665,10 @@ K_CON_ACTIVATED, K_CON_REMOVED = 0x000B0002, 0x000B0003
 # WP-D1-01 C3: the card's con.delegation.update record
 K_CON_DELEGATION_UPDATED = 0x000B0004
 CON_CONSOLE = bytes.fromhex("400000000000000000000000000000c0")
+# WP-M0-10 / CT-KMS-15: kms.downgrade.rejected, the first kms row (SEAM-22 §3.16 post-handshake check); action 1 = the
+# transport handshake (provisional: SEAM-22 has no action-code table yet)
+K_KMS_DOWNGRADE_REJECTED = 0x00040001
+KMS_HANDSHAKE = 1
 
 
 def eid(n):
@@ -924,6 +928,17 @@ def goldens():
         "binding_id": CON_BINDING, "binding_generation": 2, "from_revision": 1, "to_revision": 2,
         "approval_groups": bytes([1, 7]), "effective_groups": bytes([1])}}
     g["kind-con-delegation-updated"] = ev
+    # WP-M0-10 / CT-KMS-15: the KMS server refused a handshake below its profile (an X25519-only client, a TLS 1.2
+    # ClientHello, or a post-handshake ID_PROFILE_DOWNGRADE). The K1 stream at system scope (no namespace is known
+    # before HELLO), the KMS service as a system actor and as the live source, action 1 = the transport handshake, no
+    # RequestId (no frame was read), RuntimeObserved, and no details member (SEAM-22's KmsDowngradeRejected is owed)
+    ev = base(47, K_KMS_DOWNGRADE_REJECTED)
+    ev.update(stream={"scope": {"kind": 1}, "stream_kind": 5},
+              source={"live": {"node_id": NODE, "service": "kms-feasibility"}},
+              actor={"system": {"service": "kms-feasibility"}}, target={"scope": {"kind": 1}},
+              action=KMS_HANDSHAKE, outcome={"denied": {"reason": "ID_PROFILE_DOWNGRADE"}}, request_id=b"",
+              claim_class=3)
+    g["kind-kms-downgrade-rejected"] = ev
     # every outcome (succeeded and denied above)
     ev = base(5)
     ev["outcome"] = {"failed": {"error_code": "MGT_LOCAL_PERSIST_FAILED"}}

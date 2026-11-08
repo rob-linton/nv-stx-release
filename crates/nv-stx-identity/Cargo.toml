@@ -60,6 +60,12 @@ argon2 = { workspace = true }
 md-5 = { workspace = true }
 crc32c = { workspace = true }
 crc-fast = { workspace = true }
+# examples/crypto-probe.rs only (WP-M0-10 / CT-KMS-15 / EX-M0-11): the feasibility-level `kms.downgrade.rejected`
+# emitter of its KMS server mode builds one `nvstx.audit.v1` envelope per refused handshake with
+# nv_stx_telemetry::audit::encode, and its tests decode it; a test-only L2 -> L1 edge (the library links no telemetry)
+nv-stx-telemetry = { workspace = true }
+# examples/crypto-probe.rs tests only: an independent parser of the emitter's JSON lines
+serde_json = { workspace = true }
 
 # crypto-probe carries the WP-M0-10 task 3 loopback TLS tests; examples are `test = false` by default, so this makes
 # `cargo test --workspace` (xtask ci, the build train) run them.

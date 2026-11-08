@@ -2463,11 +2463,13 @@ dependencies = [
  "nv-stx-errors",
  "nv-stx-identity",
  "nv-stx-net",
+ "nv-stx-telemetry",
  "nv-stx-types",
  "prost 0.14.4",
  "rcgen",
  "rustls",
  "rustls-webpki",
+ "serde_json",
  "x509-parser",
  "zeroize",
 ]
