@@ -403,4 +403,10 @@ fn console_devices_list_reaches_the_real_console_pinned_by_its_anchor() {
     let stderr = String::from_utf8_lossy(&o.stderr);
     assert_eq!(o.status.code(), Some(5), "{stderr}");
     assert!(stderr.contains("HTTP 404"), "{stderr}");
+
+    // slice 4, DENY: denying a user code the console holds no pending authorization for denies nothing (5)
+    let o = auth(&["console", "authorizations", "deny", "ZZZZ-ZZZZ"]);
+    let stderr = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(o.status.code(), Some(5), "{stderr}");
+    assert!(stderr.contains("nothing denied"), "{stderr}");
 }

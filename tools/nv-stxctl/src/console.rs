@@ -23,6 +23,10 @@
 //!   No pending authorization under the code is exit 5 (`not_found`) with nothing sent; a refusal (a
 //!   read-only administrator's `AUZ_DENIED`, a wrong fingerprint) exits by its problem; a lost answer to the approve
 //!   is 12 (`outcome_unknown`).
+//! - `console authorizations deny <user_code> [--reason <text>]` (slice 4; SEAM-23 §3.4.3, §3.23): the same lookup, then
+//!   `POST /v1/system/device-authorizations/{dz}/deny` `{reason}`; the card's redeem then fails
+//!   (`CON_AUTHORIZATION_DENIED`). The same exits as approve: no pending authorization is 5 with nothing sent, a lost
+//!   answer to the deny is 12.
 //! - `--pin` (or a console profile's `pin`) is `sha256:` and 64 lowercase hex digits: the SHA-256 of the console's
 //!   TLS anchor certificate DER, the `ca_sha256` that `nv-stx-console pin` prints and a card registers (SEAM-23
 //!   §3.4.1), never an SPKI hash. The connection is verified only by SEAM-13's `console_client_config`: TLS 1.3, the
@@ -69,6 +73,8 @@ const DEFAULT_ACTIONS: [&str; 7] = [
 ];
 /// The approve `reason` when `--reason` is absent.
 const DEFAULT_REASON: &str = "approved with nv-stxctl";
+/// The deny `reason` when `--reason` is absent.
+const DEFAULT_DENY_REASON: &str = "denied with nv-stxctl";
 /// The `User-Agent`.
 const USER_AGENT: &str = concat!("nv-stxctl/", env!("CARGO_PKG_VERSION"));
 
@@ -85,6 +91,13 @@ pub(crate) enum ConsoleCommand {
         user_code: Option<String>,
     },
     /// `console authorizations approve <user_code> --fingerprint nvfp1:… [--actions …] [--reason …]`.
+    /// `console authorizations deny <user_code> [--reason …]`.
+    AuthorizationsDeny {
+        /// The user code the card displays.
+        user_code: String,
+        /// The denial's reason.
+        reason: String,
+    },
     AuthorizationsApprove {
         /// The user code the card displays.
         user_code: String,
@@ -100,7 +113,10 @@ pub(crate) enum ConsoleCommand {
 impl ConsoleCommand {
     /// Whether the command changes the console (a lost answer is then `outcome_unknown`, never "nothing done").
     fn mutation(&self) -> bool {
-        matches!(self, Self::AuthorizationsApprove { .. })
+        matches!(
+            self,
+            Self::AuthorizationsApprove { .. } | Self::AuthorizationsDeny { .. }
+        )
     }
 }
 
@@ -254,11 +270,22 @@ pub(crate) fn parse_argv_with(
                 reason: reason.to_owned(),
             }
         }
+        ["console", "authorizations", "deny", code] => {
+            let reason = reason.unwrap_or(DEFAULT_DENY_REASON);
+            if reason.len() > 256 {
+                return Err("--reason is at most 256 bytes".to_owned());
+            }
+            ConsoleCommand::AuthorizationsDeny {
+                user_code: user_code(code)?,
+                reason: reason.to_owned(),
+            }
+        }
         _ => {
             return Err(
                 "console authority serves `console devices list|show <node_id>`, `console authorizations list \
-                 [--user-code <code>]` and `console authorizations approve <user_code> --fingerprint nvfp1:… \
-                 [--actions <a,b>] [--reason <text>]`; node verbs need node authority"
+                 [--user-code <code>]`, `console authorizations approve <user_code> --fingerprint nvfp1:… \
+                 [--actions <a,b>] [--reason <text>]` and `console authorizations deny <user_code> [--reason \
+                 <text>]`; node verbs need node authority"
                     .to_owned(),
             );
         }
@@ -267,11 +294,15 @@ pub(crate) fn parse_argv_with(
     if code_flag.is_some() && !matches!(command, ConsoleCommand::AuthorizationsList { .. }) {
         return Err("--user-code belongs to `console authorizations list` only".to_owned());
     }
-    if !approve && (fingerprint.is_some() || actions_flag.is_some() || reason.is_some()) {
+    let deny = matches!(command, ConsoleCommand::AuthorizationsDeny { .. });
+    if !approve && (fingerprint.is_some() || actions_flag.is_some()) {
         return Err(
-            "--fingerprint, --actions and --reason belong to `console authorizations approve` only"
+            "--fingerprint and --actions belong to `console authorizations approve` only"
                 .to_owned(),
         );
+    }
+    if !approve && !deny && reason.is_some() {
+        return Err("--reason belongs to `console authorizations approve|deny` only".to_owned());
     }
     let endpoint = endpoint
         .or(fb.endpoint.as_deref())
@@ -366,6 +397,18 @@ fn failed(host: &str, f: &Failure, mutation: bool, err: &mut impl Write) -> u8 {
     transport_exit(f, mutation)
 }
 
+/// What `approve` or `deny` sends once the lookup named the authorization.
+enum Decision<'a> {
+    Approve {
+        fingerprint: &'a str,
+        explicit: &'a Option<Vec<String>>,
+        reason: &'a str,
+    },
+    Deny {
+        reason: &'a str,
+    },
+}
+
 /// The single pending authorization a `?user_code=` answer lists: its `device_authorization_id` and its
 /// `requested_actions`. `Ok(None)` for none, `Err` for a body that is not the list or lists more than one.
 fn single_pending(body: &[u8]) -> Result<Option<(String, Vec<String>)>, ()> {
@@ -441,7 +484,15 @@ pub(crate) fn run(
             reason,
         } => (
             format!("{DEVICE_AUTHORIZATIONS_PATH}?user_code={user_code}"),
-            Some((fingerprint, actions, reason)),
+            Some(Decision::Approve {
+                fingerprint,
+                explicit: actions,
+                reason,
+            }),
+        ),
+        ConsoleCommand::AuthorizationsDeny { user_code, reason } => (
+            format!("{DEVICE_AUTHORIZATIONS_PATH}?user_code={user_code}"),
+            Some(Decision::Deny { reason }),
         ),
     };
     let Ok(req) = get(&target) else {
@@ -453,10 +504,14 @@ pub(crate) fn run(
         // a read: nothing changed whether or not it arrived
         Err(f) => return failed(&host, &f, false, err),
     };
-    let Some((fingerprint, explicit, reason)) = approve else {
+    let Some(decision) = approve else {
         return answer(c, &host, status, &body, out, err);
     };
-    // approve: the lookup's refusal is the answer; a lookup that names no single pending authorization sends nothing
+    let nothing = match decision {
+        Decision::Approve { .. } => "nothing approved",
+        Decision::Deny { .. } => "nothing denied",
+    };
+    // approve and deny: the lookup's refusal is the answer; a lookup that names no single pending authorization sends nothing
     if !(200..300).contains(&status) {
         return answer(c, &host, status, &body, out, err);
     }
@@ -465,7 +520,7 @@ pub(crate) fn run(
         Ok(None) => {
             let _ = writeln!(
                 err,
-                "nv-stxctl: no pending authorization under that user code (expired, used or never created); nothing approved"
+                "nv-stxctl: no pending authorization under that user code (expired, used or never created); {nothing}"
             );
             return exit_code(ErrorKind::NotFound, Effect::None).unwrap_or(EXIT_INTERNAL);
         }
@@ -477,31 +532,45 @@ pub(crate) fn run(
             return EXIT_INTERNAL;
         }
     };
-    // the actions given, else the seam's default narrowed to the card's request (never an empty delegation by default)
-    let actions = match explicit {
-        Some(a) => a.clone(),
-        None => {
-            let d = default_actions(&requested);
-            if d.is_empty() {
-                let _ = writeln!(
-                    err,
-                    "nv-stxctl: the card requested none of the default actions ({}); name them with --actions; \
-                     nothing approved",
-                    DEFAULT_ACTIONS.join(",")
-                );
-                return EXIT_USAGE;
-            }
-            let _ = writeln!(err, "delegating the default actions: {}", d.join(","));
-            d
+    let (path, payload) = match decision {
+        Decision::Deny { reason } => (
+            format!("{DEVICE_AUTHORIZATIONS_PATH}/{dz}/deny"),
+            serde_json::json!({ "reason": reason }).to_string(),
+        ),
+        Decision::Approve {
+            fingerprint,
+            explicit,
+            reason,
+        } => {
+            // the actions given, else the seam's default narrowed to the card's request (never an empty delegation)
+            let actions = match explicit {
+                Some(a) => a.clone(),
+                None => {
+                    let d = default_actions(&requested);
+                    if d.is_empty() {
+                        let _ = writeln!(
+                            err,
+                            "nv-stxctl: the card requested none of the default actions ({}); name them with \
+                             --actions; nothing approved",
+                            DEFAULT_ACTIONS.join(",")
+                        );
+                        return EXIT_USAGE;
+                    }
+                    let _ = writeln!(err, "delegating the default actions: {}", d.join(","));
+                    d
+                }
+            };
+            (
+                format!("{DEVICE_AUTHORIZATIONS_PATH}/{dz}/approve"),
+                serde_json::json!({
+                    "expected_fingerprint": fingerprint,
+                    "delegated_actions": actions,
+                    "reason": reason,
+                })
+                .to_string(),
+            )
         }
     };
-    let payload = serde_json::json!({
-        "expected_fingerprint": fingerprint,
-        "delegated_actions": actions,
-        "reason": reason,
-    })
-    .to_string();
-    let path = format!("{DEVICE_AUTHORIZATIONS_PATH}/{dz}/approve");
     let Some(head) = post_head(&path, &host, token.as_deref(), payload.len()) else {
         let _ = writeln!(err, "nv-stxctl: {host}: not a valid request");
         return EXIT_USAGE;
