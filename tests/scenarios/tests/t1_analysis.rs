@@ -1709,3 +1709,135 @@ print(json.dumps(out))
         "the T0 table equals the committed T0 fio JSON"
     );
 }
+
+/// T1 Addendum 13 (B2, B4) on a one-drive bed. Hand-worked from the rule text:
+/// L = 36.94 / 8 = 4.6175 GB/s, so 1.1 × L = 5.07925; one drive writes 2.3 and reads 2.9 GB/s, so the PUT bar is
+/// min(L, 2.3) = 2.3 and 1.1 × 2.3 = 2.53. Both arms PUT 2.25 (2.25 / 2.3 = 97.8 %, meets) and GET 4.45 with 1 % of
+/// the bytes from the drive (cached: bar L, 4.45 / 4.6175 = 96.4 %, meets on the numbers).
+/// - PRESERVE (r1-r6): a session that does not name Addendum 13 keeps the #904-M2 rule (a GET above the one-drive read
+///   ceiling is never "meets": NoData for the line) and §5's one stage-C figure against 1.1 × L for the whole session.
+/// - ALLOW (B4): naming Addendum 13, the measured-cached GET is judged on L and meets, labelled cached-on-L.
+/// - DENY (B4): a GET A4.5 measures disk-backed (50 % of its bytes from the drive) keeps the M2 rule: NoData.
+/// - DENY (B2): GET stage C 5.033 < 5.07925 makes both GET rows and the GET D37 comparison NoData; the PUT rows, whose
+///   stage C 7.0 ≥ 2.53, still meet. 5.08 (just above 1.1 × L) passes. No stage-C detail fails closed for both mixes.
+#[test]
+fn addendum_13_stage_c_per_direction_and_the_cached_get_judged_on_l() {
+    let cfgs = || {
+        let mut v = base(flat(2.25, 0.01), flat(2.25, 0.01));
+        for c in v.iter_mut().filter(|c| c.mix == "get") {
+            c.windows = flat(4.45, 0.01);
+        }
+        v
+    };
+    let one_drive = |s: &mut Value| {
+        s["stage_a"] = json!({"write_gb_per_s": 2.3, "read_gb_per_s": 2.9, "drives": [DRIVE]});
+    };
+    let a13 = |put: Option<f64>, get: Option<f64>| {
+        move |s: &mut Value| {
+            s["stage_a"] = json!({"write_gb_per_s": 2.3, "read_gb_per_s": 2.9, "drives": [DRIVE]});
+            s["addendum_13"] = json!({"L": "8 x 4", "stage_c": "per direction", "cached_get": "on L"});
+            if let (Some(p), Some(g)) = (put, get) {
+                s["stage_c_detail"] = json!({"put": [p, p, p], "get": [g - 0.05, g, g + 0.05]});
+            }
+        }
+    };
+    let nodata_has = |c: &Value, key: &str, what: &str| {
+        c[key]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|x| x.as_str().unwrap().contains(what))
+    };
+
+    // PRESERVE: no Addendum 13 in the session
+    let ob = outbox("a13-old", &cfgs(), one_drive, &[]);
+    let (_, a, _) = analyse(&ob);
+    for arm in ["nvstx", "minio"] {
+        let g = conf(&a, arm, "get");
+        assert_eq!(g["verdict"], "NoData", "{g}");
+        assert!(nodata_has(g, "line_nodata", "page cache, not a media measure"), "{g}");
+        assert!(g.get("cached_on_L").is_none(), "{g}");
+        assert_eq!(conf(&a, arm, "put")["verdict"], "meets");
+    }
+    assert_eq!(a["results"][0]["session_nodata"], json!([]));
+    done(ob);
+    let ob = outbox(
+        "a13-old-c",
+        &cfgs(),
+        |s| {
+            one_drive(s);
+            s["stage_c_gb_per_s"] = json!(5.0);
+        },
+        &[],
+    );
+    let (_, a, _) = analyse(&ob);
+    assert!(
+        a["results"][0]["session_nodata"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|x| x.as_str().unwrap().contains("stage C below 1.1 × L")),
+        "an old session keeps §5's session-wide stage C rule: {a}"
+    );
+    done(ob);
+
+    // ALLOW: Addendum 13, both directions' stage C above their bars, the GET measured cached
+    let ob = outbox("a13-allow", &cfgs(), a13(Some(7.0), Some(15.0)), &[]);
+    let (_, a, _) = analyse(&ob);
+    for arm in ["nvstx", "minio"] {
+        let g = conf(&a, arm, "get");
+        assert_eq!(g["verdict"], "meets", "{g}");
+        assert_eq!(g["get_read_path"], "cached");
+        assert!(g["cached_on_L"].as_str().unwrap().contains("Addendum 13 B4"));
+        assert!((g["bar_gb_per_s"].as_f64().unwrap() - 4.6175).abs() < 1e-9);
+        assert!((g["stage_c_gb_per_s"].as_f64().unwrap() - 15.0).abs() < 1e-9);
+        let p = conf(&a, arm, "put");
+        assert_eq!(p["verdict"], "meets", "{p}");
+        assert!((p["bar_gb_per_s"].as_f64().unwrap() - 2.3).abs() < 1e-9);
+    }
+    assert_eq!(a["results"][0]["session_nodata"], json!([]));
+    assert!(d37(&a, "get")["forced"].is_null(), "{a}");
+    done(ob);
+
+    // DENY (B4): a disk-backed GET is not judged on L, and above the read ceiling it is still never "meets"
+    let mut disk = cfgs();
+    for c in disk.iter_mut().filter(|c| c.mix == "get") {
+        c.disk_sectors = Some(credited(&c.windows) / 2 / 512);
+    }
+    let ob = outbox("a13-disk", &disk, a13(Some(7.0), Some(15.0)), &[]);
+    let (_, a, _) = analyse(&ob);
+    let g = conf(&a, "nvstx", "get");
+    assert_eq!(g["get_read_path"], "disk-backed GET", "{g}");
+    assert_eq!(g["verdict"], "NoData", "{g}");
+    assert!(nodata_has(g, "line_nodata", "page cache, not a media measure"), "{g}");
+    assert!(g.get("cached_on_L").is_none(), "{g}");
+    done(ob);
+
+    // DENY (B2): GET stage C 5.033 below 1.1 × L = 5.07925; PUT stage C 7.0 above 1.1 × 2.3
+    let ob = outbox("a13-c-get", &cfgs(), a13(Some(7.0), Some(5.0333)), &[]);
+    let (_, a, _) = analyse(&ob);
+    for arm in ["nvstx", "minio"] {
+        let g = conf(&a, arm, "get");
+        assert_eq!(g["verdict"], "NoData", "{g}");
+        assert!(nodata_has(g, "nodata", "stage C GET 5.033"), "{g}");
+        assert_eq!(conf(&a, arm, "put")["verdict"], "meets");
+    }
+    assert_eq!(d37(&a, "get")["forced"], "NoData: an arm is NoData");
+    assert!(d37(&a, "put")["forced"].is_null(), "{a}");
+    assert_eq!(a["results"][0]["session_nodata"], json!([]));
+    done(ob);
+    // the boundary: 5.08 is above 1.1 × L, so the GET is scored
+    let ob = outbox("a13-c-edge", &cfgs(), a13(Some(7.0), Some(5.08)), &[]);
+    let (_, a, _) = analyse(&ob);
+    assert_eq!(conf(&a, "nvstx", "get")["verdict"], "meets");
+    done(ob);
+    // fail closed: no per-direction stage C figure
+    let ob = outbox("a13-c-none", &cfgs(), a13(None, None), &[]);
+    let (_, a, _) = analyse(&ob);
+    for mix in ["put", "get"] {
+        let c = conf(&a, "nvstx", mix);
+        assert_eq!(c["verdict"], "NoData", "{c}");
+        assert!(nodata_has(c, "nodata", "no stage C figure"), "{c}");
+    }
+    done(ob);
+}
