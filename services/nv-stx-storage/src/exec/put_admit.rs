@@ -45,12 +45,15 @@ pub(crate) fn run(
         Ok(()) => "continue",
         Err((_, c)) => nv_stx_errors::registry::lookup(*c).map_or("ERR_INTERNAL", |e| e.name()),
     };
-    timer.end_hook(super::spans::HookSpan {
-        hook: "put.admit",
-        package,
-        mode: "sync",
-        outcome,
-    });
+    timer.end_hook(
+        super::spans::HookSpan {
+            hook: "put.admit",
+            package,
+            mode: "sync",
+            outcome,
+        },
+        answer.is_ok(),
+    );
     answer
 }
 

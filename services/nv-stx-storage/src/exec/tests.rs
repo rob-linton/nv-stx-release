@@ -3769,6 +3769,94 @@ mod put_admit_gate {
         assert!(spans::close().is_empty());
     }
 
+    /// A gate that continues every `put.admit` and answers `object.pre-publish` with one result.
+    struct PrePublishes(Result<nv_stx_extension_api::dispatch::PrePublishOutcome, ExtError>);
+
+    impl HookDispatcher for PrePublishes {
+        fn plan(&self, _: &RequestContext, _: PlanOperation) -> Result<PlanRef, ExtError> {
+            Ok(PlanRef::Empty)
+        }
+        fn metadata_gate(
+            &self,
+            _: &RequestContext,
+            _: HookId,
+            _: MetadataView<'_>,
+            _: Duration,
+        ) -> Result<GateOutcome, ExtError> {
+            Ok(GateOutcome::Continue)
+        }
+        fn pre_publish(
+            &self,
+            _: &RequestContext,
+            _: HookId,
+            _: nv_stx_extension_api::dispatch::CandidateView<'_>,
+            _: Duration,
+        ) -> Result<nv_stx_extension_api::dispatch::PrePublishOutcome, ExtError> {
+            self.0.clone()
+        }
+    }
+
+    /// WP-D2-02 (the bed's `put.admit calls 2, failed 1`, evidence wp-d2-02-pre-publish-bed-x86-20261108): a gated
+    /// PUT's two hooks are two `ext.hook` lines, each naming its own hook and outcome. An allowed pre-publish
+    /// (`publish`) is not a failure; a denied one is, on its own line, while put.admit's line stays `continue`.
+    #[test]
+    fn a_gated_put_s_two_hooks_are_two_ext_hook_lines_and_an_allowed_pre_publish_is_not_failed() {
+        use nv_stx_extension_api::dispatch::PrePublishOutcome;
+        const PKG: [u8; 32] = [0x5b; 32];
+        let ctx = put_ctx();
+        let key = ObjectKey::from_wire_bytes(KEY).unwrap();
+        let md = nv_stx_object_io::pipeline::engine::PutMetadata::default();
+        for (answer, outcome, failed) in [
+            (
+                Ok(PrePublishOutcome::Publish {
+                    metadata: vec![(b"seen-size".to_vec(), b"3".to_vec())],
+                }),
+                "publish",
+                0,
+            ),
+            (
+                Ok(PrePublishOutcome::Deny {
+                    reason: BoundedReason::new("deny- keys are refused"),
+                }),
+                "EXT_HOOK_DENIED",
+                1,
+            ),
+        ] {
+            let g = crate::exec::pre_publish::PrePublishGate {
+                gate: Arc::new(PrePublishes(answer)),
+                package: PKG,
+            };
+            spans::open();
+            assert_eq!(run_with(&*g.gate, Some(PKG), &ctx, &target(false)), Ok(()));
+            let c = crate::exec::pre_publish::Candidate {
+                bucket: tid(BUCKET),
+                key: &key,
+                len: 3,
+                metadata: &md,
+            };
+            let published = crate::exec::pre_publish::run(&g, &ctx, &c);
+            assert_eq!(published.is_ok(), failed == 0, "{outcome}");
+            let lines = spans::close();
+            let got: Vec<_> = lines
+                .iter()
+                .map(|l| (l.op, l.calls, l.failed, l.ext.map(|e| (e.hook, e.outcome))))
+                .collect();
+            assert_eq!(
+                got,
+                [
+                    (spans::EXT_HOOK, 1, 0, Some(("put.admit", "continue"))),
+                    (
+                        spans::EXT_HOOK,
+                        1,
+                        failed,
+                        Some(("object.pre-publish", outcome))
+                    ),
+                ],
+                "{outcome}"
+            );
+        }
+    }
+
     fn put_ctx() -> Arc<RequestContext> {
         let parts = RequestParts {
             request_id: tid(REQUEST),

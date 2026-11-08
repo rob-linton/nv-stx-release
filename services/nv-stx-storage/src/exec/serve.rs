@@ -2822,12 +2822,17 @@ impl SessionExec {
         // off the session thread, which keeps answering PING meanwhile, so the lb's liveness never ends the session
         // under a Complete that then commits (the client got 503 for a committed 6,600-part upload)
         let host = &self.host;
-        let done = serving(io, || match host.pre_publish.as_ref() {
-            None => host
-                .rt
-                .block_on(complete_upload(host.meta.authority(), &req)),
-            Some(g) => gated_complete(host, g, &req),
-        });
+        // WP-D2-02: the provider calls made on the operation's thread (the pre-publish gate's `ext.hook` among them)
+        // are collected there and folded into the Dispatch's span on this, the session, thread
+        let done = serving(io, || {
+            super::spans::collect(|| match host.pre_publish.as_ref() {
+                None => host
+                    .rt
+                    .block_on(complete_upload(host.meta.authority(), &req)),
+                Some(g) => gated_complete(host, g, &req),
+            })
+        })
+        .map(super::spans::fold_back);
         match done {
             Some(done) => {
                 // WP-D0-13 task 6: a Complete over an existing object committed its gc.handoff; the namespace is noted

@@ -94,12 +94,15 @@ pub(crate) fn run(
         Ok(_) => "publish",
         Err((_, c)) => nv_stx_errors::registry::lookup(*c).map_or("ERR_INTERNAL", |e| e.name()),
     };
-    timer.end_hook(super::spans::HookSpan {
-        hook: "object.pre-publish",
-        package: g.package,
-        mode: "sync",
-        outcome,
-    });
+    timer.end_hook(
+        super::spans::HookSpan {
+            hook: "object.pre-publish",
+            package: g.package,
+            mode: "sync",
+            outcome,
+        },
+        out.is_ok(),
+    );
     out
 }
 
