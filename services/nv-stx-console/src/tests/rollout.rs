@@ -592,6 +592,51 @@ fn a_lost_answer_waits_and_reconciles_by_key_without_a_resend() {
     assert_eq!(b.rollout(&c).state, "staged");
 }
 
+/// Review H1: a card session that expired while the console waited, or after complete, fails the rollout with
+/// MGT_UPLOAD_EXPIRED (downloading -> failed with a DELETE; verifying -> failed), never leaving it verifying.
+#[test]
+fn an_expired_card_session_fails_the_rollout_instead_of_leaving_it_verifying() {
+    let a = node(0x61);
+    let b = bed("rollout-expired", 130 * 1024, std::slice::from_ref(&a));
+    let card = Card::new();
+    card.fail(HttpMethod::Put, 1, Fault::Lost);
+    b.step(&card);
+    assert_eq!(b.rollout(&a).state, "waiting");
+    for s in card.st.lock().unwrap().sessions.values_mut() {
+        s.state = "expired";
+    }
+    b.step(&card);
+    let r = b.rollout(&a);
+    assert_eq!(
+        (r.state.as_str(), r.error_code.as_deref()),
+        ("failed", Some("MGT_UPLOAD_EXPIRED")),
+        "{r:?}"
+    );
+    assert_eq!(card.calls().last().unwrap().0, HttpMethod::Delete);
+    assert_eq!(b.job_state(), "completed_with_failures");
+
+    // expired after complete: verifying -> failed
+    let c = node(0x62);
+    let b = bed(
+        "rollout-expired-verify",
+        10 * 1024,
+        std::slice::from_ref(&c),
+    );
+    let card = Card::new();
+    card.st.lock().unwrap().verdict = "expired";
+    b.step(&card);
+    let r = b.rollout(&c);
+    assert_eq!(
+        (r.state.as_str(), r.error_code.as_deref()),
+        ("failed", Some("MGT_UPLOAD_EXPIRED")),
+        "{r:?}"
+    );
+    assert_eq!(
+        b.moves().iter().map(|m| (m.1, m.2)).collect::<Vec<_>>(),
+        vec![(D, DL), (DL, V), (V, F)]
+    );
+}
+
 /// A channel that is not up: a desired card waits channel_unavailable, nothing sent; `con.job.created`'s waiting
 /// state is left as it is until the channel is up.
 #[test]

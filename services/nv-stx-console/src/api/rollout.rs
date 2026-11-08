@@ -24,7 +24,7 @@ use std::time::Duration;
 use aws_lc_rs::digest::{SHA256, digest};
 use nv_stx_console_proto::action_groups::ActionGroup;
 use nv_stx_console_proto::envelope::{BodyDescriptor, ChannelResponse, HttpMethod, RequestHeader};
-use nv_stx_errors::{ErrorCode, RetryClass, con, err};
+use nv_stx_errors::{ErrorCode, RetryClass, con, err, mgt};
 use nv_stx_mgmt_api::package::UPLOADS_PATH;
 use nv_stx_telemetry::audit::kinds::CON_ROLLOUT_STATE_CHANGED;
 use nv_stx_telemetry::audit::proto::ConRolloutStateChanged;
@@ -649,6 +649,19 @@ async fn download(c: &Console, link: &dyn CardLink, s: &Snapshot, node: &str) {
         Call::Ok(r) => view(&r),
         other => return settle(c, link, s, node, Some(&id), other).await,
     };
+    // an expired or aborted session never completes: a definite refusal (nv-stx3's case 1, upload-expired), the
+    // session released and the card failed from downloading, never left verifying (review H1)
+    if matches!(held["state"].as_str(), Some("expired" | "aborted")) {
+        return settle(
+            c,
+            link,
+            s,
+            node,
+            Some(&id),
+            Call::Refused(mgt::MGT_UPLOAD_EXPIRED),
+        )
+        .await;
+    }
     if held["state"] == "open" {
         for start in (0..bytes.len()).step_by(CHUNK_BYTES) {
             let end = start.saturating_add(CHUNK_BYTES).min(bytes.len());
@@ -775,6 +788,20 @@ async fn verify(c: &Console, link: &dyn CardLink, s: &Snapshot, node: &str, id: 
                 match v["state"].as_str() {
                     Some("verified") => {
                         transition(c, &job.id, node, RolloutState::Staged, Move::default());
+                        return;
+                    }
+                    // the session expired or was aborted after complete: it will never verify (review H1)
+                    Some("expired" | "aborted") => {
+                        transition(
+                            c,
+                            &job.id,
+                            node,
+                            RolloutState::Failed,
+                            Move {
+                                code: Some(code_name(mgt::MGT_UPLOAD_EXPIRED)),
+                                ..Move::default()
+                            },
+                        );
                         return;
                     }
                     Some("failed") => {
