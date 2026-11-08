@@ -27,20 +27,28 @@
 //! - `next` is set only when one more authorized hit exists: the page stops on [`Step::Full`], which the builder gives
 //!   only when an authorized hit arrives after `page_size` of them; then `next` resumes after the last returned hit. The
 //!   range's end with no further authorized hit gives no `next`.
-//! - `want_count`, or any facet, extends the scan past the page to the range's end or the budget, over the same
-//!   candidates: `count` is the authorized hits from this page's start; a facet counts their current version's
-//!   `content_type` (batched version reads, same snapshot), at most 100 values, most frequent first, ties by value.
-//!   `exact` is true only when the scan reached the range's end inside the budget; a facet is also not exact when it
-//!   saw more than 100 values. v1 serves the facet field `content_type` only; any other name is `ERR_FEATURE_DISABLED`,
-//!   refused from the request alone before any read.
+//! - **The count and the facets cover the whole query on every page; the cursor moves only the hits and `next`**
+//!   (XO ruling, 9 November 2026). `want_count`, or any facet, extends the scan past the page to the range's end, then
+//!   over the range before the cursor (from the range's start to the cursor's resume point; empty on the first page),
+//!   over the same candidates: `count` is the authorized hits of the whole range; a facet counts their current
+//!   version's `content_type` (batched version reads, same snapshot), at most 100 values, most frequent first, ties by
+//!   value. `exact` is true only when the scan covered the whole range, both parts, inside the budget; a facet is also
+//!   not exact when it saw more than 100 values. v1 serves the facet field `content_type` only; any other name is
+//!   `ERR_FEATURE_DISABLED`, refused from the request alone before any read.
+//! - **The budget covers both parts.** The §3.11 budget (50,000 examined heads, or 500 ms checked between batches) is
+//!   one budget per page over everything the page scans: on a later page that now includes the range before the
+//!   cursor. The page's own part is scanned first, so its hits always get the budget first and a later page always
+//!   makes progress; the range before the cursor gets what is left. A page whose scan runs out of budget, in either
+//!   part, answers `exact = false` with the hits counted so far, never a smaller exact number. Every page of one query
+//!   examines the same range at its own snapshot, so a count page 1 answers exact is answered the same on the later
+//!   pages while the bucket is unchanged.
 //! - So, inside the budget, the answer is a function of the authorized hits alone: removing every object a caller may
 //!   not read changes no page, `next`, count, facet or `exact` that caller sees.
-//! - **Named residual:** the §3.11 budget (50,000 examined heads, or 500 ms checked between batches) counts every
-//!   examined head, the denied ones too, because a head is examined before it can be decided. A range whose denied
-//!   heads bring the scan to the budget therefore ends it early: `exact = false` and, when the page itself was ended by
-//!   the budget, a `next` resuming after the last examined head (inside the sealed, opaque cursor, which names no key
-//!   to the caller). The caller learns that the range holds many heads, never which keys, how many of them or their
-//!   values.
+//! - **Named residual:** the budget counts every examined head, the denied ones too, because a head is examined before
+//!   it can be decided. A range whose denied heads bring the scan to the budget therefore ends it early: `exact = false`
+//!   and, when the page itself was ended by the budget, a `next` resuming after the last examined head (inside the
+//!   sealed, opaque cursor, which names no key to the caller). The caller learns that the range holds many heads, never
+//!   which keys, how many of them or their values.
 //!
 //! **Indexed search** (S4.2 (d)): with a `content_type` filter the scan runs over the bucket's built-in index entries
 //! of that value instead of the heads, only through a `Ready` definition (`MD_INDEX_NOT_READY` otherwise, INV-MD-28).
@@ -195,7 +203,7 @@ impl Window {
 struct Found {
     page: Page,
     window: Window,
-    /// The scan reached the range's end inside the budget.
+    /// The scan covered the whole range, the part before the cursor included, inside the budget.
     exact: bool,
 }
 
@@ -306,6 +314,7 @@ where
             &mut snap,
             &scan,
             s,
+            range.start,
             start,
             range.end,
             &ScanLimits {
@@ -681,20 +690,26 @@ fn malformed() -> MdError {
 }
 
 /// The heads of `[start, end)` at the snapshot's timestamp, in batches, into one page of at most `page_size`
-/// authorized hits, and on past the page to the range's end when the request wants a count or a facet (module docs).
-/// The §3.11 budget stops the scan: `limits.heads` examined heads, or [`list::SEARCH_TIME_BUDGET_MS`] between batches
-/// once a head was examined (so a page it stops always has a position to resume from).
+/// authorized hits, and on past the page to the range's end when the request wants a count or a facet; then, for the
+/// count and the facets only, the range before the cursor, `[range_start, start)`, so they cover the whole query on
+/// every page (module docs). The §3.11 budget stops the scan: `limits.heads` examined heads over both parts, or
+/// [`list::SEARCH_TIME_BUDGET_MS`] between batches once a head was examined (so a page it stops always has a position
+/// to resume from).
 async fn search_page<Q: PolicySnapshot>(
     snap: &mut Q,
     scan: &HeadScan,
     s: &SearchKeyPrefix,
+    range_start: Vec<u8>,
     mut start: Vec<u8>,
-    end: Vec<u8>,
+    mut end: Vec<u8>,
     limits: &ScanLimits<'_>,
 ) -> Result<Found, MdError> {
     let began = Instant::now();
     let faceted = !s.facets.is_empty();
     let window = s.want_count || faceted;
+    // SEAM-03 INV-MD-29: the count and the facets cover the whole query; the range before the cursor is scanned last,
+    // after the page's own part, so the page's hits always get the budget first
+    let mut before = window.then(|| (range_start, start.clone().min(end.clone())));
     // the page under construction; `page` once it is full and the scan goes on for the count and the facets
     let mut builder = Some(
         PageBuilder::new(scan, &s.key_prefix, b"", s.page_size.get())
@@ -705,7 +720,20 @@ async fn search_page<Q: PolicySnapshot>(
     let mut examined: u32 = 0;
     loop {
         if start >= end {
-            return found(builder, page, w, None);
+            match before.take() {
+                Some((from, to)) if from < to => {
+                    // the hits reached the range's end: the page is complete, and only the count and the facets go on
+                    if page.is_none() {
+                        page = Some(builder.take().ok_or_else(internal)?.finish(None)?);
+                    }
+                    (start, end) = (from, to);
+                }
+                _ => return found(builder, page, w, None),
+            }
+        }
+        // SEAM-03 INV-MD-08: a budget spent before the scan reaches the range before the cursor ends the count, not exact
+        if page.is_some() && examined >= limits.heads {
+            return found(builder, page, w, Some(Step::Budget));
         }
         // SEAM-03 INV-MD-08: the time budget ends the scan truncated, never an error and never a false-complete page
         if examined > 0 && began.elapsed().as_millis() >= u128::from(list::SEARCH_TIME_BUDGET_MS) {
@@ -782,12 +810,13 @@ async fn search_page<Q: PolicySnapshot>(
                 n.push(0x00);
                 n
             }
-            _ => return found(builder, page, w, None),
+            // this part's end: the top of the loop goes on to the range before the cursor, or ends the scan
+            _ => end.clone(),
         };
     }
 }
 
-/// The scan's result after it stopped on `stop`, or reached the range's end (`None`, the only exact end).
+/// The scan's result after it stopped on `stop`, or covered the whole range (`None`, the only exact end).
 fn found(
     builder: Option<PageBuilder<'_>>,
     page: Option<Page>,
