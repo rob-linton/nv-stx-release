@@ -15,7 +15,9 @@
 //!   slice; both feed the same baseline intake.
 //! - [`METHOD_RESUME`] (2): the body is `{"tenant":"tn_…","namespace":"ns_…","cursor":"c1.…"|null}`, no other key.
 //!   The host supplies the scope from its caller's authorization; the cursor never does. The reply is a resumed or
-//!   reset outcome with status `""`; a body that does not parse is [`INVALID_STATUS`].
+//!   reset outcome with status `""`; a body that does not parse is [`INVALID_STATUS`]. A resumed reply is one page
+//!   (slice 2, ruling S1): oldest entries first while the body stays within [`crate::baseline::REPLY_BUDGET`];
+//!   `"more": true` means `next_cursor` names the first entry not returned, `"more": false` that the ring is done.
 //! - Every other method: [`NO_METHOD_STATUS`].
 
 use std::fmt;
@@ -252,16 +254,20 @@ impl ProviderState {
         };
         // SEAM-18 INV-TEL-27: the scope is the host's (its caller's authorization), never the cursor's
         let out = match self.baseline.resume(&req.scope, req.cursor.as_deref()) {
+            // S1: the baseline pages the entries within PAGE_BYTES, and the rest of this object stays within
+            // REPLY_ENVELOPE, so the body never exceeds REPLY_BUDGET
             Resume::Resumed {
                 retained,
                 entries,
                 next_cursor,
+                more,
             } => json!({
                 "outcome": "resumed",
                 "from_seq": retained.map(|(f, _)| f.to_string()),
                 "to_seq": retained.map(|(_, t)| t.to_string()),
                 "entries": entries.iter().map(|v| v.to_json()).collect::<Vec<_>>(),
                 "next_cursor": next_cursor,
+                "more": more,
             }),
             // SEAM-18 INV-TEL-26: a reset is an explicit, typed outcome (ruling R5), never an error status
             Resume::Reset(reason) => json!({"outcome": "reset", "reason": reason.as_str()}),
