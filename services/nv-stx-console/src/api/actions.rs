@@ -174,6 +174,13 @@ pub(crate) const ROUTE_ACTIONS: &[RouteAction] = &[
         false,
     ),
     row("GET", "/v1/system/package-cache", PACKAGES_ADMIN, false),
+    // WP-D3-29 (§3.16.4): evicting one entry is `console:packages.admin`, never a read
+    row(
+        "DELETE",
+        "/v1/system/package-cache/*",
+        PACKAGES_ADMIN,
+        false,
+    ),
     // /dev/v1 (§11 `dev.session`): the listings are reads; items, bundles and anything that writes are not
     row("GET", "/dev/v1/sessions", DEV_SESSION, true),
     row("POST", "/dev/v1/sessions", DEV_SESSION, false),
@@ -457,6 +464,12 @@ mod tests {
             false,
         ),
         ("GET", "/v1/system/package-cache", PACKAGES_ADMIN, false),
+        (
+            "DELETE",
+            "/v1/system/package-cache/sha256:0000000000000000000000000000000000000000000000000000000000000000",
+            PACKAGES_ADMIN,
+            false,
+        ),
     ];
 
     #[test]

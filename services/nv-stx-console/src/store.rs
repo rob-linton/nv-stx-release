@@ -27,6 +27,8 @@
 //! - `0xC00D` `package_cache` (upsert by artifact digest; WP-D1-14 slice 7, both roles): a cached `.nvx` artifact
 //!   (SEAM-23 §3.16.4) and its target-independent precheck (§3.16.3), JSON. The bytes are `packages/cache/<hex>.nvx`,
 //!   made durable and renamed into place before this record commits; a file with no record is removed at start.
+//! - `0xC014` `cache_evicted` (append; WP-D3-29): removes the `0xC00D` entry of one artifact digest
+//!   ([`cache_evict`]), JSON. A later `0xC00D` for the digest adds the entry again.
 //!
 //! Interim: the payloads are a fixed binary layout (below) or JSON, not the deterministic CBOR §3.24 proposes; a
 //! batch is applied only once its `BATCH_END` frame is read; there are no snapshots or compaction; any torn, damaged, unknown or out-of-order frame fails
@@ -52,8 +54,10 @@ use nv_stx_types::generation::CredentialGeneration;
 use nv_stx_types::id::{ConsoleId, CredentialId, PrincipalId, RealmId};
 use nv_stx_types::principal::AuthorityScope;
 
+mod cache_evict;
 mod enrollment;
 pub(crate) mod groups;
+pub(crate) use cache_evict::{CacheEviction, canonical_digest_hex};
 pub(crate) use enrollment::{
     AuditRecord, AuthState, BootstrapVerification, BuildProfile, BuildState, BundleState,
     CacheEntry, CacheStep, CoreBootstrap, CorePrecheck, DevArtifact, DevBuild, DevBundle,
@@ -92,6 +96,8 @@ pub(crate) const REC_AUDIT: u16 = 0xC00C;
 pub(crate) const REC_DEVICE_GROUP: u16 = 0xC011;
 /// A package-cache entry (SEAM-23 §3.16.4; JSON payload, WP-D1-14 slice 7), upserted by artifact digest.
 pub(crate) const REC_PACKAGE_CACHE: u16 = 0xC00D;
+/// A package-cache eviction (SEAM-23 §3.16.4; JSON payload, WP-D3-29): removes the `0xC00D` entry of its digest.
+pub(crate) const REC_CACHE_EVICTED: u16 = 0xC014;
 /// The only payload version slice 1 writes or reads.
 const PAYLOAD_V1: u16 = 1;
 /// The role byte of a PDK console (SEAM-23 console role).
@@ -474,7 +480,8 @@ impl ConsoleStore {
                             | REC_ENROLLMENT_GRANT
                             | REC_AUDIT
                             | REC_DEVICE_GROUP
-                            | REC_PACKAGE_CACHE,
+                            | REC_PACKAGE_CACHE
+                            | REC_CACHE_EVICTED,
                             true,
                         ) => enrollment.apply(
                             Rec::decode(f.record_type, &f.payload)

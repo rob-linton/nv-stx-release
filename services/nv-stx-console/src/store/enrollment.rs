@@ -8,11 +8,12 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use super::cache_evict::CacheEviction;
 use super::groups::{self, DeviceGroup};
 use super::{
-    REC_AUDIT, REC_CORE_BOOTSTRAP, REC_DEV_ARTIFACT, REC_DEV_BUILD, REC_DEV_BUNDLE,
-    REC_DEV_SESSION, REC_DEVICE_AUTHORIZATION, REC_DEVICE_GROUP, REC_ENROLLMENT_GRANT,
-    REC_OS_ACTION, REC_PACKAGE_CACHE, REC_REGISTERED_DEVICE,
+    REC_AUDIT, REC_CACHE_EVICTED, REC_CORE_BOOTSTRAP, REC_DEV_ARTIFACT, REC_DEV_BUILD,
+    REC_DEV_BUNDLE, REC_DEV_SESSION, REC_DEVICE_AUTHORIZATION, REC_DEVICE_GROUP,
+    REC_ENROLLMENT_GRANT, REC_OS_ACTION, REC_PACKAGE_CACHE, REC_REGISTERED_DEVICE,
 };
 
 /// §3.4.7's states.
@@ -471,6 +472,7 @@ pub(crate) enum Rec {
     /// A device group (`0xC011`, [`groups`]).
     Group(DeviceGroup),
     Cache(CacheEntry),
+    CacheEvicted(CacheEviction),
 }
 
 impl Rec {
@@ -488,6 +490,7 @@ impl Rec {
             Self::Audit(x) => Some((REC_AUDIT, serde_json::to_vec(x).ok()?)),
             Self::Group(x) => Some((REC_DEVICE_GROUP, serde_json::to_vec(x).ok()?)),
             Self::Cache(x) => Some((REC_PACKAGE_CACHE, serde_json::to_vec(x).ok()?)),
+            Self::CacheEvicted(x) => Some((REC_CACHE_EVICTED, x.encode()?)),
         }
     }
 
@@ -509,6 +512,7 @@ impl Rec {
             REC_AUDIT => serde_json::from_slice(payload).ok().map(Self::Audit),
             REC_DEVICE_GROUP => serde_json::from_slice(payload).ok().map(Self::Group),
             REC_PACKAGE_CACHE => serde_json::from_slice(payload).ok().map(Self::Cache),
+            REC_CACHE_EVICTED => CacheEviction::decode(payload).map(Self::CacheEvicted),
             _ => None,
         }
     }
@@ -669,6 +673,7 @@ impl Enrollment {
                     self.cache.push(x);
                 }
             }
+            Rec::CacheEvicted(x) => x.apply(&mut self.cache),
             // insert only: a record, once written, is never replaced
             Rec::CoreBootstrap(x) => {
                 if !self
