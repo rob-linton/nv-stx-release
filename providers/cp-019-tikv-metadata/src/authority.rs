@@ -47,17 +47,19 @@ use crate::lb_adapter::{PolicySnapshot, PolicyStateStore};
 use nv_stx_errors::{NvStxError, err, lk, md};
 use nv_stx_metadata::authority::FAMILY_OBJECT_HEAD;
 use nv_stx_metadata::authority::{
-    AuditBatchKey, CommitOutcome, Guard, GuardedTxn, HeadCondition, MAX_OUTBOX_READ, MarkerPut,
-    MdError, MetadataAuthority, MetadataScope, NamespaceFenceKey, ObjectHeadKey, ObjectSelector,
-    ObjectVersionKey, OutboxEventKey, Record, RecordKey, TxnOptions, VersionRecordView, Versioned,
-    WriterLockKey, ambiguous_commit, audit_batch_range, check_outbox_run, conflict,
-    heads_after_range, outbox_after_range,
+    AuditBatchKey, CommitOutcome, Guard, GuardedTxn, HeadCondition, IndexDefinitionKey,
+    MAX_OUTBOX_READ, MarkerPut, MdError, MetadataAuthority, MetadataScope, NamespaceFenceKey,
+    ObjectHeadKey, ObjectSelector, ObjectVersionKey, OutboxEventKey, Record, RecordKey, TxnOptions,
+    VersionRecordView, Versioned, WriterLockKey, ambiguous_commit, audit_batch_range,
+    check_outbox_run, conflict, heads_after_range, index_definitions_after_range,
+    outbox_after_range,
 };
 use nv_stx_metadata::error::MdCodecError;
 use nv_stx_metadata::families::validate_key;
 use nv_stx_metadata::key::{DomainClass, KeyHeader, read_header};
 use nv_stx_metadata::records::audit_batch::AuditBatchBody;
 use nv_stx_metadata::records::credential::S3CredentialBody;
+use nv_stx_metadata::records::index::IndexDefinition;
 use nv_stx_metadata::records::namespace_fence::{FenceState, NamespaceFence};
 use nv_stx_metadata::records::outbox::OutboxEvent;
 use nv_stx_metadata::records::policy_state::{
@@ -2145,6 +2147,35 @@ impl GuardedTxn for TikvTxn<'_> {
             // SEAM-03 INV-MD-05: every row passes the §3.5 owner check before it is released
             let head = decode::<ObjectHead>(&self.scope, &k, &v)?.record;
             out.push((ObjectHeadKey::decode_under(&self.scope, &k)?, head));
+        }
+        Ok(out)
+    }
+
+    async fn index_definitions_after(
+        &mut self,
+        after: Option<IndexDefinitionKey>,
+        limit: u32,
+    ) -> Result<Vec<(IndexDefinitionKey, IndexDefinition)>, MdError> {
+        if limit == 0 || limit > MAX_OUTBOX_READ {
+            return Err(
+                MdCodecError::KeyMalformed("index definition read limit outside 1..=256").into(),
+            );
+        }
+        // SEAM-03 INV-MD-07: this transaction's own 0x51 range, built by the codec under its scope, bounded by
+        // `limit` (INV-MD-08), read at the start timestamp
+        let r = index_definitions_after_range(&self.scope, after.as_ref())?;
+        let pairs = self
+            .txn
+            .scan(r.start..r.end, limit)
+            .await
+            .map_err(|e| map_client_error(&e, None))?;
+        let mut out = Vec::new();
+        for p in pairs {
+            let (k, v): (tikv_client::Key, tikv_client::Value) = p.into();
+            let k = Vec::<u8>::from(k);
+            // SEAM-03 INV-MD-05: every row passes the §3.5 owner check before it is released
+            let def = decode::<IndexDefinition>(&self.scope, &k, &v)?.record;
+            out.push((IndexDefinitionKey::decode_under(&self.scope, &k)?, def));
         }
         Ok(out)
     }

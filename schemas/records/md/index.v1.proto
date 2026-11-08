@@ -30,6 +30,8 @@ message IndexDefinition {
   uint64 definition_generation = 10; // >= 1
   IndexWatermark watermark = 11;     // required when state is Ready; absent or present otherwise
   string failure_reason = 12;        // 1..=256 B exactly when state is Failed
+  bytes backfill_after = 13;         // the backfill's resume, the last object key indexed: 1..=1024 B, only when
+                                     // state is Building (absent = start at the bucket's first key); Ready clears it
 }
 
 // Where an index's entries are complete up to (§3.11 `IndexWatermark`): every outbox event of the namespace at or
