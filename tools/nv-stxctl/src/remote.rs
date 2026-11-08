@@ -22,9 +22,12 @@
 //! - `console bindings show <binding_id>` (S1.9 slice 3): the card's console binding,
 //!   `GET /v1/system/console-bindings/{binding_id}` (SEAM-17 §3.17.2's interim view; node administrators only).
 //!
+//! - A profile (S1.6 task 7, [`crate::profile`]) supplies `--endpoint`, `--ca-file`, `--output` and the token file;
+//!   each explicit flag overrides the profile's value ([`parse_argv_with`]'s [`Fallback`]).
 //! - `--token-file` holds a session's access token (`nvx1a_...`), the one line a login printed. A token is a secret,
-//!   so it is read only from a file of mode 0600 (SEAM-17 §3.24.1, INV-MGT-37), and never from argv. Without it the
-//!   request carries no `Authorization` and gets the §3.8 401 (`GET /v1/health` needs a session, OD-MGT-27 (b)).
+//!   so it is read only from a regular file of mode 0600 or stricter that the caller owns (SEAM-17 §3.24.1,
+//!   INV-MGT-37; S7-R3), and never from argv. Without it, and without a profile, the request carries no
+//!   `Authorization` and gets the §3.8 401 (`GET /v1/health` needs a session, OD-MGT-27 (b)).
 //!
 //! - `--ca-file` is the node's `MK` certificate, the file the agent writes as `mgmt-ca.pem`. It names the
 //!   `(NodeId, fingerprint)` pin (`MgmtPin::from_mk_certificate`), and the connection is verified only by SEAM-13's
@@ -68,7 +71,8 @@ use rustls::pki_types::ServerName;
 use rustls::{ClientConnection, StreamOwned};
 
 /// The usage line.
-pub(crate) const USAGE: &str = "usage: nv-stxctl --endpoint https://<host>[:<port>] --ca-file <path> [--token-file <path>] [--output table|json] <command>\n\
+pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority node|console|cluster] --endpoint https://<host>[:<port>] --ca-file <path> [--token-file <path>] [--output table|json] <command>\n       \
+     (a profile in $XDG_CONFIG_HOME/nv-stxctl/config.toml supplies --endpoint, --ca-file, --output and the token file; a flag overrides it)\n\
      commands: health show\n          \
      capabilities show\n          \
      readiness show\n          \
@@ -89,7 +93,9 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl --endpoint https://<host>[:<por
      plugins upload <file.nvx> [--resume <upload_id>]\n          \
      plugins uploads show <upload_id>\n          \
      plugins uploads delete <upload_id>\n          \
-     console bindings show <binding_id>";
+     console bindings show <binding_id>\n          \
+     profile list\n          \
+     profile show [<name>]";
 /// The operations collection (SEAM-17 §3.4; S6-R17).
 const OPERATIONS_PATH: &str = "/v1/operations";
 /// The longest `api get` path, query included (S6-R5).
@@ -241,7 +247,7 @@ pub(crate) enum Output {
 }
 
 /// An `--output` value: `table` or `json`; `yaml` is refused until a slice needs it (S6-R9).
-fn output(s: &str) -> Result<Output, String> {
+pub(crate) fn output(s: &str) -> Result<Output, String> {
     match s {
         "table" => Ok(Output::Table),
         "json" => Ok(Output::Json),
@@ -496,11 +502,34 @@ fn upload_id(s: &str) -> Result<String, String> {
         .map_err(|_| format!("{s} is not an upload ID (pu_…)"))
 }
 
-/// Parses argv (without the program name).
+/// What a selected profile supplies (S7-R2): each value is used only when its flag is absent.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Fallback {
+    /// The profile's `endpoint`.
+    pub(crate) endpoint: Option<String>,
+    /// The profile's `ca_file`.
+    pub(crate) ca_file: Option<PathBuf>,
+    /// The profile's token file in the state directory (S7-R3).
+    pub(crate) token_file: Option<PathBuf>,
+    /// The profile's `output`.
+    pub(crate) output: Option<Output>,
+}
+
+/// Parses argv (without the program name) with no profile: explicit flags only.
 ///
 /// # Errors
 /// A usage message.
+#[cfg(test)]
 pub(crate) fn parse_argv(argv: &[&str]) -> Result<Remote, String> {
+    parse_argv_with(argv, &Fallback::default())
+}
+
+/// Parses argv (without the program name, `--profile` and `--authority`), taking each value a flag does not give from
+/// `fb`.
+///
+/// # Errors
+/// A usage message.
+pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, String> {
     let (mut endpoint, mut ca_file, mut token_file, mut resume) = (None, None, None, None);
     let mut output_flag = None;
     // S6-R26: `trust update`'s own options
@@ -618,16 +647,27 @@ pub(crate) fn parse_argv(argv: &[&str]) -> Result<Remote, String> {
                 .to_owned(),
         );
     }
-    let output = output_flag.map(output).transpose()?.unwrap_or_default();
-    let endpoint = endpoint.ok_or("--endpoint is required")?;
+    // S7-R2: an explicit flag overrides the profile's value, one by one
+    let output = match output_flag.map(output).transpose()? {
+        Some(o) => o,
+        None => fb.output.unwrap_or_default(),
+    };
+    let endpoint = endpoint
+        .or(fb.endpoint.as_deref())
+        .ok_or("--endpoint is required")?;
     let (host, port) = parse_endpoint(endpoint)
         .ok_or_else(|| format!("--endpoint {endpoint} is not https://host[:port]"))?;
-    let ca_file = PathBuf::from(ca_file.ok_or("--ca-file is required")?);
+    let ca_file = ca_file
+        .map(PathBuf::from)
+        .or_else(|| fb.ca_file.clone())
+        .ok_or("--ca-file is required")?;
     Ok(Remote {
         host,
         port,
         ca_file,
-        token_file: token_file.map(PathBuf::from),
+        token_file: token_file
+            .map(PathBuf::from)
+            .or_else(|| fb.token_file.clone()),
         command,
         output,
     })
@@ -651,15 +691,34 @@ pub(crate) fn load_pin(r: &Remote) -> Result<MgmtPin, String> {
         .map_err(|_| format!("{shown} is not a node MK certificate (CN mk.<node_id>)"))
 }
 
-/// The access token in `path`: the file must be a regular file of mode 0600 or stricter, holding one token line.
+/// Whether a file's owner is the caller (S7-R3): injected so tests can stand in another owner.
+pub(crate) type OwnerCheck = dyn Fn(&std::fs::Metadata) -> bool;
+
+/// Whether this process owns the file `meta` describes, by SEAM-13's one fail-closed rule (INV-ID-58): the effective
+/// uid, refused when it cannot be read or is the overflow uid of an unmapped namespace.
+pub(crate) fn process_owns(meta: &std::fs::Metadata) -> bool {
+    nv_stx_identity::keystore::check_owned_by_process(meta).is_ok()
+}
+
+/// The access token in `path`: the file must be a regular file (never a link) of mode 0600 or stricter that `owned`
+/// accepts, holding one token line.
 ///
 /// # Errors
 /// A message naming the file, never its content.
-pub(crate) fn load_token(path: &Path) -> Result<String, String> {
-    use std::os::unix::fs::PermissionsExt;
+pub(crate) fn load_token(path: &Path, owned: &OwnerCheck) -> Result<String, String> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
     let shown = path.display();
-    let meta = std::fs::symlink_metadata(path).map_err(|e| format!("cannot read {shown}: {e}"))?;
-    if !meta.is_file() {
+    let named = std::fs::symlink_metadata(path).map_err(|e| format!("cannot read {shown}: {e}"))?;
+    if !named.is_file() {
+        return Err(format!("{shown} is not a regular file"));
+    }
+    // std only, no per-architecture O_NOFOLLOW (as core.rs's lock): the opened file must be the very file the path
+    // named, so a link swapped in after the check above is refused
+    let mut file = std::fs::File::open(path).map_err(|e| format!("cannot read {shown}: {e}"))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("cannot read {shown}: {e}"))?;
+    if !meta.is_file() || meta.dev() != named.dev() || meta.ino() != named.ino() {
         return Err(format!("{shown} is not a regular file"));
     }
     // SEAM-17 INV-MGT-37: a secret comes from a TTY, a descriptor or a 0600 file, never one others can read
@@ -668,7 +727,13 @@ pub(crate) fn load_token(path: &Path) -> Result<String, String> {
             "{shown} must have mode 0600 (no group or other access)"
         ));
     }
-    let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read {shown}: {e}"))?;
+    // SEAM-17 INV-MGT-37: the caller's own file only (S7-R3), never one another user could have placed
+    if !owned(&meta) {
+        return Err(format!("{shown} is not owned by the caller"));
+    }
+    let mut text = String::new();
+    file.read_to_string(&mut text)
+        .map_err(|e| format!("cannot read {shown}: {e}"))?;
     let token = text.strip_suffix('\n').unwrap_or(&text);
     // one line of visible ASCII: nothing in it can end the Authorization header
     if token.is_empty() || !token.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
@@ -852,8 +917,19 @@ fn readiness_node(
         })
 }
 
-/// Runs `r`.
+/// Runs `r`, the token file's owner checked by [`process_owns`].
+#[cfg(test)]
 pub(crate) fn run(r: &Remote, out: &mut impl Write, err: &mut impl Write) -> u8 {
+    run_with(r, &process_owns, out, err)
+}
+
+/// Runs `r`, the token file's owner checked by `owned`.
+pub(crate) fn run_with(
+    r: &Remote,
+    owned: &OwnerCheck,
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> u8 {
     let pin = match load_pin(r) {
         Ok(p) => p,
         Err(e) => {
@@ -861,7 +937,12 @@ pub(crate) fn run(r: &Remote, out: &mut impl Write, err: &mut impl Write) -> u8 
             return EXIT_USAGE;
         }
     };
-    let token = match r.token_file.as_deref().map(load_token).transpose() {
+    let token = match r
+        .token_file
+        .as_deref()
+        .map(|p| load_token(p, owned))
+        .transpose()
+    {
         Ok(t) => t,
         Err(e) => {
             let _ = writeln!(err, "nv-stxctl: {e}");
@@ -964,4 +1045,4 @@ pub(crate) fn run(r: &Remote, out: &mut impl Write, err: &mut impl Write) -> u8 
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
