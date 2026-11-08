@@ -669,19 +669,28 @@ pub(crate) async fn import(
         removed: false,
     };
     let c = Arc::clone(console);
-    let created = tokio::task::spawn_blocking(move || import_op::create(&c.store, &rec)).await;
-    match created {
-        Ok(Ok(Created::New(rec))) => {
-            let answer = json(202, &view(&rec));
-            // the import runs to its terminal state whatever happens to this request's connection
-            tokio::spawn(run(rec, req, Arc::clone(console)));
-            answer
+    // The create and the task start live in one detached task, so a request dropped at its deadline while the
+    // record is being written can never leave a durable pending record without its import running.
+    tokio::spawn(async move {
+        let c2 = Arc::clone(&c);
+        let created = tokio::task::spawn_blocking(move || import_op::create(&c2.store, &rec))
+            .await
+            .unwrap_or(Err(err::ERR_INTERNAL));
+        match created {
+            Ok(Created::New(rec)) => {
+                // the answer shows the pending record, rendered before the import task can move it on
+                let answer = json(202, &view(&rec));
+                // the import runs to its terminal state whatever happens to this request's connection
+                tokio::spawn(run(rec, req, c));
+                answer
+            }
+            // the same key and body: the same operation, nothing started
+            Ok(Created::Replay(rec)) => json(202, &view(&rec)),
+            Err(code) => Answer::Problem(code, None),
         }
-        // the same key and body: the same operation, nothing started
-        Ok(Ok(Created::Replay(rec))) => json(202, &view(&rec)),
-        Ok(Err(code)) => Answer::Problem(code, None),
-        Err(_) => Answer::Problem(err::ERR_INTERNAL, None),
-    }
+    })
+    .await
+    .unwrap_or(Answer::Problem(err::ERR_INTERNAL, None))
 }
 
 #[cfg(test)]
