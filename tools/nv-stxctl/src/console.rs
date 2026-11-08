@@ -27,6 +27,7 @@
 //!   `POST /v1/system/device-authorizations/{dz}/deny` `{reason}`; the card's redeem then fails
 //!   (`CON_AUTHORIZATION_DENIED`). The same exits as approve: no pending authorization is 5 with nothing sent, a lost
 //!   answer to the deny is 12.
+//! - `console dev sessions create|list|show|stop` (WP-D1-04, [`dev_sessions`]): the PDK console's `/dev/v1/sessions`.
 //! - `--pin` (or a console profile's `pin`) is `sha256:` and 64 lowercase hex digits: the SHA-256 of the console's
 //!   TLS anchor certificate DER, the `ca_sha256` that `nv-stx-console pin` prints and a card registers (SEAM-23
 //!   §3.4.1), never an SPKI hash. The connection is verified only by SEAM-13's `console_client_config`: TLS 1.3, the
@@ -40,6 +41,16 @@
 //!   so the profile's token is not sent unless `--token-file` names one. A token is never on argv and never printed.
 //! - Output and exit codes are the node grammar's (SEAM-20 §3.26): 0 for a 2xx, a problem by its kind and effect, 13
 //!   when no verified connection was made, 2 for usage.
+//! - `console dev os-actions report|list <ds>` (WP-D1-04, [`dev_os_actions`]): the PDK console's
+//!   `/dev/v1/sessions/{ds}/os-actions` records.
+//! - `console dev artifacts record|list|show <ds> …` (WP-D1-04, [`dev_artifacts`]): the PDK console's
+//!   `/dev/v1/sessions/{ds}/artifacts` records.
+//! - `console dev bundles create|list|show <ds> …` (WP-D1-04, [`dev_bundles`]): the PDK console's
+//!   `/dev/v1/sessions/{ds}/bundles` reproduction-bundle records.
+//! - `console dev core-bootstraps record|list|show <ds> …` (WP-D1-04, [`dev_core_bootstraps`]): the PDK console's
+//!   `/dev/v1/sessions/{ds}/core-bootstraps` records of `nv-stx-plugin core bootstrap`.
+//! - `console dev builds request|list|show|cancel <ds> …` (WP-D1-04, [`dev_builds`]): the PDK console's
+//!   `/dev/v1/sessions/{ds}/builds` records, which the off-card runner moves on.
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -108,8 +119,20 @@ pub(crate) enum ConsoleCommand {
         /// The approval's reason.
         reason: String,
     },
+    /// `console dev os-actions …` (WP-D1-04; [`dev_os_actions`]).
+    DevOsActions(dev_os_actions::DevOsActionsCommand),
+    /// `console dev artifacts …` (WP-D1-04; [`dev_artifacts`]).
+    DevArtifacts(dev_artifacts::DevArtifactsCommand),
+    /// `console dev bundles …` (WP-D1-04; [`dev_bundles`]).
+    DevBundles(dev_bundles::DevBundlesCommand),
+    /// `console dev core-bootstraps …` (WP-D1-04; [`dev_core_bootstraps`]).
+    DevCoreBootstraps(dev_core_bootstraps::DevCoreBootstrapsCommand),
+    /// `console dev builds …` (WP-D1-04; [`dev_builds`]).
+    DevBuilds(dev_builds::DevBuildsCommand),
     /// `console groups …` (WP-D3-29 task 5; [`groups`]).
     Groups(groups::GroupsCommand),
+    /// `console dev sessions …` (WP-D1-04; [`dev_sessions`]).
+    DevSessions(dev_sessions::DevSessionsCommand),
 }
 
 impl ConsoleCommand {
@@ -211,7 +234,7 @@ pub(crate) fn parse_argv_with(
     let (mut endpoint, mut pin, mut token_file, mut output_flag) = (None, None, None, None);
     // slice 2: the authorization verbs' own options
     let (mut code_flag, mut fingerprint, mut actions_flag, mut reason) = (None, None, None, None);
-    let mut if_match = None;
+    let (mut if_match, mut dev_flags) = (None, Vec::new());
     let mut it = argv.iter();
     let mut words = Vec::new();
     while let Some(&a) = it.next() {
@@ -230,6 +253,19 @@ pub(crate) fn parse_argv_with(
                     "--ca-file pins a node's MK: the console is pinned by --pin sha256:<anchor>"
                         .to_owned(),
                 );
+            }
+            // the `console dev` verbs' options, in the order given, in ONE list (`--card` belongs to both
+            // `dev sessions create` and `dev os-actions report`): each verb's parser takes its own and refuses the rest
+            _ if dev_sessions::FLAGS.contains(&a)
+                || dev_os_actions::FLAGS.contains(&a)
+                || dev_artifacts::FLAGS.contains(&a)
+                || dev_bundles::FLAGS.contains(&a)
+                || dev_core_bootstraps::FLAGS.contains(&a)
+                || dev_builds::FLAGS.contains(&a) =>
+            {
+                let v = it.next().filter(|v| !v.is_empty());
+                dev_flags.push((a, *v.ok_or_else(|| format!("{a} needs a value"))?));
+                continue;
             }
             _ if a.starts_with("--") => {
                 return Err(format!("{a} does not apply at console authority"));
@@ -254,8 +290,26 @@ pub(crate) fn parse_argv_with(
                 .map(|_| (*id).to_owned())
                 .map_err(|_| format!("{id} is not a node ID (nd_…)"))?,
         ),
+        ["console", "dev", "os-actions", rest @ ..] => {
+            ConsoleCommand::DevOsActions(dev_os_actions::parse(rest, &dev_flags)?)
+        }
+        ["console", "dev", "artifacts", rest @ ..] => {
+            ConsoleCommand::DevArtifacts(dev_artifacts::parse(rest, &dev_flags)?)
+        }
+        ["console", "dev", "bundles", rest @ ..] => {
+            ConsoleCommand::DevBundles(dev_bundles::parse(rest, &dev_flags)?)
+        }
+        ["console", "dev", "core-bootstraps", rest @ ..] => {
+            ConsoleCommand::DevCoreBootstraps(dev_core_bootstraps::parse(rest, &dev_flags)?)
+        }
+        ["console", "dev", "builds", rest @ ..] => {
+            ConsoleCommand::DevBuilds(dev_builds::parse(rest, &dev_flags)?)
+        }
         ["console", "groups", rest @ ..] => {
             ConsoleCommand::Groups(groups::parse(rest, if_match.take())?)
+        }
+        ["console", "dev", "sessions", rest @ ..] => {
+            ConsoleCommand::DevSessions(dev_sessions::parse(rest, &dev_flags)?)
         }
         ["console", "authorizations", "list"] => ConsoleCommand::AuthorizationsList {
             user_code: code_flag.map(user_code).transpose()?,
@@ -292,12 +346,33 @@ pub(crate) fn parse_argv_with(
                 "console authority serves `console devices list|show <node_id>`, `console authorizations list \
                  [--user-code <code>]`, `console authorizations approve <user_code> --fingerprint nvfp1:… \
                  [--actions <a,b>] [--reason <text>]` and `console authorizations deny <user_code> [--reason \
-                 <text>]`; node verbs need node authority"
+                 <text>]`, `console groups …`, `console dev sessions create|list|show|stop` and `console dev \
+                 os-actions report|list`, `console dev artifacts record|list|show`, `console dev bundles \
+                 create|list|show`, `console dev core-bootstraps record|list|show` and `console dev builds \
+                 request|list|show|cancel`; node verbs need node authority"
                     .to_owned(),
             );
         }
     };
     let approve = matches!(command, ConsoleCommand::AuthorizationsApprove { .. });
+    if let (Some((f, _)), false) = (
+        dev_flags.first(),
+        matches!(
+            command,
+            ConsoleCommand::DevSessions(_)
+                | ConsoleCommand::DevOsActions(_)
+                | ConsoleCommand::DevArtifacts(_)
+                | ConsoleCommand::DevBundles(_)
+                | ConsoleCommand::DevCoreBootstraps(_)
+                | ConsoleCommand::DevBuilds(_)
+        ),
+    ) {
+        return Err(format!(
+            "{f} belongs to `console dev sessions create`, `console dev os-actions report`, `console dev \
+             artifacts record`, `console dev bundles create`, `console dev core-bootstraps record` or `console dev \
+             builds request` only"
+        ));
+    }
     if if_match.is_some() {
         return Err("--if-match belongs to `console groups rename|delete` only".to_owned());
     }
@@ -504,7 +579,25 @@ pub(crate) fn run(
             format!("{DEVICE_AUTHORIZATIONS_PATH}?user_code={user_code}"),
             Some(Decision::Deny { reason }),
         ),
+        ConsoleCommand::DevOsActions(d) => {
+            return dev_os_actions::run(c, d, &host, token.as_deref(), out, err);
+        }
+        ConsoleCommand::DevArtifacts(d) => {
+            return dev_artifacts::run(c, d, &host, token.as_deref(), out, err);
+        }
+        ConsoleCommand::DevBundles(d) => {
+            return dev_bundles::run(c, d, &host, token.as_deref(), out, err);
+        }
+        ConsoleCommand::DevCoreBootstraps(d) => {
+            return dev_core_bootstraps::run(c, d, &host, token.as_deref(), out, err);
+        }
+        ConsoleCommand::DevBuilds(d) => {
+            return dev_builds::run(c, d, &host, token.as_deref(), out, err);
+        }
         ConsoleCommand::Groups(g) => return groups::run(c, g, &host, token.as_deref(), out, err),
+        ConsoleCommand::DevSessions(d) => {
+            return dev_sessions::run(c, d, &host, token.as_deref(), out, err);
+        }
     };
     let Ok(req) = get(&target) else {
         let _ = writeln!(err, "nv-stxctl: {host}: not a valid request");
@@ -592,6 +685,12 @@ pub(crate) fn run(
     }
 }
 
+mod dev_artifacts;
+mod dev_builds;
+mod dev_bundles;
+mod dev_core_bootstraps;
+mod dev_os_actions;
+mod dev_sessions;
 mod groups;
 
 #[cfg(test)]

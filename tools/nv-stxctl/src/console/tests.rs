@@ -865,4 +865,10 @@ fn deny_looks_up_the_user_code_then_denies_that_authorization() {
     let _ = std::fs::remove_dir_all(&f.d);
 }
 
+mod dev_artifacts;
+mod dev_builds;
+mod dev_bundles;
+mod dev_core_bootstraps;
+mod dev_os_actions;
+mod dev_sessions;
 mod groups;
