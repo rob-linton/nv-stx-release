@@ -27,11 +27,17 @@ fn artifact_runs_use_dist_outputs_in_user_space() {
             .filter(|a| a.name != "card-guard")
             .collect();
         assert_eq!(product.len(), 1, "{id}");
-        assert!(
-            product[0]
-                .local
-                .starts_with("target/dist/aarch64-unknown-linux-gnu/"),
-            "{id}: a dist output (stripped, debug split by build-id), not a plain cargo build"
+        // xtask dist_dir: the binary is `<dir>/<artifact>` inside its output directory (`examples/<name>/` for an
+        // example), beside its build record; the directory itself is not a readable artifact
+        let n = &product[0].name;
+        let want = if n == "nv-stx-agent" {
+            format!("target/dist/aarch64-unknown-linux-gnu/{n}/{n}")
+        } else {
+            format!("target/dist/aarch64-unknown-linux-gnu/examples/{n}/{n}")
+        };
+        assert_eq!(
+            product[0].local, want,
+            "{id}: the dist binary (stripped, debug split by build-id), not a plain cargo build or its directory"
         );
         assert!(!p.guard.uses_data_disk, "{id}: no data disk");
         let wl = p.guard.workload.join(" ");

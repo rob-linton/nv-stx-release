@@ -13,8 +13,9 @@
 //!   child exited 101, named the panic message and gave a load base and at least `MIN_FRAMES` frame addresses.
 //!   Otherwise it prints `"backtrace": "missing"` and exits 1.
 //!
-//! A stripped binary prints `<unknown>` for each frame; the addresses are what the off-card step resolves. Nothing is
-//! written to disk, and nothing else is run.
+//! `xtask dist` strips debug info only (`objcopy --strip-debug` keeps `.symtab`), so frames carry function names but no
+//! file and line; a fully stripped binary prints `<unknown>`. Either way the addresses are what the off-card step
+//! resolves through the build-id debug file. Nothing is written to disk, and nothing else is run.
 #![forbid(unsafe_code)]
 #![allow(clippy::print_stdout, clippy::print_stderr)] // a CLI tool (SEAM-01 §3.11)
 
