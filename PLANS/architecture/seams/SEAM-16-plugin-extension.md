@@ -860,11 +860,13 @@ Value fields [PROPOSED unless tagged; field lists ARCH as cited]:
   `ProfileUnavailable`, `RuntimeUnavailable`, `FeedGap` and `Restored` (INV-EXT-52's `Suspended(restored)`), a reason
   being present exactly when the state is `Suspended`. The mode codes are §3.9.1's modes in table order: `sync`,
   `streaming`, `async`, `job`, `best-effort`.
+- **Bucket scope only in v1** (XO ruling of 8 November 2026). A namespace-level binding is refused (SEAM-03 R22),
+  because the plan cache key, the W1 pin and G5 each carry the bucket's one generation.
 - **The bucket's `BindingSetGeneration`** (OD-EXT-18) is the R23 head row of its scope. That row is PluginBinding with
-  an all-zero `binding_id` and generation 0. A scope that has never been bound has no head row and generation 0. Every
+  an all-zero `binding_id` and generation 0. A PUT is guarded by OD-EXT-35's `BindingSetPin` in BucketRecord `0x03`,
+  which carries the same value, and never by the head key itself (XO ruling (b)). A scope that has never been bound has no head row and generation 0. Every
   binding change of the scope advances the row in the same transaction, from a locking read. The plan cache keys on
-  it, and a scope with bindings but no head row fails closed (INV-EXT-18). OD-EXT-35's
-  `BindingSetPin` in `BucketContext` carries the same value once it exists.
+  it, and a scope with bindings but no head row fails closed (INV-EXT-18).
 
 `TenantInstallation` (MKT §4 L136; ADMIN §5 L165; MKT §9 L350-L358): `install_id`, `generation`,
 `release_digest`, `allowed_hooks[]`, `capability_ceiling[]`, `allowed_execution_profiles[]`,

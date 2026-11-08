@@ -15,8 +15,8 @@ package nvstx.md.v1;
 message PluginBinding {
   bytes binding_id = 1;                // BindingId (0x0043), 16 non-zero bytes, equal to the key's
   uint64 generation = 2;               // BindingGeneration, >= 1, equal to the key's
-  bytes bucket_id = 3;                 // BucketId, 16 non-zero bytes, equal to the key's scope_id; absent exactly
-                                       // when the key's scope_id is all-zero (a namespace-level binding)
+  bytes bucket_id = 3;                 // BucketId, 16 non-zero bytes, equal to the key's scope_id; required in v1:
+                                       // a namespace-level binding (all-zero scope_id) is refused (R22)
   bytes installation_id = 4;           // InstallationId (0x0042), 16 non-zero bytes: the pinned tenant installation
   uint64 installation_generation = 5;  // >= 1
   bytes release_digest = 6;            // exactly 32 bytes: the pinned release (SEAM-19 artifact digest)
