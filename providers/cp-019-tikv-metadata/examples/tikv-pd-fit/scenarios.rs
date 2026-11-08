@@ -2591,6 +2591,12 @@ pub(crate) async fn run(
 ///   GC call answers OK or PD-newer, and the recorded SafePoint is that value.
 /// - DENY/ALLOW (reads, OD-MD-35): a snapshot pinned at a timestamp the safe point passed is `MD_SNAPSHOT_TOO_OLD`; a
 ///   fresh one reads.
+/// - CT-MD-66 real-TiKV half (records, never decides): a raw read below PD's GC safe point after TiKV's eager GC
+///   collected the history there (this test's TiKV runs `gc.enable-compaction-filter = false`), polled for at most
+///   40 s and printed as `s24 below-gc`. Pinned TiKV v8.5.8, first run 8 November 2026: absent with no error, 4.0 s
+///   after the GC call. TiKV is not a second guard: CP-019's `check_read_ts` and the hold bound below
+///   `min_mvcc_history` are the only ones. Harness health: before any GC the probe reads v1 at its timestamp and v2
+///   now; a later version at the old timestamp fails the scenario.
 /// - DENY (lost epoch): a second instance takes the coordinator lease after the first one's lapses; the first one's
 ///   advancement at its old epoch writes nothing (the SafePoint revision is unchanged).
 /// - DENY (expiry): the first broker's lease, left unrenewed past expiry + grace, is fenced by the new coordinator; its
@@ -2634,6 +2640,25 @@ async fn s24_mvcc_safe_point(raw: &TransactionClient, a: &MetadataScope) -> Resu
                 r.map(|x| x.map_err(|e| e.code()))
             ));
         }
+    }
+    // CT-MD-66 real-TiKV half: `v1` is visible only at `below_ts`, which the coming safe point passes (`v2` follows)
+    let below_key = b"\xFEnvstx-s24/below-gc".to_vec();
+    let raw_get = |ts: tikv_client::Timestamp| {
+        let k = below_key.clone();
+        async move {
+            raw.snapshot(ts, TransactionOptions::new_optimistic().read_only())
+                .get(k)
+                .await
+        }
+    };
+    raw_write(raw, below_key.clone(), Some(b"v1".to_vec())).await?;
+    let below_ts = raw.current_timestamp().await.map_err(|e| e.to_string())?;
+    raw_write(raw, below_key.clone(), Some(b"v2".to_vec())).await?;
+    // harness health: before any GC the probe reads v1 at below_ts and v2 now (else the probe proves nothing)
+    let now = raw.current_timestamp().await.map_err(|e| e.to_string())?;
+    match (raw_get(below_ts.clone()).await, raw_get(now).await) {
+        (Ok(Some(a)), Ok(Some(b))) if a == b"v1" && b == b"v2" => {}
+        r => return Err(format!("below-gc probe before GC: {r:?}")),
     }
     // the pinned timestamp the later read DENY uses (its snapshot dropped at once)
     let pinned = {
@@ -2727,6 +2752,48 @@ async fn s24_mvcc_safe_point(raw: &TransactionClient, a: &MetadataScope) -> Resu
         .await
         .map(|_| ())
         .map_err(code)?;
+    // CT-MD-66 real-TiKV half (SEAM-03 §3.7b "qualify in M0"): what TiKV itself answers for a read below its GC safe
+    // point once the history there is gone. PD's GC safe point is now sp2 > below_ts; the eager GC worker (the test's
+    // TiKV runs `gc.enable-compaction-filter = false`) polls PD and deletes v1. Poll the raw read at below_ts until it
+    // stops answering v1, at most 40 s, and record exactly what it answers. CP-019 itself refused that timestamp above
+    // (`MD_SNAPSHOT_TOO_OLD`, before any read): this records whether TiKV is a second guard or not.
+    if below_ts.version() >= sp2 {
+        return Err(format!(
+            "below_ts {} not below the safe point {sp2}",
+            below_ts.version()
+        ));
+    }
+    let probe_start = Instant::now();
+    let seen = loop {
+        match raw_get(below_ts.clone()).await {
+            Ok(Some(v)) if v == b"v1" && probe_start.elapsed() < Duration::from_secs(40) => {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            Ok(Some(v)) if v == b"v1" => {
+                break "v1 (history not yet collected after 40 s)".to_owned();
+            }
+            Ok(Some(v)) => {
+                // a later version at an older timestamp is wrong data, not an observation
+                return Err(format!(
+                    "below-gc probe: a read at below_ts answered another version {:?}",
+                    String::from_utf8_lossy(&v)
+                ));
+            }
+            Ok(None) => break "absent, no error (an empty answer)".to_owned(),
+            Err(e) => break format!("error: {e}"),
+        }
+    };
+    eprintln!(
+        "tikv-pd-fit: s24 below-gc: raw read at {} (safe point {sp2}) after {:.1} s answered {seen}",
+        below_ts.version(),
+        probe_start.elapsed().as_secs_f64()
+    );
+    // the fresh read still answers the current value
+    let now = raw.current_timestamp().await.map_err(|e| e.to_string())?;
+    match raw_get(now).await {
+        Ok(Some(v)) if v == b"v2" => {}
+        r => return Err(format!("below-gc probe, current value: {r:?}")),
+    }
     // DENY (lost epoch): let both leases lapse, a second instance takes the coordinator lease
     // TTL 6 s + grace 2 s past the last renewal and hold, with 1.5 s of margin
     tokio::time::sleep(Duration::from_millis(9_500)).await;
