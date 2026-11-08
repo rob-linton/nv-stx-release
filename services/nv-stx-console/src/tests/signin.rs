@@ -26,7 +26,7 @@ use crate::store::tests::{C1View, c1_view, scratch};
 use crate::{TLS_CERT_FILE, init, prepare};
 
 /// One request from loopback address `from` (127.0.0.0/8 is all loopback): the status and the body.
-async fn ask_from(
+pub(super) async fn ask_from(
     c: &tokio_rustls::TlsConnector,
     from: [u8; 4],
     addr: SocketAddr,
@@ -261,5 +261,169 @@ fn sign_in_is_audited_on_c1_once_with_ids_only() {
     ] {
         assert!(!contains(&journal, s.as_bytes()), "{s} in the journal");
     }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The XO's cap (#1254 review M1): an unauthenticated caller rotating through sources cannot grow the store without
+/// bound. DENY: N sources over the cap write at most `FOLD_KEYS + 1` refused sign-in records per kind per window (the
+/// rest fold into one overflow record, which carries their count into the next window); past the global ceiling only
+/// the overflow record per kind per window is written, still with its count, and one durable
+/// `tel.audit.refusal_ceiling_reached` marker, exactly once across a reopen. ALLOW: refused sign-ins still answer 401, and a legitimate
+/// sign-in still succeeds and writes `mgt.session.created`.
+#[test]
+fn rotating_sources_leave_the_store_bounded_and_a_sign_in_still_works() {
+    use std::sync::atomic::Ordering;
+
+    use crate::api::audit::{FOLD_KEYS, LoginRefusal};
+
+    let d = scratch("signin-cap");
+    init(&d, "root-admin", PASSWORD.as_bytes(), PasswordPolicy::FLOOR).unwrap();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let total = rt.block_on(async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (console, cfg) = prepare(&d, addr, None, PasswordPolicy::FLOOR).unwrap();
+        let held = std::sync::Arc::clone(&console);
+        let server = tokio::spawn(crate::api::serve(
+            listener,
+            tokio_rustls::TlsAcceptor::from(cfg),
+            console,
+        ));
+        let cert = std::fs::read(d.join(TLS_CERT_FILE)).unwrap();
+        let c = client(&cert, &[&rustls::version::TLS13]);
+        let count = |kind: &str| {
+            held.store()
+                .read(c1_view)
+                .unwrap()
+                .into_iter()
+                .filter(|x| x.kind == kind)
+                .count()
+        };
+        let cap = FOLD_KEYS + 1;
+        // the refusal path the route takes, from `n` sources of block `b` (each a fresh /32)
+        let rotate = |b: u8, n: u16, r: LoginRefusal| {
+            for i in 0..n {
+                let [hi, lo] = i.to_be_bytes();
+                held.login_refused(r, &[4, 10, b, hi, lo]);
+            }
+        };
+
+        // DENY: 500 sources in one window: 32 records of their own and one overflow record, per kind
+        rotate(1, 500, LoginRefusal::Failed);
+        rotate(2, 100, LoginRefusal::Throttled);
+        assert_eq!(count("mgt.session.login_failed"), cap);
+        assert_eq!(count("mgt.session.login_throttled"), cap);
+        // the next window: at most another `cap`, the overflow record carrying the 467 folded refusals
+        held.skew_ms.store(61_000, Ordering::SeqCst);
+        rotate(3, 500, LoginRefusal::Failed);
+        assert_eq!(count("mgt.session.login_failed"), 2 * cap);
+        let failed: Vec<_> = held
+            .store()
+            .read(c1_view)
+            .unwrap()
+            .into_iter()
+            .filter(|x| x.kind == "mgt.session.login_failed")
+            .collect();
+        assert!(
+            failed.iter().any(|x| refused(x).2 == 500 - 33),
+            "the overflow count is carried: {:?}",
+            failed.iter().map(|x| refused(x).2).collect::<Vec<_>>()
+        );
+        // the global ceiling (the XO's ruling on #1259): past it no per-source records, but each kind's one overflow
+        // record per window still comes with its folded count, and one durable marker says the ceiling tripped
+        let total = held.store().read(|e| e.refused_sign_ins).unwrap();
+        assert_eq!(total, 3 * cap as u64);
+        held.refusal_ceiling.store(total, Ordering::SeqCst);
+        let markers = || count("tel.audit.refusal_ceiling_reached");
+        let last = |kind: &str| {
+            let v: Vec<_> = held
+                .store()
+                .read(c1_view)
+                .unwrap()
+                .into_iter()
+                .filter(|x| x.kind == kind)
+                .collect();
+            refused(v.last().unwrap()).2
+        };
+        // window 3 (+122 s): each kind's overflow record carries the window-2 count (467 failed, 67 throttled)
+        held.skew_ms.store(122_000, Ordering::SeqCst);
+        rotate(6, 200, LoginRefusal::Failed);
+        rotate(6, 200, LoginRefusal::Throttled);
+        assert_eq!(held.store().read(|e| e.refused_sign_ins).unwrap(), total + 2);
+        assert_eq!((last("mgt.session.login_failed"), last("mgt.session.login_throttled")), (467, 67));
+        assert_eq!(markers(), 1);
+        let marker = held
+            .store()
+            .read(c1_view)
+            .unwrap()
+            .into_iter()
+            .find(|x| x.kind == "tel.audit.refusal_ceiling_reached")
+            .unwrap();
+        assert_eq!((marker.action, marker.principal.as_deref(), marker.denied.as_deref()), (8, None, None));
+        assert!(matches!(
+            marker.event.details.as_ref().and_then(|d| d.details.as_ref()),
+            Some(nv_stx_telemetry::audit::proto::audit_details::Details::TelAuditRefusalCeilingReached(c))
+                if c.ceiling == total
+        ));
+        // window 4: one overflow record per kind, carrying window 3's 199 folded refusals; no second marker
+        held.skew_ms.store(183_000, Ordering::SeqCst);
+        rotate(7, 200, LoginRefusal::Failed);
+        rotate(7, 200, LoginRefusal::Throttled);
+        assert_eq!(held.store().read(|e| e.refused_sign_ins).unwrap(), total + 4);
+        assert_eq!((last("mgt.session.login_failed"), last("mgt.session.login_throttled")), (199, 199));
+        assert_eq!(markers(), 1);
+
+        // ALLOW: a refused sign-in still answers as before, and the administrator still signs in, recorded
+        let (st, body) = ask(&c, addr, login("root-admin", "not it")).await.unwrap();
+        assert_eq!(
+            (st, code(&body).as_str()),
+            (401, "AUZ_LOGIN_FAILED"),
+            "{body}"
+        );
+        let (st, body) = ask(&c, addr, login("root-admin", PASSWORD)).await.unwrap();
+        assert_eq!(st, 201, "{body}");
+        assert_eq!(count("mgt.session.created"), 1);
+        server.abort();
+        total
+    });
+    // a reopen (a crash or restart past the marker): the measure and the marker are rebuilt from C1, the overflow
+    // records keep coming and no second marker is written
+    let (again, _) = prepare(
+        &d,
+        "127.0.0.1:9".parse().unwrap(),
+        None,
+        PasswordPolicy::FLOOR,
+    )
+    .unwrap();
+    assert_eq!(
+        again
+            .store()
+            .read(|e| (e.refused_sign_ins, e.refusal_ceiling_reached))
+            .unwrap(),
+        (total + 4, true)
+    );
+    again
+        .refusal_ceiling
+        .store(total, std::sync::atomic::Ordering::SeqCst);
+    for i in 0..50u8 {
+        again.login_refused(crate::api::audit::LoginRefusal::Failed, &[4, 10, 9, 0, i]);
+    }
+    let after = again.store().read(c1_view).unwrap();
+    assert_eq!(
+        after
+            .iter()
+            .filter(|x| x.kind == "tel.audit.refusal_ceiling_reached")
+            .count(),
+        1
+    );
+    assert_eq!(
+        again.store().read(|e| e.refused_sign_ins).unwrap(),
+        total + 5,
+        "one overflow record"
+    );
+    drop(again);
     let _ = std::fs::remove_dir_all(&d);
 }

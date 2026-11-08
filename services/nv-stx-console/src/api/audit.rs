@@ -10,7 +10,8 @@
 //! - **Target.** A console session (system scope, `console_session`, its `CredentialId`); an enrollment grant (system
 //!   scope, or the redeeming card's node when one is known, `enrollment_grant`, its ID); a registered card (its node's
 //!   scope, `registered_device`, the binding ID the console learned, empty when it never learned one).
-//! - **Action.** SEAM-17 audit codes: 8 `auth.sessions.create`, 9 `auth.sessions.delete_current`, 13
+//! - **Action.** SEAM-17 audit codes: 8 `auth.sessions.create`, 9 `auth.sessions.delete_current`, 19
+//!   `auth.sessions.expire` (actor system: the console itself), 13
 //!   `system.console_bindings.revoke`, 14 `system.console_bindings.delete`, 15 `console.enrollment_grants.create`, 16
 //!   `console.enrollment_grants.revoke`, 17 `console.enrollment_grants.redeem`.
 //! - **Event ID.** `AuditEventId` 0x00A3 from the OS CSPRNG through the kind's generate path (nv-stx's SEAM-01 grant
@@ -22,7 +23,8 @@ use std::collections::HashMap;
 
 use nv_stx_errors::{ErrorCode, auz, err, registry};
 use nv_stx_telemetry::audit::kinds::{
-    MGT_SESSION_CREATED, MGT_SESSION_LOGIN_FAILED, MGT_SESSION_LOGIN_THROTTLED,
+    MGT_CREDENTIAL_ROTATED, MGT_SESSION_CREATED, MGT_SESSION_EXPIRED, MGT_SESSION_LOGIN_FAILED,
+    MGT_SESSION_LOGIN_THROTTLED, MGT_SESSION_REVOKED, TEL_AUDIT_REFUSAL_CEILING_REACHED,
 };
 use nv_stx_telemetry::audit::proto::{
     self, AuditEvent, TelemetryScope, actor::Actor as ActorForm, audit_details::Details,
@@ -36,6 +38,14 @@ use crate::store::{C1Record, Enrollment, Rec};
 
 /// SEAM-17 audit code 8, `auth.sessions.create`: a console sign-in, issued or refused.
 pub(crate) const ACTION_SESSION_CREATE: u32 = 8;
+/// SEAM-17 audit code 9, `auth.sessions.delete_current`: a console sign-out.
+pub(crate) const ACTION_SESSION_DELETE_CURRENT: u32 = 9;
+/// SEAM-17 audit code 19, `auth.sessions.expire`: a session's idle or absolute deadline passed (nv-stx3's ruling).
+pub(crate) const ACTION_SESSION_EXPIRE: u32 = 19;
+/// SEAM-17 audit code 20, `me.login_credentials.change`: the caller's own password change (nv-stx3's ruling).
+pub(crate) const ACTION_LOGIN_CREDENTIALS_CHANGE: u32 = 20;
+/// SEAM-17 audit code 21, `system.registered_devices.desired_state.update` (nv-stx3's ruling, 8 November 2026).
+pub(crate) const ACTION_DESIRED_STATE_UPDATE: u32 = 21;
 /// SEAM-17 audit code 13, `system.console_bindings.revoke`.
 pub(crate) const ACTION_BINDINGS_REVOKE: u32 = 13;
 /// SEAM-17 audit code 14, `system.console_bindings.delete`.
@@ -48,8 +58,18 @@ pub(crate) const ACTION_GRANTS_REVOKE: u32 = 16;
 pub(crate) const ACTION_GRANTS_REDEEM: u32 = 17;
 /// SEAM-18 §3.7 refusal folding: one record per key per window ...
 pub(crate) const FOLD_WINDOW_MS: u64 = 60_000;
-/// ... and at most this many keys, then one overflow key.
-pub(crate) const FOLD_KEYS: usize = 1024;
+/// ... and at most this many source keys with records of their own, then one overflow key: per kind at most
+/// `FOLD_KEYS + 1` refused sign-in records per window, however many sources an unauthenticated caller rotates through
+/// (the XO's cap on #1254 review M1, 8 November 2026).
+pub(crate) const FOLD_KEYS: usize = 32;
+/// The global ceiling: once the store holds this many refused sign-in records (`mgt.session.login_failed` and
+/// `_login_throttled`), no more are written (each skipped one is logged with its count), so refusals cannot grow the
+/// store past it. Sign-in answers, the throttle and every other record are unaffected.
+///
+/// Past it (the XO's ruling on #1259): no per-source records, but each kind's one overflow record per window is still
+/// written with the folded count, so at most two records a minute and the audit never goes blind; the first time it
+/// trips, one durable `tel.audit.refusal_ceiling_reached` record says so.
+pub(crate) const REFUSAL_CEILING: u64 = 10_000;
 /// The source's `service`.
 const SERVICE: &str = "console";
 /// The administrator's realm name in the actor.
@@ -65,6 +85,8 @@ pub(crate) enum Who {
     },
     /// Nothing verified.
     Anonymous,
+    /// The console itself (a session's expiry).
+    System,
 }
 
 /// What the event concerns.
@@ -84,6 +106,8 @@ pub(crate) enum What {
     },
     /// The console itself (a refused sign-in names no account).
     Console,
+    /// A console administrator's password credential (its `CredentialId`).
+    Credential([u8; 16]),
 }
 
 /// One event to record.
@@ -135,6 +159,9 @@ pub(crate) fn event(
             ..Default::default()
         }),
         Who::Anonymous => ActorForm::Anonymous(proto::AnonymousActor {}),
+        Who::System => ActorForm::System(proto::SystemActor {
+            service: SERVICE.into(),
+        }),
     };
     let target = match d.what {
         What::Session(s) => proto::AuditTarget {
@@ -151,6 +178,11 @@ pub(crate) fn event(
             scope: Some(node_scope(node)),
             resource_kind: "registered_device".into(),
             resource_id: binding.map(|b| b.to_vec()).unwrap_or_default(),
+        },
+        What::Credential(c) => proto::AuditTarget {
+            scope: Some(system()),
+            resource_kind: "console_credential".into(),
+            resource_id: c.to_vec(),
         },
         What::Console => proto::AuditTarget {
             scope: Some(system()),
@@ -212,17 +244,36 @@ pub(crate) fn record(
     now_ms: u64,
     d: &Draft,
 ) -> Result<Rec, ErrorCode> {
-    let event_id = draw_event_id().ok_or(err::ERR_INTERNAL)?;
+    records(e, console_id, now_ms, std::slice::from_ref(d))?
+        .pop()
+        .ok_or(err::ERR_INTERNAL)
+}
+
+/// The C1 records of `drafts` for one batch, chained after `e`'s last record and to each other (each a fresh event ID).
+/// `ERR_INTERNAL` when any draw or encode fails: the caller writes none of them.
+pub(crate) fn records(
+    e: &Enrollment,
+    console_id: [u8; 16],
+    now_ms: u64,
+    drafts: &[Draft],
+) -> Result<Vec<Rec>, ErrorCode> {
     let occurred =
         i64::try_from(now_ms.saturating_mul(1_000_000)).map_err(|_| err::ERR_INTERNAL)?;
-    let ev = event(event_id, console_id, occurred.max(1), d).ok_or(err::ERR_INTERNAL)?;
-    let bytes = encode(&ev).map_err(|_| err::ERR_INTERNAL)?;
-    let (index, prev) = e.c1_next();
-    Ok(Rec::C1(C1Record {
-        index,
-        prev,
-        event: bytes,
-    }))
+    let (mut index, mut prev) = e.c1_next();
+    let mut out = Vec::with_capacity(drafts.len());
+    for d in drafts {
+        let event_id = draw_event_id().ok_or(err::ERR_INTERNAL)?;
+        let ev = event(event_id, console_id, occurred.max(1), d).ok_or(err::ERR_INTERNAL)?;
+        let r = C1Record {
+            index,
+            prev,
+            event: encode(&ev).map_err(|_| err::ERR_INTERNAL)?,
+        };
+        prev = r.digest();
+        index = index.checked_add(1).ok_or(err::ERR_INTERNAL)?;
+        out.push(Rec::C1(r));
+    }
+    Ok(out)
 }
 
 /// The `mgt.session.created` draft of console session `session` issued to `principal` (action 8).
@@ -240,6 +291,62 @@ pub(crate) fn session_created(principal: [u8; 16], session: [u8; 16]) -> Draft {
     }
 }
 
+/// The `mgt.session.revoked` draft of `principal`'s sign-out of its console session `session` (action 9).
+pub(crate) fn session_revoked(principal: [u8; 16], session: [u8; 16]) -> Draft {
+    Draft {
+        kind: MGT_SESSION_REVOKED,
+        action: ACTION_SESSION_DELETE_CURRENT,
+        ..session_created(principal, session)
+    }
+}
+
+/// The `mgt.credential.rotated` draft of `principal`'s own password change in `session` of its credential `credential`
+/// (action 20; never the password, its hash or the PHC string: no details).
+pub(crate) fn credential_rotated(
+    principal: [u8; 16],
+    session: [u8; 16],
+    credential: [u8; 16],
+) -> Draft {
+    Draft {
+        kind: MGT_CREDENTIAL_ROTATED,
+        action: ACTION_LOGIN_CREDENTIALS_CHANGE,
+        who: Who::Admin {
+            principal,
+            session: Some(session),
+        },
+        what: What::Credential(credential),
+        refused: None,
+        details: None,
+    }
+}
+
+/// The `mgt.session.expired` draft of console session `session`: by the console itself (actor system), action 19.
+pub(crate) fn session_expired(session: [u8; 16]) -> Draft {
+    Draft {
+        kind: MGT_SESSION_EXPIRED,
+        action: ACTION_SESSION_EXPIRE,
+        who: Who::System,
+        what: What::Session(session),
+        refused: None,
+        details: None,
+    }
+}
+
+/// The `tel.audit.refusal_ceiling_reached` draft of `ceiling`: by the console itself, on the sign-in operation (action
+/// 8), details the ceiling in force (nv-stx3's ruling).
+pub(crate) fn refusal_ceiling_reached(ceiling: u64) -> Draft {
+    Draft {
+        kind: TEL_AUDIT_REFUSAL_CEILING_REACHED,
+        action: ACTION_SESSION_CREATE,
+        who: Who::System,
+        what: What::Console,
+        refused: None,
+        details: Some(Details::TelAuditRefusalCeilingReached(
+            proto::TelAuditRefusalCeilingReached { ceiling },
+        )),
+    }
+}
+
 /// Why a sign-in was refused: the kind it records.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LoginRefusal {
@@ -249,14 +356,48 @@ pub(crate) enum LoginRefusal {
     Throttled,
 }
 
-/// The refused sign-in draft `r` from `source_key`, carrying `suppressed` folded refusals: actor anonymous, target the
-/// console (system scope), action 8, denied with the code, details `MgtLoginRefused` with origin `http_console`.
-/// Never the login name, the secret or whether the account exists: nothing here depends on them.
-pub(crate) fn login_refused(r: LoginRefusal, source_key: &[u8], suppressed: u32) -> Draft {
+/// Which password verification was refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Verifying {
+    /// A sign-in (`POST /v1/auth/sessions`, action 8): nothing verified, so the actor is anonymous.
+    SignIn,
+    /// The current password of an own password change (`POST /v1/me/login-credentials`, action 20; C1c follow-up,
+    /// the XO's order of 8 November 2026): a credential-guessing signal from a live session, which is the actor.
+    CredentialChange {
+        principal: [u8; 16],
+        session: [u8; 16],
+    },
+}
+
+/// The refused verification draft `r` of `what` from `source_key`, carrying `suppressed` folded refusals: the
+/// `mgt.session.login_failed` / `_login_throttled` kinds (the check is a login verification through the same throttle),
+/// target the console (system scope), denied with the code, details `MgtLoginRefused` naming the operation, origin
+/// `http_console`. Never the login name or a secret.
+pub(crate) fn refused(
+    r: LoginRefusal,
+    what: Verifying,
+    source_key: &[u8],
+    suppressed: u32,
+) -> Draft {
+    let (operation, action, who) = match what {
+        Verifying::SignIn => (
+            "auth.sessions.create",
+            ACTION_SESSION_CREATE,
+            Who::Anonymous,
+        ),
+        Verifying::CredentialChange { principal, session } => (
+            "me.login_credentials.change",
+            ACTION_LOGIN_CREDENTIALS_CHANGE,
+            Who::Admin {
+                principal,
+                session: Some(session),
+            },
+        ),
+    };
     let m = proto::MgtLoginRefused {
         common: Some(proto::MgtCommon {
             origin: proto::MgtOrigin::HttpConsole as i32,
-            operation_name: "auth.sessions.create".into(),
+            operation_name: operation.into(),
             route_registry_version: 1,
             accepted_async: false,
         }),
@@ -277,8 +418,8 @@ pub(crate) fn login_refused(r: LoginRefusal, source_key: &[u8], suppressed: u32)
     };
     Draft {
         kind,
-        action: ACTION_SESSION_CREATE,
-        who: Who::Anonymous,
+        action,
+        who,
         what: What::Console,
         refused: Some(code),
         details: Some(details),
@@ -302,29 +443,48 @@ pub(crate) struct RefusalFold {
 }
 
 impl RefusalFold {
-    /// Notes a refusal from `source` at `now_ms` (monotonic): `Some(suppressed)` when it opens a window, so a record is
-    /// written carrying the earlier window's folded count; `None` when it folds into the open window.
-    pub(crate) fn note(&mut self, source: &[u8], now_ms: u64) -> Option<u32> {
+    /// Notes a refusal from `source` at `now_ms` (monotonic): `Some((suppressed, overflow))` when it opens a window, so
+    /// a record is written carrying the earlier window's folded count (`overflow` when that window is the overflow
+    /// key's); `None` when it folds into the open window. `overflow_only` (past the ceiling) folds every source into
+    /// the overflow key.
+    pub(crate) fn note(
+        &mut self,
+        source: &[u8],
+        now_ms: u64,
+        overflow_only: bool,
+    ) -> Option<(u32, bool)> {
+        let fresh = Window {
+            start_ms: now_ms,
+            folded: 0,
+        };
+        if overflow_only {
+            let Some(w) = self.spill.as_mut() else {
+                self.spill = Some(fresh);
+                return Some((0, true));
+            };
+            return Self::open_or_fold(w, fresh, now_ms).map(|s| (s, true));
+        }
         if !self.keys.contains_key(source) && self.keys.len() >= FOLD_KEYS {
             // a closed window with nothing folded holds nothing to lose: its place is free
             self.keys
                 .retain(|_, w| w.folded > 0 || now_ms.saturating_sub(w.start_ms) < FOLD_WINDOW_MS);
         }
-        let fresh = Window {
-            start_ms: now_ms,
-            folded: 0,
-        };
-        let w = if let Some(w) = self.keys.get_mut(source) {
-            w
+        let (w, overflow) = if let Some(w) = self.keys.get_mut(source) {
+            (w, false)
         } else if self.keys.len() < FOLD_KEYS {
             self.keys.insert(source.to_vec(), fresh);
-            return Some(0);
+            return Some((0, false));
         } else if let Some(w) = self.spill.as_mut() {
-            w
+            (w, true)
         } else {
             self.spill = Some(fresh);
-            return Some(0);
+            return Some((0, true));
         };
+        Self::open_or_fold(w, fresh, now_ms).map(|s| (s, overflow))
+    }
+
+    /// `w` at `now_ms`: a closed window reopens (its folded count returned), an open one folds this refusal.
+    fn open_or_fold(w: &mut Window, fresh: Window, now_ms: u64) -> Option<u32> {
         if now_ms.saturating_sub(w.start_ms) >= FOLD_WINDOW_MS {
             let suppressed = w.folded;
             *w = fresh;
@@ -335,9 +495,15 @@ impl RefusalFold {
         }
     }
 
-    /// A record that opened `source`'s window was not written: its count (and itself) carry into the next record.
-    pub(crate) fn unwritten(&mut self, source: &[u8], suppressed: u32) {
-        if let Some(w) = self.keys.get_mut(source).or(self.spill.as_mut()) {
+    /// A record that opened `source`'s window (the overflow key's when `overflow`) was not written: its count (and
+    /// itself) carry into the next record.
+    pub(crate) fn unwritten(&mut self, source: &[u8], suppressed: u32, overflow: bool) {
+        let w = if overflow {
+            self.spill.as_mut()
+        } else {
+            self.keys.get_mut(source)
+        };
+        if let Some(w) = w {
             w.folded = w.folded.saturating_add(suppressed).saturating_add(1);
         }
     }

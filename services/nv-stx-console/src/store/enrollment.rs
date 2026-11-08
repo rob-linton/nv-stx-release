@@ -148,6 +148,49 @@ pub(crate) struct RegisteredDevice {
     /// SEAM-23 owner ruling R-C3-2): at most one. Absent from the JSON while none is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) pending_delegation: Option<PendingDelegation>,
+    /// The administrator's desired state for the card (WP-D1-01 T5; SEAM-23 §3.15.2): absent until the first
+    /// `PUT …/desired-state`, and left out of the JSON while absent, so older records encode unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) desired: Option<Box<DesiredState>>,
+}
+
+/// A registered card's desired state (SEAM-23 §3.15.2; OD-CON-10 default: the node-authority items only) at its own
+/// `DesiredStateRevision` (at least 1). It is the console's record of intent: nothing in it executes by itself, and
+/// every change still reaches the card as an ordinary authorized node operation (§3.12).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DesiredState {
+    pub(crate) revision: u64,
+    /// `core`: the core artifact, `sha256:…`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) core: Option<String>,
+    /// `staged`: artifacts to keep staged, `sha256:…`, sorted, without repeats.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) staged: Vec<String>,
+    /// `installations`: system-scope plugin installations, one per `package_id`, sorted by it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) installations: Vec<DesiredInstallation>,
+    /// `node_config`: the node configuration document to apply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) node_config: Option<DesiredNodeConfig>,
+}
+
+/// One §3.15.2 `installations` entry (`config`, a `ConfigDocRef`, is not accepted until that type is defined).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DesiredInstallation {
+    pub(crate) package_id: String,
+    pub(crate) artifact_digest: String,
+    /// `enabled`, `disabled` or `absent`.
+    pub(crate) desired_state: String,
+}
+
+/// The §3.15.2 `node_config` item.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DesiredNodeConfig {
+    pub(crate) document_digest: String,
+    pub(crate) revision: u64,
 }
 
 /// A delegation change awaiting the card's answer (R-C3-2, R-C3-3): the approved groups (names, in `ActionGroup`
@@ -624,6 +667,36 @@ pub(crate) struct CacheEntry {
     pub(crate) last_used_at_unix_ms: u64,
 }
 
+/// What the state keeps of an encoded C1 event: the console session it records the expiry of (`mgt.session.expired`),
+/// or whether it is a refused sign-in record (`mgt.session.login_failed` or `_login_throttled`).
+enum C1Fact {
+    Expired([u8; 16]),
+    RefusedSignIn,
+    CeilingReached,
+    Other,
+}
+
+fn c1_fact(event: &[u8]) -> C1Fact {
+    use nv_stx_telemetry::audit::kinds::{
+        MGT_SESSION_EXPIRED, MGT_SESSION_LOGIN_FAILED, MGT_SESSION_LOGIN_THROTTLED,
+        TEL_AUDIT_REFUSAL_CEILING_REACHED,
+    };
+    let Ok(d) = nv_stx_telemetry::audit::decode(event) else {
+        return C1Fact::Other;
+    };
+    let ev = d.event();
+    match ev.kind_code {
+        MGT_SESSION_EXPIRED => ev
+            .target
+            .as_ref()
+            .and_then(|t| <[u8; 16]>::try_from(t.resource_id.as_slice()).ok())
+            .map_or(C1Fact::Other, C1Fact::Expired),
+        MGT_SESSION_LOGIN_FAILED | MGT_SESSION_LOGIN_THROTTLED => C1Fact::RefusedSignIn,
+        TEL_AUDIT_REFUSAL_CEILING_REACHED => C1Fact::CeilingReached,
+        _ => C1Fact::Other,
+    }
+}
+
 /// The enrollment and session state the journal replays to.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Enrollment {
@@ -641,6 +714,14 @@ pub(crate) struct Enrollment {
     pub(crate) cache: Vec<CacheEntry>,
     /// The C1 audit records, in index order.
     pub(crate) c1: Vec<C1Record>,
+    /// The console sessions (`CredentialId` bytes) a C1 `mgt.session.expired` record already names, rebuilt from C1 at
+    /// open: an expiry is written once per session even across a crash between its record and the in-memory mark
+    /// (nv-stx3's C1b condition, 8 November 2026).
+    pub(crate) expired_sessions: std::collections::BTreeSet<[u8; 16]>,
+    /// How many refused sign-in records C1 holds (counted at open and as written): the ceiling's measure.
+    pub(crate) refused_sign_ins: u64,
+    /// Whether C1 holds the `tel.audit.refusal_ceiling_reached` marker (written once).
+    pub(crate) refusal_ceiling_reached: bool,
 }
 
 impl Enrollment {
@@ -746,7 +827,19 @@ impl Enrollment {
                     self.cache.push(x);
                 }
             }
-            Rec::C1(x) => self.c1.push(x),
+            Rec::C1(x) => {
+                match c1_fact(&x.event) {
+                    C1Fact::Expired(s) => {
+                        self.expired_sessions.insert(s);
+                    }
+                    C1Fact::RefusedSignIn => {
+                        self.refused_sign_ins = self.refused_sign_ins.saturating_add(1);
+                    }
+                    C1Fact::CeilingReached => self.refusal_ceiling_reached = true,
+                    C1Fact::Other => {}
+                }
+                self.c1.push(x);
+            }
             // insert only: a record, once written, is never replaced
             Rec::CoreBootstrap(x) => {
                 if !self

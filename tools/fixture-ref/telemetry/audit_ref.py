@@ -507,6 +507,8 @@ def validate_member(name, m):
         h = m.get("policy_sha256", "")
         need(len(h) == 64 and all(c in "0123456789abcdef" for c in h), "details.policy_sha256")
         need(m.get("policy_class", "") in ("production", "pre-release", "fixture"), "details.policy_class")
+    elif name == "tel_audit_refusal_ceiling_reached":
+        need(m.get("ceiling", 0) >= 1, "details.ceiling")
     elif name == "tel_audit_reserve_tier_changed":
         f, t = m.get("from_tier", 0), m.get("to_tier", 0)
         need(f in (1, 2, 3, 4) and t in (1, 2, 3, 4) and f != t, "details.tier")
@@ -547,6 +549,9 @@ def validate_member(name, m):
         need(id16(m.get("claim_id", b"")), "details.claim_id")
         need(m.get("binding_generation", 0) >= 1, "details.binding_generation")
         need(m.get("cause", 0) in range(1, 9), "details.cause")
+    elif name == "con_desired_state_updated":
+        need(m.get("to_revision", 0) >= 1 and m.get("to_revision", 0) > m.get("from_revision", 0),
+             "details.to_revision")
     elif name == "con_delegation_updated":
         def grp(g):
             return len(g) <= 8 and all(1 <= c <= 8 for c in g) and all(a < b for a, b in zip(g, g[1:]))
@@ -661,6 +666,10 @@ K_CORE_ENABLED = 0x000A0001  # WP-D0-11 (d): dep.core.enabled, the first enable'
 # audit_code, XO ruling (a))
 PACKAGE_UPLOAD = 4
 K_SESSION_CREATED, K_SESSION_REVOKED = 0x00070004, 0x00070005  # WP-D0-11: SEAM-14 §3.21 mgt.session.*
+K_CEILING = 0x000C0002  # #1259: tel.audit.refusal_ceiling_reached (nv-stx3's ruling)
+K_CREDENTIAL_ROTATED = 0x0007000B  # C1c: mgt.credential.rotated (nv-stx7's ruling, nv-stx3's code)
+K_SESSION_EXPIRED = 0x0007000A  # C1b: a session's idle or absolute deadline passed (nv-stx3's ruling Q4)
+SESSION_EXPIRE = 19  # SEAM-17 action auth.sessions.expire
 K_LOGIN_FAILED, K_LOGIN_THROTTLED = 0x00070006, 0x00070007  # WP-D0-11: refused logins, folded per source
 # S1.6 S6-R25: PUT /v1/system/trust's J1 record, action 11 = system.trust.update (SEAM-17 MGT audit_code)
 K_TRUST_UPDATED, SYSTEM_TRUST_UPDATE = 0x00070008, 11
@@ -689,6 +698,8 @@ CON_CONSOLE = bytes.fromhex("400000000000000000000000000000c0")
 # console's own C1 records: the console (LiveSource.console_id) as the producer, system stream scope, no details
 CONSOLE_BINDINGS_UPDATE_DELEGATION = 18
 K_CON_REVOKED, K_CON_ADMIN_REMOVED = 0x000B0005, 0x000B0006
+K_DESIRED_STATE_UPDATED = 0x000B000B  # WP-D1-01 T5: con.desired_state.updated (nv-stx3's ruling)
+DESIRED_STATE_UPDATE = 21  # SEAM-17 system.registered_devices.desired_state.update
 K_GRANT_CREATED, K_GRANT_REVOKED, K_GRANT_CONSUMED, K_GRANT_MISMATCH = 0x000B0007, 0x000B0008, 0x000B0009, 0x000B000A
 BINDINGS_REVOKE, BINDINGS_DELETE = 13, 14
 GRANTS_CREATE, GRANTS_REVOKE, GRANTS_REDEEM = 15, 16, 17
@@ -697,6 +708,7 @@ CONSOLE_SOURCE = {"live": {"console_id": CON_CONSOLE, "service": "console"}}
 C1_STREAM = {"scope": dict(SYSTEM_SCOPE), "stream_kind": 7}
 GRANT = bytes.fromhex("65670000000000000000000000000012")
 CONSOLE_SESSION = bytes.fromhex("63720000000000000000000000000013")
+CON_CREDENTIAL = bytes.fromhex("63720000000000000000000000000014")  # C1c: the console administrator's password credential
 
 
 def eid(n):
@@ -838,6 +850,11 @@ def goldens():
                   actor={"principal": {"principal_id": PRINCIPAL, "realm": "local", "session_id": SESSION}},
                   target={"scope": dict(NODE_SCOPE), "resource_kind": "node_session", "resource_id": SESSION})
         g[name] = ev
+    # C1b: a node session's expiry, by the agent itself (actor system, action 19 auth.sessions.expire)
+    ev = base(55, K_SESSION_EXPIRED)
+    ev.update(source=agent, actor={"system": {"service": "agent"}}, action=SESSION_EXPIRE, request_id=b"",
+              claim_class=3, target={"scope": dict(NODE_SCOPE), "resource_kind": "node_session", "resource_id": SESSION})
+    g["kind-mgt-session-expired"] = ev
     # development mode: the transitions by node-root (its SO_PEERCRED uid, gid and pid), the node as the target
     # (`node_mode`), RuntimeObserved, no details member. enable is stamped development at the new epoch, signature
     # policy bypassed; disable is stamped production (enforced from that record on)
@@ -965,6 +982,27 @@ def goldens():
     ev.update(stream=dict(C1_STREAM), source=_copy(CONSOLE_SOURCE), actor=admin, action=8, request_id=b"",
               claim_class=3, target=session_target)
     g["console-mgt-session-created"] = ev
+    # C1b: ... its logout (action 9) and its expiry (by the console itself: actor system, action 19 auth.sessions.expire)
+    ev = base(53, K_SESSION_REVOKED)
+    ev.update(stream=dict(C1_STREAM), source=_copy(CONSOLE_SOURCE), actor=_copy(admin), action=9, request_id=b"",
+              claim_class=3, target=dict(session_target))
+    g["console-mgt-session-revoked"] = ev
+    ev = base(54, K_SESSION_EXPIRED)
+    ev.update(stream=dict(C1_STREAM), source=_copy(CONSOLE_SOURCE), actor={"system": {"service": "console"}},
+              action=SESSION_EXPIRE, request_id=b"", claim_class=3, target=dict(session_target))
+    g["console-mgt-session-expired"] = ev
+    # C1c: the administrator's own password change (action 20 me.login_credentials.change), its credential the target
+    ev = base(57, K_CREDENTIAL_ROTATED)
+    ev.update(stream=dict(C1_STREAM), source=_copy(CONSOLE_SOURCE), actor=_copy(admin), action=20, request_id=b"",
+              claim_class=3,
+              target={"scope": dict(SYSTEM_SCOPE), "resource_kind": "console_credential", "resource_id": CON_CREDENTIAL})
+    g["kind-mgt-credential-rotated"] = ev
+    # #1259: the console's refused sign-in ceiling tripped, once (actor system, action 8 the capped operation)
+    ev = base(56, K_CEILING)
+    ev.update(stream=dict(C1_STREAM), source=_copy(CONSOLE_SOURCE), actor={"system": {"service": "console"}},
+              action=8, request_id=b"", claim_class=3, target={"scope": dict(SYSTEM_SCOPE)},
+              details={"tel_audit_refusal_ceiling_reached": {"ceiling": 10000}})
+    g["kind-tel-audit-refusal-ceiling-reached"] = ev
     # ... and a refused one, folded per source and realm, its origin the console's own console.api
     ev = base(48, K_LOGIN_FAILED)
     ev.update(stream=dict(C1_STREAM), source=_copy(CONSOLE_SOURCE), actor={"anonymous": {}}, action=8,
@@ -981,6 +1019,13 @@ def goldens():
                   request_id=b"", claim_class=3,
                   target={"scope": dict(NODE_SCOPE), "resource_kind": "registered_device", "resource_id": CON_BINDING})
         g[name] = ev
+    # ... its desired state replaced (action 21): revision 1 by revision 2
+    ev = base(58, K_DESIRED_STATE_UPDATED)
+    ev.update(stream=dict(C1_STREAM), source=_copy(CONSOLE_SOURCE), actor=_copy(admin), action=DESIRED_STATE_UPDATE,
+              request_id=b"", claim_class=3,
+              target={"scope": dict(NODE_SCOPE), "resource_kind": "registered_device", "resource_id": CON_BINDING},
+              details={"con_desired_state_updated": {"from_revision": 1, "to_revision": 2}})
+    g["kind-con-desired-state-updated"] = ev
     # ... and on its enrollment grants: created and revoked by the administrator, consumed or refused at a card's
     # redeem (anonymous: the card is not authenticated to the console there; never the presented user_code)
     for n, kind, name, action, actor, outcome in (
@@ -1115,6 +1160,10 @@ def refusals(g):
     mutate("refuse-console-kind-on-j1", "kind-con-binding-revoked", "Invalid(stream.stream_kind)",
            lambda e: e.update(stream={"scope": dict(SYSTEM_SCOPE), "stream_kind": 4},
                               source={"live": {"node_id": NODE, "service": "agent"}}))
+    mutate("refuse-desired-state-revision-not-greater", "kind-con-desired-state-updated", "Invalid(details.to_revision)",
+           lambda e: e["details"]["con_desired_state_updated"].update(to_revision=1))
+    mutate("refuse-refusal-ceiling-zero", "kind-tel-audit-refusal-ceiling-reached", "Invalid(details.ceiling)",
+           lambda e: e["details"]["tel_audit_refusal_ceiling_reached"].update(ceiling=0))
     mutate("refuse-c1-source-node-id", "console-mgt-session-created", "Invalid(source)",
            lambda e: e["source"]["live"].update(node_id=NODE, console_id=b""))
     mutate("refuse-c1-source-both-ids", "console-mgt-session-created", "Invalid(source)",
