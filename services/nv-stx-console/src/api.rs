@@ -545,6 +545,7 @@ async fn route<S: AsyncRead + Unpin>(
         .and_then(|r| r.strip_suffix(dev::STOP_SUFFIX))
         .filter(|n| !n.is_empty() && !n.contains('/'));
     let dev_build = dev::build_path(&head.target);
+    let dev_run = dev::run_path(&head.target);
     let dev_artifact = dev::artifact_path(&head.target);
     let dev_bundle = dev::bundle_path(&head.target);
     let dev_core_bootstrap = dev::core_bootstrap_path(&head.target);
@@ -738,6 +739,18 @@ async fn route<S: AsyncRead + Unpin>(
             }
             ("GET", Some(dev::BuildPath::Collection(ds))) => dev::builds(ds, console),
             ("GET", Some(dev::BuildPath::Item(ds, n))) => dev::build(ds, n, console),
+            _ => Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None),
+        },
+        // the D/runs routes (SEAM-17 §3.18.5; WP-D1-09)
+        (method, _) if dev_run.is_some() => match (method, dev_run) {
+            ("POST", Some(dev::RunPath::Collection(ds))) => {
+                dev::submit_run(ds, &body, &session, console).await
+            }
+            ("POST", Some(dev::RunPath::Cancel(ds, n))) => {
+                dev::cancel_run(ds, n, &session, console).await
+            }
+            ("GET", Some(dev::RunPath::Collection(ds))) => dev::runs(ds, console),
+            ("GET", Some(dev::RunPath::Item(ds, n))) => dev::run(ds, n, console),
             _ => Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None),
         },
         ("POST", _) if dev_os_actions.is_some() => {
