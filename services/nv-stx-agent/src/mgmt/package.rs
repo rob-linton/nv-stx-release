@@ -2402,7 +2402,7 @@ impl PackageHost {
         } else {
             true
         };
-        // SEAM-19 owner ruling Q1 (8 November 2026): the verified manifest bytes beside the tree, for the core updater
+        // the SEAM-19 owner ruling Q1 (8 November 2026): the verified manifest bytes beside the tree, for the core updater
         // and the debug-tool installer to re-check against the digest
         if staged_manifest::write(&self.staged, &v.artifact_digest, &v.manifest_bytes, id).is_err()
         {
