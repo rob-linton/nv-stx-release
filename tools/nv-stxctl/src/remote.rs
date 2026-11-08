@@ -50,7 +50,7 @@
 //!   failure after the request was built (a non-2xx answer, a lost answer at 12, no connection at 13) ends with one
 //!   stderr line naming the key and the replay command; a success prints nothing more, so stdout stays the body.
 
-mod idem;
+pub(crate) mod idem;
 mod upload;
 
 use std::io::{self, Read, Write};
