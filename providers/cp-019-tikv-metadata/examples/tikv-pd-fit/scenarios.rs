@@ -64,8 +64,8 @@ use std::time::{Duration, Instant};
 use nv_stx_cp_019_tikv_metadata::authority::TikvAuthority;
 use nv_stx_errors::{Deadline, ErrorCode, err, md};
 use nv_stx_metadata::authority::{
-    CommitOutcome, Guard, GuardedTxn, ManifestPageKey, MdError, MetadataAuthority, MetadataScope,
-    ObjectHeadKey, ObjectSelector, ObjectVersionKey, PublicationMarkerKey, Record,
+    CommitOutcome, Guard, GuardedTxn, ManifestPageKey, MarkerPut, MdError, MetadataAuthority,
+    MetadataScope, ObjectHeadKey, ObjectSelector, ObjectVersionKey, PublicationMarkerKey, Record,
     RecordDirectoryKey, RecordKey, TestScopeParts, TxnOptions, Versioned, WriterLockKey,
 };
 use nv_stx_metadata::families::validate_key;
@@ -251,7 +251,7 @@ fn head(g: &InternalGenerationId, seq: u64, revision: u64, commit: &[u8; 16]) ->
     }
 }
 
-fn marker(
+fn marker_body(
     commit: &[u8; 16],
     bucket: BucketId,
     k: &str,
@@ -265,6 +265,39 @@ fn marker(
         generation: g.as_bytes().to_vec(),
         expires_after_ns: 1,
     }
+}
+
+/// The `Committed` marker of an object publication, placed in its object's group (D37 K1).
+fn marker(
+    commit: &[u8; 16],
+    bucket: BucketId,
+    k: &str,
+    g: &InternalGenerationId,
+) -> Result<MarkerPut, MdError> {
+    MarkerPut::object(marker_body(commit, bucket, k, g))
+}
+
+/// [`marker`] for a scenario step (its error as the step's text).
+fn marker_s(
+    commit: &[u8; 16],
+    bucket: BucketId,
+    k: &str,
+    g: &InternalGenerationId,
+) -> Result<MarkerPut, String> {
+    marker(commit, bucket, k, g).map_err(|e| format!("marker: {:?}", e.code()))
+}
+
+/// The object marker key of `commit` for `k` (D37 K1: in the object's group).
+fn marker_key(
+    bucket: BucketId,
+    k: &str,
+    commit: &[u8; 16],
+) -> Result<PublicationMarkerKey, String> {
+    Ok(PublicationMarkerKey::Object {
+        bucket,
+        key: key(k)?,
+        commit: ids(CommitId::from_bytes(*commit), "commit")?,
+    })
 }
 
 /// Polls every future until all are ready, so their transactions run concurrently on one task (no `futures` crate and
@@ -369,7 +402,7 @@ async fn s16_shared_lock_waiters(
             let _ = t.rollback().await;
             return Err(format!("{k} stage: {:?}", e.code()));
         }
-        t.commit(Some(marker(&commit, bucket, &k, &g)))
+        t.commit(Some(marker_s(&commit, bucket, &k, &g)?))
             .await
             .map(|_| g)
             .map_err(|e| format!("{k} commit: {:?}", e.code()))
@@ -441,7 +474,7 @@ async fn s15_audit_sealer_reads(
             let _ = t.rollback().await;
             return Err(format!("emit {tag:#x}: {:?}", e.code()));
         }
-        t.commit(Some(marker(&run_bytes(tag)?, bucket, "s15-outbox", g)))
+        t.commit(Some(marker_s(&run_bytes(tag)?, bucket, "s15-outbox", g)?))
             .await
             .map_err(|e| format!("commit {tag:#x}: {:?}", e.code()))?;
     }
@@ -513,7 +546,7 @@ async fn s15_audit_sealer_reads(
         let _ = t.rollback().await;
         return Err(format!("queue: {:?}", e.code()));
     }
-    t.commit(Some(marker(&run_bytes(0x94)?, bucket, "s15-seal", g)))
+    t.commit(Some(marker_s(&run_bytes(0x94)?, bucket, "s15-seal", g)?))
         .await
         .map_err(|e| format!("seal commit: {:?}", e.code()))?;
     let mut t = begin(a).await?;
@@ -632,7 +665,7 @@ async fn publish(
         let _ = t.rollback().await;
         return Err(e);
     }
-    t.commit(Some(marker(commit, bucket, k, g))).await
+    t.commit(Some(marker(commit, bucket, k, g)?)).await
 }
 
 fn md_malformed() -> MdError {
@@ -849,7 +882,7 @@ async fn publish_locked(
     }
     if matches!(locks, Locks::Head) {
         let t = stage(auth, s, bucket, k, g, commit).await?;
-        return t.commit(Some(marker(commit, bucket, k, g))).await;
+        return t.commit(Some(marker(commit, bucket, k, g)?)).await;
     }
     let mut t = auth.begin(s, TxnOptions::publication(s.deadline())).await?;
     let ok = || key(k).map_err(|_| md_malformed());
@@ -878,7 +911,7 @@ async fn publish_locked(
         let _ = t.rollback().await;
         return Err(e);
     }
-    t.commit(Some(marker(commit, bucket, k, g))).await
+    t.commit(Some(marker(commit, bucket, k, g)?)).await
 }
 
 /// The kernel's publication order (D37 cut 4): `Guard::NoWriterLock` on the object, then one `lock_ahead` of the head
@@ -915,7 +948,7 @@ async fn publish_guarded(
         let _ = t.rollback().await;
         return Err(e);
     }
-    t.commit(Some(marker(commit, bucket, k, g))).await
+    t.commit(Some(marker(commit, bucket, k, g)?)).await
 }
 
 /// S22 (D37 cut 4, the writer-lock guard locked ahead). DENY: two publications of one object that both expected it
@@ -1031,7 +1064,7 @@ async fn publish_fenced(
         let _ = t.rollback().await;
         return Err(e);
     }
-    t.commit(Some(marker(commit, bucket, k, g))).await
+    t.commit(Some(marker(commit, bucket, k, g)?)).await
 }
 
 /// S23 (D37 cut 5a, the fenced read beside the lock request), in the run's own namespace `0x23` with its NamespaceFence
@@ -1325,7 +1358,7 @@ async fn s27_async_commit(
         &gf,
         "fallback ts resolve",
     )?;
-    committed_marker(auth, s, &cf, "forced fallback").await?;
+    committed_marker(auth, s, (bucket, "s27-fallback-ts"), &cf, "forced fallback").await?;
     report.push(
         "forced fallback: 2 TSO (2PC), commit ts above the start, resolves, marker Committed"
             .to_owned(),
@@ -1376,7 +1409,14 @@ async fn s27_async_commit(
     if res2 == res1 {
         return Err("allow half: resolved without the async-commit resolver".into());
     }
-    committed_marker(auth, s, &cd, "the dead client's publication").await?;
+    committed_marker(
+        auth,
+        s,
+        (bucket, "s27-died"),
+        &cd,
+        "the dead client's publication",
+    )
+    .await?;
     report.push(format!(
         "allow (patch 0006 resolver): the same key resolves in {:.2} s, committed, marker Committed",
         held.as_secs_f64()
@@ -1420,10 +1460,18 @@ async fn s27_async_commit(
     let ((ra, ha, _), (rb, hb, _)) = (a?, b?);
     same(ra, &g2, "the second dead client's key")?;
     same(rb, &g3, "the lost answer's key")?;
-    committed_marker(auth, s, &c2, "the second dead client's publication").await?;
     committed_marker(
         auth,
         s,
+        (bucket, "s27-died-2"),
+        &c2,
+        "the second dead client's publication",
+    )
+    .await?;
+    committed_marker(
+        auth,
+        s,
+        (bucket, "s27-lost"),
         &c3,
         "the lost answer's publication, by its CommitId",
     )
@@ -1478,8 +1526,11 @@ async fn s27_async_commit(
             }
         }
     }
-    for (c, what) in [(&cm, "missing secondary"), (&cx, "mixed accept/fallback")] {
-        if let Some(m) = stored_marker(auth, s, c).await?
+    for (k, c, what) in [
+        ("s27-missing", &cm, "missing secondary"),
+        ("s27-mixed", &cx, "mixed accept/fallback"),
+    ] {
+        if let Some(m) = stored_marker(auth, s, bucket, k, c).await?
             && m.outcome == MarkerOutcome::Committed as i32
         {
             return Err(format!("{what}: marker Committed after a rollback"));
@@ -1523,15 +1574,16 @@ async fn s27_async_commit(
     Ok(())
 }
 
-/// The marker of `commit` is stored and `Committed`.
+/// The marker of `commit` of object `k` is stored and `Committed`.
 #[cfg(feature = "test-doubles")]
 async fn committed_marker(
     auth: &TikvAuthority,
     s: &MetadataScope,
+    (bucket, k): (BucketId, &str),
     commit: &[u8; 16],
     what: &str,
 ) -> Result<(), String> {
-    match stored_marker(auth, s, commit).await? {
+    match stored_marker(auth, s, bucket, k, commit).await? {
         Some(m) if m.outcome == MarkerOutcome::Committed as i32 => Ok(()),
         other => Err(format!("{what}: marker {other:?}, want Committed")),
     }
@@ -1595,7 +1647,10 @@ async fn s26_first_lock_meets_a_newer_write(
             ));
         }
     }
-    step_ok(t.commit(Some(marker(&c2, bucket, k, &g2))).await, "commit")?;
+    step_ok(
+        t.commit(Some(marker_s(&c2, bucket, k, &g2)?)).await,
+        "commit",
+    )?;
     same(resolve(auth, s, bucket, k).await?, &g2, "s26 resolve")?;
     match head_revision(auth, s, bucket, k).await? {
         Some(2) => Ok(()),
@@ -1789,42 +1844,42 @@ async fn unresolved(
     }
 }
 
-/// The marker stored for `commit` (a read-only transaction, rolled back).
+/// The marker stored for `commit` of object `k` (a read-only transaction, rolled back).
 async fn stored_marker(
     auth: &TikvAuthority,
     s: &MetadataScope,
+    bucket: BucketId,
+    k: &str,
     commit: &[u8; 16],
 ) -> Result<Option<PublicationMarker>, String> {
-    let id = ids(CommitId::from_bytes(*commit), "commit")?;
+    let mk = marker_key(bucket, k, commit)?;
     let mut t = auth
         .begin(s, TxnOptions::publication(s.deadline()))
         .await
         .map_err(|e| format!("begin: {:?}", e.code()))?;
-    let got: Result<Option<Versioned<PublicationMarker>>, MdError> =
-        t.get(&PublicationMarkerKey { commit: id }).await;
+    let got: Result<Option<Versioned<PublicationMarker>>, MdError> = t.get(&mk).await;
     let _ = t.rollback().await;
     Ok(got
         .map_err(|e| format!("marker get: {:?}", e.code()))?
         .map(|m| m.record))
 }
 
-type Staged<'a> = (
-    <TikvAuthority as MetadataAuthority>::Txn<'a>,
-    PublicationMarker,
-);
+type Staged<'a> = (<TikvAuthority as MetadataAuthority>::Txn<'a>, MarkerPut);
 
 /// Concurrent commits of staged publications (one task, interleaved), each with its own marker.
 async fn commit_all(staged: Vec<Staged<'_>>) -> Vec<Result<CommitOutcome, MdError>> {
     join_all(staged.into_iter().map(|(t, m)| t.commit(Some(m))).collect()).await
 }
 
-/// S20 (D37 cut 3, DENY then ALLOW). Publications `s20-a` and `s20-b` carry ONE CommitId, so both insert the same
-/// expected-absent marker key, and neither holds a lock on it (each holds only its own head). Committed concurrently,
-/// exactly one commits; the other is `MD_CONFLICT` from TiKV's prewrite constraint check, and nothing of it resolves.
-/// The stored marker names the winner. The loser's retry is a new transaction that reads and locks its head again, so
-/// every guard is evaluated again: under the same CommitId it is `MD_CONFLICT` again (the exclusion is the stored
-/// marker, not the race), under a fresh CommitId it commits and resolves. ALLOW: `s20-c` and `s20-d` with distinct
-/// CommitIds, committed concurrently, both commit and resolve.
+/// S20 (D37 cut 3, DENY then ALLOW; D37 K1). The marker is in its object's group, so the exclusion of one CommitId is
+/// per object: two writers of one object's marker each hold that object's head, and the unlocked-insert race on one
+/// marker key is S21's (abandon against publication). DENY: `s20-a` commits under CommitId `shared`; a retry of the
+/// same object under `shared` is a new transaction that reads and locks its head again, so every guard is evaluated
+/// again, and it is `MD_CONFLICT` (the stored marker excludes it) with the object still at its first generation;
+/// under a fresh CommitId it commits and resolves. A second object `s20-b` under `shared` commits: its marker key is
+/// its own (the uniqueness of a CommitId across objects is its mint's, SEAM-05 INV-IO-03), and each stored marker
+/// names its own object. ALLOW: `s20-c` and `s20-d` with distinct CommitIds, committed concurrently, both commit and
+/// resolve.
 async fn s20_insert_race(
     auth: &TikvAuthority,
     s: &MetadataScope,
@@ -1834,53 +1889,60 @@ async fn s20_insert_race(
         r.map_err(|e| format!("stage: {:?}", e.code()))
     }
     let shared = run_bytes(0xB0)?;
-    let (ga, gb) = (generation(0xB1)?, generation(0xB2)?);
-    let ta = staged(stage(auth, s, bucket, "s20-a", &ga, &shared).await)?;
-    let tb = staged(stage(auth, s, bucket, "s20-b", &gb, &shared).await)?;
-    let mut got = commit_all(vec![
-        (ta, marker(&shared, bucket, "s20-a", &ga)),
-        (tb, marker(&shared, bucket, "s20-b", &gb)),
-    ])
-    .await
-    .into_iter();
-    let (won, wg, lost, lg, lr) = match (got.next(), got.next()) {
-        (Some(Ok(_)), Some(r)) => ("s20-a", ga, "s20-b", gb, r),
-        (Some(r), Some(Ok(_))) => ("s20-b", gb, "s20-a", ga, r),
-        (a, b) => {
-            return Err(format!(
-                "neither committed: {:?} {:?}",
-                a.map(|r| r.map_err(|e| e.code())),
-                b.map(|r| r.map_err(|e| e.code()))
-            ));
-        }
-    };
-    conflicted(lr, "the second insert of one marker")?;
-    same(resolve(auth, s, bucket, won).await?, &wg, "winner resolve")?;
-    unresolved(auth, s, bucket, lost).await?;
-    match stored_marker(auth, s, &shared).await? {
-        Some(m) if m.key == won.as_bytes() && m.outcome == MarkerOutcome::Committed as i32 => {}
-        other => return Err(format!("the marker does not name the winner: {other:?}")),
-    }
-    // the retry under the same CommitId: a new transaction, the head read and locked again, and refused again
+    let (ga, gb, ga2) = (generation(0xB1)?, generation(0xB2)?, generation(0xB8)?);
+    step_ok(
+        publish_locked(auth, s, bucket, "s20-a", &ga, &shared, Locks::Head).await,
+        "the first commit under shared",
+    )?;
+    same(
+        resolve(auth, s, bucket, "s20-a").await?,
+        &ga,
+        "s20-a resolve",
+    )?;
+    // the retry under the same CommitId: a new transaction, the head read and locked again, and refused
     conflicted(
-        publish_locked(auth, s, bucket, lost, &lg, &shared, Locks::Head).await,
+        publish_locked(auth, s, bucket, "s20-a", &ga2, &shared, Locks::Head).await,
         "the retry under the taken CommitId",
     )?;
-    unresolved(auth, s, bucket, lost).await?;
+    same(
+        resolve(auth, s, bucket, "s20-a").await?,
+        &ga,
+        "s20-a after the refused retry",
+    )?;
     let fresh = run_bytes(0xB3)?;
     step_ok(
-        publish_locked(auth, s, bucket, lost, &lg, &fresh, Locks::Head).await,
+        publish_locked(auth, s, bucket, "s20-a", &ga2, &fresh, Locks::Head).await,
         "the retry under a fresh CommitId",
     )?;
-    same(resolve(auth, s, bucket, lost).await?, &lg, "retry resolve")?;
+    same(
+        resolve(auth, s, bucket, "s20-a").await?,
+        &ga2,
+        "retry resolve",
+    )?;
+    // another object under the same CommitId: its own marker key
+    step_ok(
+        publish_locked(auth, s, bucket, "s20-b", &gb, &shared, Locks::Head).await,
+        "another object under shared",
+    )?;
+    same(
+        resolve(auth, s, bucket, "s20-b").await?,
+        &gb,
+        "s20-b resolve",
+    )?;
+    for k in ["s20-a", "s20-b"] {
+        match stored_marker(auth, s, bucket, k, &shared).await? {
+            Some(m) if m.key == k.as_bytes() && m.outcome == MarkerOutcome::Committed as i32 => {}
+            other => return Err(format!("{k}: the marker does not name it: {other:?}")),
+        }
+    }
     // ALLOW: distinct CommitIds race and both commit
     let (gc, gd) = (generation(0xB4)?, generation(0xB5)?);
     let (cc, cd) = (run_bytes(0xB6)?, run_bytes(0xB7)?);
     let tc = staged(stage(auth, s, bucket, "s20-c", &gc, &cc).await)?;
     let td = staged(stage(auth, s, bucket, "s20-d", &gd, &cd).await)?;
     let both = commit_all(vec![
-        (tc, marker(&cc, bucket, "s20-c", &gc)),
-        (td, marker(&cd, bucket, "s20-d", &gd)),
+        (tc, marker_s(&cc, bucket, "s20-c", &gc)?),
+        (td, marker_s(&cd, bucket, "s20-d", &gd)?),
     ])
     .await;
     for (i, r) in both.into_iter().enumerate() {
@@ -1903,15 +1965,15 @@ async fn s20_insert_race(
 async fn abandon_begin<'a>(
     auth: &'a TikvAuthority,
     s: &MetadataScope,
+    (bucket, k): (BucketId, &str),
     commit: &[u8; 16],
 ) -> Result<<TikvAuthority as MetadataAuthority>::Txn<'a>, String> {
-    let id = ids(CommitId::from_bytes(*commit), "commit")?;
+    let mk = marker_key(bucket, k, commit)?;
     let mut t = auth
         .begin(s, TxnOptions::publication(s.deadline()))
         .await
         .map_err(|e| format!("abandon begin: {:?}", e.code()))?;
-    let got: Result<Option<Versioned<PublicationMarker>>, MdError> =
-        t.get(&PublicationMarkerKey { commit: id }).await;
+    let got: Result<Option<Versioned<PublicationMarker>>, MdError> = t.get(&mk).await;
     match got {
         Ok(None) => Ok(t),
         other => {
@@ -1929,11 +1991,12 @@ fn abandoned(
     bucket: BucketId,
     k: &str,
     g: &InternalGenerationId,
-) -> PublicationMarker {
-    PublicationMarker {
+) -> Result<MarkerPut, String> {
+    MarkerPut::object(PublicationMarker {
         outcome: MarkerOutcome::Abandoned as i32,
-        ..marker(commit, bucket, k, g)
-    }
+        ..marker_body(commit, bucket, k, g)
+    })
+    .map_err(|e| format!("abandoned marker: {:?}", e.code()))
 }
 
 /// S21 (D37 cut 3, the abandon race). The abandon holds no lock, so CP-019 locks its marker (an unlocked insert needs
@@ -1951,33 +2014,33 @@ async fn s21_abandon_race(
     let p = stage(auth, s, bucket, "s21-a", &ga, &ca)
         .await
         .map_err(|e| format!("(a) stage: {:?}", e.code()))?;
-    let a = abandon_begin(auth, s, &ca).await?;
+    let a = abandon_begin(auth, s, (bucket, "s21-a"), &ca).await?;
     step_ok(
-        a.commit(Some(abandoned(&ca, bucket, "s21-a", &ga))).await,
+        a.commit(Some(abandoned(&ca, bucket, "s21-a", &ga)?)).await,
         "(a) abandon",
     )?;
     conflicted(
-        p.commit(Some(marker(&ca, bucket, "s21-a", &ga))).await,
+        p.commit(Some(marker_s(&ca, bucket, "s21-a", &ga)?)).await,
         "(a) the publication after its abandon",
     )?;
     unresolved(auth, s, bucket, "s21-a").await?;
-    match stored_marker(auth, s, &ca).await? {
+    match stored_marker(auth, s, bucket, "s21-a", &ca).await? {
         Some(m) if m.outcome == MarkerOutcome::Abandoned as i32 => {}
         other => return Err(format!("(a) marker: {other:?}")),
     }
     // (b) publication first, the abandon having read the marker before it
     let (gb, cb) = (generation(0xC3)?, run_bytes(0xC4)?);
-    let a = abandon_begin(auth, s, &cb).await?;
+    let a = abandon_begin(auth, s, (bucket, "s21-b"), &cb).await?;
     step_ok(
         publish_locked(auth, s, bucket, "s21-b", &gb, &cb, Locks::Head).await,
         "(b) publication",
     )?;
     conflicted(
-        a.commit(Some(abandoned(&cb, bucket, "s21-b", &gb))).await,
+        a.commit(Some(abandoned(&cb, bucket, "s21-b", &gb)?)).await,
         "(b) the abandon after the publication",
     )?;
     same(resolve(auth, s, bucket, "s21-b").await?, &gb, "(b) resolve")?;
-    match stored_marker(auth, s, &cb).await? {
+    match stored_marker(auth, s, bucket, "s21-b", &cb).await? {
         Some(m) if m.outcome == MarkerOutcome::Committed as i32 => Ok(()),
         other => Err(format!("(b) marker: {other:?}")),
     }
@@ -2244,7 +2307,7 @@ async fn s29_grouped_publication(
                 "{k}: its group holds {versions} versions or a key that is not its own"
             ));
         }
-        match stored_marker(auth, s, c).await? {
+        match stored_marker(auth, s, bucket, k, c).await? {
             Some(m) if m.outcome == MarkerOutcome::Committed as i32 => {}
             m => return Err(format!("{k}: stored marker {m:?}, want Committed")),
         }
@@ -2459,7 +2522,7 @@ pub(crate) async fn run(
             return Err(format!("stage: {:?}", e.code()));
         }
         step_ok(
-            t.commit(Some(marker(&commit, bucket, "s7", &g))).await,
+            t.commit(Some(marker_s(&commit, bucket, "s7", &g)?)).await,
             "commit",
         )?;
         // PRESERVE: A reads both back exactly
@@ -2548,7 +2611,7 @@ pub(crate) async fn run(
                 }
             };
             if commit {
-                t.commit(Some(marker(&run_bytes(0x7F)?, bucket, "s14-outbox", sg)))
+                t.commit(Some(marker_s(&run_bytes(0x7F)?, bucket, "s14-outbox", sg)?))
                     .await
                     .map_err(|e| format!("commit: {:?}", e.code()))?;
             } else {
@@ -3274,7 +3337,7 @@ async fn s11_resolve_read(
         return Err(format!("stage: {:?}", e.code()));
     }
     step_ok(
-        t.commit(Some(marker(&commit, bucket, "s11", &g))).await,
+        t.commit(Some(marker_s(&commit, bucket, "s11", &g)?)).await,
         "commit",
     )?;
     // every namespace stripe of both namespaces, raw: A at policy generation 4, B at 6. S11 writes B's own stripes, so

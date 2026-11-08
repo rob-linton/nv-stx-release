@@ -50,7 +50,12 @@ fn reconcile(md: &Mem, ctx: &RequestContext, c: u8, g: u8) -> Result<Resolution,
 }
 
 fn marker(md: &Mem, ctx: &RequestContext, c: u8) -> Option<MarkerOutcome> {
-    read::<PublicationMarker>(md, ctx, &PublicationMarkerKey { commit: commit(c) })
+    let marker_key = PublicationMarkerKey::Object {
+        bucket: bucket_ctx().bucket,
+        key: key(),
+        commit: commit(c),
+    };
+    read::<PublicationMarker>(md, ctx, &marker_key)
         .map(|m| MarkerOutcome::try_from(m.record.outcome).unwrap())
 }
 

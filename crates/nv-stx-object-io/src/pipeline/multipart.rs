@@ -70,9 +70,9 @@ use nv_stx_format::manifest::{
     decode_manifest_page, encode_manifest_page,
 };
 use nv_stx_metadata::authority::{
-    BucketRecordKey, CommitOutcome, GuardedTxn, ManifestPageKey, MetadataAuthority, MetadataScope,
-    MultipartPartKey, MultipartUploadKey, ObjectHeadKey, ObjectVersionKey, ScopePurpose,
-    TxnOptions, Versioned,
+    BucketRecordKey, CommitOutcome, GuardedTxn, ManifestPageKey, MarkerPut, MetadataAuthority,
+    MetadataScope, MultipartPartKey, MultipartUploadKey, ObjectHeadKey, ObjectVersionKey,
+    ScopePurpose, TxnOptions, Versioned,
 };
 use nv_stx_metadata::records::multipart::{
     MultipartPart, MultipartUpload, UploadState, is_part_number,
@@ -166,15 +166,21 @@ pub(crate) fn marker(
     key: &ObjectKey,
     generation: InternalGenerationId,
     commit_id: CommitId,
-) -> PublicationMarker {
-    PublicationMarker {
-        commit_id: commit_id.as_bytes().to_vec(),
-        outcome: MarkerOutcome::Committed as i32,
-        bucket_id: bucket.as_bytes().to_vec(),
-        key: key.as_bytes().to_vec(),
-        generation: generation.as_bytes().to_vec(),
-        expires_after_ns: 0,
-    }
+) -> MarkerPut {
+    // D37 K1: an object publication's marker is grouped under its object
+    MarkerPut::object_of(
+        bucket,
+        key.clone(),
+        commit_id,
+        PublicationMarker {
+            commit_id: Vec::new(),
+            outcome: MarkerOutcome::Committed as i32,
+            bucket_id: Vec::new(),
+            key: Vec::new(),
+            generation: generation.as_bytes().to_vec(),
+            expires_after_ns: 0,
+        },
+    )
 }
 
 /// The request's bucket is the context's (concealed otherwise).
@@ -232,7 +238,7 @@ struct Site {
 async fn run<'m, Md, A>(
     md: &'m Md,
     ctx: &RequestContext,
-    marker: &PublicationMarker,
+    marker: &MarkerPut,
     commit_id: CommitId,
     site: Site,
     mut attempt: A,

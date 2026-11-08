@@ -243,18 +243,13 @@ impl GuardedTxn for MemTxn<'_> {
     ) -> Result<Option<Versioned<R>>, MdError> {
         Err(NvStxError::builder(err::ERR_FEATURE_DISABLED).build())
     }
-    async fn commit(mut self, marker: Option<PublicationMarker>) -> Result<CommitOutcome, MdError> {
+    async fn commit(mut self, marker: Option<MarkerPut>) -> Result<CommitOutcome, MdError> {
         // CP-019's rule: a write commit needs a marker (SEAM-20 INV-ERR-13)
         if marker.is_none() && !self.writes.is_empty() {
             return Err(NvStxError::builder(err::ERR_FEATURE_DISABLED).build());
         }
         if let Some(m) = &marker {
-            let id = CommitId::from_bytes(m.commit_id.as_slice().try_into().unwrap()).unwrap();
-            self.queue(
-                &PublicationMarkerKey { commit: id },
-                Some(m),
-                Expect::Absent,
-            )?;
+            self.queue(m.key(), Some(m.body()), Expect::Absent)?;
         }
         check_bucket_context_coupling(self.writes.iter().map(|w| {
             CoupledWrite {
@@ -455,7 +450,7 @@ fn create_bucket_writes_the_bucket_rows() {
     let m = mem
         .get::<PublicationMarker>(
             &s,
-            &PublicationMarkerKey {
+            &PublicationMarkerKey::Standalone {
                 commit: commit(0x50),
             },
         )
@@ -546,9 +541,14 @@ fn concurrent_creates_of_one_name_commit_once() {
     let mut t2 = block_on(mem.begin(&s, TxnOptions::publication(s.deadline()))).unwrap();
     let m1 = block_on(stage_create(&mut t1, &r1)).unwrap();
     let m2 = block_on(stage_create(&mut t2, &r2)).unwrap();
-    block_on(t1.commit(Some(m1))).unwrap();
+    block_on(t1.commit(Some(MarkerPut::standalone(m1).unwrap()))).unwrap();
     // DENY: the second commit's insert-if-absent name entry conflicts; it never overwrites the first
-    assert_eq!(code(block_on(t2.commit(Some(m2)))), md::MD_CONFLICT);
+    assert_eq!(
+        code(block_on(
+            t2.commit(Some(MarkerPut::standalone(m2).unwrap()))
+        )),
+        md::MD_CONFLICT
+    );
     let entry = mem
         .get::<BucketNameEntry>(
             &s,
@@ -611,7 +611,7 @@ fn delete_bucket_frees_an_empty_bucket() {
     assert!(
         mem.get::<PublicationMarker>(
             &d,
-            &PublicationMarkerKey {
+            &PublicationMarkerKey::Standalone {
                 commit: commit(0x60)
             }
         )
