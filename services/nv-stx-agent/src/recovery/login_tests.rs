@@ -15,7 +15,7 @@ use nv_stx_auth::session::{
 use nv_stx_mgmt_api::recovery::{self as rp, b64url_encode};
 use nv_stx_telemetry::audit::proto::{AuditEvent, audit_outcome::Outcome};
 use nv_stx_types::generation::CredentialGeneration;
-use nv_stx_types::id::{CredentialId, NodeId, PrincipalId, RealmId};
+use nv_stx_types::id::{CredentialId, NodeId, PrincipalId, RealmId, RequestId};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::bootstrap_store::Journal;
@@ -458,6 +458,53 @@ fn recovery_login_throttles_the_sixth_failure_before_verifying() {
         1,
         "the throttled attempt consumed its nonce"
     );
+    assert_eq!(login(&h, 3001, &a).0, 201);
+}
+
+/// The throttle cannot be flushed (XO-raised HIGH on #1509). DENY: after five failures put key A in backoff for
+/// uid 3000, more junk session attempts than the limiter table holds (unparsable key_ids, unknown nonces) add no
+/// entry, so A's backoff survives and a valid login is still 429. Before the fix each junk attempt keyed a new
+/// entry, the full table evicted A's, and this login answered 201. ALLOW: A from uid 3001 still logs in.
+#[test]
+fn junk_session_attempts_never_evict_a_keys_backoff() {
+    let d = tmp("flush");
+    let h = host(&d.0);
+    let a = Kp::new();
+    set_policy(&h, &[a.pk()], None);
+    let aud = Audience::Recovery(NodeId::from_bytes(NODE_BYTES).unwrap()).text();
+    for i in 0..5 {
+        let c = challenge(&h, 3000, &a.key_id());
+        let ch = c["challenge"].as_str().unwrap().to_owned();
+        let mut raw = rp::b64url_decode(&a.sign(&aud, &ch)).unwrap();
+        raw[33] ^= 1;
+        let (s, _, b) = rec(
+            &h,
+            3000,
+            &session_req(&a.key_id(), &ch, &b64url_encode(&raw)),
+        );
+        assert_eq!(s, 401, "{i}: {b}");
+    }
+    let rq = RequestId::from_bytes([0x44; 16]).unwrap();
+    let junk_nonce = b64url_encode(&[7u8; rp::NONCE_LEN]);
+    let junk_sig = b64url_encode(&[0u8; rp::SIGNATURE_LEN]);
+    for i in 0..(nv_stx_auth::local::limiter::TABLE_BOUND + 64) {
+        let body = serde_json::json!({
+            "key_id": format!("junk-{i}"),
+            "challenge": junk_nonce,
+            "signature": junk_sig,
+        })
+        .to_string();
+        let r = crate::recovery::login::session(&h, 3000, body.as_bytes(), &rq);
+        assert!(
+            matches!(r, crate::recovery::login::Reply::LoginFailed { .. }),
+            "junk attempt {i} was not a plain login failure"
+        );
+    }
+    let c = challenge(&h, 3000, &a.key_id());
+    let ch = c["challenge"].as_str().unwrap().to_owned();
+    let (s, head, b) = rec(&h, 3000, &session_req(&a.key_id(), &ch, &a.sign(&aud, &ch)));
+    assert_eq!(s, 429, "the junk flushed A's backoff: {b}");
+    assert!(head.contains("retry-after: "), "{head}");
     assert_eq!(login(&h, 3001, &a).0, 201);
 }
 

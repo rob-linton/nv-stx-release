@@ -294,21 +294,25 @@ pub(crate) fn session(host: &ClaimHost, uid: u32, body: &[u8], rq: &RequestId) -
         .and_then(|v| <[u8; rp::SIGNATURE_LEN]>::try_from(v.as_slice()).ok());
     let now = now_ms(host);
     // the nonce is consumed by this first attempt, whatever the outcome (nv-stx7's ruling 3)
-    let (nonce_ok, reason) = {
+    // `counted`: this attempt consumed a live challenge issued to this uid. Only such an attempt adds a throttle entry,
+    // so the challenge caps (8 per uid, 64 live) bound the entries a caller can add, and junk key_ids or nonces can
+    // never flush the bounded table to evict a key's backoff
+    let (nonce_ok, reason, counted) = {
         let Ok(mut cs) = host.recovery.login.challenges.lock() else {
             return Reply::Refused(Refusal::problem(auz::AUZ_DEPENDENCY_UNAVAILABLE));
         };
         cs.retain(|c| c.expires_ms > now);
         let digest = nonce.map(|n| sha256(&n));
         match digest.and_then(|d| cs.iter_mut().find(|c| c.nonce_digest == d)) {
-            None => (false, auz::AUZ_TXN_EXPIRED),
-            Some(c) if c.consumed => (false, auz::AUZ_REPLAY),
+            None => (false, auz::AUZ_TXN_EXPIRED, false),
+            Some(c) if c.consumed => (false, auz::AUZ_REPLAY, false),
             Some(c) => {
                 c.consumed = true;
                 // SEAM-14 INV-AUZ-13: issued for one key and one uid; the uid authorizes nothing, it only binds
                 (
                     parsed == Some(c.key_digest) && c.uid == uid,
                     auz::AUZ_LOGIN_FAILED,
+                    c.uid == uid,
                 )
             }
         }
@@ -337,7 +341,11 @@ pub(crate) fn session(host: &ClaimHost, uid: u32, body: &[u8], rq: &RequestId) -
         _ => None,
     };
     let Some((k, principal, policy_generation)) = granted else {
-        let _ = limiter.record_failure(&attempt, Instant::now());
+        // SEAM-14 INV-AUZ-41: an attempt without a live challenge of this uid cannot succeed, so it is not counted;
+        // counting it would let junk flush the bounded table
+        if counted {
+            let _ = limiter.record_failure(&attempt, Instant::now());
+        }
         tracing::info!(
             f.uid = uid,
             f.reason = reason.name().unwrap_or("AUZ_LOGIN_FAILED"),

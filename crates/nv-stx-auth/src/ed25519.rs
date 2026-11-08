@@ -132,6 +132,44 @@ mod tests {
         }
     }
 
+    /// Raw aws-lc, with no point checks: the oracle the two witnesses below are measured against.
+    fn aws_lc_accepts(pk: &[u8; 32], message: &[u8], sig: &[u8; 64]) -> bool {
+        aws_lc_rs::signature::UnparsedPublicKey::new(&aws_lc_rs::signature::ED25519, pk)
+            .verify(message, sig)
+            .is_ok()
+    }
+
+    /// Falsifiable witnesses for both point checks (XO-raised HIGH on #1509). Raw aws-lc ACCEPTS each signature, and
+    /// only one point check refuses it, so deleting that check turns this test red.
+    /// - A check: the forged universal signature (A = identity, R = identity, S = 0) verifies for any message.
+    /// - R check: the real RFC 8032 test-1 key with R = identity and S = k·a mod L, where k = SHA-512(R ‖ A ‖ M) mod L
+    ///   and a is the key's clamped scalar. The vector comes from the independent oracle
+    ///   `tools/fixture-ref/recovery_login_ref.py` (hashlib and integer arithmetic only) for audience "a" and
+    ///   nonce [1; 32]. A passes the A check, so only the R check refuses it.
+    #[test]
+    fn each_point_check_refuses_a_signature_raw_aws_lc_accepts() {
+        let nonce = [1u8; 32];
+        let identity = SMALL_ORDER_Y[0];
+        let mut forged = [0u8; 64];
+        forged[..32].copy_from_slice(&identity);
+        assert!(
+            aws_lc_accepts(&identity, &message("a", &nonce, &identity), &forged),
+            "witness: raw aws-lc accepts the forged universal signature"
+        );
+        assert!(!verify_recovery_login(&identity, "a", &nonce, &forged));
+
+        let pk = unhex("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a");
+        assert!(ed25519_point_acceptable(&pk));
+        let r_identity = unhex64(
+            "0100000000000000000000000000000000000000000000000000000000000000bab2a06b080a6ad775383ebdc0f90d4d9c99a361423b527bb36584a07bd46809",
+        );
+        assert!(
+            aws_lc_accepts(&pk, &message("a", &nonce, &pk), &r_identity),
+            "witness: raw aws-lc accepts R = identity under a real key"
+        );
+        assert!(!verify_recovery_login(&pk, "a", &nonce, &r_identity));
+    }
+
     /// RFC 8032 §7.1 test 1 (empty message) verifies through the checked path: the point checks keep a real key.
     #[test]
     fn the_rfc_8032_test_1_vector_verifies() {
