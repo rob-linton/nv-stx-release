@@ -12,8 +12,8 @@
 //!             "expected_release": "sha256:…"}}
 //! ```
 //!
-//! This slice (S1.18 slice 2a) carries the `unit_control` verb only; core-update's fields join as another verb of the
-//! same envelope. The read is strict: a duplicate key at any depth, an unknown member, a non-canonical ID or digest
+//! The verbs are `unit_control` (S1.18 slice 2a) and, development only, `install_debug_tool`, `launch_debugger` and
+//! `stop_debugger` (WP-D1-05 task 5); core-update's fields join as another verb of the same envelope. The read is strict: a duplicate key at any depth, an unknown member, a non-canonical ID or digest
 //! text, a unit name outside `nv-stx-[a-z0-9@-]+\.(service|socket)`, and a zero `journal_seq` or epoch are refused.
 //! Whether a well-formed request is *allowed* is the helper's decision, not this parser's.
 
@@ -22,7 +22,7 @@ use std::str::FromStr;
 
 use nv_stx_types::artifact::ArtifactDigest;
 use nv_stx_types::generation::DevelopmentEpoch;
-use nv_stx_types::id::{NodeId, OperationId};
+use nv_stx_types::id::{DebugGrantId, NodeId, OperationId};
 use serde::Deserialize;
 
 /// The request's `schema` tag: the one schema string of the helper queue.
@@ -115,7 +115,48 @@ impl FromStr for UnitName {
     }
 }
 
-/// The request's action. Only `unit_control` in this slice.
+/// The longest `io` name (SEAM-19 §3.6 `DebugIoId`).
+const MAX_DEBUG_IO_BYTES: usize = 32;
+
+/// The most PIDs one `stop_debugger` names.
+pub const MAX_STOP_PIDS: usize = 16;
+
+/// The FIFO pair's name of a `launch_debugger` (SEAM-19 §3.6 `io`): `[a-z0-9]{1,32}`, chosen by the agent. A local
+/// newtype, not a SEAM-02 ID kind (nv-stx-59's ruling (a), 8 November 2026).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DebugIoId(String);
+
+impl DebugIoId {
+    /// The name.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl FromStr for DebugIoId {
+    type Err = RequestInvalid;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        if s.is_empty()
+            || s.len() > MAX_DEBUG_IO_BYTES
+            || !s
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        {
+            return Err(RequestInvalid("io is not [a-z0-9]{1,32}"));
+        }
+        Ok(Self(s.to_owned()))
+    }
+}
+
+/// A staged tree of the agent's packages store (`/var/lib/nv-stx/packages/staged/<artifact digest text>/`, SEAM-19
+/// §3.6 `StagedDirId`): it is named by the digest of the artifact verified into it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StagedDirId(pub ArtifactDigest);
+
+/// The request's action: `unit_control` (S1.18 slice 2a) and the development-only debugger verbs (WP-D1-05 task 5:
+/// `install_debug_tool`, `launch_debugger`, `stop_debugger`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HelperAction {
     /// Start, stop, restart or reload one nv-stx unit.
@@ -129,6 +170,33 @@ pub enum HelperAction {
         /// The per-launch supervisor-channel token of a role unit (§3.7); absent for every other unit.
         instance_token: Option<String>,
     },
+    /// Development only: copy a staged, verified `debug-tool` artifact into `/var/lib/nv-stx/dev/tools/<digest>/` as
+    /// root:root read-only (nv-stx-59's ruling (b), 8 November 2026).
+    InstallDebugTool {
+        /// The artifact.
+        artifact: ArtifactDigest,
+        /// Its staged tree; the helper refuses one that is not the artifact's own.
+        staged_dir: StagedDirId,
+    },
+    /// Development only: start the installed `debug-tool` (`gdbserver`) attached to `target_pid`, its stdio on the
+    /// FIFO pair `io` (SEAM-19 §3.6).
+    LaunchDebugger {
+        /// The installed `debug-tool` artifact.
+        debug_tool: ArtifactDigest,
+        /// The process to attach to.
+        target_pid: u32,
+        /// The installed release the target executes from.
+        target_build: ArtifactDigest,
+        /// The grant (SEAM-02 `0x001E`) that authorizes the attach.
+        grant_id: DebugGrantId,
+        /// The FIFO pair.
+        io: DebugIoId,
+    },
+    /// Development only: stop debuggers this helper launched (SEAM-19 §3.6).
+    StopDebugger {
+        /// Their PIDs: 1 to [`MAX_STOP_PIDS`], unique.
+        pids: Vec<u32>,
+    },
 }
 
 impl HelperAction {
@@ -137,6 +205,9 @@ impl HelperAction {
     pub const fn verb(&self) -> &'static str {
         match self {
             Self::UnitControl { .. } => "unit_control",
+            Self::InstallDebugTool { .. } => "install_debug_tool",
+            Self::LaunchDebugger { .. } => "launch_debugger",
+            Self::StopDebugger { .. } => "stop_debugger",
         }
     }
 }
@@ -189,6 +260,20 @@ enum RawAction {
         #[serde(default)]
         instance_token: Option<String>,
     },
+    InstallDebugTool {
+        artifact: String,
+        staged_dir: String,
+    },
+    LaunchDebugger {
+        debug_tool: String,
+        target_pid: u32,
+        target_build: String,
+        grant_id: String,
+        io: String,
+    },
+    StopDebugger {
+        pids: Vec<u32>,
+    },
 }
 
 fn text<T: FromStr>(s: &str, rule: &'static str) -> Result<T, RequestInvalid> {
@@ -237,6 +322,47 @@ impl HelperRequest {
                     )?,
                     instance_token,
                 }
+            }
+            RawAction::InstallDebugTool {
+                artifact,
+                staged_dir,
+            } => HelperAction::InstallDebugTool {
+                artifact: text(&artifact, "artifact is not an artifact digest")?,
+                staged_dir: StagedDirId(text(&staged_dir, "staged_dir is not an artifact digest")?),
+            },
+            RawAction::LaunchDebugger {
+                debug_tool,
+                target_pid,
+                target_build,
+                grant_id,
+                io,
+            } => {
+                // pid 0 is no process and pid 1 is init: never a debug target
+                if target_pid <= 1 {
+                    return Err(RequestInvalid("target_pid is not a process"));
+                }
+                HelperAction::LaunchDebugger {
+                    debug_tool: text(&debug_tool, "debug_tool is not an artifact digest")?,
+                    target_pid,
+                    target_build: text(&target_build, "target_build is not an artifact digest")?,
+                    grant_id: text(&grant_id, "grant_id is not a debug grant ID")?,
+                    io: io.parse()?,
+                }
+            }
+            RawAction::StopDebugger { pids } => {
+                let mut sorted = pids.clone();
+                sorted.sort_unstable();
+                sorted.dedup();
+                if pids.is_empty()
+                    || pids.len() > MAX_STOP_PIDS
+                    || sorted.len() != pids.len()
+                    || pids.iter().any(|&p| p <= 1)
+                {
+                    return Err(RequestInvalid(
+                        "pids is not 1 to 16 unique process IDs above 1",
+                    ));
+                }
+                HelperAction::StopDebugger { pids }
             }
         };
         Ok(Self {
@@ -345,7 +471,10 @@ mod tests {
             op,
             expected_release,
             instance_token,
-        } = r.action;
+        } = r.action
+        else {
+            panic!("not unit_control")
+        };
         assert_eq!(unit.as_str(), "nv-stx-provider@cp-023.socket");
         assert_eq!(op, UnitOp::Start);
         assert_eq!(expected_release.0, [0xab; 32]);
@@ -360,7 +489,9 @@ mod tests {
         ] {
             let mut d = doc();
             d["action"]["op"] = json!(w);
-            let HelperAction::UnitControl { op, .. } = parse(&d).unwrap().action;
+            let HelperAction::UnitControl { op, .. } = parse(&d).unwrap().action else {
+                panic!("{w}")
+            };
             assert_eq!((op, op.as_str()), (o, w));
         }
     }
@@ -439,5 +570,100 @@ mod tests {
         let v: serde_json::Value = serde_json::from_slice(&no.to_json()).unwrap();
         assert_eq!(v["code"], "DEP_HELPER_REFUSED");
         assert_eq!(v["outcome"], "refused");
+    }
+
+    const DB: &str = "db_01h00000000000000000000000";
+
+    fn with_action(action: serde_json::Value) -> serde_json::Value {
+        let mut d = doc();
+        d["action"] = action;
+        d
+    }
+
+    #[test]
+    fn the_debugger_verbs_read_and_every_bad_field_is_refused() {
+        let dg = format!("sha256:{}", "cd".repeat(32));
+        let rel = format!("sha256:{}", "ef".repeat(32));
+        // ALLOW: each verb as SEAM-19 §3.6 writes it
+        let r = parse(&with_action(
+            json!({"verb": "launch_debugger", "debug_tool": dg, "target_pid": 4242,
+            "target_build": rel, "grant_id": DB, "io": "a1b2"}),
+        ))
+        .unwrap();
+        let HelperAction::LaunchDebugger {
+            target_pid,
+            io,
+            grant_id,
+            ..
+        } = &r.action
+        else {
+            panic!("{:?}", r.action)
+        };
+        assert_eq!(
+            (*target_pid, io.as_str(), grant_id.to_string().as_str()),
+            (4242, "a1b2", DB)
+        );
+        assert_eq!(r.action.verb(), "launch_debugger");
+        let r = parse(&with_action(
+            json!({"verb": "stop_debugger", "pids": [77, 78]}),
+        ))
+        .unwrap();
+        assert_eq!(r.action, HelperAction::StopDebugger { pids: vec![77, 78] });
+        let r = parse(&with_action(
+            json!({"verb": "install_debug_tool", "artifact": dg, "staged_dir": dg}),
+        ))
+        .unwrap();
+        assert_eq!(r.action.verb(), "install_debug_tool");
+        // DENY: a bad io, a pid of 0 or 1, a non-digest, a bad grant ID, an unknown member
+        let launch = |k: &str, v: serde_json::Value| {
+            let mut a = json!({"verb": "launch_debugger", "debug_tool": dg, "target_pid": 4242,
+                "target_build": rel, "grant_id": DB, "io": "a1b2"});
+            a[k] = v;
+            parse(&with_action(a))
+        };
+        for (k, v) in [
+            ("io", json!("")),
+            ("io", json!("A1")),
+            ("io", json!("a/b")),
+            ("io", json!("a".repeat(33))),
+            ("target_pid", json!(0)),
+            ("target_pid", json!(1)),
+            ("target_pid", json!(-5)),
+            ("debug_tool", json!("cd".repeat(32))),
+            ("target_build", json!("sha256:XY")),
+            ("grant_id", json!("op_01h00000000000000000000000")),
+            ("socket", json!("/tmp/gdb.sock")),
+        ] {
+            assert!(launch(k, v.clone()).is_err(), "{k} = {v}");
+        }
+        // DENY: stop_debugger with no, duplicate, too many or low PIDs
+        for pids in [
+            json!([]),
+            json!([7, 7]),
+            json!((2..19).collect::<Vec<u32>>()),
+            json!([1]),
+        ] {
+            assert!(
+                parse(&with_action(
+                    json!({"verb": "stop_debugger", "pids": pids.clone()})
+                ))
+                .is_err(),
+                "{pids}"
+            );
+        }
+        // DENY: install_debug_tool with a non-digest staged_dir or an extra member
+        assert!(
+            parse(&with_action(
+                json!({"verb": "install_debug_tool", "artifact": dg, "staged_dir": "x"})
+            ))
+            .is_err()
+        );
+        assert!(
+            parse(&with_action(
+                json!({"verb": "install_debug_tool", "artifact": dg, "staged_dir": dg,
+            "path": "/tmp"})
+            ))
+            .is_err()
+        );
     }
 }
