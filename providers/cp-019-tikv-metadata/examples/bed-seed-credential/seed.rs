@@ -13,12 +13,14 @@
 //!    SSM parameter name
 //!    (`ssm-secrets.py get <name> --out <file>`).
 //! 4. **Records.** The tool mints the tenant, namespace, principal and credential IDs and the access key ID from the OS
-//!    random source, then seals the secret under the `s3-credential-seal` key.
+//!    random source, then seals the secret under the `s3-credential-seal` key. With `--principal <pr_…>` (bed e2e:
+//!    an nv-stx-agent session's principal, so that session owns the namespace and the bucket) it uses that principal
+//!    ID instead of minting one; everything else is minted as before.
 //! 5. **TiKV.** It writes the real `0x08` record and its `0x45` row in one transaction, each insert-if-absent
 //!    (`bed_source::seed_credential`, R17 + R18).
 //! 6. **Fragment.** It writes the bed-source fragment (`nv-stx.bed-metadata-source.v1`, 0600, a new file) that storage
 //!    loads in a `bed-config-source` build. The fragment holds the endpoint → namespace map, the lb assignment, the
-//!    mirrors at generation 1, the owner (the minted principal) and the default bucket profile `none`, and (SEAM-03
+//!    mirrors at generation 1, the owner (the minted or given principal) and the default bucket profile `none`, and (SEAM-03
 //!    0.25) the namespace authority stand-in: a minted profile ID, version, epoch, storage format and storage provider
 //!    profile generation 1, `trusted-infrastructure`, the explicit none selection, and `--read-audit` as given. It
 //!    names the key files by path, never their bytes, and is loaded back through `BedConfigSource` before the tool
@@ -74,13 +76,14 @@ pub(crate) const FLAGS: &[&str] = &[
     "--emit-bed-source",
     "--trust-domain",
     "--meta-link",
+    "--principal",
 ];
 
 pub(crate) const USAGE: &str = "usage: bed-seed-credential --pd <host:port> --ca <pem> --cert <pem> --key <pem> \
 --endpoint-id <ep_…> --endpoint-generation <n> --lb-node <nd_…> --secret-file <0600 file> \
 --seal-key-file <0600 file> --seal-key-id <u32> --token-root-key-file <0600 file> \
 --read-audit <not-required|required> --emit-bed-source <new path> [--trust-domain <dev-…>] \
-[--meta-link mtls|loopback-plaintext]";
+[--meta-link mtls|loopback-plaintext] [--principal <pr_…>]";
 
 pub(crate) const EXIT_WRITTEN: i32 = 0;
 pub(crate) const EXIT_REFUSED: i32 = 1;
@@ -112,6 +115,9 @@ pub(crate) struct Args {
     /// F: `--meta-link` (`mtls` when absent): how the write reaches PD/TiKV. The `--ca`/`--cert` trust-domain gate
     /// runs either way.
     pub(crate) meta_link: Option<String>,
+    /// Bed e2e (S4.2 h): `--principal` seeds this principal ID (an nv-stx-agent session's principal, so the agent's
+    /// search runs as the namespace and bucket owner) instead of minting one. Absent: minted, as before.
+    pub(crate) principal: Option<PrincipalId>,
 }
 
 /// Parses the command line (without the program name).
@@ -181,6 +187,13 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Args, St
             None => None,
             Some((_, v)) if v == "mtls" || v == "loopback-plaintext" => Some(v.clone()),
             Some(_) => return Err("--meta-link must be mtls or loopback-plaintext".into()),
+        },
+        principal: match seen.iter().find(|(k, _)| *k == "--principal") {
+            None => None,
+            Some((_, v)) => Some(
+                v.parse()
+                    .map_err(|_| "--principal is not a principal ID".to_string())?,
+            ),
         },
     })
 }
@@ -421,7 +434,10 @@ fn seed_and_emit(
         tenant: TenantId::from_bytes(id("tenant")?).map_err(|_| "tenant ID")?,
         namespace: NamespaceId::from_bytes(id("namespace")?).map_err(|_| "namespace ID")?,
     };
-    let principal = PrincipalId::from_bytes(id("principal")?).map_err(|_| "principal ID")?;
+    let principal = match a.principal {
+        Some(p) => p,
+        None => PrincipalId::from_bytes(id("principal")?).map_err(|_| "principal ID")?,
+    };
     let credential = CredentialId::from_bytes(id("credential")?).map_err(|_| "credential ID")?;
     let profile = NamespaceProfileId::from_bytes(id("profile")?).map_err(|_| "profile ID")?;
     let access_key_id = mint_access_key_id(&rng)?;
