@@ -71,6 +71,7 @@ const PACKAGES_ADMIN: &str = "console:packages.admin";
 const JOBS_RUN: &str = "console:jobs.run";
 const JOBS_READ: &str = "console:jobs.read";
 const SOURCES_ADMIN: &str = "console:sources.admin";
+const PACKAGES_IMPORT: &str = "console:packages.import";
 
 /// Every console route this build serves behind a session, in SEAM-23 §11's order; the first matching row decides.
 pub(crate) const ROUTE_ACTIONS: &[RouteAction] = &[
@@ -143,6 +144,8 @@ pub(crate) const ROUTE_ACTIONS: &[RouteAction] = &[
     // WP-D3-29 task 2: the package sources; no row is a read, so console.read-only holds none
     row("*", "/v1/system/package-sources", SOURCES_ADMIN, false),
     row("*", "/v1/system/package-sources/*", SOURCES_ADMIN, false),
+    // WP-D3-29 task 2 slice 2: import by reference (§11 `S/plugin-packages` POST); not a read
+    row("POST", "/v1/system/plugin-packages", PACKAGES_IMPORT, false),
     // WP-D1-01 T3: the console's own administrators (console.admin only)
     row(
         "POST",
@@ -408,6 +411,7 @@ mod tests {
             SOURCES_ADMIN,
             false,
         ),
+        ("POST", "/v1/system/plugin-packages", PACKAGES_IMPORT, false),
         (
             "POST",
             "/v1/system/console-administrators",

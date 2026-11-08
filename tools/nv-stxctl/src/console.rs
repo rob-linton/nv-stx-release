@@ -209,6 +209,8 @@ pub(crate) enum ConsoleCommand {
     Jobs(jobs::JobsCommand),
     /// `console sources …` (WP-D3-29 task 2; [`sources`]).
     Sources(sources::SourcesCommand),
+    /// `console packages import …` (WP-D3-29 task 2 slice 2; [`import`]).
+    PackagesImport(import::ImportCommand),
 }
 
 impl ConsoleCommand {
@@ -374,6 +376,9 @@ pub(crate) fn parse_argv_with(
     let (mut fingerprints, mut ttl, mut out_file) = (Vec::new(), None, None);
     // WP-D1-02: `console deploy`'s own options
     let (mut targets, mut action, mut idempotency_key) = (None, None, None);
+    // slice 2 (WP-D3-29): `console packages import`'s own options
+    let (mut source_flag, mut reference_flag, mut digest_flag, mut size_flag) =
+        (None, None, None, None);
     let mut it = argv.iter();
     let mut words = Vec::new();
     while let Some(&a) = it.next() {
@@ -424,6 +429,10 @@ pub(crate) fn parse_argv_with(
             "--targets" => &mut targets,
             "--action" => &mut action,
             "--idempotency-key" => &mut idempotency_key,
+            "--source" => &mut source_flag,
+            "--reference" => &mut reference_flag,
+            "--digest" => &mut digest_flag,
+            "--size" => &mut size_flag,
             "--ca-file" => {
                 return Err(
                     "--ca-file pins a node's MK: the console is pinned by --pin sha256:<anchor>"
@@ -525,6 +534,12 @@ pub(crate) fn parse_argv_with(
         ["console", "sources", rest @ ..] => {
             ConsoleCommand::Sources(sources::parse(rest, if_match.take(), file_flag.take())?)
         }
+        ["console", "packages", "import"] => ConsoleCommand::PackagesImport(import::parse(
+            source_flag.take(),
+            reference_flag.take(),
+            digest_flag.take(),
+            size_flag.take(),
+        )?),
         ["console", "authorizations", "list"] => ConsoleCommand::AuthorizationsList {
             user_code: code_flag.map(user_code).transpose()?,
         },
@@ -648,6 +663,16 @@ pub(crate) fn parse_argv_with(
     if file_flag.is_some() {
         return Err(
             "--file belongs to `console trust set` and `console sources create|update` only"
+                .to_owned(),
+        );
+    }
+    if source_flag.is_some()
+        || reference_flag.is_some()
+        || digest_flag.is_some()
+        || size_flag.is_some()
+    {
+        return Err(
+            "--source, --reference, --digest and --size belong to `console packages import` only"
                 .to_owned(),
         );
     }
@@ -1048,6 +1073,9 @@ pub(crate) fn run(
         }
         ConsoleCommand::Jobs(j) => return jobs::run(c, j, &host, token.as_deref(), out, err),
         ConsoleCommand::Sources(s) => return sources::run(c, s, &host, token.as_deref(), out, err),
+        ConsoleCommand::PackagesImport(i) => {
+            return import::run(c, i, &host, token.as_deref(), out, err);
+        }
     };
     let Ok(req) = get(&target) else {
         let _ = writeln!(err, "nv-stxctl: {host}: not a valid request");
@@ -1141,6 +1169,7 @@ mod dev_sessions;
 mod devices_set;
 mod grant_writes;
 mod groups;
+mod import;
 pub(crate) mod jobs;
 mod sources;
 mod trust;
