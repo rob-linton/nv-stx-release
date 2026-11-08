@@ -272,6 +272,13 @@ pub(crate) fn prepare_destination(dest: &Path, owned: &OwnerCheck) -> Result<(),
             dest.display()
         )),
         Ok(m) if !m.is_file() => Err(format!("{} is not a regular file", dest.display())),
+        // per the XO's amendment 2 (pilot review H1): an existing token file is the caller's own and writable by no one
+        // else, as its directory is; a foreign or loose file is refused, never renamed over
+        Ok(m) if !owned(&m) => Err(format!("{} is not owned by the caller", dest.display())),
+        Ok(m) if m.permissions().mode() & 0o022 != 0 => Err(format!(
+            "{} is group- or other-writable: the token file must not be (chmod 600)",
+            dest.display()
+        )),
         Ok(_) => Ok(()),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(format!("cannot read {}: {e}", dest.display())),
@@ -488,6 +495,28 @@ fn remove_token(dest: &Path) -> Result<(), String> {
     }
 }
 
+/// A token file `logout` could not use (refused by `load_token`, or not a usable bearer): per the XO's amendment 4
+/// (pilot review H2) the local copy still goes, since a loose or foreign file may hold a live token. `remove_file`
+/// unlinks a symlink itself, never its target. Nothing was sent, so the session may still be live, and the caller
+/// exits non-zero. An absent file is left as it is, with no line.
+fn refused_token_removed(dest: &Path, err: &mut impl Write) {
+    if std::fs::symlink_metadata(dest).is_err() {
+        return;
+    }
+    match remove_token(dest) {
+        Ok(()) => {
+            let _ = writeln!(
+                err,
+                "nv-stxctl: {} removed; nothing was sent, so the session may still be live until it expires",
+                dest.display()
+            );
+        }
+        Err(e) => {
+            let _ = writeln!(err, "nv-stxctl: {e}");
+        }
+    }
+}
+
 /// `logout`: `DELETE /v1/auth/sessions/current` with the file's bearer, then the token file is removed whatever the
 /// answer; a session that may still be live is never reported as ended.
 pub(crate) fn run_logout(
@@ -504,6 +533,7 @@ pub(crate) fn run_logout(
         Ok(t) => Wiped(t.into_bytes()),
         Err(e) => {
             let _ = writeln!(err, "nv-stxctl: {e}");
+            refused_token_removed(dest, err);
             return EXIT_USAGE;
         }
     };
@@ -515,6 +545,8 @@ pub(crate) fn run_logout(
         Ok(h) => Wiped(h.into_bytes()),
         Err(e) => {
             let _ = writeln!(err, "nv-stxctl: {e}");
+            drop(token);
+            refused_token_removed(dest, err);
             return EXIT_USAGE;
         }
     };

@@ -693,6 +693,87 @@ fn a_bad_token_directory_or_destination_is_refused_before_any_connection() {
     let _ = std::fs::remove_dir_all(d);
 }
 
+/// DENY (amendment 2, pilot review H1): an existing token file that is group- or other-writable, or owned by another
+/// uid (the owner-check seam answering "not the caller's" for that file only), is refused with exit 2 before any
+/// connection, and is left byte-for-byte as it was (never renamed over).
+#[test]
+fn a_loose_or_foreign_existing_token_file_is_refused_before_any_connection() {
+    let d = tmp("tokfile");
+    let (_cfg, ca) = card(&d);
+    let (l, port) = silent();
+    profile(&d, port, &ca);
+    let pw = password_file(&d);
+    let tok = token_of(&d);
+    let dir = tok.parent().unwrap().to_path_buf();
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::set_permissions(&dir, Permissions::from_mode(0o700)).unwrap();
+
+    for loose in [0o666, 0o620, 0o602] {
+        file(&tok, b"nvx1a_oldfake\n", loose);
+        let ino = std::fs::metadata(&tok).unwrap().ino();
+        let (code, _out, err) = cli(&strs(&login_argv(&pw)), &d, &process_owns);
+        assert_eq!(code, EXIT_USAGE, "{loose:o}: {err}");
+        assert!(err.contains("group- or other-writable"), "{err}");
+        no_connection(&l);
+        assert_eq!(std::fs::read(&tok).unwrap(), b"nvx1a_oldfake\n");
+        assert_eq!(
+            std::fs::metadata(&tok).unwrap().ino(),
+            ino,
+            "never renamed over"
+        );
+        std::fs::remove_file(&tok).unwrap();
+    }
+
+    file(&tok, b"nvx1a_oldfake\n", 0o600);
+    let ino = std::fs::metadata(&tok).unwrap().ino();
+    let foreign = move |m: &Metadata| m.ino() != ino;
+    let (code, _out, err) = cli(&strs(&login_argv(&pw)), &d, &foreign);
+    assert_eq!(code, EXIT_USAGE, "{err}");
+    assert!(err.contains("not owned by the caller"), "{err}");
+    no_connection(&l);
+    assert_eq!(std::fs::read(&tok).unwrap(), b"nvx1a_oldfake\n");
+    let _ = std::fs::remove_dir_all(d);
+}
+
+/// DENY (amendment 4, pilot review H2): a token file `load_token` refuses (mode 0644, or a symlink) is still removed
+/// by `logout`, with nothing sent: exit 2, no connection, and stderr says the session may still be live. A symlink is
+/// removed itself; its target is untouched.
+#[test]
+fn logout_removes_a_refused_token_file_without_sending() {
+    let d = tmp("logoutbad");
+    let (_cfg, ca) = card(&d);
+    let (l, port) = silent();
+    profile(&d, port, &ca);
+    let tok = token_of(&d);
+    let dir = tok.parent().unwrap().to_path_buf();
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::set_permissions(&dir, Permissions::from_mode(0o700)).unwrap();
+
+    file(&tok, format!("{ACCESS}\n").as_bytes(), 0o644);
+    let (code, out, err) = cli(&["logout"], &d, &process_owns);
+    assert_eq!(code, EXIT_USAGE, "{err}");
+    assert!(err.contains("may still be live"), "{err}");
+    no_token(&out, &err);
+    no_connection(&l);
+    assert!(!tok.exists(), "the loose token file is removed");
+
+    let target = file(&d.join("target"), format!("{ACCESS}\n").as_bytes(), 0o600);
+    std::os::unix::fs::symlink(&target, &tok).unwrap();
+    let (code, _out, err) = cli(&["logout"], &d, &process_owns);
+    assert_eq!(code, EXIT_USAGE, "{err}");
+    no_connection(&l);
+    assert!(
+        std::fs::symlink_metadata(&tok).is_err(),
+        "the link is removed"
+    );
+    assert_eq!(
+        std::fs::read(&target).unwrap(),
+        format!("{ACCESS}\n").as_bytes(),
+        "its target is untouched"
+    );
+    let _ = std::fs::remove_dir_all(d);
+}
+
 /// `install_token`: an existing token is replaced only by the rename of a complete 0600 file, and a failed rename
 /// leaves no temporary file behind.
 #[test]
