@@ -27,6 +27,9 @@ nv-stx-dcbor = { workspace = true }
 [dev-dependencies]
 # the AUZ registry oracle test: SEAM-14 §6 codes registered in schemas/errors/auz.v1.toml (L0, SEAM-20)
 nv-stx-errors = { workspace = true }
+# CT-AUZ-15 reads the golden delegation table tests/vectors/auz-delegation-v1.json (test-only; the library stays
+# codec-free, as nv-stx-errors' own serde_json dev-dependency)
+serde_json   = { workspace = true }
 
 [lints]
 workspace = true

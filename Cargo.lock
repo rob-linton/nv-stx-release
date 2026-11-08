@@ -2065,6 +2065,7 @@ dependencies = [
  "nv-stx-dcbor",
  "nv-stx-errors",
  "nv-stx-types",
+ "serde_json",
  "zeroize",
 ]
 
