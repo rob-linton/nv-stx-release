@@ -657,3 +657,169 @@ fn core_bootstrap_paths_parse_only_the_collection_and_one_record() {
         assert_eq!(core_bootstrap_path(t), None, "{t}");
     }
 }
+
+/// WP-D1-04 `D/stop` (SEAM-17 §3.18.5 session lifecycle), end to end.
+/// - ALLOW: the session's creator stops it: 200 `stopped`, its requested build cancelled in the same batch; a repeat
+///   answers the same session with nothing written; both survive a store reopen. A stopped session takes no new build
+///   (the concealed 404, as an unknown session).
+/// - DENY: no credential or a node token is 401; another principal's session and an unknown session are the concealed
+///   404, and neither is changed.
+#[test]
+fn the_creator_stops_its_session_and_its_builds_and_no_one_else_can() {
+    let d = scratch("dev-stop");
+    init(&d, "root-admin", PASSWORD.as_bytes(), PasswordPolicy::FLOOR).unwrap();
+    let card = NodeId::from_bytes([0x41; 16]).unwrap().to_text();
+    // another administrator's live session on the same card (no second administrator exists on this branch, so its
+    // record is seeded as that administrator's create would have written it)
+    let theirs = "ds_".to_owned() + &"b".repeat(26);
+    {
+        let s = ConsoleStore::open(&d).unwrap();
+        let seeded: Result<(), TxnError<()>> = s.transact(|_| {
+            Ok((
+                vec![
+                    Rec::Device(device(&card, &["dev"])),
+                    Rec::Session(crate::store::DevSession {
+                        id: theirs.clone(),
+                        cards: vec![card.clone()],
+                        development_epochs: Vec::new(),
+                        workspace: "ws-other".to_owned(),
+                        permitted_operations: vec!["builds".to_owned()],
+                        external_test_endpoints: Vec::new(),
+                        state: DevSessionState::Created,
+                        created_by: "pr_".to_owned() + &"c".repeat(26),
+                        created_unix_ms: 1,
+                        expires_unix_ms: u64::MAX,
+                    }),
+                ],
+                (),
+            ))
+        });
+        assert!(seeded.is_ok());
+    }
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let mine = rt.block_on(async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr: SocketAddr = listener.local_addr().unwrap();
+        let (console, cfg) = prepare(&d, addr, None, PasswordPolicy::FLOOR).unwrap();
+        let server = tokio::spawn(crate::api::serve(
+            listener,
+            tokio_rustls::TlsAcceptor::from(cfg),
+            console,
+        ));
+        let c = client(
+            &std::fs::read(d.join(TLS_CERT_FILE)).unwrap(),
+            &[&rustls::version::TLS13],
+        );
+        let ask = |req: String| ask(&c, addr, req);
+        let (_, body) = ask(login("root-admin", PASSWORD)).await.unwrap();
+        let admin = val(&body)["access_token"].as_str().unwrap().to_owned();
+        let node = node_token();
+        let journal = || std::fs::read(d.join(JOURNAL_FILE)).unwrap().len();
+        let (st, body) = ask(post(
+            "/dev/v1/sessions",
+            Some(&admin),
+            &serde_json::json!({
+                "cards": [card],
+                "workspace": "ws-lab-1",
+                "permitted_operations": ["builds"],
+                "external_test_endpoints": [],
+            }),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(st, 201, "{body}");
+        let mine = val(&body)["session_id"].as_str().unwrap().to_owned();
+        let build = serde_json::json!({"package": "pdk-probe", "profile": "dev"});
+        let (st, body) = ask(post(
+            &format!("/dev/v1/sessions/{mine}/builds"),
+            Some(&admin),
+            &build,
+        ))
+        .await
+        .unwrap();
+        assert_eq!(st, 201, "{body}");
+        let stop = |ds: &str| format!("/dev/v1/sessions/{ds}/stop");
+        let empty = serde_json::json!({});
+
+        // DENY: no credential or a node token; another principal's session; an unknown session. Nothing written
+        let before = journal();
+        for a in [None, Some(node.as_str())] {
+            let (st, body) = ask(post(&stop(&mine), a, &empty)).await.unwrap();
+            assert_eq!(
+                (st, code(&body).as_str()),
+                (401, "AUZ_TOKEN_INVALID"),
+                "{body}"
+            );
+        }
+        let unknown = "ds_".to_owned() + &"d".repeat(26);
+        for ds in [&theirs, &unknown] {
+            let (st, body) = ask(post(&stop(ds), Some(&admin), &empty)).await.unwrap();
+            assert_eq!(
+                (st, val(&body)["code"].clone()),
+                (404, serde_json::json!("not_found")),
+                "{ds}: {body}"
+            );
+        }
+        assert_eq!(journal(), before, "a refused stop writes nothing");
+        let (_, body) = ask(get(&format!("/dev/v1/sessions/{theirs}"), Some(&admin)))
+            .await
+            .unwrap();
+        assert_eq!(
+            val(&body)["state"],
+            "created",
+            "another's session is untouched"
+        );
+
+        // ALLOW: the creator stops it; its requested build is cancelled with it
+        let (st, body) = ask(post(&stop(&mine), Some(&admin), &empty)).await.unwrap();
+        assert_eq!(
+            (st, val(&body)["state"].clone()),
+            (200, serde_json::json!("stopped")),
+            "{body}"
+        );
+        let (_, body) = ask(get(
+            &format!("/dev/v1/sessions/{mine}/builds/1"),
+            Some(&admin),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(val(&body)["state"], "cancelled", "{body}");
+        // a repeat answers the same session and writes nothing
+        let before = journal();
+        let (st, body) = ask(post(&stop(&mine), Some(&admin), &empty)).await.unwrap();
+        assert_eq!(
+            (st, val(&body)["state"].clone()),
+            (200, serde_json::json!("stopped"))
+        );
+        assert_eq!(journal(), before);
+        // a stopped session takes no new work
+        let (st, body) = ask(post(
+            &format!("/dev/v1/sessions/{mine}/builds"),
+            Some(&admin),
+            &build,
+        ))
+        .await
+        .unwrap();
+        assert_eq!(
+            (st, val(&body)["code"].clone()),
+            (404, serde_json::json!("not_found")),
+            "{body}"
+        );
+        server.abort();
+        mine
+    });
+    // both survive a reopen
+    let s = ConsoleStore::open(&d).unwrap();
+    s.read(|e| {
+        assert_eq!(e.session(&mine).unwrap().state, DevSessionState::Stopped);
+        assert_eq!(e.session(&theirs).unwrap().state, DevSessionState::Created);
+        let b = e.builds.iter().find(|b| b.session == mine).unwrap();
+        assert_eq!(b.state, BuildState::Cancelled);
+        assert!(b.finished_unix_ms.is_some());
+    })
+    .unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+}
