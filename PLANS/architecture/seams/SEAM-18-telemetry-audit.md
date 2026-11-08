@@ -852,6 +852,17 @@ batches verbatim with their digests so a recipient can verify them. [ARCH] Every
 query or export has bounded filters and cardinality, retention and redaction, and reports stream gaps and
 unavailable sources in its response rather than returning a silently shorter result (ADMIN §9.3 L303).
 
+[PROPOSED] The node route as served (#1310, `GET /v1/system/audit`, SEAM-17 §3.12; rulings S6m-R1..R8):
+- **Order and item view:** ascending journal position (authoritative). The item view v1 is the first members of the
+  `nvstx.audit.v1` JSON mapping, append-only: `position`, `event_id`, `kind` (the registry name, or null),
+  `kind_code`, `occurred_at`, `action`, `outcome{result,code}`, `actor{form,principal_id?,session_id?}`,
+  `target{kind,id}`, `source{service,node_id}`, `request_id`, `operation_id`, `reason`, `mode{mode,development_epoch}`,
+  `claim_class`, `sealed`, `verified` and `details_omitted` (details are not rendered in v1). Every u64 is a decimal
+  string.
+- **Sealing:** `sealed`/`verified` are false until host batches are sealed, and `independent_copy` is "none".
+- **Gaps:** an undecodable payload is an `unreadable` item (`{position, unreadable: true}`, never skipped);
+  `truncated_before` reports a retention gap and is null while the host journal keeps every record.
+
 ### 3.11 Metrics: naming, instruments, units, labels and cardinality
 
 [ARCH] Metrics and traces stream through standard OpenTelemetry/Prometheus-compatible interfaces, with
