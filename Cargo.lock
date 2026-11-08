@@ -2718,6 +2718,12 @@ version = "0.1.0"
 [[package]]
 name = "nv-stx-platform"
 version = "0.1.0"
+dependencies = [
+ "aws-lc-rs",
+ "nv-stx-dcbor",
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "nv-stx-plugin"

@@ -1,0 +1,84 @@
+{
+  "schema": "nv-stx.platform.matrix-row/1",
+  "row_id": "71ec35f7320463a6f8d209bd15c341f06e986a6b99da717728bb48e90b02807f",
+  "slug": "dev-bf3-b3220-doca3.5",
+  "version": 1,
+  "class": "development",
+  "dimensions": {
+    "client_system": null,
+    "gpu": null,
+    "client_nic": null,
+    "cuda": null,
+    "cuobject_client": null,
+    "cuobject_server": "2.0.0.109",
+    "nixl": "v1.5.2",
+    "ucx": "1.22.0",
+    "bf_generation": "bf3",
+    "bf_sku": {
+      "part_number": "900-9D3B6-00CV-AA0",
+      "psid": "MT_0000000884"
+    },
+    "execution_mode": {
+      "kind": "dpu"
+    },
+    "firmware": "32.50.1002",
+    "bfb": "bf-bundle-3.5.0-89_26.07_ubuntu-24.04_prod",
+    "bf_release": "4.16.0.14075",
+    "doca": "3.5.0098",
+    "os": "Ubuntu 24.04.4",
+    "kernel": "6.8.0-1030-bluefield",
+    "glibc": "2.39",
+    "xfs": "xfsprogs version not recorded",
+    "metadata": {
+      "tikv": "v8.5.8",
+      "pd": "v8.5.8",
+      "client": "tikv-client 0.4.0"
+    },
+    "crypto_providers": [
+      "aws-lc-rs 1.18.2",
+      "rustls 0.23.46"
+    ],
+    "switch_config": null,
+    "fabric": "none",
+    "placement_profile": "dev-combined",
+    "storage_topology": {
+      "kind": "host_exported_dev_only",
+      "transport": "nvme-of-rdma",
+      "capacity": "1 TB"
+    },
+    "deployment_mode": {
+      "kind": "systemd"
+    },
+    "nv_stx_release": null,
+    "plugin_bundle": null,
+    "integrations": [],
+    "vendor_pins_profile": "dev-bf3-b3220-doca-3_5_0098",
+    "resource_preset": "empty-core@2"
+  },
+  "claims": [
+    "development-bf3-access"
+  ],
+  "status": {
+    "state": "measured"
+  },
+  "evidence": [
+    {
+      "claim": "development-bf3-access",
+      "run_record": "a0d210c2ed439a7d3b1430ca7dadf3075ed67926f97002bd53af361f15d12d28",
+      "scenarios": [
+        "dcr-13-fsp01-baseline"
+      ],
+      "uri": "evidence/runs/dcr-13-fsp01-baseline-20261104/run-record.v1.json",
+      "date": "2026-11-04",
+      "physical": true
+    }
+  ],
+  "limitations": [
+    "single card",
+    "host-exported data disk: never durability or DPU-owned-disk evidence",
+    "same-card loopback only for RDMA",
+    "card clock set from the host",
+    "development mode only"
+  ],
+  "approved_by": []
+}
