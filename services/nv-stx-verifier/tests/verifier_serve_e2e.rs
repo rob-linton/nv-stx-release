@@ -595,7 +595,34 @@ fn verifier_serve_without_admitted_time_refuses_and_is_not_ready() {
         let challenge = call(&mut h, 1, &open(card.node_bytes())).await.unwrap();
         assert!(matches!(challenge, Message::Challenge(_)), "{challenge:?}");
         let reply = call(&mut h, 2, &bundle(&card, &challenge)).await.unwrap();
-        assert!(matches!(reply, Message::Decision(_)), "{reply:?}");
+        let Message::Decision(device) = reply else {
+            panic!("expected a decision, got {reply:?}");
+        };
+
+        // DENY: RequestServiceAdmission (a service decision and leaf, each a validity window) is refused too, before
+        // anything else is judged: the card's agent leaf with a device decision and a key's proof gets no leaf. The
+        // ALLOW of the same call under the host source is slice 2's in
+        // `verifier_serve_admits_an_associated_card_and_refuses_the_rest`.
+        let mut a = connect_as(&none_run, &root, agent_leaf(&root, &card.node))
+            .await
+            .unwrap();
+        let svc = ServiceKey::new();
+        let ask = Message::ServiceAdmission(ServiceAdmissionRequest {
+            service_key: svc.point(),
+            pop: svc.pop(
+                &none_run.trust_domain,
+                &card.node,
+                ServiceRole::Kms,
+                &[0x55; 16],
+                1,
+            ),
+            role: u64::from(ServiceRole::Kms.code()),
+            qualifier: String::new(),
+            device_decision: device.decision.clone(),
+            config_generation: 1,
+        });
+        let r = call(&mut a, 1, &ask).await.unwrap();
+        assert_eq!(refusal_code(&r), "ID_TIME_UNTRUSTED", "{r:?}");
     });
 }
 

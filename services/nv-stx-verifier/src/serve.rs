@@ -768,7 +768,10 @@ async fn request_service_admission(
     caller: &Caller,
     r: ServiceAdmissionRequest,
 ) -> Message {
-    let now = now_ms();
+    // CT-ID-37: without an admitted time source no service decision or leaf (each a validity window) is issued.
+    let Some(now) = state.time.now_ms() else {
+        return refusal(IdCode::TimeUntrusted);
+    };
     let device = match current_device_decision(
         &state.trust_domain,
         state.member_id,
