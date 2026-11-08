@@ -53,7 +53,7 @@ use super::channel::{ChannelView, Channels, Settled};
 use super::{Answer, Console, channel, entropy, grants};
 use crate::store::{
     AuditRecord, AuthState, DeviceAuthorization, Enrollment, EnrollmentGrant, GrantState,
-    PendingDelegation, Rec, RegisteredDevice, TxnError, role_name,
+    PendingDelegation, ROLE_PDK, Rec, RegisteredDevice, TxnError, role_name,
 };
 
 /// The ceremony's collection.
@@ -638,7 +638,9 @@ pub(crate) async fn create(body: &[u8], console: &Arc<Console>) -> Answer {
             }
             match grant_digest.as_deref() {
                 None => recs.push(Rec::Authorization(rec)),
-                Some(digest) => recs.extend(apply_grant(e, digest, rec, now)),
+                Some(digest) => {
+                    recs.extend(apply_grant(e, digest, rec, now, c.store.identity().role))
+                }
             }
             Ok((recs, ()))
         })
@@ -679,16 +681,24 @@ pub(crate) async fn create(body: &[u8], console: &Arc<Console>) -> Answer {
 /// node under another MK) approves `rec` with the grant's actions ∩ the requested ones (in request order) and is
 /// consumed by it, in this batch. Anything else leaves `rec` pending for a human. Either way one audit record names
 /// what happened; none carries the grant bytes.
-fn apply_grant(e: &Enrollment, digest: &str, rec: DeviceAuthorization, now: u64) -> Vec<Rec> {
+fn apply_grant(
+    e: &Enrollment,
+    digest: &str,
+    rec: DeviceAuthorization,
+    now: u64,
+    role: u8,
+) -> Vec<Rec> {
     let at = Some((rec.id.clone(), rec.node_id.clone()));
     let Some(g) = e.grant_by_digest(digest) else {
         let a = grants::audit(grants::AUDIT_MISMATCH, now, None, None, at, "unknown_grant");
         return vec![Rec::Authorization(rec), a];
     };
+    // the role ceiling holds for an unattended approval too: a production console's grant never delegates `dev`
     let delegated: Vec<String> = rec
         .requested_actions
         .iter()
         .filter(|r| g.delegated_actions.contains(r))
+        .filter(|r| role_delegates(role, std::slice::from_ref(*r)))
         .cloned()
         .collect();
     let refusal = match g.state {
@@ -878,7 +888,9 @@ pub(crate) async fn approve(
                     Err(con::CON_FINGERPRINT_MISMATCH),
                 ));
             }
-            if !within_requested(&req.delegated_actions, &a.requested_actions) {
+            if !within_requested(&req.delegated_actions, &a.requested_actions)
+                || !role_delegates(c.store.identity().role, &req.delegated_actions)
+            {
                 return Err(con::CON_ACTION_NOT_DELEGATED);
             }
             let approved = DeviceAuthorization {
@@ -1251,6 +1263,13 @@ fn within_requested(delegated: &[String], requested: &[String]) -> bool {
     delegated.iter().all(|d| requested.contains(d))
 }
 
+/// The console-role ceiling (per SEAM-23 §3.5.3: a production console never delegates `dev`): only a PDK console
+/// ([`ROLE_PDK`]) may delegate the `dev` group; any other role byte, production or one this build does not know, never
+/// does. Approve, the device PATCH and a consumed enrollment grant all use it, beside [`within_requested`].
+pub(crate) fn role_delegates(role: u8, delegated: &[String]) -> bool {
+    role == ROLE_PDK || !delegated.iter().any(|d| d == ActionGroup::Dev.name())
+}
+
 /// `PATCH /v1/system/registered-devices/{device_id}` (§11 `console:devices.admin`; labels, groups and
 /// `delegated_actions`): `If-Match: "r<revision>"` is required (missing: 428 `ERR_PRECONDITION_REQUIRED`; another
 /// revision or form: 412 `ERR_REVISION_CONFLICT`, nothing written). The session must be unrestricted and not under
@@ -1330,7 +1349,9 @@ pub(crate) async fn patch_device(
                     let requested = e
                         .authorization(&d.device_authorization_id)
                         .map(|a| a.requested_actions.as_slice());
-                    if !requested.is_some_and(|r| within_requested(&approval, r)) {
+                    if !requested.is_some_and(|r| within_requested(&approval, r))
+                        || !role_delegates(c.store.identity().role, &approval)
+                    {
                         return Err(con::CON_ACTION_NOT_DELEGATED);
                     }
                     if d.pending_delegation.is_some() {
