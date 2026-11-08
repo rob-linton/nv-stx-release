@@ -1586,6 +1586,148 @@ pub fn outbox_class_page(
     }
 }
 
+/// The most rows one [`GuardedTxn::scan`] returns (the §3.23 batch size; a longer read pages with
+/// [`ScopedRange::after`]).
+pub const MAX_SCAN_READ: u32 = 256;
+
+/// One [`GuardedTxn::scan`] answer: each row's typed key with its decoded record, in key order.
+pub type ScanRows<R> = Vec<(<R as Record>::Key, Versioned<R>)>;
+
+/// The [`GuardedTxn::scan`] limit rule: 1..=[`MAX_SCAN_READ`] (INV-MD-08).
+///
+/// # Errors
+/// `MD_KEY_MALFORMED` outside it.
+pub fn check_scan_limit(limit: u32) -> Result<(), MdError> {
+    if limit == 0 || limit > MAX_SCAN_READ {
+        return Err(MdCodecError::KeyMalformed("scan limit outside 1..=256").into());
+    }
+    Ok(())
+}
+
+/// §3.7 `scan`: a typed key read back from a scanned row, the inverse of [`RecordKey::encode`] (INV-MD-06: only this
+/// crate parses key bytes).
+pub trait ScanKey: RecordKey + Sized {
+    /// The family whose keys this type parses.
+    const FAMILY: u8;
+    /// Parses the tuple after the family header (the reader is finished by [`Self::decode_under`]).
+    ///
+    /// # Errors
+    /// `MD_KEY_MALFORMED` for a tuple of another shape.
+    fn decode_tail(r: &mut crate::key::KeyReader<'_>) -> Result<Self, MdError>;
+    /// Parses a key read back under `scope`.
+    ///
+    /// # Errors
+    /// `MD_KEY_MALFORMED` for a key outside the scope's family header, of another shape or with trailing bytes.
+    fn decode_under(scope: &MetadataScope, key: &[u8]) -> Result<Self, MdError> {
+        let mut r = tail_under(scope, Self::FAMILY, key)?;
+        let k = Self::decode_tail(&mut r)?;
+        r.finish()?;
+        Ok(k)
+    }
+}
+
+impl ScanKey for ObjectHeadKey {
+    const FAMILY: u8 = FAMILY_OBJECT_HEAD;
+    fn decode_tail(r: &mut crate::key::KeyReader<'_>) -> Result<Self, MdError> {
+        let bucket = BucketId::from_bytes(r.id()?)
+            .map_err(|_| MdCodecError::KeyMalformed("bucket_id is not a BucketId"))?;
+        let key = ObjectKey::from_wire_bytes(&r.esc()?)
+            .map_err(|_| MdCodecError::KeyMalformed("object key is not an ObjectKey"))?;
+        Ok(Self { bucket, key })
+    }
+}
+
+/// A record whose key tuple starts with an `id128` a [`ScopedRange`] may name, so a scan can stay inside it: ObjectHead
+/// `0x10` (its bucket).
+pub trait LeadKeyed: Record {
+    /// The typed lead component.
+    type Lead;
+    /// The lead's key bytes.
+    fn lead_id(lead: &Self::Lead) -> [u8; 16];
+}
+
+impl LeadKeyed for ObjectHead {
+    type Lead = BucketId;
+    fn lead_id(lead: &BucketId) -> [u8; 16] {
+        *lead.as_bytes()
+    }
+}
+
+/// §3.7 `ScopedRange`: the rows of one family `R` in the transaction's own scope, optionally only those under one lead
+/// ([`LeadKeyed`]), resumed after a typed key. It holds no key bytes: the bounds are built by this crate under the
+/// scope [`GuardedTxn::scan`] runs in ([`Self::bounds`]), so a range can never name another namespace (INV-MD-02,
+/// INV-MD-07).
+pub struct ScopedRange<R: Record> {
+    lead: Option<[u8; 16]>,
+    after: Option<R::Key>,
+    _record: core::marker::PhantomData<fn() -> R>,
+}
+
+impl<R: Record> ScopedRange<R> {
+    /// Every row of `R`'s family in the scope.
+    #[must_use]
+    pub fn family() -> Self {
+        Self {
+            lead: None,
+            after: None,
+            _record: core::marker::PhantomData,
+        }
+    }
+
+    /// The rows of `R`'s family in the scope whose key starts with `lead`.
+    #[must_use]
+    pub fn lead(lead: &R::Lead) -> Self
+    where
+        R: LeadKeyed,
+    {
+        Self {
+            lead: Some(R::lead_id(lead)),
+            ..Self::family()
+        }
+    }
+
+    /// Resumes after `key` (exclusive): the last key of the previous page. It must lie inside this range.
+    #[must_use]
+    pub fn after(mut self, key: R::Key) -> Self {
+        self.after = Some(key);
+        self
+    }
+
+    /// The key bounds under `scope`: `[start, strinc(header ‖ lead))`, with `start` just past the resume key when one
+    /// is named.
+    ///
+    /// # Errors
+    /// `MD_SCOPE_VIOLATION` for a family outside the namespace domain; `MD_KEY_MALFORMED` for an all-zero lead or a
+    /// resume key outside the range (INV-MD-07: refused, never clamped).
+    pub fn bounds(&self, scope: &MetadataScope) -> Result<crate::key::KeyRange, MdError> {
+        // SEAM-03 INV-MD-07: both bounds lie inside the scope's family header (and the lead when named)
+        if R::DOMAIN != DomainClass::Namespace {
+            return Err(NvStxError::builder(md::MD_SCOPE_VIOLATION).build());
+        }
+        let mut p = scope.key(R::FAMILY)?;
+        if let Some(lead) = &self.lead {
+            p.id(lead)?;
+        }
+        let prefix = p.as_bytes().to_vec();
+        let end = crate::key::strinc(&prefix)?;
+        let start = match &self.after {
+            None => prefix,
+            Some(k) => {
+                let mut s = k.encode(scope)?;
+                if !s.starts_with(&prefix) {
+                    return Err(
+                        MdCodecError::KeyMalformed("scan resume key outside its range").into(),
+                    );
+                }
+                // the least key above `s`: `s` itself is the previous page's last row
+                s.push(0x00);
+                s
+            }
+        };
+        Ok(crate::key::KeyRange { start, end })
+    }
+}
+
 /// One event a mutation writes into its namespace's outbox, in its own transaction ([`GuardedTxn::emit`], §3.12). The
 /// event ID is kernel-minted (SEAM-02 0x0022: "Kernel, inserted by CP-019"): MD inserts it and draws none (INV-MD-59).
 #[derive(Clone)]
@@ -2156,6 +2298,27 @@ pub trait GuardedTxn: Send {
     ) -> impl Future<Output = Result<OutboxClassPage, MdError>> + Send {
         let read = self.outbox_after(partition, after, limit);
         async move { Ok(outbox_class_page(read.await?, after, limit, class)) }
+    }
+    /// §3.7 `scan`: at most `limit` (1..=[`MAX_SCAN_READ`]) rows of `r` in key order, read (not locked) at the
+    /// transaction's read timestamp, over [`ScopedRange::bounds`] under this transaction's scope only (INV-MD-07).
+    /// Every row passes the §3.5 owner check and its body's own rules before it is released (INV-MD-05), and its key
+    /// is parsed back through [`ScanKey`]. A short answer means the range is exhausted; resume a full one with
+    /// [`ScopedRange::after`]. Implementors without a range read refuse with `ERR_FEATURE_DISABLED`.
+    ///
+    /// # Errors
+    /// `ERR_FEATURE_DISABLED` (the default); `MD_KEY_MALFORMED` for a `limit` of 0 or above [`MAX_SCAN_READ`] and as
+    /// [`ScopedRange::bounds`]; `MD_SCOPE_VIOLATION` as [`ScopedRange::bounds`]; the store's failure class (never a
+    /// short answer, INV-MD-19); `MD_VALUE_MALFORMED` or `MD_OWNERSHIP_MISMATCH` for a row that fails decode.
+    fn scan<R: Record>(
+        &mut self,
+        r: &ScopedRange<R>,
+        limit: u32,
+    ) -> impl Future<Output = Result<ScanRows<R>, MdError>> + Send
+    where
+        R::Key: ScanKey,
+    {
+        let _ = (r, limit);
+        async { Err(NvStxError::builder(nv_stx_errors::err::ERR_FEATURE_DISABLED).build()) }
     }
     /// The newest AuditBatch `0x90` of `(stream_kind, partition)` in this namespace (WP-D0-11 (e) slice 2c): one
     /// reverse read of limit 1 over [`audit_batch_range`], at the transaction's read timestamp, so the sealer learns the

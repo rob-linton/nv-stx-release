@@ -49,9 +49,9 @@ use nv_stx_metadata::authority::FAMILY_OBJECT_HEAD;
 use nv_stx_metadata::authority::{
     AuditBatchKey, CommitOutcome, Guard, GuardedTxn, HeadCondition, MAX_OUTBOX_READ, MdError,
     MetadataAuthority, MetadataScope, NamespaceFenceKey, ObjectHeadKey, ObjectSelector,
-    ObjectVersionKey, OutboxEventKey, PublicationMarkerKey, Record, RecordKey, TxnOptions,
-    VersionRecordView, Versioned, WriterLockKey, ambiguous_commit, audit_batch_range,
-    check_outbox_run, conflict, outbox_after_range,
+    ObjectVersionKey, OutboxEventKey, PublicationMarkerKey, Record, RecordKey, ScanKey, ScanRows,
+    ScopedRange, TxnOptions, VersionRecordView, Versioned, WriterLockKey, ambiguous_commit,
+    audit_batch_range, check_outbox_run, check_scan_limit, conflict, outbox_after_range,
 };
 use nv_stx_metadata::error::MdCodecError;
 use nv_stx_metadata::families::validate_key;
@@ -1922,6 +1922,35 @@ impl GuardedTxn for TikvTxn<'_> {
             .collect();
         self.phases.note(false, t);
         self.fenced_answer::<R>(&got, &key, &fence_key, expected)
+    }
+
+    async fn scan<R: Record>(
+        &mut self,
+        r: &ScopedRange<R>,
+        limit: u32,
+    ) -> Result<ScanRows<R>, MdError>
+    where
+        R::Key: ScanKey,
+    {
+        check_scan_limit(limit)?;
+        // SEAM-03 INV-MD-07: the bounds are built by the codec under this transaction's own scope (the family header,
+        // the lead when named, a resume key only inside them); bounded by `limit` (INV-MD-08); read at the start
+        // timestamp, never locked
+        let b = r.bounds(&self.scope)?;
+        let pairs = self
+            .txn
+            .scan(b.start..b.end, limit)
+            .await
+            .map_err(|e| map_client_error(&e, None))?;
+        let mut out = Vec::new();
+        for p in pairs {
+            let (k, v): (tikv_client::Key, tikv_client::Value) = p.into();
+            let k = Vec::<u8>::from(k);
+            // SEAM-03 INV-MD-05: every row passes the §3.5 owner check (and R9) before it is released
+            let row = decode::<R>(&self.scope, &k, &v)?;
+            out.push((R::Key::decode_under(&self.scope, &k)?, row));
+        }
+        Ok(out)
     }
 
     async fn outbox_after(

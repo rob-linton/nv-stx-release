@@ -681,6 +681,33 @@ impl GuardedTxn for MemTxn<'_> {
         let r = self.read(k);
         async move { r }
     }
+    fn scan<R: Record>(
+        &mut self,
+        r: &ScopedRange<R>,
+        limit: u32,
+    ) -> impl Future<Output = Result<ScanRows<R>, MdError>> + Send
+    where
+        R::Key: ScanKey,
+    {
+        let got = (|| {
+            check_scan_limit(limit)?;
+            let b = r.bounds(&self.scope)?;
+            let rows = self.mem.rows.lock().unwrap();
+            rows.range(b.start..b.end)
+                .take(usize::try_from(limit).unwrap())
+                .map(|(k, (revision, body))| {
+                    Ok((
+                        R::Key::decode_under(&self.scope, k)?,
+                        Versioned {
+                            record: R::decode_body(body, R::SCHEMA_VERSION)?,
+                            revision: *revision,
+                        },
+                    ))
+                })
+                .collect::<Result<Vec<_>, MdError>>()
+        })();
+        async move { got }
+    }
     fn put<R: Record>(&mut self, k: &R::Key, v: &R) -> Result<(), MdError> {
         let mut body = Vec::new();
         v.encode_body(&mut body)?;
@@ -1956,6 +1983,100 @@ fn t9_consumer_and_audit_batch_bodies() {
         !format!("{max:?}").contains("165"),
         "the batch bytes stay out of Debug"
     );
+}
+
+/// §3.7 `scan` (TEST-ONLY double; the real-TiKV half is `tikv-pd-fit` S31): a `ScopedRange` answers only the
+/// transaction's own namespace (ALLOW: A's rows; DENY: B's rows under the same bucket never appear), stays inside its
+/// lead, pages with `after`, and refuses a resume key outside its range or a limit outside 1..=256 before any read.
+#[test]
+fn t11_scan_answers_only_the_scope_and_the_lead() {
+    let mem = Mem::default();
+    let (a, b) = (
+        scope(0x2A, ScopePurpose::ObjectIo).unwrap(),
+        scope(0x2B, ScopePurpose::ObjectIo).unwrap(),
+    );
+    let head = || ObjectHead {
+        current: vec![0x61; 16],
+        current_kind: 2,
+        last_version_seq: 1,
+        null_version: vec![],
+        manifest_root: None,
+        summary: Some(bodies::HeadSummary {
+            logical_length: 0,
+            etag: vec![],
+            last_modified_ns: 1,
+            storage_class: 0,
+        }),
+        head_revision: 1,
+        last_commit_id: vec![0x62; 16],
+        payload_inline: false,
+    };
+    let hk = |bucket: u8, k: &[u8]| ObjectHeadKey {
+        bucket: id(bucket),
+        key: okey(k),
+    };
+    let write = |s: &MetadataScope, rows: &[(u8, &[u8])]| {
+        let mut t = block_on(mem.begin(s, TxnOptions::publication(s.deadline()))).unwrap();
+        for (bucket, k) in rows {
+            t.put(&hk(*bucket, k), &head()).unwrap();
+        }
+        block_on(t.commit(None)).unwrap();
+    };
+    write(
+        &a,
+        &[(0x30, b"a"), (0x30, b"b"), (0x30, b"c"), (0x31, b"x")],
+    );
+    write(&b, &[(0x30, b"z")]);
+    let scan = |s: &MetadataScope, r: ScopedRange<ObjectHead>, limit: u32| {
+        let mut t = block_on(mem.begin(s, TxnOptions::publication(s.deadline()))).unwrap();
+        let got = block_on(t.scan(&r, limit));
+        block_on(t.rollback()).unwrap();
+        got.map(|rows| {
+            rows.into_iter()
+                .map(|(k, v)| {
+                    assert_eq!(v.record.head_revision, 1);
+                    (k.bucket.as_bytes()[0], k.key.as_bytes().to_vec())
+                })
+                .collect::<Vec<_>>()
+        })
+    };
+    let bucket30: BucketId = id(0x30);
+    // ALLOW: A's three rows under bucket 0x30, in key order; the whole family adds bucket 0x31's
+    assert_eq!(
+        scan(&a, ScopedRange::lead(&bucket30), MAX_SCAN_READ).unwrap(),
+        vec![
+            (0x30, b"a".to_vec()),
+            (0x30, b"b".to_vec()),
+            (0x30, b"c".to_vec())
+        ]
+    );
+    assert_eq!(scan(&a, ScopedRange::family(), 10).unwrap().len(), 4);
+    // DENY (tenancy): B sees only its own row under the same bucket, never A's
+    assert_eq!(
+        scan(&b, ScopedRange::lead(&bucket30), MAX_SCAN_READ).unwrap(),
+        vec![(0x30, b"z".to_vec())]
+    );
+    // paging: one row after `a`
+    assert_eq!(
+        scan(&a, ScopedRange::lead(&bucket30).after(hk(0x30, b"a")), 1).unwrap(),
+        vec![(0x30, b"b".to_vec())]
+    );
+    // DENY: a resume key under another bucket, and limits outside 1..=256, are refused
+    for (r, limit) in [
+        (ScopedRange::lead(&bucket30).after(hk(0x31, b"x")), 5),
+        (ScopedRange::lead(&bucket30), 0),
+        (ScopedRange::lead(&bucket30), MAX_SCAN_READ + 1),
+    ] {
+        assert_eq!(code(&scan(&a, r, limit).unwrap_err()), md::MD_KEY_MALFORMED);
+    }
+    // the bounds themselves: inside A's 0x10 header and the lead, ending at strinc of that prefix
+    let r = ScopedRange::<ObjectHead>::lead(&bucket30)
+        .bounds(&a)
+        .unwrap();
+    let mut prefix = a.key(FAMILY_OBJECT_HEAD).unwrap();
+    prefix.id(&[0x30; 16]).unwrap();
+    assert_eq!(r.start, prefix.as_bytes());
+    assert_eq!(r.end, crate::key::strinc(prefix.as_bytes()).unwrap());
 }
 
 /// The class filter keeps only its registered class (an unregistered or differently versioned type never matches)

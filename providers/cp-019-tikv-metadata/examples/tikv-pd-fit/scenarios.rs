@@ -34,6 +34,9 @@
 //!   F (a stand-in but no stripe 0) is `MD_VALUE_MALFORMED`, and G (no stand-in) has no namespace (DENY).
 //! - S15 (WP-D0-11 (e) slice 2c): the audit sealer's range reads `outbox_after` and `last_audit_batch`, the consumer
 //!   cursor `0x72` and batches `0x90`; B sees none of A's, and B's batch planted at A's key is `MD_OWNERSHIP_MISMATCH`.
+//! - S31 (§3.7 `GuardedTxn::scan`): a `ScopedRange` under one bucket answers only A's rows of that bucket, in key
+//!   order and paged by `after` (ALLOW); B under the same bucket sees only its own row, and a resume key outside the
+//!   range or a limit outside 1..=256 is `MD_KEY_MALFORMED` (DENY).
 //! - S16 (multipart IO_PUBLISH_CONFLICT): eight transactions lock one shared record, the first holding it while the
 //!   others wait, and each writes only its own object; all eight commit (a waiter's PessimisticRetry is locked again).
 //! - S20 (D37 cut 3, unlocked inserts): two publications carrying one CommitId race to insert its marker, which neither
@@ -388,6 +391,119 @@ async fn s16_shared_lock_waiters(
 /// `limit`, empty past the head), `last_audit_batch` is `None` before the genesis, and one transaction that writes the
 /// consumer row and batches 1 and 2 makes it answer batch 2 with its exact bytes. DENY: B sees neither A's events nor
 /// A's batches, and B's correctly stamped batch planted at A's next key is `MD_OWNERSHIP_MISMATCH` to A, never a batch.
+/// S31 (§3.7 `GuardedTxn::scan`): heads written under a bucket drawn for the run in A (keys a, b, c) and under a
+/// second run bucket in A (x), and under the first bucket in B (z). A's `ScopedRange::lead(bucket)` answers exactly
+/// a, b, c in key order with their bodies (ALLOW), paged by `after`; B's answers only z (DENY: never A's rows); a
+/// resume key under the other bucket and limits 0 and 257 are `MD_KEY_MALFORMED` (DENY, before any read).
+async fn s31_scoped_scan(
+    auth: &TikvAuthority,
+    a: &MetadataScope,
+    b: &MetadataScope,
+) -> Result<(), String> {
+    use nv_stx_metadata::authority::{MAX_SCAN_READ, ScopedRange};
+    let one = ids(BucketId::from_bytes(run_bytes(0xD1)?), "bucket")?;
+    let two = ids(BucketId::from_bytes(run_bytes(0xD2)?), "bucket")?;
+    let hk = |bucket: BucketId, k: &str| -> Result<ObjectHeadKey, String> {
+        Ok(ObjectHeadKey {
+            bucket,
+            key: key(k)?,
+        })
+    };
+    let write = |s: MetadataScope, bucket: BucketId, k: &'static str| async move {
+        let g = ids(
+            InternalGenerationId::from_bytes(run_bytes(0xD3)?),
+            "generation",
+        )?;
+        let commit = run_bytes(0xD4)?;
+        let mut t = auth
+            .begin(&s, TxnOptions::publication(s.deadline()))
+            .await
+            .map_err(|e| format!("begin: {:?}", e.code()))?;
+        let (vk, h) = (
+            ObjectVersionKey {
+                bucket,
+                key: key(k)?,
+                generation: g,
+            },
+            hk(bucket, k)?,
+        );
+        let staged = t
+            .put(&vk, &version(&g, 1, &commit))
+            .and_then(|()| t.put_if_revision(&h, &head(&g, 1, 1, &commit), None));
+        if let Err(e) = staged {
+            let _ = t.rollback().await;
+            return Err(format!("{k} stage: {:?}", e.code()));
+        }
+        t.commit(Some(marker(&commit, bucket, k, &g)))
+            .await
+            .map(|_| ())
+            .map_err(|e| format!("{k} commit: {:?}", e.code()))
+    };
+    for (s, bucket, k) in [
+        (a, one, "s31-a"),
+        (a, one, "s31-b"),
+        (a, one, "s31-c"),
+        (a, two, "s31-x"),
+        (b, one, "s31-z"),
+    ] {
+        write(s.clone(), bucket, k).await?;
+    }
+    let scan = |s: MetadataScope, r: ScopedRange<ObjectHead>, limit: u32| async move {
+        let mut t = auth
+            .begin(&s, TxnOptions::publication(s.deadline()))
+            .await
+            .map_err(|e| e.code())?;
+        let got = t.scan(&r, limit).await;
+        let _ = t.rollback().await;
+        got.map_err(|e| e.code()).map(|rows| {
+            rows.into_iter()
+                .map(|(k, v)| {
+                    (
+                        k.bucket,
+                        String::from_utf8_lossy(k.key.as_bytes()).into_owned(),
+                        v.record.last_version_seq,
+                    )
+                })
+                .collect::<Vec<_>>()
+        })
+    };
+    let want = |b: BucketId, ks: &[&str]| -> Vec<(BucketId, String, u64)> {
+        ks.iter().map(|k| (b, (*k).to_owned(), 1)).collect()
+    };
+    // ALLOW: A's three rows under the first bucket, in key order, bodies decoded
+    let got = scan(a.clone(), ScopedRange::lead(&one), MAX_SCAN_READ).await;
+    if got != Ok(want(one, &["s31-a", "s31-b", "s31-c"])) {
+        return Err(format!("A lead scan: {got:?}"));
+    }
+    // paging: one row after s31-a
+    let got = scan(
+        a.clone(),
+        ScopedRange::lead(&one).after(hk(one, "s31-a")?),
+        1,
+    )
+    .await;
+    if got != Ok(want(one, &["s31-b"])) {
+        return Err(format!("A paged scan: {got:?}"));
+    }
+    // DENY (tenancy): B, under the same bucket, sees only its own row
+    let got = scan(b.clone(), ScopedRange::lead(&one), MAX_SCAN_READ).await;
+    if got != Ok(want(one, &["s31-z"])) {
+        return Err(format!("B lead scan: {got:?}"));
+    }
+    // DENY: a resume key outside the range and limits outside 1..=256 are refused
+    for (r, limit) in [
+        (ScopedRange::lead(&one).after(hk(two, "s31-x")?), 5),
+        (ScopedRange::lead(&one), 0),
+        (ScopedRange::lead(&one), MAX_SCAN_READ + 1),
+    ] {
+        let got = scan(a.clone(), r, limit).await;
+        if got != Err(md::MD_KEY_MALFORMED) {
+            return Err(format!("refusal (limit {limit}): {got:?}"));
+        }
+    }
+    Ok(())
+}
+
 async fn s15_audit_sealer_reads(
     auth: &TikvAuthority,
     raw: &TransactionClient,
@@ -2060,6 +2176,7 @@ pub(crate) async fn run(
         "s15_audit_sealer_reads",
         s15_audit_sealer_reads(auth, raw, &a, &b, bucket, &g1).await,
     ));
+    out.push(("s31_scoped_scan", s31_scoped_scan(auth, &a, &b).await));
     out.push((
         "s16_shared_lock_waiters",
         s16_shared_lock_waiters(auth, &a, bucket).await,
