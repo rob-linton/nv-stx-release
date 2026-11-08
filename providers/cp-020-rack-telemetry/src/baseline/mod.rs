@@ -12,9 +12,10 @@
 //! - A cursor resumes or resets ([`Baseline::resume`], rulings R4 and R5). A reset is a typed outcome, not an error.
 //!
 //! Slice 2 (rulings S1-S4): a resume answers one page of at most [`PAGE_BYTES`] of entries with `more` (S1), and the
-//! intake caps a view's edges so that every view fits a page; one baseline-wide watermark makes a cursor behind
-//! skipped intervals or a freed scope reset `expired` (S2); a collector reports in a scope only through a section of
-//! that scope (S3); a scope idle for a ring window with no expected collector frees its slot (S4).
+//! intake caps a view's edges so that every view fits a page; a cursor a ring window behind the next interval, or
+//! behind its own scope's eviction, resets `expired`, which covers skipped intervals and freed scopes (S2, decided
+//! from the caller's scope alone); a collector reports in a scope only through a section of that scope (S3); a scope
+//! idle for a ring window with no expected collector frees its slot (S4).
 //!
 //! Slice-1 limits: no lease, assignment or topology check (a later slice), subset completeness is not checked (each
 //! `(collector, subset)` counts once), and intervals close only when the caller calls in (the provider does so at
@@ -245,9 +246,6 @@ pub struct Baseline {
     anchor: Option<(u64, Instant)>,
     /// The next interval to close; 0 before the anchor.
     next_k: u64,
-    /// The highest interval whose entries may be lost to some cursor, baseline-wide: intervals skipped without views
-    /// (more than a ring window due at once) and the last interval of every freed scope's ring (slice 2, S2 and S4).
-    lost_through: Option<u64>,
     counters: Counters,
 }
 
@@ -277,7 +275,6 @@ impl Baseline {
             rings: HashMap::new(),
             anchor: None,
             next_k: 0,
-            lost_through: None,
             counters: Counters::default(),
         }
     }
@@ -463,14 +460,10 @@ impl Baseline {
         self.closer.scopes()
     }
 
-    /// Records that every interval up to `k` may be lost to a cursor (S2, S4).
-    fn mark_lost(&mut self, k: u64) {
-        self.lost_through = Some(self.lost_through.map_or(k, |l| l.max(k)));
-    }
-
     /// Frees the slot of every scope that has no expected collector and whose ring holds no entry from the last
-    /// ring window, after closing interval `last` (slice 2, S4): its ring, its closer state and, through the lost
-    /// watermark, its cursors go together.
+    /// ring window, after closing interval `last` (slice 2, S4): its ring and its closer state go together. Its old
+    /// cursors are all a ring window behind `next_k` by then, so [`Baseline::resume`] resets them `expired` from the
+    /// cursor alone; freeing records nothing any other scope's resume could read.
     fn free_idle_scopes(&mut self, last: u64) {
         let window = self.cfg.ring_intervals.max(1);
         let idle: Vec<Scope> = self
@@ -486,19 +479,9 @@ impl Baseline {
             })
             .collect();
         for s in idle {
-            if let Some(ring) = self.rings.remove(&s) {
-                // SEAM-18 INV-TEL-26: a freed scope's old cursors reset as expired, never resume past its lost
-                // entries (and never into another scope's, INV-TEL-27: the tag binds the scope)
-                let through = ring
-                    .range()
-                    .map(|(_, to)| to)
-                    .into_iter()
-                    .chain(ring.evicted_through())
-                    .max();
-                if let Some(t) = through {
-                    self.mark_lost(t);
-                }
-            }
+            // SEAM-18 INV-TEL-09: freeing a scope leaves no baseline-wide trace, so whether some scope was freed can
+            // never be inferred from another scope's resume outcome
+            self.rings.remove(&s);
             self.closer.free_scope(&s);
         }
     }
@@ -538,9 +521,9 @@ impl Baseline {
                 .counters
                 .skipped_intervals
                 .saturating_add(first - self.next_k);
-            // SEAM-18 INV-TEL-26: one baseline-wide watermark, so a cursor behind the skip resets as expired even for a
-            // scope whose ring did not exist yet (S2)
-            self.mark_lost(first - 1);
+            // SEAM-18 INV-TEL-26: after this close `next_k` is `first + window`, so every cursor issued before the skip
+            // (seq at most the old `next_k`, below `first`) is a ring window behind and resets expired in `resume`,
+            // whether or not its scope had a ring (S2)
             self.next_k = first;
         }
         let mut closed = 0u64;
@@ -600,17 +583,32 @@ impl Baseline {
                 if !cursor::tags_equal(&c.tag, &tag) {
                     return Resume::Reset(ResetReason::SnapshotRequired);
                 }
-                if c.seq > self.next_k {
-                    return Resume::Reset(ResetReason::SnapshotRequired);
-                }
-                // SEAM-18 INV-TEL-26: entries after the cursor were dropped from this ring, skipped baseline-wide, or
-                // lost with a freed scope: reset, never a silent skip
-                let evicted = ring
-                    .and_then(replay::Ring::evicted_through)
-                    .is_some_and(|e| e >= c.seq);
-                let lost = self.lost_through.is_some_and(|l| l >= c.seq);
-                if evicted || lost {
-                    return Resume::Reset(ResetReason::Expired);
+                // SEAM-18 INV-TEL-09: from here the outcome reads only the cursor, this scope's own ring and `next_k`;
+                // no other scope's state (its ring, its freeing, its last entry) can change it, so a resume reveals
+                // nothing of foreign activity
+                let held =
+                    ring.is_some_and(|r| r.since(c.seq).first().is_some_and(|v| v.seq == c.seq));
+                if !held && c.seq != self.next_k {
+                    // SEAM-18 INV-TEL-26: a cursor a ring window behind the next interval resets expired, whatever its
+                    // scope held: that covers intervals skipped while idle and every cursor of a freed scope
+                    let window = self.cfg.ring_intervals.max(1);
+                    if c.seq
+                        .checked_add(window)
+                        .is_some_and(|end| end <= self.next_k)
+                    {
+                        return Resume::Reset(ResetReason::Expired);
+                    }
+                    // SEAM-18 INV-TEL-26: below the ring's first retained entry, inside the window (an eviction):
+                    // reset, never a silent skip
+                    if ring
+                        .and_then(replay::Ring::range)
+                        .is_some_and(|(first, _)| c.seq < first)
+                    {
+                        return Resume::Reset(ResetReason::Expired);
+                    }
+                    if c.seq > self.next_k {
+                        return Resume::Reset(ResetReason::SnapshotRequired);
+                    }
                 }
                 c.seq
             }

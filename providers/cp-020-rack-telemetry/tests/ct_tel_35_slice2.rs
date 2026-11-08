@@ -10,6 +10,10 @@
 //!   in A and reporting in B.
 //! - S4, scope slot expiry: every slot filled, then idle past the window, and a new scope is accepted; a scope still
 //!   receiving checkpoints is never freed; after B takes A's freed slot, A's old cursor resets and never resumes.
+//! - Review HIGH on slice 2 (owner ruling): a resume outcome depends on the caller's scope alone. Tenant A's
+//!   outcomes are byte-identical whether or not another scope B received checkpoints, went idle and was freed,
+//!   including A's null-cursor cursor on a scope with no ring (INV-TEL-09); and a winding-down scope pages through its
+//!   whole ring even after another scope with a higher last entry was freed (review MED1).
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)] // an integration-test file; SEAM-01 §3.11
 
 mod common;
@@ -20,7 +24,7 @@ use common::*;
 use nv_stx_cp_020_rack_telemetry::baseline::{
     Baseline, BaselineConfig, Completeness, Edge, MAX_COLLECTORS_PER_SCOPE, MAX_SCOPES,
     MAX_VIEW_EDGES, PAGE_BYTES, REPLY_BUDGET, REPLY_ENVELOPE, Refused, ResetReason, Resume, Scope,
-    View,
+    View, cursor,
 };
 use nv_stx_extension_api::provider_channel::frame::DEFAULT_MAX_BODY;
 use nv_stx_telemetry::live::traffic::{
@@ -335,7 +339,7 @@ fn s4_tenancy_after_b_takes_a_freed_slot_a_old_cursor_resets_and_never_resumes()
         .ingest(&checkpoint(C2, k0 + 5, &[sb]), t0 + SECOND * 5)
         .unwrap();
     assert_eq!(r.ignored_sections, 1);
-    // one interval at a time (no skip, so only the freed-scope watermark can expire A's cursors) until A is freed
+    // one interval at a time (no skip) until A is freed; by then A's old cursors are a ring window behind
     let mut i = 5u32;
     while b.retained(&sa).is_some() || b.scopes() > 0 {
         b.close_due(t0 + SECOND * i + MS * 500);
@@ -369,4 +373,250 @@ fn s4_tenancy_after_b_takes_a_freed_slot_a_old_cursor_resets_and_never_resumes()
     // the paired positive: B's own cursor resumes
     let (_, rest, _) = resumed(b.resume(&sb, Some(&b_cursor)));
     assert!(rest.is_empty());
+}
+
+// ---- Review HIGH on slice 2: a resume outcome depends on the caller's scope alone ----
+
+/// The `seq` a cursor names.
+fn cursor_seq(text: &str) -> u64 {
+    cursor::decode(text)
+        .expect("a cursor this baseline issued")
+        .seq
+}
+
+/// The `next_cursor` of a resume, or a panic naming the reset.
+fn next_of(r: Resume) -> String {
+    resumed(r).2
+}
+
+/// A third collector, feeding tenant A's winding-down scope.
+const C3: [u8; 16] = [0xc3; 16];
+
+/// Tenant A's resume outcomes over one fixed sequence of cursors and instants, in a baseline where scope B (another
+/// tenant, fed by its own collector C2) either received checkpoints for its first six intervals, then went idle and
+/// was freed (`with_b`), or never appeared. A's inputs, the instants and the cursors are the same in both runs.
+///
+/// Tenant A has three scopes: `a_ring`, fed every interval; `a_bare`, never fed, so never with a ring; and `a_wind`,
+/// fed by C3 one interval longer than B, so it winds down and is freed one interval after B. In the interval between
+/// the two, `a_wind`'s ring still holds entries at or below B's last entry.
+fn tenant_a_outcomes(t0: Instant, with_b: bool) -> Vec<(String, Resume)> {
+    let mut b = baseline();
+    let k0 = 1u64;
+    let a_ring = scope_a();
+    let a_bare = Scope {
+        tenant: scope_a().tenant,
+        namespace: [0x0d; 16],
+    };
+    let a_wind = Scope {
+        tenant: scope_a().tenant,
+        namespace: [0x0e; 16],
+    };
+    let a_scopes = [("bare", a_bare), ("ring", a_ring), ("wind", a_wind)];
+    let sb = scope_b();
+    let at = |k: u64| t0 + SECOND * u32::try_from(k - k0).unwrap();
+    let mut out: Vec<(String, Resume)> = Vec::new();
+    // k0: A's checkpoint anchors the schedule in both runs
+    b.ingest(&checkpoint(C1, k0, &[a_ring]), at(k0)).unwrap();
+    b.ingest(&checkpoint(C3, k0, &[a_wind]), at(k0)).unwrap();
+    if with_b {
+        b.ingest(&checkpoint(C2, k0, &[sb]), at(k0)).unwrap();
+    }
+    // before anything closes: null-cursor resumes name k0, the next interval, as the first entry not received
+    let r = b.resume(&a_bare, None);
+    let null_bare = next_of(r.clone());
+    assert_eq!(cursor_seq(&null_bare), k0);
+    out.push(("k0 a_bare null".into(), r));
+    let r = b.resume(&a_ring, None);
+    let null_ring = next_of(r.clone());
+    out.push(("k0 a_ring null".into(), r));
+    let mut held: Vec<(&str, String)> = vec![("null_bare", null_bare), ("null_ring", null_ring)];
+    let b_freed_at = k0 + 5 + 59 + 60; // B's last view (missing C2) is k0 + 64; freed once k0 + 124 has closed
+    let mut b_had_a_ring = false;
+    for k in k0 + 1..=b_freed_at + 12 {
+        // closes k - 1 (its deadline is 400 ms after its end), then A (and B while it is fed) checkpoint k
+        b.close_due(at(k));
+        b.ingest(&checkpoint(C1, k, &[a_ring]), at(k) + MS * 10)
+            .unwrap();
+        if k <= k0 + 6 {
+            b.ingest(&checkpoint(C3, k, &[a_wind]), at(k) + MS * 10)
+                .unwrap();
+        }
+        if with_b && k <= k0 + 5 {
+            b.ingest(&checkpoint(C2, k, &[sb]), at(k) + MS * 10)
+                .unwrap();
+        }
+        b_had_a_ring |= b.retained(&sb).is_some();
+        if k == k0 + 10 {
+            held.push(("ring_mid", b.cursor(&a_ring, k0 + 3)));
+            held.push(("bare_mid", next_of(b.resume(&a_bare, None))));
+            // cursors into a_wind's ring: after a_wind winds down it keeps k0+6..=k0+65, and B's last entry is
+            // k0+64
+            held.push(("wind_first", b.cursor(&a_wind, k0 + 6)));
+            held.push(("wind_30", b.cursor(&a_wind, k0 + 30)));
+            held.push(("wind_64", b.cursor(&a_wind, k0 + 64)));
+        }
+        if k == b_freed_at {
+            // taken just before B is freed (B is freed by the close at the start of the next step)
+            held.push(("bare_late", next_of(b.resume(&a_bare, None))));
+            held.push(("ring_late", next_of(b.resume(&a_ring, None))));
+        }
+        // every held cursor on every scope of A (a cursor on another scope of A resets: the tag binds the scope)
+        for (name, c) in &held {
+            for (s_name, s) in &a_scopes {
+                out.push((
+                    format!("k0+{} {name} @{s_name}", k - k0),
+                    b.resume(s, Some(c)),
+                ));
+            }
+        }
+        for (s_name, s) in &a_scopes {
+            out.push((format!("k0+{} {s_name} null", k - k0), b.resume(s, None)));
+        }
+    }
+    // the two runs really differ in B: with B, B held a ring and was then freed
+    assert_eq!(b_had_a_ring, with_b);
+    assert_eq!(b.retained(&sb), None);
+    assert_eq!(b.retained(&a_wind), None, "a_wind is freed too by the end");
+    assert_eq!(b.scopes(), 1, "only a_ring holds a slot");
+    out
+}
+
+#[test]
+fn high_tenant_a_resume_outcomes_are_identical_whether_or_not_scope_b_was_fed_and_freed() {
+    let t0 = Instant::now();
+    let with_b = tenant_a_outcomes(t0, true);
+    let without_b = tenant_a_outcomes(t0, false);
+    assert_eq!(with_b.len(), without_b.len());
+    for ((label, x), (label_y, y)) in with_b.iter().zip(&without_b) {
+        assert_eq!(label, label_y);
+        // byte-identical: outcome, entries and next_cursor, through their full Debug text
+        assert_eq!(
+            format!("{x:?}"),
+            format!("{y:?}"),
+            "{label}: tenant A's outcome depends on whether scope B was fed and freed"
+        );
+        assert_eq!(x, y, "{label}");
+    }
+    let find = |label: &str| {
+        with_b
+            .iter()
+            .find(|(l, _)| l == label)
+            .map(|(_, r)| r.clone())
+            .unwrap_or_else(|| panic!("no outcome {label}"))
+    };
+    // A's null-cursor cursor on its ring-less scope, presented after B was freed: a ring window behind, expired in
+    // both runs (it resumed without B and reset with B before the owner ruling)
+    assert_eq!(
+        reset(find("k0+125 null_bare @bare")),
+        ResetReason::Expired,
+        "k0 + 60 <= next_k"
+    );
+    // the paired positives: a fresh ring-less cursor resumes empty; A's ring resumes with its entries
+    let (retained, entries, _) = resumed(find("k0+125 bare_late @bare"));
+    assert_eq!((retained, entries.len()), (None, 0));
+    // after B was freed and before a_wind is: a_wind's cursors at or below B's last entry (k0+64) still resume over
+    // its winding-down ring (review MED1), with exactly the entries from the cursor on
+    let (retained, entries, _) = resumed(find("k0+125 wind_30 @wind"));
+    assert_eq!(retained, Some((7, 66)));
+    assert_eq!(seqs(&entries), (31..=66).collect::<Vec<_>>());
+    let (_, entries, _) = resumed(find("k0+125 wind_64 @wind"));
+    assert_eq!(seqs(&entries), vec![65, 66]);
+    // once a_wind itself is freed its cursors are a ring window behind: expired
+    assert_eq!(reset(find("k0+126 wind_30 @wind")), ResetReason::Expired);
+    // a cursor of one scope of A presented on another resets
+    assert_eq!(
+        reset(find("k0+125 wind_30 @ring")),
+        ResetReason::SnapshotRequired
+    );
+    let (_, entries, _) = resumed(find("k0+125 ring_late @ring"));
+    assert_eq!(seqs(&entries), vec![125]);
+    let (_, entries, _) = resumed(find("k0+20 null_ring @ring"));
+    assert_eq!(seqs(&entries), (1..=20).collect::<Vec<_>>());
+    // the outcomes are not all of one kind
+    assert!(
+        with_b
+            .iter()
+            .any(|(_, r)| matches!(r, Resume::Reset(ResetReason::Expired)))
+    );
+    assert!(
+        with_b
+            .iter()
+            .any(|(_, r)| matches!(r, Resume::Resumed { entries, .. } if !entries.is_empty()))
+    );
+}
+
+#[test]
+fn med1_a_winding_down_scope_pages_its_whole_ring_after_a_scope_with_a_higher_last_entry_was_freed()
+{
+    // a small page, so the winding-down ring spans several pages
+    let mut b = with(|c| c.page_bytes = 2048);
+    let t0 = Instant::now();
+    let (sx, sy) = (scope_a(), scope_b());
+    let k0 = 1u64;
+    let (last_y, last_x) = (k0 + 9, k0 + 10);
+    let at = |k: u64| t0 + SECOND * u32::try_from(k - k0).unwrap();
+    for k in k0..=last_x {
+        b.close_due(at(k));
+        b.ingest(&checkpoint(C1, k, &[sx]), at(k) + MS * 10)
+            .unwrap();
+        if k <= last_y {
+            b.ingest(&checkpoint(C2, k, &[sy]), at(k) + MS * 10)
+                .unwrap();
+        }
+    }
+    // both collectors stop; one interval at a time until Y is freed
+    let mut k = last_x;
+    let mut y_last = 0u64;
+    while let Some((_, to)) = b.retained(&sy) {
+        y_last = to;
+        b.close_due(at(k) + MS * 500);
+        k += 1;
+        assert!(
+            k < last_x + 400,
+            "Y must be freed once idle past the window"
+        );
+    }
+    // X winds down: no expected collector left, its ring still held, its slot not yet freed
+    assert_eq!(b.collectors(), 0);
+    assert_eq!(b.scopes(), 1);
+    let (x_first, x_last) = b.retained(&sx).expect("X is not freed yet");
+    assert_eq!((x_first, x_last), (last_x, last_x + 59));
+    assert_eq!(y_last, last_y + 59);
+    assert!(
+        y_last > x_first,
+        "Y's last entry lies above X's first page cursors"
+    );
+
+    let all: Vec<u64> = (x_first..=x_last).collect();
+    let mut got: Vec<u64> = Vec::new();
+    let mut cursor: Option<String> = None;
+    let mut pages = 0;
+    let mut covered = 0; // page cursors at or below Y's last entry: the ones a baseline-wide watermark expired
+    loop {
+        let (_, entries, next, more) = page(b.resume(&sx, cursor.as_deref()));
+        pages += 1;
+        assert!(
+            !entries.is_empty(),
+            "page {pages} of a non-empty rest holds an entry"
+        );
+        let used: usize = entries.iter().map(|v| v.encoded_len() + 1).sum();
+        assert!(used <= 2048, "page {pages} carries {used} bytes");
+        got.extend(seqs(&entries));
+        if !more {
+            assert_eq!(next, b.cursor(&sx, b.next_interval()));
+            break;
+        }
+        assert_eq!(next, b.cursor(&sx, all[got.len()]), "page {pages}");
+        if cursor_seq(&next) <= y_last {
+            covered += 1;
+        }
+        cursor = Some(next);
+        assert!(pages < 100, "paging must end");
+    }
+    assert!(pages >= 2, "the ring spans more than one page ({pages})");
+    assert!(
+        covered >= 1,
+        "a page cursor at or below Y's last entry was resumed"
+    );
+    assert_eq!(got, all, "every entry exactly once, oldest first");
 }
