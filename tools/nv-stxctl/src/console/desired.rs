@@ -1,9 +1,10 @@
 //! `nv-stxctl console devices desired-state …` (WP-D3-29 desired state; nv-stx3's SEAM-23 ruling D329d-R7 of
 //! 8 November 2026): a registered device's desired state, through the console client of [`super`].
 //!
-//! - `console devices desired-state <node_id>`: `GET /v1/system/registered-devices/{node_id}/desired-state`.
-//! - `console devices desired-state <node_id> --file <json> --if-match <rev>`: `PUT` on the same path with the file's
-//!   document and `If-Match: "r<rev>"` (`0` before the first PUT).
+//! - `console devices desired-state show <node_id>`: `GET /v1/system/registered-devices/{node_id}/desired-state`.
+//! - `console devices desired-state set <node_id> --file <json> --if-match <rev>`: `PUT` on the same path with the
+//!   file's document and `If-Match: "r<rev>"` (`0` before the first PUT). The one desired-state CLI, in nv-stx4's
+//!   `show|set` shape (XO ruling, 8 November 2026).
 //!
 //! A `node_id` that is not a node ID, a malformed revision, only one of `--file` and `--if-match`, and a file that is
 //! not one JSON object of at most 16 KiB (the console's body cap) are refused before any connection. The console
@@ -44,11 +45,13 @@ fn revision(s: &str) -> Result<u64, String> {
         })
 }
 
-/// Parses `desired-state <node_id>` with the `--if-match` and `--file` values if given: neither shows, both set.
+/// Parses `desired-state show <node_id>` (`set` false: no `--if-match` or `--file`) or `desired-state set <node_id>`
+/// (`set` true: both).
 ///
 /// # Errors
 /// A usage message.
 pub(crate) fn parse(
+    set: bool,
     node_id: &str,
     if_match: Option<&str>,
     file: Option<&str>,
@@ -56,15 +59,19 @@ pub(crate) fn parse(
     let node_id = NodeId::parse_text(node_id)
         .map(|_| node_id.to_owned())
         .map_err(|_| format!("{node_id} is not a node ID (nd_…)"))?;
-    match (if_match, file) {
-        (None, None) => Ok(DesiredCommand::Show(node_id)),
-        (Some(m), Some(f)) => Ok(DesiredCommand::Set {
+    match (set, if_match, file) {
+        (false, None, None) => Ok(DesiredCommand::Show(node_id)),
+        (false, _, _) => Err(
+            "`desired-state show` takes no --file or --if-match; use `desired-state set`"
+                .to_owned(),
+        ),
+        (true, Some(m), Some(f)) => Ok(DesiredCommand::Set {
             node_id,
             file: f.to_owned(),
             revision: revision(m)?,
         }),
-        _ => {
-            Err("setting a desired state needs both --file <json> and --if-match <rev>".to_owned())
+        (true, _, _) => {
+            Err("`desired-state set` needs both --file <json> and --if-match <rev>".to_owned())
         }
     }
 }

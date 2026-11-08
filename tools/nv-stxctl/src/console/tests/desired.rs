@@ -40,7 +40,7 @@ fn desired_state_show_and_set_send_their_route_revision_and_document() {
             .to_string();
     for (verb, line, if_match, body) in [
         (
-            vec!["console", "devices", "desired-state", NODE],
+            vec!["console", "devices", "desired-state", "show", NODE],
             format!("GET {item} HTTP/1.1"),
             None,
             String::new(),
@@ -50,6 +50,7 @@ fn desired_state_show_and_set_send_their_route_revision_and_document() {
                 "console",
                 "devices",
                 "desired-state",
+                "set",
                 NODE,
                 "--file",
                 &doc,
@@ -65,6 +66,7 @@ fn desired_state_show_and_set_send_their_route_revision_and_document() {
                 "console",
                 "devices",
                 "desired-state",
+                "set",
                 NODE,
                 "--if-match",
                 "r3",
@@ -118,6 +120,7 @@ fn desired_state_arguments_are_checked_before_any_connection() {
             "console",
             "devices",
             "desired-state",
+            "set",
             NODE,
             "--file",
             file,
@@ -130,20 +133,55 @@ fn desired_state_arguments_are_checked_before_any_connection() {
     };
     let words = |w: &[&str]| -> Vec<String> { w.iter().map(|s| (*s).to_owned()).collect() };
     let bad: Vec<Vec<String>> = vec![
-        words(&["console", "devices", "desired-state", "nd_x"]),
+        words(&["console", "devices", "desired-state", "show", "nd_x"]),
         words(&[
             "console",
             "devices",
             "desired-state",
+            "show",
             "../registered-devices",
         ]),
         words(&["console", "devices", "desired-state"]),
-        words(&["console", "devices", "desired-state", NODE, "extra"]),
-        words(&["console", "devices", "desired-state", NODE, "--file", &ok]),
+        words(&["console", "devices", "desired-state", "show"]),
+        // the bare form of the earlier shape, and an unknown sub-verb (XO ruling: show|set only)
+        words(&["console", "devices", "desired-state", NODE]),
+        words(&["console", "devices", "desired-state", "get", NODE]),
+        words(&["console", "devices", "desired-state", "show", NODE, "extra"]),
+        // show takes no set flags; set needs both
         words(&[
             "console",
             "devices",
             "desired-state",
+            "show",
+            NODE,
+            "--file",
+            &ok,
+            "--if-match",
+            "1",
+        ]),
+        words(&[
+            "console",
+            "devices",
+            "desired-state",
+            "show",
+            NODE,
+            "--if-match",
+            "1",
+        ]),
+        words(&[
+            "console",
+            "devices",
+            "desired-state",
+            "set",
+            NODE,
+            "--file",
+            &ok,
+        ]),
+        words(&[
+            "console",
+            "devices",
+            "desired-state",
+            "set",
             NODE,
             "--if-match",
             "1",
