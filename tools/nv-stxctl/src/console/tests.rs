@@ -866,3 +866,70 @@ fn deny_looks_up_the_user_code_then_denies_that_authorization() {
 }
 
 mod groups;
+
+const EG: &str = "eg_00000000000000000000000001";
+const GRANTS: &str =
+    r#"{"items":[{"enrollment_grant_id":"eg_00000000000000000000000001","state":"active"}]}"#;
+const UNAUTHENTICATED: &str = "{\"type\":\"urn:nv-stx:problem:unauthenticated\",\"title\":\"Unauthenticated\",\
+\"status\":401,\"code\":\"unauthenticated\",\"detail_code\":\"AUZ_TOKEN_INVALID\",\"detail\":\"Log in again.\",\
+\"request_id\":\"rq_00000000000000000000000000\",\"retry\":{\"class\":\"no\"},\"effect\":\"none\"}";
+
+/// ALLOW: `grants list` and `grants show <eg>` read the console's enrollment grants with the bearer, and print the
+/// body. DENY: the console's 401 (an expired or revoked session) is exit 3 with nothing on stdout; a request sent
+/// without a token carries no `Authorization` and gets the same; a malformed grant ID never connects.
+#[test]
+fn grants_list_and_show_read_the_enrollment_grants_with_the_bearer_only() {
+    let f = Fixture::new("grants");
+    for (verb, line) in [
+        (
+            vec!["console", "grants", "list"],
+            "GET /v1/system/enrollment-grants HTTP/1.1\r\n".to_owned(),
+        ),
+        (
+            vec!["console", "grants", "show", EG],
+            format!("GET /v1/system/enrollment-grants/{EG} HTTP/1.1\r\n"),
+        ),
+    ] {
+        // ALLOW
+        let got = serve_script(&f.l, &f.cfg, vec![(200, GRANTS)]);
+        let (code, out, err) = f.call(&f.pin, &verb);
+        assert_eq!(code, 0, "{verb:?}: {err}");
+        let head = String::from_utf8(got.recv().unwrap()).unwrap();
+        assert!(head.starts_with(&line), "{head}");
+        assert!(
+            head.contains("\r\nAuthorization: Bearer nvx1a_adminsecret\r\n"),
+            "{head}"
+        );
+        assert_eq!(out, format!("{GRANTS}\n"));
+        // DENY: the console refuses the session
+        let got = serve_script(&f.l, &f.cfg, vec![(401, UNAUTHENTICATED)]);
+        let (code, out, err) = f.call(&f.pin, &verb);
+        assert_eq!(code, 3, "{verb:?}: {err}");
+        assert!(!out.contains("enrollment_grant_id"), "{out}");
+        let _ = got.recv().unwrap();
+        // DENY: no token, no Authorization header, and the console's 401
+        let got = serve_script(&f.l, &f.cfg, vec![(401, UNAUTHENTICATED)]);
+        let p = pin_text(&f.pin);
+        let mut a = vec!["--authority", "console", "--endpoint", &f.ep, "--pin", &p];
+        a.extend(&verb);
+        let (code, out, err) = cli(&a, &xdg(&f.d));
+        assert_eq!(code, 3, "{verb:?}: {err}");
+        assert!(!out.contains("enrollment_grant_id"), "{out}");
+        let head = String::from_utf8(got.recv().unwrap()).unwrap();
+        assert!(
+            !head.to_ascii_lowercase().contains("\r\nauthorization:"),
+            "{head}"
+        );
+    }
+    for bad in [
+        "eg_x",
+        "../enrollment-grants",
+        "nd_00000000000000000000000001",
+        "eg_00000000000000000000000001/revoke",
+    ] {
+        let (code, _, err) = f.call(&f.pin, &["console", "grants", "show", bad]);
+        assert_eq!(code, EXIT_USAGE, "{bad}: {err}");
+        assert!(no_connection(&f.l), "{bad} connected");
+    }
+    let _ = std::fs::remove_dir_all(&f.d);
+}

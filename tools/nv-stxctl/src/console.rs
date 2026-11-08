@@ -27,6 +27,10 @@
 //!   `POST /v1/system/device-authorizations/{dz}/deny` `{reason}`; the card's redeem then fails
 //!   (`CON_AUTHORIZATION_DENIED`). The same exits as approve: no pending authorization is 5 with nothing sent, a lost
 //!   answer to the deny is 12.
+//! - `console grants list` and `console grants show <eg_id>` (WP-D1-14; SEAM-23 §3.4.5):
+//!   `GET /v1/system/enrollment-grants[/{eg}]`, the unattended enrollment grants' metadata (state, expiry, the allowed
+//!   fingerprints and delegated actions; never the signed grant or its digest). Read-only; an unknown grant is the
+//!   console's concealed 404, exit 5. The ID is checked as an `EnrollmentGrantId` before any connection.
 //! - `--pin` (or a console profile's `pin`) is `sha256:` and 64 lowercase hex digits: the SHA-256 of the console's
 //!   TLS anchor certificate DER, the `ca_sha256` that `nv-stx-console pin` prints and a card registers (SEAM-23
 //!   §3.4.1), never an SPKI hash. The connection is verified only by SEAM-13's `console_client_config`: TLS 1.3, the
@@ -49,7 +53,7 @@ use nv_stx_errors::{Effect, ErrorKind};
 use nv_stx_identity::node::NodeFingerprint;
 use nv_stx_identity::tls::console::{ConsolePin, console_client_config};
 use nv_stx_mgmt_api::health::get_request;
-use nv_stx_types::id::DeviceAuthorizationId;
+use nv_stx_types::id::{DeviceAuthorizationId, EnrollmentGrantId};
 
 use crate::remote::{
     EXIT_INTERNAL, EXIT_USAGE, Failure, Output, OwnerCheck, exchange_over, load_token, output,
@@ -60,6 +64,8 @@ use crate::remote::{
 const REGISTERED_DEVICES_PATH: &str = "/v1/system/registered-devices";
 /// The device authorizations (SEAM-23 §3.4.3).
 const DEVICE_AUTHORIZATIONS_PATH: &str = "/v1/system/device-authorizations";
+/// The unattended enrollment grants (SEAM-23 §3.4.5).
+const ENROLLMENT_GRANTS_PATH: &str = "/v1/system/enrollment-grants";
 /// The seam's default delegation for an enrolled card (SEAM-23 §3.5.3, the PDK-role default column): `standard` (groups
 /// 1-6) plus `dev`, in code order; group 8 `transfer` is never in a default (OD-CON-14).
 const DEFAULT_ACTIONS: [&str; 7] = [
@@ -110,6 +116,10 @@ pub(crate) enum ConsoleCommand {
     },
     /// `console groups …` (WP-D3-29 task 5; [`groups`]).
     Groups(groups::GroupsCommand),
+    /// `console grants list`: `GET /v1/system/enrollment-grants`.
+    GrantsList,
+    /// `console grants show <eg_id>`: `GET /v1/system/enrollment-grants/{eg}`.
+    GrantsShow(String),
 }
 
 impl ConsoleCommand {
@@ -287,12 +297,18 @@ pub(crate) fn parse_argv_with(
                 reason: reason.to_owned(),
             }
         }
+        ["console", "grants", "list"] => ConsoleCommand::GrantsList,
+        ["console", "grants", "show", id] => ConsoleCommand::GrantsShow(
+            EnrollmentGrantId::parse_text(id)
+                .map(|_| (*id).to_owned())
+                .map_err(|_| format!("{id} is not an enrollment grant ID (eg_…)"))?,
+        ),
         _ => {
             return Err(
                 "console authority serves `console devices list|show <node_id>`, `console authorizations list \
                  [--user-code <code>]`, `console authorizations approve <user_code> --fingerprint nvfp1:… \
-                 [--actions <a,b>] [--reason <text>]` and `console authorizations deny <user_code> [--reason \
-                 <text>]`; node verbs need node authority"
+                 [--actions <a,b>] [--reason <text>]`, `console authorizations deny <user_code> [--reason \
+                 <text>]` and `console grants list|show <eg_id>`; node verbs need node authority"
                     .to_owned(),
             );
         }
@@ -481,6 +497,8 @@ pub(crate) fn run(
     let (target, approve) = match &c.command {
         ConsoleCommand::DevicesList => (REGISTERED_DEVICES_PATH.to_owned(), None),
         ConsoleCommand::DevicesShow(id) => (format!("{REGISTERED_DEVICES_PATH}/{id}"), None),
+        ConsoleCommand::GrantsList => (ENROLLMENT_GRANTS_PATH.to_owned(), None),
+        ConsoleCommand::GrantsShow(id) => (format!("{ENROLLMENT_GRANTS_PATH}/{id}"), None),
         ConsoleCommand::AuthorizationsList { user_code: None } => {
             (format!("{DEVICE_AUTHORIZATIONS_PATH}?state=pending"), None)
         }
