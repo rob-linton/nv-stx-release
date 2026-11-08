@@ -2521,14 +2521,21 @@ impl Conn {
                     "exec: relay pool bound"
                 );
                 let p = std::sync::Arc::new(p);
-                // R-E read-into-slot: one kernel ledger over the session's slots; without it every relayed GET copies
-                match nv_stx_kernel::resources::buffers::HostPool::over_slots(
-                    p.slot_memory(),
-                    nv_stx_kernel::resources::buffers::Reuse::SameNamespace,
-                ) {
-                    Ok(slots) => self.relay_slots = Some(slots),
-                    Err(e) => {
-                        tracing::warn!(err = ?e, "exec: no slot ledger over the relay pool; relayed GETs copy")
+                // R-E read-into-slot: one kernel ledger over the session's slots, only when a slot is the engine's
+                // read window (1 MiB), so every whole-object read fits one slot. A session with a ledger reads into
+                // its slots and never copies (a handed-off slot refuses `RelayPool::write`); one without it copies
+                // every relayed GET as before
+                let read_window =
+                    usize::try_from(nv_stx_encoded_store::store::MAX_READ_WINDOW).ok();
+                if read_window == Some(p.slot_size()) {
+                    match nv_stx_kernel::resources::buffers::HostPool::over_slots(
+                        p.slot_memory(),
+                        nv_stx_kernel::resources::buffers::Reuse::SameNamespace,
+                    ) {
+                        Ok(slots) => self.relay_slots = Some(slots),
+                        Err(e) => {
+                            tracing::warn!(err = ?e, "exec: no slot ledger over the relay pool; relayed GETs copy")
+                        }
                     }
                 }
                 self.relay = Some(p);

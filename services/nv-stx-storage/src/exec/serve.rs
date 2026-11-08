@@ -118,6 +118,17 @@ fn relay_band(relay: bool, served: u64) -> Egress {
     }
 }
 
+/// R-E read-into-slot: whether a GET the band relays (`relay`) stays relayed on a session with a slot ledger
+/// (`ledger`). With a ledger only slot mode relays (a handed-off slot refuses the copy path's write until the ledger
+/// takes it back); any other GET there is served inline and announced (`(false, true)`). Without a ledger nothing
+/// changes.
+fn ledger_egress(relay: bool, ledger: bool, slot_mode: bool) -> (bool, bool) {
+    match (relay, ledger, slot_mode) {
+        (true, true, false) => (false, true),
+        _ => (relay, false),
+    }
+}
+
 /// (operator q44 R-E) One GET window over the session's relay pool: waits for the lb's grant of window `seq` (its
 /// `WindowGrant` entries arrive in window order, ahead of the windows they open), copies `chunk` into that slot, then
 /// posts `WindowPosted` naming the slot. Storage never writes a slot it was not granted for this window (SEAM-09
@@ -1161,6 +1172,7 @@ impl SessionExec {
         // operator q44 R-E, the size band (XO ruling (ii), 8 November 2026): a LocalRelay GET is relayed only for a
         // served length in RELAY_BAND, where the relay wins; any other length is served inline, announced in
         // `Accepted.served_inline` before any window (INV-RPC-04)
+        let inline_window = window;
         let (relay, window, served_inline) = match relay_band(relay, meta.range.len()) {
             // one window per slot of the session's bound pool (the slot-size knob)
             Egress::Relay => match io.relay().map(|p| p.slot_size()) {
@@ -1172,7 +1184,7 @@ impl SessionExec {
         let Some(token) = payload_token() else {
             return code(RpcStatus::Failed, err::ERR_INTERNAL);
         };
-        let accepted = px::Accepted {
+        let mut accepted = px::Accepted {
             exec: Some(self.execution_ref(a)),
             commit_id: Vec::new(),
             windows: Vec::new(),
@@ -1214,6 +1226,16 @@ impl SessionExec {
             }),
             served_inline,
         };
+        // (after the head's last borrow of `get`: binding the slots needs it mutably)
+        // R-E read-into-slot (XO, 8 November 2026; SEAM-09 :345 ownership handoff): a relayed whole-object GET whose every
+        // read fits one slot of the session's ledger is read straight into the slots the lb grants, verified there, and
+        // handed off. A session with a ledger never copies into a slot (a slot it handed off refuses
+        // `RelayPool::write` until the ledger takes it back), so any other relayed GET on it is served inline, announced
+        // in `Accepted.served_inline`; a session without one copies its verified leases into the slots as before
+        let slot_mode = relay && whole && io.relay_slots().is_some_and(|p| get.bind_slots(p));
+        let (relay, declined) = ledger_egress(relay, io.relay_slots().is_some(), slot_mode);
+        accepted.served_inline |= declined;
+        let window = if relay { window } else { inline_window };
         if !io.send_event(event(px::stream_event::Event::Accepted(accepted))) {
             return code(RpcStatus::Failed, err::ERR_TRANSPORT_LOST);
         }
@@ -1222,10 +1244,6 @@ impl SessionExec {
         let mut sent: u64 = 0;
         // operator q44 R-E: the slots the lb granted this stream and storage has not yet written, in window order
         let mut grants = std::collections::VecDeque::new();
-        // R-E read-into-slot (XO, 8 November 2026; SEAM-09 :345 ownership handoff): a relayed whole-object GET whose every
-        // read fits one slot of the session's pool is read straight into the slots the lb grants, verified there, and
-        // handed off; any other relayed GET copies its verified leases into the slots as before
-        let slot_mode = relay && whole && io.relay_slots().is_some_and(|p| get.bind_slots(p));
         if slot_mode {
             let probe = get_probe();
             let started = std::time::Instant::now();
@@ -2766,6 +2784,22 @@ mod tests {
                 "{n}"
             );
         }
+    }
+
+    /// Review H1 (R-E): on a session with a slot ledger, a relayed GET that is not in slot mode (a ranged GET, or one
+    /// whose reads do not fit a slot) is served inline and announced, never copied into a slot a previous GET handed
+    /// off. Slot mode stays relayed, and a session without a ledger keeps the copy path.
+    #[test]
+    fn a_ledger_session_relays_only_slot_mode_gets() {
+        // DENY the copy path on a ledger session: inline, announced
+        assert_eq!(ledger_egress(true, true, false), (false, true));
+        // ALLOW slot mode on it
+        assert_eq!(ledger_egress(true, true, true), (true, false));
+        // no ledger (256 KiB slots): the copy path as before
+        assert_eq!(ledger_egress(true, false, false), (true, false));
+        // an inline GET stays inline, not announced again here
+        assert_eq!(ledger_egress(false, true, false), (false, false));
+        assert_eq!(ledger_egress(false, false, false), (false, false));
     }
 
     // ALLOW: storage writes each window into the slot granted for it and posts that slot's reference, in order
