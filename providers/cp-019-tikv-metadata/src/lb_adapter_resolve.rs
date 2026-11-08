@@ -387,7 +387,7 @@ where
                     };
                     (vec![summary], 0, 1)
                 } else {
-                    self.one_page(snap, scope, &req.ctx.endpoint, (req.bucket, &key), &version)
+                    self.one_page(snap, scope, &req.ctx.endpoint, (req.bucket, key), &version)
                         .await?
                 };
                 let plan = self.seal_plan(scope, req, generation, page_count, now)?;
