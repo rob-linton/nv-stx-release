@@ -289,9 +289,9 @@ fn refused_code(status: RpcStatus) -> ErrorCode {
     }
 }
 
-/// The rule a versions-mode `ListObjects` is refused by on a session without bit 20 `meta.list-versions`.
+/// The rule a versions-mode `ListObjects` is refused by on a session without bit 21 `meta.list-versions`.
 pub(crate) const LIST_VERSIONS_UNNEGOTIATED: &str =
-    "a versions-mode ListObjects needs bit 20 meta.list-versions negotiated";
+    "a versions-mode ListObjects needs bit 21 meta.list-versions negotiated";
 
 fn refused(status: RpcStatus, rule: &'static str) -> MetaError {
     MetaError::Refused { status, rule }
@@ -585,7 +585,7 @@ impl MetaClient {
                 "the ListObjects request is outside its SEAM-03 shape",
             )
         })?;
-        // S4.6 slice 3b review H2: the versions mode only on a session that negotiated bit 20 `meta.list-versions`
+        // S4.6 slice 3b review H2: the versions mode only on a session that negotiated bit 21 `meta.list-versions`
         let need = if req.versions.is_some() {
             FeatureSet::EMPTY.with(Feature::META_LIST_VERSIONS)
         } else {

@@ -52,8 +52,8 @@ impl Feature {
     pub const TRANSPORT_LOCAL_RELAY: Feature = Feature(19);
     /// (S4.6 slice 3b) C2 `ListObjects` versions mode: `ListObjectsRequest` fields 9-10 and `ListEntry` fields 5-8. A
     /// storage without it would ignore field 9 and answer a head page, so the lb sends a versions request only when it
-    /// is negotiated.
-    pub const META_LIST_VERSIONS: Feature = Feature(20);
+    /// is negotiated. (Bit 20 is held by the open #1367, `exec.early-windows`.)
+    pub const META_LIST_VERSIONS: Feature = Feature(21);
     /// Confidential extension context claims (C1, reserved).
     pub const CONF_EXT_CONTEXT: Feature = Feature(64);
 
@@ -116,7 +116,7 @@ impl Feature {
             17 => "exec.complete-continuation",
             18 => "permit.crc32c",
             19 => "transport.local-relay",
-            20 => "meta.list-versions",
+            21 => "meta.list-versions",
             64 => "conf.ext-context",
             _ => "reserved",
         }
@@ -135,8 +135,8 @@ pub struct FeatureSet(u128);
 impl FeatureSet {
     /// No bit.
     pub const EMPTY: FeatureSet = FeatureSet(0);
-    /// Every registered bit (bits 0-19 and 64).
-    pub const REGISTERED: FeatureSet = FeatureSet(0x0000_0000_0000_0001_0000_0000_001F_FFFF);
+    /// Every registered bit (bits 0-19, 21 and 64).
+    pub const REGISTERED: FeatureSet = FeatureSet(0x0000_0000_0000_0001_0000_0000_002F_FFFF);
 
     /// The raw 128-bit value.
     pub fn from_bits(bits: u128) -> FeatureSet {
@@ -306,20 +306,20 @@ mod tests {
             || b == 17
             || b == 18
             || b == 19
-            || b == 20
+            || b == 21
             || b == 64));
         assert_eq!(
-            FeatureSet::from_bits(1 << 21 | 1 << 127)
+            FeatureSet::from_bits(1 << 30 | 1 << 127)
                 .unregistered()
                 .bits()
                 .collect::<Vec<_>>(),
-            [21, 127]
+            [30, 127]
         );
         assert!(FeatureSet::REGISTERED.unregistered().is_empty());
         assert_eq!(FeatureSet::from_bits(5).to_bits(), 5);
-        assert_eq!(Feature::from_bit(21), None);
+        assert_eq!(Feature::from_bit(30), None);
         assert_eq!(
-            Feature::from_bit(20).map(Feature::name),
+            Feature::from_bit(21).map(Feature::name),
             Some("meta.list-versions")
         );
         assert_eq!(

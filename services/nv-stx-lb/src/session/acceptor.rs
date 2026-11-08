@@ -280,7 +280,7 @@ pub(crate) struct Script {
     pub(crate) exec_offer: bool,
     /// Storage offers feature bit 12 `exec.reserve-inline` (OD-RPC-15 (b)), as the real storage does.
     pub(crate) reserve_inline: bool,
-    /// (S4.6 slice 3b) With [`Script::policy_state`], storage also offers bit 20 `meta.list-versions`, as a META host
+    /// (S4.6 slice 3b) With [`Script::policy_state`], storage also offers bit 21 `meta.list-versions`, as a META host
     /// does; off, it is an older storage that would answer a versions request with a head page.
     pub(crate) list_versions: bool,
 }

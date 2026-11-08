@@ -3,7 +3,7 @@
 crates/nv-stx-rpc.
 
 Written from the SEAM-08 text, not from the Rust code:
-- §5: registered feature bits are 0-18 and 64; every other bit is reserved and must be zero.
+- §5: registered feature bits are 0-19, 21 and 64; every other bit is reserved and must be zero.
 - §3.6 versions: pick the highest common major; the minor informs optional fields only (never rejects). A range with
   major_min 0 or major_min > major_max is malformed.
 - §3.6 features: the session fails if either side's required set is not a subset of the other's supported set; the
@@ -30,7 +30,7 @@ Check:      python3 -I tools/fixture-ref/nvrpc_negotiation.py --check schemas/rp
 """
 import sys
 
-REGISTERED = (1 << 21) - 1 | 1 << 64
+REGISTERED = (1 << 20) - 1 | 1 << 21 | 1 << 64
 HARD = 1 << 20
 
 
@@ -93,9 +93,10 @@ def cases():
     add("peer-requires-bit-64", side(BASE, CORE), side(BASE | b(64), b(64)))
     add("we-require-peer-lacks", side(BASE | b(13), b(13)), side(BASE, CORE))
     add("both-require-each-lacks", side(BASE | b(13), b(13)), side(BASE | b(14), b(14)))
-    # bit 21 is the first unregistered bit (bit 17 is exec.complete-continuation and bit 18 permit.crc32c since
-    # 7 November 2026, bit 19 transport.local-relay, bit 20 meta.list-versions since 9 November 2026)
-    add("peer-reserved-supported", side(BASE, CORE), side(BASE | b(21), CORE))
+    # bit 30 stands for an unregistered bit (bit 17 is exec.complete-continuation and bit 18 permit.crc32c since
+    # 7 November 2026, bit 19 transport.local-relay, bit 21 meta.list-versions since 9 November 2026; bit 20 is held by
+    # the open #1367, so the low bits are no longer a stable "unknown" choice)
+    add("peer-reserved-supported", side(BASE, CORE), side(BASE | b(30), CORE))
     add("peer-reserved-required", side(BASE, CORE), side(BASE | b(127), b(127)))
     add("peer-reserved-bit-63", side(BASE, CORE), side(BASE | b(63), CORE))
     add("our-reserved-supported", side(BASE | b(65), CORE), side(BASE, CORE))
@@ -108,14 +109,14 @@ def cases():
     add("major-touching", side(BASE, CORE, (1, 2, 0)), side(BASE, CORE, (2, 3, 0)))
     add("our-major-min-zero", side(BASE, CORE, (0, 1, 0)), side(BASE, CORE))
     add("peer-major-inverted", side(BASE, CORE), side(BASE, CORE, (3, 2, 0)))
-    add("version-wins-over-features", side(BASE, CORE, (1, 1, 0)), side(BASE | b(21), b(21), (2, 2, 0)))
-    add("peer-unknown-supported-and-unbuilt-required", side(BASE, CORE), side(b(0, 8, 21), b(8)))
+    add("version-wins-over-features", side(BASE, CORE, (1, 1, 0)), side(BASE | b(30), b(30), (2, 2, 0)))
+    add("peer-unknown-supported-and-unbuilt-required", side(BASE, CORE), side(b(0, 8, 30), b(8)))
     # nv-stx7's #422 advisory (a): an unknown required bit the peer does not even list as supported is status 7, so the
     # unknown-required check runs before the required-within-supported check
-    add("peer-requires-unknown-unlisted", side(BASE, CORE), side(BASE, b(21)))
-    add("newer-minor-peer", side(BASE, CORE), side(BASE | b(21), CORE, (1, 1, 1)))
-    add("newer-peer-requires-new-bit", side(BASE, CORE), side(BASE | b(21), b(0, 21), (1, 1, 1)))
-    add("our-reserved-required", side(BASE | b(21), b(21)), side(BASE, CORE))
+    add("peer-requires-unknown-unlisted", side(BASE, CORE), side(BASE, b(30)))
+    add("newer-minor-peer", side(BASE, CORE), side(BASE | b(30), CORE, (1, 1, 1)))
+    add("newer-peer-requires-new-bit", side(BASE, CORE), side(BASE | b(30), b(0, 30), (1, 1, 1)))
+    add("our-reserved-required", side(BASE | b(30), b(30)), side(BASE, CORE))
     add("limits-minimum", side(BASE, CORE, lim=(65536, 100, 8)), side(BASE, CORE, lim=(200000, 50, 16)))
     add("limits-body-capped", side(BASE, CORE, lim=(4294967295, 10, 1)), side(BASE, CORE, lim=(4294967295, 20, 2)))
     add("limits-zero-passes", side(BASE, CORE, lim=(0, 0, 0)), side(BASE, CORE, lim=(10, 10, 10)))

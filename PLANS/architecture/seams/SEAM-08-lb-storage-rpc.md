@@ -1878,7 +1878,7 @@ Feature registry (`schemas/rpc/features.toml`) [PROPOSED]:
 | 17 | `exec.complete-continuation` | DEV-0 | A CompleteMultipartUpload part list continued in `CompleteParts` EVENTs (§3.3) |
 | 18 | `permit.crc32c` | DEV-0 | Permit digest algorithm CRC-32C (alg 2) for an unsigned PutObject with no SHA-256 checksum (§3.14 rule 14) |
 | 19 | `transport.local-relay` | DEV-0 | lb-owned GET relay pool on one machine: `BindRelayPool`, plan kind `LocalRelay`, slot windows (operator q44 R-E) |
-| 20 | `meta.list-versions` | DEV-0 | C2 `ListObjects` versions mode: `ListObjectsRequest` fields 9-10, `ListEntry` fields 5-8 (S4.6 slice 3b) |
+| 21 | `meta.list-versions` | DEV-0 | C2 `ListObjects` versions mode: `ListObjectsRequest` fields 9-10, `ListEntry` fields 5-8 (S4.6 slice 3b) |
 | 64 | `conf.ext-context` | C1 (reserved) | Confidential extension context claims (CONF §1.3 L74) |
 | others | reserved | | Must be zero |
 

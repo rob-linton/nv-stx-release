@@ -132,7 +132,7 @@ first_stage = "DEV-0"
 meaning = "lb-owned GET relay pool on one machine: BindRelayPool, plan kind LocalRelay, slot windows (operator q44 R-E)"
 
 [[feature]]
-bit = 20
+bit = 21
 name = "meta.list-versions"
 first_stage = "DEV-0"
 meaning = "C2 ListObjects versions mode: ListObjectsRequest fields 9-10, ListEntry fields 5-8 (S4.6 slice 3b)"
