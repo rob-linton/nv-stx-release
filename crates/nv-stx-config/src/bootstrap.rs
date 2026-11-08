@@ -104,6 +104,21 @@ pub const INTERIM_CP023_SOCKET_USER: &str = "nvstx-cp023";
 /// The socket drop-in's `SocketGroup=` for CP-023: its host's group, `nvstx-agent` (§3.9; interim, fixed).
 pub const INTERIM_CP023_SOCKET_GROUP: &str = "nvstx-agent";
 
+/// The service drop-in's `User=` and `Group=` per provider instance, as `(instance, user, group)` (interim, S1.18
+/// slice 2a, nv-stx-59's ruling (a)). Keyed on the exact instance name: the account is never formatted from `%i` and
+/// never taken from a request, and an instance not listed here is refused. The template unit carries no `User=`.
+pub const INTERIM_PROVIDER_SERVICE_ACCOUNTS: [(&str, &str, &str); 1] =
+    [(INTERIM_UNIT_CONTROL_INSTANCE, "nvstx-cp023", "nvstx-cp023")];
+
+/// The `(user, group)` [`INTERIM_PROVIDER_SERVICE_ACCOUNTS`] lists for exactly `instance`, or `None`.
+#[must_use]
+pub fn interim_provider_service_account(instance: &str) -> Option<(&'static str, &'static str)> {
+    INTERIM_PROVIDER_SERVICE_ACCOUNTS
+        .iter()
+        .find(|(i, _, _)| *i == instance)
+        .map(|&(_, u, g)| (u, g))
+}
+
 /// A parsed, validated `node.toml`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NodeBootstrap {
