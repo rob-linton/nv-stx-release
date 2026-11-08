@@ -10,7 +10,7 @@
 //!    events after its `acked_order` (SEAM-03 `outbox_after`), and for each `object.committed` event the version
 //!    (ObjectVersion `0x11`) to take its `content_type`; it is rolled back;
 //! 2. a second transaction puts one IndexEntry `0x50` per event whose version still exists and has a non-empty, utf8
-//!    content type, puts the built-in IndexDefinition `0x51` of each bucket the page names (created `Ready` when absent)
+//!    content type, puts the built-in IndexDefinition `0x51` of each bucket the page names (created `Building` when absent)
 //!    with its watermark's frontier entry for this partition set to the page's last commit order, advances the cursor
 //!    (guarded by the row's revision) and commits with a standalone PublicationMarker.
 //!
@@ -22,8 +22,9 @@
 //!
 //! Residuals (named for the query and backfill slices): the watermark of a bucket advances only on a page that names
 //! that bucket, so another bucket's watermark can lag the partition (behind, never ahead: a search reports less than
-//! complete, never false-complete); a definition is created `Ready` when this consumer first sees its bucket, so objects
-//! published before the index was enabled have no entries until backfill (slice (e)); an entry whose version is later
+//! complete, never false-complete); a definition is created `Building` when this consumer first sees its bucket and stays
+//! so (a search refuses it with `MD_INDEX_NOT_READY`, INV-MD-28) until backfill (slice (e)) has indexed the objects
+//! published before the index was enabled and flips it `Ready`; a stored state is never changed here; an entry whose version is later
 //! deleted or overwritten is not removed (the query must resolve each hit's generation). As the feed's: a namespace is
 //! drained again only after a PUT notes it in this process (the first note queues all its partitions).
 use std::collections::{BTreeSet, HashMap};
@@ -355,8 +356,14 @@ async fn write_page<M: MetadataAuthority>(
             // SEAM-03 INV-MD-16: the definition is locked before its watermark is written
             let (def, rev) = match t.get_for_update::<IndexDefinition>(&dk).await? {
                 Some(v) => (v.record, Some(v.revision)),
+                // SEAM-03 INV-MD-28: never Ready on first sight; objects published before the index was enabled have
+                // no entries, so only backfill (slice (e)) may declare the bucket complete. A stored state is kept.
                 None => (
-                    IndexDefinition::builtin_content_type(*b.as_bytes(), IndexState::Ready, None),
+                    IndexDefinition::builtin_content_type(
+                        *b.as_bytes(),
+                        IndexState::Building,
+                        None,
+                    ),
                     None,
                 ),
             };

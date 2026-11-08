@@ -197,9 +197,10 @@ fn s42d_the_watermark_is_behind_until_the_consumer_runs_then_names_the_partition
                 .unwrap()
         ]
     );
-    // the built-in definition, Ready, async, its watermark at the partition's last commit order, every other at 0
+    // the built-in definition, Building (never Ready on first sight: INV-MD-28), async, its watermark at the
+    // partition's last commit order, every other at 0
     let d = definition(&mem, &c).unwrap();
-    assert_eq!(d.index_state().unwrap(), IndexState::Ready);
+    assert_eq!(d.index_state().unwrap(), IndexState::Building);
     assert!(!d.required);
     let w = d.watermark.unwrap();
     assert_eq!(w.snapshot_ts, 1);
@@ -317,4 +318,53 @@ fn s42d_a_publish_that_may_have_committed_queues_its_namespace() {
     f.publish_failed(&c, bucket(), &nv_stx_metadata::authority::conflict());
     assert_eq!(block_on(f.run_once(&mem)), IndexRun::default());
     assert_eq!(mem.counts(), (0, 0, 0));
+}
+
+/// SEAM-03 INV-MD-28: a definition the consumer creates is `Building` (objects from before the index have no
+/// entries); a stored state, such as the `Ready` a backfill sets, is kept while the watermark advances.
+#[test]
+fn s42d_first_sight_is_building_and_a_stored_ready_state_is_kept() {
+    let (mem, c) = (Mem::default(), ctx());
+    let f = IndexFeed::default();
+    version(&mem, &c, b"k1", 0x21, b"text/plain");
+    emitted(
+        &mem,
+        P,
+        1,
+        EventClass::ObjectCommitted,
+        committed(b"k1", 0x21),
+    );
+    f.committed(&c, bucket(), P);
+    block_on(f.run_once(&mem));
+    assert_eq!(
+        definition(&mem, &c).unwrap().index_state().unwrap(),
+        IndexState::Building
+    );
+    // a backfill flips it Ready (simulated: the stored row is rewritten Ready with its watermark)
+    let mut d = definition(&mem, &c).unwrap();
+    d.state = IndexState::Ready as u32;
+    let dk = IndexDefinitionKey {
+        bucket: bucket(),
+        field_id: FIELD_CONTENT_TYPE,
+    };
+    let mut body = Vec::new();
+    d.encode_body(&mut body).unwrap();
+    mem.rows
+        .lock()
+        .unwrap()
+        .insert(dk.encode(&scope(&c)).unwrap(), (1, body));
+    // the next page keeps Ready and moves only the watermark
+    version(&mem, &c, b"k2", 0x22, b"image/png");
+    emitted(
+        &mem,
+        P,
+        2,
+        EventClass::ObjectCommitted,
+        committed(b"k2", 0x22),
+    );
+    f.committed(&c, bucket(), P);
+    block_on(f.run_once(&mem));
+    let d = definition(&mem, &c).unwrap();
+    assert_eq!(d.index_state().unwrap(), IndexState::Ready);
+    assert_eq!(watermark(&mem, &c, P), Some(2));
 }
