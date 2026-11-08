@@ -15,19 +15,27 @@
 //!   artifact's own (`packages/staged/<artifact digest text>/`, the agent's `verify_and_stage` layout); the verified
 //!   manifest's bytes hash to the artifact digest, its `artifact_kind` is `debug-tool` and `development_only` is true;
 //!   every listed file is re-hashed against the manifest before anything is written, and again as it is copied. The
-//!   tree goes to `dev/tools/<64 hex>/` (root, dirs 0755, files 0555 or 0444) through a temporary directory and one
-//!   rename, with a root 0444 install record ([`RECORD_NAME`]) naming the artifact, its kind, `development_only` and
-//!   each file's path and SHA-256.
+//!   manifest is the one the agent stages beside the tree, `packages/staged/<artifact digest text>.manifest.json`
+//!   (nv-stx-59's ruling Q1); its bytes must hash to the artifact digest before any field is read, and a missing one
+//!   refuses. The tree goes to `dev-tools/<64 hex>/` (ruling Q2: root, dirs 0755, binaries 0755, other files 0444;
+//!   `dev/` stays 0750) through a temporary directory and one rename, with a root 0444 install record
+//!   ([`RECORD_NAME`]) naming the artifact, its kind, `development_only` and each file's path and SHA-256.
 //! - **LaunchDebugger**: the eight checks of [`launch`], then the transient unit `nvstx-debug-<io>.service` in
 //!   `nvstx-dev.slice` running `<tools>/bin/gdbserver --once - --attach <pid>` as the target's uid and gid with
 //!   `CAP_SYS_PTRACE` only, then the target's `TracerPid` must become the unit's `MainPID` within the attach deadline
 //!   (else the unit is stopped and the launch refused), then the own table records it.
-//! - **StopDebugger**: every PID must be a debugger in the own table whose live start time is the recorded one (a
-//!   recycled PID refuses the whole request with nothing signalled); each unit is stopped by name.
+//! - **StopDebugger** (nv-stx3's amendment of its condition 3, nv-stx-59's ruling Q3): allowed in `Development` and in
+//!   `Disabling` (stopping only takes privilege away, and §3.21's disable must stop every debugger), under the
+//!   persisted epoch; refused in every other mode, and in `Production` the refusal is also a `warn!` finding (the
+//!   disable path missed a debugger; `RuntimeMaxSec` still bounds it). Every PID must be a debugger in the own table
+//!   whose live start time is the recorded one (a recycled PID refuses the whole request with nothing signalled); each
+//!   unit is stopped by its unit name, so systemd signals only the unit's own processes and no bare PID is signalled.
 //!
 //! The own table ([`OWN_TABLE`], beside the done ring, root 0600, at most [`MAX_DEBUGGERS`] entries) is written
-//! atomically. The host-journal facts (mode, epoch, `0x0051` grants) and the verified manifest of a staged artifact
-//! come through ports whose production implementations fail closed until their readers exist.
+//! atomically. The host-journal facts (mode, epoch, `0x0051` grants) come through a port whose production
+//! implementation fails closed until the helper's host-journal reader exists; the verified manifest of a staged
+//! artifact comes through a port whose production implementation reads the staged `.manifest.json` (it fails closed
+//! until the agent writes that file, nv-stx-59's follow-up).
 
 use std::os::fd::OwnedFd;
 use std::time::{Duration, Instant};
@@ -37,6 +45,7 @@ use nv_stx_config::helper::{DebugIoId, HelperAction, HelperRequest, StagedDirId}
 use nv_stx_package::assemble::DEBUG_TOOL_NAME;
 use nv_stx_package::json::{jcs, parse_strict};
 use nv_stx_package::sha256;
+use nv_stx_package::verify::MAX_MANIFEST_BYTES;
 use nv_stx_types::artifact::ArtifactDigest;
 use nv_stx_types::generation::DevelopmentEpoch;
 use nv_stx_types::id::DebugGrantId;
@@ -59,11 +68,19 @@ pub(crate) const SYSTEMD_RUN: &str = "/usr/bin/systemd-run";
 /// The slice every debugger unit runs in (SEAM-19 §3.2 slice tree).
 pub(crate) const DEV_SLICE: &str = "nvstx-dev.slice";
 
-/// The installed debug tools, relative to `/`.
-const TOOLS_REL: &str = "var/lib/nv-stx/dev/tools";
+/// The installed debug tools, relative to `/` (nv-stx-59's ruling Q2: beside `dev/`, never inside it, because `dev/`
+/// stays 0750 and a debugger runs as its target's uid, which must reach the tool).
+const TOOLS_REL: &str = "var/lib/nv-stx/dev-tools";
 
-/// The development directory that holds `tools/`, relative to `/`.
-const DEV_REL: &str = "var/lib/nv-stx/dev";
+/// The directory that holds `dev-tools/`, relative to `/`.
+const STATE_REL: &str = "var/lib/nv-stx";
+
+/// The name of [`TOOLS_REL`] inside [`STATE_REL`].
+const TOOLS_NAME: &str = "dev-tools";
+
+/// The suffix of the verified manifest the agent stages beside a staged tree (nv-stx-59's ruling Q1):
+/// `packages/staged/<artifact digest text>.manifest.json`.
+const MANIFEST_SUFFIX: &str = ".manifest.json";
 
 /// The agent's verified, inert staged trees, relative to `/`.
 const STAGED_REL: &str = "var/lib/nv-stx/packages/staged";
@@ -77,7 +94,7 @@ const FIFO_REL: &str = "run/nv-stx/agent/dev/debug";
 /// The directory of the entrypoint inside a `debug-tool` tree (`nv_stx_package::assemble`'s `bin/gdbserver`).
 const TOOL_BIN_DIR: &str = "bin";
 
-/// The install record's name inside `dev/tools/<hex>/`.
+/// The install record's name inside `dev-tools/<hex>/`.
 pub(crate) const RECORD_NAME: &str = ".nvstx-install.json";
 
 /// The install record's schema string.
@@ -225,23 +242,46 @@ pub(crate) trait Launcher {
 /// The real systemd-run and systemctl: absolute paths, a cleared environment, stdin `/dev/null`, no shell, bounded.
 pub(crate) struct SystemdLauncher;
 
-/// The verified `manifest.json` bytes of a staged artifact.
+/// The `manifest.json` bytes of a staged artifact, as found; [`read_manifest`] binds them to the digest.
 pub(crate) trait Manifests {
-    fn manifest(&mut self, artifact: &ArtifactDigest) -> Result<Vec<u8>, Refusal>;
+    fn manifest(&mut self, root: &OwnedFd, artifact: &ArtifactDigest) -> Result<Vec<u8>, Refusal>;
 }
 
-/// The production manifest source. The agent's staging (`mgmt::package::verify_and_stage`) unpacks only the
-/// manifest's listed files into `packages/staged/<digest>/` and keeps the manifest itself nowhere on disk; its
-/// `0x8030` record carries the kind but neither the file table nor `development_only`, and is in the host journal. So
-/// there is nothing the helper can re-hash against yet: it fails closed until the agent keeps the verified manifest.
-pub(crate) struct NoManifestSource;
+/// The production manifest source (nv-stx-59's ruling Q1): at stage time the agent writes the verified
+/// `manifest.json` bytes, exactly as they arrived, to `packages/staged/<artifact digest text>.manifest.json` beside
+/// the tree. This reads that file beneath the root, never through a link, as a regular file of at most
+/// [`MAX_MANIFEST_BYTES`]; a missing file refuses. Nothing is trusted from the file until [`read_manifest`] has
+/// checked that its SHA-256 is the artifact digest. Until the agent's writer lands (nv-stx-59's follow-up) no such
+/// file exists, so every install refuses on a card.
+pub(crate) struct StagedManifests;
 
-impl Manifests for NoManifestSource {
-    fn manifest(&mut self, _: &ArtifactDigest) -> Result<Vec<u8>, Refusal> {
-        Err(Refusal::refused(
-            "the verified manifest of a staged artifact is not kept on the card (staged trees hold only the listed \
-             files; manifest source owed)",
-        ))
+impl Manifests for StagedManifests {
+    fn manifest(&mut self, root: &OwnedFd, artifact: &ArtifactDigest) -> Result<Vec<u8>, Refusal> {
+        let rel = format!("{STAGED_REL}/{artifact}{MANIFEST_SUFFIX}");
+        let what = "the staged manifest";
+        let fd = fsview::open_file(root, &rel).map_err(|e| match e {
+            Errno::NOENT => Refusal::refused(format!(
+                "the verified manifest of {artifact} is not staged beside its tree"
+            )),
+            Errno::LOOP => Refusal::refused(format!("{what} is a symlink")),
+            e => errno(what, e),
+        })?;
+        let m = fsview::meta(&fd).map_err(|e| errno(what, e))?;
+        if m.kind != Kind::Regular {
+            return Err(Refusal::refused(format!("{what} is not a regular file")));
+        }
+        if m.size > MAX_MANIFEST_BYTES {
+            return Err(Refusal::refused(format!(
+                "{what} is larger than a manifest can be"
+            )));
+        }
+        let b = fsview::read_bounded(fd, MAX_MANIFEST_BYTES).map_err(|e| errno(what, e))?;
+        if u64::try_from(b.len()).unwrap_or(u64::MAX) > MAX_MANIFEST_BYTES {
+            return Err(Refusal::refused(format!(
+                "{what} is larger than a manifest can be"
+            )));
+        }
+        Ok(b)
     }
 }
 
@@ -260,7 +300,7 @@ pub(crate) struct SystemPorts {
     dev: JournalDevState,
     procs: ProcFs,
     launcher: SystemdLauncher,
-    manifests: NoManifestSource,
+    manifests: StagedManifests,
 }
 
 impl SystemPorts {
@@ -269,7 +309,7 @@ impl SystemPorts {
             dev: JournalDevState,
             procs: ProcFs,
             launcher: SystemdLauncher,
-            manifests: NoManifestSource,
+            manifests: StagedManifests,
         }
     }
 
@@ -492,6 +532,39 @@ fn development(dev: &mut dyn DevState, req: &HelperRequest) -> Result<Developmen
         )));
     }
     Ok(epoch)
+}
+
+/// `StopDebugger`'s mode condition (nv-stx3's amendment of its condition 3; nv-stx-59's ruling Q3): `Development` or
+/// `Disabling`, under the persisted epoch. Stopping only takes privilege away, and §3.21's disable has to stop every
+/// debugger. In `Production` it is refused, and the refusal is a finding: a debugger the disable path should have
+/// stopped is still asked for (its unit's `RuntimeMaxSec` still ends it).
+fn stoppable(dev: &mut dyn DevState, req: &HelperRequest, pids: &[u32]) -> Result<(), Refusal> {
+    let (mode, epoch) = dev.mode()?;
+    match mode {
+        NodeMode::Development | NodeMode::Disabling => {}
+        NodeMode::Production => {
+            tracing::warn!(svc = "agent", instance = "nv-stx-helper", origin = "core",
+                f.request_id = %req.request_id, f.pids = ?pids,
+                "stop-debugger refused in production: the disable path left a debugger asked for (RuntimeMaxSec bounds it)");
+            return Err(Refusal::refused(
+                "node mode is production, not development or disabling",
+            ));
+        }
+        other => {
+            return Err(Refusal::refused(format!(
+                "node mode is {}, not development or disabling",
+                other.as_str()
+            )));
+        }
+    }
+    if epoch != req.expected_development_epoch {
+        return Err(Refusal::refused(format!(
+            "expected_development_epoch {} is not the persisted epoch {}",
+            req.expected_development_epoch.get(),
+            epoch.get()
+        )));
+    }
+    Ok(())
 }
 
 /// A root-owned file or directory that neither group nor others can write.
@@ -751,7 +824,7 @@ fn copy_tree(
             }
         }
         let dir = cur.as_ref().unwrap_or(&root);
-        write_new(dir, leaf, &bytes, if f.executable { 0o555 } else { 0o444 })?;
+        write_new(dir, leaf, &bytes, if f.executable { 0o755 } else { 0o444 })?;
         if let Some(c) = cur {
             dirs.push(c);
         }
@@ -778,7 +851,7 @@ fn install(
             "staged_dir is not the artifact's own staged tree",
         ));
     }
-    let files = read_manifest(&p.manifests.manifest(artifact)?, artifact)?;
+    let files = read_manifest(&p.manifests.manifest(&h.root, artifact)?, artifact)?;
     // the agent's staging layout: packages/staged/<artifact digest text>/ (mgmt::package::verify_and_stage)
     let staged_rel = format!("{STAGED_REL}/{artifact}");
     let staged = fsview::open_dir(&h.root, &staged_rel).map_err(|e| match e {
@@ -789,8 +862,8 @@ fn install(
     for f in &files {
         read_verified(&staged, f)?;
     }
-    let dev = fsview::open_dir(&h.root, DEV_REL).map_err(|e| errno(DEV_REL, e))?;
-    let tools = mkdir_0755(&dev, "tools")?;
+    let state = fsview::open_dir(&h.root, STATE_REL).map_err(|e| errno(STATE_REL, e))?;
+    let tools = mkdir_0755(&state, TOOLS_NAME)?;
     let m = fsview::meta(&tools).map_err(|e| errno(TOOLS_REL, e))?;
     if m.kind != Kind::Directory {
         return Err(Refusal::refused(format!("{TOOLS_REL} is not a directory")));
@@ -1417,7 +1490,7 @@ fn launch(
 /// request is refused and nothing is signalled. A recorded debugger that has already exited is removed without a
 /// signal.
 fn stop(h: &Host, req: &HelperRequest, pids: &[u32], p: &mut Ports<'_>) -> Result<String, Refusal> {
-    development(p.dev, req)?;
+    stoppable(p.dev, req, pids)?;
     let helper = fsview::open_dir(&h.root, HELPER_REL).map_err(|e| errno(HELPER_REL, e))?;
     let table = read_table(&helper, h.root_uid)?;
     let mut live: Vec<Entry> = Vec::new();

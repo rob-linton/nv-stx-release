@@ -170,8 +170,8 @@ pub enum HelperAction {
         /// The per-launch supervisor-channel token of a role unit (§3.7); absent for every other unit.
         instance_token: Option<String>,
     },
-    /// Development only: copy a staged, verified `debug-tool` artifact into `/var/lib/nv-stx/dev/tools/<digest>/` as
-    /// root:root read-only (nv-stx-59's ruling (b), 8 November 2026).
+    /// Development only: copy a staged, verified `debug-tool` artifact into `/var/lib/nv-stx/dev-tools/<digest>/` as
+    /// root:root, not writable by group or others (nv-stx-59's rulings (b) and Q2, 8 November 2026).
     InstallDebugTool {
         /// The artifact.
         artifact: ArtifactDigest,
@@ -192,7 +192,7 @@ pub enum HelperAction {
         /// The FIFO pair.
         io: DebugIoId,
     },
-    /// Development only: stop debuggers this helper launched (SEAM-19 §3.6).
+    /// Development or disabling only: stop debuggers this helper launched (SEAM-19 §3.6; nv-stx-59's ruling Q3).
     StopDebugger {
         /// Their PIDs: 1 to [`MAX_STOP_PIDS`], unique.
         pids: Vec<u32>,
