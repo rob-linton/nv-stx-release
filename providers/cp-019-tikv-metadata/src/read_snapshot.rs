@@ -50,7 +50,6 @@ use nv_stx_metadata::authority::{
     snapshot_key, snapshot_scope,
 };
 
-use crate::authority::decode_record;
 use crate::lb_adapter::PolicySnapshot;
 
 /// Opens raw read-only snapshots at one timestamp: `TikvAuthority` in production, an in-memory store in unit tests.
@@ -142,10 +141,12 @@ impl<S: PolicySnapshot> ReadSnapshot for ScopedSnapshot<S> {
         // SEAM-03 INV-MD-62: the deadline is rechecked and the key is the typed key under this snapshot's scope, both
         // before a read
         let key = snapshot_key::<R>(&self.scope, k, Instant::now())?;
-        let Some(bytes) = self.raw.get(key.clone()).await? else {
+        // SEAM-03 INV-MD-05: every value passes the §3.5 owner check against its key before any field is used (a
+        // leased entry ran it on its first decode of these exact bytes, R2b)
+        let Some(v) = self.raw.get_decoded::<R>(key.clone()).await? else {
             return Ok(None);
         };
-        self.checked(&key, &bytes).map(Some)
+        self.verified(&key, v).map(Some)
     }
 
     async fn get_many<R: SnapshotRecord>(
@@ -171,7 +172,8 @@ impl<S: PolicySnapshot> ReadSnapshot for ScopedSnapshot<S> {
             .zip(values)
             .map(|(key, v)| match v {
                 None => Ok(None),
-                Some(bytes) => self.checked(key, &bytes).map(Some),
+                // SEAM-03 INV-MD-05: every value passes the §3.5 owner check against its key before any field is used
+                Some(bytes) => self.verified(key, decode_record::<R>(key, &bytes)?).map(Some),
             })
             .collect()
     }
@@ -192,14 +194,13 @@ fn value_max<R: SnapshotRecord>() -> usize {
 }
 
 impl<S: PolicySnapshot> ScopedSnapshot<S> {
-    /// One stored value of the record at `key`, through the checks every snapshot read makes before a field is used.
-    fn checked<R: SnapshotRecord>(
+    /// A decoded value of the record at `key` (owner-checked by its decode), through the key checks every snapshot read
+    /// makes before a field is used: `get`'s memoised decode and `get_many`'s batch share them.
+    fn verified<R: SnapshotRecord>(
         &self,
         key: &[u8],
-        bytes: &[u8],
+        v: Versioned<R>,
     ) -> Result<Versioned<R>, MdError> {
-        // SEAM-03 INV-MD-05: every value passes the §3.5 owner check against its key before any field is used
-        let v = decode_record::<R>(key, bytes)?;
         // SEAM-03 INV-MD-38: R9, a body that names its own key is read only under that key
         if !v.record.owns_key(key)?
             || v.record

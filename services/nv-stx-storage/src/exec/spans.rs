@@ -360,10 +360,13 @@ pub(crate) fn dispatch_lines(
 }
 
 fn hex(b: &[u8]) -> String {
-    use std::fmt::Write as _;
+    // a digit table, not the formatter: this runs for every span line of every GET (x86 64 KiB GET c1 profile,
+    // 8 November 2026); the bytes are what `{x:02x}` writes
+    const HEX: &[u8; 16] = b"0123456789abcdef";
     b.iter()
-        .fold(String::with_capacity(b.len() * 2), |mut s, x| {
-            let _ = write!(s, "{x:02x}");
+        .fold(String::with_capacity(b.len() * 2), |mut s, &x| {
+            s.push(char::from(HEX[usize::from(x >> 4)]));
+            s.push(char::from(HEX[usize::from(x & 0x0f)]));
             s
         })
 }

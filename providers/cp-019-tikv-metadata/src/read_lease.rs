@@ -386,6 +386,66 @@ pub struct LeasedValues {
     #[cfg_attr(not(feature = "bed-config-source"), allow(dead_code))]
     pub(crate) ts: u64,
     pub(crate) map: HashMap<Vec<u8>, Option<Vec<u8>>>,
+    /// R2b: the records decoded from `map`, by key and record type. Each is `decode_record::<R>(key, bytes)` of this
+    /// entry's own bytes, a pure function of them, so it lives and is revoked with the entry (the lease over every key it
+    /// read) and never outlives a write. Only successful decodes are kept: a refused one runs again on every GET.
+    memo: Mutex<HashMap<Vec<u8>, Vec<Decoded>>>,
+}
+
+/// One decoded record of a [`LeasedValues`] entry: its type and its `Versioned<R>`.
+type Decoded = (std::any::TypeId, Arc<dyn std::any::Any + Send + Sync>);
+
+impl LeasedValues {
+    /// The values a populate read at `ts`, with nothing decoded yet.
+    pub(crate) fn new(ts: u64, map: HashMap<Vec<u8>, Option<Vec<u8>>>) -> Self {
+        Self {
+            ts,
+            map,
+            memo: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// `key`'s record as an `R`, decoded once per entry: `None` when the entry does not hold `key` (a gap), else what
+    /// `decode_record::<R>` answers for the held bytes (`Ok(None)` for a held absence). Every §3.5 check ran on the
+    /// first decode of these exact bytes; the caller's own checks (R9, guards, capability) still run on every GET.
+    pub(crate) fn decoded<R: nv_stx_metadata::authority::Record + Clone + 'static>(
+        &self,
+        key: &[u8],
+    ) -> Option<Result<Option<nv_stx_metadata::authority::Versioned<R>>, MdError>> {
+        type V<R> = nv_stx_metadata::authority::Versioned<R>;
+        let Some(bytes) = self.map.get(key)?.as_deref() else {
+            return Some(Ok(None));
+        };
+        let ty = std::any::TypeId::of::<R>();
+        if let Ok(memo) = self.memo.lock()
+            && let Some(v) = memo
+                .get(key)
+                .and_then(|ds| ds.iter().find(|(t, _)| *t == ty))
+                .and_then(|(_, v)| v.downcast_ref::<V<R>>())
+        {
+            return Some(Ok(Some(v.clone())));
+        }
+        let v = match crate::authority::decode_record::<R>(key, bytes) {
+            Ok(v) => v,
+            Err(e) => return Some(Err(e)),
+        };
+        if let Ok(mut memo) = self.memo.lock() {
+            let ds = memo.entry(key.to_vec()).or_default();
+            if !ds.iter().any(|(t, _)| *t == ty) {
+                ds.push((ty, Arc::new(v.clone())));
+            }
+        }
+        Some(Ok(Some(v)))
+    }
+
+    /// How many records this entry has decoded (tests).
+    #[cfg(test)]
+    pub(crate) fn decoded_count(&self) -> usize {
+        self.memo
+            .lock()
+            .map(|m| m.values().map(Vec::len).sum())
+            .unwrap_or(0)
+    }
 }
 
 #[derive(Debug)]
@@ -1419,7 +1479,14 @@ impl TikvAuthority {
                 .cloned()
                 .collect();
             let map = p.reads.into_iter().collect();
-            if leases.insert(p.entry, LeasedValues { ts, map }, held, &fresh, t0, p.epoch) {
+            if leases.insert(
+                p.entry,
+                LeasedValues::new(ts, map),
+                held,
+                &fresh,
+                t0,
+                p.epoch,
+            ) {
                 cached += 1;
                 leases.note(Stat::Cached);
             } else {

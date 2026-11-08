@@ -2635,7 +2635,7 @@ mod sealed {
 /// }
 /// impl SnapshotRecord for Foreign {}
 /// ```
-pub trait SnapshotRecord: Record + sealed::Sealed {}
+pub trait SnapshotRecord: Record + Clone + 'static + sealed::Sealed {}
 
 macro_rules! snapshot_record {
     ($($r:ty),* $(,)?) => {$(
