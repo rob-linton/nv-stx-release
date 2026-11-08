@@ -100,9 +100,11 @@ pub(crate) fn outside_root_tests(path: &str) -> bool {
 }
 
 /// Packages whose tests run another root-workspace package's binary, which is outside their cargo graph:
-/// `(package with the tests, package that builds the binary)`. When the first is in scope, the second joins it, so
-/// cargo builds that binary before the tests run. Without this, a change scoped to the first alone tests against a
-/// missing or stale binary. `nv-stx-pdk-mcp`'s real-binary parity test runs `nv-stxctl` (WP-D1-15, #1537).
+/// `(package with the tests, package that builds the binary)`. The pull goes both ways. When the first is in scope,
+/// the second joins it, so cargo builds that binary before the tests run; without this, a change scoped to the first
+/// alone tests against a missing or stale binary. When the second is in scope, the first joins it, so a change to the
+/// binary that breaks the tester's parity test is caught in its own run, not later by the backstop.
+/// `nv-stx-pdk-mcp`'s real-binary parity test runs `nv-stxctl` (WP-D1-15, #1537).
 pub(crate) const TEST_BINARY_NEEDS: &[(&str, &str)] = &[("nv-stx-pdk-mcp", "nv-stxctl")];
 
 /// PROCESS: pilot §7c item 1: the root-workspace packages whose tests a change can affect. Each package that owns a
@@ -147,9 +149,10 @@ pub(crate) fn affected_packages(
                         .deps
                         .iter()
                         .any(|d| d.first_party && hit.contains(&d.name))
-                        || TEST_BINARY_NEEDS
-                            .iter()
-                            .any(|(tests, bin)| *bin == p.name && hit.contains(*tests)))
+                        || TEST_BINARY_NEEDS.iter().any(|(tests, bin)| {
+                            (*bin == p.name && hit.contains(*tests))
+                                || (*tests == p.name && hit.contains(*bin))
+                        }))
             })
             .map(|p| p.name.clone())
             .collect();
@@ -1278,7 +1281,7 @@ mod tests {
     }
 
     /// A package whose tests run another package's binary pulls that package into scope (`TEST_BINARY_NEEDS`), and
-    /// the pull is one way: a change to the binary's package alone does not drag in the tester.
+    /// the reverse holds too: a change to the binary's package alone pulls the tester in.
     #[test]
     fn a_tester_of_another_packages_binary_pulls_that_package_into_scope() {
         use crate::workspace::{Pkg, Workspace};
@@ -1329,8 +1332,8 @@ mod tests {
         );
         assert_eq!(
             affected_packages(&ws, &s(&["tools/nv-stxctl/src/remote.rs"])),
-            set(&["nv-stxctl"]),
-            "one way: the binary's package does not pull its tester in"
+            set(&["nv-stx-pdk-mcp", "nv-stxctl"]),
+            "the reverse pull: the binary's package pulls its tester in"
         );
         assert_eq!(
             affected_packages(&ws, &s(&["crates/other/src/lib.rs"])),
