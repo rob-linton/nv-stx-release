@@ -3743,4 +3743,119 @@ mod put_admit_gate {
         );
         let _ = std::fs::remove_dir_all(dir);
     }
+
+    /// WP-D1-07 task 3, interim (the XO's order on #1331's MED, 8 November 2026): the PutObject arm's gate step with
+    /// the bed's bucket list, through the bucket name read from the stored `BucketRecord` (the in-memory metadata
+    /// double holds a real encoded record under the PUT's own scope). A listed bucket's PUT goes through `put.admit`
+    /// and a refusing provider refuses it; an unlisted bucket's PUT never reaches the provider; a name lookup that
+    /// finds nothing or fails gates the PUT (fail closed, SEAM-16 INV-EXT-18).
+    mod listed_buckets {
+        use super::*;
+        use crate::exec::audit_sealer::run_tests::{Mem, block_on};
+        use crate::exec::gate_buckets::GateBuckets;
+        use crate::exec::put_admit::admit;
+        use nv_stx_metadata::authority::{
+            BucketRecordKey, MetadataScope, Record, RecordKey, ScopePurpose,
+        };
+        use nv_stx_metadata::records::policy_state::{BucketRecord, BucketState, Versioning};
+
+        /// The PUT's bucket stored as `name`, a real encoded record under the PUT's scope.
+        fn stored(name: &str) -> Mem {
+            let ctx = put_ctx();
+            let scope = MetadataScope::from_verified(&ctx, ScopePurpose::ObjectIo).unwrap();
+            let record = BucketRecord {
+                bucket_id: raw(BUCKET).to_vec(),
+                name: name.as_bytes().to_vec(),
+                owner_principal: raw(0x50).to_vec(),
+                created_at_ns: 1,
+                versioning: Versioning::Enabled as i32,
+                encryption_profile: raw(0x0E).to_vec(),
+                pipeline_generation: 1,
+                bucket_policy_generation: 1,
+                state: BucketState::Active as i32,
+                context: bucket_ctx(BUCKET).to_cbe_vec(),
+            };
+            let mut body = Vec::new();
+            record.encode_body(&mut body).unwrap();
+            let key = BucketRecordKey {
+                bucket: tid(BUCKET),
+            }
+            .encode(&scope)
+            .unwrap();
+            let mem = Mem::default();
+            mem.rows.lock().unwrap().insert(key, (1, body));
+            mem
+        }
+
+        fn deny() -> Fixed {
+            fixed(Ok(GateOutcome::Deny {
+                reason: BoundedReason::new("dataset-id metadata is required"),
+            }))
+        }
+
+        fn calls(g: &Fixed) -> usize {
+            g.1.lock().unwrap().len()
+        }
+
+        fn list() -> GateBuckets {
+            GateBuckets::parse(&["gated-bucket".into()]).unwrap()
+        }
+
+        #[test]
+        fn a_listed_bucket_s_put_goes_through_put_admit_and_a_refusing_provider_refuses_it() {
+            let (mem, ctx, g) = (stored("gated-bucket"), put_ctx(), deny());
+            assert_eq!(
+                block_on(admit(&g, None, &list(), &mem, &ctx, &target(true))),
+                Err((RpcStatus::Failed, nv_stx_errors::ext::EXT_HOOK_DENIED))
+            );
+            assert_eq!(calls(&g), 1);
+            // and a provider that lets it through admits it
+            let ok = fixed(Ok(GateOutcome::Continue));
+            assert_eq!(
+                block_on(admit(&ok, None, &list(), &mem, &ctx, &target(true))),
+                Ok(())
+            );
+            assert_eq!(calls(&ok), 1);
+        }
+
+        #[test]
+        fn an_unlisted_bucket_s_put_never_reaches_the_provider() {
+            let (mem, ctx, g) = (stored("plain-bucket"), put_ctx(), deny());
+            let l = list();
+            for _ in 0..2 {
+                assert_eq!(
+                    block_on(admit(&g, None, &l, &mem, &ctx, &target(true))),
+                    Ok(())
+                );
+            }
+            assert_eq!(calls(&g), 0, "the empty plan: no provider call");
+        }
+
+        #[test]
+        fn a_name_lookup_that_finds_nothing_or_fails_gates_the_put() {
+            let (ctx, g) = (put_ctx(), deny());
+            // nothing stored: no name, so the PUT is gated and the refusal stands
+            assert_eq!(
+                block_on(admit(
+                    &g,
+                    None,
+                    &list(),
+                    &Mem::default(),
+                    &ctx,
+                    &target(true)
+                )),
+                Err((RpcStatus::Failed, nv_stx_errors::ext::EXT_HOOK_DENIED))
+            );
+            // the read fails (a body that does not decode): gated
+            let mem = stored("plain-bucket");
+            for (_, body) in mem.rows.lock().unwrap().values_mut() {
+                *body = vec![0xFF; 3];
+            }
+            assert_eq!(
+                block_on(admit(&g, None, &list(), &mem, &ctx, &target(true))),
+                Err((RpcStatus::Failed, nv_stx_errors::ext::EXT_HOOK_DENIED))
+            );
+            assert_eq!(calls(&g), 2);
+        }
+    }
 }

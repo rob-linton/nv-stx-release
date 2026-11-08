@@ -364,22 +364,6 @@ impl ExecHost {
         self
     }
 
-    /// WP-D1-07 task 3, interim: whether `ctx`'s bucket is bound to the gate. Every bucket is when no list is
-    /// configured, and so is one the list cannot be checked for (fail closed, SEAM-16 INV-EXT-18).
-    fn gate_bound(&self, ctx: &RequestContext) -> bool {
-        let Some(list) = self.gate_buckets.as_deref() else {
-            return true;
-        };
-        let (Some(b), Ok(scope)) = (
-            ctx.bucket(),
-            MetadataScope::from_verified(ctx, ScopePurpose::ObjectIo),
-        ) else {
-            return true;
-        };
-        self.rt
-            .block_on(list.bound(self.meta.authority(), &scope, b.bucket))
-    }
-
     /// B4: the inline threshold (`namespace_profiles.inline_max_bytes`); `None` keeps the engine default. The parser
     /// refused anything above SEAM-03's `INLINE_PAYLOAD_MAX`.
     pub(crate) fn with_inline_max(mut self, inline_max: Option<u64>) -> Self {
@@ -1967,14 +1951,23 @@ impl SessionExec {
             (Some(px::target_identity::Kind::Put(t)), AdmittedTarget::Put { .. }) => {
                 // SEAM-16 INV-EXT-22: storage enforces the gate, after admission and before Accepted. A bucket the
                 // bed's list does not bind takes the empty plan: no provider call, no span (INV-EXT-38; task 3 interim)
-                if self.host.gate_bound(&admitted.ctx)
-                    && let Err((status, c)) = super::put_admit::run(
+                let answer = match self.host.gate_buckets.as_deref() {
+                    None => super::put_admit::run(
                         &*self.host.gate,
                         self.host.gate_package,
                         &admitted.ctx,
                         t,
-                    )
-                {
+                    ),
+                    Some(list) => self.host.rt.block_on(super::put_admit::admit(
+                        &*self.host.gate,
+                        self.host.gate_package,
+                        list,
+                        self.host.meta.authority(),
+                        &admitted.ctx,
+                        t,
+                    )),
+                };
+                if let Err((status, c)) = answer {
                     tracing::info!(code = %c, "exec: PUT refused by put.admit");
                     return code(status, c);
                 }
