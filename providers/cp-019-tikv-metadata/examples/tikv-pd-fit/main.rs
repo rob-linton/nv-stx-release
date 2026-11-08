@@ -989,7 +989,9 @@ mod tests {
                 want.insert(1, "s10_bed_seed_lookup_credential");
                 want.push("s12_bed_seed_bucket_policy_state");
                 want.push("s13_exec_reads");
+                want.push("s33_bed_rewrite_index_definitions");
             }
+            want.push("s34_size_index_search");
             want.push("s23_fenced_read_with_locks");
             want.push("s27_async_commit");
             want.push("s24_mvcc_safe_point");
