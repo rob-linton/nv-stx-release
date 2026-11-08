@@ -84,6 +84,31 @@ pub struct PutRequest {
     /// which the exec server copies here and object-io adopts unchanged; object-io mints no ID (SEAM-02 INV-DM-32).
     // SEAM-05 INV-IO-54: one generation source per PUT, the token-bound PutTarget.generation, never a storage-minted one
     pub generation: InternalGenerationId,
+    /// The client's `Content-Type` and `x-amz-meta-*` the version stores (ObjectVersion fields 10 and 12).
+    pub metadata: PutMetadata,
+}
+
+/// A PUT's stored metadata: SEAM-08 `PutTarget` fields 5 (`content_type`) and 6 (`user_metadata`), which nv-stx-lb fills
+/// from CP-021's parse and the exec server's `validate_target` has re-checked (content type at most 1 KiB; names
+/// 1..=2,048 bytes, strictly ascending, names plus values at most 2 KiB). The publication writes them into
+/// ObjectVersion fields 10 and 12 unchanged, and SEAM-03 R3 checks them again in `encode_body`, so a version a GET would
+/// refuse is never stored. Empty: no `Content-Type` and no user metadata. `Debug` shows only lengths: the values are the
+/// tenant's.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct PutMetadata {
+    /// The `Content-Type` bytes; empty for none.
+    pub content_type: Vec<u8>,
+    /// `(name, value)` pairs, the name without the `x-amz-meta-` prefix, lowercased, in strictly ascending name order.
+    pub user_metadata: Vec<(Vec<u8>, Vec<u8>)>,
+}
+
+impl core::fmt::Debug for PutMetadata {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("PutMetadata")
+            .field("content_type_len", &self.content_type.len())
+            .field("user_metadata_entries", &self.user_metadata.len())
+            .finish()
+    }
 }
 
 /// Which version a GET reads.

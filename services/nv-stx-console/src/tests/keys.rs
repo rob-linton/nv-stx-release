@@ -53,6 +53,11 @@ fn console_with_device(tag: &str, chain: Option<Vec<String>>) -> std::path::Path
             overlap_until_unix_ms: None,
             last_renew_operation_key: None,
             previous_leaf_sha256_hex: None,
+            labels: std::collections::BTreeMap::new(),
+            groups: Vec::new(),
+            revision: 0,
+            revoked_credential_floor: 0,
+            pending_delegation: None,
         };
         let r: Result<(), TxnError<()>> = store.transact(|_| Ok((vec![Rec::Device(device)], ())));
         assert!(r.is_ok(), "the device record is written");

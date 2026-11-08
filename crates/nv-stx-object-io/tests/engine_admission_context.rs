@@ -11,7 +11,8 @@ use nv_stx_kernel::authority::{
     AuthenticatedNamespaceAuthority, LocalService, OwnedBucket, RequestParts, mint_request_context,
 };
 use nv_stx_object_io::pipeline::engine::{
-    EngineLimits, GetRequest, PutCondition, PutRequest, VersionSelector, admit_get, admit_put,
+    EngineLimits, GetRequest, PutCondition, PutMetadata, PutRequest, VersionSelector, admit_get,
+    admit_put,
 };
 use nv_stx_types::context::{
     AccessClass, AdmissionRef, BucketContext, BucketEncryptionSummary, EncryptionSummary,
@@ -136,6 +137,7 @@ fn put(b: u8) -> PutRequest {
         len: 10 << 20,
         conditional: PutCondition::None,
         generation: InternalGenerationId::from_bytes([0x11; 16]).unwrap(),
+        metadata: PutMetadata::default(),
     }
 }
 

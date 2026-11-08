@@ -748,6 +748,7 @@ impl<L: PoolLifecycle, D: Discover, H: Host<L::Pool>> OpenDriver for Opening<L, 
 pub(crate) fn bed_opening(
     mounts: &[PathBuf],
     plain_pools: bool,
+    small_record_lanes: u8,
     bed: &crate::meta_host::BedMeta,
     read: Handle,
     sink: Option<Arc<dyn crate::exec::serve::DataSink>>,
@@ -780,6 +781,8 @@ pub(crate) fn bed_opening(
     } else {
         (XfsLifecycle::new(lcc), None)
     };
+    // D36 lane fan-out (`[metadata] bed_small_record_lanes`; 1 keeps one lane per key)
+    let lc = lc.with_small_record_lanes(small_record_lanes);
     Opening {
         opener: Opener::start(
             lc,

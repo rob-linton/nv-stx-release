@@ -10,6 +10,8 @@
     clippy::arithmetic_side_effects
 )]
 
+/// The node's audit events (SEAM-17 §3.12 Evidence row; SEAM-18 §3.10): `GET /v1/system/audit`.
+pub mod audit;
 pub mod auth;
 pub mod console;
 #[cfg(feature = "dev")]
@@ -24,11 +26,21 @@ pub mod meta;
 pub mod node;
 /// The `0x0040` OperationRecord host-journal payload codec, its fold and the wire `Operation` (SEAM-17 operations).
 pub mod operation;
+/// The node's platform resource-ownership view (SEAM-17 §3.12; SEAM-26 §3.26):
+/// `GET /v1/system/nodes/{node_id}/resource-ownership`.
+pub mod ownership;
 pub mod package;
 /// The bounded, fail-closed descriptor admission lint SEAM-16 V9 runs (SEAM-17 §3.16 subset; SEAM-16 §3.22.6).
 pub mod pcfg;
+/// The node's resource policy view (SEAM-17 §3.12; SEAM-19 §3.10 `[resources]`):
+/// `GET /v1/system/nodes/{node_id}/resource-policy`.
+pub mod resource_policy;
 /// The compiled route registry (SEAM-17 §3.2): the hand-written row types and the generated [`ROUTES`].
 pub mod route;
+/// The node's topology view (SEAM-17 §3.12; SEAM-11 §3.6 tags): `GET /v1/system/nodes/{node_id}/topology`.
+pub mod topology;
+/// The package trust policy view (SEAM-19 §3.15; S1.6 S6-R20): `GET /v1/system/trust`.
+pub mod trust;
 pub mod upgrade;
 
 pub use route::{REGISTRY_VERSION, ROUTES};

@@ -991,6 +991,8 @@ mod tests {
                 want.push("s13_exec_reads");
             }
             want.push("s23_fenced_read_with_locks");
+            want.push("s27_async_commit");
+            want.push("s24_mvcc_safe_point");
             assert_eq!(nb, want.as_slice());
         }
         assert_eq!(head["not_built"], serde_json::json!(nb));

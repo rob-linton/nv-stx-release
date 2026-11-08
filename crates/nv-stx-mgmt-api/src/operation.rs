@@ -317,6 +317,20 @@ fn check(rec: &OperationRecord) -> Res<()> {
     Ok(())
 }
 
+/// The operation a `0x0040` payload names when the whole record does not decode (S6-R18): key 1 read as a 16-byte
+/// bstr from the `nvstx-dcbor-v1` map, whatever the payload version or the other keys; `None` when even that fails.
+#[must_use]
+pub fn operation_id_of(bytes: &[u8]) -> Option<OperationId> {
+    let DValue::Map(m) = nv_stx_dcbor::decode(bytes, MAX_CAP).ok()? else {
+        return None;
+    };
+    let (_, v) = m
+        .iter()
+        .find(|(k, _)| matches!(k, DValue::Uint(n) if *n == K_OPERATION_ID))?;
+    let DValue::Bytes(b) = v else { return None };
+    OperationId::from_bytes(<[u8; 16]>::try_from(b.as_slice()).ok()?).ok()
+}
+
 /// Decodes a `0x0040` payload of the given `payload_version`.
 ///
 /// # Errors

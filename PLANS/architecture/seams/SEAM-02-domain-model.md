@@ -223,6 +223,11 @@ define_id!(BucketId,                 BucketKind,    "bk",  0x0003);
 // ... remaining rows of the registry below
 ```
 
+[PROPOSED] (#1099, B3; owner addition (a)) The all-zero `InternalGenerationId` stays invalid as an identity
+everywhere, including in a record, on the wire and in logs. Its only meaning is one token-binding sentinel, the
+unresolved `Current` read of §3.13: the capability decoder maps it to `BoundGeneration::UnresolvedCurrent` before any
+`InternalGenerationId` is built, so `from_bytes` never sees it and keeps refusing all-zero.
+
 ID kind registry (`schemas/records/dm/id-kinds.v1.json`). Codes and prefixes are append-only. "Semantics"
 names the seam that defines what the entity is; DM owns only the type and encoding.
 
@@ -316,6 +321,8 @@ Registry rules [PROPOSED] (OD-DM-20):
   SEAM-12 `mb` 0x00F1 `IngressMemberId` (OD-NET-16: members are keyed by SEAM-11 `InstanceRef`). Added at the same
   reconciliation: TOP 0x0028-0x002B (`st`, `pw`, `dp`, `is`; SEAM-11 OD-TOP-24) and MD 0x002C `mx`
   (SEAM-03 OD-MD-11). Each owning document changes in the same commit series (§13).
+
+[PROPOSED] (#1103, lane nv-stx3) **SEAM-02 §3.2, ConsoleBindingId 0x001A.** In the "Issued by" column, add nv-stx-agent (card-side register). Since B5 it is in `[mint.kinds] "nv-stx-agent"`. The agent already drew 0x001B EnrollmentClaimId, so that is unchanged.
 
 ### 3.3 Names and validation rules
 
@@ -1392,6 +1399,33 @@ Bytes never become a `CapabilityBinding` or an `ObjectVersionIdentity`: neither 
 the same bytes yields `CapabilityBindingClaim`, the same fields as plain values, with the object as `ObjectIdentity`
 plus `InternalGenerationId`. A holder compares a claim with the binding its own kernel built for the request and
 never converts a claim into a binding or an identity; no `From`/`TryFrom` between them exists (CT-DM-35).
+
+[PROPOSED] (#1099, B3; lane nv-stx7's text, owner-ACKed with additions (a) and (b)) **The unresolved `Current`
+read.**
+- **Meaning:** the all-zero `InternalGenerationId` bytes, the §3.2 reserved value, mean "unresolved: the current
+  version at the holder's resolve". This holds in exactly one place: the `generation` of a `CapabilityBinding`/
+  `CapabilityBindingClaim` whose operation is GET_OBJECT, issued as `CapKind::ObjectRead` from an
+  `ObjectTarget::Unresolved { selector: Current }` context with no caller generation.
+- **Types:** the binding's and the claim's generation is `BoundGeneration { UnresolvedCurrent,
+  Resolved(InternalGenerationId) }` (`nv_stx_types::context`). The kernel builds the unresolved binding only through
+  `CapabilityBinding::new_unresolved_read`. `InternalGenerationId::from_bytes` keeps refusing all-zero everywhere. Only
+  `CapabilityBindingClaim::decode_object_read`, called by the holder's `ObjectRead` body decoder, maps zero to
+  `UnresolvedCurrent`; every other decode refuses a zero generation as a malformed token (`InvalidId`).
+- **Unchanged:** the byte layout of CapBody `0x1402` and of `0x0201`. Existing golden vectors stay valid. New
+  vectors (CT-DM-35): an unresolved ObjectRead, and a zero generation refused in ObjectStage, ObjectDelete and
+  MetadataRead.
+- **Security (XO conditions):**
+  1. A GET naming a versionId still binds its generation. Only a Current read is unbound, and an unbound claim can
+     never read a non-current version (the holder resolves `Current` only).
+  2. Zero is refused in every other kind and context.
+  3. The holder pins the generation it resolves in its step-6 snapshot and serves only that one for the whole response
+     (SEAM-05 INV-IO-28). (Addition (b).) The pinned generation is also the one reported in
+     `HeadConfirm.internal_generation`, and the lb never caches a decision keyed on the unresolved claim. The
+     unresolved claim stays single-use per execution.
+  4. An unresolved read binds the range [0, u64::MAX). That is no wider than today's per-key GET permission: an S3
+     GetObject authorization is not range-scoped, and the exact served range is reported back in
+     `HeadConfirm.served`.
+- **Tests:** a deny test for each of 1-4, and an allow test (an unresolved GET of key K reads K's current version).
 
 [PROPOSED] (0.24, D36 X6) **`ContextClaim` v1 bytes.** `ContextClaim` is DM-CBE struct code `0x0202`. The struct
 header's schema version is the claim's `claim_version` (1; any other value is `UnsupportedSchema`), not a second

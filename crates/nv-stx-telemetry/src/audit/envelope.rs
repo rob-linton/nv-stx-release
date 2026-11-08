@@ -305,9 +305,12 @@ const DETAILS: Shape = Shape {
         (kinds::MGT_LOCAL_ONLY_REFUSED, &MGT_MEMBER),
         (kinds::MGT_SESSION_LOGIN_FAILED, &MGT_MEMBER),
         (kinds::MGT_SESSION_LOGIN_THROTTLED, &MGT_MEMBER),
+        (kinds::MGT_TRUST_UPDATED, &MGT_MEMBER),
+        (kinds::MGT_TRUST_REPROVISIONED, &MGT_MEMBER),
         (kinds::CON_BINDING_REQUESTED, &LEAF),
         (kinds::CON_BINDING_ACTIVATED, &LEAF),
         (kinds::CON_BINDING_REMOVED, &LEAF),
+        (kinds::CON_DELEGATION_UPDATED, &LEAF),
         (kinds::TEL_AUDIT_RESERVE_TIER_CHANGED, &LEAF),
         (kinds::RPC_REQUEST_REJECTED, &LEAF),
     ],
@@ -367,9 +370,12 @@ fn member_number(d: &Details) -> u32 {
         Details::MgtLocalOnlyRefused(_) => kinds::MGT_LOCAL_ONLY_REFUSED,
         Details::MgtSessionLoginFailed(_) => kinds::MGT_SESSION_LOGIN_FAILED,
         Details::MgtSessionLoginThrottled(_) => kinds::MGT_SESSION_LOGIN_THROTTLED,
+        Details::MgtTrustUpdated(_) => kinds::MGT_TRUST_UPDATED,
+        Details::MgtTrustReprovisioned(_) => kinds::MGT_TRUST_REPROVISIONED,
         Details::ConBindingRequested(_) => kinds::CON_BINDING_REQUESTED,
         Details::ConBindingActivated(_) => kinds::CON_BINDING_ACTIVATED,
         Details::ConBindingRemoved(_) => kinds::CON_BINDING_REMOVED,
+        Details::ConDelegationUpdated(_) => kinds::CON_DELEGATION_UPDATED,
         Details::TelAuditReserveTierChanged(_) => kinds::TEL_AUDIT_RESERVE_TIER_CHANGED,
         Details::RpcRequestRejected(_) => kinds::RPC_REQUEST_REJECTED,
     }
@@ -712,6 +718,44 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
                 "details.transport",
             )
         }
+        Details::MgtTrustUpdated(m) => {
+            common_ok(m.common.as_ref())?;
+            ensure(m.from_generation >= 1, "details.from_generation")?;
+            ensure(m.to_generation > m.from_generation, "details.to_generation")?;
+            ensure(
+                m.policy_sha256.len() == 64
+                    && m.policy_sha256
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+                "details.policy_sha256",
+            )?;
+            ensure(
+                ["production", "pre-release", "fixture"].contains(&m.policy_class.as_str()),
+                "details.policy_class",
+            )
+        }
+        Details::MgtTrustReprovisioned(m) => {
+            common_ok(m.common.as_ref())?;
+            ensure(
+                m.from_generation.is_none_or(|f| f >= 1),
+                "details.from_generation",
+            )?;
+            ensure(
+                m.to_generation >= 1 && m.from_generation.is_none_or(|f| m.to_generation > f),
+                "details.to_generation",
+            )?;
+            ensure(
+                m.policy_sha256.len() == 64
+                    && m.policy_sha256
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+                "details.policy_sha256",
+            )?;
+            ensure(
+                ["production", "pre-release", "fixture"].contains(&m.policy_class.as_str()),
+                "details.policy_class",
+            )
+        }
         Details::MgtSessionLoginFailed(m) | Details::MgtSessionLoginThrottled(m) => {
             common_ok(m.common.as_ref())?;
             ensure(
@@ -770,6 +814,25 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
             ensure(id16(&c.claim_id), "details.claim_id")?;
             ensure(c.binding_generation >= 1, "details.binding_generation")?;
             ensure((1..=8).contains(&c.cause), "details.cause")
+        }
+        Details::ConDelegationUpdated(c) => {
+            let groups = |g: &[u8]| {
+                g.len() <= 8
+                    && g.iter().all(|b| (1..=8).contains(b))
+                    && g.windows(2).all(|w| w.first() < w.get(1))
+            };
+            ensure(id16(&c.binding_id), "details.binding_id")?;
+            ensure(c.binding_generation >= 1, "details.binding_generation")?;
+            ensure(c.from_revision >= 1, "details.from_revision")?;
+            ensure(
+                c.from_revision.checked_add(1) == Some(c.to_revision),
+                "details.to_revision",
+            )?;
+            ensure(
+                !c.approval_groups.is_empty() && groups(&c.approval_groups),
+                "details.approval_groups",
+            )?;
+            ensure(groups(&c.effective_groups), "details.effective_groups")
         }
         Details::TelAuditReserveTierChanged(t) => {
             let tier = |v: i32| {

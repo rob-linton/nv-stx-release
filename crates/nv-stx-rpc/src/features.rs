@@ -47,11 +47,14 @@ impl Feature {
     pub const EXEC_COMPLETE_CONTINUATION: Feature = Feature(17);
     /// Permit digest algorithm CRC-32C (alg 2) for an unsigned PutObject with no SHA-256 checksum (§3.14 rule 14).
     pub const PERMIT_CRC32C: Feature = Feature(18);
+    /// The lb-owned GET relay pool on one machine (operator q44 R-E): `BindRelayPool`, plan kind `LocalRelay`, slot
+    /// windows.
+    pub const TRANSPORT_LOCAL_RELAY: Feature = Feature(19);
     /// Confidential extension context claims (C1, reserved).
     pub const CONF_EXT_CONTEXT: Feature = Feature(64);
 
     /// Every registered feature, in bit order.
-    pub const ALL: [Feature; 20] = [
+    pub const ALL: [Feature; 21] = [
         Feature::CORE_V1,
         Feature::TRANSPORT_LOCAL_OWNED,
         Feature::TRANSPORT_LOCAL_LOAN,
@@ -71,6 +74,7 @@ impl Feature {
         Feature::META_TIME_STATE,
         Feature::EXEC_COMPLETE_CONTINUATION,
         Feature::PERMIT_CRC32C,
+        Feature::TRANSPORT_LOCAL_RELAY,
         Feature::CONF_EXT_CONTEXT,
     ];
 
@@ -106,6 +110,7 @@ impl Feature {
             16 => "meta.time-state",
             17 => "exec.complete-continuation",
             18 => "permit.crc32c",
+            19 => "transport.local-relay",
             64 => "conf.ext-context",
             _ => "reserved",
         }
@@ -124,8 +129,8 @@ pub struct FeatureSet(u128);
 impl FeatureSet {
     /// No bit.
     pub const EMPTY: FeatureSet = FeatureSet(0);
-    /// Every registered bit (bits 0-18 and 64).
-    pub const REGISTERED: FeatureSet = FeatureSet(0x0000_0000_0000_0001_0000_0000_0007_FFFF);
+    /// Every registered bit (bits 0-19 and 64).
+    pub const REGISTERED: FeatureSet = FeatureSet(0x0000_0000_0000_0001_0000_0000_000F_FFFF);
 
     /// The raw 128-bit value.
     pub fn from_bits(bits: u128) -> FeatureSet {
@@ -289,22 +294,27 @@ mod tests {
         assert!(FeatureSet::EMPTY.is_empty() && !a.is_empty());
         let all = FeatureSet::from_bits(u128::MAX);
         assert_eq!(all.bits().count(), 128);
-        assert_eq!(all.unregistered().bits().count(), 128 - 20);
+        assert_eq!(all.unregistered().bits().count(), 128 - 21);
         assert!(!all.unregistered().bits().any(|b| b == 0
             || b == 16
             || b == 17
             || b == 18
+            || b == 19
             || b == 64));
         assert_eq!(
-            FeatureSet::from_bits(1 << 19 | 1 << 127)
+            FeatureSet::from_bits(1 << 20 | 1 << 127)
                 .unregistered()
                 .bits()
                 .collect::<Vec<_>>(),
-            [19, 127]
+            [20, 127]
         );
         assert!(FeatureSet::REGISTERED.unregistered().is_empty());
         assert_eq!(FeatureSet::from_bits(5).to_bits(), 5);
-        assert_eq!(Feature::from_bit(19), None);
+        assert_eq!(Feature::from_bit(20), None);
+        assert_eq!(
+            Feature::from_bit(19).map(Feature::name),
+            Some("transport.local-relay")
+        );
         assert_eq!(
             Feature::from_bit(18).map(Feature::name),
             Some("permit.crc32c")

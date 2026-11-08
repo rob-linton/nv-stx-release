@@ -122,6 +122,10 @@ pub struct Config {
     /// only; RDMA R4 ruling (c), 7 November 2026) credits a population on its PUT answers alone: nothing measured
     /// rests on it, because every later GET checks each object's SHA-256 against the generated content.
     pub populate_readback: bool,
+    /// GET only (`--range-tail N`): each GET asks for the object's last `N` bytes (`Range: bytes=-N`, signed), wants
+    /// `206` with exactly those bytes (their SHA-256 against the generated content) and credits `N` bytes. `None` GETs
+    /// the whole object. S6.9's tail-range cell: a small read that ends a record.
+    pub range_tail: Option<u64>,
 }
 
 /// One window's figures.
@@ -156,6 +160,9 @@ pub struct Report {
     pub late_ops: u64,
     /// The windows' `prorated_bytes`, summed.
     pub prorated_bytes: u64,
+    /// Every credited op's bytes, whatever window (or none) it falls in: warm-up and late ops included, refused and
+    /// withdrawn ops never. What the link counters around the whole run should carry (the G1 driver's oracle).
+    pub verified_bytes: u64,
     /// Milliseconds from the run's start to its first completed op (any outcome), or `None` with no op: the first
     /// connect, TLS handshake and request together. It settles a stall like train-20261104T014043Z's from the record.
     pub first_completion_ms: Option<f64>,
@@ -309,19 +316,27 @@ async fn put(
     check_put(r.status, http1::header(&r.headers, "etag"), &want)
 }
 
-/// One GET, verified against `want`. `keep` as for [`put`].
+/// One GET, verified against `want`: the whole object, or with `tail` its last `tail` bytes (`206`). `keep` as for
+/// [`put`].
+#[allow(clippy::too_many_arguments)]
 async fn get(
     c: &mut Conn,
     t: &Target,
     seed: u64,
     i: u64,
     size: u64,
+    tail: Option<u64>,
     want: &[u8; 32],
     keep: &mut bool,
 ) -> Result<(), Refusal> {
     *keep = false;
     let tr = |e: String| Refusal::Transport(e);
-    let (first, headers) = signed_head(t, "GET", &gen_data::key(seed, i), None, &[]).map_err(tr)?;
+    let range: Vec<(&str, String)> = tail
+        .map(|n| ("range", format!("bytes=-{n}")))
+        .into_iter()
+        .collect();
+    let (first, headers) =
+        signed_head(t, "GET", &gen_data::key(seed, i), None, &range).map_err(tr)?;
     http1::write_head(c, &first, &headers)
         .await
         .map_err(|e| tr(e.to_string()))?;
@@ -340,7 +355,12 @@ async fn get(
     let mut got = [0u8; 32];
     got.copy_from_slice(ctx.finish().as_ref());
     *keep = keeps_alive(&r.headers);
-    check_get(r.status, n, size, &got, want)
+    match tail {
+        None => check_get(r.status, n, size, &got, want),
+        // a range answer is a 206; anything else (a 200 with the whole object included) is refused
+        Some(_) if r.status != 206 => Err(Refusal::Status(r.status)),
+        Some(len) => check_get(200, n, len, &got, want),
+    }
 }
 
 /// Reads one response with an empty body: the status, the headers and the wire body's length.
@@ -545,9 +565,18 @@ async fn probe_canary(t: &Target) -> Result<u16, String> {
         c = connect(t).await?;
     }
     let want = gen_data::sha256(CANARY_SEED, 0, CANARY_SIZE);
-    get(&mut c, t, CANARY_SEED, 0, CANARY_SIZE, &want, &mut keep)
-        .await
-        .map_err(|r| format!("canary GET refused: {r:?}"))?;
+    get(
+        &mut c,
+        t,
+        CANARY_SEED,
+        0,
+        CANARY_SIZE,
+        None,
+        &want,
+        &mut keep,
+    )
+    .await
+    .map_err(|r| format!("canary GET refused: {r:?}"))?;
     Ok(200)
 }
 
@@ -585,6 +614,25 @@ struct Op {
     outcome: Result<(), Refusal>,
 }
 
+/// The SHA-256 a GET of object `i` must return: of the whole object, or of its last `range_tail` bytes.
+fn expected_sha(cfg: &Config, i: u64) -> [u8; 32] {
+    let Some(n) = cfg.range_tail else {
+        return gen_data::sha256_as(cfg.content, cfg.seed, i, cfg.size);
+    };
+    let mut tail = vec![0u8; usize::try_from(n).unwrap_or(0)];
+    gen_data::fill_as(
+        cfg.content,
+        cfg.seed,
+        i,
+        cfg.size.saturating_sub(n),
+        &mut tail,
+    );
+    let d = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &tail);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(d.as_ref());
+    out
+}
+
 /// Runs one driver session and returns its report.
 pub async fn run(t: Target, cfg: Config) -> Result<Report, String> {
     if cfg.concurrency == 0 || cfg.size == 0 {
@@ -593,10 +641,15 @@ pub async fn run(t: Target, cfg: Config) -> Result<Report, String> {
     if cfg.mode == Mode::Get && cfg.objects == 0 {
         return Err("GET needs a populated object count".into());
     }
+    if let Some(n) = cfg.range_tail
+        && (cfg.mode != Mode::Get || t.direct.is_some() || n == 0 || n > cfg.size)
+    {
+        return Err("a range tail is for a connection GET, 1 ..= size bytes".into());
+    }
     // expected digests for GET are computed before any timing, never inside a window
     let expected: Arc<BTreeMap<u64, [u8; 32]>> = Arc::new(if cfg.mode == Mode::Get {
         (0..cfg.objects)
-            .map(|i| (i, gen_data::sha256_as(cfg.content, cfg.seed, i, cfg.size)))
+            .map(|i| (i, expected_sha(&cfg, i)))
             .collect()
     } else {
         BTreeMap::new()
@@ -723,8 +776,17 @@ pub async fn run(t: Target, cfg: Config) -> Result<Report, String> {
                             },
                             (Ok(c), _) => match (cfg.mode, region.as_deref_mut()) {
                                 (Mode::Get, None) => {
-                                    get(c, &t, cfg.seed, i, cfg.size, &expected[&i], &mut keep)
-                                        .await
+                                    get(
+                                        c,
+                                        &t,
+                                        cfg.seed,
+                                        i,
+                                        cfg.size,
+                                        cfg.range_tail,
+                                        &expected[&i],
+                                        &mut keep,
+                                    )
+                                    .await
                                 }
                                 (Mode::Get, Some(r)) => {
                                     get_direct(
@@ -813,7 +875,7 @@ pub async fn run(t: Target, cfg: Config) -> Result<Report, String> {
                             None => conn.insert(connect(&t).await?),
                         };
                         let mut keep = false;
-                        let res = get(c, &t, seed, i, size, &want, &mut keep).await;
+                        let res = get(c, &t, seed, i, size, None, &want, &mut keep).await;
                         if !keep {
                             conn = None; // reconnect before this worker's next read, never after its last
                         }
@@ -863,6 +925,8 @@ fn tally(
     withdrawn: &BTreeMap<u64, Refusal>,
 ) -> Report {
     let unix = |t: Instant| unix0 + (t - t0).as_secs_f64();
+    // the bytes one credited op moves
+    let op_bytes = cfg.range_tail.unwrap_or(cfg.size);
     let mut rep = Report {
         first_completion_ms: ops
             .iter()
@@ -901,15 +965,15 @@ fn tally(
         };
         match (&o.outcome, withdrawn.get(&o.i)) {
             (Ok(()), None) => {
-                w.tally.credit(cfg.size);
-                rep.total.credit(cfg.size);
+                w.tally.credit(op_bytes);
+                rep.total.credit(op_bytes);
                 if cfg.mode != Mode::Get {
-                    w.acked_bytes += cfg.size;
+                    w.acked_bytes += op_bytes;
                 }
                 lat[k].push((o.end - o.start).as_secs_f64() * 1e3);
             }
             (Ok(()), Some(r)) => {
-                w.acked_bytes += cfg.size;
+                w.acked_bytes += op_bytes;
                 w.tally.refuse(r);
                 rep.total.refuse(r);
             }
@@ -939,17 +1003,18 @@ fn tally(
         if !matches!((&o.outcome, withdrawn.get(&o.i)), (Ok(()), None)) {
             continue;
         }
+        rep.verified_bytes += cfg.size;
         let d = o.end.saturating_duration_since(o.start).as_secs_f64();
         if d == 0.0 {
             if let Some(s) = slot(o).and_then(|k| share.get_mut(k)) {
-                *s += cfg.size as f64;
+                *s += op_bytes as f64;
             }
             continue;
         }
         for (k, s) in (0u32..).zip(share.iter_mut()) {
             let (ws, we) = bounds(k);
             let (lo, hi) = (o.start.max(ws), o.end.min(we));
-            *s += cfg.size as f64 * hi.saturating_duration_since(lo).as_secs_f64() / d;
+            *s += op_bytes as f64 * hi.saturating_duration_since(lo).as_secs_f64() / d;
         }
     }
     for (w, b) in win.iter_mut().zip(&share) {
@@ -1008,6 +1073,7 @@ mod tests {
             window: 250 * MS,
             content: gen_data::Content::Random,
             populate_readback: true,
+            range_tail: None,
         }
     }
 
@@ -1103,6 +1169,8 @@ mod tests {
         let r = tally(&ops, &timed_cfg(), true, t0, 0.0, &withdrawn);
         assert_eq!(shares(&r), [1000, 1667], "{r:?}");
         assert_eq!(r.prorated_bytes, 2667);
+        // every credited op whole, wherever it falls: ops 0, 3, 4 and 5 (never 1, refused, or 2, withdrawn)
+        assert_eq!(r.verified_bytes, 4000);
         assert!(
             (r.windows[1].prorated_gb_per_s - (500.0 + 1000.0 / 6.0 + 1000.0) / 0.25 / 1e9).abs()
                 < 1e-15

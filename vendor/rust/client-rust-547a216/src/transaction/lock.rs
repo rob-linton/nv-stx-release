@@ -146,8 +146,71 @@ pub async fn resolve_locks(
                         Some(0)
                     }
                     TransactionStatusKind::Locked(_, lock_info) => {
-                        live_locks.push(lock_info.clone());
-                        None
+                        if lock_info.use_async_commit {
+                            crate::nvstx_hooks::count_async_lock_met();
+                        }
+                        if lock_info.use_async_commit
+                            && status.is_expired
+                            && !crate::nvstx_hooks::upstream_resolver()
+                        {
+                            // nv-stx patch 0006 (client-go resolveAsyncCommitLock): check_txn_status never rolls back
+                            // an expired async-commit primary, so upstream kept it live and readers were refused until
+                            // GC's cleanup_locks. Its secondaries decide (client-go addKeys): one already committed =>
+                            // committed at its commit_ts; one fell back (a lock without async commit) =>
+                            // check_txn_status (force_sync_commit) settles it; one missing (no lock and no commit:
+                            // CheckSecondaryLocks rolled it back) => rolled back; else all prewritten => committed at
+                            // the largest min_commit_ts
+                            let asked = lock_info.secondaries.len();
+                            let sec = lock_resolver
+                                .check_all_secondaries(
+                                    pd_client.clone(),
+                                    keyspace,
+                                    lock_info.secondaries.clone(),
+                                    lock.lock_version,
+                                )
+                                .await?;
+                            let decided = if sec.fallback_2pc {
+                                // a fresh resolver: this resolver's cache holds the primary's "Locked, expired"
+                                // answer from above, which would answer this force-sync check without asking TiKV
+                                let st = LockResolver::new(ResolveLocksContext::default())
+                                    .check_txn_status(
+                                        pd_client.clone(),
+                                        keyspace,
+                                        lock.lock_version,
+                                        lock.primary_lock.clone(),
+                                        caller_start_ts,
+                                        current_ts,
+                                        true,
+                                        true,
+                                        lock.lock_type == kvrpcpb::Op::PessimisticLock as i32,
+                                        lock.is_txn_file,
+                                    )
+                                    .await?;
+                                match &st.kind {
+                                    TransactionStatusKind::Committed(ts) => Some(ts.version()),
+                                    TransactionStatusKind::RolledBack => Some(0),
+                                    TransactionStatusKind::Locked(_, li) => {
+                                        live_locks.push(li.clone());
+                                        None
+                                    }
+                                }
+                            } else if sec.missing_lock(asked) {
+                                Some(0)
+                            } else {
+                                Some(sec.commit_ts.as_ref().map_or_else(
+                                    || sec.min_commit_ts.max(lock_info.min_commit_ts),
+                                    |t| t.version(),
+                                ))
+                            };
+                            if let Some(v) = decided {
+                                crate::nvstx_hooks::count_async_lock_resolved();
+                                commit_versions.insert(lock.lock_version, v);
+                            }
+                            decided
+                        } else {
+                            live_locks.push(lock_info.clone());
+                            None
+                        }
                     }
                 }
             }
@@ -389,7 +452,9 @@ impl LockResolver {
 
                 if secondary_status.fallback_2pc {
                     debug!("fallback to 2pc, txn_id:{}, check_txn_status again", txn_id);
-                    status = self
+                    // nv-stx patch 0006: a fresh resolver, so the cached "Locked" answer above cannot answer this
+                    // force-sync check
+                    status = LockResolver::new(ResolveLocksContext::default())
                         .check_txn_status(
                             pd_client.clone(),
                             keyspace,
@@ -406,8 +471,11 @@ impl LockResolver {
                 } else {
                     let commit_ts = if let Some(commit_ts) = &secondary_status.commit_ts {
                         commit_ts.version()
+                    } else if secondary_status.missing_lock(lock_info.secondaries.len()) {
+                        // nv-stx patch 0006: a secondary was never prewritten (rolled back by the check): roll back
+                        0
                     } else {
-                        secondary_status.min_commit_ts
+                        secondary_status.min_commit_ts.max(lock_info.min_commit_ts)
                     };
                     txn_infos.insert(txn_id, (commit_ts, l.is_txn_file));
                     continue;

@@ -637,6 +637,7 @@ async fn start_and_serve(
         (Some(b), Some(h)) => Some(crate::pools::bed_opening(
             &cfg.pools,
             cfg.bed_plain_pools,
+            cfg.small_record_lanes,
             b,
             h,
             exec_host

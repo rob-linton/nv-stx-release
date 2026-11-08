@@ -40,7 +40,7 @@ use nv_stx_encoded_store::store::{EncodedStore, SegmentRef, StoreScope};
 use nv_stx_errors::{Effect, ErrorCode, ErrorKind, NvStxError, ReconcileRef, auz, dm, err, io, md};
 use nv_stx_format::crc32c::crc32c_combine;
 use nv_stx_kernel::ids::{self, Storage};
-use nv_stx_object_io::pipeline::engine::{EngineLimits, PutCondition, PutRequest};
+use nv_stx_object_io::pipeline::engine::{EngineLimits, PutCondition, PutMetadata, PutRequest};
 use nv_stx_object_io::pipeline::multipart::{PartCommitRequest, PartOutcome};
 use nv_stx_object_io::pipeline::publication::{
     ChunkIds, PublishOutcome, PublishRequest, chunk_count,
@@ -450,11 +450,13 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
         mut entropy: E,
         at: Instant,
     ) -> Result<Self, PutRefused> {
-        let (generation, declared_len, part) = match admitted.target {
+        let (generation, declared_len, part, metadata) = match &admitted.target {
             AdmittedTarget::Put {
                 generation,
                 declared_len,
-            } => (generation, declared_len, None),
+                metadata,
+            } => (*generation, *declared_len, None, metadata.clone()),
+            // a part stores no metadata (the version's comes at Complete)
             AdmittedTarget::Part {
                 generation,
                 declared_len,
@@ -462,9 +464,10 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
                 part_number,
                 checksum_alg,
             } => (
-                generation,
-                declared_len,
-                Some((upload_id, part_number, checksum_alg)),
+                *generation,
+                *declared_len,
+                Some((*upload_id, *part_number, *checksum_alg)),
+                PutMetadata::default(),
             ),
             _ => return Err(internal(PutCheck::Engine)),
         };
@@ -498,6 +501,7 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
             len: declared_len,
             conditional: PutCondition::None,
             generation,
+            metadata,
         };
         let engine = |e: NvStxError| refusal(PutCheck::Engine, engine_status(&e), e, false);
         // PILOT: only a whole PUT is chunked (the XO's GO of 6 November 2026); a part stays one inline page, refused

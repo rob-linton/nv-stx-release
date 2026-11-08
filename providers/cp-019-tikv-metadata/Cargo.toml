@@ -61,7 +61,9 @@ serde_json      = { workspace = true, optional = true }
 generic = []
 # SEAM-01 INV-WS-40 / SEAM-03 OD-MD-29: the LB adapter's skeleton fixture (`test_doubles::LbAdapterFixture`), sealed by
 # layers.toml [mint.dev-only] to nv-stx-storage's [dev-dependencies]; `xtask dist` refuses it in any artifact
-test-doubles = []
+# D37 (A): it also turns on the vendored client's async-commit test hooks (patch 0006, `nvstx-test-hooks`), so they are
+# in no product artifact
+test-doubles = ["tikv-client/nvstx-test-hooks"]
 # SEAM-03 0.21 OD-MD-29 (the XO's Q1 (b) ruling of 3 November 2026, C1): the bed-only metadata source
 # (`bed_source::BedConfigSource`), the precedent of the lb's `bed-file-identity`. In neither `default` nor `generic`,
 # and no other feature of this crate enables it (`bed_source_feature_is_bed_only` checks this manifest); storage's

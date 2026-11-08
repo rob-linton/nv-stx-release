@@ -6,13 +6,16 @@
 //!         --mode put|get|populate --size <bytes> [--objects N] [--concurrency N] [--seed N]
 //!         [--warmup-s S] [--windows N] [--window-s S] [--limit N] [--region R] [--health-path P]
 //!         [--health-probe head|canary] [--content random|compressible:<ratio>]
-//!         [--cuobject <device>:<port>:<gid index>] --out <jsonl>
+//!         [--cuobject <device>:<port>:<gid index>] [--range-tail N] --out <jsonl>
 //! ```
 //!
 //! `--cuobject` (RDMA R4, development-only; `host-attached-unqualified-client`) moves every body by RDMA: each worker
 //! registers one host region of `--size` bytes on that RDMA device (rdma-core, user level, no sudo) and sends its P-5
 //! descriptor as the signed `x-amz-rdma-token` (`driver::Target::direct`); read-back stays on TLS. Wire compatibility
 //! with NVIDIA's cuObjClient is a HYPOTHESIS.
+//!
+//! `--range-tail N` (GET only) asks each GET for the object's last N bytes (`Range: bytes=-N`) and checks the `206`'s
+//! bytes against the generated content; the op is credited N bytes.
 //!
 //! `--content` (default `random`) picks the object bytes (`s3load::data::Content`); the summary records it.
 //!
@@ -94,6 +97,7 @@ fn usage(e: &str) -> ExitCode {
          --mode put|get|populate --size <bytes> [--objects N] [--concurrency N] [--seed N] [--warmup-s S] \
          [--windows N] [--window-s S] [--limit N] [--region R] [--health-path P] \
          [--health-probe head|canary] [--content random|compressible:<ratio>] [--no-populate-readback] \
+         [--range-tail N] \
          --out <jsonl>"
     );
     ExitCode::from(2)
@@ -156,6 +160,10 @@ fn main() -> ExitCode {
                 .unwrap_or_default(),
             // a flag, not a value: present means no read-back, and only a populate may skip it
             populate_readback: !a.iter().any(|x| x == "--no-populate-readback"),
+            range_tail: arg(&a, "--range-tail")
+                .map(|v| v.parse())
+                .transpose()
+                .map_err(|_| "--range-tail is not a number")?,
         };
         if !c.populate_readback && c.mode != Mode::Populate {
             return Err("--no-populate-readback is for --mode populate only".into());
@@ -219,6 +227,7 @@ fn main() -> ExitCode {
         "kind": "s3load.summary", "mode": format!("{:?}", c.mode).to_lowercase(), "size": c.size,
         "concurrency": c.concurrency, "seed": c.seed, "content": c.content.to_string(), "cuobject": t_direct,
         "credited_bytes": r.total.credited_bytes, "prorated_bytes": r.prorated_bytes,
+        "verified_bytes": r.verified_bytes,
         "credited_objects": r.total.credited_objects, "refused": r.total.refused, "warmup_ops": r.warmup_ops,
         "late_ops": r.late_ops, "first_completion_ms": r.first_completion_ms, "connects": r.connects, "readback_checked": r.readback_checked, "readback_failed": r.readback_failed,
         "product_failure": r.product_failure,

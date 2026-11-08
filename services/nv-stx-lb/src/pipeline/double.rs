@@ -143,6 +143,9 @@ pub(crate) struct Double {
     pub(crate) namespace_owner: Option<Option<[u8; 16]>>,
     /// `ResolveRead` answers [`resolved_plan`] (a released 5-byte version); otherwise the availability failure.
     pub(crate) serves_plan: bool,
+    /// With `serves_plan`: `Some(true)`, the plan's version stores [`PLAN_CONTENT_TYPE`] and [`PLAN_USER_METADATA`];
+    /// `Some(false)`, it stores neither; `None`, the golden plan's own.
+    pub(crate) plan_metadata: Option<bool>,
     /// With `serves_plan`: the `ResolveRead` calls (0-based, over the whole run) refused with a code instead.
     pub(crate) resolve_refusals: Vec<(usize, ErrorCode)>,
     /// `ListObjects` answers one object ([`LIST_ENTRY_KEY`]) instead of an empty page.
@@ -290,14 +293,36 @@ fn parts_page(body: &[u8]) -> Vec<u8> {
 
 /// The ETag of the version [`resolved_plan`] answers, as storage stores it (quoted).
 pub(crate) const PLAN_ETAG: &str = "\"0123456789abcdef0123456789abcdef\"";
+/// With [`Double::serving_plan_with_metadata`]: the version's stored Content-Type.
+pub(crate) const PLAN_CONTENT_TYPE: &str = "image/jpeg";
+/// With [`Double::serving_plan_with_metadata`]: the version's stored user metadata, in stored (ascending) order.
+pub(crate) const PLAN_USER_METADATA: [(&str, &str); 2] =
+    [("camera", "x100v"), ("color", "blue sky")];
 
 /// The answer to every `ResolveRead`: SEAM-03's golden `lb-read-plan` (a released 5-byte object version), with a
 /// printable stored ETag ([`PLAN_ETAG`]; the golden's is 16 raw bytes), at the request's window.
-fn resolved_plan(body: &[u8]) -> Vec<u8> {
+fn resolved_plan(body: &[u8], metadata: Option<bool>) -> Vec<u8> {
     let req = wire::decode_resolve_read(body).expect("harness: the lb's ResolveRead");
     let mut plan =
         wire::decode_lb_read_plan(&md_golden("lb-read-plan"), 4).expect("harness: the golden plan");
     plan.etag = PLAN_ETAG.as_bytes().to_vec();
+    match metadata {
+        Some(true) => {
+            plan.content_type = PLAN_CONTENT_TYPE.as_bytes().to_vec();
+            plan.user_metadata = PLAN_USER_METADATA
+                .iter()
+                .map(|(n, v)| nv_stx_metadata::lb_adapter::UserMetadataEntry {
+                    name: n.as_bytes().to_vec(),
+                    value: v.as_bytes().to_vec(),
+                })
+                .collect();
+        }
+        Some(false) => {
+            plan.content_type.clear();
+            plan.user_metadata.clear();
+        }
+        None => {}
+    }
     let bytes = wire::encode_lb_read_plan(&plan, req.window_pages).expect("harness: a plan");
     ok(proto::response_envelope::Body::LbReadPlan(bytes))
 }
@@ -391,6 +416,7 @@ impl Double {
             resolve_codes: Mutex::new(Vec::new()),
             namespace_owner: None,
             serves_plan: false,
+            plan_metadata: None,
             resolve_refusals: Vec::new(),
             list_entry: false,
             list_script: Mutex::new(Vec::new()),
@@ -402,6 +428,20 @@ impl Double {
     /// The same double, with `ResolveRead` answering the released 5-byte version of [`resolved_plan`].
     pub(crate) fn serving_plan(mut self) -> Self {
         self.serves_plan = true;
+        self
+    }
+
+    /// [`Double::serving_plan`], the version also storing a Content-Type and two user-metadata entries.
+    pub(crate) fn serving_plan_with_metadata(mut self) -> Self {
+        self.serves_plan = true;
+        self.plan_metadata = Some(true);
+        self
+    }
+
+    /// [`Double::serving_plan`], the version storing no Content-Type and no user metadata.
+    pub(crate) fn serving_plan_without_metadata(mut self) -> Self {
+        self.serves_plan = true;
+        self.plan_metadata = Some(false);
         self
     }
 
@@ -481,7 +521,7 @@ impl Double {
                     - 1;
                 match self.resolve_refusals.iter().find(|(i, _)| *i == n) {
                     Some((_, c)) => refusal(RESOLVE_READ, *c),
-                    None => resolved_plan(body),
+                    None => resolved_plan(body, self.plan_metadata),
                 }
             }
             LOOKUP_CREDENTIAL => self.lookup(namespace, body),

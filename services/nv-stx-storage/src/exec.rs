@@ -46,6 +46,7 @@ use nv_stx_auth::capability::{
 use nv_stx_auth::error::AuthError;
 use nv_stx_errors::{Deadline, ErrorCode, NvStxError, RemainingBudget, auz, dm, err, io, md};
 use nv_stx_kernel::authority::{self, AuthenticatedPeer, LiveAuthority, LocalService};
+use nv_stx_object_io::pipeline::engine::PutMetadata;
 use nv_stx_rpc::exec::TargetKind;
 use nv_stx_rpc::permit::PermitKey;
 use nv_stx_rpc::proto;
@@ -566,8 +567,8 @@ pub(crate) struct Admitted {
     pub(crate) digest_alg: u32,
 }
 
-/// The target an admitted `Dispatch` names, by kind (D9-3 plan §4).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// The target an admitted `Dispatch` names, by kind (D9-3 plan §4). Not `Copy`: a PUT carries its metadata.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum AdmittedTarget {
     /// A GET of `ReadTarget.generation`, or (B3) of the current version, which the worker resolves once in its held
     /// snapshot and pins for the whole response.
@@ -582,6 +583,8 @@ pub(crate) enum AdmittedTarget {
         generation: InternalGenerationId,
         /// The decoded length the PUT declares.
         declared_len: u64,
+        /// `PutTarget` fields 5 and 6, as validated: the `Content-Type` and user metadata the version stores.
+        metadata: PutMetadata,
     },
     /// PILOT (XO ruling R2): a unary DELETE of `DeleteTarget.generation`, the head the lb resolved as current.
     Delete {
@@ -1277,7 +1280,20 @@ pub(crate) fn admit(
                     upload_id,
                 }
             }
-            (Some(declared_len), _) => {
+            (Some(declared_len), put) => {
+                // PutTarget fields 5 and 6, which validate_envelope's put_metadata re-checked against SEAM-03 R3 (the
+                // lb's CP-021 parse refused over-bound metadata first); the publication stores them unchanged
+                let metadata = match put {
+                    Some(px::target_identity::Kind::Put(t)) => PutMetadata {
+                        content_type: t.content_type.clone(),
+                        user_metadata: t
+                            .user_metadata
+                            .iter()
+                            .map(|e| (e.name.clone(), e.value.clone()))
+                            .collect(),
+                    },
+                    _ => PutMetadata::default(),
+                };
                 match source.version_at(&scope, bucket, &object.key, generation) {
                     Ok(None) => {}
                     Ok(Some(_)) => return Err(generation_exists(&ctx, generation)),
@@ -1293,6 +1309,7 @@ pub(crate) fn admit(
                 AdmittedTarget::Put {
                     generation,
                     declared_len,
+                    metadata,
                 }
             }
             // validate_envelope tied every other kind to its own target

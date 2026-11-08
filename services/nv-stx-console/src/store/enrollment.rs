@@ -4,11 +4,14 @@
 //! the public certificate chain of its management credential, never a private key (WP-D0-09 PR 3a). WP-D1-01 T1 adds the PDK
 //! role's `dev_session` family (SEAM-23 §3.20.1, §3.24; shape SEAM-17 §3.18.5).
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use super::{
-    REC_DEV_ARTIFACT, REC_DEV_BUILD, REC_DEV_BUNDLE, REC_DEV_SESSION, REC_DEVICE_AUTHORIZATION,
-    REC_OS_ACTION, REC_REGISTERED_DEVICE,
+    REC_AUDIT, REC_CORE_BOOTSTRAP, REC_DEV_ARTIFACT, REC_DEV_BUILD, REC_DEV_BUNDLE,
+    REC_DEV_SESSION, REC_DEVICE_AUTHORIZATION, REC_ENROLLMENT_GRANT, REC_OS_ACTION,
+    REC_REGISTERED_DEVICE,
 };
 
 /// §3.4.7's states.
@@ -126,6 +129,56 @@ pub(crate) struct RegisteredDevice {
     /// window, gets the stored chain again).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) last_renew_operation_key: Option<String>,
+    /// Selection labels (SEAM-23 §3.15.1 `labels`, at most 32): scheduling and selection only, never authority
+    /// (INV-CON-26). Absent from older records and left out of the JSON while empty, so those encode unchanged.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) labels: BTreeMap<String, String>,
+    /// The device's groups, `gp_…` (§3.15.1 `groups`, at most 32, sorted): selection only, like `labels`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) groups: Vec<String>,
+    /// The record's revision for `If-Match` (§3.15.1 `revision`, ETag `"r<n>"`): 0 in a record no PATCH has written,
+    /// read as 1 ([`RegisteredDevice::revision`]); left out of the JSON while 0.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub(crate) revision: u64,
+    /// The highest credential generation an administrator revoked (§3.6.2 "revokes every `credential_generation` up to
+    /// the highest it issued"): a channel or renewal at or below it is refused. 0 (absent from the JSON) while none is.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub(crate) revoked_credential_floor: u64,
+    /// A `con.delegation.update` the console sent or will send and whose answer it has not stored (WP-D1-01 T5b;
+    /// SEAM-23 owner ruling R-C3-2): at most one. Absent from the JSON while none is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) pending_delegation: Option<PendingDelegation>,
+}
+
+/// A delegation change awaiting the card's answer (R-C3-2, R-C3-3): the approved groups (names, in `ActionGroup`
+/// order) and the proposed revision, exactly the stored revision + 1 (R-C3-4).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PendingDelegation {
+    pub(crate) approval: Vec<String>,
+    pub(crate) proposed: u64,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde's skip_serializing_if passes a reference
+const fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
+impl RegisteredDevice {
+    /// The revision `If-Match` compares: at least 1.
+    pub(crate) const fn revision(&self) -> u64 {
+        if self.revision == 0 { 1 } else { self.revision }
+    }
+
+    /// Whether the console may use `group` on this device now: delegated, and kept by a pending change, which
+    /// narrows the console's own sends at once (R-C3-3).
+    pub(crate) fn delegates(&self, group: &str) -> bool {
+        self.delegated_actions.iter().any(|a| a == group)
+            && self
+                .pending_delegation
+                .as_ref()
+                .is_none_or(|p| p.approval.iter().any(|a| a == group))
+    }
 }
 
 /// SEAM-17 §3.18.5's session states.
@@ -301,6 +354,100 @@ pub(crate) struct DevBundle {
     pub(crate) created_unix_ms: u64,
 }
 
+/// How the bootstrapped core package was verified before it was installed (SEAM-23 §3.20 "Bootstrap record"
+/// verification summary): a signed core checked against the trust anchors named beside it, or an unsigned development
+/// core whose signature is not required (§3.20 "Unsigned artifacts", `not_required_development`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum BootstrapVerification {
+    Verified,
+    NotRequiredDevelopment,
+}
+
+/// One `nv-stx-plugin core bootstrap` record (SEAM-23 §3.20 "Bootstrap record"), keyed by (`session`, `seq`): which
+/// core package was installed over SSH, on which host, as which account, and how it was verified. It records SSH
+/// activity in the session and nothing else: it never creates or changes a binding or a registered device, it is
+/// never enrollment, and it holds no SSH credential (the account is a name; `deny_unknown_fields` keeps any other
+/// field out of the store).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CoreBootstrap {
+    /// `ds_…`.
+    pub(crate) session: String,
+    /// 1, 2, … within the session.
+    pub(crate) seq: u32,
+    /// The target's SSH host key fingerprint, OpenSSH's `SHA256:<43 base64>` form.
+    pub(crate) host_key_fingerprint: String,
+    /// The SSH account the tooling used (a login name only).
+    pub(crate) account: String,
+    /// The installed core package, `sha256:<64 lowercase hex>`: one of the session's recorded artifacts.
+    pub(crate) artifact_digest: String,
+    pub(crate) verification: BootstrapVerification,
+    /// The trust anchors the signature was checked against (key IDs); empty for a development core.
+    pub(crate) trust_anchors: Vec<String>,
+    /// The administrator who reported it, `pr_…`.
+    pub(crate) actor: String,
+    /// Unix milliseconds: the console's receipt of the report (the console's system clock).
+    pub(crate) installed_unix_ms: u64,
+}
+
+/// An enrollment grant's states: usable once while `active`, then `consumed` by the create it approved, or
+/// `revoked` by an administrator. Expiry is read from `not_after_unix_ms`, never written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum GrantState {
+    Active,
+    Consumed,
+    Revoked,
+}
+
+/// One unattended enrollment grant this console minted (SEAM-23 §3.4.5; content SEAM-13 §3.6 rule 7), keyed by `eg`.
+/// It keeps what the grant says and the SHA-256 of the signed COSE_Sign1 bytes the administrator received once; the
+/// bytes themselves are never stored, so the journal holds no usable grant.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct EnrollmentGrant {
+    /// `eg_…`.
+    pub(crate) id: String,
+    /// The `NodeFingerprint` display forms it allows (never empty).
+    pub(crate) allowed_fingerprints: Vec<String>,
+    /// The action groups it approves, by name.
+    pub(crate) delegated_actions: Vec<String>,
+    /// The administrator who minted it, `pr_…`.
+    pub(crate) issued_by: String,
+    pub(crate) issued_unix_ms: u64,
+    pub(crate) not_after_unix_ms: u64,
+    pub(crate) state: GrantState,
+    /// SHA-256 of the signed bytes, lowercase hex: how a create's grant is found.
+    pub(crate) grant_sha256_hex: String,
+    /// The device authorization it approved, `dz_…`.
+    pub(crate) consumed_by: Option<String>,
+    /// The administrator who revoked it, `pr_…`.
+    pub(crate) revoked_by: Option<String>,
+}
+
+/// One interim `con.*` audit record (WP-D1-01 task 4), written in the same store batch as the change it records until
+/// the console's SEAM-18 path C1 exists. It names IDs and outcomes only: never grant bytes, a device code or a
+/// credential.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AuditRecord {
+    /// The kind, `con.…`.
+    pub(crate) kind: String,
+    /// Unix milliseconds (the console's system clock).
+    pub(crate) at_unix_ms: u64,
+    /// The administrator who acted, `pr_…`, when one did.
+    pub(crate) principal: Option<String>,
+    /// The grant, `eg_…`.
+    pub(crate) grant: Option<String>,
+    /// The device authorization, `dz_…`.
+    pub(crate) device_authorization: Option<String>,
+    /// The card, `nd_…`.
+    pub(crate) node_id: Option<String>,
+    /// A short outcome word (`approved`, `pending`, a reason).
+    pub(crate) outcome: String,
+}
+
 /// A record of an enrollment batch.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Rec {
@@ -311,6 +458,9 @@ pub(crate) enum Rec {
     Build(DevBuild),
     Artifact(DevArtifact),
     Bundle(DevBundle),
+    CoreBootstrap(CoreBootstrap),
+    Grant(EnrollmentGrant),
+    Audit(AuditRecord),
 }
 
 impl Rec {
@@ -323,6 +473,9 @@ impl Rec {
             Self::Build(x) => Some((REC_DEV_BUILD, serde_json::to_vec(x).ok()?)),
             Self::Artifact(x) => Some((REC_DEV_ARTIFACT, serde_json::to_vec(x).ok()?)),
             Self::Bundle(x) => Some((REC_DEV_BUNDLE, serde_json::to_vec(x).ok()?)),
+            Self::CoreBootstrap(x) => Some((REC_CORE_BOOTSTRAP, serde_json::to_vec(x).ok()?)),
+            Self::Grant(x) => Some((REC_ENROLLMENT_GRANT, serde_json::to_vec(x).ok()?)),
+            Self::Audit(x) => Some((REC_AUDIT, serde_json::to_vec(x).ok()?)),
         }
     }
 
@@ -337,6 +490,11 @@ impl Rec {
             REC_DEV_BUILD => serde_json::from_slice(payload).ok().map(Self::Build),
             REC_DEV_ARTIFACT => serde_json::from_slice(payload).ok().map(Self::Artifact),
             REC_DEV_BUNDLE => serde_json::from_slice(payload).ok().map(Self::Bundle),
+            REC_CORE_BOOTSTRAP => serde_json::from_slice(payload)
+                .ok()
+                .map(Self::CoreBootstrap),
+            REC_ENROLLMENT_GRANT => serde_json::from_slice(payload).ok().map(Self::Grant),
+            REC_AUDIT => serde_json::from_slice(payload).ok().map(Self::Audit),
             _ => None,
         }
     }
@@ -352,10 +510,13 @@ pub(crate) struct Enrollment {
     pub(crate) builds: Vec<DevBuild>,
     pub(crate) artifacts: Vec<DevArtifact>,
     pub(crate) bundles: Vec<DevBundle>,
+    pub(crate) core_bootstraps: Vec<CoreBootstrap>,
+    pub(crate) grants: Vec<EnrollmentGrant>,
+    pub(crate) audit: Vec<AuditRecord>,
 }
 
 impl Enrollment {
-    /// Upserts `r` (authorizations and sessions by `id`, devices by `node_id`, OS actions, builds and bundles by (`session`, `seq`), artifacts by (`session`, `artifact_digest`)).
+    /// Upserts `r` (authorizations and sessions by `id`, devices by `node_id`, OS actions, builds and bundles by (`session`, `seq`), artifacts by (`session`, `artifact_digest`); core bootstraps are inserted by (`session`, `seq`) and never replaced).
     pub(crate) fn apply(&mut self, r: Rec) {
         match r {
             Rec::Authorization(a) => {
@@ -423,6 +584,24 @@ impl Enrollment {
                     self.bundles.push(x);
                 }
             }
+            Rec::Grant(x) => {
+                if let Some(slot) = self.grants.iter_mut().find(|y| y.id == x.id) {
+                    *slot = x;
+                } else {
+                    self.grants.push(x);
+                }
+            }
+            Rec::Audit(x) => self.audit.push(x),
+            // insert only: a record, once written, is never replaced
+            Rec::CoreBootstrap(x) => {
+                if !self
+                    .core_bootstraps
+                    .iter()
+                    .any(|y| y.session == x.session && y.seq == x.seq)
+                {
+                    self.core_bootstraps.push(x);
+                }
+            }
         }
     }
 
@@ -434,6 +613,18 @@ impl Enrollment {
     /// The session `id`.
     pub(crate) fn session(&self, id: &str) -> Option<&DevSession> {
         self.sessions.iter().find(|x| x.id == id)
+    }
+
+    /// The enrollment grant `eg_…`.
+    pub(crate) fn grant(&self, id: &str) -> Option<&EnrollmentGrant> {
+        self.grants.iter().find(|g| g.id == id)
+    }
+
+    /// The enrollment grant whose signed bytes have this SHA-256 (lowercase hex).
+    pub(crate) fn grant_by_digest(&self, sha256_hex: &str) -> Option<&EnrollmentGrant> {
+        self.grants
+            .iter()
+            .find(|g| g.grant_sha256_hex == sha256_hex)
     }
 
     /// The registered device `node_id`.

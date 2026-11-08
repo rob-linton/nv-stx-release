@@ -491,8 +491,48 @@ struct Fetched {
     win: Window,
 }
 
-fn verified_bytes(v: &VerifiedLease) -> u64 {
-    v.buf().len()
+fn verified_bytes(v: &Served) -> u64 {
+    v.lease.buf().len()
+}
+
+/// S6.9 wire CRC: a verified range read's table CRCs, kept beside its narrowed lease so the sender derives an aligned
+/// window's CRC-32C from them instead of a second pass over the bytes. The record verifier checked every block of the
+/// lease against exactly these CRCs (SEAM-04 INV-PF-13, `CheckRange::Blocks`), so a derived CRC is the CRC of the
+/// bytes as they were verified: a byte that changes after the check fails the receiver's window check.
+#[derive(Clone, Copy)]
+struct WireCrcs {
+    blocks: VerifiedBlocks,
+    block_size: u64,
+    /// The narrowed view's first byte, from the extent's start.
+    view_start: u64,
+    /// The extent's length: its last block may be short only where the extent ends.
+    extent_len: u64,
+}
+
+impl WireCrcs {
+    /// The CRC-32C of `len` bytes at `at` in the narrowed view, when they start on a block boundary and end on one or
+    /// at the extent's end; `None` otherwise (the caller computes it from the bytes).
+    fn derive(&self, at: u64, len: u64) -> Option<u32> {
+        let bs = self.block_size;
+        let start = self.view_start.checked_add(at)?;
+        let end = start.checked_add(len)?;
+        if bs == 0 || len == 0 || start % bs != 0 || end > self.extent_len {
+            return None;
+        }
+        if end % bs != 0 && end != self.extent_len {
+            return None;
+        }
+        let first = usize::try_from(start / bs).ok()?;
+        let last = usize::try_from(end.div_ceil(bs)).ok()?;
+        let crcs = self.blocks.crcs().get(first..last)?;
+        nv_stx_format::crc32c::crc32c_of_blocks(crcs, bs, len)
+    }
+}
+
+/// A verified lease on its way through the read path, with its table CRCs when the sender may use them.
+pub(crate) struct Served {
+    lease: VerifiedLease,
+    wire: Option<WireCrcs>,
 }
 
 /// The read stage: one window read and verified in one hop off the worker. CP-014's `read_record` is synchronous file
@@ -509,7 +549,7 @@ async fn fetch_verified<S: EncodedStore>(
     store: &S,
     pool: &HostPool,
     win: Window,
-) -> Result<VerifiedLease, GetError> {
+) -> Result<Served, GetError> {
     match tokio::runtime::Handle::try_current() {
         Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
             tokio::task::block_in_place(|| h.block_on(fetch(store, pool, win)).and_then(verify_now))
@@ -600,7 +640,7 @@ async fn fetch<S: EncodedStore>(
 /// A fetched window's verification, run by [`fetch_verified`] in the read stage's hop: the window check, the sealed
 /// record verifier over the lease's own bytes, then the narrowing to the part sent. A refused lease goes no further,
 /// so the verify, decode and emit stages only ever see verified bytes.
-fn verify_now(f: Fetched) -> Result<VerifiedLease, GetError> {
+fn verify_now(f: Fetched) -> Result<Served, GetError> {
     let Fetched {
         lease,
         header,
@@ -694,9 +734,20 @@ fn verify_now(f: Fetched) -> Result<VerifiedLease, GetError> {
         .start
         .checked_sub(extent.start)
         .ok_or(GetError::Internal)?;
-    verified
+    // S6.9: the table CRCs go on with the lease only for a raw record, whose served bytes are its stored bytes
+    let wire = match blocks {
+        Some(b) if win.expected.facts.repr == RecordRepr::NONE => Some(WireCrcs {
+            blocks: b,
+            block_size: u64::from(check_block_size),
+            view_start: offset,
+            extent_len: extent.len,
+        }),
+        _ => None,
+    };
+    let lease = verified
         .narrow(offset, win.len)
-        .map_err(|(_lease, _)| GetError::Internal)
+        .map_err(|(_lease, _)| GetError::Internal)?;
+    Ok(Served { lease, wire })
 }
 
 /// What a GET resolved, for the response headers.
@@ -719,6 +770,9 @@ pub struct GetHead {
     pub etag: Vec<u8>,
     /// ObjectVersion `content_type`, as stored (may be empty).
     pub content_type: Vec<u8>,
+    /// ObjectVersion `user_metadata` (field 12), `(name, value)` in stored order (may be empty): SEAM-08
+    /// `HeadConfirm.user_metadata`, which the lb renders as `x-amz-meta-*`.
+    pub user_metadata: Vec<(Vec<u8>, Vec<u8>)>,
     /// `committed_at_ns` in milliseconds; 0 when the record holds none usable (the lb refuses to render that, as C2
     /// `ResolveRead` refuses to answer it).
     pub last_modified_ms: u64,
@@ -774,7 +828,7 @@ pub struct GetEngine<M> {
     /// record offsets that are multiples of it (SEAM-04 0.12 §3.17).
     window_bytes: u64,
     readahead: usize,
-    path: ReadPath<InternalGenerationId, Window, VerifiedLease, GetError>,
+    path: ReadPath<InternalGenerationId, Window, Served, GetError>,
     /// The GET's host pool, for an inline version's one lease (B4); the read path's stages hold clones of it.
     pool: HostPool,
 }
@@ -936,8 +990,8 @@ impl<M: SnapshotSource> GetEngine<M> {
             },
             // the record verifier ran in the read stage's hop (`fetch_verified`); the verify stage passes the verified
             // lease on, so its meter counts the hand-on, not the CRC (the read meter's busy time now includes it)
-            |v: VerifiedLease| async move { Ok(v) },
-            |v: VerifiedLease| async move { Ok(v) },
+            |v: Served| async move { Ok(v) },
+            |v: Served| async move { Ok(v) },
             // a window lost to a panicking stage worker is a contained panic (SEAM-01 §3.12 `Policy::Service`): its GET
             // ends with `ERR_PANIC_CONTAINED`, or `IO_STREAM_TERMINATED` once a byte left (SEAM-20 INV-ERR-15)
             || GetError::PanicContained,
@@ -1078,6 +1132,7 @@ impl<M: SnapshotSource> GetEngine<M> {
             ended: false,
             live: Arc::new(AtomicBool::new(true)),
             inline: None,
+            wire: None,
         };
         if let Some(read) = plan.inline {
             session.inline = Some(self.inline_lease(&ctx, exec, &plan.meta, &read.bytes)?);
@@ -1256,6 +1311,7 @@ impl<M: SnapshotSource> GetEngine<M> {
         let head = GetHead {
             etag: view.etag.clone().ok_or(GetError::Internal)?,
             content_type: view.content_type.clone().unwrap_or_default(),
+            user_metadata: core::mem::take(&mut view.user_metadata),
             // 0 when the record holds no usable commit time; the renderer refuses it (the lb, as ResolveRead does)
             last_modified_ms: view
                 .committed_at_ns
@@ -1606,7 +1662,7 @@ impl<M: SnapshotSource> GetEngine<M> {
 pub struct GetSession {
     meta: GetMeta,
     head: GetHead,
-    stream: Option<ReadStream<InternalGenerationId, Window, VerifiedLease, GetError>>,
+    stream: Option<ReadStream<InternalGenerationId, Window, Served, GetError>>,
     windows: Vec<Window>,
     submitted: usize,
     received: usize,
@@ -1626,6 +1682,8 @@ pub struct GetSession {
     live: Arc<AtomicBool>,
     /// B4: an inline version's one verified lease, handed out first and alone.
     inline: Option<VerifiedLease>,
+    /// S6.9: the table CRCs of the lease [`GetSession::next`] handed out last, when it has them.
+    wire: Option<WireCrcs>,
 }
 
 impl Drop for GetSession {
@@ -1663,9 +1721,9 @@ struct HashSlot {
 
 struct HashState {
     /// The record to hash, and whether it is the object's last.
-    inbox: Option<(VerifiedLease, bool)>,
+    inbox: Option<(Served, bool)>,
     /// The hashed record, with the whole-object digest after the last.
-    outbox: Option<(VerifiedLease, Option<[u8; 32]>)>,
+    outbox: Option<(Served, Option<[u8; 32]>)>,
     /// The GET's running SHA-256; taken by the pool thread that hashes a record, put back with it, consumed by the last.
     ctx: Option<Context>,
     /// Either side has gone: the session ended or was dropped, or a pool thread failed on its record.
@@ -1700,7 +1758,7 @@ impl HashSlot {
             (v, last, ctx)
         };
         if let Some(c) = ctx.as_mut() {
-            c.update(v.view());
+            c.update(v.lease.view());
         }
         // a context missing before the last record yields no digest: the session then fails the GET (fail closed)
         let digest = if last {
@@ -1797,7 +1855,7 @@ impl Hasher {
     /// Hands a record to the pool; `false` when the slot has closed or the queue refused it (the record is dropped,
     /// its lease returned). One record is in flight at a time: a record still in either slot means the session lost
     /// track of one, so the slot closes and the GET fails rather than overwrite it.
-    fn give(&self, v: VerifiedLease, last: bool) -> bool {
+    fn give(&self, v: Served, last: bool) -> bool {
         {
             let mut g = self.slot.lock();
             if g.closed || g.inbox.is_some() || g.outbox.is_some() {
@@ -1820,7 +1878,7 @@ impl Hasher {
     }
 
     /// The hashed record back, with the digest after the last; `None` when the thread has gone without it.
-    async fn back(&self) -> Option<(VerifiedLease, Option<[u8; 32]>)> {
+    async fn back(&self) -> Option<(Served, Option<[u8; 32]>)> {
         loop {
             // created before the check: a notify between the check and the await is kept as a permit
             let notified = self.slot.back.notified();
@@ -1881,18 +1939,34 @@ impl GetSession {
     /// or a failure. A failure ends the stream: nothing is emitted after it (INV-IO-28). A failure after the first
     /// emitted byte is [`GetError::Terminated`] with the failure as its cause; before it, the failure itself.
     pub async fn next(&mut self) -> Option<Result<VerifiedLease, GetError>> {
+        self.wire = None;
         let item = self.next_item().await?;
         if item.is_err() {
             // D36: the stream has ended; a window still on its way takes no slot (`fetch`)
             self.live.store(false, Ordering::Release);
         }
-        Some(item.map_err(|e| {
-            if self.emitted > 0 {
-                GetError::Terminated { cause: Box::new(e) }
-            } else {
-                e
-            }
-        }))
+        Some(
+            item.map(|v| {
+                self.wire = v.wire;
+                v.lease
+            })
+            .map_err(|e| {
+                if self.emitted > 0 {
+                    GetError::Terminated { cause: Box::new(e) }
+                } else {
+                    e
+                }
+            }),
+        )
+    }
+
+    /// S6.9: the CRC-32C of `len` bytes at `at` in the view of the lease [`Self::next`] handed out last, derived from
+    /// the record's table CRCs that lease was verified against, when the bytes start on a check block boundary and end
+    /// on one or at the record's covering window's end. `None` otherwise, or for a lease with no table CRCs (a whole
+    /// read, an inline version, a transformed record): the caller then computes the CRC from the bytes.
+    pub fn wire_crc32c(&self, at: usize, len: usize) -> Option<u32> {
+        let w = self.wire.as_ref()?;
+        w.derive(u64::try_from(at).ok()?, u64::try_from(len).ok()?)
     }
 
     /// plan M5: submit only while the stream holds a credit, so a submit never waits for a recv of ours.
@@ -1951,7 +2025,7 @@ impl GetSession {
     /// Windows are submitted only here, at the start of a call, when the consumer has had the record handed out last:
     /// a stream then holds at most its read-ahead, one record at the hasher and the one its consumer holds (the pool's
     /// `readahead + 2`; `+ 1` for a consumer that drops each record before it asks for the next).
-    async fn next_hashed(&mut self) -> Option<Result<VerifiedLease, GetError>> {
+    async fn next_hashed(&mut self) -> Option<Result<Served, GetError>> {
         if self.pending.is_none()
             && let Err(e) = self.fill().await
         {
@@ -2010,18 +2084,18 @@ impl GetSession {
                 Err(e) => self.pending = Some(e),
             }
         }
-        self.emitted = self.emitted.saturating_add(v.buf().len());
+        self.emitted = self.emitted.saturating_add(v.lease.buf().len());
         Some(Ok(v))
     }
 
-    async fn next_item(&mut self) -> Option<Result<VerifiedLease, GetError>> {
+    async fn next_item(&mut self) -> Option<Result<Served, GetError>> {
         if self.ended {
             return None;
         }
-        if let Some(v) = self.inline.take() {
+        if let Some(lease) = self.inline.take() {
             self.ended = true;
-            self.emitted = self.emitted.saturating_add(v.buf().len());
-            return Some(Ok(v));
+            self.emitted = self.emitted.saturating_add(lease.buf().len());
+            return Some(Ok(Served { lease, wire: None }));
         }
         if self.hasher.is_some() {
             return self.next_hashed().await;
@@ -2050,7 +2124,7 @@ impl GetSession {
         self.received = self.received.saturating_add(1);
         let last = self.received == total;
         if let Some((ctx, _)) = self.digest.as_mut() {
-            ctx.update(v.view());
+            ctx.update(v.lease.view());
         }
         if last {
             self.ended = true;
@@ -2066,7 +2140,7 @@ impl GetSession {
                 self.check = PayloadCheck::DigestVerified;
             }
         }
-        self.emitted = self.emitted.saturating_add(v.buf().len());
+        self.emitted = self.emitted.saturating_add(v.lease.buf().len());
         Some(Ok(v))
     }
 }

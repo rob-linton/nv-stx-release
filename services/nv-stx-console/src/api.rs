@@ -8,6 +8,8 @@
 //!   INV-AUZ-49). A node's token, another console's, or any other scheme is the §3.8 401 `AUZ_TOKEN_INVALID`.
 //! - The device-authorization ceremony and the registry ([`enroll`], slice 2): create and redeem without a session,
 //!   lookup, item, approve, deny and the registry with this console's session.
+//! - The unattended enrollment grants ([`grants`], WP-D1-01 task 4): create, list, item and revoke with this console's
+//!   session, unrestricted and not under `must_change`.
 //! - Every other route needs the same session; a verified caller on an unknown route gets the concealed 404.
 //! - Framing: one HTTP/1.1 request per connection (ALPN `http/1.1`), the head and the body at most 16 KiB each,
 //!   `Content-Length` only; a request or handshake over [`REQUEST_DEADLINE`] is closed. At most [`MAX_CONNECTIONS`]
@@ -51,6 +53,7 @@ use crate::store::{Accounts, CONSOLE_ADMIN_ROLE, ConsoleStore};
 pub(crate) mod channel;
 pub(crate) mod dev;
 pub(crate) mod enroll;
+pub(crate) mod grants;
 pub(crate) mod issuer;
 
 /// The head and the body bound.
@@ -111,6 +114,12 @@ impl std::fmt::Debug for Console {
 }
 
 impl Console {
+    /// The console's store, for tests that read or seed it beside the running API.
+    #[cfg(test)]
+    pub(crate) fn store(&self) -> &ConsoleStore {
+        &self.store
+    }
+
     /// The console over `store`, verifying passwords under `policy`; `None` if the CSPRNG, the dummy verifier or the
     /// throttle key cannot be made.
     pub(crate) fn new(
@@ -507,6 +516,31 @@ async fn route<S: AsyncRead + Unpin>(
     let dev_build = dev::build_path(&head.target);
     let dev_artifact = dev::artifact_path(&head.target);
     let dev_bundle = dev::bundle_path(&head.target);
+    let dev_core_bootstrap = dev::core_bootstrap_path(&head.target);
+    let grant_rest = head
+        .target
+        .strip_prefix(grants::ENROLLMENT_GRANTS_PATH)
+        .and_then(|r| r.strip_prefix('/'));
+    let grant_item = grant_rest.filter(|g| !g.is_empty() && !g.contains('/'));
+    let device_revoke = head
+        .target
+        .strip_prefix(enroll::REGISTERED_DEVICES_PATH)
+        .and_then(|r| r.strip_prefix('/'))
+        .and_then(|r| r.strip_suffix("/credentials/revoke"))
+        .filter(|n| !n.is_empty() && !n.contains('/'));
+    let registry_query = head
+        .target
+        .strip_prefix(enroll::REGISTERED_DEVICES_PATH)
+        .and_then(|r| r.strip_prefix('?'));
+    // one If-Match (SEAM-17 §3.3); a repeated header is no revision this console issued (412)
+    let if_match = match head.all("if-match").as_slice() {
+        [] => None,
+        [one] => Some(*one),
+        _ => Some(""),
+    };
+    let grant_revoke = grant_rest
+        .and_then(|r| r.strip_suffix("/revoke"))
+        .filter(|g| !g.is_empty() && !g.contains('/'));
     let item = authorization
         .as_deref()
         .and_then(|r| r.strip_prefix('/'))
@@ -553,12 +587,62 @@ async fn route<S: AsyncRead + Unpin>(
                 .unwrap_or_default();
             enroll::deny(dz, &body, &session, console).await
         }
-        ("GET", enroll::REGISTERED_DEVICES_PATH) => enroll::devices(console),
+        ("GET", enroll::REGISTERED_DEVICES_PATH) => enroll::devices(None, console),
+        ("GET", _) if registry_query.is_some() => enroll::devices(registry_query, console),
+        // §3.7.3 removal and §3.6.2 revocation (console:devices.admin)
+        ("DELETE", _) if device.is_some() => {
+            enroll::end_management(
+                device.unwrap_or_default(),
+                enroll::EndManagement::Remove,
+                &body,
+                &session,
+                console,
+            )
+            .await
+        }
+        ("POST", _) if device_revoke.is_some() => {
+            enroll::end_management(
+                device_revoke.unwrap_or_default(),
+                enroll::EndManagement::Revoke,
+                &body,
+                &session,
+                console,
+            )
+            .await
+        }
+        // §11 PATCH of labels and groups (console:devices.admin), If-Match required
+        ("PATCH", _) if device.is_some() => {
+            enroll::patch_device(
+                device.unwrap_or_default(),
+                if_match,
+                &body,
+                &session,
+                console,
+            )
+            .await
+        }
+        // the §3.4.5 unattended enrollment grants (console:devices.approve)
+        ("POST", grants::ENROLLMENT_GRANTS_PATH) => grants::create(&body, &session, console).await,
+        ("GET", grants::ENROLLMENT_GRANTS_PATH) => grants::list(&session, console),
+        ("GET", _) if grant_item.is_some() => {
+            grants::get(grant_item.unwrap_or_default(), &session, console)
+        }
+        ("POST", _) if grant_revoke.is_some() => {
+            grants::revoke(grant_revoke.unwrap_or_default(), &body, &session, console).await
+        }
         ("GET", _) if device.is_some() => enroll::device(device.unwrap_or_default(), console),
         // the PDK role's /dev/v1 sessions (SEAM-17 §3.18.5), console session only
         ("POST", dev::DEV_SESSIONS_PATH) => dev::create(&body, &session, console).await,
         ("GET", dev::DEV_SESSIONS_PATH) => dev::list(console),
         ("GET", _) if dev_session.is_some() => dev::get(dev_session.unwrap_or_default(), console),
+        // the D/core-bootstraps routes (SEAM-23 §3.20 "Bootstrap record")
+        (method, _) if dev_core_bootstrap.is_some() => match (method, dev_core_bootstrap) {
+            ("POST", Some((ds, None))) => {
+                dev::create_core_bootstrap(ds, &body, &session, console).await
+            }
+            ("GET", Some((ds, one))) => dev::core_bootstraps(ds, one, console),
+            _ => Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None),
+        },
         // the D/bundles routes (SEAM-17 §3.18.5)
         (method, _) if dev_bundle.is_some() => match (method, dev_bundle) {
             ("POST", Some((ds, None))) => dev::create_bundle(ds, &body, &session, console).await,

@@ -89,6 +89,7 @@ use nv_stx_types::id::{
 };
 use nv_stx_types::name::ObjectKey;
 
+use super::engine::PutMetadata;
 use super::gc_handoff::{self, Handoff};
 use super::publication::{
     PAGE_FORMAT_VERSION, PUBLISH_CONFLICT_RETRIES, Pacer as _, PublishRequest, StagedManifest,
@@ -1025,6 +1026,7 @@ pub async fn complete_upload<Md: MetadataAuthority>(
         let existing = txn.get_for_update::<ObjectVersion>(&version_key).await?;
         // SEAM-05 INV-IO-54: the token-bound generation names no committed version (E2 expected absent)
         version_absent(ctx, req.generation, req.commit_id, existing.as_ref())?;
+        let no_metadata = PutMetadata::default();
         let facts = VersionFacts {
             ctx,
             bucket,
@@ -1038,6 +1040,8 @@ pub async fn complete_upload<Md: MetadataAuthority>(
             placement_generation: req.placement_generation,
             // R19: no whole-object digest of the assembled bytes exists (each record keeps its own CRC)
             payload_sha256: Vec::new(),
+            // pilot stand-in (module doc): the upload stores no requested headers yet, so the assembly has none
+            metadata: &no_metadata,
         };
         // the assembly writes no RecordDirectory entry: its records are the parts', written with them
         let set = version_rows(

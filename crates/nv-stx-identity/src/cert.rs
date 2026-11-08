@@ -11,7 +11,9 @@
 //! * The issue time is the caller's trusted time ([`IssueTime`]); nothing here reads a clock.
 //!
 //! WP-D0-10 slice 1 adds the console's interim self-signed `console.api` leaf ([`issue_console_tls_cert`], §3.13.1
-//! `console-tls-v1`), signed through the same store adapter.
+//! `console-tls-v1`), signed through the same store adapter. Since nv-stx3's SEAM-23 ruling of 8 November 2026 the
+//! console serves a leaf signed by its own 10-year anchor CA instead ([`issue_console_tls_anchor`],
+//! [`issue_console_tls_leaf`]), and cards pin the anchor, so a leaf renewal never changes the pin.
 //!
 //! Since SEAM-13 0.23 it also holds the service-chain check of §3.15 check 1 for the bed's Unix-domain sessions
 //! (§3.15a "Symmetric bed checks"): [`verify_chain_to_bundle`] verifies a peer's HELLO `service_cert_chain` to the
@@ -216,6 +218,9 @@ pub enum CertError {
     Encode(String),
     /// The CSPRNG failed while drawing a serial.
     Random,
+    /// The issuing key and the subject key are one key: a console leaf over its anchor's key would make the TLS key a
+    /// CA key for the pin (nv-stx7's condition on [`issue_console_tls_leaf`]).
+    SameKey,
 }
 
 impl fmt::Display for CertError {
@@ -228,6 +233,9 @@ impl fmt::Display for CertError {
             CertError::TimeOutOfRange => f.write_str("issue time outside the encodable range"),
             CertError::Encode(m) => write!(f, "certificate encoding: {m}"),
             CertError::Random => f.write_str("system CSPRNG failed"),
+            CertError::SameKey => {
+                f.write_str("the issuing key and the subject key are the same key")
+            }
         }
     }
 }
@@ -503,6 +511,126 @@ pub fn issue_console_tls_cert<S: ServiceKeyStore + ?Sized>(
     // SEAM-13 INV-ID-14: the store signs; its private key never leaves it.
     let cert = p
         .self_signed(&key)
+        .map_err(|e| CertError::Encode(e.to_string()))?;
+    Ok(ConsoleTlsCert {
+        cert: cert.into(),
+        not_after,
+    })
+}
+
+/// The console TLS anchor's lifetime: `notAfter` = issue + 3 650 days (nv-stx3's SEAM-23 ruling of 8 November 2026).
+/// Cards pin the anchor, never the leaf, so the 30-day leaf renews under it with no card change.
+pub const CONSOLE_ANCHOR_LIFETIME_S: u64 = 3_650 * 86_400;
+
+/// The anchor's subject: distinct from the leaf's `console.<cs_…>`, so the leaf is never self-issued.
+fn console_anchor_params(console_id: &ConsoleId) -> CertificateParams {
+    let mut p = CertificateParams::default();
+    let mut dn = DistinguishedName::new();
+    dn.push(
+        DnType::CommonName,
+        format!("console-anchor.{}", console_id.to_text()),
+    );
+    p.distinguished_name = dn;
+    p.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
+    p.key_usages = vec![KeyUsagePurpose::KeyCertSign];
+    p.extended_key_usages = Vec::new();
+    p.key_identifier_method = KeyIdMethod::Sha256;
+    p
+}
+
+/// Issues the console's TLS anchor (nv-stx3's SEAM-23 ruling of 8 November 2026): a self-signed CA over the existing
+/// store key `anchor_key` (generated once, beside `console-tls`), `CN=console-anchor.<cs_…>`, basicConstraints CA with
+/// pathLen 0, keyCertSign only, validity issue − [`SKEW_S`] (the backdate of every issuer here) to issue +
+/// [`CONSOLE_ANCHOR_LIFETIME_S`]. A card pins the
+/// SHA-256 of this DER (`expected_trust.ca_sha256`); the console presents it after every leaf
+/// [`issue_console_tls_leaf`] signs. The signature is the store's (INV-ID-14).
+///
+/// # Errors
+/// [`CertError`]; nothing is returned on any failure.
+pub fn issue_console_tls_anchor<S: ServiceKeyStore + ?Sized>(
+    store: &S,
+    anchor_key: &str,
+    console_id: &ConsoleId,
+    now: IssueTime,
+) -> Result<ConsoleTlsCert, CertError> {
+    let key = KeyStoreSigner::new(store, anchor_key)?;
+    let not_before = now.0.checked_sub(SKEW_S).ok_or(CertError::TimeOutOfRange)?;
+    let not_after = now
+        .0
+        .checked_add(CONSOLE_ANCHOR_LIFETIME_S)
+        .ok_or(CertError::TimeOutOfRange)?;
+    let mut p = console_anchor_params(console_id);
+    set_validity(&mut p, not_before, not_after)?;
+    p.serial_number = Some(serial()?);
+    let cert = p
+        .self_signed(&key)
+        .map_err(|e| CertError::Encode(e.to_string()))?;
+    Ok(ConsoleTlsCert {
+        cert: cert.into(),
+        not_after,
+    })
+}
+
+/// Issues the console's `console.api` leaf over the store key `leaf_key`, signed by the anchor key `anchor_key` of
+/// [`issue_console_tls_anchor`] for the same `console_id`: the [`issue_console_tls_cert`] profile (`CN=console.<cs_…>`,
+/// not a CA, digitalSignature, serverAuth only, `sans`, issue − 300 s to issue + 30 days), with the anchor as issuer
+/// and an authority key identifier. Both signatures are the store's (INV-ID-14); `leaf_key` only lends its public key.
+/// The notBefore backdate is [`SKEW_S`], as every issuer here.
+///
+/// # Errors
+/// [`CertError`]; nothing is returned on any failure. [`CertError::SameKey`] before anything is signed when `leaf_key`
+/// is `anchor_key` or has its public key (the TLS key must never be the anchor's CA key).
+pub fn issue_console_tls_leaf<S: ServiceKeyStore + ?Sized>(
+    store: &S,
+    anchor_key: &str,
+    leaf_key: &str,
+    console_id: &ConsoleId,
+    sans: &[MgmtSan],
+    now: IssueTime,
+) -> Result<ConsoleTlsCert, CertError> {
+    let anchor = KeyStoreSigner::new(store, anchor_key)?;
+    let leaf_spki = store.public_key_spki(leaf_key)?;
+    if anchor_key == leaf_key || leaf_spki == anchor.subject_public_key_info() {
+        return Err(CertError::SameKey);
+    }
+    let leaf = P256Public {
+        point: p256_point(&leaf_spki)?.to_vec(),
+    };
+    let not_before = now.0.checked_sub(SKEW_S).ok_or(CertError::TimeOutOfRange)?;
+    let not_after = now
+        .0
+        .checked_add(MGMT_LEAF_LIFETIME_S)
+        .ok_or(CertError::TimeOutOfRange)?;
+    let mut p = CertificateParams::default();
+    set_validity(&mut p, not_before, not_after)?;
+    p.serial_number = Some(serial()?);
+    let mut dn = DistinguishedName::new();
+    dn.push(
+        DnType::CommonName,
+        format!("console.{}", console_id.to_text()),
+    );
+    p.distinguished_name = dn;
+    p.is_ca = IsCa::ExplicitNoCa;
+    p.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+    p.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+    p.use_authority_key_identifier_extension = true;
+    p.key_identifier_method = KeyIdMethod::Sha256;
+    let mut out = Vec::with_capacity(sans.len());
+    for s in sans {
+        out.push(match s {
+            MgmtSan::Dns(d) => SanType::DnsName(
+                d.clone()
+                    .try_into()
+                    .map_err(|e: rcgen::Error| CertError::Encode(e.to_string()))?,
+            ),
+            MgmtSan::Ip(a) => SanType::IpAddress(*a),
+        });
+    }
+    p.subject_alt_names = out;
+    let anchor_p = console_anchor_params(console_id);
+    let issuer = Issuer::from_params(&anchor_p, &anchor);
+    let cert = p
+        .signed_by(&leaf, &issuer)
         .map_err(|e| CertError::Encode(e.to_string()))?;
     Ok(ConsoleTlsCert {
         cert: cert.into(),

@@ -328,6 +328,32 @@ details_schema = "audit-event.v1.proto#MgtLoginRefused"
 owner_seam     = "SEAM-14"
 arch_source    = "MVP §16 L1091 (authentication audited); SEAM-14 §3.5.1 (login-attempt throttle), §3.21"
 
+# `PUT /v1/system/trust` (`system.trust.update`, S1.6 S6-R24/R25): the node's package trust policy replaced, written in
+# the one batch of its `0x8011` record, so the change and its audit record are durable together or not at all. Actor
+# the node.admin principal; target the node; details the generations, the SHA-256 (hex) of the policy's exact JSON
+# bytes and its class, never key bytes. A refused PUT is not audited yet (refusals are audited later).
+[[kind]]
+code           = 0x00070008
+name           = "mgt.trust.updated"
+stream         = "node"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#MgtTrustUpdated"
+owner_seam     = "SEAM-17"
+arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); SEAM-17 §3.12 trust row (DIST §4 L121; ADMIN §4 L140: 0x8011 changed in one journal batch with its audit record)"
+
+# S1.6 S6-R27 (C4): node-root replaced the node's package trust policy over agent.admin.local
+# (`POST /local/v1/trust/reprovision`), in the batch of its 0x8011 record; `from_generation` is the highest readable
+# generation of any 0x8011 record (absent when none is readable) and `unreadable_skipped` the count of records whose
+# generation could not be read. Never key bytes.
+[[kind]]
+code           = 0x00070009
+name           = "mgt.trust.reprovisioned"
+stream         = "node"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#MgtTrustReprovisioned"
+owner_seam     = "SEAM-17"
+arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); SEAM-17 §3.12 trust row (DIST §4 L121; ADMIN §4 L140: 0x8011 changed in one journal batch with its audit record)"
+
 # `ineligible` (S1.8 task 7, ruling R6): the disable sequence ended, a persisted transition to production_ineligible at
 # the disabling record's epoch, in the batch of its 0x8050 record and 0x8013 floor advance; `action` 6 (it completes
 # the disable route); actor node-root in the disable request, or the system `agent` when the agent resumes an
@@ -378,3 +404,15 @@ requirement    = "A1"
 details_schema = "audit-event.v1.proto#ConBindingRemoved"
 owner_seam     = "SEAM-23"
 arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); SEAM-23 §3.5.1 (a pending binding moves to removed)"
+
+# WP-D1-01 C3 (nv-stx3's ruling R-C3-8, 8 November 2026): the card applied a console's con.delegation.update, journalling
+# the 0x8021 keys 11 and 13 and this record in one batch (SEAM-23 §3.13). Actor the system agent; `action` 10 (the
+# binding's route family, as the poller's records). An exact replay (R-C3-7) journals nothing. Never key material.
+[[kind]]
+code           = 0x000B0004
+name           = "con.delegation.updated"
+stream         = "node"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#ConDelegationUpdated"
+owner_seam     = "SEAM-23"
+arch_source    = "ADMIN §3 L106 (every administrative mutation is audited); SEAM-23 §3.5.3, §3.13 (con.delegation.update journals keys 11 and 13)"

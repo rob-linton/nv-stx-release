@@ -1424,6 +1424,62 @@ fn missing_background_wrong_content_and_no_oracle_reference_fail_closed() {
     done(ob);
 }
 
+/// Addendum 12 (A12.1): a session that records its pair (`instances`) names it in each page row's note and looks T0
+/// up by its own storage type. DENY: the i4i.32xlarge pair never shows as §1's pair alone, and T0 (which measured no
+/// i4i.32xlarge) gives it no figure. PRESERVE: a session without `instances` (r1-r5) keeps §1's i4i.16xlarge T0 figure
+/// and no pair note.
+#[test]
+fn a_sessions_pair_labels_its_page_rows_and_its_t0_figure() {
+    let run = |name: &str, inst: Option<Value>| -> (Value, String) {
+        let ob = outbox(
+            name,
+            &base(flat(4.5, 0.01), flat(4.3, 0.01)),
+            move |s: &mut Value| {
+                if let Some(i) = inst {
+                    s["instances"] = i;
+                }
+            },
+            &[],
+        );
+        let (_, a, _) = analyse(&ob);
+        let data: Value =
+            serde_json::from_str(&std::fs::read_to_string(ob.join("page/perf-data.json")).unwrap())
+                .unwrap();
+        let note = data["end_to_end"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["id"] == "t1-37-put-64m")
+            .unwrap()["note"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        done(ob);
+        (a["results"][0].clone(), note)
+    };
+    let (r, note) = run(
+        "pair-r6",
+        Some(json!({"storage": "i4i.32xlarge", "client": "c6in.32xlarge"})),
+    );
+    assert!(
+        note.contains("this session's pair: i4i.32xlarge storage + c6in.32xlarge client"),
+        "{note}"
+    );
+    assert_eq!(r["instances"]["storage"], "i4i.32xlarge");
+    assert!(r["media_beside_t0"]["t0"].is_null(), "{r}");
+    assert!(
+        r["media_beside_t0"]["why"]
+            .as_str()
+            .unwrap()
+            .contains("i4i.32xlarge"),
+        "{r}"
+    );
+    let (r, note) = run("pair-none", None);
+    assert!(!note.contains("this session's pair"), "{note}");
+    assert!(r["instances"].is_null());
+    assert_eq!(r["media_beside_t0"]["t0_instance"], "i4i.16xlarge");
+}
+
 /// Found by the local T1 rehearsal (3 November 2026): the uncached GET page row read "not demonstrated" whatever its
 /// assessment. PRESERVE: both arms' passes clean → "not demonstrated". DENY: no nv-stx pass → line NoData and a NoData
 /// vs-MinIO; an nv-stx digest mismatch → line defect (A3.11) and no comparison; a MinIO failure → comparison NoData.

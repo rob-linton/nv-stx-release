@@ -49,6 +49,18 @@ pub struct ReleaseCredits {
     pub grant_id: u64,
 }
 
+/// EXEC method 5 (operator q44 R-E, feature bit 19): binds the lb-owned GET relay pool; the memfd rides as the packet's
+/// one `SCM_RIGHTS`.
+#[derive(Clone, Copy, PartialEq, Eq, ::prost::Message)]
+pub struct BindRelayPool {
+    /// The slot count, 1..=[`crate::exec::MAX_RELAY_SLOTS`].
+    #[prost(uint32, tag = "1")]
+    pub slots: u32,
+    /// The slot size, exactly [`crate::exec::RELAY_SLOT_SIZE`].
+    #[prost(uint32, tag = "2")]
+    pub slot_size: u32,
+}
+
 /// EXEC method 3: `DelegatedOperation` (§3.10).
 #[derive(Clone, PartialEq, Eq, ::prost::Message)]
 pub struct Dispatch {
@@ -827,6 +839,10 @@ pub struct Accepted {
     /// The payload-channel token (local IPC).
     #[prost(message, optional, tag = "5")]
     pub payload_bind: Option<PayloadChannelToken>,
+    /// (operator q44 R-E, the size band) A `LocalRelay` GET the worker serves inline: its served length is outside
+    /// [`crate::exec::RELAY_BAND`].
+    #[prost(bool, tag = "6")]
+    pub served_inline: bool,
 }
 
 /// The GET head.
@@ -856,6 +872,10 @@ pub struct HeadConfirm {
     /// B3: the bytes served; absent for the whole object.
     #[prost(message, optional, tag = "8")]
     pub served: Option<ByteRange>,
+    /// The version's stored user metadata (ObjectVersion field 12), as `LbReadPlan.user_metadata`: names 1..=2,048
+    /// bytes in strictly ascending order, names plus values at most 2,048 bytes (`exec::MAX_PUT_USER_METADATA`).
+    #[prost(message, repeated, tag = "9")]
+    pub user_metadata: Vec<UserMetadataEntry>,
 }
 
 /// The local payload-channel token.

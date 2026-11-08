@@ -553,7 +553,7 @@ pub struct AuditDetails {
     /// The member.
     #[prost(
         oneof = "audit_details::Details",
-        tags = "131073, 458754, 458755, 458758, 458759, 720897, 720898, 720899, 786433, 983041"
+        tags = "131073, 458754, 458755, 458758, 458759, 458760, 458761, 720897, 720898, 720899, 720900, 786433, 983041"
     )]
     pub details: Option<audit_details::Details>,
 }
@@ -579,6 +579,12 @@ pub mod audit_details {
         /// 0x00070007 `mgt.session.login_throttled` (SEAM-14, held here).
         #[prost(message, tag = "458759")]
         MgtSessionLoginThrottled(super::MgtLoginRefused),
+        /// 0x00070008 `mgt.trust.updated` (SEAM-17).
+        #[prost(message, tag = "458760")]
+        MgtTrustUpdated(super::MgtTrustUpdated),
+        /// 0x00070009 `mgt.trust.reprovisioned` (SEAM-17).
+        #[prost(message, tag = "458761")]
+        MgtTrustReprovisioned(super::MgtTrustReprovisioned),
         /// 0x000B0001 `con.binding.requested` (SEAM-23).
         #[prost(message, tag = "720897")]
         ConBindingRequested(super::ConBindingRequested),
@@ -588,6 +594,9 @@ pub mod audit_details {
         /// 0x000B0003 `con.binding.removed` (SEAM-23).
         #[prost(message, tag = "720899")]
         ConBindingRemoved(super::ConBindingRemoved),
+        /// 0x000B0004 `con.delegation.updated` (SEAM-23; WP-D1-01 C3).
+        #[prost(message, tag = "720900")]
+        ConDelegationUpdated(super::ConDelegationUpdated),
         /// 0x000C0001 `tel.audit.reserve_tier_changed` (SEAM-18).
         #[prost(message, tag = "786433")]
         TelAuditReserveTierChanged(super::TelAuditReserveTierChanged),
@@ -644,6 +653,49 @@ pub struct MgtClaimRenewed {
     /// At least 1.
     #[prost(uint64, tag = "3")]
     pub secret_generation: u64,
+}
+
+/// `MgtTrustUpdated` (S1.6 S6-R25): never key bytes.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct MgtTrustUpdated {
+    /// Required.
+    #[prost(message, optional, tag = "1")]
+    pub common: Option<MgtCommon>,
+    /// At least 1: the replaced policy's generation.
+    #[prost(uint64, tag = "2")]
+    pub from_generation: u64,
+    /// Greater than `from_generation`.
+    #[prost(uint64, tag = "3")]
+    pub to_generation: u64,
+    /// 64 lowercase hex: SHA-256 of the new policy's exact JSON bytes.
+    #[prost(string, tag = "4")]
+    pub policy_sha256: String,
+    /// `production`, `pre-release` or `fixture`.
+    #[prost(string, tag = "5")]
+    pub policy_class: String,
+}
+
+/// `MgtTrustReprovisioned` (S1.6 S6-R27, C4): never key bytes.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct MgtTrustReprovisioned {
+    /// Required.
+    #[prost(message, optional, tag = "1")]
+    pub common: Option<MgtCommon>,
+    /// At least 1 when present: the highest readable `0x8011` generation.
+    #[prost(uint64, optional, tag = "2")]
+    pub from_generation: Option<u64>,
+    /// At least 1, greater than `from_generation` when present.
+    #[prost(uint64, tag = "3")]
+    pub to_generation: u64,
+    /// 64 lowercase hex: SHA-256 of the new policy's exact JSON bytes.
+    #[prost(string, tag = "4")]
+    pub policy_sha256: String,
+    /// `production`, `pre-release` or `fixture`.
+    #[prost(string, tag = "5")]
+    pub policy_class: String,
+    /// The `0x8011` records whose generation could not be read.
+    #[prost(uint32, tag = "6")]
+    pub unreadable_skipped: u32,
 }
 
 /// `LocalOnlyTransport`.
@@ -802,6 +854,29 @@ pub struct ConBindingActivated {
     /// 1-64 ASCII graphic bytes: the success body's `alg.desired_state_sig` (SEAM-23 INV-CON-48).
     #[prost(string, tag = "14")]
     pub alg_desired_state: String,
+}
+
+/// `ConDelegationUpdated` (SEAM-23 §3.13; nv-stx3's ruling R-C3-8): never key material.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ConDelegationUpdated {
+    /// 16 bytes, the `0x8021` `binding_id`.
+    #[prost(bytes = "vec", tag = "1")]
+    pub binding_id: Vec<u8>,
+    /// At least 1 (`0x8021` key 6).
+    #[prost(uint64, tag = "2")]
+    pub binding_generation: u64,
+    /// At least 1: key 13 before.
+    #[prost(uint64, tag = "3")]
+    pub from_revision: u64,
+    /// `from_revision` + 1: key 13 after.
+    #[prost(uint64, tag = "4")]
+    pub to_revision: u64,
+    /// 1-8 bytes, the console's approval set, one per SEAM-23 §3.5.3 code, strictly ascending.
+    #[prost(bytes = "vec", tag = "5")]
+    pub approval_groups: Vec<u8>,
+    /// At most 8 bytes, approval ∩ the key-12 ceiling, strictly ascending (key 11).
+    #[prost(bytes = "vec", tag = "6")]
+    pub effective_groups: Vec<u8>,
 }
 
 /// `ConBindingRemoved` (SEAM-23 §3.5.1).

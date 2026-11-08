@@ -471,6 +471,22 @@ def validate_member(name, m):
     elif name in ("mgt_session_login_failed", "mgt_session_login_throttled"):
         common_ok(m.get("common"))
         need(1 <= len(m.get("source_key", b"")) <= 16, "details.source_key")
+    elif name == "mgt_trust_updated":
+        common_ok(m.get("common"))
+        f, t = m.get("from_generation", 0), m.get("to_generation", 0)
+        need(f >= 1, "details.from_generation")
+        need(t > f, "details.to_generation")
+        h = m.get("policy_sha256", "")
+        need(len(h) == 64 and all(c in "0123456789abcdef" for c in h), "details.policy_sha256")
+        need(m.get("policy_class", "") in ("production", "pre-release", "fixture"), "details.policy_class")
+    elif name == "mgt_trust_reprovisioned":
+        common_ok(m.get("common"))
+        f, t = m.get("from_generation"), m.get("to_generation", 0)
+        need(f is None or f >= 1, "details.from_generation")
+        need(t >= 1 and (f is None or t > f), "details.to_generation")
+        h = m.get("policy_sha256", "")
+        need(len(h) == 64 and all(c in "0123456789abcdef" for c in h), "details.policy_sha256")
+        need(m.get("policy_class", "") in ("production", "pre-release", "fixture"), "details.policy_class")
     elif name == "tel_audit_reserve_tier_changed":
         f, t = m.get("from_tier", 0), m.get("to_tier", 0)
         need(f in (1, 2, 3, 4) and t in (1, 2, 3, 4) and f != t, "details.tier")
@@ -511,6 +527,16 @@ def validate_member(name, m):
         need(id16(m.get("claim_id", b"")), "details.claim_id")
         need(m.get("binding_generation", 0) >= 1, "details.binding_generation")
         need(m.get("cause", 0) in range(1, 9), "details.cause")
+    elif name == "con_delegation_updated":
+        def grp(g):
+            return len(g) <= 8 and all(1 <= c <= 8 for c in g) and all(a < b for a, b in zip(g, g[1:]))
+        need(id16(m.get("binding_id", b"")), "details.binding_id")
+        need(m.get("binding_generation", 0) >= 1, "details.binding_generation")
+        need(m.get("from_revision", 0) >= 1, "details.from_revision")
+        need(m.get("to_revision", 0) == m.get("from_revision", 0) + 1, "details.to_revision")
+        appr = m.get("approval_groups", b"")
+        need(len(appr) >= 1 and grp(appr), "details.approval_groups")
+        need(grp(m.get("effective_groups", b"")), "details.effective_groups")
     elif name == "rpc_request_rejected":
         need(m.get("reason", 0) in range(1, 6), "details.reason")
         peer = m.get("peer_node_id", b"")
@@ -616,6 +642,9 @@ K_CORE_ENABLED = 0x000A0001  # WP-D0-11 (d): dep.core.enabled, the first enable'
 PACKAGE_UPLOAD = 4
 K_SESSION_CREATED, K_SESSION_REVOKED = 0x00070004, 0x00070005  # WP-D0-11: SEAM-14 §3.21 mgt.session.*
 K_LOGIN_FAILED, K_LOGIN_THROTTLED = 0x00070006, 0x00070007  # WP-D0-11: refused logins, folded per source
+# S1.6 S6-R25: PUT /v1/system/trust's J1 record, action 11 = system.trust.update (SEAM-17 MGT audit_code)
+K_TRUST_UPDATED, SYSTEM_TRUST_UPDATE = 0x00070008, 11
+K_TRUST_REPROVISIONED, LOCAL_TRUST_REPROVISION = 0x00070009, 12  # S1.6 S6-R27: agent.admin.local
 SOURCE_V4 = bytes([4, 192, 0, 2, 7])  # the throttle's interim SourceKey of 192.0.2.7
 K_PKG_VERIFIED = 0x00080001
 K_PKG_REJECTED = 0x00080002
@@ -633,6 +662,8 @@ CON_BINDING = bytes.fromhex("63620000000000000000000000000010")
 CON_CLAIM = bytes.fromhex("6e630000000000000000000000000011")
 # slice 3b: the poller's activation and failure records (the system agent, action 10)
 K_CON_ACTIVATED, K_CON_REMOVED = 0x000B0002, 0x000B0003
+# WP-D1-01 C3: the card's con.delegation.update record
+K_CON_DELEGATION_UPDATED = 0x000B0004
 CON_CONSOLE = bytes.fromhex("400000000000000000000000000000c0")
 
 
@@ -863,6 +894,36 @@ def goldens():
     ev["details"] = {"con_binding_removed": {
         "binding_id": CON_BINDING, "claim_id": CON_CLAIM, "binding_generation": 2, "cause": 1}}
     g["kind-con-binding-removed"] = ev
+    # S1.6 S6-R25: a node.admin session replaces trust policy generation 5 with 6 (PUT /v1/system/trust, in the 0x8011
+    # batch): the node's trust policy as the target, no resource ID; details with the SHA-256 of the exact policy
+    # bytes as lowercase hex, never key bytes
+    ev = base(44, K_TRUST_UPDATED)
+    ev.update(source=agent, actor={"principal": {"principal_id": PRINCIPAL, "realm": "local"}},
+              action=SYSTEM_TRUST_UPDATE, request_id=b"", claim_class=3,
+              target={"scope": dict(NODE_SCOPE), "resource_kind": "trust_policy"})
+    ev["details"] = {"mgt_trust_updated": {
+        "common": common("system.trust.update", origin=1), "from_generation": 5, "to_generation": 6,
+        "policy_sha256": "0123456789abcdef" * 4, "policy_class": "pre-release"}}
+    g["kind-mgt-trust-updated"] = ev
+    # S1.6 S6-R27 (C4): node-root reprovisions over agent.admin.local (action 12 = local.trust.reprovision, origin
+    # local socket) from the highest readable generation 5 to 7, skipping one record whose generation was unreadable
+    ev = base(45, K_TRUST_REPROVISIONED)
+    ev.update(source=agent, actor={"node_root": {"gid": 0, "pid": 4242}}, action=LOCAL_TRUST_REPROVISION,
+              request_id=b"", claim_class=3, target={"scope": dict(NODE_SCOPE), "resource_kind": "trust_policy"})
+    ev["details"] = {"mgt_trust_reprovisioned": {
+        "common": common("local.trust.reprovision", origin=3), "from_generation": 5, "to_generation": 7,
+        "policy_sha256": "0123456789abcdef" * 4, "policy_class": "pre-release", "unreadable_skipped": 1}}
+    g["kind-mgt-trust-reprovisioned"] = ev
+    # WP-D1-01 C3 (R-C3-8): the card applied a console's con.delegation.update (the system agent, action 10, the binding
+    # as the target); the approval {observe, dev} meets a ceiling without dev, so the effective set is {observe}
+    ev = base(46, K_CON_DELEGATION_UPDATED)
+    ev.update(source=agent, actor={"system": {"service": "agent"}}, action=CONSOLE_BINDINGS_CREATE, request_id=b"",
+              claim_class=3,
+              target={"scope": dict(NODE_SCOPE), "resource_kind": "console_binding", "resource_id": CON_BINDING})
+    ev["details"] = {"con_delegation_updated": {
+        "binding_id": CON_BINDING, "binding_generation": 2, "from_revision": 1, "to_revision": 2,
+        "approval_groups": bytes([1, 7]), "effective_groups": bytes([1])}}
+    g["kind-con-delegation-updated"] = ev
     # every outcome (succeeded and denied above)
     ev = base(5)
     ev["outcome"] = {"failed": {"error_code": "MGT_LOCAL_PERSIST_FAILED"}}

@@ -845,6 +845,16 @@ fn the_lb_offers_the_agreed_features() {
             .with(Feature::EXEC_COMPLETE_CONTINUATION)
             .with(Feature::PERMIT_CRC32C)
             .with(Feature::EXEC_RESERVE_INLINE)
+            // operator q44 R-E: an exec session offers the relay (NVSTX_IPC_RELAY unset in the test environment)
+            .with(Feature::TRANSPORT_LOCAL_RELAY)
+    );
+    // a META session binds no pool: it never offers the relay
+    assert!(
+        !local_hello(SessionKind::Meta)
+            .expect("offer")
+            .offer
+            .supported()
+            .contains(Feature::TRANSPORT_LOCAL_RELAY)
     );
     assert_eq!(o.role, ServiceRole::Lb);
     let _ = fixtures::NOW_MS;
@@ -1231,6 +1241,72 @@ fn an_abandoned_stream_is_cancelled_and_frees_its_slot() {
     );
 }
 
+/// R-E review M1 (XO, 8 November 2026), the drain an aborted relay GET hands its slots to (`Owned`'s drop calls
+/// `abandon_then(cancel, move || slots.finish())`):
+/// - ALLOW: a stream abandoned before storage answers runs `on_end` once the drain reaches storage's RESPONSE with
+///   END_STREAM, the frame after which storage writes nothing (so the GET's slots go back to the pool and the session's
+///   next GET relays).
+/// - DENY: a stream storage never ends drops `on_end` uncalled when the session goes, so the slots are retired, never
+///   returned while storage may still write them.
+#[test]
+fn an_abandoned_stream_runs_on_end_at_storages_terminal_frame_and_drops_it_if_none_comes() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    /// Records whether the closure that owns it was dropped (without being called, or after).
+    struct Dropped(Arc<AtomicBool>);
+    impl Drop for Dropped {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+    let flags = || Arc::new(AtomicBool::new(false));
+    let (ran, never_ran, never_dropped) = (flags(), flags(), flags());
+    let (c, storage) = case("abandon-then");
+    let script = Script::meta(
+        &storage,
+        vec![
+            Answer::Golden("meta-response-credential-answer"),
+            Answer::Never,
+        ],
+    );
+    let (ended, _, _) = with_streams(&c, storage, script, async |client: streams::Client| {
+        let mut answered = client.open(lookup_envelope(1), false).await.expect("open");
+        let r = Arc::clone(&ran);
+        answered.abandon_then(Zeroizing::new(vec![0x08, 0x01]), move || {
+            r.store(true, Ordering::SeqCst)
+        });
+        let mut silent = client.open(lookup_envelope(2), false).await.expect("open");
+        let (n, guard) = (Arc::clone(&never_ran), Dropped(Arc::clone(&never_dropped)));
+        silent.abandon_then(Zeroizing::new(vec![0x08, 0x01]), move || {
+            let _guard = &guard;
+            n.store(true, Ordering::SeqCst);
+        });
+        for _ in 0..400 {
+            if ran.load(Ordering::SeqCst) {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        false
+    });
+    assert!(ended, "ALLOW: on_end ran at storage's terminal RESPONSE");
+    // the session is gone: the silent stream's drain ends without its terminal frame
+    for _ in 0..400 {
+        if never_dropped.load(Ordering::SeqCst) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        never_dropped.load(Ordering::SeqCst),
+        "DENY: the closure went with the drain"
+    );
+    assert!(
+        !never_ran.load(Ordering::SeqCst),
+        "DENY: never called without storage's terminal frame"
+    );
+}
+
 /// (SEAM-08 0.14 revision 2, §3.28 "Frame budget") A structurally valid PUT `Dispatch` envelope: SEAM-08's golden
 /// `dispatch-guards-32-max-bytes` case (`tools/fixture-ref/nvrpc_exec.py`, an oracle the lb's code did not write),
 /// decoded and re-encoded with nv-stx-rpc's prost mirror, with `op` at its 16,384-byte SEAM-07 carriage bound (the
@@ -1605,4 +1681,104 @@ fn a_stream_frame_is_wiped_once_dropped_unless_its_consumer_took_it_as_payload()
     drop(body);
     assert_eq!(left(), secret, "a pooled payload frame keeps its bytes");
     assert_eq!(pool.free.lock().expect("pool").len(), 1);
+}
+
+#[test]
+fn an_event_body_is_wiped_unless_the_put_window_post_built_it_as_payload() {
+    // SEAM-08 INV-RPC-19: lane nv-stx's ruling on the lb PUT relay cut; the class is picked by type, never from the
+    // bytes. DENY: an envelope carrying an Authorization value, handed over as `Zeroizing` and converted by `From`/`Into`
+    // (the GET call sites' path), is the secret class, and so is its packet. PRESERVE: a PUT window's `WindowPosted` built
+    // by `EventBody::payload` is the payload class, and its packet is a plain allocation. A clone (the `NoCredit` resend
+    // handle) shares the one allocation: nothing is copied, so a secret body is wiped once, when its last handle drops
+    let header = |len: usize| {
+        FrameHeader::new(
+            FrameType::Event,
+            0,
+            1,
+            u32::try_from(len).expect("len"),
+            DecodeLimits::PRE_HELLO,
+        )
+        .expect("header")
+    };
+    let envelope = b"authorization: AWS4-HMAC-SHA256 Credential=NXEXAMPLE/20261107".to_vec();
+    let secret: streams::EventBody = Zeroizing::new(envelope.clone()).into();
+    assert!(!secret.is_payload(), "From<Zeroizing> is always secret");
+    let resend = secret.clone();
+    assert_eq!(
+        resend.as_slice().as_ptr(),
+        secret.as_slice().as_ptr(),
+        "a clone shares the secret allocation, never copies it"
+    );
+    let packet = Outgoing::frame(
+        &header(envelope.len()),
+        secret.as_slice(),
+        secret.is_payload(),
+    );
+    assert!(
+        matches!(packet, Outgoing::Wiped(_)),
+        "a secret body's packet is wiped"
+    );
+    assert_eq!(&packet.as_slice()[HEADER_LEN..], envelope.as_slice());
+
+    use nv_stx_rpc::proto::exec as px;
+    let window = px::StreamEvent {
+        event: Some(px::stream_event::Event::WindowPosted(px::WindowPosted {
+            seq: 3,
+            logical_offset: 0,
+            len: 4,
+            window: vec![1, 2, 3, 4],
+            crc32c: 0,
+        })),
+    }
+    .encode_to_vec();
+    let payload = streams::EventBody::payload(window.clone());
+    assert!(payload.is_payload());
+    assert_eq!(
+        payload.clone().as_slice().as_ptr(),
+        payload.as_slice().as_ptr()
+    );
+    let packet = Outgoing::frame(
+        &header(window.len()),
+        payload.as_slice(),
+        payload.is_payload(),
+    );
+    assert!(
+        matches!(packet, Outgoing::Plain(_)),
+        "a PUT window's packet is plain"
+    );
+    assert_eq!(&packet.as_slice()[HEADER_LEN..], window.as_slice());
+}
+
+#[test]
+fn a_pooled_payload_frame_is_wiped_before_another_stream_can_reuse_its_buffer() {
+    // Rule (SEAM-09 INV-TR-05; XO ruling, 7 November 2026): a session's exec streams carry every namespace's requests, so the
+    // buffer of namespace A's payload frame may next receive namespace B's frame. ALLOW: A's payload body reads its own
+    // bytes while it lives, and B's frame, received into the same buffer, reads exactly B's bytes. DENY: once A's body
+    // is dropped, the buffer the pool keeps holds no byte of A's (all zero over A's length) before B is handed it
+    // (`GIVEN` is what the real `give` kept; removing its wipe fails this).
+    let (lb, st) = pair("poolwipe");
+    let pool = Arc::new(RecvPool::new());
+    let a: Vec<u8> = (0..20_000u32)
+        .map(|i| u8::try_from(i % 250 + 1).expect("byte"))
+        .collect();
+    st.send(&a).expect("send");
+    let mut p = recv_frame(&lb, &pool, a.len(), POOL_BUF).expect("recv");
+    let at = p.as_ptr();
+    let mut body = streams::Body::pooled(std::mem::take(&mut *p), HEADER_LEN, Arc::clone(&pool));
+    body.payload();
+    assert_eq!(body.as_slice(), &a[HEADER_LEN..], "A reads its own payload");
+    drop(body);
+    let kept = GIVEN
+        .with(|g| g.borrow_mut().take())
+        .expect("the buffer went back to the pool");
+    assert_eq!(kept.len(), a.len());
+    assert!(
+        kept.iter().all(|&x| x == 0),
+        "no byte of A's payload is kept for the next stream"
+    );
+    let b = vec![0x5Au8; POOL_MIN];
+    st.send(&b).expect("send");
+    let q = recv_frame(&lb, &pool, b.len(), POOL_BUF).expect("recv");
+    assert_eq!(q.as_ptr(), at, "B is handed A's buffer");
+    assert_eq!(&q[..], &b[..], "B reads exactly its own bytes");
 }

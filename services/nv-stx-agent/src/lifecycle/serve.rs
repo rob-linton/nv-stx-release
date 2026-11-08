@@ -326,6 +326,9 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
             node: binds,
             cluster: cluster_binds,
             dedicated_card,
+            instance_label,
+            topology_tags,
+            resources,
         },
         platform,
     ) = match preflight(&a) {
@@ -464,7 +467,25 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
         .unwrap_or_else(|| PathBuf::from(preset::PRODUCTION_SHARE_DIR));
     #[cfg(not(feature = "bed-probe-root"))]
     let share = PathBuf::from(preset::PRODUCTION_SHARE_DIR);
+    // WP-D0-04 task 8: the ownership registry host with zero adapters, loaded with the M0 platform baseline (the
+    // platform's clock servo). Its guard is what the helper's ProvisionPool/MountPool will be checked against; the
+    // claim host serves its snapshot at GET /v1/system/nodes/{node_id}/resource-ownership (SEAM-26 §3.26)
+    let ownership = std::sync::Arc::new(RegistryGuard::new(Registry::with_records(m0_baseline())));
+    // node.toml's label and [topology] tags (SEAM-11 §3.6), served as declared at
+    // GET /v1/system/nodes/{node_id}/topology, with the admitted facts' deployment profile
+    let topology = mgmt::local::NodeTopologySource {
+        instance_label,
+        deployment_profile: platform.deployment_profile,
+        tags: topology_tags,
+    };
+    // the same [resources] the resource-policy view reports: the packages store enforces its effective staging budget
+    let staging_budget = resources.staging_budget_bytes;
     let claim_host = claim_host
+        .with_ownership(Some(std::sync::Arc::clone(&ownership)))
+        .with_topology(Some(topology))
+        // node.toml's [resources] with its defaults applied (SEAM-19 §3.10), the preset and budgets this agent
+        // applies, served at GET /v1/system/nodes/{node_id}/resource-policy
+        .with_resource_policy(Some(resources))
         .with_packages(mgmt::package::open_for_node(
             bed_state,
             platform,
@@ -472,6 +493,7 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
             node.journal.clone(),
             devmode.clone(),
             &share,
+            staging_budget,
         ))
         .with_footprint(footprint)
         .with_devmode(devmode.clone())
@@ -556,9 +578,6 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
     // yet (the supervisor, task 6, is the operator's 7b.3 shortcut), so this is the empty host: management ready, data
     // unconfigured. STATUS= is display only (SEAM-19 L547)
     let readiness = NodeReadiness::empty_host(true, RunningState::EnabledEmpty);
-    // WP-D0-04 task 8: the ownership registry host with zero adapters, loaded with the M0 platform baseline (the
-    // platform's clock servo). Its guard is what the helper's ProvisionPool/MountPool will be checked against
-    let ownership = RegistryGuard::new(Registry::with_records(m0_baseline()));
     let records = ownership.read(Registry::len);
     let status = format!(
         "{STATUS_STARTED}; {}; ownership: {records} record{} (0 adapters)",
@@ -611,6 +630,8 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
     if let Some(console) = claim_host.console.clone() {
         tokio::spawn(async move { console.resume() });
     }
+    // S1.6 S6-R27: agent.admin.local's trust reprovision replaces the same store's policy
+    let admin_packages = claim_host.packages.clone();
     let _local = tokio::spawn(mgmt::local::serve(local, claim_host));
     // agent.admin.local (SEAM-12 0x0006; SEAM-17 §3.18.2; SEAM-19 OD-DEP-13): the root-only development verbs, on their
     // own thread (one connection at a time). A refused bind leaves the node serving without it: the mode then cannot
@@ -620,7 +641,7 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
             let path = l.path().to_path_buf();
             let spawned = std::thread::Builder::new()
                 .name("nvstx-admin-local".to_owned())
-                .spawn(move || mgmt::admin::serve(&l, &dev));
+                .spawn(move || mgmt::admin::serve(&l, &dev, admin_packages.as_ref()));
             match spawned {
                 Ok(_) => Some(path),
                 Err(e) => {
@@ -741,6 +762,9 @@ pub(crate) fn preflight(
             node: m.bind,
             cluster: m.cluster_bind,
             dedicated_card,
+            instance_label: loaded.config.instance_id,
+            topology_tags: loaded.config.topology,
+            resources: loaded.config.resources,
         },
         platform,
     ))
@@ -754,6 +778,12 @@ pub(crate) struct Binds {
     pub(crate) cluster: Vec<std::net::SocketAddr>,
     /// `[development] dedicated_card`: the one development-mode precondition with a live source in this build.
     pub(crate) dedicated_card: bool,
+    /// node.toml's `instance_id`, the card's label (SEAM-11 §3.6; not a SEAM-02 `InstanceId`).
+    pub(crate) instance_label: String,
+    /// node.toml's `[topology]` tags, absent ones `None`.
+    pub(crate) topology_tags: nv_stx_config::bootstrap::Topology,
+    /// node.toml's `[resources]`, its absent keys at the parser's L0 defaults (SEAM-19 §3.10).
+    pub(crate) resources: nv_stx_config::bootstrap::Resources,
 }
 
 /// The watchdog's liveness probe: a no-op task spawned onto the runtime must report back within a quarter of the

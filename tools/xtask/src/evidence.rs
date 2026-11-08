@@ -567,11 +567,16 @@ pub enum FileKind {
     Unclassified,
 }
 
-/// The raw-output extensions (`FileKind::RawOutput`), exactly the kinds committed evidence holds (SEAM-01 0.74).
-pub const RAW_OUTPUT_EXTENSIONS: [&str; 15] = [
+/// The raw-output extensions (`FileKind::RawOutput`), exactly the kinds committed evidence holds (SEAM-01 0.74; the
+/// bench kinds from `zst` on were committed by the 7 November 2026 A/B records while the train's pilot steps did not
+/// run `evidence validate`).
+pub const RAW_OUTPUT_EXTENSIONS: [&str; 23] = [
     "txt", "stdout", "stderr", "raw", "log", "tsv", "jsonl", "sh", "out", "py", "hex", "toml",
-    "run", "yaml", "bin",
+    "run", "yaml", "bin", "zst", "err", "diff", "patch", "disk", "t0", "deny", "allow",
 ];
+
+/// Raw-output files known by their whole name, for tool output written to a dotfile with no stem (warp's host list).
+pub const RAW_OUTPUT_NAMES: [&str; 1] = [".warp-hosts"];
 
 impl FileKind {
     /// The kind of a file named `name` (the last path component), matched case-sensitively.
@@ -592,11 +597,14 @@ impl FileKind {
             return FileKind::Document;
         }
         if name.ends_with("SHA256SUMS")
-            || [".check", ".redacted", ".unredacted"]
+            || [".check", ".redacted", ".unredacted", ".sha256"]
                 .iter()
                 .any(|s| name.ends_with(s))
         {
             return FileKind::DigestList;
+        }
+        if RAW_OUTPUT_NAMES.contains(&name) {
+            return FileKind::RawOutput;
         }
         match name.rsplit_once('.') {
             Some((stem, ext)) if !stem.is_empty() && RAW_OUTPUT_EXTENSIONS.contains(&ext) => {
@@ -2372,7 +2380,7 @@ sha256 = "{pin}"
     #[test]
     fn ct_ws_40_every_listed_kind_without_a_record_passes() {
         let r = Repo::new("kind-preserve");
-        let files: [(&str, &[u8]); 12] = [
+        let files: [(&str, &[u8]); 18] = [
             ("pkg/a.nvx", b"\x00\x01NVX\xff\xfe\x00binary"),
             // A stated limit: a `.nvx` package is never read, so even a record schema inside one is not found.
             ("pkg/b.nvx", b"\x00schema: nv-stx.evidence.run.v1\xff"),
@@ -2395,6 +2403,13 @@ sha256 = "{pin}"
             ("cmd.stdout", b"ok\n"),
             ("cmd.stderr", b""),
             ("probe.sh", b"#!/bin/sh\necho schema\n"),
+            // The 7 November 2026 bench kinds: tool stderr, diffs and patches, compressed blobs, the warp host list.
+            ("a1-tail-c1.err", b"warp: retrying\n"),
+            ("scripts/kit.diff", b"--- a/x\n+++ b/x\n"),
+            ("scripts/fix.patch", b"From 0 Mon\n"),
+            ("m1.benchdata.json.zst", b"\x28\xb5\x2f\xfd\x00"),
+            ("a1/.warp-hosts", b"127.0.0.1:9000\n"),
+            ("binaries.sha256", b"0000  D4/nv-stx-lb\n"),
         ];
         for (name, b) in files {
             r.write(&format!("evidence/runs/a/{name}"), b);
@@ -2445,10 +2460,23 @@ sha256 = "{pin}"
             ("a.redacted", DigestList),
             ("a.unredacted", DigestList),
             ("a.bin", RawOutput),
+            ("m1-64KiB-put-c32.benchdata.json.zst", RawOutput),
+            ("a1-tail-c1.err", RawOutput),
+            ("kit-lanes-env.diff", RawOutput),
+            ("fix.patch", RawOutput),
+            ("m1.disk", RawOutput),
+            ("r1A-64KiB-put-c1.t0", RawOutput),
+            ("r1A.deny", RawOutput),
+            ("r1A.allow", RawOutput),
+            (".warp-hosts", RawOutput),
+            ("binaries.sha256", DigestList),
             ("x.JSON", Unclassified),
             ("x.Log", Unclassified),
+            ("x.ZST", Unclassified),
             ("x.xyz", Unclassified),
             (".log", Unclassified),
+            (".warp-hosts.bak", Unclassified),
+            ("a.warp-hosts", Unclassified),
             ("noext", Unclassified),
         ] {
             assert_eq!(FileKind::of(name), kind, "{name}");

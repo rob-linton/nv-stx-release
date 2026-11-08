@@ -25,7 +25,11 @@ SHAPE = {("namespace", 0x05): "policy-stripe", ("namespace", 0x07): "identity-ma
          ("namespace", 0x60): "quota-scope", ("namespace", 0x61): "quota-scope", ("namespace", 0x63): "quota-scope",
          ("namespace", 0x80): "plugin-binding", ("namespace", 0x81): "processing-state",
          ("namespace", 0xB0): "backup-record", ("infrastructure", 0x0A): "budget-grant",
-         ("administrative", 0x0C): "account-mapping"}
+         ("administrative", 0x0C): "account-mapping", ("namespace", 0xE7): "object-group"}
+# Rows the code carries ahead of the document (order-free, CLAUDE.md "contracts follow code"): each is used only while
+# the document has no row for its (domain, tag); the daily docs PR adds the row and this entry then stops applying.
+PENDING = [dict(domain="namespace", tag=0xE7, name="ObjectGroup",
+                tuple=["bucket_id:id128", "key:esc", "family:u8"], alt=[], shape="object-group", optional=False)]
 TYPES = ("id128", "u8", "u16", "u32", "u64", "inv_u64", "esc", "digest", "typed_value")
 RUST_TY = {"id128": "Id", "u8": "U8", "u16": "U16", "u32": "U32", "u64": "U64", "inv_u64": "InvU64", "esc": "Esc",
            "digest": "Digest", "typed_value": "Typed"}
@@ -82,8 +86,10 @@ def rows():
                 tup, alt = (comps[:2], comps[2:]) if shape == "identity-mapping" else (comps, [])
                 out.append(dict(domain=dom, tag=int(c[1].strip("`"), 16), name=name, tuple=tup, alt=alt,
                                 shape=shape, optional="optional" in c[2]))
-    # 132 at SEAM-03 v0.1; 133 since 0.16 (namespace 0x45 S3CredentialById)
-    assert len(out) == 133, f"expected 133 families, the document has {len(out)}"
+    have = {(r["domain"], r["tag"]) for r in out}
+    out += [r for r in PENDING if (r["domain"], r["tag"]) not in have]
+    # 132 at SEAM-03 v0.1; 133 since 0.16 (namespace 0x45 S3CredentialById); more as rows land (never fewer)
+    assert len(out) >= 133, f"expected at least 133 families, found {len(out)}"
     return out
 
 
@@ -217,6 +223,9 @@ def h(b):
 
 def valid_key(f):
     k = header(f["domain"]) + bytes([f["tag"]])
+    if f["shape"] == "object-group":
+        # a grouped ObjectVersion: bucket_id, esc(key), logical family 0x11, generation
+        return k + sample("bucket_id:id128") + sample("key:esc") + b"\x11" + sample("generation:id128")
     for c in f["tuple"]:
         part = sample(c)
         if f["shape"] == "policy-stripe" and c.startswith("scope_kind"):
@@ -248,6 +257,8 @@ def fixtures(fams):
                                                    ns + b"\xb0\x05" + bytes([0x5A] * 16)),
         "neg-trailing-byte.hex": ("ObjectHead with one trailing byte", ns + b"\x10" + bytes([0x5A] * 16) + esc(b"k") + b"\x99"),
         "neg-sid-too-long.hex": ("IdentityMapping SID row with a 69-byte SID", ns + b"\x07\xff" + esc(bytes([0x01] * 69))),
+        "neg-object-group-head.hex": ("ObjectGroup carrying ObjectHead 0x10, which is never grouped",
+                                      ns + b"\xe7" + bytes([0x5A] * 16) + esc(b"k") + b"\x10"),
     }
     for name, (desc, key) in neg.items():
         out[name] = ([desc, "expect: MD_KEY_MALFORMED"], key)
@@ -257,6 +268,9 @@ def fixtures(fams):
                                                ns + b"\xb0\x05" + bytes([0x5A] * 16) + (3).to_bytes(8, "big")),
         "pos-policy-stripe-namespace-zero-scope.hex": ("PolicyStripe Namespace kind with the zero scope_id",
                                                         ns + b"\x05\x01" + bytes(16) + b"\x00\x01"),
+        "pos-object-group-release-row.hex": ("ObjectGroup version-level release row 0x81 (zero binding, gen 0)",
+                                             ns + b"\xe7" + bytes([0x5A] * 16) + esc(b"k") + b"\x81" + bytes(16)
+                                             + bytes(8) + bytes([0x5A] * 16)),
         "pos-staging-object-head.hex": ("ObjectHead in the NamespaceStaging domain 0x31",
                                         bytes([0x01, 0x31]) + T + N + R + b"\x10" + bytes([0x5A] * 16) + esc(b"k")),
     }

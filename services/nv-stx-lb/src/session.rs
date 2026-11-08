@@ -41,7 +41,7 @@ use nv_stx_identity::peer_binding::{
 use nv_stx_net::proc_ids::{self, OwnerRefusal};
 use nv_stx_rpc::features::{Feature, FeatureSet};
 use nv_stx_rpc::frame::{
-    self, DEFAULT_MAX_FRAME_BODY, DecodeLimits, Disposition, FrameHeader, FrameType,
+    self, DEFAULT_MAX_FRAME_BODY, DecodeLimits, Disposition, END_STREAM, FrameHeader, FrameType,
     HARD_MAX_FRAME_BODY, HEADER_LEN,
 };
 use nv_stx_rpc::hello::{self, LocalHello, Negotiated, Transport, ValidHelloAck};
@@ -321,6 +321,43 @@ impl SessionError {
     }
 }
 
+/// One packet the lb sends. Every frame's packet is wiped once sent (SEAM-08 INV-RPC-19), except the EVENT of a PUT
+/// window ([`streams::EventBody::payload`], lane nv-stx's ruling): object bytes in a plain allocation, freed once sent,
+/// never pooled or reused.
+enum Outgoing {
+    Wiped(Zeroizing<Vec<u8>>),
+    Plain(Vec<u8>),
+}
+
+impl Outgoing {
+    /// `header` then `body` in one packet, of the class `payload` names.
+    fn frame(header: &FrameHeader, body: &[u8], payload: bool) -> Outgoing {
+        let mut packet = Zeroizing::new(Vec::with_capacity(HEADER_LEN.saturating_add(body.len())));
+        // the exact capacity: the extends never reallocate, so no unwiped copy of a secret frame is left behind
+        packet.extend_from_slice(&header.encode());
+        packet.extend_from_slice(body);
+        if payload {
+            // a plain allocation from here on: the payload class is not wiped
+            Outgoing::Plain(core::mem::take(&mut *packet))
+        } else {
+            Outgoing::Wiped(packet)
+        }
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Outgoing::Wiped(p) => p.as_slice(),
+            Outgoing::Plain(p) => p.as_slice(),
+        }
+    }
+}
+
+impl From<Zeroizing<Vec<u8>>> for Outgoing {
+    fn from(packet: Zeroizing<Vec<u8>>) -> Outgoing {
+        Outgoing::Wiped(packet)
+    }
+}
+
 /// What the reader thread passes to the session.
 enum Rx {
     /// One packet, exactly as received (wiped when dropped).
@@ -373,6 +410,13 @@ const POOL_BUF: usize = HEADER_LEN + 64 * 1024 + 1;
 /// buffer of exactly its length, as before: allocating it is cheap, and a queued one never holds a 64 KiB buffer.
 const POOL_MIN: usize = 4 * 1024;
 
+#[cfg(test)]
+thread_local! {
+    /// What the last [`RecvPool::give`] on this thread kept, exactly as it was before `clear` (a copy), so a test reads
+    /// what the real hand-over left (removing the wipe from `give` fails it).
+    pub(crate) static GIVEN: std::cell::RefCell<Option<Vec<u8>>> = const { std::cell::RefCell::new(None) };
+}
+
 impl RecvPool {
     fn new() -> RecvPool {
         RecvPool {
@@ -396,12 +440,19 @@ impl RecvPool {
         }
     }
 
-    /// Takes back a buffer whose frame has had its wipe (the caller's duty, SEAM-08 INV-RPC-19); one under
-    /// [`POOL_MIN`], or one over [`POOL_MAX`], is freed.
+    /// Takes back a buffer; one under [`POOL_MIN`], or one over [`POOL_MAX`], is freed. A session's exec streams carry
+    /// requests of every principal and namespace (the `ExecPool`), so a buffer is zeroed over its whole length before
+    /// it is kept, whatever its frame was: a payload frame (`WindowPosted`, which its `Body` does not wipe) included.
+    /// The next frame's reader sees only what its own packet wrote anyway (the reader receives into the spare capacity
+    /// of an empty buffer, and this crate reads no byte past a `Vec`'s length); this wipe is the cross-owner clear.
     pub(crate) fn give(&self, mut v: Vec<u8>) {
         if v.capacity() < POOL_MIN {
             return;
         }
+        // SEAM-09 INV-TR-05: a buffer that held one stream's bytes is cleared before any other stream can be handed it
+        v.as_mut_slice().zeroize();
+        #[cfg(test)]
+        GIVEN.with(|g| *g.borrow_mut() = Some(v.clone()));
         v.clear();
         if let Ok(mut f) = self.free.lock()
             && f.len() < POOL_MAX
@@ -479,8 +530,9 @@ impl Sock {
     /// A full socket is retried one [`SEND_TIMEOUT`] slice at a time, and the send fails only after
     /// [`send_idle`](Self::send_idle) with no packet from storage: a storage that stalls (a record sync) and then
     /// drains keeps its session, and one that stops altogether is still found out.
-    async fn send(&self, packet: Zeroizing<Vec<u8>>) -> Result<(), SeqpacketError> {
-        if self.sock.try_send(&packet)? {
+    async fn send(&self, packet: impl Into<Outgoing>) -> Result<(), SeqpacketError> {
+        let packet = packet.into();
+        if self.sock.try_send(packet.as_slice())? {
             return Ok(());
         }
         let packet = Arc::new(packet);
@@ -488,7 +540,7 @@ impl Sock {
         let mut idle_since = Instant::now();
         loop {
             let (s, p) = (Arc::clone(&self.sock), Arc::clone(&packet));
-            let sent = tokio::task::spawn_blocking(move || s.send(&p))
+            let sent = tokio::task::spawn_blocking(move || s.send(p.as_slice()))
                 .await
                 .unwrap_or_else(|_| {
                     Err(SeqpacketError::Io(std::io::Error::other(
@@ -669,7 +721,7 @@ impl SessionKind {
 /// only it, so a storage build without one of the other bits still forms a session; supported `CORE_V1`,
 /// `TRANSPORT_LOCAL_OWNED`, `PERMIT_SHA256` and `META_POLICY_STATE`.
 pub(crate) fn local_hello(kind: SessionKind) -> Option<LocalHello> {
-    let supported = FeatureSet::EMPTY
+    let mut supported = FeatureSet::EMPTY
         .with(Feature::CORE_V1)
         .with(Feature::TRANSPORT_LOCAL_OWNED)
         .with(Feature::PERMIT_SHA256)
@@ -680,6 +732,10 @@ pub(crate) fn local_hello(kind: SessionKind) -> Option<LocalHello> {
         .with(Feature::PERMIT_CRC32C)
         // OD-RPC-15 (b): with storage offering bit 12 too, a Dispatch reserves its own credit (no ReserveCredits trip)
         .with(Feature::EXEC_RESERVE_INLINE);
+    // operator q44 R-E: an exec session offers bit 19 unless NVSTX_IPC_RELAY=0, and binds its GET relay pool after Ready
+    if kind == SessionKind::Exec && relay::offered() {
+        supported = supported.with(Feature::TRANSPORT_LOCAL_RELAY);
+    }
     let required = FeatureSet::EMPTY.with(Feature::CORE_V1);
     Some(LocalHello {
         role: ServiceRole::Lb,
@@ -987,9 +1043,20 @@ impl Conn {
     }
 
     async fn send_frame(&self, header: &FrameHeader, body: &[u8]) -> Result<(), SessionError> {
-        let mut packet = Zeroizing::new(Vec::with_capacity(HEADER_LEN.saturating_add(body.len())));
-        packet.extend_from_slice(&header.encode());
-        packet.extend_from_slice(body);
+        self.send_packet(Outgoing::frame(header, body, false)).await
+    }
+
+    /// An EVENT of the lb's: the packet takes its body's class (a PUT window's is plain, every other wiped).
+    async fn send_event_frame(
+        &self,
+        header: &FrameHeader,
+        body: &streams::EventBody,
+    ) -> Result<(), SessionError> {
+        self.send_packet(Outgoing::frame(header, body.as_slice(), body.is_payload()))
+            .await
+    }
+
+    async fn send_packet(&self, packet: Outgoing) -> Result<(), SessionError> {
         self.sock
             .send(packet)
             .await
@@ -1240,6 +1307,8 @@ pub(crate) struct Ready {
     own: InstanceRef,
     /// The lb's own admission (its HELLO `admission_ref`).
     own_admission: AdmissionRef,
+    /// (operator q44 R-E) The session's bound GET relay pool, when storage accepted `BindRelayPool`.
+    relay: Option<Arc<relay::Relay>>,
 }
 
 /// What a completed handshake yields.
@@ -1281,6 +1350,8 @@ pub(crate) struct ExecPeer {
     pub(crate) own_admission: AdmissionRef,
     /// Which hop this session crosses: it decides which GET window checks the lb runs (operator q44 R-D).
     pub(crate) hop: Hop,
+    /// (operator q44 R-E) The session's bound GET relay pool; `None`: every GET of the session is inline.
+    pub(crate) relay: Option<Arc<relay::Relay>>,
 }
 
 /// The hop between the lb and the storage worker of a session (operator q44 R-D, 7 November 2026 20:07). On the
@@ -1312,6 +1383,7 @@ impl core::fmt::Debug for ExecPeer {
             .field("cap_key_id", &self.cap_key.key_id())
             .field("storage", &self.storage)
             .field("hop", &self.hop)
+            .field("relay", &self.relay.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -1327,6 +1399,7 @@ impl Ready {
             storage,
             own,
             own_admission,
+            relay,
         } = self;
         (
             Live { conn, negotiated },
@@ -1338,6 +1411,7 @@ impl Ready {
                 own_admission,
                 // a Ready session's socket is a SeqpacketSocket: AF_UNIX, so its peer is on this machine
                 hop: Hop::SameMachine,
+                relay,
             },
         )
     }
@@ -1483,6 +1557,17 @@ pub(crate) async fn establish_as(
         Ok(Err(e)) => Err(e),
         Ok(Ok(hs)) => {
             conn.size_buffer();
+            // operator q44 R-E: the pool is bound once, here, before the session task owns the socket
+            let relay = if kind == SessionKind::Exec
+                && hs
+                    .negotiated
+                    .features
+                    .contains(Feature::TRANSPORT_LOCAL_RELAY)
+            {
+                bind_relay(&mut conn).await?
+            } else {
+                None
+            };
             Ok(Ready {
                 conn,
                 negotiated: hs.negotiated,
@@ -1491,8 +1576,121 @@ pub(crate) async fn establish_as(
                 storage: hs.storage,
                 own: hs.own,
                 own_admission: me.admission_ref,
+                relay,
             })
         }
+    }
+}
+
+/// How long the lb waits for storage's answer to `BindRelayPool`.
+const BIND_WAIT: Duration = Duration::from_secs(5);
+
+/// (operator q44 R-E) Binds a fresh GET relay pool to a Ready exec session: one `BindRelayPool` REQUEST (EXEC 5,
+/// session-level: no scope) with the pool's memfd as the packet's one `SCM_RIGHTS`, then storage's answer. `Ok(None)`
+/// (every GET of the session inline) when the pool cannot be made, the stream cannot open or storage refuses; `Err` only
+/// when the session itself failed (it is then not used).
+async fn bind_relay(conn: &mut Conn) -> Result<Option<Arc<relay::Relay>>, SessionError> {
+    use nv_stx_rpc::exec::{RELAY_SLOT_SIZE, method, service};
+    use nv_stx_transport::local_ipc::relay::RelayPool;
+    let pool = match RelayPool::create(relay::POOL_SLOTS) {
+        Ok(p) => p,
+        Err(e) => {
+            tracing::warn!(err = %e, "lb: no relay pool; this session's GETs are inline");
+            return Ok(None);
+        }
+    };
+    let mut request_id = [0u8; 16];
+    SystemRandom::new()
+        .fill(&mut request_id)
+        .map_err(|_| SessionError::Local("entropy"))?;
+    // never the all-zero ID (SEAM-08 §3.5)
+    if let Some(b) = request_id.first_mut() {
+        *b |= 1;
+    }
+    let env = proto::Envelope {
+        service: service::EXEC,
+        method: method::BIND_RELAY_POOL,
+        required: Some(
+            FeatureSet::EMPTY
+                .with(Feature::TRANSPORT_LOCAL_RELAY)
+                .into(),
+        ),
+        ids: Some(proto::RequestIds {
+            request_id: request_id.to_vec(),
+            route_attempt: 1,
+            delegation_depth: 1,
+            commit_id: Vec::new(),
+        }),
+        scope: None,
+        budget_ms: u32::try_from(BIND_WAIT.as_millis()).unwrap_or(u32::MAX),
+        trace: vec![0; 32],
+        config_generation: 1,
+        body: Some(proto::envelope::Body::BindRelayPool(
+            proto::exec::BindRelayPool {
+                slots: u32::try_from(pool.slots()).unwrap_or(0),
+                slot_size: RELAY_SLOT_SIZE,
+            },
+        )),
+        ..proto::Envelope::default()
+    };
+    let body = Zeroizing::new(env.encode_to_vec());
+    let Ok(len) = u32::try_from(body.len()) else {
+        return Ok(None);
+    };
+    let Ok(id) = conn.session.open_stream() else {
+        return Ok(None);
+    };
+    let header = FrameHeader::new(
+        FrameType::Request,
+        END_STREAM,
+        id,
+        len,
+        conn.session.decode_limits(),
+    )
+    .map_err(|_| SessionError::Local("a BindRelayPool header the session's limits refuse"))?;
+    let mut packet = Zeroizing::new(Vec::with_capacity(HEADER_LEN.saturating_add(body.len())));
+    packet.extend_from_slice(&header.encode());
+    packet.extend_from_slice(&body);
+    // the session's first exec packet, on an empty socket: a full one is a refusal, never a wait
+    match conn
+        .sock
+        .inner()
+        .try_send_vectored_with_fd(&[std::io::IoSlice::new(&packet)], pool.fd())
+    {
+        Ok(true) => {}
+        Ok(false) => return Err(SessionError::Transport("BindRelayPool: the socket is full")),
+        Err(_) => return Err(SessionError::Transport("BindRelayPool send")),
+    }
+    conn.session
+        .local_end(id)
+        .map_err(|_| SessionError::Local("local_end on the BindRelayPool stream"))?;
+    let until = tokio::time::Instant::now()
+        .checked_add(BIND_WAIT)
+        .ok_or(SessionError::Local("bind deadline"))?;
+    loop {
+        let got = tokio::time::timeout_at(until, conn.sock.recv())
+            .await
+            .map_err(|_| SessionError::Timeout)?;
+        let (h, n) = conn.take(got).await?;
+        conn.feed(h, n).await?;
+        if h.frame_type() == FrameType::Response && h.stream_id() == id {
+            let answer = proto::ResponseEnvelope::decode(conn.body(n));
+            conn.wipe(n);
+            return Ok(match answer {
+                Ok(r) if r.status == RpcStatus::Ok.to_wire() => {
+                    tracing::info!(slots = pool.slots(), "lb: relay pool bound");
+                    Some(Arc::new(relay::Relay::new(pool)))
+                }
+                other => {
+                    tracing::warn!(
+                        status = other.map(|r| r.status).unwrap_or(u32::MAX),
+                        "lb: BindRelayPool refused; this session's GETs are inline"
+                    );
+                    None
+                }
+            });
+        }
+        conn.wipe(n);
     }
 }
 
@@ -1791,6 +1989,8 @@ pub(crate) fn serve_exec(
     (client, exec, task)
 }
 
+/// The lb's GET relay pool and its slot ledger (operator q44 R-E).
+pub(crate) mod relay;
 pub(crate) mod streams;
 
 // The META client's tests (`meta/tests.rs`) run on this module's harness and acceptor.

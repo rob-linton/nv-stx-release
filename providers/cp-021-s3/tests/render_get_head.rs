@@ -39,6 +39,7 @@ fn get(range: Option<ContentRange>, body: &[u8]) -> S3Response {
             last_modified_ms: 0,
             version_id: None,
             range,
+            user_metadata: &[],
             body: body.to_vec(),
         },
         &rid(),
@@ -121,6 +122,7 @@ fn streamed(range: Option<ContentRange>, content_length: u64) -> S3Response {
             last_modified_ms: 0,
             version_id: Some(b"1abc"),
             range,
+            user_metadata: &[],
             content_length,
         },
         &rid(),
@@ -173,10 +175,12 @@ fn head_object_is_200_with_the_object_length_and_no_body() {
             content_type: b"",
             last_modified_ms: 1_000,
             version_id: Some(b"1abc"),
+            user_metadata: &[],
             content_length: 104_857_600,
         },
         &rid(),
     );
+    assert!(r.meta_headers.is_empty(), "none stored, none rendered");
     assert_eq!(r.status, 200);
     assert!(r.body.is_empty());
     assert_eq!(header(&r, "Content-Length"), ["104857600"]);
@@ -192,4 +196,78 @@ fn head_object_is_200_with_the_object_length_and_no_body() {
     );
     assert_eq!(header(&r, "Accept-Ranges"), ["bytes"]);
     assert!(header(&r, "Content-Range").is_empty());
+}
+
+/// WP-D1-07 slice 2 part B, ALLOW: the stored user metadata comes back on GET (gathered and streamed) and HEAD as
+/// `x-amz-meta-<name>: <value>`, in stored order, values byte for byte (oracle: the literals stored); DENY: an entry a
+/// header cannot carry (a CR in its value) is omitted, never escaped or spliced, and counted in `x-amz-missing-meta`
+/// (§3.10 Q7). Content-Type rides the version headers, unchanged.
+#[test]
+fn stored_user_metadata_is_rendered_on_get_and_head() {
+    let stored: [(&[u8], &[u8]); 2] = [(b"camera", b"x100v"), (b"color", b"blue sky")];
+    let want = vec![
+        (b"x-amz-meta-camera".to_vec(), b"x100v".to_vec()),
+        (b"x-amz-meta-color".to_vec(), b"blue sky".to_vec()),
+    ];
+    let a = adapter();
+    let gathered = a.render_success(
+        SuccessOutcome::GetObject {
+            etag: b"\"e1\"",
+            content_type: b"image/jpeg",
+            last_modified_ms: 0,
+            version_id: None,
+            range: None,
+            user_metadata: &stored,
+            body: b"abc".to_vec(),
+        },
+        &rid(),
+    );
+    let head_of_stream = a.render_success(
+        SuccessOutcome::GetObjectHead {
+            etag: b"\"e1\"",
+            content_type: b"image/jpeg",
+            last_modified_ms: 0,
+            version_id: None,
+            range: None,
+            user_metadata: &stored,
+            content_length: 3,
+        },
+        &rid(),
+    );
+    let head = a.render_success(
+        SuccessOutcome::HeadObject {
+            etag: b"\"e1\"",
+            content_type: b"image/jpeg",
+            last_modified_ms: 0,
+            version_id: None,
+            user_metadata: &stored,
+            content_length: 3,
+        },
+        &rid(),
+    );
+    for r in [&gathered, &head_of_stream, &head] {
+        assert_eq!(r.status, 200);
+        assert_eq!(r.meta_headers, want);
+        assert_eq!(header(r, "Content-Type"), ["image/jpeg"]);
+        assert!(!format!("{r:?}").contains("x100v"), "Debug shows a count");
+    }
+    let bad: [(&[u8], &[u8]); 2] = [(b"ok", b"v"), (b"evil", b"a\r\nSet-Cookie: x")];
+    let r = a.render_success(
+        SuccessOutcome::HeadObject {
+            etag: b"\"e1\"",
+            content_type: b"",
+            last_modified_ms: 0,
+            version_id: None,
+            user_metadata: &bad,
+            content_length: 0,
+        },
+        &rid(),
+    );
+    assert_eq!(
+        r.meta_headers,
+        vec![
+            (b"x-amz-meta-ok".to_vec(), b"v".to_vec()),
+            (b"x-amz-missing-meta".to_vec(), b"1".to_vec()),
+        ]
+    );
 }

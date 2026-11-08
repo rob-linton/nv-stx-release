@@ -3,6 +3,7 @@
 //! bootstrap (PR-2, PR-3).
 
 pub(crate) mod admin;
+pub(crate) mod audit_read;
 pub(crate) mod claim_audit;
 pub(crate) mod console;
 pub(crate) mod console_audit;
@@ -21,3 +22,4 @@ pub(crate) mod package;
 pub(crate) mod package_audit;
 pub(crate) mod session;
 pub(crate) mod session_audit;
+pub(crate) mod trust_record;

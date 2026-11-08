@@ -12,6 +12,10 @@
 //! - `node roles [<node_id>]` and `node services [<node_id>]` (S1.6 S6-R12): `GET /v1/system/nodes/{node_id}/roles`
 //!   and `.../services`, the ID taken from readiness as for `node show`;
 //! - `system health show` (S6-R12): the node-authority health inventory, `GET /v1/system/health`;
+//! - `trust show` (S1.6 S6-R21): the package trust policy the node verifies under, `GET /v1/system/trust`
+//!   (node administrators only; key IDs, algorithms and fingerprints, never the public key bytes);
+//! - `operations list` and `operations show <op_id>` (S1.6 S6-R17): `GET /v1/operations` and
+//!   `GET /v1/operations/{op_id}`, the ID checked as SEAM-02 `op_…` text;
 //! - `plugins upload <file.nvx> [--resume <upload_id>]` (S1.7 PR-3, [`upload`]): reserve, send the missing chunks,
 //!   complete, then wait for the verification;
 //! - `plugins uploads show <upload_id>` and `plugins uploads delete <upload_id>`;
@@ -49,13 +53,20 @@ use nv_stx_errors::map::problem::Problem;
 use nv_stx_errors::{Effect, ErrorKind};
 use nv_stx_identity::cert::pem_certificates;
 use nv_stx_identity::tls::mgmt::{MgmtPin, mgmt_client_config};
+use nv_stx_mgmt_api::audit::{
+    AUDIT_PATH, AuditItemView, AuditListView, PARAM_CURSOR, PARAM_PAGE_SIZE,
+};
 use nv_stx_mgmt_api::console::CONSOLE_BINDINGS_PATH;
 use nv_stx_mgmt_api::discovery::{CAPABILITIES_PATH, READINESS_PATH, SYSTEM_HEALTH_PATH};
 use nv_stx_mgmt_api::footprint::FOOTPRINT_PATH;
 use nv_stx_mgmt_api::health::{HEALTH_PATH, RequestError, get_request};
 use nv_stx_mgmt_api::node::{NODES_PATH, roles_path, services_path};
+use nv_stx_mgmt_api::ownership::{NodeOwnershipView, resource_ownership_path};
 use nv_stx_mgmt_api::package::UploadClient;
-use nv_stx_types::id::{ConsoleBindingId, NodeId, PackageUploadId};
+use nv_stx_mgmt_api::resource_policy::{NodeResourcePolicyView, resource_policy_path};
+use nv_stx_mgmt_api::topology::{NodeTopologyView, topology_path};
+use nv_stx_mgmt_api::trust::TRUST_PATH;
+use nv_stx_types::id::{ConsoleBindingId, NodeId, OperationId, PackageUploadId};
 use rustls::pki_types::ServerName;
 use rustls::{ClientConnection, StreamOwned};
 
@@ -69,11 +80,22 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl --endpoint https://<host>[:<por
      node show [<node_id>]\n          \
      node roles [<node_id>]\n          \
      node services [<node_id>]\n          \
+     node ownership list [--node <node_id>]\n          \
+     node topology show [--node <node_id>]\n          \
+     node resource-policy get [--node <node_id>]\n          \
      system health show\n          \
+     system audit list [--page-size <n>] [--cursor <cursor>]\n          \
+     trust show\n          \
+     trust update --file <policy.json> --if-match <generation> --idempotency-key <key>\n          \
+     trust reprovision --file <policy.json> [--over-unreadable <n>]   (local: sudo, agent.admin.local; no --endpoint)\n          \
+     operations list\n          \
+     operations show <op_id>\n          \
      plugins upload <file.nvx> [--resume <upload_id>]\n          \
      plugins uploads show <upload_id>\n          \
      plugins uploads delete <upload_id>\n          \
      console bindings show <binding_id>";
+/// The operations collection (SEAM-17 §3.4; S6-R17).
+const OPERATIONS_PATH: &str = "/v1/operations";
 /// The longest `api get` path, query included (S6-R5).
 const MAX_API_PATH: usize = 2048;
 
@@ -96,7 +118,21 @@ pub(crate) const CLI_CALLS: &[(&str, &str)] = &[
     ("node roles", "system.nodes.roles.list"),
     ("node services", "discovery.readiness.get"),
     ("node services", "system.nodes.services.list"),
+    ("node ownership list", "discovery.readiness.get"),
+    ("node ownership list", "system.nodes.resource_ownership.get"),
+    ("node topology show", "discovery.readiness.get"),
+    ("node topology show", "system.nodes.topology.get"),
+    ("node resource-policy get", "discovery.readiness.get"),
+    (
+        "node resource-policy get",
+        "system.nodes.resource_policy.get",
+    ),
     ("system health show", "discovery.system_health.get"),
+    ("system audit list", "system.audit.list"),
+    ("trust show", "system.trust.get"),
+    ("trust update", "system.trust.update"),
+    ("operations list", "operations.list"),
+    ("operations show", "operations.get"),
     ("plugins upload", "system.plugin_packages.uploads.create"),
     (
         "plugins upload",
@@ -156,8 +192,40 @@ pub(crate) enum Command {
     /// `node services [<node_id>]` (S6-R12): `GET /v1/system/nodes/{node_id}/services`; `None` reads the ID from
     /// readiness.
     NodeServices(Option<String>),
+    /// `node ownership list [--node <node_id>]` (SEAM-26 §3.26): `GET /v1/system/nodes/{node_id}/resource-ownership`;
+    /// `None` reads the ID from readiness. The table has KIND, RESOURCE, STATE, OWNER, GEN and DELEGATIONS.
+    NodeOwnership(Option<String>),
+    /// `node topology show [--node <node_id>]` (SEAM-11 §3.6): `GET /v1/system/nodes/{node_id}/topology`; `None` reads
+    /// the ID from readiness. The table is key/value rows: NODE, INSTANCE-LABEL, PROFILE, the four tags, TAG-STATUS and
+    /// SOURCE.
+    NodeTopology(Option<String>),
+    /// `node resource-policy get [--node <node_id>]` (SEAM-19 §3.10): `GET /v1/system/nodes/{node_id}/resource-policy`;
+    /// `None` reads the ID from readiness. The table is key/value rows: NODE, SOURCE, REVISION, PRESET, STATE-BUDGET
+    /// and STAGING-BUDGET.
+    NodeResourcePolicy(Option<String>),
     /// `system health show` (S6-R12): `GET /v1/system/health`.
     SystemHealthShow,
+    /// `system audit list [--page-size <n>] [--cursor <cursor>]` (S6m-R8): `GET /v1/system/audit` with the query words
+    /// given. The table is POSITION OCCURRED KIND ACTION OUTCOME ACTOR; the next cursor goes to stderr.
+    SystemAuditList {
+        /// `page_size`, decimal digits as given (the server refuses a value outside `1..=500`).
+        page_size: Option<String>,
+        /// `cursor`, the opaque `next_cursor` of an earlier page.
+        cursor: Option<String>,
+    },
+    /// `trust show` (S6-R21): `GET /v1/system/trust`.
+    TrustShow,
+    /// `trust update --file <policy.json> --if-match <generation> --idempotency-key <key>` (S6-R26): `PUT
+    /// /v1/system/trust` of the file's exact bytes under `If-Match: "<generation>"`.
+    TrustUpdate {
+        file: PathBuf,
+        if_match: u64,
+        key: String,
+    },
+    /// `operations list` (S6-R17): `GET /v1/operations`.
+    OperationsList,
+    /// `operations show <op_id>` (S6-R17): `GET /v1/operations/{op_id}`.
+    OperationShow(String),
 }
 
 impl Command {
@@ -167,6 +235,9 @@ impl Command {
             Command::NodeShow(None) => Some(Command::NodeShow(Some(id))),
             Command::NodeRoles(None) => Some(Command::NodeRoles(Some(id))),
             Command::NodeServices(None) => Some(Command::NodeServices(Some(id))),
+            Command::NodeOwnership(None) => Some(Command::NodeOwnership(Some(id))),
+            Command::NodeTopology(None) => Some(Command::NodeTopology(Some(id))),
+            Command::NodeResourcePolicy(None) => Some(Command::NodeResourcePolicy(Some(id))),
             _ => None,
         }
     }
@@ -203,6 +274,181 @@ pub(crate) fn print_body(r: &Remote, body: &[u8], out: &mut impl Write) {
     }
 }
 
+/// The `node ownership list` table (SEAM-26 §3.26 view v1): KIND, RESOURCE, STATE, OWNER (its name, else its id),
+/// GEN (the record generation) and DELEGATIONS (`<delegate>:<rights>`, `(inactive)` appended to an inactive one, `-`
+/// for none); `None` when the body is not the view, and the raw body is printed instead.
+pub(crate) fn ownership_table(body: &[u8]) -> Option<String> {
+    let v: NodeOwnershipView = serde_json::from_slice(body).ok()?;
+    let name = |id: &str| {
+        v.owners
+            .iter()
+            .find(|o| o.owner_id == id)
+            .and_then(|o| o.name.clone())
+            .unwrap_or_else(|| id.to_owned())
+    };
+    let mut rows =
+        vec![["KIND", "RESOURCE", "STATE", "OWNER", "GEN", "DELEGATIONS"].map(str::to_owned)];
+    for r in &v.records {
+        let d: Vec<String> = r
+            .delegations
+            .iter()
+            .map(|d| {
+                let inactive = if d.active { "" } else { "(inactive)" };
+                format!("{}:{}{inactive}", name(&d.delegate_id), d.rights)
+            })
+            .collect();
+        rows.push([
+            r.kind.clone(),
+            r.resource.clone(),
+            r.state.clone(),
+            name(&r.owner_id),
+            r.generation.clone(),
+            if d.is_empty() {
+                "-".to_owned()
+            } else {
+                d.join(",")
+            },
+        ]);
+    }
+    let mut widths = [0_usize; 6];
+    for row in &rows {
+        for (w, c) in widths.iter_mut().zip(row) {
+            *w = (*w).max(c.len());
+        }
+    }
+    let mut s = String::new();
+    for row in &rows {
+        let cells: Vec<String> = row
+            .iter()
+            .zip(widths)
+            .map(|(c, w)| format!("{c:<w$}"))
+            .collect();
+        s.push_str(cells.join("  ").trim_end());
+        s.push('\n');
+    }
+    Some(s)
+}
+
+/// The `node topology show` table (SEAM-11 §3.6 view v1): key/value rows NODE, INSTANCE-LABEL, PROFILE, SITE, RACK,
+/// SERVER, POWER-DOMAIN (`-` for a null tag), TAG-STATUS (the state, then `: ` and the unset fields when it lists any)
+/// and SOURCE; `None` when the body is not the view, and the raw body is printed instead.
+pub(crate) fn topology_table(body: &[u8]) -> Option<String> {
+    let v: NodeTopologyView = serde_json::from_slice(body).ok()?;
+    let tag = |t: &Option<String>| t.clone().unwrap_or_else(|| "-".to_owned());
+    let status = match &v.tag_status.fields {
+        Some(f) if !f.is_empty() => format!("{}: {}", v.tag_status.state, f.join(", ")),
+        _ => v.tag_status.state.clone(),
+    };
+    let rows = [
+        ("NODE", v.node_id.clone()),
+        ("INSTANCE-LABEL", v.instance_label.clone()),
+        ("PROFILE", v.deployment_profile.clone()),
+        ("SITE", tag(&v.tags.site)),
+        ("RACK", tag(&v.tags.rack)),
+        ("SERVER", tag(&v.tags.server)),
+        ("POWER-DOMAIN", tag(&v.tags.power_domain)),
+        ("TAG-STATUS", status),
+        ("SOURCE", v.tag_source.clone()),
+    ];
+    let w = rows.iter().map(|(k, _)| k.len()).max().unwrap_or(0);
+    let mut s = String::new();
+    for (k, val) in rows {
+        s.push_str(format!("{k:<w$}  {val}").trim_end());
+        s.push('\n');
+    }
+    Some(s)
+}
+
+/// The `system audit list` table (S6m-R8, view v1): columns POSITION OCCURRED KIND ACTION OUTCOME ACTOR, one row per
+/// item in the body's order; `-` for null; an unreadable record shows `UNREADABLE` in the KIND column. OUTCOME is the
+/// result, with the code after a colon when there is one; ACTOR is the form, with the principal's ID after a colon
+/// when there is one. Members the view does not know are ignored; `None` when the body is not the view, and the raw
+/// body is printed instead.
+pub(crate) fn audit_table(body: &[u8]) -> Option<String> {
+    let v: AuditListView = serde_json::from_slice(body).ok()?;
+    let dash = |s: Option<String>| s.unwrap_or_else(|| "-".to_owned());
+    let mut rows = vec![[
+        "POSITION".to_owned(),
+        "OCCURRED".to_owned(),
+        "KIND".to_owned(),
+        "ACTION".to_owned(),
+        "OUTCOME".to_owned(),
+        "ACTOR".to_owned(),
+    ]];
+    for item in v.items {
+        rows.push(match item {
+            AuditItemView::Event(e) => [
+                e.position,
+                dash(e.occurred_at),
+                dash(e.kind),
+                e.action.to_string(),
+                match e.outcome.code {
+                    Some(c) => format!("{}:{c}", e.outcome.result),
+                    None => e.outcome.result,
+                },
+                match e.actor.principal_id {
+                    Some(p) => format!("{}:{p}", e.actor.form),
+                    None => e.actor.form,
+                },
+            ],
+            AuditItemView::Unreadable(u) => [
+                u.position,
+                "-".to_owned(),
+                "UNREADABLE".to_owned(),
+                "-".to_owned(),
+                "-".to_owned(),
+                "-".to_owned(),
+            ],
+        });
+    }
+    let mut w = [0usize; 6];
+    for r in &rows {
+        for (wi, c) in w.iter_mut().zip(r) {
+            *wi = (*wi).max(c.chars().count());
+        }
+    }
+    let mut s = String::new();
+    for r in rows {
+        let line: Vec<String> = r.iter().zip(w).map(|(c, wi)| format!("{c:<wi$}")).collect();
+        s.push_str(line.join("  ").trim_end());
+        s.push('\n');
+    }
+    Some(s)
+}
+
+/// The `node resource-policy get` table (SEAM-19 §3.10 view v1): key/value rows NODE, SOURCE, REVISION (`-` while
+/// null), PRESET, STATE-BUDGET and STAGING-BUDGET (declared), ENFORCED-STAGING and ENFORCED-STATE (what the agent
+/// applies, `-` for null = not enforced), the budgets as the exact byte integers the body carries, never a rounded unit. Members the view does not know are ignored; `None` when the body is not the view, and the raw body is
+/// printed instead.
+pub(crate) fn resource_policy_table(body: &[u8]) -> Option<String> {
+    let v: NodeResourcePolicyView = serde_json::from_slice(body).ok()?;
+    let rows = [
+        ("NODE", v.node_id),
+        ("SOURCE", v.source),
+        (
+            "REVISION",
+            v.policy_revision.unwrap_or_else(|| "-".to_owned()),
+        ),
+        ("PRESET", v.preset),
+        ("STATE-BUDGET", v.state_budget_bytes),
+        ("STAGING-BUDGET", v.staging_budget_bytes),
+        ("ENFORCED-STAGING", v.enforced.staging_budget_bytes),
+        (
+            "ENFORCED-STATE",
+            v.enforced
+                .state_budget_bytes
+                .unwrap_or_else(|| "-".to_owned()),
+        ),
+    ];
+    let w = rows.iter().map(|(k, _)| k.len()).max().unwrap_or(0);
+    let mut s = String::new();
+    for (k, val) in rows {
+        s.push_str(format!("{k:<w$}  {val}").trim_end());
+        s.push('\n');
+    }
+    Some(s)
+}
+
 /// An `api get` path (S6-R5): it starts with `/v1/`, has no `..` segment and no fragment, is at most 2048 bytes with
 /// its query, and is visible ASCII only, so it can neither leave `/v1` nor reshape the request line.
 fn api_path(s: &str) -> Result<String, String> {
@@ -232,13 +478,34 @@ pub(crate) fn get_target(c: &Command) -> Option<String> {
         Command::NodeShow(Some(id)) => Some(format!("{NODES_PATH}/{id}")),
         Command::NodeRoles(Some(id)) => Some(roles_path(id)),
         Command::NodeServices(Some(id)) => Some(services_path(id)),
+        Command::NodeOwnership(Some(id)) => Some(resource_ownership_path(id)),
+        Command::NodeTopology(Some(id)) => Some(topology_path(id)),
+        Command::NodeResourcePolicy(Some(id)) => Some(resource_policy_path(id)),
         Command::SystemHealthShow => Some(SYSTEM_HEALTH_PATH.to_owned()),
+        Command::SystemAuditList { page_size, cursor } => {
+            let q: Vec<String> = [(PARAM_PAGE_SIZE, page_size), (PARAM_CURSOR, cursor)]
+                .into_iter()
+                .filter_map(|(k, v)| v.as_ref().map(|v| format!("{k}={v}")))
+                .collect();
+            Some(if q.is_empty() {
+                AUDIT_PATH.to_owned()
+            } else {
+                format!("{AUDIT_PATH}?{}", q.join("&"))
+            })
+        }
+        Command::TrustShow => Some(TRUST_PATH.to_owned()),
+        Command::OperationsList => Some(OPERATIONS_PATH.to_owned()),
+        Command::OperationShow(id) => Some(format!("{OPERATIONS_PATH}/{id}")),
         Command::NodeShow(None)
         | Command::NodeRoles(None)
         | Command::NodeServices(None)
+        | Command::NodeOwnership(None)
+        | Command::NodeTopology(None)
+        | Command::NodeResourcePolicy(None)
         | Command::Upload { .. }
         | Command::UploadShow(_)
-        | Command::UploadDelete(_) => None,
+        | Command::UploadDelete(_)
+        | Command::TrustUpdate { .. } => None,
     }
 }
 
@@ -296,6 +563,13 @@ fn node_id(s: &str) -> Result<String, String> {
         .map_err(|_| format!("{s} is not a node ID (nd_…)"))
 }
 
+/// An operation ID argument (S6-R17): the canonical SEAM-02 `op_…` text only, so it can never reshape the path.
+fn op_id(s: &str) -> Result<String, String> {
+    OperationId::parse_text(s)
+        .map(|_| s.to_owned())
+        .map_err(|_| format!("{s} is not an operation ID (op_…)"))
+}
+
 /// An upload ID argument: the canonical SEAM-02 `pu_…` text only.
 fn upload_id(s: &str) -> Result<String, String> {
     PackageUploadId::parse_text(s)
@@ -310,6 +584,11 @@ fn upload_id(s: &str) -> Result<String, String> {
 pub(crate) fn parse_argv(argv: &[&str]) -> Result<Remote, String> {
     let (mut endpoint, mut ca_file, mut token_file, mut resume) = (None, None, None, None);
     let mut output_flag = None;
+    // S6-R26: `trust update`'s own options
+    let (mut file, mut if_match, mut key) = (None, None, None);
+    let mut node_flag = None;
+    // S6m-R8: `system audit list`'s own options
+    let (mut page_size, mut cursor) = (None, None);
     let mut it = argv.iter();
     let mut words = Vec::new();
     while let Some(&a) = it.next() {
@@ -319,6 +598,12 @@ pub(crate) fn parse_argv(argv: &[&str]) -> Result<Remote, String> {
             "--token-file" => &mut token_file,
             "--resume" => &mut resume,
             "--output" => &mut output_flag,
+            "--file" => &mut file,
+            "--if-match" => &mut if_match,
+            "--idempotency-key" => &mut key,
+            "--node" => &mut node_flag,
+            "--page-size" => &mut page_size,
+            "--cursor" => &mut cursor,
             _ if a.starts_with("--") => return Err(format!("unknown option {a}")),
             _ => {
                 words.push(a);
@@ -333,7 +618,35 @@ pub(crate) fn parse_argv(argv: &[&str]) -> Result<Remote, String> {
             return Err(format!("{a} given twice"));
         }
     }
+    let update = (file, if_match, key);
+    if !matches!(words.as_slice(), ["trust", "update"]) && update != (None, None, None) {
+        return Err(
+            "--file, --if-match and --idempotency-key belong to `trust update` only".to_owned(),
+        );
+    }
     let command = match (words.as_slice(), resume) {
+        (["trust", "update"], None) => {
+            let (Some(file), Some(g), Some(key)) = update else {
+                return Err(
+                    "trust update needs --file, --if-match and --idempotency-key".to_owned(),
+                );
+            };
+            // S6-R26: the If-Match generation is a decimal u64; the key passes the SEAM-20 §3.14 validator
+            let if_match = g
+                .parse::<u64>()
+                .ok()
+                .filter(|_| g.bytes().all(|b| b.is_ascii_digit()))
+                .ok_or_else(|| format!("--if-match {g} is not a decimal generation"))?;
+            nv_stx_mgmt_api::package::idempotency(key).map_err(|_| {
+                "--idempotency-key is not a valid Idempotency-Key (16-128 of [A-Za-z0-9._~-])"
+                    .to_owned()
+            })?;
+            Command::TrustUpdate {
+                file: PathBuf::from(file),
+                if_match,
+                key: key.to_owned(),
+            }
+        }
         (["health", "show"], None) => Command::HealthShow,
         (["node", "footprint"], None) => Command::NodeFootprint,
         (["node", "show"], None) => Command::NodeShow(None),
@@ -342,7 +655,39 @@ pub(crate) fn parse_argv(argv: &[&str]) -> Result<Remote, String> {
         (["node", "roles", id], None) => Command::NodeRoles(Some(node_id(id)?)),
         (["node", "services"], None) => Command::NodeServices(None),
         (["node", "services", id], None) => Command::NodeServices(Some(node_id(id)?)),
+        (["node", "ownership", "list"], None) => {
+            Command::NodeOwnership(node_flag.map(node_id).transpose()?)
+        }
+        (["node", "topology", "show"], None) => {
+            Command::NodeTopology(node_flag.map(node_id).transpose()?)
+        }
+        (["node", "resource-policy", "get"], None) => {
+            Command::NodeResourcePolicy(node_flag.map(node_id).transpose()?)
+        }
         (["system", "health", "show"], None) => Command::SystemHealthShow,
+        (["system", "audit", "list"], None) => Command::SystemAuditList {
+            // the server owns the 1..=500 range (it refuses, never clamps); here only the characters, so neither value
+            // can reshape the query
+            page_size: page_size
+                .map(|n| {
+                    (n.len() <= 10 && n.bytes().all(|b| b.is_ascii_digit()))
+                        .then(|| n.to_owned())
+                        .ok_or_else(|| format!("--page-size {n} is not a decimal"))
+                })
+                .transpose()?,
+            cursor: cursor
+                .map(|c| {
+                    (c.len() <= 256
+                        && c.bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
+                    .then(|| c.to_owned())
+                    .ok_or_else(|| "--cursor is not a cursor this command printed".to_owned())
+                })
+                .transpose()?,
+        },
+        (["trust", "show"], None) => Command::TrustShow,
+        (["operations", "list"], None) => Command::OperationsList,
+        (["operations", "show", id], None) => Command::OperationShow(op_id(id)?),
         (["plugins", "upload", file], resume) => Command::Upload {
             file: PathBuf::from(file),
             resume: resume.map(upload_id).transpose()?,
@@ -357,12 +702,32 @@ pub(crate) fn parse_argv(argv: &[&str]) -> Result<Remote, String> {
         _ => {
             return Err(
                 "the commands are `health show`, `capabilities show`, `readiness show`, `api get <path>`, \
-                 `node footprint`, `node show|roles|services [<node_id>]`, `system health show`, `plugins upload <file.nvx> [--resume <upload_id>]`, \
+                 `node footprint`, `node show|roles|services [<node_id>]`, `node ownership list [--node <node_id>]`, \
+                 `node topology show [--node <node_id>]`, `node resource-policy get [--node <node_id>]`, \
+                 `system health show`, `system audit list [--page-size <n>] [--cursor <cursor>]`, `trust show`, `operations list`, `operations show <op_id>`, \
+                 `plugins upload <file.nvx> [--resume <upload_id>]`, \
                  `plugins uploads show|delete <upload_id>` and `console bindings show <binding_id>`"
                     .to_owned(),
             );
         }
     };
+    if (page_size.is_some() || cursor.is_some())
+        && !matches!(command, Command::SystemAuditList { .. })
+    {
+        return Err("--page-size and --cursor belong to `system audit list` only".to_owned());
+    }
+    if node_flag.is_some()
+        && !matches!(
+            command,
+            Command::NodeOwnership(_) | Command::NodeTopology(_) | Command::NodeResourcePolicy(_)
+        )
+    {
+        return Err(
+            "--node belongs to `node ownership list`, `node topology show` and \
+                    `node resource-policy get` only"
+                .to_owned(),
+        );
+    }
     let output = output_flag.map(output).transpose()?.unwrap_or_default();
     let endpoint = endpoint.ok_or("--endpoint is required")?;
     let (host, port) = parse_endpoint(endpoint)
@@ -621,7 +986,12 @@ pub(crate) fn run(r: &Remote, out: &mut impl Write, err: &mut impl Write) -> u8 
     };
     // S6-R8, S6-R12: a node verb without an ID takes this node's ID from /v1/readiness first, on the same session
     let command = match &r.command {
-        Command::NodeShow(None) | Command::NodeRoles(None) | Command::NodeServices(None) => {
+        Command::NodeShow(None)
+        | Command::NodeRoles(None)
+        | Command::NodeServices(None)
+        | Command::NodeOwnership(None)
+        | Command::NodeTopology(None)
+        | Command::NodeResourcePolicy(None) => {
             match readiness_node(r, pin, &host, token.as_deref(), out, err) {
                 Ok(id) => match r.command.on_node(id) {
                     Some(c) => c,
@@ -632,7 +1002,26 @@ pub(crate) fn run(r: &Remote, out: &mut impl Write, err: &mut impl Write) -> u8 
         }
         c => c.clone(),
     };
+    // S6-R26: the body sent after the head; the policy file's exact bytes for `trust update`, else nothing
+    let mut payload = Vec::new();
     let (built, mutation) = match &command {
+        Command::TrustUpdate {
+            file,
+            if_match,
+            key,
+        } => {
+            payload = match std::fs::read(file) {
+                Ok(b) => b,
+                Err(e) => {
+                    let _ = writeln!(err, "nv-stxctl: cannot read {}: {e}", file.display());
+                    return EXIT_USAGE;
+                }
+            };
+            (
+                client.trust_update_head(*if_match, key, payload.len()),
+                true,
+            )
+        }
         Command::UploadShow(id) => (client.session(id), false),
         Command::UploadDelete(id) => (client.delete(id), true),
         Command::Upload { file, resume } => {
@@ -653,10 +1042,33 @@ pub(crate) fn run(r: &Remote, out: &mut impl Write, err: &mut impl Write) -> u8 
             return EXIT_USAGE;
         }
     };
-    match exchange(r, pin, &[req.as_bytes()]) {
+    match exchange(r, pin, &[req.as_bytes(), &payload]) {
         Ok((status, body)) => {
             print_identity(r, pin, err);
-            print_body(r, &body, out);
+            let table = (r.output == Output::Table && (200..300).contains(&status))
+                .then(|| match command {
+                    Command::NodeOwnership(_) => ownership_table(&body),
+                    Command::NodeTopology(_) => topology_table(&body),
+                    Command::NodeResourcePolicy(_) => resource_policy_table(&body),
+                    Command::SystemAuditList { .. } => audit_table(&body),
+                    _ => None,
+                })
+                .flatten();
+            // S6m-R8: the next page's cursor goes to stderr, so stdout stays the table or the body
+            if matches!(command, Command::SystemAuditList { .. })
+                && (200..300).contains(&status)
+                && let Some(c) = serde_json::from_slice::<AuditListView>(&body)
+                    .ok()
+                    .and_then(|v| v.next_cursor)
+            {
+                let _ = writeln!(err, "next cursor: {c}");
+            }
+            match table {
+                Some(t) => {
+                    let _ = out.write_all(t.as_bytes());
+                }
+                None => print_body(r, &body, out),
+            }
             if (200..300).contains(&status) {
                 0
             } else {

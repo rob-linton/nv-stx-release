@@ -431,12 +431,47 @@ impl Flat {
                     f.s(&format!("{p}alg_credential"), &x.alg_credential);
                     f.s(&format!("{p}alg_desired_state"), &x.alg_desired_state);
                 }
+                Some(Details::ConDelegationUpdated(x)) => {
+                    let p = f.m("details.con_delegation_updated");
+                    f.b(&format!("{p}binding_id"), &x.binding_id);
+                    f.u(&format!("{p}binding_generation"), x.binding_generation);
+                    f.u(&format!("{p}from_revision"), x.from_revision);
+                    f.u(&format!("{p}to_revision"), x.to_revision);
+                    f.b(&format!("{p}approval_groups"), &x.approval_groups);
+                    f.b(&format!("{p}effective_groups"), &x.effective_groups);
+                }
                 Some(Details::ConBindingRemoved(x)) => {
                     let p = f.m("details.con_binding_removed");
                     f.b(&format!("{p}binding_id"), &x.binding_id);
                     f.b(&format!("{p}claim_id"), &x.claim_id);
                     f.u(&format!("{p}binding_generation"), x.binding_generation);
                     f.u(&format!("{p}cause"), u64::from(x.cause));
+                }
+                Some(Details::MgtTrustUpdated(x)) => {
+                    let p = f.m("details.mgt_trust_updated");
+                    if let Some(c) = &x.common {
+                        f.common(&format!("{p}common"), c);
+                    }
+                    f.u(&format!("{p}from_generation"), x.from_generation);
+                    f.u(&format!("{p}to_generation"), x.to_generation);
+                    f.s(&format!("{p}policy_sha256"), &x.policy_sha256);
+                    f.s(&format!("{p}policy_class"), &x.policy_class);
+                }
+                Some(Details::MgtTrustReprovisioned(x)) => {
+                    let p = f.m("details.mgt_trust_reprovisioned");
+                    if let Some(c) = &x.common {
+                        f.common(&format!("{p}common"), c);
+                    }
+                    if let Some(g) = x.from_generation {
+                        f.u(&format!("{p}from_generation"), g);
+                    }
+                    f.u(&format!("{p}to_generation"), x.to_generation);
+                    f.s(&format!("{p}policy_sha256"), &x.policy_sha256);
+                    f.s(&format!("{p}policy_class"), &x.policy_class);
+                    f.u(
+                        &format!("{p}unreadable_skipped"),
+                        u64::from(x.unreadable_skipped),
+                    );
                 }
                 Some(Details::TelAuditReserveTierChanged(x)) => {
                     let p = f.m("details.tel_audit_reserve_tier_changed");

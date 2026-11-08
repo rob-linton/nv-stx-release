@@ -290,10 +290,13 @@ message AuditDetails {
     MgtLocalOnlyRefused mgt_local_only_refused = 458755;              // 0x00070003, SEAM-17
     MgtLoginRefused mgt_session_login_failed = 458758;                // 0x00070006, SEAM-14 (held here)
     MgtLoginRefused mgt_session_login_throttled = 458759;             // 0x00070007, SEAM-14 (held here)
+    MgtTrustUpdated mgt_trust_updated = 458760;                       // 0x00070008, SEAM-17
+    MgtTrustReprovisioned mgt_trust_reprovisioned = 458761;           // 0x00070009, SEAM-17
     IoObjectPublished io_object_published = 131073;                   // 0x00020001, SEAM-05 (0.15)
     ConBindingRequested con_binding_requested = 720897;               // 0x000B0001, SEAM-23
     ConBindingActivated con_binding_activated = 720898;               // 0x000B0002, SEAM-23
     ConBindingRemoved con_binding_removed = 720899;                   // 0x000B0003, SEAM-23
+    ConDelegationUpdated con_delegation_updated = 720900;             // 0x000B0004, SEAM-23
     TelAuditReserveTierChanged tel_audit_reserve_tier_changed = 786433; // 0x000C0001, SEAM-18
     RpcRequestRejected rpc_request_rejected = 983041;                 // 0x000F0001, SEAM-08 (0.15)
   }
@@ -322,6 +325,25 @@ message MgtClaimRenewed {
   MgtCommon common = 1;                         // required
   bytes claim_id = 2;                           // 16 B
   uint64 secret_generation = 3;                 // >= 1; the secret itself is never recorded
+}
+
+// mgt.trust.updated (S1.6 S6-R25): the node's package trust policy replaced; never key bytes.
+message MgtTrustUpdated {
+  MgtCommon common = 1;                         // required
+  uint64 from_generation = 2;                   // >= 1, the replaced policy's generation
+  uint64 to_generation = 3;                     // > from_generation
+  string policy_sha256 = 4;                     // 64 lowercase hex: SHA-256 of the new policy's exact JSON bytes
+  string policy_class = 5;                      // "production", "pre-release" or "fixture"
+}
+
+// mgt.trust.reprovisioned (S1.6 S6-R27, C4): node-root replaced the trust policy over agent.admin.local; never key bytes.
+message MgtTrustReprovisioned {
+  MgtCommon common = 1;                         // required
+  optional uint64 from_generation = 2;          // >= 1 when present: the highest readable 0x8011 generation
+  uint64 to_generation = 3;                     // >= 1, > from_generation when present
+  string policy_sha256 = 4;                     // 64 lowercase hex: SHA-256 of the new policy's exact JSON bytes
+  string policy_class = 5;                      // "production", "pre-release" or "fixture"
+  uint32 unreadable_skipped = 6;                // 0x8011 records whose generation could not be read
 }
 
 enum LocalOnlyTransport {
@@ -396,6 +418,18 @@ message ConBindingRemoved {
   bytes claim_id = 2;                           // 16 B, the failed 0x8023 claim_id (nc)
   uint64 binding_generation = 3;                // >= 1 (0x8021 key 6)
   uint32 cause = 4;                             // 1-8, the 0x8023 key 11 claim-cause code
+}
+
+// con.delegation.updated: the card applied a console's con.delegation.update, journalling 0x8021 keys 11 and 13 in the
+// same batch (SEAM-23 §3.13; nv-stx3's ruling R-C3-8). Never key material.
+message ConDelegationUpdated {
+  bytes binding_id = 1;                         // 16 B, the 0x8021 binding_id (cb)
+  uint64 binding_generation = 2;                // >= 1 (0x8021 key 6)
+  uint64 from_revision = 3;                     // >= 1, key 13 before
+  uint64 to_revision = 4;                       // from_revision + 1, key 13 after
+  bytes approval_groups = 5;                    // 1-8 B, the console's approval set, one byte per SEAM-23 §3.5.3 code,
+                                                // strictly ascending
+  bytes effective_groups = 6;                   // 0-8 B, approval ∩ the key-12 ceiling, strictly ascending (key 11)
 }
 
 // --- SEAM-18 members ---

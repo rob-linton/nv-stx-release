@@ -54,9 +54,9 @@ use nv_stx_metadata::authority::{
 };
 use nv_stx_metadata::records::policy_state::{BucketRecord, BucketState, Versioning};
 use nv_stx_metadata::records::publication::{
-    EntryKind, HeadSummary, ManifestRootRef, MarkerOutcome, ObjectHead, ObjectVersion,
-    ObjectVersionOrder, PublicVersionKind, PublicationMarker, ReleaseStateCode, Representation,
-    VersionReleaseRow,
+    EntryKind, HeadSummary, ManifestRootRef, MarkerOutcome, MetadataEntry, ObjectHead,
+    ObjectVersion, ObjectVersionOrder, PublicVersionKind, PublicationMarker, ReleaseStateCode,
+    Representation, VersionReleaseRow,
 };
 use nv_stx_metadata::records::record_directory::{
     ManifestPageBody, Placement, ProtectionState, RecordDirectoryEntry, RecordRepresentation,
@@ -68,7 +68,7 @@ use nv_stx_types::id::{AuditEventId, CommitId, InternalGenerationId, ManifestId,
 use nv_stx_types::name::ObjectKey;
 
 use super::digest::{PIPELINE_DIGEST_ALG, pipeline_digest};
-use super::engine::{MAX_INLINE_RECORDS, PutCondition, PutRequest};
+use super::engine::{MAX_INLINE_RECORDS, PutCondition, PutMetadata, PutRequest};
 use super::gc_handoff::{self, Handoff};
 use super::put::{InlineBody, PermitVerdict, RAW};
 use super::write::LostAt;
@@ -501,6 +501,7 @@ fn build_over(
         // (PutReady::verdict, which copies PutReady::sha256 after the permit matched); never the permit's or a
         // client's checksum, which PublishRequest cannot carry
         payload_sha256: req.verdict.digest().to_vec(),
+        metadata: &req.put.metadata,
     };
     version_rows(&facts, body, head_sequence(current)?)
 }
@@ -550,6 +551,9 @@ pub(crate) struct VersionFacts<'a> {
     pub(crate) placement_generation: u64,
     /// R19 field 21: 32 bytes, or empty for "no whole-object digest".
     pub(crate) payload_sha256: Vec<u8>,
+    /// Fields 10 and 12: the PUT's `Content-Type` and user metadata (empty for none, and for a multipart assembly,
+    /// whose upload stores none yet).
+    pub(crate) metadata: &'a PutMetadata,
 }
 
 /// The manifest of one staged candidate: its one inline root page (OD-IO-03 (a)) and one RecordDirectory entry per
@@ -877,6 +881,18 @@ pub(crate) fn version_rows(
         binding_set_generation: 0,
         owner_principal: f.ctx.principal().principal.as_bytes().to_vec(),
         payload_sha256: f.payload_sha256.clone(),
+        // SEAM-07 INV-S3-36: fields 10 and 12 as the PUT carried them (user metadata ≤ 2 KiB); encode_body applies the
+        // read plan's rule (SEAM-03 R3) again, so a version ResolveRead would refuse is never written
+        content_type: f.metadata.content_type.clone(),
+        user_metadata: f
+            .metadata
+            .user_metadata
+            .iter()
+            .map(|(name, value)| MetadataEntry {
+                name: name.clone(),
+                value: value.clone(),
+            })
+            .collect(),
         inline_payload,
         // SEAM-03 INV-MD-38: R5, field 64 absent (no versioning or lock provider bound); never filler
         provider_attachment: Vec::new(),

@@ -28,7 +28,8 @@
 //! The task waits only on cancel-safe futures (the reader channel, the command queue, a tick interval and the stop
 //! future) and runs each step to completion, so no machine action is ever cut short. Frame bodies travel in
 //! [`Zeroizing`] buffers (a `CredentialAnswer` holds the scoped signing key, SEAM-08 INV-RPC-19); the session's own
-//! frame buffer is wiped after every frame. Nothing here logs a body.
+//! frame buffer is wiped after every frame. The one exception is a PUT window the lb posts ([`EventBody::payload`]):
+//! object bytes, not wiped per frame (lane nv-stx's ruling). Nothing here logs a body.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -225,7 +226,7 @@ enum Command {
     /// (pilot, goal 1) One EVENT of the lb's on an exec stream it opened; with `end` the lb's half closes on it.
     Event {
         stream: u64,
-        body: Zeroizing<Vec<u8>>,
+        body: EventBody,
         end: bool,
         reply: oneshot::Sender<Result<(), EventError>>,
     },
@@ -235,6 +236,49 @@ enum Command {
         stream: u64,
         body: Zeroizing<Vec<u8>>,
     },
+}
+
+/// One EVENT body of the lb's, in a class its caller picks by type, never inferred from the bytes (SEAM-08
+/// INV-RPC-19, lane nv-stx's ruling). Cloning shares one allocation: a resend after `NoCredit` copies nothing, and a
+/// secret body is wiped exactly once, when its last handle drops.
+#[derive(Clone)]
+pub(crate) struct EventBody(Class);
+
+#[derive(Clone)]
+enum Class {
+    /// Every envelope, grant, permit, CANCEL and control event: wiped when the last handle drops.
+    Secret(Arc<Zeroizing<Vec<u8>>>),
+    /// A PUT window's encoded `WindowPosted` only: a plain allocation, freed when the last handle drops, never pooled
+    /// or reused for another stream, request or namespace, and not wiped per frame.
+    Payload(Arc<Vec<u8>>),
+}
+
+impl EventBody {
+    /// A PUT window's encoded `WindowPosted`: object payload bytes only, never an envelope, a permit, a grant or any
+    /// other control event (those come through `From<Zeroizing<Vec<u8>>>`, which is always secret). Called only by
+    /// `PutStream::post`.
+    pub(crate) fn payload(window_event: Vec<u8>) -> EventBody {
+        EventBody(Class::Payload(Arc::new(window_event)))
+    }
+
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        match &self.0 {
+            Class::Secret(b) => b.as_slice(),
+            Class::Payload(b) => b.as_slice(),
+        }
+    }
+
+    /// The payload class: the frame's packet is a plain allocation too.
+    pub(crate) fn is_payload(&self) -> bool {
+        matches!(self.0, Class::Payload(_))
+    }
+}
+
+impl From<Zeroizing<Vec<u8>>> for EventBody {
+    /// Always the secret class: a caller that hands over a wiping buffer gets a wiped frame.
+    fn from(body: Zeroizing<Vec<u8>>) -> EventBody {
+        EventBody(Class::Secret(Arc::new(body)))
+    }
 }
 
 /// An EVENT queued by [`Stream::queue_event`], not yet confirmed by the session task.
@@ -454,7 +498,7 @@ impl Stream {
     /// [`EventError`]; `NoCredit` sends nothing and may be retried once storage returns a credit.
     pub(crate) async fn send_event(
         &self,
-        body: Zeroizing<Vec<u8>>,
+        body: impl Into<EventBody>,
         end: bool,
     ) -> Result<(), EventError> {
         self.queue_event(body, end).await?.sent().await
@@ -468,14 +512,14 @@ impl Stream {
     /// [`EventError::Lost`] when the session ended; every other refusal comes from [`EventSent::sent`].
     pub(crate) async fn queue_event(
         &self,
-        body: Zeroizing<Vec<u8>>,
+        body: impl Into<EventBody>,
         end: bool,
     ) -> Result<EventSent, EventError> {
         let (reply, answer) = oneshot::channel();
         self.commands
             .send(Command::Event {
                 stream: self.id,
-                body,
+                body: body.into(),
                 end,
                 reply,
             })
@@ -491,6 +535,17 @@ impl Stream {
     /// it is. Never blocks: the work runs on its own task (callable from `Drop`); outside a runtime it sends the CANCEL
     /// only, best effort.
     pub(crate) fn abandon(&mut self, cancel: Zeroizing<Vec<u8>>) {
+        self.abandon_then(cancel, || {});
+    }
+
+    /// [`Self::abandon`], then `on_end` once the drain reaches the frame that ends storage's half: storage sends nothing
+    /// on this stream after it (operator q44 R-E: a relay GET's slots go back to the pool there). If that frame never
+    /// comes (the session ends, or no runtime runs the drain), `on_end` is dropped uncalled.
+    pub(crate) fn abandon_then(
+        &mut self,
+        cancel: Zeroizing<Vec<u8>>,
+        on_end: impl FnOnce() + Send + 'static,
+    ) {
         let stream = self.id;
         let commands = self.commands.clone();
         let owed = core::mem::take(&mut self.owed);
@@ -529,7 +584,10 @@ impl Stream {
                     }
                     Inbound::Event { end: true, .. }
                     | Inbound::Response { end: true, .. }
-                    | Inbound::Cancel { end: true, .. } => return,
+                    | Inbound::Cancel { end: true, .. } => {
+                        on_end();
+                        return;
+                    }
                     Inbound::Response { .. } | Inbound::Cancel { .. } => {}
                 }
             }
@@ -752,9 +810,10 @@ async fn cancel(conn: &mut Conn, stream: u64, body: &[u8]) -> Result<(), Session
 async fn event(
     conn: &mut Conn,
     stream: u64,
-    body: &[u8],
+    event_body: &EventBody,
     end: bool,
 ) -> Result<Result<(), EventError>, SessionError> {
+    let body = event_body.as_slice();
     let limits = conn.session.decode_limits();
     // SEAM-08 INV-RPC-28: an EVENT is held to 64 KiB whatever the session agreed (§3.3)
     let Some(len) = u32::try_from(body.len())
@@ -773,7 +832,7 @@ async fn event(
     let flags = if end { END_STREAM } else { 0 };
     let header = FrameHeader::new(FrameType::Event, flags, stream, len, limits)
         .map_err(|_| SessionError::Local("an EVENT header the session's limits refuse"))?;
-    conn.send_frame(&header, body).await?;
+    conn.send_event_frame(&header, event_body).await?;
     if end {
         conn.session
             .local_end(stream)

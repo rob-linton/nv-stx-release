@@ -137,4 +137,5 @@ pub(crate) static FAMILIES: &[Family] = &[
     f!(Domain::Deployment, 0x06, "LeaseOwnerIndex", Plain, false, [("owner_kind", U8), ("tenant_id", Id), ("namespace_id", Id), ("lease_id", Id)]),
     f!(Domain::Deployment, 0x07, "BrokerInstance", Plain, false, [("instance_id", Id)]),
     f!(Domain::Deployment, 0x08, "SchemaRegistry", Plain, false, [("schema_id", U16), ("version", U16)]),
+    f!(Domain::Namespace, 0xE7, "ObjectGroup", ObjectGroup, false, [("bucket_id", Id), ("key", Esc), ("family", U8)]),
 ];

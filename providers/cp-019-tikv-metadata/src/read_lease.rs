@@ -57,6 +57,11 @@ pub const WRITER_WAIT: Duration = Duration::from_millis(2_300);
 pub const MAX_HOLDERS: usize = 16;
 /// An entry is read again from TiKV after this age even while it is renewed (bounds the age of its timestamp).
 pub const ENTRY_MAX_AGE: Duration = Duration::from_secs(60);
+/// The keeper renews an entry used (populated or served) within this window, so one revisited less often than the TTL
+/// stays cached. An entry idle longer lapses at its TTL. Before this window, only an entry hit since its last check was
+/// renewed. At x86 64 KiB GET c1 (1,024 objects at ~375 GET/s, a revisit every ~2.7 s) that held the hit rate at 59 %,
+/// and each miss paid a TSO and a TiKV read (S6.18, booking #32).
+pub const IDLE_RENEW: Duration = Duration::from_secs(10);
 /// The bytes all entries of one process may take (keys and values).
 pub const CACHE_BUDGET_BYTES: usize = 64 << 20;
 /// The keeper's tick (populates, renewals, releases).
@@ -367,7 +372,8 @@ struct Entry {
     rows: Vec<(Vec<u8>, u64)>,
     valid_until: Instant,
     born: Instant,
-    hit: bool,
+    /// the last time a GET used the entry (its populate or a lookup); the keeper renews it within [`IDLE_RENEW`] of this
+    used: Instant,
     bytes: usize,
 }
 
@@ -545,6 +551,8 @@ struct Stats {
 pub struct ReadLeases {
     node: [u8; 16],
     ttl: Duration,
+    /// [`IDLE_RENEW`] (a test may shorten it)
+    idle: Duration,
     cache: Mutex<Cache>,
     queue: Mutex<Queue>,
     compact: Mutex<Compact>,
@@ -594,9 +602,14 @@ impl ReadLeases {
     }
 
     pub(crate) fn with_node(node: [u8; 16], ttl: Duration) -> Self {
+        Self::with_windows(node, ttl, IDLE_RENEW)
+    }
+
+    pub(crate) fn with_windows(node: [u8; 16], ttl: Duration, idle: Duration) -> Self {
         Self {
             node,
             ttl,
+            idle,
             cache: Mutex::new(Cache::default()),
             queue: Mutex::new(Queue::default()),
             compact: Mutex::new(Compact::default()),
@@ -711,7 +724,7 @@ impl ReadLeases {
             self.note(Stat::MissLapsed);
             return None;
         }
-        e.hit = true;
+        e.used = now;
         self.note(Stat::Hit);
         Some(Arc::clone(&e.values))
     }
@@ -858,7 +871,8 @@ impl ReadLeases {
                 rows: held,
                 valid_until: t0 + self.ttl,
                 born: t0,
-                hit: false,
+                // the populating GET used it
+                used: t0,
                 bytes,
             },
         );
@@ -881,7 +895,9 @@ impl ReadLeases {
         }
     }
 
-    /// Entries used since their last check and within half a TTL of expiry, and the `(row, token)` pairs they need.
+    /// Entries used within the idle window and within half a TTL of expiry, and the `(row, token)` pairs they need. A
+    /// renewal is only a check that each row still lists this node's token: a writer's revocation removes the token,
+    /// so the check finds it lost and the entry goes (`renewed`), however recently it was used.
     fn due(&self, now: Instant) -> (Vec<Vec<u8>>, Vec<RowToken>) {
         let Ok(c) = self.cache.lock() else {
             return (Vec::new(), Vec::new());
@@ -889,7 +905,10 @@ impl ReadLeases {
         let due: Vec<(&Vec<u8>, &Entry)> = c
             .entries
             .iter()
-            .filter(|(_, e)| e.hit && e.valid_until.saturating_duration_since(now) <= self.ttl / 2)
+            .filter(|(_, e)| {
+                now.saturating_duration_since(e.used) <= self.idle
+                    && e.valid_until.saturating_duration_since(now) <= self.ttl / 2
+            })
             .collect();
         let mut pairs: Vec<(Vec<u8>, u64)> = due
             .iter()
@@ -911,7 +930,6 @@ impl ReadLeases {
         for k in due {
             if let Some(e) = c.entries.get_mut(k) {
                 e.valid_until = t1 + self.ttl;
-                e.hit = false;
             }
         }
     }
@@ -1022,11 +1040,16 @@ async fn edit_rows(
     rows: Vec<Vec<u8>>,
     edit: impl Fn(&[u8], &mut Vec<Holder>),
 ) -> Result<(), MdError> {
+    // SEAM-03 INV-MD-21: inside the broker lease's active set before the start timestamp (§3.14)
+    let active = authority.gc_enter()?;
     let mut txn = authority
         .client()
         .begin_with_options(optimistic())
         .await
         .map_err(|e| map_client_error(&e, None))?;
+    if let Some(a) = &active {
+        a.started(txn.start_timestamp().version());
+    }
     let got: Vec<(Vec<u8>, Vec<u8>)> = match txn.batch_get(rows).await {
         Ok(it) => it
             .map(|tikv_client::KvPair(k, v)| (Vec::<u8>::from(k), v))
@@ -1234,12 +1257,17 @@ impl TikvAuthority {
         let mine = leases.tokens(&all_rows);
         let me = leases.node();
         let t0 = Instant::now();
+        // SEAM-03 INV-MD-21: inside the broker lease's active set before the start timestamp (§3.14)
+        let active = self.gc_enter()?;
         let mut txn = self
             .client()
             .begin_with_options(optimistic())
             .await
             .map_err(|e| map_client_error(&e, None))?;
         let ts = txn.start_timestamp().version();
+        if let Some(a) = &active {
+            a.started(ts);
+        }
         let mut keys: Vec<Vec<u8>> = items
             .iter()
             .flat_map(|(p, _)| p.reads.iter().map(|(k, _)| k.clone()))
@@ -1384,7 +1412,8 @@ impl TikvAuthority {
         Ok(cached)
     }
 
-    /// Renews the used entries near expiry; returns how many were due and how many `(row, token)` pairs were lost.
+    /// Renews the entries used within the idle window and near expiry; returns how many were due and how many
+    /// `(row, token)` pairs were lost.
     async fn renew(&self, leases: &ReadLeases) -> Result<(usize, usize), MdError> {
         let (due, pairs) = leases.due(Instant::now());
         if due.is_empty() {
@@ -1392,11 +1421,7 @@ impl TikvAuthority {
         }
         // before the timestamp: a writer that commits after it reads the row and waits from its own later commit
         let t1 = Instant::now();
-        let ts = self
-            .client()
-            .current_timestamp()
-            .await
-            .map_err(|e| map_client_error(&e, None))?;
+        let (ts, _active) = self.gc_tso().await?;
         let mut snap = self.client().snapshot(ts, read_only());
         let mut want: Vec<Vec<u8>> = pairs.iter().map(|(r, _)| r.clone()).collect();
         want.dedup();

@@ -10,7 +10,7 @@
 //! the build-directory lock before it runs test binaries, so the nested build does not wait on the outer one; the build
 //! is bounded by [`BUILD_TIMEOUT`] and a timeout or failure PANICS (never a skip).
 //!
-//! The operator path to the pin: `serve` writes its `console.api` leaf as DER to `<state-dir>/console-tls.der`, and
+//! The operator path to the pin: `serve` writes its TLS anchor as DER to `<state-dir>/console-tls.der`, and
 //! `nv-stx-console pin` prints its SHA-256; the tests hash that file themselves and check `pin` against it.
 #![allow(
     clippy::unwrap_used,
@@ -40,6 +40,62 @@ const SERVE_TIMEOUT: Duration = Duration::from_secs(30);
 const ADMIN: &str = "console-admin";
 /// The name cards reach the console by (`serve --name`): an IP literal, so the card's IP-SAN path is the one proven.
 const NAME: &str = "127.0.0.1";
+/// How many ports a console start tries when `serve` finds the one picked taken.
+const PORT_ATTEMPTS: usize = 8;
+
+/// Whether process `pid` holds the socket listening on `127.0.0.1:port`: the inode of the `/proc/net/tcp` row in
+/// state `0A` (LISTEN; the address in host byte order, the port in hex) is one of `/proc/<pid>/fd`'s sockets.
+fn listens_on(pid: u32, port: u16) -> bool {
+    let local = format!("0100007F:{port:04X}");
+    let Ok(tcp) = std::fs::read_to_string("/proc/net/tcp") else {
+        return false;
+    };
+    let sockets: Vec<String> = tcp
+        .lines()
+        .skip(1)
+        .filter_map(|row| {
+            let f: Vec<&str> = row.split_whitespace().collect();
+            (f.get(1) == Some(&local.as_str()) && f.get(3) == Some(&"0A"))
+                .then(|| f.get(9).map(|inode| format!("socket:[{inode}]")))
+                .flatten()
+        })
+        .collect();
+    let Ok(fds) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
+        return false;
+    };
+    fds.flatten().any(|fd| {
+        std::fs::read_link(fd.path())
+            .is_ok_and(|target| sockets.iter().any(|s| target.as_os_str() == s.as_str()))
+    })
+}
+
+/// A port for `serve --listen`: below the kernel's ephemeral range (`ip_local_port_range`), so no `:0` bind or
+/// outgoing connection of a concurrent test (in this binary, another one or another lane on the builder) is ever
+/// handed it by the kernel, random within `[10000, low)`, and free when probed. It is not a reservation: the
+/// console takes neither a listening socket nor `:0`, so [`RealConsole::start`] moves to another port when `serve`
+/// still finds this one taken. With no room below the range, the kernel's choice.
+fn pick_port() -> u16 {
+    use std::hash::{BuildHasher, Hasher};
+    let low = std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range")
+        .ok()
+        .and_then(|s| s.split_whitespace().next()?.parse::<u16>().ok())
+        .unwrap_or(32768);
+    let span = low.saturating_sub(10_000);
+    for _ in 0..100 {
+        let port = if span < 1_000 {
+            0
+        } else {
+            // a fresh RandomState per call: a new random key, so each call (and each process) draws its own port
+            let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+            h.write_u32(std::process::id());
+            10_000 + u16::try_from(h.finish() % u64::from(span)).unwrap()
+        };
+        if let Ok(l) = std::net::TcpListener::bind(("127.0.0.1", port)) {
+            return l.local_addr().unwrap().port();
+        }
+    }
+    panic!("no free port below {low} in 100 draws");
+}
 
 /// The `nv-stx-console` executable, built once per test binary.
 fn console_bin() -> &'static Path {
@@ -188,22 +244,24 @@ impl RealConsole {
             String::from_utf8_lossy(&o.stderr)
         );
         // the console reports neither its bound port nor accepts :0 usefully (its origin carries the --listen port),
-        // so a free port is picked here
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
-        let child = Self::spawn_serve(&dir, port);
-        let mut c = Self {
+        // so a port is picked here; one another process took before serve bound it is replaced by another
+        let (port, child) = (0..PORT_ATTEMPTS)
+            .find_map(|_| {
+                let port = pick_port();
+                Self::serve_on(&dir, port).map(|child| (port, child))
+            })
+            .unwrap_or_else(|| {
+                panic!(
+                    "console serve found {PORT_ATTEMPTS} ports taken: {}",
+                    Self::log_of(&dir)
+                )
+            });
+        Self {
             child,
             dir,
             port,
-            cert_der: Vec::new(),
-        };
-        c.wait_serving();
-        c.cert_der = std::fs::read(state.join("console-tls.der")).unwrap();
-        c
+            cert_der: std::fs::read(state.join("console-tls.der")).unwrap(),
+        }
     }
 
     /// `serve --listen 127.0.0.1:<port> --name 127.0.0.1` over `<dir>/state`, its output appended to `serve.log`.
@@ -238,8 +296,21 @@ impl RealConsole {
 
     /// Starts `serve` again over the same state directory and port, after [`Self::stop`].
     fn serve_again(&mut self) {
-        self.child = Self::spawn_serve(&self.dir, self.port);
-        self.wait_serving();
+        // the card knows the console by this port: while another process holds it, wait for it rather than move
+        let deadline = Instant::now() + SERVE_TIMEOUT;
+        loop {
+            if let Some(child) = Self::serve_on(&self.dir, self.port) {
+                self.child = child;
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "port {} still taken after {SERVE_TIMEOUT:?}: {}",
+                self.port,
+                self.log()
+            );
+            std::thread::sleep(Duration::from_millis(200));
+        }
     }
 
     /// `nv-stx-console pin --state-dir <dir>`: the `ca_sha256` the operator registers a card with.
@@ -257,36 +328,52 @@ impl RealConsole {
             .to_owned()
     }
 
-    /// Waits until `serve` has written its certificate and answers on its port.
-    fn wait_serving(&mut self) {
+    /// Starts `serve` on `port` and waits until it has written its certificate and answers there: `None` when it
+    /// exited because the port was taken (its `console.api bind …: address in use`, in the log written since this
+    /// start). Any other exit panics.
+    fn serve_on(dir: &Path, port: u16) -> Option<Child> {
+        let from = Self::log_of(dir).len();
+        let mut child = Self::spawn_serve(dir, port);
         let deadline = Instant::now() + SERVE_TIMEOUT;
-        let cert = self.dir.join("state").join("console-tls.der");
-        let port = self.port;
+        let cert = dir.join("state").join("console-tls.der");
         loop {
-            if let Some(st) = self.child.try_wait().unwrap() {
-                panic!("console serve exited ({st}): {}", self.log());
+            if let Some(st) = child.try_wait().unwrap() {
+                let log = Self::log_of(dir);
+                if log
+                    .get(from..)
+                    .is_some_and(|l| l.contains("address in use"))
+                {
+                    return None;
+                }
+                panic!("console serve exited ({st}): {log}");
             }
-            if cert.is_file() && std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
-                break;
+            // never "something answers on the port": another process listening there answers too, before serve has
+            // even reached its bind (a restart's certificate already exists)
+            if cert.is_file() && listens_on(child.id(), port) {
+                return Some(child);
             }
             assert!(
                 Instant::now() < deadline,
                 "console serve did not answer on {port}: {}",
-                self.log()
+                Self::log_of(dir)
             );
             std::thread::sleep(Duration::from_millis(50));
         }
     }
 
     fn log(&self) -> String {
-        std::fs::read_to_string(self.dir.join("serve.log")).unwrap_or_default()
+        Self::log_of(&self.dir)
+    }
+
+    fn log_of(dir: &Path) -> String {
+        std::fs::read_to_string(dir.join("serve.log")).unwrap_or_default()
     }
 
     fn url(&self) -> String {
         format!("https://{NAME}:{}", self.port)
     }
 
-    /// The anchor the operator pins: SHA-256 of `console-tls.der` (the self-signed leaf is its own anchor).
+    /// The anchor the operator pins: SHA-256 of `console-tls.der` (the console's TLS anchor, which signs its leaf).
     fn anchor_sha256(&self) -> [u8; 32] {
         sha256(&self.cert_der)
     }
@@ -385,6 +472,18 @@ impl RealConsole {
         ))
     }
 
+    /// `PATCH /v1/system/registered-devices/{node}` at `If-Match: "r<revision>"` with the JSON `body`.
+    fn patch_device(&self, token: &str, node: &NodeId, revision: u64, body: &str) -> (u16, String) {
+        self.ask(format!(
+            "PATCH /v1/system/registered-devices/{} HTTP/1.1\r\nhost: {NAME}:{}\r\n\
+             authorization: Bearer {token}\r\nif-match: \"r{revision}\"\r\ncontent-type: application/json\r\n\
+             content-length: {}\r\n\r\n{body}",
+            node.to_text(),
+            self.port,
+            body.len()
+        ))
+    }
+
     /// The single pending authorization under `user_code`: its dz text.
     fn dz_of(&self, token: &str, user_code: &str) -> String {
         let view = self.lookup(token, user_code);
@@ -434,6 +533,11 @@ fn wait_for(what: &str, console: &RealConsole, mut cond: impl FnMut() -> bool) {
 
 /// Register, approve `observe` with the card's fingerprint, and wait for the card to activate: the binding ID.
 fn activate_on(card: &RealCard, console: &RealConsole, last: u8) -> String {
+    activate_with(card, console, last, &["observe"])
+}
+
+/// [`activate_on`], approving `actions`.
+fn activate_with(card: &RealCard, console: &RealConsole, last: u8, actions: &[&str]) -> String {
     let (st, out) = card.register(
         KEY,
         &register_body(&console.url(), &console.anchor_sha256()),
@@ -443,7 +547,7 @@ fn activate_on(card: &RealCard, console: &RealConsole, last: u8) -> String {
     let binding_id = v["binding_id"].as_str().unwrap().to_owned();
     let token = console.admin_token();
     let dz = console.dz_of(&token, v["user_code"].as_str().unwrap());
-    let (st, body) = console.approve(&token, &dz, &card.fingerprint(last), &["observe"]);
+    let (st, body) = console.approve(&token, &dz, &card.fingerprint(last), actions);
     assert_eq!(st, 200, "approve: {body}");
     wait_state(card, &binding_id, BindingState::Active, console);
     binding_id
@@ -1352,4 +1456,91 @@ fn a_binding_whose_pin_does_not_match_the_console_never_connects() {
         "console log: {}",
         console.log()
     );
+}
+
+/// The port flake (XO, 8 November 2026: `console.api bind … address in use` on the builder): a port another process
+/// holds makes `serve` exit with `address in use`, which [`RealConsole::serve_on`] reports as taken (so a start moves
+/// to another port) even though the squatter answers the readiness probe; a restart waits for its own port to come
+/// free instead of failing.
+#[test]
+fn a_taken_port_is_reported_taken_and_a_restart_waits_for_its_port() {
+    let mut console = RealConsole::start("port-taken");
+    console.stop();
+    let squatter = std::net::TcpListener::bind(("127.0.0.1", console.port)).unwrap();
+    assert!(RealConsole::serve_on(&console.dir, console.port).is_none());
+    let freed = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(1));
+        drop(squatter);
+    });
+    console.serve_again();
+    freed.join().unwrap();
+    assert!(console.child.try_wait().unwrap().is_none());
+    assert!(std::net::TcpStream::connect(("127.0.0.1", console.port)).is_ok());
+}
+
+/// WP-D1-01 T5b/C3 e2e ALLOW (SEAM-23 owner rulings R-C3-2..R-C3-9), both ends real: the card is active with `observe`
+/// and `packages` at delegation revision 1 and its channel is up. The console administrator narrows the set to
+/// `observe` with `PATCH delegated_actions` at the item's revision; the console sends `con.delegation.update` on the
+/// live session, the card runs its §3.12 checks, journals the `0x8021` update with `con.delegation.updated` and
+/// answers. Then: the PATCH answers 200 at delegation revision 2 with `observe` only; the card's latest `0x8021` holds
+/// revision 2 and `observe` only; no change is pending; and the channel stays up on the same session (both views
+/// `connected`, the console's session ID unchanged).
+#[test]
+fn a_narrowing_changes_the_delegation_revision_on_both_ends_and_the_channel_stays_up() {
+    let console = RealConsole::start("chan-deleg");
+    let d = tmp("real-chan-deleg");
+    let card = real_card_timed(&d.0, 0x3a, E2E);
+    let binding_id = activate_with(&card, &console, 0x3a, &["observe", "packages"]);
+    let token = console.admin_token();
+    wait_for("the card's channel view connected", &console, || {
+        card_view(&card, &binding_id)["channel"] == "connected"
+    });
+    wait_for("the console's channel view connected", &console, || {
+        console_channel(&console, &token, &node(0x3a)) == "connected"
+    });
+    let dev = console_device(&console, &token, &node(0x3a));
+    assert_eq!(dev["delegation_revision"], 1, "{dev}");
+    let session = dev["channel"]["session_id"].as_str().unwrap().to_owned();
+    let before = latest_binding(&card, &binding_id).established.unwrap();
+    assert_eq!(
+        (before.delegation_revision, before.delegated_actions.clone()),
+        (1, vec![ActionGroup::Observe, ActionGroup::Packages])
+    );
+
+    let (st, body) = console.patch_device(
+        &token,
+        &node(0x3a),
+        dev["revision"].as_u64().unwrap(),
+        r#"{"delegated_actions":["observe"]}"#,
+    );
+    assert_eq!(st, 200, "{body}; console log: {}", console.log());
+    let v = json(&body);
+    assert_eq!(
+        (
+            v["delegation_revision"].clone(),
+            v["delegated_actions"].clone()
+        ),
+        (serde_json::json!(2), serde_json::json!(["observe"])),
+        "{body}"
+    );
+    assert!(v.get("pending_delegation").is_none(), "{body}");
+    let after = latest_binding(&card, &binding_id).established.unwrap();
+    assert_eq!(
+        (after.delegation_revision, after.delegated_actions),
+        (2, vec![ActionGroup::Observe])
+    );
+
+    // the channel stays up on the same session
+    std::thread::sleep(Duration::from_millis(1500));
+    let dev = console_device(&console, &token, &node(0x3a));
+    assert_eq!(
+        (
+            dev["channel"]["state"].as_str(),
+            dev["channel"]["session_id"].as_str()
+        ),
+        (Some("connected"), Some(session.as_str())),
+        "{dev}; console log: {}",
+        console.log()
+    );
+    assert_eq!(card_view(&card, &binding_id)["channel"], "connected");
 }

@@ -671,7 +671,48 @@ fn cli_calls_resolve_to_their_operations() {
             "node services",
             get(Command::NodeServices(Some(ND.to_owned()))),
         ),
+        // node ownership list without --node reads readiness first, then the item
+        (
+            "node ownership list",
+            get_request(READINESS_PATH, "h:1", None, "t").unwrap(),
+        ),
+        (
+            "node ownership list",
+            get(Command::NodeOwnership(Some(ND.to_owned()))),
+        ),
+        // node topology show without --node reads readiness first, then the item
+        (
+            "node topology show",
+            get_request(READINESS_PATH, "h:1", None, "t").unwrap(),
+        ),
+        (
+            "node topology show",
+            get(Command::NodeTopology(Some(ND.to_owned()))),
+        ),
+        // node resource-policy get without --node reads readiness first, then the item
+        (
+            "node resource-policy get",
+            get_request(READINESS_PATH, "h:1", None, "t").unwrap(),
+        ),
+        (
+            "node resource-policy get",
+            get(Command::NodeResourcePolicy(Some(ND.to_owned()))),
+        ),
+        (
+            "system audit list",
+            get(Command::SystemAuditList {
+                page_size: None,
+                cursor: None,
+            }),
+        ),
         ("system health show", get(Command::SystemHealthShow)),
+        ("trust show", get(Command::TrustShow)),
+        ("trust update", client.trust_update_head(7, key, 2).unwrap()),
+        ("operations list", get(Command::OperationsList)),
+        (
+            "operations show",
+            get(Command::OperationShow(OP.to_owned())),
+        ),
     ];
     let mut built: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
     for (cmd, req) in &sent {
@@ -682,6 +723,647 @@ fn cli_calls_resolve_to_their_operations() {
         listed.entry(cmd).or_default().insert(op);
     }
     assert_eq!(built, listed);
+}
+
+/// `trust update` (S1.6 S6-R26). ALLOW: the verb parses; it sends `PUT /v1/system/trust` with `If-Match: "<gen>"`,
+/// the Idempotency-Key, the JSON Content-Type and the session token, then the policy file's exact bytes; `--output
+/// json` prints the answer byte-equal. DENY: a non-decimal or out-of-range `--if-match`, an invalid key, a missing
+/// option, an extra word or the options on another verb are usage errors, and an unreadable file exits 2 before any
+/// connection.
+#[test]
+fn the_trust_update_verb() {
+    let g = ["--endpoint", "https://h:1", "--ca-file", "/c"];
+    let parse = |words: &[&str]| parse_argv(&[&g[..], words].concat()).map(|r| r.command);
+    let key = "trust-update-key-0000001";
+    let (f, m, k) = ("--file", "--if-match", "--idempotency-key");
+    assert_eq!(
+        parse(&["trust", "update", f, "/p.json", m, "7", k, key]),
+        Ok(Command::TrustUpdate {
+            file: PathBuf::from("/p.json"),
+            if_match: 7,
+            key: key.to_owned()
+        })
+    );
+    assert!(USAGE.contains(
+        "trust update --file <policy.json> --if-match <generation> --idempotency-key <key>"
+    ));
+    for bad in [
+        &["trust", "update", f, "/p.json", m, "\"7\"", k, key][..],
+        &["trust", "update", f, "/p.json", m, "+7", k, key],
+        &["trust", "update", f, "/p.json", m, "-1", k, key],
+        &[
+            "trust",
+            "update",
+            f,
+            "/p.json",
+            m,
+            "18446744073709551616",
+            k,
+            key,
+        ],
+        &["trust", "update", f, "/p.json", m, "7", k, "short"],
+        &[
+            "trust",
+            "update",
+            f,
+            "/p.json",
+            m,
+            "7",
+            k,
+            "trust-update-key/0000001",
+        ],
+        &["trust", "update", f, "/p.json", m, "7"],
+        &["trust", "update", m, "7", k, key],
+        &["trust", "update", f, "/p.json", m, "7", k, key, "x"],
+        &["trust", "show", f, "/p.json"],
+        &["operations", "list", k, key],
+    ] {
+        assert!(parse(bad).is_err(), "{bad:?}");
+    }
+    let d = tmp("trustupdate");
+    std::fs::create_dir_all(&d).unwrap();
+    let (cfg, ca) = card(&d);
+    // bytes a re-encoding would change: spacing, member order, an escaped slash and no trailing newline
+    let policy = br#"{ "generation" :8,"policy_class":"pre-release","p":"\/x"}"#.to_vec();
+    let file = d.join("policy.json");
+    std::fs::write(&file, &policy).unwrap();
+    let answer = r#"{ "source" :"journal","generation":"8"}"#.to_owned();
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let reply = answer.clone();
+    std::thread::spawn(move || {
+        let Ok((tcp, _)) = l.accept() else { return };
+        let mut tls = StreamOwned::new(ServerConnection::new(cfg).unwrap(), tcp);
+        let mut req = Vec::new();
+        let mut b = [0u8; 1];
+        // the head, then exactly Content-Length body bytes
+        while tls.read(&mut b).unwrap_or(0) != 0 {
+            req.push(b[0]);
+            if let Some(at) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                let head = String::from_utf8_lossy(req.get(..at).unwrap()).to_ascii_lowercase();
+                let len: usize = head
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length: "))
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0);
+                if req.len() >= at.saturating_add(4).saturating_add(len) {
+                    break;
+                }
+            }
+        }
+        let _ = tx.send(req);
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\netag: \"8\"\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}",
+            reply.len()
+        );
+        let _ = tls.write_all(resp.as_bytes());
+        tls.conn.send_close_notify();
+        let _ = tls.flush();
+    });
+    let mut r = remote(port, ca);
+    r.token_file = Some(token_file(&d, "tok", "nvx1a_secretvalue\n", 0o600));
+    r.command = Command::TrustUpdate {
+        file: file.clone(),
+        if_match: 7,
+        key: key.to_owned(),
+    };
+    r.output = Output::Json;
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    assert_eq!(
+        run(&r, &mut out, &mut err),
+        0,
+        "{}",
+        String::from_utf8_lossy(&err)
+    );
+    assert_eq!(out, answer.as_bytes(), "json is the body unchanged");
+    let req = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let at = req.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+    let head = std::str::from_utf8(req.get(..at.saturating_add(4)).unwrap()).unwrap();
+    assert!(
+        head.starts_with("PUT /v1/system/trust HTTP/1.1\r\n"),
+        "{head}"
+    );
+    for line in [
+        "If-Match: \"7\"".to_owned(),
+        format!("Idempotency-Key: {key}"),
+        "Content-Type: application/json".to_owned(),
+        format!("Content-Length: {}", policy.len()),
+        "Authorization: Bearer nvx1a_secretvalue".to_owned(),
+    ] {
+        assert!(head.contains(&format!("\r\n{line}\r\n")), "{line}: {head}");
+    }
+    assert_eq!(
+        req.get(at.saturating_add(4)..).unwrap(),
+        &policy[..],
+        "the file's exact bytes"
+    );
+    // DENY: an unreadable file is a usage error, nothing sent
+    r.command = Command::TrustUpdate {
+        file: d.join("absent.json"),
+        if_match: 7,
+        key: key.to_owned(),
+    };
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    assert_eq!(run(&r, &mut out, &mut err), 2);
+    assert!(out.is_empty());
+    let _ = std::fs::remove_dir_all(d);
+}
+
+/// `node ownership list [--node <node_id>]` parses, `--node` belongs to it only, and the table renders the view v1.
+#[test]
+fn the_ownership_verb_parses_and_renders_its_table() {
+    let g = ["--endpoint", "https://h:1", "--ca-file", "/c"];
+    let parse = |words: &[&str]| parse_argv(&[&g[..], words].concat()).map(|r| r.command);
+    assert_eq!(
+        parse(&["node", "ownership", "list"]),
+        Ok(Command::NodeOwnership(None))
+    );
+    assert_eq!(
+        parse(&["node", "ownership", "list", "--node", ND]),
+        Ok(Command::NodeOwnership(Some(ND.to_owned())))
+    );
+    assert!(parse(&["node", "ownership", "list", "--node", "x"]).is_err());
+    assert!(parse(&["node", "roles", "--node", ND]).is_err());
+    assert!(parse(&["node", "ownership"]).is_err());
+    assert_eq!(
+        get_target(&Command::NodeOwnership(Some(ND.to_owned()))),
+        Some(format!("/v1/system/nodes/{ND}/resource-ownership"))
+    );
+
+    let body = br#"{"node_id":"nd_x","registry_generation":"1","owners":[{"owner_id":"1","name":"nv-stx"},{"owner_id":"2","name":"platform-os"},{"owner_id":"7","name":null}],"records":[{"kind":"clock-servo","resource":"system","generation":"1","state":"assigned","owner_id":"2","delegations":[{"delegate_id":"1","rights":"observe","active":true},{"delegate_id":"7","rights":"use","active":false}]},{"kind":"writable-disk","resource":"nvme0n1","generation":"4","state":"unassigned","owner_id":"0","delegations":[]}]}"#;
+    let t = ownership_table(body).unwrap();
+    let lines: Vec<&str> = t.lines().collect();
+    let words: Vec<Vec<&str>> = lines
+        .iter()
+        .map(|l| l.split_whitespace().collect())
+        .collect();
+    assert_eq!(
+        words,
+        [
+            vec!["KIND", "RESOURCE", "STATE", "OWNER", "GEN", "DELEGATIONS"],
+            vec![
+                "clock-servo",
+                "system",
+                "assigned",
+                "platform-os",
+                "1",
+                "nv-stx:observe,7:use(inactive)"
+            ],
+            vec!["writable-disk", "nvme0n1", "unassigned", "0", "4", "-"],
+        ]
+    );
+    // the columns line up under their headings
+    for (heading, cell) in [
+        ("RESOURCE", "system"),
+        ("OWNER", "platform-os"),
+        ("DELEGATIONS", "nv-stx:"),
+    ] {
+        assert_eq!(lines[0].find(heading), lines[1].find(cell), "{t}");
+    }
+    // a body that is not the view is not a table (the raw body prints)
+    assert_eq!(ownership_table(br#"{"x":1}"#), None);
+}
+
+/// A topology view v1 body with all four tags: unvalidated.
+const TOPO_FULL: &str = r#"{"node_id":"nd_00000000000000000000000001","authority_scope":"node","instance_label":"bf3-lab-01","deployment_profile":"bluefield","tags":{"site":"syd1","rack":"r07","server":"fsp01","power_domain":"pdu-a"},"tag_status":{"state":"unvalidated"},"tag_source":"node_config"}"#;
+/// A topology view v1 body with rack, server and power_domain unset: missing rack and server.
+const TOPO_MISSING: &str = r#"{"node_id":"nd_00000000000000000000000001","authority_scope":"node","instance_label":"bf3-lab-01","deployment_profile":"generic-host","tags":{"site":"syd1","rack":null,"server":null,"power_domain":null},"tag_status":{"state":"missing","fields":["rack","server"]},"tag_source":"node_config"}"#;
+
+/// The key/value rows of a topology table, split at the first run of blanks.
+fn topo_rows(t: &str) -> Vec<(String, String)> {
+    t.lines()
+        .map(|l| {
+            let (k, v) = l.split_once(' ').unwrap();
+            (k.to_owned(), v.trim_start().to_owned())
+        })
+        .collect()
+}
+
+/// `node topology show [--node <node_id>]` parses, `--node` belongs to it and `node ownership list` only, a bad
+/// `--node` and an unknown verb are usage errors, and the table renders the view v1 for an unvalidated and a missing
+/// tag status.
+#[test]
+fn the_topology_verb_parses_and_renders_its_table() {
+    let g = ["--endpoint", "https://h:1", "--ca-file", "/c"];
+    let parse = |words: &[&str]| parse_argv(&[&g[..], words].concat()).map(|r| r.command);
+    assert_eq!(
+        parse(&["node", "topology", "show"]),
+        Ok(Command::NodeTopology(None))
+    );
+    assert_eq!(
+        parse(&["node", "topology", "show", "--node", ND]),
+        Ok(Command::NodeTopology(Some(ND.to_owned())))
+    );
+    for bad in [
+        &["node", "topology", "show", "--node", "x"][..],
+        &[
+            "node",
+            "topology",
+            "show",
+            "--node",
+            "cb_00000000000000000000000001",
+        ],
+        &["node", "topology", "show", "--node"],
+        &["node", "topology", "show", ND],
+        &["node", "topology"],
+        &["node", "topology", "list"],
+        &["node", "show", "--node", ND],
+    ] {
+        assert!(parse(bad).is_err(), "{bad:?}");
+    }
+    assert!(USAGE.contains("node topology show [--node <node_id>]"));
+    assert_eq!(
+        get_target(&Command::NodeTopology(Some(ND.to_owned()))),
+        Some(format!("/v1/system/nodes/{ND}/topology"))
+    );
+    assert_eq!(get_target(&Command::NodeTopology(None)), None);
+
+    let row = |k: &str, v: &str| (k.to_owned(), v.to_owned());
+    let t = topology_table(TOPO_FULL.as_bytes()).unwrap();
+    assert_eq!(
+        topo_rows(&t),
+        vec![
+            row("NODE", ND),
+            row("INSTANCE-LABEL", "bf3-lab-01"),
+            row("PROFILE", "bluefield"),
+            row("SITE", "syd1"),
+            row("RACK", "r07"),
+            row("SERVER", "fsp01"),
+            row("POWER-DOMAIN", "pdu-a"),
+            row("TAG-STATUS", "unvalidated"),
+            row("SOURCE", "node_config"),
+        ]
+    );
+    // the values line up in one column
+    let cols: std::collections::BTreeSet<usize> = t
+        .lines()
+        .zip(topo_rows(&t))
+        .map(|(l, (_, v))| l.find(&v).unwrap())
+        .collect();
+    assert_eq!(cols.len(), 1, "{t}");
+
+    let t = topology_table(TOPO_MISSING.as_bytes()).unwrap();
+    assert_eq!(
+        topo_rows(&t),
+        vec![
+            row("NODE", ND),
+            row("INSTANCE-LABEL", "bf3-lab-01"),
+            row("PROFILE", "generic-host"),
+            row("SITE", "syd1"),
+            row("RACK", "-"),
+            row("SERVER", "-"),
+            row("POWER-DOMAIN", "-"),
+            row("TAG-STATUS", "missing: rack, server"),
+            row("SOURCE", "node_config"),
+        ]
+    );
+    // a body that is not the view is not a table (the raw body prints)
+    assert_eq!(topology_table(br#"{"x":1}"#), None);
+    assert_eq!(topology_table(b"not json"), None);
+}
+
+/// `node topology show` end to end against the serving double. ALLOW: without `--node` the run sends
+/// `GET /v1/readiness`, then the topology item under the readiness answer's `node_id`, on the same session, and prints
+/// the key/value table; with `--node` and `--output json` it sends exactly the item and prints the body byte-equal.
+/// DENY: a problem answer prints the raw problem (no table) and exits by it (3).
+#[test]
+fn node_topology_show_runs_readiness_then_the_item() {
+    let ready = format!(r#"{{"authority_scope":"node","node_id":"{ND}"}}"#);
+    let item = format!("GET /v1/system/nodes/{ND}/topology HTTP/1.1");
+    let (code, out, lines) = run_seq(
+        Command::NodeTopology(None),
+        Output::Table,
+        vec![(200, ready), (200, TOPO_MISSING.to_owned())],
+        "topo-table",
+    );
+    assert_eq!(code, 0);
+    assert_eq!(
+        lines,
+        vec!["GET /v1/readiness HTTP/1.1".to_owned(), item.clone()]
+    );
+    let out = String::from_utf8(out).unwrap();
+    assert_eq!(out, topology_table(TOPO_MISSING.as_bytes()).unwrap());
+    assert!(out.contains("missing: rack, server"), "{out}");
+    assert!(!out.contains('{'), "a table, not the body: {out}");
+
+    let (code, out, lines) = run_seq(
+        Command::NodeTopology(Some(ND.to_owned())),
+        Output::Json,
+        vec![(200, TOPO_FULL.to_owned())],
+        "topo-json",
+    );
+    assert_eq!((code, lines), (0, vec![item.clone()]));
+    assert_eq!(out, TOPO_FULL.as_bytes(), "json is the body unchanged");
+
+    // DENY: a refused item prints its problem as is, never a table
+    let (code, out, lines) = run_seq(
+        Command::NodeTopology(Some(ND.to_owned())),
+        Output::Table,
+        vec![(401, PROBLEM.to_owned())],
+        "topo-401",
+    );
+    assert_eq!((code, lines), (3, vec![item]));
+    assert_eq!(out, format!("{PROBLEM}\n").into_bytes());
+}
+
+/// An audit list view v1 body: one event and one unreadable record, and a next cursor.
+const AUDIT: &str = r#"{"node_id":"nd_00000000000000000000000001","authority_scope":"node","items":[{"position":"7","event_id":"au_00000000000000000000000001","kind":"mgt.session.created","kind_code":458756,"occurred_at":"2025-11-06T03:33:20.123Z","action":8,"outcome":{"result":"succeeded","code":null},"actor":{"form":"principal","principal_id":"pr_00000000000000000000000002","session_id":"cr_00000000000000000000000003"},"target":{"kind":"node_session","id":"cr_00000000000000000000000003"},"source":{"service":"agent","node_id":"nd_00000000000000000000000001"},"request_id":null,"operation_id":null,"reason":null,"mode":{"mode":"production","development_epoch":null},"claim_class":"runtime_observed","sealed":false,"verified":false,"details_omitted":false},{"position":"9","unreadable":true},{"position":"12","event_id":"au_00000000000000000000000004","kind":null,"kind_code":2147418113,"occurred_at":null,"action":0,"outcome":{"result":"denied","code":"AUZ_LOGIN_FAILED"},"actor":{"form":"anonymous"},"target":{"kind":"node","id":null},"source":{"service":null,"node_id":null},"request_id":null,"operation_id":null,"reason":null,"mode":{"mode":"unspecified","development_epoch":null},"claim_class":"unspecified","sealed":false,"verified":false,"details_omitted":true}],"next_cursor":"0100000000000000","truncated_before":null,"independent_copy":"none"}"#;
+
+/// `system audit list [--page-size <n>] [--cursor <cursor>]` (S6m-R8) parses, its options belong to it only, values
+/// that could reshape the query are usage errors, and the table is POSITION OCCURRED KIND ACTION OUTCOME ACTOR with
+/// `-` for null and `UNREADABLE` for an unreadable record; an extra member at any level still renders the same table.
+#[test]
+fn the_audit_verb_parses_and_renders_its_table() {
+    let g = ["--endpoint", "https://h:1", "--ca-file", "/c"];
+    let parse = |words: &[&str]| parse_argv(&[&g[..], words].concat()).map(|r| r.command);
+    let list = |p: Option<&str>, c: Option<&str>| Command::SystemAuditList {
+        page_size: p.map(str::to_owned),
+        cursor: c.map(str::to_owned),
+    };
+    assert_eq!(parse(&["system", "audit", "list"]), Ok(list(None, None)));
+    assert_eq!(
+        parse(&[
+            "system",
+            "audit",
+            "list",
+            "--page-size",
+            "2",
+            "--cursor",
+            "01ab"
+        ]),
+        Ok(list(Some("2"), Some("01ab")))
+    );
+    for bad in [
+        &["system", "audit", "list", "--page-size", "2&x=1"][..],
+        &["system", "audit", "list", "--page-size", "-1"],
+        &["system", "audit", "list", "--cursor", "a&kind=x"],
+        &["system", "audit", "list", "--cursor", "a b"],
+        &["system", "audit", "list", "--cursor"],
+        &["system", "audit", "list", "extra"],
+        &["system", "audit"],
+        &["trust", "show", "--page-size", "1"],
+        &["node", "show", "--cursor", "01"],
+    ] {
+        assert!(parse(bad).is_err(), "{bad:?}");
+    }
+    assert!(USAGE.contains("system audit list [--page-size <n>] [--cursor <cursor>]"));
+    assert_eq!(
+        get_target(&list(None, None)),
+        Some("/v1/system/audit".to_owned())
+    );
+    assert_eq!(
+        get_target(&list(Some("0"), Some("01ab"))),
+        Some("/v1/system/audit?page_size=0&cursor=01ab".to_owned()),
+        "the server, not the CLI, refuses a page size outside 1..=500"
+    );
+
+    let t = audit_table(AUDIT.as_bytes()).unwrap();
+    let rows: Vec<Vec<&str>> = t.lines().map(|l| l.split_whitespace().collect()).collect();
+    assert_eq!(
+        rows,
+        vec![
+            vec!["POSITION", "OCCURRED", "KIND", "ACTION", "OUTCOME", "ACTOR"],
+            vec![
+                "7",
+                "2025-11-06T03:33:20.123Z",
+                "mgt.session.created",
+                "8",
+                "succeeded",
+                "principal:pr_00000000000000000000000002"
+            ],
+            vec!["9", "-", "UNREADABLE", "-", "-", "-"],
+            vec!["12", "-", "-", "0", "denied:AUZ_LOGIN_FAILED", "anonymous"],
+        ]
+    );
+    // the columns line up
+    let kind_col = t.lines().next().unwrap().find("KIND").unwrap();
+    assert!(
+        t.lines()
+            .skip(1)
+            .all(|l| l.get(kind_col..kind_col + 1).is_some_and(|c| c != " ")),
+        "{t}"
+    );
+    // extra members at the top level and inside an item still render the same table
+    let extra = AUDIT
+        .replacen(r#""items""#, r#""future":{"a":[1]},"items""#, 1)
+        .replacen(r#""position":"7""#, r#""x":1,"position":"7""#, 1);
+    assert_ne!(extra, AUDIT);
+    assert_eq!(audit_table(extra.as_bytes()), Some(t));
+    assert_eq!(audit_table(br#"{"x":1}"#), None);
+    assert_eq!(audit_table(b"not json"), None);
+}
+
+/// `system audit list` end to end against the serving double: it sends exactly the list request with the query words
+/// given, prints the table and the next cursor on stderr; `--output json` prints the body byte-equal (and still the
+/// cursor on stderr); a 401 prints the raw problem and exits 3 with no cursor line.
+#[test]
+fn system_audit_list_runs_readiness_free_against_the_double() {
+    let cmd = || Command::SystemAuditList {
+        page_size: Some("1".to_owned()),
+        cursor: None,
+    };
+    let cursor_lines = |err: &str| -> Vec<String> {
+        err.lines()
+            .filter(|l| l.contains("next cursor"))
+            .map(str::to_owned)
+            .collect()
+    };
+    let (code, out, lines, err) = run_seq_err(
+        cmd(),
+        Output::Table,
+        vec![(200, AUDIT.to_owned())],
+        "audit-table",
+    );
+    assert_eq!(code, 0);
+    assert_eq!(
+        lines,
+        vec!["GET /v1/system/audit?page_size=1 HTTP/1.1".to_owned()]
+    );
+    let out = String::from_utf8(out).unwrap();
+    assert_eq!(out, audit_table(AUDIT.as_bytes()).unwrap());
+    assert_eq!(
+        cursor_lines(&err),
+        vec!["next cursor: 0100000000000000".to_owned()],
+        "the cursor goes to stderr: {err}"
+    );
+    assert!(!out.contains("0100000000000000"), "and not to stdout");
+
+    let (code, out, lines, err) = run_seq_err(
+        cmd(),
+        Output::Json,
+        vec![(200, AUDIT.to_owned())],
+        "audit-json",
+    );
+    assert_eq!((code, lines.len()), (0, 1));
+    assert_eq!(out, AUDIT.as_bytes(), "json is the body unchanged");
+    assert_eq!(
+        cursor_lines(&err),
+        vec!["next cursor: 0100000000000000".to_owned()],
+        "{err}"
+    );
+
+    // the last page: a null next_cursor prints no cursor line
+    let last = AUDIT.replacen(
+        r#""next_cursor":"0100000000000000""#,
+        r#""next_cursor":null"#,
+        1,
+    );
+    assert_ne!(last, AUDIT);
+    for (output, tag) in [
+        (Output::Table, "audit-last"),
+        (Output::Json, "audit-last-j"),
+    ] {
+        let (code, _, lines, err) = run_seq_err(cmd(), output, vec![(200, last.clone())], tag);
+        assert_eq!((code, lines.len()), (0, 1));
+        assert!(cursor_lines(&err).is_empty(), "{err}");
+    }
+
+    let (code, out, lines, err) = run_seq_err(
+        cmd(),
+        Output::Table,
+        vec![(401, PROBLEM.to_owned())],
+        "audit-401",
+    );
+    assert_eq!((code, lines.len()), (3, 1));
+    assert_eq!(out, format!("{PROBLEM}\n").into_bytes());
+    assert!(cursor_lines(&err).is_empty(), "{err}");
+}
+
+/// A resource policy view v1 body.
+const RPOL: &str = r#"{"node_id":"nd_00000000000000000000000001","authority_scope":"node","source":"node_config","policy_revision":null,"preset":"empty-core@2","state_budget_bytes":"16777216","staging_budget_bytes":"18446744073709551615","enforced":{"staging_budget_bytes":"2147483648","state_budget_bytes":null}}"#;
+
+/// `node resource-policy get [--node <node_id>]` parses, `--node` belongs to it, a bad `--node` and an unknown verb
+/// are usage errors, and the table renders the view v1 with exact byte integers and `-` for the null revision; a body
+/// with an extra member still renders the same table (a response view tolerates unknown members).
+#[test]
+fn the_resource_policy_verb_parses_and_renders_its_table() {
+    let g = ["--endpoint", "https://h:1", "--ca-file", "/c"];
+    let parse = |words: &[&str]| parse_argv(&[&g[..], words].concat()).map(|r| r.command);
+    assert_eq!(
+        parse(&["node", "resource-policy", "get"]),
+        Ok(Command::NodeResourcePolicy(None))
+    );
+    assert_eq!(
+        parse(&["node", "resource-policy", "get", "--node", ND]),
+        Ok(Command::NodeResourcePolicy(Some(ND.to_owned())))
+    );
+    for bad in [
+        &["node", "resource-policy", "get", "--node", "x"][..],
+        &[
+            "node",
+            "resource-policy",
+            "get",
+            "--node",
+            "cb_00000000000000000000000001",
+        ],
+        &["node", "resource-policy", "get", "--node"],
+        &["node", "resource-policy", "get", ND],
+        &["node", "resource-policy"],
+        &["node", "resource-policy", "show"],
+    ] {
+        assert!(parse(bad).is_err(), "{bad:?}");
+    }
+    assert!(USAGE.contains("node resource-policy get [--node <node_id>]"));
+    assert_eq!(
+        get_target(&Command::NodeResourcePolicy(Some(ND.to_owned()))),
+        Some(format!("/v1/system/nodes/{ND}/resource-policy"))
+    );
+    assert_eq!(get_target(&Command::NodeResourcePolicy(None)), None);
+
+    let row = |k: &str, v: &str| (k.to_owned(), v.to_owned());
+    let t = resource_policy_table(RPOL.as_bytes()).unwrap();
+    assert_eq!(
+        topo_rows(&t),
+        vec![
+            row("NODE", ND),
+            row("SOURCE", "node_config"),
+            row("REVISION", "-"),
+            row("PRESET", "empty-core@2"),
+            row("STATE-BUDGET", "16777216"),
+            row("STAGING-BUDGET", "18446744073709551615"),
+            row("ENFORCED-STAGING", "2147483648"),
+            row("ENFORCED-STATE", "-"),
+        ]
+    );
+    // an enforced state budget renders its integer instead of `-`
+    let set = RPOL.replacen(
+        r#""state_budget_bytes":null"#,
+        r#""state_budget_bytes":"16777216""#,
+        1,
+    );
+    assert_ne!(set, RPOL);
+    let ts = resource_policy_table(set.as_bytes()).unwrap();
+    assert_eq!(
+        topo_rows(&ts).last(),
+        Some(&row("ENFORCED-STATE", "16777216"))
+    );
+    // the values line up in one column
+    // (the value ends its line; rfind, since a `-` value also occurs inside the key ENFORCED-STATE)
+    let cols: std::collections::BTreeSet<usize> = t
+        .lines()
+        .zip(topo_rows(&t))
+        .map(|(l, (_, v))| l.rfind(&v).unwrap())
+        .collect();
+    assert_eq!(cols.len(), 1, "{t}");
+    // an extra member, at the top level, still renders the same table
+    let extra = RPOL.replacen(r#""source""#, r#""future_member":{"a":[1]},"source""#, 1);
+    assert_ne!(extra, RPOL);
+    assert_eq!(resource_policy_table(extra.as_bytes()), Some(t));
+    // a body that is not the view is not a table (the raw body prints)
+    assert_eq!(resource_policy_table(br#"{"x":1}"#), None);
+    assert_eq!(resource_policy_table(b"not json"), None);
+}
+
+/// `node resource-policy get` end to end against the serving double. ALLOW: without `--node` the run sends
+/// `GET /v1/readiness`, then the resource-policy item under the readiness answer's `node_id`, on the same session, and
+/// prints the key/value table, also for a body with an extra member; with `--node` and `--output json` it sends exactly
+/// the item and prints the body byte-equal. DENY: a 401 prints the raw problem (no table) and exits by it (3).
+#[test]
+fn node_resource_policy_get_runs_readiness_then_the_item() {
+    let ready = format!(r#"{{"authority_scope":"node","node_id":"{ND}"}}"#);
+    let item = format!("GET /v1/system/nodes/{ND}/resource-policy HTTP/1.1");
+    let extra = RPOL.replacen(r#""preset""#, r#""x":1,"preset""#, 1);
+    for (body, name) in [(RPOL.to_owned(), "rpol-table"), (extra, "rpol-extra")] {
+        let (code, out, lines) = run_seq(
+            Command::NodeResourcePolicy(None),
+            Output::Table,
+            vec![(200, ready.clone()), (200, body)],
+            name,
+        );
+        assert_eq!(code, 0, "{name}");
+        assert_eq!(
+            lines,
+            vec!["GET /v1/readiness HTTP/1.1".to_owned(), item.clone()]
+        );
+        let out = String::from_utf8(out).unwrap();
+        assert_eq!(
+            out,
+            resource_policy_table(RPOL.as_bytes()).unwrap(),
+            "{name}"
+        );
+        assert!(out.contains("18446744073709551615"), "{out}");
+        assert!(!out.contains('{'), "a table, not the body: {out}");
+    }
+
+    let (code, out, lines) = run_seq(
+        Command::NodeResourcePolicy(Some(ND.to_owned())),
+        Output::Json,
+        vec![(200, RPOL.to_owned())],
+        "rpol-json",
+    );
+    assert_eq!((code, lines), (0, vec![item.clone()]));
+    assert_eq!(out, RPOL.as_bytes(), "json is the body unchanged");
+
+    // DENY: a refused item prints its problem as is, never a table
+    let (code, out, lines) = run_seq(
+        Command::NodeResourcePolicy(Some(ND.to_owned())),
+        Output::Table,
+        vec![(401, PROBLEM.to_owned())],
+        "rpol-401",
+    );
+    assert_eq!((code, lines), (3, vec![item]));
+    assert_eq!(out, format!("{PROBLEM}\n").into_bytes());
 }
 
 const ND: &str = "nd_00000000000000000000000001";
@@ -731,6 +1413,17 @@ fn run_seq(
     answers: Vec<(u16, String)>,
     tag: &str,
 ) -> (u8, Vec<u8>, Vec<String>) {
+    let (code, out, lines, _) = run_seq_err(command, output, answers, tag);
+    (code, out, lines)
+}
+
+/// `run_seq`, also returning what the run wrote to stderr.
+fn run_seq_err(
+    command: Command,
+    output: Output,
+    answers: Vec<(u16, String)>,
+    tag: &str,
+) -> (u8, Vec<u8>, Vec<String>, String) {
     let d = tmp(tag);
     std::fs::create_dir_all(&d).unwrap();
     let (cfg, ca) = card(&d);
@@ -754,7 +1447,7 @@ fn run_seq(
         lines.push(h.lines().next().unwrap_or_default().to_owned());
     }
     let _ = std::fs::remove_dir_all(d);
-    (code, out, lines)
+    (code, out, lines, String::from_utf8(err).unwrap())
 }
 
 /// `node show [<node_id>]` (S6-R8). ALLOW: without an ID the run sends `GET /v1/readiness`, then the node item under
@@ -991,4 +1684,122 @@ fn the_health_roles_and_services_verbs() {
     assert_eq!(code, 0);
     assert_eq!(lines, vec!["GET /v1/system/health HTTP/1.1".to_owned()]);
     assert_eq!(out, body.as_bytes());
+}
+
+/// `trust show` (S1.6 S6-R21). ALLOW: the verb parses and sends `GET /v1/system/trust` on the session; `--output json`
+/// prints the body byte-equal and `table` adds the newline. DENY: an extra or missing word is a usage error, and a
+/// refused request (401) exits 3 with the problem body.
+#[test]
+fn the_trust_show_verb() {
+    let g = ["--endpoint", "https://h:1", "--ca-file", "/c"];
+    let parse = |words: &[&str]| parse_argv(&[&g[..], words].concat()).map(|r| r.command);
+    assert_eq!(parse(&["trust", "show"]), Ok(Command::TrustShow));
+    for bad in [&["trust"][..], &["trust", "show", "x"], &["trust", "get"]] {
+        assert!(parse(bad).is_err(), "{bad:?}");
+    }
+    assert!(USAGE.contains("trust show"));
+    assert_eq!(
+        get_target(&Command::TrustShow).as_deref(),
+        Some("/v1/system/trust")
+    );
+    // bytes a re-encoding would change: spacing, member order and an escaped slash
+    let body = r#"{ "source" :"operator","generation":"7","p":"\/v1"}"#.to_owned();
+    let line = vec!["GET /v1/system/trust HTTP/1.1".to_owned()];
+    let (code, out, lines) = run_seq(
+        Command::TrustShow,
+        Output::Json,
+        vec![(200, body.clone())],
+        "trustjson",
+    );
+    assert_eq!((code, &lines), (0, &line));
+    assert_eq!(out, body.as_bytes(), "json is the body unchanged");
+    let (code, out, _) = run_seq(
+        Command::TrustShow,
+        Output::Table,
+        vec![(200, body.clone())],
+        "trusttable",
+    );
+    assert_eq!(code, 0);
+    assert_eq!(out, format!("{body}\n").into_bytes());
+    // DENY: a refused request exits by its problem
+    let (code, out, lines) = run_seq(
+        Command::TrustShow,
+        Output::Json,
+        vec![(401, PROBLEM.to_owned())],
+        "trust401",
+    );
+    assert_eq!((code, lines), (3, line));
+    assert_eq!(out, PROBLEM.as_bytes());
+}
+
+const OP: &str = "op_00000000000000000000000001";
+
+/// `operations list` and `operations show <op_id>` (S6-R17). ALLOW: both verbs parse and send
+/// `GET /v1/operations` and `GET /v1/operations/<op_id>` on the session; `--output json` prints each body byte-equal,
+/// `table` adds the newline. DENY: an ID that is not canonical `op_…` text (another kind, a path, empty-ish, lower
+/// case) or an extra word is a usage error, which `main` exits by with 2 before any connection.
+#[test]
+fn the_operations_verbs() {
+    let g = ["--endpoint", "https://h:1", "--ca-file", "/c"];
+    let parse = |words: &[&str]| parse_argv(&[&g[..], words].concat()).map(|r| r.command);
+    assert_eq!(parse(&["operations", "list"]), Ok(Command::OperationsList));
+    assert_eq!(
+        parse(&["operations", "show", OP]),
+        Ok(Command::OperationShow(OP.to_owned()))
+    );
+    for bad in [
+        &["operations", "show", ND][..],
+        &["operations", "show", "../system/footprint"],
+        &["operations", "show", "op_"],
+        &["operations", "show", "op_00000000000000000000000001x"],
+        &["operations", "show"],
+        &["operations", "list", "x"],
+        &["operations", "show", OP, "x"],
+    ] {
+        assert!(parse(bad).is_err(), "{bad:?}");
+    }
+    assert_eq!(EXIT_USAGE, 2);
+    for verb in ["operations list", "operations show <op_id>"] {
+        assert!(USAGE.contains(verb), "{verb}");
+    }
+    assert_eq!(
+        get_target(&Command::OperationsList).as_deref(),
+        Some("/v1/operations")
+    );
+    assert_eq!(
+        get_target(&Command::OperationShow(OP.to_owned())).as_deref(),
+        Some(format!("/v1/operations/{OP}").as_str())
+    );
+
+    // bytes a re-encoding would change: spacing, an escaped slash and a long exact number
+    let body =
+        r#"{ "operations" :[{"operation_id":"x","p":"\/v1","n":18446744073709551615}]}"#.to_owned();
+    for (command, line, tag) in [
+        (
+            Command::OperationsList,
+            "GET /v1/operations HTTP/1.1".to_owned(),
+            "opslist",
+        ),
+        (
+            Command::OperationShow(OP.to_owned()),
+            format!("GET /v1/operations/{OP} HTTP/1.1"),
+            "opshow",
+        ),
+    ] {
+        let (code, out, lines) = run_seq(
+            command.clone(),
+            Output::Json,
+            vec![(200, body.clone())],
+            tag,
+        );
+        assert_eq!((code, lines), (0, vec![line.clone()]), "{command:?}");
+        assert_eq!(
+            out,
+            body.as_bytes(),
+            "{command:?}: json is the body unchanged"
+        );
+        let (code, out, _) = run_seq(command, Output::Table, vec![(200, body.clone())], tag);
+        assert_eq!(code, 0);
+        assert_eq!(out, format!("{body}\n").into_bytes());
+    }
 }

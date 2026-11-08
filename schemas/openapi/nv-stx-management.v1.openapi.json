@@ -17,6 +17,133 @@
         "pattern": "^sha256:[0-9a-f]{64}$",
         "type": "string"
       },
+      "AuditEventList": {
+        "description": "GET /v1/system/audit (SEAM-17 §3.12 Evidence row; SEAM-18 §3.10; S6m view v1): nv-stx-mgmt-api `audit::AuditListView`. One page of this node's SEAM-18 audit events from its host journal, in ascending journal position (the record's sequence number, a decimal string); time is advisory. next_cursor is null when nothing followed at the time of reading; truncated_before is the first retained position when records before the page's start were removed, else null; independent_copy is none (the host journal has no R2 copy). An item is an event or, for a record that does not decode, {position, unreadable: true}. Every u64 is a decimal string. A response view: clients ignore members they do not know",
+        "properties": {
+          "authority_scope": { "enum": ["node"], "type": "string" },
+          "independent_copy": { "enum": ["none"], "type": "string" },
+          "items": {
+            "items": {
+              "oneOf": [
+                {
+                  "description": "An event (`audit::AuditEventView`): kind is the audit-kinds registry name or null for an unregistered code; IDs are SEAM-02 text forms, lowercase hex where the kind has no TypedId; the actor never carries a secret, a login name or a source key; details are not rendered in v1 (details_omitted); sealed and verified are false in v1",
+                  "properties": {
+                    "action": { "maximum": 4294967295, "minimum": 0, "type": "integer" },
+                    "actor": {
+                      "properties": {
+                        "form": {
+                          "enum": ["principal", "node_root", "local_peer", "system", "anonymous", "unspecified"],
+                          "type": "string"
+                        },
+                        "principal_id": { "type": "string" },
+                        "session_id": { "type": "string" }
+                      },
+                      "required": ["form"],
+                      "type": "object"
+                    },
+                    "claim_class": {
+                      "enum": [
+                        "hardware_measured",
+                        "administrator_authorized",
+                        "runtime_observed",
+                        "unspecified"
+                      ],
+                      "type": "string"
+                    },
+                    "details_omitted": { "type": "boolean" },
+                    "event_id": { "type": "string" },
+                    "kind": { "type": ["string", "null"] },
+                    "kind_code": { "maximum": 4294967295, "minimum": 0, "type": "integer" },
+                    "mode": {
+                      "properties": {
+                        "development_epoch": { "pattern": "^[0-9]{1,20}$", "type": ["string", "null"] },
+                        "mode": { "enum": ["production", "development", "unspecified"], "type": "string" }
+                      },
+                      "required": ["mode", "development_epoch"],
+                      "type": "object"
+                    },
+                    "occurred_at": { "format": "date-time", "type": ["string", "null"] },
+                    "operation_id": { "type": ["string", "null"] },
+                    "outcome": {
+                      "properties": {
+                        "code": { "type": ["string", "null"] },
+                        "result": {
+                          "enum": ["succeeded", "denied", "failed", "ambiguous", "interrupted", "unspecified"],
+                          "type": "string"
+                        }
+                      },
+                      "required": ["result", "code"],
+                      "type": "object"
+                    },
+                    "position": { "pattern": "^[1-9][0-9]{0,19}$", "type": "string" },
+                    "reason": { "type": ["string", "null"] },
+                    "request_id": { "type": ["string", "null"] },
+                    "sealed": { "enum": [false], "type": "boolean" },
+                    "source": {
+                      "properties": {
+                        "node_id": { "type": ["string", "null"] },
+                        "service": { "type": ["string", "null"] }
+                      },
+                      "required": ["service", "node_id"],
+                      "type": "object"
+                    },
+                    "target": {
+                      "properties": { "id": { "type": ["string", "null"] }, "kind": { "type": "string" } },
+                      "required": ["kind", "id"],
+                      "type": "object"
+                    },
+                    "verified": { "enum": [false], "type": "boolean" }
+                  },
+                  "required": [
+                    "position",
+                    "event_id",
+                    "kind",
+                    "kind_code",
+                    "occurred_at",
+                    "action",
+                    "outcome",
+                    "actor",
+                    "target",
+                    "source",
+                    "request_id",
+                    "operation_id",
+                    "reason",
+                    "mode",
+                    "claim_class",
+                    "sealed",
+                    "verified",
+                    "details_omitted"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "description": "A record that does not decode (`audit::UnreadableItemView`): never skipped",
+                  "properties": {
+                    "position": { "pattern": "^[1-9][0-9]{0,19}$", "type": "string" },
+                    "unreadable": { "enum": [true], "type": "boolean" }
+                  },
+                  "required": ["position", "unreadable"],
+                  "type": "object"
+                }
+              ]
+            },
+            "maxItems": 500,
+            "type": "array"
+          },
+          "next_cursor": { "type": ["string", "null"] },
+          "node_id": { "pattern": "^nd_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "truncated_before": { "pattern": "^[1-9][0-9]{0,19}$", "type": ["string", "null"] }
+        },
+        "required": [
+          "node_id",
+          "authority_scope",
+          "items",
+          "next_cursor",
+          "truncated_before",
+          "independent_copy"
+        ],
+        "type": "object"
+      },
       "ByteRange": {
         "additionalProperties": false,
         "properties": {
@@ -167,6 +294,17 @@
         "required": ["status"],
         "type": "object"
       },
+      "KeyView": {
+        "additionalProperties": false,
+        "description": "A package trust key without its public key bytes (S1.6 S6-R20): nv-stx-mgmt-api `trust::KeyView`",
+        "properties": {
+          "alg": { "enum": ["ed25519", "ecdsa-p256-sha256", "ml-dsa-65"], "type": "string" },
+          "fingerprint": { "pattern": "^[0-9a-f]{64}$", "type": "string" },
+          "key_id": { "type": "string" }
+        },
+        "required": ["key_id", "alg", "fingerprint"],
+        "type": "object"
+      },
       "LoginRequest": {
         "additionalProperties": false,
         "properties": {
@@ -197,6 +335,98 @@
           "session": { "$ref": "#/components/schemas/SessionView" }
         },
         "required": ["principal_id", "login", "audience", "roles", "session"],
+        "type": "object"
+      },
+      "NodeResourceOwnership": {
+        "additionalProperties": false,
+        "description": "GET /v1/system/nodes/{node_id}/resource-ownership (SEAM-17 §3.12 node routes, self only; SEAM-26 §3.26 view v1): nv-stx-mgmt-api `ownership::NodeOwnershipView`. Every u64 is a decimal string; records are sorted by kind then resource as byte strings; owners are every id a record's owner or a delegation's delegate names, ascending by number, never 0; the 200's ETag is the quoted registry_generation",
+        "properties": {
+          "node_id": { "pattern": "^nd_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "owners": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "name": { "type": ["string", "null"] },
+                "owner_id": { "pattern": "^[1-9][0-9]{0,19}$", "type": "string" }
+              },
+              "required": ["owner_id", "name"],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "records": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "delegations": {
+                  "items": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "active": { "type": "boolean" },
+                      "delegate_id": { "pattern": "^[1-9][0-9]{0,19}$", "type": "string" },
+                      "rights": { "enum": ["observe", "use", "own"], "type": "string" }
+                    },
+                    "required": ["delegate_id", "rights", "active"],
+                    "type": "object"
+                  },
+                  "type": "array"
+                },
+                "generation": { "pattern": "^(0|[1-9][0-9]{0,19})$", "type": "string" },
+                "kind": { "type": "string" },
+                "owner_id": { "pattern": "^(0|[1-9][0-9]{0,19})$", "type": "string" },
+                "resource": { "maxLength": 128, "minLength": 1, "type": "string" },
+                "state": {
+                  "enum": [
+                    "unassigned",
+                    "assigned",
+                    "disputed",
+                    "owner_unavailable",
+                    "releasing",
+                    "retired"
+                  ],
+                  "type": "string"
+                }
+              },
+              "required": ["kind", "resource", "generation", "state", "owner_id", "delegations"],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "registry_generation": { "pattern": "^(0|[1-9][0-9]{0,19})$", "type": "string" }
+        },
+        "required": ["node_id", "registry_generation", "owners", "records"],
+        "type": "object"
+      },
+      "NodeResourcePolicy": {
+        "description": "GET /v1/system/nodes/{node_id}/resource-policy (SEAM-17 §3.12 node routes, self only; SEAM-19 §3.10 [resources], view v1): nv-stx-mgmt-api `resource_policy::NodeResourcePolicyView`. node.toml's [resources] after the parser's defaults: preset is <name>@<revision>; the budgets are declared at top level; `enforced` holds what the agent applies; null = not enforced; state accounting fills `enforced.state_budget_bytes` in the same change. enforced.staging_budget_bytes is the declared staging budget capped at the 2 GiB per-upload maximum (the value upload create, the reservation sum and staging enforce). The budgets are exact byte counts as decimal strings, never 0; source is node_config (journal is reserved); policy_revision is always null in v1 and there is no ETag. A response view: clients ignore members they do not know",
+        "properties": {
+          "authority_scope": { "enum": ["node"], "type": "string" },
+          "enforced": {
+            "description": "The budgets the agent applies; null = not enforced (never omitted)",
+            "properties": {
+              "staging_budget_bytes": { "pattern": "^[1-9][0-9]{0,19}$", "type": "string" },
+              "state_budget_bytes": { "pattern": "^[1-9][0-9]{0,19}$", "type": ["string", "null"] }
+            },
+            "required": ["staging_budget_bytes", "state_budget_bytes"],
+            "type": "object"
+          },
+          "node_id": { "pattern": "^nd_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "policy_revision": { "type": "null" },
+          "preset": { "pattern": "^[a-z0-9-]+@[1-9][0-9]*$", "type": "string" },
+          "source": { "enum": ["node_config"], "type": "string" },
+          "staging_budget_bytes": { "pattern": "^[1-9][0-9]{0,19}$", "type": "string" },
+          "state_budget_bytes": { "pattern": "^[1-9][0-9]{0,19}$", "type": "string" }
+        },
+        "required": [
+          "node_id",
+          "authority_scope",
+          "source",
+          "policy_revision",
+          "preset",
+          "state_budget_bytes",
+          "staging_budget_bytes",
+          "enforced"
+        ],
         "type": "object"
       },
       "NodeRoles": {
@@ -241,6 +471,51 @@
           }
         },
         "required": ["node_id", "services"],
+        "type": "object"
+      },
+      "NodeTopology": {
+        "additionalProperties": false,
+        "description": "GET /v1/system/nodes/{node_id}/topology (SEAM-17 §3.12 node routes, self only; SEAM-11 §3.6 view v1): nv-stx-mgmt-api `topology::NodeTopologyView`. instance_label is node.toml's instance_id, the card's label, never a SEAM-02 InstanceId; every tag is present, null when unset (power_domain is node.toml's power-domain); tag_status is missing with the unset site, rack and server in that order, else unvalidated (valid and conflicting are reserved); tag_source is node_config (operator_edit, operator_inventory, enrollment and fleet_advice are reserved); no ETag",
+        "properties": {
+          "authority_scope": { "enum": ["node"], "type": "string" },
+          "deployment_profile": { "enum": ["bluefield", "generic-host"], "type": "string" },
+          "instance_label": { "type": "string" },
+          "node_id": { "pattern": "^nd_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" },
+          "tag_source": { "enum": ["node_config"], "type": "string" },
+          "tag_status": {
+            "additionalProperties": false,
+            "properties": {
+              "fields": {
+                "items": { "enum": ["site", "rack", "server"], "type": "string" },
+                "minItems": 1,
+                "type": "array"
+              },
+              "state": { "enum": ["missing", "unvalidated"], "type": "string" }
+            },
+            "required": ["state"],
+            "type": "object"
+          },
+          "tags": {
+            "additionalProperties": false,
+            "properties": {
+              "power_domain": { "type": ["string", "null"] },
+              "rack": { "type": ["string", "null"] },
+              "server": { "type": ["string", "null"] },
+              "site": { "type": ["string", "null"] }
+            },
+            "required": ["site", "rack", "server", "power_domain"],
+            "type": "object"
+          }
+        },
+        "required": [
+          "node_id",
+          "authority_scope",
+          "instance_label",
+          "deployment_profile",
+          "tags",
+          "tag_status",
+          "tag_source"
+        ],
         "type": "object"
       },
       "NodeView": {
@@ -590,6 +865,106 @@
           "status": { "enum": ["pass", "fail"], "type": "string" }
         },
         "required": ["authority_scope", "node_id", "as_of", "status", "components", "dependencies"],
+        "type": "object"
+      },
+      "TrustPolicyDocument": {
+        "description": "A trust-policy.v1 document (schemas/formats/trust-policy.v1.schema.json; SEAM-19 §3.15), sent as its exact JSON bytes, which the node journals unchanged in record 0x8011. Permissive here: the agent parses it with TrustPolicy::from_json and refuses an unparseable, inadmissible or class-changing policy (S1.6 S6-R24)",
+        "type": "object"
+      },
+      "TrustView": {
+        "additionalProperties": false,
+        "description": "GET /v1/system/trust at node authority (SEAM-19 §3.15; S1.6 S6-R20 trimmed v1): nv-stx-mgmt-api `trust::TrustView`, the policy the package verifier runs under, read through the verifier's own load_trust_with_source. Source journal (S6-R23) is the latest host-journal 0x8011 record, which then alone decides. Keys are KeyView (key_id, alg, fingerprint), never the public key bytes. Source none has every policy field null or empty and an unavailable_reason: latest_record_unreadable or latest_record_inadmissible, with latest_record_seq the journal seq of that record, when the latest 0x8011 record is corrupt or inadmissible (S6i C5; recovery nv-stxctl trust reprovision); otherwise (no admissible policy, or an operator file that is unreadable, unparseable or inadmissible) no_admissible_policy without latest_record_seq. No secret",
+        "properties": {
+          "anti_rollback": {
+            "additionalProperties": { "minimum": 0, "type": "integer" },
+            "type": "object"
+          },
+          "authority_scope": { "enum": ["node"], "type": "string" },
+          "builders": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "allowed_source_repos": { "items": { "type": "string" }, "type": "array" },
+                "builder_id": { "type": "string" },
+                "keys": { "items": { "$ref": "#/components/schemas/KeyView" }, "type": "array" }
+              },
+              "required": ["builder_id", "keys", "allowed_source_repos"],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "freshness": {
+            "additionalProperties": false,
+            "properties": {
+              "expires_at": { "format": "date-time", "type": "string" },
+              "issued_at": { "format": "date-time", "type": "string" },
+              "min_security_version": {
+                "additionalProperties": { "minimum": 0, "type": "integer" },
+                "type": "object"
+              },
+              "revoked_digests": {
+                "items": { "pattern": "^sha256:[0-9a-f]{64}$", "type": "string" },
+                "type": "array"
+              },
+              "revoked_keys": { "items": { "type": "string" }, "type": "array" },
+              "sequence": { "minimum": 0, "type": "integer" }
+            },
+            "required": [
+              "sequence",
+              "issued_at",
+              "expires_at",
+              "revoked_digests",
+              "revoked_keys",
+              "min_security_version"
+            ],
+            "type": ["object", "null"]
+          },
+          "freshness_max_age_s": { "minimum": 0, "type": ["integer", "null"] },
+          "generation": { "pattern": "^[0-9]+$", "type": ["string", "null"] },
+          "latest_record_seq": { "minimum": 0, "type": "integer" },
+          "policy_class": {
+            "enum": ["production", "pre-release", "fixture", null],
+            "type": ["string", "null"]
+          },
+          "publishers": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "allowed_classes": { "items": { "type": "string" }, "type": "array" },
+                "allowed_kinds": { "items": { "type": "string" }, "type": "array" },
+                "keys": { "items": { "$ref": "#/components/schemas/KeyView" }, "type": "array" },
+                "publisher_id": { "type": "string" }
+              },
+              "required": ["publisher_id", "keys", "allowed_kinds", "allowed_classes"],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "revision": { "pattern": "^[0-9]+$", "type": ["string", "null"] },
+          "roots": { "items": { "$ref": "#/components/schemas/KeyView" }, "type": "array" },
+          "source": { "enum": ["journal", "operator", "builtin", "none"], "type": "string" },
+          "unavailable_reason": {
+            "enum": [
+              "no_admissible_policy",
+              "latest_record_unreadable",
+              "latest_record_inadmissible"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "authority_scope",
+          "source",
+          "revision",
+          "policy_class",
+          "generation",
+          "roots",
+          "publishers",
+          "builders",
+          "freshness",
+          "freshness_max_age_s",
+          "anti_rollback"
+        ],
         "type": "object"
       },
       "UploadFailure": {
@@ -991,6 +1366,35 @@
         "x-nv-stx-route-class": "Builtin"
       }
     },
+    "/v1/system/audit": {
+      "get": {
+        "operationId": "system.audit.list",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/AuditEventList" } }
+            },
+            "description": "One page of the node's audit events"
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "422": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "This node's SEAM-18 audit events from its host journal (SEAM-17 §3.12 Evidence row; SEAM-18 §3.10; S6m view v1), oldest first: the compacted audit- files and the live log, each record once, position = the journal sequence number as a decimal string. Query: page_size 1..=500 (default 100; outside the range, or not a decimal, 422 validation_failed, never clamped) and cursor (the opaque next_cursor; a cursor that does not decode, has the wrong version or is bound to another principal, node or filter is 400 MGT_INVALID_CURSOR, identically); any other parameter is 422. A record that does not decode is an item {position, unreadable: true}, never skipped. sealed and verified are false, independent_copy none. Needs an unrestricted node.admin session; an unreadable journal is 503, never an empty list",
+        "x-nv-stx-action": "mgmt:system.audit.list",
+        "x-nv-stx-authority": ["node"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B26",
+        "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-route-class": "Builtin"
+      }
+    },
     "/v1/system/console-bindings": {
       "post": {
         "operationId": "system.console_bindings.create",
@@ -1160,6 +1564,78 @@
         }
       ]
     },
+    "/v1/system/nodes/{node_id}/resource-ownership": {
+      "get": {
+        "operationId": "system.nodes.resource_ownership.get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/NodeResourceOwnership" } }
+            },
+            "description": "The node's resource-ownership records"
+          },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "This node's platform resource-ownership registry (SEAM-17 §3.12 node routes, self only, §3.20; SEAM-26 §3.26 view v1): the records sorted by kind and resource, the owners they name and the registry generation, which is the ETag. Needs an unrestricted node.admin session; a node_id other than this node's is the concealed 404, as for an unknown route; no registry is 503, never an empty list",
+        "x-nv-stx-action": "mgmt:system.nodes.resource_ownership.get",
+        "x-nv-stx-authority": ["node"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B01",
+        "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-route-class": "Builtin"
+      },
+      "parameters": [
+        {
+          "in": "path",
+          "name": "node_id",
+          "required": true,
+          "schema": { "pattern": "^nd_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ]
+    },
+    "/v1/system/nodes/{node_id}/resource-policy": {
+      "get": {
+        "operationId": "system.nodes.resource_policy.get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/NodeResourcePolicy" } }
+            },
+            "description": "The node's effective resource policy"
+          },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "The resource preset and budgets this node's agent applies (SEAM-17 §3.12 node routes, self only; SEAM-19 §3.10 [resources], view v1): node.toml's [resources] after the parser's defaults, the preset as <name>@<revision> and the state and staging budgets in bytes as decimal strings, source node_config and policy_revision null. Needs an unrestricted node.admin session; a node_id other than this node's is the concealed 404, as for an unknown route; no node configuration is 503, never invented values. No ETag",
+        "x-nv-stx-action": "mgmt:system.nodes.resource_policy.get",
+        "x-nv-stx-authority": ["node"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B01",
+        "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-route-class": "Builtin"
+      },
+      "parameters": [
+        {
+          "in": "path",
+          "name": "node_id",
+          "required": true,
+          "schema": { "pattern": "^nd_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ]
+    },
     "/v1/system/nodes/{node_id}/roles": {
       "get": {
         "operationId": "system.nodes.roles.list",
@@ -1213,6 +1689,42 @@
         "security": [{ "session": [] }],
         "summary": "This node's services (SEAM-17 §3.12 node routes, self only; S1.6 S6-R11): the agent and the lb, storage and kms services with their systemd units and state. Needs an unrestricted node.admin session; a node_id other than this node's is the concealed 404, as for an unknown route",
         "x-nv-stx-action": "mgmt:system.nodes.services.list",
+        "x-nv-stx-authority": ["node"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B01",
+        "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-route-class": "Builtin"
+      },
+      "parameters": [
+        {
+          "in": "path",
+          "name": "node_id",
+          "required": true,
+          "schema": { "pattern": "^nd_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
+        }
+      ]
+    },
+    "/v1/system/nodes/{node_id}/topology": {
+      "get": {
+        "operationId": "system.nodes.topology.get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/NodeTopology" } }
+            },
+            "description": "The node's topology tags"
+          },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "This node's placement tags as its node.toml declares them (SEAM-17 §3.12 node routes, self only; SEAM-11 §3.6 view v1): the card's instance label, the deployment profile, the site, rack, server and power_domain tags (null when unset), the tag status (missing with the unset site, rack or server, else unvalidated) and the tag source node_config. Needs an unrestricted node.admin session; a node_id other than this node's is the concealed 404, as for an unknown route; no node configuration is 503, never invented tags. No ETag",
+        "x-nv-stx-action": "mgmt:system.nodes.topology.get",
         "x-nv-stx-authority": ["node"],
         "x-nv-stx-channel-delegable": false,
         "x-nv-stx-dev-only": false,
@@ -1418,7 +1930,13 @@
             "content": {
               "application/json": { "schema": { "$ref": "#/components/schemas/UploadSession" } }
             },
-            "description": "Verification started; inspect the session for its outcome"
+            "description": "Verification started; inspect the session for its outcome",
+            "headers": {
+              "Location": {
+                "description": "the operation's URL, `/v1/operations/{operation_id}`; absent when no operation was created",
+                "schema": { "type": "string" }
+              }
+            }
           },
           "400": { "$ref": "#/components/responses/Problem" },
           "401": { "$ref": "#/components/responses/Problem" },
@@ -1431,6 +1949,95 @@
         "security": [{ "session": [] }],
         "summary": "Verify the whole artifact (SEAM-19 §3.15) and stage it inert; nothing is installed (SEAM-17 §3.14.2, INV-MGT-15)",
         "x-nv-stx-action": "mgmt:system.plugin_packages.uploads.complete",
+        "x-nv-stx-async": "upload_complete",
+        "x-nv-stx-authority": ["node"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B29",
+        "x-nv-stx-idempotency": "required",
+        "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-route-class": "Builtin"
+      }
+    },
+    "/v1/system/trust": {
+      "get": {
+        "operationId": "system.trust.get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/TrustView" } }
+            },
+            "description": "The trust policy view",
+            "headers": {
+              "ETag": {
+                "description": "the quoted decimal generation of the policy, `\"<generation>\"`, the If-Match anchor of `PUT /v1/system/trust`; absent when no policy is present",
+                "schema": { "type": "string" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "The package trust policy this node verifies under (SEAM-19 §3.15; S1.6 S6-R20 trimmed v1): source operator, builtin or none, the generation, the roots, publishers and builders as key_id/alg/fingerprint (never the public key bytes), freshness and anti-rollback; ETag is the generation when a policy is present. Needs an unrestricted node.admin session",
+        "x-nv-stx-action": "mgmt:system.trust.get",
+        "x-nv-stx-authority": ["node"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B29",
+        "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-route-class": "Builtin"
+      },
+      "put": {
+        "operationId": "system.trust.update",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": { "type": "string" }
+          },
+          {
+            "in": "header",
+            "name": "If-Match",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": { "schema": { "$ref": "#/components/schemas/TrustPolicyDocument" } }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/TrustView" } }
+            },
+            "description": "The new trust policy view (or the replay of the same key and body, with Idempotent-Replayed: true)",
+            "headers": {
+              "ETag": {
+                "description": "the quoted decimal generation of the new policy, `\"<generation>\"`",
+                "schema": { "type": "string" }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "409": { "$ref": "#/components/responses/Problem" },
+          "412": { "$ref": "#/components/responses/Problem" },
+          "413": { "$ref": "#/components/responses/Problem" },
+          "428": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "Replace the package trust policy this node verifies under (SEAM-19 §3.15; S1.6 S6-R24): If-Match must be the current policy's ETag (with no current policy every If-Match is stale: the first policy comes only from operator provisioning); the body must parse, be admissible on this build, keep the current policy_class and carry a strictly greater generation. One journal batch holds the 0x8011 record and its mgt.trust.updated audit record, and the policy takes effect only after it is durable. Needs an unrestricted node.admin session; never channel-delegable",
+        "x-nv-stx-action": "mgmt:system.trust.update",
         "x-nv-stx-authority": ["node"],
         "x-nv-stx-channel-delegable": false,
         "x-nv-stx-dev-only": false,

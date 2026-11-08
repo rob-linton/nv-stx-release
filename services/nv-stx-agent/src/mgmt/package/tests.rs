@@ -244,6 +244,643 @@ fn request(method: &str, target: &str, token: Option<&str>, extra: &str, body: &
     r
 }
 
+/// `GET /v1/system/trust` with `token`.
+fn trust_get(h: &Arc<ClaimHost>, token: Option<&str>) -> (u16, String, String) {
+    use nv_stx_mgmt_api::trust::TRUST_PATH;
+    ask(h, request("GET", TRUST_PATH, token, "", b""))
+}
+
+/// The key ID [`admissible_policy_json`] gives the fixture publisher key.
+const TRUST_VIEW_KEY_ID: &str = "trust-view-publisher-1";
+
+/// An admissible (pre-release) policy at `generation` whose publisher key is also its root. The shipped fixture is
+/// `policy_invalid` (policies.expect.json): its pre-release policy lists the reserved `fixture-` key ID, which only a
+/// fixture-class policy may (SEAM-19 INV-DEP-52, F83), and a fixture-class policy is not admissible on a card build.
+/// The same public key under a non-reserved key ID is an admissible pre-release policy in every build.
+fn admissible_policy_json(generation: u64) -> Vec<u8> {
+    let mut v =
+        json(&String::from_utf8(fixture("policy-pre-release-with-fixture-key.json")).unwrap());
+    v["publishers"][0]["keys"][0]["key_id"] = serde_json::json!(TRUST_VIEW_KEY_ID);
+    v["roots"] = v["publishers"][0]["keys"].clone();
+    v["generation"] = serde_json::json!(generation);
+    serde_json::to_vec(&v).unwrap()
+}
+
+/// A claim host whose packages store verifies under `operator` (`d/trust/policy.json`), falling back to the
+/// built-in anchors at `d/builtin.json` only while `operator` does not exist; returns the host, the operator path and
+/// the built-in path.
+fn trust_host(d: &Path) -> (Arc<ClaimHost>, PathBuf, PathBuf) {
+    let store = Arc::new(Mutex::new(
+        Store::open_settled_with(&d.join("journal"), *node().as_bytes(), BUDGETS).unwrap(),
+    ));
+    let j: Arc<Mutex<dyn Journal>> = store;
+    fs::create_dir_all(d.join("trust")).unwrap();
+    let packages = d.join("packages");
+    fs::create_dir_all(&packages).unwrap();
+    let (operator, builtin) = (d.join("trust/policy.json"), d.join("builtin.json"));
+    let p = PackageHost::open(
+        &packages,
+        operator.clone(),
+        card_facts(),
+        NOW_MS,
+        Arc::clone(&j),
+    )
+    .unwrap()
+    .with_builtin_trust(builtin.clone());
+    let h = ClaimHost::open(j, node(), 1_762_400_000_000).unwrap().0;
+    (
+        Arc::new(h.with_packages(Some(Arc::new(p)))),
+        operator,
+        builtin,
+    )
+}
+
+/// `GET /v1/system/trust` (S1.6 S6-R20). DENY: no session is 401 `AUZ_TOKEN_INVALID`; the claim's restricted session
+/// is 403 `AUZ_DENIED` with no policy in the body. ALLOW: node.admin gets the operator policy the verifier runs under
+/// (`source` operator, the generation as revision and ETag, the root and publisher keys as key_id/alg/fingerprint),
+/// and the body holds the public key in neither hex nor base64.
+#[test]
+fn the_trust_view_needs_node_admin_and_shows_the_verifier_policy() {
+    let d = tmp("trust-view");
+    let (h, operator, _) = trust_host(&d.0);
+    fs::write(&operator, admissible_policy_json(7)).unwrap();
+    let (restricted, admin) = tokens(&h);
+    // DENY: no session
+    let (status, _, body) = trust_get(&h, None);
+    assert_eq!(
+        (status, detail(&body)),
+        (401, "AUZ_TOKEN_INVALID".to_owned())
+    );
+    // DENY: the restricted claim session
+    let (status, head, body) = trust_get(&h, Some(&restricted));
+    assert_eq!(
+        (status, detail(&body)),
+        (403, "AUZ_DENIED".to_owned()),
+        "{body}"
+    );
+    assert!(
+        !body.contains("fixture-publisher") && !head.contains("etag"),
+        "{head}{body}"
+    );
+    // ALLOW: node.admin
+    let (status, head, body) = trust_get(&h, Some(&admin));
+    assert_eq!(status, 200, "{body}");
+    assert!(head.contains("etag: \"7\"\r\n"), "{head}");
+    let view: nv_stx_mgmt_api::trust::TrustView = serde_json::from_str(&body).unwrap();
+    let v = json(&body);
+    assert_eq!(
+        (
+            &v["source"],
+            &v["revision"],
+            &v["generation"],
+            &v["policy_class"]
+        ),
+        (
+            &serde_json::json!("operator"),
+            &serde_json::json!("7"),
+            &serde_json::json!("7"),
+            &serde_json::json!("pre-release")
+        )
+    );
+    assert!(view.unavailable_reason.is_none());
+    let fp = "b648ad0180bc93b04c3479fc2731d327d3b75750a009ca7a7ab7e73dc67fe5d5";
+    let key = serde_json::json!({"key_id": TRUST_VIEW_KEY_ID, "alg": "ed25519", "fingerprint": fp});
+    assert_eq!(v["roots"], serde_json::json!([key.clone()]));
+    assert_eq!(v["publishers"][0]["keys"], serde_json::json!([key]));
+    assert_eq!(
+        v["publishers"][0]["allowed_kinds"],
+        serde_json::json!(["core", "debug-tool"])
+    );
+    assert_eq!(
+        v["publishers"][0]["allowed_classes"],
+        serde_json::json!(["core", "debug-tool"])
+    );
+    assert_eq!(v["freshness"]["sequence"], serde_json::json!(1));
+    assert_eq!(v["freshness_max_age_s"], serde_json::json!(86400));
+    // the view is the verifier's own policy: the same load_trust over the same paths
+    let policy = load_trust(&operator, None).unwrap();
+    assert_eq!(view.generation, Some(policy.generation.to_string()));
+    // public key bytes are never in the body, in hex or base64
+    let pk = &policy.roots[0].public_key;
+    assert!(!pk.is_empty());
+    let pk_hex: String = pk.iter().map(|b| format!("{b:02x}")).collect();
+    for leak in [pk_hex.as_str(), "ktjfDqKdrNf8e3x7es5/t08fLpE", "public_key"] {
+        assert!(!body.contains(leak), "{leak}: {body}");
+    }
+}
+
+/// `GET /v1/system/trust` fails closed exactly as `load_trust` does (S1.6 S6-R20). ALLOW: with no operator file the
+/// built-in anchors are the source. DENY (no policy shown): an unparseable operator file is `source` none with
+/// `unavailable_reason` no_admissible_policy and no ETag, never the built-in anchors; with neither file, the same.
+#[test]
+fn the_trust_view_fails_closed_without_an_admissible_policy() {
+    let d = tmp("trust-none");
+    let (h, operator, builtin) = trust_host(&d.0);
+    let (_, admin) = tokens(&h);
+    let none = |head: &str, body: &str| {
+        let v = json(body);
+        assert_eq!(v["source"], serde_json::json!("none"), "{body}");
+        assert_eq!(
+            v["unavailable_reason"],
+            serde_json::json!("no_admissible_policy")
+        );
+        for f in [
+            "revision",
+            "generation",
+            "policy_class",
+            "freshness",
+            "freshness_max_age_s",
+        ] {
+            assert!(v[f].is_null(), "{f}: {body}");
+        }
+        assert_eq!(v["roots"], serde_json::json!([]));
+        assert!(!head.contains("etag"), "{head}");
+    };
+    // neither file
+    let (status, head, body) = trust_get(&h, Some(&admin));
+    assert_eq!(status, 200, "{body}");
+    none(&head, &body);
+    // ALLOW: no operator file, the built-in anchors
+    fs::write(&builtin, admissible_policy_json(3)).unwrap();
+    let (status, head, body) = trust_get(&h, Some(&admin));
+    assert_eq!(
+        (status, &json(&body)["source"]),
+        (200, &serde_json::json!("builtin"))
+    );
+    assert!(head.contains("etag: \"3\"\r\n"), "{head}");
+    // DENY: an unparseable operator file is no policy, never the built-in anchors
+    fs::write(&operator, b"{not json").unwrap();
+    assert!(load_trust(&operator, Some(&builtin)).is_none());
+    let (status, head, body) = trust_get(&h, Some(&admin));
+    assert_eq!(status, 200, "{body}");
+    none(&head, &body);
+}
+
+/// `PUT /v1/system/trust` with `token`, `if_match` and `key` (`None`: the header is absent) and `body`.
+fn trust_put(
+    h: &Arc<ClaimHost>,
+    token: Option<&str>,
+    if_match: Option<&str>,
+    key: Option<&str>,
+    body: &[u8],
+) -> (u16, String, String) {
+    use nv_stx_mgmt_api::trust::TRUST_PATH;
+    let mut extra = String::new();
+    if let Some(k) = key {
+        extra.push_str(&format!("idempotency-key: {k}\r\n"));
+    }
+    if let Some(m) = if_match {
+        extra.push_str(&format!("if-match: {m}\r\n"));
+    }
+    ask(h, request("PUT", TRUST_PATH, token, &extra, body))
+}
+
+/// S6i C5. DENY: with an empty journal and neither the operator file nor the built-in anchors there is no current
+/// policy, so the PUT is 412 `ERR_REVISION_CONFLICT` whose params name `reason` `no_current_policy` and `recovery`
+/// `nv-stxctl trust reprovision`, and nothing is journalled. PRESERVE: a stale If-Match under a current policy is
+/// still a plain 412 without those params.
+#[test]
+fn the_trust_put_without_a_policy_names_the_reason_and_the_recovery() {
+    let d = tmp("trust-put-none");
+    let (h, operator, _) = trust_host(&d.0);
+    let (_, admin) = tokens(&h);
+    let before = journal_frames(&h).len();
+    let (status, _, body) = trust_put(
+        &h,
+        Some(&admin),
+        Some("\"1\""),
+        Some(TRUST_KEY),
+        &admissible_policy_json(2),
+    );
+    assert_eq!(status, 412, "{body}");
+    let v = json(&body);
+    assert_eq!(
+        (&v["params"]["reason"], &v["params"]["recovery"]),
+        (
+            &serde_json::json!("no_current_policy"),
+            &serde_json::json!("nv-stxctl trust reprovision")
+        ),
+        "{body}"
+    );
+    assert_eq!(journal_frames(&h).len(), before, "nothing journalled");
+    // PRESERVE: an operator policy at gen 3 is current; a stale If-Match is 412 without the no-policy params
+    fs::write(&operator, admissible_policy_json(3)).unwrap();
+    let (status, _, body) = trust_put(
+        &h,
+        Some(&admin),
+        Some("\"1\""),
+        Some("trust-put-key-0000000002"),
+        &admissible_policy_json(4),
+    );
+    assert_eq!(status, 412, "{body}");
+    assert!(json(&body)["params"]["reason"].is_null(), "{body}");
+    assert_eq!(journal_frames(&h).len(), before, "nothing journalled");
+}
+
+/// Every frame of `h`'s host journal.
+fn journal_frames(h: &Arc<ClaimHost>) -> Vec<nv_stx_journal::frame::Frame> {
+    h.packages
+        .as_ref()
+        .unwrap()
+        .journal
+        .lock()
+        .unwrap()
+        .frames()
+        .to_vec()
+}
+
+/// The generation in force: `GET /v1/system/trust` (body and ETag) and the verifier's own `effective_trust()` agree
+/// on it, and it comes from the journal.
+fn trust_in_force(h: &Arc<ClaimHost>, admin: &str) -> u64 {
+    let (status, head, body) = trust_get(h, Some(admin));
+    assert_eq!(status, 200, "{body}");
+    let v = json(&body);
+    assert_eq!(v["source"], serde_json::json!("journal"), "{body}");
+    let g: u64 = v["generation"].as_str().unwrap().parse().unwrap();
+    assert!(head.contains(&format!("etag: \"{g}\"\r\n")), "{head}");
+    let (source, policy) = h.packages.as_ref().unwrap().effective_trust();
+    assert_eq!(
+        (source, policy.map(|p| p.generation)),
+        (TrustSource::Journal, Some(g))
+    );
+    g
+}
+
+const TRUST_KEY: &str = "trust-put-key-0000000001";
+
+/// `POST /local/v1/trust/reprovision` on `agent.admin.local` (S1.6 S6-R27), over these trust helpers.
+mod reprovision;
+
+/// S1.6 S6-R24 DENY, from a journalled gen 5 admissible policy: no session 401; the restricted claim session 403
+/// `AUZ_DENIED` (with the right If-Match); no Idempotency-Key; no If-Match 428; a stale `If-Match: "4"` 412; a body at
+/// gen 5 (equal) and gen 4 `DEP_ROLLBACK_REFUSED`; a fixture-class policy (inadmissible in a default build), a class
+/// change and unparseable JSON refused. After each: the journal is unchanged, GET shows gen 5 and the verifier's
+/// `effective_trust()` is gen 5.
+#[test]
+fn the_trust_put_refusals_journal_nothing_and_keep_the_old_policy() {
+    let d = tmp("trust-put-deny");
+    let (h, _, _) = trust_host_seeded(&d.0, &[trust_record_at(5)]);
+    let (restricted, admin) = tokens(&h);
+    assert_eq!(trust_in_force(&h, &admin), 5);
+    let before = journal_frames(&h).len();
+    let gen6 = admissible_policy_json(6);
+    let unchanged = |what: &str| {
+        assert_eq!(journal_frames(&h).len(), before, "{what}: journalled");
+        assert_eq!(trust_in_force(&h, &admin), 5, "{what}: not gen 5");
+    };
+    let refused = |r: (u16, String, String)| (r.0, detail(&r.2));
+    // DENY: no session
+    let r = trust_put(&h, None, Some("\"5\""), Some(TRUST_KEY), &gen6);
+    assert_eq!(refused(r), (401, "AUZ_TOKEN_INVALID".to_owned()));
+    unchanged("no session");
+    // DENY: the restricted claim session, with the right If-Match
+    let r = trust_put(&h, Some(&restricted), Some("\"5\""), Some(TRUST_KEY), &gen6);
+    assert_eq!(refused(r), (403, "AUZ_DENIED".to_owned()));
+    unchanged("restricted");
+    // DENY: no Idempotency-Key
+    let r = trust_put(&h, Some(&admin), Some("\"5\""), None, &gen6);
+    assert_eq!(refused(r).1, "ERR_IDEMPOTENCY_KEY_REQUIRED");
+    unchanged("no key");
+    // DENY: no If-Match
+    let r = trust_put(&h, Some(&admin), None, Some(TRUST_KEY), &gen6);
+    assert_eq!(refused(r), (428, "ERR_PRECONDITION_REQUIRED".to_owned()));
+    unchanged("no If-Match");
+    // DENY: a stale If-Match
+    let r = trust_put(&h, Some(&admin), Some("\"4\""), Some(TRUST_KEY), &gen6);
+    assert_eq!(refused(r), (412, "ERR_REVISION_CONFLICT".to_owned()));
+    unchanged("stale If-Match");
+    // DENY: rollback, an equal and a lower generation
+    for (i, g) in [5u64, 4].into_iter().enumerate() {
+        let key = format!("trust-put-rollback-{i:06}");
+        let r = trust_put(
+            &h,
+            Some(&admin),
+            Some("\"5\""),
+            Some(&key),
+            &admissible_policy_json(g),
+        );
+        assert_eq!(refused(r).1, "DEP_ROLLBACK_REFUSED", "gen {g}");
+        unchanged("rollback");
+    }
+    // DENY: a fixture-class policy (inadmissible in a default build; a class change in any build)
+    let mut fx = json(&String::from_utf8(fixture("policy-fixture.json")).unwrap());
+    fx["generation"] = serde_json::json!(6);
+    let fx = serde_json::to_vec(&fx).unwrap();
+    let parsed = TrustPolicy::from_json(&fx).unwrap();
+    assert_eq!(parsed.policy_class, nv_stx_package::PolicyClass::Fixture);
+    #[cfg(not(feature = "bed-probe-root"))]
+    assert!(!admissible_policy(&parsed));
+    let r = trust_put(
+        &h,
+        Some(&admin),
+        Some("\"5\""),
+        Some("trust-put-fixture-0001"),
+        &fx,
+    );
+    let (status, code) = refused(r);
+    assert!((400..500).contains(&status), "{status}");
+    assert_eq!(code, "MGT_FIELD_INVALID");
+    unchanged("fixture class");
+    // DENY: a class change (pre-release to production), an otherwise admissible policy
+    let mut prod = json(&String::from_utf8(gen6.clone()).unwrap());
+    prod["policy_class"] = serde_json::json!("production");
+    let prod = serde_json::to_vec(&prod).unwrap();
+    let parsed = TrustPolicy::from_json(&prod).unwrap();
+    assert_eq!(parsed.policy_class, nv_stx_package::PolicyClass::Production);
+    assert!(admissible_policy(&parsed));
+    let r = trust_put(
+        &h,
+        Some(&admin),
+        Some("\"5\""),
+        Some("trust-put-class-00001"),
+        &prod,
+    );
+    assert_eq!(refused(r).1, "MGT_FIELD_INVALID");
+    unchanged("class change");
+    // DENY: unparseable JSON
+    let r = trust_put(
+        &h,
+        Some(&admin),
+        Some("\"5\""),
+        Some("trust-put-junk-000001"),
+        b"{not json",
+    );
+    assert_eq!(refused(r).1, "MGT_FIELD_INVALID");
+    unchanged("unparseable");
+}
+
+/// S1.6 S6-R24/R25 ALLOW: node.admin with `If-Match: "5"` and a gen 6 body gets 200 with ETag "6"; the journal gained
+/// exactly one `0x8011` record and one `mgt.trust.updated` audit record, in ONE batch; GET and the verifier then use
+/// gen 6. The same key and body replay with `Idempotent-Replayed`; the same key with another body is
+/// `ERR_IDEMPOTENCY_KEY_REUSED` (DENY, nothing journalled); the old If-Match is now stale. After a restart over the same
+/// state, gen 6 is still in force.
+#[test]
+fn the_trust_put_journals_one_batch_and_takes_effect() {
+    use nv_stx_journal::frame::{FLAG_BATCH_END, FLAG_BATCH_START};
+    let d = tmp("trust-put-allow");
+    let (h, _, _) = trust_host_seeded(&d.0, &[trust_record_at(5)]);
+    let (_, admin) = tokens(&h);
+    let before = journal_frames(&h).len();
+    let gen6 = admissible_policy_json(6);
+    let (status, head, body) = trust_put(&h, Some(&admin), Some("\"5\""), Some(TRUST_KEY), &gen6);
+    assert_eq!(status, 200, "{body}");
+    assert!(head.contains("etag: \"6\"\r\n"), "{head}");
+    assert!(!head.contains("idempotent-replayed"), "{head}");
+    let v = json(&body);
+    assert_eq!(
+        (&v["source"], &v["generation"]),
+        (&serde_json::json!("journal"), &serde_json::json!("6"))
+    );
+    // exactly one batch: the 0x8011 record, then its audit record
+    let frames = journal_frames(&h);
+    let new = &frames[before..];
+    assert_eq!(new.len(), 2);
+    assert_eq!(
+        (new[0].record_type, new[1].record_type),
+        (
+            crate::mgmt::trust_record::RECORD_TYPE,
+            crate::journal::store::AUDIT_RECORD
+        )
+    );
+    assert!(new[0].flags & FLAG_BATCH_START != 0 && new[0].flags & FLAG_BATCH_END == 0);
+    assert!(new[1].flags & FLAG_BATCH_START == 0 && new[1].flags & FLAG_BATCH_END != 0);
+    let (json6, _) =
+        crate::mgmt::trust_record::decode_trust_record(&new[0].payload, new[0].payload_version)
+            .unwrap();
+    assert_eq!(json6, gen6, "the exact bytes the PUT sent");
+    let ev = nv_stx_telemetry::audit::decode(&new[1].payload).unwrap();
+    let ev = ev.event();
+    assert_eq!(
+        ev.kind_code,
+        nv_stx_telemetry::audit::kinds::MGT_TRUST_UPDATED
+    );
+    match ev.details.as_ref().and_then(|d| d.details.as_ref()) {
+        Some(nv_stx_telemetry::audit::proto::audit_details::Details::MgtTrustUpdated(m)) => {
+            assert_eq!((m.from_generation, m.to_generation), (5, 6));
+            assert_eq!(
+                m.policy_sha256,
+                nv_stx_package::digest::hex(&nv_stx_package::sha256(&gen6))
+            );
+            assert_eq!(m.policy_class, "pre-release");
+        }
+        other => panic!("details {other:?}"),
+    }
+    // GET and the verifier use gen 6
+    assert_eq!(trust_in_force(&h, &admin), 6);
+    // the same key and body replay the first answer, journalling nothing
+    let (status, head2, body2) = trust_put(&h, Some(&admin), Some("\"5\""), Some(TRUST_KEY), &gen6);
+    assert_eq!(status, 200, "{body2}");
+    assert!(
+        head2.contains("idempotent-replayed: true\r\n") && head2.contains("etag: \"6\"\r\n"),
+        "{head2}"
+    );
+    assert_eq!(body2, body);
+    assert_eq!(journal_frames(&h).len(), frames.len());
+    // DENY: the same key with another body
+    let (status, _, b) = trust_put(
+        &h,
+        Some(&admin),
+        Some("\"6\""),
+        Some(TRUST_KEY),
+        &admissible_policy_json(7),
+    );
+    assert_eq!(detail(&b), "ERR_IDEMPOTENCY_KEY_REUSED", "{status}");
+    assert_eq!(journal_frames(&h).len(), frames.len());
+    // DENY: the old revision is stale now
+    let (status, _, b) = trust_put(
+        &h,
+        Some(&admin),
+        Some("\"5\""),
+        Some("trust-put-key-0000000002"),
+        &admissible_policy_json(7),
+    );
+    assert_eq!(
+        (status, detail(&b)),
+        (412, "ERR_REVISION_CONFLICT".to_owned())
+    );
+    assert_eq!(journal_frames(&h).len(), frames.len());
+    assert_eq!(trust_in_force(&h, &admin), 6);
+    // a restart over the same state: gen 6 from the journal
+    drop(h);
+    let (h, _, _) = trust_host(&d.0);
+    let (source, policy) = h.packages.as_ref().unwrap().effective_trust();
+    assert_eq!(
+        (source, policy.map(|p| p.generation)),
+        (TrustSource::Journal, Some(6))
+    );
+}
+
+/// A `0x8011` payload of [`admissible_policy_json`] at `generation`.
+fn trust_record_at(generation: u64) -> Vec<u8> {
+    let json = admissible_policy_json(generation);
+    let policy = TrustPolicy::from_json(&json).unwrap();
+    crate::mgmt::trust_record::encode_trust_record(&json, &policy).unwrap()
+}
+
+/// [`trust_host`] over a journal seeded first with `records`, one `0x8011` batch each, so the packages host folds
+/// them at start.
+fn trust_host_seeded(d: &Path, records: &[Vec<u8>]) -> (Arc<ClaimHost>, PathBuf, PathBuf) {
+    use crate::mgmt::trust_record::{PAYLOAD_VERSION, RECORD_TYPE};
+    {
+        let mut s =
+            Store::open_settled_with(&d.join("journal"), *node().as_bytes(), BUDGETS).unwrap();
+        let j: &mut dyn Journal = &mut s;
+        for r in records {
+            j.append_batch(&[(RECORD_TYPE, PAYLOAD_VERSION, r.clone())])
+                .unwrap();
+        }
+    }
+    trust_host(d)
+}
+
+/// S6-R23 ALLOW: with two `0x8011` records (gen 5, then gen 6) the latest is the effective policy, `source` journal,
+/// for both the view and the verifier; the operator file (gen 7) and the built-in anchors (gen 3) on disk are ignored.
+/// A durable append's `set_journal_trust` replaces it (gen 8).
+#[test]
+fn the_latest_journal_trust_record_is_the_policy_and_the_file_is_ignored() {
+    let d = tmp("trust-journal");
+    let (h, operator, builtin) = trust_host_seeded(&d.0, &[trust_record_at(5), trust_record_at(6)]);
+    fs::write(&operator, admissible_policy_json(7)).unwrap();
+    fs::write(&builtin, admissible_policy_json(3)).unwrap();
+    let (_, admin) = tokens(&h);
+    let (status, head, body) = trust_get(&h, Some(&admin));
+    assert_eq!(status, 200, "{body}");
+    let v = json(&body);
+    assert_eq!(
+        (&v["source"], &v["generation"], &v["revision"]),
+        (
+            &serde_json::json!("journal"),
+            &serde_json::json!("6"),
+            &serde_json::json!("6")
+        ),
+        "{body}"
+    );
+    assert!(head.contains("etag: \"6\"\r\n"), "{head}");
+    // the verifier's own source is the same record
+    let p = h.packages.as_ref().unwrap();
+    let (source, policy) = p.effective_trust();
+    assert_eq!(
+        (source, policy.map(|p| p.generation)),
+        (TrustSource::Journal, Some(6))
+    );
+    // the file chain alone would have given the operator file
+    assert_eq!(
+        load_trust(&operator, Some(&builtin)).map(|p| p.generation),
+        Some(7)
+    );
+    // S6h-2's hook: after a durable append the held record is replaced
+    let json8 = admissible_policy_json(8);
+    p.set_journal_trust(json8.clone(), TrustPolicy::from_json(&json8).unwrap());
+    let (_, head, body) = trust_get(&h, Some(&admin));
+    assert_eq!(json(&body)["generation"], serde_json::json!("8"), "{body}");
+    assert!(head.contains("etag: \"8\"\r\n"), "{head}");
+}
+
+/// S6-R23 DENY (fail closed): the latest `0x8011` record is corrupt (key 3 is not the SHA-256 of key 1). Neither the
+/// earlier valid gen 5 record nor the valid operator file (gen 7) nor the built-in anchors (gen 3) comes back: the
+/// view is `source` none with no generation and no ETag, and the verifier has no policy.
+#[test]
+fn a_corrupt_latest_journal_trust_record_is_no_policy_never_a_fallback() {
+    let d = tmp("trust-journal-corrupt");
+    let mut bad = trust_record_at(6);
+    *bad.last_mut().unwrap() ^= 0x01;
+    assert_eq!(
+        crate::mgmt::trust_record::decode_trust_record(&bad, 1)
+            .unwrap_err()
+            .class(),
+        "Digest"
+    );
+    let (h, operator, builtin) = trust_host_seeded(&d.0, &[trust_record_at(5), bad]);
+    fs::write(&operator, admissible_policy_json(7)).unwrap();
+    fs::write(&builtin, admissible_policy_json(3)).unwrap();
+    // PRESERVE: the file and the older record are each a valid policy on their own
+    assert_eq!(
+        load_trust(&operator, Some(&builtin)).map(|p| p.generation),
+        Some(7)
+    );
+    let (_, admin) = tokens(&h);
+    let (status, head, body) = trust_get(&h, Some(&admin));
+    assert_eq!(status, 200, "{body}");
+    let v = json(&body);
+    assert_eq!(v["source"], serde_json::json!("none"), "{body}");
+    // S6i C5: the view names why (the latest record does not decode) and which record (its journal seq)
+    assert_eq!(
+        v["unavailable_reason"],
+        serde_json::json!("latest_record_unreadable")
+    );
+    assert_eq!(
+        v["latest_record_seq"],
+        serde_json::json!(latest_trust_seq(&h)),
+        "{body}"
+    );
+    assert!(
+        v["generation"].is_null() && v["revision"].is_null(),
+        "{body}"
+    );
+    for g in ["\"5\"", "\"7\"", "\"3\""] {
+        assert!(!body.contains(g) && !head.contains(g), "{g}: {head}{body}");
+    }
+    assert!(!head.contains("etag"), "{head}");
+    // the verifier side: no policy
+    let p = h.packages.as_ref().unwrap();
+    let (source, policy) = p.effective_trust();
+    assert_eq!(source, TrustSource::None);
+    assert!(policy.is_none());
+}
+
+/// The journal seq of the latest `0x8011` frame in `h`'s host journal.
+fn latest_trust_seq(h: &Arc<ClaimHost>) -> u64 {
+    journal_frames(h)
+        .iter()
+        .rev()
+        .find(|f| f.record_type == crate::mgmt::trust_record::RECORD_TYPE)
+        .map(|f| f.seq)
+        .unwrap()
+}
+
+/// S6i C5 DENY (a default build): the latest `0x8011` record is a fixture-class policy, which decodes but which no
+/// card build may verify under (SEAM-19 INV-DEP-52). The view is `source` none with `unavailable_reason`
+/// latest_record_inadmissible and that record's journal seq, without a generation or an ETag; the earlier valid
+/// gen 5 record never comes back, and the verifier has no policy.
+#[cfg(not(feature = "bed-probe-root"))]
+#[test]
+fn an_inadmissible_latest_journal_trust_record_names_its_reason_and_seq() {
+    let d = tmp("trust-journal-inadmissible");
+    let mut fx = json(&String::from_utf8(fixture("policy-fixture.json")).unwrap());
+    fx["generation"] = serde_json::json!(6);
+    let fx = serde_json::to_vec(&fx).unwrap();
+    let policy = TrustPolicy::from_json(&fx).unwrap();
+    assert_eq!(policy.policy_class, nv_stx_package::PolicyClass::Fixture);
+    assert!(!admissible_policy(&policy));
+    let record = crate::mgmt::trust_record::encode_trust_record(&fx, &policy).unwrap();
+    // PRESERVE: the record decodes (it is inadmissible, not unreadable)
+    assert!(crate::mgmt::trust_record::decode_trust_record(&record, 1).is_ok());
+    let (h, _, _) = trust_host_seeded(&d.0, &[trust_record_at(5), record]);
+    let seq = latest_trust_seq(&h);
+    let (_, admin) = tokens(&h);
+    let (status, head, body) = trust_get(&h, Some(&admin));
+    assert_eq!(status, 200, "{body}");
+    let v = json(&body);
+    assert_eq!(v["source"], serde_json::json!("none"), "{body}");
+    assert_eq!(
+        v["unavailable_reason"],
+        serde_json::json!("latest_record_inadmissible"),
+        "{body}"
+    );
+    assert_eq!(v["latest_record_seq"], serde_json::json!(seq), "{body}");
+    assert!(
+        v["generation"].is_null() && v["revision"].is_null() && v["policy_class"].is_null(),
+        "{body}"
+    );
+    for g in ["\"5\"", "\"6\""] {
+        assert!(!body.contains(g) && !head.contains(g), "{g}: {head}{body}");
+    }
+    assert!(!head.contains("etag"), "{head}");
+    let (source, policy) = h.packages.as_ref().unwrap().effective_trust();
+    assert_eq!(source, TrustSource::None);
+    assert!(policy.is_none());
+}
+
 fn reservation(kind: &str, version: &str, digest: &str, size: usize) -> Vec<u8> {
     serde_json::to_vec(&serde_json::json!({
         "artifact_kind": kind,
@@ -524,7 +1161,7 @@ fn upload_complete_creates_one_operation_served_across_a_restart() {
         let other = PrincipalId::from_bytes([0x5a; 16]).unwrap();
         let op_id = OperationId::parse_text(&op).unwrap();
         assert!(p.operation(other, false, &op_id).is_none());
-        assert!(p.operations(other, false).is_empty());
+        assert!(p.operations(other, false).unwrap().is_empty());
         assert!(p.operation(other, true, &op_id).is_some());
         // ALLOW over HTTP: the claim's restricted session is not node.admin but is the initiator's own principal (the
         // claim's `admin` account), so the initiator filter shows it its operation; another principal's DENY is the
@@ -615,6 +1252,265 @@ fn a_restart_leaves_an_unsettled_operation_awaiting_reconciliation() {
     assert_eq!(op_frames(&h).len(), 2);
     let admin = login(&h);
     assert_eq!(op_ids(&h, &admin), vec![op]);
+}
+
+/// The journal's `0x0040` records whose key 1 names `id`, decodable or not.
+fn op_records_of(h: &Arc<ClaimHost>, id: &OperationId) -> usize {
+    use nv_stx_mgmt_api::operation as op;
+    let p = h.packages.as_ref().unwrap();
+    let j = p.journal.lock().unwrap();
+    j.frames()
+        .iter()
+        .filter(|f| {
+            f.record_type == op::RECORD_TYPE && op::operation_id_of(&f.payload) == Some(*id)
+        })
+        .count()
+}
+
+/// S1.6 S6-R18 amended (MED-1, XO 8 Nov: "a defined error state, never an older revision"). DENY: operation A has a
+/// valid running rev 1 and then an undecodable rev 2 (the same payload framed as payload_version 2, key 1 still A's
+/// ID); after a restart node.admin's GET of A is 500 `ERR_INTERNAL` whose body is not the rev 1 operation, A is absent
+/// from the list, its initiator (the store check) gets the error and another principal the concealed 404, and start
+/// journals no new `0x0040` record for A (no reconciliation of a corrupt operation). ALLOW: a valid running operation
+/// B in the same journal is still reconciled (rev 2 `awaiting_reconciliation`), listed and served (200).
+#[test]
+fn a_corrupt_operation_is_an_error_never_an_older_rev() {
+    let d = tmp("operations-corrupt");
+    let initiator = PrincipalId::from_bytes([0x5a; 16]).unwrap();
+    let epoch = nv_stx_types::generation::DevelopmentEpoch::new(1).unwrap();
+    let mint = |b: u8| {
+        ops::mint(
+            &PackageUploadId::from_bytes([b; 16]).unwrap(),
+            initiator,
+            None,
+            epoch,
+            NOW_MS,
+        )
+        .unwrap()
+    };
+    let (a, b) = (mint(0x21), mint(0x22));
+    {
+        let h = host(&d.0, card_facts());
+        let _ = tokens(&h);
+        let p = h.packages.as_ref().unwrap();
+        let mut journal = p.journal.lock().unwrap();
+        let (ty, version, payload) = ops::entry(&a).unwrap();
+        assert_eq!(version, 1);
+        journal
+            .append_batch(&[(ty, version, payload.clone())])
+            .unwrap();
+        journal.append_batch(&[ops::entry(&b).unwrap()]).unwrap();
+        // A's rev 2: undecodable (payload_version 2), but key 1 still names A
+        assert!(nv_stx_mgmt_api::operation::decode_operation_record(&payload, 2).is_err());
+        journal.append_batch(&[(ty, 2, payload)]).unwrap();
+    }
+    let h = host(&d.0, card_facts());
+    let admin = login(&h);
+    let (a_id, b_id) = (a.operation_id, b.operation_id);
+    // DENY: node.admin gets the defined error, never the rev 1 operation
+    let (s, body) = op_get(&h, Some(&admin), &a_id.to_text());
+    assert_eq!(s, 500, "{body}");
+    assert_eq!(detail(&body), "ERR_INTERNAL", "{body}");
+    let v = json(&body);
+    assert!(
+        v.get("state").is_none() && v.get("kind").is_none() && v.get("target").is_none(),
+        "{body}"
+    );
+    assert!(!body.contains("running"), "{body}");
+    // DENY: the list lacks A; start journalled nothing for A (rev 1 and the corrupt rev 2 only)
+    assert!(!op_ids(&h, &admin).contains(&a_id.to_text()));
+    assert_eq!(op_records_of(&h, &a_id), 2);
+    let p = h.packages.as_ref().unwrap();
+    assert!(
+        p.operations(initiator, true)
+            .unwrap()
+            .iter()
+            .all(|r| r.operation_id != a_id)
+    );
+    // the initiator of A's last decodable rev gets the error; any other non-admin the concealed 404 (None)
+    assert!(matches!(
+        p.operation(initiator, false, &a_id),
+        Some(Err(()))
+    ));
+    let other = PrincipalId::from_bytes([0x5b; 16]).unwrap();
+    assert!(p.operation(other, false, &a_id).is_none());
+    assert!(matches!(p.operation(other, true, &a_id), Some(Err(()))));
+    // ALLOW: B is reconciled once (its session is gone), listed and served
+    assert_eq!(op_records_of(&h, &b_id), 2);
+    let (s, body) = op_get(&h, Some(&admin), &b_id.to_text());
+    assert_eq!(s, 200, "{body}");
+    assert_eq!(json(&body)["state"], "awaiting_reconciliation", "{body}");
+    assert_eq!(op_ids(&h, &admin), vec![b_id.to_text()]);
+    drop(h);
+    // a second restart: still the error for A, still nothing appended for A or B
+    let h = host(&d.0, card_facts());
+    let admin = login(&h);
+    assert_eq!(op_get(&h, Some(&admin), &a_id.to_text()).0, 500);
+    assert_eq!((op_records_of(&h, &a_id), op_records_of(&h, &b_id)), (2, 2));
+}
+
+/// Every `0x0040` record in the journal, decodable or not.
+fn op_record_count(h: &Arc<ClaimHost>) -> usize {
+    use nv_stx_mgmt_api::operation as op;
+    let p = h.packages.as_ref().unwrap();
+    let j = p.journal.lock().unwrap();
+    j.frames()
+        .iter()
+        .filter(|f| f.record_type == op::RECORD_TYPE)
+        .count()
+}
+
+/// `POST .../complete` with the response head: (status, head, body).
+fn complete_with_head(h: &Arc<ClaimHost>, token: &str, id: &str) -> (u16, String, String) {
+    ask(
+        h,
+        request(
+            "POST",
+            &format!("{UPLOADS_PATH}/{id}/complete"),
+            Some(token),
+            "idempotency-key: ik_complete_0123456789\r\n",
+            b"",
+        ),
+    )
+}
+
+/// Asserts a 202 complete names no operation (no body `operation_id`, no `Location`), and that the settled session
+/// names none either.
+fn completes_without_an_operation(h: &Arc<ClaimHost>, token: &str, id: &str) {
+    let (s, head, b) = complete_with_head(h, token, id);
+    assert_eq!(s, 202, "{b}");
+    assert!(json(&b)["operation_id"].is_null(), "{b}");
+    assert!(
+        !head.to_ascii_lowercase().contains("\r\nlocation:"),
+        "{head}"
+    );
+    let v = settled(h, token, id);
+    assert!(v["operation_id"].is_null(), "{v}");
+}
+
+/// Reserves an upload session and sends all of `artifact` without completing it; returns its ID.
+fn received(h: &Arc<ClaimHost>, token: &str, key: &str, body: &[u8], artifact: &[u8]) -> String {
+    let id = reserved(h, token, key, body);
+    let half = artifact.len() / 2;
+    assert_eq!(put(h, token, &id, 0, &artifact[..half], None).0, 200);
+    let (s, b) = put(h, token, &id, half, &artifact[half..], None);
+    assert_eq!(s, 200, "{b}");
+    id
+}
+
+/// S1.6 S6-R18b (owner, 8 Nov; S6f review MED-1). DENY: the journal holds a valid operation A (rev 1 running, rev 2
+/// succeeded), then one `0x0040` record whose payload is not CBOR, so its key 1 names no operation. After a restart the
+/// store is unreadable: node.admin's GET of A is 500 `ERR_INTERNAL` whose body is neither A's running nor its succeeded
+/// state, an unknown ID is the same 500, no session is still the 401, the list is 500 (store check: for a non-admin
+/// too), start appends no `0x0040` record, and a new upload's complete answers 202 with no `operation_id` and no
+/// `Location`, adding no `0x0040` record through verification. ALLOW: the same journal before the bad record serves A
+/// as 200 succeeded.
+#[test]
+fn an_unreadable_operations_store_fails_closed() {
+    use nv_stx_mgmt_api::operation as op;
+    let d = tmp("operations-unreadable");
+    let artifact = fixture("valid-signed-fixture.nvx");
+    let body = reservation("core", "0.3.0", SIGNED_DIGEST, artifact.len());
+    let initiator = PrincipalId::from_bytes([0x5a; 16]).unwrap();
+    let a = ops::mint(
+        &PackageUploadId::from_bytes([0x21; 16]).unwrap(),
+        initiator,
+        None,
+        nv_stx_types::generation::DevelopmentEpoch::new(1).unwrap(),
+        NOW_MS,
+    )
+    .unwrap();
+    let a2 = ops::next(&a, OperationState::Succeeded, None, NOW_MS + 1);
+    let a_id = a.operation_id.to_text();
+    let id = {
+        let h = host(&d.0, card_facts());
+        let (_, admin) = tokens(&h);
+        let id = received(&h, &admin, "ik_unreadable_0123456789", &body, &artifact);
+        let p = h.packages.as_ref().unwrap();
+        let mut journal = p.journal.lock().unwrap();
+        journal.append_batch(&[ops::entry(&a).unwrap()]).unwrap();
+        journal.append_batch(&[ops::entry(&a2).unwrap()]).unwrap();
+        id
+    };
+    {
+        // ALLOW: without the bad record A is served as succeeded
+        let h = host(&d.0, card_facts());
+        let admin = login(&h);
+        let (s, b) = op_get(&h, Some(&admin), &a_id);
+        assert_eq!(s, 200, "{b}");
+        assert_eq!(json(&b)["state"], "succeeded", "{b}");
+        assert_eq!(op_record_count(&h), 2);
+        let p = h.packages.as_ref().unwrap();
+        assert!(op::operation_id_of(&[0xff, 0xff]).is_none());
+        p.journal
+            .lock()
+            .unwrap()
+            .append_batch(&[(op::RECORD_TYPE, 1, vec![0xff, 0xff])])
+            .unwrap();
+    }
+    let h = host(&d.0, card_facts());
+    let admin = login(&h);
+    // DENY: start appended nothing
+    assert_eq!(op_record_count(&h), 3);
+    let (s, b) = op_get(&h, Some(&admin), &a_id);
+    assert_eq!(s, 500, "{b}");
+    assert_eq!(detail(&b), "ERR_INTERNAL", "{b}");
+    assert!(json(&b).get("state").is_none(), "{b}");
+    assert!(!b.contains("succeeded") && !b.contains("running"), "{b}");
+    let unknown = OperationId::from_bytes([0x33; 16]).unwrap().to_text();
+    let (s, b) = op_get(&h, Some(&admin), &unknown);
+    assert_eq!((s, detail(&b)), (500, "ERR_INTERNAL".to_owned()), "{b}");
+    assert_eq!(op_get(&h, None, &a_id).0, 401);
+    let (s, _, b) = ask(&h, request("GET", "/v1/operations", Some(&admin), "", b""));
+    assert_eq!(s, 500, "{b}");
+    assert_eq!(detail(&b), "ERR_INTERNAL", "{b}");
+    let p = h.packages.as_ref().unwrap();
+    let other = PrincipalId::from_bytes([0x5b; 16]).unwrap();
+    assert!(p.operations(other, false).is_err());
+    assert!(matches!(
+        p.operation(other, false, &a.operation_id),
+        Some(Err(()))
+    ));
+    // DENY: no mint, and nothing appended through verification
+    completes_without_an_operation(&h, &admin, &id);
+    assert_eq!(op_record_count(&h), 3);
+}
+
+/// S1.6 S6-R18 (S6f review LOW-1). DENY: an upload session whose operation is corrupt (a valid running rev 1, then
+/// an undecodable rev 2 whose key 1 still names it) completes after a restart with a 202 that names no operation (no
+/// `operation_id`, no `Location`), and no `0x0040` record is added through verification. ALLOW: the corrupt-free
+/// path is `upload_complete_creates_one_operation_served_across_a_restart`.
+#[test]
+fn a_corrupt_linked_upload_completes_without_an_operation() {
+    let d = tmp("operations-corrupt-linked");
+    let artifact = fixture("valid-signed-fixture.nvx");
+    let body = reservation("core", "0.3.0", SIGNED_DIGEST, artifact.len());
+    let id = {
+        let h = host(&d.0, card_facts());
+        let (_, admin) = tokens(&h);
+        let id = received(&h, &admin, "ik_corrupt_linked_0123456789", &body, &artifact);
+        let rec = ops::mint(
+            &PackageUploadId::parse_text(&id).unwrap(),
+            PrincipalId::from_bytes([0x5a; 16]).unwrap(),
+            None,
+            nv_stx_types::generation::DevelopmentEpoch::new(1).unwrap(),
+            NOW_MS,
+        )
+        .unwrap();
+        let (ty, version, payload) = ops::entry(&rec).unwrap();
+        let p = h.packages.as_ref().unwrap();
+        let mut journal = p.journal.lock().unwrap();
+        journal
+            .append_batch(&[(ty, version, payload.clone())])
+            .unwrap();
+        journal.append_batch(&[(ty, 2, payload)]).unwrap();
+        id
+    };
+    let h = host(&d.0, card_facts());
+    let admin = login(&h);
+    assert_eq!(op_record_count(&h), 2);
+    completes_without_an_operation(&h, &admin, &id);
+    assert_eq!(op_record_count(&h), 2);
 }
 
 #[test]
@@ -1058,6 +1954,179 @@ fn chunks_are_bounded_checked_and_idempotent() {
     );
 }
 
+/// [`host`] whose packages store is opened as `open_for_node` opens it, with node.toml's `staging_budget_bytes` set to
+/// `configured` (it enforces [`effective_staging_budget`] of it).
+fn budget_host(d: &Path, configured: u64) -> Arc<ClaimHost> {
+    let j: Arc<Mutex<dyn Journal>> = Arc::new(Mutex::new(
+        Store::open_settled_with(&d.join("journal"), *node().as_bytes(), BUDGETS).unwrap(),
+    ));
+    let trust = d.join("trust");
+    fs::create_dir_all(&trust).unwrap();
+    fs::write(trust.join("policy.json"), fixture("policy-fixture.json")).unwrap();
+    let packages = d.join("packages");
+    fs::create_dir_all(&packages).unwrap();
+    let mut p = PackageHost::open_with_budget(
+        &packages,
+        trust.join("policy.json"),
+        card_facts(),
+        NOW_MS,
+        Arc::clone(&j),
+        NonZeroU64::new(configured).unwrap(),
+    )
+    .unwrap();
+    p.progress_stride = 1;
+    let h = ClaimHost::open(j, node(), 1_762_400_000_000).unwrap().0;
+    Arc::new(h.with_packages(Some(Arc::new(p))))
+}
+
+/// Every journal frame (any record type).
+fn frame_count(h: &Arc<ClaimHost>) -> usize {
+    let p = h.packages.as_ref().unwrap();
+    let j = p.journal.lock().unwrap();
+    j.frames().len()
+}
+
+const MIB: u64 = 1024 * 1024;
+
+/// XO ruling on #1279 (a): node.toml's staging budget is enforced at upload create. DENY: with the budget lowered to
+/// 1 MiB, a reservation of 1 MiB + 1 is 413 `ERR_LIMIT_EXCEEDED`, and nothing is reserved, journalled or created on
+/// disk; a second session that would take the open sessions' reserved bytes past the budget is refused too, with
+/// nothing journalled; a real artifact over a budget one byte below its size is refused at create. ALLOW: exactly
+/// 1 MiB is reserved (201). The sink half is `a_signed_artifact_stages_under_a_lowered_staging_budget`.
+#[test]
+fn an_upload_over_a_lowered_staging_budget_is_refused() {
+    let d = tmp("budget-deny");
+    let h = budget_host(&d.0, MIB);
+    let (_, admin) = tokens(&h);
+    let frames = frame_count(&h);
+    // DENY: one byte over the budget
+    let over = reservation("core", "0.3.0", SIGNED_DIGEST, (MIB + 1) as usize);
+    let (s, b) = reserve(&h, &admin, "ik_over_0123456789ab", &over);
+    assert_eq!((s, detail(&b)), (413, "ERR_LIMIT_EXCEEDED".to_owned()));
+    assert_eq!(frame_count(&h), frames, "a refused create journals nothing");
+    assert_eq!(
+        upload_dirs(&d.0).len(),
+        0,
+        "a refused create reserves nothing"
+    );
+    // ALLOW: exactly the budget
+    let at = reservation("core", "0.3.0", SIGNED_DIGEST, MIB as usize);
+    let (s, b) = reserve(&h, &admin, "ik_at_0123456789abcd", &at);
+    assert_eq!(s, 201, "{b}");
+    assert_eq!(upload_dirs(&d.0).len(), 1);
+    // DENY: the open sessions' reserved bytes together stay within the same budget
+    let frames = frame_count(&h);
+    let more = reservation("core", "0.3.1", SIGNED_DIGEST, 1);
+    let (s, b) = reserve(&h, &admin, "ik_more_0123456789ab", &more);
+    assert_eq!(detail(&b), "ERR_LIMIT_EXCEEDED", "{s} {b}");
+    assert_eq!(frame_count(&h), frames);
+    assert_eq!(upload_dirs(&d.0).len(), 1);
+
+    // DENY: a real artifact's size over a budget one byte below it is refused at create
+    let artifact = fixture("valid-signed-fixture.nvx");
+    let d = tmp("budget-tight");
+    let h = budget_host(&d.0, artifact.len() as u64 - 1);
+    let (_, admin) = tokens(&h);
+    let (s, b) = reserve(
+        &h,
+        &admin,
+        "ik_tight_0123456789a",
+        &reservation("core", "0.3.0", SIGNED_DIGEST, artifact.len()),
+    );
+    assert_eq!((s, detail(&b)), (413, "ERR_LIMIT_EXCEEDED".to_owned()));
+}
+
+/// XO ruling on #1279 (a), the sink half: under a lowered 1 MiB staging budget a signed artifact uploads, verifies and
+/// stages, so DirSink holds the same budget create enforces. The fixture key is trusted only through a fixture-class
+/// policy, which only a `bed-probe-root` build honours (as `a_signed_artifact_is_verified_and_staged_inert`).
+#[cfg(feature = "bed-probe-root")]
+#[test]
+fn a_signed_artifact_stages_under_a_lowered_staging_budget() {
+    let d = tmp("budget-allow");
+    let h = budget_host(&d.0, MIB);
+    let (_, admin) = tokens(&h);
+    let artifact = fixture("valid-signed-fixture.nvx");
+    assert!((artifact.len() as u64) < MIB);
+    let v = upload(
+        &h,
+        &admin,
+        "ik_budget_0123456789",
+        &reservation("core", "0.3.0", SIGNED_DIGEST, artifact.len()),
+        &artifact,
+    );
+    assert_eq!(v["state"], "verified", "{v}");
+    assert_eq!(staged(&d.0), vec![SIGNED_DIGEST.to_owned()]);
+}
+
+/// The reservation SUM under a lowered staging budget (1 MiB), both halves. ALLOW: two open sessions of 512 KiB each
+/// bring the reserved bytes EXACTLY to the budget and both are created (201). DENY: a third create of one byte would
+/// take the sum past the budget and is refused `ERR_LIMIT_EXCEEDED` (400, the aggregate bound's status), journalling
+/// and creating nothing.
+#[test]
+fn the_reservation_sum_may_reach_the_staging_budget_exactly() {
+    let d = tmp("budget-sum");
+    let h = budget_host(&d.0, MIB);
+    let (_, admin) = tokens(&h);
+    let half = (MIB / 2) as usize;
+    // ALLOW: 512 KiB + 512 KiB = the budget
+    let first = reservation("core", "0.3.0", SIGNED_DIGEST, half);
+    let (s, b) = reserve(&h, &admin, "ik_sum_a_0123456789a", &first);
+    assert_eq!(s, 201, "{b}");
+    let second = reservation("core", "0.3.1", GENERIC_DIGEST, half);
+    let (s, b) = reserve(&h, &admin, "ik_sum_b_0123456789a", &second);
+    assert_eq!(s, 201, "the sum may reach the budget exactly: {b}");
+    assert_eq!(upload_dirs(&d.0).len(), 2);
+    // DENY: one byte more over the full sum. The aggregate bound answers the registry status of ERR_LIMIT_EXCEEDED
+    // (400, `Refusal::problem`), not the 413 a single over-budget reservation gets. SEAM-17 owner ruling (nv-stx3,
+    // 8 Nov 2026): the sum refusal renders ERR_LIMIT_EXCEEDED at its registry status, 400; the single-reservation
+    // refusal stays 413
+    let frames = frame_count(&h);
+    let more = reservation("core", "0.3.2", SIGNED_DIGEST, 1);
+    let (s, b) = reserve(&h, &admin, "ik_sum_c_0123456789a", &more);
+    assert_eq!((s, detail(&b)), (400, "ERR_LIMIT_EXCEEDED".to_owned()));
+    assert_eq!(frame_count(&h), frames, "a refused create journals nothing");
+    assert_eq!(upload_dirs(&d.0).len(), 2);
+}
+
+/// XO ruling on #1279 (a): the packages store enforces `min(node.toml, MAX_TOTAL_SIZE)`, the value
+/// [`effective_staging_budget`] gives, so a configured value above 2 GiB enforces 2 GiB; the resource-policy view
+/// reports this value under `enforced.staging_budget_bytes`. DENY: on a store configured with 4 GiB, a reservation of
+/// 2 GiB + 1 is 413; ALLOW: 2 GiB is reserved.
+#[test]
+fn the_staging_budget_enforced_is_min_of_configured_and_two_gib() {
+    let two_gib = MAX_TOTAL_SIZE;
+    assert_eq!(two_gib, 2_147_483_648);
+    for (configured, want) in [
+        (MIB, MIB),
+        (two_gib - 1, two_gib - 1),
+        (two_gib, two_gib),
+        (two_gib + 1, two_gib),
+        (4 * 1024 * MIB, two_gib),
+        (u64::MAX, two_gib),
+    ] {
+        let d = tmp("budget-view");
+        let h = budget_host(&d.0, configured);
+        let enforced = h.packages.as_ref().unwrap().staging_budget.get();
+        assert_eq!(enforced, want, "{configured}");
+        assert_eq!(
+            effective_staging_budget(NonZeroU64::new(configured).unwrap()).get(),
+            want,
+            "{configured}"
+        );
+    }
+    // behaviourally: a 4 GiB node.toml value enforces 2 GiB at create
+    let d = tmp("budget-4g");
+    let h = budget_host(&d.0, 4 * 1024 * MIB);
+    let (_, admin) = tokens(&h);
+    let over = reservation("core", "0.3.0", SIGNED_DIGEST, (two_gib + 1) as usize);
+    let (s, b) = reserve(&h, &admin, "ik_4g_over_012345678", &over);
+    assert_eq!((s, detail(&b)), (413, "ERR_LIMIT_EXCEEDED".to_owned()));
+    assert_eq!(upload_dirs(&d.0).len(), 0);
+    let at = reservation("core", "0.3.0", SIGNED_DIGEST, two_gib as usize);
+    let (s, b) = reserve(&h, &admin, "ik_4g_at_0123456789a", &at);
+    assert_eq!(s, 201, "{b}");
+}
+
 #[test]
 fn the_staging_sink_bounds_what_an_unverified_manifest_declares() {
     // review H1: files reach the sink before the signature is checked, so the sink bounds them itself
@@ -1095,6 +2164,100 @@ fn the_staging_sink_bounds_what_an_unverified_manifest_declares() {
         io::ErrorKind::StorageFull
     );
     assert!(!d.0.join("big").exists());
+}
+
+/// XO order "enforce ... in DirSink, with a deny test", DirSink alone at a 1 KiB budget. ALLOW: files declaring 1024
+/// bytes together are staged whole. DENY: one more declared byte is refused with the budget error before its file is
+/// created, and a fresh sink refuses a single file declaring 1025 bytes the same way; neither file is left in place.
+#[test]
+fn the_staging_sink_refuses_one_byte_past_its_budget() {
+    let budget_error = |e: io::Error| (e.kind(), e.to_string());
+    let refused = (
+        io::ErrorKind::StorageFull,
+        "the staging budget is exhausted".to_owned(),
+    );
+    let d = tmp("sink-1k");
+    let mut s = DirSink::new(d.0.clone(), 1024, 0);
+    // ALLOW: 1000 + 24 = the budget
+    s.begin_file("bin/a", 1000).unwrap();
+    s.write(&[1u8; 1000]).unwrap();
+    s.end_file().unwrap();
+    s.begin_file("share/b", 24).unwrap();
+    s.write(&[2u8; 24]).unwrap();
+    s.end_file().unwrap();
+    assert_eq!(fs::read(d.0.join("bin/a")).unwrap().len(), 1000);
+    assert_eq!(fs::read(d.0.join("share/b")).unwrap().len(), 24);
+    // DENY: one byte past the budget
+    assert_eq!(
+        budget_error(s.begin_file("share/c", 1).unwrap_err()),
+        refused
+    );
+    assert!(!d.0.join("share/c").exists());
+    // DENY: one file of the budget plus one byte
+    let d = tmp("sink-1k-one");
+    let mut s = DirSink::new(d.0.clone(), 1024, 0);
+    assert_eq!(
+        budget_error(s.begin_file("bin/big", 1025).unwrap_err()),
+        refused
+    );
+    assert!(!d.0.join("bin/big").exists());
+}
+
+/// The declared unpacked sizes of `valid-signed-fixture.nvx`'s files (90 + 1520 + 61 + 46), what DirSink counts
+/// against the budget; its manifest `total_size_bytes` is the stored total, 1685 (step 2 holds it to that).
+const SIGNED_UNPACKED: u64 = 1717;
+
+/// [`PackageHost::verify_and_stage`] of the signed fixture, placed as an upload's artifact, under staging budget
+/// `budget`.
+fn stage_signed_under(d: &Path, budget: u64) -> Result<Staged, UploadFailure> {
+    let h = budget_host(d, budget);
+    let p = h.packages.as_ref().unwrap();
+    let id = "up_budget_stage";
+    let dir = p.dir_of(id);
+    fs::create_dir_all(&dir).unwrap();
+    let artifact = fixture("valid-signed-fixture.nvx");
+    fs::write(dir.join(ARTIFACT_FILE), &artifact).unwrap();
+    let r: UploadReservation =
+        serde_json::from_slice(&reservation("core", "0.3.0", SIGNED_DIGEST, artifact.len()))
+            .unwrap();
+    p.verify_and_stage(id, &r)
+}
+
+/// XO order "enforce ... in DirSink, with a deny test", through [`PackageHost::verify_and_stage`]: the sink the host
+/// builds holds the host's staging budget. DENY: under a budget one byte below the fixture's declared unpacked bytes,
+/// the verification is refused by DirSink's budget before the verifier evaluates the manifest (no step, so neither a
+/// signature code nor step 8's `DEP_PRESET_UNFIT`), and nothing is left under `staged/`, not even the `.tmp-` tree.
+/// CONTROL: under exactly those bytes the budget no longer refuses: a default build fails later, at the signature
+/// (the fixture key is not honoured), and a `bed-probe-root` build stages the artifact.
+#[test]
+fn verify_and_stage_refuses_unpacked_bytes_over_the_staging_budget() {
+    let d = tmp("budget-stage-deny");
+    match stage_signed_under(&d.0, SIGNED_UNPACKED - 1) {
+        Ok(_) => panic!("staged over the staging budget"),
+        Err(f) => {
+            assert_eq!(f.code, name(err::ERR_INTERNAL), "{}", f.detail);
+            assert!(
+                f.detail.contains("the staging budget is exhausted"),
+                "{}",
+                f.detail
+            );
+            assert!(f.step.is_none(), "{}", f.detail);
+        }
+    }
+    assert!(staged(&d.0).is_empty(), "{:?}", staged(&d.0));
+    // CONTROL: the same artifact under exactly its unpacked bytes gets past the budget
+    let d = tmp("budget-stage-allow");
+    match stage_signed_under(&d.0, SIGNED_UNPACKED) {
+        Ok(_) if cfg!(feature = "bed-probe-root") => {
+            assert_eq!(staged(&d.0), vec![SIGNED_DIGEST.to_owned()]);
+        }
+        Ok(_) => panic!("staged in a default build: only a bed build trusts the fixture key"),
+        Err(f) => {
+            assert!(!f.detail.contains("staging budget"), "{}", f.detail);
+            assert_eq!(f.code, "DEP_SIGNATURE_REQUIRED", "{}", f.detail);
+            assert!(staged(&d.0).is_empty());
+        }
+    }
 }
 
 #[test]
@@ -1160,7 +2323,7 @@ fn verify_generic(facts: &PlatformFacts, mode: AdmissionMode) -> Option<(&'stati
         platform: facts,
         // step 6 against `facts`' own inventory, so a test can vary the node's ABIs (the installation basis)
         abi_basis: AbiBasis::InstalledHost,
-        staging_budget_bytes: STAGING_BUDGET,
+        staging_budget_bytes: MAX_TOTAL_SIZE,
         expected_digest: Some(GENERIC_DIGEST.parse().unwrap()),
         now_unix_s: Some(NOW_MS / 1000),
         // a core artifact: step 8's extension checks (and so the ceilings) never run for it; node scope as in production
@@ -2334,7 +3497,7 @@ fn verify_worker_plugin(
         trust: Some(&trust),
         platform: &facts,
         abi_basis: basis,
-        staging_budget_bytes: STAGING_BUDGET,
+        staging_budget_bytes: MAX_TOTAL_SIZE,
         expected_digest: Some(WORKER_PLUGIN_DIGEST.parse().unwrap()),
         now_unix_s: Some(NOW_MS / 1000),
         install_authority: nv_stx_package::InstallAuthority::Node,
@@ -2715,6 +3878,7 @@ fn a_session_completes_only_under_the_mode_it_was_reserved_under() {
                 .as_ref()
                 .unwrap()
                 .operations(PrincipalId::from_bytes([0x5a; 16]).unwrap(), true)
+                .unwrap()
                 .is_empty()
         );
         assert!(staged(&d.0).is_empty());

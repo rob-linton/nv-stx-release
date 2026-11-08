@@ -40,7 +40,10 @@ use zeroize::Zeroizing;
 
 use super::multipart::CompletePlan;
 use crate::meta::MetaHeader;
-use crate::session::streams::{Client, EventError, EventSent, Inbound, OpenError, Stream};
+use crate::session::relay::{self, Fenced, Relay, StreamSlots};
+use crate::session::streams::{
+    Client, EventBody, EventError, EventSent, Inbound, OpenError, Stream,
+};
 use crate::session::{ExecPeer, Hop};
 
 /// The most payload bytes one inline PUT window carries: the 64 KiB §3.3 frame bound less the `StreamEvent` framing
@@ -53,6 +56,11 @@ pub(crate) const INLINE_WINDOW: usize = 61_440;
 const PLAN_WINDOW: u32 = 262_144;
 /// `TransportPlan.initial_window_credits`.
 const PLAN_CREDITS: u32 = 4;
+/// (operator q44 R-E) Released relay slots are granted again in batches of this many: half the stream's slots, so
+/// storage always holds grants while the lb writes, at one event credit per batch.
+const REGRANT_BATCH: usize = relay::POOL_SLOTS / 2;
+// a relay plan's window is exactly one slot (SEAM-08 validate_plan): the GET plan's window is the slot size
+const _: () = assert!(PLAN_WINDOW == exec::RELAY_SLOT_SIZE);
 /// SEAM-09 payload class of an object body.
 const PLAN_CLASS: u32 = 0x0401;
 /// SEAM-08 §3.28 `op_class`: 1 `READ`, 2 `WRITE`.
@@ -171,6 +179,28 @@ impl PutMetadata {
                 .as_ref()
                 .map(|c| c.as_bytes().to_vec())
                 .unwrap_or_default(),
+            user_metadata,
+        }
+    }
+
+    /// A version's stored metadata, as its read plan answered it (`LbReadPlan` fields 14 and 15): what a CopyObject
+    /// under the `COPY` metadata directive gives its destination (S3: the source's `Content-Type` and user metadata).
+    /// The entries were stored under SEAM-03 R3, the same bound `PutTarget` 5/6 carries; they are sorted by name here,
+    /// as [`PutMetadata::from_args`] sorts, so the wire keeps one encoding.
+    pub(crate) fn from_stored(
+        content_type: &[u8],
+        entries: &[nv_stx_metadata::lb_adapter::UserMetadataEntry],
+    ) -> PutMetadata {
+        let mut user_metadata: Vec<px::UserMetadataEntry> = entries
+            .iter()
+            .map(|e| px::UserMetadataEntry {
+                name: e.name.clone(),
+                value: e.value.clone(),
+            })
+            .collect();
+        user_metadata.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+        PutMetadata {
+            content_type: content_type.to_vec(),
             user_metadata,
         }
     }
@@ -300,13 +330,43 @@ pub(crate) enum Window {
         body: crate::session::streams::Body,
         at: std::ops::Range<usize>,
     },
+    /// (operator q44 R-E) The first `len` bytes of a relay slot storage posted: read in place, never copied. The slot
+    /// stays this stream's, and storage writes it again only after the lb grants it again, once this window is written.
+    Slot {
+        relay: std::sync::Arc<Relay>,
+        slot: u32,
+        len: usize,
+    },
 }
 
 impl Window {
-    fn as_slice(&self) -> &[u8] {
+    /// The window's bytes: a relay slot's are held as a read for as long as the view lives (the lb cannot clear the
+    /// slot under it, nv-stx4's review M4).
+    fn bytes(&self) -> WindowBytes<'_> {
         match self {
-            Window::Owned(v) => v,
-            Window::Frame { body, at } => body.get(at.clone()).unwrap_or_default(),
+            Window::Owned(v) => WindowBytes::Plain(v),
+            Window::Frame { body, at } => {
+                WindowBytes::Plain(body.get(at.clone()).unwrap_or_default())
+            }
+            Window::Slot { relay, slot, len } => relay
+                .bytes(*slot, *len)
+                .map_or(WindowBytes::Plain(&[]), WindowBytes::Slot),
+        }
+    }
+}
+
+/// A [`Window`]'s bytes while they are written.
+enum WindowBytes<'a> {
+    Plain(&'a [u8]),
+    Slot(nv_stx_transport::local_ipc::relay::SlotRead<'a>),
+}
+
+impl core::ops::Deref for WindowBytes<'_> {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        match self {
+            WindowBytes::Plain(b) => b,
+            WindowBytes::Slot(r) => r,
         }
     }
 }
@@ -386,12 +446,21 @@ impl<'w, W: AsyncWrite + Unpin> GetOut<'w, W> {
         self.head.is_none() && !self.pending
     }
 
-    /// The next window: the one held before it goes to the client.
-    async fn window(&mut self, bytes: impl Into<Window>) -> std::io::Result<()> {
+    /// The next window: the one held before it goes to the client, and is returned once written (a relay slot is
+    /// granted again only then).
+    async fn window(&mut self, bytes: impl Into<Window>) -> std::io::Result<Option<Window>> {
         match self.held.replace(bytes.into()) {
-            Some(prev) => self.write(prev.as_slice()).await,
-            None => Ok(()),
+            Some(prev) => {
+                let written = self.write(&prev.bytes()).await;
+                written.map(|()| Some(prev))
+            }
+            None => Ok(None),
         }
+    }
+
+    /// The held window is dropped unwritten: the GET failed, and its slot may go back to the pool.
+    fn discard(&mut self) {
+        self.held = None;
     }
 
     /// The head, if not yet written, then `bytes`.
@@ -412,8 +481,8 @@ impl<'w, W: AsyncWrite + Unpin> GetOut<'w, W> {
     /// Storage's `Completed` was accepted: the held window, then the flush.
     async fn finish(&mut self) -> std::io::Result<()> {
         let last = self.held.take();
-        self.write(last.as_ref().map_or(&[][..], Window::as_slice))
-            .await?;
+        let bytes = last.as_ref().map(Window::bytes);
+        self.write(bytes.as_deref().unwrap_or_default()).await?;
         tokio::time::timeout(self.idle, self.out.flush())
             .await
             .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))?
@@ -845,15 +914,19 @@ impl ExecClient {
         parts: DispatchParts,
         target: px::target_identity::Kind,
         credit: px::credit_ref::Kind,
+        relay: bool,
     ) -> Result<Stream, ExecFail> {
         // a GET's plan carries its release token; a PUT's and a DELETE's carry none (SEAM-08 validate_plan)
         let read = matches!(target, px::target_identity::Kind::Read(_));
-        // only a PUT or a part (its body and permit) and a continued Complete (its CompleteParts, SEAM-08 §3.3) send
-        // after their Dispatch; a GET's and a unary operation's half closes with it
-        let close = !matches!(
-            &target,
-            px::target_identity::Kind::Put(_) | px::target_identity::Kind::Part(_)
-        ) && !matches!(&target, px::target_identity::Kind::Complete(c) if c.continued);
+        // only a PUT or a part (its body and permit), a continued Complete (its CompleteParts, SEAM-08 §3.3) and a relay
+        // GET (its slot grants, operator q44 R-E) send after their Dispatch; a GET's and a unary operation's half closes
+        // with it
+        let close = !relay
+            && !matches!(
+                &target,
+                px::target_identity::Kind::Put(_) | px::target_identity::Kind::Part(_)
+            )
+            && !matches!(&target, px::target_identity::Kind::Complete(c) if c.continued);
         // a PUT, a part or a GET carries a body; a DELETE and the other upload operations are unary
         let stream = matches!(
             target,
@@ -873,7 +946,11 @@ impl ExecClient {
             target: Some(px::TargetIdentity { kind: Some(target) }),
             credit: Some(px::CreditRef { kind: Some(credit) }),
             transport: Some(px::TransportPlan {
-                kind: exec::TRANSPORT_LOCAL_IPC,
+                kind: if relay {
+                    exec::TRANSPORT_LOCAL_RELAY
+                } else {
+                    exec::TRANSPORT_LOCAL_IPC
+                },
                 protection: exec::PROTECTION_LOCAL_PROCESS,
                 suite: 0,
                 window_size: PLAN_WINDOW,
@@ -1006,9 +1083,9 @@ impl ExecClient {
         timer.end("exec.reserve", grant.is_ok());
         let grant = grant?;
         let timer = crate::bed_spans::Timer::start();
-        let dispatched = self.dispatch(h, parts, target, grant).await;
+        let dispatched = self.dispatch(h, parts, target, grant, false).await;
         timer.end("exec.dispatch", dispatched.is_ok());
-        let stream = Owned(dispatched?);
+        let stream = Owned(dispatched?, None);
         let until = until(h.deadline);
         let scope = h.scope.clone();
         let mut put = PutStream {
@@ -1072,6 +1149,33 @@ impl ExecClient {
             .await
     }
 
+    /// (operator q44 R-E) The relay slots for one GET of `h`'s namespace, when the session bound a pool and enough of
+    /// it is free.
+    fn relay_slots(&self, h: &MetaHeader) -> Option<StreamSlots> {
+        let r = self.peer.relay.as_ref()?;
+        let Ok(namespace) = <[u8; 16]>::try_from(h.scope.namespace.as_slice()) else {
+            if r.once(1) {
+                tracing::warn!(
+                    len = h.scope.namespace.len(),
+                    "lb: a GET scope without a 16-byte namespace runs inline"
+                );
+            }
+            return None;
+        };
+        let slots = r.take(relay::POOL_SLOTS, namespace);
+        match &slots {
+            Some(_) if r.once(2) => {
+                tracing::info!("lb: first relay GET on this session")
+            }
+            None if r.once(4) => tracing::warn!(
+                fenced = r.is_fenced(),
+                "lb: a GET found the session's relay slots taken or retired; it runs inline"
+            ),
+            _ => {}
+        }
+        slots
+    }
+
     #[allow(
         clippy::too_many_arguments,
         reason = "the dispatch's parts, the read operation, its estimate and head renderer, and the client's writer"
@@ -1090,10 +1194,31 @@ impl ExecClient {
         let h = &held.header;
         let until = until(h.deadline);
         let grant = self.reserve(h, &mut op, OP_CLASS_READ, est_bytes).await?;
+        // operator q44 R-E: on a session with a bound relay pool, the GET's windows come in the pool's slots, all of
+        // them this stream's from its grant to storage's terminal frame; with none free (or a fenced relay) it runs
+        // inline
+        let slots = self.relay_slots(h);
+        // whether this GET's windows come in the slots: the plan's choice, until storage's Accepted says it serves the
+        // GET inline (its length is outside the size band); the slots stay this stream's to storage's terminal frame
+        let mut relay = slots.is_some();
         let mut stream = Owned(
-            self.dispatch(h, parts, px::target_identity::Kind::Read(target), grant)
-                .await?,
+            self.dispatch(
+                h,
+                parts,
+                px::target_identity::Kind::Read(target),
+                grant,
+                relay,
+            )
+            .await?,
+            // the GET's relay slots ride with its stream: an abandoned GET hands them to the drain (`Owned`'s drop)
+            slots,
         );
+        // relay slots whose window went to the client, not yet granted again
+        let mut released: Vec<u32> = Vec::with_capacity(relay::POOL_SLOTS);
+        // the last relay window posted (its seq ends the lb's half)
+        let mut last_seq = 0u32;
+        // the regrant queued on the session task, not yet confirmed sent (the GET goes on writing to the client)
+        let mut in_flight: Option<(EventSent, Zeroizing<Vec<u8>>)> = None;
         // the head phase ends at `Accepted`; from then each frame has BODY_IDLE, with no total limit
         let mut body = false;
         loop {
@@ -1102,7 +1227,7 @@ impl ExecClient {
             match frame {
                 Inbound::Event { body: mut b, .. } => {
                     // storage's own window layout: read in place, the window borrowed from the frame (no copy)
-                    if let Some((w, at)) = borrowed_window(&b) {
+                    if !relay && let Some((w, at)) = borrowed_window(&b) {
                         let e = px::StreamEvent {
                             event: Some(px::stream_event::Event::WindowPosted(w)),
                         };
@@ -1133,13 +1258,20 @@ impl ExecClient {
                             .map_err(client_gone)?;
                         continue;
                     }
-                    let e = event_of(&b)?;
+                    let e = if relay {
+                        relay_event_of(&b)?
+                    } else {
+                        event_of(&b)?
+                    };
                     if matches!(e, px::stream_event::Event::WindowPosted(_)) {
                         // object payload: its frame is dropped without the wipe (session::streams::Body)
                         b.payload();
                     }
                     match e {
                         px::stream_event::Event::Accepted(a) => {
+                            // operator q44 R-E, the size band: storage serves this GET inline, announced before any
+                            // window (INV-RPC-04); only a relay plan may be declined
+                            relay = relay_after_accepted(relay, a.served_inline)?;
                             match op.on_accepted(&a) {
                                 Ok(Step::HeadersMayBeSent) => {
                                     // B3: the head comes from the worker's resolution, rendered before any window
@@ -1158,19 +1290,102 @@ impl ExecClient {
                                 }
                                 _ => return Err(internal("an Accepted out of order")),
                             }
+                            // the relay's first grant goes only to a GET storage relays (in the size band): it zeroes
+                            // any slot another namespace last wrote, so a declined GET costs no zeroing (XO, 8 Nov)
+                            if relay && let Some(s) = stream.1.as_mut() {
+                                let g = s.initial_grants().ok_or_else(|| {
+                                    internal("a relay slot generation out of range")
+                                })?;
+                                send(
+                                    &stream,
+                                    event(px::stream_event::Event::WindowGrant(g)),
+                                    false,
+                                    until,
+                                )
+                                .await?;
+                            }
                         }
                         px::stream_event::Event::WindowPosted(w) => {
-                            check_window(&w, self.peer.hop)?;
-                            op.on_window_posted(&w).map_err(|_| {
+                            let (true, Some(s)) = (relay, stream.1.as_mut()) else {
+                                check_window(&w, self.peer.hop)?;
+                                op.on_window_posted(&w).map_err(|_| {
+                                    internal("a GET window out of order or past the object")
+                                })?;
+                                // checked above (length, the CRC on a cross-machine hop, order, inside the object): only then may the client have it
+                                out.window(w.window).await.map_err(client_gone)?;
+                                continue;
+                            };
+                            // the post names the oldest window granted, its slot and generation, within the slot; anything
+                            // else fences the session's relay (SEAM-09 INV-TR-31) and no byte of it leaves
+                            let (slot, len) = s.on_posted(&w).map_err(|Fenced(why)| {
+                                tracing::error!(
+                                    why,
+                                    "lb: storage broke the relay slot protocol; the relay is fenced"
+                                );
+                                internal("a relay post outside its grant")
+                            })?;
+                            check_window_bytes(
+                                &w,
+                                s.bytes(slot, len).as_deref().unwrap_or_default(),
+                                self.peer.hop,
+                            )?;
+                            last_seq = w.seq;
+                            op.on_window_posted(&w).map_err(|e| {
+                                // the rule and the window, once per session (the bench found storage posting a wrong `len`)
+                                if s.relay().once(8) {
+                                    tracing::warn!(err = ?e, seq = w.seq, offset = w.logical_offset,
+                                        len = w.len, "lb: a relay GET window the read operation refuses");
+                                }
                                 internal("a GET window out of order or past the object")
                             })?;
-                            // checked above (length, the CRC on a cross-machine hop, order, inside the object): only then may the client have it
-                            out.window(w.window).await.map_err(client_gone)?;
+                            let written = out
+                                .window(Window::Slot {
+                                    relay: s.relay(),
+                                    slot,
+                                    len,
+                                })
+                                .await
+                                .map_err(client_gone)?;
+                            // SEAM-09 INV-TR-13: the previous window's `write` returned (it copies: no kernel or NIC
+                            // reference to the slot remains), so its slot is released by granting it again; grants go in
+                            // batches, one event credit per batch
+                            if let Some(Window::Slot { slot, .. }) = written {
+                                released.push(slot);
+                            }
+                            if released.len() >= REGRANT_BATCH {
+                                if let Some(g) = s.regrant(&released) {
+                                    // queued, not awaited (the bench, arm64 7 Nov: awaiting each regrant parked the GET
+                                    // between client writes); the previous one is settled first, so grants stay in order
+                                    settle(&stream, &mut in_flight).await?;
+                                    let body = Zeroizing::new(
+                                        event(px::stream_event::Event::WindowGrant(g))
+                                            .encode_to_vec(),
+                                    );
+                                    let sent = stream
+                                        .queue_event(body.clone(), false)
+                                        .await
+                                        .map_err(event_fail)?;
+                                    in_flight = Some((sent, body));
+                                }
+                                released.clear();
+                            }
                         }
                         px::stream_event::Event::StreamEnd(e) => {
                             op.on_stream_end(&e).map_err(|_| {
                                 internal("a StreamEnd that is not the bytes received")
                             })?;
+                            // a relay GET's half stayed open for its grants: storage posts no more, so it closes here
+                            if stream.1.is_some() {
+                                settle(&stream, &mut in_flight).await?;
+                                let end = px::WindowReleased { seq: last_seq };
+                                send(
+                                    &stream,
+                                    event(px::stream_event::Event::WindowReleased(end)),
+                                    true,
+                                    idle(),
+                                )
+                                .await?;
+                            }
                         }
                         ref other @ (px::stream_event::Event::WindowGrant(_)
                         | px::stream_event::Event::WindowReleased(_)) => {
@@ -1186,21 +1401,36 @@ impl ExecClient {
                     }
                 }
                 Inbound::Response { body: b, .. } => {
-                    let c = completed(&b, "the GET")?;
-                    match op.on_completed(&c) {
-                        // every byte is accounted for (`ReadDone.bytes_sent`, the StreamEnd): the held window goes
-                        Ok(Step::Done(px::outcome::Kind::ReadDone(_))) => {
-                            return out.finish().await.map_err(client_gone);
-                        }
-                        other => {
-                            // the refusal names its rule or field (b1, 6 November 2026: a Completed without its
-                            // required `audit`); an `OrderError` or `Step` carries no payload byte and no secret
-                            tracing::warn!(result = ?other, audit = c.audit.is_some(), "the GET's Completed is refused");
-                            return Err(internal("a GET Completed the read operation refuses"));
-                        }
+                    let done = match completed(&b, "the GET") {
+                        Ok(c) => match op.on_completed(&c) {
+                            // every byte is accounted for (`ReadDone.bytes_sent`, the StreamEnd): the held window goes
+                            Ok(Step::Done(px::outcome::Kind::ReadDone(_))) => {
+                                out.finish().await.map_err(client_gone)
+                            }
+                            other => {
+                                // the refusal names its rule or field (b1, 6 November 2026: a Completed without its
+                                // required `audit`); an `OrderError` or `Step` carries no payload byte and no secret
+                                tracing::warn!(result = ?other, audit = c.audit.is_some(), "the GET's Completed is refused");
+                                Err(internal("a GET Completed the read operation refuses"))
+                            }
+                        },
+                        Err(e) => Err(e),
+                    };
+                    // storage's terminal frame: it writes none of the stream's slots again, so they go back to the
+                    // pool, after the last window was written (or dropped unwritten)
+                    if done.is_err() {
+                        out.discard();
                     }
+                    if let Some(s) = stream.1.take() {
+                        s.finish();
+                    }
+                    return done;
                 }
                 Inbound::Cancel { .. } => {
+                    out.discard();
+                    if let Some(s) = stream.1.take() {
+                        s.finish();
+                    }
                     return Err(fail(err::ERR_CANCELLED, "storage cancelled the GET"));
                 }
             }
@@ -1247,8 +1477,15 @@ impl ExecClient {
         let mut op = Operation::bucket(h.scope.clone());
         let grant = self.reserve(h, &mut op, OP_CLASS_WRITE, 0).await?;
         let mut stream = Owned(
-            self.dispatch(h, parts, px::target_identity::Kind::Bucket(target), grant)
-                .await?,
+            self.dispatch(
+                h,
+                parts,
+                px::target_identity::Kind::Bucket(target),
+                grant,
+                false,
+            )
+            .await?,
+            None,
         );
         match recv_until(&mut stream, until).await? {
             Inbound::Response { body, .. } => {
@@ -1373,7 +1610,7 @@ impl ExecClient {
         let until = until(h.deadline);
         let complete = matches!(target, px::target_identity::Kind::Complete(_));
         let grant = self.reserve(h, &mut op, OP_CLASS_WRITE, 0).await?;
-        let mut stream = Owned(self.dispatch(h, parts, target, grant).await?);
+        let mut stream = Owned(self.dispatch(h, parts, target, grant, false).await?, None);
         let n = trailer.len();
         for (i, ev) in trailer.into_iter().enumerate() {
             send(&stream.0, ev, i + 1 == n, until).await?;
@@ -1415,7 +1652,13 @@ struct PartPermit {
 /// An exec stream that is abandoned when dropped (review H2): every exit (a `?`, a refusal, a stalled client, a
 /// dropped future) closes the lb's half with a CANCEL if it is still open and drains storage's frames, so a stream never
 /// keeps a slot of the session (SEAM-08 §3.17). On a completed operation it finds the stream ended and does nothing.
-struct Owned(Stream);
+///
+/// A relay GET's slots (operator q44 R-E) ride in the second field until storage's terminal frame finishes them. A GET
+/// that ends before it (the client gone, BODY_IDLE, the deadline) hands them to the drain: storage may still write its
+/// granted slots until it ends its half, so they go back to the pool when the drain reaches that frame, and are retired
+/// for the session's life (`StreamSlots`' drop) only if it never comes. Before, every aborted GET retired all of the
+/// session's slots, and that session's later GETs ran inline (R-E review M1).
+struct Owned(Stream, Option<StreamSlots>);
 
 impl Drop for Owned {
     fn drop(&mut self) {
@@ -1425,7 +1668,11 @@ impl Drop for Owned {
             fence_seq: 0,
             detail: String::new(),
         };
-        self.0.abandon(Zeroizing::new(cancel.encode_to_vec()));
+        let cancel = Zeroizing::new(cancel.encode_to_vec());
+        match self.1.take() {
+            Some(slots) => self.0.abandon_then(cancel, move || slots.finish()),
+            None => self.0.abandon(cancel),
+        }
     }
 }
 
@@ -1456,7 +1703,7 @@ pub(crate) struct PutStream {
     ended: bool,
     /// The last window posted, queued on the session task and not yet confirmed (at most one), with its event for a
     /// resend when it went out without a credit.
-    in_flight: Option<(EventSent, Zeroizing<Vec<u8>>)>,
+    in_flight: Option<(EventSent, EventBody)>,
     /// Pilot multipart: set for an UploadPart, whose permit is a `PermitPart`.
     part: Option<PartPermit>,
     /// The session's exec slot; each window queued and each frame received is a step of it.
@@ -1584,8 +1831,10 @@ impl PutStream {
             window: bytes.to_vec(),
             crc32c: Crc32c.crc32c(bytes),
         }));
-        // queued, not awaited: the relay validates the next window while the session task sends this one
-        let body = Zeroizing::new(ev.encode_to_vec());
+        // queued, not awaited: the relay validates the next window while the session task sends this one. Object bytes:
+        // the payload class (lane nv-stx's ruling; SEAM-08 INV-RPC-19 keeps every other event wiped), one plain
+        // allocation shared by the queued frame and the resend handle, freed when both drop, never pooled
+        let body = EventBody::payload(ev.encode_to_vec());
         let sent = self
             .stream
             .queue_event(body.clone(), false)
@@ -1796,6 +2045,37 @@ fn event_of(body: &[u8]) -> Result<px::stream_event::Event, ExecFail> {
         .ok_or_else(|| fail(err::ERR_MALFORMED_MESSAGE, "an empty StreamEvent"))
 }
 
+/// (operator q44 R-E, the size band) Whether a GET's windows still come in its relay slots once storage's `Accepted`
+/// arrived: a relay plan stays relayed unless storage announces it serves the GET inline (`served_inline`, its length
+/// outside the band). An inline plan never has a relay to decline, so that announcement is refused.
+fn relay_after_accepted(relay: bool, served_inline: bool) -> Result<bool, ExecFail> {
+    match (relay, served_inline) {
+        (relay, false) => Ok(relay),
+        (true, true) => Ok(false),
+        (false, true) => Err(internal(
+            "storage declined a relay the GET's plan never asked for",
+        )),
+    }
+}
+
+/// [`event_of`] on a relay GET (operator q44 R-E): a window names its slot (12 bytes), never carries bytes.
+fn relay_event_of(body: &[u8]) -> Result<px::stream_event::Event, ExecFail> {
+    let e = px::StreamEvent::decode(body).map_err(|_| {
+        fail(
+            err::ERR_MALFORMED_MESSAGE,
+            "an EVENT that is not a StreamEvent",
+        )
+    })?;
+    exec::validate_relay_event(&e).map_err(|_| {
+        fail(
+            err::ERR_MALFORMED_MESSAGE,
+            "a relay StreamEvent outside its shape",
+        )
+    })?;
+    e.event
+        .ok_or_else(|| fail(err::ERR_MALFORMED_MESSAGE, "an empty StreamEvent"))
+}
+
 /// A `StreamEvent { window_posted }` body in storage's own layout, read without copying the window: the event's
 /// fields (its `window` left empty) and where the window's bytes are in `body`. Only the layout a prost encoder writes is
 /// taken: the oneof field 3 as the whole body, then `WindowPosted`'s fields 1-5 in ascending order, each at most once,
@@ -1967,10 +2247,11 @@ async fn send(
 /// [`send`] of an event already encoded.
 async fn send_body(
     stream: &Stream,
-    body: Zeroizing<Vec<u8>>,
+    body: impl Into<EventBody>,
     end: bool,
     until: tokio::time::Instant,
 ) -> Result<(), ExecFail> {
+    let body = body.into();
     loop {
         match stream.send_event(body.clone(), end).await {
             Ok(()) => return Ok(()),
@@ -1985,6 +2266,22 @@ async fn send_body(
             }
             Err(e) => return Err(event_fail(e)),
         }
+    }
+}
+
+/// Waits for the event `in_flight` names to be sent; one that went out without a credit is sent again, waiting for a
+/// credit as [`send`] does.
+async fn settle(
+    stream: &Stream,
+    in_flight: &mut Option<(EventSent, Zeroizing<Vec<u8>>)>,
+) -> Result<(), ExecFail> {
+    let Some((sent, body)) = in_flight.take() else {
+        return Ok(());
+    };
+    match sent.sent().await {
+        Ok(()) => Ok(()),
+        Err(EventError::NoCredit) => send_body(stream, body, false, idle()).await,
+        Err(e) => Err(event_fail(e)),
     }
 }
 
@@ -2279,6 +2576,18 @@ mod get_out_tests {
         }
     }
 
+    /// Operator q44 R-E, the size band: storage's `Accepted.served_inline` turns a relay GET inline (the inline window
+    /// path from then on); without it a relay GET stays relayed and an inline one inline. DENY: an inline plan that
+    /// storage claims to decline is refused (no relay was offered, so the announcement is not storage's to make).
+    #[test]
+    fn served_inline_turns_a_relay_get_inline_and_is_refused_on_an_inline_plan() {
+        assert!(!relay_after_accepted(true, true).expect("declined"));
+        assert!(relay_after_accepted(true, false).expect("relayed"));
+        assert!(!relay_after_accepted(false, false).expect("inline"));
+        let e = relay_after_accepted(false, true).expect_err("no relay to decline");
+        assert_eq!(e.code, err::ERR_INTERNAL);
+    }
+
     /// The borrowed decode against the oracle, prost's own: for every body storage's encoder (prost's) writes, the borrowed
     /// fields and window bytes are prost's decode of it; every other layout (reordered, repeated or unknown fields, another
     /// event, a short or long body, a value prost would truncate) is left to prost (`None`).
@@ -2510,7 +2819,7 @@ mod get_out_tests {
             let started = Instant::now();
             let mut res = Ok(());
             for _ in 0..8 {
-                res = out.window(window.clone()).await;
+                res = out.window(window.clone()).await.map(drop);
                 if res.is_err() {
                     break;
                 }
@@ -2666,5 +2975,45 @@ mod window_check_tests {
         }
         assert!(!Hop::SameMachine.verifies_window_crc());
         assert!(Hop::CrossMachine.verifies_window_crc());
+    }
+}
+
+/// WP-D1-07 slice 2 part B: a CopyObject under the `COPY` directive dispatches the source version's stored metadata.
+#[cfg(test)]
+mod copy_metadata_tests {
+    use super::*;
+    use nv_stx_metadata::lb_adapter::UserMetadataEntry;
+
+    fn entry(n: &str, v: &str) -> UserMetadataEntry {
+        UserMetadataEntry {
+            name: n.as_bytes().to_vec(),
+            value: v.as_bytes().to_vec(),
+        }
+    }
+
+    /// ALLOW: the source's Content-Type and entries reach `PutTarget` 5 and 6 unchanged, sorted by name (the one wire
+    /// encoding storage's `validate_target` accepts). PRESERVE: a source with none dispatches neither (empty fields,
+    /// zero wire bytes).
+    #[test]
+    fn a_copy_carries_the_source_versions_metadata() {
+        let m = PutMetadata::from_stored(
+            b"image/jpeg",
+            &[entry("color", "blue sky"), entry("camera", "x100v")],
+        );
+        assert_eq!(m.content_type, b"image/jpeg");
+        let pairs: Vec<_> = m
+            .user_metadata
+            .iter()
+            .map(|e| (e.name.as_slice(), e.value.as_slice()))
+            .collect();
+        assert_eq!(
+            pairs,
+            [
+                (&b"camera"[..], &b"x100v"[..]),
+                (&b"color"[..], &b"blue sky"[..])
+            ]
+        );
+        let none = PutMetadata::from_stored(b"", &[]);
+        assert!(none.content_type.is_empty() && none.user_metadata.is_empty());
     }
 }

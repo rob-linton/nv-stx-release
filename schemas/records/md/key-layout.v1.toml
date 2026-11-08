@@ -147,4 +147,5 @@ family = [
   { domain = "deployment", tag = 0x06, name = "LeaseOwnerIndex", tuple = ["owner_kind:u8", "tenant_id:id128", "namespace_id:id128", "lease_id:id128"], shape = "plain", optional = false, schemas = [] },
   { domain = "deployment", tag = 0x07, name = "BrokerInstance", tuple = ["instance_id:id128"], shape = "plain", optional = false, schemas = [] },
   { domain = "deployment", tag = 0x08, name = "SchemaRegistry", tuple = ["schema_id:u16", "version:u16"], shape = "plain", optional = false, schemas = [] },
+  { domain = "namespace", tag = 0xE7, name = "ObjectGroup", tuple = ["bucket_id:id128", "key:esc", "family:u8"], shape = "object-group", optional = false, schemas = [] },
 ]

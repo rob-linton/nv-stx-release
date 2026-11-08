@@ -610,7 +610,9 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
             ops.push((method.to_owned(), path.to_owned()));
         }
     }
-    assert_eq!(ops.len(), 22, "the routes this host serves: {ops:?}");
+    // 28 = S6m's GET /v1/system/audit beside S6l's resource-policy (27), S6k's topology (26), S6j's
+    // resource-ownership (25) and S6h's PUT /v1/system/trust (24)
+    assert_eq!(ops.len(), 28, "the routes this host serves: {ops:?}");
     assert_eq!(reserved.len(), 1, "the Reserved rows: {reserved:?}");
     // logout revokes the bearer, so it runs last
     ops.sort_by_key(|(m, p)| (m.as_str(), p.as_str()) == ("DELETE", CURRENT_SESSION_PATH));
@@ -1021,6 +1023,653 @@ fn the_node_view_is_self_only_and_needs_node_admin() {
         v.platform_unavailable_reason.as_deref(),
         Some(PLATFORM_FACTS_UNAVAILABLE)
     );
+}
+
+/// `GET /v1/system/nodes/{node_id}/resource-ownership` (SEAM-17 §3.12, SEAM-26 §3.26 view v1, self only), as
+/// `nv-stxctl node ownership list` sends it. DENY: no session is 401; the claim's restricted session is 403
+/// `AUZ_DENIED` (the roles route's code) with no body; another node's ID and a malformed one are the concealed 404,
+/// body-equal to an unknown route's; a host with no registry is 503, never an empty list. ALLOW: node.admin on this
+/// node's own ID gets exactly the M0 baseline's view with `ETag: "<registry_generation>"`.
+#[test]
+fn the_node_resource_ownership_is_self_only_and_needs_node_admin() {
+    use nv_stx_mgmt_api::health::get_request;
+    use nv_stx_mgmt_api::ownership::resource_ownership_path;
+    use nv_stx_platform::ownership::{Registry, RegistryGuard, m0_baseline};
+    let (d, d2) = (tmp("ownership"), tmp("ownership-none"));
+    let j: Arc<Mutex<dyn Journal>> = Arc::new(Mutex::new(
+        Store::open_settled(&d.0, *node(43).as_bytes()).unwrap(),
+    ));
+    let registry = Arc::new(RegistryGuard::new(Registry::with_records(m0_baseline())));
+    let h = Arc::new(
+        ClaimHost::open(j, node(43), 1_762_400_000_000)
+            .unwrap()
+            .0
+            .with_ownership(Some(Arc::clone(&registry))),
+    );
+    let restricted = claim(&h, "admin");
+    let token = login(&h, "admin");
+    let ctl = |target: &str, t: Option<&str>| {
+        get_request(target, "node:7443", t, "nv-stxctl/test").unwrap()
+    };
+    let (unknown_status, _, unknown_body) =
+        ask(&h, ctl("/v1/system/no-such-route", Some(&token)).as_bytes());
+    assert_eq!(unknown_status, 404, "{unknown_body}");
+    let own = node(43).to_text();
+    let path = resource_ownership_path(&own);
+
+    // DENY: no session
+    let (status, _, body) = ask(&h, ctl(&path, None).as_bytes());
+    assert_eq!(
+        (status, detail(&body)),
+        (401, "AUZ_TOKEN_INVALID".to_owned())
+    );
+    // DENY: the restricted claim session on this node's own ID, the code the roles route gives
+    let (status, _, body) = ask(&h, ctl(&path, Some(&restricted)).as_bytes());
+    assert_eq!(
+        (status, detail(&body)),
+        (403, "AUZ_DENIED".to_owned()),
+        "{body}"
+    );
+    assert!(!body.contains("clock-servo"), "no body: {body}");
+    // DENY: another node's ID and a malformed one are the concealed 404, for either session
+    for other in [node(44).to_text(), "nd_".to_owned(), "x".to_owned()] {
+        for t in [&token, &restricted] {
+            let target = resource_ownership_path(&other);
+            let (status, _, body) = ask(&h, ctl(&target, Some(t)).as_bytes());
+            assert_eq!(status, 404, "{other}: {body}");
+            assert!(json(&body).get("detail_code").is_none(), "{body}");
+            assert_eq!(
+                without_request_id(&body),
+                without_request_id(&unknown_body),
+                "{other}"
+            );
+        }
+    }
+
+    // ALLOW: node.admin on its own ID gets the M0 baseline, exactly, with the generation as the entity tag
+    let (status, head, body) = ask(&h, ctl(&path, Some(&token)).as_bytes());
+    assert_eq!(status, 200, "{body}");
+    assert!(head.contains("content-type: application/json"), "{head}");
+    let generation = registry.snapshot().registry_generation;
+    assert_eq!(generation, 1);
+    assert!(head.contains("etag: \"1\"\r\n"), "{head}");
+    assert_eq!(
+        json(&body),
+        serde_json::json!({
+            "node_id": own,
+            "registry_generation": "1",
+            "owners": [{"owner_id": "1", "name": "nv-stx"}, {"owner_id": "2", "name": "platform-os"}],
+            "records": [{
+                "kind": "clock-servo",
+                "resource": "system",
+                "generation": "1",
+                "state": "assigned",
+                "owner_id": "2",
+                "delegations": [{"delegate_id": "1", "rights": "observe", "active": true}]
+            }]
+        })
+    );
+
+    // DENY: a host with no registry answers 503, never an empty list
+    let bare = host(&d2.0, 45);
+    claim(&bare, "admin");
+    let t2 = login(&bare, "admin");
+    let bare_path = resource_ownership_path(&node(45).to_text());
+    let (status, _, body) = ask(&bare, ctl(&bare_path, Some(&t2)).as_bytes());
+    assert_eq!(
+        (status, detail(&body)),
+        (503, "ERR_DEPENDENCY_UNAVAILABLE".to_owned()),
+        "{body}"
+    );
+    assert!(!body.contains("records"), "{body}");
+}
+
+/// The ownership view v1's wire words are pinned (a rename fails here), and the view orders records by the wire text,
+/// lists every owner a record or a delegation names by number, never 0, and names only the well-known owners.
+#[test]
+fn the_ownership_view_words_and_order_are_pinned() {
+    use nv_stx_mgmt_api::ownership::{RIGHTS_WORDS, STATE_WORDS};
+    use nv_stx_platform::ownership::{
+        DelegatedRights as R, Delegation, OwnerId, OwnershipState as S, PlatformResourceKind as K,
+        RegistrySnapshot, ResourceId, ResourceOwnershipRecord,
+    };
+    let states = [
+        S::Unassigned,
+        S::Assigned,
+        S::Disputed,
+        S::OwnerUnavailable,
+        S::Releasing,
+        S::Retired,
+    ]
+    .map(super::ownership_state_word);
+    assert_eq!(
+        states,
+        [
+            "unassigned",
+            "assigned",
+            "disputed",
+            "owner_unavailable",
+            "releasing",
+            "retired"
+        ]
+    );
+    assert_eq!(states, STATE_WORDS);
+    let rights = [R::Observe, R::Use, R::Own].map(super::delegated_rights_word);
+    assert_eq!(rights, ["observe", "use", "own"]);
+    assert_eq!(rights, RIGHTS_WORDS);
+
+    let rec = |kind, res: &str, state, owner, delegations| ResourceOwnershipRecord {
+        kind,
+        resource: ResourceId::new(res).unwrap(),
+        generation: 3,
+        state,
+        owner,
+        delegations,
+    };
+    let snap = RegistrySnapshot {
+        registry_generation: 18_446_744_073_709_551_615,
+        // deliberately out of wire order
+        records: vec![
+            rec(K::WritableDisk, "nvme1n1", S::Assigned, OwnerId(10), vec![]),
+            rec(
+                K::WritableDisk,
+                "nvme0n1",
+                S::Unassigned,
+                OwnerId::NONE,
+                vec![],
+            ),
+            rec(
+                K::StorageController,
+                "nvme0",
+                S::Assigned,
+                OwnerId(9),
+                vec![Delegation {
+                    delegate: OwnerId::NVSTX,
+                    rights: R::Use,
+                    active: false,
+                }],
+            ),
+        ],
+    };
+    let v = super::ownership_view("nd_x".to_owned(), &snap);
+    assert_eq!(v.registry_generation, "18446744073709551615");
+    let order: Vec<_> = v
+        .records
+        .iter()
+        .map(|r| (r.kind.as_str(), r.resource.as_str(), r.owner_id.as_str()))
+        .collect();
+    assert_eq!(
+        order,
+        [
+            ("storage-controller", "nvme0", "9"),
+            ("writable-disk", "nvme0n1", "0"),
+            ("writable-disk", "nvme1n1", "10")
+        ]
+    );
+    let owners: Vec<_> = v
+        .owners
+        .iter()
+        .map(|o| (o.owner_id.as_str(), o.name.as_deref()))
+        .collect();
+    // ascending by number (9 before 10), 0 never listed, unknown owners unnamed
+    assert_eq!(owners, [("1", Some("nv-stx")), ("9", None), ("10", None)]);
+    assert_eq!(
+        serde_json::to_value(&v.records[0].delegations).unwrap(),
+        serde_json::json!([{"delegate_id": "1", "rights": "use", "active": false}])
+    );
+}
+
+/// node.toml's `[topology]` with the given tags set (melbourne-dc1, rack-07, storage-server-012, feed-a-b).
+fn topology_source(site: bool, rack: bool, server: bool, power: bool) -> local::NodeTopologySource {
+    let s = |on: bool, v: &str| on.then(|| v.to_owned());
+    local::NodeTopologySource {
+        instance_label: "bf-instance-017".to_owned(),
+        deployment_profile: nv_stx_package::DeploymentProfile::Bluefield,
+        tags: nv_stx_config::bootstrap::Topology {
+            site: s(site, "melbourne-dc1"),
+            rack: s(rack, "rack-07"),
+            server: s(server, "storage-server-012"),
+            power_domain: s(power, "feed-a-b"),
+        },
+    }
+}
+
+/// `GET /v1/system/nodes/{node_id}/topology` (SEAM-17 §3.12, SEAM-11 §3.6 view v1, self only), as `nv-stxctl node
+/// topology show` sends it. DENY: no session is 401; the claim's restricted session is 403 `AUZ_DENIED` with no body;
+/// another node's ID, `nd_` and `x` are the concealed 404, body-equal to an unknown route's; a host with no node
+/// configuration is 503, never invented tags. ALLOW: node.admin on this node's own ID gets exactly node.toml's label and
+/// tags, with no entity tag: all four tags unvalidated; rack and power_domain unset missing `["rack"]`; only
+/// power_domain unset still unvalidated.
+#[test]
+fn the_node_topology_is_self_only_and_needs_node_admin() {
+    use nv_stx_mgmt_api::health::get_request;
+    use nv_stx_mgmt_api::topology::topology_path;
+    let (d, d2) = (tmp("topology"), tmp("topology-none"));
+    let open = |dir: &std::path::Path, n: u8, src: Option<local::NodeTopologySource>| {
+        let j: Arc<Mutex<dyn Journal>> = Arc::new(Mutex::new(
+            Store::open_settled(dir, *node(n).as_bytes()).unwrap(),
+        ));
+        Arc::new(
+            ClaimHost::open(j, node(n), 1_762_400_000_000)
+                .unwrap()
+                .0
+                .with_topology(src),
+        )
+    };
+    let ctl = |target: &str, t: Option<&str>| {
+        get_request(target, "node:7443", t, "nv-stxctl/test").unwrap()
+    };
+    let expect = |own: &str, rack: Option<&str>, power: Option<&str>, status: serde_json::Value| {
+        serde_json::json!({
+            "node_id": own,
+            "authority_scope": "node",
+            "instance_label": "bf-instance-017",
+            "deployment_profile": "bluefield",
+            "tags": {"site": "melbourne-dc1", "rack": rack, "server": "storage-server-012", "power_domain": power},
+            "tag_status": status,
+            "tag_source": "node_config"
+        })
+    };
+    let h = open(&d.0, 46, Some(topology_source(true, true, true, true)));
+    let restricted = claim(&h, "admin");
+    let token = login(&h, "admin");
+    let (unknown_status, _, unknown_body) =
+        ask(&h, ctl("/v1/system/no-such-route", Some(&token)).as_bytes());
+    assert_eq!(unknown_status, 404, "{unknown_body}");
+    let own = node(46).to_text();
+    let path = topology_path(&own);
+
+    // DENY: no session
+    let (status, _, body) = ask(&h, ctl(&path, None).as_bytes());
+    assert_eq!(
+        (status, detail(&body)),
+        (401, "AUZ_TOKEN_INVALID".to_owned())
+    );
+    // DENY: the restricted claim session on this node's own ID
+    let (status, _, body) = ask(&h, ctl(&path, Some(&restricted)).as_bytes());
+    assert_eq!(
+        (status, detail(&body)),
+        (403, "AUZ_DENIED".to_owned()),
+        "{body}"
+    );
+    assert!(!body.contains("melbourne"), "no body: {body}");
+    // DENY: another node's ID and malformed ones are the concealed 404, for either session
+    for other in [node(47).to_text(), "nd_".to_owned(), "x".to_owned()] {
+        for t in [&token, &restricted] {
+            let (status, _, body) = ask(&h, ctl(&topology_path(&other), Some(t)).as_bytes());
+            assert_eq!(status, 404, "{other}: {body}");
+            assert!(json(&body).get("detail_code").is_none(), "{body}");
+            assert_eq!(
+                without_request_id(&body),
+                without_request_id(&unknown_body),
+                "{other}"
+            );
+        }
+    }
+
+    // ALLOW (a): all four tags set, unvalidated, no entity tag
+    let (status, head, body) = ask(&h, ctl(&path, Some(&token)).as_bytes());
+    assert_eq!(status, 200, "{body}");
+    assert!(head.contains("content-type: application/json"), "{head}");
+    assert!(!head.contains("etag:"), "{head}");
+    assert_eq!(
+        json(&body),
+        expect(
+            &own,
+            Some("rack-07"),
+            Some("feed-a-b"),
+            serde_json::json!({"state": "unvalidated"})
+        )
+    );
+
+    // ALLOW (b): rack and power_domain unset: missing ["rack"], power_domain null
+    // ALLOW (c): only power_domain unset: still unvalidated (§3.6 step 1 is site, rack and server)
+    for (n, src, rack, status_json) in [
+        (
+            48,
+            topology_source(true, false, true, false),
+            None,
+            serde_json::json!({"state": "missing", "fields": ["rack"]}),
+        ),
+        (
+            49,
+            topology_source(true, true, true, false),
+            Some("rack-07"),
+            serde_json::json!({"state": "unvalidated"}),
+        ),
+    ] {
+        let dir = tmp(&format!("topology-{n}"));
+        let hn = open(&dir.0, n, Some(src));
+        claim(&hn, "admin");
+        let tn = login(&hn, "admin");
+        let own_n = node(n).to_text();
+        let (status, _, body) = ask(&hn, ctl(&topology_path(&own_n), Some(&tn)).as_bytes());
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(json(&body), expect(&own_n, rack, None, status_json));
+    }
+
+    // DENY: a host with no node configuration answers 503, never invented tags
+    let bare = open(&d2.0, 45, None);
+    claim(&bare, "admin");
+    let t2 = login(&bare, "admin");
+    let (status, _, body) = ask(
+        &bare,
+        ctl(&topology_path(&node(45).to_text()), Some(&t2)).as_bytes(),
+    );
+    assert_eq!(
+        (status, detail(&body)),
+        (503, "ERR_DEPENDENCY_UNAVAILABLE".to_owned()),
+        "{body}"
+    );
+    assert!(!body.contains("tags"), "{body}");
+}
+
+/// The topology view v1's words are pinned (a rename fails here): the emitted and reserved state words, the emitted
+/// and reserved source words, and the order `fields` lists the unset tags in.
+#[test]
+fn the_topology_words_and_field_order_are_pinned() {
+    use nv_stx_mgmt_api::topology::{
+        EMITTED_STATE_WORDS, REQUIRED_TAG_FIELDS, RESERVED_SOURCE_WORDS, RESERVED_STATE_WORDS,
+        SOURCE_NODE_CONFIG,
+    };
+    assert_eq!(EMITTED_STATE_WORDS, ["missing", "unvalidated"]);
+    assert_eq!(RESERVED_STATE_WORDS, ["valid", "conflicting"]);
+    assert_eq!(SOURCE_NODE_CONFIG, "node_config");
+    assert_eq!(
+        RESERVED_SOURCE_WORDS,
+        [
+            "operator_edit",
+            "operator_inventory",
+            "enrollment",
+            "fleet_advice"
+        ]
+    );
+    assert_eq!(REQUIRED_TAG_FIELDS, ["site", "rack", "server"]);
+    let view = |s| serde_json::to_value(super::topology_view("nd_x".to_owned(), &s)).unwrap();
+    let none = view(topology_source(false, false, false, false));
+    assert_eq!(
+        none["tag_status"],
+        serde_json::json!({"state": "missing", "fields": ["site", "rack", "server"]})
+    );
+    assert_eq!(none["tag_source"], "node_config");
+    assert_eq!(
+        none["tags"],
+        serde_json::json!({"site": null, "rack": null, "server": null, "power_domain": null})
+    );
+    let mut generic = topology_source(true, true, false, true);
+    generic.deployment_profile = nv_stx_package::DeploymentProfile::GenericHost;
+    let v = view(generic);
+    assert_eq!(v["deployment_profile"], "generic-host");
+    assert_eq!(
+        v["tag_status"],
+        serde_json::json!({"state": "missing", "fields": ["server"]})
+    );
+    // the reserved words are never emitted
+    for word in RESERVED_STATE_WORDS.iter().chain(&RESERVED_SOURCE_WORDS) {
+        assert!(!v.to_string().contains(&format!("\"{word}\"")), "{word}");
+        assert!(!none.to_string().contains(&format!("\"{word}\"")), "{word}");
+    }
+}
+
+/// node.toml's `[resources]`: `<preset>@<revision>` and the two budgets in bytes.
+fn resources(
+    preset: &str,
+    revision: u32,
+    state: u64,
+    staging: u64,
+) -> nv_stx_config::bootstrap::Resources {
+    nv_stx_config::bootstrap::Resources {
+        preset: nv_stx_config::bootstrap::PresetRef {
+            name: preset.to_owned(),
+            revision: std::num::NonZeroU32::new(revision).unwrap(),
+        },
+        state_budget_bytes: std::num::NonZeroU64::new(state).unwrap(),
+        staging_budget_bytes: std::num::NonZeroU64::new(staging).unwrap(),
+    }
+}
+
+/// `GET /v1/system/nodes/{node_id}/resource-policy` (SEAM-17 §3.12, SEAM-19 §3.10 view v1, self only), as `nv-stxctl
+/// node resource-policy get` sends it. DENY: no session is 401; the claim's restricted session is 403 `AUZ_DENIED` with
+/// no body; another node's ID, `nd_` and `x` are the concealed 404, body-equal to an unknown route's. Guard order: on a
+/// host with no node configuration the restricted session is still 403 and a foreign ID still 404, never 503, so the
+/// 503 tells only node.admin that configuration is missing. ALLOW: node.admin on this node's own ID gets exactly the
+/// preset and budgets, with `policy_revision` null and no entity tag. No configuration: 503.
+#[test]
+fn the_node_resource_policy_is_self_only_and_needs_node_admin() {
+    use nv_stx_mgmt_api::health::get_request;
+    use nv_stx_mgmt_api::resource_policy::resource_policy_path;
+    let (d, d2) = (tmp("rpol"), tmp("rpol-none"));
+    let open = |dir: &std::path::Path, n: u8, r: Option<nv_stx_config::bootstrap::Resources>| {
+        let j: Arc<Mutex<dyn Journal>> = Arc::new(Mutex::new(
+            Store::open_settled(dir, *node(n).as_bytes()).unwrap(),
+        ));
+        Arc::new(
+            ClaimHost::open(j, node(n), 1_762_400_000_000)
+                .unwrap()
+                .0
+                .with_resource_policy(r),
+        )
+    };
+    let ctl = |target: &str, t: Option<&str>| {
+        get_request(target, "node:7443", t, "nv-stxctl/test").unwrap()
+    };
+    let h = open(
+        &d.0,
+        46,
+        Some(resources("empty-core", 2, 1_073_741_824, 4_294_967_296)),
+    );
+    let restricted = claim(&h, "admin");
+    let token = login(&h, "admin");
+    let (unknown_status, _, unknown_body) =
+        ask(&h, ctl("/v1/system/no-such-route", Some(&token)).as_bytes());
+    assert_eq!(unknown_status, 404, "{unknown_body}");
+    let own = node(46).to_text();
+    let path = resource_policy_path(&own);
+
+    // DENY: no session
+    let (status, _, body) = ask(&h, ctl(&path, None).as_bytes());
+    assert_eq!(
+        (status, detail(&body)),
+        (401, "AUZ_TOKEN_INVALID".to_owned())
+    );
+    // DENY: the restricted claim session on this node's own ID
+    let (status, _, body) = ask(&h, ctl(&path, Some(&restricted)).as_bytes());
+    assert_eq!(
+        (status, detail(&body)),
+        (403, "AUZ_DENIED".to_owned()),
+        "{body}"
+    );
+    assert!(!body.contains("empty-core"), "no body: {body}");
+    // DENY: another node's ID and malformed ones are the concealed 404, for either session
+    for other in [node(47).to_text(), "nd_".to_owned(), "x".to_owned()] {
+        for t in [&token, &restricted] {
+            let (status, _, body) = ask(&h, ctl(&resource_policy_path(&other), Some(t)).as_bytes());
+            assert_eq!(status, 404, "{other}: {body}");
+            assert!(json(&body).get("detail_code").is_none(), "{body}");
+            assert_eq!(
+                without_request_id(&body),
+                without_request_id(&unknown_body),
+                "{other}"
+            );
+        }
+    }
+
+    // ALLOW: exactly the v1 members, policy_revision null, no entity tag; the declared 4 GiB at top level, the 2 GiB
+    // the agent enforces under `enforced`, and the state budget not enforced (null)
+    let (status, head, body) = ask(&h, ctl(&path, Some(&token)).as_bytes());
+    assert_eq!(status, 200, "{body}");
+    assert!(head.contains("content-type: application/json"), "{head}");
+    assert!(!head.to_ascii_lowercase().contains("etag"), "{head}");
+    assert_eq!(
+        json(&body),
+        serde_json::json!({
+            "node_id": own,
+            "authority_scope": "node",
+            "source": "node_config",
+            "policy_revision": null,
+            "preset": "empty-core@2",
+            "state_budget_bytes": "1073741824",
+            "staging_budget_bytes": "4294967296",
+            "enforced": {
+                "staging_budget_bytes": "2147483648",
+                "state_budget_bytes": null
+            }
+        })
+    );
+
+    // a host with no node configuration: the guards still run first, then 503 for node.admin only
+    let bare = open(&d2.0, 45, None);
+    let bare_restricted = claim(&bare, "admin");
+    let t2 = login(&bare, "admin");
+    let bare_path = resource_policy_path(&node(45).to_text());
+    let (status, _, body) = ask(&bare, ctl(&bare_path, Some(&bare_restricted)).as_bytes());
+    assert_eq!(
+        (status, detail(&body)),
+        (403, "AUZ_DENIED".to_owned()),
+        "never 503 before node.admin: {body}"
+    );
+    for other in [node(47).to_text(), "nd_".to_owned(), "x".to_owned()] {
+        for t in [&t2, &bare_restricted] {
+            let (status, _, body) = ask(
+                &bare,
+                ctl(&resource_policy_path(&other), Some(t)).as_bytes(),
+            );
+            assert_eq!(status, 404, "never 503 for a foreign ID: {other}: {body}");
+        }
+    }
+    let (status, _, body) = ask(&bare, ctl(&bare_path, Some(&t2)).as_bytes());
+    assert_eq!(
+        (status, detail(&body)),
+        (503, "ERR_DEPENDENCY_UNAVAILABLE".to_owned()),
+        "{body}"
+    );
+    assert!(!body.contains("budget"), "{body}");
+}
+
+/// The resource policy view v1's words and exact member set are pinned (a rename fails here), the budgets are exact
+/// decimal integers, and the reserved source `journal` is never emitted.
+#[test]
+fn the_resource_policy_words_and_members_are_pinned() {
+    use nv_stx_mgmt_api::resource_policy::{MEMBERS, RESERVED_SOURCE_WORDS, SOURCE_NODE_CONFIG};
+    assert_eq!(SOURCE_NODE_CONFIG, "node_config");
+    assert_eq!(RESERVED_SOURCE_WORDS, ["journal"]);
+    assert_eq!(
+        MEMBERS,
+        [
+            "node_id",
+            "authority_scope",
+            "source",
+            "policy_revision",
+            "preset",
+            "state_budget_bytes",
+            "staging_budget_bytes",
+            "enforced"
+        ]
+    );
+    let v = serde_json::to_value(super::resource_policy_view(
+        "nd_x".to_owned(),
+        &resources("rack-dense", 7, 1, u64::MAX),
+    ))
+    .unwrap();
+    let mut keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    let mut want = MEMBERS.to_vec();
+    want.sort_unstable();
+    assert_eq!(keys, want, "exactly the v1 members");
+    assert_eq!(v["preset"], "rack-dense@7");
+    assert_eq!(v["state_budget_bytes"], "1");
+    assert_eq!(v["staging_budget_bytes"], "18446744073709551615");
+    assert_eq!(v["enforced"]["staging_budget_bytes"], "2147483648");
+    assert!(v["policy_revision"].is_null());
+    for word in RESERVED_SOURCE_WORDS {
+        assert!(!v.to_string().contains(&format!("\"{word}\"")), "{word}");
+    }
+}
+
+/// The view's top level is the declared node.toml budget and `enforced.staging_budget_bytes` is exactly
+/// `package::effective_staging_budget` of it, the function upload create, the reservation sum and `DirSink` use: a
+/// declared 4 GiB shows 4 GiB at top level and 2 GiB enforced; at or under 2 GiB the two agree. The state budget is not
+/// enforced: `enforced.state_budget_bytes` is present and JSON null, never omitted.
+#[test]
+fn the_resource_policy_reports_declared_and_enforced_budgets() {
+    use std::num::NonZeroU64;
+    const MIB: u64 = 1024 * 1024;
+    for (configured, enforced) in [
+        (4 * 1024 * MIB, 2 * 1024 * MIB),
+        (2 * 1024 * MIB + 1, 2 * 1024 * MIB),
+        (2 * 1024 * MIB, 2 * 1024 * MIB),
+        (MIB, MIB),
+    ] {
+        let v = serde_json::to_value(super::resource_policy_view(
+            "nd_x".to_owned(),
+            &resources("empty-core", 2, 16 * MIB, configured),
+        ))
+        .unwrap();
+        // pin (i): declared at top level, the enforcing function's value under `enforced`
+        assert_eq!(v["staging_budget_bytes"], configured.to_string());
+        assert_eq!(
+            v["enforced"]["staging_budget_bytes"],
+            super::super::package::effective_staging_budget(NonZeroU64::new(configured).unwrap())
+                .to_string(),
+            "{configured}"
+        );
+        assert_eq!(
+            v["enforced"]["staging_budget_bytes"],
+            enforced.to_string(),
+            "{configured}"
+        );
+        // pin (ii): the state budget is not enforced, null and present
+        assert_eq!(v["state_budget_bytes"], (16 * MIB).to_string());
+        let e = v["enforced"].as_object().unwrap();
+        assert!(e.contains_key("state_budget_bytes"), "{v}");
+        assert!(e["state_budget_bytes"].is_null(), "{v}");
+        assert!(
+            v.to_string().contains(r#""state_budget_bytes":null"#),
+            "{v}"
+        );
+    }
+}
+
+/// The view serves the values the agent applies: a node.toml without `[resources]` budget keys, parsed through the real
+/// `nv_stx_config::bootstrap` path, gives the parser's L0 defaults (`bootstrap::DEFAULT_STATE_BUDGET_BYTES`, 16 MiB,
+/// and `bootstrap::DEFAULT_STAGING_BUDGET_BYTES`, 2 GiB; SEAM-19 §3.10) and its default preset `empty-core@2`, never
+/// `0` and never an absent member. A file that sets them is served as written.
+#[test]
+fn the_resource_policy_serves_the_parser_defaults() {
+    use nv_stx_config::bootstrap::{
+        DEFAULT_STAGING_BUDGET_BYTES, DEFAULT_STATE_BUDGET_BYTES, NodeBootstrap,
+    };
+    let base = "schema = \"nv-stx.node-bootstrap.v1\"\ninstance_id = \"bf-1\"\n\
+                [management]\nbind = [\"10.9.1.2:7443\"]\ninterface = \"oob_net0\"\n";
+    let view = |text: &str| {
+        let parsed = NodeBootstrap::parse(text).unwrap();
+        serde_json::to_value(super::resource_policy_view(
+            "nd_x".to_owned(),
+            &parsed.resources,
+        ))
+        .unwrap()
+    };
+    for text in [base.to_owned(), format!("{base}[resources]\n")] {
+        let v = view(&text);
+        assert_eq!(v["preset"], "empty-core@2", "{text}");
+        assert_eq!(
+            v["state_budget_bytes"],
+            DEFAULT_STATE_BUDGET_BYTES.to_string(),
+            "{text}"
+        );
+        assert_eq!(
+            v["staging_budget_bytes"],
+            DEFAULT_STAGING_BUDGET_BYTES.to_string(),
+            "{text}"
+        );
+        assert_eq!(v["state_budget_bytes"], "16777216");
+        assert_eq!(v["staging_budget_bytes"], "2147483648");
+    }
+    let set = view(&format!(
+        "{base}[resources]\nstate_budget_bytes = 1073741824\nstaging_budget_bytes = 4294967296\n"
+    ));
+    assert_eq!(set["state_budget_bytes"], "1073741824");
+    assert_eq!(set["staging_budget_bytes"], "4294967296");
 }
 
 /// `GET /v1/system/nodes/{node_id}/roles` and `.../services` (S1.6 S6-R11, self only), each as `nv-stxctl node roles`
@@ -1722,4 +2371,297 @@ fn development_routes_do_not_exist_on_the_tcp_listeners() {
             );
         }
     }
+}
+
+/// S6m: a host for node `n` over a journal handle the test keeps, so it can inject records.
+fn audit_host(dir: &Path, n: u8) -> (Arc<Mutex<Store>>, Arc<ClaimHost>) {
+    let s = Arc::new(Mutex::new(
+        Store::open_settled(dir, *node(n).as_bytes()).unwrap(),
+    ));
+    let j: Arc<Mutex<dyn Journal>> = s.clone();
+    let h = Arc::new(ClaimHost::open(j, node(n), 1_762_400_000_000).unwrap().0);
+    (s, h)
+}
+
+/// `GET /v1/system/audit<query>` as `nv-stxctl system audit list` sends it.
+fn audit_get(h: &Arc<ClaimHost>, query: &str, t: Option<&str>) -> (u16, String, String) {
+    let target = format!("{}{query}", nv_stx_mgmt_api::audit::AUDIT_PATH);
+    let rq =
+        nv_stx_mgmt_api::health::get_request(&target, "node:7443", t, "nv-stxctl/test").unwrap();
+    ask(h, rq.as_bytes())
+}
+
+/// Appends a session event with fixed IDs and time through the journal's audit-only door; returns its seq.
+fn inject_session_event(
+    j: &Arc<Mutex<Store>>,
+    n: u8,
+    id: u8,
+    e: super::super::session_audit::SessionEvent,
+) -> u64 {
+    let ev = super::super::session_audit::event(
+        [id; 16],
+        *node(n).as_bytes(),
+        1_762_400_000_123_000_000,
+        [0x22; 16],
+        [0x33; 16],
+        e,
+    );
+    let bytes = nv_stx_telemetry::audit::encode(&ev).unwrap();
+    let decoded = nv_stx_telemetry::audit::decode(&bytes).unwrap();
+    j.lock().unwrap().append_audit_event(&decoded).unwrap()
+}
+
+fn positions(v: &serde_json::Value) -> Vec<u64> {
+    v["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["position"].as_str().unwrap().parse().unwrap())
+        .collect()
+}
+
+/// `GET /v1/system/audit` (S6m-R1, R6, R7). DENY: no session is 401; the claim's restricted session is 403 `AUZ_DENIED`
+/// with no audit in the body, also with a bad query or cursor (guard order: node.admin before the query). ALLOW:
+/// node.admin gets every audit event of the host journal in ascending position, the two injected session events
+/// (created, revoked; fixed IDs and time) exactly as view v1 renders them, with `next_cursor`, `truncated_before` null
+/// and `independent_copy` none.
+#[test]
+fn the_system_audit_list_needs_node_admin_and_serves_the_journal() {
+    use super::super::session_audit::SessionEvent;
+    let d = tmp("audit-allow");
+    let (j, h) = audit_host(&d.0, 50);
+    let restricted = claim(&h, "admin");
+    let token = login(&h, "admin");
+
+    // DENY: no session
+    let (status, _, body) = audit_get(&h, "", None);
+    assert_eq!(
+        (status, detail(&body)),
+        (401, "AUZ_TOKEN_INVALID".to_owned())
+    );
+    // DENY: the restricted claim session, before any query check
+    for q in ["", "?page_size=0", "?cursor=zz", "?kind=x"] {
+        let (status, _, body) = audit_get(&h, q, Some(&restricted));
+        assert_eq!(
+            (status, detail(&body)),
+            (403, "AUZ_DENIED".to_owned()),
+            "{q}: {body}"
+        );
+        assert!(
+            !body.contains("items") && !body.contains("mgt.session"),
+            "{body}"
+        );
+    }
+
+    let created = inject_session_event(&j, 50, 0xa1, SessionEvent::Created);
+    let revoked = inject_session_event(&j, 50, 0xa2, SessionEvent::Revoked);
+    let (status, head, body) = audit_get(&h, "", Some(&token));
+    assert_eq!(status, 200, "{body}");
+    assert!(head.contains("content-type: application/json"), "{head}");
+    let v = json(&body);
+    assert_eq!(v["node_id"], node(50).to_text());
+    assert_eq!(v["authority_scope"], "node");
+    assert_eq!(v["independent_copy"], "none");
+    assert!(
+        v["next_cursor"].is_null() && v["truncated_before"].is_null(),
+        "{body}"
+    );
+    let pos = positions(&v);
+    assert!(
+        pos.windows(2).all(|w| w[0] < w[1]),
+        "ascending, no duplicates: {pos:?}"
+    );
+    // every 0x0100 record of the journal is an item, the claim's and the login's included
+    let in_journal: Vec<u64> = j
+        .lock()
+        .unwrap()
+        .frames()
+        .iter()
+        .filter(|f| f.record_type == crate::journal::store::AUDIT_RECORD)
+        .map(|f| f.seq)
+        .collect();
+    assert_eq!(pos, in_journal);
+    assert!(pos.len() >= 4, "claim, login and the two injected: {pos:?}");
+    let items = v["items"].as_array().unwrap();
+    assert!(
+        items[..items.len() - 2]
+            .iter()
+            .any(|i| i["kind"] == "mgt.session.created" && i["actor"]["form"] == "principal"),
+        "{body}"
+    );
+    let pr = PrincipalId::from_bytes([0x22; 16]).unwrap().to_text();
+    let cr = CredentialId::from_bytes([0x33; 16]).unwrap().to_text();
+    let expect = |seq: u64, id: u8, kind: &str, code: u32, action: u32| {
+        serde_json::json!({
+            "position": seq.to_string(),
+            "event_id": nv_stx_types::id::AuditEventId::from_bytes([id; 16]).unwrap().to_text(),
+            "kind": kind,
+            "kind_code": code,
+            "occurred_at": "2025-11-06T03:33:20.123Z",
+            "action": action,
+            "outcome": {"result": "succeeded", "code": null},
+            "actor": {"form": "principal", "principal_id": pr, "session_id": cr},
+            "target": {"kind": "node_session", "id": cr},
+            "source": {"service": "agent", "node_id": node(50).to_text()},
+            "request_id": null,
+            "operation_id": null,
+            "reason": null,
+            "mode": {"mode": "production", "development_epoch": null},
+            "claim_class": "runtime_observed",
+            "sealed": false,
+            "verified": false,
+            "details_omitted": false
+        })
+    };
+    assert_eq!(
+        items[items.len() - 2..].to_vec(),
+        vec![
+            expect(created, 0xa1, "mgt.session.created", 0x0007_0004, 8),
+            expect(revoked, 0xa2, "mgt.session.revoked", 0x0007_0005, 9),
+        ]
+    );
+    // nothing of the credential or the login name reaches the view
+    assert!(!body.contains(PW) && !body.contains("\"admin\""), "{body}");
+}
+
+/// Paging (S6m-R2, R3, R4): `page_size=1` walks every record once, in ascending position, with `next_cursor` null only
+/// on the last page, and gives the same positions as one page of 500. A cursor from another node's host, one bound to
+/// another principal, and garbage are the one 400 `MGT_INVALID_CURSOR`, body-equal; `page_size` 0, 501 and `ten`, a
+/// parameter twice and an unknown parameter are 422 `MGT_FIELD_INVALID`, never clamped.
+#[test]
+fn the_system_audit_pages_forward_and_refuses_bad_queries() {
+    use super::super::session_audit::SessionEvent;
+    let (d, d2) = (tmp("audit-page"), tmp("audit-page-other"));
+    let (j, h) = audit_host(&d.0, 51);
+    let _ = claim(&h, "admin");
+    let token = login(&h, "admin");
+    inject_session_event(&j, 51, 0xb1, SessionEvent::Revoked);
+    let (status, _, body) = audit_get(&h, "?page_size=500", Some(&token));
+    assert_eq!(status, 200, "{body}");
+    let all = positions(&json(&body));
+    assert!(all.len() >= 3, "{all:?}");
+    assert!(json(&body)["next_cursor"].is_null());
+
+    let (mut walked, mut q, mut pages) = (Vec::new(), "?page_size=1".to_owned(), 0);
+    loop {
+        let (status, _, body) = audit_get(&h, &q, Some(&token));
+        assert_eq!(status, 200, "{q}: {body}");
+        let v = json(&body);
+        assert_eq!(v["items"].as_array().unwrap().len(), 1, "{body}");
+        walked.extend(positions(&v));
+        pages += 1;
+        match v["next_cursor"].as_str() {
+            Some(c) => q = format!("?page_size=1&cursor={c}"),
+            None => break,
+        }
+        assert!(pages <= all.len(), "the walk ends");
+    }
+    assert_eq!((walked.clone(), pages), (all.clone(), all.len()));
+
+    // a cursor issued by another node's host to its own admin
+    let (_, other) = audit_host(&d2.0, 52);
+    let _ = claim(&other, "admin");
+    let t2 = login(&other, "admin");
+    let (status, _, body) = audit_get(&other, "?page_size=1", Some(&t2));
+    assert_eq!(status, 200, "{body}");
+    let foreign = json(&body)["next_cursor"].as_str().unwrap().to_owned();
+    let other_principal =
+        super::super::audit_read::cursor(all[0], &[0x77; 16], node(51).as_bytes());
+    let mut refusals = Vec::new();
+    for c in [foreign.as_str(), other_principal.as_str(), "garbage", "01"] {
+        let (status, _, body) = audit_get(&h, &format!("?cursor={c}"), Some(&token));
+        assert_eq!(
+            (status, detail(&body)),
+            (400, "MGT_INVALID_CURSOR".to_owned()),
+            "{c}: {body}"
+        );
+        refusals.push(without_request_id(&body));
+    }
+    assert!(
+        refusals.windows(2).all(|w| w[0] == w[1]),
+        "identical: {refusals:?}"
+    );
+
+    for q in [
+        "?page_size=0",
+        "?page_size=501",
+        "?page_size=ten",
+        "?page_size=1&page_size=2",
+        "?kind=x",
+        "?from=1",
+    ] {
+        let (status, _, body) = audit_get(&h, q, Some(&token));
+        assert_eq!(
+            (status, detail(&body)),
+            (422, "MGT_FIELD_INVALID".to_owned()),
+            "{q}: {body}"
+        );
+        assert!(!body.contains("items"), "{body}");
+    }
+    // the bounds themselves are accepted
+    for q in ["?page_size=1", "?page_size=500"] {
+        assert_eq!(audit_get(&h, q, Some(&token)).0, 200, "{q}");
+    }
+}
+
+/// S6m-R5 and R3: an injected `0x0100` record that does not decode is the item `{position, unreadable: true}` and the
+/// event after it is still returned; after compaction moves the records to `audit-` files, the same positions come
+/// back, each once.
+#[test]
+fn the_system_audit_reports_unreadable_records_and_reads_compacted_files() {
+    use super::super::session_audit::SessionEvent;
+    let (d, d2) = (tmp("audit-unreadable"), tmp("audit-compact"));
+    let (j, h) = audit_host(&d.0, 53);
+    let _ = claim(&h, "admin");
+    let token = login(&h, "admin");
+    let bad = j
+        .lock()
+        .unwrap()
+        .append_batch(&[(
+            crate::journal::store::AUDIT_RECORD,
+            1,
+            vec![0xde, 0xad, 0xbe, 0xef],
+        )])
+        .unwrap();
+    let after = inject_session_event(&j, 53, 0xc1, SessionEvent::Created);
+    let (status, _, body) = audit_get(&h, "", Some(&token));
+    assert_eq!(status, 200, "{body}");
+    let items = json(&body)["items"].as_array().unwrap().clone();
+    let at = items
+        .iter()
+        .position(|i| i["unreadable"] == true)
+        .expect("the unreadable record is an item");
+    assert_eq!(
+        items[at],
+        serde_json::json!({"position": bad.to_string(), "unreadable": true})
+    );
+    assert_eq!(items[at + 1]["position"], after.to_string());
+    assert_eq!(items[at + 1]["kind"], "mgt.session.created");
+
+    // compaction: the records leave the live log for audit- files and are served once each
+    let (j2, h2) = audit_host(&d2.0, 54);
+    let _ = claim(&h2, "admin");
+    let t2 = login(&h2, "admin");
+    inject_session_event(&j2, 54, 0xc2, SessionEvent::Revoked);
+    let (_, _, before) = audit_get(&h2, "", Some(&t2));
+    let before = json(&before);
+    let archived =
+        |j: &Arc<Mutex<Store>>| Journal::audit_archive(&*j.lock().unwrap()).unwrap().len();
+    assert_eq!(archived(&j2), 0, "nothing archived yet");
+    let r = j2
+        .lock()
+        .unwrap()
+        .compact(&[&crate::bootstrap_store::BootstrapFold]);
+    assert!(matches!(r, Ok(Some(_))), "{r:?}");
+    let archived = archived(&j2);
+    assert!(archived > 0, "compaction moved the records to audit- files");
+    let (status, _, now) = audit_get(&h2, "", Some(&t2));
+    assert_eq!(status, 200, "{now}");
+    let now = json(&now);
+    assert_eq!(
+        positions(&now),
+        positions(&before),
+        "the same records, each once"
+    );
+    assert_eq!(now["items"], before["items"]);
 }

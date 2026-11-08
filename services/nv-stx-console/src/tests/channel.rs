@@ -45,8 +45,8 @@ use nv_stx_auth::local::PasswordPolicy;
 use nv_stx_console_proto::action_groups::ActionGroup;
 use nv_stx_console_proto::binding::ConsoleRole;
 use nv_stx_console_proto::envelope::{
-    BodyDescriptor, ChannelOp, ChannelRequest, ChannelResponse, RENEW_OP, RENEW_TTL_MS,
-    RenewRequest, RenewResponse,
+    BodyDescriptor, ChannelOp, ChannelRequest, ChannelResponse, DELEGATION_UPDATE_OP,
+    DelegationAnswer, DelegationUpdate, RENEW_OP, RENEW_TTL_MS, RenewRequest, RenewResponse,
 };
 use nv_stx_console_proto::frame::{
     FLAG_END_STREAM, FrameHeader, FrameType, HARD_MAX_FRAME_BODY, HEADER_LEN,
@@ -56,6 +56,7 @@ use nv_stx_console_proto::hello::{
     Readiness, feature,
 };
 use nv_stx_console_proto::session::{GoAway, SessionError};
+use nv_stx_errors::map::rpc::ErrorStatus;
 use nv_stx_errors::{ErrorCode, con, err, id};
 use nv_stx_identity::cert::{check_mgmt_credential, renew_digest, renew_operation_key};
 use nv_stx_identity::keystore::{FileKeyStore, ServiceKeyStore};
@@ -1167,5 +1168,462 @@ fn channel_renew_previous_window_ends_at_old_not_after_and_protocol_violations_c
             b.console.device_for_test(&card.node).credential_generation,
             2
         );
+    });
+}
+
+/// WP-D1-01 T5c (SEAM-23 §3.6.2, §3.7.3): an administrator's credential revoke and device removal, end to end.
+///
+/// - DENY (each leaves the device registered and its session up): no credential or a node's token is 401; a session
+///   under `must_change` is 403 `AUZ_DENIED`; an unknown device is the concealed 404; a revoke without `{reason}` or a
+///   DELETE with a body is `ERR_MALFORMED_MESSAGE`.
+/// - ALLOW: revoke answers `revoked`; the live session gets `SESSION_ERROR(CON_CREDENTIAL_REVOKED)` and closes; a new
+///   channel is 409 `CON_CREDENTIAL_REVOKED`; a repeat writes nothing. Remove answers `removed` with the same session
+///   and channel effects; revoking a removed device leaves it removed. One `con.binding.revoked` and one
+///   `con.binding.removed` audit record, naming the node and the administrator.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn channel_an_admin_revoke_or_remove_ends_the_session_and_refuses_the_channel() {
+    rt().block_on(async {
+        let b = bed("chan-revoke").await;
+        // long enough that a session idles through the HTTP calls between its frames
+        b.console.channels.set_heartbeat_ms(2_000);
+        let a = Card::new(&b.console, 0x61, 1);
+        let r = Card::new(&b.console, 0x62, 1);
+        let ca = h2_client(&b.server_cert, a.certified(a.chain.clone()));
+        let cr = h2_client(&b.server_cert, r.certified(r.chain.clone()));
+        let (_, sa, _) = open(&ca, b.addr, &a.node, 1).await.unwrap();
+        let mut sa = sa.unwrap();
+        handshake(&mut sa, &hello(&a, b.console_id, 1, BINDING)).await;
+        let (_, sr, _) = open(&cr, b.addr, &r.node, 1).await.unwrap();
+        let mut sr = sr.unwrap();
+        handshake(&mut sr, &hello(&r, b.console_id, 1, BINDING)).await;
+        let http = |req: String| ask(&b.http, b.addr, req);
+        let call = |method: &str, path: &str, token: Option<&str>, body: &str| {
+            let auth = token.map_or_else(String::new, |t| format!("authorization: Bearer {t}\r\n"));
+            format!(
+                "{method} {path} HTTP/1.1\r\nhost: localhost\r\n{auth}content-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+                body.len()
+            )
+        };
+        let devices = "/v1/system/registered-devices";
+        let revoke_a = format!("{devices}/{}/credentials/revoke", a.node.to_text());
+        let remove_r = format!("{devices}/{}", r.node.to_text());
+        let reason = r#"{"reason":"card retired"}"#;
+        let token = b.token.as_str();
+        let node = super::node_token();
+        let (_, me) = http(format!("GET /v1/me HTTP/1.1\r\nhost: localhost\r\nauthorization: Bearer {token}\r\n\r\n"))
+            .await
+            .unwrap();
+        let admin_id = nv_stx_types::id::PrincipalId::parse_text(
+            serde_json::from_str::<serde_json::Value>(&me).unwrap()["principal_id"].as_str().unwrap(),
+        )
+        .unwrap();
+
+        // DENY: no credential or a node's token, on both routes
+        for t in [None, Some(node.as_str())] {
+            let (st, body) = http(call("POST", &revoke_a, t, reason)).await.unwrap();
+            assert_eq!((st, detail_code(&body).as_str()), (401, "AUZ_TOKEN_INVALID"), "{body}");
+            let (st, body) = http(call("DELETE", &remove_r, t, "")).await.unwrap();
+            assert_eq!((st, detail_code(&body).as_str()), (401, "AUZ_TOKEN_INVALID"), "{body}");
+        }
+        // DENY: a session under must_change
+        b.console.store().set_must_change(admin_id, true).unwrap();
+        let (st, body) = http(call("POST", &revoke_a, Some(token), reason)).await.unwrap();
+        assert_eq!((st, detail_code(&body).as_str()), (403, "AUZ_DENIED"), "{body}");
+        let (st, body) = http(call("DELETE", &remove_r, Some(token), "")).await.unwrap();
+        assert_eq!((st, detail_code(&body).as_str()), (403, "AUZ_DENIED"), "{body}");
+        b.console.store().set_must_change(admin_id, false).unwrap();
+        // DENY: malformed bodies and an unknown device
+        let (_, body) = http(call("POST", &revoke_a, Some(token), "{}")).await.unwrap();
+        assert_eq!(detail_code(&body), "ERR_MALFORMED_MESSAGE", "{body}");
+        let (_, body) = http(call("DELETE", &remove_r, Some(token), reason)).await.unwrap();
+        assert_eq!(detail_code(&body), "ERR_MALFORMED_MESSAGE", "{body}");
+        let unknown = NodeId::from_bytes([0x63; 16]).unwrap().to_text();
+        let (st, _) = http(call("POST", &format!("{devices}/{unknown}/credentials/revoke"), Some(token), reason))
+            .await
+            .unwrap();
+        assert_eq!(st, 404);
+        let (st, _) = http(call("DELETE", &format!("{devices}/{unknown}"), Some(token), "")).await.unwrap();
+        assert_eq!(st, 404);
+        // ... and both devices are still registered with their sessions up
+        for (card, s) in [(&a, &mut sa), (&r, &mut sr)] {
+            let (item, _) = views(&b.http, b.addr, token, &card.node).await;
+            assert_eq!(item["state"], "registered", "{item}");
+            s.send(FrameType::Ping, b"still-up");
+            let (fh, _) = s.next_non_ping().await.expect("PONG");
+            assert_eq!(fh.frame_type, FrameType::Pong);
+        }
+
+        // DENY (review HIGH-1): a stream admitted before the revoke whose HELLO comes after it never becomes a session
+        let q = Card::new(&b.console, 0x64, 1);
+        let cq = h2_client(&b.server_cert, q.certified(q.chain.clone()));
+        let (st, sq, _) = open(&cq, b.addr, &q.node, 1).await.unwrap();
+        assert_eq!(st, 200);
+        let mut sq = sq.unwrap();
+        let revoke_q = format!("{devices}/{}/credentials/revoke", q.node.to_text());
+        let (st, body) = http(call("POST", &revoke_q, Some(token), reason)).await.unwrap();
+        assert_eq!(st, 200, "{body}");
+        sq.send(FrameType::Hello, &hello(&q, b.console_id, 1, BINDING).encode().unwrap());
+        let e = tokio::time::timeout(Duration::from_secs(3), sq.session_error_then_close()).await.unwrap();
+        assert_eq!(e.status.code, code_of(con::CON_CREDENTIAL_REVOKED));
+        let (item, _) = views(&b.http, b.addr, token, &q.node).await;
+        assert_eq!(item["channel"]["state"], "disconnected", "{item}");
+
+        // ALLOW: revoke A; its session is ended with CON_CREDENTIAL_REVOKED and its channel refused from then on
+        let (st, body) = http(call("POST", &revoke_a, Some(token), reason)).await.unwrap();
+        assert_eq!(st, 200, "{body}");
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&body).unwrap()["state"], "revoked");
+        let e = tokio::time::timeout(Duration::from_secs(3), sa.session_error_then_close()).await.unwrap();
+        assert_eq!(e.status.code, code_of(con::CON_CREDENTIAL_REVOKED));
+        let (st, _, body) = open(&ca, b.addr, &a.node, 1).await.unwrap();
+        assert_eq!((st, detail_code(&body).as_str()), (409, "CON_CREDENTIAL_REVOKED"));
+        let (st, body) = http(call("POST", &revoke_a, Some(token), reason)).await.unwrap();
+        assert_eq!(st, 200, "a repeat revoke: {body}");
+
+        // ALLOW: remove R; the same session and channel effects; a revoke afterwards leaves it removed
+        let (st, body) = http(call("DELETE", &remove_r, Some(token), "")).await.unwrap();
+        assert_eq!(st, 200, "{body}");
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&body).unwrap()["state"], "removed");
+        let e = tokio::time::timeout(Duration::from_secs(3), sr.session_error_then_close()).await.unwrap();
+        assert_eq!(e.status.code, code_of(con::CON_CREDENTIAL_REVOKED));
+        let (st, _, body) = open(&cr, b.addr, &r.node, 1).await.unwrap();
+        assert_eq!((st, detail_code(&body).as_str()), (409, "CON_CREDENTIAL_REVOKED"));
+        let (st, body) = http(call("POST", &format!("{remove_r}/credentials/revoke"), Some(token), reason)).await.unwrap();
+        assert_eq!(st, 200, "{body}");
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&body).unwrap()["state"], "removed");
+        let (st, _) = http(call("DELETE", &remove_r, Some(token), "")).await.unwrap();
+        assert_eq!(st, 200, "a repeat remove");
+
+        // the audit: exactly one record per change, naming the node and the administrator
+        let audit = b.console.store().read(|e| e.audit.clone()).unwrap();
+        let of = |kind: &str| audit.iter().filter(|x| x.kind == kind).cloned().collect::<Vec<_>>();
+        let (revoked, removed) = (of("con.binding.revoked"), of("con.binding.removed"));
+        assert_eq!(revoked.len(), 2, "A and Q: {audit:?}");
+        assert_eq!(removed.len(), 1, "{audit:?}");
+        assert_eq!(revoked[0].node_id.as_deref(), Some(q.node.to_text().as_str()));
+        assert_eq!(revoked[1].node_id.as_deref(), Some(a.node.to_text().as_str()));
+        assert_eq!(removed[0].node_id.as_deref(), Some(r.node.to_text().as_str()));
+        for x in revoked.iter().chain(&removed) {
+            assert_eq!(x.principal.as_deref(), Some(admin_id.to_text().as_str()));
+        }
+    });
+}
+
+/// WP-D1-01 T5b: the console's own REQUEST on its odd stream, and its RESPONSE on the same stream.
+impl Session {
+    /// The console's next frame that is not a PING: it must be a `con.delegation.update` REQUEST on an odd stream.
+    async fn update_request(&mut self) -> (u64, ChannelRequest, DelegationUpdate) {
+        let (h, body) = tokio::time::timeout(Duration::from_secs(5), self.next_non_ping())
+            .await
+            .expect("a REQUEST in 5 s")
+            .expect("REQUEST");
+        assert_eq!(h.frame_type, FrameType::Request, "{h:?}");
+        assert_eq!(h.stream_id % 2, 1, "console streams are odd");
+        let req = ChannelRequest::decode(&body).unwrap();
+        assert_eq!(req.op, ChannelOp::Named(DELEGATION_UPDATE_OP.to_owned()));
+        assert_eq!(req.action_group, ActionGroup::Observe);
+        let BodyDescriptor::Inline(b) = &req.body else {
+            panic!("inline body")
+        };
+        let u = DelegationUpdate::decode(b).unwrap();
+        (h.stream_id, req, u)
+    }
+
+    /// The card's RESPONSE `r` on `stream`.
+    fn respond(&mut self, stream: u64, r: &ChannelResponse) {
+        let body = r.encode().unwrap();
+        let h = FrameHeader {
+            frame_type: FrameType::Response,
+            flags: FLAG_END_STREAM,
+            stream_id: stream,
+            body_len: u32::try_from(body.len()).unwrap(),
+        };
+        let mut out = h.to_bytes().to_vec();
+        out.extend_from_slice(&body);
+        self.send.send_data(Bytes::from(out), false).unwrap();
+    }
+
+    /// The card's 200 to `req`: `effective` at `revision`.
+    fn answer(
+        &mut self,
+        stream: u64,
+        req: &ChannelRequest,
+        effective: &[ActionGroup],
+        revision: u64,
+    ) {
+        let a = DelegationAnswer {
+            effective: effective.to_vec(),
+            delegation_revision: NonZeroU64::new(revision).unwrap(),
+            critical_keys: Vec::new(),
+        };
+        self.respond(
+            stream,
+            &ChannelResponse {
+                request_id: req.request_id,
+                http_status: 200,
+                error: None,
+                headers: Vec::new(),
+                operation_id: None,
+                body: BodyDescriptor::Inline(a.encode().unwrap()),
+                critical_keys: Vec::new(),
+            },
+        );
+    }
+
+    /// The card's refusal of `req` with `code` at `status`.
+    fn refuse(&mut self, stream: u64, req: &ChannelRequest, status: u16, code: ErrorCode) {
+        self.respond(
+            stream,
+            &ChannelResponse {
+                request_id: req.request_id,
+                http_status: status,
+                error: Some(ErrorStatus {
+                    code: code.get(),
+                    ..ErrorStatus::default()
+                }),
+                headers: Vec::new(),
+                operation_id: None,
+                body: BodyDescriptor::Empty,
+                critical_keys: Vec::new(),
+            },
+        );
+    }
+
+    /// A PING the console answers: the session is up.
+    async fn still_up(&mut self) {
+        self.send(FrameType::Ping, b"still-up");
+        let (fh, _) = tokio::time::timeout(Duration::from_secs(3), self.next_non_ping())
+            .await
+            .expect("PONG in 3 s")
+            .expect("PONG");
+        assert_eq!(fh.frame_type, FrameType::Pong);
+    }
+}
+
+/// WP-D1-01 T5b (SEAM-23 owner rulings R-C3-2..R-C3-4), the console half of `con.delegation.update`, against an
+/// in-test card that checks each REQUEST the console sends and answers it:
+///
+/// - DENY, nothing written (revision, set and pending unchanged): a widening while the card is offline is 504
+///   `CON_CHANNEL_DISCONNECTED`; an unknown group or an empty set is 400; a second change while one is pending is 503
+///   `CON_CHANNEL_BUSY`; a HELLO at neither the stored nor the pending revision is `CON_BINDING_STALE`; a RESPONSE
+///   with no outstanding REQUEST is `SESSION_ERROR(ERR_MALFORMED_MESSAGE)`.
+/// - ALLOW: an offline narrowing is 202 pending at revision + 1 and narrows the console's own use at once; after the
+///   card's HELLO the console sends it (stream 1, `seq` 1, key 6 the HELLO's revision) and stores the card's answer;
+///   a live change answers 200 with the card's effective set at the next revision and the session stays up; a card's
+///   refusal is relayed and clears the pending change; a lost answer leaves it pending (202), and the card's next
+///   HELLO at the proposed revision is admitted and gets the replay (key 6 = proposed).
+#[test]
+#[allow(clippy::too_many_lines)]
+fn channel_delegation_update_pending_replay_and_paired_denies() {
+    rt().block_on(async {
+        let b = bed("chan-deleg").await;
+        b.console.channels.set_heartbeat_ms(2_000);
+        let a = Card::new(&b.console, 0x71, 1);
+        let node = a.node.to_text();
+        // the card holds observe and dev at revision 1
+        b.console
+            .store()
+            .transact(|e| {
+                let mut d = e.device(&node).unwrap().clone();
+                d.delegated_actions = vec!["observe".to_owned(), "dev".to_owned()];
+                Ok::<_, ()>((vec![crate::store::Rec::Device(d)], ()))
+            })
+            .unwrap();
+        let ca = h2_client(&b.server_cert, a.certified(a.chain.clone()));
+        let item = format!("/v1/system/registered-devices/{node}");
+        let token = b.token.clone();
+        let (http, addr) = (b.http.clone(), b.addr);
+        let patch = move |rev: u64, body: &str| {
+            let (http, token, item) = (http.clone(), token.clone(), item.clone());
+            let body = body.to_owned();
+            async move {
+                let req = format!(
+                    "PATCH {item} HTTP/1.1\r\nhost: localhost\r\nauthorization: Bearer {token}\r\nif-match: \"r{rev}\"\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                let (st, body) = ask(&http, addr, req).await.unwrap();
+                (st, body)
+            }
+        };
+        let record = || {
+            b.console
+                .store()
+                .read(|e| e.device(&node).cloned())
+                .unwrap()
+                .unwrap()
+        };
+        let state = |d: &crate::store::RegisteredDevice| {
+            (
+                d.revision(),
+                d.delegation_revision,
+                d.delegated_actions.clone(),
+                d.pending_delegation.clone(),
+            )
+        };
+        let names = |x: &[&str]| x.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        let pend = |x: &[&str], p: u64| {
+            Some(crate::store::PendingDelegation {
+                approval: names(x),
+                proposed: p,
+            })
+        };
+
+        // DENY: a widening while the card is offline; an unknown group; an empty set
+        let (st, body) = patch(1, r#"{"delegated_actions":["observe","dev","transfer"]}"#).await;
+        assert_eq!((st, detail_code(&body).as_str()), (504, "CON_CHANNEL_DISCONNECTED"), "{body}");
+        for bad in [r#"{"delegated_actions":["bogus"]}"#, r#"{"delegated_actions":[]}"#] {
+            let (st, body) = patch(1, bad).await;
+            assert_eq!((st, detail_code(&body).as_str()), (400, "ERR_MALFORMED_MESSAGE"), "{bad}: {body}");
+        }
+        assert_eq!(state(&record()), (1, 1, names(&["observe", "dev"]), None));
+
+        // ALLOW: an offline narrowing is pending at revision 2 and narrows the console's own use at once
+        let (st, body) = patch(1, r#"{"delegated_actions":["observe"]}"#).await;
+        assert_eq!(st, 202, "{body}");
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["pending_delegation"], serde_json::json!({"approval": ["observe"], "proposed": 2}), "{body}");
+        assert_eq!(state(&record()), (2, 1, names(&["observe", "dev"]), pend(&["observe"], 2)));
+        assert!(record().delegates("observe") && !record().delegates("dev"));
+        // DENY: a second change while one is pending
+        let (st, body) = patch(2, r#"{"delegated_actions":["observe","dev"]}"#).await;
+        assert_eq!((st, detail_code(&body).as_str()), (503, "CON_CHANNEL_BUSY"), "{body}");
+        // DENY: a HELLO at neither the stored (1) nor the pending (2) revision
+        let (_, s, _) = open(&ca, b.addr, &a.node, 1).await.unwrap();
+        let mut s = s.unwrap();
+        let mut h = hello(&a, b.console_id, 1, BINDING);
+        h.delegation_revision = 3;
+        s.send(FrameType::Hello, &h.encode().unwrap());
+        let e = tokio::time::timeout(Duration::from_secs(3), s.session_error_then_close()).await.unwrap();
+        assert_eq!(e.status.code, code_of(con::CON_BINDING_STALE));
+
+        // ALLOW: the card's HELLO at 1; the console sends the pending change first and stores the card's answer
+        let (_, s, _) = open(&ca, b.addr, &a.node, 1).await.unwrap();
+        let mut s = s.unwrap();
+        handshake(&mut s, &hello(&a, b.console_id, 1, BINDING)).await;
+        let (stream, req, u) = s.update_request().await;
+        assert_eq!((stream, req.seq.get(), req.delegation_revision, req.target), (1, 1, 1, a.node));
+        assert_eq!((u.approval.clone(), u.proposed_revision.get()), (vec![ActionGroup::Observe], 2));
+        assert!(req.operation_key.is_some());
+        s.answer(stream, &req, &[ActionGroup::Observe], 2);
+        s.still_up().await;
+        assert_eq!(state(&record()), (2, 2, names(&["observe"]), None));
+
+        // ALLOW: a live widening the card refuses is relayed and clears the pending change
+        let p = tokio::spawn(patch(2, r#"{"delegated_actions":["observe","transfer"]}"#));
+        let (stream, req, u) = s.update_request().await;
+        assert_eq!((stream, req.seq.get(), req.delegation_revision, u.proposed_revision.get()), (3, 2, 2, 3));
+        s.refuse(stream, &req, 403, con::CON_ACTION_NOT_DELEGATED);
+        let (st, body) = p.await.unwrap();
+        assert_eq!((st, detail_code(&body).as_str()), (403, "CON_ACTION_NOT_DELEGATED"), "{body}");
+        assert_eq!(state(&record()), (3, 2, names(&["observe"]), None));
+
+        // ALLOW: a live widening the card applies (its effective set, under its ceiling) answers 200 at revision 3
+        let p = tokio::spawn(patch(3, r#"{"delegated_actions":["observe","dev","transfer"]}"#));
+        let (stream, req, u) = s.update_request().await;
+        assert_eq!((stream, req.delegation_revision, u.proposed_revision.get()), (5, 2, 3));
+        s.answer(stream, &req, &[ActionGroup::Observe, ActionGroup::Dev], 3);
+        let (st, body) = p.await.unwrap();
+        assert_eq!(st, 200, "{body}");
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!((v["delegation_revision"].clone(), v["delegated_actions"].clone()), (serde_json::json!(3), serde_json::json!(["observe", "dev"])), "{body}");
+        assert!(v.get("pending_delegation").is_none(), "{body}");
+        s.still_up().await;
+
+        // ALLOW: a lost answer (the card closes without answering) leaves the change pending: 202
+        let p = tokio::spawn(patch(4, r#"{"delegated_actions":["observe"]}"#));
+        let (stream, req, u) = s.update_request().await;
+        assert_eq!((stream, req.delegation_revision, u.proposed_revision.get()), (7, 3, 4));
+        s.send(FrameType::GoAway, &GoAway { last_accepted_stream: 0, reason: 0, retry_after_ms: 0 }.encode().unwrap());
+        let (st, body) = p.await.unwrap();
+        assert_eq!(st, 202, "{body}");
+        assert_eq!(state(&record()), (5, 3, names(&["observe", "dev"]), pend(&["observe"], 4)));
+        await_state(&b.http, b.addr, &b.token, &a.node, "disconnected").await;
+
+        // ALLOW (R-C3-2): the card applied it; its HELLO at the proposed revision 4 is admitted and gets the replay
+        let (_, s, _) = open(&ca, b.addr, &a.node, 1).await.unwrap();
+        let mut s = s.unwrap();
+        let mut h = hello(&a, b.console_id, 1, BINDING);
+        h.delegation_revision = 4;
+        handshake(&mut s, &h).await;
+        let (stream, req, u) = s.update_request().await;
+        assert_eq!((stream, req.seq.get(), req.delegation_revision, u.proposed_revision.get()), (1, 1, 4, 4));
+        s.answer(stream, &req, &[ActionGroup::Observe], 4);
+        s.still_up().await;
+        assert_eq!(state(&record()), (5, 4, names(&["observe"]), None));
+
+        // DENY: a RESPONSE with no outstanding REQUEST
+        s.answer(9, &req, &[ActionGroup::Observe], 4);
+        let e = tokio::time::timeout(Duration::from_secs(3), s.session_error_then_close()).await.unwrap();
+        assert_eq!(e.status.code, code_of(err::ERR_MALFORMED_MESSAGE));
+        assert_eq!(state(&record()), (5, 4, names(&["observe"]), None));
+
+        // DENY: a HELLO at the stored revision + 1 with no pending change
+        let (_, s, _) = open(&ca, b.addr, &a.node, 1).await.unwrap();
+        let mut s = s.unwrap();
+        let mut h = hello(&a, b.console_id, 1, BINDING);
+        h.delegation_revision = 5;
+        s.send(FrameType::Hello, &h.encode().unwrap());
+        let e = tokio::time::timeout(Duration::from_secs(3), s.session_error_then_close()).await.unwrap();
+        assert_eq!(e.status.code, code_of(con::CON_BINDING_STALE));
+
+        // a lost answer again: {observe, dev} pending at 5
+        let lose = |rev: u64| {
+            let ca = ca.clone();
+            let p = patch.clone();
+            let (addr, node, console_id) = (b.addr, a.node, b.console_id);
+            // the card at the stored revision 4
+            let mut h = hello(&a, console_id, 1, BINDING);
+            h.delegation_revision = 4;
+            async move {
+                let (_, s, _) = open(&ca, addr, &node, 1).await.unwrap();
+                let mut s = s.unwrap();
+                handshake(&mut s, &h).await;
+                let pending = tokio::spawn(p(rev, r#"{"delegated_actions":["observe","dev"]}"#));
+                let (_, _, u) = s.update_request().await;
+                assert_eq!(u.proposed_revision.get(), 5);
+                s.send(FrameType::GoAway, &GoAway { last_accepted_stream: 0, reason: 0, retry_after_ms: 0 }.encode().unwrap());
+                let (st, body) = pending.await.unwrap();
+                assert_eq!(st, 202, "{body}");
+            }
+        };
+        lose(5).await;
+        assert_eq!(state(&record()), (6, 4, names(&["observe"]), pend(&["observe", "dev"], 5)));
+        await_state(&b.http, b.addr, &b.token, &a.node, "disconnected").await;
+
+        // DENY (R-C3-2): the HELLO claims 5; before the replay's answer is stored a renewal against 5 is stale; the card
+        // refuses the replay (it holds another set at 5), so 5 is never adopted: SESSION_ERROR(CON_BINDING_STALE)
+        let (_, s, _) = open(&ca, b.addr, &a.node, 1).await.unwrap();
+        let mut s = s.unwrap();
+        let mut h = hello(&a, b.console_id, 1, BINDING);
+        h.delegation_revision = 5;
+        let ack = handshake(&mut s, &h).await;
+        let (stream, req, _) = s.update_request().await;
+        assert_eq!((req.delegation_revision, stream), (5, 1));
+        let mut renew = renew_envelope(&a, 1, &renew_body(&a, &ack, 1, 1));
+        renew.delegation_revision = 5;
+        assert_refused(&s.call(2, &renew).await, 409, con::CON_BINDING_STALE);
+        s.refuse(stream, &req, 409, con::CON_BINDING_STALE);
+        let e = tokio::time::timeout(Duration::from_secs(3), s.session_error_then_close()).await.unwrap();
+        assert_eq!(e.status.code, code_of(con::CON_BINDING_STALE));
+        assert_eq!(state(&record()), (6, 4, names(&["observe"]), None));
+        assert_eq!(record().credential_generation, 1, "nothing renewed");
+        await_state(&b.http, b.addr, &b.token, &a.node, "disconnected").await;
+
+        // ALLOW (R-C3-2): the lost-answer window; the HELLO claims 5, the replay's answer is stored, then the renewal
+        // against 5 passes
+        lose(6).await;
+        assert_eq!(state(&record()), (7, 4, names(&["observe"]), pend(&["observe", "dev"], 5)));
+        await_state(&b.http, b.addr, &b.token, &a.node, "disconnected").await;
+        let (_, s, _) = open(&ca, b.addr, &a.node, 1).await.unwrap();
+        let mut s = s.unwrap();
+        let ack = handshake(&mut s, &h).await;
+        let (stream, req, _) = s.update_request().await;
+        s.answer(stream, &req, &[ActionGroup::Observe, ActionGroup::Dev], 5);
+        s.still_up().await;
+        assert_eq!(state(&record()), (7, 5, names(&["observe", "dev"]), None));
+        let mut renew = renew_envelope(&a, 1, &renew_body(&a, &ack, 1, 1));
+        renew.delegation_revision = 5;
+        let r = s.call(2, &renew).await;
+        assert_eq!(renewed(&r).credential_generation.get(), 2);
     });
 }

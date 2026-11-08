@@ -30,6 +30,7 @@
 //! `Idempotency-Key` on approve and deny, `con.*` audit. Expiry and the credential's validity read the system clock
 //! (no SEAM-06 trusted time yet).
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use aws_lc_rs::constant_time::verify_slices_are_equal;
@@ -37,6 +38,8 @@ use aws_lc_rs::digest::{SHA256, digest};
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use aws_lc_rs::signature::{ECDSA_P256_SHA256_ASN1, UnparsedPublicKey};
 use nv_stx_auth::session::VerifiedSession;
+use nv_stx_console_proto::action_groups::ActionGroup;
+use nv_stx_console_proto::envelope::DELEGATION_TTL_MS;
 use nv_stx_errors::{ErrorCode, auz, con, err, id};
 // the §3.4.4 redeem digest is identity's: the one implementation the card signs over
 use nv_stx_identity::cert::{
@@ -44,13 +47,14 @@ use nv_stx_identity::cert::{
 };
 use nv_stx_identity::node::NodeFingerprint;
 use nv_stx_mgmt_api::meta::Rfc3339Millis;
-use nv_stx_types::id::{DeviceAuthorizationId, NodeId};
+use nv_stx_types::id::{DeviceAuthorizationId, DeviceGroupId, NodeId};
 use serde::{Deserialize, Serialize};
 
-use super::channel::{ChannelView, Channels};
-use super::{Answer, Console, entropy};
+use super::channel::{ChannelView, Channels, Settled};
+use super::{Answer, Console, channel, entropy, grants};
 use crate::store::{
-    AuthState, DeviceAuthorization, Enrollment, Rec, RegisteredDevice, TxnError, role_name,
+    AuditRecord, AuthState, DeviceAuthorization, Enrollment, EnrollmentGrant, GrantState,
+    PendingDelegation, Rec, RegisteredDevice, TxnError, role_name,
 };
 
 /// The ceremony's collection.
@@ -153,7 +157,7 @@ pub(crate) fn unb64(s: &str, url: bool) -> Option<Vec<u8>> {
     (bits < 6 && acc & ((1 << bits) - 1) == 0 && b64(&out, url) == s).then_some(out)
 }
 
-fn sha256(parts: &[&[u8]]) -> [u8; 32] {
+pub(super) fn sha256(parts: &[&[u8]]) -> [u8; 32] {
     let mut m = Vec::new();
     for p in parts {
         m.extend_from_slice(p);
@@ -268,6 +272,10 @@ pub(crate) struct CreateRequest {
     /// Display only (§3.4.2); bounded here, not yet stored or shown.
     #[serde(default)]
     pub(crate) agent: Option<AgentHint>,
+    /// §3.4.2/§3.4.5: an unattended enrollment grant, the COSE_Sign1 bytes in standard base64 (at most 4 KiB). Used
+    /// only to find the grant by digest; never stored or logged.
+    #[serde(default)]
+    pub(crate) enrollment_grant: Option<String>,
 }
 
 /// §3.4.2 `device_hint`: `{psid, model, serial?}`, each at most 64 bytes.
@@ -405,6 +413,13 @@ struct DeviceView {
     registered_at: Option<Rfc3339Millis>,
     /// SEAM-23 owner ruling R-C8: the channel's state from the in-memory session table.
     channel: ChannelView,
+    /// §3.15.1 selection labels and groups (never authority), and the revision `If-Match` takes as `"r<revision>"`.
+    labels: BTreeMap<String, String>,
+    groups: Vec<String>,
+    revision: u64,
+    /// A delegation change sent to the card or waiting for it, whose answer is not stored (R-C3-2).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pending_delegation: Option<PendingDelegation>,
 }
 
 #[derive(Debug, Serialize)]
@@ -437,6 +452,10 @@ fn device_view(d: &RegisteredDevice, channels: &Channels) -> DeviceView {
         delegation_revision: d.delegation_revision,
         delegated_actions: d.delegated_actions.clone(),
         registered_at: Rfc3339Millis::from_unix_millis(d.registered_unix_ms),
+        labels: d.labels.clone(),
+        groups: d.groups.clone(),
+        revision: d.revision(),
+        pending_delegation: d.pending_delegation.clone(),
     }
 }
 
@@ -519,6 +538,15 @@ pub(crate) async fn create(body: &[u8], console: &Arc<Console>) -> Answer {
         return malformed();
     }
     let _ = (req.key_epoch, &req.claim_ref);
+    // §3.4.5: the grant is found by the digest of the bytes this console signed, so a match is a grant it minted
+    let grant_digest = match req.enrollment_grant.as_deref() {
+        None => None,
+        Some(g) if g.len() > grants::MAX_GRANT_B64 => return malformed(),
+        Some(g) => match unb64(g, false) {
+            Some(bytes) if !bytes.is_empty() => Some(hex(&sha256(&[&bytes]))),
+            _ => return malformed(),
+        },
+    };
     // ID_KEY_POSSESSION_FAILED (§3.4.2; SEAM-13 §3.6 `csr` row): the PKCS#10 is signed by the key it carries, its SAN
     // is this node, and its digest extension covers the nonce and the floor. That key is MK only through the
     // fingerprint below, which the administrator compares out of band at approve.
@@ -609,7 +637,10 @@ pub(crate) async fn create(body: &[u8], console: &Arc<Console>) -> Answer {
             if other_keys >= PENDING_PER_NODE {
                 return Err(con::CON_ENROLLMENT_BUDGET_EXHAUSTED);
             }
-            recs.push(Rec::Authorization(rec));
+            match grant_digest.as_deref() {
+                None => recs.push(Rec::Authorization(rec)),
+                Some(digest) => recs.extend(apply_grant(e, digest, rec, now)),
+            }
             Ok((recs, ()))
         })
     })
@@ -642,6 +673,67 @@ pub(crate) async fn create(body: &[u8], console: &Arc<Console>) -> Answer {
             binding_generation: g,
         },
     )
+}
+
+/// §3.4.5: the records a create carrying the grant of digest `digest` adds for `rec`. A usable grant (active, before
+/// `not_after`, naming `rec`'s fingerprint, sharing at least one action with the request, and no registration of the
+/// node under another MK) approves `rec` with the grant's actions ∩ the requested ones (in request order) and is
+/// consumed by it, in this batch. Anything else leaves `rec` pending for a human. Either way one audit record names
+/// what happened; none carries the grant bytes.
+fn apply_grant(e: &Enrollment, digest: &str, rec: DeviceAuthorization, now: u64) -> Vec<Rec> {
+    let at = Some((rec.id.clone(), rec.node_id.clone()));
+    let Some(g) = e.grant_by_digest(digest) else {
+        let a = grants::audit(grants::AUDIT_MISMATCH, now, None, None, at, "unknown_grant");
+        return vec![Rec::Authorization(rec), a];
+    };
+    let delegated: Vec<String> = rec
+        .requested_actions
+        .iter()
+        .filter(|r| g.delegated_actions.contains(r))
+        .cloned()
+        .collect();
+    let refusal = match g.state {
+        GrantState::Consumed => Some("consumed"),
+        GrantState::Revoked => Some("revoked"),
+        GrantState::Active if now >= g.not_after_unix_ms => Some("expired"),
+        GrantState::Active if !g.allowed_fingerprints.contains(&rec.fingerprint) => {
+            Some("fingerprint_not_allowed")
+        }
+        GrantState::Active if delegated.is_empty() => Some("no_common_action"),
+        GrantState::Active if registered_under_another_mk(e, &rec) => Some("recovery_required"),
+        GrantState::Active => None,
+    };
+    if let Some(why) = refusal {
+        let a = grants::audit(
+            grants::AUDIT_MISMATCH,
+            now,
+            None,
+            Some(g.id.clone()),
+            at,
+            why,
+        );
+        return vec![Rec::Authorization(rec), a];
+    }
+    let consumed = EnrollmentGrant {
+        state: GrantState::Consumed,
+        consumed_by: Some(rec.id.clone()),
+        ..g.clone()
+    };
+    let a = grants::audit(
+        grants::AUDIT_CONSUMED,
+        now,
+        Some(g.issued_by.clone()),
+        Some(g.id.clone()),
+        at,
+        "approved",
+    );
+    let approved = DeviceAuthorization {
+        state: AuthState::Approved,
+        delegated_actions: delegated,
+        approved_by: Some(g.issued_by.clone()),
+        ..rec
+    };
+    vec![Rec::Authorization(approved), Rec::Grant(consumed), a]
 }
 
 /// `GET /v1/system/device-authorizations` with exactly one filter (SEAM-23 §11 `S/device-authorizations`, "GET list
@@ -998,6 +1090,7 @@ pub(crate) async fn redeem(dz: &str, body: &[u8], console: &Arc<Console>) -> Ans
                             return Err(err::ERR_INTERNAL);
                         }
                     };
+                    let previous = e.device(&a.node_id);
                     let device = RegisteredDevice {
                         node_id: a.node_id.clone(),
                         mk_spki_hex: a.mk_spki_hex.clone(),
@@ -1020,6 +1113,12 @@ pub(crate) async fn redeem(dz: &str, body: &[u8], console: &Arc<Console>) -> Ans
                         previous_leaf_sha256_hex: None,
                         overlap_until_unix_ms: None,
                         last_renew_operation_key: None,
+                        // a re-registration of the node keeps its selection labels and groups (§3.15.1)
+                        labels: previous.map(|p| p.labels.clone()).unwrap_or_default(),
+                        groups: previous.map(|p| p.groups.clone()).unwrap_or_default(),
+                        revision: previous.map_or(0, |p| p.revision().saturating_add(1)),
+                        revoked_credential_floor: 0,
+                        pending_delegation: None,
                     };
                     let redeemed = DeviceAuthorization {
                         state: AuthState::Redeemed,
@@ -1071,10 +1170,33 @@ pub(crate) async fn redeem(dz: &str, body: &[u8], console: &Arc<Console>) -> Ans
 }
 
 /// `GET /v1/system/registered-devices`.
-pub(crate) fn devices(console: &Console) -> Answer {
+/// `GET /v1/system/registered-devices[?…]` (§11: filters `label` and `group` in this slice): each `label=<key>:<value>`
+/// and `group=gp_…` must hold (AND; a filter may repeat). Any other key, an empty query or a malformed value is
+/// `ERR_MALFORMED_MESSAGE`.
+pub(crate) fn devices(query: Option<&str>, console: &Console) -> Answer {
+    let (mut labels, mut groups) = (Vec::new(), Vec::new());
+    if let Some(q) = query {
+        for kv in q.split('&') {
+            match kv.split_once('=') {
+                Some(("label", v)) => match v.split_once(':') {
+                    Some((k, v)) if label_key_ok(k) && label_value_ok(v) => labels.push((k, v)),
+                    _ => return Answer::Problem(err::ERR_MALFORMED_MESSAGE, None),
+                },
+                Some(("group", g)) if DeviceGroupId::parse_text(g).is_ok() => groups.push(g),
+                _ => return Answer::Problem(err::ERR_MALFORMED_MESSAGE, None),
+            }
+        }
+    }
+    let selected = |d: &RegisteredDevice| {
+        labels
+            .iter()
+            .all(|(k, v)| d.labels.get(*k).is_some_and(|x| x == v))
+            && groups.iter().all(|g| d.groups.iter().any(|x| x == g))
+    };
     match console.store.read(|e| {
         e.devices
             .iter()
+            .filter(|d| selected(d))
             .map(|d| device_view(d, &console.channels))
             .collect::<Vec<_>>()
     }) {
@@ -1084,6 +1206,293 @@ pub(crate) fn devices(console: &Console) -> Answer {
 }
 
 /// `GET /v1/system/registered-devices/{node_id}`.
+/// §3.15.1: at most 32 labels and 32 groups.
+const MAX_SELECTORS: usize = 32;
+
+/// A label key: 1-63 bytes of `[a-z0-9._/-]`.
+fn label_key_ok(k: &str) -> bool {
+    (1..=63).contains(&k.len())
+        && k.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'/' | b'-')
+        })
+}
+
+/// A label value: 0-63 bytes of `[A-Za-z0-9._-]`.
+fn label_value_ok(v: &str) -> bool {
+    v.len() <= 63
+        && v.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// The §11 PATCH body: each field present replaces that set whole.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DevicePatch {
+    #[serde(default)]
+    labels: Option<BTreeMap<String, String>>,
+    #[serde(default)]
+    groups: Option<Vec<String>>,
+    #[serde(default)]
+    delegated_actions: Option<Vec<String>>,
+}
+
+/// A `delegated_actions` value: 1..=8 known action-group names, as names in `ActionGroup` order without repeats.
+fn approval(names: &[String]) -> Option<Vec<String>> {
+    if names.is_empty() || names.len() > ActionGroup::ALL.len() {
+        return None;
+    }
+    let mut groups = names
+        .iter()
+        .map(|n| ActionGroup::from_name(n))
+        .collect::<Option<Vec<_>>>()?;
+    groups.sort();
+    groups.dedup();
+    Some(groups.iter().map(|g| g.name().to_owned()).collect())
+}
+
+/// `PATCH /v1/system/registered-devices/{device_id}` (§11 `console:devices.admin`; labels, groups and
+/// `delegated_actions`): `If-Match: "r<revision>"` is required (missing: 428 `ERR_PRECONDITION_REQUIRED`; another
+/// revision or form: 412 `ERR_REVISION_CONFLICT`, nothing written). The session must be unrestricted and not under
+/// `must_change`. Answers the device's view at the next revision.
+///
+/// `delegated_actions` (WP-D1-01 T5b; owner rulings R-C3-2..R-C3-4) is first stored as the device's pending change at
+/// the stored delegation revision + 1, which narrows the console's own use at once; a second change while one is
+/// pending is `CON_CHANNEL_BUSY`, and a revoked or removed device 409 `CON_CREDENTIAL_REVOKED`. With a live session
+/// the change goes to the card as `con.delegation.update`: its 200 answers 200 with the card's effective set and the
+/// new revision, its refusal is relayed with the pending change cleared, and no answer (a timeout or a disconnect)
+/// answers 202 with the change still pending. Without one, a narrowing answers 202 pending, sent after the card's next
+/// HELLO; a widening is `CON_CHANNEL_DISCONNECTED` (each at its own status) with nothing written.
+pub(crate) async fn patch_device(
+    node_id: &str,
+    if_match: Option<&str>,
+    body: &[u8],
+    session: &VerifiedSession,
+    console: &Arc<Console>,
+) -> Answer {
+    if let Err(code) = grants::admit(session, console) {
+        return Answer::Problem(code, None);
+    }
+    let Some(if_match) = if_match else {
+        return Answer::Problem(err::ERR_PRECONDITION_REQUIRED, None);
+    };
+    let Some(req) = parse::<DevicePatch>(body) else {
+        return Answer::Problem(err::ERR_MALFORMED_MESSAGE, None);
+    };
+    if req.labels.is_none() && req.groups.is_none() && req.delegated_actions.is_none() {
+        return Answer::Problem(err::ERR_MALFORMED_MESSAGE, None);
+    }
+    let delegated = match req.delegated_actions.as_deref() {
+        None => None,
+        Some(names) => match approval(names) {
+            Some(a) => Some(a),
+            None => return Answer::Problem(err::ERR_MALFORMED_MESSAGE, None),
+        },
+    };
+    if req.labels.as_ref().is_some_and(|l| {
+        l.len() > MAX_SELECTORS || !l.iter().all(|(k, v)| label_key_ok(k) && label_value_ok(v))
+    }) {
+        return Answer::Problem(err::ERR_MALFORMED_MESSAGE, None);
+    }
+    let groups = match req.groups {
+        None => None,
+        Some(g) => {
+            if g.len() > MAX_SELECTORS || !g.iter().all(|x| DeviceGroupId::parse_text(x).is_ok()) {
+                return Answer::Problem(err::ERR_MALFORMED_MESSAGE, None);
+            }
+            let mut g = g;
+            g.sort();
+            g.dedup();
+            Some(g)
+        }
+    };
+    let sent = delegated.is_some();
+    let (c, node_id, if_match) = (Arc::clone(console), node_id.to_owned(), if_match.to_owned());
+    let done = tokio::task::spawn_blocking(move || {
+        c.store.transact(|e: &Enrollment| {
+            let Some(d) = e.device(&node_id) else {
+                return Err(err::ERR_CONCEALED_NOT_FOUND);
+            };
+            if if_match != format!("\"r{}\"", d.revision()) {
+                return Err(err::ERR_REVISION_CONFLICT);
+            }
+            let pending_delegation = match delegated {
+                None => d.pending_delegation.clone(),
+                Some(approval) => {
+                    if !channel::not_revoked(d, d.credential_generation) {
+                        return Err(con::CON_CREDENTIAL_REVOKED);
+                    }
+                    if d.pending_delegation.is_some() {
+                        return Err(con::CON_CHANNEL_BUSY);
+                    }
+                    // R-C3-3: a widening needs the card now; a narrowing may wait for it
+                    let narrowing = approval.iter().all(|a| d.delegated_actions.contains(a));
+                    if !narrowing && !c.channels.is_live(&node_id) {
+                        return Err(con::CON_CHANNEL_DISCONNECTED);
+                    }
+                    let proposed = d
+                        .delegation_revision
+                        .checked_add(1)
+                        .ok_or(con::CON_BINDING_STALE)?;
+                    Some(PendingDelegation { approval, proposed })
+                }
+            };
+            let next = RegisteredDevice {
+                labels: req.labels.unwrap_or_else(|| d.labels.clone()),
+                groups: groups.unwrap_or_else(|| d.groups.clone()),
+                revision: d.revision().saturating_add(1),
+                pending_delegation,
+                ..d.clone()
+            };
+            Ok((vec![Rec::Device(next.clone())], next))
+        })
+    })
+    .await;
+    match done {
+        Ok(Ok(d)) => {
+            tracing::info!(
+                f.node_id = %d.node_id,
+                f.principal_id = %session.principal_id.to_text(),
+                f.revision = d.revision,
+                "console: registered device changed"
+            );
+            let Some(pending) = sent.then(|| d.pending_delegation.clone()).flatten() else {
+                return json(200, &device_view(&d, &console.channels));
+            };
+            delegate(&d.node_id, pending, console).await
+        }
+        Ok(Err(e)) => store_answer(e, |code: ErrorCode| Answer::Problem(code, None)),
+        Err(_) => Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None),
+    }
+}
+
+/// Sends the stored pending change to the device's live session and answers its outcome (R-C3-2): 200 applied, the
+/// card's refusal, or 202 while it stays pending (no session, a timeout or a disconnect).
+async fn delegate(node_id: &str, pending: PendingDelegation, console: &Arc<Console>) -> Answer {
+    let settled = match console.channels.send_delegation(node_id, pending) {
+        // the session bounds the wait by the update's ttl; this bound only guards a lost session task
+        Ok(rx) => tokio::time::timeout(
+            std::time::Duration::from_millis(DELEGATION_TTL_MS.saturating_mul(2)),
+            rx,
+        )
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or(Settled::Unknown),
+        Err(_) => Settled::Unknown,
+    };
+    if let Settled::Refused(code) = settled {
+        return Answer::Problem(code, None);
+    }
+    let status = if settled == Settled::Applied {
+        200
+    } else {
+        202
+    };
+    match console
+        .store
+        .read(|e| e.device(node_id).map(|d| device_view(d, &console.channels)))
+    {
+        Ok(Some(v)) => json(status, &v),
+        Ok(None) => Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None),
+        Err(_) => Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None),
+    }
+}
+
+/// Which administrator action ends a device's management (§3.6.2, §3.7.3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EndManagement {
+    /// `POST …/{device_id}/credentials/revoke`: every issued generation revoked, state `revoked`.
+    Revoke,
+    /// `DELETE …/{device_id}`: revoked if not already, then a `removed` tombstone (node, `MK`, generations and floor
+    /// kept; the card's data is never touched).
+    Remove,
+}
+
+/// The revoke and remove routes (§3.6.2, §3.7.3; `console:devices.admin`). The session must be unrestricted and not
+/// under `must_change`. Revoke takes `{reason}` (at most 256 bytes, not stored); remove takes no body. The record, its
+/// floor (the highest credential generation issued) and one `con.binding.revoked` / `con.binding.removed` audit
+/// record are one durable batch; then a live session of the device gets `SESSION_ERROR(CON_CREDENTIAL_REVOKED)` and
+/// closes, and the channel refuses it from then on. A repeat (revoking a revoked or removed device, removing a removed
+/// one) answers the view and writes nothing. Answers the device's view.
+pub(crate) async fn end_management(
+    node_id: &str,
+    action: EndManagement,
+    body: &[u8],
+    session: &VerifiedSession,
+    console: &Arc<Console>,
+) -> Answer {
+    if let Err(code) = grants::admit(session, console) {
+        return Answer::Problem(code, None);
+    }
+    let body_ok = match action {
+        EndManagement::Revoke => parse::<DenyRequest>(body).is_some_and(|r| r.reason.len() <= 256),
+        EndManagement::Remove => body.is_empty(),
+    };
+    if !body_ok {
+        return Answer::Problem(err::ERR_MALFORMED_MESSAGE, None);
+    }
+    let (c, node_id, by, now) = (
+        Arc::clone(console),
+        node_id.to_owned(),
+        session.principal_id.to_text(),
+        now_ms(),
+    );
+    let done = tokio::task::spawn_blocking(move || {
+        c.store.transact(|e: &Enrollment| {
+            let Some(d) = e.device(&node_id) else {
+                return Err(err::ERR_CONCEALED_NOT_FOUND);
+            };
+            let (state, kind) = match action {
+                EndManagement::Revoke => (channel::REVOKED, "con.binding.revoked"),
+                EndManagement::Remove => (channel::REMOVED, "con.binding.removed"),
+            };
+            let repeat = d.state == state
+                || (action == EndManagement::Revoke && d.state == channel::REMOVED);
+            if repeat {
+                return Ok((Vec::new(), (d.clone(), false)));
+            }
+            let next = RegisteredDevice {
+                state: state.to_owned(),
+                revoked_credential_floor: d.revoked_credential_floor.max(d.credential_generation),
+                // nothing earlier stays admissible
+                previous_credential_generation: None,
+                previous_leaf_sha256_hex: None,
+                overlap_until_unix_ms: None,
+                ..d.clone()
+            };
+            let audit = Rec::Audit(AuditRecord {
+                kind: kind.to_owned(),
+                at_unix_ms: now,
+                principal: Some(by.clone()),
+                grant: None,
+                device_authorization: None,
+                node_id: Some(next.node_id.clone()),
+                outcome: format!("credential_generation<={}", next.revoked_credential_floor),
+            });
+            Ok((vec![Rec::Device(next.clone()), audit], (next, true)))
+        })
+    })
+    .await;
+    match done {
+        Ok(Ok((d, written))) => {
+            // after the batch is durable: the live session, if any, is ended (a repeat ends one opened since, too)
+            console.channels.revoke(&d.node_id);
+            if written {
+                tracing::info!(
+                    f.node_id = %d.node_id,
+                    f.principal_id = %session.principal_id.to_text(),
+                    f.state = %d.state,
+                    f.revoked_credential_floor = d.revoked_credential_floor,
+                    "console: device management ended"
+                );
+            }
+            json(200, &device_view(&d, &console.channels))
+        }
+        Ok(Err(e)) => store_answer(e, |code: ErrorCode| Answer::Problem(code, None)),
+        Err(_) => Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None),
+    }
+}
+
 pub(crate) fn device(node_id: &str, console: &Console) -> Answer {
     match console
         .store

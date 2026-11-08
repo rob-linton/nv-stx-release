@@ -2024,6 +2024,9 @@ pub struct VersionRecordView {
     pub etag: Option<Vec<u8>>,
     pub content_type: Option<Vec<u8>>,
     pub committed_at_ns: Option<i64>,
+    /// ObjectVersion `user_metadata` (field 12) as `(name, value)` pairs, in stored order, R3-checked at decode: what
+    /// the worker reports in SEAM-08 `HeadConfirm.user_metadata`; empty for none and for a delete marker.
+    pub user_metadata: Vec<(Vec<u8>, Vec<u8>)>,
     /// B4: the object's whole bytes when the version carries them inline (ObjectVersion field 22; then
     /// `manifest_root` is `None` and `payload_sha256` is `Some`), else `None`.
     pub inline_payload: Option<Vec<u8>>,
@@ -2651,11 +2654,28 @@ fn version_view(
         etag: matches!(kind, VersionKind::Object).then(|| v.etag.clone()),
         content_type: matches!(kind, VersionKind::Object).then(|| v.content_type.clone()),
         committed_at_ns: matches!(kind, VersionKind::Object).then_some(v.committed_at_ns),
+        user_metadata: metadata_pairs(kind, &v.user_metadata),
         inline_payload: (!v.inline_payload.is_empty()).then_some(v.inline_payload),
         manifest_root: v.manifest_root,
         owner_tenant: scope.tenant,
         owner_namespace: scope.namespace,
     })
+}
+
+/// [`VersionRecordView::user_metadata`] of a decoded version: its field 12 pairs for an object, none for a delete marker
+/// (which carries no response headers).
+#[must_use]
+pub fn metadata_pairs(
+    kind: VersionKind,
+    entries: &[bodies::MetadataEntry],
+) -> Vec<(Vec<u8>, Vec<u8>)> {
+    if !matches!(kind, VersionKind::Object) {
+        return Vec::new();
+    }
+    entries
+        .iter()
+        .map(|e| (e.name.clone(), e.value.clone()))
+        .collect()
 }
 
 /// §3.7b: a read-only snapshot of the metadata store under one scope, at one timestamp ([`ReadSnapshot::read_ts`]).

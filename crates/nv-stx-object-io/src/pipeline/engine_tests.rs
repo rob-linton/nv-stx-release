@@ -15,6 +15,7 @@ fn put(b: u8, len: u64) -> PutRequest {
         len,
         conditional: PutCondition::None,
         generation: InternalGenerationId::from_bytes([0x11; 16]).unwrap(),
+        metadata: PutMetadata::default(),
     }
 }
 

@@ -598,11 +598,16 @@ fn resume_polls_the_eligible_claim_once_and_never_sends_an_unsealable_one() {
 /// redeem; a superseded claim and a claim the console never authorized (state 1) stay inert.
 #[test]
 fn resume_fails_an_expired_claim_and_leaves_stale_ones_inert() {
-    // past expires_at (WALL_MS + 900 s) + the grace (300 ms)
+    // past the claim's own give-up point at start: its journalled expires_at + the grace (300 ms) + 1 s. The reopen
+    // clock is taken from the record, never from WALL_MS: the card stamps expires_at as WALL_MS + the time its store
+    // has been open + 900 s, and on a loaded builder that open time passed the 700 ms a fixed WALL_MS + 901 s
+    // allowed (train-20261107T181037Z), so the restarted store was still inside the give-up point, polled, and failed
+    // the claim `expired_local` instead. A restart past the give-up point fails `expired`; one inside it polls.
     let d = tmp("resume-expired");
     let (c, admin, _) = card(&d.0, 52, true);
     let (_, after_202) = register_ok(&c, &admin, KEY);
-    let host = reopen(&c, &c.keys, KEY_EPOCH, WALL_MS + 901_000);
+    let expires_at = claims(&c).pop().unwrap().issued.unwrap().expires_at_unix_ms;
+    let host = reopen(&c, &c.keys, KEY_EPOCH, expires_at + 300 + 1_000);
     host.resume();
     wait_for("the expiry", || {
         last_binding(&c).state == BindingState::Removed

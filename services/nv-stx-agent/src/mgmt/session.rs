@@ -206,8 +206,17 @@ pub(crate) enum Answer {
     Replayed(u16, Vec<u8>),
     /// A JSON answer with a `Location` header (S6-R16: the complete's 202 names its operation).
     Located(u16, Vec<u8>, String),
+    /// A JSON answer with an `ETag` header, the quoted entity tag (S6-R20: the trust view's generation).
+    Tagged(u16, Vec<u8>, String),
+    /// [`Answer::Replayed`] of a [`Answer::Tagged`] answer: the first response's status, body and entity tag.
+    ReplayedTagged(u16, Vec<u8>, String),
     NoContent,
     Refused(Refusal),
+    /// A problem of `code` with SEAM-20 §3.21 `params` (S6i C5: the trust PUT's `reason` and `recovery`).
+    RefusedWith(
+        ErrorCode,
+        std::collections::BTreeMap<String, nv_stx_errors::map::problem::ParamValue>,
+    ),
     /// `AUZ_RATE_LIMITED` with its `Retry-After`.
     Throttled(u32),
     /// The §3.8 401 with `www-authenticate: Bearer`.
@@ -256,6 +265,20 @@ pub(crate) async fn respond<S: AsyncRead + AsyncWrite + Unpin>(
             &format!("location: {location}\r\n"),
             &body,
         )),
+        Answer::Tagged(status, body, tag) => Some(response_with(
+            status,
+            reason(status),
+            "application/json",
+            &format!("etag: {tag}\r\n"),
+            &body,
+        )),
+        Answer::ReplayedTagged(status, body, tag) => Some(response_with(
+            status,
+            reason(status),
+            "application/json",
+            &format!("idempotent-replayed: true\r\netag: {tag}\r\n"),
+            &body,
+        )),
         Answer::NoContent => Some(response_with(204, reason(204), "application/json", "", &[])),
         Answer::Refused(Refusal::Close) => None,
         Answer::Refused(Refusal::Problem {
@@ -264,6 +287,10 @@ pub(crate) async fn respond<S: AsyncRead + AsyncWrite + Unpin>(
             field,
         }) => problem_body(code, status, field, &rq, None)
             .map(|(st, b)| response(st, reason(st), "application/problem+json", &b)),
+        Answer::RefusedWith(code, params) => {
+            super::local::problem_body_with(code, None, None, &rq, None, Some(params))
+                .map(|(st, b)| response(st, reason(st), "application/problem+json", &b))
+        }
         Answer::Throttled(after_s) => problem_body(
             auz::AUZ_RATE_LIMITED,
             None,
@@ -425,6 +452,10 @@ async fn route<S: AsyncRead + Unpin>(
     if head.method == "POST" && head.target == CONSOLE_BINDINGS_PATH {
         return console::route(s, head, &session, host).await;
     }
+    // S1.6 S6-R24: the trust PUT checks node.admin, Idempotency-Key and If-Match before it reads the body
+    if head.method == "PUT" && head.target == nv_stx_mgmt_api::trust::TRUST_PATH {
+        return package::trust_update_route(s, head, &session, host).await;
+    }
     let rq = match small(s, head).await {
         Ok(rq) => rq,
         Err(r) => return Answer::Refused(r),
@@ -456,9 +487,22 @@ async fn route<S: AsyncRead + Unpin>(
         "system.footprint.get" => footprint(&session, host).await,
         // S1.6 S6-R7: this node's view, self only, for node.admin only
         "system.nodes.get" => node_view(&params, &session, host),
+        // S1.6 S6-R20: the trust policy the package verifier runs under, for node.admin only
+        "system.trust.get" => package::trust_route(&session, host),
+        // served above, before the body is read; a target with a query string is not that route
+        "system.trust.update" => concealed(),
         // S1.6 S6-R11: this node's roles and services, self only, for node.admin only
         "system.nodes.roles.list" => node_roles(&params, &session, host),
         "system.nodes.services.list" => node_services(&params, &session, host),
+        "system.nodes.resource_ownership.get" => node_resource_ownership(&params, &session, host),
+        // node.toml's label and tags (SEAM-11 §3.6), self only, for node.admin only
+        "system.nodes.topology.get" => node_topology(&params, &session, host),
+        // node.toml's effective [resources] (SEAM-19 §3.10), self only, for node.admin only
+        "system.nodes.resource_policy.get" => node_resource_policy(&params, &session, host),
+        // S6m: this node's audit events (SEAM-18 §3.10), for node.admin only
+        "system.audit.list" => {
+            system_audit(rq.target.split_once('?').map(|(_, q)| q), &session, host)
+        }
         // S1.6 S6-R10: the node-authority health inventory, for any session (as readiness)
         "discovery.system_health.get" => system_health(host),
         // S1.6 S6-R15: node.admin sees every operation, any other session only those it initiated
@@ -596,6 +640,205 @@ fn node_services(params: &[(&str, &str)], v: &VerifiedSession, host: &ClaimHost)
     }
 }
 
+/// `GET /v1/system/nodes/{node_id}/resource-policy` (SEAM-17 §3.12; SEAM-19 §3.10 `[resources]`, view v1): the preset
+/// and budgets this agent applies, self only at node.admin. The self-only check and node.admin run before the source is
+/// looked at, so a 503 never tells a restricted or foreign caller whether configuration is attached. No configuration
+/// attached is 503, never invented values (SEAM-17 INV-MGT-34); `policy_revision` is null, so there is no entity tag.
+fn node_resource_policy(params: &[(&str, &str)], v: &VerifiedSession, host: &ClaimHost) -> Answer {
+    let own = match own_node_admin(params, v, host) {
+        Ok(own) => own,
+        Err(a) => return a,
+    };
+    let Some(resources) = host.resource_policy.as_ref() else {
+        return Answer::Refused(Refusal::problem(err::ERR_DEPENDENCY_UNAVAILABLE));
+    };
+    json_200(&resource_policy_view(own, resources))
+}
+
+/// `GET /v1/system/audit` (S6m; SEAM-17 §3.12 Evidence row, SEAM-18 §3.10): one page of this node's audit events,
+/// oldest first. Guard order: the session (checked by the caller, 401), then node.admin (the restricted claim session
+/// 403), then the query, then the journal; an unreadable journal is 503, never an empty list (SEAM-17 INV-MGT-04).
+fn system_audit(query: Option<&str>, v: &VerifiedSession, host: &ClaimHost) -> Answer {
+    // SEAM-14 INV-AUZ-13: the node's audit is node.admin's, never the claim's restricted session
+    if let Err(r) = host.require_node_admin(v) {
+        return Answer::Refused(r);
+    }
+    let principal = *v.principal_id.as_bytes();
+    let q = match super::audit_read::parse_query(query, &principal, host.node.as_bytes()) {
+        Ok(q) => q,
+        Err(super::audit_read::QueryError::Field(f)) => {
+            return Answer::Refused(Refusal::field(f));
+        }
+        // SEAM-17 INV-MGT-09: every bad cursor is the one refusal
+        Err(super::audit_read::QueryError::Cursor) => {
+            return Answer::Refused(Refusal::problem(nv_stx_errors::mgt::MGT_INVALID_CURSOR));
+        }
+    };
+    let Ok(records) = host.store.audit_records() else {
+        return Answer::Refused(Refusal::problem(err::ERR_DEPENDENCY_UNAVAILABLE));
+    };
+    json_200(&super::audit_read::list_view(
+        &records, q, &principal, &host.node,
+    ))
+}
+
+/// The view v1 of node.toml's effective `[resources]`: the preset in its `<name>@<revision>` Display form and the
+/// budgets declared at top level as the parser left them (non-zero, defaults applied); `enforced` holds what the agent
+/// applies: the staging budget is [`super::package::effective_staging_budget`], the same function upload create, the
+/// reservation sum and `DirSink` use; the state budget is null = not enforced (state accounting fills
+/// `enforced.state_budget_bytes` in the same change). The source and member words are the mgmt-api's
+/// (`nv_stx_mgmt_api::resource_policy`).
+fn resource_policy_view(
+    node_id: String,
+    r: &nv_stx_config::bootstrap::Resources,
+) -> nv_stx_mgmt_api::resource_policy::NodeResourcePolicyView {
+    nv_stx_mgmt_api::resource_policy::NodeResourcePolicyView::from_node_config(
+        node_id,
+        r.preset.to_string(),
+        r.state_budget_bytes,
+        r.staging_budget_bytes,
+        super::package::effective_staging_budget(r.staging_budget_bytes),
+    )
+}
+
+/// `GET /v1/system/nodes/{node_id}/topology` (SEAM-17 §3.12; SEAM-11 §3.6 view v1): node.toml's label and placement
+/// tags as declared, self only at node.admin, with no entity tag. No node configuration attached is 503, never
+/// invented tags (SEAM-17 INV-MGT-34).
+fn node_topology(params: &[(&str, &str)], v: &VerifiedSession, host: &ClaimHost) -> Answer {
+    let own = match own_node_admin(params, v, host) {
+        Ok(own) => own,
+        Err(a) => return a,
+    };
+    let Some(source) = host.topology.as_ref() else {
+        return Answer::Refused(Refusal::problem(err::ERR_DEPENDENCY_UNAVAILABLE));
+    };
+    json_200(&topology_view(own, source))
+}
+
+/// The view v1 of node.toml's label and tags: the tag status and source are the mgmt-api's
+/// (`nv_stx_mgmt_api::topology`), so every wire word lives there.
+fn topology_view(
+    node_id: String,
+    source: &super::local::NodeTopologySource,
+) -> nv_stx_mgmt_api::topology::NodeTopologyView {
+    use nv_stx_mgmt_api::topology::{NodeTopologyView, TopologyTagsView};
+    let t = &source.tags;
+    NodeTopologyView::from_node_config(
+        node_id,
+        source.instance_label.clone(),
+        source.deployment_profile.as_str().to_owned(),
+        TopologyTagsView {
+            site: t.site.clone(),
+            rack: t.rack.clone(),
+            server: t.server.clone(),
+            power_domain: t.power_domain.clone(),
+        },
+    )
+}
+
+/// `GET /v1/system/nodes/{node_id}/resource-ownership` (SEAM-17 §3.12, §3.20; SEAM-26 §3.26 view v1): the node's
+/// platform resource-ownership registry, self only at node.admin, with `ETag: "<registry_generation>"`. No registry
+/// attached is 503, never an empty list (SEAM-17 INV-MGT-34).
+fn node_resource_ownership(
+    params: &[(&str, &str)],
+    v: &VerifiedSession,
+    host: &ClaimHost,
+) -> Answer {
+    let own = match own_node_admin(params, v, host) {
+        Ok(own) => own,
+        Err(a) => return a,
+    };
+    let Some(registry) = host.ownership.as_ref() else {
+        return Answer::Refused(Refusal::problem(err::ERR_DEPENDENCY_UNAVAILABLE));
+    };
+    // one read lock: the records and the generation (the entity tag) agree
+    let body = ownership_view(own, &registry.snapshot());
+    let tag = format!("\"{}\"", body.registry_generation);
+    serde_json::to_vec(&body).map_or_else(
+        |_| Answer::Refused(Refusal::problem(err::ERR_INTERNAL)),
+        |b| Answer::Tagged(200, b, tag),
+    )
+}
+
+/// The record state's wire word (SEAM-26 §3.5; `nv_stx_mgmt_api::ownership::STATE_WORDS`).
+const fn ownership_state_word(s: nv_stx_platform::ownership::OwnershipState) -> &'static str {
+    use nv_stx_platform::ownership::OwnershipState as S;
+    match s {
+        S::Unassigned => "unassigned",
+        S::Assigned => "assigned",
+        S::Disputed => "disputed",
+        S::OwnerUnavailable => "owner_unavailable",
+        S::Releasing => "releasing",
+        S::Retired => "retired",
+    }
+}
+
+/// The delegated rights' wire word: one closed word (`nv_stx_mgmt_api::ownership::RIGHTS_WORDS`).
+const fn delegated_rights_word(r: nv_stx_platform::ownership::DelegatedRights) -> &'static str {
+    use nv_stx_platform::ownership::DelegatedRights as R;
+    match r {
+        R::Observe => "observe",
+        R::Use => "use",
+        R::Own => "own",
+    }
+}
+
+/// The view v1 of a registry snapshot: u64s as decimal strings, the records in the snapshot's (kind name, resource)
+/// byte order, and every owner a record's owner or a delegation's delegate names, ascending by number, without 0.
+fn ownership_view(
+    node_id: String,
+    snap: &nv_stx_platform::ownership::RegistrySnapshot,
+) -> nv_stx_mgmt_api::ownership::NodeOwnershipView {
+    use nv_stx_mgmt_api::ownership::{
+        DelegationView, NodeOwnershipView, OwnerView, OwnershipRecordView, owner_name,
+    };
+    use nv_stx_platform::ownership::OwnerId;
+    let mut owners = std::collections::BTreeSet::new();
+    let mut records: Vec<OwnershipRecordView> = snap
+        .records
+        .iter()
+        .map(|r| {
+            owners.insert(r.owner.0);
+            OwnershipRecordView {
+                kind: r.kind.name().to_owned(),
+                resource: r.resource.as_str().to_owned(),
+                generation: r.generation.to_string(),
+                state: ownership_state_word(r.state).to_owned(),
+                owner_id: r.owner.0.to_string(),
+                delegations: r
+                    .delegations
+                    .iter()
+                    .map(|d| {
+                        owners.insert(d.delegate.0);
+                        DelegationView {
+                            delegate_id: d.delegate.0.to_string(),
+                            rights: delegated_rights_word(d.rights).to_owned(),
+                            active: d.active,
+                        }
+                    })
+                    .collect(),
+            }
+        })
+        .collect();
+    // the order is the wire text's, whatever order the snapshot came in
+    records.sort_by(|a, b| {
+        (a.kind.as_bytes(), a.resource.as_bytes()).cmp(&(b.kind.as_bytes(), b.resource.as_bytes()))
+    });
+    owners.remove(&OwnerId::NONE.0);
+    NodeOwnershipView {
+        node_id,
+        registry_generation: snap.registry_generation.to_string(),
+        owners: owners
+            .into_iter()
+            .map(|id| OwnerView {
+                owner_id: id.to_string(),
+                name: owner_name(id).map(str::to_owned),
+            })
+            .collect(),
+        records,
+    }
+}
+
 /// Whether `v` is node.admin (S6-R15): `Ok(false)` for any other session, the refusal when the store cannot say.
 fn is_node_admin(v: &VerifiedSession, host: &ClaimHost) -> Result<bool, Answer> {
     match host.require_node_admin(v) {
@@ -617,11 +860,14 @@ fn operations_list(v: &VerifiedSession, host: &ClaimHost) -> Answer {
         Ok(a) => a,
         Err(a) => return a,
     };
-    let recs = host
+    // S6-R18b: an unreadable operations store is a 500 to any session
+    let Ok(recs) = host
         .packages
         .as_ref()
-        .map(|p| p.operations(v.principal_id, admin))
-        .unwrap_or_default();
+        .map_or(Ok(Vec::new()), |p| p.operations(v.principal_id, admin))
+    else {
+        return Answer::Refused(Refusal::problem(err::ERR_INTERNAL));
+    };
     let Some(operations) = recs.iter().map(operation_view).collect::<Option<Vec<_>>>() else {
         return Answer::Refused(Refusal::problem(err::ERR_INTERNAL));
     };
@@ -632,6 +878,14 @@ fn operations_list(v: &VerifiedSession, host: &ClaimHost) -> Answer {
 /// concealed 404 (SEAM-17 INV-MGT-09; SEAM-20 INV-ERR-06).
 fn operations_get(params: &[(&str, &str)], v: &VerifiedSession, host: &ClaimHost) -> Answer {
     let concealed = || Answer::Refused(Refusal::problem(err::ERR_CONCEALED_NOT_FOUND));
+    // S6-R18b: an unreadable operations store is a 500 for every ID, to any session (it reveals no ID)
+    if host
+        .packages
+        .as_ref()
+        .is_some_and(|p| p.operations_unreadable())
+    {
+        return Answer::Refused(Refusal::problem(err::ERR_INTERNAL));
+    }
     let Some(id) = (match params {
         [("operation_id", t)] => OperationId::parse_text(t).ok(),
         _ => None,
@@ -647,7 +901,9 @@ fn operations_get(params: &[(&str, &str)], v: &VerifiedSession, host: &ClaimHost
         .as_ref()
         .and_then(|p| p.operation(v.principal_id, admin, &id))
     {
-        Some(rec) => operation_view(&rec).map_or_else(
+        // S6-R18 (amended): a corrupt operation the caller may see is a 500, never an older rev
+        Some(Err(())) => Answer::Refused(Refusal::problem(err::ERR_INTERNAL)),
+        Some(Ok(rec)) => operation_view(&rec).map_or_else(
             || Answer::Refused(Refusal::problem(err::ERR_INTERNAL)),
             |o| json_200(&o),
         ),

@@ -87,7 +87,13 @@ pub enum Shape {
     BudgetGrant,
     /// Administrative `0x0C`: `issuer` and `subject` at most 512 bytes each.
     AccountMapping,
+    /// Namespace `0xE7` (D37 K-6): `bucket_id`, `esc(key)`, a grouped logical family byte, then that family's tuple
+    /// without its `bucket_id` and `key` ([`GROUPED`]).
+    ObjectGroup,
 }
+
+/// The logical families an ObjectGroup `0xE7` key may carry (D37 key layout K1/K2); any other is `MD_KEY_MALFORMED`.
+pub const GROUPED: [u8; 7] = [0x11, 0x12, 0x16, 0x19, 0x20, 0x22, 0x81];
 
 /// One registry row.
 #[derive(Debug)]
@@ -111,7 +117,7 @@ macro_rules! f {
 #[path = "families_table.rs"]
 mod table;
 
-/// Every registered family (132 at SEAM-03 v0.1; 133 since 0.16).
+/// Every registered family (132 at SEAM-03 v0.1; 133 since 0.16; 134 with D37 K-6's ObjectGroup `0xE7`).
 pub fn all() -> &'static [Family] {
     table::FAMILIES
 }
@@ -242,6 +248,34 @@ pub fn validate_key(key: &[u8]) -> Result<(KeyHeader, &'static Family), MdCodecE
             }
             rest(&mut r, f, 2)?;
         }
+        Shape::ObjectGroup => {
+            r.id()?;
+            r.esc()?;
+            let logical = r.byte()?;
+            let lf = GROUPED
+                .contains(&logical)
+                .then(|| lookup(Domain::Namespace, logical))
+                .flatten()
+                .ok_or_else(|| bad("family not grouped under ObjectGroup"))?;
+            if lf.shape == Shape::ProcessingState {
+                let binding = r.id_or_zero()?;
+                let gen_ = r.u64()?;
+                if binding.is_none() && gen_ != 0 {
+                    return Err(bad("version-level release row needs binding_gen 0"));
+                }
+            }
+            // the logical tuple without what the group prefix carries (and, for 0x81, what was just read)
+            let skip = if lf.shape == Shape::ProcessingState {
+                2
+            } else {
+                0
+            };
+            for (name, c) in lf.tuple.iter().skip(skip) {
+                if *name != "bucket_id" && *name != "key" {
+                    read_comp(&mut r, *c)?;
+                }
+            }
+        }
         Shape::IdentityMapping => {
             if r.remaining().first() == Some(&0xFF) {
                 r.byte()?;
@@ -304,7 +338,7 @@ mod tests {
 
     #[test]
     fn registry_size_and_lookup() {
-        assert_eq!(all().len(), 133);
+        assert_eq!(all().len(), 134);
         assert_eq!(lookup(Domain::Namespace, 0x10).unwrap().name, "ObjectHead");
         assert_eq!(
             lookup(Domain::Infrastructure, 0x19).unwrap().name,
@@ -417,5 +451,61 @@ mod tests {
         let mut st = KeyBuf::staging(&T, &N, &X, 0x10).unwrap();
         st.id(&X).unwrap().esc(b"k");
         assert!(ok(st));
+    }
+
+    fn group(family: u8) -> KeyBuf {
+        KeyBuf::object_group(&T, &N, &X, b"a/\x00b", family).unwrap()
+    }
+
+    #[test]
+    fn object_group_keys_carry_a_grouped_family_and_its_tuple_without_bucket_and_key() {
+        // ALLOW: every grouped family with its remaining tuple
+        let mut v = group(0x11);
+        v.id(&X).unwrap();
+        assert!(ok(v));
+        assert!(ok(group(0x12)));
+        let mut m = group(0x16);
+        m.id(&X).unwrap();
+        assert!(ok(m));
+        let mut o = group(0x19);
+        o.inv_u64(3);
+        assert!(ok(o));
+        let mut p = group(0x20);
+        p.id(&X).unwrap().u32(0);
+        assert!(ok(p));
+        let mut d = group(0x22);
+        d.id(&X).unwrap();
+        assert!(ok(d));
+        let mut r = group(0x81);
+        r.id_or_zero(None).unwrap().u64(0).id(&X).unwrap();
+        assert!(ok(r));
+        // the header names the record's family; the key family stays 0xE7
+        let mut v = group(0x11);
+        v.id(&X).unwrap();
+        let (h, f) = validate_key(&v.finish().unwrap()).unwrap();
+        assert_eq!(
+            (h.family, h.record_family, f.name),
+            (0xE7, 0x11, "ObjectGroup")
+        );
+        // DENY: a family that is never grouped (the head stays 0x10, the LIST index), an unknown one
+        assert!(!ok(group(0x10)));
+        assert!(!ok(group(0x33)));
+        // DENY: the logical tuple is checked (missing generation, trailing byte, a zero ID)
+        assert!(!ok(group(0x11)));
+        let mut t = group(0x12);
+        t.u8(0x99);
+        assert!(!ok(t));
+        let mut z = group(0x16);
+        z.id_or_zero(None).unwrap();
+        assert!(!ok(z));
+        // DENY: the release-row rule holds inside the group (zero binding needs binding_gen 0)
+        let mut r = group(0x81);
+        r.id_or_zero(None).unwrap().u64(1).id(&X).unwrap();
+        assert!(!ok(r));
+        // an ungrouped key's record family is its family
+        let mut head = ns(0x10);
+        head.id(&X).unwrap().esc(b"k");
+        let (h, _) = validate_key(&head.finish().unwrap()).unwrap();
+        assert_eq!((h.family, h.record_family), (0x10, 0x10));
     }
 }

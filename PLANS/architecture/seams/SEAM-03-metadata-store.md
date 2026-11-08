@@ -92,6 +92,13 @@ Explicit non-goals (owned by a neighbour; this document states only the interfac
 | If the TiKV resource/isolation gate fails, the hardware requirement or the database decision is revised explicitly; a custom RocksDB/Raft database is a separate engineering project, never a fallback. | [ARCH] (MVP §6 L393) |
 | Development cards run the real shared TiKV/PD on the card: explicitly configured single-member groups with qualified small resource settings and separate logical customer and infrastructure domains, in both the no-transform/no-data-KMS and the key-using configuration; never a host-side database, mock store or VM/emulator. | [ARCH] (MVP §3 L222, L230, L254) |
 
+**The meta link** [PROPOSED] (operator ruling q40, 7 November 2026; #1135). CP-019 reaches PD and TiKV over `MetaLink::Mtls`, which is mutual TLS on the `meta` plane and the default. The one exception is `MetaLink::LoopbackPlaintext`: no TLS, only when PD and every TiKV run on this host and are reached over loopback. That is enforced three times:
+1. nv-stx-storage's configuration refuses `metadata.tikv_link = "loopback-plaintext"` unless every `metadata.pd_endpoints` entry is a loopback IP (127.0.0.0/8 or ::1).
+2. CP-019's `client::link_config` gives no configuration for a plaintext link whose PD endpoints are not all loopback.
+3. The pinned client (vendor patch 0002) refuses a plaintext dial to any non-loopback address before a channel is built, including the store addresses PD returns.
+
+A remote PD or TiKV is therefore never reached without mutual TLS. **Connections per store** (#1132, S6.12): CP-019 spreads its TiKV RPCs over N gRPC connections per store, round-robin (vendor patch 0001, `Config.kv_connections_per_store`; upstream's single connection is N = 1). nv-stx-storage sets N from `metadata.tikv_connections_per_store`, 1-16, default 4: one HTTP/2 connection keeps every stream's state behind one lock, which was 40 % of storage's context switches at 64 KiB GET c32 on b1 (7 November 2026).
+
 Member counts per profile (counted per physical member, never per namespace):
 
 | Profile | TiKV replicas | PD members | Source |
@@ -304,6 +311,7 @@ Zero-when-absent fields [PROPOSED]: the only `id128` fields in which an all-zero
 | Field | Zero means |
 |---|---|
 | PluginBinding `0x80` `scope_id` | Namespace-level binding (no bucket) |
+| PluginBinding `0x80` `binding_id` (with `generation = 0`) | The scope's binding-set head row (§3.6.11 R23) |
 | ProcessingState `0x81` `binding_id` (with `binding_gen = 0`) | The version-level release row (§3.6.7) |
 | BudgetGrant infrastructure `0x0A` `tenant_id` | Grant kind `0x00` `SystemGuaranteeLedger` only (SEAM-21 §3.8.1, OD-ADM-10) |
 | BudgetGrant `0x0A` `namespace_id` | Grant kinds `0x00`, `0x03` `TenantEnvelope`, `0x04` `PrincipalEnvelope` only (SEAM-21 OD-ADM-10) |
@@ -370,6 +378,7 @@ Key = `01 30 tenant_id namespace_id family` followed by the tuple below. "Semant
 | `0x17` | DerivedArtifact | `bucket_id`, `key:esc`, `generation:id128`, `artifact_id` | EXT | [ARCH] (MKT §8 L269) |
 | `0x18` | WriterLockStateIndex | `state:u8`, `bucket_id`, `key:esc` | LK | [PROPOSED]: written in the same transaction as every WriterLock state change so the SEAM-06 orphan sweeper pages active locks without scanning heads; never a lock authority itself |
 | `0x19` | ObjectVersionOrder | `bucket_id`, `key:esc`, `inv_u64(version_seq)` | MD | [PROPOSED] MD-owned ordering index per SEAM-02 OD-DM-15 (a); value `{generation: InternalGenerationId, kind: Object \| DeleteMarker}`; written in the publication transaction together with `0x11`; never an authority (the `0x11` record is) |
+| `0x1A` | ReadLease | the leased record's family byte, then that record's key remainder (key = the leased record's namespace header ‖ `0x1A` ‖ its family byte and key remainder) | MD (CP-019) | [PROPOSED] (#1140; q40 B; family confirmed free by nv-stx5) storage's read lease on one mutable record (R20). Leased families: `0x03`, `0x05`, `0x06`, `0x08`, `0x10`, `0x11`, `0x20`, `0x22`, `0x45`, `0x81`. A populate holds one token per node per row. Every writer rewrites the row in its commit with all holders kept and marked revoked, and removes only the holders it waited out (INV-MD-62). Lease rows count against INV-MD-08's bound (key + 512 B each, `ROW_VALUE_MAX`); a write set that exceeds it fails closed with `MD_BOUND_EXCEEDED`. The row is CP-019-private: it is never read through the registry's `decode_value` path, and nothing scans `0x1A`. Ephemeral: excluded from backup (SEAM-24 §3.7.4); namespace delete, OD-MD-38 |
 | `0x20` | ManifestPage | `manifest_id`, `page:u32` | MD, PF | [ARCH] (MVP §6 L476) |
 | `0x21` | FingerprintIndex (optional, CP-009) | `security_domain:id128`, `digest`, `encoding_version:u16` | MD | [ARCH] MVP §6 L477 fingerprint-index part (row updated by operator decision, 31 October 2026 (D15)): optional, only when CP-009 deduplication is selected, mapping to candidate record IDs (MVP §23 L1764; OD-MD-20 closed) |
 | `0x22` | RecordDirectory (mandatory) | `record_id` | MD, PF, IO | [ARCH] immutable namespace-owned record IDs for location, protection, pins and generation (MVP §23 L1764); [ARCH] MVP §6 L477 record directory (updated by operator decision, 31 October 2026 (D15); OD-MD-20 closed) |
@@ -859,7 +868,7 @@ OutboxPartitionHead (`0x71`) [PROPOSED]: `next_order: u64`, `last_event_id: Outb
 
 | Family | Fields (from the architecture) | Source |
 |---|---|---|
-| PluginBinding `0x80` | tenant-approved package digest, selected hooks, per-hook modes/budgets, capabilities, destination grants, `desired_state`, `effective_state`, schema digest | [ARCH] (MVP §6 L483; MKT §4 L159; MKT §9 L316) |
+| PluginBinding `0x80` | tenant-approved package digest, selected hooks, per-hook modes/budgets, capabilities, destination grants, `desired_state`, `effective_state`, schema digest. Body v1 and the scope's binding-set head row: §3.6.11 R22, R23 (`plugin-binding.v1.proto`) | [ARCH] (MVP §6 L483; MKT §4 L159; MKT §9 L316); [PROPOSED] the v1 bytes and the head row |
 | ProcessingState `0x81` | private checkpoints, required-receipt set, coverage/result, release state, derived-output lineage; receipt fields per MKT §7 L263; evidence state ∈ `pending`, `clean`, `malicious`, `indeterminate`, `error`, `expired`, stored separately from the access/release decision; the release decision records the required-receipt set and pipeline generation | [ARCH] (MVP §6 L484; MKT §7 L259; MKT §6 L226) |
 | Job `0x82` | lease/fence, idempotency identity `(namespace, binding generation, source version, processing revision, output action)`, dependencies, progress, retry/dead-letter, cancellation; state ∈ queued, leased, running, staged-output, succeeded, retryable, indeterminate, dead-letter, cancelled | [ARCH] (MVP §6 L485; MKT §10 L499) |
 | Version release row (ProcessingState `0x81` with all-zero `binding_id`, `binding_gen = 0`) | The version-level SEAM-16 §3.16.3 `ReleaseState` (`Released`, `Pending`, `Denied`, `Indeterminate`, `Error`, `Expired`), the required-receipt set, the pipeline generation (`binding_set_generation`) and `changed_at`. Written in the publication transaction (W6) and in every kernel release transition; `ResolveRead` (§3.16) and `resolve` read it at the same snapshot timestamp as the version record (SEAM-05 R1). In the body `ReleaseState` is a proto3 enum: 0 `RELEASE_STATE_UNSPECIFIED` and any value above 6 are refused on decode with `MD_VALUE_MALFORMED`, never read as a default, and 1..6 are `Released`, `Pending`, `Denied`, `Indeterminate`, `Error`, `Expired` in SEAM-16 order (0.5; the Rust type is `nv_stx_types::processing::ReleaseState`, SEAM-16 OD-EXT-02 (a)) | [ARCH] processing release state is a processing-state record keyed by candidate/version identity (MVP §6 L484); the release decision records the required-receipt set and pipeline generation (MKT §6 L226); [PROPOSED] reserved row |
@@ -931,6 +940,12 @@ FolderSecurity (`0x40`) [ARCH] gives `a`, `a/` and `a/b` distinct folder records
 | `0x72` | OutboxConsumer (WP-D0-11 (e) slice 2, §3.6.5; `outbox.v1.proto`) | `0x0311` | 1 | `OutboxConsumer` |
 | `0x05` | PolicyStripe, the principal mirror row only (`scope_kind` `0x03`, OD-MD-24 (a); S1.14 task 3, #993; `principal-mirror.v1.proto` owed, bytes defined by `nv-stx-metadata` `records::principal_mirror`) | `0x0312` | 1 | `PrincipalMirror` |
 | `0x90` | AuditBatch (WP-D0-11 (e) slice 2; SEAM-18 §3.8 body, verbatim, `audit-batch.v1.proto`) | `0x1201` | 1 | `AuditBatch` |
+| `0x80` | PluginBinding, one binding generation (WP-D1-07 task 3; R22; `plugin-binding.v1.proto`; semantics SEAM-16 §3.8) | `0x0318` | 1 | `PluginBinding` |
+| `0x80` | PluginBinding, the scope's binding-set head row only (all-zero `binding_id`, `generation = 0`; R23; `plugin-binding.v1.proto`) | `0x0319` | 1 | `BindingSetHead` |
+| `0x02` | SafePoint, Deployment domain `0x40` (§3.6.9, §3.14; #1284; `deployment-gc.v1.proto`, package `nvstx.md.deployment.v1`, Rust `nv-stx-metadata::records::deployment_gc`) | `0x0314` | 1 | `SafePoint` |
+| `0x03` | RegistrationEpoch, Deployment domain `0x40` (#1284; `deployment-gc.v1.proto`) | `0x0315` | 1 | `RegistrationEpoch` |
+| `0x04` | GcCoordinatorLease, Deployment domain `0x40` (#1284; `deployment-gc.v1.proto`) | `0x0316` | 1 | `GcCoordinatorLease` |
+| `0x05` | ProtectedTimestampLease, Deployment domain `0x40` (#1284; `deployment-gc.v1.proto`) | `0x0317` | 1 | `ProtectedTimestampLease` |
 
 [PROPOSED] (S1.14 task 3, #993; XO rulings of 7 November 2026) The principal mirror row is PolicyStripe `0x05` with
 `scope_kind` `0x03` (Principal), `scope_id` = the principal and stripe 0 (`authority::PrincipalMirrorKey`; OD-MD-24
@@ -1096,6 +1111,69 @@ is the §3.5 header's owner stamp, never a body field (INV-MD-05).
     because it would have to read the whole object (MVP §18 L1232). MD stores and validates the field only; it never
     computes or compares the digest.
   - The writer (SEAM-05 publication, X5-b2) sets it once at publication, and it never changes (immutable section).
+- **R20** (#1140; q40 B; lane nv-stx7's text, numbered by the docs owner) ReadLease `0x1A`. The value is the §3.5
+  header with provisional `schema_id` `0x0313` (registered by #1140's follow-up B1b; until then CP-019's
+  `read_lease.rs` holds it, not this section's table), `schema_version` 1, protection none, then body v1:
+  `[version: u8 = 1][n: u8][n × (node: 16 B ‖ token: u64 big-endian ‖ revoked: u8)]`. Holders ≤ 16, tokens non-zero,
+  the flag ∈ {0, 1}. A wrong family or `schema_id`, a protection other than none, another version, n > 16, a length
+  mismatch, a zero token or another flag value is refused; a writer treats a malformed row as a foreign holder (fail
+  closed).
+- **R21** (#1284; lane nv-stx5's text, numbered by the docs owner) The Deployment-domain GC bodies `0x0314`-`0x0317`
+  (§3.6.9, §3.14; `deployment-gc.v1.proto`):
+  - The stored value is the §3.5 header with `schema_version` 1, protection none and flags 0.
+  - Enum codes (`last_gc_call_outcome` `NONE_YET`/`OK`/`PD_NEWER`/`FAILED`, the lease's `owner_scope` kind, `kind` and
+    `state`): an unlisted code or 0 is `MD_VALUE_MALFORMED`.
+  - SafePoint: `advanced_at_ns` comes from the PD TSO, never a host clock. RegistrationEpoch: `counter` ≥ 1; it is the
+    conflict key that lease registration and safe-point advancement both write. GcCoordinatorLease: `holder_instance`
+    is `InstanceRef { instance_id, generation }`.
+  - ProtectedTimestampLease (fields 1-13 per §3.6.9): `protected_ts`, `registered_ts` and `expires_at_tso_ms` are
+    non-zero; `max_until_tso_ms` is 0 exactly for kind `BrokerInstance` and otherwise ≥ `expires_at_tso_ms`; the key's
+    `lease_id` must equal the body's.
+  - Keys: SafePoint, RegistrationEpoch and GcCoordinatorLease are singletons; ProtectedTimestampLease is keyed by its
+    16-byte `lease_id`. The coordinator scans at most `MAX_LEASES` (65,536) lease rows and pauses advancement above it
+    (fail closed).
+- **R22** (WP-D1-07 task 3; lane nv-stx6's text, SEAM-16 owner; [PROPOSED]) PluginBinding `0x80` body v1, `PluginBinding`
+  (`0x0318`, `plugin-binding.v1.proto`; semantics SEAM-16 §3.8 and §3.7.3). It is one binding generation. Every
+  failure below is `MD_VALUE_MALFORMED`, never a default.
+  - **Identity.** `binding_id` (R1) and `generation` (≥ 1) equal the key's. `bucket_id` equals the key's `scope_id`,
+    and is absent exactly when the key's `scope_id` is all-zero, a namespace-level binding (§3.4.2). The check runs on
+    write and read through `Record::self_key`, as R9. A key with an all-zero `binding_id` is the R23 head row, never a
+    binding.
+  - **Pins.** `installation_id` (R1, `InstallationId` `0x0042`) and `installation_generation` (≥ 1); `release_digest`
+    and `schema_digest` exactly 32 bytes each.
+  - **States.** `desired_state` 1 `Enabled`, 2 `Disabled`. `disable_mode` 1 `Drain`, 2 `Cancel`, present exactly with
+    `Disabled`. `effective_state` 1 `Pending`, 2 `Active`, 3 `Draining`, 4 `Cancelling`, 5 `Suspended`, 6 `Disabled`
+    (the SEAM-16 §3.7.3 states). `reason` (SEAM-16 `StateReason`) 1 `ParentRevoked`, 2 `ProfileUnavailable`, 3
+    `RuntimeUnavailable`, 4 `FeedGap`, 5 `Restored`, present exactly with `Suspended`. Couplings: `Pending`,
+    `Active` and `Suspended` need `Enabled`; `Draining` needs `Disabled` with `Drain`, `Cancelling` `Disabled` with
+    `Cancel`, and `Disabled` needs `Disabled`. Code 0 and unlisted codes are refused (R2).
+  - **Subscriptions.** 1..=26 entries in strictly increasing `hook` order, so a hook appears once. Each `hook` is a
+    code that SEAM-16's `ext-hook-catalogue.v1.json` marks subscribable, and `mode` (1 `sync`, 2 `streaming`, 3
+    `async`, 4 `job`, 5 `best-effort`) is one that hook offers (SEAM-16 §3.9.1). `deadline_ms` is 1..=30,000 for
+    `sync` and `streaming` and absent for every other mode. MD reads the catalogue's codes as data; what a mode means
+    stays SEAM-16's.
+  - **Order.** `order` ≥ 1.
+  - **Reserved.** Fields 14 (the SEAM-16 INV-EXT-75 extensions) and 15-31 (the other §3.8 fields) are reserved and
+    refused in v1 (R4). Each arrives as an append-only field with its own rule here.
+- **R23** (WP-D1-07 task 3; [PROPOSED]) The binding-set head row. For each scope (a bucket, or the namespace through
+  an all-zero `scope_id`) the PluginBinding key `(scope_id, all-zero binding_id, inv_u64(0))` holds `BindingSetHead`
+  (`0x0319`): `binding_set_generation` ≥ 1, SEAM-16's `BindingSetGeneration` for that scope (OD-EXT-18).
+  - **Generation.** A scope with no head row has `BindingSetGeneration` 0, which means never bound. The head row
+    exists only once the scope has had a binding.
+  - **Coupling.** Every write set that puts or deletes a PluginBinding of a scope also puts that scope's head row.
+    The writer reads the head row in the same transaction with a locking read and writes the value it read plus 1,
+    or 1 when the row is absent. CP-019 refuses before commit (`MD_VALUE_MALFORMED`) any write set that changes a
+    binding of a scope without that scope's head put; this is a write-set check, in the pattern of
+    `check_bucket_context_coupling`. Each scope's change locks and writes the one head key, so two concurrent binding
+    changes of a scope conflict, and one of them retries over the other's committed value (§3.8).
+  - **Reading.** A reader gets the head row by its key. It then reads the scope's bindings with a range under the
+    scope's key prefix that starts just after the head key. The head key sorts first, because its `binding_id` is
+    all-zero, so a binding read never decodes the head body.
+    - A head row with generation 0 is `MD_VALUE_MALFORMED`. So is any binding found under a scope with no head row.
+      Neither is ever read as unbound (fail closed, SEAM-16 INV-EXT-18).
+    - A scope with neither a head row nor bindings has no bindings, which is the empty plan (SEAM-16 INV-EXT-38).
+  - **Later.** The pin in `BucketContext` (SEAM-16 OD-EXT-35 (a′), text pending) carries a bucket's head-row
+    generation once it exists. Until then the head row is the one source.
 
 Ownership is not in the bodies: it stays in the §3.5 header (INV-MD-05). Timestamps are `i64` nanoseconds since the Unix epoch (`*_ns`), as elsewhere in §3.6.
 
@@ -1367,9 +1445,8 @@ The rules:
     open: no `ReadTs`, forged or not, holds a snapshot past 300 s from its open;
   - every `get`, and so every `resolve`, rechecks that deadline: past it, `MD_DEADLINE` with no store read;
   - opening with an `at` whose hold bound has passed is `MD_SNAPSHOT_TOO_OLD` with no store call.
-  No GC coordinator and no SafePoint read exist yet, so MD does not compare a timestamp with the SafePoint itself:
-  **OD-MD-35** (recommended default: the SafePoint check lands with the GC coordinator; until then the deadline bound
-  applies). A deployment must not set `min_mvcc_history` at or below `MAX_SNAPSHOT_HOLD` (OD-MD-35). What TiKV itself
+  Since #1284 (OD-MD-35 closed) CP-019 also compares a pinned `ReadTs` with the SafePoint: at or below it is
+  `MD_SNAPSHOT_TOO_OLD` before any read (`BrokerLease::check_read_ts`, §3.14 "As built"). A deployment must not set `min_mvcc_history` at or below `MAX_SNAPSHOT_HOLD` (OD-MD-35). What TiKV itself
   returns for a read below its own GC safe point is not established: **qualify in M0** (`tikv-pd-fit`, the real-TiKV
   half of CT-MD-66, owed).
 - **Checks before the store.** Every implementor builds the snapshot's scope with `snapshot_scope` first and keeps
@@ -1767,6 +1844,30 @@ Protocol:
 4. **Expiry** [ARCH] expired readers are fenced before protection is released (MVP §6 L405): the coordinator first writes `state = Fenced` in its own transaction; only a later advancement excludes the lease. A holder that renews a fenced lease gets `MD_LEASE_FENCED` and fails every operation under it; a resumed job validates its durable lease and fails explicitly, never continuing from a newer snapshot [ARCH] (MVP §6 L405).
 5. **Coordinator** [ARCH] one fenced coordinator per deployment; uncertainty or loss pauses advancement (MVP §6 L403-L405). [PROPOSED] Any broker instance may campaign by writing `GcCoordinatorLease` with `epoch + 1` after expiry; a coordinator that cannot renew stops advancing immediately.
 6. **Per-keyspace GC** only where the pinned client/server explicitly supports and qualifies it [ARCH] (MVP §6 L403).
+
+**As built (#1284, CP-019 `gc_safepoint.rs`; bodies R21)** [PROPOSED]:
+- **Broker instance lease.** The lease is required: with no current lease, MD requests fail with
+  `MD_AUTHORITY_UNAVAILABLE`. Every transaction and snapshot registers in the instance's active set before its TSO
+  request. A pending entry's floor is the newest TSO the instance received before it registered.
+- **`ts(t)`** (OD-MD-16 settled). A TiKV timestamp is the PD physical milliseconds shifted left by 18 bits, plus a
+  logical counter. So `ts(now − h) = ((now_tso >> 18) − h_ms) << 18`, computed from a fresh TSO, never from a host
+  clock.
+- **Defaults (`GcConfig`):**
+  - broker lease TTL 30 s, renewed every 5 s;
+  - coordinator TTL 30 s, renewed every 10 s;
+  - cycle 60 s;
+  - `min_mvcc_history` 600 s;
+  - grace 10 s;
+  - a holder stops at max(TTL − 10 s, 2/3 · TTL).
+- **Advancement.** `candidate = min(min protected_ts of Active or Expired leases − 1, ts(now − min_mvcc_history))`, and
+  `SafePoint = max(old, candidate)` is committed under the coordinator epoch. The TiKV `gc(sp)` call (`cleanup_locks`,
+  then the PD safe point) runs only after that commit. Expired leases are fenced in their own transaction and excluded
+  from the next advancement.
+- **A fenced broker lease** answers `MD_LEASE_FENCED`, then re-registers at generation + 1 with a fresh `lease_id`.
+- **A pinned `ReadTs` at or below the SafePoint** is `MD_SNAPSHOT_TOO_OLD` (`BrokerLease::check_read_ts`), checked
+  before any read (OD-MD-35 closed).
+- **Evidence:** real TiKV, scenario S24 in `tikv-pd-fit`; bed, #1302 (x86-2 #36: the safe point moves off 0 while PUTs
+  succeed, and TiKV write-CF keys drop 36 %).
 
 ```mermaid
 sequenceDiagram
@@ -2557,6 +2658,13 @@ these limits:
 
   Integrity failures log the endpoint and the code only. The seal counter map is pruned of keys that can no longer
   seal when a new derived key would take it to 4,096 entries (lane nv-stx's A1 on #565).
+
+  **The unresolved `Current` GET (#1099, B3; lane nv-stx7; co-owner nv-stx5 ACKed with conditions)** [PROPOSED].
+  `ResolveRead` stays for HEAD, GetObjectTagging, DELETE and the COPY source. GET stops calling it. The lb sends an
+  unresolved `ReadTarget` (empty generation; `range_spec`; `if_match`, SEAM-08 §3.10), and storage resolves `Current`
+  in its admission snapshot (item (g)). nv-stx5's conditions, as merged: storage resolves exactly as `resolve` does; the
+  release row and the guards are read in the same snapshot; If-Match is compared with the resolved ETag; the GET path
+  has no kind-8 token and no `PageWindow`; the view fields are `None` for a delete marker.
 - **(g) Storage's exec reads** (0.30; D9 E3; the bed only, CP-019 feature `bed-config-source`; XO ruling of 5 November
   2026) [PROPOSED]. CP-019's `lb_adapter::exec_reads::read_exec_facts` gives nv-stx-storage the facts its SEAM-08
   `Dispatch` admission checks (SEAM-02 §3.13 `LiveAuthority`). **It is not an LB adapter operation:** nv-stx-lb cannot
@@ -2581,10 +2689,19 @@ these limits:
   - **Not answered yet, so storage fails closed:**
     - SEAM-14 §3.15 step 6's guard digest waits for the decision's carried `PolicyGuardSet`, which SEAM-08's
       `Dispatch` field and SEAM-14 0.26 bring. Storage will re-read the set's keys in the snapshot it admits from.
+      (#1099 does: see "The guard re-read" below.)
     - The writer fence waits for §3.7a's `WriterLock`.
     - The SEAM-05 W1 point read of a PUT's generation (ObjectVersion at `(bucket, key, generation)`, storage's
       `version_at` since D9-3a) waits for the bed's PUT path, so every PUT is refused as authority unavailable.
   - **Real-TiKV evidence:** scenario S13 in `tikv-pd-fit`.
+  - **The guard re-read and the unresolved GET (#1099, B3; lane nv-stx7; co-owner nv-stx5 ACKed)** [PROPOSED].
+    Storage's held exec-view snapshot (#1079) also does the worker's live re-read of the carried `policy_guards`
+    (SEAM-14 §3.15 step 6), by `ResolveRead`'s context-check rule: an NsPolicy stripe other than stripe 0 is
+    `MD_VALUE_MALFORMED`, and a caller-named key with no record, or with a changed generation, is stale (SEAM-08
+    `STALE_GENERATION`). This is CP-019 `exec_reads` code: a guard read alongside `read_exec_facts_held`, in the same
+    snapshot. `VersionRecordView` (nv-stx-metadata) gains `etag`, `content_type` and `committed_at_ns`, `None` for a
+    delete marker. The stored ObjectVersion already holds them, so `HeadConfirm` can carry them. This is an additive
+    view change.
 - **Server prerequisites.** The server's own prerequisites are recorded with the server slice, not settled here:
   - kind-8 token sealing (SEAM-02 §3.14);
   - ring keys (SEAM-13 §3.19);
@@ -2874,7 +2991,7 @@ profile. Every statement not listed applies to both profiles unchanged, and noth
 | INV-MD-59 | `nv-stx-metadata` and CP-019 never generate a SEAM-02 entity ID or mint `ResolvedVersion`; they insert IDs minted by the kernel or the registered issuer and return unminted views. | [PROPOSED] (SEAM-01 INV-WS-40; SEAM-02 OD-DM-17 (c)) |
 | INV-MD-60 | For one `CommitId` the PublicationMarker holds at most one outcome: `Committed` only from the publication transaction, `Abandoned` only by CAS on absence; absence is never read as commit. | [PROPOSED] (SEAM-05 INV-IO-44, OD-IO-19 (a)) |
 | INV-MD-61 | The nv-stx-lb adapter accepts exactly one write, `AppendMeterCheckpoint`, scoped by ServiceAssignment and the `LbRelay` producer identity recorded for the authenticated peer's node, and no deadline or TTL crosses it as an absolute time (TTLs are relative); time-record contents (`ReadTimeState`) and a signing-key grant's calendar validity bound are data, not deadlines. | [PROPOSED] (OD-MD-22; SEAM-08 INV-RPC-27); keeps [ARCH] no raw credential or arbitrary query interface (MVP §12 L880) |
-| INV-MD-62 | A read snapshot (§3.7b) reads every record at its one `read_ts`, never sees a write committed after it, writes and locks nothing, and reads only typed `SnapshotRecord` keys encoded under its own scope: a key whose header is not the scope's domain, tenant and namespace, or not the record's family, is refused with `MD_SCOPE_VIOLATION` before any read, and every value passes the §3.5 owner check before use. It is pinned only to an opaque `ReadTs` another snapshot minted (never a number from client data), and it is never read past its hold bound: every read rechecks the deadline (`MD_DEADLINE`, no read) and a `ReadTs` past its bound is `MD_SNAPSHOT_TOO_OLD` (OD-MD-35). | [PROPOSED] (0.24; SEAM-05 R1, INV-IO-29, INV-IO-49); keeps [ARCH] scope from verified authority and cross-namespace identifiers rejected before submission (MVP §6 L387) |
+| INV-MD-62 | A read snapshot (§3.7b) reads every record at its one `read_ts`, never sees a write committed after it, writes and locks nothing, and reads only typed `SnapshotRecord` keys encoded under its own scope: a key whose header is not the scope's domain, tenant and namespace, or not the record's family, is refused with `MD_SCOPE_VIOLATION` before any read, and every value passes the §3.5 owner check before use. It is pinned only to an opaque `ReadTs` another snapshot minted (never a number from client data), and it is never read past its hold bound: every read rechecks the deadline (`MD_DEADLINE`, no read) and a `ReadTs` past its bound is `MD_SNAPSHOT_TOO_OLD` (OD-MD-35). **The lease rule (q40 B):** a storage-local version-head cache with lease invalidation; writers revoke in-commit; a cached guard decision never outlives a revocation. **As #1140 builds it:** (i) a storage node may answer a read from a cached view only while it holds a read lease (`0x1A`, R20) on every mutable record the view contains; every writer, in the commit that writes such a record, marks the record's holders revoked; (ii) when a holder is another process, the writer's commit returns only after `WRITER_WAIT` (2.3 s) on the monotonic clock, measured after `txn.commit()` returned, on every outcome; (iii) liveness is never decided from a TSO time; (iv) a cached view is one populate's values at one timestamp, and a read never mixes in a value from another timestamp. | [PROPOSED] (0.24; SEAM-05 R1, INV-IO-29, INV-IO-49); keeps [ARCH] scope from verified authority and cross-namespace identifiers rejected before submission (MVP §6 L387). The lease rule: [ARCH] amendment (operator ruling q40 B, 7 November 2026, 17:56 AEDT). Clauses (i)-(iv): [PROPOSED] (#1140; (iii) the XO's ruling (1) of 7 November 2026, clock-free and fail closed; whether q40 B's "version-head cache" covers all ten leased families is with the operator) |
 
 ## 5 Versioning and compatibility
 
@@ -3113,7 +3230,7 @@ fsp01 notes [PROPOSED unless marked]:
 | ID | Question | Options | Recommended default | Decide by |
 |---|---|---|---|---|
 | OD-MD-01 | MVP §4 and COV API-C06/C1 say `MetadataAuthority`; MVP §20 and COV API-B07 say `MetadataBackend`/`ScopedCatalog`. Which names? | (a) one trait `MetadataAuthority`, `MetadataBackend` = provider contract-family ID, `ScopedCatalog` = plugin facade; (b) two traits | Interim (M0 freeze, 6 November 2026): (a) | M0 freeze (C1 handoff) |
-| OD-MD-02 | Which TiKV client implementation? The upstream Rust client warns it is not production-ready (MVP §6 L395) | (a) pin upstream Rust client and maintain a vendored fork; (b) other-language client behind FFI; (c) revise the database decision | Interim (M0 freeze, 6 November 2026): (a), with the M0 support/maintenance record; no extra daemon | M0 |
+| OD-MD-02 | Which TiKV client implementation? The upstream Rust client warns it is not production-ready (MVP §6 L395) | (a) pin upstream Rust client and maintain a vendored fork; (b) other-language client behind FFI; (c) revise the database decision | Interim (M0 freeze, 6 November 2026): (a), with the M0 support/maintenance record; no extra daemon. The vendored copy (`vendor/rust/client-rust-547a216`) carries a numbered patch series under `.nv-stx/patches/`, applied in order and listed with the patched tree's digest in `schemas/workspace/vendored.toml` (checked by `cargo xtask check-deps`): **0001** (#1132): N gRPC connections per TiKV store, round-robin (`Config.kv_connections_per_store`, upstream's single connection is N = 1). **0002** (#1135, operator ruling q40): without TLS the client dials only a loopback address, refusing any other address, including store addresses PD returns, before a channel is built. **0003** (#1162): a pessimistic lock request that asks for no value (put, delete, batch_mutate, lock_keys) skips keys the transaction already holds locked, as TiKV's Go client does. Upstream locked them again, costing one more `for_update_ts` timestamp and one more lock round trip per mutation batch. The earlier lock stays held to commit or rollback, and the prewrite carries the transaction's latest `for_update_ts`. **0004** (#1197): `Transaction::insert_unlocked` buffers an Insert that a pessimistic transaction does not lock. Its prewrite mutation carries `PessimisticAction::DoConstraintCheck`: TiKV checks that the key does not exist and that nothing committed to it after the start timestamp (TiDB's lazy uniqueness check), in place of a lock request. The transaction must already hold a lock (its primary). `PrewriteRequest::apply_shard` keeps each region's per-mutation actions aligned with its mutations. A client bump re-applies the series to the new upstream commit with `patch -p1`, drops any patch upstream has absorbed, and re-records the digest. | M0 |
 | OD-MD-03 | Value body encoding | protobuf (prost, no maps) / deterministic CBOR / custom TLV | Interim (M0 freeze, 6 November 2026): protobuf, aligned with SEAM-08 | M0 |
 | OD-MD-04 | Internal generation identity shape (SEAM-02) | `inv_u64(per-key seq) + uid128` / uid only / TiKV timestamp | **Closed (31 Oct 2026)** per SEAM-02 OD-DM-02 and OD-DM-15 (a): the version key ends in the 16-byte `InternalGenerationId` (MVP §6 L474 unchanged) and newest-first order comes from the MD ordering index ObjectVersionOrder `0x19` keyed by `inv_u64(VersionSeq)` | M0 with SEAM-02 |
 | OD-MD-05 | Public S3 versionId mapping | Reversible encoding of the generation with `null` via `ObjectHead.null_version` / separate alias index | **Closed (31 Oct 2026)** per SEAM-02 OD-DM-02 and OD-DM-15 (a): `PublicVersionId` is SEAM-02's (`1` + base32 of the generation), decoded for one point read on `0x11`; no alias index | M0 with SEAM-07 |
@@ -3127,7 +3244,7 @@ fsp01 notes [PROPOSED unless marked]:
 | OD-MD-13 | Restore staging representation | `0x31` staging domain + promotion / restore into a new namespace ID | `0x31` (ownership retained per MVP §6 L466) | M1 with SEAM-24 (initial backup/restore is an M1 deliverable, MVP §21 L1571) |
 | OD-MD-14 | Where nv-stx-verifier keeps its state | Own store / MD infrastructure domain | Interim (M0 freeze, 6 November 2026): Own store (avoids circular dependency on TiKV admission); MD stores references only | M0 with SEAM-13 |
 | OD-MD-15 | Rich-metadata page size and protected-blob threshold | 16/64 KiB | 64 KiB pages; larger via SEAM-04 protected records | M1 |
-| OD-MD-16 | Lease clock | PD TSO physical part / wall clock under time policy | Interim (M0 freeze, 6 November 2026): PD TSO physical part with conservative margins; qualify in M0 | M0 |
+| OD-MD-16 | Lease clock | PD TSO physical part / wall clock under time policy | **Settled (#1284, 8 November 2026): PD TSO physical part.** A TiKV timestamp is PD physical ms << 18 plus a logical counter, so `ts(now − h) = ((now_tso >> 18) − h_ms) << 18` from a fresh TSO, never a host clock (§3.14 "As built"). Was interim (M0 freeze, 6 November 2026): PD TSO physical part with conservative margins; qualify in M0 | M0 |
 | OD-MD-17 | Value CRC32C on top of TiKV checksums | keep / drop | Interim (M0 freeze, 6 November 2026): Keep (catches broker serialization and memory faults cheaply) | M0 |
 | OD-MD-18 | Continuation-token key custody | CP-019 service credential root + HKDF / KMS key | Interim (M0 freeze, 6 November 2026): Service credential root (raw profile must not need KMS): the per-namespace key is HKDF-derived from the SEAM-13 §3.19 ring purpose `cp019-token-root`, delivered only to the CP-019 identity, and named by the SEAM-02 envelope's `sealing_key_id` (SEAM-02 OD-DM-08 (a)). Since 0.19 the derivation parameters (empty salt, info `tenant ‖ namespace ‖ "list-token"`, AES-256-GCM, one key for kinds 1, 6, 7 and 8) and the seal/open failure split are fixed in §3.10 "Sealing in code"; the custody question itself stays open | M0 with SEAM-13 |
 | OD-MD-19 | No seam explicitly owns the `POST /v1/search` query/keyset-paging/explain contract or the FP-01..FP-04 provider families (ADMIN §9.2 L279; §9.6 L350-L354; COV §2 L41); the architecture records them only as routes and extension points | (a) MD owns the search body contract and the snapshot/changefeed/catalog primitives, MGT the routes, EXT the FP provider traits; (b) a new search/retrieval seam; (c) MGT owns the search body | Interim (M0 freeze, 6 November 2026): (a), as written in §1 and §3.11; revisit (b) when FF-004/FF-012 start | M0 freeze, with SEAM-16 and SEAM-17 |
@@ -3146,9 +3263,10 @@ fsp01 notes [PROPOSED unless marked]:
 | OD-MD-32 | (0.22, §3.16 item (f)) Which code `ResolveRead` answers when the verified context no longer holds at the read timestamp (a different policy generation, a guard value that changed, or a caller-named guard with no record). §3.16's acceptance rule says only "refused like a stale policy generation" | (a) `AUZ_POLICY_CHANGED` (SEAM-14 §3.11, `stale_generation`, retry `refresh`: the LB re-reads policy and re-evaluates once); (b) `AUZ_STALE_GENERATION` (`reselect`) | **Closed in draft (0.22): (a).** SEAM-14 §3.11 already names `AUZ_POLICY_CHANGED` for a refresh that failed, so the GET path and the policy refresh speak one code; (b) means a stale instance or execution generation, not policy | M0 |
 | OD-MD-33 | Which stored response headers `ResolveRead`'s `LbReadPlan` carries (0.22; lane nv-stx8's review of #587, the P5-3d GET consumer). Fields 12-15 carry `public_version`, `last_modified_ms`, `content_type` and `user_metadata`; the plan carries no ObjectVersion `system_metadata` (field 11, ≤ 2 KiB: Content-Encoding, Cache-Control, Content-Disposition, Content-Language, Expires), `checksums` (field 9, ≤ 8: `x-amz-checksum-*`) or storage class, so the GET path cannot render those headers. Adding them later takes fields 16 and up (2-byte tags) and pushes the 13,872 B worst case past SEAM-08 META-1's 16,384 B | (a) DEV-0 GET scope renders only what fields 1-15 carry. No writer stores `system_metadata` today; the DEV-0 PUT validates `x-amz-checksum-*` (SEAM-08 permit field 9), and storing them in ObjectVersion field 9 is the PUT slice's choice, so under (a) a stored checksum is not returned on GET until this closes; (b) add `system_metadata`, `checksums` and `storage_class` as fields 16-18 now, with SEAM-08 raising the META-1 response bound (or shrinking another bound) in the same change; (c) leave them out of the plan and have nv-stx-storage return them with the payload | (a) for DEV-0 [PROPOSED]: the walking-skeleton GET renders the fields 1-15 headers, and a PUT that stores system metadata or checksums must not ship before this closes; then (b), sized with SEAM-08 and SEAM-07 together. The SEAM-03 owner (lane nv-stx) and SEAM-07 confirm | Before the first PUT path that stores `system_metadata` or `checksums` (DEV-1 at the latest); with SEAM-07 and SEAM-08 |
 | OD-MD-34 | Storage-side detection of an abandoned PUT attempt's generation reuse (0.23; SEAM-05 0.4 §6, SEAM-20 0.21). SEAM-05's `IO_GENERATION_EXISTS` covers committed versions only: a PUT whose generation already names a committed version at the key is refused. Nothing in MD detects a generation reused by a second attempt after the first was abandoned. Uniqueness of such an attempt rests on the nv-stx-lb mint (a CSPRNG value of at least 128 bits from aws-lc-rs) plus the binding and expiry of the SEAM-14 PUT token. `StagingLease` is keyed by `staging_id`, not by generation, so it gives no second check | (a) none: no MD record or guard detects it; (b) key a staging-lease index by generation, so a second staging of the same generation conflicts in the CP-019 transaction; (c) a new family recording every generation an attempt has staged | (a), decided only if a requirement appears; (b) or (c) is chosen in that change, with its family tag from §3.4.4 | A trigger: generations minted by more than one nv-stx-lb, a PUT-token key-compromise model in SEAM-14, or an audit finding |
-| OD-MD-35 | How a §3.7b read snapshot fails closed at or below the GC SafePoint (0.24; lane nv-stx's review of #603, B2). §3.7b requires a read at or below the SafePoint to be `MD_SNAPSHOT_TOO_OLD`, and a holder to be bounded by a deadline below `min_mvcc_history` or to hold a §3.14 lease. No GC coordinator, no `SafePoint` record read and no lease exist yet, so nothing can compare a timestamp with the SafePoint | (a) bound every holder by time: the snapshot's deadline is at most `MAX_SNAPSHOT_HOLD` (300 s) after its timestamp was issued, a pinned `ReadTs` carries that bound, every `get` rechecks it (`MD_DEADLINE`, no read) and an `at` past it is `MD_SNAPSHOT_TOO_OLD`; the coordinator must keep `min_mvcc_history` above `MAX_SNAPSHOT_HOLD`; (b) read the `SafePoint` record at open and refuse `read_ts <= safe_point_ts`; (c) register a §3.14 lease for every snapshot | Interim (M0 freeze, 6 November 2026): **(a) now, (b) added when the GC coordinator lands:** the SafePoint check lands with the GC coordinator (§3.14); until then the deadline bound applies. (c) costs a transaction per GET, against §3.7b's one short read. When the coordinator lands it refuses a `min_mvcc_history` at or below `MAX_SNAPSHOT_HOLD`. What TiKV itself returns below its own safe point is qualified in M0 (`tikv-pd-fit`, CT-MD-66's real-TiKV half) | With the GC coordinator (§3.14, CP-019); M0 freeze at the latest |
+| OD-MD-35 | How a §3.7b read snapshot fails closed at or below the GC SafePoint (0.24; lane nv-stx's review of #603, B2). §3.7b requires a read at or below the SafePoint to be `MD_SNAPSHOT_TOO_OLD`, and a holder to be bounded by a deadline below `min_mvcc_history` or to hold a §3.14 lease. No GC coordinator, no `SafePoint` record read and no lease exist yet, so nothing can compare a timestamp with the SafePoint | (a) bound every holder by time: the snapshot's deadline is at most `MAX_SNAPSHOT_HOLD` (300 s) after its timestamp was issued, a pinned `ReadTs` carries that bound, every `get` rechecks it (`MD_DEADLINE`, no read) and an `at` past it is `MD_SNAPSHOT_TOO_OLD`; the coordinator must keep `min_mvcc_history` above `MAX_SNAPSHOT_HOLD`; (b) read the `SafePoint` record at open and refuse `read_ts <= safe_point_ts`; (c) register a §3.14 lease for every snapshot | **Closed (#1284, 8 November 2026): (a) and (b).** CP-019 refuses a pinned `ReadTs` at or below the SafePoint with `MD_SNAPSHOT_TOO_OLD` (`BrokerLease::check_read_ts`, before any read), and the deadline bound stays. Owed: #1284 does not yet refuse a `min_mvcc_history` at or below `MAX_SNAPSHOT_HOLD` (the default is 600 s against 300 s). Was interim (M0 freeze, 6 November 2026): **(a) now, (b) added when the GC coordinator lands:** the SafePoint check lands with the GC coordinator (§3.14); until then the deadline bound applies. (c) costs a transaction per GET, against §3.7b's one short read. When the coordinator lands it refuses a `min_mvcc_history` at or below `MAX_SNAPSHOT_HOLD`. What TiKV itself returns below its own safe point is qualified in M0 (`tikv-pd-fit`, CT-MD-66's real-TiKV half) | With the GC coordinator (§3.14, CP-019); M0 freeze at the latest |
 | OD-MD-36 | Where the eight stand-in fields of `PolicyStateAnswer.namespace_authority` (0.25, §3.16 "Wire form v1" and skeleton item (d); Q1, XO order of 4 November 2026) come from until their records have bodies. Only `policy_generation` is a real read today (NsPolicy stripe 0 at the snapshot); none of the source records below has a registered body. The stand-in is `GuardStandIns::namespace_authority(&NamespaceScope)`, looked up by the endpoint's own scope (INV-MD-02) and served only by the sealed test-doubles fixture and the bed source (§3.16 item (e)); the product path serves no value and `ReadPolicyState` refuses with `MD_VALUE_MALFORMED` (lane nv-stx8's C1), the same sealing as every OD-MD-29 stand-in, so a release build never serves it | (a) the stand-in until the DEV-0 namespace-create writer (WP-D0-14) lands, then real reads **at the same snapshot as the guards**: `profile_id`, `profile_version` and `trust_class` from NamespaceDescriptor `0x30`/`0x01` once it has a body; `storage_format_version` from a NamespaceDescriptor field added when that body is registered (SEAM-08 §3.4 names the namespace descriptor as its source; this change does not draft the field); `namespace_epoch` from NamespaceFence `0x0F` (SEAM-06 §3.17, the authority; the descriptor's `namespace_epoch` is its same-transaction mirror, §3.6's NamespaceFence paragraph), not the infrastructure copy in NamespaceOwnership `0x10`/`0x02`; `authz_selection` from the ProviderProfile `0x09` body; `storage_provider_profile_generation` from the `ServiceRole::Storage` ProviderProfile `0x09` record's generation read at the same snapshot as the guards, so the capability issuer's `provider_profile` and `guard_digest` describe one moment; `read_audit` from the namespace audit policy once SEAM-18 OD-TEL-05 decides it; (b) a separate C2 method for the view (a closed-set change on SEAM-03 and SEAM-08); (c) the view in `CredentialAnswer` | Interim (M0 freeze, 6 November 2026): (a) (owner ruling of lane nv-stx, 4 November 2026; names and types agreed by lane nv-stx8, field 9 by the XO, lane nv-stx8 and lane nv-stx7's K-CAP ruling). Rules that bind the stand-in and its exits: **(1)** every field is required and refused when zero, missing or out of range; `trust_class` `ConfidentialNamespace` is refused by the bed source at load and by the answer check, so CP-019 never answers it (SEAM-02 INV-DM-11); `read_audit` 0 is refused, never "not required"; **(2)** in the bed, `read_audit = not-required` comes only from explicit bed configuration, and a missing value is a load error (C3); **(3)** in the bed, nv-stx-storage's own validation of the epoch, profile and storage format version on dispatch (SEAM-08 INV-RPC-24) reads the SAME stand-in through the same CP-019 broker, never a second copy (C2; a dependency note for storage's D9 admission), otherwise every dispatch fails; **(4)** a real read refuses, or carries the state of, a namespace that is not `Active` (`Suspended`, `dr_fenced` included, `Restoring`, `Deleting`); the stand-in implies `Active`; **(5)** `storage_format_version`'s home is the NamespaceDescriptor (C4), so SEAM-08's "namespace descriptor" source stays true; **(6)** the view's `read_audit` owner is SEAM-18 OD-TEL-05; nv-stx-lb refuses a GET with 503 when the view is absent or `read_audit` is 0; **(7)** another role's ProviderProfile generation, if a later C2 consumer needs one, is a separate field. Bed evidence never counts for T1-100 or a DoD row (OD-MD-29). OD-MD-29 item (10) points here | Each field when its record's body and WP-D0-14's namespace-create writer land; all by the M0 freeze |
 | OD-MD-37 | Does the PolicyStripe value carry `namespace_epoch`? §3.8 "Stripe selection" says a policy-generation writer writes `{namespace_epoch, policy_generation}` into every stripe, but the v1 body (`publication.v1.proto` message `PolicyStripe`, family `0x05`, `schema_id` 0x0305 version 1) has `policy_generation` only (0.27, Q9: the bed seeds write v1, and the body is not changed by that item) | (a) yes: the body moves to v2 with `namespace_epoch` when the first product policy-stripe writer lands, after the SEAM-06 owner confirms that a stripe guard must fail across a `NamespaceEpoch` change; until then the bed seeds write v1 and every reader treats a v1 stripe as epoch-unbound; (b) no: drop `namespace_epoch` from §3.8 "Stripe selection", if the epoch is fenced only by the SEAM-06 FenceSet (SEAM-06 §3.4) | Interim (M0 freeze, 6 November 2026): (a) (ruling of lane nv-stx, SEAM-03 co-owner, 5 November 2026) | When the first product policy-stripe writer lands, with the SEAM-06 owner's answer; by the M0 freeze |
+| OD-MD-38 | Namespace delete and the `0x1A` ReadLease family (#1140; nv-stx5's note). When the namespace-delete path exists, do its key ranges include family `0x1A`? | (a) include it: the rows go with the namespace; (b) leave them: a stale row would only make a later writer wait one `WRITER_WAIT` | (a) include it (the rows are ephemeral, R20; SEAM-24 §3.7.4 excludes them from backup) | When the namespace-delete path lands |
 
 ## 13 Change protocol
 

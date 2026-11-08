@@ -16,7 +16,7 @@
     clippy::arithmetic_side_effects
 )]
 
-use nv_stx_metadata::families::{Comp, Domain, Family, all, lookup, validate_key};
+use nv_stx_metadata::families::{Comp, Domain, Family, Shape, all, lookup, validate_key};
 use nv_stx_metadata::key::{AdminScope, KeyBuf, MAX_KEY_LEN, TypedValue};
 use std::fmt::Write as _;
 use std::path::PathBuf;
@@ -91,6 +91,10 @@ fn build(f: &Family, l: usize, fill: u8, worst: bool) -> Vec<u8> {
             }
             // 0x02 satisfies every shape rule: a bucket-scope stripe, a non-system quota scope, a Group subject, a
             // backup kind without suffix, a full budget grant
+            // ObjectGroup's logical family byte: WriterLock 0x12, a grouped family with no further tuple (D37 K-6)
+            Comp::U8 if f.shape == Shape::ObjectGroup => {
+                k.u8(0x12);
+            }
             Comp::U8 => {
                 k.u8(0x02);
             }
@@ -335,7 +339,11 @@ fn report_path() -> PathBuf {
 #[test]
 fn every_family_builds_validates_and_counts_its_ids() {
     let rows = measure();
-    assert_eq!(rows.len(), 133, "registry size (SEAM-03 v0.16)");
+    assert_eq!(
+        rows.len(),
+        134,
+        "registry size (SEAM-03 v0.16, + D37 K-6 ObjectGroup)"
+    );
     for r in &rows {
         assert!(
             r.worst <= MAX_KEY_LEN,

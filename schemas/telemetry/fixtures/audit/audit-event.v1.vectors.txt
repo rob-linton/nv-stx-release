@@ -1297,6 +1297,150 @@ details.con_binding_removed.claim_id=6e630000000000000000000000000011
 details.con_binding_removed.binding_generation=2
 details.con_binding_removed.cause=1
 
+== kind-mgt-trust-updated
+hex: 08011210a02c000000000000000000000000002c1888801c22180a14080212106e640000000000000000000000000001100428c19a89cd818081f11832020801
+hex: 3a1b0a190a106e64000000000000000000000000000112056167656e74421b0a190a107072000000000000000000000000000712056c6f63616c4a240a140802
+hex: 12106e640000000000000000000000000001120c74727573745f706f6c696379500b5a020a00980103aa01020a00ba0173c280e0016e0a190801121373797374
+hex: 656d2e74727573742e75706461746518011005180622403031323334353637383961626364656630313233343536373839616263646566303132333435363738
+hex: 39616263646566303132333435363738396162636465662a0b7072652d72656c65617365
+kind=mgt.trust.updated
+reencode=identical
+schema_version=1
+event_id=a02c000000000000000000000000002c
+kind_code=458760
+stream={}
+stream.scope={}
+stream.scope.kind=2
+stream.scope.node_id=6e640000000000000000000000000001
+stream.stream_kind=4
+occurred_unix_ns=1793000000123456833
+clock={}
+clock.state=1
+source={}
+source.live={}
+source.live.node_id=6e640000000000000000000000000001
+source.live.service=agent
+actor={}
+actor.principal={}
+actor.principal.principal_id=70720000000000000000000000000007
+actor.principal.realm=local
+target={}
+target.scope={}
+target.scope.kind=2
+target.scope.node_id=6e640000000000000000000000000001
+target.resource_kind=trust_policy
+action=11
+outcome={}
+outcome.succeeded={}
+claim_class=3
+mode={}
+mode.production={}
+details={}
+details.mgt_trust_updated={}
+details.mgt_trust_updated.common={}
+details.mgt_trust_updated.common.origin=1
+details.mgt_trust_updated.common.operation_name=system.trust.update
+details.mgt_trust_updated.common.route_registry_version=1
+details.mgt_trust_updated.from_generation=5
+details.mgt_trust_updated.to_generation=6
+details.mgt_trust_updated.policy_sha256=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+details.mgt_trust_updated.policy_class=pre-release
+
+== kind-mgt-trust-reprovisioned
+hex: 08011210a02d000000000000000000000000002d1889801c22180a14080212106e640000000000000000000000000001100428c29a89cd818081f11832020801
+hex: 3a1b0a190a106e64000000000000000000000000000112056167656e74420512031892214a240a14080212106e640000000000000000000000000001120c7472
+hex: 7573745f706f6c696379500c5a020a00980103aa01020a00ba0179ca80e001740a1d080312176c6f63616c2e74727573742e726570726f766973696f6e180110
+hex: 05180722403031323334353637383961626364656630313233343536373839616263646566303132333435363738396162636465663031323334353637383961
+hex: 62636465662a0b7072652d72656c656173653001
+kind=mgt.trust.reprovisioned
+reencode=identical
+schema_version=1
+event_id=a02d000000000000000000000000002d
+kind_code=458761
+stream={}
+stream.scope={}
+stream.scope.kind=2
+stream.scope.node_id=6e640000000000000000000000000001
+stream.stream_kind=4
+occurred_unix_ns=1793000000123456834
+clock={}
+clock.state=1
+source={}
+source.live={}
+source.live.node_id=6e640000000000000000000000000001
+source.live.service=agent
+actor={}
+actor.node_root={}
+actor.node_root.pid=4242
+target={}
+target.scope={}
+target.scope.kind=2
+target.scope.node_id=6e640000000000000000000000000001
+target.resource_kind=trust_policy
+action=12
+outcome={}
+outcome.succeeded={}
+claim_class=3
+mode={}
+mode.production={}
+details={}
+details.mgt_trust_reprovisioned={}
+details.mgt_trust_reprovisioned.common={}
+details.mgt_trust_reprovisioned.common.origin=3
+details.mgt_trust_reprovisioned.common.operation_name=local.trust.reprovision
+details.mgt_trust_reprovisioned.common.route_registry_version=1
+details.mgt_trust_reprovisioned.from_generation=5
+details.mgt_trust_reprovisioned.to_generation=7
+details.mgt_trust_reprovisioned.policy_sha256=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+details.mgt_trust_reprovisioned.policy_class=pre-release
+details.mgt_trust_reprovisioned.unreadable_skipped=1
+
+== kind-con-delegation-updated
+hex: 08011210a02e000000000000000000000000002e1884802c22180a14080212106e640000000000000000000000000001100428c39a89cd818081f11832020801
+hex: 3a1b0a190a106e64000000000000000000000000000112056167656e74420922070a056167656e744a390a14080212106e640000000000000000000000000001
+hex: 120f636f6e736f6c655f62696e64696e671a1063620000000000000000000000000010500a5a020a00980103aa01020a00ba0124a280e0021f0a106362000000
+hex: 00000000000000000000101002180120022a020107320101
+kind=con.delegation.updated
+reencode=identical
+schema_version=1
+event_id=a02e000000000000000000000000002e
+kind_code=720900
+stream={}
+stream.scope={}
+stream.scope.kind=2
+stream.scope.node_id=6e640000000000000000000000000001
+stream.stream_kind=4
+occurred_unix_ns=1793000000123456835
+clock={}
+clock.state=1
+source={}
+source.live={}
+source.live.node_id=6e640000000000000000000000000001
+source.live.service=agent
+actor={}
+actor.system={}
+actor.system.service=agent
+target={}
+target.scope={}
+target.scope.kind=2
+target.scope.node_id=6e640000000000000000000000000001
+target.resource_kind=console_binding
+target.resource_id=63620000000000000000000000000010
+action=10
+outcome={}
+outcome.succeeded={}
+claim_class=3
+mode={}
+mode.production={}
+details={}
+details.con_delegation_updated={}
+details.con_delegation_updated.binding_id=63620000000000000000000000000010
+details.con_delegation_updated.binding_generation=2
+details.con_delegation_updated.from_revision=1
+details.con_delegation_updated.to_revision=2
+details.con_delegation_updated.approval_groups=0107
+details.con_delegation_updated.effective_groups=01
+
 == outcome-failed
 hex: 08011210a00500000000000000000000000000051882801c22180a14080212106e6400000000000000000000000000011004289a9a89cd818081f11832020801
 hex: 3a1d0a1b0a106e64000000000000000000000000000112056167656e741803420d120b18922120e8072a03726f624a340a14080212106e640000000000000000

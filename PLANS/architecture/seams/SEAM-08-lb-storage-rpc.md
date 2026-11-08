@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | Seam ID / slug / code | SEAM-08 / lb-storage-rpc / RPC |
-| Version | 1.0 (frozen at M0, 6 November 2026, D20 batch) |
+| Version | 1.1 (frozen at M0, 6 November 2026, D20 batch) |
 | Status | Frozen at 1.0 (M0, 6 November 2026, D20 batch): [ARCH] items are architecture decisions; [PROPOSED] items are the frozen contract; a decision not yet taken carries its Interim default (§12) |
 | Date | 31 October 2026 |
 | Guarding skill | `.claude/skills/nv-stx-seam-lb-storage-rpc/SKILL.md` |
@@ -206,8 +206,17 @@ protobuf body (OD-RPC-01). All integers are big-endian. Over Unix-domain sockets
 [PROPOSED] (Clarified in place at 1.0, 7 November 2026; XO ruling.) Whatever `max_frame_body` a session agrees,
 every frame body is at most 65 536 bytes, with one exception: a `REQUEST` whose envelope is an EXEC `Dispatch`
 targeting CompleteMultipartUpload may reach the agreed `max_frame_body`, up to the 1 048 576 hard cap, so a
-10,000-part list fits in one frame. Any other frame over 65 536 bytes is `PROTOCOL_VIOLATION`. Both sides check
-it: the receiver in the session machine (`nv_stx_rpc::exec::body_within_bound`), and nv-stx-lb before it sends.
+10,000-part list fits in one frame. A second exception (clarified in place at 1.0; XO approval of 7 November
+2026, stage 1 of the lb analysis; #1137, 13873d3d1): an `EVENT` whose whole body is exactly one `StreamEvent` member 3
+(`WindowPosted`; its key and length varint span the body, so no later member can replace it on decode;
+`WINDOW_BODY_MAX`) may reach the agreed `max_frame_body`, up to the 1 048 576 hard cap, so a GET window follows the
+plan's `window_size`; the stream's own check against that `window_size` bounds it further. Every other frame, PUT
+windows and META stay at 65 536. Storage raises `SO_SNDBUF` on every connection, as nv-stx-lb does, and sends GET
+windows of min(plan `window_size`, min(agreed body bound, packet cap) − 64); nv-stx-lb plans `window_size` = 262 144
+(16 event credits per stream × 256 KiB × 32 streams = the SEAM-19 128 MiB relay budget; the plan's
+`initial_window_credits` is 4 and a GET does not use it). Any other frame over 65 536 bytes is
+`PROTOCOL_VIOLATION`. Both sides check it: the receiver in the session machine
+(`nv_stx_rpc::exec::body_within_bound`), and nv-stx-lb before it sends.
 - **Offers:** nv-stx-storage offers the hard cap. nv-stx-lb offers it on exec sessions and 65 536 on META-only sessions.
 - **Packet size:** an AF_UNIX `SOCK_SEQPACKET` packet is refused above `SO_SNDBUF` − 32 bytes, and `SO_SNDBUF` is capped
   at twice the host's `net.core.wmem_max`. On a stock host (212 992) that is 425 952 bytes, measured 7 November 2026.
@@ -950,6 +959,35 @@ sequenceDiagram
 - [ARCH] A whole-object gate finishes before any bytes escape (MVP §9 L607).
 - [PROPOSED] The LB sends HTTP response headers only after `Accepted` with a `HeadConfirm` that matches the
   resolved head.
+- [PROPOSED] (#1099, B3; operator: "one metadata snapshot per GET across lb and storage") **An unresolved `Current`
+  GET.**
+  - `ReadTarget.generation` (field 3) may be empty: an unresolved read of the current version, which the worker
+    resolves in the snapshot it admits from. A non-empty value keeps its meaning.
+  - `oneof span { ByteRange range = 4; RangeSpec range_spec = 5; }`. `range_spec` is the S3 Range as sent, in typed
+    form (`first` and `last`, `first` alone, or `suffix_len`), which the worker resolves against the length it reads:
+    clamp and suffix, and an unsatisfiable range is `IO_INVALID_RANGE` (416). Any other combination is refused as
+    malformed at the structure check, never 416. Neither field means the whole object.
+  - Field 6 `if_match` (≤ 64 bytes; empty is none) is evaluated at the worker after the resolve and before `Accepted`:
+    a mismatch is `IO_PRECONDITION_FAILED` (412), and no byte is sent. Fields 7-9 are reserved for `if_none_match`
+    (304), `if_modified_since_ms` (304) and `if_unmodified_since_ms` (412), each to be evaluated at the worker before
+    `Accepted` when CP-021 stops refusing it. Today CP-021 refuses all three with 501 `S3_HEADER_UNSUPPORTED` before
+    normalization (SEAM-07 INV-S3-22), and an If-Match with several tags, or one tag that is too long, takes the
+    lb-resolved path, which answers 412.
+  - `HeadConfirm` fills field 4 `etag` and adds 5 `public_version`, 6 `last_modified_ms`, 7 `content_type` (≤ 1,024
+    bytes, `LbReadPlan.content_type`'s bound) and 8 `served` (the range served; absent is the whole object). The
+    object's length is field 2. For an unresolved read the lb adopts the head, never compares it, and renders the
+    response from it before the first window; for a resolved read the match above is unchanged.
+  - §3.8 check 5 for an unresolved read: the capability binds bucket, key and selector `Current`, with no generation
+    (SEAM-02 §3.13). The worker resolves in the same snapshot as its currency check, re-reads the carried
+    `policy_guards` there (SEAM-14 §3.15 step 6), and pins the resolved generation for the execution (SEAM-05
+    INV-IO-28). An unresolved read with an absolute `range` is admitted and served within its binding (L4); the
+    §3.19 dedupe terms carry neither `range_spec` nor `if_match`.
+  - Control round trips before a GET's first payload byte drop from 3 to 2 (`ReserveCredits`, `Dispatch`):
+    `ResolveRead` leaves the GET path. It stays for HEAD, GetObjectTagging, DELETE and the COPY source (SEAM-03 §3.16
+    item (f)).
+  - **Deploy order: storage before lb.** The unresolved `ReadTarget` has no HELLO feature bit. A storage built before
+    it refuses the zero-generation capability binding, so a new lb in front of an old storage fails every GET closed
+    (M4; accepted by the SEAM-08 co-owner).
 - [ARCH] Owner locality does not remove the ordinary HTTPS relay hop: remote execution still returns logical
   response bytes to the LB; only an execution role colocated with the LB avoids that relay (MVP §12 L922, L930;
   CHECK L99). Benchmarks therefore report encoded backend fetch bytes and expanded relay bytes separately.
@@ -1005,7 +1043,7 @@ owns the binding requirements of MVP §12 L954 and the rule that publication wai
 | `target` | `Put{commit_id}` or `Part{upload_id, part_number, part_generation, commit_id}` | equal dispatch target; `commit_id` equals `Accepted.commit_id` | [ARCH] (MVP §12 L954) |
 | `exec` | `ExecutionRef` | equal `Accepted.exec` | [ARCH] (MVP §12 L954) |
 | `actual_len` | u64 bytes | decoded payload length actually relayed; equals `StreamEnd.total_len` | [ARCH] (MVP §12 L954) |
-| `digest` | `{ alg: u16, bytes: [u8; 32] }` | over the decoded payload bytes in logical order; default alg SHA-256 (OD-RPC-12) | [ARCH] digest of received bytes (MVP §12 L954); algorithm [PROPOSED] |
+| `digest` | `Digest { alg: u32 (field 1), value: bytes (field 2) }` (32 bytes for alg 1, 4 for alg 2) | over the decoded payload bytes in logical order. Alg 1 SHA-256 (32 bytes; OD-RPC-12) is the default. Alg 2 CRC-32C (Castagnoli, reflected polynomial 0x82F63B78, 4 bytes big-endian; feature bit 18 `permit.crc32c`) only under §3.28's alg-2 rule. The value length is fixed by the alg | [ARCH] digest of received bytes (MVP §12 L954); algorithm [PROPOSED] |
 | `content_md5` | `[u8; 16]` | MD5 of the decoded payload bytes; drives the S3 ETag (SEAM-07 §3.11 `FinalValidation.content_md5`); the worker writes it into the version or part record | [PROPOSED] |
 | `checksums` | `ChecksumSet` (SEAM-07 vocabulary) | values of every validated `x-amz-checksum-*` header or trailer (trailers arrive only at end of body); the worker writes them into the version or part record | [PROPOSED] |
 | `validated` | `ValidatedChecks` bitset (SEAM-05 §3.9 bits: `FRAMING`, `LENGTH`, `STREAM_SIGNATURE`, `TRAILER`, `CHECKSUMS`) | every bit required by the request must be set | [PROPOSED] |
@@ -1169,8 +1207,16 @@ uncertain relayed write into exactly one definitive outcome without blind replay
 [ARCH] Duplicate dispatch is prevented by route attempt ID, execution generation and bounded delegation
 depth (MVP §12 L971). [PROPOSED] A worker keeps a bounded dedupe table keyed by (`request_id`,
 `route_attempt`) for the stream lifetime plus `grant_ttl_ms`, at most `exec.dedupe_entries_per_session` entries
-(default 2 048, twice `rpc.max_streams_per_session`); when full, new `Dispatch` frames on that session get
-`RESOURCE_EXHAUSTED` rather than evicting a live entry.
+(default 16,384, at least twice `rpc.max_streams_per_session`); when full, new `Dispatch` frames on that session get
+`RESOURCE_EXHAUSTED` rather than evicting a live entry, and the worker logs a rate-limited warn with the refused count.
+The bound is sized from the admission rate: entries ≥ peak admissions/s per session × `grant_ttl_ms`, so 16,384
+admits about 8.2k `Dispatch`/s per session over a 2 s `grant_ttl_ms` (#1200, bbacfcc4e; it was 2,048 until
+8 November 2026, which capped a session near 1k/s: arm64 64 KiB GET c32 refused 4,203 dispatches). An entry holds a
+SHA-256 digest of the admitted terms, never the terms: domain `nv-stx/rpc/exec-dedupe-terms/v1\0`, then tenant,
+namespace, `capability_id`, bucket and generation (16 B each), `declared_len` tagged (0, or 1 then 8 B), and the key
+with a u64 length prefix; an equal digest is the dedupe answer and any other digest is the concealed refusal. Expired
+entries leave through a FIFO queue. About 1.6-2.4 MiB per session at the bound (an entry is the key, the digest and
+a FIFO slot). This table is separate from SEAM-14's first-seen `SeenTable`, which is unchanged.
 
 ### 3.20 Placement-hint query and invalidations (C2)
 
@@ -1402,7 +1448,7 @@ Keys owned by this seam:
 | `route.max_alternates` | 1 | fixed | [ARCH] (MVP §12 L896) |
 | `route.max_get_recovery_attempts` | 2 | 0..4 | [PROPOSED]; safe same-version recovery (MVP §12 L870, L971) |
 | `queue.pending_dispatch_per_session` | 256 | 16..4 096 | [ARCH] bounded per-role queues (MVP §12 L938); value [PROPOSED] |
-| `exec.dedupe_entries_per_session` | 2 048 | ≥ 2 x `rpc.max_streams_per_session` | [PROPOSED] (§3.19) |
+| `exec.dedupe_entries_per_session` | 16 384 (2 048 until #1200, 8 November 2026) | ≥ 2 x `rpc.max_streams_per_session`; ≥ peak admissions/s per session × `grant_ttl_ms` | [PROPOSED] (§3.19) |
 | `hints.invalidation_backlog` | 4 096 entries per namespace subscription | 256..65 536 | [ARCH] gaps invalidate (MVP §12 L886); value [PROPOSED]; overflow sends `ResetRequired` (C2 subscription backlog, not a SEAM-11 hint-cache key) |
 | `credits.grant_ttl_ms` | 2 000 | 100..10 000 | [PROPOSED] |
 | `transport.fallback_profile` | none | explicit named profile only | [ARCH] (MVP §12 L958) |
@@ -1510,6 +1556,14 @@ and field numbers are the same, and the wire does not change. Field numbers are 
   `Dispatch` always carries a capability, and the only PUT capability binds a generation, so there is no PUT without
   one. The worker's step 5 compares the token with this field, never with the token's own value (§3.8 check 5).
   Part, Complete, Copy and Delete targets stay reserved.
+- **Content-Type and user metadata (1.x, #1238, bffe43175).** PutTarget field 5 `content_type` (bytes, ≤ 1,024,
+  empty = none) and field 6 `user_metadata` (repeated `UserMetadataEntry {bytes name = 1; bytes value = 2}`; each name
+  1..=2,048 B; names strictly ascending by bytes, so one encoding and no duplicate; names plus values ≤ 2,048 B in
+  total) carry the client's Content-Type and x-amz-meta-* as CP-021 parsed them; absent = none; storage refuses an
+  out-of-bound or unsorted set `PROTOCOL_VIOLATION` (Length / Malformed) in `validate_target`, before check 1;
+  additive under core.v1. No feature bit, because no released storage serves a PUT (§5, as for X7's field 4: every PUT
+  version mix fails closed); once a release serves PUT, a new PutTarget field that changes what storage stores needs a
+  feature bit [PROPOSED].
 - **The declared length (0.12).** `declared_len` is optional on the wire, but this release serves only a PUT whose
   decoded length is declared: the lb always knows it, and it binds the decoded length (`FinalValidation`'s decoded
   length), never the wire `Content-Length`. A put target without it is refused with 8 `METHOD_UNSUPPORTED`
@@ -1592,8 +1646,16 @@ and field numbers are the same, and the wire does not change. Field numbers are 
   `candidates_considered` is 1-8.
 
 **Transport plan rules (SEAM-09 wire form, OD-TR-17)**
-- `kind`, `protection` and `digest_alg` (1 SHA-256, OD-RPC-12) are known codes. `suite` is present exactly with
-  `EncryptedFabric`.
+- `kind`, `protection` and `digest_alg` (1 SHA-256, OD-RPC-12; 2 CRC-32C, bit 18; 3 and above are `BadCode`) are known
+  codes. `suite` is present exactly with `EncryptedFabric`.
+- **(1.x) Alg 2, CRC-32C.** A transport plan may name `digest_alg` 2 only when all three hold: (a) the target is a
+  Put (an UploadPart, and COPY, keep SHA-256; per-part CRC is a follow-up); (b) the forwarded evidence is eligible
+  (`exec::crc32c_digest_eligible`): the signed `x-amz-content-sha256` is `UNSIGNED-PAYLOAD` with no signed
+  `x-amz-trailer`, or `STREAMING-UNSIGNED-PAYLOAD-TRAILER` with a signed `x-amz-trailer` that names no
+  `x-amz-checksum-sha256`, and there is no signed `x-amz-checksum-sha256`; anything not signed is not eligible;
+  (c) the envelope's `required` carries bit 18 (`validate_envelope`; `validate_header` holds `required` to the
+  negotiated set). Otherwise the dispatch is refused. The permit's alg must equal the dispatch's
+  `TransportPlan.digest_alg` (`PermitContext.digest_alg`), else `PermitBinding { field: "digest.alg" }`.
 - 0.5 serves `local_ipc` with `LocalProcess` protection only. A known other kind is refused with
   `TRANSPORT_UNAVAILABLE` and is never served over another path (INV-RPC-04).
 - `window_size` is a power of two from 64 KiB to 16 MiB, and `initial_window_credits` is 1-65535 (SEAM-09 §3.9).
@@ -1625,7 +1687,8 @@ P5-2).
   `Reconcile` the key alone no longer binds the permit to its session. A binding mismatch is `PERMIT_MISMATCH`, and a
   foreign scope is `NAMESPACE_MISMATCH`.
 - **Field rules.**
-  - `digest` is SHA-256 (32 bytes) and `content_md5` is 16 bytes.
+  - `digest` is alg 1 SHA-256 (32 bytes) or, under the alg-2 rule, alg 2 CRC-32C (4 bytes); its alg equals the
+    dispatch's `digest_alg`. `content_md5` is 16 bytes.
   - At most 8 checksums, each with an ASCII algorithm name of 1-16 bytes and a value of 1-64 bytes.
   - `validated` sets only the SEAM-05 bits 0-4.
   - `issuer` is a valid `InstanceRef`.
@@ -1643,19 +1706,22 @@ P5-2).
   target kind u8 (1 = Put) ‖ target.commit_id 16
   exec.worker 16 ‖ exec.instance_generation u64 ‖ exec.execution_generation u64
   actual_len u64
-  digest.alg u32 ‖ digest.value 32
+  digest.alg u32 ‖ digest.value (32 for alg 1, 4 for alg 2)
   content_md5 16
   validated u32
   checksum count u8, then per checksum: algorithm length u8 ‖ algorithm ‖ value length u8 ‖ value
   issuer.instance_id 16 ‖ issuer.generation u64
   auth.key_ref 16 ‖ auth.key_generation u64
   ```
+  The alg is inside the MAC, so a permit cannot be re-labelled to another alg.
   `auth.alg` is not in the input: it selects the function, and only `alg` 1 exists. `auth.value` is the output.
 - **Verification.** The binding check above, then the `alg` 1 field rules, then the key looked up by (`key_ref`,
   `key_generation`), then a constant-time tag comparison. On a live stream the key must be that session's key; a
   `Reconcile` looks up a retained key (§3.6 rule 14). Every refusal is `PERMIT_MISMATCH` and is audited as a security
   event, naming the cause (unknown algorithm, unknown key, bad tag), never the key or the tag (§7).
-- **Scope.** The worker's own length and digest match is SEAM-09 §3.10, and it still runs before publication.
+- **Scope.** The worker's own length and digest match is SEAM-09 §3.10, and it still runs before publication. For
+  alg 2 the worker's own digest is the CRC-32C combine of the window CRC-32Cs it verified over the received bytes, in
+  posting order (`WorkerPut::on_permit_with_crc32c`), and `VerifiedPermit.digest` stays the worker's own SHA-256.
 
 **Completion and reconciliation**
 - `Completed.outcome` matches the target: `Committed` for a Put, carrying the stream's `CommitId`, and `ReadDone`
@@ -1811,6 +1877,7 @@ Feature registry (`schemas/rpc/features.toml`) [PROPOSED]:
 | 16 | `meta.time-state` | schema M0; built with the SEAM-06 nv-stx-lb time evaluator | C2 `ReadTimeState` (method 9) |
 | 17 | `exec.complete-continuation` | DEV-0 | A CompleteMultipartUpload part list continued in `CompleteParts` EVENTs (§3.3) |
 | 18 | `permit.crc32c` | DEV-0 | Permit digest algorithm CRC-32C (alg 2) for an unsigned PutObject with no SHA-256 checksum (§3.14 rule 14) |
+| 19 | `transport.local-relay` | DEV-0 | lb-owned GET relay pool on one machine: `BindRelayPool`, plan kind `LocalRelay`, slot windows (operator q44 R-E) |
 | 64 | `conf.ext-context` | C1 (reserved) | Confidential extension context claims (CONF §1.3 L74) |
 | others | reserved | | Must be zero |
 
@@ -2061,7 +2128,7 @@ thermally guarded scenarios. Performance numbers from fsp01 are not representati
 | OD-RPC-09 | Capability expiry time base on cards with unreliable clocks | (a) wall-clock with bounded skew policy; (b) issuer-relative TTL checked against receive time | Interim (M0 freeze, 6 November 2026): defer to SEAM-14/06 time policy; this seam uses relative budgets only | M0 |
 | OD-RPC-10 | Who mints `CommitId` | (a) LB at pin; (b) worker at accept | Decided (b): the storage kernel allocates the CommitId at W1 when it accepts the Dispatch (SEAM-05 §3.5, SEAM-02 ID 0x0006); it is returned in `Accepted.commit_id`, and the LB reconciles with it after `Accepted` | Decided 31 October 2026 (cross-seam audit) |
 | OD-RPC-11 | Protection write topology | (a) coordinator fan-out to each target; (b) chained replication | Interim (M0 freeze, 6 November 2026): (a): no forwarding chains, simpler fencing | M0 with SEAM-05/11 |
-| OD-RPC-12 | Permit digest algorithm | SHA-256, CRC64-NVME, BLAKE3 | Closed (7 November 2026), closed at M0 by WP-M0-10 evidence: SHA-256 (`digest_alg` 1), the recorded default. The fsp01 card's crypto-enabled B3220 SKU exposes the Arm SHA-2 instructions (detected at run time by `aws-lc-rs` 1.18.2), and the per-core cost on its A78AE is 1.34 GB/s, 0.75 ns per byte (1 MiB median 784.6 µs; 4 KiB 1.31 GB/s), with its known answer passing on the card; nv-stx-lb and the worker each pay it on every permit-covered byte. An alternative algorithm comes only as a new feature bit. Single-card development evidence (D24); the BF4 Arm cores are release-gate evidence, NOT_AVAILABLE (D8). | M0 |
+| OD-RPC-12 | Permit digest algorithm | SHA-256, CRC64-NVME, BLAKE3 | Closed (7 November 2026), closed at M0 by WP-M0-10 evidence: SHA-256 (`digest_alg` 1), the recorded default. The fsp01 card's crypto-enabled B3220 SKU exposes the Arm SHA-2 instructions (detected at run time by `aws-lc-rs` 1.18.2), and the per-core cost on its A78AE is 1.34 GB/s, 0.75 ns per byte (1 MiB median 784.6 µs; 4 KiB 1.31 GB/s), with its known answer passing on the card; nv-stx-lb and the worker each pay it on every permit-covered byte. An alternative algorithm comes only as a new feature bit. Single-card development evidence (D24); the BF4 Arm cores are release-gate evidence, NOT_AVAILABLE (D8). (1.x) Alg 2 CRC-32C was added as feature bit 18 for an unsigned PutObject only (XO operator directive, 7 November 2026, P2); SHA-256 stays the default and the only alg for every other target. | M0 |
 | OD-RPC-13 | Whether nv-stx-lb/nv-stx-storage expose their own management listeners or are managed only through nv-stx-agent (COV L33 lists only node `/services`) | owned by SEAM-17 (OD-MGT-14) with SEAM-19 (OD-DEP-27): (a) no own listeners, local supervisor channel only; (b) per-service HTTPS | Decided (a): nv-stx-lb and nv-stx-storage expose no management listeners of their own; drain and other management messages arrive through the SEAM-19 §3.7 supervisor channel (SEAM-17 §3.21.1; OD-MGT-14 closed), which does not use `nvrpc/1`; this seam only propagates `GOAWAY` (§3.22) | Decided 31 October 2026 (cross-seam reconciliation, SEAM-17 OD-MGT-14) |
 | OD-RPC-14 | Default `route.mode` at M1 before profile evidence, and the tuned thresholds | `round_robin`, `locality_load` | `round_robin` with eligibility and load filtering; switch per workload profile once MVP §18 L1364 evidence exists; tune band, candidate counts and improvement threshold from complete-path measurements and pin the supported ordinary-HTTPS and direct-cuObject delivery profiles (MVP §23 L1684) | M1 (thresholds re-tuned at M3) |
 | OD-RPC-15 | Does an atomic reserve-on-dispatch (`ReserveInline`) satisfy MVP §12 L896 "reserve bounded execution credits at the chosen worker before dispatch"? | (a) always explicit `ReserveCredits` then `Dispatch`; (b) allow `ReserveInline` under feature bit 12 when the worker's load report is fresh, with decline guaranteed before any execution or staging | Closed (1.1, 7 November 2026): (b), under bit 12, as §3.9 states it (negotiated and required; reserved and consumed at the credit check; a full table declines before any execution; a repeat is the dedupe answer). XO GO with co-owner lane nv-stx (D36: remove a round trip; the x86 A/B is the measurement). Was interim (a) at the M0 freeze, 6 November 2026. The SEAM-21 review of the credit terms is owed; the load-report freshness condition applies once C3 exists (§3.9) | M0 review with SEAM-21 |
@@ -2300,4 +2367,5 @@ A change to this seam updates, in the same change set:
 | 0.16 | 6 November 2026 | The pilot DELETE and multipart targets on EXEC, and how storage admits them. Lane nv-stx6; code: #739 (the DELETE wire), #754 (W, the multipart wire), #759 (storage DELETE), S1 and S2 (storage multipart). The XO's multipart rulings of 6 November 2026: (1) the SEAM-02 `UploadId` kind `0x0005`, 16 raw bytes on nvrpc; (2) the token kinds below, with an lb-minted generation on Create and Abort, accepted. All [PROPOSED]; contracts follow code (MASTER_PLAN PROCESS: pilot rule 3), and this row is the text those PRs owe. **§3.28 `exec.proto` `TargetIdentity`:** `delete = 3` `DeleteTarget{bucket, key, generation = 3}`, where the generation is the resolved current version the DELETE token binds; `part = 4` `PartTarget{bucket, key, upload_id, part_number 1..=10,000, optional declared_len, generation = 6}`; `complete = 5` `CompleteTarget{bucket, key, upload_id, generation = 4, parts = 5}`, where `parts` is a list of `CompletedPart{part_number, etag 1..=64 bytes}`, 1..=10,000 entries, strictly ascending (`validate_target` refuses a disordered list as `PROTOCOL_VIOLATION`); `upload = 8` `UploadTarget{bucket, key, upload_id, op = 4, generation = 5}`, where op 1 is CREATE, 2 is ABORT and 0 or any other value is refused. Fields 6 and 7 are reserved. Part, Complete and Upload carry the 16-byte `InternalGenerationId` the lb kernel minted with the request's token; Delete carries the resolved one. CT-RPC-01's unknown-variant golden case moved to field 6. `Completed` outcomes gain `part_staged = 3` `PartStaged{upload_id, part_number, part_generation >= 1, etag, commit_id}`, whose `commit_id` equals `Accepted.commit_id`, and `meta = 4` `MetaDone{upload_id}`. **Permit:** `PermitTarget` gains `part = 2` `PermitPart{commit_id, upload_id, part_number, generation}`, whose MAC input is target kind 2, then commit 16 bytes, upload 16 bytes, part number as u32 big-endian, generation 16 bytes, built only by `permit_mac_input`. Storage checks it with `exec::validate_permit_part(permit, &PartTarget)`; a Put permit on a part target, or a Part permit on a PUT, is `PermitBinding`. **Shape:** DELETE, Create, Abort and Complete are unary: one REQUEST, one `Completed`, no `Accepted`, no window events. UploadPart streams exactly as a PUT does: `Accepted` with the storage-minted `CommitId`, windows, the permit, G12 and the PUBLISH re-run, then `Completed(PartStaged)`. Put0 applies to a part, so with no `declared_len` it is 8 `METHOD_UNSUPPORTED` before any live read. DELETE answers `Committed{internal_generation: the removed generation, commit_id, empty etag, empty version id}`, Create and Abort answer `MetaDone`, and Complete answers `Committed{generation, etag, commit_id}`, accepted by `validate_completed` for the Complete target. **§3.8 check 5 at storage (`exec::admit`):** right after the claim decodes, the claim's operation must be the one the target names (SEAM-07 §3.9 codes, mirrored in the kernel's `authority::op`): Put requires 20, Delete 23, Part 31, Create 30, Abort 34 and Complete 33. A mismatch is `CAPABILITY_INVALID` (`AdmitCheck::TokenBinding`), so a token minted for one operation never admits a target of another. A Read target (GET 21 or HEAD 22, both read-only) is left to the token's kind. The minimum token each target requires: Part, an ObjectStage token with STAGE and PUBLISH (the PUBLISH re-run needs PUBLISH) covering [0, `declared_len`); Create and Abort, an ObjectStage token with STAGE covering [0,0); Complete, an ObjectPublish token with PUBLISH covering [0,0), with the kind itself checked because a STAGE-and-PUBLISH ObjectStage token would pass `verify`, and W1 refuses a generation that names a committed version; DELETE, an ObjectDelete token with DELETE covering [0,0). Storage requires the ops and the range to be contained in the token; a wider token is not refused. Each target is checked by step 5 against its generation, and each takes a Write grant. **Statuses:** `ERR_UNSUPPORTED` (versioned bucket, more than 509 parts, a zero-length final part) is 8 `METHOD_UNSUPPORTED`; `ERR_CONCEALED_NOT_FOUND` (the concealed upload miss, rendered `NoSuchUpload`), `S3_PART_INVALID`, `S3_PART_TOO_SMALL` (a zero-length non-final part included) and `S3_ENTITY_TOO_LARGE` are 23 `FAILED` with that code; an integrity failure is `INTERNAL`; `IO_COMMIT_AMBIGUOUS` is `OUTCOME_UNKNOWN`. **§5:** no feature bit, because no released lb sends these targets, and main's storage answered all four 8 `METHOD_UNSUPPORTED` before these PRs (D9-4's placeholder arm). No INV, CT, OD, status number, method ID or error code is added. Tests: `nv-stx-rpc` exec and permit tests (both halves per target, including `a_part_permit_binds_upload_part_and_generation`) and `tests/ct_rpc_01_exec_bodies.rs`; storage `exec/tests.rs` (allow and deny per target, including `deny_pilot_multipart_token_presented_for_another_operation`, `deny_pilot_complete_with_a_token_or_claim_of_another_operation_or_kind` and `deny_pilot_put_or_delete_with_a_claim_of_another_operation`, with tokens from the independent `tools/fixture-ref/d91_dispatch_admission_ref.py`) |
 | 1.0 | 6 November 2026 | M0 freeze (operator decision 7b.2, 6 November 2026; WP-M0-23; `PLANS/implementation/M0-FREEZE-D20-BATCH.md`): the document as on main is the frozen 1.0 contract. The 14 open decide-by-M0 ODs of §12 take their recorded default as the interim contract (D20 batch, F51 form "Interim (M0 freeze, 6 November 2026): …"; the default text is unchanged). Header: schema paths not yet created move to the "Planned schemas" row; the Version and Status rows say frozen, no longer draft. No section, ID, code or default changed |
 | 1.0 | 7 November 2026 | OD-RPC-12 closed at M0 at its default, SHA-256 (`digest_alg` 1), by WP-M0-10 evidence on the fsp01 BF3 (lane nv-stx7; `m0-crypto-bench-1`, #982: SHA-2 instructions present, 1.34 GB/s per A78AE core, paid once by nv-stx-lb and once by the worker), with SEAM-05 OD-IO-04 and SEAM-09 OD-TR-03; BF4 NOT_AVAILABLE; clarified in place at 1.0 |
+| 1.1 | 7 November 2026 | OD-RPC-15 closed as (b): `ReserveInline`, a `Dispatch` that reserves its own execution credit (lane nv-stx6, XO GO 7 November 2026, wire agreed with co-owner lane nv-stx; D36: one control round trip fewer per operation). `CreditRef.kind` field 2 `ReserveInline reserve_inline` (was `reserved 2`), an empty message: the credit class is the `Dispatch` target's. Feature bit 12 `exec.reserve-inline` first stage DEV-0. §3.9 rules: sent only on a session that negotiated bit 12 and always with bit 12 in `Envelope.required` (a worker refuses it otherwise as `PROTOCOL_VIOLATION`, even when negotiated; §3.28 "Credit"); the worker reserves and consumes in one step at the credit check, after every other check; a full table is `DECLINED_OVERLOAD` before `Accepted`, before any execution or staging; a repeated `Dispatch` of a live execution is the dedupe answer, never `DECLINED_OVERLOAD`; an unused explicit grant on the same key and terms is adopted. §3.14: `Selecting → Dispatched` on `ReserveInline`, and an inline `Dispatch`'s `DECLINED_OVERLOAD` before `Accepted` takes the single alternate. INV-RPC-09 wording names the inline form; §7 round trips before the first GET byte: 2 with inline reserve. The load-report freshness condition of option (b) applies once C3 load reports exist (§3.21); the SEAM-21 review of the credit terms is owed. Additive: a peer without bit 12 keeps explicit `ReserveCredits` then `Dispatch` |
 <!-- nv-stx:seam-changelog end -->

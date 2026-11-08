@@ -111,6 +111,7 @@ fn cfg(mode: Mode, objects: u64, limit: Option<u64>, concurrency: usize) -> Conf
         window: Duration::from_secs(1),
         content: Content::Random,
         populate_readback: true,
+        range_tail: None,
     }
 }
 
@@ -526,6 +527,35 @@ fn timed_windows_discard_the_warm_up_and_split_by_completion_time() {
         "warm-up {} ops, first completion {first} ms",
         r.warmup_ops
     );
+}
+
+/// S6.9 `--range-tail`: each GET asks for the object's last bytes, gets a 206 of exactly those and is credited their
+/// length; a flipped byte in a tail is never credited (DENY), and a tail on a PUT or longer than the object is a usage
+/// error before any request.
+#[test]
+fn a_range_tail_get_is_checked_and_credited_by_its_own_length() {
+    let b = bed(Faults::default());
+    let mut c = cfg(Mode::Get, 4, Some(8), 2);
+    c.range_tail = Some(4_096);
+    let r =
+        b.rt.block_on(driver::run(b.target.clone(), c.clone()))
+            .unwrap();
+    assert_eq!(r.total.credited_objects, 8, "{:?}", r.total);
+    assert_eq!(r.total.credited_bytes, 8 * 4_096);
+    let b = bed(Faults {
+        flip_get: Some(3),
+        ..Faults::default()
+    });
+    let r =
+        b.rt.block_on(driver::run(b.target.clone(), c.clone()))
+            .unwrap();
+    assert_eq!(r.total.credited_objects, 7, "{:?}", r.total);
+    assert_eq!(r.total.refused.get("digest-mismatch"), Some(&1));
+    for (mode, tail) in [(Mode::Put, 4_096), (Mode::Get, SIZE + 1), (Mode::Get, 0)] {
+        let mut bad = cfg(mode, 4, Some(8), 2);
+        bad.range_tail = Some(tail);
+        assert!(b.rt.block_on(driver::run(b.target.clone(), bad)).is_err());
+    }
 }
 
 /// RDMA R4 ruling (c): `populate_readback: false` (`--no-populate-readback`) credits a population on its PUT answers

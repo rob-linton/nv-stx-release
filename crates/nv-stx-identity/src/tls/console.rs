@@ -277,21 +277,32 @@ pub fn console_channel_client_config(
     Ok(cfg)
 }
 
-/// Whether a console may serve its stored interim `console.api` leaf `der` again instead of issuing a new one (nv-stx3's
-/// SEAM-23 ruling on #1131: the console keeps its leaf on disk and reuses it while it is valid, so the card's
-/// whole-certificate pin survives a console restart). `true` only when the leaf verifies to itself as the pinned anchor
-/// with the checks of [`ConsolePinVerifier`] (ECDSA P-256/P-384, serverAuth), is valid at `now_s` and still at
-/// `now_s + margin_s`, and is valid for every name in `sans`. Anything else, bytes that are no certificate included,
-/// is `false`, never an error: the caller then issues a new leaf. The caller still checks the leaf is its stored key's.
+/// Whether a console may serve its stored interim self-signed `console.api` leaf `der` again (nv-stx3's SEAM-23 ruling
+/// on #1131): [`console_chain_reusable`] with `der` as its own anchor.
 pub fn console_leaf_reusable(
     der: &[u8],
     sans: &[crate::cert::MgmtSan],
     now_s: u64,
     margin_s: u64,
 ) -> bool {
-    let der = CertificateDer::from(der);
+    console_chain_reusable(der, der, sans, now_s, margin_s)
+}
+
+/// Whether a console may serve its stored `console.api` leaf `leaf` under `anchor` again instead of issuing a new one
+/// (nv-stx3's SEAM-23 rulings on #1131 and of 8 November 2026). `true` only when the leaf verifies to `anchor` alone
+/// with the checks of [`ConsolePinVerifier`] (ECDSA P-256/P-384, serverAuth), is valid at `now_s` and still at
+/// `now_s + margin_s`, and is valid for every name in `sans`. Anything else, bytes that are no certificate included, is
+/// `false`, never an error: the caller then issues a new leaf. The caller still checks the leaf is its stored key's.
+pub fn console_chain_reusable(
+    leaf: &[u8],
+    anchor: &[u8],
+    sans: &[crate::cert::MgmtSan],
+    now_s: u64,
+    margin_s: u64,
+) -> bool {
+    let (der, anchor_der) = (CertificateDer::from(leaf), CertificateDer::from(anchor));
     let (Ok(anchor), Ok(leaf)) = (
-        webpki::anchor_from_trusted_cert(&der),
+        webpki::anchor_from_trusted_cert(&anchor_der),
         webpki::EndEntityCert::try_from(&der),
     ) else {
         return false;
