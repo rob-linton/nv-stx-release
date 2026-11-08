@@ -1,7 +1,8 @@
 //! The `SoftwareIntegrationDescriptor` (SEAM-26 §3.11) and its validation (CT-NVP-14; WP-M0-04 task 7).
 //!
 //! The descriptor is a file inside an adapter's signed package (`manifest.integration`, SEAM-16 §3.4.2): JSON, at most
-//! [`DESCRIPTOR_MAX`] bytes, `deny_unknown_fields` everywhere outside `extensions`.
+//! [`DESCRIPTOR_MAX`] bytes, `deny_unknown_fields` everywhere outside `extensions`. The only way in is
+//! [`SoftwareIntegrationDescriptor::admit`], which runs the bound, the parse and every check here.
 //!
 //! This slice types the fields §3.11 defines (schema tag, `required_features`, `integration`, `nvi_area`, `families`,
 //! `product`, `artifact`, `availability`, `api`, `platforms`, `placement`, `deployment`, `privileges`,
@@ -175,10 +176,13 @@ pub enum PlatformMode {
 }
 
 /// Standalone and DPF support are separate dimensions (§3.11).
+///
+/// Every variant is a struct variant, `Standalone {}` included: serde drops the unknown fields of a unit variant in an
+/// internally tagged enum even under `deny_unknown_fields`, so a unit variant would let an untyped sub-tree through.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum PlatformDeployment {
-    Standalone,
+    Standalone {},
     Dpf { version: String },
 }
 
@@ -230,14 +234,16 @@ pub enum DeploymentProfile {
 }
 
 /// A privilege the adapter needs (§3.11 `privileges[]`).
+///
+/// Struct variants only, for the reason on [`PlatformDeployment`]: `{"kind":"net_admin","credentials":[..]}` is refused.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Privilege {
     DeviceAccess { selector: String },
-    HostMemoryDma,
-    NetAdmin,
+    HostMemoryDma {},
+    NetAdmin {},
     KubernetesApi { scope: String },
-    BmcSession,
+    BmcSession {},
     RootHelper { verb: String },
 }
 
@@ -290,9 +296,11 @@ pub struct SecurityDecl {
     pub privileged_observer: bool,
 }
 
-/// A descriptor (§3.11), in its JSON form.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// An admitted descriptor (§3.11). The only way to obtain one is [`SoftwareIntegrationDescriptor::admit`]: it is not
+/// `Deserialize` (the JSON form is the private `Wire` below) and `#[non_exhaustive]` stops another crate building one
+/// from a struct literal, so no caller holds a descriptor that skipped the size bound, the field rules or the ceiling.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
 pub struct SoftwareIntegrationDescriptor {
     /// [`DESCRIPTOR_SCHEMA`].
     pub schema: String,
@@ -311,33 +319,64 @@ pub struct SoftwareIntegrationDescriptor {
     pub placement: Placement,
     pub deployment: DeploymentProfile,
     /// Untyped by SEAM-26: absent or empty only.
-    #[serde(default)]
     pub dependencies: Vec<Value>,
     pub privileges: Vec<Privilege>,
     pub owned_resources: Vec<OwnershipRequirement>,
     /// Untyped by SEAM-26 (§3.16 `SupportedOperation`): bounded opaque JSON, recorded; nothing dispatches from it.
-    #[serde(default)]
     pub operations: Vec<Value>,
     /// Untyped by SEAM-26: absent or empty only.
-    #[serde(default)]
     pub known_incompatibilities: Vec<Value>,
     /// Untyped by SEAM-26 (`MeasuredBudget`): a bounded opaque object, recorded.
     pub budget: Value,
     /// Untyped by SEAM-26 (`CoverageDecl`): a bounded opaque object, recorded.
     pub coverage: Value,
     /// Untyped by SEAM-26: absent or empty only.
-    #[serde(default)]
     pub credentials: Vec<Value>,
     pub security: SecurityDecl,
     /// Untyped by SEAM-26: absent or empty only.
-    #[serde(default)]
     pub tenant_projection: Vec<Value>,
     /// Untyped by SEAM-26 (`EvidenceRef`): bounded opaque JSON, recorded.
-    #[serde(default)]
     pub evidence: Vec<Value>,
     /// Untyped by SEAM-26 (`ManifestExtension`): absent or empty only.
-    #[serde(default)]
     pub extensions: BTreeMap<String, Value>,
+}
+
+/// The descriptor's JSON form, private to this module: serde's remote derive deserializes straight into
+/// [`SoftwareIntegrationDescriptor`] without giving it a public `Deserialize`.
+#[derive(Deserialize)]
+#[serde(remote = "SoftwareIntegrationDescriptor", deny_unknown_fields)]
+struct Wire {
+    schema: String,
+    required_features: Vec<String>,
+    integration: String,
+    nvi_area: u8,
+    families: Vec<String>,
+    product: VendorProduct,
+    artifact: VendorArtifact,
+    availability: Availability,
+    api: VendorApi,
+    platforms: Vec<PlatformSupport>,
+    placement: Placement,
+    deployment: DeploymentProfile,
+    #[serde(default)]
+    dependencies: Vec<Value>,
+    privileges: Vec<Privilege>,
+    owned_resources: Vec<OwnershipRequirement>,
+    #[serde(default)]
+    operations: Vec<Value>,
+    #[serde(default)]
+    known_incompatibilities: Vec<Value>,
+    budget: Value,
+    coverage: Value,
+    #[serde(default)]
+    credentials: Vec<Value>,
+    security: SecurityDecl,
+    #[serde(default)]
+    tenant_projection: Vec<Value>,
+    #[serde(default)]
+    evidence: Vec<Value>,
+    #[serde(default)]
+    extensions: BTreeMap<String, Value>,
 }
 
 /// Who is installing: the privilege ceiling admission applies (§3.11 admission step 4).
@@ -445,26 +484,28 @@ fn unique<'a>(
 }
 
 impl SoftwareIntegrationDescriptor {
-    /// Parses a descriptor (strict: an unknown or missing field is refused) and checks it ([`Self::check`]).
+    /// Admits a descriptor, the one entry point: the size bound before parsing, the strict parse (an unknown or missing
+    /// field is refused), the §3.11 field rules and the installation's privilege ceiling (admission step 4), in that
+    /// order.
     ///
     /// # Errors
     /// [`DescriptorError::TooLarge`] before parsing, [`DescriptorError::Syntax`] for anything that is not the shape,
-    /// else the first [`Self::check`] refusal.
-    pub fn from_json(bytes: &[u8]) -> Result<Self, DescriptorError> {
+    /// else the first field-rule or ceiling refusal.
+    pub fn admit(bytes: &[u8], ceiling: InstallationCeiling) -> Result<Self, DescriptorError> {
         if bytes.len() > DESCRIPTOR_MAX {
             return Err(DescriptorError::TooLarge(bytes.len()));
         }
-        let d: Self =
-            serde_json::from_slice(bytes).map_err(|e| DescriptorError::Syntax(e.to_string()))?;
+        let syntax = |e: serde_json::Error| DescriptorError::Syntax(e.to_string());
+        let mut de = serde_json::Deserializer::from_slice(bytes);
+        let d = Wire::deserialize(&mut de).map_err(syntax)?;
+        de.end().map_err(syntax)?;
         d.check()?;
+        d.check_ceiling(ceiling)?;
         Ok(d)
     }
 
     /// The §3.11 field rules (CT-NVP-14), independent of who installs.
-    ///
-    /// # Errors
-    /// The first rule the descriptor breaks.
-    pub fn check(&self) -> Result<(), DescriptorError> {
+    fn check(&self) -> Result<(), DescriptorError> {
         if self.schema != DESCRIPTOR_SCHEMA {
             return Err(DescriptorError::Invalid("schema"));
         }
@@ -552,7 +593,8 @@ impl SoftwareIntegrationDescriptor {
                 }
                 Privilege::KubernetesApi { scope } => text(scope, NAME_MAX, "privileges.scope")?,
                 Privilege::RootHelper { verb } => text(verb, NAME_MAX, "privileges.verb")?,
-                Privilege::HostMemoryDma | Privilege::NetAdmin | Privilege::BmcSession => {}
+                Privilege::HostMemoryDma {} | Privilege::NetAdmin {} | Privilege::BmcSession {} => {
+                }
             }
         }
         if self.owned_resources.len() > LIST_MAX {
@@ -595,10 +637,7 @@ impl SoftwareIntegrationDescriptor {
     }
 
     /// Admission step 4 (§3.11): the privileges, families and ownership requests within the installation's ceiling.
-    ///
-    /// # Errors
-    /// [`DescriptorError::Ceiling`] for the first request above it.
-    pub fn check_ceiling(&self, ceiling: InstallationCeiling) -> Result<(), DescriptorError> {
+    fn check_ceiling(&self, ceiling: InstallationCeiling) -> Result<(), DescriptorError> {
         match ceiling {
             // SEAM-26 INV-NVP-41: a bucket plugin never gets host-memory DMA, nor any hardware privilege, platform
             // family or ownership (INV-NVP-39)
@@ -621,12 +660,12 @@ impl SoftwareIntegrationDescriptor {
                         Privilege::KubernetesApi { .. } => {
                             return Err(DescriptorError::Ceiling("privileges.kubernetes_api"));
                         }
-                        Privilege::BmcSession => {
+                        Privilege::BmcSession {} => {
                             return Err(DescriptorError::Ceiling("privileges.bmc_session"));
                         }
                         Privilege::DeviceAccess { .. }
-                        | Privilege::HostMemoryDma
-                        | Privilege::NetAdmin
+                        | Privilege::HostMemoryDma {}
+                        | Privilege::NetAdmin {}
                         | Privilege::RootHelper { .. } => {}
                     }
                 }

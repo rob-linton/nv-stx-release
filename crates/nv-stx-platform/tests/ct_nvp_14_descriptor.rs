@@ -40,9 +40,8 @@ fn merge(target: &mut Value, patch: &Value) {
 
 fn verdict(doc: &Value, ceiling: InstallationCeiling) -> String {
     let bytes = serde_json::to_vec(doc).unwrap();
-    let r = SoftwareIntegrationDescriptor::from_json(&bytes).and_then(|d| d.check_ceiling(ceiling));
-    match r {
-        Ok(()) => "ok".to_owned(),
+    match SoftwareIntegrationDescriptor::admit(&bytes, ceiling) {
+        Ok(_) => "ok".to_owned(),
         Err(DescriptorError::Syntax(_)) => "syntax".to_owned(),
         Err(DescriptorError::TooLarge(_)) => "too_large".to_owned(),
         Err(DescriptorError::Invalid(w)) => format!("invalid:{w}"),
@@ -105,6 +104,41 @@ fn ct_nvp_14_each_untyped_sub_tree_has_a_refusal_case() {
     }
 }
 
+/// `admit` is the only way to a descriptor: the type has no `Deserialize` (so no caller can parse past the size bound,
+/// the field rules or the ceiling) while its parts keep theirs (the positive control, so the probe can tell).
+#[test]
+fn ct_nvp_14_descriptor_reachable_only_through_admit() {
+    use std::marker::PhantomData;
+    // autoref specialization: `Yes` applies only when `T: DeserializeOwned`, else method lookup falls through to `No`
+    struct Probe<T>(PhantomData<T>);
+    trait Yes {
+        fn deserializable(&self) -> bool {
+            true
+        }
+    }
+    impl<T: serde::de::DeserializeOwned> Yes for Probe<T> {}
+    trait No {
+        fn deserializable(&self) -> bool {
+            false
+        }
+    }
+    impl<T> No for &Probe<T> {}
+
+    assert!(
+        !(&Probe::<SoftwareIntegrationDescriptor>(PhantomData)).deserializable(),
+        "the descriptor must not be Deserialize"
+    );
+    #[expect(
+        clippy::needless_borrow,
+        reason = "the control must use the probe's own autoref form, or it would not test the probe"
+    )]
+    let control = (&Probe::<nv_stx_platform::descriptor::Privilege>(PhantomData)).deserializable();
+    assert!(
+        control,
+        "probe control: a part of the descriptor is Deserialize"
+    );
+}
+
 /// The list bound is 32 (§3.11): 32 platform entries and 32 privileges pass, 33 are refused.
 #[test]
 fn ct_nvp_14_list_bounds() {
@@ -135,19 +169,27 @@ fn ct_nvp_14_list_bounds() {
 #[test]
 fn ct_nvp_14_size_bounds() {
     let base = fixture("valid-observe-only.json");
+    let sys = InstallationCeiling::System;
     let mut bytes = serde_json::to_vec(&base).unwrap();
-    assert!(SoftwareIntegrationDescriptor::from_json(&bytes).is_ok());
+    assert!(SoftwareIntegrationDescriptor::admit(&bytes, sys).is_ok());
     // JSON allows trailing whitespace: the same descriptor, padded to one byte over the bound
     bytes.resize(DESCRIPTOR_MAX + 1, b' ');
     assert_eq!(
-        SoftwareIntegrationDescriptor::from_json(&bytes),
+        SoftwareIntegrationDescriptor::admit(&bytes, sys),
         Err(DescriptorError::TooLarge(DESCRIPTOR_MAX + 1))
     );
     bytes.truncate(DESCRIPTOR_MAX);
     assert!(
-        SoftwareIntegrationDescriptor::from_json(&bytes).is_ok(),
+        SoftwareIntegrationDescriptor::admit(&bytes, sys).is_ok(),
         "exactly at the bound"
     );
+    // trailing non-whitespace after the object is not a descriptor
+    bytes.truncate(DESCRIPTOR_MAX - 1);
+    bytes.push(b'x');
+    assert!(matches!(
+        SoftwareIntegrationDescriptor::admit(&bytes, sys),
+        Err(DescriptorError::Syntax(_))
+    ));
 
     let mut doc = base.clone();
     doc["coverage"] = json!({ "note": "x".repeat(OPAQUE_MAX) });

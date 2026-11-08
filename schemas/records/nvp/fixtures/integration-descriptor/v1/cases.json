@@ -40,6 +40,10 @@
     { "name": "ownership request on a bucket plugin", "ceiling": "bucket_plugin", "patch": { "families": [], "owned_resources": [ { "kind": "writable-disk", "selector_pattern": "blk/*", "rights": "use" } ] }, "expect": "ceiling:owned_resources" },
     { "name": "kubernetes_api needs a credential reference, which cannot be typed yet", "ceiling": "system", "patch": { "privileges": [ { "kind": "kubernetes_api", "scope": "kube-system" } ] }, "expect": "ceiling:privileges.kubernetes_api" },
     { "name": "bmc_session needs a credential reference, which cannot be typed yet", "ceiling": "system", "patch": { "privileges": [ { "kind": "bmc_session" } ] }, "expect": "ceiling:privileges.bmc_session" },
-    { "name": "privilege kind outside the set", "ceiling": "system", "patch": { "privileges": [ { "kind": "shell" } ] }, "expect": "syntax" }
+    { "name": "privilege kind outside the set", "ceiling": "system", "patch": { "privileges": [ { "kind": "shell" } ] }, "expect": "syntax" },
+    { "name": "net_admin alone is admitted", "ceiling": "system", "patch": { "privileges": [ { "kind": "net_admin" } ] }, "expect": "ok" },
+    { "name": "credentials smuggled inside a field-less privilege (net_admin)", "ceiling": "system", "patch": { "privileges": [ { "kind": "net_admin", "credentials": [ { "name": "bmc", "bound_destination": "x" } ] } ] }, "expect": "syntax" },
+    { "name": "unknown field inside host_memory_dma", "ceiling": "system", "patch": { "privileges": [ { "kind": "host_memory_dma", "scope": "all" } ] }, "expect": "syntax" },
+    { "name": "tenant_projection smuggled inside a standalone platform deployment", "ceiling": "system", "patch": { "platforms": [ { "bf_generation": "bf3", "sku": "s", "mode": "dpu", "bsp": "b", "kernel": "k", "firmware": "f", "doca": "d", "deployment": { "kind": "standalone", "tenant_projection": [ "status" ] }, "status": "unknown" } ] }, "expect": "syntax" }
   ]
 }
