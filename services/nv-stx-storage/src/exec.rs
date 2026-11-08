@@ -91,6 +91,9 @@ pub(crate) mod index_feed;
 // WP-D2-04 task 2 slice 1: the job coordinator's Job 0x82 / JobQueueIndex 0x83 steps, driven by the committed feed
 #[cfg(feature = "bed-config-source")]
 pub(crate) mod jobs;
+// WP-D1-07 task 3 (2b): a bucket's put.admit plan from its stored PluginBinding records, replacing the list for it
+#[cfg(feature = "bed-config-source")]
+pub(crate) mod binding_gate;
 // bucket ops PR2b: admission of a CreateBucket Dispatch (SEAM-08 TargetIdentity::Bucket, SEAM-14 kind 13)
 pub(crate) mod bucket;
 // D9-4 PILOT (fleet goal 1): the exec server the acceptor drives, over the bed's authority and its one open pool
