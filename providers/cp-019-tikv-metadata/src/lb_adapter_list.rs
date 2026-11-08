@@ -61,8 +61,10 @@ fn token_invalid() -> NvStxError {
     error(md::MD_TOKEN_INVALID)
 }
 
-/// What a kind-1 token of this request is bound to: the hashed principal and query.
+/// What a kind-1 token of this request is bound to: the hashed principal and query, and (S4.6 slice 3b) the list
+/// kind, `ListObjectsV2` for a head page and `ListVersions` for a versions page.
 struct Binding {
+    kind: ListSubKind,
     principal_hash: [u8; 32],
     query_fingerprint: [u8; 32],
 }
@@ -122,6 +124,7 @@ where
         };
         let range = scan.range(&req.prefix)?;
         let binding = Binding {
+            kind,
             principal_hash: sha256(req.ctx.principal.as_bytes()),
             query_fingerprint: sha256(&list::list_fingerprint_input(
                 kind,
@@ -134,7 +137,7 @@ where
         // the snapshot, after the context check
         let from = match (&req.continuation, req.versions) {
             (Some(t), _) => {
-                let p = self.open_list_token(&scope, &req, t, now, &binding, kind)?;
+                let p = self.open_list_token(&scope, &req, t, now, &binding)?;
                 Some(scan.resume_start(&p.resume, p.resume_flags)?)
             }
             (None, _) if req.start_after.is_empty() => Some(range.start.clone()),
@@ -164,7 +167,7 @@ where
         })?;
         let next_continuation = match page.resume {
             Some((resume, flags)) => {
-                Some(self.seal_list_token(&scope, &req, now, resume, flags, &binding, kind)?)
+                Some(self.seal_list_token(&scope, &req, now, resume, flags, &binding)?)
             }
             None => None,
         };
@@ -262,7 +265,6 @@ where
         token: &[u8],
         now: u64,
         binding: &Binding,
-        kind: ListSubKind,
     ) -> Result<ContinuationPayload, NvStxError> {
         let expect = Expect {
             kind: TokenKind::ListContinuation,
@@ -279,7 +281,7 @@ where
         md_token::check_payload(
             &p,
             &Expected {
-                sub_kind: Some(kind),
+                sub_kind: Some(binding.kind),
                 principal_hash: binding.principal_hash,
                 query_fingerprint: binding.query_fingerprint,
             },
@@ -298,12 +300,11 @@ where
         resume: Vec<u8>,
         resume_flags: ResumeFlags,
         binding: &Binding,
-        kind: ListSubKind,
     ) -> Result<Vec<u8>, NvStxError> {
         let payload = md_token::encode_payload(
             md_token::TokenKind::ListContinuation,
             &ContinuationPayload {
-                sub_kind: Some(kind),
+                sub_kind: Some(binding.kind),
                 principal_hash: binding.principal_hash,
                 query_fingerprint: binding.query_fingerprint,
                 resume,
