@@ -1204,6 +1204,11 @@ const VIEW_GENERATORS: [(&str, &str, &str); 5] = [
         crate::net_registry::OUT_DIR,
         crate::net_registry::SOURCE,
     ),
+    (
+        crate::metrics_registry::NAME,
+        crate::metrics_registry::OUT_DIR,
+        crate::metrics_registry::SOURCE,
+    ),
 ];
 
 /// Runs every `VIEW_GENERATORS` entry whose source exists on a view, one hand-written branch per generator
@@ -1260,6 +1265,22 @@ fn generate_on(view: &View, errs: &mut Vec<String>) -> Vec<(String, String)> {
             Ok(o) => outputs.extend(o),
             Err(e) => errs.push(format!(
                 "INV-WS-63: net-registry on the stamped view: {e:#}"
+            )),
+        }
+    }
+    // metrics-registry also reads the histogram sets; a view without them is an error of this branch
+    if let Some(src) = view.read_opt(crate::metrics_registry::SOURCE) {
+        let r = match view.read_opt(crate::metrics_registry::BUCKETS) {
+            Some(buckets) => crate::metrics_registry::generate_from(&src, &buckets),
+            None => Err(anyhow::anyhow!(
+                "{} is absent",
+                crate::metrics_registry::BUCKETS
+            )),
+        };
+        match r {
+            Ok(o) => outputs.extend(o),
+            Err(e) => errs.push(format!(
+                "INV-WS-63: metrics-registry on the stamped view: {e:#}"
             )),
         }
     }

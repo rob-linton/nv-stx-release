@@ -14,9 +14,11 @@ pub mod trace;
 pub use trace::{TraceContext, TraceFlags, TraceScope, W3cTraceparent};
 
 pub mod audit;
+pub mod export;
 mod generated;
 pub mod live;
 pub mod log;
+pub mod metric;
 pub mod sampling;
 pub mod stage;
 
