@@ -130,6 +130,9 @@ pub struct ResourceOwnershipRecord {
     pub state: OwnershipState,
     pub owner: OwnerId,
     pub delegations: Vec<Delegation>,
+    /// §3.5 row 11: `false` blocks every production qualification claim that depends on the resource (a host-exported
+    /// NVMe-oF development disk, §3.28). Never assumed: a record the registry creates on assignment starts `false`.
+    pub qualification_eligible: bool,
 }
 
 /// What an actor wants to do (§3.8; the generic subset).
@@ -232,6 +235,24 @@ impl Registry {
         self.records.is_empty()
     }
 
+    /// The resources among `depends_on` that block a production qualification claim (§3.5 row 11, CT-NVP-42): each
+    /// one whose record says `qualification_eligible = false`, and each one with no record at all (fail closed: an
+    /// unrecorded resource is never assumed eligible). Empty means nothing here blocks the claim.
+    pub fn production_blockers<'a>(
+        &self,
+        depends_on: impl IntoIterator<Item = (PlatformResourceKind, &'a ResourceId)>,
+    ) -> Vec<(PlatformResourceKind, ResourceId)> {
+        depends_on
+            .into_iter()
+            .filter(|(kind, resource)| {
+                !self
+                    .get(*kind, resource)
+                    .is_some_and(|r| r.qualification_eligible)
+            })
+            .map(|(kind, resource)| (kind, resource.clone()))
+            .collect()
+    }
+
     /// A read-only copy of every record and the registry generation they belong to (the management view, SEAM-26
     /// §3.26). The records are sorted by the kind's wire name ([`PlatformResourceKind::name`]) as a byte string, then
     /// by the resource as a byte string: the order comes from the wire text, never from the enum's declaration order.
@@ -292,6 +313,7 @@ impl Registry {
                         state: OwnershipState::Assigned,
                         owner,
                         delegations: Vec::new(),
+                        qualification_eligible: false,
                     },
                 );
                 true
@@ -693,6 +715,7 @@ pub fn m0_baseline() -> Vec<ResourceOwnershipRecord> {
                     rights: DelegatedRights::Observe,
                     active: true,
                 }],
+                qualification_eligible: true,
             }]
         })
         .unwrap_or_default()
