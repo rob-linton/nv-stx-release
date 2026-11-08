@@ -2,7 +2,7 @@
 //! /v1/system/registered-devices/{device_id}/desired-state` (SEAM-23 §3.15.2 and §11, `console:devices.admin`;
 //! ADMIN §1.3 L64 "desired state is revision-checked"; OD-CON-10 default: the node-authority items only).
 //!
-//! - **View.** `{device_id, revision, source, core?, staged, installations, node_config?}`; `If-Match` takes
+//! - **View.** `{node_id, revision, source, core?, staged, installations, node_config?}`; `If-Match` takes
 //!   `"r<revision>"`.
 //!   A device never `PUT` answers revision 0 and no items. `source` is `manual` (a job's write, `Job(dj)`, is a later
 //!   slice).
@@ -62,7 +62,7 @@ struct DesiredPut {
 /// The view.
 #[derive(Debug, Serialize)]
 struct DesiredView<'a> {
-    device_id: &'a str,
+    node_id: &'a str,
     revision: u64,
     source: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -79,7 +79,7 @@ fn view(d: &RegisteredDevice) -> Answer {
     json(
         200,
         &DesiredView {
-            device_id: &d.node_id,
+            node_id: &d.node_id,
             revision: s.revision,
             source: "manual",
             core: s.core.as_deref(),

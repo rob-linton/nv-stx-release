@@ -142,7 +142,7 @@ fn a_desired_state_put_needs_an_admin_and_the_revision_and_is_recorded_with_it()
             let v = val(&body);
             assert_eq!(
                 (
-                    v["device_id"].clone(),
+                    v["node_id"].clone(),
                     v["revision"].clone(),
                     v["staged"].clone(),
                     v["installations"].clone()
