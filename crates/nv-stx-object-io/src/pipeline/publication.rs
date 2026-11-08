@@ -1510,7 +1510,12 @@ async fn publish_metered_paced<Md: MetadataAuthority, P: Pacer>(
     };
     let mut retries = 0u32;
     loop {
-        let mut txn = md.begin(&scope, TxnOptions::publication(deadline)).await?;
+        // D37 K3a, SEAM-05 OD-IO-05 resolution (XO, 8 November 2026): optimistic. Every guard key and written key is
+        // conflict-checked at prewrite (INV-IO-06); a conflict comes back as MD_CONFLICT and takes this loop's bounded
+        // retry with every guard re-evaluated (INV-IO-52)
+        let mut txn = md
+            .begin(&scope, TxnOptions::publication(deadline).optimistic())
+            .await?;
         match attempt(&mut txn, req, &head_key, &version_key, &manifest, metering).await {
             Ok((set, evidence, superseded, audit)) => {
                 // D37 K1: the publication's marker is grouped under its object

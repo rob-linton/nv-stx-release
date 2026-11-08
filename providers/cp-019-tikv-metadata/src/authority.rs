@@ -1,7 +1,11 @@
 //! D36 WP-D0-14 S2-min-a: CP-019's `MetadataAuthority`, the SEAM-03 §3.7a subset over the pinned TiKV client.
 //!
 //! - `begin` checks `TxnOptions` (INV-MD-08) and the scope's deadline, then opens a pessimistic TiKV transaction
-//!   (SEAM-05 OD-IO-05).
+//!   (SEAM-05 OD-IO-05), or an optimistic one when `TxnOptions::mode` asks for it (D37 K3a: a PutObject publication
+//!   and the audit sealer). In the optimistic model a locking read is a read at the start timestamp whose key joins
+//!   the prewrite conflict check (the client's `lock_keys`, no request), and `apply` reads no written key whose
+//!   start-timestamp value a read already returned; a later commit to any of those keys fails the commit as
+//!   `MD_CONFLICT`, so every revision check still sees the value the commit replaces.
 //! - Keys come only from `RecordKey::encode` under the scope (INV-MD-02, -06). Every value is decoded with
 //!   `decode_value`, which verifies the CRC and that the value's owner stamp equals the key header (INV-MD-03, -05),
 //!   before any field is used. An ObjectHead body must carry `head_revision` equal to the header's revision (§3.6.11
@@ -49,8 +53,8 @@ use nv_stx_metadata::authority::FAMILY_OBJECT_HEAD;
 use nv_stx_metadata::authority::{
     AuditBatchKey, CommitOutcome, Guard, GuardedTxn, HeadCondition, MAX_OUTBOX_READ, MarkerPut,
     MdError, MetadataAuthority, MetadataScope, NamespaceFenceKey, ObjectHeadKey, ObjectSelector,
-    ObjectVersionKey, OutboxEventKey, Record, RecordKey, TxnOptions, VersionRecordView, Versioned,
-    WriterLockKey, ambiguous_commit, audit_batch_range, check_outbox_run, conflict,
+    ObjectVersionKey, OutboxEventKey, Record, RecordKey, TxnMode, TxnOptions, VersionRecordView,
+    Versioned, WriterLockKey, ambiguous_commit, audit_batch_range, check_outbox_run, conflict,
     outbox_after_range,
 };
 use nv_stx_metadata::error::MdCodecError;
@@ -1306,7 +1310,14 @@ impl TikvAuthority {
     }
 
     fn txn_options(one_pc: bool) -> TransactionOptions {
-        // SEAM-05 OD-IO-05: pessimistic; a dropped transaction is logged, never a panic in the storage process.
+        Self::txn_options_in(one_pc, TxnMode::Pessimistic)
+    }
+
+    fn txn_options_in(one_pc: bool, mode: TxnMode) -> TransactionOptions {
+        // SEAM-05 OD-IO-05: pessimistic by default; a dropped transaction is logged, never a panic in the storage process.
+        // D37 K3a (OD-IO-05 resolution, XO 8 November 2026): a caller that asks for `TxnMode::Optimistic` (a PutObject
+        // publication, the audit sealer) gets TiKV's optimistic model: no lock request before commit; every read-for-
+        // update key and every written key is conflict-checked at prewrite (MD_CONFLICT, the kernel's bounded retry).
         // D37 (XO GO, 7 November 2026): one-phase commit. A write set that one prewrite request carries whole (one
         // region, one batch) commits in that prewrite: no commit TSO, no commit RPC, one raft write instead of two.
         // Any other write set is sent with 1PC off on every shard (the client's per-shard gate) and commits in 2PC.
@@ -1318,9 +1329,12 @@ impl TikvAuthority {
         // over the vendored client's gate (256 keys, 4 KiB of keys) or a region that falls back commits in 2PC; an
         // unknown prewrite outcome is undetermined (INV-MD-60, reconciled by CommitId), and a reader resolves an
         // expired async-commit lock through its secondaries (vendored patch 0006)
-        let o = TransactionOptions::new_pessimistic()
-            .drop_check(CheckLevel::Warn)
-            .use_async_commit();
+        let o = match mode {
+            TxnMode::Pessimistic => TransactionOptions::new_pessimistic(),
+            TxnMode::Optimistic => TransactionOptions::new_optimistic(),
+        }
+        .drop_check(CheckLevel::Warn)
+        .use_async_commit();
         if one_pc { o.try_one_pc() } else { o }
     }
 }
@@ -1336,6 +1350,14 @@ pub struct TikvTxn<'a> {
     /// held key cannot change under the transaction, so a later locking read of it, and `apply`'s check of its
     /// revision, are answered from here with no request.
     locked: std::collections::HashMap<Vec<u8>, Option<Vec<u8>>>,
+    /// D37 K3a: TiKV's optimistic model (`TxnMode::Optimistic`). A "lock" is then a conflict check at prewrite (the
+    /// client's `lock_keys`), never a request.
+    optimistic: bool,
+    /// D37 K3a, optimistic only: every plain read's value at the start timestamp. `apply` checks the revision of a key
+    /// it writes against this value with no request: a written key is conflict-checked at prewrite, so a write
+    /// committed to it after the start timestamp fails the commit (MD_CONFLICT). Never used for a key `apply` only
+    /// guards (a NoWriterLock key), which is still conflict-checked through `lock_batch`.
+    seen: std::collections::HashMap<Vec<u8>, Option<Vec<u8>>>,
     /// The authority's one-phase-commit gate, told when TiKV declines one.
     one_pc: &'a OnePcGate,
     /// D37 instrumentation: where this transaction's wall time went, logged once at commit.
@@ -1419,7 +1441,9 @@ impl Phases {
         }
     }
 
-    fn log(&self, muts: usize, commit_us: u64, ok: bool) {
+    fn log(&self, muts: usize, locked: usize, fams: &str, commit_us: u64, ok: bool) {
+        // K3 E2 (nv-stx5's note: a 3-mutation transaction and a pessimistic rollback per PUT, not yet attributed):
+        // `fams` lists the family tags of the write set's keys (numbers only, SEAM-03 INV-MD-41: no key, name or value)
         tracing::debug!(
             target: "cp019.phase",
             begin_us = self.begin_us,
@@ -1430,10 +1454,44 @@ impl Phases {
             apply_us = self.apply_us,
             commit_us,
             muts,
+            locked,
+            fams,
             ok,
             "cp-019: transaction phases"
         );
     }
+
+    /// K3 E2: a transaction that ended in `rollback` (or an abort), with how many keys it held locked and the family
+    /// tags of those keys (numbers only, SEAM-03 INV-MD-41).
+    fn log_rollback(&self, locked: usize, fams: &str, why: &'static str) {
+        tracing::debug!(
+            target: "cp019.phase",
+            begin_us = self.begin_us,
+            lock_n = self.lock_n,
+            read_n = self.read_n,
+            locked,
+            fams,
+            why,
+            "cp-019: transaction rolled back"
+        );
+    }
+}
+
+/// K3 E2: the distinct family tags of `keys` as `"10,11,2b"` (lower-case hex, ascending): numbers only (SEAM-03
+/// INV-MD-41).
+fn family_tags<'k>(keys: impl Iterator<Item = &'k [u8]>) -> String {
+    let mut seen = [false; 256];
+    for k in keys {
+        if let Ok((h, _)) = read_header(k) {
+            seen[usize::from(h.family)] = true;
+        }
+    }
+    seen.iter()
+        .enumerate()
+        .filter(|(_, s)| **s)
+        .map(|(f, _)| format!("{f:02x}"))
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 impl MetadataAuthority for TikvAuthority {
@@ -1459,7 +1517,7 @@ impl MetadataAuthority for TikvAuthority {
         let active = self.gc_enter()?;
         let txn = self
             .client
-            .begin_with_options(Self::txn_options(self.one_pc.allows()))
+            .begin_with_options(Self::txn_options_in(self.one_pc.allows(), opts.mode))
             .await
             .map_err(|e| map_client_error(&e, None))?;
         if let Some(a) = &active {
@@ -1471,6 +1529,8 @@ impl MetadataAuthority for TikvAuthority {
             buf: WriteBuffer::new(&opts),
             absent: Vec::new(),
             locked: std::collections::HashMap::new(),
+            optimistic: opts.mode == TxnMode::Optimistic,
+            seen: std::collections::HashMap::new(),
             one_pc: &self.one_pc,
             phases: Phases {
                 begin_us: us_since(t),
@@ -1597,6 +1657,9 @@ impl TikvTxn<'_> {
         self.phases.note(lock, t);
         if lock {
             self.locked.insert(key.clone(), got.clone());
+        } else if self.optimistic {
+            // D37 K3a: the start-timestamp value, for `apply`'s revision check of a key this transaction writes
+            self.seen.insert(key.clone(), got.clone());
         }
         got.map(|bytes| decode::<R>(&self.scope, &key, &bytes))
             .transpose()
@@ -1657,6 +1720,38 @@ impl TikvTxn<'_> {
         MdError,
     > {
         let fresh = self.ahead_keys(keys)?;
+        if self.optimistic {
+            // D37 K3a: one read at the start timestamp of the fenced keys and the lock-ahead keys together (the
+            // transaction's own `batch_get`, the view `get_fenced` reads: SEAM-06 INV-LK-04 unchanged), then the
+            // lock-ahead keys enter the prewrite conflict check (the client's `lock_keys`: buffered, no request)
+            let mut all = read;
+            for k in &fresh {
+                if !all.contains(k) {
+                    all.push(k.clone());
+                }
+            }
+            let t = Instant::now();
+            let got: std::collections::HashMap<Vec<u8>, Vec<u8>> = self
+                .txn
+                .batch_get(all)
+                .await
+                .map_err(|e| map_client_error(&e, None))?
+                .map(|tikv_client::KvPair(k, v)| (Vec::<u8>::from(k), v))
+                .collect();
+            self.phases.note(false, t);
+            let locked = self
+                .txn
+                .lock_keys(fresh.clone())
+                .await
+                .map_err(|e| map_client_error(&e, None));
+            if locked.is_ok() {
+                for k in fresh {
+                    let v = got.get(&k).cloned();
+                    self.locked.insert(k, v);
+                }
+            }
+            return Ok((got, locked));
+        }
         // D37 cut 5a: the fenced read goes on a snapshot of its own at this transaction's start timestamp, the same
         // view `get_fenced`'s transactional read has (SEAM-06 INV-LK-04 unchanged), concurrently with the lock
         // request: one round trip instead of two. The snapshot is read-only and takes no lock
@@ -1806,13 +1901,24 @@ impl TikvTxn<'_> {
         };
         // D37: a key already held (an earlier locking read or `lock_ahead`) is not locked again, here or in the
         // client's `batch_mutate` (vendored patch 0003), so a write set read up front costs no lock request at commit
+        // D37 K3a: in the optimistic model a written key whose start-timestamp value a plain read already returned needs
+        // no read here: prewrite conflict-checks every written key against later commits, so that value is the one the
+        // revision check must see. A key `apply` only guards (NoWriterLock) is still read and checked by `lock_batch`
+        let written: std::collections::HashSet<&[u8]> =
+            muts.iter().map(|m| m.key.as_slice()).collect();
+        let known = |k: &Vec<u8>| -> bool {
+            self.locked.contains_key(k)
+                || (self.optimistic && written.contains(k.as_slice()) && self.seen.contains_key(k))
+        };
         let fresh: Vec<Vec<u8>> = keys
             .iter()
-            .filter(|k| !self.locked.contains_key(*k) && !inserts.contains(*k))
+            .filter(|k| !known(k) && !inserts.contains(*k))
             .cloned()
             .collect();
+        drop(written);
         self.lock_batch(fresh).await?;
-        if self.locked.is_empty() && !inserts.is_empty() {
+        if !self.optimistic && self.locked.is_empty() && !inserts.is_empty() {
+            // (an optimistic transaction's insert needs no primary lock: the client buffers it as a plain Insert)
             // patch 0004: an unlocked Insert needs a locked primary key; a transaction that locked nothing locks its
             // inserts as before
             let all: Vec<Vec<u8>> = inserts.drain().collect();
@@ -1823,6 +1929,14 @@ impl TikvTxn<'_> {
             .filter_map(|k| {
                 self.locked
                     .get(k)
+                    // D37 K3a: a written key's start-timestamp value (above: conflict-checked at prewrite)
+                    .or_else(|| {
+                        if self.optimistic {
+                            self.seen.get(k)
+                        } else {
+                            None
+                        }
+                    })
                     .and_then(Option::as_deref)
                     .map(|v| (k.as_slice(), v))
             })
@@ -1911,6 +2025,11 @@ impl TikvTxn<'_> {
 
     async fn abort(mut self, e: MdError) -> MdError {
         // the original error wins; a failed rollback leaves locks to their TTL, which the drop check logs
+        self.phases.log_rollback(
+            self.locked.len(),
+            &family_tags(self.locked.keys().map(Vec::as_slice)),
+            "abort",
+        );
         let _ = self.txn.rollback().await;
         e
     }
@@ -1962,6 +2081,11 @@ impl GuardedTxn for TikvTxn<'_> {
             // D37: held now, so `apply` checks these keys without locking them again
             for key in &keys {
                 self.locked.insert(key.clone(), found.get(key).cloned());
+            }
+        } else if self.optimistic {
+            // D37 K3a: start-timestamp values, as `read` keeps them
+            for key in &keys {
+                self.seen.insert(key.clone(), found.get(key).cloned());
             }
         }
         keys.iter()
@@ -2177,6 +2301,7 @@ impl GuardedTxn for TikvTxn<'_> {
             Err(e) => return Err(self.abort(e).await),
         }
         let muts = self.buf.muts.len();
+        let fams = family_tags(self.buf.muts.iter().map(|m| m.key.as_slice()));
         let t = Instant::now();
         if let Err(e) = self.apply().await {
             return Err(self.abort(e).await);
@@ -2184,7 +2309,8 @@ impl GuardedTxn for TikvTxn<'_> {
         self.phases.apply_us = us_since(t);
         let t = Instant::now();
         let r = self.txn.commit().await;
-        self.phases.log(muts, us_since(t), r.is_ok());
+        self.phases
+            .log(muts, self.locked.len(), &fams, us_since(t), r.is_ok());
         if matches!(r, Err(tikv_client::Error::OnePcFailure)) {
             // TiKV answered the one-request prewrite but did not commit it (one_pc_commit_ts 0): a definite non-commit
             // that leaves prewrite locks. They are rolled back here, and the caller retries the whole transaction as
@@ -2227,6 +2353,11 @@ impl GuardedTxn for TikvTxn<'_> {
     }
 
     async fn rollback(mut self) -> Result<(), MdError> {
+        self.phases.log_rollback(
+            self.locked.len(),
+            &family_tags(self.locked.keys().map(Vec::as_slice)),
+            "rollback",
+        );
         self.txn
             .rollback()
             .await

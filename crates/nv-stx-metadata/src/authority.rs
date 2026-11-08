@@ -70,7 +70,8 @@ pub const STRIPE_SCOPE_BUCKET: u8 = 0x02;
 pub const STRIPE_SCOPE_PRINCIPAL: u8 = 0x03;
 
 /// §3.7 `TxnMode`: which TiKV transaction model a builder uses.
-// SEAM-05 OD-IO-05: publication uses pessimistic locks on the head and policy-generation keys
+// SEAM-05 OD-IO-05: pessimistic by default; a PutObject publication and the audit sealer are optimistic
+// (`TxnOptions::optimistic`, D37 K3a)
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TxnMode {
     Optimistic,
@@ -2024,6 +2025,19 @@ impl TxnOptions {
             max_write_bytes: MAX_WRITE_BYTES,
             deadline,
         }
+    }
+
+    /// The same transaction in TiKV's optimistic model (D37 K3a). SEAM-05 OD-IO-05 resolution (XO, 8 November 2026,
+    /// under the operator's small-PUT parity directive): a PutObject publication takes no pessimistic lock. Every key
+    /// it reads to decide (the head, the guard keys) and every key it writes is conflict-checked at prewrite against
+    /// writes committed after its start timestamp, which is INV-IO-06's conflict-detecting guard; a conflict is
+    /// `MD_CONFLICT`, retried by the kernel at most `PUBLISH_CONFLICT_RETRIES` times with every guard re-evaluated
+    /// (INV-IO-52). Concurrent writers of one key then conflict instead of waiting. The pessimistic model stays the
+    /// default for every other caller.
+    #[must_use]
+    pub fn optimistic(mut self) -> Self {
+        self.mode = TxnMode::Optimistic;
+        self
     }
 
     /// The §3.23 bounds: a transaction never asks for more than 256 mutations or 1 MiB.

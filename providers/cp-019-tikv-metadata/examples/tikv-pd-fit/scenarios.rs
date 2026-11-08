@@ -1960,6 +1960,463 @@ async fn s20_insert_race(
     )
 }
 
+/// S31's S3 condition, evaluated on the head read for update as the kernel's G3 does (object-io `publication`).
+#[derive(Clone, Copy)]
+enum Cond {
+    /// An unconditional PUT.
+    Any,
+    /// `If-None-Match: *`: no head, or a head with no current version.
+    Absent,
+    /// `If-Match` naming the current version: the head's current generation is this one.
+    Current(InternalGenerationId),
+}
+
+/// What [`stage_cond`] left: a transaction ready to commit, or the refusal it rolled back.
+enum Staged31<'a> {
+    Ready(Box<<TikvAuthority as MetadataAuthority>::Txn<'a>>),
+    /// The S3 condition does not hold on the head this attempt read (the kernel's 412).
+    Precondition,
+    /// The version at this generation already exists (the kernel's `IO_GENERATION_EXISTS`).
+    GenerationExists,
+}
+
+/// One PutObject publication attempt as the kernel stages it, in TiKV's optimistic model when `optimistic` (D37 K3a):
+/// the head read for update, `cond` checked on it, the version read (it must be absent) and written expected absent,
+/// the head written at the next revision. Not committed.
+#[allow(clippy::too_many_arguments)]
+async fn stage_cond<'a>(
+    auth: &'a TikvAuthority,
+    s: &MetadataScope,
+    bucket: BucketId,
+    k: &str,
+    g: &InternalGenerationId,
+    commit: &[u8; 16],
+    cond: Cond,
+    optimistic: bool,
+) -> Result<Staged31<'a>, MdError> {
+    let opts = if optimistic {
+        TxnOptions::publication(s.deadline()).optimistic()
+    } else {
+        TxnOptions::publication(s.deadline())
+    };
+    let mut t = auth.begin(s, opts).await?;
+    let ok = || key(k).map_err(|_| md_malformed());
+    let staged = async {
+        let hk = ObjectHeadKey { bucket, key: ok()? };
+        let vk = ObjectVersionKey {
+            bucket,
+            key: ok()?,
+            generation: *g,
+        };
+        let cur: Option<Versioned<ObjectHead>> = t.get_for_update(&hk).await?;
+        let holds = match cond {
+            Cond::Any => true,
+            Cond::Absent => cur.as_ref().is_none_or(|h| h.record.current.is_empty()),
+            Cond::Current(x) => cur
+                .as_ref()
+                .is_some_and(|h| h.record.current.as_slice() == x.as_bytes()),
+        };
+        if !holds {
+            return Ok(Some(false));
+        }
+        let existing: Option<Versioned<ObjectVersion>> = t.get(&vk).await?;
+        if existing.is_some() {
+            return Ok(Some(true));
+        }
+        let base = cur.as_ref().map(|h| h.revision);
+        let seq = cur.as_ref().map_or(1, |h| h.record.last_version_seq + 1);
+        t.put_if_revision(&vk, &version(g, seq, commit), None)?;
+        t.put_if_revision(&hk, &head(g, seq, base.map_or(1, |r| r + 1), commit), base)?;
+        Ok(None)
+    }
+    .await;
+    match staged {
+        Ok(None) => Ok(Staged31::Ready(Box::new(t))),
+        Ok(Some(gen_exists)) => {
+            let _ = t.rollback().await;
+            Ok(if gen_exists {
+                Staged31::GenerationExists
+            } else {
+                Staged31::Precondition
+            })
+        }
+        Err(e) => {
+            let _ = t.rollback().await;
+            Err(e)
+        }
+    }
+}
+
+fn ready<'a>(
+    r: Result<Staged31<'a>, MdError>,
+    step: &str,
+) -> Result<<TikvAuthority as MetadataAuthority>::Txn<'a>, String> {
+    match r {
+        Ok(Staged31::Ready(t)) => Ok(*t),
+        Ok(Staged31::Precondition) => Err(format!("{step}: refused by its condition")),
+        Ok(Staged31::GenerationExists) => Err(format!("{step}: the generation exists")),
+        Err(e) => Err(format!("{step}: {:?}", e.code())),
+    }
+}
+
+/// Exactly one of two concurrent commits committed and the other is `MD_CONFLICT`; returns which one won (0 or 1).
+fn one_winner(r: Vec<Result<CommitOutcome, MdError>>, step: &str) -> Result<usize, String> {
+    let ok: Vec<usize> = r
+        .iter()
+        .enumerate()
+        .filter(|(_, x)| x.is_ok())
+        .map(|(i, _)| i)
+        .collect();
+    let [w] = ok.as_slice() else {
+        return Err(format!(
+            "{step}: {} commits of 2 (want exactly one)",
+            ok.len()
+        ));
+    };
+    for (i, x) in r.into_iter().enumerate() {
+        if i != *w {
+            conflicted(x, &format!("{step}: the loser"))?;
+        }
+    }
+    Ok(*w)
+}
+
+/// S31 (D37 K3a; SEAM-05 OD-IO-05 resolution, the XO's conditions of 8 November 2026): a PutObject publication in
+/// TiKV's optimistic model keeps every S3 rule under concurrent PUTs of one key. Each pair below is staged by two
+/// optimistic transactions before either commits (both read the same head), then committed concurrently.
+/// - DENY `If-None-Match: *`: exactly one commits, the other is `MD_CONFLICT`; its retry reads the winner's head and
+///   is refused by its condition; the key resolves to the winner.
+/// - DENY `If-Match` naming the current version: exactly one commits; the loser's retry is refused (the current
+///   version moved); the key resolves to the winner.
+/// - DENY a generation that names a committed version: two attempts at one generation race, one commits, the loser's
+///   retry finds the version and is refused (`IO_GENERATION_EXISTS` in the kernel).
+/// - ALLOW version order: two unconditional PUTs race, one is `MD_CONFLICT`, its retry commits; the head's revision
+///   and `last_version_seq` each advanced by exactly 2 and the key resolves to the retry (the later commit).
+/// - ALLOW: optimistic publications of distinct keys commit concurrently; an optimistic publication racing a
+///   pessimistic one on one key leaves exactly one committed.
+/// - DENY a key the publication only guards: an optimistic publication staged with `Guard::NoWriterLock` and its
+///   lock-ahead (the kernel's order) is `MD_CONFLICT` when a writer-lock record commits after its start timestamp,
+///   and nothing resolves; ALLOW: with the record removed, the same staging commits.
+async fn s31_optimistic_publication(
+    auth: &TikvAuthority,
+    raw: &TransactionClient,
+    s: &MetadataScope,
+    bucket: BucketId,
+) -> Result<(), String> {
+    let pair = |tag: u8| -> Result<(InternalGenerationId, [u8; 16]), String> {
+        Ok((generation(tag)?, run_bytes(tag.wrapping_add(0x40))?))
+    };
+    // DENY If-None-Match
+    let k = "s31-inm";
+    let ((g1, c1), (g2, c2)) = (pair(0x31)?, pair(0x32)?);
+    let t1 = ready(
+        stage_cond(auth, s, bucket, k, &g1, &c1, Cond::Absent, true).await,
+        "inm 1",
+    )?;
+    let t2 = ready(
+        stage_cond(auth, s, bucket, k, &g2, &c2, Cond::Absent, true).await,
+        "inm 2",
+    )?;
+    let w = one_winner(
+        commit_all(vec![
+            (t1, marker_s(&c1, bucket, k, &g1)?),
+            (t2, marker_s(&c2, bucket, k, &g2)?),
+        ])
+        .await,
+        "If-None-Match race",
+    )?;
+    let (gw, (gl, cl)) = if w == 0 {
+        (g1, (g2, run_bytes(0x33)?))
+    } else {
+        (g2, (g1, run_bytes(0x33)?))
+    };
+    match stage_cond(auth, s, bucket, k, &gl, &cl, Cond::Absent, true).await {
+        Ok(Staged31::Precondition) => {}
+        Ok(Staged31::Ready(t)) => {
+            let _ = (*t).rollback().await;
+            return Err("If-None-Match retry: staged over the winner".into());
+        }
+        Ok(Staged31::GenerationExists) => {
+            return Err("If-None-Match retry: generation exists".into());
+        }
+        Err(e) => return Err(format!("If-None-Match retry: {:?}", e.code())),
+    }
+    same(resolve(auth, s, bucket, k).await?, &gw, "inm resolve")?;
+    // DENY If-Match (the current version is gw)
+    let ((g3, c3), (g4, c4)) = (pair(0x34)?, pair(0x35)?);
+    let t3 = ready(
+        stage_cond(auth, s, bucket, k, &g3, &c3, Cond::Current(gw), true).await,
+        "if-match 1",
+    )?;
+    let t4 = ready(
+        stage_cond(auth, s, bucket, k, &g4, &c4, Cond::Current(gw), true).await,
+        "if-match 2",
+    )?;
+    let w = one_winner(
+        commit_all(vec![
+            (t3, marker_s(&c3, bucket, k, &g3)?),
+            (t4, marker_s(&c4, bucket, k, &g4)?),
+        ])
+        .await,
+        "If-Match race",
+    )?;
+    let (gw2, gl2) = if w == 0 { (g3, g4) } else { (g4, g3) };
+    match stage_cond(
+        auth,
+        s,
+        bucket,
+        k,
+        &gl2,
+        &run_bytes(0x36)?,
+        Cond::Current(gw),
+        true,
+    )
+    .await
+    {
+        Ok(Staged31::Precondition) => {}
+        Ok(Staged31::Ready(t)) => {
+            let _ = (*t).rollback().await;
+            return Err("If-Match retry: staged over a moved version".into());
+        }
+        other => {
+            return Err(format!(
+                "If-Match retry: {:?}",
+                other.map(|_| ()).map_err(|e| e.code())
+            ));
+        }
+    }
+    same(resolve(auth, s, bucket, k).await?, &gw2, "if-match resolve")?;
+    // DENY a generation that names a committed version
+    let kg = "s31-gen";
+    let g5 = generation(0x37)?;
+    let (c5, c6) = (run_bytes(0x77)?, run_bytes(0x78)?);
+    let t5 = ready(
+        stage_cond(auth, s, bucket, kg, &g5, &c5, Cond::Any, true).await,
+        "generation 1",
+    )?;
+    let t6 = ready(
+        stage_cond(auth, s, bucket, kg, &g5, &c6, Cond::Any, true).await,
+        "generation 2",
+    )?;
+    one_winner(
+        commit_all(vec![
+            (t5, marker_s(&c5, bucket, kg, &g5)?),
+            (t6, marker_s(&c6, bucket, kg, &g5)?),
+        ])
+        .await,
+        "generation race",
+    )?;
+    match stage_cond(auth, s, bucket, kg, &g5, &run_bytes(0x79)?, Cond::Any, true).await {
+        Ok(Staged31::GenerationExists) => {}
+        Ok(Staged31::Ready(t)) => {
+            let _ = (*t).rollback().await;
+            return Err("generation retry: staged a committed generation again".into());
+        }
+        other => {
+            return Err(format!(
+                "generation retry: {:?}",
+                other.map(|_| ()).map_err(|e| e.code())
+            ));
+        }
+    }
+    same(
+        resolve(auth, s, bucket, kg).await?,
+        &g5,
+        "generation resolve",
+    )?;
+    // ALLOW version order: unconditional PUTs race, the loser retries and commits after the winner
+    let ko = "s31-order";
+    let (g7, c7) = pair(0x38)?;
+    step_ok(
+        ready(
+            stage_cond(auth, s, bucket, ko, &g7, &c7, Cond::Any, true).await,
+            "order base",
+        )?
+        .commit(Some(marker_s(&c7, bucket, ko, &g7)?))
+        .await,
+        "order base commit",
+    )?;
+    let before = head_state(auth, s, bucket, ko).await?;
+    let ((g8, c8), (g9, c9)) = (pair(0x39)?, pair(0x3A)?);
+    let t8 = ready(
+        stage_cond(auth, s, bucket, ko, &g8, &c8, Cond::Any, true).await,
+        "order 1",
+    )?;
+    let t9 = ready(
+        stage_cond(auth, s, bucket, ko, &g9, &c9, Cond::Any, true).await,
+        "order 2",
+    )?;
+    let w = one_winner(
+        commit_all(vec![
+            (t8, marker_s(&c8, bucket, ko, &g8)?),
+            (t9, marker_s(&c9, bucket, ko, &g9)?),
+        ])
+        .await,
+        "unconditional race",
+    )?;
+    let gl = if w == 0 { g9 } else { g8 };
+    let cr = run_bytes(0x3B)?;
+    step_ok(
+        ready(
+            stage_cond(auth, s, bucket, ko, &gl, &cr, Cond::Any, true).await,
+            "order retry",
+        )?
+        .commit(Some(marker_s(&cr, bucket, ko, &gl)?))
+        .await,
+        "order retry commit",
+    )?;
+    let after = head_state(auth, s, bucket, ko).await?;
+    if after.0 != before.0 + 2 || after.1 != before.1 + 2 {
+        return Err(format!(
+            "version order: head (revision, last_version_seq) {before:?} -> {after:?}, want both +2"
+        ));
+    }
+    same(resolve(auth, s, bucket, ko).await?, &gl, "order resolve")?;
+    // ALLOW distinct keys concurrently
+    let ((ga, ca), (gb, cb)) = (pair(0x3C)?, pair(0x3D)?);
+    let ta = ready(
+        stage_cond(auth, s, bucket, "s31-a", &ga, &ca, Cond::Absent, true).await,
+        "distinct a",
+    )?;
+    let tb = ready(
+        stage_cond(auth, s, bucket, "s31-b", &gb, &cb, Cond::Absent, true).await,
+        "distinct b",
+    )?;
+    for (i, r) in commit_all(vec![
+        (ta, marker_s(&ca, bucket, "s31-a", &ga)?),
+        (tb, marker_s(&cb, bucket, "s31-b", &gb)?),
+    ])
+    .await
+    .into_iter()
+    .enumerate()
+    {
+        step_ok(r, &format!("distinct commit {i}"))?;
+    }
+    same(
+        resolve(auth, s, bucket, "s31-a").await?,
+        &ga,
+        "s31-a resolve",
+    )?;
+    same(
+        resolve(auth, s, bucket, "s31-b").await?,
+        &gb,
+        "s31-b resolve",
+    )?;
+    // an optimistic publication racing a pessimistic one on one key: exactly one commits
+    let km = "s31-mixed";
+    let ((gp, cp), (gq, cq)) = (pair(0x3E)?, pair(0x3F)?);
+    let tp = ready(
+        stage_cond(auth, s, bucket, km, &gp, &cp, Cond::Absent, false).await,
+        "mixed pessimistic",
+    )?;
+    let tq = ready(
+        stage_cond(auth, s, bucket, km, &gq, &cq, Cond::Absent, true).await,
+        "mixed optimistic",
+    )?;
+    let w = one_winner(
+        commit_all(vec![
+            (tp, marker_s(&cp, bucket, km, &gp)?),
+            (tq, marker_s(&cq, bucket, km, &gq)?),
+        ])
+        .await,
+        "mixed race",
+    )?;
+    same(
+        resolve(auth, s, bucket, km).await?,
+        if w == 0 { &gp } else { &gq },
+        "mixed resolve",
+    )?;
+    // DENY then ALLOW on a key the publication only guards (the writer-lock key: conflict-checked, never written)
+    let kw = "s31-guarded";
+    let lk = WriterLockKey {
+        bucket,
+        key: key(kw)?,
+    }
+    .encode(s)
+    .map_err(|e| format!("lock key: {:?}", e.code()))?;
+    let (gw3, cw3) = pair(0x50)?;
+    let t = stage_guarded_optimistic(auth, s, bucket, kw, &gw3, &cw3)
+        .await
+        .map_err(|e| format!("guarded stage: {:?}", e.code()))?;
+    raw_write(raw, lk.clone(), Some(vec![0x4D, 0x44])).await?;
+    conflicted(
+        t.commit(Some(marker_s(&cw3, bucket, kw, &gw3)?)).await,
+        "a writer-lock record committed after the start timestamp",
+    )?;
+    unresolved(auth, s, bucket, kw).await?;
+    raw_write(raw, lk, None).await?;
+    let cw4 = run_bytes(0x51)?;
+    let t = stage_guarded_optimistic(auth, s, bucket, kw, &gw3, &cw4)
+        .await
+        .map_err(|e| format!("guarded restage: {:?}", e.code()))?;
+    step_ok(
+        t.commit(Some(marker_s(&cw4, bucket, kw, &gw3)?)).await,
+        "the guarded publication after the record is removed",
+    )?;
+    same(resolve(auth, s, bucket, kw).await?, &gw3, "guarded resolve")
+}
+
+/// The kernel's publication order in the optimistic model: `Guard::NoWriterLock`, one `lock_ahead` of the head and
+/// version, the head read for update, the version written expected absent and the head at the next revision. Not
+/// committed.
+async fn stage_guarded_optimistic<'a>(
+    auth: &'a TikvAuthority,
+    s: &MetadataScope,
+    bucket: BucketId,
+    k: &str,
+    g: &InternalGenerationId,
+    commit: &[u8; 16],
+) -> Result<<TikvAuthority as MetadataAuthority>::Txn<'a>, MdError> {
+    let mut t = auth
+        .begin(s, TxnOptions::publication(s.deadline()).optimistic())
+        .await?;
+    let ok = || key(k).map_err(|_| md_malformed());
+    let staged = async {
+        t.guard(Guard::NoWriterLock { bucket, key: ok()? }).await?;
+        let hk = ObjectHeadKey { bucket, key: ok()? };
+        let vk = ObjectVersionKey {
+            bucket,
+            key: ok()?,
+            generation: *g,
+        };
+        t.lock_ahead(&[&hk, &vk]).await?;
+        let cur: Option<Versioned<ObjectHead>> = t.get_for_update(&hk).await?;
+        let base = cur.as_ref().map(|h| h.revision);
+        let seq = cur.as_ref().map_or(1, |h| h.record.last_version_seq + 1);
+        t.put_if_revision(&vk, &version(g, seq, commit), None)?;
+        t.put_if_revision(&hk, &head(g, seq, base.map_or(1, |r| r + 1), commit), base)
+    }
+    .await;
+    if let Err(e) = staged {
+        let _ = t.rollback().await;
+        return Err(e);
+    }
+    Ok(t)
+}
+
+/// The head's `(record_revision, last_version_seq)` under `s` (a read-only transaction, rolled back).
+async fn head_state(
+    auth: &TikvAuthority,
+    s: &MetadataScope,
+    bucket: BucketId,
+    k: &str,
+) -> Result<(u64, u64), String> {
+    let mut t = auth
+        .begin(s, TxnOptions::publication(s.deadline()))
+        .await
+        .map_err(|e| format!("begin: {:?}", e.code()))?;
+    let hk = ObjectHeadKey {
+        bucket,
+        key: key(k)?,
+    };
+    let got: Result<Option<Versioned<ObjectHead>>, MdError> = t.get(&hk).await;
+    let _ = t.rollback().await;
+    let h = got
+        .map_err(|e| format!("head get: {:?}", e.code()))?
+        .ok_or_else(|| format!("{k}: no head"))?;
+    Ok((h.revision, h.record.last_version_seq))
+}
+
 /// Reconcile's abandon of `commit` (object-io `reconcile`): begin, read the marker without a lock (it must be absent),
 /// and return the transaction, to be committed later with an `Abandoned` marker.
 async fn abandon_begin<'a>(
@@ -2696,6 +3153,10 @@ pub(crate) async fn run(
     out.push((
         "s29_grouped_publication",
         s29_grouped_publication(auth, raw, &a, bucket).await,
+    ));
+    out.push((
+        "s31_optimistic_publication",
+        s31_optimistic_publication(auth, raw, &a, bucket).await,
     ));
     // S17-S18 need the servers' own counters; a run without the probe lists them as not run (the writer's job)
     if let Some(p) = probe {

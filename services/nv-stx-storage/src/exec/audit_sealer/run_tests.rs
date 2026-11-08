@@ -191,9 +191,23 @@ pub(crate) struct Mem {
 }
 
 impl Mem {
-    /// A publication's committed outbox event (its commit is the PUT's, not this test's).
+    /// A publication's committed outbox event (its commit is the PUT's, not this test's), with the partition head the
+    /// same commit advances (`next_order` = order + 1, naming the event; SEAM-03 §3.12, as `emit_all` writes it).
     fn publish(&self, p: u16, order: u64) {
         let (k, e) = event(p, order);
+        let head = OutboxPartitionHead {
+            next_order: order + 1,
+            last_event_id: e.id.clone(),
+        };
+        let key = OutboxPartitionHeadKey { partition: p }
+            .encode(&scope(&ctx()))
+            .unwrap();
+        let mut body = Vec::new();
+        head.encode_body(&mut body).unwrap();
+        let mut rows = self.rows.lock().unwrap();
+        let rev = rows.get(&key).map_or(1, |(r, _)| r + 1);
+        rows.insert(key, (rev, body));
+        drop(rows);
         self.outbox.lock().unwrap().insert((p, order), (k, e));
     }
     pub(crate) fn counts(&self) -> (usize, usize, usize) {
@@ -479,4 +493,47 @@ fn a_publish_that_may_have_committed_queues_its_namespace_and_one_that_did_not_q
     let run = block_on(sealer.run_once(&mem));
     assert_eq!((run.batches, run.failed), (0, 0));
     assert_eq!(mem.counts(), (0, 0, 0));
+}
+
+/// D37 K3a (E2): one transaction per seal and none that finds nothing (nv-stx2's histogram, 8 November 2026: at 64 KiB
+/// c1 a locked read and rollback per sealed partition, 0.74 per PUT). DENY a second pass: a batch that reached the
+/// partition head ends the partition's seal (begins 1, commits 1, rollbacks 0). DENY a write: a partition noted again
+/// with nothing new is read, ends with nothing written and the cursor and chain unchanged.
+#[test]
+fn a_seal_that_reaches_the_head_takes_one_transaction_and_an_idle_partition_writes_nothing() {
+    let (mem, c) = (Mem::default(), ctx());
+    let sealer = primed(&mem, &c);
+    mem.publish(P, 1);
+    mem.publish(P, 2);
+    sealer.committed(&c, bucket(), P);
+    let run = block_on(sealer.run_once(&mem));
+    assert_eq!((run.batches, run.events, run.failed), (1, 2, 0));
+    assert_eq!(
+        mem.counts(),
+        (1, 1, 0),
+        "no second pass after a complete seal"
+    );
+    let before = (chain(&mem, &c, P), mem.rows.lock().unwrap().len());
+    // noted again (a PUT whose event this tick already sealed), nothing new
+    sealer.committed(&c, bucket(), P);
+    let run = block_on(sealer.run_once(&mem));
+    assert_eq!((run.batches, run.failed), (0, 0));
+    assert_eq!(mem.counts(), (1, 0, 1), "read, nothing written, ended");
+    assert_eq!((chain(&mem, &c, P), mem.rows.lock().unwrap().len()), before);
+}
+
+/// D37 K3a (E2), ALLOW: a batch that stops short of the head (it closed at 256 events) seals the rest in the same
+/// tick, in a second transaction.
+#[test]
+fn a_full_batch_short_of_the_head_seals_the_rest_in_the_same_tick() {
+    let (mem, c) = (Mem::default(), ctx());
+    let sealer = primed(&mem, &c);
+    for order in 1..=260 {
+        mem.publish(P, order);
+    }
+    sealer.committed(&c, bucket(), P);
+    let run = block_on(sealer.run_once(&mem));
+    assert_eq!((run.batches, run.events, run.failed), (2, 260, 0));
+    assert_eq!(mem.counts(), (2, 2, 0));
+    assert_eq!(chain(&mem, &c, P).0, 260);
 }

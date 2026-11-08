@@ -1,8 +1,11 @@
 //! WP-D0-11 (e) slice 2c-2: the bed's T1 audit sealer (SEAM-18 §3.8). After a PUT publication commits, the PUT arm
 //! hands its namespace and outbox partition here ([`AuditSealer::committed`]); nothing is read or written for it in
 //! the commit. Every [`SEAL_TICK`] a background thread ([`AuditSealer::run_once`]) seals each queued partition in one
-//! pessimistic metadata transaction:
-//! 1. the consumer row `audit-sealer` (OutboxConsumer `0x72`) is locked: one sealer per partition at a time;
+//! optimistic metadata transaction (D37 K3a):
+//! 1. the consumer row `audit-sealer` (OutboxConsumer `0x72`) and the partition's OutboxPartitionHead `0x71` are read
+//!    at the start timestamp, with no lock; a partition whose head is at or below the cursor has nothing to seal and
+//!    the transaction ends with nothing written. The cursor is written with its revision expected, so two sealers of
+//!    a partition conflict at prewrite (one per partition at a time, as the lock gave before);
 //! 2. the partition's outbox events after its `acked_order` are read (at most 256, SEAM-03 `outbox_after`) and the
 //!    newest AuditBatch `0x90` (`last_audit_batch`) gives the chain's previous digest, `batch_seq` and `audit_seq`;
 //! 3. the batch is sealed over the `audit.required` events' bytes ([`plan`], `nv_stx_telemetry::audit::batch::seal`)
@@ -34,11 +37,13 @@ use nv_stx_identity::keystore::{Pkcs8KeyStore, ServiceKeyStore};
 use nv_stx_kernel::ids::{self, Storage};
 use nv_stx_metadata::authority::{
     AuditBatchKey, GuardedTxn, MAX_OUTBOX_READ, MarkerPut, MetadataAuthority, MetadataScope,
-    OutboxConsumerKey, OutboxEventKey, TxnOptions, commit_placed,
+    OutboxConsumerKey, OutboxEventKey, OutboxPartitionHeadKey, TxnOptions, commit_placed,
 };
 use nv_stx_metadata::outbox::EventClass;
 use nv_stx_metadata::records::audit_batch::{AuditBatchBody, MAX_AUDIT_BATCH_BODY};
-use nv_stx_metadata::records::outbox::{OutboxConsumer, OutboxEvent, event_type};
+use nv_stx_metadata::records::outbox::{
+    OutboxConsumer, OutboxEvent, OutboxPartitionHead, event_type,
+};
 use nv_stx_metadata::records::publication::{MarkerOutcome, PublicationMarker};
 use nv_stx_telemetry::audit::batch::{
     AuditBatch, MAX_BATCH_EVENTS, OutboxRange, ROLE_STORAGE, SealHeader, SealedBy, SourceRange,
@@ -289,8 +294,9 @@ pub(crate) fn scan_from(acked: u64, hint: Option<(u64, u64)>) -> u64 {
 
 /// What one seal transaction did.
 enum Sealed {
-    /// A batch of this many events committed.
-    Batch(usize),
+    /// A batch of this many events committed; `true` when it stopped short of the partition head its transaction read
+    /// (a full batch), so the partition is sealed again at once.
+    Batch(usize, bool),
     /// Nothing to seal.
     Nothing,
     /// Paused at the skip cap: the hint `(acked, to)` to read on from.
@@ -502,11 +508,17 @@ impl AuditSealer {
                         Deadline::after(Instant::now(), STEP_DEADLINE),
                     );
                     match self.seal_partition(md, &scope, ns, bucket, p, hint).await {
-                        Ok(Sealed::Batch(n)) => {
+                        Ok(Sealed::Batch(n, more)) => {
                             run.batches = run.batches.saturating_add(1);
                             run.events = run.events.saturating_add(n);
                             hint = None;
                             self.set_skip(ns, p, None);
+                            // D37 K3a (E2): sealed up to the head this seal read, so no second pass (a seal that
+                            // finds nothing). An event committed since was noted by its PUT after this tick took the
+                            // dirty set, so the next tick seals it
+                            if !more {
+                                break;
+                            }
                         }
                         Ok(Sealed::Nothing) => break,
                         Ok(Sealed::Paused(acked, to)) => {
@@ -557,11 +569,16 @@ impl AuditSealer {
         partition: u16,
         hint: Option<(u64, u64)>,
     ) -> Result<Sealed, NvStxError> {
+        // D37 K3a (E2, XO 8 November 2026): optimistic, so an idle partition costs no lock and no rollback request
+        // (queue_seal's pre-check below), and a seal's cursor row is conflict-checked at prewrite instead of locked
         let mut t = md
-            .begin(scope, TxnOptions::publication(scope.deadline()))
+            .begin(
+                scope,
+                TxnOptions::publication(scope.deadline()).optimistic(),
+            )
             .await?;
         match self.queue_seal(&mut t, ns, partition, hint).await {
-            Ok(Queued::Batch(batch_seq, n)) => {
+            Ok(Queued::Batch(batch_seq, n, more)) => {
                 // SEAM-20 INV-ERR-13: a writing commit carries its reconcile identity
                 let marker = PublicationMarker {
                     commit_id: mint_bytes::<CommitKind>()?.to_vec(),
@@ -583,7 +600,7 @@ impl AuditSealer {
                     signed = self.signer.is_some(),
                     "audit sealer: batch sealed"
                 );
-                Ok(Sealed::Batch(n))
+                Ok(Sealed::Batch(n, more))
             }
             Ok(Queued::Nothing) => {
                 let _ = t.rollback().await;
@@ -612,8 +629,21 @@ impl AuditSealer {
             consumer_id: CONSUMER.into(),
             partition,
         };
-        // SEAM-03 INV-MD-16: the cursor row is locked first, so two sealers of a partition serialise on it
-        let cursor = t.get_for_update::<OutboxConsumer>(&ck).await?;
+        // D37 K3a (E2; nv-stx2's per-transaction histogram, 8 November 2026: at 64 KiB c1 an idle partition's locked read
+        // and rollback were 0.74 requests per PUT): plain reads at the start timestamp, no lock and no write. The
+        // partition has nothing to seal when its head's last order is at or below the cursor; the transaction then
+        // ends with nothing buffered, and the client's optimistic rollback sends nothing
+        let cursor = t.get::<OutboxConsumer>(&ck).await?;
+        let last = t
+            .get::<OutboxPartitionHead>(&OutboxPartitionHeadKey { partition })
+            .await?
+            .map_or(0, |h| h.record.next_order.saturating_sub(1));
+        if last <= cursor.as_ref().map_or(0, |c| c.record.acked_order) {
+            return Ok(Queued::Nothing);
+        }
+        // SEAM-03 INV-MD-16: the cursor row is written below with its revision expected (`put_if_revision`), so two
+        // sealers of a partition conflict at prewrite (the optimistic model checks every written key against commits
+        // after the start timestamp); the loser's tick seals again
         let (acked, revision, fence) = cursor.as_ref().map_or((0, None, 1), |c| {
             (
                 c.record.acked_order,
@@ -700,14 +730,15 @@ impl AuditSealer {
             },
             revision,
         )?;
-        Ok(Queued::Batch(batch_seq, n))
+        Ok(Queued::Batch(batch_seq, n, last_order < last))
     }
 }
 
 /// What [`AuditSealer::queue_seal`] queued in its transaction.
 enum Queued {
-    /// A batch `(batch_seq, events)`, written but not committed.
-    Batch(u64, usize),
+    /// A batch `(batch_seq, events, more)`, written but not committed; `more` when its last order is below the
+    /// partition head's last order at the transaction's start timestamp.
+    Batch(u64, usize, bool),
     Nothing,
     /// Paused at the skip cap, nothing written: the hint `(acked, to)`.
     Paused(u64, u64),
