@@ -1061,6 +1061,9 @@ pub async fn complete_upload<Md: MetadataAuthority>(
             payload_sha256: Vec::new(),
             // pilot stand-in (module doc): the upload stores no requested headers yet, so the assembly has none
             metadata: &no_metadata,
+            // S4.6 slice 2: Complete still serves only an unversioned bucket (refused above), so the null row
+            version: super::versioning::PublicVersion::Null,
+            prior_null: Vec::new(),
         };
         // the assembly writes no RecordDirectory entry: its records are the parts', written with them
         let set = version_rows(

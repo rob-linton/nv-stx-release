@@ -1543,15 +1543,17 @@ impl ExecClient {
 
     /// One key DELETE of `target.generation`, the current version the lb resolved (XO ruling R2): reserve, then a
     /// unary `Dispatch` whose only answer is `Completed`. The pilot never replays it: a lost session or a deadline is a
-    /// retryable refusal, and the client's retry resolves again.
+    /// retryable refusal, and the client's retry resolves again. `Some` is the delete marker's version (S4.6 slice 2),
+    /// which the machine checked is SEAM-02 text.
     pub(crate) async fn delete(
         &self,
         h: &MetaHeader,
         parts: DispatchParts,
         target: px::DeleteTarget,
-    ) -> Result<(), ExecFail> {
+    ) -> Result<Option<Vec<u8>>, ExecFail> {
         let op = Operation::delete(h.scope.clone(), target.generation.clone());
-        // nv-stx6 #739 LOW-2: the generation it was dispatched for, no public version (the machine's checks)
+        // nv-stx6 #739 LOW-2: the generation it was dispatched for, and a public version only with a delete marker (the
+        // machine's checks)
         match self
             .unary(
                 h,
@@ -1562,7 +1564,7 @@ impl ExecClient {
             )
             .await?
         {
-            px::outcome::Kind::Committed(_) => Ok(()),
+            px::outcome::Kind::Committed(o) => Ok(o.delete_marker.then_some(o.public_version_id)),
             _ => Err(internal("a DELETE Completed outside its shape")),
         }
     }

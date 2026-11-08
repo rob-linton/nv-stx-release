@@ -29,6 +29,7 @@ use nv_stx_metadata::lb_adapter::{
     MembershipFact, NamespaceAuthorityView, PageSummary, PolicyStateAnswer, ReadAudit,
     ReadPlanToken, ReadPolicyState, ResolveRead, SigningKey, UserMetadataEntry,
 };
+use nv_stx_metadata::records::policy_state::Versioning;
 use nv_stx_types::artifact::ArtifactDigest;
 use nv_stx_types::generation::{
     BucketGeneration, CredentialGeneration, EndpointGeneration, InstanceGeneration, NamespaceEpoch,
@@ -255,6 +256,8 @@ fn policy_answer(bucket_ctx: Option<BucketContext>) -> PolicyStateAnswer {
         bucket_owner: bucket_ctx
             .as_ref()
             .map(|_| PrincipalId::from_bytes(b16(0x5A)).unwrap()),
+        // S4.6 slice 2: an answered bucket carries its versioning (the reference's default, 1 Unversioned)
+        bucket_versioning: bucket_ctx.as_ref().map(|_| Versioning::Unversioned),
         bucket: bucket_ctx,
         namespace_owner: None,
         // 0.25: the view's policy generation is the NsPolicy stripe 3 answer above (11)
@@ -271,6 +274,7 @@ fn single_guard_answer(key: PolicyGuardKey, generation: u64, pg: u64) -> PolicyS
         bucket_owner: None,
         namespace_owner: None,
         namespace_authority: view(pg),
+        bucket_versioning: None,
     }
 }
 
@@ -523,6 +527,22 @@ fn run(c: &Case) -> Result<(), String> {
                     namespace_authority: provider_view(),
                     ..policy_answer(Some(bucket_context(false)))
                 },
+                // S4.6 slice 2: field 7, Enabled (2) and Suspended (3)
+                "policy-state-answer-versioning-enabled"
+                | "policy-state-answer-versioning-suspended" => PolicyStateAnswer {
+                    bucket_policy: Some(BucketPolicyState {
+                        generation: NonZeroU64::new(12).unwrap(),
+                        document: Some(
+                            br#"{"version":"nv-stx-bucket-policy/1","statements":[]}"#.to_vec(),
+                        ),
+                    }),
+                    bucket_versioning: Some(if c.name.ends_with("enabled") {
+                        Versioning::Enabled
+                    } else {
+                        Versioning::Suspended
+                    }),
+                    ..policy_answer(Some(bucket_context(false)))
+                },
                 other => panic!("no expected value for {other}"),
             };
             assert_eq!(v, want, "{}", c.name);
@@ -593,8 +613,11 @@ fn ct_md_65_lb_adapter_wire_golden() {
     // fields 12-15); 0.32 adds nine CredentialAnswer rejects (ca-kind-*, ca-home-*, ca-membership-*), and §12 four more
     // (ca-gen-absent, ca-gen-0, ca-membership-2pow32plus1, ca-kind-trailing); ListBuckets (C2 method 11) adds three ok
     // cases (a request, a two-bucket and an empty answer) and 18 rejects (lb-*, lba-*, lba-zero-policy-generation
-    // included)
-    assert_eq!((ok.len(), bad.len()), (24, 124), "case set changed");
+    // included); S4.6 slice 2 (field 7) adds two ok answers (Enabled, Suspended) and four rejects (pa-versioning-*,
+    // pa-bucket-without-versioning)
+    assert_eq!((ok.len(), bad.len()), (26, 128), "case set changed");
+    let versioning_rejects = bad.iter().filter(|c| c.name.contains("versioning")).count();
+    assert_eq!(versioning_rejects, 4, "the field 7 rejects");
     // non-vacuity (0.25): every view reject is present by name, and the wire decoder refuses each
     let view_rejects = bad
         .iter()

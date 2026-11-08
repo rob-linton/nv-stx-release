@@ -45,6 +45,10 @@ bed-config-source = ["bed-file-identity", "provider-cp-013", "provider-cp-014", 
 # nvpv/1 `nv-stx.dev-gate.v1` (SEAM-16 §3.19.5). Implies bed-config-source; in neither default nor generic, and
 # check-layers refuses it in every release graph. Without it storage's PUT path runs the zero-plugin host.
 dev-gate = ["bed-config-source", "dep:nv-stx-dev-gate"]
+# S4.6 slice 2: installs the reference version-lifecycle provider (SEAM-16 nv-stx.version-lifecycle.v1), so a bucket can
+# be versioned. In neither default nor generic nor any dist build (XO D2, 9 November 2026): without it every
+# PutBucketVersioning is 501 and every bucket stays unversioned.
+provider-version-lifecycle = ["dep:nv-stx-version-lifecycle-reference"]
 
 [dependencies]
 nv-stx-runtime = { workspace = true }
@@ -80,6 +84,8 @@ nv-stx-cp-018-authz = { workspace = true, optional = true }
 nv-stx-cp-019-tikv-metadata = { workspace = true, optional = true }
 # `dev-gate` only (bed): the development gate provider's HookDispatcher
 nv-stx-dev-gate = { workspace = true, optional = true }
+# `provider-version-lifecycle` only: the reference versioning provider (S4.6 slice 2)
+nv-stx-version-lifecycle-reference = { workspace = true, optional = true }
 nv-stx-fabric-transport = { workspace = true, optional = true }
 # D36 D9-1a: the `nv-stx.storage-config.v1` values (deny unknown keys) and the start diagnostics; both [library], no
 # provider crate, as in nv-stx-lb

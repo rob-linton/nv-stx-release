@@ -22,7 +22,7 @@
 use std::time::Instant;
 
 use nv_stx_auth::capability::CapKind;
-use nv_stx_errors::{ErrorCode, auz, dm, err, io, s3 as s3_codes};
+use nv_stx_errors::{ErrorCode, NvStxError, auz, dm, err, io, s3 as s3_codes};
 use nv_stx_kernel::authority::capability::{self, HolderFacts, IssueRequest, op as cap_op};
 use nv_stx_kernel::authority::{
     AuthenticatedNamespaceAuthority, LocalService, OwnedBucket, RequestParts, mint_request_context,
@@ -69,6 +69,10 @@ use crate::session::ExecPeer;
 pub(super) const BODY_PROGRESS: std::time::Duration = BODY_IDLE;
 /// The interim response to `Expect: 100-continue` (RFC 9110 §15.2.1), sent once storage has accepted the PUT.
 const CONTINUE: &[u8] = b"HTTP/1.1 100 Continue\r\n\r\n";
+
+/// S4.6 slice 2: the origin of the `IO_NOT_FOUND` a current delete marker answers; the response adds
+/// `x-amz-delete-marker: true` for it, and for no other refusal.
+pub(crate) const DELETE_MARKER_ORIGIN: &str = "nv-stx-lb/relay.delete-marker";
 
 /// SEAM-05 `ValidatedChecks` (SEAM-08 permit `validated`): framing complete, declared length == actual length.
 pub(super) const VALIDATED_FRAMING_LENGTH: u32 = 0b0011;
@@ -426,8 +430,13 @@ impl<C: MonotonicClock> Pipeline<C> {
             code(c)
         })?;
         if plan.kind == VersionKind::DeleteMarker {
-            // SEAM-05 INV-IO-28: a current delete marker has no bytes to pin; NoSuchKey (SEAM-07 §3.19)
-            return Err(code(io::IO_NOT_FOUND));
+            // SEAM-05 INV-IO-28: a current delete marker has no bytes to pin; NoSuchKey (SEAM-07 §3.19), marked so the
+            // response carries `x-amz-delete-marker: true` (S4.6 slice 2)
+            return Err(S3Error::new(
+                NvStxError::builder(io::IO_NOT_FOUND)
+                    .origin(DELETE_MARKER_ORIGIN)
+                    .build(),
+            ));
         }
         if plan.release_state != ReleaseState::Released {
             // SEAM-07 INV-S3-35: a version not released is never readable
@@ -678,7 +687,7 @@ impl<C: MonotonicClock> Pipeline<C> {
                 }
             };
             if plan.kind == VersionKind::DeleteMarker {
-                // a current marker has no object to remove; storage refuses a key DELETE on a versioned bucket
+                // a current marker has no object to remove, and storage writes no second marker over one (S4.6 slice 2)
                 return Ok(deleted());
             }
             // SEAM-14 OD-AUZ-34: (XO ruling R2) the token binds the generation just resolved; storage commits only
@@ -692,7 +701,15 @@ impl<C: MonotonicClock> Pipeline<C> {
                 generation: plan.generation.as_bytes().to_vec(),
             };
             return match exec.delete(&eh, parts, target).await {
-                Ok(()) => Ok(deleted()),
+                Ok(None) => Ok(deleted()),
+                // S4.6 slice 2: the provider made a delete marker current; the exec machine checked its version is
+                // SEAM-02 text, so it is rendered, never raw bytes of another form
+                Ok(Some(version_id)) => Ok(Relayed::Response(self.adapter.render_success(
+                    SuccessOutcome::DeleteMarker {
+                        version_id: &version_id,
+                    },
+                    &r.header.request_id,
+                ))),
                 // removed between the resolution and the commit: the key is gone, as the client asked
                 Err(e) if e.code == io::IO_NOT_FOUND => Ok(deleted()),
                 Err(e) => Err(exec_err(e)),
@@ -708,6 +725,16 @@ impl<C: MonotonicClock> Pipeline<C> {
                 _ => None,
             },
         };
+        // S4.6 slice 2 (XO): in an Enabled or Suspended bucket the current version may be a delete marker, whose GET is
+        // 404 with `x-amz-delete-marker: true`; storage answers a marker exactly as an absent key (SEAM-20 INV-ERR-06),
+        // so the lb resolves first there (one C2 read, versioned buckets only) and `resolve_current` refuses a marker
+        let versioned_bucket = r
+            .decided
+            .bucket_versioning
+            .is_some_and(|v| v != nv_stx_metadata::records::policy_state::Versioning::Unversioned);
+        if get && versioned_bucket && unresolved_if_match.is_some() {
+            self.resolve_current(&r, &eh, scope, key_bytes).await?;
+        }
         if let (true, Some(if_match)) = (get, unresolved_if_match) {
             // SEAM-14 INV-AUZ-68: an ObjectRead GET of Current binds no generation and the whole range; storage pins
             // the generation it resolves and serves only bytes of it (XO GO, SEAM-02 row: conditions (1)-(4))

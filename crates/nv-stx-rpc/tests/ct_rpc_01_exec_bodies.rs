@@ -485,6 +485,7 @@ const FIELDS: &[(&str, &str, &str, u32)] = &[
     ("exec", "CommittedOutcome", "public_version_id", 2),
     ("exec", "CommittedOutcome", "etag", 3),
     ("exec", "CommittedOutcome", "commit_id", 4),
+    ("exec", "CommittedOutcome", "delete_marker", 5),
     ("exec", "ReadDone", "bytes_sent", 1),
     ("exec", "ReadDone", "checksum_verified", 2),
     ("exec", "AuditEvidence", "required", 1),

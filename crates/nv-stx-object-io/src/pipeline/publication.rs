@@ -72,6 +72,7 @@ use super::digest::{PIPELINE_DIGEST_ALG, pipeline_digest};
 use super::engine::{MAX_INLINE_RECORDS, PutCondition, PutMetadata, PutRequest};
 use super::gc_handoff::{self, Handoff};
 use super::put::{InlineBody, PermitVerdict, RAW};
+use super::versioning::{PublicVersion, PublishDisposition, Supersede};
 use super::write::LostAt;
 
 /// The record format version of the skeleton's raw records (SEAM-04 v1).
@@ -138,6 +139,9 @@ pub struct PublishRequest<'a> {
     /// The D36 permit-view fold: the caller's pre-write check, run inside every attempt over that attempt's own reads
     /// ([`PublishGate`]); `None` runs none and reads nothing more (every caller but the bed's PUT permit).
     pub gate: Option<&'a dyn PublishGate>,
+    /// S4.6 slice 2: the bound version-lifecycle provider, asked inside each attempt on the BucketRecord it read
+    /// ([`super::versioning`]); `None` serves only an unversioned bucket, as before.
+    pub versioning: Option<&'a dyn super::versioning::VersionPolicy>,
 }
 
 /// What a publication attempt read at its start timestamp that a [`PublishGate`] decides on: the bucket's BucketRecord
@@ -207,6 +211,8 @@ pub struct PublishOutcome {
     /// Where the publication's T1 `io.object.published` record sits in the namespace outbox (WP-D0-11 (e)); the T1
     /// `AuditRef` names it. `None` only for an outcome settled by the reconcile.
     pub audit: Option<OutboxPosition>,
+    /// S4.6 slice 2: the version has a version ID of its own (the provider's `Versioned`); `false` is `null`.
+    pub versioned: bool,
 }
 
 /// Every record one publication writes, with the head revision it expects (R8).
@@ -490,7 +496,13 @@ pub fn build(
     current: Option<&Versioned<ObjectHead>>,
 ) -> Result<PublicationSet, NvStxError> {
     precheck(req)?;
-    build_over(req, current, version_body(req)?)
+    // the unversioned row: `build` reads no BucketRecord, so a versioned disposition comes only from `attempt`
+    build_over(
+        req,
+        current,
+        version_body(req)?,
+        super::versioning::UNVERSIONED_PUBLISH,
+    )
 }
 
 /// What a version publishes its bytes as: the manifest of its records, or (B4) the bytes themselves.
@@ -516,6 +528,7 @@ fn build_over(
     req: &PublishRequest<'_>,
     current: Option<&Versioned<ObjectHead>>,
     body: VersionBody<'_>,
+    disposition: PublishDisposition,
 ) -> Result<PublicationSet, NvStxError> {
     let bucket = precheck(req)?;
     let facts = VersionFacts {
@@ -536,6 +549,10 @@ fn build_over(
         // client's checksum, which PublishRequest cannot carry
         payload_sha256: req.verdict.digest().to_vec(),
         metadata: &req.put.metadata,
+        version: disposition.version,
+        prior_null: current
+            .map(|h| h.record.null_version.clone())
+            .unwrap_or_default(),
     };
     version_rows(&facts, body, head_sequence(current)?)
 }
@@ -588,6 +605,10 @@ pub(crate) struct VersionFacts<'a> {
     /// Fields 10 and 12: the PUT's `Content-Type` and user metadata (empty for none, and for a multipart assembly,
     /// whose upload stores none yet).
     pub(crate) metadata: &'a PutMetadata,
+    /// S4.6 slice 2: the public version the provider's disposition gave this version (`Null` with no provider).
+    pub(crate) version: PublicVersion,
+    /// The head's `null_version` before this publication (empty: none, or no head); a `Versioned` publication keeps it.
+    pub(crate) prior_null: Vec<u8>,
 }
 
 /// The manifest of one staged candidate: its one inline root page (OD-IO-03 (a)) and one RecordDirectory entry per
@@ -927,10 +948,16 @@ pub(crate) fn version_rows(
     };
     let payload_inline = !inline_payload.is_empty();
 
+    // S4.6 slice 2: the provider's disposition names the public version; a Null one becomes the key's null version, a
+    // Versioned one leaves the previous null version where it is
+    let (public_version, null_version) = match f.version {
+        PublicVersion::Null => (PublicVersionKind::Null, generation.clone()),
+        PublicVersion::Versioned => (PublicVersionKind::Versioned, f.prior_null.clone()),
+    };
     let version = ObjectVersion {
         generation: generation.clone(),
         version_seq,
-        public_version: PublicVersionKind::Null as i32,
+        public_version: public_version as i32,
         kind: EntryKind::Object as i32,
         commit_id: commit_id.clone(),
         committed_at_ns: f.committed_at_ns,
@@ -964,15 +991,18 @@ pub(crate) fn version_rows(
             })
             .collect(),
         inline_payload,
-        // SEAM-03 INV-MD-38: R5, field 64 absent (no versioning or lock provider bound); never filler
+        // SEAM-03 INV-MD-38: R5, field 64 absent: no provider bound, or one that declares no attachment (a declaring
+        // one is refused before this, `versioning::publish_disposition`); never filler
         provider_attachment: Vec::new(),
         ..Default::default()
     };
+    // R5 both directions (nv-stx5's ruling): what is written matches what a provider declared (none reaches here)
+    super::versioning::check_attachment(false, &version.provider_attachment)?;
     let head = ObjectHead {
         current: generation.clone(),
         current_kind: EntryKind::Object as i32,
         last_version_seq: version_seq,
-        null_version: generation.clone(),
+        null_version,
         manifest_root,
         payload_inline,
         summary: Some(HeadSummary {
@@ -1234,6 +1264,14 @@ async fn attempt<T: GuardedTxn + Send>(
         }
     };
     bucket_accepts_writes(bucket.as_ref())?;
+    // S4.6 slice 2 (SEAM-05 destructive_gate): the bound provider decides on the state this attempt read, before any
+    // write; with none, a versioned record fails closed (501). Pure: no read, no I/O (SEAM-16 INV-EXT-17)
+    let disposition = super::versioning::publish_disposition(
+        req.versioning,
+        bucket
+            .as_ref()
+            .map_or(Versioning::Unversioned as i32, |b| b.record.versioning),
+    )?;
     let current = txn.get_for_update::<ObjectHead>(head_key).await?;
     let existing = txn.get_for_update::<ObjectVersion>(version_key).await?;
     // R3 before G3 (plan §14 M-1): a replay of a committed attempt reconciles, never fails its own precondition
@@ -1243,7 +1281,7 @@ async fn attempt<T: GuardedTxn + Send>(
     if !g3_holds(&req.put.conditional, current.as_ref()) {
         return Err(precondition_failed());
     }
-    let set = build_over(req, current.as_ref(), body.clone())?;
+    let set = build_over(req, current.as_ref(), body.clone(), disposition)?;
     txn.put_if_revision(&set.head_key, &set.head, set.base_revision)?;
     // SEAM-05 INV-IO-54: the version is written only where none exists (E2 expected absent), so a concurrent insert at
     // the generation conflicts and is refused on the retry, never overwritten
@@ -1263,22 +1301,30 @@ async fn attempt<T: GuardedTxn + Send>(
         txn.put_if_revision(k, v, None)?;
     }
     let evidence = capture(txn, req, current.as_ref(), metering).await?;
-    // WP-D0-13 task 6: the generation this commit takes the head from, read above (no extra read), for CP-017
-    let superseded = current
-        .as_ref()
-        .and_then(|h| <[u8; 16]>::try_from(h.record.current.as_slice()).ok())
-        .and_then(|g| InternalGenerationId::from_bytes(g).ok())
-        .filter(|g| *g != req.put.generation);
+    // WP-D0-13 task 6: the generation this commit hands to CP-017, from the head read above (no extra read). S4.6
+    // slice 2: the disposition says which: the previous current (unversioned), the previous null version only
+    // (Suspended: a Versioned one stays noncurrent), or none (Enabled keeps every version readable)
+    let generation_of = |g: &[u8]| {
+        <[u8; 16]>::try_from(g)
+            .ok()
+            .and_then(|g| InternalGenerationId::from_bytes(g).ok())
+            .filter(|g| *g != req.put.generation)
+    };
+    let superseded = match disposition.supersede {
+        Supersede::Previous => current
+            .as_ref()
+            .and_then(|h| generation_of(&h.record.current)),
+        Supersede::NullOnly => current
+            .as_ref()
+            .and_then(|h| generation_of(&h.record.null_version)),
+        Supersede::Nothing => None,
+    };
     // E11 (SEAM-05, WP-D0-11 (e)): the T1 audit record commits with the version, its partition head locked last
     // (SEAM-03 §3.12, OD-MD-06); a refused event fails the publication, so no version is published unaudited
     let mut events = vec![super::published_audit::draft(req, set.version.version_seq)?];
-    // WP-D0-13 task 6 (XO ruling, 7 November 2026): an unversioned overwrite's durable handoff commits with it, in the
-    // same emit as the audit event (one partition, one head read: one extra key, no extra round trip). A versioned
-    // bucket keeps the old version readable, so it hands nothing over.
-    let unversioned = bucket
-        .as_ref()
-        .is_some_and(|b| b.record.versioning == Versioning::Unversioned as i32);
-    if let (Some(generation), true) = (superseded, unversioned) {
+    // WP-D0-13 task 6 (XO ruling, 7 November 2026): the superseded version's durable handoff commits with it, in the
+    // same emit as the audit event (one partition, one head read: one extra key, no extra round trip)
+    if let Some(generation) = superseded {
         let h = Handoff::Superseded {
             bucket: req.put.bucket,
             key: req.put.key.clone(),
@@ -1524,6 +1570,8 @@ async fn publish_metered_paced<Md: MetadataAuthority, P: Pacer>(
                             commit_ts,
                             superseded,
                             audit: Some(audit),
+                            versioned: set.version.public_version
+                                == PublicVersionKind::Versioned as i32,
                         };
                         return Ok((outcome, evidence));
                     }

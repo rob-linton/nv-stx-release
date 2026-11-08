@@ -1049,6 +1049,29 @@ fn put_bucket_versioning_stores_the_state_the_provider_admitted() {
             (Versioning::Enabled, Versioning::Suspended)
         ]
     );
+    // S4.6 slice 2 (the F5 race): each change advanced the policy generation and all S stripes with it (1 → 3), so a
+    // DELETE decided at an older snapshot finds its key's stripe newer and conflicts
+    let rec = mem
+        .get::<BucketRecord>(
+            &put,
+            &BucketRecordKey {
+                bucket: bucket(0x30),
+            },
+        )
+        .unwrap();
+    assert_eq!(rec.record.bucket_policy_generation, 3);
+    for stripe in 0..STRIPES {
+        let s = mem
+            .get::<PolicyStripe>(
+                &put,
+                &PolicyStripeKey {
+                    scope: StripeScope::Bucket(bucket(0x30)),
+                    stripe,
+                },
+            )
+            .unwrap();
+        assert_eq!(s.record.policy_generation, 3, "stripe {stripe}");
+    }
 }
 
 /// S4.6 slice 1 DENY: the provider's refusal is the answer and nothing is written; another namespace's scope is concealed

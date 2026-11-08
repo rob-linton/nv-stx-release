@@ -422,9 +422,21 @@ pub enum SuccessOutcome<'a> {
     /// `VersioningConfiguration` (no `Status`), as S3 answers it. With no versioning provider every bucket is
     /// unversioned (operator directive, 3 November 2026: versioning is a SEAM-16 provider).
     GetBucketVersioningUnversioned,
+    /// `GetBucketVersioning` (§3.8 row 6, S4.6 slice 2) of a bucket the version-lifecycle provider has versioned:
+    /// `200` with `<Status>Enabled</Status>` (`true`) or `<Status>Suspended</Status>` (`false`).
+    GetBucketVersioningStatus {
+        /// Enabled (`true`) or Suspended (`false`).
+        enabled: bool,
+    },
     /// `DeleteObject` of an unversioned bucket's key (XO ruling R2): `204` with no body and no version header, also
     /// for a key that did not exist (S3 semantics).
     DeleteObject,
+    /// `DeleteObject` that wrote a delete marker (S4.6 slice 2): `204` with `x-amz-delete-marker: true` and the
+    /// marker's `x-amz-version-id` (SEAM-02 text, checked by the lb before it reaches here).
+    DeleteMarker {
+        /// The marker's public version ID (`null` or `1` plus 26 digits).
+        version_id: &'a [u8],
+    },
     /// `CopyObject` (§3.16, same namespace): `200` with the `CopyObjectResult` document (the destination's ETag and
     /// time), sent only once the destination is committed.
     CopyObject {

@@ -128,6 +128,15 @@ impl<C: MonotonicClock> Pipeline<C> {
     /// [`S3Error`]: the C2 refusal by [`crate::meta::MetaError::list_code`], `S3_LIST_SCAN_BUDGET_EXHAUSTED`, or a
     /// page `versions_document` refuses.
     pub(super) async fn list_versions(&self, l: Versions<'_>) -> Result<S3Response, S3Error> {
+        // S4.6 slice 2 (fail closed): the head scan names each key's current version as its one `null` version, true
+        // only of an Unversioned bucket. An Enabled or Suspended bucket's noncurrent versions, markers and version IDs
+        // are the provider's to list (slice 3): until then 501, never a listing that hides them
+        if !l.v1
+            && l.decided.bucket_versioning
+                != Some(nv_stx_metadata::records::policy_state::Versioning::Unversioned)
+        {
+            return Err(S3Error::code(nv_stx_errors::err::ERR_FEATURE_NOT_INSTALLED));
+        }
         let eh = MetaHeader {
             scope: envelope_scope(&l.scope, &l.decided.view),
             ..l.header.clone()

@@ -159,6 +159,8 @@ pub mod pb {
         pub namespace_owner: Option<Vec<u8>>,
         #[prost(message, optional, tag = "6")]
         pub namespace_authority: Option<NamespaceAuthorityView>,
+        #[prost(uint32, optional, tag = "7")]
+        pub bucket_versioning: Option<u32>,
     }
 
     /// `NamespaceAuthorityView` (SEAM-03 0.25). `read_audit` is the proto3 enum `ReadAudit`, carried as its `int32`
@@ -913,6 +915,9 @@ pub fn encode_policy_state_answer(
         bucket_owner: a.bucket_owner.map(|p| p.as_bytes().to_vec()),
         namespace_owner: a.namespace_owner.map(|p| p.as_bytes().to_vec()),
         namespace_authority: Some(view_to_pb(&a.namespace_authority)),
+        bucket_versioning: a
+            .bucket_versioning
+            .and_then(|v| u32::try_from(v as i32).ok()),
     }))
 }
 
@@ -1059,6 +1064,17 @@ pub fn decode_policy_state_answer(
                 .as_ref()
                 .ok_or_else(|| reject(OP_POLICY, "namespace_authority absent"))?,
         )?,
+        // SEAM-03 INV-MD-38: (S4.6 slice 2) only 1 Unversioned, 2 Enabled or 3 Suspended; 0 and every other value are
+        // refused, never read as a default state
+        bucket_versioning: w
+            .bucket_versioning
+            .map(|v| match v {
+                1 => Ok(crate::records::policy_state::Versioning::Unversioned),
+                2 => Ok(crate::records::policy_state::Versioning::Enabled),
+                3 => Ok(crate::records::policy_state::Versioning::Suspended),
+                _ => Err(reject(OP_POLICY, "bucket_versioning is not 1, 2 or 3")),
+            })
+            .transpose()?,
     };
     a.check_against(request)?;
     Ok(a)

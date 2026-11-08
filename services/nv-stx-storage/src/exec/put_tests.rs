@@ -354,6 +354,7 @@ impl Publish for Pub {
                 partition: 3,
                 commit_order: 1,
             }),
+            versioned: false,
         };
         match self.then {
             Then::Commit => {
@@ -389,6 +390,7 @@ impl Publish for Pub {
             generation: put.generation,
             version_seq: 1,
             commit_ts: 7,
+            versioned: false,
         };
         let mark = match self.then {
             Then::Ambiguous(m) => m,
@@ -2710,4 +2712,20 @@ fn deny_pilot_part_upload_missing_or_commit_ambiguous() {
         io::IO_COMMIT_AMBIGUOUS,
     );
     assert_eq!(put.outcome(), Outcome::Publishing);
+}
+
+/// S4.6 slice 2: the version a Committed names is SEAM-02's text (§3.4, OD-DM-02 (a)): `null` for a null version, and
+/// `1` plus the generation's 26 Crockford base32 digits for a versioned one. The oracle is hand-computed: the generation
+/// 0x00..01 is 25 zero digits and a `1` (128 bits in 26 five-bit digits).
+#[test]
+fn a_committed_version_is_seam_02_text() {
+    let mut b = [0u8; 16];
+    b[15] = 1;
+    let g = nv_stx_types::id::InternalGenerationId::from_bytes(b).unwrap();
+    assert_eq!(crate::exec::put::public_version_text(g, false), b"null");
+    let want = format!("1{}1", "0".repeat(25));
+    assert_eq!(
+        crate::exec::put::public_version_text(g, true),
+        want.as_bytes()
+    );
 }

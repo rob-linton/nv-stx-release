@@ -46,4 +46,6 @@ pub mod read;
 pub mod reclaim;
 pub mod reconcile;
 pub mod stage;
+// S4.6 slice 2: the publication coupling of a bucket's versioning (SEAM-05 destructive_gate)
+pub mod versioning;
 pub mod write;

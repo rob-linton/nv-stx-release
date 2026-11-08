@@ -230,7 +230,7 @@ where
             return Err(concealed());
         };
         // SEAM-03 INV-MD-05: a name of another namespace is not under this namespace's key; the same answer as none
-        let Some((bucket, policy)) =
+        let Some((bucket, policy, _versioning)) =
             read_bucket(snap, scope, s.bucket.as_str().as_bytes(), name_key).await?
         else {
             return Err(concealed());

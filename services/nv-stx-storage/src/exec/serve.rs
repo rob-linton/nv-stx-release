@@ -37,7 +37,7 @@ use nv_stx_kernel::authority::{AuthenticatedPeer, LocalService};
 use nv_stx_kernel::ids::{self, Storage};
 use nv_stx_kms_client::KeyProviderHandle;
 use nv_stx_metadata::authority::{MetadataScope, ScopePurpose};
-use nv_stx_object_io::pipeline::delete::{DeleteRequest, delete_current};
+use nv_stx_object_io::pipeline::delete::{DeleteRequest, delete_current, written_marker};
 use nv_stx_object_io::pipeline::engine::{GetRequest, ReadRange, VersionSelector};
 use nv_stx_object_io::pipeline::export::StageSource;
 use nv_stx_object_io::pipeline::get::{GetEngine, PayloadCheck, WholeDigest};
@@ -47,6 +47,7 @@ use nv_stx_object_io::pipeline::multipart::{
 };
 use nv_stx_object_io::pipeline::reclaim::version_root;
 use nv_stx_object_io::pipeline::reconcile::{CommitTarget, Resolution, reconcile_commit};
+use nv_stx_object_io::pipeline::versioning::PublicVersion;
 use nv_stx_rpc::exec::TargetKind;
 use nv_stx_rpc::permit::PermitKey;
 use nv_stx_rpc::proto;
@@ -56,8 +57,8 @@ use nv_stx_types::context::{AdmissionRef, BoundGeneration, RequestContext};
 use nv_stx_types::handle::ByteRange;
 use nv_stx_types::id::{
     AllocationId, BucketEncryptionProfileKind, BucketId, BucketKind, CommitKind, InstanceId,
-    InternalGenerationId, ManifestKind, NamespaceId, NodeId, OutboxEventKind, SecurityDomainKind,
-    UploadId,
+    InternalGenerationId, InternalGenerationKind, ManifestKind, NamespaceId, NodeId,
+    OutboxEventKind, SecurityDomainKind, UploadId,
 };
 use nv_stx_types::name::ObjectKey;
 use nv_stx_types::scope::NamespaceScope;
@@ -1800,8 +1801,9 @@ impl SessionExec {
     }
 
     /// PILOT (XO ruling R2): the unary key DELETE. object-io's `delete_current` removes the head and its version rows in
-    /// one transaction, only on an unversioned bucket and only while the head still names `generation`, under a fresh
-    /// storage-minted `CommitId`. Refusals: a versioned bucket `ERR_UNSUPPORTED` (8); another generation current
+    /// one transaction, only while the head still names `generation`, under a fresh storage-minted `CommitId`; in an
+    /// Enabled or Suspended bucket (S4.6 slice 2) the installed provider decides a delete marker instead. Refusals: a
+    /// versioned bucket with no provider `ERR_FEATURE_NOT_INSTALLED` (501); another generation current
     /// `IO_PUBLISH_CONFLICT` (the lb re-resolves); no head `IO_NOT_FOUND` (the lb answers 204).
     fn delete(
         &mut self,
@@ -1826,6 +1828,16 @@ impl SessionExec {
         else {
             return code(RpcStatus::Internal, err::ERR_INTERNAL);
         };
+        // S4.6 slice 2: the installed version-lifecycle provider (none: Unversioned only), and the generation of the
+        // delete marker it may decide on, kernel-minted by this storage worker (SEAM-02 0x0004)
+        let versioning = super::versioning::object_policy();
+        let marker_generation = match versioning {
+            None => None,
+            Some(_) => match ids::mint::<Storage, InternalGenerationKind>(&mut OsEntropy::new()) {
+                Ok(g) => Some(g),
+                Err(_) => return code(RpcStatus::Internal, err::ERR_INTERNAL),
+            },
+        };
         let req = DeleteRequest {
             ctx: &a.ctx,
             bucket,
@@ -1834,6 +1846,8 @@ impl SessionExec {
             commit_id,
             handoff_event_id,
             now_ns: i64::try_from(unix_ns()).unwrap_or(i64::MAX),
+            versioning,
+            marker_generation,
         };
         let meta = self.host.meta.authority();
         let fp = self.host.failpoints.at(&key);
@@ -1868,7 +1882,14 @@ impl SessionExec {
                         // the lost transaction's own read of the root is gone: CP-017 gets the one read before it
                         Ok(Resolution::Committed { .. }) => {
                             tracing::info!("exec: DELETE reconciled committed");
-                            Ok((generation, root_before))
+                            // S4.6 slice 2: whether it wrote a marker is read back (the marker's own version row),
+                            // never assumed from the provider's answer to a state the lost attempt may not have seen
+                            let marker = match (marker_generation, MetadataScope::from_verified(&a.ctx, ScopePurpose::ObjectIo)) {
+                                (Some(g), Ok(scope)) => written_marker(meta, &scope, bucket, &key, g).await?,
+                                (Some(_), Err(e)) => return Err(e),
+                                (None, _) => None,
+                            };
+                            Ok((generation, root_before, marker))
                         }
                         // the store failed it before it applied; definite and retryable, never a 500
                         Ok(Resolution::Withdrawn) => {
@@ -1881,12 +1902,12 @@ impl SessionExec {
                         Err(e) => Err(e),
                     }
                 }
-                done => done.map(|o| (o.generation, o.manifest_root)),
+                done => done.map(|o| (o.generation, o.manifest_root, o.marker)),
             }
         });
         match done {
-            Ok((deleted, _root)) => {
-                tracing::info!("exec: DELETE committed (pilot)");
+            Ok((deleted, _root, marker)) => {
+                tracing::info!(delete_marker = marker.is_some(), "exec: DELETE committed");
                 // WP-D0-13 task 6: the removed version's handoff committed with the DELETE (its gc.handoff event); the
                 // namespace is noted so CP-017's consumer reads it
                 let cap = *a.capability.header().capability_id.as_bytes();
@@ -1895,10 +1916,17 @@ impl SessionExec {
                     outcome: Some(px::Outcome {
                         kind: Some(px::outcome::Kind::Committed(px::CommittedOutcome {
                             internal_generation: deleted.as_bytes().to_vec(),
-                            // an unversioned bucket's DELETE names no version (S3: no x-amz-version-id)
-                            public_version_id: Vec::new(),
+                            // a DELETE that removed a version names none (S3: no x-amz-version-id); one that wrote a
+                            // delete marker names the marker's version (S4.6 slice 2, nv-stx's SEAM-08 ack)
+                            public_version_id: marker.map_or_else(Vec::new, |m| {
+                                super::put::public_version_text(
+                                    m.generation,
+                                    m.version == PublicVersion::Versioned,
+                                )
+                            }),
                             etag: Vec::new(),
                             commit_id: commit_id.as_bytes().to_vec(),
+                            delete_marker: marker.is_some(),
                         })),
                     }),
                     audit: Some(px::AuditEvidence {
@@ -2130,6 +2158,7 @@ fn complete_answer(done: Result<CompleteOutcome, NvStxError>) -> proto::Response
                         public_version_id: Vec::new(),
                         etag: o.etag,
                         commit_id: o.commit_id.as_bytes().to_vec(),
+                        delete_marker: false,
                     })),
                 }),
                 audit: Some(px::AuditEvidence {

@@ -724,6 +724,9 @@ pub(crate) struct Decided {
     /// The bucket's policy document, from the same read (fenced by the same `BucketPolicy` guard); `None` when the
     /// bucket has no policy record. Only GetBucketPolicy renders it.
     pub(crate) bucket_policy: Option<Vec<u8>>,
+    /// S4.6 slice 2: the bucket's stored versioning state, from the same read (SEAM-03 `PolicyStateAnswer` field 7).
+    /// Only GetBucketVersioning renders it.
+    pub(crate) bucket_versioning: Option<nv_stx_metadata::records::policy_state::Versioning>,
 }
 
 /// The parts of one request [`decide`] needs.
@@ -833,6 +836,7 @@ pub(crate) fn decide(
             .bucket_policy
             .as_ref()
             .and_then(|p| p.document.clone()),
+        bucket_versioning: answer.bucket_versioning,
     })
 }
 

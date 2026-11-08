@@ -489,6 +489,52 @@ fn render_success_frames_the_bucket_outcomes() {
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<VersioningConfiguration \
          xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"></VersioningConfiguration>"
     );
+    // S4.6 slice 2: an Enabled or Suspended bucket names its state
+    for (enabled, status) in [(true, "Enabled"), (false, "Suspended")] {
+        let r = a.render_success(
+            SuccessOutcome::GetBucketVersioningStatus { enabled },
+            &rid(),
+        );
+        assert_eq!(r.status, 200);
+        assert_eq!(r.header("content-type"), Some("application/xml"));
+        assert_eq!(
+            core::str::from_utf8(&r.body).expect("utf-8"),
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<VersioningConfiguration \
+                 xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Status>{status}</Status></VersioningConfiguration>"
+            )
+        );
+    }
+}
+
+/// S4.6 slice 2: a DELETE that made a delete marker current is `204` naming the marker
+/// (`x-amz-delete-marker: true`, `x-amz-version-id`). DENY: a version that is empty or cannot be a header value is a
+/// `500` before any byte, never a `204` without its version or with a split header.
+#[test]
+fn render_success_names_a_delete_marker_and_refuses_a_version_it_cannot_render() {
+    let a = crate::adapter::Cp021Adapter::new(
+        nv_stx_types::ArtifactDigest([7u8; 32]),
+        core::num::NonZeroU64::new(3).expect("non-zero"),
+    );
+    for v in ["null", "100000000000000000000000001"] {
+        let r = a.render_success(
+            SuccessOutcome::DeleteMarker {
+                version_id: v.as_bytes(),
+            },
+            &rid(),
+        );
+        assert_eq!(r.status, 204, "{v}");
+        assert_eq!(r.header("x-amz-delete-marker"), Some("true"), "{v}");
+        assert_eq!(r.header("x-amz-version-id"), Some(v), "{v}");
+        assert_eq!(r.header("x-amz-request-id"), Some(rid().to_text().as_str()));
+        assert!(r.body.is_empty(), "{v}");
+    }
+    for bad in [&b""[..], b"1\r\nSet-Cookie: a"] {
+        let r = a.render_success(SuccessOutcome::DeleteMarker { version_id: bad }, &rid());
+        assert_eq!(r.status, 500, "{bad:?}");
+        assert_eq!(r.header("x-amz-delete-marker"), None, "{bad:?}");
+        assert_eq!(r.header("x-amz-version-id"), None, "{bad:?}");
+    }
 }
 
 #[test]

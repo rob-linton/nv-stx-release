@@ -44,7 +44,7 @@ use nv_stx_metadata::records::outbox::{OutboxConsumer, class_of};
 use nv_stx_metadata::records::policy_state::{BucketRecord, Versioning};
 use nv_stx_metadata::records::publication::{
     ManifestRootRef, MarkerOutcome, ObjectHead, ObjectVersion, ObjectVersionOrder,
-    PublicationMarker, VersionReleaseRow,
+    PublicVersionKind, PublicationMarker, VersionReleaseRow,
 };
 use nv_stx_metadata::records::record_directory::{
     ManifestPageBody, ProtectionState, RecordDirectoryEntry, RecordOwner,
@@ -285,23 +285,41 @@ fn marker(s: &Superseded, commit_id: CommitId) -> PublicationMarker {
     }
 }
 
-/// The first half of the reachability recheck (SEAM-05 INV-IO-33), in `txn`: the bucket of `s` is unversioned (a
-/// superseded version of a versioned bucket stays readable by its versionId) and its head names another generation.
+/// The first half of the reachability recheck (SEAM-05 INV-IO-33), in `txn`, on the bucket's state now:
+/// - unversioned: the head names another generation;
+/// - Suspended (S4.6 slice 2): the head names it neither as current nor as its null version, and the version is a
+///   `null` one (a Suspended publication or `null` marker replaced it); a Versioned version stays noncurrent;
+/// - Enabled, or any other state: never (every version stays readable by its versionId).
 async fn out_of_head<T: GuardedTxn>(txn: &mut T, s: &Superseded) -> Result<bool, NvStxError> {
-    match txn
+    let suspended = match txn
         .get::<BucketRecord>(&BucketRecordKey { bucket: s.bucket })
         .await?
     {
-        Some(b) if b.record.versioning == Versioning::Unversioned as i32 => {}
+        Some(b) if b.record.versioning == Versioning::Unversioned as i32 => false,
+        Some(b) if b.record.versioning == Versioning::Suspended as i32 => true,
         _ => return Ok(false),
-    }
+    };
     let head = txn
         .get::<ObjectHead>(&ObjectHeadKey {
             bucket: s.bucket,
             key: s.key.clone(),
         })
         .await?;
-    Ok(!head.is_some_and(|h| h.record.current == s.generation.as_bytes().as_slice()))
+    let g = s.generation.as_bytes().as_slice();
+    if !suspended {
+        return Ok(!head.is_some_and(|h| h.record.current == g));
+    }
+    if head.is_some_and(|h| h.record.current == g || h.record.null_version == g) {
+        return Ok(false);
+    }
+    let version = txn
+        .get::<ObjectVersion>(&ObjectVersionKey {
+            bucket: s.bucket,
+            key: s.key.clone(),
+            generation: s.generation,
+        })
+        .await?;
+    Ok(version.is_some_and(|v| v.record.public_version == PublicVersionKind::Null as i32))
 }
 
 /// B4 (M1): an overwritten version stored inline has no record to retire; its bytes live in its ObjectVersion row,

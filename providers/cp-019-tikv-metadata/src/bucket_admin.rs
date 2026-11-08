@@ -593,10 +593,32 @@ async fn stage_put_versioning<T: BucketAdminTxn>(
     let from = Versioning::try_from(current.record.versioning)
         .map_err(|_| integrity("the bucket record's versioning is not a known state"))?;
     admit(from, req.to)?;
+    // S4.6 slice 2 (the F5 race): the change advances the bucket's policy generation and every one of its S stripes,
+    // as a policy write does. An object DELETE decided on the old state at its snapshot locks its key's stripe and finds
+    // it newer, so it conflicts and decides again; one that locked first makes this commit wait. The lb's policy view
+    // (cached by generation) is invalidated with it, so its GetBucketVersioning answer follows the change
+    let next = current
+        .record
+        .bucket_policy_generation
+        .checked_add(1)
+        .ok_or_else(|| integrity("the bucket policy generation is exhausted"))?;
     let mut record = current.record.clone();
     record.versioning = req.to as i32;
-    // BucketContext carries no versioning input, so the record alone changes (R16 holds: 0x03 is the write)
+    record.bucket_policy_generation = next;
+    // BucketContext carries no versioning input, so the record and its stripes change (R16 holds: 0x03 is the write)
     txn.put_if_revision(&record_key, &record, Some(current.revision))?;
+    // SEAM-03 INV-MD-16: every one of the bucket's S stripes carries its one policy generation
+    for stripe in 0..STRIPES {
+        txn.put(
+            &PolicyStripeKey {
+                scope: StripeScope::Bucket(req.bucket),
+                stripe,
+            },
+            &PolicyStripe {
+                policy_generation: next,
+            },
+        )?;
+    }
     Ok(marker(req.bucket, req.commit_id))
 }
 

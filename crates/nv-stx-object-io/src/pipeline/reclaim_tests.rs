@@ -76,6 +76,22 @@ fn put(md: &Mem, ctx: &RequestContext, g: u8) -> crate::pipeline::publication::P
     block_on(publish(md, &case.req(ctx))).unwrap()
 }
 
+/// As [`put`], with the version-lifecycle double bound (S4.6 slice 2: with no provider, a versioned bucket's PUT is
+/// refused `ERR_FEATURE_NOT_INSTALLED`).
+fn put_versioned(
+    md: &Mem,
+    ctx: &RequestContext,
+    g: u8,
+) -> crate::pipeline::publication::PublishOutcome {
+    let p = crate::pipeline::versioning::tests::Aws { attachment: false };
+    let case = Case::new(g, g.wrapping_add(0x40), &[5]);
+    let req = crate::pipeline::publication::PublishRequest {
+        versioning: Some(&p),
+        ..case.req(ctx)
+    };
+    block_on(publish(md, &req)).unwrap()
+}
+
 /// D37 K2: `r`'s directory entry in the group of the tests' object (`KEY` in the test bucket), where `publish` writes
 /// it and the sweep finds it through `r`'s intent.
 fn dir_key(r: RecordId) -> RecordDirectoryKey {
@@ -280,8 +296,8 @@ fn retire_flips_only_the_superseded_versions_records() {
     // a versioned bucket keeps every version readable by its versionId
     let md2 = Mem::default();
     seed_bucket(&md2, &ctx, Versioning::Enabled);
-    put(&md2, &ctx, 0x41);
-    put(&md2, &ctx, 0x42);
+    put_versioned(&md2, &ctx, 0x41);
+    put_versioned(&md2, &ctx, 0x42);
     assert_eq!(
         block_on(retire(
             &md2,
@@ -318,6 +334,8 @@ fn a_deleted_versions_records_retire_through_the_root_the_delete_read() {
             commit_id: CommitId::from_bytes([0xD0; 16]).unwrap(),
             handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x26; 16]).unwrap(),
             now_ns: 1_762_000_000_000_000_000,
+            versioning: None,
+            marker_generation: None,
         },
     ))
     .unwrap();
@@ -1119,6 +1137,8 @@ fn a_root_read_before_a_delete_retires_only_once_the_delete_has_committed() {
             commit_id: CommitId::from_bytes([0xD1; 16]).unwrap(),
             handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x26; 16]).unwrap(),
             now_ns: 1_762_000_000_000_000_000,
+            versioning: None,
+            marker_generation: None,
         },
     ))
     .unwrap();
@@ -1399,6 +1419,8 @@ fn a_deleted_600_part_objects_records_retire_from_every_page() {
             commit_id: CommitId::from_bytes([0xD4; 16]).unwrap(),
             handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x26; 16]).unwrap(),
             now_ns: 1_762_000_000_000_000_000,
+            versioning: None,
+            marker_generation: None,
         },
     ))
     .unwrap();
@@ -1528,6 +1550,8 @@ fn each_unreachable_version_commits_its_gc_handoff_with_the_transaction_that_hid
             commit_id: CommitId::from_bytes([0xD1; 16]).unwrap(),
             handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x26; 16]).unwrap(),
             now_ns: 1_762_000_000_000_000_000,
+            versioning: None,
+            marker_generation: None,
         },
     ))
     .unwrap();
@@ -1549,8 +1573,8 @@ fn each_unreachable_version_commits_its_gc_handoff_with_the_transaction_that_hid
     // a versioned bucket's overwrite keeps the old version readable: no handoff
     let md2 = Mem::default();
     seed_bucket(&md2, &ctx, Versioning::Enabled);
-    put(&md2, &ctx, 0x51);
-    put(&md2, &ctx, 0x52);
+    put_versioned(&md2, &ctx, 0x51);
+    put_versioned(&md2, &ctx, 0x52);
     assert!(handoffs(&md2, &ctx).is_empty());
 }
 
@@ -1578,6 +1602,8 @@ fn the_outbox_consumer_retires_overwritten_and_deleted_versions_from_their_hando
             commit_id: CommitId::from_bytes([0xD2; 16]).unwrap(),
             handoff_event_id: nv_stx_types::id::OutboxEventId::from_bytes([0x26; 16]).unwrap(),
             now_ns: 1_762_000_000_000_000_000,
+            versioning: None,
+            marker_generation: None,
         },
     ))
     .unwrap();
@@ -1620,8 +1646,8 @@ fn the_outbox_consumer_retires_overwritten_and_deleted_versions_from_their_hando
     // a versioned bucket's overwrite writes no handoff: nothing retires, the audit events are passed
     let md2 = Mem::default();
     seed_bucket(&md2, &ctx, Versioning::Enabled);
-    put(&md2, &ctx, 0x61);
-    put(&md2, &ctx, 0x62);
+    put_versioned(&md2, &ctx, 0x61);
+    put_versioned(&md2, &ctx, 0x62);
     let c = block_on(consume_handoffs(
         &md2,
         &scope,
