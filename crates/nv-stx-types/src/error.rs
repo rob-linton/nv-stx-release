@@ -69,6 +69,15 @@ pub enum DomainError {
     ProfileDowngradeForbidden,
     /// A changed trust class (CONF §1.2 L46; INV-DM-12); `DM_IMMUTABLE`.
     TrustClassImmutable,
+    /// A persisted representation field that is absent or zeroed (SEAM-02 §3.10, §3.11; INV-DM-14): never read as
+    /// `none`; `DM_REPRESENTATION_UNKNOWN`.
+    MissingRepresentation,
+    /// A selected provider the namespace does not admit, or that is not installed (SEAM-02 §3.10, INV-DM-16): the
+    /// operation fails and never becomes `none`; `DM_PROFILE_UNSUPPORTED`.
+    ProfileNotAdmitted,
+    /// A change to a bucket's encryption profile (SEAM-02 §3.10, INV-DM-13): a new bucket and a copy instead;
+    /// `DM_IMMUTABLE`.
+    EncryptionProfileImmutable,
 }
 
 impl fmt::Display for DomainError {
@@ -102,6 +111,11 @@ impl fmt::Display for DomainError {
             Self::TrustClassImmutable => {
                 f.write_str("the trust class cannot change; create a new namespace")
             }
+            Self::MissingRepresentation => f.write_str("a representation field is missing"),
+            Self::ProfileNotAdmitted => f.write_str("the selected provider is not admitted"),
+            Self::EncryptionProfileImmutable => f.write_str(
+                "the bucket encryption profile cannot change; create a new bucket and copy",
+            ),
         }
     }
 }
@@ -129,9 +143,14 @@ impl DomainError {
             Self::InvalidUtf8 => dm::DM_INVALID_UTF8,
             Self::ContextWidening => dm::DM_CONTEXT_WIDENING,
             Self::TokenInvalid => dm::DM_TOKEN_INVALID,
-            Self::UnknownProfile | Self::ProfileNotImplemented => dm::DM_PROFILE_UNSUPPORTED,
+            Self::UnknownProfile | Self::ProfileNotImplemented | Self::ProfileNotAdmitted => {
+                dm::DM_PROFILE_UNSUPPORTED
+            }
             Self::UnknownRequiredCapability => dm::DM_UNKNOWN_REQUIRED_CAPABILITY,
-            Self::ProfileDowngradeForbidden | Self::TrustClassImmutable => dm::DM_IMMUTABLE,
+            Self::ProfileDowngradeForbidden
+            | Self::TrustClassImmutable
+            | Self::EncryptionProfileImmutable => dm::DM_IMMUTABLE,
+            Self::MissingRepresentation => dm::DM_REPRESENTATION_UNKNOWN,
         }
     }
 }
@@ -265,6 +284,12 @@ mod tests {
             ),
             (DomainError::ProfileDowngradeForbidden, "DM_IMMUTABLE"),
             (DomainError::TrustClassImmutable, "DM_IMMUTABLE"),
+            (
+                DomainError::MissingRepresentation,
+                "DM_REPRESENTATION_UNKNOWN",
+            ),
+            (DomainError::ProfileNotAdmitted, "DM_PROFILE_UNSUPPORTED"),
+            (DomainError::EncryptionProfileImmutable, "DM_IMMUTABLE"),
             (
                 DomainError::InvalidName {
                     kind: NameKind::ObjectKey,
