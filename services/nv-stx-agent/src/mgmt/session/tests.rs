@@ -3588,6 +3588,7 @@ fn search_forwards_the_session_principal_and_renders_the_page() {
                 last_modified_ms: 1_762_000_000_123,
             }],
             next: Some(vec![0xab, 0x01]),
+            watermark: None,
         }),
     );
     claim(&h, "admin");
@@ -3618,6 +3619,48 @@ fn search_forwards_the_session_principal_and_renders_the_page() {
         (b"a/".as_slice(), 2)
     );
     assert_eq!(s.bucket.as_str(), "photos");
+}
+
+#[test]
+fn search_forwards_the_content_type_and_renders_the_index_watermark() {
+    use nv_stx_metadata::broker::{BrokerAnswer, BrokerOp, SearchPage, Watermark};
+    let d = tmp("search-ct");
+    let (h, seen) = search_host(
+        &d.0,
+        BrokerAnswer::Page(SearchPage {
+            hits: vec![],
+            next: None,
+            watermark: Some(Watermark {
+                snapshot_ts: 42,
+                frontier: vec![3, 0],
+            }),
+        }),
+    );
+    claim(&h, "admin");
+    let token = login(&h, "admin");
+    let body = search_body().replace(
+        r#""page_size":2"#,
+        r#""page_size":2,"content_type":"text/plain""#,
+    );
+    let (status, _, out) = ask(&h, &search_request(Some(&token), &body));
+    assert_eq!(status, 200, "{out}");
+    assert_eq!(
+        out,
+        r#"{"hits":[],"next_cursor":null,"watermark":{"snapshot_ts":"42","frontier":["3","0"]}}"#
+    );
+    {
+        let seen = seen.lock().unwrap();
+        let [r] = seen.as_slice() else {
+            panic!("one broker call: {seen:?}")
+        };
+        let BrokerOp::Search(s) = &r.op;
+        assert_eq!(s.content_type.as_deref(), Some("text/plain"));
+    }
+    // an empty content type is a malformed body, refused before the broker
+    let empty = search_body().replace(r#""page_size":2"#, r#""page_size":2,"content_type":"""#);
+    let (status, _, _) = ask(&h, &search_request(Some(&token), &empty));
+    assert_eq!(status, 400);
+    assert_eq!(seen.lock().unwrap().len(), 1);
 }
 
 #[test]

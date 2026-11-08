@@ -448,6 +448,12 @@ impl<'a> KeyReader<'a> {
     }
 }
 
+/// A reader over tuple components `rest` that follow a prefix the caller already matched byte for byte (an index
+/// scan's fixed `bucket ‖ field ‖ value` prefix, whose typed value has no reader).
+pub(crate) fn tail_reader(rest: &[u8]) -> KeyReader<'_> {
+    KeyReader { rest }
+}
+
 /// Decodes and checks the common header of `key`, returning a reader positioned at the family tuple.
 pub fn read_header(key: &[u8]) -> Result<(KeyHeader, KeyReader<'_>), MdCodecError> {
     if key.len() > MAX_KEY_LEN {

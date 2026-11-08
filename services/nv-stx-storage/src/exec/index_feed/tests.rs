@@ -9,10 +9,13 @@
     clippy::indexing_slicing
 )]
 
+use nv_stx_metadata::authority::ObjectHeadKey;
 use nv_stx_metadata::authority::{FAMILY_INDEX_ENTRY, OutboxEventKey, Record, ambiguous_commit};
 use nv_stx_metadata::key::read_header;
 use nv_stx_metadata::records::outbox::OutboxEvent;
-use nv_stx_metadata::records::publication::{ManifestRootRef, Representation};
+use nv_stx_metadata::records::publication::{
+    HeadSummary, ManifestRootRef, ObjectHead, Representation,
+};
 use nv_stx_types::id::{CommitId, InternalGenerationId};
 use nv_stx_types::name::ObjectKey;
 
@@ -114,6 +117,41 @@ fn version(mem: &Mem, c: &RequestContext, k: &[u8], g: u8, content_type: &[u8]) 
         .lock()
         .unwrap()
         .insert(vk.encode(&scope(c)).unwrap(), (1, body));
+}
+
+/// Stores the ObjectHead of `k` naming generation `g` of `kind` as its current version.
+fn head(mem: &Mem, c: &RequestContext, k: &[u8], g: u8, kind: EntryKind) {
+    let object = kind == EntryKind::Object;
+    let h = ObjectHead {
+        current: generation(g).as_bytes().to_vec(),
+        current_kind: kind as i32,
+        last_version_seq: 1,
+        manifest_root: object.then(|| ManifestRootRef {
+            manifest_id: vec![0x34; 16],
+            page_count: 1,
+            root_digest: vec![0x35; 32],
+            page_format_version: 1,
+        }),
+        summary: Some(HeadSummary {
+            logical_length: if object { 5 } else { 0 },
+            etag: if object { b"\"e\"".to_vec() } else { vec![] },
+            last_modified_ns: 1,
+            storage_class: 0,
+        }),
+        head_revision: 1,
+        last_commit_id: vec![g.wrapping_add(1); 16],
+        ..Default::default()
+    };
+    let hk = ObjectHeadKey {
+        bucket: bucket(),
+        key: key(k),
+    };
+    let mut body = Vec::new();
+    h.encode_body(&mut body).unwrap();
+    mem.rows
+        .lock()
+        .unwrap()
+        .insert(hk.encode(&scope(c)).unwrap(), (1, body));
 }
 
 fn entry_key(content_type: &str, k: &[u8], g: u8) -> IndexEntryKey {
@@ -367,4 +405,63 @@ fn s42d_first_sight_is_building_and_a_stored_ready_state_is_kept() {
     let d = definition(&mem, &c).unwrap();
     assert_eq!(d.index_state().unwrap(), IndexState::Ready);
     assert_eq!(watermark(&mem, &c, P), Some(2));
+}
+
+/// S4.2 (d) backfill (INV-MD-28): objects published before the index was enabled have no event, so the consumer alone
+/// leaves the definition `Building`; the backfill indexes each listable head's current version (not an overwritten
+/// version, not a delete marker) and then declares the definition `Ready` with its watermark. A second backfill does
+/// nothing (the job ended).
+#[test]
+fn s42d_the_backfill_indexes_objects_without_events_then_marks_the_definition_ready() {
+    let (mem, c) = (Mem::default(), ctx());
+    // published before the index: heads and versions, no event (old2 was overwritten: its head names 0x33)
+    version(&mem, &c, b"old", 0x31, b"image/png");
+    head(&mem, &c, b"old", 0x31, EntryKind::Object);
+    version(&mem, &c, b"old2", 0x32, b"text/plain");
+    version(&mem, &c, b"old2", 0x33, b"text/csv");
+    head(&mem, &c, b"old2", 0x33, EntryKind::Object);
+    head(&mem, &c, b"gone", 0x34, EntryKind::DeleteMarker);
+    // the first PUT after enabling: its version, head and object.committed event
+    version(&mem, &c, b"k1", 0x21, b"text/plain");
+    head(&mem, &c, b"k1", 0x21, EntryKind::Object);
+    emitted(
+        &mem,
+        P,
+        1,
+        EventClass::ObjectCommitted,
+        committed(b"k1", 0x21),
+    );
+    let f = IndexFeed::default();
+    f.committed(&c, bucket(), P);
+    block_on(f.run_once(&mem));
+    // the consumer alone: Building, only k1's entry
+    let building = definition(&mem, &c).unwrap();
+    assert_eq!(building.state, IndexState::Building as u32);
+    assert_eq!(entry_rows(&mem).len(), 1);
+    let run = block_on(f.backfill_once(&mem));
+    assert_eq!((run.backfilled, run.readied, run.failed), (3, 1, 0));
+    let ready = definition(&mem, &c).unwrap();
+    assert_eq!(ready.state, IndexState::Ready as u32);
+    assert_eq!(
+        ready.definition_generation,
+        building.definition_generation + 1
+    );
+    assert_eq!(ready.watermark, building.watermark);
+    let mut want: Vec<_> = [
+        entry_key("text/plain", b"k1", 0x21),
+        entry_key("image/png", b"old", 0x31),
+        entry_key("text/csv", b"old2", 0x33),
+    ]
+    .iter()
+    .map(|k| k.encode(&scope(&c)).unwrap())
+    .collect();
+    want.sort();
+    assert_eq!(entry_rows(&mem), want);
+    // the overwritten version and the delete marker have no entry
+    assert!(
+        mem.get::<IndexEntry>(&scope(&c), &entry_key("text/plain", b"old2", 0x32))
+            .is_none()
+    );
+    // the job ended: a second backfill reads and writes nothing
+    assert_eq!(block_on(f.backfill_once(&mem)), IndexRun::default());
 }

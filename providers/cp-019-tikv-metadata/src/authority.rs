@@ -51,7 +51,7 @@ use nv_stx_metadata::authority::{
     MdError, MetadataAuthority, MetadataScope, NamespaceFenceKey, ObjectHeadKey, ObjectSelector,
     ObjectVersionKey, OutboxEventKey, Record, RecordKey, TxnOptions, VersionRecordView, Versioned,
     WriterLockKey, ambiguous_commit, audit_batch_range, check_outbox_run, conflict,
-    outbox_after_range,
+    heads_after_range, outbox_after_range,
 };
 use nv_stx_metadata::error::MdCodecError;
 use nv_stx_metadata::families::validate_key;
@@ -2119,6 +2119,34 @@ impl GuardedTxn for TikvTxn<'_> {
         }
         check_outbox_run(partition, after, limit, &run)?;
         Ok(run)
+    }
+
+    async fn heads_after(
+        &mut self,
+        bucket: BucketId,
+        after: Option<Vec<u8>>,
+        limit: u32,
+    ) -> Result<Vec<(ObjectHeadKey, ObjectHead)>, MdError> {
+        if limit == 0 || limit > MAX_OUTBOX_READ {
+            return Err(MdCodecError::KeyMalformed("head read limit outside 1..=256").into());
+        }
+        // SEAM-03 INV-MD-07: one bucket of this transaction's own 0x10 range, built by the codec under its scope,
+        // bounded by `limit` (INV-MD-08), read at the start timestamp
+        let r = heads_after_range(&self.scope, &bucket, after.as_deref())?;
+        let pairs = self
+            .txn
+            .scan(r.start..r.end, limit)
+            .await
+            .map_err(|e| map_client_error(&e, None))?;
+        let mut out = Vec::new();
+        for p in pairs {
+            let (k, v): (tikv_client::Key, tikv_client::Value) = p.into();
+            let k = Vec::<u8>::from(k);
+            // SEAM-03 INV-MD-05: every row passes the §3.5 owner check before it is released
+            let head = decode::<ObjectHead>(&self.scope, &k, &v)?.record;
+            out.push((ObjectHeadKey::decode_under(&self.scope, &k)?, head));
+        }
+        Ok(out)
     }
 
     async fn last_audit_batch(
