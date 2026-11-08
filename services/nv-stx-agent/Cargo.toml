@@ -68,6 +68,9 @@ nv-stx-journal = { workspace = true }
 # SEAM-01 0.60 (nv-stx ruling on WP-D0-04 task 4 Q2, option (a)): rustix with the fs feature only, for the
 # nv-stx-helper bin's `prepare` walker (SEAM-19 0.30 prepare rules): openat2 with RESOLVE_BENEATH, RESOLVE_NO_SYMLINKS
 # and RESOLVE_NO_MAGICLINKS from a root directory fd, fstat and fgetxattr; no write call, never libc, process or net.
+# WP-D0-02 (B) 2b (XO ruling (ii)): the helper's `core-update` also writes through it, beneath checked directory fds
+# only: mkdirat and openat(O_CREAT|O_EXCL|O_NOFOLLOW) of its root-only install directory and file, fchmod, fsync, and
+# unlinkat of that file and of the consumed queue request. `prepare` still makes no write call.
 # A package edge serves both bins, so the limit to the helper bin is enforced by review, not by a tool
 rustix = { workspace = true, features = ["fs"] }
 # SEAM-01 0.58 (nv-stx's A6 ruling, 4 November 2026): one `tracing` event per terminal outcome of the service main
@@ -89,6 +92,9 @@ bytes = { workspace = true }
 # S1.18 slice 1: the supervisor's tests drive CP-023's own nvpv/1 serve loop on a thread as the provider. A dev edge
 # only: check-layers counts no dev edge (INV-WS-07/-09 walk normal edges), and no agent artifact links a provider
 nv-stx-cp-023-admin = { workspace = true }
+# Tests only: the helper's core-update tests build their core .deb inputs with the producer's `deb` writer, as
+# nv-stx-package's core_deb tests do. Never a normal dependency
+nv-stx-build = { workspace = true }
 
 [lints]
 workspace = true

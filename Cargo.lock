@@ -2009,6 +2009,7 @@ dependencies = [
  "http",
  "nv-stx-admission",
  "nv-stx-auth",
+ "nv-stx-build",
  "nv-stx-config",
  "nv-stx-console-proto",
  "nv-stx-cp-023-admin",
