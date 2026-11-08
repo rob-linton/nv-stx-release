@@ -154,6 +154,31 @@ where
     }
 }
 
+impl<E, S, P, G, O, K, R, H> crate::broker::BrokerServe for MetaHost<E, S, P, G, O, K, R, H>
+where
+    E: EndpointDirectory + Send + Sync + 'static,
+    S: ServiceAssignments + Send + Sync + 'static,
+    P: PolicyStateStore + Send + Sync + 'static,
+    G: GuardStandIns + Send + Sync + 'static,
+    O: Send + Sync + 'static,
+    K: Clock + Send + Sync + 'static,
+    R: TokenRootRing + Send + Sync + 'static,
+    H: HolderDirectory + Send + Sync + 'static,
+{
+    /// S4.2 c: one broker call on the process runtime from the connection's own thread (never a runtime worker),
+    /// bounded by [`crate::broker::CALL_BOUND`].
+    fn serve_broker(&self, role: nv_stx_types::topology::ServiceRole, body: &[u8]) -> Vec<u8> {
+        let bound = crate::broker::CALL_BOUND;
+        let served = self.rt.block_on(async {
+            tokio::time::timeout(bound, self.adapter.serve_broker(role, body)).await
+        });
+        served.unwrap_or_else(|_| {
+            tracing::warn!(bound_ms = ?bound.as_millis(), "broker call ran out of its bound");
+            crate::broker::deadline_refusal()
+        })
+    }
+}
+
 /// One META call's outcome as the session reports it: a bound that ran out is `ERR_DEADLINE_EXCEEDED`.
 fn served_outcome(
     served: Result<Result<Zeroizing<Vec<u8>>, ServeMetaError>, tokio::time::error::Elapsed>,
