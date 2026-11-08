@@ -294,4 +294,5 @@ mod groups;
 mod keys;
 mod registry;
 mod restart;
+mod role;
 mod roles;

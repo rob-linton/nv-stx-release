@@ -58,7 +58,6 @@ use h2::server::SendResponse;
 use h2::{RecvStream, SendStream};
 use http::{Method, Request, Response, StatusCode};
 use nv_stx_console_proto::action_groups::ActionGroup;
-use nv_stx_console_proto::binding::ConsoleRole;
 use nv_stx_console_proto::cbor::BodyError;
 use nv_stx_console_proto::envelope::{
     BodyDescriptor, ChannelOp, ChannelRequest, ChannelResponse, DELEGATION_TTL_MS,
@@ -837,6 +836,10 @@ async fn session(
     ) else {
         return session_error(&mut send, err::ERR_INTERNAL);
     };
+    // D329a-R5: the stored role, the one this console's redeem gave the card
+    let Some(console_role) = super::role::wire_role(console) else {
+        return session_error(&mut send, err::ERR_INTERNAL);
+    };
     let hb = console.channels.heartbeat_ms();
     let limits = ChannelLimits::DEFAULT.negotiate(&hello.limits_offer);
     let ack = HelloAck {
@@ -844,7 +847,7 @@ async fn session(
         proto_minor: PROTO_MINOR,
         features_required: FeatureSet::EMPTY,
         console_id: console.store.identity().console_id,
-        console_role: ConsoleRole::Pdk,
+        console_role,
         session_id,
         binding_generation: hello.binding_generation,
         credential_status: CredentialStatus::Ok,

@@ -209,6 +209,12 @@ pub(crate) async fn create(
     else {
         return malformed();
     };
+    // D329a-R4: a production console's ceiling excludes dev; no grant is minted
+    if let Err(code) =
+        super::role::refuse_dev_on_production(console, actions.iter().map(|a| a.name()))
+    {
+        return Answer::Problem(code, None);
+    }
     allowed.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
     allowed.dedup_by(|a, b| a.as_bytes() == b.as_bytes());
     actions.sort_by_key(|a| a.code());
