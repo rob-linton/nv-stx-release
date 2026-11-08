@@ -1311,7 +1311,7 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
         // from here metadata may reference the records (chunk staging included): the stream's segments are kept
         self.publish_began = true;
         let published = publisher.publish(&req).await;
-        // SEAM-14 owner ruling (i): the publication ended (committed, refused or ambiguous), so the pass is consumed
+        // the publication ended (committed, refused or ambiguous), so the pass is consumed (SEAM-14 owner ruling (i))
         let gate_refused = gate.and_then(|g| g.refused.into_inner().ok().flatten());
         self.pass = None;
         // the re-run refused inside an attempt, before any write: answered exactly as a step-3 refusal
