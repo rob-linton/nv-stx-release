@@ -75,6 +75,7 @@ pub(crate) mod import;
 pub(crate) mod issuer;
 pub(crate) mod jobs;
 pub(crate) mod local;
+pub(crate) mod operations;
 pub(crate) mod packages;
 pub(crate) mod role;
 pub(crate) mod rollout;
@@ -259,6 +260,9 @@ impl Console {
             egress_policy: Arc::new(nv_stx_net::egress::ProductionPolicy),
             resolver: Arc::new(nv_stx_net::egress::SystemResolver),
         })
+        // slice 3a R3: an import still pending at open was interrupted by a restart; it fails, and the console does not
+        // start if that cannot be recorded
+        .filter(|c| crate::store::import_op::sweep_interrupted(&c.store, enroll::now_ms()).is_ok())
     }
 
     /// Test only: this console with another egress policy and resolver (the end-to-end import test's loopback server).
@@ -1076,7 +1080,13 @@ async fn route<S: AsyncRead + Unpin>(
             .await
         }
         // WP-D3-29 task 2 slice 2: import by reference (console:packages.import)
-        ("POST", import::PLUGIN_PACKAGES_PATH) => import::import(&body, &session, console).await,
+        ("POST", import::PLUGIN_PACKAGES_PATH) => {
+            import::import(&body, &head.all("idempotency-key"), &session, console).await
+        }
+        // slice 3a: the caller's own import operation (console:packages.import)
+        ("GET", t) if operations::item(t).is_some() => {
+            operations::get(operations::item(t).unwrap_or_default(), &session, console)
+        }
         // WP-D3-29 task 2: the package sources (console:sources.admin, every row)
         ("POST", sources::PACKAGE_SOURCES_PATH) => sources::create(&body, &session, console).await,
         ("GET", sources::PACKAGE_SOURCES_PATH) => sources::list(console),
@@ -1469,6 +1479,7 @@ const fn reason(status: u16) -> &'static str {
     match status {
         200 => "OK",
         201 => "Created",
+        202 => "Accepted",
         400 => "Bad Request",
         401 => "Unauthorized",
         403 => "Forbidden",
