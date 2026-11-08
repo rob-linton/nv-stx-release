@@ -198,10 +198,20 @@ where
     ) -> Result<Page, MdError> {
         let from = match (from, req.versions.and_then(|v| v.after)) {
             (Some(f), _) => f,
+            // S4.6 slice 3b review H1 (XO: a prefix-conditioned list policy makes the prefix an authz boundary): a
+            // key-marker outside the prefix names no version to resume after; its versions are never read
+            (None, Some(_)) if !req.start_after.starts_with(&req.prefix) => {
+                scan.after_all_versions(&req.start_after)?
+            }
             (None, Some(m)) => after_marker(snap, scope, scan, req, m).await?,
             (None, None) => return Err(MdError::builder(err::ERR_INTERNAL).build()),
         };
         let start = from.max(range.start.clone());
+        // a start at or past the prefix range's end (a marker key after the prefix) is an empty, non-truncated page:
+        // never that key's versions, which lie outside the range
+        if start >= range.end {
+            return PageBuilder::new(scan, &req.prefix, &req.delimiter, req.max_keys).finish(None);
+        }
         if req.versions.is_some() {
             versions_page(snap, scope, scan, req, start, range.end).await
         } else {

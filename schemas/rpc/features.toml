@@ -138,6 +138,12 @@ first_stage = "DEV-0"
 meaning = "A single-shot PutObject posts its first Dispatch.early_windows windows before Accepted, up to the storage HELLO's max_early_windows (D36 (c))"
 
 [[feature]]
+bit = 21
+name = "meta.list-versions"
+first_stage = "DEV-0"
+meaning = "C2 ListObjects versions mode: ListObjectsRequest fields 9-10, ListEntry fields 5-8 (S4.6 slice 3b)"
+
+[[feature]]
 bit = 64
 name = "conf.ext-context"
 first_stage = "C1 (reserved)"

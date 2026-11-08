@@ -93,8 +93,8 @@ def cases():
     add("peer-requires-bit-64", side(BASE, CORE), side(BASE | b(64), b(64)))
     add("we-require-peer-lacks", side(BASE | b(13), b(13)), side(BASE, CORE))
     add("both-require-each-lacks", side(BASE | b(13), b(13)), side(BASE | b(14), b(14)))
-    # bit 19 is the first unregistered bit (bit 17 is exec.complete-continuation and bit 18 permit.crc32c since
-    # 7 November 2026)
+    # bit 22 is the first unregistered bit (bit 17 is exec.complete-continuation and bit 18 permit.crc32c since
+    # 7 November 2026, bit 19 transport.local-relay, bit 20 exec.early-windows, bit 21 meta.list-versions)
     add("peer-reserved-supported", side(BASE, CORE), side(BASE | b(21), CORE))
     add("peer-reserved-required", side(BASE, CORE), side(BASE | b(127), b(127)))
     add("peer-reserved-bit-63", side(BASE, CORE), side(BASE | b(63), CORE))

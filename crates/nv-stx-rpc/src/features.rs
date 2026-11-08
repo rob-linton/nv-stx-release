@@ -53,6 +53,10 @@ impl Feature {
     /// A single-shot PutObject posts its first `Dispatch.early_windows` windows before `Accepted`, up to the storage
     /// HELLO's `max_early_windows` (D36 lever (c)).
     pub const EXEC_EARLY_WINDOWS: Feature = Feature(20);
+    /// (S4.6 slice 3b) C2 `ListObjects` versions mode: `ListObjectsRequest` fields 9-10 and `ListEntry` fields 5-8. A
+    /// storage without it would ignore field 9 and answer a head page, so the lb sends a versions request only when it
+    /// is negotiated.
+    pub const META_LIST_VERSIONS: Feature = Feature(21);
     /// Confidential extension context claims (C1, reserved).
     pub const CONF_EXT_CONTEXT: Feature = Feature(64);
 
@@ -79,6 +83,7 @@ impl Feature {
         Feature::PERMIT_CRC32C,
         Feature::TRANSPORT_LOCAL_RELAY,
         Feature::EXEC_EARLY_WINDOWS,
+        Feature::META_LIST_VERSIONS,
         Feature::CONF_EXT_CONTEXT,
     ];
 
@@ -116,6 +121,7 @@ impl Feature {
             18 => "permit.crc32c",
             19 => "transport.local-relay",
             20 => "exec.early-windows",
+            21 => "meta.list-versions",
             64 => "conf.ext-context",
             _ => "reserved",
         }
@@ -134,7 +140,7 @@ pub struct FeatureSet(u128);
 impl FeatureSet {
     /// No bit.
     pub const EMPTY: FeatureSet = FeatureSet(0);
-    /// Every registered bit (bits 0-20 and 64).
+    /// Every registered bit (bits 0-21 and 64).
     pub const REGISTERED: FeatureSet = FeatureSet(0x0000_0000_0000_0001_0000_0000_001F_FFFF);
 
     /// The raw 128-bit value.
