@@ -828,10 +828,13 @@ fn relay_offered() -> bool {
 pub(crate) fn early_windows_cap() -> u32 {
     static CAP: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *CAP.get_or_init(|| {
-        std::env::var("NVSTX_STORAGE_EARLY_WINDOWS")
+        let cap = std::env::var("NVSTX_STORAGE_EARLY_WINDOWS")
             .ok()
             .and_then(|v| v.parse::<u32>().ok())
-            .map_or(0, |k| k.min(crate::exec::route_put::CREDITS))
+            .map_or(0, |k| k.min(crate::exec::route_put::CREDITS));
+        // once per process: an A/B reads which arm offered bit 20 from storage's own log
+        tracing::info!(early_windows = cap, "storage: early-window cap");
+        cap
     })
 }
 
