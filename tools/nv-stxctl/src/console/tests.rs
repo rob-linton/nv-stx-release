@@ -454,7 +454,8 @@ fn serve_script(
             if len > 0 && tls.read_exact(&mut rest).is_ok() {
                 got.extend_from_slice(&rest);
             }
-            if got.ends_with(b"\r\n\r\n") || len > 0 {
+            // status 0: read the request, then close with no answer (a lost answer)
+            if status != 0 && (got.ends_with(b"\r\n\r\n") || len > 0) {
                 let resp = format!(
                     "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
                     body.len()
@@ -857,6 +858,103 @@ fn deny_looks_up_the_user_code_then_denies_that_authorization() {
         ],
         vec!["console", "authorizations", "deny", "AB&state=x"],
         vec!["console", "authorizations", "list", "--reason", "x"],
+    ] {
+        let (code, _, err) = f.call(&f.pin, &bad);
+        assert_eq!(code, EXIT_USAGE, "{bad:?}: {err}");
+        assert!(no_connection(&f.l), "{bad:?} connected");
+    }
+    let _ = std::fs::remove_dir_all(&f.d);
+}
+
+/// `console devices revoke|remove <node_id>`. ALLOW: revoke posts `{reason}` to the item's `credentials/revoke`; remove
+/// is a `DELETE` of the item with no body. DENY: a read-only administrator's `AUZ_DENIED` is 4; a wrong pin is 13 with
+/// no request byte; a request sent whose answer never came is 12 (`outcome_unknown`, never "nothing done"); bad IDs
+/// and a `--reason` on remove are refused before any connection.
+#[test]
+fn devices_revoke_and_remove_end_the_consoles_management() {
+    let f = Fixture::new("dend");
+    let nd = "nd_00000000000000000000000001";
+    let revoke = ["console", "devices", "revoke", nd, "--reason", "lost card"];
+    let remove = ["console", "devices", "remove", nd];
+    let view = r#"{"node_id":"nd_00000000000000000000000001","state":"revoked"}"#;
+
+    let got = serve_script(&f.l, &f.cfg, vec![(200, view)]);
+    let (code, out, err) = f.call(&f.pin, &revoke);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(out, format!("{view}\n"));
+    let req = String::from_utf8(got.recv().unwrap()).unwrap();
+    assert!(
+        req.starts_with(&format!(
+            "POST /v1/system/registered-devices/{nd}/credentials/revoke HTTP/1.1\r\n"
+        )),
+        "{req}"
+    );
+    assert!(
+        req.contains("\r\nAuthorization: Bearer nvx1a_adminsecret\r\n"),
+        "{req}"
+    );
+    let (_, body) = req.split_once("\r\n\r\n").unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(body).unwrap(),
+        serde_json::json!({"reason": "lost card"})
+    );
+
+    let got = serve_script(&f.l, &f.cfg, vec![(200, view)]);
+    let (code, _, err) = f.call(&f.pin, &remove);
+    assert_eq!(code, 0, "{err}");
+    let req = String::from_utf8(got.recv().unwrap()).unwrap();
+    assert!(
+        req.starts_with(&format!(
+            "DELETE /v1/system/registered-devices/{nd} HTTP/1.1\r\n"
+        )),
+        "{req}"
+    );
+    assert!(
+        req.contains("\r\nAuthorization: Bearer nvx1a_adminsecret\r\n"),
+        "{req}"
+    );
+    assert!(
+        req.ends_with("\r\n\r\n") && !req.to_ascii_lowercase().contains("content-length"),
+        "{req}"
+    );
+
+    for verb in [&revoke[..], &remove[..]] {
+        let got = serve_script(&f.l, &f.cfg, vec![(403, DENIED)]);
+        let (code, _, err) = f.call(&f.pin, verb);
+        assert_eq!(code, 4, "{verb:?}: {err}");
+        let _ = got.recv().unwrap();
+
+        let got = serve_script(&f.l, &f.cfg, vec![(0, "")]);
+        let (code, _, err) = f.call(&f.pin, verb);
+        assert_eq!(
+            code, 12,
+            "{verb:?}: a lost answer to a mutation is outcome_unknown: {err}"
+        );
+        assert!(!got.recv().unwrap().is_empty());
+
+        let mut other = f.pin;
+        other[9] ^= 1;
+        let got = serve_script(&f.l, &f.cfg, vec![(200, view)]);
+        let (code, _, err) = f.call(&other, verb);
+        assert_eq!(code, 13, "{verb:?}: {err}");
+        assert!(
+            got.recv().unwrap().is_empty(),
+            "a wrong pin must send no request byte"
+        );
+    }
+
+    for bad in [
+        vec!["console", "devices", "revoke", "nd_x"],
+        vec!["console", "devices", "remove", "../authorizations"],
+        vec!["console", "devices", "remove", nd, "--reason", "x"],
+        vec![
+            "console",
+            "devices",
+            "revoke",
+            nd,
+            "--fingerprint",
+            "nvfp1:x",
+        ],
     ] {
         let (code, _, err) = f.call(&f.pin, &bad);
         assert_eq!(code, EXIT_USAGE, "{bad:?}: {err}");

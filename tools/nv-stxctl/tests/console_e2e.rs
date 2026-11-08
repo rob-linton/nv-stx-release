@@ -409,4 +409,12 @@ fn console_devices_list_reaches_the_real_console_pinned_by_its_anchor() {
     let stderr = String::from_utf8_lossy(&o.stderr);
     assert_eq!(o.status.code(), Some(5), "{stderr}");
     assert!(stderr.contains("nothing denied"), "{stderr}");
+
+    // slice 5, DENY: revoking or removing a card the console has not registered is its concealed 404 (5)
+    for verb in ["revoke", "remove"] {
+        let o = auth(&["console", "devices", verb, "nd_00000000000000000000000001"]);
+        let stderr = String::from_utf8_lossy(&o.stderr);
+        assert_eq!(o.status.code(), Some(5), "{verb}: {stderr}");
+        assert!(stderr.contains("HTTP 404"), "{verb}: {stderr}");
+    }
 }
