@@ -788,6 +788,7 @@ fn cli_calls_resolve_to_their_operations() {
             }),
         ),
         ("system health show", get(Command::SystemHealthShow)),
+        ("system metrics", get(Command::SystemMetrics)),
         ("config show", get(Command::ConfigShow)),
         ("me show", get(Command::MeShow)),
         ("search", client.search_head(2).unwrap()),
@@ -2210,6 +2211,86 @@ fn system_audit_list_runs_readiness_free_against_the_double() {
     assert!(cursor_lines(&err).is_empty(), "{err}");
 }
 
+/// S4.22 step 2: `system metrics` parses with no word or option after it; an extra word, `--cursor`, `--page-size` and
+/// `--node` are usage errors; the target is exactly `GET /v1/system/metrics` with no query.
+#[test]
+fn the_metrics_verb_parses() {
+    let g = ["--endpoint", "https://h:1", "--ca-file", "/c"];
+    let parse = |words: &[&str]| parse_argv(&[&g[..], words].concat()).map(|r| r.command);
+    assert_eq!(parse(&["system", "metrics"]), Ok(Command::SystemMetrics));
+    // --output stays accepted (S6-R9)
+    assert_eq!(
+        parse_argv(&[&g[..], &["--output", "json", "system", "metrics"]].concat())
+            .map(|r| (r.command, r.output)),
+        Ok((Command::SystemMetrics, Output::Json))
+    );
+    for bad in [
+        &["system", "metrics", "x"][..],
+        &["system", "metrics", "--cursor", "1"],
+        &["system", "metrics", "--page-size", "1"],
+        &["system", "metrics", "--node", ND],
+        &["system", "metric"],
+    ] {
+        assert!(parse(bad).is_err(), "{bad:?}");
+    }
+    assert!(USAGE.contains("\n          system metrics\n"));
+    assert_eq!(
+        get_target(&Command::SystemMetrics),
+        Some("/v1/system/metrics".to_owned())
+    );
+}
+
+/// A system-scope exposition as the agent serves it: no trailing newline is added by the CLI, so the last byte is the
+/// renderer's own.
+const EXPOSITION: &str = "# HELP nvstx_core_memory_bytes CPU and memory pressure (MVP §16 L1093); RSS/PSS/cgroup (ADMIN §1.2 L52)\n\
+# TYPE nvstx_core_memory_bytes gauge\n\
+nvstx_core_memory_bytes{service=\"agent\",kind=\"rss\"} 1263616\n";
+
+/// A 403 `AUZ_DENIED` problem, as the agent renders it.
+const FORBIDDEN: &str = "{\"type\":\"urn:nv-stx:problem:permission_denied\",\"title\":\"Permission denied\",\
+\"status\":403,\"code\":\"permission_denied\",\"detail_code\":\"AUZ_DENIED\",\"detail\":\"Denied.\",\
+\"request_id\":\"rq_00000000000000000000000000\",\"retry\":{\"class\":\"no\"},\"effect\":\"none\"}";
+
+/// `system metrics` end to end against the serving double: it sends exactly `GET /v1/system/metrics HTTP/1.1`; stdout
+/// is the text body byte for byte in table and json mode alike (no newline added), and an empty exposition prints
+/// nothing. A 403 problem prints the problem, says "HTTP 403" on stderr and exits by the problem's kind.
+#[test]
+fn system_metrics_runs_against_the_double() {
+    const TEXT: &str = "text/plain; version=0.0.4; charset=utf-8";
+    for (output, tag) in [(Output::Table, "metrics-t"), (Output::Json, "metrics-j")] {
+        let (code, out, lines, _) = run_seq_typed(
+            Command::SystemMetrics,
+            output,
+            vec![(200, EXPOSITION.to_owned())],
+            TEXT,
+            tag,
+        );
+        assert_eq!(code, 0, "{output:?}");
+        assert_eq!(lines, vec!["GET /v1/system/metrics HTTP/1.1".to_owned()]);
+        assert_eq!(out, EXPOSITION.as_bytes(), "{output:?}: byte for byte");
+    }
+    let (code, out, _, _) = run_seq_typed(
+        Command::SystemMetrics,
+        Output::Table,
+        vec![(200, String::new())],
+        TEXT,
+        "metrics-empty",
+    );
+    assert_eq!((code, out), (0, Vec::new()));
+
+    let (code, out, lines, err) = run_seq_err(
+        Command::SystemMetrics,
+        Output::Table,
+        vec![(403, FORBIDDEN.to_owned())],
+        "metrics-403",
+    );
+    assert_eq!(lines.len(), 1);
+    assert_eq!(code, problem_exit(FORBIDDEN.as_bytes()));
+    assert!(code != 0 && code != EXIT_INTERNAL, "exits by kind: {code}");
+    assert!(err.contains("HTTP 403"), "{err}");
+    assert_eq!(out, format!("{FORBIDDEN}\n").into_bytes());
+}
+
 /// A resource policy view v1 body.
 const RPOL: &str = r#"{"node_id":"nd_00000000000000000000000001","authority_scope":"node","source":"node_config","policy_revision":null,"preset":"empty-core@2","state_budget_bytes":"16777216","staging_budget_bytes":"18446744073709551615","enforced":{"staging_budget_bytes":"2147483648","state_budget_bytes":null}}"#;
 
@@ -2348,10 +2429,12 @@ fn node_resource_policy_get_runs_readiness_then_the_item() {
 
 const ND: &str = "nd_00000000000000000000000001";
 
-/// Serves one connection per answer, in order: each keeps the request head and answers `(status, body)`.
+/// Serves one connection per answer, in order: each keeps the request head and answers `(status, body)`, a 2xx as
+/// `ok_type` (`application/json` for every JSON route; the metrics route's text exposition otherwise).
 fn serve_seq(
     cfg: Arc<ServerConfig>,
     answers: Vec<(u16, String)>,
+    ok_type: &'static str,
 ) -> (u16, std::sync::mpsc::Receiver<String>) {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = l.local_addr().unwrap().port();
@@ -2370,7 +2453,7 @@ fn serve_seq(
             }
             let _ = tx.send(String::from_utf8(head).unwrap());
             let kind = if status < 300 {
-                "application/json"
+                ok_type
             } else {
                 "application/problem+json"
             };
@@ -2404,7 +2487,18 @@ fn run_seq_err(
     answers: Vec<(u16, String)>,
     tag: &str,
 ) -> (u8, Vec<u8>, Vec<String>, String) {
-    run_seq_waiting(command, output, None, Pace::REAL, answers, tag)
+    run_seq_typed(command, output, answers, "application/json", tag)
+}
+
+/// `run_seq_err` against a double that answers a 2xx as `ok_type`.
+fn run_seq_typed(
+    command: Command,
+    output: Output,
+    answers: Vec<(u16, String)>,
+    ok_type: &'static str,
+    tag: &str,
+) -> (u8, Vec<u8>, Vec<String>, String) {
+    run_seq_full(command, output, None, Pace::REAL, answers, ok_type, tag)
 }
 
 /// `run_seq_err` with `--wait`'s limit `wait` and the pacing `pace` (WP-D1-14).
@@ -2416,11 +2510,24 @@ fn run_seq_waiting(
     answers: Vec<(u16, String)>,
     tag: &str,
 ) -> (u8, Vec<u8>, Vec<String>, String) {
+    run_seq_full(command, output, wait, pace, answers, "application/json", tag)
+}
+
+/// `--wait`'s limit, the pacing and the 2xx content type together.
+fn run_seq_full(
+    command: Command,
+    output: Output,
+    wait: Option<Duration>,
+    pace: Pace,
+    answers: Vec<(u16, String)>,
+    ok_type: &'static str,
+    tag: &str,
+) -> (u8, Vec<u8>, Vec<String>, String) {
     let d = tmp(tag);
     std::fs::create_dir_all(&d).unwrap();
     let (cfg, ca) = card(&d);
     let n = answers.len();
-    let (port, heads) = serve_seq(cfg, answers);
+    let (port, heads) = serve_seq(cfg, answers, ok_type);
     let mut r = remote(port, ca);
     r.token_file = Some(token_file(&d, "tok", "nvx1a_secretvalue\n", 0o600));
     r.command = command;

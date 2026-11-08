@@ -803,7 +803,11 @@ fn served_host(
             .unwrap()
             .0
             .with_packages(Some(Arc::new(store)))
-            .with_console(Some(Arc::new(console))),
+            .with_console(Some(Arc::new(console)))
+            // the metrics route answers its documented 200 from a wired source, not the 503 of a host without one
+            .with_metrics(Some(Arc::new(
+                super::super::metrics_read::HostMetrics::new(SmapsText(SMAPS_BOTH)),
+            ))),
     );
     (poll_rt, h, journal)
 }
@@ -886,9 +890,10 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
             ops.push((method.to_owned(), path.to_owned()));
         }
     }
-    // 30 = S4.2 c's POST /v1/search beside S5c's GET /v1/system/config (29), S6m's GET /v1/system/audit (28), S6l's
-    // resource-policy (27), S6k's topology (26), S6j's resource-ownership (25) and S6h's PUT /v1/system/trust (24)
-    assert_eq!(ops.len(), 30, "the routes this host serves: {ops:?}");
+    // 31 = S4.22 step 2's GET /v1/system/metrics beside S4.2 c's POST /v1/search (30), S5c's GET /v1/system/config
+    // (29), S6m's GET /v1/system/audit (28), S6l's resource-policy (27), S6k's topology (26), S6j's
+    // resource-ownership (25) and S6h's PUT /v1/system/trust (24)
+    assert_eq!(ops.len(), 31, "the routes this host serves: {ops:?}");
     assert_eq!(reserved.len(), 1, "the Reserved rows: {reserved:?}");
     assert_eq!(local_only.len(), 1, "the LocalOnly rows: {local_only:?}");
     // logout revokes the bearer, so it runs last
@@ -3961,4 +3966,503 @@ fn search_without_a_reachable_broker_is_503() {
     let token = login(&h2, "admin");
     let (status, _, body) = ask(&h2, &search_request(Some(&token), &search_body()));
     assert_eq!(status, 503, "{body}");
+}
+
+/// S4.22 step 2: an `smaps_rollup` with both readings.
+const SMAPS_BOTH: &str = "Rss:   1234 kB\nPss:   1000 kB\nShared_Clean: 8 kB\n";
+
+/// Footprint sources whose `smaps_rollup` is `.0`; everything else reads nothing.
+struct SmapsText(&'static str);
+
+impl crate::footprint::FootprintSources for SmapsText {
+    fn read_file(&self, path: &Path) -> std::io::Result<String> {
+        if path == Path::new(crate::footprint::SMAPS_ROLLUP) {
+            Ok(self.0.to_owned())
+        } else {
+            Err(std::io::Error::from(std::io::ErrorKind::NotFound))
+        }
+    }
+    fn systemctl_show(&self, _: &str, _: &[&str]) -> std::io::Result<String> {
+        Err(std::io::Error::from(std::io::ErrorKind::NotFound))
+    }
+    fn dir_apparent_size(&self, _: &Path) -> Result<u64, &'static str> {
+        Err("missing")
+    }
+    fn monotonic_ms(&self) -> Option<u64> {
+        Some(5_000)
+    }
+    fn wall_unix_millis(&self) -> Option<u64> {
+        Some(1_762_300_000_000)
+    }
+    fn path_exists(&self, _: &Path) -> bool {
+        false
+    }
+}
+
+/// A metric source that answers fixed families (any scope), as a role's series would arrive.
+struct FixedFamilies(Vec<nv_stx_telemetry::export::prometheus::Family>);
+
+impl super::super::metrics_read::SystemMetricSource for FixedFamilies {
+    fn families(&self) -> Vec<nv_stx_telemetry::export::prometheus::Family> {
+        self.0.clone()
+    }
+}
+
+/// The agent's own readings over `text`, as the serving host wires them.
+fn agent_metrics(text: &'static str) -> Arc<dyn super::super::metrics_read::SystemMetricSource> {
+    Arc::new(super::super::metrics_read::HostMetrics::new(SmapsText(
+        text,
+    )))
+}
+
+/// A host for node `n` with `metrics` wired, over a journal the test keeps.
+fn metrics_host(
+    j: &Arc<Mutex<Store>>,
+    n: u8,
+    metrics: Option<Arc<dyn super::super::metrics_read::SystemMetricSource>>,
+) -> Arc<ClaimHost> {
+    let dj: Arc<Mutex<dyn Journal>> = j.clone();
+    Arc::new(
+        ClaimHost::open(dj, node(n), 1_762_400_000_000)
+            .unwrap()
+            .0
+            .with_metrics(metrics),
+    )
+}
+
+/// `GET /v1/system/metrics<query>` as `nv-stxctl system metrics` sends it (`get_request`, the CLI's builder).
+fn metrics_get(h: &Arc<ClaimHost>, query: &str, t: Option<&str>) -> (u16, String, String) {
+    let target = format!("{}{query}", nv_stx_mgmt_api::metrics::METRICS_PATH);
+    let rq =
+        nv_stx_mgmt_api::health::get_request(&target, "node:7443", t, "nv-stxctl/test").unwrap();
+    ask(h, rq.as_bytes())
+}
+
+/// The exposition of `nvstx_core_memory_bytes` for rss 1234 kB and pss 1000 kB, byte for byte. The HELP text is
+/// written out here (the registry row's basis), not taken from the descriptor the renderer reads.
+const AGENT_MEMORY_GOLDEN: &str = "\
+# HELP nvstx_core_memory_bytes CPU and memory pressure (MVP §16 L1093); RSS/PSS/cgroup (ADMIN §1.2 L52)
+# TYPE nvstx_core_memory_bytes gauge
+nvstx_core_memory_bytes{service=\"agent\",kind=\"rss\"} 1263616
+nvstx_core_memory_bytes{service=\"agent\",kind=\"pss\"} 1024000
+";
+
+/// The media type of the 200, written out (not the mgmt-api const the agent uses).
+const TEXT_0_0_4: &str = "content-type: text/plain; version=0.0.4; charset=utf-8";
+
+/// A harness-only oracle of the text exposition 0.0.4 grammar, independent of the renderer: every line is
+/// `# HELP <name> <text>`, `# TYPE <name> counter|gauge|histogram` or `<name>[{k="v",..}] <value>`; each family's TYPE
+/// precedes its samples and no family repeats; a non-empty body ends in "\n"; every sample's family is a registered
+/// row exported at system scope, and every label key is declared on that row. Returns the sample lines.
+fn system_exposition_lines(body: &str) -> Vec<String> {
+    use nv_stx_telemetry::metric::{ScopeClass, metrics};
+    let row = |name: &str| {
+        let d = metrics::ALL
+            .iter()
+            .find(|d| d.name == name)
+            .unwrap_or_else(|| panic!("{name} is not a registered metric"));
+        assert!(d.allows(ScopeClass::System), "{name} is not a system row");
+        *d
+    };
+    if body.is_empty() {
+        return Vec::new();
+    }
+    assert!(body.ends_with('\n'), "ends in a newline: {body:?}");
+    let mut typed: Vec<String> = Vec::new();
+    let mut helped: Vec<String> = Vec::new();
+    let mut current: Option<(String, String)> = None;
+    let mut samples = Vec::new();
+    for line in body.lines() {
+        if let Some(rest) = line.strip_prefix("# HELP ") {
+            let (name, text) = rest.split_once(' ').unwrap_or_else(|| panic!("{line}"));
+            assert!(!text.is_empty(), "{line}");
+            row(name);
+            assert!(!helped.contains(&name.to_owned()), "HELP repeats: {line}");
+            helped.push(name.to_owned());
+        } else if let Some(rest) = line.strip_prefix("# TYPE ") {
+            let (name, ty) = rest.split_once(' ').unwrap_or_else(|| panic!("{line}"));
+            assert!(
+                ["counter", "gauge", "histogram"].contains(&ty),
+                "type: {line}"
+            );
+            row(name);
+            assert!(!typed.contains(&name.to_owned()), "family repeats: {line}");
+            typed.push(name.to_owned());
+            current = Some((name.to_owned(), ty.to_owned()));
+        } else {
+            assert!(!line.starts_with('#'), "unknown comment: {line}");
+            let (series, value) = line.rsplit_once(' ').unwrap_or_else(|| panic!("{line}"));
+            assert!(
+                value == "+Inf"
+                    || value == "-Inf"
+                    || value == "NaN"
+                    || value.parse::<f64>().is_ok(),
+                "value: {line}"
+            );
+            let (name, labels) = match series.split_once('{') {
+                Some((n, l)) => (n, l.strip_suffix('}').unwrap_or_else(|| panic!("{line}"))),
+                None => (series, ""),
+            };
+            let (family, ty) = current
+                .clone()
+                .unwrap_or_else(|| panic!("no TYPE before {line}"));
+            let base = if ty == "histogram" {
+                ["_bucket", "_sum", "_count"]
+                    .iter()
+                    .find_map(|s| name.strip_suffix(s))
+                    .unwrap_or_else(|| panic!("histogram series: {line}"))
+            } else {
+                name
+            };
+            assert_eq!(base, family, "a sample of its TYPE's family: {line}");
+            let d = row(base);
+            // k="v" pairs, comma-separated; a value may hold an escaped quote
+            let mut rest = labels;
+            while !rest.is_empty() {
+                let (k, after) = rest.split_once("=\"").unwrap_or_else(|| panic!("{line}"));
+                assert!(
+                    (k == "le" && ty == "histogram") || d.label(k).is_some(),
+                    "label {k} is not declared on {base}: {line}"
+                );
+                let bytes = after.as_bytes();
+                let mut i = 0;
+                while bytes[i] != b'"' {
+                    i += if bytes[i] == b'\\' { 2 } else { 1 };
+                }
+                rest = after[i + 1..].strip_prefix(',').unwrap_or(&after[i + 1..]);
+            }
+            samples.push(line.to_owned());
+        }
+    }
+    assert_eq!(helped, typed, "one HELP per TYPE, in order");
+    samples
+}
+
+/// S4.22 step 2, `GET /v1/system/metrics` through the agent.mgmt route (`session::respond`), as `nv-stxctl system
+/// metrics` sends it.
+/// - DENY (1): no session is the §3.8 401 `AUZ_TOKEN_INVALID`.
+/// - DENY (2): an authenticated node principal without node.admin (an unrestricted session of an account with no
+///   role), and the claim's restricted session, are 403 `AUZ_DENIED`, a query included (the guard runs first).
+/// - DENY (3): agent.mgmt holds no tenant-scoped principal; the closest real cases are the `Cluster` listener: the
+///   node.admin token there, and a product-realm login that verifies there, are 503 `AUZ_DEPENDENCY_UNAVAILABLE` and
+///   issue no session.
+/// - No deny body is an exposition.
+/// - ALLOW: node.admin gets 200 `text/plain; version=0.0.4`, the agent's rss and pss exactly (golden), in the
+///   exposition grammar, with only system rows.
+#[test]
+fn system_metrics_needs_node_admin_and_serves_only_system_scope() {
+    use nv_stx_auth::node::journal::{ACCOUNT_RECORD_TYPE, decode_account, encode_account};
+    let (d, d2) = (tmp("metrics-auz"), tmp("metrics-cluster"));
+    let j = Arc::new(Mutex::new(
+        Store::open_settled(&d.0, *node(60).as_bytes()).unwrap(),
+    ));
+    let h = metrics_host(&j, 60, Some(agent_metrics(SMAPS_BOTH)));
+    let restricted = claim(&h, "admin");
+    let no_exposition = |body: &str| {
+        assert!(
+            !body.contains("nvstx_") && !body.contains("# TYPE"),
+            "no exposition: {body}"
+        );
+    };
+
+    // DENY (1): no session
+    let (status, head, body) = metrics_get(&h, "", None);
+    assert_eq!(
+        (status, detail(&body)),
+        (401, "AUZ_TOKEN_INVALID".to_owned())
+    );
+    assert!(head.contains("www-authenticate: Bearer"), "{head}");
+    no_exposition(&body);
+
+    // DENY (2): the claim's restricted session, with and without a query
+    for q in ["", "?x=1"] {
+        let (status, _, body) = metrics_get(&h, q, Some(&restricted));
+        assert_eq!(
+            (status, detail(&body)),
+            (403, "AUZ_DENIED".to_owned()),
+            "{q}: {body}"
+        );
+        no_exposition(&body);
+    }
+
+    // DENY (2): a second node account with no role, seeded as the admin's record under another login, principal and
+    // credential (the same verifier, so PW logs it in), then the host reopened over the journal
+    let admin = j
+        .lock()
+        .unwrap()
+        .frames()
+        .iter()
+        .rev()
+        .find(|f| f.record_type == ACCOUNT_RECORD_TYPE)
+        .map(|f| decode_account(&f.payload, f.payload_version).unwrap())
+        .unwrap();
+    assert!(admin.roles.iter().any(|r| r == "node.admin"), "harness");
+    let mut viewer = admin.clone();
+    viewer.login = LoginName::new("viewer").unwrap();
+    viewer.record.principal_id = PrincipalId::from_bytes([0x61; 16]).unwrap();
+    viewer.record.credential_id = CredentialId::from_bytes([0x62; 16]).unwrap();
+    viewer.roles = Vec::new();
+    j.lock()
+        .unwrap()
+        .append_batch(&[(
+            ACCOUNT_RECORD_TYPE,
+            nv_stx_auth::node::journal::PAYLOAD_VERSION,
+            encode_account(&viewer).unwrap(),
+        )])
+        .unwrap();
+    drop(h);
+    let h = metrics_host(&j, 60, Some(agent_metrics(SMAPS_BOTH)));
+    let viewer_token = login(&h, "viewer");
+    let me = with_auth("GET", ME_PATH, Some(&format!("Bearer {viewer_token}")));
+    let (status, _, body) = ask(&h, &me);
+    assert_eq!(status, 200, "harness: the viewer is authenticated: {body}");
+    assert_eq!(json(&body)["roles"], serde_json::json!([]), "{body}");
+    for q in ["", "?x=1"] {
+        let (status, _, body) = metrics_get(&h, q, Some(&viewer_token));
+        assert_eq!(
+            (status, detail(&body)),
+            (403, "AUZ_DENIED".to_owned()),
+            "{q}: {body}"
+        );
+        no_exposition(&body);
+    }
+
+    // ALLOW: node.admin, on the same host
+    let token = login(&h, "admin");
+    let (status, head, body) = metrics_get(&h, "", Some(&token));
+    assert_eq!(status, 200, "{body}");
+    assert!(head.contains(TEXT_0_0_4), "{head}");
+    assert_eq!(body, AGENT_MEMORY_GOLDEN);
+    assert_eq!(system_exposition_lines(&body).len(), 2);
+
+    // DENY (3): the Cluster listener; the node.admin token is no cluster credential
+    let (status, _, body) = {
+        let rq = nv_stx_mgmt_api::health::get_request(
+            nv_stx_mgmt_api::metrics::METRICS_PATH,
+            "node:7443",
+            Some(&token),
+            "nv-stxctl/test",
+        )
+        .unwrap();
+        ask_on(&h, Authority::Cluster, rq.as_bytes())
+    };
+    assert_eq!(
+        (status, detail(&body)),
+        (503, "AUZ_DEPENDENCY_UNAVAILABLE".to_owned())
+    );
+    no_exposition(&body);
+    // DENY (3): a product-realm (tenant) login that verifies gets no session, so no metrics request can follow
+    let verifies: fn() -> Result<LocalVerified, AuthError> = || {
+        Ok(LocalVerified {
+            principal_id: PrincipalId::from_bytes(*node(0x11).as_bytes()).unwrap(),
+            credential_id: CredentialId::from_bytes(*node(0x22).as_bytes()).unwrap(),
+            generation: CredentialGeneration::new(1).unwrap(),
+            must_change: false,
+        })
+    };
+    let product = Arc::new(ProductRealm {
+        answer: verifies,
+        calls: AtomicU32::new(0),
+    });
+    let jp = Arc::new(Mutex::new(
+        Store::open_settled(&d2.0, *node(61).as_bytes()).unwrap(),
+    ));
+    let hp = {
+        let dj: Arc<Mutex<dyn Journal>> = jp.clone();
+        let mut hp = ClaimHost::open(dj, node(61), 1_762_400_000_000)
+            .unwrap()
+            .0
+            .with_metrics(Some(agent_metrics(SMAPS_BOTH)));
+        hp.product_login = Some(product.clone() as Arc<dyn LocalLogin>);
+        Arc::new(hp)
+    };
+    claim(&hp, "admin");
+    let sessions = hp.sessions.count().unwrap();
+    let (status, _, body) = ask_on(
+        &hp,
+        Authority::Cluster,
+        &login_request("local", "tenant-user", PW),
+    );
+    assert_eq!(
+        (status, detail(&body)),
+        (503, "AUZ_DEPENDENCY_UNAVAILABLE".to_owned())
+    );
+    assert!(!body.contains("access_token"), "{body}");
+    assert_eq!(
+        product.calls.load(Ordering::Relaxed),
+        1,
+        "the product realm verified"
+    );
+    assert_eq!(hp.sessions.count().unwrap(), sessions, "no session issued");
+    no_exposition(&body);
+    // PRESERVE on that host: node.admin on agent.mgmt still gets the exposition
+    let t = login(&hp, "admin");
+    let (status, _, body) = metrics_get(&hp, "", Some(&t));
+    assert_eq!((status, body.as_str()), (200, AGENT_MEMORY_GOLDEN));
+}
+
+/// S4.22 step 2, M4 and M7 through the route. PRESERVE: with no `Pss:` line only the rss series is served (no 0, the
+/// family's HELP once); with nothing readable the answer is 200 with an empty body, a valid exposition. DENY: a host
+/// with no metric source is 503 `ERR_DEPENDENCY_UNAVAILABLE`, never an empty exposition; node.admin with a query is
+/// 422 `MGT_FIELD_INVALID` on `query`.
+#[test]
+fn system_metrics_omits_unknown_readings_and_refuses_a_query() {
+    let (d, d2, d3, d4) = (
+        tmp("metrics-rss"),
+        tmp("metrics-none"),
+        tmp("metrics-unwired"),
+        tmp("metrics-query"),
+    );
+    let serve = |dir: &Path, n: u8, m| {
+        let j = Arc::new(Mutex::new(
+            Store::open_settled(dir, *node(n).as_bytes()).unwrap(),
+        ));
+        let h = metrics_host(&j, n, m);
+        claim(&h, "admin");
+        let t = login(&h, "admin");
+        (h, t)
+    };
+
+    let (h, t) = serve(&d.0, 62, Some(agent_metrics("Rss:   1234 kB\n")));
+    let (status, head, body) = metrics_get(&h, "", Some(&t));
+    assert_eq!(status, 200, "{body}");
+    assert!(head.contains(TEXT_0_0_4), "{head}");
+    let lines = system_exposition_lines(&body);
+    assert_eq!(
+        lines,
+        vec!["nvstx_core_memory_bytes{service=\"agent\",kind=\"rss\"} 1263616".to_owned()]
+    );
+    assert!(!body.contains("pss") && !body.contains(" 0\n"), "{body}");
+    assert_eq!(body.matches("# HELP").count(), 1, "{body}");
+
+    let (h, t) = serve(&d2.0, 63, Some(agent_metrics("Shared_Clean: 8 kB\n")));
+    let (status, head, body) = metrics_get(&h, "", Some(&t));
+    assert_eq!((status, body.as_str()), (200, ""), "an empty exposition");
+    assert!(head.contains(TEXT_0_0_4), "{head}");
+
+    let (h, t) = serve(&d3.0, 64, None);
+    let (status, _, body) = metrics_get(&h, "", Some(&t));
+    assert_eq!(
+        (status, detail(&body)),
+        (503, "ERR_DEPENDENCY_UNAVAILABLE".to_owned()),
+        "{body}"
+    );
+    assert!(!body.contains("nvstx_"), "{body}");
+
+    let (h, t) = serve(&d4.0, 65, Some(agent_metrics(SMAPS_BOTH)));
+    for q in ["?x=1", "?", "?page_size=1"] {
+        let (status, _, body) = metrics_get(&h, q, Some(&t));
+        assert_eq!(
+            (status, detail(&body)),
+            (422, "MGT_FIELD_INVALID".to_owned()),
+            "{q}: {body}"
+        );
+        assert_eq!(
+            json(&body)["field_errors"][0]["field_id"],
+            "query",
+            "{body}"
+        );
+    }
+    // PRESERVE: the same caller without a query
+    let (status, _, body) = metrics_get(&h, "", Some(&t));
+    assert_eq!((status, body.as_str()), (200, AGENT_MEMORY_GOLDEN));
+}
+
+/// S4.22 step 2, TENANCY through the route (SEAM-18 INV-TEL-09, INV-TEL-10): the source holds a namespace-only family
+/// (`nvstx_s3_request_duration_seconds`), an opaque one (`nvstx_lb_frontend_bytes_total`), a family exported at both
+/// scopes with one `Namespace("ns_1")` and one `System` sample (`nvstx_storage_logical_bytes`), and a system family
+/// with a mis-scoped `Namespace` sample beside its `System` one (`nvstx_core_memory_bytes`). DENY: the 200 body holds
+/// no ns or opq name, no `ns_1`, no namespace sample's value and no `bucket=`, `binding=`, `hook=`, `tenant` or
+/// `namespace`. PRESERVE: both system samples are served, in the exposition grammar.
+#[test]
+fn system_metrics_serves_no_namespace_or_opaque_series() {
+    use nv_stx_telemetry::export::prometheus::{ExportScope, Family, Number, Sample, Value};
+    use nv_stx_telemetry::metric::metrics;
+    let d = tmp("metrics-tenancy");
+    let s = |scope: ExportScope, labels: &[(&'static str, &str)], value: Value| Sample {
+        scope,
+        labels: labels.iter().map(|(k, v)| (*k, (*v).to_owned())).collect(),
+        value,
+    };
+    let ns = || ExportScope::Namespace("ns_1".to_owned());
+    let gauge = |n| Value::Gauge(Number::U64(n));
+    let families = vec![
+        Family {
+            desc: &metrics::S3_REQUEST_DURATION_SECONDS,
+            samples: vec![s(
+                ns(),
+                &[("op", "GetObject"), ("outcome", "ok")],
+                Value::Histogram {
+                    buckets: vec![1; metrics::S3_REQUEST_DURATION_SECONDS.buckets.len()],
+                    sum: 1.5,
+                },
+            )],
+        },
+        Family {
+            desc: &metrics::LB_FRONTEND_BYTES_TOTAL,
+            samples: vec![s(
+                ExportScope::Opaque,
+                &[("frontend", "fe-1")],
+                Value::Counter(Number::U64(31_337)),
+            )],
+        },
+        Family {
+            desc: &metrics::STORAGE_LOGICAL_BYTES,
+            samples: vec![
+                s(ns(), &[("state", "staging")], gauge(55_501)),
+                s(ExportScope::System, &[("state", "committed")], gauge(4096)),
+            ],
+        },
+        Family {
+            desc: &metrics::CORE_MEMORY_BYTES,
+            samples: vec![
+                s(
+                    ns(),
+                    &[("service", "storage"), ("kind", "rss")],
+                    gauge(77_701),
+                ),
+                s(
+                    ExportScope::System,
+                    &[("service", "agent"), ("kind", "rss")],
+                    gauge(1_263_616),
+                ),
+            ],
+        },
+    ];
+    let j = Arc::new(Mutex::new(
+        Store::open_settled(&d.0, *node(66).as_bytes()).unwrap(),
+    ));
+    let h = metrics_host(&j, 66, Some(Arc::new(FixedFamilies(families))));
+    claim(&h, "admin");
+    let t = login(&h, "admin");
+    let (status, head, body) = metrics_get(&h, "", Some(&t));
+    assert_eq!(status, 200, "{body}");
+    assert!(head.contains(TEXT_0_0_4), "{head}");
+    // PRESERVE: exactly the two system samples
+    assert_eq!(
+        system_exposition_lines(&body),
+        vec![
+            "nvstx_storage_logical_bytes{state=\"committed\"} 4096".to_owned(),
+            "nvstx_core_memory_bytes{service=\"agent\",kind=\"rss\"} 1263616".to_owned(),
+        ]
+    );
+    // DENY: nothing of another scope
+    for absent in [
+        "nvstx_s3_request_duration_seconds",
+        "nvstx_lb_frontend_bytes_total",
+        "ns_1",
+        "fe-1",
+        "staging",
+        "55501",
+        "77701",
+        "31337",
+        "service=\"storage\"",
+        "bucket=",
+        "binding=",
+        "hook=",
+        "tenant",
+        "namespace",
+    ] {
+        assert!(!body.contains(absent), "{absent}: {body}");
+    }
 }

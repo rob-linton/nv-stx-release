@@ -17,6 +17,8 @@ pub(crate) mod core_audit;
 pub(crate) mod identity;
 pub(crate) mod listener;
 pub(crate) mod local;
+// S4.22 step 2: GET /v1/system/metrics, the system-scope exposition
+pub(crate) mod metrics_read;
 pub(crate) mod operations;
 pub(crate) mod package;
 pub(crate) mod package_audit;

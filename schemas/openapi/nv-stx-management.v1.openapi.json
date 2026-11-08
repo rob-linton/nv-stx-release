@@ -1676,6 +1676,31 @@
         "x-nv-stx-route-class": "Builtin"
       }
     },
+    "/v1/system/metrics": {
+      "get": {
+        "operationId": "system.metrics.get",
+        "responses": {
+          "200": {
+            "description": "The system-scope exposition, content type text/plain; version=0.0.4; charset=utf-8 (not JSON)"
+          },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "422": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "This node's system-scope metrics (SEAM-17 §3.12 M1 row; SEAM-18 §3.11, §3.12, §3.29 Prometheus mapping) in the Prometheus text exposition format 0.0.4, the system scope only: no namespace (ns) or opaque (opq) series, no sample of another scope, no tenant, namespace or bucket identifier. v1 serves what the agent measures at request time: nvstx_core_memory_bytes{service=\"agent\",kind=\"rss\"|\"pss\"} from its own smaps_rollup; a reading that cannot be taken omits its series (never 0), and every reading missing is 200 with an empty body. No query parameters (any query is 422 MGT_FIELD_INVALID). Needs an unrestricted node.admin session (401, 403); no metric source wired is 503 ERR_DEPENDENCY_UNAVAILABLE, a render refused is 500 ERR_INTERNAL, never a partial body",
+        "x-nv-stx-action": "mgmt:system.metrics.get",
+        "x-nv-stx-authority": ["node"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B26",
+        "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-route-class": "Builtin"
+      }
+    },
     "/v1/system/nodes/{node_id}": {
       "get": {
         "operationId": "system.nodes.get",

@@ -24,6 +24,8 @@ pub mod footprint;
 pub mod generated;
 pub mod health;
 pub mod meta;
+/// The node's system-scope metrics (SEAM-17 §3.12, the M1 row; SEAM-18 §3.11, §3.29): `GET /v1/system/metrics`.
+pub mod metrics;
 /// The node view (SEAM-17 §3.12 node routes, self only): `GET /v1/system/nodes/{node_id}`.
 pub mod node;
 /// The `0x0040` OperationRecord host-journal payload codec, its fold and the wire `Operation` (SEAM-17 operations).

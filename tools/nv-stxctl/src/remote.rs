@@ -7,6 +7,9 @@
 //! - `capabilities show` and `readiness show` (S1.6 S6-R5): `GET /v1/capabilities` and `GET /v1/readiness`;
 //! - `api get <path>` (S6-R5): a `GET` of one `/v1/` path, for example `/v1/openapi.json`, checked by `api_path`;
 //! - `node footprint` (EX-D0-11): the node's core footprint report, `GET /v1/system/footprint`;
+//! - `system metrics` (S4.22 step 2): the node's system-scope metrics, `GET /v1/system/metrics` (node administrators
+//!   only); the answer is the Prometheus text exposition, not JSON, and a 2xx body goes to stdout byte for byte in
+//!   both output modes, with no newline added;
 //! - `node show [<node_id>]` (S1.6 S6-R8): `GET /v1/system/nodes/{node_id}`; without an ID it first reads `node_id`
 //!   from `GET /v1/readiness` (one extra request, same session);
 //! - `node roles [<node_id>]` and `node services [<node_id>]` (S1.6 S6-R12): `GET /v1/system/nodes/{node_id}/roles`
@@ -95,6 +98,7 @@ use nv_stx_mgmt_api::discovery::{
 };
 use nv_stx_mgmt_api::footprint::FOOTPRINT_PATH;
 use nv_stx_mgmt_api::health::{HEALTH_PATH, RequestError, get_request};
+use nv_stx_mgmt_api::metrics::METRICS_PATH;
 use nv_stx_mgmt_api::node::{NODES_PATH, roles_path, services_path};
 use nv_stx_mgmt_api::operation::OperationState;
 use nv_stx_mgmt_api::ownership::{NodeOwnershipView, resource_ownership_path};
@@ -125,6 +129,7 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      node resource-policy get [--node <node_id>]\n          \
      system health show\n          \
      system audit list [--page-size <n>] [--cursor <cursor>]\n          \
+     system metrics\n          \
      config show\n          \
      me show\n          \
      search --tenant <tenant_id> --namespace <namespace_id> --bucket <name> [--prefix <p>] [--content-type <t>] [--page-size <n>] [--cursor <cursor>]\n          \
@@ -186,6 +191,7 @@ pub(crate) const CLI_CALLS: &[(&str, &str)] = &[
     ),
     ("system health show", "discovery.system_health.get"),
     ("system audit list", "system.audit.list"),
+    ("system metrics", "system.metrics.get"),
     ("config show", "system.config.get"),
     ("me show", "me.get"),
     ("search", "search.query"),
@@ -277,6 +283,9 @@ pub(crate) enum Command {
         /// `cursor`, the opaque `next_cursor` of an earlier page.
         cursor: Option<String>,
     },
+    /// `system metrics` (S4.22 step 2): `GET /v1/system/metrics`. A 2xx body is the text exposition, written to stdout
+    /// exactly as received in table and json mode alike.
+    SystemMetrics,
     /// `config show` (S5c-R5): `GET /v1/system/config`. The table is key/value rows NODE, GENERATION, DESIRED,
     /// DEVELOPMENT and VERIFICATION, then the footprint.
     ConfigShow,
@@ -696,6 +705,7 @@ pub(crate) fn get_target(c: &Command) -> Option<String> {
                 format!("{AUDIT_PATH}?{}", q.join("&"))
             })
         }
+        Command::SystemMetrics => Some(METRICS_PATH.to_owned()),
         Command::TrustShow => Some(TRUST_PATH.to_owned()),
         Command::ConfigShow => Some(CONFIG_PATH.to_owned()),
         Command::MeShow => Some(ME_PATH.to_owned()),
@@ -1047,6 +1057,7 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                 content_type: content_type.map(str::to_owned),
             })
         }
+        (["system", "metrics"], None) => Command::SystemMetrics,
         (["trust", "show"], None) => Command::TrustShow,
         (["config", "show"], None) => Command::ConfigShow,
         (["me", "show"], None) => Command::MeShow,
@@ -1086,7 +1097,8 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                 "the commands are `health show`, `capabilities show`, `readiness show`, `api get <path>`, \
                  `node footprint`, `node show|roles|services [<node_id>]`, `node ownership list [--node <node_id>]`, \
                  `node topology show [--node <node_id>]`, `node resource-policy get [--node <node_id>]`, \
-                 `system health show`, `system audit list [--page-size <n>] [--cursor <cursor>]`, `config show`, `me show`, \
+                 `system health show`, `system audit list [--page-size <n>] [--cursor <cursor>]`, `system metrics`, \
+                 `config show`, `me show`, \
                  `search --tenant <id> --namespace <id> --bucket <name> [--prefix <p>]`, `trust show`, `operations list`, `operations show <op_id>`, \
                  `plugins upload <file.nvx> [--resume <upload_id>]`, \
                  `plugins uploads show|delete <upload_id>` and `console bindings show <binding_id>`"
@@ -1790,6 +1802,11 @@ pub(crate) fn run_paced(
                     .and_then(|v| v.next_cursor)
             {
                 let _ = writeln!(err, "next cursor: {c}");
+            }
+            // S4.22 step 2: the exposition is not JSON; its bytes go out exactly, in either mode, with no newline added
+            if matches!(command, Command::SystemMetrics) && (200..300).contains(&status) {
+                let _ = out.write_all(&body);
+                return 0;
             }
             match table {
                 Some(t) => {

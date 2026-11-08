@@ -223,6 +223,9 @@ impl Head {
 /// What a route answered.
 pub(crate) enum Answer {
     Json(u16, Vec<u8>),
+    /// A body of the named media type, not JSON (S4.22 step 2: the metrics exposition,
+    /// `nv_stx_mgmt_api::metrics::CONTENT_TYPE`).
+    Text(u16, &'static str, Vec<u8>),
     /// A replayed answer (SEAM-20 §3.17): the first response's status and body, with `Idempotent-Replayed: true`.
     Replayed(u16, Vec<u8>),
     /// A JSON answer with a `Location` header (S6-R16: the complete's 202 names its operation).
@@ -274,6 +277,9 @@ pub(crate) async fn respond<S: AsyncRead + AsyncWrite + Unpin>(
     let bytes = match answer {
         Answer::Json(status, body) => {
             Some(response(status, reason(status), "application/json", &body))
+        }
+        Answer::Text(status, content_type, body) => {
+            Some(response(status, reason(status), content_type, &body))
         }
         Answer::Replayed(status, body) => Some(response_with(
             status,
@@ -540,6 +546,10 @@ async fn route<S: AsyncRead + Unpin>(
         "system.audit.list" => {
             system_audit(rq.target.split_once('?').map(|(_, q)| q), &session, host)
         }
+        // S4.22 step 2: this node's system-scope metrics (SEAM-18 §3.29), for node.admin only
+        "system.metrics.get" => {
+            system_metrics(rq.target.split_once('?').map(|(_, q)| q), &session, host)
+        }
         // S1.6 S6-R10: the node-authority health inventory, for any session (as readiness)
         "discovery.system_health.get" => system_health(host),
         // S4.2 c: typed search through the CP-019 broker, for the session's own principal (SEAM-03 OD-MD-09)
@@ -779,6 +789,45 @@ fn system_audit(query: Option<&str>, v: &VerifiedSession, host: &ClaimHost) -> A
         &principal,
         &host.node,
     ))
+}
+
+/// `GET /v1/system/metrics` (S4.22 step 2; SEAM-17 §3.12 M1 row; SEAM-18 §3.11, §3.29): this node's system-scope
+/// series as the Prometheus text exposition 0.0.4 ([`super::metrics_read`]). Guard order, as the audit route's: the
+/// session (checked by the caller, 401), then node.admin (403; a store that cannot say is 503), then the query (v1
+/// takes none: 422), then the source (none wired is 503, never an empty exposition, SEAM-17 INV-MGT-34). A render the
+/// renderer refuses is 500, never a partial body.
+fn system_metrics(query: Option<&str>, v: &VerifiedSession, host: &ClaimHost) -> Answer {
+    // SEAM-14 INV-AUZ-13: the node's metrics are node.admin's, never the claim's restricted session
+    if let Err(r) = host.require_node_admin(v) {
+        return Answer::Refused(r);
+    }
+    // v1 takes no query parameter: any query is refused, never ignored
+    if query.is_some() {
+        return Answer::Refused(Refusal::field(nv_stx_mgmt_api::audit::FIELD_QUERY));
+    }
+    let Some(source) = host.metrics.as_ref() else {
+        return Answer::Refused(Refusal::problem(err::ERR_DEPENDENCY_UNAVAILABLE));
+    };
+    let families = source.families();
+    match super::metrics_read::system_exposition(&families) {
+        Ok((text, dropped)) => {
+            if dropped > 0 {
+                tracing::warn!(
+                    dropped,
+                    "system metrics: samples outside the system scope were left out"
+                );
+            }
+            Answer::Text(
+                200,
+                nv_stx_mgmt_api::metrics::CONTENT_TYPE,
+                text.into_bytes(),
+            )
+        }
+        Err(e) => {
+            tracing::error!(error = ?e, "system metrics: the exposition was refused; nothing is served");
+            Answer::Refused(Refusal::problem(err::ERR_INTERNAL))
+        }
+    }
 }
 
 /// The view v1 of node.toml's effective `[resources]`: the preset in its `<name>@<revision>` Display form and the
