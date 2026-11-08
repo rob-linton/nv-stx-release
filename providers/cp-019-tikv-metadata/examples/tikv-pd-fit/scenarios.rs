@@ -2816,6 +2816,43 @@ async fn s32_bed_replay_reads(
     if other != vec![None] {
         return Err(format!("B reads A's head: {other:?}"));
     }
+    // a head a live transaction locks (as a crashed publication's prewrite does until its TTL) is answered `None`, never
+    // read and never waited for, and the batch still answers every other head (#1552 crash series, 8 November 2026)
+    step_ok(
+        publish(auth, &a, bucket, "s32-b", g, &run_bytes(0xD3)?, None).await,
+        "publish s32-b",
+    )?;
+    {
+        use nv_stx_metadata::authority::NamespaceKey;
+        let held = ObjectHeadKey {
+            bucket,
+            key: key("s32")?,
+        }
+        .encode_in(&ns(&a)?)
+        .map_err(|e| format!("key: {:?}", e.code()))?;
+        let mut holder = raw
+            .begin_pessimistic()
+            .await
+            .map_err(|e| format!("holder begin: {e}"))?;
+        if let Err(e) = holder.lock_keys(vec![held]).await {
+            return Err(format!("holder lock: {e}"));
+        }
+        let started = Instant::now();
+        let got = auth
+            .bed_head_generations(&ns(&a)?, &[(bucket, key("s32")?), (bucket, key("s32-b")?)])
+            .await;
+        let took = started.elapsed();
+        let _ = holder.rollback().await;
+        let got = got.map_err(|e| format!("locked batch failed: {:?}", e.code()))?;
+        if got != vec![None, Some(*g.as_bytes())] {
+            return Err(format!("locked batch answered {got:?}"));
+        }
+        if took > Duration::from_millis(1_000) {
+            return Err(format!(
+                "locked batch waited {took:?} (it must never wait for the lock)"
+            ));
+        }
+    }
 
     // (B) on a namespace of its own, so no other scenario's lock is counted
     let sweep_ns = NamespaceScope {

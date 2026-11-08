@@ -413,14 +413,15 @@ pub(crate) fn is_conflict(e: &NvStxError) -> bool {
 /// between 56 s and 2 min after the kill (#1503, 8 November 2026); a failed start is retried by the next one.
 pub(crate) const CONFLICT_BUDGET: std::time::Duration = std::time::Duration::from_secs(300);
 
-/// The replay's wait after its `attempt`-th conflict (from 0): sleeps 200 ms doubling to 5 s, and answers `false`
-/// (fail closed) once `CONFLICT_BUDGET` has passed since `started`.
+/// The replay's wait after its `attempt`-th conflict (from 0): sleeps 200 ms doubling to 1 s (a crashed publication's
+/// lock clears at its TTL; a longer step only overshoots it), and answers `false` (fail closed) once `CONFLICT_BUDGET`
+/// has passed since `started`.
 pub(crate) fn conflict_wait(started: std::time::Instant) -> impl FnMut(u32) -> bool {
     move |attempt| {
         if started.elapsed() >= CONFLICT_BUDGET {
             return false;
         }
-        let ms = 200u64.saturating_mul(1u64 << attempt.min(5)).min(5_000);
+        let ms = 200u64.saturating_mul(1u64 << attempt.min(3)).min(1_000);
         std::thread::sleep(std::time::Duration::from_millis(ms));
         true
     }

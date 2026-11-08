@@ -1286,8 +1286,8 @@ fn one_pc_allowed(declined_ms: u64, now_ms: u64) -> bool {
 #[cfg(feature = "bed-config-source")]
 impl TikvAuthority {
     /// BED ONLY (the bench (A) crash replay's fast classification, XO 9 November 2026): the current generation of each
-    /// `(bucket, key)` head of `scope`, all read at ONE snapshot timestamp; `None` for an absent head or one whose
-    /// current is not a generation. Every value passes the §3.5 owner check (`decode_record`).
+    /// `(bucket, key)` head of `scope`, all read at ONE snapshot timestamp; `None` for an absent head, one a lock holds
+    /// at that timestamp (never read, never waited for), or one whose current is not a generation. Every value passes the §3.5 owner check (`decode_record`).
     ///
     /// # Errors
     /// `MD_SCOPE_VIOLATION` or the key codec's for a bad key; the metadata store's for a failed read; the value codec's
@@ -1309,16 +1309,88 @@ impl TikvAuthority {
             })
             .collect::<Result<Vec<_>, _>>()?;
         // SEAM-03 INV-MD-62: one timestamp for every head of the call
-        let (_, mut snap) = self.snapshot_at(None).await?;
-        let values = snap.get_many(encoded.clone(), HEAD_VALUE_MAX).await?;
+        let (ts, mut snap) = self.snapshot_at(None).await?;
+        // a head a crashed publication still locks (a live async-commit prewrite, unresolvable until its TTL runs out)
+        // would fail the whole batch read after the client's lock backoff (#1552 crash series, 8 November 2026): the
+        // locks at the snapshot's timestamp are found first and handed to the reader resolution (one pass, no wait: a
+        // final transaction's lock is resolved at once); the heads of the locks still live are not read (answered
+        // `None`: the caller's per-object step waits them out); a lock that appears after the scan still fails the read
+        // (the slow path)
+        let wanted: std::collections::HashSet<&Vec<u8>> = encoded.iter().collect();
+        let locked: std::collections::HashSet<Vec<u8>> = match (
+            encoded.iter().min(),
+            encoded.iter().max(),
+        ) {
+            (Some(lo), Some(hi)) => {
+                let mut end = hi.clone();
+                end.push(0);
+                let locks = self
+                    .client
+                    .scan_locks(
+                        &tikv_client::Timestamp::from_version(ts),
+                        lo.clone()..end,
+                        SWEEP_SCAN_LIMIT,
+                    )
+                    .await
+                    .map_err(|e| map_client_error(&e, None))?;
+                if locks.len() >= SWEEP_SCAN_LIMIT as usize {
+                    // the scan may be cut short: no head of the call is trusted
+                    return Err(NvStxError::builder(md::MD_CONFLICT).build());
+                }
+                let ours: Vec<tikv_client::ProtoLockInfo> = locks
+                    .into_iter()
+                    .filter(|l| wanted.contains(&l.key))
+                    .collect();
+                let live = if ours.is_empty() {
+                    ours
+                } else {
+                    self.client
+                        .resolve_locks(
+                            ours,
+                            tikv_client::Timestamp::from_version(ts),
+                            tikv_client::Backoff::no_backoff(),
+                        )
+                        .await
+                        .map_err(|e| map_client_error(&e, None))?
+                };
+                let held: std::collections::HashSet<Vec<u8>> =
+                    live.iter().map(|l| l.key.clone()).collect();
+                if !held.is_empty() {
+                    let oldest = live.iter().map(|l| l.lock_version).min().unwrap_or(0);
+                    let ttl = live.iter().map(|l| l.lock_ttl).max().unwrap_or(0);
+                    tracing::warn!(
+                        heads = keys.len(),
+                        locked = held.len(),
+                        lock.oldest_version = oldest,
+                        lock.max_ttl_ms = ttl,
+                        "cp-019: heads a lock holds are left unread (the caller's per-object step waits them out)"
+                    );
+                }
+                held
+            }
+            _ => std::collections::HashSet::new(),
+        };
+        let readable: Vec<Vec<u8>> = encoded
+            .iter()
+            .filter(|k| !locked.contains(*k))
+            .cloned()
+            .collect();
+        let mut values = snap
+            .get_many(readable.clone(), HEAD_VALUE_MAX)
+            .await?
+            .into_iter();
         encoded
             .iter()
-            .zip(values)
-            .map(|(k, v)| match v {
-                None => Ok(None),
-                Some(bytes) => {
-                    let head = decode_record::<ObjectHead>(k, &bytes)?.record;
-                    Ok(<[u8; 16]>::try_from(head.current.as_slice()).ok())
+            .map(|k| {
+                if locked.contains(k) {
+                    return Ok(None);
+                }
+                match values.next().flatten() {
+                    None => Ok(None),
+                    Some(bytes) => {
+                        let head = decode_record::<ObjectHead>(k, &bytes)?.record;
+                        Ok(<[u8; 16]>::try_from(head.current.as_slice()).ok())
+                    }
                 }
             })
             .collect()
