@@ -290,6 +290,9 @@ pub enum IdCode {
     /// No admitted trusted time source (§6.1 `freshness_unavailable`; CT-ID-37): nothing that needs a validity window is
     /// issued, and readiness is false (raised by `nv-stx-verifier serve`).
     TimeUntrusted,
+    /// The caller's role may not make this request, or the requested service role is not admitted for the node
+    /// (§6.1; raised by the development verifier's `RequestServiceAdmission`, WP-D3-17 slice 2).
+    RoleMismatch,
 }
 
 impl IdCode {
@@ -320,6 +323,7 @@ impl IdCode {
             IdCode::CertExpired => "ID_CERT_EXPIRED",
             IdCode::FloorRollback => "ID_FLOOR_ROLLBACK",
             IdCode::TimeUntrusted => "ID_TIME_UNTRUSTED",
+            IdCode::RoleMismatch => "ID_ROLE_MISMATCH",
         }
     }
 }

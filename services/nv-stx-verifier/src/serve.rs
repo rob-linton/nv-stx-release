@@ -23,8 +23,15 @@
 //!   member ID and the member public key a consumer verifies decisions with.
 //! * **Time.** The system clock, as the bed does (development trust domain only; SEAM-06 trusted time is owed).
 //!
-//! Out of slice: the unit, accounts and seccomp (SEAM-19), the verifier journal (OD-ID-03), service admission, the
-//! revocation feed and hardware formats.
+//! * **Service admission** (WP-D3-17 slice 2, SEAM-13 §3.12, XO ruling (i)). `RequestServiceAdmission` is served only
+//!   on a session authenticated by an associated card's `agent` leaf from this development root (an `MK` session gets
+//!   `ID_ROLE_MISMATCH`, as does an agent session on `OpenChallenge` or `SubmitEvidence`). It needs a current device
+//!   decision this member signed for the agent's node, a role of `DEV_SERVICE_ROLES`, and the service key's proof of
+//!   possession, which the keyless worker checks and the development root checks again before it issues the leaf.
+//!   The service decision binds the leaf's key and serial and is signed only through `AdmissionSigner::sign_service`.
+//!
+//! Out of slice: the unit, accounts and seccomp (SEAM-19), the verifier journal (OD-ID-03), the revocation feed,
+//! qualified services and hardware formats.
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt::Write as _;
@@ -38,10 +45,11 @@ use aws_lc_rs::signature::{
     ECDSA_P256_SHA256_ASN1_SIGNING, ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair,
 };
 use nv_stx_identity::cert::IssueTime;
-use nv_stx_identity::cert::dev_root::{DevRoot, dev_cluster, pop_message};
+use nv_stx_identity::cert::dev_root::{DevRoot, DevRootError, dev_cluster, pop_message};
 use nv_stx_identity::decision::signer::AdmissionSigner;
 use nv_stx_identity::decision::{
-    AdmissionDecision, DecisionCommon, DecisionMode, SelfApprovalGuard, Separation,
+    AdmissionDecision, DecisionCommon, DecisionKind, DecisionMode, MemberKey, NamespaceScope,
+    SelfApprovalGuard, Separation, ServiceScope, ServiceTerms, VerifyContext, verify_decision,
 };
 use nv_stx_identity::evidence::bundle::{BundleWire, open_bundle};
 use nv_stx_identity::evidence::wire::{ChallengeWire, encode_challenge};
@@ -51,24 +59,27 @@ use nv_stx_identity::evidence::{
 };
 use nv_stx_identity::names::is_dev_trust_domain;
 use nv_stx_identity::node::NodeFingerprint;
-use nv_stx_identity::peer_binding::leaf_spki;
+use nv_stx_identity::peer_binding::{leaf_spki, leaf_spki_sha256};
 use nv_stx_identity::tls::mgmt::MgmtPin;
-use nv_stx_identity::tls::verifier_api::{MkPinnedClientVerifier, verifier_api_server_config};
+use nv_stx_identity::tls::verifier_api::{
+    MkPinnedClientVerifier, VerifierCaller, verifier_api_server_config,
+};
 use nv_stx_identity::verifier_rpc::{
     FrameHeader, HEADER_LEN, Message, OpenChallengeRequest, OpenChallengeResponse,
-    SubmitEvidenceRequest, SubmitEvidenceResponse, decode_body, encode_frame,
+    ServiceAdmissionRequest, ServiceAdmissionResponse, SubmitEvidenceRequest,
+    SubmitEvidenceResponse, decode_body, encode_frame,
 };
 use nv_stx_types::ServiceRole;
 use nv_stx_types::id::NodeId;
-use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer, UnixTime};
 use rustls::sign::CertifiedKey;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
 use tokio_rustls::TlsAcceptor;
 
-use crate::types::{DEV_CLASS, Role, VerifierTypes};
-use crate::worker::{WorkerRequest, call_worker};
+use crate::types::{DEV_CLASS, DEV_SERVICE_ROLES, Role, VerifierTypes};
+use crate::worker::{OP_EVIDENCE, OP_SERVICE_POP, WorkerRequest, call_worker};
 
 /// SEAM-12 0x0040 `verifier.api`'s port.
 pub(crate) const VERIFIER_API_PORT: u16 = 7470;
@@ -87,6 +98,8 @@ const CHALLENGE_CAPACITY: usize = 512;
 const DEVICE_DECISION_TTL_MS: u64 = 86_400_000;
 /// The device decision's audience: the service-identity issuer (SEAM-13 §3.10 key 19).
 pub(crate) const DEVICE_AUDIENCE: &str = "svc-issuer";
+/// A service decision's audience: the service's peers (SEAM-13 §3.10 key 19; §3.15 check 5), and the KMS.
+pub(crate) const SERVICE_AUDIENCE: &str = "peers";
 
 /// The parsed command line.
 #[derive(Debug)]
@@ -251,7 +264,11 @@ fn hex(b: &[u8]) -> String {
 struct State {
     host: [u8; 16],
     member_id: [u8; 16],
+    member_public: Vec<u8>,
     trust_domain: String,
+    /// The development root: the issuer of the leaves a service admission grants (INV-ID-41: never this member's
+    /// signer).
+    root: DevRoot,
     callers: Arc<MkPinnedClientVerifier>,
     epochs: HashMap<[u8; 16], u64>,
     store: Mutex<MemChallengeStore<VerifierTypes>>,
@@ -327,9 +344,13 @@ pub(crate) async fn run(args: ServeArgs, worker_exe: PathBuf) -> Result<(), Stri
     let assoc = parse_associations(&text)?;
     let rng = SystemRandom::new();
     let leaf = Arc::new(issue_leaf(&root, &args.node, &rng)?);
-    let callers = Arc::new(MkPinnedClientVerifier::new(
-        assoc.iter().map(|a| a.pin).collect(),
-    ));
+    // XO ruling (i): the associated cards' `agent` leaves from this development root are callers too, for
+    // RequestServiceAdmission only.
+    let callers = Arc::new(
+        MkPinnedClientVerifier::new(assoc.iter().map(|a| a.pin).collect())
+            .with_agent_root(&root.certificate(), root.trust_domain())
+            .map_err(|e| format!("agent root: {e}"))?,
+    );
     let tls =
         verifier_api_server_config(leaf, Arc::clone(&callers)).map_err(|e| format!("tls: {e}"))?;
     let member_key = EcdsaKeyPair::generate(&ECDSA_P256_SHA256_FIXED_SIGNING)
@@ -341,7 +362,9 @@ pub(crate) async fn run(args: ServeArgs, worker_exe: PathBuf) -> Result<(), Stri
     let state = Arc::new(State {
         host,
         member_id,
+        member_public: member_public.clone(),
         trust_domain: root.trust_domain().to_owned(),
+        root,
         callers,
         epochs: assoc
             .iter()
@@ -401,7 +424,12 @@ pub(crate) async fn run(args: ServeArgs, worker_exe: PathBuf) -> Result<(), Stri
 /// The caller a handshake authenticated.
 struct Caller {
     node: [u8; 16],
-    mk_point: Vec<u8>,
+    /// `Some` (the `MK` public point) for an `MK` session; `None` for an `agent` leaf session.
+    mk_point: Option<Vec<u8>>,
+}
+
+fn unix_now() -> UnixTime {
+    UnixTime::since_unix_epoch(Duration::from_millis(now_ms()))
 }
 
 async fn connection(
@@ -417,15 +445,23 @@ async fn connection(
         let (_, conn) = tls.get_ref();
         let certs = conn.peer_certificates().ok_or("no client certificate")?;
         // SEAM-13 INV-ID-44: the connection acts only for its association's NodeId.
-        let pin = state.callers.caller(certs).ok_or("not an associated MK")?;
-        let spki = certs
-            .first()
-            .and_then(|c| leaf_spki(c.as_ref()))
-            .ok_or("MK key")?;
-        let point = spki.get(spki.len().saturating_sub(65)..).ok_or("MK key")?;
-        Caller {
-            node: *pin.node_id.as_bytes(),
-            mk_point: point.to_vec(),
+        match state.callers.caller(certs, unix_now()) {
+            Some(VerifierCaller::Mk(pin)) => {
+                let spki = certs
+                    .first()
+                    .and_then(|c| leaf_spki(c.as_ref()))
+                    .ok_or("MK key")?;
+                let point = spki.get(spki.len().saturating_sub(65)..).ok_or("MK key")?;
+                Caller {
+                    node: *pin.node_id.as_bytes(),
+                    mk_point: Some(point.to_vec()),
+                }
+            }
+            Some(VerifierCaller::Agent(node)) => Caller {
+                node: *node.as_bytes(),
+                mk_point: None,
+            },
+            None => return Err("not an associated caller"),
         }
     };
     loop {
@@ -445,10 +481,19 @@ async fn connection(
             .await
             .map_err(|_| "body timeout")?
             .map_err(|_| "body read")?;
-        let reply = match decode_body(&header, &body) {
-            Ok(Message::OpenChallenge(r)) => open_challenge(&state, &caller, &r),
-            Ok(Message::SubmitEvidence(r)) => submit_evidence(Arc::clone(&state), &caller, r).await,
-            Ok(_) | Err(_) => {
+        // SEAM-13 INV-ID-44: an MK session makes only OpenChallenge and SubmitEvidence; an agent-leaf session only
+        // RequestServiceAdmission (XO ruling (i)).
+        let reply = match (decode_body(&header, &body), &caller.mk_point) {
+            (Ok(Message::OpenChallenge(r)), Some(_)) => open_challenge(&state, &caller, &r),
+            (Ok(Message::SubmitEvidence(r)), Some(mk)) => {
+                submit_evidence(Arc::clone(&state), &caller, mk.clone(), r).await
+            }
+            (Ok(Message::ServiceAdmission(r)), None) => {
+                request_service_admission(Arc::clone(&state), &caller, r).await
+            }
+            (Ok(Message::OpenChallenge(_) | Message::SubmitEvidence(_)), None)
+            | (Ok(Message::ServiceAdmission(_)), Some(_)) => refusal(IdCode::RoleMismatch),
+            (Ok(_) | Err(_), _) => {
                 return refuse_and_close(&mut tls, header.request_id, "frame body").await;
             }
         };
@@ -556,7 +601,12 @@ fn open_challenge(state: &State, caller: &Caller, r: &OpenChallengeRequest) -> M
     }
 }
 
-async fn submit_evidence(state: Arc<State>, caller: &Caller, r: SubmitEvidenceRequest) -> Message {
+async fn submit_evidence(
+    state: Arc<State>,
+    caller: &Caller,
+    mk_point: Vec<u8>,
+    r: SubmitEvidenceRequest,
+) -> Message {
     let wire = BundleWire::from(r);
     // The manifest only (≤ 8 KiB, bounded decode) to find the challenge; the vendor evidence is parsed only by the
     // worker (INV-ID-32).
@@ -594,12 +644,14 @@ async fn submit_evidence(state: Arc<State>, caller: &Caller, r: SubmitEvidenceRe
         now_ms: now,
         challenge: challenge_bytes,
         node_id: caller.node.to_vec(),
-        mk_public_key: caller.mk_point.clone(),
+        mk_public_key: mk_point,
         key_epoch,
         manifest: wire.manifest,
         forwarder_sig: wire.forwarder_sig,
         vendor_evidence: wire.vendor_evidence,
         vendor_cert_chain: wire.vendor_cert_chain,
+        op: OP_EVIDENCE,
+        ..WorkerRequest::default()
     };
     let exe = state.worker_exe.clone();
     let reply = match tokio::task::spawn_blocking(move || call_worker(&exe, &req)).await {
@@ -663,6 +715,199 @@ async fn submit_evidence(state: Arc<State>, caller: &Caller, r: SubmitEvidenceRe
     }
 }
 
+fn never_revoked(_: &[u8; 16], _: u64) -> bool {
+    // No revocation feed in slice 2 (WP-D3-17 task 2): a decision this process signed is current until not_after.
+    false
+}
+
+/// SEAM-13 §3.12 "device decision current": `bytes` is a device decision this member signed (its key, its trust
+/// domain and the node's cluster, audience `svc-issuer`), for `node`, unexpired at `now_ms`. Empty bytes are
+/// `ID_ADMISSION_MISSING`.
+fn current_device_decision(
+    trust_domain: &str,
+    member_id: [u8; 16],
+    member_public: &[u8],
+    bytes: &[u8],
+    node: &[u8; 16],
+    now_ms: u64,
+) -> Result<AdmissionDecision, IdCode> {
+    if bytes.is_empty() {
+        return Err(IdCode::AdmissionMissing);
+    }
+    let node_id = NodeId::from_bytes(*node).map_err(|_| IdCode::DeviceAssociationMismatch)?;
+    let cluster = dev_cluster(&node_id).map_err(|_| IdCode::DeviceAssociationMismatch)?;
+    let members = [MemberKey {
+        member_id,
+        public_key: member_public,
+    }];
+    let ctx = VerifyContext {
+        trust_domain,
+        cluster_id: *cluster.as_bytes(),
+        audience: DEVICE_AUDIENCE,
+        expected_kind: DecisionKind::Device,
+        now_ms,
+        member_keys: &members,
+        require_production: false,
+        is_revoked: &never_revoked,
+        presented_spki_sha256: None,
+    };
+    let v = verify_decision(bytes, &ctx).map_err(|e| e.code())?;
+    // SEAM-13 INV-ID-44: the decision is the calling agent's own card's
+    if v.decision.common.node_id != *node {
+        return Err(IdCode::DeviceAssociationMismatch);
+    }
+    Ok(v.decision)
+}
+
+/// `RequestServiceAdmission` (SEAM-13 §3.12; WP-D3-17 slice 2, development trust domain): the calling agent's node
+/// only, a current device decision of this member, a role the development policy admits, the service key's proof of
+/// possession checked by the keyless worker and again by the issuer, the leaf issued by the development root
+/// (INV-ID-41), and the decision signed only through `AdmissionSigner::sign_service` (INV-ID-02).
+async fn request_service_admission(
+    state: Arc<State>,
+    caller: &Caller,
+    r: ServiceAdmissionRequest,
+) -> Message {
+    let now = now_ms();
+    let device = match current_device_decision(
+        &state.trust_domain,
+        state.member_id,
+        &state.member_public,
+        &r.device_decision,
+        &caller.node,
+        now,
+    ) {
+        Ok(d) => d,
+        Err(code) => return refusal(code),
+    };
+    // The development root's leaf carries no qualifier (OD-ID-17 Q4): a qualified service waits for the svc issuer.
+    if !r.qualifier.is_empty() {
+        return refusal(IdCode::RoleMismatch);
+    }
+    let req = WorkerRequest {
+        op: OP_SERVICE_POP,
+        development: true,
+        trust_domain: state.trust_domain.clone(),
+        node_id: caller.node.to_vec(),
+        role: r.role,
+        device_admission_id: device.common.admission_id.to_vec(),
+        config_generation: r.config_generation,
+        service_key: r.service_key.clone(),
+        service_pop: r.pop.clone(),
+        ..WorkerRequest::default()
+    };
+    let exe = state.worker_exe.clone();
+    let reply = match tokio::task::spawn_blocking(move || call_worker(&exe, &req)).await {
+        Ok(Ok(r)) => r,
+        _ => {
+            tracing::warn!("verifier worker failed");
+            return refusal(IdCode::VerifierOverloaded);
+        }
+    };
+    if !reply.code.is_empty() {
+        return Message::refusal(&reply.code);
+    }
+    // The signer re-checks what it relies on before issuing anything: the role (the worker's verdict is not the only
+    // gate) and the subject (INV-ID-41; the guard repeats it at signing).
+    let role = match u16::try_from(r.role).ok().map(ServiceRole::from_code) {
+        Some(Ok(role)) if DEV_SERVICE_ROLES.contains(&role) => role,
+        _ => return refusal(IdCode::RoleMismatch),
+    };
+    if caller.node == state.host {
+        return refusal(IdCode::SelfApprovalForbidden);
+    }
+    let (Ok(node), Ok(admission_id), Some(&key_epoch)) = (
+        NodeId::from_bytes(caller.node),
+        random16(&state.rng),
+        state.epochs.get(&caller.node),
+    ) else {
+        return refusal(IdCode::VerifierOverloaded);
+    };
+    // SEAM-13 INV-ID-08: the development root (never this member's signer, INV-ID-41) issues the leaf, after checking
+    // the proof itself.
+    let leaf = match state.root.issue_admitted(
+        &r.service_key,
+        &r.pop,
+        &node,
+        role,
+        &device.common.admission_id,
+        r.config_generation,
+        IssueTime(now / 1000),
+    ) {
+        Ok(l) => l,
+        Err(DevRootError::PopInvalid | DevRootError::KeyFormat | DevRootError::KeyNotOnCurve) => {
+            return refusal(IdCode::KeyPossessionFailed);
+        }
+        Err(DevRootError::RoleNotAllowed(_)) => return refusal(IdCode::RoleMismatch),
+        Err(e) => {
+            tracing::warn!(reason = %e, "development root refused a service leaf");
+            return refusal(IdCode::VerifierOverloaded);
+        }
+    };
+    let Some(spki_sha256) = leaf_spki_sha256(leaf.cert_der.as_ref()) else {
+        return refusal(IdCode::VerifierOverloaded);
+    };
+    let not_after = device
+        .common
+        .not_after_ms
+        .min(leaf.not_after.saturating_mul(1000));
+    let d = AdmissionDecision {
+        common: DecisionCommon {
+            admission_id,
+            generation: 1,
+            trust_domain: state.trust_domain.clone(),
+            cluster_id: device.common.cluster_id,
+            node_id: caller.node,
+            key_epoch,
+            hardware_class: DEV_CLASS.to_owned(),
+            evidence_digest: device.common.evidence_digest,
+            challenge_id: device.common.challenge_id,
+            claims: Vec::new(),
+            policy: device.common.policy,
+            reference_set: device.common.reference_set,
+            collateral_generation: 0,
+            verifier: (
+                state.member_id,
+                format!("nv-stx-verifier {}", env!("CARGO_PKG_VERSION")),
+            ),
+            issued_at_ms: now,
+            not_after_ms: not_after,
+            audience: vec![SERVICE_AUDIENCE.to_owned(), "kms".to_owned()],
+            mode: DecisionMode::Development,
+            extensions: Vec::new(),
+            separation: Separation::Dpu,
+            trust_root: None,
+        },
+        service: Some(ServiceTerms {
+            device_decision: (device.common.admission_id, device.common.generation),
+            role: u64::from(role.code()),
+            qualifier: None,
+            service_key_spki_sha256: spki_sha256,
+            cert_serial: leaf.serial.clone(),
+            software: Vec::new(),
+            scope: ServiceScope {
+                pools: Vec::new(),
+                namespaces: NamespaceScope::Explicit(Vec::new()),
+                scope_generation: 1,
+            },
+            config_generation: r.config_generation,
+            development_epoch: 1,
+        }),
+    };
+    // SEAM-13 INV-ID-02: requested by the card's agent, verdict from this member's worker; the guard refuses the
+    // member's own node and any other verdict origin.
+    match state
+        .signer
+        .sign_service(&d, &(caller.node, Role::Agent), &(state.host, Role::Worker))
+    {
+        Ok(decision) => Message::ServiceDecision(ServiceAdmissionResponse {
+            decision,
+            chain: vec![leaf.cert_der.to_vec()],
+        }),
+        Err(e) => refusal(e.code()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -671,6 +916,86 @@ mod tests {
 
     fn s(v: &[&str]) -> Vec<String> {
         v.iter().map(|x| (*x).to_owned()).collect()
+    }
+
+    const TD: &str = "dev-0123456789abcdef";
+
+    /// A device decision for `node` signed by a member hosted on `host`, valid until `not_after`.
+    fn device_decision(
+        node: [u8; 16],
+        host: [u8; 16],
+        not_after: u64,
+    ) -> ([u8; 16], Vec<u8>, Vec<u8>) {
+        let key = EcdsaKeyPair::generate(&ECDSA_P256_SHA256_FIXED_SIGNING).unwrap();
+        let public = key.public_key().as_ref().to_vec();
+        let member = [0x4D; 16];
+        let signer = AdmissionSigner::<VerifierTypes>::new(
+            SelfApprovalGuard::new(host, (host, Role::Signer), (host, Role::Worker)),
+            member,
+            key,
+        );
+        let cluster = dev_cluster(&NodeId::from_bytes(node).unwrap()).unwrap();
+        let d = AdmissionDecision {
+            common: DecisionCommon {
+                admission_id: [0xA1; 16],
+                generation: 1,
+                trust_domain: TD.to_owned(),
+                cluster_id: *cluster.as_bytes(),
+                node_id: node,
+                key_epoch: 1,
+                hardware_class: DEV_CLASS.to_owned(),
+                evidence_digest: [5; 32],
+                challenge_id: [6; 16],
+                claims: Vec::new(),
+                policy: ([0; 16], 1),
+                reference_set: ([0; 16], 1),
+                collateral_generation: 0,
+                verifier: (member, "test".to_owned()),
+                issued_at_ms: 1_000,
+                not_after_ms: not_after,
+                audience: vec![DEVICE_AUDIENCE.to_owned()],
+                mode: DecisionMode::Development,
+                extensions: Vec::new(),
+                separation: Separation::Dpu,
+                trust_root: None,
+            },
+            service: None,
+        };
+        let bytes = signer
+            .sign_device(&d, &(node, Role::Agent), &(host, Role::Worker))
+            .unwrap();
+        (member, public, bytes)
+    }
+
+    /// Slice 2, the "device decision current" rule of `RequestServiceAdmission` (SEAM-13 §3.12). ALLOW: this member's
+    /// decision for the caller's node before its not_after. DENY: empty (`ID_ADMISSION_MISSING`), at or past not_after
+    /// (`ID_ADMISSION_EXPIRED`), another node's decision, and a decision under another member's key.
+    #[test]
+    fn a_service_admission_needs_a_current_device_decision_of_this_member() {
+        let (node, other, host) = ([0x21; 16], [0x31; 16], [0x11; 16]);
+        let (member, public, bytes) = device_decision(node, host, 5_000);
+        let check = |b: &[u8], n: &[u8; 16], now: u64| {
+            current_device_decision(TD, member, &public, b, n, now)
+        };
+        assert_eq!(check(&bytes, &node, 4_999).unwrap().common.node_id, node);
+        assert_eq!(
+            check(&[], &node, 4_999).err(),
+            Some(IdCode::AdmissionMissing)
+        );
+        assert_eq!(
+            check(&bytes, &node, 5_000).err(),
+            Some(IdCode::AdmissionExpired)
+        );
+        assert!(
+            check(&bytes, &other, 4_999).is_err(),
+            "another node's decision"
+        );
+        let (_, stranger_key, _) = device_decision(node, host, 5_000);
+        assert_eq!(
+            current_device_decision(TD, member, &stranger_key, &bytes, &node, 4_999).err(),
+            Some(IdCode::AdmissionMissing),
+            "a key that did not sign it"
+        );
     }
 
     #[test]

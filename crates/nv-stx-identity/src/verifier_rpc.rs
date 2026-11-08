@@ -1,8 +1,9 @@
 //! The `nvid/1` verifier RPC codec (SEAM-13 §3.17 "Verifier RPC"; `schemas/rpc/id/v1/verifier.proto`; SEAM-01 assigns
 //! it here, never to `nv-stx-rpc`). No feature gate: the verifier serves it and its callers link it.
 //!
-//! WP-D3-17 slice 1 carries only the two calls an `MK`-authenticated caller may make before admission (INV-ID-44):
-//! `OpenChallenge` and `SubmitEvidence`, and the refusal. Every message is one frame: a 24-byte big-endian
+//! WP-D3-17 slice 1 carries the two calls an `MK`-authenticated caller may make before admission (INV-ID-44):
+//! `OpenChallenge` and `SubmitEvidence`, and the refusal; slice 2 adds `RequestServiceAdmission` (frames 0x05/0x06),
+//! which only a card's `agent` leaf may call. Every message is one frame: a 24-byte big-endian
 //! [`FrameHeader`] ("NVID", version 1, type, flags 0, request id, body length, reserved 0) and one protobuf body.
 //! [`FrameHeader::decode`] refuses a bad header, including a body over [`MAX_BODY`], before the caller allocates the
 //! body. [`decode_body`] decodes by the header's type, refuses a body that is not canonical (an unknown field, a
@@ -35,6 +36,16 @@ pub const NODE_ID_LEN: usize = 16;
 pub const MAX_FORMATS: usize = 8;
 /// The longest refusal code name.
 pub const MAX_CODE_LEN: usize = 64;
+/// An uncompressed P-256 point: a service key (`0x04 ‖ x ‖ y`).
+pub const SERVICE_KEY_LEN: usize = 65;
+/// The longest ECDSA P-256 ASN.1 DER signature (the service key's proof of possession).
+pub const MAX_POP_LEN: usize = 72;
+/// The longest service qualifier (SEAM-13 §3.12 `q/<qualifier>`).
+pub const MAX_QUALIFIER_LEN: usize = 128;
+/// The most certificates of an issued chain.
+pub const MAX_ISSUED_CHAIN: usize = 4;
+/// The longest issued certificate.
+pub const MAX_ISSUED_CERT_LEN: usize = 8 * 1024;
 
 /// A frame type (`verifier.proto` header comment).
 #[repr(u8)]
@@ -48,6 +59,10 @@ pub enum FrameType {
     SubmitEvidence = 0x03,
     /// `SubmitEvidenceResponse`.
     Decision = 0x04,
+    /// `ServiceAdmissionRequest` (`RequestServiceAdmission`, WP-D3-17 slice 2).
+    ServiceAdmission = 0x05,
+    /// `ServiceAdmissionResponse`.
+    ServiceDecision = 0x06,
     /// `Refusal`.
     Refusal = 0x7F,
 }
@@ -65,6 +80,8 @@ impl FrameType {
             0x02 => Some(FrameType::Challenge),
             0x03 => Some(FrameType::SubmitEvidence),
             0x04 => Some(FrameType::Decision),
+            0x05 => Some(FrameType::ServiceAdmission),
+            0x06 => Some(FrameType::ServiceDecision),
             0x7F => Some(FrameType::Refusal),
             _ => None,
         }
@@ -72,7 +89,10 @@ impl FrameType {
 
     /// Whether a client sends this type (a request) rather than the verifier (a response).
     pub const fn is_request(self) -> bool {
-        matches!(self, FrameType::OpenChallenge | FrameType::SubmitEvidence)
+        matches!(
+            self,
+            FrameType::OpenChallenge | FrameType::SubmitEvidence | FrameType::ServiceAdmission
+        )
     }
 }
 
@@ -259,6 +279,41 @@ pub struct SubmitEvidenceResponse {
     pub decision: Vec<u8>,
 }
 
+/// `ServiceAdmissionRequest` (frame type 0x05): a service key's admission, sent by the card's agent with its `agent`
+/// leaf (never an `MK` session, INV-ID-44).
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+pub struct ServiceAdmissionRequest {
+    /// The service's public key, an uncompressed P-256 point.
+    #[prost(bytes = "vec", tag = "1")]
+    pub service_key: Vec<u8>,
+    /// ECDSA P-256 SHA-256 (ASN.1 DER) by `service_key` over `cert::dev_root::svc_pop_message`.
+    #[prost(bytes = "vec", tag = "2")]
+    pub pop: Vec<u8>,
+    /// SEAM-02 `ServiceRole` code.
+    #[prost(uint64, tag = "3")]
+    pub role: u64,
+    /// The service qualifier (`q/<qualifier>`); empty for none.
+    #[prost(string, tag = "4")]
+    pub qualifier: String,
+    /// The node's current device decision (COSE_Sign1) from `SubmitEvidence`; empty when the caller has none.
+    #[prost(bytes = "vec", tag = "5")]
+    pub device_decision: Vec<u8>,
+    /// The service's configuration generation (decision key 37).
+    #[prost(uint64, tag = "6")]
+    pub config_generation: u64,
+}
+
+/// `ServiceAdmissionResponse` (frame type 0x06).
+#[derive(Clone, PartialEq, Eq, ::prost::Message)]
+pub struct ServiceAdmissionResponse {
+    /// The signed service decision (COSE_Sign1), at most 4096 bytes.
+    #[prost(bytes = "vec", tag = "1")]
+    pub decision: Vec<u8>,
+    /// The issued certificate chain, leaf first.
+    #[prost(bytes = "vec", repeated, tag = "2")]
+    pub chain: Vec<Vec<u8>>,
+}
+
 /// `Refusal` (frame type 0x7F).
 #[derive(Clone, PartialEq, Eq, ::prost::Message)]
 pub struct Refusal {
@@ -278,6 +333,10 @@ pub enum Message {
     SubmitEvidence(SubmitEvidenceRequest),
     /// 0x04.
     Decision(SubmitEvidenceResponse),
+    /// 0x05.
+    ServiceAdmission(ServiceAdmissionRequest),
+    /// 0x06.
+    ServiceDecision(ServiceAdmissionResponse),
     /// 0x7F.
     Refusal(Refusal),
 }
@@ -290,6 +349,8 @@ impl Message {
             Message::Challenge(_) => FrameType::Challenge,
             Message::SubmitEvidence(_) => FrameType::SubmitEvidence,
             Message::Decision(_) => FrameType::Decision,
+            Message::ServiceAdmission(_) => FrameType::ServiceAdmission,
+            Message::ServiceDecision(_) => FrameType::ServiceDecision,
             Message::Refusal(_) => FrameType::Refusal,
         }
     }
@@ -339,6 +400,40 @@ impl Message {
                     return Err(FrameError::Field("decision"));
                 }
             }
+            Message::ServiceAdmission(m) => {
+                if m.service_key.len() != SERVICE_KEY_LEN || m.service_key.first() != Some(&0x04) {
+                    return Err(FrameError::Field("service_key"));
+                }
+                if m.pop.is_empty() || m.pop.len() > MAX_POP_LEN {
+                    return Err(FrameError::Field("pop"));
+                }
+                if m.role == 0 || m.role > u64::from(u16::MAX) {
+                    return Err(FrameError::Field("role"));
+                }
+                if m.qualifier.len() > MAX_QUALIFIER_LEN {
+                    return Err(FrameError::Field("qualifier"));
+                }
+                // empty is allowed here: the verifier answers a missing decision with ID_ADMISSION_MISSING
+                if m.device_decision.len() > MAX_DECISION_LEN {
+                    return Err(FrameError::Field("device_decision"));
+                }
+                if m.config_generation == 0 {
+                    return Err(FrameError::Field("config_generation"));
+                }
+            }
+            Message::ServiceDecision(m) => {
+                if m.decision.is_empty() || m.decision.len() > MAX_DECISION_LEN {
+                    return Err(FrameError::Field("decision"));
+                }
+                if m.chain.is_empty()
+                    || m.chain.len() > MAX_ISSUED_CHAIN
+                    || m.chain
+                        .iter()
+                        .any(|c| c.is_empty() || c.len() > MAX_ISSUED_CERT_LEN)
+                {
+                    return Err(FrameError::Field("chain"));
+                }
+            }
             Message::Refusal(m) => {
                 if m.code.is_empty()
                     || m.code.len() > MAX_CODE_LEN
@@ -360,6 +455,8 @@ impl Message {
             Message::Challenge(m) => m.encode_to_vec(),
             Message::SubmitEvidence(m) => m.encode_to_vec(),
             Message::Decision(m) => m.encode_to_vec(),
+            Message::ServiceAdmission(m) => m.encode_to_vec(),
+            Message::ServiceDecision(m) => m.encode_to_vec(),
             Message::Refusal(m) => m.encode_to_vec(),
         }
     }
@@ -403,6 +500,12 @@ pub fn decode_body(header: &FrameHeader, body: &[u8]) -> Result<Message, FrameEr
         FrameType::Decision => {
             Message::Decision(SubmitEvidenceResponse::decode(body).map_err(|_| FrameError::Body)?)
         }
+        FrameType::ServiceAdmission => Message::ServiceAdmission(
+            ServiceAdmissionRequest::decode(body).map_err(|_| FrameError::Body)?,
+        ),
+        FrameType::ServiceDecision => Message::ServiceDecision(
+            ServiceAdmissionResponse::decode(body).map_err(|_| FrameError::Body)?,
+        ),
         FrameType::Refusal => {
             Message::Refusal(Refusal::decode(body).map_err(|_| FrameError::Body)?)
         }
@@ -456,6 +559,11 @@ mod tests {
             Message::Decision(SubmitEvidenceResponse {
                 decision: vec![0xD2, 0x84],
             }),
+            Message::ServiceAdmission(service_request()),
+            Message::ServiceDecision(ServiceAdmissionResponse {
+                decision: vec![0xD2, 0x84],
+                chain: vec![vec![0x30, 0x00]],
+            }),
             Message::refusal("ID_SELF_APPROVAL_FORBIDDEN"),
         ];
         for (i, m) in msgs.iter().enumerate() {
@@ -499,6 +607,75 @@ mod tests {
         assert_eq!(&r[HEADER_LEN..], &[0x0A, 4, b'I', b'D', b'_', b'X']);
     }
 
+    fn service_request() -> ServiceAdmissionRequest {
+        let mut key = vec![0x04];
+        key.extend([0x11; 64]);
+        ServiceAdmissionRequest {
+            service_key: key,
+            pop: vec![0x30, 0x02],
+            role: 4,
+            qualifier: String::new(),
+            device_decision: vec![0xD2],
+            config_generation: 3,
+        }
+    }
+
+    // Golden (slice 2): hand-encoded from verifier.proto: field 1 bytes (0x0A 65), field 2 bytes (0x12 2), field 3
+    // varint (0x18), field 4 empty string omitted, field 5 bytes (0x2A 1), field 6 varint (0x30); type 0x05 in the
+    // header.
+    #[test]
+    fn golden_service_admission_frame_matches_the_proto() {
+        let f = encode_frame(2, &Message::ServiceAdmission(service_request())).unwrap();
+        assert_eq!((f[5], &f[16..20]), (0x05, &[0u8, 0, 0, 78][..]));
+        let mut want = vec![0x0A, 65, 0x04];
+        want.extend([0x11; 64]);
+        want.extend([0x12, 2, 0x30, 0x02, 0x18, 4, 0x2A, 1, 0xD2, 0x30, 3]);
+        assert_eq!(&f[HEADER_LEN..], &want[..]);
+        let r = encode_frame(
+            2,
+            &Message::ServiceDecision(ServiceAdmissionResponse {
+                decision: vec![0xD2],
+                chain: vec![vec![0x30, 0x00]],
+            }),
+        )
+        .unwrap();
+        assert_eq!(r[5], 0x06);
+        assert_eq!(&r[HEADER_LEN..], &[0x0A, 1, 0xD2, 0x12, 2, 0x30, 0x00]);
+        // bounds: a compressed key, a zero config generation and an empty chain are refused on both sides
+        for (m, field) in [
+            (
+                Message::ServiceAdmission(ServiceAdmissionRequest {
+                    service_key: vec![0x02; 33],
+                    ..service_request()
+                }),
+                "service_key",
+            ),
+            (
+                Message::ServiceAdmission(ServiceAdmissionRequest {
+                    config_generation: 0,
+                    ..service_request()
+                }),
+                "config_generation",
+            ),
+            (
+                Message::ServiceDecision(ServiceAdmissionResponse {
+                    decision: vec![0xD2],
+                    chain: vec![],
+                }),
+                "chain",
+            ),
+        ] {
+            assert_eq!(encode_frame(1, &m), Err(FrameError::Field(field)));
+            let body = m.body();
+            let h = FrameHeader {
+                frame_type: m.frame_type(),
+                request_id: 1,
+                body_len: body.len() as u32,
+            };
+            assert_eq!(decode_body(&h, &body), Err(FrameError::Field(field)));
+        }
+    }
+
     #[test]
     fn header_refusals_come_before_the_body() {
         let good = encode_frame(1, &Message::refusal("ID_X")).unwrap();
@@ -510,7 +687,7 @@ mod tests {
         };
         assert_eq!(head(&|h| h[0] = b'X'), Err(FrameError::BadMagic));
         assert_eq!(head(&|h| h[4] = 2), Err(FrameError::BadVersion(2)));
-        assert_eq!(head(&|h| h[5] = 0x05), Err(FrameError::UnknownType(0x05)));
+        assert_eq!(head(&|h| h[5] = 0x07), Err(FrameError::UnknownType(0x07)));
         assert_eq!(head(&|h| h[7] = 1), Err(FrameError::FlagsSet(1)));
         assert_eq!(head(&|h| h[23] = 1), Err(FrameError::ReservedSet));
         let over = MAX_BODY + 1;

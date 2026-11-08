@@ -75,6 +75,18 @@ impl<T: IdentityTypes> SelfApprovalGuard<T> {
         Ok(())
     }
 
+    /// Re-check a service-admission request before signing (SEAM-13 §3.12, §3.17): the same three rules as a device
+    /// decision, for the service decision's subject node. A service on the member's own card has no device decision
+    /// from this member (rule 1), so it is never admitted by it either.
+    pub fn check_service_decision(
+        &self,
+        subject_node: &T::NodeId,
+        requester: &T::Requester,
+        verdict_origin: &T::Requester,
+    ) -> Result<(), IdCode> {
+        self.check_device_decision(subject_node, requester, verdict_origin)
+    }
+
     /// Re-check a request for an `svc` listener leaf of role `verifier`.
     pub fn check_listener_leaf(&self, subject_node: &T::NodeId) -> Result<(), IdCode> {
         // SEAM-13 INV-ID-41: a member's own signer never issues its own listener leaf.

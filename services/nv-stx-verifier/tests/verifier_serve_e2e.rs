@@ -8,6 +8,15 @@
 //! development device decision for its own node. DENY: an unassociated `MK` cannot complete a call; a challenge for
 //! another node's `NodeId`; a replayed challenge; the verifier's own node (no decision bytes). The production-domain
 //! refusal is the worker's unit test `development_none_verifies_only_in_a_development_domain`.
+//!
+//! Slice 2 (`RequestServiceAdmission`, XO ruling (i)). ALLOW: the card's `agent` leaf with its current device decision
+//! gets a `kms` service decision a peer verifies (key bound to the issued leaf) and a leaf chaining to the development
+//! root. DENY: role `verifier`; no device decision; a proof made for another role; `OpenChallenge` on the agent
+//! session; `RequestServiceAdmission` on the `MK` session; an unassociated node's agent leaf. An expired device decision
+//! is serve's unit test `a_service_admission_needs_a_current_device_decision_of_this_member` (24 h validity). The
+//! agent's identity is made by `DevRoot::issue_agent_identity`, the function the agent's `DevMode` calls at mode entry.
+//! The own-node refusal on the service path is the signer's (no device decision for the verifier's own node can
+//! exist): `crates/nv-stx-identity/tests/ct_id_06_41_signer.rs`, `ct_id_06_41_signer_refuses_a_service_decision_...`.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -23,7 +32,9 @@ use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use nv_stx_identity::cert::dev_root::{DevRoot, dev_cluster};
+use aws_lc_rs::rand::SystemRandom;
+use aws_lc_rs::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair};
+use nv_stx_identity::cert::dev_root::{DevRoot, dev_cluster, pop_message, svc_pop_message};
 use nv_stx_identity::cert::{IssueTime, issue_mgmt_chain};
 use nv_stx_identity::decision::{
     DecisionKind, DecisionMode, MemberKey, VerifyContext, verify_decision,
@@ -32,13 +43,17 @@ use nv_stx_identity::evidence::EvidenceFormat;
 use nv_stx_identity::evidence::bundle::{BundleManifest, Collection, seal_bundle};
 use nv_stx_identity::evidence::wire::decode_challenge;
 use nv_stx_identity::keystore::{FileKeyStore, ServiceKeyStore};
+use nv_stx_identity::names::{LeafUsage, VerifiedLeaf};
+use nv_stx_identity::peer_binding::{leaf_spki, leaf_spki_sha256};
 use nv_stx_identity::tls::mgmt::{KeyStoreTlsKey, MgmtPin};
 use nv_stx_identity::tls::verifier_api::{VerifierServerCheck, verifier_api_client_config};
 use nv_stx_identity::verifier_rpc::{
-    FrameHeader, HEADER_LEN, Message, OpenChallengeRequest, decode_body, encode_frame,
+    FrameHeader, HEADER_LEN, Message, OpenChallengeRequest, ServiceAdmissionRequest, decode_body,
+    encode_frame,
 };
+use nv_stx_types::ServiceRole;
 use nv_stx_types::id::NodeId;
-use rustls::pki_types::ServerName;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
 use rustls::sign::CertifiedKey;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -346,6 +361,141 @@ fn verifier_serve_admits_an_associated_card_and_refuses_the_rest() {
             Ok(mut x) => call(&mut x, 1, &open(stranger.node_bytes())).await.is_err(),
         };
         assert!(refused, "an unassociated MK must not be served");
+
+        // ---- Slice 2: RequestServiceAdmission (SEAM-13 §3.12; XO ruling (i): only the card's agent leaf calls it).
+        let device_id = v.decision.common.admission_id;
+        let agent = agent_leaf(&root, &card.node);
+        let mut a = connect_as(&run, &root, Arc::clone(&agent)).await.unwrap();
+        let svc = ServiceKey::new();
+        let kms = ServiceRole::Kms;
+        let ask = |key: &ServiceKey, role: ServiceRole, sign_role: ServiceRole, device: &[u8]| {
+            Message::ServiceAdmission(ServiceAdmissionRequest {
+                service_key: key.point(),
+                pop: key.pop(&run.trust_domain, &card.node, sign_role, &device_id, 1),
+                role: u64::from(role.code()),
+                qualifier: String::new(),
+                device_decision: device.to_vec(),
+                config_generation: 1,
+            })
+        };
+        // ALLOW: the agent leaf, a current device decision of this member, an admitted role and the key's proof.
+        let reply = call(&mut a, 1, &ask(&svc, kms, kms, &d.decision))
+            .await
+            .unwrap();
+        let Message::ServiceDecision(sd) = reply else {
+            panic!("expected a service decision, got {reply:?}");
+        };
+        let leaf = CertificateDer::from(sd.chain[0].clone());
+        let spki = leaf_spki_sha256(leaf.as_ref()).unwrap();
+        let sctx = VerifyContext {
+            audience: "peers",
+            expected_kind: DecisionKind::Service,
+            presented_spki_sha256: Some(spki),
+            ..ctx
+        };
+        let sv =
+            verify_decision(&sd.decision, &sctx).expect("a peer verifies the service decision");
+        let terms = sv.decision.service.as_ref().unwrap();
+        assert_eq!(sv.decision.common.node_id, card.node_bytes());
+        assert_eq!(sv.decision.common.mode, DecisionMode::Development);
+        assert_eq!(terms.role, u64::from(kms.code()));
+        assert_eq!(
+            terms.device_decision.0, device_id,
+            "bound to the device decision"
+        );
+        // the leaf certifies exactly the requested key, chains to the development root, and names the card and role
+        assert!(leaf_spki(leaf.as_ref()).unwrap().ends_with(&svc.point()));
+        let vl = VerifiedLeaf::verify(
+            core::slice::from_ref(&leaf),
+            &[root.certificate()],
+            UnixTime::now(),
+            LeafUsage::ServerAuth,
+        )
+        .expect("the issued chain verifies to the development root");
+        assert_eq!(
+            (vl.uri().node(), vl.uri().role(), vl.uri().trust_domain()),
+            (card.node, kms, run.trust_domain.as_str())
+        );
+
+        // DENY: the role the development policy never admits through this call.
+        let r = call(
+            &mut a,
+            2,
+            &ask(
+                &svc,
+                ServiceRole::Verifier,
+                ServiceRole::Verifier,
+                &d.decision,
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(refusal_code(&r), "ID_ROLE_MISMATCH");
+        // DENY (the new DEV_ROOT_ROLES pair, XO): `agent` is never issued through this call, so a node's agent identity
+        // comes only from the development root at mode entry; `kms` above is the allowed half.
+        let r = call(
+            &mut a,
+            8,
+            &ask(&svc, ServiceRole::Agent, ServiceRole::Agent, &d.decision),
+        )
+        .await
+        .unwrap();
+        assert_eq!(refusal_code(&r), "ID_ROLE_MISMATCH");
+        // DENY: no device decision.
+        let r = call(&mut a, 3, &ask(&svc, kms, kms, &[])).await.unwrap();
+        assert_eq!(refusal_code(&r), "ID_ADMISSION_MISSING");
+        // DENY: a proof the key made for another role (it did not sign this request), no leaf issued.
+        let r = call(&mut a, 4, &ask(&svc, kms, ServiceRole::Lb, &d.decision))
+            .await
+            .unwrap();
+        assert_eq!(refusal_code(&r), "ID_KEY_POSSESSION_FAILED");
+        // DENY: the agent session may not open a challenge (INV-ID-44: those are the MK session's).
+        let r = call(&mut a, 5, &open(card.node_bytes())).await.unwrap();
+        assert_eq!(refusal_code(&r), "ID_ROLE_MISMATCH");
+        // DENY: the MK session may not request a service admission (INV-ID-44, XO ruling (i)).
+        let r = call(&mut s, 6, &ask(&svc, kms, kms, &d.decision))
+            .await
+            .unwrap();
+        assert_eq!(refusal_code(&r), "ID_ROLE_MISMATCH");
+        // PRESERVE: the agent session still serves after the refusals.
+        let again = call(
+            &mut a,
+            7,
+            &ask(
+                &ServiceKey::new(),
+                ServiceRole::Lb,
+                ServiceRole::Lb,
+                &d.decision,
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(again, Message::ServiceDecision(_)), "{again:?}");
+        // DENY: an agent leaf of an unassociated node completes no call.
+        let stranger_agent = agent_leaf(&root, &stranger.node);
+        let refused = match connect_as(&run, &root, stranger_agent).await {
+            Err(_) => true,
+            Ok(mut x) => call(&mut x, 1, &ask(&svc, kms, kms, &d.decision))
+                .await
+                .is_err(),
+        };
+        assert!(
+            refused,
+            "an unassociated node's agent leaf must not be served"
+        );
+        // DENY (the new DEV_ROOT_ROLES pair, XO): a leaf of the associated card that is not its `agent` leaf (here the
+        // development root's `kms` leaf) is no agent identity, so it gets no service admission.
+        let kms_leaf = role_leaf(&root, &card.node, ServiceRole::Kms);
+        let refused = match connect_as(&run, &root, kms_leaf).await {
+            Err(_) => true,
+            Ok(mut x) => {
+                match call(&mut x, 1, &ask(&ServiceKey::new(), kms, kms, &d.decision)).await {
+                    Err(_) => true,
+                    Ok(m) => !matches!(m, Message::ServiceDecision(_)),
+                }
+            }
+        };
+        assert!(refused, "a kms leaf must not act as the card's agent");
     });
 }
 
@@ -447,4 +597,84 @@ fn verifier_serve_without_admitted_time_refuses_and_is_not_ready() {
         let reply = call(&mut h, 2, &bundle(&card, &challenge)).await.unwrap();
         assert!(matches!(reply, Message::Decision(_)), "{reply:?}");
     });
+}
+
+/// A service's key: an aws-lc-rs P-256 key, as a role's key store holds it.
+struct ServiceKey(EcdsaKeyPair);
+
+impl ServiceKey {
+    fn new() -> Self {
+        let rng = SystemRandom::new();
+        let doc = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
+        Self(EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, doc.as_ref()).unwrap())
+    }
+
+    fn point(&self) -> Vec<u8> {
+        self.0.public_key().as_ref().to_vec()
+    }
+
+    fn pop(
+        &self,
+        td: &str,
+        node: &NodeId,
+        role: ServiceRole,
+        device: &[u8; 16],
+        cfg: u64,
+    ) -> Vec<u8> {
+        let msg = svc_pop_message(td, node, role, device, cfg);
+        self.0
+            .sign(&SystemRandom::new(), &msg)
+            .unwrap()
+            .as_ref()
+            .to_vec()
+    }
+}
+
+/// The card agent's `agent` identity as the agent makes it at mode entry (XO ruling (i)): through
+/// `DevRoot::issue_agent_identity`, the one product path the agent's `DevMode` calls, never a test-minted leaf.
+fn agent_leaf(root: &DevRoot, node: &NodeId) -> Arc<CertifiedKey> {
+    let a = root.issue_agent_identity(node, IssueTime(now_s())).unwrap();
+    let signing = rustls::crypto::aws_lc_rs::sign::any_ecdsa_type(&PrivateKeyDer::Pkcs8(
+        PrivatePkcs8KeyDer::from(a.private_key_pkcs8().to_vec()),
+    ))
+    .unwrap();
+    Arc::new(CertifiedKey::new(vec![a.leaf().cert_der.clone()], signing))
+}
+
+/// A development-root leaf of `role` for `node`, with its key.
+fn role_leaf(root: &DevRoot, node: &NodeId, role: ServiceRole) -> Arc<CertifiedKey> {
+    let rng = SystemRandom::new();
+    let doc = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
+    let key = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, doc.as_ref()).unwrap();
+    let nonce = root.nonce().unwrap();
+    let msg = pop_message(root.trust_domain(), node, role, &nonce);
+    let pop = key.sign(&rng, &msg).unwrap();
+    let leaf = root
+        .issue(
+            key.public_key().as_ref(),
+            pop.as_ref(),
+            node,
+            role,
+            &nonce,
+            IssueTime(now_s()),
+        )
+        .unwrap();
+    let signing = rustls::crypto::aws_lc_rs::sign::any_ecdsa_type(&PrivateKeyDer::Pkcs8(
+        PrivatePkcs8KeyDer::from(doc.as_ref().to_vec()),
+    ))
+    .unwrap();
+    Arc::new(CertifiedKey::new(vec![leaf.cert_der], signing))
+}
+
+async fn connect_as(
+    run: &Run,
+    root: &DevRoot,
+    identity: Arc<CertifiedKey>,
+) -> std::io::Result<TlsStream<TcpStream>> {
+    let check = VerifierServerCheck::from_root(&root.certificate(), &run.trust_domain).unwrap();
+    let cfg = verifier_api_client_config(identity, check).unwrap();
+    let tcp = TcpStream::connect(run.addr).await?;
+    TlsConnector::from(Arc::new(cfg))
+        .connect(ServerName::try_from("verifier.invalid").unwrap(), tcp)
+        .await
 }
