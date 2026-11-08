@@ -46,6 +46,10 @@ test = true
 [[example]]
 name = "profile-cost"
 path = "examples/profile-cost/main.rs"
+# WP-M0-03 task 8 (CT-WS-19): the intentionally triggered on-card backtrace, symbolized off card by build-id
+[[example]]
+name = "backtrace-sample"
+path = "examples/backtrace-sample/main.rs"
 test = true
 
 [lints]
