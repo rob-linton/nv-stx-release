@@ -9,20 +9,44 @@
 //!   token, or base64 of 32 bytes or more is exit 2 before anything is read or sent.
 //! - One `Idempotency-Key` per invocation; `--if-match N` sends `If-Match: "N"`. Exit codes follow the problem's kind
 //!   (`problem_exit`); no connection is 13.
+//!
+//! `nv-stxctl recovery login|status` (WP-D1-18 slice 1b, plan R10/R11) talk to `agent.recovery.local`:
+//!
+//! - **login** reads the recovery private key from `--key-file` only: a regular file (a link is refused: the path's
+//!   lstat and the opened descriptor's fstat must be the same file, std only as `remote::load_token`), mode 0600, the
+//!   caller's own (euid), at most 4 KiB, PKCS#8 Ed25519 (PEM `PRIVATE KEY` or DER). The read buffers are cleared after
+//!   use. It takes a challenge for the key's `key_id`, signs the ruled login message over the audience the agent
+//!   names (which must be `nv-stx-recovery:node:<node_id>`), exchanges it for the `nvx1v_` session token and writes
+//!   the token to `--token-file` or `$XDG_STATE_HOME/nv-stxctl/recovery.session.token` (else under
+//!   `$HOME/.local/state`): mode 0600, a temporary file renamed into place, its directory created 0700. The token is
+//!   never printed.
+//! - **status** sends that token as the bearer of `GET /v1/recovery` and prints the view.
 
+use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
+use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair};
 use nv_stx_mgmt_api::recovery::{
-    ALG_ED25519, AlgInput, LOCAL_RECOVERY_POLICY_PATH, RecoveryKeyInput, RecoveryPolicyRequest,
-    RecoveryPolicyView, b64_std_decode, b64url_encode,
+    self as rp, ALG_ED25519, AlgInput, LOCAL_RECOVERY_POLICY_PATH, NONCE_LEN,
+    RECOVERY_CHALLENGES_PATH, RECOVERY_PATH, RECOVERY_SESSIONS_PATH, RecoveryChallenge,
+    RecoveryChallengeRequest, RecoveryKeyInput, RecoveryPolicyRequest, RecoveryPolicyView,
+    RecoverySessionRequest, RecoveryStatus, b64_std_decode, b64url_encode,
 };
 
 use crate::local::{DEFAULT_SOCKET, EXIT_INTERNAL, EXIT_TRANSPORT, exchange, idempotency_key};
-use crate::remote::{EXIT_USAGE, problem_exit};
+use crate::profile::{self, Env};
+use crate::remote::{self, EXIT_USAGE, OwnerCheck, problem_exit};
 
 pub(crate) const USAGE: &str = "usage: nv-stxctl recovery policy set --public-key-file <path> [--public-key-file <path> ...] \
-     [--if-match <generation>] [--socket <path>]\n       nv-stxctl recovery policy show [--output table|json] [--socket <path>]";
+     [--if-match <generation>] [--socket <path>]\n       nv-stxctl recovery policy show [--output table|json] [--socket <path>]\
+     \n       nv-stxctl recovery login --key-file <path> [--token-file <path>] [--socket <path>]\
+     \n       nv-stxctl recovery status [--token-file <path>] [--output table|json] [--socket <path>]";
+
+/// `agent.recovery.local` (SEAM-12 row 0x0003, SEAM-19 `/run/nv-stx/agent/recovery.sock`).
+pub(crate) const RECOVERY_SOCKET: &str = "/run/nv-stx/agent/recovery.sock";
+/// The default token file's name under `$XDG_STATE_HOME/nv-stxctl/` (`<name>.token`).
+const TOKEN_NAME: &str = "recovery.session";
 
 /// The largest key file read.
 const MAX_KEY_FILE: u64 = 4096;
@@ -45,6 +69,16 @@ pub(crate) enum Cmd {
         socket: PathBuf,
     },
     Show {
+        output: Output,
+        socket: PathBuf,
+    },
+    Login {
+        key_file: PathBuf,
+        token_file: Option<PathBuf>,
+        socket: PathBuf,
+    },
+    Status {
+        token_file: Option<PathBuf>,
         output: Output,
         socket: PathBuf,
     },
@@ -72,15 +106,21 @@ pub(crate) fn parse(argv: &[&str]) -> Result<Cmd, String> {
     // SEAM-17 INV-MGT-37: key material never travels in an argument
     if argv.iter().any(|a| looks_secret(a)) {
         return Err(
-            "an argument looks like key or token material; pass public keys with --public-key-file"
+            "an argument looks like key or token material; keys and tokens come from files only"
                 .into(),
         );
     }
     let (verb, rest) = match argv {
-        ["recovery", "policy", verb, rest @ ..] => (*verb, rest),
-        _ => return Err("expected `recovery policy set` or `recovery policy show`".into()),
+        ["recovery", "policy", verb @ ("set" | "show"), rest @ ..] => (*verb, rest),
+        ["recovery", verb @ ("login" | "status"), rest @ ..] => (*verb, rest),
+        _ => {
+            return Err(
+                "expected `recovery policy set|show`, `recovery login` or `recovery status`".into(),
+            );
+        }
     };
     let (mut files, mut if_match, mut socket, mut output) = (Vec::new(), None, None, None);
+    let (mut key_file, mut token_file) = (None, None);
     let mut it = rest.iter();
     while let Some(&flag) = it.next() {
         let value = it
@@ -99,7 +139,17 @@ pub(crate) fn parse(argv: &[&str]) -> Result<Cmd, String> {
                     return Err("--if-match given twice".into());
                 }
             }
-            ("show", "--output") => {
+            ("login", "--key-file") => {
+                if key_file.replace(PathBuf::from(value)).is_some() {
+                    return Err("--key-file given twice".into());
+                }
+            }
+            ("login" | "status", "--token-file") => {
+                if token_file.replace(PathBuf::from(value)).is_some() {
+                    return Err("--token-file given twice".into());
+                }
+            }
+            ("show" | "status", "--output") => {
                 let o = match value {
                     "table" => Output::Table,
                     "json" => Output::Json,
@@ -115,25 +165,381 @@ pub(crate) fn parse(argv: &[&str]) -> Result<Cmd, String> {
                 }
             }
             _ => {
-                return Err(format!(
-                    "unknown option {flag} for `recovery policy {verb}`"
-                ));
+                return Err(format!("unknown option {flag} for `recovery {verb}`"));
             }
         }
     }
-    let socket = socket.unwrap_or_else(|| PathBuf::from(DEFAULT_SOCKET));
+    let local = || {
+        socket
+            .clone()
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_SOCKET))
+    };
+    let recovery = || {
+        socket
+            .clone()
+            .unwrap_or_else(|| PathBuf::from(RECOVERY_SOCKET))
+    };
     match verb {
         "set" if files.is_empty() => Err("set needs at least one --public-key-file".into()),
         "set" => Ok(Cmd::Set {
             files,
             if_match,
-            socket,
+            socket: local(),
         }),
         "show" => Ok(Cmd::Show {
             output: output.unwrap_or(Output::Table),
-            socket,
+            socket: local(),
         }),
-        _ => Err(format!("unknown verb `recovery policy {verb}`")),
+        "login" => key_file
+            .map(|key_file| Cmd::Login {
+                key_file,
+                token_file,
+                socket: recovery(),
+            })
+            .ok_or_else(|| "login needs --key-file".into()),
+        "status" => Ok(Cmd::Status {
+            token_file,
+            output: output.unwrap_or(Output::Table),
+            socket: recovery(),
+        }),
+        _ => Err(format!("unknown verb `recovery {verb}`")),
+    }
+}
+
+/// The recovery key pair in a key file: the file must be a regular file (no link), mode 0600 or stricter, `owned`'s,
+/// at most 4 KiB, holding a PKCS#8 Ed25519 private key. The bytes read are cleared before returning.
+///
+/// # Errors
+/// A message naming the file, never its content.
+pub(crate) fn read_private_key(path: &Path, owned: &OwnerCheck) -> Result<Ed25519KeyPair, String> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let shown = path.display();
+    let named = std::fs::symlink_metadata(path).map_err(|e| format!("cannot read {shown}: {e}"))?;
+    if !named.file_type().is_file() {
+        return Err(format!("{shown} is not a regular file (a link is refused)"));
+    }
+    let file = std::fs::File::open(path).map_err(|e| format!("cannot read {shown}: {e}"))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("cannot read {shown}: {e}"))?;
+    // a link swapped in between the lstat and the open names another file: refused
+    if !meta.is_file() || meta.dev() != named.dev() || meta.ino() != named.ino() {
+        return Err(format!("{shown} is not a regular file (a link is refused)"));
+    }
+    // SEAM-17 INV-MGT-37: a secret comes from a 0600 file of the caller's, never one others can read or have placed
+    if meta.permissions().mode() & 0o077 != 0 {
+        return Err(format!(
+            "{shown} must have mode 0600 (no group or other access)"
+        ));
+    }
+    if !owned(&meta) {
+        return Err(format!("{shown} is not owned by the caller"));
+    }
+    if meta.len() > MAX_KEY_FILE {
+        return Err(format!("{shown} is larger than 4 KiB"));
+    }
+    // room for the whole bounded read, so the buffer never reallocates and leaves an uncleared copy behind
+    let mut bytes = Vec::with_capacity(
+        usize::try_from(MAX_KEY_FILE)
+            .unwrap_or(4096)
+            .saturating_mul(2),
+    );
+    let read = file
+        .take(MAX_KEY_FILE.saturating_add(1))
+        .read_to_end(&mut bytes);
+    let pair = match read {
+        Err(e) => Err(format!("cannot read {shown}: {e}")),
+        Ok(n) if u64::try_from(n).unwrap_or(u64::MAX) > MAX_KEY_FILE => {
+            Err(format!("{shown} is larger than 4 KiB"))
+        }
+        Ok(_) => key_pair_of(&bytes).map_err(|why| format!("{shown}: {why}")),
+    };
+    bytes.fill(0);
+    pair
+}
+
+/// The Ed25519 key pair in PKCS#8 bytes (PEM `PRIVATE KEY` or DER); every intermediate copy is cleared.
+fn key_pair_of(bytes: &[u8]) -> Result<Ed25519KeyPair, &'static str> {
+    const NOT_PKCS8: &str = "not a PKCS#8 Ed25519 private key";
+    if !bytes.starts_with(b"-----BEGIN") {
+        return Ed25519KeyPair::from_pkcs8_maybe_unchecked(bytes).map_err(|_| NOT_PKCS8);
+    }
+    let text = std::str::from_utf8(bytes).map_err(|_| "the PEM is not text")?;
+    let mut lines = text.lines().map(str::trim);
+    // the PKCS#8 PEM armour, spelled in parts so the source holds no key header (check-secrets)
+    const LABEL: &str = concat!("PRIVATE", " KEY-----");
+    if lines.next().and_then(|l| l.strip_prefix("-----BEGIN ")) != Some(LABEL) {
+        return Err("not a PEM PRIVATE KEY (PKCS#8) block");
+    }
+    let mut b64 = String::with_capacity(bytes.len());
+    for l in lines.take_while(|l| l.strip_prefix("-----END ") != Some(LABEL)) {
+        b64.push_str(l);
+    }
+    let der = b64_std_decode(&b64);
+    b64.into_bytes().fill(0);
+    let mut der = der.ok_or("the PEM body is not base64")?;
+    let pair = Ed25519KeyPair::from_pkcs8_maybe_unchecked(&der).map_err(|_| NOT_PKCS8);
+    der.fill(0);
+    pair
+}
+
+/// A `POST` of `body` (JSON) to `path` on the recovery socket.
+fn json_post(path: &str, body: &impl serde::Serialize) -> Option<Vec<u8>> {
+    let body = serde_json::to_vec(body).ok()?;
+    let mut out = format!(
+        "POST {path} HTTP/1.1\r\nhost: localhost\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
+         connection: close\r\n\r\n",
+        body.len()
+    )
+    .into_bytes();
+    out.extend_from_slice(&body);
+    Some(out)
+}
+
+/// The body of an answer with status `want`; any other answer is printed (the problem, never a token) and its exit.
+fn expect(
+    socket: &Path,
+    req: &[u8],
+    want: u16,
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> Result<Vec<u8>, u8> {
+    match exchange(socket, req) {
+        Ok((status, body)) if status == want => Ok(body),
+        Ok((status, body)) => {
+            let _ = out.write_all(&body);
+            let _ = writeln!(out);
+            let _ = writeln!(err, "HTTP {status}");
+            Err(problem_exit(&body))
+        }
+        Err(e) => {
+            let _ = writeln!(err, "nv-stxctl: {}: {e}", socket.display());
+            Err(EXIT_TRANSPORT)
+        }
+    }
+}
+
+/// The token file: `--token-file`, else `$XDG_STATE_HOME/nv-stxctl/recovery.session.token`.
+fn token_file_of(given: Option<&PathBuf>, env: Env<'_>, err: &mut impl Write) -> Option<PathBuf> {
+    let p = given
+        .cloned()
+        .or_else(|| profile::token_path(env, TOKEN_NAME));
+    if p.is_none() {
+        let _ = writeln!(
+            err,
+            "nv-stxctl: no --token-file, and neither XDG_STATE_HOME nor HOME is set"
+        );
+    }
+    p
+}
+
+/// Writes `token` to `path` atomically: a new 0600 temporary file beside it, synced, then renamed over it; the
+/// directory is created 0700 when missing.
+fn write_token(path: &Path, token: &str) -> std::io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    let dir = path
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| std::io::Error::other("the token path names no file"))?;
+    let mut tmp = OsString::from(".");
+    tmp.push(name);
+    tmp.push(format!(".{}.tmp", std::process::id()));
+    let tmp = dir.join(tmp);
+    let written = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)
+        .and_then(|mut f| {
+            f.write_all(token.as_bytes())?;
+            f.write_all(b"\n")?;
+            f.sync_all()
+        })
+        .and_then(|()| std::fs::rename(&tmp, path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written
+}
+
+fn sha256(b: &[u8]) -> Option<[u8; 32]> {
+    let d = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, b);
+    <[u8; 32]>::try_from(d.as_ref()).ok()
+}
+
+/// `recovery login`: challenge, sign, session, token file.
+fn login(
+    key_file: &Path,
+    token_file: Option<&PathBuf>,
+    socket: &Path,
+    (env, owned): (Env<'_>, &OwnerCheck),
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> u8 {
+    let Some(token_path) = token_file_of(token_file, env, err) else {
+        return EXIT_USAGE;
+    };
+    let pair = match read_private_key(key_file, owned) {
+        Ok(p) => p,
+        Err(why) => {
+            let _ = writeln!(err, "nv-stxctl: {why} (nothing was sent)");
+            return EXIT_USAGE;
+        }
+    };
+    let Some(digest) = sha256(pair.public_key().as_ref()) else {
+        return EXIT_INTERNAL;
+    };
+    let key_id = rp::key_id(&digest);
+    let Some(req) = json_post(
+        RECOVERY_CHALLENGES_PATH,
+        &RecoveryChallengeRequest {
+            key_id: key_id.clone(),
+        },
+    ) else {
+        return EXIT_INTERNAL;
+    };
+    let ch: RecoveryChallenge = match expect(socket, &req, 201, out, err) {
+        Ok(b) => match serde_json::from_slice(&b) {
+            Ok(c) => c,
+            Err(_) => return EXIT_INTERNAL,
+        },
+        Err(code) => return code,
+    };
+    // sign only for this key and for the node the agent names: the audience is that node's recovery audience
+    let nonce = rp::b64url_decode(&ch.challenge)
+        .and_then(|n| <[u8; NONCE_LEN]>::try_from(n.as_slice()).ok());
+    let (Some(nonce), true) = (
+        nonce,
+        ch.key_id == key_id && ch.audience == format!("nv-stx-recovery:node:{}", ch.node_id),
+    ) else {
+        let _ = writeln!(
+            err,
+            "nv-stxctl: the agent's challenge is not for this key or node"
+        );
+        return EXIT_INTERNAL;
+    };
+    let signature = pair.sign(&rp::login_message(&ch.audience, &nonce, &digest));
+    let Some(req) = json_post(
+        RECOVERY_SESSIONS_PATH,
+        &RecoverySessionRequest {
+            key_id: key_id.clone(),
+            challenge: ch.challenge,
+            signature: b64url_encode(signature.as_ref()),
+        },
+    ) else {
+        return EXIT_INTERNAL;
+    };
+    let v: serde_json::Value = match expect(socket, &req, 201, out, err) {
+        Ok(b) => match serde_json::from_slice(&b) {
+            Ok(v) => v,
+            Err(_) => return EXIT_INTERNAL,
+        },
+        Err(code) => return code,
+    };
+    let Some(token) = v
+        .get("recovery_token")
+        .and_then(serde_json::Value::as_str)
+        .filter(|t| t.starts_with("nvx1v_") && t.bytes().all(|b| (0x21..=0x7e).contains(&b)))
+    else {
+        let _ = writeln!(err, "nv-stxctl: the agent's answer holds no recovery token");
+        return EXIT_INTERNAL;
+    };
+    if let Err(e) = write_token(&token_path, token) {
+        let _ = writeln!(err, "nv-stxctl: cannot write {}: {e}", token_path.display());
+        return EXIT_INTERNAL;
+    }
+    let until = v
+        .pointer("/session/refresh_expires_at")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("unknown");
+    let _ = writeln!(
+        out,
+        "recovery session for {key_id} until {until}; token in {}",
+        token_path.display()
+    );
+    0
+}
+
+/// `recovery status`: `GET /v1/recovery` with the token file's token.
+fn status(
+    token_file: Option<&PathBuf>,
+    output: Output,
+    socket: &Path,
+    (env, owned): (Env<'_>, &OwnerCheck),
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> u8 {
+    let Some(path) = token_file_of(token_file, env, err) else {
+        return EXIT_USAGE;
+    };
+    let token = match remote::load_token(&path, owned) {
+        Ok(t) => t,
+        Err(why) => {
+            let _ = writeln!(err, "nv-stxctl: {why} (nothing was sent)");
+            return EXIT_USAGE;
+        }
+    };
+    let req = format!(
+        "GET {RECOVERY_PATH} HTTP/1.1\r\nhost: localhost\r\nauthorization: Bearer {token}\r\nconnection: close\r\n\r\n"
+    )
+    .into_bytes();
+    let body = match expect(socket, &req, 200, out, err) {
+        Ok(b) => b,
+        Err(code) => return code,
+    };
+    let Ok(s) = serde_json::from_slice::<RecoveryStatus>(&body) else {
+        return EXIT_INTERNAL;
+    };
+    match output {
+        Output::Json => match serde_json::to_string_pretty(&s) {
+            Ok(text) => {
+                let _ = writeln!(out, "{text}");
+                0
+            }
+            Err(_) => EXIT_INTERNAL,
+        },
+        Output::Table => {
+            let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+            let expires = v
+                .pointer("/session/expires_at")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("unknown");
+            let _ = writeln!(
+                out,
+                "node {} policy_generation {}",
+                s.node_id, s.policy_generation
+            );
+            let _ = writeln!(
+                out,
+                "session {} key {} expires {expires}",
+                s.session.session_id, s.session.key_id
+            );
+            let _ = writeln!(
+                out,
+                "journal writable {} audit_tier {}",
+                s.journal.writable, s.journal.audit_tier
+            );
+            for o in &s.operations {
+                let state = match (&o.reason, o.possible) {
+                    (_, true) => "possible".to_owned(),
+                    (Some(r), false) => format!("refused {r}"),
+                    (None, false) => "refused".to_owned(),
+                };
+                let _ = writeln!(
+                    out,
+                    "operation {} {} {} {state}",
+                    o.operation, o.method, o.path
+                );
+            }
+            0
+        }
     }
 }
 
@@ -287,9 +693,30 @@ fn send(
     }
 }
 
-/// Runs a parsed command.
+/// Runs a parsed command against the process environment and owner.
 pub(crate) fn run(cmd: &Cmd, out: &mut impl Write, err: &mut impl Write) -> u8 {
+    let env = |k: &str| std::env::var_os(k);
+    run_with(cmd, (&env, &remote::process_owns), out, err)
+}
+
+/// Runs a parsed command; `env` and `owned` are injected so tests stand in another state directory or owner.
+pub(crate) fn run_with(
+    cmd: &Cmd,
+    ctx: (Env<'_>, &OwnerCheck),
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> u8 {
     match cmd {
+        Cmd::Login {
+            key_file,
+            token_file,
+            socket,
+        } => login(key_file, token_file.as_ref(), socket, ctx, out, err),
+        Cmd::Status {
+            token_file,
+            output,
+            socket,
+        } => status(token_file.as_ref(), *output, socket, ctx, out, err),
         Cmd::Show { output, socket } => send(socket, &show_request(), *output, out, err),
         Cmd::Set {
             files,
@@ -609,5 +1036,355 @@ mod tests {
             }
             let _ = std::fs::remove_dir_all(&d);
         }
+    }
+
+    use std::os::unix::fs::PermissionsExt;
+
+    use aws_lc_rs::signature::{ED25519, UnparsedPublicKey};
+
+    /// A fake `agent.recovery.local`: answers one connection per reply, in order, and returns the requests.
+    fn serve_seq(
+        d: &Path,
+        replies: Vec<Vec<u8>>,
+    ) -> (PathBuf, std::thread::JoinHandle<Vec<String>>) {
+        let path = d.join("recovery.sock");
+        let l = UnixListener::bind(&path).unwrap();
+        let h = std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            for reply in replies {
+                let (mut s, _) = l.accept().unwrap();
+                let (mut buf, mut chunk) = (Vec::new(), [0u8; 4096]);
+                loop {
+                    let n = s.read(&mut chunk).unwrap();
+                    buf.extend_from_slice(&chunk[..n]);
+                    let text = String::from_utf8_lossy(&buf).to_string();
+                    if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                        let want = head
+                            .lines()
+                            .find_map(|l| l.strip_prefix("content-length: "))
+                            .map_or(0, |v| v.parse::<usize>().unwrap());
+                        if body.len() >= want {
+                            break;
+                        }
+                    }
+                    if n == 0 {
+                        break;
+                    }
+                }
+                s.write_all(&reply).unwrap();
+                seen.push(String::from_utf8(buf).unwrap());
+            }
+            seen
+        });
+        (path, h)
+    }
+
+    fn reply(status: u16, body: &str) -> Vec<u8> {
+        format!(
+            "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .into_bytes()
+    }
+
+    /// A fresh PKCS#8 Ed25519 key and its public key.
+    fn key_pair() -> (Vec<u8>, [u8; 32]) {
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&aws_lc_rs::rand::SystemRandom::new()).unwrap();
+        let pair = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        (
+            pkcs8.as_ref().to_vec(),
+            <[u8; 32]>::try_from(pair.public_key().as_ref()).unwrap(),
+        )
+    }
+
+    fn write_mode(p: &Path, bytes: &[u8], mode: u32) {
+        std::fs::write(p, bytes).unwrap();
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    fn no_env(_: &str) -> Option<OsString> {
+        None
+    }
+
+    /// DENY: a 0644 key file, a symlink to a good key file, a public key in place of the private one and a key file of
+    /// another owner (stand-in) are each exit 2 before any connection, and no token file appears. ALLOW: the same key,
+    /// a 0600 file of the caller's, reads as PEM and as DER.
+    #[test]
+    fn recovery_login_refuses_a_loose_or_linked_key_file_before_connecting() {
+        let d = dir("loose");
+        let (der, pk) = key_pair();
+        let sock = d.join("recovery.sock");
+        let l = UnixListener::bind(&sock).unwrap();
+        l.set_nonblocking(true).unwrap();
+        let good = d.join("good.der");
+        write_mode(&good, &der, 0o600);
+        let loose = d.join("loose.der");
+        write_mode(&loose, &der, 0o644);
+        let link = d.join("link.der");
+        std::os::unix::fs::symlink(&good, &link).unwrap();
+        let public = d.join("pub.pem");
+        write_mode(&public, &pem("PUBLIC KEY", &spki()), 0o600);
+        let token = d.join("t.token");
+        let mine: &OwnerCheck = &remote::process_owns;
+        let theirs: &OwnerCheck = &|_| false;
+        for (case, f, owned, why) in [
+            ("0644", &loose, mine, "mode 0600"),
+            ("symlink", &link, mine, "regular file"),
+            ("public key", &public, mine, "PKCS#8"),
+            ("another owner", &good, theirs, "not owned by the caller"),
+        ] {
+            let cmd = Cmd::Login {
+                key_file: f.clone(),
+                token_file: Some(token.clone()),
+                socket: sock.clone(),
+            };
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            assert_eq!(
+                run_with(&cmd, (&no_env, owned), &mut out, &mut err),
+                EXIT_USAGE,
+                "{case}"
+            );
+            let e = String::from_utf8_lossy(&err);
+            assert!(
+                e.contains(why) && e.contains("nothing was sent"),
+                "{case}: {e}"
+            );
+            assert!(l.accept().is_err(), "{case}: nothing connected");
+            assert!(!token.exists(), "{case}");
+        }
+        let pem_file = d.join("good.pem");
+        write_mode(&pem_file, &pem("PRIVATE KEY", &der), 0o600);
+        for f in [&good, &pem_file] {
+            let pair = read_private_key(f, mine).unwrap();
+            assert_eq!(pair.public_key().as_ref(), pk.as_slice());
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// DENY: key or token material in an argument is exit 2, never echoed, before anything is read. ALLOW: login and
+    /// status parse with their defaults (the recovery socket) and options; a missing --key-file or an option of
+    /// another verb is a usage error.
+    #[test]
+    fn recovery_login_and_status_refuse_a_secret_looking_argument() {
+        let b64 = b64url_encode(&PK);
+        for argv in [
+            &[
+                "recovery",
+                "login",
+                "--key-file",
+                "-----BEGIN CERTIFICATE-----",
+            ][..],
+            &["recovery", "status", "--token-file", "nvx1v_0123456789"],
+            &["recovery", "login", "--key-file", b64.as_str()],
+        ] {
+            let bad = argv[3];
+            let e = parse(argv).unwrap_err();
+            assert!(!e.contains(bad), "{e}");
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            assert_eq!(cli(argv, &mut out, &mut err), EXIT_USAGE);
+            assert!(!String::from_utf8_lossy(&err).contains(bad));
+        }
+        assert_eq!(
+            parse(&["recovery", "login", "--key-file", "/root/r1.key"]),
+            Ok(Cmd::Login {
+                key_file: "/root/r1.key".into(),
+                token_file: None,
+                socket: RECOVERY_SOCKET.into(),
+            })
+        );
+        assert_eq!(
+            parse(&[
+                "recovery",
+                "status",
+                "--output",
+                "json",
+                "--token-file",
+                "/tmp/t",
+                "--socket",
+                "/tmp/s"
+            ]),
+            Ok(Cmd::Status {
+                token_file: Some("/tmp/t".into()),
+                output: Output::Json,
+                socket: "/tmp/s".into(),
+            })
+        );
+        for bad in [
+            &["recovery", "login"][..],
+            &["recovery", "status", "--key-file", "a"],
+            &["recovery", "login", "--key-file", "a", "--output", "json"],
+            &["recovery", "policy", "login"],
+        ] {
+            assert!(parse(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    /// The wire form: one POST of `{"key_id"}` to the challenges path, then one POST of key_id, the challenge and a
+    /// signature that verifies over the ruled login message for the agent's audience (and not over another node's);
+    /// neither carries a credential. The token lands in `$XDG_STATE_HOME/nv-stxctl/recovery.session.token`, mode
+    /// 0600 in a 0700 directory, with no temporary file left, and appears in neither stdout nor stderr.
+    #[test]
+    fn recovery_login_signs_the_challenge_and_keeps_the_token_in_a_0600_file() {
+        let d = dir("login");
+        let (der, pk) = key_pair();
+        let kf = d.join("r1.key");
+        write_mode(&kf, &pem("PRIVATE KEY", &der), 0o600);
+        let digest = sha256(&pk).unwrap();
+        let kid = rp::key_id(&digest);
+        let node = "nd_0123456789abcdefghjkmnpqrs";
+        let aud = format!("nv-stx-recovery:node:{node}");
+        let nonce = [0x42u8; 32];
+        let ch = format!(
+            r#"{{"challenge":"{}","key_id":"{kid}","node_id":"{node}","audience":"{aud}","expires_at":"2026-11-08T12:01:00.000Z"}}"#,
+            b64url_encode(&nonce)
+        );
+        let token = "nvx1v_Zm9vYmFyYmF6cXV4c2Vzc2lvbg";
+        let session = format!(
+            r#"{{"recovery_token":"{token}","session":{{"refresh_expires_at":"2026-11-08T12:10:00.000Z"}}}}"#
+        );
+        let (sock, server) = serve_seq(&d, vec![reply(201, &ch), reply(201, &session)]);
+        let state = d.join("state");
+        let env = |k: &str| (k == "XDG_STATE_HOME").then(|| state.clone().into_os_string());
+        let cmd = Cmd::Login {
+            key_file: kf,
+            token_file: None,
+            socket: sock,
+        };
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let mine: &OwnerCheck = &remote::process_owns;
+        assert_eq!(
+            run_with(&cmd, (&env, mine), &mut out, &mut err),
+            0,
+            "{}",
+            String::from_utf8_lossy(&err)
+        );
+        let reqs = server.join().unwrap();
+        let (h1, b1) = reqs[0].split_once("\r\n\r\n").unwrap();
+        assert!(
+            h1.starts_with("POST /v1/recovery/challenges HTTP/1.1\r\n"),
+            "{h1}"
+        );
+        assert_eq!(b1, format!(r#"{{"key_id":"{kid}"}}"#));
+        let (h2, b2) = reqs[1].split_once("\r\n\r\n").unwrap();
+        assert!(
+            h2.starts_with("POST /v1/recovery/sessions HTTP/1.1\r\n"),
+            "{h2}"
+        );
+        for h in [h1, h2] {
+            assert!(!h.to_ascii_lowercase().contains("authorization"), "{h}");
+        }
+        let v: serde_json::Value = serde_json::from_str(b2).unwrap();
+        assert_eq!(v["key_id"], kid);
+        assert_eq!(v["challenge"], b64url_encode(&nonce));
+        let sig = rp::b64url_decode(v["signature"].as_str().unwrap()).unwrap();
+        let key = UnparsedPublicKey::new(&ED25519, pk);
+        key.verify(&rp::login_message(&aud, &nonce, &digest), &sig)
+            .unwrap();
+        let elsewhere = rp::login_message(
+            "nv-stx-recovery:node:nd_zzzzzzzzzzzzzzzzzzzzzzzzzz",
+            &nonce,
+            &digest,
+        );
+        assert!(key.verify(&elsewhere, &sig).is_err());
+        let tf = state.join("nv-stxctl").join("recovery.session.token");
+        let meta = std::fs::symlink_metadata(&tf).unwrap();
+        assert!(meta.is_file());
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        let dir_mode = std::fs::metadata(tf.parent().unwrap())
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(dir_mode & 0o777, 0o700);
+        assert_eq!(std::fs::read_to_string(&tf).unwrap(), format!("{token}\n"));
+        assert_eq!(
+            std::fs::read_dir(tf.parent().unwrap()).unwrap().count(),
+            1,
+            "no temporary file left"
+        );
+        for stream in [&out, &err] {
+            assert!(!String::from_utf8_lossy(stream).contains(token));
+        }
+        assert!(String::from_utf8_lossy(&out).contains(&kid));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// `status` sends the token file's token as the bearer of one bodiless `GET /v1/recovery` and prints the view as
+    /// a table or JSON, never the token. DENY: a token file others can read is exit 2 before any connection.
+    #[test]
+    fn recovery_status_sends_the_token_file_as_the_bearer_and_prints_the_view() {
+        let body = r#"{"node_id":"nd_0123456789abcdefghjkmnpqrs","audience":"nv-stx-recovery:node:nd_0123456789abcdefghjkmnpqrs","policy_generation":"2","session":{"session_id":"ss_0123456789abcdefghjkmnpqrs","key_id":"sha256:abab","expires_at":"2026-11-08T12:10:00.000Z"},"journal":{"writable":true,"audit_tier":"normal"},"operations":[{"operation":"recovery.get","method":"GET","path":"/v1/recovery","possible":true},{"operation":"recovery.resume","method":"POST","path":"/v1/recovery/resume","possible":false,"reason":"ERR_FEATURE_PLANNED"}]}"#;
+        let token = "nvx1v_c3RhdHVzc2Vzc2lvbnRva2Vu";
+        let mine: &OwnerCheck = &remote::process_owns;
+        for output in [Output::Table, Output::Json] {
+            let d = dir("status");
+            let tf = d.join("rec.token");
+            write_mode(&tf, format!("{token}\n").as_bytes(), 0o600);
+            let (sock, server) = serve_seq(&d, vec![reply(200, body)]);
+            let cmd = Cmd::Status {
+                token_file: Some(tf),
+                output,
+                socket: sock,
+            };
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            assert_eq!(
+                run_with(&cmd, (&no_env, mine), &mut out, &mut err),
+                0,
+                "{}",
+                String::from_utf8_lossy(&err)
+            );
+            let req = server.join().unwrap().remove(0);
+            assert!(req.starts_with("GET /v1/recovery HTTP/1.1\r\n"), "{req}");
+            assert!(
+                req.contains(&format!("\r\nauthorization: Bearer {token}\r\n")),
+                "{req}"
+            );
+            assert!(
+                !req.to_ascii_lowercase().contains("content-length"),
+                "{req}"
+            );
+            let printed = String::from_utf8(out).unwrap();
+            assert!(!printed.contains(token) && !String::from_utf8_lossy(&err).contains(token));
+            match output {
+                Output::Table => {
+                    assert!(
+                        printed.contains("session ss_0123456789abcdefghjkmnpqrs key sha256:abab expires 2026-11-08T12:10:00.000Z\n"),
+                        "{printed}"
+                    );
+                    assert!(
+                        printed.contains("operation recovery.get GET /v1/recovery possible\n"),
+                        "{printed}"
+                    );
+                    assert!(
+                        printed.contains("operation recovery.resume POST /v1/recovery/resume refused ERR_FEATURE_PLANNED\n"),
+                        "{printed}"
+                    );
+                }
+                Output::Json => {
+                    let v: serde_json::Value = serde_json::from_str(&printed).unwrap();
+                    assert_eq!(v["policy_generation"], "2");
+                    assert_eq!(v["operations"][1]["reason"], "ERR_FEATURE_PLANNED");
+                }
+            }
+            let _ = std::fs::remove_dir_all(&d);
+        }
+        let d = dir("status-loose");
+        let tf = d.join("rec.token");
+        write_mode(&tf, format!("{token}\n").as_bytes(), 0o644);
+        let sock = d.join("recovery.sock");
+        let l = UnixListener::bind(&sock).unwrap();
+        l.set_nonblocking(true).unwrap();
+        let cmd = Cmd::Status {
+            token_file: Some(tf),
+            output: Output::Table,
+            socket: sock,
+        };
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        assert_eq!(
+            run_with(&cmd, (&no_env, mine), &mut out, &mut err),
+            EXIT_USAGE
+        );
+        assert!(l.accept().is_err());
+        assert!(!String::from_utf8_lossy(&err).contains(token));
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

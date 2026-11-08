@@ -2822,6 +2822,43 @@ fn readiness_is_the_empty_host_with_the_development_mode() {
     }
 }
 
+/// `GET /v1/readiness` lists `agent.recovery.local` only once the recovery socket is bound (WP-D1-18 slice 1b):
+/// DENY: before the bind (or when it failed: no group) it is absent; ALLOW: after `set_bound` it is listed, and the
+/// other listeners are unchanged.
+#[test]
+fn readiness_lists_the_recovery_socket_only_once_it_is_bound() {
+    let d = tmp("ready-rec");
+    let h = host(&d.0, 21);
+    claim(&h, "admin");
+    let bearer = format!("Bearer {}", login(&h, "admin"));
+    let listeners = |h: &Arc<ClaimHost>| {
+        let (status, _, body) = ask(h, &with_auth("GET", READINESS_PATH, Some(&bearer)));
+        assert_eq!(status, 200, "{body}");
+        serde_json::from_str::<Readiness>(&body)
+            .unwrap()
+            .management
+            .listeners
+    };
+    let before = listeners(&h);
+    assert!(
+        !before.iter().any(|l| l == "agent.recovery.local"),
+        "{before:?}"
+    );
+    h.recovery.login.set_bound();
+    let after = listeners(&h);
+    assert!(
+        after.iter().any(|l| l == "agent.recovery.local"),
+        "{after:?}"
+    );
+    assert_eq!(
+        after
+            .iter()
+            .filter(|l| *l != "agent.recovery.local")
+            .collect::<Vec<_>>(),
+        before.iter().collect::<Vec<_>>()
+    );
+}
+
 /// `GET /v1/openapi.json` (§3.25 "Served document"): every served network registry row's operation is in it, and no
 /// Reserved row's operation is (nor a path left with none). A LocalOnly row is served on `agent.mgmt.local` only, so
 /// neither its operation nor any `/local/v1` path is in the network document.
