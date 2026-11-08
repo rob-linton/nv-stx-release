@@ -6,10 +6,15 @@
  * Usage: nvstx_capability_probe LIB.so [DEVICE ...]   (default allowlist: mlx5_0 mlx5_1 mlx5_2 mlx5_3)
  * Exit: 0 report written; 2 harness failure (load, export, ABI, context) = NO DATA; 3 enumeration or query error
  * (reported in the JSON). Labels: the report is a runtime observation ("runtime_observed"); on fsp01 it is
- * "BF3 development" evidence, on the null backend SIMULATED. */
+ * "BF3 development" evidence, on the null backend SIMULATED.
+ * S0.9: the report also carries the process's registration budget ("process": RLIMIT_MEMLOCK, locked bytes now,
+ * CAP_IPC_LOCK, page size), the input for sizing registered pools under the card's memlock limit (task 2). */
+#define _POSIX_C_SOURCE 200809L
 #include <dlfcn.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/resource.h>
+#include <unistd.h>
 
 #include "nvstx_nvidia_shim.h"
 
@@ -59,6 +64,49 @@ static void detail(const nvstx_detail_t *d) {
 static void detail_reset(nvstx_detail_t *d) {
   memset(d, 0, sizeof *d);
   d->struct_size = sizeof *d;
+}
+
+/* An rlimit value: "unlimited" for RLIM_INFINITY, null when getrlimit failed, else the byte count. */
+static void rlim(int ok, rlim_t v) {
+  if (!ok)
+    printf("null");
+  else if (v == RLIM_INFINITY)
+    printf("\"unlimited\"");
+  else
+    printf("%llu", (unsigned long long)v);
+}
+
+/* S0.9 task 2 (registered pools under the memlock limit): read-only facts about this process. A value that cannot be
+ * read is null, never 0. CAP_IPC_LOCK (bit 14 of CapEff) lifts RLIMIT_MEMLOCK for the process. */
+static void process_budget(void) {
+  struct rlimit rl = {0, 0};
+  const int ok = getrlimit(RLIMIT_MEMLOCK, &rl) == 0;
+  long long locked_kb = -1;
+  int cap_ipc_lock = -1;
+  FILE *f = fopen("/proc/self/status", "r");
+  if (f != NULL) {
+    char line[256];
+    while (fgets(line, sizeof line, f) != NULL) {
+      unsigned long long v = 0;
+      if (sscanf(line, "VmLck: %llu kB", &v) == 1) locked_kb = (long long)v;
+      if (strncmp(line, "CapEff:", 7) == 0 && sscanf(line + 7, "%llx", &v) == 1) cap_ipc_lock = (int)((v >> 14) & 1u);
+    }
+    fclose(f);
+  }
+  const long page = sysconf(_SC_PAGESIZE);
+  printf("\"process\":{\"memlock_soft\":");
+  rlim(ok, rl.rlim_cur);
+  printf(",\"memlock_hard\":");
+  rlim(ok, rl.rlim_max);
+  if (locked_kb < 0)
+    printf(",\"locked_bytes\":null");
+  else
+    printf(",\"locked_bytes\":%llu", (unsigned long long)locked_kb * 1024ull);
+  printf(",\"cap_ipc_lock\":%s", cap_ipc_lock < 0 ? "null" : (cap_ipc_lock ? "true" : "false"));
+  if (page <= 0)
+    printf(",\"page_size\":null}");
+  else
+    printf(",\"page_size\":%ld}", page);
 }
 
 int main(int argc, char **argv) {
@@ -142,7 +190,9 @@ int main(int argc, char **argv) {
   hex(b.vendor_pins_digest, sizeof b.vendor_pins_digest);
   printf(",\"tree_digest\":");
   hex(b.tree_digest, sizeof b.tree_digest);
-  printf("},\"allowlist\":[");
+  printf("},");
+  process_budget();
+  printf(",\"allowlist\":[");
   for (uint32_t i = 0; i < n_allow; ++i) {
     if (i) putchar(',');
     jstr(allow[i].name, sizeof allow[i].name);
