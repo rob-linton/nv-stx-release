@@ -1566,14 +1566,16 @@ fn the_reader_hands_each_packet_over_whole_and_exactly_sized() {
     // bytes sent, a packet over the bound is still refused as truncated (SEAM-08 INV-RPC-28), and EOF is still Closed
     let (lb, st) = pair("handover");
     let bound = 100_000;
-    let sock = Sock::new(lb, bound).expect("sock");
+    // the socket registers with the runtime's reactor: outside one it is an error, never a panic
+    let (outside, _peer) = pair("noruntime");
+    assert!(Sock::new(outside, bound).is_err());
     let small: Vec<u8> = (0..20u8).collect();
     let window: Vec<u8> = (0..HEADER_LEN + 65_536).map(|i| (i % 251) as u8).collect();
     st.send(&small).expect("send small");
     st.send(&window).expect("send window");
     st.send(&vec![7u8; bound + 1]).expect("send over the bound");
     rt().block_on(async move {
-        let mut sock = sock;
+        let mut sock = Sock::new(lb, bound).expect("sock");
         for (want, cap) in [(&small, small.len()), (&window, POOL_BUF)] {
             match sock.recv().await {
                 Rx::Packet(p) => {
@@ -1591,6 +1593,147 @@ fn the_reader_hands_each_packet_over_whole_and_exactly_sized() {
         drop(st);
         assert!(matches!(sock.recv().await, Rx::Closed));
     });
+}
+
+/// The bytes of a received packet, or a panic naming what came instead.
+fn packet(got: Rx) -> Vec<u8> {
+    match got {
+        Rx::Packet(p) => p.to_vec(),
+        Rx::Reset => panic!("Reset, not a packet"),
+        Rx::Truncated(n) => panic!("Truncated({n}), not a packet"),
+        Rx::Closed => panic!("Closed, not a packet"),
+        Rx::Failed => panic!("Failed, not a packet"),
+    }
+}
+
+#[test]
+fn a_receive_dropped_while_it_waits_loses_no_packet() {
+    // Lever 2 (the session reads the socket on its own task): `Sock::recv` sits in `select!`s (`Conn::recv_frame`, the
+    // stream task), so a receive is dropped whenever another branch wins. DENY: a dropped receive has consumed nothing.
+    // PRESERVE: every packet arrives once and in order
+    const N: u32 = 2_000;
+    let (lb, st) = pair("cancel");
+    let (got, dropped) = rt().block_on(async move {
+        let mut sock = Sock::new(lb, buffer_len(DecodeLimits::PRE_HELLO)).expect("sock");
+        // (a) one receive waits on an empty socket and is dropped; the packet sent after it goes to the next one
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), sock.recv())
+                .await
+                .is_err(),
+            "harness: nothing was sent yet"
+        );
+        st.send(b"after the dropped receive").expect("send");
+        assert_eq!(packet(sock.recv().await), b"after the dropped receive");
+        // (b) storage sends N numbered packets in bursts, while receives with a short deadline are dropped between them
+        let peer = std::thread::spawn(move || {
+            for i in 0..N {
+                st.send(&i.to_be_bytes())
+                    .expect("harness: storage's packet");
+                if i % 50 == 0 {
+                    std::thread::sleep(Duration::from_millis(3));
+                }
+            }
+            st
+        });
+        let (mut got, mut dropped) = (Vec::new(), 0u32);
+        let until = Instant::now() + Duration::from_secs(20);
+        while got.len() < N as usize && Instant::now() < until {
+            match tokio::time::timeout(Duration::from_micros(200), sock.recv()).await {
+                Ok(ev) => {
+                    let p = packet(ev);
+                    got.push(u32::from_be_bytes(p.try_into().expect("4 bytes")));
+                }
+                Err(_) => dropped += 1,
+            }
+        }
+        drop(peer.join().expect("harness: the peer"));
+        (got, dropped)
+    });
+    assert!(
+        dropped > 0,
+        "harness: no receive was dropped while waiting, so this proves nothing"
+    );
+    assert_eq!(
+        got,
+        (0..N).collect::<Vec<_>>(),
+        "after {dropped} dropped receives"
+    );
+}
+
+#[test]
+fn the_receive_maps_reset_truncated_and_eof() {
+    // PRESERVE (the reader thread's mapping, now on the session's task): storage closes with the lb's packet unread,
+    // so the first receive is `Reset` (Linux reports it first); the packets storage sent before it closed still
+    // follow: one over the bound is `Truncated` with its full length (SEAM-08 INV-RPC-28), then a whole packet; then
+    // EOF is `Closed`; DENY: nothing is received after it, every later receive is `Failed`
+    let (lb, st) = pair("mapping");
+    let bound = 1_000;
+    rt().block_on(async move {
+        let mut sock = Sock::new(lb, bound).expect("sock");
+        st.send(&vec![1u8; bound + 1]).expect("over the bound");
+        st.send(b"storage's last frame").expect("last");
+        sock.inner()
+            .send(b"a frame storage never reads")
+            .expect("lb send");
+        drop(st);
+        assert!(matches!(sock.recv().await, Rx::Reset));
+        assert!(matches!(sock.recv().await, Rx::Truncated(n) if n == bound + 1));
+        assert_eq!(packet(sock.recv().await), b"storage's last frame");
+        assert!(matches!(sock.recv().await, Rx::Closed));
+        assert!(matches!(sock.recv().await, Rx::Failed));
+        assert!(matches!(sock.recv().await, Rx::Failed));
+    });
+}
+
+#[test]
+fn the_drain_after_the_session_drops_is_bounded_and_ends() {
+    // Conn::drop shuts the lb's write side (storage reads EOF), and a short drain thread keeps the socket open while it
+    // discards what storage still sends, so storage reads the lb's last frame rather than a reset. The oracle is
+    // storage's own send: it goes through while the drain holds the socket, and fails once the drain has ended and
+    // the socket is closed. (a) Storage sends a few packets and goes quiet: the drain ends after one READ_SLICE.
+    // (b) Storage never stops sending: the drain still ends, after at most DRAIN_MAX_FRAMES packets
+    for flood in [false, true] {
+        let (lb, st) = pair(if flood { "drainflood" } else { "drainquiet" });
+        rt().block_on(async move {
+            let sock = Sock::new(lb, buffer_len(DecodeLimits::PRE_HELLO)).expect("sock");
+            drop(Conn::new(
+                sock,
+                Session::new(Side::Initiator, SessionConfig::default(), 0),
+            ));
+        });
+        let mut buf = [0u8; 64];
+        assert!(
+            matches!(st.recv(&mut buf), Err(SeqpacketError::Closed)),
+            "storage reads EOF: the lb shut its write side"
+        );
+        let t = Instant::now();
+        // PRESERVE: the socket is still open after the drop (no drain would close it at once, and this send would fail)
+        for _ in 0..3 {
+            st.send(b"after the drop")
+                .expect("the drain holds the socket");
+        }
+        if flood {
+            // DENY: a storage that never stops sending does not keep the drain (and the socket) alive
+            let ended = loop {
+                if t.elapsed() > Duration::from_secs(10) {
+                    break false;
+                }
+                match st.try_send(b"more") {
+                    Err(_) => break true,
+                    Ok(_) => std::thread::sleep(Duration::from_micros(200)),
+                }
+            };
+            assert!(ended, "the drain did not end under a flood");
+        } else {
+            // DENY: once storage is quiet for one READ_SLICE, the drain ends and the socket closes (the probe is
+            // sent only after the wait, so it cannot itself keep the drain going)
+            std::thread::sleep(READ_SLICE * 5 / 2);
+            assert!(
+                st.send(b"probe").is_err(),
+                "the drain outlived a quiet storage"
+            );
+        }
+    }
 }
 
 #[test]
