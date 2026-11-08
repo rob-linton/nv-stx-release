@@ -3539,6 +3539,85 @@ fn netcpu_digest_on_a_hand_computed_fixture() {
     }
 }
 
+/// The digests of NETCPU_FIXTURE variants, each made by a Python expression over the fixture text `t`.
+fn netcpu_variants(cases: &[(&str, &str)]) -> Value {
+    use std::io::Write as _;
+    let dir = driver().parent().unwrap().to_owned();
+    let body: String = cases.iter().map(|(k, e)| format!("{k:?}: {e}, ")).collect();
+    let code = format!(
+        "import json, sys\nsys.path.insert(0, {dir:?})\nimport minio_session as m\nt = sys.stdin.read()\n\
+         print(json.dumps({{k: m.netcpu_digest(v) for k, v in {{{body}}}.items()}}))\n",
+        dir = dir.to_str().unwrap()
+    );
+    let mut child = Command::new("python3")
+        .arg("-I")
+        .arg("-c")
+        .arg(code)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("HARNESS: python3 runs");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(NETCPU_FIXTURE.as_bytes())
+        .unwrap();
+    let o = child.wait_with_output().unwrap();
+    assert!(o.status.success(), "{}", text(&o));
+    serde_json::from_slice(&o.stdout).unwrap()
+}
+
+/// XO ruling on #1504 (review M1): per-cpu iowait may go backwards (proc(5)). In the fixture, cpu1 takes 75 % of NET_RX
+/// with tikv busy on it. When its iowait reads 5 at the start and 0 at the end, the digest still keeps cpu1 (295
+/// jiffies) and `overlap` still names it. The old all-fields monotonic check dropped cpu1 and read `[]`, a false
+/// "refuted". DENY: when a busy field goes backwards on that NET_RX cpu, the test is undecidable, so `overlap` is
+/// null, never `[]`.
+#[test]
+fn netcpu_iowait_going_backwards_never_reads_a_false_refuted() {
+    let v = netcpu_variants(&[
+        (
+            "iowait",
+            "t.replace('stat 0 500.25 cpu1 200 0 100 600 0 20 80', 'stat 0 500.25 cpu1 200 0 100 600 5 20 80')",
+        ),
+        (
+            "busyback",
+            "t.replace('stat 3 503.25 cpu1 350 0 160', 'stat 3 503.25 cpu1 150 0 160')",
+        ),
+    ]);
+    let d = &v["iowait"];
+    assert_eq!(d["cores"]["cpu1"]["jiffies"], 295, "{d}");
+    assert_eq!(d["overlap"], json!(["cpu1"]), "{d}");
+    let d = &v["busyback"];
+    assert_eq!(d["cores"]["cpu1"]["jiffies"], Value::Null, "{d}");
+    assert_eq!(
+        d["overlap"],
+        Value::Null,
+        "undecidable, never [] (refuted): {d}"
+    );
+}
+
+/// XO ruling on #1504 (review M2): a kworker's comm follows its last workqueue, so a long-lived kworker can match only
+/// at the end snapshot. In the fixture variant, `kworker/0:1H-nvme_tcp_wq` on cpu0 with 100000 lifetime ticks and a
+/// starttime of 400 s, before the 500 s start snapshot, is skipped (threads_unbaselined 1). It never makes cpu0, with
+/// its 25 % of NET_RX, a false overlap. The old "from 0" count put 100000 nvme ticks on cpu0. ALLOW control: a thread
+/// that really started after the start snapshot (starttime 501 s) counts its ticks from 0.
+#[test]
+fn netcpu_a_thread_without_a_baseline_never_makes_a_false_overlap() {
+    let v = netcpu_variants(&[(
+        "kworker",
+        "t.replace('thrdone start 4', 'thrdone start 4\\nclktck 100\\nthrup start 500.0', 1)\
+           .replace('thrdone end 4', 'thr end kworker/0:1H-nvme_tcp_wq 900 900 0 90000 10000 st=40000 kworker\\n\
+thr end iperf3 401 401 0 20 10 st=50100 iperf3\\nthrdone end 6', 1)",
+    )]);
+    let d = &v["kworker"];
+    assert_eq!(d["threads_unbaselined"], 1, "{d}");
+    assert_eq!(d["threads"]["cpu0"].get("nvme"), None, "{d}");
+    assert_eq!(d["threads"]["cpu0"]["iperf3"], json!(120 + 30), "{d}");
+    assert_eq!(d["overlap"], json!(["cpu1"]), "{d}");
+}
+
 /// DENY: `card_netcpu` takes no members, so an unknown one (or a value that is not an object) is refused by the config
 /// check before anything runs.
 #[test]
