@@ -704,6 +704,7 @@ fn the_creator_stops_its_session_and_its_builds_and_no_one_else_can() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr: SocketAddr = listener.local_addr().unwrap();
         let (console, cfg) = prepare(&d, addr, None, PasswordPolicy::FLOOR).unwrap();
+        let held = std::sync::Arc::clone(&console);
         let server = tokio::spawn(crate::api::serve(
             listener,
             tokio_rustls::TlsAcceptor::from(cfg),
@@ -764,12 +765,12 @@ fn the_creator_stops_its_session_and_its_builds_and_no_one_else_can() {
             );
         }
         assert_eq!(journal(), before, "a refused stop writes nothing");
-        let (_, body) = ask(get(&format!("/dev/v1/sessions/{theirs}"), Some(&admin)))
-            .await
-            .unwrap();
+        // read from the store: the API conceals another principal's session from this caller (the D/ owner rule)
         assert_eq!(
-            val(&body)["state"],
-            "created",
+            held.store()
+                .read(|e| e.session(&theirs).map(|x| x.state))
+                .unwrap(),
+            Some(DevSessionState::Created),
             "another's session is untouched"
         );
 
