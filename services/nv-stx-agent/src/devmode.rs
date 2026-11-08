@@ -652,6 +652,15 @@ impl DevMode {
         *self.read()
     }
 
+    /// The node's current identity floors, through the floor store's own `load` (its sync and checks; no other read),
+    /// for `GET /v1/recovery/evidence`. Takes the floor store's locks only, never the state's.
+    ///
+    /// # Errors
+    /// The floor store's refusal (not activated, latched, unavailable).
+    pub(crate) fn floors(&self) -> Result<nv_stx_identity::floors::IdentityFloors, FloorError> {
+        self.floors.load()
+    }
+
     fn now_ns(&self) -> i64 {
         let ms = u64::try_from(self.origin.elapsed().as_millis()).unwrap_or(u64::MAX);
         crate::mgmt::claim_audit::unix_ns(self.wall_origin_ms.saturating_add(ms)).unwrap_or(0)

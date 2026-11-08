@@ -22,17 +22,17 @@ use crate::bootstrap_store::Journal;
 use crate::journal::store::{AUDIT_RECORD, Store};
 use crate::mgmt::local::{ClaimHost, Factor};
 
-const NODE_BYTES: [u8; 16] = [0x40, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x13];
+pub(super) const NODE_BYTES: [u8; 16] = [0x40, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x13];
 const KEY: &str = "ik_0123456789ABCDEFGHJKMNPQRS";
 
-struct TmpDir(PathBuf);
+pub(super) struct TmpDir(pub(super) PathBuf);
 impl Drop for TmpDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 
-fn tmp(tag: &str) -> TmpDir {
+pub(super) fn tmp(tag: &str) -> TmpDir {
     static N: AtomicU32 = AtomicU32::new(0);
     let p = std::env::temp_dir().join(format!(
         "nvstx-reclogin-{}-{}-{tag}",
@@ -43,7 +43,7 @@ fn tmp(tag: &str) -> TmpDir {
     TmpDir(p)
 }
 
-fn host(d: &Path) -> Arc<ClaimHost> {
+pub(super) fn host(d: &Path) -> Arc<ClaimHost> {
     let j: Arc<Mutex<dyn Journal>> =
         Arc::new(Mutex::new(Store::open_settled(d, NODE_BYTES).unwrap()));
     let node = NodeId::from_bytes(NODE_BYTES).unwrap();
@@ -72,7 +72,7 @@ fn split(out: Vec<u8>, request: &[u8]) -> (u16, String, String) {
 }
 
 /// One request on the recovery socket from a peer of `uid`.
-fn rec(h: &Arc<ClaimHost>, uid: u32, request: &[u8]) -> (u16, String, String) {
+pub(super) fn rec(h: &Arc<ClaimHost>, uid: u32, request: &[u8]) -> (u16, String, String) {
     rt().block_on(async {
         let (mut client, mut server) = tokio::io::duplex(256 * 1024);
         let h2 = Arc::clone(h);
@@ -88,7 +88,7 @@ fn rec(h: &Arc<ClaimHost>, uid: u32, request: &[u8]) -> (u16, String, String) {
 }
 
 /// One request on `agent.mgmt.local` from a peer of `uid`.
-fn local(h: &Arc<ClaimHost>, uid: u32, request: &[u8]) -> (u16, String, String) {
+pub(super) fn local(h: &Arc<ClaimHost>, uid: u32, request: &[u8]) -> (u16, String, String) {
     rt().block_on(async {
         let (mut client, mut server) = tokio::io::duplex(256 * 1024);
         let h2 = Arc::clone(h);
@@ -103,7 +103,7 @@ fn local(h: &Arc<ClaimHost>, uid: u32, request: &[u8]) -> (u16, String, String) 
 }
 
 /// One request on `agent.mgmt` (node authority).
-fn mgmt(h: &Arc<ClaimHost>, request: &[u8]) -> (u16, String, String) {
+pub(super) fn mgmt(h: &Arc<ClaimHost>, request: &[u8]) -> (u16, String, String) {
     rt().block_on(async {
         let (mut client, mut server) = tokio::io::duplex(256 * 1024);
         let h2 = Arc::clone(h);
@@ -124,11 +124,11 @@ fn mgmt(h: &Arc<ClaimHost>, request: &[u8]) -> (u16, String, String) {
     })
 }
 
-fn json(body: &str) -> serde_json::Value {
+pub(super) fn json(body: &str) -> serde_json::Value {
     serde_json::from_str(body).unwrap()
 }
 
-fn detail(body: &str) -> String {
+pub(super) fn detail(body: &str) -> String {
     let v = json(body);
     v["detail_code"]
         .as_str()
@@ -142,24 +142,24 @@ fn sha(b: &[u8]) -> [u8; 32] {
     <[u8; 32]>::try_from(d.as_ref()).unwrap()
 }
 
-struct Kp(Ed25519KeyPair);
+pub(super) struct Kp(Ed25519KeyPair);
 impl Kp {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let rng = SystemRandom::new();
         Self(
             Ed25519KeyPair::from_pkcs8(Ed25519KeyPair::generate_pkcs8(&rng).unwrap().as_ref())
                 .unwrap(),
         )
     }
-    fn pk(&self) -> [u8; 32] {
+    pub(super) fn pk(&self) -> [u8; 32] {
         <[u8; 32]>::try_from(self.0.public_key().as_ref()).unwrap()
     }
-    fn key_id(&self) -> String {
+    pub(super) fn key_id(&self) -> String {
         rp::key_id(&sha(&self.pk()))
     }
     /// The signature over the login message for `audience` and the base64url `challenge`, as nv-stxctl builds it
     /// (from `nv_stx_mgmt_api::recovery::login_message`, verified by nv-stx-auth's own framing).
-    fn sign(&self, audience: &str, challenge: &str) -> String {
+    pub(super) fn sign(&self, audience: &str, challenge: &str) -> String {
         let nonce = <[u8; 32]>::try_from(rp::b64url_decode(challenge).unwrap().as_slice()).unwrap();
         let m = rp::login_message(audience, &nonce, &sha(&self.pk()));
         b64url_encode(self.0.sign(&m).as_ref())
@@ -186,7 +186,7 @@ fn policy_post(keys: &[[u8; 32]], if_match: Option<u64>) -> Vec<u8> {
     .into_bytes()
 }
 
-fn set_policy(h: &Arc<ClaimHost>, keys: &[[u8; 32]], if_match: Option<u64>) {
+pub(super) fn set_policy(h: &Arc<ClaimHost>, keys: &[[u8; 32]], if_match: Option<u64>) {
     let (s, _, b) = local(h, 0, &policy_post(keys, if_match));
     assert_eq!(s, 200, "{b}");
 }
@@ -199,13 +199,13 @@ fn post(path: &str, body: &str) -> Vec<u8> {
     .into_bytes()
 }
 
-fn get(path: &str, bearer: Option<&str>) -> Vec<u8> {
+pub(super) fn get(path: &str, bearer: Option<&str>) -> Vec<u8> {
     let auth = bearer.map_or(String::new(), |t| format!("authorization: Bearer {t}\r\n"));
     format!("GET {path} HTTP/1.1\r\nhost: localhost\r\n{auth}\r\n").into_bytes()
 }
 
 /// A challenge for `key_id` taken by a peer of `uid`: the 201's body.
-fn challenge(h: &Arc<ClaimHost>, uid: u32, key_id: &str) -> serde_json::Value {
+pub(super) fn challenge(h: &Arc<ClaimHost>, uid: u32, key_id: &str) -> serde_json::Value {
     let (s, _, b) = rec(
         h,
         uid,
@@ -218,7 +218,7 @@ fn challenge(h: &Arc<ClaimHost>, uid: u32, key_id: &str) -> serde_json::Value {
     json(&b)
 }
 
-fn session_req(key_id: &str, challenge: &str, signature: &str) -> Vec<u8> {
+pub(super) fn session_req(key_id: &str, challenge: &str, signature: &str) -> Vec<u8> {
     post(
         rp::RECOVERY_SESSIONS_PATH,
         &format!(r#"{{"key_id":"{key_id}","challenge":"{challenge}","signature":"{signature}"}}"#),
@@ -226,14 +226,14 @@ fn session_req(key_id: &str, challenge: &str, signature: &str) -> Vec<u8> {
 }
 
 /// A whole login of `kp` by a peer of `uid`: the answer.
-fn login(h: &Arc<ClaimHost>, uid: u32, kp: &Kp) -> (u16, String, String) {
+pub(super) fn login(h: &Arc<ClaimHost>, uid: u32, kp: &Kp) -> (u16, String, String) {
     let c = challenge(h, uid, &kp.key_id());
     let ch = c["challenge"].as_str().unwrap();
     let sig = kp.sign(c["audience"].as_str().unwrap(), ch);
     rec(h, uid, &session_req(&kp.key_id(), ch, &sig))
 }
 
-fn token(h: &Arc<ClaimHost>, uid: u32, kp: &Kp) -> String {
+pub(super) fn token(h: &Arc<ClaimHost>, uid: u32, kp: &Kp) -> String {
     let (s, _, b) = login(h, uid, kp);
     assert_eq!(s, 201, "{b}");
     json(&b)["recovery_token"].as_str().unwrap().to_owned()
@@ -263,7 +263,7 @@ fn normalized(head: &str, body: &str) -> (String, String) {
 }
 
 /// ALLOW: a valid signature gives an `nvx1v_` token whose session reads `GET /v1/recovery` (200, the seven §3.19 rows:
-/// status possible, the six others `ERR_FEATURE_PLANNED`), with its `mgt.session.created` record (action 39, the
+/// status and evidence possible, the five others `ERR_FEATURE_PLANNED`), with its `mgt.session.created` record (action 39, the
 /// recovery origin bit) and no secret in the journal. DENY: a replayed nonce, a nonce older than 60 s, a nonce for key A used with key B,
 /// a nonce of uid 1000 used by uid 1001, an unknown key_id, a signature over another node's audience and one flipped
 /// bit each get the one identical 401 `AUZ_LOGIN_FAILED` (identical but for the request ID), with the internal code
@@ -297,7 +297,8 @@ fn recovery_login_issues_a_session_and_every_refusal_is_one_answer() {
     let ops = st["operations"].as_array().unwrap();
     assert_eq!(ops.len(), 7, "{ops:?}");
     for o in ops {
-        if o["operation"] == "recovery.get" {
+        // slice 2: the evidence row is live beside the status; the other five stay planned
+        if o["operation"] == "recovery.get" || o["operation"] == "recovery.evidence.get" {
             assert_eq!(o["possible"], true);
             assert!(o.get("reason").is_none());
         } else {
@@ -583,13 +584,9 @@ fn recovery_status_needs_this_nodes_recovery_session() {
     let (s, _, b) = rec(&h, 1000, &get("/v1/me", Some(&tok)));
     assert_eq!(s, 421, "{b}");
     assert_eq!(detail(&b), "MGT_AUTHORITY_MISMATCH");
-    // reserved rows: 401 before authentication, 501 after
-    for path in ["/v1/recovery/evidence", "/v1/recovery/resume"] {
-        let method = if path.ends_with("evidence") {
-            "GET"
-        } else {
-            "POST"
-        };
+    // reserved rows: 401 before authentication, 501 after (evidence is live since slice 2: evidence_tests)
+    for path in ["/v1/recovery/bundles", "/v1/recovery/resume"] {
+        let method = "POST";
         let req = |t: Option<&str>| {
             let auth = t.map_or(String::new(), |t| format!("authorization: Bearer {t}\r\n"));
             format!("{method} {path} HTTP/1.1\r\nhost: localhost\r\n{auth}\r\n").into_bytes()

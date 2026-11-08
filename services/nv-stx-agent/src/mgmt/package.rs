@@ -797,6 +797,22 @@ impl PackageHost {
             .collect())
     }
 
+    /// Every non-terminal operation the store keeps in memory, newest first, for `GET /v1/recovery/evidence` (the folded
+    /// store only; no journal read). `Err` while the store is unreadable (S6-R18b).
+    pub(crate) fn pending_operations(&self) -> Result<Vec<OperationRecord>, ()> {
+        let inner = self.lock();
+        if inner.ops.unreadable() {
+            return Err(());
+        }
+        Ok(inner
+            .ops
+            .newest()
+            .into_iter()
+            .filter(|r| !r.state.is_terminal())
+            .cloned()
+            .collect())
+    }
+
     /// Whether the operations store is unreadable (S6-R18b): every operations GET is then a 500 to any session.
     pub(crate) fn operations_unreadable(&self) -> bool {
         self.lock().ops.unreadable()

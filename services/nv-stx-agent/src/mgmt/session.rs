@@ -314,8 +314,8 @@ pub(crate) async fn respond<S: AsyncRead + AsyncWrite + Unpin>(
                 &b,
             )
         }),
-        Answer::Unauthenticated(code) => {
-            problem_body(code, Some(401), None, &rq, None).map(|(st, b)| {
+        Answer::Unauthenticated(code) => problem_body(code, Some(401), None, &rq, None)
+            .map(|(st, b)| {
                 response_with(
                     st,
                     reason(st),
@@ -324,7 +324,13 @@ pub(crate) async fn respond<S: AsyncRead + AsyncWrite + Unpin>(
                     &b,
                 )
             })
-        }
+            // a code whose registered kind is not `unauthenticated` (AUZ_PRINCIPAL_INACTIVE is `permission_denied`)
+            // renders its own status, without the Bearer challenge, never an empty answer (WP-D1-18 slice 2, E9; the
+            // recovery socket's slice 1b rule)
+            .or_else(|| {
+                problem_body(code, None, None, &rq, None)
+                    .map(|(st, b)| response(st, reason(st), "application/problem+json", &b))
+            }),
     };
     if let Some(b) = bytes {
         let _ = s.write_all(&b).await;
@@ -718,7 +724,7 @@ fn node_services(params: &[(&str, &str)], v: &VerifiedSession, host: &ClaimHost)
 
 /// The one services list `/services` and the health components derive from: the empty host's, with the CP-023
 /// entry's state taken from the supervisor (`not_installed` when node.toml hosts nothing).
-fn host_services(host: &ClaimHost) -> Vec<node::NodeService> {
+pub(crate) fn host_services(host: &ClaimHost) -> Vec<node::NodeService> {
     let mut services = node::empty_host_services();
     let state = host.provider.get().as_str();
     for s in services

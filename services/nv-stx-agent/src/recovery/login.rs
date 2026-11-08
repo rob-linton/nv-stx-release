@@ -34,8 +34,8 @@ use nv_stx_errors::{ErrorCode, auz, err, mgt};
 use nv_stx_mgmt_api::auth::{PrincipalRef, Secret, SessionView};
 use nv_stx_mgmt_api::recovery::{
     self as rp, FACTOR_PUBLIC_KEY, MECHANISM_RECOVERY_KEY, RecoveryChallenge,
-    RecoveryChallengeRequest, RecoveryJournalView, RecoveryOperationView, RecoverySessionRef,
-    RecoverySessionRequest, RecoverySessionResponse, RecoveryStatus,
+    RecoveryChallengeRequest, RecoveryJournalView, RecoveryOperationView, RecoveryPolicy,
+    RecoverySessionRef, RecoverySessionRequest, RecoverySessionResponse, RecoveryStatus,
 };
 use nv_stx_mgmt_api::route::RouteClass;
 use nv_stx_telemetry::audit::proto::{
@@ -489,7 +489,7 @@ pub(crate) fn verify(host: &ClaimHost, headers: &Headers) -> Result<VerifiedSess
         })
 }
 
-const fn tier_name(t: Option<ReserveTier>) -> &'static str {
+pub(crate) const fn tier_name(t: Option<ReserveTier>) -> &'static str {
     match t {
         Some(ReserveTier::Normal) => "normal",
         Some(ReserveTier::Warn) => "warn",
@@ -499,24 +499,50 @@ const fn tier_name(t: Option<ReserveTier>) -> &'static str {
     }
 }
 
-/// `GET /v1/recovery` for the verified recovery session `v`: the policy and the journal state only (SEAM-19
-/// INV-DEP-44), and the seven §3.19 operations, each possible or not with its reason. Not audited (a read).
-pub(crate) fn status(host: &ClaimHost, v: &VerifiedSession) -> Reply {
-    let unavailable = || Reply::Refused(Refusal::problem(err::ERR_DEPENDENCY_UNAVAILABLE));
+/// The standing check every route behind the recovery session runs after [`verify`] (`GET /v1/recovery` and
+/// `GET /v1/recovery/evidence`, ruling D118c-E5): the current policy, re-read, and the session's reference with the
+/// `key_id` of the policy key that holds its principal. A damaged or absent policy is 503; a key no longer in the
+/// policy is `AUZ_PRINCIPAL_INACTIVE`.
+///
+/// # Errors
+/// The refusal to answer.
+pub(crate) fn standing_session(
+    host: &ClaimHost,
+    v: &VerifiedSession,
+) -> Result<(RecoveryPolicy, RecoverySessionRef), Reply> {
     let Ok(Some(policy)) = host.recovery.current() else {
-        return unavailable();
+        return Err(Reply::Refused(Refusal::problem(
+            err::ERR_DEPENDENCY_UNAVAILABLE,
+        )));
     };
+    // SEAM-17 INV-MGT-33: only a key the current policy holds is the recovery identity; a removed key's session is
+    // refused at its next use, before any handler reads a source
     let Some(key) = policy
         .keys
         .iter()
         .find(|k| k.principal_id == Some(v.principal_id))
     else {
-        return Reply::Unauthenticated(auz::AUZ_PRINCIPAL_INACTIVE);
+        return Err(Reply::Unauthenticated(auz::AUZ_PRINCIPAL_INACTIVE));
+    };
+    let Ok(expires_at) = host.wall(v.absolute_expires_at_ms) else {
+        return Err(Reply::Refused(Refusal::problem(err::ERR_INTERNAL)));
+    };
+    let session = RecoverySessionRef {
+        session_id: v.session_id.to_text(),
+        key_id: rp::key_id(&sha256(&key.public_key)),
+        expires_at,
+    };
+    Ok((policy, session))
+}
+
+/// `GET /v1/recovery` for the verified recovery session `v`: the policy and the journal state only (SEAM-19
+/// INV-DEP-44), and the seven §3.19 operations, each possible or not with its reason. Not audited (a read).
+pub(crate) fn status(host: &ClaimHost, v: &VerifiedSession) -> Reply {
+    let (policy, session) = match standing_session(host, v) {
+        Ok(s) => s,
+        Err(r) => return r,
     };
     let (writable, tier) = host.recovery.journal_state();
-    let Ok(expires_at) = host.wall(v.absolute_expires_at_ms) else {
-        return Reply::Refused(Refusal::problem(err::ERR_INTERNAL));
-    };
     let operations = nv_stx_mgmt_api::ROUTES
         .iter()
         .filter(|r| matches!(r.class, RouteClass::Recovery { .. }))
@@ -544,11 +570,7 @@ pub(crate) fn status(host: &ClaimHost, v: &VerifiedSession) -> Reply {
         node_id: host.node.to_text(),
         audience: Audience::Recovery(host.node).text(),
         policy_generation: policy.policy_generation.to_string(),
-        session: RecoverySessionRef {
-            session_id: v.session_id.to_text(),
-            key_id: rp::key_id(&sha256(&key.public_key)),
-            expires_at,
-        },
+        session,
         journal: RecoveryJournalView {
             writable,
             audit_tier: tier_name(tier).to_owned(),
