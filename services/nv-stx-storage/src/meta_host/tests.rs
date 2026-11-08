@@ -860,4 +860,39 @@ mod bench {
             other => panic!("not the adapter's answer (ok: {})", other.is_ok()),
         }
     }
+
+    /// Review M1 raised to HIGH (XO): the read gate holds with `object_meta_one_sync` OFF (no bench state at all), since
+    /// a crash with it on may have left answered PUTs only the start's replay publishes. DENY: before the replay
+    /// finished a ResolveRead is refused (retryable `MD_AUTHORITY_UNAVAILABLE`); a method that reads no object is
+    /// served. PRESERVE: once the exec host's replay sets the gate, the ResolveRead reaches the adapter.
+    #[cfg(feature = "bed-config-source")]
+    #[test]
+    fn with_the_switch_off_no_object_read_is_served_before_the_start_replay_finished() {
+        let rt = runtime();
+        let fx = fixture(ASSIGNED);
+        let h = host(fx, store(fx), &rt);
+        let replayed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        h.set_replay_gate(Arc::clone(&replayed));
+        let body = resolve_absent();
+        match h.serve_meta(&lb(), method::RESOLVE_READ, &body, Duration::from_secs(5)) {
+            Err(MetaFailure::Failed(e)) => assert_eq!(e.code(), md::MD_AUTHORITY_UNAVAILABLE),
+            other => panic!("served before the replay (ok: {})", other.is_ok()),
+        }
+        assert!(
+            h.serve_meta(
+                &lb(),
+                method::LOOKUP_CREDENTIAL,
+                &lookup(7),
+                Duration::from_secs(5)
+            )
+            .is_ok()
+        );
+        replayed.store(true, std::sync::atomic::Ordering::Release);
+        match h.serve_meta(&lb(), method::RESOLVE_READ, &body, Duration::from_secs(5)) {
+            Err(MetaFailure::Failed(e)) => {
+                assert_eq!(e.code(), nv_stx_errors::err::ERR_CONCEALED_NOT_FOUND);
+            }
+            other => panic!("not the adapter's answer (ok: {})", other.is_ok()),
+        }
+    }
 }

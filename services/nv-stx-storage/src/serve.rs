@@ -565,6 +565,8 @@ async fn start_and_serve(
             // BENCH CEILING ONLY: eligible PUTs answered before their publication, behind the gate above
             #[cfg(feature = "bed-config-source")]
             let host = host.with_bench(bench.clone());
+            // option (A): the META host's object reads wait for this host's start-time crash replay (every start)
+            b.host.set_replay_gate(host.replay_gate());
             // WP-D1-07 slice 2 (bed `dev-gate` builds): put.admit through `nv-stx-plugin dev --serve`, and (task 5
             // slice 2) object.committed from the outbox, at least once. Two DevGates, so two sessions, each served on
             // its own worker: a slow or wedged observer never holds the gate's session (the XO's condition)

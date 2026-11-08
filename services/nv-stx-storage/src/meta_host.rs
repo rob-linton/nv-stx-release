@@ -87,6 +87,11 @@ pub(crate) struct MetaHost<E, S, P, G, O, K, R, H> {
     /// `ResolveRead` and listing calls wait on ([`MetaHost::set_bench`]); unset in every other start.
     #[cfg(feature = "bed-config-source")]
     bench: std::sync::OnceLock<Arc<crate::exec::bench_ack::BenchAck>>,
+    /// Option (A), review M1 raised to HIGH by the XO: the start's crash replay finished (set by the exec host). Until
+    /// it has, every object read (`ResolveRead`, listing) is refused as unavailable, whatever `object_meta_one_sync`
+    /// says now: a crash with it on may have left answered PUTs only the replay publishes. Unset: no exec host, no gate.
+    #[cfg(feature = "bed-config-source")]
+    replayed: std::sync::OnceLock<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 /// BENCH CEILING ONLY: one META call's read barrier (`BenchAck::meta_barrier`), `Err` with the retryable
@@ -94,10 +99,22 @@ pub(crate) struct MetaHost<E, S, P, G, O, K, R, H> {
 #[cfg(feature = "bed-config-source")]
 async fn bench_barrier(
     bench: Option<&crate::exec::bench_ack::BenchAck>,
+    replayed: Option<&std::sync::atomic::AtomicBool>,
     method: u16,
     body: &[u8],
     bound: Duration,
 ) -> Result<(), ServeMetaError> {
+    if replayed.is_some_and(|r| !r.load(std::sync::atomic::Ordering::Acquire))
+        && crate::exec::bench_ack::meta_bucket(method, body).is_some()
+    {
+        tracing::warn!(
+            method,
+            "OPTION (A): an object read before the start's crash replay finished; refused as unavailable"
+        );
+        return Err(ServeMetaError::Failed(
+            NvStxError::builder(nv_stx_errors::md::MD_AUTHORITY_UNAVAILABLE).build(),
+        ));
+    }
     match bench {
         Some(b) if !b.meta_barrier(method, body, bound).await => {
             tracing::warn!(
@@ -123,6 +140,8 @@ impl<E, S, P, G, O, K, R, H> MetaHost<E, S, P, G, O, K, R, H> {
             rt,
             #[cfg(feature = "bed-config-source")]
             bench: std::sync::OnceLock::new(),
+            #[cfg(feature = "bed-config-source")]
+            replayed: std::sync::OnceLock::new(),
         }
     }
 
@@ -131,6 +150,12 @@ impl<E, S, P, G, O, K, R, H> MetaHost<E, S, P, G, O, K, R, H> {
     #[cfg(feature = "bed-config-source")]
     pub(crate) fn set_bench(&self, bench: Arc<crate::exec::bench_ack::BenchAck>) {
         let _ = self.bench.set(bench);
+    }
+
+    /// Option (A): object reads wait for the start's crash replay, which sets `replayed` (set once, at start).
+    #[cfg(feature = "bed-config-source")]
+    pub(crate) fn set_replay_gate(&self, replayed: Arc<std::sync::atomic::AtomicBool>) {
+        let _ = self.replayed.set(replayed);
     }
 
     /// The adapter (its ports, for tests).
@@ -165,7 +190,14 @@ where
         let served = self.rt.block_on(async {
             // BENCH CEILING ONLY: a read of a bucket with background publications waits for them first
             #[cfg(feature = "bed-config-source")]
-            if let Err(e) = bench_barrier(self.bench.get().map(|b| &**b), method, body, bound).await
+            if let Err(e) = bench_barrier(
+                self.bench.get().map(|b| &**b),
+                self.replayed.get().map(|r| &**r),
+                method,
+                body,
+                bound,
+            )
+            .await
             {
                 return Ok(Err(e));
             }
@@ -191,8 +223,14 @@ where
         rt.spawn(async move {
             // BENCH CEILING ONLY: a read of a bucket with background publications waits for them first (on this task)
             #[cfg(feature = "bed-config-source")]
-            if let Err(e) =
-                bench_barrier(self.bench.get().map(|b| &**b), method, &body, bound).await
+            if let Err(e) = bench_barrier(
+                self.bench.get().map(|b| &**b),
+                self.replayed.get().map(|r| &**r),
+                method,
+                &body,
+                bound,
+            )
+            .await
             {
                 done(served_outcome(Ok(Err(e)), method, bound));
                 return;

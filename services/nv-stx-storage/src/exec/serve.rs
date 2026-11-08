@@ -442,9 +442,18 @@ pub(crate) struct ExecHost {
     /// ([`ExecHost::with_bench`]); `None` in every other start.
     #[cfg(feature = "bed-config-source")]
     bench: Option<Arc<super::bench_ack::BenchAck>>,
+    /// Option (A), review M1 raised to HIGH by the XO: set once the start's crash replay finished; the META host refuses
+    /// object reads until then ([`ExecHost::replay_gate`]). The replay runs at every start, whatever
+    /// `object_meta_one_sync` says now.
+    replayed: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl ExecHost {
+    /// Option (A): the flag the start's crash replay sets when it finished, for the META host's object reads.
+    pub(crate) fn replay_gate(&self) -> Arc<std::sync::atomic::AtomicBool> {
+        Arc::clone(&self.replayed)
+    }
+
     /// The exec server over the bed metadata (`meta`, `source`), for this storage `service` and its holder digest.
     pub(crate) fn new(
         meta: SharedAuthority,
@@ -506,6 +515,7 @@ impl ExecHost {
             index: None,
             #[cfg(feature = "bed-config-source")]
             bench: None,
+            replayed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 
@@ -748,10 +758,12 @@ impl DataSink for ExecHost {
             }
             _ => (None, Vec::new()),
         };
-        // BENCH ARM (A) ONLY: the crash replay of answered PUTs whose publication never committed, before the data
-        // path serves anything (small-put-parity-replay.md §5, R4); a failed replay serves nothing (fail closed)
-        #[cfg(feature = "bed-config-source")]
-        if self.bench.as_ref().is_some_and(|b| b.object_meta()) {
+        // option (A): the crash replay of answered PUTs whose publication never committed, before the data path serves
+        // anything (small-put-parity-replay.md §5, R4); a failed replay serves nothing (fail closed). It runs at EVERY
+        // start, whatever `object_meta_one_sync` says now (XO, review M1 raised to HIGH): a crash with the switch on
+        // followed by a start with it off still publishes every answered PUT; the switch only chooses how new PUTs
+        // are written
+        {
             // both run on their own thread: this one is inside the runtime, where `block_on` panics
             let replayed = std::thread::scope(|s| {
                 s.spawn(|| {
@@ -785,6 +797,8 @@ impl DataSink for ExecHost {
             if let Some(b) = self.bench.as_ref() {
                 b.mark_replayed();
             }
+            self.replayed
+                .store(true, std::sync::atomic::Ordering::Release);
             // the sweep of the crashed process's leftover locks runs beside the data path, never before it: once
             // now (final or expired transactions), once after every lock TTL has run out (dead ones), then reports
             // what is left (live, unexpired locks only, never rolled back)
