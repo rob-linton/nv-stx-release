@@ -60,8 +60,8 @@ def f_msg(field, b):
     return key(field, 2) + varint(len(b)) + b
 
 
-def search(bucket=b"photos", prefix=b"a/", page=1000, cursor=b""):
-    return f_bytes(1, bucket) + f_bytes(2, prefix) + f_varint(3, page) + f_bytes(4, cursor)
+def search(bucket=b"photos", prefix=b"a/", page=1000, cursor=b"", ct=b""):
+    return f_bytes(1, bucket) + f_bytes(2, prefix) + f_varint(3, page) + f_bytes(4, cursor) + f_bytes(5, ct)
 
 
 def request(principal=PRINCIPAL, tenant=TENANT, namespace=NAMESPACE, trace=b"", op=None, with_op=True):
@@ -75,9 +75,19 @@ def hit(k=b"a/1", length=7, etag=b'"abc"', lm=1_700_000_000_000):
     return f_bytes(1, k) + f_varint(2, length) + f_bytes(3, etag) + f_varint(4, lm)
 
 
-def page(hits=None, nxt=b""):
+def packed(field, vs):
+    """A proto3 packed repeated uint64: omitted when empty."""
+    body = b"".join(varint(v) for v in vs)
+    return b"" if not vs else key(field, 2) + varint(len(body)) + body
+
+
+def watermark(ts=7, frontier=(3, 0, 9)):
+    return f_varint(1, ts) + packed(2, list(frontier))
+
+
+def page(hits=None, nxt=b"", wm=None):
     hits = [hit()] if hits is None else hits
-    return b"".join(f_msg(1, h) for h in hits) + f_bytes(2, nxt)
+    return b"".join(f_msg(1, h) for h in hits) + f_bytes(2, nxt) + (b"" if wm is None else f_msg(3, wm))
 
 
 def answer(pg=None, refused=0, with_page=True):
@@ -92,6 +102,8 @@ CASES = [
      request(trace=TRACE, op=search(page=5, cursor=bytes([7] * 40)))),
     ("request-empty-prefix", "request", "ok", "the empty prefix is every key; page 1",
      request(op=search(prefix=b"", page=1))),
+    ("request-content-type", "request", "ok", "the content_type filter text/plain, prefix a/, page 10",
+     request(op=search(page=10, ct=b"text/plain"))),
     ("request-zero-principal", "request", "reject", "principal all zero", request(principal=bytes(16))),
     ("request-short-tenant", "request", "reject", "tenant 15 bytes", request(tenant=bytes([0x11] * 15))),
     ("request-no-namespace", "request", "reject", "namespace absent", request(namespace=b"")),
@@ -104,10 +116,21 @@ CASES = [
     ("request-long-prefix", "request", "reject", "key_prefix 1,025 bytes",
      request(op=search(prefix=b"k" * 1025))),
     ("request-long-cursor", "request", "reject", "cursor 4,097 bytes", request(op=search(cursor=bytes(4097)))),
+    ("request-content-type-not-utf8", "request", "reject", "content_type not UTF-8",
+     request(op=search(ct=b"\xff\xfe"))),
+    ("request-long-content-type", "request", "reject", "content_type 1,025 bytes",
+     request(op=search(ct=b"t" * 1025))),
     ("answer-page", "answer", "ok", "one hit and a 20-byte next", answer(pg=page(nxt=bytes([3] * 20)))),
     ("answer-empty-page", "answer", "ok", "an empty last page: page present, no hits, no next", answer(pg=b"")),
     ("answer-refused", "answer", "ok", "ERR_CONCEALED_NOT_FOUND", answer(refused=ERR_CONCEALED_NOT_FOUND, with_page=False)),
     ("answer-refused-token", "answer", "ok", "MD_TOKEN_INVALID", answer(refused=MD_TOKEN_INVALID, with_page=False)),
+    ("answer-indexed-page", "answer", "ok", "one hit and the index watermark (ts 7, frontier 3,0,9)",
+     answer(pg=page(wm=watermark()))),
+    ("answer-watermark-ts-zero", "answer", "reject", "watermark snapshot_ts 0", answer(pg=page(wm=watermark(ts=0)))),
+    ("answer-watermark-no-frontier", "answer", "reject", "watermark frontier empty",
+     answer(pg=page(wm=watermark(frontier=())))),
+    ("answer-watermark-257", "answer", "reject", "watermark frontier 257 entries",
+     answer(pg=page(wm=watermark(frontier=[1] * 257)))),
     ("answer-neither", "answer", "reject", "neither page nor refused", answer(with_page=False)),
     ("answer-both", "answer", "reject", "page and refused", answer(refused=ERR_CONCEALED_NOT_FOUND)),
     ("answer-odd-code", "answer", "reject", "refused has a domain >= 0x80", answer(refused=0x80000001, with_page=False)),

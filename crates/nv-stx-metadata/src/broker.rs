@@ -134,6 +134,9 @@ pub struct SearchKeyPrefix {
     pub page_size: NonZeroU16,
     /// The previous page's continuation token (kind 6), opaque.
     pub cursor: Option<Vec<u8>>,
+    /// S4.2 (d): only objects whose content type is exactly this (1..=1,024 bytes of UTF-8), answered through the
+    /// bucket's built-in `content_type` index when it is `Ready` (otherwise `MD_INDEX_NOT_READY`, INV-MD-28).
+    pub content_type: Option<String>,
 }
 
 impl core::fmt::Debug for SearchKeyPrefix {
@@ -144,8 +147,27 @@ impl core::fmt::Debug for SearchKeyPrefix {
             .field("key_prefix_len", &self.key_prefix.len())
             .field("page_size", &self.page_size)
             .field("cursor", &self.cursor.is_some())
+            .field(
+                "content_type_len",
+                &self.content_type.as_ref().map(String::len),
+            )
             .finish()
     }
+}
+
+/// The content type filter's bound.
+pub const CONTENT_TYPE_MAX: usize = 1024;
+/// The most partitions a watermark frontier names (SEAM-03 §3.12 `P`).
+pub const WATERMARK_PARTITIONS_MAX: usize = 256;
+
+/// The index watermark an indexed search answers with (SEAM-03 §3.11 `IndexWatermark`, INV-MD-28): every outbox event
+/// of the namespace at or below `frontier` (the last commit order per partition) is reflected, as of `snapshot_ts`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Watermark {
+    /// The TiKV timestamp the watermark was written at (≥ 1).
+    pub snapshot_ts: u64,
+    /// The last outbox commit order applied per partition (1..=256 entries).
+    pub frontier: Vec<u64>,
 }
 
 /// One search hit: a current, visible object version.
@@ -178,6 +200,8 @@ pub struct SearchPage {
     pub hits: Vec<SearchHit>,
     /// The continuation token of the next page, when there is one (more hits, or the budget ended the page).
     pub next: Option<Vec<u8>>,
+    /// The index watermark, exactly when the search was answered through an index (a `content_type` filter).
+    pub watermark: Option<Watermark>,
 }
 
 /// One broker answer.
@@ -217,6 +241,8 @@ pub mod pb {
         pub page_size: u32,
         #[prost(bytes = "vec", tag = "4")]
         pub cursor: Vec<u8>,
+        #[prost(bytes = "vec", tag = "5")]
+        pub content_type: Vec<u8>,
     }
 
     /// `BrokerAnswer`.
@@ -235,6 +261,17 @@ pub mod pb {
         pub hits: Vec<SearchHit>,
         #[prost(bytes = "vec", tag = "2")]
         pub next: Vec<u8>,
+        #[prost(message, optional, tag = "3")]
+        pub watermark: Option<IndexWatermark>,
+    }
+
+    /// `IndexWatermark`.
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    pub struct IndexWatermark {
+        #[prost(uint64, tag = "1")]
+        pub snapshot_ts: u64,
+        #[prost(uint64, repeated, tag = "2")]
+        pub frontier: Vec<u64>,
     }
 
     /// `SearchHit`.
@@ -273,6 +310,21 @@ fn check_search(s: &SearchKeyPrefix) -> Result<(), BrokerReject> {
     {
         return Err(reject("cursor is empty or over its bound"));
     }
+    if let Some(ct) = &s.content_type
+        && (ct.is_empty() || ct.len() > CONTENT_TYPE_MAX)
+    {
+        return Err(reject("content_type is not 1..=1,024 bytes"));
+    }
+    Ok(())
+}
+
+fn check_watermark(w: &Watermark) -> Result<(), BrokerReject> {
+    if w.snapshot_ts == 0 {
+        return Err(reject("watermark snapshot_ts is 0"));
+    }
+    if w.frontier.is_empty() || w.frontier.len() > WATERMARK_PARTITIONS_MAX {
+        return Err(reject("watermark frontier is not 1..=256 entries"));
+    }
     Ok(())
 }
 
@@ -303,6 +355,11 @@ pub fn encode_request(r: &BrokerRequest) -> Result<Vec<u8>, BrokerReject> {
             key_prefix: s.key_prefix.clone(),
             page_size: u32::from(s.page_size.get()),
             cursor: s.cursor.clone().unwrap_or_default(),
+            content_type: s
+                .content_type
+                .as_ref()
+                .map(|c| c.as_bytes().to_vec())
+                .unwrap_or_default(),
         }),
     };
     let bytes = w.encode_to_vec();
@@ -364,6 +421,14 @@ pub fn decode_request(bytes: &[u8]) -> Result<BrokerRequest, BrokerReject> {
         } else {
             Some(s.cursor)
         },
+        content_type: if s.content_type.is_empty() {
+            None
+        } else {
+            Some(
+                String::from_utf8(s.content_type)
+                    .map_err(|_| reject("content_type is not UTF-8"))?,
+            )
+        },
     };
     check_search(&search)?;
     Ok(BrokerRequest {
@@ -392,6 +457,9 @@ pub fn encode_answer(a: &BrokerAnswer) -> Result<Vec<u8>, BrokerReject> {
             {
                 return Err(reject("next is empty or over its bound"));
             }
+            if let Some(w) = &p.watermark {
+                check_watermark(w)?;
+            }
             pb::BrokerAnswer {
                 page: Some(pb::SearchPage {
                     hits: p
@@ -405,6 +473,10 @@ pub fn encode_answer(a: &BrokerAnswer) -> Result<Vec<u8>, BrokerReject> {
                         })
                         .collect(),
                     next: p.next.clone().unwrap_or_default(),
+                    watermark: p.watermark.as_ref().map(|w| pb::IndexWatermark {
+                        snapshot_ts: w.snapshot_ts,
+                        frontier: w.frontier.clone(),
+                    }),
                 }),
                 refused: 0,
             }
@@ -455,7 +527,22 @@ pub fn decode_answer(bytes: &[u8]) -> Result<BrokerAnswer, BrokerReject> {
             } else {
                 Some(p.next)
             };
-            Ok(BrokerAnswer::Page(SearchPage { hits, next }))
+            let watermark = match p.watermark {
+                Some(w) => {
+                    let w = Watermark {
+                        snapshot_ts: w.snapshot_ts,
+                        frontier: w.frontier,
+                    };
+                    check_watermark(&w)?;
+                    Some(w)
+                }
+                None => None,
+            };
+            Ok(BrokerAnswer::Page(SearchPage {
+                hits,
+                next,
+                watermark,
+            }))
         }
         (None, c) if c != 0 => ErrorCode::from_wire(c)
             .map(BrokerAnswer::Refused)

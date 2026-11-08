@@ -866,7 +866,21 @@
             "maxItems": 1000,
             "type": "array"
           },
-          "next_cursor": { "type": ["string", "null"] }
+          "next_cursor": { "type": ["string", "null"] },
+          "watermark": {
+            "description": "An indexed (content_type) page's SEAM-03 IndexWatermark: what the hits reflect",
+            "properties": {
+              "frontier": {
+                "items": { "pattern": "^(0|[1-9][0-9]{0,19})$", "type": "string" },
+                "maxItems": 256,
+                "minItems": 1,
+                "type": "array"
+              },
+              "snapshot_ts": { "pattern": "^[1-9][0-9]{0,19}$", "type": "string" }
+            },
+            "required": ["snapshot_ts", "frontier"],
+            "type": "object"
+          }
         },
         "required": ["hits", "next_cursor"],
         "type": "object"
@@ -876,6 +890,12 @@
         "description": "POST /v1/search v1 (SEAM-03 §3.11, API-B09): nv-stx-mgmt-api `search::SearchRequest`. The namespace is the caller's selection; the broker admits it only through the session principal's Active membership",
         "properties": {
           "bucket": { "maxLength": 63, "minLength": 3, "type": "string" },
+          "content_type": {
+            "description": "S4.2 (d): only objects of exactly this content type, through the bucket's built-in content_type index; refused 503 MD_INDEX_NOT_READY unless that index is Ready",
+            "maxLength": 1024,
+            "minLength": 1,
+            "type": "string"
+          },
           "cursor": { "pattern": "^([0-9a-f]{2}){1,4096}$", "type": "string" },
           "key_prefix": { "maxLength": 1024, "type": "string" },
           "namespace_id": { "type": "string" },

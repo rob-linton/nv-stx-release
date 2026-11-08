@@ -22,9 +22,10 @@
 //!
 //! Residuals (named for the query and backfill slices): the watermark of a bucket advances only on a page that names
 //! that bucket, so another bucket's watermark can lag the partition (behind, never ahead: a search reports less than
-//! complete, never false-complete); a definition is created `Building` when this consumer first sees its bucket and stays
-//! so (a search refuses it with `MD_INDEX_NOT_READY`, INV-MD-28) until backfill (slice (e)) has indexed the objects
-//! published before the index was enabled and flips it `Ready`; a stored state is never changed here; an entry whose version is later
+//! complete, never false-complete); a definition is created `Building` when this consumer first sees its bucket, and
+//! a page that leaves a definition `Building` queues its bucket's backfill ([`backfill_page`]): it indexes the objects
+//! published before the index was enabled from their heads and then flips it `Ready` (INV-MD-28; the backfill's
+//! position is held in memory, so a restart walks the bucket again, and resumes only when a page names the bucket); the consumer never changes a stored state; an entry whose version is later
 //! deleted or overwritten is not removed (the query must resolve each hit's generation). As the feed's: a namespace is
 //! drained again only after a PUT notes it in this process (the first note queues all its partitions).
 use std::collections::{BTreeSet, HashMap};
@@ -49,7 +50,8 @@ use nv_stx_metadata::records::publication::{
 use nv_stx_object_io::pipeline::committed_event::Committed;
 use nv_stx_types::context::RequestContext;
 use nv_stx_types::id::{
-    BucketId, CommitKind, InternalGenerationKind, OutboxEventId, OutboxEventKind,
+    BucketId, CommitKind, InternalGenerationId, InternalGenerationKind, OutboxEventId,
+    OutboxEventKind,
 };
 
 use super::entropy::OsEntropy;
@@ -69,6 +71,8 @@ const PARTITIONS: u16 = nv_stx_metadata::authority::OUTBOX_PARTITIONS;
 const MARKER_KEY: &[u8] = b"content-type-index-feed";
 
 type NsKey = ([u8; 16], [u8; 16]);
+/// A backfill job: the namespace and the bucket.
+type JobKey = (NsKey, [u8; 16]);
 
 /// A namespace the consumer has seen, with the latest kernel-minted context and bucket handed over for it.
 struct Space {
@@ -86,12 +90,27 @@ pub(crate) struct IndexRun {
     pub(crate) pages: usize,
     /// Pages that failed (retried on the next tick).
     pub(crate) failed: usize,
+    /// IndexEntry rows the backfill put.
+    pub(crate) backfilled: usize,
+    /// Definitions the backfill declared `Ready`.
+    pub(crate) readied: usize,
 }
 
-/// The built-in content-type index consumer: the namespaces and partitions queued for indexing.
+/// A bucket whose definition is `Building`: the backfill's position (the last object key it indexed, in memory only).
+struct Backfill {
+    ctx: RequestContext,
+    after: Option<Vec<u8>>,
+}
+
+/// The most backfill pages one bucket takes per tick, so the consumer keeps its turn.
+const BACKFILL_PAGES_PER_TICK: usize = 16;
+
+/// The built-in content-type index consumer: the namespaces and partitions queued for indexing, and the buckets whose
+/// definitions are being backfilled.
 #[derive(Default)]
 pub(crate) struct IndexFeed {
     spaces: Mutex<HashMap<NsKey, Space>>,
+    backfill: Mutex<HashMap<JobKey, Backfill>>,
 }
 
 impl core::fmt::Debug for IndexFeed {
@@ -178,8 +197,12 @@ impl IndexFeed {
                         Deadline::after(Instant::now(), STEP_DEADLINE),
                     );
                     match self.drain_page(md, &scope, bucket, p, &mut run).await {
-                        Ok(true) => {}
-                        Ok(false) => break,
+                        Ok((full, building)) => {
+                            self.note_building(ns, &ctx, building);
+                            if !full {
+                                break;
+                            }
+                        }
                         Err(e) => {
                             tracing::warn!(partition = p, code = %e.code(), "content-type index: a page failed; retried next tick");
                             run.failed = run.failed.saturating_add(1);
@@ -193,6 +216,78 @@ impl IndexFeed {
         run
     }
 
+    /// Runs the queued backfills once ([`Self::run_backfills`]); the index thread calls it after [`Self::run_once`].
+    pub(crate) async fn backfill_once<M: MetadataAuthority>(&self, md: &M) -> IndexRun {
+        let mut run = IndexRun::default();
+        self.run_backfills(md, &mut run).await;
+        run
+    }
+
+    /// Queues a backfill for each bucket of `ns` whose definition a page left `Building` (once per bucket).
+    fn note_building(&self, ns: NsKey, ctx: &RequestContext, building: Vec<BucketId>) {
+        if building.is_empty() {
+            return;
+        }
+        if let Ok(mut jobs) = self.backfill.lock() {
+            for b in building {
+                jobs.entry((ns, *b.as_bytes())).or_insert_with(|| Backfill {
+                    ctx: ctx.clone(),
+                    after: None,
+                });
+            }
+        }
+    }
+
+    /// Up to [`BACKFILL_PAGES_PER_TICK`] backfill pages of each queued bucket; a finished job (its definition
+    /// `Ready`, or no longer `Building`) leaves the queue, a failed page is retried next tick from where it stood.
+    async fn run_backfills<M: MetadataAuthority>(&self, md: &M, run: &mut IndexRun) {
+        let jobs: Vec<(JobKey, RequestContext, Option<Vec<u8>>)> = match self.backfill.lock() {
+            Ok(jobs) => jobs
+                .iter()
+                .map(|(k, j)| (*k, j.ctx.clone(), j.after.clone()))
+                .collect(),
+            Err(_) => return,
+        };
+        for (job, ctx, mut after) in jobs {
+            let Ok(bucket) = BucketId::from_bytes(job.1) else {
+                continue;
+            };
+            let mut done = false;
+            for _ in 0..BACKFILL_PAGES_PER_TICK {
+                let scope = MetadataScope::for_maintenance(
+                    &ctx,
+                    Deadline::after(Instant::now(), STEP_DEADLINE),
+                );
+                match backfill_page(md, &scope, bucket, after.clone()).await {
+                    Ok(Backfilled::More { last, indexed }) => {
+                        run.backfilled = run.backfilled.saturating_add(indexed);
+                        after = Some(last);
+                    }
+                    Ok(Backfilled::Done { indexed, readied }) => {
+                        run.backfilled = run.backfilled.saturating_add(indexed);
+                        if readied {
+                            run.readied = run.readied.saturating_add(1);
+                        }
+                        done = true;
+                        break;
+                    }
+                    Err(e) => {
+                        tracing::warn!(code = %e.code(), "content-type index: a backfill page failed; retried next tick");
+                        run.failed = run.failed.saturating_add(1);
+                        break;
+                    }
+                }
+            }
+            if let Ok(mut jobs) = self.backfill.lock() {
+                if done {
+                    jobs.remove(&job);
+                } else if let Some(j) = jobs.get_mut(&job) {
+                    j.after = after;
+                }
+            }
+        }
+    }
+
     fn requeue(&self, ns: NsKey, partition: u16) {
         if let Ok(mut spaces) = self.spaces.lock()
             && let Some(s) = spaces.get_mut(&ns)
@@ -201,7 +296,8 @@ impl IndexFeed {
         }
     }
 
-    /// Steps 1-2 of the module doc for one page of `partition`; `true` when the page was full (read the next).
+    /// Steps 1-2 of the module doc for one page of `partition`: whether the page was full (read the next), and the
+    /// buckets whose definitions the page left `Building` (to backfill).
     async fn drain_page<M: MetadataAuthority>(
         &self,
         md: &M,
@@ -209,7 +305,7 @@ impl IndexFeed {
         bucket: BucketId,
         partition: u16,
         run: &mut IndexRun,
-    ) -> Result<bool, NvStxError> {
+    ) -> Result<(bool, Vec<BucketId>), NvStxError> {
         let ck = OutboxConsumerKey {
             consumer_id: CONSUMER.into(),
             partition,
@@ -222,14 +318,14 @@ impl IndexFeed {
         let _ = t.rollback().await;
         let page = page?;
         if page.last == page.acked {
-            return Ok(false);
+            return Ok((false, Vec::new()));
         }
         // step 2: entries, watermarks and the cursor in one commit
         let indexed = page.entries.len();
-        write_page(md, scope, bucket, &ck, partition, &page).await?;
+        let building = write_page(md, scope, bucket, &ck, partition, &page).await?;
         run.indexed = run.indexed.saturating_add(indexed);
         run.pages = run.pages.saturating_add(1);
-        Ok(page.full)
+        Ok((page.full, building))
     }
 }
 
@@ -330,10 +426,11 @@ async fn write_page<M: MetadataAuthority>(
     ck: &OutboxConsumerKey,
     partition: u16,
     page: &Page,
-) -> Result<(), NvStxError> {
+) -> Result<Vec<BucketId>, NvStxError> {
     let mut t = md
         .begin(scope, TxnOptions::publication(scope.deadline()))
         .await?;
+    let mut building = Vec::new();
     let queued = async {
         // SEAM-03 INV-MD-16: the cursor row is locked before it is written
         let cursor = t.get_for_update::<OutboxConsumer>(ck).await?;
@@ -387,6 +484,9 @@ async fn write_page<M: MetadataAuthority>(
                 }),
                 ..def
             };
+            if def.state == IndexState::Building as u32 {
+                building.push(*b);
+            }
             t.put_if_revision(&dk, &def, rev)?;
         }
         for k in &page.entries {
@@ -415,6 +515,12 @@ async fn write_page<M: MetadataAuthority>(
         let _ = t.rollback().await;
         return Err(e);
     }
+    commit_index(t, bucket).await?;
+    Ok(building)
+}
+
+/// Commits an index transaction with its standalone PublicationMarker.
+async fn commit_index<T: GuardedTxn>(t: T, bucket: BucketId) -> Result<(), NvStxError> {
     // SEAM-20 INV-ERR-13: a writing commit carries its reconcile identity
     let marker = PublicationMarker {
         commit_id: mint_bytes::<CommitKind>()?.to_vec(),
@@ -427,6 +533,151 @@ async fn write_page<M: MetadataAuthority>(
     // D37 K1: an index commit publishes no object; its marker stays at `0x16 commit_id`
     commit_placed(t, MarkerPut::standalone, marker).await?;
     Ok(())
+}
+
+/// What one backfill page did.
+enum Backfilled {
+    /// More heads follow `last` (the page's last object key).
+    More { last: Vec<u8>, indexed: usize },
+    /// The bucket's heads are all indexed (or the definition is no longer `Building`); `readied` when this page
+    /// declared it `Ready`.
+    Done { indexed: usize, readied: bool },
+}
+
+/// One backfill page of `bucket` (S4.2 (d), INV-MD-28): the objects published before the index was enabled have no
+/// `object.committed` event, so they are indexed from their heads.
+/// 1. A read transaction (rolled back): the definition, which must still be `Building` (otherwise the job ends);
+///    the next [`PAGE`] heads after `after` (SEAM-03 `heads_after`); and each listable head's current ObjectVersion
+///    for its content type.
+/// 2. A write transaction puts the entries. On the bucket's last page it also re-reads the definition locked and, when
+///    it is still `Building` with its watermark, puts it `Ready` (`definition_generation` + 1). It commits with a
+///    standalone marker.
+///
+/// Every head is visible at a read timestamp after the index was enabled; an object published later has its event,
+/// which the consumer indexes; so once the walk ends, every object is reflected up to the watermark the consumer
+/// keeps. Puts are idempotent, so a page repeated after a crash or a restart writes the same rows. Entries of
+/// versions later overwritten or deleted stay (the query resolves each hit's generation against its head).
+async fn backfill_page<M: MetadataAuthority>(
+    md: &M,
+    scope: &MetadataScope,
+    bucket: BucketId,
+    after: Option<Vec<u8>>,
+) -> Result<Backfilled, NvStxError> {
+    let dk = IndexDefinitionKey {
+        bucket,
+        field_id: FIELD_CONTENT_TYPE,
+    };
+    let mut t = md
+        .begin(scope, TxnOptions::publication(scope.deadline()))
+        .await?;
+    let read = async {
+        let def = t.get::<IndexDefinition>(&dk).await?;
+        if !def.is_some_and(|d| d.record.state == IndexState::Building as u32) {
+            return Ok::<_, NvStxError>(None);
+        }
+        let heads = t.heads_after(bucket, after, PAGE).await?;
+        let mut entries = Vec::new();
+        for (hk, head) in &heads {
+            if head.current_kind != EntryKind::Object as i32 {
+                continue;
+            }
+            let Ok(generation) = <[u8; 16]>::try_from(head.current.as_slice())
+                .map_err(|_| ())
+                .and_then(|g| InternalGenerationId::from_bytes(g).map_err(|_| ()))
+            else {
+                continue;
+            };
+            let version = t
+                .get::<ObjectVersion>(&ObjectVersionKey {
+                    bucket,
+                    key: hk.key.clone(),
+                    generation,
+                })
+                .await?;
+            let Some(v) = version.map(|v| v.record) else {
+                continue;
+            };
+            if v.kind == EntryKind::DeleteMarker as i32 || v.content_type.is_empty() {
+                continue;
+            }
+            let Ok(value) = String::from_utf8(v.content_type) else {
+                tracing::warn!("content-type index: backfill: a content type is not utf8; no entry");
+                continue;
+            };
+            let entry = IndexEntryKey {
+                bucket,
+                field_id: FIELD_CONTENT_TYPE,
+                value: IndexValue::Str(value),
+                key: hk.key.clone(),
+                generation,
+            };
+            if let Err(e) = entry.encode(scope) {
+                tracing::warn!(code = %e.code(), "content-type index: backfill: the entry key does not encode; no entry");
+                continue;
+            }
+            entries.push(entry);
+        }
+        let last = heads.last().map(|(hk, _)| hk.key.as_bytes().to_vec());
+        Ok(Some((entries, last, heads.len() < PAGE as usize)))
+    }
+    .await;
+    let _ = t.rollback().await;
+    let Some((entries, last, end)) = read? else {
+        return Ok(Backfilled::Done {
+            indexed: 0,
+            readied: false,
+        });
+    };
+    let indexed = entries.len();
+    if entries.is_empty() && !end {
+        return Ok(Backfilled::More {
+            last: last.unwrap_or_default(),
+            indexed,
+        });
+    }
+    let mut t = md
+        .begin(scope, TxnOptions::publication(scope.deadline()))
+        .await?;
+    let written = async {
+        for k in &entries {
+            t.put(k, &IndexEntry {})?;
+        }
+        if !end {
+            return Ok::<_, NvStxError>(false);
+        }
+        // SEAM-03 INV-MD-16: the definition is locked before its state is written
+        let Some(d) = t.get_for_update::<IndexDefinition>(&dk).await? else {
+            return Ok(false);
+        };
+        // SEAM-03 INV-MD-28: Ready only from Building and only with its watermark (a Ready definition needs one)
+        if d.record.state != IndexState::Building as u32 || d.record.watermark.is_none() {
+            return Ok(false);
+        }
+        let ready = IndexDefinition {
+            state: IndexState::Ready as u32,
+            definition_generation: d.record.definition_generation.saturating_add(1),
+            ..d.record
+        };
+        t.put_if_revision(&dk, &ready, Some(d.revision))?;
+        Ok(true)
+    }
+    .await;
+    let readied = match written {
+        Ok(r) => r,
+        Err(e) => {
+            let _ = t.rollback().await;
+            return Err(e);
+        }
+    };
+    commit_index(t, bucket).await?;
+    Ok(if end {
+        Backfilled::Done { indexed, readied }
+    } else {
+        Backfilled::More {
+            last: last.unwrap_or_default(),
+            indexed,
+        }
+    })
 }
 
 fn internal(why: &'static str) -> NvStxError {
