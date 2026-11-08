@@ -90,10 +90,16 @@ pub enum Shape {
     /// Namespace `0xE7` (D37 K-6): `bucket_id`, `esc(key)`, a grouped logical family byte, then that family's tuple
     /// without its `bucket_id` and `key` ([`GROUPED`]).
     ObjectGroup,
+    /// Namespace `0x1A` ReadLease (#1140): the leased record's family byte, one of [`READ_LEASED`], then that record's
+    /// own key remainder, which must validate as that family's key under the same header.
+    ReadLease,
 }
 
 /// The logical families an ObjectGroup `0xE7` key may carry (D37 key layout K1/K2); any other is `MD_KEY_MALFORMED`.
 pub const GROUPED: [u8; 7] = [0x11, 0x12, 0x16, 0x19, 0x20, 0x22, 0x81];
+
+/// The families a ReadLease row may lease (SEAM-03 §3.4.4 `0x1A`; `md_registry.py` checks the document's list).
+pub const READ_LEASED: [u8; 10] = [0x03, 0x05, 0x06, 0x08, 0x10, 0x11, 0x20, 0x22, 0x45, 0x81];
 
 /// One registry row.
 #[derive(Debug)]
@@ -117,7 +123,8 @@ macro_rules! f {
 #[path = "families_table.rs"]
 mod table;
 
-/// Every registered family (132 at SEAM-03 v0.1; 133 since 0.16; 134 with D37 K-6's ObjectGroup `0xE7`).
+/// Every registered family (132 at SEAM-03 v0.1; 133 since 0.16; 135 with D37 K-6's ObjectGroup `0xE7` and ReadLease
+/// `0x1A`).
 pub fn all() -> &'static [Family] {
     table::FAMILIES
 }
@@ -317,6 +324,26 @@ pub fn validate_key(key: &[u8]) -> Result<(KeyHeader, &'static Family), MdCodecE
             present(&ns, n)?;
             present(&user, u)?;
         }
+        Shape::ReadLease => {
+            // the leased record's key is this key without its 0x1A byte: same header, its family, its remainder
+            let rest = r.remaining();
+            let leased = rest
+                .first()
+                .ok_or_else(|| bad("ReadLease row without its leased family"))?;
+            if !READ_LEASED.contains(leased) {
+                return Err(bad("ReadLease row of a family that takes no lease"));
+            }
+            let header = key
+                .len()
+                .checked_sub(rest.len().saturating_add(1))
+                .and_then(|n| key.get(..n))
+                .ok_or_else(|| bad("ReadLease row header"))?;
+            let mut inner = Vec::with_capacity(key.len());
+            inner.extend_from_slice(header);
+            inner.extend_from_slice(rest);
+            validate_key(&inner)?;
+            return Ok((h, f));
+        }
     }
     r.finish()?;
     Ok((h, f))
@@ -338,7 +365,7 @@ mod tests {
 
     #[test]
     fn registry_size_and_lookup() {
-        assert_eq!(all().len(), 134);
+        assert_eq!(all().len(), 135);
         assert_eq!(lookup(Domain::Namespace, 0x10).unwrap().name, "ObjectHead");
         assert_eq!(
             lookup(Domain::Infrastructure, 0x19).unwrap().name,
@@ -363,6 +390,44 @@ mod tests {
 
     fn ok(k: KeyBuf) -> bool {
         validate_key(&k.finish().unwrap()).is_ok()
+    }
+
+    /// The lease row of `key` as CP-019's `read_lease::lease_key` builds it: `0x1A` inserted before the family byte.
+    fn lease_of(key: &[u8]) -> Vec<u8> {
+        let mut k = key[..34].to_vec();
+        k.push(0x1A);
+        k.extend_from_slice(&key[34..]);
+        k
+    }
+
+    #[test]
+    fn a_read_lease_row_carries_a_valid_key_of_a_leased_family() {
+        let mut head = ns(0x10);
+        head.id(&X).unwrap().esc(b"a/b");
+        let head = head.finish().unwrap();
+        // ALLOW: the lease row of an ObjectHead and of the version release row (zero binding)
+        assert_eq!(validate_key(&lease_of(&head)).unwrap().1.name, "ReadLease");
+        let mut rel = ns(0x81);
+        rel.id_or_zero(None)
+            .unwrap()
+            .u64(0)
+            .id(&X)
+            .unwrap()
+            .esc(b"k")
+            .id(&T)
+            .unwrap();
+        assert!(validate_key(&lease_of(&rel.finish().unwrap())).is_ok());
+        // DENY: an unleased family (ObjectVersionOrder), a lease of a lease, a malformed remainder, no family byte,
+        // a trailing byte
+        let mut order = ns(0x19);
+        order.id(&X).unwrap().esc(b"k").inv_u64(5);
+        assert!(validate_key(&lease_of(&order.finish().unwrap())).is_err());
+        assert!(validate_key(&lease_of(&lease_of(&head))).is_err());
+        assert!(validate_key(&lease_of(&head[..head.len() - 1])).is_err());
+        assert!(validate_key(&ns(0x1A).finish().unwrap()).is_err());
+        let mut t = lease_of(&head);
+        t.push(0);
+        assert!(validate_key(&t).is_err());
     }
 
     #[test]

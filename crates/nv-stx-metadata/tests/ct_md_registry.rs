@@ -71,14 +71,14 @@ fn code_row(f: &Family) -> (String, u8, String, Vec<String>, String, bool) {
 fn code_table_equals_toml_registry() {
     let toml = toml_rows();
     let code: Vec<_> = all().iter().map(code_row).collect();
-    assert_eq!(toml.len(), 134);
+    assert_eq!(toml.len(), 135);
     assert_eq!(code, toml);
     // falsification: one perturbed entry is detected by the same comparison
     let mut perturbed = toml.clone();
     perturbed[10].1 ^= 0x01;
     assert_ne!(code, perturbed);
     // domains present in the expected proportions (SEAM-03 v0.1; 0.16 adds namespace 0x45 S3CredentialById; D37
-    // K-6 adds namespace 0xE7 ObjectGroup)
+    // K-6 adds namespace 0xE7 ObjectGroup; #1140 namespace 0x1A ReadLease)
     let count = |d: Domain| all().iter().filter(|f| f.domain == d).count();
     assert_eq!(
         (
@@ -87,7 +87,25 @@ fn code_table_equals_toml_registry() {
             count(Domain::Administrative),
             count(Domain::Deployment)
         ),
-        (68, 32, 26, 8)
+        (69, 32, 26, 8)
+    );
+}
+
+/// The committed table, TOML and fixtures are exactly what the generator renders from the seam document today
+/// (`md_registry.py --check`): a document row the code lacks, or a hand edit of a generated file, fails here.
+#[test]
+fn the_generated_registry_matches_the_seam_document() {
+    let out = std::process::Command::new("python3")
+        .arg("-I")
+        .arg(root().join("tools/fixture-ref/md_registry.py"))
+        .arg("--check")
+        .output()
+        .expect("python3 runs");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && stdout.contains("check: ok"),
+        "md_registry.py --check: {stdout}{}",
+        String::from_utf8_lossy(&out.stderr)
     );
 }
 
@@ -123,11 +141,12 @@ fn ct_md_04_every_family_key_fixture() {
         seen += 1;
     }
     // 143 / 132 at SEAM-03 v0.1; 0.16 adds namespace 0x45 S3CredentialById and its key fixture; D37 K-6 adds
-    // namespace 0xE7 ObjectGroup with its key fixture, one negative and one positive case
-    assert_eq!(seen, 147, "fixture set changed or missing");
+    // namespace 0xE7 ObjectGroup with its key fixture, one negative and one positive case; ReadLease 0x1A adds its
+    // family fixture, one more positive and two negatives
+    assert_eq!(seen, 151, "fixture set changed or missing");
     assert_eq!(
         families_ok.len(),
-        134,
+        135,
         "every registered family has a validating key fixture"
     );
 }
