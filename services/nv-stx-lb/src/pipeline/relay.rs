@@ -697,6 +697,62 @@ impl<C: MonotonicClock> Pipeline<C> {
                 .await
                 .map(Relayed::Response);
         }
+        if delete && normalized.version != PublicVersionSelector::Current {
+            // S4.6 slice 3c (SEAM-05 §3.19 "Permanent version deletion"): a DELETE naming a version removes exactly it.
+            // An older storage would run it as a key DELETE (a marker, or a conflict), so it goes only to one that
+            // negotiated bit 22; otherwise 501 before any read, never a key DELETE in its place
+            if !exec.negotiated(nv_stx_rpc::features::Feature::EXEC_DELETE_VERSION) {
+                return Err(code(err::ERR_FEATURE_NOT_INSTALLED));
+            }
+            let selected = normalized.version;
+            // SEAM-05 INV-IO-29: resolved (C2) under this exact key before a delete capability exists; a version CP-019
+            // does not find is 404 NoSuchVersion (the error target knows a version was named). A delete marker is a
+            // version too, and removable
+            let resolve = Self::resolve_request_of(&r, scope, key_bytes, selected);
+            let plan = self.meta.resolve_read(&eh, &resolve).await.map_err(|e| {
+                tracing::debug!(class = e.class(), "ResolveRead refused");
+                let c = e.resolve_code();
+                // SEAM-14 INV-AUZ-29: as `resolve_version`
+                if c == auz::AUZ_POLICY_CHANGED {
+                    self.policy_cache
+                        .evict(&r.ev.credential, &r.decided.bucket.bucket);
+                }
+                code(c)
+            })?;
+            let version_id = match selected {
+                PublicVersionSelector::Id(t) => PublicVersionId::Versioned(t),
+                _ => PublicVersionId::Null,
+            }
+            .to_string();
+            // SEAM-14 INV-AUZ-68: the token binds the generation just resolved for the named version (K1: `Id(t)` only
+            // `t`'s own); storage removes that version only while it still exists, as named, under this key
+            let range = ByteRange::new(0, 0).ok_or_else(|| code(err::ERR_INTERNAL))?;
+            let token = issue_with(None, Some(plan.generation), range, CapKind::ObjectDelete)?;
+            parts.capability = Zeroizing::new(token.into_token());
+            let target = px::DeleteTarget {
+                bucket: bucket.bucket.as_bytes().to_vec(),
+                key: key_bytes.to_vec(),
+                generation: plan.generation.as_bytes().to_vec(),
+            };
+            return match exec.delete(&eh, parts, target).await {
+                // a version's kind never changes, so the resolved plan says whether it was a delete marker
+                Ok(None) => Ok(Relayed::Response(self.adapter.render_success(
+                    SuccessOutcome::DeleteVersion {
+                        version_id: version_id.as_bytes(),
+                        delete_marker: plan.kind == VersionKind::DeleteMarker,
+                    },
+                    &r.header.request_id,
+                ))),
+                // a storage that negotiated bit 22 never writes a marker for a version DELETE
+                Ok(Some(_)) => {
+                    tracing::error!("a version DELETE was answered with a delete marker");
+                    Err(code(err::ERR_INTERNAL))
+                }
+                // removed by a concurrent DELETE, or not a version the client can see: NoSuchVersion
+                Err(e) if e.code == io::IO_NOT_FOUND => Err(code(err::ERR_CONCEALED_NOT_FOUND)),
+                Err(e) => Err(exec_err(e)),
+            };
+        }
         if delete {
             // SEAM-05 INV-IO-29: the version is resolved (C2) before a delete capability exists
             let resolve = Self::resolve_request(&r, scope, key_bytes);

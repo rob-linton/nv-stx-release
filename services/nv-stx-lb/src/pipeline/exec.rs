@@ -731,6 +731,11 @@ impl ExecClient {
         &self.peer
     }
 
+    /// (S4.6 slice 3c) The session negotiated `f` (SEAM-08 §3.6: both peers offered it).
+    pub(crate) fn negotiated(&self, f: nv_stx_rpc::features::Feature) -> bool {
+        self.session.features().contains(f)
+    }
+
     /// Takes the session's one exec slot as `wait` says ([`SlotWait`]) and returns it with the header the operation
     /// runs under: for a [`SlotWait::Stream`], `h` with its head deadline moved past the wait ([`past_slot_wait`]), so
     /// the head phase starts at the slot; for a [`SlotWait::Head`], `h` unchanged (the wait spent its budget). Boxed

@@ -820,7 +820,9 @@ fn read_from_unresolved(
     }
     // S4.6 slice 3a: a GET naming a version reads the generation C2 resolved for it under this exact key. A named
     // `Id(t)` binds only `t`'s own generation (SEAM-02 INV-DM-06: never another the caller names); `Null` binds the
-    // generation C2 resolved as the key's null version; a named version is never deleted through this path
+    // generation C2 resolved as the key's null version. S4.6 slice 3c: a DELETE naming a version (SEAM-05 §3.19
+    // "Permanent version deletion") binds the same generation as the GET would: `Id(t)` only `t`'s own, `Null` the
+    // resolved null version's; storage removes exactly that version, and only while it still exists under this key
     let key = match target {
         ObjectTarget::Unresolved {
             key,
@@ -829,11 +831,11 @@ fn read_from_unresolved(
         ObjectTarget::Unresolved {
             key,
             selector: PublicVersionSelector::Id(t),
-        } if row.kind == CapKind::ObjectRead && t.generation() == generation => key,
+        } if t.generation() == generation => key,
         ObjectTarget::Unresolved {
             key,
             selector: PublicVersionSelector::Null,
-        } if row.kind == CapKind::ObjectRead => key,
+        } => key,
         _ => return Err(refused("K1", "a read generation for a named version")),
     };
     let Some(bucket) = ctx.bucket() else {

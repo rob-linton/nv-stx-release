@@ -3,7 +3,7 @@
 crates/nv-stx-rpc.
 
 Written from the SEAM-08 text, not from the Rust code:
-- §5: registered feature bits are 0-19, 21 and 64; every other bit is reserved and must be zero.
+- §5: registered feature bits are 0-19, 21, 22 and 64; every other bit is reserved and must be zero.
 - §3.6 versions: pick the highest common major; the minor informs optional fields only (never rejects). A range with
   major_min 0 or major_min > major_max is malformed.
 - §3.6 features: the session fails if either side's required set is not a subset of the other's supported set; the
@@ -30,7 +30,7 @@ Check:      python3 -I tools/fixture-ref/nvrpc_negotiation.py --check schemas/rp
 """
 import sys
 
-REGISTERED = (1 << 20) - 1 | 1 << 21 | 1 << 64
+REGISTERED = (1 << 20) - 1 | 1 << 21 | 1 << 22 | 1 << 64
 HARD = 1 << 20
 
 

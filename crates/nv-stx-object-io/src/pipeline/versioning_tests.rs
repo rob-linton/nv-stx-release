@@ -39,7 +39,7 @@ impl VersionPolicy for Aws {
 
 /// A bound provider that cannot decide now.
 #[derive(Debug)]
-struct Down;
+pub(crate) struct Down;
 
 impl VersionPolicy for Down {
     fn on_publish(&self, _: Versioning) -> PublishDisposition {

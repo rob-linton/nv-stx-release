@@ -1475,8 +1475,8 @@ impl S3ProtocolAdapter for Cp021Adapter {
                 OperationArgs::GetObject(get_args_with(req, self.cuobject_get)?),
                 BodyPlan::None,
             ),
-            // XO ruling R2: a key DELETE of the current version (the classifier admits no query on it, so never a
-            // `versionId`); a request body or an unsupported header is refused, never ignored
+            // XO ruling R2: a key DELETE of the current version, or (S4.6 slice 3c) of the one `versionId` names (the
+            // classifier admits no other query on it); a request body or an unsupported header is refused, never ignored
             S3OperationId::DeleteObject => {
                 delete_args(req)?;
                 (OperationArgs::DeleteObject, BodyPlan::None)
@@ -1540,11 +1540,12 @@ impl S3ProtocolAdapter for Cp021Adapter {
             _ => Conditions::default(),
         };
         let (bucket, key) = target(req)?;
-        // S4.6 slice 3a: a GET or HEAD may name one version (the classifier admits `versionId` on those two only)
+        // S4.6 slice 3a: a GET or HEAD may name one version; slice 3c: a key DELETE too (the classifier admits
+        // `versionId` on those three only)
         let version = match &args {
-            OperationArgs::GetObject(_) | OperationArgs::HeadObject(_) => {
-                version_selector(req.raw_query())?
-            }
+            OperationArgs::GetObject(_)
+            | OperationArgs::HeadObject(_)
+            | OperationArgs::DeleteObject => version_selector(req.raw_query())?,
             _ => PublicVersionSelector::Current,
         };
         Ok(NormalizedOperation {
@@ -2106,6 +2107,34 @@ impl S3ProtocolAdapter for Cp021Adapter {
                     ),
                 }
             }
+            // S4.6 slice 3c: a DELETE naming a version names the version removed, and says when it was a delete marker;
+            // a value that cannot be a header is a fault, 500 before any byte
+            SuccessOutcome::DeleteVersion {
+                version_id,
+                delete_marker,
+            } => match header_value(version_id).filter(|v| !v.is_empty()) {
+                Some(v) => {
+                    if delete_marker {
+                        headers.push(("x-amz-delete-marker", "true".to_owned()));
+                    }
+                    headers.push(("x-amz-version-id", v));
+                    S3Response {
+                        status: 204,
+                        headers,
+                        meta_headers: Vec::new(),
+                        body: Vec::new(),
+                    }
+                }
+                None => self.render_error(
+                    &S3Error::code(err::ERR_INTERNAL),
+                    ErrorTarget {
+                        head_only: false,
+                        op: Some(S3OperationId::DeleteObject),
+                        version_selected: true,
+                    },
+                    request_id,
+                ),
+            },
             // Per SEAM-07 §3.16, the destination's ETag and time; a value that cannot be rendered is a fault, 500 before
             // any byte, never an empty or altered field
             SuccessOutcome::CopyObject {

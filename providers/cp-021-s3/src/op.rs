@@ -246,7 +246,8 @@ pub fn classify<'a>(
                 Op::ListParts
             }
             b"HEAD" if names_within(&ps, VERSION_PARAMS) => Op::HeadObject,
-            b"DELETE" if ps.is_empty() => Op::DeleteObject,
+            // S4.6 slice 3c: `versionId` names the one version a DELETE removes
+            b"DELETE" if names_within(&ps, VERSION_PARAMS) => Op::DeleteObject,
             b"DELETE" if names_within(&ps, &[b"uploadId"]) && has(&ps, b"uploadId") => {
                 Op::AbortMultipartUpload
             }
@@ -368,6 +369,14 @@ mod tests {
                 Op::HeadObject,
             ),
             ("DELETE", "/b/k", None, false, Op::DeleteObject),
+            // S4.6 slice 3c: a DELETE of one version (`adapter::version_selector` checks the text)
+            (
+                "DELETE",
+                "/b/k",
+                Some("versionId=null"),
+                false,
+                Op::DeleteObject,
+            ),
             (
                 "POST",
                 "/b/k",
@@ -542,10 +551,10 @@ mod tests {
             ("DELETE", "/b/k", Some("tagging"), false), // DeleteObjectTagging
             ("GET", "/b/k", Some("versionId=null&acl"), false), // a version and anything else
             ("HEAD", "/b/k", Some("versionId=null&partNumber=1"), false),
-            ("DELETE", "/b/k", Some("versionId=null"), false), // DELETE of a version (slice 3c)
-            ("GET", "/b/k", Some("response-content-type=x"), false), // response overrides
-            ("PUT", "/b/k", Some("partNumber=1"), true),       // half a part copy's pair
-            ("PUT", "/b/k", Some("partNumber=1"), false),      // half a multipart pair
+            ("DELETE", "/b/k", Some("versionId=null&uploadId=u"), false), // a version and anything else
+            ("GET", "/b/k", Some("response-content-type=x"), false),      // response overrides
+            ("PUT", "/b/k", Some("partNumber=1"), true),                  // half a part copy's pair
+            ("PUT", "/b/k", Some("partNumber=1"), false),                 // half a multipart pair
             ("PATCH", "/b/k", None, false),
             ("GET", "//k", None, false),
             ("GET", "/", Some("max-buckets=5"), false),

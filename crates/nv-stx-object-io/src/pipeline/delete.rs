@@ -21,6 +21,9 @@
 //! change that commits after this transaction's snapshot conflicts it and the loop decides again. With a built-in
 //! index (the caller names `removed_event_id`) a marker commits an `object.delete-marker` event naming the version it
 //! hid, with [`super::removed_event::Removed`]'s payload, so the index consumer drops that version's entries.
+//!
+//! S4.6 slice 3c: a DELETE whose context names a version (`versionId`) removes exactly that version and never writes a
+//! marker ([`delete_named`]); a removed current version's newest live predecessor becomes current.
 
 use nv_stx_errors::{NvStxError, err, io, md};
 use nv_stx_metadata::authority::{
@@ -34,6 +37,7 @@ use nv_stx_metadata::records::publication::{
     ObjectVersionOrder, PolicyStripe, PublicVersionKind, PublicationMarker, ReleaseStateCode,
     Representation, VersionReleaseRow,
 };
+use nv_stx_types::PublicVersionSelector;
 use nv_stx_types::context::RequestContext;
 use nv_stx_types::id::{BucketId, CommitId, InternalGenerationId, OutboxEventId};
 use nv_stx_types::name::ObjectKey;
@@ -132,6 +136,14 @@ async fn attempt<T: GuardedTxn + Send>(
     if req.versioning.is_some() {
         *stage = "stripe_lock";
         fence_versioning(txn, req, &bucket.record).await?;
+    }
+    // S4.6 slice 3c: a DELETE naming a version removes that version and never writes a marker, whatever the provider's
+    // disposition for a key DELETE; the refusals above (an Enabled or Suspended bucket with no provider bound or
+    // answering) hold for it too
+    if names_a_version(req) {
+        return delete_named(txn, req, head_key, version_key, stage)
+            .await
+            .map(|root| (root, None));
     }
     // R2: only while the head's current generation is the bound one. No head, or no current version (a concurrent
     // DELETE won): IO_NOT_FOUND, which the lb answers 204, never a success for a DELETE that did not happen. Another
@@ -234,6 +246,221 @@ async fn attempt<T: GuardedTxn + Send>(
 
 fn h_is_marker(head: &ObjectHead) -> bool {
     head.current_kind == EntryKind::DeleteMarker as i32
+}
+
+/// How many order rows one probe for a removed current version's successor reads in one round trip.
+const SUCCESSOR_BATCH: u64 = 128;
+
+/// S4.6 slice 3c: the DELETE names a version (`versionId` = a token or `null`): the kernel-minted context carries the
+/// selector the request named, bound into its capability (SEAM-02 0.33), never a field the caller sets beside it.
+fn names_a_version(req: &DeleteRequest<'_>) -> bool {
+    matches!(
+        req.ctx.selector(),
+        Some(PublicVersionSelector::Id(_) | PublicVersionSelector::Null)
+    )
+}
+
+fn generation_of(bytes: &[u8]) -> Result<InternalGenerationId, NvStxError> {
+    <[u8; 16]>::try_from(bytes)
+        .ok()
+        .and_then(|b| InternalGenerationId::from_bytes(b).ok())
+        .ok_or_else(|| refuse(err::ERR_INTERNAL))
+}
+
+/// A version a client can see under its key (3b's listing rule): a `Versioned` one, or the head's null version.
+/// Anything else is a superseded null version awaiting reclamation.
+fn is_live(v: &ObjectVersion, null_version: &[u8]) -> bool {
+    match PublicVersionKind::try_from(v.public_version) {
+        Ok(PublicVersionKind::Versioned) => true,
+        _ => !null_version.is_empty() && v.generation == null_version,
+    }
+}
+
+/// S4.6 slice 3c (SEAM-05 §3.19 "Permanent version deletion"): removes the version the token binds, in the same
+/// transaction shape as a key DELETE (head, then version, both locked).
+/// - The version must be one the client can see, as the selector named it: `Id(t)` a `Versioned` version, `null` the
+///   head's null version. Otherwise (absent, removed by a concurrent DELETE, or a superseded null version)
+///   `IO_NOT_FOUND`, and nothing is written.
+/// - A version carrying a provider attachment (R5, field 64: the provider-owned state Object Lock and retention live
+///   in) is removed only while a bound provider that declares attachments answers: none bound or not declaring is
+///   `ERR_FEATURE_NOT_INSTALLED`, one not answering `ERR_PROVIDER_UNAVAILABLE`; nothing is written (the 3c lock
+///   condition, fail closed).
+/// - Its ObjectVersion, order and release rows go; its manifest is handed to reclamation as a key DELETE's is.
+/// - The head is rewritten with a new revision, so every DELETE of any version of the key serialises on it. If the
+///   removed version was current, the newest live version older than it becomes current (a delete marker included); if
+///   none is left, the head has no current version. If it was the null version, the head names none.
+async fn delete_named<T: GuardedTxn + Send>(
+    txn: &mut T,
+    req: &DeleteRequest<'_>,
+    head_key: &ObjectHeadKey,
+    version_key: &ObjectVersionKey,
+    stage: &mut &'static str,
+) -> Result<Option<ManifestRootRef>, NvStxError> {
+    *stage = "head_lock";
+    let head = txn
+        .get_for_update::<ObjectHead>(head_key)
+        .await?
+        .ok_or_else(|| refuse(io::IO_NOT_FOUND))?;
+    *stage = "version_lock";
+    let version = txn
+        .get_for_update::<ObjectVersion>(version_key)
+        .await?
+        .ok_or_else(|| refuse(io::IO_NOT_FOUND))?;
+    let generation = req.generation.as_bytes().as_slice();
+    let named_null = !head.record.null_version.is_empty() && head.record.null_version == generation;
+    let as_named = match req.ctx.selector() {
+        Some(PublicVersionSelector::Id(_)) => {
+            PublicVersionKind::try_from(version.record.public_version)
+                == Ok(PublicVersionKind::Versioned)
+        }
+        Some(PublicVersionSelector::Null) => named_null,
+        _ => false,
+    };
+    if !as_named || !is_live(&version.record, &head.record.null_version) {
+        return Err(refuse(io::IO_NOT_FOUND));
+    }
+    // the 3c lock condition: provider-owned state is never removed without its provider answering
+    if !version.record.provider_attachment.is_empty() {
+        match req.versioning {
+            Some(p) if !p.available() => return Err(refuse(err::ERR_PROVIDER_UNAVAILABLE)),
+            Some(p) if p.writes_attachment() => {}
+            _ => return Err(refuse(err::ERR_FEATURE_NOT_INSTALLED)),
+        }
+    }
+    let null_version = if named_null {
+        Vec::new()
+    } else {
+        head.record.null_version.clone()
+    };
+    let head_revision = head
+        .revision
+        .checked_add(1)
+        .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
+    let next = if head.record.current == generation {
+        *stage = "successor_read";
+        match successor(txn, req, version.record.version_seq, &null_version).await? {
+            // R8: a current version's head has its summary; a marker's has no length, ETag or manifest
+            Some(s) => ObjectHead {
+                current: s.generation.clone(),
+                current_kind: s.kind,
+                last_version_seq: head.record.last_version_seq,
+                null_version,
+                manifest_root: s.manifest_root.clone(),
+                summary: Some(HeadSummary {
+                    logical_length: s.logical_length,
+                    etag: s.etag.clone(),
+                    last_modified_ns: s.committed_at_ns,
+                    storage_class: 1,
+                }),
+                head_revision,
+                last_commit_id: req.commit_id.as_bytes().to_vec(),
+                payload_inline: !s.inline_payload.is_empty(),
+            },
+            // the key's last version: the head stays with no current version, holding `last_version_seq` (R8)
+            None => ObjectHead {
+                current: Vec::new(),
+                current_kind: 0,
+                last_version_seq: head.record.last_version_seq,
+                null_version: Vec::new(),
+                manifest_root: None,
+                summary: None,
+                head_revision,
+                last_commit_id: req.commit_id.as_bytes().to_vec(),
+                payload_inline: false,
+            },
+        }
+    } else {
+        ObjectHead {
+            null_version,
+            head_revision,
+            last_commit_id: req.commit_id.as_bytes().to_vec(),
+            ..head.record.clone()
+        }
+    };
+    *stage = "version_delete";
+    txn.put_if_revision::<ObjectHead>(head_key, &next, Some(head.revision))?;
+    txn.delete::<ObjectVersion>(version_key)?;
+    txn.delete::<ObjectVersionOrder>(&ObjectVersionOrderKey {
+        bucket: req.bucket,
+        key: req.key.clone(),
+        version_seq: version.record.version_seq,
+    })?;
+    txn.delete::<VersionReleaseRow>(&VersionReleaseRowKey {
+        bucket: req.bucket,
+        key: req.key.clone(),
+        generation: req.generation,
+    })?;
+    // as a key DELETE: the removed version's handoff (a marker has no manifest, so none), and with a built-in index its
+    // object.version-deleted event (an object version only; a marker has no entries)
+    let mut events = Vec::with_capacity(2);
+    if let Some(root) = &version.record.manifest_root {
+        let h = Handoff::Deleted {
+            bucket: req.bucket,
+            key: req.key.clone(),
+            generation: req.generation,
+            root: root.clone(),
+        };
+        let ev = gc_handoff::draft(req.ctx, req.handoff_event_id, req.commit_id, req.now_ns, &h)
+            .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
+        events.push(ev);
+    }
+    if let (Some(id), true) = (
+        req.removed_event_id,
+        version.record.kind == EntryKind::Object as i32,
+    ) {
+        let r = removed_event::Removed {
+            bucket: req.bucket,
+            key: req.key.clone(),
+            generation: req.generation,
+            length: version.record.logical_length,
+            content_type: version.record.content_type.clone(),
+        };
+        let ev = removed_event::draft(req.ctx, id, req.commit_id, req.now_ns, &r)
+            .ok_or_else(|| refuse(err::ERR_INTERNAL))?;
+        events.push(ev);
+    }
+    if !events.is_empty() {
+        txn.emit_all(events).await?;
+    }
+    Ok(version.record.manifest_root)
+}
+
+/// The newest live version of the key older than `below` (its order position), probing order positions downward in
+/// batches of [`SUCCESSOR_BATCH`] point reads (one round trip each; `GuardedTxn::scan` is deferred, SEAM-03 §3.7a).
+/// Every version write rewrites the head, which this transaction holds locked, so no position can gain a row under it.
+async fn successor<T: GuardedTxn + Send>(
+    txn: &mut T,
+    req: &DeleteRequest<'_>,
+    below: u64,
+    null_version: &[u8],
+) -> Result<Option<ObjectVersion>, NvStxError> {
+    let mut top = below;
+    while top > 0 {
+        let low = top.saturating_sub(SUCCESSOR_BATCH);
+        let keys: Vec<ObjectVersionOrderKey> = (low..top)
+            .rev()
+            .map(|version_seq| ObjectVersionOrderKey {
+                bucket: req.bucket,
+                key: req.key.clone(),
+                version_seq,
+            })
+            .collect();
+        let rows = txn.get_many::<ObjectVersionOrder>(&keys, false).await?;
+        for row in rows.into_iter().flatten() {
+            let key = ObjectVersionKey {
+                bucket: req.bucket,
+                key: req.key.clone(),
+                generation: generation_of(&row.record.generation)?,
+            };
+            if let Some(v) = txn.get::<ObjectVersion>(&key).await?
+                && is_live(&v.record, null_version)
+            {
+                return Ok(Some(v.record));
+            }
+        }
+        top = low;
+    }
+    Ok(None)
 }
 
 /// S4.6 slice 2 (the F5 race): a versioning change commits a new `bucket_policy_generation` and the same value on all

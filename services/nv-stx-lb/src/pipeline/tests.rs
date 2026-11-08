@@ -6555,9 +6555,22 @@ fn delete_script(
 
 /// `heads` through one pipeline with an EXEC pool whose storage answers as [`delete_script`] (with `marker`).
 fn exec_answers(tag: &str, d: Double, marker: Option<Vec<u8>>, heads: Vec<Vec<u8>>) -> Vec<Answer> {
-    let d = Arc::new(d);
+    exec_answers_with(tag, &Arc::new(d), marker, true, &Arc::default(), heads)
+}
+
+/// [`exec_answers`] over `d` (kept, for its call counts), with storage offering bit 22 `exec.delete-version` only when
+/// `delete_version`, and the key of every DELETE storage received pushed to `deleted`.
+fn exec_answers_with(
+    tag: &str,
+    d: &Arc<Double>,
+    marker: Option<Vec<u8>>,
+    delete_version: bool,
+    deleted: &Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
+    heads: Vec<Vec<u8>>,
+) -> Vec<Answer> {
     let (c, storage) = case(tag);
-    let sc = delete_script(&storage, &d, Duration::ZERO, Arc::default(), marker);
+    let mut sc = delete_script(&storage, d, Duration::ZERO, Arc::clone(deleted), marker);
+    sc.delete_version = delete_version;
     let (a, held, _) =
         crate::session::tests::with_exec_streams(&c, storage, sc, async move |client, peer| {
             let mut p = pipeline(directory(NAME), true, client.clone());
@@ -6583,6 +6596,147 @@ fn exec_answers(tag: &str, d: Double, marker: Option<Vec<u8>>, heads: Vec<Vec<u8
         });
     assert_eq!(held, crate::session::Held::Stopped, "the session stayed up");
     a
+}
+
+/// S4.6 slice 3c (SEAM-05 §3.19 "Permanent version deletion"), security-relevant: a DELETE naming a version
+/// (`?versionId=`) is decided as `s3:DeleteObjectVersion` and removes exactly that version.
+/// ALLOW: the owner's DELETE of a versioned ID and of `null` is resolved under the request's selector, dispatched with an
+/// ObjectDelete capability for that generation, and answered `204` naming the removed version in `x-amz-version-id`; a
+/// removed delete marker is also marked `x-amz-delete-marker: true`.
+/// DENY: a key restricted to `s3:DeleteObject`, and a member who does not own the bucket, are 403 at authorization with
+/// no read and no DELETE sent; a storage that does not offer bit 22 `exec.delete-version` gets no DELETE and the client
+/// 501 (never a key DELETE in its place); a version CP-019 does not find is 404 `NoSuchVersion`.
+/// PRESERVE: the `s3:DeleteObject` key's DELETE of the current version is still served.
+#[test]
+fn a_named_version_delete_is_decided_as_delete_object_version_and_removes_only_it() {
+    use nv_stx_types::version::{PublicVersionId, PublicVersionSelector, VersionToken};
+    let t =
+        VersionToken::of(nv_stx_types::id::InternalGenerationId::from_bytes([0x42; 16]).unwrap());
+    let v = PublicVersionId::Versioned(t).to_string();
+    let id_q = format!("versionId={v}");
+    let del = |akid: &str, secret: &str, q: &str| {
+        signed_query_at("DELETE", NAME, "/own/k", q, &[], akid, secret, 0)
+    };
+    // the GET-only key, restricted to s3:DeleteObject instead
+    let delete_only = || {
+        let mut d = world().serving_plan();
+        d.restrictions[0].2 = vec!["s3:DeleteObject".into()];
+        d
+    };
+    // ALLOW: a versioned ID, then `null`
+    for (q, selector, named) in [
+        (id_q.as_str(), PublicVersionSelector::Id(t), v.as_str()),
+        ("versionId=null", PublicVersionSelector::Null, "null"),
+    ] {
+        let d = Arc::new(world().serving_plan());
+        let deleted = Arc::default();
+        let a = exec_answers_with(
+            "p-vdel",
+            &d,
+            None,
+            true,
+            &deleted,
+            vec![del(OWNER_KEY, SECRET, q)],
+        );
+        assert_eq!(
+            (a[0].response.status, a[0].stage, a[0].op),
+            (204, Stage::Served, Some(S3OperationId::DeleteObject)),
+            "{q}: got {:?} {}",
+            a[0].code.name(),
+            s3_code(&a[0])
+        );
+        assert_eq!(a[0].response.header("x-amz-version-id"), Some(named));
+        assert_eq!(a[0].response.header("x-amz-delete-marker"), None);
+        assert_eq!(*d.resolved_versions.lock().unwrap(), vec![selector]);
+        assert_eq!(*deleted.lock().unwrap(), vec![b"k".to_vec()], "{q}");
+    }
+    // ALLOW: a named delete marker is removable, and the answer says it was one
+    let mut marked = world().serving_delete_marker();
+    marked.versioning = Some(nv_stx_metadata::records::policy_state::Versioning::Enabled);
+    let a = exec_answers(
+        "p-vdel-marker",
+        marked,
+        None,
+        vec![del(OWNER_KEY, SECRET, &id_q)],
+    );
+    assert_eq!(a[0].response.status, 204, "{}", s3_code(&a[0]));
+    assert_eq!(a[0].response.header("x-amz-delete-marker"), Some("true"));
+    assert_eq!(a[0].response.header("x-amz-version-id"), Some(v.as_str()));
+    // DENY: s3:DeleteObject alone, and a member who does not own the bucket
+    for (akid, secret, d, what) in [
+        (
+            GET_ONLY_KEY,
+            SECRET,
+            delete_only(),
+            "the s3:DeleteObject key",
+        ),
+        (
+            OTHER_KEY,
+            OTHER_SECRET,
+            world().serving_plan(),
+            "a member who does not own the bucket",
+        ),
+    ] {
+        let d = Arc::new(d);
+        let deleted = Arc::default();
+        let a = exec_answers_with(
+            "p-vdel-deny",
+            &d,
+            None,
+            true,
+            &deleted,
+            vec![del(akid, secret, &id_q)],
+        );
+        assert_eq!(
+            (a[0].response.status, a[0].stage, a[0].code),
+            (403, Stage::Authz, auz::AUZ_DENIED.into()),
+            "{what}"
+        );
+        assert_eq!(d.calls(double::RESOLVE_READ), 0, "{what}: no read");
+        assert!(deleted.lock().unwrap().is_empty(), "{what}: no DELETE");
+    }
+    // PRESERVE: that key still deletes the current version
+    let d = Arc::new(delete_only());
+    let deleted = Arc::default();
+    let a = exec_answers_with(
+        "p-vdel-key",
+        &d,
+        None,
+        true,
+        &deleted,
+        vec![del(GET_ONLY_KEY, SECRET, "")],
+    );
+    assert_eq!(a[0].response.status, 204, "{}", s3_code(&a[0]));
+    assert_eq!(*deleted.lock().unwrap(), vec![b"k".to_vec()]);
+    // DENY (version skew): a storage without bit 22 would run it as a key DELETE; 501, and nothing is sent or read
+    let d = Arc::new(world().serving_plan());
+    let deleted = Arc::default();
+    let a = exec_answers_with(
+        "p-vdel-skew",
+        &d,
+        None,
+        false,
+        &deleted,
+        vec![del(OWNER_KEY, SECRET, &id_q)],
+    );
+    assert_refused(
+        &a[0],
+        501,
+        "NotImplemented",
+        "a version DELETE over a storage without bit 22",
+    );
+    assert_eq!(d.calls(double::RESOLVE_READ), 0);
+    assert!(deleted.lock().unwrap().is_empty());
+    // DENY: a version CP-019 does not find
+    let mut d = world().serving_plan();
+    d.resolve_refusals = vec![(0, err::ERR_CONCEALED_NOT_FOUND)];
+    let a = exec_answers("p-vdel-miss", d, None, vec![del(OWNER_KEY, SECRET, &id_q)]);
+    assert_refused(
+        &a[0],
+        404,
+        "NoSuchVersion",
+        "the DELETE of a version CP-019 does not find",
+    );
 }
 
 /// S4.6 slice 2, the XO's fail-closed rows on the lb: a DELETE storage answers with a delete marker is `204` with

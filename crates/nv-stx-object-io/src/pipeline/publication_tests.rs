@@ -553,6 +553,30 @@ pub(crate) fn context_at(
     trust_class: TrustClass,
     policy: u64,
 ) -> Arc<RequestContext> {
+    context_object(b, trust_class, policy, None)
+}
+
+/// (S4.6 slice 3c) [`context`] whose object is [`KEY`] as a request named it: `selector` is the version it names.
+pub(crate) fn context_naming(selector: nv_stx_types::PublicVersionSelector) -> Arc<RequestContext> {
+    let object = nv_stx_types::context::ObjectTarget::Unresolved {
+        key: nv_stx_types::name::ObjectKey::from_wire_bytes(KEY).unwrap(),
+        selector,
+    };
+    context_object(
+        bucket_ctx(),
+        TrustClass::TrustedInfrastructure,
+        4,
+        Some(object),
+    )
+}
+
+/// [`context_at`] with `object` as the context's object target.
+fn context_object(
+    b: BucketContext,
+    trust_class: TrustClass,
+    policy: u64,
+    object: Option<nv_stx_types::context::ObjectTarget>,
+) -> Arc<RequestContext> {
     let auth = AuthenticatedNamespaceAuthority::for_test(
         ns(2),
         Some(EndpointBinding {
@@ -605,7 +629,7 @@ pub(crate) fn context_at(
                 },
                 context: b,
             }),
-            object: None,
+            object,
             authorized_range: None,
             writer: None,
             placement: None,
