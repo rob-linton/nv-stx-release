@@ -77,6 +77,8 @@ mod listing;
 mod multipart_listing;
 #[path = "lb_adapter_resolve.rs"]
 mod resolve;
+#[path = "lb_adapter_search.rs"]
+mod search;
 pub use resolve::{LAYOUT_V1, PLAN_TTL_MS, TOKEN_LIFETIME_MS};
 
 /// Storage's exec reads (SEAM-03 0.30 §3.16 item (g); D9 E3): a bed-only read beside the adapter, sharing its value
