@@ -77,6 +77,7 @@ output = "json"
 [profiles.console-1]
 authority = "console"
 endpoint = "https://console.example"
+pin = "sha256:abababababababababababababababababababababababababababababababab"
 "#;
 
 /// ALLOW (S7-R1): a valid file with two profiles and a default parses to exactly its values; `version = 1` alone is an
@@ -92,6 +93,7 @@ fn a_valid_file_with_two_profiles_parses() {
             authority: Authority::Node,
             endpoint: "https://10.0.0.5:7443".into(),
             ca_file: Some("/etc/nv-stx/lab-mk.pem".into()),
+            pin: None,
             output: Some(Output::Json),
         })
     );
@@ -101,6 +103,7 @@ fn a_valid_file_with_two_profiles_parses() {
             authority: Authority::Console,
             endpoint: "https://console.example".into(),
             ca_file: None,
+            pin: Some([0xab; 32]),
             output: None,
         })
     );
@@ -412,11 +415,12 @@ fn serve_once(l: TcpListener, cfg: Arc<ServerConfig>) -> std::sync::mpsc::Receiv
     rx
 }
 
-/// S7-R4 and S7-R3 through the whole path. DENY: `console` and `cluster` (by profile or flag), a flag that differs from
-/// the profile's authority and a 0644 profile token exit 2 while a non-blocking listener on the endpoint has no
-/// connection to accept. ALLOW: the node profile connects, and its state-directory token is the bearer.
+/// S7-R4, S7-R8 and S7-R3 through the whole path. DENY: a node verb at console authority (by profile or flag), a node
+/// `--ca-file` at console authority, `cluster` (by profile or flag), a flag that differs from the profile's authority
+/// and a 0644 profile token exit 2 while a non-blocking listener on the endpoint has no connection to accept. ALLOW:
+/// the node profile connects, and its state-directory token is the bearer.
 #[test]
-fn console_and_cluster_are_refused_before_any_connection_and_node_connects() {
+fn wrong_authority_verbs_and_cluster_are_refused_before_any_connection_and_node_connects() {
     let d = tmp("auth");
     let (cfg, ca) = card(&d);
     let ca_s = ca.to_str().unwrap();
@@ -429,7 +433,7 @@ fn console_and_cluster_are_refused_before_any_connection_and_node_connects() {
         &d,
         &format!(
             "version = 1\n\n[profiles.n]\nauthority = \"node\"\nendpoint = \"{ep}\"\nca_file = \"{ca_s}\"\n\n\
-             [profiles.c]\nauthority = \"console\"\nendpoint = \"{ep}\"\nca_file = \"{ca_s}\"\n\n\
+             [profiles.c]\nauthority = \"console\"\nendpoint = \"{ep}\"\npin = \"sha256:abababababababababababababababababababababababababababababababab\"\n\n\
              [profiles.k]\nauthority = \"cluster\"\nendpoint = \"{ep}\"\n"
         ),
     );
@@ -440,18 +444,16 @@ fn console_and_cluster_are_refused_before_any_connection_and_node_connects() {
     let tok = write_token(&d, "n", 0o644);
     let tok_s = tok.display().to_string();
     let unsupported = |a: &str| format!("authority {a} is not supported by this nv-stxctl build");
+    let node_verb = "node verbs need node authority";
     let cases: [(&[&str], String); 9] = [
-        (
-            &["--profile", "c", "health", "show"],
-            unsupported("console"),
-        ),
+        (&["--profile", "c", "health", "show"], node_verb.to_owned()),
         (
             &["--profile", "k", "health", "show"],
             unsupported("cluster"),
         ),
         (
             &["--profile", "c", "--authority", "console", "health", "show"],
-            unsupported("console"),
+            node_verb.to_owned(),
         ),
         (
             &[
@@ -464,7 +466,7 @@ fn console_and_cluster_are_refused_before_any_connection_and_node_connects() {
                 "health",
                 "show",
             ],
-            unsupported("console"),
+            "--ca-file pins a node's MK".to_owned(),
         ),
         (
             &[
@@ -631,6 +633,7 @@ fn profile_list_and_show_are_pinned_and_never_print_the_token() {
          AUTHORITY   node\n\
          ENDPOINT    https://10.0.0.5:7443\n\
          CA-FILE     /etc/nv-stx/lab-mk.pem\n\
+         PIN         -\n\
          OUTPUT      json\n\
          DEFAULT     yes\n\
          TOKEN-FILE  {tok}\n\
@@ -647,6 +650,7 @@ fn profile_list_and_show_are_pinned_and_never_print_the_token() {
                  AUTHORITY   console\n\
                  ENDPOINT    https://console.example\n\
                  CA-FILE     -\n\
+                 PIN         sha256:abababababababababababababababababababababababababababababababab\n\
                  OUTPUT      -\n\
                  DEFAULT     no\n\
                  TOKEN-FILE  {absent}\n\
@@ -660,7 +664,7 @@ fn profile_list_and_show_are_pinned_and_never_print_the_token() {
             0,
             format!(
                 "{{\"name\":\"lab\",\"authority\":\"node\",\"endpoint\":\"https://10.0.0.5:7443\",\
-                 \"ca_file\":\"/etc/nv-stx/lab-mk.pem\",\"output\":\"json\",\"default\":true,\
+                 \"ca_file\":\"/etc/nv-stx/lab-mk.pem\",\"pin\":null,\"output\":\"json\",\"default\":true,\
                  \"token_file\":\"{tok}\",\"token_present\":true}}\n"
             )
         )
