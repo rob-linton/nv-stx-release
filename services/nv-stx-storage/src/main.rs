@@ -318,16 +318,28 @@ mod bed_config_source_feature_is_bed_only {
             .unwrap_or_else(|| panic!("harness: the feature is not declared: {f:?}"));
         // it is a bed build: it carries bed-config-source (so its code sits behind the bed's own gates too)
         assert!(own.1.contains("\"bed-config-source\""), "{}", own.1);
-        // DENY: neither release set reaches it, and no other entry names it
+        // option (A)'s bench arm, the one entry built on it (itself named by no other entry)
+        const ARM: &str = "bench-object-meta";
+        // DENY: neither release set reaches either, and no other entry names them
         for set in ["default", "generic"] {
             let c = closure(&f, set);
-            assert!(!c.contains(BENCH), "{set} reaches {BENCH}: {c:?}");
+            assert!(
+                !c.contains(BENCH) && !c.contains(ARM),
+                "{set} reaches {BENCH} or {ARM}: {c:?}"
+            );
         }
         for (k, v) in &f {
-            if k != BENCH {
+            if k != BENCH && k != ARM {
                 assert!(!members(v).iter().any(|m| m == BENCH), "{k} = {v}");
             }
+            if k != ARM {
+                assert!(!members(v).iter().any(|m| m == ARM), "{k} = {v}");
+            }
         }
+        assert!(
+            closure(&f, ARM).contains(BENCH),
+            "the arm is built on the ceiling"
+        );
         // PRESERVE pair (the closure is not vacuous): the bench feature's own closure reaches the bed build and CP-019,
         // and `generic`'s reaches CP-019
         let own = closure(&f, BENCH);

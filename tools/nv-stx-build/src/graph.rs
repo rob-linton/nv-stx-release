@@ -67,6 +67,9 @@ pub fn forbidden_feature(name: &str) -> bool {
             // storage's bench ceiling (XO GO 8 November 2026): acknowledges a PUT before its publication, not
             // crash-safe; a bench build is a plain `cargo build`, never an artifact
             "bench-ack-before-publish",
+            // option (A)'s bench arm (XO 8 November 2026): the OBJECT_META TLV and its commit record, on the
+            // format, object-io, CP-014 and storage
+            "bench-object-meta",
         ]
         .contains(&name)
 }

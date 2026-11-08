@@ -824,10 +824,14 @@ pub fn reclaim_segment(
 }
 
 /// (WP-D0-13 task 6) One record a segment scan found: its identity from the decoded prefix.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(not(feature = "bench-object-meta"), derive(Copy))]
 pub struct ScannedSpan {
     pub record_id: [u8; 16],
     pub staging_lease_id: [u8; 16],
+    /// BENCH ARM ONLY: the record's OBJECT_META TLV value, if it carries one (its commit mark).
+    #[cfg(feature = "bench-object-meta")]
+    pub object_meta: Option<Vec<u8>>,
 }
 
 /// (WP-D0-13 task 6) What [`scan_segment`] read of one segment.
@@ -935,6 +939,12 @@ pub fn scan_segment(
         records.push(ScannedSpan {
             record_id: h.record_id,
             staging_lease_id: h.staging_lease_id,
+            #[cfg(feature = "bench-object-meta")]
+            object_meta: h
+                .tlvs
+                .iter()
+                .find(|t| t.typ == nv_stx_format::object_meta::TLV_OBJECT_META)
+                .map(|t| t.value.clone()),
         });
         off = end;
     }
@@ -1402,7 +1412,9 @@ mod tests {
                 scan.records,
                 vec![ScannedSpan {
                     record_id: id(0x7B),
-                    staging_lease_id: id(0x79)
+                    staging_lease_id: id(0x79),
+                    #[cfg(feature = "bench-object-meta")]
+                    object_meta: None,
                 }]
             );
         }

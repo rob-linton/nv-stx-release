@@ -1,0 +1,315 @@
+//! BENCH ARM ONLY (cargo feature `bench-object-meta`; XO, 8 November 2026; `PLANS/architecture/proposals/small-put-parity.md`
+//! option (A) = F2): the `OBJECT_META` TLV, a PUT's object metadata written into the data segment after its verdict,
+//! with the commit mark, so the blocks hold what a recovery would replay into the index. It is not part of SEAM-04 v1:
+//! a reader built without the feature refuses the TLV as an unknown critical TLV (`PF_FORMAT_UNSUPPORTED`, INV-PF-04),
+//! so a pool holding one never reaches a product reader as anything but unsupported. The [ARCH] decision on (A) is
+//! the operator's, with the A/B data.
+//!
+//! Value layout v1 (little-endian, fixed-width fields, then the variable parts in this order, no padding):
+//!
+//! | Bytes | Field |
+//! |---|---|
+//! | 8 | magic `NVXOMETA` |
+//! | 2 | `version` = 1 |
+//! | 1 | `state`: 1 = committed (the commit mark: written only after the PUT's verdict) |
+//! | 5 | reserved, zero |
+//! | 16 × 4 | `bucket`, `generation`, `commit_id`, `manifest_id` (SEAM-02 canonical bytes) |
+//! | 8 × 4 | `policy_generation`, `placement_generation`, `committed_at_ns` (i64), `logical_length` |
+//! | 32 | `sha256` of the payload |
+//! | 2 × 6 | `etag_len` (≤ 64), `key_len` (1..=1024), `content_type_len` (≤ 1024), `metadata_count`, `record_count` (≥ 1), reserved zero |
+//! | … | `etag`, `key`, `content_type`, then per metadata entry `name_len u16, value_len u16, name, value`, then per record `record_id[16], locator[80]` |
+
+use crate::error::FormatError;
+use crate::locator::{LOCATOR_LEN, RecordLocatorV1, decode_locator, encode_locator};
+
+/// The TLV type (§3.9 "reserved baseline" range; bench arm only, never registered in v1).
+pub const TLV_OBJECT_META: u16 = 0x0008;
+const MAGIC: &[u8; 8] = b"NVXOMETA";
+const VERSION: u16 = 1;
+const STATE_COMMITTED: u8 = 1;
+const FIXED: usize = 8 + 2 + 1 + 5 + 16 * 4 + 8 * 4 + 32 + 2 * 6;
+/// The largest value: the 8,192-byte header less the 192-byte fixed header, PROFILE_CONTEXT (48) and this TLV's own
+/// 8-byte header, rounded down to 8.
+pub const MAX_OBJECT_META_LEN: usize = 7936;
+const MAX_ETAG: usize = 64;
+const MAX_KEY: usize = 1024;
+const MAX_CONTENT_TYPE: usize = 1024;
+
+/// One data record of the object, in object order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MetaRecordRef {
+    pub record_id: [u8; 16],
+    pub locator: RecordLocatorV1,
+}
+
+/// The decoded `OBJECT_META` value. Its presence in a CRC-verified header is the commit mark.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ObjectMetaV1 {
+    pub bucket: [u8; 16],
+    pub generation: [u8; 16],
+    pub commit_id: [u8; 16],
+    pub manifest_id: [u8; 16],
+    pub policy_generation: u64,
+    pub placement_generation: u64,
+    pub committed_at_ns: i64,
+    pub logical_length: u64,
+    pub sha256: [u8; 32],
+    pub etag: Vec<u8>,
+    pub key: Vec<u8>,
+    pub content_type: Vec<u8>,
+    pub user_metadata: Vec<(Vec<u8>, Vec<u8>)>,
+    pub records: Vec<MetaRecordRef>,
+}
+
+impl core::fmt::Debug for ObjectMetaV1 {
+    // the key and the metadata are the tenant's: lengths only
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ObjectMetaV1")
+            .field("logical_length", &self.logical_length)
+            .field("key_len", &self.key.len())
+            .field("records", &self.records.len())
+            .finish_non_exhaustive()
+    }
+}
+
+fn len16(n: usize, what: &'static str) -> Result<[u8; 2], FormatError> {
+    u16::try_from(n)
+        .map(u16::to_le_bytes)
+        .map_err(|_| FormatError::LengthOverflow(what))
+}
+
+impl ObjectMetaV1 {
+    /// The TLV value bytes.
+    ///
+    /// # Errors
+    /// `LengthOverflow` for a field past its bound or a value over [`MAX_OBJECT_META_LEN`] (the caller then keeps
+    /// the synchronous publication); the locator codec's errors.
+    pub fn encode(&self) -> Result<Vec<u8>, FormatError> {
+        if self.etag.len() > MAX_ETAG
+            || self.key.is_empty()
+            || self.key.len() > MAX_KEY
+            || self.content_type.len() > MAX_CONTENT_TYPE
+            || self.records.is_empty()
+        {
+            return Err(FormatError::LengthOverflow("OBJECT_META field bound"));
+        }
+        let mut v = Vec::with_capacity(FIXED + 256);
+        v.extend_from_slice(MAGIC);
+        v.extend_from_slice(&VERSION.to_le_bytes());
+        v.push(STATE_COMMITTED);
+        v.extend_from_slice(&[0; 5]);
+        for id in [
+            &self.bucket,
+            &self.generation,
+            &self.commit_id,
+            &self.manifest_id,
+        ] {
+            v.extend_from_slice(id);
+        }
+        v.extend_from_slice(&self.policy_generation.to_le_bytes());
+        v.extend_from_slice(&self.placement_generation.to_le_bytes());
+        v.extend_from_slice(&self.committed_at_ns.to_le_bytes());
+        v.extend_from_slice(&self.logical_length.to_le_bytes());
+        v.extend_from_slice(&self.sha256);
+        v.extend_from_slice(&len16(self.etag.len(), "etag")?);
+        v.extend_from_slice(&len16(self.key.len(), "key")?);
+        v.extend_from_slice(&len16(self.content_type.len(), "content type")?);
+        v.extend_from_slice(&len16(self.user_metadata.len(), "metadata count")?);
+        v.extend_from_slice(&len16(self.records.len(), "record count")?);
+        v.extend_from_slice(&[0; 2]);
+        v.extend_from_slice(&self.etag);
+        v.extend_from_slice(&self.key);
+        v.extend_from_slice(&self.content_type);
+        for (n, val) in &self.user_metadata {
+            v.extend_from_slice(&len16(n.len(), "metadata name")?);
+            v.extend_from_slice(&len16(val.len(), "metadata value")?);
+            v.extend_from_slice(n);
+            v.extend_from_slice(val);
+        }
+        for r in &self.records {
+            v.extend_from_slice(&r.record_id);
+            v.extend_from_slice(&encode_locator(&r.locator)?);
+        }
+        if v.len() > MAX_OBJECT_META_LEN {
+            return Err(FormatError::LengthOverflow("OBJECT_META over its bound"));
+        }
+        Ok(v)
+    }
+
+    /// Decodes a value from a CRC-verified header: every rule broken here was written that way (unsupported, never
+    /// torn; SEAM-04 0.3 §3.9).
+    ///
+    /// # Errors
+    /// `Unsupported` for a wrong magic, version or state, reserved bytes set, a bound broken, a length that does not
+    /// account for every byte; the locator codec's errors.
+    pub fn decode(b: &[u8]) -> Result<Self, FormatError> {
+        let bad = FormatError::Unsupported("malformed OBJECT_META");
+        if b.len() < FIXED || b.len() > MAX_OBJECT_META_LEN {
+            return Err(bad);
+        }
+        let mut r = Reader { b, at: 0 };
+        if r.take(8)? != MAGIC || r.u16()? != VERSION || r.take(1)? != [STATE_COMMITTED] {
+            return Err(bad);
+        }
+        if r.take(5)?.iter().any(|&x| x != 0) {
+            return Err(bad);
+        }
+        let bucket = r.id()?;
+        let generation = r.id()?;
+        let commit_id = r.id()?;
+        let manifest_id = r.id()?;
+        let policy_generation = r.u64()?;
+        let placement_generation = r.u64()?;
+        let committed_at_ns = i64::from_le_bytes(r.arr::<8>()?);
+        let logical_length = r.u64()?;
+        let sha256 = r.arr::<32>()?;
+        let (etag_len, key_len, ct_len) = (r.u16()?, r.u16()?, r.u16()?);
+        let (meta_count, record_count, reserved) = (r.u16()?, r.u16()?, r.u16()?);
+        if reserved != 0
+            || usize::from(etag_len) > MAX_ETAG
+            || key_len == 0
+            || usize::from(key_len) > MAX_KEY
+            || usize::from(ct_len) > MAX_CONTENT_TYPE
+            || record_count == 0
+        {
+            return Err(bad);
+        }
+        let etag = r.take(usize::from(etag_len))?.to_vec();
+        let key = r.take(usize::from(key_len))?.to_vec();
+        let content_type = r.take(usize::from(ct_len))?.to_vec();
+        let mut user_metadata = Vec::with_capacity(usize::from(meta_count));
+        for _ in 0..meta_count {
+            let (n, v) = (r.u16()?, r.u16()?);
+            let name = r.take(usize::from(n))?.to_vec();
+            user_metadata.push((name, r.take(usize::from(v))?.to_vec()));
+        }
+        let mut records = Vec::with_capacity(usize::from(record_count));
+        for _ in 0..record_count {
+            let record_id = r.id()?;
+            let locator = decode_locator(r.take(LOCATOR_LEN)?)?;
+            records.push(MetaRecordRef { record_id, locator });
+        }
+        if r.at != b.len() {
+            return Err(bad);
+        }
+        Ok(Self {
+            bucket,
+            generation,
+            commit_id,
+            manifest_id,
+            policy_generation,
+            placement_generation,
+            committed_at_ns,
+            logical_length,
+            sha256,
+            etag,
+            key,
+            content_type,
+            user_metadata,
+            records,
+        })
+    }
+}
+
+struct Reader<'a> {
+    b: &'a [u8],
+    at: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn take(&mut self, n: usize) -> Result<&'a [u8], FormatError> {
+        let end = self
+            .at
+            .checked_add(n)
+            .ok_or(FormatError::Unsupported("malformed OBJECT_META"))?;
+        let s = self
+            .b
+            .get(self.at..end)
+            .ok_or(FormatError::Unsupported("malformed OBJECT_META"))?;
+        self.at = end;
+        Ok(s)
+    }
+    fn arr<const N: usize>(&mut self) -> Result<[u8; N], FormatError> {
+        let mut a = [0u8; N];
+        a.copy_from_slice(self.take(N)?);
+        Ok(a)
+    }
+    fn id(&mut self) -> Result<[u8; 16], FormatError> {
+        self.arr::<16>()
+    }
+    fn u16(&mut self) -> Result<u16, FormatError> {
+        Ok(u16::from_le_bytes(self.arr::<2>()?))
+    }
+    fn u64(&mut self) -> Result<u64, FormatError> {
+        Ok(u64::from_le_bytes(self.arr::<8>()?))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn loc() -> RecordLocatorV1 {
+        RecordLocatorV1 {
+            span_len: 4096,
+            offset: 65536,
+            segment_generation: 1,
+            pool_id: [1; 16],
+            allocation_id: [2; 16],
+            segment_id: [3; 16],
+            prefix_crc: 7,
+        }
+    }
+
+    fn meta() -> ObjectMetaV1 {
+        ObjectMetaV1 {
+            bucket: [4; 16],
+            generation: [5; 16],
+            commit_id: [6; 16],
+            manifest_id: [7; 16],
+            policy_generation: 3,
+            placement_generation: 1,
+            committed_at_ns: 1_794_000_000_000_000_000,
+            logical_length: 65536,
+            sha256: [8; 32],
+            etag: b"\"0123456789abcdef0123456789abcdef\"".to_vec(),
+            key: b"warp/obj-1".to_vec(),
+            content_type: b"application/octet-stream".to_vec(),
+            user_metadata: vec![(b"a".to_vec(), b"1".to_vec())],
+            records: vec![MetaRecordRef {
+                record_id: [9; 16],
+                locator: loc(),
+            }],
+        }
+    }
+
+    #[test]
+    fn object_meta_round_trips_and_refuses_every_trailing_or_missing_byte() {
+        let m = meta();
+        let v = m.encode().expect("encode");
+        assert_eq!(ObjectMetaV1::decode(&v).expect("decode"), m);
+        // the paired negatives: one byte more, one byte less, a cleared commit mark, a reserved byte set
+        let mut long = v.clone();
+        long.push(0);
+        assert!(ObjectMetaV1::decode(&long).is_err());
+        let short = v.split_last().map(|(_, s)| s).expect("non-empty");
+        assert!(ObjectMetaV1::decode(short).is_err());
+        let mut unmarked = v.clone();
+        *unmarked.get_mut(10).expect("state byte") = 0;
+        assert!(ObjectMetaV1::decode(&unmarked).is_err());
+        let mut reserved = v;
+        *reserved.get_mut(11).expect("reserved byte") = 1;
+        assert!(ObjectMetaV1::decode(&reserved).is_err());
+    }
+
+    #[test]
+    fn object_meta_over_its_bound_is_refused_at_encode() {
+        let mut m = meta();
+        m.user_metadata = (0..40u8)
+            .map(|i| (vec![b'a' + i % 26; 100], vec![0; 100]))
+            .collect();
+        assert!(matches!(m.encode(), Err(FormatError::LengthOverflow(_))));
+        m.key.clear();
+        assert!(m.encode().is_err());
+    }
+}

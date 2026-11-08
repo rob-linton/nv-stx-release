@@ -415,6 +415,12 @@ pub(crate) struct PutExec<'s, St: EncodedStore, E: IdEntropy> {
     publish_began: bool,
     /// The staging lease every record of this request carries (WP-D0-13 task 6 PR-2: held live while it runs).
     lease: StagingLeaseId,
+    /// BENCH ARM (A) ONLY: what writes this PUT's OBJECT_META record after its verdict (kept at the stream's end).
+    #[cfg(feature = "bench-object-meta")]
+    commit_lane: Option<nv_stx_object_io::pipeline::put::CommitLane<'s, St>>,
+    /// BENCH ARM (A) ONLY: the active start asked for the OBJECT_META record ([`Self::set_object_meta`]).
+    #[cfg(feature = "bench-object-meta")]
+    object_meta: bool,
 }
 
 impl<St: EncodedStore, E: IdEntropy> core::fmt::Debug for PutExec<'_, St, E> {
@@ -571,6 +577,10 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
             ready: None,
             entropy,
             outcome: Outcome::Pending,
+            #[cfg(feature = "bench-object-meta")]
+            commit_lane: None,
+            #[cfg(feature = "bench-object-meta")]
+            object_meta: false,
         })
     }
 
@@ -710,7 +720,15 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
             let r = internal(PutCheck::Order);
             return Err(self.abandon(r));
         };
-        match ingest.finish() {
+        // BENCH ARM (A) ONLY: the lane the records took, kept for the OBJECT_META record written after the verdict
+        #[cfg(feature = "bench-object-meta")]
+        let finished = ingest.finish_keeping_lane().map(|(ready, lane)| {
+            self.commit_lane = lane;
+            ready
+        });
+        #[cfg(not(feature = "bench-object-meta"))]
+        let finished = ingest.finish();
+        match finished {
             Ok(ready) => self.ready = Some(ready),
             Err(e) => {
                 let r = refusal(PutCheck::Engine, engine_status(&e), e, false);
@@ -1539,12 +1557,99 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
                     nv_stx_types::context::EncryptionSummary::None
                 )
         });
+        // BENCH ARM (A) ONLY: with the OBJECT_META record asked for, only a PUT whose lane was kept and whose metadata
+        // fits one record header; any other keeps the synchronous publication
+        #[cfg(feature = "bench-object-meta")]
+        let meta_ok = !self.object_meta
+            || (self.commit_lane.is_some() && self.object_meta_fits(ready.receipts().len()));
+        #[cfg(not(feature = "bench-object-meta"))]
+        let meta_ok = true;
         self.outcome == Outcome::Pending
             && self.part.is_none()
             && matches!(self.req.conditional, PutCondition::None)
             && ready.inline().is_none()
             && chunk_count(ready.receipts().len()) == 0
             && raw
+            && meta_ok
+    }
+
+    /// BENCH ARM (A) ONLY: asks this PUT to write its OBJECT_META record after its verdict, before its early answer.
+    #[cfg(feature = "bench-object-meta")]
+    pub(crate) fn set_object_meta(&mut self, on: bool) {
+        self.object_meta = on;
+    }
+
+    /// BENCH ARM (A) ONLY: whether this PUT's OBJECT_META value, with an ETag at its 64-byte bound, fits
+    /// `object_meta::MAX_OBJECT_META_LEN` (the fixed part is 156 bytes; each metadata entry 4 + name + value; each
+    /// record 96).
+    #[cfg(feature = "bench-object-meta")]
+    fn object_meta_fits(&self, records: usize) -> bool {
+        let m = &self.req.metadata;
+        let entries: usize = m
+            .user_metadata
+            .iter()
+            .map(|(n, v)| 4 + n.len() + v.len())
+            .sum();
+        let len = 156
+            + 64
+            + self.req.key.as_bytes().len()
+            + m.content_type.len()
+            + entries
+            + 96 * records;
+        records >= 1 && len <= nv_stx_format::object_meta::MAX_OBJECT_META_LEN
+    }
+
+    /// BENCH ARM (A) ONLY (small-put-parity.md option (A) = F2): writes this PUT's OBJECT_META record, its object
+    /// metadata and the commit mark, into the segment its records took, durable before the answer. Called after every
+    /// check that can still refuse the PUT, so a durable mark is never a refused PUT's (INV-IO-02 for recovery).
+    ///
+    /// # Errors
+    /// `ERR_INTERNAL` with no lane or no ready body, or a value over its bound; the store's error.
+    #[cfg(feature = "bench-object-meta")]
+    async fn write_object_meta(
+        &mut self,
+        etag: &[u8],
+        committed_at_ns: i64,
+    ) -> Result<(), PutRefused> {
+        use nv_stx_format::object_meta::{MetaRecordRef, ObjectMetaV1};
+        let (Some(lane), Some(ready)) = (self.commit_lane.as_ref(), self.ready.as_ref()) else {
+            return Err(internal(PutCheck::Order));
+        };
+        let meta = ObjectMetaV1 {
+            bucket: *self.req.bucket.as_bytes(),
+            generation: *self.req.generation.as_bytes(),
+            commit_id: *self.commit_id.as_bytes(),
+            manifest_id: *self.manifest_id.as_bytes(),
+            policy_generation: self.ctx.policy_generation().get(),
+            placement_generation: self.placement,
+            committed_at_ns,
+            logical_length: ready.logical_length(),
+            sha256: *ready.sha256(),
+            etag: etag.to_vec(),
+            key: self.req.key.as_bytes().to_vec(),
+            content_type: self.req.metadata.content_type.clone(),
+            user_metadata: self.req.metadata.user_metadata.clone(),
+            records: ready
+                .receipts()
+                .iter()
+                .map(|r| MetaRecordRef {
+                    record_id: *r.record_id.as_bytes(),
+                    locator: r.locator,
+                })
+                .collect(),
+        };
+        let Ok(value) = meta.encode() else {
+            return Err(internal(PutCheck::Engine));
+        };
+        let id = Minted(&mut self.entropy)
+            .record_id()
+            .map_err(|e| refusal(PutCheck::Engine, engine_status(&e), e, false))?;
+        let t = super::spans::Timer::start();
+        let written = lane.write_commit(id, value).await;
+        t.end("bench.object_meta", written.is_ok());
+        written
+            .map(|_| ())
+            .map_err(|e| refusal(PutCheck::Engine, engine_status(&e), e, false))
     }
 
     /// The permit of an [`Self::early_eligible`] stream, answered before its publication. Steps 1-4 run exactly as
@@ -1589,11 +1694,11 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
             Ok(None) => return Early::Answer(PutAnswer::Ignored),
             Err(r) => return Early::Answer(PutAnswer::Refused(r)),
         };
-        self.early_answer(prepared, audit, committed_at_ns)
+        self.early_answer(prepared, audit, committed_at_ns).await
     }
 
     /// The `Completed` of a prepared stream and its background publication (see [`Self::permit_early`]).
-    fn early_answer(
+    async fn early_answer(
         &mut self,
         prepared: Prepared,
         audit: px::AuditEvidence,
@@ -1621,6 +1726,16 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
             let r = internal(PutCheck::Engine);
             return Early::Answer(PutAnswer::Refused(self.abandon(r)));
         };
+        // BENCH ARM (A) ONLY: the OBJECT_META record (object metadata + commit mark), durable before the answer, after
+        // every check above that can still refuse; a failure refuses the PUT, which then has no mark
+        #[cfg(feature = "bench-object-meta")]
+        if self.object_meta
+            && let Err(r) = self
+                .write_object_meta(&prepared.etag, committed_at_ns)
+                .await
+        {
+            return Early::Answer(PutAnswer::Refused(self.abandon(r)));
+        }
         let Some(ready) = self.ready.take() else {
             let r = internal(PutCheck::Order);
             return Early::Answer(PutAnswer::Refused(self.abandon(r)));

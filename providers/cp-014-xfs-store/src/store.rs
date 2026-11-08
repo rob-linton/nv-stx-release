@@ -868,6 +868,56 @@ impl XfsStore {
         Ok(out)
     }
 
+    /// BENCH ARM ONLY (cargo feature `bench-object-meta`; small-put-parity.md option (A) = F2): every committed
+    /// object of the scope's allocation, read from the blocks alone: the OBJECT_META of each record that carries one,
+    /// segment by segment in file order. What a recovery replays into the index; this arm does not replay.
+    ///
+    /// # Errors
+    /// [`Self::scan_blocking`]'s, and unlike it a segment that cannot be read is an error (a recovery that skipped it
+    /// would lose its commits); `PF_FORMAT_UNSUPPORTED` for a malformed OBJECT_META.
+    #[cfg(feature = "bench-object-meta")]
+    pub fn scan_object_meta_blocking(
+        &self,
+        scope: &StoreScope,
+    ) -> Result<Vec<nv_stx_format::object_meta::ObjectMetaV1>, PfError> {
+        use nv_stx_format::object_meta::ObjectMetaV1;
+        // SEAM-04 INV-PF-09: the scope grants READ and names the allocation its descriptor names
+        scope.ops.check(StoreOps::READ)?;
+        self.check_allocation(scope)?;
+        let alloc = *scope.allocation.as_bytes();
+        let Ok(s) = open_dir(self.root.as_fd(), &format!("{}/s", allocation_dir(&alloc))) else {
+            return Ok(Vec::new());
+        };
+        let mut out = Vec::new();
+        for ss in dir_names(&s)? {
+            let Some([b]) = parse_hex::<1>(&ss) else {
+                continue;
+            };
+            let sub = open_dir(s.as_fd(), &format!("{b:02x}"))?;
+            for name in dir_names(&sub)? {
+                let Some(id) = name.strip_suffix(b".seg").and_then(parse_hex::<16>) else {
+                    continue;
+                };
+                if id[0] != b {
+                    continue;
+                }
+                let scan = scan_segment(self.root.as_fd(), &alloc, &id, self.reg.as_ref())?;
+                // SEAM-04 INV-PF-09: a segment of another tenant or namespace is never read for this scope
+                if scan.header.tenant_id != *scope.tenant.as_bytes()
+                    || scan.header.namespace_id != *scope.namespace.as_bytes()
+                {
+                    continue;
+                }
+                for r in &scan.records {
+                    if let Some(v) = &r.object_meta {
+                        out.push(ObjectMetaV1::decode(v)?);
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// (WP-D0-13 task 6) [`EncodedStore::reclaim_dead_segment`], synchronously.
     ///
     /// The lane race: every lane writing `segment` is ended while the lane map's lock is held (no writer reaches it

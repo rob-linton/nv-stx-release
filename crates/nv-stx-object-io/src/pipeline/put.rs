@@ -658,6 +658,95 @@ impl<'s, St: EncodedStore> PutSession<'s, St> {
     }
 }
 
+/// BENCH ARM ONLY (cargo feature `bench-object-meta`; small-put-parity.md option (A) = F2): what writes a PUT's
+/// OBJECT_META record after its verdict, on the lane its data records took (same store, scope, PROFILE_CONTEXT,
+/// security domain and staging lease). The record's durability is the commit mark: a PUT whose verdict never passed
+/// has none, so recovery never replays it (INV-IO-02).
+#[cfg(feature = "bench-object-meta")]
+pub struct CommitLane<'s, St: EncodedStore> {
+    store: &'s St,
+    scope: StoreScope,
+    profile_context: Tlv,
+    security_domain: SecurityDomainId,
+    staging_lease: StagingLeaseId,
+}
+
+#[cfg(feature = "bench-object-meta")]
+impl<St: EncodedStore> core::fmt::Debug for CommitLane<'_, St> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("CommitLane").finish_non_exhaustive()
+    }
+}
+
+#[cfg(feature = "bench-object-meta")]
+impl<'s, St: EncodedStore> PutSession<'s, St> {
+    /// [`Self::finish`], keeping the [`CommitLane`] of a body written as records on the shared lane (`None` for an
+    /// inline body or a stream-lane PUT, which keep the synchronous publication).
+    ///
+    /// # Errors
+    /// [`Self::finish`]'s.
+    pub fn finish_keeping_lane(self) -> Result<(PutReady, Option<CommitLane<'s, St>>), NvStxError> {
+        let lane = (self.inline.is_none() && self.stream.is_none()).then(|| CommitLane {
+            store: self.store,
+            scope: self.scope.clone(),
+            profile_context: self.profile_context.clone(),
+            security_domain: self.security_domain,
+            staging_lease: self.staging_lease,
+        });
+        Ok((self.finish()?, lane))
+    }
+}
+
+#[cfg(feature = "bench-object-meta")]
+impl<St: EncodedStore> CommitLane<'_, St> {
+    /// Writes one empty data record carrying `meta` (an encoded `nv_stx_format::object_meta::ObjectMetaV1`) as its
+    /// critical, IN_AAD `OBJECT_META` TLV, and returns its receipt once its `fdatasync` returned (INV-PF-11).
+    ///
+    /// # Errors
+    /// The store's; `ERR_INTERNAL` for anything but exactly one receipt.
+    pub async fn write_commit(
+        &self,
+        record_id: RecordId,
+        meta: Vec<u8>,
+    ) -> Result<DurabilityReceipt, NvStxError> {
+        let tlvs = [
+            self.profile_context.clone(),
+            Tlv {
+                typ: nv_stx_format::object_meta::TLV_OBJECT_META,
+                flags: TLV_CRITICAL | TLV_IN_AAD,
+                value: meta,
+            },
+        ];
+        let records = [RecordWrite {
+            record_id,
+            kind: RecordKind::DataChunk,
+            security_domain: self.security_domain,
+            representation: RAW,
+            logical_length: 0,
+            payload: &[],
+            tlvs: &tlvs,
+            staging_lease: self.staging_lease,
+        }];
+        let mut receipts = self
+            .store
+            .write_records(
+                &self.scope,
+                WriteBatch {
+                    lane: LaneClass::LargeSequential,
+                    media: MediaClass::Nvme,
+                    records: &records,
+                    stream: None,
+                },
+            )
+            .await?;
+        // SEAM-04 INV-PF-11: one receipt for the one record, after its fdatasync, or the commit mark is not durable
+        match (receipts.pop(), receipts.is_empty()) {
+            (Some(r), true) if r.record_id == record_id => Ok(r),
+            _ => Err(refuse(err::ERR_INTERNAL)),
+        }
+    }
+}
+
 #[cfg(test)]
 #[path = "put_tests.rs"]
 mod tests;
