@@ -13,6 +13,7 @@
 
 // The §3.7 transaction vocabulary and the §3.8/§3.9 stripe and publication key set (D36 S1a).
 pub mod authority;
+pub mod broker;
 pub mod crc32c;
 pub mod error;
 pub mod families;
