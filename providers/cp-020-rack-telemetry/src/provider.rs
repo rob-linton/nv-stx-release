@@ -8,8 +8,11 @@
 //! `mgmt.sock`: it serves only the socket unit's listener.
 //!
 //! Methods of `nv-stx.telemetry.v1` in this slice (the SEAM-18 owner's rulings R6'-R9):
-//! - [`METHOD_CHECKPOINT`] (1): the body is one NVTC frame, taken through [`Baseline::ingest`]. Accepted: status `""`,
-//!   empty body. Bytes that are not NVTC (NVTB and NVTF included): [`INVALID_STATUS`], no state change.
+//! - [`METHOD_CHECKPOINT`] (1): the body is one NVTC frame (layout SEAM-18 §3.20), taken through
+//!   [`Baseline::ingest`]. Accepted: status `""`, empty body. Bytes that are not NVTC (NVTB and NVTF included):
+//!   [`INVALID_STATUS`], no state change. This method is the host-local intake. Collectors' network intake is the
+//!   `cp020.telemetry.checkpoint` listener (SEAM-12 0x0004, mTLS ALPN `nvtel-ckpt/1`; SEAM-18 §3.20, §3.21), a later
+//!   slice; both feed the same baseline intake.
 //! - [`METHOD_RESUME`] (2): the body is `{"tenant":"tn_…","namespace":"ns_…","cursor":"c1.…"|null}`, no other key.
 //!   The host supplies the scope from its caller's authorization; the cursor never does. The reply is a resumed or
 //!   reset outcome with status `""`; a body that does not parse is [`INVALID_STATUS`].
@@ -29,7 +32,7 @@ use crate::baseline::{Baseline, BaselineConfig, Refused, Resume, Scope};
 /// The one family CP-020 offers: `(id, major, minor)` (SEAM-16 §3.19 family registry; ruling R6).
 pub const FAMILY: (&str, u32, u32) = ("nv-stx.telemetry.v1", 1, 0);
 
-/// `checkpoint`: one NVTC frame into the baseline (ruling R7).
+/// `checkpoint`: one NVTC frame (layout SEAM-18 §3.20) into the baseline, the host-local intake (ruling R7).
 pub const METHOD_CHECKPOINT: u16 = 1;
 
 /// `resume`: a scope and a cursor in, a resumed or reset outcome out (ruling R8).

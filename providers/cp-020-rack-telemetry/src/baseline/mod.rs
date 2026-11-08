@@ -1,8 +1,10 @@
 //! The pure core of the reliable 1 Hz baseline (SEAM-18 §3.21; WP-D3-21 slice 1, promoted from the WP-M0-14
 //! prototype `examples/baseline_proto.rs`).
 //!
-//! - Intake takes NVTC checkpoints only ([`Baseline::ingest`], ruling R1). There is no NVTB or NVTF path, so no
-//!   datagram can feed a baseline; bytes that do not decode as NVTC are counted and change nothing else.
+//! - Intake takes NVTC checkpoints only (layout SEAM-18 §3.20; [`Baseline::ingest`], ruling R1). There is no NVTB or
+//!   NVTF path, so no datagram can feed a baseline; bytes that do not decode as NVTC are counted and change nothing
+//!   else. The provider's nvpv/1 `checkpoint` method (host-local) and, in a later slice, the collectors'
+//!   `cp020.telemetry.checkpoint` listener both feed this one intake.
 //! - Interval `k` closes at `interval_end + 400 ms` ([`Baseline::close_due`], ruling R2). Every instant comes from the
 //!   caller: the core reads no clock. The first accepted checkpoint anchors the schedule: its interval ends at its
 //!   arrival, and interval `k` ends `k - k0` periods later.
@@ -26,7 +28,7 @@ use nv_stx_telemetry::live::frames::NvtcFrame;
 
 pub use interval::{Completeness, Edge, View};
 
-/// One (tenant, namespace) scope: the raw SEAM-02 ID bytes of an NVTC section.
+/// One (tenant, namespace) scope: the raw SEAM-02 ID bytes of an NVTC section (layout SEAM-18 §3.20).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Scope {
     /// `TenantId` bytes.
