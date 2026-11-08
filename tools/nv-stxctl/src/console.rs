@@ -27,6 +27,7 @@
 //!   `POST /v1/system/device-authorizations/{dz}/deny` `{reason}`; the card's redeem then fails
 //!   (`CON_AUTHORIZATION_DENIED`). The same exits as approve: no pending authorization is 5 with nothing sent, a lost
 //!   answer to the deny is 12.
+//! - `console dev sessions create|list|show|stop` (WP-D1-04, [`dev_sessions`]): the PDK console's `/dev/v1/sessions`.
 //! - `--pin` (or a console profile's `pin`) is `sha256:` and 64 lowercase hex digits: the SHA-256 of the console's
 //!   TLS anchor certificate DER, the `ca_sha256` that `nv-stx-console pin` prints and a card registers (SEAM-23
 //!   §3.4.1), never an SPKI hash. The connection is verified only by SEAM-13's `console_client_config`: TLS 1.3, the
@@ -110,6 +111,8 @@ pub(crate) enum ConsoleCommand {
     },
     /// `console groups …` (WP-D3-29 task 5; [`groups`]).
     Groups(groups::GroupsCommand),
+    /// `console dev sessions …` (WP-D1-04; [`dev_sessions`]).
+    DevSessions(dev_sessions::DevSessionsCommand),
 }
 
 impl ConsoleCommand {
@@ -211,7 +214,7 @@ pub(crate) fn parse_argv_with(
     let (mut endpoint, mut pin, mut token_file, mut output_flag) = (None, None, None, None);
     // slice 2: the authorization verbs' own options
     let (mut code_flag, mut fingerprint, mut actions_flag, mut reason) = (None, None, None, None);
-    let mut if_match = None;
+    let (mut if_match, mut dev_flags) = (None, Vec::new());
     let mut it = argv.iter();
     let mut words = Vec::new();
     while let Some(&a) = it.next() {
@@ -230,6 +233,12 @@ pub(crate) fn parse_argv_with(
                     "--ca-file pins a node's MK: the console is pinned by --pin sha256:<anchor>"
                         .to_owned(),
                 );
+            }
+            // `console dev sessions create`'s options; `--card` and `--endpoint-allow` repeat
+            _ if dev_sessions::FLAGS.contains(&a) => {
+                let v = it.next().filter(|v| !v.is_empty());
+                dev_flags.push((a, *v.ok_or_else(|| format!("{a} needs a value"))?));
+                continue;
             }
             _ if a.starts_with("--") => {
                 return Err(format!("{a} does not apply at console authority"));
@@ -256,6 +265,9 @@ pub(crate) fn parse_argv_with(
         ),
         ["console", "groups", rest @ ..] => {
             ConsoleCommand::Groups(groups::parse(rest, if_match.take())?)
+        }
+        ["console", "dev", "sessions", rest @ ..] => {
+            ConsoleCommand::DevSessions(dev_sessions::parse(rest, &dev_flags)?)
         }
         ["console", "authorizations", "list"] => ConsoleCommand::AuthorizationsList {
             user_code: code_flag.map(user_code).transpose()?,
@@ -292,12 +304,19 @@ pub(crate) fn parse_argv_with(
                 "console authority serves `console devices list|show <node_id>`, `console authorizations list \
                  [--user-code <code>]`, `console authorizations approve <user_code> --fingerprint nvfp1:… \
                  [--actions <a,b>] [--reason <text>]` and `console authorizations deny <user_code> [--reason \
-                 <text>]`; node verbs need node authority"
+                 <text>]`, `console groups …` and `console dev sessions create|list|show|stop`; node verbs need node \
+                 authority"
                     .to_owned(),
             );
         }
     };
     let approve = matches!(command, ConsoleCommand::AuthorizationsApprove { .. });
+    if let (Some((f, _)), false) = (
+        dev_flags.first(),
+        matches!(command, ConsoleCommand::DevSessions(_)),
+    ) {
+        return Err(format!("{f} belongs to `console dev sessions create` only"));
+    }
     if if_match.is_some() {
         return Err("--if-match belongs to `console groups rename|delete` only".to_owned());
     }
@@ -505,6 +524,9 @@ pub(crate) fn run(
             Some(Decision::Deny { reason }),
         ),
         ConsoleCommand::Groups(g) => return groups::run(c, g, &host, token.as_deref(), out, err),
+        ConsoleCommand::DevSessions(d) => {
+            return dev_sessions::run(c, d, &host, token.as_deref(), out, err);
+        }
     };
     let Ok(req) = get(&target) else {
         let _ = writeln!(err, "nv-stxctl: {host}: not a valid request");
@@ -592,6 +614,7 @@ pub(crate) fn run(
     }
 }
 
+mod dev_sessions;
 mod groups;
 
 #[cfg(test)]

@@ -5,6 +5,8 @@
 //! - ALLOW: with the administrator's token, the CLI exits 0 and prints exactly the body the console gives the same
 //!   request over this test's own pinned client (an independent oracle, not the CLI's code).
 //! - DENY: another anchor pin refuses the handshake (13, nothing on stdout); no token is the console's 401 (3).
+//! - WP-D1-04 `console dev sessions`: ALLOW `list` equals the console's own answer; DENY `create` on a card the
+//!   console never registered, and `show`/`stop` of a session the caller does not own, are its concealed 404 (5).
 //!
 //! The console binary: both packages are binary-only, so the test builds it with the cargo that runs the tests
 //! (`$CARGO`, same target directory) and takes the executable from cargo's own `compiler-artifact` message, as the
@@ -409,4 +411,64 @@ fn console_devices_list_reaches_the_real_console_pinned_by_its_anchor() {
     let stderr = String::from_utf8_lossy(&o.stderr);
     assert_eq!(o.status.code(), Some(5), "{stderr}");
     assert!(stderr.contains("nothing denied"), "{stderr}");
+
+    // WP-D1-04, ALLOW: `console dev sessions list` is the real PDK console's own list of this administrator's
+    // sessions, byte for byte
+    let sessions = || {
+        console.ask(&format!(
+            "GET /dev/v1/sessions HTTP/1.1\r\nhost: {NAME}:{}\r\nauthorization: Bearer {}\r\n\
+             connection: close\r\n\r\n",
+            console.port,
+            token.trim_end()
+        ))
+    };
+    let o = auth(&["console", "dev", "sessions", "list"]);
+    let stderr = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(o.status.code(), Some(0), "{stderr}");
+    let (st, oracle) = sessions();
+    assert_eq!(st, 200, "{oracle}");
+    assert_eq!(String::from_utf8(o.stdout).unwrap(), oracle);
+
+    // WP-D1-04, DENY: a session on a card the console has not registered is refused by session admission with the
+    // concealed 404 (exit 5), and the console created nothing
+    let o = auth(&[
+        "console",
+        "dev",
+        "sessions",
+        "create",
+        "--card",
+        "nd_00000000000000000000000001",
+        "--workspace",
+        "ws-e2e",
+        "--operations",
+        "builds",
+    ]);
+    let stderr = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(o.status.code(), Some(5), "{stderr}");
+    assert!(stderr.contains("HTTP 404"), "{stderr}");
+    let (st, after) = sessions();
+    assert_eq!(
+        (st, after.as_str()),
+        (200, oracle.as_str()),
+        "nothing created"
+    );
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&after).unwrap()["items"],
+        serde_json::json!([])
+    );
+
+    // WP-D1-04, DENY: show and stop of a session that is not the caller's (none here; another administrator's is
+    // answered alike by the router's owner rule) are the concealed 404, exit 5
+    for verb in ["show", "stop"] {
+        let o = auth(&[
+            "console",
+            "dev",
+            "sessions",
+            verb,
+            "ds_00000000000000000000000001",
+        ]);
+        let stderr = String::from_utf8_lossy(&o.stderr);
+        assert_eq!(o.status.code(), Some(5), "{verb}: {stderr}");
+        assert!(stderr.contains("HTTP 404"), "{verb}: {stderr}");
+    }
 }
