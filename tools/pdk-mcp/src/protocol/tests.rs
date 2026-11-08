@@ -135,7 +135,7 @@ fn notifications_are_not_answered_and_ping_is() {
 }
 
 #[test]
-fn tools_list_is_exactly_the_five_read_only_tools_with_closed_schemas() {
+fn tools_list_is_exactly_the_nine_tools_with_closed_schemas() {
     let r = drive(&no_child(), req(3, "tools/list", json!({})).as_bytes());
     let tools = r[0]["result"]["tools"].as_array().unwrap();
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
@@ -146,7 +146,11 @@ fn tools_list_is_exactly_the_five_read_only_tools_with_closed_schemas() {
             "operations_show",
             "backup_status",
             "billing_status",
-            "platform_status"
+            "platform_status",
+            "dev_sessions_list",
+            "dev_sessions_show",
+            "dev_sessions_create",
+            "dev_sessions_stop",
         ]
     );
     for t in tools {
@@ -161,6 +165,281 @@ fn tools_list_is_exactly_the_five_read_only_tools_with_closed_schemas() {
     assert_eq!(op["required"], json!(["op_id"]));
     assert_eq!(op["properties"]["wait_s"]["minimum"], json!(1));
     assert_eq!(op["properties"]["wait_s"]["maximum"], json!(3600));
+    // the dev-session schemas: the session ID form, create's required members and the CLI's bounds
+    let props = |t: &Value| -> Vec<String> {
+        let mut k: Vec<String> = t["inputSchema"]["properties"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect();
+        k.sort();
+        k
+    };
+    assert_eq!(props(&tools[5]), ["profile"]);
+    for t in [&tools[6], &tools[8]] {
+        let s = &t["inputSchema"];
+        assert_eq!(s["required"], json!(["session_id"]), "{t}");
+        assert_eq!(
+            s["properties"]["session_id"]["pattern"],
+            json!("^ds_[0-7][0-9a-hjkmnp-tv-z]{25}$")
+        );
+        assert_eq!(props(t), ["profile", "session_id"]);
+    }
+    let c = &tools[7]["inputSchema"];
+    assert_eq!(c["required"], json!(["cards", "workspace", "operations"]));
+    assert_eq!(
+        props(&tools[7]),
+        [
+            "cards",
+            "endpoints",
+            "operations",
+            "profile",
+            "ttl_s",
+            "workspace"
+        ]
+    );
+    let p = &c["properties"];
+    assert_eq!(
+        (
+            &p["cards"]["minItems"],
+            &p["cards"]["maxItems"],
+            &p["cards"]["uniqueItems"]
+        ),
+        (&json!(1), &json!(16), &json!(true))
+    );
+    assert_eq!(
+        p["cards"]["items"]["pattern"],
+        json!("^nd_[0-7][0-9a-hjkmnp-tv-z]{25}$")
+    );
+    assert_eq!(
+        p["workspace"]["pattern"],
+        json!("^[a-z0-9._][a-z0-9._-]{0,63}$")
+    );
+    assert_eq!(
+        (&p["operations"]["minItems"], &p["operations"]["maxItems"]),
+        (&json!(1), &json!(64))
+    );
+    assert_eq!(
+        p["operations"]["items"]["pattern"],
+        p["workspace"]["pattern"]
+    );
+    assert_eq!(p["endpoints"]["maxItems"], json!(16));
+    assert_eq!(
+        p["endpoints"]["items"]["pattern"],
+        json!("^[!-,.-~][!-~]{0,255}$")
+    );
+    assert_eq!(
+        (&p["ttl_s"]["minimum"], &p["ttl_s"]["maximum"]),
+        (&json!(60), &json!(86400))
+    );
+    for (i, read_only) in [(5, true), (6, true), (7, false), (8, false)] {
+        assert_eq!(
+            tools[i]["annotations"]["readOnlyHint"],
+            json!(read_only),
+            "{}",
+            tools[i]
+        );
+    }
+}
+
+const DS: &str = "ds_0123456789abcdefghjkmnpqrs";
+const ND: &str = "nd_00000000000000000000000001";
+
+/// ALLOW, through the fake child: each dev-session tool's exact argv reaches nv-stxctl, and exit 0 is isError false
+/// with the child's JSON stdout passed through as stdout_json.
+#[test]
+fn dev_session_tools_run_their_exact_argv_and_exit_0_passes_stdout_json() {
+    let _g = SPAWN.lock().unwrap();
+    let cases: &[(&str, Value, &[&str])] = &[
+        (
+            "dev_sessions_list",
+            json!({"profile": "pdk"}),
+            &[
+                "--output",
+                "json",
+                "--profile",
+                "pdk",
+                "console",
+                "dev",
+                "sessions",
+                "list",
+            ],
+        ),
+        (
+            "dev_sessions_show",
+            json!({"session_id": DS}),
+            &["--output", "json", "console", "dev", "sessions", "show", DS],
+        ),
+        (
+            "dev_sessions_create",
+            json!({
+                "profile": "pdk",
+                "cards": [ND],
+                "workspace": "ws",
+                "operations": ["a", "b"],
+                "endpoints": ["https://e.test"],
+                "ttl_s": 3600,
+            }),
+            &[
+                "--output",
+                "json",
+                "--profile",
+                "pdk",
+                "console",
+                "dev",
+                "sessions",
+                "create",
+                "--card",
+                ND,
+                "--workspace",
+                "ws",
+                "--operations",
+                "a,b",
+                "--endpoint-allow",
+                "https://e.test",
+                "--ttl",
+                "3600",
+            ],
+        ),
+        (
+            "dev_sessions_stop",
+            json!({"session_id": DS}),
+            &["--output", "json", "console", "dev", "sessions", "stop", DS],
+        ),
+    ];
+    for (name, args, want) in cases {
+        let d = scratch("devsess");
+        let p = fake(
+            &d,
+            &format!("printf '%s' '{{\"session_id\":\"{DS}\",\"state\":\"active\"}}'\nexit 0"),
+        );
+        let r = drive(
+            &cfg(&p, Duration::from_secs(20)),
+            call_line(1, name, args.clone()).as_bytes(),
+        );
+        let argv = std::fs::read_to_string(d.join("argv")).unwrap();
+        assert_eq!(argv.lines().collect::<Vec<_>>(), *want, "{name}");
+        let res = &r[0]["result"];
+        assert_eq!(res["isError"], json!(false), "{name} {res}");
+        let sc = &res["structuredContent"];
+        assert_eq!(sc["exit_code"], json!(0));
+        assert_eq!(sc["kind"], json!("ok"));
+        assert_eq!(
+            sc["stdout_json"],
+            json!({"session_id": DS, "state": "active"})
+        );
+        let text = res["content"][0]["text"].as_str().unwrap();
+        assert_eq!(text.lines().next(), Some(UNTRUSTED_HEADER));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// DENY: a lost answer to a write (the CLI's exit 12) is an error with kind outcome_unknown, never a success, for
+/// create and stop; the CLI's stderr line stays inside the untrusted wrapper. Paired with the exit-0 ALLOW above.
+#[test]
+fn a_lost_answer_to_a_dev_session_write_is_outcome_unknown() {
+    let _g = SPAWN.lock().unwrap();
+    for (name, args) in [
+        (
+            "dev_sessions_create",
+            json!({"cards": [ND], "workspace": "ws", "operations": ["a"]}),
+        ),
+        ("dev_sessions_stop", json!({"session_id": DS})),
+    ] {
+        let d = scratch("lost");
+        let p = fake(
+            &d,
+            "echo 'nv-stxctl: the console may have created the session' >&2\nexit 12",
+        );
+        let r = drive(
+            &cfg(&p, Duration::from_secs(20)),
+            call_line(1, name, args).as_bytes(),
+        );
+        assert!(r[0].get("error").is_none(), "{}", r[0]);
+        let res = &r[0]["result"];
+        assert_eq!(res["isError"], json!(true), "{name}");
+        let sc = &res["structuredContent"];
+        assert_eq!(sc["exit_code"], json!(12));
+        assert_eq!(sc["kind"], json!("outcome_unknown"));
+        assert_eq!(sc["kinds"], json!(["outcome_unknown"]));
+        assert!(sc.get("stdout_json").is_none());
+        let text = res["content"][0]["text"].as_str().unwrap();
+        assert_eq!(text.lines().next(), Some(UNTRUSTED_HEADER));
+        assert!(text.contains("may have created"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// DENY: malformed dev-session arguments are -32602 and never spawn the child (its record file never appears); the
+/// error message never echoes the value. Paired with the same fake running a valid call.
+#[test]
+fn bad_dev_session_arguments_are_refused_with_32602_and_never_spawn() {
+    let _g = SPAWN.lock().unwrap();
+    let d = scratch("devinject");
+    let p = fake(&d, "exit 0");
+    let c = cfg(&p, Duration::from_secs(20));
+    let ok = json!({"cards": [ND], "workspace": "ws", "operations": ["a"]});
+    let with = |k: &str, v: Value| {
+        let mut a = ok.clone();
+        a.as_object_mut().unwrap().insert(k.to_owned(), v);
+        a
+    };
+    let seventeen: Vec<String> = (1..=17).map(|n| format!("nd_{n:026}")).collect();
+    let bad = [
+        call_line(1, "dev_sessions_show", json!({"session_id": "-evil"})),
+        call_line(
+            2,
+            "dev_sessions_stop",
+            json!({"session_id": format!("{DS}/../../evil")}),
+        ),
+        call_line(3, "dev_sessions_show", json!({})),
+        call_line(4, "dev_sessions_create", with("cards", json!([]))),
+        call_line(5, "dev_sessions_create", with("cards", json!(seventeen))),
+        call_line(6, "dev_sessions_create", with("cards", json!(["nd_evil"]))),
+        call_line(7, "dev_sessions_create", with("cards", json!([ND, ND]))),
+        call_line(8, "dev_sessions_create", with("workspace", json!("-evil"))),
+        call_line(
+            9,
+            "dev_sessions_create",
+            with("operations", json!(["evil!"])),
+        ),
+        call_line(10, "dev_sessions_create", with("operations", json!([]))),
+        call_line(
+            11,
+            "dev_sessions_create",
+            with("endpoints", json!(["e".repeat(257)])),
+        ),
+        call_line(
+            12,
+            "dev_sessions_create",
+            with("endpoints", json!(["evil x"])),
+        ),
+        call_line(
+            13,
+            "dev_sessions_create",
+            with("endpoints", json!(["-evil"])),
+        ),
+        call_line(14, "dev_sessions_create", with("ttl_s", json!(59))),
+        call_line(15, "dev_sessions_create", with("ttl_s", json!(86_401))),
+        call_line(16, "dev_sessions_create", with("evil", json!(true))),
+        call_line(17, "dev_sessions_list", json!({"session_id": DS})),
+    ]
+    .concat();
+    let r = drive(&c, bad.as_bytes());
+    assert_eq!(r.len(), 17);
+    for v in &r {
+        assert_eq!(v["error"]["code"], json!(-32602), "{v}");
+        assert!(
+            !v["error"]["message"].as_str().unwrap().contains("evil"),
+            "{v}"
+        );
+    }
+    assert!(!d.join("argv").exists(), "the child was spawned");
+    let good = drive(&c, call_line(18, "dev_sessions_create", ok).as_bytes());
+    assert_eq!(good[0]["result"]["isError"], json!(false));
+    assert!(d.join("argv").exists());
+    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
