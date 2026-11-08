@@ -3939,7 +3939,11 @@ print(json.dumps(out))
         .iter()
         .map(|c| c.as_str().unwrap())
         .collect();
-    assert_eq!(calls.len(), 8, "3 L runs + 1 reverse, each a server and a client call: {r}");
+    assert_eq!(
+        calls.len(),
+        8,
+        "3 L runs + 1 reverse, each a server and a client call: {r}"
+    );
     for p in 5201..=5208 {
         assert!(calls[0].contains(&format!("iperf3 -s -1 -p {p} ")), "{r}");
         assert!(
@@ -3947,7 +3951,10 @@ print(json.dumps(out))
             "{r}"
         );
     }
-    assert!(!calls[1].contains("-p 5209") && !calls[1].contains(" -R "), "{r}");
+    assert!(
+        !calls[1].contains("-p 5209") && !calls[1].contains(" -R "),
+        "{r}"
+    );
     assert!(calls[3].contains(" -R --json"), "the reverse run: {r}");
     let rev = r["L_reverse_runs"].as_array().unwrap();
     assert_eq!(rev.len(), 1, "{r}");

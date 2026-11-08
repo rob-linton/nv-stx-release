@@ -1735,7 +1735,8 @@ fn addendum_13_stage_c_per_direction_and_the_cached_get_judged_on_l() {
     let a13 = |put: Option<f64>, get: Option<f64>| {
         move |s: &mut Value| {
             s["stage_a"] = json!({"write_gb_per_s": 2.3, "read_gb_per_s": 2.9, "drives": [DRIVE]});
-            s["addendum_13"] = json!({"L": "8 x 4", "stage_c": "per direction", "cached_get": "on L"});
+            s["addendum_13"] =
+                json!({"L": "8 x 4", "stage_c": "per direction", "cached_get": "on L"});
             if let (Some(p), Some(g)) = (put, get) {
                 s["stage_c_detail"] = json!({"put": [p, p, p], "get": [g - 0.05, g, g + 0.05]});
             }
@@ -1755,7 +1756,10 @@ fn addendum_13_stage_c_per_direction_and_the_cached_get_judged_on_l() {
     for arm in ["nvstx", "minio"] {
         let g = conf(&a, arm, "get");
         assert_eq!(g["verdict"], "NoData", "{g}");
-        assert!(nodata_has(g, "line_nodata", "page cache, not a media measure"), "{g}");
+        assert!(
+            nodata_has(g, "line_nodata", "page cache, not a media measure"),
+            "{g}"
+        );
         assert!(g.get("cached_on_L").is_none(), "{g}");
         assert_eq!(conf(&a, arm, "put")["verdict"], "meets");
     }
@@ -1788,7 +1792,12 @@ fn addendum_13_stage_c_per_direction_and_the_cached_get_judged_on_l() {
         let g = conf(&a, arm, "get");
         assert_eq!(g["verdict"], "meets", "{g}");
         assert_eq!(g["get_read_path"], "cached");
-        assert!(g["cached_on_L"].as_str().unwrap().contains("Addendum 13 B4"));
+        assert!(
+            g["cached_on_L"]
+                .as_str()
+                .unwrap()
+                .contains("Addendum 13 B4")
+        );
         assert!((g["bar_gb_per_s"].as_f64().unwrap() - 4.6175).abs() < 1e-9);
         assert!((g["stage_c_gb_per_s"].as_f64().unwrap() - 15.0).abs() < 1e-9);
         let p = conf(&a, arm, "put");
@@ -1809,7 +1818,10 @@ fn addendum_13_stage_c_per_direction_and_the_cached_get_judged_on_l() {
     let g = conf(&a, "nvstx", "get");
     assert_eq!(g["get_read_path"], "disk-backed GET", "{g}");
     assert_eq!(g["verdict"], "NoData", "{g}");
-    assert!(nodata_has(g, "line_nodata", "page cache, not a media measure"), "{g}");
+    assert!(
+        nodata_has(g, "line_nodata", "page cache, not a media measure"),
+        "{g}"
+    );
     assert!(g.get("cached_on_L").is_none(), "{g}");
     done(ob);
 
