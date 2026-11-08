@@ -561,6 +561,56 @@ async fn fetch_verified<S: EncodedStore>(
     }
 }
 
+/// The read stage's work for a GET of exactly one window, run on the GET's own thread instead of through the read path
+/// (x86 64 KiB GET c1 attribution, 8 November 2026: with C6 on, a one-record GET spent 365 µs in `cp014.read`, 73 µs
+/// with C6 off; the rest was the wakes of its hops submit → read worker → emitter → `recv`, about 3.5 context switches
+/// per GET on `storage-read-rt`). A one-window GET has nothing to pipeline, so the same [`fetch`] and [`verify_now`]
+/// run here: the same lease pool, owner scope, liveness check and record verifier (SEAM-05 INV-IO-12). The read path's
+/// stage meters count only their own workers, so they do not see these reads.
+trait ReadInPlace: Send + Sync {
+    /// Reads and verifies `win`. Only on a thread inside a multi-thread runtime's context ([`in_place_runtime`]).
+    fn read(&self, win: Window) -> Result<Served, GetError>;
+}
+
+/// The engine's one [`ReadInPlace`]: the read path's own store and pool.
+struct StoreInPlace<S> {
+    store: Arc<S>,
+    pool: HostPool,
+}
+
+impl<S: EncodedStore> ReadInPlace for StoreInPlace<S> {
+    fn read(&self, win: Window) -> Result<Served, GetError> {
+        let h = tokio::runtime::Handle::current();
+        // CP-014's `read_record` is synchronous file I/O behind an async signature (it never yields). On a thread
+        // outside the runtime's workers (storage's `storage-rpc-session`, inside `Handle::block_on`) `block_in_place`
+        // only leaves the runtime context, so nothing is handed off; on a worker it hands the core on, as the read
+        // stage does
+        tokio::task::block_in_place(|| {
+            // a panicking store read ends only this GET, as a read stage worker's panic does (SEAM-01 §3.12
+            // `Policy::Service`): `ERR_PANIC_CONTAINED`, never the caller's thread unwinding; its lease is dropped with
+            // the unwound frame
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                h.block_on(fetch(&*self.store, &self.pool, win))
+                    .and_then(verify_now)
+            }))
+            .unwrap_or_else(|_| {
+                tracing::warn!(
+                    err.code = "ERR_PANIC_CONTAINED",
+                    "io.get: a one-window GET's in-place store read panicked; this GET ends with an error"
+                );
+                Err(GetError::PanicContained)
+            })
+        })
+    }
+}
+
+/// Whether this thread may run [`ReadInPlace::read`]: it is inside a multi-thread runtime's context, where
+/// `block_in_place` is allowed. Anywhere else (a current-thread runtime, no runtime) the GET uses the read path.
+fn in_place_runtime() -> bool {
+    tokio::runtime::Handle::try_current()
+        .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+}
+
 /// A lease granted from the window's own request context, filled by `read_record` under the window's own store scope.
 /// [`fetch_verified`] decides which thread runs it.
 async fn fetch<S: EncodedStore>(
@@ -850,6 +900,8 @@ pub struct GetEngine<M> {
     path: ReadPath<InternalGenerationId, Window, Served, GetError>,
     /// The GET's host pool, for an inline version's one lease (B4); the read path's stages hold clones of it.
     pool: HostPool,
+    /// The read stage's work, for a one-window GET read on its own thread ([`ReadInPlace`]).
+    in_place: Arc<dyn ReadInPlace>,
 }
 
 impl<M> std::fmt::Debug for GetEngine<M> {
@@ -997,6 +1049,10 @@ impl<M: SnapshotSource> GetEngine<M> {
     pub fn start<S: EncodedStore>(meta: M, store: Arc<S>, pool: HostPool, cfg: ReadConfig) -> Self {
         let slot_bytes = pool.config().slot_bytes;
         let inline_pool = pool.clone();
+        let in_place: Arc<dyn ReadInPlace> = Arc::new(StoreInPlace {
+            store: Arc::clone(&store),
+            pool: pool.clone(),
+        });
         let path = start_read_path(
             cfg,
             verified_bytes,
@@ -1022,6 +1078,7 @@ impl<M: SnapshotSource> GetEngine<M> {
             readahead: cfg.readahead.max(1),
             path,
             pool: inline_pool,
+            in_place,
         }
     }
 
@@ -1154,6 +1211,7 @@ impl<M: SnapshotSource> GetEngine<M> {
             wire: None,
             slots: None,
             handed: 0,
+            in_place: None,
         };
         if let Some(read) = plan.inline {
             session.inline = Some(self.inline_lease(&ctx, exec, &plan.meta, &read.bytes)?);
@@ -1205,6 +1263,9 @@ impl<M: SnapshotSource> GetEngine<M> {
             _ => GetError::Internal,
         })?;
         session.stream = Some(stream);
+        if session.windows.len() == 1 {
+            session.in_place = Some(Arc::clone(&self.in_place));
+        }
         if let Some(want) = plan.digest {
             // the digest is hashed on the GET's own thread; without one (the OS refused it) it is hashed in place, the
             // same check either way
@@ -1711,6 +1772,9 @@ pub struct GetSession {
     slots: Option<(HostPool, std::collections::VecDeque<u32>)>,
     /// Records [`GetSession::next`] has handed out.
     handed: usize,
+    /// A GET of exactly one window: the engine's [`ReadInPlace`], taken by the one read that uses it
+    /// ([`GetSession::take_in_place`]).
+    in_place: Option<Arc<dyn ReadInPlace>>,
 }
 
 impl Drop for GetSession {
@@ -2047,6 +2111,23 @@ impl GetSession {
         w.derive(u64::try_from(at).ok()?, u64::try_from(len).ok()?)
     }
 
+    /// The one window of a one-window GET and the reader that reads it on this thread ([`ReadInPlace`]), when nothing
+    /// was submitted to the read path yet, the GET reads into its own leases (never slot mode: those windows wait for
+    /// the lb's grants, `fill`) and this thread may block in place. `None` leaves the GET on the read path. The stream
+    /// stays open either way: it holds the GET's pin on its generation until the session ends (SEAM-05 INV-IO-28).
+    fn take_in_place(&mut self) -> Option<(Arc<dyn ReadInPlace>, Window)> {
+        if self.submitted != 0
+            || self.windows.len() != 1
+            || self.slots.is_some()
+            || self.stream.is_none()
+            || !in_place_runtime()
+        {
+            return None;
+        }
+        let w = self.windows.first()?.clone();
+        Some((self.in_place.take()?, w))
+    }
+
     /// plan M5: submit only while the stream holds a credit, so a submit never waits for a recv of ours.
     async fn fill(&mut self) -> Result<(), GetError> {
         let total = self.windows.len();
@@ -2186,18 +2267,24 @@ impl GetSession {
             return self.next_hashed().await;
         }
         let total = self.windows.len();
-        if let Err(e) = self.fill().await {
-            self.ended = true;
-            return Some(Err(e));
-        }
-        let Some(stream) = self.stream.as_mut() else {
-            self.ended = true;
-            return None;
-        };
-        let Some(item) = stream.recv().await else {
-            self.ended = true;
-            // the read path ended before the last window: never a short object presented as complete
-            return (self.received < total).then_some(Err(GetError::Internal));
+        let item = if let Some((reader, w)) = self.take_in_place() {
+            self.submitted = 1;
+            reader.read(w)
+        } else {
+            if let Err(e) = self.fill().await {
+                self.ended = true;
+                return Some(Err(e));
+            }
+            let Some(stream) = self.stream.as_mut() else {
+                self.ended = true;
+                return None;
+            };
+            let Some(item) = stream.recv().await else {
+                self.ended = true;
+                // the read path ended before the last window: never a short object presented as complete
+                return (self.received < total).then_some(Err(GetError::Internal));
+            };
+            item
         };
         let v = match item {
             Ok(v) => v,

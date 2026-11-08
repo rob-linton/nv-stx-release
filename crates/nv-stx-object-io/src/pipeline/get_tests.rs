@@ -357,6 +357,9 @@ struct MemStore {
     recs: Mutex<HashMap<[u8; 16], StoredRec>>,
     /// Every record ID `read_record` was asked for, in order.
     reads: Mutex<Vec<[u8; 16]>>,
+    /// The thread each read ran on, in the order of `reads` (a read that panicked first is not counted): a one-window
+    /// GET's read runs on the GET's own thread, any other on a read-path worker.
+    read_threads: Mutex<Vec<std::thread::ThreadId>>,
     /// Every payload byte copied out of the store, over all reads.
     copied: AtomicU64,
     /// A broken store: a range read's window moves by this many whole blocks, with that window's own correct table
@@ -386,6 +389,9 @@ fn owner_mismatch() -> PfError {
 impl MemStore {
     fn reads(&self) -> Vec<[u8; 16]> {
         self.reads.lock().unwrap().clone()
+    }
+    fn read_threads(&self) -> Vec<std::thread::ThreadId> {
+        self.read_threads.lock().unwrap().clone()
     }
     fn flip(&self, record: &[u8; 16], at: usize) {
         self.recs.lock().unwrap().get_mut(record).unwrap().payload[at] ^= 0x01;
@@ -424,6 +430,10 @@ impl MemStore {
         }
         scope.ops.check(StoreOps::READ)?;
         self.reads.lock().unwrap().push(*req.record_id.as_bytes());
+        self.read_threads
+            .lock()
+            .unwrap()
+            .push(std::thread::current().id());
         let recs = self.recs.lock().unwrap();
         let rec = recs
             .get(req.record_id.as_bytes())
@@ -1257,6 +1267,185 @@ async fn preserve_a_bound_get_reads_each_window_into_its_granted_slot() {
     let mut big = open(&w, &ctx, &whole(b"obj")).await.unwrap();
     assert!(!big.bind_slots(pool(4096)));
     assert!(!big.starved());
+}
+
+// ---- a one-window GET reads in place (x86 64 KiB GET c1 attribution, 8 November 2026)
+
+/// An object with no recorded digest, so its whole GET takes the plain path (no digest thread).
+fn no_digest() -> Opts {
+    Opts {
+        digest: Some(None),
+        ..Opts::default()
+    }
+}
+
+/// PRESERVE: a one-window whole GET reads its record on the GET's own thread, not on a read-path worker, and
+/// returns the object with every slot released. DENY: a GET of three windows, and a one-window GET bound to the lb's
+/// slots (R-E slot mode, whose windows wait for the lb's grants), still read on the read path's workers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn preserve_a_one_window_get_reads_in_place_and_deny_the_others_leave_the_read_path() {
+    use nv_stx_kernel::resources::buffers::Reuse;
+    let w = world();
+    let ctx = context(NS_A, BUCKET);
+    let small = data(6_000, 7);
+    let long = data(25_000, 8);
+    put(&w, &ctx, BUCKET, b"small", &small, &no_digest());
+    put(&w, &ctx, BUCKET, b"long", &long, &no_digest());
+    let me = std::thread::current().id();
+    let mut s = open(&w, &ctx, &whole(b"small")).await.unwrap();
+    let d = drain(&mut s).await;
+    assert!(d.failure.is_none(), "{:?}", d.failure);
+    assert_eq!(d.bytes, small);
+    assert_eq!(d.chunks, 1);
+    assert_eq!(s.payload_check(), PayloadCheck::RecordCrcs);
+    assert_eq!(
+        w.store.read_threads(),
+        vec![me],
+        "the one record was read on the GET's own thread"
+    );
+    drop(s);
+    assert_eq!(w.pool.stats().in_use, 0, "the in-place lease was released");
+    // DENY: three windows stay on the read path
+    let mut s = open(&w, &ctx, &whole(b"long")).await.unwrap();
+    let d = drain(&mut s).await;
+    assert!(d.failure.is_none(), "{:?}", d.failure);
+    assert_eq!(d.bytes, long);
+    assert_eq!(d.chunks, 3);
+    let threads = w.store.read_threads();
+    assert_eq!(threads.len(), 4);
+    assert!(
+        threads[1..].iter().all(|t| *t != me),
+        "a GET of more than one window reads on the read path's workers: {threads:?}"
+    );
+    // DENY: slot mode keeps its one window on the read path, in the slot the lb granted
+    let slots = HostPool::with_reuse(
+        PoolConfig {
+            slots: 2,
+            slot_bytes: SLOT,
+            align: 64,
+        },
+        Reuse::SameNamespace,
+    )
+    .unwrap();
+    let mut s = open(&w, &ctx, &whole(b"small")).await.unwrap();
+    assert!(s.bind_slots(slots.clone()));
+    s.grant_slot(1);
+    let v = s.next().await.unwrap().unwrap();
+    assert_eq!(v.view(), &small[..]);
+    assert_eq!(v.hand_off(), 1, "read into the slot the lb granted");
+    assert!(s.next().await.is_none());
+    let threads = w.store.read_threads();
+    assert_eq!(threads.len(), 5);
+    assert_ne!(threads[4], me, "slot mode is never read in place");
+}
+
+/// DENY (SEAM-05 INV-IO-28): a one-window GET read in place keeps its read stream, which pins the resolved generation,
+/// for as long as the session lives, also after its one record was handed out: with one stream on the read path, a
+/// second GET is refused `Backpressure` until then. PRESERVE: once the first session is dropped the next GET reads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deny_a_get_read_in_place_holds_its_stream_until_the_session_ends() {
+    let w = world_with(8, 1);
+    let ctx = context(NS_A, BUCKET);
+    let bytes = data(6_000, 9);
+    put(&w, &ctx, BUCKET, b"obj", &bytes, &no_digest());
+    let mut a = open(&w, &ctx, &whole(b"obj")).await.unwrap();
+    let first = a.next().await.unwrap().unwrap();
+    assert_eq!(first.view(), &bytes[..]);
+    assert!(a.next().await.is_none(), "one window, then the end");
+    assert_eq!(
+        w.store.read_threads(),
+        vec![std::thread::current().id()],
+        "read in place"
+    );
+    drop(first);
+    assert!(
+        matches!(
+            open(&w, &ctx, &whole(b"obj")).await,
+            Err(GetError::Backpressure)
+        ),
+        "the read stream is still held"
+    );
+    drop(a);
+    let mut b = open(&w, &ctx, &whole(b"obj")).await.unwrap();
+    let d = drain(&mut b).await;
+    assert!(d.failure.is_none(), "{:?}", d.failure);
+    assert_eq!(d.bytes, bytes);
+}
+
+/// DENY (SEAM-05 INV-IO-12): a flipped byte in a one-window object read in place is refused with the record's
+/// integrity error, and no byte is released. PRESERVE: with the byte restored the same in-place read returns the
+/// object.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deny_a_flipped_byte_read_in_place_releases_nothing() {
+    let w = world();
+    let ctx = context(NS_A, BUCKET);
+    let bytes = data(6_000, 10);
+    let wr = put(&w, &ctx, BUCKET, b"obj", &bytes, &no_digest());
+    let me = std::thread::current().id();
+    w.store.flip(&wr.records[0], 100);
+    let mut s = open(&w, &ctx, &whole(b"obj")).await.unwrap();
+    let d = drain(&mut s).await;
+    assert!(
+        matches!(integrity(&d.failure), Some(Integrity::Record(_))),
+        "{:?}",
+        d.failure
+    );
+    assert!(
+        d.bytes.is_empty(),
+        "no byte of a record that failed its check"
+    );
+    assert_eq!(w.store.read_threads(), vec![me], "read in place");
+    drop(s);
+    assert_eq!(w.pool.stats().in_use, 0, "the refused lease was released");
+    w.store.flip(&wr.records[0], 100);
+    let mut s = open(&w, &ctx, &whole(b"obj")).await.unwrap();
+    let d = drain(&mut s).await;
+    assert!(d.failure.is_none(), "{:?}", d.failure);
+    assert_eq!(d.bytes, bytes);
+    assert_eq!(w.store.read_threads(), vec![me, me]);
+}
+
+/// DENY (SEAM-01 §3.12 `Policy::Service`): a one-window GET whose in-place store read panics ends with
+/// `ERR_PANIC_CONTAINED` and no byte; the GET's own thread does not unwind. PRESERVE: the next GET on that thread reads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deny_an_in_place_read_that_panics_ends_only_its_get() {
+    let w = world();
+    let ctx = context(NS_A, BUCKET);
+    let hit = data(6_000, 11);
+    let other = data(5_000, 12);
+    let wr = put(&w, &ctx, BUCKET, b"hit", &hit, &no_digest());
+    put(&w, &ctx, BUCKET, b"other", &other, &no_digest());
+    w.store.panic_on(&wr.records[0]);
+    let mut s = open(&w, &ctx, &whole(b"hit")).await.unwrap();
+    let d = drain(&mut s).await;
+    assert!(
+        matches!(
+            d.failure.as_ref().map(GetError::cause),
+            Some(GetError::PanicContained)
+        ),
+        "{:?}",
+        d.failure
+    );
+    assert!(d.bytes.is_empty());
+    assert_eq!(
+        d.failure.unwrap().into_error().code(),
+        err::ERR_PANIC_CONTAINED
+    );
+    drop(s);
+    assert_eq!(
+        w.pool.stats().in_use,
+        0,
+        "the unwound read's lease was released"
+    );
+    let mut s = open(&w, &ctx, &whole(b"other")).await.unwrap();
+    let d = drain(&mut s).await;
+    assert!(d.failure.is_none(), "{:?}", d.failure);
+    assert_eq!(d.bytes, other);
+    assert_eq!(
+        w.store.read_threads(),
+        vec![std::thread::current().id()],
+        "the second GET read in place on the same thread"
+    );
 }
 
 /// PRESERVE: the digest thread hashes record k+1 while the consumer still holds record k (XO option (c)): when record 2
