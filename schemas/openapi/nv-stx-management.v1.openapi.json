@@ -849,6 +849,42 @@
         "required": ["package_id", "release_id", "version"],
         "type": "object"
       },
+      "SearchPage": {
+        "description": "One page of POST /v1/search in key order: nv-stx-mgmt-api `search::SearchPageView`. A response view: clients ignore members they do not know",
+        "properties": {
+          "hits": {
+            "items": {
+              "properties": {
+                "etag": { "type": "string" },
+                "key": { "type": "string" },
+                "last_modified_ms": { "minimum": 0, "type": "integer" },
+                "size_bytes": { "pattern": "^(0|[1-9][0-9]{0,19})$", "type": "string" }
+              },
+              "required": ["key", "size_bytes", "etag", "last_modified_ms"],
+              "type": "object"
+            },
+            "maxItems": 1000,
+            "type": "array"
+          },
+          "next_cursor": { "type": ["string", "null"] }
+        },
+        "required": ["hits", "next_cursor"],
+        "type": "object"
+      },
+      "SearchRequest": {
+        "additionalProperties": false,
+        "description": "POST /v1/search v1 (SEAM-03 §3.11, API-B09): nv-stx-mgmt-api `search::SearchRequest`. The namespace is the caller's selection; the broker admits it only through the session principal's Active membership",
+        "properties": {
+          "bucket": { "maxLength": 63, "minLength": 3, "type": "string" },
+          "cursor": { "pattern": "^([0-9a-f]{2}){1,4096}$", "type": "string" },
+          "key_prefix": { "maxLength": 1024, "type": "string" },
+          "namespace_id": { "type": "string" },
+          "page_size": { "maximum": 1000, "minimum": 1, "type": "integer" },
+          "tenant_id": { "type": "string" }
+        },
+        "required": ["tenant_id", "namespace_id", "bucket"],
+        "type": "object"
+      },
       "SessionView": {
         "additionalProperties": false,
         "properties": {
@@ -1362,6 +1398,41 @@
         "x-nv-stx-channel-delegable": false,
         "x-nv-stx-dev-only": false,
         "x-nv-stx-feature": "API-B24",
+        "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-route-class": "Builtin"
+      }
+    },
+    "/v1/search": {
+      "post": {
+        "operationId": "search.query",
+        "requestBody": {
+          "content": {
+            "application/json": { "schema": { "$ref": "#/components/schemas/SearchRequest" } }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/SearchPage" } }
+            },
+            "description": "One page of hits and the next cursor"
+          },
+          "400": { "$ref": "#/components/responses/Problem" },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "404": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "Typed metadata search, v1: one bucket, a key-prefix filter, one page in key order (SEAM-03 §3.11 through the CP-019 broker, OD-MD-09). The session's principal must be an Active member of the named namespace and allowed s3:ListBucket on the bucket; any scope, bucket or authorization miss is the concealed 404. The restricted claim session is 403; no broker reachable is 503",
+        "x-nv-stx-action": "mgmt:search.query",
+        "x-nv-stx-authority": ["node"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B09",
         "x-nv-stx-idempotency": "not_applicable",
         "x-nv-stx-listener": "agent.mgmt",
         "x-nv-stx-route-class": "Builtin"

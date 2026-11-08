@@ -107,10 +107,16 @@
       "title": "rich metadata and typed search",
       "interface_class": "public-management",
       "stage": "M1",
-      "state": "planned",
-      "operations": [],
-      "tests": [],
-      "requirement_refs": ["COV API-B09"]
+      "state": "implemented-unqualified",
+      "operations": ["search.query"],
+      "tests": ["ct_mgt_35_every_documented_operation_is_routed", "search_forwards_the_session_principal_and_renders_the_page", "search_refuses_before_the_broker_and_passes_its_concealed_404_through", "search_without_a_reachable_broker_is_503", "authz_deny_and_allow_list_bucket_through_the_principal", "tenancy_deny_and_allow_another_namespace_or_bucket_is_concealed", "md_broker_wire_golden"],
+      "owner": {
+        "seam": "SEAM-03",
+        "provider": null
+      },
+      "requirement_refs": ["COV API-B09", "SEAM-03 §3.11", "SEAM-03 OD-MD-09"],
+      "cli_commands": ["nv-stxctl search"],
+      "notes": "POST /v1/search (search.query, S4.2 slice c), v1: one bucket, a key-prefix filter, one page in key order with a hex cursor. The agent forwards the session's principal to the CP-019 broker over storage.broker.local (SEAM-12 0x0026, bed builds only so far); the broker admits the selected namespace only through that principal's Active membership homed in its tenant, then s3:ListBucket through the namespace's evaluator. Deny: no session 401, the restricted claim session 403, a malformed body 400, another namespace, another tenant's bucket or a bucket the principal may not list the one concealed 404; allow: the bucket owner's page. No broker reachable is 503. Planned: declared indexes (IndexEntry 0x50), counts, facets, explain."
     },
     {
       "feature_id": "API-B10",

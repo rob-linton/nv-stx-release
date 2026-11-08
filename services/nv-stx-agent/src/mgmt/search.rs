@@ -1,0 +1,212 @@
+//! `POST /v1/search` (SEAM-17 API-B09; SEAM-03 §3.11, OD-MD-09): typed metadata search v1, one bucket and a key-prefix
+//! filter, answered by the CP-019 broker in nv-stx-storage over `storage.broker.local` (SEAM-12 0x0026).
+//!
+//! - **Principal.** The session's own principal is forwarded, never a body field. The namespace named in the body is a
+//!   selection: the broker admits it only through that principal's `Active` membership, then `s3:ListBucket` on the
+//!   bucket. Every scope, bucket or authorization miss comes back as the one concealed 404.
+//! - **Order.** The session (the caller, 401); the claim's restricted host-maintenance session is 403 before the body
+//!   is parsed; the body (400 on any shape error); no broker attached, or none reachable, is 503; then the broker's
+//!   answer: a page (200), or its refusal code rendered as a problem.
+//! - **Transport.** A blocking Unix-socket call on the runtime's blocking pool, bounded by [`CALL_TIMEOUT`] per read
+//!   and write; one connection per request.
+
+use std::io::{Read as _, Write as _};
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use nv_stx_auth::session::{Restriction, VerifiedSession};
+use nv_stx_errors::{auz, err};
+use nv_stx_metadata::broker::{
+    self, ANSWER_MAX, BrokerAnswer, BrokerOp, BrokerRequest, FRAME_HEADER_LEN, REQUEST_MAX,
+    SearchKeyPrefix,
+};
+use nv_stx_mgmt_api::search::{
+    PAGE_SIZE_DEFAULT, PAGE_SIZE_MAX, SearchHitView, SearchPageView, SearchRequest, cursor_bytes,
+    cursor_text,
+};
+use nv_stx_types::NamespaceScope;
+use nv_stx_types::id::{NamespaceId, TenantId};
+use nv_stx_types::name::BucketName;
+
+use super::local::{ClaimHost, Refusal};
+use super::session::Answer;
+
+/// The broker socket under the runtime directory (SEAM-19 §3.9; storage's `STORAGE_BROKER_SOCKET`).
+pub(crate) const BROKER_SOCKET: &str = "mdbroker/broker.sock";
+/// The longest one read or write on the broker connection may block.
+pub(crate) const CALL_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// The broker could not be reached or answered no frame.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct BrokerUnavailable;
+
+/// One broker call: request body bytes in, answer body bytes out.
+pub(crate) trait BrokerClient: Send + Sync {
+    /// Sends one encoded request and returns the encoded answer.
+    ///
+    /// # Errors
+    /// [`BrokerUnavailable`] when the socket cannot be reached, a timeout runs out or the answer frame is malformed.
+    fn call(&self, request: &[u8]) -> Result<Vec<u8>, BrokerUnavailable>;
+}
+
+/// The broker client over `<runtime_dir>/mdbroker/broker.sock`.
+pub(crate) struct UnixBrokerClient {
+    path: PathBuf,
+}
+
+impl UnixBrokerClient {
+    /// A client of the broker socket under `runtime_dir`.
+    pub(crate) fn under(runtime_dir: &std::path::Path) -> Self {
+        Self {
+            path: runtime_dir.join(BROKER_SOCKET),
+        }
+    }
+}
+
+impl BrokerClient for UnixBrokerClient {
+    fn call(&self, request: &[u8]) -> Result<Vec<u8>, BrokerUnavailable> {
+        let unavailable = |what: &str| {
+            tracing::warn!(
+                listener = "storage.broker.local",
+                what,
+                "broker call failed"
+            );
+            BrokerUnavailable
+        };
+        let mut s = UnixStream::connect(&self.path).map_err(|_| unavailable("connect"))?;
+        s.set_read_timeout(Some(CALL_TIMEOUT))
+            .and_then(|()| s.set_write_timeout(Some(CALL_TIMEOUT)))
+            .map_err(|_| unavailable("timeouts"))?;
+        let head =
+            broker::frame_header(request.len(), REQUEST_MAX).map_err(|_| unavailable("request"))?;
+        s.write_all(&head)
+            .and_then(|()| s.write_all(request))
+            .map_err(|_| unavailable("write"))?;
+        let mut h = [0u8; FRAME_HEADER_LEN];
+        s.read_exact(&mut h).map_err(|_| unavailable("read"))?;
+        // the bound is checked before the answer body is allocated
+        let len = broker::read_frame_header(&h, ANSWER_MAX).map_err(|_| unavailable("frame"))?;
+        let mut body = vec![0u8; len];
+        s.read_exact(&mut body).map_err(|_| unavailable("read"))?;
+        Ok(body)
+    }
+}
+
+fn malformed() -> Answer {
+    Answer::Refused(Refusal::problem(err::ERR_MALFORMED_MESSAGE))
+}
+
+/// The broker request for `body` on behalf of `v`'s principal, or the 400 a malformed body gets.
+fn request_of(body: &[u8], v: &VerifiedSession) -> Result<BrokerRequest, Answer> {
+    let r: SearchRequest = serde_json::from_slice(body).map_err(|_| malformed())?;
+    let tenant = TenantId::parse_text(&r.tenant_id).map_err(|_| malformed())?;
+    let namespace = NamespaceId::parse_text(&r.namespace_id).map_err(|_| malformed())?;
+    let bucket = BucketName::new(&r.bucket).map_err(|_| malformed())?;
+    let page_size = core::num::NonZeroU16::new(r.page_size.unwrap_or(PAGE_SIZE_DEFAULT))
+        .filter(|p| p.get() <= PAGE_SIZE_MAX)
+        .ok_or_else(malformed)?;
+    let cursor = match &r.cursor {
+        None => None,
+        Some(c) => Some(
+            cursor_bytes(c)
+                .filter(|b| !b.is_empty())
+                .ok_or_else(malformed)?,
+        ),
+    };
+    Ok(BrokerRequest {
+        // SEAM-03 INV-MD-02: the verified session's principal, never a body field
+        principal: v.principal_id,
+        scope: NamespaceScope { tenant, namespace },
+        trace: None,
+        op: BrokerOp::Search(SearchKeyPrefix {
+            bucket,
+            key_prefix: r.key_prefix.into_bytes(),
+            page_size,
+            cursor,
+        }),
+    })
+}
+
+/// `POST /v1/search` for the verified session `v`.
+pub(crate) async fn search(body: &[u8], v: &VerifiedSession, host: &ClaimHost) -> Answer {
+    // SEAM-14 INV-AUZ-13: the claim's restricted host-maintenance session reaches no tenant data
+    if v.restriction == Restriction::HostMaintenance {
+        return Answer::Refused(Refusal::problem(auz::AUZ_DENIED));
+    }
+    let request = match request_of(body, v) {
+        Ok(r) => r,
+        Err(a) => return a,
+    };
+    let Ok(bytes) = broker::encode_request(&request) else {
+        return malformed();
+    };
+    let unavailable = || Answer::Refused(Refusal::problem(err::ERR_DEPENDENCY_UNAVAILABLE));
+    // SEAM-17 INV-MGT-34: no broker is 503, never an empty page
+    let Some(client) = host.broker.clone() else {
+        return unavailable();
+    };
+    let called = tokio::task::spawn_blocking(move || client.call(&bytes)).await;
+    let Ok(Ok(answer)) = called else {
+        return unavailable();
+    };
+    match broker::decode_answer(&answer) {
+        Ok(BrokerAnswer::Page(p)) => {
+            let hits: Option<Vec<SearchHitView>> = p
+                .hits
+                .into_iter()
+                .map(|h| {
+                    Some(SearchHitView {
+                        key: String::from_utf8(h.key).ok()?,
+                        size_bytes: h.logical_length.to_string(),
+                        etag: String::from_utf8(h.etag).ok()?,
+                        last_modified_ms: h.last_modified_ms,
+                    })
+                })
+                .collect();
+            let Some(hits) = hits else {
+                return Answer::Refused(Refusal::problem(err::ERR_INTERNAL));
+            };
+            let view = SearchPageView {
+                hits,
+                next_cursor: p.next.as_deref().map(cursor_text),
+            };
+            serde_json::to_vec(&view).map_or_else(
+                |_| Answer::Refused(Refusal::problem(err::ERR_INTERNAL)),
+                |b| Answer::Json(200, b),
+            )
+        }
+        // SEAM-20 INV-ERR-06: the broker's code as it is; its concealed 404 stays the concealed 404
+        Ok(BrokerAnswer::Refused(code)) => Answer::Refused(Refusal::problem(code)),
+        Err(_) => {
+            tracing::warn!(
+                listener = "storage.broker.local",
+                "the broker's answer did not decode"
+            );
+            unavailable()
+        }
+    }
+}
+
+/// A client that answers from a closure: the route's tests.
+#[cfg(test)]
+pub(crate) struct FnBroker<F>(pub(crate) F);
+
+#[cfg(test)]
+impl<F> BrokerClient for FnBroker<F>
+where
+    F: Fn(&[u8]) -> Result<Vec<u8>, BrokerUnavailable> + Send + Sync,
+{
+    fn call(&self, request: &[u8]) -> Result<Vec<u8>, BrokerUnavailable> {
+        (self.0)(request)
+    }
+}
+
+/// A shared [`FnBroker`].
+#[cfg(test)]
+pub(crate) fn fn_broker<F>(f: F) -> std::sync::Arc<dyn BrokerClient>
+where
+    F: Fn(&[u8]) -> Result<Vec<u8>, BrokerUnavailable> + Send + Sync + 'static,
+{
+    std::sync::Arc::new(FnBroker(f))
+}

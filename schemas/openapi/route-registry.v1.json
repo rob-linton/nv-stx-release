@@ -758,6 +758,31 @@
         "success": { "status": 200, "description": "The operation" },
         "problems": [401, 404, 500, 503]
       }
+    },
+    {
+      "operation": "search.query",
+      "method": "POST",
+      "path_template": "/v1/search",
+      "authorities": ["node"],
+      "class": { "kind": "builtin" },
+      "action": { "fixed": "mgmt:search.query" },
+      "body": { "kind": "json", "max_bytes": 16384 },
+      "idempotency": "not_applicable",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-B09",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": null,
+      "request_schema": "SearchRequest",
+      "response_schema": "SearchPage",
+      "openapi": {
+        "summary": "Typed metadata search, v1: one bucket, a key-prefix filter, one page in key order (SEAM-03 §3.11 through the CP-019 broker, OD-MD-09). The session's principal must be an Active member of the named namespace and allowed s3:ListBucket on the bucket; any scope, bucket or authorization miss is the concealed 404. The restricted claim session is 403; no broker reachable is 503",
+        "success": { "status": 200, "description": "One page of hits and the next cursor" },
+        "problems": [400, 401, 403, 404, 500, 503]
+      }
     }
   ]
 }

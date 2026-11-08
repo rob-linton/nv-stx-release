@@ -95,6 +95,7 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      system health show\n          \
      system audit list [--page-size <n>] [--cursor <cursor>]\n          \
      config show\n          \
+     search --tenant <tenant_id> --namespace <namespace_id> --bucket <name> [--prefix <p>] [--page-size <n>] [--cursor <cursor>]\n          \
      trust show\n          \
      trust update --file <policy.json> --if-match <generation> --idempotency-key <key>\n          \
      trust reprovision --file <policy.json> [--over-unreadable <n>]   (local: sudo, agent.admin.local; no --endpoint)\n          \
@@ -147,6 +148,7 @@ pub(crate) const CLI_CALLS: &[(&str, &str)] = &[
     ("system health show", "discovery.system_health.get"),
     ("system audit list", "system.audit.list"),
     ("config show", "system.config.get"),
+    ("search", "search.query"),
     ("trust show", "system.trust.get"),
     ("trust update", "system.trust.update"),
     ("operations list", "operations.list"),
@@ -234,6 +236,10 @@ pub(crate) enum Command {
     /// `config show` (S5c-R5): `GET /v1/system/config`. The table is key/value rows NODE, GENERATION, DESIRED,
     /// DEVELOPMENT and VERIFICATION, then the footprint.
     ConfigShow,
+    /// `search --tenant <id> --namespace <id> --bucket <name> [--prefix <p>] [--page-size <n>] [--cursor <cursor>]`
+    /// (S4.2 c): `POST /v1/search` with this JSON body. The table is KEY SIZE ETAG LAST-MODIFIED-MS; the next cursor
+    /// goes to stderr.
+    Search(nv_stx_mgmt_api::search::SearchRequest),
     /// `trust show` (S6-R21): `GET /v1/system/trust`.
     TrustShow,
     /// `trust update --file <policy.json> --if-match <generation> --idempotency-key <key>` (S6-R26): `PUT
@@ -605,8 +611,37 @@ pub(crate) fn get_target(c: &Command) -> Option<String> {
         | Command::Upload { .. }
         | Command::UploadShow(_)
         | Command::UploadDelete(_)
+        | Command::Search(_)
         | Command::TrustUpdate { .. } => None,
     }
+}
+
+/// The `search` table: KEY SIZE ETAG LAST-MODIFIED-MS, one row per hit in key order; `None` when the body is not a
+/// page, and the raw body is printed instead.
+pub(crate) fn search_table(body: &[u8]) -> Option<String> {
+    let v: nv_stx_mgmt_api::search::SearchPageView = serde_json::from_slice(body).ok()?;
+    let mut rows = vec![[
+        "KEY".to_owned(),
+        "SIZE".to_owned(),
+        "ETAG".to_owned(),
+        "LAST-MODIFIED-MS".to_owned(),
+    ]];
+    for h in v.hits {
+        rows.push([h.key, h.size_bytes, h.etag, h.last_modified_ms.to_string()]);
+    }
+    let mut w = [0usize; 4];
+    for r in &rows {
+        for (wi, c) in w.iter_mut().zip(r) {
+            *wi = (*wi).max(c.chars().count());
+        }
+    }
+    let mut s = String::new();
+    for r in rows {
+        let line: Vec<String> = r.iter().zip(w).map(|(c, wi)| format!("{c:<wi$}")).collect();
+        s.push_str(line.join("  ").trim_end());
+        s.push('\n');
+    }
+    Some(s)
 }
 
 /// One remote command.
@@ -712,6 +747,8 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
     let mut node_flag = None;
     // S6m-R8: `system audit list`'s own options
     let (mut page_size, mut cursor) = (None, None);
+    // S4.2 c: `search`'s own options (with --page-size and --cursor)
+    let (mut tenant, mut namespace, mut bucket, mut prefix) = (None, None, None, None);
     let mut it = argv.iter();
     let mut words = Vec::new();
     while let Some(&a) = it.next() {
@@ -727,6 +764,10 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
             "--node" => &mut node_flag,
             "--page-size" => &mut page_size,
             "--cursor" => &mut cursor,
+            "--tenant" => &mut tenant,
+            "--namespace" => &mut namespace,
+            "--bucket" => &mut bucket,
+            "--prefix" => &mut prefix,
             _ if a.starts_with("--") => return Err(format!("unknown option {a}")),
             _ => {
                 words.push(a);
@@ -808,6 +849,28 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                 })
                 .transpose()?,
         },
+        (["search"], None) => {
+            let (Some(t), Some(n), Some(b)) = (tenant, namespace, bucket) else {
+                return Err("search needs --tenant, --namespace and --bucket".to_owned());
+            };
+            // the server owns every range (it refuses, never clamps); here only the page size's characters
+            let page_size = page_size
+                .map(|p| {
+                    p.parse::<u16>()
+                        .ok()
+                        .filter(|_| p.bytes().all(|c| c.is_ascii_digit()))
+                        .ok_or_else(|| format!("--page-size {p} is not a decimal"))
+                })
+                .transpose()?;
+            Command::Search(nv_stx_mgmt_api::search::SearchRequest {
+                tenant_id: t.to_owned(),
+                namespace_id: n.to_owned(),
+                bucket: b.to_owned(),
+                key_prefix: prefix.unwrap_or_default().to_owned(),
+                page_size,
+                cursor: cursor.map(str::to_owned),
+            })
+        }
         (["trust", "show"], None) => Command::TrustShow,
         (["config", "show"], None) => Command::ConfigShow,
         (["operations", "list"], None) => Command::OperationsList,
@@ -828,7 +891,8 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                 "the commands are `health show`, `capabilities show`, `readiness show`, `api get <path>`, \
                  `node footprint`, `node show|roles|services [<node_id>]`, `node ownership list [--node <node_id>]`, \
                  `node topology show [--node <node_id>]`, `node resource-policy get [--node <node_id>]`, \
-                 `system health show`, `system audit list [--page-size <n>] [--cursor <cursor>]`, `config show`, `trust show`, `operations list`, `operations show <op_id>`, \
+                 `system health show`, `system audit list [--page-size <n>] [--cursor <cursor>]`, `config show`, \
+                 `search --tenant <id> --namespace <id> --bucket <name> [--prefix <p>]`, `trust show`, `operations list`, `operations show <op_id>`, \
                  `plugins upload <file.nvx> [--resume <upload_id>]`, \
                  `plugins uploads show|delete <upload_id>` and `console bindings show <binding_id>`"
                     .to_owned(),
@@ -836,9 +900,21 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
         }
     };
     if (page_size.is_some() || cursor.is_some())
-        && !matches!(command, Command::SystemAuditList { .. })
+        && !matches!(
+            command,
+            Command::SystemAuditList { .. } | Command::Search(_)
+        )
     {
-        return Err("--page-size and --cursor belong to `system audit list` only".to_owned());
+        return Err(
+            "--page-size and --cursor belong to `system audit list` and `search` only".to_owned(),
+        );
+    }
+    if (tenant.is_some() || namespace.is_some() || bucket.is_some() || prefix.is_some())
+        && !matches!(command, Command::Search(_))
+    {
+        return Err(
+            "--tenant, --namespace, --bucket and --prefix belong to `search` only".to_owned(),
+        );
     }
     if node_flag.is_some()
         && !matches!(
@@ -1212,6 +1288,14 @@ pub(crate) fn run_with(
                 true,
             )
         }
+        // S4.2 c: the search body is the request's JSON
+        Command::Search(q) => {
+            payload = match serde_json::to_vec(q) {
+                Ok(b) => b,
+                Err(_) => return EXIT_INTERNAL,
+            };
+            (client.search_head(payload.len()), false)
+        }
         Command::UploadShow(id) => (client.session(id), false),
         Command::UploadDelete(id) => (client.delete(id), true),
         Command::Upload { file, resume } => {
@@ -1243,9 +1327,20 @@ pub(crate) fn run_with(
                     Command::NodeResourcePolicy(_) => resource_policy_table(&body),
                     Command::SystemAuditList { .. } => audit_table(&body),
                     Command::ConfigShow => config_table(&body),
+                    Command::Search(_) => search_table(&body),
                     _ => None,
                 })
                 .flatten();
+            // S4.2 c: as the audit list, the next page's cursor goes to stderr
+            if matches!(command, Command::Search(_))
+                && (200..300).contains(&status)
+                && let Some(c) =
+                    serde_json::from_slice::<nv_stx_mgmt_api::search::SearchPageView>(&body)
+                        .ok()
+                        .and_then(|v| v.next_cursor)
+            {
+                let _ = writeln!(err, "next cursor: {c}");
+            }
             // S6m-R8: the next page's cursor goes to stderr, so stdout stays the table or the body
             if matches!(command, Command::SystemAuditList { .. })
                 && (200..300).contains(&status)
