@@ -1656,10 +1656,10 @@ pub async fn change_binding_in<T: BindingChangeTxn>(
     let rows = txn.scan(start, end, 2).await?;
     let hk = PluginBindingKey::head(bucket).encode_in(scope)?;
     let head = match txn.get(&hk).await? {
-        Some(v) => Some(crate::authority::decode_record::<BindingSetHead>(&hk, &v)?.record),
+        Some(v) => Some(crate::authority::decode_record::<BindingSetHead>(&hk, &v)?),
         None => None,
     };
-    let (ck, current) = match (rows.as_slice(), head.as_ref()) {
+    let (ck, current, head) = match (rows.as_slice(), head) {
         ([], _) => return Ok(BindingChangeOutcome::BindingAbsent),
         // SEAM-03 INV-MD-38: R23, a binding under a bucket with no head row is malformed, never unbound
         (_, None) => {
@@ -1667,9 +1667,10 @@ pub async fn change_binding_in<T: BindingChangeTxn>(
                 MdCodecError::ValueMalformed("a binding under a bucket with no head row").into(),
             );
         }
-        ([(k, v)], Some(_)) => (
+        ([(k, v)], Some(h)) => (
             k.clone(),
             crate::authority::decode_record::<PluginBinding>(k, v)?.record,
+            h,
         ),
         // SEAM-03 INV-MD-38: this writer keeps one live row per binding; two are refused, never guessed between
         _ => {
@@ -1685,14 +1686,19 @@ pub async fn change_binding_in<T: BindingChangeTxn>(
         });
     };
     let set_generation = head
-        .map(|h| h.binding_set_generation)
-        .unwrap_or_default()
+        .record
+        .binding_set_generation
         .checked_add(1)
         .ok_or_else(|| {
             MdError::from(MdCodecError::ValueMalformed(
                 "binding_set_generation overflows",
             ))
         })?;
+    // SEAM-03 INV-MD-38: §3.5, a rewrite stamps the stored record_revision plus one
+    let head_revision = head
+        .revision
+        .checked_add(1)
+        .ok_or_else(|| MdError::from(MdCodecError::ValueMalformed("record_revision overflows")))?;
     let new_head = BindingSetHead {
         binding_set_generation: set_generation,
     };
@@ -1720,7 +1726,7 @@ pub async fn change_binding_in<T: BindingChangeTxn>(
         },
     ])?;
     let nv = crate::record_value::encode_owned(scope, &nk, &next)?;
-    let hv = crate::record_value::encode_owned(scope, &hk, &new_head)?;
+    let hv = crate::record_value::encode_owned_at(scope, &hk, &new_head, head_revision)?;
     txn.insert(nk, nv).await?;
     txn.delete(ck).await?;
     txn.put(hk, hv).await?;

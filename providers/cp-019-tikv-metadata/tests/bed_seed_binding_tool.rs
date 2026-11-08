@@ -368,6 +368,18 @@ fn head_generation(store: &Stored) -> u64 {
     decode::<BindingSetHead>(&k, &store[&k]).binding_set_generation
 }
 
+/// The head row's stored §3.5 `record_revision`.
+fn head_revision(store: &Stored) -> u64 {
+    let k = PluginBindingKey::head(bucket())
+        .encode_in(&scope())
+        .unwrap();
+    let (kh, _) = nv_stx_metadata::families::validate_key(&k).unwrap();
+    nv_stx_metadata::value::decode_value(&kh, &store[&k], &[])
+        .unwrap()
+        .header
+        .record_revision
+}
+
 /// `verb` with the common flags of a valid run (no `--release-digest`) and `extra`.
 fn verb_args(i: &Inputs, verb: &str, extra: &[(&str, &str)]) -> Vec<OsString> {
     let mut a = vec![OsString::from(verb)];
@@ -384,6 +396,7 @@ fn disable_and_enable_replace_the_binding_s_row_and_advance_the_head() {
     let id = report(&out)["binding"].as_str().unwrap().to_string();
     let created = rec.snapshot();
     let first = row_at(&created, &id, 1).unwrap();
+    assert_eq!(head_revision(&created), 1);
     let change = |verb: &str, extra: &[(&str, &str)]| {
         let b = [("--binding", id.as_str())];
         run_with(verb_args(&i, verb, &[&b[..], extra].concat()), &rec)
@@ -410,6 +423,8 @@ fn disable_and_enable_replace_the_binding_s_row_and_advance_the_head() {
     assert_eq!(b.release().unwrap(), first.release().unwrap());
     assert_eq!(b.installation_id, first.installation_id);
     assert_eq!(head_generation(&s), 2);
+    // §3.5: the rewritten head carries the stored record_revision plus one
+    assert_eq!(head_revision(&s), 2);
     // the same disable again: unchanged, nothing written
     let (code, out, err) = change("disable", &[("--disable-mode", "drain")]);
     assert_eq!(code, seed::EXIT_WRITTEN, "{err}");
@@ -431,6 +446,7 @@ fn disable_and_enable_replace_the_binding_s_row_and_advance_the_head() {
     assert_eq!(b.effective().unwrap(), EffectiveState::Active);
     assert!(b.subscription(1).unwrap().required);
     assert_eq!(head_generation(&s), 4);
+    assert_eq!(head_revision(&s), 4);
     assert_eq!(s.len(), created.len());
 }
 
