@@ -290,12 +290,26 @@ fn reserve(c: &Console, owner: &str, key: &str, body: &[u8]) -> Answer {
     };
     let now = now_ms();
     expire(p, &mut inner, now);
-    // SEAM-20 INV-ERR-14: a replay answers the original session; the same key on another body is refused
+    // SEAM-20 INV-ERR-14: a replay answers the original session; the same key on another body is refused. A session
+    // that settled failed, expired or aborted is replaced by a new reservation (SEAM-23 §3.17), so a re-run is retried
     if let Some(id) = inner.keys.get(&(owner.to_owned(), key.to_owned())).cloned() {
-        return match inner.sessions.get(&id) {
-            Some(u) if u.body_sha == body_sha => answer(201, &id, u),
-            _ => Answer::Problem(err::ERR_IDEMPOTENCY_KEY_REUSED, None),
-        };
+        match inner.sessions.get(&id) {
+            Some(u) if u.body_sha != body_sha => {
+                return Answer::Problem(err::ERR_IDEMPOTENCY_KEY_REUSED, None);
+            }
+            Some(u)
+                if !matches!(
+                    u.state,
+                    UploadState::Failed | UploadState::Expired | UploadState::Aborted
+                ) =>
+            {
+                return answer(201, &id, u);
+            }
+            _ => {
+                inner.sessions.remove(&id);
+                inner.keys.remove(&(owner.to_owned(), key.to_owned()));
+            }
+        }
     }
     let live: Vec<&Upload> = inner
         .sessions
@@ -601,9 +615,12 @@ fn cache(c: &Console, part: &Path, entry: CacheEntry) -> Result<CacheEntry, Uplo
         return Err(unavailable());
     };
     let dst = c.packages.cache.join(format!("{h}.nvx"));
-    let mut moved = false;
     let done = c.store.transact(|e: &Enrollment| {
-        if let Some(have) = e.cache.iter().find(|x| x.artifact == entry.artifact) {
+        // an entry is kept only with its file at its size; an entry whose file is gone takes these bytes and a new
+        // record (no cache entry without its file)
+        if let Some(have) = e.cache.iter().find(|x| x.artifact == entry.artifact)
+            && fs::metadata(&dst).is_ok_and(|m| m.is_file() && m.len() == have.size)
+        {
             return Ok::<_, StoreError>((Vec::new(), have.clone()));
         }
         // the bytes first, durable, then the entry: a crash between leaves a file with no entry, removed at start
@@ -614,22 +631,12 @@ fn cache(c: &Console, part: &Path, entry: CacheEntry) -> Result<CacheEntry, Uplo
         if synced.is_err() {
             return Err(StoreError::Unavailable);
         }
-        moved = true;
         Ok((vec![Rec::Cache(entry.clone())], entry.clone()))
     });
-    match done {
-        Ok(e) => {
-            let _ = fs::remove_file(part);
-            Ok(e)
-        }
-        Err(_) => {
-            if moved {
-                let _ = fs::remove_file(&dst);
-            }
-            let _ = fs::remove_file(part);
-            Err(unavailable())
-        }
-    }
+    // the cached file is never removed here: after an outcome-unknown the entry may be durable and needs its bytes;
+    // if it is not, the file has no entry and the next start removes it
+    let _ = fs::remove_file(part);
+    done.map_err(|_| unavailable())
 }
 
 fn complete(c: &Console, owner: &str, id: &str) -> Answer {
@@ -874,8 +881,9 @@ mod tests {
         assert_eq!(e.stream_sha256, hex(digest(&SHA256, &nvx).as_ref()));
         assert_eq!(e.precheck.signature_status, "not_required_development");
         assert_eq!((e.imported_at_unix_ms, e.last_used_at_unix_ms), (7, 7));
+        // steps 12-13 read the trust policy, which this console has none of: not evaluated, never a pass (M2)
         for s in &e.precheck.steps {
-            let want = if (5..=8).contains(&s.step) {
+            let want = if (5..=8).contains(&s.step) || s.step == 12 || s.step == 13 {
                 "not_evaluated"
             } else {
                 "pass"
@@ -890,5 +898,123 @@ mod tests {
         let f = precheck(7, &path, &upload(other), true).unwrap_err();
         assert_eq!(f.code, "DEP_UPLOAD_UNBOUND");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A served console (PDK role, as `init` makes it) whose package routes the tests call directly.
+    fn served(tag: &str) -> (std::path::PathBuf, Arc<Console>) {
+        let d = crate::store::tests::scratch(tag);
+        crate::init(
+            &d,
+            "root-admin",
+            b"correct horse battery staple",
+            nv_stx_auth::local::PasswordPolicy::FLOOR,
+        )
+        .unwrap();
+        let (c, _, _) = crate::prepare_serving(
+            &d,
+            "127.0.0.1:0".parse().unwrap(),
+            Some("localhost"),
+            nv_stx_auth::local::PasswordPolicy::FLOOR,
+        )
+        .unwrap();
+        (d, c)
+    }
+
+    fn session(a: Answer, want: u16) -> UploadSession {
+        match a {
+            Answer::Json(st, b) if st == want => serde_json::from_slice(&b).unwrap(),
+            Answer::Json(st, b) => panic!("{st}: {}", String::from_utf8_lossy(&b)),
+            Answer::Problem(code, _) => panic!("problem {code:?}"),
+            _ => panic!("no answer"),
+        }
+    }
+
+    /// Reserves under `key` (201), sends `bytes` in chunks and completes (202): the settled session.
+    fn upload_with(c: &Console, key: &str, r: &UploadReservation, bytes: &[u8]) -> UploadSession {
+        let s = session(
+            reserve(c, "pr_x", key, &serde_json::to_vec(r).unwrap()),
+            201,
+        );
+        let max = usize::try_from(MAX_CHUNK_BYTES).unwrap();
+        for (i, piece) in bytes.chunks(max).enumerate() {
+            let off = u64::try_from(i * max).unwrap();
+            let sha = hex(digest(&SHA256, piece).as_ref());
+            session(chunk(c, "pr_x", &s.upload_id, off, &sha, piece), 200);
+        }
+        session(complete(c, "pr_x", &s.upload_id), 202)
+    }
+
+    /// The XO's M1 of #1379 (SEAM-23 §3.17): a key whose session settled failed or aborted gets a new reservation, so a
+    /// re-run is retried rather than answered with the old outcome; a key whose session is verified still replays it.
+    #[test]
+    fn a_failed_or_aborted_upload_is_reserved_again_and_a_verified_one_replays() {
+        let (d, c) = served("pkg-retry");
+        let (nvx, r) = artifact();
+        let mut bad = nvx.clone();
+        let at = bad.windows(4).position(|w| w == b"\x7fELF").unwrap();
+        bad[at + 20] ^= 1;
+        let key = "ik_test_retry_0000000001";
+        let failed = upload_with(&c, key, &r, &bad);
+        assert_eq!(failed.state, UploadState::Failed);
+        assert_eq!(
+            failed.failure.as_ref().map(|f| f.code.as_str()),
+            Some("DEP_ARTIFACT_DIGEST_MISMATCH")
+        );
+        // the same key and body again: a new session, open, not the failed one
+        let again = upload_with(&c, key, &r, &nvx);
+        assert_ne!(again.upload_id, failed.upload_id);
+        assert_eq!(again.state, UploadState::Verified);
+        // a verified session replays (SEAM-20 INV-ERR-14)
+        let replay = session(
+            reserve(&c, "pr_x", key, &serde_json::to_vec(&r).unwrap()),
+            201,
+        );
+        assert_eq!(
+            (replay.upload_id.as_str(), replay.state),
+            (again.upload_id.as_str(), UploadState::Verified)
+        );
+        // aborted: reserved again under the same key
+        let k2 = "ik_test_retry_0000000002";
+        let s = session(
+            reserve(&c, "pr_x", k2, &serde_json::to_vec(&r).unwrap()),
+            201,
+        );
+        assert_eq!(
+            session(abort(&c, "pr_x", &s.upload_id), 200).state,
+            UploadState::Aborted
+        );
+        let s2 = session(
+            reserve(&c, "pr_x", k2, &serde_json::to_vec(&r).unwrap()),
+            201,
+        );
+        assert_ne!(s2.upload_id, s.upload_id);
+        assert_eq!(s2.state, UploadState::Open);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// The XO's M3 of #1379: no cache entry without its file. An entry whose file is gone (as after a store
+    /// outcome-unknown) is not trusted: the next upload of that digest restores the bytes and the entry.
+    #[test]
+    fn an_entry_whose_file_is_gone_takes_the_next_uploads_bytes() {
+        let (d, c) = served("pkg-repair");
+        let (nvx, r) = artifact();
+        assert_eq!(
+            upload_with(&c, "ik_test_repair_000000001", &r, &nvx).state,
+            UploadState::Verified
+        );
+        let file = c.packages.cache.join(format!(
+            "{}.nvx",
+            digest_hex(&r.expected_digest.to_string()).unwrap()
+        ));
+        assert_eq!(fs::read(&file).unwrap(), nvx);
+        fs::remove_file(&file).unwrap();
+        assert_eq!(
+            upload_with(&c, "ik_test_repair_000000002", &r, &nvx).state,
+            UploadState::Verified
+        );
+        assert_eq!(fs::read(&file).unwrap(), nvx, "the bytes are back");
+        let n = c.store.read(|e: &Enrollment| e.cache.len()).unwrap();
+        assert_eq!(n, 1, "one entry, never two for a digest");
+        let _ = fs::remove_dir_all(&d);
     }
 }
