@@ -41,4 +41,26 @@ anything. It writes `nv-stx-core_<version>_<arm64|amd64>.deb` (the `nv_stx_build
 members, a `control.tar` holding only `control`, root-owned sorted ustar) and `package-core.json`. It builds no core
 `.nvx` until SEAM-19 OD-DEP-34 is decided, and it never signs.
 
-Created by WP-M0-02; `core/` added by WP-D0-02.
+## verifier/: the verifier release's unit, account and directories (SEAM-19 §3.2, §3.4, §3.5, §3.9; WP-D3-17 task 0)
+
+The content the management-service release carries for `nv-stx-verifier`, for the helper to install, digest-checked,
+on a card that runs the verifier. The verifier never decides admission for the card it runs on (INV-DEP-45). No
+`.nvx` is assembled here.
+
+| File | Installed as | SEAM-19 |
+|---|---|---|
+| `systemd/nv-stx-verifier.service` | `/usr/local/lib/systemd/system/` | §3.5 role unit: `nvstx-verifier`, `nvstx-mgmt.slice`, no capability, no core dumps; budgets from the rendered `50-nv-stx-preset.conf` drop-in |
+| `sysusers.d/nv-stx-verifier.conf` | the release's sysusers fragment | §3.4: the `nvstx-verifier` signer account |
+| `tmpfiles.d/nv-stx-verifier.conf` | the release's tmpfiles fragment | §3.9: `/var/lib/nv-stx/verifier` (`root:root 0755`) with `journal/` and `signer/` (`nvstx-verifier 0700`), and `/run/nv-stx/supervisor/verifier` (`nvstx-verifier:nvstx-agent 0750`, §3.7) |
+
+**State today.**
+- `ExecStart` runs today's `serve` flags: `--dir` is `signer/`, which holds the development root. `--associations` is
+  `/var/lib/nv-stx/services/verifier/associations`, and the node and listen address come from
+  `/var/lib/nv-stx/services/verifier/serve.env` (`NVSTX_NODE`, `NVSTX_VERIFIER_LISTEN`). This is interim until the
+  verifier role has an effective config.
+- `serve` sends no READY=1, so the unit is `Type=simple`.
+- `serve` binds no supervisor socket yet. Its directory is created now, so the unit does not change when it does.
+- The keyless worker child runs under the signer's uid. That is a key-separation gap: a compromised worker shares the
+  signer's uid. The separate `nvstx-verifier-worker` account (SEAM-19 §3.4) comes with its own unit in the next slice.
+
+Created by WP-M0-02; `core/` added by WP-D0-02; `verifier/` added by WP-D3-17.

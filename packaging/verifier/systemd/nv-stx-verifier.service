@@ -1,0 +1,56 @@
+# Management-service release (artifact_kind management-service): /usr/local/lib/systemd/system/nv-stx-verifier.service
+# (SEAM-19 §3.2, §3.5; WP-D3-17 task 0). The helper installs it, digest-checked, on a card that runs the verifier;
+# INV-DEP-45: the verifier never decides admission for the card it runs on.
+# Each comment is on its own line because systemd reads "#" only at the start of a line. CPU, memory and TasksMax come
+# from the rendered 50-nv-stx-preset.conf drop-in, never from this file.
+# Interim (WP-D3-17 task 0 slice 1): the keyless worker child runs under the signer's uid, nvstx-verifier, as today; a
+# separate nvstx-verifier-worker unit is the next slice (SEAM-19 §3.4 row nvstx-verifier-worker, SEAM-13 §3.17).
+[Unit]
+Description=nv-stx admission verifier (nv-stx-verifier)
+# ordering only: no Requires=/BindsTo= between roles (INV-DEP-23)
+After=nv-stx-agent.service
+# a start that keeps failing stops after 10 starts in 300 s, never an endless restart loop
+StartLimitIntervalSec=300
+StartLimitBurst=10
+
+[Service]
+# serve sends no READY=1 yet, so the unit is up once the process is
+Type=simple
+User=nvstx-verifier
+Group=nvstx-verifier
+Slice=nvstx-mgmt.slice
+# NVSTX_NODE (this card's NodeId) and NVSTX_VERIFIER_LISTEN (the verifier.api address, IP[:PORT]); the helper writes it
+# at assignment. A missing file fails the start (the start limit bounds the retries); a missing variable expands empty
+# and serve exits 64 (usage), which stops at once.
+EnvironmentFile=/var/lib/nv-stx/services/verifier/serve.env
+ExecStart=/var/lib/nv-stx/roles/verifier/active/bin/nv-stx-verifier serve --dir /var/lib/nv-stx/verifier/signer --node ${NVSTX_NODE} --listen ${NVSTX_VERIFIER_LISTEN} --associations /var/lib/nv-stx/services/verifier/associations
+Restart=on-failure
+RestartSec=5s
+# usage, platform unsupported, config invalid: an explicit failure, never a restart loop
+RestartPreventExitStatus=64 69 78
+TimeoutStopSec=30s
+KillMode=mixed
+UMask=0077
+NoNewPrivileges=yes
+# empty: the verifier holds no capability; verifier.api (0x0040) is an unprivileged port
+CapabilityBoundingSet=
+ProtectSystem=strict
+# the signer's keys and the journal (§3.9), and the supervisor socket directory the agent connects to (§3.7)
+ReadWritePaths=/var/lib/nv-stx/verifier/journal /var/lib/nv-stx/verifier/signer /run/nv-stx/supervisor/verifier
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+# binding and plane are SEAM-12's (Binder, listener registry); the unit only allows the families
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+# no core dumps of a key-holding role (§3.5)
+LimitCORE=0
+# IPv4/IPv6 counters for the footprint windows (§3.23, INV-DEP-67)
+IPAccounting=yes
