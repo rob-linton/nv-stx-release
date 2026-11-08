@@ -107,10 +107,32 @@ fn a_card_pinned_to_the_anchor_accepts_each_leaf_it_signs_and_refuses_any_other(
     assert!(console_chain_reusable(
         l2.cert.as_ref(),
         a,
+        anchor.not_after,
         &sans,
         t2,
         86_400
     ));
+
+    // DENY (nv-stx7): an anchor within the margin of its end is not reusable, though the leaf still is valid: a leaf
+    // issued 15 days before the anchor ends is reusable for a 10-day margin, never for a 20-day one
+    let t_end = anchor.not_after - 15 * 86_400;
+    let late =
+        issue_console_tls_leaf(&s, "anchor", "leaf", &console, &sans, IssueTime(t_end)).unwrap();
+    assert!(late.not_after > anchor.not_after);
+    let reusable = |margin: u64| {
+        console_chain_reusable(
+            late.cert.as_ref(),
+            a,
+            anchor.not_after,
+            &sans,
+            t_end,
+            margin,
+        )
+    };
+    assert!(reusable(10 * 86_400));
+    assert!(reusable(15 * 86_400));
+    assert!(!reusable(15 * 86_400 + 1));
+    assert!(!reusable(20 * 86_400));
 
     // DENY: a leaf signed by another key, naming the same identity under an anchor with the same subject
     let rogue = issue_console_tls_anchor(&s, "rogue", &console, IssueTime(T)).unwrap();
@@ -136,6 +158,7 @@ fn a_card_pinned_to_the_anchor_accepts_each_leaf_it_signs_and_refuses_any_other(
     assert!(!console_chain_reusable(
         forged.cert.as_ref(),
         a,
+        anchor.not_after,
         &sans,
         T,
         0
@@ -158,10 +181,24 @@ fn a_card_pinned_to_the_anchor_accepts_each_leaf_it_signs_and_refuses_any_other(
     s.generate("anchor-2").unwrap();
     let anchor2 = issue_console_tls_anchor(&s, "anchor-2", &console, IssueTime(T)).unwrap();
     let a2 = anchor2.cert.as_ref();
-    assert!(!console_chain_reusable(l1.cert.as_ref(), a2, &sans, T, 0));
+    assert!(!console_chain_reusable(
+        l1.cert.as_ref(),
+        a2,
+        anchor2.not_after,
+        &sans,
+        T,
+        0
+    ));
     assert!(card(a2, &[l1.cert.as_ref(), a2], T).is_err());
     let l3 = issue_console_tls_leaf(&s, "anchor-2", "leaf", &console, &sans, IssueTime(T)).unwrap();
-    assert!(console_chain_reusable(l3.cert.as_ref(), a2, &sans, T, 0));
+    assert!(console_chain_reusable(
+        l3.cert.as_ref(),
+        a2,
+        anchor2.not_after,
+        &sans,
+        T,
+        0
+    ));
     assert_eq!(card(a2, &[l3.cert.as_ref(), a2], T), Ok(()));
 
     // DENY: an expired leaf, under the pinned anchor

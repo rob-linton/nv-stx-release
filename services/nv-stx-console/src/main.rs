@@ -22,7 +22,9 @@
 //!   ([`nv_stx_identity::cert::issue_console_tls_leaf`]) and kept in `console-tls-leaf.der`: served again at start
 //!   while valid for [`REUSE_MARGIN_S`] more and naming every SAN, and renewed in process under the same anchor once
 //!   less than [`RENEW_MARGIN_S`] is left ([`ConsoleLeaf`]), so the pin never changes on a renewal, a restart or a new
-//!   `--name`. A console that served the earlier self-signed leaf issues its anchor once on upgrade and logs that
+//!   `--name`. The anchor's notAfter, as its issuer returned it, is kept in `console-tls-anchor.meta` bound to the
+//!   anchor's hash; an anchor with less than a leaf lifetime left, or no such record, is replaced at start (a pin
+//!   change). A console that served the earlier self-signed leaf issues its anchor once on upgrade and logs that
 //!   pinned cards must register again.
 //! - `pin`: prints `ca_sha256 <hex>`, the SHA-256 of the anchor, which a card registers as `expected_trust.ca_sha256`.
 //!
@@ -74,6 +76,10 @@ pub(crate) const ANCHOR_KEY: &str = "console-tls-anchor";
 /// The anchor certificate (DER) `serve` writes for clients to pin: `pin` prints its SHA-256, and `serve` presents it
 /// after every leaf.
 pub(crate) const TLS_CERT_FILE: &str = "console-tls.der";
+/// The anchor's notAfter as its issuer returned it, bound to [`TLS_CERT_FILE`]: one line `<not_after_s> <sha256 hex of
+/// the anchor DER>` (nv-stx7's ruling: the number comes from the code that signed the certificate, never a parser). A
+/// line whose hash is not the stored anchor's is no record: `serve` then issues a new anchor.
+pub(crate) const ANCHOR_META_FILE: &str = "console-tls-anchor.meta";
 /// The served `console.api` leaf (DER), signed by the anchor over [`TLS_KEY`].
 pub(crate) const LEAF_CERT_FILE: &str = "console-tls-leaf.der";
 /// How long a stored leaf must still be valid for `serve` to present it again at start (one day).
@@ -248,6 +254,8 @@ struct LeafSpec {
     console_id: ConsoleId,
     sans: Vec<MgmtSan>,
     anchor: CertificateDer<'static>,
+    /// The anchor's notAfter, Unix seconds.
+    anchor_not_after: u64,
     leaf_file: PathBuf,
 }
 
@@ -274,7 +282,14 @@ impl LeafSpec {
         )
         .map_err(|_| tls_err("the leaf could not be issued"))?;
         let der = c.cert.as_ref().to_vec();
-        if !console_chain_reusable(&der, &self.anchor, &self.sans, now_s, 0) {
+        if !console_chain_reusable(
+            &der,
+            &self.anchor,
+            self.anchor_not_after,
+            &self.sans,
+            now_s,
+            0,
+        ) {
             return Err(tls_err("the new leaf does not verify to the anchor"));
         }
         let ck = self
@@ -313,9 +328,16 @@ impl ConsoleLeaf {
     /// [`REUSE_MARGIN_S`] more and is the leaf key's; otherwise issues one. Then renews it if it is already due.
     fn start(spec: LeafSpec, stored: Option<Vec<u8>>, now_s: u64) -> Result<Self, Failure> {
         let reused = stored.and_then(|der| {
-            console_chain_reusable(&der, &spec.anchor, &spec.sans, now_s, REUSE_MARGIN_S)
-                .then(|| spec.certified(&der).map(|ck| (der, ck)))
-                .flatten()
+            console_chain_reusable(
+                &der,
+                &spec.anchor,
+                spec.anchor_not_after,
+                &spec.sans,
+                now_s,
+                REUSE_MARGIN_S,
+            )
+            .then(|| spec.certified(&der).map(|ck| (der, ck)))
+            .flatten()
         });
         let current = match reused {
             Some(c) => c,
@@ -339,6 +361,7 @@ impl ConsoleLeaf {
             !console_chain_reusable(
                 &cur.0,
                 &self.spec.anchor,
+                self.spec.anchor_not_after,
                 &self.spec.sans,
                 now_s,
                 RENEW_MARGIN_S,
@@ -346,6 +369,16 @@ impl ConsoleLeaf {
         };
         if !due {
             return Ok(false);
+        }
+        // the anchor itself ends within the margin: a new leaf under it would not help, and only a restart issues a
+        // new anchor (a pin change; `serve` reuses an anchor only with a leaf lifetime left)
+        if now_s.saturating_add(RENEW_MARGIN_S) > self.spec.anchor_not_after {
+            return Err(Failure(
+                EX_CONFIG,
+                "the console.api TLS anchor ends within the renewal margin: restart serve to issue a new anchor \
+                 (cards register again with the new pin)"
+                    .into(),
+            ));
         }
         let next = self.spec.issue(now_s)?;
         *self.current.write().map_err(|_| poisoned())? = next;
@@ -361,6 +394,41 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), Failure> {
     std::fs::write(&tmp, bytes)
         .and_then(|()| std::fs::rename(&tmp, path))
         .map_err(|e| Failure(EX_IOERR, format!("certificate file: {}", e.kind())))
+}
+
+/// The stored anchor `serve` presents again, with its notAfter: [`TLS_CERT_FILE`] when it is a certificate over the anchor
+/// key's public key `anchor_spki` ([`is_anchor`]), [`ANCHOR_META_FILE`] names its hash, and it is valid for a whole leaf
+/// lifetime more at `now_s`. `None` otherwise: `serve` issues a new anchor (the pin changes).
+fn stored_anchor(
+    state_dir: &Path,
+    anchor_spki: &[u8],
+    now_s: u64,
+) -> Result<Option<(Vec<u8>, u64)>, Failure> {
+    let (Some(der), Some(meta)) = (
+        read_optional(&state_dir.join(TLS_CERT_FILE))?,
+        read_optional(&state_dir.join(ANCHOR_META_FILE))?,
+    ) else {
+        return Ok(None);
+    };
+    let not_after = std::str::from_utf8(&meta)
+        .ok()
+        .and_then(|m| {
+            let (n, h) = m.trim_end().split_once(' ')?;
+            (h == hex_sha256(&der)).then_some(n.parse::<u64>().ok()?)
+        })
+        .filter(|n| now_s.saturating_add(MGMT_LEAF_LIFETIME_S) <= *n);
+    Ok(not_after
+        .filter(|_| is_anchor(&der, anchor_spki))
+        .map(|n| (der, n)))
+}
+
+/// SHA-256 of `b`, 64 lowercase hex characters.
+fn hex_sha256(b: &[u8]) -> String {
+    aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, b)
+        .as_ref()
+        .iter()
+        .map(|x| format!("{x:02x}"))
+        .collect()
 }
 
 /// Whether `der` is a certificate over the anchor key's public key `anchor_spki`: the stored anchor `serve` presents
@@ -469,20 +537,25 @@ pub(crate) fn prepare_serving(
         Err(KeyStoreError::NotFound) => keys.generate(ANCHOR_KEY).map_err(|e| key_failure(&e))?,
         Err(e) => return Err(key_failure(&e)),
     };
-    let anchor_file = state_dir.join(TLS_CERT_FILE);
-    let anchor = match read_optional(&anchor_file)? {
-        Some(der) if is_anchor(&der, &anchor_spki) => der,
-        _ => {
+    let (anchor, anchor_not_after) = match stored_anchor(state_dir, &anchor_spki, now_s)? {
+        Some(a) => a,
+        None => {
             let a =
                 issue_console_tls_anchor(keys.as_ref(), ANCHOR_KEY, &console_id, IssueTime(now_s))
                     .map_err(|_| tls_err("the anchor could not be issued"))?;
-            write_atomic(&anchor_file, a.cert.as_ref())?;
+            // the certificate first, then the record naming its hash: a crash between them leaves no record of the
+            // new anchor, so the next start issues another rather than trust a stale date
+            write_atomic(&state_dir.join(TLS_CERT_FILE), a.cert.as_ref())?;
+            write_atomic(
+                &state_dir.join(ANCHOR_META_FILE),
+                format!("{} {}\n", a.not_after, hex_sha256(a.cert.as_ref())).as_bytes(),
+            )?;
             tracing::warn!(
                 f.not_after = a.not_after,
                 "console.api issued a new TLS anchor: cards pinned to an earlier certificate must register again \
                  with the new pin (nv-stx-console pin)"
             );
-            a.cert.as_ref().to_vec()
+            (a.cert.as_ref().to_vec(), a.not_after)
         }
     };
     let leaf_file = state_dir.join(LEAF_CERT_FILE);
@@ -494,6 +567,7 @@ pub(crate) fn prepare_serving(
             console_id,
             sans,
             anchor: anchor.into(),
+            anchor_not_after,
             leaf_file,
         },
         stored_leaf,
@@ -562,9 +636,10 @@ fn read_optional(path: &Path) -> Result<Option<Vec<u8>>, Failure> {
 /// console's TLS anchor `serve` wrote to `<state-dir>/console-tls.der`, as 64 lowercase hex characters. Leaf renewals
 /// and `--name` or `--listen` changes keep it (nv-stx3's SEAM-23 ruling of 8 November 2026).
 ///
-/// Also whether the next `serve` presents that anchor again: `false` when the file is not a certificate over the
-/// anchor key (an earlier console's self-signed leaf, or no anchor key yet), so `serve` would issue a new anchor and
-/// the pin would change (main warns on stderr).
+/// Also whether the next `serve` presents that anchor again ([`stored_anchor`]): `false` when the file is not a
+/// certificate over the anchor key (an earlier console's self-signed leaf, or no anchor key yet), has no record of its
+/// notAfter, or ends within a leaf lifetime, so `serve` would issue a new anchor and the pin would change (main warns
+/// on stderr).
 pub(crate) fn pin(state_dir: &Path) -> Result<(String, bool), Failure> {
     let der = std::fs::read(state_dir.join(TLS_CERT_FILE)).map_err(|e| match e.kind() {
         std::io::ErrorKind::NotFound => Failure(
@@ -575,15 +650,11 @@ pub(crate) fn pin(state_dir: &Path) -> Result<(String, bool), Failure> {
     })?;
     let keys = FileKeyStore::open(state_dir.join(KEYS_DIR)).map_err(|e| key_failure(&e))?;
     let reused = match keys.public_key_spki(ANCHOR_KEY) {
-        Ok(spki) => is_anchor(&der, &spki),
+        Ok(spki) => stored_anchor(state_dir, &spki, now_unix().0)?.is_some_and(|(a, _)| a == der),
         Err(KeyStoreError::NotFound) => false,
         Err(e) => return Err(key_failure(&e)),
     };
-    let d = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &der);
-    Ok((
-        d.as_ref().iter().map(|b| format!("{b:02x}")).collect(),
-        reused,
-    ))
+    Ok((hex_sha256(&der), reused))
 }
 
 fn serve(state_dir: &Path, listen: SocketAddr, name: Option<&str>) -> Result<(), Failure> {

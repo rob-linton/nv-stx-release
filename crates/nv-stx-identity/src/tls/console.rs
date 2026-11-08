@@ -278,24 +278,28 @@ pub fn console_channel_client_config(
 }
 
 /// Whether a console may serve its stored interim self-signed `console.api` leaf `der` again (nv-stx3's SEAM-23 ruling
-/// on #1131): [`console_chain_reusable`] with `der` as its own anchor.
+/// on #1131): [`console_chain_reusable`] with `der` as its own anchor, whose validity webpki checks as the leaf's.
 pub fn console_leaf_reusable(
     der: &[u8],
     sans: &[crate::cert::MgmtSan],
     now_s: u64,
     margin_s: u64,
 ) -> bool {
-    console_chain_reusable(der, der, sans, now_s, margin_s)
+    console_chain_reusable(der, der, u64::MAX, sans, now_s, margin_s)
 }
 
 /// Whether a console may serve its stored `console.api` leaf `leaf` under `anchor` again instead of issuing a new one
 /// (nv-stx3's SEAM-23 rulings on #1131 and of 8 November 2026). `true` only when the leaf verifies to `anchor` alone
 /// with the checks of [`ConsolePinVerifier`] (ECDSA P-256/P-384, serverAuth), is valid at `now_s` and still at
-/// `now_s + margin_s`, and is valid for every name in `sans`. Anything else, bytes that are no certificate included, is
-/// `false`, never an error: the caller then issues a new leaf. The caller still checks the leaf is its stored key's.
+/// `now_s + margin_s`, and is valid for every name in `sans`, and the anchor too is still valid at `now_s + margin_s`:
+/// `anchor_not_after_s` is its notAfter as its issuer returned it ([`crate::cert::ConsoleTlsCert::not_after`];
+/// nv-stx7's ruling), because webpki never checks a trust anchor's validity. Anything else, bytes that are no
+/// certificate included, is `false`, never an error: the caller then issues a new leaf. The caller still checks the
+/// leaf is its stored key's.
 pub fn console_chain_reusable(
     leaf: &[u8],
     anchor: &[u8],
+    anchor_not_after_s: u64,
     sans: &[crate::cert::MgmtSan],
     now_s: u64,
     margin_s: u64,
@@ -310,6 +314,9 @@ pub fn console_chain_reusable(
     let Some(later) = now_s.checked_add(margin_s) else {
         return false;
     };
+    if later > anchor_not_after_s {
+        return false;
+    }
     let valid_at = |s: u64| {
         leaf.verify_for_usage(
             CONSOLE_SIG_ALGS.all,
