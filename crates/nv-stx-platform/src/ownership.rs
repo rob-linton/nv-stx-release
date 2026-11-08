@@ -101,7 +101,7 @@ pub enum DelegatedRights {
 
 /// One delegation of a record's owner to another owner (§3.5); only `active` ones count. The §3.5 delegation states
 /// map onto it: `Active` is `active`, `Revoking` is a listed delegation with `active == false` (revoked by the owner,
-/// the delegate still draining), and `Revoked` is terminal: the delegation leaves the record when the delegate reports
+/// or its record left `Assigned`; the delegate still draining), and `Revoked` is terminal: the delegation leaves the record when the delegate reports
 /// its release ([`Registry::release_delegation`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Delegation {
@@ -420,7 +420,8 @@ impl Registry {
     }
 
     /// An administrator of the owner `by` requests the release or transfer of `(kind, resource)`: `Assigned` →
-    /// `Releasing`. Nothing new is granted while the record is `Releasing` (§3.5).
+    /// `Releasing`, and every active delegation goes `Revoking` with it, so each delegate drains and reports its fenced
+    /// release ([`Self::release_delegation`]). Nothing new is granted while the record is `Releasing` (§3.5).
     ///
     /// # Errors
     /// [`NvpError::NotDelegated`] with no record; [`NvpError::Disputed`] for a disputed record;
@@ -439,8 +440,17 @@ impl Registry {
             return Err(NvpError::Conflict);
         }
         r.state = OwnershipState::Releasing;
+        Self::leave_assigned(r);
         self.bump(kind, resource);
         Ok(())
+    }
+
+    /// A record leaving `Assigned` takes every active delegation to `Revoking` (§3.5 delegation diagram: "Active →
+    /// Revoking: owner revokes, expiry, record leaves Assigned"), so none counts again without a new grant.
+    fn leave_assigned(r: &mut ResourceOwnershipRecord) {
+        for d in &mut r.delegations {
+            d.active = false;
+        }
     }
 
     /// The owner `by` confirms its release once every delegation is `Revoked`: `Releasing` → `Unassigned`, with no
@@ -502,8 +512,10 @@ impl Registry {
     }
 
     /// Marks an `Assigned` record `Disputed` (§3.9 rows 4 and 5: a foreign controller task, or a change no tracked
-    /// owner explains). Its owner and delegations stay recorded, and the guard grants nothing on it until an
-    /// administrator resolves it. Disputing a disputed record changes nothing.
+    /// owner explains). Its owner stays recorded, every active delegation goes `Revoking` (the record leaves
+    /// `Assigned`), and the guard grants nothing on it until an administrator resolves it; a resolution revives no
+    /// delegation, so the owner grants again after the delegates' fenced releases. Disputing a disputed record changes
+    /// nothing.
     ///
     /// # Errors
     /// [`NvpError::NotDelegated`] with no record; [`NvpError::Conflict`] for any state but `Assigned` and `Disputed`.
@@ -515,7 +527,10 @@ impl Registry {
         let r = self.record_mut(kind, resource)?;
         match r.state {
             OwnershipState::Disputed => return Ok(()),
-            OwnershipState::Assigned => r.state = OwnershipState::Disputed,
+            OwnershipState::Assigned => {
+                r.state = OwnershipState::Disputed;
+                Self::leave_assigned(r);
+            }
             _ => return Err(NvpError::Conflict),
         }
         self.bump(kind, resource);

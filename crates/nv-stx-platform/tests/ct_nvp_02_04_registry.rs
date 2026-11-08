@@ -166,6 +166,14 @@ fn ct_nvp_02_random_sequences_keep_one_owner_and_increasing_generations() {
                         "delegation on an unassigned {n}: {ctx}"
                     );
                 }
+                // §3.5: a record that left Assigned holds no Active delegation
+                if r.state != OwnershipState::Assigned {
+                    assert!(
+                        r.delegations.iter().all(|d| !d.active),
+                        "an active delegation on a {:?} {n}: {ctx}",
+                        r.state
+                    );
+                }
                 let mut seen = std::collections::BTreeSet::new();
                 for d in &r.delegations {
                     assert!(
@@ -230,14 +238,18 @@ fn ct_nvp_03_deny_second_assignment_and_unreleased_transfer() {
     )
     .unwrap();
     reg.begin_release(DISK, &res, OwnerId::PLATFORM_OS).unwrap();
-    // the delegation is still Active
+    // leaving Assigned took the delegation to Revoking (§3.5), so there is nothing left to revoke
+    let d = reg.get(DISK, &res).unwrap().delegations[0];
+    assert_eq!((d.delegate, d.active), (OwnerId::NVSTX, false));
+    assert_eq!(
+        reg.revoke(DISK, &res, OwnerId::PLATFORM_OS, OwnerId::NVSTX),
+        Err(NvpError::NotDelegated)
+    );
+    // Revoking: the delegate has not released yet
     assert_eq!(
         reg.transfer(DISK, &res, OwnerId(3), TransferBasis::OldOwnerFenced),
         Err(NvpError::Conflict)
     );
-    reg.revoke(DISK, &res, OwnerId::PLATFORM_OS, OwnerId::NVSTX)
-        .unwrap();
-    // Revoking: the delegate has not released yet
     assert_eq!(
         reg.transfer(DISK, &res, OwnerId(3), TransferBasis::ReleaseConfirmed),
         Err(NvpError::Conflict)
@@ -281,8 +293,6 @@ fn ct_nvp_03_allow_transfer_after_release_or_fencing() {
     )
     .unwrap();
     reg.begin_release(DISK, &res, OwnerId::PLATFORM_OS).unwrap();
-    reg.revoke(DISK, &res, OwnerId::PLATFORM_OS, OwnerId::NVSTX)
-        .unwrap();
     reg.release_delegation(DISK, &res, OwnerId::NVSTX, true)
         .unwrap();
     let g = reg.get(DISK, &res).unwrap().generation;
@@ -315,7 +325,8 @@ fn ct_nvp_03_allow_transfer_after_release_or_fencing() {
 
 /// CT-NVP-04: an action without a delegation is refused; a proof goes stale when its delegation is revoked or its
 /// record disputed, and the guard grants nothing more until the record is back to `Assigned` with a covering
-/// delegation. ALLOW: the delegate acts while its delegation is active, and again after the dispute is resolved.
+/// delegation. ALLOW: the delegate acts while its delegation is active; after a dispute is resolved the owner acts at
+/// once, and the delegate only after its fenced release and a new grant.
 #[test]
 fn ct_nvp_04_no_delegation_no_action_and_stale_proofs() {
     let res = id("nvme1n1");
@@ -404,5 +415,25 @@ fn ct_nvp_04_no_delegation_no_action_and_stale_proofs() {
     );
     g.update(|r| r.resolve_dispute(DISK, &res, OwnerId::PLATFORM_OS, true))
         .unwrap();
+    // the owner acts again; the delegate's delegation went Revoking with the dispute and is not revived (§3.5)
+    g.check(&os, DISK, &res, ResourceAction::Use).unwrap();
+    assert_eq!(
+        g.check(&nv, DISK, &res, ResourceAction::Use),
+        Err(NvpError::NotDelegated),
+        "a resolution revives no delegation"
+    );
+    // ALLOW: after the delegate's fenced release, a new grant counts
+    g.update(|r| r.release_delegation(DISK, &res, OwnerId::NVSTX, true))
+        .unwrap();
+    g.update(|r| {
+        r.delegate(
+            DISK,
+            &res,
+            OwnerId::PLATFORM_OS,
+            OwnerId::NVSTX,
+            DelegatedRights::Use,
+        )
+    })
+    .unwrap();
     g.check(&nv, DISK, &res, ResourceAction::Use).unwrap();
 }
