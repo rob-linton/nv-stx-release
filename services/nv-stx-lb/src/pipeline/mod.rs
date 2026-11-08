@@ -1134,7 +1134,7 @@ impl<C: MonotonicClock> Pipeline<C> {
                         Some(SuccessOutcome::GetBucketLocation { region: &ep.region })
                     }
                     // GetBucketVersioning likewise, from the bucket record's state in the same read (S4.6 slice 2,
-                    // SEAM-03 PolicyStateAnswer field 7, which the decoder requires with every answered bucket)
+                    // PolicyStateAnswer field 7 of SEAM-03, which the decoder requires with every answered bucket)
                     S3OperationId::GetBucketVersioning => match decided.bucket_versioning {
                         Some(Versioning::Unversioned) => {
                             Some(SuccessOutcome::GetBucketVersioningUnversioned)
