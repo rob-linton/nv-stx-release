@@ -5,6 +5,8 @@
 //! [--token-file <path>] [--output table|json] <command>`
 //!
 //! - `console devices list`: `GET /v1/system/registered-devices`, the console's registry.
+//! - `console devices show <node_id>` (slice 3): `GET /v1/system/registered-devices/{node_id}`, one registered card; an
+//!   unknown card is the console's concealed 404, exit 5.
 //! - `console authorizations list [--user-code <code>]` (WP-D1-14 slice 2; SEAM-23 §3.4.3, §3.23):
 //!   `GET /v1/system/device-authorizations?state=pending`, the cards waiting for approval, or `?user_code=<code>`, the
 //!   one pending authorization a card displays.
@@ -12,7 +14,13 @@
 //!   (SEAM-23 §3.23): finds the one pending authorization under the user code, then
 //!   `POST /v1/system/device-authorizations/{dz}/approve` `{expected_fingerprint, delegated_actions, reason}`. The
 //!   console approves only when the fingerprint is the card's (§3.4.3), so a user code alone claims nothing
-//!   (INV-CON-04). No pending authorization under the code is exit 5 (`not_found`) with nothing sent; a refusal (a
+//!   (INV-CON-04). Without `--actions` the approval delegates the seam's default set for an enrolled card (§3.5.3, the
+//!   PDK role's default: `standard` groups 1-6 plus `dev`, never `transfer`) narrowed to what the card requested, since
+//!   the console takes only `delegated_actions ⊆ requested_actions`; the set sent is printed on stderr. A card that
+//!   requested none of them is refused locally (exit 2, nothing approved): name the actions with `--actions`. With
+//!   `--actions` exactly that list is sent. Every console is a PDK console until WP-D3-29 adds the production role,
+//!   whose default omits `dev`.
+//!   No pending authorization under the code is exit 5 (`not_found`) with nothing sent; a refusal (a
 //!   read-only administrator's `AUZ_DENIED`, a wrong fingerprint) exits by its problem; a lost answer to the approve
 //!   is 12 (`outcome_unknown`).
 //! - `--pin` (or a console profile's `pin`) is `sha256:` and 64 lowercase hex digits: the SHA-256 of the console's
@@ -48,6 +56,17 @@ use crate::remote::{
 const REGISTERED_DEVICES_PATH: &str = "/v1/system/registered-devices";
 /// The device authorizations (SEAM-23 §3.4.3).
 const DEVICE_AUTHORIZATIONS_PATH: &str = "/v1/system/device-authorizations";
+/// The seam's default delegation for an enrolled card (SEAM-23 §3.5.3, the PDK-role default column): `standard` (groups
+/// 1-6) plus `dev`, in code order; group 8 `transfer` is never in a default (OD-CON-14).
+const DEFAULT_ACTIONS: [&str; 7] = [
+    "observe",
+    "packages",
+    "installations",
+    "core_upgrade",
+    "node_config",
+    "service_ops",
+    "dev",
+];
 /// The approve `reason` when `--reason` is absent.
 const DEFAULT_REASON: &str = "approved with nv-stxctl";
 /// The `User-Agent`.
@@ -58,6 +77,8 @@ const USER_AGENT: &str = concat!("nv-stxctl/", env!("CARGO_PKG_VERSION"));
 pub(crate) enum ConsoleCommand {
     /// `console devices list`: `GET /v1/system/registered-devices`.
     DevicesList,
+    /// `console devices show <node_id>`: `GET /v1/system/registered-devices/{node_id}`.
+    DevicesShow(String),
     /// `console authorizations list [--user-code <code>]`.
     AuthorizationsList {
         /// The user code a card displays; `None` lists every pending authorization.
@@ -69,8 +90,8 @@ pub(crate) enum ConsoleCommand {
         user_code: String,
         /// The card's fingerprint in its canonical display form.
         fingerprint: String,
-        /// The delegated actions, in the order given.
-        actions: Vec<String>,
+        /// The delegated actions, in the order given; `None` for the seam's default set ([`DEFAULT_ACTIONS`]).
+        actions: Option<Vec<String>>,
         /// The approval's reason.
         reason: String,
     },
@@ -208,6 +229,11 @@ pub(crate) fn parse_argv_with(
     }
     let command = match words.as_slice() {
         ["console", "devices", "list"] => ConsoleCommand::DevicesList,
+        ["console", "devices", "show", id] => ConsoleCommand::DevicesShow(
+            nv_stx_types::id::NodeId::parse_text(id)
+                .map(|_| (*id).to_owned())
+                .map_err(|_| format!("{id} is not a node ID (nd_…)"))?,
+        ),
         ["console", "authorizations", "list"] => ConsoleCommand::AuthorizationsList {
             user_code: code_flag.map(user_code).transpose()?,
         },
@@ -224,13 +250,13 @@ pub(crate) fn parse_argv_with(
             ConsoleCommand::AuthorizationsApprove {
                 user_code: user_code(code)?,
                 fingerprint,
-                actions: actions_flag.map(actions).transpose()?.unwrap_or_default(),
+                actions: actions_flag.map(actions).transpose()?,
                 reason: reason.to_owned(),
             }
         }
         _ => {
             return Err(
-                "console authority serves `console devices list`, `console authorizations list \
+                "console authority serves `console devices list|show <node_id>`, `console authorizations list \
                  [--user-code <code>]` and `console authorizations approve <user_code> --fingerprint nvfp1:… \
                  [--actions <a,b>] [--reason <text>]`; node verbs need node authority"
                     .to_owned(),
@@ -340,20 +366,38 @@ fn failed(host: &str, f: &Failure, mutation: bool, err: &mut impl Write) -> u8 {
     transport_exit(f, mutation)
 }
 
-/// The `device_authorization_id` of the single pending authorization a `?user_code=` answer lists: `Ok(None)` for none,
-/// `Err` for a body that is not the list or lists more than one.
-fn single_pending(body: &[u8]) -> Result<Option<String>, ()> {
+/// The single pending authorization a `?user_code=` answer lists: its `device_authorization_id` and its
+/// `requested_actions`. `Ok(None)` for none, `Err` for a body that is not the list or lists more than one.
+fn single_pending(body: &[u8]) -> Result<Option<(String, Vec<String>)>, ()> {
     let v: serde_json::Value = serde_json::from_slice(body).map_err(|_| ())?;
     match v.get("items").and_then(|i| i.as_array()).map(Vec::as_slice) {
         Some([]) => Ok(None),
-        Some([one]) => one
-            .get("device_authorization_id")
-            .and_then(|d| d.as_str())
-            .filter(|d| DeviceAuthorizationId::parse_text(d).is_ok())
-            .map(|d| Some(d.to_owned()))
-            .ok_or(()),
+        Some([one]) => {
+            let dz = one
+                .get("device_authorization_id")
+                .and_then(|d| d.as_str())
+                .filter(|d| DeviceAuthorizationId::parse_text(d).is_ok())
+                .ok_or(())?;
+            let requested = one
+                .get("requested_actions")
+                .and_then(|r| r.as_array())
+                .ok_or(())?
+                .iter()
+                .map(|a| a.as_str().map(str::to_owned).ok_or(()))
+                .collect::<Result<Vec<_>, ()>>()?;
+            Ok(Some((dz.to_owned(), requested)))
+        }
         _ => Err(()),
     }
+}
+
+/// The default delegation for a card that requested `requested`: [`DEFAULT_ACTIONS`] it requested, in code order.
+fn default_actions(requested: &[String]) -> Vec<String> {
+    DEFAULT_ACTIONS
+        .iter()
+        .filter(|a| requested.iter().any(|r| r == *a))
+        .map(|a| (*a).to_owned())
+        .collect()
 }
 
 /// Runs `c`, the token file's owner checked by `owned`.
@@ -383,6 +427,7 @@ pub(crate) fn run(
     let get = |target: &str| get_request(target, &host, token.as_deref(), USER_AGENT);
     let (target, approve) = match &c.command {
         ConsoleCommand::DevicesList => (REGISTERED_DEVICES_PATH.to_owned(), None),
+        ConsoleCommand::DevicesShow(id) => (format!("{REGISTERED_DEVICES_PATH}/{id}"), None),
         ConsoleCommand::AuthorizationsList { user_code: None } => {
             (format!("{DEVICE_AUTHORIZATIONS_PATH}?state=pending"), None)
         }
@@ -396,11 +441,7 @@ pub(crate) fn run(
             reason,
         } => (
             format!("{DEVICE_AUTHORIZATIONS_PATH}?user_code={user_code}"),
-            Some(serde_json::json!({
-                "expected_fingerprint": fingerprint,
-                "delegated_actions": actions,
-                "reason": reason,
-            })),
+            Some((fingerprint, actions, reason)),
         ),
     };
     let Ok(req) = get(&target) else {
@@ -412,15 +453,15 @@ pub(crate) fn run(
         // a read: nothing changed whether or not it arrived
         Err(f) => return failed(&host, &f, false, err),
     };
-    let Some(approval) = approve else {
+    let Some((fingerprint, explicit, reason)) = approve else {
         return answer(c, &host, status, &body, out, err);
     };
     // approve: the lookup's refusal is the answer; a lookup that names no single pending authorization sends nothing
     if !(200..300).contains(&status) {
         return answer(c, &host, status, &body, out, err);
     }
-    let dz = match single_pending(&body) {
-        Ok(Some(dz)) => dz,
+    let (dz, requested) = match single_pending(&body) {
+        Ok(Some(found)) => found,
         Ok(None) => {
             let _ = writeln!(
                 err,
@@ -436,7 +477,30 @@ pub(crate) fn run(
             return EXIT_INTERNAL;
         }
     };
-    let payload = approval.to_string();
+    // the actions given, else the seam's default narrowed to the card's request (never an empty delegation by default)
+    let actions = match explicit {
+        Some(a) => a.clone(),
+        None => {
+            let d = default_actions(&requested);
+            if d.is_empty() {
+                let _ = writeln!(
+                    err,
+                    "nv-stxctl: the card requested none of the default actions ({}); name them with --actions; \
+                     nothing approved",
+                    DEFAULT_ACTIONS.join(",")
+                );
+                return EXIT_USAGE;
+            }
+            let _ = writeln!(err, "delegating the default actions: {}", d.join(","));
+            d
+        }
+    };
+    let payload = serde_json::json!({
+        "expected_fingerprint": fingerprint,
+        "delegated_actions": actions,
+        "reason": reason,
+    })
+    .to_string();
     let path = format!("{DEVICE_AUTHORIZATIONS_PATH}/{dz}/approve");
     let Some(head) = post_head(&path, &host, token.as_deref(), payload.len()) else {
         let _ = writeln!(err, "nv-stxctl: {host}: not a valid request");
