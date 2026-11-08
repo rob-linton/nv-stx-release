@@ -95,11 +95,15 @@ impl Issuer {
     ) -> Result<Self, OpenError> {
         let ca_spki = ensure(keys.as_ref(), DEVICE_CA_KEY, bound)?;
         let desired_state_spki = ensure(keys.as_ref(), DESIRED_STATE_KEY, bound)?;
-        // SEAM-23 INV-CON-48: the device-management CA and the desired-state key are separate roots
-        if ca_spki == desired_state_spki {
-            return Err(OpenError::Other(
-                "the device-management CA and desired-state keys are the same key".into(),
-            ));
+        // SEAM-23 INV-CON-48: the device-management CA and the desired-state key are separate roots (the one rule,
+        // `custody::first_shared_pair`, which `serve` also applies to all four console keys)
+        if let Some((a, b)) = crate::custody::first_shared_pair(&[
+            (DEVICE_CA_KEY, &ca_spki),
+            (DESIRED_STATE_KEY, &desired_state_spki),
+        ]) {
+            return Err(OpenError::Other(format!(
+                "the {a} and {b} keys are the same key"
+            )));
         }
         let ca_cert =
             issue_device_mgmt_ca(keys.as_ref(), DEVICE_CA_KEY, &console_id, IssueTime(now_s))

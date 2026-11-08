@@ -4,6 +4,7 @@
 //! nv-stx-console init  --state-dir <dir> --admin <login>     # the password is the first line of stdin
 //! nv-stx-console serve --state-dir <dir> --listen <addr:port> [--name <host>]
 //! nv-stx-console pin --state-dir <dir>                       # prints `ca_sha256 <hex>`, the pin a card registers
+//! nv-stx-console keys show --state-dir <dir>                 # the console keys' algorithm, SPKI hash and custody
 //! nv-stx-console --version
 //! ```
 //!
@@ -27,14 +28,21 @@
 //!   change). A console that served the earlier self-signed leaf issues its anchor once on upgrade and logs that
 //!   pinned cards must register again.
 //! - `pin`: prints `ca_sha256 <hex>`, the SHA-256 of the anchor, which a card registers as `expected_trust.ca_sha256`.
+//! - `keys show` (offline, as the console user; [`custody::show`]): one line per console key, `<name> <alg>
+//!   spki_sha256 <hex> custody ok`, `<name> absent` or `<name> custody refused: <why>`, then `distinct: yes`,
+//!   `distinct: no (<a> = <b>)` or `distinct: unknown (custody refused)`. Read-only through the key store's custody
+//!   checks; it creates no key and prints no private bytes or paths. Exit 78 on a refusal or a duplicate.
+//!   `serve` refuses to start (78) when any two of the four console keys are the same key (SEAM-23 INV-CON-48).
 //!
 //! `init` and `serve` log one `nvstx.log.v1` line per event to stderr ([`log_sink`]); stdout carries only results.
 //!
 //! Exit codes (sysexits): 0 done, 64 usage, 65 the password refused by policy, 70 internal, 73 the store exists,
-//! 74 I/O, 78 the store or key store is missing or damaged.
+//! 74 I/O, 78 the store or key store is missing or damaged, a key's custody is refused, or two console keys are the
+//! same key.
 #![forbid(unsafe_code)]
 
 mod api;
+mod custody;
 mod log_sink;
 mod store;
 
@@ -96,6 +104,7 @@ const RENEW_CHECK_S: u64 = 3_600;
 const USAGE: &str = "usage: nv-stx-console init --state-dir <dir> --admin <login>  (password on stdin)\n       \
                      nv-stx-console serve --state-dir <dir> --listen <addr:port> [--name <host>]\n       \
                      nv-stx-console pin --state-dir <dir>\n       \
+                     nv-stx-console keys show --state-dir <dir>\n       \
                      nv-stx-console --version";
 
 /// A parsed command line.
@@ -111,6 +120,9 @@ enum Command {
         name: Option<String>,
     },
     Pin {
+        state_dir: PathBuf,
+    },
+    KeysShow {
         state_dir: PathBuf,
     },
     Version,
@@ -146,6 +158,15 @@ fn parse(args: &[String]) -> Option<Command> {
             let f = flags(rest)?;
             (f.len() == 1).then_some(())?;
             Some(Command::Pin {
+                state_dir: PathBuf::from(get(&f, "--state-dir")?),
+            })
+        }
+        Some((c, rest)) if c == "keys" => {
+            let (sub, rest) = rest.split_first()?;
+            (sub == "show").then_some(())?;
+            let f = flags(rest)?;
+            (f.len() == 1).then_some(())?;
+            Some(Command::KeysShow {
                 state_dir: PathBuf::from(get(&f, "--state-dir")?),
             })
         }
@@ -541,6 +562,46 @@ pub(crate) fn prepare_serving(
         Err(KeyStoreError::NotFound) => keys.generate(ANCHOR_KEY).map_err(|e| key_failure(&e))?,
         Err(e) => return Err(key_failure(&e)),
     };
+    // WP-D0-09 PR 3a: the device-management CA certificate over its stored key. A missing key is created only while
+    // no registered device holds a credential chain; with one, serve refuses (exit 78) and never re-creates it
+    let bound = store
+        .read(|e| {
+            e.devices
+                .iter()
+                .any(|d| !d.credential_chain_der_hex.is_empty())
+        })
+        .map_err(|_| Failure(EX_SOFTWARE, "the console store's lock is poisoned".into()))?;
+    let issuer = api::issuer::Issuer::open(
+        Arc::clone(&keys),
+        store.identity().console_id,
+        now_s,
+        bound,
+    )
+    .map_err(|e| match e {
+        api::issuer::OpenError::Missing(key) => {
+            let dir = state_dir.join(KEYS_DIR);
+            tracing::error!(
+                f.key = key,
+                f.path = %dir.display(),
+                "console: a key is missing while registered devices hold credentials under it; refusing to serve \
+                 (re-creating it would break every bound card)"
+            );
+            Failure(
+                EX_CONFIG,
+                format!(
+                    "console key store: the {key} key is missing from {} while registered devices hold credentials \
+                     under it; refusing to serve (it is never re-created over bound devices)",
+                    dir.display()
+                ),
+            )
+        }
+        api::issuer::OpenError::Other(why) => {
+            tracing::error!(f.reason = %why, "console: the device-management issuer refused; refusing to serve");
+            Failure(EX_CONFIG, format!("console key store: {why}"))
+        }
+    })?;
+    // D329k-K1: every console key now exists; refuse an equal pair before any certificate is issued or written
+    custody::require_distinct(keys.as_ref())?;
     let (anchor, anchor_not_after) = match stored_anchor(state_dir, &anchor_spki, now_s)? {
         Some(a) => a,
         None => {
@@ -577,41 +638,6 @@ pub(crate) fn prepare_serving(
         stored_leaf,
         now_s,
     )?);
-    // WP-D0-09 PR 3a: the device-management CA certificate over its stored key. A missing key is created only while
-    // no registered device holds a credential chain; with one, serve refuses (exit 78) and never re-creates it
-    let bound = store
-        .read(|e| {
-            e.devices
-                .iter()
-                .any(|d| !d.credential_chain_der_hex.is_empty())
-        })
-        .map_err(|_| Failure(EX_SOFTWARE, "the console store's lock is poisoned".into()))?;
-    let issuer = api::issuer::Issuer::open(
-        Arc::clone(&keys),
-        store.identity().console_id,
-        now_s,
-        bound,
-    )
-    .map_err(|e| match e {
-        api::issuer::OpenError::Missing(key) => {
-            let dir = state_dir.join(KEYS_DIR);
-            tracing::error!(
-                f.key = key,
-                f.path = %dir.display(),
-                "console: a key is missing while registered devices hold credentials under it; refusing to serve \
-                 (re-creating it would break every bound card)"
-            );
-            Failure(
-                EX_CONFIG,
-                format!(
-                    "console key store: the {key} key is missing from {} while registered devices hold credentials \
-                     under it; refusing to serve (it is never re-created over bound devices)",
-                    dir.display()
-                ),
-            )
-        }
-        api::issuer::OpenError::Other(why) => Failure(EX_CONFIG, format!("console key store: {why}")),
-    })?;
     // S1.9 C1b-1 (SEAM-23 §3.8, owner ruling R-C4): ALPN h2 (the card channel) and http/1.1 (everything else), and an
     // OPTIONAL client certificate verified under the device-management CA's subject and key
     let clients = api::channel::client_verifier(issuer.ca_cert()).map_err(|why| tls_err(&why))?;
@@ -755,6 +781,11 @@ fn main() -> ExitCode {
                 );
             }
         }),
+        Command::KeysShow { state_dir } => {
+            let (report, verdict) = custody::show(&state_dir);
+            let _ = write!(stdout, "{report}");
+            verdict
+        }
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
