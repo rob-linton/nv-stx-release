@@ -449,6 +449,9 @@ pub(crate) struct ExecHost {
     /// object reads until then ([`ExecHost::replay_gate`]). The replay runs at every start, whatever
     /// `object_meta_one_sync` says now.
     replayed: Arc<std::sync::atomic::AtomicBool>,
+    /// WP-D2-02 slice 2: the `object.pre-publish` gate every whole PutObject runs at W5 ([`ExecHost::with_pre_publish`]).
+    /// `None` (every build and bed without `[dev_gate] pre_publish = true`): no pre-publish hook runs (INV-EXT-38).
+    pre_publish: Option<super::pre_publish::PrePublishGate>,
 }
 
 impl ExecHost {
@@ -521,6 +524,7 @@ impl ExecHost {
             bench: None,
             bench_watch,
             replayed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            pre_publish: None,
         }
     }
 
@@ -534,6 +538,23 @@ impl ExecHost {
             self.index = Some(index);
             tracing::info!("exec: the content_type index consumer runs");
         }
+        self
+    }
+
+    /// WP-D2-02 slice 2 (bed `dev-gate` builds only): `gate` answers `object.pre-publish` at W5 of every whole
+    /// PutObject, a required gate under the `deny` policy (SEAM-16 §3.10.4); `package` is the release digest its
+    /// `HELLO` must pin, named on each `ext.hook` span.
+    #[cfg(feature = "dev-gate")]
+    pub(crate) fn with_pre_publish(
+        mut self,
+        gate: Arc<dyn nv_stx_extension_api::dispatch::HookDispatcher>,
+        package: [u8; 32],
+    ) -> Self {
+        tracing::warn!(
+            "exec: object.pre-publish runs through the development gate (nv-stx-plugin dev --serve; local \
+             development, never isolation evidence)"
+        );
+        self.pre_publish = Some(super::pre_publish::PrePublishGate { gate, package });
         self
     }
 
@@ -2124,6 +2145,7 @@ impl SessionExec {
                     rt: self.host.rt.clone(),
                 }),
             early_windows,
+            pre_publish: self.host.pre_publish.clone(),
         };
         match route_put(args, io) {
             Ok(c) => {
@@ -2745,6 +2767,11 @@ impl SessionExec {
         ) else {
             return code(RpcStatus::ProtocolViolation, err::ERR_MALFORMED_MESSAGE);
         };
+        // WP-D2-02 slice 2 (SEAM-16 §3.10.4, fail closed): a bound object.pre-publish gate does not run at Complete
+        // yet, so an assembled object is refused rather than published unchecked
+        if self.host.pre_publish.is_some() {
+            return code(RpcStatus::Failed, err::ERR_FEATURE_PLANNED);
+        }
         // SEAM-02 INV-DM-24: kernel-issued and random; an entropy failure is an error, never a substitute
         let mut entropy = OsEntropy::new();
         // WP-D0-13 task 6: also the ID of the `gc.handoff` event a Complete over an existing object commits with

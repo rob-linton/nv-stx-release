@@ -247,6 +247,26 @@ impl LocalDevWorker {
         self.session.invoke(hook, context, input, deadline)
     }
 
+    /// Runs one `object.pre-publish` gate on `input` within `deadline` (WP-D2-02 slice 2). `Ok` is the worker's
+    /// answer, its proposal unchecked; an `Err` (a typed author error or a wrong-kind answer as `HookError`, a timeout
+    /// or a crash) is never a publish.
+    pub fn pre_publish(
+        &mut self,
+        hook: HookId,
+        input: proto::CandidateInput,
+        deadline: Duration,
+    ) -> Result<nv_stx_extension_api::dispatch::PrePublishOutcome, ExtError> {
+        let n = self.next_invocation;
+        self.next_invocation = n.saturating_add(1);
+        let context = proto::InvocationContext {
+            invocation_id: n.to_be_bytes().to_vec(),
+            hook: 0,
+            binding_set_generation: 0,
+            deadline_ms: 0,
+        };
+        self.session.pre_publish(hook, context, input, deadline)
+    }
+
     /// Delivers one `object.committed` event within `deadline`. `Ok` is the worker's `Ack`; an `Err` (a typed
     /// author error, a timeout or a crash) never changes the PUT the event describes (SEAM-16 INV-EXT-24).
     pub fn notify(
@@ -361,10 +381,10 @@ pub fn serve_dev_gate(
             }
         }
         let hook = HookId::from_code(method).ok_or(UNAVAILABLE)?;
-        let answered = if hook.name() == "object.committed" {
-            serve_committed(worker, hook, body)
-        } else {
-            serve_gate(worker, hook, body)
+        let answered = match hook.name() {
+            "object.committed" => serve_committed(worker, hook, body),
+            "object.pre-publish" => serve_pre_publish(worker, hook, body),
+            _ => serve_gate(worker, hook, body),
         };
         answered.map_err(|f| match f {
             Served::BadRequest => UNAVAILABLE,
@@ -453,6 +473,39 @@ fn serve_committed(
         Ok(()) => Ok(dev_gate::encode_committed_reply(Ok(()))),
         Err(ExtError::HookError) => Ok(dev_gate::encode_committed_reply(Err(
             "the observer answered an error",
+        ))),
+        Err(e) => Err(worker_failed(&e)),
+    }
+}
+
+/// One served `object.pre-publish` gate (family minor 2): the worker's proposal, DENY or INDETERMINATE as the reply's
+/// outcome, and its typed author error (or a wrong-kind answer) as `PREPUBLISH_ERROR`. A body that does not decode or
+/// text that is not UTF-8 is `EXT_PROVIDER_UNAVAILABLE`; a missed deadline or a dead worker is its typed status
+/// (`EXT_HOOK_TIMEOUT`, `EXT_WORKER_CRASHED`), as for a metadata gate. Never a publish on its own: the host rechecks.
+#[cfg(feature = "local-launch")]
+fn serve_pre_publish(
+    worker: &mut LocalDevWorker,
+    hook: HookId,
+    body: &[u8],
+) -> Result<Vec<u8>, Served> {
+    use nv_stx_extension_api::provider_channel::dev_gate;
+    let utf8 = |b: Vec<u8>| String::from_utf8(b).map_err(|_| Served::BadRequest);
+    let req = dev_gate::decode_candidate(body).map_err(|_| Served::BadRequest)?;
+    let mut user_metadata = BTreeMap::new();
+    for e in req.user_metadata {
+        user_metadata.insert(utf8(e.name)?, utf8(e.value)?);
+    }
+    let input = proto::CandidateInput {
+        bucket: utf8(req.bucket)?,
+        key: utf8(req.key)?,
+        size: req.size,
+        content_type: utf8(req.content_type)?,
+        user_metadata,
+    };
+    match worker.pre_publish(hook, input, SERVE_INVOKE_DEADLINE) {
+        Ok(answer) => Ok(dev_gate::encode_prepublish_reply(Ok(&answer))),
+        Err(ExtError::HookError) => Ok(dev_gate::encode_prepublish_reply(Err(
+            "the gate answered an author error or an answer of the wrong kind",
         ))),
         Err(e) => Err(worker_failed(&e)),
     }

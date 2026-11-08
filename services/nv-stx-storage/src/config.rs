@@ -116,6 +116,10 @@ struct DevGateValues {
     release_digest: String,
     /// The account `dev --serve` runs as.
     provider_uid: u32,
+    /// WP-D2-02 slice 2: also run `object.pre-publish` through the gate at W5, as a required gate (policy `deny`).
+    /// Absent or `false`: no pre-publish gate runs, as before.
+    #[serde(default)]
+    pre_publish: bool,
 }
 
 /// The key path of the development gate's table.
@@ -459,6 +463,9 @@ pub(crate) struct StorageConfig {
     /// Option (A)'s 1-sync form ([`OBJECT_META_ONE_SYNC_KEY`]); on by default (q76).
     #[cfg(feature = "bed-config-source")]
     pub(crate) object_meta_one_sync: bool,
+    /// WP-D2-02 slice 2: `[dev_gate] pre_publish = true`, the gate also answers `object.pre-publish` at W5.
+    #[cfg(feature = "dev-gate")]
+    pub(crate) dev_gate_pre_publish: bool,
     /// The effective-config generation.
     pub(crate) generation: u64,
 }
@@ -844,6 +851,8 @@ fn parse_inner(
         bench_ack_before_publish: v.bench_ack_before_publish,
         #[cfg(feature = "bed-config-source")]
         object_meta_one_sync: v.object_meta_one_sync,
+        #[cfg(feature = "dev-gate")]
+        dev_gate_pre_publish: v.dev_gate.as_ref().is_some_and(|g| g.pre_publish),
         generation: eff.generation,
     })
 }

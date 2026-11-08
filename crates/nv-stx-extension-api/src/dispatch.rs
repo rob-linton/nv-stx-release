@@ -2,16 +2,16 @@
 //!
 //! Implemented by `nv-stx-extension` (the zero-plugin host) and, on a bed only, by the development gate provider
 //! (`providers/dev-gate`); called by `nv-stx-object-io` (W1), nv-stx-storage and nv-stx-lb, which hold it as
-//! `Arc<dyn HookDispatcher>`. Staging: `plan()` and, since WP-D1-07 slice 2, `metadata_gate()`. The other four
-//! §3.20.2 methods (`open_stream`, `validate_candidate`, `pre_publish`, `verify_admission`) arrive with their types
-//! and the receipts.
+//! `Arc<dyn HookDispatcher>`. Staging: `plan()`, since WP-D1-07 slice 2 `metadata_gate()`, and since WP-D2-02
+//! slice 2 `pre_publish()` (without receipts). The other three §3.20.2 methods (`open_stream`, `validate_candidate`,
+//! `verify_admission`) arrive with their types and the receipts.
 
 use std::time::Duration;
 
 use nv_stx_types::context::RequestContext;
 
 use crate::errors::ExtError;
-use crate::hooks::{GateOutcome, HookId};
+use crate::hooks::{BoundedReason, GateOutcome, HookId};
 use crate::plan::{PlanOperation, PlanRef};
 
 /// The read-only request metadata a metadata gate sees: no body handle (INV-EXT-32).
@@ -21,6 +21,43 @@ pub struct MetadataView<'a> {
     pub content_type: &'a [u8],
     /// `x-amz-meta-*` (name without the prefix, value), ascending by name.
     pub user_metadata: &'a [(&'a [u8], &'a [u8])],
+}
+
+/// What an `object.pre-publish` gate sees of the exact candidate at W5 (SEAM-16 §3.9 0x0006): no body handle
+/// (INV-EXT-32), no receipts yet (WP-D2-03 adds them).
+#[derive(Clone, Copy, Debug)]
+pub struct CandidateView<'a> {
+    /// The bucket: its canonical ID text until the bucket name is carried to W5.
+    pub bucket: &'a [u8],
+    /// The object key.
+    pub key: &'a [u8],
+    /// The candidate's length in bytes.
+    pub size: u64,
+    /// The client's `Content-Type`; empty when none was sent.
+    pub content_type: &'a [u8],
+    /// `x-amz-meta-*` (name without the prefix, value), ascending by name.
+    pub user_metadata: &'a [(&'a [u8], &'a [u8])],
+}
+
+/// An `object.pre-publish` gate's answer. `Publish` carries the plugin's proposal exactly as it answered: a proposal,
+/// never a grant (SEAM-16 INV-EXT-26), which the caller rechecks and prefixes before anything is written.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PrePublishOutcome {
+    /// No veto: publish, adding these proposed custom metadata entries (author suffixes, in order; possibly none).
+    Publish {
+        /// `(name, value)` as proposed, unchecked.
+        metadata: Vec<(Vec<u8>, Vec<u8>)>,
+    },
+    /// Veto.
+    Deny {
+        /// The plugin's reason.
+        reason: BoundedReason,
+    },
+    /// The plugin cannot decide; a required gate fails closed on it (INV-EXT-18).
+    Indeterminate {
+        /// The plugin's reason.
+        reason: BoundedReason,
+    },
 }
 
 /// The extension host as the object engine sees it.
@@ -41,4 +78,18 @@ pub trait HookDispatcher: Send + Sync {
         input: MetadataView<'_>,
         deadline: Duration,
     ) -> Result<GateOutcome, ExtError>;
+
+    /// Runs the `object.pre-publish` gate `hook` on the exact candidate `input`, within `deadline` (WP-D2-02 slice 2,
+    /// §3.20.2 `pre_publish`, without receipts yet). The caller runs it at W5, on the request's own thread, before the
+    /// commit transaction opens (INV-EXT-17). `Deny` and `Indeterminate` are answers; every `Err` is a gate failure
+    /// the caller refuses the publication on, never a pass (INV-EXT-18): `HookError` is the plugin's typed author
+    /// error or an answer of the wrong kind, and a missing or failed provider is `ProviderMissing` or
+    /// `ProviderUnavailable` (INV-EXT-39).
+    fn pre_publish(
+        &self,
+        ctx: &RequestContext,
+        hook: HookId,
+        input: CandidateView<'_>,
+        deadline: Duration,
+    ) -> Result<PrePublishOutcome, ExtError>;
 }

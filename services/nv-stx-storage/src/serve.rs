@@ -579,6 +579,15 @@ async fn start_and_serve(
                         Arc::new(nv_stx_dev_gate::DevGate::new(g.clone())),
                         g.release_digest,
                     );
+                    // WP-D2-02 slice 2: object.pre-publish at W5 too, on its own session, when the bed asks for it
+                    let host = if cfg.dev_gate_pre_publish {
+                        host.with_pre_publish(
+                            Arc::new(nv_stx_dev_gate::DevGate::new(g.clone())),
+                            g.release_digest,
+                        )
+                    } else {
+                        host
+                    };
                     match crate::exec::committed_feed::GateDeliver::new(g.clone()) {
                         Some(d) => host.with_committed(Box::new(d)),
                         None => host,

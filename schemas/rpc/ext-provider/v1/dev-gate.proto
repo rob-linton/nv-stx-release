@@ -45,3 +45,24 @@ message CommittedReply {
   uint32 outcome = 1;
   string reason = 2;                          // at most 256 bytes
 }
+
+// Minor 2 (WP-D2-02 slice 2): method 0x0006 object.pre-publish, sent by storage at W5 on the exact candidate, before
+// the commit transaction opens (INV-EXT-17), and only on a bed whose `[dev_gate]` sets `pre_publish = true`. No body
+// handle (INV-EXT-32). DISPATCH body:
+message CandidateRequest {
+  bytes bucket = 1;                           // the bucket's canonical ID text
+  bytes key = 2;
+  uint64 size = 3;                            // the candidate's length in bytes
+  bytes content_type = 4;                     // empty = none sent
+  repeated MetadataEntry user_metadata = 5;   // ascending by name
+}
+
+// DISPATCH_RESULT body of object.pre-publish. outcome: 1 publish (with `metadata`, the worker's proposal as it
+// answered: the host rechecks and prefixes it before anything is written, INV-EXT-26), 2 deny, 3 indeterminate, 4
+// author error (each with `reason`); any other value fails closed at the host. A worker that missed its deadline or
+// crashed is a provider status (EXT_HOOK_TIMEOUT, EXT_WORKER_CRASHED), as for put.admit.
+message PrePublishReply {
+  uint32 outcome = 1;
+  string reason = 2;                          // at most 256 bytes
+  repeated MetadataEntry metadata = 3;        // outcome 1 only, in the worker's order
+}

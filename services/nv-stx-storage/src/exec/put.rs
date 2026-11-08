@@ -167,6 +167,8 @@ pub(crate) enum PutCheck {
     Audit,
     /// The lb cancelled the stream, or the session was lost.
     Cancelled,
+    /// `object.pre-publish` (W5) denied, failed or proposed what the recheck refuses.
+    PrePublish,
 }
 
 /// A refused PUT step: the response status and its SEAM-20 error. Only these two are rendered.
@@ -436,6 +438,9 @@ pub(crate) struct PutExec<'s, St: EncodedStore, E: IdEntropy> {
     /// Option (A) 1-sync: the held record, from the stream's end until it is written ([`Self::flush_deferred`]).
     #[cfg(feature = "bed-config-source")]
     deferred: Option<nv_stx_object_io::pipeline::put::DeferredRecord<'s, St>>,
+    /// WP-D2-02 slice 2: the bed's `object.pre-publish` gate, run at W5 on a whole PUT (never a part).
+    #[cfg(feature = "bed-config-source")]
+    pre_publish: Option<super::pre_publish::PrePublishGate>,
 }
 
 impl<St: EncodedStore, E: IdEntropy> core::fmt::Debug for PutExec<'_, St, E> {
@@ -593,13 +598,20 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
             entropy,
             outcome: Outcome::Pending,
             #[cfg(feature = "bed-config-source")]
-            #[cfg(feature = "bed-config-source")]
             object_meta: false,
             #[cfg(feature = "bed-config-source")]
             deferring: false,
             #[cfg(feature = "bed-config-source")]
             deferred: None,
+            #[cfg(feature = "bed-config-source")]
+            pre_publish: None,
         })
+    }
+
+    /// WP-D2-02 slice 2: runs `gate` as this PUT's `object.pre-publish` at W5 (SEAM-16 §3.9 0x0006).
+    #[cfg(feature = "bed-config-source")]
+    pub(crate) fn set_pre_publish(&mut self, gate: Option<super::pre_publish::PrePublishGate>) {
+        self.pre_publish = gate;
     }
 
     /// The `Accepted` body (D9-4 adds `windows` and `payload_bind`).
@@ -1246,6 +1258,19 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
         if validate_completed(&probe, kind, self.commit_id.as_bytes()).is_err() {
             let r = internal(PutCheck::Audit);
             return PutAnswer::Refused(self.abandon(r));
+        }
+        // WP-D2-02 slice 2, W5 (SEAM-16 §3.9 0x0006, INV-EXT-17): the exact candidate goes to the bed's pre-publish gate
+        // before the commit transaction opens. A required gate under the `deny` policy (§3.10.4): every answer but an
+        // accepted proposal abandons the PUT with nothing published, and the version stores the rechecked metadata.
+        #[cfg(feature = "bed-config-source")]
+        if let (None, Some(g)) = (&self.part, self.pre_publish.as_ref()) {
+            match super::pre_publish::run(g, &self.ctx, &self.req) {
+                Ok(md) => self.req.metadata = md,
+                Err((status, c)) => {
+                    let r = refusal(PutCheck::PrePublish, status, code(c), false);
+                    return PutAnswer::Refused(self.abandon(r));
+                }
+            }
         }
         // a whole PUT of more than one page's records is published in chunks, each with its own kernel-minted commit
         // and manifest (SEAM-02 INV-DM-32: object-io mints nothing)

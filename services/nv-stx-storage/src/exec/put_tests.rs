@@ -221,6 +221,8 @@ struct Seen {
     leases: Vec<[u8; 16]>,
     /// B4: the inline body publication received.
     inline: Option<Vec<u8>>,
+    /// WP-D2-02 slice 2: the metadata the version stores.
+    metadata: nv_stx_object_io::pipeline::engine::PutMetadata,
 }
 
 /// One marker read: the scope, bucket, key and generation it was made under, and the commit it asked about.
@@ -351,6 +353,7 @@ impl Publish for Pub {
                 .map(|r| *r.staging_lease_id.as_bytes())
                 .collect(),
             inline: req.inline.map(|b| b.bytes().to_vec()),
+            metadata: req.put.metadata.clone(),
         });
         let ok = |commit_id| PublishOutcome {
             generation: req.put.generation,
@@ -2043,6 +2046,7 @@ mod bed_rerun {
                     #[cfg(feature = "bed-config-source")]
                     bench: None,
                     early_windows: script.early,
+                    pre_publish: None,
                 },
                 script,
                 Seq(0xC1),
@@ -3217,4 +3221,209 @@ fn deny_pilot_part_upload_missing_or_commit_ambiguous() {
         io::IO_COMMIT_AMBIGUOUS,
     );
     assert_eq!(put.outcome(), Outcome::Publishing);
+}
+
+// =====================================================================================================================
+// WP-D2-02 slice 2: object.pre-publish at W5 on a real PUT (SEAM-16 §3.9 0x0006, §3.10.4 `deny` policy)
+// =====================================================================================================================
+
+#[cfg(feature = "bed-config-source")]
+mod pre_publish_w5 {
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use nv_stx_errors::ext;
+    use nv_stx_extension_api::dispatch::{
+        CandidateView, HookDispatcher, MetadataView, PrePublishOutcome,
+    };
+    use nv_stx_extension_api::errors::ExtError;
+    use nv_stx_extension_api::hooks::{BoundedReason, GateOutcome, HookId};
+    use nv_stx_extension_api::plan::{PlanOperation, PlanRef};
+    use nv_stx_types::context::RequestContext;
+
+    use super::*;
+    use crate::exec::pre_publish::PrePublishGate;
+
+    /// What the gate saw of one candidate: hook code, key, size, content type, request metadata.
+    type Candidate = (u16, Vec<u8>, u64, Vec<u8>, Vec<(Vec<u8>, Vec<u8>)>);
+
+    /// A pre-publish gate that answers with one result and records each candidate it was shown.
+    struct Gate(Result<PrePublishOutcome, ExtError>, Mutex<Vec<Candidate>>);
+
+    impl HookDispatcher for Gate {
+        fn plan(&self, _: &RequestContext, _: PlanOperation) -> Result<PlanRef, ExtError> {
+            Ok(PlanRef::Empty)
+        }
+        fn metadata_gate(
+            &self,
+            _: &RequestContext,
+            _: HookId,
+            _: MetadataView<'_>,
+            _: Duration,
+        ) -> Result<GateOutcome, ExtError> {
+            panic!("W5 never asks put.admit")
+        }
+        fn pre_publish(
+            &self,
+            _: &RequestContext,
+            hook: HookId,
+            c: CandidateView<'_>,
+            deadline: Duration,
+        ) -> Result<PrePublishOutcome, ExtError> {
+            assert_eq!(deadline, Duration::from_secs(2), "SEAM-16 §3.9's default");
+            self.1.lock().unwrap().push((
+                hook.code(),
+                c.key.to_vec(),
+                c.size,
+                c.content_type.to_vec(),
+                c.user_metadata
+                    .iter()
+                    .map(|(n, v)| (n.to_vec(), v.to_vec()))
+                    .collect(),
+            ));
+            self.0.clone()
+        }
+    }
+
+    /// One PUT of "abc" through `PutExec` with `answer` as its pre-publish gate: the answer, the publisher, the PUT and
+    /// what the gate saw.
+    fn put_through(
+        answer: Result<PrePublishOutcome, ExtError>,
+    ) -> (
+        PutAnswer,
+        Pub,
+        Fx,
+        Vec<Candidate>,
+        CommitId,
+        PutState,
+        Outcome,
+    ) {
+        let mut fx = Fx::std();
+        let store = MemStore::default();
+        let mut put = open(&mut fx, &store, 3);
+        let gate = Arc::new(Gate(answer, Mutex::new(Vec::new())));
+        put.set_pre_publish(Some(PrePublishGate {
+            gate: gate.clone(),
+            package: [0x5A; 32],
+        }));
+        send(&fx, &mut put, b"abc");
+        let publisher = Pub::new(Then::Commit);
+        let a = run(&fx, &mut put, &permit_abc(), &publisher);
+        if matches!(a, PutAnswer::Refused(_)) {
+            nothing_published(&put, &publisher);
+        }
+        let seen = gate.1.lock().unwrap().clone();
+        let (commit, state, outcome) = (put.commit_id(), put.state(), put.outcome());
+        (a, publisher, fx, seen, commit, state, outcome)
+    }
+
+    fn publish(p: &[(&str, &str)]) -> Result<PrePublishOutcome, ExtError> {
+        Ok(PrePublishOutcome::Publish {
+            metadata: p
+                .iter()
+                .map(|(n, v)| (n.as_bytes().to_vec(), v.as_bytes().to_vec()))
+                .collect(),
+        })
+    }
+
+    /// ALLOW: the gate is shown the exact candidate once, and the published version carries the request's metadata
+    /// plus the proposal under `x-nvstx-plugin-dev-`, in name order.
+    #[test]
+    fn an_allowing_gate_publishes_once_with_the_prefixed_proposal() {
+        let (a, publisher, _fx, seen, commit, state, _) =
+            put_through(publish(&[("schema-version", "3"), ("checked", "yes")]));
+        let c = completed(a);
+        assert_eq!(committed_put(&c).commit_id, commit.as_bytes().to_vec());
+        assert_eq!(state, PutState::Committed);
+        assert_eq!(seen.len(), 1, "one pre-publish call per PUT");
+        let (hook, key, size, _, request_md) = &seen[0];
+        assert_eq!(*hook, 0x0006);
+        assert!(!key.is_empty());
+        assert_eq!(*size, 3);
+        let published = publisher.seen.borrow();
+        assert_eq!(published.len(), 1);
+        let md = &published[0].metadata.user_metadata;
+        for (n, v) in request_md {
+            assert!(
+                md.contains(&(n.clone(), v.clone())),
+                "the request's own metadata is kept"
+            );
+        }
+        assert!(md.contains(&(b"x-nvstx-plugin-dev-schema-version".to_vec(), b"3".to_vec())));
+        assert!(md.contains(&(b"x-nvstx-plugin-dev-checked".to_vec(), b"yes".to_vec())));
+        assert_eq!(md.len(), request_md.len() + 2);
+        assert!(md.windows(2).all(|w| w[0].0 < w[1].0), "strictly ascending");
+    }
+
+    /// PRESERVE: an empty proposal publishes the request's metadata unchanged.
+    #[test]
+    fn an_empty_proposal_publishes_the_request_metadata_unchanged() {
+        let (a, publisher, _fx, seen, ..) = put_through(publish(&[]));
+        completed(a);
+        assert_eq!(publisher.seen.borrow()[0].metadata.user_metadata, seen[0].4);
+    }
+
+    /// DENY and every non-answer: the PUT is abandoned at W5 with nothing published, under SEAM-16 §6.1's code.
+    #[test]
+    fn every_answer_but_an_accepted_proposal_abandons_the_put_unpublished() {
+        let r = || BoundedReason::new("schema");
+        let cases = [
+            (
+                Ok(PrePublishOutcome::Deny { reason: r() }),
+                ext::EXT_HOOK_DENIED,
+            ),
+            (
+                Ok(PrePublishOutcome::Indeterminate { reason: r() }),
+                ext::EXT_HOOK_INDETERMINATE,
+            ),
+            (Err(ExtError::HookError), ext::EXT_HOOK_ERROR),
+            (Err(ExtError::HookTimeout), ext::EXT_HOOK_TIMEOUT),
+            (Err(ExtError::WorkerCrashed), ext::EXT_WORKER_CRASHED),
+            (Err(ExtError::ProviderMissing), ext::EXT_PROVIDER_MISSING),
+            (
+                Err(ExtError::ProviderUnavailable),
+                ext::EXT_PROVIDER_UNAVAILABLE,
+            ),
+            // out of bounds: the recheck refuses what the SDK would, and a proposal into another namespace
+            (
+                publish(&[("x-amz-acl", "public-read")]),
+                ext::EXT_HOOK_ERROR,
+            ),
+            (publish(&[("k", "a\r\nb")]), ext::EXT_HOOK_ERROR),
+            (publish(&[("k", " edge")]), ext::EXT_HOOK_ERROR),
+            (
+                publish(&[
+                    ("k", &"v".repeat(256)),
+                    ("l", &"v".repeat(256)),
+                    ("m", &"v".repeat(256)),
+                    ("n", &"v".repeat(256)),
+                    ("o", &"v".repeat(256)),
+                    ("p", &"v".repeat(256)),
+                    ("q", &"v".repeat(256)),
+                    ("r", &"v".repeat(200)),
+                ]),
+                ext::EXT_HOOK_ERROR,
+            ),
+        ];
+        for (answer, want) in cases {
+            let (a, publisher, _fx, seen, _, state, outcome) = put_through(answer.clone());
+            refused(a, PutCheck::PrePublish, RpcStatus::Failed, want);
+            assert_eq!(publisher.count(), 0, "{answer:?}");
+            assert_eq!((state, outcome), (PutState::Abandoned, Outcome::Resolved));
+            assert_eq!(seen.len(), 1, "{answer:?}");
+        }
+    }
+
+    /// PRESERVE: without a bound gate no pre-publish hook runs and the request's metadata publishes as sent.
+    #[test]
+    fn no_gate_runs_no_hook() {
+        let mut fx = Fx::std();
+        let store = MemStore::default();
+        let mut put = open(&mut fx, &store, 3);
+        put.set_pre_publish(None);
+        send(&fx, &mut put, b"abc");
+        let publisher = Pub::new(Then::Commit);
+        completed(run(&fx, &mut put, &permit_abc(), &publisher));
+        assert_eq!(publisher.count(), 1);
+    }
 }
