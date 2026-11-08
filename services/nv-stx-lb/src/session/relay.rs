@@ -28,13 +28,15 @@ pub(crate) const POOL_BYTES: usize = 4 * 1024 * 1024;
 pub(crate) const POOL_SLOTS: usize = POOL_BYTES / nv_stx_transport::local_ipc::relay::SLOT_SIZE;
 
 /// (operator q44 R-E, the slot-size knob; XO, 8 November 2026) The slot size this lb binds its pools with:
-/// `NVSTX_RELAY_SLOT_KIB` = 256 (the default) or 1024. Any other value is the default, logged once. Read once per
-/// process.
+/// `NVSTX_RELAY_SLOT_KIB` = 1024 (the default) or 256. Any other value is the default, logged once. Read once per
+/// process. 1 MiB is the read window, so storage reads a whole-object GET straight into the slots; it won the R-E ABAB
+/// (#1393: 64 MiB and 1 MiB GET c32, x86 and arm64, MinIO beside) over both 256 KiB and main.
 pub(crate) fn slot_size() -> usize {
-    use nv_stx_transport::local_ipc::relay::{SLOT_SIZE, SLOT_SIZES};
+    use nv_stx_transport::local_ipc::relay::SLOT_SIZES;
+    const DEFAULT: usize = 1024 * 1024;
     static SIZE: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
         let Some(v) = std::env::var_os("NVSTX_RELAY_SLOT_KIB") else {
-            return SLOT_SIZE;
+            return DEFAULT;
         };
         match v
             .to_str()
@@ -44,8 +46,8 @@ pub(crate) fn slot_size() -> usize {
         {
             Some(b) => b,
             None => {
-                tracing::warn!(value = ?v, "lb: NVSTX_RELAY_SLOT_KIB is not 256 or 1024; relay slots stay 256 KiB");
-                SLOT_SIZE
+                tracing::warn!(value = ?v, "lb: NVSTX_RELAY_SLOT_KIB is not 1024 or 256; relay slots stay 1 MiB");
+                DEFAULT
             }
         }
     });
