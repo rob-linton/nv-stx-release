@@ -11,7 +11,10 @@
 //! here creates one.
 //!
 //! Memory (SEAM-22 INV-KMS-31): ARR lives in a locked arena slot from the moment it is combined and is dropped before
-//! this returns. Each SEK generation lives, for its whole life in the process, in a slot of one locked, non-dumpable
+//! this returns: the slot is locked before the shares are combined, [`shamir::combine_verified`] accumulates the
+//! Lagrange sum inside it and checks each candidate against `arr_commitment` where it lies, and no ARR value is
+//! returned or moved (scan: `arr_is_reconstructed_only_in_its_locked_slot`). Outside the slot stay the officer shares
+//! (inputs, zeroized on drop) and one share's per-byte Lagrange products, in registers. Each SEK generation lives, for its whole life in the process, in a slot of one locked, non-dumpable
 //! arena of its own ([`SekKeys`]): genesis draws it there ([`SekKeys::generate`]), unseal unwraps the escrow straight
 //! into it, and [`SekSource`] lends it only to closures. No arena, no SEK: when the arena cannot be created or locked
 //! (`RLIMIT_MEMLOCK`, `ENOMEM`, a target without the arena) unseal and genesis refuse; nothing falls back to pageable
@@ -221,17 +224,15 @@ pub fn unseal_sek(m: &UnsealManifest, shares: &[Share]) -> Result<UnsealedSek, U
         recovery_generation: m.recovery_generation,
     };
     let check = |cand: &[u8; SECRET_LEN]| verify_commitment(cand, &arr_ctx, &m.arr_commitment);
-    // SEAM-22 INV-KMS-14: unseal needs k distinct officers' shares; fewer never reconstruct a verified ARR
-    let combined =
-        shamir::combine_verified(shares, m.threshold, check).map_err(UnsealError::Shares)?;
-    // SEAM-22 INV-KMS-31: ARR moves into the locked arena at once; the zeroizing candidate is dropped
+    // SEAM-22 INV-KMS-31: ARR's slot is locked before any ARR byte exists; refused, unseal reconstructs nothing
     let arena = SecretArena::new(ARENA_BYTES, SECRET_LEN).map_err(UnsealError::Arena)?;
     let mut arr_slot = arena.alloc().map_err(UnsealError::Arena)?;
-    arr_slot
-        .fill(|b| b.copy_from_slice(combined.secret.as_slice()))
-        .ok_or(UnsealError::Arena(ArenaError::Exhausted))?;
-    let rejected = combined.rejected.clone();
-    drop(combined);
+    // SEAM-22 INV-KMS-14: unseal needs k distinct officers' shares; fewer never reconstruct a verified ARR
+    // SEAM-22 INV-KMS-31: ARR is reconstructed and checked inside the locked slot, never in a stack value
+    let rejected = shamir::combine_verified(shares, m.threshold, &mut arr_slot, check)
+        .map_err(UnsealError::Shares)?;
+    #[cfg(test)]
+    arr_slot.expose(|b| shamir::combine_probe::fire("unseal_sek", "combined", b));
     // SEAM-22 INV-KMS-31: the SEK arena is locked before any SEK byte exists here; refused, unseal holds no SEK
     let sek_arena = SekKeys::arena_for(m.sek_escrows.len()).map_err(UnsealError::Arena)?;
     // SEAM-22 INV-KMS-41: ARR opens only EscrowContext material, here the SEK and the canary

@@ -28,8 +28,8 @@
 //!   unwrapped and its commitment verified. It reports the CT-KMS-14 clauses (k-1 cannot unseal; k can; a duplicate
 //!   does not count toward k; a corrupted share is attributed by its x) and a wrong-context unwrap failing. The
 //!   `arr_commitment` is not computed: its context bytes are not fixed yet (slice 1b). No share leaves the process.
-//!   The reconstructed candidate ARR lives in a zeroizing heap buffer (`shamir::combine_verified`); the slice 1b
-//!   unseal path must reconstruct into the arena.
+//!   The candidate ARR is reconstructed and checked inside a locked arena slot (`shamir::combine_verified`), as on
+//!   the slice 1b unseal path.
 //! - `wipe --state-dir D --verified-copy M --ausk-public P` and `restore --state-dir D --from M --ausk-public P`:
 //!   method §4 steps 6 and 7 for the escrow part (EX-M0-13 single-card rehearsal). `wipe` removes only this tool's
 //!   `unseal/` state, only after M verifies and matches the live manifest's SHA-256, and refuses a directory
@@ -912,13 +912,27 @@ fn unseal(sealed: &Sealed, shares: &[Share]) -> Result<Vec<u8>, ShamirError> {
             .map(|c| verify_commitment(c.as_slice(), &sealed.canary_ctx, &sealed.canary_commit))
             .unwrap_or(false)
     };
-    let combined = shamir::combine_verified(shares, sealed.k, check)?;
-    let sek = kwp_ctx_v1_unwrap(&combined.secret, &sealed.sek_ctx, &sealed.sek_wrapped)
-        .map_err(|_| ShamirError::CommitmentMismatch)?;
-    if !verify_commitment(sek.as_slice(), &sealed.sek_ctx, &sealed.sek_commit) {
+    // SEAM-22 INV-KMS-31: the candidate ARR is reconstructed and checked inside a locked slot (no arena, no unseal)
+    let arena =
+        SecretArena::new(rustix::param::page_size(), SECRET_LEN).map_err(|_| ShamirError::Slot)?;
+    let mut arr = arena.alloc().map_err(|_| ShamirError::Slot)?;
+    let rejected = shamir::combine_verified(shares, sealed.k, &mut arr, check)?;
+    let sek_ok = arr
+        .expose(|b| {
+            let arr: &[u8; SECRET_LEN] = b.try_into().ok()?;
+            let sek = kwp_ctx_v1_unwrap(arr, &sealed.sek_ctx, &sealed.sek_wrapped).ok()?;
+            Some(verify_commitment(
+                sek.as_slice(),
+                &sealed.sek_ctx,
+                &sealed.sek_commit,
+            ))
+        })
+        .flatten()
+        .unwrap_or(false);
+    if !sek_ok {
         return Err(ShamirError::CommitmentMismatch);
     }
-    Ok(combined.rejected)
+    Ok(rejected)
 }
 
 fn ceremony(k: u8, n: u8) -> Result<Vec<(&'static str, Clause)>, String> {
@@ -1003,10 +1017,20 @@ fn ceremony(k: u8, n: u8) -> Result<Vec<(&'static str, Clause)>, String> {
     // The SEK escrow cannot be opened under the canary's context (context binding, CT-KMS-05 property).
     out.push(("wrong_context_refused", {
         let check = |_: &[u8; SECRET_LEN]| true;
-        match shamir::combine_verified(&take(&first_k)?, k, check) {
-            Ok(c) => match kwp_ctx_v1_unwrap(&c.secret, &sealed.canary_ctx, &sealed.sek_wrapped) {
-                Err(_) => Clause::Pass,
-                Ok(_) => Clause::Fail("SEK escrow opened under the canary context".to_owned()),
+        let arena =
+            SecretArena::new(rustix::param::page_size(), SECRET_LEN).map_err(|e| e.to_string())?;
+        let mut arr = arena.alloc().map_err(|e| e.to_string())?;
+        match shamir::combine_verified(&take(&first_k)?, k, &mut arr, check) {
+            Ok(_) => match arr.expose(|b| {
+                <&[u8; SECRET_LEN]>::try_from(b)
+                    .ok()
+                    .map(|a| kwp_ctx_v1_unwrap(a, &sealed.canary_ctx, &sealed.sek_wrapped).is_ok())
+            }) {
+                Some(Some(false)) => Clause::Pass,
+                Some(Some(true)) => {
+                    Clause::Fail("SEK escrow opened under the canary context".to_owned())
+                }
+                _ => Clause::Fail("ARR slot unavailable".to_owned()),
             },
             Err(e) => Clause::Fail(format!("{e:?}")),
         }

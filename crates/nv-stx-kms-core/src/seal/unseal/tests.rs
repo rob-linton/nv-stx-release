@@ -9,7 +9,9 @@
 //!   exactly once, in its slot of the SEK arena; a planted heap copy is found (the scan's falsification).
 //! - ZEROIZE: after `SekKeys` drops, its slots read zero and the SEK is nowhere in this process.
 //! - HMAC-KEY NO-COPY: while the SEK, the canary or ARR keys its commitment HMAC (genesis and unseal), the HMAC adds
-//!   no copy of it; the SEK and the canary are only in their locked slots.
+//!   no copy of it; at unseal the SEK, the canary and ARR are only in their locked slots.
+//! - ARR IN-SLOT: while unseal reconstructs and checks ARR (2-of-3, honest and attribution paths) and right after the
+//!   reconstruction returns, ARR is in this process only in its locked slot.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -840,15 +842,15 @@ fn check_commit_call(label: &str, call: &[CommitSeen], strict: bool) {
 ///   zeroizing stack values): at every phase the secret is only where the caller holds it, and after genesis returns
 ///   none of the three is anywhere in this process;
 /// - unseal at the threshold, `verify_commitment` of the ARR candidate, the SEK (its slot of the SEK arena) and the
-///   canary (its locked slot beside ARR): SEK and canary are only in their slots at every phase; the HMAC adds no copy
-///   of ARR; after unseal returns ARR and the canary are gone and the SEK is only in its slot.
+///   canary (its locked slot beside ARR): ARR (its locked slot, where `combine_verified` reconstructed it), SEK and
+///   canary are only in their slots at every phase; after unseal returns ARR and the canary are gone and the SEK is
+///   only in its slot.
 ///
 /// aws-lc-rs 1.18.2 keeps the `HMAC_CTX` inline in the `hmac::Key`, and `HMAC_Init_ex` cleanses its stack key block
-/// before it returns, so the key bytes are never copied. Not asserted here, measured on 9 November 2026: the ARR
-/// candidate `verify_commitment` checks is the reconstruction's `Zeroizing` value on the thread stack, outside the
-/// locked arena, and the stack holds 3 to 4 more ARR copies already at `enter` (left by the reconstruction, not the
-/// HMAC); they were gone by the time `unseal_sek` returned. The `HMAC_CTX` (the SHA-256 states after `K ^ ipad` and
-/// `K ^ opad`, key-equivalent for this HMAC, not the key bytes) is outside the arena while it lives.
+/// before it returns, so the key bytes are never copied. The `HMAC_CTX` (the SHA-256 states after `K ^ ipad` and
+/// `K ^ opad`, key-equivalent for this HMAC, not the key bytes) is outside the arena while it lives. Before the
+/// reconstruction moved into the slot (XO HIGH, 9 November 2026) the ARR candidate was a `Zeroizing` value on the
+/// thread stack with 3 to 4 more stack copies at `enter`; `arr_is_reconstructed_only_in_its_locked_slot` covers that.
 #[test]
 fn commitment_hmac_keys_are_not_copied() {
     // ---- genesis: commitment(SEK), commitment(ARR) (arr_commitment), commitment(canary), in that order
@@ -917,12 +919,13 @@ fn commitment_hmac_keys_are_not_copied() {
             call.iter().all(|e| e.site == "verify_commitment"),
             "{call:?}"
         );
-        check_commit_call(
-            &format!("unseal verify_commitment({label})"),
-            call,
-            label != "ARR",
-        );
+        check_commit_call(&format!("unseal verify_commitment({label})"), call, true);
     }
+    assert!(
+        unseal_seen[0].at_map.starts_with("locked"),
+        "the ARR candidate is checked in its locked slot: {}",
+        unseal_seen[0].at_map
+    );
     assert_eq!(unseal_seen[3].at, sek_at, "the SEK is checked in its slot");
     assert!(
         unseal_seen[6].at_map.starts_with("locked"),
@@ -941,6 +944,169 @@ fn commitment_hmac_keys_are_not_copied() {
         );
     }
     drop((unsealed, g));
+}
+
+/// Installs a reconstruction probe (`shamir::combine_probe`) that scans this process for ARR (`arr_inv`, its
+/// complement) at every phase; returns the record (the probe's `at` is the slot's address).
+fn install_combine_probe(arr_inv: Vec<u8>) -> std::rc::Rc<std::cell::RefCell<Vec<CommitSeen>>> {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    let seen: Rc<RefCell<Vec<CommitSeen>>> = Rc::default();
+    let record = Rc::clone(&seen);
+    let previous = shamir::combine_probe::set(Some(Box::new(move |site, phase, at| {
+        let local = 0u8;
+        let stack_local = core::ptr::addr_of!(local) as usize;
+        let s = scan(&arr_inv, &[]);
+        record.borrow_mut().push(CommitSeen {
+            site,
+            phase,
+            at,
+            at_map: mapping_of(at, stack_local),
+            hits: s
+                .hits
+                .iter()
+                .map(|&h| (h, mapping_of(h, stack_local)))
+                .collect(),
+            scanned: s.scanned,
+        });
+    })));
+    assert!(
+        previous.is_none(),
+        "HARNESS: no reconstruction probe was installed"
+    );
+    seen
+}
+
+/// A copy of `s` (shares are not `Clone`); with `flip`, its last y byte is corrupted.
+fn share_copy(s: &Share, flip: bool) -> Share {
+    let mut b = s.encode();
+    if flip {
+        b[shamir::SHARE_LEN - 1] ^= 0x01;
+    }
+    Share::decode(&b[..]).unwrap()
+}
+
+/// ARR IN-SLOT (SEAM-22 INV-KMS-31; XO HIGH on #1479's follow-up): unseal reconstructs ARR inside its locked slot.
+/// A 2-of-3 genesis (so ARR is no share; its complement is read by the commitment probe at genesis from the fixture's
+/// own ARR), then unseal with the reconstruction probe: inside `combine_verified` once a candidate is complete in the
+/// slot (`candidate`, before the commitment check; `checked`, after it), after the attribution path reconstructs the
+/// first passing subset again (`final`), and in `unseal_sek` right after `combine_verified` returns (`combined`).
+///
+/// - honest k shares: every probe sees ARR exactly once, at the slot, in locked memory;
+/// - attribution (x = 1 corrupted, then 2 and 3): failing candidates leave ARR nowhere, passing ones and `final` and
+///   `combined` see it only at the slot; x = 1 is rejected;
+/// - after each unseal returns, ARR is nowhere in this process.
+///
+/// Falsified by hand on 9 November 2026 against the pre-fix reconstruction (6b21303c0's `combine` / `interpolate` /
+/// `Combined` by value, then a copy into the slot): on the honest path ARR was on the thread stack 5 times at
+/// `candidate`, 4 at `checked` and 5 at `combined` (the candidate plus stale copies of its moves), never in locked
+/// memory, and the strict ARR clause of `commitment_hmac_keys_are_not_copied` failed with 5 stack hits.
+#[test]
+fn arr_is_reconstructed_only_in_its_locked_slot() {
+    let (_, invs) = install_commit_probe();
+    let g = genesis_with(
+        "inslot",
+        ShamirParams::production(2, 3).expect("HARNESS: 2-of-3"),
+    );
+    drop(crate::hierarchy::commit_probe::set(None));
+    // genesis commits SEK, ARR, canary in that order
+    let arr_inv = invs.take()[1].clone();
+    for s in &g.shares {
+        let y_inv: Vec<u8> = s.encode()[1..].iter().map(|b| !b).collect();
+        assert_ne!(y_inv, arr_inv, "HARNESS: ARR is no share under 2-of-3");
+    }
+    assert!(
+        scan(&arr_inv, &[]).hits.is_empty(),
+        "HARNESS: ARR is nowhere before unseal"
+    );
+
+    let check_probe = |label: &str, e: &CommitSeen, slot: usize, arr_here: bool| {
+        assert!(
+            e.scanned > 1 << 20,
+            "HARNESS: {label}: scanned only {} bytes",
+            e.scanned
+        );
+        let want: Vec<usize> = if arr_here { vec![slot] } else { vec![] };
+        assert_eq!(
+            e.hits.iter().map(|(h, _)| *h).collect::<Vec<_>>(),
+            want,
+            "{label}: ARR outside its slot {slot:#x} [{}]: {:x?}",
+            e.at_map,
+            e.hits
+        );
+        assert_eq!(e.at, slot, "{label}: one slot throughout");
+        assert!(
+            e.at_map.starts_with("locked"),
+            "{label}: the slot is locked memory: {}",
+            e.at_map
+        );
+    };
+
+    // ---- honest: the first k distinct shares pass
+    let seen = install_combine_probe(arr_inv.clone());
+    let unsealed = unseal_sek(&g.manifest, &g.shares[..2]).unwrap();
+    drop(shamir::combine_probe::set(None));
+    let seen = seen.take();
+    let phases: Vec<_> = seen.iter().map(|e| (e.site, e.phase)).collect();
+    assert_eq!(
+        phases,
+        vec![
+            ("combine_verified", "candidate"),
+            ("combine_verified", "checked"),
+            ("unseal_sek", "combined"),
+        ],
+        "HARNESS: probe order"
+    );
+    let slot = seen[0].at;
+    for e in &seen {
+        check_probe(&format!("honest {}/{}", e.site, e.phase), e, slot, true);
+    }
+    assert!(unsealed.rejected.is_empty());
+    drop(unsealed);
+    assert!(
+        scan(&arr_inv, &[]).hits.is_empty(),
+        "ARR outlived the honest unseal"
+    );
+
+    // ---- attribution: x = 1 corrupted; {1', 2} fails, subsets {1',2} {1',3} fail, {2,3} passes
+    let shares = vec![
+        share_copy(&g.shares[0], true),
+        share_copy(&g.shares[1], false),
+        share_copy(&g.shares[2], false),
+    ];
+    let seen = install_combine_probe(arr_inv.clone());
+    let unsealed = unseal_sek(&g.manifest, &shares).unwrap();
+    drop(shamir::combine_probe::set(None));
+    let seen = seen.take();
+    let phases: Vec<_> = seen.iter().map(|e| (e.site, e.phase)).collect();
+    let attempt = [
+        ("combine_verified", "candidate"),
+        ("combine_verified", "checked"),
+    ];
+    let mut want = Vec::new();
+    for _ in 0..4 {
+        want.extend(attempt);
+    }
+    want.extend([("combine_verified", "final"), ("unseal_sek", "combined")]);
+    assert_eq!(phases, want, "HARNESS: probe order");
+    let slot = seen[0].at;
+    // attempts: first k (fails), {0,1} (fails), {0,2} (fails), {1,2} (passes: ARR)
+    for (i, e) in seen.iter().enumerate() {
+        let arr_here = i >= 6;
+        check_probe(
+            &format!("attribution #{i} {}/{}", e.site, e.phase),
+            e,
+            slot,
+            arr_here,
+        );
+    }
+    assert_eq!(unsealed.rejected, vec![1], "x = 1 is attributed");
+    drop(unsealed);
+    assert!(
+        scan(&arr_inv, &[]).hits.is_empty(),
+        "ARR outlived the attribution unseal"
+    );
+    drop(g);
 }
 
 /// The SekSource contract on `SekKeys`: a held generation is lent once, an unknown one is not lent.
