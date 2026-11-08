@@ -409,6 +409,33 @@ void test_decompress() {
   CHECK(fake_doca::live_contexts() == 0);
 }
 
+// A destination range larger than the device's max buffer (a pooled buffer): the buffer handed to DOCA is capped at
+// the task's observed max buffer, never above it, and expected_out (validated against max_task_bytes) still fits.
+void test_decompress_large_destination() {
+  nvstx_handle_t eng = open_engine(NVSTX_ENGINE_DOCA_COMPRESS, 8);
+  static uint8_t mem[(2u << 20) + 64];
+  std::memset(mem, 0, sizeof mem);
+  std::memcpy(mem, kLz4, sizeof kLz4);
+  const nvstx_handle_t r = reg(mem, sizeof mem);
+  const nvstx_range_t in{r, 0, sizeof kLz4}, out{r, 64, 2u << 20};
+  nvstx_handle_t task{};
+  nvstx_op_t op = dz_op(&in, &out, NVSTX_CODEC_LZ4, 13);
+  CHECK(T.submit(eng, &op, &task, nullptr) == NVSTX_OK);
+  std::vector<nvstx_completion_t> c = poll_all(eng);
+  CHECK(c.size() == 1 && c[0].status == NVSTX_OK && is_quiesced(c[0]) && c[0].bytes_out == 13);
+  CHECK(std::memcmp(mem + 64, kLz4Out, 13) == 0);
+  // Paired: a destination exactly the max buffer goes through uncapped.
+  const nvstx_range_t exact{r, 64, 1u << 20};
+  std::memset(mem + 64, 0, 64);
+  op = dz_op(&in, &exact, NVSTX_CODEC_LZ4, 13);
+  CHECK(T.submit(eng, &op, &task, nullptr) == NVSTX_OK);
+  c = poll_all(eng);
+  CHECK(c.size() == 1 && c[0].status == NVSTX_OK && c[0].bytes_out == 13 && std::memcmp(mem + 64, kLz4Out, 13) == 0);
+  CHECK(fake_doca::live_tasks() == 0 && fake_doca::live_buffers() == 0);
+  CHECK(T.region_deregister(r, nullptr) == NVSTX_OK);
+  CHECK(T.engine_close(eng, nullptr) == NVSTX_OK);
+}
+
 // A malformed input fails in the device: an error completion without fence proof, so no QUIESCED and the region
 // stays pinned (INV-FFI-08); paired with a good task on the same engine. Quarantines memory: runs in the late group.
 void test_decompress_error_completion() {
@@ -595,6 +622,7 @@ int main() {
     test_delayed_and_batched();
     test_drain_waits();
     test_decompress();
+    test_decompress_large_destination();
     // These quarantine memory on purpose (their regions are never freed), so they run last. What they keep is the
     // contract (INV-FFI-06/08/09: nothing the device may still use is freed), so LeakSanitizer ignores allocations
     // made inside them only; the cases above run with leak detection on, and the fake's counters check them too.
