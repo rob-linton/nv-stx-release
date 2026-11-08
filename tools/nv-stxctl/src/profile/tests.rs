@@ -681,3 +681,46 @@ fn profile_list_and_show_are_pinned_and_never_print_the_token() {
     }
     let _ = std::fs::remove_dir_all(d);
 }
+
+/// `--retry` through the full grammar `main` uses (WP-D1-14). ALLOW: the bare flag takes no separate value, so placed
+/// before the words it never swallows one, and every placement parses as `remote::parse_argv` does. DENY:
+/// `profile list --retry`, a repeated flag and the flag at console authority are usage errors.
+#[test]
+fn the_retry_flag_takes_no_value_in_the_profile_grammar() {
+    let empty = |_: &str| -> Option<OsString> { None };
+    let g = ["--endpoint", "https://h:1", "--ca-file", "/c"];
+    let upd = ["--file", "/p.json", "--if-match", "7"];
+    for argv in [
+        [&["--retry"][..], &g, &["trust", "update"], &upd].concat(),
+        [&g[..], &["--retry", "trust", "update"], &upd].concat(),
+        [&g[..], &["trust", "--retry", "update"], &upd].concat(),
+        [&g[..], &["trust", "update"], &upd, &["--retry"]].concat(),
+    ] {
+        let got = match parse(&argv, &empty) {
+            Ok(Invocation::Remote(r)) => r,
+            other => panic!("{argv:?}: {other:?}"),
+        };
+        assert_eq!(Ok(got.clone()), remote::parse_argv(&argv), "{argv:?}");
+        assert!(
+            matches!(got.command, Command::TrustUpdate { retry: true, .. }),
+            "{argv:?}: {got:?}"
+        );
+    }
+    assert!(parse(&["profile", "list", "--retry"], &empty).is_err());
+    let twice = [&g[..], &["--retry", "trust", "--retry", "update"], &upd].concat();
+    assert!(parse(&twice, &empty).is_err());
+    let pin = format!("sha256:{}", "ab".repeat(32));
+    let console = [
+        "--authority",
+        "console",
+        "--endpoint",
+        "https://h:1",
+        "--pin",
+        &pin,
+        "--retry",
+        "console",
+        "devices",
+        "list",
+    ];
+    assert!(parse(&console, &empty).is_err());
+}

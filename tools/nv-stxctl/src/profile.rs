@@ -377,6 +377,12 @@ pub(crate) fn parse(argv: &[&str], env: Env<'_>) -> Result<Invocation, String> {
         let slot = match a {
             "--profile" => &mut profile_flag,
             "--authority" => &mut authority_flag,
+            // WP-D1-14: `trust update`'s `--retry` is one token; the word after it is never its value
+            "--retry" => {
+                rest.push(a);
+                opts.push((a, None));
+                continue;
+            }
             _ => {
                 rest.push(a);
                 // every remote option takes a value: it stays with its option and is never read as a word

@@ -49,6 +49,14 @@
 //!   CLI generates from the OS CSPRNG ([`idem`]; a failed source exits 1 with nothing sent). Per SEAM-20 §3.26, every
 //!   failure after the request was built (a non-2xx answer, a lost answer at 12, no connection at 13) ends with one
 //!   stderr line naming the key and the replay command; a success prints nothing more, so stdout stays the body.
+//! - `trust update ... --retry` (WP-D1-14; a bare flag, only on `trust update`): per SEAM-20 §3.10 (management mutation
+//!   lost response) and §3.12 profile `cli.mutation`, at most 3 attempts, each on its own verified connection with the
+//!   SAME key and the SAME body (the file is read once). It retries a transport failure (sent or not), a problem whose
+//!   `retry.class` is `backoff` or `reconcile` or whose `effect` is `unknown`, and a 429 or 503 without a problem; it
+//!   never retries a 2xx, an `effect` of `committed` or `partial`, or any other answer ([`idem::retry_reason`]).
+//!   The pause before attempt n+1 is full jitter in [0, min(5 s, 200 ms × 2^(n-1))], raised to the problem's
+//!   `retry.after_ms` and capped at 30 s; one stderr line announces it. The last attempt prints and exits as without
+//!   `--retry`, and when the attempts ran out the key line ends with " after 3 attempts".
 
 mod idem;
 mod upload;
@@ -103,7 +111,7 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      config show\n          \
      search --tenant <tenant_id> --namespace <namespace_id> --bucket <name> [--prefix <p>] [--page-size <n>] [--cursor <cursor>]\n          \
      trust show\n          \
-     trust update --file <policy.json> --if-match <generation> [--idempotency-key <key>]   (generated when absent)\n          \
+     trust update --file <policy.json> --if-match <generation> [--idempotency-key <key>] [--retry]   (key generated when absent; --retry: up to 3 attempts, same key)\n          \
      trust reprovision --file <policy.json> [--over-unreadable <n>]   (local: sudo, agent.admin.local; no --endpoint)\n          \
      operations list\n          \
      operations show <op_id>\n          \
@@ -255,6 +263,8 @@ pub(crate) enum Command {
         if_match: u64,
         /// The caller's key, already validated; `None` sends one [`idem::generate`] makes (WP-D1-14).
         key: Option<String>,
+        /// `--retry` (WP-D1-14): replay a retryable failure under the same key, [`idem::CLI_MUTATION`]'s attempts.
+        retry: bool,
     },
     /// `operations list` (S6-R17): `GET /v1/operations`.
     OperationsList,
@@ -751,6 +761,8 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
     let mut output_flag = None;
     // S6-R26: `trust update`'s own options
     let (mut file, mut if_match, mut key) = (None, None, None);
+    // WP-D1-14: `trust update`'s `--retry`, a bare flag
+    let mut retry = false;
     let mut node_flag = None;
     // S6m-R8: `system audit list`'s own options
     let (mut page_size, mut cursor) = (None, None);
@@ -775,6 +787,14 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
             "--namespace" => &mut namespace,
             "--bucket" => &mut bucket,
             "--prefix" => &mut prefix,
+            // WP-D1-14: one token, no value; repeating it is a usage error
+            "--retry" => {
+                if retry {
+                    return Err("--retry given twice".to_owned());
+                }
+                retry = true;
+                continue;
+            }
             _ if a.starts_with("--") => return Err(format!("unknown option {a}")),
             _ => {
                 words.push(a);
@@ -794,6 +814,9 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
         return Err(
             "--file, --if-match and --idempotency-key belong to `trust update` only".to_owned(),
         );
+    }
+    if retry && !matches!(words.as_slice(), ["trust", "update"]) {
+        return Err("--retry belongs to `trust update` only".to_owned());
     }
     let command = match (words.as_slice(), resume) {
         (["trust", "update"], None) => {
@@ -821,6 +844,7 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                 file: PathBuf::from(file),
                 if_match,
                 key,
+                retry,
             }
         }
         (["health", "show"], None) => Command::HealthShow,
@@ -1289,6 +1313,7 @@ pub(crate) fn run_with(
             file,
             if_match,
             key,
+            retry,
         } => {
             payload = match std::fs::read(file) {
                 Ok(b) => b,
@@ -1305,6 +1330,18 @@ pub(crate) fn run_with(
                     return EXIT_INTERNAL;
                 }
             };
+            // WP-D1-14: `--retry` replays a retryable failure under this same key; without it, the one exchange below
+            if *retry {
+                return match client.trust_update_head(*if_match, &key, payload.len()) {
+                    Ok(req) => {
+                        trust_update_retrying(r, pin, &req, &payload, *if_match, &key, out, err)
+                    }
+                    Err(e) => {
+                        let _ = writeln!(err, "nv-stxctl: {}", request_error(e, &host));
+                        EXIT_USAGE
+                    }
+                };
+            }
             replay = Some(replay_line(&key, *if_match));
             (
                 client.trust_update_head(*if_match, &key, payload.len()),
@@ -1407,6 +1444,79 @@ pub(crate) fn replay_line(key: &str, if_match: u64) -> String {
         "idempotency key: {key} (replay: nv-stxctl ... trust update --file <same policy.json> --if-match {if_match} \
          --idempotency-key {key})"
     )
+}
+
+/// `trust update --retry` (WP-D1-14): the request `head` and `payload`, sent up to [`idem::CLI_MUTATION`]'s attempts,
+/// each on its own verified connection, every one with the same head (so the same `key`) and the same body.
+///
+/// Per SEAM-20 §3.10, a lost answer to a management mutation is replayed by the CLI with the same idempotency key,
+/// and the node's idempotency record resolves it. Before each retry one stderr line names the attempt, the pause, the
+/// reason and the key. The attempt that ends the loop prints and exits exactly as a run without `--retry` does; when
+/// the attempts ran out, its key line ends with " after 3 attempts".
+#[allow(clippy::too_many_arguments)]
+fn trust_update_retrying(
+    r: &Remote,
+    pin: MgmtPin,
+    head: &str,
+    payload: &[u8],
+    if_match: u64,
+    key: &str,
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> u8 {
+    let profile = idem::CLI_MUTATION;
+    let mut attempts = 1u32;
+    loop {
+        let outcome = exchange(r, pin, &[head.as_bytes(), payload]);
+        let again = idem::retry_reason(&outcome);
+        let exhausted = again.is_some() && attempts >= profile.max_attempts;
+        if let Some(again) = again.filter(|_| attempts < profile.max_attempts) {
+            let delay = idem::retry_delay(&profile, attempts, again.hint_ms, idem::draw());
+            let _ = writeln!(
+                err,
+                "attempt {}/{} in {} ms ({}), idempotency key {key}",
+                attempts.saturating_add(1),
+                profile.max_attempts,
+                delay.as_millis(),
+                again.why
+            );
+            retry_sleep(delay);
+            attempts = attempts.saturating_add(1);
+            continue;
+        }
+        let mut line = replay_line(key, if_match);
+        if exhausted {
+            line.push_str(&format!(" after {attempts} attempts"));
+        }
+        return match outcome {
+            Ok((status, body)) => {
+                print_identity(r, pin, err);
+                print_body(r, &body, out);
+                if (200..300).contains(&status) {
+                    0
+                } else {
+                    let _ = writeln!(err, "HTTP {status}");
+                    let _ = writeln!(err, "{line}");
+                    problem_exit(&body)
+                }
+            }
+            Err(f) => {
+                report_failure(r, &f, err);
+                // SEAM-20 INV-ERR-14: a lost answer to a mutation is never success, and names the key that replays it
+                let _ = writeln!(err, "{line}");
+                transport_exit(&f, true)
+            }
+        };
+    }
+}
+
+/// The pause before a retry; a test records it instead of sleeping (`tests::record_sleep`).
+fn retry_sleep(d: Duration) {
+    #[cfg(test)]
+    if tests::record_sleep(d) {
+        return;
+    }
+    std::thread::sleep(d);
 }
 
 #[cfg(test)]
