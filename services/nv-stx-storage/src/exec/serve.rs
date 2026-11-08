@@ -42,8 +42,8 @@ use nv_stx_object_io::pipeline::engine::{GetRequest, ReadRange, VersionSelector}
 use nv_stx_object_io::pipeline::export::StageSource;
 use nv_stx_object_io::pipeline::get::{GetEngine, PayloadCheck, WholeDigest};
 use nv_stx_object_io::pipeline::multipart::{
-    CompleteOutcome, CompleteRequest, ListedPart, UploadRequest, abort_upload, complete_upload,
-    create_upload,
+    CompleteCandidate, CompleteOutcome, CompleteRequest, ListedPart, UploadRequest, abort_upload,
+    complete_upload, complete_upload_gated, create_upload,
 };
 use nv_stx_object_io::pipeline::reclaim::version_root;
 use nv_stx_object_io::pipeline::reconcile::{CommitTarget, Resolution, reconcile_commit};
@@ -2767,11 +2767,6 @@ impl SessionExec {
         ) else {
             return code(RpcStatus::ProtocolViolation, err::ERR_MALFORMED_MESSAGE);
         };
-        // WP-D2-02 slice 2 (SEAM-16 §3.10.4, fail closed): a bound object.pre-publish gate does not run at Complete
-        // yet, so an assembled object is refused rather than published unchecked
-        if self.host.pre_publish.is_some() {
-            return code(RpcStatus::Failed, err::ERR_FEATURE_PLANNED);
-        }
         // SEAM-02 INV-DM-24: kernel-issued and random; an entropy failure is an error, never a substitute
         let mut entropy = OsEntropy::new();
         // WP-D0-13 task 6: also the ID of the `gc.handoff` event a Complete over an existing object commits with
@@ -2820,14 +2815,18 @@ impl SessionExec {
             placement_generation: a.placement,
             handoff_event_id,
             committed_event_id,
+            metadata: None,
+            gated: None,
         };
         // one transaction whose time grows with the part count (3.7 ms a part measured on b1, 7 November 2026): it runs
         // off the session thread, which keeps answering PING meanwhile, so the lb's liveness never ends the session
         // under a Complete that then commits (the client got 503 for a committed 6,600-part upload)
         let host = &self.host;
-        let done = serving(io, || {
-            host.rt
-                .block_on(complete_upload(host.meta.authority(), &req))
+        let done = serving(io, || match host.pre_publish.as_ref() {
+            None => host
+                .rt
+                .block_on(complete_upload(host.meta.authority(), &req)),
+            Some(g) => gated_complete(host, g, &req),
         });
         match done {
             Some(done) => {
@@ -2908,6 +2907,34 @@ pub(crate) fn serving<T: Send>(io: &mut dyn StreamIo, op: impl FnOnce() -> T + S
 /// are FAILED (23) carrying their code; `IO_INTEGRITY_FAILURE`, `IO_GENERATION_EXISTS` and `ERR_INTERNAL` are
 /// INTERNAL; `IO_COMMIT_AMBIGUOUS` (effect unknown) is OUTCOME_UNKNOWN; a store deadline or authority loss keeps its
 /// own status.
+/// WP-D2-02 (SEAM-16 §3.9 0x0006, §3.10.4 `deny` policy): a CompleteMultipartUpload with a bound `object.pre-publish`
+/// gate. object-io reads the assembly without locks and asks the gate before the commit transaction opens
+/// (INV-EXT-17); every answer but an accepted proposal refuses with nothing published, and the commit publishes only
+/// that candidate, with the rechecked metadata (SEAM-05 INV-IO-26).
+fn gated_complete(
+    host: &ExecHost,
+    g: &super::pre_publish::PrePublishGate,
+    req: &CompleteRequest<'_>,
+) -> Result<CompleteOutcome, NvStxError> {
+    // the upload keeps no requested headers yet, so the gate's proposal is the version's only metadata
+    let none = nv_stx_object_io::pipeline::engine::PutMetadata::default();
+    let gate = |c: &CompleteCandidate| {
+        super::pre_publish::run(
+            g,
+            req.ctx,
+            &super::pre_publish::Candidate {
+                bucket: req.bucket,
+                key: req.key,
+                len: c.len,
+                metadata: &none,
+            },
+        )
+        .map_err(|(_, code)| NvStxError::builder(code).build())
+    };
+    host.rt
+        .block_on(complete_upload_gated(host.meta.authority(), req, gate))
+}
+
 fn complete_answer(done: Result<CompleteOutcome, NvStxError>) -> proto::ResponseEnvelope {
     match done {
         Ok(o) => {

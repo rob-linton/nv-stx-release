@@ -27,6 +27,8 @@ use nv_stx_extension_api::hooks::HookId;
 use nv_stx_object_io::pipeline::engine::{PutMetadata, PutRequest};
 use nv_stx_rpc::status::RpcStatus;
 use nv_stx_types::context::RequestContext;
+use nv_stx_types::id::BucketId;
+use nv_stx_types::name::ObjectKey;
 
 /// SEAM-16 §3.9's default `object.pre-publish` deadline.
 pub(crate) const PRE_PUBLISH_DEADLINE: Duration = Duration::from_secs(2);
@@ -57,16 +59,37 @@ impl core::fmt::Debug for PrePublishGate {
     }
 }
 
-/// Runs `object.pre-publish` on the PutObject candidate `req` under `ctx`: `Ok` is the metadata the version stores
-/// (the request's own plus the accepted proposal), `Err` the refusal's status and registered code. The call is the
-/// Dispatch's `ext.hook` span (SEAM-18 §3.14), as `put.admit`'s is.
+/// The candidate a pre-publish gate is shown: a PutObject's, or a CompleteMultipartUpload's assembly (WP-D2-02).
+pub(crate) struct Candidate<'a> {
+    pub(crate) bucket: BucketId,
+    pub(crate) key: &'a ObjectKey,
+    pub(crate) len: u64,
+    /// The request's own metadata (a Complete's is empty: the upload keeps no requested headers yet).
+    pub(crate) metadata: &'a PutMetadata,
+}
+
+impl<'a> Candidate<'a> {
+    /// A PutObject's candidate.
+    pub(crate) fn put(req: &'a PutRequest) -> Self {
+        Self {
+            bucket: req.bucket,
+            key: &req.key,
+            len: req.len,
+            metadata: &req.metadata,
+        }
+    }
+}
+
+/// Runs `object.pre-publish` on `c` under `ctx`: `Ok` is the metadata the version stores (the request's own plus the
+/// accepted proposal), `Err` the refusal's status and registered code. The call is the Dispatch's `ext.hook` span
+/// (SEAM-18 §3.14), as `put.admit`'s is.
 pub(crate) fn run(
     g: &PrePublishGate,
     ctx: &RequestContext,
-    req: &PutRequest,
+    c: &Candidate<'_>,
 ) -> Result<PutMetadata, (RpcStatus, ErrorCode)> {
     let timer = super::spans::Timer::start();
-    let out = answer(&*g.gate, ctx, req);
+    let out = answer(&*g.gate, ctx, c);
     let outcome = match &out {
         Ok(_) => "publish",
         Err((_, c)) => nv_stx_errors::registry::lookup(*c).map_or("ERR_INTERNAL", |e| e.name()),
@@ -83,13 +106,13 @@ pub(crate) fn run(
 fn answer(
     gate: &dyn HookDispatcher,
     ctx: &RequestContext,
-    req: &PutRequest,
+    c: &Candidate<'_>,
 ) -> Result<PutMetadata, (RpcStatus, ErrorCode)> {
     let Some(hook) = HookId::from_name("object.pre-publish") else {
         return Err((RpcStatus::Internal, nv_stx_errors::err::ERR_INTERNAL));
     };
-    let bucket = req.bucket.to_text();
-    let md: Vec<(&[u8], &[u8])> = req
+    let bucket = c.bucket.to_text();
+    let md: Vec<(&[u8], &[u8])> = c
         .metadata
         .user_metadata
         .iter()
@@ -97,14 +120,14 @@ fn answer(
         .collect();
     let view = CandidateView {
         bucket: bucket.as_bytes(),
-        key: req.key.as_bytes(),
-        size: req.len,
-        content_type: &req.metadata.content_type,
+        key: c.key.as_bytes(),
+        size: c.len,
+        content_type: &c.metadata.content_type,
         user_metadata: &md,
     };
     decide(
         gate.pre_publish(ctx, hook, view, PRE_PUBLISH_DEADLINE),
-        &req.metadata,
+        c.metadata,
     )
 }
 

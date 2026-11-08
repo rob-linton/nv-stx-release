@@ -637,6 +637,22 @@ pub struct CompleteRequest<'a> {
     /// (WP-D1-07 task 5) The ID of the `object.committed` outbox event the Complete commits with
     /// ([`super::committed_event`]), kernel-minted by the caller; `None` writes none (a node with no consumer).
     pub committed_event_id: Option<OutboxEventId>,
+    /// (WP-D2-02) The metadata the assembled version stores: `None` stores none (the upload keeps no requested headers
+    /// yet); `Some` is a pre-publish gate's accepted, rechecked result.
+    pub metadata: Option<&'a PutMetadata>,
+    /// (WP-D2-02) The candidate a pre-publish gate allowed ([`complete_candidate`]): the commit publishes only that
+    /// candidate, and refuses with `IO_PUBLISH_CONFLICT` if its assembly differs (SEAM-05 INV-IO-26). `None`: no gate.
+    pub gated: Option<&'a CompleteCandidate>,
+}
+
+/// (WP-D2-02) What an `object.pre-publish` gate is shown for a CompleteMultipartUpload, read before the commit
+/// transaction opens (SEAM-16 INV-EXT-17): the assembled object's length and multipart ETag.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompleteCandidate {
+    /// The assembled object's length.
+    pub len: u64,
+    /// Its multipart ETag (`<md5 of the part MD5s>-<parts>`).
+    pub etag: Vec<u8>,
 }
 
 /// A committed CompleteMultipartUpload.
@@ -808,10 +824,12 @@ struct Assembly {
     etag: Vec<u8>,
 }
 
-/// C3-C5 inside the attempt's transaction.
+/// C3-C5 inside the attempt's transaction. `lock` reads the listed parts for update (the commit); the read-only
+/// candidate pass ([`complete_candidate`]) takes no lock.
 async fn assemble<T: GuardedTxn>(
     txn: &mut T,
     req: &CompleteRequest<'_>,
+    lock: bool,
 ) -> Result<Assembly, NvStxError> {
     let ctx = req.ctx;
     // C3: every listed part, read for update, so a concurrent re-upload of a listed part conflicts this commit
@@ -828,7 +846,7 @@ async fn assemble<T: GuardedTxn>(
         })
         .collect::<Result<Vec<_>, NvStxError>>()?;
     // one batched locking read for the whole list, not one round trip per part (Complete was linear in the parts)
-    let stored = txn.get_many::<MultipartPart>(&keys, true).await?;
+    let stored = txn.get_many::<MultipartPart>(&keys, lock).await?;
     // SEAM-03 INV-MD-19: one answer per key, never a short list read as absent parts (#975 review L4)
     if stored.len() != keys.len() {
         return Err(refuse(err::ERR_INTERNAL));
@@ -954,6 +972,72 @@ async fn assemble<T: GuardedTxn>(
     })
 }
 
+/// (WP-D2-02) The candidate a CompleteMultipartUpload would publish, read without locks in a transaction that is rolled
+/// back: the upload must be this key's and `Initiated`, and the listed parts must assemble (C3-C5). A pre-publish gate
+/// is asked about it after this returns and before [`complete_upload`] opens its commit (SEAM-16 INV-EXT-17), which
+/// then publishes only this candidate (`CompleteRequest::gated`).
+///
+/// # Errors
+/// [`complete_upload`]'s precheck, C1 upload and C3-C4 refusals, and any store error. Nothing is written.
+pub async fn complete_candidate<Md: MetadataAuthority>(
+    md: &Md,
+    req: &CompleteRequest<'_>,
+) -> Result<CompleteCandidate, NvStxError> {
+    complete_precheck(req)?;
+    let ctx = req.ctx;
+    // SEAM-03 INV-MD-02: the scope comes from the kernel-minted context only
+    let scope = MetadataScope::from_verified(ctx, ScopePurpose::ObjectIo)?;
+    let upload_key = MultipartUploadKey {
+        bucket: req.bucket,
+        upload: req.upload_id,
+    };
+    let mut txn = md
+        .begin(&scope, TxnOptions::publication(ctx.deadline()))
+        .await?;
+    let read = async {
+        initiated_upload(&mut txn, &upload_key, req.key, UploadRead::Snapshot).await?;
+        assemble(&mut txn, req, false).await
+    }
+    .await;
+    // read only: nothing to commit, whatever the outcome
+    let _ = txn.rollback().await;
+    let a = read?;
+    Ok(CompleteCandidate {
+        len: a.total,
+        etag: a.etag,
+    })
+}
+
+/// (WP-D2-02) A CompleteMultipartUpload through a required `object.pre-publish` gate (SEAM-16 §3.10.4 `deny` policy):
+/// the candidate is read ([`complete_candidate`]), `gate` is asked about it with no transaction open (SEAM-16
+/// INV-EXT-17), and only its `Ok` metadata is published, on that exact candidate (SEAM-05 INV-IO-26). A gate's `Err`
+/// is returned with nothing committed and the upload still `Initiated`.
+///
+/// # Errors
+/// [`complete_candidate`]'s, the gate's own, and [`complete_upload`]'s (`IO_PUBLISH_CONFLICT` when the assembly is no
+/// longer the candidate the gate allowed).
+pub async fn complete_upload_gated<Md, G>(
+    md: &Md,
+    req: &CompleteRequest<'_>,
+    gate: G,
+) -> Result<CompleteOutcome, NvStxError>
+where
+    Md: MetadataAuthority,
+    G: FnOnce(&CompleteCandidate) -> Result<PutMetadata, NvStxError>,
+{
+    let candidate = complete_candidate(md, req).await?;
+    let metadata = gate(&candidate)?;
+    complete_upload(
+        md,
+        &CompleteRequest {
+            metadata: Some(&metadata),
+            gated: Some(&candidate),
+            ..*req
+        },
+    )
+    .await
+}
+
 /// CompleteMultipartUpload: publishes the assembled object and marks the upload `Completed`, in one transaction (module
 /// doc, C1-C8).
 ///
@@ -1030,7 +1114,14 @@ pub async fn complete_upload<Md: MetadataAuthority>(
         if upload.record.pipeline_generation != bucket.pipeline_generation.get() {
             return Err(refuse(err::ERR_UNSUPPORTED));
         }
-        let a = assemble(txn, req).await?;
+        let a = assemble(txn, req, true).await?;
+        // SEAM-05 INV-IO-26: a gated Complete publishes only the candidate its gate allowed
+        if req
+            .gated
+            .is_some_and(|g| g.len != a.total || g.etag != a.etag)
+        {
+            return Err(refuse(io::IO_PUBLISH_CONFLICT));
+        }
         // C6: the root page, and above 509 parts the level-0 pages it names
         let (page_bytes, children, page_count) = assembly_pages(req, a.total, a.entries)?;
         let root = ManifestRootRef {
@@ -1059,8 +1150,9 @@ pub async fn complete_upload<Md: MetadataAuthority>(
             placement_generation: req.placement_generation,
             // R19: no whole-object digest of the assembled bytes exists (each record keeps its own CRC)
             payload_sha256: Vec::new(),
-            // pilot stand-in (module doc): the upload stores no requested headers yet, so the assembly has none
-            metadata: &no_metadata,
+            // pilot stand-in (module doc): the upload stores no requested headers yet, so the assembly has none unless a
+            // pre-publish gate annotated it (WP-D2-02)
+            metadata: req.metadata.unwrap_or(&no_metadata),
         };
         // the assembly writes no RecordDirectory entry: its records are the parts', written with them
         let set = version_rows(

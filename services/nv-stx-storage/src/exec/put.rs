@@ -1284,7 +1284,11 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
         // accepted proposal abandons the PUT with nothing published, and the version stores the rechecked metadata.
         #[cfg(feature = "bed-config-source")]
         if let (None, Some(g)) = (&self.part, self.pre_publish.as_ref()) {
-            match super::pre_publish::run(g, &self.ctx, &self.req) {
+            match super::pre_publish::run(
+                g,
+                &self.ctx,
+                &super::pre_publish::Candidate::put(&self.req),
+            ) {
                 Ok(md) => self.req.metadata = md,
                 Err((status, c)) => {
                     let r = refusal(PutCheck::PrePublish, status, code(c), false);

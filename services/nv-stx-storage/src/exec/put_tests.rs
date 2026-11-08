@@ -2006,6 +2006,18 @@ mod bed_rerun {
             meters: &PutMeters,
             live: Option<&nv_stx_object_io::pipeline::reclaim::LiveLeases>,
         ) -> (Result<px::Completed, PutFailure>, proto::EnvelopeScope) {
+            serve_gated(script, publisher, bucket, meters, live, None)
+        }
+
+        /// [`serve_metered`] with `pre_publish` as the PutArgs' `object.pre-publish` gate (WP-D2-02).
+        fn serve_gated(
+            script: &mut Script,
+            publisher: &Pub,
+            bucket: Option<BucketContext>,
+            meters: &PutMeters,
+            live: Option<&nv_stx_object_io::pipeline::reclaim::LiveLeases>,
+            pre_publish: Option<crate::exec::pre_publish::PrePublishGate>,
+        ) -> (Result<px::Completed, PutFailure>, proto::EnvelopeScope) {
             let stand_ins = bed_view::fixture();
             let reads = ExecReads::new(bed_view::store(BucketState::Active), &stand_ins);
             let mut sp = spec();
@@ -2046,7 +2058,7 @@ mod bed_rerun {
                     #[cfg(feature = "bed-config-source")]
                     bench: None,
                     early_windows: script.early,
-                    pre_publish: None,
+                    pre_publish,
                 },
                 script,
                 Seq(0xC1),
@@ -2145,6 +2157,127 @@ mod bed_rerun {
                     );
                 }
             }
+        }
+
+        /// A pre-publish gate double: one fixed answer for every candidate (WP-D2-02).
+        struct OneAnswer(
+            Result<
+                nv_stx_extension_api::dispatch::PrePublishOutcome,
+                nv_stx_extension_api::errors::ExtError,
+            >,
+        );
+
+        impl nv_stx_extension_api::dispatch::HookDispatcher for OneAnswer {
+            fn plan(
+                &self,
+                _: &nv_stx_types::context::RequestContext,
+                _: nv_stx_extension_api::plan::PlanOperation,
+            ) -> Result<nv_stx_extension_api::plan::PlanRef, nv_stx_extension_api::errors::ExtError>
+            {
+                Ok(nv_stx_extension_api::plan::PlanRef::Empty)
+            }
+            fn metadata_gate(
+                &self,
+                _: &nv_stx_types::context::RequestContext,
+                _: nv_stx_extension_api::hooks::HookId,
+                _: nv_stx_extension_api::dispatch::MetadataView<'_>,
+                _: std::time::Duration,
+            ) -> Result<
+                nv_stx_extension_api::hooks::GateOutcome,
+                nv_stx_extension_api::errors::ExtError,
+            > {
+                panic!("route_put asks put.admit through the host, never this gate")
+            }
+            fn pre_publish(
+                &self,
+                _: &nv_stx_types::context::RequestContext,
+                _: nv_stx_extension_api::hooks::HookId,
+                _: nv_stx_extension_api::dispatch::CandidateView<'_>,
+                _: std::time::Duration,
+            ) -> Result<
+                nv_stx_extension_api::dispatch::PrePublishOutcome,
+                nv_stx_extension_api::errors::ExtError,
+            > {
+                self.0.clone()
+            }
+        }
+
+        fn gate(
+            answer: Result<
+                nv_stx_extension_api::dispatch::PrePublishOutcome,
+                nv_stx_extension_api::errors::ExtError,
+            >,
+        ) -> Option<crate::exec::pre_publish::PrePublishGate> {
+            Some(crate::exec::pre_publish::PrePublishGate {
+                gate: std::sync::Arc::new(OneAnswer(answer)),
+                package: [0x5A; 32],
+            })
+        }
+
+        /// WP-D2-02 (#1592's MED: the wiring): a PUT served through `route_put` with the gate in its `PutArgs`, as the
+        /// exec server builds them from `ExecHost::with_pre_publish`. DENY: refused with `EXT_HOOK_DENIED` and nothing
+        /// published; a lost worker likewise (`EXT_WORKER_CRASHED`). ALLOW: published once, with the prefixed proposal.
+        #[test]
+        fn route_put_runs_a_bound_pre_publish_gate() {
+            use nv_stx_extension_api::dispatch::PrePublishOutcome;
+            use nv_stx_extension_api::errors::ExtError;
+            for (answer, want) in [
+                (
+                    Ok(PrePublishOutcome::Deny {
+                        reason: nv_stx_extension_api::hooks::BoundedReason::new("schema"),
+                    }),
+                    nv_stx_errors::ext::EXT_HOOK_DENIED,
+                ),
+                (
+                    Err(ExtError::WorkerCrashed),
+                    nv_stx_errors::ext::EXT_WORKER_CRASHED,
+                ),
+            ] {
+                let mut s = Script::default();
+                three_byte_put(&mut s);
+                let publisher = Pub::new(Then::Commit);
+                let (r, _) = serve_gated(
+                    &mut s,
+                    &publisher,
+                    None,
+                    &PutMeters::default(),
+                    None,
+                    gate(answer),
+                );
+                let f = r.expect_err("a refused pre-publish gate fails the PUT");
+                assert_eq!((f.status, f.error.code()), (RpcStatus::Failed, want));
+                assert_eq!(publisher.count(), 0, "nothing published");
+            }
+            let mut s = Script::default();
+            three_byte_put(&mut s);
+            let publisher = Pub::new(Then::Commit);
+            let allow = Ok(PrePublishOutcome::Publish {
+                metadata: vec![(b"schema-version".to_vec(), b"3".to_vec())],
+            });
+            let (r, _) = serve_gated(
+                &mut s,
+                &publisher,
+                None,
+                &PutMeters::default(),
+                None,
+                gate(allow),
+            );
+            assert!(r.is_ok(), "{r:?}");
+            let seen = publisher.seen.borrow();
+            assert_eq!(seen.len(), 1);
+            assert!(
+                seen[0]
+                    .metadata
+                    .user_metadata
+                    .contains(&(b"x-nvstx-plugin-dev-schema-version".to_vec(), b"3".to_vec()))
+            );
+            // PRESERVE: no gate, no hook
+            let mut s = Script::default();
+            three_byte_put(&mut s);
+            let publisher = Pub::new(Then::Commit);
+            let (r, _) = serve_gated(&mut s, &publisher, None, &PutMeters::default(), None, None);
+            assert!(r.is_ok());
+            assert!(publisher.seen.borrow()[0].metadata.user_metadata.is_empty());
         }
 
         /// WP-D0-11 PR-2a: a completed PUT records its window on `Stage::Stage` and its body on `Stage::Publish`; a
