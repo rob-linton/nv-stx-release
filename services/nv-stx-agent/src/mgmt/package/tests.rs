@@ -629,6 +629,9 @@ fn ct_err_13_an_unknown_trust_put_reconciles_by_its_request_id() {
 /// `POST /local/v1/trust/reprovision` on `agent.admin.local` (S1.6 S6-R27), over these trust helpers.
 mod reprovision;
 
+/// WP-D1-02 E1: console HTTP ops served by the upload routes as the console delegate, over these upload helpers.
+mod channel;
+
 /// S1.6 S6-R24 DENY, from a journalled gen 5 admissible policy: no session 401; the restricted claim session 403
 /// `AUZ_DENIED` (with the right If-Match); no Idempotency-Key; no If-Match 428; a stale `If-Match: "4"` 412; a body at
 /// gen 5 (equal) and gen 4 `DEP_ROLLBACK_REFUSED`; a fixture-class policy (inadmissible in a default build), a class
