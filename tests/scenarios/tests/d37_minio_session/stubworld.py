@@ -192,6 +192,49 @@ def count(name):
         return 0
 
 
+# the card's processes the receive-side sampler finds (pid, comm, [(tid, thread comm, processor, utime, stime)]): PIDs
+# above the kernel's pid_max (4194304), so no real process's /proc/<pid>/io the stub wrapper writes can share one
+NETCPU_PROCS = [(4194401, "tikv-server", [(4194401, "tikv-server", 1, 10, 5), (4194402, "raftstore-0", 3, 7, 3)]),
+                (4194410, "iperf3", [(4194410, "iperf3", 2, 20, 9)]),
+                (4194420, "kworker/0:1H-nvme-wq", [(4194420, "kworker/0:1H-nvme-wq", 0, 0, 4)]),
+                (4194430, "sshd", [(4194430, "sshd", 0, 1, 1)])]
+
+
+def netcpu_root(cr):
+    """The files the receive-side sampler (`card_netcpu`) reads under the card's $R: 8 cpus in /proc/stat and
+    /proc/softirqs, /proc/uptime, /proc/interrupts with two lines of the SF's PF (mlx5_comp0, mlx5_sf3) and one that is
+    not (arch_timer), their affinity files, the SF's device link (an auxiliary device under the PCI parent) and the
+    threads of NETCPU_PROCS (sshd's must not be read). Static: the session tests check what is read, the digest test
+    the arithmetic."""
+    cpus = range(8)
+    write(os.path.join(cr, "proc", "stat"), "cpu  800 0 400 6400 0 80 320 0 0 0\n"
+          + "".join(f"cpu{i} 100 0 50 800 0 10 40 0 0 0\n" for i in cpus) + "intr 12345\nctxt 678\n")
+    write(os.path.join(cr, "proc", "softirqs"), " " * 20 + "".join(f"CPU{i:<11}" for i in cpus) + "\n"
+          + "          HI:" + "".join(f"{0:>11}" for _ in cpus) + "\n"
+          + "      NET_RX:" + "".join(f"{1000 * (i + 1):>11}" for i in cpus) + "\n")
+    write(os.path.join(cr, "proc", "uptime"), "12345.67 98765.43\n")
+    hdr = " " * 11 + "".join(f"CPU{i:<7}" for i in cpus) + "\n"
+    counts = lambda base: "".join(f"{base + i:>10}" for i in cpus)  # noqa: E731
+    write(os.path.join(cr, "proc", "interrupts"), hdr
+          + f" 11:{counts(5)}     GICv3  27 Level     arch_timer\n"
+          + f" 45:{counts(100)}   ITS-MSI 1572864 Edge      mlx5_comp0@pci:0000:03:00.0\n"
+          + f" 46:{counts(200)}   ITS-MSI 1572865 Edge      mlx5_sf3@pci:0000:03:00.0\n")
+    for n, aff, eff in ((11, "0-7", "0"), (45, "0-7", "1"), (46, "0-7", "3")):
+        write(os.path.join(cr, "proc", "irq", str(n), "smp_affinity_list"), aff + "\n")
+        write(os.path.join(cr, "proc", "irq", str(n), "effective_affinity_list"), eff + "\n")
+    os.makedirs(os.path.join(cr, "sys", "devices", "pci0000:00", "0000:03:00.0", "mlx5_core.sf.2"), exist_ok=True)
+    os.makedirs(os.path.join(cr, "sys", "class", "net", IFACE), exist_ok=True)
+    os.symlink("../../../devices/pci0000:00/0000:03:00.0/mlx5_core.sf.2",
+               os.path.join(cr, "sys", "class", "net", IFACE, "device"))
+    for pid, comm, threads in NETCPU_PROCS:
+        write(os.path.join(cr, "proc", str(pid), "comm"), comm + "\n")
+        for tid, tcomm, cpu, ut, st in threads:
+            f = [str(tid), f"({tcomm})", "S"] + ["0"] * 49
+            f[13], f[14], f[38] = str(ut), str(st), str(cpu)
+            write(os.path.join(cr, "proc", str(pid), "task", str(tid), "comm"), tcomm + "\n")
+            write(os.path.join(cr, "proc", str(pid), "task", str(tid), "stat"), " ".join(f) + "\n")
+
+
 # ---------------------------------------------------------------------------------------------------------- build
 def build(d, opts):
     o = json.loads(opts)
@@ -241,6 +284,7 @@ def build(d, opts):
     write(os.path.join(cr, "sys", "block", "nvme1n1", "stat"), "  100 0 800 10 200 0 1600 20 0 30 30 0 0 0 0 0 0\n")
     write(os.path.join(cr, "sys", "class", "nvme", "nvme1", "nvme1c1n1", "stat"),
           "  100 0 800 10 200 0 1600 20 0 30 30 0 0 0 0 0 0\n")
+    netcpu_root(cr)
     if o.get("marker_pending"):
         write(os.path.join(stub, "card", "home", ".local", "state", "nv-stx-card-guard", "thermal-abort.json"), "{}")
     # the boot log: benign XFS and NVMe lines of a normal boot (mount, queues; an nvme0 line the data-device rule
@@ -529,7 +573,13 @@ def tool(host, name, argv):
         print("0: mlx5_0: pd 4 cq 8 qp 2 cm_id 0 mr 0 ctx 0 srq 2")
     elif name == "ethtool":
         r, t = rdma_add()
-        print(f"NIC statistics:\n     rx_vport_rdma_unicast_packets: 7\n     rx_vport_rdma_unicast_bytes: {r}\n"
+        # with two rx queues' counters and the global drop counters the receive-side sampler takes, and tx lines it
+        # must leave
+        print(f"NIC statistics:\n     rx_packets: 3000\n     rx_out_of_buffer: 4\n     rx_discards_phy: 0\n"
+              "     rx0_packets: 1000\n     rx0_bytes: 64000\n     rx0_xdp_drop: 0\n     rx0_buff_alloc_err: 0\n"
+              "     rx1_packets: 2000\n     rx1_bytes: 128000\n     rx1_xdp_drop: 0\n     rx1_buff_alloc_err: 0\n"
+              "     tx0_packets: 500\n"
+              f"     rx_vport_rdma_unicast_packets: 7\n     rx_vport_rdma_unicast_bytes: {r}\n"
               f"     tx_vport_rdma_unicast_packets: 9\n     tx_vport_rdma_unicast_bytes: {t}")
     elif name == "ovs-vsctl":
         print("Bridge ovsbr1\n    Port p0")
