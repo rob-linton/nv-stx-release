@@ -33,9 +33,11 @@ pub enum ActivationError {
     NotActivated,
     /// `LISTEN_PID` names another process.
     OtherProcess,
-    /// `LISTEN_FDS` is not exactly 1.
+    /// `LISTEN_FDS` does not match the requested descriptor count (1 for [`listener`], the number of names for
+    /// [`listeners`]; extra descriptors are refused as well as missing ones), or no descriptor was requested.
     FdCount,
-    /// `LISTEN_FDNAMES` is not exactly the requested name.
+    /// `LISTEN_FDNAMES` is not exactly the requested names, each once, or the requested names themselves are
+    /// malformed (an empty name, a name holding `:`, or a name requested twice).
     Name,
     /// The descriptor fails a socket check; the text names which.
     NotAListener(&'static str),
@@ -56,8 +58,10 @@ impl std::fmt::Display for ActivationError {
         match self {
             Self::NotActivated => f.write_str("not socket-activated (no LISTEN_PID/LISTEN_FDS)"),
             Self::OtherProcess => f.write_str("LISTEN_PID names another process"),
-            Self::FdCount => f.write_str("LISTEN_FDS is not 1"),
-            Self::Name => f.write_str("LISTEN_FDNAMES is not the requested name"),
+            Self::FdCount => {
+                f.write_str("LISTEN_FDS does not match the requested descriptor count")
+            }
+            Self::Name => f.write_str("LISTEN_FDNAMES does not match the requested names"),
             Self::NotAListener(why) => write!(f, "the passed descriptor is not a listener: {why}"),
             Self::Io(what) => write!(f, "socket activation: {what} failed"),
         }
@@ -98,7 +102,8 @@ pub fn listener(name: &str) -> Result<UnixListener, ActivationError> {
 /// thing in `main`, before any other thread is started, as [`listener`].
 ///
 /// # Errors
-/// [`ActivationError`]; nothing is adopted when a variable is wrong, and a provider exits on any error.
+/// [`ActivationError`]; nothing is adopted, whether a variable or a descriptor is wrong, and a provider exits on any
+/// error.
 pub fn listeners(names: &[&str]) -> Result<Vec<UnixListener>, ActivationError> {
     let var = |k: &str| std::env::var(k).ok();
     let order = check_env_names(
@@ -109,27 +114,48 @@ pub fn listeners(names: &[&str]) -> Result<Vec<UnixListener>, ActivationError> {
         names,
     )?;
     let mut fds = listenfd::ListenFd::from_env();
-    let mut out = Vec::with_capacity(order.len());
-    for idx in order {
-        let l = fds
-            .take_unix_listener(idx)
+    adopt_in_order(&order, |idx| {
+        fds.take_unix_listener(idx)
             .map_err(|_| ActivationError::NotAListener("not a unix stream listener"))?
-            .ok_or(ActivationError::NotActivated)?;
-        check_listener(&l)?;
-        // systemd passes the descriptors inheritable; nothing this process spawns may hold a provider's listener
-        rustix::io::fcntl_setfd(&l, FdFlags::CLOEXEC)
-            .map_err(|_| ActivationError::Io("F_SETFD"))?;
-        out.push(l);
+            .ok_or(ActivationError::NotActivated)
+    })
+}
+
+/// The adoption half of [`listeners`]: takes the descriptor at each index of `order` through `take`, then checks every
+/// one, then makes every one close-on-exec, and only then returns them, in `order`'s order.
+///
+/// # Errors
+/// The first failure; every descriptor already taken is closed (dropped) and none is returned.
+fn adopt_in_order(
+    order: &[usize],
+    mut take: impl FnMut(usize) -> Result<UnixListener, ActivationError>,
+) -> Result<Vec<UnixListener>, ActivationError> {
+    // SEAM-16 INV-EXT-39: all or nothing; one bad descriptor adopts none, so the provider serves neither listener
+    let taken = order
+        .iter()
+        .map(|&idx| take(idx))
+        .collect::<Result<Vec<_>, _>>()?;
+    for l in &taken {
+        check_listener(l)?;
     }
-    Ok(out)
+    for l in &taken {
+        // systemd passes the descriptors inheritable; nothing this process spawns may hold a provider's listener
+        rustix::io::fcntl_setfd(l, FdFlags::CLOEXEC).map_err(|_| ActivationError::Io("F_SETFD"))?;
+    }
+    Ok(taken)
 }
 
 /// Rules 1 and 2 of the module doc's two-socket form over the three variables as read. Returns, for each of `names`
 /// in order, the index of its descriptor in the passed set.
 ///
 /// # Errors
-/// The first rule broken. `names` empty, holding an empty name, a name with `:`, or a name twice is [`Name`].
+/// The first rule broken, in this order: [`NotActivated`], [`OtherProcess`], then a malformed request (a name that
+/// is empty, holds `:` or is requested twice) as [`Name`], then `names` empty or `LISTEN_FDS` other than
+/// `names.len()` as [`FdCount`], then `LISTEN_FDNAMES` other than the requested names, each once, as [`Name`].
 ///
+/// [`NotActivated`]: ActivationError::NotActivated
+/// [`OtherProcess`]: ActivationError::OtherProcess
+/// [`FdCount`]: ActivationError::FdCount
 /// [`Name`]: ActivationError::Name
 pub fn check_env_names(
     pid: Option<&str>,
@@ -145,14 +171,16 @@ pub fn check_env_names(
     if pid.parse::<u32>().ok() != Some(own_pid) {
         return Err(ActivationError::OtherProcess);
     }
-    if fds != names.len().to_string() || names.is_empty() {
-        return Err(ActivationError::FdCount);
-    }
+    // a malformed request is Name whatever LISTEN_FDS says: a name asked for twice can never match one descriptor
     let bad_request = names.iter().enumerate().any(|(i, n)| {
         n.is_empty() || n.contains(':') || names.get(..i).is_some_and(|seen| seen.contains(n))
     });
     if bad_request {
         return Err(ActivationError::Name);
+    }
+    // exactly the requested count: an extra descriptor is refused as well as a missing one
+    if fds != names.len().to_string() || names.is_empty() {
+        return Err(ActivationError::FdCount);
     }
     let passed: Vec<&str> = passed.ok_or(ActivationError::Name)?.split(':').collect();
     // SEAM-16 INV-EXT-39: one descriptor per requested name and nothing else; a set that differs adopts nothing
@@ -305,12 +333,74 @@ mod tests {
                 "{bad:?}"
             );
         }
+        // a name requested twice is Name whatever LISTEN_FDS says, never a count mismatch
+        for fds in ["1", "3"] {
+            assert_eq!(
+                check_env_names(
+                    Some("4242"),
+                    Some(fds),
+                    Some("nvpv:nvpv:mgmt"),
+                    PID,
+                    &["nvpv", "nvpv"]
+                ),
+                Err(ActivationError::Name),
+                "LISTEN_FDS={fds}"
+            );
+        }
         assert_eq!(
             check_env_names(Some("4242"), Some("0"), Some(""), PID, &[]),
             Err(ActivationError::FdCount)
         );
         // the harness is never socket-activated: nothing is adopted
         assert_eq!(listeners(&two).unwrap_err(), ActivationError::NotActivated);
+    }
+
+    /// The adoption half of the two-socket form. ALLOW: the descriptors come back in the requested order, each made
+    /// close-on-exec. DENY (all or nothing): one descriptor that fails the socket check returns none, and every
+    /// descriptor was taken, so none is left behind half-adopted.
+    #[test]
+    fn ct_ext_87_two_listeners_are_adopted_all_or_nothing_in_the_requested_order() {
+        let dir = std::env::temp_dir().join(format!("nvstx-adopt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        let bind = |name: &str| {
+            let l = UnixListener::bind(dir.join(name)).unwrap();
+            // as systemd passes it: inheritable
+            rustix::io::fcntl_setfd(&l, FdFlags::empty()).unwrap();
+            l
+        };
+        let mut passed = [Some(bind("nvpv.sock")), Some(bind("mgmt.sock"))];
+        let got = adopt_in_order(&[1, 0], |i| {
+            passed[i].take().ok_or(ActivationError::NotActivated)
+        })
+        .unwrap();
+        let path = |l: &UnixListener| l.local_addr().unwrap().as_pathname().unwrap().to_owned();
+        assert_eq!(path(&got[0]), dir.join("mgmt.sock"));
+        assert_eq!(path(&got[1]), dir.join("nvpv.sock"));
+        for l in &got {
+            assert!(
+                rustix::io::fcntl_getfd(l)
+                    .unwrap()
+                    .contains(FdFlags::CLOEXEC)
+            );
+        }
+        drop(got);
+        // DENY: the first descriptor in order is a datagram socket; the good one after it is taken and dropped too
+        let dgram =
+            UnixListener::from(std::os::fd::OwnedFd::from(UnixDatagram::unbound().unwrap()));
+        let mut passed = [Some(dgram), Some(bind("nvpv2.sock"))];
+        let mut taken = Vec::new();
+        let r = adopt_in_order(&[0, 1], |i| {
+            taken.push(i);
+            passed[i].take().ok_or(ActivationError::NotActivated)
+        });
+        assert_eq!(
+            r.unwrap_err(),
+            ActivationError::NotAListener("not SOCK_STREAM")
+        );
+        assert_eq!(taken, [0, 1]);
+        assert!(passed.iter().all(Option::is_none));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

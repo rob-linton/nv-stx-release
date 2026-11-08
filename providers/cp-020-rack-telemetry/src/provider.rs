@@ -375,6 +375,75 @@ pub fn serve_mgmt_listener(
     })
 }
 
+/// How [`supervise_loops`] ended, which sets the process's exit status.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoopsEnded {
+    /// The `nvpv` loop returned (its stop flag was set) while the management loop still ran: exit 0, as before.
+    NvpvStopped,
+    /// A loop thread did not start or panicked, or the management loop ended: exit `EX_SOFTWARE` (70), so systemd
+    /// restarts the provider. The text says which.
+    Failed(&'static str),
+}
+
+/// Runs the management loop `mgmt` and the `nvpv` loop `nvpv` on their own threads and returns when the first of
+/// them ends. The process serves both or neither: a management loop that ends or panics is [`LoopsEnded::Failed`],
+/// so the provider never goes on serving `nvpv` with no management session for nv-stx-agent. Threads still running
+/// when `main` returns end with the process.
+pub fn supervise_loops(
+    nvpv: impl FnOnce() + Send + 'static,
+    mgmt: impl FnOnce() + Send + 'static,
+) -> LoopsEnded {
+    let (tx, rx) = std::sync::mpsc::channel();
+    if spawn_noticed("cp020-mgmt", Loop::Mgmt, tx.clone(), mgmt).is_err() {
+        return LoopsEnded::Failed("the management thread did not start");
+    }
+    if spawn_noticed("cp020-nvpv", Loop::Nvpv, tx, nvpv).is_err() {
+        return LoopsEnded::Failed("the nvpv thread did not start");
+    }
+    match rx.recv() {
+        Ok((Loop::Nvpv, false)) => LoopsEnded::NvpvStopped,
+        Ok((Loop::Nvpv, true)) => LoopsEnded::Failed("the nvpv loop panicked"),
+        Ok((Loop::Mgmt, false)) => LoopsEnded::Failed("the management loop ended"),
+        Ok((Loop::Mgmt, true)) => LoopsEnded::Failed("the management loop panicked"),
+        Err(_) => LoopsEnded::Failed("both loops ended unreported"),
+    }
+}
+
+/// Which accept loop a thread runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Loop {
+    Nvpv,
+    Mgmt,
+}
+
+/// Sends `(which, panicking)` when its thread's body ends, by returning or by unwinding.
+struct EndNotice {
+    which: Loop,
+    tx: std::sync::mpsc::Sender<(Loop, bool)>,
+}
+
+impl Drop for EndNotice {
+    fn drop(&mut self) {
+        // a closed receiver means the process is already ending; nothing is left to tell
+        let _ = self.tx.send((self.which, std::thread::panicking()));
+    }
+}
+
+fn spawn_noticed(
+    name: &str,
+    which: Loop,
+    tx: std::sync::mpsc::Sender<(Loop, bool)>,
+    body: impl FnOnce() + Send + 'static,
+) -> std::io::Result<()> {
+    std::thread::Builder::new()
+        .name(name.to_owned())
+        .spawn(move || {
+            let _notice = EndNotice { which, tx };
+            body();
+        })
+        .map(drop)
+}
+
 /// The accept loop both listeners share; `socket` names the listener in the log.
 fn accept_loop(
     listener: &UnixListener,

@@ -708,3 +708,49 @@ fn another_host_account_is_refused_and_the_loop_goes_on() {
     drop(host);
     assert_eq!(p.finish(), 1);
 }
+
+/// `supervise_loops` on a thread, its answer awaited for at most 10 s (a supervisor that ignores the ended loop
+/// would otherwise block the test for ever). `blocked` is a loop that runs until the test ends.
+fn supervised(
+    nvpv: impl FnOnce() + Send + 'static,
+    mgmt: impl FnOnce() + Send + 'static,
+) -> LoopsEnded {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(supervise_loops(nvpv, mgmt));
+    });
+    rx.recv_timeout(Duration::from_secs(10))
+        .expect("supervise_loops did not return after a loop ended")
+}
+
+/// A loop that runs until its sender is dropped (at the end of the test).
+fn blocked() -> (std::sync::mpsc::Sender<()>, impl FnOnce() + Send + 'static) {
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    (tx, move || {
+        let _ = rx.recv();
+    })
+}
+
+/// Review LOW4: a management loop that ends or panics while `nvpv` still serves takes the process down with
+/// `EX_SOFTWARE` (`Failed`), so systemd restarts it; it is never left serving `nvpv` alone. PRESERVE: the `nvpv`
+/// loop returning (its stop flag) while management runs is still a clean exit, and an `nvpv` panic is `Failed`.
+#[test]
+fn a_management_loop_that_ends_or_panics_fails_the_process() {
+    let (_keep, nvpv) = blocked();
+    assert_eq!(
+        supervised(nvpv, || {}),
+        LoopsEnded::Failed("the management loop ended")
+    );
+    let (_keep, nvpv) = blocked();
+    assert_eq!(
+        supervised(nvpv, || panic!("mgmt loop")),
+        LoopsEnded::Failed("the management loop panicked")
+    );
+    let (_keep, mgmt) = blocked();
+    assert_eq!(supervised(|| {}, mgmt), LoopsEnded::NvpvStopped);
+    let (_keep, mgmt) = blocked();
+    assert_eq!(
+        supervised(|| panic!("nvpv loop"), mgmt),
+        LoopsEnded::Failed("the nvpv loop panicked")
+    );
+}

@@ -7,9 +7,10 @@
 //!    `nv-stx-provider-mgmt@cp-020.socket` is required; SEAM-16 §3.19.5, SEAM-19 §3.5);
 //! 2. read the environment the unit writes; a refusal is exit 78 naming the variable, never the value;
 //! 3. draw the baseline's key and epoch (kept only in memory); a CSPRNG failure is exit 70;
-//! 4. serve management sessions on `mgmt` on a second thread (nv-stx-agent only, `nv-stx.mgmt-handler.v1` only; a
-//!    thread that cannot start is exit 70), and `nvpv/1` sessions on `nvpv` (the hosting service only) on this one,
-//!    until the unit stops the process.
+//! 4. serve management sessions on `mgmt` (nv-stx-agent only, `nv-stx.mgmt-handler.v1` only) and `nvpv/1` sessions
+//!    on `nvpv` (the hosting service only), each on its own thread, until the unit stops the process. A thread that
+//!    cannot start, either loop panicking, or the management loop ending is exit 70 (`EX_SOFTWARE`, restarted by
+//!    systemd): the provider never serves `nvpv` without its management socket.
 //!
 //! No tracing subscriber is installed: no provider main in this workspace installs one yet, so the accept loops'
 //! `tracing` events go nowhere until one is added.
@@ -22,14 +23,15 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use nv_stx_cp_020_rack_telemetry::baseline::BaselineConfig;
-use nv_stx_cp_020_rack_telemetry::provider::{self, ProviderConfig, ProviderState};
+use nv_stx_cp_020_rack_telemetry::provider::{self, LoopsEnded, ProviderConfig, ProviderState};
 use nv_stx_provider_sdk::activation::ActivationError;
 
 /// sysexits(3) `EX_UNAVAILABLE` (SEAM-19 §3.5, never restarted): the socket units' listeners were not adopted. Every
 /// activation refusal is `EXT_PROVIDER_UNAVAILABLE` for the host.
 const EX_UNAVAILABLE: u8 = nv_stx_runtime::exit::UNAVAILABLE;
 
-/// sysexits(3) `EX_SOFTWARE`: the baseline key could not be drawn, or the management thread did not start.
+/// sysexits(3) `EX_SOFTWARE`: the baseline key could not be drawn, or an accept loop did not start, panicked, or (the
+/// management loop) ended.
 const EX_INTERNAL: u8 = nv_stx_runtime::exit::INTERNAL;
 
 /// One line on stderr, for the unit's journal. A failed write changes nothing: the exit status still says why.
@@ -72,15 +74,20 @@ fn main() -> ExitCode {
     // nothing sets the flag: the unit stops the process with a signal
     let stop = Arc::new(AtomicBool::new(false));
     let (mgmt_cfg, mgmt_stop) = (cfg.clone(), Arc::clone(&stop));
-    if let Err(e) = std::thread::Builder::new()
-        .name("cp020-mgmt".to_owned())
-        .spawn(move || provider::serve_mgmt_listener(&mgmt_listener, &mgmt_cfg, &mgmt_stop))
-    {
-        report(format_args!(
-            "ERR_INTERNAL: the management thread did not start: {e}"
-        ));
-        return ExitCode::from(EX_INTERNAL);
+    let ended = provider::supervise_loops(
+        move || {
+            provider::serve_listener(&listener, &cfg, &mut state, &stop);
+        },
+        move || {
+            provider::serve_mgmt_listener(&mgmt_listener, &mgmt_cfg, &mgmt_stop);
+        },
+    );
+    match ended {
+        LoopsEnded::NvpvStopped => ExitCode::SUCCESS,
+        // a management loop that ends or panics takes the process down, so systemd restarts it with both listeners
+        LoopsEnded::Failed(why) => {
+            report(format_args!("ERR_INTERNAL: {why}"));
+            ExitCode::from(EX_INTERNAL)
+        }
     }
-    provider::serve_listener(&listener, &cfg, &mut state, &stop);
-    ExitCode::SUCCESS
 }
