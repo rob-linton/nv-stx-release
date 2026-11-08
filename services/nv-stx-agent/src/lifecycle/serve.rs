@@ -481,21 +481,23 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
     };
     // the same [resources] the resource-policy view reports: the packages store enforces its effective staging budget
     let staging_budget = resources.staging_budget_bytes;
+    // the packages store serves the upload routes, over HTTP and (WP-D1-02 E1) over the console channel
+    let packages = mgmt::package::open_for_node(
+        bed_state,
+        platform,
+        now.saturating_mul(1000),
+        node.journal.clone(),
+        devmode.clone(),
+        &share,
+        staging_budget,
+    );
     let claim_host = claim_host
         .with_ownership(Some(std::sync::Arc::clone(&ownership)))
         .with_topology(Some(topology))
         // node.toml's [resources] with its defaults applied (SEAM-19 §3.10), the preset and budgets this agent
         // applies, served at GET /v1/system/nodes/{node_id}/resource-policy
         .with_resource_policy(Some(resources))
-        .with_packages(mgmt::package::open_for_node(
-            bed_state,
-            platform,
-            now.saturating_mul(1000),
-            node.journal.clone(),
-            devmode.clone(),
-            &share,
-            staging_budget,
-        ))
+        .with_packages(packages.clone())
         .with_footprint(footprint)
         .with_devmode(devmode.clone())
         // MASTER_PLAN §9.4.19 task 1: the console-binding store folds its floor from the journal; an undecodable
@@ -513,7 +515,7 @@ async fn service(a: ServeArgs, spawn: impl Fn(Box<dyn FnOnce() + Send>) + Send +
             )
             .map_err(|e| tracing::error!(error = ?e, "console bindings: the store did not open"))
             .ok()
-            .map(std::sync::Arc::new),
+            .map(|c| std::sync::Arc::new(c.with_packages(packages.clone()))),
         )
         .with_mgmt_spki_sha256(node.mk_spki_sha256());
     #[cfg(feature = "bed-probe-root")]

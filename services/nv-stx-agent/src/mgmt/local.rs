@@ -1193,6 +1193,10 @@ pub(crate) fn valid_idempotency_key(k: &str) -> bool {
 pub(crate) struct Headers(Vec<(String, String)>);
 
 impl Headers {
+    /// Headers built by the card itself, names lowercase (a console channel request, WP-D1-02 E1).
+    pub(crate) fn from_pairs(pairs: Vec<(String, String)>) -> Self {
+        Self(pairs)
+    }
     pub(crate) fn has(&self, name: &str) -> bool {
         self.0.iter().any(|(n, _)| n == name)
     }
