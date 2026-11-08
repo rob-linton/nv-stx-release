@@ -101,6 +101,7 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      plugins uploads delete <upload_id>\n          \
      console bindings show <binding_id>\n          \
      console devices list   (--authority console, pinned by --pin sha256:<console ca_sha256>, not --ca-file)\n          \
+     console devices show <node_id>   (--authority console)\n          \
      console authorizations list [--user-code <code>]   (--authority console)\n          \
      console authorizations approve <user_code> --fingerprint nvfp1:... [--actions <a,b>] [--reason <text>]   (--authority console)\n          \
      profile list\n          \

@@ -470,8 +470,9 @@ fn serve_script(
 }
 
 const DZ: &str = "dz_00000000000000000000000001";
-const ONE_PENDING: &str =
-    r#"{"items":[{"device_authorization_id":"dz_00000000000000000000000001","state":"pending"}]}"#;
+const ONE_PENDING: &str = r#"{"items":[{"device_authorization_id":"dz_00000000000000000000000001","state":"pending","requested_actions":["transfer","dev","observe","packages"]}]}"#;
+/// A card that requested only `transfer`, which no default delegates.
+const ONLY_TRANSFER: &str = r#"{"items":[{"device_authorization_id":"dz_00000000000000000000000001","state":"pending","requested_actions":["transfer"]}]}"#;
 const APPROVED: &str =
     r#"{"device_authorization_id":"dz_00000000000000000000000001","state":"approved"}"#;
 const DENIED: &str = "{\"type\":\"urn:nv-stx:problem:permission_denied\",\"title\":\"Permission denied\",\"status\":403,\
@@ -609,6 +610,46 @@ fn approve_looks_up_the_user_code_then_approves_that_authorization() {
         })
     );
 
+    // ALLOW (default): no --actions delegates the seam's default set the card requested, in code order: never empty,
+    // never `transfer`
+    let default_verb = [
+        "console",
+        "authorizations",
+        "approve",
+        "ABCD-EFGH",
+        "--fingerprint",
+        &fp,
+    ];
+    let got = serve_script(&f.l, &f.cfg, vec![(200, ONE_PENDING), (200, APPROVED)]);
+    let (code, _, err) = f.call(&f.pin, &default_verb);
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        err.contains("delegating the default actions: observe,packages,dev"),
+        "{err}"
+    );
+    let _ = got.recv().unwrap();
+    let approve = String::from_utf8(got.recv().unwrap()).unwrap();
+    let (_, body) = approve.split_once("\r\n\r\n").unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(body).unwrap(),
+        serde_json::json!({
+            "expected_fingerprint": fp,
+            "delegated_actions": ["observe", "packages", "dev"],
+            "reason": "approved with nv-stxctl",
+        })
+    );
+
+    // DENY (default): a card that requested none of the defaults is not approved with an empty set
+    let got = serve_script(&f.l, &f.cfg, vec![(200, ONLY_TRANSFER)]);
+    let (code, _, err) = f.call(&f.pin, &default_verb);
+    assert_eq!(code, EXIT_USAGE, "{err}");
+    assert!(
+        err.contains("--actions") && err.contains("nothing approved"),
+        "{err}"
+    );
+    let _ = got.recv().unwrap();
+    assert!(no_connection(&f.l), "an approve was sent");
+
     // DENY: the console refuses a read-only administrator; the CLI reports it and never exits 0
     let got = serve_script(&f.l, &f.cfg, vec![(200, ONE_PENDING), (403, DENIED)]);
     let (code, out, err) = f.call(&f.pin, &verb);
@@ -691,6 +732,43 @@ fn authorization_options_are_checked_before_any_connection() {
         assert_eq!(code, EXIT_USAGE, "{verb:?}: {err}");
         assert!(out.is_empty(), "{verb:?}");
         assert!(no_connection(&f.l), "{verb:?} connected");
+    }
+    let _ = std::fs::remove_dir_all(&f.d);
+}
+
+/// `console devices show <node_id>`: ALLOW the item route with the bearer; DENY an ID that is not `nd_…` before any
+/// connection (it could otherwise reshape the path).
+#[test]
+fn devices_show_gets_one_registered_card() {
+    let f = Fixture::new("dshow");
+    let nd = "nd_00000000000000000000000001";
+    let got = serve_script(
+        &f.l,
+        &f.cfg,
+        vec![(200, r#"{"node_id":"nd_00000000000000000000000001"}"#)],
+    );
+    let (code, out, err) = f.call(&f.pin, &["console", "devices", "show", nd]);
+    assert_eq!(code, 0, "{err}");
+    let head = String::from_utf8(got.recv().unwrap()).unwrap();
+    assert!(
+        head.starts_with(&format!(
+            "GET /v1/system/registered-devices/{nd} HTTP/1.1\r\n"
+        )),
+        "{head}"
+    );
+    assert!(
+        head.contains("\r\nAuthorization: Bearer nvx1a_adminsecret\r\n"),
+        "{head}"
+    );
+    assert!(out.contains(nd));
+    for bad in [
+        "nd_x",
+        "../registered-devices",
+        "nd_00000000000000000000000001?x=1",
+    ] {
+        let (code, _, err) = f.call(&f.pin, &["console", "devices", "show", bad]);
+        assert_eq!(code, EXIT_USAGE, "{bad}: {err}");
+        assert!(no_connection(&f.l), "{bad} connected");
     }
     let _ = std::fs::remove_dir_all(&f.d);
 }

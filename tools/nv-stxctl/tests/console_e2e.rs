@@ -392,4 +392,15 @@ fn console_devices_list_reaches_the_real_console_pinned_by_its_anchor() {
     let stderr = String::from_utf8_lossy(&o.stderr);
     assert_eq!(o.status.code(), Some(5), "{stderr}");
     assert!(stderr.contains("nothing approved"), "{stderr}");
+
+    // slice 3, DENY: a card the console has not registered is its concealed 404, exit 5
+    let o = auth(&[
+        "console",
+        "devices",
+        "show",
+        "nd_00000000000000000000000001",
+    ]);
+    let stderr = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(o.status.code(), Some(5), "{stderr}");
+    assert!(stderr.contains("HTTP 404"), "{stderr}");
 }
