@@ -3676,6 +3676,62 @@ fn import_dir_refuses_a_symlink_before_any_request() {
     let _ = std::fs::remove_file(link);
 }
 
+/// DENY (review HIGH): a `<dir>` that is a symlink to a valid bundle, given with a trailing `/` (`link/`, `link//`)
+/// or as `link/.`, is refused as the plain symlink is, before any connection: `lstat` follows the link through a
+/// trailing slash, so the operand is normalised first.
+#[test]
+fn import_dir_refuses_a_symlinked_dir_with_a_trailing_slash_before_any_request() {
+    let real = tmp("idslash-real");
+    bundle(&real);
+    let link = tmp("idslash-link");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let shown = link.display().to_string();
+    for (tag, suffix) in [("slash-1", "/"), ("slash-2", "//"), ("slash-dot", "/.")] {
+        let given = PathBuf::from(format!("{shown}{suffix}"));
+        denied(&given, tag, &[&format!("{shown} is a symlink"), "symlink"]);
+    }
+    let _ = std::fs::remove_dir_all(real);
+    let _ = std::fs::remove_file(link);
+}
+
+/// ALLOW (review HIGH): a real bundle directory given as `dir/` still imports: the same request sequence as the
+/// plain operand, exit 0, both artifacts staged.
+#[test]
+fn import_dir_accepts_a_real_dir_with_a_trailing_slash() {
+    let dir = tmp("idslash-allow");
+    let (a, p) = bundle(&dir);
+    let given = PathBuf::from(format!("{}/", dir.display()));
+    let run = run_dir(
+        &given,
+        [fresh(&a, IA), fresh(&p, IP)].concat(),
+        "slash-allow",
+    );
+    assert_eq!(run.code, 0, "{}", run.err);
+    let lines: Vec<&str> = run.heads.iter().map(|h| request_line(h)).collect();
+    assert_eq!(
+        lines,
+        [
+            format!("POST {UPLOADS} HTTP/1.1"),
+            format!("PUT {UPLOADS}/{IA}/chunks/0 HTTP/1.1"),
+            format!("POST {UPLOADS}/{IA}/complete HTTP/1.1"),
+            format!("POST {UPLOADS} HTTP/1.1"),
+            format!("PUT {UPLOADS}/{IP}/chunks/0 HTTP/1.1"),
+            format!("POST {UPLOADS}/{IP}/complete HTTP/1.1"),
+        ]
+    );
+    assert_eq!(run.accepted, 6);
+    let s = run.summary.expect("one JSON summary");
+    let arts = s["artifacts"].as_array().unwrap();
+    assert_eq!(arts.len(), 2);
+    for (got, art) in arts.iter().zip([&a, &p]) {
+        assert_eq!(got["digest"], art.digest.as_str());
+        assert_eq!(got["state"], "staged");
+    }
+    assert_eq!(s["directory"], dir.display().to_string());
+    assert_eq!(s["installed"], 0);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// DENY (XO): a directory without a profile, and one with two, are refused before any connection.
 #[test]
 fn import_dir_refuses_no_profile_and_two_profiles_before_any_request() {

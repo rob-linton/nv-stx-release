@@ -134,9 +134,16 @@ fn envelope(path: &Path, shown: &str) -> Result<(), String> {
 
 /// The preflight: every check on `dir` and its files, before any connection.
 ///
+/// `dir` is first rebuilt from its components, which strips every trailing `/` (a bare `/` stays `/`), collapses
+/// repeated separators and drops a non-leading `.`. `lstat("link/")` and `lstat("link/.")` follow the link, so
+/// without this a symlinked `<dir>` given as `link/` would pass the symlink refusal (review HIGH).
+///
 /// # Errors
 /// A message naming the refused file.
 pub(crate) fn scan(dir: &Path) -> Result<Bundle, String> {
+    // ruling I2: the symlink refusal below must see the operand's last component itself, never what it points to
+    let dir: PathBuf = dir.components().collect();
+    let dir = dir.as_path();
     let shown = dir.display();
     let meta = std::fs::symlink_metadata(dir).map_err(|e| format!("cannot read {shown}: {e}"))?;
     if meta.file_type().is_symlink() {
