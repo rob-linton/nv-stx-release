@@ -507,3 +507,54 @@ fn ct_tr_56_verify_and_narrow_allocate_nothing() {
     assert!(s.allocs >= 1, "harness: {s:?}");
     drop(v);
 }
+
+/// Twin of R-E K1 (read into the relay slot), through `grant_slot(index, ctx)` and the re-exported types: the lease
+/// carries its context's scope, the read lands in the lb's slot, and the hand-off leaves it there. DENY: `grant` takes
+/// no relay slot (the lb picks them), and another namespace's regrant of the handed-off slot sees only zeros. ALLOW:
+/// the same namespace's regrant, write, verify and hand-off cycle allocates nothing in the steady state.
+#[test]
+fn twin_k1_grant_slot_from_a_context_reads_into_the_slot_and_hands_it_off() {
+    use nv_stx_transport::local_ipc::relay::{RelayPool, SLOT_SIZE};
+    let lb = RelayPool::create(2, SLOT_SIZE).unwrap();
+    let fd = lb.fd().try_clone_to_owned().unwrap();
+    let storage = Arc::new(RelayPool::adopt(fd, 2, SLOT_SIZE).unwrap());
+    let p = HostPool::over_slots(storage.slot_memory(), Reuse::SameNamespace).unwrap();
+    let rec = record(5000);
+    let check = whole(&rec);
+    let c = ctx(1, 1);
+    let mut l = p.grant_slot(1, &c, exec()).unwrap();
+    assert_eq!(l.buf().scope().namespace, c.scope().namespace);
+    assert_eq!(l.buf().scope().request, c.request_id());
+    l.write(&rec).unwrap();
+    let v = l.into_verified(&facts(5000), &check).unwrap();
+    assert_eq!(v.hand_off(), 1);
+    assert_eq!(&*lb.read(1, 5000).unwrap(), &rec[..]);
+    assert_eq!(
+        p.grant(&ctx(1, 2), exec()).err(),
+        Some(TransportError::DescriptorInvalid)
+    );
+
+    // the steady state: regrant, write, verify, hand off, with no allocation
+    let h = facts(5000);
+    let (r, s) = count(|| {
+        for _ in 0..16 {
+            let mut l = p.grant_slot(1, &c, exec())?;
+            l.write(&rec)?;
+            let v = l
+                .into_verified(&h, &check)
+                .map_err(|_| TransportError::DescriptorInvalid)?;
+            v.hand_off();
+        }
+        Ok::<(), TransportError>(())
+    });
+    r.unwrap();
+    assert_eq!(
+        (s.allocs, s.reallocs),
+        (0, 0),
+        "relay-slot path allocated: {s:?}"
+    );
+    assert_eq!(&*lb.read(1, 5000).unwrap(), &rec[..]);
+
+    let mut b = p.grant_slot(1, &ctx(2, 3), exec()).unwrap();
+    assert!(b.spare(SLOT_SIZE as u64).unwrap().iter().all(|x| *x == 0));
+}

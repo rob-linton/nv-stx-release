@@ -2371,13 +2371,15 @@ fn bind(slots: u32, slot_size: u32) -> Envelope {
 
 #[test]
 fn a_bind_relay_pool_is_session_level_and_needs_bit_19() {
-    // ALLOW: a bind of 1..=1024 slots of 256 KiB, no scope, bit 19 required and negotiated
-    for slots in [1, 32, MAX_RELAY_SLOTS] {
-        let e = bind(slots, RELAY_SLOT_SIZE);
-        assert!(matches!(
-            validate_envelope(&e, relay_negotiated()),
-            Ok(ExecRequest::BindRelayPool(b)) if b.slots == slots
-        ));
+    // ALLOW: a bind of 1..=1024 slots of either knob size (256 KiB, 1 MiB), no scope, bit 19 required and negotiated
+    for size in RELAY_SLOT_SIZES {
+        for slots in [1, 32, MAX_RELAY_SLOTS] {
+            let e = bind(slots, size);
+            assert!(matches!(
+                validate_envelope(&e, relay_negotiated()),
+                Ok(ExecRequest::BindRelayPool(b)) if b.slots == slots && b.slot_size == size
+            ));
+        }
     }
     // DENY: bit 19 not negotiated, or not required
     assert_eq!(
@@ -2407,7 +2409,8 @@ fn a_bind_relay_pool_is_session_level_and_needs_bit_19() {
     for (slots, size) in [
         (0, RELAY_SLOT_SIZE),
         (MAX_RELAY_SLOTS + 1, RELAY_SLOT_SIZE),
-        (32, 1 << 20),
+        (32, 512 * 1024),
+        (32, 2 << 20),
         (32, 0),
     ] {
         assert_eq!(
@@ -2443,8 +2446,11 @@ fn a_local_relay_plan_is_a_get_of_one_slot_per_window() {
     assert_eq!(validate_plan(&p, TargetKind::Read), Ok(()));
     // DENY: a relay PUT, or a window other than one slot
     assert!(validate_plan(&p, TargetKind::Put).is_err());
-    p.window_size = 1 << 20;
+    p.window_size = 512 * 1024;
     assert!(validate_plan(&p, TargetKind::Read).is_err());
+    // ALLOW: the knob's other slot size (the worker checks it against the pool it adopted)
+    p.window_size = 1 << 20;
+    assert_eq!(validate_plan(&p, TargetKind::Read), Ok(()));
     // an unknown kind past 0x0A is still refused
     p.kind = 0x0B;
     p.window_size = RELAY_SLOT_SIZE;
@@ -2453,6 +2459,7 @@ fn a_local_relay_plan_is_a_get_of_one_slot_per_window() {
 
 #[test]
 fn relay_events_name_a_12_byte_slot_and_never_carry_bytes() {
+    let relay_ev = |e: &StreamEvent| validate_relay_event(e, RELAY_SLOT_SIZE);
     let grant = |refs: &[&[u8]]| StreamEvent {
         event: Some(stream_event::Event::WindowGrant(WindowGrant {
             grants: refs
@@ -2475,18 +2482,20 @@ fn relay_events_name_a_12_byte_slot_and_never_carry_bytes() {
         })),
     };
     // ALLOW
-    assert_eq!(validate_relay_event(&grant(&[&[1; 12], &[2; 12]])), Ok(()));
-    assert_eq!(
-        validate_relay_event(&posted(RELAY_SLOT_SIZE, &[1; 12])),
-        Ok(())
-    );
+    assert_eq!(relay_ev(&grant(&[&[1; 12], &[2; 12]])), Ok(()));
+    assert_eq!(relay_ev(&posted(RELAY_SLOT_SIZE, &[1; 12])), Ok(()));
     // DENY: a grant without a slot reference, or of another length; none at all
-    assert!(validate_relay_event(&grant(&[&[]])).is_err());
-    assert!(validate_relay_event(&grant(&[&[1; 13]])).is_err());
-    assert!(validate_relay_event(&grant(&[])).is_err());
+    assert!(relay_ev(&grant(&[&[]])).is_err());
+    assert!(relay_ev(&grant(&[&[1; 13]])).is_err());
+    assert!(relay_ev(&grant(&[])).is_err());
     // DENY: a post with inline bytes instead of a reference, over the slot, or empty
-    assert!(validate_relay_event(&posted(12, &[0; 12][..11])).is_err());
-    assert!(validate_relay_event(&posted(64, &[7; 64])).is_err());
-    assert!(validate_relay_event(&posted(RELAY_SLOT_SIZE + 1, &[1; 12])).is_err());
-    assert!(validate_relay_event(&posted(0, &[1; 12])).is_err());
+    assert!(relay_ev(&posted(12, &[0; 12][..11])).is_err());
+    assert!(relay_ev(&posted(64, &[7; 64])).is_err());
+    assert!(relay_ev(&posted(RELAY_SLOT_SIZE + 1, &[1; 12])).is_err());
+    assert!(relay_ev(&posted(0, &[1; 12])).is_err());
+    // the slot-size knob: a post is bounded by the bound pool's slot size, and only a size a pool may have is a bound
+    let mib = 1 << 20;
+    assert_eq!(validate_relay_event(&posted(mib, &[1; 12]), mib), Ok(()));
+    assert!(validate_relay_event(&posted(mib + 1, &[1; 12]), mib).is_err());
+    assert!(validate_relay_event(&posted(12, &[1; 12]), 512 * 1024).is_err());
 }

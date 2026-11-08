@@ -477,6 +477,9 @@ struct Window {
     live: Arc<AtomicBool>,
     /// A piece of a whole record read in pieces (S6.9): the record's shared check, and this piece's index.
     whole: Option<(Arc<WholePieces>, usize)>,
+    /// (operator q44 R-E, read-into-slot) The relay slot this window is read into: the GET's slot-backed pool and the
+    /// slot the lb granted for it. `None`: a lease from the read path's own pool.
+    slot: Option<(HostPool, u32)>,
 }
 
 /// A record read into a lease, not yet verified.
@@ -572,9 +575,16 @@ async fn fetch<S: EncodedStore>(
         return Err(GetError::Backpressure);
     }
     // SEAM-09 INV-TR-01: the lease's owner scope is this window's request, never another stream's
-    let mut lease = pool
-        .grant(&win.ctx, win.exec)
-        .map_err(|_| GetError::Backpressure)?;
+    let mut lease = match &win.slot {
+        // R-E read-into-slot: the lb granted this slot for this window; the ledger checks the slot may be leased to this
+        // request (SEAM-09 INV-TR-05) and a refusal is a protocol fault, never backpressure
+        Some((slots, index)) => slots
+            .grant_slot(*index, &win.ctx, win.exec)
+            .map_err(|_| GetError::Internal)?,
+        None => pool
+            .grant(&win.ctx, win.exec)
+            .map_err(|_| GetError::Backpressure)?,
+    };
     let stored = win.expected.facts.stored_length;
     // a whole read needs the record; a range read its covering window, which planning keeps within
     // min(stored_length, MAX_READ_WINDOW) for every power-of-two check_block_size (SEAM-04 0.12 §3.17)
@@ -1142,6 +1152,8 @@ impl<M: SnapshotSource> GetEngine<M> {
             live: Arc::new(AtomicBool::new(true)),
             inline: None,
             wire: None,
+            slots: None,
+            handed: 0,
         };
         if let Some(read) = plan.inline {
             session.inline = Some(self.inline_lease(&ctx, exec, &plan.meta, &read.bytes)?);
@@ -1184,6 +1196,7 @@ impl<M: SnapshotSource> GetEngine<M> {
                 len: p.len,
                 live: Arc::clone(&session.live),
                 whole: p.whole,
+                slot: None,
             })
             .collect();
         // SEAM-05 INV-IO-28: the stream pins the resolved generation until every window has drained
@@ -1693,6 +1706,11 @@ pub struct GetSession {
     inline: Option<VerifiedLease>,
     /// S6.9: the table CRCs of the lease [`GetSession::next`] handed out last, when it has them.
     wire: Option<WireCrcs>,
+    /// (operator q44 R-E, read-into-slot) The GET's slot-backed pool and the slots granted to it and not yet given to a
+    /// window, in window order. `None`: windows lease from the read path's own pool.
+    slots: Option<(HostPool, std::collections::VecDeque<u32>)>,
+    /// Records [`GetSession::next`] has handed out.
+    handed: usize,
 }
 
 impl Drop for GetSession {
@@ -1924,6 +1942,54 @@ impl std::fmt::Debug for GetSession {
 }
 
 impl GetSession {
+    /// (operator q44 R-E, read-into-slot; SEAM-09 :345 ownership handoff, XO ruling 8 Nov) Reads this GET's windows into
+    /// `slots`, a pool over the session's relay slots, instead of the read path's own pool: each window is submitted
+    /// only once [`GetSession::grant_slot`] gave it the slot the lb granted for it, and its verified lease is that slot.
+    /// Only before any window was submitted, and only when every window's read fits one slot; `false` otherwise (the
+    /// GET then reads into its own leases, as before, and nothing changed).
+    pub fn bind_slots(&mut self, slots: HostPool) -> bool {
+        if self.submitted != 0 || self.stream.is_none() || self.inline.is_some() {
+            return false;
+        }
+        let slot_bytes = slots.config().slot_bytes;
+        // the buffer `fetch` asks the store for: a whole read the record, a range read its covering window
+        let fits = self.windows.iter().all(|w| {
+            let want = match w.req.range {
+                None => w.expected.facts.stored_length,
+                Some(_) => w.expected.facts.stored_length.min(MAX_READ_WINDOW),
+            };
+            want <= slot_bytes && w.len <= slot_bytes
+        });
+        if !fits {
+            return false;
+        }
+        self.slots = Some((slots, std::collections::VecDeque::new()));
+        true
+    }
+
+    /// (R-E read-into-slot) The lb granted `slot` for this GET's next window without one, in window order.
+    pub fn grant_slot(&mut self, slot: u32) {
+        if let Some((_, granted)) = self.slots.as_mut() {
+            granted.push_back(slot);
+        }
+    }
+
+    /// (R-E read-into-slot) Every window submitted so far was handed out, more remain, and no granted slot is left for
+    /// the next: [`GetSession::next`] cannot progress until the lb grants another slot.
+    pub fn starved(&self) -> bool {
+        self.slots
+            .as_ref()
+            .is_some_and(|(_, granted)| granted.is_empty())
+            && !self.ended
+            && self.submitted < self.windows.len()
+            && self.submitted <= self.handed
+    }
+
+    /// (R-E probe) Windows submitted to the read path and not yet handed out: the GET's reads in flight.
+    pub fn in_flight(&self) -> usize {
+        self.submitted.saturating_sub(self.handed)
+    }
+
     /// What the GET resolved.
     pub fn meta(&self) -> &GetMeta {
         &self.meta
@@ -1950,6 +2016,9 @@ impl GetSession {
     pub async fn next(&mut self) -> Option<Result<VerifiedLease, GetError>> {
         self.wire = None;
         let item = self.next_item().await?;
+        if item.is_ok() {
+            self.handed = self.handed.saturating_add(1);
+        }
         if item.is_err() {
             // D36: the stream has ended; a window still on its way takes no slot (`fetch`)
             self.live.store(false, Ordering::Release);
@@ -1987,9 +2056,16 @@ impl GetSession {
         while self.submitted < total
             && self.submitted.saturating_sub(self.received) < self.readahead
         {
-            let Some(w) = self.windows.get(self.submitted).cloned() else {
+            let Some(mut w) = self.windows.get(self.submitted).cloned() else {
                 break;
             };
+            // R-E read-into-slot: a window is submitted only with the slot the lb granted for it, in window order
+            if let Some((pool, granted)) = self.slots.as_mut() {
+                let Some(index) = granted.pop_front() else {
+                    break;
+                };
+                w.slot = Some((pool.clone(), index));
+            }
             let last = self.submitted.saturating_add(1) == total;
             match stream.submit(w, last).await {
                 Ok(()) => {}

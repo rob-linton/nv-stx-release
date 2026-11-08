@@ -13,8 +13,10 @@ object = ["dep:nv-stx-topology"]
 keys = []
 # the host-memory buffer broker (`resources::buffers`, WP-D0-13 S1.2): the kernel crate nv-stx-kernel-buffers,
 # re-exported. Its only first-party dependent is this crate (SEAM-01 §3.5, 0.69; dependency-policy.toml
-# [first-party.confined]), so lb, storage and object-io reach the broker only through this feature (INV-WS-09)
-buffers = ["dep:nv-stx-kernel-buffers"]
+# [first-party.confined]), so lb, storage and object-io reach the broker only through this feature (INV-WS-09). It
+# carries the broker's `relay-slots` (R-E K1: a pool over a session's relay slots, `HostPool::over_slots`), which turns
+# on the transport's `ipc-relay`
+buffers = ["dep:nv-stx-kernel-buffers", "nv-stx-kernel-buffers/relay-slots"]
 # the token issuer and decision acceptance (accept_decision): `authority::capability::issue` (SEAM-14 §3.15 "Issuer",
 # INV-AUZ-68) and `authority::accept_decision` (SEAM-14 §3.11; SEAM-01 0.78). It carries the only edge that enables `nv-stx-auth/mint` in a product build (SEAM-01 `layers.toml` `[mint]` `"*/mint"`, INV-WS-40), and only for
 # the packages `[kernel-features]` grants it (INV-WS-09; nv-stx-lb, SEAM-01 §3.5). The kms, agent and verifier builds

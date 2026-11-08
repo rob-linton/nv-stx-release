@@ -58,7 +58,6 @@ const PLAN_WINDOW: u32 = 262_144;
 const PLAN_CREDITS: u32 = 4;
 /// (operator q44 R-E) Released relay slots are granted again in batches of this many: half the stream's slots, so
 /// storage always holds grants while the lb writes, at one event credit per batch.
-const REGRANT_BATCH: usize = relay::POOL_SLOTS / 2;
 // a relay plan's window is exactly one slot (SEAM-08 validate_plan): the GET plan's window is the slot size
 const _: () = assert!(PLAN_WINDOW == exec::RELAY_SLOT_SIZE);
 /// SEAM-09 payload class of an object body.
@@ -953,7 +952,11 @@ impl ExecClient {
                 },
                 protection: exec::PROTECTION_LOCAL_PROCESS,
                 suite: 0,
-                window_size: PLAN_WINDOW,
+                // a relay GET's window is one slot of the session's bound pool (the slot-size knob)
+                window_size: match (relay, self.peer.relay.as_ref()) {
+                    (true, Some(r)) => r.slot_size(),
+                    _ => PLAN_WINDOW,
+                },
                 initial_window_credits: PLAN_CREDITS,
                 class: PLAN_CLASS,
                 digest_alg,
@@ -1162,7 +1165,7 @@ impl ExecClient {
             }
             return None;
         };
-        let slots = r.take(relay::POOL_SLOTS, namespace);
+        let slots = r.take(r.slots(), namespace);
         match &slots {
             Some(_) if r.once(2) => {
                 tracing::info!("lb: first relay GET on this session")
@@ -1215,6 +1218,14 @@ impl ExecClient {
         );
         // relay slots whose window went to the client, not yet granted again
         let mut released: Vec<u32> = Vec::with_capacity(relay::POOL_SLOTS);
+        // the bound pool's slot size and its regrant batch: grants go in batches of half the pool, one event credit each
+        let (slot_size, regrant_batch) = self
+            .peer
+            .relay
+            .as_ref()
+            .map_or((exec::RELAY_SLOT_SIZE, 1), |r| {
+                (r.slot_size(), (r.slots() / 2).max(1))
+            });
         // the last relay window posted (its seq ends the lb's half)
         let mut last_seq = 0u32;
         // the regrant queued on the session task, not yet confirmed sent (the GET goes on writing to the client)
@@ -1261,7 +1272,7 @@ impl ExecClient {
                         continue;
                     }
                     let e = if relay {
-                        relay_event_of(&b)?
+                        relay_event_of(&b, slot_size)?
                     } else {
                         event_of(&b)?
                     };
@@ -1371,7 +1382,7 @@ impl ExecClient {
                             if let Some(Window::Slot { slot, .. }) = written {
                                 released.push(slot);
                             }
-                            if released.len() >= REGRANT_BATCH {
+                            if released.len() >= regrant_batch {
                                 if let Some(g) = s.regrant(&released) {
                                     // queued, not awaited (the bench, arm64 7 Nov: awaiting each regrant parked the GET
                                     // between client writes); the previous one is settled first, so grants stay in order
@@ -2105,14 +2116,14 @@ fn half_end(plan_relay: bool, relay: bool) -> HalfEnd {
 }
 
 /// [`event_of`] on a relay GET (operator q44 R-E): a window names its slot (12 bytes), never carries bytes.
-fn relay_event_of(body: &[u8]) -> Result<px::stream_event::Event, ExecFail> {
+fn relay_event_of(body: &[u8], slot_size: u32) -> Result<px::stream_event::Event, ExecFail> {
     let e = px::StreamEvent::decode(body).map_err(|_| {
         fail(
             err::ERR_MALFORMED_MESSAGE,
             "an EVENT that is not a StreamEvent",
         )
     })?;
-    exec::validate_relay_event(&e).map_err(|_| {
+    exec::validate_relay_event(&e, slot_size).map_err(|_| {
         fail(
             err::ERR_MALFORMED_MESSAGE,
             "a relay StreamEvent outside its shape",

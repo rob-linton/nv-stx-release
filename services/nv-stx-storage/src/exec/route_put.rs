@@ -116,6 +116,16 @@ pub(crate) trait StreamIo {
     fn relay(&self) -> Option<&nv_stx_transport::local_ipc::relay::RelayPool> {
         None
     }
+    /// (R-E read-into-slot) The kernel pool over the session's relay slots (one ledger per session, SEAM-09
+    /// INV-TR-05), if the pool was bound and its ledger built. The default (test doubles) has none.
+    fn relay_slots(&self) -> Option<nv_stx_kernel::resources::buffers::HostPool> {
+        None
+    }
+    /// The next `EVENT` frame of this stream if one has arrived, without waiting: `Ok(None)` when none is ready. The
+    /// default (test doubles) has none ready.
+    fn try_recv_event(&mut self) -> Result<Option<px::StreamEvent>, StreamClosed> {
+        Ok(None)
+    }
     /// The most payload bytes one GET `WindowPosted` frame of this stream can carry (the session's frame bound and the
     /// socket's packet cap, less the frame header and the event's own fields). The default (test doubles) is the 64 KiB
     /// frame's [`super::serve::WINDOW_BYTES`].

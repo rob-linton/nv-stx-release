@@ -1198,6 +1198,67 @@ async fn preserve_a_whole_object_reads_back_in_order_from_one_snapshot() {
     );
 }
 
+/// R-E read-into-slot (K2; SEAM-09 INV-TR-05, the :345 ownership handoff, XO ruling 8 Nov). PRESERVE: a whole-object
+/// GET bound to a slot pool submits a window only with a slot the lb granted, reads each record into exactly that slot,
+/// in window order, and each verified slot is handed off; with nothing granted it is starved, and the read path's own
+/// pool lends nothing. DENY: a GET that already submitted a window, or whose record does not fit one slot, is not bound.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn preserve_a_bound_get_reads_each_window_into_its_granted_slot() {
+    use nv_stx_kernel::resources::buffers::Reuse;
+    let w = world();
+    let ctx = context(NS_A, BUCKET);
+    let bytes = data(25_000, 1);
+    put(&w, &ctx, BUCKET, b"obj", &bytes, &Opts::default());
+    let pool = |slot_bytes| {
+        HostPool::with_reuse(
+            PoolConfig {
+                slots: 2,
+                slot_bytes,
+                align: 64,
+            },
+            Reuse::SameNamespace,
+        )
+        .unwrap()
+    };
+    let slots = pool(SLOT);
+    let mut s = open(&w, &ctx, &whole(b"obj")).await.unwrap();
+    assert!(s.bind_slots(slots.clone()));
+    assert!(s.starved(), "nothing granted: nothing can be read");
+    s.grant_slot(1);
+    s.grant_slot(0);
+    assert!(!s.starved());
+    let (mut got, mut order) = (Vec::new(), Vec::new());
+    while let Some(item) = s.next().await {
+        let v = item.unwrap();
+        assert_eq!(v.buf().offset(), 0, "a whole-object window starts its slot");
+        got.extend_from_slice(v.view());
+        let i = v.hand_off();
+        order.push(i);
+        // the lb's regrant of the slot it has written to its client
+        s.grant_slot(i);
+    }
+    assert_eq!(got, bytes);
+    assert_eq!(
+        order,
+        vec![1, 0, 1],
+        "each window in the slot granted for it, in order"
+    );
+    assert_eq!(s.payload_check(), PayloadCheck::DigestVerified);
+    assert_eq!(
+        w.pool.stats().in_use,
+        0,
+        "the read path's own pool lent nothing"
+    );
+    // DENY: bound only before the first window is submitted
+    let mut late = open(&w, &ctx, &whole(b"obj")).await.unwrap();
+    assert!(late.next().await.is_some());
+    assert!(!late.bind_slots(slots.clone()));
+    // DENY: a record larger than one slot keeps the read path's own leases
+    let mut big = open(&w, &ctx, &whole(b"obj")).await.unwrap();
+    assert!(!big.bind_slots(pool(4096)));
+    assert!(!big.starved());
+}
+
 /// PRESERVE: the digest thread hashes record k+1 while the consumer still holds record k (XO option (c)): when record 2
 /// has landed by the time record 1 is returned, the first `next` hands record 2 to the thread before it returns, and
 /// record 2 comes back hashed while record 1 is still held. Reads are asynchronous, so fresh GETs are opened until

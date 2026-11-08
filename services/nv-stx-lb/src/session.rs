@@ -1613,9 +1613,11 @@ const BIND_WAIT: Duration = Duration::from_secs(5);
 /// (every GET of the session inline) when the pool cannot be made, the stream cannot open or storage refuses; `Err` only
 /// when the session itself failed (it is then not used).
 async fn bind_relay(conn: &mut Conn) -> Result<Option<Arc<relay::Relay>>, SessionError> {
-    use nv_stx_rpc::exec::{RELAY_SLOT_SIZE, method, service};
+    use nv_stx_rpc::exec::{method, service};
     use nv_stx_transport::local_ipc::relay::RelayPool;
-    let pool = match RelayPool::create(relay::POOL_SLOTS) {
+    // the slot-size knob: the pool's bytes stay POOL_BYTES at either size
+    let slot_size = relay::slot_size();
+    let pool = match RelayPool::create(relay::pool_slots(slot_size), slot_size) {
         Ok(p) => p,
         Err(e) => {
             tracing::warn!(err = %e, "lb: no relay pool; this session's GETs are inline");
@@ -1651,7 +1653,7 @@ async fn bind_relay(conn: &mut Conn) -> Result<Option<Arc<relay::Relay>>, Sessio
         body: Some(proto::envelope::Body::BindRelayPool(
             proto::exec::BindRelayPool {
                 slots: u32::try_from(pool.slots()).unwrap_or(0),
-                slot_size: RELAY_SLOT_SIZE,
+                slot_size: u32::try_from(pool.slot_size()).unwrap_or(0),
             },
         )),
         ..proto::Envelope::default()
