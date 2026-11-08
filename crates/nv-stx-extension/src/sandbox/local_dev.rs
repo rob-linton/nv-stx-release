@@ -28,8 +28,12 @@ use crate::rpc::session::{BrokerSession, HELLO_DEADLINE, StartFailure};
 
 pub use super::plan::LOCAL_DEV_LABEL;
 // the session's own types, so a tool calling `launch` needs no edge of its own to nv-stx-extension-api
+/// What [`LocalDevWorker::pre_publish`] shows an `object.pre-publish` gate.
+pub use crate::rpc::proto::CandidateInput;
 /// What [`LocalDevWorker::notify`] delivers to an `object.committed` observer.
 pub use crate::rpc::proto::CommittedInput;
+/// An `object.pre-publish` gate's answer.
+pub use nv_stx_extension_api::dispatch::PrePublishOutcome;
 pub use nv_stx_extension_api::errors::ExtError;
 pub use nv_stx_extension_api::hooks::{GateOutcome, HookId};
 

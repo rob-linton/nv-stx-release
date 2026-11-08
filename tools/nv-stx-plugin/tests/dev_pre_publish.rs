@@ -88,6 +88,74 @@ impl Drop for Serving {
     }
 }
 
+fn shared_target() -> PathBuf {
+    Path::new(env!("CARGO_TARGET_TMPDIR")).join("plugin-dev-invoke-target")
+}
+
+fn invoke(project: &Path, key: &str, size: &str, extra: &[&str]) -> (i32, Value, String) {
+    let out = Command::new(BIN)
+        .args(["dev", "--invoke", "object.pre-publish", "--dir"])
+        .arg(project)
+        .args([
+            "--bucket",
+            "b1",
+            "--key",
+            key,
+            "--size",
+            size,
+            "--content-type",
+            "text/csv",
+        ])
+        .args(extra)
+        .env("CARGO_TARGET_DIR", shared_target())
+        .output()
+        .unwrap();
+    (
+        out.status.code().expect("exited with a code"),
+        serde_json::from_slice(&out.stdout).unwrap_or(Value::Null),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+/// WP-D2-02 `dev --invoke object.pre-publish`: the author runs the gate on one candidate from the command line and
+/// reads its answer: the proposal (ALLOW), DENY or INDETERMINATE; an author error fails the run, never a publish.
+#[test]
+fn dev_invoke_shows_a_pre_publish_gates_answer() {
+    let parent = std::env::temp_dir().join(format!(
+        "nvstx-dev-invoke-pre-publish-{}",
+        std::process::id()
+    ));
+    let p = project(&parent);
+    let (code, j, err) = invoke(&p, "k/1", "3", &["--meta", "dataset-id=ds-7"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(j["hook"], "object.pre-publish");
+    assert_eq!(j["label"], "local development, never isolation evidence");
+    assert_eq!(j["result"]["outcome"], "publish");
+    assert_eq!(
+        j["result"]["metadata"],
+        serde_json::json!([
+            {"name": "schema-version", "value": "3"},
+            {"name": "dataset", "value": "ds-7"},
+        ])
+    );
+    let (code, j, err) = invoke(&p, "k/1", "3", &["--meta", "owner=team-a"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(j["result"]["outcome"], "deny");
+    assert_eq!(j["result"]["reason"], "dataset-id metadata is required");
+    assert!(
+        j["result"].get("metadata").is_none(),
+        "a deny proposes nothing"
+    );
+    let (code, j, err) = invoke(&p, "unsure", "3", &[]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(j["result"]["outcome"], "indeterminate");
+    // an author error (the gate's Err) fails the run with its code, never a publish
+    let (code, j, err) = invoke(&p, "k/1", "4", &["--meta", "dataset-id=ds-7"]);
+    assert_ne!(code, 0, "an author error is no answer: {j}");
+    assert!(err.contains("EXT_HOOK_ERROR"), "{err}");
+    let _ = std::fs::remove_dir_all(&parent);
+}
+
 #[test]
 fn a_served_pre_publish_gate_annotates_denies_and_fails_closed() {
     let parent = std::env::temp_dir().join(format!("nvstx-dev-pre-publish-{}", std::process::id()));
@@ -99,10 +167,7 @@ fn a_served_pre_publish_gate_annotates_denies_and_fails_closed() {
         .arg(&p)
         .arg("--serve")
         .arg(&sock)
-        .env(
-            "CARGO_TARGET_DIR",
-            Path::new(env!("CARGO_TARGET_TMPDIR")).join("plugin-dev-invoke-target"),
-        )
+        .env("CARGO_TARGET_DIR", shared_target())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
         .spawn()
