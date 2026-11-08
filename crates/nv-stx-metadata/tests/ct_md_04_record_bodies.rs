@@ -20,12 +20,12 @@
 
 use nv_stx_errors::md;
 use nv_stx_metadata::authority::{
-    FAMILY_RECORD_DIRECTORY, ManifestPageKey, Record, RecordDirectoryKey,
+    FAMILY_RECORD_DIRECTORY, FAMILY_RECORD_OWNER, ManifestPageKey, Record,
 };
 use nv_stx_metadata::records::publication::{Body, decode_body, encode_body};
 use nv_stx_metadata::records::record_directory::{
     MANIFEST_PAGE_SCHEMA_ID, MAX_MANIFEST_PAGE_BYTES, ManifestPageBody, Placement, ProtectionState,
-    RecordDirectoryEntry, RecordRepresentation, ReprTag,
+    RecordDirectoryEntry, RecordOwner, RecordRepresentation, ReprTag,
 };
 use nv_stx_metadata::value::FAMILY_MANIFEST_PAGE;
 use std::path::PathBuf;
@@ -188,16 +188,65 @@ fn writers_refuse_what_readers_refuse() {
 }
 
 #[test]
-fn r9_self_key_names_the_record() {
+fn r9_the_entry_owns_only_a_key_ending_in_its_record() {
+    // D37 K2: the key is grouped under an object the body does not name, so R9 is the key's `0x22 ‖ record_id` tail
     let e = live();
-    let k = e.self_key().unwrap().unwrap();
-    assert_eq!(k.record.as_bytes(), &[0x52; 16]);
-    let _: RecordDirectoryKey = k;
-    // a body without a usable record_id has no key (the body check refuses it before any store)
+    let key = |family: u8, id: [u8; 16]| {
+        let mut k = vec![0x01, 0x30, 0xE7, 0x01, 0x02, 0x00, 0x01, family];
+        k.extend_from_slice(&id);
+        k
+    };
+    // ALLOW: its own record under 0x22
+    assert!(e.owns_key(&key(0x22, [0x52; 16])).unwrap());
+    // DENY: another record, another family, a key too short to hold one
+    assert!(!e.owns_key(&key(0x22, [0x53; 16])).unwrap());
+    assert!(!e.owns_key(&key(0x20, [0x52; 16])).unwrap());
+    assert!(!e.owns_key(&[0x52; 16]).unwrap());
+    // no self_key: the grouped key cannot be rebuilt from the body
+    assert!(e.self_key().unwrap().is_none());
+    // a body without a usable record_id is refused (the body check refuses it before any store)
     let mut z = live();
     z.record_id = vec![0x52; 15];
-    assert!(z.self_key().is_err());
+    assert!(z.owns_key(&key(0x22, [0x52; 16])).is_err());
     assert!(e.state().unwrap() == ProtectionState::Protected);
+}
+
+fn owner() -> RecordOwner {
+    RecordOwner {
+        record_id: vec![0x52; 16],
+        bucket_id: vec![0x42; 16],
+        key: b"a/b.bin".to_vec(),
+        generation: vec![0x47; 16],
+        staging_lease: vec![0x4C; 16],
+    }
+}
+
+#[test]
+fn record_owner_intent_round_trips_and_names_its_record() {
+    // ALLOW: a full intent writes, reads back equal, and its self key is `0x2B ‖ record_id`
+    let o = owner();
+    assert_eq!(
+        decode_body::<RecordOwner>(&encode_body(&o).unwrap()).unwrap(),
+        o
+    );
+    assert_eq!(
+        <RecordOwner as Record>::SCHEMA_ID,
+        <RecordOwner as Body>::SCHEMA_ID
+    );
+    assert_eq!(<RecordOwner as Record>::FAMILY, FAMILY_RECORD_OWNER);
+    let k = o.self_key().unwrap().unwrap();
+    assert_eq!(k.record.as_bytes(), &[0x52; 16]);
+    // DENY: every id is required and non-zero, and the key must be a SEAM-02 ObjectKey
+    let refused = |f: &dyn Fn(&mut RecordOwner)| {
+        let mut b = owner();
+        f(&mut b);
+        assert!(encode_body(&b).is_err());
+    };
+    refused(&|b| b.record_id = vec![0; 16]);
+    refused(&|b| b.bucket_id.clear());
+    refused(&|b| b.key.clear());
+    refused(&|b| b.generation = vec![0x47; 15]);
+    refused(&|b| b.staging_lease = vec![0; 16]);
 }
 
 fn pf_fixture(name: &str) -> Vec<u8> {
@@ -305,8 +354,11 @@ fn registry_lists_both_bodies() {
         )]
     );
     assert_eq!(<ManifestPageBody as Record>::FAMILY, FAMILY_MANIFEST_PAGE);
-    // the key types are the §3.6.3 tuples (checked byte for byte in the authority tests)
+    // the key types are the §3.6.3 tuples, grouped under their object since D37 K2 (checked byte for byte in the
+    // authority tests)
     let _ = ManifestPageKey {
+        bucket: nv_stx_types::id::BucketId::from_bytes([0x42; 16]).unwrap(),
+        key: nv_stx_types::name::ObjectKey::from_wire_bytes(b"k").unwrap(),
         manifest: nv_stx_types::id::ManifestId::from_bytes([0x4D; 16]).unwrap(),
         page: 0,
     };

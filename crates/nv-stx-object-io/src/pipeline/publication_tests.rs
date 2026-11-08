@@ -252,6 +252,9 @@ impl MemTxn {
     fn queue<R: Record>(&mut self, k: &R::Key, v: &R, expect: Expect) -> Result<(), NvStxError> {
         let key = k.encode(&self.scope)?;
         // R9: a body that names its own key is stored only under it
+        if !v.owns_key(&key)? {
+            return Err(refuse(md::MD_VALUE_MALFORMED));
+        }
         if let Some(own) = v.self_key()?
             && own.encode(&self.scope)? != key
         {
