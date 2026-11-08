@@ -394,6 +394,31 @@
       }
     },
     {
+      "operation": "system.observability.config.validate",
+      "method": "POST",
+      "path_template": "/v1/system/observability/config/validate",
+      "authorities": ["node"],
+      "class": { "kind": "builtin" },
+      "action": { "fixed": "mgmt:system.observability.config.validate" },
+      "body": { "kind": "json", "max_bytes": 65536 },
+      "idempotency": "not_applicable",
+      "revision": "none",
+      "async_kind": null,
+      "feature": "API-B26",
+      "channel_delegable": false,
+      "channel_group": null,
+      "page_bounds": null,
+      "dev_only": false,
+      "audit_code": null,
+      "request_schema": "TelemetrySinksDocument",
+      "response_schema": "TelemetrySinksValidation",
+      "openapi": {
+        "summary": "Validate a candidate export-sink document (nv-stx.telemetry-sinks.v1) for this node's system scope, with no side effects: nothing is stored, built, connected or audited (WP-D3-22 task 3; the validate subresource of S/observability/config, SEAM-17 §3.12 Observability row, as POST /v1/system/config/validate is of the node config; SEAM-18 §3.29, §3.32, INV-TEL-06, CT-TEL-11). Guard order: an unrestricted node.admin session (401, 403), no query (422 MGT_FIELD_INVALID on query), the body at most 65536 bytes (413), then the document. Ill-formed (S3-S7: the schema, at most 16 sinks, name [a-z][a-z0-9-]{0,62} unique, kind otlp|vendor_export|nvstx_cluster|worm_s3|siem, endpoint lowercase https:// with a host, an optional port and path, printable ASCII, at most 2048 bytes, no userinfo, query or fragment, planes 1-4 distinct of logs|metrics|traces|audit, audit_ack durable (R2 kinds only) or none) is 422 MGT_FIELD_INVALID naming the first field's path in field_errors, never its value. Well formed but carrying audit on a sink that is not nvstx_cluster, worm_s3 or siem with audit_ack durable and the audit plane alone (an OTLP or vendor sink, a mixed plane set, no durable acknowledgment) is 422 validation_failed with detail_code TEL_AUDIT_SINK_UNQUALIFIED. A valid document answers each sink's name, kind and planes, never its endpoint; audit_copy is unavailable for an audit sink (acceptance is not qualification evidence, SEAM-18 §3.7) and null otherwise",
+        "success": { "status": 200, "description": "The document is valid for this node's system scope" },
+        "problems": [401, 403, 413, 422, 500, 503]
+      }
+    },
+    {
       "operation": "discovery.system_health.get",
       "method": "GET",
       "path_template": "/v1/system/health",

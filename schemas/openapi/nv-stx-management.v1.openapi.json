@@ -952,6 +952,80 @@
         "required": ["authority_scope", "node_id", "as_of", "status", "components", "dependencies"],
         "type": "object"
       },
+      "TelemetrySinksDocument": {
+        "additionalProperties": false,
+        "description": "The candidate export-sink document nv-stx.telemetry-sinks.v1 (SEAM-18 §3.29; WP-D3-22 task 3, owner rulings S4-S7), validated by nv_stx_telemetry::export::sink::SinkSet::configure; the full shape is schemas/telemetry/telemetry-sinks.v1.schema.json. The S2 audit rule (an audit sink is nvstx_cluster, worm_s3 or siem with audit_ack durable and the audit plane alone) is checked after the shape and is not expressible here",
+        "properties": {
+          "schema": { "const": "nv-stx.telemetry-sinks.v1" },
+          "sinks": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "audit_ack": {
+                  "description": "durable only for nvstx_cluster, worm_s3 and siem",
+                  "enum": ["durable", "none"],
+                  "type": "string"
+                },
+                "endpoint": {
+                  "description": "Class S3: never echoed. Lowercase https://, a host, an optional port 1-65535 and path; printable ASCII; no userinfo, query or fragment",
+                  "maxLength": 2048,
+                  "pattern": "^https://[^/?#@]+(/[^?#]*)?$",
+                  "type": "string"
+                },
+                "kind": {
+                  "enum": ["otlp", "vendor_export", "nvstx_cluster", "worm_s3", "siem"],
+                  "type": "string"
+                },
+                "name": {
+                  "description": "Unique in the document",
+                  "pattern": "^[a-z][a-z0-9-]{0,62}$",
+                  "type": "string"
+                },
+                "planes": {
+                  "items": { "enum": ["logs", "metrics", "traces", "audit"], "type": "string" },
+                  "maxItems": 4,
+                  "minItems": 1,
+                  "type": "array",
+                  "uniqueItems": true
+                }
+              },
+              "required": ["name", "kind", "endpoint", "planes", "audit_ack"],
+              "type": "object"
+            },
+            "maxItems": 16,
+            "type": "array"
+          }
+        },
+        "required": ["schema", "sinks"],
+        "type": "object"
+      },
+      "TelemetrySinksValidation": {
+        "description": "A valid nv-stx.telemetry-sinks.v1 document as this node read it (nv-stx-mgmt-api observability::SinksValidationView): each sink's name, kind and planes in document order, never its endpoint. audit_copy is unavailable for an audit sink, because acceptance is not qualification evidence (SEAM-18 §3.7, ruling S8), and null for any other",
+        "properties": {
+          "schema": { "const": "nv-stx.telemetry-sinks.v1" },
+          "sinks": {
+            "items": {
+              "properties": {
+                "audit_copy": { "enum": ["unavailable", null] },
+                "kind": {
+                  "enum": ["otlp", "vendor_export", "nvstx_cluster", "worm_s3", "siem"],
+                  "type": "string"
+                },
+                "name": { "type": "string" },
+                "planes": {
+                  "items": { "enum": ["logs", "metrics", "traces", "audit"], "type": "string" },
+                  "type": "array"
+                }
+              },
+              "required": ["name", "kind", "planes", "audit_copy"],
+              "type": "object"
+            },
+            "type": "array"
+          }
+        },
+        "required": ["schema", "sinks"],
+        "type": "object"
+      },
       "TrustPolicyDocument": {
         "description": "A trust-policy.v1 document (schemas/formats/trust-policy.v1.schema.json; SEAM-19 §3.15), sent as its exact JSON bytes, which the node journals unchanged in record 0x8011. Permissive here: the agent parses it with TrustPolicy::from_json and refuses an unparseable, inadmissible or class-changing policy (S1.6 S6-R24)",
         "type": "object"
@@ -1853,6 +1927,41 @@
           "schema": { "pattern": "^nd_[0-9a-hjkmnp-tv-z]{26}$", "type": "string" }
         }
       ]
+    },
+    "/v1/system/observability/config/validate": {
+      "post": {
+        "operationId": "system.observability.config.validate",
+        "requestBody": {
+          "content": {
+            "application/json": { "schema": { "$ref": "#/components/schemas/TelemetrySinksDocument" } }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/TelemetrySinksValidation" } }
+            },
+            "description": "The document is valid for this node's system scope"
+          },
+          "401": { "$ref": "#/components/responses/Problem" },
+          "403": { "$ref": "#/components/responses/Problem" },
+          "413": { "$ref": "#/components/responses/Problem" },
+          "422": { "$ref": "#/components/responses/Problem" },
+          "500": { "$ref": "#/components/responses/Problem" },
+          "503": { "$ref": "#/components/responses/Problem" }
+        },
+        "security": [{ "session": [] }],
+        "summary": "Validate a candidate export-sink document (nv-stx.telemetry-sinks.v1) for this node's system scope, with no side effects: nothing is stored, built, connected or audited (WP-D3-22 task 3; the validate subresource of S/observability/config, SEAM-17 §3.12 Observability row, as POST /v1/system/config/validate is of the node config; SEAM-18 §3.29, §3.32, INV-TEL-06, CT-TEL-11). Guard order: an unrestricted node.admin session (401, 403), no query (422 MGT_FIELD_INVALID on query), the body at most 65536 bytes (413), then the document. Ill-formed (S3-S7: the schema, at most 16 sinks, name [a-z][a-z0-9-]{0,62} unique, kind otlp|vendor_export|nvstx_cluster|worm_s3|siem, endpoint lowercase https:// with a host, an optional port and path, printable ASCII, at most 2048 bytes, no userinfo, query or fragment, planes 1-4 distinct of logs|metrics|traces|audit, audit_ack durable (R2 kinds only) or none) is 422 MGT_FIELD_INVALID naming the first field's path in field_errors, never its value. Well formed but carrying audit on a sink that is not nvstx_cluster, worm_s3 or siem with audit_ack durable and the audit plane alone (an OTLP or vendor sink, a mixed plane set, no durable acknowledgment) is 422 validation_failed with detail_code TEL_AUDIT_SINK_UNQUALIFIED. A valid document answers each sink's name, kind and planes, never its endpoint; audit_copy is unavailable for an audit sink (acceptance is not qualification evidence, SEAM-18 §3.7) and null otherwise",
+        "x-nv-stx-action": "mgmt:system.observability.config.validate",
+        "x-nv-stx-authority": ["node"],
+        "x-nv-stx-channel-delegable": false,
+        "x-nv-stx-dev-only": false,
+        "x-nv-stx-feature": "API-B26",
+        "x-nv-stx-idempotency": "not_applicable",
+        "x-nv-stx-listener": "agent.mgmt",
+        "x-nv-stx-route-class": "Builtin"
+      }
     },
     "/v1/system/plugin-packages/uploads": {
       "post": {

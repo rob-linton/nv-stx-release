@@ -483,6 +483,16 @@ async fn route<S: AsyncRead + Unpin>(
     if head.method == "PUT" && head.target == nv_stx_mgmt_api::trust::TRUST_PATH {
         return package::trust_update_route(s, head, &session, host, request).await;
     }
+    // WP-D3-22 task 3: the sink-document check takes node.admin before it reads its body, which may exceed 16 KiB
+    if head.method == "POST"
+        && head
+            .target
+            .split_once('?')
+            .map_or(head.target.as_str(), |(p, _)| p)
+            == nv_stx_mgmt_api::observability::VALIDATE_PATH
+    {
+        return super::observability::route(s, head, &session, host).await;
+    }
     let rq = match small(s, head).await {
         Ok(rq) => rq,
         Err(r) => return Answer::Refused(r),
@@ -542,6 +552,8 @@ async fn route<S: AsyncRead + Unpin>(
         "discovery.system_health.get" => system_health(host),
         // S4.2 c: typed search through the CP-019 broker, for the session's own principal (SEAM-03 OD-MD-09)
         "search.query" => super::search::search(&rq.body, &session, host).await,
+        // served above, before the body is read (WP-D3-22 task 3)
+        "system.observability.config.validate" => concealed(),
         // S1.6 S6-R15: node.admin sees every operation, any other session only those it initiated
         "operations.list" => operations_list(&session, host),
         "operations.get" => operations_get(&params, &session, host),

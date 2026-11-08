@@ -444,12 +444,13 @@ mod tests {
         assert_eq!(e.retry(), RetryClass::No);
     }
 
-    /// MD, PF, DEP, EXT, S3, ID, MGT, NET, ADM, CON and IO: the generated constants, kinds, default retry classes and
-    /// default effects equal the values hand-copied into
-    /// schemas/errors/fixtures/{md,pf,dep,ext,s3,id,mgt,net,adm,con,io}/codes.v1.json (from the SEAM-20 §3.6 tables;
+    /// MD, PF, DEP, EXT, S3, ID, MGT, NET, ADM, CON, IO and TEL: the generated constants, kinds, default retry classes
+    /// and default effects equal the values hand-copied into
+    /// schemas/errors/fixtures/{md,pf,dep,ext,s3,id,mgt,net,adm,con,io,tel}/codes.v1.json (from the SEAM-20 §3.6 tables;
     /// for S3 from the SEAM-07 §3.23 kinds and each kind's default; for ID from the SEAM-13 §6.1 table; for MGT from the
     /// SEAM-17 §3.8 table and the SEAM-20 §3.6 MGT registration; for NET from the SEAM-12 §6 table; for CON from the
-    /// SEAM-23 §6.1 table and the SEAM-20 §3.6 CON registration; for IO from the SEAM-05 §6 table), and every
+    /// SEAM-23 §6.1 table and the SEAM-20 §3.6 CON registration; for IO from the SEAM-05 §6 table; for TEL from SEAM-20
+    /// §3.6's TEL row and the SEAM-18 owner's ruling S1), and every
     /// registered code of the domain is in the fixture (CT-ERR-02). The name predates the later domains and is kept because committed verification manifests
     /// cite it.
     #[test]
@@ -532,6 +533,14 @@ mod tests {
                 // the ten registered SEAM-05 §6 rows (nine since SEAM-20 0.21, IO_NOT_RELEASED since SEAM-05 0.5);
                 // `positions` keys start with 0x and are skipped
                 10,
+            ),
+            (
+                include_str!("../../../schemas/errors/fixtures/tel/codes.v1.json"),
+                "TEL_",
+                0x12,
+                // the two registered TEL codes, ordinals 1 and 3 (TEL_AUDIT_SINK_UNQUALIFIED, WP-D3-22 task 3; oracle:
+                // the SEAM-18 owner's ruling S1)
+                2,
             ),
         ] {
             let mut seen = 0;

@@ -781,6 +781,10 @@ fn cli_calls_resolve_to_their_operations() {
             }),
         ),
         ("system health show", get(Command::SystemHealthShow)),
+        (
+            "system observability validate",
+            client.observability_validate_head(2).unwrap(),
+        ),
         ("config show", get(Command::ConfigShow)),
         ("me show", get(Command::MeShow)),
         ("search", client.search_head(2).unwrap()),
@@ -2142,4 +2146,160 @@ fn the_me_show_verb() {
     for bad in [extra.as_str(), r#"{"node_id":"nd_x"}"#, "not json"] {
         assert_eq!(me_table(bad.as_bytes()), None, "{bad}");
     }
+}
+
+/// Serves one connection: keeps the request head and exactly its `Content-Length` body bytes, answers `status` with
+/// `body` (JSON for a 2xx, a problem otherwise) and closes.
+fn serve_capture(
+    cfg: Arc<ServerConfig>,
+    status: u16,
+    body: String,
+) -> (u16, std::sync::mpsc::Receiver<Vec<u8>>) {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let Ok((tcp, _)) = l.accept() else { return };
+        let mut tls = StreamOwned::new(ServerConnection::new(cfg).unwrap(), tcp);
+        let mut req = Vec::new();
+        let mut b = [0u8; 1];
+        while tls.read(&mut b).unwrap_or(0) != 0 {
+            req.push(b[0]);
+            if let Some(at) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                let head = String::from_utf8_lossy(&req[..at]).to_ascii_lowercase();
+                let len: usize = head
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length: "))
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0);
+                if req.len() >= at + 4 + len {
+                    break;
+                }
+            }
+        }
+        let _ = tx.send(req);
+        let kind = if status < 300 {
+            "application/json"
+        } else {
+            "application/problem+json"
+        };
+        let resp = format!(
+            "HTTP/1.1 {status} X\r\ncontent-type: {kind}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = tls.write_all(resp.as_bytes());
+        tls.conn.send_close_notify();
+        let _ = tls.flush();
+    });
+    (port, rx)
+}
+
+/// WP-D3-22 task 3, `system observability validate --file <sinks.json>`.
+/// - ALLOW: the verb parses; it sends `POST /v1/system/observability/config/validate` with the JSON Content-Type, the
+///   session token and the file's exact bytes; a 200 prints the body (`--output json` byte-equal) and exits 0.
+/// - DENY: a 422 problem (the server's `TEL_AUDIT_SINK_UNQUALIFIED`) prints the problem and exits 2, the SEAM-20 §3.26
+///   row of `validation_failed` (schemas/errors/cli-exit-codes.v1.toml); a 403 exits 4 (`permission_denied`).
+/// - DENY (usage, nothing sent): no `--file`, an extra word, `--if-match` or `--idempotency-key` on this verb,
+///   `--file` on another verb, an unreadable file and a file over 65536 bytes all exit 2.
+#[test]
+fn the_observability_validate_verb() {
+    let g = ["--endpoint", "https://h:1", "--ca-file", "/c"];
+    let parse = |words: &[&str]| parse_argv(&[&g[..], words].concat()).map(|r| r.command);
+    let words = ["system", "observability", "validate"];
+    assert_eq!(
+        parse(&[&words[..], &["--file", "/s.json"]].concat()),
+        Ok(Command::ObservabilityValidate {
+            file: PathBuf::from("/s.json")
+        })
+    );
+    assert!(USAGE.contains("system observability validate --file <sinks.json>"));
+    for bad in [
+        &words[..],
+        &[&words[..], &["--file", "/s.json", "x"]].concat(),
+        &[&words[..], &["--file", "/s.json", "--if-match", "7"]].concat(),
+        &[
+            &words[..],
+            &["--file", "/s.json", "--idempotency-key", "abcdefghijklmnop"],
+        ]
+        .concat(),
+        &["system", "health", "show", "--file", "/s.json"],
+        &["system", "observability", "--file", "/s.json"],
+    ] {
+        assert!(parse(bad).is_err(), "{bad:?}");
+    }
+
+    let d = tmp("obsvalidate");
+    std::fs::create_dir_all(&d).unwrap();
+    // bytes a re-encoding would change: spacing, member order and no trailing newline
+    let doc = br#"{ "sinks":[{"name":"worm","kind":"worm_s3","endpoint":"https:\/\/worm.example:8443/a","planes":["audit"],"audit_ack":"durable"}],"schema" :"nv-stx.telemetry-sinks.v1"}"#.to_vec();
+    let file = d.join("sinks.json");
+    std::fs::write(&file, &doc).unwrap();
+    let (cfg, ca) = card(&d);
+    let run_once = |status: u16, answer: &str, output: Output, f: &Path| {
+        let (port, rx) = serve_capture(Arc::clone(&cfg), status, answer.to_owned());
+        let mut r = remote(port, ca.clone());
+        r.token_file = Some(token_file(&d, "tok", "nvx1a_secretvalue\n", 0o600));
+        r.command = Command::ObservabilityValidate {
+            file: f.to_path_buf(),
+        };
+        r.output = output;
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = run(&r, &mut out, &mut err);
+        let req = rx.recv_timeout(Duration::from_millis(500)).ok();
+        (code, out, req)
+    };
+
+    // ALLOW
+    let answer = r#"{"schema":"nv-stx.telemetry-sinks.v1","sinks":[{"name":"worm","kind":"worm_s3","planes":["audit"],"audit_copy":"unavailable"}]}"#;
+    let (code, out, req) = run_once(200, answer, Output::Json, &file);
+    assert_eq!(code, 0);
+    assert_eq!(out, answer.as_bytes(), "json is the body unchanged");
+    let req = req.expect("the request was sent");
+    let at = req.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+    let head = std::str::from_utf8(&req[..at + 4]).unwrap();
+    assert!(
+        head.starts_with("POST /v1/system/observability/config/validate HTTP/1.1\r\n"),
+        "{head}"
+    );
+    for line in [
+        "Content-Type: application/json".to_owned(),
+        format!("Content-Length: {}", doc.len()),
+        "Authorization: Bearer nvx1a_secretvalue".to_owned(),
+    ] {
+        assert!(head.contains(&format!("\r\n{line}\r\n")), "{line}: {head}");
+    }
+    assert!(!head.contains("Idempotency-Key"), "{head}");
+    assert_eq!(&req[at + 4..], &doc[..], "the file's exact bytes");
+
+    // DENY: the server's refusals exit by their problem
+    let unqualified = "{\"type\":\"urn:nv-stx:problem:validation_failed\",\"title\":\"Validation failed\",\"status\":422,\
+\"code\":\"validation_failed\",\"detail_code\":\"TEL_AUDIT_SINK_UNQUALIFIED\",\"detail\":\"Audit can be configured only for a \
+qualified sink with durable acknowledgment.\",\"request_id\":\"rq_00000000000000000000000000\",\"retry\":{\"class\":\"no\"},\
+\"effect\":\"none\"}";
+    let (code, out, req) = run_once(422, unqualified, Output::Table, &file);
+    assert_eq!(code, 2, "validation_failed exits 2");
+    assert!(req.is_some());
+    assert!(
+        String::from_utf8(out)
+            .unwrap()
+            .contains("TEL_AUDIT_SINK_UNQUALIFIED")
+    );
+    let denied = "{\"type\":\"urn:nv-stx:problem:permission_denied\",\"title\":\"Permission denied\",\"status\":403,\
+\"code\":\"permission_denied\",\"detail_code\":\"AUZ_DENIED\",\"detail\":\"Denied.\",\
+\"request_id\":\"rq_00000000000000000000000000\",\"retry\":{\"class\":\"no\"},\"effect\":\"none\"}";
+    let (code, _, _) = run_once(403, denied, Output::Table, &file);
+    assert_eq!(code, 4, "permission_denied exits 4");
+
+    // DENY (usage): an unreadable file and an oversized one are refused before anything is sent
+    let (code, out, req) = run_once(200, answer, Output::Table, &d.join("absent.json"));
+    assert_eq!((code, out.is_empty(), req.is_none()), (2, true, true));
+    let big = d.join("big.json");
+    std::fs::write(
+        &big,
+        vec![b' '; nv_stx_mgmt_api::observability::MAX_BODY_BYTES + 1],
+    )
+    .unwrap();
+    let (code, out, req) = run_once(200, answer, Output::Table, &big);
+    assert_eq!((code, out.is_empty(), req.is_none()), (2, true, true));
+    let _ = std::fs::remove_dir_all(d);
 }

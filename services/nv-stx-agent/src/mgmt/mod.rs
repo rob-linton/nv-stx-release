@@ -17,6 +17,8 @@ pub(crate) mod core_audit;
 pub(crate) mod identity;
 pub(crate) mod listener;
 pub(crate) mod local;
+// WP-D3-22 task 3: POST /v1/system/observability/config/validate, the export-sink document check
+pub(crate) mod observability;
 pub(crate) mod operations;
 pub(crate) mod package;
 pub(crate) mod package_audit;
