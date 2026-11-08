@@ -48,7 +48,8 @@ fn entry(artifact: &str, failed: bool) -> CacheEntry {
         artifact: artifact.to_owned(),
         stream_sha256: "22".repeat(32),
         size: 4096,
-        kind: "core".to_owned(),
+        // a plugin: the packages group (a core artifact needs core_upgrade, SEAM-17 §3.14 ByArtifactKind)
+        kind: "plugin".to_owned(),
         package_id: "nv-stx-core".to_owned(),
         release_id: "rl_test".to_owned(),
         version: "0.1.0".to_owned(),
@@ -68,6 +69,7 @@ fn entry(artifact: &str, failed: bool) -> CacheEntry {
         source: "upload".to_owned(),
         uploaded_by: "pr_test".to_owned(),
         imported_at_unix_ms: 1,
+        quarantined: false,
         last_used_at_unix_ms: 1,
     }
 }
@@ -234,12 +236,12 @@ fn a_stage_job_freezes_its_targets_and_is_recorded_and_only_its_devices_are_a_re
             ),
             (
                 serde_json::json!(GOOD),
-                serde_json::json!("core"),
+                serde_json::json!("plugin"),
                 serde_json::json!("stage"),
                 serde_json::json!("created"),
                 serde_json::json!(admin_id),
                 serde_json::json!([{"node_id": a, "group_index": 0}]),
-                serde_json::json!({"desired": 0, "waiting": 1}),
+                serde_json::json!({"desired": 0, "waiting": 1, "downloading": 0, "verifying": 0, "staged": 0, "failed": 0}),
             ),
             "{body}"
         );

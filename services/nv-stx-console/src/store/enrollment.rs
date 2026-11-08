@@ -671,6 +671,10 @@ pub(crate) struct CacheEntry {
     pub(crate) uploaded_by: String,
     pub(crate) imported_at_unix_ms: u64,
     pub(crate) last_used_at_unix_ms: u64,
+    /// The executor found the cached bytes no longer matching `stream_sha256` and `size` (WP-D1-02 E2;
+    /// `CON_PACKAGE_INTEGRITY`): no job takes it and no byte of it is served until a re-import replaces the bytes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) quarantined: bool,
 }
 
 /// One frozen target of a deployment job (SEAM-23 §3.18.1 `FrozenTarget`): the card, its rollout group, and the
@@ -733,11 +737,18 @@ pub(crate) struct DeviceRollout {
     pub(crate) job: String,
     /// `nd_…`.
     pub(crate) node_id: String,
-    /// §3.18.2, snake case: `desired` | `waiting` (slice 8 writes only these two, at creation).
+    /// §3.18.2 (`schemas/records/con/rollout-states.v1.json`), snake case: created `desired` or `waiting`, then moved
+    /// along an edge by the executor (WP-D1-02 E2).
     pub(crate) state: String,
     /// The `WaitReason` while `waiting`, snake case (`channel_unavailable`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) wait_reason: Option<String>,
+    /// The SEAM-20 code name while `failed` (or `ERR_OUTCOME_UNKNOWN` while `waiting` after an unknown outcome).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) error_code: Option<String>,
+    /// The card's upload session (`up_…`), from `verifying` on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) upload_id: Option<String>,
     pub(crate) attempt: u16,
     pub(crate) updated_unix_ms: u64,
 }

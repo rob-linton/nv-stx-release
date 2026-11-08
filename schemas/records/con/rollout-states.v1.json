@@ -1,0 +1,48 @@
+{
+  "x-nv-stx-seam": "SEAM-23",
+  "x-nv-stx-seam-version": "1.0",
+  "description": "Per-card rollout states, wait reasons and edges (SEAM-23 §3.18.2; nv-stx3's rulings of 8 November 2026). Append-only codes; 0 is invalid. `code` is the closed code con.rollout.state_changed carries (from/to, wait_reason); `name` is the console store's and API's spelling. `edges` are the only transitions a rollout record and its audit record may make; Installing -> Cancelled is not one. Downloading -> Failed is a definite non-retryable refusal (SEAM-20 retry class no/after_change/refresh), including the console's own cache integrity fault. The console's RolloutState and WaitReason are tested against this file.",
+  "states": [
+    {"code": 1, "name": "desired"},
+    {"code": 2, "name": "waiting"},
+    {"code": 3, "name": "downloading"},
+    {"code": 4, "name": "verifying"},
+    {"code": 5, "name": "staged"},
+    {"code": 6, "name": "installing"},
+    {"code": 7, "name": "active"},
+    {"code": 8, "name": "failed"},
+    {"code": 9, "name": "cancelled"}
+  ],
+  "wait_reasons": [
+    {"code": 1, "name": "rollout_turn"},
+    {"code": 2, "name": "transfer_slots"},
+    {"code": 3, "name": "channel_unavailable"},
+    {"code": 4, "name": "channel_busy"},
+    {"code": 5, "name": "dependencies"},
+    {"code": 6, "name": "offline_safety"},
+    {"code": 7, "name": "drain"},
+    {"code": 8, "name": "operator_pause"}
+  ],
+  "edges": [
+    ["desired", "waiting"],
+    ["desired", "downloading"],
+    ["desired", "cancelled"],
+    ["waiting", "downloading"],
+    ["waiting", "installing"],
+    ["waiting", "cancelled"],
+    ["downloading", "waiting"],
+    ["downloading", "verifying"],
+    ["downloading", "failed"],
+    ["downloading", "cancelled"],
+    ["verifying", "staged"],
+    ["verifying", "failed"],
+    ["verifying", "cancelled"],
+    ["staged", "waiting"],
+    ["staged", "installing"],
+    ["staged", "cancelled"],
+    ["installing", "active"],
+    ["installing", "waiting"],
+    ["installing", "failed"],
+    ["failed", "desired"]
+  ]
+}

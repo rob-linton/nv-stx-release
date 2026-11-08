@@ -300,6 +300,7 @@ message AuditDetails {
     ConDelegationUpdated con_delegation_updated = 720900;             // 0x000B0004, SEAM-23
     ConDesiredStateUpdated con_desired_state_updated = 720907;        // 0x000B000B, SEAM-23
     ConJobCreated con_job_created = 720911;                           // 0x000B000F, SEAM-23
+    ConRolloutStateChanged con_rollout_state_changed = 720912;        // 0x000B0010, SEAM-23
     TelAuditReserveTierChanged tel_audit_reserve_tier_changed = 786433; // 0x000C0001, SEAM-18
     TelAuditRefusalCeilingReached tel_audit_refusal_ceiling_reached = 786434; // 0x000C0002, SEAM-18
     RpcRequestRejected rpc_request_rejected = 983041;                 // 0x000F0001, SEAM-08 (0.15)
@@ -440,6 +441,19 @@ message ConJobCreated {
   uint32 action = 3;                            // closed code: 1 = stage; never 0
   uint32 targets = 4;                           // the included devices, >= 1
   uint32 excluded = 5;                          // the excluded devices
+}
+
+// con.rollout.state_changed: the console's executor moved one card's rollout along a SEAM-23 §3.18.2 edge
+// (schemas/records/con/rollout-states.v1.json; nv-stx3's rulings, 8 November 2026). A non-edge is refused.
+message ConRolloutStateChanged {
+  bytes job = 1;                                // 16 B, the DeploymentJobId (dj)
+  bytes node_id = 2;                            // 16 B, the card's NodeId
+  uint32 from = 3;                              // closed RolloutState code 1..=9
+  uint32 to = 4;                                // closed RolloutState code 1..=9; (from, to) an edge
+  uint32 wait_reason = 5;                       // closed WaitReason code 1..=8 iff to = waiting (2), else 0
+  string error_code = 6;                        // <= 64 B: the SEAM-20 code iff to = failed (8), or waiting with
+                                                // channel_unavailable after ERR_OUTCOME_UNKNOWN; else empty
+  uint32 attempt = 7;                           // >= 1
 }
 
 // con.delegation.updated: the card applied a console's con.delegation.update, journalling 0x8021 keys 11 and 13 in the

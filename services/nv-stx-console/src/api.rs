@@ -67,6 +67,7 @@ pub(crate) mod issuer;
 mod jobs;
 pub(crate) mod local;
 pub(crate) mod packages;
+pub(crate) mod rollout;
 
 /// The head and the body bound.
 pub(crate) const MAX_HEAD_BYTES: usize = 16 * 1024;
@@ -166,6 +167,12 @@ impl Console {
     #[cfg(test)]
     pub(crate) fn store(&self) -> &ConsoleStore {
         &self.store
+    }
+
+    /// The cached file of `artifact` (WP-D1-02 E2's executor tests write and corrupt it).
+    #[cfg(test)]
+    pub(crate) fn cache_file_for_test(&self, artifact: &str) -> Option<std::path::PathBuf> {
+        self.packages.cache_file(artifact)
     }
 
     /// The console over `store`, verifying passwords under `policy`; `None` if the CSPRNG, the dummy verifier or the
@@ -534,6 +541,8 @@ pub(crate) async fn serve(listener: TcpListener, acceptor: TlsAcceptor, console:
         }
     });
     let _sweep = AbortOnDrop(sweep);
+    // WP-D1-02 E2: the deployment executor over the live channels
+    let _executor = AbortOnDrop(tokio::spawn(rollout::run(Arc::clone(&console))));
     loop {
         let Ok((tcp, peer)) = listener.accept().await else {
             continue;

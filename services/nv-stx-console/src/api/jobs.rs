@@ -46,8 +46,6 @@ pub(crate) const MAX_TARGETS: usize = 64;
 const MAX_JOBS: usize = 1024;
 /// `ConJobCreated.action`: 1 = stage.
 const ACTION_STAGE: u32 = 1;
-/// The action group a card must delegate for an artifact to be staged on it (SEAM-23 §3.11).
-const PACKAGES_GROUP: &str = "packages";
 
 /// The create body.
 #[derive(Debug, Deserialize)]
@@ -80,6 +78,10 @@ struct TargetView<'a> {
 struct Counts {
     desired: u32,
     waiting: u32,
+    downloading: u32,
+    verifying: u32,
+    staged: u32,
+    failed: u32,
 }
 
 #[derive(Debug, Serialize)]
@@ -103,6 +105,8 @@ struct RolloutView<'a> {
     state: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     wait_reason: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error_code: Option<&'a str>,
     attempt: u16,
     updated_at: Rfc3339Millis,
 }
@@ -117,6 +121,10 @@ fn job_view<'a>(j: &'a DeploymentJob, rollouts: &[DeviceRollout]) -> Option<JobV
         match r.state.as_str() {
             "desired" => counts.desired = counts.desired.saturating_add(1),
             "waiting" => counts.waiting = counts.waiting.saturating_add(1),
+            "downloading" => counts.downloading = counts.downloading.saturating_add(1),
+            "verifying" => counts.verifying = counts.verifying.saturating_add(1),
+            "staged" => counts.staged = counts.staged.saturating_add(1),
+            "failed" => counts.failed = counts.failed.saturating_add(1),
             _ => {}
         }
     }
@@ -222,6 +230,7 @@ fn rollouts(console: &Console, id: &str) -> Answer {
                         node_id: &r.node_id,
                         state: &r.state,
                         wait_reason: r.wait_reason.as_deref(),
+                        error_code: r.error_code.as_deref(),
                         attempt: r.attempt,
                         updated_at: Rfc3339Millis::from_unix_millis(r.updated_unix_ms)?,
                     })
@@ -311,9 +320,11 @@ async fn create(
             let Some(entry) = e.cache.iter().find(|x| x.artifact == text) else {
                 return Err(con::CON_ARTIFACT_UNVERIFIED);
             };
-            if entry.precheck.steps.iter().any(|s| s.result == "fail") {
+            if entry.quarantined || entry.precheck.steps.iter().any(|s| s.result == "fail") {
                 return Err(con::CON_ARTIFACT_UNVERIFIED);
             }
+            // a core artifact's uploads are core_upgrade's (SEAM-17 §3.14 ByArtifactKind, nv-stx3's ruling)
+            let group = super::rollout::group_of(&entry.kind).name();
             let id = DeploymentJobId::generate(&mut entropy()).map_err(|_| err::ERR_INTERNAL)?;
             let dj = id.to_text();
             let mut targets = Vec::new();
@@ -331,7 +342,7 @@ async fn create(
                     excluded.push(exclude("not_registered"));
                     continue;
                 };
-                if !d.delegated_actions.iter().any(|a| a == PACKAGES_GROUP) {
+                if !d.delegated_actions.iter().any(|a| a == group) {
                     excluded.push(exclude("not_delegated"));
                     continue;
                 }
@@ -347,6 +358,8 @@ async fn create(
                     node_id: node_id.clone(),
                     state: if live { "desired" } else { "waiting" }.to_owned(),
                     wait_reason: (!live).then(|| "channel_unavailable".to_owned()),
+                    error_code: None,
+                    upload_id: None,
                     attempt: 0,
                     updated_unix_ms: now,
                 }));

@@ -385,6 +385,11 @@ impl RealConsole {
 
     /// One HTTP/1.1 request to `console.api` over the same pinned TLS 1.3 profile the card uses.
     fn ask(&self, req: String) -> (u16, String) {
+        self.ask_bytes(req.into_bytes())
+    }
+
+    /// [`Self::ask`] with a request of any bytes (a package chunk).
+    fn ask_bytes(&self, req: Vec<u8>) -> (u16, String) {
         let pin = TlsPin {
             anchor_sha256: self.anchor_sha256(),
             spki_sha256: None,
@@ -400,7 +405,7 @@ impl RealConsole {
                 .connect(ServerName::try_from(NAME.to_owned()).unwrap(), tcp)
                 .await
                 .unwrap();
-            tls.write_all(req.as_bytes()).await.unwrap();
+            tls.write_all(&req).await.unwrap();
             let mut out = Vec::new();
             let _ = tls.read_to_end(&mut out).await;
             let text = String::from_utf8(out).unwrap();
@@ -1543,4 +1548,214 @@ fn a_narrowing_changes_the_delegation_revision_on_both_ends_and_the_channel_stay
         console.log()
     );
     assert_eq!(card_view(&card, &binding_id)["channel"], "connected");
+}
+
+/// [`real_card_timed`] whose console channel serves the package upload routes (WP-D1-02 E1) from a store under
+/// `d/packages`, trusting `policy-fixture.json` (honoured by a `bed-probe-root` build only) and verifying with the BF3
+/// card facts the signed fixture targets.
+fn real_card_with_packages(d: &Path, last: u8) -> RealCard {
+    use crate::lifecycle::facts::installed_host_abis;
+    use crate::mgmt::package::PackageHost;
+    let fixtures =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas/formats/fixtures/artifact");
+    let fj = Arc::new(Mutex::new(FaultJournal {
+        store: Store::open_settled(&jdir(d), *node(last).as_bytes()).unwrap(),
+        fail_next: false,
+        force_read_only: false,
+    }));
+    let j: Arc<Mutex<dyn Journal>> = fj.clone();
+    let trust = d.join("trust");
+    std::fs::create_dir_all(&trust).unwrap();
+    std::fs::copy(
+        fixtures.join("policy-fixture.json"),
+        trust.join("policy.json"),
+    )
+    .unwrap();
+    std::fs::create_dir_all(d.join("packages")).unwrap();
+    let s = |v: &[&str]| v.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>();
+    let facts = nv_stx_package::PlatformFacts {
+        deployment_profile: nv_stx_package::DeploymentProfile::Bluefield,
+        host_class: None,
+        triple: "aarch64-unknown-linux-gnu".to_owned(),
+        cpu_features: s(&["aes", "crc", "lse", "neon", "sha2"]),
+        glibc: "2.39".to_owned(),
+        kernel: "6.8".to_owned(),
+        os: "ubuntu-24.04".to_owned(),
+        bsp: "BF-BSP-4.16.0".to_owned(),
+        doca: Some("3.5.0".to_owned()),
+        card: "bf3-b3220".to_owned(),
+        installed_abis: installed_host_abis(),
+        installed_dependencies: Vec::new(),
+    };
+    let packages = Arc::new(
+        PackageHost::open(
+            &d.join("packages"),
+            trust.join("policy.json"),
+            facts,
+            // inside the fixture policy's freshness window (issued 1793487600 s, max age 86400 s; the package tests'
+            // clock); the harness's WALL_MS is before it, so the card would refuse DEP_REVOCATION_STALE
+            1_793_491_200_000,
+            Arc::clone(&j),
+        )
+        .unwrap(),
+    );
+    let keys = keys_in(d);
+    let console = open_console(&j, &keys, Arc::new(FixedEpoch(KEY_EPOCH)), WALL_MS, E2E)
+        .unwrap()
+        .with_channel_timing(E2E_CHANNEL)
+        .with_packages(Some(Arc::clone(&packages)));
+    let host = Arc::new(
+        ClaimHost::open(j, node(last), WALL_MS)
+            .unwrap()
+            .0
+            .with_console(Some(Arc::new(console)))
+            .with_packages(Some(packages)),
+    );
+    let _restricted = local_claim(&host);
+    let admin = format!("Bearer {}", login(&host));
+    RealCard {
+        host,
+        journal: fj,
+        keys,
+        admin,
+    }
+}
+
+/// WP-D1-02 E2, the XO's e2e: a real console moves a stage job to `staged` on an in-process card. The administrator
+/// uploads the signed fixture (a `core` artifact) into the console's cache through its upload routes, approves the card
+/// for `packages` and `core_upgrade` (SEAM-17 §3.14 ByArtifactKind), and creates a stage job. The console's executor
+/// re-checks the cached bytes, reserves, chunks and completes the upload over the nvcc/1 channel, and the card serves
+/// each call as the binding's console delegate, verifying the artifact itself. In a `bed-probe-root` build, which
+/// trusts the fixture key, the card verifies and stages it: the rollout is `staged`, the job `completed`, and the card's
+/// staging area holds the digest. A default build does not trust the fixture key, so the card's own verification
+/// refuses it (never the channel): the rollout is `failed` with that `DEP_*` code and the job `completed_with_failures`.
+#[test]
+fn a_stage_job_on_the_real_console_moves_the_in_process_card_to_staged() {
+    const DIGEST: &str = "sha256:5f72b7174b00adfd89c1e1bb54df458eeb762772692a331b64f76527ff9c5c96";
+    let console = RealConsole::start("rollout");
+    let d = tmp("real-rollout");
+    let card = real_card_with_packages(&d.0, 0x3b);
+    let _binding = activate_with(
+        &card,
+        &console,
+        0x3b,
+        &["observe", "packages", "core_upgrade"],
+    );
+    let token = console.admin_token();
+    wait_for("the console's channel view connected", &console, || {
+        console_channel(&console, &token, &node(0x3b)) == "connected"
+    });
+
+    // the artifact into the console's cache, through its upload routes
+    let nvx = std::fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../schemas/formats/fixtures/artifact/valid-signed-fixture.nvx"),
+    )
+    .unwrap();
+    let uploads = nv_stx_mgmt_api::package::UPLOADS_PATH;
+    let body = serde_json::json!({
+        "artifact_kind": "core",
+        "release": {"package_id": "nv-stx-fixture", "release_id": "fixture-0.3.0", "version": "0.3.0"},
+        "expected_digest": DIGEST,
+        "total_size": nvx.len(),
+    })
+    .to_string();
+    let head = |method: &str, path: &str, extra: &str, len: usize| {
+        format!(
+            "{method} {path} HTTP/1.1\r\nhost: {NAME}:{}\r\nauthorization: Bearer {token}\r\n{extra}\
+             content-length: {len}\r\n\r\n",
+            console.port
+        )
+    };
+    let (st, out) = console.ask(
+        head(
+            "POST",
+            uploads,
+            "idempotency-key: ik_e2e_rollout_reserve_01\r\ncontent-type: application/json\r\n",
+            body.len(),
+        ) + &body,
+    );
+    assert_eq!(st, 201, "console reserve: {out}");
+    let up = json(&out)["upload_id"].as_str().unwrap().to_owned();
+    let sha = nv_stx_package::digest::hex(&nv_stx_package::sha256(&nvx));
+    let mut req = head(
+        "PUT",
+        &format!("{uploads}/{up}/chunks/0"),
+        &format!("nv-stx-chunk-sha256: {sha}\r\ncontent-type: application/octet-stream\r\n"),
+        nvx.len(),
+    )
+    .into_bytes();
+    req.extend_from_slice(&nvx);
+    let (st, out) = console.ask_bytes(req);
+    assert_eq!(st, 200, "console chunk: {out}");
+    let (st, out) = console.ask(head(
+        "POST",
+        &format!("{uploads}/{up}/complete"),
+        "idempotency-key: ik_e2e_rollout_complete_1\r\n",
+        0,
+    ));
+    assert_eq!(st, 202, "console complete: {out}");
+    wait_for("the console's upload verified", &console, || {
+        let (_, out) = console.ask(head("GET", &format!("{uploads}/{up}"), "", 0));
+        json(&out)["state"] == "verified"
+    });
+
+    // the stage job
+    let body = serde_json::json!({
+        "artifact": DIGEST,
+        "action": "stage",
+        "targets": {"devices": [node(0x3b).to_text()]},
+    })
+    .to_string();
+    let (st, out) = console.ask(
+        head(
+            "POST",
+            "/v1/system/deployment-jobs",
+            "idempotency-key: ik_e2e_rollout_job_00001\r\ncontent-type: application/json\r\n",
+            body.len(),
+        ) + &body,
+    );
+    assert_eq!(st, 201, "job create: {out}; console log: {}", console.log());
+    let dj = json(&out)["id"].as_str().unwrap().to_owned();
+    let devices = || {
+        let (st, out) = console.ask(head(
+            "GET",
+            &format!("/v1/system/deployment-jobs/{dj}/devices"),
+            "",
+            0,
+        ));
+        assert_eq!(st, 200, "{out}");
+        json(&out)["items"][0].clone()
+    };
+    wait_for("the card's rollout terminal", &console, || {
+        matches!(devices()["state"].as_str(), Some("staged" | "failed"))
+    });
+    let r = devices();
+    let (st, out) = console.ask(head(
+        "GET",
+        &format!("/v1/system/deployment-jobs/{dj}"),
+        "",
+        0,
+    ));
+    assert_eq!(st, 200, "{out}");
+    let job = json(&out);
+    if cfg!(feature = "bed-probe-root") {
+        assert_eq!(r["state"], "staged", "{r}; console log: {}", console.log());
+        assert_eq!(job["state"], "completed", "{job}");
+        let staged: Vec<String> = std::fs::read_dir(d.0.join("packages/staged"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(staged, vec![DIGEST.to_owned()]);
+    } else {
+        // the card's own verification refused it: the fixture key is trusted only in a bed-probe-root build
+        assert_eq!(r["state"], "failed", "{r}; console log: {}", console.log());
+        assert!(
+            r["error_code"]
+                .as_str()
+                .is_some_and(|c| c.starts_with("DEP_")),
+            "{r}"
+        );
+        assert_eq!(job["state"], "completed_with_failures", "{job}");
+    }
 }

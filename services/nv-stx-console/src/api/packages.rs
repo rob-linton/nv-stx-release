@@ -112,6 +112,11 @@ fn digest_hex(artifact: &str) -> Option<&str> {
 }
 
 impl Packages {
+    /// The cached file of `artifact` (`sha256:<hex>`), whether or not it exists.
+    pub(crate) fn cache_file(&self, artifact: &str) -> Option<PathBuf> {
+        digest_hex(artifact).map(|h| self.cache.join(format!("{h}.nvx")))
+    }
+
     /// Opens `<state>/packages`: clears the upload area (sessions are in memory) and removes every cache file without
     /// an entry in `store` (nv-stx3's condition 3: a file whose entry never committed is never adopted).
     pub(crate) fn open(state_dir: &Path, store: &ConsoleStore) -> io::Result<Self> {
@@ -598,6 +603,7 @@ fn precheck(now: u64, path: &Path, u: &Upload, pdk: bool) -> Result<CacheEntry, 
         uploaded_by: u.owner.clone(),
         imported_at_unix_ms: now,
         last_used_at_unix_ms: now,
+        quarantined: false,
     })
 }
 
@@ -618,10 +624,16 @@ fn cache(c: &Console, part: &Path, entry: CacheEntry) -> Result<CacheEntry, Uplo
     let done = c.store.transact(|e: &Enrollment| {
         // an entry is kept only with its file at its size; an entry whose file is gone takes these bytes and a new
         // record (no cache entry without its file)
-        if let Some(have) = e.cache.iter().find(|x| x.artifact == entry.artifact)
+        let have = e.cache.iter().find(|x| x.artifact == entry.artifact);
+        if let Some(have) = have.filter(|h| !h.quarantined)
             && fs::metadata(&dst).is_ok_and(|m| m.is_file() && m.len() == have.size)
         {
             return Ok::<_, StoreError>((Vec::new(), have.clone()));
+        }
+        // a quarantined entry (WP-D1-02 E2) takes these verified bytes and keeps the jobs that pin it
+        let mut entry = entry.clone();
+        if let Some(have) = have {
+            entry.pinned_by.clone_from(&have.pinned_by);
         }
         // the bytes first, durable, then the entry: a crash between leaves a file with no entry, removed at start
         let synced = File::open(part)

@@ -103,6 +103,11 @@ impl Journal for FaultJournal {
     fn node_id(&self) -> Option<[u8; 16]> {
         Some(self.store.node_id())
     }
+    // the wrapped store's share: without it the package routes refuse every reserve (ERR_RESERVE_EXHAUSTED, fail
+    // closed), as a journal that cannot report its share must
+    fn state_share(&self) -> Option<(u64, u64)> {
+        <Store as Journal>::state_share(&self.store)
+    }
 }
 
 /// A node over the journal in `d`, with the console store and its key store (kept in `d` across restarts), and a

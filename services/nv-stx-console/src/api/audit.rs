@@ -58,6 +58,8 @@ pub(crate) const ACTION_GRANTS_REVOKE: u32 = 16;
 pub(crate) const ACTION_GRANTS_REDEEM: u32 = 17;
 /// SEAM-17 audit code 26, `system.deployment_jobs.create` (nv-stx3's ruling, 8 November 2026).
 pub(crate) const ACTION_JOBS_CREATE: u32 = 26;
+/// SEAM-17 audit code 27, `console.deployment_jobs.rollout` (nv-stx3's ruling, 8 November 2026): the executor's moves.
+pub(crate) const ACTION_JOBS_ROLLOUT: u32 = 27;
 /// SEAM-18 §3.7 refusal folding: one record per key per window ...
 pub(crate) const FOLD_WINDOW_MS: u64 = 60_000;
 /// ... and at most this many source keys with records of their own, then one overflow key: per kind at most

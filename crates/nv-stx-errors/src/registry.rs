@@ -521,9 +521,9 @@ mod tests {
                 include_str!("../../../schemas/errors/fixtures/con/codes.v1.json"),
                 "CON_",
                 0x17,
-                // all 35 SEAM-23 §6.1 ordinals (32 at SEAM-20 0.17; CON_CLAMP_MAP_FULL, ordinal 33, since 0.28;
-                // CON_LAST_ADMIN and CON_LOGIN_TAKEN, 34-35, WP-D1-01 T3)
-                35,
+                // all 36 SEAM-23 §6.1 ordinals (32 at SEAM-20 0.17; CON_CLAMP_MAP_FULL, ordinal 33, since 0.28;
+                // CON_LAST_ADMIN and CON_LOGIN_TAKEN, 34-35, WP-D1-01 T3; CON_PACKAGE_INTEGRITY, 36, WP-D1-02 E2)
+                36,
             ),
             (
                 include_str!("../../../schemas/errors/fixtures/io/codes.v1.json"),

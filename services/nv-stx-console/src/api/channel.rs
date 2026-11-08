@@ -62,8 +62,8 @@ use nv_stx_console_proto::binding::ConsoleRole;
 use nv_stx_console_proto::cbor::BodyError;
 use nv_stx_console_proto::envelope::{
     BodyDescriptor, ChannelOp, ChannelRequest, ChannelResponse, DELEGATION_TTL_MS,
-    DELEGATION_UPDATE_OP, DelegationAnswer, DelegationUpdate, RENEW_OP, RenewRequest,
-    RenewResponse, is_renew_operation_key,
+    DELEGATION_UPDATE_OP, DelegationAnswer, DelegationUpdate, HttpMethod, RENEW_OP, RenewRequest,
+    RenewResponse, RequestHeader, is_renew_operation_key,
 };
 use nv_stx_console_proto::frame::{
     DEFAULT_MAX_FRAME_BODY, FLAG_END_STREAM, FrameError, FrameHeader, FrameType, HEADER_LEN, Side,
@@ -158,11 +158,36 @@ pub(crate) enum Settled {
     Unknown,
 }
 
-/// A delegation change handed to a live session, and where its outcome goes.
-struct Command {
-    pending: PendingDelegation,
-    reply: oneshot::Sender<Settled>,
+/// Console-originated work handed to a live session, and where its outcome goes.
+enum Command {
+    /// A delegation change, sent as `con.delegation.update`.
+    Delegation {
+        pending: PendingDelegation,
+        reply: oneshot::Sender<Settled>,
+    },
+    /// A channel-delegable node route (WP-D1-02 E2, the executor's): the card's RESPONSE goes to `reply`; a dropped
+    /// sender (a timeout or a lost session) is an unknown outcome.
+    Http {
+        op: HttpOp,
+        reply: oneshot::Sender<ChannelResponse>,
+    },
 }
+
+/// One node-route call over the channel (SEAM-23 §3.12 step 10 on the card): its method, path, action group,
+/// `operation_key`, allowlisted headers and inline body (at most `MAX_INLINE_BODY`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct HttpOp {
+    pub(crate) method: HttpMethod,
+    pub(crate) path: String,
+    pub(crate) group: ActionGroup,
+    pub(crate) operation_key: Option<String>,
+    pub(crate) headers: Vec<(RequestHeader, String)>,
+    pub(crate) body: Vec<u8>,
+}
+
+/// How long the console waits for the card's RESPONSE to an [`HttpOp`] before the outcome is unknown and the session
+/// closes (a chunk of `MAX_INLINE_BODY` or a reserve; the card answers from its own store).
+pub(crate) const HTTP_TTL_MS: u64 = 30_000;
 
 /// One live session in the table.
 struct Live {
@@ -301,7 +326,27 @@ impl Channels {
         let live = t.get(node).ok_or(con::CON_CHANNEL_DISCONNECTED)?;
         let (reply, rx) = oneshot::channel();
         live.commands
-            .try_send(Command { pending, reply })
+            .try_send(Command::Delegation { pending, reply })
+            .map_err(|e| match e {
+                mpsc::error::TrySendError::Full(_) => con::CON_CHANNEL_BUSY,
+                mpsc::error::TrySendError::Closed(_) => con::CON_CHANNEL_DISCONNECTED,
+            })?;
+        Ok(rx)
+    }
+
+    /// Hands `op` to `node`'s live session, which sends it as a REQUEST and passes the card's RESPONSE to the receiver
+    /// (a dropped sender is an unknown outcome). `CON_CHANNEL_DISCONNECTED` when no session is live,
+    /// `CON_CHANNEL_BUSY` when it already holds a command.
+    pub(crate) fn send_http(
+        &self,
+        node: &str,
+        op: HttpOp,
+    ) -> Result<oneshot::Receiver<ChannelResponse>, ErrorCode> {
+        let t = self.table();
+        let live = t.get(node).ok_or(con::CON_CHANNEL_DISCONNECTED)?;
+        let (reply, rx) = oneshot::channel();
+        live.commands
+            .try_send(Command::Http { op, reply })
             .map_err(|e| match e {
                 mpsc::error::TrySendError::Full(_) => con::CON_CHANNEL_BUSY,
                 mpsc::error::TrySendError::Closed(_) => con::CON_CHANNEL_DISCONNECTED,
@@ -932,6 +977,14 @@ struct Outstanding {
     deadline: Instant,
 }
 
+/// The console's one outstanding [`HttpOp`] REQUEST: its stream, ID, who waits for the RESPONSE and when it is overdue.
+struct HttpOutstanding {
+    stream: u64,
+    request_id: RequestId,
+    reply: oneshot::Sender<ChannelResponse>,
+    deadline: Instant,
+}
+
 /// The session loop after HELLO_ACK.
 #[allow(clippy::too_many_lines)]
 async fn run(
@@ -950,6 +1003,7 @@ async fn run(
         commands,
     } = io;
     let mut outstanding: Option<Outstanding> = None;
+    let mut http_out: Option<HttpOutstanding> = None;
     if let Some(p) = first {
         match send_update(send, st, p, None) {
             Ok(o) => outstanding = Some(o),
@@ -964,15 +1018,32 @@ async fn run(
     let mut last_seen = Instant::now();
     loop {
         tokio::select! {
-            cmd = commands.recv(), if inbox_open && outstanding.is_none() => {
-                let Some(Command { pending, reply }) = cmd else {
-                    inbox_open = false;
-                    continue;
-                };
-                match send_update(send, st, pending, Some(reply)) {
-                    Ok(o) => outstanding = Some(o),
-                    Err(code) => return session_error(send, code),
+            cmd = commands.recv(), if inbox_open && outstanding.is_none() && http_out.is_none() => {
+                match cmd {
+                    None => inbox_open = false,
+                    Some(Command::Delegation { pending, reply }) => match send_update(send, st, pending, Some(reply)) {
+                        Ok(o) => outstanding = Some(o),
+                        Err(code) => return session_error(send, code),
+                    },
+                    Some(Command::Http { op, reply }) => match send_http(send, st, &op) {
+                        Ok((stream, request_id)) => {
+                            http_out = Some(HttpOutstanding {
+                                stream,
+                                request_id,
+                                reply,
+                                deadline: Instant::now() + Duration::from_millis(HTTP_TTL_MS),
+                            });
+                        }
+                        Err(code) => return session_error(send, code),
+                    },
                 }
+            }
+            // no RESPONSE to the node-route call in its ttl: the outcome is unknown (the dropped reply says so), the
+            // session closes, and the caller reconciles by the call's operation_key on the next session
+            () = sleep_until_or_never(http_out.as_ref().map(|o| o.deadline)) => {
+                tracing::warn!(f.node_id = %st.node.to_text(), "nvcc/1 node-route call unanswered, closing");
+                send.send_reset(h2::Reason::CANCEL);
+                return;
             }
             // R-C3-2: no answer in the update's ttl; the change stays pending and the next HELLO settles it
             () = sleep_until_or_never(outstanding.as_ref().map(|o| o.deadline)) => {
@@ -1044,6 +1115,16 @@ async fn run(
                             }
                         }
                         // R-C3-2: the card's answer to the console's one outstanding REQUEST; any other is unsolicited
+                        FrameType::Response if http_out.as_ref().is_some_and(|o| o.stream == header.stream_id) => {
+                            let Some(o) = http_out.take() else {
+                                return session_error(send, err::ERR_INTERNAL);
+                            };
+                            let Some(resp) = ChannelResponse::decode(&body).ok().filter(|r| r.request_id == o.request_id)
+                            else {
+                                return session_error(send, err::ERR_MALFORMED_MESSAGE);
+                            };
+                            let _ = o.reply.send(resp);
+                        }
                         FrameType::Response => {
                             let Some(o) = outstanding.take_if(|o| o.stream == header.stream_id) else {
                                 return session_error(send, err::ERR_MALFORMED_MESSAGE);
@@ -1095,6 +1176,66 @@ async fn sleep_until_or_never(deadline: Option<Instant>) {
         Some(d) => tokio::time::sleep_until(d).await,
         None => std::future::pending().await,
     }
+}
+
+/// Sends `op` on the console's next odd stream with the next console `seq` (the update's numbering), as a node-route
+/// REQUEST at the session's generations and revision: its stream and request ID. The code is the `SESSION_ERROR` to
+/// close with when it cannot be built or sent.
+fn send_http(
+    send: &mut SendStream<Bytes>,
+    st: &mut RenewSession,
+    op: &HttpOp,
+) -> Result<(u64, RequestId), ErrorCode> {
+    let (Some(bg), Some(cg), Ok(request_id)) = (
+        NonZeroU64::new(st.binding_generation),
+        NonZeroU64::new(st.credential_generation),
+        RequestId::generate(&mut entropy()),
+    ) else {
+        return Err(err::ERR_INTERNAL);
+    };
+    let stream = if st.console_stream == 0 {
+        1
+    } else {
+        st.console_stream.checked_add(2).ok_or(err::ERR_INTERNAL)?
+    };
+    let seq = st
+        .console_seq
+        .checked_add(1)
+        .and_then(NonZeroU64::new)
+        .ok_or(err::ERR_INTERNAL)?;
+    let req = ChannelRequest {
+        request_id,
+        seq,
+        target: st.node,
+        binding_generation: bg,
+        credential_generation: cg,
+        delegation_revision: st.delegation_revision,
+        action_group: op.group,
+        op: ChannelOp::Http {
+            method: op.method,
+            path: op.path.clone(),
+            query: None,
+        },
+        operation_key: op.operation_key.clone(),
+        expected_revision: None,
+        headers: op.headers.clone(),
+        ttl_ms: HTTP_TTL_MS,
+        body: if op.body.is_empty() {
+            BodyDescriptor::Empty
+        } else {
+            BodyDescriptor::Inline(op.body.clone())
+        },
+        critical_keys: Vec::new(),
+    };
+    let f = req
+        .encode()
+        .ok()
+        .and_then(|b| frame_on(FrameType::Request, 0, stream, &b))
+        .ok_or(err::ERR_INTERNAL)?;
+    send.send_data(f, false).map_err(|_| err::ERR_INTERNAL)?;
+    st.console_stream = stream;
+    st.console_seq = seq.get();
+    Ok((stream, request_id))
 }
 
 /// Sends `pending` as `con.delegation.update` (§3.13, owner rulings R-C3-1..R-C3-4) on the console's next odd

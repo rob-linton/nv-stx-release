@@ -445,6 +445,16 @@ impl Flat {
                     f.u(&format!("{p}targets"), u64::from(x.targets));
                     f.u(&format!("{p}excluded"), u64::from(x.excluded));
                 }
+                Some(Details::ConRolloutStateChanged(x)) => {
+                    let p = f.m("details.con_rollout_state_changed");
+                    f.b(&format!("{p}job"), &x.job);
+                    f.b(&format!("{p}node_id"), &x.node_id);
+                    f.u(&format!("{p}from"), u64::from(x.from));
+                    f.u(&format!("{p}to"), u64::from(x.to));
+                    f.u(&format!("{p}wait_reason"), u64::from(x.wait_reason));
+                    f.s(&format!("{p}error_code"), &x.error_code);
+                    f.u(&format!("{p}attempt"), u64::from(x.attempt));
+                }
                 Some(Details::ConDelegationUpdated(x)) => {
                     let p = f.m("details.con_delegation_updated");
                     f.b(&format!("{p}binding_id"), &x.binding_id);

@@ -313,6 +313,7 @@ const DETAILS: Shape = Shape {
         (kinds::CON_DELEGATION_UPDATED, &LEAF),
         (kinds::CON_DESIRED_STATE_UPDATED, &LEAF),
         (kinds::CON_JOB_CREATED, &LEAF),
+        (kinds::CON_ROLLOUT_STATE_CHANGED, &LEAF),
         (kinds::TEL_AUDIT_RESERVE_TIER_CHANGED, &LEAF),
         (kinds::TEL_AUDIT_REFUSAL_CEILING_REACHED, &LEAF),
         (kinds::RPC_REQUEST_REJECTED, &LEAF),
@@ -381,6 +382,7 @@ fn member_number(d: &Details) -> u32 {
         Details::ConDelegationUpdated(_) => kinds::CON_DELEGATION_UPDATED,
         Details::ConDesiredStateUpdated(_) => kinds::CON_DESIRED_STATE_UPDATED,
         Details::ConJobCreated(_) => kinds::CON_JOB_CREATED,
+        Details::ConRolloutStateChanged(_) => kinds::CON_ROLLOUT_STATE_CHANGED,
         Details::TelAuditReserveTierChanged(_) => kinds::TEL_AUDIT_RESERVE_TIER_CHANGED,
         Details::TelAuditRefusalCeilingReached(_) => kinds::TEL_AUDIT_REFUSAL_CEILING_REACHED,
         Details::RpcRequestRejected(_) => kinds::RPC_REQUEST_REJECTED,
@@ -725,6 +727,34 @@ fn common_ok(c: Option<&proto::MgtCommon>) -> Result<(), AuditCodecError> {
     )
 }
 
+/// SEAM-23 §3.18.2's rollout edges as `(from, to)` state codes (`schemas/records/con/rollout-states.v1.json`, which
+/// a test checks this against).
+pub(crate) const ROLLOUT_EDGES: [(u32, u32); 20] = [
+    (1, 2),
+    (1, 3),
+    (1, 9),
+    (2, 3),
+    (2, 6),
+    (2, 9),
+    (3, 2),
+    (3, 4),
+    (3, 8),
+    (3, 9),
+    (4, 5),
+    (4, 8),
+    (4, 9),
+    (5, 2),
+    (5, 6),
+    (5, 9),
+    (6, 7),
+    (6, 2),
+    (6, 8),
+    (8, 1),
+];
+const ROLLOUT_WAITING: u32 = 2;
+const ROLLOUT_FAILED: u32 = 8;
+const WAIT_CHANNEL_UNAVAILABLE: u32 = 3;
+
 fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
     match d {
         Details::MgtClaimRenewed(m) => {
@@ -850,6 +880,35 @@ fn validate_details(d: &Details) -> Result<(), AuditCodecError> {
             // a closed code: 1 = stage (the only action slice 8 creates); never 0
             ensure(c.action == 1, "details.action")?;
             ensure(c.targets >= 1, "details.targets")
+        }
+        Details::ConRolloutStateChanged(c) => {
+            ensure(id16(&c.job), "details.job")?;
+            ensure(id16(&c.node_id), "details.node_id")?;
+            ensure((1..=9).contains(&c.from), "details.from")?;
+            ensure((1..=9).contains(&c.to), "details.to")?;
+            // only an edge is a transition (SEAM-23 §3.18.2, schemas/records/con/rollout-states.v1.json)
+            ensure(ROLLOUT_EDGES.contains(&(c.from, c.to)), "details.to")?;
+            let waiting = c.to == ROLLOUT_WAITING;
+            ensure(
+                if waiting {
+                    (1..=8).contains(&c.wait_reason)
+                } else {
+                    c.wait_reason == 0
+                },
+                "details.wait_reason",
+            )?;
+            let outcome_unknown = waiting
+                && c.wait_reason == WAIT_CHANNEL_UNAVAILABLE
+                && c.error_code == "ERR_OUTCOME_UNKNOWN";
+            ensure(
+                if c.to == ROLLOUT_FAILED {
+                    !c.error_code.is_empty() && c.error_code.len() <= 64
+                } else {
+                    c.error_code.is_empty() || outcome_unknown
+                },
+                "details.error_code",
+            )?;
+            ensure(c.attempt >= 1, "details.attempt")
         }
         Details::ConDelegationUpdated(c) => {
             let groups = |g: &[u8]| {
@@ -1135,6 +1194,47 @@ mod tests {
         clippy::arithmetic_side_effects
     )]
     use super::*;
+
+    /// `ROLLOUT_EDGES` is SEAM-23 §3.18.2's edge list as `schemas/records/con/rollout-states.v1.json` holds it, in
+    /// codes, and the codes of `waiting`, `failed` and `channel_unavailable` are the file's.
+    #[test]
+    fn rollout_edges_are_the_registry_files() {
+        let reg: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../schemas/records/con/rollout-states.v1.json"
+        ))
+        .unwrap();
+        let code = |list: &str, name: &str| {
+            reg[list]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|x| x["name"] == name)
+                .and_then(|x| x["code"].as_u64())
+                .and_then(|c| u32::try_from(c).ok())
+                .unwrap()
+        };
+        let mut file: Vec<(u32, u32)> = reg["edges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| {
+                (
+                    code("states", e[0].as_str().unwrap()),
+                    code("states", e[1].as_str().unwrap()),
+                )
+            })
+            .collect();
+        let mut ours = ROLLOUT_EDGES.to_vec();
+        file.sort_unstable();
+        ours.sort_unstable();
+        assert_eq!(ours, file);
+        assert_eq!(code("states", "waiting"), ROLLOUT_WAITING);
+        assert_eq!(code("states", "failed"), ROLLOUT_FAILED);
+        assert_eq!(
+            code("wait_reasons", "channel_unavailable"),
+            WAIT_CHANNEL_UNAVAILABLE
+        );
+    }
 
     fn base() -> AuditEvent {
         let scope = TelemetryScope {

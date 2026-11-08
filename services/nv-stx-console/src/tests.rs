@@ -298,5 +298,6 @@ mod password;
 mod registry;
 mod restart;
 mod roles;
+mod rollout;
 mod signin;
 mod signout;

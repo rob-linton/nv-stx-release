@@ -556,7 +556,7 @@ pub struct AuditDetails {
     /// The member.
     #[prost(
         oneof = "audit_details::Details",
-        tags = "131073, 458754, 458755, 458758, 458759, 458760, 458761, 720897, 720898, 720899, 720900, 720907, 720911, 786433, 786434, 983041"
+        tags = "131073, 458754, 458755, 458758, 458759, 458760, 458761, 720897, 720898, 720899, 720900, 720907, 720911, 720912, 786433, 786434, 983041"
     )]
     pub details: Option<audit_details::Details>,
 }
@@ -606,6 +606,9 @@ pub mod audit_details {
         /// 0x000B000F `con.job.created` (SEAM-23; WP-D1-14 slice 8).
         #[prost(message, tag = "720911")]
         ConJobCreated(super::ConJobCreated),
+        /// 0x000B0010 `con.rollout.state_changed` (SEAM-23; WP-D1-02 E2).
+        #[prost(message, tag = "720912")]
+        ConRolloutStateChanged(super::ConRolloutStateChanged),
         /// 0x000C0001 `tel.audit.reserve_tier_changed` (SEAM-18).
         #[prost(message, tag = "786433")]
         TelAuditReserveTierChanged(super::TelAuditReserveTierChanged),
@@ -899,6 +902,33 @@ pub struct ConJobCreated {
     /// The excluded devices.
     #[prost(uint32, tag = "5")]
     pub excluded: u32,
+}
+
+/// `ConRolloutStateChanged` (SEAM-23 §3.18.2): one card's rollout moved along an edge.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ConRolloutStateChanged {
+    /// 16 bytes, the `DeploymentJobId`.
+    #[prost(bytes = "vec", tag = "1")]
+    pub job: Vec<u8>,
+    /// 16 bytes, the card's `NodeId`.
+    #[prost(bytes = "vec", tag = "2")]
+    pub node_id: Vec<u8>,
+    /// Closed `RolloutState` code, 1..=9.
+    #[prost(uint32, tag = "3")]
+    pub from: u32,
+    /// Closed `RolloutState` code, 1..=9; `(from, to)` is an edge.
+    #[prost(uint32, tag = "4")]
+    pub to: u32,
+    /// Closed `WaitReason` code, 1..=8, iff `to` is waiting (2); else 0.
+    #[prost(uint32, tag = "5")]
+    pub wait_reason: u32,
+    /// At most 64 bytes: the SEAM-20 code iff `to` is failed (8), or waiting/channel_unavailable after
+    /// `ERR_OUTCOME_UNKNOWN`; else empty.
+    #[prost(string, tag = "6")]
+    pub error_code: String,
+    /// The attempt, at least 1.
+    #[prost(uint32, tag = "7")]
+    pub attempt: u32,
 }
 
 /// `ConDelegationUpdated` (SEAM-23 §3.13; nv-stx3's ruling R-C3-8): never key material.

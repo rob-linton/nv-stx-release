@@ -475,3 +475,16 @@ message        = "A console administrator with this login already exists."
 status         = "active"
 since          = "1.1"
 source         = "[PROPOSED] SEAM-23 §6.1 ordinal 35 (WP-D1-01 T3; nv-stx3's assignment, 8 November 2026)"
+
+[[code]]
+name           = "CON_PACKAGE_INTEGRITY"
+ordinal        = 36
+kind           = "internal"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "con.package_integrity"
+message        = "The cached package bytes no longer match their recorded digest or size."
+status         = "active"
+since          = "1.1"
+source         = "[PROPOSED] SEAM-23 §6.1 ordinal 36 (WP-D1-02 E2; nv-stx3's assignment, 8 November 2026)"

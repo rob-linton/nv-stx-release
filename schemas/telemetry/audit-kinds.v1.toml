@@ -558,3 +558,17 @@ requirement    = "A1"
 details_schema = "audit-event.v1.proto#ConJobCreated"
 owner_seam     = "SEAM-23"
 arch_source    = "ADMIN §3 L106; SEAM-23 §3.18 and the §3.25 kinds row (con.job.created, counts)"
+
+# WP-D1-02 E2 (nv-stx3's ruling, 8 November 2026, code first): the console's executor moved one card's rollout of a
+# deployment job along a SEAM-23 §3.18.2 edge (schemas/records/con/rollout-states.v1.json), action 27
+# `console.deployment_jobs.rollout`, written in the console store's batch with the rollout record. Target the job's `dj`;
+# details the job, the card, the closed from/to state codes, the wait reason iff to = waiting, the error code iff failed
+# (or a waiting/channel_unavailable after ERR_OUTCOME_UNKNOWN), and the attempt.
+[[kind]]
+code           = 0x000B0010
+name           = "con.rollout.state_changed"
+stream         = "console"
+requirement    = "A1"
+details_schema = "audit-event.v1.proto#ConRolloutStateChanged"
+owner_seam     = "SEAM-23"
+arch_source    = "ADMIN §3 L106; SEAM-23 §3.18.2 and the §3.25 kinds row (con.rollout.state_changed)"

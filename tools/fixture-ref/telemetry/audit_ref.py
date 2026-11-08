@@ -554,6 +554,18 @@ def validate_member(name, m):
         need(len(m.get("artifact", b"")) == 32, "details.artifact")
         need(m.get("action", 0) == 1, "details.action")
         need(m.get("targets", 0) >= 1, "details.targets")
+    elif name == "con_rollout_state_changed":
+        need(id16(m.get("job", b"")), "details.job")
+        need(id16(m.get("node_id", b"")), "details.node_id")
+        frm, to = m.get("from", 0), m.get("to", 0)
+        need(frm in range(1, 10), "details.from")
+        need(to in range(1, 10), "details.to")
+        need((frm, to) in ROLLOUT_EDGES, "details.to")
+        wr, code = m.get("wait_reason", 0), m.get("error_code", "")
+        need(wr in range(1, 9) if to == 2 else wr == 0, "details.wait_reason")
+        unknown = to == 2 and wr == 3 and code == "ERR_OUTCOME_UNKNOWN"
+        need(1 <= len(code.encode()) <= 64 if to == 8 else (code == "" or unknown), "details.error_code")
+        need(m.get("attempt", 0) >= 1, "details.attempt")
     elif name == "con_desired_state_updated":
         need(m.get("to_revision", 0) >= 1 and m.get("to_revision", 0) > m.get("from_revision", 0),
              "details.to_revision")
@@ -708,6 +720,17 @@ DESIRED_STATE_UPDATE = 21  # SEAM-17 system.registered_devices.desired_state.upd
 K_JOB_CREATED = 0x000B000F  # WP-D1-14 slice 8: con.job.created (nv-stx3's ruling)
 JOBS_CREATE = 26  # SEAM-17 system.deployment_jobs.create
 CON_JOB = bytes.fromhex("646a00000000000000000000000000c2")  # a DeploymentJobId (dj, kind 0x00C2)
+K_ROLLOUT_STATE_CHANGED = 0x000B0010  # WP-D1-02 E2: con.rollout.state_changed (nv-stx3's ruling)
+JOBS_ROLLOUT = 27  # SEAM-17 console.deployment_jobs.rollout
+# SEAM-23 §3.18.2 edges as (from, to) codes, read from schemas/records/con/rollout-states.v1.json (never restated)
+def _rollout_edges():
+    import json
+    reg = json.loads((ROOT / "schemas" / "records" / "con" / "rollout-states.v1.json").read_text())
+    code = {x["name"]: x["code"] for x in reg["states"]}
+    return {(code[a], code[b]) for a, b in reg["edges"]}
+
+
+ROLLOUT_EDGES = _rollout_edges()
 K_GRANT_CREATED, K_GRANT_REVOKED, K_GRANT_CONSUMED, K_GRANT_MISMATCH = 0x000B0007, 0x000B0008, 0x000B0009, 0x000B000A
 BINDINGS_REVOKE, BINDINGS_DELETE = 13, 14
 GRANTS_CREATE, GRANTS_REVOKE, GRANTS_REDEEM = 15, 16, 17
@@ -1042,6 +1065,14 @@ def goldens():
               details={"con_job_created": {"job": CON_JOB, "artifact": bytes(range(32)), "action": 1, "targets": 3,
                                            "excluded": 1}})
     g["kind-con-job-created"] = ev
+    # ... the executor moved one card's rollout downloading -> failed (action 27, the console itself), with the code
+    ev = base(62, K_ROLLOUT_STATE_CHANGED)
+    ev.update(stream=dict(C1_STREAM), source=_copy(CONSOLE_SOURCE), actor={"system": {"service": "console"}},
+              action=JOBS_ROLLOUT, request_id=b"", claim_class=3,
+              target={"scope": dict(SYSTEM_SCOPE), "resource_kind": "deployment_job", "resource_id": CON_JOB},
+              details={"con_rollout_state_changed": {"job": CON_JOB, "node_id": NODE, "from": 3, "to": 8,
+                                                     "error_code": "CON_PACKAGE_INTEGRITY", "attempt": 1}})
+    g["kind-con-rollout-state-changed"] = ev
     # ... and on its enrollment grants: created and revoked by the administrator, consumed or refused at a card's
     # redeem (anonymous: the card is not authenticated to the console there; never the presented user_code)
     for n, kind, name, action, actor, outcome in (
@@ -1180,6 +1211,11 @@ def refusals(g):
            lambda e: e["details"]["con_desired_state_updated"].update(to_revision=1))
     mutate("refuse-job-created-action-zero", "kind-con-job-created", "Invalid(details.action)",
            lambda e: e["details"]["con_job_created"].update(action=0))
+    # SEAM-23 §3.18.2: Installing -> Cancelled is not an edge
+    mutate("refuse-rollout-not-an-edge", "kind-con-rollout-state-changed", "Invalid(details.to)",
+           lambda e: e["details"]["con_rollout_state_changed"].update(**{"from": 6, "to": 9, "error_code": ""}))
+    mutate("refuse-rollout-failed-without-code", "kind-con-rollout-state-changed", "Invalid(details.error_code)",
+           lambda e: e["details"]["con_rollout_state_changed"].update(error_code=""))
     mutate("refuse-refusal-ceiling-zero", "kind-tel-audit-refusal-ceiling-reached", "Invalid(details.ceiling)",
            lambda e: e["details"]["tel_audit_refusal_ceiling_reached"].update(ceiling=0))
     mutate("refuse-c1-source-node-id", "console-mgt-session-created", "Invalid(source)",
