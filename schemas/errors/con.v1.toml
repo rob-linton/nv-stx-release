@@ -449,3 +449,29 @@ message        = "The console-binding clamp map this reservation must write woul
 status         = "active"
 since          = "0.6"
 source         = "[PROPOSED] SEAM-23 §6.1 ordinal 33 (OD-CON-29, §3.5.1); SEAM-20 §3.6"
+
+[[code]]
+name           = "CON_LAST_ADMIN"
+ordinal        = 34
+kind           = "state_conflict"
+retry          = "after_change"
+retry_allowed  = ["after_change"]
+effect         = "none"
+message_id     = "con.last_admin"
+message        = "The last console.admin cannot be demoted or removed."
+status         = "active"
+since          = "0.7"
+source         = "[PROPOSED] SEAM-23 §6.1 ordinal 34 (WP-D1-01 T3; nv-stx3's assignment, 8 November 2026)"
+
+[[code]]
+name           = "CON_LOGIN_TAKEN"
+ordinal        = 35
+kind           = "already_exists"
+retry          = "no"
+retry_allowed  = ["no"]
+effect         = "none"
+message_id     = "con.login_taken"
+message        = "A console administrator with this login already exists."
+status         = "active"
+since          = "0.7"
+source         = "[PROPOSED] SEAM-23 §6.1 ordinal 35 (WP-D1-01 T3; nv-stx3's assignment, 8 November 2026)"

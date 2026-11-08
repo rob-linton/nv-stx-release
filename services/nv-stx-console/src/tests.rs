@@ -285,6 +285,7 @@ fn the_public_name_is_the_url_host_and_origin_or_refused() {
     }
 }
 
+mod admins;
 mod channel;
 mod dev;
 mod enroll;

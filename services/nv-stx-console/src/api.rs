@@ -51,6 +51,7 @@ use tokio_rustls::TlsAcceptor;
 use crate::store::{Accounts, ConsoleStore};
 
 pub(crate) mod actions;
+pub(crate) mod admins;
 pub(crate) mod channel;
 pub(crate) mod dev;
 pub(crate) mod enroll;
@@ -96,6 +97,8 @@ pub(crate) struct Console {
     issuer: issuer::Issuer,
     /// The channel's in-memory session table and heartbeat (S1.9 C1b-1; [`channel`]).
     pub(crate) channels: channel::Channels,
+    /// The password policy new administrators' passwords are hashed under (WP-D1-01 T3; [`admins`]).
+    policy: PasswordPolicy,
 }
 
 /// The console's public name and origin: `identity` is the host (a DNS name or an IP address), `origin` is
@@ -137,6 +140,7 @@ impl Console {
         let console_id = store.identity().console_id;
         Some(Self {
             auth: LocalAccountAuthenticator::new(Accounts(Arc::clone(&store)), policy).ok()?,
+            policy,
             limiter: AttemptLimiter::new().ok()?,
             sessions: Sessions::for_console(
                 MemSessionStore::default(),
@@ -549,6 +553,11 @@ async fn route<S: AsyncRead + Unpin>(
         [one] => Some(*one),
         _ => Some(""),
     };
+    let admin_item = head
+        .target
+        .strip_prefix(admins::ADMINISTRATORS_PATH)
+        .and_then(|r| r.strip_prefix('/'))
+        .filter(|p| !p.is_empty() && !p.contains('/'));
     let grant_revoke = grant_rest
         .and_then(|r| r.strip_suffix("/revoke"))
         .filter(|g| !g.is_empty() && !g.contains('/'));
@@ -641,6 +650,11 @@ async fn route<S: AsyncRead + Unpin>(
             grants::revoke(grant_revoke.unwrap_or_default(), &body, &session, console).await
         }
         ("GET", _) if device.is_some() => enroll::device(device.unwrap_or_default(), console),
+        // WP-D1-01 T3: console administrators and their roles (console:administrators.admin)
+        ("POST", admins::ADMINISTRATORS_PATH) => admins::create(&body, &session, console).await,
+        ("PATCH", _) if admin_item.is_some() => {
+            admins::patch(admin_item.unwrap_or_default(), &body, &session, console).await
+        }
         // the PDK role's /dev/v1 sessions (SEAM-17 §3.18.5), console session only
         ("POST", dev::DEV_SESSIONS_PATH) => dev::create(&body, &session, console).await,
         ("GET", dev::DEV_SESSIONS_PATH) => dev::list(console),

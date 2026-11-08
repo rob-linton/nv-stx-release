@@ -118,6 +118,8 @@ pub(crate) fn audit(
         device_authorization,
         node_id,
         outcome: outcome.to_owned(),
+        target_principal: None,
+        action: None,
     })
 }
 
