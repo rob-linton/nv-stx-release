@@ -123,13 +123,27 @@ pub(crate) trait ReplayPort {
     /// # Errors
     /// The marker read's.
     fn marker(&self, job: &Job) -> Result<MarkerState, NvStxError>;
+    /// The current generation of each (`bucket`, `key`) head of `scope`, all read at ONE snapshot timestamp (`None`:
+    /// no head). A port without a batched read answers an error, and every meta then takes the per-object step.
+    ///
+    /// # Errors
+    /// A failed read: the whole call (never "no head").
+    fn current_generations(
+        &self,
+        _scope: &NamespaceScope,
+        _keys: &[(BucketId, ObjectKey)],
+    ) -> Result<Vec<Option<[u8; 16]>>, NvStxError> {
+        Err(NvStxError::builder(err::ERR_NOT_AVAILABLE).build())
+    }
 }
 
 /// One namespace's replay counts.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Replayed {
     pub(crate) published: u64,
+    /// Every meta whose head is its own version (`fast` of them classified by the batched read alone).
     pub(crate) current: u64,
+    pub(crate) fast: u64,
     pub(crate) superseded: u64,
     pub(crate) settled: u64,
     pub(crate) refused: u64,
@@ -185,7 +199,18 @@ pub(crate) fn replay_namespace(
         (a.bucket, &a.key, a.committed_at_ns).cmp(&(b.bucket, &b.key, b.committed_at_ns))
     });
     let mut out = Replayed::default();
-    for (m, receipt) in metas {
+    let classify_started = std::time::Instant::now();
+    let fast = classify(port, live, &metas);
+    let classify_ms = classify_started.elapsed().as_millis();
+    let slow_started = std::time::Instant::now();
+    let mut slow = 0u64;
+    for ((m, receipt), current) in metas.into_iter().zip(fast) {
+        if current {
+            out.current = out.current.saturating_add(1);
+            out.fast = out.fast.saturating_add(1);
+            continue;
+        }
+        slow = slow.saturating_add(1);
         // a conflict (the lock of a publication the crash cut short, #1503 crash test of 8 November 2026) is waited
         // out: the object's whole step is taken again (R3: idempotent), never skipped; every other error fails closed
         let mut attempt = 0u32;
@@ -213,7 +238,68 @@ pub(crate) fn replay_namespace(
             }
         }
     }
+    tracing::warn!(
+        namespace = %live.scope.namespace,
+        classify_ms,
+        fast = out.fast,
+        slow,
+        slow_ms = slow_started.elapsed().as_millis(),
+        "BENCH REPLAY: replay timings"
+    );
     Ok(out)
+}
+
+/// The most metas one batched head read classifies (one snapshot timestamp each).
+pub(crate) const FAST_CHUNK: usize = 4096;
+
+/// The fast classification (XO, 9 November 2026): `true` for a meta whose head, read in one batch at one snapshot
+/// timestamp, is exactly its own generation, of a bucket the namespace owns under a live namespace view; such a meta is
+/// Current and needs no context, marker or publication. Anything else (a read error, an answer of the wrong length,
+/// no head, another generation, a meta that does not decode, a bucket the namespace does not own) is `false`: the meta
+/// takes the per-object step ([`replay_one`]), which decides it in full. Never Current on a doubt.
+fn classify(
+    port: &dyn ReplayPort,
+    live: &RecoveryLive,
+    metas: &[(ObjectMetaV1, DurabilityReceipt)],
+) -> Vec<bool> {
+    let mut out = vec![false; metas.len()];
+    if live.namespace.is_none() {
+        return out;
+    }
+    for (c, chunk) in metas.chunks(FAST_CHUNK).enumerate() {
+        let mut at = Vec::with_capacity(chunk.len());
+        let mut keys = Vec::with_capacity(chunk.len());
+        for (i, (m, _)) in chunk.iter().enumerate() {
+            let Ok(n) = named(m) else { continue };
+            if !live.buckets.contains_key(&n.bucket) {
+                continue;
+            }
+            at.push(c * FAST_CHUNK + i);
+            keys.push((n.bucket, n.key));
+        }
+        if keys.is_empty() {
+            continue;
+        }
+        match port.current_generations(&live.scope, &keys) {
+            Ok(gens) if gens.len() == keys.len() => {
+                for (i, g) in at.into_iter().zip(gens) {
+                    out[i] = g == Some(metas[i].0.generation);
+                }
+            }
+            Ok(gens) => tracing::warn!(
+                namespace = %live.scope.namespace,
+                asked = keys.len(),
+                answered = gens.len(),
+                "BENCH REPLAY: a batched head read answered the wrong count; its metas take the per-object step"
+            ),
+            Err(e) => tracing::warn!(
+                namespace = %live.scope.namespace,
+                code = %e.code(),
+                "BENCH REPLAY: a batched head read failed; its metas take the per-object step"
+            ),
+        }
+    }
+    out
 }
 
 /// One meta's replay step: its context, the head, the marker and (when absent) the publication; counted in `out`.
@@ -401,5 +487,77 @@ impl ReplayPort for MdReplay {
         use super::bench_ack::BgPublish;
         self.publisher
             .marker_on(&self.rt, &job.ctx, &job.put, job.commit_id)
+    }
+
+    fn current_generations(
+        &self,
+        scope: &NamespaceScope,
+        keys: &[(BucketId, ObjectKey)],
+    ) -> Result<Vec<Option<[u8; 16]>>, NvStxError> {
+        self.rt
+            .block_on(self.meta.authority().bed_head_generations(scope, keys))
+    }
+}
+
+/// How long after the first lock sweep the second one runs: past TiKV's longest lock TTL (20 s, the client's
+/// `MAX_TTL`), so a crashed transaction's lock has expired by then and the reader resolution may roll it back.
+#[cfg(feature = "bed-config-source")]
+pub(crate) const SWEEP_SETTLE: std::time::Duration = std::time::Duration::from_secs(21);
+
+/// BED ONLY (XO, 9 November 2026): one lock sweep of `scope` up to `upto` (CP-019 `bed_sweep_locks`, the reader
+/// resolution: never a rollback of an unexpired lock), logged as a summary and, for the locks it left, per-lock lines
+/// (at most 32), never key bytes. A failed sweep is logged; it never stops the data path (a reader resolves what it
+/// meets itself).
+#[cfg(feature = "bed-config-source")]
+pub(crate) fn lock_sweep(
+    meta: &crate::meta_host::SharedAuthority,
+    rt: &tokio::runtime::Handle,
+    scope: &NamespaceScope,
+    upto: u64,
+    phase: &'static str,
+) {
+    let started = std::time::Instant::now();
+    match rt.block_on(meta.authority().bed_sweep_locks(scope, Some(upto))) {
+        Ok(s) => {
+            for l in s.left.iter().take(32) {
+                tracing::warn!(
+                    namespace = %scope.namespace,
+                    census.phase = phase,
+                    lock.kind = l.kind,
+                    lock.domain = l.domain,
+                    lock.family = l.family,
+                    lock.primary_family = l.primary_family,
+                    lock.in_range = l.in_range,
+                    lock.ttl_ms = l.ttl_ms,
+                    lock.async_commit = l.async_commit,
+                    lock.version = l.version,
+                    lock.min_commit_ts = l.min_commit_ts,
+                    lock.for_update_ts = l.for_update_ts,
+                    lock.secondaries = l.secondaries,
+                    "BENCH REPLAY: a lock the sweep left (live, unexpired)"
+                );
+            }
+            let kind = |v: &[nv_stx_cp_019_tikv_metadata::authority::CensusLock], k: i32| {
+                v.iter().filter(|l| l.kind == k).count()
+            };
+            tracing::warn!(
+                namespace = %scope.namespace,
+                census.phase = phase,
+                census.upto = s.upto,
+                census.before = s.before.len(),
+                census.before_pessimistic = kind(&s.before, 5),
+                census.before_put = kind(&s.before, 0),
+                census.left = s.left.len(),
+                census.left_pessimistic = kind(&s.left, 5),
+                sweep_ms = started.elapsed().as_millis(),
+                "BENCH REPLAY: lock sweep"
+            );
+        }
+        Err(e) => tracing::warn!(
+            namespace = %scope.namespace,
+            census.phase = phase,
+            code = %e.code(),
+            "BENCH REPLAY: lock sweep failed"
+        ),
     }
 }

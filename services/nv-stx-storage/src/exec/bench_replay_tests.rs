@@ -8,13 +8,13 @@
     clippy::arithmetic_side_effects
 )]
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap};
 use std::time::{Duration, Instant};
 
 use nv_stx_encoded_store::receipt::DurabilityReceipt;
 use nv_stx_encoded_store::store::Representation;
-use nv_stx_errors::{Deadline, NvStxError, io};
+use nv_stx_errors::{Deadline, NvStxError, io, md};
 use nv_stx_format::desc::{FlushProfile, Qualification};
 use nv_stx_format::locator::RecordLocatorV1;
 use nv_stx_format::object_meta::ObjectMetaV1;
@@ -203,15 +203,46 @@ struct Md {
     abandoned: RefCell<BTreeSet<[u8; 16]>>,
     published: RefCell<Vec<Published>>,
     contexts: RefCell<Vec<(NamespaceScope, BucketId, PrincipalContext)>>,
+    /// The batched head read: `None` answers an error (the default, as a port without one), `Some(true)` answers from
+    /// `heads`, `Some(false)` answers one entry short.
+    batched: Cell<Option<bool>>,
+    /// The per-object head reads the replay made.
+    head_reads: Cell<u32>,
 }
 
 impl ReplayPort for Md {
+    fn current_generations(
+        &self,
+        scope: &NamespaceScope,
+        keys: &[(BucketId, ObjectKey)],
+    ) -> Result<Vec<Option<[u8; 16]>>, NvStxError> {
+        assert_eq!(*scope, ns(NS));
+        let mut out: Vec<Option<[u8; 16]>> = keys
+            .iter()
+            .map(|(b, k)| {
+                self.heads
+                    .borrow()
+                    .get(&(*b, k.as_bytes().to_vec()))
+                    .map(|h| h.generation)
+            })
+            .collect();
+        match self.batched.get() {
+            None => Err(NvStxError::builder(md::MD_AUTHORITY_UNAVAILABLE).build()),
+            Some(true) => Ok(out),
+            Some(false) => {
+                out.pop();
+                Ok(out)
+            }
+        }
+    }
+
     fn head(
         &self,
         _: &RequestContext,
         bucket: BucketId,
         key: &ObjectKey,
     ) -> Result<Option<Head>, NvStxError> {
+        self.head_reads.set(self.head_reads.get() + 1);
         Ok(self
             .heads
             .borrow()
@@ -522,6 +553,75 @@ fn t5_a_meta_of_another_namespaces_bucket_is_never_published() {
             .borrow()
             .contains_key(&(tid(OTHER_BUCKET), b"x".to_vec()))
     );
+}
+
+/// The marks of the fast-classification tests: k1 is current (its head is its own g1), k2's head is an older g9, k3 has
+/// no head.
+fn fast_case() -> (Md, Vec<(ObjectMetaV1, DurabilityReceipt)>) {
+    let md = Md::default();
+    for (k, g, at) in [(&b"k1"[..], 1, 100), (&b"k2"[..], 9, 50)] {
+        md.heads.borrow_mut().insert(
+            (tid(BUCKET), k.to_vec()),
+            Head {
+                generation: gen_id(g),
+                committed_at_ns: Some(at),
+            },
+        );
+    }
+    md.markers
+        .borrow_mut()
+        .insert(meta(BUCKET, b"k1", 1, 100).0.commit_id);
+    let metas = vec![
+        meta(BUCKET, b"k1", 1, 100),
+        meta(BUCKET, b"k2", 2, 100),
+        meta(BUCKET, b"k3", 3, 100),
+    ];
+    (md, metas)
+}
+
+/// (A) fast classification (XO, 9 November 2026): a mark whose head, in the one batched read, is its own generation is
+/// Current with no per-object step; a head of another generation and no head go to the per-object step, which
+/// publishes them.
+#[test]
+fn a_mark_whose_batched_head_is_its_own_generation_is_current_without_a_per_object_step() {
+    let (md, metas) = fast_case();
+    md.batched.set(Some(true));
+    let n = run(&md, metas).unwrap();
+    assert_eq!((n.current, n.fast, n.published), (1, 1, 2));
+    // k2 and k3 only: k1 was never read on its own
+    assert_eq!(md.head_reads.get(), 2);
+    let keys: Vec<Vec<u8>> = md.published.borrow().iter().map(|p| p.0.clone()).collect();
+    assert_eq!(keys, vec![b"k2".to_vec(), b"k3".to_vec()]);
+}
+
+/// Fail closed to the slow path: a failed batched read, or one that answers the wrong count, classifies nothing; every
+/// mark takes the per-object step and the outcome is the same as with no batched read at all.
+#[test]
+fn a_failed_or_short_batched_read_sends_every_mark_to_the_per_object_step() {
+    for batched in [None, Some(false)] {
+        let (md, metas) = fast_case();
+        md.batched.set(batched);
+        let n = run(&md, metas).unwrap();
+        assert_eq!((n.current, n.fast, n.published), (1, 0, 2), "{batched:?}");
+        assert_eq!(md.head_reads.get(), 3, "{batched:?}");
+    }
+}
+
+/// Never Current on a doubt: a mark of a bucket the namespace does not own is not classified even when a head of its
+/// own generation answers; the per-object step refuses it (concealed), never counts it current.
+#[test]
+fn a_mark_of_a_bucket_the_namespace_does_not_own_is_never_fast_current() {
+    let md = Md::default();
+    md.heads.borrow_mut().insert(
+        (tid(OTHER_BUCKET), b"x".to_vec()),
+        Head {
+            generation: gen_id(1),
+            committed_at_ns: Some(100),
+        },
+    );
+    md.batched.set(Some(true));
+    let n = run(&md, vec![meta(OTHER_BUCKET, b"x", 1, 100)]).unwrap();
+    assert_eq!((n.refused, n.current, n.fast), (1, 0, 0));
 }
 
 /// Fail closed: an unpublished 2-sync meta (not replayed by the arm) and a meta whose principal does not decode stop

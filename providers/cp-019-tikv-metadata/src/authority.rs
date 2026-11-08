@@ -1188,6 +1188,50 @@ fn revision_of(key: &[u8], bytes: &[u8]) -> Result<u64, MdError> {
     Ok(decode_value(&kh, bytes, &[])?.header.record_revision)
 }
 
+/// BED ONLY: one lock of a lock census ([`TikvAuthority::bed_sweep_locks`]): key classes and numbers, never key bytes
+/// (SEAM-18, INV-MD-41).
+#[cfg(feature = "bed-config-source")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CensusLock {
+    /// TiKV `Op` (0 Put, 1 Del, 2 Lock, 3 Rollback, 4 Insert, 5 PessimisticLock, 6 CheckNotExists).
+    pub kind: i32,
+    /// The locked key's domain-class byte (`0x30` namespace) and record family; -1 when the header does not parse.
+    pub domain: i32,
+    pub family: i32,
+    /// The primary's record family; -1 when the header does not parse.
+    pub primary_family: i32,
+    /// Both the key and its primary lie inside the scanned namespace range.
+    pub in_range: bool,
+    pub ttl_ms: u64,
+    pub async_commit: bool,
+    /// The lock's start_ts.
+    pub version: u64,
+    pub min_commit_ts: u64,
+    pub for_update_ts: u64,
+    pub secondaries: usize,
+}
+
+/// BED ONLY: what one lock sweep ([`TikvAuthority::bed_sweep_locks`]) saw and left.
+#[cfg(feature = "bed-config-source")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LockSweep {
+    /// The timestamp the sweep scanned up to: only locks of transactions started at or before it are seen.
+    pub upto: u64,
+    /// The locks the first scan found.
+    pub before: Vec<CensusLock>,
+    /// The locks a second scan, after the resolution, still found (live, unexpired ones; never rolled back).
+    pub left: Vec<CensusLock>,
+}
+
+/// The largest stored ObjectHead `0x10` value a batch read is sized for (a head carries IDs, a summary and a root
+/// reference; a larger answer would only make the batch read fail, never pass).
+#[cfg(feature = "bed-config-source")]
+const HEAD_VALUE_MAX: usize = 4 * 1024;
+
+/// The most locks one sweep scan lists.
+#[cfg(feature = "bed-config-source")]
+const SWEEP_SCAN_LIMIT: u32 = 4096;
+
 /// CP-019's `MetadataAuthority` (§3.7a) over one TiKV/PD deployment.
 pub struct TikvAuthority {
     client: TransactionClient,
@@ -1237,6 +1281,151 @@ impl OnePcGate {
 /// never).
 fn one_pc_allowed(declined_ms: u64, now_ms: u64) -> bool {
     declined_ms == 0 || now_ms.saturating_sub(declined_ms) >= ONE_PC_HOLD_MS
+}
+
+#[cfg(feature = "bed-config-source")]
+impl TikvAuthority {
+    /// BED ONLY (the bench (A) crash replay's fast classification, XO 9 November 2026): the current generation of each
+    /// `(bucket, key)` head of `scope`, all read at ONE snapshot timestamp; `None` for an absent head or one whose
+    /// current is not a generation. Every value passes the §3.5 owner check (`decode_record`).
+    ///
+    /// # Errors
+    /// `MD_SCOPE_VIOLATION` or the key codec's for a bad key; the metadata store's for a failed read; the value codec's
+    /// for a head that does not decode. One error answers the whole call (the caller then takes the slow path).
+    pub async fn bed_head_generations(
+        &self,
+        scope: &NamespaceScope,
+        keys: &[(BucketId, nv_stx_types::name::ObjectKey)],
+    ) -> Result<Vec<Option<[u8; 16]>>, MdError> {
+        use nv_stx_metadata::authority::NamespaceKey;
+        let encoded = keys
+            .iter()
+            .map(|(bucket, key)| {
+                ObjectHeadKey {
+                    bucket: *bucket,
+                    key: key.clone(),
+                }
+                .encode_in(scope)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        // SEAM-03 INV-MD-62: one timestamp for every head of the call
+        let (_, mut snap) = self.snapshot_at(None).await?;
+        let values = snap.get_many(encoded.clone(), HEAD_VALUE_MAX).await?;
+        encoded
+            .iter()
+            .zip(values)
+            .map(|(k, v)| match v {
+                None => Ok(None),
+                Some(bytes) => {
+                    let head = decode_record::<ObjectHead>(k, &bytes)?.record;
+                    Ok(<[u8; 16]>::try_from(head.current.as_slice()).ok())
+                }
+            })
+            .collect()
+    }
+
+    /// BED ONLY: one fresh TSO (the bound a later [`TikvAuthority::bed_sweep_locks`] scans up to).
+    ///
+    /// # Errors
+    /// The metadata store's.
+    pub async fn bed_timestamp(&self) -> Result<u64, MdError> {
+        Ok(self
+            .client
+            .current_timestamp()
+            .await
+            .map_err(|e| map_client_error(&e, None))?
+            .version())
+    }
+
+    /// BED ONLY (the bench (A) crash replay's lock sweep, XO 9 November 2026): every lock of `scope`'s key range of a
+    /// transaction started at or before `upto` (a fresh TSO when `None`) is handed to the client's reader resolution
+    /// (`TransactionClient::resolve_locks`, one pass, no wait), then the range is scanned again. The reader path never
+    /// rolls back an unexpired lock: a live transaction's lock is left and listed in `left`; only a lock whose
+    /// transaction is final, or expired and dead, is committed or rolled back, as any reader meeting it would. It is
+    /// never the forced GC cleanup (`cleanup_locks`) and assumes nothing about who owns a lock.
+    ///
+    /// # Errors
+    /// `MD_SCOPE_VIOLATION` for a zero ID; the metadata store's for a failed scan or resolution.
+    pub async fn bed_sweep_locks(
+        &self,
+        scope: &NamespaceScope,
+        upto: Option<u64>,
+    ) -> Result<LockSweep, MdError> {
+        let h = nv_stx_metadata::key::ScopeHeader::namespace(
+            scope.tenant.as_bytes(),
+            scope.namespace.as_bytes(),
+        )
+        .map_err(|_| NvStxError::builder(md::MD_SCOPE_VIOLATION).build())?;
+        let start = h.as_bytes().to_vec();
+        let end = nv_stx_metadata::key::strinc(&start)
+            .map_err(|_| NvStxError::builder(md::MD_SCOPE_VIOLATION).build())?;
+        let upto = match upto {
+            Some(v) => tikv_client::Timestamp::from_version(v),
+            None => self
+                .client
+                .current_timestamp()
+                .await
+                .map_err(|e| map_client_error(&e, None))?,
+        };
+        let found = self
+            .client
+            .scan_locks(&upto, start.clone()..end.clone(), SWEEP_SCAN_LIMIT)
+            .await
+            .map_err(|e| map_client_error(&e, None))?;
+        let before = census(&found, &start, &end);
+        if !found.is_empty() {
+            let now = self
+                .client
+                .current_timestamp()
+                .await
+                .map_err(|e| map_client_error(&e, None))?;
+            self.client
+                .resolve_locks(found, now, tikv_client::Backoff::no_backoff())
+                .await
+                .map_err(|e| map_client_error(&e, None))?;
+        }
+        let left = self
+            .client
+            .scan_locks(&upto, start.clone()..end.clone(), SWEEP_SCAN_LIMIT)
+            .await
+            .map_err(|e| map_client_error(&e, None))?;
+        Ok(LockSweep {
+            upto: upto.version(),
+            before,
+            left: census(&left, &start, &end),
+        })
+    }
+}
+
+/// The census of `locks` scanned over `[start, end)`: key classes and numbers, never key bytes.
+#[cfg(feature = "bed-config-source")]
+fn census(locks: &[tikv_client::ProtoLockInfo], start: &[u8], end: &[u8]) -> Vec<CensusLock> {
+    let inside = |k: &[u8]| k >= start && k < end;
+    let class = |k: &[u8]| {
+        read_header(k).map_or((-1, -1), |(h, _)| {
+            (i32::from(h.domain.byte()), i32::from(h.record_family))
+        })
+    };
+    locks
+        .iter()
+        .map(|l| {
+            let (domain, family) = class(&l.key);
+            let (_, primary_family) = class(&l.primary_lock);
+            CensusLock {
+                kind: l.lock_type,
+                domain,
+                family,
+                primary_family,
+                in_range: inside(&l.key) && inside(&l.primary_lock),
+                ttl_ms: l.lock_ttl,
+                async_commit: l.use_async_commit,
+                version: l.lock_version,
+                min_commit_ts: l.min_commit_ts,
+                for_update_ts: l.lock_for_update_ts,
+                secondaries: l.secondaries.len(),
+            }
+        })
+        .collect()
 }
 
 impl TikvAuthority {

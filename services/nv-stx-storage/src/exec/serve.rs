@@ -518,6 +518,8 @@ impl ExecHost {
     /// BENCH ARM (A) ONLY: replays every namespace allocation of the pool (`super::bench_replay`), one namespace after
     /// another, on the calling thread (it blocks on the runtime).
     ///
+    /// Answers the namespaces of the pool (the lock sweep's scopes).
+    ///
     /// # Errors
     /// A scan, read or replay failure (the data path is then never served).
     #[cfg(feature = "bench-object-meta")]
@@ -525,7 +527,7 @@ impl ExecHost {
         &self,
         store: &nv_stx_cp_014_xfs_store::store::XfsStore,
         allocations: &[Allocation],
-    ) -> Result<(), NvStxError> {
+    ) -> Result<Vec<NamespaceScope>, NvStxError> {
         use super::bench_replay::{MdReplay, deadline, replay_namespace};
         use nv_stx_encoded_store::store::{StoreOps, StoreScope};
         use nv_stx_kernel::ids::{self, Storage};
@@ -538,11 +540,15 @@ impl ExecHost {
         // the scan's READ scope and the publication's CP-017 handoff name one capability of this replay
         let mut cap = [0u8; 16];
         entropy.fill(&mut cap).map_err(internal)?;
+        let mut scopes: Vec<NamespaceScope> = Vec::new();
         for a in allocations {
             let scope = NamespaceScope {
                 tenant: TenantId::from_bytes(a.tenant).map_err(internal)?,
                 namespace: NamespaceId::from_bytes(a.namespace).map_err(internal)?,
             };
+            if !scopes.contains(&scope) {
+                scopes.push(scope);
+            }
             let read = StoreScope {
                 capability: ScopedCapabilityId::from_bytes(cap).map_err(internal)?,
                 tenant: scope.tenant,
@@ -552,7 +558,9 @@ impl ExecHost {
                 ops: StoreOps::READ,
                 writer_epoch: None,
             };
+            let scan_started = std::time::Instant::now();
             let metas = store.scan_object_meta_blocking(&read)?;
+            let scan_ms = scan_started.elapsed().as_millis();
             if metas.is_empty() {
                 continue;
             }
@@ -578,6 +586,7 @@ impl ExecHost {
                 rt: self.rt.clone(),
             };
             let found = metas.len();
+            let replay_started = std::time::Instant::now();
             let mut wait = super::bench_replay::conflict_wait(std::time::Instant::now());
             let n = replay_namespace(
                 &port,
@@ -596,8 +605,11 @@ impl ExecHost {
             tracing::warn!(
                 namespace = %scope.namespace,
                 found,
+                scan_ms,
+                replay_ms = replay_started.elapsed().as_millis(),
                 published = n.published,
                 current = n.current,
+                fast = n.fast,
                 superseded = n.superseded,
                 settled = n.settled,
                 refused = n.refused,
@@ -605,7 +617,7 @@ impl ExecHost {
                 "BENCH REPLAY: namespace replayed from its OBJECT_META marks"
             );
         }
-        Ok(())
+        Ok(scopes)
     }
 
     /// B4: the inline threshold (`namespace_profiles.inline_max_bytes`); `None` keeps the engine default. The parser
@@ -696,16 +708,49 @@ impl DataSink for ExecHost {
                     .join()
                     .unwrap_or_else(|_| Err(NvStxError::builder(err::ERR_INTERNAL).build()))
             });
-            if let Err(e) = replayed {
-                tracing::error!(
-                    code = %e.code(),
-                    "BENCH REPLAY: the crash replay failed; no Dispatch or META read is served (fail closed)"
-                );
-                return;
-            }
+            let scopes = match replayed {
+                Ok(s) => s,
+                Err(e) => {
+                    tracing::error!(
+                        code = %e.code(),
+                        "BENCH REPLAY: the crash replay failed; no Dispatch or META read is served (fail closed)"
+                    );
+                    return;
+                }
+            };
+            // the lock sweep's bound, taken before anything is served: it only ever sees locks of transactions
+            // begun before this start (a crashed process's), never this process's own
+            let upto = self
+                .rt
+                .block_on(self.meta.authority().bed_timestamp())
+                .map_err(|e| {
+                    tracing::warn!(code = %e.code(), "BENCH REPLAY: no lock sweep (no timestamp)");
+                })
+                .ok();
             // R4: only now do META reads (LIST, ResolveRead) stop refusing
             if let Some(b) = self.bench.as_ref() {
                 b.mark_replayed();
+            }
+            // the sweep of the crashed process's leftover locks runs beside the data path, never before it: once
+            // now (final or expired transactions), once after every lock TTL has run out (dead ones), then reports
+            // what is left (live, unexpired locks only, never rolled back)
+            if let Some(upto) = upto {
+                let (meta, rt) = (self.meta.clone(), self.rt.clone());
+                let spawned = std::thread::Builder::new()
+                    .name("bench-lock-sweep".into())
+                    .spawn(move || {
+                        use super::bench_replay::{SWEEP_SETTLE, lock_sweep};
+                        for s in &scopes {
+                            lock_sweep(&meta, &rt, s, upto, "start");
+                        }
+                        std::thread::sleep(SWEEP_SETTLE);
+                        for s in &scopes {
+                            lock_sweep(&meta, &rt, s, upto, "settled");
+                        }
+                    });
+                if let Err(e) = spawned {
+                    tracing::warn!(error = %e, "BENCH REPLAY: no lock sweep (thread)");
+                }
             }
         }
         tracing::info!(
