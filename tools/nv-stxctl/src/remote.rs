@@ -23,7 +23,8 @@
 //! - `plugins uploads show <upload_id>` and `plugins uploads delete <upload_id>`;
 //! - `console bindings show <binding_id>` (S1.9 slice 3): the card's console binding,
 //!   `GET /v1/system/console-bindings/{binding_id}` (SEAM-17 §3.17.2's interim view; node administrators only);
-//! - `login --username <name> --password-file <path>` and `logout` (WP-D1-14 task 2, [`login`]): `POST
+//! - `login --username <name> [--password-file <path>]` and `logout` (WP-D1-14 task 2, [`login`]): the password from
+//!   the file, or else typed at a prompt on stdin with echo off when stdin is a terminal (WP-D1-14 (15)); `POST
 //!   /v1/auth/sessions` writes the access token to the token file (0600, atomic), and `DELETE
 //!   /v1/auth/sessions/current` ends the session, after which the token file is removed whatever the answer.
 //!
@@ -54,6 +55,7 @@ mod login;
 
 use std::io::{self, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
+use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -115,7 +117,7 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      console authorizations list [--user-code <code>]   (--authority console)\n          \
      console authorizations approve <user_code> --fingerprint nvfp1:... [--actions <a,b>] [--reason <text>]   (--authority console)\n          \
      console authorizations deny <user_code> [--reason <text>]   (--authority console)\n          \
-     login --username <name> --password-file <path>   (a 0600 file you own; no --password, no prompt yet)\n          \
+     login --username <name> [--password-file <path>]   (a 0600 file you own, or else a prompt on a terminal, echo off; no --password)\n          \
      logout\n          \
      profile list\n          \
      profile show [<name>]";
@@ -262,11 +264,12 @@ pub(crate) enum Command {
     OperationsList,
     /// `operations show <op_id>` (S6-R17): `GET /v1/operations/{op_id}`.
     OperationShow(String),
-    /// `login --username <name> --password-file <path>` (WP-D1-14 task 2, [`login`]): `POST /v1/auth/sessions`; the
-    /// access token goes to the token file.
+    /// `login --username <name> [--password-file <path>]` (WP-D1-14 task 2, [`login`]): `POST /v1/auth/sessions`; the
+    /// access token goes to the token file. Without the file (`None`), the password is typed on stdin, a terminal,
+    /// with echo off (WP-D1-14 (15)).
     Login {
         username: String,
-        password_file: PathBuf,
+        password_file: Option<PathBuf>,
     },
     /// `logout` (WP-D1-14 task 2, [`login`]): `DELETE /v1/auth/sessions/current`, then the token file is removed.
     Logout,
@@ -921,15 +924,15 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
             return Err("an argument looks like a token: a secret is never an argument".to_owned());
         }
         (["login"], None) => {
-            let (Some(u), Some(p)) = (username, password_file) else {
+            let Some(u) = username else {
                 return Err(format!(
-                    "login needs --username <name> and --password-file <path>; {}",
+                    "login needs --username <name> (and --password-file <path>, or a terminal to prompt on); {}",
                     login::PASSWORD_ARGUMENT
                 ));
             };
             Command::Login {
                 username: login::username(u)?,
-                password_file: PathBuf::from(p),
+                password_file: password_file.map(PathBuf::from),
             }
         }
         (["logout"], None) => Command::Logout,
@@ -1292,7 +1295,20 @@ pub(crate) fn run_with(
         Command::Login {
             username,
             password_file,
-        } => return login::run_login(r, pin, username, password_file, owned, out, err),
+        } => {
+            // WP-D1-14 (15): without --password-file the password is typed on stdin, which must be a terminal
+            let stdin = io::stdin();
+            return login::run_login(
+                r,
+                pin,
+                username,
+                password_file.as_deref(),
+                stdin.as_fd(),
+                owned,
+                out,
+                err,
+            );
+        }
         Command::Logout => return login::run_logout(r, pin, owned, out, err),
         _ => {}
     }
