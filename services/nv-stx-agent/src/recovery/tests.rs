@@ -365,6 +365,55 @@ fn recovery_policy_bad_bodies_write_nothing() {
     assert_eq!(ask(&h, 0, &post(&keys_body(&nine[..8]), "")).0, 200);
 }
 
+/// DENY: the identity point, a small-order (order-8) point, the order-2 point with its sign bit set and a
+/// non-canonical `y = p` are each refused (422 on field `keys`), alone or beside a good key, and nothing is written.
+/// ALLOW: the same request with only the good key creates generation 1 (nv-stx7's SEAM-14 ruling; XO HIGH on #1487).
+#[test]
+fn recovery_policy_refuses_small_order_and_non_canonical_keys() {
+    let d = tmp("weak");
+    let h = host(&d.0);
+    let identity = {
+        let mut k = [0u8; 32];
+        k[0] = 1;
+        k
+    };
+    let order8: [u8; 32] = [
+        0xc7, 0x17, 0x6a, 0x70, 0x3d, 0x4d, 0xd8, 0x4f, 0xba, 0x3c, 0x0b, 0x76, 0x0d, 0x10, 0x67,
+        0x0f, 0x2a, 0x20, 0x53, 0xfa, 0x2c, 0x39, 0xcc, 0xc6, 0x4e, 0xc7, 0xfd, 0x77, 0x92, 0xac,
+        0x03, 0x7a,
+    ];
+    let order2_negative = {
+        let mut k = [0xffu8; 32];
+        k[0] = 0xec;
+        k
+    };
+    let y_is_p = {
+        let mut k = [0xffu8; 32];
+        k[0] = 0xed;
+        k[31] = 0x7f;
+        k
+    };
+    for weak in [identity, order8, order2_negative, y_is_p] {
+        for body in [keys_body(&[weak]), keys_body(&[A, weak])] {
+            let (status, _, answer) = ask(&h, 0, &post(&body, ""));
+            assert_eq!(
+                (status, detail(&answer)),
+                (422, "MGT_FIELD_INVALID".into()),
+                "{weak:02x?}: {answer}"
+            );
+            assert_eq!(json(&answer)["field_errors"][0]["field_id"], "keys");
+        }
+    }
+    drop(h);
+    assert_eq!(policy_frames(&d.0), 0, "nothing written");
+    let h = host(&d.0);
+    let (status, head, answer) = ask(&h, 0, &post(&keys_body(&[A]), ""));
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(etag(&head).as_deref(), Some("\"1\""));
+    drop(h);
+    assert_eq!(policy_frames(&d.0), 1);
+}
+
 /// Writes the raw `0x8012` payloads `records`, one batch each, into a fresh journal under `d`.
 fn seed(d: &Path, records: &[Vec<u8>]) {
     let mut s = Store::open_settled(d, NODE_BYTES).unwrap();

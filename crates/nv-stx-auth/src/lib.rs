@@ -14,6 +14,7 @@
 pub mod action;
 pub mod capability;
 pub mod decision;
+pub mod ed25519;
 pub mod error;
 pub mod guard;
 pub mod local;
