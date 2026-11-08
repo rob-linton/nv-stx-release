@@ -66,6 +66,9 @@ mod devmode;
 // RequestServiceAdmission relay (B2).
 mod device_admission;
 
+// WP-D3-17 B2: the RequestServiceAdmission relay for the supervised services, over agent.svcadmit.local.
+mod service_admission;
+
 // WP-D1-03 task 3b: reading the core updater's step journal through nv-stx-journal; the service wires it in with the
 // upgrade path. Its reader's tests live in nv-stx-journal, so nothing here calls it in a test build either.
 #[allow(dead_code)]

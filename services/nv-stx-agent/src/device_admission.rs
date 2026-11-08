@@ -32,9 +32,10 @@
 //!   timer. In `Development` it sleeps until the refresh point or the next retry.
 //!
 //! The time source is the agent's wall-clock origin advanced by the monotonic clock (as the development state
-//! machine's audit stamps), injected so the tests drive it; SEAM-06 trusted time is owed. Out of slice: the
-//! `RequestServiceAdmission` relay (B2), the revocation feed (no feed exists in the development verifier), and hardware
-//! evidence formats.
+//! machine's audit stamps), injected so the tests drive it; SEAM-06 trusted time is owed. The
+//! `RequestServiceAdmission` relay (B2) is [`crate::service_admission`]; it presents [`DeviceAdmission::current`] and
+//! reuses [`DeviceAdmission::connect`]. Out of slice: the revocation feed (no feed exists in the development verifier),
+//! and hardware evidence formats.
 
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -67,7 +68,7 @@ use crate::devmode::DevMode;
 use crate::identity_floors::Keys;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 /// The device decision's audience (SEAM-13 §3.10 key 19): the service-identity issuer the agent relays it to.
 pub(crate) const DEVICE_AUDIENCE: &str = "svc-issuer";
@@ -403,19 +404,36 @@ impl DeviceAdmission {
         })
     }
 
-    /// OpenChallenge, the `DevelopmentNone` bundle, SubmitEvidence (module doc, "Exchange").
-    async fn obtain(&self, root: &DevRoot, purpose: ChallengePurpose) -> Result<Obtained, Failure> {
+    /// The development state machine the decision is bound to.
+    pub(crate) fn dev(&self) -> &Arc<DevMode> {
+        &self.dev
+    }
+
+    /// This card.
+    pub(crate) fn card(&self) -> &Card {
+        &self.card
+    }
+
+    /// The configured development verifier.
+    pub(crate) fn verifier(&self) -> &DevVerifier {
+        &self.verifier
+    }
+
+    /// A `verifier.api` session to the configured verifier as `client`, the verifier's leaf checked against `root`
+    /// (module doc, "Configuration"): the `MK` certificate for the device exchange, the `agent` leaf for the service
+    /// admission relay (B2).
+    ///
+    /// # Errors
+    /// [`Failure::Protocol`] for a root or configuration rustls refuses; [`Failure::Unreachable`] for no connection or
+    /// handshake in time.
+    pub(crate) async fn connect(
+        &self,
+        root: &DevRoot,
+        client: Arc<CertifiedKey>,
+    ) -> Result<tokio_rustls::client::TlsStream<TcpStream>, Failure> {
         let check = VerifierServerCheck::from_root(&root.certificate(), root.trust_domain())
             .map_err(|_| Failure::Protocol("the development root is not a trust anchor"))?;
-        // SEAM-13 INV-ID-14: the TLS signature is the key store's; MK never leaves it
-        let signer = KeyStoreTlsKey::new(Arc::clone(&self.card.keys), MK_KEY_NAME)
-            .map_err(|_| Failure::Signing)?;
-        // SEAM-13 INV-ID-44: before device admission the card presents its MK certificate alone
-        let mk = Arc::new(CertifiedKey::new(
-            vec![self.card.mk_certificate.clone()],
-            Arc::new(signer),
-        ));
-        let cfg = verifier_api_client_config(mk, check)
+        let cfg = verifier_api_client_config(client, check)
             .map_err(|_| Failure::Protocol("client configuration"))?;
         let name =
             ServerName::try_from(SERVER_NAME).map_err(|_| Failure::Protocol("server name"))?;
@@ -426,15 +444,28 @@ impl DeviceAdmission {
                 Ok(Ok(t)) => t,
                 _ => return Err(Failure::Unreachable("connect")),
             };
-        let mut tls = match tokio::time::timeout(
+        match tokio::time::timeout(
             CONNECT_TIMEOUT,
             TlsConnector::from(Arc::new(cfg)).connect(name, tcp),
         )
         .await
         {
-            Ok(Ok(s)) => s,
-            _ => return Err(Failure::Unreachable("TLS handshake")),
-        };
+            Ok(Ok(s)) => Ok(s),
+            _ => Err(Failure::Unreachable("TLS handshake")),
+        }
+    }
+
+    /// OpenChallenge, the `DevelopmentNone` bundle, SubmitEvidence (module doc, "Exchange").
+    async fn obtain(&self, root: &DevRoot, purpose: ChallengePurpose) -> Result<Obtained, Failure> {
+        // SEAM-13 INV-ID-14: the TLS signature is the key store's; MK never leaves it
+        let signer = KeyStoreTlsKey::new(Arc::clone(&self.card.keys), MK_KEY_NAME)
+            .map_err(|_| Failure::Signing)?;
+        // SEAM-13 INV-ID-44: before device admission the card presents its MK certificate alone
+        let mk = Arc::new(CertifiedKey::new(
+            vec![self.card.mk_certificate.clone()],
+            Arc::new(signer),
+        ));
+        let mut tls = self.connect(root, mk).await?;
         let sent_at_ms = self.now_ms();
         let node = *self.card.node.as_bytes();
         let open = Message::OpenChallenge(OpenChallengeRequest {
@@ -560,7 +591,7 @@ pub(crate) fn next_backoff(prev_ms: u64) -> u64 {
 }
 
 /// One request and its response on `s`.
-async fn call<S: AsyncRead + AsyncWrite + Unpin>(
+pub(crate) async fn call<S: AsyncRead + AsyncWrite + Unpin>(
     s: &mut S,
     request_id: u64,
     msg: &Message,
@@ -597,7 +628,7 @@ fn sha256(b: &[u8]) -> [u8; 32] {
     out
 }
 
-fn hex(b: &[u8]) -> String {
+pub(crate) fn hex(b: &[u8]) -> String {
     use std::fmt::Write as _;
     b.iter().fold(
         String::with_capacity(b.len().saturating_mul(2)),

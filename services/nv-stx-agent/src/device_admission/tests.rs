@@ -9,6 +9,11 @@
 //!
 //! The agent's clock is injected (an atomic the test sets): no sleeps. TLS checks certificates at the system clock, so
 //! the card's development root is created at the system clock.
+//!
+//! B2 (`crate::service_admission`'s tests) reuses the bed and the double: [`Double::start_issuing`] also accepts the
+//! card's `agent` leaf and answers `RequestServiceAdmission` as `nv-stx-verifier serve` does (the device decision
+//! verified under the member key, the leaf issued by the card's development root through `issue_admitted`, which checks
+//! the proof again), with [`SvcMode`] tampering for the relay's answer checks. It records every relayed request.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -24,19 +29,27 @@ use aws_lc_rs::signature::{
     ECDSA_P256_SHA256_ASN1_SIGNING, ECDSA_P256_SHA256_FIXED, ECDSA_P256_SHA256_FIXED_SIGNING,
     EcdsaKeyPair, KeyPair, UnparsedPublicKey,
 };
-use nv_stx_identity::cert::dev_root::pop_message;
+use nv_stx_identity::cert::dev_root::{DevRootError, pop_message, svc_pop_message};
 use nv_stx_identity::cert::{IssueTime, issue_mgmt_chain};
-use nv_stx_identity::decision::{AdmissionDecision, DecisionCommon, Separation, sign_decision};
+use nv_stx_identity::decision::{
+    AdmissionDecision, DecisionCommon, NamespaceScope, Separation, ServiceScope, ServiceTerms,
+    sign_decision,
+};
 use nv_stx_identity::evidence::bundle::{BundleWire, forwarder_message, open_bundle};
 use nv_stx_identity::evidence::wire::{ChallengeWire, encode_challenge};
 use nv_stx_identity::floors::FloorStore;
 use nv_stx_identity::keystore::{FileKeyStore, ServiceKeyStore};
-use nv_stx_identity::peer_binding::leaf_spki;
+use nv_stx_identity::peer_binding::{leaf_spki, leaf_spki_sha256};
 use nv_stx_identity::tls::mgmt::MgmtPin;
-use nv_stx_identity::tls::verifier_api::{MkPinnedClientVerifier, verifier_api_server_config};
-use nv_stx_identity::verifier_rpc::{OpenChallengeResponse, SubmitEvidenceResponse};
+use nv_stx_identity::tls::verifier_api::{
+    MkPinnedClientVerifier, VerifierCaller, verifier_api_server_config,
+};
+use nv_stx_identity::verifier_rpc::{
+    OpenChallengeResponse, ServiceAdmissionRequest, ServiceAdmissionResponse,
+    SubmitEvidenceResponse,
+};
 use nv_stx_types::ServiceRole;
-use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer, UnixTime};
 use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
 
@@ -46,18 +59,18 @@ use crate::devmode::tests::{DevCard, NODE, ROOT, TmpDir, dev_card_at, request, t
 /// The agent's injected time base: decisions are issued at it, the agent's clock is set relative to it.
 const T0: u64 = 1_900_000_000_000;
 /// A decision's lifetime in these tests (1 h).
-const TTL: u64 = 3_600_000;
+pub(crate) const TTL: u64 = 3_600_000;
 /// The verifier's own node (never this card's).
-const HOST: [u8; 16] = [0x11; 16];
+pub(crate) const HOST: [u8; 16] = [0x11; 16];
 
-fn now_s() -> u64 {
+pub(crate) fn now_s() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs()
 }
 
-fn rt() -> tokio::runtime::Runtime {
+pub(crate) fn rt() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -81,31 +94,68 @@ enum Mode {
     ChallengeForAnotherNode,
 }
 
-struct DoubleState {
+/// How the double answers `RequestServiceAdmission` (B2).
+#[derive(Clone, Copy)]
+pub(crate) enum SvcMode {
+    /// As `nv-stx-verifier serve`.
+    Honest,
+    /// A refusal with this code.
+    Refuse(&'static str),
+    /// The honest service decision with this change before it is signed.
+    Tamper(fn(&mut AdmissionDecision)),
+    /// A leaf (and a decision bound to it) for a key the double draws itself, not the requested one.
+    LeafForAnotherKey,
+}
+
+pub(crate) struct DoubleState {
     mode: Mutex<Mode>,
     /// The decision's (issued_at, not_after).
     times: Mutex<(u64, u64)>,
     issued: Mutex<Vec<[u8; 16]>>,
-    connections: AtomicUsize,
+    pub(crate) connections: AtomicUsize,
     trust_domain: String,
-    member_id: [u8; 16],
-    member: EcdsaKeyPair,
+    pub(crate) member_id: [u8; 16],
+    pub(crate) member: EcdsaKeyPair,
     stranger: EcdsaKeyPair,
     pin: MgmtPin,
+    /// B2: the development root that issues service leaves, when the double answers `RequestServiceAdmission`.
+    issuer: Option<Arc<DevRoot>>,
+    callers: Arc<MkPinnedClientVerifier>,
+    svc: Mutex<SvcMode>,
+    /// Every `RequestServiceAdmission` received, with whether its session was the card's `agent` leaf.
+    pub(crate) relayed: Mutex<Vec<(bool, ServiceAdmissionRequest)>>,
 }
 
 /// The in-process development verifier (module doc).
-struct Double {
+pub(crate) struct Double {
     addr: SocketAddr,
-    state: Arc<DoubleState>,
+    pub(crate) state: Arc<DoubleState>,
     task: tokio::task::JoinHandle<()>,
 }
 
 impl Double {
     /// Serves for `card`, with a `verifier` leaf issued by `root` (normally the card's own development root).
     async fn start(root: &DevRoot, card: &Card) -> Double {
+        Self::start_with(root, card, None).await
+    }
+
+    /// As [`Double::start`] under the card's own `root`, also accepting the card's `agent` leaf (chained to `root`)
+    /// and answering `RequestServiceAdmission` with leaves `root` issues (B2).
+    pub(crate) async fn start_issuing(root: Arc<DevRoot>, card: &Card) -> Double {
+        Self::start_with(&Arc::clone(&root), card, Some(root)).await
+    }
+
+    async fn start_with(root: &DevRoot, card: &Card, issuer: Option<Arc<DevRoot>>) -> Double {
         let member = EcdsaKeyPair::generate(&ECDSA_P256_SHA256_FIXED_SIGNING).unwrap();
         let stranger = EcdsaKeyPair::generate(&ECDSA_P256_SHA256_FIXED_SIGNING).unwrap();
+        let pin = MgmtPin::from_mk_certificate(&card.mk_certificate).unwrap();
+        let mut callers = MkPinnedClientVerifier::new(vec![pin]);
+        if issuer.is_some() {
+            callers = callers
+                .with_agent_root(&root.certificate(), root.trust_domain())
+                .unwrap();
+        }
+        let callers = Arc::new(callers);
         let state = Arc::new(DoubleState {
             mode: Mutex::new(Mode::Honest),
             times: Mutex::new((T0, T0 + TTL)),
@@ -115,10 +165,13 @@ impl Double {
             member_id: [0x4D; 16],
             member,
             stranger,
-            pin: MgmtPin::from_mk_certificate(&card.mk_certificate).unwrap(),
+            pin,
+            issuer,
+            callers: Arc::clone(&callers),
+            svc: Mutex::new(SvcMode::Honest),
+            relayed: Mutex::new(Vec::new()),
         });
         let leaf = Arc::new(verifier_leaf(root));
-        let callers = Arc::new(MkPinnedClientVerifier::new(vec![state.pin]));
         let acceptor =
             TlsAcceptor::from(Arc::new(verifier_api_server_config(leaf, callers).unwrap()));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -142,12 +195,22 @@ impl Double {
         *self.state.mode.lock().unwrap() = mode;
     }
 
-    fn times(&self, issued_at: u64, not_after: u64) {
+    pub(crate) fn times(&self, issued_at: u64, not_after: u64) {
         *self.state.times.lock().unwrap() = (issued_at, not_after);
     }
 
+    /// How `RequestServiceAdmission` is answered from now on (B2).
+    pub(crate) fn set_svc(&self, mode: SvcMode) {
+        *self.state.svc.lock().unwrap() = mode;
+    }
+
+    /// How many `RequestServiceAdmission` requests reached the double.
+    pub(crate) fn relayed_count(&self) -> usize {
+        self.state.relayed.lock().unwrap().len()
+    }
+
     /// The configuration the agent is given for this double.
-    fn config(&self) -> DevVerifier {
+    pub(crate) fn config(&self) -> DevVerifier {
         DevVerifier {
             endpoint: self.addr,
             member_id: self.state.member_id,
@@ -189,10 +252,15 @@ fn verifier_leaf(root: &DevRoot) -> CertifiedKey {
 }
 
 async fn serve(mut tls: tokio_rustls::server::TlsStream<TcpStream>, s: &DoubleState) {
-    let mk_point = {
+    let (mk_point, agent_session) = {
         let certs = tls.get_ref().1.peer_certificates().unwrap();
         let spki = leaf_spki(certs[0].as_ref()).unwrap();
-        spki[spki.len() - 65..].to_vec()
+        // B2: whether the session is the card's `agent` leaf (RequestServiceAdmission only, XO ruling (i))
+        let agent = matches!(
+            s.callers.caller(certs, UnixTime::now()),
+            Some(VerifierCaller::Agent(n)) if n == s.pin.node_id
+        );
+        (spki[spki.len() - 65..].to_vec(), agent)
     };
     loop {
         let mut head = [0u8; HEADER_LEN];
@@ -205,6 +273,7 @@ async fn serve(mut tls: tokio_rustls::server::TlsStream<TcpStream>, s: &DoubleSt
         let reply = match decode_body(&h, &body).unwrap() {
             Message::OpenChallenge(r) => open_challenge(s, &r),
             Message::SubmitEvidence(r) => submit(s, &mk_point, r),
+            Message::ServiceAdmission(r) => service(s, agent_session, r),
             other => panic!("the agent sent {other:?}"),
         };
         tls.write_all(&encode_frame(h.request_id, &reply).unwrap())
@@ -343,15 +412,155 @@ fn submit(
     Message::Decision(SubmitEvidenceResponse { decision })
 }
 
+/// B2: `RequestServiceAdmission` as `nv-stx-verifier serve` answers it (its `request_service_admission`): the card's
+/// `agent` session only, a current device decision of this member for the card, the leaf issued by the card's root
+/// through `issue_admitted` (which checks the proof), the decision bound to the leaf's key, signed by the member key.
+fn service(s: &DoubleState, agent_session: bool, r: ServiceAdmissionRequest) -> Message {
+    s.relayed.lock().unwrap().push((agent_session, r.clone()));
+    let Some(root) = &s.issuer else {
+        return Message::refusal("ID_ROLE_MISMATCH");
+    };
+    if !agent_session {
+        return Message::refusal("ID_ROLE_MISMATCH");
+    }
+    let node = s.pin.node_id;
+    let cluster = *dev_cluster(&node).unwrap().as_bytes();
+    let (issued_at, not_after) = *s.times.lock().unwrap();
+    let members = [MemberKey {
+        member_id: s.member_id,
+        public_key: s.member.public_key().as_ref(),
+    }];
+    let never = |_: &[u8; 16], _: u64| false;
+    let Ok(device) = verify_decision(
+        &r.device_decision,
+        &VerifyContext {
+            trust_domain: &s.trust_domain,
+            cluster_id: cluster,
+            audience: DEVICE_AUDIENCE,
+            expected_kind: DecisionKind::Device,
+            now_ms: issued_at,
+            member_keys: &members,
+            require_production: false,
+            is_revoked: &never,
+            presented_spki_sha256: None,
+        },
+    ) else {
+        return Message::refusal("ID_ADMISSION_MISSING");
+    };
+    let device = device.decision.common;
+    if device.node_id != *node.as_bytes() {
+        return Message::refusal("ID_DEVICE_ASSOCIATION_MISMATCH");
+    }
+    let Some(role) = u16::try_from(r.role)
+        .ok()
+        .and_then(|c| ServiceRole::from_code(c).ok())
+    else {
+        return Message::refusal("ID_ROLE_MISMATCH");
+    };
+    let mode = *s.svc.lock().unwrap();
+    if let SvcMode::Refuse(code) = mode {
+        return Message::refusal(code);
+    }
+    // LeafForAnotherKey: the double's own key and proof, so the issuer accepts it but it is not the requested key
+    let rng = SystemRandom::new();
+    let other = EcdsaKeyPair::generate(&ECDSA_P256_SHA256_ASN1_SIGNING).unwrap();
+    let (key, pop) = match mode {
+        SvcMode::LeafForAnotherKey => {
+            let msg = svc_pop_message(
+                &s.trust_domain,
+                &node,
+                role,
+                &device.admission_id,
+                r.config_generation,
+            );
+            (
+                other.public_key().as_ref().to_vec(),
+                other.sign(&rng, &msg).unwrap().as_ref().to_vec(),
+            )
+        }
+        _ => (r.service_key.clone(), r.pop.clone()),
+    };
+    let leaf = match root.issue_admitted(
+        &key,
+        &pop,
+        &node,
+        role,
+        &device.admission_id,
+        r.config_generation,
+        IssueTime(now_s()),
+    ) {
+        Ok(l) => l,
+        Err(DevRootError::PopInvalid | DevRootError::KeyFormat | DevRootError::KeyNotOnCurve) => {
+            return Message::refusal("ID_KEY_POSSESSION_FAILED");
+        }
+        Err(DevRootError::RoleNotAllowed(_)) => return Message::refusal("ID_ROLE_MISMATCH"),
+        Err(e) => panic!("double: issue_admitted: {e}"),
+    };
+    let mut d = AdmissionDecision {
+        common: DecisionCommon {
+            admission_id: [0xB2; 16],
+            generation: 1,
+            trust_domain: s.trust_domain.clone(),
+            cluster_id: cluster,
+            node_id: device.node_id,
+            key_epoch: device.key_epoch,
+            hardware_class: "dev-bf3".to_owned(),
+            evidence_digest: device.evidence_digest,
+            challenge_id: device.challenge_id,
+            claims: Vec::new(),
+            policy: device.policy,
+            reference_set: device.reference_set,
+            collateral_generation: 0,
+            verifier: (s.member_id, "double".to_owned()),
+            issued_at_ms: issued_at,
+            not_after_ms: not_after,
+            audience: vec!["peers".to_owned(), "kms".to_owned()],
+            mode: DecisionMode::Development,
+            extensions: Vec::new(),
+            separation: Separation::Dpu,
+            trust_root: None,
+        },
+        service: Some(ServiceTerms {
+            device_decision: (device.admission_id, device.generation),
+            role: u64::from(role.code()),
+            qualifier: None,
+            service_key_spki_sha256: leaf_spki_sha256(leaf.cert_der.as_ref()).unwrap(),
+            cert_serial: leaf.serial.clone(),
+            software: Vec::new(),
+            scope: ServiceScope {
+                pools: Vec::new(),
+                namespaces: NamespaceScope::Explicit(Vec::new()),
+                scope_generation: 1,
+            },
+            config_generation: r.config_generation,
+            development_epoch: 1,
+        }),
+    };
+    if let SvcMode::Tamper(f) = mode {
+        f(&mut d);
+    }
+    let decision = sign_decision(&d, |tbs| {
+        s.member
+            .sign(&rng, tbs)
+            .ok()
+            .map(|sig| sig.as_ref().to_vec())
+    })
+    .unwrap();
+    Message::ServiceDecision(ServiceAdmissionResponse {
+        decision,
+        chain: vec![leaf.cert_der.to_vec()],
+    })
+}
+
 /// A card in `Development` (its root created at the system clock), its `MK` certificate and key store.
-struct Bed {
+pub(crate) struct Bed {
     dir: TmpDir,
-    card: DevCard,
+    pub(crate) card: DevCard,
     clock: Arc<AtomicU64>,
 }
 
 impl Bed {
-    fn new(tag: &str, enter: bool) -> Bed {
+    pub(crate) fn new(tag: &str, enter: bool) -> Bed {
         let dir = tmp(&format!("devadm-{tag}"));
         let card = dev_card_at(&dir.0, true, now_s() * 1000);
         if enter {
@@ -368,8 +577,13 @@ impl Bed {
         self.dir.0.join("keys")
     }
 
+    /// The card's state directory (its development root is `dev-identity/` below it).
+    pub(crate) fn dir(&self) -> &std::path::Path {
+        &self.dir.0
+    }
+
     /// This card as the agent presents it.
-    fn card(&self) -> Card {
+    pub(crate) fn card(&self) -> Card {
         let keys: Keys = Arc::new(FileKeyStore::open(self.keys_dir()).unwrap());
         let node = NodeId::from_bytes(NODE).unwrap();
         static N: AtomicUsize = AtomicUsize::new(0);
@@ -391,15 +605,15 @@ impl Bed {
         }
     }
 
-    fn root(&self) -> Arc<DevRoot> {
+    pub(crate) fn root(&self) -> Arc<DevRoot> {
         self.card.dev.dev_root().unwrap()
     }
 
-    fn set_now(&self, ms: u64) {
+    pub(crate) fn set_now(&self, ms: u64) {
         self.clock.store(ms, Ordering::SeqCst);
     }
 
-    fn admission(&self, verifier: DevVerifier) -> DeviceAdmission {
+    pub(crate) fn admission(&self, verifier: DevVerifier) -> DeviceAdmission {
         let c = Arc::clone(&self.clock);
         DeviceAdmission::new(
             Arc::clone(&self.card.dev),
