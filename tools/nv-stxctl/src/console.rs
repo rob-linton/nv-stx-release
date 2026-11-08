@@ -4,7 +4,11 @@
 //! `nv-stxctl [--profile <name>] [--authority console] [--endpoint https://<host>[:<port>]] [--pin sha256:<hex>]
 //! [--token-file <path>] [--output table|json] <command>`
 //!
-//! - `console devices list`: `GET /v1/system/registered-devices`, the console's registry.
+//! - `console devices list [--label <key>:<value>]... [--group gp_…]...`: `GET /v1/system/registered-devices`, the
+//!   console's registry, per SEAM-23 §3.22 (filters `label` and `group`). Each `--label` is
+//!   `label=<key>:<value>` and each `--group` is `group=gp_…` in the query, in argv order; the console ANDs them. Each
+//!   filter is checked by the console's own rules before any connection (exit 2, nothing sent), and with no filter
+//!   the request is the bare path.
 //! - `console devices show <node_id>` (slice 3): `GET /v1/system/registered-devices/{node_id}`, one registered card; an
 //!   unknown card is the console's concealed 404, exit 5.
 //! - `console authorizations list [--user-code <code>]` (WP-D1-14 slice 2; SEAM-23 §3.4.3, §3.23):
@@ -49,7 +53,7 @@ use nv_stx_errors::{Effect, ErrorKind};
 use nv_stx_identity::node::NodeFingerprint;
 use nv_stx_identity::tls::console::{ConsolePin, console_client_config};
 use nv_stx_mgmt_api::health::get_request;
-use nv_stx_types::id::DeviceAuthorizationId;
+use nv_stx_types::id::{DeviceAuthorizationId, DeviceGroupId};
 
 use crate::remote::{
     EXIT_INTERNAL, EXIT_USAGE, Failure, Output, OwnerCheck, exchange_over, load_token, output,
@@ -81,8 +85,11 @@ const USER_AGENT: &str = concat!("nv-stxctl/", env!("CARGO_PKG_VERSION"));
 /// A console-authority command.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ConsoleCommand {
-    /// `console devices list`: `GET /v1/system/registered-devices`.
-    DevicesList,
+    /// `console devices list [--label k:v]... [--group gp_…]...`: `GET /v1/system/registered-devices[?…]`.
+    DevicesList {
+        /// The query items (`label=<key>:<value>`, `group=gp_…`), checked, in argv order; empty for no query.
+        filters: Vec<String>,
+    },
     /// `console devices show <node_id>`: `GET /v1/system/registered-devices/{node_id}`.
     DevicesShow(String),
     /// `console authorizations list [--user-code <code>]`.
@@ -144,6 +151,37 @@ fn actions(s: &str) -> Result<Vec<String>, String> {
             })
         })
         .collect()
+}
+
+/// One `devices list` filter as its query item: `--label <key>:<value>` is `label=<key>:<value>` and `--group gp_…` is
+/// `group=gp_…`, per SEAM-23 §3.22 (the registry's `label` and `group` filters) and §3.15.1 (`labels`, `groups`).
+///
+/// Each is held to the console's own rules (`services/nv-stx-console/src/api/enroll.rs` `devices`): a key is 1-63 of
+/// `[a-z0-9._/-]`, a value 0-63 of `[A-Za-z0-9._-]`, and a group is a canonical `DeviceGroupId`. Those sets also make
+/// query injection impossible: no `&`, `=`, `%`, `?`, `#`, `+`, space, control byte or other separator survives them
+/// (the one `:` is the split the console itself makes), so an item can never reshape the query or the request line.
+fn filter(flag: &str, v: &str) -> Result<String, String> {
+    if flag == "--group" {
+        return DeviceGroupId::parse_text(v)
+            .map(|_| format!("group={v}"))
+            .map_err(|_| "--group is a device group ID (gp_…)".to_owned());
+    }
+    let ok = v.split_once(':').is_some_and(|(k, val)| {
+        (1..=63).contains(&k.len())
+            && k.bytes().all(|b| {
+                b.is_ascii_lowercase()
+                    || b.is_ascii_digit()
+                    || matches!(b, b'.' | b'_' | b'/' | b'-')
+            })
+            && val.len() <= 63
+            && val
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    });
+    ok.then(|| format!("label={v}")).ok_or_else(|| {
+        "--label is <key>:<value>: a key of 1-63 [a-z0-9._/-] and a value of 0-63 [A-Za-z0-9._-]"
+            .to_owned()
+    })
 }
 
 /// One console-authority invocation.
@@ -212,10 +250,20 @@ pub(crate) fn parse_argv_with(
     // slice 2: the authorization verbs' own options
     let (mut code_flag, mut fingerprint, mut actions_flag, mut reason) = (None, None, None, None);
     let mut if_match = None;
+    // `devices list`'s filters: each flag may repeat, kept in argv order
+    let mut filters = Vec::new();
     let mut it = argv.iter();
     let mut words = Vec::new();
     while let Some(&a) = it.next() {
         let slot = match a {
+            "--label" | "--group" => {
+                let v = it
+                    .next()
+                    .filter(|v| !v.is_empty())
+                    .ok_or_else(|| format!("{a} needs a value"))?;
+                filters.push((a, *v));
+                continue;
+            }
             "--endpoint" => &mut endpoint,
             "--pin" => &mut pin,
             "--token-file" => &mut token_file,
@@ -248,7 +296,12 @@ pub(crate) fn parse_argv_with(
         }
     }
     let command = match words.as_slice() {
-        ["console", "devices", "list"] => ConsoleCommand::DevicesList,
+        ["console", "devices", "list"] => ConsoleCommand::DevicesList {
+            filters: filters
+                .iter()
+                .map(|(flag, v)| filter(flag, v))
+                .collect::<Result<_, _>>()?,
+        },
         ["console", "devices", "show", id] => ConsoleCommand::DevicesShow(
             nv_stx_types::id::NodeId::parse_text(id)
                 .map(|_| (*id).to_owned())
@@ -289,7 +342,8 @@ pub(crate) fn parse_argv_with(
         }
         _ => {
             return Err(
-                "console authority serves `console devices list|show <node_id>`, `console authorizations list \
+                "console authority serves `console devices list [--label <key>:<value>]... [--group gp_…]...`, \
+                 `console devices show <node_id>`, `console authorizations list \
                  [--user-code <code>]`, `console authorizations approve <user_code> --fingerprint nvfp1:… \
                  [--actions <a,b>] [--reason <text>]` and `console authorizations deny <user_code> [--reason \
                  <text>]`; node verbs need node authority"
@@ -298,6 +352,9 @@ pub(crate) fn parse_argv_with(
         }
     };
     let approve = matches!(command, ConsoleCommand::AuthorizationsApprove { .. });
+    if !filters.is_empty() && !matches!(command, ConsoleCommand::DevicesList { .. }) {
+        return Err("--label and --group belong to `console devices list` only".to_owned());
+    }
     if if_match.is_some() {
         return Err("--if-match belongs to `console groups rename|delete` only".to_owned());
     }
@@ -479,7 +536,14 @@ pub(crate) fn run(
     };
     let get = |target: &str| get_request(target, &host, token.as_deref(), USER_AGENT);
     let (target, approve) = match &c.command {
-        ConsoleCommand::DevicesList => (REGISTERED_DEVICES_PATH.to_owned(), None),
+        ConsoleCommand::DevicesList { filters } if filters.is_empty() => {
+            (REGISTERED_DEVICES_PATH.to_owned(), None)
+        }
+        // each item was checked by `filter`, so joining them cannot reshape the query
+        ConsoleCommand::DevicesList { filters } => (
+            format!("{REGISTERED_DEVICES_PATH}?{}", filters.join("&")),
+            None,
+        ),
         ConsoleCommand::DevicesShow(id) => (format!("{REGISTERED_DEVICES_PATH}/{id}"), None),
         ConsoleCommand::AuthorizationsList { user_code: None } => {
             (format!("{DEVICE_AUTHORIZATIONS_PATH}?state=pending"), None)
