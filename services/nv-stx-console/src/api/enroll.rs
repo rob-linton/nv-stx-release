@@ -878,11 +878,7 @@ pub(crate) async fn approve(
                     Err(con::CON_FINGERPRINT_MISMATCH),
                 ));
             }
-            if !req
-                .delegated_actions
-                .iter()
-                .all(|d| a.requested_actions.contains(d))
-            {
+            if !within_requested(&req.delegated_actions, &a.requested_actions) {
                 return Err(con::CON_ACTION_NOT_DELEGATED);
             }
             let approved = DeviceAuthorization {
@@ -1249,13 +1245,21 @@ fn approval(names: &[String]) -> Option<Vec<String>> {
     Some(groups.iter().map(|g| g.name().to_owned()).collect())
 }
 
+/// The delegation ceiling (per SEAM-23 §3.4.3: `delegated_actions` ⊆ `requested_actions`): a card is only ever
+/// delegated actions it requested. The one check both approve and the device PATCH use, so the two cannot drift.
+fn within_requested(delegated: &[String], requested: &[String]) -> bool {
+    delegated.iter().all(|d| requested.contains(d))
+}
+
 /// `PATCH /v1/system/registered-devices/{device_id}` (§11 `console:devices.admin`; labels, groups and
 /// `delegated_actions`): `If-Match: "r<revision>"` is required (missing: 428 `ERR_PRECONDITION_REQUIRED`; another
 /// revision or form: 412 `ERR_REVISION_CONFLICT`, nothing written). The session must be unrestricted and not under
 /// `must_change`. Answers the device's view at the next revision.
 ///
 /// `delegated_actions` (WP-D1-01 T5b; owner rulings R-C3-2..R-C3-4) is first stored as the device's pending change at
-/// the stored delegation revision + 1, which narrows the console's own use at once; a second change while one is
+/// the stored delegation revision + 1, which narrows the console's own use at once. A set that is not within the card's
+/// `requested_actions` (the approve ceiling, [`within_requested`]) is `CON_ACTION_NOT_DELEGATED` with nothing written;
+/// a second change while one is
 /// pending is `CON_CHANNEL_BUSY`, and a revoked or removed device 409 `CON_CREDENTIAL_REVOKED`. With a live session
 /// the change goes to the card as `con.delegation.update`: its 200 answers 200 with the card's effective set and the
 /// new revision, its refusal is relayed with the pending change cleared, and no answer (a timeout or a disconnect)
@@ -1320,6 +1324,14 @@ pub(crate) async fn patch_device(
                 Some(approval) => {
                     if !channel::not_revoked(d, d.credential_generation) {
                         return Err(con::CON_CREDENTIAL_REVOKED);
+                    }
+                    // the approve ceiling holds here too: never past what the card requested at its enrollment (an
+                    // authorization that cannot be found fails closed), and nothing is written
+                    let requested = e
+                        .authorization(&d.device_authorization_id)
+                        .map(|a| a.requested_actions.as_slice());
+                    if !requested.is_some_and(|r| within_requested(&approval, r)) {
+                        return Err(con::CON_ACTION_NOT_DELEGATED);
                     }
                     if d.pending_delegation.is_some() {
                         return Err(con::CON_CHANNEL_BUSY);
