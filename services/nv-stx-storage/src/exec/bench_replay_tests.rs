@@ -39,6 +39,8 @@ use nv_stx_types::repr::ReprTag;
 use nv_stx_types::scope::NamespaceScope;
 use nv_stx_types::topology::{ServiceInstanceRef, ServiceRole};
 
+use nv_stx_object_io::pipeline::reconcile::MarkerState;
+
 use super::bench_ack::Job;
 use super::bench_replay::{
     Decision, EventIds, Head, RecoveryLive, ReplayPort, Replayed, decide, replay_namespace,
@@ -197,6 +199,8 @@ type Published = (Vec<u8>, [u8; 16], [u8; 16], [u8; 16]);
 struct Md {
     heads: RefCell<HashMap<(BucketId, Vec<u8>), Head>>,
     markers: RefCell<BTreeSet<[u8; 16]>>,
+    /// Commits withdrawn earlier (an `Abandoned` marker).
+    abandoned: RefCell<BTreeSet<[u8; 16]>>,
     published: RefCell<Vec<Published>>,
     contexts: RefCell<Vec<(NamespaceScope, BucketId, PrincipalContext)>>,
 }
@@ -239,8 +243,15 @@ impl ReplayPort for Md {
         Ok(())
     }
 
-    fn committed(&self, job: &Job) -> Result<bool, NvStxError> {
-        Ok(self.markers.borrow().contains(job.commit_id.as_bytes()))
+    fn marker(&self, job: &Job) -> Result<MarkerState, NvStxError> {
+        let c = job.commit_id.as_bytes();
+        Ok(if self.abandoned.borrow().contains(c) {
+            MarkerState::Abandoned
+        } else if self.markers.borrow().contains(c) {
+            MarkerState::Committed
+        } else {
+            MarkerState::Absent
+        })
     }
 }
 
@@ -405,4 +416,156 @@ fn an_unreplayable_meta_fails_the_replay_closed() {
         io::IO_INTEGRITY_FAILURE
     );
     assert!(md.published.borrow().is_empty());
+}
+
+/// HIGH 2 of the #replay review: a commit withdrawn earlier (its marker `Abandoned`) is reported as a named loss and
+/// the replay goes on (no start that fails forever); nothing is published for it, and the marker is only read. The
+/// key next to it is published.
+#[test]
+fn a_withdrawn_commit_is_a_named_loss_never_a_boot_loop() {
+    let md = Md::default();
+    let (gone, r) = meta(BUCKET, b"gone", 1, 100);
+    md.abandoned.borrow_mut().insert(gone.commit_id);
+    let n = run(&md, vec![(gone, r), meta(BUCKET, b"kept", 2, 101)]).unwrap();
+    assert_eq!((n.withdrawn, n.published), (1, 1));
+    assert_eq!(md.published.borrow().len(), 1);
+    assert!(
+        !md.markers
+            .borrow()
+            .contains(&meta(BUCKET, b"gone", 1, 100).0.commit_id)
+    );
+}
+
+/// The background publications' head-age guard (XO, 8 Nov: last writer wins). Two answered PUTs of one key whose
+/// publications complete in reverse order: the newer publishes first, then the older one is published through
+/// `publish_settled`, whose `HeadOlderThan` guard (G3 on the locked head, modelled here as the publication does) refuses
+/// it: the newer stays current, the older is `Ok` (superseded, nothing written). In answer order both publish.
+#[test]
+fn a_late_older_publication_never_replaces_a_newer_version() {
+    use super::bench_ack::publish_settled;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let older = job_of(meta(BUCKET, b"k", 1, 100));
+    let newer = job_of(meta(BUCKET, b"k", 2, 200));
+    let md = Guarded::default();
+    publish_settled(&md, rt.handle(), &newer).unwrap();
+    publish_settled(&md, rt.handle(), &older).unwrap();
+    assert_eq!(*md.head.lock().unwrap(), Some((gen_id(2), 200)));
+    assert_eq!(
+        md.commits.lock().unwrap().len(),
+        1,
+        "the older one wrote nothing"
+    );
+    // PRESERVE: in answer order the later one replaces the earlier
+    let md = Guarded::default();
+    publish_settled(&md, rt.handle(), &older).unwrap();
+    publish_settled(&md, rt.handle(), &newer).unwrap();
+    assert_eq!(*md.head.lock().unwrap(), Some((gen_id(2), 200)));
+    assert_eq!(md.commits.lock().unwrap().len(), 2);
+}
+
+/// The [`Job`] replay would build for `m` (one key's head, as the publication sees it).
+fn job_of(m: (ObjectMetaV1, DurabilityReceipt)) -> Job {
+    use std::cell::Cell;
+    let captured: Cell<Option<Job>> = Cell::new(None);
+    struct Capture<'a>(&'a Cell<Option<Job>>);
+    impl ReplayPort for Capture<'_> {
+        fn head(
+            &self,
+            _: &RequestContext,
+            _: BucketId,
+            _: &ObjectKey,
+        ) -> Result<Option<Head>, NvStxError> {
+            Ok(None)
+        }
+        fn publish(&self, job: &Job) -> Result<(), NvStxError> {
+            self.0.set(Some(Job {
+                ctx: job.ctx.clone(),
+                put: job.put.clone(),
+                verdict: job.verdict,
+                ready: nv_stx_object_io::pipeline::put::PutReady::recovered(
+                    job.commit_id,
+                    job.ready.logical_length(),
+                    *job.ready.sha256(),
+                    job.ready.receipts()[0].clone(),
+                )
+                .unwrap()
+                .0,
+                commit_id: job.commit_id,
+                manifest_id: job.manifest_id,
+                etag: job.etag.clone(),
+                committed_at_ns: job.committed_at_ns,
+                placement_generation: job.placement_generation,
+                audit_event_id: job.audit_event_id,
+                outbox_event_id: job.outbox_event_id,
+                handoff_event_id: job.handoff_event_id,
+            }));
+            Ok(())
+        }
+        fn marker(&self, _: &Job) -> Result<MarkerState, NvStxError> {
+            Ok(MarkerState::Absent)
+        }
+    }
+    let dl = || Deadline::after(Instant::now(), Duration::from_secs(5));
+    let mut ids = || -> Result<EventIds, NvStxError> {
+        Ok((
+            tid::<AuditEventKind>(1),
+            tid::<OutboxEventKind>(1),
+            tid::<OutboxEventKind>(2),
+        ))
+    };
+    replay_namespace(&Capture(&captured), &live(), vec![m], &dl, &mut ids).unwrap();
+    captured.take().unwrap()
+}
+
+/// A publication port over one key's head that evaluates the arm's head-age guard as G3 does on the locked head.
+#[derive(Default)]
+struct Guarded {
+    head: std::sync::Mutex<Option<([u8; 16], i64)>>,
+    commits: std::sync::Mutex<Vec<[u8; 16]>>,
+}
+
+impl super::put::Publish for Guarded {
+    async fn publish(
+        &self,
+        req: &nv_stx_object_io::pipeline::publication::PublishRequest<'_>,
+    ) -> Result<nv_stx_object_io::pipeline::publication::PublishOutcome, NvStxError> {
+        use nv_stx_object_io::pipeline::engine::PutCondition;
+        let mut head = self.head.lock().unwrap();
+        let PutCondition::HeadOlderThan(at) = req.put.conditional else {
+            panic!("the arm publishes under the head-age guard");
+        };
+        if head.is_some_and(|(_, h)| h >= at) {
+            return Err(NvStxError::builder(io::IO_PRECONDITION_FAILED).build());
+        }
+        *head = Some((*req.put.generation.as_bytes(), req.committed_at_ns));
+        self.commits.lock().unwrap().push(*req.commit_id.as_bytes());
+        Ok(nv_stx_object_io::pipeline::publication::PublishOutcome {
+            generation: req.put.generation,
+            version_seq: 1,
+            commit_id: req.commit_id,
+            commit_ts: 1,
+            superseded: None,
+            audit: None,
+        })
+    }
+
+    async fn reconcile(
+        &self,
+        _: &RequestContext,
+        _: &nv_stx_object_io::pipeline::engine::PutRequest,
+        _: nv_stx_types::id::CommitId,
+    ) -> Result<super::put::Reconciled, NvStxError> {
+        panic!("the arm never reconciles (an absent marker would be withdrawn)");
+    }
+
+    async fn marker(
+        &self,
+        _: &RequestContext,
+        _: &nv_stx_object_io::pipeline::engine::PutRequest,
+        _: nv_stx_types::id::CommitId,
+    ) -> Result<MarkerState, NvStxError> {
+        Ok(MarkerState::Absent)
+    }
 }

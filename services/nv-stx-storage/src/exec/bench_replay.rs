@@ -6,10 +6,12 @@
 //! one is settled by the §3 rule:
 //! - the current head is the meta's own generation: already published, skipped;
 //! - the current head is at least as new (`committed_at_ns`): a later write won, skipped (never resurrected, R2);
-//! - otherwise the meta is published with its own generation and `CommitId`, by the same publication the background
-//!   thread runs ([`super::bench_ack::publish_job`]), under a kernel recovery context
-//!   (`nv_stx_kernel::authority::mint_recovery_context`, R5). A refusal whose marker says this commit committed (a
-//!   published object deleted since) is settled, never re-published (R3).
+//! - otherwise its marker is read, read only (a reconcile would withdraw an absent one and lose the PUT): `Committed`
+//!   (published, then deleted since) is settled; `Abandoned` (withdrawn by an older build's background arm: the commit
+//!   can never land) is a loss, logged as an error and counted, never a boot loop; absent, the meta is published with
+//!   its own generation and `CommitId` by the same publication the background thread runs
+//!   ([`super::bench_ack::publish_settled`]), under a kernel recovery context
+//!   (`nv_stx_kernel::authority::mint_recovery_context`, R5).
 //!
 //! A meta of another namespace's bucket is refused (the kernel's concealed `ScopeMismatch`), logged and never
 //! published. Any other failure fails the start of the data path closed (R4): no Dispatch is served. Limits (§6): the
@@ -24,6 +26,7 @@ use nv_stx_format::object_meta::ObjectMetaV1;
 use nv_stx_kernel::authority::{LiveAuthority, LiveNamespace, LocalService, mint_recovery_context};
 use nv_stx_object_io::pipeline::engine::{PutCondition, PutMetadata, PutRequest};
 use nv_stx_object_io::pipeline::put::PutReady;
+use nv_stx_object_io::pipeline::reconcile::MarkerState;
 use nv_stx_types::Cbe;
 use nv_stx_types::context::{AdmissionRef, BucketContext, RequestContext};
 use nv_stx_types::generation::EndpointGeneration;
@@ -110,17 +113,16 @@ pub(crate) trait ReplayPort {
         bucket: BucketId,
         key: &ObjectKey,
     ) -> Result<Option<Head>, NvStxError>;
-    /// Publishes `job` once ([`super::bench_ack::publish_job`]'s contract).
+    /// Publishes `job` until its own commit settles, never withdrawing it ([`super::bench_ack::publish_settled`]).
     ///
     /// # Errors
-    /// The publication's.
+    /// The publication's while its marker stays absent (the next start replays it again).
     fn publish(&self, job: &Job) -> Result<(), NvStxError>;
-    /// Whether `job`'s marker says its own commit committed (read only when the marker exists: a reconcile of an
-    /// absent marker would withdraw it, so it is asked only after a refused publication).
+    /// `job`'s marker, read only (an absent marker is never withdrawn).
     ///
     /// # Errors
     /// The marker read's.
-    fn committed(&self, job: &Job) -> Result<bool, NvStxError>;
+    fn marker(&self, job: &Job) -> Result<MarkerState, NvStxError>;
 }
 
 /// One namespace's replay counts.
@@ -131,6 +133,8 @@ pub(crate) struct Replayed {
     pub(crate) superseded: u64,
     pub(crate) settled: u64,
     pub(crate) refused: u64,
+    /// Answered PUTs whose marker was already `Abandoned`: lost, and reported.
+    pub(crate) withdrawn: u64,
 }
 
 /// The IDs one replayed publication draws (its T1 audit event, outbox event and `gc.handoff` event).
@@ -246,15 +250,23 @@ pub(crate) fn replay_namespace(
                     outbox_event_id,
                     handoff_event_id,
                 };
-                match port.publish(&job) {
-                    Ok(()) => out.published = out.published.saturating_add(1),
-                    // R3: a refusal is settled by the marker under this CommitId (a published object deleted since)
-                    Err(e) => {
-                        if port.committed(&job)? {
-                            out.settled = out.settled.saturating_add(1);
-                        } else {
-                            return Err(e);
-                        }
+                // R3: the marker under this CommitId, read only, before any write
+                match port.marker(&job)? {
+                    // published, then removed since (a DELETE waited for it): settled, never published twice
+                    MarkerState::Committed => out.settled = out.settled.saturating_add(1),
+                    MarkerState::Abandoned => {
+                        tracing::error!(
+                            namespace = %live.scope.namespace,
+                            bucket = ?n.bucket,
+                            generation = ?n.generation,
+                            "BENCH REPLAY: an answered PUT's commit was withdrawn earlier (its marker is Abandoned);                              it can never be published: a named loss"
+                        );
+                        out.withdrawn = out.withdrawn.saturating_add(1);
+                    }
+                    // a failure here leaves the marker absent: the start fails closed and the next one retries
+                    MarkerState::Absent => {
+                        port.publish(&job)?;
+                        out.published = out.published.saturating_add(1);
                     }
                 }
             }
@@ -311,14 +323,12 @@ impl ReplayPort for MdReplay {
     }
 
     fn publish(&self, job: &Job) -> Result<(), NvStxError> {
-        super::bench_ack::publish_job(&self.publisher, &self.rt, job)
+        super::bench_ack::publish_settled(&self.publisher, &self.rt, job)
     }
 
-    fn committed(&self, job: &Job) -> Result<bool, NvStxError> {
+    fn marker(&self, job: &Job) -> Result<MarkerState, NvStxError> {
         use super::bench_ack::BgPublish;
-        Ok(matches!(
-            self.publisher.reconcile_on(&self.rt, &job.ctx, &job.put, job.commit_id)?,
-            super::put::Reconciled::Committed { version_commit, .. } if version_commit == job.commit_id
-        ))
+        self.publisher
+            .marker_on(&self.rt, &job.ctx, &job.put, job.commit_id)
     }
 }

@@ -593,6 +593,7 @@ impl ExecHost {
                 superseded = n.superseded,
                 settled = n.settled,
                 refused = n.refused,
+                withdrawn = n.withdrawn,
                 "BENCH REPLAY: namespace replayed from its OBJECT_META marks"
             );
         }
@@ -690,9 +691,13 @@ impl DataSink for ExecHost {
             if let Err(e) = replayed {
                 tracing::error!(
                     code = %e.code(),
-                    "BENCH REPLAY: the crash replay failed; no Dispatch is served (fail closed)"
+                    "BENCH REPLAY: the crash replay failed; no Dispatch or META read is served (fail closed)"
                 );
                 return;
+            }
+            // R4: only now do META reads (LIST, ResolveRead) stop refusing
+            if let Some(b) = self.bench.as_ref() {
+                b.mark_replayed();
             }
         }
         tracing::info!(

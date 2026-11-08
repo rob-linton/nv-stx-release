@@ -823,4 +823,47 @@ mod bench {
             }
         });
     }
+
+    /// T6, the read gate (small-put-parity-replay.md R4). DENY: with the arm (A) on, a ResolveRead (GET, HEAD) is
+    /// refused with the retryable `MD_AUTHORITY_UNAVAILABLE` until the crash replay finished, though no publication is
+    /// pending (after a restart there never is one), and a method that reads no object (LookupCredential) is served.
+    /// PRESERVE: once the replay is marked finished, the same ResolveRead reaches the adapter.
+    #[cfg(feature = "bench-object-meta")]
+    #[test]
+    fn t6_no_meta_read_is_served_before_the_crash_replay_finished() {
+        let rt = runtime();
+        let fx = fixture(ASSIGNED);
+        let h = host(fx, store(fx), &rt);
+        let ack = crate::exec::bench_ack::object_meta_gate(
+            Some(Arc::new(BenchAck::default())),
+            true,
+            true,
+        )
+        .unwrap()
+        .unwrap();
+        h.set_bench(Arc::clone(&ack));
+        let body = resolve_absent();
+        assert!(ack.replay_pending());
+        match h.serve_meta(&lb(), method::RESOLVE_READ, &body, Duration::from_secs(5)) {
+            Err(MetaFailure::Failed(e)) => assert_eq!(e.code(), md::MD_AUTHORITY_UNAVAILABLE),
+            other => panic!("served before the replay (ok: {})", other.is_ok()),
+        }
+        assert!(
+            h.serve_meta(
+                &lb(),
+                method::LOOKUP_CREDENTIAL,
+                &lookup(7),
+                Duration::from_secs(5)
+            )
+            .is_ok()
+        );
+        ack.mark_replayed();
+        assert!(!ack.replay_pending());
+        match h.serve_meta(&lb(), method::RESOLVE_READ, &body, Duration::from_secs(5)) {
+            Err(MetaFailure::Failed(e)) => {
+                assert_eq!(e.code(), nv_stx_errors::err::ERR_CONCEALED_NOT_FOUND);
+            }
+            other => panic!("not the adapter's answer (ok: {})", other.is_ok()),
+        }
+    }
 }

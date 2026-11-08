@@ -97,6 +97,18 @@ pub(crate) trait Publish {
         put: &PutRequest,
         commit_id: CommitId,
     ) -> Result<Reconciled, NvStxError>;
+    /// BENCH ARM (A) ONLY: `commit_id`'s marker, read only (an absent one is never withdrawn). A port without it
+    /// refuses.
+    #[cfg(feature = "bench-object-meta")]
+    async fn marker(
+        &self,
+        ctx: &RequestContext,
+        put: &PutRequest,
+        commit_id: CommitId,
+    ) -> Result<nv_stx_object_io::pipeline::reconcile::MarkerState, NvStxError> {
+        let _ = (ctx, put, commit_id);
+        Err(code(err::ERR_UNSUPPORTED))
+    }
 }
 
 /// What a marker reconcile read (§7.2 step 5a).

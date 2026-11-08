@@ -33,7 +33,7 @@ use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use nv_stx_errors::{Effect, NvStxError, io};
+use nv_stx_errors::{Effect, NvStxError, err, io};
 use nv_stx_object_io::pipeline::engine::PutRequest;
 use nv_stx_object_io::pipeline::publication::{PublishOutcome, PublishRequest};
 use nv_stx_object_io::pipeline::put::{PermitVerdict, PutReady};
@@ -110,6 +110,10 @@ pub(crate) struct BenchAck {
     /// with its OBJECT_META after the verdict, one fdatasync).
     #[cfg(feature = "bench-object-meta")]
     object_meta: std::sync::atomic::AtomicU8,
+    /// BENCH ARM (A) ONLY: the start's crash replay finished (`super::bench_replay`). Until it has, every META read of
+    /// a bucket is refused as unavailable (R4: no LIST or lookup misses an answered PUT); a failed replay never sets it.
+    #[cfg(feature = "bench-object-meta")]
+    replayed: std::sync::atomic::AtomicBool,
 }
 
 /// BENCH ARM (A) ONLY (small-put-parity.md option (A) = F2): the start's second gate. `object_meta` (the config key
@@ -266,6 +270,20 @@ impl BenchAck {
         self.object_meta.load(Ordering::Relaxed) != 0
     }
 
+    /// BENCH ARM (A) ONLY: the crash replay finished; META reads are served from now on.
+    #[cfg(feature = "bench-object-meta")]
+    pub(crate) fn mark_replayed(&self) {
+        self.replayed.store(true, Ordering::Release);
+        self.cleared.notify_waiters();
+    }
+
+    /// BENCH ARM (A) ONLY: whether a META read must still wait for the crash replay (the arm is on and it has not
+    /// finished).
+    #[cfg(feature = "bench-object-meta")]
+    pub(crate) fn replay_pending(&self) -> bool {
+        self.object_meta() && !self.replayed.load(Ordering::Acquire)
+    }
+
     /// BENCH ARM (A) ONLY: whether the start chose the 1-sync form.
     #[cfg(feature = "bench-object-meta")]
     pub(crate) fn one_sync(&self) -> bool {
@@ -327,6 +345,9 @@ impl BenchAck {
     /// and a body that does not decode (the adapter refuses it), do not wait.
     pub(crate) async fn meta_barrier(&self, method: u16, body: &[u8], bound: Duration) -> bool {
         match meta_bucket(method, body) {
+            // BENCH ARM (A): before the crash replay finished, the index may lack answered PUTs: refused (retryable)
+            #[cfg(feature = "bench-object-meta")]
+            Some(_) if self.replay_pending() => false,
             Some(b) => self.wait_bucket_async(b, bound.min(READ_BARRIER)).await,
             None => true,
         }
@@ -403,6 +424,19 @@ pub(crate) trait BgPublish: Send + Sync {
         put: &PutRequest,
         commit_id: CommitId,
     ) -> Result<Reconciled, NvStxError>;
+
+    /// BENCH ARM (A) ONLY: [`Publish::marker`], run to its end on `rt`.
+    ///
+    /// # Errors
+    /// The marker read's.
+    #[cfg(feature = "bench-object-meta")]
+    fn marker_on(
+        &self,
+        rt: &tokio::runtime::Handle,
+        ctx: &RequestContext,
+        put: &PutRequest,
+        commit_id: CommitId,
+    ) -> Result<nv_stx_object_io::pipeline::reconcile::MarkerState, NvStxError>;
 }
 
 impl<P: Publish + Send + Sync> BgPublish for P {
@@ -423,6 +457,81 @@ impl<P: Publish + Send + Sync> BgPublish for P {
     ) -> Result<Reconciled, NvStxError> {
         rt.block_on(self.reconcile(ctx, put, commit_id))
     }
+
+    #[cfg(feature = "bench-object-meta")]
+    fn marker_on(
+        &self,
+        rt: &tokio::runtime::Handle,
+        ctx: &RequestContext,
+        put: &PutRequest,
+        commit_id: CommitId,
+    ) -> Result<nv_stx_object_io::pipeline::reconcile::MarkerState, NvStxError> {
+        rt.block_on(self.marker(ctx, put, commit_id))
+    }
+}
+
+/// BENCH ARM (A) ONLY: how many times [`publish_settled`] publishes before it gives the PUT to the next start's replay.
+#[cfg(feature = "bench-object-meta")]
+pub(crate) const SETTLE_ATTEMPTS: u32 = 3;
+
+/// BENCH ARM (A) ONLY: publishes `job` until its own commit is settled, never withdrawing it, and only over an older
+/// head (the head-age guard, `PutCondition::HeadOlderThan(committed_at_ns)`: a newer current version means this answer
+/// was superseded, which is `Ok`). An answered PUT's durable
+/// OBJECT_META is its authority, so a failed or ambiguous commit is not abandoned (as [`publish_job`]'s reconcile
+/// would, by CAS on an absent marker): the marker is read only, a `Committed` one settles it, an absent one is
+/// published again (the marker is written expected absent, so at most one commit lands), at most
+/// [`SETTLE_ATTEMPTS`] times, with a short pause between.
+///
+/// # Errors
+/// The last publication error while the marker stays absent (the next start's replay publishes it); the marker
+/// read's; `IO_INTEGRITY_FAILURE` for an `Abandoned` marker (withdrawn elsewhere: the commit can never land) or an
+/// outcome that is not this job's.
+#[cfg(feature = "bench-object-meta")]
+pub(crate) fn publish_settled(
+    publisher: &dyn BgPublish,
+    rt: &tokio::runtime::Handle,
+    job: &Job,
+) -> Result<(), NvStxError> {
+    use nv_stx_object_io::pipeline::engine::PutCondition;
+    use nv_stx_object_io::pipeline::reconcile::MarkerState;
+    // last writer wins (small-put-parity-replay.md §3): evaluated as G3 on the head the publication locks, so an older
+    // answer published late (after a newer PUT of the key committed) never replaces the newer version
+    let guarded = PutRequest {
+        conditional: PutCondition::HeadOlderThan(job.committed_at_ns),
+        ..job.put.clone()
+    };
+    let mut last = None;
+    for attempt in 0..SETTLE_ATTEMPTS {
+        if attempt > 0 {
+            std::thread::sleep(Duration::from_millis(
+                100u64.saturating_mul(u64::from(attempt)),
+            ));
+        }
+        let req = publish_request(job, &guarded);
+        match publisher.publish_on(rt, &req) {
+            Ok(o) if o.commit_id == job.commit_id && o.generation == job.put.generation => {
+                return Ok(());
+            }
+            Ok(_) => return Err(NvStxError::builder(io::IO_INTEGRITY_FAILURE).build()),
+            // a newer version of the key is current: this answer was superseded, and nothing was written
+            Err(e) if e.code() == io::IO_PRECONDITION_FAILED => {
+                tracing::debug!(
+                    "BENCH ARM (A): a late publication found a newer version current; superseded"
+                );
+                return Ok(());
+            }
+            Err(e) => last = Some(e),
+        }
+        // SEAM-05 INV-IO-21: settled by the marker under this CommitId, read only
+        match publisher.marker_on(rt, &job.ctx, &job.put, job.commit_id)? {
+            MarkerState::Committed => return Ok(()),
+            MarkerState::Abandoned => {
+                return Err(NvStxError::builder(io::IO_INTEGRITY_FAILURE).build());
+            }
+            MarkerState::Absent => {}
+        }
+    }
+    Err(last.unwrap_or_else(|| NvStxError::builder(err::ERR_INTERNAL).build()))
 }
 
 /// Publishes `job` once, on the calling thread: `Ok` only when this job's commit is the one that committed. An
@@ -436,9 +545,30 @@ pub(crate) fn publish_job(
     rt: &tokio::runtime::Handle,
     job: &Job,
 ) -> Result<(), NvStxError> {
-    let req = PublishRequest {
+    let req = publish_request(job, &job.put);
+    match publisher.publish_on(rt, &req) {
+        Ok(o) if o.commit_id == job.commit_id && o.generation == job.put.generation => Ok(()),
+        Ok(_) => Err(NvStxError::builder(io::IO_INTEGRITY_FAILURE).build()),
+        // SEAM-05 INV-IO-21: an ambiguous background commit is settled by its CommitId through the marker, never replayed
+        Err(e) if e.code() == io::IO_COMMIT_AMBIGUOUS || e.effect() == Effect::Unknown => {
+            match publisher.reconcile_on(rt, &job.ctx, &job.put, job.commit_id) {
+                Ok(Reconciled::Committed {
+                    version_commit,
+                    generation,
+                    ..
+                }) if version_commit == job.commit_id && generation == job.put.generation => Ok(()),
+                _ => Err(e),
+            }
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// The publication request of `job`, for `put` (the job's own, or with the arm's head-age guard).
+fn publish_request<'a>(job: &'a Job, put: &'a PutRequest) -> PublishRequest<'a> {
+    PublishRequest {
         ctx: &job.ctx,
-        put: &job.put,
+        put,
         verdict: &job.verdict,
         commit_id: job.commit_id,
         manifest_id: job.manifest_id,
@@ -457,22 +587,6 @@ pub(crate) fn publish_job(
         committed_event_id: None,
         // the SEAM-14 re-run ran before the answer (`PutExec::permit_early`)
         gate: None,
-    };
-    match publisher.publish_on(rt, &req) {
-        Ok(o) if o.commit_id == job.commit_id && o.generation == job.put.generation => Ok(()),
-        Ok(_) => Err(NvStxError::builder(io::IO_INTEGRITY_FAILURE).build()),
-        // SEAM-05 INV-IO-21: an ambiguous background commit is settled by its CommitId through the marker, never replayed
-        Err(e) if e.code() == io::IO_COMMIT_AMBIGUOUS || e.effect() == Effect::Unknown => {
-            match publisher.reconcile_on(rt, &job.ctx, &job.put, job.commit_id) {
-                Ok(Reconciled::Committed {
-                    version_commit,
-                    generation,
-                    ..
-                }) if version_commit == job.commit_id && generation == job.put.generation => Ok(()),
-                _ => Err(e),
-            }
-        }
-        Err(e) => Err(e),
     }
 }
 
@@ -554,7 +668,17 @@ impl BenchPut {
                     return;
                 };
                 pending.ack.wait_turn(&pending.ticket);
-                match publish_job(&*publisher, &rt, &job) {
+                // BENCH ARM (A): an answered PUT's durable OBJECT_META is its authority, so its commit is never
+                // withdrawn (an unsettled one is left to the next start's replay)
+                #[cfg(feature = "bench-object-meta")]
+                let published = if pending.ack.object_meta() {
+                    publish_settled(&*publisher, &rt, &job)
+                } else {
+                    publish_job(&*publisher, &rt, &job)
+                };
+                #[cfg(not(feature = "bench-object-meta"))]
+                let published = publish_job(&*publisher, &rt, &job);
+                match published {
                     Ok(()) => {
                         let n = pending
                             .ack
