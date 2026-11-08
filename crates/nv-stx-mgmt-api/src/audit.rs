@@ -261,6 +261,51 @@ pub struct AuditModeView {
 mod tests {
     use super::*;
 
+    /// #1310 MED-2: the registry row of `GET /v1/system/audit` bounds `page_size` exactly as this module does, and the
+    /// generated OpenAPI document declares both query words with those bounds and the default.
+    #[test]
+    fn the_audit_route_declares_this_modules_page_bounds_and_query_words() {
+        let rows: Vec<_> = crate::route::ROUTES
+            .iter()
+            .filter(|r| r.path_template == AUDIT_PATH)
+            .collect();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].method, crate::route::Method::Get);
+        assert_eq!(
+            rows[0].page_bounds,
+            Some(crate::route::PageBounds {
+                min: PAGE_SIZE_MIN,
+                max: PAGE_SIZE_MAX
+            })
+        );
+        let doc: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../schemas/openapi/nv-stx-management.v1.openapi.json"
+        ))
+        .unwrap();
+        let op = &doc["paths"][AUDIT_PATH]["get"];
+        assert_eq!(op["operationId"], OPERATION);
+        let query: Vec<&serde_json::Value> = op["parameters"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|p| p["in"] == "query")
+            .collect();
+        let names: Vec<&str> = query.iter().map(|p| p["name"].as_str().unwrap()).collect();
+        assert_eq!(names, PARAMS);
+        let size = &query[0]["schema"];
+        assert_eq!(size["type"], "integer");
+        assert_eq!(
+            (&size["minimum"], &size["maximum"], &size["default"]),
+            (
+                &serde_json::json!(PAGE_SIZE_MIN),
+                &serde_json::json!(PAGE_SIZE_MAX),
+                &serde_json::json!(PAGE_SIZE_DEFAULT)
+            )
+        );
+        assert_eq!(query[1]["schema"], serde_json::json!({"type": "string"}));
+        assert!(query.iter().all(|p| p["required"] == false));
+    }
+
     const EVENT: &str = r#"{"position":"7","event_id":"au_x","kind":"mgt.session.created","kind_code":458756,"occurred_at":"2025-11-06T03:33:20.000Z","action":8,"outcome":{"result":"succeeded","code":null},"actor":{"form":"principal","principal_id":"pr_x","session_id":"cr_x"},"target":{"kind":"node_session","id":"cr_x"},"source":{"service":"agent","node_id":"nd_x"},"request_id":null,"operation_id":null,"reason":null,"mode":{"mode":"production","development_epoch":null},"claim_class":"runtime_observed","sealed":false,"verified":false,"details_omitted":false}"#;
 
     fn event() -> AuditEventView {

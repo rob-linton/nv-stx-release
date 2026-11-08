@@ -929,6 +929,12 @@ impl Journal for LandThenFail {
     ) -> Result<Vec<nv_stx_journal::frame::Frame>, crate::journal::store::PersistError> {
         Journal::audit_archive(&self.store)
     }
+    fn audit_window(&self, after: Option<u64>) -> crate::journal::store::AuditWindow {
+        Journal::audit_window(&self.store, after)
+    }
+    fn audit_generation(&self) -> u64 {
+        Journal::audit_generation(&self.store)
+    }
 }
 
 /// A claim host over a [`LandThenFail`] double of the journal under `d`, with the `MK` pin.

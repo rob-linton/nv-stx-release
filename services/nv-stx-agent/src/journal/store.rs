@@ -504,6 +504,8 @@ pub(crate) struct Store {
     open_rule: Rule,
     /// The `audit-` files holding moved records, by seq (each at or below the newest snapshot).
     audit_files: Vec<u64>,
+    /// Bumped at every change of `audit_files` ([`Store::audit_generation`]); never persisted.
+    audit_generation: u64,
     /// The live `log-` segments.
     live_segments: usize,
     /// The seq of the live run's marker frame (hidden from [`Store::frames`]), if any.
@@ -846,13 +848,59 @@ impl From<io::Error> for AuditStep {
 }
 
 /// [`Store::audit_frames`]: the `audit-` files in seq order, read one frame at a time through [`read_frame`] (one
-/// reused buffer; a file is never read whole). A short or invalid frame ends the iteration with an error.
-struct AuditFrames {
+/// reused buffer; a file is never read whole, and a file is opened only when the iteration reaches it). A short or
+/// invalid frame, or a listed file that is gone, ends the iteration with an error.
+pub(crate) struct AuditFrames {
     dir: PathBuf,
     files: std::collections::VecDeque<u64>,
     cur: Option<io::BufReader<File>>,
     buf: Vec<u8>,
     done: bool,
+    opened: usize,
+}
+
+impl AuditFrames {
+    /// How many `audit-` files the iteration has opened so far.
+    pub(crate) fn opened(&self) -> usize {
+        self.opened
+    }
+}
+
+/// The `audit-` files a read above a position needs, listed under the journal's lock by [`Store::audit_window`] and
+/// read outside it through [`AuditWindow::frames`], with the [`Store::audit_generation`] they were listed at.
+///
+/// `audit-<S>` holds only records at or below S (compaction at snapshot S moves the covered `0x0100` frames), so a
+/// file named at or below the position holds nothing above it and is left out. The default is the empty window of a
+/// journal without `audit-` files.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct AuditWindow {
+    dir: PathBuf,
+    files: Vec<u64>,
+    generation: u64,
+}
+
+impl AuditWindow {
+    /// The listed files' seqs, ascending.
+    pub(crate) fn files(&self) -> &[u64] {
+        &self.files
+    }
+
+    /// The generation of the journal's `audit-` list this window was taken at.
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// The listed files' frames in seq order, read lazily from disk.
+    pub(crate) fn frames(&self) -> AuditFrames {
+        AuditFrames {
+            dir: self.dir.clone(),
+            files: self.files.clone().into(),
+            cur: None,
+            buf: Vec::new(),
+            done: false,
+            opened: 0,
+        }
+    }
 }
 
 impl Iterator for AuditFrames {
@@ -862,6 +910,7 @@ impl Iterator for AuditFrames {
         while !self.done {
             let Some(r) = self.cur.as_mut() else {
                 let x = self.files.pop_front()?;
+                self.opened = self.opened.saturating_add(1);
                 match File::open(self.dir.join(audit_name(x))) {
                     Ok(f) => self.cur = Some(io::BufReader::new(f)),
                     Err(e) => {
@@ -1032,6 +1081,7 @@ impl Store {
             tombstones: Vec::new(),
             open_rule: Rule::Zero,
             audit_files: Vec::new(),
+            audit_generation: 0,
             live_segments: 0,
             marker_seq: None,
             _lock: lock,
@@ -1141,6 +1191,7 @@ impl Store {
         frames.extend(live.into_iter().filter(|f| f.record_type != TOMBSTONE));
         self.frames = frames;
         self.audit_files = a.audits.range(..=a.t).map(|(x, _)| *x).collect();
+        self.audit_generation = self.audit_generation.wrapping_add(1);
         let audit_files = a
             .audits
             .range(..=a.t)
@@ -1763,6 +1814,7 @@ impl Store {
         self.snapshot_seq = s;
         self.marker_seq = Some(x.saturating_add(1));
         self.audit_files.push(s);
+        self.audit_generation = self.audit_generation.wrapping_add(1);
         self.live_segments = 1;
         // the audit share is unchanged (a moved frame costs the same); the journal share is the snapshot and the
         // marker segment
@@ -1939,13 +1991,26 @@ impl Store {
 
     /// The `0x0100` frames moved to `audit-` files, re-read from disk in seq order, one frame at a time.
     pub(crate) fn audit_frames(&self) -> impl Iterator<Item = Result<Frame, PersistError>> + use<> {
-        AuditFrames {
+        self.audit_window(None).frames()
+    }
+
+    /// The `audit-` files that can hold a record above `after` (every file for `None`), in seq order, with the
+    /// current [`Store::audit_generation`]: a list to read outside the journal's lock (`GET /v1/system/audit`).
+    pub(crate) fn audit_window(&self, after: Option<u64>) -> AuditWindow {
+        let from = self
+            .audit_files
+            .partition_point(|x| after.is_some_and(|a| *x <= a));
+        AuditWindow {
             dir: self.audit_dir.clone(),
-            files: self.audit_files.clone().into(),
-            cur: None,
-            buf: Vec::new(),
-            done: false,
+            files: self.audit_files.get(from..).unwrap_or_default().to_vec(),
+            generation: self.audit_generation,
         }
+    }
+
+    /// The generation of the `audit-` file list: it changes whenever the list does (a compaction adds a file, a
+    /// reload re-lists them), so a reader that listed files under the lock can prove afterwards that its list held.
+    pub(crate) fn audit_generation(&self) -> u64 {
+        self.audit_generation
     }
 
     /// The newest snapshot's tombstone runs (diagnostic).

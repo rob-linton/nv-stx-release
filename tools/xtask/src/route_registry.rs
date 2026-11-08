@@ -36,6 +36,9 @@ pub const OPENAPI: &str = "schemas/openapi/nv-stx-management.v1.openapi.json";
 /// Outputs outside [`OUT_DIR`] that `--check` compares too.
 pub const EXTRA_OUTPUTS: &[&str] = &[OPENAPI];
 
+/// The `page_size` default of SEAM-17 §3.5 (a row's `page_bounds` override the bounds; the default is moved inside them).
+const PAGE_SIZE_DEFAULT: u32 = 100;
+
 /// The one route served without a session (SEAM-17 OD-MGT-27): its OpenAPI `security` is empty.
 const AUTH_ENTRY: (&str, &str) = ("POST", "/v1/auth/sessions");
 /// SEAM-17 §3.25 `x-nv-stx-channel-group` names, in code order 1..=8.
@@ -583,6 +586,23 @@ fn openapi_operation(row: &Row) -> Value {
             json!({ "name": h.name, "in": "header", "required": h.required, "schema": h.schema }),
         );
     }
+    // a paged row's query words (SEAM-17 §3.5): `page_size` with the row's bounds and the §3.5 default moved inside
+    // them, and the opaque `cursor`
+    if let Some(b) = &row.page_bounds {
+        let default = if PAGE_SIZE_DEFAULT < b.min {
+            b.min
+        } else if PAGE_SIZE_DEFAULT > b.max {
+            b.max
+        } else {
+            PAGE_SIZE_DEFAULT
+        };
+        params.push(
+            json!({ "name": "page_size", "in": "query", "required": false, "schema": {
+            "type": "integer", "minimum": b.min, "maximum": b.max, "default": default } }),
+        );
+        params.push(json!({ "name": "cursor", "in": "query", "required": false,
+            "schema": { "type": "string" } }));
+    }
     if !params.is_empty() {
         op.insert("parameters".into(), Value::Array(params));
     }
@@ -890,6 +910,46 @@ mod tests {
                 .get("headers")
                 .is_none()
         );
+    }
+
+    /// #1310 MED-2: a row with `page_bounds` declares its query words, `page_size` (an integer with the row's bounds
+    /// and SEAM-17 §3.5's default of 100, moved inside them) and `cursor` (a string), both optional, after the header
+    /// parameters; a row without bounds declares no query parameter.
+    #[test]
+    fn page_bounds_rows_declare_their_query_parameters() {
+        let paged = |min: u32, max: u32| {
+            row("me.get", "GET", "/v1/me").replace(
+                r#""page_bounds":null"#,
+                &format!(r#""page_bounds":{{"min":{min},"max":{max}}}"#),
+            )
+        };
+        let query = |doc: &Value, path: &str| -> Vec<Value> {
+            doc["paths"][path]["get"]["parameters"]
+                .as_array()
+                .map(|ps| ps.iter().filter(|p| p["in"] == "query").cloned().collect())
+                .unwrap_or_default()
+        };
+        for ((min, max), default) in [((1, 500), 100), ((2, 50), 50), ((200, 1000), 200)] {
+            let with = paged(min, max);
+            assert_ne!(with, row("me.get", "GET", "/v1/me"), "the fixture moved");
+            let out = generate_from(
+                &reg(&[with, row("things.get", "GET", "/v1/things/{item_id}")]),
+                FRAME,
+            )
+            .unwrap();
+            let doc: Value = serde_json::from_str(&out[1].1).unwrap();
+            assert_eq!(
+                query(&doc, "/v1/me"),
+                vec![
+                    json!({ "name": "page_size", "in": "query", "required": false, "schema": {
+                        "type": "integer", "minimum": min, "maximum": max, "default": default } }),
+                    json!({ "name": "cursor", "in": "query", "required": false,
+                        "schema": { "type": "string" } }),
+                ],
+                "{min}..={max}"
+            );
+            assert!(query(&doc, "/v1/things/{item_id}").is_empty());
+        }
     }
 
     /// DENY: a duplicate operation, and a duplicate (method, path) even under another parameter name.

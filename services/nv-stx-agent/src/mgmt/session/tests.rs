@@ -2580,6 +2580,65 @@ fn inject_session_event(
     j.lock().unwrap().append_audit_event(&decoded).unwrap()
 }
 
+/// The refused-login item `GET /v1/system/audit` serves for the event of
+/// [`a_refused_login_lists_through_the_route_without_its_source_key`], byte for byte (nv-stxctl's fixture holds the
+/// same text).
+const REFUSED_ITEM: &str = r#"{"position":"8","event_id":"au_2tb9d5mpjtb9d5mpjtb9d5mpjt","kind":"mgt.session.login_failed","kind_code":458758,"occurred_at":"2025-11-06T03:33:20.123Z","action":8,"outcome":{"result":"denied","code":"AUZ_LOGIN_FAILED"},"actor":{"form":"anonymous"},"target":{"kind":"node","id":null},"source":{"service":"agent","node_id":"nd_2000000000000000000000001q"},"request_id":null,"operation_id":null,"reason":null,"mode":{"mode":"production","development_epoch":null},"claim_class":"runtime_observed","sealed":false,"verified":false,"details_omitted":true}"#;
+
+/// #1310 MED-3: a refused login (`session_audit::refused_event` with a known source key) listed through
+/// `GET /v1/system/audit` is exactly [`REFUSED_ITEM`]: an anonymous actor, the node target (LOW-1: never an empty kind),
+/// the AUZ code, details omitted. DENY: no form of the source key (its bytes, its hex, its address text) appears
+/// anywhere in the body. PRESERVE: the item is served, in place.
+#[test]
+fn a_refused_login_lists_through_the_route_without_its_source_key() {
+    use super::super::session_audit::{LoginRefusal, refused_event};
+    let d = tmp("audit-refused");
+    let (j, h) = audit_host(&d.0, 55);
+    let _ = claim(&h, "admin");
+    let t = login(&h, "admin");
+    let peer: std::net::SocketAddr = "203.0.113.7:40000".parse().unwrap();
+    let key = super::source_key(peer);
+    assert_eq!(key, [4, 203, 0, 113, 7]);
+    let ev = refused_event(
+        [0x5a; 16],
+        *node(55).as_bytes(),
+        1_762_400_000_123_000_000,
+        LoginRefusal::Failed,
+        &key,
+        2,
+    );
+    let bytes = nv_stx_telemetry::audit::encode(&ev).unwrap();
+    assert!(
+        bytes.windows(key.len()).any(|w| w == key.as_slice()),
+        "the record carries the key, so its absence below is the view's doing"
+    );
+    let decoded = nv_stx_telemetry::audit::decode(&bytes).unwrap();
+    let seq = j.lock().unwrap().append_audit_event(&decoded).unwrap();
+    let (status, _, body) = audit_get(&h, "", Some(&t));
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains(REFUSED_ITEM), "{body}");
+    assert!(
+        REFUSED_ITEM.starts_with(&format!(r#"{{"position":"{seq}","#)),
+        "{seq}"
+    );
+    for form in [
+        "04cb007107",
+        "cb007107",
+        "CB007107",
+        "203.0.113.7",
+        "203.0.113",
+    ] {
+        assert!(!body.contains(form), "{form}: {body}");
+    }
+    assert!(
+        !body
+            .as_bytes()
+            .windows(key.len())
+            .any(|w| w == key.as_slice()),
+        "{body}"
+    );
+}
+
 fn positions(v: &serde_json::Value) -> Vec<u64> {
     v["items"]
         .as_array()

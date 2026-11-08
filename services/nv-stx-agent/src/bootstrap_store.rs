@@ -54,7 +54,7 @@ use nv_stx_types::principal::AuthorityScope;
 use crate::journal::fold::{FoldError, FoldKey, FoldOwner};
 use nv_stx_telemetry::audit::{DecodedAuditEvent, SCHEMA_VERSION, decode};
 
-use crate::journal::store::{AUDIT_RECORD, LocalOnlyMutation, PersistError, Store};
+use crate::journal::store::{AUDIT_RECORD, AuditWindow, LocalOnlyMutation, PersistError, Store};
 
 /// What this store needs of the host journal: the agent's [`Store`], or a fault-injecting fake in tests.
 pub(crate) trait Journal: Send {
@@ -93,6 +93,16 @@ pub(crate) trait Journal: Send {
     fn audit_archive(&self) -> Result<Vec<Frame>, PersistError> {
         Ok(Vec::new())
     }
+    /// The `audit-` files that can hold a record above `after`, listed for a read outside the journal's lock: the
+    /// agent's [`Store`] lists its files ([`Store::audit_window`]); a test double without compaction has none.
+    fn audit_window(&self, after: Option<u64>) -> AuditWindow {
+        let _ = after;
+        AuditWindow::default()
+    }
+    /// The generation of the `audit-` file list ([`Store::audit_generation`]); a double without compaction has one.
+    fn audit_generation(&self) -> u64 {
+        0
+    }
 }
 
 impl Journal for Store {
@@ -121,7 +131,27 @@ impl Journal for Store {
     fn audit_archive(&self) -> Result<Vec<Frame>, PersistError> {
         self.audit_frames().collect()
     }
+    fn audit_window(&self, after: Option<u64>) -> AuditWindow {
+        Store::audit_window(self, after)
+    }
+    fn audit_generation(&self) -> u64 {
+        Store::audit_generation(self)
+    }
 }
+
+/// A window of the host journal's `0x0100` records ([`JournalBootstrapStore::audit_records`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AuditRecords {
+    /// `(seq, payload)` in ascending seq, no seq twice.
+    pub(crate) records: Vec<(u64, Vec<u8>)>,
+    /// How many `audit-` files the read that produced them opened.
+    pub(crate) files_opened: usize,
+}
+
+/// A test-only hook run between the lock release and the archive read of [`JournalBootstrapStore::audit_records`],
+/// with the attempt number (0, then 1 on the retry).
+#[cfg(test)]
+pub(crate) type AuditReadHook = Box<dyn FnMut(u8) + Send>;
 
 /// A journal refusal as this store answers it.
 fn persist_error(e: &PersistError) -> StoreError {
@@ -271,6 +301,9 @@ pub(crate) struct JournalBootstrapStore {
     /// The audit records' clock: the start-up wall clock in Unix ms plus the monotonic time since `origin`.
     wall_origin_ms: u64,
     origin: Instant,
+    /// [`AuditReadHook`], when a test installs one.
+    #[cfg(test)]
+    audit_read_hook: Arc<Mutex<Option<AuditReadHook>>>,
 }
 
 impl JournalBootstrapStore {
@@ -312,7 +345,18 @@ impl JournalBootstrapStore {
             node,
             wall_origin_ms,
             origin: Instant::now(),
+            #[cfg(test)]
+            audit_read_hook: Arc::new(Mutex::new(None)),
         })
+    }
+
+    /// Installs (or with `None` removes) the hook [`Self::audit_records`] runs between its lock release and its archive
+    /// read.
+    #[cfg(test)]
+    pub(crate) fn set_audit_read_hook(&self, hook: Option<AuditReadHook>) {
+        if let Ok(mut h) = self.audit_read_hook.lock() {
+            *h = hook;
+        }
     }
 
     /// Now, in Unix nanoseconds on the audit clock; `None` past `i64`.
@@ -337,25 +381,89 @@ impl JournalBootstrapStore {
         self.append_audit_bytes(&bytes)
     }
 
-    /// Every `0x0100` record the host journal holds, as `(seq, payload)` in ascending seq with no seq twice: the
-    /// compacted `audit-` files first, then the live log (a record in both is taken once, from the `audit-` file).
-    /// Read under the journal's lock, so the page is one consistent reading (`GET /v1/system/audit`, SEAM-18 §3.10).
+    /// The host journal's `0x0100` records above `after` (every one for `None`), at most `limit` of them, as
+    /// `(seq, payload)` in ascending seq with no seq twice: from the compacted `audit-` files and the live log, a record
+    /// in both taken once, from the `audit-` file (`GET /v1/system/audit`, SEAM-18 §3.10).
+    ///
+    /// The store's locks are held only briefly: to check that the journal is settled, to list the `audit-` files that
+    /// can hold a record above `after` with the list's generation, and to copy at most `limit` live records above
+    /// `after` (filtered before they are copied). The files are read outside the locks, in seq order, and the read
+    /// stops once `limit` archived records are collected, so a writer never waits for the history. The locks are then
+    /// taken again: the journal must still be settled and the list's generation unchanged. A read that failed (a listed
+    /// file gone, renamed or unreadable) or a list that changed is retried once from the start; a second miss is
+    /// `Unavailable`, never a short or empty page.
     ///
     /// # Errors
-    /// `Unavailable` for a damaged or read-only handle, or an `audit-` file that does not scan: never an empty list.
-    pub(crate) fn audit_records(&self) -> Result<Vec<(u64, Vec<u8>)>, StoreError> {
-        self.with(|_, j| {
-            let archived = j.audit_archive().map_err(|_| StoreError::Unavailable)?;
-            let mut by_seq = std::collections::BTreeMap::new();
-            for f in archived
-                .into_iter()
-                .chain(j.frames().iter().cloned())
-                .filter(|f| f.record_type == AUDIT_RECORD)
+    /// `Unavailable` for a damaged or read-only handle (before or after the read), or a second failed attempt.
+    pub(crate) fn audit_records(
+        &self,
+        after: Option<u64>,
+        limit: usize,
+    ) -> Result<AuditRecords, StoreError> {
+        let above = |s: u64| after.is_none_or(|a| s > a);
+        for attempt in 0..2u8 {
+            // SEAM-20 INV-ERR-13: `with` refuses a damaged or read-only journal, so nothing is read before it settles
+            let (live, window) = self.with(|_, j| {
+                let mut live: Vec<&Frame> = j
+                    .frames()
+                    .iter()
+                    .filter(|f| f.record_type == AUDIT_RECORD && above(f.seq))
+                    .collect();
+                if !live.is_sorted_by_key(|f| f.seq) {
+                    live.sort_by_key(|f| f.seq);
+                }
+                let live: Vec<(u64, Vec<u8>)> = live
+                    .into_iter()
+                    .take(limit)
+                    .map(|f| (f.seq, f.payload.clone()))
+                    .collect();
+                Ok((live, j.audit_window(after)))
+            })?;
+            #[cfg(test)]
+            if let Ok(mut h) = self.audit_read_hook.lock()
+                && let Some(f) = h.as_mut()
             {
-                by_seq.entry(f.seq).or_insert(f.payload);
+                f(attempt);
             }
-            Ok(by_seq.into_iter().collect())
-        })
+            // outside the locks: only the listed files, in seq order, until `limit` archived records are collected
+            let mut frames = window.frames();
+            let mut archived = Vec::new();
+            let read = loop {
+                if archived.len() >= limit {
+                    break Ok(());
+                }
+                match frames.next() {
+                    None => break Ok(()),
+                    Some(Ok(f)) => {
+                        if f.record_type == AUDIT_RECORD && above(f.seq) {
+                            archived.push((f.seq, f.payload));
+                        }
+                    }
+                    Some(Err(e)) => break Err(e),
+                }
+            };
+            let files_opened = frames.opened();
+            let held = self.with(|_, j| Ok(j.audit_generation() == window.generation()))?;
+            match read {
+                Ok(()) if held => {
+                    let mut by_seq = std::collections::BTreeMap::new();
+                    for (s, p) in archived.into_iter().chain(live) {
+                        by_seq.entry(s).or_insert(p);
+                    }
+                    return Ok(AuditRecords {
+                        records: by_seq.into_iter().take(limit).collect(),
+                        files_opened,
+                    });
+                }
+                read => tracing::warn!(
+                    attempt,
+                    list_held = held,
+                    error = ?read.err(),
+                    "audit read: a listed audit- file failed or the list changed during the read"
+                ),
+            }
+        }
+        Err(StoreError::Unavailable)
     }
 
     /// Appends one audit-only J1 event, its exact SEAM-18 bytes, through [`Journal::append_audit_event`].
@@ -893,6 +1001,190 @@ mod tests {
             record: rec,
             roles: roles.iter().map(|r| (*r).to_owned()).collect(),
         }
+    }
+
+    /// An encoded J1 session event of this test node.
+    fn audit_event_bytes() -> Vec<u8> {
+        let ev = crate::mgmt::session_audit::event(
+            [0x44; 16],
+            NODE_BYTES,
+            1_793_000_000_000_000_000,
+            [0x22; 16],
+            [0x33; 16],
+            crate::mgmt::session_audit::SessionEvent::Created,
+        );
+        nv_stx_telemetry::audit::encode(&ev).unwrap()
+    }
+
+    /// A journal of `files` compactions of `per` audit events each, then `live` more in the live log; returns the
+    /// events' seqs in order.
+    fn audit_journal(
+        tag: &str,
+        files: usize,
+        per: usize,
+        live: usize,
+    ) -> (TmpDir, SharedStore, Vec<u64>) {
+        let d = tmp(tag);
+        let j = open_store(&d.0);
+        let ev = decode(&audit_event_bytes()).unwrap();
+        let mut seqs = Vec::new();
+        for f in 0..=files {
+            for _ in 0..if f < files { per } else { live } {
+                seqs.push(j.lock().unwrap().append_audit_event(&ev).unwrap());
+            }
+            if f < files {
+                let r = j.lock().unwrap().compact(&[&BootstrapFold]);
+                assert!(matches!(r, Ok(Some(_))), "{r:?}");
+            }
+        }
+        (d, j, seqs)
+    }
+
+    fn seqs_of(r: &AuditRecords) -> Vec<u64> {
+        r.records.iter().map(|(s, _)| *s).collect()
+    }
+
+    /// The `audit-` files on disk, in name order.
+    fn audit_files_on_disk(d: &Path) -> Vec<PathBuf> {
+        let mut v: Vec<PathBuf> = fs::read_dir(crate::journal::store::audit_dir_of(d))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("audit-"))
+            })
+            .collect();
+        v.sort();
+        v
+    }
+
+    /// #1310 MED-1 (b): the audit read opens only the `audit-` files that can hold a record above its position, stops
+    /// once it has its window, and every page built from the window equals the page built from the whole history (the
+    /// oracle: a full read through the same store, every position and page size).
+    #[test]
+    fn the_audit_read_opens_only_the_files_above_its_position() {
+        use crate::mgmt::audit_read::{Query, list_view};
+        let (_d, j, seqs) = audit_journal("audit-window", 6, 3, 2);
+        let h = handle(&j);
+        let all = h.audit_records(None, usize::MAX).unwrap();
+        assert_eq!(seqs_of(&all), seqs, "every record, each once, in order");
+        assert_eq!(all.files_opened, 6);
+        let files = j.lock().unwrap().audit_window(None).files().to_vec();
+        assert_eq!(files.len(), 6);
+        let above = |a: u64, n: usize| -> Vec<u64> {
+            seqs.iter().copied().filter(|s| *s > a).take(n).collect()
+        };
+        // after the fifth file's last position: the sixth file only
+        let w = h.audit_records(Some(files[4]), 3).unwrap();
+        assert_eq!((w.files_opened, seqs_of(&w)), (1, above(files[4], 3)));
+        // after the last file: no file at all, the live records only
+        let w = h.audit_records(Some(files[5]), 3).unwrap();
+        assert_eq!((w.files_opened, seqs_of(&w)), (0, above(files[5], 3)));
+        assert_eq!(seqs_of(&w).len(), 2);
+        // from the start with a small window: the read stops inside the first file
+        let w = h.audit_records(None, 2).unwrap();
+        assert_eq!((w.files_opened, seqs_of(&w)), (1, seqs[..2].to_vec()));
+        // the same page as from the whole history, for every position and page size
+        let p = [0x11; 16];
+        for after in std::iter::once(None).chain(seqs.iter().map(|s| Some(*s))) {
+            for n in 1..=4 {
+                let q = Query {
+                    page_size: n,
+                    after,
+                };
+                let w = h.audit_records(after, n + 1).unwrap();
+                assert_eq!(
+                    serde_json::to_string(&list_view(&w.records, q, &p, &node())).unwrap(),
+                    serde_json::to_string(&list_view(&all.records, q, &p, &node())).unwrap(),
+                    "{after:?} {n}"
+                );
+            }
+        }
+    }
+
+    /// #1310 MED-1 (a): a list parked between its lock release and its archive read blocks no writer: an audit append
+    /// through the same store completes while it is parked, and a compaction meanwhile changes the `audit-` list, so
+    /// the list reads again once and its page equals a fresh read's.
+    #[test]
+    fn a_writer_is_not_blocked_by_a_parked_audit_list() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        let (_d, j, seqs) = audit_journal("audit-park", 2, 2, 1);
+        let h = Arc::new(handle(&j));
+        let (parked_tx, parked_rx) = mpsc::channel();
+        let (go_tx, go_rx) = mpsc::channel::<()>();
+        let attempts = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&attempts);
+        h.set_audit_read_hook(Some(Box::new(move |a| {
+            seen.lock().unwrap().push(a);
+            if a == 0 {
+                parked_tx.send(()).unwrap();
+                go_rx.recv().unwrap();
+            }
+        })));
+        let lister = {
+            let h = Arc::clone(&h);
+            std::thread::spawn(move || h.audit_records(None, 100))
+        };
+        parked_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        let (done_tx, done_rx) = mpsc::channel();
+        let writer = {
+            let h = Arc::clone(&h);
+            std::thread::spawn(move || {
+                let r = h.append_audit_bytes(&audit_event_bytes());
+                done_tx.send(()).unwrap();
+                r
+            })
+        };
+        done_rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the append completes while the list is parked");
+        writer.join().unwrap().unwrap();
+        let r = j.lock().unwrap().compact(&[&BootstrapFold]);
+        assert!(matches!(r, Ok(Some(_))), "{r:?}");
+        go_tx.send(()).unwrap();
+        let page = lister.join().unwrap().unwrap();
+        assert_eq!(*attempts.lock().unwrap(), vec![0, 1], "read again, once");
+        h.set_audit_read_hook(None);
+        let fresh = h.audit_records(None, 100).unwrap();
+        assert_eq!(page.records, fresh.records);
+        assert_eq!(page.records.len(), seqs.len() + 1, "the append is listed");
+    }
+
+    /// #1310 MED-1 (c): a listed `audit-` file that is gone when the read reaches it makes the read start again, once.
+    /// PRESERVE: back for the retry, the page is the full one. DENY: gone for both attempts, the read is refused,
+    /// never a shorter page; once it is back, the read serves again.
+    #[test]
+    fn a_vanished_audit_file_is_read_again_once_then_refused() {
+        let (d, j, _) = audit_journal("audit-vanish", 2, 2, 1);
+        let h = handle(&j);
+        let all = h.audit_records(None, 100).unwrap();
+        assert_eq!(all.records.len(), 5);
+        let last = audit_files_on_disk(&d.0).pop().unwrap();
+        let moved = last.with_extension("moved");
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let (s, a, b) = (Arc::clone(&seen), last.clone(), moved.clone());
+        h.set_audit_read_hook(Some(Box::new(move |n| {
+            s.lock().unwrap().push(n);
+            if n == 0 {
+                fs::rename(&a, &b).unwrap();
+            } else {
+                fs::rename(&b, &a).unwrap();
+            }
+        })));
+        assert_eq!(h.audit_records(None, 100), Ok(all.clone()));
+        assert_eq!(*seen.lock().unwrap(), vec![0, 1]);
+        let (a, b) = (last.clone(), moved.clone());
+        h.set_audit_read_hook(Some(Box::new(move |n| {
+            if n == 0 {
+                fs::rename(&a, &b).unwrap();
+            }
+        })));
+        assert_eq!(h.audit_records(None, 100), Err(StoreError::Unavailable));
+        fs::rename(&moved, &last).unwrap();
+        h.set_audit_read_hook(None);
+        assert_eq!(h.audit_records(None, 100), Ok(all));
     }
 
     type Rec = (u16, u16, Vec<u8>);
