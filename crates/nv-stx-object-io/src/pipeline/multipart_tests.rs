@@ -25,6 +25,17 @@ fn key(k: &[u8]) -> ObjectKey {
     ObjectKey::from_wire_bytes(k).unwrap()
 }
 
+/// D37 K2: page `page` of `manifest` in object `k`'s group of the test bucket: a part's pages sit in its upload's
+/// object, as Complete's assembly pages do.
+pub(crate) fn page_key_in(k: &[u8], manifest: ManifestId, page: u32) -> ManifestPageKey {
+    ManifestPageKey {
+        bucket: bucket_ctx().bucket,
+        key: key(k),
+        manifest,
+        page,
+    }
+}
+
 fn scope(ctx: &RequestContext) -> MetadataScope {
     MetadataScope::from_verified(ctx, ScopePurpose::ObjectIo).unwrap()
 }
@@ -322,21 +333,57 @@ fn part_allow_commits_generation_one_with_its_staged_manifest() {
     assert_eq!(p.staged_manifest_id, case.manifest.as_bytes().to_vec());
     assert_eq!(p.etag, b"\"0123456789abcdef0123456789abcdef\"".to_vec());
     assert!(p.checksum.is_none());
-    let page = ManifestPageKey {
-        manifest: case.manifest,
-        page: 0,
-    };
+    let page = page_key_in(KEY, case.manifest, 0);
     assert!(read::<ManifestPageBody>(&md, &ctx, &page).is_some());
     let rec = RecordDirectoryKey {
+        bucket: bucket_ctx().bucket,
+        key: key(KEY),
         record: case.receipts[0].record_id,
     };
     assert!(read::<RecordDirectoryEntry>(&md, &ctx, &rec).is_some());
-    // the part, its page, one directory entry and the marker under the stream's commit; no head or version
-    assert_eq!(rows(&md), before + 4);
+    // the part, its page, one directory entry, its RecordOwner (D37 K2) and the marker under the stream's commit; no
+    // head or version
+    assert_eq!(rows(&md), before + 5);
     let s = md.0.lock().unwrap();
     let m = s.markers.last().unwrap();
     assert_eq!(m.commit_id, vec![0x31; 16]);
     assert_eq!(m.generation, vec![0x21; 16]);
+}
+
+/// D37 K2 ALLOW: a part of [`MAX_INLINE_RECORDS`] records commits every RecordDirectory entry with exactly one
+/// RecordOwner naming its record, the upload's object, the part's generation and the receipt's staging lease, all in
+/// the part's one transaction.
+#[test]
+fn every_part_directory_entry_commits_with_its_owner() {
+    use crate::pipeline::engine::MAX_INLINE_RECORDS;
+    use crate::pipeline::publication::tests::{
+        assert_every_entry_has_its_owner, owners_per_commit,
+    };
+    let ctx = context();
+    let md = Mem::default();
+    seed_bucket(&md, &ctx, Versioning::Unversioned);
+    create(&md, &ctx, KEY).unwrap();
+    let mut case = Case::new(0x21, 0x31, &[5; MAX_INLINE_RECORDS as usize]);
+    for r in &mut case.receipts {
+        r.staging_lease_id = nv_stx_types::id::StagingLeaseId::from_bytes([0x4E; 16]).unwrap();
+    }
+    let commits = md.0.lock().unwrap().applied.len();
+    let staged = case.req(&ctx);
+    let o = block_on(commit_part(
+        &md,
+        &PartCommitRequest {
+            staged: &staged,
+            upload_id: upload_id(),
+            part_number: 1,
+            checksum_alg: 0,
+            checksum: None,
+        },
+    ))
+    .unwrap();
+    assert_eq!(o.part_generation, 1);
+    assert_every_entry_has_its_owner(&md, &ctx, &case.put, &case.receipts);
+    // the part's own commit wrote all 16 owners with their entries (SEAM-05 INV-IO-04: at most 16)
+    assert_eq!(owners_per_commit(&md, &ctx)[commits..], [(16, 16)]);
 }
 
 /// SEAM-05 §3.17 Part replacement: a retried part number commits g+1 under its new manifest; another number is g1.
@@ -583,7 +630,7 @@ fn put_row<R: Record>(md: &Mem, ctx: &RequestContext, k: &R::Key, rec: &R) {
 
 fn page_of(md: &Mem, ctx: &RequestContext, m: u8) -> ManifestPageBody {
     let manifest = ManifestId::from_bytes([m; 16]).unwrap();
-    read::<ManifestPageBody>(md, ctx, &ManifestPageKey { manifest, page: 0 })
+    read::<ManifestPageBody>(md, ctx, &page_key_in(KEY, manifest, 0))
         .unwrap()
         .record
 }
@@ -1260,7 +1307,7 @@ fn many_parts(md: &Mem, ctx: &RequestContext, n: u16) {
         put_row(
             md,
             ctx,
-            &ManifestPageKey { manifest, page: 0 },
+            &page_key_in(KEY, manifest, 0),
             &ManifestPageBody::new(page).unwrap(),
         );
         put_row(
@@ -1285,7 +1332,7 @@ fn many_parts(md: &Mem, ctx: &RequestContext, n: u16) {
 /// The assembly's page `page`, as stored.
 fn assembly_page(md: &Mem, ctx: &RequestContext, page: u32) -> ManifestPageBody {
     let manifest = ManifestId::from_bytes([COMPLETE_MANIFEST; 16]).unwrap();
-    read::<ManifestPageBody>(md, ctx, &ManifestPageKey { manifest, page })
+    read::<ManifestPageBody>(md, ctx, &page_key_in(KEY, manifest, page))
         .unwrap()
         .record
 }
@@ -1379,7 +1426,7 @@ fn complete_allow_pages_an_assembly_above_509_parts() {
                 (start, start + MIN_PART_SIZE)
             );
             let manifest = ManifestId::from_bytes(part_manifest(p)).unwrap();
-            let leaf = read::<ManifestPageBody>(&md, &ctx, &ManifestPageKey { manifest, page: 0 })
+            let leaf = read::<ManifestPageBody>(&md, &ctx, &page_key_in(KEY, manifest, 0))
                 .unwrap()
                 .record;
             assert_eq!(e.part_root_sha256, digest(leaf.as_bytes()));
@@ -1401,7 +1448,7 @@ fn complete_deny_a_swapped_child_page_of_a_paged_assembly() {
     put_row(
         &md,
         &ctx,
-        &ManifestPageKey { manifest, page: 2 },
+        &page_key_in(KEY, manifest, 2),
         &assembly_page(&md, &ctx, 1),
     );
     assert!(matches!(

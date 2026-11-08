@@ -666,6 +666,37 @@ struct Written {
     bucket: u8,
 }
 
+/// D37 K2: page `page` of `manifest` in the group of object `(bucket, key)`, where the GET reads a version's pages
+/// (and, for an assembly, its parts' pages: a part sits in its upload's object, the one Complete published).
+fn page_key(bucket: u8, key: &[u8], manifest: [u8; 16], page: u32) -> ManifestPageKey {
+    ManifestPageKey {
+        bucket: bucket_id(bucket),
+        key: ObjectKey::from_wire_bytes(key).unwrap(),
+        manifest: ManifestId::from_bytes(manifest).unwrap(),
+        page,
+    }
+}
+
+/// D37 K2: `record`'s directory entry in the group of object `(bucket, key)`, where the GET reads it.
+fn dir_key(bucket: u8, key: &[u8], record: [u8; 16]) -> RecordDirectoryKey {
+    RecordDirectoryKey {
+        bucket: bucket_id(bucket),
+        key: ObjectKey::from_wire_bytes(key).unwrap(),
+        record: RecordId::from_bytes(record).unwrap(),
+    }
+}
+
+impl Written {
+    /// [`dir_key`] of this version's object.
+    fn dir(&self, record: [u8; 16]) -> RecordDirectoryKey {
+        dir_key(self.bucket, &self.key, record)
+    }
+    /// [`page_key`] of this version's object.
+    fn page(&self, manifest: [u8; 16], page: u32) -> ManifestPageKey {
+        page_key(self.bucket, &self.key, manifest, page)
+    }
+}
+
 fn directory_entry(
     record: [u8; 16],
     bytes: &[u8],
@@ -824,7 +855,7 @@ fn release(w: &World, wr: &Written, code: ReleaseStateCode) {
 
 /// Publishes `bytes` at `(bucket, key)` under `ctx`'s namespace in records of `RECORD` bytes, as the current version.
 fn put(w: &World, ctx: &RequestContext, bucket: u8, key: &[u8], bytes: &[u8], o: &Opts) -> Written {
-    let (manifest, page, records) = leaf_manifest(w, ctx, bytes, o);
+    let (manifest, page, records) = leaf_manifest(w, ctx, (bucket, key), bytes, o);
     let digest = o.digest.unwrap_or(Some(sha(bytes)));
     publish_root(
         w,
@@ -838,10 +869,12 @@ fn put(w: &World, ctx: &RequestContext, bucket: u8, key: &[u8], bytes: &[u8], o:
 }
 
 /// Writes `bytes` as records of `o.record` bytes, their directory entries and one root leaf page of a fresh manifest
-/// (as a PUT's or one part's manifest is written); returns the manifest, its page bytes and its records.
+/// (as a PUT's or one part's manifest is written) in the group of object `obj` (D37 K2: a part's in its upload's
+/// object); returns the manifest, its page bytes and its records.
 fn leaf_manifest(
     w: &World,
     ctx: &RequestContext,
+    (bucket, key): (u8, &[u8]),
     bytes: &[u8],
     o: &Opts,
 ) -> ([u8; 16], Vec<u8>, Vec<[u8; 16]>) {
@@ -867,9 +900,7 @@ fn leaf_manifest(
         );
         w.meta.put(
             &scope,
-            &RecordDirectoryKey {
-                record: RecordId::from_bytes(record).unwrap(),
-            },
+            &dir_key(bucket, key, record),
             &directory_entry(record, chunk, n, o.compression),
         );
         leaves.push(LeafEntry {
@@ -903,10 +934,7 @@ fn leaf_manifest(
     .unwrap();
     w.meta.put(
         &scope,
-        &ManifestPageKey {
-            manifest: ManifestId::from_bytes(manifest).unwrap(),
-            page: 0,
-        },
+        &page_key(bucket, key, manifest, 0),
         &ManifestPageBody::new(page.clone()).unwrap(),
     );
     (manifest, page, records)
@@ -985,7 +1013,7 @@ fn put_assembly(
     let mut manifests = Vec::new();
     let mut at = 0u64;
     for p in parts {
-        let (m, page, recs) = leaf_manifest(w, ctx, p, &o);
+        let (m, page, recs) = leaf_manifest(w, ctx, (BUCKET, key), p, &o);
         records.extend(recs);
         manifests.push(m);
         let end = at + p.len() as u64;
@@ -1018,10 +1046,7 @@ fn put_assembly(
     .unwrap();
     w.meta.put(
         &md_scope(ctx),
-        &ManifestPageKey {
-            manifest: ManifestId::from_bytes(manifest).unwrap(),
-            page: 0,
-        },
+        &page_key(BUCKET, key, manifest, 0),
         &ManifestPageBody::new(page.clone()).unwrap(),
     );
     let wr = publish_root(
@@ -1054,7 +1079,7 @@ fn put_paged_assembly(
     let mut records = Vec::new();
     let mut at = 0u64;
     for p in parts {
-        let (m, page, recs) = leaf_manifest(w, ctx, p, &o);
+        let (m, page, recs) = leaf_manifest(w, ctx, (BUCKET, key), p, &o);
         records.extend(recs);
         let end = at + p.len() as u64;
         part_entries.push(PartEntry {
@@ -1076,10 +1101,7 @@ fn put_paged_assembly(
     for (number, bytes) in &built.pages {
         w.meta.put(
             &md_scope(ctx),
-            &ManifestPageKey {
-                manifest: ManifestId::from_bytes(manifest).unwrap(),
-                page: *number,
-            },
+            &page_key(BUCKET, key, manifest, *number),
             &ManifestPageBody::new(bytes.clone()).unwrap(),
         );
     }
@@ -2145,9 +2167,7 @@ async fn deny_a_directory_crc_changed_under_the_get() {
     let ctx = context(NS_A, BUCKET);
     let bytes = data(25_000, 10);
     let wr = put(&w, &ctx, BUCKET, b"obj", &bytes, &Opts::default());
-    let key = RecordDirectoryKey {
-        record: RecordId::from_bytes(wr.records[0]).unwrap(),
-    };
+    let key = wr.dir(wr.records[0]);
     let mut entry = directory_entry(wr.records[0], &bytes[..RECORD], NS_A, COMPRESSION_NONE);
     entry.payload_crc32c ^= 1;
     w.meta.put(&wr.scope, &key, &entry);
@@ -2212,9 +2232,7 @@ async fn the_sealed_whole_read_is_one_pass_and_refuses_flips_and_a_swapped_crc()
         assert_eq!(s.emitted(), 0);
         w.store.flip(&wr.records[0], at);
     }
-    let key = RecordDirectoryKey {
-        record: RecordId::from_bytes(wr.records[0]).unwrap(),
-    };
+    let key = wr.dir(wr.records[0]);
     let mut entry = directory_entry(wr.records[0], &bytes[..RECORD], NS_A, COMPRESSION_NONE);
     entry.payload_crc32c ^= 1;
     w.meta.put(&wr.scope, &key, &entry);
@@ -2314,12 +2332,8 @@ async fn deny_a_manifest_or_directory_the_version_does_not_name() {
             None,
         ),
     );
-    w.meta.remove::<RecordDirectoryEntry>(
-        &wr.scope,
-        &RecordDirectoryKey {
-            record: RecordId::from_bytes(wr.records[2]).unwrap(),
-        },
-    );
+    w.meta
+        .remove::<RecordDirectoryEntry>(&wr.scope, &wr.dir(wr.records[2]));
     let e = open(&w, &ctx, &whole(b"obj")).await.unwrap_err();
     assert!(
         matches!(e, GetError::Integrity(Integrity::DirectoryMissing)),
@@ -2327,11 +2341,7 @@ async fn deny_a_manifest_or_directory_the_version_does_not_name() {
     );
     w.meta.remove::<ManifestPageBody>(
         &wr.scope,
-        &ManifestPageKey {
-            manifest: ManifestId::from_bytes(wr.root.manifest_id.clone().try_into().unwrap())
-                .unwrap(),
-            page: 0,
-        },
+        &wr.page(wr.root.manifest_id.clone().try_into().unwrap(), 0),
     );
     let e = open(&w, &ctx, &whole(b"obj")).await.unwrap_err();
     assert!(
@@ -2475,13 +2485,7 @@ async fn deny_a_record_longer_than_the_slot() {
     let mut entry = directory_entry(wr.records[0], &small, NS_A, COMPRESSION_NONE);
     entry.stored_length = 1_001;
     entry.logical_length = 1_001;
-    w.meta.put(
-        &wr.scope,
-        &RecordDirectoryKey {
-            record: RecordId::from_bytes(wr.records[0]).unwrap(),
-        },
-        &entry,
-    );
+    w.meta.put(&wr.scope, &wr.dir(wr.records[0]), &entry);
     let e = open(&w, &ctx, &whole(b"lies")).await.unwrap_err();
     assert!(
         matches!(e, GetError::Integrity(Integrity::DirectoryMismatch)),
@@ -2565,9 +2569,7 @@ async fn whole_records_longer_than_the_read_window_read_in_verified_pieces() {
         assert_eq!(d.bytes, bytes[..d.bytes.len()]);
         w.store.flip(&wr.records[0], at);
     }
-    let key = RecordDirectoryKey {
-        record: RecordId::from_bytes(wr.records[0]).unwrap(),
-    };
+    let key = wr.dir(wr.records[0]);
     let mut entry = directory_entry(wr.records[0], &bytes, NS_A, COMPRESSION_NONE);
     entry.payload_crc32c ^= 1;
     w.meta.put(&wr.scope, &key, &entry);
@@ -3321,12 +3323,10 @@ async fn namespace_isolation_on_a_shared_read_path_and_pool() {
         root_digest: sha(&page).to_vec(),
         page_format_version: 1,
     };
+    // D37 K2: in the planted object's own group, where B's GET of it reads the page
     w.meta.put(
         &scope_b,
-        &ManifestPageKey {
-            manifest: ManifestId::from_bytes(manifest).unwrap(),
-            page: 0,
-        },
+        &page_key(BUCKET, b"planted", manifest, 0),
         &ManifestPageBody::new(page).unwrap(),
     );
     let generation = InternalGenerationId::from_bytes(fresh()).unwrap();
@@ -3908,10 +3908,7 @@ async fn deny_a_part_manifest_page_the_assembly_does_not_name() {
     .unwrap();
     w.meta.put(
         &md_scope(&ctx),
-        &ManifestPageKey {
-            manifest: ManifestId::from_bytes(manifests[1]).unwrap(),
-            page: 0,
-        },
+        &page_key(BUCKET, b"mpu", manifests[1], 0),
         &ManifestPageBody::new(forged).unwrap(),
     );
     for r in [None, range(12_000, 12_001)] {
@@ -3994,10 +3991,7 @@ async fn deny_a_child_page_its_parent_does_not_name() {
     let (_, manifest, pages) = put_paged_assembly(&w, &ctx, b"mpu600", &parts, 509);
     w.meta.put(
         &md_scope(&ctx),
-        &ManifestPageKey {
-            manifest: ManifestId::from_bytes(manifest).unwrap(),
-            page: 2,
-        },
+        &page_key(BUCKET, b"mpu600", manifest, 2),
         &ManifestPageBody::new(pages[0].clone()).unwrap(),
     );
     for r in [None, range(55_000, 55_001), range(50_899, 50_901)] {

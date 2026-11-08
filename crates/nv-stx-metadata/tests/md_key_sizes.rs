@@ -368,8 +368,8 @@ fn every_family_builds_validates_and_counts_its_ids() {
     let rows = measure();
     assert_eq!(
         rows.len(),
-        135,
-        "registry size (SEAM-03 v0.16, + D37 K-6 ObjectGroup, ReadLease 0x1A)"
+        136,
+        "registry size (SEAM-03 v0.16, + D37 K-6 ObjectGroup, ReadLease 0x1A, D37 K2 RecordOwner 0x2B)"
     );
     for r in &rows {
         assert!(

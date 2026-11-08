@@ -42,7 +42,8 @@ use crate::records::publication::{
 };
 use crate::records::record_directory::{
     MANIFEST_PAGE_FORMAT_V1, MANIFEST_PAGE_SCHEMA_ID, ManifestPageBody,
-    RECORD_DIRECTORY_SCHEMA_VERSION, RecordDirectoryEntry,
+    RECORD_DIRECTORY_SCHEMA_VERSION, RECORD_OWNER_SCHEMA_ID, RECORD_OWNER_SCHEMA_VERSION,
+    RecordDirectoryEntry, RecordOwner,
 };
 use crate::value::FAMILY_MANIFEST_PAGE;
 
@@ -856,6 +857,7 @@ read_set_key!(
     VersionReleaseRowKey,
     ManifestPageKey,
     RecordDirectoryKey,
+    RecordOwnerKey,
 );
 
 impl ReadSetKey for VersionReleaseRowKey {
@@ -875,29 +877,44 @@ pub const FAMILY_PUBLICATION_MARKER: u8 = 0x16;
 /// RecordDirectory family tag (§3.4.4 `0x22`).
 pub const FAMILY_RECORD_DIRECTORY: u8 = 0x22;
 
-/// ManifestPage `0x20` key (§3.6.3): `(manifest_id, page)`, page 0 the root (0.13).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// ManifestPage `0x20` key (§3.6.3): `(manifest_id, page)`, page 0 the root (0.13), in the object's group (D37 K2):
+/// `0xE7 ‖ bucket ‖ esc(key) ‖ 0x20 ‖ manifest_id ‖ page`. The object is the one the manifest belongs to (a version's
+/// root and chunk pages, a multipart part's pages under the upload's object), so a publication's pages share its
+/// region.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ManifestPageKey {
+    pub bucket: BucketId,
+    pub key: ObjectKey,
     pub manifest: ManifestId,
     pub page: u32,
 }
 
 impl ReadSetKey for ManifestPageKey {
     const FAMILY: u8 = FAMILY_MANIFEST_PAGE;
+    fn start(&self, tenant: &[u8; 16], namespace: &[u8; 16]) -> Result<KeyBuf, MdError> {
+        group_start(tenant, namespace, &self.bucket, &self.key, Self::FAMILY)
+    }
     fn tail(&self, k: &mut KeyBuf) -> Result<(), MdError> {
         k.id(self.manifest.as_bytes())?.u32(self.page);
         Ok(())
     }
 }
 
-/// RecordDirectory `0x22` key (§3.6.3): `record_id` (0.13).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// RecordDirectory `0x22` key (§3.6.3): `record_id` (0.13), in the object's group (D37 K2): `0xE7 ‖ bucket ‖
+/// esc(key) ‖ 0x22 ‖ record_id`. A reader with only the record ID (the segment sweep) finds the object through the
+/// record's RecordOwner `0x2B` intent row ([`RecordOwnerKey`], K-2).
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RecordDirectoryKey {
+    pub bucket: BucketId,
+    pub key: ObjectKey,
     pub record: RecordId,
 }
 
 impl ReadSetKey for RecordDirectoryKey {
     const FAMILY: u8 = FAMILY_RECORD_DIRECTORY;
+    fn start(&self, tenant: &[u8; 16], namespace: &[u8; 16]) -> Result<KeyBuf, MdError> {
+        group_start(tenant, namespace, &self.bucket, &self.key, Self::FAMILY)
+    }
     fn tail(&self, k: &mut KeyBuf) -> Result<(), MdError> {
         k.id(self.record.as_bytes())?;
         Ok(())
@@ -918,17 +935,73 @@ impl Record for RecordDirectoryEntry {
         check_schema_version(schema_version, RECORD_DIRECTORY_SCHEMA_VERSION)?;
         Ok(bodies::decode_body(body)?)
     }
-    fn self_key(&self) -> Result<Option<RecordDirectoryKey>, MdError> {
-        // SEAM-03 INV-MD-38: R9, the entry names the record it is stored under
-        let b: [u8; 16] = self
-            .record_id
-            .as_slice()
-            .try_into()
-            .map_err(|_| MdCodecError::ValueMalformed("record_id is not 16 bytes"))?;
-        let record = RecordId::from_bytes(b)
-            .map_err(|_| MdCodecError::ValueMalformed("record_id is not a RecordId"))?;
-        Ok(Some(RecordDirectoryKey { record }))
+    fn owns_key(&self, key: &[u8]) -> Result<bool, MdError> {
+        // SEAM-03 INV-MD-38: R9, the entry names the record it is stored under. Since D37 K2 the key is grouped under
+        // the entry's object, which the body does not name, so R9 checks the key's tail: the logical family 0x22
+        // followed by exactly the body's record_id
+        let b = *record_id_of(&self.record_id)?.as_bytes();
+        Ok(key
+            .strip_suffix(&b)
+            .and_then(<[u8]>::last)
+            .is_some_and(|f| *f == FAMILY_RECORD_DIRECTORY))
     }
+}
+
+/// RecordOwner family tag (D37 K-2 `0x2B`).
+pub const FAMILY_RECORD_OWNER: u8 = 0x2B;
+
+/// RecordOwner `0x2B` key: `0x2B ‖ record_id`, plain (not grouped): the record's intent row, which names the object
+/// group its RecordDirectory entry lives in (D37 K-2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RecordOwnerKey {
+    pub record: RecordId,
+}
+
+impl ReadSetKey for RecordOwnerKey {
+    const FAMILY: u8 = FAMILY_RECORD_OWNER;
+    fn tail(&self, k: &mut KeyBuf) -> Result<(), MdError> {
+        k.id(self.record.as_bytes())?;
+        Ok(())
+    }
+}
+
+impl Record for RecordOwner {
+    const DOMAIN: DomainClass = DomainClass::Namespace;
+    const FAMILY: u8 = FAMILY_RECORD_OWNER;
+    const SCHEMA_ID: u16 = RECORD_OWNER_SCHEMA_ID;
+    const SCHEMA_VERSION: u16 = RECORD_OWNER_SCHEMA_VERSION;
+    type Key = RecordOwnerKey;
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), MdError> {
+        out.extend_from_slice(&bodies::encode_body(self)?);
+        Ok(())
+    }
+    fn decode_body(body: &[u8], schema_version: u16) -> Result<Self, MdError> {
+        check_schema_version(schema_version, RECORD_OWNER_SCHEMA_VERSION)?;
+        Ok(bodies::decode_body(body)?)
+    }
+    fn self_key(&self) -> Result<Option<RecordOwnerKey>, MdError> {
+        // SEAM-03 INV-MD-38: R9, the intent names the record it is stored under
+        Ok(Some(RecordOwnerKey {
+            record: record_id_of(&self.record_id)?,
+        }))
+    }
+    fn self_key_in(&self, ns: &NamespaceScope) -> Result<Option<Vec<u8>>, MdError> {
+        Ok(Some(
+            RecordOwnerKey {
+                record: record_id_of(&self.record_id)?,
+            }
+            .encode_in(ns)?,
+        ))
+    }
+}
+
+/// A body's 16-byte `record_id` field as a [`RecordId`].
+fn record_id_of(b: &[u8]) -> Result<RecordId, MdError> {
+    let b: [u8; 16] = b
+        .try_into()
+        .map_err(|_| MdCodecError::ValueMalformed("record_id is not 16 bytes"))?;
+    Ok(RecordId::from_bytes(b)
+        .map_err(|_| MdCodecError::ValueMalformed("record_id is not a RecordId"))?)
 }
 
 impl Record for ManifestPageBody {
@@ -972,6 +1045,16 @@ pub trait Record: Sized + Send + Sync {
     /// `MD_VALUE_MALFORMED` when the body's own key field cannot form a key.
     fn self_key(&self) -> Result<Option<Self::Key>, MdError> {
         Ok(None)
+    }
+    /// Whether the encoded `key` a body is written to or read from is one the body names for itself, for a body whose
+    /// own key cannot be rebuilt from its fields alone (R9 since D37 K2: RecordDirectoryEntry's key is grouped under
+    /// an object the body does not name, so the check is the key's `0x22 ‖ record_id` tail). The store refuses
+    /// `false` (`MD_VALUE_MALFORMED`). `true` by default.
+    ///
+    /// # Errors
+    /// `MD_VALUE_MALFORMED` when the body's own key field is malformed.
+    fn owns_key(&self, _key: &[u8]) -> Result<bool, MdError> {
+        Ok(true)
     }
     /// The encoded key a body names for itself under `ns`, for a reader with no `MetadataScope` (0.21, R17; CP-019's
     /// `decode_record`, which serves the LB adapter's `ReadPolicyState` reads, OD-MD-30). `Some` exactly for a body

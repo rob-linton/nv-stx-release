@@ -24,12 +24,14 @@ use nv_stx_format::manifest::{decode_manifest_page, verify_root};
 use nv_stx_kernel::authority::{
     AuthenticatedNamespaceAuthority, LocalService, OwnedBucket, RequestParts, mint_request_context,
 };
+use nv_stx_metadata::authority::RecordOwnerKey;
 use nv_stx_metadata::authority::{
     Guard, HeadCondition, NamespaceFenceKey, ObjectSelector, ReadSnapshot, ReadTs, Record,
     RecordKey, SnapshotRecord, VersionRecordView, WriterLockKey, snapshot_key, snapshot_scope,
 };
 use nv_stx_metadata::records::namespace_fence::{FenceState, NamespaceFence};
 use nv_stx_metadata::records::publication::decode_object_head;
+use nv_stx_metadata::records::record_directory::RecordOwner;
 use nv_stx_types::ArtifactDigest;
 use nv_stx_types::context::{
     AccessClass, AdmissionRef, BucketEncryptionSummary, EncryptionSummary, EndpointBinding,
@@ -89,6 +91,9 @@ pub(crate) struct Store {
     pub(crate) single_reads: usize,
     /// `get_many` calls: CP-019 answers each in a few TiKV batches (`batch_lens`), not one round trip per key.
     pub(crate) batch_reads: usize,
+    /// D37 K2 (SEAM-05 INV-IO-04 accounting): the rows each applied commit wrote, in commit order, as (key, body);
+    /// removals and the marker row are not listed.
+    pub(crate) applied: Vec<Vec<(Vec<u8>, Vec<u8>)>>,
 }
 
 /// Writes the NamespaceFence `0x0F` row of `ctx`'s namespace (as the bed seeder does) and turns on the double's
@@ -252,6 +257,9 @@ impl MemTxn {
     fn queue<R: Record>(&mut self, k: &R::Key, v: &R, expect: Expect) -> Result<(), NvStxError> {
         let key = k.encode(&self.scope)?;
         // R9: a body that names its own key is stored only under it
+        if !v.owns_key(&key)? {
+            return Err(refuse(md::MD_VALUE_MALFORMED));
+        }
         if let Some(own) = v.self_key()?
             && own.encode(&self.scope)? != key
         {
@@ -443,14 +451,17 @@ impl GuardedTxn for MemTxn {
             m.body().encode_body(&mut body)?;
             marker_row = Some((key, body));
         }
+        let mut wrote = Vec::new();
         for op in self.ops {
             if op.remove {
                 s.rows.remove(&op.key);
                 continue;
             }
             let rev = s.rows.get(&op.key).map_or(1, |(_, r)| r + 1);
+            wrote.push((op.key.clone(), op.body.clone()));
             s.rows.insert(op.key, (op.body, rev));
         }
+        s.applied.push(wrote);
         if let (Some((k, b)), Some(m)) = (marker_row, marker) {
             let commit = m.key().commit();
             s.rows.insert(k, (b, 1));
@@ -704,6 +715,23 @@ impl Case {
             commit,
             manifest: ManifestId::from_bytes([generation.wrapping_add(0x60); 16]).unwrap(),
             placement_generation: PLACEMENT_GENERATION,
+        }
+    }
+    /// D37 K2: page `page` of this case's manifest, in its object's group (where `publish` writes it).
+    pub(crate) fn page_key(&self, page: u32) -> ManifestPageKey {
+        ManifestPageKey {
+            bucket: self.put.bucket,
+            key: self.put.key.clone(),
+            manifest: self.manifest,
+            page,
+        }
+    }
+    /// D37 K2: `record`'s directory entry in this case's object group (where `publish` writes it).
+    pub(crate) fn dir_key(&self, record: RecordId) -> RecordDirectoryKey {
+        RecordDirectoryKey {
+            bucket: self.put.bucket,
+            key: self.put.key.clone(),
+            record,
         }
     }
     pub(crate) fn with(mut self, cond: PutCondition) -> Self {
@@ -998,9 +1026,10 @@ fn preserve_first_put_writes_the_record_set() {
     let c = Case::new(0x11, 0x61, &[4096, 100]);
     let out = run(&md, &ctx, &c).unwrap();
     assert_eq!((out.version_seq, out.commit_ts), (1, 42));
-    // head, version, order, release, page, two directory entries, the marker, and (E11, WP-D0-11 (e)) the outbox
-    // event with its partition head
-    assert_eq!(counts(&md), (1, 1, 1, 10));
+    // head, version, order, release, page, two directory entries with their two RecordOwner rows (D37 K2), the
+    // marker, and (E11, WP-D0-11 (e)) the outbox event with its partition head
+    assert_eq!(counts(&md), (1, 1, 1, 12));
+    assert_every_entry_has_its_owner(&md, &ctx, &c.put, &c.receipts);
     // E11: the transaction's audit.required outbox event is the T1 io.object.published record of this version, read
     // back through SEAM-03's outbox codec and SEAM-18's audit codec (independent of the producer's builder)
     let at = out.audit.unwrap();
@@ -1094,16 +1123,9 @@ fn preserve_first_put_writes_the_record_set() {
     let root = v.manifest_root.as_ref().unwrap();
     assert_eq!((root.page_count, root.page_format_version), (1, 1));
     assert_eq!(root.manifest_id, vec![0x71; 16]);
-    let page = read::<ManifestPageBody>(
-        &md,
-        &ctx,
-        &ManifestPageKey {
-            manifest: c.manifest,
-            page: 0,
-        },
-    )
-    .unwrap()
-    .record;
+    let page = read::<ManifestPageBody>(&md, &ctx, &c.page_key(0))
+        .unwrap()
+        .record;
     let digest: [u8; 32] = root.root_digest.as_slice().try_into().unwrap();
     let p = verify_root(page.as_bytes(), &digest, AuthTagPolicy::Absent, &sha).unwrap();
     assert_eq!(sha(page.as_bytes()), digest);
@@ -1123,9 +1145,7 @@ fn preserve_first_put_writes_the_record_set() {
         let e = read::<RecordDirectoryEntry>(
             &md,
             &ctx,
-            &RecordDirectoryKey {
-                record: RecordId::from_bytes(leaf.record_id).unwrap(),
-            },
+            &c.dir_key(RecordId::from_bytes(leaf.record_id).unwrap()),
         )
         .unwrap()
         .record;
@@ -1181,16 +1201,9 @@ fn preserve_empty_object_publishes() {
     assert_eq!(out.version_seq, 1);
     // head, version, order, release, page, the marker, and (E11) the outbox event with its partition head
     assert_eq!(counts(&md), (1, 1, 1, 8));
-    let page = read::<ManifestPageBody>(
-        &md,
-        &ctx,
-        &ManifestPageKey {
-            manifest: c.manifest,
-            page: 0,
-        },
-    )
-    .unwrap()
-    .record;
+    let page = read::<ManifestPageBody>(&md, &ctx, &c.page_key(0))
+        .unwrap()
+        .record;
     let p = decode_manifest_page(page.as_bytes(), AuthTagPolicy::Absent).unwrap();
     assert_eq!(p.object_logical_length, 0);
     assert!(matches!(p.entries, Entries::Leaf(ref l) if l.is_empty()));
@@ -1858,4 +1871,258 @@ fn deny_a_gate_on_a_chunked_put_is_refused_before_any_transaction() {
     assert_eq!(e.code(), err::ERR_INTERNAL);
     assert!(gate.runs().is_empty());
     assert_eq!(counts(&md), (0, 0, 0, 1));
+}
+
+// ---------------------------------------------------------------- D37 K2: each entry's RecordOwner in its transaction
+
+/// The record a stored row names when it is a RecordDirectory `0x22` row: its key ends `0x22 ‖ record_id` (R9's
+/// shape, under any object group) and its body decodes, through SEAM-03's own decoder, as that record's entry.
+fn as_directory(key: &[u8], body: &[u8]) -> Option<RecordId> {
+    let at = key.len().checked_sub(17)?;
+    if key[at] != nv_stx_metadata::authority::FAMILY_RECORD_DIRECTORY {
+        return None;
+    }
+    let tail: [u8; 16] = key[at + 1..].try_into().ok()?;
+    let e = <RecordDirectoryEntry as Record>::decode_body(
+        body,
+        <RecordDirectoryEntry as Record>::SCHEMA_VERSION,
+    )
+    .ok()?;
+    (e.record_id == tail).then(|| RecordId::from_bytes(tail).unwrap())
+}
+
+/// The RecordOwner a stored row holds when it is a `0x2B` row: its key is exactly `RecordOwnerKey`'s encoding for the
+/// record its tail names, and its body decodes, through SEAM-03's own decoder, as a RecordOwner.
+fn as_owner(ctx: &RequestContext, key: &[u8], body: &[u8]) -> Option<(RecordId, RecordOwner)> {
+    let at = key.len().checked_sub(16)?;
+    let record = RecordId::from_bytes(key[at..].try_into().ok()?).ok()?;
+    if (RecordOwnerKey { record }).encode(&scope(ctx)).ok()? != key {
+        return None;
+    }
+    let o =
+        <RecordOwner as Record>::decode_body(body, <RecordOwner as Record>::SCHEMA_VERSION).ok()?;
+    Some((record, o))
+}
+
+/// Every RecordDirectory row in `rows`, as (record, key bytes).
+fn directory_in<'a>(
+    rows: impl IntoIterator<Item = (&'a Vec<u8>, &'a Vec<u8>)>,
+) -> Vec<(RecordId, Vec<u8>)> {
+    rows.into_iter()
+        .filter_map(|(k, b)| as_directory(k, b).map(|r| (r, k.clone())))
+        .collect()
+}
+
+/// Every RecordOwner row in `rows`, as (record, owner).
+fn owners_in<'a>(
+    ctx: &RequestContext,
+    rows: impl IntoIterator<Item = (&'a Vec<u8>, &'a Vec<u8>)>,
+) -> Vec<(RecordId, RecordOwner)> {
+    rows.into_iter()
+        .filter_map(|(k, b)| as_owner(ctx, k, b))
+        .collect()
+}
+
+/// D37 K2: after `put`'s records committed, `md` holds one RecordDirectory row per receipt, in `put`'s object group,
+/// and exactly one RecordOwner row per directory row, naming the same record, `put`'s bucket, key and generation and
+/// the receipt's staging lease; owner rows and directory rows are equal in number.
+pub(crate) fn assert_every_entry_has_its_owner(
+    md: &Mem,
+    ctx: &RequestContext,
+    put: &PutRequest,
+    receipts: &[DurabilityReceipt],
+) {
+    let s = md.0.lock().unwrap();
+    let all = || s.rows.iter().map(|(k, (b, _))| (k, b));
+    let dirs = directory_in(all());
+    let owners = owners_in(ctx, all());
+    assert_eq!(dirs.len(), receipts.len(), "one directory row per record");
+    assert_eq!(owners.len(), dirs.len(), "one owner row per directory row");
+    for (record, key) in &dirs {
+        let want = RecordDirectoryKey {
+            bucket: put.bucket,
+            key: put.key.clone(),
+            record: *record,
+        };
+        assert_eq!(
+            *key,
+            want.encode(&scope(ctx)).unwrap(),
+            "in the object's group"
+        );
+        let r = receipts
+            .iter()
+            .find(|r| r.record_id == *record)
+            .expect("a directory row of this publication's records");
+        let mine: Vec<_> = owners.iter().filter(|(o, _)| o == record).collect();
+        assert_eq!(mine.len(), 1, "exactly one owner of {record:?}");
+        let o = &mine[0].1;
+        assert_eq!(o.record_id, record.as_bytes().to_vec());
+        assert_eq!(o.bucket_id, put.bucket.as_bytes().to_vec());
+        assert_eq!(o.key, put.key.as_bytes().to_vec());
+        assert_eq!(o.generation, put.generation.as_bytes().to_vec());
+        assert_eq!(o.staging_lease, r.staging_lease_id.as_bytes().to_vec());
+    }
+}
+
+/// D37 K2 (SEAM-05 INV-IO-04): per applied commit of `md`, in order, (owner rows, directory rows) it wrote, asserting
+/// that each commit's owners name exactly the records of its own directory rows (no entry commits without its owner).
+pub(crate) fn owners_per_commit(md: &Mem, ctx: &RequestContext) -> Vec<(usize, usize)> {
+    let s = md.0.lock().unwrap();
+    s.applied
+        .iter()
+        .map(|w| {
+            let it = || w.iter().map(|(k, b)| (k, b));
+            let mut dirs: Vec<_> = directory_in(it()).into_iter().map(|(r, _)| r).collect();
+            let mut owners: Vec<_> = owners_in(ctx, it()).into_iter().map(|(r, _)| r).collect();
+            dirs.sort();
+            owners.sort();
+            assert_eq!(owners, dirs, "a commit's owners are its entries' records");
+            (owners.len(), dirs.len())
+        })
+        .collect()
+}
+
+/// A case of `n` records of 10 bytes, every receipt on staging lease `0x4E` (not the fixture's default), so an owner
+/// row's lease can only have come from the receipt.
+fn owned_case(n: usize) -> Case {
+    let mut c = Case::new(0x11, 0x61, &vec![10; n]);
+    for r in &mut c.receipts {
+        r.staging_lease_id = StagingLeaseId::from_bytes([0x4E; 16]).unwrap();
+    }
+    c
+}
+
+/// Fresh chunk identities for `n` chunks, distinct from every case's commit and manifest.
+fn owned_chunks(n: usize) -> Vec<ChunkIds> {
+    (0..n)
+        .map(|i| {
+            let i = u8::try_from(i).unwrap();
+            ChunkIds {
+                commit_id: CommitId::from_bytes([0xD0 + i; 16]).unwrap(),
+                manifest_id: ManifestId::from_bytes([0xE0 + i; 16]).unwrap(),
+            }
+        })
+        .collect()
+}
+
+/// D37 K2 ALLOW: a whole PUT of [`MAX_INLINE_RECORDS`] records and a chunked PUT of 40 commit every RecordDirectory
+/// entry with exactly one RecordOwner naming its record, object, generation and the receipt's staging lease.
+#[test]
+fn every_directory_entry_commits_with_its_owner() {
+    let ctx = context();
+    // (i) a whole PUT: one page of 16 records, one transaction
+    let md = Mem::default();
+    let c = owned_case(MAX_INLINE_RECORDS as usize);
+    assert_eq!(run(&md, &ctx, &c).unwrap().version_seq, 1);
+    assert_every_entry_has_its_owner(&md, &ctx, &c.put, &c.receipts);
+    assert_eq!(counts(&md).0, 1, "no transaction but the publication's");
+
+    // (ii) a chunked PUT: 40 records in three chunk transactions, then the version's
+    let md = Mem::default();
+    let c = owned_case(40);
+    let chunks = owned_chunks(chunk_count(c.receipts.len()));
+    assert_eq!(chunks.len(), 3);
+    let mut req = c.req(&ctx);
+    req.chunks = &chunks;
+    assert_eq!(
+        block_on(publish_paced(&md, &req, &TestPacer::new()))
+            .unwrap()
+            .version_seq,
+        1
+    );
+    assert_every_entry_has_its_owner(&md, &ctx, &c.put, &c.receipts);
+    assert_eq!(
+        counts(&md).0,
+        4,
+        "three chunk transactions and the version's"
+    );
+}
+
+/// D37 K2 (SEAM-05 INV-IO-04), through the double's per-commit write log: a 16-record publication writes its 16 owners
+/// in its one transaction, and a chunked PUT of 40 records writes at most [`MAX_INLINE_RECORDS`] owners per chunk
+/// transaction (16, 16, 8) and none in the version transaction (the assembly has no directory entry).
+#[test]
+fn a_publication_txn_writes_at_most_max_inline_records_owners() {
+    let ctx = context();
+    let md = Mem::default();
+    let c = owned_case(MAX_INLINE_RECORDS as usize);
+    run(&md, &ctx, &c).unwrap();
+    assert_eq!(owners_per_commit(&md, &ctx), vec![(16, 16)]);
+
+    let md = Mem::default();
+    let c = owned_case(40);
+    let chunks = owned_chunks(chunk_count(c.receipts.len()));
+    let mut req = c.req(&ctx);
+    req.chunks = &chunks;
+    block_on(publish_paced(&md, &req, &TestPacer::new())).unwrap();
+    let per = owners_per_commit(&md, &ctx);
+    assert_eq!(per, vec![(16, 16), (16, 16), (8, 8), (0, 0)]);
+    assert!(per.iter().all(|(o, _)| *o <= MAX_INLINE_RECORDS as usize));
+}
+
+/// Asserts that `c` left no publication row in `md`: no head, version, page or directory entry.
+fn nothing_of(md: &Mem, ctx: &RequestContext, c: &Case) {
+    assert!(
+        read::<ObjectHead>(md, ctx, &head_key()).is_none(),
+        "no head"
+    );
+    let g = c.put.generation.as_bytes()[0];
+    assert!(
+        read::<ObjectVersion>(md, ctx, &version_key(g)).is_none(),
+        "no version"
+    );
+    assert!(
+        read::<ManifestPageBody>(md, ctx, &c.page_key(0)).is_none(),
+        "no page"
+    );
+    for r in &c.receipts {
+        assert!(
+            read::<RecordDirectoryEntry>(md, ctx, &c.dir_key(r.record_id)).is_none(),
+            "no directory entry"
+        );
+    }
+}
+
+/// D37 K2 DENY: a RecordOwner already present for one of the case's records (a reused record ID) conflicts the
+/// publication's expected-absent write on every attempt: `IO_PUBLISH_CONFLICT` after the bounded retries, and no head,
+/// version, page, directory entry or other owner row is written; the present row is unchanged. ALLOW: the same case
+/// without it publishes.
+#[test]
+fn a_present_owner_refuses_the_publication_and_nothing_commits() {
+    let ctx = context();
+    let c = owned_case(3);
+    let reused = c.receipts[1].record_id;
+    let md = Mem::default();
+    let earlier = RecordOwner {
+        record_id: reused.as_bytes().to_vec(),
+        bucket_id: vec![3; 16],
+        key: b"photos/z.jpg".to_vec(),
+        generation: vec![0x0E; 16],
+        staging_lease: vec![0x40; 16],
+    };
+    let (k, b) = row(&ctx, &RecordOwnerKey { record: reused }, &earlier);
+    md.0.lock().unwrap().rows.insert(k.clone(), (b, 1));
+    let before = md.0.lock().unwrap().rows.get(&k).cloned();
+
+    let e = run(&md, &ctx, &c).unwrap_err();
+    assert_eq!(e.code(), io::IO_PUBLISH_CONFLICT, "{e:?}");
+    // four attempts conflicted at commit and one read-only check; no marker, and the present row is all there is
+    let attempts = PUBLISH_CONFLICT_RETRIES as usize + 1;
+    assert_eq!(counts(&md), (attempts + 1, attempts, 0, 1));
+    nothing_of(&md, &ctx, &c);
+    {
+        let s = md.0.lock().unwrap();
+        assert_eq!(
+            s.rows.get(&k).cloned(),
+            before,
+            "the present owner is unchanged"
+        );
+        let owners = owners_in(&ctx, s.rows.iter().map(|(k, (b, _))| (k, b)));
+        assert_eq!(owners.len(), 1, "no owner row of this case");
+        assert_eq!(owners[0].1, earlier);
+    }
+
+    let md = Mem::default();
+    assert_eq!(run(&md, &ctx, &c).unwrap().version_seq, 1);
+    assert_every_entry_has_its_owner(&md, &ctx, &c.put, &c.receipts);
 }

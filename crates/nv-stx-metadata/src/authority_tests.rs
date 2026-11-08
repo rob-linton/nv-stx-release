@@ -269,7 +269,7 @@ fn t2c_encode_in_equals_encode_under_a_scope_of_that_namespace() {
     both(
         &VersionReleaseRowKey {
             bucket,
-            key,
+            key: key.clone(),
             generation,
         },
         &s,
@@ -278,6 +278,8 @@ fn t2c_encode_in_equals_encode_under_a_scope_of_that_namespace() {
     );
     both(
         &ManifestPageKey {
+            bucket,
+            key: key.clone(),
             manifest: id(0x5C),
             page: 0,
         },
@@ -285,7 +287,17 @@ fn t2c_encode_in_equals_encode_under_a_scope_of_that_namespace() {
         &ns,
         &other,
     );
-    both(&RecordDirectoryKey { record: id(0x5D) }, &s, &ns, &other);
+    both(
+        &RecordDirectoryKey {
+            bucket,
+            key,
+            record: id(0x5D),
+        },
+        &s,
+        &ns,
+        &other,
+    );
+    both(&RecordOwnerKey { record: id(0x5D) }, &s, &ns, &other);
     // the same refusals on both paths
     let bad = PolicyStripeKey {
         scope: StripeScope::Namespace,
@@ -1052,6 +1064,8 @@ fn directory_entry(record: u8) -> RecordDirectoryEntry {
 
 fn page_key(page: u32) -> ManifestPageKey {
     ManifestPageKey {
+        bucket: BucketId::from_bytes([0x4B; 16]).unwrap(),
+        key: okey(b"layout/object"),
         manifest: ManifestId::from_bytes([MANIFEST; 16]).unwrap(),
         page,
     }
@@ -1059,6 +1073,8 @@ fn page_key(page: u32) -> ManifestPageKey {
 
 fn dir_key(record: u8) -> RecordDirectoryKey {
     RecordDirectoryKey {
+        bucket: BucketId::from_bytes([0x4B; 16]).unwrap(),
+        key: okey(b"layout/object"),
         record: RecordId::from_bytes([record; 16]).unwrap(),
     }
 }
@@ -1990,4 +2006,62 @@ fn t10_range_reads_default_to_feature_disabled() {
         );
         t.rollback().await.unwrap();
     });
+}
+
+#[test]
+fn k2_page_and_directory_keys_sit_in_the_object_group_and_the_owner_key_is_plain() {
+    // D37 K2: ManifestPage 0x20 and RecordDirectory 0x22 move into their object's ObjectGroup 0xE7 prefix; the
+    // RecordOwner 0x2B intent stays a plain namespace key. Bytes written out by hand, then parsed by the
+    // registry-driven key validator (an independent reader of the same layout)
+    let s = scope(0x2A, ScopePurpose::ObjectIo).unwrap();
+    let mut group = vec![0x01, 0x30];
+    group.extend_from_slice(&[1; 16]);
+    group.extend_from_slice(&[0x2A; 16]);
+    let mut plain = group.clone();
+    group.push(0xE7);
+    group.extend_from_slice(&[0x30; 16]);
+    group.extend_from_slice(b"k\x00\x01");
+    let (bucket, key) = (id::<BucketId>(0x30), okey(b"k"));
+    let page = ManifestPageKey {
+        bucket,
+        key: key.clone(),
+        manifest: id(0x5C),
+        page: 7,
+    }
+    .encode(&s)
+    .unwrap();
+    let mut want = group.clone();
+    want.push(0x20);
+    want.extend_from_slice(&[0x5C; 16]);
+    want.extend_from_slice(&7u32.to_be_bytes());
+    assert_eq!(page, want);
+    assert_eq!(validate_key(&page).unwrap().1.name, "ObjectGroup");
+    assert_eq!(validate_key(&page).unwrap().0.record_family, 0x20);
+    let dir = RecordDirectoryKey {
+        bucket,
+        key: key.clone(),
+        record: id(0x5D),
+    }
+    .encode(&s)
+    .unwrap();
+    let mut want = group.clone();
+    want.push(0x22);
+    want.extend_from_slice(&[0x5D; 16]);
+    assert_eq!(dir, want);
+    assert_eq!(validate_key(&dir).unwrap().0.record_family, 0x22);
+    // the version's release row (grouped by K1) shares the prefix, so a publication's page, directory and version rows
+    // are adjacent
+    let release = VersionReleaseRowKey {
+        bucket,
+        key,
+        generation: id(0x31),
+    }
+    .encode(&s)
+    .unwrap();
+    assert!(release.starts_with(&group));
+    let owner = RecordOwnerKey { record: id(0x5D) }.encode(&s).unwrap();
+    plain.push(0x2B);
+    plain.extend_from_slice(&[0x5D; 16]);
+    assert_eq!(owner, plain);
+    assert_eq!(validate_key(&owner).unwrap().1.name, "RecordOwner");
 }

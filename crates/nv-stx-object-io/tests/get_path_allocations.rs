@@ -319,6 +319,9 @@ fn publish(
         prefix_crc: 0,
     })
     .unwrap();
+    // D37 K2: the object's pages and directory entries sit in its own group, where the GET reads them
+    let bucket = BucketId::from_bytes([3; 16]).unwrap();
+    let okey = ObjectKey::from_wire_bytes(key).unwrap();
     let mut leaves = Vec::new();
     let mut all = Vec::new();
     for i in 0..records {
@@ -361,6 +364,8 @@ fn publish(
         meta.put(
             &scope,
             &RecordDirectoryKey {
+                bucket,
+                key: okey.clone(),
                 record: RecordId::from_bytes(record).unwrap(),
             },
             &RecordDirectoryEntry {
@@ -439,14 +444,14 @@ fn publish(
     meta.put(
         &scope,
         &ManifestPageKey {
+            bucket,
+            key: okey.clone(),
             manifest: ManifestId::from_bytes(manifest).unwrap(),
             page: 0,
         },
         &ManifestPageBody::new(page).unwrap(),
     );
     let generation = InternalGenerationId::from_bytes(id(tag ^ 0x40, 0)).unwrap();
-    let bucket = BucketId::from_bytes([3; 16]).unwrap();
-    let okey = ObjectKey::from_wire_bytes(key).unwrap();
     meta.put(
         &scope,
         &ObjectVersionKey {

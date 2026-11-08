@@ -1040,6 +1040,8 @@ async fn preserve_inline_put_then_get_round_trip() {
         &md,
         &ctx,
         &ManifestPageKey {
+            bucket: put.bucket,
+            key: put.key.clone(),
             manifest: ManifestId::from_bytes([0x71; 16]).unwrap(),
             page: 0,
         },
@@ -1489,6 +1491,8 @@ async fn preserve_chunked_put_round_trip_one_gib() {
         &md,
         &ctx,
         &ManifestPageKey {
+            bucket: put.bucket,
+            key: put.key.clone(),
             manifest: manifest_id,
             page: 0,
         },
@@ -1633,11 +1637,14 @@ fn deny_crash_after_a_chunk_leaves_only_unreferenced_staging() {
         committed_event_id: None,
         gate: None,
     };
+    // D37 K2: a chunk's page and its records' directory entries sit in the PUT's object group
     let page = |md: &Mem, c: &ChunkIds| {
         read::<ManifestPageBody>(
             md,
             &ctx,
             &ManifestPageKey {
+                bucket: put.bucket,
+                key: put.key.clone(),
                 manifest: c.manifest_id,
                 page: 0,
             },
@@ -1649,6 +1656,8 @@ fn deny_crash_after_a_chunk_leaves_only_unreferenced_staging() {
             md,
             &ctx,
             &RecordDirectoryKey {
+                bucket: put.bucket,
+                key: put.key.clone(),
                 record: ready.receipts()[i].record_id,
             },
         )
@@ -2089,11 +2098,14 @@ fn staged_rows_of_a_chunked_put_that_never_published_retire_through_the_outbox_c
         committed_event_id: None,
         gate: None,
     };
+    // D37 K2: the staged chunks' directory entries sit in the PUT's object group
     let state = |md: &Mem, i: usize| {
         read::<RecordDirectoryEntry>(
             md,
             &ctx,
             &RecordDirectoryKey {
+                bucket: put.bucket,
+                key: put.key.clone(),
                 record: ready.receipts()[i].record_id,
             },
         )

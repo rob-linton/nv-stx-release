@@ -50,8 +50,8 @@ use nv_stx_kernel::resources::metering::{self, LifecycleDelta, Metering, PutFact
 use nv_stx_metadata::authority::{
     BucketRecordKey, CommitOutcome, Guard, GuardedTxn, ManifestPageKey, MarkerPut,
     MetadataAuthority, MetadataScope, ObjectHeadKey, ObjectVersionKey, ObjectVersionOrderKey,
-    OutboxPartitionHeadKey, OutboxPosition, PolicyStripeKey, RecordDirectoryKey, ScopePurpose,
-    StripeScope, TxnOptions, VersionReleaseRowKey, Versioned, commit_placed,
+    OutboxPartitionHeadKey, OutboxPosition, PolicyStripeKey, RecordDirectoryKey, RecordOwnerKey,
+    ScopePurpose, StripeScope, TxnOptions, VersionReleaseRowKey, Versioned, commit_placed,
 };
 use nv_stx_metadata::records::policy_state::{BucketRecord, BucketState, Versioning};
 use nv_stx_metadata::records::publication::{
@@ -60,8 +60,8 @@ use nv_stx_metadata::records::publication::{
     ReleaseStateCode, Representation, VersionReleaseRow,
 };
 use nv_stx_metadata::records::record_directory::{
-    ManifestPageBody, Placement, ProtectionState, RecordDirectoryEntry, RecordRepresentation,
-    ReprTag,
+    ManifestPageBody, Placement, ProtectionState, RecordDirectoryEntry, RecordOwner,
+    RecordRepresentation, ReprTag,
 };
 use nv_stx_types::context::{BucketContext, RequestContext};
 use nv_stx_types::generation::NamespaceEpoch;
@@ -236,6 +236,9 @@ pub struct PublicationSet {
     pub page: Option<ManifestPageBody>,
     /// RecordDirectory `0x22`, one per record (none for an inline version).
     pub directory: Vec<(RecordDirectoryKey, RecordDirectoryEntry)>,
+    /// D37 K2: RecordOwner `0x2B`, one per directory entry, written in the same transaction (none for an inline
+    /// version).
+    pub owners: Vec<(RecordOwnerKey, RecordOwner)>,
     /// The marker the commit writes.
     pub marker: PublicationMarker,
 }
@@ -599,6 +602,10 @@ pub(crate) struct StagedManifest {
     pub(crate) page: ManifestPageBody,
     /// RecordDirectory `0x22`, one per record.
     pub(crate) directory: Vec<(RecordDirectoryKey, RecordDirectoryEntry)>,
+    /// D37 K2: each record's RecordOwner `0x2B` intent, which every transaction that writes `directory` writes with
+    /// it, expected absent: no `0x22` entry ever commits without its `0x2B` (the segment sweep finds the entry through
+    /// it). At most [`MAX_INLINE_RECORDS`] each, as `directory` (SEAM-05 INV-IO-04).
+    pub(crate) owners: Vec<(RecordOwnerKey, RecordOwner)>,
 }
 
 /// Builds the [`StagedManifest`] of `req` (pure). The caller has run [`precheck`] on `req`.
@@ -607,6 +614,23 @@ pub(crate) struct StagedManifest {
 /// `ERR_INTERNAL`: an overflowing length, or a page or locator that cannot be encoded.
 pub(crate) fn staged_manifest(req: &PublishRequest<'_>) -> Result<StagedManifest, NvStxError> {
     leaf_manifest(req, req.manifest_id, req.receipts)
+}
+
+/// D37 K2: the RecordOwner `0x2B` intent of one record of `req`: its object, generation and staging lease, so the
+/// segment sweep, holding only the record ID, finds the record's grouped `0x22` entry.
+fn owner_row(req: &PublishRequest<'_>, r: &DurabilityReceipt) -> (RecordOwnerKey, RecordOwner) {
+    (
+        RecordOwnerKey {
+            record: r.record_id,
+        },
+        RecordOwner {
+            record_id: r.record_id.as_bytes().to_vec(),
+            bucket_id: req.put.bucket.as_bytes().to_vec(),
+            key: req.put.key.as_bytes().to_vec(),
+            generation: req.put.generation.as_bytes().to_vec(),
+            staging_lease: r.staging_lease_id.as_bytes().to_vec(),
+        },
+    )
 }
 
 /// The one root leaf page of `receipts` under `manifest_id`, covering `[0, their total length)`, and their
@@ -664,17 +688,22 @@ fn leaf_manifest(
         .iter()
         .map(|r| {
             Ok((
+                // D37 K2: the entry sits in its object's group; `precheck` held `put.bucket` to the context's
                 RecordDirectoryKey {
+                    bucket: req.put.bucket,
+                    key: req.put.key.clone(),
                     record: r.record_id,
                 },
                 directory_entry(r, req.placement_generation)?,
             ))
         })
         .collect::<Result<Vec<_>, NvStxError>>()?;
+    let owners = receipts.iter().map(|r| owner_row(req, r)).collect();
     Ok(StagedManifest {
         root: manifest_root,
         page,
         directory,
+        owners,
     })
 }
 
@@ -768,6 +797,7 @@ fn assembly_manifest(
         root,
         page,
         directory: Vec::new(),
+        owners: Vec::new(),
     })
 }
 
@@ -833,11 +863,19 @@ async fn stage_chunks<Md: MetadataAuthority>(
             .begin(scope, TxnOptions::publication(req.ctx.deadline()))
             .await?;
         let page_key = ManifestPageKey {
+            bucket,
+            key: req.put.key.clone(),
             manifest: c.ids.manifest_id,
             page: 0,
         };
         let mut wrote = txn.put_if_revision(&page_key, &c.manifest.page, None);
         for (k, v) in &c.manifest.directory {
+            if wrote.is_ok() {
+                wrote = txn.put_if_revision(k, v, None);
+            }
+        }
+        // D37 K2: the chunk's RecordOwner intents commit with its directory entries
+        for (k, v) in &c.manifest.owners {
             if wrote.is_ok() {
                 wrote = txn.put_if_revision(k, v, None);
             }
@@ -873,17 +911,18 @@ pub(crate) fn version_rows(
     let generation = f.generation.as_bytes().to_vec();
     let commit_id = f.commit_id.as_bytes().to_vec();
     // SEAM-03 INV-MD-38: B4, an inline version carries its bytes and its whole-object digest, and no manifest
-    let (manifest_root, page, directory, inline_payload) = match body {
+    let (manifest_root, page, directory, owners, inline_payload) = match body {
         VersionBody::Staged(StagedManifest {
             root,
             page,
             directory,
-        }) => (Some(root), Some(page), directory, Vec::new()),
+            owners,
+        }) => (Some(root), Some(page), directory, owners, Vec::new()),
         VersionBody::Inline(bytes) => {
             if f.payload_sha256.len() != 32 || u64::try_from(bytes.len()).ok() != Some(len) {
                 return Err(refuse(err::ERR_INTERNAL));
             }
-            (None, None, Vec::new(), bytes.to_vec())
+            (None, None, Vec::new(), Vec::new(), bytes.to_vec())
         }
     };
     let payload_inline = !inline_payload.is_empty();
@@ -979,11 +1018,14 @@ pub(crate) fn version_rows(
             ..Default::default()
         },
         page_key: ManifestPageKey {
+            bucket: bucket.bucket,
+            key: key.clone(),
             manifest: f.manifest_id,
             page: 0,
         },
         page,
         directory,
+        owners,
         marker: PublicationMarker {
             commit_id,
             outcome: MarkerOutcome::Committed as i32,
@@ -1128,6 +1170,8 @@ async fn attempt<T: GuardedTxn + Send>(
         generation: version_key.generation,
     };
     let page_key = ManifestPageKey {
+        bucket: head_key.bucket,
+        key: head_key.key.clone(),
         manifest: req.manifest_id,
         page: 0,
     };
@@ -1211,6 +1255,11 @@ async fn attempt<T: GuardedTxn + Send>(
         txn.put_if_revision(&set.page_key, page, None)?;
     }
     for (k, v) in &set.directory {
+        txn.put_if_revision(k, v, None)?;
+    }
+    // D37 K2: each entry's RecordOwner intent in the same transaction, expected absent (a present one is a reused
+    // record ID: the publication conflicts and nothing commits)
+    for (k, v) in &set.owners {
         txn.put_if_revision(k, v, None)?;
     }
     let evidence = capture(txn, req, current.as_ref(), metering).await?;

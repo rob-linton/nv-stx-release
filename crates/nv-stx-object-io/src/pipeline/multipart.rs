@@ -478,6 +478,7 @@ pub async fn commit_part<Md: MetadataAuthority>(
         root: _,
         page,
         directory,
+        owners,
     } = staged_manifest(staged)?;
     let upload_key = MultipartUploadKey {
         bucket,
@@ -488,7 +489,10 @@ pub async fn commit_part<Md: MetadataAuthority>(
         upload: req.upload_id,
         part: req.part_number,
     };
+    // D37 K2: a part's pages and directory entries sit in the upload's object group, where Complete publishes it
     let page_key = ManifestPageKey {
+        bucket,
+        key: staged.put.key.clone(),
         manifest: staged.manifest_id,
         page: 0,
     };
@@ -570,6 +574,10 @@ pub async fn commit_part<Md: MetadataAuthority>(
         // the staged manifest: fresh IDs, so every row is expected absent
         txn.put_if_revision(&page_key, &page, None)?;
         for (k, v) in &directory {
+            txn.put_if_revision(k, v, None)?;
+        }
+        // D37 K2: each entry's RecordOwner intent commits with it, expected absent
+        for (k, v) in &owners {
             txn.put_if_revision(k, v, None)?;
         }
         part_generation = generation;
@@ -885,7 +893,12 @@ async fn assemble<T: GuardedTxn>(
         let manifest =
             ManifestId::from_bytes(id).map_err(|_| integrity(ctx, "staged_manifest_id"))?;
         ids.push(id);
-        page_keys.push(ManifestPageKey { manifest, page: 0 });
+        page_keys.push(ManifestPageKey {
+            bucket: req.bucket,
+            key: req.key.clone(),
+            manifest,
+            page: 0,
+        });
     }
     // one batched read of every part's page 0, not one round trip per part
     let pages = txn.get_many::<ManifestPageBody>(&page_keys, false).await?;
@@ -1056,6 +1069,7 @@ pub async fn complete_upload<Md: MetadataAuthority>(
                 root,
                 page,
                 directory: Vec::new(),
+                owners: Vec::new(),
             }),
             head_sequence(current.as_ref())?,
         )?;
@@ -1070,6 +1084,8 @@ pub async fn complete_upload<Md: MetadataAuthority>(
         for (number, bytes) in children {
             let body = ManifestPageBody::new(bytes).map_err(|_| refuse(err::ERR_INTERNAL))?;
             let key = ManifestPageKey {
+                bucket: req.bucket,
+                key: req.key.clone(),
                 manifest: req.manifest_id,
                 page: number,
             };

@@ -366,9 +366,13 @@ pub(crate) async fn build(
         }
     };
     // D37 key layout K-1: never serve a store of another metadata layout (no converter, no legacy reader); an empty
-    // store records layout 2 here
+    // store records the served layout here (3 since D37 K2; a K1 store's 2 is refused)
     match tokio::time::timeout(PD_CONNECT_TIMEOUT, store.check_metadata_layout()).await {
-        Ok(Ok(g)) => tracing::info!(?g, "storage: metadata layout 2"),
+        Ok(Ok(g)) => tracing::info!(
+            ?g,
+            "storage: metadata layout {}",
+            nv_stx_metadata::records::deployment_gc::METADATA_LAYOUT_GROUPED
+        ),
         Ok(Err(r)) => return Err(HostRefused::Internal(r.to_string())),
         Err(_) => {
             return Err(HostRefused::Internal(format!(

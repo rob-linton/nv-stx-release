@@ -148,8 +148,10 @@ impl<S: PolicySnapshot> ReadSnapshot for ScopedSnapshot<S> {
         // SEAM-03 INV-MD-05: every value passes the §3.5 owner check against its key before any field is used
         let v = decode_record::<R>(&key, &bytes)?;
         // SEAM-03 INV-MD-38: R9, a body that names its own key is read only under that key
-        if let Some(own) = v.record.self_key()?
-            && own.encode(&self.scope)? != key
+        if !v.record.owns_key(&key)?
+            || v.record
+                .self_key()?
+                .is_some_and(|own| own.encode(&self.scope).ok().as_deref() != Some(key.as_slice()))
         {
             return Err(NvStxError::builder(md::MD_VALUE_MALFORMED).build());
         }
