@@ -31,6 +31,10 @@ pub enum DomainError {
         /// The rejected code.
         code: u16,
     },
+    /// A representation is missing: a decoded representation code is 0x0000, invalid in every family (SEAM-02
+    /// §3.11), or a persisted record has no representation field (§3.10). Never read as `none` [ARCH] (MVP §4 L339).
+    /// SEAM-20 §3.6 `DM_REPRESENTATION_UNKNOWN` (SEAM-02 §6 maps both representation variants to it).
+    MissingRepresentation,
     /// A record carries no ownership stamp (SEAM-02 §3.1, INV-DM-18); SEAM-20 §3.6 `DM_OWNERSHIP`.
     OwnershipMissing,
     /// A record's ownership stamp names another namespace (INV-DM-18); SEAM-20 §3.6 `DM_OWNERSHIP`, concealed.
@@ -68,6 +72,7 @@ impl fmt::Display for DomainError {
             Self::UnknownRepresentation { code } => {
                 write!(f, "unknown representation code {code:#06x}")
             }
+            Self::MissingRepresentation => f.write_str("the representation is missing"),
             // SEAM-02 INV-DM-18: the three ownership failures render without naming the other scope.
             Self::OwnershipMissing | Self::OwnershipMismatch | Self::ScopeMismatch => {
                 f.write_str("the ownership check failed")
@@ -95,7 +100,9 @@ impl DomainError {
             Self::InvalidId => dm::DM_INVALID_ID,
             Self::NonCanonicalText => dm::DM_NON_CANONICAL_TEXT,
             Self::InvalidName { .. } => dm::DM_INVALID_NAME,
-            Self::UnknownRepresentation { .. } => dm::DM_REPRESENTATION_UNKNOWN,
+            Self::UnknownRepresentation { .. } | Self::MissingRepresentation => {
+                dm::DM_REPRESENTATION_UNKNOWN
+            }
             // SEAM-02 INV-DM-18: every ownership failure is the one concealed code, so the cause is not disclosed.
             Self::OwnershipMissing | Self::OwnershipMismatch | Self::ScopeMismatch => {
                 dm::DM_OWNERSHIP
@@ -220,6 +227,10 @@ mod tests {
             ),
             (
                 DomainError::UnknownRepresentation { code: 9 },
+                "DM_REPRESENTATION_UNKNOWN",
+            ),
+            (
+                DomainError::MissingRepresentation,
                 "DM_REPRESENTATION_UNKNOWN",
             ),
             (DomainError::OwnershipMissing, "DM_OWNERSHIP"),
