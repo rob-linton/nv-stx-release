@@ -4,7 +4,8 @@
 //!
 //! - The record holds the validated document (digests in their canonical `sha256:<64 hex>` text), the revision and
 //!   the device's `binding_generation` at write time (R4). A record of an earlier binding generation reads as empty
-//!   items while its revision carries on, so a node's revisions only ever grow.
+//!   items, at its revision plus the generations since (`api::desired::effective_revision`), so a node's revisions
+//!   only ever grow and a rebind moves the etag.
 //! - Intent only: nothing here is a queued command (INV-CON-16); delivery and receipts are M1.
 
 use serde::{Deserialize, Serialize};

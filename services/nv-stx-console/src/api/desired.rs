@@ -137,8 +137,10 @@ fn etag(revision: u64) -> String {
 
 /// The revision `node_id`'s desired state has at binding generation `binding_generation`: the record's own when it
 /// was written for that generation, else the record's plus the number of generations the binding moved since (#1434
-/// review MED). Binding generations only grow, so the revision only grows, and a rebind always moves the etag: a PUT
-/// prepared against the old binding's items is 412, never written onto the new binding. 0 when there is no record.
+/// review MED). Binding generations only grow, so the revision only grows, and once a record exists a rebind always
+/// moves the etag: a PUT prepared against the old binding's items is 412, never written onto the new binding. With no
+/// record the answer is 0 at every generation (R1's first PUT is `"r0"`); both bindings then show the same empty items,
+/// so nothing a client saw is overwritten (owner ruling on the slice review's MED: an accepted residual).
 fn effective_revision(binding_generation: u64, s: Option<&DesiredState>) -> u64 {
     s.map_or(0, |s| {
         s.revision
