@@ -48,8 +48,9 @@ use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 use tokio_rustls::TlsAcceptor;
 
-use crate::store::{Accounts, CONSOLE_ADMIN_ROLE, ConsoleStore};
+use crate::store::{Accounts, ConsoleStore};
 
+pub(crate) mod actions;
 pub(crate) mod channel;
 pub(crate) mod dev;
 pub(crate) mod enroll;
@@ -497,6 +498,16 @@ async fn route<S: AsyncRead + Unpin>(
         Ok(b) => b,
         Err(a) => return a,
     };
+    // WP-D1-01 T3: the one action gate. The route's SEAM-23 §11 action against the administrator's role as stored
+    // now (a role change applies to the next request); refused with AUZ_DENIED before any handler runs
+    let need = actions::required(&head.method, &head.target);
+    if need != actions::Required::OwnAccount {
+        match console.store.admin_role(session.principal_id) {
+            Ok(Some(role)) if actions::holds(role, need) => {}
+            Ok(_) => return Answer::Problem(auz::AUZ_DENIED, None),
+            Err(_) => return Answer::Problem(auz::AUZ_DEPENDENCY_UNAVAILABLE, None),
+        }
+    }
     let device = head
         .target
         .strip_prefix(enroll::REGISTERED_DEVICES_PATH)
@@ -547,8 +558,7 @@ async fn route<S: AsyncRead + Unpin>(
         .filter(|r| !r.is_empty());
     match (head.method.as_str(), head.target.as_str()) {
         ("GET", ME_PATH) => me(&session, console),
-        // A console session (the SEAM-23 §3.4.3 and §3.15.1 routes); every slice-2 administrator holds
-        // console:devices.approve
+        // A console session (the SEAM-23 §3.4.3 and §3.15.1 routes), past the action gate above
         // the collection: `?user_code=…` or `?state=pending`; no query is a malformed list request
         ("GET", _)
             if authorization
@@ -766,6 +776,9 @@ fn me(v: &VerifiedSession, console: &Console) -> Answer {
     let Ok(Some((login, _))) = console.store.active_admin(v.principal_id) else {
         return unavailable();
     };
+    let Ok(Some(role)) = console.store.admin_role(v.principal_id) else {
+        return unavailable();
+    };
     let Some(session) = console.session_view(
         v.session_id,
         &v.principal_id,
@@ -782,7 +795,7 @@ fn me(v: &VerifiedSession, console: &Console) -> Answer {
         principal_id: v.principal_id.to_text(),
         login: login.as_str().to_owned(),
         audience: v.audience.text(),
-        roles: vec![CONSOLE_ADMIN_ROLE.to_owned()],
+        roles: vec![role.name().to_owned()],
         session,
     };
     serde_json::to_vec(&body).map_or_else(|_| unavailable(), |b| Answer::Json(200, b))

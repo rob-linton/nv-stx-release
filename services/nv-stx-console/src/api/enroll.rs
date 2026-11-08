@@ -7,7 +7,7 @@
 //!   the user code and the `device_code`, whose SHA-256 is all it keeps.
 //! - `GET /v1/system/device-authorizations?user_code=…`, `GET …/{dz}` (console session): the administrator's view, never
 //!   the `device_code`.
-//! - `POST …/{dz}/approve` (console session; `console:devices.approve`, which every slice-2 administrator holds):
+//! - `POST …/{dz}/approve` (console session; `console:devices.approve`, which `console.admin` holds, T3):
 //!   `expected_fingerprint` must match (three mismatches expire it); `delegated_actions` ⊆ `requested_actions`.
 //! - `POST …/{dz}/deny` (the same console session; WP-D0-09 slice 3, PR 3a): `{reason}`, `Pending` → `Denied`
 //!   (terminal); a denied authorization's redeem is 403 `CON_AUTHORIZATION_DENIED`.

@@ -1,0 +1,406 @@
+//! The console's action gate (WP-D1-01 T3): which action each console route requires (SEAM-23 §11, the route
+//! table's `ActionId` column) and whether that action is a read, and whether an administrator's role holds it. One
+//! table, [`ROUTE_ACTIONS`], and one check in the router before any handler runs; the role is read from the store at
+//! every request, so a role change applies to the next request, not at session expiry (nv-stx7's SEAM-14 and
+//! nv-stx3's SEAM-23 conditions, 8 November 2026).
+//!
+//! - `console.admin` holds every route.
+//! - `console.read-only` holds the rows marked `read` only. Read is the row's, never the HTTP method's: a `GET` that
+//!   could confirm a live `user_code` (`?user_code=`), or that can return captured bytes (an artifact, a bundle), is
+//!   not a read.
+//! - An unknown role code holds no row.
+//! - `/v1/me` and `/v1/auth/…` are the caller's own account: any administrator.
+//! - A route the table does not list needs `console.admin` (deny by default).
+
+use crate::store::ConsoleRole;
+
+/// What a route requires.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Required {
+    /// The caller's own session and account.
+    OwnAccount,
+    /// A row of [`ROUTE_ACTIONS`].
+    Action {
+        /// The SEAM-23 §11 action (`console:…`, or `dev.session` for `/dev/v1`).
+        action: &'static str,
+        /// Whether `console.read-only` holds it.
+        read: bool,
+    },
+    /// A route the table does not list.
+    Unlisted,
+}
+
+/// One served console route and what it requires.
+#[derive(Debug)]
+pub(crate) struct RouteAction {
+    /// The method (`*` = any).
+    pub(crate) method: &'static str,
+    /// The path; `*` is one non-empty segment.
+    pub(crate) path: &'static str,
+    /// `Some(q)`: the row matches only the exact query `q`; `None`: any query, or none.
+    pub(crate) query: Option<&'static str>,
+    /// The SEAM-23 §11 action.
+    pub(crate) action: &'static str,
+    /// Whether `console.read-only` holds it.
+    pub(crate) read: bool,
+}
+
+const fn row(
+    method: &'static str,
+    path: &'static str,
+    action: &'static str,
+    read: bool,
+) -> RouteAction {
+    RouteAction {
+        method,
+        path,
+        query: None,
+        action,
+        read,
+    }
+}
+
+const DEVICES_READ: &str = "console:devices.read";
+const DEVICES_APPROVE: &str = "console:devices.approve";
+const DEVICES_ADMIN: &str = "console:devices.admin";
+const DEV_SESSION: &str = "dev.session";
+
+/// Every console route this build serves behind a session, in SEAM-23 §11's order; the first matching row decides.
+pub(crate) const ROUTE_ACTIONS: &[RouteAction] = &[
+    // the pending list is a read; any other query (a `user_code` lookup confirms a live code) is approve-level
+    RouteAction {
+        method: "GET",
+        path: "/v1/system/device-authorizations",
+        query: Some("state=pending"),
+        action: DEVICES_READ,
+        read: true,
+    },
+    row(
+        "GET",
+        "/v1/system/device-authorizations",
+        DEVICES_APPROVE,
+        false,
+    ),
+    row(
+        "GET",
+        "/v1/system/device-authorizations/*",
+        DEVICES_APPROVE,
+        false,
+    ),
+    row(
+        "POST",
+        "/v1/system/device-authorizations/*/approve",
+        DEVICES_APPROVE,
+        false,
+    ),
+    row(
+        "POST",
+        "/v1/system/device-authorizations/*/deny",
+        DEVICES_APPROVE,
+        false,
+    ),
+    row("*", "/v1/system/enrollment-grants", DEVICES_APPROVE, false),
+    row(
+        "GET",
+        "/v1/system/enrollment-grants/*",
+        DEVICES_APPROVE,
+        false,
+    ),
+    row(
+        "POST",
+        "/v1/system/enrollment-grants/*/revoke",
+        DEVICES_APPROVE,
+        false,
+    ),
+    row("GET", "/v1/system/registered-devices", DEVICES_READ, true),
+    row("*", "/v1/system/registered-devices/*", DEVICES_ADMIN, false),
+    row(
+        "*",
+        "/v1/system/registered-devices/*/desired-state",
+        DEVICES_ADMIN,
+        false,
+    ),
+    row(
+        "POST",
+        "/v1/system/registered-devices/*/credentials/revoke",
+        DEVICES_ADMIN,
+        false,
+    ),
+    // /dev/v1 (§11 `dev.session`): the listings are reads; items, bundles and anything that writes are not
+    row("GET", "/dev/v1/sessions", DEV_SESSION, true),
+    row("POST", "/dev/v1/sessions", DEV_SESSION, false),
+    row("GET", "/dev/v1/sessions/*", DEV_SESSION, false),
+    row("GET", "/dev/v1/sessions/*/os-actions", DEV_SESSION, true),
+    row("POST", "/dev/v1/sessions/*/os-actions", DEV_SESSION, false),
+    row("GET", "/dev/v1/sessions/*/builds", DEV_SESSION, true),
+    row("POST", "/dev/v1/sessions/*/builds", DEV_SESSION, false),
+    row("GET", "/dev/v1/sessions/*/builds/*", DEV_SESSION, false),
+    row(
+        "POST",
+        "/dev/v1/sessions/*/builds/*/cancel",
+        DEV_SESSION,
+        false,
+    ),
+    row("GET", "/dev/v1/sessions/*/artifacts", DEV_SESSION, true),
+    row("POST", "/dev/v1/sessions/*/artifacts", DEV_SESSION, false),
+    row("GET", "/dev/v1/sessions/*/artifacts/*", DEV_SESSION, false),
+    row("*", "/dev/v1/sessions/*/bundles", DEV_SESSION, false),
+    row("GET", "/dev/v1/sessions/*/bundles/*", DEV_SESSION, false),
+    row(
+        "*",
+        "/dev/v1/sessions/*/core-bootstraps",
+        DEV_SESSION,
+        false,
+    ),
+    row(
+        "GET",
+        "/dev/v1/sessions/*/core-bootstraps/*",
+        DEV_SESSION,
+        false,
+    ),
+];
+
+/// Whether `path` matches `pattern` segment by segment (`*` = one non-empty segment).
+fn matches(pattern: &str, path: &str) -> bool {
+    let (mut p, mut t) = (pattern.split('/'), path.split('/'));
+    loop {
+        match (p.next(), t.next()) {
+            (None, None) => return true,
+            (Some("*"), Some(seg)) if !seg.is_empty() => {}
+            (Some(a), Some(b)) if a == b => {}
+            _ => return false,
+        }
+    }
+}
+
+/// What the route `method` `target` requires.
+pub(crate) fn required(method: &str, target: &str) -> Required {
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    if path == "/v1/me" || path.starts_with("/v1/me/") || path.starts_with("/v1/auth/") {
+        return Required::OwnAccount;
+    }
+    ROUTE_ACTIONS
+        .iter()
+        .find(|r| {
+            (r.method == "*" || r.method == method)
+                && matches(r.path, path)
+                && r.query.is_none_or(|q| q == query)
+        })
+        .map_or(Required::Unlisted, |r| Required::Action {
+            action: r.action,
+            read: r.read,
+        })
+}
+
+/// Whether `role` holds what `need` requires.
+pub(crate) fn holds(role: ConsoleRole, need: Required) -> bool {
+    match (role, need) {
+        (_, Required::OwnAccount) | (ConsoleRole::Admin, _) => true,
+        (ConsoleRole::ReadOnly, Required::Action { read, .. }) => read,
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One request per route the router serves behind a session (api.rs `route`), with what §11 makes it.
+    const SERVED: &[(&str, &str, &str, bool)] = &[
+        (
+            "GET",
+            "/v1/system/device-authorizations?state=pending",
+            DEVICES_READ,
+            true,
+        ),
+        (
+            "GET",
+            "/v1/system/device-authorizations?user_code=ABCD-EFGH",
+            DEVICES_APPROVE,
+            false,
+        ),
+        (
+            "GET",
+            "/v1/system/device-authorizations?state=pending&user_code=A",
+            DEVICES_APPROVE,
+            false,
+        ),
+        (
+            "GET",
+            "/v1/system/device-authorizations/dz_x",
+            DEVICES_APPROVE,
+            false,
+        ),
+        (
+            "POST",
+            "/v1/system/device-authorizations/dz_x/approve",
+            DEVICES_APPROVE,
+            false,
+        ),
+        (
+            "POST",
+            "/v1/system/device-authorizations/dz_x/deny",
+            DEVICES_APPROVE,
+            false,
+        ),
+        (
+            "POST",
+            "/v1/system/enrollment-grants",
+            DEVICES_APPROVE,
+            false,
+        ),
+        (
+            "GET",
+            "/v1/system/enrollment-grants",
+            DEVICES_APPROVE,
+            false,
+        ),
+        (
+            "GET",
+            "/v1/system/enrollment-grants/eg_x",
+            DEVICES_APPROVE,
+            false,
+        ),
+        (
+            "POST",
+            "/v1/system/enrollment-grants/eg_x/revoke",
+            DEVICES_APPROVE,
+            false,
+        ),
+        ("GET", "/v1/system/registered-devices", DEVICES_READ, true),
+        (
+            "GET",
+            "/v1/system/registered-devices?group=a",
+            DEVICES_READ,
+            true,
+        ),
+        (
+            "GET",
+            "/v1/system/registered-devices/nd_x",
+            DEVICES_ADMIN,
+            false,
+        ),
+        (
+            "PATCH",
+            "/v1/system/registered-devices/nd_x",
+            DEVICES_ADMIN,
+            false,
+        ),
+        (
+            "DELETE",
+            "/v1/system/registered-devices/nd_x",
+            DEVICES_ADMIN,
+            false,
+        ),
+        (
+            "POST",
+            "/v1/system/registered-devices/nd_x/credentials/revoke",
+            DEVICES_ADMIN,
+            false,
+        ),
+        ("GET", "/dev/v1/sessions", DEV_SESSION, true),
+        ("POST", "/dev/v1/sessions", DEV_SESSION, false),
+        ("GET", "/dev/v1/sessions/ds_x", DEV_SESSION, false),
+        ("GET", "/dev/v1/sessions/ds_x/os-actions", DEV_SESSION, true),
+        (
+            "POST",
+            "/dev/v1/sessions/ds_x/os-actions",
+            DEV_SESSION,
+            false,
+        ),
+        ("GET", "/dev/v1/sessions/ds_x/builds", DEV_SESSION, true),
+        ("POST", "/dev/v1/sessions/ds_x/builds", DEV_SESSION, false),
+        ("GET", "/dev/v1/sessions/ds_x/builds/1", DEV_SESSION, false),
+        (
+            "POST",
+            "/dev/v1/sessions/ds_x/builds/1/cancel",
+            DEV_SESSION,
+            false,
+        ),
+        ("GET", "/dev/v1/sessions/ds_x/artifacts", DEV_SESSION, true),
+        (
+            "POST",
+            "/dev/v1/sessions/ds_x/artifacts",
+            DEV_SESSION,
+            false,
+        ),
+        (
+            "GET",
+            "/dev/v1/sessions/ds_x/artifacts/sha256:00",
+            DEV_SESSION,
+            false,
+        ),
+        ("POST", "/dev/v1/sessions/ds_x/bundles", DEV_SESSION, false),
+        ("GET", "/dev/v1/sessions/ds_x/bundles", DEV_SESSION, false),
+        ("GET", "/dev/v1/sessions/ds_x/bundles/1", DEV_SESSION, false),
+        (
+            "POST",
+            "/dev/v1/sessions/ds_x/core-bootstraps",
+            DEV_SESSION,
+            false,
+        ),
+        (
+            "GET",
+            "/dev/v1/sessions/ds_x/core-bootstraps",
+            DEV_SESSION,
+            false,
+        ),
+        (
+            "GET",
+            "/dev/v1/sessions/ds_x/core-bootstraps/1",
+            DEV_SESSION,
+            false,
+        ),
+    ];
+
+    #[test]
+    fn every_served_route_has_its_row_and_an_unlisted_route_is_denied() {
+        for &(method, target, action, read) in SERVED {
+            assert_eq!(
+                required(method, target),
+                Required::Action { action, read },
+                "{method} {target}"
+            );
+        }
+        assert_eq!(required("GET", "/v1/me"), Required::OwnAccount);
+        assert_eq!(
+            required("DELETE", "/v1/auth/sessions/current"),
+            Required::OwnAccount
+        );
+        // deny by default: an empty ID segment, an unknown path, a method no row names
+        for (method, target) in [
+            ("GET", "/v1/system/registered-devices/"),
+            ("GET", "/v1/system/unknown"),
+            ("POST", "/v1/system/registered-devices"),
+            ("PUT", "/dev/v1/sessions"),
+            ("GET", "/dev/v1/sessions/ds_x/cards/nd_x/state"),
+        ] {
+            let need = required(method, target);
+            assert_eq!(need, Required::Unlisted, "{method} {target}");
+            assert!(!holds(ConsoleRole::ReadOnly, need));
+        }
+    }
+
+    #[test]
+    fn each_role_holds_what_its_preset_names() {
+        use ConsoleRole::{Admin, ReadOnly, Unknown};
+        let read = Required::Action {
+            action: DEVICES_READ,
+            read: true,
+        };
+        let write = Required::Action {
+            action: DEVICES_ADMIN,
+            read: false,
+        };
+        for need in [Required::OwnAccount, read, write, Required::Unlisted] {
+            assert!(holds(Admin, need), "{need:?}");
+        }
+        assert!(holds(ReadOnly, Required::OwnAccount));
+        assert!(holds(ReadOnly, read));
+        assert!(!holds(ReadOnly, write));
+        assert!(!holds(ReadOnly, Required::Unlisted));
+        assert!(holds(Unknown(9), Required::OwnAccount));
+        assert!(!holds(Unknown(9), read));
+        assert!(!holds(Unknown(0), write));
+    }
+}

@@ -98,8 +98,53 @@ pub(crate) fn role_name(role: u8) -> &'static str {
         "production"
     }
 }
-/// The one role a console administrator holds in slice 1.
+/// The `console.admin` preset's name (SEAM-23 §11): every console action.
 pub(crate) const CONSOLE_ADMIN_ROLE: &str = "console.admin";
+/// The `console.read-only` preset's name (SEAM-23 §11): the `console:*.read` actions only.
+pub(crate) const CONSOLE_READ_ONLY_ROLE: &str = "console.read-only";
+
+/// A console administrator's role (WP-D1-01 T3; SEAM-23 §11 presets; nv-stx7's SEAM-14 conditions, 8 November 2026).
+/// Stored as one code byte at the end of the `0xC002` record: every record written carries it; only a legacy record
+/// without it is [`ConsoleRole::Admin`], and a code this build does not know is [`ConsoleRole::Unknown`], which holds
+/// no console action (fail closed), never `console.admin`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ConsoleRole {
+    /// `console.admin` (code 1).
+    Admin,
+    /// `console.read-only` (code 2).
+    ReadOnly,
+    /// Any other code, kept as read so a rewrite never changes it.
+    Unknown(u8),
+}
+
+impl ConsoleRole {
+    /// The stored code.
+    pub(crate) const fn code(self) -> u8 {
+        match self {
+            ConsoleRole::Admin => 1,
+            ConsoleRole::ReadOnly => 2,
+            ConsoleRole::Unknown(c) => c,
+        }
+    }
+
+    /// The role of stored code `c`.
+    pub(crate) const fn from_code(c: u8) -> Self {
+        match c {
+            1 => ConsoleRole::Admin,
+            2 => ConsoleRole::ReadOnly,
+            c => ConsoleRole::Unknown(c),
+        }
+    }
+
+    /// The preset name `GET /v1/me` reports (`unknown` for an unknown code).
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            ConsoleRole::Admin => CONSOLE_ADMIN_ROLE,
+            ConsoleRole::ReadOnly => CONSOLE_READ_ONLY_ROLE,
+            ConsoleRole::Unknown(_) => "unknown",
+        }
+    }
+}
 
 /// The console's identity record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -129,6 +174,8 @@ pub(crate) struct Admin {
     pub(crate) must_change: bool,
     /// Active, disabled or revoked.
     pub(crate) state: CredentialState,
+    /// Its console role.
+    pub(crate) role: ConsoleRole,
 }
 
 /// Why the store could not be opened, created or written.
@@ -209,7 +256,7 @@ fn encode_admin(a: &Admin) -> Result<Vec<u8>, ConsoleStoreError> {
     let verifier = a.verifier.as_str().as_bytes();
     let login_len = u8::try_from(login.len()).map_err(|_| ConsoleStoreError::Encode)?;
     let verifier_len = u16::try_from(verifier.len()).map_err(|_| ConsoleStoreError::Encode)?;
-    let mut p = Vec::with_capacity(46 + login.len() + verifier.len());
+    let mut p = Vec::with_capacity(47 + login.len() + verifier.len());
     p.extend_from_slice(a.principal_id.as_bytes());
     p.extend_from_slice(a.credential_id.as_bytes());
     p.extend_from_slice(&a.generation.get().to_be_bytes());
@@ -219,6 +266,8 @@ fn encode_admin(a: &Admin) -> Result<Vec<u8>, ConsoleStoreError> {
     p.extend_from_slice(login);
     p.extend_from_slice(&verifier_len.to_be_bytes());
     p.extend_from_slice(verifier);
+    // WP-D1-01 T3: the role, always written (nv-stx7's condition 1)
+    p.push(a.role.code());
     Ok(p)
 }
 
@@ -271,7 +320,13 @@ fn decode_admin(p: &[u8]) -> Option<Admin> {
     let login = LoginName::new(std::str::from_utf8(c.take(login_len)?).ok()?).ok()?;
     let verifier_len = usize::from(u16::from_be_bytes(c.take(2)?.try_into().ok()?));
     let verifier = std::str::from_utf8(c.take(verifier_len)?).ok()?.to_owned();
-    c.0.is_empty().then(|| Admin {
+    // a record written before WP-D1-01 T3 has no role byte: console.admin, so no administrator loses access
+    let role = match c.0 {
+        [] => ConsoleRole::Admin,
+        [code] => ConsoleRole::from_code(*code),
+        _ => return None,
+    };
+    Some(Admin {
         principal_id,
         login,
         credential_id,
@@ -279,6 +334,7 @@ fn decode_admin(p: &[u8]) -> Option<Admin> {
         generation,
         must_change,
         state,
+        role,
     })
 }
 
@@ -526,6 +582,46 @@ impl ConsoleStore {
             .iter()
             .find(|a| a.principal_id == principal && a.state == CredentialState::Active)
             .map(|a| (a.login.clone(), a.generation)))
+    }
+
+    /// The active administrator `principal`'s current role (`None`: no such administrator), read at every request so a
+    /// role change applies to the next one.
+    ///
+    /// # Errors
+    /// [`StoreError::Unavailable`] if the store's lock is poisoned.
+    pub(crate) fn admin_role(
+        &self,
+        principal: PrincipalId,
+    ) -> Result<Option<ConsoleRole>, StoreError> {
+        let s = self.state.lock().map_err(|_| StoreError::Unavailable)?;
+        Ok(s.admins
+            .iter()
+            .find(|a| a.principal_id == principal && a.state == CredentialState::Active)
+            .map(|a| a.role))
+    }
+
+    /// Sets the administrator `principal`'s role durably, its generation unchanged (tests: no role-change route exists
+    /// yet, so a test changes it here and the same session's next request sees it).
+    #[cfg(test)]
+    pub(crate) fn set_role(
+        &self,
+        principal: PrincipalId,
+        role: ConsoleRole,
+    ) -> Result<(), StoreError> {
+        let mut s = self.state.lock().map_err(|_| StoreError::Unavailable)?;
+        let current = s
+            .admins
+            .iter()
+            .find(|a| a.principal_id == principal)
+            .cloned()
+            .ok_or(StoreError::Unavailable)?;
+        let updated = Admin { role, ..current };
+        let payload = encode_admin(&updated).map_err(|_| StoreError::Unavailable)?;
+        let seq = s.next_seq;
+        append(&mut s.file, seq, REC_ADMIN, payload).map_err(|_| StoreError::OutcomeUnknown)?;
+        s.next_seq = seq.saturating_add(1);
+        apply_admin(&mut s.admins, updated);
+        Ok(())
     }
 
     /// Whether the active administrator `principal` must change its password first (`None`: no such administrator).

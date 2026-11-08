@@ -57,7 +57,7 @@ use nv_stx_types::id::{ConsoleId, CredentialId, PrincipalId, RealmId};
 use rustls::pki_types::CertificateDer;
 use rustls::sign::CertifiedKey;
 
-use crate::store::{Admin, ConsoleStore, ConsoleStoreError, Identity, ROLE_PDK};
+use crate::store::{Admin, ConsoleRole, ConsoleStore, ConsoleStoreError, Identity, ROLE_PDK};
 
 const EX_USAGE: u8 = 64;
 const EX_DATAERR: u8 = 65;
@@ -236,6 +236,7 @@ pub(crate) fn init(
             generation: CredentialGeneration::FIRST,
             must_change: false,
             state: CredentialState::Active,
+            role: ConsoleRole::Admin,
         },
     )
     .map_err(|e| store_failure(&e))?;
