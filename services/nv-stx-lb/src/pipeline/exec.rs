@@ -1246,12 +1246,8 @@ impl ExecClient {
                         };
                         // the shape rules event_of runs, on the event with its window left empty: the window's
                         // length against `len` is check_window_bytes'
-                        exec::validate_event(&e, PLAN_WINDOW).map_err(|_| {
-                            fail(
-                                err::ERR_MALFORMED_MESSAGE,
-                                "a StreamEvent outside its shape",
-                            )
-                        })?;
+                        exec::validate_event(&e, PLAN_WINDOW)
+                            .map_err(|why| shape_fail(&e, &why, PLAN_WINDOW))?;
                         let Some(px::stream_event::Event::WindowPosted(w)) = e.event else {
                             return Err(internal("a borrowed window that is not a WindowPosted"));
                         };
@@ -2065,21 +2061,48 @@ fn event(e: px::stream_event::Event) -> px::StreamEvent {
 
 /// The `StreamEvent` an EVENT carries, checked by SEAM-08's structural rules.
 fn event_of(body: &[u8]) -> Result<px::stream_event::Event, ExecFail> {
+    event_in(body, PLAN_WINDOW)
+}
+
+/// [`event_of`] for a stream whose plan has `window` (a GET's: [`plan_window`]).
+fn event_in(body: &[u8], window: u32) -> Result<px::stream_event::Event, ExecFail> {
     let e = px::StreamEvent::decode(body).map_err(|_| {
         fail(
             err::ERR_MALFORMED_MESSAGE,
             "an EVENT that is not a StreamEvent",
         )
     })?;
-    exec::validate_event(&e, PLAN_WINDOW).map_err(|_| {
-        fail(
-            err::ERR_MALFORMED_MESSAGE,
-            "a StreamEvent outside its shape",
-        )
-    })?;
+    exec::validate_event(&e, window).map_err(|why| shape_fail(&e, &why, window))?;
     e.event
         .ok_or_else(|| fail(err::ERR_MALFORMED_MESSAGE, "an empty StreamEvent"))
 }
+
+/// The refusal of an event outside its shape, logged with the rule and the event's shape (never its bytes): the first
+/// [`SHAPE_LOGS`] of this process, so a peer that keeps breaking it cannot flood the log.
+fn shape_fail(e: &px::StreamEvent, why: &exec::ExecError, window: u32) -> ExecFail {
+    static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < SHAPE_LOGS {
+        use px::stream_event::Event;
+        let (kind, len, bytes, offset) = match &e.event {
+            Some(Event::WindowPosted(w)) => {
+                ("WindowPosted", w.len, w.window.len(), w.logical_offset)
+            }
+            Some(Event::WindowGrant(g)) => ("WindowGrant", 0, g.grants.len(), 0),
+            Some(Event::CompleteParts(c)) => ("CompleteParts", 0, c.parts.len(), 0),
+            Some(_) => ("other", 0, 0, 0),
+            None => ("none", 0, 0, 0),
+        };
+        tracing::warn!(err = ?why, kind, len, bytes, offset, window,
+            "lb: a StreamEvent outside its shape is refused");
+    }
+    fail(
+        err::ERR_MALFORMED_MESSAGE,
+        "a StreamEvent outside its shape",
+    )
+}
+
+/// How many [`shape_fail`] refusals one lb process logs.
+const SHAPE_LOGS: u32 = 64;
 
 /// (operator q44 R-E, the size band) Whether a GET's windows still come in its relay slots once storage's `Accepted`
 /// arrived: a relay plan stays relayed unless storage announces it serves the GET inline (`served_inline`, its length
