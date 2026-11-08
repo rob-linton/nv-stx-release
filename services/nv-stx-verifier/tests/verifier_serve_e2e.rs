@@ -207,9 +207,14 @@ fn bundle(card: &Card, challenge: &Message) -> Message {
     let w = decode_challenge(&c.challenge).unwrap();
     assert_eq!(w.node_id, card.node_bytes());
     assert_eq!(w.format, EvidenceFormat::DevelopmentNone);
+    bundle_for(card, w.challenge_id)
+}
+
+/// The card's well-formed `DevelopmentNone` bundle naming `challenge_id` (issued or not).
+fn bundle_for(card: &Card, challenge_id: [u8; 16]) -> Message {
     let m = BundleManifest {
         evidence_id: [0x5A; 16],
-        challenge_id: w.challenge_id,
+        challenge_id,
         node_id: card.node_bytes(),
         format: EvidenceFormat::DevelopmentNone,
         format_version: 1,
@@ -341,5 +346,105 @@ fn verifier_serve_admits_an_associated_card_and_refuses_the_rest() {
             Ok(mut x) => call(&mut x, 1, &open(stranger.node_bytes())).await.is_err(),
         };
         assert!(refused, "an unassociated MK must not be served");
+    });
+}
+
+/// `nv-stx-verifier serve` for `host`'s node with `time_source`; the run file at `run_file`.
+fn spawn_serve(
+    base: &Path,
+    host: &Card,
+    assoc: &Path,
+    run_file: &Path,
+    time_source: &str,
+) -> Server {
+    Server(
+        Command::new(env!("CARGO_BIN_EXE_nv-stx-verifier"))
+            .arg("serve")
+            .arg("--dir")
+            .arg(base.join("dev-root"))
+            .arg("--node")
+            .arg(host.node.to_text())
+            .arg("--listen")
+            .arg("127.0.0.1:0")
+            .arg("--associations")
+            .arg(assoc)
+            .arg("--run-file")
+            .arg(run_file)
+            .arg("--time-source")
+            .arg(time_source)
+            .stdin(Stdio::null())
+            .spawn()
+            .unwrap(),
+    )
+}
+
+/// The value of `key` in a run file, if present.
+fn run_key(path: &Path, key: &str) -> Option<String> {
+    fs::read_to_string(path)
+        .unwrap()
+        .lines()
+        .find_map(|l| l.strip_prefix(&format!("{key}=")).map(str::to_owned))
+}
+
+/// SEAM-13 CT-ID-37 (the verifier half): with no admitted time source, verifier.api issues no challenge and no
+/// decision (`ID_TIME_UNTRUSTED` on both calls) and reports not ready; the same run with the host source admitted
+/// (the dev-domain default, §3.15a) still issues both.
+#[test]
+fn verifier_serve_without_admitted_time_refuses_and_is_not_ready() {
+    let base = std::env::temp_dir().join(format!("nvstx-verifier-time-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base).unwrap();
+    let _tmp = Tmp(base.clone());
+
+    let root = DevRoot::create(&base.join("dev-root"), IssueTime(now_s())).unwrap();
+    let card = Card::new(&base.join("card"), [0x22; 16]);
+    let host = Card::new(&base.join("host"), [0x12; 16]);
+    let assoc = base.join("associations");
+    fs::write(
+        &assoc,
+        format!(
+            "# node fingerprint key_epoch\n{} {} 1\n",
+            card.node.to_text(),
+            card.pin.fingerprint.display(),
+        ),
+    )
+    .unwrap();
+    let none_file = base.join("none.run");
+    let host_file = base.join("host.run");
+    let mut none_srv = spawn_serve(&base, &host, &assoc, &none_file, "none");
+    let none_run = read_run_file(&none_file, &mut none_srv);
+    let mut host_srv = spawn_serve(&base, &host, &assoc, &host_file, "host");
+    let host_run = read_run_file(&host_file, &mut host_srv);
+
+    // DENY: the run file says not ready, with the reason.
+    assert_eq!(run_key(&none_file, "ready").as_deref(), Some("false"));
+    assert_eq!(
+        run_key(&none_file, "not_ready_reason").as_deref(),
+        Some("ID_TIME_UNTRUSTED")
+    );
+    // ALLOW (control): the admitted host source is ready and gives no reason.
+    assert_eq!(run_key(&host_file, "ready").as_deref(), Some("true"));
+    assert_eq!(run_key(&host_file, "not_ready_reason"), None);
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        // DENY: no challenge is issued, and a well-formed bundle for the caller's own node gets no decision.
+        let mut s = connect(&none_run, &root, &card).await.unwrap();
+        let c = call(&mut s, 1, &open(card.node_bytes())).await.unwrap();
+        assert_eq!(refusal_code(&c), "ID_TIME_UNTRUSTED");
+        let d = call(&mut s, 2, &bundle_for(&card, [0x77; 16]))
+            .await
+            .unwrap();
+        assert_eq!(refusal_code(&d), "ID_TIME_UNTRUSTED");
+
+        // ALLOW (control, same run): the host source issues a challenge and a decision as before.
+        let mut h = connect(&host_run, &root, &card).await.unwrap();
+        let challenge = call(&mut h, 1, &open(card.node_bytes())).await.unwrap();
+        assert!(matches!(challenge, Message::Challenge(_)), "{challenge:?}");
+        let reply = call(&mut h, 2, &bundle(&card, &challenge)).await.unwrap();
+        assert!(matches!(reply, Message::Decision(_)), "{reply:?}");
     });
 }

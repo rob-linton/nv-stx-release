@@ -287,6 +287,9 @@ pub enum IdCode {
     /// A stored or presented identity floor below the floor, removed, or immutable but changed (§6.1; §3.3; raised by
     /// `floors`, INV-ID-12).
     FloorRollback,
+    /// No admitted trusted time source (§6.1 `freshness_unavailable`; CT-ID-37): nothing that needs a validity window is
+    /// issued, and readiness is false (raised by `nv-stx-verifier serve`).
+    TimeUntrusted,
 }
 
 impl IdCode {
@@ -316,6 +319,7 @@ impl IdCode {
             IdCode::AdmissionRevoked => "ID_ADMISSION_REVOKED",
             IdCode::CertExpired => "ID_CERT_EXPIRED",
             IdCode::FloorRollback => "ID_FLOOR_ROLLBACK",
+            IdCode::TimeUntrusted => "ID_TIME_UNTRUSTED",
         }
     }
 }

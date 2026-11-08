@@ -96,6 +96,36 @@ pub(crate) struct ServeArgs {
     listen: SocketAddr,
     associations: PathBuf,
     run_file: Option<PathBuf>,
+    time: TimeSource,
+}
+
+/// Where the verifier's challenge and decision times come from (SEAM-13 §6.1 `ID_TIME_UNTRUSTED`, CT-ID-37).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TimeSource {
+    /// `--time-source host` (the default): the host clock, admitted for a development trust domain only, as the bed's
+    /// system clock (§3.15a); SEAM-06 trusted time is owed.
+    Host,
+    /// `--time-source none`: no admitted time source. Nothing with a validity window (a challenge, a decision) is
+    /// issued: `OpenChallenge` and `SubmitEvidence` answer `ID_TIME_UNTRUSTED`, and the run file says not ready.
+    None,
+}
+
+impl TimeSource {
+    fn parse(s: &str) -> Result<TimeSource, String> {
+        match s {
+            "host" => Ok(TimeSource::Host),
+            "none" => Ok(TimeSource::None),
+            _ => Err(format!("--time-source {s}: want host or none")),
+        }
+    }
+
+    /// The admitted time, or `None` when no source is admitted.
+    fn now_ms(self) -> Option<u64> {
+        match self {
+            TimeSource::Host => Some(now_ms()),
+            TimeSource::None => None,
+        }
+    }
 }
 
 /// Parse `serve`'s arguments (after the subcommand).
@@ -110,6 +140,7 @@ pub(crate) fn parse_args(args: &[String]) -> Result<ServeArgs, String> {
             "--listen",
             "--associations",
             "--run-file",
+            "--time-source",
         ]
         .contains(&k.as_str())
         {
@@ -139,6 +170,9 @@ pub(crate) fn parse_args(args: &[String]) -> Result<ServeArgs, String> {
         listen,
         associations: PathBuf::from(need("--associations")?),
         run_file: kv.get("--run-file").map(PathBuf::from),
+        time: kv
+            .get("--time-source")
+            .map_or(Ok(TimeSource::Host), |s| TimeSource::parse(s))?,
     })
 }
 
@@ -225,6 +259,7 @@ struct State {
     signer: AdmissionSigner<VerifierTypes>,
     worker_exe: PathBuf,
     rng: SystemRandom,
+    time: TimeSource,
 }
 
 /// The verifier's own `verifier` leaf from the development root, with its in-memory key.
@@ -243,6 +278,8 @@ fn issue_leaf(root: &DevRoot, host: &NodeId, rng: &SystemRandom) -> Result<Certi
             host,
             ServiceRole::Verifier,
             &nonce,
+            // The transport leaf only (dev domain, §3.15a), also under `--time-source none`: the listener stays up
+            // so a caller reads `ID_TIME_UNTRUSTED` rather than a dead port; no admission artefact uses this time.
             IssueTime(now_ms() / 1000),
         )
         .map_err(|e| format!("dev root issue: {e}"))?;
@@ -259,8 +296,13 @@ fn write_run_file(
     s: &State,
     member_public: &[u8],
 ) -> Result<(), String> {
+    // `ID_TIME_UNTRUSTED` means readiness false (SEAM-13 §6.1; CT-ID-37 "roles not ready").
+    let ready = match s.time {
+        TimeSource::Host => "ready=true\n".to_owned(),
+        TimeSource::None => "ready=false\nnot_ready_reason=ID_TIME_UNTRUSTED\n".to_owned(),
+    };
     let text = format!(
-        "listen={addr}\nmember_id={}\nmember_public_key={}\ntrust_domain={}\n",
+        "listen={addr}\nmember_id={}\nmember_public_key={}\ntrust_domain={}\n{ready}",
         hex(&s.member_id),
         hex(member_public),
         s.trust_domain
@@ -315,6 +357,7 @@ pub(crate) async fn run(args: ServeArgs, worker_exe: PathBuf) -> Result<(), Stri
         ),
         worker_exe,
         rng,
+        time: args.time,
     });
     // SEAM-12 INV-NET-05: interim, as the lb's lb.s3 until the Binder's IP half, a tokio listener on the one
     // configured address of the Management plane.
@@ -326,6 +369,12 @@ pub(crate) async fn run(args: ServeArgs, worker_exe: PathBuf) -> Result<(), Stri
         write_run_file(p, addr, &state, &member_public)?;
     }
     tracing::info!(listen = %addr, trust_domain = %state.trust_domain, "verifier.api serving");
+    if state.time == TimeSource::None {
+        tracing::warn!(
+            code = IdCode::TimeUntrusted.as_str(),
+            "verifier.api not ready: no admitted time source, no challenge or decision is issued"
+        );
+    }
     let acceptor = TlsAcceptor::from(Arc::new(tls));
     let slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     loop {
@@ -461,7 +510,10 @@ fn open_challenge(state: &State, caller: &Caller, r: &OpenChallengeRequest) -> M
     {
         return refusal(IdCode::UnsupportedEvidenceFormat);
     }
-    let now = now_ms();
+    // CT-ID-37: without an admitted time source no challenge (a validity window) is issued.
+    let Some(now) = state.time.now_ms() else {
+        return refusal(IdCode::TimeUntrusted);
+    };
     {
         let Ok(mut opened) = state.opened.lock() else {
             return refusal(IdCode::VerifierOverloaded);
@@ -520,7 +572,10 @@ async fn submit_evidence(state: Arc<State>, caller: &Caller, r: SubmitEvidenceRe
     let Some(key_epoch) = state.epochs.get(&caller.node).copied() else {
         return refusal(IdCode::DeviceAssociationMismatch);
     };
-    let now = now_ms();
+    // CT-ID-37: without an admitted time source no decision is issued, and the challenge is not consumed.
+    let Some(now) = state.time.now_ms() else {
+        return refusal(IdCode::TimeUntrusted);
+    };
     // SEAM-13 INV-ID-06: the challenge is consumed here, whatever the worker answers.
     let taken = match state.store.lock() {
         Ok(mut s) => s.take(&m.challenge_id, &caller.node, now),
