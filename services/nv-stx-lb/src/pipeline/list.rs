@@ -7,14 +7,19 @@ use std::time::{Duration, Instant};
 
 use nv_stx_cp_021_s3::list::{ListV2Args, ListV2Entry, ListV2Page, list_document_for};
 use nv_stx_cp_021_s3::list_v1::list_v1_document;
-use nv_stx_cp_021_s3::versions::{VersionRow, VersionsArgs, VersionsPage, versions_document};
+use nv_stx_cp_021_s3::versions::{
+    RowVersion, VersionRow, VersionsArgs, VersionsPage, versions_document,
+};
 use nv_stx_errors::{md, s3 as s3_codes};
 use nv_stx_locks::time::MonotonicClock;
-use nv_stx_metadata::lb_adapter::{LIST_TOKEN_MAX, LbVerifiedContext, ListObjects};
+use nv_stx_metadata::lb_adapter::{
+    LIST_TOKEN_MAX, LbVerifiedContext, ListObjects, VersionListing, VersionMarker,
+};
 use nv_stx_s3::adapter::{S3Error, S3ProtocolAdapter as _, S3Response, SuccessOutcome};
 use nv_stx_s3::op::VerifiedRequestEvidence;
 use nv_stx_types::NamespaceScope;
 use nv_stx_types::principal::CredentialRef;
+use nv_stx_types::version::{PublicVersionId, VersionToken};
 
 use super::Pipeline;
 use super::authz::Decided;
@@ -77,6 +82,7 @@ impl<C: MonotonicClock> Pipeline<C> {
             continuation: l.args.continuation.clone(),
             max_keys: l.args.max_keys,
             encoding_url: l.args.encoding_url,
+            versions: None,
         };
         let a = self.meta.list_objects(&eh, &req).await.map_err(|e| {
             tracing::debug!(class = e.class(), "ListObjects refused");
@@ -128,15 +134,22 @@ impl<C: MonotonicClock> Pipeline<C> {
     /// [`S3Error`]: the C2 refusal by [`crate::meta::MetaError::list_code`], `S3_LIST_SCAN_BUDGET_EXHAUSTED`, or a
     /// page `versions_document` refuses.
     pub(super) async fn list_versions(&self, l: Versions<'_>) -> Result<S3Response, S3Error> {
-        // S4.6 slice 2 (fail closed): the head scan names each key's current version as its one `null` version, true
-        // only of an Unversioned bucket. An Enabled or Suspended bucket's noncurrent versions, markers and version IDs
-        // are the provider's to list (slice 3): until then 501, never a listing that hides them
-        if !l.v1
-            && l.decided.bucket_versioning
-                != Some(nv_stx_metadata::records::policy_state::Versioning::Unversioned)
-        {
-            return Err(S3Error::code(nv_stx_errors::err::ERR_FEATURE_NOT_INSTALLED));
-        }
+        // S4.6 slice 3b: the head scan names each key's current version as its one `null` version, true only of an
+        // Unversioned bucket (and of ListObjects v1, which lists current objects). An Enabled or Suspended bucket's
+        // versions, markers and version IDs come from CP-019's versions mode; a bucket whose state was not answered is
+        // 501 (fail closed), never a listing that hides versions
+        use nv_stx_metadata::records::policy_state::Versioning;
+        let versions = match l.decided.bucket_versioning {
+            _ if l.v1 => None,
+            Some(Versioning::Unversioned) => None,
+            Some(Versioning::Enabled | Versioning::Suspended) => Some(VersionListing {
+                after: l.args.version_id_marker.map(|m| match m {
+                    PublicVersionId::Null => VersionMarker::Null,
+                    PublicVersionId::Versioned(t) => VersionMarker::Generation(t.generation()),
+                }),
+            }),
+            _ => return Err(S3Error::code(nv_stx_errors::err::ERR_FEATURE_NOT_INSTALLED)),
+        };
         let eh = MetaHeader {
             scope: envelope_scope(&l.scope, &l.decided.view),
             ..l.header.clone()
@@ -162,6 +175,7 @@ impl<C: MonotonicClock> Pipeline<C> {
             continuation: None,
             max_keys: l.args.max_keys,
             encoding_url: l.args.encoding_url,
+            versions,
         };
         let started = Instant::now();
         let mut calls: u32 = 0;
@@ -177,6 +191,17 @@ impl<C: MonotonicClock> Pipeline<C> {
                     .entries
                     .into_iter()
                     .map(|e| VersionRow {
+                        // S4.6 slice 3b: a versions page names each version's public ID (SEAM-02 OD-DM-02 (a));
+                        // a head page's rows are their keys' null versions, the latest
+                        version: e.version.map(|v| RowVersion {
+                            id: if v.null {
+                                PublicVersionId::Null
+                            } else {
+                                PublicVersionId::Versioned(VersionToken::of(v.generation))
+                            },
+                            latest: v.latest,
+                            delete_marker: v.delete_marker,
+                        }),
                         key: e.key,
                         size: e.logical_length,
                         etag: e.etag,

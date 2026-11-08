@@ -162,6 +162,8 @@ pub(crate) struct Double {
     pub(crate) versioning: Option<nv_stx_metadata::records::policy_state::Versioning>,
     /// (S4.6 slice 3a) The version selector of each `ResolveRead` a plan-serving double answered, in order.
     pub(crate) resolved_versions: Mutex<Vec<nv_stx_types::PublicVersionSelector>>,
+    /// (S4.6 slice 3b) Whether each `ListObjects` asked for the versions page, in order.
+    pub(crate) list_versions_mode: Mutex<Vec<bool>>,
 }
 
 /// How one `ReadPolicyState` answer differs from the double's state.
@@ -255,6 +257,7 @@ fn list_page(body: &[u8], one: bool) -> Vec<u8> {
             logical_length: 5,
             etag: PLAN_ETAG.as_bytes().to_vec(),
             last_modified_ms: 1_762_000_000_000,
+            version: None,
         }]
     } else {
         Vec::new()
@@ -445,6 +448,7 @@ impl Double {
             policy_document: None,
             versioning: None,
             resolved_versions: Mutex::new(Vec::new()),
+            list_versions_mode: Mutex::new(Vec::new()),
         }
     }
 
@@ -514,6 +518,10 @@ impl Double {
     /// One `ListObjects`: recorded, then the next scripted page, else [`list_page`].
     fn list_objects(&self, body: &[u8]) -> Vec<u8> {
         let req = wire::decode_list_objects(body).expect("harness: the lb's ListObjects");
+        self.list_versions_mode
+            .lock()
+            .unwrap()
+            .push(req.versions.is_some());
         self.list_requests
             .lock()
             .unwrap()

@@ -1221,6 +1221,7 @@ fn list_answer(
                 logical_length: 5,
                 etag: double::PLAN_ETAG.as_bytes().to_vec(),
                 last_modified_ms: 1_762_000_000_000,
+                version: None,
             })
             .collect(),
         common_prefixes: prefixes.iter().map(|p| p.as_bytes().to_vec()).collect(),
@@ -7730,14 +7731,13 @@ fn a_named_version_is_read_as_get_object_version_and_only_that_version() {
     assert_eq!(x.response.header("x-amz-delete-marker"), Some("true"));
 }
 
-/// S4.6 slice 2 (XO Q6): GetBucketVersioning renders the bucket's real state from the policy answer (field 7), and
-/// ListObjectVersions on a bucket that is not Unversioned is 501 until the provider lists versions (slice 3), never a
-/// listing of heads that hides noncurrent versions and markers.
+/// S4.6 slice 2 (XO Q6): GetBucketVersioning renders the bucket's real state from the policy answer (field 7). S4.6
+/// slice 3b: ListObjectVersions on an Enabled or Suspended bucket asks CP-019 for its versions page (never a listing of
+/// heads that hides noncurrent versions and markers) and renders each version's ID, `IsLatest` and delete markers.
 /// PRESERVE: `Enabled` and `Suspended` render their `Status`; an Unversioned bucket keeps the empty configuration and
-/// lists.
-/// DENY: ListObjectVersions of an Enabled or Suspended bucket is `501 NotImplemented` with no `ListObjects` call.
+/// its head listing (no versions mode).
 #[test]
-fn get_bucket_versioning_reads_the_state_and_list_versions_fails_closed_on_a_versioned_bucket() {
+fn get_bucket_versioning_reads_the_state_and_list_versions_lists_a_versioned_buckets_versions() {
     use nv_stx_metadata::records::policy_state::Versioning;
     let q = |query| {
         signed_query_at(
@@ -7766,15 +7766,60 @@ fn get_bucket_versioning_reads_the_state_and_list_versions_fails_closed_on_a_ver
         );
         let mut d = world();
         d.versioning = Some(v);
+        let g = |b: u8| nv_stx_types::id::InternalGenerationId::from_bytes([b; 16]).unwrap();
+        let entry =
+            |n: u8, latest: bool, delete_marker: bool| nv_stx_metadata::lb_adapter::ListEntry {
+                key: b"k".to_vec(),
+                logical_length: if delete_marker { 0 } else { 5 },
+                etag: if delete_marker {
+                    Vec::new()
+                } else {
+                    double::PLAN_ETAG.as_bytes().to_vec()
+                },
+                last_modified_ms: 1_762_000_000_000,
+                version: Some(nv_stx_metadata::lb_adapter::EntryVersion {
+                    generation: g(n),
+                    null: false,
+                    latest,
+                    delete_marker,
+                }),
+            };
+        d.list_script =
+            std::sync::Mutex::new(vec![nv_stx_metadata::lb_adapter::ListObjectsAnswer {
+                entries: vec![entry(0x63, true, true), entry(0x62, false, false)],
+                common_prefixes: Vec::new(),
+                is_truncated: false,
+                next_continuation: None,
+            }]);
         let (x, d) = one("p-ver-list", d, q("versions"));
         assert_eq!(x.op, Some(S3OperationId::ListObjectVersions));
-        assert_refused(
-            &x,
-            501,
-            "NotImplemented",
-            "ListObjectVersions of a versioned bucket",
+        assert_eq!((x.response.status, x.stage), (200, Stage::Served), "{v:?}");
+        assert_eq!(
+            *d.list_versions_mode.lock().unwrap(),
+            [true],
+            "{v:?}: the versions page, never the head scan"
         );
-        assert_eq!(d.calls(double::LIST_OBJECTS), 0, "{v:?}: no head scan");
+        let body = String::from_utf8(x.response.body.clone()).unwrap();
+        let id = |b: u8| {
+            nv_stx_types::version::PublicVersionId::Versioned(
+                nv_stx_types::version::VersionToken::of(g(b)),
+            )
+            .to_string()
+        };
+        assert!(
+            body.contains(&format!(
+                "<DeleteMarker><Key>k</Key><VersionId>{}</VersionId><IsLatest>true</IsLatest>",
+                id(0x63)
+            )),
+            "{v:?}: {body}"
+        );
+        assert!(
+            body.contains(&format!(
+                "<Version><Key>k</Key><VersionId>{}</VersionId><IsLatest>false</IsLatest>",
+                id(0x62)
+            )),
+            "{v:?}: {body}"
+        );
     }
     let mut d = world();
     d.versioning = Some(Versioning::Unversioned);
@@ -7785,6 +7830,18 @@ fn get_bucket_versioning_reads_the_state_and_list_versions_fails_closed_on_a_ver
             .unwrap()
             .contains("<Status>"),
         "PRESERVE Unversioned renders no Status"
+    );
+    // PRESERVE: an Unversioned bucket's ListObjectVersions is the head page, each object its null latest version
+    let mut d = world();
+    d.versioning = Some(Versioning::Unversioned);
+    d.list_entry = true;
+    let (x, d) = one("p-ver-unv-list", d, q("versions"));
+    assert_eq!(x.response.status, 200);
+    assert_eq!(*d.list_versions_mode.lock().unwrap(), [false]);
+    assert!(
+        String::from_utf8(x.response.body.clone())
+            .unwrap()
+            .contains("<VersionId>null</VersionId><IsLatest>true</IsLatest>")
     );
 }
 

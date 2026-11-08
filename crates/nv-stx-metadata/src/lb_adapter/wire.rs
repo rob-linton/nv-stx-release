@@ -44,6 +44,7 @@ use super::{
     ReadPlanToken, ReadPolicyState, ResolveRead, ShapeReject, SigningKey, TagEntry,
     USER_METADATA_MAX, UploadEntry, UserMetadataEntry, release_state_code, release_state_from_code,
 };
+use super::{EntryVersion, VersionListing, VersionMarker};
 
 /// `LbReadPlan.etag`: at most 64 bytes (§3.6.11 R3, the stored ETag bound).
 pub const ETAG_MAX: usize = 64;
@@ -274,6 +275,10 @@ pub mod pb {
         pub max_keys: u32,
         #[prost(bool, tag = "8")]
         pub encoding_url: bool,
+        #[prost(bool, tag = "9")]
+        pub versions: bool,
+        #[prost(bytes = "vec", optional, tag = "10")]
+        pub version_marker: Option<Vec<u8>>,
     }
 
     impl core::fmt::Debug for ListObjectsRequest {
@@ -298,6 +303,14 @@ pub mod pb {
         pub etag: Vec<u8>,
         #[prost(uint64, tag = "4")]
         pub last_modified_ms: u64,
+        #[prost(bytes = "vec", tag = "5")]
+        pub version: Vec<u8>,
+        #[prost(bool, tag = "6")]
+        pub null_version: bool,
+        #[prost(bool, tag = "7")]
+        pub is_latest: bool,
+        #[prost(bool, tag = "8")]
+        pub delete_marker: bool,
     }
 
     impl core::fmt::Debug for ListEntry {
@@ -1169,6 +1182,12 @@ pub fn encode_list_objects(r: &ListObjects) -> Result<Vec<u8>, ShapeReject> {
         continuation: r.continuation.clone(),
         max_keys: u32::from(r.max_keys),
         encoding_url: r.encoding_url,
+        versions: r.versions.is_some(),
+        // S4.6 slice 3b: `null` is the empty marker, a versioned ID its token's 16-byte generation
+        version_marker: r.versions.and_then(|v| v.after).map(|m| match m {
+            VersionMarker::Null => Vec::new(),
+            VersionMarker::Generation(g) => g.as_bytes().to_vec(),
+        }),
     }))
 }
 
@@ -1196,9 +1215,51 @@ pub fn decode_list_objects(bytes: &[u8]) -> Result<ListObjects, ShapeReject> {
         continuation: w.continuation,
         max_keys: u16::try_from(w.max_keys).map_err(|_| reject(OP_LIST, "max_keys above 1,000"))?,
         encoding_url: w.encoding_url,
+        versions: match (w.versions, w.version_marker) {
+            (false, None) => None,
+            (false, Some(_)) => {
+                return Err(reject(
+                    OP_LIST,
+                    "a version marker outside the versions mode",
+                ));
+            }
+            (true, None) => Some(VersionListing { after: None }),
+            (true, Some(m)) if m.is_empty() => Some(VersionListing {
+                after: Some(VersionMarker::Null),
+            }),
+            (true, Some(m)) => Some(VersionListing {
+                after: Some(VersionMarker::Generation(id(
+                    &m,
+                    InternalGenerationId::from_bytes,
+                    OP_LIST,
+                    "version_marker is not empty or a 16-byte non-zero generation",
+                )?)),
+            }),
+        },
     };
     r.check_shape()?;
     Ok(r)
+}
+
+/// (S4.6 slice 3b) A versions-mode entry's version: a 16-byte non-zero generation, or none with every flag clear.
+fn entry_version(e: &pb::ListEntry) -> Result<Option<EntryVersion>, ShapeReject> {
+    if e.version.is_empty() {
+        if e.null_version || e.is_latest || e.delete_marker {
+            return Err(reject(OP_LIST_ANSWER, "version flags without a version"));
+        }
+        return Ok(None);
+    }
+    Ok(Some(EntryVersion {
+        generation: id(
+            &e.version,
+            InternalGenerationId::from_bytes,
+            OP_LIST_ANSWER,
+            "version is not a 16-byte non-zero generation",
+        )?,
+        null: e.null_version,
+        latest: e.is_latest,
+        delete_marker: e.delete_marker,
+    }))
 }
 
 /// Encodes a `ListObjectsAnswer` after its shape check.
@@ -1216,6 +1277,13 @@ pub fn encode_list_objects_answer(a: &ListObjectsAnswer) -> Result<Vec<u8>, Shap
                 logical_length: e.logical_length,
                 etag: e.etag.clone(),
                 last_modified_ms: e.last_modified_ms,
+                version: e
+                    .version
+                    .map(|v| v.generation.as_bytes().to_vec())
+                    .unwrap_or_default(),
+                null_version: e.version.is_some_and(|v| v.null),
+                is_latest: e.version.is_some_and(|v| v.latest),
+                delete_marker: e.version.is_some_and(|v| v.delete_marker),
             })
             .collect(),
         common_prefixes: a.common_prefixes.clone(),
@@ -1234,13 +1302,16 @@ pub fn decode_list_objects_answer(bytes: &[u8]) -> Result<ListObjectsAnswer, Sha
         entries: w
             .entries
             .into_iter()
-            .map(|e| ListEntry {
-                key: e.key,
-                logical_length: e.logical_length,
-                etag: e.etag,
-                last_modified_ms: e.last_modified_ms,
+            .map(|e| {
+                Ok(ListEntry {
+                    version: entry_version(&e)?,
+                    key: e.key,
+                    logical_length: e.logical_length,
+                    etag: e.etag,
+                    last_modified_ms: e.last_modified_ms,
+                })
             })
-            .collect(),
+            .collect::<Result<_, ShapeReject>>()?,
         common_prefixes: w.common_prefixes,
         is_truncated: w.is_truncated,
         next_continuation: w.next_continuation,
