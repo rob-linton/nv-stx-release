@@ -22,10 +22,12 @@
 //! because the testkit rules forbid a failed assertion on those outcomes; the per-step detail of every step, run or
 //! not, is in the raw result `steps.json.raw` the record lists.
 //!
-//! Cleanup: a run never silently leaves an object behind. A key is live from a `put` whose request was sent (any
-//! result but `NotReached`) until a `delete` of it answers 2xx. After the steps and before the post probes, the driver
-//! sends one `DELETE` per key still live, best effort, each bounded like a step (connect and exchange each within the
-//! step timeout). Each attempt is a [`CleanupReport`] in `steps.json.raw` under `cleanup` (run-record.v1 has no field
+//! Cleanup: a run never silently leaves an object behind, and never deletes one it did not write. A key is live from
+//! a `put` that answered 2xx until a `delete` of it answers 2xx. A `put` answered 4xx wrote nothing, so its key is not
+//! live: an object already there belongs to someone else. A sent `put` with an ambiguous outcome (5xx, another status,
+//! a broken exchange or a timeout) makes its key "left, unverified": recorded, never deleted. After the steps and
+//! before the post probes, the driver sends one `DELETE` per key still live, best effort, each bounded like a step
+//! (connect and exchange each within the step timeout). Each attempt is a [`CleanupReport`] in `steps.json.raw` under `cleanup` (run-record.v1 has no field
 //! for it; the record pins that file in `raw_results`). Cleanup is recorded, never judged: it adds no assertion and
 //! never changes the outcome. A scenario that deletes its keys, run to `Pass`, has an empty `cleanup`.
 
@@ -122,6 +124,9 @@ pub struct CleanupReport {
     pub key: String,
     /// The `DELETE` answered 2xx.
     pub deleted: bool,
+    /// The key's `put` had an ambiguous outcome (5xx, a broken exchange or a timeout): it is recorded as left,
+    /// unverified, and no `DELETE` is sent, because an object there may not be this run's.
+    pub unverified: bool,
     /// The `DELETE`'s status, if it got an answer.
     pub status: Option<u16>,
     /// Why it was not deleted (no answer, or a non-2xx status).
@@ -442,8 +447,10 @@ pub async fn run(sc: &Scenario, ep: &Endpoint, opts: &Options) -> RunOutput {
             detail: None,
         })
         .collect();
-    // keys a sent `put` may have created and no 2xx `delete` has removed, in first-`put` order
+    // keys a 2xx `put` created and no 2xx `delete` has removed, in first-`put` order: cleanup deletes these
     let mut live: Vec<String> = Vec::new();
+    // keys a sent `put` with an ambiguous outcome may have created: recorded as left, unverified, never deleted
+    let mut unverified: Vec<String> = Vec::new();
     if pre_ok {
         for (i, s) in sc.steps.iter().enumerate() {
             let want_body = match s.expected_body() {
@@ -480,15 +487,26 @@ pub async fn run(sc: &Scenario, ep: &Endpoint, opts: &Options) -> RunOutput {
                     r.detail = Some(d);
                 }
             }
-            match s.op {
-                // the request went out: the object may exist, whatever the answer was
-                Op::Put if r.result != StepResult::NotReached => {
+            match (s.op, r.observed_status) {
+                // a 2xx `put` wrote the object: this run owns it, so cleanup may delete it
+                (Op::Put, Some(st)) if (200..300).contains(&st) => {
+                    unverified.retain(|k| k != &s.key);
                     if !live.contains(&s.key) {
                         live.push(s.key.clone());
                     }
                 }
-                Op::Delete if r.observed_status.is_some_and(|st| (200..300).contains(&st)) => {
+                // a definite 4xx wrote nothing: an object already at that key is not this run's (XO-raised HIGH)
+                (Op::Put, Some(st)) if (400..500).contains(&st) => {}
+                // sent, with an ambiguous outcome (5xx, another status, a broken exchange or a timeout): the object
+                // may or may not exist, and if it does it may not be this run's, so it is recorded, never deleted
+                (Op::Put, _) if r.result != StepResult::NotReached => {
+                    if !live.contains(&s.key) && !unverified.contains(&s.key) {
+                        unverified.push(s.key.clone());
+                    }
+                }
+                (Op::Delete, Some(st)) if (200..300).contains(&st) => {
                     live.retain(|k| k != &s.key);
+                    unverified.retain(|k| k != &s.key);
                 }
                 _ => {}
             }
@@ -498,25 +516,40 @@ pub async fn run(sc: &Scenario, ep: &Endpoint, opts: &Options) -> RunOutput {
         }
     }
     // best effort and bounded, recorded and never judged: see the module docs
-    let mut cleanup = Vec::with_capacity(live.len());
+    let mut cleanup = Vec::with_capacity(live.len() + unverified.len());
+    for key in unverified {
+        cleanup.push(CleanupReport {
+            key,
+            deleted: false,
+            unverified: true,
+            status: None,
+            detail: Some(
+                "left, unverified: the put's outcome was ambiguous, so it is never deleted"
+                    .to_owned(),
+            ),
+        });
+    }
     for key in live {
         let report =
             match exchange(ep, sc.seed, Op::Delete, &key, None, None, opts.step_timeout).await {
                 Ok(a) if (200..300).contains(&a.status) => CleanupReport {
                     key,
                     deleted: true,
+                    unverified: false,
                     status: Some(a.status),
                     detail: None,
                 },
                 Ok(a) => CleanupReport {
                     key,
                     deleted: false,
+                    unverified: false,
                     status: Some(a.status),
                     detail: Some(format!("DELETE answered {}", a.status)),
                 },
                 Err(Fault::NotReached(d) | Fault::Broken(d)) => CleanupReport {
                     key,
                     deleted: false,
+                    unverified: false,
                     status: None,
                     detail: Some(d),
                 },

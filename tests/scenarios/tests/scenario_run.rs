@@ -95,6 +95,8 @@ struct Faults {
     not_implemented: &'static [&'static str],
     /// Never answer a request of this method (the connection stays open, silent).
     hang: Option<&'static str>,
+    /// Answer every PUT with this status line and store nothing (e.g. "403 Forbidden", "503 Service Unavailable").
+    fail_put: Option<&'static str>,
 }
 
 struct Double {
@@ -160,6 +162,11 @@ async fn conn<S: AsyncRead + AsyncWrite + Unpin>(
             // a HEAD answer carries no body
             let b: &[u8] = if req.method == "HEAD" { b"" } else { &e };
             respond(&mut c, "501 Not Implemented", e.len(), b).await?;
+            continue;
+        }
+        if let (Some(status), "PUT") = (d.faults.fail_put, req.method.as_str()) {
+            let e = s3_error("Refused");
+            respond(&mut c, status, e.len(), &e).await?;
             continue;
         }
         let found = key
@@ -546,6 +553,7 @@ fn an_unsupported_head_deletes_the_object_in_cleanup() {
         [CleanupReport {
             key: OBJECT.into(),
             deleted: true,
+            unverified: false,
             status: Some(204),
             detail: None
         }]
@@ -626,6 +634,78 @@ fn a_step_timeout_still_cleans_up() {
     assert!(o.cleanup[0].deleted, "{:?}", o.cleanup);
     assert!(b.double.objects.lock().unwrap().is_empty());
     validated(&o, "cleanup-timeout");
+}
+
+/// XO-raised HIGH on #1554: a run never deletes an object it did not write. A pre-existing object at the scenario's
+/// key (another run's, or a leftover) survives a PUT the endpoint refused with a definite 4xx: no cleanup entry and no
+/// DELETE is sent.
+#[test]
+fn a_4xx_put_never_deletes_a_pre_existing_object() {
+    let b = bed(Faults {
+        fail_put: Some("403 Forbidden"),
+        ..Faults::default()
+    });
+    b.double
+        .objects
+        .lock()
+        .unwrap()
+        .insert(OBJECT.into(), b"someone else's".to_vec());
+    let o = b.rt.block_on(run::run(&shipped(), &b.ep, &opts()));
+    assert_eq!(o.record.outcome, Outcome::ProductFailure);
+    let d = o.deciding_step().unwrap();
+    assert_eq!((d.step, d.observed_status), (1, Some(403)));
+    assert!(o.cleanup.is_empty(), "{:?}", o.cleanup);
+    assert_eq!(raw_cleanup(&o), Vec::<serde_json::Value>::new());
+    assert_eq!(
+        b.double
+            .objects
+            .lock()
+            .unwrap()
+            .get(OBJECT)
+            .map(Vec::as_slice),
+        Some(&b"someone else's"[..]),
+        "the pre-existing object survives"
+    );
+    let log = b.double.log.lock().unwrap().clone();
+    assert!(!log.iter().any(|l| l.starts_with("DELETE")), "{log:?}");
+    validated(&o, "cleanup-4xx-put");
+}
+
+/// An ambiguous PUT (5xx) is recorded as left, unverified, and never deleted: an object at that key may not be this
+/// run's. The outcome is decided by the step, never by cleanup.
+#[test]
+fn an_ambiguous_put_is_left_unverified_and_never_deleted() {
+    let b = bed(Faults {
+        fail_put: Some("503 Service Unavailable"),
+        ..Faults::default()
+    });
+    b.double
+        .objects
+        .lock()
+        .unwrap()
+        .insert(OBJECT.into(), b"someone else's".to_vec());
+    let o = b.rt.block_on(run::run(&shipped(), &b.ep, &opts()));
+    assert_eq!(o.record.outcome, Outcome::ProductFailure);
+    assert_eq!(o.cleanup.len(), 1, "{:?}", o.cleanup);
+    let c = &o.cleanup[0];
+    assert_eq!(
+        (c.key.as_str(), c.deleted, c.unverified, c.status),
+        (OBJECT, false, true, None)
+    );
+    assert!(
+        c.detail
+            .as_deref()
+            .unwrap_or("")
+            .starts_with("left, unverified")
+    );
+    assert_eq!(o.left_behind().count(), 1);
+    assert!(b.double.objects.lock().unwrap().contains_key(OBJECT));
+    let log = b.double.log.lock().unwrap().clone();
+    assert!(!log.iter().any(|l| l.starts_with("DELETE")), "{log:?}");
+    let raw = raw_cleanup(&o);
+    assert_eq!(raw[0]["unverified"], true);
+    assert_eq!(raw[0]["deleted"], false);
+    validated(&o, "cleanup-ambiguous-put");
 }
 
 #[test]
