@@ -382,7 +382,9 @@ async fn views(
     (serde_json::from_str(&item).unwrap(), entry)
 }
 
-/// Waits up to 3 s for the item view's channel state to be `state`.
+/// Polls (every 20 ms) for the item view's channel state to be `state`, for at most 30 s. The deadline only bounds a
+/// real failure: the condition returns as soon as it holds. A fixed 3 s turned a loaded builder into a red train
+/// union ("channel never connected" in #1436's first run, passing on rerun).
 async fn await_state(
     http: &tokio_rustls::TlsConnector,
     addr: SocketAddr,
@@ -390,7 +392,7 @@ async fn await_state(
     node: &NodeId,
     state: &str,
 ) -> serde_json::Value {
-    let until = Instant::now() + Duration::from_secs(3);
+    let until = Instant::now() + Duration::from_secs(30);
     loop {
         let (item, entry) = views(http, addr, token, node).await;
         if item["channel"]["state"] == state && entry["channel"] == item["channel"] {
