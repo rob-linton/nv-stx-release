@@ -237,10 +237,36 @@ fn take_grants(
 }
 
 fn get_window(plan: Option<&px::TransportPlan>, io: &dyn StreamIo) -> usize {
-    plan.and_then(|p| usize::try_from(p.window_size).ok())
-        .unwrap_or(WINDOW_BYTES)
-        .min(io.max_window())
-        .max(1)
+    inline_window(
+        plan.and_then(|p| usize::try_from(p.window_size).ok()),
+        io.max_window(),
+        pow2_window(),
+    )
+}
+
+/// (D36) Whether a GET's inline window is rounded down to a power of two ([`inline_window`]):
+/// `NVSTX_GET_POW2_WINDOW=1`, read once per process. Off by default until the 1 GiB A/B shows a gain.
+fn pow2_window() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        std::env::var_os("NVSTX_GET_POW2_WINDOW").is_some_and(|v| v == "1")
+    });
+    *ON
+}
+
+/// The inline window of a GET: the plan's `window_size` (else [`WINDOW_BYTES`]) at most the session's window cap
+/// (`cap`), never 0, and with `pow2` rounded down to a power of two. A record read is a power-of-two lease and every `check_block_size` is a
+/// power of two (SEAM-04 §3.22, 4 KiB..=1 MiB), so a power-of-two window at least the check block starts and ends each
+/// piece of a lease on its check blocks, and the piece's CRC-32C is derived from the record's table CRCs
+/// (`wire_crc32c`) with no second pass over the bytes. The cap is min(agreed body bound, packet cap) − 64, never a
+/// power of two (425 864 B on a stock host's 212 992 `wmem_max`), so a relay GET outside the band, served inline at its
+/// 1 MiB plan, took that second pass on every piece.
+fn inline_window(plan: Option<usize>, cap: usize, pow2: bool) -> usize {
+    let w = plan.unwrap_or(WINDOW_BYTES).min(cap).max(1);
+    if pow2 {
+        1usize << (usize::BITS - 1 - w.leading_zeros())
+    } else {
+        w
+    }
 }
 /// `PayloadChannelToken.ttl_ms` (validate_accepted: 1..=10 000). Nobody redeems the token in the pilot.
 const PAYLOAD_TTL_MS: u32 = 10_000;
@@ -2758,6 +2784,51 @@ mod tests {
                     })
                     .collect(),
             })),
+        }
+    }
+
+    /// With `pow2`, the inline window is a power of two at most the plan and the cap, so every piece of a power-of-two
+    /// lease starts and ends on a check block at least as small (the table CRCs derive its CRC-32C). DENY: the stock
+    /// host's cap (425 864 B) and the hard cap's 1 048 512 B are never sent as such; PRESERVE: the inline plan's
+    /// 256 KiB and a power-of-two cap pass through unchanged, and off (the default) the window is unchanged.
+    #[test]
+    fn an_inline_window_is_a_power_of_two_that_tiles_every_lease_on_its_check_blocks() {
+        const KIB: usize = 1024;
+        let p2 = |plan: Option<usize>, cap: usize| inline_window(plan, cap, true);
+        // a declined relay GET's 1 MiB plan on a stock host, and on one whose packet cap admits the hard cap
+        assert_eq!(p2(Some(1024 * KIB), 425_864), 256 * KIB);
+        assert_eq!(p2(Some(1024 * KIB), 1024 * KIB - 64), 512 * KIB);
+        // the inline plan's own window, and a power-of-two cap, unchanged; the plan-less 60 KiB window floors to 32 KiB
+        assert_eq!(p2(Some(256 * KIB), 425_864), 256 * KIB);
+        assert_eq!(p2(Some(1024 * KIB), 1024 * KIB), 1024 * KIB);
+        assert_eq!(p2(None, usize::MAX), 32 * KIB);
+        assert_eq!(p2(Some(0), 425_864), 1);
+        // off: the clamped window as before
+        assert_eq!(inline_window(Some(1024 * KIB), 425_864, false), 425_864);
+        assert_eq!(inline_window(None, usize::MAX, false), WINDOW_BYTES);
+        assert_eq!(inline_window(Some(0), 425_864, false), 1);
+        // every lease (4 KiB..=1 MiB) cut at the window: each piece starts on, and ends on or at the lease's end of,
+        // every check block size up to the window
+        for cap in [425_864, 1024 * KIB - 64, 300 * KIB, 64 * KIB + 1] {
+            let w = p2(Some(1024 * KIB), cap);
+            assert!(w.is_power_of_two() && w <= cap, "{cap}: {w}");
+            let mut lease = 4 * KIB;
+            while lease <= 1024 * KIB {
+                let mut bs = 4 * KIB;
+                while bs <= w.min(lease) {
+                    let mut at = 0;
+                    while at < lease {
+                        let end = (at + w).min(lease);
+                        assert!(
+                            at % bs == 0 && (end % bs == 0 || end == lease),
+                            "{cap} {lease} {bs} {at}"
+                        );
+                        at = end;
+                    }
+                    bs *= 2;
+                }
+                lease *= 2;
+            }
         }
     }
 
