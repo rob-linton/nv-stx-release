@@ -1,12 +1,14 @@
 //! S4.2 slice g (WP-D3-02 task 1): the status of one bucket's typed indexes, served over the broker protocol
-//! (OD-MD-09, `nv_stx_metadata::broker::BrokerOp::ListIndexes`) to nv-stx-agent's `GET /v1/buckets/{bucket}/indexes`.
+//! (OD-MD-09, `nv_stx_metadata::broker::BrokerOp::ListIndexes`) to nv-stx-agent's ADMIN `B/metadata-indexes`,
+//! `GET /v1/namespaces/{namespace_id}/buckets/{bucket_id}/metadata-indexes`.
 //!
 //! The order; every step before the snapshot refuses without a read:
 //! 1. the peer role and decode (the search's, in `serve_broker`);
 //! 2. the namespace authority view held for the selected namespace;
 //! 3. one snapshot: the search's own admission (NsPolicy stripe 0, the principal's `Active` membership homed in the
-//!    tenant, the bucket by name, `s3:ListBucket` on it from the namespace's evaluator), then one point read of the
-//!    bucket's built-in definition `IndexDefinitionKey { bucket, field_id: FIELD_CONTENT_TYPE }` (no scan);
+//!    tenant, then the bucket by ID: its record `0x03` under the namespace's key and the catalog `0x02` by its name,
+//!    which must name the same ID; then `s3:ListBucket` on it from the namespace's evaluator), then one point read of
+//!    the bucket's built-in definition `IndexDefinitionKey { bucket, field_id: FIELD_CONTENT_TYPE }` (no scan);
 //! 4. the list: that definition's field, state, generation, `required` flag and watermark, or an empty list when the
 //!    bucket has no definition (the namespace has the built-in index switched off, or nothing was committed yet).
 //!
@@ -20,13 +22,13 @@ use core::num::NonZeroU64;
 
 use nv_stx_auth::s3cred::Clock;
 use nv_stx_errors::{NvStxError, err, md};
-use nv_stx_metadata::authority::{BucketNameKey, IndexDefinitionKey, NamespaceKey as _};
+use nv_stx_metadata::authority::{IndexDefinitionKey, NamespaceKey as _};
 use nv_stx_metadata::broker::{
     BrokerRequest, INDEX_FIELD_CONTENT_TYPE, IndexList, IndexStatus, ListIndexes, Watermark,
 };
 use nv_stx_metadata::records::index::{FIELD_CONTENT_TYPE, IndexDefinition};
 
-use super::search::concealed;
+use super::search::{BucketSel, concealed};
 use super::{
     EndpointDirectory, GuardStandIns, HolderDirectory, LbAdapter, PolicySnapshot, PolicyStateStore,
     ServiceAssignments, error,
@@ -54,11 +56,6 @@ where
         let Some(authority) = self.ports.guards.namespace_authority(&scope) else {
             return Err(concealed());
         };
-        let name_key = BucketNameKey {
-            name: l.bucket.as_str().as_bytes().to_vec(),
-        }
-        .encode_in(&scope)
-        .map_err(|_| error(err::ERR_MALFORMED_MESSAGE))?;
         let integrity = |e: &NvStxError| {
             if e.code() == md::MD_VALUE_MALFORMED || e.code() == md::MD_OWNERSHIP_MISMATCH {
                 // an integrity failure names the code only: never a principal or a bucket
@@ -72,8 +69,7 @@ where
                 &mut snap,
                 &scope,
                 &req.principal,
-                &l.bucket,
-                name_key,
+                BucketSel::Id(l.bucket),
                 &authority,
             )
             .await

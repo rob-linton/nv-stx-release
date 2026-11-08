@@ -27,7 +27,7 @@ use nv_stx_metadata::broker::{
 };
 use nv_stx_metadata::records::index::IndexState;
 use nv_stx_types::NamespaceScope;
-use nv_stx_types::id::{NamespaceId, PrincipalId, TenantId};
+use nv_stx_types::id::{BucketId, NamespaceId, PrincipalId, TenantId};
 use nv_stx_types::name::BucketName;
 
 struct Case {
@@ -115,7 +115,7 @@ fn expected_request(name: &str) -> BrokerRequest {
 
 fn list_op() -> BrokerOp {
     BrokerOp::ListIndexes(ListIndexes {
-        bucket: BucketName::new("photos").unwrap(),
+        bucket: BucketId::from_bytes([0x42; 16]).unwrap(),
     })
 }
 
@@ -186,7 +186,7 @@ fn md_broker_wire_golden() {
             count("answer", true),
             count("answer", false)
         ),
-        (5, 14, 8, 22),
+        (5, 15, 8, 22),
         "the fixture's case counts"
     );
     // the pairing: a page answers only a search, an index list only a list of indexes; a refusal either

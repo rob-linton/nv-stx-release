@@ -132,7 +132,7 @@
       },
       "IndexList": {
         "type": "object",
-        "description": "GET /v1/buckets/{bucket}/indexes (S4.2 slice g, API-B09): nv-stx-mgmt-api `indexes::IndexListView`, the bucket's typed indexes (SEAM-03 §3.11 state and watermark, INV-MD-28). Empty when the bucket has none. A response view: clients ignore members they do not know",
+        "description": "GET /v1/namespaces/{namespace_id}/buckets/{bucket_id}/metadata-indexes (ADMIN B/metadata-indexes, S4.2 slice g, API-B09): nv-stx-mgmt-api `indexes::IndexListView`, the bucket's typed indexes (SEAM-03 §3.11 state and watermark, INV-MD-28). Empty when the bucket has none. A response view: clients ignore members they do not know",
         "required": ["indexes"],
         "properties": {
           "indexes": {

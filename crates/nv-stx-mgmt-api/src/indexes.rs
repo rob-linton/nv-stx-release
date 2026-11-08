@@ -1,10 +1,14 @@
 //! The status of one bucket's typed indexes (SEAM-17 API-B09; SEAM-03 §3.11 index state and watermark, INV-MD-28):
-//! `GET /v1/buckets/{bucket}/indexes?tenant_id=<tn_…>&namespace_id=<ns_…>` (S4.2 slice g).
+//! ADMIN `GET B/metadata-indexes` (ADMIN §9.2 L279):
+//! `GET /v1/namespaces/{namespace_id}/buckets/{bucket_id}/metadata-indexes?tenant_id=<tn_…>` (S4.2 slice g).
 //!
 //! The agent forwards the request to the CP-019 broker over `storage.broker.local` (SEAM-03 OD-MD-09) with the
-//! session's principal, admitted as `POST /v1/search` is: the namespace named in the query is a selection, admitted
-//! only through that principal's `Active` membership, then `s3:ListBucket` on the bucket. Every scope, bucket or
-//! authorization miss is one concealed 404.
+//! session's principal, admitted as `POST /v1/search` is: the namespace in the path is a selection, admitted only
+//! through that principal's `Active` membership, then the bucket by ID under that namespace and `s3:ListBucket` on it.
+//! Every scope, bucket or authorization miss is one concealed 404.
+//!
+//! `tenant_id` is a required query word: a namespace's tenant is part of every namespace-domain key, and no record or
+//! session field maps a namespace to its tenant yet (NamespaceDescriptor `0x30` has no body, SEAM-03 OD-MD-36).
 //!
 //! The view is a response view and tolerates unknown members when read, so a newer agent's additions never break an
 //! older `nv-stxctl`. Generations and timestamps are decimal strings (SEAM-17 §3.4).
@@ -12,18 +16,17 @@
 use serde::{Deserialize, Serialize};
 
 /// The route's path template.
-pub const INDEXES_PATH_TEMPLATE: &str = "/v1/buckets/{bucket}/indexes";
-/// The query word naming the tenant (SEAM-02 `tn_…` text).
+pub const INDEXES_PATH_TEMPLATE: &str =
+    "/v1/namespaces/{namespace_id}/buckets/{bucket_id}/metadata-indexes";
+/// The query word naming the namespace's tenant (SEAM-02 `tn_…` text).
 pub const PARAM_TENANT_ID: &str = "tenant_id";
-/// The query word naming the namespace (SEAM-02 `ns_…` text).
-pub const PARAM_NAMESPACE_ID: &str = "namespace_id";
 
-/// The request target for `bucket` in the namespace `namespace_id` of `tenant_id`. The caller passes checked text
-/// (a SEAM-02 `BucketName` and ID texts), which never needs percent-encoding.
+/// The request target for the bucket `bucket_id` of namespace `namespace_id` of `tenant_id`. The caller passes checked
+/// SEAM-02 ID texts, which never need percent-encoding.
 #[must_use]
-pub fn indexes_target(bucket: &str, tenant_id: &str, namespace_id: &str) -> String {
+pub fn indexes_target(namespace_id: &str, bucket_id: &str, tenant_id: &str) -> String {
     format!(
-        "/v1/buckets/{bucket}/indexes?{PARAM_TENANT_ID}={tenant_id}&{PARAM_NAMESPACE_ID}={namespace_id}"
+        "/v1/namespaces/{namespace_id}/buckets/{bucket_id}/metadata-indexes?{PARAM_TENANT_ID}={tenant_id}"
     )
 }
 
@@ -145,14 +148,16 @@ mod tests {
     }
 
     #[test]
-    fn the_target_names_the_bucket_and_both_query_words() {
+    fn the_target_names_the_namespace_the_bucket_and_the_tenant() {
         assert_eq!(
-            indexes_target("photos", "tn_1", "ns_2"),
-            "/v1/buckets/photos/indexes?tenant_id=tn_1&namespace_id=ns_2"
+            indexes_target("ns_2", "bk_3", "tn_1"),
+            "/v1/namespaces/ns_2/buckets/bk_3/metadata-indexes?tenant_id=tn_1"
         );
         assert_eq!(
-            INDEXES_PATH_TEMPLATE.replace("{bucket}", "photos"),
-            indexes_target("photos", "a", "b")
+            INDEXES_PATH_TEMPLATE
+                .replace("{namespace_id}", "ns_2")
+                .replace("{bucket_id}", "bk_3"),
+            indexes_target("ns_2", "bk_3", "tn_1")
                 .split_once('?')
                 .unwrap()
                 .0

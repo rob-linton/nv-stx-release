@@ -5,7 +5,7 @@
 // which nv-stx-agent's management host reaches the CP-019 broker in nv-stx-storage. It is never `nvrpc/1` (SEAM-08
 // OD-RPC-18 (b)). v1 carries two read-only operations: the §3.11 search with a `KeyPrefix` filter over one bucket, behind
 // `POST /v1/search` (S4.2 slice c), and the status of one bucket's typed indexes, behind
-// `GET /v1/buckets/{bucket}/indexes` (S4.2 slice g).
+// `GET /v1/namespaces/{namespace_id}/buckets/{bucket_id}/metadata-indexes` (ADMIN B/metadata-indexes, S4.2 slice g).
 //
 // Frame: an 8-byte header, the ASCII magic "NVMB" and the body length as a big-endian u32, then one message of this
 // file. A request body is at most 65,536 bytes and an answer body at most 4,194,304 bytes; the reader checks the header
@@ -45,10 +45,10 @@ message BrokerRequest {
   ListIndexes list_indexes = 11;
 }
 
-// The typed indexes of one bucket, by name, resolved under the admitted namespace; admitted as a search is
-// (s3:ListBucket on the bucket), with the same concealed refusal.
+// The typed indexes of one bucket, by its 16-byte BucketId, resolved under the admitted namespace; admitted as a search
+// is (s3:ListBucket on the bucket), with the same concealed refusal for a foreign, absent or unlisted bucket.
 message ListIndexes {
-  bytes bucket_name = 1;
+  bytes bucket_id = 1;
 }
 
 message SearchKeyPrefix {

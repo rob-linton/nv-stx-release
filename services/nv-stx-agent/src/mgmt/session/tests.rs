@@ -872,7 +872,7 @@ fn ct_mgt_35_every_documented_operation_is_routed() {
             ops.push((method.to_owned(), path.to_owned()));
         }
     }
-    // 31 = S4.2 g's GET /v1/buckets/{bucket}/indexes beside S4.2 c's POST /v1/search (30), S5c's GET /v1/system/config
+    // 31 = S4.2 g's GET B/metadata-indexes beside S4.2 c's POST /v1/search (30), S5c's GET /v1/system/config
     // (29), S6m's GET /v1/system/audit (28), S6l's resource-policy (27), S6k's topology (26), S6j's resource-ownership
     // (25) and S6h's PUT /v1/system/trust (24)
     assert_eq!(ops.len(), 31, "the routes this host serves: {ops:?}");
@@ -3862,7 +3862,15 @@ fn search_without_a_reachable_broker_is_503() {
     assert_eq!(status, 503, "{body}");
 }
 
-/// `GET /v1/buckets/photos/indexes` for the tenant and namespace of [`search_body`].
+/// The bucket ID text the index-list tests name.
+fn bucket_text() -> String {
+    nv_stx_types::id::BucketId::from_bytes([0x42; 16])
+        .unwrap()
+        .to_text()
+}
+
+/// `GET /v1/namespaces/{ns}/buckets/{bk}/metadata-indexes?tenant_id=…` for the tenant and namespace of
+/// [`search_body`] and [`bucket_text`].
 fn indexes_target() -> String {
     let t = nv_stx_types::id::TenantId::from_bytes([0x11; 16])
         .unwrap()
@@ -3870,7 +3878,7 @@ fn indexes_target() -> String {
     let n = nv_stx_types::id::NamespaceId::from_bytes([0x22; 16])
         .unwrap()
         .to_text();
-    nv_stx_mgmt_api::indexes::indexes_target("photos", &t, &n)
+    nv_stx_mgmt_api::indexes::indexes_target(&n, &bucket_text(), &t)
 }
 
 fn ready_list() -> nv_stx_metadata::broker::BrokerAnswer {
@@ -3898,7 +3906,7 @@ fn index_list_forwards_the_session_principal_and_renders_the_list() {
     let token = login(&h, "admin");
     let bearer = format!("Bearer {token}");
     let (_, _, me) = ask(&h, &with_auth("GET", ME_PATH, Some(&bearer)));
-    // ALLOW: an unrestricted session; its principal, never a query word, goes to the broker
+    // ALLOW: an unrestricted session; its principal, never a path or query word, goes to the broker
     let (status, _, body) = ask(&h, &with_auth("GET", &indexes_target(), Some(&bearer)));
     assert_eq!(status, 200, "{body}");
     assert_eq!(
@@ -3920,7 +3928,7 @@ fn index_list_forwards_the_session_principal_and_renders_the_list() {
     let BrokerOp::ListIndexes(l) = &r.op else {
         panic!("not a list of indexes: {r:?}")
     };
-    assert_eq!(l.bucket.as_str(), "photos");
+    assert_eq!(l.bucket.as_bytes(), &[0x42; 16]);
 }
 
 #[test]
@@ -3935,7 +3943,7 @@ fn index_list_refuses_before_the_broker_and_passes_its_concealed_404_through() {
     let token = login(&h, "admin");
     let bearer = format!("Bearer {token}");
     let target = indexes_target();
-    // DENY: no session 401; the restricted claim session 403; a malformed bucket or query 400; none reaches the broker
+    // DENY: no session 401; the restricted claim session 403; a malformed ID or query 400; none reaches the broker
     let (status, _, _) = ask(&h, &with_auth("GET", &target, None));
     assert_eq!(status, 401);
     let (status, _, body) = ask(
@@ -3948,15 +3956,21 @@ fn index_list_refuses_before_the_broker_and_passes_its_concealed_404_through() {
         "{body}"
     );
     let (path, query) = target.split_once('?').unwrap();
-    let (tenant_word, namespace_word) = query.split_once('&').unwrap();
+    let bk = bucket_text();
+    let ns = path.split('/').nth(3).unwrap().to_owned();
     for bad in [
         path.to_owned(),
-        format!("{path}?{tenant_word}"),
-        format!("{path}?{query}&{tenant_word}"),
-        format!("{path}?{query}&principal_id=x"),
-        format!("{path}?{namespace_word}&tenant_id=tn_nope"),
+        format!("{path}?{query}&{query}"),
+        format!("{path}?{query}&namespace_id={ns}"),
+        format!("{path}?tenant_id=tn_nope"),
         format!("{path}?{query}&"),
-        target.replace("/photos/", "/Not_A_Bucket/"),
+        format!(
+            "{path}?TENANT_ID={}",
+            query.trim_start_matches("tenant_id=")
+        ),
+        target.replace(&bk, "photos"),
+        target.replace(&bk, &ns),
+        target.replace(&ns, &bk),
     ] {
         let (status, _, body) = ask(&h, &with_auth("GET", &bad, Some(&bearer)));
         assert_eq!(status, 400, "{bad}: {body}");
@@ -3965,9 +3979,7 @@ fn index_list_refuses_before_the_broker_and_passes_its_concealed_404_through() {
         seen.lock().unwrap().is_empty(),
         "no broker call before the checks"
     );
-    // ALLOW the order of the words: either order reaches the broker
-    let swapped = format!("{path}?{namespace_word}&{tenant_word}");
-    let (status, _, body) = ask(&h, &with_auth("GET", &swapped, Some(&bearer)));
+    let (status, _, body) = ask(&h, &with_auth("GET", &target, Some(&bearer)));
     // the broker's concealed refusal is the same 404 an unknown route gets
     let (unknown, _, unknown_body) = ask(&h, &with_auth("GET", "/v1/no-such-route", Some(&bearer)));
     assert_eq!((status, unknown), (404, 404), "{body}");

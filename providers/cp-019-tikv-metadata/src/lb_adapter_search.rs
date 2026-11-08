@@ -54,7 +54,7 @@ use nv_stx_types::{Cbe, NamespaceScope, PolicyGuardKey, PolicyGuardSet};
 use super::resolve::{TOKEN_LIFETIME_MS, sha256};
 use super::{
     EndpointDirectory, GuardStandIns, HolderDirectory, LbAdapter, PolicySnapshot, PolicyStateStore,
-    ServiceAssignments, error, read_bucket, stored_facts, stripe_generation,
+    ServiceAssignments, error, read_bucket, read_bucket_by_id, stored_facts, stripe_generation,
 };
 use crate::token_seal::{Expect, TokenRootRing};
 
@@ -67,6 +67,15 @@ pub(super) fn concealed() -> NvStxError {
 struct Binding {
     principal_hash: [u8; 32],
     query_fingerprint: [u8; 32],
+}
+
+/// The bucket a broker request names: a search's by name (with its catalog key), a list of indexes' by ID (ADMIN
+/// `B/` routes).
+pub(super) enum BucketSel<'a> {
+    /// By name, through the catalog `0x02`.
+    Name(&'a BucketName, Vec<u8>),
+    /// By ID: the record `0x03`, then the same catalog read by its name, which must name this ID.
+    Id(BucketId),
 }
 
 /// The admitted search: the bucket and the namespace policy generation the cursor binds to.
@@ -147,7 +156,13 @@ where
         };
         let mut snap = self.ports.store.snapshot().await?;
         let admitted = self
-            .admit(&mut snap, &scope, &req.principal, &s.bucket, name_key, &authority)
+            .admit(
+                &mut snap,
+                &scope,
+                &req.principal,
+                BucketSel::Name(&s.bucket, name_key),
+                &authority,
+            )
             .await
             .inspect_err(|e| {
                 if e.code() == md::MD_VALUE_MALFORMED || e.code() == md::MD_OWNERSHIP_MISMATCH {
@@ -346,14 +361,14 @@ where
 
     /// Step 5's admission, in the search's own snapshot: stripe 0, the principal's membership, the bucket and the
     /// `s3:ListBucket` decision. Every refusal is the one concealed answer. The list of a bucket's indexes is admitted
-    /// by the same function, so both answer a denied, foreign or absent bucket alike.
+    /// by the same function (its bucket by ID, read after the membership as a name is), so both answer a denied,
+    /// foreign or absent bucket alike.
     pub(super) async fn admit<Q: PolicySnapshot>(
         &self,
         snap: &mut Q,
         scope: &NamespaceScope,
         principal: &PrincipalId,
-        bucket_name: &BucketName,
-        name_key: Vec<u8>,
+        bucket: BucketSel<'_>,
         authority: &super::NamespaceAuthorityStandIn,
     ) -> Result<Admitted, NvStxError> {
         // SEAM-03 INV-MD-16: NsPolicy stripe 0 is structural; a namespace without it is not served (concealed)
@@ -391,10 +406,15 @@ where
         }) else {
             return Err(concealed());
         };
-        // SEAM-03 INV-MD-05: a name of another namespace is not under this namespace's key; the same answer as none
-        let Some((bucket, policy)) =
-            read_bucket(snap, scope, bucket_name.as_str().as_bytes(), name_key).await?
-        else {
+        // SEAM-03 INV-MD-05: a name or an ID of another namespace is not under this namespace's key; the same answer as
+        // none
+        let found = match bucket {
+            BucketSel::Name(name, name_key) => {
+                read_bucket(snap, scope, name.as_str().as_bytes(), name_key).await?
+            }
+            BucketSel::Id(id) => read_bucket_by_id(snap, scope, id).await?,
+        };
+        let Some((bucket, policy)) = found else {
             return Err(concealed());
         };
         let bucket_id = bucket.context.bucket;

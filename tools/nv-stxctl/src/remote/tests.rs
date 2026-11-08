@@ -2170,24 +2170,30 @@ fn namespace_text() -> String {
     NamespaceId::from_bytes([0x22; 16]).unwrap().to_text()
 }
 
+fn bucket_id_text() -> String {
+    BucketId::from_bytes([0x42; 16]).unwrap().to_text()
+}
+
 fn index_list_command() -> Command {
     Command::IndexList {
         tenant: tenant_text(),
         namespace: namespace_text(),
-        bucket: "photos".to_owned(),
+        bucket_id: bucket_id_text(),
     }
 }
 
-/// `index list` (S4.2 g). ALLOW: the verb parses, sends `GET /v1/buckets/{bucket}/indexes` with `tenant_id` and
-/// `namespace_id` in the query, and the answer renders as FIELD STATE GENERATION REQUIRED WATERMARK-TS FRONTIER rows
-/// (`-` for no watermark). DENY: a missing scope option, a value that is no ID or no bucket name (it would reach the
-/// target) and `--prefix` on this verb are usage errors; the concealed 404 exits non-zero with the problem.
+/// `index list` (S4.2 g, ADMIN `GET B/metadata-indexes`). ALLOW: the verb parses, sends
+/// `GET /v1/namespaces/{namespace_id}/buckets/{bucket_id}/metadata-indexes?tenant_id=<id>`, and the answer renders as
+/// FIELD STATE GENERATION REQUIRED WATERMARK-TS FRONTIER rows (`-` for no watermark). DENY: a missing option, a value
+/// that is no ID of its kind (it would reach the target), a bucket name for `--bucket-id`, `--bucket` (search's) and
+/// `--prefix` on this verb, and `--bucket-id` on `search` are usage errors; the concealed 404 exits non-zero with the
+/// problem.
 #[test]
 fn the_index_list_verb_parses_sends_its_target_and_renders_its_table() {
     let g = ["--endpoint", "https://h:1", "--ca-file", "/c"];
     let parse = |words: &[&str]| parse_argv(&[&g[..], words].concat()).map(|r| r.command);
-    let (tn, ns) = (tenant_text(), namespace_text());
-    let (tn, ns) = (tn.as_str(), ns.as_str());
+    let (tn, ns, bk) = (tenant_text(), namespace_text(), bucket_id_text());
+    let (tn, ns, bk) = (tn.as_str(), ns.as_str(), bk.as_str());
     let base = [
         "index",
         "list",
@@ -2195,60 +2201,60 @@ fn the_index_list_verb_parses_sends_its_target_and_renders_its_table() {
         tn,
         "--namespace",
         ns,
-        "--bucket",
-        "photos",
+        "--bucket-id",
+        bk,
     ];
     assert_eq!(parse(&base), Ok(index_list_command()));
-    assert!(
-        USAGE
-            .contains("index list --tenant <tenant_id> --namespace <namespace_id> --bucket <name>")
-    );
+    assert!(USAGE.contains(
+        "index list --tenant <tenant_id> --namespace <namespace_id> --bucket-id <bucket_id>"
+    ));
     let other_tenant = format!("{tn}&namespace_id={ns}");
-    let other_tenant = other_tenant.as_str();
+    let other_bucket = format!("{bk}/../{bk}");
+    let index_list = |t: &'static str, v: &str| -> Vec<String> {
+        let mut words: Vec<String> = base.iter().map(|w| (*w).to_owned()).collect();
+        let at = words.iter().position(|w| w == t).unwrap() + 1;
+        v.clone_into(&mut words[at]);
+        words
+    };
+    let swapped = [
+        index_list("--tenant", "tn_x"),
+        index_list("--tenant", &other_tenant),
+        index_list("--namespace", bk),
+        index_list("--bucket-id", "photos"),
+        index_list("--bucket-id", ns),
+        index_list("--bucket-id", &other_bucket),
+    ];
+    for bad in &swapped {
+        let bad: Vec<&str> = bad.iter().map(String::as_str).collect();
+        assert!(parse(&bad).is_err(), "{bad:?}");
+    }
     for bad in [
         &base[..6],
         &[
             "index",
             "list",
             "--tenant",
-            "tn_x",
+            tn,
             "--namespace",
             ns,
             "--bucket",
             "photos",
         ],
-        &[
-            "index",
-            "list",
-            "--tenant",
-            other_tenant,
-            "--namespace",
-            ns,
-            "--bucket",
-            "photos",
-        ],
-        &[
-            "index",
-            "list",
-            "--tenant",
-            tn,
-            "--namespace",
-            ns,
-            "--bucket",
-            "Not_A_Bucket",
-        ],
-        &[
-            "index",
-            "list",
-            "--tenant",
-            tn,
-            "--namespace",
-            ns,
-            "--bucket",
-            "a/../b",
-        ],
+        &[&base[..], &["--bucket", "photos"]].concat(),
         &[&base[..], &["--prefix", "a/"]].concat(),
         &[&base[..], &["--page-size", "5"]].concat(),
+        &[
+            "search",
+            "--tenant",
+            tn,
+            "--namespace",
+            ns,
+            "--bucket",
+            "photos",
+            "--bucket-id",
+            bk,
+        ],
+        &["trust", "show", "--bucket-id", bk],
     ] {
         assert!(parse(bad).is_err(), "{bad:?}");
     }
@@ -2269,7 +2275,7 @@ fn the_index_list_verb_parses_sends_its_target_and_renders_its_table() {
     assert_eq!(
         lines,
         vec![format!(
-            "GET /v1/buckets/photos/indexes?tenant_id={tn}&namespace_id={ns} HTTP/1.1"
+            "GET /v1/namespaces/{ns}/buckets/{bk}/metadata-indexes?tenant_id={tn} HTTP/1.1"
         )]
     );
     assert_eq!(String::from_utf8(out).unwrap(), table);

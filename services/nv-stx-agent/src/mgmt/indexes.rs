@@ -1,12 +1,16 @@
-//! `GET /v1/buckets/{bucket}/indexes?tenant_id=<tn_…>&namespace_id=<ns_…>` (SEAM-17 API-B09; SEAM-03 §3.11, INV-MD-28,
-//! OD-MD-09; S4.2 slice g): the status of one bucket's typed indexes, answered by the CP-019 broker in nv-stx-storage
-//! over `storage.broker.local` (SEAM-12 0x0026), through the search's client.
+//! ADMIN `GET B/metadata-indexes` (ADMIN §9.2 L279):
+//! `GET /v1/namespaces/{namespace_id}/buckets/{bucket_id}/metadata-indexes?tenant_id=<tn_…>` (SEAM-17 API-B09; SEAM-03
+//! §3.11, INV-MD-28, OD-MD-09; S4.2 slice g): the status of one bucket's typed indexes, answered by the CP-019 broker
+//! in nv-stx-storage over `storage.broker.local` (SEAM-12 0x0026), through the search's client.
 //!
-//! - **Principal.** The session's own principal is forwarded, never a query word. The namespace named in the query is
-//!   a selection: the broker admits it only through that principal's `Active` membership, then `s3:ListBucket` on the
-//!   bucket, exactly as for `POST /v1/search`. Every scope, bucket or authorization miss is the one concealed 404.
+//! - **Principal.** The session's own principal is forwarded, never a path or query word. The namespace in the path is
+//!   a selection: the broker admits it only through that principal's `Active` membership, then reads the bucket by ID
+//!   under that namespace and decides `s3:ListBucket` on it, exactly as for `POST /v1/search`. Every scope, bucket or
+//!   authorization miss is the one concealed 404.
+//! - **Tenant.** `tenant_id` is the one query word, required: a namespace's tenant is part of every namespace-domain
+//!   key, and neither the session nor any record maps a namespace to its tenant yet (SEAM-03 OD-MD-36).
 //! - **Order.** The session (401, before this handler); the claim's restricted host-maintenance session is 403 before
-//!   the query is parsed; the bucket and the query (400 on any shape error: a name that is no bucket name, a missing,
+//!   the target is parsed; the IDs and the query (400 on any shape error: an ID that is not its kind's text, a missing,
 //!   repeated or unknown word); no broker attached, or none reachable, is 503; then the broker's answer: the list
 //!   (200), or its refusal code rendered as a problem. An answer of the wrong kind (a search page) is 503, never shown.
 
@@ -17,12 +21,10 @@ use nv_stx_metadata::broker::{
 };
 use nv_stx_metadata::records::index::IndexState;
 use nv_stx_mgmt_api::indexes::{
-    IndexListView, IndexStateView, IndexStatusView, IndexWatermarkView, PARAM_NAMESPACE_ID,
-    PARAM_TENANT_ID,
+    IndexListView, IndexStateView, IndexStatusView, IndexWatermarkView, PARAM_TENANT_ID,
 };
 use nv_stx_types::NamespaceScope;
-use nv_stx_types::id::{NamespaceId, TenantId};
-use nv_stx_types::name::BucketName;
+use nv_stx_types::id::{BucketId, NamespaceId, TenantId};
 
 use super::local::{ClaimHost, Refusal};
 use super::session::Answer;
@@ -31,41 +33,33 @@ fn malformed() -> Answer {
     Answer::Refused(Refusal::problem(err::ERR_MALFORMED_MESSAGE))
 }
 
-/// The broker request for `bucket` and the query string `query` (without `?`) on behalf of `v`'s principal, or the
-/// 400 a malformed one gets. Each of the two words exactly once; any other word is refused, never ignored.
+/// The broker request for the path's `namespace_id` and `bucket_id` and the query string `query` (without `?`) on
+/// behalf of `v`'s principal, or the 400 a malformed one gets. `tenant_id` exactly once; any other word is refused,
+/// never ignored.
 fn request_of(
-    bucket: &str,
+    namespace_id: &str,
+    bucket_id: &str,
     query: Option<&str>,
     v: &VerifiedSession,
 ) -> Result<BrokerRequest, Answer> {
-    let bucket = BucketName::new(bucket).map_err(|_| malformed())?;
-    let (mut tenant, mut namespace) = (None, None);
+    let namespace = NamespaceId::parse_text(namespace_id).map_err(|_| malformed())?;
+    let bucket = BucketId::parse_text(bucket_id).map_err(|_| malformed())?;
+    let mut tenant = None;
     for seg in query
         .filter(|q| !q.is_empty())
         .into_iter()
         .flat_map(|q| q.split('&'))
     {
-        let (k, val) = seg.split_once('=').ok_or_else(malformed)?;
-        let slot = match k {
-            PARAM_TENANT_ID => &mut tenant,
-            PARAM_NAMESPACE_ID => &mut namespace,
+        match seg.split_once('=') {
+            Some((PARAM_TENANT_ID, val)) if tenant.is_none() => tenant = Some(val),
             _ => return Err(malformed()),
-        };
-        if slot.replace(val).is_some() {
-            return Err(malformed());
         }
     }
-    let (Some(t), Some(n)) = (tenant, namespace) else {
-        return Err(malformed());
-    };
-    let scope = NamespaceScope {
-        tenant: TenantId::parse_text(t).map_err(|_| malformed())?,
-        namespace: NamespaceId::parse_text(n).map_err(|_| malformed())?,
-    };
+    let tenant = TenantId::parse_text(tenant.ok_or_else(malformed)?).map_err(|_| malformed())?;
     Ok(BrokerRequest {
-        // SEAM-03 INV-MD-02: the verified session's principal, never a query word
+        // SEAM-03 INV-MD-02: the verified session's principal, never a path or query word
         principal: v.principal_id,
-        scope,
+        scope: NamespaceScope { tenant, namespace },
         trace: None,
         op: BrokerOp::ListIndexes(ListIndexes { bucket }),
     })
@@ -96,9 +90,11 @@ fn view_of(l: IndexList) -> IndexListView {
     }
 }
 
-/// `GET /v1/buckets/{bucket}/indexes` for the verified session `v`; `query` is the target's query string.
+/// `GET /v1/namespaces/{namespace_id}/buckets/{bucket_id}/metadata-indexes` for the verified session `v`; `query` is
+/// the target's query string.
 pub(crate) async fn list(
-    bucket: &str,
+    namespace_id: &str,
+    bucket_id: &str,
     query: Option<&str>,
     v: &VerifiedSession,
     host: &ClaimHost,
@@ -107,7 +103,7 @@ pub(crate) async fn list(
     if v.restriction == Restriction::HostMaintenance {
         return Answer::Refused(Refusal::problem(auz::AUZ_DENIED));
     }
-    let request = match request_of(bucket, query, v) {
+    let request = match request_of(namespace_id, bucket_id, query, v) {
         Ok(r) => r,
         Err(a) => return a,
     };

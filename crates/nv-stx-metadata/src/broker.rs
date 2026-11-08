@@ -1,8 +1,8 @@
 //! SEAM-03 OD-MD-09: the broker protocol v1 on `storage.broker.local` (SEAM-12 listener 0x0026), the local channel by
 //! which nv-stx-agent's management host reaches the CP-019 broker in nv-stx-storage (never `nvrpc/1`, SEAM-08
 //! OD-RPC-18 (b)). v1 carries two read-only operations: the §3.11 search with a `KeyPrefix` filter over one bucket
-//! (`POST /v1/search`, S4.2 slice c), and the status of one bucket's typed indexes (`GET /v1/buckets/{bucket}/indexes`,
-//! S4.2 slice g).
+//! (`POST /v1/search`, S4.2 slice c), and the status of one bucket's typed indexes, by bucket ID (ADMIN
+//! `GET B/metadata-indexes`, S4.2 slice g).
 //!
 //! - **Frame:** an 8-byte header, `b"NVMB"` and the body length as a big-endian `u32`, then the prost body. The header
 //!   is checked against the direction's bound ([`REQUEST_MAX`], [`ANSWER_MAX`]) before any body byte is read or
@@ -23,7 +23,7 @@ use core::num::NonZeroU16;
 
 use nv_stx_errors::ErrorCode;
 use nv_stx_types::NamespaceScope;
-use nv_stx_types::id::{NamespaceId, PrincipalId, TenantId};
+use nv_stx_types::id::{BucketId, NamespaceId, PrincipalId, TenantId};
 use nv_stx_types::name::BucketName;
 use prost::Message;
 
@@ -136,20 +136,11 @@ pub enum BrokerOp {
     ListIndexes(ListIndexes),
 }
 
-/// The typed indexes of one named bucket: what each is, its state and its watermark.
-#[derive(Clone, PartialEq, Eq)]
+/// The typed indexes of one bucket, by ID (ADMIN `B/metadata-indexes`): what each is, its state and its watermark.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ListIndexes {
-    /// The bucket, by name, resolved under the admitted namespace.
-    pub bucket: BucketName,
-}
-
-impl core::fmt::Debug for ListIndexes {
-    // the same rendering as a search's bucket: only its length
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("ListIndexes")
-            .field("bucket_len", &self.bucket.as_str().len())
-            .finish()
-    }
+    /// The bucket, by ID, resolved under the admitted namespace (a bucket of another namespace is not there).
+    pub bucket: BucketId,
 }
 
 /// An index watermark (SEAM-03 §3.11 `IndexWatermark`, INV-MD-28): every outbox event of the namespace at or below
@@ -300,7 +291,7 @@ pub mod pb {
     #[derive(Clone, PartialEq, ::prost::Message)]
     pub struct ListIndexes {
         #[prost(bytes = "vec", tag = "1")]
-        pub bucket_name: Vec<u8>,
+        pub bucket_id: Vec<u8>,
     }
 
     /// `SearchKeyPrefix`.
@@ -525,7 +516,7 @@ pub fn encode_request(r: &BrokerRequest) -> Result<Vec<u8>, BrokerReject> {
         BrokerOp::ListIndexes(l) => (
             None,
             Some(pb::ListIndexes {
-                bucket_name: l.bucket.as_str().as_bytes().to_vec(),
+                bucket_id: l.bucket.as_bytes().to_vec(),
             }),
         ),
     };
@@ -588,7 +579,11 @@ pub fn decode_request(bytes: &[u8]) -> Result<BrokerRequest, BrokerReject> {
                 scope,
                 trace,
                 op: BrokerOp::ListIndexes(ListIndexes {
-                    bucket: bucket_of(&l.bucket_name)?,
+                    bucket: id(
+                        &l.bucket_id,
+                        BucketId::from_bytes,
+                        "bucket_id is not a 16-byte non-zero id",
+                    )?,
                 }),
             });
         }

@@ -145,7 +145,7 @@ fn the_frame_header_is_bounded_before_the_body() {
 fn list_request() -> BrokerRequest {
     BrokerRequest {
         op: BrokerOp::ListIndexes(ListIndexes {
-            bucket: BucketName::new("photos").unwrap(),
+            bucket: BucketId::from_bytes([0x42; 16]).unwrap(),
         }),
         ..search(b"", 1, None)
     }
@@ -168,7 +168,7 @@ fn ready(field: &str) -> IndexStatus {
 fn a_list_of_indexes_round_trips_and_carries_exactly_one_operation() {
     let r = list_request();
     assert_eq!(decode_request(&encode_request(&r).unwrap()).unwrap(), r);
-    // DENY: both operations, a bucket name that is not one
+    // DENY: both operations, a bucket ID that is all zero or not 16 bytes
     let mut w = pb::BrokerRequest::decode(encode_request(&r).unwrap().as_slice()).unwrap();
     let mut both = w.clone();
     both.search =
@@ -179,7 +179,9 @@ fn a_list_of_indexes_round_trips_and_carries_exactly_one_operation() {
         decode_request(&both.encode_to_vec()).unwrap_err().why,
         "more than one operation"
     );
-    w.list_indexes.as_mut().unwrap().bucket_name = b"Not_A_Bucket".to_vec();
+    w.list_indexes.as_mut().unwrap().bucket_id = vec![0; 16];
+    assert!(decode_request(&w.encode_to_vec()).is_err());
+    w.list_indexes.as_mut().unwrap().bucket_id = vec![0x42; 17];
     assert!(decode_request(&w.encode_to_vec()).is_err());
 }
 

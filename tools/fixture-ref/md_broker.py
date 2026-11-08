@@ -64,7 +64,10 @@ def search(bucket=b"photos", prefix=b"a/", page=1000, cursor=b"", ct=b""):
     return f_bytes(1, bucket) + f_bytes(2, prefix) + f_varint(3, page) + f_bytes(4, cursor) + f_bytes(5, ct)
 
 
-def list_indexes(bucket=b"photos"):
+BUCKET = bytes([0x42] * 16)
+
+
+def list_indexes(bucket=BUCKET):
     return f_bytes(1, bucket)
 
 
@@ -159,11 +162,13 @@ CASES = [
     ("answer-long-etag", "answer", "reject", "a hit etag of 65 bytes", answer(pg=page(hits=[hit(etag=b"e" * 65)]))),
     ("answer-long-next", "answer", "reject", "next 4,097 bytes", answer(pg=page(nxt=bytes(4097)))),
     # S4.2 slice g: list_indexes (request tag 11) and its index list (answer tag 3)
-    ("request-list-indexes", "request", "ok", "list_indexes of photos, no trace",
+    ("request-list-indexes", "request", "ok", "list_indexes of bucket 0x42..., no trace",
      request(with_op=False, li=list_indexes())),
     ("request-two-ops", "request", "reject", "search and list_indexes both present", request(li=list_indexes())),
-    ("request-list-bad-bucket", "request", "reject", "list_indexes bucket_name not a bucket name",
-     request(with_op=False, li=list_indexes(bucket=b"Not_A_Bucket"))),
+    ("request-list-zero-bucket", "request", "reject", "list_indexes bucket_id all zero",
+     request(with_op=False, li=list_indexes(bucket=bytes(16)))),
+    ("request-list-short-bucket", "request", "reject", "list_indexes bucket_id 15 bytes",
+     request(with_op=False, li=list_indexes(bucket=bytes([0x42] * 15)))),
     ("answer-indexes-building", "answer", "ok", "content_type Building, generation 1, no watermark",
      indexes_answer()),
     ("answer-indexes-ready", "answer", "ok", "content_type Ready, generation 2, watermark ts 9 frontier [3, 0]",

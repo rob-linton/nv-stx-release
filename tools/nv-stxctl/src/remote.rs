@@ -78,9 +78,8 @@ use nv_stx_mgmt_api::resource_policy::{NodeResourcePolicyView, resource_policy_p
 use nv_stx_mgmt_api::topology::{NodeTopologyView, topology_path};
 use nv_stx_mgmt_api::trust::TRUST_PATH;
 use nv_stx_types::id::{
-    ConsoleBindingId, NamespaceId, NodeId, OperationId, PackageUploadId, TenantId,
+    BucketId, ConsoleBindingId, NamespaceId, NodeId, OperationId, PackageUploadId, TenantId,
 };
-use nv_stx_types::name::BucketName;
 use rustls::pki_types::ServerName;
 use rustls::{ClientConnection, StreamOwned};
 
@@ -106,7 +105,7 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      config show\n          \
      me show\n          \
      search --tenant <tenant_id> --namespace <namespace_id> --bucket <name> [--prefix <p>] [--content-type <t>] [--page-size <n>] [--cursor <cursor>]\n          \
-     index list --tenant <tenant_id> --namespace <namespace_id> --bucket <name>\n          \
+     index list --tenant <tenant_id> --namespace <namespace_id> --bucket-id <bucket_id>\n          \
      trust show\n          \
      trust update --file <policy.json> --if-match <generation> --idempotency-key <key>\n          \
      trust reprovision --file <policy.json> [--over-unreadable <n>]   (local: sudo, agent.admin.local; no --endpoint)\n          \
@@ -164,7 +163,7 @@ pub(crate) const CLI_CALLS: &[(&str, &str)] = &[
     ("config show", "system.config.get"),
     ("me show", "me.get"),
     ("search", "search.query"),
-    ("index list", "buckets.indexes.list"),
+    ("index list", "namespaces.buckets.metadata_indexes.list"),
     ("trust show", "system.trust.get"),
     ("trust update", "system.trust.update"),
     ("operations list", "operations.list"),
@@ -262,13 +261,14 @@ pub(crate) enum Command {
     /// /v1/search` with this JSON body. The table is KEY SIZE ETAG LAST-MODIFIED-MS; the next cursor
     /// goes to stderr.
     Search(nv_stx_mgmt_api::search::SearchRequest),
-    /// `index list --tenant <id> --namespace <id> --bucket <name>` (S4.2 g): `GET /v1/buckets/{bucket}/indexes` with
-    /// `tenant_id` and `namespace_id` in the query, each checked text (a SEAM-02 ID text, a bucket name), so no
-    /// argument can reshape the target. The table is FIELD STATE GENERATION REQUIRED WATERMARK-TS FRONTIER.
+    /// `index list --tenant <id> --namespace <id> --bucket-id <id>` (S4.2 g; ADMIN `GET B/metadata-indexes`):
+    /// `GET /v1/namespaces/{namespace_id}/buckets/{bucket_id}/metadata-indexes?tenant_id=<id>`, each a checked SEAM-02
+    /// ID text, so no argument can reshape the target. The table is FIELD STATE GENERATION REQUIRED WATERMARK-TS
+    /// FRONTIER.
     IndexList {
         tenant: String,
         namespace: String,
-        bucket: String,
+        bucket_id: String,
     },
     /// `trust show` (S6-R21): `GET /v1/system/trust`.
     TrustShow,
@@ -674,9 +674,9 @@ pub(crate) fn get_target(c: &Command) -> Option<String> {
         Command::IndexList {
             tenant,
             namespace,
-            bucket,
+            bucket_id,
         } => Some(nv_stx_mgmt_api::indexes::indexes_target(
-            bucket, tenant, namespace,
+            namespace, bucket_id, tenant,
         )),
         Command::NodeShow(None)
         | Command::NodeRoles(None)
@@ -868,6 +868,8 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
     // S4.2 c: `search`'s own options (with --page-size and --cursor)
     let (mut tenant, mut namespace, mut bucket, mut prefix) = (None, None, None, None);
     let mut content_type = None;
+    // S4.2 g: `index list`'s bucket, by ID (ADMIN `B/metadata-indexes`)
+    let mut bucket_id = None;
     let mut it = argv.iter();
     let mut words = Vec::new();
     while let Some(&a) = it.next() {
@@ -886,6 +888,7 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
             "--tenant" => &mut tenant,
             "--namespace" => &mut namespace,
             "--bucket" => &mut bucket,
+            "--bucket-id" => &mut bucket_id,
             "--prefix" => &mut prefix,
             "--content-type" => &mut content_type,
             _ if a.starts_with("--") => return Err(format!("unknown option {a}")),
@@ -993,19 +996,21 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
             })
         }
         (["index", "list"], None) => {
-            let (Some(t), Some(n), Some(b)) = (tenant, namespace, bucket) else {
-                return Err("index list needs --tenant, --namespace and --bucket".to_owned());
+            // no route lists a namespace's buckets yet, so the bucket is named by its ID, never resolved here
+            let (Some(t), Some(n), Some(b)) = (tenant, namespace, bucket_id) else {
+                return Err("index list needs --tenant, --namespace and --bucket-id".to_owned());
             };
             // each value goes into the request target: only checked text, never percent-encoded
             TenantId::parse_text(t)
                 .map_err(|_| format!("--tenant {t} is not a tenant ID (tn_…)"))?;
             NamespaceId::parse_text(n)
                 .map_err(|_| format!("--namespace {n} is not a namespace ID (ns_…)"))?;
-            BucketName::new(b).map_err(|_| format!("--bucket {b} is not a bucket name"))?;
+            BucketId::parse_text(b)
+                .map_err(|_| format!("--bucket-id {b} is not a bucket ID (bk_…)"))?;
             Command::IndexList {
                 tenant: t.to_owned(),
                 namespace: n.to_owned(),
-                bucket: b.to_owned(),
+                bucket_id: b.to_owned(),
             }
         }
         (["trust", "show"], None) => Command::TrustShow,
@@ -1032,7 +1037,7 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
                  `node topology show [--node <node_id>]`, `node resource-policy get [--node <node_id>]`, \
                  `system health show`, `system audit list [--page-size <n>] [--cursor <cursor>]`, `config show`, `me show`, \
                  `search --tenant <id> --namespace <id> --bucket <name> [--prefix <p>]`, \
-                 `index list --tenant <id> --namespace <id> --bucket <name>`, `trust show`, `operations list`, `operations show <op_id>`, \
+                 `index list --tenant <id> --namespace <id> --bucket-id <id>`, `trust show`, `operations list`, `operations show <op_id>`, \
                  `plugins upload <file.nvx> [--resume <upload_id>]`, \
                  `plugins uploads show|delete <upload_id>` and `console bindings show <binding_id>`"
                     .to_owned(),
@@ -1052,13 +1057,16 @@ pub(crate) fn parse_argv_with(argv: &[&str], fb: &Fallback) -> Result<Remote, St
     if (prefix.is_some() || content_type.is_some()) && !matches!(command, Command::Search(_)) {
         return Err("--prefix and --content-type belong to `search` only".to_owned());
     }
-    if (tenant.is_some() || namespace.is_some() || bucket.is_some())
+    if (tenant.is_some() || namespace.is_some())
         && !matches!(command, Command::Search(_) | Command::IndexList { .. })
     {
-        return Err(
-            "--tenant, --namespace and --bucket belong to `search` and `index list` only"
-                .to_owned(),
-        );
+        return Err("--tenant and --namespace belong to `search` and `index list` only".to_owned());
+    }
+    if bucket.is_some() && !matches!(command, Command::Search(_)) {
+        return Err("--bucket belongs to `search` only".to_owned());
+    }
+    if bucket_id.is_some() && !matches!(command, Command::IndexList { .. }) {
+        return Err("--bucket-id belongs to `index list` only".to_owned());
     }
     if node_flag.is_some()
         && !matches!(
