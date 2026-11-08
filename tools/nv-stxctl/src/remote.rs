@@ -100,6 +100,7 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      plugins uploads show <upload_id>\n          \
      plugins uploads delete <upload_id>\n          \
      console bindings show <binding_id>\n          \
+     console devices list   (--authority console, pinned by --pin sha256:<console ca_sha256>, not --ca-file)\n          \
      profile list\n          \
      profile show [<name>]";
 /// The operations collection (SEAM-17 §3.4; S6-R17).
@@ -159,7 +160,7 @@ pub(crate) const CLI_CALLS: &[(&str, &str)] = &[
 /// Exit 2: usage or request invalid.
 pub(crate) const EXIT_USAGE: u8 = 2;
 /// Exit 1: internal or unexpected.
-const EXIT_INTERNAL: u8 = 1;
+pub(crate) const EXIT_INTERNAL: u8 = 1;
 /// Exit 13: transport failure with nothing done.
 const EXIT_TRANSPORT: u8 = 13;
 /// Connect, read and write deadline.
@@ -914,13 +915,13 @@ fn request_error(e: RequestError, host_header: &str) -> String {
 /// A request that got no answer; `sent` once a request byte may have reached the node (after the verified handshake).
 #[derive(Debug)]
 pub(crate) struct Failure {
-    msg: String,
-    sent: bool,
+    pub(crate) msg: String,
+    pub(crate) sent: bool,
 }
 
 /// The exit of `f`: a mutation that may have reached the node is `outcome_unknown` (12), everything else is
 /// `transport_failure` with nothing done (13).
-fn transport_exit(f: &Failure, mutation: bool) -> u8 {
+pub(crate) fn transport_exit(f: &Failure, mutation: bool) -> u8 {
     // SEAM-20 INV-ERR-14: a missing response to a mutation is never success and never "nothing done"
     if mutation && f.sent {
         exit_code(ErrorKind::OutcomeUnknown, Effect::Unknown).unwrap_or(EXIT_INTERNAL)
@@ -952,24 +953,38 @@ fn print_identity(r: &Remote, pin: MgmtPin, err: &mut impl Write) {
 
 /// Sends the request `parts` (written in order) over a new pinned connection; returns the status and body.
 fn exchange(r: &Remote, pin: MgmtPin, parts: &[&[u8]]) -> Result<(u16, Vec<u8>), Failure> {
-    let unsent = |msg: String| Failure { msg, sent: false };
-    let lost = |msg: String| Failure { msg, sent: true };
-    let mut cfg = mgmt_client_config(pin).map_err(|e| unsent(e.to_string()))?;
+    let mut cfg = mgmt_client_config(pin).map_err(|e| Failure {
+        msg: e.to_string(),
+        sent: false,
+    })?;
     // the agent serves HTTP/1.1 only so far
     cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
-    let addr = (r.host.as_str(), r.port)
+    exchange_over(&r.host, r.port, cfg, parts)
+}
+
+/// [`exchange`] over any verified client configuration `cfg` (the node's `mgmt-tls-v1` pin, or the console's
+/// `console-tls-v1` anchor pin, [`crate::console`]): one connection to `host:port`, the handshake completed before any
+/// request byte is written.
+pub(crate) fn exchange_over(
+    host: &str,
+    port: u16,
+    cfg: rustls::ClientConfig,
+    parts: &[&[u8]],
+) -> Result<(u16, Vec<u8>), Failure> {
+    let unsent = |msg: String| Failure { msg, sent: false };
+    let lost = |msg: String| Failure { msg, sent: true };
+    let addr = (host, port)
         .to_socket_addrs()
-        .map_err(|e| unsent(format!("{}: {e}", r.host)))?
+        .map_err(|e| unsent(format!("{host}: {e}")))?
         .next()
-        .ok_or_else(|| unsent(format!("{}: no address", r.host)))?;
+        .ok_or_else(|| unsent(format!("{host}: no address")))?;
     let tcp = TcpStream::connect_timeout(&addr, IO_TIMEOUT)
         .map_err(|e| unsent(format!("{addr}: {e}")))?;
     tcp.set_read_timeout(Some(IO_TIMEOUT))
         .map_err(|e| unsent(e.to_string()))?;
     tcp.set_write_timeout(Some(IO_TIMEOUT))
         .map_err(|e| unsent(e.to_string()))?;
-    let name =
-        ServerName::try_from(r.host.clone()).map_err(|e| unsent(format!("{}: {e}", r.host)))?;
+    let name = ServerName::try_from(host.to_owned()).map_err(|e| unsent(format!("{host}: {e}")))?;
     let conn = ClientConnection::new(Arc::new(cfg), name).map_err(|e| unsent(e.to_string()))?;
     let mut tls = StreamOwned::new(conn, tcp);
     // the handshake first, so a refused pin is told apart from a request that may have reached the node

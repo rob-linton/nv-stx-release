@@ -1,0 +1,361 @@
+//! WP-D1-14 slice 1, end to end: the shipping `nv-stxctl` binary runs `--authority console … console devices list`
+//! against the REAL `nv-stx-console serve` (its own state directory, `init`ed with an administrator), pinned by the
+//! `ca_sha256` that `nv-stx-console pin` prints.
+//!
+//! - ALLOW: with the administrator's token, the CLI exits 0 and prints exactly the body the console gives the same
+//!   request over this test's own pinned client (an independent oracle, not the CLI's code).
+//! - DENY: another anchor pin refuses the handshake (13, nothing on stdout); no token is the console's 401 (3).
+//!
+//! The console binary: both packages are binary-only, so the test builds it with the cargo that runs the tests
+//! (`$CARGO`, same target directory) and takes the executable from cargo's own `compiler-artifact` message, as the
+//! agent's `real_console_e2e` does. A failed or stalled build PANICS (never a skip).
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects
+)] // an integration-test file; SEAM-01 §3.11
+
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use nv_stx_identity::tls::console::{ConsolePin, console_client_config};
+use rustls::pki_types::ServerName;
+use rustls::{ClientConnection, StreamOwned};
+
+/// The nested build's bound: a cold build of `nv-stx-console` on the builder.
+const BUILD_TIMEOUT: Duration = Duration::from_secs(900);
+/// How long `serve` may take to listen.
+const SERVE_TIMEOUT: Duration = Duration::from_secs(30);
+const ADMIN: &str = "console-admin";
+const PW: &str = "correct horse battery staple";
+/// The name the console is reached by (`serve --name`): its leaf carries it as an IP SAN.
+const NAME: &str = "127.0.0.1";
+
+fn build_console() -> PathBuf {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let mut child = Command::new(&cargo)
+        .current_dir(&root)
+        .args([
+            "build",
+            "--offline",
+            "--locked",
+            "-p",
+            "nv-stx-console",
+            "--bin",
+            "nv-stx-console",
+            "--message-format=json-render-diagnostics",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap_or_else(|e| panic!("cannot run {cargo:?} build: {e}"));
+    let mut out = child.stdout.take().unwrap();
+    let mut err = child.stderr.take().unwrap();
+    let out_t = std::thread::spawn(move || {
+        let mut s = String::new();
+        let _ = out.read_to_string(&mut s);
+        s
+    });
+    let err_t = std::thread::spawn(move || {
+        let mut s = String::new();
+        let _ = err.read_to_string(&mut s);
+        s
+    });
+    let started = Instant::now();
+    let status = loop {
+        if let Some(st) = child.try_wait().unwrap() {
+            break st;
+        }
+        if started.elapsed() > BUILD_TIMEOUT {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!(
+                "the nested console build passed {BUILD_TIMEOUT:?}: {}",
+                err_t.join().unwrap_or_default()
+            );
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    let stdout = out_t.join().unwrap();
+    let stderr = err_t.join().unwrap();
+    assert!(
+        status.success(),
+        "the nested console build failed: {stderr}"
+    );
+    stdout
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .filter(|m| m["reason"] == "compiler-artifact" && m["target"]["name"] == "nv-stx-console")
+        .find_map(|m| m["executable"].as_str().map(PathBuf::from))
+        .expect("cargo named no nv-stx-console executable")
+}
+
+/// Whether process `pid` holds the socket listening on `127.0.0.1:port` (the `/proc/net/tcp` LISTEN row's inode is one
+/// of `/proc/<pid>/fd`'s sockets), so another process that took the port is never mistaken for the console.
+fn listens_on(pid: u32, port: u16) -> bool {
+    let local = format!("0100007F:{port:04X}");
+    let Ok(tcp) = std::fs::read_to_string("/proc/net/tcp") else {
+        return false;
+    };
+    let sockets: Vec<String> = tcp
+        .lines()
+        .skip(1)
+        .filter_map(|row| {
+            let f: Vec<&str> = row.split_whitespace().collect();
+            (f.get(1) == Some(&local.as_str()) && f.get(3) == Some(&"0A"))
+                .then(|| f.get(9).map(|inode| format!("socket:[{inode}]")))
+                .flatten()
+        })
+        .collect();
+    let Ok(fds) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
+        return false;
+    };
+    fds.filter_map(Result::ok)
+        .filter_map(|e| std::fs::read_link(e.path()).ok())
+        .any(|t| sockets.iter().any(|s| t.as_os_str() == s.as_str()))
+}
+
+/// A free port, by binding port 0 and closing it (`serve` binds it next; a lost race is retried by the caller).
+fn free_port() -> u16 {
+    std::net::TcpListener::bind((NAME, 0))
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+/// A running `nv-stx-console serve`, killed and its directory removed on drop.
+struct RealConsole {
+    child: Child,
+    dir: PathBuf,
+    bin: PathBuf,
+    port: u16,
+}
+
+impl Drop for RealConsole {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+impl RealConsole {
+    fn start() -> Self {
+        let bin = build_console();
+        let dir = std::env::temp_dir().join(format!("nvstxctl-console-e2e-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = dir.join("state");
+        // the password on stdin, never argv
+        let mut init = Command::new(&bin)
+            .args(["init", "--state-dir"])
+            .arg(&state)
+            .args(["--admin", ADMIN])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        init.stdin
+            .take()
+            .unwrap()
+            .write_all(format!("{PW}\n").as_bytes())
+            .unwrap();
+        let o = init.wait_with_output().unwrap();
+        assert!(
+            o.status.success(),
+            "console init: {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+        for _ in 0..8 {
+            let port = free_port();
+            let log = std::fs::File::create(dir.join("serve.log")).unwrap();
+            let mut child = Command::new(&bin)
+                .args(["serve", "--state-dir"])
+                .arg(&state)
+                .args(["--listen", &format!("{NAME}:{port}"), "--name", NAME])
+                .stdin(Stdio::null())
+                .stdout(Stdio::from(log.try_clone().unwrap()))
+                .stderr(Stdio::from(log))
+                .spawn()
+                .unwrap();
+            let deadline = Instant::now() + SERVE_TIMEOUT;
+            loop {
+                if let Some(st) = child.try_wait().unwrap() {
+                    let log = std::fs::read_to_string(dir.join("serve.log")).unwrap_or_default();
+                    assert!(
+                        log.contains("address in use"),
+                        "console serve exited ({st}): {log}"
+                    );
+                    break;
+                }
+                if state.join("console-tls.der").is_file() && listens_on(child.id(), port) {
+                    return Self {
+                        child,
+                        dir,
+                        bin,
+                        port,
+                    };
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "console serve did not listen on {port}"
+                );
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+        panic!("console serve found 8 ports taken");
+    }
+
+    /// `nv-stx-console pin`: the operator's `ca_sha256`, checked against this test's own hash of the anchor file.
+    fn pin_hex(&self) -> String {
+        let o = Command::new(&self.bin)
+            .args(["pin", "--state-dir"])
+            .arg(self.dir.join("state"))
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "console pin: {}", o.status);
+        let printed = String::from_utf8(o.stdout).unwrap();
+        let hex = printed
+            .strip_prefix("ca_sha256 ")
+            .and_then(|s| s.strip_suffix('\n'))
+            .unwrap_or_else(|| panic!("console pin printed {printed:?}"))
+            .to_owned();
+        assert_eq!(
+            hex,
+            to_hex(&self.anchor()),
+            "pin = SHA-256 of console-tls.der"
+        );
+        hex
+    }
+
+    fn anchor(&self) -> [u8; 32] {
+        let der = std::fs::read(self.dir.join("state").join("console-tls.der")).unwrap();
+        aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &der)
+            .as_ref()
+            .try_into()
+            .unwrap()
+    }
+
+    fn url(&self) -> String {
+        format!("https://{NAME}:{}", self.port)
+    }
+
+    /// One HTTP/1.1 request over this test's own pinned `console-tls-v1` client: status and body.
+    fn ask(&self, req: &str) -> (u16, String) {
+        let pin = ConsolePin {
+            anchor_sha256: self.anchor(),
+            spki_sha256: None,
+            identity: NAME.to_owned(),
+        };
+        let conn = ClientConnection::new(
+            Arc::new(console_client_config(pin).unwrap()),
+            ServerName::try_from(NAME).unwrap(),
+        )
+        .unwrap();
+        let mut tls = StreamOwned::new(conn, TcpStream::connect((NAME, self.port)).unwrap());
+        tls.write_all(req.as_bytes()).unwrap();
+        let mut out = Vec::new();
+        let _ = tls.read_to_end(&mut out);
+        let text = String::from_utf8(out).unwrap();
+        let (head, body) = text.split_once("\r\n\r\n").unwrap();
+        (head[9..12].parse().unwrap(), body.to_owned())
+    }
+
+    fn admin_token(&self) -> String {
+        let body = serde_json::json!({"mechanism": "local", "username": ADMIN, "password": PW})
+            .to_string();
+        let (st, body) = self.ask(&format!(
+            "POST /v1/auth/sessions HTTP/1.1\r\nhost: {NAME}:{}\r\ncontent-type: application/json\r\n\
+             content-length: {}\r\nconnection: close\r\n\r\n{body}",
+            self.port,
+            body.len()
+        ));
+        assert_eq!(st, 201, "console login: {body}");
+        serde_json::from_str::<serde_json::Value>(&body).unwrap()["access_token"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    }
+}
+
+fn to_hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// The shipping `nv-stxctl` with `args`, its profile and state directories under `dir` (empty: flags only).
+fn ctl(dir: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_nv-stxctl"))
+        .args(args)
+        .env("XDG_CONFIG_HOME", dir.join("xdg-config"))
+        .env("XDG_STATE_HOME", dir.join("xdg-state"))
+        .stdin(Stdio::null())
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn console_devices_list_reaches_the_real_console_pinned_by_its_anchor() {
+    let console = RealConsole::start();
+    let url = console.url();
+    let pin = format!("sha256:{}", console.pin_hex());
+    let token_file = console.dir.join("token");
+    // created 0600, never readable by others even for a moment
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&token_file)
+        .unwrap()
+        .write_all(format!("{}\n", console.admin_token()).as_bytes())
+        .unwrap();
+    let tf = token_file.to_str().unwrap();
+    let list = |pin: &str, token: Option<&str>| {
+        let mut a = vec!["--authority", "console", "--endpoint", &url, "--pin", pin];
+        if let Some(t) = token {
+            a.extend(["--token-file", t]);
+        }
+        a.extend(["--output", "json", "console", "devices", "list"]);
+        ctl(&console.dir, &a)
+    };
+
+    // ALLOW: verified by the anchor pin, authorised by the token; stdout is the console's own answer, byte for byte
+    let o = list(&pin, Some(tf));
+    let stderr = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(o.status.code(), Some(0), "{stderr}");
+    assert!(stderr.contains("verified: console-tls-v1"), "{stderr}");
+    let (st, oracle) = console.ask(&format!(
+        "GET /v1/system/registered-devices HTTP/1.1\r\nhost: {NAME}:{}\r\nauthorization: Bearer {}\r\n\
+         connection: close\r\n\r\n",
+        console.port,
+        std::fs::read_to_string(&token_file).unwrap().trim_end()
+    ));
+    assert_eq!(st, 200, "{oracle}");
+    assert_eq!(String::from_utf8(o.stdout).unwrap(), oracle);
+    assert!(serde_json::from_str::<serde_json::Value>(&oracle).unwrap()["items"].is_array());
+
+    // DENY: another anchor refuses the handshake; no request reaches the console, nothing on stdout
+    let mut other = console.anchor();
+    other[0] ^= 0xff;
+    let o = list(&format!("sha256:{}", to_hex(&other)), Some(tf));
+    let stderr = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(o.status.code(), Some(13), "{stderr}");
+    assert!(stderr.contains("no verified connection"), "{stderr}");
+    assert!(o.stdout.is_empty());
+
+    // DENY: the right pin without a token is the console's 401, exit 3 (unauthenticated)
+    let o = list(&pin, None);
+    let stderr = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(o.status.code(), Some(3), "{stderr}");
+    assert!(stderr.contains("HTTP 401"), "{stderr}");
+}
