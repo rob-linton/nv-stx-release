@@ -57,7 +57,7 @@ fn a_session_over_stdio_answers_each_request_on_its_own_line() {
         .collect();
     assert_eq!(lines.len(), 3);
     assert_eq!(lines[0]["result"]["protocolVersion"], "2025-06-18");
-    assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 28);
+    assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 32);
     assert_eq!(lines[2]["id"], 3);
     assert_eq!(lines[2]["result"]["isError"], false);
     assert_eq!(

@@ -135,7 +135,7 @@ fn notifications_are_not_answered_and_ping_is() {
 }
 
 #[test]
-fn tools_list_is_exactly_the_28_tools_with_closed_schemas() {
+fn tools_list_is_exactly_the_32_tools_with_closed_schemas() {
     let r = drive(&no_child(), req(3, "tools/list", json!({})).as_bytes());
     let tools = r[0]["result"]["tools"].as_array().unwrap();
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
@@ -170,15 +170,19 @@ fn tools_list_is_exactly_the_28_tools_with_closed_schemas() {
             "dev_runs_list",
             "dev_runs_show",
             "dev_runs_cancel",
+            "dev_faults_create",
+            "dev_faults_list",
+            "dev_faults_show",
+            "dev_faults_remove",
         ]
     );
-    assert_eq!(tools.len(), 28);
-    // 18 read-only and ten writes
+    assert_eq!(tools.len(), 32);
+    // 20 read-only and twelve writes
     let read_only = tools
         .iter()
         .filter(|t| t["annotations"]["readOnlyHint"] == json!(true))
         .count();
-    assert_eq!((read_only, tools.len() - read_only), (18, 10));
+    assert_eq!((read_only, tools.len() - read_only), (20, 12));
     for t in tools {
         assert_eq!(
             t["inputSchema"]["additionalProperties"],
@@ -605,16 +609,231 @@ fn tools_list_is_exactly_the_28_tools_with_closed_schemas() {
             "{k}"
         );
     }
+    // the faults tools: each one's members, required set and annotations
+    for (n, members, required, hints) in [
+        (
+            "dev_faults_create",
+            &[
+                "action",
+                "card",
+                "cleanup",
+                "expires_ms",
+                "failpoint",
+                "instance",
+                "max_hits",
+                "profile",
+                "service",
+                "session_id",
+                "trigger",
+            ][..],
+            &[
+                "session_id",
+                "failpoint",
+                "card",
+                "service",
+                "action",
+                "trigger",
+                "max_hits",
+                "expires_ms",
+            ][..],
+            (false, false, false),
+        ),
+        (
+            "dev_faults_list",
+            &["profile", "session_id"][..],
+            &["session_id"][..],
+            (true, false, true),
+        ),
+        (
+            "dev_faults_show",
+            &["profile", "seq", "session_id"][..],
+            &["session_id", "seq"][..],
+            (true, false, true),
+        ),
+        (
+            "dev_faults_remove",
+            &["profile", "seq", "session_id"][..],
+            &["session_id", "seq"][..],
+            (false, true, true),
+        ),
+    ] {
+        let t = by(n);
+        assert_eq!(props(t), members, "{n}");
+        assert_eq!(t["inputSchema"]["required"], json!(required), "{n}");
+        assert_eq!(
+            t["inputSchema"]["additionalProperties"],
+            json!(false),
+            "{n}"
+        );
+        assert_eq!(
+            t["inputSchema"]["properties"]["session_id"]["pattern"], ds_pattern,
+            "{n}"
+        );
+        let a = &t["annotations"];
+        assert_eq!(
+            (
+                &a["readOnlyHint"],
+                &a["destructiveHint"],
+                &a["idempotentHint"]
+            ),
+            (&json!(hints.0), &json!(hints.1), &json!(hints.2)),
+            "{n}"
+        );
+        if let Some(seq) = t["inputSchema"]["properties"].get("seq") {
+            assert_eq!(
+                (&seq["type"], &seq["minimum"], &seq["maximum"]),
+                (&json!("integer"), &json!(1), &json!(4_294_967_295_u64)),
+                "{n}"
+            );
+        }
+    }
+    // create's forms: the server's patterns and bounds, and closed oneOf variants for action and trigger
+    let p = &by("dev_faults_create")["inputSchema"]["properties"];
+    assert_eq!(
+        (&p["failpoint"]["pattern"], &p["failpoint"]["maxLength"]),
+        (
+            &json!(r"^[a-z][a-z0-9_]{0,63}\.[a-z][a-z0-9_]{0,63}\.[a-z][a-z0-9_]{0,63}$"),
+            &json!(128)
+        )
+    );
+    assert_eq!(
+        p["card"]["pattern"],
+        json!("^nd_[0-7][0-9a-hjkmnp-tv-z]{25}$")
+    );
+    assert_eq!(p["service"]["pattern"], json!("^[a-z][a-z0-9._@-]{0,63}$"));
+    assert_eq!(
+        p["instance"]["pattern"],
+        json!("^[a-z0-9._][a-z0-9._-]{0,63}$")
+    );
+    assert_eq!(p["cleanup"]["enum"], json!(["auto", "on_session_stop"]));
+    for (k, max) in [("max_hits", 1_000_000), ("expires_ms", 3_600_000)] {
+        assert_eq!(
+            (&p[k]["type"], &p[k]["minimum"], &p[k]["maximum"]),
+            (&json!("integer"), &json!(1), &json!(max)),
+            "{k}"
+        );
+    }
+    // each variant: its kind, its members (all required) and nothing else
+    let variants = |k: &str| -> Vec<(Value, Vec<String>)> {
+        p[k]["oneOf"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| {
+                assert_eq!(v["type"], json!("object"), "{v}");
+                assert_eq!(v["additionalProperties"], json!(false), "{v}");
+                let mut members: Vec<String> = v["properties"]
+                    .as_object()
+                    .unwrap()
+                    .keys()
+                    .cloned()
+                    .collect();
+                members.sort();
+                let mut req: Vec<String> = v["required"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|r| r.as_str().unwrap().to_owned())
+                    .collect();
+                req.sort();
+                assert_eq!(members, req, "{v}");
+                (v["properties"]["kind"].clone(), members)
+            })
+            .collect()
+    };
+    let m = |xs: &[&str]| -> Vec<String> { xs.iter().map(|x| (*x).to_owned()).collect() };
+    assert_eq!(p["action"]["type"], json!("object"));
+    assert_eq!(
+        variants("action"),
+        [
+            (json!({"const": "delay"}), m(&["kind", "ms"])),
+            (json!({"const": "error"}), m(&["code", "kind"])),
+            (json!({"const": "exhaust_budget"}), m(&["kind", "resource"])),
+            (json!({"const": "reorder"}), m(&["kind", "window"])),
+            (
+                json!({"enum": ["kill_process", "drop_connection", "withhold_destination", "crash"]}),
+                m(&["kind"])
+            ),
+        ]
+    );
+    let a = &p["action"]["oneOf"];
+    assert_eq!(
+        (
+            &a[0]["properties"]["ms"]["minimum"],
+            &a[0]["properties"]["ms"]["maximum"]
+        ),
+        (&json!(1), &json!(60_000))
+    );
+    assert_eq!(
+        a[1]["properties"]["code"]["pattern"],
+        json!("^[A-Z][A-Z0-9_]{0,63}$")
+    );
+    assert_eq!(
+        a[2]["properties"]["resource"]["pattern"],
+        json!("^[a-z0-9._][a-z0-9._-]{0,63}$")
+    );
+    assert_eq!(
+        (
+            &a[3]["properties"]["window"]["minimum"],
+            &a[3]["properties"]["window"]["maximum"]
+        ),
+        (&json!(1), &json!(1024))
+    );
+    assert_eq!(p["trigger"]["type"], json!("object"));
+    assert_eq!(
+        variants("trigger"),
+        [
+            (json!({"const": "always"}), m(&["kind"])),
+            (json!({"const": "nth"}), m(&["kind", "n"])),
+            (json!({"const": "probability"}), m(&["kind", "p", "seed"])),
+            (json!({"const": "after"}), m(&["kind", "ms"])),
+        ]
+    );
+    let t = &p["trigger"]["oneOf"];
+    assert_eq!(
+        (
+            &t[1]["properties"]["n"]["minimum"],
+            &t[1]["properties"]["n"]["maximum"]
+        ),
+        (&json!(1), &json!(1_000_000))
+    );
+    // p is a string, never a number
+    assert_eq!(
+        (
+            &t[2]["properties"]["p"]["type"],
+            &t[2]["properties"]["p"]["pattern"]
+        ),
+        (
+            &json!("string"),
+            &json!(r"^(0(\.[0-9]{1,6})?|1(\.0{1,6})?)$")
+        )
+    );
+    assert_eq!(
+        (
+            &t[2]["properties"]["seed"]["type"],
+            &t[2]["properties"]["seed"]["minimum"],
+            &t[2]["properties"]["seed"]["maximum"]
+        ),
+        (&json!("integer"), &json!(0), &json!(u64::MAX))
+    );
+    assert_eq!(
+        (
+            &t[3]["properties"]["ms"]["minimum"],
+            &t[3]["properties"]["ms"]["maximum"]
+        ),
+        (&json!(1), &json!(3_600_000))
+    );
 }
 
-/// The initialize instructions name the ten writing tools, say the record tools only record (none builds, captures,
-/// bootstraps, runs or touches a card), that the core-bootstrap record takes no credential, and what no tool does.
+/// The initialize instructions name the twelve writing tools, say the record tools only record (none builds,
+/// captures, bootstraps, runs, arms a fault or touches a card), that the core-bootstrap record takes no credential, and
+/// what no tool does.
 #[test]
-fn initialize_instructions_name_the_ten_writes_and_that_records_only_record() {
+fn initialize_instructions_name_the_twelve_writes_and_that_records_only_record() {
     let r = drive(&no_child(), req(1, "initialize", json!({})).as_bytes());
     let text = r[0]["result"]["instructions"].as_str().unwrap();
     for needle in [
-        "except ten",
+        "except twelve",
         "dev_sessions_create",
         "dev_sessions_stop",
         "dev_os_actions_report",
@@ -625,8 +844,10 @@ fn initialize_instructions_name_the_ten_writes_and_that_records_only_record() {
         "dev_builds_cancel",
         "dev_runs_submit",
         "dev_runs_cancel",
+        "dev_faults_create",
+        "dev_faults_remove",
         "only RECORD in the console",
-        "none builds, captures, bootstraps, runs or touches a card",
+        "none builds, captures, bootstraps, runs, arms a fault or touches a card",
         "performs nothing on the card",
         "dev_core_bootstraps_record takes no credential: no key, password or token argument exists",
         "No tool can log in or out, change mode, deliver or reach SSH",
@@ -728,8 +949,8 @@ fn dev_session_tools_run_their_exact_argv_and_exit_0_passes_stdout_json() {
 }
 
 /// DENY: a lost answer to a write (the CLI's exit 12) is an error with kind outcome_unknown, never a success, for
-/// every one of the ten writes, `dev_builds_cancel` and `dev_runs_cancel` included; the CLI's stderr line stays inside the untrusted
-/// wrapper. Paired with the exit-0 ALLOWs.
+/// every one of the twelve writes, `dev_builds_cancel`, `dev_runs_cancel` and `dev_faults_remove` included; the CLI's
+/// stderr line stays inside the untrusted wrapper. Paired with the exit-0 ALLOWs.
 #[test]
 fn a_lost_answer_to_a_dev_session_write_is_outcome_unknown() {
     let _g = SPAWN.lock().unwrap();
@@ -751,6 +972,9 @@ fn a_lost_answer_to_a_dev_session_write_is_outcome_unknown() {
         ("dev_builds_cancel", record_ok("dev_builds_cancel")),
         ("dev_runs_submit", run_ok("dev_runs_submit")),
         ("dev_runs_cancel", run_ok("dev_runs_cancel")),
+        ("dev_faults_create", fault_ok("dev_faults_create")),
+        // a lost answer to a remove may have removed the fault
+        ("dev_faults_remove", fault_ok("dev_faults_remove")),
     ] {
         let d = scratch("lost");
         let p = fake(
@@ -2097,6 +2321,349 @@ fn an_older_nv_stxctl_without_the_runs_verbs_is_invalid_argument() {
         let r = drive(
             &cfg(&p, Duration::from_secs(20)),
             call_line(1, tool, run_ok(tool)).as_bytes(),
+        );
+        let res = &r[0]["result"];
+        assert_eq!(res["isError"], json!(true), "{tool}");
+        let sc = &res["structuredContent"];
+        assert_eq!(sc["exit_code"], json!(2), "{tool}");
+        assert_eq!(sc["kind"], json!("invalid_argument"), "{tool}: {sc}");
+        assert!(sc.get("stdout_json").is_none(), "{tool}");
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The four `console dev faults` tools, in `tools/list` order.
+const FAULT_TOOLS: [&str; 4] = [
+    "dev_faults_create",
+    "dev_faults_list",
+    "dev_faults_show",
+    "dev_faults_remove",
+];
+
+/// The writing faults tools.
+const FAULT_WRITES: [&str; 2] = ["dev_faults_create", "dev_faults_remove"];
+
+/// A request of `tool` that passes every check, every optional member of create set.
+fn fault_ok(tool: &str) -> Value {
+    match tool {
+        "dev_faults_create" => json!({
+            "session_id": DS, "failpoint": "io.put.commit", "card": ND, "service": "nv-stx-storage",
+            "instance": "w0", "action": {"kind": "error", "code": "IO_LOCK_LOST"},
+            "trigger": {"kind": "probability", "p": "0.25", "seed": 18_446_744_073_709_551_615_u64},
+            "max_hits": 10, "expires_ms": 60_000, "cleanup": "on_session_stop",
+        }),
+        "dev_faults_show" | "dev_faults_remove" => json!({"session_id": DS, "seq": 3}),
+        _ => json!({"session_id": DS}),
+    }
+}
+
+/// `fault_ok(tool)` with `key` set to `v`.
+fn fault_with(tool: &str, key: &str, v: Value) -> Value {
+    let mut a = fault_ok(tool);
+    a.as_object_mut().unwrap().insert(key.to_owned(), v);
+    a
+}
+
+/// The argv `fault_ok(tool)` must reach nv-stxctl as, after `--output json [--profile pdk] console dev faults`: the
+/// fixed grammar's order.
+fn fault_words(tool: &str) -> Vec<&'static str> {
+    match tool {
+        "dev_faults_create" => vec![
+            "create",
+            DS,
+            "--failpoint",
+            "io.put.commit",
+            "--fault-card",
+            ND,
+            "--fault-service",
+            "nv-stx-storage",
+            "--fault-instance",
+            "w0",
+            "--fault-action",
+            "error:IO_LOCK_LOST",
+            "--fault-trigger",
+            "probability:0.25:18446744073709551615",
+            "--fault-max-hits",
+            "10",
+            "--fault-expires",
+            "60000",
+            "--fault-cleanup",
+            "on_session_stop",
+        ],
+        "dev_faults_list" => vec!["list", DS],
+        "dev_faults_show" => vec!["show", DS, "3"],
+        "dev_faults_remove" => vec!["remove", DS, "3"],
+        _ => Vec::new(),
+    }
+}
+
+/// ALLOW, through the fake child: each faults tool's exact argv reaches nv-stxctl, and exit 0 is isError false with
+/// the child's JSON stdout passed through as stdout_json.
+#[test]
+fn faults_tools_run_their_exact_argv_and_exit_0_passes_stdout_json() {
+    let _g = SPAWN.lock().unwrap();
+    for name in FAULT_TOOLS {
+        let d = scratch("faults");
+        let p = fake(
+            &d,
+            &format!(
+                "printf '%s' '{{\"session_id\":\"{DS}\",\"seq\":3,\"state\":\"requested\"}}'\nexit 0"
+            ),
+        );
+        let r = drive(
+            &cfg(&p, Duration::from_secs(20)),
+            call_line(1, name, fault_with(name, "profile", json!("pdk"))).as_bytes(),
+        );
+        let argv = std::fs::read_to_string(d.join("argv")).unwrap();
+        let want: Vec<&str> = [
+            "--output",
+            "json",
+            "--profile",
+            "pdk",
+            "console",
+            "dev",
+            "faults",
+        ]
+        .into_iter()
+        .chain(fault_words(name))
+        .collect();
+        assert_eq!(argv.lines().collect::<Vec<_>>(), want, "{name}");
+        let res = &r[0]["result"];
+        assert_eq!(res["isError"], json!(false), "{name} {res}");
+        let sc = &res["structuredContent"];
+        assert_eq!(sc["exit_code"], json!(0), "{name}");
+        assert_eq!(sc["kind"], json!("ok"), "{name}");
+        assert_eq!(
+            sc["stdout_json"],
+            json!({"session_id": DS, "seq": 3, "state": "requested"}),
+            "{name}"
+        );
+        let text = res["content"][0]["text"].as_str().unwrap();
+        assert_eq!(text.lines().next(), Some(UNTRUSTED_HEADER));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// DENY: a leading `-` in every string argument of every faults tool (the nested action and trigger strings
+/// included), and every bad value (`p` as a JSON number, a float `max_hits`, an unknown `kind`, an extra member,
+/// out-of-range integers, bad seqs, unknown members), is -32602 and never spawns the child; the error message never
+/// echoes the value. Paired with the same fake running every tool's valid call.
+#[test]
+fn bad_faults_tool_arguments_are_refused_with_32602_and_never_spawn() {
+    let _g = SPAWN.lock().unwrap();
+    let d = scratch("faultsinject");
+    let p = fake(&d, "exit 0");
+    let c = cfg(&p, Duration::from_secs(20));
+    let mut bad: Vec<(&str, Value)> = Vec::new();
+    for t in FAULT_TOOLS {
+        // injection: each string argument led by `-`
+        bad.push((t, fault_with(t, "session_id", json!("-evil"))));
+        bad.push((t, fault_with(t, "session_id", json!(format!("-{DS}")))));
+        bad.push((t, fault_with(t, "profile", json!("-evil"))));
+        bad.push((t, fault_with(t, "profile", json!("--endpoint=evil"))));
+        bad.push((
+            t,
+            fault_with(t, "session_id", json!(format!("{DS}/../../evil"))),
+        ));
+        bad.push((t, fault_with(t, "evil", json!(true))));
+        bad.push((t, json!({})));
+    }
+    let fc = "dev_faults_create";
+    for (k, v) in [
+        // a leading `-` in every string, top level and nested
+        ("failpoint", json!("-evil.a.b")),
+        ("failpoint", json!("--evil")),
+        ("card", json!("-evil")),
+        ("card", json!(format!("-{ND}"))),
+        ("service", json!("-evil")),
+        ("service", json!("--fault-service")),
+        ("instance", json!("-evil")),
+        ("instance", json!("--fault-instance")),
+        ("cleanup", json!("-evil")),
+        ("cleanup", json!("--fault-cleanup")),
+        ("action", json!({"kind": "-evil"})),
+        ("action", json!({"kind": "--fault-action"})),
+        ("action", json!({"kind": "error", "code": "-EVIL"})),
+        (
+            "action",
+            json!({"kind": "exhaust_budget", "resource": "-evil"}),
+        ),
+        (
+            "action",
+            json!({"kind": "exhaust_budget", "resource": "--evil"}),
+        ),
+        ("trigger", json!({"kind": "-evil"})),
+        (
+            "trigger",
+            json!({"kind": "probability", "p": "-0.5", "seed": 1}),
+        ),
+        (
+            "trigger",
+            json!({"kind": "probability", "p": "--evil", "seed": 1}),
+        ),
+        // p as a JSON number, never a float
+        (
+            "trigger",
+            json!({"kind": "probability", "p": 0.25, "seed": 1}),
+        ),
+        ("trigger", json!({"kind": "probability", "p": 1, "seed": 1})),
+        (
+            "trigger",
+            json!({"kind": "probability", "p": "0", "seed": 1}),
+        ),
+        (
+            "trigger",
+            json!({"kind": "probability", "p": "0.5", "seed": 1.5}),
+        ),
+        (
+            "trigger",
+            json!({"kind": "probability", "p": "0.5", "seed": "evil"}),
+        ),
+        // an unknown kind, a missing or extra member, a separator smuggled into a word
+        ("action", json!({"kind": "evil"})),
+        ("action", json!({"kind": "delay"})),
+        ("action", json!({"kind": "crash", "evil": 1})),
+        ("action", json!({"kind": "error", "code": "E:evil"})),
+        (
+            "action",
+            json!({"kind": "exhaust_budget", "resource": "r:evil"}),
+        ),
+        ("action", json!("crash")),
+        ("trigger", json!({"kind": "evil"})),
+        ("trigger", json!({"kind": "always", "evil": 1})),
+        ("trigger", json!({"kind": "nth"})),
+        ("trigger", json!("always")),
+        // out of range, floats and strings
+        ("action", json!({"kind": "delay", "ms": 60_001})),
+        ("action", json!({"kind": "delay", "ms": 5.0})),
+        ("action", json!({"kind": "reorder", "window": 1025})),
+        ("trigger", json!({"kind": "nth", "n": 1_000_001})),
+        ("trigger", json!({"kind": "after", "ms": 3_600_001})),
+        ("max_hits", json!(1.5)),
+        ("max_hits", json!(10.0)),
+        ("max_hits", json!("10")),
+        ("max_hits", json!(0)),
+        ("max_hits", json!(1_000_001)),
+        ("max_hits", json!(-1)),
+        ("expires_ms", json!(0)),
+        ("expires_ms", json!(3_600_001)),
+        ("expires_ms", json!(2.5)),
+        ("expires_ms", json!("-evil")),
+        ("cleanup", json!("evil")),
+        ("failpoint", json!("evil")),
+        ("service", json!("Evil")),
+        ("fault_card", json!("evil")),
+        ("scenario", json!("evil")),
+    ] {
+        bad.push((fc, fault_with(fc, k, v)));
+    }
+    for t in ["dev_faults_show", "dev_faults_remove"] {
+        for s in [
+            json!(0),
+            json!(-1),
+            json!(4_294_967_296_u64),
+            json!(2.5),
+            json!("3"),
+            json!("-evil"),
+        ] {
+            bad.push((t, fault_with(t, "seq", s)));
+        }
+    }
+    let n = bad.len();
+    let input: String = bad
+        .into_iter()
+        .enumerate()
+        .map(|(i, (t, a))| call_line(i as u64, t, a))
+        .collect();
+    let r = drive(&c, input.as_bytes());
+    assert_eq!(r.len(), n);
+    for v in &r {
+        assert_eq!(v["error"]["code"], json!(-32602), "{v}");
+        assert!(
+            !v["error"]["message"].as_str().unwrap().contains("evil"),
+            "{v}"
+        );
+    }
+    assert!(!d.join("argv").exists(), "the child was spawned");
+    for t in FAULT_TOOLS {
+        let good = drive(&c, call_line(1, t, fault_ok(t)).as_bytes());
+        assert_eq!(good[0]["result"]["isError"], json!(false), "{t}");
+    }
+    assert!(d.join("argv").exists());
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A faults write killed at the adapter's own deadline may have written, so it is `outcome_unknown` in both
+/// structuredContent and the text, never `deadline_exceeded`; a timed-out faults read stays `deadline_exceeded`.
+#[test]
+fn a_timed_out_faults_write_is_outcome_unknown_and_a_timed_out_faults_read_is_deadline_exceeded() {
+    let _g = SPAWN.lock().unwrap();
+    let d = scratch("timeout-faults");
+    let p = fake(&d, "exec sleep 30");
+    for tool in FAULT_TOOLS {
+        let kind = if FAULT_WRITES.contains(&tool) {
+            "outcome_unknown"
+        } else {
+            "deadline_exceeded"
+        };
+        let r = drive(
+            &cfg(&p, Duration::from_millis(500)),
+            call_line(1, tool, fault_ok(tool)).as_bytes(),
+        );
+        let res = &r[0]["result"];
+        assert_eq!(res["isError"], json!(true), "{tool}: {res}");
+        let sc = &res["structuredContent"];
+        assert_eq!(sc["timed_out"], json!(true), "{tool}");
+        assert_eq!(sc["exit_code"], Value::Null, "{tool}");
+        assert_eq!(sc["kind"], json!(kind), "{tool}: {sc}");
+        assert_eq!(sc["kinds"], json!([kind]), "{tool}: {sc}");
+        let text = res["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains(&format!("(kind={kind})")), "{tool}: {text}");
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A faults write whose child ends on a signal may have written, so it is `outcome_unknown`; a faults read ended by a
+/// signal stays `internal`.
+#[test]
+fn a_faults_write_ended_by_a_signal_is_outcome_unknown_and_a_faults_read_stays_internal() {
+    let _g = SPAWN.lock().unwrap();
+    let d = scratch("signal-faults");
+    let p = fake(&d, "kill -KILL $$");
+    for tool in FAULT_TOOLS {
+        let kind = if FAULT_WRITES.contains(&tool) {
+            "outcome_unknown"
+        } else {
+            "internal"
+        };
+        let r = drive(
+            &cfg(&p, Duration::from_secs(20)),
+            call_line(1, tool, fault_ok(tool)).as_bytes(),
+        );
+        let res = &r[0]["result"];
+        assert_eq!(res["isError"], json!(true), "{tool}: {res}");
+        let sc = &res["structuredContent"];
+        assert_eq!(sc["timed_out"], json!(false), "{tool}");
+        assert_eq!(sc["exit_code"], Value::Null, "{tool}");
+        assert_eq!(sc["kind"], json!(kind), "{tool}: {sc}");
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// An `nv-stxctl` without the `console dev faults` verbs exits 2 (usage): an error with kind invalid_argument, never a
+/// success, for every faults tool.
+#[test]
+fn an_older_nv_stxctl_without_the_faults_verbs_is_invalid_argument() {
+    let _g = SPAWN.lock().unwrap();
+    let d = scratch("older-faults");
+    let p = fake(
+        &d,
+        "echo 'nv-stxctl: console dev serves sessions, os-actions, artifacts, bundles, core-bootstraps, builds and runs' >&2\nexit 2",
+    );
+    for tool in FAULT_TOOLS {
+        let r = drive(
+            &cfg(&p, Duration::from_secs(20)),
+            call_line(1, tool, fault_ok(tool)).as_bytes(),
         );
         let res = &r[0]["result"];
         assert_eq!(res["isError"], json!(true), "{tool}");

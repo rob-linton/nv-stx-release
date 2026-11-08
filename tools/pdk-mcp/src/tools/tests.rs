@@ -662,8 +662,8 @@ fn bad_dev_os_action_arguments_are_refused() {
     assert!(list.argv(None).is_err());
 }
 
-/// The 28 tool names, in `tools/list` order.
-const NAMES: [&str; 28] = [
+/// The 32 tool names, in `tools/list` order.
+const NAMES: [&str; 32] = [
     "capabilities_show",
     "operations_show",
     "backup_status",
@@ -692,10 +692,14 @@ const NAMES: [&str; 28] = [
     "dev_runs_list",
     "dev_runs_show",
     "dev_runs_cancel",
+    "dev_faults_create",
+    "dev_faults_list",
+    "dev_faults_show",
+    "dev_faults_remove",
 ];
 
-/// The ten writing tools, in `tools/list` order.
-const WRITERS: [&str; 10] = [
+/// The twelve writing tools, in `tools/list` order.
+const WRITERS: [&str; 12] = [
     "dev_sessions_create",
     "dev_sessions_stop",
     "dev_os_actions_report",
@@ -706,14 +710,16 @@ const WRITERS: [&str; 10] = [
     "dev_builds_cancel",
     "dev_runs_submit",
     "dev_runs_cancel",
+    "dev_faults_create",
+    "dev_faults_remove",
 ];
 
-/// The listing is exactly 28 tools with closed schemas: 18 read-only and the ten dev writes, which are the only ones
-/// not read-only; no tool name or word logs in, logs out, changes mode, delivers or reaches SSH.
+/// The listing is exactly 32 tools with closed schemas: 20 read-only and the twelve dev writes, which are the only
+/// ones not read-only; no tool name or word logs in, logs out, changes mode, delivers or reaches SSH.
 #[test]
-fn listing_is_closed_and_only_the_ten_dev_tools_write() {
-    assert_eq!((TOOLS.len(), WRITERS.len()), (28, 10));
-    assert_eq!(TOOLS.iter().filter(|t| !t.writes()).count(), 18);
+fn listing_is_closed_and_only_the_twelve_dev_tools_write() {
+    assert_eq!((TOOLS.len(), WRITERS.len()), (32, 12));
+    assert_eq!(TOOLS.iter().filter(|t| !t.writes()).count(), 20);
     let names: Vec<&str> = TOOLS.iter().map(|t| t.name).collect();
     assert_eq!(names, NAMES);
     let writers: Vec<&str> = TOOLS
@@ -1715,8 +1721,8 @@ fn each_runs_tool_builds_its_exact_argv() {
             "{name}"
         );
     }
-    // every runs tool has an exact-argv case above, and they are the last four served
-    assert_eq!(NAMES[24..], RUN_TOOLS);
+    // every runs tool has an exact-argv case above, and they are the four served after the record tools
+    assert_eq!(NAMES[24..28], RUN_TOOLS);
     for name in RUN_TOOLS {
         assert!(cases.iter().any(|(n, _, _)| *n == name), "{name}");
     }
@@ -2031,6 +2037,725 @@ fn runs_tool_annotations_and_descriptions() {
     assert!(text.starts_with("WRITES."), "{text}");
     assert!(text.contains("conflict (exit 6)"), "{text}");
     for n in ["dev_runs_list", "dev_runs_show"] {
+        let l = find(n).unwrap().listing();
+        assert!(
+            !l["description"].as_str().unwrap().starts_with("WRITES."),
+            "{n}"
+        );
+    }
+}
+
+/// The four `console dev faults` tools, in `tools/list` order.
+const FAULT_TOOLS: [&str; 4] = [
+    "dev_faults_create",
+    "dev_faults_list",
+    "dev_faults_show",
+    "dev_faults_remove",
+];
+
+/// A request of `tool` that passes every check; each refusal case changes one member of it.
+fn fault_ok(tool: &str) -> Value {
+    match tool {
+        "dev_faults_create" => json!({
+            "session_id": DS, "failpoint": "io.put.commit", "card": ND1, "service": "nv-stx-storage",
+            "action": {"kind": "delay", "ms": 5}, "trigger": {"kind": "always"}, "max_hits": 1,
+            "expires_ms": 60_000,
+        }),
+        "dev_faults_show" | "dev_faults_remove" => json!({"session_id": DS, "seq": 1}),
+        _ => json!({"session_id": DS}),
+    }
+}
+
+/// `fault_ok(tool)` with `key` set to `v`.
+fn fault_with(tool: &str, key: &str, v: Value) -> Value {
+    let mut a = fault_ok(tool);
+    if let Some(m) = a.as_object_mut() {
+        m.insert(key.to_owned(), v);
+    }
+    a
+}
+
+/// The argv after `--output json console dev faults` for `fault_ok("dev_faults_create")` with the ACTION and TRIGGER
+/// words given.
+fn fault_create_words<'a>(action: &'a str, trigger: &'a str) -> Vec<&'a str> {
+    vec![
+        "create",
+        DS,
+        "--failpoint",
+        "io.put.commit",
+        "--fault-card",
+        ND1,
+        "--fault-service",
+        "nv-stx-storage",
+        "--fault-action",
+        action,
+        "--fault-trigger",
+        trigger,
+        "--fault-max-hits",
+        "1",
+        "--fault-expires",
+        "60000",
+    ]
+}
+
+/// ALLOW: the four faults tools build exactly the fixed grammar's `console dev faults` argv: `--output json` and
+/// `--profile` before the console words, the session ID (and a seq) as the positional words, then each option and its
+/// value as one word; every action kind renders to its ACTION word and every trigger kind to its TRIGGER word; an
+/// absent `instance` or `cleanup` sends no option at all.
+#[test]
+fn each_faults_tool_builds_its_exact_argv() {
+    let pre = ["--output", "json", "console", "dev", "faults"];
+    let create = find("dev_faults_create").unwrap();
+    let actions = [
+        (json!({"kind": "delay", "ms": 5}), "delay:5"),
+        (json!({"kind": "delay", "ms": 60_000}), "delay:60000"),
+        (
+            json!({"kind": "error", "code": "ERR_TIMEOUT"}),
+            "error:ERR_TIMEOUT",
+        ),
+        (json!({"kind": "error", "code": "E"}), "error:E"),
+        (
+            json!({"kind": "exhaust_budget", "resource": "io.write-credits_0"}),
+            "exhaust_budget:io.write-credits_0",
+        ),
+        (json!({"kind": "reorder", "window": 1}), "reorder:1"),
+        (json!({"kind": "reorder", "window": 1024}), "reorder:1024"),
+        (json!({"kind": "kill_process"}), "kill_process"),
+        (json!({"kind": "drop_connection"}), "drop_connection"),
+        (
+            json!({"kind": "withhold_destination"}),
+            "withhold_destination",
+        ),
+        (json!({"kind": "crash"}), "crash"),
+    ];
+    for (action, word) in &actions {
+        let args = fault_with("dev_faults_create", "action", action.clone());
+        let (argv, wait) = create.argv(Some(&args)).unwrap();
+        let want: Vec<&str> = pre
+            .iter()
+            .copied()
+            .chain(fault_create_words(word, "always"))
+            .collect();
+        assert_eq!(argv, want, "{action}");
+        assert_eq!(wait, None);
+    }
+    let triggers = [
+        (json!({"kind": "always"}), "always"),
+        (json!({"kind": "nth", "n": 1}), "nth:1"),
+        (json!({"kind": "nth", "n": 1_000_000}), "nth:1000000"),
+        (
+            json!({"kind": "probability", "p": "0.25", "seed": 7}),
+            "probability:0.25:7",
+        ),
+        (
+            json!({"kind": "probability", "p": "1", "seed": 0}),
+            "probability:1:0",
+        ),
+        (
+            json!({"kind": "probability", "p": "0.000001", "seed": u64::MAX}),
+            "probability:0.000001:18446744073709551615",
+        ),
+        (
+            json!({"kind": "probability", "p": "1.000000", "seed": 42}),
+            "probability:1.000000:42",
+        ),
+        (json!({"kind": "after", "ms": 1}), "after:1"),
+        (json!({"kind": "after", "ms": 3_600_000}), "after:3600000"),
+    ];
+    for (trigger, word) in &triggers {
+        let args = fault_with("dev_faults_create", "trigger", trigger.clone());
+        let (argv, _) = create.argv(Some(&args)).unwrap();
+        let want: Vec<&str> = pre
+            .iter()
+            .copied()
+            .chain(fault_create_words("delay:5", word))
+            .collect();
+        assert_eq!(argv, want, "{trigger}");
+    }
+    // every optional member set, in the grammar's order: instance after the service, cleanup last
+    let full = json!({
+        "session_id": DS, "failpoint": "a.b.c", "card": ND2, "service": "nv-stx-provider@cp-014",
+        "instance": "w.0_a-1", "action": {"kind": "crash"},
+        "trigger": {"kind": "probability", "p": "0.5", "seed": 9}, "max_hits": 1_000_000,
+        "expires_ms": 3_600_000, "cleanup": "on_session_stop",
+    });
+    let (argv, _) = create.argv(Some(&full)).unwrap();
+    let want: Vec<&str> = pre
+        .iter()
+        .copied()
+        .chain([
+            "create",
+            DS,
+            "--failpoint",
+            "a.b.c",
+            "--fault-card",
+            ND2,
+            "--fault-service",
+            "nv-stx-provider@cp-014",
+            "--fault-instance",
+            "w.0_a-1",
+            "--fault-action",
+            "crash",
+            "--fault-trigger",
+            "probability:0.5:9",
+            "--fault-max-hits",
+            "1000000",
+            "--fault-expires",
+            "3600000",
+            "--fault-cleanup",
+            "on_session_stop",
+        ])
+        .collect();
+    assert_eq!(argv, want);
+    let (argv, _) = create
+        .argv(Some(&fault_with(
+            "dev_faults_create",
+            "cleanup",
+            json!("auto"),
+        )))
+        .unwrap();
+    assert_eq!(argv[argv.len() - 2..], ["--fault-cleanup", "auto"]);
+    let cases: Vec<(&str, Value, Vec<&str>)> = vec![
+        (
+            "dev_faults_list",
+            fault_ok("dev_faults_list"),
+            vec!["list", DS],
+        ),
+        (
+            "dev_faults_show",
+            json!({"session_id": DS, "seq": 4_294_967_295_u64}),
+            vec!["show", DS, "4294967295"],
+        ),
+        (
+            "dev_faults_remove",
+            fault_ok("dev_faults_remove"),
+            vec!["remove", DS, "1"],
+        ),
+    ];
+    for (name, args, words) in &cases {
+        let want: Vec<&str> = pre.iter().chain(words).copied().collect();
+        let (argv, wait) = find(name).unwrap().argv(Some(args)).unwrap();
+        assert_eq!(argv, want, "{name} {args}");
+        assert_eq!(wait, None, "{name}");
+    }
+    // with a profile, `--profile` comes before the console words for every tool
+    for name in FAULT_TOOLS {
+        let (argv, _) = find(name)
+            .unwrap()
+            .argv(Some(&fault_with(name, "profile", json!("pdk"))))
+            .unwrap();
+        assert_eq!(
+            argv[..7],
+            [
+                "--output",
+                "json",
+                "--profile",
+                "pdk",
+                "console",
+                "dev",
+                "faults"
+            ],
+            "{name}"
+        );
+    }
+    // the faults tools are the last four served
+    assert_eq!(NAMES[28..], FAULT_TOOLS);
+}
+
+/// The bounds themselves pass and one past each is refused, before anything runs: a 128-byte failpoint and 64-byte
+/// parts, a 64-byte service, instance, code and resource, and each integer's minimum and maximum.
+#[test]
+fn faults_tool_bounds_pass_and_one_past_is_refused() {
+    let t = find("dev_faults_create").unwrap();
+    let ok = |key: &str, v: Value| {
+        t.argv(Some(&fault_with("dev_faults_create", key, v)))
+            .is_ok()
+    };
+    let fp128 = format!("{}.{}.{}", "a".repeat(64), "b".repeat(61), "c");
+    let fp129 = format!("{}.{}.{}", "a".repeat(64), "b".repeat(62), "c");
+    assert_eq!((fp128.len(), fp129.len()), (128, 129));
+    assert!(ok("failpoint", json!(fp128)));
+    assert!(!ok("failpoint", json!(fp129)));
+    assert!(!ok("failpoint", json!(format!("{}.b.c", "a".repeat(65)))));
+    let s64 = format!("s{}", "x".repeat(63));
+    let s65 = format!("s{}", "x".repeat(64));
+    for key in ["service", "instance"] {
+        assert!(ok(key, json!(s64)), "{key}");
+        assert!(!ok(key, json!(s65)), "{key}");
+    }
+    let code64 = format!("E{}", "X".repeat(63));
+    let code65 = format!("E{}", "X".repeat(64));
+    assert!(ok("action", json!({"kind": "error", "code": code64})));
+    assert!(!ok("action", json!({"kind": "error", "code": code65})));
+    assert!(ok(
+        "action",
+        json!({"kind": "exhaust_budget", "resource": s64})
+    ));
+    assert!(!ok(
+        "action",
+        json!({"kind": "exhaust_budget", "resource": s65})
+    ));
+    for (kind, key, max) in [("delay", "ms", 60_000_u64), ("reorder", "window", 1024)] {
+        assert!(ok("action", json!({"kind": kind, key: 1})), "{kind}");
+        assert!(ok("action", json!({"kind": kind, key: max})), "{kind}");
+        assert!(!ok("action", json!({"kind": kind, key: 0})), "{kind}");
+        assert!(!ok("action", json!({"kind": kind, key: max + 1})), "{kind}");
+    }
+    for (kind, key, max) in [("nth", "n", 1_000_000_u64), ("after", "ms", 3_600_000)] {
+        assert!(ok("trigger", json!({"kind": kind, key: 1})), "{kind}");
+        assert!(ok("trigger", json!({"kind": kind, key: max})), "{kind}");
+        assert!(!ok("trigger", json!({"kind": kind, key: 0})), "{kind}");
+        assert!(
+            !ok("trigger", json!({"kind": kind, key: max + 1})),
+            "{kind}"
+        );
+    }
+    for (key, max) in [("max_hits", 1_000_000_u64), ("expires_ms", 3_600_000)] {
+        assert!(ok(key, json!(1)), "{key}");
+        assert!(ok(key, json!(max)), "{key}");
+        assert!(!ok(key, json!(0)), "{key}");
+        assert!(!ok(key, json!(max + 1)), "{key}");
+    }
+    for seed in [json!(0), json!(u64::MAX)] {
+        assert!(ok(
+            "trigger",
+            json!({"kind": "probability", "p": "0.5", "seed": seed})
+        ));
+    }
+}
+
+/// The value checks are the server's (`valid_failpoint`, `valid_service`, `valid_error_code` and `valid_probability`,
+/// copied from the console), and the instance and resource check is its `valid_instance` narrowed to no `-` first.
+#[test]
+fn fault_values_follow_the_server() {
+    for ok in ["a.b.c", "io.put.commit", "a1_.b_2.c__", "z9.y8.x7"] {
+        assert!(valid_failpoint(ok), "{ok}");
+    }
+    for bad in [
+        "", "a", "a.b", "a.b.c.d", ".a.b", "a..b", "a.b.", "1a.b.c", "_a.b.c", "a.1b.c", "a.b._c",
+        "A.b.c", "a.B.c", "a-b.c.d", "a.b.c-", "-a.b.c", "a b.c.d", "a.b.c\n", "é.b.c",
+    ] {
+        assert!(!valid_failpoint(bad), "{bad:?}");
+    }
+    for ok in [
+        "s",
+        "nv-stx-storage",
+        "nv-stx-provider@cp-014",
+        "a.b_c-d@e",
+        "a0",
+    ] {
+        assert!(valid_service(ok), "{ok}");
+    }
+    for bad in ["", "-s", "0s", ".s", "_s", "@s", "S", "s/x", "s x", "s:x"] {
+        assert!(!valid_service(bad), "{bad:?}");
+    }
+    for ok in ["E", "ERR_TIMEOUT", "A0_", "IO_LOCK_LOST"] {
+        assert!(valid_error_code(ok), "{ok}");
+    }
+    for bad in ["", "e", "_E", "0E", "-E", "E-X", "E.X", "E x", "Err"] {
+        assert!(!valid_error_code(bad), "{bad:?}");
+    }
+    for ok in [
+        "1", "1.0", "1.000000", "0.1", "0.25", "0.000001", "0.999999", "0.5",
+    ] {
+        assert!(valid_probability(ok), "{ok}");
+    }
+    for bad in [
+        "",
+        "0",
+        "0.0",
+        "0.000000",
+        "0.",
+        "1.",
+        ".5",
+        "00.5",
+        "01",
+        "0.1234567",
+        "1.1",
+        "1.0000000",
+        "2",
+        "-0.5",
+        "+0.5",
+        "0.5e0",
+        "0,5",
+        " 0.5",
+        "0.5 ",
+        "1e0",
+        "NaN",
+    ] {
+        assert!(!valid_probability(bad), "{bad:?}");
+    }
+    // the instance and the resource: the console's `[a-z0-9._-]`, 1-64, and never `-` first
+    for ok in ["0", ".", "_", "w.0_a-1", "a-"] {
+        assert!(valid_name(ok), "{ok}");
+    }
+    for bad in ["", "-", "-a", "--fault-card", "A", "a@b", "a/b"] {
+        assert!(!valid_name(bad), "{bad:?}");
+    }
+}
+
+/// Every value the faults tools pass is one word that cannot start with `-`: after the six fixed words come the
+/// positional words, then options and values alternating, each option the grammar's own and each value not `-`-led.
+#[test]
+fn no_faults_tool_value_can_be_an_option() {
+    let flags = [
+        "--failpoint",
+        "--fault-card",
+        "--fault-service",
+        "--fault-instance",
+        "--fault-action",
+        "--fault-trigger",
+        "--fault-max-hits",
+        "--fault-expires",
+        "--fault-cleanup",
+    ];
+    let full: Vec<(&str, Value, usize)> = vec![
+        (
+            "dev_faults_create",
+            json!({
+                "session_id": DS, "failpoint": "a.b.c", "card": ND1, "service": "s", "instance": "_i",
+                "action": {"kind": "exhaust_budget", "resource": ".r"},
+                "trigger": {"kind": "probability", "p": "0.1", "seed": 0}, "max_hits": 1, "expires_ms": 1,
+                "cleanup": "auto",
+            }),
+            1,
+        ),
+        ("dev_faults_list", fault_ok("dev_faults_list"), 1),
+        ("dev_faults_show", fault_ok("dev_faults_show"), 2),
+        ("dev_faults_remove", fault_ok("dev_faults_remove"), 2),
+    ];
+    for (name, args, positional) in &full {
+        let (argv, _) = find(name).unwrap().argv(Some(args)).unwrap();
+        assert_eq!(argv[4], "faults", "{name}");
+        let tail = &argv[6..];
+        assert_eq!(tail[0], DS, "{name}");
+        for w in &tail[..*positional] {
+            assert!(!w.starts_with('-'), "{name} {w}");
+        }
+        let opts = &tail[*positional..];
+        assert_eq!(opts.len() % 2, 0, "{name} {argv:?}");
+        for pair in opts.chunks(2) {
+            assert!(flags.contains(&pair[0].as_str()), "{name} {pair:?}");
+            assert!(!pair[1].starts_with('-'), "{name} {pair:?}");
+        }
+    }
+}
+
+/// DENY: per faults tool, every bound of the grammar, each case one change to a request that passes: a leading `-` in
+/// every string argument (nested ones included), bad session IDs, failpoints, cards, services, instances, actions and
+/// triggers (an unknown kind, a missing or extra member, `p` as a JSON number, a float, string or negative integer),
+/// lifetimes (a float max_hits among them), cleanups and seqs, the other verbs' members and properties the tool does
+/// not take; each required member missing. Paired with `fault_ok`.
+#[test]
+fn bad_faults_tool_arguments_are_refused() {
+    let bad_ds = [
+        json!("-ds_0123456789abcdefghjkmnpqrs"),
+        json!("--failpoint"),
+        json!(format!("{DS}/../../v1/system")),
+        json!(format!("{DS}/faults")),
+        json!("ds_0123456789abcdefghjkmnpqr"),
+        json!(ND1),
+        json!(1),
+        json!(null),
+    ];
+    let bad_seq = [
+        json!(0),
+        json!(-1),
+        json!(4_294_967_296_u64),
+        json!(1.5),
+        json!(1.0),
+        json!("1"),
+        json!("-1"),
+        json!([1]),
+        json!(null),
+    ];
+    let mut cases: Vec<(&str, &str, Value)> = Vec::new();
+    let mut add = |tool: &'static str, key: &'static str, vs: &[Value]| {
+        for v in vs {
+            cases.push((tool, key, v.clone()));
+        }
+    };
+    for tool in FAULT_TOOLS {
+        add(tool, "session_id", &bad_ds);
+        add(tool, "profile", &[json!("-p"), json!("--endpoint=x")]);
+        add(tool, "evil", &[json!(true)]);
+        add(tool, "token", &[json!("t")]);
+        // the runs verbs' members
+        add(tool, "scenario", &[json!("a/b")]);
+        add(tool, "seed", &[json!(1)]);
+    }
+    for tool in ["dev_faults_show", "dev_faults_remove"] {
+        add(tool, "seq", &bad_seq);
+        add(tool, "failpoint", &[json!("a.b.c")]);
+        add(tool, "action", &[json!({"kind": "crash"})]);
+    }
+    add("dev_faults_list", "seq", &[json!(1)]);
+    add("dev_faults_list", "failpoint", &[json!("a.b.c")]);
+    let fc = "dev_faults_create";
+    add(
+        fc,
+        "failpoint",
+        &[
+            json!(""),
+            json!("-a.b.c"),
+            json!("--failpoint"),
+            json!("a.b"),
+            json!("a.b.c.d"),
+            json!("A.b.c"),
+            json!("a.-b.c"),
+            json!("a.b.c "),
+            json!(["a.b.c"]),
+            json!(1),
+            json!(null),
+        ],
+    );
+    add(
+        fc,
+        "card",
+        &[
+            json!("-nd_00000000000000000000000001"),
+            json!("--fault-card"),
+            json!("nd_0000000000000000000000000"),
+            json!("nd_00000000000000000000000000"),
+            json!(DS),
+            json!([ND1]),
+            json!(1),
+            json!(null),
+        ],
+    );
+    add(
+        fc,
+        "service",
+        &[
+            json!(""),
+            json!("-s"),
+            json!("--fault-service"),
+            json!("0s"),
+            json!("S"),
+            json!("s/x"),
+            json!(format!("s{}", "x".repeat(64))),
+            json!(1),
+            json!(null),
+        ],
+    );
+    add(
+        fc,
+        "instance",
+        &[
+            json!(""),
+            json!("-i"),
+            json!("--fault-instance"),
+            json!("I"),
+            json!("i@x"),
+            json!(format!("i{}", "x".repeat(64))),
+            json!(1),
+            json!(null),
+        ],
+    );
+    add(
+        fc,
+        "action",
+        &[
+            // an unknown or malformed kind
+            json!({"kind": "explode"}),
+            json!({"kind": "-crash"}),
+            json!({"kind": "--fault-action"}),
+            json!({"kind": "Crash"}),
+            json!({"kind": "kill-process"}),
+            json!({"kind": 1}),
+            json!({"kind": null}),
+            json!({}),
+            json!({"ms": 5}),
+            // the bare JSON forms of the console's own wire are not this schema
+            json!("crash"),
+            json!({"delay": {"ms": 5}}),
+            json!(["delay", 5]),
+            json!(null),
+            // a member missing, out of range, of the wrong type, or another kind's
+            json!({"kind": "delay"}),
+            json!({"kind": "delay", "ms": 0}),
+            json!({"kind": "delay", "ms": 60_001}),
+            json!({"kind": "delay", "ms": 5.0}),
+            json!({"kind": "delay", "ms": 5.5}),
+            json!({"kind": "delay", "ms": "5"}),
+            json!({"kind": "delay", "ms": -5}),
+            json!({"kind": "delay", "ms": 5, "window": 1}),
+            json!({"kind": "error"}),
+            json!({"kind": "error", "code": "-E"}),
+            json!({"kind": "error", "code": "--fault-trigger"}),
+            json!({"kind": "error", "code": "err"}),
+            json!({"kind": "error", "code": "E:X"}),
+            json!({"kind": "error", "code": ""}),
+            json!({"kind": "error", "code": 1}),
+            json!({"kind": "exhaust_budget", "resource": "-r"}),
+            json!({"kind": "exhaust_budget", "resource": "--fault-card"}),
+            json!({"kind": "exhaust_budget", "resource": "r:x"}),
+            json!({"kind": "exhaust_budget", "resource": "R"}),
+            json!({"kind": "exhaust_budget", "resource": ""}),
+            json!({"kind": "exhaust_budget"}),
+            json!({"kind": "reorder", "window": 0}),
+            json!({"kind": "reorder", "window": 1025}),
+            json!({"kind": "reorder", "window": 2.0}),
+            json!({"kind": "reorder"}),
+            json!({"kind": "crash", "ms": 5}),
+            json!({"kind": "kill_process", "evil": true}),
+        ],
+    );
+    add(
+        fc,
+        "trigger",
+        &[
+            json!({"kind": "sometimes"}),
+            json!({"kind": "-always"}),
+            json!({"kind": "Always"}),
+            json!({}),
+            json!("always"),
+            json!({"always": null}),
+            json!(null),
+            json!({"kind": "always", "n": 1}),
+            json!({"kind": "nth"}),
+            json!({"kind": "nth", "n": 0}),
+            json!({"kind": "nth", "n": 1_000_001}),
+            json!({"kind": "nth", "n": 1.0}),
+            json!({"kind": "nth", "n": "1"}),
+            // p as a JSON number, never a float
+            json!({"kind": "probability", "p": 0.25, "seed": 1}),
+            json!({"kind": "probability", "p": 1, "seed": 1}),
+            json!({"kind": "probability", "p": "0", "seed": 1}),
+            json!({"kind": "probability", "p": "0.0", "seed": 1}),
+            json!({"kind": "probability", "p": "1.5", "seed": 1}),
+            json!({"kind": "probability", "p": "0.1234567", "seed": 1}),
+            json!({"kind": "probability", "p": "-0.5", "seed": 1}),
+            json!({"kind": "probability", "p": "-1", "seed": 1}),
+            json!({"kind": "probability", "p": ".5", "seed": 1}),
+            json!({"kind": "probability", "p": "0.5:1", "seed": 1}),
+            json!({"kind": "probability", "p": "0.5"}),
+            json!({"kind": "probability", "seed": 1}),
+            json!({"kind": "probability", "p": "0.5", "seed": -1}),
+            json!({"kind": "probability", "p": "0.5", "seed": 1.0}),
+            json!({"kind": "probability", "p": "0.5", "seed": "1"}),
+            json!({"kind": "probability", "p": "0.5", "seed": 18_446_744_073_709_551_616.0_f64}),
+            json!({"kind": "probability", "p": "0.5", "seed": 1, "n": 1}),
+            json!({"kind": "after", "ms": 0}),
+            json!({"kind": "after", "ms": 3_600_001}),
+            json!({"kind": "after", "ms": 1.5}),
+            json!({"kind": "after"}),
+        ],
+    );
+    let bad_int = [
+        json!(0),
+        json!(-1),
+        json!(1.0),
+        json!(1.5),
+        json!("1"),
+        json!("-1"),
+        json!([1]),
+        json!(true),
+        json!(null),
+    ];
+    add(fc, "max_hits", &bad_int);
+    add(fc, "max_hits", &[json!(1_000_001)]);
+    add(fc, "expires_ms", &bad_int);
+    add(fc, "expires_ms", &[json!(3_600_001)]);
+    add(
+        fc,
+        "cleanup",
+        &[
+            json!(""),
+            json!("-auto"),
+            json!("--fault-cleanup"),
+            json!("Auto"),
+            json!("never"),
+            json!(["auto"]),
+            json!(1),
+            json!(null),
+        ],
+    );
+    // the grammar's option names and the console's body names are not this tool's members
+    for key in [
+        "fault_card",
+        "node_id",
+        "target",
+        "lifetime",
+        "expires",
+        "fault_max_hits",
+        "seq",
+        "cards",
+    ] {
+        add(fc, key, &[json!(1)]);
+    }
+    for (tool, key, v) in &cases {
+        assert!(
+            find(tool)
+                .unwrap()
+                .argv(Some(&fault_with(tool, key, v.clone())))
+                .is_err(),
+            "{tool} {key} {v}"
+        );
+    }
+    // each required member missing
+    for tool in FAULT_TOOLS {
+        let ok = fault_ok(tool);
+        assert!(find(tool).unwrap().argv(Some(&ok)).is_ok(), "{tool}");
+        for key in ok.as_object().unwrap().keys() {
+            let mut a = ok.clone();
+            a.as_object_mut().unwrap().remove(key);
+            assert!(
+                find(tool).unwrap().argv(Some(&a)).is_err(),
+                "{tool} without {key}"
+            );
+        }
+        assert!(find(tool).unwrap().argv(None).is_err(), "{tool}");
+        assert!(
+            find(tool).unwrap().argv(Some(&json!([DS]))).is_err(),
+            "{tool}"
+        );
+    }
+}
+
+/// The faults tools' annotations and descriptions: `dev_faults_create` writes and is not idempotent (each call records
+/// another fault), says it only RECORDS a fault request, arms nothing and touches no card; `dev_faults_remove` is
+/// destructive and idempotent, like `dev_runs_cancel`; list and show are read-only.
+#[test]
+fn faults_tool_annotations_and_descriptions() {
+    let hints = |n: &str| {
+        let l = find(n).unwrap().listing();
+        let a = &l["annotations"];
+        (
+            a["readOnlyHint"].as_bool().unwrap(),
+            a["destructiveHint"].as_bool().unwrap(),
+            a["idempotentHint"].as_bool().unwrap(),
+        )
+    };
+    assert_eq!(hints("dev_faults_create"), (false, false, false));
+    assert_eq!(hints("dev_faults_list"), (true, false, true));
+    assert_eq!(hints("dev_faults_show"), (true, false, true));
+    assert_eq!(hints("dev_faults_remove"), (false, true, true));
+    assert_eq!(hints("dev_faults_remove"), hints("dev_runs_cancel"));
+    assert!(find("dev_faults_create").unwrap().writes());
+    assert!(find("dev_faults_remove").unwrap().writes());
+    assert!(!find("dev_faults_list").unwrap().writes());
+    assert!(!find("dev_faults_show").unwrap().writes());
+    let create = find("dev_faults_create").unwrap().listing();
+    let text = create["description"].as_str().unwrap();
+    assert!(text.starts_with("WRITES."), "{text}");
+    for needle in [
+        "RECORDS a fault request",
+        "It arms nothing and touches no card",
+        "Each call records another fault",
+        "outcome_unknown (exit 12)",
+    ] {
+        assert!(text.contains(needle), "{needle}: {text}");
+    }
+    let remove = find("dev_faults_remove").unwrap().listing();
+    let text = remove["description"].as_str().unwrap();
+    assert!(text.starts_with("WRITES."), "{text}");
+    assert!(text.contains("DELETE"), "{text}");
+    assert!(
+        text.contains("disarms nothing and touches no card"),
+        "{text}"
+    );
+    for n in ["dev_faults_list", "dev_faults_show"] {
         let l = find(n).unwrap().listing();
         assert!(
             !l["description"].as_str().unwrap().starts_with("WRITES."),

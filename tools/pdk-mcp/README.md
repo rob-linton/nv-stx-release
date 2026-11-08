@@ -37,6 +37,10 @@ Each tool runs one `nv-stxctl` verb as a child process and returns what it print
 | `dev_runs_list` | `nv-stxctl --output json [--profile <p>] console dev runs list <session_id>` | no |
 | `dev_runs_show` | `nv-stxctl --output json [--profile <p>] console dev runs show <session_id> <seq>` | no |
 | `dev_runs_cancel` | `nv-stxctl --output json [--profile <p>] console dev runs cancel <session_id> <seq>` | yes: marks a requested or running run record cancelled |
+| `dev_faults_create` | `nv-stxctl --output json [--profile <p>] console dev faults create <session_id> --failpoint <a.b.c> --fault-card <nd_…> --fault-service <service> [--fault-instance <instance>] --fault-action <ACTION> --fault-trigger <TRIGGER> --fault-max-hits <max_hits> --fault-expires <expires_ms> [--fault-cleanup auto\|on_session_stop]` | yes: records a fault request (it arms nothing and touches no card) |
+| `dev_faults_list` | `nv-stxctl --output json [--profile <p>] console dev faults list <session_id>` | no |
+| `dev_faults_show` | `nv-stxctl --output json [--profile <p>] console dev faults show <session_id> <seq>` | no |
+| `dev_faults_remove` | `nv-stxctl --output json [--profile <p>] console dev faults remove <session_id> <seq>` | yes: marks a requested fault record removed |
 
 Every tool takes an optional `profile`. `--output json` and `--profile` always come before the verb's words, where
 `nv-stxctl`'s profile layer reads them. Any property a tool does not list, or a malformed value, is refused with
@@ -63,8 +67,9 @@ become an option.
 
   One rule is stricter than the CLI: a workspace, an operation or an endpoint may not start with `-`. So no value
   that reaches the child can look like an option.
-- `dev_bundles_show`, `dev_core_bootstraps_show`, `dev_builds_show`, `dev_builds_cancel`, `dev_runs_show` and
-  `dev_runs_cancel` take `session_id` and `seq`, an integer from 1 to 4294967295 (the CLI's `seq` text form).
+- `dev_bundles_show`, `dev_core_bootstraps_show`, `dev_builds_show`, `dev_builds_cancel`, `dev_runs_show`,
+  `dev_runs_cancel`, `dev_faults_show` and `dev_faults_remove` take `session_id` and `seq`, an integer from 1 to
+  4294967295 (the CLI's `seq` text form).
   `dev_artifacts_show` takes `session_id` and `artifact_digest`, `sha256:` and 64 lowercase hex digits.
 - `dev_artifacts_record` takes `session_id`, `artifact_digest`, `package` (1-64 of `[A-Za-z0-9_-]`, a letter first),
   `target` and `abi` (each 1-64 of `[a-z0-9._-]`), all required, and optionally `source_digest` and `symbol_digest`
@@ -97,30 +102,58 @@ become an option.
 
   As for sessions, the adapter is stricter than the CLI: a target, an ABI, a label or a trust anchor may not start
   with `-`.
+- `dev_faults_create` takes these arguments, checked to the fixed grammar's bounds, which are the console's:
+  - `session_id`, required;
+  - `failpoint`, required: `<domain>.<step>.<point>`, three parts of 1-64 `[a-z0-9_]`, each starting with a letter,
+    1-128 bytes in all;
+  - `card`, required: the node ID (`nd_…`) of a card the session pinned;
+  - `service`, required: 1-64 of `[a-z0-9._@-]`, a letter first;
+  - `instance`: 1-64 of `[a-z0-9._-]`; absent sends no `--fault-instance`;
+  - `action`, required: one object, `{"kind": "delay", "ms": 1-60000}`, `{"kind": "error", "code": "<CODE>"}` (CODE
+    `[A-Z][A-Z0-9_]{0,63}`), `{"kind": "exhaust_budget", "resource": "<r>"}` (1-64 of `[a-z0-9._-]`),
+    `{"kind": "reorder", "window": 1-1024}`, or `{"kind": …}` alone for `kill_process`, `drop_connection`,
+    `withhold_destination` and `crash`. The adapter renders it as the CLI's ACTION word: `delay:<ms>`, `error:<CODE>`,
+    `exhaust_budget:<r>`, `reorder:<window>` or the bare kind;
+  - `trigger`, required: one object, `{"kind": "always"}`, `{"kind": "nth", "n": 1-1000000}`,
+    `{"kind": "probability", "p": "<p>", "seed": <seed>}` or `{"kind": "after", "ms": 1-3600000}`, rendered as
+    `always`, `nth:<n>`, `probability:<p>:<seed>` or `after:<ms>`. `p` is a JSON string, the exact decimal
+    (`^(0(\.[0-9]{1,6})?|1(\.0{1,6})?)$`, above 0); a JSON number is refused. `seed` is a JSON integer from 0 to
+    18446744073709551615;
+  - `max_hits`, required: 1-1000000;
+  - `expires_ms`, required: 1-3600000;
+  - `cleanup`: `auto` or `on_session_stop`; absent sends no `--fault-cleanup`, and the console's default is `auto`.
 
-**Writes.** Exactly ten tools write, all on the PDK console's `/dev/v1`:
+  Every integer is a JSON integer (a float, a string or a negative number is refused) and goes out as plain decimal
+  digits. The `action` and `trigger` objects are closed: an unknown `kind`, or a member the kind does not take, is
+  refused. The console accepts an instance or a resource that starts with `-`; the adapter, like the CLI, refuses it.
+
+**Writes.** Exactly twelve tools write, all on the PDK console's `/dev/v1`:
 
 - `dev_sessions_create` and `dev_sessions_stop` create and stop a development session
   (`POST /dev/v1/sessions` and `POST /dev/v1/sessions/{ds}/stop`);
 - `dev_os_actions_report` appends an OS-action record to a session (`POST /dev/v1/sessions/{ds}/os-actions`);
-- `dev_artifacts_record`, `dev_bundles_create`, `dev_core_bootstraps_record`, `dev_builds_request` and
-  `dev_runs_submit` add an artifact, bundle, core-bootstrap, build or run record to a session
-  (`POST /dev/v1/sessions/{ds}/artifacts`, `…/bundles`, `…/core-bootstraps`, `…/builds` and `…/runs`);
+- `dev_artifacts_record`, `dev_bundles_create`, `dev_core_bootstraps_record`, `dev_builds_request`,
+  `dev_runs_submit` and `dev_faults_create` add an artifact, bundle, core-bootstrap, build, run or fault record to a
+  session (`POST /dev/v1/sessions/{ds}/artifacts`, `…/bundles`, `…/core-bootstraps`, `…/builds`, `…/runs` and
+  `…/faults`);
 - `dev_builds_cancel` and `dev_runs_cancel` mark a build or run record cancelled
-  (`POST /dev/v1/sessions/{ds}/builds/{seq}/cancel` and `…/runs/{seq}/cancel`).
+  (`POST /dev/v1/sessions/{ds}/builds/{seq}/cancel` and `…/runs/{seq}/cancel`);
+- `dev_faults_remove` marks a requested fault record removed (`DELETE /dev/v1/sessions/{ds}/faults/{seq}`, no body).
 
 Their `tools/list` annotations say so (`readOnlyHint: false`), and their descriptions start with `WRITES.`. None is
-destructive except `dev_builds_cancel` and `dev_runs_cancel`, which are also idempotent: a repeat answers the cancelled
-record unchanged, and a finished run (or a succeeded or failed build) is a conflict (exit 6). `dev_artifacts_record` is
-idempotent too: a digest the session already holds answers its first record and writes nothing. The report, the
-bundle, the core bootstrap, the build request and the run request are not idempotent: each call records another.
+destructive except `dev_builds_cancel`, `dev_runs_cancel` and `dev_faults_remove`, which are also idempotent: a repeat
+answers the cancelled or removed record unchanged, and a finished run (or a succeeded or failed build) is a conflict
+(exit 6). `dev_artifacts_record` is idempotent too: a digest the session already holds answers its first record and
+writes nothing. The report, the bundle, the core bootstrap, the build request, the run request and the fault request
+are not idempotent: each call records another.
 Every other tool is read-only. No tool can log in, log out, change mode, deliver or reach anything over SSH.
 
-**The records only record.** These tools only RECORD in the console: none builds, captures, bootstraps, runs or
-touches a card. An artifact record states what the off-card tooling already built; a bundle stays `requested`, since
+**The records only record.** These tools only RECORD in the console: none builds, captures, bootstraps, runs, arms a
+fault or touches a card. An artifact record states what the off-card tooling already built; a bundle stays `requested`, since
 nothing captures it yet; a core-bootstrap record states what an SSH bootstrap (`nv-stx-plugin core bootstrap`) already
-did, and it creates no binding and is not enrollment; a build or run request waits for the off-card runner; a cancel
-only marks the record and stops no process. A session not permitted the operation, or a card it did not pin, is
+did, and it creates no binding and is not enrollment; a build or run request waits for the off-card runner; a fault
+request is armed by nothing yet (arming on the card is a later step), and removing one disarms nothing; a cancel only
+marks the record and stops no process. A session not permitted the operation, or a card it did not pin, is
 `permission_denied` (exit 4); a session that is not the caller's, stopped or expired, or a seq or digest it does not
 hold, is `not_found` (exit 5).
 
@@ -129,21 +162,21 @@ records an SSH/OS action that the tooling has already performed by other means: 
 for it. Run the action first, then report it. A card the session did not pin is refused (`permission_denied`, exit 4),
 and a session that is not the caller's, or is stopped or expired, is `not_found` (exit 5).
 
-**Console authority.** The 23 `dev_*` tools run at console authority. The profile
+**Console authority.** The 27 `dev_*` tools run at console authority. The profile
 they use (`profile`, or the file's `default_profile`) must be a profile of authority `console` for a PDK console. Any
 other profile gets the CLI's own refusal.
 
-**A lost answer.** When the answer to any of the ten writes is lost, the CLI exits 12. The result is then an error
+**A lost answer.** When the answer to any of the twelve writes is lost, the CLI exits 12. The result is then an error
 (`isError` true) with kind `outcome_unknown`, never a success. The same holds when the adapter kills a write tool at
 its deadline, or a write tool's child ends on a signal. The session may or may not have been created or stopped, the
-record may or may not have been written, and the build or run may or may not have been cancelled: check with the
-matching `dev_*_list` or `dev_*_show` tool before you try again.
+record may or may not have been written, the build or run may or may not have been cancelled, and the fault may or
+may not have been removed: check with the matching `dev_*_list` or `dev_*_show` tool before you try again.
 
 **Older `nv-stxctl`.** `backup status`, `billing status`, `platform status` and `operations show --wait` arrive in
 `nv-stxctl` with WP-D1-14 (8) and (13), `console dev sessions` with WP-D1-04 (#1584), `console dev os-actions` with
 WP-D1-04 (#1590), `console dev artifacts`, `bundles`, `core-bootstraps` and `builds` with WP-D1-04's later slices,
-and `console dev runs` with WP-D1-04's runs slice. An older `nv-stxctl` answers them with exit 2 (usage), which these
-tools report as an error with kind `invalid_argument`.
+`console dev runs` with WP-D1-04's runs slice, and `console dev faults` with its faults slice. An older `nv-stxctl`
+answers them with exit 2 (usage), which these tools report as an error with kind `invalid_argument`.
 
 ## What a result holds
 
