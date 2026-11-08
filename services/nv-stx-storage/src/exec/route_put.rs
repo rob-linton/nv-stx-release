@@ -113,6 +113,11 @@ pub(crate) trait StreamIo {
             })),
         })
     }
+    /// (D36 (c)) The sequences of the PUT windows this stream has already read and holds for [`StreamIo::recv_event`]:
+    /// before `Accepted`, the early windows the session read meanwhile. The default (test doubles) holds none.
+    fn held_windows(&self) -> Vec<u32> {
+        Vec::new()
+    }
     /// (operator q44 R-E) The session's bound GET relay pool, if any. The default (test doubles) has none.
     fn relay(&self) -> Option<&nv_stx_transport::local_ipc::relay::RelayPool> {
         None
@@ -411,6 +416,9 @@ pub(crate) struct PutArgs<'a, St, S, G, Pb> {
     /// answered before its publication ([`bench_permit`]).
     #[cfg(feature = "bench-ack-before-publish")]
     pub(crate) bench: Option<super::bench_ack::BenchPut>,
+    /// (D36 (c), feature bit 20) The Dispatch's `early_windows` k: windows 0..k the lb posts before `Accepted`, which
+    /// this arm reads only after it (admission and the W1 pin first); 0 for every other Dispatch.
+    pub(crate) early_windows: u32,
 }
 
 fn event(e: Event) -> px::StreamEvent {
@@ -490,6 +498,7 @@ where
         meters: a.meters,
         #[cfg(feature = "bench-ack-before-publish")]
         bench: a.bench.as_ref(),
+        early: a.early_windows,
     };
     let out = serve_put(&mut put, &drive, io);
     release_stream(
@@ -555,6 +564,7 @@ struct Drive<'a, S, G, Pb> {
     meters: &'a PutMeters,
     #[cfg(feature = "bench-ack-before-publish")]
     bench: Option<&'a super::bench_ack::BenchPut>,
+    early: u32,
 }
 
 /// BENCH CEILING ONLY: what the bench path did with a permit.
@@ -670,7 +680,21 @@ where
         token: token.to_vec(),
         ttl_ms: PAYLOAD_TOKEN_TTL_MS,
     });
-    accepted.windows = (0..CREDITS)
+    // D36 (c), nv-stx8 C1/C6: windows the session already read before Accepted are early windows; there are at most k
+    // of them, each with a sequence below k, and none at all on a Dispatch that declared none
+    let held = io.held_windows();
+    if u32::try_from(held.len()).map_or(true, |n| n > a.early) || held.iter().any(|s| *s >= a.early)
+    {
+        put.session_lost();
+        return Err(failure(
+            RpcStatus::ProtocolViolation,
+            err::ERR_MALFORMED_MESSAGE,
+        ));
+    }
+    // the k early windows hold the first k of the CREDITS window credits (nv-stx8: out of the initial credit, never
+    // on top of it); Accepted grants the rest, from k (nv-stx's item 4)
+    accepted.first_granted_seq = a.early;
+    accepted.windows = (a.early..CREDITS)
         .map(|window_seq| px::WindowGrantEntry {
             window_seq,
             remote_window: Vec::new(),
