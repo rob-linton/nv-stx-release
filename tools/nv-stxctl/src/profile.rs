@@ -157,8 +157,10 @@ fn parse_profile(name: &str, v: &toml::Value) -> Result<Profile, String> {
             }
             "ca_file" => {
                 let p = text()?;
-                if p.is_empty() {
-                    return Err(format!("{} must be a path", at(m)));
+                // S7-R1 as amended (review MED-2, owner re-ruled HIGH): the trust anchor never depends on the
+                // directory nv-stxctl runs in, so a relative path (or `~`) is refused
+                if !std::path::Path::new(p).is_absolute() {
+                    return Err(format!("{} must be an absolute path", at(m)));
                 }
                 ca_file = Some(PathBuf::from(p));
             }
@@ -454,7 +456,13 @@ pub(crate) fn parse(argv: &[&str], env: Env<'_>) -> Result<Invocation, String> {
         None => Fallback::default(),
         Some((n, p)) => {
             let explicit_token = opts.iter().any(|(o, _)| *o == "--token-file");
-            let token_file = if explicit_token {
+            // S7-R3 as amended (review MED-1, owner re-ruled HIGH): the profile's token goes only to the profile's own
+            // endpoint under its own CA. An explicit --endpoint or --ca-file means another target, which gets no
+            // profile token (as before profiles existed) unless --token-file names one
+            let retargeted = opts
+                .iter()
+                .any(|(o, _)| *o == "--endpoint" || *o == "--ca-file");
+            let token_file = if explicit_token || retargeted {
                 None
             } else {
                 Some(token_path(env, n).ok_or(

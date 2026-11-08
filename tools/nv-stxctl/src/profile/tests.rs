@@ -146,6 +146,17 @@ fn a_bad_file_is_refused_naming_the_key_never_the_value() {
             "https://h:1",
         ),
         (format!("version = 1\n{P}output = \"yaml-value\"\n"), "profiles.lab.output must be table or json", "yaml-value"),
+        // S7-R1 as amended (review MED-2): the trust anchor never depends on the working directory
+        (
+            format!("version = 1\n{}", P.replace("/c.pem", "mgmt-ca-value.pem")),
+            "profiles.lab.ca_file must be an absolute path",
+            "mgmt-ca-value",
+        ),
+        (
+            format!("version = 1\n{}", P.replace("/c.pem", "~/lab-value.pem")),
+            "profiles.lab.ca_file must be an absolute path",
+            "lab-value",
+        ),
     ];
     for (text, needle, value) in cases {
         let e = parse_config(&text).unwrap_err();
@@ -210,15 +221,61 @@ fn selection_by_flag_default_and_explicit_overrides() {
             &Command::NodeFootprint
         )
     );
+    // DENY (S7-R3 as amended, review MED-1): an explicit --endpoint or --ca-file retargets the command, so the
+    // default profile's token is NOT sent there (as before profiles existed); the other values still fall back
     let r = remote_of(&["--endpoint", "https://h:9", "health", "show"]);
     assert_eq!(
-        (r.host.as_str(), r.port, r.ca_file.as_path(), r.output),
-        ("h", 9, Path::new("/etc/nv-stx/lab-mk.pem"), Output::Json)
+        (
+            r.host.as_str(),
+            r.port,
+            r.ca_file.as_path(),
+            r.output,
+            r.token_file.as_deref()
+        ),
+        (
+            "h",
+            9,
+            Path::new("/etc/nv-stx/lab-mk.pem"),
+            Output::Json,
+            None
+        )
     );
     let r = remote_of(&["--ca-file", "/x.pem", "health", "show"]);
     assert_eq!(
-        (r.host.as_str(), r.ca_file.as_path()),
-        ("10.0.0.5", Path::new("/x.pem"))
+        (
+            r.host.as_str(),
+            r.ca_file.as_path(),
+            r.token_file.as_deref()
+        ),
+        ("10.0.0.5", Path::new("/x.pem"), None)
+    );
+    let r = remote_of(&[
+        "--endpoint",
+        "https://other:9",
+        "--ca-file",
+        "/b.pem",
+        "--profile",
+        "other",
+        "health",
+        "show",
+    ]);
+    assert_eq!(
+        (r.host.as_str(), r.token_file.as_deref()),
+        ("other", None),
+        "a named profile's token is not sent to another target either"
+    );
+    // ALLOW: a retargeted command still sends the token its caller names explicitly
+    let r = remote_of(&[
+        "--endpoint",
+        "https://h:9",
+        "--token-file",
+        "/t",
+        "health",
+        "show",
+    ]);
+    assert_eq!(
+        (r.host.as_str(), r.token_file.as_deref()),
+        ("h", Some(Path::new("/t")))
     );
     let r = remote_of(&["health", "show", "--output", "table"]);
     assert_eq!((r.output, r.host.as_str()), (Output::Table, "10.0.0.5"));
