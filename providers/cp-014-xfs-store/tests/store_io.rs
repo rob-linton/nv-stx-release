@@ -1367,6 +1367,7 @@ fn the_blocks_list_each_committed_object_and_nothing_uncommitted() {
             etag: b"\"etag\"".to_vec(),
             key: b"obj-1".to_vec(),
             content_type: b"text/plain".to_vec(),
+            principal: vec![0x16; 59],
             user_metadata: vec![(b"k".to_vec(), b"v".to_vec())],
             records: vec![MetaRecordRef {
                 record_id: *first[0].record_id.as_bytes(),
@@ -1397,7 +1398,7 @@ fn the_blocks_list_each_committed_object_and_nothing_uncommitted() {
             ..meta.clone()
         };
         let otlvs = [profile_context(), object_meta_tlv(one.encode().unwrap())];
-        block_on(st.write_records(
+        let carried = block_on(st.write_records(
             &sc,
             batch(&[record(3, OWNER.security_domain_id, &data, &otlvs)]),
         ))
@@ -1405,6 +1406,15 @@ fn the_blocks_list_each_committed_object_and_nothing_uncommitted() {
         drop(st);
         let reopened = store(&pool);
         let found = reopened.scan_object_meta_blocking(&sc).unwrap();
-        assert_eq!(found, vec![meta, one]);
+        // each meta comes with the record carrying it, as the write receipted it (replay's 1-sync manifest source)
+        let commit_ref = MetaRecordRef {
+            record_id: *commit[0].record_id.as_bytes(),
+            locator: commit[0].locator,
+        };
+        let carried_ref = MetaRecordRef {
+            record_id: *carried[0].record_id.as_bytes(),
+            locator: carried[0].locator,
+        };
+        assert_eq!(found, vec![(meta, commit_ref), (one, carried_ref)]);
     }
 }

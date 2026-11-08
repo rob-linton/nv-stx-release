@@ -832,6 +832,10 @@ pub struct ScannedSpan {
     /// BENCH ARM ONLY: the record's OBJECT_META TLV value, if it carries one (its commit mark).
     #[cfg(feature = "bench-object-meta")]
     pub object_meta: Option<Vec<u8>>,
+    /// BENCH ARM ONLY: the record's locator, from the segment header and the decoded prefix (what replay's manifest
+    /// names for a 1-sync carrier).
+    #[cfg(feature = "bench-object-meta")]
+    pub locator: RecordLocatorV1,
 }
 
 /// (WP-D0-13 task 6) What [`scan_segment`] read of one segment.
@@ -936,6 +940,11 @@ pub fn scan_segment(
             clean = false;
             break;
         };
+        #[cfg(feature = "bench-object-meta")]
+        let Some(span_u32) = span.and_then(|s| u32::try_from(s).ok()) else {
+            clean = false;
+            break;
+        };
         records.push(ScannedSpan {
             record_id: h.record_id,
             staging_lease_id: h.staging_lease_id,
@@ -945,6 +954,16 @@ pub fn scan_segment(
                 .iter()
                 .find(|t| t.typ == nv_stx_format::object_meta::TLV_OBJECT_META)
                 .map(|t| t.value.clone()),
+            #[cfg(feature = "bench-object-meta")]
+            locator: RecordLocatorV1 {
+                span_len: span_u32,
+                offset: off,
+                segment_generation: header.segment_generation,
+                pool_id: header.pool_id,
+                allocation_id: header.allocation_id,
+                segment_id: header.segment_id,
+                prefix_crc: d.prefix_crc,
+            },
         });
         off = end;
     }
@@ -1393,6 +1412,8 @@ mod tests {
                 payload: &payload,
             }];
             other.append(&mut first, &Raw, &mut out).unwrap();
+            #[cfg(feature = "bench-object-meta")]
+            let receipted = out[0].locator;
             let before = other.synced_len();
             other.close();
             let mut late = [RecordWrite {
@@ -1415,6 +1436,9 @@ mod tests {
                     staging_lease_id: id(0x79),
                     #[cfg(feature = "bench-object-meta")]
                     object_meta: None,
+                    // the scan's locator is the one the append receipted
+                    #[cfg(feature = "bench-object-meta")]
+                    locator: receipted,
                 }]
             );
         }

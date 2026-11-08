@@ -58,7 +58,7 @@ bench-ack-before-publish = ["bed-config-source"]
 # segment after its verdict, durable before the answer, so the blocks hold what the index is rebuilt from. Gated
 # like the ceiling: in no default or generic set, refused by name in every dist graph, and on only with the config
 # keys `bench_ack_before_publish` and `bench_object_meta` and the bench marker (the key without them: exit 78).
-bench-object-meta = ["bench-ack-before-publish", "nv-stx-object-io/bench-object-meta", "nv-stx-format/bench-object-meta", "nv-stx-cp-014-xfs-store?/bench-object-meta"]
+bench-object-meta = ["bench-ack-before-publish", "nv-stx-kernel/bench-recovery-mint", "nv-stx-object-io/bench-object-meta", "nv-stx-format/bench-object-meta", "nv-stx-cp-014-xfs-store?/bench-object-meta"]
 
 [dependencies]
 nv-stx-runtime = { workspace = true }

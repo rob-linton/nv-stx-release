@@ -70,6 +70,9 @@ pub fn forbidden_feature(name: &str) -> bool {
             // option (A)'s bench arm (XO 8 November 2026): the OBJECT_META TLV and its commit record, on the
             // format, object-io, CP-014 and storage
             "bench-object-meta",
+            // its crash replay's kernel recovery mint (small-put-parity-replay.md §4), enabled only by storage's
+            // `bench-object-meta`
+            "bench-recovery-mint",
         ]
         .contains(&name)
 }

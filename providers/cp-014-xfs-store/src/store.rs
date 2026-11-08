@@ -870,7 +870,8 @@ impl XfsStore {
 
     /// BENCH ARM ONLY (cargo feature `bench-object-meta`; small-put-parity.md option (A) = F2): every committed
     /// object of the scope's allocation, read from the blocks alone: the OBJECT_META of each record that carries one,
-    /// segment by segment in file order. What a recovery replays into the index; this arm does not replay.
+    /// segment by segment in file order, each with the record that carries it (its ID and locator: the whole object
+    /// in the 1-sync form). What a crash replay publishes into the index (`small-put-parity-replay.md` §5).
     ///
     /// # Errors
     /// [`Self::scan_blocking`]'s, and unlike it a segment that cannot be read is an error (a recovery that skipped it
@@ -879,8 +880,14 @@ impl XfsStore {
     pub fn scan_object_meta_blocking(
         &self,
         scope: &StoreScope,
-    ) -> Result<Vec<nv_stx_format::object_meta::ObjectMetaV1>, PfError> {
-        use nv_stx_format::object_meta::ObjectMetaV1;
+    ) -> Result<
+        Vec<(
+            nv_stx_format::object_meta::ObjectMetaV1,
+            nv_stx_format::object_meta::MetaRecordRef,
+        )>,
+        PfError,
+    > {
+        use nv_stx_format::object_meta::{MetaRecordRef, ObjectMetaV1};
         // SEAM-04 INV-PF-09: the scope grants READ and names the allocation its descriptor names
         scope.ops.check(StoreOps::READ)?;
         self.check_allocation(scope)?;
@@ -914,7 +921,11 @@ impl XfsStore {
                 }
                 for r in &scan.records {
                     if let Some(v) = &r.object_meta {
-                        out.push(ObjectMetaV1::decode(v)?);
+                        let carrier = MetaRecordRef {
+                            record_id: r.record_id,
+                            locator: r.locator,
+                        };
+                        out.push((ObjectMetaV1::decode(v)?, carrier));
                     }
                 }
             }

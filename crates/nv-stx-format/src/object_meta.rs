@@ -17,8 +17,8 @@
 //! | 16 × 4 | `bucket`, `generation`, `commit_id`, `manifest_id` (SEAM-02 canonical bytes) |
 //! | 8 × 4 | `policy_generation`, `placement_generation`, `committed_at_ns` (i64), `logical_length` |
 //! | 32 | `sha256` of the payload |
-//! | 2 × 6 | `etag_len` (≤ 64), `key_len` (1..=1024), `content_type_len` (≤ 1024), `metadata_count`, `record_count`, reserved zero |
-//! | … | `etag`, `key`, `content_type`, then per metadata entry `name_len u16, value_len u16, name, value`, then per record `record_id[16], locator[80]` |
+//! | 2 × 6 | `etag_len` (≤ 64), `key_len` (1..=1024), `content_type_len` (≤ 1024), `metadata_count`, `record_count`, `principal_len` (1..=128) |
+//! | … | `etag`, `key`, `content_type`, `principal` (the PUT's SEAM-02 DM-CBE `PrincipalContext`, opaque here: the principal crash replay mints its recovery context for), then per metadata entry `name_len u16, value_len u16, name, value`, then per record `record_id[16], locator[80]` |
 
 use crate::error::FormatError;
 use crate::locator::{LOCATOR_LEN, RecordLocatorV1, decode_locator, encode_locator};
@@ -28,7 +28,10 @@ pub const TLV_OBJECT_META: u16 = 0x0008;
 const MAGIC: &[u8; 8] = b"NVXOMETA";
 const VERSION: u16 = 1;
 const STATE_COMMITTED: u8 = 1;
-const FIXED: usize = 8 + 2 + 1 + 5 + 16 * 4 + 8 * 4 + 32 + 2 * 6;
+/// The fixed part of a value (156 bytes); a value is at least this long.
+pub const FIXED: usize = 8 + 2 + 1 + 5 + 16 * 4 + 8 * 4 + 32 + 2 * 6;
+/// The largest `principal` (a DM-CBE `PrincipalContext` is 59..=75 bytes today).
+pub const MAX_PRINCIPAL: usize = 128;
 /// The largest value: the 8,192-byte header less the 192-byte fixed header, PROFILE_CONTEXT (48) and this TLV's own
 /// 8-byte header, rounded down to 8.
 pub const MAX_OBJECT_META_LEN: usize = 7936;
@@ -58,6 +61,8 @@ pub struct ObjectMetaV1 {
     pub etag: Vec<u8>,
     pub key: Vec<u8>,
     pub content_type: Vec<u8>,
+    /// The PUT's `PrincipalContext`, SEAM-02 DM-CBE bytes (1..=[`MAX_PRINCIPAL`]); decoded by the replay, never here.
+    pub principal: Vec<u8>,
     pub user_metadata: Vec<(Vec<u8>, Vec<u8>)>,
     pub records: Vec<MetaRecordRef>,
     /// The 1-sync form: the record carrying this TLV is the whole object (`records` empty).
@@ -92,6 +97,8 @@ impl ObjectMetaV1 {
             || self.key.is_empty()
             || self.key.len() > MAX_KEY
             || self.content_type.len() > MAX_CONTENT_TYPE
+            || self.principal.is_empty()
+            || self.principal.len() > MAX_PRINCIPAL
             || self.records.is_empty() != self.carrier_is_object
         {
             return Err(FormatError::LengthOverflow("OBJECT_META field bound"));
@@ -120,10 +127,11 @@ impl ObjectMetaV1 {
         v.extend_from_slice(&len16(self.content_type.len(), "content type")?);
         v.extend_from_slice(&len16(self.user_metadata.len(), "metadata count")?);
         v.extend_from_slice(&len16(self.records.len(), "record count")?);
-        v.extend_from_slice(&[0; 2]);
+        v.extend_from_slice(&len16(self.principal.len(), "principal")?);
         v.extend_from_slice(&self.etag);
         v.extend_from_slice(&self.key);
         v.extend_from_slice(&self.content_type);
+        v.extend_from_slice(&self.principal);
         for (n, val) in &self.user_metadata {
             v.extend_from_slice(&len16(n.len(), "metadata name")?);
             v.extend_from_slice(&len16(val.len(), "metadata value")?);
@@ -173,8 +181,9 @@ impl ObjectMetaV1 {
         let logical_length = r.u64()?;
         let sha256 = r.arr::<32>()?;
         let (etag_len, key_len, ct_len) = (r.u16()?, r.u16()?, r.u16()?);
-        let (meta_count, record_count, reserved) = (r.u16()?, r.u16()?, r.u16()?);
-        if reserved != 0
+        let (meta_count, record_count, principal_len) = (r.u16()?, r.u16()?, r.u16()?);
+        if principal_len == 0
+            || usize::from(principal_len) > MAX_PRINCIPAL
             || usize::from(etag_len) > MAX_ETAG
             || key_len == 0
             || usize::from(key_len) > MAX_KEY
@@ -186,6 +195,7 @@ impl ObjectMetaV1 {
         let etag = r.take(usize::from(etag_len))?.to_vec();
         let key = r.take(usize::from(key_len))?.to_vec();
         let content_type = r.take(usize::from(ct_len))?.to_vec();
+        let principal = r.take(usize::from(principal_len))?.to_vec();
         let mut user_metadata = Vec::with_capacity(usize::from(meta_count));
         for _ in 0..meta_count {
             let (n, v) = (r.u16()?, r.u16()?);
@@ -214,6 +224,7 @@ impl ObjectMetaV1 {
             etag,
             key,
             content_type,
+            principal,
             user_metadata,
             records,
             carrier_is_object,
@@ -285,6 +296,7 @@ mod tests {
             etag: b"\"0123456789abcdef0123456789abcdef\"".to_vec(),
             key: b"warp/obj-1".to_vec(),
             content_type: b"application/octet-stream".to_vec(),
+            principal: vec![10; 59],
             user_metadata: vec![(b"a".to_vec(), b"1".to_vec())],
             records: vec![MetaRecordRef {
                 record_id: [9; 16],
@@ -311,6 +323,16 @@ mod tests {
         let mut reserved = v.clone();
         *reserved.get_mut(12).expect("reserved byte") = 1;
         assert!(ObjectMetaV1::decode(&reserved).is_err());
+        // no principal: replay could mint no context for it
+        let mut nobody = v.clone();
+        nobody
+            .get_mut(FIXED - 2..FIXED)
+            .expect("principal_len")
+            .copy_from_slice(&[0, 0]);
+        assert!(ObjectMetaV1::decode(&nobody).is_err());
+        let mut m0 = meta();
+        m0.principal.clear();
+        assert!(m0.encode().is_err());
         // a carrier flag that disagrees with the record list (the 2-sync form lists its records)
         let mut carrier = v;
         *carrier.get_mut(11).expect("carrier byte") = 1;

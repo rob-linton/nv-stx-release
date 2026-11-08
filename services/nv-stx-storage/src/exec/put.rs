@@ -1615,8 +1615,8 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
     }
 
     /// BENCH ARM (A) ONLY: whether this PUT's OBJECT_META value, with an ETag at its 64-byte bound, fits
-    /// `object_meta::MAX_OBJECT_META_LEN` (the fixed part is 156 bytes; each metadata entry 4 + name + value; each
-    /// record 96).
+    /// `object_meta::MAX_OBJECT_META_LEN` (the fixed part is `object_meta::FIXED`, the principal at most
+    /// `object_meta::MAX_PRINCIPAL`; each metadata entry 4 + name + value; each record 96).
     #[cfg(feature = "bench-object-meta")]
     fn object_meta_fits(&self, records: usize) -> bool {
         let m = &self.req.metadata;
@@ -1625,7 +1625,8 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
             .iter()
             .map(|(n, v)| 4 + n.len() + v.len())
             .sum();
-        let len = 156
+        let len = nv_stx_format::object_meta::FIXED
+            + nv_stx_format::object_meta::MAX_PRINCIPAL
             + 64
             + self.req.key.as_bytes().len()
             + m.content_type.len()
@@ -1731,6 +1732,9 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
             etag: etag.to_vec(),
             key: self.req.key.as_bytes().to_vec(),
             content_type: self.req.metadata.content_type.clone(),
+            // the principal the publication names as owner (`publication::version_rows`): replay mints its recovery
+            // context for it (small-put-parity-replay.md §4)
+            principal: nv_stx_types::Cbe::to_cbe_vec(self.ctx.principal()),
             user_metadata: self.req.metadata.user_metadata.clone(),
             records: if carrier {
                 Vec::new()
