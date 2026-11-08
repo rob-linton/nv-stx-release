@@ -519,10 +519,10 @@ async fn start_and_serve(
             size: cfg.size_index,
         };
         let source = b.source.source();
-        let namespaces = source
-            .pool_node()
-            .map(|n| source.assigned_namespaces(&n))
-            .unwrap_or_default();
+        // every namespace the bed source lists, not the pool node's assignment rows: a bed's rows may name only the
+        // lb's node, and an empty list here demoted nothing (bed run hbed, 9 November 2026: `namespaces: 0`, and a
+        // search answered `exact` without an object published while the switches were off)
+        let namespaces = source.namespaces();
         let pass = crate::exec::index_feed::demote_switched_off_at_start(
             b.meta.authority(),
             &namespaces,
