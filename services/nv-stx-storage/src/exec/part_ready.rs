@@ -33,7 +33,9 @@ pub(crate) fn run(
 ) -> Result<(), (RpcStatus, ErrorCode)> {
     let timer = super::spans::Timer::start();
     let out = answer(g, ctx, req, upload, part_number);
+    let skipped = super::put_admit::skips(g.optional, &out);
     let outcome = match &out {
+        _ if skipped => "skipped",
         Ok(()) => "continue",
         Err((_, c)) => nv_stx_errors::registry::lookup(*c).map_or("ERR_INTERNAL", |e| e.name()),
     };
@@ -46,6 +48,10 @@ pub(crate) fn run(
         },
         out.is_ok(),
     );
+    if skipped {
+        super::put_admit::skipped_warn("multipart.part-ready", &out);
+        return Ok(());
+    }
     out
 }
 

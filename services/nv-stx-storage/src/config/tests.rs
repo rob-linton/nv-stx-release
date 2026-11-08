@@ -1005,3 +1005,32 @@ fn q76_absent_key_is_on_and_a_multi_node_bed_falls_back_to_two_sync() {
     assert!(crate::exec::bench_ack::single_node_fallback(on, 2));
     assert!(!crate::exec::bench_ack::single_node_fallback(on, 1));
 }
+
+/// WP-D2-03 task 5: `[dev_gate] optional` names only the bed's gates, each at most once (DENY); a valid list, and no
+/// list at all (every gate required), are accepted (ALLOW).
+#[cfg(feature = "dev-gate")]
+#[test]
+fn dev_gate_optional_names_only_known_gates_once() {
+    let values = |optional: Value| -> DevGateValues {
+        serde_json::from_value(json!({
+            "socket": "/run/g.sock",
+            "release_digest": "ab".repeat(32),
+            "provider_uid": 1000,
+            "optional": optional,
+        }))
+        .unwrap()
+    };
+    assert_eq!(
+        optional_gates(Some(&values(json!(["get.admit", "put.inspect"])))).unwrap(),
+        vec!["get.admit", "put.inspect"]
+    );
+    assert!(optional_gates(Some(&values(json!([])))).unwrap().is_empty());
+    assert!(optional_gates(None).unwrap().is_empty());
+    for bad in [
+        json!(["object.committed"]),
+        json!(["put.admitx"]),
+        json!(["get.admit", "get.admit"]),
+    ] {
+        assert!(optional_gates(Some(&values(bad.clone()))).is_err(), "{bad}");
+    }
+}

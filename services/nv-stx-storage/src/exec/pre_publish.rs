@@ -52,6 +52,8 @@ pub(crate) const MAX_PROPOSED_VALUE_BYTES: usize = 256;
 pub(crate) struct PrePublishGate {
     pub(crate) gate: Arc<dyn HookDispatcher>,
     pub(crate) package: [u8; 32],
+    /// WP-D2-03 task 5: the bed declares this gate optional (`skip-on-timeout`); `false` is required (`deny`).
+    pub(crate) optional: bool,
 }
 
 impl core::fmt::Debug for PrePublishGate {
@@ -91,7 +93,9 @@ pub(crate) fn run(
 ) -> Result<PutMetadata, (RpcStatus, ErrorCode)> {
     let timer = super::spans::Timer::start();
     let out = answer(&*g.gate, ctx, c);
+    let skipped = super::put_admit::skips(g.optional, &out);
     let outcome = match &out {
+        _ if skipped => "skipped",
         Ok(_) => "publish",
         Err((_, c)) => nv_stx_errors::registry::lookup(*c).map_or("ERR_INTERNAL", |e| e.name()),
     };
@@ -104,6 +108,11 @@ pub(crate) fn run(
         },
         out.is_ok(),
     );
+    if skipped {
+        // skip-on-timeout: the request's own metadata, exactly as with no gate bound
+        super::put_admit::skipped_warn("object.pre-publish", &out);
+        return Ok(c.metadata.clone());
+    }
     out
 }
 

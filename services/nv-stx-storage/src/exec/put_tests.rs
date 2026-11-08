@@ -2213,6 +2213,7 @@ mod bed_rerun {
             Some(crate::exec::pre_publish::PrePublishGate {
                 gate: std::sync::Arc::new(OneAnswer(answer)),
                 package: [0x5A; 32],
+                optional: false,
             })
         }
 
@@ -3441,6 +3442,7 @@ mod pre_publish_w5 {
         put.set_pre_publish(Some(PrePublishGate {
             gate: gate.clone(),
             package: [0x5A; 32],
+            optional: false,
         }));
         send(&fx, &mut put, b"abc");
         let publisher = Pub::new(Then::Commit);
@@ -3705,6 +3707,7 @@ mod put_inspect_w2 {
         put.set_put_inspect(Some(PrePublishGate {
             gate: gate.clone(),
             package: [0x5A; 32],
+            optional: false,
         }));
         let w = px::WindowPosted {
             seq: 0,
@@ -3728,6 +3731,7 @@ mod put_inspect_w2 {
         put.set_put_inspect(Some(PrePublishGate {
             gate: gate.clone(),
             package: [0x5A; 32],
+            optional: false,
         }));
         send(&fx, &mut put, b"abc");
         let publisher = Pub::new(Then::Commit);
@@ -3807,6 +3811,7 @@ mod put_inspect_w2 {
         put.set_put_inspect(Some(PrePublishGate {
             gate: Arc::new(Plain),
             package: [0x5A; 32],
+            optional: false,
         }));
         let w = px::WindowPosted {
             seq: 0,
@@ -3836,6 +3841,7 @@ mod put_inspect_w2 {
         put.set_put_inspect(Some(PrePublishGate {
             gate: gate.clone(),
             package: [0x5A; 32],
+            optional: false,
         }));
         let end = put.stream_end(&fx.s, &px::StreamEnd { total_len: 0 }, fx.at(2));
         let publisher = Pub::new(Then::Commit);
@@ -3896,6 +3902,65 @@ mod put_inspect_w2 {
         assert_eq!((*hook, *size, *offset, *eos), (0x0002, 0, 0, true));
         assert!(bytes.is_empty());
         assert_eq!(sha.to_vec(), unhex(SHA256_EMPTY));
+    }
+
+    /// WP-D2-03 task 5 (SEAM-16 §3.10.4 `skip-on-timeout`): an optional gate's failure is skipped and the PUT commits
+    /// as with no gate (ALLOW), while its veto still refuses and a required gate's failure still abandons (DENY).
+    #[test]
+    fn an_optional_gate_skips_its_failure_but_never_its_veto() {
+        let through = |answer: Result<GateOutcome, ExtError>, optional: bool| {
+            let mut fx = Fx::std();
+            let store = MemStore::default();
+            let mut put = open(&mut fx, &store, 3);
+            let gate = Arc::new(Inspector(answer, Mutex::new(Vec::new())));
+            put.set_put_inspect(Some(PrePublishGate {
+                gate: gate.clone(),
+                package: [0x5A; 32],
+                optional,
+            }));
+            let w = px::WindowPosted {
+                seq: 0,
+                logical_offset: 0,
+                len: 3,
+                ..px::WindowPosted::default()
+            };
+            let r = block_on(put.window(&fx.s, &w, b"abc", fx.at(2)));
+            let published = if r.is_ok() {
+                let e = px::StreamEnd { total_len: 3 };
+                put.stream_end(&fx.s, &e, fx.at(2)).unwrap();
+                let publisher = Pub::new(Then::Commit);
+                completed(run(&fx, &mut put, &permit_abc(), &publisher));
+                publisher.count()
+            } else {
+                0
+            };
+            (
+                r.map_err(|r| r.error.code()),
+                published,
+                gate.1.lock().unwrap().len(),
+            )
+        };
+        for failure in [
+            ExtError::HookTimeout,
+            ExtError::WorkerCrashed,
+            ExtError::ProviderMissing,
+        ] {
+            assert_eq!(through(Err(failure), true), (Ok(()), 1, 1), "{failure:?}");
+            assert!(
+                through(Err(failure), false).0.is_err(),
+                "required {failure:?}"
+            );
+        }
+        let veto = Ok(GateOutcome::Deny {
+            reason: BoundedReason::new("virus"),
+        });
+        assert_eq!(through(veto, true), (Err(ext::EXT_HOOK_DENIED), 0, 1));
+        // XO HIGH (fail closed): a failed HELLO or an impostor on the provider socket is ProviderUnavailable, and an
+        // optional gate refuses it, nothing published
+        assert_eq!(
+            through(Err(ExtError::ProviderUnavailable), true),
+            (Err(ext::EXT_PROVIDER_UNAVAILABLE), 0, 1)
+        );
     }
 
     /// PRESERVE: without a bound gate no put.inspect runs.
@@ -3989,6 +4054,7 @@ mod part_ready_gate {
         put.set_part_ready(Some(PrePublishGate {
             gate,
             package: [0x5A; 32],
+            optional: false,
         }));
         send(&fx, &mut put, b"abc");
         let pb = PartPub::new(Ok(2));
@@ -4066,6 +4132,7 @@ mod part_ready_gate {
         put.set_part_ready(Some(PrePublishGate {
             gate: gate.clone(),
             package: [0x5A; 32],
+            optional: false,
         }));
         send(&fx, &mut put, b"abc");
         let publisher = Pub::new(Then::Commit);

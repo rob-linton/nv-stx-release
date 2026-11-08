@@ -432,6 +432,9 @@ pub(crate) struct ExecHost {
     /// WP-D1-07 task 6: the release digest of the package answering `put.admit` (the one its `HELLO` must pin), for
     /// the `ext.hook` span. `None` for the zero-plugin host: no hook runs, so no span is written (INV-EXT-38).
     gate_package: Option<[u8; 32]>,
+    /// WP-D2-03 task 5: the bed declares `put.admit` optional (`skip-on-timeout`, [`ExecHost::with_optional`]);
+    /// `false` (every build by default) keeps it required (`deny`).
+    gate_optional: bool,
     /// WP-D1-07 task 5 slice 2: the `object.committed` outbox consumer ([`ExecHost::with_committed`]). `None` (every
     /// build without a configured observer): no PUT writes the event, and nothing is delivered.
     committed: Option<Arc<CommittedFeed>>,
@@ -527,6 +530,7 @@ impl ExecHost {
             warm,
             gate: super::put_admit::zero_plugin_gate(),
             gate_package: None,
+            gate_optional: false,
             committed: None,
             index: None,
             #[cfg(feature = "bed-config-source")]
@@ -566,7 +570,11 @@ impl ExecHost {
             "exec: object.pre-publish runs through the development gate (nv-stx-plugin dev --serve; local \
              development, never isolation evidence)"
         );
-        self.pre_publish = Some(super::pre_publish::PrePublishGate { gate, package });
+        self.pre_publish = Some(super::pre_publish::PrePublishGate {
+            gate,
+            package,
+            optional: false,
+        });
         self
     }
 
@@ -584,7 +592,11 @@ impl ExecHost {
             "exec: get.admit runs through the development gate (nv-stx-plugin dev --serve; local development, never \
              isolation evidence)"
         );
-        self.get_admit = Some(super::pre_publish::PrePublishGate { gate, package });
+        self.get_admit = Some(super::pre_publish::PrePublishGate {
+            gate,
+            package,
+            optional: false,
+        });
         self
     }
 
@@ -602,7 +614,11 @@ impl ExecHost {
             "exec: put.inspect runs through the development gate (nv-stx-plugin dev --serve; local development, never \
              isolation or performance evidence)"
         );
-        self.put_inspect = Some(super::pre_publish::PrePublishGate { gate, package });
+        self.put_inspect = Some(super::pre_publish::PrePublishGate {
+            gate,
+            package,
+            optional: false,
+        });
         self
     }
 
@@ -619,7 +635,11 @@ impl ExecHost {
             "exec: multipart.part-ready runs through the development gate (nv-stx-plugin dev --serve; local \
              development, never isolation evidence)"
         );
-        self.part_ready = Some(super::pre_publish::PrePublishGate { gate, package });
+        self.part_ready = Some(super::pre_publish::PrePublishGate {
+            gate,
+            package,
+            optional: false,
+        });
         self
     }
 
@@ -825,6 +845,34 @@ impl ExecHost {
             );
         }
         Ok(scopes)
+    }
+
+    /// WP-D2-03 task 5 (bed `dev-gate` builds only; SEAM-16 §3.10.4): the gates named in `hooks` (validated
+    /// `[dev_gate] optional`) take `skip-on-timeout`: a failure of one is skipped and grants nothing, and its answers
+    /// still refuse. Every other gate stays required (`deny`). Applied after the gates are bound.
+    #[cfg(feature = "dev-gate")]
+    pub(crate) fn with_optional(mut self, hooks: &[&'static str]) -> Self {
+        for hook in hooks {
+            tracing::warn!(
+                hook,
+                "exec: optional gate (skip-on-timeout): its failures are skipped and grant nothing"
+            );
+            let slot = match *hook {
+                "put.admit" => {
+                    self.gate_optional = true;
+                    continue;
+                }
+                "get.admit" => self.get_admit.as_mut(),
+                "object.pre-publish" => self.pre_publish.as_mut(),
+                "put.inspect" => self.put_inspect.as_mut(),
+                "multipart.part-ready" => self.part_ready.as_mut(),
+                _ => None,
+            };
+            if let Some(g) = slot {
+                g.optional = true;
+            }
+        }
+        self
     }
 
     /// B4: the inline threshold (`namespace_profiles.inline_max_bytes`); `None` keeps the engine default. The parser
@@ -1893,9 +1941,14 @@ impl SessionExec {
                 content_type: &head.content_type,
                 user_metadata: &md,
             };
-            if let Err((status, c)) =
-                super::put_admit::run_view(&*g.gate, Some(g.package), &a.ctx, "get.admit", view)
-            {
+            if let Err((status, c)) = super::put_admit::run_view(
+                &*g.gate,
+                Some(g.package),
+                g.optional,
+                &a.ctx,
+                "get.admit",
+                view,
+            ) {
                 tracing::info!(code = %c, "exec: GET refused by get.admit");
                 return code(status, c);
             }
@@ -3367,9 +3420,10 @@ impl SessionExec {
                 // inside it (nv-stx6's SEAM-16 condition); a refusal drops them with the stream, wiped
                 let gate = Arc::clone(&self.host.gate);
                 let package = self.host.gate_package;
+                let optional = self.host.gate_optional;
                 let ctx = Arc::clone(&admitted.ctx);
                 let early = d.early_windows;
-                match super::put_admit::then_put(&*gate, package, &ctx, t, || {
+                match super::put_admit::then_put(&*gate, package, optional, &ctx, t, || {
                     self.put(admitted, scope, early, io)
                 }) {
                     Ok(answer) => answer,

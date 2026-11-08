@@ -3708,7 +3708,7 @@ mod put_admit_gate {
         ctx: &RequestContext,
         t: &px::PutTarget,
     ) -> Result<(), (RpcStatus, nv_stx_errors::ErrorCode)> {
-        run_with(g, None, ctx, t)
+        run_with(g, None, false, ctx, t)
     }
 
     /// WP-D1-07 task 6 (SEAM-18 §3.14): a provider's `put.admit` is the Dispatch's one `ext.hook` line, naming the
@@ -3720,7 +3720,7 @@ mod put_admit_gate {
         let ctx = put_ctx();
         spans::open();
         assert_eq!(
-            run_with(&*zero_plugin_gate(), None, &ctx, &target(true)),
+            run_with(&*zero_plugin_gate(), None, false, &ctx, &target(true)),
             Ok(())
         );
         assert!(spans::close().is_empty(), "the zero-plugin host ran a hook");
@@ -3737,7 +3737,7 @@ mod put_admit_gate {
             (Err(ExtError::WorkerCrashed), "EXT_WORKER_CRASHED", 1),
         ] {
             spans::open();
-            let _ = run_with(&fixed(answer), Some(PKG), &ctx, &target(true));
+            let _ = run_with(&fixed(answer), Some(PKG), false, &ctx, &target(true));
             let lines = spans::close();
             assert_eq!(lines.len(), 1, "{outcome}: {lines:?}");
             let c = &lines[0];
@@ -3761,6 +3761,7 @@ mod put_admit_gate {
             run_with(
                 &fixed(Ok(GateOutcome::Continue)),
                 Some(PKG),
+                false,
                 &ctx,
                 &target(true)
             ),
@@ -3803,7 +3804,8 @@ mod put_admit_gate {
         ] {
             let g = fixed(answer);
             spans::open();
-            let got = crate::exec::put_admit::run_view(&g, Some(PKG), &ctx, "get.admit", view());
+            let got =
+                crate::exec::put_admit::run_view(&g, Some(PKG), false, &ctx, "get.admit", view());
             let lines = spans::close();
             assert_eq!(got, want, "{outcome}");
             assert_eq!(
@@ -3879,9 +3881,13 @@ mod put_admit_gate {
             let g = crate::exec::pre_publish::PrePublishGate {
                 gate: Arc::new(PrePublishes(answer)),
                 package: PKG,
+                optional: false,
             };
             spans::open();
-            assert_eq!(run_with(&*g.gate, Some(PKG), &ctx, &target(false)), Ok(()));
+            assert_eq!(
+                run_with(&*g.gate, Some(PKG), false, &ctx, &target(false)),
+                Ok(())
+            );
             let c = crate::exec::pre_publish::Candidate {
                 bucket: tid(BUCKET),
                 key: &key,
@@ -4119,7 +4125,7 @@ mod put_admit_gate {
             ),
         ] {
             let read = std::cell::Cell::new(0);
-            let r = crate::exec::put_admit::then_put(&gate, None, &ctx, &target(false), || {
+            let r = crate::exec::put_admit::then_put(&gate, None, false, &ctx, &target(false), || {
                 read.set(read.get() + 1)
             });
             assert_eq!(r, Err((RpcStatus::Failed, want)));
@@ -4127,7 +4133,7 @@ mod put_admit_gate {
         }
         let read = std::cell::Cell::new(0);
         let allow = fixed(Ok(GateOutcome::Continue));
-        let r = crate::exec::put_admit::then_put(&allow, None, &ctx, &target(true), || {
+        let r = crate::exec::put_admit::then_put(&allow, None, false, &ctx, &target(true), || {
             read.set(read.get() + 1)
         });
         assert_eq!(r, Ok(()));

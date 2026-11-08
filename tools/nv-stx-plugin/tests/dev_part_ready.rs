@@ -139,6 +139,22 @@ fn a_served_part_ready_gate_answers_on_the_part_and_fails_closed() {
     // DENY: a part number outside 1..=10000 is refused before the worker sees it, never a pass
     let bad = ask(part(b"up_1", 0, 5 << 20));
     assert!(matches!(bad, Err(ExtError::ProviderUnavailable)), "{bad:?}");
+    // DENY (XO HIGH, fail closed): a HELLO that fails the host's checks (a release digest that is not the served
+    // worker's, or another account) is ProviderUnavailable, the code storage refuses even for an optional gate
+    let uid = u32::try_from(ready["provider_uid"].as_u64().unwrap()).unwrap();
+    let mut other_digest = release_digest;
+    other_digest[0] ^= 0xFF;
+    for (digest, provider_uid) in [(other_digest, uid), (release_digest, uid.wrapping_add(1))] {
+        let impostor = DevGate::new(DevGateConfig {
+            socket: parent.join("gate.sock"),
+            release_digest: digest,
+            provider_uid,
+        });
+        assert_eq!(
+            impostor.part(next(), hook, part(b"up_1", 1, 5 << 20), DEADLINE),
+            Err(ExtError::ProviderUnavailable)
+        );
+    }
     // a lost worker: typed, and the next part is answered by a fresh worker
     assert_eq!(ask(part(b"boom", 1, 5 << 20)), Err(ExtError::WorkerCrashed));
     assert_eq!(ask(part(b"up_1", 3, 5 << 20)), Ok(GateOutcome::Continue));

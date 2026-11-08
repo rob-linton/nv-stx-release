@@ -615,6 +615,8 @@ async fn start_and_serve(
                     } else {
                         host
                     };
+                    // WP-D2-03 task 5: the gates the bed declares optional take skip-on-timeout
+                    let host = host.with_optional(&cfg.dev_gate_optional);
                     match crate::exec::committed_feed::GateDeliver::new(g.clone()) {
                         Some(d) => host.with_committed(Box::new(d)),
                         None => host,

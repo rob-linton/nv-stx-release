@@ -132,6 +132,41 @@ struct DevGateValues {
     /// Absent or `false`: no part-ready gate runs, as before.
     #[serde(default)]
     part_ready: bool,
+    /// WP-D2-03 task 5 (SEAM-16 §3.10.4): the gates the bed declares optional, by hook name, each at most once; an
+    /// optional gate's failure (timeout, author error, crash, missing provider socket) is skipped under
+    /// `skip-on-timeout` and grants nothing, and its answers (deny, indeterminate) still refuse. Absent or empty: every
+    /// gate is required (`deny`), as before.
+    #[serde(default)]
+    optional: Vec<String>,
+}
+
+/// The gates `[dev_gate] optional` may name: the bed's gates of class `gate` (SEAM-16 §3.9.1).
+#[cfg(feature = "dev-gate")]
+pub(crate) const OPTIONAL_GATES: [&str; 5] = [
+    "put.admit",
+    "get.admit",
+    "object.pre-publish",
+    "put.inspect",
+    "multipart.part-ready",
+];
+
+/// The validated `[dev_gate] optional` list: each name one of [`OPTIONAL_GATES`], none twice.
+#[cfg(feature = "dev-gate")]
+fn optional_gates(v: Option<&DevGateValues>) -> Result<Vec<&'static str>, StorageConfigError> {
+    let mut out: Vec<&'static str> = Vec::new();
+    for name in v.map_or(&[][..], |v| v.optional.as_slice()) {
+        let Some(known) = OPTIONAL_GATES.iter().find(|g| **g == name.as_str()) else {
+            return Err(field(
+                DEV_GATE_KEY,
+                "optional names only put.admit, get.admit, object.pre-publish, put.inspect or multipart.part-ready",
+            ));
+        };
+        if out.contains(known) {
+            return Err(field(DEV_GATE_KEY, "optional names each gate at most once"));
+        }
+        out.push(known);
+    }
+    Ok(out)
 }
 
 /// The key path of the development gate's table.
@@ -487,6 +522,9 @@ pub(crate) struct StorageConfig {
     /// WP-D2-03 task 3: `[dev_gate] part_ready = true`, the gate also answers `multipart.part-ready` on every part.
     #[cfg(feature = "dev-gate")]
     pub(crate) dev_gate_part_ready: bool,
+    /// WP-D2-03 task 5: `[dev_gate] optional`, the gates whose failures are skipped (`skip-on-timeout`).
+    #[cfg(feature = "dev-gate")]
+    pub(crate) dev_gate_optional: Vec<&'static str>,
     /// The effective-config generation.
     pub(crate) generation: u64,
 }
@@ -880,6 +918,8 @@ fn parse_inner(
         dev_gate_put_inspect: v.dev_gate.as_ref().is_some_and(|g| g.put_inspect),
         #[cfg(feature = "dev-gate")]
         dev_gate_part_ready: v.dev_gate.as_ref().is_some_and(|g| g.part_ready),
+        #[cfg(feature = "dev-gate")]
+        dev_gate_optional: optional_gates(v.dev_gate.as_ref())?,
         generation: eff.generation,
     })
 }

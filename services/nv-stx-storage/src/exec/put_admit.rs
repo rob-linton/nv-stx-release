@@ -33,6 +33,7 @@ pub(crate) fn zero_plugin_gate() -> Arc<dyn HookDispatcher> {
 pub(crate) fn run(
     gate: &dyn HookDispatcher,
     package: Option<[u8; 32]>,
+    optional: bool,
     ctx: &RequestContext,
     t: &px::PutTarget,
 ) -> Result<(), (RpcStatus, ErrorCode)> {
@@ -46,14 +47,16 @@ pub(crate) fn run(
         content_type: &t.content_type,
         user_metadata: &md,
     };
-    run_view(gate, package, ctx, "put.admit", view)
+    run_view(gate, package, optional, ctx, "put.admit", view)
 }
 
 /// Runs the metadata gate `hook` (`put.admit`, or `get.admit` on a GET's resolved version, WP-D2-03 task 8) on `view`
-/// under `ctx`, as [`run`] describes; `Err` is the refusal's status and registered code.
+/// under `ctx`, as [`run`] describes; `Err` is the refusal's status and registered code. An `optional` gate's failure is
+/// skipped ([`skips`]).
 pub(crate) fn run_view(
     gate: &dyn HookDispatcher,
     package: Option<[u8; 32]>,
+    optional: bool,
     ctx: &RequestContext,
     hook: &'static str,
     view: MetadataView<'_>,
@@ -63,7 +66,9 @@ pub(crate) fn run_view(
     };
     let timer = super::spans::Timer::start();
     let answer = gate_answer(gate, ctx, hook, view);
+    let skipped = skips(optional, &answer);
     let outcome = match &answer {
+        _ if skipped => "skipped",
         Ok(()) => "continue",
         Err((_, c)) => nv_stx_errors::registry::lookup(*c).map_or("ERR_INTERNAL", |e| e.name()),
     };
@@ -76,7 +81,40 @@ pub(crate) fn run_view(
         },
         answer.is_ok(),
     );
+    if skipped {
+        skipped_warn(hook, &answer);
+        return Ok(());
+    }
     answer
+}
+
+/// SEAM-16 §3.10.4 `skip-on-timeout` (WP-D2-03 task 5): whether the refusal `out` of an `optional` gate is skipped. A
+/// failure that raises no question of who answered is: the worker missed its deadline or crashed, the plugin raised
+/// its typed author error, or no provider socket exists. `EXT_PROVIDER_UNAVAILABLE` never is (XO HIGH, fail closed):
+/// it carries every identity or authentication failure on the provider socket (a wrong account, a `HELLO` that fails
+/// a check, an impostor), a refused session and a reply that breaks the family's contract, and refuses optional or
+/// not. An answer (a veto, an indeterminate, an outcome the request cannot apply) and an internal fault never skip, and
+/// a required gate (`deny`, the default) never skips. A skip grants no security permission: the request goes on
+/// exactly as it would with no gate bound.
+pub(crate) fn skips<T>(optional: bool, out: &Result<T, (RpcStatus, ErrorCode)>) -> bool {
+    const SKIPPED: [ErrorCode; 4] = [
+        ext::EXT_HOOK_TIMEOUT,
+        ext::EXT_WORKER_CRASHED,
+        ext::EXT_HOOK_ERROR,
+        ext::EXT_PROVIDER_MISSING,
+    ];
+    optional && matches!(out, Err((RpcStatus::Failed, c)) if SKIPPED.contains(c))
+}
+
+/// The log line of a skipped optional gate: its hook and the failure skipped (SEAM-18 fields).
+pub(crate) fn skipped_warn<T>(hook: &'static str, out: &Result<T, (RpcStatus, ErrorCode)>) {
+    if let Err((_, c)) = out {
+        tracing::warn!(
+            hook,
+            err.code = %c,
+            "exec: an optional gate failed and was skipped (skip-on-timeout; no permission granted)"
+        );
+    }
 }
 
 /// The gate's answer for `view`, as [`run_view`] returns it.
@@ -105,11 +143,12 @@ fn gate_answer(
 pub(crate) fn then_put<R>(
     gate: &dyn HookDispatcher,
     package: Option<[u8; 32]>,
+    optional: bool,
     ctx: &RequestContext,
     t: &px::PutTarget,
     put: impl FnOnce() -> R,
 ) -> Result<R, (RpcStatus, ErrorCode)> {
-    run(gate, package, ctx, t)?;
+    run(gate, package, optional, ctx, t)?;
     Ok(put())
 }
 
@@ -153,5 +192,44 @@ mod tests {
             assert_ne!(c, ext::EXT_HOOK_DENIED, "{e:?}");
             assert!(nv_stx_errors::registry::lookup(c).is_some(), "{e:?}");
         }
+    }
+
+    /// WP-D2-03 task 5 (SEAM-16 §3.10.4): an optional gate skips its failures, never its answers or an internal fault,
+    /// and a required gate never skips (DENY halves); a pass is not a skip.
+    #[test]
+    fn only_an_optional_gate_s_failures_are_skipped() {
+        let refused = |s, c| -> Result<(), (RpcStatus, ErrorCode)> { Err((s, c)) };
+        for c in [
+            ext::EXT_HOOK_TIMEOUT,
+            ext::EXT_WORKER_CRASHED,
+            ext::EXT_HOOK_ERROR,
+            ext::EXT_PROVIDER_MISSING,
+        ] {
+            assert!(skips(true, &refused(RpcStatus::Failed, c)), "{c}");
+            assert!(
+                !skips(false, &refused(RpcStatus::Failed, c)),
+                "required skips {c}"
+            );
+        }
+        // XO HIGH: an identity or authentication failure on the provider socket (a failed HELLO, an impostor) is
+        // EXT_PROVIDER_UNAVAILABLE and refuses, optional gate or not
+        assert!(
+            !skips(
+                true,
+                &refused(RpcStatus::Failed, ext::EXT_PROVIDER_UNAVAILABLE)
+            ),
+            "an optional gate skipped a failed HELLO"
+        );
+        for c in [ext::EXT_HOOK_DENIED, ext::EXT_HOOK_INDETERMINATE] {
+            assert!(
+                !skips(true, &refused(RpcStatus::Failed, c)),
+                "an answer skipped: {c}"
+            );
+        }
+        assert!(!skips(
+            true,
+            &refused(RpcStatus::Internal, nv_stx_errors::err::ERR_INTERNAL)
+        ));
+        assert!(!skips(true, &Ok::<(), (RpcStatus, ErrorCode)>(())));
     }
 }
