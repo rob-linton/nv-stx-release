@@ -65,6 +65,8 @@ const DEVICES_APPROVE: &str = "console:devices.approve";
 const DEVICES_ADMIN: &str = "console:devices.admin";
 const DEV_SESSION: &str = "dev.session";
 const ADMINISTRATORS_ADMIN: &str = "console:administrators.admin";
+const PACKAGES_IMPORT: &str = "console:packages.import";
+const PACKAGES_ADMIN: &str = "console:packages.admin";
 
 /// Every console route this build serves behind a session, in SEAM-23 §11's order; the first matching row decides.
 pub(crate) const ROUTE_ACTIONS: &[RouteAction] = &[
@@ -145,6 +147,33 @@ pub(crate) const ROUTE_ACTIONS: &[RouteAction] = &[
         ADMINISTRATORS_ADMIN,
         false,
     ),
+    // WP-D1-14 slice 7 (§3.22): uploads are `console:packages.import`, the cache `console:packages.admin`; none is a
+    // read (a session view names the uploader's artifact)
+    row(
+        "POST",
+        "/v1/system/plugin-packages/uploads",
+        PACKAGES_IMPORT,
+        false,
+    ),
+    row(
+        "*",
+        "/v1/system/plugin-packages/uploads/*",
+        PACKAGES_IMPORT,
+        false,
+    ),
+    row(
+        "PUT",
+        "/v1/system/plugin-packages/uploads/*/chunks/*",
+        PACKAGES_IMPORT,
+        false,
+    ),
+    row(
+        "POST",
+        "/v1/system/plugin-packages/uploads/*/complete",
+        PACKAGES_IMPORT,
+        false,
+    ),
+    row("GET", "/v1/system/package-cache", PACKAGES_ADMIN, false),
     // /dev/v1 (§11 `dev.session`): the listings are reads; items, bundles and anything that writes are not
     row("GET", "/dev/v1/sessions", DEV_SESSION, true),
     row("POST", "/dev/v1/sessions", DEV_SESSION, false),
@@ -397,6 +426,37 @@ mod tests {
             DEV_SESSION,
             false,
         ),
+        (
+            "POST",
+            "/v1/system/plugin-packages/uploads",
+            PACKAGES_IMPORT,
+            false,
+        ),
+        (
+            "GET",
+            "/v1/system/plugin-packages/uploads/pu_x",
+            PACKAGES_IMPORT,
+            false,
+        ),
+        (
+            "DELETE",
+            "/v1/system/plugin-packages/uploads/pu_x",
+            PACKAGES_IMPORT,
+            false,
+        ),
+        (
+            "PUT",
+            "/v1/system/plugin-packages/uploads/pu_x/chunks/0",
+            PACKAGES_IMPORT,
+            false,
+        ),
+        (
+            "POST",
+            "/v1/system/plugin-packages/uploads/pu_x/complete",
+            PACKAGES_IMPORT,
+            false,
+        ),
+        ("GET", "/v1/system/package-cache", PACKAGES_ADMIN, false),
     ];
 
     #[test]
