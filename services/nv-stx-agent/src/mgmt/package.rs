@@ -1292,21 +1292,31 @@ impl PackageHost {
         if rec.kind != ArtifactKind::Core {
             return Err(CoreUpdateRefusal::Code(err::ERR_FAILED_PREREQUISITE));
         }
-        let mode = self
-            .mode_now()
-            .ok_or(CoreUpdateRefusal::Code(err::ERR_DEPENDENCY_UNAVAILABLE))?;
-        let epoch =
-            NonZeroU64::new(mode.epoch.get()).ok_or(CoreUpdateRefusal::Code(err::ERR_INTERNAL))?;
         let mut rng = OsEntropy(aws_lc_rs::rand::SystemRandom::new());
         let upgrade_id = OperationId::generate(&mut rng)
             .map_err(|_| CoreUpdateRefusal::Code(err::ERR_INTERNAL))?;
         let request_id = OperationId::generate(&mut rng)
             .map_err(|_| CoreUpdateRefusal::Code(err::ERR_INTERNAL))?;
+        // #1473 review M1 (XO: HIGH, fail closed): the mode's read lock, before the journal's and held across the
+        // eligibility re-check, the 0x8041 append and the queue write, so no transition lands between them
+        // (crate::devmode "Lock order"; as journal_verified); a store without one reads the mode under the journal's lock
+        let held = self.devmode.as_ref().map(|d| d.read());
         // one upgrade at a time: the history check and the append hold the journal lock together
         let mut j = self
             .journal
             .lock()
             .map_err(|_| CoreUpdateRefusal::Code(err::ERR_DEPENDENCY_UNAVAILABLE))?;
+        let mode = match held.as_deref() {
+            Some(s) => *s,
+            None => crate::identity_floors::persisted_mode(j.frames())
+                .map(|(mode, epoch)| ModeState { mode, epoch })
+                .map_err(|_| CoreUpdateRefusal::Code(err::ERR_DEPENDENCY_UNAVAILABLE))?,
+        };
+        if !eligible(rec.mode, rec.development_epoch, Some(mode)) {
+            return Err(CoreUpdateRefusal::Code(dep::DEP_DEV_ONLY_ARTIFACT));
+        }
+        let epoch =
+            NonZeroU64::new(mode.epoch.get()).ok_or(CoreUpdateRefusal::Code(err::ERR_INTERNAL))?;
         let node = j
             .node_id()
             .ok_or(CoreUpdateRefusal::Code(err::ERR_INTERNAL))?;

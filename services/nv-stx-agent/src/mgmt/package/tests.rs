@@ -4428,3 +4428,70 @@ fn a_core_update_queues_only_an_eligible_core_with_an_all_pass_plan() {
     );
     assert_eq!(queued(), 1);
 }
+
+/// #1473 review M1 (XO: HIGH, fail closed): a development core is planned, journalled and queued with the mode's read
+/// lock held, so no disable can land between its eligibility check and its queued request. ALLOW: in Development at
+/// its epoch the core is queued, and while the plan runs a transition would have to wait. DENY: once disabled, a
+/// development core queues nothing (a disable racing the start lands before the re-check or after the queue write,
+/// never between them).
+#[test]
+fn a_disable_never_lands_between_a_core_updates_check_and_its_queue() {
+    use crate::upgrade::start::{Check, PlanSources};
+    use nv_stx_config::upgrade_record::Drain;
+    use std::cell::Cell;
+    struct Probe<'a> {
+        dev: &'a crate::devmode::DevMode,
+        blocked: Cell<bool>,
+    }
+    impl PlanSources for Probe<'_> {
+        fn cpu_bsp_abi(&self) -> Check {
+            Check::Pass("test double".to_owned())
+        }
+        fn generations(&self) -> Result<(u64, NonZeroU64), Check> {
+            Ok((0, NonZeroU64::MIN))
+        }
+        fn resources(&self) -> Check {
+            Check::Pass("test double".to_owned())
+        }
+        fn drain(&self) -> Result<Drain, Check> {
+            self.blocked.set(self.dev.transition_blocked());
+            Ok(Drain::NotRequired)
+        }
+    }
+    let d = tmp("core-update-race");
+    let digest = ArtifactDigest::from_str(GENERIC_DIGEST).unwrap();
+    let artifact = fixture("generic-x86-64-valid.nvx");
+    let body = reservation("core", "0.3.0", GENERIC_DIGEST, artifact.len());
+    let (h, c) = dev_pkg_host(&d.0);
+    let (_, admin) = tokens(&h);
+    dev_enable(&c);
+    let v = upload(&h, &admin, "ik_corerace_0123456789", &body, &artifact);
+    assert_eq!(v["state"], "verified", "{v}");
+    let p = Arc::clone(h.packages.as_ref().unwrap());
+    let queue = d.0.join("queue");
+    fs::create_dir_all(&queue).unwrap();
+    let probe = Probe {
+        dev: &c.dev,
+        blocked: Cell::new(false),
+    };
+    // ALLOW: queued at epoch 2, and a transition was held off while the plan ran
+    let s = p.start_core_update(&digest, &queue, &probe).unwrap();
+    assert!(
+        probe.blocked.get(),
+        "the plan ran without the mode's read lock"
+    );
+    assert!(
+        !c.dev.transition_blocked(),
+        "the lock is released after the queue write"
+    );
+    let req = nv_stx_config::core_update::CoreUpdateRequest::parse(&fs::read(&s.request).unwrap())
+        .unwrap();
+    assert_eq!(req.expected_development_epoch.get(), 2);
+    // DENY: after the disable the development core is refused before any plan, and nothing more is queued
+    c.dev.disable(crate::devmode::tests::ROOT, "done").unwrap();
+    assert_eq!(
+        p.start_core_update(&digest, &queue, &probe).unwrap_err(),
+        CoreUpdateRefusal::Code(dep::DEP_DEV_ONLY_ARTIFACT)
+    );
+    assert_eq!(fs::read_dir(&queue).unwrap().count(), 1);
+}
