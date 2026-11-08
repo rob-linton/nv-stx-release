@@ -60,11 +60,13 @@ impl std::fmt::Display for ActivationError {
 
 impl std::error::Error for ActivationError {}
 
-/// Adopts the socket unit's listener named `name` (module doc). Call it once, at startup, before any thread that
-/// could spawn a child.
+/// Adopts the socket unit's listener named `name` (module doc). Call it once, first thing in `main`, before any other
+/// thread is started (a runtime, a logger): `listenfd` removes `LISTEN_PID` and `LISTEN_FDS` from the environment,
+/// which is sound only while no other thread can read it.
 ///
 /// # Errors
-/// [`ActivationError`]; nothing is adopted.
+/// [`ActivationError`]; nothing is adopted. A provider exits on it: after a `listenfd` failure the variables are
+/// already gone and fd 3, owned by nothing, stays open.
 pub fn listener(name: &str) -> Result<UnixListener, ActivationError> {
     let var = |k: &str| std::env::var(k).ok();
     check_env(
