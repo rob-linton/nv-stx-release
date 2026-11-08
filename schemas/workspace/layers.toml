@@ -196,7 +196,8 @@ allowed-literals = [
                    "nv-stx-dev-gate"]           # only under the bed feature dev-gate, never a release graph (check-layers)
 "nv-stx-kms"    = ["nv-stx-runtime", "nv-stx-kms-core", "nv-stx-kms-proto", "nv-stx-identity", "nv-stx-net",
                    "nv-stx-admission", "nv-stx-telemetry", "nv-stx-config", "nv-stx-kernel", "nv-stx-types",
-                   "nv-stx-errors", "nv-stx-cp-022-kms-adapters"]
+                   "nv-stx-errors", "nv-stx-cp-022-kms-adapters",
+                   "nv-stx-locks"]   # WP-D3-14 PR-B: decide_lease's QualifiedNow/UnixMillis (SEAM-06 types in kms-core's API)
 "nv-stx-console" = ["nv-stx-runtime", "nv-stx-console-proto", "nv-stx-package", "nv-stx-mgmt-api", "nv-stx-auth",
                    "nv-stx-identity", "nv-stx-net", "nv-stx-telemetry", "nv-stx-config", "nv-stx-types", "nv-stx-errors",
                    "nv-stx-journal",   # WP-D0-10: the ConsoleStore's NVJ1 frames (SEAM-23 §3.24, OD-CON-01 (a))
