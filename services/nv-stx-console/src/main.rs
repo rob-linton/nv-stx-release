@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! nv-stx-console init  --state-dir <dir> --admin <login>     # the password is the first line of stdin
-//! nv-stx-console serve --state-dir <dir> --listen <addr:port> [--name <host>]
+//! nv-stx-console serve --state-dir <dir> --listen <addr:port> [--name <host>] [--pdk-socket <dir>]
 //! nv-stx-console pin --state-dir <dir>                       # prints `ca_sha256 <hex>`, the pin a card registers
 //! nv-stx-console --version
 //! ```
@@ -26,6 +26,8 @@
 //!   anchor's hash; an anchor with less than a leaf lifetime left, or no such record, is replaced at start (a pin
 //!   change). A console that served the earlier self-signed leaf issues its anchor once on upgrade and logs that
 //!   pinned cards must register again.
+//! - `--pdk-socket <dir>`: also serve `console.pdk.local` (SEAM-12 `0x0051`, the PDK MCP adapter's local listener) at
+//!   `<dir>/console.sock`; `<dir>` must exist, 0700, owned by the console's uid ([`api::pdk_local`]).
 //! - `pin`: prints `ca_sha256 <hex>`, the SHA-256 of the anchor, which a card registers as `expected_trust.ca_sha256`.
 //!
 //! Exit codes (sysexits): 0 done, 64 usage, 65 the password refused by policy, 70 internal, 73 the store exists,
@@ -91,7 +93,7 @@ pub(crate) const RENEW_MARGIN_S: u64 = MGMT_LEAF_LIFETIME_S / 3;
 const RENEW_CHECK_S: u64 = 3_600;
 
 const USAGE: &str = "usage: nv-stx-console init --state-dir <dir> --admin <login>  (password on stdin)\n       \
-                     nv-stx-console serve --state-dir <dir> --listen <addr:port> [--name <host>]\n       \
+                     nv-stx-console serve --state-dir <dir> --listen <addr:port> [--name <host>] [--pdk-socket <dir>]\n       \
                      nv-stx-console pin --state-dir <dir>\n       \
                      nv-stx-console --version";
 
@@ -106,6 +108,7 @@ enum Command {
         state_dir: PathBuf,
         listen: SocketAddr,
         name: Option<String>,
+        pdk_socket: Option<PathBuf>,
     },
     Pin {
         state_dir: PathBuf,
@@ -149,7 +152,9 @@ fn parse(args: &[String]) -> Option<Command> {
         Some((c, rest)) if c == "serve" => {
             let f = flags(rest)?;
             let name = get(&f, "--name");
-            (f.len() == 2 + usize::from(name.is_some())).then_some(())?;
+            let pdk_socket = get(&f, "--pdk-socket").map(PathBuf::from);
+            (f.len() == 2 + usize::from(name.is_some()) + usize::from(pdk_socket.is_some()))
+                .then_some(())?;
             Some(Command::Serve {
                 state_dir: PathBuf::from(get(&f, "--state-dir")?),
                 // the port is the origin's (`verification_uri`), so it is never 0
@@ -158,6 +163,7 @@ fn parse(args: &[String]) -> Option<Command> {
                     .ok()
                     .filter(|a: &SocketAddr| a.port() != 0)?,
                 name,
+                pdk_socket,
             })
         }
         _ => None,
@@ -658,7 +664,12 @@ pub(crate) fn pin(state_dir: &Path) -> Result<(String, bool), Failure> {
     Ok((hex_sha256(&der), reused))
 }
 
-fn serve(state_dir: &Path, listen: SocketAddr, name: Option<&str>) -> Result<(), Failure> {
+fn serve(
+    state_dir: &Path,
+    listen: SocketAddr,
+    name: Option<&str>,
+    pdk_socket: Option<&Path>,
+) -> Result<(), Failure> {
     let (console, cfg, leaf) = prepare_serving(state_dir, listen, name, PasswordPolicy::DEFAULT)?;
     let rt = nv_stx_runtime::service::build_runtime(&nv_stx_runtime::service::RuntimeSpec::new(
         "nv-stx-console",
@@ -669,6 +680,16 @@ fn serve(state_dir: &Path, listen: SocketAddr, name: Option<&str>) -> Result<(),
             .await
             .map_err(|e| Failure(EX_IOERR, format!("console.api bind {listen}: {}", e.kind())))?;
         tracing::info!(f.listen = %listen, "console.api serving (tls.console)");
+        // console.pdk.local (SEAM-12 0x0051): refused before anything is served when its directory or path is not
+        // the console's own
+        if let Some(dir) = pdk_socket {
+            let (l, uid) = api::pdk_local::bind(dir)
+                .map_err(|api::pdk_local::Refused(why)| Failure(EX_CONFIG, format!("console.pdk.local: {why}")))?;
+            let l = tokio::net::UnixListener::from_std(l)
+                .map_err(|e| Failure(EX_IOERR, format!("console.pdk.local: {}", e.kind())))?;
+            tracing::info!(f.path = %dir.join(api::pdk_local::SOCKET_NAME).display(), "console.pdk.local serving");
+            tokio::spawn(api::pdk_local::serve(l, uid, std::sync::Arc::clone(&console)));
+        }
         // nv-stx3's ruling: the leaf renews in process before a third of its lifetime is left
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(Duration::from_secs(RENEW_CHECK_S));
@@ -721,7 +742,8 @@ fn main() -> ExitCode {
             state_dir,
             listen,
             name,
-        } => serve(&state_dir, listen, name.as_deref()),
+            pdk_socket,
+        } => serve(&state_dir, listen, name.as_deref(), pdk_socket.as_deref()),
         Command::Pin { state_dir } => pin(&state_dir).map(|(p, reused)| {
             let _ = writeln!(stdout, "ca_sha256 {p}");
             if !reused {

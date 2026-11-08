@@ -252,7 +252,40 @@ fn argv_is_exactly_one_of_the_three_forms() {
             state_dir: "/s".into(),
             listen: "127.0.0.1:1".parse().unwrap(),
             name: Some("c.lab".into()),
+            pdk_socket: None,
         })
+    );
+    // WP-D1-01 T7: console.pdk.local's directory, once
+    assert_eq!(
+        parse(&a(&[
+            "serve",
+            "--state-dir",
+            "/s",
+            "--listen",
+            "127.0.0.1:1",
+            "--pdk-socket",
+            "/run/pdk"
+        ])),
+        Some(Command::Serve {
+            state_dir: "/s".into(),
+            listen: "127.0.0.1:1".parse().unwrap(),
+            name: None,
+            pdk_socket: Some("/run/pdk".into()),
+        })
+    );
+    assert_eq!(
+        parse(&a(&[
+            "serve",
+            "--state-dir",
+            "/s",
+            "--listen",
+            "127.0.0.1:1",
+            "--pdk-socket",
+            "/a",
+            "--pdk-socket",
+            "/b"
+        ])),
+        None
     );
 }
 
@@ -291,6 +324,7 @@ mod dev;
 mod enroll;
 mod grants;
 mod keys;
+mod pdk_local;
 mod registry;
 mod restart;
 mod roles;

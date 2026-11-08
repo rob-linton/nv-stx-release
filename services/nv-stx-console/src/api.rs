@@ -57,6 +57,7 @@ pub(crate) mod dev;
 pub(crate) mod enroll;
 pub(crate) mod grants;
 pub(crate) mod issuer;
+pub(crate) mod pdk_local;
 
 /// The head and the body bound.
 pub(crate) const MAX_HEAD_BYTES: usize = 16 * 1024;
@@ -360,8 +361,17 @@ pub(crate) async fn respond<S: AsyncRead + AsyncWrite + Unpin>(
     peer: SocketAddr,
     console: &Arc<Console>,
 ) {
+    respond_from(s, source_key(peer), console).await;
+}
+
+/// [`respond`] for a request whose pre-authentication source key is `source` (`console.pdk.local`'s is fixed).
+pub(crate) async fn respond_from<S: AsyncRead + AsyncWrite + Unpin>(
+    s: &mut S,
+    source: Vec<u8>,
+    console: &Arc<Console>,
+) {
     let answer = match read_head(s).await {
-        Ok(head) => route(s, head, source_key(peer), console).await,
+        Ok(head) => route(s, head, source, console).await,
         Err(a) => a,
     };
     if let Some(bytes) = render(answer) {
