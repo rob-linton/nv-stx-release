@@ -24,6 +24,7 @@ pub mod helper;
 pub mod ip_accounting;
 pub mod layering;
 pub mod preset;
+pub mod provider_desired;
 pub mod readiness;
 pub mod staged_artifact;
 pub(crate) mod strict_json;
