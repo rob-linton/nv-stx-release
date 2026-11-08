@@ -33,12 +33,7 @@ const TAG_BYTES: usize = 4;
 /// The fold's value for an empty frame set.
 const EMPTY: u64 = 0x9e37_79b9_7f4a_7c15;
 /// The build variants of `tests/benchmarks/m0/profile-cost/README.md`.
-const VARIANTS: &[&str] = &[
-    "release",
-    "no-overflow-checks",
-    "no-frame-pointers",
-    "cgu16",
-];
+const VARIANTS: &[&str] = &["release", "no-overflow-checks", "fp-non-leaf", "cgu16"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Args {
@@ -451,7 +446,7 @@ mod tests {
     fn a_mislabelled_artifact_is_no_data() {
         for (variant, oc) in [
             ("release", false),
-            ("no-frame-pointers", false),
+            ("fp-non-leaf", false),
             ("cgu16", false),
             ("no-overflow-checks", true),
         ] {
