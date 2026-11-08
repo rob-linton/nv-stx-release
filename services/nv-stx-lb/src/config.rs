@@ -13,7 +13,7 @@ use nv_stx_net::plane::{IfName, ListenerOverride, NetworkPlane, PlaneBinding};
 #[cfg(feature = "bed-file-identity")]
 use nv_stx_net::proc_ids::OwnerRefusal;
 use nv_stx_net::proc_ids::{self, ProcIdsError, ProcessIds};
-use nv_stx_net::registry::ListenerId;
+use nv_stx_net::registry::{ListenerId, ServiceKind};
 use serde::Deserialize;
 
 /// SEAM-12 §3.3 listener 0x0010 `lb.s3`.
@@ -22,10 +22,22 @@ pub(crate) const LB_S3: ListenerId = ListenerId(0x0010);
 pub(crate) const LB_S3_DEFAULT_PORT: u16 = 443;
 /// SEAM-19 §3.9: the runtime directory.
 pub(crate) const DEFAULT_RUNTIME_DIR: &str = "/run/nv-stx";
-/// SEAM-12 §3.3 listener 0x0021 `storage.rpc.local`, relative to the runtime directory.
-pub(crate) const STORAGE_RPC_SOCKET: &str = "storage/rpc.sock";
-/// SEAM-12 §3.3 listener 0x0022 `storage.payload.local`, relative to the runtime directory.
-pub(crate) const STORAGE_PAYLOAD_SOCKET: &str = "storage/payload.sock";
+/// SEAM-12 §3.3 listener 0x0021 `storage.rpc.local`, the storage socket the lb dials for its sessions.
+pub(crate) const STORAGE_RPC: ListenerId = ListenerId(0x0021);
+/// SEAM-12 §3.3 listener 0x0022 `storage.payload.local`, the storage payload socket.
+pub(crate) const STORAGE_PAYLOAD: ListenerId = ListenerId(0x0022);
+
+/// The socket path of a storage local listener, relative to the runtime directory, from nv-stx-net's generated
+/// `LISTENERS` table (SEAM-12 §3.3, WP-D0-16 P4a-2): the path nv-stx-storage binds. `None` unless the row exists, is
+/// nv-stx-storage's and is a Unix socket; the lb then refuses its configuration rather than dial a guessed path.
+pub(crate) fn storage_socket(id: ListenerId) -> Option<&'static str> {
+    let l = nv_stx_net::registry::listener(id)?;
+    if l.service == ServiceKind::Storage && l.transport.is_unix() {
+        l.default_socket
+    } else {
+        None
+    }
+}
 /// The SEAM-02 `ServiceRole` name the effective config must carry.
 pub(crate) const ROLE: &str = "lb";
 
@@ -173,6 +185,10 @@ pub(crate) struct LbConfig {
     pub(crate) lb_s3: ListenerOverride,
     /// The SEAM-19 runtime directory.
     pub(crate) runtime_dir: PathBuf,
+    /// 0x0021's socket path relative to `runtime_dir`, from the registry ([`storage_socket`]).
+    pub(crate) storage_rpc_rel: &'static str,
+    /// 0x0022's socket path relative to `runtime_dir`, from the registry ([`storage_socket`]).
+    pub(crate) storage_payload_rel: &'static str,
     /// The bed's identity files.
     #[cfg(feature = "bed-file-identity")]
     pub(crate) identity: IdentityFiles,
@@ -196,14 +212,14 @@ pub(crate) struct LbConfig {
 }
 
 impl LbConfig {
-    /// `<runtime_dir>/storage/rpc.sock` (SEAM-12 0x0021).
+    /// 0x0021's socket under `runtime_dir` (SEAM-12 §3.3, from the registry).
     pub(crate) fn storage_rpc_socket(&self) -> PathBuf {
-        self.runtime_dir.join(STORAGE_RPC_SOCKET)
+        self.runtime_dir.join(self.storage_rpc_rel)
     }
 
-    /// `<runtime_dir>/storage/payload.sock` (SEAM-12 0x0022).
+    /// 0x0022's socket under `runtime_dir` (SEAM-12 §3.3, from the registry).
     pub(crate) fn storage_payload_socket(&self) -> PathBuf {
-        self.runtime_dir.join(STORAGE_PAYLOAD_SOCKET)
+        self.runtime_dir.join(self.storage_payload_rel)
     }
 }
 
@@ -392,6 +408,15 @@ pub(crate) fn parse_with(bytes: &[u8], uids: UidView) -> Result<LbConfig, LbConf
         v.runtime_dir.as_deref().unwrap_or(DEFAULT_RUNTIME_DIR),
         "runtime_dir",
     )?;
+    // the storage sockets are the registry's rows, the paths nv-stx-storage binds (SEAM-12 §3.3)
+    let storage_rpc_rel = storage_socket(STORAGE_RPC).ok_or(field(
+        "runtime_dir",
+        "the SEAM-12 listener registry has no storage socket 0x0021",
+    ))?;
+    let storage_payload_rel = storage_socket(STORAGE_PAYLOAD).ok_or(field(
+        "runtime_dir",
+        "the SEAM-12 listener registry has no storage socket 0x0022",
+    ))?;
     #[cfg(feature = "bed-file-identity")]
     let identity = {
         let f = v.identity.files;
@@ -484,6 +509,8 @@ pub(crate) fn parse_with(bytes: &[u8], uids: UidView) -> Result<LbConfig, LbConf
             disabled: false,
         },
         runtime_dir,
+        storage_rpc_rel,
+        storage_payload_rel,
         #[cfg(feature = "bed-file-identity")]
         identity,
         #[cfg(feature = "bed-file-identity")]
