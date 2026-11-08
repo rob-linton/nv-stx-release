@@ -24,7 +24,7 @@ use nv_stx_telemetry::live::traffic::{
     ByteBasis, CounterKey, KeyLevel, TrafficClass, TransferPurpose,
 };
 use nv_stx_types::id::{NamespaceId, TenantId};
-use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
 use rustls::server::WebPkiClientVerifier;
 use rustls::{ClientConfig, ClientConnection, RootCertStore};
 use serde_json::{Value, json};
@@ -177,14 +177,18 @@ impl Fake {
 impl PeerAdmitter for Fake {
     fn admit(
         &self,
-        peer_chain: &[CertificateDer<'_>],
+        conn: &ServerConnection,
         decision: &[u8],
         _now_ms: u64,
     ) -> Result<AdmittedPeer, AdmitRefusal> {
-        lock(&self.seen).push((
-            peer_chain.iter().map(|c| c.to_vec()).collect(),
-            decision.to_vec(),
-        ));
+        // the fake reads the verified chain from the connection itself, as S4.17's admit_service_peer does
+        let chain = conn
+            .peer_certificates()
+            .unwrap_or(&[])
+            .iter()
+            .map(|c| c.to_vec())
+            .collect();
+        lock(&self.seen).push((chain, decision.to_vec()));
         self.answer.clone()
     }
 }

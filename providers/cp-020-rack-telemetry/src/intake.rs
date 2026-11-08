@@ -10,8 +10,8 @@
 //! 3. Record 1 is `PEER_ADMISSION`: `u32` BE length, then [`PREAMBLE_MAGIC`] and the peer's admission decision. A
 //!    length over [`MAX_PREAMBLE`] closes the connection before the body is read. The wrong magic (an NVTC frame
 //!    included), a short read or the [`PREAMBLE_DEADLINE`] (counted from the accept, handshake included) closes it.
-//! 4. [`PeerAdmitter::admit`] gets the handshake's peer chain and the decision. A refusal closes the connection, and
-//!    so does an admitted peer whose qualifier is not [`QUALIFIER`].
+//! 4. [`PeerAdmitter::admit`] gets the TLS connection (it reads the verified peer chain from it) and the decision. A
+//!    refusal closes the connection, and so does an admitted peer whose qualifier is not [`QUALIFIER`].
 //! 5. Then every record is one NVTC frame of at most [`MAX_RECORD`] bytes, taken by the provider's method 1
 //!    `checkpoint` ([`ProviderState::handle`], under the shared state's lock, at the process's monotonic instant) and
 //!    acknowledged with NVTA (SEAM-18 §3.20). A record the intake refuses closes the connection; the records accepted
@@ -39,7 +39,6 @@ use std::time::{Duration, Instant};
 
 use nv_stx_telemetry::live::frames::{NvtaFrame, NvtcFrame};
 use nv_stx_types::id::NodeId;
-use rustls::pki_types::CertificateDer;
 use rustls::{ProtocolVersion, ServerConfig, ServerConnection, StreamOwned};
 
 use crate::provider::{METHOD_CHECKPOINT, SharedState};
@@ -81,18 +80,20 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 /// How often the accept loop looks at the stop flag when nothing arrives.
 const ACCEPT_POLL: Duration = Duration::from_millis(20);
 
-/// Admits a checkpoint peer from its TLS chain and its admission decision. S4.17's service-peer admission maps onto
-/// this trait; the intake holds no admission logic of its own beyond the qualifier check.
+/// Admits a checkpoint peer from its TLS connection and its admission decision. S4.17's service-peer admission
+/// (`admit_service_peer(&conn, decision, now_ms, ..)`) maps onto this trait; the intake holds no admission logic of
+/// its own beyond the qualifier check.
 pub trait PeerAdmitter: Send + Sync {
-    /// `peer_chain` is the chain the peer proved in this connection's TLS handshake (leaf first), never bytes from a
-    /// record; `decision` is record 1's body after the magic; `now_ms` is the intake's wall clock in Unix
+    /// `conn` is this connection after a completed TLS 1.3 handshake that negotiated [`ALPN`] and carries a client
+    /// chain; the admitter reads the verified peer chain (and anything else it binds to) from it, never from a
+    /// record. `decision` is record 1's body after the magic; `now_ms` is the intake's wall clock in Unix
     /// milliseconds.
     ///
     /// # Errors
     /// [`AdmitRefusal`] for any peer that is not admitted now.
     fn admit(
         &self,
-        peer_chain: &[CertificateDer<'_>],
+        conn: &ServerConnection,
         decision: &[u8],
         now_ms: u64,
     ) -> Result<AdmittedPeer, AdmitRefusal>;
@@ -690,11 +691,10 @@ impl Conn {
         if s.read_exact(&mut decision).is_err() {
             return Err(Close::PreambleRead.into());
         }
-        // SEAM-13 INV-ID-08: the chain comes from this connection's handshake, never from a record
-        let chain = s.conn.peer_certificates().unwrap_or(&[]);
+        // SEAM-13 INV-ID-08: the admitter reads the chain from this connection's handshake, never from a record
         self.stats
             .update(|c| c.admit_calls = c.admit_calls.saturating_add(1));
-        let peer = match self.admitter.admit(chain, &decision, wall_ms()) {
+        let peer = match self.admitter.admit(&s.conn, &decision, wall_ms()) {
             Ok(p) => p,
             Err(r) => {
                 return Err(Ended {
