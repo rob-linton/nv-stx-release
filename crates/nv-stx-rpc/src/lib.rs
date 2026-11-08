@@ -31,4 +31,4 @@ pub mod session;
 pub mod status;
 
 /// Version of the seam document this crate implements (`PLANS/architecture/seams/SEAM-08-lb-storage-rpc.md`).
-pub const SEAM_VERSION: &str = "1.1";
+pub const SEAM_VERSION: &str = "1.2";
