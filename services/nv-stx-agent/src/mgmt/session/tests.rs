@@ -2326,6 +2326,57 @@ fn capabilities_report_unavailable_features_by_cause() {
     }
 }
 
+/// S1.18 follow-up (SEAM-17 §3.8, #1345's precedence): API-B04's member of `/v1/capabilities` follows the CP-023
+/// supervisor's state through the real router. Not hosted: `feature_not_installed`. DENY: hosted but down is
+/// `provider_unavailable` naming `product_admin`, never served and never "not installed". ALLOW (paired): hosted and
+/// running is the row's own state, `planned` (API-B04 has no rows yet), with no code and no missing member.
+#[test]
+fn api_b04_follows_the_cp023_provider_state() {
+    use crate::mgmt::providers::{ProviderState, ProviderStatus};
+    let cases = [
+        (
+            ProviderState::NotInstalled,
+            serde_json::json!({"feature_id": "API-B04", "state": "unavailable", "stage": "M1",
+                "code": "feature_not_installed", "missing": [{"provider_role": "product_admin"}]}),
+        ),
+        (
+            ProviderState::Unavailable,
+            serde_json::json!({"feature_id": "API-B04", "state": "unavailable", "stage": "M1",
+                "code": "provider_unavailable", "missing": [{"provider_role": "product_admin"}]}),
+        ),
+        (
+            ProviderState::Running,
+            serde_json::json!({"feature_id": "API-B04", "state": "planned", "stage": "M1"}),
+        ),
+    ];
+    for (n, (state, want)) in cases.into_iter().enumerate() {
+        let d = tmp("b04-provider");
+        let last = 60 + u8::try_from(n).unwrap();
+        let j: Arc<Mutex<dyn Journal>> = Arc::new(Mutex::new(
+            Store::open_settled(&d.0, *node(last).as_bytes()).unwrap(),
+        ));
+        let h = Arc::new(
+            ClaimHost::open(j, node(last), 1_762_400_000_000)
+                .unwrap()
+                .0
+                .with_provider(ProviderStatus::fixed(state)),
+        );
+        claim(&h, "admin");
+        let bearer = format!("Bearer {}", login(&h, "admin"));
+        let (status, _, body) = ask(&h, &with_auth("GET", CAPABILITIES_PATH, Some(&bearer)));
+        assert_eq!(status, 200, "{body}");
+        let v = json(&body);
+        let b04 = v["features"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["feature_id"] == "API-B04")
+            .cloned()
+            .unwrap();
+        assert_eq!(b04, want, "{state:?}");
+    }
+}
+
 /// The independent oracle of S4-R4: with no packages store, every operation `discovery::row_dependency` names answers
 /// 503 `dependency_unavailable` through the real router (a table entry whose handler does not need the store fails
 /// here); and a served operation of the same feature that is not in the table (`system.trust.get`) does not.
