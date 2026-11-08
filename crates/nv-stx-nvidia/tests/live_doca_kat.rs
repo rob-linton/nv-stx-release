@@ -70,9 +70,11 @@ fn doca_kat_delegation_gate() {
     assert!(d.admits("mlx5_1").is_err());
 }
 
+/// A PF-shaped observation: sysfs resolves to the same function DOCA reports.
 fn seen(pci_bdf: &str, simulated: bool) -> kat::Observed {
     kat::Observed {
         pci_bdf: pci_bdf.to_owned(),
+        sysfs_function: pci_bdf.to_owned(),
         simulated,
         ec_granularity: 64,
     }
@@ -93,6 +95,48 @@ fn doca_kat_delegation_binds_the_function() {
     assert_eq!(d.binds(&seen("", true)), Ok(()));
     // a simulated device that does report an address still has to match it
     assert!(d.binds(&seen("0000:03:00.0", true)).is_err());
+}
+
+/// #1432 follow-up review H1. DENY: the NVMe-oF SF (fsp01 `mlx5_2`), whose DOCA address is its parent PF's, named
+/// in a `fn/` record for that PF: its sysfs device resolves to `mlx5_core.sf.N`. ALLOW: the PF itself. A device name
+/// that is not a plain name never resolves.
+#[test]
+fn doca_kat_subfunction_never_binds_as_its_parent() {
+    use std::os::unix::fs::symlink;
+    let root = std::env::temp_dir().join(format!("nvstx-kat-sysfs-{}", std::process::id()));
+    let ib = root.join("class/infiniband");
+    for d in ["devices/0000:03:00.0", "devices/mlx5_core.sf.2"] {
+        std::fs::create_dir_all(root.join(d)).expect("mkdir");
+    }
+    for (dev, target) in [
+        ("mlx5_0", "devices/0000:03:00.0"),
+        ("mlx5_2", "devices/mlx5_core.sf.2"),
+    ] {
+        std::fs::create_dir_all(ib.join(dev)).expect("mkdir");
+        symlink(root.join(target), ib.join(dev).join("device")).expect("symlink");
+    }
+    assert_eq!(kat::sysfs_function(&root, "mlx5_0"), "0000:03:00.0");
+    assert_eq!(kat::sysfs_function(&root, "mlx5_2"), "mlx5_core.sf.2");
+    assert_eq!(kat::sysfs_function(&root, "../infiniband/mlx5_0"), "");
+    assert_eq!(kat::sysfs_function(&root, "mlx5_9"), "");
+
+    let mut sf = delegation("mlx5_2");
+    sf.resource = "fn/0000:03:00.0".to_owned();
+    let sf_seen = kat::Observed {
+        pci_bdf: "0000:03:00.0".to_owned(),
+        sysfs_function: kat::sysfs_function(&root, "mlx5_2"),
+        simulated: false,
+        ec_granularity: 64,
+    };
+    assert!(sf.binds(&sf_seen).is_err());
+    let mut pf = delegation("mlx5_0");
+    pf.resource = "fn/0000:03:00.0".to_owned();
+    let pf_seen = kat::Observed {
+        sysfs_function: kat::sysfs_function(&root, "mlx5_0"),
+        ..sf_seen
+    };
+    assert_eq!(pf.binds(&pf_seen), Ok(()));
+    std::fs::remove_dir_all(&root).expect("cleanup");
 }
 
 fn done(correlation: u64) -> Completion {

@@ -21,6 +21,7 @@
 )]
 
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::Arc;
 
 use nv_stx_nvidia::{
@@ -84,8 +85,10 @@ impl Delegation {
     /// SEAM-26 INV-NVP-02 (F44): the device discovery found under `--device` is the delegated function: its PCI address
     /// equals the record's BDF (ASCII case-insensitive). A device that reports no address is refused, except a
     /// SIMULATED one (the null backend, whose engines the runtime reports `Simulated`; a DOCA device never does).
+    /// The DOCA address alone cannot tell a subfunction from its parent PF (an SF has no PCI function of its own), so
+    /// the device's sysfs function must equal the BDF too: an SF resolves to `mlx5_core.sf.N` and is refused.
     pub(crate) fn binds(&self, seen: &Observed) -> Result<(), String> {
-        if seen.pci_bdf.is_empty() {
+        if seen.pci_bdf.is_empty() && seen.sysfs_function.is_empty() {
             return if seen.simulated {
                 Ok(())
             } else {
@@ -98,14 +101,36 @@ impl Delegation {
                 seen.pci_bdf, self.resource
             ));
         }
+        if !seen.sysfs_function.eq_ignore_ascii_case(self.bdf()) {
+            return Err(format!(
+                "the device's sysfs function is {:?}, not {:?} (a subfunction?): no engine is opened",
+                seen.sysfs_function, self.resource
+            ));
+        }
         Ok(())
     }
+}
+
+/// The resolved basename of `<root>/class/infiniband/<device>/device`: the PCI function for a PF device,
+/// `mlx5_core.sf.N` for a subfunction; empty when absent or when `device` is not a plain device name.
+pub(crate) fn sysfs_function(root: &Path, device: &str) -> String {
+    let plain = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    if device.is_empty() || !device.chars().all(plain) {
+        return String::new();
+    }
+    std::fs::canonicalize(root.join("class/infiniband").join(device).join("device"))
+        .ok()
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .unwrap_or_default()
 }
 
 /// What discovery reports for the probed device (a capability read: no engine is opened).
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Observed {
     pub(crate) pci_bdf: String,
+    /// `sysfs_function` of the device: a second source for the function, which a subfunction cannot share with its
+    /// parent PF.
+    pub(crate) sysfs_function: String,
     /// Some engine reports `Support::Simulated` and none `Present` (the null backend leaves AES-GCM
     /// `NotImplemented`; SEAM-10 INV-FFI-28: a runtime observation, not the device name).
     pub(crate) simulated: bool,
@@ -122,6 +147,7 @@ pub(crate) fn observe(ctx: &NativeContext, device: &str) -> Result<Observed, Str
         .ok_or_else(|| format!("discovery does not report {device:?}"))?;
     Ok(Observed {
         pci_bdf: d.pci_bdf.clone(),
+        sysfs_function: sysfs_function(Path::new("/sys"), device),
         simulated: d.engines.iter().any(|x| x.support == Support::Simulated)
             && !d.engines.iter().any(|x| x.support == Support::Present),
         ec_granularity: d
