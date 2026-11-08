@@ -88,7 +88,7 @@ fn limited(limit: u64) -> RegistrationBudget {
 fn doca_kat_pool_null_backend_control() {
     let c = load_null(4);
     let dev: Arc<_> = c.open_device("nvstx_null0").expect("device");
-    let o = pool::run_pool(&dev, 4 << 20, 1 << 20, &RegistrationBudget::read);
+    let o = pool::run_pool(&dev, 4 << 20, 1 << 20, &pool::read_budget);
     assert!(o.admitted && !o.failed && !o.no_data, "{o:?}");
     assert_eq!((o.regions, o.registered_regions), (4, 4));
     assert_eq!(

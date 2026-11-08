@@ -17,7 +17,7 @@ pub const SEAM_VERSION: &str = "1.0";
 mod ffi;
 
 mod admit;
-// WP-M0-09 task 2 (S0.9): the registration budget against RLIMIT_MEMLOCK, read from /proc (no unsafe).
+// WP-M0-09 task 2 (S0.9): the registration budget against RLIMIT_MEMLOCK, parsed from /proc texts the caller reads.
 pub mod budget;
 mod context;
 mod device;

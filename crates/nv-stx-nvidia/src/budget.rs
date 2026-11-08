@@ -1,6 +1,10 @@
 //! The process's registration budget (WP-M0-09 task 2, MASTER_PLAN S0.9: "registered pools under the ≈ 4 GB memlock
 //! limit"; M0 plan WP-M0-20 task 5): how many more bytes this process may pin for device registration before the
-//! kernel refuses, read from `/proc/self` without `unsafe`.
+//! kernel refuses, judged from the texts of `/proc/<pid>/limits`, `status` and `auxv` without `unsafe`.
+//!
+//! This module only parses ([`RegistrationBudget::parse`]): the caller reads the files. Product code reads no
+//! `/proc/self/status` outside SEAM-13's uid reader (SEAM-01 CT-WS-64), so today the `doca-kat` tool reads them
+//! (`examples/doca-kat/pool.rs`, `read_budget`); a product consumer (CP-015) needs a sanctioned reader first.
 //!
 //! Model (Linux RDMA memory accounting; qualify in M0 for the DOCA mmap path, which the `doca-kat --pool-bytes` probe
 //! measures on the card): a registration pins its pages against `RLIMIT_MEMLOCK` through the process's pinned counter
@@ -40,14 +44,6 @@ pub struct PoolUnfit {
 }
 
 impl RegistrationBudget {
-    /// Read the budget of the calling process from `/proc/self/limits`, `/proc/self/status` and `/proc/self/auxv`.
-    pub fn read() -> Result<Self, String> {
-        let r = |p: &str| std::fs::read(p).map_err(|e| format!("{p}: {e}"));
-        let limits = String::from_utf8(r("/proc/self/limits")?).map_err(|e| e.to_string())?;
-        let status = String::from_utf8(r("/proc/self/status")?).map_err(|e| e.to_string())?;
-        Self::parse(&limits, &status, &r("/proc/self/auxv")?)
-    }
-
     /// The budget from the texts of `/proc/<pid>/limits` and `/proc/<pid>/status` and the bytes of `auxv`.
     pub fn parse(limits: &str, status: &str, auxv: &[u8]) -> Result<Self, String> {
         let line = limits

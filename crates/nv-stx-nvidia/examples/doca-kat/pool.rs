@@ -76,7 +76,16 @@ fn sizes(total: u64, region: u64) -> Vec<u64> {
     (0..n).map(|i| region.min(total - i * region)).collect()
 }
 
-/// Run the pool probe on `dev`, reading the budget through `budget` (`RegistrationBudget::read` in the tool).
+/// The calling process's budget, from `/proc/self/limits`, `/proc/self/status` and `/proc/self/auxv`. The tool reads
+/// them, not the library: product code reads no `/proc/self/status` outside SEAM-13's uid reader (SEAM-01 CT-WS-64).
+pub(crate) fn read_budget() -> Result<RegistrationBudget, String> {
+    let r = |p: &str| std::fs::read(p).map_err(|e| format!("{p}: {e}"));
+    let limits = String::from_utf8(r("/proc/self/limits")?).map_err(|e| e.to_string())?;
+    let status = String::from_utf8(r("/proc/self/status")?).map_err(|e| e.to_string())?;
+    RegistrationBudget::parse(&limits, &status, &r("/proc/self/auxv")?)
+}
+
+/// Run the pool probe on `dev`, reading the budget through `budget` ([`read_budget`] in the tool).
 pub(crate) fn run_pool(
     dev: &Arc<Device>,
     total: u64,

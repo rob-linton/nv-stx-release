@@ -102,14 +102,8 @@ fn main() -> Result<std::process::ExitCode, Box<dyn Error>> {
     let mut all = Vec::new();
     let mut skipped = Vec::new();
     let mut late = 0u32;
-    let pool_out = pool_spec.map(|(total, region)| {
-        pool::run_pool(
-            &dev,
-            total,
-            region,
-            &nv_stx_nvidia::RegistrationBudget::read,
-        )
-    });
+    let pool_out =
+        pool_spec.map(|(total, region)| pool::run_pool(&dev, total, region, &pool::read_budget));
     if let Some(p) = &pool_out {
         writeln!(std::io::stdout().lock(), "{}", serde_json::to_string(p)?)?;
     }
