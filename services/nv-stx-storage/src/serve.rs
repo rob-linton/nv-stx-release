@@ -450,8 +450,12 @@ async fn start_and_serve(
     .map_err(StartError::Config)?;
     // BENCH ARM (A) ONLY: the OBJECT_META record before the early answer; the key without an active ceiling refuses
     #[cfg(feature = "bench-object-meta")]
-    let bench = crate::exec::bench_ack::object_meta_gate(bench, cfg.bench_object_meta)
-        .map_err(StartError::Config)?;
+    let bench = crate::exec::bench_ack::object_meta_gate(
+        bench,
+        cfg.bench_object_meta,
+        cfg.bench_object_meta_one_sync,
+    )
+    .map_err(StartError::Config)?;
     // a malformed NOTIFY_SOCKET refuses the start here, before any pool or socket file is written (step 7 uses it)
     let notifier = Notifier::from_env().map_err(|e| internal("NOTIFY_SOCKET", e))?;
     // pilot shortcut 7b.3 (1), overriding SEAM-19 INV-DEP-14 for the pilot: the node mode is a constant, known at once;

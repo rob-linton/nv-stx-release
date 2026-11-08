@@ -83,6 +83,10 @@ pub(crate) struct Values {
     #[cfg(feature = "bench-object-meta")]
     #[serde(default)]
     bench_object_meta: bool,
+    /// BENCH ARM (A) 1-sync ONLY ([`BENCH_OBJECT_META_ONE_SYNC_KEY`]): needs `bench_object_meta` (else exit 78).
+    #[cfg(feature = "bench-object-meta")]
+    #[serde(default)]
+    bench_object_meta_one_sync: bool,
 }
 
 /// The key of the bench ceiling switch (XO GO 8 November 2026).
@@ -92,6 +96,10 @@ pub(crate) const BENCH_ACK_KEY: &str = "bench_ack_before_publish";
 /// The key of option (A)'s bench arm: the OBJECT_META record before the early answer (XO, 8 November 2026).
 #[cfg(feature = "bench-object-meta")]
 pub(crate) const BENCH_OBJECT_META_KEY: &str = "bench_object_meta";
+
+/// The key of option (A)'s 1-sync form: the data record itself carries the OBJECT_META, written after the verdict.
+#[cfg(feature = "bench-object-meta")]
+pub(crate) const BENCH_OBJECT_META_ONE_SYNC_KEY: &str = "bench_object_meta_one_sync";
 
 /// `[dev_gate]` (bed only, `dev-gate` builds): where `nv-stx-plugin dev --serve` listens and what its `HELLO` must pin.
 /// Absent: the zero-plugin host answers put.admit. Present: every PutObject runs put.admit through it, and a missing or
@@ -349,6 +357,9 @@ pub(crate) struct StorageConfig {
     /// Option (A)'s bench arm ([`BENCH_OBJECT_META_KEY`]); the start refuses it without an active ceiling.
     #[cfg(feature = "bench-object-meta")]
     pub(crate) bench_object_meta: bool,
+    /// Option (A)'s 1-sync form ([`BENCH_OBJECT_META_ONE_SYNC_KEY`]); the start refuses it without the key above.
+    #[cfg(feature = "bench-object-meta")]
+    pub(crate) bench_object_meta_one_sync: bool,
     /// The effective-config generation.
     pub(crate) generation: u64,
 }
@@ -728,6 +739,8 @@ fn parse_inner(
         bench_ack_before_publish: v.bench_ack_before_publish,
         #[cfg(feature = "bench-object-meta")]
         bench_object_meta: v.bench_object_meta,
+        #[cfg(feature = "bench-object-meta")]
+        bench_object_meta_one_sync: v.bench_object_meta_one_sync,
         generation: eff.generation,
     })
 }

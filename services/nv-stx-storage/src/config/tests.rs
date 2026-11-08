@@ -938,9 +938,11 @@ fn the_bench_build_takes_the_bench_ceiling_key() {
 #[test]
 fn the_object_meta_key_is_an_unknown_key_without_the_feature() {
     for on in [true, false] {
-        let mut v = values("no-ometa");
-        v["bench_object_meta"] = json!(on);
-        assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY");
+        for key in ["bench_object_meta", "bench_object_meta_one_sync"] {
+            let mut v = values("no-ometa");
+            v[key] = json!(on);
+            assert_eq!(refused(v).rule(), "DEP_CONFIG_UNKNOWN_KEY");
+        }
     }
     assert!(parse_t(&file(values("no-ometa-ok"), ROLE)).is_ok());
 }
@@ -952,7 +954,9 @@ fn the_object_meta_key_is_an_unknown_key_without_the_feature() {
 fn the_bench_arm_build_takes_the_object_meta_key() {
     let mut v = values("ometa");
     v[BENCH_OBJECT_META_KEY] = json!(true);
-    assert!(parse_t(&file(v, ROLE)).expect("valid").bench_object_meta);
+    v[BENCH_OBJECT_META_ONE_SYNC_KEY] = json!(true);
+    let c = parse_t(&file(v, ROLE)).expect("valid");
+    assert!(c.bench_object_meta && c.bench_object_meta_one_sync);
     assert!(
         !parse_t(&file(values("ometa-absent"), ROLE))
             .expect("valid")

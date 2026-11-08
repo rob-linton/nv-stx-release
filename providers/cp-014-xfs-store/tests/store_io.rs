@@ -1372,6 +1372,7 @@ fn the_blocks_list_each_committed_object_and_nothing_uncommitted() {
                 record_id: *first[0].record_id.as_bytes(),
                 locator: first[0].locator,
             }],
+            carrier_is_object: false,
         };
         let mtlvs = [profile_context(), object_meta_tlv(meta.encode().unwrap())];
         let commit = block_on(st.write_records(
@@ -1379,7 +1380,7 @@ fn the_blocks_list_each_committed_object_and_nothing_uncommitted() {
             batch(&[record(1, OWNER.security_domain_id, &[], &mtlvs)]),
         ))
         .unwrap();
-        // the commit record shares the data record's lane and segment
+        // in this one-lane store the commit record shares the data's segment (storage's small-record fan-out may not)
         assert_eq!(commit[0].locator.segment_id, first[0].locator.segment_id);
         // a second data record with no commit record: never listed
         block_on(st.write_records(
@@ -1387,9 +1388,23 @@ fn the_blocks_list_each_committed_object_and_nothing_uncommitted() {
             batch(&[record(2, OWNER.security_domain_id, &data, &tlvs)]),
         ))
         .unwrap();
+        // the 1-sync form: one data record carrying its own OBJECT_META (the carrier is the object)
+        let one = ObjectMetaV1 {
+            key: b"obj-2".to_vec(),
+            generation: [0x22; 16],
+            records: Vec::new(),
+            carrier_is_object: true,
+            ..meta.clone()
+        };
+        let otlvs = [profile_context(), object_meta_tlv(one.encode().unwrap())];
+        block_on(st.write_records(
+            &sc,
+            batch(&[record(3, OWNER.security_domain_id, &data, &otlvs)]),
+        ))
+        .unwrap();
         drop(st);
         let reopened = store(&pool);
         let found = reopened.scan_object_meta_blocking(&sc).unwrap();
-        assert_eq!(found, vec![meta]);
+        assert_eq!(found, vec![meta, one]);
     }
 }
