@@ -3922,26 +3922,18 @@ fn a_put_records_its_authn_authz_and_c2_steps_and_nothing_past_its_refusal() {
 ///   answer before `Accepted` is a failed `exec.accepted`, and nothing past it is recorded. No GET resolves at the lb
 ///   (B3: the worker resolves it), so there is no `meta.resolve_read`.
 ///
-/// The cuObject half, asserted as main behaves today: a signed cuObject GET with a provider is admitted, then routed
-/// to the same unresolved GET as any other (relay.rs: the B3 branch runs before the cuObject branch), so it would be
-/// served inline over TLS: it records no `rdma.write` and issues no write to the provider. nv-stx6's routing fix sends
-/// it to the direct path, whose writes are counted (`exec::get_out_tests::
-/// a_direct_get_counts_its_rdma_writes_and_an_inline_get_none`); this test's `rdma.write` assertion then flips.
+/// Both are plain GETs with a direct writer configured: neither records an `rdma.write` nor writes to the provider.
+/// The direct path's count is `exec::get_out_tests::a_direct_get_counts_its_rdma_writes_and_an_inline_get_none`;
+/// which route a signed cuObject GET takes is nv-stx6's #1458 test, so this one does not depend on it.
 #[test]
 fn r4_a_get_span_line_carries_its_named_children_with_counts() {
-    const TOKEN: &str =
-        "00007f0000001000:00100000:0000abcd:0000:00012a:1:00000000000000000000ffffc0a86201";
     let d = Arc::new(world());
     let seen: Arc<std::sync::Mutex<Vec<PutSeen>>> = Arc::default();
     let (c, storage) = case("p-r4-get-spans");
     let sc = put_script(&storage, &d, Vec::new(), seen);
     let w = Arc::new(DirectRecorder(std::sync::Mutex::new(Vec::new())));
     let writer = Arc::clone(&w);
-    let reqs = vec![
-        get_own(),
-        get_own(),
-        signed("GET", "/own/k", &[("x-amz-rdma-token", TOKEN)]),
-    ];
+    let reqs = vec![get_own(), get_own()];
     let (got, held, _) =
         crate::session::tests::with_exec_streams(&c, storage, sc, async move |client, peer| {
             let mut p = pipeline(directory(NAME), true, client.clone());
@@ -4004,7 +3996,7 @@ fn r4_a_get_span_line_carries_its_named_children_with_counts() {
         .lines()
         .map(|l| serde_json::from_str(l).unwrap_or_else(|e| panic!("{e}: {l}")))
         .collect();
-    assert_eq!(lines.len(), 3, "one line per GET: {text}");
+    assert_eq!(lines.len(), 2, "one line per GET: {text}");
     // (calls, failed) of a class on a line; None when the line has no such class
     let class = |l: &serde_json::Value, op: &str| {
         l["children"].get(op).map(|v| {
@@ -4065,17 +4057,9 @@ fn r4_a_get_span_line_carries_its_named_children_with_counts() {
             "the second GET hit both caches: {op}: {second}"
         );
     }
-    // today's cuObject GET: admitted, dispatched as the unresolved (inline) GET, no RDMA write
-    let cuobject = &lines[2];
-    assert_eq!(class(cuobject, "exec.dispatch"), Some((1, 0)), "{cuobject}");
-    assert_eq!(
-        class(cuobject, "rdma.write"),
-        None,
-        "current routing serves a signed cuObject GET inline (nv-stx6's fix flips this): {cuobject}"
-    );
     assert!(
         w.0.lock().unwrap().is_empty(),
-        "no write reached the provider"
+        "no plain GET wrote to the provider"
     );
 }
 
