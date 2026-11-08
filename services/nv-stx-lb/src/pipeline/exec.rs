@@ -953,10 +953,7 @@ impl ExecClient {
                 protection: exec::PROTECTION_LOCAL_PROCESS,
                 suite: 0,
                 // a relay GET's window is one slot of the session's bound pool (the slot-size knob)
-                window_size: match (relay, self.peer.relay.as_ref()) {
-                    (true, Some(r)) => r.slot_size(),
-                    _ => PLAN_WINDOW,
-                },
+                window_size: plan_window(relay, self.peer.relay.as_ref().map(|r| r.slot_size())),
                 initial_window_credits: PLAN_CREDITS,
                 class: PLAN_CLASS,
                 digest_alg,
@@ -1204,6 +1201,9 @@ impl ExecClient {
         // whether this GET's windows come in the slots: the plan's choice, until storage's Accepted says it serves the
         // GET inline (its length is outside the size band); the slots stay this stream's to storage's terminal frame
         let mut relay = slots.is_some();
+        // the window this GET's plan names (the dispatch's `window_size`): storage serves a declined relay GET inline in
+        // windows of this size, so every inline window of this GET is bounded by it, never by the inline plan's
+        let window = plan_window(relay, self.peer.relay.as_ref().map(|r| r.slot_size()));
         let mut stream = Owned(
             self.dispatch(
                 h,
@@ -1246,8 +1246,8 @@ impl ExecClient {
                         };
                         // the shape rules event_of runs, on the event with its window left empty: the window's
                         // length against `len` is check_window_bytes'
-                        exec::validate_event(&e, PLAN_WINDOW)
-                            .map_err(|why| shape_fail(&e, &why, PLAN_WINDOW))?;
+                        exec::validate_event(&e, window)
+                            .map_err(|why| shape_fail(&e, &why, window))?;
                         let Some(px::stream_event::Event::WindowPosted(w)) = e.event else {
                             return Err(internal("a borrowed window that is not a WindowPosted"));
                         };
@@ -1270,7 +1270,7 @@ impl ExecClient {
                     let e = if relay {
                         relay_event_of(&b, slot_size)?
                     } else {
-                        event_of(&b)?
+                        event_in(&b, window)?
                     };
                     if matches!(e, px::stream_event::Event::WindowPosted(_)) {
                         // object payload: its frame is dropped without the wipe (session::streams::Body)
@@ -2064,6 +2064,18 @@ fn event_of(body: &[u8]) -> Result<px::stream_event::Event, ExecFail> {
     event_in(body, PLAN_WINDOW)
 }
 
+/// The `TransportPlan.window_size` of a dispatch: one slot of the session's bound pool (`slot_size`) for a relay plan,
+/// else [`PLAN_WINDOW`]. It is also the bound of the plan's inline windows: storage serves a relay GET it declines
+/// (`Accepted.served_inline`, its length outside the size band) inline in windows of the plan's size (`get_window`), so
+/// a GET whose plan named 1 MiB slots gets 1 MiB inline windows; bounding those by [`PLAN_WINDOW`] refused every one of
+/// them (every GET outside the band on an lb with the 1 MiB slot default failed, 9 November 2026).
+fn plan_window(relay: bool, slot_size: Option<u32>) -> u32 {
+    match (relay, slot_size) {
+        (true, Some(size)) => size,
+        _ => PLAN_WINDOW,
+    }
+}
+
 /// [`event_of`] for a stream whose plan has `window` (a GET's: [`plan_window`]).
 fn event_in(body: &[u8], window: u32) -> Result<px::stream_event::Event, ExecFail> {
     let e = px::StreamEvent::decode(body).map_err(|_| {
@@ -2682,6 +2694,52 @@ mod get_out_tests {
         assert!(!relay_after_accepted(false, false).expect("inline"));
         let e = relay_after_accepted(false, true).expect_err("no relay to decline");
         assert_eq!(e.code, err::ERR_INTERNAL);
+    }
+
+    /// ab23 (x86, 9 November 2026): every GET outside the size band failed on an lb with the 1 MiB slot default. Its plan
+    /// named 1 MiB slots, storage declined the relay and served it inline in 1 MiB windows (the plan's), and the lb
+    /// bounded those by the 256 KiB inline plan's window. PRESERVE: a declined relay plan's inline windows are bounded by
+    /// the plan's own window, through both the borrowed and the decoded path. DENY: a byte past that window is refused,
+    /// and an inline plan (no relay, or no bound pool) keeps the 256 KiB bound.
+    #[test]
+    fn a_declined_relay_gets_inline_windows_are_bounded_by_its_plans_window() {
+        const MIB: u32 = 1024 * 1024;
+        let posted = |len: u32| {
+            event(px::stream_event::Event::WindowPosted(px::WindowPosted {
+                seq: 3,
+                logical_offset: 3 * u64::from(MIB),
+                len,
+                window: vec![0x5A; usize::try_from(len).expect("len")],
+                ..Default::default()
+            }))
+            .encode_to_vec()
+        };
+        let window = plan_window(true, Some(MIB));
+        assert_eq!(window, MIB, "a relay plan names its slot");
+        // the decoded path (event_in) and the borrowed one (the shape rules on the borrowed fields)
+        let body = posted(MIB);
+        assert!(matches!(
+            event_in(&body, window),
+            Ok(px::stream_event::Event::WindowPosted(w)) if w.len == MIB
+        ));
+        let (w, at) = borrowed_window(&body).expect("borrowed");
+        assert_eq!(at.len(), usize::try_from(MIB).expect("len"));
+        assert!(
+            exec::validate_event(&event(px::stream_event::Event::WindowPosted(w)), window).is_ok()
+        );
+        // DENY: one byte past the plan's window
+        let e = event_in(&posted(MIB + 1), window).expect_err("past the plan's window");
+        assert_eq!(e.code, err::ERR_MALFORMED_MESSAGE);
+        // an inline plan keeps PLAN_WINDOW: its own windows pass, a 1 MiB one is refused
+        assert_eq!(plan_window(false, Some(MIB)), PLAN_WINDOW);
+        assert_eq!(plan_window(true, None), PLAN_WINDOW);
+        assert!(event_in(&posted(PLAN_WINDOW), PLAN_WINDOW).is_ok());
+        assert_eq!(
+            event_in(&posted(MIB), PLAN_WINDOW)
+                .expect_err("inline plan")
+                .code,
+            err::ERR_MALFORMED_MESSAGE
+        );
     }
 
     /// #42 (XO ruling, 8 November 2026): where a GET's lb half ends. An inline plan closed it with the `Dispatch`; a GET
