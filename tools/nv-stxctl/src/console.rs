@@ -255,6 +255,7 @@ pub(crate) fn parse_argv_with(
     let (mut code_flag, mut fingerprint, mut actions_flag, mut reason) = (None, None, None, None);
     // slice 7: `packages upload`'s own option
     let mut resume = None;
+    let mut if_match = None;
     let mut it = argv.iter();
     let mut words = Vec::new();
     while let Some(&a) = it.next() {
@@ -268,6 +269,7 @@ pub(crate) fn parse_argv_with(
             "--actions" => &mut actions_flag,
             "--reason" => &mut reason,
             "--resume" => &mut resume,
+            "--if-match" => &mut if_match,
             "--ca-file" => {
                 return Err(
                     "--ca-file pins a node's MK: the console is pinned by --pin sha256:<anchor>"
