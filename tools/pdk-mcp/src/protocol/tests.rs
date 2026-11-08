@@ -700,6 +700,35 @@ fn a_timed_out_write_is_outcome_unknown_and_a_timed_out_read_is_deadline_exceede
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// XO-raised HIGH on #1587, the same class: a write tool whose child ends on a signal may have written, so it is
+/// `outcome_unknown`; a read ended by a signal stays `internal`.
+#[test]
+fn a_write_ended_by_a_signal_is_outcome_unknown_and_a_read_stays_internal() {
+    let _g = SPAWN.lock().unwrap();
+    let d = scratch("signal-write");
+    let p = fake(&d, "kill -KILL $$");
+    for (tool, args, kind) in [
+        (
+            "dev_sessions_stop",
+            json!({"session_id": "ds_00000000000000000000000001"}),
+            "outcome_unknown",
+        ),
+        ("dev_sessions_list", json!({}), "internal"),
+    ] {
+        let r = drive(
+            &cfg(&p, Duration::from_secs(20)),
+            call_line(1, tool, args).as_bytes(),
+        );
+        let res = &r[0]["result"];
+        assert_eq!(res["isError"], json!(true), "{tool}: {res}");
+        let sc = &res["structuredContent"];
+        assert_eq!(sc["timed_out"], json!(false), "{tool}");
+        assert_eq!(sc["exit_code"], Value::Null, "{tool}");
+        assert_eq!(sc["kind"], json!(kind), "{tool}: {sc}");
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// Output over the 64 KiB cap is cut to the cap and flagged, in both streams; no stdout_json is claimed.
 #[test]
 fn oversize_output_is_truncated_and_flagged() {
