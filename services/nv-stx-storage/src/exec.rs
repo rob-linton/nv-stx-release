@@ -117,6 +117,8 @@ pub(crate) mod pre_publish;
 // WP-D2-03 task 3: put.inspect at W2 on a whole PUT's first window (bed only)
 #[cfg(feature = "bed-config-source")]
 pub(crate) mod put_inspect;
+#[cfg(feature = "bed-config-source")]
+pub(crate) mod receipts;
 // WP-D2-03 task 3: multipart.part-ready before a part's commit (bed only)
 #[cfg(feature = "bed-config-source")]
 pub(crate) mod part_ready;

@@ -3882,6 +3882,7 @@ mod put_admit_gate {
                 gate: Arc::new(PrePublishes(answer)),
                 package: PKG,
                 optional: false,
+                receipts: None,
             };
             spans::open();
             assert_eq!(
@@ -3894,7 +3895,7 @@ mod put_admit_gate {
                 len: 3,
                 metadata: &md,
             };
-            let published = crate::exec::pre_publish::run(&g, &ctx, &c);
+            let published = crate::exec::pre_publish::run(&g, &ctx, &c, None);
             assert_eq!(published.is_ok(), failed == 0, "{outcome}");
             let lines = spans::close();
             let got: Vec<_> = lines

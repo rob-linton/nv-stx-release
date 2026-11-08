@@ -2214,6 +2214,7 @@ mod bed_rerun {
                 gate: std::sync::Arc::new(OneAnswer(answer)),
                 package: [0x5A; 32],
                 optional: false,
+                receipts: None,
             })
         }
 
@@ -3443,6 +3444,7 @@ mod pre_publish_w5 {
             gate: gate.clone(),
             package: [0x5A; 32],
             optional: false,
+            receipts: None,
         }));
         send(&fx, &mut put, b"abc");
         let publisher = Pub::new(Then::Commit);
@@ -3491,6 +3493,51 @@ mod pre_publish_w5 {
         assert!(md.contains(&(b"x-nvstx-plugin-dev-checked".to_vec(), b"yes".to_vec())));
         assert_eq!(md.len(), request_md.len() + 2);
         assert!(md.windows(2).all(|w| w[0].0 < w[1].0), "strictly ascending");
+    }
+
+    /// WP-D2-03 task 1 ALLOW: with reuse on, a second PUT of the same bytes and metadata, in the same namespace and
+    /// binding domain under the same policy generation, is satisfied by the first PUT's allowing receipt: the gate is
+    /// asked once, and both versions carry the proposal. PRESERVE: with reuse off (the default) the gate is asked for
+    /// each PUT. (The DENY halves, one per predicate field, are `receipts::tests` and the extension-api unit tests.)
+    #[test]
+    fn an_identical_re_put_reuses_the_allowing_receipt_only_when_reuse_is_on() {
+        use crate::exec::receipts::ReceiptBook;
+        use nv_stx_types::id::NodeId;
+        for (reuse, calls) in [(Some(60_000), 1), (None, 2)] {
+            let gate = Arc::new(Gate(publish(&[("checked", "yes")]), Mutex::new(Vec::new())));
+            let book = Arc::new(
+                ReceiptBook::new(
+                    NodeId::from_bytes([0x11; 16]).unwrap(),
+                    [0x5A; 32],
+                    1,
+                    reuse,
+                )
+                .unwrap(),
+            );
+            let mut published = Vec::new();
+            for _ in 0..2 {
+                let mut fx = Fx::std();
+                let store = MemStore::default();
+                let mut put = open(&mut fx, &store, 3);
+                put.set_pre_publish(Some(PrePublishGate {
+                    gate: gate.clone(),
+                    package: [0x5A; 32],
+                    optional: false,
+                    receipts: Some(book.clone()),
+                }));
+                send(&fx, &mut put, b"abc");
+                let publisher = Pub::new(Then::Commit);
+                completed(run(&fx, &mut put, &permit_abc(), &publisher));
+                published.push(publisher.seen.borrow()[0].metadata.clone());
+            }
+            assert_eq!(gate.1.lock().unwrap().len(), calls, "{reuse:?}");
+            assert_eq!(published[0], published[1]);
+            assert!(
+                published[1]
+                    .user_metadata
+                    .contains(&(b"x-nvstx-plugin-dev-checked".to_vec(), b"yes".to_vec()))
+            );
+        }
     }
 
     /// PRESERVE: an empty proposal publishes the request's metadata unchanged.
@@ -3708,6 +3755,7 @@ mod put_inspect_w2 {
             gate: gate.clone(),
             package: [0x5A; 32],
             optional: false,
+            receipts: None,
         }));
         let w = px::WindowPosted {
             seq: 0,
@@ -3732,6 +3780,7 @@ mod put_inspect_w2 {
             gate: gate.clone(),
             package: [0x5A; 32],
             optional: false,
+            receipts: None,
         }));
         send(&fx, &mut put, b"abc");
         let publisher = Pub::new(Then::Commit);
@@ -3812,6 +3861,7 @@ mod put_inspect_w2 {
             gate: Arc::new(Plain),
             package: [0x5A; 32],
             optional: false,
+            receipts: None,
         }));
         let w = px::WindowPosted {
             seq: 0,
@@ -3842,6 +3892,7 @@ mod put_inspect_w2 {
             gate: gate.clone(),
             package: [0x5A; 32],
             optional: false,
+            receipts: None,
         }));
         let end = put.stream_end(&fx.s, &px::StreamEnd { total_len: 0 }, fx.at(2));
         let publisher = Pub::new(Then::Commit);
@@ -3917,6 +3968,7 @@ mod put_inspect_w2 {
                 gate: gate.clone(),
                 package: [0x5A; 32],
                 optional,
+                receipts: None,
             }));
             let w = px::WindowPosted {
                 seq: 0,
@@ -4055,6 +4107,7 @@ mod part_ready_gate {
             gate,
             package: [0x5A; 32],
             optional: false,
+            receipts: None,
         }));
         send(&fx, &mut put, b"abc");
         let pb = PartPub::new(Ok(2));
@@ -4133,6 +4186,7 @@ mod part_ready_gate {
             gate: gate.clone(),
             package: [0x5A; 32],
             optional: false,
+            receipts: None,
         }));
         send(&fx, &mut put, b"abc");
         let publisher = Pub::new(Then::Commit);

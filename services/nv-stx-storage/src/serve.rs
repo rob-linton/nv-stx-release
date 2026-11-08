@@ -619,6 +619,14 @@ async fn start_and_serve(
                     let host = host
                         .with_optional(&cfg.dev_gate_optional)
                         .with_binding_generation(cfg.dev_gate_binding_generation);
+                    // WP-D2-03 task 1: pre-publish answers mint receipts on this node (reuse only when the bed asks)
+                    let host = match bed
+                        .as_ref()
+                        .and_then(|b| nv_stx_types::id::NodeId::from_bytes(b.own_node).ok())
+                    {
+                        Some(node) => host.with_receipts(node, cfg.dev_gate_receipt_reuse_ms),
+                        None => host,
+                    };
                     match crate::exec::committed_feed::GateDeliver::new(g.clone()) {
                         Some(d) => host.with_committed(Box::new(d)),
                         None => host,

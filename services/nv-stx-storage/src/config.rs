@@ -142,6 +142,11 @@ struct DevGateValues {
     /// `binding` must equal it (a stale pin is refused). Absent: 1, as the bed's lb pins.
     #[serde(default)]
     binding_generation: Option<u64>,
+    /// WP-D2-03 task 1: keep the pre-publish gate's allowing receipts this many milliseconds (at least 1) and reuse one
+    /// for a later candidate that satisfies the whole SEAM-16 §3.16.1 predicate. Absent: no reuse; every answer still
+    /// mints and logs a receipt.
+    #[serde(default)]
+    receipt_reuse_ms: Option<u64>,
 }
 
 /// The gates `[dev_gate] optional` may name: the bed's gates of class `gate` (SEAM-16 §3.9.1).
@@ -532,6 +537,10 @@ pub(crate) struct StorageConfig {
     /// WP-D2-03 task 6: `[dev_gate] binding_generation` (default 1), the generation a gated Dispatch must pin.
     #[cfg(feature = "dev-gate")]
     pub(crate) dev_gate_binding_generation: u64,
+    /// WP-D2-03 task 1: `[dev_gate] receipt_reuse_ms`, how long an allowing pre-publish receipt may be reused; `None`
+    /// is no reuse.
+    #[cfg(feature = "dev-gate")]
+    pub(crate) dev_gate_receipt_reuse_ms: Option<u64>,
     /// The effective-config generation.
     pub(crate) generation: u64,
 }
@@ -932,6 +941,11 @@ fn parse_inner(
             None => 1,
             Some(0) => return Err(field(DEV_GATE_KEY, "binding_generation must be at least 1")),
             Some(g) => g,
+        },
+        #[cfg(feature = "dev-gate")]
+        dev_gate_receipt_reuse_ms: match v.dev_gate.as_ref().and_then(|g| g.receipt_reuse_ms) {
+            Some(0) => return Err(field(DEV_GATE_KEY, "receipt_reuse_ms must be at least 1")),
+            ms => ms,
         },
         generation: eff.generation,
     })

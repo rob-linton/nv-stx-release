@@ -578,6 +578,7 @@ impl ExecHost {
             gate,
             package,
             optional: false,
+            receipts: None,
         });
         self
     }
@@ -600,6 +601,7 @@ impl ExecHost {
             gate,
             package,
             optional: false,
+            receipts: None,
         });
         self
     }
@@ -622,6 +624,7 @@ impl ExecHost {
             gate,
             package,
             optional: false,
+            receipts: None,
         });
         self
     }
@@ -643,6 +646,7 @@ impl ExecHost {
             gate,
             package,
             optional: false,
+            receipts: None,
         });
         self
     }
@@ -856,6 +860,26 @@ impl ExecHost {
     #[cfg(feature = "dev-gate")]
     pub(crate) fn with_binding_generation(mut self, generation: u64) -> Self {
         self.binding_generation = generation;
+        self
+    }
+
+    /// WP-D2-03 task 1 (bed `dev-gate` builds only; SEAM-16 §3.16.1): the pre-publish gate's answers on whole PUTs
+    /// mint receipts on `node`, under the binding generation already set; `reuse_ms` (`[dev_gate] receipt_reuse_ms`)
+    /// keeps allowing receipts that long for reuse, `None` none. Applied after the gates and the binding generation.
+    #[cfg(feature = "dev-gate")]
+    pub(crate) fn with_receipts(mut self, node: NodeId, reuse_ms: Option<u64>) -> Self {
+        let generation = self.binding_generation;
+        if let Some(g) = self.pre_publish.as_mut() {
+            g.receipts = super::receipts::ReceiptBook::new(node, g.package, generation, reuse_ms)
+                .map(Arc::new);
+            if let Some(ms) = reuse_ms {
+                tracing::warn!(
+                    reuse_ms = ms,
+                    "exec: object.pre-publish reuses allowing receipts (local development; the whole §3.16.1 \
+                     predicate, in memory)"
+                );
+            }
+        }
         self
     }
 
@@ -3089,6 +3113,7 @@ fn gated_complete(
                 len: c.len,
                 metadata: &none,
             },
+            None,
         )
         .map_err(|(_, code)| NvStxError::builder(code).build())
     };

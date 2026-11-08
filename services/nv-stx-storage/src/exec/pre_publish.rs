@@ -14,8 +14,8 @@
 //! failed provider `EXT_PROVIDER_*`.
 //!
 //! [DESIGN] interim: the bed's development gate stands in for one binding, labelled [`BINDING_LABEL`], until binding
-//! records exist; the candidate's bucket is its ID text (the name does not reach W5 yet), and validation receipts are
-//! WP-D2-03's.
+//! records exist, and the candidate's bucket is its ID text (the name does not reach W5 yet). A whole PUT's answers mint
+//! receipts (WP-D2-03 task 1, [`super::receipts`]).
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -27,7 +27,7 @@ use nv_stx_extension_api::hooks::HookId;
 use nv_stx_object_io::pipeline::engine::{PutMetadata, PutRequest};
 use nv_stx_rpc::status::RpcStatus;
 use nv_stx_types::context::RequestContext;
-use nv_stx_types::id::BucketId;
+use nv_stx_types::id::{BucketId, InternalGenerationId};
 use nv_stx_types::name::ObjectKey;
 
 /// SEAM-16 §3.9's default `object.pre-publish` deadline.
@@ -54,6 +54,8 @@ pub(crate) struct PrePublishGate {
     pub(crate) package: [u8; 32],
     /// WP-D2-03 task 5: the bed declares this gate optional (`skip-on-timeout`); `false` is required (`deny`).
     pub(crate) optional: bool,
+    /// WP-D2-03 task 1: the receipts of this gate's answers on whole PUTs (object.pre-publish only); `None` mints none.
+    pub(crate) receipts: Option<Arc<super::receipts::ReceiptBook>>,
 }
 
 impl core::fmt::Debug for PrePublishGate {
@@ -86,13 +88,49 @@ impl<'a> Candidate<'a> {
 /// Runs `object.pre-publish` on `c` under `ctx`: `Ok` is the metadata the version stores (the request's own plus the
 /// accepted proposal), `Err` the refusal's status and registered code. The call is the Dispatch's `ext.hook` span
 /// (SEAM-18 §3.14), as `put.admit`'s is.
+///
+/// WP-D2-03 task 1: `content` is a whole PUT's candidate generation and logical-byte digest (`None` for a Complete).
+/// With both it and the gate's receipt book, each answer mints a receipt, and an allowing receipt that satisfies the
+/// whole §3.16.1 predicate answers in place of the gate (span outcome `reused`), when the bed turns reuse on.
 pub(crate) fn run(
     g: &PrePublishGate,
     ctx: &RequestContext,
     c: &Candidate<'_>,
+    content: Option<(InternalGenerationId, [u8; 32])>,
 ) -> Result<PutMetadata, (RpcStatus, ErrorCode)> {
     let timer = super::spans::Timer::start();
+    let facts = match (
+        &g.receipts,
+        content,
+        HookId::from_name("object.pre-publish"),
+    ) {
+        (Some(book), Some((candidate, digest)), Some(hook)) => {
+            Some((book, book.facts(ctx, c, candidate, digest, hook)))
+        }
+        _ => None,
+    };
+    if let Some((book, f)) = &facts
+        && let Some((receipt, md)) = book.reuse(f)
+    {
+        timer.end_hook(
+            super::spans::HookSpan {
+                hook: "object.pre-publish",
+                package: g.package,
+                mode: "sync",
+                outcome: "reused",
+            },
+            true,
+        );
+        tracing::info!(
+            receipt = %receipt,
+            "exec: object.pre-publish satisfied by a reused receipt; the gate was not asked"
+        );
+        return Ok(md);
+    }
     let out = answer(&*g.gate, ctx, c);
+    if let Some((book, f)) = &facts {
+        book.record(f, &out.clone().map_err(|(_, code)| code));
+    }
     let skipped = super::put_admit::skips(g.optional, &out);
     let outcome = match &out {
         _ if skipped => "skipped",

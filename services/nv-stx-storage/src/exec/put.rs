@@ -1331,10 +1331,16 @@ impl<St: EncodedStore, E: IdEntropy> PutExec<'_, St, E> {
         // accepted proposal abandons the PUT with nothing published, and the version stores the rechecked metadata.
         #[cfg(feature = "bed-config-source")]
         if let (None, Some(g)) = (&self.part, self.pre_publish.as_ref()) {
+            // WP-D2-03 task 1: the receipt binds the exact candidate and its verified logical-byte digest
+            let content = self
+                .ready
+                .as_ref()
+                .map(|r| (self.req.generation, *r.sha256()));
             match super::pre_publish::run(
                 g,
                 &self.ctx,
                 &super::pre_publish::Candidate::put(&self.req),
+                content,
             ) {
                 Ok(md) => self.req.metadata = md,
                 Err((status, c)) => {
