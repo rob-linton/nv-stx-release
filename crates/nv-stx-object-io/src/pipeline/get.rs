@@ -565,21 +565,41 @@ async fn fetch_verified<S: EncodedStore>(
 /// (x86 64 KiB GET c1 attribution, 8 November 2026: with C6 on, a one-record GET spent 365 µs in `cp014.read`, 73 µs
 /// with C6 off; the rest was the wakes of its hops submit → read worker → emitter → `recv`, about 3.5 context switches
 /// per GET on `storage-read-rt`). A one-window GET has nothing to pipeline, so the same [`fetch`] and [`verify_now`]
-/// run here: the same lease pool, owner scope, liveness check and record verifier (SEAM-05 INV-IO-12). The read path's
-/// stage meters count only their own workers, so they do not see these reads.
+/// run here: the same lease pool, owner scope, liveness check and record verifier (SEAM-05 INV-IO-12). The work is
+/// counted in the read path's own stage meters, as the stages count it (SEAM-18 owner's ruling, 8 November 2026): the
+/// read meter takes the bytes and the busy time of the read and its verify, and verify, decode and emit one op each
+/// with the bytes they hand on. Their declared concurrency counts these reads (`ReadMeters::sources`).
 trait ReadInPlace: Send + Sync {
     /// Reads and verifies `win`. Only on a thread inside a multi-thread runtime's context ([`in_place_runtime`]).
     fn read(&self, win: Window) -> Result<Served, GetError>;
 }
 
-/// The engine's one [`ReadInPlace`]: the read path's own store and pool.
+/// The engine's one [`ReadInPlace`]: the read path's own store, pool and meters.
 struct StoreInPlace<S> {
     store: Arc<S>,
     pool: HostPool,
+    meters: ReadMeters,
 }
 
 impl<S: EncodedStore> ReadInPlace for StoreInPlace<S> {
     fn read(&self, win: Window) -> Result<Served, GetError> {
+        let busy = std::time::Instant::now();
+        let out = self.read_verified(win);
+        let bytes = out.as_ref().map_or(0, verified_bytes);
+        self.meters.read.record(bytes, busy.elapsed());
+        // the read path's verify and decode stages hand the verified lease on and its emitter sends it (`start`); here
+        // nothing waits between them, so each is one op of no measurable busy time
+        self.meters.verify.record(bytes, std::time::Duration::ZERO);
+        self.meters.decode.record(bytes, std::time::Duration::ZERO);
+        self.meters
+            .emit
+            .record_batch(bytes, 1, std::time::Duration::ZERO);
+        out
+    }
+}
+
+impl<S: EncodedStore> StoreInPlace<S> {
+    fn read_verified(&self, win: Window) -> Result<Served, GetError> {
         let h = tokio::runtime::Handle::current();
         // CP-014's `read_record` is synchronous file I/O behind an async signature (it never yields). On a thread
         // outside the runtime's workers (storage's `storage-rpc-session`, inside `Handle::block_on`) `block_in_place`
@@ -1049,10 +1069,8 @@ impl<M: SnapshotSource> GetEngine<M> {
     pub fn start<S: EncodedStore>(meta: M, store: Arc<S>, pool: HostPool, cfg: ReadConfig) -> Self {
         let slot_bytes = pool.config().slot_bytes;
         let inline_pool = pool.clone();
-        let in_place: Arc<dyn ReadInPlace> = Arc::new(StoreInPlace {
-            store: Arc::clone(&store),
-            pool: pool.clone(),
-        });
+        let in_place_store = Arc::clone(&store);
+        let in_place_pool = pool.clone();
         let path = start_read_path(
             cfg,
             verified_bytes,
@@ -1071,6 +1089,11 @@ impl<M: SnapshotSource> GetEngine<M> {
             // ends with `ERR_PANIC_CONTAINED`, or `IO_STREAM_TERMINATED` once a byte left (SEAM-20 INV-ERR-15)
             || GetError::PanicContained,
         );
+        let in_place: Arc<dyn ReadInPlace> = Arc::new(StoreInPlace {
+            store: in_place_store,
+            pool: in_place_pool,
+            meters: path.meters.clone(),
+        });
         Self {
             meta,
             slot_bytes,

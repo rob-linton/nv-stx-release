@@ -1339,6 +1339,71 @@ async fn preserve_a_one_window_get_reads_in_place_and_deny_the_others_leave_the_
     assert_ne!(threads[4], me, "slot mode is never read in place");
 }
 
+/// PRESERVE (SEAM-18 §3.12.1; SEAM-18 owner's ruling, 8 November 2026): a one-window-only GET workload, read in
+/// place, is counted in the read path's own stage meters: read, verify, decode and emit each count one op per GET and
+/// the bytes served. Each stage's declared concurrency is its workers plus `max_streams`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn preserve_in_place_reads_are_counted_in_the_read_stage_meters() {
+    let w = world();
+    let ctx = context(NS_A, BUCKET);
+    let objects = [data(6_000, 13), data(9_000, 14), data(1_000, 15)];
+    for (i, o) in objects.iter().enumerate() {
+        put(
+            &w,
+            &ctx,
+            BUCKET,
+            format!("o{i}").as_bytes(),
+            o,
+            &no_digest(),
+        );
+    }
+    let m = w.engine.meters();
+    let before = [&m.read, &m.verify, &m.decode, &m.emit].map(|s| s.snapshot());
+    for (i, o) in objects.iter().enumerate() {
+        let mut s = open(&w, &ctx, &whole(format!("o{i}").as_bytes()))
+            .await
+            .unwrap();
+        let d = drain(&mut s).await;
+        assert!(d.failure.is_none(), "{:?}", d.failure);
+        assert_eq!(&d.bytes, o);
+    }
+    let me = std::thread::current().id();
+    assert_eq!(
+        w.store.read_threads(),
+        vec![me; 3],
+        "all three read in place"
+    );
+    let served: u64 = objects.iter().map(|o| o.len() as u64).sum();
+    let after = [&m.read, &m.verify, &m.decode, &m.emit].map(|s| s.snapshot());
+    for (stage, (a, b)) in ["read", "verify", "decode", "emit"]
+        .iter()
+        .zip(after.iter().zip(before.iter()))
+    {
+        assert_eq!(a.ops - b.ops, 3, "{stage}: one op per GET");
+        assert_eq!(a.bytes - b.bytes, served, "{stage}: the bytes served");
+    }
+    assert!(
+        after[0].busy_ns > before[0].busy_ns,
+        "the read's busy time is counted"
+    );
+    // the world's read path: 2 read, 2 verify and 1 decode worker, one emitter, 4 streams
+    let cfg = ReadConfig {
+        read_workers: 2,
+        verify_workers: 2,
+        decode_workers: 1,
+        depth: 4,
+        max_streams: 4,
+        readahead: 2,
+        respawn: crate::pipeline::stage::DEFAULT_RESPAWN,
+    };
+    let declared: Vec<u32> = m
+        .sources(&cfg)
+        .iter()
+        .map(|s| s.concurrency.get())
+        .collect();
+    assert_eq!(declared, vec![2 + 4, 2 + 4, 1 + 4, 1 + 4]);
+}
+
 /// DENY (SEAM-05 INV-IO-28): a one-window GET read in place keeps its read stream, which pins the resolved generation,
 /// for as long as the session lives, also after its one record was handed out: with one stream on the read path, a
 /// second GET is refused `Backpressure` until then. PRESERVE: once the first session is dropped the next GET reads.
