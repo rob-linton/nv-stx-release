@@ -241,6 +241,38 @@ pub(crate) fn decoded(
     decode(&bytes(node, occurred_unix_ns, peer, e)?).map_err(CoreAuditError::Codec)
 }
 
+/// The decoded event of `e` by the verified management session `session_id` of `principal` (WP-D1-04 task 6: a
+/// development route asked for on `agent.mgmt`), for the audit-only door. The actor is the session's principal in the
+/// `local` realm, as the node's session records name it; everything else is [`event`]'s.
+///
+/// # Errors
+/// As [`record`].
+pub(crate) fn decoded_by_session(
+    node: [u8; 16],
+    occurred_unix_ns: i64,
+    principal: [u8; 16],
+    session_id: [u8; 16],
+    e: DevEvent<'_>,
+) -> Result<DecodedAuditEvent, CoreAuditError> {
+    let id = AuditEventId::generate(&mut OsEntropy(SystemRandom::new()))
+        .map_err(|_| CoreAuditError::Entropy)?;
+    let none = Peer {
+        uid: 0,
+        gid: 0,
+        pid: 0,
+    };
+    let mut ev = event(*id.as_bytes(), node, occurred_unix_ns, none, e);
+    ev.actor = Some(proto::Actor {
+        actor: Some(ActorForm::Principal(proto::PrincipalActor {
+            principal_id: principal.to_vec(),
+            realm: "local".into(),
+            session_id: session_id.to_vec(),
+            ..Default::default()
+        })),
+    });
+    decode(&encode(&ev).map_err(CoreAuditError::Codec)?).map_err(CoreAuditError::Codec)
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(

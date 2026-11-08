@@ -319,6 +319,107 @@ fn ct_auz_12_an_s3_signature_is_not_a_management_credential() {
     assert!(json(&body).get("detail_code").is_none(), "concealed");
 }
 
+/// WP-D1-04 task 6 (SEAM-17 §3.1: the development enable and disable are `agent.admin.local`'s only). DENY: on
+/// `agent.mgmt` an unauthenticated enable or disable (no bearer, a bad bearer) gets the 401 and writes no
+/// `dev.mode.refused` record. ALLOW: a verified caller gets the concealed 404 a path no row names gets (equal but for
+/// its request ID) after exactly one `dev.mode.refused` record per request: `Denied` `MGT_LOCAL_ONLY_OPERATION`,
+/// action 5 or 6, actor the caller's principal and session. The mode and its `0x8050` records are unchanged.
+#[test]
+fn a_development_route_on_agent_mgmt_is_concealed_and_audited_for_a_verified_caller_only() {
+    use nv_stx_telemetry::audit::kinds::DEV_MODE_REFUSED;
+    use nv_stx_telemetry::audit::proto::{actor::Actor as ActorForm, audit_outcome::Outcome};
+
+    let d = tmp("dev-mgmt");
+    let card = crate::devmode::tests::dev_card(&d.0.join("dev"), false);
+    let j: Arc<Mutex<dyn Journal>> = Arc::new(Mutex::new(
+        Store::open_settled(&d.0.join("j"), *node(21).as_bytes()).unwrap(),
+    ));
+    let h = Arc::new(
+        ClaimHost::open(j, node(21), 1_762_400_000_000)
+            .unwrap()
+            .0
+            .with_devmode(Some(Arc::clone(&card.dev))),
+    );
+    claim(&h, "admin");
+    let token = login(&h, "admin");
+    let before = (card.dev.state(), card.mode_frames());
+    let refused = || {
+        card.frames()
+            .iter()
+            .filter(|f| f.record_type == crate::journal::store::AUDIT_RECORD)
+            .map(|f| {
+                nv_stx_telemetry::audit::decode(&f.payload)
+                    .unwrap()
+                    .event()
+                    .clone()
+            })
+            .filter(|e| e.kind_code == DEV_MODE_REFUSED)
+            .collect::<Vec<_>>()
+    };
+    let post = |target: &str, auth: Option<&str>| {
+        let auth = auth.map_or_else(String::new, |a| format!("authorization: {a}\r\n"));
+        format!("POST {target} HTTP/1.1\r\nhost: node\r\n{auth}content-length: 2\r\n\r\n{{}}")
+            .into_bytes()
+    };
+    let routes = [
+        ("/local/v1/development/enable", 5u32),
+        ("/local/v1/development/disable", 6u32),
+    ];
+
+    // DENY
+    for (path, _) in routes {
+        for auth in [None, Some("Bearer nvx1a_x")] {
+            let (status, _, body) = ask(&h, &post(path, auth));
+            assert_eq!(
+                (status, detail(&body)),
+                (401, "AUZ_TOKEN_INVALID".to_owned()),
+                "{path} {auth:?}"
+            );
+        }
+    }
+    assert!(
+        refused().is_empty(),
+        "an unauthenticated request writes no record"
+    );
+
+    // ALLOW
+    let bearer = format!("Bearer {token}");
+    let (_, _, me) = ask(&h, &with_auth("GET", ME_PATH, Some(&bearer)));
+    let me = json(&me);
+    let principal = PrincipalId::parse_text(me["principal_id"].as_str().unwrap()).unwrap();
+    let session = CredentialId::parse_text(me["session"]["session_id"].as_str().unwrap()).unwrap();
+    let (s, _, unknown) = ask(&h, &post("/v1/nothing-here", Some(&bearer)));
+    assert_eq!(s, 404, "{unknown}");
+    for (n, (path, action)) in routes.into_iter().enumerate() {
+        let (status, _, body) = ask(&h, &post(path, Some(&bearer)));
+        assert_eq!(status, 404, "{path}: {body}");
+        assert_eq!(
+            without_request_id(&body),
+            without_request_id(&unknown),
+            "{path}"
+        );
+        let events = refused();
+        assert_eq!(events.len(), n + 1, "{path}: one record per request");
+        let e = events.last().unwrap();
+        assert_eq!(e.action, action, "{path}");
+        let Some(Outcome::Denied(denied)) = e.outcome.as_ref().and_then(|o| o.outcome.as_ref())
+        else {
+            panic!("{path}: not denied");
+        };
+        assert_eq!(denied.reason, "MGT_LOCAL_ONLY_OPERATION", "{path}");
+        let Some(ActorForm::Principal(p)) = e.actor.as_ref().and_then(|a| a.actor.as_ref()) else {
+            panic!("{path}: the actor is not the principal");
+        };
+        assert_eq!(p.principal_id, principal.as_bytes().to_vec(), "{path}");
+        assert_eq!(p.session_id, session.as_bytes().to_vec(), "{path}");
+    }
+    assert_eq!(
+        (card.dev.state(), card.mode_frames()),
+        before,
+        "no mode change"
+    );
+}
+
 /// Logout (SEAM-14 §3.7): after `DELETE /v1/auth/sessions/current` the token is AUZ_SESSION_REVOKED. PRESERVE: another
 /// session of the same account keeps working, and a fresh login works.
 #[test]

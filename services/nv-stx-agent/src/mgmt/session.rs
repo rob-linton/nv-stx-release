@@ -22,7 +22,9 @@
 //!
 //! Audit (WP-D0-11): a login and a logout write J1 `mgt.session.created`/`revoked` before the answer
 //! ([`super::session_audit`]); a refused login (`AUZ_LOGIN_FAILED`, the throttle's `AUZ_RATE_LIMITED`) is folded per
-//! source and written after the answer ([`ClaimHost::login_refused`]).
+//! source and written after the answer ([`ClaimHost::login_refused`]). A verified session asking for the development
+//! enable or disable (routes of `agent.admin.local` only) gets the concealed 404 after its `dev.mode.refused` record,
+//! actor the principal (WP-D1-04 task 6); an unauthenticated one gets the 401 and no record.
 //!
 //! Residuals (in the PR body): refresh and `GET /v1/auth/sessions/current`; `must_change` is not enforced; the
 //! throttle's source key is an interim encoding of the peer address (SEAM-21 `SourceKey` is owed).
@@ -474,6 +476,12 @@ async fn route<S: AsyncRead + Unpin>(
         .target
         .split_once('?')
         .map_or(rq.target.as_str(), |(p, _)| p);
+    // WP-D1-04 task 6: the development enable and disable are agent.admin.local's only; asked for here by a verified
+    // session they get the same concealed not_found, after their dev.mode.refused record (actor the principal)
+    if let Some(action) = development_action(&rq.method, path) {
+        refuse_development(host, &session, action).await;
+        return concealed();
+    }
     let Some((row, params)) = route::resolve(&rq.method, path) else {
         return concealed();
     };
@@ -523,6 +531,35 @@ async fn route<S: AsyncRead + Unpin>(
         // exist only on agent.mgmt.local (SEAM-17 §3.1), are not routes of this listener
         _ => concealed(),
     }
+}
+
+/// The SEAM-17 audit_code of `method path` when it is a development route of `agent.admin.local` (5 enable, 6 disable).
+fn development_action(method: &str, path: &str) -> Option<u32> {
+    use super::admin::{DISABLE_PATH, ENABLE_PATH};
+    use crate::devmode::audit::{ACTION_DISABLE, ACTION_ENABLE};
+    match (method, path) {
+        ("POST", ENABLE_PATH) => Some(ACTION_ENABLE),
+        ("POST", DISABLE_PATH) => Some(ACTION_DISABLE),
+        _ => None,
+    }
+}
+
+/// Writes the `dev.mode.refused` record of `session` asking for development route `action` on this listener, before
+/// the answer. A host without the state machine has no mode to stamp and writes nothing (logged); a record that is
+/// not written is logged by [`crate::devmode::DevMode::refuse_session`]. Neither changes the answer.
+async fn refuse_development(host: &Arc<ClaimHost>, session: &VerifiedSession, action: u32) {
+    let Some(dev) = host.devmode.clone() else {
+        tracing::warn!(
+            f.action = action,
+            "agent.mgmt: a development route was refused without a development state machine; no record"
+        );
+        return;
+    };
+    let (principal, sid) = (
+        *session.principal_id.as_bytes(),
+        *session.session_id.as_bytes(),
+    );
+    let _ = tokio::task::spawn_blocking(move || dev.refuse_session(principal, sid, action)).await;
 }
 
 /// This host's discovery facts (S1.6 task 4, S4-R2..R4): the zero-plugin host installs no provider role, so every
