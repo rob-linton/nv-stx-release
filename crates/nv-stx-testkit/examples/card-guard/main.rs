@@ -2748,12 +2748,28 @@ mod tests {
         // A drive that already reports reliability degraded at the baseline is not run on.
         let fx = Fx::new("cw-baseline", ASIC_BELOW_CUT);
         let mut env = fx.env();
-        env.nvme_loop = cw_series(&fx, "smart-cw-base", 0b100, None);
         // The kernel-log reader records its PID: an early abort must still end it (no `journalctl -f` left behind).
         let pid_file = fx.dir.join("klog.pid");
         env.journalctl = fx.script(
             "klog-pid",
             &format!("echo $$ > '{}'; exec sleep 600", pid_file.display()),
+        );
+        // Harness order (train run-auto-1109T0641, #1478: "kernel-log reader  outlived the guard", an empty PID): the
+        // guard spawns the reader, then the smart-log loop, and kills the reader on the baseline abort, which under load
+        // could land after the shell created the PID file and before it wrote `$$`. The stand-in drive therefore
+        // reports its baseline only once the reader has recorded its PID, so the check below always has one to test.
+        let series = cw_series(&fx, "smart-cw-base", 0b100, None);
+        env.nvme_loop = fx.script(
+            "smart-cw-base-after-pid",
+            &format!(
+                "n=0; while [ ! -s '{}' ] && [ $n -lt 200 ]; do sleep 0.01; n=$((n+1)); done; exec {}",
+                pid_file.display(),
+                series
+                    .iter()
+                    .map(|a| format!("'{a}'"))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            ),
         );
         let mut d = fx.def(&["sleep", "20"], 30);
         d.on_throttle = OnThrottle::Label;
