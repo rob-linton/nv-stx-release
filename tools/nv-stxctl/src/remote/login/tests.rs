@@ -79,6 +79,8 @@ enum Answer {
     Reply(u16, String),
     /// The request is read, then the connection closes with no response.
     Lost,
+    /// As `Reply`, after running the hook (the request is read; the answer not yet sent).
+    ReplyAfter(u16, String, Box<dyn FnOnce() + Send>),
 }
 
 /// Serves one connection per answer, in order; each request's head and body are sent on the channel.
@@ -110,6 +112,13 @@ fn serve(cfg: Arc<ServerConfig>, answers: Vec<Answer>) -> (u16, Receiver<(String
             let mut body = vec![0u8; len];
             tls.read_exact(&mut body).unwrap();
             let _ = tx.send((head, body));
+            let answer = match answer {
+                Answer::ReplyAfter(status, body, hook) => {
+                    hook();
+                    Answer::Reply(status, body)
+                }
+                a => a,
+            };
             if let Answer::Reply(status, body) = answer {
                 let kind = if status < 300 {
                     "application/json"
@@ -771,6 +780,62 @@ fn logout_removes_a_refused_token_file_without_sending() {
         format!("{ACCESS}\n").as_bytes(),
         "its target is untouched"
     );
+    let _ = std::fs::remove_dir_all(d);
+}
+
+/// XO follow-up on #1500 (review L3): the token directory turns group-writable between the login request and its 201,
+/// so the re-check before the write refuses it. The CLI then ends that session with a DELETE carrying the new token:
+/// a 204 says it ended, a 500 says it stays live. Both exit 1, and neither leaves a token file.
+#[test]
+fn an_unwritable_token_after_a_201_ends_the_session() {
+    let d = tmp("orphan");
+    let (cfg, ca) = card(&d);
+    let pw = password_file(&d);
+    let tok = token_of(&d);
+    let dir = tok.parent().unwrap().to_path_buf();
+    for (delete, says) in [
+        (
+            Answer::Reply(204, String::new()),
+            "the session was ended again",
+        ),
+        (
+            Answer::Reply(500, INTERNAL.to_owned()),
+            "stays live until it expires",
+        ),
+    ] {
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, Permissions::from_mode(0o700)).unwrap();
+        let loosen = dir.clone();
+        let (port, rx) = serve(
+            Arc::clone(&cfg),
+            vec![
+                Answer::ReplyAfter(
+                    201,
+                    login_ok(ACCESS),
+                    Box::new(move || {
+                        std::fs::set_permissions(&loosen, Permissions::from_mode(0o770)).unwrap();
+                    }),
+                ),
+                delete,
+            ],
+        );
+        profile(&d, port, &ca);
+        let (code, out, err) = cli(&strs(&login_argv(&pw)), &d, &process_owns);
+        assert_eq!(code, EXIT_INTERNAL, "{err}");
+        assert!(err.contains(says), "{err}");
+        no_token(&out, &err);
+        assert!(!tok.exists(), "no token written");
+        assert!(entries(&dir).is_empty(), "no temporary file left");
+        let (login, _) = next(&rx);
+        assert!(login.starts_with("POST "), "{login}");
+        let (head, _) = next(&rx);
+        assert!(
+            head.starts_with("DELETE /v1/auth/sessions/current HTTP/1.1\r\n")
+                && head.contains(&format!("\r\nAuthorization: Bearer {ACCESS}\r\n")),
+            "{head}"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
     let _ = std::fs::remove_dir_all(d);
 }
 
