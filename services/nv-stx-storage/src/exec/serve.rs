@@ -244,22 +244,22 @@ fn get_window(plan: Option<&px::TransportPlan>, io: &dyn StreamIo) -> usize {
     )
 }
 
-/// (D36) Whether a GET's inline window is rounded down to a power of two ([`inline_window`]):
-/// `NVSTX_GET_POW2_WINDOW=1`, read once per process. Off by default until the 1 GiB A/B shows a gain.
+/// (D36) Whether a GET's inline window is rounded down to a power of two ([`inline_window`]): on by default (XO GO,
+/// 9 November 2026, after the x86 A/B); `NVSTX_GET_POW2_WINDOW=0`, read once per process, turns it off.
 fn pow2_window() -> bool {
     static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-        std::env::var_os("NVSTX_GET_POW2_WINDOW").is_some_and(|v| v == "1")
+        std::env::var_os("NVSTX_GET_POW2_WINDOW").is_none_or(|v| v != "0")
     });
     *ON
 }
 
 /// The inline window of a GET: the plan's `window_size` (else [`WINDOW_BYTES`]) at most the session's window cap
-/// (`cap`), never 0, and with `pow2` rounded down to a power of two. A record read is a power-of-two lease and every `check_block_size` is a
-/// power of two (SEAM-04 §3.22, 4 KiB..=1 MiB), so a power-of-two window at least the check block starts and ends each
-/// piece of a lease on its check blocks, and the piece's CRC-32C is derived from the record's table CRCs
-/// (`wire_crc32c`) with no second pass over the bytes. The cap is min(agreed body bound, packet cap) − 64, never a
-/// power of two (425 864 B on a stock host's 212 992 `wmem_max`), so a relay GET outside the band, served inline at its
-/// 1 MiB plan, took that second pass on every piece.
+/// (`cap`), never 0, and with `pow2` rounded down to a power of two. A record read is a power-of-two lease and every
+/// `check_block_size` is a power of two (SEAM-04 §3.22, 4 KiB..=1 MiB), so a power-of-two window at least the check
+/// block starts and ends each piece of a lease on its check blocks, and the piece's CRC-32C is derived from the
+/// record's table CRCs (`wire_crc32c`) with no second pass over the bytes. The cap is min(agreed body bound, packet
+/// cap) − 64 (425 864 B on a stock host's 212 992 `wmem_max`), so a relay GET outside the band, served inline at its
+/// 1 MiB plan, took that second pass on every piece, and each window waited on more than one packet.
 fn inline_window(plan: Option<usize>, cap: usize, pow2: bool) -> usize {
     let w = plan.unwrap_or(WINDOW_BYTES).min(cap).max(1);
     if pow2 {
@@ -2979,20 +2979,39 @@ mod tests {
     }
 
     /// Stage 1: a GET's window is the plan's `window_size` where the stream can carry it, else the stream's cap; a
-    /// plan-less dispatch and the test doubles keep the 64 KiB frame's window; never 0.
+    /// plan-less dispatch and the test doubles take the 64 KiB frame's window; never 0. `get_window` applies the
+    /// process's power-of-two switch (on unless `NVSTX_GET_POW2_WINDOW=0`) to exactly that rule.
     #[test]
     fn a_get_window_follows_the_plan_up_to_the_streams_cap() {
         let plan = |window_size: u32| px::TransportPlan {
             window_size,
             ..Default::default()
         };
-        let w = |p: Option<&px::TransportPlan>, cap: usize| get_window(p, &Capped(cap));
-        assert_eq!(w(Some(&plan(262_144)), 425_000), 262_144);
-        assert_eq!(w(Some(&plan(262_144)), 212_000), 212_000);
-        assert_eq!(w(Some(&plan(65_536)), 425_000), 65_536);
-        assert_eq!(w(None, 425_000), WINDOW_BYTES);
-        assert_eq!(w(Some(&plan(262_144)), 0), 1);
-        assert_eq!(get_window(Some(&plan(262_144)), &Slices(0)), WINDOW_BYTES);
+        let off = |p: Option<&px::TransportPlan>, cap: usize| {
+            inline_window(p.map(|p| p.window_size as usize), cap, false)
+        };
+        assert_eq!(off(Some(&plan(262_144)), 425_000), 262_144);
+        assert_eq!(off(Some(&plan(262_144)), 212_000), 212_000);
+        assert_eq!(off(Some(&plan(65_536)), 425_000), 65_536);
+        assert_eq!(off(None, 425_000), WINDOW_BYTES);
+        assert_eq!(off(Some(&plan(262_144)), 0), 1);
+        for (p, cap) in [
+            (Some(plan(262_144)), 425_000),
+            (Some(plan(262_144)), 212_000),
+            (None, 425_000),
+            (Some(plan(262_144)), 0),
+        ] {
+            assert_eq!(
+                get_window(p.as_ref(), &Capped(cap)),
+                inline_window(
+                    p.as_ref().map(|p| p.window_size as usize),
+                    cap,
+                    pow2_window()
+                )
+            );
+        }
+        let slices = if pow2_window() { 32_768 } else { WINDOW_BYTES };
+        assert_eq!(get_window(Some(&plan(262_144)), &Slices(0)), slices);
     }
 
     /// A session whose keepalive serves for its whole slice, as `ConnStream`'s does, and counts its calls.
