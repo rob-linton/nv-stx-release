@@ -4,7 +4,8 @@
 //! to the card, no channel op, receipt or signature (M1).
 //!
 //! - `GET` answers the view. A device that never had a PUT answers revision 0, etag `"r0"` and empty items; a record
-//!   from an earlier binding generation answers empty items at its own revision (R4).
+//!   from an earlier binding generation answers empty items at its revision plus the generations since
+//!   ([`effective_revision`]), so a rebind always moves the etag.
 //! - `PUT` replaces the whole document under `If-Match: "r<revision>"` (the first PUT uses `"r0"`): missing is 428
 //!   `ERR_PRECONDITION_REQUIRED`, any other value 412 `ERR_REVISION_CONFLICT`, with nothing written. It needs an
 //!   unrestricted session not under `must_change` ([`super::grants::admit`]). A device whose credential is revoked or
@@ -134,10 +135,21 @@ fn etag(revision: u64) -> String {
     format!("\"r{revision}\"")
 }
 
+/// The revision `node_id`'s desired state has at binding generation `binding_generation`: the record's own when it
+/// was written for that generation, else the record's plus the number of generations the binding moved since (#1434
+/// review MED). Binding generations only grow, so the revision only grows, and a rebind always moves the etag: a PUT
+/// prepared against the old binding's items is 412, never written onto the new binding. 0 when there is no record.
+fn effective_revision(binding_generation: u64, s: Option<&DesiredState>) -> u64 {
+    s.map_or(0, |s| {
+        s.revision
+            .saturating_add(binding_generation.saturating_sub(s.binding_generation))
+    })
+}
+
 /// The view of `node_id` at binding generation `binding_generation`: the record's items if it was written for that
-/// generation, else empty items at the record's revision (0 when there is none).
+/// generation, else empty items; at `effective_revision` either way.
 fn view(node_id: &str, binding_generation: u64, s: Option<&DesiredState>) -> DesiredView {
-    let revision = s.map_or(0, |s| s.revision);
+    let revision = effective_revision(binding_generation, s);
     let current = s.filter(|s| s.binding_generation == binding_generation);
     DesiredView {
         node_id: node_id.to_owned(),
@@ -213,7 +225,7 @@ pub(crate) async fn put(
                 let Some(d) = e.device(&node_id) else {
                     return Err(err::ERR_CONCEALED_NOT_FOUND);
                 };
-                let current = e.desired_state(&node_id).map_or(0, |s| s.revision);
+                let current = effective_revision(d.binding_generation, e.desired_state(&node_id));
                 if if_match != etag(current) {
                     return Err(err::ERR_REVISION_CONFLICT);
                 }

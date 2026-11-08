@@ -360,25 +360,52 @@ fn desired_state_is_admin_only_revisioned_validated_and_durable() {
         );
         assert_eq!(AUDIT_DESIRED_STATE_CHANGED_ACTION, 35);
 
-        // GENERATION: a new binding reads as empty items at the old revision; the next PUT continues from it
-        let mut rebound = device(&a, &["observe"]);
-        rebound.binding_generation = 2;
-        let seeded: Result<(), TxnError<()>> =
-            console.store().transact(|_| Ok((vec![Rec::Device(rebound.clone())], ())));
-        assert!(seeded.is_ok());
+        // GENERATION (#1434 review MED): a new binding reads as empty items, and the rebind moves the revision one
+        // step per generation (r2 at generation 1 is r3 at generation 2), so the etag a client read before the rebind
+        // is stale
+        let rebind = |g: u64| {
+            let mut rebound = device(&a, &["observe"]);
+            rebound.binding_generation = g;
+            let seeded: Result<(), TxnError<()>> =
+                console.store().transact(|_| Ok((vec![Rec::Device(rebound.clone())], ())));
+            assert!(seeded.is_ok());
+        };
+        rebind(2);
         let (st, body) = ask(req("GET", &path(&a), &admin, None, None)).await.unwrap();
-        assert_eq!((st, val(&body)["revision"].clone()), (200, serde_json::json!(2)), "{body}");
+        assert_eq!(
+            (st, val(&body)["revision"].clone(), val(&body)["etag"].clone()),
+            (200, serde_json::json!(3), serde_json::json!("\"r3\"")),
+            "{body}"
+        );
         assert_eq!(items(&val(&body)), empty_items(), "{body}");
+        // DENY: the PUT prepared under the old binding (its etag "r2") is 412 and writes nothing
+        let before = journal().len();
         let (st, body) = ask(req("PUT", &path(&a), &admin, Some("\"r2\""), Some(&full())))
             .await
             .unwrap();
-        assert_eq!((st, val(&body)["revision"].clone()), (200, serde_json::json!(3)), "{body}");
+        assert_eq!((st, code(&body).as_str()), (412, "ERR_REVISION_CONFLICT"), "{body}");
+        assert_eq!(journal().len(), before, "a stale PUT across a rebind wrote");
+        // ALLOW: a fresh GET's etag "r3" is accepted, and the PUT continues from it
+        let (st, body) = ask(req("PUT", &path(&a), &admin, Some("\"r3\""), Some(&full())))
+            .await
+            .unwrap();
+        assert_eq!((st, val(&body)["revision"].clone()), (200, serde_json::json!(4)), "{body}");
         assert_eq!(items(&val(&body)), full_items(), "{body}");
+        assert_eq!(audits().len(), 3);
+        // a jump of three generations moves it three steps: r4 at generation 2 is r7 at generation 5, and "r4" is stale
+        rebind(5);
+        let (st, body) = ask(req("GET", &path(&a), &admin, None, None)).await.unwrap();
+        assert_eq!((st, val(&body)["revision"].clone()), (200, serde_json::json!(7)), "{body}");
+        assert_eq!(items(&val(&body)), empty_items(), "{body}");
+        let (st, body) = ask(req("PUT", &path(&a), &admin, Some("\"r4\""), Some(&full())))
+            .await
+            .unwrap();
+        assert_eq!((st, code(&body).as_str()), (412, "ERR_REVISION_CONFLICT"), "{body}");
         assert_eq!(audits().len(), 3);
         drop(console);
         server.abort();
     });
-    // DURABILITY: the reopened store has the document at r3 for binding generation 2
+    // DURABILITY: the reopened store has the document at r4 for binding generation 2 (the jump to 5 wrote nothing)
     let s = ConsoleStore::open(&d).unwrap();
     let kept = s.read(|e| e.desired_state(&a).cloned()).unwrap().unwrap();
     assert_eq!(
@@ -388,7 +415,7 @@ fn desired_state_is_admin_only_revisioned_validated_and_durable() {
             kept.staged.clone(),
             kept.installations.len()
         ),
-        (3, 2, vec![digest('2'), digest('3')], 2)
+        (4, 2, vec![digest('2'), digest('3')], 2)
     );
     let _ = std::fs::remove_dir_all(&d);
 }
