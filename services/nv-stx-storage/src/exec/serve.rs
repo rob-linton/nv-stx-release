@@ -181,6 +181,50 @@ fn relay_window(
     }
 }
 
+/// (R-E) Whether each read-into-slot GET logs its probe line (read wait, grant wait, peak reads in flight) at INFO:
+/// `NVSTX_GET_PROBE=1`, read once per process. Off, nothing is logged per GET (D36: no per-GET INFO).
+fn get_probe() -> bool {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("NVSTX_GET_PROBE").is_some_and(|v| v == "1"));
+    *ON
+}
+
+/// (R-E read-into-slot) Takes one relay event of a slot-mode GET: every entry of a `WindowGrant` names the next window
+/// in order and a slot of the session's pool; its slot goes to the GET, and its reference is kept for that window's
+/// post. Storage writes a slot only through a lease of a slot granted here (SEAM-09 INV-TR-05).
+///
+/// # Errors
+/// The rule broken: the event's shape, another event, a grant out of window order, a malformed reference, a slot the
+/// pool does not have.
+fn take_grants(
+    ev: px::StreamEvent,
+    slot_size: u32,
+    slots: usize,
+    next_grant: &mut u32,
+    refs: &mut std::collections::VecDeque<Vec<u8>>,
+    get: &mut nv_stx_object_io::pipeline::get::GetSession,
+) -> Result<(), &'static str> {
+    nv_stx_rpc::exec::validate_relay_event(&ev, slot_size)
+        .map_err(|_| "a relay event outside its shape")?;
+    let Some(px::stream_event::Event::WindowGrant(g)) = ev.event else {
+        return Err("an event other than a WindowGrant on a LocalRelay GET");
+    };
+    for e in g.grants {
+        if e.window_seq != *next_grant {
+            return Err("a grant out of window order");
+        }
+        let r = nv_stx_transport::local_ipc::relay::LocalSlotRef::decode(&e.remote_window)
+            .ok_or("a slot reference")?;
+        if usize::try_from(r.slot).map_or(true, |s| s >= slots) {
+            return Err("a slot outside the pool");
+        }
+        get.grant_slot(r.slot);
+        refs.push_back(e.remote_window);
+        *next_grant = next_grant.wrapping_add(1);
+    }
+    Ok(())
+}
+
 fn get_window(plan: Option<&px::TransportPlan>, io: &dyn StreamIo) -> usize {
     plan.and_then(|p| usize::try_from(p.window_size).ok())
         .unwrap_or(WINDOW_BYTES)
@@ -1178,7 +1222,135 @@ impl SessionExec {
         let mut sent: u64 = 0;
         // operator q44 R-E: the slots the lb granted this stream and storage has not yet written, in window order
         let mut grants = std::collections::VecDeque::new();
-        loop {
+        // R-E read-into-slot (XO, 8 November 2026; SEAM-09 :345 ownership handoff): a relayed whole-object GET whose every
+        // read fits one slot of the session's pool is read straight into the slots the lb grants, verified there, and
+        // handed off; any other relayed GET copies its verified leases into the slots as before
+        let slot_mode = relay && whole && io.relay_slots().is_some_and(|p| get.bind_slots(p));
+        if slot_mode {
+            let probe = get_probe();
+            let started = std::time::Instant::now();
+            let (mut read_wait, mut grant_wait, mut peak) =
+                (std::time::Duration::ZERO, std::time::Duration::ZERO, 0usize);
+            let slot_size = io
+                .relay()
+                .and_then(|p| u32::try_from(p.slot_size()).ok())
+                .unwrap_or(0);
+            let slots = io.relay().map_or(0, |p| p.slots());
+            // the slot references granted, in window order, and the next window a grant must name
+            let mut refs: std::collections::VecDeque<Vec<u8>> = std::collections::VecDeque::new();
+            let mut next_grant: u32 = 0;
+            loop {
+                // every grant that has arrived, without waiting
+                loop {
+                    match io.try_recv_event() {
+                        Ok(Some(ev)) => {
+                            if let Err(r) = take_grants(
+                                ev,
+                                slot_size,
+                                slots,
+                                &mut next_grant,
+                                &mut refs,
+                                &mut get,
+                            ) {
+                                tracing::warn!(
+                                    rule = r,
+                                    seq,
+                                    "exec: a LocalRelay GET grant refused"
+                                );
+                                return code(
+                                    RpcStatus::ProtocolViolation,
+                                    err::ERR_MALFORMED_MESSAGE,
+                                );
+                            }
+                        }
+                        Ok(None) => break,
+                        Err(_) => return code(RpcStatus::Failed, err::ERR_TRANSPORT_LOST),
+                    }
+                }
+                // nothing can be read until the lb grants another slot: wait for its grant
+                if get.starved() {
+                    let waited = std::time::Instant::now();
+                    let ev = match io.recv_event() {
+                        Ok(ev) => ev,
+                        Err(_) => return code(RpcStatus::Failed, err::ERR_TRANSPORT_LOST),
+                    };
+                    grant_wait += waited.elapsed();
+                    if let Err(r) =
+                        take_grants(ev, slot_size, slots, &mut next_grant, &mut refs, &mut get)
+                    {
+                        tracing::warn!(rule = r, seq, "exec: a LocalRelay GET grant refused");
+                        return code(RpcStatus::ProtocolViolation, err::ERR_MALFORMED_MESSAGE);
+                    }
+                    continue;
+                }
+                peak = peak.max(get.in_flight());
+                let t = super::spans::Timer::start();
+                let reading = std::time::Instant::now();
+                let next = rt.block_on(get.next());
+                read_wait += reading.elapsed();
+                if let Some(r) = &next {
+                    t.end("cp014.read", r.is_ok());
+                }
+                let lease = match next {
+                    None => break,
+                    Some(Ok(l)) => l,
+                    Some(Err(e)) => return failure(RpcStatus::Failed, &e.into_error()),
+                };
+                // a whole-object window is a whole record or a whole-record piece: its bytes start at the slot's start
+                let view_len = lease.view().len();
+                let (Ok(len), Some(slot_ref)) = (u32::try_from(view_len), refs.pop_front()) else {
+                    return code(RpcStatus::Failed, err::ERR_INTERNAL);
+                };
+                if lease.buf().offset() != 0 || len == 0 || len > slot_size {
+                    tracing::warn!(
+                        offset = lease.buf().offset(),
+                        len,
+                        "exec: a read-into-slot window does not start its slot"
+                    );
+                    return code(RpcStatus::Failed, err::ERR_INTERNAL);
+                }
+                // S6.9 / q44 R-D: the window's CRC-32C from the table CRCs its bytes were just verified against in the slot,
+                // or the hardware CRC of those verified bytes; checked before the post, never by the lb on this hop
+                let crc32c = get
+                    .wire_crc32c(0, view_len)
+                    .unwrap_or_else(|| nv_stx_format::crc32c::crc32c(lease.view()));
+                // SEAM-09 :345 ownership handoff (XO ruling 8 Nov): the verified slot becomes the lb's before it is
+                // posted; storage holds no lease of it and cannot write it until the lb grants it again
+                let index = lease.hand_off();
+                if nv_stx_transport::local_ipc::relay::LocalSlotRef::decode(&slot_ref)
+                    .is_none_or(|r| r.slot != index)
+                {
+                    return code(RpcStatus::Failed, err::ERR_INTERNAL);
+                }
+                let posted = px::StreamEvent {
+                    event: Some(px::stream_event::Event::WindowPosted(px::WindowPosted {
+                        seq,
+                        logical_offset: offset,
+                        len,
+                        window: slot_ref,
+                        crc32c,
+                    })),
+                };
+                if !io.send_event(posted) {
+                    return code(RpcStatus::Failed, err::ERR_TRANSPORT_LOST);
+                }
+                seq = seq.wrapping_add(1);
+                offset = offset.saturating_add(u64::from(len));
+                sent = sent.saturating_add(u64::from(len));
+            }
+            if probe {
+                tracing::info!(
+                    bytes = sent,
+                    windows = seq,
+                    total_us = started.elapsed().as_micros() as u64,
+                    read_wait_us = read_wait.as_micros() as u64,
+                    grant_wait_us = grant_wait.as_micros() as u64,
+                    in_flight_peak = peak,
+                    "exec: read-into-slot GET (probe)"
+                );
+            }
+        }
+        while !slot_mode {
             let t = super::spans::Timer::start();
             let next = rt.block_on(get.next());
             if let Some(r) = &next {

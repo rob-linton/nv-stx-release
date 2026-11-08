@@ -1033,7 +1033,9 @@ struct Conn {
     send_cap: usize,
     /// (operator q44 R-E) The session's bound GET relay pool, once `BindRelayPool` was accepted.
     #[cfg_attr(not(feature = "bed-config-source"), allow(dead_code))]
-    relay: Option<nv_stx_transport::local_ipc::relay::RelayPool>,
+    relay: Option<std::sync::Arc<nv_stx_transport::local_ipc::relay::RelayPool>>,
+    /// (R-E read-into-slot) The kernel pool over `relay`'s slots: the session's one slot ledger (SEAM-09 INV-TR-05).
+    relay_slots: Option<nv_stx_kernel::resources::buffers::HostPool>,
     /// (operator q44 R-E) Reads take a passed descriptor: set at Ready when bit 19 was negotiated, cleared at the bind.
     take_fd: bool,
     /// The descriptor the last packet carried, for the `BindRelayPool` it came with; dropped (closed) otherwise.
@@ -1400,6 +1402,7 @@ fn serve_connection(sock: SeqpacketSocket, ctx: &ProcessCtx, stop: &AtomicBool) 
         send_buf: std::cell::RefCell::new(Zeroizing::new(Vec::new())),
         send_cap,
         relay: None,
+        relay_slots: None,
         take_fd: false,
         passed_fd: None,
     };
@@ -2446,7 +2449,27 @@ impl crate::exec::route_put::StreamIo for ConnStream<'_> {
     }
 
     fn relay(&self) -> Option<&nv_stx_transport::local_ipc::relay::RelayPool> {
-        self.conn.relay.as_ref()
+        self.conn.relay.as_deref()
+    }
+
+    fn relay_slots(&self) -> Option<nv_stx_kernel::resources::buffers::HostPool> {
+        self.conn.relay_slots.clone()
+    }
+
+    fn try_recv_event(
+        &mut self,
+    ) -> Result<Option<nv_stx_rpc::proto::exec::StreamEvent>, crate::exec::route_put::StreamClosed>
+    {
+        use crate::exec::route_put::StreamClosed;
+        if let Some(ev) = self.pending.pop_front() {
+            return Ok(Some(ev));
+        }
+        // one frame if the socket has one now; a PING is answered by the machine and yields no event
+        match poll_in(self.conn.sock.as_fd(), 0) {
+            Ok(true) => self.pump(),
+            Ok(false) => Ok(None),
+            Err(_) => Err(StreamClosed),
+        }
     }
 }
 
@@ -2497,6 +2520,17 @@ impl Conn {
                     slot_size = p.slot_size(),
                     "exec: relay pool bound"
                 );
+                let p = std::sync::Arc::new(p);
+                // R-E read-into-slot: one kernel ledger over the session's slots; without it every relayed GET copies
+                match nv_stx_kernel::resources::buffers::HostPool::over_slots(
+                    p.slot_memory(),
+                    nv_stx_kernel::resources::buffers::Reuse::SameNamespace,
+                ) {
+                    Ok(slots) => self.relay_slots = Some(slots),
+                    Err(e) => {
+                        tracing::warn!(err = ?e, "exec: no slot ledger over the relay pool; relayed GETs copy")
+                    }
+                }
                 self.relay = Some(p);
                 proto::ResponseEnvelope {
                     status: RpcStatus::Ok.to_wire(),
@@ -3121,6 +3155,7 @@ mod tests {
             send_buf: std::cell::RefCell::new(Zeroizing::new(Vec::new())),
             send_cap: usize::MAX,
             relay: None,
+            relay_slots: None,
             take_fd: false,
             passed_fd: None,
         };
@@ -3360,6 +3395,7 @@ mod tests {
             send_buf: std::cell::RefCell::new(Zeroizing::new(Vec::new())),
             send_cap: usize::MAX,
             relay: None,
+            relay_slots: None,
             take_fd: false,
             passed_fd: None,
         };
@@ -3456,6 +3492,7 @@ mod tests {
             send_buf: std::cell::RefCell::new(Zeroizing::new(Vec::new())),
             send_cap: usize::MAX,
             relay: None,
+            relay_slots: None,
             take_fd: false,
             passed_fd: None,
         };
@@ -3572,6 +3609,7 @@ mod tests {
             send_buf: std::cell::RefCell::new(Zeroizing::new(Vec::new())),
             send_cap: usize::MAX,
             relay: None,
+            relay_slots: None,
             take_fd: false,
             passed_fd: None,
         };
@@ -3649,6 +3687,7 @@ mod tests {
             send_buf: std::cell::RefCell::new(Zeroizing::new(Vec::new())),
             send_cap: usize::MAX,
             relay: None,
+            relay_slots: None,
             take_fd: false,
             passed_fd: None,
         };
@@ -3769,6 +3808,7 @@ mod tests {
             send_buf: std::cell::RefCell::new(Zeroizing::new(Vec::new())),
             send_cap: usize::MAX,
             relay: None,
+            relay_slots: None,
             take_fd: false,
             passed_fd: None,
         };
@@ -3850,6 +3890,7 @@ mod tests {
             send_buf: std::cell::RefCell::new(Zeroizing::new(Vec::new())),
             send_cap: usize::MAX,
             relay: None,
+            relay_slots: None,
             take_fd: false,
             passed_fd: None,
         };
@@ -3891,6 +3932,7 @@ mod tests {
             send_buf: std::cell::RefCell::new(Zeroizing::new(Vec::new())),
             send_cap: usize::MAX,
             relay: None,
+            relay_slots: None,
             take_fd: false,
             passed_fd: None,
         };
@@ -4093,6 +4135,7 @@ mod tests {
             send_buf: std::cell::RefCell::new(Zeroizing::new(Vec::new())),
             send_cap: cap,
             relay: None,
+            relay_slots: None,
             take_fd: false,
             passed_fd: None,
         };
