@@ -1259,21 +1259,21 @@ mod tests {
             String::from_utf8_lossy(&err)
         );
         let reqs = server.join().unwrap();
-        let (h1, b1) = reqs[0].split_once("\r\n\r\n").unwrap();
+        let (head_ch, body_ch) = reqs[0].split_once("\r\n\r\n").unwrap();
         assert!(
-            h1.starts_with("POST /v1/recovery/challenges HTTP/1.1\r\n"),
-            "{h1}"
+            head_ch.starts_with("POST /v1/recovery/challenges HTTP/1.1\r\n"),
+            "{head_ch}"
         );
-        assert_eq!(b1, format!(r#"{{"key_id":"{kid}"}}"#));
-        let (h2, b2) = reqs[1].split_once("\r\n\r\n").unwrap();
+        assert_eq!(body_ch, format!(r#"{{"key_id":"{kid}"}}"#));
+        let (head_ss, body_ss) = reqs[1].split_once("\r\n\r\n").unwrap();
         assert!(
-            h2.starts_with("POST /v1/recovery/sessions HTTP/1.1\r\n"),
-            "{h2}"
+            head_ss.starts_with("POST /v1/recovery/sessions HTTP/1.1\r\n"),
+            "{head_ss}"
         );
-        for h in [h1, h2] {
+        for h in [head_ch, head_ss] {
             assert!(!h.to_ascii_lowercase().contains("authorization"), "{h}");
         }
-        let v: serde_json::Value = serde_json::from_str(b2).unwrap();
+        let v: serde_json::Value = serde_json::from_str(body_ss).unwrap();
         assert_eq!(v["key_id"], kid);
         assert_eq!(v["challenge"], b64url_encode(&nonce));
         let sig = rp::b64url_decode(v["signature"].as_str().unwrap()).unwrap();
