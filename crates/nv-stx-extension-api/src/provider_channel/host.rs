@@ -345,15 +345,27 @@ fn check_credentials(creds: &[(u32, u32)], truncated: bool, uid: u32) -> Result<
 /// stamped every message with its sender's real credentials (never pid 0 for a sender visible in this namespace).
 fn peek_credentials(
     stream: &UnixStream,
-    within: Duration,
+    until: Instant,
 ) -> Result<(Vec<(u32, u32)>, bool), ChannelError> {
     use rustix::net::{RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags};
+    let left = until.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        return Err(unavailable("no HELLO: timed out"));
+    }
     stream
-        .set_read_timeout(Some(within.max(Duration::from_millis(1))))
+        .set_read_timeout(Some(left))
         .map_err(|e| unavailable(format!("no HELLO: {e}")))?;
+    let mut byte = [0u8; 1];
+    // SEAM-16 INV-EXT-85: wait for the first byte with no ancillary buffer. At end of file the kernel still gives a
+    // SO_PASSCRED receiver a credentials message naming pid 0, which rustix would decode into a non-zero pid type
+    let (got, _) = rustix::net::recv(stream, &mut byte[..], RecvFlags::PEEK)
+        .map_err(|e| unavailable(format!("no HELLO: {e}")))?;
+    if got == 0 {
+        return Err(unavailable("the provider closed before HELLO"));
+    }
+    // a byte is queued, so the read below returns at once with that byte's own (sender-stamped) credentials
     let mut space = [std::mem::MaybeUninit::<u8>::uninit(); CRED_SPACE];
     let mut control = RecvAncillaryBuffer::new(&mut space);
-    let mut byte = [0u8; 1];
     let got = rustix::net::recvmsg(
         stream,
         &mut [io::IoSliceMut::new(&mut byte)],
@@ -404,10 +416,20 @@ fn read_frame_within(
     max_body: u32,
     within: Duration,
 ) -> Result<(frame::FrameHeader, Vec<u8>), ReadError> {
-    let mut r = DeadlineReader {
+    read_frame_until(
         stream,
-        until: Instant::now() + within.max(Duration::from_millis(1)),
-    };
+        max_body,
+        Instant::now() + within.max(Duration::from_millis(1)),
+    )
+}
+
+/// `read_frame` bounded by one absolute deadline for the whole frame.
+fn read_frame_until(
+    stream: &UnixStream,
+    max_body: u32,
+    until: Instant,
+) -> Result<(frame::FrameHeader, Vec<u8>), ReadError> {
+    let mut r = DeadlineReader { stream, until };
     read_frame(&mut r, max_body)
 }
 
@@ -533,6 +555,8 @@ impl HostSession {
         timeouts: Timeouts,
     ) -> Result<HostSession, ChannelError> {
         no_admitted_release(expect)?;
+        // one deadline for the whole HELLO, the credential peek included
+        let hello_until = Instant::now() + timeouts.hello.max(Duration::from_millis(1));
         let mut peer_pid = None;
         if let Some(uid) = expect.peer_uid {
             // without SO_PASSCRED from the start a message may carry no credentials, which the kernel reports as pid
@@ -544,7 +568,7 @@ impl HostSession {
                     "the stream was connected without SO_PASSCRED; the provider's account cannot be checked",
                 ));
             }
-            let (creds, truncated) = peek_credentials(&stream, timeouts.hello)?;
+            let (creds, truncated) = peek_credentials(&stream, hello_until)?;
             match check_credentials(&creds, truncated, uid) {
                 Ok(pid) => peer_pid = Some(pid),
                 Err(why) => {
@@ -558,7 +582,7 @@ impl HostSession {
             }
         }
         let (h, body) =
-            read_frame_within(&stream, frame::HELLO_MAX, timeouts.hello).map_err(|e| match e {
+            read_frame_until(&stream, frame::HELLO_MAX, hello_until).map_err(|e| match e {
                 ReadError::Eof => unavailable("the provider closed before HELLO"),
                 ReadError::Io(e) => unavailable(format!("no HELLO: {e}")),
                 ReadError::Frame(f) => unavailable(format!("bad HELLO frame: {f:?}")),
@@ -1092,5 +1116,71 @@ mod tests {
             provider.read(&mut b).unwrap_err().kind(),
             io::ErrorKind::ConnectionReset
         );
+    }
+
+    /// A listener at a fresh path, and an expectation naming this process's account.
+    fn dialled_bed(
+        tag: &str,
+    ) -> (
+        std::os::unix::net::UnixListener,
+        std::path::PathBuf,
+        ProviderExpectation,
+    ) {
+        let path =
+            std::env::temp_dir().join(format!("nvpv-host-{}-{tag}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let l = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        // the socket file belongs to this process's account
+        let uid = std::os::unix::fs::MetadataExt::uid(&std::fs::metadata(&path).unwrap());
+        let expect = ProviderExpectation {
+            admitted_digest: [7; 32],
+            families: Vec::new(),
+            peer_uid: Some(uid),
+        };
+        (l, path, expect)
+    }
+
+    #[test]
+    fn a_provider_closing_before_hello_is_refused_without_reading_credentials() {
+        // at end of file the kernel hands a SO_PASSCRED receiver a credentials message naming pid 0; the host must
+        // see end of file before it asks for ancillary data
+        let (l, path, expect) = dialled_bed("eof");
+        let dialled = HostSession::dial(&path).unwrap();
+        drop(l.accept().unwrap());
+        let e = HostSession::handshake_dialled(dialled, &expect, Timeouts::default()).unwrap_err();
+        assert!(
+            matches!(&e, ChannelError::Unavailable(d) if d.contains("closed before HELLO")),
+            "{e:?}"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn the_credential_peek_and_the_hello_share_one_deadline() {
+        // the provider's first byte arrives late in the HELLO deadline and nothing follows: the handshake ends at
+        // that deadline, not one full deadline after the byte
+        let (l, path, expect) = dialled_bed("deadline");
+        let dialled = HostSession::dial(&path).unwrap();
+        let (mut provider, _) = l.accept().unwrap();
+        let hold = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(250));
+            provider.write_all(b"N").unwrap();
+            std::thread::sleep(Duration::from_millis(600));
+            drop(provider);
+        });
+        let timeouts = Timeouts {
+            hello: Duration::from_millis(300),
+            shutdown: Duration::from_millis(300),
+        };
+        let start = Instant::now();
+        let e = HostSession::handshake_dialled(dialled, &expect, timeouts).unwrap_err();
+        let took = start.elapsed();
+        assert!(matches!(&e, ChannelError::Unavailable(_)), "{e:?}");
+        assert!(
+            took >= Duration::from_millis(250) && took < Duration::from_millis(500),
+            "the HELLO wait took {took:?}"
+        );
+        hold.join().unwrap();
+        let _ = std::fs::remove_file(&path);
     }
 }
