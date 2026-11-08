@@ -1177,8 +1177,9 @@ impl Session {
                                             target: now.as_ref().unwrap_or(&tt),
                                             mode,
                                             development_epoch: epoch,
+                                            devmode: self.devmode.as_deref(),
                                         };
-                                        dev::answer(op, req.request_id, &ctx)
+                                        dev::answer(op, &req, received, Instant::now(), &ctx)
                                     }
                                     Ok(ConsoleOp::Unimplemented) => refusal(req.request_id, err::ERR_UNSUPPORTED),
                                     // WP-D1-02 E1: §3.12 step 10, the node route as the binding's console delegate

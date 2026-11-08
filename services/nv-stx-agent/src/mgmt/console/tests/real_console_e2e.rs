@@ -1613,8 +1613,9 @@ fn a_pdk_session_reads_the_real_cards_dev_capabilities_over_the_channel() {
     assert_eq!(st, 200, "{body}; console log: {}", console.log());
     assert_eq!(
         json(&body),
+        // WP-D1-11: dev.faults.arm is listed on every build (without dev-failpoints it answers unsupported_feature)
         serde_json::json!({
-            "ops": ["dev.capabilities.get", "dev.state.snapshot"],
+            "ops": ["dev.capabilities.get", "dev.faults.arm", "dev.state.snapshot"],
             "debug": [],
             "faults": []
         })

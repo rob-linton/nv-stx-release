@@ -1566,6 +1566,10 @@ mod tests {
         let mut f = Findings::default();
         audit_release_failpoints("release", &[n("nv-stx-storage", &["failpoints-x"])], &mut f);
         assert!(f.has("nv-stx-storage/failpoints-x"));
+        // WP-D1-11: the agent's `dev-failpoints` (the SEAM-17 §3.18.6 name) is a fault-point feature too
+        let mut f = Findings::default();
+        audit_release_failpoints("release", &[n("nv-stx-agent", &["dev-failpoints"])], &mut f);
+        assert!(f.has("nv-stx-agent/dev-failpoints"), "{:?}", f.errors);
         let mut f = Findings::default();
         audit_release_failpoints("dev", &fp, &mut f);
         assert!(f.ok(), "{:?}", f.errors);
