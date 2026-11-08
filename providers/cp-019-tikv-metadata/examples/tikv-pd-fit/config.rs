@@ -32,6 +32,11 @@ pub(crate) struct FitConfig {
     /// OD-ID-16 qualification: `false` renders TiKV `status-addr = ""` (whether that disables the status server on
     /// the pinned build is what the run shows).
     pub(crate) tikv_status: bool,
+    /// TiKV `gc.enable-compaction-filter` (TiKV's default `true`: MVCC versions below the GC safe point are dropped
+    /// only when RocksDB compacts them). `false` renders the eager GC worker, which deletes them soon after PD's
+    /// safe point moves: the same end state, reached deterministically, for CT-MD-66's real-TiKV half (S24). Not
+    /// rendered while `true`, so a fit run's configuration is byte for byte as before.
+    pub(crate) gc_compaction_filter: bool,
 }
 
 /// `cert-allowed-cn = ["a", "b"]` (TOML strings; the CNs are run-generated and contain no quote or backslash).
@@ -63,6 +68,7 @@ impl FitConfig {
             tls: None,
             cert_allowed_cn: Vec::new(),
             tikv_status: true,
+            gc_compaction_filter: true,
         }
     }
 
@@ -162,6 +168,9 @@ impl FitConfig {
         let _ = writeln!(s, "\n[raft-engine]\nenable = true");
         let _ = writeln!(s, "memory-limit = \"{}\"", self.raft_engine_memory_limit);
         let _ = writeln!(s, "\n[log-backup]\nenable = false");
+        if !self.gc_compaction_filter {
+            let _ = writeln!(s, "\n[gc]\nenable-compaction-filter = false");
+        }
         if let Some(t) = &self.tls {
             let _ = writeln!(s, "\n[security]");
             let _ = writeln!(s, "ca-path = \"{}\"", t.ca);
