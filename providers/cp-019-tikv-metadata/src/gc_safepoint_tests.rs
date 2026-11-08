@@ -171,3 +171,33 @@ fn one_sweep_stays_within_the_transaction_bound() {
         .collect();
     assert_eq!(doomed, first);
 }
+
+/// The default config with `min_mvcc_history` lowered or raised to `secs` (a mutated public field).
+fn history(secs: u64) -> GcConfig {
+    GcConfig {
+        min_mvcc_history: Duration::from_secs(secs),
+        ..GcConfig::default()
+    }
+}
+
+#[test]
+fn a_history_inside_the_snapshot_hold_bound_is_refused() {
+    assert_eq!(MAX_SNAPSHOT_HOLD, Duration::from_secs(300));
+    // DENY (OD-MD-35): at or below the 300 s hold bound the broker lease refuses its config and no advance runs
+    for secs in [299, 300] {
+        assert!(history(secs).check().is_err(), "{secs} s accepted");
+        assert_eq!(
+            BrokerLease::new(history(secs)).err().map(|e| e.code()),
+            Some(err::ERR_INTERNAL),
+            "{secs} s"
+        );
+    }
+    // ALLOW: just above the bound, the 600 s default, and a test config
+    for secs in [301, 600] {
+        assert!(history(secs).check().is_ok(), "{secs} s refused");
+        assert!(BrokerLease::new(history(secs)).is_ok(), "{secs} s");
+    }
+    assert!(BrokerLease::new(GcConfig::default()).is_ok());
+    let short = GcConfig::for_test(Duration::from_secs(2), Duration::from_secs(6));
+    assert!(short.check().is_ok());
+}
