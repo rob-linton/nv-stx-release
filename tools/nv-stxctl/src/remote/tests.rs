@@ -1711,6 +1711,43 @@ fn trust_update_retry_three_lost_answers_exit_12() {
     assert!(t.out.is_empty());
 }
 
+/// SEAM-20 INV-ERR-14 (XO HIGH on #1493): attempt 1 is read in full and its answer lost, so it may have been applied;
+/// the double then closes its listener, so attempts 2 and 3 fail before any verified handshake (nothing of theirs is
+/// sent). The run exits 12 (outcome unknown), never 13 ("nothing done"), and says why.
+#[test]
+fn trust_update_retry_lost_then_unsent_attempts_exit_12() {
+    let t = run_trust_seq(None, true, vec![None], "retrylostunsent");
+    assert_eq!(
+        t.requests.len(),
+        1,
+        "only attempt 1 reached the node: {}",
+        t.err
+    );
+    assert_eq!(attempt_lines(&t.err).len(), 2, "{}", t.err);
+    assert_eq!(t.code, 12, "{}", t.err);
+    assert!(t.err.contains("may have been applied"), "{}", t.err);
+    assert_eq!(key_lines(&t.err).len(), 1, "{}", t.err);
+    assert!(t.out.is_empty());
+}
+
+/// SEAM-20 INV-ERR-14: a lost answer, then two retryable 503 refusals: the refusals do not settle the first attempt,
+/// so the run exits 12 rather than the 503's 11. A definitive refusal after a lost answer keeps its own exit (the
+/// node answered that key), as `trust_update_retry_never_replays_a_409` shows for a first attempt.
+#[test]
+fn trust_update_retry_lost_then_backoff_refusals_exit_12() {
+    let t = run_trust_seq(
+        None,
+        true,
+        vec![None, Some((503, busy(None))), Some((503, busy(None)))],
+        "retrylost503",
+    );
+    assert_eq!(t.requests.len(), 3, "{}", t.err);
+    assert_eq!(t.code, 12, "{}", t.err);
+    assert!(t.err.contains("may have been applied"), "{}", t.err);
+    // without the earlier loss the same refusals exit by the problem (11), as before
+    assert_eq!(problem_exit(busy(None).as_bytes()), 11);
+}
+
 /// `node ownership list [--node <node_id>]` parses, `--node` belongs to it only, and the table renders the view v1.
 #[test]
 fn the_ownership_verb_parses_and_renders_its_table() {

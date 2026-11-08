@@ -1466,6 +1466,9 @@ fn trust_update_retrying(
 ) -> u8 {
     let profile = idem::CLI_MUTATION;
     let mut attempts = 1u32;
+    // SEAM-20 INV-ERR-14: once any attempt's request may have reached the node unanswered, the run's outcome is
+    // unknown until an answer settles it, whatever the later attempts did (a failed handshake is not "nothing done")
+    let mut lost_earlier = false;
     loop {
         let outcome = exchange(r, pin, &[head.as_bytes(), payload]);
         let again = idem::retry_reason(&outcome);
@@ -1480,10 +1483,15 @@ fn trust_update_retrying(
                 delay.as_millis(),
                 again.why
             );
+            if matches!(&outcome, Err(f) if f.sent) {
+                lost_earlier = true;
+            }
             retry_sleep(delay);
             attempts = attempts.saturating_add(1);
             continue;
         }
+        let unknown =
+            exit_code(ErrorKind::OutcomeUnknown, Effect::Unknown).unwrap_or(EXIT_INTERNAL);
         let mut line = replay_line(key, if_match);
         if exhausted {
             line.push_str(&format!(" after {attempts} attempts"));
@@ -1497,14 +1505,31 @@ fn trust_update_retrying(
                 } else {
                     let _ = writeln!(err, "HTTP {status}");
                     let _ = writeln!(err, "{line}");
-                    problem_exit(&body)
+                    // a retryable refusal on the last attempt does not settle an earlier lost answer
+                    if lost_earlier && exhausted {
+                        let _ = writeln!(
+                            err,
+                            "nv-stxctl: an earlier attempt's answer was lost; it may have been applied (outcome unknown)"
+                        );
+                        unknown
+                    } else {
+                        problem_exit(&body)
+                    }
                 }
             }
             Err(f) => {
                 report_failure(r, &f, err);
                 // SEAM-20 INV-ERR-14: a lost answer to a mutation is never success, and names the key that replays it
                 let _ = writeln!(err, "{line}");
-                transport_exit(&f, true)
+                if lost_earlier {
+                    let _ = writeln!(
+                        err,
+                        "nv-stxctl: an earlier attempt's answer was lost; it may have been applied (outcome unknown)"
+                    );
+                    unknown
+                } else {
+                    transport_exit(&f, true)
+                }
             }
         };
     }
