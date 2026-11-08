@@ -91,11 +91,11 @@ fn ct_dep_43_r3_is_bound_by_its_own_digest_with_the_dmi_part_number() {
 }
 
 /// `bom-digest.py --check` on the committed r4 record (the independent oracle; run 8 November 2026, `bom_digest ok
-/// e2ff7d9a…4969`).
-const R4_DIGEST: &str = "e2ff7d9ac9712565179b6fcb7c479a41576586932ac099974244200ba6b94969";
+/// e8bf6b7e…5eac`).
+const R4_DIGEST: &str = "e8bf6b7ea00c8a2ca337ba9cf247cfbcdf42703d92ebd060fa8221b699fd5eac";
 
-/// r4 (WP-M0-05 tasks 2 and 3) is r3 with `third_party` (the pins row) and `debugger` filled. Neither field is a
-/// preflight dimension, so r4 loads bound to its own digest with exactly r3's facts; the two never stand in for each
+/// r4 (WP-M0-05 tasks 2 and 3) is r3 with `third_party` (the pins row) and `debugger` filled and `toolchain` bound to
+/// the main commit the pins came from. None of these is a preflight dimension, so r4 loads bound to its own digest with exactly r3's facts; the two never stand in for each
 /// other (DENY: each loaded under the other's digest is a reference mismatch).
 #[test]
 fn ct_dep_43_r4_adds_pins_and_debugger_without_changing_the_preflight_facts() {
