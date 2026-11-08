@@ -92,6 +92,49 @@ pub mod op {
 
 /// What authentication and the credential binding established for one request: the namespace the credential and the
 /// endpoint both belong to, the principal, and the namespace's current profile, policy generation and epoch.
+///
+/// CT-DM-03 (SEAM-02 INV-DM-03, constructor half): no constructor takes a namespace from a header or host string.
+/// The type is readable:
+///
+/// ```
+/// use nv_stx_kernel::authority::AuthenticatedNamespaceAuthority;
+/// use nv_stx_types::scope::NamespaceScope;
+/// fn scope(a: &AuthenticatedNamespaceAuthority) -> NamespaceScope {
+///     *a.scope()
+/// }
+/// ```
+///
+/// but it is never parsed from text:
+///
+/// ```compile_fail
+/// // SEAM-02 INV-DM-03: a host or header value never becomes namespace authority
+/// let _: nv_stx_kernel::authority::AuthenticatedNamespaceAuthority = "ns_0123".parse().unwrap();
+/// ```
+///
+/// ```compile_fail
+/// // SEAM-02 INV-DM-03: no conversion from a string
+/// let _ = nv_stx_kernel::authority::AuthenticatedNamespaceAuthority::from("tenant.example.com");
+/// ```
+///
+/// ```compile_fail
+/// // SEAM-02 INV-DM-03: no conversion from a string
+/// use core::convert::TryFrom;
+/// let _ = nv_stx_kernel::authority::AuthenticatedNamespaceAuthority::try_from("ns_0123");
+/// ```
+///
+/// ```compile_fail
+/// // SEAM-02 INV-DM-03: private fields; no struct literal outside the kernel
+/// let _ = nv_stx_kernel::authority::AuthenticatedNamespaceAuthority {
+///     scope: unreachable!(),
+///     endpoint: unreachable!(),
+///     principal: unreachable!(),
+///     profile: unreachable!(),
+///     policy_generation: unreachable!(),
+///     storage_format: unreachable!(),
+///     namespace_epoch: unreachable!(),
+///     credential: unreachable!(),
+/// };
+/// ```
 #[derive(Clone, Debug)]
 pub struct AuthenticatedNamespaceAuthority {
     scope: NamespaceScope,
@@ -1131,6 +1174,40 @@ mod tests {
             mint_with(mismatched).unwrap_err(),
             DomainError::ScopeMismatch
         );
+    }
+
+    /// CT-DM-03 (SEAM-02 INV-DM-03, parent-chain half): IDs a request body names count only under the authority's own
+    /// parent chain. DENY: the authority's namespace ID under another tenant, as the target or as a bucket's owner, is
+    /// the concealed `ScopeMismatch`, so an ID that matches byte for byte never proves its chain. PRESERVE: the same
+    /// IDs under the authority's own tenant mint.
+    #[test]
+    fn ct_dm_03_ids_under_another_parent_chain_are_refused() {
+        let foreign_tenant = NamespaceScope {
+            tenant: TenantId::from_bytes([2; 16]).unwrap(),
+            namespace: NamespaceId::from_bytes([2; 16]).unwrap(),
+        };
+        let a = authority(2, 1);
+        // DENY: the target namespace ID is the authority's, its tenant is not.
+        let mut p = parts(2);
+        p.target_scope = foreign_tenant;
+        assert_eq!(
+            mint_request_context(&a, &local(), p).unwrap_err(),
+            DomainError::ScopeMismatch
+        );
+        // DENY: a bucket whose owner is the authority's namespace ID under another tenant.
+        let mut b = owned_bucket(2, 20);
+        b.scope.ns = foreign_tenant;
+        let mut p = parts(2);
+        p.bucket = Some(b);
+        assert_eq!(
+            mint_request_context(&a, &local(), p).unwrap_err(),
+            DomainError::ScopeMismatch
+        );
+        // PRESERVE: the same IDs under the authority's own tenant.
+        let mut p = parts(2);
+        p.bucket = Some(owned_bucket(2, 20));
+        let c = mint_request_context(&a, &local(), p).unwrap();
+        assert_eq!(c.scope(), a.scope());
     }
 
     /// MEDIUM 2 of the #360 review, SEAM-14 INV-AUZ-13. DENY: a principal acting under node authority never gets a
