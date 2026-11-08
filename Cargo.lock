@@ -2064,6 +2064,7 @@ dependencies = [
  "aws-lc-rs",
  "nv-stx-dcbor",
  "nv-stx-errors",
+ "nv-stx-telemetry",
  "nv-stx-types",
  "zeroize",
 ]

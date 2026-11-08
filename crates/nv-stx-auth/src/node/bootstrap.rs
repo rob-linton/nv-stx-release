@@ -112,6 +112,9 @@ impl fmt::Debug for IssuedClaimSecret {
     }
 }
 
+// SEAM-18 INV-TEL-07: the activation claim secret has no telemetry form
+impl nv_stx_telemetry::scope::NeverEmit for IssuedClaimSecret {}
+
 /// How the caller authenticated the consume or renew.
 #[derive(Clone, Copy)]
 pub enum ClaimProof<'a> {
