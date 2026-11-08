@@ -242,10 +242,12 @@ fn each_delivery_through_a_provider_is_one_ext_hook_line_and_a_port_without_one_
     s.answers.lock().unwrap().extend([RETRY, TAKEN]);
     let sink = Arc::new(ExecSpans::default());
     sink.attach(&mount);
-    let f = CommittedFeed::new(Box::new(Port(s.clone())), sink);
+    let f = CommittedFeed::new(Box::new(Port(s.clone())), sink.clone());
     f.committed(&c, bucket(), P);
     assert_eq!(block_on(f.run_once(&mem)).retried, 1);
     assert_eq!(block_on(f.run_once(&mem)).delivered, 1);
+    // the spool is written by its writer thread (#1110): wait for the queued lines before reading the file
+    sink.sync();
     let text = std::fs::read_to_string(&file).unwrap();
     assert!(
         !text.contains("secret-key") && !text.contains(&hex_str(b"secret-key")),
@@ -281,9 +283,11 @@ fn each_delivery_through_a_provider_is_one_ext_hook_line_and_a_port_without_one_
     );
     let sink = Arc::new(ExecSpans::default());
     sink.attach(&mount);
-    let bare = CommittedFeed::new(Box::new(Port(Arc::new(Script::default()))), sink);
+    let bare = CommittedFeed::new(Box::new(Port(Arc::new(Script::default()))), sink.clone());
     bare.committed(&c, bucket(), P);
     assert_eq!(block_on(bare.run_once(&mem)).delivered, 1);
+    // synced first, so "no new line" is not read before a line could land
+    sink.sync();
     assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
     let _ = std::fs::remove_dir_all(&mount);
 }
