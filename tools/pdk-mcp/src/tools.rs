@@ -185,6 +185,11 @@ fn id_schema(prefix: &str, what: &str) -> Value {
 }
 
 impl ToolSpec {
+    /// Whether the tool writes (creates or ends something), so a run that ends without an answer may have written.
+    pub(crate) fn writes(&self) -> bool {
+        self.effect != Effect::Read
+    }
+
     /// The `tools/list` entry: name, description, a closed JSON Schema (`additionalProperties: false`) and the
     /// annotations of what the tool does.
     pub(crate) fn listing(&self) -> Value {
