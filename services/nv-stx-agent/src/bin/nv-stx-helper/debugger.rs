@@ -32,8 +32,9 @@
 //!   unit is stopped by its unit name, so systemd signals only the unit's own processes and no bare PID is signalled.
 //!
 //! The own table ([`OWN_TABLE`], beside the done ring, root 0600, at most [`MAX_DEBUGGERS`] entries) is written
-//! atomically. The host-journal facts (mode, epoch, `0x0051` grants) come through a port whose production
-//! implementation fails closed until the helper's host-journal reader exists; the verified manifest of a staged
+//! atomically. The host-journal facts come through a port: its production implementation reads the mode and epoch
+//! read-only from the host journal (`journal_read`) and fails closed for the `0x0051` grants, whose record has no
+//! codec or writer yet (so `LaunchDebugger` cannot pass on a card until it does); the verified manifest of a staged
 //! artifact comes through a port whose production implementation reads the staged `.manifest.json` (it fails closed
 //! until the agent writes that file, nv-stx-59's follow-up).
 
@@ -58,6 +59,7 @@ use serde_json::Value;
 
 use crate::accounts::AgentIds;
 use crate::fsview::{self, Kind, Meta};
+use crate::journal_read;
 use crate::prepare::{ChildStatus, run_bounded};
 use crate::queue::{self, HELPER_REL, Refusal, errno};
 use crate::unit_control::{Host, SYSTEMCTL};
@@ -170,20 +172,22 @@ pub(crate) trait DevState {
     fn grants(&mut self) -> Result<Vec<Grant>, Refusal>;
 }
 
-/// The production development facts. They live in the host journal (`0x8050`, `0x0051`) and the helper has no
-/// read-only host-journal reader yet, so it fails closed exactly like `unit_control::JournalEpoch`: no debugger verb
-/// passes on a card until the reader lands.
-pub(crate) struct JournalDevState;
+/// The production development facts, from the host journal beneath the host's root. The mode and epoch are the
+/// `0x8050` floor reading of [`journal_read`]. The `0x0051` `DevelopmentGrant` record has no codec and no writer yet
+/// (SEAM-17 §3.18.4), so the grants fail closed: `InstallDebugTool` and `StopDebugger` can pass on a card, and
+/// `LaunchDebugger` cannot until that record exists.
+pub(crate) struct JournalDevState<'a>(pub(crate) &'a Host);
 
-const DEV_STATE_OWED: &str = "the helper cannot read the host journal yet (reader owed)";
+/// Why the production grants refuse.
+pub(crate) const GRANTS_OWED: &str = "the 0x0051 DevelopmentGrant record has no codec or writer yet, so no grant can be read (grant reader owed)";
 
-impl DevState for JournalDevState {
+impl DevState for JournalDevState<'_> {
     fn mode(&mut self) -> Result<(NodeMode, DevelopmentEpoch), Refusal> {
-        Err(Refusal::refused(DEV_STATE_OWED))
+        journal_read::persisted_mode(self.0)
     }
 
     fn grants(&mut self) -> Result<Vec<Grant>, Refusal> {
-        Err(Refusal::refused(DEV_STATE_OWED))
+        Err(Refusal::refused(GRANTS_OWED))
     }
 }
 
@@ -296,17 +300,17 @@ pub(crate) struct Ports<'a> {
 }
 
 /// The production ports.
-pub(crate) struct SystemPorts {
-    dev: JournalDevState,
+pub(crate) struct SystemPorts<'a> {
+    dev: JournalDevState<'a>,
     procs: ProcFs,
     launcher: SystemdLauncher,
     manifests: StagedManifests,
 }
 
-impl SystemPorts {
-    pub(crate) const fn new() -> Self {
+impl<'a> SystemPorts<'a> {
+    pub(crate) const fn new(h: &'a Host) -> Self {
         Self {
-            dev: JournalDevState,
+            dev: JournalDevState(h),
             procs: ProcFs,
             launcher: SystemdLauncher,
             manifests: StagedManifests,

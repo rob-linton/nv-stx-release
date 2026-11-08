@@ -378,7 +378,7 @@ fn ct_dep_40_stop_needs_no_hosted_release_or_epoch_and_keeps_existing_drop_ins()
         );
         let mut r = rec(&b);
         assert_eq!(
-            drain_queue(&b.host, &mut r, &mut JournalEpoch),
+            drain_queue(&b.host, &mut r, &mut JournalEpoch(&b.host)),
             Ok(Done::Executed)
         );
         assert_eq!(r.calls, [Call::StopSocket, Call::StopService]);
@@ -404,7 +404,7 @@ fn ct_dep_40_stop_needs_no_hosted_release_or_epoch_and_keeps_existing_drop_ins()
     );
     let mut r = rec(&b);
     assert_eq!(
-        drain_queue(&b.host, &mut r, &mut JournalEpoch),
+        drain_queue(&b.host, &mut r, &mut JournalEpoch(&b.host)),
         Ok(Done::Executed)
     );
     assert_eq!(r.calls, [Call::StopSocket, Call::StopService]);
@@ -600,13 +600,45 @@ fn ct_dep_40_a_stale_epoch_is_refused_and_production_fails_closed() {
         &request("nv-stx-provider@cp-023.socket", "start", &admitted(), 2),
     );
     denied(&b, "is not the persisted epoch 3");
-    // the production source has no host-journal reader yet: it refuses, never guesses
+    // the production source reads the host journal: none there refuses, never guesses
     let b = bed();
     put(&b, &start());
     let mut r = rec(&b);
-    let e = drain_queue(&b.host, &mut r, &mut JournalEpoch).unwrap_err();
-    assert!(e.detail.contains("host-journal reader owed"));
+    let e = drain_queue(&b.host, &mut r, &mut JournalEpoch(&b.host)).unwrap_err();
+    assert!(
+        e.detail.contains("host journal does not exist"),
+        "{}",
+        e.detail
+    );
     assert!(r.calls.is_empty());
+    // a journal one epoch ahead of the request refuses
+    let b = bed();
+    crate::journal_read::tests::write_journal(
+        &b.dir,
+        &[(nv_stx_config::devmode::NodeMode::Development, 4)],
+    );
+    put(&b, &start());
+    let mut r = rec(&b);
+    let e = drain_queue(&b.host, &mut r, &mut JournalEpoch(&b.host)).unwrap_err();
+    assert!(
+        e.detail.contains("is not the persisted epoch 4"),
+        "{}",
+        e.detail
+    );
+    assert!(r.calls.is_empty());
+    // ALLOW: the journal's epoch is the request's, so the Start runs
+    let b = bed();
+    crate::journal_read::tests::write_journal(
+        &b.dir,
+        &[(nv_stx_config::devmode::NodeMode::Development, 3)],
+    );
+    put(&b, &start());
+    let mut r = rec(&b);
+    assert_eq!(
+        drain_queue(&b.host, &mut r, &mut JournalEpoch(&b.host)),
+        Ok(Done::Executed)
+    );
+    assert!(!r.calls.is_empty());
 }
 
 #[test]
