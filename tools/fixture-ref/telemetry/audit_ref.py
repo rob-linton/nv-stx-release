@@ -549,6 +549,11 @@ def validate_member(name, m):
         need(id16(m.get("claim_id", b"")), "details.claim_id")
         need(m.get("binding_generation", 0) >= 1, "details.binding_generation")
         need(m.get("cause", 0) in range(1, 9), "details.cause")
+    elif name == "con_job_created":
+        need(id16(m.get("job", b"")), "details.job")
+        need(len(m.get("artifact", b"")) == 32, "details.artifact")
+        need(m.get("action", 0) == 1, "details.action")
+        need(m.get("targets", 0) >= 1, "details.targets")
     elif name == "con_desired_state_updated":
         need(m.get("to_revision", 0) >= 1 and m.get("to_revision", 0) > m.get("from_revision", 0),
              "details.to_revision")
@@ -700,6 +705,9 @@ CONSOLE_BINDINGS_UPDATE_DELEGATION = 18
 K_CON_REVOKED, K_CON_ADMIN_REMOVED = 0x000B0005, 0x000B0006
 K_DESIRED_STATE_UPDATED = 0x000B000B  # WP-D1-01 T5: con.desired_state.updated (nv-stx3's ruling)
 DESIRED_STATE_UPDATE = 21  # SEAM-17 system.registered_devices.desired_state.update
+K_JOB_CREATED = 0x000B000F  # WP-D1-14 slice 8: con.job.created (nv-stx3's ruling)
+JOBS_CREATE = 26  # SEAM-17 system.deployment_jobs.create
+CON_JOB = bytes.fromhex("646a00000000000000000000000000c2")  # a DeploymentJobId (dj, kind 0x00C2)
 K_GRANT_CREATED, K_GRANT_REVOKED, K_GRANT_CONSUMED, K_GRANT_MISMATCH = 0x000B0007, 0x000B0008, 0x000B0009, 0x000B000A
 BINDINGS_REVOKE, BINDINGS_DELETE = 13, 14
 GRANTS_CREATE, GRANTS_REVOKE, GRANTS_REDEEM = 15, 16, 17
@@ -1026,6 +1034,14 @@ def goldens():
               target={"scope": dict(NODE_SCOPE), "resource_kind": "registered_device", "resource_id": CON_BINDING},
               details={"con_desired_state_updated": {"from_revision": 1, "to_revision": 2}})
     g["kind-con-desired-state-updated"] = ev
+    # ... a deployment job created (action 26): stage one artifact to 3 cards, 1 excluded
+    ev = base(61, K_JOB_CREATED)
+    ev.update(stream=dict(C1_STREAM), source=_copy(CONSOLE_SOURCE), actor=_copy(admin), action=JOBS_CREATE,
+              request_id=b"", claim_class=3,
+              target={"scope": dict(SYSTEM_SCOPE), "resource_kind": "deployment_job", "resource_id": CON_JOB},
+              details={"con_job_created": {"job": CON_JOB, "artifact": bytes(range(32)), "action": 1, "targets": 3,
+                                           "excluded": 1}})
+    g["kind-con-job-created"] = ev
     # ... and on its enrollment grants: created and revoked by the administrator, consumed or refused at a card's
     # redeem (anonymous: the card is not authenticated to the console there; never the presented user_code)
     for n, kind, name, action, actor, outcome in (
@@ -1162,6 +1178,8 @@ def refusals(g):
                               source={"live": {"node_id": NODE, "service": "agent"}}))
     mutate("refuse-desired-state-revision-not-greater", "kind-con-desired-state-updated", "Invalid(details.to_revision)",
            lambda e: e["details"]["con_desired_state_updated"].update(to_revision=1))
+    mutate("refuse-job-created-action-zero", "kind-con-job-created", "Invalid(details.action)",
+           lambda e: e["details"]["con_job_created"].update(action=0))
     mutate("refuse-refusal-ceiling-zero", "kind-tel-audit-refusal-ceiling-reached", "Invalid(details.ceiling)",
            lambda e: e["details"]["tel_audit_refusal_ceiling_reached"].update(ceiling=0))
     mutate("refuse-c1-source-node-id", "console-mgt-session-created", "Invalid(source)",

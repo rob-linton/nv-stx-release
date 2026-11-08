@@ -437,6 +437,14 @@ impl Flat {
                     f.u(&format!("{p}from_revision"), x.from_revision);
                     f.u(&format!("{p}to_revision"), x.to_revision);
                 }
+                Some(Details::ConJobCreated(x)) => {
+                    let p = f.m("details.con_job_created");
+                    f.b(&format!("{p}job"), &x.job);
+                    f.b(&format!("{p}artifact"), &x.artifact);
+                    f.u(&format!("{p}action"), u64::from(x.action));
+                    f.u(&format!("{p}targets"), u64::from(x.targets));
+                    f.u(&format!("{p}excluded"), u64::from(x.excluded));
+                }
                 Some(Details::ConDelegationUpdated(x)) => {
                     let p = f.m("details.con_delegation_updated");
                     f.b(&format!("{p}binding_id"), &x.binding_id);

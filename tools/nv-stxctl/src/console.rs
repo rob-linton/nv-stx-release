@@ -62,7 +62,8 @@ use nv_stx_identity::node::NodeFingerprint;
 use nv_stx_identity::tls::console::{ConsolePin, console_client_config};
 use nv_stx_mgmt_api::health::get_request;
 use nv_stx_mgmt_api::package::UploadClient;
-use nv_stx_types::id::DeviceAuthorizationId;
+use nv_stx_types::artifact::ArtifactDigest;
+use nv_stx_types::id::{DeploymentJobId, DeviceAuthorizationId};
 
 use crate::remote::upload::{Link, run_over};
 use crate::remote::{
@@ -97,6 +98,13 @@ const DEFAULT_REVOKE_REASON: &str = "revoked with nv-stxctl";
 const DEFAULT_DENY_REASON: &str = "denied with nv-stxctl";
 /// The console's package cache (SEAM-23 §3.16.4, §3.22).
 const PACKAGE_CACHE_PATH: &str = "/v1/system/package-cache";
+/// The console's deployment jobs (SEAM-23 §3.18, §3.22).
+const JOBS_PATH: &str = "/v1/system/deployment-jobs";
+/// The job actions the console knows (§3.18.1 `JobAction`); it creates `stage` only so far and answers the others
+/// `ERR_FEATURE_PLANNED`.
+const JOB_ACTIONS: [&str; 5] = ["stage", "install", "update", "set_state", "core_upgrade"];
+/// At most this many `--targets` (the console's per-job bound).
+const MAX_TARGETS: usize = 64;
 /// The `User-Agent`.
 const USER_AGENT: &str = concat!("nv-stxctl/", env!("CARGO_PKG_VERSION"));
 
@@ -150,6 +158,22 @@ pub(crate) enum ConsoleCommand {
     },
     /// `console packages cache`: `GET /v1/system/package-cache`.
     PackagesCache,
+    /// `console deploy <digest> --targets <nd_…,…> [--action stage]`: `POST /v1/system/deployment-jobs` under an
+    /// `Idempotency-Key` derived from the request, so a retried run answers the job it created.
+    Deploy {
+        /// The artifact digest (`sha256:…`), already in the console's package cache.
+        artifact: String,
+        /// The cards, in the order given.
+        targets: Vec<String>,
+        /// The job action.
+        action: String,
+    },
+    /// `console jobs list`: `GET /v1/system/deployment-jobs`.
+    JobsList,
+    /// `console jobs show <job_id>`: `GET …/{dj}`.
+    JobsShow(String),
+    /// `console jobs devices <job_id>`: `GET …/{dj}/devices`, the per-card rollout states.
+    JobsDevices(String),
     AuthorizationsApprove {
         /// The user code the card displays.
         user_code: String,
@@ -173,6 +197,7 @@ impl ConsoleCommand {
                 | Self::DevicesRemove(_)
                 | Self::DesiredSet { .. }
                 | Self::PackagesUpload { .. }
+                | Self::Deploy { .. }
         )
     }
 }
@@ -182,6 +207,23 @@ fn node_id(s: &str) -> Result<String, String> {
     nv_stx_types::id::NodeId::parse_text(s)
         .map(|_| s.to_owned())
         .map_err(|_| format!("{s} is not a node ID (nd_…)"))
+}
+
+/// A job ID argument: the canonical `dj_…` text only, so it can never reshape the path.
+fn job_id(s: &str) -> Result<String, String> {
+    DeploymentJobId::parse_text(s)
+        .map(|_| s.to_owned())
+        .map_err(|_| format!("{s} is not a deployment job ID (dj_…)"))
+}
+
+/// `--targets nd_a,nd_b`: 1 to [`MAX_TARGETS`] distinct node IDs.
+fn targets(s: &str) -> Result<Vec<String>, String> {
+    let t = s.split(',').map(node_id).collect::<Result<Vec<_>, _>>()?;
+    let mut seen = std::collections::HashSet::new();
+    if t.len() > MAX_TARGETS || !t.iter().all(|n| seen.insert(n.as_str())) {
+        return Err(format!("--targets is 1-{MAX_TARGETS} distinct node IDs"));
+    }
+    Ok(t)
 }
 
 /// A user code: 1-16 of `[A-Za-z0-9-]` (the console normalises case and `-`, SEAM-23 §3.4.3), so it can never reshape
@@ -277,6 +319,8 @@ pub(crate) fn parse_argv_with(
     let (mut file, mut if_match) = (None, None);
     // slice 7: `packages upload`'s own option
     let mut resume = None;
+    // slice 8: `deploy`'s own options
+    let (mut targets_flag, mut action_flag) = (None, None);
     let mut it = argv.iter();
     let mut words = Vec::new();
     while let Some(&a) = it.next() {
@@ -292,6 +336,8 @@ pub(crate) fn parse_argv_with(
             "--file" => &mut file,
             "--if-match" => &mut if_match,
             "--resume" => &mut resume,
+            "--targets" => &mut targets_flag,
+            "--action" => &mut action_flag,
             "--ca-file" => {
                 return Err(
                     "--ca-file pins a node's MK: the console is pinned by --pin sha256:<anchor>"
@@ -353,6 +399,24 @@ pub(crate) fn parse_argv_with(
             resume: resume.map(str::to_owned),
         },
         ["console", "packages", "cache"] => ConsoleCommand::PackagesCache,
+        ["console", "deploy", digest] => {
+            let artifact = digest
+                .parse::<ArtifactDigest>()
+                .map_err(|_| format!("{digest} is not an artifact digest (sha256:<64 hex>)"))?
+                .to_string();
+            let action = action_flag.unwrap_or("stage");
+            if !JOB_ACTIONS.contains(&action) {
+                return Err(format!("--action is one of {}", JOB_ACTIONS.join("|")));
+            }
+            ConsoleCommand::Deploy {
+                artifact,
+                targets: targets(targets_flag.ok_or("deploy needs --targets <nd_…,…>")?)?,
+                action: action.to_owned(),
+            }
+        }
+        ["console", "jobs", "list"] => ConsoleCommand::JobsList,
+        ["console", "jobs", "show", id] => ConsoleCommand::JobsShow(job_id(id)?),
+        ["console", "jobs", "devices", id] => ConsoleCommand::JobsDevices(job_id(id)?),
         ["console", "authorizations", "list"] => ConsoleCommand::AuthorizationsList {
             user_code: code_flag.map(user_code).transpose()?,
         },
@@ -388,7 +452,8 @@ pub(crate) fn parse_argv_with(
                 "console authority serves `console devices list|show|remove <node_id>`, `console devices revoke \
                  <node_id> [--reason <text>]`, `console devices desired-state show <node_id>`, `console devices \
                  desired-state set <node_id> --file <json> --if-match <revision>`, `console packages upload <file.nvx> \
-                 [--resume <upload_id>]`, `console packages cache`, `console authorizations list \
+                 [--resume <upload_id>]`, `console packages cache`, `console deploy <digest> --targets <nd_…,…> \
+                 [--action stage]`, `console jobs list|show|devices <job_id>`, `console authorizations list \
                  [--user-code <code>]`, `console authorizations approve <user_code> --fingerprint nvfp1:… \
                  [--actions <a,b>] [--reason <text>]` and `console authorizations deny <user_code> [--reason \
                  <text>]`; node verbs need node authority"
@@ -414,6 +479,11 @@ pub(crate) fn parse_argv_with(
         return Err(
             "--file and --if-match belong to `console devices desired-state set` only".to_owned(),
         );
+    }
+    if (targets_flag.is_some() || action_flag.is_some())
+        && !matches!(command, ConsoleCommand::Deploy { .. })
+    {
+        return Err("--targets and --action belong to `console deploy` only".to_owned());
     }
     if resume.is_some() && !matches!(command, ConsoleCommand::PackagesUpload { .. }) {
         return Err("--resume belongs to `console packages upload` only".to_owned());
@@ -461,16 +531,24 @@ fn head_for(
     token: Option<&str>,
     json_len: Option<usize>,
     if_match: Option<u64>,
+    key: Option<&str>,
 ) -> Option<String> {
     let head = get_request(path, host, token, USER_AGENT).ok()?;
     let rest = head.strip_prefix("GET ")?;
     let rest = rest.strip_suffix("Connection: close\r\n\r\n")?;
+    let key = match key {
+        Some(k) => format!(
+            "Idempotency-Key: {}\r\n",
+            nv_stx_mgmt_api::package::idempotency(k).ok()?
+        ),
+        None => String::new(),
+    };
     let pre = if_match.map_or_else(String::new, |r| format!("If-Match: \"r{r}\"\r\n"));
     let body = json_len.map_or_else(String::new, |len| {
         format!("Content-Type: application/json\r\nContent-Length: {len}\r\n")
     });
     Some(format!(
-        "{method} {rest}{pre}{body}Connection: close\r\n\r\n"
+        "{method} {rest}{key}{pre}{body}Connection: close\r\n\r\n"
     ))
 }
 
@@ -695,10 +773,45 @@ pub(crate) fn run(
         }
         _ => None,
     };
+    // slice 8: a job's create, under a key derived from the request (a retried run answers the job it created)
+    let (mutation, key) = match &c.command {
+        ConsoleCommand::Deploy {
+            artifact,
+            targets,
+            action,
+        } => {
+            let payload = serde_json::json!({
+                "artifact": artifact,
+                "action": action,
+                "targets": { "devices": targets },
+            })
+            .to_string()
+            .into_bytes();
+            let d = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &payload);
+            let hex: String = d
+                .as_ref()
+                .iter()
+                .take(16)
+                .map(|x| format!("{x:02x}"))
+                .collect();
+            (
+                Some(("POST", JOBS_PATH.to_owned(), payload, None)),
+                Some(format!("ik_nvstxctl_dj_{hex}")),
+            )
+        }
+        _ => (mutation, None),
+    };
     if let Some((method, path, payload, if_match)) = mutation {
         let json_len = (!payload.is_empty()).then_some(payload.len());
-        let Some(head) = head_for(method, &path, &host, token.as_deref(), json_len, if_match)
-        else {
+        let Some(head) = head_for(
+            method,
+            &path,
+            &host,
+            token.as_deref(),
+            json_len,
+            if_match,
+            key.as_deref(),
+        ) else {
             let _ = writeln!(err, "nv-stxctl: {host}: not a valid request");
             return EXIT_USAGE;
         };
@@ -716,11 +829,15 @@ pub(crate) fn run(
             None,
         ),
         ConsoleCommand::PackagesCache => (PACKAGE_CACHE_PATH.to_owned(), None),
+        ConsoleCommand::JobsList => (JOBS_PATH.to_owned(), None),
+        ConsoleCommand::JobsShow(id) => (format!("{JOBS_PATH}/{id}"), None),
+        ConsoleCommand::JobsDevices(id) => (format!("{JOBS_PATH}/{id}/devices"), None),
         // answered above
         ConsoleCommand::DevicesRevoke { .. }
         | ConsoleCommand::DevicesRemove(_)
         | ConsoleCommand::DesiredSet { .. }
-        | ConsoleCommand::PackagesUpload { .. } => {
+        | ConsoleCommand::PackagesUpload { .. }
+        | ConsoleCommand::Deploy { .. } => {
             return EXIT_INTERNAL;
         }
         ConsoleCommand::AuthorizationsList { user_code: None } => {
@@ -829,6 +946,7 @@ pub(crate) fn run(
         &host,
         token.as_deref(),
         Some(payload.len()),
+        None,
         None,
     ) else {
         let _ = writeln!(err, "nv-stxctl: {host}: not a valid request");

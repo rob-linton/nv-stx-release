@@ -56,6 +56,8 @@ pub(crate) const ACTION_GRANTS_CREATE: u32 = 15;
 pub(crate) const ACTION_GRANTS_REVOKE: u32 = 16;
 /// SEAM-17 audit code 17, `console.enrollment_grants.redeem` (consumed and mismatch).
 pub(crate) const ACTION_GRANTS_REDEEM: u32 = 17;
+/// SEAM-17 audit code 26, `system.deployment_jobs.create` (nv-stx3's ruling, 8 November 2026).
+pub(crate) const ACTION_JOBS_CREATE: u32 = 26;
 /// SEAM-18 §3.7 refusal folding: one record per key per window ...
 pub(crate) const FOLD_WINDOW_MS: u64 = 60_000;
 /// ... and at most this many source keys with records of their own, then one overflow key: per kind at most
@@ -108,6 +110,8 @@ pub(crate) enum What {
     Console,
     /// A console administrator's password credential (its `CredentialId`).
     Credential([u8; 16]),
+    /// A deployment job (`DeploymentJobId` bytes).
+    Job([u8; 16]),
 }
 
 /// One event to record.
@@ -183,6 +187,11 @@ pub(crate) fn event(
             scope: Some(system()),
             resource_kind: "console_credential".into(),
             resource_id: c.to_vec(),
+        },
+        What::Job(j) => proto::AuditTarget {
+            scope: Some(system()),
+            resource_kind: "deployment_job".into(),
+            resource_id: j.to_vec(),
         },
         What::Console => proto::AuditTarget {
             scope: Some(system()),

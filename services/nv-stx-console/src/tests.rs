@@ -291,6 +291,7 @@ mod desired;
 mod dev;
 mod enroll;
 mod grants;
+mod jobs;
 mod keys;
 mod local;
 mod password;

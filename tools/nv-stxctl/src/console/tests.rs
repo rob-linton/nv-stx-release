@@ -1140,3 +1140,124 @@ fn desired_state_show_and_set_with_the_revision_read() {
     }
     let _ = std::fs::remove_dir_all(&f.d);
 }
+
+#[test]
+fn deploy_posts_a_stage_job_under_a_derived_key_and_jobs_reads_them() {
+    let f = Fixture::new("jobs");
+    let (a, b) = (
+        "nd_00000000000000000000000001",
+        "nd_00000000000000000000000002",
+    );
+    let digest = format!("sha256:{}", "ab".repeat(32));
+    let dj = "dj_00000000000000000000000001";
+    let view = r#"{"id":"dj_00000000000000000000000001","state":"created"}"#;
+    let targets = format!("{a},{b}");
+    let deploy = [
+        "console",
+        "deploy",
+        digest.as_str(),
+        "--targets",
+        targets.as_str(),
+    ];
+
+    // ALLOW: one POST, its body the request, its key derived from it (the same run twice sends the same key)
+    let mut keys = Vec::new();
+    for _ in 0..2 {
+        let got = serve_script(&f.l, &f.cfg, vec![(201, view)]);
+        let (code, out, err) = f.call(&f.pin, &deploy);
+        assert_eq!(code, 0, "{err}");
+        assert_eq!(out, format!("{view}\n"));
+        let req = String::from_utf8(got.recv().unwrap()).unwrap();
+        assert!(
+            req.starts_with("POST /v1/system/deployment-jobs HTTP/1.1\r\n"),
+            "{req}"
+        );
+        assert!(
+            req.contains("\r\nAuthorization: Bearer nvx1a_adminsecret\r\n"),
+            "{req}"
+        );
+        let key = req
+            .split("\r\n")
+            .find_map(|l| l.strip_prefix("Idempotency-Key: "))
+            .expect("an Idempotency-Key")
+            .to_owned();
+        assert!(key.starts_with("ik_nvstxctl_dj_"), "{key}");
+        keys.push(key);
+        let (_, body) = req.split_once("\r\n\r\n").unwrap();
+        let v: serde_json::Value = serde_json::from_str(body).unwrap();
+        assert_eq!(
+            v,
+            serde_json::json!({"artifact": digest, "action": "stage", "targets": {"devices": [a, b]}})
+        );
+    }
+    assert_eq!(keys[0], keys[1]);
+    // a lost answer to a deploy is outcome_unknown
+    let got = serve_script(&f.l, &f.cfg, vec![(0, "")]);
+    let (code, _, err) = f.call(&f.pin, &deploy);
+    assert_eq!(code, 12, "{err}");
+    let _ = got.recv().unwrap();
+
+    // ALLOW: list, show and devices are one GET each
+    for (args, path) in [
+        (
+            vec!["console", "jobs", "list"],
+            "/v1/system/deployment-jobs".to_owned(),
+        ),
+        (
+            vec!["console", "jobs", "show", dj],
+            format!("/v1/system/deployment-jobs/{dj}"),
+        ),
+        (
+            vec!["console", "jobs", "devices", dj],
+            format!("/v1/system/deployment-jobs/{dj}/devices"),
+        ),
+    ] {
+        let got = serve_script(&f.l, &f.cfg, vec![(200, view)]);
+        let (code, _, err) = f.call(&f.pin, &args);
+        assert_eq!(code, 0, "{err}");
+        let req = String::from_utf8(got.recv().unwrap()).unwrap();
+        assert!(
+            req.starts_with(&format!("GET {path} HTTP/1.1\r\n")),
+            "{req}"
+        );
+    }
+
+    // DENY: each refused before any connection
+    let many: Vec<String> = (1..=65).map(|i| format!("nd_{i:026}")).collect();
+    let many = many.join(",");
+    for bad in [
+        vec!["console", "deploy", digest.as_str()],
+        vec!["console", "deploy", "sha256:AB", "--targets", a],
+        vec!["console", "deploy", digest.as_str(), "--targets", "nd_x"],
+        vec![
+            "console",
+            "deploy",
+            digest.as_str(),
+            "--targets",
+            &format!("{a},{a}"),
+        ],
+        vec![
+            "console",
+            "deploy",
+            digest.as_str(),
+            "--targets",
+            many.as_str(),
+        ],
+        vec![
+            "console",
+            "deploy",
+            digest.as_str(),
+            "--targets",
+            a,
+            "--action",
+            "activate",
+        ],
+        vec!["console", "jobs", "list", "--targets", a],
+        vec!["console", "jobs", "show", "dj_x"],
+        vec!["console", "jobs", "devices", a],
+    ] {
+        let (code, _, err) = f.call(&f.pin, &bad);
+        assert_eq!(code, EXIT_USAGE, "{bad:?}: {err}");
+        assert!(no_connection(&f.l), "{bad:?} connected");
+    }
+}

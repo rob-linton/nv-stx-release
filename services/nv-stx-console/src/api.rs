@@ -64,6 +64,7 @@ pub(crate) mod dev;
 pub(crate) mod enroll;
 pub(crate) mod grants;
 pub(crate) mod issuer;
+mod jobs;
 pub(crate) mod local;
 pub(crate) mod packages;
 
@@ -761,6 +762,14 @@ async fn route<S: AsyncRead + Unpin>(
         return packages::route(&head, body, session.principal_id.to_text(), console)
             .await
             .unwrap_or(Answer::Problem(err::ERR_CONCEALED_NOT_FOUND, None));
+    }
+    // WP-D1-14 slice 8: the deployment jobs
+    if head
+        .target
+        .strip_prefix(jobs::JOBS_PATH)
+        .is_some_and(|r| r.is_empty() || r.starts_with('/'))
+    {
+        return jobs::route(&head, &body, &session, console).await;
     }
     let device = head
         .target

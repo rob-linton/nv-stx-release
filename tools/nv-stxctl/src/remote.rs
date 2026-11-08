@@ -113,6 +113,11 @@ pub(crate) const USAGE: &str = "usage: nv-stxctl [--profile <name>] [--authority
      console authorizations list [--user-code <code>]   (--authority console)\n          \
      console authorizations approve <user_code> --fingerprint nvfp1:... [--actions <a,b>] [--reason <text>]   (--authority console)\n          \
      console authorizations deny <user_code> [--reason <text>]   (--authority console)\n          \
+     console packages upload <file.nvx> [--resume <upload_id>]   (--authority console)\n          \
+     console packages cache   (--authority console)\n          \
+     console deploy <digest> --targets <nd_a,nd_b> [--action stage]   (--authority console)\n          \
+     console jobs list   (--authority console)\n          \
+     console jobs show|devices <job_id>   (--authority console)\n          \
      profile list\n          \
      profile show [<name>]";
 /// The operations collection (SEAM-17 §3.4; S6-R17).

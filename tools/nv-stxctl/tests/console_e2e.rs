@@ -489,6 +489,48 @@ fn console_devices_list_reaches_the_real_console_pinned_by_its_anchor() {
         "{stderr}"
     );
     assert_eq!(cache().len(), 1);
+
+    // slice 8, ALLOW: the console's jobs, none yet
+    let o = auth(&["console", "jobs", "list"]);
+    assert_eq!(
+        o.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    let jobs: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(jobs["items"], serde_json::json!([]), "{jobs}");
+    // slice 8, DENY: staging the cached artifact on a card the console has not registered excludes it, and a job with
+    // no target is refused; an artifact the cache does not hold is refused; neither creates a job
+    let card = "nd_00000000000000000000000001";
+    let uncached = format!("sha256:{}", "0".repeat(63) + "1");
+    for (artifact, want) in [
+        (digest.to_string(), "CON_TARGET_INELIGIBLE"),
+        (uncached, "CON_ARTIFACT_UNVERIFIED"),
+    ] {
+        let o = auth(&["console", "deploy", &artifact, "--targets", card]);
+        let stdout = String::from_utf8_lossy(&o.stdout);
+        assert_ne!(o.status.code(), Some(0), "{stdout}");
+        assert!(stdout.contains(want), "{want}: {stdout}");
+    }
+    let o = auth(&["console", "jobs", "list"]);
+    let jobs: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(jobs["items"], serde_json::json!([]), "{jobs}");
+    // slice 8, DENY: a job the console does not hold is its concealed 404, exit 5
+    for verb in ["show", "devices"] {
+        let o = auth(&[
+            "console",
+            "jobs",
+            verb,
+            &format!("dj_{}", "0".repeat(25) + "1"),
+        ]);
+        assert_eq!(
+            o.status.code(),
+            Some(5),
+            "{}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+    }
 }
 
 /// The packed binary's tail, to find it in the `.nvx` (the writer stores files uncompressed).

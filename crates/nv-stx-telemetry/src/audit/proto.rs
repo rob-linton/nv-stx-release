@@ -556,7 +556,7 @@ pub struct AuditDetails {
     /// The member.
     #[prost(
         oneof = "audit_details::Details",
-        tags = "131073, 458754, 458755, 458758, 458759, 458760, 458761, 720897, 720898, 720899, 720900, 720907, 786433, 786434, 983041"
+        tags = "131073, 458754, 458755, 458758, 458759, 458760, 458761, 720897, 720898, 720899, 720900, 720907, 720911, 786433, 786434, 983041"
     )]
     pub details: Option<audit_details::Details>,
 }
@@ -603,6 +603,9 @@ pub mod audit_details {
         /// 0x000B000B `con.desired_state.updated` (SEAM-23; WP-D1-01 T5).
         #[prost(message, tag = "720907")]
         ConDesiredStateUpdated(super::ConDesiredStateUpdated),
+        /// 0x000B000F `con.job.created` (SEAM-23; WP-D1-14 slice 8).
+        #[prost(message, tag = "720911")]
+        ConJobCreated(super::ConJobCreated),
         /// 0x000C0001 `tel.audit.reserve_tier_changed` (SEAM-18).
         #[prost(message, tag = "786433")]
         TelAuditReserveTierChanged(super::TelAuditReserveTierChanged),
@@ -876,6 +879,26 @@ pub struct ConDesiredStateUpdated {
     /// At least 1 and greater than `from_revision`.
     #[prost(uint64, tag = "2")]
     pub to_revision: u64,
+}
+
+/// `ConJobCreated` (SEAM-23 §3.18.1): the job, its artifact and action, and the target counts.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ConJobCreated {
+    /// 16 bytes, the `DeploymentJobId`.
+    #[prost(bytes = "vec", tag = "1")]
+    pub job: Vec<u8>,
+    /// 32 bytes, the artifact digest's SHA-256.
+    #[prost(bytes = "vec", tag = "2")]
+    pub artifact: Vec<u8>,
+    /// Closed code: 1 = stage; never 0.
+    #[prost(uint32, tag = "3")]
+    pub action: u32,
+    /// The included devices, at least 1.
+    #[prost(uint32, tag = "4")]
+    pub targets: u32,
+    /// The excluded devices.
+    #[prost(uint32, tag = "5")]
+    pub excluded: u32,
 }
 
 /// `ConDelegationUpdated` (SEAM-23 §3.13; nv-stx3's ruling R-C3-8): never key material.

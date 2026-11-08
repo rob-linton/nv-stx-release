@@ -226,7 +226,7 @@ async fn blocking(f: impl FnOnce() -> Answer + Send + 'static) -> Answer {
 }
 
 /// The one `Idempotency-Key` (SEAM-20 §3.14).
-fn one_key(head: &Head) -> Result<String, ErrorCode> {
+pub(super) fn one_key(head: &Head) -> Result<String, ErrorCode> {
     match head.all("idempotency-key").as_slice() {
         [] => Err(err::ERR_IDEMPOTENCY_KEY_REQUIRED),
         [one] => idempotency(one)

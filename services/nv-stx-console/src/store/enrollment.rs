@@ -9,9 +9,9 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    REC_AUDIT, REC_CORE_BOOTSTRAP, REC_DEV_ARTIFACT, REC_DEV_BUILD, REC_DEV_BUNDLE,
-    REC_DEV_SESSION, REC_DEVICE_AUTHORIZATION, REC_ENROLLMENT_GRANT, REC_OS_ACTION,
-    REC_PACKAGE_CACHE, REC_REGISTERED_DEVICE,
+    REC_AUDIT, REC_CORE_BOOTSTRAP, REC_DEPLOYMENT_JOB, REC_DEV_ARTIFACT, REC_DEV_BUILD,
+    REC_DEV_BUNDLE, REC_DEV_SESSION, REC_DEVICE_AUTHORIZATION, REC_DEVICE_ROLLOUT,
+    REC_ENROLLMENT_GRANT, REC_OS_ACTION, REC_PACKAGE_CACHE, REC_REGISTERED_DEVICE,
 };
 
 /// §3.4.7's states.
@@ -512,6 +512,8 @@ pub(crate) enum Rec {
     Audit(AuditRecord),
     Cache(CacheEntry),
     C1(C1Record),
+    Job(DeploymentJob),
+    Rollout(DeviceRollout),
 }
 
 /// One C1 audit record (`0xC00C` payload v2; SEAM-18 §3.7 C1, nv-stx3's rulings of 8 November 2026): its index in
@@ -583,6 +585,8 @@ impl Rec {
             // a legacy v1 audit record is read, never written again (nv-stx3's C1 ruling Q1, 8 November 2026)
             Self::Audit(_) | Self::C1(_) => None,
             Self::Cache(x) => Some((REC_PACKAGE_CACHE, serde_json::to_vec(x).ok()?)),
+            Self::Job(x) => Some((REC_DEPLOYMENT_JOB, serde_json::to_vec(x).ok()?)),
+            Self::Rollout(x) => Some((REC_DEVICE_ROLLOUT, serde_json::to_vec(x).ok()?)),
         }
     }
 
@@ -610,6 +614,8 @@ impl Rec {
             REC_ENROLLMENT_GRANT => serde_json::from_slice(payload).ok().map(Self::Grant),
             REC_AUDIT => serde_json::from_slice(payload).ok().map(Self::Audit),
             REC_PACKAGE_CACHE => serde_json::from_slice(payload).ok().map(Self::Cache),
+            REC_DEPLOYMENT_JOB => serde_json::from_slice(payload).ok().map(Self::Job),
+            REC_DEVICE_ROLLOUT => serde_json::from_slice(payload).ok().map(Self::Rollout),
             _ => None,
         }
     }
@@ -667,6 +673,75 @@ pub(crate) struct CacheEntry {
     pub(crate) last_used_at_unix_ms: u64,
 }
 
+/// One frozen target of a deployment job (SEAM-23 §3.18.1 `FrozenTarget`): the card, its rollout group, and the
+/// binding and credential generations it held when the job froze it. Each later action re-checks them (§3.18.1
+/// "revalidates at execution"); the expected mode and epoch are pinned from the card's live HELLO when an action
+/// first runs (a later slice).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct JobTarget {
+    /// `nd_…`.
+    pub(crate) node_id: String,
+    pub(crate) group_index: u32,
+    pub(crate) binding_generation: u64,
+    pub(crate) credential_generation: u64,
+}
+
+/// A device the job's selector named and excluded, with the reason (never silently dropped, INV-CON-45).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct JobExclusion {
+    /// `nd_…`, as given.
+    pub(crate) node_id: String,
+    /// `not_registered` | `not_delegated`.
+    pub(crate) reason: String,
+    /// The registered code (`CON_TARGET_INELIGIBLE`).
+    pub(crate) code: String,
+}
+
+/// A deployment job (SEAM-23 §3.18.1; `0xC00E`, upserted by `id`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DeploymentJob {
+    /// `dj_…`.
+    pub(crate) id: String,
+    /// `sha256:<hex>`, the one frozen `ArtifactDigest`.
+    pub(crate) artifact: String,
+    /// SEAM-19 `artifact_kind`, from the cache entry.
+    pub(crate) artifact_kind: String,
+    /// `stage` (the only action slice 8 creates).
+    pub(crate) action: String,
+    pub(crate) targets: Vec<JobTarget>,
+    pub(crate) excluded: Vec<JobExclusion>,
+    /// §3.18.4: `created` until the scheduler accepts it (a later slice).
+    pub(crate) state: String,
+    pub(crate) revision: u64,
+    /// The administrator who created it, `pr_…`.
+    pub(crate) created_by: String,
+    /// Lowercase hex SHA-256 of the create request's `Idempotency-Key`, scoped to `created_by`.
+    pub(crate) idempotency_key_sha256: String,
+    /// Lowercase hex SHA-256 of the create request's body: a replay with another body is refused.
+    pub(crate) request_sha256: String,
+    pub(crate) created_unix_ms: u64,
+}
+
+/// One card's rollout in a job (SEAM-23 §3.18.2 `DeviceRollout`; `0xC00F`, upserted by (`job`, `node_id`)).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DeviceRollout {
+    /// `dj_…`.
+    pub(crate) job: String,
+    /// `nd_…`.
+    pub(crate) node_id: String,
+    /// §3.18.2, snake case: `desired` | `waiting` (slice 8 writes only these two, at creation).
+    pub(crate) state: String,
+    /// The `WaitReason` while `waiting`, snake case (`channel_unavailable`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) wait_reason: Option<String>,
+    pub(crate) attempt: u16,
+    pub(crate) updated_unix_ms: u64,
+}
+
 /// What the state keeps of an encoded C1 event: the console session it records the expiry of (`mgt.session.expired`),
 /// or whether it is a refused sign-in record (`mgt.session.login_failed` or `_login_throttled`).
 enum C1Fact {
@@ -712,6 +787,10 @@ pub(crate) struct Enrollment {
     /// Legacy interim `0xC00C` v1 records (read, never written; never C1 events).
     pub(crate) audit: Vec<AuditRecord>,
     pub(crate) cache: Vec<CacheEntry>,
+    /// The deployment jobs, in creation order.
+    pub(crate) jobs: Vec<DeploymentJob>,
+    /// The per-card rollouts of every job.
+    pub(crate) rollouts: Vec<DeviceRollout>,
     /// The C1 audit records, in index order.
     pub(crate) c1: Vec<C1Record>,
     /// The console sessions (`CredentialId` bytes) a C1 `mgt.session.expired` record already names, rebuilt from C1 at
@@ -825,6 +904,24 @@ impl Enrollment {
                     *slot = x;
                 } else {
                     self.cache.push(x);
+                }
+            }
+            Rec::Job(x) => {
+                if let Some(slot) = self.jobs.iter_mut().find(|y| y.id == x.id) {
+                    *slot = x;
+                } else {
+                    self.jobs.push(x);
+                }
+            }
+            Rec::Rollout(x) => {
+                if let Some(slot) = self
+                    .rollouts
+                    .iter_mut()
+                    .find(|y| y.job == x.job && y.node_id == x.node_id)
+                {
+                    *slot = x;
+                } else {
+                    self.rollouts.push(x);
                 }
             }
             Rec::C1(x) => {

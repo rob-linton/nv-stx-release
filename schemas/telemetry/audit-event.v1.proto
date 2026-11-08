@@ -299,6 +299,7 @@ message AuditDetails {
     ConBindingRemoved con_binding_removed = 720899;                   // 0x000B0003, SEAM-23
     ConDelegationUpdated con_delegation_updated = 720900;             // 0x000B0004, SEAM-23
     ConDesiredStateUpdated con_desired_state_updated = 720907;        // 0x000B000B, SEAM-23
+    ConJobCreated con_job_created = 720911;                           // 0x000B000F, SEAM-23
     TelAuditReserveTierChanged tel_audit_reserve_tier_changed = 786433; // 0x000C0001, SEAM-18
     TelAuditRefusalCeilingReached tel_audit_refusal_ceiling_reached = 786434; // 0x000C0002, SEAM-18
     RpcRequestRejected rpc_request_rejected = 983041;                 // 0x000F0001, SEAM-08 (0.15)
@@ -429,6 +430,16 @@ message ConBindingRemoved {
 message ConDesiredStateUpdated {
   uint64 from_revision = 1;                     // the revision replaced; 0 = absent (first PUT); a revision is never 0
   uint64 to_revision = 2;                       // >= 1, > from_revision
+}
+
+// con.job.created: an administrator created a deployment job (SEAM-23 §3.18.1; nv-stx3's ruling, 8 November 2026):
+// the job, its one frozen artifact and action, and the target counts, without a join to the console's record.
+message ConJobCreated {
+  bytes job = 1;                                // 16 B, the DeploymentJobId (dj)
+  bytes artifact = 2;                           // 32 B, the ArtifactDigest's SHA-256
+  uint32 action = 3;                            // closed code: 1 = stage; never 0
+  uint32 targets = 4;                           // the included devices, >= 1
+  uint32 excluded = 5;                          // the excluded devices
 }
 
 // con.delegation.updated: the card applied a console's con.delegation.update, journalling 0x8021 keys 11 and 13 in the
