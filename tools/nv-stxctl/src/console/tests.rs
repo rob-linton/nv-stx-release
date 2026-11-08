@@ -962,3 +962,181 @@ fn devices_revoke_and_remove_end_the_consoles_management() {
     }
     let _ = std::fs::remove_dir_all(&f.d);
 }
+
+const STALE: &str = "{\"type\":\"urn:nv-stx:problem:revision_conflict\",\"title\":\"Revision conflict\",\"status\":412,\
+\"code\":\"revision_conflict\",\"detail_code\":\"ERR_REVISION_CONFLICT\",\"detail\":\"Stale revision.\",\
+\"request_id\":\"rq_00000000000000000000000000\",\"retry\":{\"class\":\"refresh\"},\"effect\":\"none\"}";
+
+/// `console devices desired-state show|set <node_id>`. ALLOW: show reads the item's desired state; set PUTs the file's
+/// exact bytes under `If-Match: "r<revision>"`. DENY: a stale revision is the console's 412 (exit 6, never 0); a
+/// read-only administrator's `AUZ_DENIED` is 4; a lost answer to a set is 12; a wrong pin is 13 with no request byte;
+/// a missing `--if-match`, a non-decimal revision, a missing, empty or oversized file and set-only options elsewhere are
+/// refused before any connection.
+#[test]
+fn desired_state_show_and_set_with_the_revision_read() {
+    let f = Fixture::new("desired");
+    let nd = "nd_00000000000000000000000001";
+    let doc = f.d.join("desired.json");
+    let bytes = br#"{"core":null,"staged":[],"installations":[]}"#;
+    std::fs::write(&doc, bytes).unwrap();
+    let doc_s = doc.to_str().unwrap().to_owned();
+    let view = r#"{"device_id":"nd_00000000000000000000000001","revision":"4"}"#;
+
+    let got = serve_script(&f.l, &f.cfg, vec![(200, view)]);
+    let (code, out, err) = f.call(&f.pin, &["console", "devices", "desired-state", "show", nd]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(out, format!("{view}\n"));
+    let req = String::from_utf8(got.recv().unwrap()).unwrap();
+    assert!(
+        req.starts_with(&format!(
+            "GET /v1/system/registered-devices/{nd}/desired-state HTTP/1.1\r\n"
+        )),
+        "{req}"
+    );
+    assert!(
+        req.contains("\r\nAuthorization: Bearer nvx1a_adminsecret\r\n"),
+        "{req}"
+    );
+
+    let set = [
+        "console",
+        "devices",
+        "desired-state",
+        "set",
+        nd,
+        "--file",
+        &doc_s,
+        "--if-match",
+        "3",
+    ];
+    let got = serve_script(&f.l, &f.cfg, vec![(200, view)]);
+    let (code, _, err) = f.call(&f.pin, &set);
+    assert_eq!(code, 0, "{err}");
+    let req = String::from_utf8(got.recv().unwrap()).unwrap();
+    assert!(
+        req.starts_with(&format!(
+            "PUT /v1/system/registered-devices/{nd}/desired-state HTTP/1.1\r\n"
+        )),
+        "{req}"
+    );
+    assert!(req.contains("\r\nIf-Match: \"r3\"\r\n"), "{req}");
+    assert!(
+        req.contains("\r\nAuthorization: Bearer nvx1a_adminsecret\r\n"),
+        "{req}"
+    );
+    let (_, body) = req.split_once("\r\n\r\n").unwrap();
+    assert_eq!(body.as_bytes(), bytes, "the file's exact bytes");
+
+    for (status, answer, want) in [(412, STALE, 6), (403, DENIED, 4)] {
+        let got = serve_script(&f.l, &f.cfg, vec![(status, answer)]);
+        let (code, _, err) = f.call(&f.pin, &set);
+        assert_eq!(code, want, "{status}: {err}");
+        assert!(err.contains(&format!("HTTP {status}")), "{err}");
+        let _ = got.recv().unwrap();
+    }
+    let got = serve_script(&f.l, &f.cfg, vec![(0, "")]);
+    let (code, _, err) = f.call(&f.pin, &set);
+    assert_eq!(code, 12, "a lost answer to a set is outcome_unknown: {err}");
+    let _ = got.recv().unwrap();
+    let mut other = f.pin;
+    other[2] ^= 1;
+    let got = serve_script(&f.l, &f.cfg, vec![(200, view)]);
+    let (code, _, err) = f.call(&other, &set);
+    assert_eq!(code, 13, "{err}");
+    assert!(
+        got.recv().unwrap().is_empty(),
+        "a wrong pin must send no request byte"
+    );
+
+    let empty = f.d.join("empty.json");
+    std::fs::write(&empty, b"").unwrap();
+    let big = f.d.join("big.json");
+    std::fs::write(&big, vec![b' '; (1 << 20) + 1]).unwrap();
+    let (empty_s, big_s) = (
+        empty.to_str().unwrap().to_owned(),
+        big.to_str().unwrap().to_owned(),
+    );
+    let missing = f.d.join("missing.json").to_str().unwrap().to_owned();
+    for bad in [
+        vec![
+            "console",
+            "devices",
+            "desired-state",
+            "set",
+            nd,
+            "--file",
+            doc_s.as_str(),
+        ],
+        vec![
+            "console",
+            "devices",
+            "desired-state",
+            "set",
+            nd,
+            "--file",
+            doc_s.as_str(),
+            "--if-match",
+            "r3",
+        ],
+        vec![
+            "console",
+            "devices",
+            "desired-state",
+            "set",
+            nd,
+            "--file",
+            doc_s.as_str(),
+            "--if-match",
+            "-1",
+        ],
+        vec![
+            "console",
+            "devices",
+            "desired-state",
+            "set",
+            nd,
+            "--file",
+            missing.as_str(),
+            "--if-match",
+            "3",
+        ],
+        vec![
+            "console",
+            "devices",
+            "desired-state",
+            "set",
+            nd,
+            "--file",
+            empty_s.as_str(),
+            "--if-match",
+            "3",
+        ],
+        vec![
+            "console",
+            "devices",
+            "desired-state",
+            "set",
+            nd,
+            "--file",
+            big_s.as_str(),
+            "--if-match",
+            "3",
+        ],
+        vec![
+            "console",
+            "devices",
+            "desired-state",
+            "show",
+            nd,
+            "--if-match",
+            "3",
+        ],
+        vec!["console", "devices", "show", nd, "--file", doc_s.as_str()],
+        vec!["console", "devices", "desired-state", "show", "nd_x"],
+    ] {
+        let (code, _, err) = f.call(&f.pin, &bad);
+        assert_eq!(code, EXIT_USAGE, "{bad:?}: {err}");
+        assert!(no_connection(&f.l), "{bad:?} connected");
+    }
+    let _ = std::fs::remove_dir_all(&f.d);
+}
