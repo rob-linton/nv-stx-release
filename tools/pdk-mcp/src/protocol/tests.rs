@@ -135,7 +135,7 @@ fn notifications_are_not_answered_and_ping_is() {
 }
 
 #[test]
-fn tools_list_is_exactly_the_nine_tools_with_closed_schemas() {
+fn tools_list_is_exactly_the_eleven_tools_with_closed_schemas() {
     let r = drive(&no_child(), req(3, "tools/list", json!({})).as_bytes());
     let tools = r[0]["result"]["tools"].as_array().unwrap();
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
@@ -151,8 +151,11 @@ fn tools_list_is_exactly_the_nine_tools_with_closed_schemas() {
             "dev_sessions_show",
             "dev_sessions_create",
             "dev_sessions_stop",
+            "dev_os_actions_list",
+            "dev_os_actions_report",
         ]
     );
+    assert_eq!(tools.len(), 11);
     for t in tools {
         assert_eq!(
             t["inputSchema"]["additionalProperties"],
@@ -233,13 +236,70 @@ fn tools_list_is_exactly_the_nine_tools_with_closed_schemas() {
         (&p["ttl_s"]["minimum"], &p["ttl_s"]["maximum"]),
         (&json!(60), &json!(86400))
     );
-    for (i, read_only) in [(5, true), (6, true), (7, false), (8, false)] {
+    // the OS-action schemas: list takes the session ID only; report takes the four members, all required
+    let l = &tools[9]["inputSchema"];
+    assert_eq!(l["required"], json!(["session_id"]));
+    assert_eq!(props(&tools[9]), ["profile", "session_id"]);
+    assert_eq!(
+        l["properties"]["session_id"]["pattern"],
+        json!("^ds_[0-7][0-9a-hjkmnp-tv-z]{25}$")
+    );
+    let r = &tools[10]["inputSchema"];
+    assert_eq!(
+        r["required"],
+        json!(["session_id", "card", "action", "unit"])
+    );
+    assert_eq!(
+        props(&tools[10]),
+        ["action", "card", "profile", "session_id", "unit"]
+    );
+    let p = &r["properties"];
+    assert_eq!(
+        p["session_id"]["pattern"],
+        json!("^ds_[0-7][0-9a-hjkmnp-tv-z]{25}$")
+    );
+    assert_eq!(
+        p["card"]["pattern"],
+        json!("^nd_[0-7][0-9a-hjkmnp-tv-z]{25}$")
+    );
+    assert_eq!(p["action"]["enum"], json!(["inspect", "restart"]));
+    assert_eq!(
+        p["unit"]["pattern"],
+        json!(r"^[A-Za-z0-9:_.@\\][A-Za-z0-9:_.@\\-]{0,255}$")
+    );
+    for (i, read_only) in [
+        (5, true),
+        (6, true),
+        (7, false),
+        (8, false),
+        (9, true),
+        (10, false),
+    ] {
         assert_eq!(
             tools[i]["annotations"]["readOnlyHint"],
             json!(read_only),
             "{}",
             tools[i]
         );
+    }
+    assert_eq!(tools[10]["annotations"]["destructiveHint"], json!(false));
+    assert_eq!(tools[10]["annotations"]["idempotentHint"], json!(false));
+}
+
+/// The initialize instructions name the three writing tools, say the report only records, and say what no tool does.
+#[test]
+fn initialize_instructions_name_the_three_writes_and_that_report_only_records() {
+    let r = drive(&no_child(), req(1, "initialize", json!({})).as_bytes());
+    let text = r[0]["result"]["instructions"].as_str().unwrap();
+    for needle in [
+        "dev_sessions_create",
+        "dev_sessions_stop",
+        "dev_os_actions_report",
+        "only RECORDS",
+        "performs nothing on the card",
+        "No tool can log in or out, change mode, deliver or reach SSH",
+    ] {
+        assert!(text.contains(needle), "{needle}: {text}");
     }
 }
 
@@ -346,6 +406,7 @@ fn a_lost_answer_to_a_dev_session_write_is_outcome_unknown() {
             json!({"cards": [ND], "workspace": "ws", "operations": ["a"]}),
         ),
         ("dev_sessions_stop", json!({"session_id": DS})),
+        ("dev_os_actions_report", report_ok()),
     ] {
         let d = scratch("lost");
         let p = fake(
@@ -440,6 +501,233 @@ fn bad_dev_session_arguments_are_refused_with_32602_and_never_spawn() {
     assert_eq!(good[0]["result"]["isError"], json!(false));
     assert!(d.join("argv").exists());
     let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A report request that passes every check.
+fn report_ok() -> Value {
+    json!({"session_id": DS, "card": ND, "action": "restart", "unit": "nv-stx-agent.service"})
+}
+
+/// ALLOW, through the fake child: each OS-action tool's exact argv reaches nv-stxctl, and exit 0 is isError false
+/// with the child's JSON stdout passed through as stdout_json.
+#[test]
+fn dev_os_action_tools_run_their_exact_argv_and_exit_0_passes_stdout_json() {
+    let _g = SPAWN.lock().unwrap();
+    let cases: &[(&str, Value, &[&str])] = &[
+        (
+            "dev_os_actions_list",
+            json!({"session_id": DS, "profile": "pdk"}),
+            &[
+                "--output",
+                "json",
+                "--profile",
+                "pdk",
+                "console",
+                "dev",
+                "os-actions",
+                "list",
+                DS,
+            ],
+        ),
+        (
+            "dev_os_actions_report",
+            report_ok(),
+            &[
+                "--output",
+                "json",
+                "console",
+                "dev",
+                "os-actions",
+                "report",
+                DS,
+                "--card",
+                ND,
+                "--action",
+                "restart",
+                "--unit",
+                "nv-stx-agent.service",
+            ],
+        ),
+        (
+            // a systemd escape's `\` reaches the child as the same byte
+            "dev_os_actions_report",
+            json!({
+                "session_id": DS,
+                "card": ND,
+                "action": "inspect",
+                "unit": r"dev-disk-by\x2duuid-1.device",
+            }),
+            &[
+                "--output",
+                "json",
+                "console",
+                "dev",
+                "os-actions",
+                "report",
+                DS,
+                "--card",
+                ND,
+                "--action",
+                "inspect",
+                "--unit",
+                r"dev-disk-by\x2duuid-1.device",
+            ],
+        ),
+    ];
+    for (name, args, want) in cases {
+        let d = scratch("osact");
+        let p = fake(
+            &d,
+            &format!(
+                "printf '%s' '{{\"session_id\":\"{DS}\",\"card\":\"{ND}\",\"action\":\"restart\"}}'\nexit 0"
+            ),
+        );
+        let r = drive(
+            &cfg(&p, Duration::from_secs(20)),
+            call_line(1, name, args.clone()).as_bytes(),
+        );
+        let argv = std::fs::read_to_string(d.join("argv")).unwrap();
+        assert_eq!(argv.lines().collect::<Vec<_>>(), *want, "{name}");
+        let res = &r[0]["result"];
+        assert_eq!(res["isError"], json!(false), "{name} {res}");
+        let sc = &res["structuredContent"];
+        assert_eq!(sc["exit_code"], json!(0));
+        assert_eq!(sc["kind"], json!("ok"));
+        assert_eq!(
+            sc["stdout_json"],
+            json!({"session_id": DS, "card": ND, "action": "restart"})
+        );
+        let text = res["content"][0]["text"].as_str().unwrap();
+        assert_eq!(text.lines().next(), Some(UNTRUSTED_HEADER));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// DENY: a malformed session ID, card, action or unit (empty, 257 bytes, `/`, a space, a leading `-`) and an unknown
+/// property are -32602 and never spawn the child; the error message never echoes the value. Paired with the same fake
+/// running a valid report.
+#[test]
+fn bad_dev_os_action_arguments_are_refused_with_32602_and_never_spawn() {
+    let _g = SPAWN.lock().unwrap();
+    let d = scratch("osinject");
+    let p = fake(&d, "exit 0");
+    let c = cfg(&p, Duration::from_secs(20));
+    let with = |k: &str, v: Value| {
+        let mut a = report_ok();
+        a.as_object_mut().unwrap().insert(k.to_owned(), v);
+        a
+    };
+    let bad = [
+        call_line(
+            1,
+            "dev_os_actions_report",
+            with("session_id", json!("-evil")),
+        ),
+        call_line(
+            2,
+            "dev_os_actions_report",
+            with("session_id", json!(format!("{DS}/../../evil"))),
+        ),
+        call_line(3, "dev_os_actions_report", with("card", json!("nd_evil"))),
+        call_line(4, "dev_os_actions_report", with("card", json!("-evil"))),
+        call_line(5, "dev_os_actions_report", with("action", json!("evil"))),
+        call_line(6, "dev_os_actions_report", with("unit", json!(""))),
+        call_line(
+            7,
+            "dev_os_actions_report",
+            with("unit", json!("e".repeat(257))),
+        ),
+        call_line(8, "dev_os_actions_report", with("unit", json!("evil/x"))),
+        call_line(9, "dev_os_actions_report", with("unit", json!("evil x"))),
+        call_line(10, "dev_os_actions_report", with("unit", json!("-evil"))),
+        call_line(11, "dev_os_actions_report", with("evil", json!(true))),
+        call_line(12, "dev_os_actions_report", json!({"session_id": DS})),
+        call_line(13, "dev_os_actions_list", json!({"session_id": "-evil"})),
+        call_line(
+            14,
+            "dev_os_actions_list",
+            json!({"session_id": DS, "evil": 1}),
+        ),
+        call_line(15, "dev_os_actions_list", json!({})),
+    ]
+    .concat();
+    let r = drive(&c, bad.as_bytes());
+    assert_eq!(r.len(), 15);
+    for v in &r {
+        assert_eq!(v["error"]["code"], json!(-32602), "{v}");
+        assert!(
+            !v["error"]["message"].as_str().unwrap().contains("evil"),
+            "{v}"
+        );
+    }
+    assert!(!d.join("argv").exists(), "the child was spawned");
+    let good = drive(
+        &c,
+        call_line(16, "dev_os_actions_report", report_ok()).as_bytes(),
+    );
+    assert_eq!(good[0]["result"]["isError"], json!(false));
+    assert!(d.join("argv").exists());
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A report killed at the adapter's own deadline may have been recorded, so a timed-out `dev_os_actions_report` is
+/// `outcome_unknown` in both structuredContent and the text, never `deadline_exceeded`; a timed-out
+/// `dev_os_actions_list` stays `deadline_exceeded`.
+#[test]
+fn a_timed_out_os_action_report_is_outcome_unknown_and_a_timed_out_list_is_deadline_exceeded() {
+    let _g = SPAWN.lock().unwrap();
+    let d = scratch("timeout-osact");
+    let p = fake(&d, "exec sleep 30");
+    for (tool, args, kind) in [
+        ("dev_os_actions_report", report_ok(), "outcome_unknown"),
+        (
+            "dev_os_actions_list",
+            json!({"session_id": DS}),
+            "deadline_exceeded",
+        ),
+    ] {
+        let r = drive(
+            &cfg(&p, Duration::from_millis(500)),
+            call_line(1, tool, args).as_bytes(),
+        );
+        let res = &r[0]["result"];
+        assert_eq!(res["isError"], json!(true), "{tool}: {res}");
+        let sc = &res["structuredContent"];
+        assert_eq!(sc["timed_out"], json!(true), "{tool}");
+        assert_eq!(sc["exit_code"], Value::Null, "{tool}");
+        assert_eq!(sc["kind"], json!(kind), "{tool}: {sc}");
+        assert_eq!(sc["kinds"], json!([kind]), "{tool}: {sc}");
+        let text = res["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains(&format!("(kind={kind})")), "{tool}: {text}");
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// An `nv-stxctl` older than #1590 has no `console dev os-actions` verb and exits 2 (usage): an error with kind
+/// invalid_argument, never a success, for both tools.
+#[test]
+fn an_older_nv_stxctl_without_os_actions_is_invalid_argument() {
+    let _g = SPAWN.lock().unwrap();
+    for (tool, args) in [
+        ("dev_os_actions_report", report_ok()),
+        ("dev_os_actions_list", json!({"session_id": DS})),
+    ] {
+        let d = scratch("older");
+        let p = fake(
+            &d,
+            "echo 'nv-stxctl: console serves login, logout, ...' >&2\nexit 2",
+        );
+        let r = drive(
+            &cfg(&p, Duration::from_secs(20)),
+            call_line(1, tool, args).as_bytes(),
+        );
+        let res = &r[0]["result"];
+        assert_eq!(res["isError"], json!(true), "{tool}");
+        let sc = &res["structuredContent"];
+        assert_eq!(sc["exit_code"], json!(2), "{tool}");
+        assert_eq!(sc["kind"], json!("invalid_argument"), "{tool}: {sc}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }
 
 #[test]
@@ -713,7 +1001,9 @@ fn a_write_ended_by_a_signal_is_outcome_unknown_and_a_read_stays_internal() {
             json!({"session_id": "ds_00000000000000000000000001"}),
             "outcome_unknown",
         ),
+        ("dev_os_actions_report", report_ok(), "outcome_unknown"),
         ("dev_sessions_list", json!({}), "internal"),
+        ("dev_os_actions_list", json!({"session_id": DS}), "internal"),
     ] {
         let r = drive(
             &cfg(&p, Duration::from_secs(20)),
