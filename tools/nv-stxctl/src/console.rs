@@ -43,6 +43,8 @@
 //!   when no verified connection was made, 2 for usage.
 //! - `console dev os-actions report|list <ds>` (WP-D1-04, [`dev_os_actions`]): the PDK console's
 //!   `/dev/v1/sessions/{ds}/os-actions` records.
+//! - `console dev artifacts record|list|show <ds> …` (WP-D1-04, [`dev_artifacts`]): the PDK console's
+//!   `/dev/v1/sessions/{ds}/artifacts` records.
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -113,6 +115,8 @@ pub(crate) enum ConsoleCommand {
     },
     /// `console dev os-actions …` (WP-D1-04; [`dev_os_actions`]).
     DevOsActions(dev_os_actions::DevOsActionsCommand),
+    /// `console dev artifacts …` (WP-D1-04; [`dev_artifacts`]).
+    DevArtifacts(dev_artifacts::DevArtifactsCommand),
     /// `console groups …` (WP-D3-29 task 5; [`groups`]).
     Groups(groups::GroupsCommand),
     /// `console dev sessions …` (WP-D1-04; [`dev_sessions`]).
@@ -240,7 +244,10 @@ pub(crate) fn parse_argv_with(
             }
             // the `console dev` verbs' options, in the order given, in ONE list (`--card` belongs to both
             // `dev sessions create` and `dev os-actions report`): each verb's parser takes its own and refuses the rest
-            _ if dev_sessions::FLAGS.contains(&a) || dev_os_actions::FLAGS.contains(&a) => {
+            _ if dev_sessions::FLAGS.contains(&a)
+                || dev_os_actions::FLAGS.contains(&a)
+                || dev_artifacts::FLAGS.contains(&a) =>
+            {
                 let v = it.next().filter(|v| !v.is_empty());
                 dev_flags.push((a, *v.ok_or_else(|| format!("{a} needs a value"))?));
                 continue;
@@ -270,6 +277,9 @@ pub(crate) fn parse_argv_with(
         ),
         ["console", "dev", "os-actions", rest @ ..] => {
             ConsoleCommand::DevOsActions(dev_os_actions::parse(rest, &dev_flags)?)
+        }
+        ["console", "dev", "artifacts", rest @ ..] => {
+            ConsoleCommand::DevArtifacts(dev_artifacts::parse(rest, &dev_flags)?)
         }
         ["console", "groups", rest @ ..] => {
             ConsoleCommand::Groups(groups::parse(rest, if_match.take())?)
@@ -313,7 +323,7 @@ pub(crate) fn parse_argv_with(
                  [--user-code <code>]`, `console authorizations approve <user_code> --fingerprint nvfp1:… \
                  [--actions <a,b>] [--reason <text>]` and `console authorizations deny <user_code> [--reason \
                  <text>]`, `console groups …`, `console dev sessions create|list|show|stop` and `console dev \
-                 os-actions report|list`; node verbs need node \
+                 os-actions report|list` and `console dev artifacts record|list|show`; node verbs need node \
                  authority"
                     .to_owned(),
             );
@@ -324,11 +334,14 @@ pub(crate) fn parse_argv_with(
         dev_flags.first(),
         matches!(
             command,
-            ConsoleCommand::DevSessions(_) | ConsoleCommand::DevOsActions(_)
+            ConsoleCommand::DevSessions(_)
+                | ConsoleCommand::DevOsActions(_)
+                | ConsoleCommand::DevArtifacts(_)
         ),
     ) {
         return Err(format!(
-            "{f} belongs to `console dev sessions create` or `console dev os-actions report` only"
+            "{f} belongs to `console dev sessions create`, `console dev os-actions report` or `console dev \
+             artifacts record` only"
         ));
     }
     if if_match.is_some() {
@@ -540,6 +553,9 @@ pub(crate) fn run(
         ConsoleCommand::DevOsActions(d) => {
             return dev_os_actions::run(c, d, &host, token.as_deref(), out, err);
         }
+        ConsoleCommand::DevArtifacts(d) => {
+            return dev_artifacts::run(c, d, &host, token.as_deref(), out, err);
+        }
         ConsoleCommand::Groups(g) => return groups::run(c, g, &host, token.as_deref(), out, err),
         ConsoleCommand::DevSessions(d) => {
             return dev_sessions::run(c, d, &host, token.as_deref(), out, err);
@@ -631,6 +647,7 @@ pub(crate) fn run(
     }
 }
 
+mod dev_artifacts;
 mod dev_os_actions;
 mod dev_sessions;
 mod groups;

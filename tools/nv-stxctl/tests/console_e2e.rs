@@ -8,6 +8,8 @@
 //! - WP-D1-04 `console dev sessions`: ALLOW `list` equals the console's own answer; DENY `create` on a card the
 //!   console never registered, and `show`/`stop` of a session the caller does not own, are its concealed 404 (5).
 //! - WP-D1-04 `console dev os-actions`: DENY `report` and `list` on a session the console does not hold are its
+//!   concealed 404 (5).
+//! - WP-D1-04 `console dev artifacts`: DENY `record`, `list` and `show` on a session the console does not hold are its
 //!   concealed 404 (5). There is no real ALLOW: a live session needs an enrolled card that delegates `dev`.
 //!
 //! The console binary: both packages are binary-only, so the test builds it with the cargo that runs the tests
@@ -532,4 +534,74 @@ fn console_devices_list_reaches_the_real_console_pinned_by_its_anchor() {
         token.trim_end()
     ));
     assert_eq!(sessions_after, sessions_before, "nothing created");
+
+    // WP-D1-04 `console dev artifacts`, DENY: record, list and show on a session the console does not hold (another
+    // administrator's is answered alike by the router's owner rule) are its concealed 404, exit 5, and nothing is
+    // recorded. The record carries every optional member: the console parses and checks the whole body before it
+    // looks the session up, so its 404 (not a 400 `protocol_violation`, exit 2) also shows the body the CLI built
+    // passes the console's own rules. No ALLOW here: a live session needs a registered card whose binding delegates
+    // `dev`, which this test cannot enroll without a card
+    let ds = "ds_00000000000000000000000002";
+    let digest = format!("sha256:{}", "0123456789abcdef".repeat(4));
+    let hex = "fedcba9876543210".repeat(4);
+    let get = |path: &str| {
+        console.ask(&format!(
+            "GET {path} HTTP/1.1\r\nhost: {NAME}:{}\r\nauthorization: Bearer {}\r\n\
+             connection: close\r\n\r\n",
+            console.port,
+            token.trim_end()
+        ))
+    };
+    let sessions_before = get("/dev/v1/sessions");
+    assert_eq!(sessions_before.0, 200, "{}", sessions_before.1);
+    let record = [
+        "console",
+        "dev",
+        "artifacts",
+        "record",
+        ds,
+        "--artifact-digest",
+        &digest,
+        "--package",
+        "hello-plugin",
+        "--artifact-target",
+        "aarch64-unknown-linux-gnu",
+        "--abi",
+        "nvx-abi-1",
+        "--source-digest",
+        &hex,
+        "--symbol-digest",
+        &hex,
+        "--build-seq",
+        "1",
+    ];
+    let list = ["console", "dev", "artifacts", "list", ds];
+    let show = ["console", "dev", "artifacts", "show", ds, &digest];
+    for (verb, path) in [
+        (&record[..], None),
+        (&list[..], Some(format!("/dev/v1/sessions/{ds}/artifacts"))),
+        (
+            &show[..],
+            Some(format!("/dev/v1/sessions/{ds}/artifacts/{digest}")),
+        ),
+    ] {
+        let o = auth(verb);
+        let stderr = String::from_utf8_lossy(&o.stderr);
+        assert_eq!(o.status.code(), Some(5), "{verb:?}: {stderr}");
+        assert!(stderr.contains("HTTP 404"), "{verb:?}: {stderr}");
+        let ours: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+        assert_eq!(ours["code"], "not_found", "{ours}");
+        assert!(ours.get("detail_code").is_none(), "concealed: {ours}");
+        // the console's own answer for the same read, over this test's client, is the same concealed 404
+        if let Some(path) = path {
+            let (st, oracle) = get(&path);
+            assert_eq!(st, 404, "{oracle}");
+            let theirs: serde_json::Value = serde_json::from_str(&oracle).unwrap();
+            assert_eq!(
+                (&ours["code"], &ours["status"], &ours["detail"]),
+                (&theirs["code"], &theirs["status"], &theirs["detail"])
+            );
+        }
+    }
+    assert_eq!(get("/dev/v1/sessions"), sessions_before, "nothing created");
 }
