@@ -1321,6 +1321,20 @@
     "/v1/system/audit": {
       "get": {
         "operationId": "system.audit.list",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "page_size",
+            "required": false,
+            "schema": { "default": 100, "maximum": 500, "minimum": 1, "type": "integer" }
+          },
+          {
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": { "type": "string" }
+          }
+        ],
         "responses": {
           "200": {
             "content": {

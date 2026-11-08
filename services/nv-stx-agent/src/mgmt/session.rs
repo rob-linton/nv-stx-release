@@ -681,11 +681,18 @@ fn system_audit(query: Option<&str>, v: &VerifiedSession, host: &ClaimHost) -> A
             return Answer::Refused(Refusal::problem(nv_stx_errors::mgt::MGT_INVALID_CURSOR));
         }
     };
-    let Ok(records) = host.store.audit_records() else {
+    // the page and one more, to know whether a next cursor is due (never the whole history)
+    let Ok(read) = host
+        .store
+        .audit_records(q.after, q.page_size.saturating_add(1))
+    else {
         return Answer::Refused(Refusal::problem(err::ERR_DEPENDENCY_UNAVAILABLE));
     };
     json_200(&super::audit_read::list_view(
-        &records, q, &principal, &host.node,
+        &read.records,
+        q,
+        &principal,
+        &host.node,
     ))
 }
 
