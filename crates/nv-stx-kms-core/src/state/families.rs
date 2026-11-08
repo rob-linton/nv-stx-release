@@ -13,11 +13,13 @@ use nv_stx_types::id::{
 };
 use nv_stx_types::scope::NamespaceScope;
 
+use crate::hierarchy::Id16;
+
 /// A state-store family (SEAM-22 §3.12; codes are append-only).
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Family {
-    /// `01`: the `AuthorityRecord` (0x2201).
+    /// `01`: the `AuthorityRecord` (0x2201); `01 ‖ "ausk" ‖ key_id`: an `AuskRecord` (0x2206; chosen here).
     Authority = 0x01,
     /// `10 ‖ tenant ‖ namespace`: `NamespaceKeyDomainRecord` (0x2210).
     Domain = 0x10,
@@ -69,8 +71,8 @@ impl Family {
     }
 
     /// Whether values are sealed with `kms-store-gcm-v1` under the SEK. Meta stays plaintext so a sealed member can
-    /// run the format guard before unseal (its record is authenticated by a sealed copy, [`META_STORE_SEALED`]); the
-    /// expiry index holds empty values.
+    /// run the format guard before unseal (Meta is authenticated by its AuSK signature, [`META_STORE_SIG`], which
+    /// needs no SEK); the expiry index holds empty values.
     pub const fn sealed(self) -> bool {
         !matches!(self, Family::Meta | Family::LeaseExpiry)
     }
@@ -98,11 +100,13 @@ impl Family {
 pub const META_STORE_FORMAT: &str = "store_format";
 /// Meta name of the `StoreMetaRecord` (0x227F): `min_software` and the last applied stamp.
 pub const META_STORE: &str = "store";
-/// Meta name of the SEK-sealed copy of the `StoreMetaRecord` (`kms-store-gcm-v1`, context bound to this key, family
-/// `0x7F` and struct 0x227F; chosen here). Written with every [`META_STORE`] write, in the same transaction; the store
-/// opens only when the two agree. It stands in for the AuSK signature SEAM-22 §3.12 names for Meta, which is still
-/// owed.
-pub const META_STORE_SEALED: &str = "store_sealed";
+/// Meta name of the AuSK signature over Meta (SEAM-22 §3.12 "plaintext, signed by AuSK"; chosen here): the
+/// [`RecordSignature`](crate::seal::manifest::RecordSignature) list of the unseal manifest's form, over
+/// `"nvstx-kms-store-meta-v1" ‖ store_format u16 ‖ StoreMetaRecord bytes`. Written with every [`META_STORE`] write, in
+/// the same transaction; the store opens only when it verifies against a pinned AuSK key.
+pub const META_STORE_SIG: &str = "store_sig";
+/// Name prefix of a sealed AuSK record in family `0x01` (`01 ‖ "ausk" ‖ key_id`; chosen here).
+pub const AUTHORITY_AUSK: &[u8] = b"ausk";
 
 fn key(f: Family, cap: usize) -> Vec<u8> {
     let mut k = Vec::with_capacity(cap);
@@ -118,6 +122,20 @@ fn push_scope(k: &mut Vec<u8>, scope: &NamespaceScope) {
 /// `01`.
 pub fn authority_key() -> Vec<u8> {
     key(Family::Authority, 1)
+}
+
+/// `01 ‖ "ausk"`: every sealed AuSK record.
+pub fn ausk_prefix() -> Vec<u8> {
+    let mut k = key(Family::Authority, 1 + AUTHORITY_AUSK.len() + 16);
+    k.extend_from_slice(AUTHORITY_AUSK);
+    k
+}
+
+/// `01 ‖ "ausk" ‖ key_id` (21 bytes): the SEK-sealed AuSK private key of that `key_id`.
+pub fn ausk_key(key_id: &Id16) -> Vec<u8> {
+    let mut k = ausk_prefix();
+    k.extend_from_slice(&key_id.0);
+    k
 }
 
 /// `10 ‖ tenant ‖ namespace`.
