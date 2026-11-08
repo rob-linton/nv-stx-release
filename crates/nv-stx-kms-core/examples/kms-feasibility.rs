@@ -30,6 +30,11 @@
 //!   `arr_commitment` is not computed: its context bytes are not fixed yet (slice 1b). No share leaves the process.
 //!   The reconstructed candidate ARR lives in a zeroizing heap buffer (`shamir::combine_verified`); the slice 1b
 //!   unseal path must reconstruct into the arena.
+//! - `wipe --state-dir D --verified-copy M --ausk-public P` and `restore --state-dir D --from M --ausk-public P`:
+//!   method §4 steps 6 and 7 for the escrow part (EX-M0-13 single-card rehearsal). `wipe` removes only this tool's
+//!   `unseal/` state, only after M verifies and matches the live manifest's SHA-256, and refuses a directory
+//!   holding anything else; `restore` reinstates a manifest copy only after its AuSK signature and
+//!   release floor check, never over an existing one (`wipe_core`, `restore_core`).
 //!
 //! Every argument is checked before anything runs: one that looks like a secret is refused (exit 2), following SEAM-22
 //! §3.14 ("a secret-looking argument is rejected"). This tool's rule: a run of 64 or more hex digits, or, within one
@@ -52,7 +57,7 @@ use std::process::ExitCode;
 
 use std::fs::OpenOptions;
 use std::io::Write;
-use std::os::unix::fs::{DirBuilderExt, FileTypeExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use aws_lc_rs::signature::{ECDSA_P384_SHA384_ASN1_SIGNING, EcdsaKeyPair, KeyPair};
@@ -113,13 +118,17 @@ fn main() -> ExitCode {
         Some((cmd, rest)) if cmd == "ceremony-selftest" => cmd_ceremony(rest),
         Some((cmd, rest)) if cmd == "genesis" => cmd_genesis(rest),
         Some((cmd, rest)) if cmd == "unseal" => cmd_unseal(rest),
+        Some((cmd, rest)) if cmd == "wipe" => cmd_wipe(rest),
+        Some((cmd, rest)) if cmd == "restore" => cmd_restore(rest),
         _ => {
             eprintln!(
                 "usage: kms-feasibility status [--profile development] [--arena-bytes N]\n       \
                  kms-feasibility scan --canary-fd N [--planted P]... PATH...\n       \
                  kms-feasibility ceremony-selftest --k K --n N\n       \
                  kms-feasibility genesis --state-dir D --k K --n N --share-out-fd F... --ausk-public-out P\n       \
-                 kms-feasibility unseal --state-dir D --ausk-public P --share-fd F..."
+                 kms-feasibility unseal --state-dir D --ausk-public P --share-fd F...\n       \
+                 kms-feasibility wipe --state-dir D --verified-copy M --ausk-public P\n       \
+                 kms-feasibility restore --state-dir D --from M --ausk-public P"
             );
             EXIT_REFUSED
         }
@@ -1201,6 +1210,154 @@ fn unseal_core(
     })
 }
 
+/// The names `wipe` may remove from `<state-dir>/unseal`: the manifest, and the temporary name an interrupted
+/// `publish_no_clobber` can leave. Any other entry means the directory is not one this tool wrote.
+const WIPE_NAMES: [&str; 2] = ["manifest.v1", "manifest.tmp"];
+
+/// Wipe proper (argv-free): removes this tool's state under `<state-dir>/unseal` and nothing else. It refuses, and
+/// removes nothing, unless `unseal` is a real directory (not a symbolic link) holding a regular `manifest.v1` and no
+/// entry outside `WIPE_NAMES`. The state directory itself is kept: it is the SEAM-19 path the operator creates
+/// (method §4 step 6). Returns the number of files removed.
+///
+/// A wipe is irreversible: genesis drops the AuSK, so the manifest exists nowhere else unless a copy was taken. Wipe
+/// therefore requires `verified_copy`, a copy held outside the state directory, and removes nothing unless that copy
+/// passes `restore`'s checks (`read_verified_manifest` under `ausk_public`), its SHA-256 equals the live manifest's,
+/// and it is not the live manifest's own inode (a hard link or the file itself is no copy).
+fn wipe_core(state_dir: &Path, verified_copy: &Path, ausk_public: &[u8]) -> Result<usize, String> {
+    let unseal_dir = state_dir.join("unseal");
+    let meta =
+        fs::symlink_metadata(&unseal_dir).map_err(|e| format!("{}: {e}", unseal_dir.display()))?;
+    if !meta.file_type().is_dir() {
+        return Err(format!("{} is not a directory", unseal_dir.display()));
+    }
+    let mut found = Vec::new();
+    for entry in fs::read_dir(&unseal_dir).map_err(|e| format!("{}: {e}", unseal_dir.display()))? {
+        let entry = entry.map_err(|e| format!("{}: {e}", unseal_dir.display()))?;
+        let name = entry.file_name();
+        let name = name.to_str().unwrap_or_default();
+        let is_file = entry.file_type().map(|t| t.is_file()).unwrap_or(false);
+        if !WIPE_NAMES.contains(&name) || !is_file {
+            return Err(format!(
+                "{} holds {:?}, which this tool did not write; nothing removed",
+                unseal_dir.display(),
+                entry.file_name()
+            ));
+        }
+        found.push(entry.path());
+    }
+    let live = manifest_path(state_dir);
+    if !found.iter().any(|p| p == &live) {
+        return Err(format!(
+            "{} has no manifest.v1; not a kms-feasibility state directory, nothing removed",
+            unseal_dir.display()
+        ));
+    }
+    // The irreversibility gate: a verified, byte-identical copy that is not the live file itself.
+    let refuse = |why: String| format!("--verified-copy refused: {why}; nothing removed");
+    let (copy_raw, _) = read_verified_manifest(verified_copy, ausk_public).map_err(refuse)?;
+    let live_raw = read_manifest_bytes(&live).map_err(refuse)?;
+    let sha = |b: &[u8]| aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, b);
+    if sha(&copy_raw).as_ref() != sha(&live_raw).as_ref() {
+        return Err(refuse(
+            "its SHA-256 differs from the live manifest".to_owned(),
+        ));
+    }
+    let (cm, lm) = (
+        fs::metadata(verified_copy).map_err(|e| refuse(e.to_string()))?,
+        fs::metadata(&live).map_err(|e| refuse(e.to_string()))?,
+    );
+    if (cm.dev(), cm.ino()) == (lm.dev(), lm.ino()) {
+        return Err(refuse("it is the live manifest itself".to_owned()));
+    }
+    // The temporary name goes first and the manifest last, so an interrupted wipe can be re-run.
+    found.sort_by_key(|p| p == &live);
+    for p in &found {
+        fs::remove_file(p).map_err(|e| format!("{}: {e}", p.display()))?;
+    }
+    fs::remove_dir(&unseal_dir).map_err(|e| format!("{}: {e}", unseal_dir.display()))?;
+    File::open(state_dir)
+        .and_then(|d| d.sync_all())
+        .map_err(|e| format!("{}: {e}", state_dir.display()))?;
+    Ok(found.len())
+}
+
+/// Restore proper (argv-free): reinstates an `UnsealManifest` copy taken off the card (method §4 step 7, the escrow
+/// part of the bundle). The copy is checked before anything is written: it must decode, carry a valid AuSK
+/// signature under the pinned public key and name a release floor this tool meets. It is then published with
+/// `publish_no_clobber`, so an existing manifest is never replaced. No share is read: the manifest is non-secret
+/// (SEAM-22 §3.14) and `unseal` checks the shares against it afterwards.
+///
+/// The bytes are restored unchanged, so the epoch does not move. INV-KMS-32's raise needs the AuSK and the lease and
+/// revocation state, which arrive with the `KmsBackupBundle` and `lease` slices; this tool holds no lease state yet,
+/// so nothing issued before the wipe can be dominated or revived.
+fn restore_core(
+    state_dir: &Path,
+    from: &Path,
+    ausk_public: &[u8],
+) -> Result<UnsealManifest, String> {
+    let manifest_file = manifest_path(state_dir);
+    if fs::symlink_metadata(&manifest_file).is_ok() {
+        return Err(format!(
+            "{} exists; restore never replaces a manifest (wipe first)",
+            manifest_file.display()
+        ));
+    }
+    let (raw, m) = read_verified_manifest(from, ausk_public)?;
+    let unseal_dir = state_dir.join("unseal");
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&unseal_dir)
+        .map_err(|e| format!("{}: {e}", unseal_dir.display()))?;
+    publish_no_clobber(&manifest_file, &raw, 0o600)?;
+    Ok(m)
+}
+
+/// Reads at most `MANIFEST_MAX` bytes of a manifest file.
+fn read_manifest_bytes(path: &Path) -> Result<Vec<u8>, String> {
+    let mut raw = Vec::new();
+    File::open(path)
+        .and_then(|f| f.take(MANIFEST_MAX + 1).read_to_end(&mut raw))
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    if raw.len() as u64 > MANIFEST_MAX {
+        return Err("manifest larger than this tool reads".to_owned());
+    }
+    Ok(raw)
+}
+
+/// Reads a manifest copy and checks it as `restore` would: it decodes, carries a valid AuSK signature under the
+/// pinned public key and names a release floor this tool meets. Returns the bytes and the decoded manifest.
+fn read_verified_manifest(
+    path: &Path,
+    ausk_public: &[u8],
+) -> Result<(Vec<u8>, UnsealManifest), String> {
+    let raw = read_manifest_bytes(path)?;
+    // SEAM-22 INV-KMS-29: an unknown struct code, schema version or malformed manifest is refused.
+    let m = UnsealManifest::from_cbe_bytes(&raw).map_err(|e| format!("manifest refused: {e}"))?;
+    let signer = m
+        .signatures
+        .iter()
+        .find(|s| s.sig_alg == SigAlg::EcdsaP384Sha384)
+        .map(|s| s.signer_key_id)
+        .ok_or("manifest has no ecdsa-p384-sha384 signature")?;
+    let pinned = [PinnedKey {
+        sig_alg: SigAlg::EcdsaP384Sha384,
+        signer_key_id: signer,
+        public_key: ausk_public,
+    }];
+    m.verify_signatures(&pinned)
+        .map_err(|e| format!("manifest signature refused: {e}"))?;
+    if m.min_software.artifact_name != TOOL_ARTIFACT
+        || m.min_software.security_version > TOOL_SECURITY_VERSION
+    {
+        return Err(format!(
+            "release floor {}@{} is above this tool ({TOOL_ARTIFACT}@{TOOL_SECURITY_VERSION})",
+            m.min_software.artifact_name, m.min_software.security_version
+        ));
+    }
+    Ok((raw, m))
+}
+
 fn cmd_genesis(args: &[String]) -> u8 {
     let run = || -> Result<u8, String> {
         let (opts, pos) = parse(args)?;
@@ -1295,6 +1452,66 @@ fn cmd_unseal(args: &[String]) -> u8 {
                 r.rejected
             );
             EXIT_OK
+        }
+    }
+}
+
+fn cmd_wipe(args: &[String]) -> u8 {
+    let run = || -> Result<usize, String> {
+        let (opts, pos) = parse(args)?;
+        known(&opts, &["state-dir", "verified-copy", "ausk-public"])?;
+        if !pos.is_empty() {
+            return Err("wipe takes no positional arguments".to_owned());
+        }
+        let state_dir = PathBuf::from(one(&opts, "state-dir")?.ok_or("--state-dir is required")?);
+        let copy = PathBuf::from(one(&opts, "verified-copy")?.ok_or(
+            "--verified-copy is required: a wipe without a verified copy is irreversible",
+        )?);
+        let public = fs::read(one(&opts, "ausk-public")?.ok_or("--ausk-public is required")?)
+            .map_err(|e| format!("--ausk-public: {e}"))?;
+        wipe_core(&state_dir, &copy, &public)
+    };
+    match run() {
+        Ok(n) => {
+            println!("wipe removed={n} verdict=WIPED");
+            EXIT_OK
+        }
+        Err(e) => {
+            eprintln!("kms-feasibility wipe: {e}");
+            EXIT_REFUSED
+        }
+    }
+}
+
+fn cmd_restore(args: &[String]) -> u8 {
+    let run = || -> Result<UnsealManifest, String> {
+        let (opts, pos) = parse(args)?;
+        known(&opts, &["state-dir", "from", "ausk-public"])?;
+        if !pos.is_empty() {
+            return Err("restore takes no positional arguments".to_owned());
+        }
+        let state_dir = PathBuf::from(one(&opts, "state-dir")?.ok_or("--state-dir is required")?);
+        let from = PathBuf::from(one(&opts, "from")?.ok_or("--from is required")?);
+        let public = fs::read(one(&opts, "ausk-public")?.ok_or("--ausk-public is required")?)
+            .map_err(|e| format!("--ausk-public: {e}"))?;
+        restore_core(&state_dir, &from, &public)
+    };
+    match run() {
+        Ok(m) => {
+            println!(
+                "restore authority={} epoch={} recovery_generation={} k={} n={} custody={CUSTODY_DEV} \
+                 development_boundary=true verdict=RESTORED_SEALED",
+                hex16(&m.authority_id),
+                m.epoch,
+                m.recovery_generation,
+                m.threshold,
+                m.share_count
+            );
+            EXIT_OK
+        }
+        Err(e) => {
+            println!("restore verdict=REFUSED reason={e}");
+            EXIT_FOUND_OR_FAILED
         }
     }
 }
@@ -1745,6 +1962,122 @@ mod tests {
         );
         // PRESERVE: the 1-of-1 development authority unseals with its single share.
         assert!(unseal_core(&a.state.0, &a.public, &shares_of(&a, &[0])).is_ok());
+    }
+
+    #[test]
+    fn ex_m0_13_genesis_wipe_restore_unseal() {
+        let a = make_authority("wr", 2, 3, TOOL_SECURITY_VERSION);
+        let path = manifest_path(&a.state.0);
+        let (_off, copy) = copy_off(&a);
+        assert_eq!(wipe_core(&a.state.0, &copy, &a.public).unwrap(), 1);
+        assert!(!a.state.0.join("unseal").exists());
+        assert!(a.state.0.exists(), "the state directory itself is kept");
+        // DENY: after the wipe nothing unseals, even with k shares.
+        assert!(unseal_core(&a.state.0, &a.public, &shares_of(&a, &[0, 1])).is_err());
+        // PRESERVE: restore from the copy, then k shares unseal.
+        let m = restore_core(&a.state.0, &copy, &a.public).unwrap();
+        assert_eq!((m.threshold, m.share_count, m.epoch), (2, 3, 1));
+        assert_eq!(fs::read(&path).unwrap(), fs::read(&copy).unwrap());
+        assert!(unseal_core(&a.state.0, &a.public, &shares_of(&a, &[1, 2])).is_ok());
+        // DENY: restore never replaces an existing manifest.
+        let e = restore_core(&a.state.0, &copy, &a.public).unwrap_err();
+        assert!(e.contains("never replaces"), "{e}");
+    }
+
+    #[test]
+    fn restore_refuses_a_tampered_copy_or_a_foreign_key_and_writes_nothing() {
+        let a = make_authority("rd", 2, 3, TOOL_SECURITY_VERSION);
+        let b = make_authority("rd-b", 2, 3, TOOL_SECURITY_VERSION);
+        let good = fs::read(manifest_path(&a.state.0)).unwrap();
+        let off_card = TempDir::new("rd-copy");
+        let (_off, copy) = copy_off(&a);
+        wipe_core(&a.state.0, &copy, &a.public).unwrap();
+        // DENY: one flipped byte in the body or in the signature.
+        for at in [22usize, good.len() - 3] {
+            let mut t = good.clone();
+            t[at] ^= 1;
+            let p = off_card.file(&format!("t{at}"), &t);
+            assert!(
+                restore_core(&a.state.0, &p, &a.public).is_err(),
+                "byte {at}"
+            );
+        }
+        // DENY: another authority's AuSK public key.
+        let p = off_card.file("good", &good);
+        assert!(restore_core(&a.state.0, &p, &b.public).is_err());
+        // DENY: a manifest with a release floor above this tool.
+        let high = make_authority("rd-floor", 2, 3, TOOL_SECURITY_VERSION + 1);
+        let hp = off_card.file("high", &fs::read(manifest_path(&high.state.0)).unwrap());
+        let e = restore_core(&a.state.0, &hp, &high.public).unwrap_err();
+        assert!(e.contains("release floor"), "{e}");
+        assert!(
+            !manifest_path(&a.state.0).exists(),
+            "no refused copy was written"
+        );
+        // PRESERVE: the untouched copy under the right key restores.
+        assert!(restore_core(&a.state.0, &p, &a.public).is_ok());
+    }
+
+    #[test]
+    fn wipe_refuses_a_directory_this_tool_did_not_write() {
+        // DENY: no unseal directory; an unseal directory with no manifest; a foreign entry beside the manifest.
+        let a = make_authority("wipe-foreign", 1, 1, TOOL_SECURITY_VERSION);
+        let (_off, copy) = copy_off(&a);
+        let d = TempDir::new("wipe-empty");
+        assert!(wipe_core(&d.0, &copy, &a.public).is_err());
+        fs::create_dir(d.0.join("unseal")).unwrap();
+        assert!(wipe_core(&d.0, &copy, &a.public).is_err());
+        a.state.file("unseal/other", b"x");
+        let e = wipe_core(&a.state.0, &copy, &a.public).unwrap_err();
+        assert!(e.contains("nothing removed"), "{e}");
+        assert!(manifest_path(&a.state.0).exists(), "the manifest is kept");
+        // PRESERVE: once the foreign entry is gone, wipe removes the manifest and the leftover temporary name.
+        fs::remove_file(a.state.0.join("unseal/other")).unwrap();
+        a.state.file("unseal/manifest.tmp", b"partial");
+        assert_eq!(wipe_core(&a.state.0, &copy, &a.public).unwrap(), 2);
+    }
+
+    /// A copy of the live manifest held outside the state directory, as fetched off the card.
+    fn copy_off(a: &Authority) -> (TempDir, PathBuf) {
+        let off = TempDir::new("off-card");
+        let p = off.file(
+            "manifest.copy",
+            &fs::read(manifest_path(&a.state.0)).unwrap(),
+        );
+        (off, p)
+    }
+
+    #[test]
+    fn wipe_refuses_without_a_verified_matching_copy_and_removes_nothing() {
+        let a = make_authority("wg", 2, 3, TOOL_SECURITY_VERSION);
+        let b = make_authority("wg-b", 2, 3, TOOL_SECURITY_VERSION);
+        let live = manifest_path(&a.state.0);
+        let before = fs::read(&live).unwrap();
+        let (off, copy) = copy_off(&a);
+        let (_off_b, copy_b) = copy_off(&b);
+        let mut flipped = before.clone();
+        let at = flipped.len() - 3;
+        flipped[at] ^= 1;
+        let cases: Vec<(&str, PathBuf, &[u8])> = vec![
+            // a missing copy
+            ("missing", off.0.join("absent"), &a.public),
+            // a copy that does not verify (one flipped signature byte)
+            ("unverifiable", off.file("flipped", &flipped), &a.public),
+            // a verified copy under the wrong pinned key
+            ("foreign key", copy.clone(), &b.public),
+            // a valid, verified manifest that is not this one (another authority's, under its own key)
+            ("mismatched", copy_b, &b.public),
+            // the live manifest itself is no copy
+            ("itself", live.clone(), &a.public),
+        ];
+        for (what, p, key) in cases {
+            let e = wipe_core(&a.state.0, &p, key).unwrap_err();
+            assert!(e.contains("nothing removed"), "{what}: {e}");
+            assert_eq!(fs::read(&live).unwrap(), before, "{what}: manifest kept");
+        }
+        // PRESERVE: the verified, byte-identical copy lets the wipe proceed.
+        assert_eq!(wipe_core(&a.state.0, &copy, &a.public).unwrap(), 1);
+        assert!(!live.exists());
     }
 
     #[test]
