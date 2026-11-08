@@ -1762,6 +1762,16 @@ impl PackageHost {
         }
     }
 
+    /// The `artifact_kind` of `owner`'s session `id`, if it has one: a console channel request's group follows it
+    /// (WP-D1-02 E1; SEAM-17 §3.14 `ByArtifactKind`). Another principal's session is `None`, like an absent one.
+    pub(crate) fn session_kind(&self, owner: PrincipalId, id: &str) -> Option<ArtifactKind> {
+        self.lock()
+            .sessions
+            .get(id)
+            .filter(|u| u.owner == owner)
+            .map(|u| u.reservation.artifact_kind)
+    }
+
     /// `POST .../uploads`.
     fn reserve(&self, owner: PrincipalId, key: &str, body: &[u8]) -> Answer {
         let refuse = |r: Refusal| Answer::Refused(r);
@@ -2901,7 +2911,19 @@ pub(crate) async fn route<S: AsyncRead + Unpin>(
         // SEAM-17 INV-MGT-34: no packages store on this host is an error, never a silent success
         return refuse(Refusal::problem(err::ERR_DEPENDENCY_UNAVAILABLE));
     };
-    let owner = session.principal_id;
+    serve(s, head, session.principal_id, p).await
+}
+
+/// The upload routes for `owner`, once the caller is authorized: a `node.admin` session ([`route`]) or a console
+/// channel request that passed SEAM-23 §3.12 as the binding's console delegate (WP-D1-02 E1). Each session is
+/// visible to its owner only.
+pub(crate) async fn serve<S: AsyncRead + Unpin>(
+    s: &mut S,
+    head: Head,
+    owner: PrincipalId,
+    p: &Arc<PackageHost>,
+) -> Answer {
+    let refuse = |r: Refusal| Answer::Refused(r);
     let rest = head
         .target
         .strip_prefix(UPLOADS_PATH)
