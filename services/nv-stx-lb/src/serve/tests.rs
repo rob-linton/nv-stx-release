@@ -1539,6 +1539,7 @@ fn cfg(interface: &str, address: &str, port: u16) -> LbConfig {
             disabled: false,
         },
         runtime_dir: PathBuf::from("/run/nvstx-bed"),
+        placement: None,
         identity: IdentityFiles {
             service_cert_chain: PathBuf::from("/x"),
             service_key: PathBuf::from("/x"),

@@ -47,7 +47,7 @@ bed-config-source = ["bed-file-identity", "provider-cp-013", "provider-cp-014", 
 dev-gate = ["bed-config-source", "dep:nv-stx-dev-gate"]
 
 [dependencies]
-nv-stx-runtime = { workspace = true }
+nv-stx-runtime = { workspace = true, features = ["placement"] }
 nv-stx-kernel = { workspace = true, features = ["object", "keys", "buffers"] }
 nv-stx-object-io = { workspace = true }
 nv-stx-extension = { workspace = true, features = ["full"] }

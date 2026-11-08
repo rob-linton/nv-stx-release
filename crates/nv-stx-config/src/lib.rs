@@ -22,6 +22,7 @@ pub mod devmode_record;
 pub mod effective;
 pub mod ip_accounting;
 pub mod layering;
+pub mod placement;
 pub mod preset;
 pub mod readiness;
 pub mod staged_artifact;

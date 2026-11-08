@@ -612,6 +612,7 @@ impl<T> core::ops::Deref for Picked<'_, T> {
 impl<T> Drop for Picked<'_, T> {
     fn drop(&mut self) {
         self.load.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        nv_stx_runtime::placement::leave();
     }
 }
 
@@ -707,6 +708,8 @@ impl<T> ExecPool<T> {
                 )
                 .is_ok()
             {
+                // Quiet placement (SEAM-19 §3.10): one relay in flight more (a no-op when it is off)
+                nv_stx_runtime::placement::enter();
                 return Picked {
                     member: member.current(),
                     load,

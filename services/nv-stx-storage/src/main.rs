@@ -115,6 +115,10 @@ fn run(args: impl IntoIterator<Item = std::ffi::OsString>) -> u8 {
             );
             #[cfg(feature = "bed-file-identity")]
             tracing::info!(identity = ?cfg.identity, "bed file identity (paths only)");
+            // Quiet placement (SEAM-19 §3.10, default off): storage's load is its session threads holding a request
+            if let Some(p) = &cfg.placement {
+                nv_stx_runtime::placement::install(p.cpus.clone(), p.threshold, p.settle_ms);
+            }
             serve::run(&cfg)
         }
         Err(e) => {
