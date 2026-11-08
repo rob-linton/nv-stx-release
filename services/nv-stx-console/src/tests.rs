@@ -296,3 +296,4 @@ mod registry;
 mod restart;
 mod role;
 mod roles;
+mod trust;

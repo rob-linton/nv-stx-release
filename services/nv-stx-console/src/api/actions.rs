@@ -65,6 +65,7 @@ const DEVICES_APPROVE: &str = "console:devices.approve";
 const DEVICES_ADMIN: &str = "console:devices.admin";
 const DEV_SESSION: &str = "dev.session";
 const ADMINISTRATORS_ADMIN: &str = "console:administrators.admin";
+const TRUST_ADMIN: &str = "console:trust.admin";
 
 /// Every console route this build serves behind a session, in SEAM-23 §11's order; the first matching row decides.
 pub(crate) const ROUTE_ACTIONS: &[RouteAction] = &[
@@ -132,6 +133,8 @@ pub(crate) const ROUTE_ACTIONS: &[RouteAction] = &[
     row("GET", "/v1/system/device-groups/*", DEVICES_READ, true),
     row("*", "/v1/system/device-groups", DEVICES_ADMIN, false),
     row("*", "/v1/system/device-groups/*", DEVICES_ADMIN, false),
+    // WP-D3-29 task 4 (D329t-R1): S/trust, GET and PUT, never a read
+    row("*", "/v1/system/trust", TRUST_ADMIN, false),
     // WP-D1-01 T3: the console's own administrators (console.admin only)
     row(
         "POST",
@@ -347,6 +350,8 @@ mod tests {
         ("GET", "/dev/v1/sessions", DEV_SESSION, true),
         ("POST", "/dev/v1/sessions", DEV_SESSION, false),
         ("GET", "/dev/v1/sessions/ds_x", DEV_SESSION, false),
+        ("GET", "/v1/system/trust", TRUST_ADMIN, false),
+        ("PUT", "/v1/system/trust", TRUST_ADMIN, false),
         ("GET", "/dev/v1/sessions/ds_x/os-actions", DEV_SESSION, true),
         (
             "POST",

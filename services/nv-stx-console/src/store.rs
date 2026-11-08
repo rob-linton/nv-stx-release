@@ -24,6 +24,8 @@
 //! - `0xC00C` `audit` (append; WP-D1-01 task 4, interim): a `con.*` audit record written in the same batch as the
 //!   change it records, until the console's SEAM-18 path C1 exists. No secret, grant bytes or credential, JSON.
 //! - `0xC011` `device_group` (upsert by `gp`, tombstone on delete; WP-D3-29 task 5): a device group, JSON ([`groups`]).
+//! - `0xC010` `trust_policy` (singleton upsert; WP-D3-29 task 4): the console's `S/trust` package trust policy, the
+//!   accepted PUT body's exact bytes, re-parsed at every open ([`trust`]), JSON.
 //!
 //! Interim: the payloads are a fixed binary layout (below) or JSON, not the deterministic CBOR §3.24 proposes; a
 //! batch is applied only once its `BATCH_END` frame is read; there are no snapshots or compaction; any torn, damaged, unknown or out-of-order frame fails
@@ -51,6 +53,7 @@ use nv_stx_types::principal::AuthorityScope;
 
 mod enrollment;
 pub(crate) mod groups;
+pub(crate) mod trust;
 pub(crate) use enrollment::{
     AuditRecord, AuthState, BootstrapVerification, BuildProfile, BuildState, BundleState,
     CoreBootstrap, DevArtifact, DevBuild, DevBundle, DevSession, DevSessionState,
@@ -87,6 +90,8 @@ pub(crate) const REC_ENROLLMENT_GRANT: u16 = 0xC00B;
 pub(crate) const REC_AUDIT: u16 = 0xC00C;
 /// A device group (SEAM-23 §3.24 `device_group`, upsert by `gp`; JSON payload, WP-D3-29 task 5).
 pub(crate) const REC_DEVICE_GROUP: u16 = 0xC011;
+/// The console's package trust policy (`S/trust`, singleton upsert; JSON payload, WP-D3-29 task 4).
+pub(crate) const REC_TRUST_POLICY: u16 = 0xC010;
 /// The only payload version slice 1 writes or reads.
 const PAYLOAD_V1: u16 = 1;
 /// The role byte of a production console (SEAM-23 `console_role` code 0; D329a-R2).
@@ -220,6 +225,8 @@ struct State {
     next_seq: u64,
     admins: Vec<Admin>,
     enrollment: Enrollment,
+    /// The `0xC010` trust policy ([`trust`]).
+    trust: Option<trust::StoredTrust>,
     /// A write failed: the file may end in a partial frame, so nothing more is appended until a restart replays it.
     broken: bool,
 }
@@ -406,6 +413,7 @@ impl ConsoleStore {
                 next_seq: 3,
                 admins: vec![admin],
                 enrollment: Enrollment::default(),
+                trust: None,
                 broken: false,
             }),
         }))
@@ -424,6 +432,7 @@ impl ConsoleStore {
         let mut identity = None;
         let mut admins = Vec::new();
         let mut enrollment = Enrollment::default();
+        let mut trust = None;
         // the frames of the batch being read: applied only once its BATCH_END frame is read
         let mut batch: Vec<Frame> = Vec::new();
         while at < bytes.len() {
@@ -478,6 +487,12 @@ impl ConsoleStore {
                             Rec::decode(f.record_type, &f.payload)
                                 .ok_or(ConsoleStoreError::Damaged("enrollment record"))?,
                         ),
+                        (REC_TRUST_POLICY, true) => {
+                            trust = Some(
+                                trust::StoredTrust::decode(&f.payload)
+                                    .ok_or(ConsoleStoreError::Damaged("trust policy record"))?,
+                            );
+                        }
                         // a second identity, a record before the identity, or a type this build does not know (all
                         // critical)
                         _ => return Err(ConsoleStoreError::Damaged("unexpected record type")),
@@ -499,6 +514,7 @@ impl ConsoleStore {
                 next_seq: expect_seq,
                 admins,
                 enrollment,
+                trust,
                 broken: false,
             }),
         }))

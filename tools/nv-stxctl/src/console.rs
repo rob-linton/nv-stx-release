@@ -27,6 +27,8 @@
 //!   `POST /v1/system/device-authorizations/{dz}/deny` `{reason}`; the card's redeem then fails
 //!   (`CON_AUTHORIZATION_DENIED`). The same exits as approve: no pending authorization is 5 with nothing sent, a lost
 //!   answer to the deny is 12.
+//! - `console trust show` and `console trust set --file <policy.json> --if-match <generation>` (WP-D3-29 task 4,
+//!   [`trust`]): `GET` and `PUT /v1/system/trust`, the console's package trust policy.
 //! - `--pin` (or a console profile's `pin`) is `sha256:` and 64 lowercase hex digits: the SHA-256 of the console's
 //!   TLS anchor certificate DER, the `ca_sha256` that `nv-stx-console pin` prints and a card registers (SEAM-23
 //!   §3.4.1), never an SPKI hash. The connection is verified only by SEAM-13's `console_client_config`: TLS 1.3, the
@@ -110,6 +112,8 @@ pub(crate) enum ConsoleCommand {
     },
     /// `console groups …` (WP-D3-29 task 5; [`groups`]).
     Groups(groups::GroupsCommand),
+    /// `console trust show|set` (WP-D3-29 task 4, [`trust`]).
+    Trust(trust::TrustCommand),
 }
 
 impl ConsoleCommand {
@@ -117,7 +121,9 @@ impl ConsoleCommand {
     fn mutation(&self) -> bool {
         matches!(
             self,
-            Self::AuthorizationsApprove { .. } | Self::AuthorizationsDeny { .. }
+            Self::AuthorizationsApprove { .. }
+                | Self::AuthorizationsDeny { .. }
+                | Self::Trust(trust::TrustCommand::Set { .. })
         )
     }
 }
@@ -211,7 +217,8 @@ pub(crate) fn parse_argv_with(
     let (mut endpoint, mut pin, mut token_file, mut output_flag) = (None, None, None, None);
     // slice 2: the authorization verbs' own options
     let (mut code_flag, mut fingerprint, mut actions_flag, mut reason) = (None, None, None, None);
-    let mut if_match = None;
+    // `--if-match` serves `console groups rename|delete` and `console trust set`; `--file` only the latter
+    let (mut if_match, mut file_flag) = (None, None);
     let mut it = argv.iter();
     let mut words = Vec::new();
     while let Some(&a) = it.next() {
@@ -225,6 +232,7 @@ pub(crate) fn parse_argv_with(
             "--actions" => &mut actions_flag,
             "--reason" => &mut reason,
             "--if-match" => &mut if_match,
+            "--file" => &mut file_flag,
             "--ca-file" => {
                 return Err(
                     "--ca-file pins a node's MK: the console is pinned by --pin sha256:<anchor>"
@@ -287,19 +295,30 @@ pub(crate) fn parse_argv_with(
                 reason: reason.to_owned(),
             }
         }
+        ["console", "trust", rest @ ..] => {
+            ConsoleCommand::Trust(trust::parse(rest, file_flag, if_match.take())?)
+        }
         _ => {
             return Err(
                 "console authority serves `console devices list|show <node_id>`, `console authorizations list \
                  [--user-code <code>]`, `console authorizations approve <user_code> --fingerprint nvfp1:… \
-                 [--actions <a,b>] [--reason <text>]` and `console authorizations deny <user_code> [--reason \
-                 <text>]`; node verbs need node authority"
+                 [--actions <a,b>] [--reason <text>]`, `console authorizations deny <user_code> [--reason \
+                 <text>]` and `console trust show|set --file <policy.json> --if-match <generation>`; node \
+                 verbs need node authority"
                     .to_owned(),
             );
         }
     };
+    if !matches!(command, ConsoleCommand::Trust(_)) && file_flag.is_some() {
+        return Err("--file belongs to `console trust set` only".to_owned());
+    }
     let approve = matches!(command, ConsoleCommand::AuthorizationsApprove { .. });
+    // `groups::parse` and `trust::parse` take the flag; one still here belongs to neither verb
     if if_match.is_some() {
-        return Err("--if-match belongs to `console groups rename|delete` only".to_owned());
+        return Err(
+            "--if-match belongs to `console groups rename|delete` and `console trust set` only"
+                .to_owned(),
+        );
     }
     if code_flag.is_some() && !matches!(command, ConsoleCommand::AuthorizationsList { .. }) {
         return Err("--user-code belongs to `console authorizations list` only".to_owned());
@@ -505,6 +524,7 @@ pub(crate) fn run(
             Some(Decision::Deny { reason }),
         ),
         ConsoleCommand::Groups(g) => return groups::run(c, g, &host, token.as_deref(), out, err),
+        ConsoleCommand::Trust(t) => return trust::run(c, t, &host, token.as_deref(), out, err),
     };
     let Ok(req) = get(&target) else {
         let _ = writeln!(err, "nv-stxctl: {host}: not a valid request");
@@ -593,6 +613,7 @@ pub(crate) fn run(
 }
 
 mod groups;
+mod trust;
 
 #[cfg(test)]
 mod tests;
