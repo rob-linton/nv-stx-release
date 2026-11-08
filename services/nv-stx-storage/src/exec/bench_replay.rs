@@ -1,0 +1,324 @@
+//! BENCH ARM (A) ONLY (cargo feature `bench-object-meta`; `PLANS/architecture/proposals/small-put-parity-replay.md`):
+//! the crash replay. An answered 1-sync PUT is durable in its data record (its OBJECT_META rides the record's own
+//! `fdatasync`) before its TiKV publication runs in the background (`super::bench_ack`); a crash between the two leaves
+//! an acknowledged object with no metadata rows. At start, before the exec data path serves anything
+//! (`ExecHost::hosted`), every namespace allocation's metas are scanned (CP-014 `scan_object_meta_blocking`) and each
+//! one is settled by the §3 rule:
+//! - the current head is the meta's own generation: already published, skipped;
+//! - the current head is at least as new (`committed_at_ns`): a later write won, skipped (never resurrected, R2);
+//! - otherwise the meta is published with its own generation and `CommitId`, by the same publication the background
+//!   thread runs ([`super::bench_ack::publish_job`]), under a kernel recovery context
+//!   (`nv_stx_kernel::authority::mint_recovery_context`, R5). A refusal whose marker says this commit committed (a
+//!   published object deleted since) is settled, never re-published (R3).
+//!
+//! A meta of another namespace's bucket is refused (the kernel's concealed `ScopeMismatch`), logged and never
+//! published. Any other failure fails the start of the data path closed (R4): no Dispatch is served. Limits (§6): the
+//! 2-sync form is not replayed (an unpublished one fails closed), the whole pool is rescanned every start, and the
+//! comparison assumes one writer clock (this single node).
+
+use std::collections::HashMap;
+
+use nv_stx_encoded_store::receipt::DurabilityReceipt;
+use nv_stx_errors::{Deadline, NvStxError, err, io};
+use nv_stx_format::object_meta::ObjectMetaV1;
+use nv_stx_kernel::authority::{LiveAuthority, LiveNamespace, LocalService, mint_recovery_context};
+use nv_stx_object_io::pipeline::engine::{PutCondition, PutMetadata, PutRequest};
+use nv_stx_object_io::pipeline::put::PutReady;
+use nv_stx_types::Cbe;
+use nv_stx_types::context::{AdmissionRef, BucketContext, RequestContext};
+use nv_stx_types::generation::EndpointGeneration;
+use nv_stx_types::id::{
+    AuditEventId, BucketId, CommitId, EndpointId, InternalGenerationId, ManifestId, OutboxEventId,
+    RequestId,
+};
+use nv_stx_types::name::ObjectKey;
+use nv_stx_types::principal::PrincipalContext;
+use nv_stx_types::scope::NamespaceScope;
+use nv_stx_types::topology::ServiceInstanceRef;
+
+use super::bench_ack::Job;
+
+/// The live view a namespace's replay mints under: this storage instance's own admission, the namespace's current
+/// values and the context of each bucket its metas name that the namespace owns (read once, before the replay).
+#[derive(Clone, Debug)]
+pub(crate) struct RecoveryLive {
+    pub(crate) local: LocalService,
+    pub(crate) scope: NamespaceScope,
+    pub(crate) namespace: Option<LiveNamespace>,
+    pub(crate) buckets: HashMap<BucketId, BucketContext>,
+}
+
+impl LiveAuthority for RecoveryLive {
+    fn admission(&self, service: &ServiceInstanceRef) -> Option<AdmissionRef> {
+        (*service == self.local.issuer).then_some(self.local.admission)
+    }
+    fn namespace(&self, scope: &NamespaceScope) -> Option<LiveNamespace> {
+        (*scope == self.scope).then_some(self.namespace).flatten()
+    }
+    fn endpoint(&self, _: &NamespaceScope, _: EndpointId) -> Option<EndpointGeneration> {
+        // a recovery context names no endpoint
+        None
+    }
+    fn bucket(&self, scope: &NamespaceScope, bucket: BucketId) -> Option<BucketContext> {
+        if *scope != self.scope {
+            return None;
+        }
+        self.buckets.get(&bucket).cloned()
+    }
+}
+
+/// The current head of one key: its version's generation and commit time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Head {
+    pub(crate) generation: [u8; 16],
+    pub(crate) committed_at_ns: Option<i64>,
+}
+
+/// What replay does with one meta (§3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Decision {
+    /// The head is this meta's version.
+    Current,
+    /// A later write of the key won (or the head's age is unknown: never overwritten).
+    Superseded,
+    /// No head, or an older one: publish the meta.
+    Publish,
+}
+
+/// The §3 rule for a meta of `generation`, answered at `committed_at_ns`, against the key's current `head`.
+pub(crate) fn decide(generation: [u8; 16], committed_at_ns: i64, head: Option<Head>) -> Decision {
+    match head {
+        None => Decision::Publish,
+        Some(h) if h.generation == generation => Decision::Current,
+        Some(Head {
+            committed_at_ns: Some(at),
+            ..
+        }) if at < committed_at_ns => Decision::Publish,
+        Some(_) => Decision::Superseded,
+    }
+}
+
+/// What a namespace's replay needs from the metadata store.
+pub(crate) trait ReplayPort {
+    /// The current head of (`bucket`, `key`) under `ctx`; `None` when there is none.
+    ///
+    /// # Errors
+    /// A failed read (never "no head").
+    fn head(
+        &self,
+        ctx: &RequestContext,
+        bucket: BucketId,
+        key: &ObjectKey,
+    ) -> Result<Option<Head>, NvStxError>;
+    /// Publishes `job` once ([`super::bench_ack::publish_job`]'s contract).
+    ///
+    /// # Errors
+    /// The publication's.
+    fn publish(&self, job: &Job) -> Result<(), NvStxError>;
+    /// Whether `job`'s marker says its own commit committed (read only when the marker exists: a reconcile of an
+    /// absent marker would withdraw it, so it is asked only after a refused publication).
+    ///
+    /// # Errors
+    /// The marker read's.
+    fn committed(&self, job: &Job) -> Result<bool, NvStxError>;
+}
+
+/// One namespace's replay counts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Replayed {
+    pub(crate) published: u64,
+    pub(crate) current: u64,
+    pub(crate) superseded: u64,
+    pub(crate) settled: u64,
+    pub(crate) refused: u64,
+}
+
+/// The IDs one replayed publication draws (its T1 audit event, outbox event and `gc.handoff` event).
+pub(crate) type EventIds = (AuditEventId, OutboxEventId, OutboxEventId);
+
+fn integrity() -> NvStxError {
+    NvStxError::builder(io::IO_INTEGRITY_FAILURE).build()
+}
+
+/// The decoded identities of one meta.
+struct Named {
+    bucket: BucketId,
+    key: ObjectKey,
+    generation: InternalGenerationId,
+    commit_id: CommitId,
+    manifest_id: ManifestId,
+    principal: PrincipalContext,
+}
+
+fn named(m: &ObjectMetaV1) -> Result<Named, NvStxError> {
+    let bad = |_| integrity();
+    Ok(Named {
+        bucket: BucketId::from_bytes(m.bucket).map_err(bad)?,
+        key: ObjectKey::from_wire_bytes(&m.key).map_err(bad)?,
+        generation: InternalGenerationId::from_bytes(m.generation).map_err(bad)?,
+        commit_id: CommitId::from_bytes(m.commit_id).map_err(bad)?,
+        manifest_id: ManifestId::from_bytes(m.manifest_id).map_err(bad)?,
+        principal: PrincipalContext::from_cbe_slice(&m.principal).map_err(bad)?,
+    })
+}
+
+/// Replays one namespace's `metas` (each with its carrier's rebuilt receipt) under `live`, oldest answer first per key.
+///
+/// # Errors
+/// `IO_INTEGRITY_FAILURE` for a meta that does not decode, or an unpublished 2-sync meta (not replayed); the
+/// metadata store's errors; a refused publication whose marker does not say it committed.
+pub(crate) fn replay_namespace(
+    port: &dyn ReplayPort,
+    live: &RecoveryLive,
+    mut metas: Vec<(ObjectMetaV1, DurabilityReceipt)>,
+    deadline: &dyn Fn() -> Deadline,
+    ids: &mut dyn FnMut() -> Result<EventIds, NvStxError>,
+) -> Result<Replayed, NvStxError> {
+    // R2: per key in answer order, so the newest answered write ends current whatever the scan order
+    metas.sort_by(|(a, _), (b, _)| {
+        (a.bucket, &a.key, a.committed_at_ns).cmp(&(b.bucket, &b.key, b.committed_at_ns))
+    });
+    let mut out = Replayed::default();
+    for (m, receipt) in metas {
+        let n = named(&m)?;
+        // SEAM-02 INV-DM-09: the context is the kernel's, from the live view; a bucket the namespace does not own
+        // is refused there (concealed) and the meta is never published
+        let ctx = match mint_recovery_context(
+            live,
+            &live.local,
+            live.scope,
+            n.bucket,
+            n.key.clone(),
+            n.principal,
+            RequestId::from_bytes(m.commit_id).map_err(|_| integrity())?,
+            deadline(),
+        ) {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::error!(
+                    namespace = %live.scope.namespace,
+                    error = ?e,
+                    "BENCH REPLAY: a meta's context was refused (another namespace's bucket, or no live view); never published"
+                );
+                out.refused = out.refused.saturating_add(1);
+                continue;
+            }
+        };
+        match decide(
+            m.generation,
+            m.committed_at_ns,
+            port.head(&ctx, n.bucket, &n.key)?,
+        ) {
+            Decision::Current => out.current = out.current.saturating_add(1),
+            Decision::Superseded => out.superseded = out.superseded.saturating_add(1),
+            Decision::Publish => {
+                if !m.carrier_is_object {
+                    tracing::error!(
+                        namespace = %live.scope.namespace,
+                        "BENCH REPLAY: an unpublished 2-sync meta (not replayed by this arm)"
+                    );
+                    return Err(integrity());
+                }
+                let (ready, verdict) =
+                    PutReady::recovered(n.commit_id, m.logical_length, m.sha256, receipt)?;
+                let (audit_event_id, outbox_event_id, handoff_event_id) = ids()?;
+                let job = Job {
+                    ctx,
+                    put: PutRequest {
+                        bucket: n.bucket,
+                        key: n.key,
+                        len: m.logical_length,
+                        conditional: PutCondition::None,
+                        generation: n.generation,
+                        metadata: PutMetadata {
+                            content_type: m.content_type,
+                            user_metadata: m.user_metadata,
+                        },
+                    },
+                    verdict,
+                    ready,
+                    commit_id: n.commit_id,
+                    manifest_id: n.manifest_id,
+                    etag: m.etag,
+                    committed_at_ns: m.committed_at_ns,
+                    placement_generation: m.placement_generation,
+                    audit_event_id,
+                    outbox_event_id,
+                    handoff_event_id,
+                };
+                match port.publish(&job) {
+                    Ok(()) => out.published = out.published.saturating_add(1),
+                    // R3: a refusal is settled by the marker under this CommitId (a published object deleted since)
+                    Err(e) => {
+                        if port.committed(&job)? {
+                            out.settled = out.settled.saturating_add(1);
+                        } else {
+                            return Err(e);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The deadline of one replayed publication (a PUT's own bound).
+pub(crate) fn deadline() -> Deadline {
+    Deadline::after(
+        std::time::Instant::now(),
+        std::time::Duration::from_secs(30),
+    )
+}
+
+/// [`ReplayPort`] over the bed metadata: the head through `MetadataAuthority::resolve`, the publication and its marker
+/// through the background arm's own port (`MdBackground`), each run to its end on `rt`.
+#[cfg(feature = "bed-config-source")]
+pub(crate) struct MdReplay {
+    pub(crate) meta: crate::meta_host::SharedAuthority,
+    pub(crate) publisher: super::route_put::MdBackground,
+    pub(crate) rt: tokio::runtime::Handle,
+}
+
+#[cfg(feature = "bed-config-source")]
+impl ReplayPort for MdReplay {
+    fn head(
+        &self,
+        ctx: &RequestContext,
+        bucket: BucketId,
+        key: &ObjectKey,
+    ) -> Result<Option<Head>, NvStxError> {
+        use nv_stx_metadata::authority::{
+            MetadataAuthority, MetadataScope, ObjectSelector, ScopePurpose,
+        };
+        let scope = MetadataScope::from_verified(ctx, ScopePurpose::ObjectIo)?;
+        let sel = ObjectSelector {
+            bucket,
+            key: key.clone(),
+            version: nv_stx_types::version::PublicVersionSelector::Current,
+        };
+        match self
+            .rt
+            .block_on(self.meta.authority().resolve(&scope, &sel))
+        {
+            Ok(v) => Ok(Some(Head {
+                generation: v.generation,
+                committed_at_ns: v.committed_at_ns,
+            })),
+            Err(e) if e.code() == err::ERR_CONCEALED_NOT_FOUND => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn publish(&self, job: &Job) -> Result<(), NvStxError> {
+        super::bench_ack::publish_job(&self.publisher, &self.rt, job)
+    }
+
+    fn committed(&self, job: &Job) -> Result<bool, NvStxError> {
+        use super::bench_ack::BgPublish;
+        Ok(matches!(
+            self.publisher.reconcile_on(&self.rt, &job.ctx, &job.put, job.commit_id)?,
+            super::put::Reconciled::Committed { version_commit, .. } if version_commit == job.commit_id
+        ))
+    }
+}

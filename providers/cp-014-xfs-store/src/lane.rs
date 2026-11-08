@@ -1455,7 +1455,7 @@ mod tests {
             }];
             other.append(&mut first, &Raw, &mut out).unwrap();
             #[cfg(feature = "bench-object-meta")]
-            let receipted = out[0].locator;
+            let receipted = out.first().map(|r| r.locator).unwrap();
             let before = other.synced_len();
             other.close();
             let mut late = [RecordWrite {

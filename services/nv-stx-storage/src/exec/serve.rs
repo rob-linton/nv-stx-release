@@ -515,6 +515,90 @@ impl ExecHost {
         self
     }
 
+    /// BENCH ARM (A) ONLY: replays every namespace allocation of the pool (`super::bench_replay`), one namespace after
+    /// another, on the calling thread (it blocks on the runtime).
+    ///
+    /// # Errors
+    /// A scan, read or replay failure (the data path is then never served).
+    #[cfg(feature = "bench-object-meta")]
+    fn bench_replay(
+        &self,
+        store: &nv_stx_cp_014_xfs_store::store::XfsStore,
+        allocations: &[Allocation],
+    ) -> Result<(), NvStxError> {
+        use super::bench_replay::{MdReplay, deadline, replay_namespace};
+        use nv_stx_encoded_store::store::{StoreOps, StoreScope};
+        use nv_stx_kernel::ids::{self, Storage};
+        use nv_stx_types::id::{
+            AuditEventKind, BucketId, IdEntropy, NamespaceId, OutboxEventKind, ScopedCapabilityId,
+            TenantId,
+        };
+        let internal = |_| NvStxError::builder(err::ERR_INTERNAL).build();
+        let mut entropy = super::entropy::OsEntropy::new();
+        // the scan's READ scope and the publication's CP-017 handoff name one capability of this replay
+        let mut cap = [0u8; 16];
+        entropy.fill(&mut cap).map_err(internal)?;
+        for a in allocations {
+            let scope = NamespaceScope {
+                tenant: TenantId::from_bytes(a.tenant).map_err(internal)?,
+                namespace: NamespaceId::from_bytes(a.namespace).map_err(internal)?,
+            };
+            let read = StoreScope {
+                capability: ScopedCapabilityId::from_bytes(cap).map_err(internal)?,
+                tenant: scope.tenant,
+                namespace: scope.namespace,
+                allocation: AllocationId::from_bytes(a.id).map_err(internal)?,
+                allocation_generation: a.generation,
+                ops: StoreOps::READ,
+                writer_epoch: None,
+            };
+            let metas = store.scan_object_meta_blocking(&read)?;
+            if metas.is_empty() {
+                continue;
+            }
+            let mut buckets: Vec<BucketId> = metas
+                .iter()
+                .filter_map(|(m, _)| BucketId::from_bytes(m.bucket).ok())
+                .collect();
+            buckets.sort_unstable();
+            buckets.dedup();
+            let live = self
+                .rt
+                .block_on(self.reads.recovery_live(self.service, scope, &buckets))
+                .map_err(|_| NvStxError::builder(err::ERR_DEPENDENCY_UNAVAILABLE).build())?;
+            let port = MdReplay {
+                meta: self.meta.clone(),
+                publisher: super::route_put::MdBackground {
+                    meta: self.meta.clone(),
+                    reclaim: Arc::clone(&self.reclaim),
+                    cap,
+                    sealer: Arc::clone(&self.sealer),
+                    feed: self.committed.clone(),
+                },
+                rt: self.rt.clone(),
+            };
+            let found = metas.len();
+            let n = replay_namespace(&port, &live, metas, &deadline, &mut || {
+                Ok((
+                    ids::mint::<Storage, AuditEventKind>(&mut entropy).map_err(internal)?,
+                    ids::mint::<Storage, OutboxEventKind>(&mut entropy).map_err(internal)?,
+                    ids::mint::<Storage, OutboxEventKind>(&mut entropy).map_err(internal)?,
+                ))
+            })?;
+            tracing::warn!(
+                namespace = %scope.namespace,
+                found,
+                published = n.published,
+                current = n.current,
+                superseded = n.superseded,
+                settled = n.settled,
+                refused = n.refused,
+                "BENCH REPLAY: namespace replayed from its OBJECT_META marks"
+            );
+        }
+        Ok(())
+    }
+
     /// B4: the inline threshold (`namespace_profiles.inline_max_bytes`); `None` keeps the engine default. The parser
     /// refused anything above SEAM-03's `INLINE_PAYLOAD_MAX`.
     pub(crate) fn with_inline_max(mut self, inline_max: Option<u64>) -> Self {
@@ -594,6 +678,23 @@ impl DataSink for ExecHost {
             }
             _ => (None, Vec::new()),
         };
+        // BENCH ARM (A) ONLY: the crash replay of answered PUTs whose publication never committed, before the data
+        // path serves anything (small-put-parity-replay.md §5, R4); a failed replay serves nothing (fail closed)
+        #[cfg(feature = "bench-object-meta")]
+        if self.bench.as_ref().is_some_and(|b| b.object_meta()) {
+            let replayed = std::thread::scope(|s| {
+                s.spawn(|| self.bench_replay(pool.store(), &allocations))
+                    .join()
+                    .unwrap_or_else(|_| Err(NvStxError::builder(err::ERR_INTERNAL).build()))
+            });
+            if let Err(e) = replayed {
+                tracing::error!(
+                    code = %e.code(),
+                    "BENCH REPLAY: the crash replay failed; no Dispatch is served (fail closed)"
+                );
+                return;
+            }
+        }
         tracing::info!(
             allocations = allocations.len(),
             "exec: data path ready (pilot)"

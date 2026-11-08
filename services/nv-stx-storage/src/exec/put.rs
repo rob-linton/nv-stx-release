@@ -979,9 +979,11 @@ impl<'s, St: EncodedStore, E: IdEntropy> PutExec<'s, St, E> {
         }
         // 4. SEAM-05 INV-IO-19: §3.12 walking skeleton, no StagingLease body; publish in-request
         // (BENCH ARM (A) 1-sync: a held record's manifest is staged when it is written, after this step)
-        if self.worker.verdict_persisted().is_err()
-            || !(self.worker.ready_to_publish() || self.holds_deferred())
-        {
+        #[cfg(feature = "bench-ack-before-publish")]
+        let held = self.holds_deferred();
+        #[cfg(not(feature = "bench-ack-before-publish"))]
+        let held = false;
+        if self.worker.verdict_persisted().is_err() || !(self.worker.ready_to_publish() || held) {
             let r = internal(PutCheck::Order);
             return Err(self.abandon(r));
         }

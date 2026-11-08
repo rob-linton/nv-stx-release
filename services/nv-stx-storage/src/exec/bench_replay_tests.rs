@@ -1,0 +1,408 @@
+//! The bench arm (A) crash replay's rule and its R1-R3, R5 tests (`small-put-parity-replay.md` §7), over a metadata
+//! double: the heads as the replay port reads them, the publications it records, and the markers they leave.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects
+)]
+
+use std::cell::RefCell;
+use std::collections::{BTreeSet, HashMap};
+use std::time::{Duration, Instant};
+
+use nv_stx_encoded_store::receipt::DurabilityReceipt;
+use nv_stx_encoded_store::store::Representation;
+use nv_stx_errors::{Deadline, NvStxError, io};
+use nv_stx_format::desc::{FlushProfile, Qualification};
+use nv_stx_format::locator::RecordLocatorV1;
+use nv_stx_format::object_meta::ObjectMetaV1;
+use nv_stx_kernel::authority::{LiveNamespace, LocalService};
+use nv_stx_types::ArtifactDigest;
+use nv_stx_types::Cbe;
+use nv_stx_types::context::{
+    AdmissionRef, BucketContext, BucketEncryptionSummary, EncryptionSummary, RequestContext,
+    StorageFormatVersion,
+};
+use nv_stx_types::generation::{
+    AdmissionGeneration, BucketGeneration, CredentialGeneration, NamespaceEpoch,
+    PipelineGeneration, PolicyGeneration, ProfileVersion,
+};
+use nv_stx_types::id::{AuditEventKind, BucketId, IdKind, OutboxEventKind, TypedId};
+use nv_stx_types::name::ObjectKey;
+use nv_stx_types::principal::{
+    AuthorityScope, CredentialRef, PrincipalContext, PrincipalHome, PrincipalKind,
+};
+use nv_stx_types::profile::{NamespaceProfileRef, Selection, TrustClass};
+use nv_stx_types::repr::ReprTag;
+use nv_stx_types::scope::NamespaceScope;
+use nv_stx_types::topology::{ServiceInstanceRef, ServiceRole};
+
+use super::bench_ack::Job;
+use super::bench_replay::{
+    Decision, EventIds, Head, RecoveryLive, ReplayPort, Replayed, decide, replay_namespace,
+};
+
+fn tid<K: IdKind>(n: u8) -> TypedId<K> {
+    let mut b = [0u8; 16];
+    b[15] = n;
+    TypedId::from_bytes(b).unwrap()
+}
+
+fn ns(n: u8) -> NamespaceScope {
+    NamespaceScope {
+        tenant: tid(0x01),
+        namespace: tid(n),
+    }
+}
+
+const NS: u8 = 0xA1;
+const BUCKET: u8 = 0x14;
+const OTHER_BUCKET: u8 = 0x15;
+
+fn principal() -> PrincipalContext {
+    PrincipalContext {
+        principal: tid(0x08),
+        kind: PrincipalKind::LocalUser,
+        home: PrincipalHome::Tenant(tid(0x01)),
+        credential: CredentialRef {
+            id: tid(0x07),
+            generation: CredentialGeneration::new(1).unwrap(),
+        },
+        authority: AuthorityScope::Cluster(tid(0x12)),
+    }
+}
+
+fn bucket_ctx(b: u8) -> BucketContext {
+    BucketContext {
+        bucket: tid(b),
+        bucket_generation: BucketGeneration::new(1).unwrap(),
+        pipeline_generation: PipelineGeneration::new(1).unwrap(),
+        deduplication: Selection::None,
+        compression: Selection::None,
+        encryption: BucketEncryptionSummary {
+            id: tid(0x0E),
+            mode: EncryptionSummary::None,
+            security_domain: tid(0x0F),
+        },
+    }
+}
+
+fn local() -> LocalService {
+    let issuer = ServiceInstanceRef {
+        node: tid(0x05),
+        role: ServiceRole::Storage,
+    };
+    LocalService {
+        issuer,
+        admission: AdmissionRef {
+            admission: tid(0x0A),
+            generation: AdmissionGeneration::new(2).unwrap(),
+            service: issuer,
+        },
+    }
+}
+
+/// Namespace NS's live view, owning BUCKET only.
+fn live() -> RecoveryLive {
+    RecoveryLive {
+        local: local(),
+        scope: ns(NS),
+        namespace: Some(LiveNamespace {
+            profile: NamespaceProfileRef {
+                profile_id: tid(0x09),
+                profile_version: ProfileVersion::new(3).unwrap(),
+                trust_class: TrustClass::TrustedInfrastructure,
+            },
+            policy_generation: PolicyGeneration::new(4).unwrap(),
+            storage_format: StorageFormatVersion(1),
+            namespace_epoch: NamespaceEpoch::new(1).unwrap(),
+        }),
+        buckets: HashMap::from([(tid(BUCKET), bucket_ctx(BUCKET))]),
+    }
+}
+
+/// A 1-sync meta of `key` in `bucket`, generation and commit `g`, answered at `at`, with its carrier's receipt.
+fn meta(bucket: u8, key: &[u8], g: u8, at: i64) -> (ObjectMetaV1, DurabilityReceipt) {
+    let mut id = [0u8; 16];
+    id[15] = g;
+    let mut commit = [0xC0u8; 16];
+    commit[15] = g;
+    let mut b = [0u8; 16];
+    b[15] = bucket;
+    let m = ObjectMetaV1 {
+        bucket: b,
+        generation: id,
+        commit_id: commit,
+        manifest_id: [0x4D; 16],
+        policy_generation: 4,
+        placement_generation: 1,
+        committed_at_ns: at,
+        logical_length: 65_536,
+        sha256: [g; 32],
+        etag: b"\"e\"".to_vec(),
+        key: key.to_vec(),
+        content_type: b"application/octet-stream".to_vec(),
+        principal: principal().to_cbe_vec(),
+        user_metadata: Vec::new(),
+        records: Vec::new(),
+        carrier_is_object: true,
+    };
+    let tag = |code| ReprTag { code, version: 1 };
+    let r = DurabilityReceipt {
+        receipt_version: 1,
+        record_id: tid(0x60 + g),
+        tenant: tid(0x01),
+        namespace: tid(NS),
+        security_domain: tid(0x0F),
+        node: tid(0x05),
+        locator: RecordLocatorV1 {
+            span_len: 73_728,
+            offset: 8192 * u64::from(g),
+            segment_generation: 1,
+            pool_id: [0x31; 16],
+            allocation_id: [0x32; 16],
+            segment_id: [0x33; 16],
+            prefix_crc: 7,
+        },
+        allocation_generation: 1,
+        logical_length: 65_536,
+        stored_length: 65_536,
+        prefix_crc32c: 7,
+        payload_crc32c: 2,
+        representation: Representation {
+            representation_version: 1,
+            chunking: tag(0x0301),
+            checksum_code: 1,
+            compression: tag(0x0101),
+            encryption: tag(0x0201),
+        },
+        flush_profile: FlushProfile::XfsBufferedFdatasync,
+        qualification: Qualification::DevelopmentOnly,
+        sync_seq: 0,
+        writer_epoch: 1,
+        staging_lease_id: tid(0x70),
+        provider_digest: ArtifactDigest::from_cbe([0x42; 32]),
+        scope_capability: tid(0x71),
+    };
+    (m, r)
+}
+
+/// One recorded publication: key, generation, commit and the first half of the verdict digest.
+type Published = (Vec<u8>, [u8; 16], [u8; 16], [u8; 16]);
+
+/// The metadata double: the head of each key, the markers committed, and every publication the replay ran.
+#[derive(Default)]
+struct Md {
+    heads: RefCell<HashMap<(BucketId, Vec<u8>), Head>>,
+    markers: RefCell<BTreeSet<[u8; 16]>>,
+    published: RefCell<Vec<Published>>,
+    contexts: RefCell<Vec<(NamespaceScope, BucketId, PrincipalContext)>>,
+}
+
+impl ReplayPort for Md {
+    fn head(
+        &self,
+        _: &RequestContext,
+        bucket: BucketId,
+        key: &ObjectKey,
+    ) -> Result<Option<Head>, NvStxError> {
+        Ok(self
+            .heads
+            .borrow()
+            .get(&(bucket, key.as_bytes().to_vec()))
+            .copied())
+    }
+
+    fn publish(&self, job: &Job) -> Result<(), NvStxError> {
+        // the marker is written expected absent: an existing one refuses the publication
+        if !self.markers.borrow_mut().insert(*job.commit_id.as_bytes()) {
+            return Err(NvStxError::builder(io::IO_PUBLISH_CONFLICT).build());
+        }
+        self.heads.borrow_mut().insert(
+            (job.put.bucket, job.put.key.as_bytes().to_vec()),
+            Head {
+                generation: *job.put.generation.as_bytes(),
+                committed_at_ns: Some(job.committed_at_ns),
+            },
+        );
+        self.published.borrow_mut().push((
+            job.put.key.as_bytes().to_vec(),
+            *job.put.generation.as_bytes(),
+            *job.commit_id.as_bytes(),
+            *job.verdict.digest().first_chunk::<16>().unwrap(),
+        ));
+        self.contexts
+            .borrow_mut()
+            .push((*job.ctx.scope(), job.put.bucket, *job.ctx.principal()));
+        Ok(())
+    }
+
+    fn committed(&self, job: &Job) -> Result<bool, NvStxError> {
+        Ok(self.markers.borrow().contains(job.commit_id.as_bytes()))
+    }
+}
+
+fn run(md: &Md, metas: Vec<(ObjectMetaV1, DurabilityReceipt)>) -> Result<Replayed, NvStxError> {
+    let dl = || Deadline::after(Instant::now(), Duration::from_secs(5));
+    let mut n = 0u8;
+    let mut ids = || -> Result<EventIds, NvStxError> {
+        n += 1;
+        Ok((
+            tid::<AuditEventKind>(n),
+            tid::<OutboxEventKind>(n),
+            tid::<OutboxEventKind>(n + 100),
+        ))
+    };
+    replay_namespace(md, &live(), metas, &dl, &mut ids)
+}
+
+fn gen_id(g: u8) -> [u8; 16] {
+    let mut id = [0u8; 16];
+    id[15] = g;
+    id
+}
+
+/// The §3 rule: no head or an older one publishes; the meta's own version is current; a head as new or newer, or of
+/// unknown age, is never overwritten.
+#[test]
+fn the_rule_publishes_only_over_no_head_or_an_older_one() {
+    let h = |g, at| {
+        Some(Head {
+            generation: gen_id(g),
+            committed_at_ns: at,
+        })
+    };
+    assert_eq!(decide(gen_id(1), 100, None), Decision::Publish);
+    assert_eq!(decide(gen_id(1), 100, h(2, Some(99))), Decision::Publish);
+    assert_eq!(decide(gen_id(1), 100, h(1, Some(100))), Decision::Current);
+    assert_eq!(
+        decide(gen_id(1), 100, h(2, Some(100))),
+        Decision::Superseded
+    );
+    assert_eq!(
+        decide(gen_id(1), 100, h(2, Some(101))),
+        Decision::Superseded
+    );
+    assert_eq!(decide(gen_id(1), 100, h(2, None)), Decision::Superseded);
+}
+
+/// T1 (R1): an answered PUT whose publication never committed is published by the replay, with its own generation,
+/// commit and digest, under a context of its namespace, its bucket and the PUT's principal.
+#[test]
+fn t1_an_unpublished_answered_put_is_published() {
+    let md = Md::default();
+    let n = run(&md, vec![meta(BUCKET, b"k1", 1, 100)]).unwrap();
+    assert_eq!(n.published, 1);
+    assert_eq!(
+        *md.published.borrow(),
+        vec![(
+            b"k1".to_vec(),
+            gen_id(1),
+            meta(BUCKET, b"k1", 1, 100).0.commit_id,
+            [1; 16]
+        )]
+    );
+    assert_eq!(
+        *md.contexts.borrow(),
+        vec![(ns(NS), tid(BUCKET), principal())]
+    );
+    assert_eq!(
+        md.heads.borrow()[&(tid(BUCKET), b"k1".to_vec())].generation,
+        gen_id(1)
+    );
+}
+
+/// T2 (R3): a second replay over the same blocks publishes nothing (each version is current), and a meta whose
+/// object was published then removed (no head, its marker committed) is settled, never published twice.
+#[test]
+fn t2_replay_is_idempotent() {
+    let md = Md::default();
+    let metas = vec![meta(BUCKET, b"k1", 1, 100), meta(BUCKET, b"k2", 2, 101)];
+    assert_eq!(run(&md, metas.clone()).unwrap().published, 2);
+    let again = run(&md, metas.clone()).unwrap();
+    assert_eq!((again.published, again.current), (0, 2));
+    assert_eq!(md.published.borrow().len(), 2);
+    // k2 deleted since (its head gone, its marker stays): settled by the marker
+    md.heads.borrow_mut().remove(&(tid(BUCKET), b"k2".to_vec()));
+    let third = run(&md, metas).unwrap();
+    assert_eq!((third.published, third.current, third.settled), (0, 1, 1));
+    assert_eq!(md.published.borrow().len(), 2);
+}
+
+/// T3 (R2): an older answered PUT never replaces a newer current version, and two pending PUTs of one key end with
+/// the later one current whatever the scan order.
+#[test]
+fn t3_an_older_put_never_replaces_a_newer_version() {
+    let md = Md::default();
+    md.heads.borrow_mut().insert(
+        (tid(BUCKET), b"k".to_vec()),
+        Head {
+            generation: gen_id(9),
+            committed_at_ns: Some(200),
+        },
+    );
+    let n = run(&md, vec![meta(BUCKET, b"k", 1, 100)]).unwrap();
+    assert_eq!((n.published, n.superseded), (0, 1));
+    assert_eq!(
+        md.heads.borrow()[&(tid(BUCKET), b"k".to_vec())].generation,
+        gen_id(9)
+    );
+    // two unpublished answers of one key, the later one scanned first
+    let md = Md::default();
+    let n = run(
+        &md,
+        vec![meta(BUCKET, b"j", 3, 300), meta(BUCKET, b"j", 2, 250)],
+    )
+    .unwrap();
+    assert_eq!(n.published, 2);
+    assert_eq!(
+        md.heads.borrow()[&(tid(BUCKET), b"j".to_vec())].generation,
+        gen_id(3)
+    );
+}
+
+/// T5 (R5): DENY, a meta naming a bucket its namespace does not own is refused by the kernel and never published;
+/// ALLOW, the namespace's own bucket in the same replay is published.
+#[test]
+fn t5_a_meta_of_another_namespaces_bucket_is_never_published() {
+    let md = Md::default();
+    let n = run(
+        &md,
+        vec![meta(OTHER_BUCKET, b"x", 1, 100), meta(BUCKET, b"y", 2, 101)],
+    )
+    .unwrap();
+    assert_eq!((n.refused, n.published), (1, 1));
+    assert_eq!(
+        *md.contexts.borrow(),
+        vec![(ns(NS), tid(BUCKET), principal())]
+    );
+    assert!(
+        !md.heads
+            .borrow()
+            .contains_key(&(tid(OTHER_BUCKET), b"x".to_vec()))
+    );
+}
+
+/// Fail closed: an unpublished 2-sync meta (not replayed by the arm) and a meta whose principal does not decode stop
+/// the replay; nothing after them is published.
+#[test]
+fn an_unreplayable_meta_fails_the_replay_closed() {
+    let md = Md::default();
+    let (mut two, r) = meta(BUCKET, b"a", 1, 100);
+    two.carrier_is_object = false;
+    two.records = vec![nv_stx_format::object_meta::MetaRecordRef {
+        record_id: [0x61; 16],
+        locator: r.locator,
+    }];
+    let e = run(&md, vec![(two, r)]).unwrap_err();
+    assert_eq!(e.code(), io::IO_INTEGRITY_FAILURE);
+    let (mut bad, r) = meta(BUCKET, b"b", 2, 100);
+    bad.principal = vec![0xFF; 8];
+    assert_eq!(
+        run(&md, vec![(bad, r)]).unwrap_err().code(),
+        io::IO_INTEGRITY_FAILURE
+    );
+    assert!(md.published.borrow().is_empty());
+}

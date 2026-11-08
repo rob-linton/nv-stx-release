@@ -75,6 +75,10 @@ pub(crate) mod bed_authority;
 pub(crate) mod bench_ack;
 #[cfg(all(test, feature = "bench-ack-before-publish"))]
 mod bench_ack_tests;
+#[cfg(feature = "bench-object-meta")]
+pub(crate) mod bench_replay;
+#[cfg(all(test, feature = "bench-object-meta"))]
+mod bench_replay_tests;
 // WP-D1-07 task 5 slice 2: the bed's object.committed outbox consumer, fed by the PUT arm after its commits
 #[cfg(feature = "bed-config-source")]
 pub(crate) mod committed_feed;

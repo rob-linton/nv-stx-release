@@ -862,6 +862,39 @@ impl PutReady {
         self.receipts.push(r);
         Ok(())
     }
+
+    /// BENCH ARM (A) crash replay ONLY (`small-put-parity-replay.md` §5): the body of an answered 1-sync PUT rebuilt
+    /// from its blocks, with its verdict. `receipt` is the one record's, which CP-014 rebuilt from the verified record
+    /// (`XfsStore::scan_object_meta_blocking`); `logical_length` and `sha256` are what the record's OBJECT_META
+    /// recorded, the engine's own values at the PUT (INV-IO-19). The PUT's permit check (G12) ran before its answer, so
+    /// the verdict names no permit (zero; the publication reads only its commit, length and digest).
+    ///
+    /// # Errors
+    /// `ERR_INTERNAL` when the receipt's length is not `logical_length`.
+    pub fn recovered(
+        commit_id: CommitId,
+        logical_length: u64,
+        sha256: [u8; 32],
+        receipt: DurabilityReceipt,
+    ) -> Result<(Self, PermitVerdict), NvStxError> {
+        if receipt.logical_length != logical_length {
+            return Err(refuse(err::ERR_INTERNAL));
+        }
+        Ok((
+            Self {
+                logical_length,
+                sha256,
+                receipts: vec![receipt],
+                inline: None,
+            },
+            PermitVerdict {
+                commit_id,
+                permit_id: [0; 16],
+                actual_len: logical_length,
+                digest: sha256,
+            },
+        ))
+    }
 }
 
 #[cfg(feature = "bench-object-meta")]
