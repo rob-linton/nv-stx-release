@@ -780,6 +780,9 @@ fn job_of(m: (ObjectMetaV1, DurabilityReceipt)) -> Job {
 struct Guarded {
     head: std::sync::Mutex<Option<([u8; 16], i64)>>,
     commits: std::sync::Mutex<Vec<[u8; 16]>>,
+    /// Transient failures still to answer: each publication fails (and takes one), and the marker read fails while
+    /// any is left (a TiKV leader election).
+    flaky: std::sync::atomic::AtomicU32,
 }
 
 impl super::put::Publish for Guarded {
@@ -788,6 +791,14 @@ impl super::put::Publish for Guarded {
         req: &nv_stx_object_io::pipeline::publication::PublishRequest<'_>,
     ) -> Result<nv_stx_object_io::pipeline::publication::PublishOutcome, NvStxError> {
         use nv_stx_object_io::pipeline::engine::PutCondition;
+        use std::sync::atomic::Ordering;
+        if self
+            .flaky
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .is_ok()
+        {
+            return Err(NvStxError::builder(md::MD_AUTHORITY_UNAVAILABLE).build());
+        }
         let mut head = self.head.lock().unwrap();
         let PutCondition::HeadOlderThan(at) = req.put.conditional else {
             panic!("the arm publishes under the head-age guard");
@@ -822,6 +833,9 @@ impl super::put::Publish for Guarded {
         _: &nv_stx_object_io::pipeline::engine::PutRequest,
         _: nv_stx_types::id::CommitId,
     ) -> Result<MarkerState, NvStxError> {
+        if self.flaky.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+            return Err(NvStxError::builder(md::MD_AUTHORITY_UNAVAILABLE).build());
+        }
         Ok(MarkerState::Absent)
     }
 }
@@ -891,4 +905,20 @@ fn the_settle_loop_is_bounded_and_a_failed_sweep_ends_it() {
     .unwrap_err();
     assert_eq!(e.code(), md::MD_AUTHORITY_UNAVAILABLE);
     assert_eq!(calls, 2);
+}
+
+/// Review H1 (promotion): an answered PUT's publication outlasts a few seconds of a metadata store that fails every
+/// publication and marker read (past the old three tries) and then commits; it is never given up early.
+#[test]
+fn an_answered_puts_publication_outlasts_a_short_metadata_outage() {
+    use super::bench_ack::publish_settled;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let job = job_of(meta(BUCKET, b"k", 1, 100));
+    let md = Guarded::default();
+    md.flaky.store(5, std::sync::atomic::Ordering::SeqCst);
+    publish_settled(&md, rt.handle(), &job).unwrap();
+    assert_eq!(*md.head.lock().unwrap(), Some((gen_id(1), 100)));
+    assert_eq!(md.commits.lock().unwrap().len(), 1);
 }

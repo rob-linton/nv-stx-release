@@ -34,7 +34,7 @@ use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use nv_stx_errors::{Effect, NvStxError, err, io};
+use nv_stx_errors::{Effect, NvStxError, io};
 use nv_stx_object_io::pipeline::engine::PutRequest;
 use nv_stx_object_io::pipeline::publication::{PublishOutcome, PublishRequest};
 use nv_stx_object_io::pipeline::put::{PermitVerdict, PutReady};
@@ -476,22 +476,33 @@ impl<P: Publish + Send + Sync> BgPublish for P {
     }
 }
 
-/// Option (A): how many times [`publish_settled`] publishes before it gives the PUT to the next start's replay.
+/// Option (A): how long [`publish_settled`] keeps publishing (a TiKV leader election or a PD blip is a few seconds)
+/// before it gives the PUT to the next start's replay.
 #[cfg(feature = "bed-config-source")]
-pub(crate) const SETTLE_ATTEMPTS: u32 = 3;
+pub(crate) const SETTLE_BUDGET: Duration = Duration::from_secs(20);
+
+/// Option (A): the pause before [`publish_settled`]'s `attempt`-th try (from 1): 100 ms doubling to 2 s.
+#[cfg(feature = "bed-config-source")]
+pub(crate) fn settle_pause(attempt: u32) -> Duration {
+    Duration::from_millis(
+        100u64
+            .saturating_mul(1u64 << attempt.saturating_sub(1).min(5))
+            .min(2_000),
+    )
+}
 
 /// Option (A): publishes `job` until its own commit is settled, never withdrawing it, and only over an older
 /// head (the head-age guard, `PutCondition::HeadOlderThan(committed_at_ns)`: a newer current version means this answer
 /// was superseded, which is `Ok`). An answered PUT's durable
 /// OBJECT_META is its authority, so a failed or ambiguous commit is not abandoned (as [`publish_job`]'s reconcile
 /// would, by CAS on an absent marker): the marker is read only, a `Committed` one settles it, an absent one is
-/// published again (the marker is written expected absent, so at most one commit lands), at most
-/// [`SETTLE_ATTEMPTS`] times, with a short pause between.
+/// published again (the marker is written expected absent, so at most one commit lands), for [`SETTLE_BUDGET`], with
+/// a growing pause between ([`settle_pause`]); a failed marker read is retried the same way.
 ///
 /// # Errors
-/// The last publication error while the marker stays absent (the next start's replay publishes it); the marker
-/// read's; `IO_INTEGRITY_FAILURE` for an `Abandoned` marker (withdrawn elsewhere: the commit can never land) or an
-/// outcome that is not this job's.
+/// The last publication or marker-read error once [`SETTLE_BUDGET`] has passed while the marker stays absent (the
+/// next start's replay publishes it); `IO_INTEGRITY_FAILURE` for an `Abandoned` marker (withdrawn elsewhere: the
+/// commit can never land) or an outcome that is not this job's.
 #[cfg(feature = "bed-config-source")]
 pub(crate) fn publish_settled(
     publisher: &dyn BgPublish,
@@ -506,13 +517,14 @@ pub(crate) fn publish_settled(
         conditional: PutCondition::HeadOlderThan(job.committed_at_ns),
         ..job.put.clone()
     };
-    let mut last = None;
-    for attempt in 0..SETTLE_ATTEMPTS {
+    let started = Instant::now();
+    let mut attempt = 0u32;
+    let mut last: NvStxError;
+    loop {
         if attempt > 0 {
-            std::thread::sleep(Duration::from_millis(
-                100u64.saturating_mul(u64::from(attempt)),
-            ));
+            std::thread::sleep(settle_pause(attempt));
         }
+        attempt = attempt.saturating_add(1);
         let req = publish_request(job, &guarded);
         match publisher.publish_on(rt, &req) {
             Ok(o) if o.commit_id == job.commit_id && o.generation == job.put.generation => {
@@ -526,18 +538,21 @@ pub(crate) fn publish_settled(
                 );
                 return Ok(());
             }
-            Err(e) => last = Some(e),
+            Err(e) => last = e,
         }
         // SEAM-05 INV-IO-21: settled by the marker under this CommitId, read only
-        match publisher.marker_on(rt, &job.ctx, &job.put, job.commit_id)? {
-            MarkerState::Committed => return Ok(()),
-            MarkerState::Abandoned => {
+        match publisher.marker_on(rt, &job.ctx, &job.put, job.commit_id) {
+            Ok(MarkerState::Committed) => return Ok(()),
+            Ok(MarkerState::Abandoned) => {
                 return Err(NvStxError::builder(io::IO_INTEGRITY_FAILURE).build());
             }
-            MarkerState::Absent => {}
+            Ok(MarkerState::Absent) => {}
+            Err(e) => last = e,
+        }
+        if started.elapsed() >= SETTLE_BUDGET {
+            return Err(last);
         }
     }
-    Err(last.unwrap_or_else(|| NvStxError::builder(err::ERR_INTERNAL).build()))
 }
 
 /// Publishes `job` once, on the calling thread: `Ok` only when this job's commit is the one that committed. An
@@ -697,6 +712,22 @@ impl BenchPut {
                         if n.is_multiple_of(100) {
                             pending.ack.log_counts();
                         }
+                    }
+                    // option (A), review H1: an answered PUT whose publication did not settle in SETTLE_BUDGET is
+                    // never let go (its read barrier and lease released, its records then orphans): the process
+                    // stops as a crash does, and the next start's replay publishes it before anything is served
+                    #[cfg(feature = "bed-config-source")]
+                    Err(e)
+                        if pending.ack.object_meta() && e.code() != io::IO_INTEGRITY_FAILURE =>
+                    {
+                        tracing::error!(
+                            bucket = ?job.put.bucket,
+                            generation = ?job.put.generation,
+                            code = %e.code(),
+                            "OPTION (A): an answered PUT's publication did not settle; the process stops so the \
+                             start's replay publishes it (fail closed)"
+                        );
+                        std::process::abort();
                     }
                     Err(e) => {
                         let lost = pending
