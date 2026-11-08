@@ -224,7 +224,8 @@ fn call(id: Value, params: Option<&Value>, cfg: &ChildConfig) -> Value {
 
 /// The MCP tool result for one run: `isError` unless the child exited 0, the class `kind` and `kinds` from the one
 /// exit table, and the child's output only inside the untrusted wrapper. A write tool killed at the adapter's own
-/// deadline may already have written, so it is `outcome_unknown` (the CLI's exit 12), never `deadline_exceeded`.
+/// deadline, or ended by a signal, may already have written, so it is `outcome_unknown` (the CLI's exit 12), never
+/// `deadline_exceeded` or `internal`.
 pub(crate) fn tool_result(out: &Outcome, writes: bool) -> Value {
     let (exit_code, kind, kinds, is_error): (Value, &str, &[&str], bool) = match &out.end {
         End::Code(c) => match exit::row(*c) {
@@ -238,6 +239,8 @@ pub(crate) fn tool_result(out: &Outcome, writes: bool) -> Value {
             &["deadline_exceeded"],
             true,
         ),
+        // a write ended by a signal may also have written: the same unknown outcome as a timed-out one
+        End::Signal if writes => (Value::Null, "outcome_unknown", &["outcome_unknown"], true),
         End::Signal => (Value::Null, "internal", &["internal"], true),
         End::SpawnFailed(_) => (Value::Null, "internal", &["internal"], true),
     };
