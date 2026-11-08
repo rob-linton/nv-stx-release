@@ -379,8 +379,11 @@ pub(crate) fn parse(argv: &[&str], env: Env<'_>) -> Result<Invocation, String> {
             "--authority" => &mut authority_flag,
             _ => {
                 rest.push(a);
-                // every remote option takes a value: it stays with its option and is never read as a word
-                if a.starts_with("--") {
+                // WP-D1-14: `--wait[=<seconds>]` is one token and takes no separate value
+                if remote::is_wait_flag(a) {
+                    opts.push((a, None));
+                } else if a.starts_with("--") {
+                    // every other remote option takes a value: it stays with its option and is never read as a word
                     let v = it.next().copied();
                     rest.extend(v);
                     opts.push((a, v));

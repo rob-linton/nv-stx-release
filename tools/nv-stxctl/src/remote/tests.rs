@@ -128,6 +128,7 @@ fn remote(port: u16, ca: PathBuf) -> Remote {
         token_file: None,
         command: Command::HealthShow,
         output: Output::Table,
+        wait: None,
     }
 }
 
@@ -1595,6 +1596,18 @@ fn run_seq_err(
     answers: Vec<(u16, String)>,
     tag: &str,
 ) -> (u8, Vec<u8>, Vec<String>, String) {
+    run_seq_waiting(command, output, None, Pace::REAL, answers, tag)
+}
+
+/// `run_seq_err` with `--wait`'s limit `wait` and the pacing `pace` (WP-D1-14).
+fn run_seq_waiting(
+    command: Command,
+    output: Output,
+    wait: Option<Duration>,
+    pace: Pace,
+    answers: Vec<(u16, String)>,
+    tag: &str,
+) -> (u8, Vec<u8>, Vec<String>, String) {
     let d = tmp(tag);
     std::fs::create_dir_all(&d).unwrap();
     let (cfg, ca) = card(&d);
@@ -1604,8 +1617,9 @@ fn run_seq_err(
     r.token_file = Some(token_file(&d, "tok", "nvx1a_secretvalue\n", 0o600));
     r.command = command;
     r.output = output;
+    r.wait = wait;
     let (mut out, mut err) = (Vec::new(), Vec::new());
-    let code = run(&r, &mut out, &mut err);
+    let code = run_paced(&r, &process_owns, pace, &mut out, &mut err);
     let mut lines = Vec::new();
     while lines.len() < n {
         let Ok(h) = heads.recv_timeout(Duration::from_millis(200)) else {
@@ -1973,6 +1987,344 @@ fn the_operations_verbs() {
         assert_eq!(code, 0);
         assert_eq!(out, format!("{body}\n").into_bytes());
     }
+}
+
+/// The pacing the `--wait` run tests use: a few milliseconds, so each stays well under 2 s.
+const FAST: Pace = Pace {
+    first: Duration::from_millis(2),
+    cap: Duration::from_millis(8),
+};
+
+/// An `Operation` body (S6-R14 wire form) in `state`, with `more` (`,"k":v` members) appended at the top level.
+fn op_body(state: &str, more: &str) -> String {
+    format!(
+        r#"{{"id":"{OP}","kind":"upload_complete","state":"{state}","target":{{"href":"/v1/system/plugin-packages/uploads/pu_00000000000000000000000001"}},"origin":"http_node","cancellable":false,"development_epoch":"1","accepted_at":"2026-11-08T00:00:00.000Z","result_links":[]{more}}}"#
+    )
+}
+
+/// The request line of every poll.
+fn op_line() -> String {
+    format!("GET /v1/operations/{OP} HTTP/1.1")
+}
+
+/// How many stderr lines are exactly `line`.
+fn count_lines(err: &str, line: &str) -> usize {
+    err.lines().filter(|l| *l == line).count()
+}
+
+/// `operations show <op_id> --wait[=<seconds>]` grammar (WP-D1-14, SEAM-17 §3.24.1). ALLOW: the bare flag (300 s, as
+/// upload's POLL_CAP) and `--wait=<n>` for n in 1..=3600, before, between or after the words and the global flags;
+/// without the flag `wait` is `None`. DENY, each a usage error (exit 2 in `main`, before any connection): 0, 3601, a
+/// non-number (`x`, empty, `+5`, `1.5`, `-1`), a separate-argument value, a repeated flag, and the flag on any other
+/// command (`operations list`, `node show`, `health show`).
+#[test]
+fn operations_show_wait_grammar() {
+    let g = ["--endpoint", "https://h:1", "--ca-file", "/c"];
+    let parse = |words: &[&str]| parse_argv(&[&g[..], words].concat());
+    let show = Command::OperationShow(OP.to_owned());
+    for (argv, want) in [
+        (&["operations", "show", OP, "--wait"][..], 300),
+        (&["--wait", "operations", "show", OP], 300),
+        (&["operations", "--wait=10", "show", OP], 10),
+        (&["operations", "show", OP, "--wait=1"], 1),
+        (&["operations", "show", OP, "--wait=3600"], 3600),
+        (&["operations", "show", OP, "--wait=0010"], 10),
+    ] {
+        let r = parse(argv).unwrap_or_else(|e| panic!("{argv:?}: {e}"));
+        assert_eq!(r.command, show, "{argv:?}");
+        assert_eq!(r.wait, Some(Duration::from_secs(want)), "{argv:?}");
+    }
+    assert_eq!(WAIT_DEFAULT, upload::POLL_CAP);
+    assert_eq!(WAIT_DEFAULT, Duration::from_secs(300));
+    // the flag before the global flags too
+    let r = parse_argv(&[&["--wait=5"][..], &g[..], &["operations", "show", OP]].concat()).unwrap();
+    assert_eq!(r.wait, Some(Duration::from_secs(5)));
+    assert_eq!(parse(&["operations", "show", OP]).unwrap().wait, None);
+
+    for bad in [
+        &["operations", "show", OP, "--wait=0"][..],
+        &["operations", "show", OP, "--wait=3601"],
+        &["operations", "show", OP, "--wait=x"],
+        &["operations", "show", OP, "--wait="],
+        &["operations", "show", OP, "--wait=+5"],
+        &["operations", "show", OP, "--wait=1.5"],
+        &["operations", "show", OP, "--wait=-1"],
+        &["operations", "show", OP, "--wait=99999999999999999999999"],
+        &["operations", "show", OP, "--wait", "10"],
+        &["operations", "show", OP, "--wait", "--wait"],
+        &["operations", "show", OP, "--wait=5", "--wait=5"],
+        &["--wait", "operations", "show", OP, "--wait=5"],
+        &["operations", "list", "--wait"],
+        &["operations", "list", "--wait=10"],
+        &["node", "show", "--wait"],
+        &["node", "show", ND, "--wait=5"],
+        &["health", "show", "--wait=5"],
+        &["operations", "show", "--wait"],
+        &["operations", "show", OP, "--waits"],
+    ] {
+        assert!(parse(bad).is_err(), "{bad:?}");
+    }
+    assert!(USAGE.contains("operations show <op_id> [--wait[=<seconds>]]"));
+}
+
+/// `--wait` polls queued → running → succeeded (WP-D1-14): exit 0 after exactly three requests, every one `GET
+/// /v1/operations/<id>` on the session; stdout is the third body only (json: byte-equal; table: with the newline); the
+/// identity line is printed once, and stderr names each state once.
+#[test]
+fn wait_polls_until_succeeded() {
+    let bodies = [
+        op_body("queued", ""),
+        op_body("running", ""),
+        op_body("succeeded", r#","finished_at":"2026-11-08T00:00:01.000Z""#),
+    ];
+    for (output, want) in [
+        (Output::Json, bodies[2].clone().into_bytes()),
+        (Output::Table, format!("{}\n", bodies[2]).into_bytes()),
+    ] {
+        let (code, out, lines, err) = run_seq_waiting(
+            Command::OperationShow(OP.to_owned()),
+            output,
+            Some(Duration::from_secs(10)),
+            FAST,
+            bodies.iter().map(|b| (200, b.clone())).collect(),
+            "wait-ok",
+        );
+        assert_eq!(code, 0, "{err}");
+        assert_eq!(lines, vec![op_line(); 3]);
+        assert_eq!(out, want, "{output:?}");
+        for s in ["queued", "running", "succeeded"] {
+            assert_eq!(
+                count_lines(&err, &format!("operation {OP}: {s}")),
+                1,
+                "{err}"
+            );
+        }
+        assert_eq!(
+            err.lines().filter(|l| l.starts_with("node nd_")).count(),
+            1,
+            "{err}"
+        );
+    }
+}
+
+/// A failed operation exits by its `error.detail_code`'s registered kind (SEAM-20 §3.26, effect none):
+/// `PF_CHECKSUM_MISMATCH` (`integrity_failure`) 14 and `MGT_MODE_ENTRY_REJECTED` (`state_conflict`) 6, the kinds read
+/// from the registry and the numbers written here. A failed operation without `error`, or with a code the registry
+/// does not know, exits 1. Each prints the failed body and stops after that request.
+#[test]
+fn wait_exits_by_the_failed_operations_code() {
+    for (name, kind, want) in [
+        ("PF_CHECKSUM_MISMATCH", ErrorKind::IntegrityFailure, 14),
+        ("MGT_MODE_ENTRY_REJECTED", ErrorKind::StateConflict, 6),
+    ] {
+        assert_eq!(registry::lookup_name(name).map(|e| e.kind()), Some(kind));
+        let failed = op_body(
+            "failed",
+            &format!(
+                r#","finished_at":"2026-11-08T00:00:01.000Z","error":{{"detail_code":"{name}"}}"#
+            ),
+        );
+        let (code, out, lines, err) = run_seq_waiting(
+            Command::OperationShow(OP.to_owned()),
+            Output::Json,
+            Some(Duration::from_secs(10)),
+            FAST,
+            vec![(200, op_body("running", "")), (200, failed.clone())],
+            "wait-failed",
+        );
+        assert_eq!(code, want, "{name}: {err}");
+        assert_eq!(lines, vec![op_line(); 2]);
+        assert_eq!(out, failed.as_bytes());
+        assert_eq!(
+            count_lines(&err, &format!("operation {OP}: failed: {name}")),
+            1,
+            "{err}"
+        );
+    }
+    for more in [
+        r#","finished_at":"2026-11-08T00:00:01.000Z""#,
+        r#","error":{"detail_code":"NOT_A_REGISTERED_CODE"}"#,
+    ] {
+        let failed = op_body("failed", more);
+        let (code, out, lines, _) = run_seq_waiting(
+            Command::OperationShow(OP.to_owned()),
+            Output::Json,
+            Some(Duration::from_secs(10)),
+            FAST,
+            vec![(200, failed.clone()), (200, op_body("succeeded", ""))],
+            "wait-failed-1",
+        );
+        assert_eq!((code, lines), (1, vec![op_line()]), "{more}");
+        assert_eq!(out, failed.as_bytes());
+    }
+}
+
+/// A cancelled operation exits 13 (`cancelled`, effect none), never 0, after the request that saw it.
+#[test]
+fn wait_exits_13_on_cancelled() {
+    assert_eq!(exit_code(ErrorKind::Cancelled, Effect::None), Some(13));
+    let cancelled = op_body("cancelled", "");
+    let (code, out, lines, err) = run_seq_waiting(
+        Command::OperationShow(OP.to_owned()),
+        Output::Json,
+        Some(Duration::from_secs(10)),
+        FAST,
+        vec![
+            (200, op_body("cancelling", "")),
+            (200, cancelled.clone()),
+            (200, op_body("succeeded", "")),
+        ],
+        "wait-cancelled",
+    );
+    assert_eq!((code, lines), (13, vec![op_line(); 2]), "{err}");
+    assert_eq!(out, cancelled.as_bytes());
+    assert_eq!(count_lines(&err, &format!("operation {OP}: cancelled")), 1);
+}
+
+/// Never terminal within the limit (SEAM-20 INV-ERR-26): exit 17 (`EXIT_ACCEPTED`), never 0. With a real 1 s limit the
+/// run polls more than once, ends after at least 1 s and within the backoff cap of it, prints the LAST body it read
+/// (each body differs by an extra member, which the read tolerates) and says how to read the outcome. A zero limit
+/// stops after the first poll, also for `awaiting_reconciliation` and `queued`.
+#[test]
+fn wait_times_out_with_17_and_the_last_body() {
+    let pace = Pace {
+        first: Duration::from_millis(5),
+        cap: Duration::from_millis(50),
+    };
+    let bodies: Vec<String> = (0..400)
+        .map(|i| op_body("running", &format!(r#","poll":{i},"future":{{"a":[1]}}"#)))
+        .collect();
+    let t = Instant::now();
+    let (code, out, lines, err) = run_seq_waiting(
+        Command::OperationShow(OP.to_owned()),
+        Output::Json,
+        Some(Duration::from_secs(1)),
+        pace,
+        bodies.iter().map(|b| (200, b.clone())).collect(),
+        "wait-timeout",
+    );
+    let ran = t.elapsed();
+    assert_eq!(code, EXIT_ACCEPTED, "{err}");
+    assert_eq!(EXIT_ACCEPTED, 17);
+    assert!(lines.len() >= 2, "{}", lines.len());
+    assert!(lines.iter().all(|l| *l == op_line()));
+    assert_eq!(
+        out,
+        bodies[lines.len() - 1].as_bytes(),
+        "the last body read"
+    );
+    assert_eq!(count_lines(&err, &format!("operation {OP}: running")), 1);
+    assert!(
+        err.contains(&format!(
+            "operation {OP}: still running after 1 s; `operations show {OP}` reads the outcome"
+        )),
+        "{err}"
+    );
+    assert!(ran >= Duration::from_secs(1), "{ran:?}");
+    assert!(ran < Duration::from_secs(3), "{ran:?}");
+
+    for state in ["awaiting_reconciliation", "queued"] {
+        let body = op_body(state, "");
+        let (code, out, lines, err) = run_seq_waiting(
+            Command::OperationShow(OP.to_owned()),
+            Output::Json,
+            Some(Duration::ZERO),
+            FAST,
+            vec![(200, body.clone()), (200, op_body("succeeded", ""))],
+            "wait-timeout-0",
+        );
+        assert_eq!((code, lines), (17, vec![op_line()]), "{state}: {err}");
+        assert_eq!(out, body.as_bytes());
+        assert!(err.contains(&format!("still {state} after 0 s")), "{err}");
+    }
+}
+
+/// A refusal, an unreadable answer or a lost connection ends the wait. A 404 problem on the first poll exits 5
+/// (`not_found`) after exactly one request and prints the problem; an unknown state or a body that is not an
+/// operation exits 1 with that body on stdout; the node going away mid-wait exits 13 (a GET: nothing was done).
+#[test]
+fn wait_stops_on_a_refusal_an_unknown_state_or_a_lost_node() {
+    let not_found = "{\"type\":\"urn:nv-stx:problem:not_found\",\"title\":\"Not found\",\"status\":404,\
+\"code\":\"not_found\",\"detail\":\"No such operation.\",\"request_id\":\"rq_00000000000000000000000000\",\
+\"retry\":{\"class\":\"no\"},\"effect\":\"none\"}";
+    let (code, out, lines, err) = run_seq_waiting(
+        Command::OperationShow(OP.to_owned()),
+        Output::Json,
+        Some(Duration::from_secs(10)),
+        FAST,
+        vec![(404, not_found.to_owned()), (200, op_body("succeeded", ""))],
+        "wait-404",
+    );
+    assert_eq!((code, lines), (5, vec![op_line()]), "{err}");
+    assert_eq!(out, not_found.as_bytes());
+    assert!(err.contains("HTTP 404"), "{err}");
+
+    for body in [
+        op_body("paused", ""),
+        r#"{"state":7}"#.to_owned(),
+        "not json".to_owned(),
+        r#"{"id":"x"}"#.to_owned(),
+    ] {
+        let (code, out, lines, _) = run_seq_waiting(
+            Command::OperationShow(OP.to_owned()),
+            Output::Json,
+            Some(Duration::from_secs(10)),
+            FAST,
+            vec![(200, body.clone()), (200, op_body("succeeded", ""))],
+            "wait-unknown",
+        );
+        assert_eq!((code, lines), (1, vec![op_line()]), "{body}");
+        assert_eq!(out, body.as_bytes());
+    }
+
+    // one answer, then the double stops listening: the second poll gets no connection
+    let (code, out, lines, err) = run_seq_waiting(
+        Command::OperationShow(OP.to_owned()),
+        Output::Json,
+        Some(Duration::from_secs(10)),
+        FAST,
+        vec![(200, op_body("running", ""))],
+        "wait-lost",
+    );
+    assert_eq!((code, lines), (13, vec![op_line()]), "{err}");
+    assert!(out.is_empty());
+    assert!(err.contains("no verified connection"), "{err}");
+}
+
+/// Views tolerate unknown members (XO ruling, 8 November 2026): a body with extra members at the top level and inside
+/// `error` is still read, and a repeated state is named once.
+#[test]
+fn wait_reads_a_body_with_extra_members() {
+    let x = r#","future_member":{"a":[1]}"#;
+    let failed = op_body(
+        "failed",
+        r#","error":{"detail_code":"PF_CHECKSUM_MISMATCH","future":true},"future_member":1"#,
+    );
+    let (code, out, lines, err) = run_seq_waiting(
+        Command::OperationShow(OP.to_owned()),
+        Output::Json,
+        Some(Duration::from_secs(10)),
+        FAST,
+        vec![
+            (200, op_body("running", x)),
+            (200, op_body("running", x)),
+            (200, failed.clone()),
+        ],
+        "wait-extra",
+    );
+    assert_eq!((code, lines), (14, vec![op_line(); 3]), "{err}");
+    assert_eq!(out, failed.as_bytes());
+    assert_eq!(count_lines(&err, &format!("operation {OP}: running")), 1);
+    let ok = op_body("succeeded", x);
+    let (code, out, _, _) = run_seq_waiting(
+        Command::OperationShow(OP.to_owned()),
+        Output::Json,
+        Some(Duration::from_secs(10)),
+        FAST,
+        vec![(200, ok.clone())],
+        "wait-extra-ok",
+    );
+    assert_eq!((code, out), (0, ok.into_bytes()));
 }
 
 /// An ownership view v1 body with an owner, a record and a delegation.

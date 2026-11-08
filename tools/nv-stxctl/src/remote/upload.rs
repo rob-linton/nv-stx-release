@@ -30,8 +30,8 @@ use nv_stx_mgmt_api::package::{
 use nv_stx_types::{ArtifactDigest, ArtifactKind};
 
 use super::{
-    EXIT_INTERNAL, EXIT_USAGE, Remote, exchange, print_body, print_identity, problem_exit,
-    report_failure, request_error, transport_exit,
+    EXIT_INTERNAL, EXIT_USAGE, Remote, code_exit, exchange, print_body, print_identity,
+    problem_exit, report_failure, request_error, transport_exit,
 };
 
 /// The first entry's exact content (container §2 row 1).
@@ -172,13 +172,6 @@ fn state_name(s: UploadState) -> &'static str {
         UploadState::Aborted => "aborted",
         UploadState::Expired => "expired",
     }
-}
-
-/// The exit of a registered code `name` whose effect is none (nothing was installed), else 1.
-fn code_exit(name: &str) -> u8 {
-    registry::lookup_name(name)
-        .and_then(|e| exit_code(e.kind(), Effect::None))
-        .unwrap_or(EXIT_INTERNAL)
 }
 
 /// One upload's requests, each on its own verified connection.
