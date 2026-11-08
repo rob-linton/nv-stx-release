@@ -414,6 +414,41 @@ fn trust_members_exact(v: &serde_json::Value, absent: &[&str]) {
     }
 }
 
+/// CT-MGT-69 (off-card half, allow): over the console channel `system.trust.get` runs the same handler as the local
+/// route: the same body byte for byte and the same ETag, for the operator policy at generation 7.
+#[test]
+fn the_channel_trust_get_answers_what_the_local_route_answers() {
+    use crate::mgmt::console::channel_routes::ChannelRoutes;
+    use nv_stx_console_proto::envelope::{BodyDescriptor, ResponseHeader};
+    let d = tmp("trust-channel");
+    let (h, operator, _) = trust_host(&d.0);
+    fs::write(&operator, admissible_policy_json(7)).unwrap();
+    let (_, admin) = tokens(&h);
+    let (status, _, local) = trust_get(&h, Some(&admin));
+    assert_eq!(status, 200, "{local}");
+    let id = nv_stx_types::id::RequestId::from_bytes([9; 16]).unwrap();
+    let resp = ChannelRoutes::new(h.packages.clone()).answer(id, "system.trust.get");
+    assert_eq!(
+        (resp.request_id, resp.http_status, resp.error),
+        (id, 200, None)
+    );
+    assert!(
+        resp.headers
+            .contains(&(ResponseHeader::Etag, "\"7\"".to_owned())),
+        "{:?}",
+        resp.headers
+    );
+    let BodyDescriptor::Inline(body) = resp.body else {
+        panic!("an inline trust view")
+    };
+    assert_eq!(String::from_utf8(body).unwrap(), local);
+    // an admitted operation with no channel handler is never served
+    let none = ChannelRoutes::new(h.packages.clone()).answer(id, "system.trust.update");
+    assert_eq!(
+        none.error.map(|e| e.code),
+        Some(nv_stx_errors::err::ERR_UNSUPPORTED.get())
+    );
+}
 /// `GET /v1/system/trust` fails closed exactly as `load_trust` does (S1.6 S6-R20). ALLOW: with no operator file the
 /// built-in anchors are the source. DENY (no policy shown): an unparseable operator file is `source` none with
 /// `unavailable_reason` no_admissible_policy and no ETag, never the built-in anchors; with neither file, the same.

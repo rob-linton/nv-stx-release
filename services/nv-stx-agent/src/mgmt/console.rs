@@ -331,6 +331,8 @@ pub(crate) struct ConsoleHost {
     /// The card's one channel task (S1.9 C1b-2), its binding and its state; replaced by a newer activation.
     channel: Mutex<Option<Channel>>,
     channel_timing: ChannelTiming,
+    /// The card routes the channel serves (SEAM-23 §3.12); empty until [`ConsoleHost::with_channel_routes`].
+    routes: Arc<channel_routes::ChannelRoutes>,
 }
 
 /// The running channel task of one active binding.
@@ -410,7 +412,15 @@ impl ConsoleHost {
             timing,
             channel: Mutex::new(None),
             channel_timing: ChannelTiming::PRODUCTION,
+            routes: Arc::new(channel_routes::ChannelRoutes::default()),
         })
+    }
+
+    /// The card routes the channel serves, read from `packages` (SEAM-23 §3.12; set before any channel starts).
+    #[must_use]
+    pub(crate) fn with_channel_routes(mut self, routes: channel_routes::ChannelRoutes) -> Self {
+        self.routes = Arc::new(routes);
+        self
     }
 
     /// The channel's reconnect backoff (production by default; tests inject short ones).
@@ -461,6 +471,7 @@ impl ConsoleHost {
             self.channel_timing,
             Arc::clone(&state),
             renew,
+            Arc::clone(&self.routes),
         ));
         *slot = Some(Channel {
             binding_id: b.binding_id,
@@ -1490,6 +1501,7 @@ pub(crate) async fn route<S: AsyncRead + Unpin>(
     ConsoleHost::register(c, session.principal_id, &key, &body).await
 }
 
+pub(crate) mod channel_routes;
 pub(crate) mod delegation;
 pub(crate) mod renew;
 

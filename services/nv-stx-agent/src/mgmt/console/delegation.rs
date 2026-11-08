@@ -41,11 +41,12 @@ use nv_stx_console_proto::binding::{
 };
 use nv_stx_console_proto::envelope::{
     BodyDescriptor, ChannelOp, ChannelRequest, ChannelResponse, DELEGATION_UPDATE_OP,
-    DelegationAnswer, DelegationUpdate, console_op_group,
+    DelegationAnswer, DelegationUpdate, HttpMethod, console_op_group,
 };
 use nv_stx_errors::map::problem::http_status_for;
 use nv_stx_errors::map::rpc::ErrorStatus;
 use nv_stx_errors::{ErrorCode, con, err, registry};
+use nv_stx_mgmt_api::route;
 use nv_stx_types::id::{ConsoleBindingId, NodeId, RequestId};
 use tokio::time::Instant;
 
@@ -65,6 +66,9 @@ pub(crate) enum ConsoleOp {
     DelegationUpdate(DelegationUpdate),
     /// A §3.13 operation this card has no handler for yet (`ERR_UNSUPPORTED`).
     Unimplemented,
+    /// A card route (`ChannelOp::Http`) whose compiled registry row is node authority, `channel_delegable`, and
+    /// tagged with the request's group: its operation name, dispatched by [`super::channel_routes::ChannelRoutes`].
+    Route(&'static str),
 }
 
 /// One session's view for the §3.12 checks: the binding's identity and generations, the effective set and the
@@ -169,9 +173,10 @@ impl SessionAuth {
         if now > received + std::time::Duration::from_millis(req.ttl_ms) {
             return Err(con::CON_REQUEST_EXPIRED);
         }
-        // 6. a §3.13 console-originated op with its fixed group
-        let ChannelOp::Named(name) = &req.op else {
-            return Err(con::CON_ACTION_NOT_DELEGATED);
+        // 6. a card route by its compiled registry row, or a §3.13 console-originated op with its fixed group
+        let name = match &req.op {
+            ChannelOp::Named(name) => name,
+            ChannelOp::Http { method, path, .. } => return self.route(req, *method, path),
         };
         if console_op_group(name) != Some(req.action_group) {
             return Err(con::CON_ACTION_NOT_DELEGATED);
@@ -193,6 +198,40 @@ impl SessionAuth {
         DelegationUpdate::decode(body)
             .map(ConsoleOp::DelegationUpdate)
             .map_err(|_| err::ERR_MALFORMED_MESSAGE)
+    }
+
+    /// §3.12 checks 6, 7 and 9 for a card route. The decision reads only the compiled `RouteSpec` the method and path
+    /// resolve to, never anything else in the frame: a row that is node authority, `channel_delegable` and tagged with
+    /// the request's group, in the effective set, passes; a cluster-authority row is `CON_AUTHORITY_MISMATCH`; anything
+    /// else (no such route, a row that is not delegable, `/local/v1` and `/v1/recovery` rows included, another group,
+    /// a group outside the effective set) is `CON_ACTION_NOT_DELEGATED`. Nothing is dispatched on a refusal.
+    fn route(
+        &self,
+        req: &ChannelRequest,
+        method: HttpMethod,
+        path: &str,
+    ) -> Result<ConsoleOp, ErrorCode> {
+        // SEAM-23 INV-CON-14: only a compiled, node-authority, delegable row tagged with this group is served
+        let Some((row, _)) = route::resolve(http_method(method), path) else {
+            return Err(con::CON_ACTION_NOT_DELEGATED);
+        };
+        if !row.authorities.node {
+            return Err(con::CON_AUTHORITY_MISMATCH);
+        }
+        if !row.channel_delegable
+            || row.channel_group.map(group_code) != Some(req.action_group.code())
+        {
+            return Err(con::CON_ACTION_NOT_DELEGATED);
+        }
+        // 7. the effective set
+        if !self.effective.contains(&req.action_group) {
+            return Err(con::CON_ACTION_NOT_DELEGATED);
+        }
+        // 9. a mutation the row keys needs an operation key
+        if row.idempotency == route::IdempotencyRule::Required && req.operation_key.is_none() {
+            return Err(err::ERR_IDEMPOTENCY_KEY_REQUIRED);
+        }
+        Ok(ConsoleOp::Route(row.operation.0))
     }
 
     /// R-C3-9: the session's checks use `a` from the next request on (call only once its batch is durable).
@@ -337,4 +376,30 @@ pub(crate) fn update_delegation(
         "nvcc/1 delegation updated"
     );
     answer(proposed)
+}
+
+/// The registry's method name for a channel method.
+fn http_method(m: HttpMethod) -> &'static str {
+    match m {
+        HttpMethod::Get => "GET",
+        HttpMethod::Head => "HEAD",
+        HttpMethod::Post => "POST",
+        HttpMethod::Put => "PUT",
+        HttpMethod::Patch => "PATCH",
+        HttpMethod::Delete => "DELETE",
+    }
+}
+
+/// A registry channel group's SEAM-23 §3.5.3 code, the same number as `ActionGroup::code`.
+fn group_code(g: route::ChannelGroup) -> u8 {
+    match g {
+        route::ChannelGroup::Observe => 1,
+        route::ChannelGroup::Packages => 2,
+        route::ChannelGroup::Installations => 3,
+        route::ChannelGroup::CoreUpgrade => 4,
+        route::ChannelGroup::NodeConfig => 5,
+        route::ChannelGroup::ServiceOps => 6,
+        route::ChannelGroup::Dev => 7,
+        route::ChannelGroup::Transfer => 8,
+    }
 }

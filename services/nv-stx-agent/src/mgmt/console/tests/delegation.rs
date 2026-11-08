@@ -25,8 +25,8 @@ use std::num::NonZeroU64;
 use std::time::Duration;
 
 use nv_stx_console_proto::envelope::{
-    BodyDescriptor, ChannelOp, ChannelRequest, DELEGATION_UPDATE_OP, DelegationUpdate, HttpMethod,
-    TRANSFER_OFFER_OP,
+    BodyDescriptor, ChannelOp, ChannelRequest, ChannelResponse, DELEGATION_UPDATE_OP,
+    DelegationUpdate, HttpMethod, TRANSFER_OFFER_OP,
 };
 use nv_stx_errors::{ErrorCode, con, err};
 use nv_stx_identity::cert::MGMT_CREDENTIAL_TTL_S;
@@ -35,6 +35,7 @@ use nv_stx_types::id::{ConsoleId, RequestId};
 use tokio::time::Instant;
 
 use super::*;
+use crate::mgmt::console::channel_routes::ChannelRoutes;
 use crate::mgmt::console::delegation::{ConsoleOp, SessionAuth, update_delegation};
 use crate::mgmt::console::renew::RenewStore;
 use crate::mgmt::console_double::{CONSOLE, Pki, mk_store};
@@ -402,4 +403,93 @@ fn after_an_applied_update_the_session_refuses_the_old_revision_and_serves_the_n
         (t.delegation_revision, t.delegated_actions),
         (2, vec![ActionGroup::Observe])
     );
+}
+
+/// The channel glue of `console_channel`: the §3.12 checks, then the admitted card route's handler, else the refusal.
+fn serve(a: &mut SessionAuth, routes: &ChannelRoutes, r: &ChannelRequest) -> ChannelResponse {
+    match check(a, r) {
+        Ok(ConsoleOp::Route(op)) => routes.answer(r.request_id, op),
+        Ok(other) => panic!("not a card route: {other:?}"),
+        Err(code) => crate::mgmt::console::delegation::refusal(r.request_id, code),
+    }
+}
+
+fn route_req(id: u8, method: HttpMethod, path: &str, group: ActionGroup) -> ChannelRequest {
+    let mut r = request(id, DELEGATION_UPDATE_OP, group, 1, &[ActionGroup::Observe]);
+    r.op = ChannelOp::Http {
+        method,
+        path: path.to_owned(),
+        query: None,
+    };
+    r.body = BodyDescriptor::Empty;
+    r
+}
+
+/// CT-MGT-69 (off-card half; SEAM-23 §3.12 checks 6-7, INV-CON-14): a card route is served over the channel only
+/// when its compiled registry row is node authority, `channel_delegable` and tagged with the request's group.
+/// ALLOW: `GET /v1/system/trust` in `observe` runs the trust handler (200, the trust view). DENY, each
+/// `CON_ACTION_NOT_DELEGATED` with no handler run and nothing journalled: `PUT /v1/system/trust` (not delegable),
+/// the trust `GET` in another delegated group (`dev`), an undelegable row (`GET /v1/capabilities`), a `/local/v1`
+/// row, a path no row serves, and the trust `GET` once `observe` is outside the effective set. (No cluster-only row
+/// exists on main, so the `CON_AUTHORITY_MISMATCH` arm is untested here.)
+#[test]
+fn ct_mgt_69_a_channel_request_is_served_only_for_a_delegable_row_in_its_group() {
+    use nv_stx_mgmt_api::trust::TRUST_PATH;
+    let card = DelegationCard::new("chan-routes");
+    let mut a = card.auth();
+    let routes = ChannelRoutes::new(None);
+    let before = card.frames();
+
+    // ALLOW
+    let get = route_req(1, HttpMethod::Get, TRUST_PATH, ActionGroup::Observe);
+    assert_eq!(
+        check(&mut a, &get),
+        Ok(ConsoleOp::Route("system.trust.get"))
+    );
+    let get = route_req(2, HttpMethod::Get, TRUST_PATH, ActionGroup::Observe);
+    let resp = serve(&mut a, &routes, &get);
+    assert_eq!((resp.http_status, resp.error.is_none()), (200, true));
+    let BodyDescriptor::Inline(body) = &resp.body else {
+        panic!("an inline trust view")
+    };
+    let view: nv_stx_mgmt_api::trust::TrustView = serde_json::from_slice(body).unwrap();
+    assert_eq!(view.source, nv_stx_mgmt_api::trust::TrustSourceWire::None);
+
+    // DENY
+    let mut put = route_req(3, HttpMethod::Put, TRUST_PATH, ActionGroup::Observe);
+    put.expected_revision = Some("\"7\"".to_owned());
+    put.body = BodyDescriptor::Inline(b"{}".to_vec());
+    let denied = [
+        put,
+        route_req(4, HttpMethod::Get, TRUST_PATH, ActionGroup::Dev),
+        route_req(5, HttpMethod::Get, "/v1/capabilities", ActionGroup::Observe),
+        route_req(
+            6,
+            HttpMethod::Post,
+            "/local/v1/node/claim",
+            ActionGroup::Observe,
+        ),
+        route_req(
+            7,
+            HttpMethod::Get,
+            "/v1/system/no-such-route",
+            ActionGroup::Observe,
+        ),
+    ];
+    for r in &denied {
+        let resp = serve(&mut a, &routes, r);
+        assert_eq!(
+            resp.error.as_ref().map(|e| e.code),
+            Some(con::CON_ACTION_NOT_DELEGATED.get()),
+            "{:?}",
+            r.op
+        );
+        assert_eq!(resp.http_status, 403, "{:?}", r.op);
+        assert!(matches!(resp.body, BodyDescriptor::Empty), "{:?}", r.op);
+    }
+    a.effective = vec![ActionGroup::Dev];
+    let outside = route_req(8, HttpMethod::Get, TRUST_PATH, ActionGroup::Observe);
+    assert_eq!(check(&mut a, &outside), Err(con::CON_ACTION_NOT_DELEGATED));
+    // a refused request runs no handler and writes nothing
+    assert_eq!(card.frames(), before);
 }

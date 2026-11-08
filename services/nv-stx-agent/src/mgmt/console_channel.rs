@@ -80,6 +80,7 @@ use tokio::net::TcpStream;
 use tokio::time::Instant;
 use tokio_rustls::TlsConnector;
 
+use super::console::channel_routes::ChannelRoutes;
 use super::console::delegation::{ConsoleOp, SessionAuth, answered, refusal, update_delegation};
 use super::console::renew::RenewStore;
 use super::console_contact::{self, CONNECT_TIMEOUT, Origin, REGISTERED_DEVICES_PATH};
@@ -168,10 +169,12 @@ pub(crate) struct Renewal {
     /// When this task last installed a renewed credential (Unix s): no renewal is due before
     /// [`MIN_RENEW_INTERVAL_PM`] of the lifetime after it.
     installed_at_s: Option<u64>,
+    /// The card routes the task's sessions serve (SEAM-23 §3.12), carried with the task's other per-binding state.
+    routes: Arc<ChannelRoutes>,
 }
 
 impl Renewal {
-    fn new(store: Arc<RenewStore>, timing: ChannelTiming) -> Self {
+    fn new(store: Arc<RenewStore>, timing: ChannelTiming, routes: Arc<ChannelRoutes>) -> Self {
         let span = FRACTION_PM
             .1
             .saturating_sub(FRACTION_PM.0)
@@ -182,6 +185,7 @@ impl Renewal {
             fraction_pm: FRACTION_PM.0.saturating_add(jitter() % span),
             retry_at_s: None,
             installed_at_s: None,
+            routes,
         }
     }
 
@@ -559,10 +563,11 @@ pub(crate) async fn run(
     timing: ChannelTiming,
     state: Arc<ChannelState>,
     renew: Arc<RenewStore>,
+    routes: Arc<ChannelRoutes>,
 ) {
     let mut t = t;
     // RN-7: f is drawn once for this binding generation (the task's)
-    let mut renewal = Renewal::new(renew, timing);
+    let mut renewal = Renewal::new(renew, timing, routes);
     let mut failures: u32 = 0;
     loop {
         if let Some(fresh) = renewal.store.current(t.binding_id) {
@@ -1055,6 +1060,8 @@ impl Session {
                                         Err(code) => refusal(req.request_id, code),
                                     },
                                     Ok(ConsoleOp::Unimplemented) => refusal(req.request_id, err::ERR_UNSUPPORTED),
+                                    // SEAM-23 INV-CON-14: an admitted card route runs its handler (§3.12)
+                                    Ok(ConsoleOp::Route(op)) => renewal.routes.answer(req.request_id, op),
                                     Err(code) => refusal(req.request_id, code),
                                 };
                                 if let Some(e) = &resp.error {
@@ -1165,7 +1172,7 @@ mod tests {
                 ..ChannelTiming::PRODUCTION
             },
         ] {
-            let mut r = Renewal::new(Arc::clone(&rs), timing);
+            let mut r = Renewal::new(Arc::clone(&rs), timing, Arc::default());
             assert!((FRACTION_PM.0..=FRACTION_PM.1).contains(&r.fraction_pm));
             let sched = scheduled_renewal_s(nb, na, r.fraction_pm);
             let now = nb + 10;
@@ -1185,7 +1192,7 @@ mod tests {
         }
         // C2c review HIGH-2: a renewal point already in the past (a card clock ahead, a short leaf) renews once, and
         // after that install not again before the minimum interval
-        let mut r = Renewal::new(Arc::clone(&rs), ChannelTiming::PRODUCTION);
+        let mut r = Renewal::new(Arc::clone(&rs), ChannelTiming::PRODUCTION, Arc::default());
         let mut late = t.clone();
         late.credential_not_before = 1_000;
         late.credential_not_after = 1_000 + LIFE;
@@ -1201,7 +1208,7 @@ mod tests {
         assert!(!r.renew_now(&late, now + 1, true));
         assert!(!r.renew_now(&late, now + 1, false));
         // C2c review HIGH-1: a renewal point beyond the 24 h wait cap is not due when the capped wait ends
-        let r = Renewal::new(Arc::clone(&rs), ChannelTiming::PRODUCTION);
+        let r = Renewal::new(Arc::clone(&rs), ChannelTiming::PRODUCTION, Arc::default());
         assert!(!r.renew_now(&t, nb + MAX_RENEW_WAIT_S, false));
         assert!(r.renew_now(&t, scheduled_renewal_s(nb, na, r.fraction_pm), false));
         // the profile's lifetime is not used: a 7-day schedule point would be later than the 3-day leaf's
@@ -1211,7 +1218,7 @@ mod tests {
         // absolute 3 600 s, never 0.4 × lifetime
         assert_eq!(install_floor_s(1_000, 2_000), MIN_RENEW_FLOOR_S);
         assert_eq!(install_floor_s(nb, na), LIFE * MIN_RENEW_INTERVAL_PM / 1000);
-        let mut r = Renewal::new(Arc::clone(&rs), ChannelTiming::PRODUCTION);
+        let mut r = Renewal::new(Arc::clone(&rs), ChannelTiming::PRODUCTION, Arc::default());
         let mut short = t.clone();
         short.credential_not_before = 1_000;
         short.credential_not_after = 2_000;
@@ -1223,7 +1230,7 @@ mod tests {
 
         // C2d ruling, the timeout decision: the failure the timeout branch records makes the next session renew at
         // once (the RN-5 retry), and the close it returns names `renew_timeout`
-        let mut r = Renewal::new(Arc::clone(&rs), ChannelTiming::PRODUCTION);
+        let mut r = Renewal::new(Arc::clone(&rs), ChannelTiming::PRODUCTION, Arc::default());
         assert_eq!(
             r.due_s(&t, nb + 10, false),
             scheduled_renewal_s(nb, na, r.fraction_pm)
