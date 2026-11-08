@@ -7,8 +7,8 @@
 //! - the link is a root-owned symlink in a root-owned `installations/<instance>/`, and its target is exactly
 //!   `../../releases/<d>` or `<root>/var/lib/nv-stx/releases/<d>`; any other text (another directory, `..` anywhere
 //!   else, a trailing `/`) is refused;
-//! - `<d>` is 64 lowercase hex digits (or the strict `sha256:` text form), parsed by `nv_stx_types`' `ArtifactDigest`
-//!   parser, never all zero;
+//! - `<d>` is exactly 64 lowercase hex digits (never the `sha256:` text form, so one digest names one directory),
+//!   parsed by `nv_stx_types`' `ArtifactDigest` parser, never all zero;
 //! - every directory from the root down to `releases/<d>/bin/` is opened beneath its parent's descriptor with
 //!   `O_NOFOLLOW` (so a symlink anywhere, including one inside `releases/`, is refused) and must be owned by the
 //!   expected uid (0 on a card) and not group- or other-writable;
@@ -45,15 +45,14 @@ pub(crate) struct ReleaseRoot<'a> {
     pub(crate) owner_uid: u32,
 }
 
-/// Parses a `releases/` entry name as an admitted release digest: 64 lowercase hex digits or `sha256:` plus them,
-/// never all zero. Anything else is refused.
+/// Parses a `releases/` entry name as an admitted release digest: exactly 64 lowercase hex digits, never all zero.
+/// Anything else is refused, the `sha256:`-prefixed text form included, so one digest names one directory (R-D
+/// condition 1).
 pub(crate) fn release_dir_digest(name: &str) -> Result<ArtifactDigest, String> {
-    let text = if name.len() == 64 {
-        format!("sha256:{name}")
-    } else {
-        name.to_owned()
-    };
-    let d: ArtifactDigest = text
+    if name.len() != 64 {
+        return Err("the release directory name is not 64 lowercase hex digits".to_owned());
+    }
+    let d: ArtifactDigest = format!("sha256:{name}")
         .parse()
         .map_err(|_| "the release directory name is not a lowercase sha256 digest".to_owned())?;
     // SEAM-16 INV-EXT-42: a zero digest names no admitted release
@@ -302,8 +301,9 @@ pub(crate) mod tests {
     #[test]
     fn the_dir_name_parser_takes_only_a_lowercase_nonzero_digest() {
         assert!(release_dir_digest(D).is_ok());
-        assert!(release_dir_digest(&format!("sha256:{D}")).is_ok());
+        // one digest names one directory: the `sha256:` text form is not a release directory name (review H1)
         for bad in [
+            format!("sha256:{D}"),
             D.to_uppercase(),
             "0".repeat(64),
             format!("sha256:{}", "0".repeat(64)),
