@@ -312,6 +312,10 @@ fn resolved_plan(body: &[u8], metadata: Option<bool>) -> Vec<u8> {
     let mut plan =
         wire::decode_lb_read_plan(&md_golden("lb-read-plan"), 4).expect("harness: the golden plan");
     plan.etag = PLAN_ETAG.as_bytes().to_vec();
+    // S4.6 slice 3a: a named version resolves to the generation its token names, as CP-019's `build_plan` selects it
+    if let nv_stx_types::PublicVersionSelector::Id(t) = req.version {
+        plan.generation = t.generation();
+    }
     match metadata {
         Some(true) => {
             plan.content_type = PLAN_CONTENT_TYPE.as_bytes().to_vec();

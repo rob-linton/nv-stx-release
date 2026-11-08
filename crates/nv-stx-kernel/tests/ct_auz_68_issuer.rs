@@ -952,7 +952,7 @@ fn read_request<'a>(
 /// PRESERVE (pilot goal 1): a GET from an unresolved `Current` context, with the generation the lb resolved through C2
 /// `ResolveRead`, issues an `ObjectRead` bound to the context's object at that generation, and the holder refuses
 /// another generation (step 5). DENY: the same read generation with a resolved context, with a write kind, and with a
-/// named version selector.
+/// named version selector whose token names another generation.
 #[test]
 fn ct_auz_68_a_get_binds_the_read_generation_it_resolved() {
     let g = guards();
@@ -1007,21 +1007,68 @@ fn ct_auz_68_a_get_binds_the_read_generation_it_resolved() {
         ),
         "a read generation for a write kind",
     );
+    // S4.6 slice 3a: a named version binds only its own generation. DENY: another generation than the token names (a
+    // named version for a delete is refused in the DELETE test). ALLOW: the token's own generation, and `null`'s
+    // resolved generation (below)
     let named = Spec {
         selector: version_selector(),
         ..Spec::get()
     }
     .unresolved();
     refused(
-        &read_request(
+        &read_request(&named, &g, CapKind::ObjectRead, CapOps::READ, Some(tid(5))),
+        "a read generation other than the named version's",
+    );
+}
+
+/// S4.6 slice 3a, ALLOW half: a GET naming a version (`Id(t)`) issues an `ObjectRead` bound to `t`'s own generation, and
+/// one naming `null` issues one bound to the generation C2 resolved for it; each token names exactly that version.
+#[test]
+fn ct_auz_68_a_named_version_read_binds_its_own_generation() {
+    let g = guards();
+    for (selector, bound) in [
+        (version_selector(), generation()),
+        (PublicVersionSelector::Null, tid(5)),
+    ] {
+        let named = Spec {
+            selector,
+            ..Spec::get()
+        }
+        .unresolved();
+        let c = issued(&read_request(
             &named,
             &g,
             CapKind::ObjectRead,
             CapOps::READ,
-            Some(generation()),
-        ),
-        "a read generation for a named version",
-    );
+            Some(bound),
+        ));
+        let at = |named: InternalGenerationId| {
+            at_holder(
+                c.token(),
+                &session_key(),
+                3,
+                &object(NS),
+                named,
+                range(0, 512),
+                op::GET_OBJECT,
+                CapOps::READ,
+            )
+        };
+        let v = at(bound).unwrap();
+        assert_eq!(v.header().kind, CapKind::ObjectRead, "{selector:?}");
+        assert_eq!(v.body().binding.object, object(NS), "{selector:?}");
+        assert_eq!(v.body().binding.generation, bound.into(), "{selector:?}");
+        let other = if bound == generation() {
+            tid(5)
+        } else {
+            generation()
+        };
+        assert_eq!(
+            at(other).unwrap_err().error,
+            AuthError::CapabilityInvalid,
+            "{selector:?}: another generation (step 5)"
+        );
+    }
 }
 
 /// DENY: a write kind from a resolved context, and from an unresolved one without a write generation. PRESERVE: the
