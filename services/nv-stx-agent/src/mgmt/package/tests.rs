@@ -2207,6 +2207,87 @@ fn the_reservation_sum_may_reach_the_staging_budget_exactly() {
     assert_eq!(upload_dirs(&d.0).len(), 2);
 }
 
+/// #1405 review MED-1 (XO): settled sessions give their `MAX_SESSIONS` slots back. ALLOW: with the bound filled by
+/// settled (failed) sessions and open ones, a new create succeeds, and only the settled sessions are forgotten. DENY:
+/// with the bound filled by open sessions only, a create is the transient ERR_RESERVE_EXHAUSTED and every open
+/// session stays.
+#[test]
+fn settled_sessions_give_their_slots_back_at_the_session_bound() {
+    let d = tmp("settled-slots");
+    let h = host(&d.0, card_facts());
+    let (_, admin) = tokens(&h);
+    // two settled sessions: a verification that fails (no release envelope, step 10)
+    let unsigned = fixture("unsigned-production.nvx");
+    let mut failed = Vec::new();
+    for i in 0..2 {
+        let v = upload(
+            &h,
+            &admin,
+            &format!("ik_fail_{i:02}_0123456789"),
+            &reservation("core", &format!("0.4.{i}"), SIGNED_DIGEST, unsigned.len()),
+            &unsigned,
+        );
+        assert_eq!(v["state"], "failed", "{v}");
+        failed.push(v["upload_id"].as_str().unwrap().to_owned());
+    }
+    // fill the rest of the bound with open sessions
+    let mut open = Vec::new();
+    for i in 0..(super::MAX_SESSIONS - 2) {
+        let (s, b) = reserve(
+            &h,
+            &admin,
+            &format!("ik_open_{i:02}_0123456789"),
+            &reservation("core", &format!("0.5.{i}"), SIGNED_DIGEST, 16),
+        );
+        assert_eq!(s, 201, "{b}");
+        open.push(json(&b)["upload_id"].as_str().unwrap().to_owned());
+    }
+    // ALLOW: the bound is full, but two of its sessions are settled: the create succeeds
+    let (s, b) = reserve(
+        &h,
+        &admin,
+        "ik_after_settled_0123",
+        &reservation("core", "0.6.0", SIGNED_DIGEST, 16),
+    );
+    assert_eq!(s, 201, "a settled session's slot comes back: {b}");
+    open.push(json(&b)["upload_id"].as_str().unwrap().to_owned());
+    for id in &failed {
+        assert_eq!(
+            get(&h, &admin, id).0,
+            404,
+            "the settled session {id} is forgotten"
+        );
+    }
+    for id in &open {
+        assert_eq!(get(&h, &admin, id).0, 200, "the open session {id} stays");
+    }
+    // DENY: now 31 open sessions and one free slot; fill it, then the bound holds only open sessions
+    let (s, b) = reserve(
+        &h,
+        &admin,
+        "ik_last_slot_01234567",
+        &reservation("core", "0.6.1", SIGNED_DIGEST, 16),
+    );
+    assert_eq!(s, 201, "{b}");
+    open.push(json(&b)["upload_id"].as_str().unwrap().to_owned());
+    let frames = frame_count(&h);
+    let (s, b) = reserve(
+        &h,
+        &admin,
+        "ik_over_open_01234567",
+        &reservation("core", "0.6.2", SIGNED_DIGEST, 16),
+    );
+    assert_eq!(detail(&b), "ERR_RESERVE_EXHAUSTED", "{s} {b}");
+    assert_eq!(frame_count(&h), frames, "a refused create journals nothing");
+    for id in &open {
+        assert_eq!(
+            get(&h, &admin, id).0,
+            200,
+            "an open session is never forgotten: {id}"
+        );
+    }
+}
+
 /// XO ruling on #1279 (a): the packages store enforces `min(node.toml, MAX_TOTAL_SIZE)`, the value
 /// [`effective_staging_budget`] gives, so a configured value above 2 GiB enforces 2 GiB; the resource-policy view
 /// reports this value under `enforced.staging_budget_bytes`. DENY: on a store configured with 4 GiB, a reservation of
