@@ -885,6 +885,9 @@ fn der_chain(r: &RenewResponse) -> Vec<CertificateDer<'static>> {
 fn channel_renew_allow_retry_overlap_and_paired_denies() {
     rt().block_on(async {
         let b = bed("chan-renew").await;
+        // long enough that the session idles through the HTTP views and credential checks between its frames (60 ms
+        // closed it after 180 ms of silence under the train's load: InactiveStreamId on the next REQUEST)
+        b.console.channels.set_heartbeat_ms(2_000);
         let g = 2;
         let card = Card::new(&b.console, 0x81, g);
         let old = h2_client(&b.server_cert, card.certified(card.chain.clone()));
