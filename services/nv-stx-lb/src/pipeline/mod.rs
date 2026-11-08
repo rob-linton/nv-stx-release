@@ -448,8 +448,7 @@ impl<C: MonotonicClock> Pipeline<C> {
         let mut counted = counted::Counted::new(body);
         // boxed to keep the request future's size bounded (clippy large_futures)
         let mut answer =
-            Box::pin(self.answer_counted(conn, head, root, deadline, last, &mut counted))
-                .await;
+            Box::pin(self.answer_counted(conn, head, root, deadline, last, &mut counted)).await;
         // T1-37 r5: 8 of a 64 MiB PUT c32 run's requests ended `transport` at the client with nothing in the lb's log.
         // A body left unread (the client still sending when the lb answers and closes) or a 5xx is logged with how far
         // the body got, so the next run shows which (SEAM-18 fields; never the peer, the SNI or a request byte)

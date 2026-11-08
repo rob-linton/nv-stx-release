@@ -468,6 +468,7 @@ mod tests {
         let spans = ExecSpans::default();
         spans.attach(&mount);
         spans.record(&all);
+        spans.sync();
         let text = std::fs::read_to_string(spool_dir(&mount).join(SPAN_FILE)).unwrap();
         assert_eq!(text, per_line.map(|l| format!("{l}\n")).concat());
         let _ = std::fs::remove_dir_all(&mount);

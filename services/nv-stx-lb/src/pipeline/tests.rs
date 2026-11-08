@@ -351,7 +351,15 @@ fn answer_reading<R: tokio::io::AsyncBufRead + Unpin + Send + 'static>(
         let mut conn = tokio::io::join(rd, Vec::new());
         let deadline = Deadline::after(Instant::now(), Duration::from_secs(5));
         let t = Instant::now();
-        let a = Box::pin(p.answer(&facts(NAME), &head, mint(), deadline, false, &mut conn)).await;
+        let a = Box::pin(p.answer(
+            &facts(NAME),
+            &head,
+            Root::unsampled(mint()),
+            deadline,
+            false,
+            &mut conn,
+        ))
+        .await;
         let took = t.elapsed();
         let (rd, _) = conn.into_inner();
         (a, took, rd)
@@ -1664,8 +1672,15 @@ fn answers_logged(
             for head in heads {
                 let deadline = Deadline::after(Instant::now(), Duration::from_secs(5));
                 out.push(
-                    Box::pin(p.answer(&facts(NAME), &head, mint(), deadline, false, &mut conn))
-                        .await,
+                    Box::pin(p.answer(
+                        &facts(NAME),
+                        &head,
+                        Root::unsampled(mint()),
+                        deadline,
+                        false,
+                        &mut conn,
+                    ))
+                    .await,
                 );
             }
             out
@@ -3845,7 +3860,7 @@ fn a_put_records_its_authn_authz_and_c2_steps_and_nothing_past_its_refusal() {
             let answered = crate::bed_spans::collect_open(Box::pin(p.answer(
                 &facts(NAME),
                 &head,
-                mint(),
+                Root::unsampled(mint()),
                 deadline,
                 false,
                 &mut conn,
@@ -4199,7 +4214,7 @@ fn put_through_storage(
                     Box::pin(ps[lb].answer(
                         &facts(NAME),
                         &head,
-                        mint(),
+                        Root::unsampled(mint()),
                         deadline,
                         false,
                         &mut conn,
@@ -6512,7 +6527,15 @@ fn delete_objects_of_1000_keys_deletes_every_key_each_under_its_own_budget() {
             assert!(p.exec.is_some(), "harness: an EXEC pool");
             let mut conn = tokio::io::join(&body[..], Vec::new());
             let deadline = Deadline::after(Instant::now(), DEADLINE);
-            Box::pin(p.answer(&facts(NAME), &head, mint(), deadline, false, &mut conn)).await
+            Box::pin(p.answer(
+                &facts(NAME),
+                &head,
+                Root::unsampled(mint()),
+                deadline,
+                false,
+                &mut conn,
+            ))
+            .await
         });
     let took = started.elapsed();
     assert_eq!(held, crate::session::Held::Stopped, "the session stayed up");
@@ -7024,7 +7047,15 @@ fn one_direct(tag: &str, w: Arc<DirectRecorder>, head: Vec<u8>) -> Answer {
         p.direct = Some(w);
         let mut conn = tokio::io::join(tokio::io::empty(), Vec::new());
         let deadline = Deadline::after(Instant::now(), Duration::from_secs(5));
-        Box::pin(p.answer(&facts(NAME), &head, mint(), deadline, false, &mut conn)).await
+        Box::pin(p.answer(
+            &facts(NAME),
+            &head,
+            Root::unsampled(mint()),
+            deadline,
+            false,
+            &mut conn,
+        ))
+        .await
     });
     a
 }
@@ -7058,7 +7089,15 @@ fn one_direct_put(tag: &str, rd: Arc<ReadRecorder>, head: Vec<u8>) -> Answer {
         p.direct_read = Some(rd);
         let mut conn = tokio::io::join(tokio::io::empty(), Vec::new());
         let deadline = Deadline::after(Instant::now(), Duration::from_secs(5));
-        Box::pin(p.answer(&facts(NAME), &head, mint(), deadline, false, &mut conn)).await
+        Box::pin(p.answer(
+            &facts(NAME),
+            &head,
+            Root::unsampled(mint()),
+            deadline,
+            false,
+            &mut conn,
+        ))
+        .await
     });
     a
 }

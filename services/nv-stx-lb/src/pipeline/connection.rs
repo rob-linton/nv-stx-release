@@ -319,8 +319,7 @@ async fn serve_conn<E: IdEntropy, C: MonotonicClock>(
         );
         // WP-D0-11 PR-4b: the request's span (bed spool only; nothing when no spool is attached)
         crate::bed_spans::SPANS.record_answer(
-            &request_id,
-            root.flags,
+            &root,
             answer.op,
             started.elapsed(),
             answer.response.status,

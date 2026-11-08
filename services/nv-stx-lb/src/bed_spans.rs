@@ -244,15 +244,14 @@ impl SpanSink {
 
     /// Records one answered request that took `took` from its head's first byte, and after a [`CHILD_SPAN_OPS`]
     /// operation's line its `children`, as one queued write, if its trace is kept: the root sampled or forced it
-    /// (`flags`), or it ended in an error and the second's error cap has room.
+    /// (`root.flags`), or it ended in an error and the second's error cap has room.
     #[allow(
         clippy::disallowed_methods,
         reason = "SEAM-18 span start is the producer's wall clock, informational, as the bed log's `ts`; SEAM-06 TrustedTime is not wired to the bed spool"
     )]
     pub(crate) fn record_answer<O: fmt::Debug>(
         &self,
-        request: &RequestId,
-        flags: TraceFlags,
+        root: &crate::pipeline::Root,
         op: Option<O>,
         took: Duration,
         http_status: u16,
@@ -261,9 +260,10 @@ impl SpanSink {
     ) {
         let Some(w) = self.writer.get() else { return };
         let failed = code.is_some_and(|c| c != "OK");
-        if !self.sampler.keep(flags, failed, now_s()) {
+        if !self.sampler.keep(root.flags, failed, now_s()) {
             return;
         }
+        let request = &root.id;
         let began = Instant::now().checked_sub(took);
         let start = SystemTime::now()
             .checked_sub(took)
@@ -306,6 +306,11 @@ mod tests {
         RequestId::from_bytes([9; 16]).unwrap()
     }
 
+    /// The request's root with these trace flags.
+    fn at(flags: TraceFlags) -> crate::pipeline::Root {
+        crate::pipeline::Root { id: rid(), flags }
+    }
+
     #[derive(Debug)]
     enum Op {
         GetObject,
@@ -339,8 +344,7 @@ mod tests {
         let before = sink.root(&rid());
         assert!(!before.dev_forced, "no spool: no development forcing");
         sink.record_answer(
-            &rid(),
-            before,
+            &at(before),
             Some(Op::GetObject),
             Duration::from_micros(5),
             200,
@@ -349,15 +353,14 @@ mod tests {
         );
         assert!(!dir.join(SPAN_FILE).exists(), "nothing before attach");
         sink.attach(&dir).unwrap();
-        // a GET's collected classes are not written: its spool keeps one line per request
         let flags = sink.root(&rid());
         assert!(
             flags.dev_forced,
             "the stage spool (dev trust domain) forces every span"
         );
+        // a GET's collected classes are not written: its spool keeps one line per request
         sink.record_answer(
-            &rid(),
-            flags,
+            &at(flags),
             Some(Op::GetObject),
             Duration::from_micros(5),
             200,
@@ -369,6 +372,57 @@ mod tests {
         assert_eq!(text.lines().count(), 1, "{text}");
         assert!(
             text.contains("\"op\":\"GetObject\"") && text.contains("\"duration_ns\":5000,"),
+            "{text}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// SEAM-18 §3.14 downstream of the root: an unsampled, unforced success is not written; the same request sampled,
+    /// or failed, is.
+    #[test]
+    fn an_unsampled_success_writes_no_span_and_a_sampled_or_failed_one_does() {
+        let dir = std::env::temp_dir().join(format!("nvstx-lb-spans-s-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sink = SpanSink::new();
+        sink.attach(&dir).unwrap();
+        let took = Duration::from_micros(5);
+        let sampled = TraceFlags {
+            sampled: true,
+            ..TraceFlags::default()
+        };
+        sink.record_answer(
+            &at(TraceFlags::default()),
+            Some(Op::GetObject),
+            took,
+            200,
+            Some("OK"),
+            &[],
+        );
+        sink.record_answer(
+            &at(sampled),
+            Some(Op::GetObject),
+            took,
+            200,
+            Some("OK"),
+            &[],
+        );
+        sink.record_answer(
+            &at(TraceFlags::default()),
+            Some(Op::GetObject),
+            took,
+            403,
+            Some("AUZ_DENIED"),
+            &[],
+        );
+        sink.sync();
+        let text = std::fs::read_to_string(dir.join(SPAN_FILE)).unwrap();
+        let statuses: Vec<&str> = text
+            .lines()
+            .map(|l| l.split("\"status\":").nth(1).unwrap())
+            .collect();
+        assert_eq!(
+            statuses,
+            ["\"200\"}", "\"403\",\"code\":\"AUZ_DENIED\"}"],
             "{text}"
         );
         let _ = std::fs::remove_dir_all(&dir);
@@ -520,14 +574,17 @@ mod tests {
             },
         ];
         std::thread::sleep(Duration::from_millis(6));
+        // the stage spool forces the root (dev trust domain), so its children are written with it
+        let flags = sink.root(&rid());
         sink.record_answer(
-            &rid(),
+            &at(flags),
             Some(Put::PutObject),
             first.elapsed(),
             200,
             None,
             &kids,
         );
+        sink.sync();
         let text = std::fs::read_to_string(dir.join(SPAN_FILE)).unwrap();
         let lines: Vec<serde_json::Value> = text
             .lines()
@@ -550,46 +607,6 @@ mod tests {
         assert!(
             (3_000_000..6_000_000).contains(&off),
             "the finish starts about 4 ms after the root: {off} ns"
-    /// SEAM-18 §3.14 downstream of the root: an unsampled, unforced success is not written; the same request sampled,
-    /// or failed, is.
-    #[test]
-    fn an_unsampled_success_writes_no_span_and_a_sampled_or_failed_one_does() {
-        let dir = std::env::temp_dir().join(format!("nvstx-lb-spans-s-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let sink = SpanSink::new();
-        sink.attach(&dir).unwrap();
-        let took = Duration::from_micros(5);
-        let sampled = TraceFlags {
-            sampled: true,
-            ..TraceFlags::default()
-        };
-        sink.record_answer(
-            &rid(),
-            TraceFlags::default(),
-            Some(Op::GetObject),
-            took,
-            200,
-            Some("OK"),
-        );
-        sink.record_answer(&rid(), sampled, Some(Op::GetObject), took, 200, Some("OK"));
-        sink.record_answer(
-            &rid(),
-            TraceFlags::default(),
-            Some(Op::GetObject),
-            took,
-            403,
-            Some("AUZ_DENIED"),
-        );
-        sink.sync();
-        let text = std::fs::read_to_string(dir.join(SPAN_FILE)).unwrap();
-        let statuses: Vec<&str> = text
-            .lines()
-            .map(|l| l.split("\"status\":").nth(1).unwrap())
-            .collect();
-        assert_eq!(
-            statuses,
-            ["\"200\"}", "\"403\",\"code\":\"AUZ_DENIED\"}"],
-            "{text}"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
