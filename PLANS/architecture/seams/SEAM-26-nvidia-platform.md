@@ -780,7 +780,9 @@ pub struct Dependency {                        // ≤ 32 per descriptor
     pub required: bool,                        // false = optional: absence degrades, never refuses
 }
 pub struct SupportedOperation {                // ≤ 32; the §3.16 allowlist
-    pub id: OperationName,                     // [a-z0-9._-]{3,64}, unique in the descriptor
+    pub id: LifecycleOpId,                     // the closed §3.16 catalogue, unique in the descriptor; an unknown
+                                               // value is refused at parse (§5), never a free-form or vendor name
+                                               // (INV-NVP-35)
     pub correlation_support: CorrelationSupport, // ClientCorrelation | TargetScan | None (§3.16)
     pub resources: Vec<SelectorPattern>,       // ≤ 8; each must fall inside owned_resources
 }
@@ -801,7 +803,7 @@ pub struct ManifestExtension {                 // ≤ 16 keys, key [a-z0-9.-]{3,
 
 The table's shapes stand for the rest, with these bounds: `Incompatibility.reason` ≤ 256 and `ref` an `EvidenceRef`;
 `CredentialRequirement.name` `[a-z0-9-]{1,64}`, `bound_destination` ≤ 128 naming a configured destination (never a URL
-with credentials), `permitted_ops` ≤ 32 `OperationName`s from `operations`; `TenantProjection` ≤ 32 field paths from the
+with credentials), `permitted_ops` ≤ 32 `LifecycleOpId`s, each listed in `operations`; `TenantProjection` ≤ 32 field paths from the
 closed §3.12 `IntegrationStatus` set. A typing PR lifts the "refused when filled" rule only for the sub-tree it types,
 with its golden cases, and CT-NVP-14 keeps one refusal per sub-tree still untyped.
 
