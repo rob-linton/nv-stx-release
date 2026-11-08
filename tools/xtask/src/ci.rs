@@ -190,6 +190,7 @@ pub const STEPS: &[&str] = &[
     "test (feature packages, all features)",
     "test (agent card bed, bed-probe-root)",
     "zero-provider build",
+    "core release gates",
     "check-layers",
     "check-seams",
     "check-unsafe",
@@ -214,7 +215,8 @@ pub const STEPS: &[&str] = &[
 /// PROCESS: pilot: what `ci` runs with no flag, and so what the build train and its aarch64 leg run. Builds and tests
 /// (x86 on the train, aarch64 on its leg), check-secrets, the aws-lc-rs-only dependency guards (check-deps and
 /// cargo deny, with the advisory database they read), and check-allow-all (SEAM-14 INV-AUZ-48: no allow-all
-/// evaluator in any build; XO GO, 6 November 2026), check-seams and evidence validate (XO, 8 November 2026). In
+/// evaluator in any build; XO GO, 6 November 2026), check-seams and evidence validate (XO, 8 November 2026), and the
+/// core release gates (the core-only binaries' linked-code allowlist and the stamp gate; XO, 8 November 2026). In
 /// [`STEPS`] order.
 pub const PILOT_STEPS: &[&str] = &[
     "fmt",
@@ -224,6 +226,7 @@ pub const PILOT_STEPS: &[&str] = &[
     "test (feature packages, all features)",
     "test (agent card bed, bed-probe-root)",
     "zero-provider build",
+    "core release gates",
     "check-seams",
     "check-allow-all",
     "cargo deny fetch (advisory database)",
@@ -681,6 +684,9 @@ pub fn run(root: &Path, o: &Opts) -> Result<bool> {
         }
         Ok(zero)
     })?;
+    // SEAM-01 INV-WS-09 on the linked core-only binaries and §3.21's stamp gate, as `xtask dist` applies them: main
+    // could not build its core package after #1323 while the train stayed green (crate::core_release)
+    r.step("core release gates", || crate::core_release::run(root, j))?;
     r.step("check-layers", || crate::layers::run(root))?;
     r.step("check-seams", || crate::seams::run(root, false))?;
     r.step("check-unsafe", || crate::unsafe_check::run(root))?;
@@ -1005,6 +1011,7 @@ mod tests {
         "test (feature packages, all features)",
         "test (agent card bed, bed-probe-root)",
         "zero-provider build",
+        "core release gates",
         "plugins (build)",
         "fuzz (build)",
     ];
@@ -1136,8 +1143,14 @@ mod tests {
             .position(|n| *n == "check-unsafe")
             .expect("check-unsafe in the recorded run");
         want.insert(at + 1, "check-allow-all");
+        // and the core release gates (XO, 8 November 2026), just after the zero-provider build
+        let at = want
+            .iter()
+            .position(|n| *n == "zero-provider build")
+            .expect("the zero-provider build in the recorded run");
+        want.insert(at + 1, "core release gates");
         assert_eq!(STEPS, want.as_slice());
-        assert_eq!(STEPS.len(), 26);
+        assert_eq!(STEPS.len(), 27);
         let r = Runner {
             select: &None,
             results: Vec::new(),

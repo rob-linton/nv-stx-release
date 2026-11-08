@@ -15,6 +15,7 @@ pub mod ci;
 pub mod codegen;
 pub mod consumers;
 pub mod core_nvx;
+pub mod core_release;
 pub mod coverage;
 pub mod deps;
 pub mod dist;
