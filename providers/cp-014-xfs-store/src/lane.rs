@@ -87,41 +87,14 @@ fn open_err(e: Errno) -> NvStxError {
     }
 }
 
-/// Appends `bytes` as lowercase hex, two digits each: what `format!("{b:02x}")` writes per byte, without the formatter
-/// (it runs on every segment open of every GET; x86 64 KiB GET c1 profile, 8 November 2026). No digit-table literal:
-/// the CP-014 fixture guard (`test_redact.py`) reads a 16-character hex run as an identifier.
-fn push_hex(s: &mut String, bytes: &[u8]) {
-    // a nibble is always a base-16 digit (lowercase); the fallback is unreachable
-    let digit = |n: u8| char::from_digit(u32::from(n), 16).unwrap_or('0');
-    for &b in bytes {
-        s.push(digit(b >> 4));
-        s.push(digit(b & 0x0f));
-    }
-}
-
 fn hex(id: &[u8; 16]) -> String {
-    let mut s = String::with_capacity(32);
-    push_hex(&mut s, id);
-    s
-}
-
-/// The length of `a/<aa>/<allocation-hex>`.
-const ALLOCATION_DIR_LEN: usize = 2 + 2 + 1 + 32;
-
-/// Appends `a/<aa>/<allocation-hex>` to `s`.
-fn push_allocation_dir(s: &mut String, allocation: &[u8; 16]) {
-    s.push_str("a/");
-    push_hex(s, &allocation[..1]);
-    s.push('/');
-    push_hex(s, allocation);
+    id.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// `a/<aa>/<allocation-hex>`: opaque hex IDs only (§3.4).
 pub fn allocation_dir(allocation: &[u8; 16]) -> String {
-    // SEAM-04 INV-PF-15: the path holds only the opaque hex allocation ID
-    let mut s = String::with_capacity(ALLOCATION_DIR_LEN);
-    push_allocation_dir(&mut s, allocation);
-    s
+    let [aa, ..] = *allocation;
+    format!("a/{aa:02x}/{}", hex(allocation))
 }
 
 /// Reads and decodes an allocation's `ALLOC.desc` (§3.6) beneath the verified pool root.
@@ -153,15 +126,12 @@ pub(crate) fn read_allocation_descriptor(
 
 /// `a/<aa>/<allocation-hex>/s/<ss>/<segment-hex>.seg` (§3.4).
 pub fn segment_path(allocation: &[u8; 16], segment: &[u8; 16]) -> String {
-    // SEAM-04 INV-PF-15: the path holds only the opaque hex allocation and segment IDs
-    let mut s = String::with_capacity(ALLOCATION_DIR_LEN + 3 + 2 + 1 + 32 + 4);
-    push_allocation_dir(&mut s, allocation);
-    s.push_str("/s/");
-    push_hex(&mut s, &segment[..1]);
-    s.push('/');
-    push_hex(&mut s, segment);
-    s.push_str(".seg");
-    s
+    let [ss, ..] = *segment;
+    format!(
+        "{}/s/{ss:02x}/{}.seg",
+        allocation_dir(allocation),
+        hex(segment)
+    )
 }
 
 pub(crate) fn open_dir(parent: BorrowedFd<'_>, path: &str) -> Result<OwnedFd, NvStxError> {
@@ -1314,28 +1284,6 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
     use super::*;
     use nv_stx_format::record::{MAX_RECORD_PAYLOAD, MAX_TOTAL_HEADER_LEN};
-
-    #[test]
-    fn the_paths_are_the_formatter_s_bytes() {
-        // the oracle is the formatter construction these builders replaced (§3.4 layout, lowercase two-digit hex)
-        let fmt_hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
-        let ids: [[u8; 16]; 4] = [
-            [0; 16],
-            [0xff; 16],
-            *b"\x01\x23\x45\x67\x89\xab\xcd\xef\x10\x32\x54\x76\x98\xba\xdc\xfe",
-            core::array::from_fn(|i| u8::try_from(i * 17).unwrap()),
-        ];
-        for a in &ids {
-            let dir = format!("a/{:02x}/{}", a[0], fmt_hex(a));
-            assert_eq!(allocation_dir(a), dir);
-            assert_eq!(allocation_dir(a).len(), ALLOCATION_DIR_LEN);
-            assert_eq!(hex(a), fmt_hex(a));
-            for s in &ids {
-                let want = format!("{dir}/s/{:02x}/{}.seg", s[0], fmt_hex(s));
-                assert_eq!(segment_path(a, s), want);
-            }
-        }
-    }
 
     #[test]
     fn max_prefix_len_matches_the_codec_bounds() {
