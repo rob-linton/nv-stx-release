@@ -1,6 +1,9 @@
 //! `agent.admin.local` (SEAM-12 0x0006; SEAM-17 §3.18.2; SEAM-19 §3.21, OD-DEP-13): the root-only Unix socket and
 //! its two routes, `POST /local/v1/development/enable` and `POST /local/v1/development/disable`. Nothing else is
 //! served here, and neither route exists on `agent.mgmt`, `agent.mgmt.local`, the console channel, `/dev/v1` or MCP.
+//! An attempt on either path elsewhere, by any method, is refused as an unknown route there and audited
+//! `dev.mode.refused` (action 5 or 6): on `agent.mgmt` for a verified session ([`super::session`]), on
+//! `agent.mgmt.local` for every peer ([`super::local`]) (WP-D1-04 task 6).
 //!
 //! - **Socket.** `<runtime_dir>/agent/admin.sock`, mode 0600, the agent's own group, bound through
 //!   `nv_stx_net::bind::bind_unix` (SEAM-12 §3.4 order; a live socket is never stolen). The spec is the registry row
@@ -67,6 +70,16 @@ pub(crate) const SOCKET: &str = "agent/admin.sock";
 pub(crate) const ENABLE_PATH: &str = "/local/v1/development/enable";
 /// `development disable`.
 pub(crate) const DISABLE_PATH: &str = "/local/v1/development/disable";
+/// The SEAM-17 audit_code of `path` when it names a development route of this socket (5 enable, 6 disable), whatever
+/// the method: the one match `agent.mgmt` and `agent.mgmt.local` use to refuse and audit an attempt (WP-D1-04 task 6).
+pub(crate) fn development_action(path: &str) -> Option<u32> {
+    match path {
+        ENABLE_PATH => Some(ACTION_ENABLE),
+        DISABLE_PATH => Some(ACTION_DISABLE),
+        _ => None,
+    }
+}
+
 /// `trust reprovision` (S1.6 S6-R27).
 pub(crate) const REPROVISION_PATH: &str = "/local/v1/trust/reprovision";
 /// The request-body cap (two short text members).
@@ -319,11 +332,7 @@ fn handle(
         let rest = buf.get(head_end.saturating_add(4)..).unwrap_or_default();
         return reprovision(input, rest, method, query, &headers, peer, dev, trust);
     }
-    let action = match target {
-        ENABLE_PATH => ACTION_ENABLE,
-        DISABLE_PATH => ACTION_DISABLE,
-        _ => ACTION_UNROUTED,
-    };
+    let action = development_action(target).unwrap_or(ACTION_UNROUTED);
     // 2. a non-root peer, before its body is read: refused and audited (SEAM-19 INV-DEP-15, SEAM-17 OD-MGT-13)
     if peer.uid != 0 {
         dev.refuse_peer(peer, action);
